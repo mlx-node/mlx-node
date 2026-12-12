@@ -580,9 +580,11 @@ describe('DownloadManager.checkCatalogUpdates — the read half of the staleness
     return new DownloadManager({ modelsDir, cacheDir });
   }
 
-  it('downloads tokenizer-compat/* for no-glob builds (e.g. Qwen4-35B-A3B NVFP4) and repairs a same-revision marker missing them', async () => {
-    const slug = process.platform === 'darwin' ? 'inkling-2-mini' : 'qwen4-35b-a3b-nvfp4';
-    const repo = process.platform === 'darwin' ? 'thinkingmachines/Inkling-2-Mini' : 'RadixArk/Qwen4-35B-A3B-NVFP4';
+  it('downloads tokenizer-compat/* for no-glob builds (Qwen4-35B-A3B NVFP4-MXFP8) and repairs a same-revision marker missing them', async () => {
+    const cases: ReadonlyArray<readonly [string, string]> =
+      process.platform === 'darwin'
+        ? [['inkling-2-mini', 'thinkingmachines/Inkling-2-Mini']]
+        : [['qwen4-35b-a3b-nvfp4-mxfp8', 'Brooooooklyn/Qwen4-35B-A3B-NVFP4-MXFP8']];
     const manifest: ManifestEntry[] = [
       { type: 'file', path: 'config.json', size: 12 },
       { type: 'file', path: 'model.safetensors', size: 64 },
@@ -595,67 +597,69 @@ describe('DownloadManager.checkCatalogUpdates — the read half of the staleness
       { type: 'file', path: 'tokenizer-compat/vocab.json', size: 20 },
       { type: 'file', path: 'tokenizer-compat/merges.txt', size: 18 },
     ];
-    hub.manifests[repo] = manifest;
-    hub.shaByRepo[repo] = SHA_A;
-
     const fetchImpl = makeFetchImpl(Object.fromEntries(manifest.map((entry) => [entry.path, entry.size])));
-
-    // 1. Fresh install publishes root files + tokenizer-compat/*.json|*.jinja and certifies all of them.
     const m = new DownloadManager({ modelsDir, cacheDir, fetchImpl });
-    const first = m.start(slug);
-    const firstEvents: DownloadEvent[] = [];
-    m.subscribe(first.id, (e) => firstEvents.push(e));
-    await waitFor(() => firstEvents.some((e) => e.type === 'done' || e.type === 'error'));
-    expect(firstEvents.at(-1)?.type).toBe('done');
-    const finalDir = join(modelsDir, slug);
-    const firstMarker = readCompletion(finalDir);
-    expect(firstMarker?.revision).toBe(SHA_A);
-    for (const expected of [
-      'config.json',
-      'model.safetensors',
-      'tokenizer_config.json',
-      'tokenizer-compat/tokenizer.json',
-      'tokenizer-compat/chat_template.jinja',
-      'tokenizer-compat/tokenizer_config.json',
-      'tokenizer-compat/vocab.json',
-    ]) {
-      expect(firstMarker?.files, expected).toContain(expected);
-      expect(existsSync(join(finalDir, expected)), expected).toBe(true);
-    }
-    for (const excluded of ['tiktoken.model', 'encoding_qwen4.py', 'tokenizer-compat/merges.txt']) {
-      expect(firstMarker?.files, excluded).not.toContain(excluded);
-      expect(existsSync(join(finalDir, excluded)), excluded).toBe(false);
-    }
 
-    // 2. A same-revision marker missing tokenizer-compat/* (e.g. from an older broken CLI install)
-    // is NOT treated as up to date — re-running the job repairs tokenizer-compat/* on disk and in the marker.
-    rmSync(join(finalDir, 'tokenizer-compat'), { recursive: true, force: true });
-    writeFileSync(
-      join(finalDir, MARKER_FILE),
-      JSON.stringify({
-        repo,
-        revision: SHA_A,
-        files: ['config.json', 'model.safetensors', 'tokenizer_config.json'],
-        scope: 'full',
-        completedAt: '2026-12-06T00:00:00.000Z',
-      }),
-    );
+    for (const [slug, repo] of cases) {
+      hub.manifests[repo] = manifest;
+      hub.shaByRepo[repo] = SHA_A;
 
-    const repair = m.start(slug);
-    const repairEvents: DownloadEvent[] = [];
-    m.subscribe(repair.id, (e) => repairEvents.push(e));
-    await waitFor(() => repairEvents.some((e) => e.type === 'done' || e.type === 'error'));
-    expect(repairEvents.at(-1)?.type).toBe('done');
-    const repairedMarker = readCompletion(finalDir);
-    expect(repairedMarker?.files).toEqual(
-      expect.arrayContaining([
+      // 1. Fresh install publishes root files + tokenizer-compat/*.json|*.jinja and certifies all of them.
+      const first = m.start(slug);
+      const firstEvents: DownloadEvent[] = [];
+      m.subscribe(first.id, (e) => firstEvents.push(e));
+      await waitFor(() => firstEvents.some((e) => e.type === 'done' || e.type === 'error'));
+      expect(firstEvents.at(-1)?.type, slug).toBe('done');
+      const finalDir = join(modelsDir, slug);
+      const firstMarker = readCompletion(finalDir);
+      expect(firstMarker?.revision, slug).toBe(SHA_A);
+      for (const expected of [
+        'config.json',
+        'model.safetensors',
+        'tokenizer_config.json',
         'tokenizer-compat/tokenizer.json',
         'tokenizer-compat/chat_template.jinja',
         'tokenizer-compat/tokenizer_config.json',
         'tokenizer-compat/vocab.json',
-      ]),
-    );
-    expect(existsSync(join(finalDir, 'tokenizer-compat/tokenizer.json'))).toBe(true);
+      ]) {
+        expect(firstMarker?.files, `${slug} ${expected}`).toContain(expected);
+        expect(existsSync(join(finalDir, expected)), `${slug} ${expected}`).toBe(true);
+      }
+      for (const excluded of ['tiktoken.model', 'encoding_qwen4.py', 'tokenizer-compat/merges.txt']) {
+        expect(firstMarker?.files, `${slug} ${excluded}`).not.toContain(excluded);
+        expect(existsSync(join(finalDir, excluded)), `${slug} ${excluded}`).toBe(false);
+      }
+
+      // 2. A same-revision marker missing tokenizer-compat/* (e.g. from an older broken CLI install)
+      // is NOT treated as up to date — re-running the job repairs tokenizer-compat/* on disk and in the marker.
+      rmSync(join(finalDir, 'tokenizer-compat'), { recursive: true, force: true });
+      writeFileSync(
+        join(finalDir, MARKER_FILE),
+        JSON.stringify({
+          repo,
+          revision: SHA_A,
+          files: ['config.json', 'model.safetensors', 'tokenizer_config.json'],
+          scope: 'full',
+          completedAt: '2026-12-06T00:00:00.000Z',
+        }),
+      );
+
+      const repair = m.start(slug);
+      const repairEvents: DownloadEvent[] = [];
+      m.subscribe(repair.id, (e) => repairEvents.push(e));
+      await waitFor(() => repairEvents.some((e) => e.type === 'done' || e.type === 'error'));
+      expect(repairEvents.at(-1)?.type, `${slug} repair`).toBe('done');
+      const repairedMarker = readCompletion(finalDir);
+      expect(repairedMarker?.files, `${slug} repair`).toEqual(
+        expect.arrayContaining([
+          'tokenizer-compat/tokenizer.json',
+          'tokenizer-compat/chat_template.jinja',
+          'tokenizer-compat/tokenizer_config.json',
+          'tokenizer-compat/vocab.json',
+        ]),
+      );
+      expect(existsSync(join(finalDir, 'tokenizer-compat/tokenizer.json')), `${slug} repair`).toBe(true);
+    }
     await m.shutdown();
   });
 

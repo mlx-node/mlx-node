@@ -725,15 +725,7 @@ impl DecodeStep for Step<'_> {
     fn maintain_cache(&mut self, step: i32) {
         let _ = weights::maybe_release_pinned_ple_on_critical_pressure();
         if (step + 1) % 256 == 0 {
-            if crate::accelerator::cuda_ops_available() {
-                if crate::array::get_cache_memory()
-                    > crate::accelerator::cuda_cache_clear_threshold_bytes()
-                {
-                    crate::array::clear_cache();
-                }
-            } else {
-                crate::array::soft_trim_metal_cache(crate::array::SoftTrimPhase::Decode);
-            }
+            crate::array::soft_trim_cache(crate::array::SoftTrimPhase::Decode);
         }
     }
 }
@@ -794,18 +786,10 @@ impl PagedStepModel for Step<'_> {
 
     fn maintain_cache(&mut self, step: i32) {
         let _ = weights::maybe_release_pinned_ple_on_critical_pressure();
-        // Every-256-step cache maintenance: soft-trim LRU buffers on Metal
-        // (preserving warm working set), threshold-gated clear on CUDA.
+        // Every-256-step cache maintenance: soft-trim LRU buffers with 2x
+        // hysteresis on both Metal and CUDA (preserving warm working set).
         if (step + 1) % 256 == 0 {
-            if crate::accelerator::cuda_ops_available() {
-                if crate::array::get_cache_memory()
-                    > crate::accelerator::cuda_cache_clear_threshold_bytes()
-                {
-                    crate::array::clear_cache();
-                }
-            } else {
-                crate::array::soft_trim_metal_cache(crate::array::SoftTrimPhase::Decode);
-            }
+            crate::array::soft_trim_cache(crate::array::SoftTrimPhase::Decode);
         }
         if !cfg!(any(test, feature = "test-hooks"))
             && !crate::accelerator::host_has_metal()
@@ -2380,6 +2364,11 @@ impl Qwen4ExpModel {
                         // host-pinned GGUF PLE table only after load planning,
                         // pool creation, and audit settle.
                         decoder.weights.arm_pinned_ple_pressure_release();
+                        // Start optional background sequential pre-warm of
+                        // mmap-backed safetensors PLE shards on high-RAM hosts
+                        // only after admission, weight loading, and KV pool
+                        // creation succeed.
+                        decoder.weights.maybe_start_safe_ple_prewarm();
                         let lane_env = env_max_lanes();
                         let lane_ceiling = lane_ceiling_for(
                             crate::utils::host::physical_memory(),

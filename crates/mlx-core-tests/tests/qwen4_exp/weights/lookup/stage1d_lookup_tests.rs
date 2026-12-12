@@ -1149,3 +1149,256 @@ fn safetensors_checkpoint_identity_deterministic_sensitive_and_aux_invariant() {
     assert_eq!(sid1.len(), 64);
     assert_eq!(s2.checkpoint_identity(), Some(sid1));
 }
+
+#[cfg(any(unix, windows))]
+#[test]
+fn safe_ple_prewarm_coalescing_policy_and_cancel_behave_deterministically() {
+    use mlx_core::models::qwen4_exp::weights::{
+        SAFE_PLE_WARM_MIN_BYTES, SAFE_PLE_WARM_MIN_PHYSICAL_BYTES,
+        SAFE_PLE_WARM_SAFETY_MARGIN_BYTES, coalesce_byte_spans, parse_ple_warm_env,
+        run_safe_ple_prewarm_with, should_prewarm_safe_ple,
+    };
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    // 1. Env parsing & auto-enable policy boundaries.
+    assert_eq!(parse_ple_warm_env(None), None);
+    assert_eq!(parse_ple_warm_env(Some("")), None);
+    assert_eq!(parse_ple_warm_env(Some("auto")), None);
+    assert_eq!(parse_ple_warm_env(Some("1")), Some(true));
+    assert_eq!(parse_ple_warm_env(Some("TRUE")), Some(true));
+    assert_eq!(parse_ple_warm_env(Some("0")), Some(false));
+    assert_eq!(parse_ple_warm_env(Some("false")), Some(false));
+
+    let ple_19g = 19u64 << 30;
+    let phys_128g = 128u64 << 30;
+    let avail_needed = ple_19g + SAFE_PLE_WARM_SAFETY_MARGIN_BYTES;
+    // Tiny fixtures (< 64 MiB) never enable prewarm even when forced.
+    assert!(!should_prewarm_safe_ple(
+        Some(true),
+        phys_128g,
+        phys_128g,
+        SAFE_PLE_WARM_MIN_BYTES - 1
+    ));
+    // Explicit disable overrides high-RAM host.
+    assert!(!should_prewarm_safe_ple(
+        Some(false),
+        phys_128g,
+        phys_128g,
+        ple_19g
+    ));
+    // Explicit enable overrides low-RAM host once >= 64 MiB.
+    assert!(should_prewarm_safe_ple(
+        Some(true),
+        32u64 << 30,
+        16u64 << 30,
+        SAFE_PLE_WARM_MIN_BYTES
+    ));
+    // Auto mode requires physical >= 96 GiB AND available >= ple + 24 GiB.
+    assert!(!should_prewarm_safe_ple(
+        None,
+        SAFE_PLE_WARM_MIN_PHYSICAL_BYTES - 1,
+        avail_needed,
+        ple_19g
+    ));
+    assert!(!should_prewarm_safe_ple(
+        None,
+        SAFE_PLE_WARM_MIN_PHYSICAL_BYTES,
+        avail_needed - 1,
+        ple_19g
+    ));
+    assert!(should_prewarm_safe_ple(
+        None,
+        SAFE_PLE_WARM_MIN_PHYSICAL_BYTES,
+        avail_needed,
+        ple_19g
+    ));
+
+    // 2. Pure span coalescing & 4 KiB page-range coalescing.
+    assert_eq!(
+        coalesce_byte_spans(vec![
+            (300, 300),
+            (200, 300),
+            (100, 200),
+            (500, 700),
+            (250, 350),
+        ]),
+        vec![(100, 350), (500, 700)]
+    );
+    assert_eq!(
+        coalesce_4k_page_ranges(vec![
+            (12_288, 128), // page 3 (untouched page 2 in between -> separate)
+            (256, 128),    // page 0
+            (0, 0),        // zero-len dropped
+            (100, 128),    // page 0 (same page as 256)
+            (4096, 128),   // page 1 (adjacent page to page 0 -> merges!)
+        ]),
+        vec![(100, 4124), (12_288, 128)]
+    );
+
+    // 3. Real 2-file safetensors Store coalescing: contiguous PLE shards merge,
+    //    non-PLE tensors and scalar weight_scale are excluded.
+    let dir = TempDir::new("qwen4-safe-ple-prewarm");
+    let model_dir = dir.join("model");
+    let pack_dir = dir.join("packs");
+    std::fs::create_dir_all(&model_dir).unwrap();
+
+    let non_ple_a = vec![0xAAu8; 512]; // BF16 [16, 16]
+    let non_ple_b = vec![0xBBu8; 256]; // BF16 [8, 16]
+    let s0 = vec![1u8; 1024]; // FP8 [64, 16]
+    let s1 = vec![2u8; 1024]; // FP8 [64, 16]
+    let s2 = vec![3u8; 512]; // FP8 [32, 16]
+    let s3 = vec![4u8; 1024]; // FP8 [64, 16]
+    let s4 = vec![5u8; 1024]; // FP8 [64, 16]
+    let scale_bytes = 0.0625f32.to_le_bytes();
+
+    let r_non_ple_a = "model.embed_tokens.weight";
+    let r_non_ple_b = "model.layers.0.input_layernorm.weight";
+    let r_s0 = "model.language_model.layers.1.ple.ple_embedding.ngram_embedding.shard_0.weight";
+    let r_s1 = "model.language_model.layers.1.ple.ple_embedding.ngram_embedding.shard_1.weight";
+    let r_s2 = "model.language_model.layers.1.ple.ple_embedding.ngram_embedding.shard_2.weight";
+    let r_s3 = "model.language_model.layers.1.ple.ple_embedding.ngram_embedding.shard_3.weight";
+    let r_s4 = "model.language_model.layers.1.ple.ple_embedding.ngram_embedding.shard_4.weight";
+    let r_scale = "model.language_model.layers.1.ple.ple_embedding.ngram_embedding.weight_scale";
+
+    let file1_path = model_dir.join("model-00001-of-00002.safetensors");
+    let file2_path = model_dir.join("model-00002-of-00002.safetensors");
+    write_safetensors_file(
+        &file1_path,
+        &[
+            (r_non_ple_a, "BF16", &[16, 16], &non_ple_a),
+            (r_s0, "F8_E4M3", &[64, 16], &s0),
+            (r_s1, "F8_E4M3", &[64, 16], &s1),
+            (r_non_ple_b, "BF16", &[8, 16], &non_ple_b),
+            (r_s2, "F8_E4M3", &[32, 16], &s2),
+            (r_scale, "F32", &[1], &scale_bytes),
+        ],
+    );
+    write_safetensors_file(
+        &file2_path,
+        &[
+            (r_s3, "F8_E4M3", &[64, 16], &s3),
+            (r_s4, "F8_E4M3", &[64, 16], &s4),
+        ],
+    );
+    std::fs::write(
+        model_dir.join("model.safetensors.index.json"),
+        serde_json::to_vec(&serde_json::json!({
+            "weight_map": {
+                r_non_ple_a: "model-00001-of-00002.safetensors",
+                r_non_ple_b: "model-00001-of-00002.safetensors",
+                r_s0: "model-00001-of-00002.safetensors",
+                r_s1: "model-00001-of-00002.safetensors",
+                r_s2: "model-00001-of-00002.safetensors",
+                r_scale: "model-00001-of-00002.safetensors",
+                r_s3: "model-00002-of-00002.safetensors",
+                r_s4: "model-00002-of-00002.safetensors",
+            }
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+
+    let store = Store::open_fixture(&model_dir, Some(&pack_dir)).unwrap();
+    let d_s0 = store
+        .descriptor("layers.1.ple.ple_embedding.ngram_embedding.shard_0.weight")
+        .unwrap();
+    let d_s2 = store
+        .descriptor("layers.1.ple.ple_embedding.ngram_embedding.shard_2.weight")
+        .unwrap();
+    let d_s3 = store
+        .descriptor("layers.1.ple.ple_embedding.ngram_embedding.shard_3.weight")
+        .unwrap();
+
+    let (spans, total_bytes) = store.safe_ple_prewarm_spans();
+    assert_eq!(total_bytes, 1024 + 1024 + 512 + 1024 + 1024);
+    assert_eq!(
+        spans.len(),
+        3,
+        "contiguous shards must merge (s0+s1 and s3+s4) while excluding intervening non-PLE tensor and weight_scale"
+    );
+    let span_bounds: Vec<(u64, u64)> = spans.iter().map(|&(_, s, e)| (s, e)).collect();
+    assert_eq!(
+        span_bounds,
+        vec![
+            (d_s0.offset, d_s0.offset + 2048),
+            (d_s2.offset, d_s2.offset + 512),
+            (d_s3.offset, d_s3.offset + 2048),
+        ]
+    );
+    // File 1 spans share one MappedFile; File 2 span uses the second MappedFile.
+    assert!(Arc::ptr_eq(&spans[0].0, &spans[1].0));
+    assert!(!Arc::ptr_eq(&spans[0].0, &spans[2].0));
+
+    // 4. Deterministic chunking + immediate cancellation behavior.
+    let cancel_false = AtomicBool::new(false);
+    let mut visited = Vec::new();
+    let (warmed, cancelled) =
+        run_safe_ple_prewarm_with(spans.clone(), 1024, &cancel_false, |_mapped, off, len| {
+            visited.push((off, len))
+        });
+    assert!(!cancelled);
+    assert_eq!(warmed, total_bytes);
+    assert_eq!(
+        visited,
+        vec![
+            (d_s0.offset, 1024),
+            (d_s0.offset + 1024, 1024),
+            (d_s2.offset, 512),
+            (d_s3.offset, 1024),
+            (d_s3.offset + 1024, 1024),
+        ]
+    );
+
+    // Pre-cancelled flag aborts before issuing any chunk.
+    let cancel_pre = AtomicBool::new(true);
+    let mut pre_calls = 0usize;
+    let (warmed_pre, cancelled_pre) =
+        run_safe_ple_prewarm_with(spans.clone(), 1024, &cancel_pre, |_, _, _| {
+            pre_calls += 1;
+        });
+    assert!(cancelled_pre);
+    assert_eq!(warmed_pre, 0);
+    assert_eq!(pre_calls, 0);
+
+    // Mid-flight cancel stops immediately after the current chunk and drops Arc<MappedFile>s.
+    let file1_mapped = Arc::clone(&spans[0].0);
+    let file2_mapped = Arc::clone(&spans[2].0);
+    drop(spans);
+    let (spans2, _) = store.safe_ple_prewarm_spans();
+    let cancel_mid = AtomicBool::new(false);
+    let mut mid_chunks = Vec::new();
+    let (warmed_mid, cancelled_mid) =
+        run_safe_ple_prewarm_with(spans2, 1024, &cancel_mid, |_, off, len| {
+            mid_chunks.push((off, len));
+            cancel_mid.store(true, Ordering::Release);
+        });
+    assert!(cancelled_mid);
+    assert_eq!(warmed_mid, 1024);
+    assert_eq!(mid_chunks, vec![(d_s0.offset, 1024)]);
+    // Both MappedFiles are held only by `store.mapped_files` + our two local clones.
+    assert_eq!(Arc::strong_count(&file1_mapped), 2);
+    assert_eq!(Arc::strong_count(&file2_mapped), 2);
+
+    // Real OS prewarm entry point (`PrefetchVirtualMemory` on Windows / `MADV_WILLNEED` on Linux).
+    #[cfg(any(windows, all(unix, not(target_os = "macos"))))]
+    {
+        let (os_spans, _) = store.safe_ple_prewarm_spans();
+        let (w_cancel, c_cancel) = mlx_core::models::qwen4_exp::weights::run_safe_ple_prewarm(
+            os_spans,
+            1024,
+            &AtomicBool::new(true),
+        );
+        assert!(c_cancel);
+        assert_eq!(w_cancel, 0);
+
+        let (os_spans, _) = store.safe_ple_prewarm_spans();
+        let (w_full, c_full) = mlx_core::models::qwen4_exp::weights::run_safe_ple_prewarm(
+            os_spans,
+            1024,
+            &AtomicBool::new(false),
+        );
+        assert!(!c_full);
+        assert_eq!(w_full, total_bytes);
+    }
+}

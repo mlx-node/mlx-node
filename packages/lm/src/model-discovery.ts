@@ -377,6 +377,41 @@ function isMissingOrNonFileFsError(error: unknown): boolean {
 const QWEN4_NVFP4_EXPERT_KEY_RE =
   /^(?:model\.language_model\.|language_model\.model\.|language_model\.|model\.)?layers\.\d+\.mlp\.experts\.\d+\.(?:gate_proj|up_proj|down_proj)\.(weight|weight_scale)$/;
 
+const QWEN4_CANONICAL_PREFIXES = [
+  'model.language_model.',
+  'language_model.model.',
+  'language_model.',
+  'model.',
+] as const;
+
+const AFFINE_SCALES_DTYPES = new Set(['BF16', 'F16', 'F32']);
+
+function stripQwen4Prefix(key: string): string {
+  for (const prefix of QWEN4_CANONICAL_PREFIXES) {
+    if (key.startsWith(prefix)) return key.slice(prefix.length);
+  }
+  return key;
+}
+
+function isMlxAffineQuantizationBlock(value: unknown): boolean {
+  if (!nonEmptyRecord(value)) return false;
+  if (typeof value.bits !== 'number' || !Number.isFinite(value.bits)) return false;
+  const mode = typeof value.mode === 'string' && value.mode !== '' ? value.mode.toLowerCase() : 'affine';
+  return mode === 'affine';
+}
+
+function isMlxAffineQwen4Config(config: unknown): boolean {
+  if (!nonEmptyRecord(config)) return false;
+  if (isMlxAffineQuantizationBlock(config.quantization)) return true;
+  if (isMlxAffineQuantizationBlock(config.quantization_config)) return true;
+  const textConfig = config.text_config;
+  if (nonEmptyRecord(textConfig)) {
+    if (isMlxAffineQuantizationBlock(textConfig.quantization)) return true;
+    if (isMlxAffineQuantizationBlock(textConfig.quantization_config)) return true;
+  }
+  return false;
+}
+
 /**
  * In a ModelOpt NVFP4 `qwen4_exp` checkpoint, `F8_E4M3` is supported for:
  * - FP8 PLE n-gram embedding tables (`*.ple_embedding.ngram_embedding.*`)
@@ -401,62 +436,83 @@ function isSupportedModelOptQwen4U8Tensor(key: string): boolean {
   return match?.[1] === 'weight' || match?.[1] === 'weight_scale';
 }
 
+function parsePositive2DShape(value: unknown): [number, number] | null {
+  if (!Array.isArray(value) || value.length !== 2) return null;
+  const [rows, cols] = value;
+  if (
+    typeof rows !== 'number' ||
+    typeof cols !== 'number' ||
+    !Number.isSafeInteger(rows) ||
+    !Number.isSafeInteger(cols) ||
+    rows <= 0 ||
+    cols <= 0
+  ) {
+    return null;
+  }
+  return [rows, cols];
+}
+
+function parseTensorByteLength(entry: Record<string, unknown>, dataBase: number, fileSize: number): number | null {
+  const offsets = entry.data_offsets;
+  if (!Array.isArray(offsets) || offsets.length !== 2) return null;
+  const [start, end] = offsets;
+  if (
+    typeof start !== 'number' ||
+    typeof end !== 'number' ||
+    !Number.isSafeInteger(start) ||
+    !Number.isSafeInteger(end) ||
+    start < 0 ||
+    end < start ||
+    dataBase + end > fileSize
+  ) {
+    return null;
+  }
+  return end - start;
+}
+
+interface ParsedSafetensorsHeader {
+  header: Record<string, unknown>;
+  dataBase: number;
+  fileSize: number;
+}
+
 /**
- * Inspect a safetensors header for FP8 (`F8_E4M3` / `F8_E5M2`) tensors rejected by
- * native `Qwen4ExpModel`'s safetensors store (`weights/mod.rs::index_safe`).
- * When `allowModelOptNvfp4` is true, permits `F8_E4M3` NVFP4 `.weight_scale` tensors
- * and `ple_embedding.ngram_embedding` FP8 tables while still rejecting dense FP8 linear
- * weights and `F8_E5M2`.
+ * Read and parse the JSON header of a single safetensors shard.
  * Non-safetensors stubs (where the 8-byte header length exceeds file bounds or
- * JSON fails to parse) return `false` so metadata-only fixtures remain discoverable.
+ * JSON fails to parse) return `null` so metadata-only fixtures remain discoverable.
  * Real I/O errors (`EACCES`, `EPERM`, `EIO`, etc.) propagate to discovery's
  * `onEntryFailure` handler.
  */
-async function safetensorsHeaderHasUnsupportedQwen4Dtype(
-  filePath: string,
-  allowModelOptNvfp4 = false,
-): Promise<boolean> {
+async function readSafetensorsHeader(filePath: string): Promise<ParsedSafetensorsHeader | null> {
   let handle: Awaited<ReturnType<typeof open>> | undefined;
   try {
     handle = await open(filePath, constants.O_RDONLY | constants.O_NONBLOCK);
     const info = await handle.stat();
-    if (!info.isFile() || info.size < 8) return false;
+    if (!info.isFile() || info.size < 8) return null;
     const lenBuf = Buffer.allocUnsafe(8);
     const { bytesRead } = await handle.read(lenBuf, 0, 8, 0);
-    if (bytesRead < 8) return false;
+    if (bytesRead < 8) return null;
     const rawLen = lenBuf.readBigUInt64LE(0);
-    if (rawLen === 0n || rawLen > BigInt(MAX_SAFETENSORS_HEADER_BYTES)) return false;
+    if (rawLen === 0n || rawLen > BigInt(MAX_SAFETENSORS_HEADER_BYTES)) return null;
     const headerLen = Number(rawLen);
-    if (8 + headerLen > info.size) return false;
+    if (8 + headerLen > info.size) return null;
     const hdrBuf = Buffer.allocUnsafe(headerLen);
     let filled = 0;
     while (filled < headerLen) {
       const read = await handle.read(hdrBuf, filled, headerLen - filled, 8 + filled);
-      if (read.bytesRead <= 0) return false;
+      if (read.bytesRead <= 0) return null;
       filled += read.bytesRead;
     }
     let parsed: unknown;
     try {
       parsed = JSON.parse(hdrBuf.toString('utf8')) as unknown;
     } catch {
-      return false;
+      return null;
     }
-    if (!nonEmptyRecord(parsed)) return false;
-    for (const [key, entry] of Object.entries(parsed)) {
-      if (key === '__metadata__' || !nonEmptyRecord(entry)) continue;
-      if (typeof entry.dtype === 'string' && UNSUPPORTED_QWEN4_SAFETENSORS_DTYPES.has(entry.dtype)) {
-        if (allowModelOptNvfp4 && entry.dtype === 'F8_E4M3' && isSupportedModelOptQwen4Fp8Tensor(key, parsed)) {
-          continue;
-        }
-        return true;
-      }
-      if (entry.dtype === 'U8' && (!allowModelOptNvfp4 || !isSupportedModelOptQwen4U8Tensor(key))) {
-        return true;
-      }
-    }
-    return false;
+    if (!nonEmptyRecord(parsed)) return null;
+    return { header: parsed, dataBase: 8 + headerLen, fileSize: info.size };
   } catch (error) {
-    if (isMissingOrNonFileFsError(error)) return false;
+    if (isMissingOrNonFileFsError(error)) return null;
     throw error;
   } finally {
     if (handle !== undefined) {
@@ -574,13 +630,135 @@ async function resolveQwen4SafetensorsShards(modelDir: string): Promise<string[]
   return single === null ? null : [single];
 }
 
+/**
+ * Validate all resolved safetensors shard headers against native `Qwen4ExpModel`'s
+ * safetensors store (`weights/mod.rs::index_safe` and `attach_mxfp8_scales`):
+ * - Reject unsupported FP8 (`F8_E4M3` / `F8_E5M2`) tensors except ModelOpt NVFP4
+ *   expert `weight_scale` and PLE n-gram tables when `allowModelOptNvfp4` is true.
+ * - Reject unsupported `U8` tensors except ModelOpt NVFP4 expert weights/scales and
+ *   valid MXFP8 `[N, K/32]` `.scales` tensors.
+ * - Across the entire shard set, require 1-to-1 MXFP8 pairing between every `U8`
+ *   `.scales` `[N, K/32]` and a matching `U32` `.weight` `[N, K/4]` (`K % 32 === 0`,
+ *   matching byte lengths, no duplicates), while still accepting traditional MLX
+ *   affine quantized checkpoints (`U32` `.weight` paired with `BF16`/`F16`/`F32`
+ *   `.scales`, or configs explicitly declaring MLX affine quantization).
+ */
 async function hasUnsupportedQwen4SafetensorsWeights(
   shardPaths: readonly string[],
   allowModelOptNvfp4 = false,
+  allowMlxAffine = false,
 ): Promise<boolean> {
+  const u32Weights = new Map<string, { shape: [number, number] | null; byteLen: number | null }>();
+  const mxfp8Scales = new Map<string, { shape: [number, number]; byteLen: number }>();
+  const affineScaleWeightKeys = new Set<string>();
+  const nonU32WeightKeys = new Set<string>();
+
   for (const filePath of shardPaths) {
-    if (await safetensorsHeaderHasUnsupportedQwen4Dtype(filePath, allowModelOptNvfp4)) return true;
+    const shard = await readSafetensorsHeader(filePath);
+    if (shard === null) continue;
+    const { header, dataBase, fileSize } = shard;
+    for (const [key, entry] of Object.entries(header)) {
+      if (key === '__metadata__' || !nonEmptyRecord(entry)) continue;
+      const dtype = typeof entry.dtype === 'string' ? entry.dtype : undefined;
+      if (dtype === undefined) continue;
+
+      if (UNSUPPORTED_QWEN4_SAFETENSORS_DTYPES.has(dtype)) {
+        if (allowModelOptNvfp4 && dtype === 'F8_E4M3' && isSupportedModelOptQwen4Fp8Tensor(key, header)) {
+          continue;
+        }
+        return true;
+      }
+
+      const canonicalKey = stripQwen4Prefix(key);
+
+      if (dtype === 'U8') {
+        if (allowModelOptNvfp4 && isSupportedModelOptQwen4U8Tensor(key)) {
+          continue;
+        }
+        if (!canonicalKey.endsWith('.scales')) {
+          return true;
+        }
+        const shape = parsePositive2DShape(entry.shape);
+        const byteLen = parseTensorByteLength(entry, dataBase, fileSize);
+        if (shape === null || byteLen === null) {
+          return true;
+        }
+        const expectedBytes = shape[0] * shape[1];
+        if (!Number.isSafeInteger(expectedBytes) || byteLen !== expectedBytes) {
+          return true;
+        }
+        const weightKey = `${canonicalKey.slice(0, -'.scales'.length)}.weight`;
+        if (mxfp8Scales.has(weightKey) || affineScaleWeightKeys.has(weightKey)) {
+          return true;
+        }
+        mxfp8Scales.set(weightKey, { shape, byteLen });
+        continue;
+      }
+
+      if (dtype === 'U32') {
+        if (!canonicalKey.endsWith('.weight')) {
+          return true;
+        }
+        if (u32Weights.has(canonicalKey) || nonU32WeightKeys.has(canonicalKey)) {
+          return true;
+        }
+        u32Weights.set(canonicalKey, {
+          shape: parsePositive2DShape(entry.shape),
+          byteLen: parseTensorByteLength(entry, dataBase, fileSize),
+        });
+        continue;
+      }
+
+      if (canonicalKey.endsWith('.weight')) {
+        if (u32Weights.has(canonicalKey)) {
+          return true;
+        }
+        nonU32WeightKeys.add(canonicalKey);
+      } else if (canonicalKey.endsWith('.scales') && AFFINE_SCALES_DTYPES.has(dtype)) {
+        const weightKey = `${canonicalKey.slice(0, -'.scales'.length)}.weight`;
+        if (mxfp8Scales.has(weightKey)) {
+          return true;
+        }
+        affineScaleWeightKeys.add(weightKey);
+      }
+    }
   }
+
+  for (const [weightKey, scales] of mxfp8Scales) {
+    const weight = u32Weights.get(weightKey);
+    if (weight === undefined || weight.shape === null || weight.byteLen === null) {
+      return true;
+    }
+    const [n, kU32] = weight.shape;
+    if (kU32 % 8 !== 0) {
+      return true;
+    }
+    const k = kU32 * 4;
+    const expectedWeightBytes = n * k;
+    if (
+      !Number.isSafeInteger(k) ||
+      !Number.isSafeInteger(expectedWeightBytes) ||
+      weight.byteLen !== expectedWeightBytes
+    ) {
+      return true;
+    }
+    const expectedScaleCols = k / 32;
+    if (scales.shape[0] !== n || scales.shape[1] !== expectedScaleCols) {
+      return true;
+    }
+    const expectedScaleBytes = n * expectedScaleCols;
+    if (!Number.isSafeInteger(expectedScaleBytes) || scales.byteLen !== expectedScaleBytes) {
+      return true;
+    }
+  }
+
+  for (const weightKey of u32Weights.keys()) {
+    if (mxfp8Scales.has(weightKey)) continue;
+    if (affineScaleWeightKeys.has(weightKey)) continue;
+    if (allowMlxAffine) continue;
+    return true;
+  }
+
   return false;
 }
 
@@ -595,7 +773,8 @@ async function resolveSupportedQwen4SafetensorsShards(modelDir: string, config: 
   const shards = await resolveQwen4SafetensorsShards(modelDir);
   if (shards === null) return null;
   const allowModelOptNvfp4 = isModelOptNvfp4Qwen4Config(config);
-  if (await hasUnsupportedQwen4SafetensorsWeights(shards, allowModelOptNvfp4)) return null;
+  const allowMlxAffine = isMlxAffineQwen4Config(config);
+  if (await hasUnsupportedQwen4SafetensorsWeights(shards, allowModelOptNvfp4, allowMlxAffine)) return null;
   return shards;
 }
 

@@ -455,7 +455,8 @@ mod cuda_graphs_guard {
     }
 
     /// RAII guard that temporarily disables MLX CUDA Graph capture for dynamic-shape
-    /// prefill passes and restores the previous state once the last active guard drops.
+    /// prefill passes or dynamic-topology batches and restores the previous state
+    /// once the last active guard drops.
     ///
     /// Complete no-op on Metal/CPU. Nested and out-of-order drops are reference-counted.
     pub struct CudaGraphsGuard {
@@ -476,6 +477,14 @@ mod cuda_graphs_guard {
                 },
             );
             Self { active: true }
+        }
+
+        /// Disable MLX CUDA Graph capture for dynamic-topology batches (e.g.
+        /// multi-lane speculative commit) whose combinatorial graph keys would
+        /// otherwise thrash MLX's CUDA graph cache.
+        #[allow(dead_code)]
+        pub fn disable_for_dynamic_batch() -> Self {
+            Self::disable_for_prefill()
         }
     }
 
@@ -637,7 +646,10 @@ pub fn cuda_graphs_disable_depth_for_test() -> usize {
 
 #[cfg(test)]
 mod tests {
-    use super::cuda_cache_clear_threshold_for;
+    use super::{
+        CUDA_GRAPHS_DISABLE_STATE, CudaGraphsGuard, cuda_cache_clear_threshold_for,
+        cuda_ops_available,
+    };
 
     #[test]
     fn cuda_cache_clear_threshold_scales_with_memory_headroom() {
@@ -672,5 +684,37 @@ mod tests {
             cuda_cache_clear_threshold_for(true, 64 * GIB),
             (8 * GIB) as f64
         );
+    }
+
+    #[test]
+    fn cuda_graphs_guard_disable_for_dynamic_batch_restores_state_and_nests() {
+        let initial = cuda_ops_available() && unsafe { mlx_sys::mlx_cuda_get_use_graphs() };
+        let g1 = CudaGraphsGuard::disable_for_dynamic_batch();
+        if cuda_ops_available() {
+            assert!(!unsafe { mlx_sys::mlx_cuda_get_use_graphs() });
+            assert_eq!(CUDA_GRAPHS_DISABLE_STATE.lock().unwrap().0, 1);
+        }
+        let g2 = CudaGraphsGuard::disable_for_dynamic_batch();
+        let g3 = CudaGraphsGuard::disable_for_prefill();
+        if cuda_ops_available() {
+            assert!(!unsafe { mlx_sys::mlx_cuda_get_use_graphs() });
+            assert_eq!(CUDA_GRAPHS_DISABLE_STATE.lock().unwrap().0, 3);
+        }
+        // Out-of-order drops keep graphs disabled until the final guard drops.
+        drop(g2);
+        if cuda_ops_available() {
+            assert!(!unsafe { mlx_sys::mlx_cuda_get_use_graphs() });
+            assert_eq!(CUDA_GRAPHS_DISABLE_STATE.lock().unwrap().0, 2);
+        }
+        drop(g1);
+        if cuda_ops_available() {
+            assert!(!unsafe { mlx_sys::mlx_cuda_get_use_graphs() });
+            assert_eq!(CUDA_GRAPHS_DISABLE_STATE.lock().unwrap().0, 1);
+        }
+        drop(g3);
+        if cuda_ops_available() {
+            assert_eq!(CUDA_GRAPHS_DISABLE_STATE.lock().unwrap().0, 0);
+            assert_eq!(unsafe { mlx_sys::mlx_cuda_get_use_graphs() }, initial);
+        }
     }
 }

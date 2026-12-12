@@ -1123,6 +1123,11 @@ pub trait HybridSchedulerBackend: PagedBackend + Sized {
             "scheduled verification commit is unavailable",
         ))
     }
+    /// Record that the in-flight scheduled verify wave failed GPU readback /
+    /// completion before [`Self::commit_scheduled_verify`] runs so backends
+    /// that mutated recurrent state in-place can quarantine affected lanes
+    /// before rolling back KV pages.
+    fn note_scheduled_verify_failed(&mut self, _seq_ids: &[SeqId], _reason: &str) {}
     /// Attempt a single-cycle solo verify-tree step (up to `max_nodes <= 16` nodes)
     /// when only one speculative decode row is active in the current scheduler step.
     ///
@@ -4880,27 +4885,13 @@ pub fn synchronize_default_and_maybe_clear_cache_checked(context: &str) -> Resul
 }
 
 fn synchronize_default_and_maybe_clear_cache_checked_impl(context: &str) -> Result<()> {
-    if crate::accelerator::cuda_ops_available() {
-        let res = crate::array::memory::synchronize_checked(context);
-        if res.is_err()
-            || crate::array::get_cache_memory()
-                > crate::accelerator::cuda_cache_clear_threshold_bytes()
-        {
-            crate::array::clear_cache();
-        }
-        res
-    } else if crate::accelerator::metal_ops_available() {
-        let res = crate::array::memory::synchronize_checked(context);
-        if res.is_err() {
-            crate::array::clear_cache();
-        } else {
-            let threshold = crate::accelerator::metal_cache_clear_threshold_bytes() as u64;
-            crate::array::trim_cache_if_above(threshold, threshold / 2);
-        }
-        res
+    let res = crate::array::memory::synchronize_checked(context);
+    if res.is_err() {
+        crate::array::clear_cache();
     } else {
-        crate::array::memory::synchronize_and_clear_cache_checked(context)
+        crate::array::soft_trim_cache(crate::array::SoftTrimPhase::Prefill);
     }
+    res
 }
 
 /// Zero-sort single-row device sampling on Metal via `mlx_dflash2_sampled_rows`

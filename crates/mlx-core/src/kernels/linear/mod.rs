@@ -11,6 +11,39 @@ use crate::array::MxArray;
 
 pub(crate) use common::intern_kquant_mode;
 
+/// MXFP8 dense prefill mode selector (`MLX_MXFP8_PREFILL_MODE`).
+#[repr(i32)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Mxfp8PrefillMode {
+    Auto = 0,
+    Bf16Tc = 1,
+    CublasMxfp8 = 2,
+}
+
+/// Dense MXFP8 small-M matmul (`M in 1..=32`, `K >= 32`, `K % 32 == 0`, BF16 -> BF16) on CUDA.
+#[inline]
+pub fn mxfp8_few(x: &MxArray, w: &MxArray, scales: &MxArray) -> Result<Option<MxArray>> {
+    match active_backend() {
+        ActiveBackend::CudaGpu => cuda::mxfp8_few(x, w, scales),
+        ActiveBackend::MetalGpu | ActiveBackend::Cpu => Ok(None),
+    }
+}
+
+/// Dense MXFP8 prefill matmul (`CublasQQMM` FP8×FP8 or exact BF16 TC MMA) on CUDA.
+#[inline]
+pub fn mxfp8_prefill(
+    x: &MxArray,
+    w: &MxArray,
+    scales: &MxArray,
+    swizzled_scales: Option<&MxArray>,
+    mode: Mxfp8PrefillMode,
+) -> Result<Option<MxArray>> {
+    match active_backend() {
+        ActiveBackend::CudaGpu => cuda::mxfp8_prefill(x, w, scales, swizzled_scales, mode),
+        ActiveBackend::MetalGpu | ActiveBackend::Cpu => Ok(None),
+    }
+}
+
 /// Small-row (`M in 1..=16`) BF16 GEMM (`X @ W^T`) fast path.
 #[inline]
 pub(crate) fn bf16_matmul_few(

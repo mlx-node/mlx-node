@@ -190,7 +190,7 @@ describe('runFirstRunWizard', () => {
         sparkCalls[0]!.choices.map((c) => c.value),
         `${platform} spark`,
       ).toEqual(['Qwen4-35B-A3B', 'Inkling-2-Mini', 'Qwen3.8-27B', 'Qwen3.8-Flash-Next', 'Hy4-flash']);
-      expect(sparkCalls[0]!.choices[0]!.name, `${platform} spark`).toContain('Qwen4-35B-A3B (~46.9 GB)');
+      expect(sparkCalls[0]!.choices[0]!.name, `${platform} spark`).toContain('Qwen4-35B-A3B (~45.1 GB)');
 
       const { io: cpuIo, selectCalls: cpuCalls } = makeIO();
       await runFirstRunWizard({

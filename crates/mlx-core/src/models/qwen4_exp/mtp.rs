@@ -224,6 +224,13 @@ struct Pending {
     tokens: Vec<u32>,
     taps: Option<super::decoder::TappedRows>,
     logits: MxArray,
+    /// True when the CUDA deferred verify wave mutated this lane's GDN state
+    /// in-place (`S_pre -> S_settled`) and cleared its prior replay tape.
+    cuda_gdn_in_place_mutated: bool,
+    /// Populated by the scheduler if GPU readback / completion of this wave
+    /// failed before `commit_mtp` runs so mutated lanes are quarantined even
+    /// if CUDA's sticky error was cleared by the failed readback.
+    verify_failed_reason: Option<String>,
 }
 #[derive(Default)]
 pub struct State {
@@ -1369,6 +1376,8 @@ impl Inner {
                                 tokens: row.tokens.clone(),
                                 taps,
                                 logits: logits.clone(),
+                                cuda_gdn_in_place_mutated: false,
+                                verify_failed_reason: None,
                             },
                         );
                     }
@@ -1429,6 +1438,8 @@ impl Inner {
                 }
                 return Err(error);
             }
+            let init_pending_gdn_counts: Vec<usize> =
+                vlanes.iter().map(|l| l.state.pending_gdn_count()).collect();
             let result = if greedy_argmax {
                 self.decoder.verify_lanes_greedy(&mut vlanes, capture_taps)
             } else {
@@ -1436,10 +1447,14 @@ impl Inner {
             };
             match result {
                 Ok(logits) => {
-                    for (lane, row) in vlanes.into_iter().zip(rows) {
+                    for ((lane, row), init_pending_cnt) in
+                        vlanes.into_iter().zip(rows).zip(init_pending_gdn_counts)
+                    {
                         let mut ticket = lane.ticket.ok_or_else(|| {
                             Error::from_reason("Qwen4 verify_lanes did not produce a lane ticket")
                         })?;
+                        let cuda_gdn_in_place_mutated =
+                            lane.state.pending_gdn_count() < init_pending_cnt;
                         let base_pos = ticket.base_history_len;
                         let taps = ticket.taps.take();
                         self.rows.insert(lane.seq, lane.state);
@@ -1451,6 +1466,8 @@ impl Inner {
                                 tokens: row.tokens.clone(),
                                 taps,
                                 logits: logits.clone(),
+                                cuda_gdn_in_place_mutated,
+                                verify_failed_reason: None,
                             },
                         );
                     }
@@ -1489,6 +1506,7 @@ impl Inner {
                 state,
                 ticket: None,
             }];
+            let init_pending_cnt = vlanes[0].state.pending_gdn_count();
             let res = if greedy_argmax {
                 self.decoder.verify_lanes_greedy(&mut vlanes, capture_taps)
             } else {
@@ -1500,6 +1518,8 @@ impl Inner {
                     let mut ticket = lane.ticket.ok_or_else(|| {
                         Error::from_reason("Qwen4 verify_lanes did not produce a lane ticket")
                     })?;
+                    let cuda_gdn_in_place_mutated =
+                        lane.state.pending_gdn_count() < init_pending_cnt;
                     let base_pos = ticket.base_history_len;
                     let taps = ticket.taps.take();
                     self.rows.insert(lane.seq, lane.state);
@@ -1511,6 +1531,8 @@ impl Inner {
                             tokens: row.tokens.clone(),
                             taps,
                             logits: batch_logits.clone(),
+                            cuda_gdn_in_place_mutated,
+                            verify_failed_reason: None,
                         },
                     );
                     logits.push(batch_logits);
@@ -1530,6 +1552,16 @@ impl Inner {
             MxArray::concatenate_many(logits.iter().collect(), Some(0))
         }
     }
+    pub(super) fn note_mtp_verify_failed(&mut self, seq_ids: &[u32], reason: &str) {
+        for &seq_id in seq_ids {
+            if let Some(pending) = self.mtp.pending.get_mut(&seq_id)
+                && pending.verify_failed_reason.is_none()
+            {
+                pending.verify_failed_reason = Some(reason.to_string());
+            }
+        }
+    }
+
     pub fn commit_mtp(&mut self, rows: &[ScheduledVerifyCommit]) -> Result<Vec<Result<()>>> {
         // Close the verify wave timer BEFORE the per-row commit loop so
         // `prepare_commit`, `cell_from_prepared_commit`, `rollback_last_tokens`,
@@ -1565,6 +1597,45 @@ impl Inner {
         let mut committed_taps = Vec::new();
         let mut synced = false;
         let mut any_checkpoint_queued = false;
+        // Retain the first GPU completion / readback failure observed for this
+        // wave BEFORE applying any row ticket: either reported by the scheduler
+        // via `note_mtp_verify_failed`, or detected up-front via checked
+        // completion whenever any in-place GDN-mutated row rolls back with
+        // `keep == 0` (regardless of row order in a mixed wave).
+        let mut wave_completion_err: Option<String> = rows.iter().find_map(|row| {
+            self.mtp
+                .pending
+                .get(&row.seq_id)
+                .and_then(|p| p.verify_failed_reason.clone())
+        });
+        if wave_completion_err.is_none()
+            && let Some(logits_arr) = rows.iter().find_map(|row| {
+                (row.keep == 0).then(|| {
+                    self.mtp
+                        .pending
+                        .get(&row.seq_id)
+                        .filter(|p| p.cuda_gdn_in_place_mutated)
+                        .map(|p| p.logits.clone())
+                })?
+            })
+        {
+            let check_res = if !unsafe { mlx_sys::mlx_array_is_available(logits_arr.as_raw_ptr()) }
+            {
+                MxArray::eval_arrays_with_context(
+                    &[&logits_arr],
+                    "qwen4::mtp::commit_zero_keep_eval",
+                )
+                .and_then(|()| {
+                    crate::array::memory::synchronize_checked("qwen4::mtp::commit_zero_keep_sync")
+                })
+            } else {
+                crate::array::memory::synchronize_checked("qwen4::mtp::commit_zero_keep_sync")
+            };
+            synced = true;
+            if let Err(err) = check_res {
+                wave_completion_err = Some(err.reason);
+            }
+        }
         let direct_identity_ready = self
             .decoder
             .weights
@@ -1573,7 +1644,7 @@ impl Inner {
             results.push((|| {
                 // Phase 1: validate pending transaction & `row.keep` BEFORE
                 // removing `pending`, rolling back paged KV, or mutating decoder.
-                let (tokens_len, needs_sync) = {
+                let (tokens_len, needs_sync, gdn_in_place_mutated, row_verify_failed) = {
                     let pending = self.mtp.pending.get(&row.seq_id).ok_or_else(|| {
                         Error::from_reason("Qwen4 verifier commit has no transaction")
                     })?;
@@ -1584,16 +1655,42 @@ impl Inner {
                     }
                     let needs_sync = !synced
                         && !unsafe { mlx_sys::mlx_array_is_available(pending.logits.as_raw_ptr()) };
-                    (pending.tokens.len(), needs_sync)
+                    (
+                        pending.tokens.len(),
+                        needs_sync,
+                        pending.cuda_gdn_in_place_mutated,
+                        pending.verify_failed_reason.clone(),
+                    )
                 };
                 if self.decoder.paged.is_none() {
                     return Err(Error::from_reason(
                         "Qwen4 verifier commit has no paged cache",
                     ));
                 }
-                // Rollback safety: if the caller did not already evaluate the
-                // lazy verify logits (e.g. direct test or abort), drain GPU
-                // before rolling back KV blocks or restoring state.
+                // Rollback safety: if this wave failed GPU readback/completion
+                // (reported by scheduler or detected up-front above), quarantine
+                // every in-place GDN-mutated lane before applying any ticket.
+                if gdn_in_place_mutated
+                    && let Some(err_reason) =
+                        row_verify_failed.or_else(|| wave_completion_err.clone())
+                {
+                    if !synced {
+                        crate::array::synchronize();
+                        synced = true;
+                    }
+                    let _ = self.activate_paged_seq(row.seq_id);
+                    if let Some(adapter) = self.decoder.paged.as_mut() {
+                        let _ = adapter.rollback_last_tokens(tokens_len as u32);
+                    }
+                    self.mtp.pending.remove(&row.seq_id);
+                    self.decoder.clear_active_gdn_caches();
+                    self.sync_saved_history_from_decoder();
+                    let reason =
+                        format!("commit_mtp rollback after failed CUDA GDN wave: {err_reason}");
+                    self.decoder
+                        .mark_tree_commit_failed(row.seq_id, reason.clone());
+                    return Err(Error::from_reason(reason));
+                }
                 if needs_sync {
                     crate::array::synchronize();
                     synced = true;

@@ -44,10 +44,14 @@ const FLOAT_TAGS: ReadonlyMap<string, string> = new Map([
   ['MXFP4_MOE', 'MXFP4_MOE'],
   ['SPARK-4BIT', 'SPARK-4Bit'],
   ['SPARK-4BIT-FAST', 'SPARK-4Bit-Fast'],
+  ['NVFP4-MXFP8', 'NVFP4-MXFP8'],
+  ['MXFP8-NVFP4', 'MXFP8-NVFP4'],
 ]);
 const COMPOUND_TAGS: ReadonlyArray<readonly [readonly string[], string]> = [
   [['SPARK', '4BIT', 'FAST'], 'SPARK-4Bit-Fast'],
   [['SPARK', '4BIT'], 'SPARK-4Bit'],
+  [['NVFP4', 'MXFP8'], 'NVFP4-MXFP8'],
+  [['MXFP8', 'NVFP4'], 'MXFP8-NVFP4'],
 ];
 const DTYPE_TAGS: ReadonlySet<string> = new Set(['BF16', 'F16', 'F32']);
 const TAG_FAMILIES: ReadonlyArray<readonly [string, readonly string[]]> = [

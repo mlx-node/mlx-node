@@ -91,6 +91,10 @@ pub const COMPACT_METAL_TREE_SLOPE_RATIO_SPARSE_LONG: f64 = 0.060;
 /// Cold-start solo-tree marginal-cost ratio for compact Metal MoE in the
 /// very-long-context sparse QSA + indexer regime (`> 65536`, e.g. 100K-200K).
 pub const COMPACT_METAL_TREE_SLOPE_RATIO_SPARSE_XLONG: f64 = 0.055;
+/// Cold-start solo-tree marginal-cost ratio (`slope / base ≈ 0.065`) for
+/// compact CUDA MoE checkpoints (`num_experts <= 256 && top_k <= 8`, e.g.
+/// Qwen4-35B-A3B NVFP4 / GGUF on CUDA).
+pub const CUDA_COMPACT_TREE_SLOPE_RATIO: f64 = CUDA_COMPACT_SLOPE_PER_ROW_MS / CUDA_COMPACT_BASE_MS;
 /// Number of context-length regimes for lane-1 solo Metal verify-tree calibration:
 /// - Bucket 0 (`<= 2048`): dense QSA regime.
 /// - Bucket 1 (`2049..=16384`): mid-context sparse QSA regime.
@@ -419,8 +423,9 @@ impl TreeCtxBucket {
     }
 }
 
-/// Cached env overrides for solo Metal `TreeCostModel` (evaluated once via
-/// `OnceLock` in production; read live in tests so env-var sweeps stay exact).
+/// Cached env overrides for `TreeCostModel` (evaluated once via `OnceLock` in
+/// production; read live or from a thread-local test hook in tests so env-var
+/// sweeps stay exact and thread-safe).
 #[derive(Clone, Copy, Debug)]
 struct TreeCostEnvOverrides {
     base_ms: Option<f64>,
@@ -429,21 +434,45 @@ struct TreeCostEnvOverrides {
     bucketed: Option<bool>,
 }
 
+#[cfg(any(test, feature = "test-hooks"))]
+thread_local! {
+    static TEST_TREE_COST_ENV_OVERRIDE: std::cell::Cell<Option<TreeCostEnvOverrides>> =
+        const { std::cell::Cell::new(None) };
+}
+
+/// Temporarily inject parsed `MLX_QWEN4_TREE_*` env overrides on the current
+/// thread for deterministic, race-free unit tests without mutating process env.
+#[cfg(any(test, feature = "test-hooks"))]
+pub fn with_tree_cost_env_for_test<T>(vars: &[(&str, &str)], f: impl FnOnce() -> T) -> T {
+    struct Guard(Option<TreeCostEnvOverrides>);
+    impl Drop for Guard {
+        fn drop(&mut self) {
+            TEST_TREE_COST_ENV_OVERRIDE.with(|c| c.set(self.0));
+        }
+    }
+    let parsed = TreeCostEnvOverrides::read_with(|key| {
+        vars.iter()
+            .rev()
+            .find(|(k, _)| *k == key)
+            .map(|(_, v)| (*v).to_string())
+    });
+    let prev = TEST_TREE_COST_ENV_OVERRIDE.with(|c| c.replace(Some(parsed)));
+    let _guard = Guard(prev);
+    f()
+}
+
 impl TreeCostEnvOverrides {
-    fn read_live() -> Self {
-        let base_ms = std::env::var("MLX_QWEN4_TREE_COST_BASE")
-            .ok()
+    fn read_with(get: impl Fn(&str) -> Option<String>) -> Self {
+        let base_ms = get("MLX_QWEN4_TREE_COST_BASE")
             .and_then(|v| v.trim().parse::<f64>().ok())
             .filter(|v| v.is_finite() && *v >= 0.0);
-        let slope_ms = std::env::var("MLX_QWEN4_TREE_COST_SLOPE")
-            .ok()
+        let slope_ms = get("MLX_QWEN4_TREE_COST_SLOPE")
             .and_then(|v| v.trim().parse::<f64>().ok())
             .filter(|v| v.is_finite() && *v > 0.0);
-        let min_nodes = std::env::var("MLX_QWEN4_TREE_MIN_NODES")
-            .ok()
+        let min_nodes = get("MLX_QWEN4_TREE_MIN_NODES")
             .and_then(|v| v.trim().parse::<usize>().ok())
             .map(|n| n.clamp(1, crate::models::qwen3_5::verify_tree::MAX_TREE_NODES));
-        let bucketed = std::env::var("MLX_QWEN4_TREE_BUCKETED").ok().and_then(|v| {
+        let bucketed = get("MLX_QWEN4_TREE_BUCKETED").and_then(|v| {
             let t = v.trim();
             if t.eq_ignore_ascii_case("0")
                 || t.eq_ignore_ascii_case("false")
@@ -469,9 +498,16 @@ impl TreeCostEnvOverrides {
         }
     }
 
+    fn read_live() -> Self {
+        Self::read_with(|key| std::env::var(key).ok())
+    }
+
     fn get() -> Self {
         #[cfg(any(test, feature = "test-hooks"))]
         {
+            if let Some(ov) = TEST_TREE_COST_ENV_OVERRIDE.with(std::cell::Cell::get) {
+                return ov;
+            }
             Self::read_live()
         }
         #[cfg(not(any(test, feature = "test-hooks")))]
@@ -481,9 +517,12 @@ impl TreeCostEnvOverrides {
         }
     }
 
-    #[cfg(not(any(test, feature = "test-hooks")))]
+    fn has_cost_pin(&self) -> bool {
+        self.base_ms.is_some() || self.slope_ms.is_some()
+    }
+
     fn has_any_cost_override(&self) -> bool {
-        self.base_ms.is_some() || self.slope_ms.is_some() || self.min_nodes.is_some()
+        self.has_cost_pin() || self.min_nodes.is_some()
     }
 }
 
@@ -527,12 +566,8 @@ impl Default for WaveCostModel {
 }
 
 impl WaveCostModel {
-    fn storage_max_rows_for_lanes(lanes: usize) -> usize {
-        if lanes == 1 {
-            MAX_WAVE_ROWS
-        } else {
-            (lanes * MAX_ROWS_PER_LANE).min(MAX_WAVE_ROWS)
-        }
+    fn storage_max_rows_for_lanes(_lanes: usize) -> usize {
+        MAX_WAVE_ROWS
     }
 
     /// Runtime wave row ceiling for this model's backend.
@@ -613,7 +648,12 @@ impl WaveCostModel {
 
     #[inline]
     fn is_compact_metal_moe(&self) -> bool {
-        is_compact_metal_moe_geometry(self.num_experts, self.top_k)
+        !self.cuda && is_compact_metal_moe_geometry(self.num_experts, self.top_k)
+    }
+
+    #[inline]
+    fn is_compact_cuda_moe(&self) -> bool {
+        self.cuda && is_compact_metal_moe_geometry(self.num_experts, self.top_k)
     }
 
     #[inline]
@@ -625,8 +665,20 @@ impl WaveCostModel {
                 2 => COMPACT_METAL_TREE_SLOPE_RATIO_SPARSE_LONG,
                 _ => COMPACT_METAL_TREE_SLOPE_RATIO_SPARSE_XLONG,
             }
+        } else if self.is_compact_cuda_moe() {
+            CUDA_COMPACT_TREE_SLOPE_RATIO
         } else {
             DEFAULT_TREE_SLOPE_RATIO
+        }
+    }
+
+    #[inline]
+    fn propose_ms_for_tree(&self, propose_lanes: usize) -> f64 {
+        let p = propose_lanes.clamp(1, MAX_LANES);
+        if p == 1 && self.lane1_propose_count > 0 {
+            self.lane1_propose_ema_ms
+        } else {
+            self.propose_ms[p]
         }
     }
 
@@ -640,11 +692,7 @@ impl WaveCostModel {
     ) -> crate::models::qwen3_5::verify_tree::TreeCostModel {
         let bucket_idx = tree_ctx_bucket(ctx_len);
         let bucket = &self.tree_ctx_buckets[bucket_idx];
-        let p1 = if self.lane1_propose_count > 0 {
-            self.lane1_propose_ema_ms
-        } else {
-            self.propose_ms[1]
-        };
+        let p1 = self.propose_ms_for_tree(1);
         let prior_ratio = self.tree_slope_prior_ratio_for_bucket(bucket_idx);
 
         let mut min_t = usize::MAX;
@@ -728,32 +776,137 @@ impl WaveCostModel {
             base_ms: base,
             slope_ms: slope,
             min_nodes,
-            bucketed: false,
+            bucketed: self.cuda,
         }
+    }
+
+    /// Fit a per-lane `TreeCostModel` for a VerifyTree wave of `verify_lanes`
+    /// active verified lanes (`1..=MAX_LANES`) and `propose_lanes` speculative
+    /// draft-proposed lanes (`1..=MAX_LANES`, clamped) at context length `ctx_len`.
+    ///
+    /// - At `verify_lanes <= 1`, delegates to [`Self::fit_tree_cost_model_for_ctx`].
+    /// - At `verify_lanes >= 2`, fits the live verify curve for `verify_lanes`
+    ///   from `wave_ctx_buckets[wave_ctx_bucket(ctx_len)]` (weighted OLS once
+    ///   observed widths span `>= MIN_WAVE_SLOPE_SPAN`, or load-ratio-scaled
+    ///   cold prior before that), adds the proposal cost estimate for
+    ///   `propose_lanes` (so mixed speculative + AR waves use `propose_ms` for
+    ///   `spec_indices.len()` rather than `num_lanes`), and maps it to the
+    ///   per-lane throughput optimum:
+    ///   `base_eff = (verify_base + propose_ms(propose_lanes)) / verify_lanes`,
+    ///   `slope_eff = slope`.
+    pub fn fit_tree_cost_model_for_wave_ctx(
+        &self,
+        verify_lanes: usize,
+        propose_lanes: usize,
+        ctx_len: usize,
+    ) -> crate::models::qwen3_5::verify_tree::TreeCostModel {
+        if verify_lanes <= 1 {
+            return self.fit_tree_cost_model_for_ctx(ctx_len);
+        }
+        let l = verify_lanes.min(MAX_LANES);
+        let bucket_idx = wave_ctx_bucket(ctx_len);
+        let max_rows = Self::storage_max_rows_for_lanes(l);
+        let propose_p = self.propose_ms_for_tree(propose_lanes);
+
+        let (verify_base, slope) = if let Some((obs_base, fitted_slope, ..)) =
+            self.fit_wave_line_for_bucket(bucket_idx, l, max_rows)
+        {
+            (obs_base, fitted_slope)
+        } else {
+            let t_lo = l;
+            let t_hi = (l * MAX_ROWS_PER_LANE).min(max_rows).max(t_lo + 1);
+            let p_lo = self.base_prior(l, t_lo);
+            let p_hi = self.base_prior(l, t_hi);
+            let prior_slope = ((p_hi - p_lo) / ((t_hi - t_lo) as f64)).max(0.05);
+            let prior_base = (p_lo - prior_slope * (t_lo as f64)).max(1.0);
+
+            let bucket = &self.wave_ctx_buckets[bucket_idx];
+            let step = bucket.wave_step[l];
+            let mut w_sum = 0.0f64;
+            let mut wv_sum = 0.0f64;
+            let mut wp_sum = 0.0f64;
+            for t in 1..=max_rows {
+                let count = bucket.obs_count[l][t];
+                if count == 0 {
+                    continue;
+                }
+                let staleness = wave_staleness_factor(step, bucket.obs_step[l][t]);
+                let w = f64::from(count.min(8)) * staleness;
+                w_sum += w;
+                wv_sum += w * bucket.obs_ema_ms[l][t];
+                wp_sum += w * self.base_prior(l, t);
+            }
+            let load_ratio = if w_sum > 0.0 && wp_sum > MIN_SAMPLE_MS {
+                (wv_sum / wp_sum).clamp(PROPAGATE_MIN_RATIO, PROPAGATE_MAX_RATIO)
+            } else {
+                1.0
+            };
+            (
+                (prior_base * load_ratio).max(1.0),
+                (prior_slope * load_ratio).max(0.05),
+            )
+        };
+
+        let wave_base = verify_base + propose_p;
+        let base_eff = (wave_base / (l as f64)).max(1.0);
+        let slope_eff = slope.max(0.05);
+        let min_nodes =
+            crate::models::qwen3_5::verify_tree::TreeCostModel::QWEN4_MOE_DEFAULT.min_nodes;
+        crate::models::qwen3_5::verify_tree::TreeCostModel {
+            base_ms: base_eff,
+            slope_ms: slope_eff,
+            min_nodes,
+            bucketed: self.cuda,
+        }
+    }
+
+    /// Fit a per-lane `TreeCostModel` for a homogeneous VerifyTree wave of
+    /// `lanes` active lanes (`verify_lanes == propose_lanes == lanes`) at
+    /// context length `ctx_len`.
+    pub fn fit_tree_cost_model_for_lanes_ctx(
+        &self,
+        lanes: usize,
+        ctx_len: usize,
+    ) -> crate::models::qwen3_5::verify_tree::TreeCostModel {
+        self.fit_tree_cost_model_for_wave_ctx(lanes, lanes, ctx_len)
+    }
+
+    /// Whether the caller explicitly pinned `MLX_QWEN4_TREE_COST_BASE` or
+    /// `MLX_QWEN4_TREE_COST_SLOPE` (disables online CUDA VerifyTree cost-model
+    /// updates so manual sweeps stay static and deterministic).
+    pub fn tree_cost_model_has_cost_env_override() -> bool {
+        TreeCostEnvOverrides::get().has_cost_pin()
     }
 
     /// Whether the caller explicitly pinned any `MLX_QWEN4_TREE_COST_*` or
     /// `MLX_QWEN4_TREE_MIN_NODES` env override (disables automatic early-width
     /// exploration probes so manual sweeps stay deterministic).
-    pub(super) fn tree_cost_model_has_env_override() -> bool {
-        #[cfg(any(test, feature = "test-hooks"))]
-        {
-            [
-                "MLX_QWEN4_TREE_COST_BASE",
-                "MLX_QWEN4_TREE_COST_SLOPE",
-                "MLX_QWEN4_TREE_MIN_NODES",
-            ]
-            .iter()
-            .any(|var| {
-                std::env::var(var)
-                    .ok()
-                    .is_some_and(|v| !v.trim().is_empty())
-            })
+    pub fn tree_cost_model_has_env_override() -> bool {
+        TreeCostEnvOverrides::get().has_any_cost_override()
+    }
+
+    /// Record a CUDA VerifyTree proposal wall-time observation unless cost
+    /// parameters are pinned via `MLX_QWEN4_TREE_COST_*`.
+    pub fn observe_cuda_tree_propose(&mut self, lanes: usize, elapsed_ms: f64) {
+        if Self::tree_cost_model_has_cost_env_override() {
+            return;
         }
-        #[cfg(not(any(test, feature = "test-hooks")))]
-        {
-            TreeCostEnvOverrides::get().has_any_cost_override()
+        self.observe_propose(lanes, elapsed_ms);
+    }
+
+    /// Record a CUDA VerifyTree verify wall-time observation unless cost
+    /// parameters are pinned via `MLX_QWEN4_TREE_COST_*`.
+    pub fn observe_cuda_tree_verify(
+        &mut self,
+        lanes: usize,
+        total_rows: usize,
+        elapsed_ms: f64,
+        ctx_len: usize,
+    ) {
+        if Self::tree_cost_model_has_cost_env_override() {
+            return;
         }
+        self.observe_verify_ctx(lanes, total_rows, elapsed_ms, ctx_len);
     }
 
     /// Lightweight early-width probe hint for solo Metal verify trees in bucket 0.
@@ -818,14 +971,28 @@ impl WaveCostModel {
         self.tree_cost_model_for_ctx(0)
     }
 
-    /// Build a live-calibrated `TreeCostModel` for Metal solo verify trees at
+    /// Build a live-calibrated `TreeCostModel` for solo verify trees at
     /// context length `ctx_len` (zero hardcoded GPU core counts; respects
     /// `MLX_QWEN4_TREE_COST_*` env overrides).
     pub(super) fn tree_cost_model_for_ctx(
         &self,
         ctx_len: usize,
     ) -> crate::models::qwen3_5::verify_tree::TreeCostModel {
-        let mut model = self.fit_tree_cost_model_for_ctx(ctx_len);
+        self.tree_cost_model_for_lanes_ctx(1, ctx_len)
+    }
+
+    /// Build a live-calibrated per-lane `TreeCostModel` for a VerifyTree wave
+    /// of `verify_lanes` active verified lanes and `propose_lanes` speculative
+    /// draft-proposed lanes at context length `ctx_len`, applying any explicit
+    /// `MLX_QWEN4_TREE_COST_*` / `MLX_QWEN4_TREE_MIN_NODES` /
+    /// `MLX_QWEN4_TREE_BUCKETED` env overrides.
+    pub fn tree_cost_model_for_wave_ctx(
+        &self,
+        verify_lanes: usize,
+        propose_lanes: usize,
+        ctx_len: usize,
+    ) -> crate::models::qwen3_5::verify_tree::TreeCostModel {
+        let mut model = self.fit_tree_cost_model_for_wave_ctx(verify_lanes, propose_lanes, ctx_len);
         let env = TreeCostEnvOverrides::get();
         if let Some(base_ms) = env.base_ms {
             model.base_ms = base_ms;
@@ -840,6 +1007,18 @@ impl WaveCostModel {
             model.bucketed = bucketed;
         }
         model
+    }
+
+    /// Build a live-calibrated per-lane `TreeCostModel` for a homogeneous
+    /// VerifyTree wave of `lanes` active lanes at context length `ctx_len`,
+    /// applying any explicit `MLX_QWEN4_TREE_COST_*` / `MLX_QWEN4_TREE_MIN_NODES`
+    /// / `MLX_QWEN4_TREE_BUCKETED` env overrides.
+    pub fn tree_cost_model_for_lanes_ctx(
+        &self,
+        lanes: usize,
+        ctx_len: usize,
+    ) -> crate::models::qwen3_5::verify_tree::TreeCostModel {
+        self.tree_cost_model_for_wave_ctx(lanes, lanes, ctx_len)
     }
 
     #[cfg(any(test, feature = "test-hooks"))]

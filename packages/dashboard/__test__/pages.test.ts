@@ -4508,11 +4508,11 @@ describe('Models page — the Install affordance', () => {
       expect(posts(failCalls, '/downloads')).toEqual([{ slug: SLUG }]);
     });
 
-    it('renders the Qwen4-35B-A3B download card with UD-Q6_K/UD-Q4_K_XL on darwin, discrete CUDA, and NVFP4 default on Spark', async () => {
+    it('renders the Qwen4-35B-A3B download card with UD-Q6_K/UD-Q4_K_XL on darwin, discrete CUDA, and NVFP4-MXFP8 default on Spark', async () => {
       const qwen4Entry = MODEL_CATALOG.find((item) => item.label === 'Qwen4-35B-A3B')!;
       const qwen4Q6Build = qwen4Entry.builds.find((b) => b.id === 'UD-Q6_K')!;
       const qwen4GgufBuild = qwen4Entry.builds.find((b) => b.id === 'UD-Q4_K_XL')!;
-      const qwen4Nvfp4Build = qwen4Entry.builds.find((b) => b.id === 'NVFP4')!;
+      const qwen4Nvfp4Build = qwen4Entry.builds.find((b) => b.id === 'NVFP4-MXFP8')!;
       const qwen4Draft = qwen4Entry.draft!;
       const makeBuildItem = (build: typeof qwen4GgufBuild, slug: string) => ({
         id: build.id,
@@ -4566,7 +4566,7 @@ describe('Models page — the Install affordance', () => {
         builds: [
           makeBuildItem(qwen4Q6Build, 'qwen4-35b-a3b-gguf-ud-q6_k'),
           makeBuildItem(qwen4GgufBuild, 'qwen4-35b-a3b-gguf'),
-          makeBuildItem(qwen4Nvfp4Build, 'qwen4-35b-a3b-nvfp4'),
+          makeBuildItem(qwen4Nvfp4Build, 'qwen4-35b-a3b-nvfp4-mxfp8'),
         ],
       };
 
@@ -4623,7 +4623,7 @@ describe('Models page — the Install affordance', () => {
       };
       resetHost();
 
-      // Discrete CUDA (isUnifiedMemory: false, >=64 GiB RAM): UD-Q6_K remains default builds[0], UD-Q4_K_XL and NVFP4 are selectable.
+      // Discrete CUDA (isUnifiedMemory: false, >=64 GiB RAM): UD-Q6_K remains default builds[0], UD-Q4_K_XL and NVFP4-MXFP8 are selectable.
       serveJobs(
         {
           '/models': { models: [], companions: [], warnings: [], dir: '/models' },
@@ -4646,14 +4646,18 @@ describe('Models page — the Install affordance', () => {
       const discreteCard = mounted.container.querySelector('[data-model="qwen4-35b-a3b-gguf-ud-q6_k"]');
       expect(discreteCard).not.toBeNull();
       expect(discreteCard!.getAttribute('data-build')).toBe('qwen4-35b-a3b-gguf-ud-q6_k');
-      expect(discreteCard!.textContent).toContain('UD-Q6_K');
-      expect(discreteCard!.textContent).toContain('UD-Q4_K_XL');
-      expect(discreteCard!.textContent).toContain('NVFP4');
+      const discreteSegments = [
+        ...discreteCard!
+          .querySelector('[role="group"][aria-label="Build of Qwen4-35B-A3B"]')!
+          .querySelectorAll<HTMLButtonElement>('button[data-value]'),
+      ];
+      expect(discreteSegments.map((el) => el.textContent?.trim())).toEqual(['UD-Q6_K', 'UD-Q4_K_XL', 'NVFP4-MXFP8']);
+      expect(discreteSegments[0]!.getAttribute('aria-pressed')).toBe('true');
 
       resetHost();
 
-      // Unified-memory CUDA (DGX Spark / RTX Spark): NVFP4 is promoted to builds[0] and installed by default,
-      // while UD-Q4_K_XL and UD-Q6_K remain selectable.
+      // Unified-memory CUDA (DGX Spark / RTX Spark): NVFP4-MXFP8 is promoted to builds[0] and installed by default,
+      // while UD-Q6_K and UD-Q4_K_XL remain selectable in exact order.
       const sparkCalls = serveJobs(
         {
           '/models': { models: [], companions: [], warnings: [], dir: '/models' },
@@ -4686,16 +4690,20 @@ describe('Models page — the Install affordance', () => {
         text.includes(qwen4Entry.label),
       );
       await settle();
-      const sparkCard = mounted.container.querySelector('[data-model="qwen4-35b-a3b-nvfp4"]');
+      const sparkCard = mounted.container.querySelector('[data-model="qwen4-35b-a3b-nvfp4-mxfp8"]');
       expect(sparkCard).not.toBeNull();
-      expect(sparkCard!.getAttribute('data-build')).toBe('qwen4-35b-a3b-nvfp4');
-      expect(sparkCard!.textContent).toContain('NVFP4');
-      expect(sparkCard!.textContent).toContain('UD-Q4_K_XL');
-      expect(sparkCard!.textContent).toContain('UD-Q6_K');
-      await act(async () => buttonNamed(sparkCard!, 'Install NVFP4').click());
+      expect(sparkCard!.getAttribute('data-build')).toBe('qwen4-35b-a3b-nvfp4-mxfp8');
+      const sparkSegments = [
+        ...sparkCard!
+          .querySelector('[role="group"][aria-label="Build of Qwen4-35B-A3B"]')!
+          .querySelectorAll<HTMLButtonElement>('button[data-value]'),
+      ];
+      expect(sparkSegments.map((el) => el.textContent?.trim())).toEqual(['NVFP4-MXFP8', 'UD-Q6_K', 'UD-Q4_K_XL']);
+      expect(sparkSegments[0]!.getAttribute('aria-pressed')).toBe('true');
+      await act(async () => buttonNamed(sparkCard!, 'Install NVFP4-MXFP8').click());
       await waitFor(() => openedStreams.includes('qwen4-job-3') && openedStreams.includes('qwen4-job-4'));
       expect(posts(sparkCalls, '/downloads')).toEqual([
-        { slug: 'qwen4-35b-a3b-nvfp4' },
+        { slug: 'qwen4-35b-a3b-nvfp4-mxfp8' },
         { slug: 'qwen4-35b-a3b-dflash2' },
       ]);
 
@@ -4722,7 +4730,7 @@ describe('Models page — the Install affordance', () => {
       await settle();
       expect(mounted.container.querySelector('[data-model="qwen4-35b-a3b-gguf-ud-q6_k"]')).toBeNull();
       expect(mounted.container.querySelector('[data-model="qwen4-35b-a3b-gguf"]')).toBeNull();
-      expect(mounted.container.querySelector('[data-model="qwen4-35b-a3b-nvfp4"]')).toBeNull();
+      expect(mounted.container.querySelector('[data-model="qwen4-35b-a3b-nvfp4-mxfp8"]')).toBeNull();
     });
 
     it('gates Qwen4-35B-A3B UD-Q6_K at >=64 GiB and promotes Inkling-2-Mini to Default below 32 GiB on the Models page', async () => {

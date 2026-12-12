@@ -9,6 +9,7 @@ export type CommandBrand =
   | 'github'
   | 'firecrawl'
   | 'git'
+  | 'nodejs'
   | 'npm'
   | 'docker'
   | 'rust'
@@ -24,6 +25,8 @@ const BRANDS: ReadonlyMap<string, CommandBrand> = new Map<string, CommandBrand>(
   ['gh', 'github'],
   ['firecrawl', 'firecrawl'],
   ['git', 'git'],
+  ['node', 'nodejs'],
+  ['nodejs', 'nodejs'],
   ['npm', 'npm'],
   ['npx', 'npm'],
   ['docker', 'docker'],
@@ -164,8 +167,21 @@ function programWord(words: readonly Word[]): string | null {
 }
 
 function baseName(path: string): string | null {
-  const name = path.slice(path.lastIndexOf('/') + 1);
+  const slash = Math.max(path.lastIndexOf('/'), path.lastIndexOf('\\'));
+  const name = path.slice(slash + 1);
   return name === '' ? null : name;
+}
+
+const WINDOWS_EXTS = ['.exe', '.cmd', '.bat'];
+
+function normalizeProgramName(program: string): string {
+  const lower = program.toLowerCase();
+  for (const ext of WINDOWS_EXTS) {
+    if (lower.endsWith(ext) && lower.length > ext.length) {
+      return lower.slice(0, lower.length - ext.length);
+    }
+  }
+  return program;
 }
 
 /**
@@ -197,5 +213,6 @@ function isPythonName(name: string): boolean {
 
 /** The brand whose mark a command row shows for this program, or null for the terminal glyph. */
 export function programBrand(program: string): CommandBrand | null {
-  return BRANDS.get(program) ?? (isPythonName(program) ? 'python' : null);
+  const normalized = normalizeProgramName(program);
+  return BRANDS.get(normalized) ?? (isPythonName(normalized) ? 'python' : null);
 }

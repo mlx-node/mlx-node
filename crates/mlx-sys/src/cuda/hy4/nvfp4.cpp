@@ -418,7 +418,7 @@ class Hy4Nvfp4PrefillCuda final : public UnaryPrimitive {
 };
 
 // ============================================================================
-// 4. Fused LM Head (NVFP4 / SymQ8 / BF16) + 2-Stage Zero-DRAM GreedyArgmax
+// 4. Fused LM Head (NVFP4 / SymQ8 / BF16 / MXFP8) + 2-Stage Zero-DRAM GreedyArgmax
 // ============================================================================
 class Hy4LmHeadCuda final : public Primitive {
  public:
@@ -605,6 +605,76 @@ class Hy4LmHeadCuda final : public Primitive {
               "hy4_lm_head_symq8_mma<2, 2, 2>"}},
         };
         entry = kSymQ8Mma[sb_dtype][m_tile_idx][out_mode_];
+      }
+
+      auto fn = cu::jit_kernel(encoder.device(), hy4_nvfp4_few_source, entry);
+      if (use_u4) {
+        ensure_smem_carveout(fn, 0);
+      }
+      const int max_tiles = use_u4 ? ((V + 7) / 8) : ((V + 15) / 16);
+      num_ctas = is_argmax
+          ? persistent_ctas(fn, 256, encoder.device().cuda_device(), max_tiles)
+          : max_tiles;
+      if (is_argmax) {
+        partial_vals = alloc_temp({M, num_ctas}, float32, encoder);
+        partial_idxs = alloc_temp({M, num_ctas}, int32, encoder);
+      }
+
+      encoder.set_input_array(x);
+      encoder.set_input_array(w);
+      encoder.set_input_array(scales);
+      if (is_argmax) {
+        encoder.set_output_array(*partial_vals);
+        encoder.set_output_array(*partial_idxs);
+      } else {
+        encoder.set_output_array(outputs[0]);
+      }
+      cu::KernelArgs args;
+      args.append(x);
+      args.append(w);
+      args.append(scales);
+      if (is_argmax) {
+        args.append(*partial_vals);
+        args.append(*partial_idxs);
+      } else {
+        args.append(outputs[0]);
+        args.append<CUdeviceptr>(0);
+      }
+      args.append<int32_t>(M);
+      args.append<int32_t>(V);
+      args.append<int32_t>(K);
+      encoder.add_kernel_node_raw(
+          fn, dim3(static_cast<uint32_t>(num_ctas), grid_y, 1),
+          dim3(32, 8, 1), {}, 0, args.args());
+    } else if (weight_mode_ == 3) {
+      // MXFP8: 16B cp.async.cg MMA + UE8M0 scales across M >= 1 (both logits
+      // and contiguous-chunk argmax); streaming uint4 remains as pre-Ampere fallback.
+      array scales = cu::ensure_row_contiguous_aligned<8>(inputs[2], stream(), encoder);
+
+      const bool use_u4 = !has_mma;
+      const char* entry = nullptr;
+      uint32_t grid_y = m_blocks_16;
+      if (use_u4) {
+        static constexpr const char* kMxfp8U4[3][3] = {
+            {"hy4_lm_head_mxfp8_u4<1, 0>", "hy4_lm_head_mxfp8_u4<1, 1>",
+             "hy4_lm_head_mxfp8_u4<1, 2>"},
+            {"hy4_lm_head_mxfp8_u4<2, 0>", "hy4_lm_head_mxfp8_u4<2, 1>",
+             "hy4_lm_head_mxfp8_u4<2, 2>"},
+            {"hy4_lm_head_mxfp8_u4<4, 0>", "hy4_lm_head_mxfp8_u4<4, 1>",
+             "hy4_lm_head_mxfp8_u4<4, 2>"},
+        };
+        const int cap_idx = (M == 1) ? 0 : (M == 2 ? 1 : 2);
+        const int cap = (cap_idx == 0) ? 1 : (cap_idx == 1 ? 2 : 4);
+        entry = kMxfp8U4[cap_idx][out_mode_];
+        grid_y = static_cast<uint32_t>((M + cap - 1) / cap);
+      } else {
+        static constexpr const char* kMxfp8Mma[2][3] = {
+            {"hy4_lm_head_mxfp8_mma<1, 0>", "hy4_lm_head_mxfp8_mma<1, 1>",
+             "hy4_lm_head_mxfp8_mma<1, 2>"},
+            {"hy4_lm_head_mxfp8_mma<2, 0>", "hy4_lm_head_mxfp8_mma<2, 1>",
+             "hy4_lm_head_mxfp8_mma<2, 2>"},
+        };
+        entry = kMxfp8Mma[m_tile_idx][out_mode_];
       }
 
       auto fn = cu::jit_kernel(encoder.device(), hy4_nvfp4_few_source, entry);
@@ -1153,7 +1223,7 @@ extern "C" bool mlx_hy4_lm_head_cuda(
     using namespace mlx::core;
     using namespace mlx::core::hy4_nvfp4_cuda;
     if (!x || !w || !out_a || (out_mode >= 1 && !out_b) ||
-        weight_mode < 0 || weight_mode > 2 ||
+        weight_mode < 0 || weight_mode > 3 ||
         out_mode < 0 || out_mode > 2 ||
         default_device() != Device::gpu) {
       return false;
@@ -1201,6 +1271,17 @@ extern "C" bool mlx_hy4_lm_head_cuda(
       const auto& sa = *reinterpret_cast<array*>(scales_opt);
       if (wa.dtype() != uint32 || wa.shape(1) != K / 4 ||
           sidecar_dtype_code(sa.dtype()) < 0 || sa.ndim() != 2 ||
+          sa.shape(0) != V || sa.shape(1) != K / 32) {
+        return false;
+      }
+      inputs.push_back(sa);
+    } else if (weight_mode == 3) {
+      if (!scales_opt) {
+        return false;
+      }
+      const auto& sa = *reinterpret_cast<array*>(scales_opt);
+      if (wa.dtype() != uint32 || wa.shape(1) != K / 4 ||
+          sa.dtype() != uint8 || sa.ndim() != 2 ||
           sa.shape(0) != V || sa.shape(1) != K / 32) {
         return false;
       }

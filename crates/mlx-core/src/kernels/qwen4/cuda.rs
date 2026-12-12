@@ -10,7 +10,7 @@ use napi::bindgen_prelude::*;
 use super::common::{Qwen4HcInjectWeight, Qwen4MoeRoutedWeights, Qwen4MoeSharedWeights};
 use super::metal::GdnVerifyBatchOutputs;
 use crate::accelerator::{ActiveBackend, active_backend};
-use crate::array::MxArray;
+use crate::array::{DType, MxArray};
 
 /// Fused CUDA MoE decode/verify primitive (`M in 1..=16`, `H=2560`, `D_FF=640`, `top_k <= 10`).
 ///
@@ -436,6 +436,114 @@ pub fn hc_up_mix_cuda(
     }
 }
 
+/// Fused L2-tiled + 2-stream ping-pong CUDA Hyper-Connections prefill primitive
+/// (`inject_norm` + BF16 `hc_down_act` + BF16 `hc_up_mix` in a single `eval_gpu` call).
+///
+/// Supports `(H=2048, W=8192, R=256)` and `(H=2560, W=10240, R=320)` across `M in 1..=65535`.
+/// Keeps per-slice `normed` and `down_act` buffers L2-resident so `[M, 4*H]` `normed` is
+/// never materialized to DRAM.
+///
+/// Returns `Ok(Some((out_x, out_mixed, out_next_gate)))` where `out_x` is the updated
+/// residual stream (or a zero-copy alias of `x` when `inject` is `None`), `out_mixed` is
+/// `[.., H]` BF16, and `out_next_gate` is `Some([.., 4] BF16)` when `inject_w` is dense
+/// BF16/FP16/FP32.
+#[inline]
+#[allow(dead_code, clippy::too_many_arguments)]
+pub fn fused_hc_prefill_cuda(
+    x: &MxArray,
+    inject: Option<(&MxArray, &MxArray)>,
+    norm_w: &MxArray,
+    w_down: &MxArray,
+    w_up: &MxArray,
+    inject_w: Qwen4HcInjectWeight<'_>,
+    eps: f32,
+    weight_offset: f32,
+) -> Result<Option<(MxArray, MxArray, Option<MxArray>)>> {
+    if active_backend() != ActiveBackend::CudaGpu {
+        return Ok(None);
+    }
+    let (branch_ptr, prev_gate_ptr) = match inject {
+        Some((branch, prev_gate)) => (branch.as_raw_ptr(), prev_gate.as_raw_ptr()),
+        None => (std::ptr::null_mut(), std::ptr::null_mut()),
+    };
+    let (w_inj_ptr, inj_mode) = match inject_w {
+        Qwen4HcInjectWeight::None => (std::ptr::null_mut(), 0),
+        Qwen4HcInjectWeight::Q8_0Bias { .. } => return Ok(None),
+        Qwen4HcInjectWeight::DenseBf16(w) => (w.as_raw_ptr(), 2),
+        Qwen4HcInjectWeight::DenseFp16(w) => (w.as_raw_ptr(), 3),
+        Qwen4HcInjectWeight::DenseFp32(w) => (w.as_raw_ptr(), 4),
+    };
+    let mut out_x: *mut sys::mlx_array = std::ptr::null_mut();
+    let mut out_mixed: *mut sys::mlx_array = std::ptr::null_mut();
+    let mut out_next_gate: *mut sys::mlx_array = std::ptr::null_mut();
+    let out_next_gate_ptr = if inj_mode != 0 {
+        &mut out_next_gate as *mut *mut sys::mlx_array
+    } else {
+        std::ptr::null_mut()
+    };
+    let ok = unsafe {
+        sys::mlx_qwen4_fused_hc_prefill_cuda(
+            x.as_raw_ptr(),
+            branch_ptr,
+            prev_gate_ptr,
+            norm_w.as_raw_ptr(),
+            w_down.as_raw_ptr(),
+            w_up.as_raw_ptr(),
+            w_inj_ptr,
+            inj_mode,
+            eps,
+            weight_offset,
+            &mut out_x,
+            &mut out_mixed,
+            out_next_gate_ptr,
+        )
+    };
+    if !ok || out_x.is_null() || out_mixed.is_null() || (inj_mode != 0 && out_next_gate.is_null()) {
+        unsafe {
+            if !out_x.is_null() {
+                sys::mlx_array_delete(out_x);
+            }
+            if !out_mixed.is_null() {
+                sys::mlx_array_delete(out_mixed);
+            }
+            if !out_next_gate.is_null() {
+                sys::mlx_array_delete(out_next_gate);
+            }
+        }
+        return Ok(None);
+    }
+    let x_arr = match MxArray::from_handle(out_x, "qwen4_fused_hc_prefill_cuda:x") {
+        Ok(arr) => arr,
+        Err(err) => {
+            unsafe {
+                sys::mlx_array_delete(out_mixed);
+                if !out_next_gate.is_null() {
+                    sys::mlx_array_delete(out_next_gate);
+                }
+            }
+            return Err(err);
+        }
+    };
+    let mixed_arr = match MxArray::from_handle(out_mixed, "qwen4_fused_hc_prefill_cuda:mixed") {
+        Ok(arr) => arr,
+        Err(err) => {
+            if !out_next_gate.is_null() {
+                unsafe { sys::mlx_array_delete(out_next_gate) };
+            }
+            return Err(err);
+        }
+    };
+    let next_gate_arr = if inj_mode != 0 {
+        Some(MxArray::from_handle(
+            out_next_gate,
+            "qwen4_fused_hc_prefill_cuda:next_gate",
+        )?)
+    } else {
+        None
+    };
+    Ok(Some((x_arr, mixed_arr, next_gate_arr)))
+}
+
 /// Fused prefill mHC mix (`sigmoid(up) * normed` + 4-stream `mean(-2)`, `W=10240 -> H=2560`).
 #[inline]
 #[allow(dead_code)]
@@ -614,6 +722,131 @@ pub fn ple_gate_conv_cuda(
         MxArray::from_handle(out_x, "qwen4_ple_gate_conv_cuda:x")?,
         MxArray::from_handle(out_hist, "qwen4_ple_gate_conv_cuda:hist")?,
     )))
+}
+
+/// Fused Qwen4 PLE Layer-1 gate + 3x per-stream RMSNorm + dilated causal depthwise conv1d
+/// (`k=4, d=3`, `keep=9`) + SiLU + add (+ optional residual add) with in-pass interior
+/// checkpoint capture at `ckpt_row` (`0 < ckpt_row < T`).
+///
+/// Returns `(out_x [same shape as x], next_history [9, 4H], ckpt_history [9, 4H])` BF16.
+#[inline]
+#[allow(dead_code, clippy::too_many_arguments)]
+pub fn ple_gate_conv_cuda_ckpt(
+    x: &MxArray,
+    key: &MxArray,
+    value: &MxArray,
+    norm_key_w: &MxArray,
+    norm_query_w: &MxArray,
+    norm_conv_w: &MxArray,
+    conv_w: &MxArray,
+    history: Option<&MxArray>,
+    eps: f32,
+    weight_offset: f32,
+    fuse_residual: bool,
+    ckpt_row: usize,
+) -> Result<Option<(MxArray, MxArray, MxArray)>> {
+    const PLE_CONV_KEEP: usize = 9;
+    if active_backend() != ActiveBackend::CudaGpu {
+        return Ok(None);
+    }
+    let x_shape = x.shape()?;
+    if x_shape.len() < 2 {
+        return Ok(None);
+    }
+    let Some(&w) = x_shape.last() else {
+        return Ok(None);
+    };
+    if w <= 0 {
+        return Ok(None);
+    }
+    let total = x_shape
+        .iter()
+        .try_fold(1i64, |acc, &d| acc.checked_mul(d))
+        .unwrap_or(0);
+    if total <= 0 || total % w != 0 {
+        return Ok(None);
+    }
+    let t = (total / w) as usize;
+    if ckpt_row == 0 || ckpt_row >= t {
+        return Ok(None);
+    }
+    let hist_ptr = history.map_or(std::ptr::null_mut(), MxArray::as_raw_ptr);
+    let mut out_x = std::ptr::null_mut();
+    let mut out_hist = std::ptr::null_mut();
+    let mut out_conv_in = std::ptr::null_mut();
+    let ok = unsafe {
+        sys::mlx_qwen4_ple_gate_conv_cuda(
+            x.as_raw_ptr(),
+            key.as_raw_ptr(),
+            value.as_raw_ptr(),
+            norm_key_w.as_raw_ptr(),
+            norm_query_w.as_raw_ptr(),
+            norm_conv_w.as_raw_ptr(),
+            conv_w.as_raw_ptr(),
+            hist_ptr,
+            std::ptr::null_mut(),
+            eps,
+            weight_offset,
+            fuse_residual,
+            &mut out_x,
+            &mut out_hist,
+            &mut out_conv_in,
+        )
+    };
+    if !ok || out_x.is_null() || out_hist.is_null() || out_conv_in.is_null() {
+        unsafe {
+            if !out_x.is_null() {
+                sys::mlx_array_delete(out_x);
+            }
+            if !out_hist.is_null() {
+                sys::mlx_array_delete(out_hist);
+            }
+            if !out_conv_in.is_null() {
+                sys::mlx_array_delete(out_conv_in);
+            }
+        }
+        return Ok(None);
+    }
+    let x_arr = match MxArray::from_handle(out_x, "qwen4_ple_gate_conv_cuda_ckpt:x") {
+        Ok(arr) => arr,
+        Err(err) => {
+            unsafe {
+                sys::mlx_array_delete(out_hist);
+                sys::mlx_array_delete(out_conv_in);
+            }
+            return Err(err);
+        }
+    };
+    let hist_arr = match MxArray::from_handle(out_hist, "qwen4_ple_gate_conv_cuda_ckpt:hist") {
+        Ok(arr) => arr,
+        Err(err) => {
+            unsafe {
+                sys::mlx_array_delete(out_conv_in);
+            }
+            return Err(err);
+        }
+    };
+    let conv_in = MxArray::from_handle(out_conv_in, "qwen4_ple_gate_conv_cuda_ckpt:conv_in")?;
+    let ckpt_hist = if ckpt_row >= PLE_CONV_KEEP {
+        // Deep-copy the 9-row slice so the tiny checkpoint does not pin the
+        // full `[T, W]` `conv_in` prefill allocation.
+        conv_in
+            .slice_axis(0, (ckpt_row - PLE_CONV_KEEP) as i64, ckpt_row as i64)?
+            .deep_copy()?
+    } else {
+        let need_old = PLE_CONV_KEEP - ckpt_row;
+        let tail = match history {
+            Some(old) => old.reshape(&[PLE_CONV_KEEP as i64, w])?.slice_axis(
+                0,
+                ckpt_row as i64,
+                PLE_CONV_KEEP as i64,
+            )?,
+            None => MxArray::zeros(&[need_old as i64, w], Some(DType::BFloat16))?,
+        };
+        let head = conv_in.slice_axis(0, 0, ckpt_row as i64)?;
+        MxArray::concatenate(&tail, &head, 0)?
+    };
+    Ok(Some((x_arr, hist_arr, ckpt_hist)))
 }
 
 /// Tree-aware fused Qwen4 PLE Layer-1 gate + 3x per-stream RMSNorm + dilated
@@ -1108,6 +1341,7 @@ pub fn paged_qsa_prefill_cuda(
     num_index_blocks: Option<usize>,
     scale: f32,
     top_k_blocks: usize,
+    qg: Option<&MxArray>,
 ) -> Result<Option<MxArray>> {
     if active_backend() != ActiveBackend::CudaGpu
         || base_pos > i32::MAX as usize
@@ -1129,6 +1363,7 @@ pub fn paged_qsa_prefill_cuda(
     let ks_ptr = k_scales.map_or(std::ptr::null_mut(), MxArray::as_raw_ptr);
     let vs_ptr = v_scales.map_or(std::ptr::null_mut(), MxArray::as_raw_ptr);
     let ip_ptr = index_pool.map_or(std::ptr::null_mut(), MxArray::as_raw_ptr);
+    let qg_ptr = qg.map_or(std::ptr::null_mut(), MxArray::as_raw_ptr);
     let handle = unsafe {
         sys::mlx_qwen4_paged_qsa_prefill_cuda(
             q.as_raw_ptr(),
@@ -1144,6 +1379,7 @@ pub fn paged_qsa_prefill_cuda(
             num_idx,
             scale,
             top_k_blocks as i32,
+            qg_ptr,
         )
     };
     if handle.is_null() {
@@ -1905,7 +2141,9 @@ pub fn gdn_verify_batch_deferred_lanes_cuda(
             row_offsets.as_raw_ptr(),
             prev_row_offsets.as_raw_ptr(),
             prev_keep.as_raw_ptr(),
-            active_prev_mask,
+            // Borrowed entrypoint is strictly non-mutating: mask out bits 8..11
+            // (`kGdnLanesInplaceStateMask`).
+            active_prev_mask & !0x0F00u32,
             eps,
             tiled_heads,
             raw.as_mut_ptr(),
@@ -1928,6 +2166,137 @@ pub fn gdn_verify_batch_deferred_lanes_cuda(
         )?);
     }
     Ok(Some(GdnVerifyBatchLanesOutputs {
+        out,
+        state_outs,
+        conv_out,
+        k_tape,
+        v_tape,
+        g_tape,
+        beta_tape,
+    }))
+}
+
+/// Outcome of [`gdn_verify_batch_deferred_lanes_owned_cuda`].
+///
+/// Consuming owned `state_ins` lets the deferred-fold verify kernel donate
+/// uniquely owned active-lane state buffers in-place (`S_pre -> S_settled`) and
+/// drop all caller handles before returning lazy outputs. When unsupported,
+/// the untouched `state_ins` are returned.
+#[allow(dead_code)]
+pub enum GdnDeferredLanesOutcome {
+    Ready(GdnVerifyBatchLanesOutputs),
+    Unsupported(Vec<MxArray>),
+}
+
+/// Owned zero-copy per-lane multi-pointer deferred-fold CUDA GDN verify kernel
+/// (`mlx_qwen4_gdn_verify_batch_lanes_cuda`, `1 <= state_ins.len() <= 4`).
+///
+/// Consumes owned `state_ins`. Active lanes (`(active_prev_mask & (1 << l)) != 0`)
+/// whose input state is uniquely owned in Rust (`Arc::strong_count == 1`),
+/// already evaluated (`mlx_array_is_available`), and uniquely owned in native
+/// MLX (`is_donatable()`, contiguous, 16-byte aligned, buffer-disjoint) fold
+/// `0..prev_keep[l]` in-place with zero `cu::malloc_async` and zero sm_121
+/// graph splits; inactive lanes alias read-only with zero writes; shared or
+/// unevaluated active lanes fall back to allocating a fresh output buffer.
+#[inline]
+#[allow(dead_code, clippy::too_many_arguments)]
+pub fn gdn_verify_batch_deferred_lanes_owned_cuda(
+    qkv: &MxArray,
+    z: &MxArray,
+    a: &MxArray,
+    b: &MxArray,
+    conv_w: &MxArray,
+    scale: &MxArray,
+    dt: &MxArray,
+    norm_w: &MxArray,
+    state_ins: Vec<MxArray>,
+    conv_in: &MxArray,
+    prev_qkv: &MxArray,
+    prev_k: &MxArray,
+    prev_v: &MxArray,
+    prev_g: &MxArray,
+    prev_beta: &MxArray,
+    row_offsets: &MxArray,
+    prev_row_offsets: &MxArray,
+    prev_keep: &MxArray,
+    active_prev_mask: u32,
+    eps: f64,
+    tiled_heads: bool,
+) -> Result<GdnDeferredLanesOutcome> {
+    let num_lanes = state_ins.len();
+    if active_backend() != ActiveBackend::CudaGpu || num_lanes == 0 || num_lanes > 4 {
+        return Ok(GdnDeferredLanesOutcome::Unsupported(state_ins));
+    }
+    let mut inplace_state_mask = 0u32;
+    let mut state_ptrs: [*const sys::mlx_array; 4] = [std::ptr::null(); 4];
+    for (l, s) in state_ins.iter().enumerate() {
+        state_ptrs[l] = s.as_raw_ptr() as *const sys::mlx_array;
+        if l < 4
+            && (active_prev_mask & (1u32 << l)) != 0
+            && std::sync::Arc::strong_count(&s.handle) == 1
+            && unsafe { sys::mlx_array_is_available(s.as_raw_ptr()) }
+        {
+            inplace_state_mask |= 1u32 << l;
+        }
+    }
+    let packed_mask = (active_prev_mask & !0x0F00u32) | ((inplace_state_mask & 0xFu32) << 8);
+    let n_out = 6 + num_lanes;
+    let mut raw = [std::ptr::null_mut(); 10];
+    let ok = unsafe {
+        sys::mlx_qwen4_gdn_verify_batch_lanes_cuda(
+            qkv.as_raw_ptr(),
+            z.as_raw_ptr(),
+            a.as_raw_ptr(),
+            b.as_raw_ptr(),
+            conv_w.as_raw_ptr(),
+            scale.as_raw_ptr(),
+            dt.as_raw_ptr(),
+            norm_w.as_raw_ptr(),
+            state_ptrs.as_ptr(),
+            num_lanes as i32,
+            conv_in.as_raw_ptr(),
+            prev_qkv.as_raw_ptr(),
+            prev_k.as_raw_ptr(),
+            prev_v.as_raw_ptr(),
+            prev_g.as_raw_ptr(),
+            prev_beta.as_raw_ptr(),
+            row_offsets.as_raw_ptr(),
+            prev_row_offsets.as_raw_ptr(),
+            prev_keep.as_raw_ptr(),
+            packed_mask,
+            eps,
+            tiled_heads,
+            raw.as_mut_ptr(),
+        )
+    };
+    if !ok || raw[..n_out].iter().any(|p| p.is_null()) {
+        unsafe {
+            for &p in &raw[..n_out] {
+                if !p.is_null() {
+                    sys::mlx_array_delete(p);
+                }
+            }
+        }
+        return Ok(GdnDeferredLanesOutcome::Unsupported(state_ins));
+    }
+    let out = MxArray::from_handle(raw[0], "qwen4_gdn_verify_batch_lanes_cuda:out")?;
+    let conv_out = MxArray::from_handle(raw[1], "qwen4_gdn_verify_batch_lanes_cuda:conv_out")?;
+    let k_tape = MxArray::from_handle(raw[2], "qwen4_gdn_verify_batch_lanes_cuda:k_tape")?;
+    let v_tape = MxArray::from_handle(raw[3], "qwen4_gdn_verify_batch_lanes_cuda:v_tape")?;
+    let g_tape = MxArray::from_handle(raw[4], "qwen4_gdn_verify_batch_lanes_cuda:g_tape")?;
+    let beta_tape = MxArray::from_handle(raw[5], "qwen4_gdn_verify_batch_lanes_cuda:beta_tape")?;
+    let mut state_outs = Vec::with_capacity(num_lanes);
+    for &ptr in &raw[6..6 + num_lanes] {
+        state_outs.push(MxArray::from_handle(
+            ptr,
+            "qwen4_gdn_verify_batch_lanes_cuda:state_out",
+        )?);
+    }
+    // Release consumed input handles BEFORE returning lazy outputs so donated
+    // buffers have no surviving caller-owned handle that could attach a later
+    // lazy consumer before evaluation.
+    drop(state_ins);
+    Ok(GdnDeferredLanesOutcome::Ready(GdnVerifyBatchLanesOutputs {
         out,
         state_outs,
         conv_out,

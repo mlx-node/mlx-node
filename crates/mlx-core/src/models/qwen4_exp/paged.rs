@@ -53,6 +53,22 @@ fn ssd_kv_exclusive_headroom(physical_limit: usize) -> usize {
     }
 }
 
+/// Incrementally register committed full KV blocks for the active sequence up
+/// to `row` against `chain` under a single `BlockAllocator` lock, verifying
+/// every ancestor block's cached identity without re-hashing already-verified
+/// leading blocks.
+fn register_committed_blocks_incremental(
+    adapter: &mut PagedKVCacheAdapter,
+    row: usize,
+    extra_keys: &[Vec<u64>],
+    salt: u64,
+    chain: &[u64],
+) -> bool {
+    adapter
+        .register_committed_blocks_with_chain(row, extra_keys, salt, chain)
+        .is_ok_and(|reg| reg.is_registered())
+}
+
 /// Test hook: returns `true` iff `crate::cache_limit::pool_growth_lock()` is
 /// currently unlocked (non-blocking `try_lock`).
 #[cfg(any(test, feature = "test-hooks"))]
@@ -1334,13 +1350,10 @@ impl Inner {
         // boundaries (assistant openings plus each image run's block-aligned
         // end strictly below `tokens.len()`), never a length-dependent tail.
         // Single-pass text cuts omit `<|im_start|>assistant` from `ends` and
-        // rely on in-kernel interior `replay` checkpoint capture (`gdn_prefill_fused_ckpt`
-        // + `ple_gate_conv_metal_ckpt`). Keep gated on `metal_single_pass_prefix_enabled()`:
-        // CUDA Design B has pass-invariant keys, but CUDA GDN/PLE do not yet
-        // implement `ckpt_row` capture (GDN clears `prefill_ckpt` fail-closed
-        // and PLE falls off `ple_gate_conv_cuda`), which would miss `replay_row`
-        // publication.
-        let text_single_pass_eligible = text && self.metal_single_pass_prefix_enabled();
+        // rely on in-kernel interior `replay` checkpoint capture (Metal
+        // `gdn_prefill_fused_ckpt` + `ple_gate_conv_metal_ckpt`, or CUDA
+        // Design B `cuda_gdn_batch` + `ple_gate_conv_cuda_ckpt`).
+        let text_single_pass_eligible = text && self.single_pass_prefix_enabled();
         let mut precomputed_chain: Option<Vec<u64>> = None;
         let (cuts, anchors, mut ends, keys) = if text {
             let cuts = prefix_state::boundaries(tokens, &self.prefix_states.open);
@@ -1865,7 +1878,7 @@ impl Inner {
             .map(|media| media.last_image_end)
             .or_else(|| media_spec.as_ref().map(|spec| spec.last_image_end));
         let media_single_pass_eligible = is_media
-            && self.metal_single_pass_prefix_enabled()
+            && self.single_pass_prefix_enabled()
             && media_last_image_end.is_some_and(|end| end > 0 && cached >= end)
             && self.decoder.positions.is_empty();
         let single_pass_ckpt = (text_single_pass_eligible || media_single_pass_eligible)
@@ -3518,6 +3531,24 @@ impl Inner {
         host_net: u64,
         cell_net: u64,
     ) -> bool {
+        self.state_fits_live_for_store_with_host_extra(active_need, host_net, cell_net, 0)
+    }
+
+    /// Variant of [`Self::state_fits_live_for_store`] that separates a
+    /// host-only allocation (`host_only_extra`, such as a transient `Vec<u8>`
+    /// SSD read-staging buffer) from `host_net`.
+    ///
+    /// On CUDA (`!host_has_metal()`), `host_only_extra` cannot reuse MLX's
+    /// allocator cache (`cache_memory_bytes()`), so it is deducted from raw
+    /// `host.available()` before applying the CUDA cache credit and must not
+    /// cross `state_live_floor`.
+    pub fn state_fits_live_for_store_with_host_extra(
+        &self,
+        active_need: u64,
+        host_net: u64,
+        cell_net: u64,
+        host_only_extra: u64,
+    ) -> bool {
         const CUDA_LIVE_MIN_FREE: u64 = 1 << 30;
 
         let active = crate::array::memory::anonymous_active_memory();
@@ -3535,47 +3566,75 @@ impl Inner {
             return false;
         };
         let direct_gate = self.decoder.weights.plan.use_direct_turn_floor();
-        if super::memory::state_fits_live(&host, active, limit, host_net, direct_gate) {
+        let total_host_net = host_net.saturating_add(host_only_extra);
+        if super::memory::state_fits_live(&host, active, limit, total_host_net, direct_gate) {
             return true;
         }
         if crate::accelerator::host_has_metal() {
             return false;
         }
-        if cell_net == 0 {
-            return host.available() >= CUDA_LIVE_MIN_FREE.saturating_add(host_net);
-        }
-        if host.available() < CUDA_LIVE_MIN_FREE {
+        let Some(avail_after_extra) = host.available().checked_sub(host_only_extra) else {
+            return false;
+        };
+        let floor = super::memory::state_live_floor(&host, direct_gate);
+        if host_only_extra > 0 && avail_after_extra < floor {
             return false;
         }
-        let floor = super::memory::state_live_floor(&host, direct_gate);
+        if cell_net == 0 {
+            return avail_after_extra >= CUDA_LIVE_MIN_FREE.saturating_add(host_net);
+        }
+        if avail_after_extra < CUDA_LIVE_MIN_FREE {
+            return false;
+        }
         let cache_bytes = crate::array::memory::cache_memory_bytes();
-        host.available().saturating_add(cache_bytes) >= floor.saturating_add(host_net)
+        avail_after_extra.saturating_add(cache_bytes) >= floor.saturating_add(host_net)
     }
 
-    /// Read-only room + live-memory check for a state of `row` rows. Counts
-    /// refusals (`refused_room` / `refused_live`) without evicting any idle
-    /// peer row or RAM state.
-    fn plan_room_for_state(&mut self, seq: SeqId, row: usize, is_media: bool) -> Option<u64> {
+    /// Read-only room + live-memory check for a state of `row` rows. When
+    /// `record_refusal` is `true`, counts refusals (`refused_room` /
+    /// `refused_live`) without evicting any idle peer row or RAM state.
+    /// `extra_staging` is any transient host read-staging buffer required while
+    /// a background state write holds `lane.staging`.
+    fn plan_room_for_state_checked(
+        &mut self,
+        seq: SeqId,
+        row: usize,
+        is_media: bool,
+        extra_staging: u64,
+        record_refusal: bool,
+    ) -> Option<u64> {
         use crate::models::qwen3_5::dflash2_state::store::lineage_bytes;
         let grid = self.decoder.prefill_slice_size();
         let expect_draft = self.has_mtp && !is_media;
         let cell_bytes =
             super::memory::state_bytes(&self.decoder.config, row as u64, grid as u64, expect_draft);
         let need = cell_bytes.saturating_add(lineage_bytes(row, row / prefix_state::BLOCK_ROWS));
-        // SSD staging materializes the full `Cell` in `read_state()` BEFORE
-        // `commit_staged_disk_resume()` evicts any idle row or RAM state, so
-        // preflight must fit the full staged `need` with zero credit for
-        // pending evictions.
-        match self.plan_state_room_with_live(seq, need, None, |_, _| {
-            self.state_fits_live_for_store(need, need, cell_bytes)
+        let live_need = need.saturating_add(extra_staging);
+        // SSD staging materializes the full `Cell` (plus any transient overflow
+        // read-staging buffer when a state write holds the write lane's buffer)
+        // in `read_state()` BEFORE `commit_staged_disk_resume()` evicts any
+        // idle row or RAM state, so preflight must fit `live_need` with zero
+        // credit for pending evictions. Return the retained `need` so
+        // `commit_staged_disk_resume()` only evicts victims for retained bytes.
+        match self.plan_state_room_with_live(seq, live_need, None, |_, _| {
+            self.state_fits_live_for_store_with_host_extra(
+                live_need,
+                need,
+                cell_bytes,
+                extra_staging,
+            )
         }) {
             StateRoomPlan::Ready { .. } => Some(need),
             StateRoomPlan::RefusedRoom => {
-                self.prefix_states.counters.refused_room += 1;
+                if record_refusal {
+                    self.prefix_states.counters.refused_room += 1;
+                }
                 None
             }
             StateRoomPlan::RefusedLive => {
-                self.prefix_states.counters.refused_live += 1;
+                if record_refusal {
+                    self.prefix_states.counters.refused_live += 1;
+                }
                 None
             }
         }
@@ -3639,7 +3698,35 @@ impl Inner {
                     .discard(&mut self.prefix_states.store, id);
                 continue;
             };
-            let need = self.plan_room_for_state(seq, row, expected_cell_media)?;
+            let extra_staging = self.disk.as_mut().map_or(0, |d| {
+                d.read_staging_extra_bytes(&mut self.prefix_states.store)
+            });
+            let (need, overflow_budget) = if extra_staging > 0 {
+                if let Some(need) = self.plan_room_for_state_checked(
+                    seq,
+                    row,
+                    expected_cell_media,
+                    extra_staging,
+                    false,
+                ) {
+                    (need, extra_staging)
+                } else {
+                    // Overflow staging does not fit right now: fall back to
+                    // checking retained `need` alone and passing
+                    // `overflow_budget = 0` so `read_state` waits up to
+                    // `SLOT_WAIT` for `lane.staging` without allocating an
+                    // unbudgeted second buffer.
+                    (
+                        self.plan_room_for_state_checked(seq, row, expected_cell_media, 0, true)?,
+                        0,
+                    )
+                }
+            } else {
+                (
+                    self.plan_room_for_state_checked(seq, row, expected_cell_media, 0, true)?,
+                    0,
+                )
+            };
             let read = self.disk.as_mut()?.read_state(
                 &mut self.prefix_states.store,
                 key,
@@ -3648,6 +3735,7 @@ impl Inner {
                 &segments,
                 (self.decoder.caches.len(), grid, self.has_mtp),
                 need.saturating_mul(2).saturating_add(1 << 20),
+                overflow_budget,
             );
             let cell = match read {
                 super::prefix_disk::Read::Cell(cell) => cell,
@@ -3808,7 +3896,7 @@ impl Inner {
     }
 
     /// An interior point of `seq` captured in-kernel during a single-pass
-    /// Metal prefill (`row < pass_end`) is published using `ckpt_caches`.
+    /// prefill (`row < pass_end`) is published using `ckpt_caches`.
     /// Returns `true` if `cell_from_caches` submitted GPU work.
     fn reach_interior_prefix_point(
         &mut self,
@@ -3971,11 +4059,13 @@ impl Inner {
             let Some(turn) = states.turns.get_mut(&seq) else {
                 return false;
             };
-            let registered = adapter
-                .register_committed_blocks(row, &turn.keys[..blocks], turn.salt)
-                .is_ok()
-                && adapter.all_prefix_cached(&turn.chain[..blocks]);
-            if !registered {
+            if !register_committed_blocks_incremental(
+                adapter,
+                row,
+                &turn.keys[..blocks],
+                turn.salt,
+                &turn.chain[..blocks],
+            ) {
                 states.counters.refused_register += 1;
                 turn.canonical = false;
                 return false;
@@ -4231,6 +4321,39 @@ impl Inner {
             && prefix_state::BLOCK_ROWS.is_multiple_of(c.indexer_compress_ratio)
     }
 
+    /// Whether single-pass CUDA Design B prefill checkpointing is active: omits
+    /// `<|im_start|>assistant` cuts from pass boundaries, walks pass ends from
+    /// `cached`, uses pass-invariant block keys, and captures any interior
+    /// `replay` checkpoint in-kernel via CUDA GDN + PLE checkpoint paths.
+    pub fn cuda_single_pass_prefix_enabled(&self) -> bool {
+        let c = &self.decoder.config;
+        self.design_b_bf16_enabled()
+            && super::cuda_qwen4_fast_enabled()
+            && self.decoder.weights.embedding_is_bf16()
+            && self.decoder.prefill_slice_size() > 0
+            && self
+                .decoder
+                .prefill_slice_size()
+                .is_multiple_of(prefix_state::BLOCK_ROWS)
+            && c.linear_conv_kernel_dim == 4
+            && c.linear_key_head_dim == 128
+            && c.linear_value_head_dim == 128
+            && c.linear_num_key_heads > 0
+            && c.linear_num_value_heads > 0
+            && c.linear_num_value_heads
+                .is_multiple_of(c.linear_num_key_heads)
+            && c.rms_norm_eps.is_finite()
+            && c.rms_norm_eps > 0.0
+            && c.indexer_compress_ratio > 0
+            && prefix_state::BLOCK_ROWS.is_multiple_of(c.indexer_compress_ratio)
+    }
+
+    /// Whether single-pass interior-checkpoint prefill is active (Metal or
+    /// CUDA Design B).
+    pub fn single_pass_prefix_enabled(&self) -> bool {
+        self.metal_single_pass_prefix_enabled() || self.cuda_single_pass_prefix_enabled()
+    }
+
     fn pass_invariant_text_keys_enabled(&self) -> bool {
         self.design_b_bf16_enabled() || self.metal_single_pass_prefix_enabled()
     }
@@ -4383,10 +4506,7 @@ impl Inner {
                 return;
             }
             let registered = self.decoder.paged.as_mut().is_some_and(|adapter| {
-                adapter
-                    .register_committed_blocks(depth, &keys, track.salt)
-                    .is_ok()
-                    && adapter.all_prefix_cached(&chain)
+                register_committed_blocks_incremental(adapter, depth, &keys, track.salt, &chain)
             });
             if !registered {
                 self.prefix_states.counters.refused_register += 1;
@@ -4438,10 +4558,8 @@ impl Inner {
             let Some(adapter) = self.decoder.paged.as_mut() else {
                 return;
             };
-            let registered = adapter
-                .register_committed_blocks(depth, &keys, track.salt)
-                .is_ok()
-                && adapter.all_prefix_cached(&chain);
+            let registered =
+                register_committed_blocks_incremental(adapter, depth, &keys, track.salt, &chain);
             if !registered {
                 self.prefix_states.counters.refused_register += 1;
                 return;
@@ -4690,10 +4808,7 @@ impl Inner {
             return None;
         };
         let registered = self.decoder.paged.as_mut().is_some_and(|adapter| {
-            adapter
-                .register_committed_blocks(depth, &extra_keys, salt)
-                .is_ok()
-                && adapter.all_prefix_cached(&chain)
+            register_committed_blocks_incremental(adapter, depth, &extra_keys, salt, &chain)
         });
         if !registered {
             self.retire_rolling_decode_checkpoint(cp_id, cp_pub);
@@ -4791,7 +4906,7 @@ impl Inner {
         };
         let prev_capture = self.decoder.set_capture_chunk_hidden(capture_mode);
         let result = {
-            let _cuda_graphs_guard = (tokens.len() > 16 && super::cuda_qwen4_fast_enabled())
+            let _cuda_graphs_guard = (tokens.len() > 1 && super::cuda_qwen4_fast_enabled())
                 .then(crate::accelerator::CudaGraphsGuard::disable_for_prefill);
             let _context = crate::stream::StreamContext::new(stream);
             (|| -> Result<Option<MxArray>> {
@@ -4884,10 +4999,23 @@ impl Inner {
         } else if !crate::accelerator::host_has_metal()
             && !crate::engine::persistence::compiled_forward_backend_available()
             && super::cuda_qwen4_fast_enabled()
-            && crate::array::get_cache_memory()
-                > crate::accelerator::cuda_cache_clear_threshold_bytes()
         {
-            crate::array::clear_cache();
+            // On Windows WDDM CUDA, when `CacheLimitCoordinator` already caps
+            // MLX's `BufferCache` to the steady working ceiling (<= 4 GiB),
+            // `CudaAllocator::free()` evicts stale entries incrementally into
+            // the warm CUDA mempool; skip intermediate mid-prefill trims and
+            // run the safety-backstop trim at the final prefill slice.
+            let skip_mid_prefill_wddm_trim = cfg!(target_os = "windows")
+                && !project_final
+                && crate::cache_limit::coordinator()
+                    .active_cap_bytes()
+                    .is_some_and(|cap| {
+                        cap > 0
+                            && (cap as u64) <= crate::array::memory::WIN_WDDM_CUDA_WORKING_CAP_BYTES
+                    });
+            if !skip_mid_prefill_wddm_trim {
+                crate::array::soft_trim_cache(crate::array::SoftTrimPhase::Prefill);
+            }
         }
         result
     }
@@ -5303,6 +5431,9 @@ impl HybridSchedulerBackend for Inner {
         rows: &[crate::engine::hybrid_scheduler::ScheduledVerifyCommit],
     ) -> Result<Vec<Result<()>>> {
         self.in_decode_pass(|inner| inner.commit_mtp(rows))
+    }
+    fn note_scheduled_verify_failed(&mut self, seq_ids: &[SeqId], reason: &str) {
+        self.in_decode_pass(|inner| inner.note_mtp_verify_failed(seq_ids, reason));
     }
     fn try_verify_scheduled_solo_tree(
         &mut self,
@@ -5923,7 +6054,7 @@ impl HybridSchedulerBackend for Inner {
         };
         let mut post_eval_async_work = false;
         let outcome = {
-            let _cuda_graphs_guard = (end.saturating_sub(start) > 16
+            let _cuda_graphs_guard = (end.saturating_sub(start) > 1
                 && super::cuda_qwen4_fast_enabled())
             .then(crate::accelerator::CudaGraphsGuard::disable_for_prefill);
             let _context = crate::stream::StreamContext::new(stream);
@@ -6032,10 +6163,18 @@ impl HybridSchedulerBackend for Inner {
                 && !crate::engine::persistence::compiled_forward_backend_available()
                 && super::cuda_qwen4_fast_enabled()
             {
-                if crate::array::get_cache_memory()
-                    > crate::accelerator::cuda_cache_clear_threshold_bytes()
-                {
-                    crate::array::clear_cache();
+                let is_final_slice = matches!(outcome, Ok(ScheduledPrefillPass::Done(Some(_))));
+                let skip_mid_prefill_wddm_trim = cfg!(target_os = "windows")
+                    && !is_final_slice
+                    && crate::cache_limit::coordinator()
+                        .active_cap_bytes()
+                        .is_some_and(|cap| {
+                            cap > 0
+                                && (cap as u64)
+                                    <= crate::array::memory::WIN_WDDM_CUDA_WORKING_CAP_BYTES
+                        });
+                if !skip_mid_prefill_wddm_trim {
+                    crate::array::soft_trim_cache(crate::array::SoftTrimPhase::Prefill);
                 }
                 set_last_prefill_slice_synchronized(self, true);
             } else if crate::accelerator::host_has_metal() {
@@ -6124,8 +6263,7 @@ impl HybridSchedulerBackend for Inner {
                             return Err(err);
                         }
                     }
-                    let threshold = crate::accelerator::metal_cache_clear_threshold_bytes() as u64;
-                    crate::array::trim_cache_if_above(threshold, threshold / 2);
+                    crate::array::soft_trim_cache(crate::array::SoftTrimPhase::Prefill);
                     set_last_prefill_slice_synchronized(self, true);
                 }
             }

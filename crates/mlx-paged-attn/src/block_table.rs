@@ -73,6 +73,34 @@ impl SequenceBlockTable {
         self.bump_physical_revision();
     }
 
+    /// Append a batch of owned blocks to the sequence, bumping
+    /// `physical_revision` once if any block was added.
+    ///
+    /// When the table is empty, transfers `blocks`'s backing buffer in O(1)
+    /// without copying pointers or cloning any `Arc` handles.
+    pub fn append_blocks(&mut self, mut blocks: Vec<Arc<PhysicalBlock>>) {
+        if blocks.is_empty() {
+            return;
+        }
+        if self.blocks.is_empty() {
+            self.blocks = blocks;
+        } else {
+            self.blocks.append(&mut blocks);
+        }
+        self.bump_physical_revision();
+    }
+
+    /// Clone and append a slice of blocks to the sequence, reserving capacity
+    /// once and bumping `physical_revision` once if `blocks` is non-empty.
+    pub fn extend_blocks_cloned(&mut self, blocks: &[Arc<PhysicalBlock>]) {
+        if blocks.is_empty() {
+            return;
+        }
+        self.blocks.reserve(blocks.len());
+        self.blocks.extend(blocks.iter().cloned());
+        self.bump_physical_revision();
+    }
+
     /// Remove and return tail blocks past `target_blocks` (for rolling back
     /// uncommitted lookahead reservations). Bumps `physical_revision` iff any
     /// block is removed.
@@ -237,5 +265,56 @@ mod tests {
         assert_eq!(removed[0].block_id, extra_id);
         assert_eq!(table.num_blocks(), 1);
         assert_eq!(table.physical_revision(), 4);
+    }
+
+    #[test]
+    fn append_and_extend_blocks_bump_physical_revision_once_per_nonempty_batch() {
+        let mut allocator = BlockAllocator::new(6, 6, 32);
+        let mut table = SequenceBlockTable::new(0, 32);
+        assert_eq!(table.physical_revision(), 0);
+
+        // Empty batches are no-ops.
+        table.append_blocks(Vec::new());
+        table.extend_blocks_cloned(&[]);
+        assert_eq!(table.physical_revision(), 0);
+        assert_eq!(table.num_blocks(), 0);
+
+        // Moving into an empty table transfers ownership and bumps revision once.
+        let b0 = allocator.allocate().unwrap();
+        let b1 = allocator.allocate().unwrap();
+        let ids_first = [b0.block_id, b1.block_id];
+        table.append_blocks(vec![b0, b1]);
+        assert_eq!(table.physical_revision(), 1);
+        assert_eq!(table.block_ids(), ids_first);
+
+        // Appending onto a non-empty table preserves order and bumps revision once.
+        let b2 = allocator.allocate().unwrap();
+        let b3 = allocator.allocate().unwrap();
+        let b2_id = b2.block_id;
+        let b3_id = b3.block_id;
+        table.append_blocks(vec![b2, b3]);
+        assert_eq!(table.physical_revision(), 2);
+        assert_eq!(
+            table.block_ids(),
+            [ids_first[0], ids_first[1], b2_id, b3_id]
+        );
+
+        // Cloning from a slice bumps revision once.
+        let b4 = allocator.allocate().unwrap();
+        let b5 = allocator.allocate().unwrap();
+        let slice = [b4, b5];
+        table.extend_blocks_cloned(&slice);
+        assert_eq!(table.physical_revision(), 3);
+        assert_eq!(
+            table.block_ids(),
+            [
+                ids_first[0],
+                ids_first[1],
+                b2_id,
+                b3_id,
+                slice[0].block_id,
+                slice[1].block_id
+            ]
+        );
     }
 }

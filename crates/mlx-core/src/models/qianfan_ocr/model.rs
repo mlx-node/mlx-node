@@ -32,7 +32,7 @@ use napi_derive::napi;
 use serde_json::Value;
 use tracing::info;
 
-use crate::array::{MxArray, synchronize_and_clear_cache};
+use crate::array::MxArray;
 use crate::engine::persistence::load_all_safetensors;
 use crate::engine::types::{
     ChatConfig, ChatResult, ChatSessionCall, ChatStreamChunk, ChatStreamHandle,
@@ -848,12 +848,8 @@ impl QianfanOCRInner {
 
         // Eval prefill logits -- caches materialize through dependency graph
         prefill_logits.eval();
-        if crate::accelerator::cuda_ops_available() {
-            synchronize_and_clear_cache();
-        } else {
-            crate::array::synchronize();
-            crate::array::soft_trim_metal_cache(crate::array::SoftTrimPhase::Prefill);
-        }
+        crate::array::synchronize();
+        crate::array::soft_trim_cache(crate::array::SoftTrimPhase::Prefill);
         ensure_qianfan_turn_not_cancelled(cancelled)?;
 
         // Get last logits for first token sampling
@@ -978,11 +974,7 @@ impl QianfanOCRInner {
 
             // Periodic cache maintenance to prevent memory accumulation
             if (_step + 1) % 256 == 0 {
-                if crate::accelerator::cuda_ops_available() {
-                    synchronize_and_clear_cache();
-                } else {
-                    crate::array::soft_trim_metal_cache(crate::array::SoftTrimPhase::Decode);
-                }
+                crate::array::soft_trim_cache(crate::array::SoftTrimPhase::Decode);
             }
         }
 
@@ -1193,12 +1185,8 @@ impl QianfanOCRInner {
             let prefill_logits = prefill_result?;
 
             prefill_logits.eval();
-            if crate::accelerator::cuda_ops_available() {
-                synchronize_and_clear_cache();
-            } else {
-                crate::array::synchronize();
-                crate::array::soft_trim_metal_cache(crate::array::SoftTrimPhase::Prefill);
-            }
+            crate::array::synchronize();
+            crate::array::soft_trim_cache(crate::array::SoftTrimPhase::Prefill);
 
             let seq_len = prefill_logits.shape()?[1];
             let mut last_logits = prefill_logits
@@ -1373,11 +1361,7 @@ impl QianfanOCRInner {
                 token.eval();
 
                 if (step + 1) % 256 == 0 {
-                    if crate::accelerator::cuda_ops_available() {
-                        synchronize_and_clear_cache();
-                    } else {
-                        crate::array::soft_trim_metal_cache(crate::array::SoftTrimPhase::Decode);
-                    }
+                    crate::array::soft_trim_cache(crate::array::SoftTrimPhase::Decode);
                 }
             }
 
@@ -1700,12 +1684,8 @@ impl QianfanOCRInner {
 
         // Eval prefill logits -- caches materialize through dependency graph
         logits.eval();
-        if crate::accelerator::cuda_ops_available() {
-            synchronize_and_clear_cache();
-        } else {
-            crate::array::synchronize();
-            crate::array::soft_trim_metal_cache(crate::array::SoftTrimPhase::Prefill);
-        }
+        crate::array::synchronize();
+        crate::array::soft_trim_cache(crate::array::SoftTrimPhase::Prefill);
 
         let seq_len = logits.shape()?[1];
         let last_logits = logits
@@ -1741,11 +1721,7 @@ impl QianfanOCRInner {
             token.eval();
 
             if (step + 1) % 256 == 0 {
-                if crate::accelerator::cuda_ops_available() {
-                    synchronize_and_clear_cache();
-                } else {
-                    crate::array::soft_trim_metal_cache(crate::array::SoftTrimPhase::Decode);
-                }
+                crate::array::soft_trim_cache(crate::array::SoftTrimPhase::Decode);
             }
         }
 

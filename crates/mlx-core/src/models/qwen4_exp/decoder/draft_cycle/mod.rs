@@ -1564,7 +1564,7 @@ impl<'a> DraftStepper<'a> {
         let lookup_enabled = tree_cuda::env_flag_default("MLX_QWEN4_LOOKUP", true);
         let tree_fixed_max_nodes = tree_cuda::env_qwen4_tree_fixed_max_nodes();
         let gpu_tree_enabled = tree_cuda::env_flag_default("MLX_QWEN4_GPU_TREE", false);
-        let tree_cost_model = tree_cuda::env_qwen4_tree_cost_model(decoder);
+        let tree_cost_model = wave_cost_model.tree_cost_model_for_lanes_ctx(1, 0);
         Ok(Self {
             decoder,
             draft,
@@ -2541,6 +2541,8 @@ pub struct DraftSlot {
     pub(in super::super) pending_multi_lane_tree: Option<tree_cuda::PendingScheduledMultiLaneTree>,
     /// Per-turn scheduled solo CUDA VerifyTree phase timings & acceptance stats.
     pub(in super::super) solo_tree_stats: tree_cuda::SoloTreeStats,
+    /// Per-lane-count scheduled multi-lane CUDA VerifyTree phase timings & acceptance stats.
+    pub(in super::super) multi_tree_stats: tree_cuda::MultiTreeStats,
     /// Latest periodic Design B BF16 decode checkpoint captured during an
     /// exclusive paged speculative turn (stored into `prefix_states` when
     /// `run_paged_speculative_decode` finishes).
@@ -2702,6 +2704,8 @@ impl super::super::Inner {
             return self.decoder.set_hidden_taps(None);
         };
         model.validate_target(self.decoder.draft_target_shape())?;
+        let cost_model = WaveCostModel::for_config(&self.decoder.config);
+        let tree_cost_model = cost_model.tree_cost_model_for_lanes_ctx(1, 0);
         self.draft = Some(DraftSlot {
             solo_context: DFlash2ContextCache::new_with_guard_slots(
                 &model.config,
@@ -2712,17 +2716,18 @@ impl super::super::Inner {
             solo_seq: None,
             pending_candidate_speculative: std::sync::Mutex::new(std::collections::HashMap::new()),
             open_draft_turns: std::collections::HashSet::new(),
-            cost_model: WaveCostModel::for_config(&self.decoder.config),
+            cost_model,
             lookup_acceptance: LookupAcceptance::new(),
             verify_budget: VerifyBudget::new(),
             pending_solo_tree: None,
             pending_multi_lane_tree: None,
             solo_tree_stats: tree_cuda::SoloTreeStats::default(),
+            multi_tree_stats: tree_cuda::MultiTreeStats::default(),
             exclusive_decode_checkpoint: None,
             tree_enabled: tree_cuda::env_flag_default("MLX_QWEN4_TREE", true),
             lookup_enabled: tree_cuda::env_flag_default("MLX_QWEN4_LOOKUP", true),
             tree_fixed_max_nodes: tree_cuda::env_qwen4_tree_fixed_max_nodes(),
-            tree_cost_model: tree_cuda::env_qwen4_tree_cost_model(&self.decoder),
+            tree_cost_model,
             model,
             #[cfg(any(test, feature = "test-hooks"))]
             confidence: None,
@@ -3259,6 +3264,8 @@ impl super::super::Inner {
         let turn_off = if let Some(slot) = self.draft.as_mut() {
             slot.solo_tree_stats
                 .print_and_reset(&slot.tree_cost_model, slot.tree_fixed_max_nodes);
+            slot.multi_tree_stats
+                .print_and_reset(slot.tree_fixed_max_nodes);
             slot.open_draft_turns.remove(&seq);
             slot.pending_candidate_speculative
                 .lock()

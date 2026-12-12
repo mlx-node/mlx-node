@@ -372,3 +372,72 @@ fn direct_identity_prefill_skips_ple_flush_when_pinned_and_skips_cadence_when_me
         8
     );
 }
+
+#[test]
+fn cuda_prefill_submit_cadence_and_mlp_submit_rules() {
+    const GIB: u64 = 1u64 << 30;
+    assert_eq!(prefill_cuda_submit_cadence(0), 6);
+    assert_eq!(prefill_cuda_submit_cadence(16 * GIB), 6);
+    assert_eq!(prefill_cuda_submit_cadence(48 * GIB), 6);
+    assert_eq!(prefill_cuda_submit_cadence(64 * GIB - 1), 6);
+    assert_eq!(prefill_cuda_submit_cadence(64 * GIB), 20);
+    assert_eq!(prefill_cuda_submit_cadence(80 * GIB), 20);
+    assert_eq!(prefill_cuda_submit_cadence(128 * GIB), 20);
+
+    let path = mlx_core_tests::fixture("qwen4-exp/model.gguf");
+    let store = weights::Store::open_fixture(&path, None).unwrap();
+    let config = gguf::config(&store).unwrap();
+    let ple_layer = config
+        .ple_layer_ids
+        .first()
+        .and_then(|&id| id.checked_sub(1))
+        .expect("fixture has at least one PLE layer");
+    assert!(
+        ple_layer > 0 && !ple_layer.is_multiple_of(6) && !ple_layer.is_multiple_of(20),
+        "fixture PLE layer {ple_layer} should not coincide with cadence 6 or 20"
+    );
+
+    let mut dec = Decoder::new(config, store).unwrap();
+    let mut upgraded = (*dec.config).clone();
+    upgraded.num_hidden_layers = 48;
+    dec.config = Arc::new(upgraded);
+
+    // < 64 GiB GPU: cadence 6, skips final layer (i=47 even though 48 % 6 == 0).
+    assert!(dec.prefill_should_submit_mlp_cuda_with_options(ple_layer - 1, false, 24 * GIB));
+    assert!(!dec.prefill_should_submit_mlp_cuda_with_options(ple_layer - 1, true, 24 * GIB));
+    assert!(dec.prefill_should_submit_mlp_cuda_with_options(5, true, 24 * GIB));
+    assert!(dec.prefill_should_submit_mlp_cuda_with_options(11, true, 24 * GIB));
+    assert!(!dec.prefill_should_submit_mlp_cuda_with_options(19, true, 24 * GIB));
+    assert!(!dec.prefill_should_submit_mlp_cuda_with_options(47, false, 24 * GIB));
+    assert!(!dec.prefill_should_submit_mlp_cuda_with_options(47, true, 24 * GIB));
+
+    // >= 64 GiB GPU / unified memory: cadence 20, skips final layer and pinned pre-PLE.
+    assert!(dec.prefill_should_submit_mlp_cuda_with_options(ple_layer - 1, false, 128 * GIB));
+    assert!(!dec.prefill_should_submit_mlp_cuda_with_options(ple_layer - 1, true, 128 * GIB));
+    assert!(!dec.prefill_should_submit_mlp_cuda_with_options(5, true, 128 * GIB));
+    assert!(!dec.prefill_should_submit_mlp_cuda_with_options(11, true, 128 * GIB));
+    assert!(dec.prefill_should_submit_mlp_cuda_with_options(19, true, 128 * GIB));
+    assert!(dec.prefill_should_submit_mlp_cuda_with_options(39, true, 128 * GIB));
+    assert!(!dec.prefill_should_submit_mlp_cuda_with_options(47, false, 128 * GIB));
+
+    // Also verify final layer is skipped when num_hidden_layers is a multiple of 20.
+    let mut layers40 = (*dec.config).clone();
+    layers40.num_hidden_layers = 40;
+    dec.config = Arc::new(layers40);
+    assert!(!dec.prefill_should_submit_mlp_cuda_with_options(39, false, 128 * GIB));
+    assert!(!dec.prefill_should_submit_mlp_cuda_with_options(39, true, 128 * GIB));
+
+    // Live CUDA path check: `prefill_should_submit_mlp_with_options` dispatches via
+    // `caps().total_device_bytes` when `cuda_deferred_state()` is active.
+    let mut layers48 = (*dec.config).clone();
+    layers48.num_hidden_layers = 48;
+    dec.config = Arc::new(layers48);
+    dec.weights.plan.direct = true;
+    if mlx_core::models::qwen4_exp::cuda_qwen4_fast_enabled() {
+        let cadence = prefill_cuda_submit_cadence(mlx_core::accelerator::caps().total_device_bytes);
+        assert!(dec.prefill_should_submit_mlp_with_options(ple_layer - 1, false, false));
+        assert!(!dec.prefill_should_submit_mlp_with_options(ple_layer - 1, false, true));
+        assert!(dec.prefill_should_submit_mlp_with_options(cadence - 1, false, true));
+        assert!(!dec.prefill_should_submit_mlp_with_options(47, false, false));
+    }
+}

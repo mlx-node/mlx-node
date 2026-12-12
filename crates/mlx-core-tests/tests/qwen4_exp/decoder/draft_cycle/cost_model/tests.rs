@@ -1957,3 +1957,361 @@ fn sunk_five_lane_selection_preserves_steady_state_depth_and_keeps_profitable_bo
         "5-lane sunk selection must never discard already-computed drafts that beat AR"
     );
 }
+
+#[test]
+fn cuda_verify_tree_solo_online_calibration_converges_and_resists_cold_jit_spikes() {
+    let mut model = WaveCostModel::with_moe_cuda(256, 8);
+    let ctx = 1_024;
+
+    // Cold start on compact CUDA 35B uses CUDA_COMPACT_TREE_SLOPE_RATIO (1.7/26.0),
+    // canonical bucketing (`bucketed = true`), and `min_nodes = 4` (not Metal's 0.026/false).
+    let cold = model.fit_tree_cost_model_for_lanes_ctx(1, ctx);
+    assert!(cold.bucketed, "CUDA VerifyTree cost model must be bucketed");
+    assert_eq!(cold.min_nodes, 4);
+    assert!(
+        (cold.slope_ms / cold.base_ms - CUDA_COMPACT_TREE_SLOPE_RATIO).abs() < 1e-6,
+        "CUDA 35B cold prior ratio drifted: got {:.5} vs {:.5} ({cold:?})",
+        cold.slope_ms / cold.base_ms,
+        CUDA_COMPACT_TREE_SLOPE_RATIO
+    );
+
+    // 1. Extreme cold NVRTC JIT spikes (>8x prior) are rejected outright.
+    model.observe_cuda_tree_propose(1, 250.0);
+    model.observe_cuda_tree_verify(1, 8, 500.0, ctx);
+    let after_extreme = model.fit_tree_cost_model_for_lanes_ctx(1, ctx);
+    assert!(
+        (after_extreme.base_ms - cold.base_ms).abs() < 1e-9
+            && (after_extreme.slope_ms - cold.slope_ms).abs() < 1e-9,
+        "extreme >8x cold JIT spike must be rejected outright: before={cold:?} after={after_extreme:?}"
+    );
+
+    // 2. Moderate cold warmup spike (180 ms ~4.5x prior) followed by live RTX Spark N1X
+    //    curve (`propose = 3.7 ms`, `verify(T) = 23.5 + 3.0 * T` -> 35.5 @ T=4,
+    //    47.5 @ T=8, 59.5 @ T=12): >35% shift resets the warmup sample and OLS
+    //    converges cleanly to `(base = 27.2, slope = 3.0)`.
+    model.observe_cuda_tree_verify(1, 8, 180.0, ctx);
+    for _ in 0..4 {
+        model.observe_cuda_tree_propose(1, 3.7);
+        model.observe_cuda_tree_verify(1, 4, 35.5, ctx);
+        model.observe_cuda_tree_verify(1, 8, 47.5, ctx);
+        model.observe_cuda_tree_verify(1, 12, 59.5, ctx);
+    }
+    let fitted = model.fit_tree_cost_model_for_lanes_ctx(1, ctx);
+    assert!(
+        (fitted.base_ms - 27.2).abs() < 0.2 && (fitted.slope_ms - 3.0).abs() < 0.05,
+        "L=1 CUDA VerifyTree must converge to live (base=27.2, slope=3.0), got {fitted:?}"
+    );
+
+    // 3. Post-convergence >4x stall (400 ms @ T=8) is rejected without perturbing fit.
+    model.observe_cuda_tree_verify(1, 8, 400.0, ctx);
+    let after_stall = model.fit_tree_cost_model_for_lanes_ctx(1, ctx);
+    assert!(
+        (after_stall.base_ms - fitted.base_ms).abs() < 1e-9
+            && (after_stall.slope_ms - fitted.slope_ms).abs() < 1e-9,
+        "post-convergence >4x stall must be rejected outright: before={fitted:?} after={after_stall:?}"
+    );
+}
+
+#[test]
+fn cuda_verify_tree_multilane_online_calibration_converges_and_resists_jit_spikes() {
+    let mut model = WaveCostModel::with_moe_cuda(256, 8);
+    let ctx = 8_192;
+
+    // 1. Cold start at L=4: wave_base = (26.0 + 3.5*3) + (6.0 + 0.8*3) = 44.9 ms,
+    //    so base_eff = 44.9 / 4 = 11.225 ms (NOT c=1's 26.0/4 = 6.5 ms!).
+    let cold_l4 = model.fit_tree_cost_model_for_lanes_ctx(4, ctx);
+    assert!(cold_l4.bucketed);
+    assert_eq!(cold_l4.min_nodes, 4);
+    assert!(
+        (cold_l4.base_ms - 11.225).abs() < 1e-6 && (cold_l4.slope_ms - 1.7).abs() < 1e-6,
+        "L=4 cold prior must be (11.225, 1.7), got {cold_l4:?}"
+    );
+
+    // 2. Extreme cold JIT spikes at L=4 (>8x prior) are rejected outright.
+    model.observe_cuda_tree_propose(4, 250.0);
+    model.observe_cuda_tree_verify(4, 16, 800.0, ctx);
+    let after_jit = model.fit_tree_cost_model_for_lanes_ctx(4, ctx);
+    assert!(
+        (after_jit.base_ms - cold_l4.base_ms).abs() < 1e-9
+            && (after_jit.slope_ms - cold_l4.slope_ms).abs() < 1e-9,
+        "extreme >8x L=4 JIT spike must be rejected outright: got {after_jit:?}"
+    );
+
+    // 3. Moderate cold warmup spike (220 ms) followed by clean live L=4 samples
+    //    (`propose = 8.0 ms`, `verify(4, 16) = 102.0 ms`, total wave = 110.0 ms):
+    //    shift-reset clears the warmup spike and single-width load-ratio scaling
+    //    immediately lifts `base_eff` to ~16.6 ms (never 6.5 ms!).
+    model.observe_cuda_tree_verify(4, 16, 220.0, ctx);
+    for _ in 0..8 {
+        model.observe_cuda_tree_propose(4, 8.0);
+        model.observe_cuda_tree_verify(4, 16, 102.0, ctx);
+    }
+    let single_width = model.fit_tree_cost_model_for_lanes_ctx(4, ctx);
+    assert!(
+        single_width.base_ms > 15.5 && single_width.base_ms < 18.0,
+        "single-width L=4 @ 110ms wave must lift base_eff to ~16.6ms, got {single_width:?}"
+    );
+    assert!(
+        (single_width.slope_ms - 2.72).abs() < 0.15,
+        "single-width L=4 @ 110ms wave must scale slope to ~2.72ms, got {single_width:?}"
+    );
+
+    // 4. Multi-width observations at L=4 (`T_tot=16 -> 102ms`, `T_tot=24 -> 126ms`,
+    //    `propose = 8.0ms`, true wave `62.0 + 3.0 * T_tot`) converge OLS cleanly
+    //    to `base_eff = 62.0 / 4 = 15.5 ms`, `slope = 3.0 ms/row`.
+    for _ in 0..20 {
+        model.observe_cuda_tree_propose(4, 8.0);
+    }
+    for _ in 0..4 {
+        model.observe_cuda_tree_verify(4, 16, 102.0, ctx);
+        model.observe_cuda_tree_verify(4, 24, 126.0, ctx);
+    }
+    let converged_l4 = model.fit_tree_cost_model_for_lanes_ctx(4, ctx);
+    assert!(
+        (converged_l4.base_ms - 15.5).abs() < 0.15 && (converged_l4.slope_ms - 3.0).abs() < 0.05,
+        "L=4 multi-width OLS must converge to (15.5, 3.0), got {converged_l4:?}"
+    );
+
+    // 5. Post-convergence >4x stall at L=4 is rejected without perturbing fit.
+    model.observe_cuda_tree_verify(4, 24, 600.0, ctx);
+    let after_stall = model.fit_tree_cost_model_for_lanes_ctx(4, ctx);
+    assert!(
+        (after_stall.base_ms - converged_l4.base_ms).abs() < 1e-9
+            && (after_stall.slope_ms - converged_l4.slope_ms).abs() < 1e-9,
+        "post-convergence >4x L=4 stall must be rejected outright: got {after_stall:?}"
+    );
+
+    // 6. Wide multi-lane VerifyTree observations at L=2 (`T_tot = 24, 32` > 2*8=16)
+    //    and L=3 (`T_tot = 24, 30` > 3*8=24) are recorded cleanly instead of dropped!
+    for _ in 0..20 {
+        model.observe_cuda_tree_propose(2, 6.8);
+    }
+    for _ in 0..4 {
+        model.observe_cuda_tree_verify(2, 16, 76.0, ctx);
+        model.observe_cuda_tree_verify(2, 24, 96.0, ctx);
+        model.observe_cuda_tree_verify(2, 32, 116.0, ctx);
+    }
+    assert!(
+        (model.verify_cost_for_ctx(2, 32, ctx) - 116.0).abs() < 0.5,
+        "L=2 T_tot=32 VerifyTree observations must be recorded (not dropped above 16), got {:.2}",
+        model.verify_cost_for_ctx(2, 32, ctx)
+    );
+    let converged_l2 = model.fit_tree_cost_model_for_lanes_ctx(2, ctx);
+    // True L=2 curve: verify_base = 36.0, propose = 6.8 -> wave_base = 42.8 -> base_eff = 21.4, slope = 2.5
+    assert!(
+        (converged_l2.base_ms - 21.4).abs() < 0.25 && (converged_l2.slope_ms - 2.5).abs() < 0.05,
+        "L=2 wide VerifyTree OLS must converge to (21.4, 2.5), got {converged_l2:?}"
+    );
+}
+
+#[test]
+fn cuda_verify_tree_l4_does_not_starve_trees_under_110ms_wave_cost() {
+    use mlx_core::models::qwen3_5::verify_tree::TreeCostModel;
+
+    // Old broken static hack: c=1 base_ms=26.0 divided by 4 -> base_eff = 6.5 ms,
+    // slope = 1.7 ms/row (+26% per node), starving c=4 to T=4 on moderate confidence!
+    let old_starved = TreeCostModel {
+        base_ms: 26.0 / 4.0,
+        slope_ms: 1.7,
+        min_nodes: 4,
+        bucketed: true,
+    };
+
+    // Real c=4 wave (~110 ms at T_tot=16): both single-width calibrated and
+    // multi-width calibrated models keep base_eff ~16.5-17.5 ms instead of 6.5 ms.
+    let mut single_w = WaveCostModel::with_moe_cuda(256, 8);
+    let mut multi_w = WaveCostModel::with_moe_cuda(256, 8);
+    let ctx = 4_096;
+    for _ in 0..8 {
+        single_w.observe_cuda_tree_propose(4, 8.0);
+        single_w.observe_cuda_tree_verify(4, 16, 102.0, ctx);
+
+        multi_w.observe_cuda_tree_propose(4, 8.0);
+        multi_w.observe_cuda_tree_verify(4, 16, 102.0, ctx);
+        multi_w.observe_cuda_tree_verify(4, 24, 122.0, ctx);
+    }
+    let cal_single = single_w.fit_tree_cost_model_for_lanes_ctx(4, ctx);
+    let cal_multi = multi_w.fit_tree_cost_model_for_lanes_ctx(4, ctx);
+
+    assert!(
+        cal_single.base_ms > 15.0 && cal_multi.base_ms > 16.0,
+        "calibrated L=4 base_eff must reflect true ~110ms wave (>> 6.5ms): single={cal_single:?}, multi={cal_multi:?}"
+    );
+
+    // At c=4, per-lane max_nodes is 8 (32 / 4). On q = 0.75 moderate confidence,
+    // old 6.5 + 1.7*T starves to T=4 whereas calibrated L=4 expands to T=6!
+    let est_75 = &geometric(0.75)[..8];
+    assert_eq!(
+        old_starved.choose_tree_size(est_75),
+        4,
+        "old static 6.5+1.7*T starves q=0.75 down to T=4"
+    );
+    assert!(
+        cal_single.choose_tree_size(est_75) >= 6,
+        "single-width calibrated L=4 must not starve q=0.75 to T=4, got {} ({cal_single:?})",
+        cal_single.choose_tree_size(est_75)
+    );
+    assert!(
+        cal_multi.choose_tree_size(est_75) >= 6,
+        "multi-width calibrated L=4 must not starve q=0.75 to T=4, got {} ({cal_multi:?})",
+        cal_multi.choose_tree_size(est_75)
+    );
+
+    // On high-confidence code (q = 0.85), old 6.5 + 1.7*T caps at T=6 while
+    // calibrated L=4 reaches full T=8!
+    let est_85 = &geometric(0.85)[..8];
+    assert_eq!(old_starved.choose_tree_size(est_85), 6);
+    assert_eq!(
+        cal_multi.choose_tree_size(est_85),
+        8,
+        "calibrated L=4 must reach full T=8 on q=0.85, got {} ({cal_multi:?})",
+        cal_multi.choose_tree_size(est_85)
+    );
+}
+
+#[test]
+fn cuda_verify_tree_env_override_pinning_disables_online_updates() {
+    let ctx = 2_048;
+
+    // 1. Pinning MLX_QWEN4_TREE_COST_BASE + MLX_QWEN4_TREE_COST_SLOPE disables
+    //    online updates in observe_cuda_tree_* and pins both L=1 and L=4 models.
+    with_tree_cost_env_for_test(
+        &[
+            ("MLX_QWEN4_TREE_COST_BASE", "22.5"),
+            ("MLX_QWEN4_TREE_COST_SLOPE", "2.1"),
+            ("MLX_QWEN4_TREE_MIN_NODES", "6"),
+            ("MLX_QWEN4_TREE_BUCKETED", "0"),
+        ],
+        || {
+            assert!(WaveCostModel::tree_cost_model_has_cost_env_override());
+            assert!(WaveCostModel::tree_cost_model_has_env_override());
+
+            let mut model = WaveCostModel::with_moe_cuda(256, 8);
+            let before_l1_v = model.verify_cost_for_ctx(1, 8, ctx);
+            let before_l4_v = model.verify_cost_for_ctx(4, 16, ctx);
+            let before_l1_p = model.propose_cost(1);
+            let before_l4_p = model.propose_cost(4);
+
+            for _ in 0..10 {
+                model.observe_cuda_tree_propose(1, 3.5);
+                model.observe_cuda_tree_verify(1, 8, 55.0, ctx);
+                model.observe_cuda_tree_propose(4, 9.0);
+                model.observe_cuda_tree_verify(4, 16, 120.0, ctx);
+            }
+            assert_eq!(model.verify_cost_for_ctx(1, 8, ctx), before_l1_v);
+            assert_eq!(model.verify_cost_for_ctx(4, 16, ctx), before_l4_v);
+            assert_eq!(model.propose_cost(1), before_l1_p);
+            assert_eq!(model.propose_cost(4), before_l4_p);
+
+            for lanes in [1usize, 4] {
+                let pinned = model.tree_cost_model_for_lanes_ctx(lanes, ctx);
+                assert!((pinned.base_ms - 22.5).abs() < 1e-9);
+                assert!((pinned.slope_ms - 2.1).abs() < 1e-9);
+                assert_eq!(pinned.min_nodes, 6);
+                assert!(!pinned.bucketed);
+            }
+        },
+    );
+
+    // 2. Pinning ONLY MLX_QWEN4_TREE_COST_BASE still disables online updates so
+    //    slope never drifts during single-axis sweeps.
+    with_tree_cost_env_for_test(&[("MLX_QWEN4_TREE_COST_BASE", "18.0")], || {
+        assert!(WaveCostModel::tree_cost_model_has_cost_env_override());
+        let mut model = WaveCostModel::with_moe_cuda(256, 8);
+        let initial = model.tree_cost_model_for_lanes_ctx(4, ctx);
+        assert!((initial.base_ms - 18.0).abs() < 1e-9);
+        for _ in 0..10 {
+            model.observe_cuda_tree_propose(4, 12.0);
+            model.observe_cuda_tree_verify(4, 16, 110.0, ctx);
+            model.observe_cuda_tree_verify(4, 24, 140.0, ctx);
+        }
+        let after = model.tree_cost_model_for_lanes_ctx(4, ctx);
+        assert!((after.base_ms - 18.0).abs() < 1e-9);
+        assert!(
+            (after.slope_ms - initial.slope_ms).abs() < 1e-9,
+            "pinning MLX_QWEN4_TREE_COST_BASE must disable online slope drift: before={initial:?} after={after:?}"
+        );
+    });
+
+    // 3. Pinning ONLY MLX_QWEN4_TREE_MIN_NODES + MLX_QWEN4_TREE_BUCKETED disables
+    //    automatic exploration hints (`has_env_override == true`) while allowing
+    //    online (base, slope) calibration (`has_cost_env_override == false`).
+    with_tree_cost_env_for_test(
+        &[
+            ("MLX_QWEN4_TREE_MIN_NODES", "6"),
+            ("MLX_QWEN4_TREE_BUCKETED", "0"),
+        ],
+        || {
+            assert!(!WaveCostModel::tree_cost_model_has_cost_env_override());
+            assert!(WaveCostModel::tree_cost_model_has_env_override());
+
+            let mut model = WaveCostModel::with_moe_cuda(256, 8);
+            for _ in 0..4 {
+                model.observe_cuda_tree_propose(1, 3.7);
+                model.observe_cuda_tree_verify(1, 4, 35.5, ctx);
+                model.observe_cuda_tree_verify(1, 12, 59.5, ctx);
+            }
+            let calibrated = model.tree_cost_model_for_lanes_ctx(1, ctx);
+            assert!((calibrated.base_ms - 27.2).abs() < 0.2);
+            assert!((calibrated.slope_ms - 3.0).abs() < 0.05);
+            assert_eq!(calibrated.min_nodes, 6);
+            assert!(!calibrated.bucketed);
+        },
+    );
+}
+
+#[test]
+fn cuda_verify_tree_mixed_wave_uses_propose_lanes_separately_from_verify_lanes() {
+    let mut model = WaveCostModel::with_moe_cuda(256, 8);
+    let ctx = 4_096;
+
+    // Distinct measured proposal costs: L=1 is 3.0 ms, L=4 is 25.0 ms.
+    // (25.0 ms < PROPOSE_FIRST_CLAMP_RATIO * prior(4) = 3 * 8.4 = 25.2 ms, so unclamped.)
+    for _ in 0..32 {
+        model.observe_cuda_tree_propose(1, 3.0);
+        model.observe_cuda_tree_propose(4, 25.0);
+    }
+
+    // Distinct verification curves for L=1 (`verify(1, T) = 23.5 + 2.0 * T`)
+    // vs L=4 (`verify(4, T_tot) = 54.0 + 3.0 * T_tot`, i.e. 102 @ 16, 126 @ 24).
+    for _ in 0..4 {
+        model.observe_cuda_tree_verify(1, 4, 31.5, ctx);
+        model.observe_cuda_tree_verify(1, 12, 47.5, ctx);
+        model.observe_cuda_tree_verify(4, 16, 102.0, ctx);
+        model.observe_cuda_tree_verify(4, 24, 126.0, ctx);
+    }
+
+    // Homogeneous L=4 wave (`verify_lanes = 4, propose_lanes = 4`):
+    // wave_base = 54.0 + 25.0 = 79.0 -> base_eff = 79.0 / 4 = 19.75 ms, slope = 3.0 ms/row.
+    let homo_l4 = model.fit_tree_cost_model_for_lanes_ctx(4, ctx);
+    assert!(
+        (homo_l4.base_ms - 19.75).abs() < 0.25 && (homo_l4.slope_ms - 3.0).abs() < 0.05,
+        "homogeneous L=4 must use L=4 verify (54.0, 3.0) + L=4 propose (~25.0): got {homo_l4:?}"
+    );
+
+    // Mixed wave (`verify_lanes = 4, propose_lanes = 1`, e.g. 1 speculative + 3 AR lanes):
+    // MUST use the L=4 verification curve (verify_base = 54.0, slope = 3.0) AND
+    // the L=1 proposal cost (3.0 ms), NOT L=4's 25.0 ms!
+    // wave_base = 54.0 + 3.0 = 57.0 -> base_eff = 57.0 / 4 = 14.25 ms, slope = 3.0 ms/row.
+    let mixed = model.fit_tree_cost_model_for_wave_ctx(4, 1, ctx);
+    assert!(
+        (mixed.base_ms - 14.25).abs() < 0.15 && (mixed.slope_ms - 3.0).abs() < 0.05,
+        "mixed (verify=4, propose=1) must use L=4 verify (54.0, 3.0) + L=1 propose (3.0) -> (14.25, 3.0), got {mixed:?}"
+    );
+    assert!(
+        (homo_l4.base_ms - mixed.base_ms - (25.0 - 3.0) / 4.0).abs() < 0.25,
+        "mixed vs homogeneous base_eff delta must reflect (propose[4] - propose[1]) / 4 = 5.5ms: homo={homo_l4:?}, mixed={mixed:?}"
+    );
+
+    // `tree_cost_model_for_wave_ctx` matches `fit_tree_cost_model_for_wave_ctx`
+    // without env overrides, and respects env overrides when pinned.
+    let via_tree_api = model.tree_cost_model_for_wave_ctx(4, 1, ctx);
+    assert!((via_tree_api.base_ms - mixed.base_ms).abs() < 1e-9);
+    assert!((via_tree_api.slope_ms - mixed.slope_ms).abs() < 1e-9);
+
+    with_tree_cost_env_for_test(&[("MLX_QWEN4_TREE_COST_BASE", "11.5")], || {
+        let overridden = model.tree_cost_model_for_wave_ctx(4, 1, ctx);
+        assert!((overridden.base_ms - 11.5).abs() < 1e-9);
+        assert!((overridden.slope_ms - mixed.slope_ms).abs() < 1e-9);
+    });
+}

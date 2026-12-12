@@ -1,9 +1,11 @@
 use mlx_core::array::memory::{
     FreeReleasedSources, PAGED_PREFILL_CHUNK_SIZE_DEFAULT,
     PRIVACY_FILTER_CACHE_CLEAR_INTERVAL_DEFAULT, SoftTrimPhase, TEST_CLEAR_CACHE_CALLS,
-    TEST_SOFT_TRIM_CALLS, TEST_TRIM_CACHE_CALLS, materialize_weights,
-    metal_soft_trim_bounds_for_cap, parse_chunk_size, parse_privacy_filter_cache_clear_interval,
-    should_clear_for_privacy_filter_call, soft_trim_metal_cache, trim_cache, trim_cache_if_above,
+    TEST_SOFT_TRIM_CALLS, TEST_TRIM_CACHE_CALLS, cuda_soft_trim_effective_cap, materialize_weights,
+    maybe_clear_cache_for_paged_step, paged_decode_cache_clear_interval, parse_chunk_size,
+    parse_privacy_filter_cache_clear_interval, should_clear_for_privacy_filter_call,
+    soft_trim_bounds, soft_trim_bounds_for_cuda, soft_trim_bounds_for_metal_cap, soft_trim_cache,
+    trim_cache, trim_cache_if_above,
 };
 use mlx_core::array::{DType, MxArray};
 
@@ -236,85 +238,85 @@ fn should_clear_for_privacy_filter_call_never_fires_for_nonpositive_interval() {
 }
 
 #[test]
-fn metal_soft_trim_bounds_for_cap_enforces_2x_hysteresis_and_ceilings() {
+fn soft_trim_bounds_for_metal_cap_enforces_2x_hysteresis_and_ceilings() {
     const MIB: u64 = 1u64 << 20;
     const GIB: u64 = 1u64 << 30;
 
     // Zero cap drains immediately in both phases.
     assert_eq!(
-        metal_soft_trim_bounds_for_cap(SoftTrimPhase::Decode, 0),
+        soft_trim_bounds_for_metal_cap(SoftTrimPhase::Decode, 0),
         (0, 0)
     );
     assert_eq!(
-        metal_soft_trim_bounds_for_cap(SoftTrimPhase::Prefill, 0),
+        soft_trim_bounds_for_metal_cap(SoftTrimPhase::Prefill, 0),
         (0, 0)
     );
 
     // Tiny odd cap never violates target <= high_water.
     for cap in [1, 2, 3, 7, 15] {
         for phase in [SoftTrimPhase::Decode, SoftTrimPhase::Prefill] {
-            let (hi, lo) = metal_soft_trim_bounds_for_cap(phase, cap);
+            let (hi, lo) = soft_trim_bounds_for_metal_cap(phase, cap);
             assert!(lo <= hi, "phase={phase:?} cap={cap}: lo={lo} > hi={hi}");
         }
     }
 
     // Small decode-scoped cap (128 MiB): half / quarter.
     assert_eq!(
-        metal_soft_trim_bounds_for_cap(SoftTrimPhase::Decode, 128 * MIB),
+        soft_trim_bounds_for_metal_cap(SoftTrimPhase::Decode, 128 * MIB),
         (64 * MIB, 32 * MIB)
     );
     assert_eq!(
-        metal_soft_trim_bounds_for_cap(SoftTrimPhase::Prefill, 128 * MIB),
+        soft_trim_bounds_for_metal_cap(SoftTrimPhase::Prefill, 128 * MIB),
         (64 * MIB, 32 * MIB)
     );
 
     // 1 GiB tight-fit cap.
     assert_eq!(
-        metal_soft_trim_bounds_for_cap(SoftTrimPhase::Decode, GIB),
+        soft_trim_bounds_for_metal_cap(SoftTrimPhase::Decode, GIB),
         (512 * MIB, 256 * MIB)
     );
     assert_eq!(
-        metal_soft_trim_bounds_for_cap(SoftTrimPhase::Prefill, GIB),
+        soft_trim_bounds_for_metal_cap(SoftTrimPhase::Prefill, GIB),
         (512 * MIB, 256 * MIB)
     );
 
     // 2 GiB cap: Decode hits its (1 GiB, 512 MiB) ceiling.
     assert_eq!(
-        metal_soft_trim_bounds_for_cap(SoftTrimPhase::Decode, 2 * GIB),
+        soft_trim_bounds_for_metal_cap(SoftTrimPhase::Decode, 2 * GIB),
         (GIB, 512 * MIB)
     );
     assert_eq!(
-        metal_soft_trim_bounds_for_cap(SoftTrimPhase::Prefill, 2 * GIB),
+        soft_trim_bounds_for_metal_cap(SoftTrimPhase::Prefill, 2 * GIB),
         (GIB, 512 * MIB)
     );
 
     // 4 GiB steady-state cap: Decode stays at (1 GiB, 512 MiB), Prefill reaches (2 GiB, 1 GiB).
     assert_eq!(
-        metal_soft_trim_bounds_for_cap(SoftTrimPhase::Decode, 4 * GIB),
+        soft_trim_bounds_for_metal_cap(SoftTrimPhase::Decode, 4 * GIB),
         (GIB, 512 * MIB)
     );
     assert_eq!(
-        metal_soft_trim_bounds_for_cap(SoftTrimPhase::Prefill, 4 * GIB),
+        soft_trim_bounds_for_metal_cap(SoftTrimPhase::Prefill, 4 * GIB),
         (2 * GIB, GIB)
     );
 
     // 6 GiB (< 8 GiB): Prefill still caps at 2 GiB high-water.
     assert_eq!(
-        metal_soft_trim_bounds_for_cap(SoftTrimPhase::Prefill, 6 * GIB),
+        soft_trim_bounds_for_metal_cap(SoftTrimPhase::Prefill, 6 * GIB),
         (2 * GIB, GIB)
     );
 
     // >= 8 GiB explicit cap: Prefill lifts to (4 GiB, 2 GiB), Decode stays at (1 GiB, 512 MiB).
     assert_eq!(
-        metal_soft_trim_bounds_for_cap(SoftTrimPhase::Decode, 8 * GIB),
+        soft_trim_bounds_for_metal_cap(SoftTrimPhase::Decode, 8 * GIB),
         (GIB, 512 * MIB)
     );
     assert_eq!(
-        metal_soft_trim_bounds_for_cap(SoftTrimPhase::Prefill, 8 * GIB),
+        soft_trim_bounds_for_metal_cap(SoftTrimPhase::Prefill, 8 * GIB),
         (4 * GIB, 2 * GIB)
     );
     assert_eq!(
-        metal_soft_trim_bounds_for_cap(SoftTrimPhase::Prefill, 64 * GIB),
+        soft_trim_bounds_for_metal_cap(SoftTrimPhase::Prefill, 64 * GIB),
         (4 * GIB, 2 * GIB)
     );
 }
@@ -373,9 +375,9 @@ fn trim_cache_and_trim_cache_if_above_exercise_fast_path_and_eviction() {
         clears_before
     );
 
-    // `soft_trim_metal_cache` records its check counter without calling nuclear `clear_cache`.
+    // `soft_trim_cache` records its check counter without calling nuclear `clear_cache`.
     let checks_before = TEST_SOFT_TRIM_CALLS.with(std::cell::Cell::get);
-    let _ = soft_trim_metal_cache(SoftTrimPhase::Decode);
+    let _ = soft_trim_cache(SoftTrimPhase::Decode);
     assert_eq!(
         TEST_CLEAR_CACHE_CALLS.with(std::cell::Cell::get),
         clears_before
@@ -383,5 +385,128 @@ fn trim_cache_and_trim_cache_if_above_exercise_fast_path_and_eviction() {
     assert_eq!(
         TEST_SOFT_TRIM_CALLS.with(std::cell::Cell::get),
         checks_before + 1
+    );
+}
+
+#[test]
+fn soft_trim_bounds_and_soft_trim_cache_enforce_2x_hysteresis() {
+    const MIB: u64 = 1u64 << 20;
+    const GIB: u64 = 1u64 << 30;
+
+    assert_eq!(
+        soft_trim_bounds_for_cuda(SoftTrimPhase::Prefill, 0, None),
+        (0, 0)
+    );
+    assert_eq!(
+        soft_trim_bounds_for_cuda(SoftTrimPhase::Decode, 8 * GIB, Some(0)),
+        (0, 0)
+    );
+    for threshold in [1, 2, 3, 7, 15, GIB, 2 * GIB, 4 * GIB, 8 * GIB] {
+        let (hi, lo) = soft_trim_bounds_for_cuda(SoftTrimPhase::Prefill, threshold, None);
+        assert_eq!(hi, threshold);
+        assert_eq!(lo, threshold / 2);
+        assert!(lo <= hi);
+    }
+    // Windows WDDM default 8 GiB ceiling keeps both Prefill (4G -> 2G) and
+    // Decode (2G -> 1G) strictly below the 8 GiB allocator ceiling even when
+    // device-derived threshold is 10.67 GiB.
+    assert_eq!(
+        soft_trim_bounds_for_cuda(SoftTrimPhase::Prefill, 10 * GIB, Some(8 * GIB)),
+        (4 * GIB, 2 * GIB)
+    );
+    assert_eq!(
+        soft_trim_bounds_for_cuda(SoftTrimPhase::Decode, 10 * GIB, Some(8 * GIB)),
+        (2 * GIB, GIB)
+    );
+    // Tighter coordinator ceilings (e.g. 2 GiB or 1 GiB) clamp high-water to
+    // cap / 2 so trimming remains reachable below the allocator ceiling.
+    assert_eq!(
+        soft_trim_bounds_for_cuda(SoftTrimPhase::Prefill, 10 * GIB, Some(2 * GIB)),
+        (GIB, 512 * MIB)
+    );
+    assert_eq!(
+        soft_trim_bounds_for_cuda(SoftTrimPhase::Decode, 10 * GIB, Some(GIB)),
+        (512 * MIB, 256 * MIB)
+    );
+    // Uncapped / large-cap Linux unified-memory Spark preserves full Prefill threshold
+    // while keeping Decode bounded at 2 GiB -> 1 GiB.
+    assert_eq!(
+        soft_trim_bounds_for_cuda(SoftTrimPhase::Prefill, 10 * GIB, Some(128 * GIB)),
+        (10 * GIB, 5 * GIB)
+    );
+    assert_eq!(
+        soft_trim_bounds_for_cuda(SoftTrimPhase::Decode, 10 * GIB, Some(128 * GIB)),
+        (2 * GIB, GIB)
+    );
+
+    // Windows WDDM clamps even large coordinator active_cap_bytes (e.g. 102 GiB on
+    // 128 GiB Spark N1X) to the 8 GiB WDDM pool ceiling so Prefill trims 4 GiB -> 2 GiB
+    // instead of climbing past 8 GiB into WDDM thrash; tighter coordinator caps stay intact.
+    assert_eq!(
+        cuda_soft_trim_effective_cap(Some(102 * GIB), 128 * GIB, true),
+        Some(8 * GIB)
+    );
+    assert_eq!(
+        soft_trim_bounds_for_cuda(
+            SoftTrimPhase::Prefill,
+            8 * GIB,
+            cuda_soft_trim_effective_cap(Some(102 * GIB), 128 * GIB, true)
+        ),
+        (4 * GIB, 2 * GIB)
+    );
+    assert_eq!(
+        cuda_soft_trim_effective_cap(Some(2 * GIB), 128 * GIB, true),
+        Some(2 * GIB)
+    );
+    assert_eq!(
+        cuda_soft_trim_effective_cap(Some(102 * GIB), 128 * GIB, false),
+        Some(102 * GIB)
+    );
+
+    for phase in [SoftTrimPhase::Decode, SoftTrimPhase::Prefill] {
+        let (hi, lo) = soft_trim_bounds(phase);
+        assert!(lo <= hi, "phase={phase:?}: lo={lo} > hi={hi}");
+        assert_eq!(lo, hi / 2, "phase={phase:?}: expected 2x hysteresis");
+        if mlx_core::accelerator::cuda_ops_available() {
+            assert!(
+                hi >= 512 * MIB,
+                "CUDA high-water must stay positive under default caps, got {hi}"
+            );
+            #[cfg(target_os = "windows")]
+            assert!(
+                hi < 8 * GIB,
+                "Windows CUDA high-water ({hi}) must stay strictly below 8 GiB WDDM ceiling"
+            );
+        }
+    }
+
+    // `soft_trim_cache` increments the soft-trim check counter without
+    // invoking nuclear `clear_cache`.
+    let clears_before = TEST_CLEAR_CACHE_CALLS.with(std::cell::Cell::get);
+    let checks_before = TEST_SOFT_TRIM_CALLS.with(std::cell::Cell::get);
+    let _ = soft_trim_cache(SoftTrimPhase::Prefill);
+    assert_eq!(
+        TEST_CLEAR_CACHE_CALLS.with(std::cell::Cell::get),
+        clears_before
+    );
+    assert_eq!(
+        TEST_SOFT_TRIM_CALLS.with(std::cell::Cell::get),
+        checks_before + 1
+    );
+
+    // `maybe_clear_cache_for_paged_step` at the cadence step routes through
+    // unified `soft_trim_cache` instead of calling nuclear `clear_cache`.
+    let step = paged_decode_cache_clear_interval() - 1;
+    let checks_before_step = TEST_SOFT_TRIM_CALLS.with(std::cell::Cell::get);
+    maybe_clear_cache_for_paged_step(step);
+    assert_eq!(
+        TEST_CLEAR_CACHE_CALLS.with(std::cell::Cell::get),
+        clears_before,
+        "paged decode step cadence must not call nuclear clear_cache"
+    );
+    assert_eq!(
+        TEST_SOFT_TRIM_CALLS.with(std::cell::Cell::get),
+        checks_before_step + 1,
+        "paged decode step cadence must invoke soft_trim_cache"
     );
 }

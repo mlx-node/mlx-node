@@ -6,7 +6,7 @@
  * Architecture: dedicated model thread owns all state (weights, KV caches,
  * tokenizer). NAPI methods dispatch commands via channels and await responses.
  */
-use crate::array::{MxArray, clear_cache};
+use crate::array::MxArray;
 use crate::model_thread::ResponseTx;
 use crate::models::paddleocr_vl::chat::{
     ChatRole, VLMBatchItem, VLMChatConfig, VLMChatMessage, VLMChatResult,
@@ -566,11 +566,7 @@ impl VLModelInner {
                 }
 
                 lm.eval_fused_kv_caches();
-                if crate::accelerator::cuda_ops_available() {
-                    clear_cache();
-                } else {
-                    crate::array::soft_trim_metal_cache(crate::array::SoftTrimPhase::Prefill);
-                }
+                crate::array::soft_trim_cache(crate::array::SoftTrimPhase::Prefill);
 
                 offset += n_to_process;
             }
@@ -588,11 +584,7 @@ impl VLModelInner {
                 lm.forward_fused(&inputs_embeds, &position_ids)?
             };
             lm.eval_fused_kv_caches();
-            if crate::accelerator::cuda_ops_available() {
-                clear_cache();
-            } else {
-                crate::array::soft_trim_metal_cache(crate::array::SoftTrimPhase::Prefill);
-            }
+            crate::array::soft_trim_cache(crate::array::SoftTrimPhase::Prefill);
             logits
                 .slice_axis(1, seq_len - 1, seq_len)?
                 .squeeze(Some(&[0, 1]))?
@@ -777,11 +769,7 @@ impl VLModelInner {
             }
 
             if step > 0 && step % 256 == 0 {
-                if crate::accelerator::cuda_ops_available() {
-                    clear_cache();
-                } else {
-                    crate::array::soft_trim_metal_cache(crate::array::SoftTrimPhase::Decode);
-                }
+                crate::array::soft_trim_cache(crate::array::SoftTrimPhase::Decode);
             }
 
             token = next_tok;
@@ -1098,11 +1086,7 @@ impl VLModelInner {
                 lm.forward_fused_extract_kv(&inputs_embeds, &position_ids)?
             };
 
-            if crate::accelerator::cuda_ops_available() {
-                clear_cache();
-            } else {
-                crate::array::soft_trim_metal_cache(crate::array::SoftTrimPhase::Prefill);
-            }
+            crate::array::soft_trim_cache(crate::array::SoftTrimPhase::Prefill);
 
             // Sample first token (with logprobs if requested)
             let seq_len = logits.shape_at(1)?;
@@ -1221,11 +1205,7 @@ impl VLModelInner {
         for v in batch_kv_values.iter().flatten() {
             v.eval();
         }
-        if crate::accelerator::cuda_ops_available() {
-            clear_cache();
-        } else {
-            crate::array::soft_trim_metal_cache(crate::array::SoftTrimPhase::Prefill);
-        }
+        crate::array::soft_trim_cache(crate::array::SoftTrimPhase::Prefill);
 
         // === STEP 3: Batched decode loop ===
         let mut generated_tokens: Vec<Vec<u32>> =
@@ -1451,11 +1431,7 @@ impl VLModelInner {
 
             // Periodic cleanup
             if step > 0 && step % 256 == 0 {
-                if crate::accelerator::cuda_ops_available() {
-                    clear_cache();
-                } else {
-                    crate::array::soft_trim_metal_cache(crate::array::SoftTrimPhase::Decode);
-                }
+                crate::array::soft_trim_cache(crate::array::SoftTrimPhase::Decode);
             }
         }
 

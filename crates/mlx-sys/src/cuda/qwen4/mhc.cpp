@@ -1,12 +1,31 @@
+#if defined(_WIN32)
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#endif
+
 #include "cuda/qwen4/common.h"
 
 #ifdef MLX_NODE_CUDA_ENABLED
+#include "cuda/cuda_workspace_registry.h"
 
+#include <algorithm>
+#include <climits>
 #include <cstdint>
 #include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <deque>
+#include <memory>
 #include <mutex>
 #include <optional>
 #include <stdexcept>
+#include <string>
+#include <string_view>
 #include <unordered_map>
 #include <vector>
 
@@ -321,6 +340,7 @@ class Qwen4HcDownActCuda final : public Primitive {
         };
         auto fn = cu::jit_kernel(
             encoder.device(), qwen4_mhc_source, kBf16Prefill[g_idx][mode_slot]);
+        ensure_mhc_smem_carveout(fn, 100);
         const uint32_t grid_x = static_cast<uint32_t>((M + 63) / 64);
         encoder.add_kernel_node_raw(
             fn, dim3(grid_x, 1, 1), dim3(256, 1, 1), {}, 0, args.args());
@@ -549,7 +569,7 @@ class Qwen4HcUpMixCuda final : public UnaryPrimitive {
             dim3(32, 4, 1), {}, 0, args.args());
         return;
       }
-      if (M > 32) {
+      if (M > 16) {
         static constexpr const char* kBf16UpPrefill[2] = {
             "qwen4_hc_up_mix_bf16_prefill_cuda<2048, 256>",
             "qwen4_hc_up_mix_bf16_prefill_cuda<2560, 320>",
@@ -917,6 +937,590 @@ class Qwen4DequantQ8Bf16Cuda final : public Primitive {
 
  private:
   bool symmetric_;
+};
+
+// ============================================================================
+// 8. Fused L2-Tiled + 2-Stream Ping-Pong BF16 mHC Prefill Primitive
+// ============================================================================
+
+bool mhc_cuda_disk_cache_enabled() {
+  static const bool enabled = []() {
+#if defined(_WIN32)
+    wchar_t buf[16] = {};
+    DWORD len = GetEnvironmentVariableW(L"MLX_CUDA_DISK_CACHE", buf, 16);
+    if (len == 1 && buf[0] == L'0') {
+      return false;
+    }
+    return true;
+#else
+    const char* v = std::getenv("MLX_CUDA_DISK_CACHE");
+    return !(v && v[0] == '0' && v[1] == '\0');
+#endif
+  }();
+  return enabled;
+}
+
+// Bundles all 18 fused-HC prefill slice kernels into a single shared JitModule
+// per device (process-wide mutex table + thread-local lookup -> zero concurrent
+// JitModule::get_kernel race and 1 NVRTC compile per device).
+CUfunction qwen4_fused_hc_slice_kernel(cu::Device& device, std::string_view entry) {
+  struct DeviceKernelTable {
+    std::deque<std::string> entry_storage;
+    std::unordered_map<std::string_view, CUfunction> kernels;
+  };
+
+  static std::mutex mu;
+  static auto* dev_tables =
+      new std::unordered_map<int, std::shared_ptr<DeviceKernelTable>>();
+  thread_local std::unordered_map<int, std::shared_ptr<DeviceKernelTable>>
+      tl_tables;
+
+  const int dev_id = device.cuda_device();
+  if (auto tl_it = tl_tables.find(dev_id); tl_it != tl_tables.end()) {
+    if (auto kit = tl_it->second->kernels.find(entry);
+        kit != tl_it->second->kernels.end()) {
+      return kit->second;
+    }
+  }
+
+  std::shared_ptr<DeviceKernelTable> table;
+  {
+    std::lock_guard<std::mutex> lk(mu);
+    auto it = dev_tables->find(dev_id);
+    if (it != dev_tables->end()) {
+      table = it->second;
+    } else {
+      static constexpr const char* kAllEntries[] = {
+          "qwen4_inject_norm_4stream_slice_cuda<2048, false, false>",
+          "qwen4_inject_norm_4stream_slice_cuda<2048, false, true>",
+          "qwen4_inject_norm_4stream_slice_cuda<2048, true, false>",
+          "qwen4_inject_norm_4stream_slice_cuda<2048, true, true>",
+          "qwen4_inject_norm_4stream_slice_cuda<2560, false, false>",
+          "qwen4_inject_norm_4stream_slice_cuda<2560, false, true>",
+          "qwen4_inject_norm_4stream_slice_cuda<2560, true, false>",
+          "qwen4_inject_norm_4stream_slice_cuda<2560, true, true>",
+          "qwen4_hc_down_act_bf16_slice_cuda<8192, 256, 0>",
+          "qwen4_hc_down_act_bf16_slice_cuda<8192, 256, 2>",
+          "qwen4_hc_down_act_bf16_slice_cuda<8192, 256, 3>",
+          "qwen4_hc_down_act_bf16_slice_cuda<8192, 256, 4>",
+          "qwen4_hc_down_act_bf16_slice_cuda<10240, 320, 0>",
+          "qwen4_hc_down_act_bf16_slice_cuda<10240, 320, 2>",
+          "qwen4_hc_down_act_bf16_slice_cuda<10240, 320, 3>",
+          "qwen4_hc_down_act_bf16_slice_cuda<10240, 320, 4>",
+          "qwen4_hc_up_mix_bf16_slice_cuda<2048, 256>",
+          "qwen4_hc_up_mix_bf16_slice_cuda<2560, 320>",
+      };
+      const std::string_view src(
+          qwen4_mhc_source, sizeof(qwen4_mhc_source) - 1);
+      static const uint64_t module_hash = [&]() {
+        uint64_t h = cu::fnv1a_64(src);
+        for (const char* name : kAllEntries) {
+          h ^= cu::fnv1a_64(name) + 0x9e3779b97f4a7c15ULL + (h << 6) + (h >> 2);
+        }
+        return h;
+      }();
+      const bool use_disk_cache = mhc_cuda_disk_cache_enabled();
+      const std::string module_name = use_disk_cache
+          ? ("mlx_node_qwen4_fused_hc_slice_" + std::to_string(module_hash) +
+             "_" + cu::jit_cache_signature(device))
+          : ("mlx_node_qwen4_fused_hc_slice_" + std::to_string(module_hash) +
+             "_" + std::to_string(device.compute_capability_major()) + "_" +
+             std::to_string(device.compute_capability_minor()));
+
+      auto& module = cu::get_jit_module(
+          device,
+          module_name,
+          [&] {
+            std::vector<std::string> names;
+            names.reserve(std::size(kAllEntries));
+            for (const char* name : kAllEntries) {
+              names.emplace_back(name);
+            }
+            return std::make_tuple(false, std::string(src), std::move(names));
+          },
+          /*use_disk_cache=*/use_disk_cache);
+
+      auto built = std::make_shared<DeviceKernelTable>();
+      built->kernels.reserve(std::size(kAllEntries));
+      for (const char* name : kAllEntries) {
+        CUfunction fn = module.get_kernel(name);
+        built->entry_storage.emplace_back(name);
+        built->kernels.emplace(
+            std::string_view(built->entry_storage.back()), fn);
+      }
+      table = std::move(built);
+      dev_tables->emplace(dev_id, table);
+    }
+  }
+
+  tl_tables[dev_id] = table;
+  if (auto kit = table->kernels.find(entry); kit != table->kernels.end()) {
+    return kit->second;
+  }
+  throw std::runtime_error(
+      "qwen4_fused_hc_slice_kernel: unknown kernel entry '" +
+      std::string(entry) + "'");
+}
+
+struct Qwen4FusedHcWorkspace {
+  std::mutex mu;
+  uint64_t use_gen = 0;
+  size_t cap_normed = 0;  // BF16 elements in L2-tiled normed scratch
+  size_t cap_down = 0;    // BF16 elements in L2-tiled down scratch
+  std::optional<array> normed;
+  std::optional<array> down;
+
+  void reset_locked() {
+    normed.reset();
+    down.reset();
+    cap_normed = 0;
+    cap_down = 0;
+  }
+
+  void ensure_buffers_locked(
+      size_t need_normed, size_t need_down, cu::CommandEncoder& encoder) {
+    const bool alloc_normed = (need_normed > cap_normed || !normed);
+    const bool alloc_down = (need_down > cap_down || !down);
+    if (!alloc_normed && !alloc_down) {
+      return;
+    }
+    // Allocate into locals first so OOM leaves existing workspace intact.
+    std::optional<array> new_normed;
+    std::optional<array> new_down;
+    if (alloc_normed) {
+      new_normed.emplace(
+          alloc_persistent({static_cast<int>(need_normed)}, bfloat16, encoder));
+    }
+    if (alloc_down) {
+      new_down.emplace(
+          alloc_persistent({static_cast<int>(need_down)}, bfloat16, encoder));
+    }
+    auto retire = [&](std::optional<array>& opt) {
+      if (opt) {
+        encoder.add_temporary(std::move(*opt));
+        opt.reset();
+      }
+    };
+    if (alloc_normed) {
+      retire(normed);
+      normed = std::move(new_normed);
+      cap_normed = need_normed;
+    }
+    if (alloc_down) {
+      retire(down);
+      down = std::move(new_down);
+      cap_down = need_down;
+    }
+  }
+};
+
+int fused_hc_slice_rows(int h_dim) {
+  static const int env_override = []() {
+    int val = 0;
+#if defined(_WIN32)
+    wchar_t buf[32] = {};
+    DWORD len = GetEnvironmentVariableW(L"MLX_QWEN4_HC_SLICE", buf, 32);
+    if (len > 0 && len < 32) {
+      wchar_t* end = nullptr;
+      long parsed = std::wcstol(buf, &end, 10);
+      if (end != buf && end && *end == L'\0' && parsed >= 64) {
+        val = static_cast<int>(std::clamp<long>(parsed, 64, 4096));
+      }
+    }
+#else
+    if (const char* v = std::getenv("MLX_QWEN4_HC_SLICE")) {
+      char* end = nullptr;
+      long parsed = std::strtol(v, &end, 10);
+      if (end != v && end && *end == '\0' && parsed >= 64) {
+        val = static_cast<int>(std::clamp<long>(parsed, 64, 4096));
+      }
+    }
+#endif
+    return val;
+  }();
+  if (env_override > 0) {
+    return env_override;
+  }
+  // 512 rows for H <= 2048 -> 8 MiB normed + 0.25 MiB down + 8 MiB weights =
+  // 16.25 MiB (< 24 MiB GB10 L2) with 4x fewer WDDM launches than 256.
+  return (h_dim <= 2048) ? 512 : 384;
+}
+
+Qwen4FusedHcWorkspace& get_fused_hc_workspace(int dev, int stream_idx) {
+  static std::mutex mu;
+  // Intentionally leaked so GPU buffers/streams are not destroyed during teardown.
+  static auto* map = new std::unordered_map<uint64_t, Qwen4FusedHcWorkspace>();
+  static const bool registered = []() {
+    mlx_cuda_register_workspace_cleaner([]() {
+      std::vector<Qwen4FusedHcWorkspace*> entries;
+      {
+        std::lock_guard<std::mutex> lk(mu);
+        entries.reserve(map->size());
+        for (auto& kv : *map) {
+          entries.push_back(&kv.second);
+        }
+      }
+      for (auto* ws : entries) {
+        std::lock_guard<std::mutex> lk(ws->mu);
+        ++ws->use_gen;
+        ws->reset_locked();
+      }
+    });
+    return true;
+  }();
+  (void)registered;
+  const uint64_t key =
+      (static_cast<uint64_t>(static_cast<uint32_t>(dev)) << 32) |
+      static_cast<uint32_t>(stream_idx);
+  std::lock_guard<std::mutex> lk(mu);
+  return map->try_emplace(key).first->second;
+}
+
+class Qwen4FusedHcPrefillCuda final : public Primitive {
+ public:
+  Qwen4FusedHcPrefillCuda(
+      Stream stream,
+      int h_dim,
+      int rank,
+      bool has_inject,
+      int inj_mode,
+      float eps,
+      float weight_offset)
+      : Primitive(stream),
+        h_dim_(h_dim),
+        rank_(rank),
+        has_inject_(has_inject),
+        inj_mode_(inj_mode),
+        eps_(eps),
+        weight_offset_(weight_offset) {}
+
+  void eval_cpu(const std::vector<array>&, std::vector<array>&) override {
+    throw std::runtime_error("Qwen4FusedHcPrefillCuda requires CUDA");
+  }
+
+  void eval_gpu(
+      const std::vector<array>& inputs, std::vector<array>& outputs) override {
+    auto& encoder = cu::get_command_encoder(stream());
+    const int W = 4 * h_dim_;
+    const int h_idx = (h_dim_ == 2048) ? 0 : 1;
+
+    size_t in_idx = 0;
+    array x = cu::ensure_row_contiguous_aligned<16>(
+        inputs[in_idx++], stream(), encoder);
+    std::optional<array> branch_opt;
+    std::optional<array> prev_gate_opt;
+    if (has_inject_) {
+      branch_opt = cu::ensure_row_contiguous_aligned<16>(
+          inputs[in_idx++], stream(), encoder);
+      prev_gate_opt = cu::ensure_row_contiguous_aligned<2>(
+          inputs[in_idx++], stream(), encoder);
+    }
+    array norm_w = cu::ensure_row_contiguous_aligned<16>(
+        inputs[in_idx++], stream(), encoder);
+    array w_down = cu::ensure_row_contiguous_aligned<16>(
+        inputs[in_idx++], stream(), encoder);
+    array w_up = cu::ensure_row_contiguous_aligned<16>(
+        inputs[in_idx++], stream(), encoder);
+    std::optional<array> w_inj_opt;
+    if (inj_mode_ != 0) {
+      w_inj_opt = cu::ensure_row_contiguous_aligned<16>(
+          inputs[in_idx++], stream(), encoder);
+    }
+
+    const int M = static_cast<int>(x.size() / static_cast<size_t>(W));
+    if (M < 1 || M > 65535) {
+      throw std::invalid_argument("Qwen4FusedHcPrefillCuda: unsupported M");
+    }
+
+    size_t out_idx = 0;
+    array* out_x_ptr = nullptr;
+    if (has_inject_) {
+      out_x_ptr = &outputs[out_idx++];
+      out_x_ptr->set_data(cu::malloc_async(out_x_ptr->nbytes(), encoder));
+    }
+    array& out_mixed = outputs[out_idx++];
+    out_mixed.set_data(cu::malloc_async(out_mixed.nbytes(), encoder));
+    array* out_next_gate_ptr = nullptr;
+    if (inj_mode_ != 0) {
+      out_next_gate_ptr = &outputs[out_idx++];
+      out_next_gate_ptr->set_data(
+          cu::malloc_async(out_next_gate_ptr->nbytes(), encoder));
+    }
+
+    const int m_slice = std::min(M, fused_hc_slice_rows(h_dim_));
+    const int num_slices = (M + m_slice - 1) / m_slice;
+    const size_t need_normed =
+        static_cast<size_t>(m_slice) * static_cast<size_t>(W);
+    const size_t need_down =
+        static_cast<size_t>(m_slice) * static_cast<size_t>(rank_);
+
+    auto& ws = get_fused_hc_workspace(
+        encoder.device().cuda_device(), stream().index);
+    uint64_t my_gen = 0;
+    std::optional<array> normed_ref;
+    std::optional<array> down_ref;
+    {
+      std::lock_guard<std::mutex> lk(ws.mu);
+      ws.ensure_buffers_locked(need_normed, need_down, encoder);
+      my_gen = ++ws.use_gen;
+      normed_ref = ws.normed;
+      down_ref = ws.down;
+    }
+    encoder.add_temporary(*normed_ref);
+    encoder.add_temporary(*down_ref);
+    encoder.add_completed_handler([&ws, my_gen]() {
+      std::lock_guard<std::mutex> lk(ws.mu);
+      if (ws.use_gen == my_gen) {
+        ws.reset_locked();
+      }
+    });
+
+    static constexpr const char* kNormEntries[2][2][2] = {
+        {
+            {"qwen4_inject_norm_4stream_slice_cuda<2048, false, false>",
+             "qwen4_inject_norm_4stream_slice_cuda<2048, false, true>"},
+            {"qwen4_inject_norm_4stream_slice_cuda<2048, true, false>",
+             "qwen4_inject_norm_4stream_slice_cuda<2048, true, true>"},
+        },
+        {
+            {"qwen4_inject_norm_4stream_slice_cuda<2560, false, false>",
+             "qwen4_inject_norm_4stream_slice_cuda<2560, false, true>"},
+            {"qwen4_inject_norm_4stream_slice_cuda<2560, true, false>",
+             "qwen4_inject_norm_4stream_slice_cuda<2560, true, true>"},
+        },
+    };
+    static constexpr const char* kDownEntries[2][4] = {
+        {
+            "qwen4_hc_down_act_bf16_slice_cuda<8192, 256, 0>",
+            "qwen4_hc_down_act_bf16_slice_cuda<8192, 256, 2>",
+            "qwen4_hc_down_act_bf16_slice_cuda<8192, 256, 3>",
+            "qwen4_hc_down_act_bf16_slice_cuda<8192, 256, 4>",
+        },
+        {
+            "qwen4_hc_down_act_bf16_slice_cuda<10240, 320, 0>",
+            "qwen4_hc_down_act_bf16_slice_cuda<10240, 320, 2>",
+            "qwen4_hc_down_act_bf16_slice_cuda<10240, 320, 3>",
+            "qwen4_hc_down_act_bf16_slice_cuda<10240, 320, 4>",
+        },
+    };
+    static constexpr const char* kUpEntries[2] = {
+        "qwen4_hc_up_mix_bf16_slice_cuda<2048, 256>",
+        "qwen4_hc_up_mix_bf16_slice_cuda<2560, 320>",
+    };
+
+    const bool w_fp32 = (norm_w.dtype() == float32);
+    const int mode_slot = (inj_mode_ == 0) ? 0 : (inj_mode_ - 1);
+    CUfunction fn_norm = qwen4_fused_hc_slice_kernel(
+        encoder.device(),
+        kNormEntries[h_idx][has_inject_ ? 1 : 0][w_fp32 ? 1 : 0]);
+    CUfunction fn_down = qwen4_fused_hc_slice_kernel(
+        encoder.device(), kDownEntries[h_idx][mode_slot]);
+    CUfunction fn_up =
+        qwen4_fused_hc_slice_kernel(encoder.device(), kUpEntries[h_idx]);
+    ensure_mhc_smem_carveout(fn_norm, 0);
+    ensure_mhc_smem_carveout(fn_down, 100);
+    ensure_mhc_smem_carveout(fn_up, 100);
+
+    const uint32_t norm_block_x = static_cast<uint32_t>(h_dim_ / 8);
+    const int down_n_blocks = (rank_ / 64) + (inj_mode_ != 0 ? 1 : 0);
+    const int up_h_tiles = h_dim_ / 32;
+
+    auto make_norm_args = [&](int m0, int cur_m) {
+      cu::KernelArgs args;
+      args.append(x);
+      if (has_inject_) {
+        args.append(*branch_opt);
+        args.append(*prev_gate_opt);
+      } else {
+        args.append<CUdeviceptr>(0);
+        args.append<CUdeviceptr>(0);
+      }
+      args.append(norm_w);
+      if (has_inject_) {
+        args.append(*out_x_ptr);
+      } else {
+        args.append<CUdeviceptr>(0);
+      }
+      args.append(*normed_ref);
+      args.append<int32_t>(m0);
+      args.append<int32_t>(cur_m);
+      args.append<float>(eps_);
+      args.append<float>(weight_offset_);
+      return args;
+    };
+
+    auto make_down_args = [&](int m0, int cur_m) {
+      cu::KernelArgs args;
+      args.append(*normed_ref);
+      args.append(w_down);
+      if (inj_mode_ != 0) {
+        args.append(*w_inj_opt);
+      } else {
+        args.append<CUdeviceptr>(0);
+      }
+      args.append(*down_ref);
+      if (inj_mode_ != 0) {
+        args.append(*out_next_gate_ptr);
+      } else {
+        args.append<CUdeviceptr>(0);
+      }
+      args.append<int32_t>(m0);
+      args.append<int32_t>(cur_m);
+      return args;
+    };
+
+    auto make_up_args = [&](int m0, int cur_m) {
+      cu::KernelArgs args;
+      args.append(*down_ref);
+      args.append(w_up);
+      args.append(*normed_ref);
+      args.append(out_mixed);
+      args.append<int32_t>(m0);
+      args.append<int32_t>(cur_m);
+      return args;
+    };
+
+    // Single-stream L2-tiled slice loop directly via CommandEncoder (works
+    // identically in eager mode and CUDA Graph mode with full 48-SM occupancy
+    // and zero cross-stream WDDM event overhead).
+    for (int k = 0; k < num_slices; ++k) {
+      const int m0 = k * m_slice;
+      const int cur_m = std::min(m_slice, M - m0);
+      const uint32_t norm_grid = static_cast<uint32_t>(std::min(cur_m, 96));
+      const uint32_t down_grid =
+          static_cast<uint32_t>(((cur_m + 31) / 32) * down_n_blocks);
+      const uint32_t up_grid =
+          static_cast<uint32_t>(((cur_m + 63) / 64) * up_h_tiles);
+
+      // 1. inject + 4-stream norm -> normed_ref (L2-hot)
+      {
+        encoder.set_input_array(x);
+        if (has_inject_) {
+          encoder.set_input_array(*branch_opt);
+          encoder.set_input_array(*prev_gate_opt);
+          encoder.set_output_array(*out_x_ptr);
+        }
+        encoder.set_input_array(norm_w);
+        encoder.set_output_array(*normed_ref);
+        auto args = make_norm_args(m0, cur_m);
+        encoder.add_kernel_node_raw(
+            fn_norm, dim3(norm_grid, 1, 1), dim3(norm_block_x, 1, 1), {}, 0,
+            args.args());
+      }
+      // 2. down_act (+ optional next_gate) -> down_ref (L2-hot)
+      {
+        encoder.set_input_array(*normed_ref);
+        encoder.set_input_array(w_down);
+        if (inj_mode_ != 0) {
+          encoder.set_input_array(*w_inj_opt);
+          encoder.set_output_array(*out_next_gate_ptr);
+        }
+        encoder.set_output_array(*down_ref);
+        auto args = make_down_args(m0, cur_m);
+        encoder.add_kernel_node_raw(
+            fn_down, dim3(down_grid, 1, 1), dim3(256, 1, 1), {}, 0,
+            args.args());
+      }
+      // 3. up_mix -> out_mixed (mark workspace as outputs to serialize reuse)
+      {
+        encoder.set_input_array(*down_ref);
+        encoder.set_input_array(w_up);
+        encoder.set_input_array(*normed_ref);
+        encoder.set_output_array(out_mixed);
+        encoder.set_output_array(*normed_ref);
+        encoder.set_output_array(*down_ref);
+        auto args = make_up_args(m0, cur_m);
+        encoder.add_kernel_node_raw(
+            fn_up, dim3(up_grid, 1, 1), dim3(256, 1, 1), {}, 0, args.args());
+      }
+    }
+  }
+
+  DEFINE_NAME(Qwen4FusedHcPrefillCuda)
+  bool is_equivalent(const Primitive& other) const override {
+    const auto* rhs = dynamic_cast<const Qwen4FusedHcPrefillCuda*>(&other);
+    return rhs && rhs->h_dim_ == h_dim_ && rhs->rank_ == rank_ &&
+        rhs->has_inject_ == has_inject_ && rhs->inj_mode_ == inj_mode_ &&
+        rhs->eps_ == eps_ && rhs->weight_offset_ == weight_offset_;
+  }
+  std::vector<Shape> output_shapes(const std::vector<array>& inputs) override {
+    std::vector<Shape> out;
+    if (has_inject_) {
+      out.push_back(inputs[0].shape());
+    }
+    Shape mixed_shape = inputs[0].shape();
+    mixed_shape.back() = h_dim_;
+    out.push_back(std::move(mixed_shape));
+    if (inj_mode_ != 0) {
+      Shape gate_shape = inputs[0].shape();
+      gate_shape.back() = kHc;
+      out.push_back(std::move(gate_shape));
+    }
+    return out;
+  }
+
+ private:
+  int h_dim_;
+  int rank_;
+  bool has_inject_;
+  int inj_mode_;
+  float eps_;
+  float weight_offset_;
+};
+
+// ============================================================================
+// 9. Async H2D Upload for u16 (BFloat16 / Float16) Payloads (Zero Stream Sync)
+// ============================================================================
+// Replaces `array::init` -> `move_to_device_memory` -> `encoder.synchronize()`
+// on Windows CUDA (`concurrentManagedAccess == 0`) for PLE tables > 8 KiB:
+// stages caller bytes into a pooled MLX pinned host buffer (`allocator::malloc`)
+// and copies asynchronously to GPU memory on the default CUDA stream while
+// keeping the staging buffer alive via `encoder.add_temporary(staging_)`.
+class HostU16UploadCuda final : public UnaryPrimitive {
+ public:
+  HostU16UploadCuda(Stream stream, array staging)
+      : UnaryPrimitive(stream), staging_(std::move(staging)) {}
+
+  void eval_cpu(const std::vector<array>&, array& out) override {
+    const size_t nbytes = out.nbytes();
+    out.set_data(allocator::malloc(nbytes));
+    if (nbytes > 0) {
+      std::memcpy(out.data<void>(), staging_.data<void>(), nbytes);
+    }
+  }
+
+  void eval_gpu(const std::vector<array>&, array& out) override {
+    auto& encoder = cu::get_command_encoder(stream());
+    const size_t nbytes = out.nbytes();
+    out.set_data(cu::malloc_async(nbytes, encoder));
+    if (nbytes == 0) {
+      return;
+    }
+    encoder.add_temporary(staging_);
+    const void* src_ptr = gpu_ptr<void>(staging_);
+    void* dst_ptr = gpu_ptr<void>(out);
+    if (cu::get_use_cuda_graphs()) {
+      auto capture = encoder.capture_context();
+      CHECK_CUDA_ERROR(cudaMemcpyAsync(
+          dst_ptr, src_ptr, nbytes, cudaMemcpyDefault, encoder.stream()));
+      encoder.set_output_array(out);
+    } else {
+      CHECK_CUDA_ERROR(cudaMemcpyAsync(
+          dst_ptr, src_ptr, nbytes, cudaMemcpyDefault, encoder.stream()));
+    }
+  }
+
+  DEFINE_NAME(HostU16UploadCuda)
+  bool is_equivalent(const Primitive& other) const override {
+    const auto* rhs = dynamic_cast<const HostU16UploadCuda*>(&other);
+    return rhs && rhs->staging_.id() == staging_.id();
+  }
+  std::vector<Shape> output_shapes(const std::vector<array>&) override {
+    return {staging_.shape()};
+  }
+
+ private:
+  array staging_;
 };
 
 }  // namespace
@@ -1365,6 +1969,207 @@ extern "C" mlx_array* mlx_qwen4_dequant_q8_bf16_cuda(
   }
 }
 
+extern "C" bool mlx_qwen4_fused_hc_prefill_cuda(
+    mlx_array* x_h,
+    mlx_array* branch_h,
+    mlx_array* prev_gate_h,
+    mlx_array* norm_w_h,
+    mlx_array* w_down_h,
+    mlx_array* w_up_h,
+    mlx_array* w_inj_h,
+    int32_t inj_mode,
+    float eps,
+    float weight_offset,
+    mlx_array** out_x,
+    mlx_array** out_mixed,
+    mlx_array** out_next_gate) {
+  if (out_x) *out_x = nullptr;
+  if (out_mixed) *out_mixed = nullptr;
+  if (out_next_gate) *out_next_gate = nullptr;
+  try {
+    using namespace mlx::core;
+    using namespace mlx::core::qwen4_ops;
+    using namespace mlx_node::qwen4_cuda;
+    if (!x_h || !norm_w_h || !w_down_h || !w_up_h || !out_x || !out_mixed ||
+        default_device() != Device::gpu ||
+        cu::device(Device::gpu).compute_capability_major() < 8) {
+      return false;
+    }
+    const bool has_inject = (branch_h != nullptr) || (prev_gate_h != nullptr);
+    if (has_inject && (!branch_h || !prev_gate_h)) {
+      return false;
+    }
+    if (inj_mode != 0 && inj_mode != 2 && inj_mode != 3 && inj_mode != 4) {
+      return false;
+    }
+    if (inj_mode == 0 && w_inj_h != nullptr) {
+      return false;
+    }
+    if (inj_mode != 0 && (!w_inj_h || !out_next_gate)) {
+      return false;
+    }
+
+    const auto& x = *reinterpret_cast<array*>(x_h);
+    const auto& norm_w = *reinterpret_cast<array*>(norm_w_h);
+    const auto& w_down = *reinterpret_cast<array*>(w_down_h);
+    const auto& w_up = *reinterpret_cast<array*>(w_up_h);
+
+    int H = 0, rank = 0;
+    if (x.dtype() != bfloat16 || x.ndim() < 2 ||
+        !match_mhc_geom_from_w(static_cast<int>(x.shape(-1)), H, rank)) {
+      return false;
+    }
+    const int W = 4 * H;
+    const int64_t m64 = static_cast<int64_t>(x.size()) / W;
+    if (m64 < 1 || m64 > 65535) {
+      return false;
+    }
+    if ((norm_w.dtype() != float32 && norm_w.dtype() != bfloat16) ||
+        norm_w.size() != static_cast<size_t>(W)) {
+      return false;
+    }
+    if (w_down.dtype() != bfloat16 || w_down.ndim() != 2 ||
+        w_down.shape(0) != rank || w_down.shape(1) != W) {
+      return false;
+    }
+    if (w_up.dtype() != bfloat16 || w_up.ndim() != 2 ||
+        w_up.shape(0) != W || w_up.shape(1) != rank) {
+      return false;
+    }
+
+    std::vector<array> inputs;
+    inputs.reserve(7);
+    inputs.push_back(x);
+    if (has_inject) {
+      const auto& branch = *reinterpret_cast<array*>(branch_h);
+      const auto& prev_gate = *reinterpret_cast<array*>(prev_gate_h);
+      if (branch.dtype() != bfloat16 ||
+          branch.size() != static_cast<size_t>(m64) * H ||
+          prev_gate.dtype() != bfloat16 ||
+          prev_gate.size() != static_cast<size_t>(m64) * kHc) {
+        return false;
+      }
+      inputs.push_back(branch);
+      inputs.push_back(prev_gate);
+    }
+    inputs.push_back(norm_w);
+    inputs.push_back(w_down);
+    inputs.push_back(w_up);
+
+    if (inj_mode != 0) {
+      const auto& w_inj = *reinterpret_cast<array*>(w_inj_h);
+      const Dtype want_dt =
+          (inj_mode == 2) ? bfloat16 : ((inj_mode == 3) ? float16 : float32);
+      if (w_inj.dtype() != want_dt || w_inj.ndim() != 2 ||
+          w_inj.shape(0) != kHc || w_inj.shape(1) != W) {
+        return false;
+      }
+      inputs.push_back(w_inj);
+    }
+
+    std::vector<Shape> shapes;
+    std::vector<Dtype> dtypes;
+    if (has_inject) {
+      shapes.push_back(x.shape());
+      dtypes.push_back(bfloat16);
+    }
+    Shape mixed_shape = x.shape();
+    mixed_shape.back() = H;
+    shapes.push_back(std::move(mixed_shape));
+    dtypes.push_back(bfloat16);
+    if (inj_mode != 0) {
+      Shape gate_shape = x.shape();
+      gate_shape.back() = kHc;
+      shapes.push_back(std::move(gate_shape));
+      dtypes.push_back(bfloat16);
+    }
+
+    auto stream = default_stream(Device::gpu);
+    auto results = array::make_arrays(
+        std::move(shapes),
+        std::move(dtypes),
+        std::make_shared<Qwen4FusedHcPrefillCuda>(
+            stream, H, rank, has_inject, inj_mode, eps, weight_offset),
+        std::move(inputs));
+
+    size_t r_idx = 0;
+    if (has_inject) {
+      *out_x = reinterpret_cast<mlx_array*>(new array(std::move(results[r_idx++])));
+    } else {
+      *out_x = reinterpret_cast<mlx_array*>(new array(x));
+    }
+    *out_mixed =
+        reinterpret_cast<mlx_array*>(new array(std::move(results[r_idx++])));
+    if (inj_mode != 0) {
+      *out_next_gate =
+          reinterpret_cast<mlx_array*>(new array(std::move(results[r_idx++])));
+    }
+    return true;
+  } catch (const std::exception& e) {
+    std::fprintf(stderr, "mlx_qwen4_fused_hc_prefill_cuda: %s\n", e.what());
+    return false;
+  }
+}
+
+extern "C" mlx_array* mlx_array_from_u16_cuda_async(
+    const uint16_t* data,
+    const int64_t* shape,
+    size_t ndim,
+    bool is_f16) {
+  try {
+    using namespace mlx::core;
+    using namespace mlx::core::qwen4_ops;
+    if (default_device() != Device::gpu || cu::get_use_cuda_graphs()) {
+      return nullptr;
+    }
+    if (ndim > 0 && !shape) {
+      return nullptr;
+    }
+    Shape target_shape;
+    target_shape.reserve(ndim);
+    size_t elems = 1;
+    for (size_t i = 0; i < ndim; ++i) {
+      if (shape[i] < 0 || shape[i] > INT32_MAX) {
+        return nullptr;
+      }
+      const size_t dim = static_cast<size_t>(shape[i]);
+      if (dim != 0 && elems > (SIZE_MAX / sizeof(uint16_t)) / dim) {
+        return nullptr;
+      }
+      elems *= dim;
+      target_shape.push_back(static_cast<ShapeElem>(shape[i]));
+    }
+    const size_t nbytes = elems * sizeof(uint16_t);
+    if (nbytes == 0 || !data) {
+      return nullptr;
+    }
+    const Dtype dt = is_f16 ? float16 : bfloat16;
+    // Allocate a pooled pinned host (Windows) or managed (Linux) staging
+    // buffer directly via allocator::malloc so array::init -> move_to_device_memory
+    // -> encoder.synchronize() is completely bypassed.
+    allocator::Data staging_data = allocator::malloc(nbytes);
+    void* host_ptr = staging_data.buffer().raw_ptr();
+    if (!host_ptr) {
+      return nullptr;
+    }
+    std::memcpy(host_ptr, data, nbytes);
+    array staging(std::move(staging_data), target_shape, dt);
+    auto result = array(
+        std::move(target_shape),
+        dt,
+        std::make_shared<HostU16UploadCuda>(
+            default_stream(Device::gpu), std::move(staging)),
+        {});
+    return reinterpret_cast<mlx_array*>(new array(std::move(result)));
+  } catch (const std::exception& e) {
+    std::fprintf(stderr, "mlx_array_from_u16_cuda_async: %s\n", e.what());
+    return nullptr;
+  } catch (...) {
+    std::fprintf(stderr, "mlx_array_from_u16_cuda_async: unknown exception\n");
+    return nullptr;
+  }
+}
+
 #else
 
 extern "C" bool mlx_qwen4_inject_norm_cuda(
@@ -1420,6 +2225,41 @@ extern "C" mlx_array* mlx_qwen4_stream_mean_cuda(mlx_array* x_h) {
 extern "C" mlx_array* mlx_qwen4_dequant_q8_bf16_cuda(
     mlx_array* w_h, mlx_array* scales_h, mlx_array* biases_h) {
   (void)w_h; (void)scales_h; (void)biases_h;
+  return nullptr;
+}
+
+extern "C" bool mlx_qwen4_fused_hc_prefill_cuda(
+    mlx_array* x_h,
+    mlx_array* branch_h,
+    mlx_array* prev_gate_h,
+    mlx_array* norm_w_h,
+    mlx_array* w_down_h,
+    mlx_array* w_up_h,
+    mlx_array* w_inj_h,
+    int32_t inj_mode,
+    float eps,
+    float weight_offset,
+    mlx_array** out_x,
+    mlx_array** out_mixed,
+    mlx_array** out_next_gate) {
+  (void)x_h; (void)branch_h; (void)prev_gate_h; (void)norm_w_h;
+  (void)w_down_h; (void)w_up_h; (void)w_inj_h; (void)inj_mode;
+  (void)eps; (void)weight_offset;
+  if (out_x) *out_x = nullptr;
+  if (out_mixed) *out_mixed = nullptr;
+  if (out_next_gate) *out_next_gate = nullptr;
+  return false;
+}
+
+extern "C" mlx_array* mlx_array_from_u16_cuda_async(
+    const uint16_t* data,
+    const int64_t* shape,
+    size_t ndim,
+    bool is_f16) {
+  (void)data;
+  (void)shape;
+  (void)ndim;
+  (void)is_f16;
   return nullptr;
 }
 

@@ -683,7 +683,8 @@ class Qwen4PagedQsaPrefillCuda final : public UnaryPrimitive {
       bool has_iw,
       bool iq_is_qhd,
       bool is_nvfp4,
-      bool idx_fp8)
+      bool idx_fp8,
+      bool has_gate)
       : UnaryPrimitive(stream),
         base_pos_(base_pos),
         num_index_blocks_(num_index_blocks),
@@ -693,7 +694,8 @@ class Qwen4PagedQsaPrefillCuda final : public UnaryPrimitive {
         has_iw_(has_iw),
         iq_is_qhd_(iq_is_qhd),
         is_nvfp4_(is_nvfp4),
-        idx_fp8_(idx_fp8) {}
+        idx_fp8_(idx_fp8),
+        has_gate_(has_gate) {}
 
   void eval_cpu(const std::vector<array>&, array&) override {
     throw std::runtime_error("Qwen4PagedQsaPrefillCuda requires CUDA");
@@ -720,6 +722,27 @@ class Qwen4PagedQsaPrefillCuda final : public UnaryPrimitive {
       vs_ptr = reinterpret_cast<CUdeviceptr>(gpu_ptr<void>(*vs_opt));
     }
 
+    std::optional<array> qg_opt;
+    CUdeviceptr qg_ptr = 0;
+    int64_t qg_st = 0;
+    int64_t qg_sh = 0;
+    if (has_gate_) {
+      const array& qg_raw = inputs[idx++];
+      if (qg_raw.strides(3) == 1 && qg_raw.strides(1) >= 0 &&
+          qg_raw.strides(2) >= 0 && (qg_raw.strides(1) & 1) == 0 &&
+          (qg_raw.strides(2) & 1) == 0 &&
+          (reinterpret_cast<uintptr_t>(gpu_ptr<void>(qg_raw)) & 3u) == 0) {
+        qg_opt.emplace(qg_raw);
+      } else {
+        auto copy = contiguous_copy_gpu(qg_raw, stream());
+        encoder.add_temporary(copy);
+        qg_opt.emplace(std::move(copy));
+      }
+      qg_ptr = reinterpret_cast<CUdeviceptr>(gpu_ptr<void>(*qg_opt));
+      qg_st = qg_opt->strides(1);
+      qg_sh = qg_opt->strides(2);
+    }
+
     mlx_node::inkling2_cuda::record_kv_pool_read(
         encoder, k_pool, v_pool,
         is_nvfp4_ ? &(*ks_opt) : nullptr,
@@ -743,13 +766,21 @@ class Qwen4PagedQsaPrefillCuda final : public UnaryPrimitive {
         encoder.set_input_array(*ks_opt);
         encoder.set_input_array(*vs_opt);
       }
+      if (qg_opt) {
+        encoder.set_input_array(*qg_opt);
+      }
       encoder.set_input_array(bt);
       encoder.set_output_array(out);
 
+      static constexpr const char* kDenseEntries[2][2] = {
+          {"qwen4_paged_dense_prefill_d256_cuda<false, false>",
+           "qwen4_paged_dense_prefill_d256_cuda<false, true>"},
+          {"qwen4_paged_dense_prefill_d256_cuda<true, false>",
+           "qwen4_paged_dense_prefill_d256_cuda<true, true>"},
+      };
       auto kernel = cu::jit_kernel(
           encoder.device(), qwen4_qsa_paged_source,
-          is_nvfp4_ ? "qwen4_paged_dense_prefill_d256_cuda<true>"
-                    : "qwen4_paged_dense_prefill_d256_cuda<false>");
+          kDenseEntries[is_nvfp4_ ? 1 : 0][has_gate_ ? 1 : 0]);
       const int num_q_blocks = (Q_len + 63) / 64;
       cu::KernelArgs args;
       args.append(q);
@@ -758,6 +789,7 @@ class Qwen4PagedQsaPrefillCuda final : public UnaryPrimitive {
       args.append<CUdeviceptr>(ks_ptr);
       args.append<CUdeviceptr>(vs_ptr);
       args.append(bt);
+      args.append<CUdeviceptr>(qg_ptr);
       args.append(out);
       args.append<int32_t>(Hkv);
       args.append<int32_t>(gqa);
@@ -766,6 +798,8 @@ class Qwen4PagedQsaPrefillCuda final : public UnaryPrimitive {
       args.append<int32_t>(max_pages);
       args.append<int32_t>(num_pool_blocks);
       args.append<float>(scale_log2);
+      args.append<int64_t>(qg_st);
+      args.append<int64_t>(qg_sh);
       encoder.add_kernel_node_raw(
           kernel, dim3(num_q_blocks * gqa, Hkv, 1), dim3(128, 1, 1), {}, 0,
           args.args());
@@ -911,6 +945,29 @@ class Qwen4PagedQsaPrefillCuda final : public UnaryPrimitive {
           k_topk, dim3(q_cnt, 1, 1), dim3(256, 1, 1), {}, 0, targs.args());
     }
 
+    static constexpr const char* kIndEntries[3][2][2] = {
+        {
+            {"qwen4_qsa_paged_sdpa_prefill_indep4w_cuda<4, 8, false, false>",
+             "qwen4_qsa_paged_sdpa_prefill_indep4w_cuda<4, 8, false, true>"},
+            {"qwen4_qsa_paged_sdpa_prefill_indep4w_cuda<4, 8, true, false>",
+             "qwen4_qsa_paged_sdpa_prefill_indep4w_cuda<4, 8, true, true>"},
+        },
+        {
+            {"qwen4_qsa_paged_sdpa_prefill_indep4w_cuda<4, 12, false, false>",
+             "qwen4_qsa_paged_sdpa_prefill_indep4w_cuda<4, 12, false, true>"},
+            {"qwen4_qsa_paged_sdpa_prefill_indep4w_cuda<4, 12, true, false>",
+             "qwen4_qsa_paged_sdpa_prefill_indep4w_cuda<4, 12, true, true>"},
+        },
+        {
+            {"qwen4_qsa_paged_sdpa_prefill_indep4w_cuda<3, 16, false, false>",
+             "qwen4_qsa_paged_sdpa_prefill_indep4w_cuda<3, 16, false, true>"},
+            {"qwen4_qsa_paged_sdpa_prefill_indep4w_cuda<3, 16, true, false>",
+             "qwen4_qsa_paged_sdpa_prefill_indep4w_cuda<3, 16, true, true>"},
+        },
+    };
+    const int nv_idx = is_nvfp4_ ? 1 : 0;
+    const int gate_idx = has_gate_ ? 1 : 0;
+
     if (use_qtiled) {
       const array& tile_blks = *tile_blks_ref;
       const array& tile_cmask = *tile_cmask_ref;
@@ -918,16 +975,22 @@ class Qwen4PagedQsaPrefillCuda final : public UnaryPrimitive {
       const char* pm_entry = (gqa == 8)
           ? "qwen4_qsa_paged_premerge_bq_cuda<8, 192>"
           : "qwen4_qsa_paged_premerge_bq_cuda<5, 152>";
-      const char* qt_entry = (gqa == 8)
-          ? (is_nvfp4_ ? "qwen4_qsa_paged_sdpa_prefill_qtiled_cuda<8, 8, true>"
-                       : "qwen4_qsa_paged_sdpa_prefill_qtiled_cuda<8, 8, false>")
-          : (is_nvfp4_ ? "qwen4_qsa_paged_sdpa_prefill_qtiled_cuda<12, 5, true>"
-                       : "qwen4_qsa_paged_sdpa_prefill_qtiled_cuda<12, 5, false>");
-      const char* ind_entry = (gqa == 8)
-          ? (is_nvfp4_ ? "qwen4_qsa_paged_sdpa_prefill_indep4w_cuda<4, 8, true>"
-                       : "qwen4_qsa_paged_sdpa_prefill_indep4w_cuda<4, 8, false>")
-          : (is_nvfp4_ ? "qwen4_qsa_paged_sdpa_prefill_indep4w_cuda<4, 12, true>"
-                       : "qwen4_qsa_paged_sdpa_prefill_indep4w_cuda<4, 12, false>");
+      static constexpr const char* kQtEntries[2][2][2] = {
+          {
+              {"qwen4_qsa_paged_sdpa_prefill_qtiled_cuda<12, 5, false, false>",
+               "qwen4_qsa_paged_sdpa_prefill_qtiled_cuda<12, 5, false, true>"},
+              {"qwen4_qsa_paged_sdpa_prefill_qtiled_cuda<12, 5, true, false>",
+               "qwen4_qsa_paged_sdpa_prefill_qtiled_cuda<12, 5, true, true>"},
+          },
+          {
+              {"qwen4_qsa_paged_sdpa_prefill_qtiled_cuda<8, 8, false, false>",
+               "qwen4_qsa_paged_sdpa_prefill_qtiled_cuda<8, 8, false, true>"},
+              {"qwen4_qsa_paged_sdpa_prefill_qtiled_cuda<8, 8, true, false>",
+               "qwen4_qsa_paged_sdpa_prefill_qtiled_cuda<8, 8, true, true>"},
+          },
+      };
+      const char* qt_entry = kQtEntries[gqa == 8 ? 1 : 0][nv_idx][gate_idx];
+      const char* ind_entry = kIndEntries[gqa == 8 ? 0 : 1][nv_idx][gate_idx];
       const int qt_br = gqa * qt_bq;
       const int qt_smem_bytes =
           (qt_br * 128 + 2 * 32 * 256) * static_cast<int>(sizeof(uint16_t));
@@ -958,6 +1021,9 @@ class Qwen4PagedQsaPrefillCuda final : public UnaryPrimitive {
         encoder.set_input_array(*ks_opt);
         encoder.set_input_array(*vs_opt);
       }
+      if (qg_opt) {
+        encoder.set_input_array(*qg_opt);
+      }
       encoder.set_input_array(bt);
       encoder.set_input_array(tile_blks);
       encoder.set_input_array(tile_cmask);
@@ -976,6 +1042,7 @@ class Qwen4PagedQsaPrefillCuda final : public UnaryPrimitive {
       qargs.append(tile_blks);
       qargs.append(tile_cmask);
       qargs.append(tile_counts);
+      qargs.append<CUdeviceptr>(qg_ptr);
       qargs.append(out);
       qargs.append<int32_t>(Hkv);
       qargs.append<int32_t>(Q_len);
@@ -986,6 +1053,8 @@ class Qwen4PagedQsaPrefillCuda final : public UnaryPrimitive {
       qargs.append<int32_t>(max_pages);
       qargs.append<int32_t>(num_pool_blocks);
       qargs.append<float>(scale_log2);
+      qargs.append<int64_t>(qg_st);
+      qargs.append<int64_t>(qg_sh);
       encoder.add_kernel_node_raw(
           k_qt, dim3(qt_count, Hkv, 1), dim3(128, 1, 1), {},
           static_cast<uint32_t>(qt_smem_bytes), qargs.args());
@@ -996,6 +1065,9 @@ class Qwen4PagedQsaPrefillCuda final : public UnaryPrimitive {
       if (is_nvfp4_) {
         encoder.set_input_array(*ks_opt);
         encoder.set_input_array(*vs_opt);
+      }
+      if (qg_opt) {
+        encoder.set_input_array(*qg_opt);
       }
       encoder.set_input_array(bt);
       encoder.set_input_array(block_ids);
@@ -1020,6 +1092,7 @@ class Qwen4PagedQsaPrefillCuda final : public UnaryPrimitive {
       iargs.append(block_ids);
       iargs.append(num_selected);
       iargs.append(tile_counts);
+      iargs.append<CUdeviceptr>(qg_ptr);
       iargs.append(out);
       iargs.append<int32_t>(Hkv);
       iargs.append<int32_t>(gqa);
@@ -1032,27 +1105,24 @@ class Qwen4PagedQsaPrefillCuda final : public UnaryPrimitive {
       iargs.append<int32_t>(num_pool_blocks);
       iargs.append<float>(scale_log2);
       iargs.append<int32_t>(qt_bq);
+      iargs.append<int64_t>(qg_st);
+      iargs.append<int64_t>(qg_sh);
       encoder.add_kernel_node_raw(
           k_ind, dim3((Q_len + 3) / 4, Hkv, 1), dim3(128, 1, 1), {}, 0,
           iargs.args());
     } else {
       const int bq = (gqa <= 12) ? 4 : 3;
-      const char* entry = (gqa <= 8)
-          ? (is_nvfp4_ ? "qwen4_qsa_paged_sdpa_prefill_indep4w_cuda<4, 8, true>"
-                       : "qwen4_qsa_paged_sdpa_prefill_indep4w_cuda<4, 8, false>")
-          : (gqa <= 12
-                 ? (is_nvfp4_
-                        ? "qwen4_qsa_paged_sdpa_prefill_indep4w_cuda<4, 12, true>"
-                        : "qwen4_qsa_paged_sdpa_prefill_indep4w_cuda<4, 12, false>")
-                 : (is_nvfp4_
-                        ? "qwen4_qsa_paged_sdpa_prefill_indep4w_cuda<3, 16, true>"
-                        : "qwen4_qsa_paged_sdpa_prefill_indep4w_cuda<3, 16, false>"));
+      const int gqa_bucket = (gqa <= 8) ? 0 : (gqa <= 12 ? 1 : 2);
+      const char* entry = kIndEntries[gqa_bucket][nv_idx][gate_idx];
       encoder.set_input_array(q);
       encoder.set_input_array(k_pool);
       encoder.set_input_array(v_pool);
       if (is_nvfp4_) {
         encoder.set_input_array(*ks_opt);
         encoder.set_input_array(*vs_opt);
+      }
+      if (qg_opt) {
+        encoder.set_input_array(*qg_opt);
       }
       encoder.set_input_array(bt);
       encoder.set_input_array(block_ids);
@@ -1074,6 +1144,7 @@ class Qwen4PagedQsaPrefillCuda final : public UnaryPrimitive {
       iargs.append(block_ids);
       iargs.append(num_selected);
       iargs.append<CUdeviceptr>(0);
+      iargs.append<CUdeviceptr>(qg_ptr);
       iargs.append(out);
       iargs.append<int32_t>(Hkv);
       iargs.append<int32_t>(gqa);
@@ -1086,6 +1157,8 @@ class Qwen4PagedQsaPrefillCuda final : public UnaryPrimitive {
       iargs.append<int32_t>(num_pool_blocks);
       iargs.append<float>(scale_log2);
       iargs.append<int32_t>(1);
+      iargs.append<int64_t>(qg_st);
+      iargs.append<int64_t>(qg_sh);
       encoder.add_kernel_node_raw(
           k_ind, dim3((Q_len + bq - 1) / bq, Hkv, 1), dim3(bq * 32, 1, 1), {},
           0, iargs.args());
@@ -1101,7 +1174,7 @@ class Qwen4PagedQsaPrefillCuda final : public UnaryPrimitive {
         top_k_blocks_ == rhs->top_k_blocks_ &&
         sparse_mode_ == rhs->sparse_mode_ && has_iw_ == rhs->has_iw_ &&
         iq_is_qhd_ == rhs->iq_is_qhd_ && is_nvfp4_ == rhs->is_nvfp4_ &&
-        idx_fp8_ == rhs->idx_fp8_;
+        idx_fp8_ == rhs->idx_fp8_ && has_gate_ == rhs->has_gate_;
   }
 
   std::vector<array> vjp(
@@ -1122,6 +1195,7 @@ class Qwen4PagedQsaPrefillCuda final : public UnaryPrimitive {
   bool iq_is_qhd_;
   bool is_nvfp4_;
   bool idx_fp8_;
+  bool has_gate_;
 };
 
 // ============================================================================
@@ -2409,7 +2483,8 @@ extern "C" mlx_array* mlx_qwen4_paged_qsa_prefill_cuda(
     int32_t base_pos,
     int32_t num_index_blocks,
     float scale,
-    int32_t top_k_blocks) {
+    int32_t top_k_blocks,
+    mlx_array* qg_h) {
   try {
     using namespace mlx::core;
     using namespace mlx::core::qwen4_ops;
@@ -2470,6 +2545,17 @@ extern "C" mlx_array* mlx_qwen4_paged_qsa_prefill_cuda(
       return nullptr;
     }
 
+    bool has_gate = false;
+    if (qg_h != nullptr) {
+      const auto& qg = *reinterpret_cast<array*>(qg_h);
+      if (qg.dtype() != bfloat16 || qg.ndim() != 4 || qg.shape(0) != 1 ||
+          qg.shape(1) != Q_len || qg.shape(2) != Hq || qg.shape(3) != 512) {
+        return nullptr;
+      }
+      inputs.push_back(qg);
+      has_gate = true;
+    }
+
     bool has_iw = false;
     bool iq_is_qhd = false;
     bool idx_fp8 = false;
@@ -2494,8 +2580,9 @@ extern "C" mlx_array* mlx_qwen4_paged_qsa_prefill_cuda(
       }
     }
 
+    Shape out_shape = has_gate ? Shape{1, Q_len, Hq * 256} : q.shape();
     auto result = array(
-        q.shape(),
+        std::move(out_shape),
         bfloat16,
         std::make_shared<Qwen4PagedQsaPrefillCuda>(
             default_stream(Device::gpu),
@@ -2507,7 +2594,8 @@ extern "C" mlx_array* mlx_qwen4_paged_qsa_prefill_cuda(
             has_iw,
             iq_is_qhd,
             is_nvfp4,
-            idx_fp8),
+            idx_fp8,
+            has_gate),
         std::move(inputs));
     return reinterpret_cast<mlx_array*>(new array(std::move(result)));
   } catch (const std::exception& e) {
@@ -3018,10 +3106,12 @@ extern "C" mlx_array* mlx_qwen4_paged_qsa_prefill_cuda(
     int32_t base_pos,
     int32_t num_index_blocks,
     float scale,
-    int32_t top_k_blocks) {
+    int32_t top_k_blocks,
+    mlx_array* qg_h) {
   (void)q_h; (void)iq_h; (void)iw_h; (void)k_pool_h; (void)v_pool_h;
   (void)k_scales_h; (void)v_scales_h; (void)index_pool_h; (void)block_table_h;
   (void)base_pos; (void)num_index_blocks; (void)scale; (void)top_k_blocks;
+  (void)qg_h;
   return nullptr;
 }
 

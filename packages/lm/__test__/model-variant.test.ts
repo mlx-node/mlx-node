@@ -123,13 +123,19 @@ describe('the name tail', () => {
     ['hy4-flash-gguf-spark-4bit-fast', { base: 'hy4-flash', tag: 'SPARK-4Bit-Fast', qualifiers: [], saysGguf: true }],
     ['SPARK-4Bit', { base: '', tag: 'SPARK-4Bit', qualifiers: [], saysGguf: false }],
     ['SPARK-4Bit-Fast', { base: '', tag: 'SPARK-4Bit-Fast', qualifiers: [], saysGguf: false }],
+    ['qwen4-35b-a3b-nvfp4-mxfp8', { base: 'qwen4-35b-a3b', tag: 'NVFP4-MXFP8', qualifiers: [], saysGguf: false }],
+    ['qwen4-35b-a3b-mxfp8-nvfp4', { base: 'qwen4-35b-a3b', tag: 'MXFP8-NVFP4', qualifiers: [], saysGguf: false }],
+    ['NVFP4-MXFP8', { base: '', tag: 'NVFP4-MXFP8', qualifiers: [], saysGguf: false }],
+    ['MXFP8-NVFP4', { base: '', tag: 'MXFP8-NVFP4', qualifiers: [], saysGguf: false }],
   ])('%s', (name, tail) => {
     expect(splitNameTail(name)).toEqual(tail);
   });
 
-  it('normalizes SPARK-4Bit and SPARK-4Bit-Fast quant tags', () => {
+  it('normalizes SPARK-4Bit, SPARK-4Bit-Fast, and NVFP4/MXFP8 compound quant tags', () => {
     expect(quantTag('SPARK-4Bit')).toBe('SPARK-4Bit');
     expect(quantTag('spark-4bit-fast')).toBe('SPARK-4Bit-Fast');
+    expect(quantTag('nvfp4-mxfp8')).toBe('NVFP4-MXFP8');
+    expect(quantTag('MXFP8-NVFP4')).toBe('MXFP8-NVFP4');
     expect(quantTag('4Bit')).toBe('4-bit');
   });
 });
@@ -410,6 +416,20 @@ describe('the pass over the whole scan', () => {
     ];
     settleVariants(members);
     expect(members.map((m) => m.base)).toEqual(['Velda-40B-A4B', 'Velda-40B-A4B']);
+  });
+
+  it('groups qwen4-35b-a3b-nvfp4-mxfp8 under Qwen4-35B-A3B alongside GGUF and NVFP4 builds', () => {
+    const members = [
+      mlx('qwen4-35b-a3b-nvfp4-mxfp8', 'qwen4_exp'),
+      mlx('qwen4-35b-a3b-nvfp4', 'qwen4_exp'),
+      gguf('qwen4-35b-a3b-gguf-ud-q6_k/UD-Q6_K/Qwen4-35B-A3B-UD-Q6_K-00001-of-00002.gguf', 'qwen4_exp'),
+    ];
+    settleVariants(members);
+    expect(members.map(({ name, base, variant }) => ({ name, base, variant }))).toEqual([
+      { name: 'qwen4-35b-a3b-nvfp4-mxfp8', base: 'Qwen4-35B-A3B', variant: 'NVFP4-MXFP8' },
+      { name: 'qwen4-35b-a3b-nvfp4', base: 'Qwen4-35B-A3B', variant: 'NVFP4' },
+      { name: 'Qwen4-35B-A3B-UD-Q6_K', base: 'Qwen4-35B-A3B', variant: 'UD-Q6_K' },
+    ]);
   });
 
   it('lets the folder that is the base keep a tied label; the others carry their id', () => {

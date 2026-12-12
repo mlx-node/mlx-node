@@ -63,6 +63,18 @@ pub fn prefill_moe_fused_enabled() -> bool {
     )
 }
 
+/// Mid-pass `async_eval` layer cadence for CUDA direct prefill:
+/// every 20 layers on `>= 64 GiB` GPU/unified memory, every 6 layers on
+/// `< 64 GiB` discrete GPUs to bound transient activation memory.
+pub fn prefill_cuda_submit_cadence(total_device_bytes: u64) -> usize {
+    const LARGE_DEVICE_BYTES: u64 = 64 << 30;
+    if total_device_bytes >= LARGE_DEVICE_BYTES {
+        20
+    } else {
+        6
+    }
+}
+
 /// Map a quantized `Weight` to its `Qwen4PrefillMoe` format ID.
 ///
 /// Prefers `PREFILL_MOE_FMT_AFFINE_Q8_G32` whenever `biases` are present so
@@ -1000,9 +1012,9 @@ impl Decoder {
         i: usize,
         cache: &mut LayerCache,
         normalize: bool,
-        attn_normed: Option<&MxArray>,
+        attn_carried: Option<hyper::CarriedHc>,
         pending_ple: Option<&mut ple::PendingPleBatch>,
-    ) -> Result<(MxArray, Option<MxArray>, Option<MxArray>)> {
+    ) -> Result<(MxArray, Option<hyper::CarriedHc>, Option<MxArray>)> {
         let base = self.history.len();
         let has_ple = self.config.ple_layer_ids.contains(&(i + 1));
         let x = if has_ple {
@@ -1011,12 +1023,12 @@ impl Decoder {
             x.clone()
         };
 
-        let (mixed, gate) = self.hyper_with_norm(
+        let (mixed, gate) = self.hyper_with_carried(
             &x,
             &format!("layers.{i}.attn_hyper_connection"),
             &format!("blk.{i}.hc_attn"),
             true,
-            if has_ple { None } else { attn_normed },
+            if has_ple { None } else { attn_carried },
         )?;
         let tapped_mix = self.needs_next_mix_tap(i).then(|| mixed.clone());
 
@@ -1070,12 +1082,24 @@ impl Decoder {
         let gate = gate.ok_or_else(|| {
             Error::from_reason("Qwen4 batched attention is missing its injection gate")
         })?;
-        let (out, normed) = self.inject_for_mlp(&x, &branch, &gate, i, normalize)?;
+        let (out, carried) = self.inject_for_mlp_carried(&x, &branch, &gate, i, normalize)?;
         if !self.async_device_prefill() && !self.cuda_deferred_state() {
-            self.submit(&[&out], "qwen4::batch::attention")?;
+            if let Some(hyper::CarriedHc::Fused {
+                ref mixed,
+                ref gate,
+            }) = carried
+            {
+                let mut refs = vec![&out, mixed];
+                if let Some(g) = gate {
+                    refs.push(g);
+                }
+                self.submit(&refs, "qwen4::batch::attention")?;
+            } else {
+                self.submit(&[&out], "qwen4::batch::attention")?;
+            }
         }
 
-        Ok((out, normed, tapped_mix))
+        Ok((out, carried, tapped_mix))
     }
 
     fn gdn_batch(&mut self, x: &MxArray, i: usize, cache: &mut LayerCache) -> Result<MxArray> {
@@ -1097,9 +1121,10 @@ impl Decoder {
         )?;
         let (scale, dt) = self.gdn_scale_dt(i, &p, &g)?;
         let norm = self.dense(&format!("{p}.norm.weight"), &format!("{g}.ssm_norm.weight"))?;
-        let ckpt_row = self
-            .prefill_ckpt_row()
-            .filter(|&r| r > 0 && r < t as usize && r.is_multiple_of(16));
+        let ckpt_row = self.prefill_ckpt_row().filter(|&r| r > 0 && r < t as usize);
+        if self.prefill_ckpt.is_some() && ckpt_row.is_none() {
+            self.clear_prefill_ckpt();
+        }
         if !super::super::cuda_qwen4_fast_enabled()
             && crate::engine::persistence::compiled_forward_backend_available()
             && c.linear_conv_kernel_dim == 4
@@ -1111,57 +1136,59 @@ impl Decoder {
             let z_flat = z.reshape(&[1, t, nh * vd])?;
             let allow_nax = super::super::precision::Plan::current().allow_nax_accum();
             if let Some(local_ckpt) = ckpt_row {
-                let ckpt_res = if allow_nax {
-                    crate::kernels::qwen4::metal::gdn_prefill_fused_ckpt(
-                        &qkv,
-                        &z_flat,
-                        &a,
-                        &b,
-                        &conv,
-                        &scale,
-                        &dt,
-                        &norm,
-                        cache.recurrent.as_ref(),
-                        cache.conv.as_ref(),
-                        c.rms_norm_eps as f32,
-                        self.gguf(),
-                        c.output_gate_type == "sigmoid",
-                        local_ckpt,
-                    )?
-                } else {
-                    crate::kernels::qwen4::metal::gdn_prefill_fused_ckpt_force_non_nax(
-                        &qkv,
-                        &z_flat,
-                        &a,
-                        &b,
-                        &conv,
-                        &scale,
-                        &dt,
-                        &norm,
-                        cache.recurrent.as_ref(),
-                        cache.conv.as_ref(),
-                        c.rms_norm_eps as f32,
-                        self.gguf(),
-                        c.output_gate_type == "sigmoid",
-                        local_ckpt,
-                    )?
-                };
-                if let Some((y, next_state, next_hist, ckpt_state, ckpt_hist)) = ckpt_res {
-                    self.submit_state(
-                        &[&next_state, &next_hist, &ckpt_state, &ckpt_hist],
-                        "qwen4::batch::recurrent_state",
-                    )?;
-                    cache.recurrent = Some(next_state);
-                    cache.conv = Some(next_hist);
-                    if let Some((_, ckpt_caches)) = &mut self.prefill_ckpt {
-                        ckpt_caches[i].recurrent = Some(ckpt_state);
-                        ckpt_caches[i].conv = Some(ckpt_hist);
+                if local_ckpt.is_multiple_of(16) {
+                    let ckpt_res = if allow_nax {
+                        crate::kernels::qwen4::metal::gdn_prefill_fused_ckpt(
+                            &qkv,
+                            &z_flat,
+                            &a,
+                            &b,
+                            &conv,
+                            &scale,
+                            &dt,
+                            &norm,
+                            cache.recurrent.as_ref(),
+                            cache.conv.as_ref(),
+                            c.rms_norm_eps as f32,
+                            self.gguf(),
+                            c.output_gate_type == "sigmoid",
+                            local_ckpt,
+                        )?
+                    } else {
+                        crate::kernels::qwen4::metal::gdn_prefill_fused_ckpt_force_non_nax(
+                            &qkv,
+                            &z_flat,
+                            &a,
+                            &b,
+                            &conv,
+                            &scale,
+                            &dt,
+                            &norm,
+                            cache.recurrent.as_ref(),
+                            cache.conv.as_ref(),
+                            c.rms_norm_eps as f32,
+                            self.gguf(),
+                            c.output_gate_type == "sigmoid",
+                            local_ckpt,
+                        )?
+                    };
+                    if let Some((y, next_state, next_hist, ckpt_state, ckpt_hist)) = ckpt_res {
+                        self.submit_state(
+                            &[&next_state, &next_hist, &ckpt_state, &ckpt_hist],
+                            "qwen4::batch::recurrent_state",
+                        )?;
+                        cache.recurrent = Some(next_state);
+                        cache.conv = Some(next_hist);
+                        if let Some((_, ckpt_caches)) = &mut self.prefill_ckpt {
+                            ckpt_caches[i].recurrent = Some(ckpt_state);
+                            ckpt_caches[i].conv = Some(ckpt_hist);
+                        }
+                        return self.linear(
+                            &y,
+                            &format!("{p}.out_proj.weight"),
+                            &format!("{g}.ssm_out.weight"),
+                        );
                     }
-                    return self.linear(
-                        &y,
-                        &format!("{p}.out_proj.weight"),
-                        &format!("{g}.ssm_out.weight"),
-                    );
                 }
             } else {
                 let fused_res = if allow_nax {
@@ -1209,7 +1236,7 @@ impl Decoder {
                 }
             }
         }
-        if self.prefill_ckpt.is_some() {
+        if self.prefill_ckpt.is_some() && !super::super::cuda_qwen4_fast_enabled() {
             // Fail closed: do not publish an incomplete interior checkpoint if
             // GDN fell back off the fused Metal checkpoint kernel.
             self.clear_prefill_ckpt();
@@ -1238,6 +1265,11 @@ impl Decoder {
             && kh > 0
             && nh > 0
             && nh % kh == 0;
+        let old_conv = if ckpt_row.is_some() && cuda_gdn_eligible {
+            cache.conv.clone()
+        } else {
+            None
+        };
         let prepared = if ((self.gguf()
             && !super::super::cuda_qwen4_fast_enabled()
             && c.gdn_metal_heads_supported()
@@ -1263,14 +1295,52 @@ impl Decoder {
         } else {
             None
         };
+        let ckpt_hist =
+            if let Some(r) = ckpt_row.filter(|_| prepared.is_some() && cuda_gdn_eligible) {
+                let hist_len = c.linear_conv_kernel_dim - 1;
+                let width = qkv.shape_at(2)?;
+                let qkv_2d = qkv.reshape(&[t, width])?;
+                let hist = if r >= hist_len {
+                    // Deep-copy the 3-row slice so the tiny checkpoint does not pin
+                    // the full `[1, t, width]` `qkv` prefill allocation.
+                    qkv_2d
+                        .slice_axis(0, (r - hist_len) as i64, r as i64)?
+                        .deep_copy()?
+                } else {
+                    let need_old = hist_len - r;
+                    let tail = match old_conv.as_ref() {
+                        Some(old) => old.slice_axis(0, r as i64, hist_len as i64)?,
+                        None => MxArray::zeros(&[need_old as i64, width], Some(qkv.dtype()?))?,
+                    };
+                    let head = qkv_2d.slice_axis(0, 0, r as i64)?;
+                    MxArray::concatenate(&tail, &head, 0)?
+                };
+                Some(hist)
+            } else {
+                None
+            };
         let state = match &cache.recurrent {
             Some(s) => s.clone(),
             None => MxArray::zeros(&[1, nh, vd, kd], Some(DType::Float32))?,
         };
-        if let Some(output) =
-            self.cuda_gdn_batch(prepared.as_ref(), &z, &norm, &state, t, &p, &g, cache)?
-        {
+        if let Some(output) = self.cuda_gdn_batch(
+            prepared.as_ref(),
+            &z,
+            &norm,
+            &state,
+            t,
+            i,
+            &p,
+            &g,
+            cache,
+            ckpt_row.zip(ckpt_hist),
+        )? {
             return Ok(output);
+        }
+        if self.prefill_ckpt.is_some() {
+            // Fail closed: do not publish an incomplete interior checkpoint if
+            // GDN fell back off the CUDA GDN checkpoint path.
+            self.clear_prefill_ckpt();
         }
         let [q, k, v, decay, beta] = if let Some([q, k, v, decay, beta]) = prepared {
             if crate::engine::persistence::compiled_forward_backend_available() {
@@ -1387,10 +1457,10 @@ impl Decoder {
         &mut self,
         x: &MxArray,
         i: usize,
-        normed: Option<&MxArray>,
+        carried: Option<hyper::CarriedHc>,
     ) -> Result<MxArray> {
         Ok(self
-            .mlp_matrix_for_attention_next(x, i, normed, false, false)?
+            .mlp_matrix_for_attention_next(x, i, carried, false, false)?
             .0)
     }
 
@@ -1403,8 +1473,10 @@ impl Decoder {
     /// while `PlePool` decodes Layer `i + 1`'s PLE rows. When PLE is host-pinned
     /// (`pinned_ple_bytes() > 0`), skips that pre-PLE flush (zero disk PLE I/O).
     ///
-    /// - CUDA direct prefill: every 6 layers (plus before PLE layers) to bound
-    ///   transient activation memory.
+    /// - CUDA direct prefill: before unpinned PLE layers plus memory-aware
+    ///   cadence (every 20 layers on `>= 64 GiB` GPU/unified memory, every 6
+    ///   layers on `< 64 GiB` GPUs), skipping the final layer (already flushed
+    ///   with final logits + pending pool writes at the chunk barrier).
     /// - Metal direct identity-ready prefill (`!direct_fill_pending`): before
     ///   unpinned PLE layers plus relaxed memory-aware cadence (every 20 layers
     ///   on >= 64 GiB unified memory, every 6 layers on < 64 GiB Macs) when not
@@ -1428,6 +1500,24 @@ impl Decoder {
         )
     }
 
+    /// Pure-parameter CUDA branch of [`Self::prefill_should_submit_mlp_with_options`]
+    /// for deterministic unit tests across device memory sizes and PLE pinning.
+    pub fn prefill_should_submit_mlp_cuda_with_options(
+        &self,
+        i: usize,
+        ple_pinned: bool,
+        total_device_bytes: u64,
+    ) -> bool {
+        if i + 1 >= self.config.num_hidden_layers {
+            return false;
+        }
+        if self.ple_meta_for(i + 1).is_some() && !ple_pinned {
+            return true;
+        }
+        let cadence = prefill_cuda_submit_cadence(total_device_bytes);
+        (i + 1).is_multiple_of(cadence)
+    }
+
     /// Pure-flag variant of [`Self::prefill_should_submit_mlp_with_pacing`] for
     /// deterministic unit tests covering pinned vs unpinned PLE.
     pub fn prefill_should_submit_mlp_with_options(
@@ -1437,7 +1527,11 @@ impl Decoder {
         ple_pinned: bool,
     ) -> bool {
         if self.cuda_deferred_state() {
-            return (i + 1).is_multiple_of(6) || self.ple_meta_for(i + 1).is_some();
+            return self.prefill_should_submit_mlp_cuda_with_options(
+                i,
+                ple_pinned,
+                crate::accelerator::caps().total_device_bytes,
+            );
         }
         if self.device_routes.is_direct_identity() && !self.weights.direct_fill_pending() {
             let last_layer = i + 1 >= self.config.num_hidden_layers;
@@ -1469,15 +1563,42 @@ impl Decoder {
             || (self.ple_meta_for(i + 1).is_some() && !ple_pinned)
     }
 
+    /// Submit batched MLP frontier `arrays`, bundling any pending CUDA paged KV
+    /// pool writes into the same `async_eval` wave when `cuda_deferred_state()`
+    /// is active so QSA layers do not trigger separate per-layer pool-write waves.
+    fn submit_mlp_with_cuda_pool_writes(&mut self, arrays: &[&MxArray]) -> Result<()> {
+        let cuda_pool_writes = if self.cuda_deferred_state() {
+            self.paged
+                .as_ref()
+                .map(crate::transformer::paged_kv_cache_adapter::PagedKVCacheAdapter::pending_pool_write_arrays_for_eval)
+                .unwrap_or_default()
+        } else {
+            Vec::new()
+        };
+        if cuda_pool_writes.is_empty() {
+            self.submit(arrays, "qwen4::batch::mlp")
+        } else {
+            let mut submit_refs: Vec<&MxArray> =
+                Vec::with_capacity(arrays.len() + cuda_pool_writes.len());
+            submit_refs.extend_from_slice(arrays);
+            submit_refs.extend(cuda_pool_writes.iter());
+            self.submit(&submit_refs, "qwen4::batch::mlp")?;
+            if let Some(adapter) = self.paged.as_mut() {
+                adapter.mark_pending_pool_writes_submitted();
+            }
+            Ok(())
+        }
+    }
+
     pub(super) fn mlp_matrix_for_attention_next(
         &mut self,
         x: &MxArray,
         i: usize,
-        normed: Option<&MxArray>,
+        carried: Option<hyper::CarriedHc>,
         fuse_next_attn: bool,
         metal_paced: bool,
-    ) -> Result<(MxArray, Option<MxArray>)> {
-        let (mixed, gate) = self.mlp_mix(x, i, normed)?;
+    ) -> Result<(MxArray, Option<hyper::CarriedHc>)> {
+        let (mixed, gate) = self.mlp_mix(x, i, carried)?;
         let branch = self.moe_batch(&mixed, i)?;
         let gate = gate
             .ok_or_else(|| Error::from_reason("Qwen4 batched MLP is missing its injection gate"))?;
@@ -1488,8 +1609,8 @@ impl Decoder {
                     && crate::engine::persistence::compiled_forward_backend_available()))
             && next_layer < self.config.num_hidden_layers
             && !self.config.ple_layer_ids.contains(&(next_layer + 1));
-        let (out, next_normed) = if can_fuse_next {
-            self.inject_for_hc_prologue(
+        let (out, next_carried) = if can_fuse_next {
+            self.inject_for_hc_prologue_carried(
                 x,
                 &branch,
                 &gate,
@@ -1502,22 +1623,18 @@ impl Decoder {
             (Self::inject(x, &branch, &gate)?, None)
         };
         if self.prefill_should_submit_mlp_with_pacing(i, metal_paced) {
-            if let Some(ref n) = next_normed {
-                let extra = Self::carried_hc_prologue_arrays(n);
-                if extra.is_empty() {
-                    self.submit(&[&out, n], "qwen4::batch::mlp")?;
-                } else {
-                    let mut submit_refs: Vec<&MxArray> = Vec::with_capacity(2 + extra.len());
-                    submit_refs.push(&out);
-                    submit_refs.push(n);
-                    submit_refs.extend(extra.iter());
-                    self.submit(&submit_refs, "qwen4::batch::mlp")?;
-                }
+            if let Some(ref next) = next_carried {
+                let extra = next.extra_eval_arrays();
+                let mut submit_refs: Vec<&MxArray> = Vec::with_capacity(3 + extra.len());
+                submit_refs.push(&out);
+                next.push_eval_roots(&mut submit_refs);
+                submit_refs.extend(extra.iter());
+                self.submit_mlp_with_cuda_pool_writes(&submit_refs)?;
             } else {
-                self.submit(&[&out], "qwen4::batch::mlp")?;
+                self.submit_mlp_with_cuda_pool_writes(&[&out])?;
             }
         }
-        Ok((out, next_normed))
+        Ok((out, next_carried))
     }
 
     /// Layer `i`'s MLP input from the residual stream `x` (the hyper mix)
@@ -1526,14 +1643,14 @@ impl Decoder {
         &mut self,
         x: &MxArray,
         i: usize,
-        normed: Option<&MxArray>,
+        carried: Option<hyper::CarriedHc>,
     ) -> Result<(MxArray, Option<MxArray>)> {
-        self.hyper_with_norm(
+        self.hyper_with_carried(
             x,
             &format!("layers.{i}.mlp_hyper_connection"),
             &format!("blk.{i}.hc_ffn"),
             true,
-            normed,
+            carried,
         )
     }
 
@@ -1553,7 +1670,7 @@ impl Decoder {
         // Submit Layer 0 immediately so GPU overlaps with Layer 1 PLE, then
         // groups of three.
         if self.prefill_should_submit_mlp(i) {
-            self.submit(&[&out], "qwen4::batch::mlp")?;
+            self.submit_mlp_with_cuda_pool_writes(&[&out])?;
         }
 
         Ok(out)

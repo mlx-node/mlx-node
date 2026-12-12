@@ -72,6 +72,12 @@ unsafe extern "C-unwind" {
         shape: *const i64,
         ndim: usize,
     ) -> *mut mlx_array;
+    pub fn mlx_array_from_u16_cuda_async(
+        data: *const u16,
+        shape: *const i64,
+        ndim: usize,
+        is_f16: bool,
+    ) -> *mut mlx_array;
     pub fn mlx_from_fp8(handle: *mut mlx_array, target_dtype: i32) -> *mut mlx_array;
     pub fn mlx_to_fp8(handle: *mut mlx_array) -> *mut mlx_array;
     pub fn mlx_array_scalar_float(value: f64) -> *mut mlx_array;
@@ -5821,6 +5827,22 @@ unsafe extern "C" {
         b_up: *mut mlx_array,
     ) -> *mut mlx_array;
 
+    pub fn mlx_qwen4_fused_hc_prefill_cuda(
+        x: *mut mlx_array,
+        branch: *mut mlx_array,
+        prev_gate: *mut mlx_array,
+        norm_w: *mut mlx_array,
+        w_down: *mut mlx_array,
+        w_up: *mut mlx_array,
+        w_inj: *mut mlx_array,
+        inj_mode: i32,
+        eps: f32,
+        weight_offset: f32,
+        out_x: *mut *mut mlx_array,
+        out_mixed: *mut *mut mlx_array,
+        out_next_gate: *mut *mut mlx_array,
+    ) -> bool;
+
     pub fn mlx_qwen4_router_topk_cuda(
         logits: *mut mlx_array,
         top_k: i32,
@@ -5979,6 +6001,7 @@ unsafe extern "C" {
         num_index_blocks: i32,
         scale: f32,
         top_k_blocks: i32,
+        qg_h: *mut mlx_array,
     ) -> *mut mlx_array;
 
     pub fn mlx_qwen4_paged_qsa_attention_batch_cuda(
@@ -6524,6 +6547,20 @@ unsafe extern "C" {
     ) -> *mut mlx_array;
 
     pub fn mlx_hy4_nvfp4_prefill_cuda(
+        x: *mut mlx_array,
+        w: *mut mlx_array,
+        scales: *mut mlx_array,
+        swizzled_scales_opt: *mut mlx_array,
+        mode: i32,
+    ) -> *mut mlx_array;
+
+    pub fn mlx_mxfp8_few_cuda(
+        x: *mut mlx_array,
+        w: *mut mlx_array,
+        scales: *mut mlx_array,
+    ) -> *mut mlx_array;
+
+    pub fn mlx_mxfp8_prefill_cuda(
         x: *mut mlx_array,
         w: *mut mlx_array,
         scales: *mut mlx_array,
@@ -7462,6 +7499,17 @@ unsafe extern "C-unwind" {
     /// Restore the default CUDA mempool's `ReleaseThreshold` saved by
     /// [`mlx_cuda_kv_mempool_begin_resize`].
     pub fn mlx_cuda_kv_mempool_end_resize();
+    /// Configure the steady-state `cudaMemPoolAttrReleaseThreshold` on the
+    /// active GPU's default CUDA mempool. If a batched KV resize is currently
+    /// holding the threshold at `UINT64_MAX`, updates the saved restore value so
+    /// [`mlx_cuda_kv_mempool_end_resize`] restores `threshold_bytes` when done.
+    /// Returns `false` on non-CUDA builds, devices without memory pools, or error.
+    pub fn mlx_cuda_set_default_mempool_release_threshold(threshold_bytes: u64) -> bool;
+    /// Explicitly trim the active GPU's default CUDA mempool down to at most
+    /// `min_bytes_to_keep` reserved bytes (ignoring `ReleaseThreshold`),
+    /// returning unused segments to the OS/WDDM. Returns `false` on non-CUDA
+    /// builds, devices without memory pools, or error.
+    pub fn mlx_cuda_trim_default_mempool(min_bytes_to_keep: u64) -> bool;
     /// Monotonic count of `cudaErrorMemoryAllocation` retries inside
     /// `mlx_array_alloc_cuda_kv_plane_zero_from`.
     pub fn mlx_cuda_kv_oom_retry_count() -> u64;

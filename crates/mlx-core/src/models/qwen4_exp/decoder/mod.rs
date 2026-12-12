@@ -392,6 +392,12 @@ impl DecoderState {
     pub fn history(&self) -> &[u32] {
         &self.history
     }
+    pub(super) fn pending_gdn_count(&self) -> usize {
+        self.metal_pending_gdn
+            .iter()
+            .filter(|s| s.is_some())
+            .count()
+    }
     #[cfg(any(test, feature = "test-hooks"))]
     pub fn caches(&self) -> &[LayerCache] {
         &self.caches
@@ -476,6 +482,9 @@ pub struct Decoder {
     /// Precomputed per-layer PLE constants, safetensors shard ranges, and
     /// formatted weight keys (populated once in `Decoder::new`).
     ple_meta: Vec<Option<ple::PleLayerMeta>>,
+    /// Cross-chunk prefetched async PLE batch for Chunk `N+1` decoded on
+    /// `SafePlePool` while Chunk `N` executes its remaining GPU layers.
+    next_chunk_ple: Option<ple::PrefetchedChunkPle>,
     /// Cached linear-chain parent index arrays `[-1, 0, ..., r - 2]` (`[r]` Int32)
     /// for `r in 1..=8`, reused by Metal fused PLE in `verify_lanes`.
     pub ple_chain_parents: [Option<MxArray>; 8],
@@ -785,6 +794,7 @@ impl Decoder {
             prefill_ckpt: None,
             cuda_gdn_scale_dt: Default::default(),
             ple_meta: Vec::new(),
+            next_chunk_ple: None,
             ple_chain_parents: [const { None }; 8],
             metal_gdn_weights_f32: None,
             pending_tree_commit_flush: Vec::new(),
@@ -986,6 +996,11 @@ impl Decoder {
             .get(layer)
             .is_some_and(Option::is_some)
     }
+    /// Whether a cross-chunk prefetched async PLE batch is currently armed.
+    #[cfg(any(test, feature = "test-hooks"))]
+    pub fn has_next_chunk_ple(&self) -> bool {
+        self.next_chunk_ple.is_some()
+    }
     /// Whether any layer currently holds an unsettled CUDA deferred GDN entry.
     #[cfg(any(test, feature = "test-hooks"))]
     pub fn has_any_cuda_pending_gdn(&self) -> bool {
@@ -1129,6 +1144,7 @@ impl Decoder {
         *self.sparse_qsa_meta_cache.borrow_mut() = None;
         self.clear_cuda_deferred_gdn();
         self.prefill_ckpt = None;
+        self.next_chunk_ple = None;
         self.caches = state.caches;
         self.history = state.history;
         self.positions = state.positions;
@@ -1569,6 +1585,7 @@ impl Decoder {
         *self.sparse_qsa_meta_cache.borrow_mut() = None;
         self.clear_cuda_deferred_gdn();
         self.prefill_ckpt = None;
+        self.next_chunk_ple = None;
         self.cuda_pending_gdn = vec![None; self.config.num_hidden_layers];
         self.metal_pending_gdn = vec![None; self.config.num_hidden_layers];
         self.verification = None;
@@ -4023,7 +4040,20 @@ impl Decoder {
             {
                 return true;
             }
-            // 3. Dense BF16 (`RadixArk/Qwen4-35B-A3B-NVFP4` `lm_head.weight`)
+            // 3. MXFP8 (`mode="mxfp8"`, `bits=8`, `group=32`, `values=Uint32`, `scales=Uint8`)
+            if bank.mode == crate::models::quantized_linear::MXFP8_MODE
+                && bank.bits == crate::models::quantized_linear::MXFP8_BITS
+                && bank.group == crate::models::quantized_linear::MXFP8_GROUP_SIZE
+                && bank.biases.is_none()
+                && bank.values.ndim().ok() == Some(2)
+                && bank.values.dtype().ok() == Some(DType::Uint32)
+                && bank.scales.as_ref().is_some_and(|s| {
+                    s.ndim().ok() == Some(2) && s.dtype().ok() == Some(DType::Uint8)
+                })
+            {
+                return true;
+            }
+            // 4. Dense BF16 (`RadixArk/Qwen4-35B-A3B-NVFP4` `lm_head.weight`)
             return bank.bf16_matrix().ok().flatten().is_some();
         }
         crate::engine::persistence::compiled_forward_backend_available()
@@ -4078,6 +4108,20 @@ impl Decoder {
                     &bank.values,
                     Some(scales),
                     crate::kernels::hy4::LmHeadWeightMode::SymQ8,
+                )?
+                .map(|(ids, _)| ids));
+            }
+            if bank.mode == crate::models::quantized_linear::MXFP8_MODE
+                && bank.bits == crate::models::quantized_linear::MXFP8_BITS
+                && bank.group == crate::models::quantized_linear::MXFP8_GROUP_SIZE
+                && bank.biases.is_none()
+                && let Some(scales) = &bank.scales
+            {
+                return Ok(crate::kernels::hy4::lm_head_greedy_argmax_bf16(
+                    mixed,
+                    &bank.values,
+                    Some(scales),
+                    crate::kernels::hy4::LmHeadWeightMode::Mxfp8,
                 )?
                 .map(|(ids, _)| ids));
             }

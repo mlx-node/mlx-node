@@ -1660,18 +1660,8 @@ impl DecodeStep for Step<'_> {
     }
 
     fn maintain_cache(&mut self, step: i32) {
-        if (step + 1) % 256 != 0 {
-            return;
-        }
-        if crate::accelerator::cuda_ops_available() {
-            if crate::array::get_cache_memory()
-                <= crate::accelerator::cuda_cache_clear_threshold_bytes()
-            {
-                return;
-            }
-            crate::array::clear_cache();
-        } else {
-            crate::array::soft_trim_metal_cache(crate::array::SoftTrimPhase::Decode);
+        if (step + 1) % 256 == 0 {
+            crate::array::soft_trim_cache(crate::array::SoftTrimPhase::Decode);
         }
     }
 }

@@ -3209,28 +3209,15 @@ fn run_dspark_turn_impl<B: DsparkBackend, R: rand::Rng>(
         timeline::mark(Mark::Emit);
 
         // Bound allocator cache growth at the established token cadence.
-        // On CUDA/WDDM, unconditional `clear_cache()` runs `cudaMemPoolTrimTo(0)`
-        // (~670 ms stall per trim) even when the cache is only a few MB; only
-        // trim on CUDA when cache memory actually exceeds 1 GiB. On Metal,
-        // soft-trim LRU buffers with 2x hysteresis without synchronizing streams.
+        // On both CUDA and Metal, soft-trim oldest LRU buffers with 2x
+        // hysteresis without synchronizing GPU streams or invoking WDDM
+        // `cudaMemPoolTrimTo(0)`.
         if generated.len() >= last_clear_at + 256 {
-            if crate::accelerator::cuda_ops_available() {
-                if crate::array::get_cache_memory()
-                    > crate::accelerator::cuda_cache_clear_threshold_bytes()
-                {
-                    profiler.begin("dspark_cache_clear");
-                    crate::array::synchronize_and_clear_cache();
-                    profiler.end();
-                    timeline::mark(Mark::CacheClear);
-                }
-            } else {
-                profiler.begin("dspark_cache_clear");
-                let freed =
-                    crate::array::soft_trim_metal_cache(crate::array::SoftTrimPhase::Decode);
-                profiler.end();
-                if freed > 0 {
-                    timeline::mark(Mark::CacheClear);
-                }
+            profiler.begin("dspark_cache_clear");
+            let freed = crate::array::soft_trim_cache(crate::array::SoftTrimPhase::Decode);
+            profiler.end();
+            if freed > 0 {
+                timeline::mark(Mark::CacheClear);
             }
             last_clear_at = generated.len();
         }
@@ -3481,17 +3468,8 @@ fn run_paged_dspark_turn_inner<B: PagedDsparkBackend>(
     if report_perf {
         first_token_instant = Some(Instant::now());
     }
-    if crate::accelerator::cuda_ops_available() {
-        if crate::array::get_cache_memory() > crate::accelerator::cuda_cache_clear_threshold_bytes()
-        {
-            crate::array::synchronize_and_clear_cache();
-        }
-    } else if crate::accelerator::metal_ops_available() {
-        crate::array::synchronize();
-        crate::array::soft_trim_metal_cache(crate::array::SoftTrimPhase::Prefill);
-    } else {
-        crate::array::synchronize_and_clear_cache();
-    }
+    crate::array::synchronize();
+    crate::array::soft_trim_cache(crate::array::SoftTrimPhase::Prefill);
 
     let mut rng = rand::rng();
     let outcome = {

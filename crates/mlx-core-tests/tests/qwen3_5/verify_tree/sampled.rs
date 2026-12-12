@@ -1457,4 +1457,344 @@ mod tests {
             );
         }
     }
+
+    #[test]
+    fn batched_sampled_tree_rows_matches_solo_bit_for_bit_across_modes_and_widths() {
+        if !sampled_tree_kernel_supported() {
+            return;
+        }
+        const VOCAB: usize = 512;
+
+        // Deterministic synthetic logits builder with ties & sharp peaks so both
+        // rejection accept and residual fallback paths are exercised heavily.
+        let make_logits_f32 = |rows: usize, seed: u64| -> Vec<f32> {
+            let mut raw = vec![0.0f32; rows * VOCAB];
+            let mut s = seed;
+            let mut next = || -> f32 {
+                s ^= s << 13;
+                s ^= s >> 7;
+                s ^= s << 17;
+                ((s >> 40) as f32 / (1u32 << 24) as f32) * 6.0 - 3.0
+            };
+            for r in 0..rows {
+                for v in 0..VOCAB {
+                    raw[r * VOCAB + v] = next();
+                }
+                raw[r * VOCAB + ((r * 13 + 2) % VOCAB)] = 6.5;
+                raw[r * VOCAB + ((r * 13 + 5) % VOCAB)] = 6.5;
+                raw[r * VOCAB + ((r * 13 + 9) % VOCAB)] = 4.25;
+            }
+            raw
+        };
+
+        let make_tree = |rows: usize, cw: usize, out_of_range_draw: bool| -> SampledVerifyTree {
+            if cw == 1 {
+                // AR-sampled peer shape (1-node anchor, sentinel candidate, no children).
+                return SampledVerifyTree {
+                    tree: VerifyTree::from_chain(&vec![0u32; rows]).unwrap(),
+                    candidates_width: 1,
+                    candidate_ids: vec![-1; rows],
+                    candidate_probs: vec![0.0; rows],
+                    child_draws: vec![SAMPLED_TREE_NO_DRAW; rows * SAMPLED_TREE_MAX_CHILDREN],
+                };
+            }
+            let mut candidate_ids = Vec::with_capacity(rows * cw);
+            let mut candidate_probs = Vec::with_capacity(rows * cw);
+            let mut child_draws = Vec::with_capacity(rows * SAMPLED_TREE_MAX_CHILDREN);
+            for r in 0..rows {
+                let mut sum = 0.0f32;
+                let mut probs = Vec::with_capacity(cw);
+                for c in 0..cw {
+                    let tok = if c + 1 == cw && r % 3 == 2 {
+                        -1i32
+                    } else {
+                        ((r * 13 + c * 3 + 2) % VOCAB) as i32
+                    };
+                    candidate_ids.push(tok);
+                    let w = if tok < 0 { 0.0 } else { 1.0 / ((c + 1) as f32) };
+                    probs.push(w);
+                    sum += w;
+                }
+                for w in probs {
+                    candidate_probs.push(if sum > 0.0 { w / sum } else { 0.0 });
+                }
+                if out_of_range_draw && r == 1 {
+                    // Out-of-range child_draws (`>= cw`) must behave identically to solo
+                    // (`SAMPLED_TREE_NO_DRAW`) even after padding width up to `max_c`.
+                    child_draws.extend_from_slice(&[
+                        cw as i32,
+                        SAMPLED_TREE_NO_DRAW,
+                        SAMPLED_TREE_NO_DRAW,
+                        SAMPLED_TREE_NO_DRAW,
+                    ]);
+                } else if r % 3 == 0 {
+                    let d1 = (1usize).min(cw - 1) as i32;
+                    let d2 = (2usize).min(cw - 1) as i32;
+                    let d3 = (3usize).min(cw - 1) as i32;
+                    child_draws.extend_from_slice(&[0, d1, d2, d3]);
+                } else if r % 3 == 1 {
+                    let d1 = (1usize).min(cw - 1) as i32;
+                    child_draws.extend_from_slice(&[
+                        0,
+                        d1,
+                        SAMPLED_TREE_NO_DRAW,
+                        SAMPLED_TREE_NO_DRAW,
+                    ]);
+                } else {
+                    child_draws.extend_from_slice(&[SAMPLED_TREE_NO_DRAW; 4]);
+                }
+            }
+            SampledVerifyTree {
+                tree: VerifyTree::from_chain(&vec![0u32; rows]).unwrap(),
+                candidates_width: cw,
+                candidate_ids,
+                candidate_probs,
+                child_draws,
+            }
+        };
+
+        let lane_configs: Vec<(&str, Vec<SampledVerifyTree>)> = vec![
+            (
+                "c2_mixed_16_and_ar1",
+                vec![make_tree(8, 16, false), make_tree(1, 1, false)],
+            ),
+            (
+                "c3_mixed_16_8_oor_and_ar1",
+                vec![
+                    make_tree(12, 16, false),
+                    make_tree(6, 8, true),
+                    make_tree(1, 1, false),
+                ],
+            ),
+            (
+                "c4_mixed_16_8_4_ar1",
+                vec![
+                    make_tree(8, 16, false),
+                    make_tree(8, 8, false),
+                    make_tree(4, 4, false),
+                    make_tree(1, 1, false),
+                ],
+            ),
+        ];
+
+        let sampling_modes = [
+            (
+                "tree_select_topk32_rules",
+                SamplingConfig {
+                    temperature: Some(0.8),
+                    top_k: Some(32),
+                    top_p: Some(0.92),
+                    min_p: Some(0.05),
+                },
+            ),
+            (
+                "tree_select_topk16_plain",
+                SamplingConfig {
+                    temperature: Some(1.0),
+                    top_k: Some(16),
+                    top_p: Some(1.0),
+                    min_p: Some(0.0),
+                },
+            ),
+            (
+                "tree_finalize_plain",
+                SamplingConfig {
+                    temperature: Some(1.0),
+                    top_k: Some(0),
+                    top_p: Some(1.0),
+                    min_p: Some(0.0),
+                },
+            ),
+            (
+                "tree_finalize_topp_minp",
+                SamplingConfig {
+                    temperature: Some(0.85),
+                    top_k: Some(0),
+                    top_p: Some(0.9),
+                    min_p: Some(0.04),
+                },
+            ),
+        ];
+
+        for (case_idx, (case_name, trees)) in lane_configs.iter().enumerate() {
+            let total_rows: usize = trees.iter().map(|t| t.tree.len()).sum();
+            let raw = make_logits_f32(total_rows, 0xBA7C_0001u64 + case_idx as u64);
+            let logits_f32 =
+                MxArray::from_float32(&raw, &[total_rows as i64, VOCAB as i64]).unwrap();
+            let logits_bf16 = logits_f32.astype(DType::BFloat16).unwrap();
+            MxArray::eval_arrays(&[&logits_f32, &logits_bf16]).unwrap();
+
+            let st_refs: Vec<&SampledVerifyTree> = trees.iter().collect();
+
+            for &(dtype_name, logits) in &[("f32", &logits_f32), ("bf16", &logits_bf16)] {
+                for (mode_idx, &(mode_name, cfg)) in sampling_modes.iter().enumerate() {
+                    let mut solo_rngs: Vec<StdRng> = (0..trees.len())
+                        .map(|l| {
+                            StdRng::seed_from_u64(
+                                0x5EED_0000
+                                    + (case_idx as u64) * 100
+                                    + (mode_idx as u64) * 10
+                                    + l as u64,
+                            )
+                        })
+                        .collect();
+                    let mut batched_rngs: Vec<StdRng> = (0..trees.len())
+                        .map(|l| {
+                            StdRng::seed_from_u64(
+                                0x5EED_0000
+                                    + (case_idx as u64) * 100
+                                    + (mode_idx as u64) * 10
+                                    + l as u64,
+                            )
+                        })
+                        .collect();
+
+                    // Solo reference: L separate dispatches on sliced lane logits.
+                    let mut want_all = Vec::with_capacity(total_rows);
+                    let mut off = 0i64;
+                    for (l, st) in trees.iter().enumerate() {
+                        let t_l = st.tree.len() as i64;
+                        let lane_logits = logits.slice_axis(0, off, off + t_l).unwrap();
+                        off += t_l;
+                        let drawn_l =
+                            submit_sampled_tree_rows(&lane_logits, st, cfg, &mut solo_rngs[l])
+                                .unwrap()
+                                .to_int32()
+                                .unwrap();
+                        want_all.extend_from_slice(drawn_l.as_ref());
+                    }
+
+                    // Batched: ONE dispatch across all L lanes.
+                    let dispatches_before =
+                        TEST_SAMPLED_TREE_BATCHED_DISPATCHES.with(std::cell::Cell::get);
+                    let got =
+                        submit_sampled_tree_rows_batched(logits, &st_refs, cfg, |idx, t_l| {
+                            let rng = &mut batched_rngs[idx];
+                            let cu: Vec<f32> = (0..t_l * SAMPLED_TREE_MAX_CHILDREN)
+                                .map(|_| rng.random::<f32>())
+                                .collect();
+                            let ru: Vec<f32> = (0..t_l).map(|_| rng.random::<f32>()).collect();
+                            Ok((cu, ru))
+                        })
+                        .unwrap()
+                        .to_int32()
+                        .unwrap();
+                    let dispatches_after =
+                        TEST_SAMPLED_TREE_BATCHED_DISPATCHES.with(std::cell::Cell::get);
+
+                    assert_eq!(
+                        dispatches_after - dispatches_before,
+                        1,
+                        "{case_name}/{dtype_name}/{mode_name}: expected exactly 1 batched dispatch"
+                    );
+                    assert_eq!(
+                        got.as_ref(),
+                        want_all.as_slice(),
+                        "{case_name}/{dtype_name}/{mode_name}: batched vs solo drawn tokens diverged"
+                    );
+                    for l in 0..trees.len() {
+                        assert_eq!(
+                            batched_rngs[l].random::<u64>(),
+                            solo_rngs[l].random::<u64>(),
+                            "{case_name}/{dtype_name}/{mode_name}: lane {l} RNG state diverged"
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn batched_sampled_tree_rows_validates_before_touching_rng() {
+        let make_st = |rows: usize, cw: usize| -> SampledVerifyTree {
+            SampledVerifyTree {
+                tree: VerifyTree::from_chain(&vec![0u32; rows]).unwrap(),
+                candidates_width: cw,
+                candidate_ids: vec![-1; rows * cw],
+                candidate_probs: vec![0.0; rows * cw],
+                child_draws: vec![SAMPLED_TREE_NO_DRAW; rows * SAMPLED_TREE_MAX_CHILDREN],
+            }
+        };
+        let valid_cfg = SamplingConfig {
+            temperature: Some(0.8),
+            top_k: Some(16),
+            top_p: Some(0.95),
+            min_p: Some(0.0),
+        };
+        let t4 = make_st(4, 4);
+        let t16 = make_st(16, 4);
+        let logits_8 = MxArray::zeros(&[8, 32], Some(DType::Float32)).unwrap();
+        let logits_4 = MxArray::zeros(&[4, 32], Some(DType::Float32)).unwrap();
+        let logits_8_f16 = MxArray::zeros(&[8, 32], Some(DType::Float16)).unwrap();
+        let logits_80 = MxArray::zeros(&[80, 32], Some(DType::Float32)).unwrap();
+        let t_wide = make_st(4, SAMPLED_TREE_MAX_CANDIDATES + 1);
+
+        let before = TEST_SAMPLED_TREE_BATCHED_DISPATCHES.with(std::cell::Cell::get);
+        let check_err =
+            |label: &str, logits: &MxArray, trees: &[&SampledVerifyTree], cfg: SamplingConfig| {
+                let mut rng_called = false;
+                let res = submit_sampled_tree_rows_batched(logits, trees, cfg, |_idx, _t_l| {
+                    rng_called = true;
+                    Ok((Vec::new(), Vec::new()))
+                });
+                assert!(res.is_err(), "{label}: expected validation Err");
+                assert!(
+                    !rng_called,
+                    "{label}: draw_lane_uniforms must NOT be called on validation Err"
+                );
+            };
+
+        check_err("single_lane", &logits_4, &[&t4], valid_cfg);
+        check_err(
+            "total_rows_gt_64",
+            &logits_80,
+            &[&t16, &t16, &t16, &t16, &t16],
+            valid_cfg,
+        );
+        check_err("logits_row_mismatch", &logits_4, &[&t4, &t4], valid_cfg);
+        check_err("logits_f16_dtype", &logits_8_f16, &[&t4, &t4], valid_cfg);
+        check_err("cand_width_gt_max", &logits_8, &[&t4, &t_wide], valid_cfg);
+        check_err(
+            "greedy_temp",
+            &logits_8,
+            &[&t4, &t4],
+            SamplingConfig {
+                temperature: Some(0.0),
+                ..valid_cfg
+            },
+        );
+        check_err(
+            "top_k_gt_max",
+            &logits_8,
+            &[&t4, &t4],
+            SamplingConfig {
+                top_k: Some(SAMPLED_TREE_MAX_TOP_K + 1),
+                ..valid_cfg
+            },
+        );
+        check_err(
+            "nan_top_p",
+            &logits_8,
+            &[&t4, &t4],
+            SamplingConfig {
+                top_p: Some(f64::NAN),
+                ..valid_cfg
+            },
+        );
+        check_err(
+            "inf_min_p",
+            &logits_8,
+            &[&t4, &t4],
+            SamplingConfig {
+                min_p: Some(f64::INFINITY),
+                ..valid_cfg
+            },
+        );
+
+        let after = TEST_SAMPLED_TREE_BATCHED_DISPATCHES.with(std::cell::Cell::get);
+        assert_eq!(
+            after, before,
+            "failed validations must not increment TEST_SAMPLED_TREE_BATCHED_DISPATCHES"
+        );
+    }
 }

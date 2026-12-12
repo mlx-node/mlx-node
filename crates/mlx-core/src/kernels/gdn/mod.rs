@@ -538,6 +538,42 @@ pub(crate) fn prefill_chain_gated_cap(
     tiled_heads: bool,
     capture_step: i32,
 ) -> Result<Option<(MxArray, MxArray, MxArray)>> {
+    prefill_chain_gated_cap_with_gate(
+        q,
+        k,
+        v,
+        g,
+        beta,
+        state,
+        z,
+        norm_weight,
+        eps,
+        tiled_heads,
+        false,
+        capture_step,
+    )
+}
+
+/// Register-resident single-block-per-head CUDA GDN prefill recurrence with
+/// fused strided-`z` `RMSNormGated` epilogue, explicit `sigmoid_gate` selector
+/// (`false` = SiLU, `true` = Qwen4 Sigmoid), and mid-pass recurrent state
+/// capture after `capture_step` tokens (`1..=T`).
+#[inline]
+#[allow(dead_code, clippy::too_many_arguments)]
+pub(crate) fn prefill_chain_gated_cap_with_gate(
+    q: &MxArray,
+    k: &MxArray,
+    v: &MxArray,
+    g: &MxArray,
+    beta: &MxArray,
+    state: &MxArray,
+    z: &MxArray,
+    norm_weight: &MxArray,
+    eps: f32,
+    tiled_heads: bool,
+    sigmoid_gate: bool,
+    capture_step: i32,
+) -> Result<Option<(MxArray, MxArray, MxArray)>> {
     match active_backend() {
         ActiveBackend::CudaGpu => cuda::prefill_chain_gated_cap_with_gate(
             q,
@@ -550,7 +586,7 @@ pub(crate) fn prefill_chain_gated_cap(
             norm_weight,
             eps,
             tiled_heads,
-            false,
+            sigmoid_gate,
             capture_step,
         ),
         ActiveBackend::MetalGpu | ActiveBackend::Cpu => Ok(None),
@@ -769,6 +805,36 @@ pub mod test_hooks {
             norm_weight,
             eps,
             tiled_heads,
+            capture_step,
+        )
+    }
+
+    pub fn prefill_chain_gated_cap_with_gate(
+        q: &MxArray,
+        k: &MxArray,
+        v: &MxArray,
+        g: &MxArray,
+        beta: &MxArray,
+        state: &MxArray,
+        z: &MxArray,
+        norm_weight: &MxArray,
+        eps: f32,
+        tiled_heads: bool,
+        sigmoid_gate: bool,
+        capture_step: i32,
+    ) -> Result<Option<(MxArray, MxArray, MxArray)>> {
+        super::prefill_chain_gated_cap_with_gate(
+            q,
+            k,
+            v,
+            g,
+            beta,
+            state,
+            z,
+            norm_weight,
+            eps,
+            tiled_heads,
+            sigmoid_gate,
             capture_step,
         )
     }

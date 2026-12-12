@@ -883,6 +883,8 @@ impl Decoder {
             None
         };
         let scale = (c.head_dim as f32).powf(-0.5);
+        let fuse_gate = qg.dtype()? == DType::BFloat16
+            && qg.shape()?.as_ref() == [1, t as i64, c.num_attention_heads as i64, 512];
         let out = crate::kernels::qwen4::paged_qsa_prefill_cuda(
             &q,
             iq_rot.as_ref(),
@@ -897,12 +899,17 @@ impl Decoder {
             Some(cache.index_blocks),
             scale,
             topk,
+            fuse_gate.then_some(qg),
         )?
         .ok_or_else(|| Error::from_reason("Qwen4 CUDA paged_qsa_prefill_cuda failed"))?;
 
         cache.keys = None;
         cache.values = None;
-        let gated = math::attention_output(&out, qg)?;
+        let gated = if fuse_gate {
+            out
+        } else {
+            math::attention_output(&out, qg)?
+        };
         Ok(Some(gated))
     }
 

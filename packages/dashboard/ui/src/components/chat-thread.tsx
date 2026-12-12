@@ -285,6 +285,10 @@ export interface ChatThreadProps {
   top?: ReactNode;
   /** Work: removes a never-allow rule (the "Your rule" row); rejects when it was not removed. */
   onRemoveRule?: (ruleId: string, words: string) => Promise<void>;
+  /** False skips the fallback "This answer did not finish." outcome on turns without a stored `turn-end`. Default true. */
+  reportUnfinished?: boolean;
+  /** True renders Gmail draft calls as read-only tool rows instead of interactive Send/Discard cards (e.g. copied retries). */
+  readOnlyDrafts?: boolean;
 }
 
 /**
@@ -809,6 +813,7 @@ interface TurnViewProps {
   /** Work: the calls of this turn whose request is open now. */
   askCalls: ReadonlySet<string> | undefined;
   rewind: MessageRewind | undefined;
+  readOnlyDrafts: boolean;
 }
 
 /**
@@ -1483,7 +1488,7 @@ const TurnView = memo(function TurnView(props: TurnViewProps): ReactElement | nu
       pushBlock(at, launchRun, entry);
       continue;
     }
-    const draft = entry.kind === 'tool' ? draftOf(entry) : null;
+    const draft = !props.readOnlyDrafts && entry.kind === 'tool' ? draftOf(entry) : null;
     if (entry.kind === 'tool' && draft !== null) {
       i += 1;
       push(
@@ -1516,7 +1521,7 @@ const TurnView = memo(function TurnView(props: TurnViewProps): ReactElement | nu
         if (
           next.entry.kind !== 'tool' ||
           next.entry.ask !== undefined ||
-          draftOf(next.entry) !== null ||
+          (!props.readOnlyDrafts && draftOf(next.entry) !== null) ||
           (rows.length > 0 && before?.has(next.at) === true) ||
           (mode === 'work' && launchBlock(next.entry, next.at) !== undefined)
         )
@@ -1682,8 +1687,8 @@ const TurnView = memo(function TurnView(props: TurnViewProps): ReactElement | nu
     for (const pdf of pdfUnread(turn.entries, 0, pdfThread.running, pdfThread.started, pdfThread.session))
       push(<PdfUnreadRow key={`pdf-${pdf.id}`} pdf={pdf} onRead={pdfThread.onRead} />, false);
 
-  if (finished && (turn.end !== null || props.outcome !== null || turnPrompt(turn) !== null)) {
-    const answer = answerMarkdown(turn.entries);
+  const answer = finished ? answerMarkdown(turn.entries) : '';
+  if (finished && (turn.end !== null || props.outcome !== null || turnPrompt(turn) !== null || answer !== '')) {
     const outcome = props.outcome;
     const prompt = turnPrompt(turn);
     let action: { label: string; onSelect: () => void; disabled?: boolean; disabledReason?: string } | undefined;
@@ -2432,10 +2437,18 @@ export const ChatThread = memo(function ChatThread(props: ChatThreadProps): Reac
     appEnds === undefined || appEnds.length === 0 || conversationId === null
       ? undefined
       : { ends: appEnds, conversationId, next: next === undefined ? null : { startedAt: turnStartedAt(next) } };
+  const reportUnfinished = props.reportUnfinished !== false;
   const endLine =
     endTurn === undefined
       ? null
-      : turnOutcome(endTurn, { last: true, running: endLive, live: props.lastEnd, mode, app: app(undefined) });
+      : turnOutcome(endTurn, {
+          last: true,
+          running: endLive,
+          live: props.lastEnd,
+          mode,
+          app: app(undefined),
+          reportUnfinished,
+        });
   const note =
     endLine === null || endLive || props.lastEnd == null
       ? null
@@ -2543,7 +2556,8 @@ export const ChatThread = memo(function ChatThread(props: ChatThreadProps): Reac
     if (running && ended !== null && ended.ts === said.ts && ended.outcome === 'recovered')
       onStatus?.(CHAT.retry.statusBack);
   });
-  const waitSince = (working ? lastStepAt(last) : null) ?? props.turn?.startedAt ?? null;
+  const turnStart = props.turn !== null && props.turn.startedAt > 0 ? props.turn.startedAt : null;
+  const waitSince = (working ? lastStepAt(last) : null) ?? turnStart;
   const runs = props.runs;
   const agentAsks = props.agentAsks;
   const onStopRun = props.onStopRun;
@@ -2578,7 +2592,11 @@ export const ChatThread = memo(function ChatThread(props: ChatThreadProps): Reac
     () => ({ names: pdfNamesKept, started: pdfStarted, running: pdfRunning, session: pdfSession, onRead: onReadPdf }),
     [pdfNamesKept, pdfStarted, pdfRunning, pdfSession, onReadPdf],
   );
-  const hasDraft = useMemo(() => shape.some((entry) => entry.kind === 'tool' && draftOf(entry) !== null), [shape]);
+  const readOnlyDrafts = props.readOnlyDrafts === true;
+  const hasDraft = useMemo(
+    () => !readOnlyDrafts && shape.some((entry) => entry.kind === 'tool' && draftOf(entry) !== null),
+    [readOnlyDrafts, shape],
+  );
   const threadDrafts = useThreadDrafts(pdfSession, hasDraft);
   const agentHandlers = props.agentHandlers;
   const openAgent = props.openAgent ?? null;
@@ -2651,6 +2669,7 @@ export const ChatThread = memo(function ChatThread(props: ChatThreadProps): Reac
                         live: seen ?? null,
                         mode,
                         app: app(list[absolute + 1]),
+                        reportUnfinished,
                       });
                   return (
                     <TurnView
@@ -2680,6 +2699,7 @@ export const ChatThread = memo(function ChatThread(props: ChatThreadProps): Reac
                       switches={switches.get(turn.start)}
                       askCalls={isLast ? props.askCalls : undefined}
                       rewind={props.rewind}
+                      readOnlyDrafts={readOnlyDrafts}
                     />
                   );
                 })}

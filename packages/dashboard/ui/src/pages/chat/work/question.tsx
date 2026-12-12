@@ -278,7 +278,7 @@ export function QuestionCard(
       }
     >
       {n > 1 ? (
-        <div className="flex min-w-0 items-center gap-3">
+        <div className="flex min-w-0 flex-wrap items-center gap-x-3 gap-y-1">
           <Steps
             label={CHAT.ask.stepsLabel}
             steps={questions.map((_, i) => stepWords(i))}

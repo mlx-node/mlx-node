@@ -9196,6 +9196,59 @@ fn synchronize_and_maybe_clear_cache_checked_gates_metal_clear_on_threshold() {
     );
 }
 
+#[test]
+fn synchronize_and_maybe_clear_cache_checked_gates_cuda_trim_on_threshold() {
+    use mlx_core::array::memory::{
+        SoftTrimPhase, TEST_CLEAR_CACHE_CALLS, TEST_TRIM_CACHE_CALLS, soft_trim_bounds,
+    };
+
+    if !mlx_core::accelerator::cuda_ops_available() {
+        return;
+    }
+    let default_stream = Stream::default(mlx_core::accelerator::default_stream_device());
+    mlx_core::array::clear_cache();
+    let (high_water, _) = soft_trim_bounds(SoftTrimPhase::Prefill);
+    assert!(
+        mlx_core::array::memory::cache_memory_bytes() <= high_water,
+        "freshly cleared CUDA cache must be below soft-trim high-water mark"
+    );
+    let clears_before = TEST_CLEAR_CACHE_CALLS.with(std::cell::Cell::get);
+    let trims_before = TEST_TRIM_CACHE_CALLS.with(std::cell::Cell::get);
+    synchronize_and_maybe_clear_cache_checked(default_stream, "test_cuda_below_threshold")
+        .expect("below-threshold CUDA sync succeeds");
+    assert_eq!(
+        TEST_CLEAR_CACHE_CALLS.with(std::cell::Cell::get),
+        clears_before,
+        "below-threshold CUDA sync must keep warm freelist without calling clear_cache"
+    );
+    assert_eq!(
+        TEST_TRIM_CACHE_CALLS.with(std::cell::Cell::get),
+        trims_before,
+        "below-threshold CUDA sync must skip trim_cache on the fast path"
+    );
+
+    // A failing default-stream sync must still clear cache on error.
+    let clears_before_err = TEST_CLEAR_CACHE_CALLS.with(std::cell::Cell::get);
+    {
+        let _armed = mlx_core::array::fail_native_call_at(
+            "test_cuda_sync_err_clears",
+            "synthetic cuda oom on default stream",
+        );
+        let err = synchronize_default_and_maybe_clear_cache_checked("test_cuda_sync_err_clears")
+            .expect_err("default-stream sync failure must propagate");
+        assert!(
+            err.reason.contains("synthetic cuda oom on default stream"),
+            "unexpected error: {}",
+            err.reason
+        );
+    }
+    assert_eq!(
+        TEST_CLEAR_CACHE_CALLS.with(std::cell::Cell::get),
+        clears_before_err + 1,
+        "default-stream sync failure must still clear CUDA cache"
+    );
+}
+
 #[cfg(target_os = "macos")]
 #[test]
 fn first_token_device_rows_preserves_support_determinism_and_fallbacks() {

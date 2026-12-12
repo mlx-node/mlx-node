@@ -910,6 +910,12 @@ pub struct CachedPrefix {
     pub cached_token_count: u32,
 }
 
+struct AttachedCachedPrefix {
+    blocks: Vec<Arc<PhysicalBlock>>,
+    cached_blocks: usize,
+    cached_token_count: u32,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PagedTurnPlanReason {
     ContinuedLivePrefix,
@@ -2590,16 +2596,18 @@ impl PagedKVCacheAdapter {
             }
             self.reset_for_new_request(seq_id)?;
             let cold_suppressed = self.suppress_cold_restore_once;
-            let prefix = self.find_cached_prefix_inner(
+            let prefix = self.find_cached_prefix_with_keys_inner(
                 prompt_tokens,
-                extra_keys,
+                PrefixKeys::Uniform(extra_keys),
                 cache_salt,
                 skip_lookup,
                 Some(max_cache_hit_tokens),
                 false,
+                None,
+                false,
             )?;
             let cached_prefix_len = prefix.cached_token_count;
-            let cached_blocks = prefix.blocks.len();
+            let cached_blocks = prefix.cached_blocks;
             let lookup_len = usize::try_from(max_cache_hit_tokens)
                 .unwrap_or(usize::MAX)
                 .min(prompt_tokens.len());
@@ -3417,7 +3425,7 @@ impl PagedKVCacheAdapter {
                             prefix.cached_token_count,
                             false,
                             allocated,
-                            prefix.blocks.len(),
+                            prefix.cached_blocks,
                             PagedTurnPlanReason::ContinueFailedReset,
                         )
                     }
@@ -3442,7 +3450,7 @@ impl PagedKVCacheAdapter {
                     prefix.cached_token_count,
                     false,
                     allocated,
-                    prefix.blocks.len(),
+                    prefix.cached_blocks,
                     PagedTurnPlanReason::FreshReset,
                 )
             };
@@ -3474,7 +3482,7 @@ impl PagedKVCacheAdapter {
         skip_lookup: bool,
         max_cache_hit_tokens: Option<u32>,
         precomputed_chain: Option<&[u64]>,
-    ) -> Result<CachedPrefix, String> {
+    ) -> Result<AttachedCachedPrefix, String> {
         self.find_cached_prefix_with_keys_inner(
             prompt_tokens,
             prefix_keys,
@@ -3483,6 +3491,7 @@ impl PagedKVCacheAdapter {
             max_cache_hit_tokens,
             true,
             precomputed_chain,
+            false,
         )
     }
 
@@ -3607,7 +3616,7 @@ impl PagedKVCacheAdapter {
         max_cache_hit_tokens: Option<u32>,
         restore_cold: bool,
     ) -> Result<CachedPrefix, String> {
-        self.find_cached_prefix_with_keys_inner(
+        let attached = self.find_cached_prefix_with_keys_inner(
             prompt_tokens,
             PrefixKeys::Uniform(extra_keys),
             cache_salt,
@@ -3615,7 +3624,12 @@ impl PagedKVCacheAdapter {
             max_cache_hit_tokens,
             restore_cold,
             None,
-        )
+            true,
+        )?;
+        Ok(CachedPrefix {
+            blocks: attached.blocks,
+            cached_token_count: attached.cached_token_count,
+        })
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -3628,7 +3642,8 @@ impl PagedKVCacheAdapter {
         max_cache_hit_tokens: Option<u32>,
         restore_cold: bool,
         precomputed_chain: Option<&[u64]>,
-    ) -> Result<CachedPrefix, String> {
+        return_blocks: bool,
+    ) -> Result<AttachedCachedPrefix, String> {
         let op = match keys {
             PrefixKeys::Uniform(_) => "find_cached_prefix",
             PrefixKeys::PerBlock(_) => "find_cached_prefix_per_block",
@@ -3671,8 +3686,9 @@ impl PagedKVCacheAdapter {
                 block_table.set_num_tokens(0);
             }
             self.prefix_lookup_done = true;
-            return Ok(CachedPrefix {
+            return Ok(AttachedCachedPrefix {
                 blocks: Vec::new(),
+                cached_blocks: 0,
                 cached_token_count: 0,
             });
         }
@@ -3853,13 +3869,18 @@ impl PagedKVCacheAdapter {
             self.restored_sidecar = restored.sidecar;
         }
 
+        let cached_blocks = blocks.len();
         let block_table = self
             .block_table
             .as_mut()
             .ok_or_else(|| format!("{op} called before reset_for_new_request"))?;
-        for block in &blocks {
-            block_table.add_block(Arc::clone(block));
-        }
+        let returned_blocks = if return_blocks {
+            block_table.extend_blocks_cloned(&blocks);
+            blocks
+        } else {
+            block_table.append_blocks(blocks);
+            Vec::new()
+        };
 
         let cached_token_count = cached_tokens.min(lookup_len) as u32;
         self.cached_token_count = cached_token_count;
@@ -3878,8 +3899,8 @@ impl PagedKVCacheAdapter {
 
         self.prefix_lookup_done = true;
         if let Some(depth) = part_page_depth
-            && blocks.len() == depth / self.block_size.max(1) as usize
-            && cached_tokens == blocks.len() * self.block_size as usize
+            && cached_blocks == depth / self.block_size.max(1) as usize
+            && cached_tokens == cached_blocks * self.block_size as usize
             && self.restore_part_page(lookup_tokens, depth, keys, cache_salt)?
         {
             cold_restored_blocks += 1;
@@ -3889,8 +3910,9 @@ impl PagedKVCacheAdapter {
         // cold walk's reconcile-down never sees. Latch the outstanding
         // auxiliary-state obligation; see the `aux_prefix_unbacked` field doc.
         self.aux_prefix_unbacked = self.aux_prefix_state_missing(cold_restored_blocks);
-        Ok(CachedPrefix {
-            blocks,
+        Ok(AttachedCachedPrefix {
+            blocks: returned_blocks,
+            cached_blocks,
             cached_token_count: self.cached_token_count,
         })
     }
@@ -4057,7 +4079,7 @@ impl PagedKVCacheAdapter {
         skip_lookup: bool,
         max_cache_hit_tokens: Option<u32>,
     ) -> Result<CachedPrefix, String> {
-        self.find_cached_prefix_with_keys_inner(
+        let attached = self.find_cached_prefix_with_keys_inner(
             prompt_tokens,
             PrefixKeys::PerBlock(extra_keys_per_block),
             cache_salt,
@@ -4065,7 +4087,12 @@ impl PagedKVCacheAdapter {
             max_cache_hit_tokens,
             true,
             None,
-        )
+            true,
+        )?;
+        Ok(CachedPrefix {
+            blocks: attached.blocks,
+            cached_token_count: attached.cached_token_count,
+        })
     }
 
     /// Allocate enough new blocks to hold `total_tokens` tokens beyond
@@ -10449,6 +10476,90 @@ impl PagedKVCacheAdapter {
         Ok(())
     }
 
+    /// Incrementally register committed full blocks up to `upto_tokens` against
+    /// `expected_hashes` under a single `BlockAllocator` lock, verifying every
+    /// ancestor block's cached identity before registering any uncached suffix.
+    ///
+    /// When `extra_keys_per_block` is empty, registers using
+    /// `PrefixKeys::Uniform(&[])` with zero per-block heap allocation.
+    pub fn register_committed_blocks_with_chain(
+        &mut self,
+        upto_tokens: usize,
+        extra_keys_per_block: &[Vec<u64>],
+        cache_salt: u64,
+        expected_hashes: &[u64],
+    ) -> Result<mlx_paged_attn::ChainRegistration, String> {
+        const OP: &str = "register_committed_blocks_with_chain";
+        self.bind_request_cache_salt(cache_salt, OP)?;
+        self.ensure_aux_prefix_primed(OP)?;
+        self.eval_pending_pool_writes()?;
+        let block_table = self
+            .block_table
+            .as_ref()
+            .ok_or_else(|| format!("{OP} called before reset_for_new_request"))?;
+        if self.request_tokens.len() != block_table.num_tokens() as usize {
+            return Err(format!(
+                "{OP} invariant violation: request_tokens.len() == {} but block_table.num_tokens() == {}",
+                self.request_tokens.len(),
+                block_table.num_tokens(),
+            ));
+        }
+        let block_size = self.block_size as usize;
+        if block_size == 0 {
+            return Err("block_size must be > 0".to_string());
+        }
+        let blocks = upto_tokens / block_size;
+        if blocks == 0 {
+            return Ok(mlx_paged_attn::ChainRegistration::Registered { all_owned: true });
+        }
+        let required_tokens = blocks
+            .checked_mul(block_size)
+            .ok_or_else(|| format!("{OP}: block token count overflow"))?;
+        if required_tokens > self.request_tokens.len() {
+            return Err(format!(
+                "{OP}: upto_tokens ({upto_tokens}) requires {required_tokens} tokens, but request_tokens has {}",
+                self.request_tokens.len()
+            ));
+        }
+        if blocks > block_table.num_blocks() {
+            return Err(format!(
+                "{OP}: upto_tokens ({upto_tokens}) requires {blocks} blocks, but block_table has {}",
+                block_table.num_blocks()
+            ));
+        }
+        if expected_hashes.len() < blocks {
+            return Err(format!(
+                "{OP}: expected_hashes has {} entries for {blocks} blocks",
+                expected_hashes.len()
+            ));
+        }
+        let keys = if extra_keys_per_block.is_empty() {
+            PrefixKeys::Uniform(&[])
+        } else {
+            if extra_keys_per_block.len() < blocks {
+                return Err(format!(
+                    "{OP}: extra_keys_per_block has {} entries for {blocks} blocks",
+                    extra_keys_per_block.len()
+                ));
+            }
+            PrefixKeys::PerBlock(extra_keys_per_block)
+        };
+        let mut guard = self
+            .allocator
+            .lock()
+            .map_err(|e| format!("BlockAllocator mutex poisoned: {e}"))?;
+        guard
+            .cache_full_blocks_with_chain(
+                &self.request_tokens[..required_tokens],
+                &block_table.blocks()[..blocks],
+                self.block_size,
+                keys,
+                cache_salt,
+                &expected_hashes[..blocks],
+            )
+            .map_err(|e| format!("{OP} failed: {e}"))
+    }
+
     /// Incrementally register committed full blocks below row `upto` for
     /// `seq_id` (active or parked), continuing from `out_chain` in O(1) per
     /// newly completed block without disturbing which sequence is currently
@@ -10583,22 +10694,15 @@ impl PagedKVCacheAdapter {
         if let Some(seq_id) = self.active_seq {
             self.clear_refusal(seq_id);
         }
-        let Some(table) = self.block_table.as_ref() else {
+        if self.block_table.is_none() {
             // Idempotent release is also the last-resort cleanup path after a
             // partially failed lifecycle transition. Never let graph arrays or
             // request-shaped metadata outlive the request table they describe.
             self.meta.invalidate(MetadataClear::ActiveRequest);
             return Ok(0);
-        };
+        }
 
         let null_id = self.null_block.as_ref().map(|block| block.block_id);
-        let blocks = table
-            .blocks()
-            .iter()
-            .filter(|block| Some(block.block_id) != null_id)
-            .cloned()
-            .collect::<Vec<_>>();
-        let count = blocks.len() as u32;
 
         // Acquire the allocator before taking `block_table`. If locking fails,
         // the live request remains intact and a caller can still inspect or
@@ -10612,16 +10716,26 @@ impl PagedKVCacheAdapter {
                 return Err(format!("BlockAllocator mutex poisoned: {error}"));
             }
         };
+        let released_table = self.block_table.take().ok_or_else(|| {
+            "release_request table remained present while allocator was locked".to_string()
+        })?;
         let turn_end = self
             .active_seq
             .and_then(|seq_id| self.turn_end_stamps.remove(&seq_id));
-        for block in blocks {
-            guard.free_at(block, turn_end);
-        }
+        let count = if let Some(null_id) = null_id {
+            guard.free_batch_at(
+                released_table
+                    .blocks()
+                    .iter()
+                    .filter(|block| block.block_id != null_id)
+                    .map(AsRef::as_ref),
+                turn_end,
+            )
+        } else {
+            guard.free_batch_at(released_table.blocks().iter().map(AsRef::as_ref), turn_end)
+        };
         drop(guard);
-        let _released_table = self.block_table.take().ok_or_else(|| {
-            "release_request table remained present while allocator was locked".to_string()
-        })?;
+        drop(released_table);
         self.active_seq = None;
 
         self.cached_token_count = 0;

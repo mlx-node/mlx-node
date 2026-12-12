@@ -1007,14 +1007,10 @@ impl PagedStepModel for MusePagedDecode<'_> {
     }
 
     fn maintain_cache(&mut self, step: i32) {
-        // Every-256-step cadence: soft-trim LRU buffers on Metal (preserving
-        // warm working set), full clear on CUDA.
+        // Every-256-step cadence: soft-trim LRU buffers with backend-aware 2x
+        // hysteresis (preserving warm working set).
         if (step + 1) % 256 == 0 {
-            if crate::accelerator::cuda_ops_available() {
-                crate::array::clear_cache();
-            } else {
-                crate::array::soft_trim_metal_cache(crate::array::SoftTrimPhase::Decode);
-            }
+            crate::array::soft_trim_cache(crate::array::SoftTrimPhase::Decode);
         }
     }
 

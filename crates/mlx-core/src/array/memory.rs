@@ -38,9 +38,22 @@ thread_local! {
     pub static TEST_CLEAR_CACHE_CALLS: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
     /// Incremented once per [`trim_cache`] call.
     pub static TEST_TRIM_CACHE_CALLS: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
-    /// Incremented once per [`soft_trim_metal_cache`] invocation (including
+    /// Incremented once per [`soft_trim_cache`] invocation (including
     /// fast-path skips when cached memory is at or below the high-water mark).
     pub static TEST_SOFT_TRIM_CALLS: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+}
+
+/// Explicitly trim the CUDA default mempool down to 0 reserved bytes after an
+/// explicit `mlx_clear_cache()` drain so raising `cudaMemPoolAttrReleaseThreshold`
+/// never prevents model unload, idle release, or OOM recovery from returning
+/// unused memory back to Windows WDDM / OS.
+#[inline]
+fn trim_cuda_default_mempool_on_clear() {
+    if crate::accelerator::host_has_cuda() {
+        unsafe {
+            let _ = sys::mlx_cuda_trim_default_mempool(0);
+        }
+    }
 }
 
 /// Clear the MLX memory cache to prevent memory pressure buildup
@@ -52,6 +65,7 @@ pub fn clear_cache() {
     unsafe {
         sys::mlx_clear_cache();
     }
+    trim_cuda_default_mempool_on_clear();
 }
 
 /// Trim MLX's caching allocator down to at most `target_bytes` by evicting
@@ -84,7 +98,7 @@ pub fn trim_cache_if_above(high_water_bytes: u64, target_bytes: u64) -> u64 {
     trim_cache(target_bytes.min(high_water_bytes))
 }
 
-/// Workload phase for [`metal_soft_trim_bounds`] and [`soft_trim_metal_cache`].
+/// Workload phase for [`soft_trim_bounds`] and [`soft_trim_cache`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SoftTrimPhase {
     /// Active token decode loop (smaller warm working-set ceiling).
@@ -93,7 +107,7 @@ pub enum SoftTrimPhase {
     Prefill,
 }
 
-/// Pure hysteresis-bound computation for [`metal_soft_trim_bounds`]: derives
+/// Pure hysteresis-bound computation for Metal: derives
 /// `(high_water_bytes, target_bytes)` with 2× hysteresis from an effective
 /// cache ceiling `cap_bytes`.
 ///
@@ -101,7 +115,7 @@ pub enum SoftTrimPhase {
 /// - `Decode` → `high_water = min(cap / 2, 1 GiB)`, `target = min(cap / 4, 512 MiB)`.
 /// - `Prefill` → `max_hi = if cap >= 8 GiB { 4 GiB } else { 2 GiB }`;
 ///   `high_water = min(cap / 2, max_hi)`, `target = high_water / 2`.
-pub fn metal_soft_trim_bounds_for_cap(phase: SoftTrimPhase, cap_bytes: u64) -> (u64, u64) {
+pub fn soft_trim_bounds_for_metal_cap(phase: SoftTrimPhase, cap_bytes: u64) -> (u64, u64) {
     const MIB_512: u64 = 512 << 20;
     const GIB_1: u64 = 1u64 << 30;
     const GIB_2: u64 = 2u64 << 30;
@@ -126,28 +140,281 @@ pub fn metal_soft_trim_bounds_for_cap(phase: SoftTrimPhase, cap_bytes: u64) -> (
     }
 }
 
-/// Derive `(high_water_bytes, target_bytes)` for Metal soft-trimming from
-/// [`crate::cache_limit::CacheLimitCoordinator::active_cap_bytes`], falling
-/// back to [`crate::accelerator::caps`] `total_device_bytes` when no
-/// coordinator cap is active.
-pub fn metal_soft_trim_bounds(phase: SoftTrimPhase) -> (u64, u64) {
-    let cap = crate::cache_limit::coordinator()
-        .active_cap_bytes()
-        .map(|c| c as u64)
-        .unwrap_or_else(|| crate::accelerator::caps().total_device_bytes);
-    metal_soft_trim_bounds_for_cap(phase, cap)
+/// Pure 2× hysteresis-bound computation for CUDA: derives
+/// `(high_water_bytes, target_bytes)` from `phase`, device-derived
+/// `threshold_bytes`, and the effective allocator ceiling `effective_cap_bytes`
+/// (`None` when uncapped).
+///
+/// Keeping `high_water <= effective_cap / 2` ensures routine soft-trimming is
+/// always reachable strictly below positive allocator ceilings (including the
+/// default 8 GiB Windows WDDM CUDA pool ceiling and any tighter
+/// [`crate::cache_limit::CacheLimitCoordinator`] cap), while `Some(0)` drains
+/// immediately.
+#[inline]
+pub fn soft_trim_bounds_for_cuda(
+    phase: SoftTrimPhase,
+    threshold_bytes: u64,
+    effective_cap_bytes: Option<u64>,
+) -> (u64, u64) {
+    const GIB_2: u64 = 2u64 << 30;
+    let phase_threshold = match phase {
+        SoftTrimPhase::Prefill => threshold_bytes,
+        SoftTrimPhase::Decode => threshold_bytes.min(GIB_2),
+    };
+    let high_water = match effective_cap_bytes {
+        Some(0) => 0,
+        Some(cap) => phase_threshold.min(cap / 2),
+        None => phase_threshold,
+    };
+    (high_water, high_water / 2)
 }
 
-/// Soft-trim the Metal allocator cache using 2× hysteresis bounds for `phase`.
+/// Resolve the effective CUDA cache ceiling used by [`soft_trim_bounds_for_cuda`].
 ///
-/// Only trims when current cache memory exceeds `high_water`, evicting only
-/// LRU buffers down to `target` without synchronizing GPU streams or clearing
-/// external scratch arenas.
+/// On Windows WDDM, the default allocator pool ceiling is 8 GiB; even when
+/// [`crate::cache_limit::CacheLimitCoordinator`] advertises a larger unified-RAM
+/// cap (e.g. 100 GiB on Spark N1X), clamping to 8 GiB keeps `Prefill` soft-trim
+/// hysteresis (`4 GiB -> 2 GiB`) strictly below the 8 GiB WDDM threshold so
+/// prefill never stalls on WDDM pool thrash.
+pub fn cuda_soft_trim_effective_cap(
+    active_cap_bytes: Option<u64>,
+    total_device_bytes: u64,
+    is_windows: bool,
+) -> Option<u64> {
+    const WIN_WDDM_DEFAULT_POOL_CAP: u64 = 8u64 << 30;
+    let raw_cap =
+        active_cap_bytes.or_else(|| (total_device_bytes > 0).then_some(total_device_bytes));
+    raw_cap.map(|cap| {
+        if is_windows {
+            cap.min(WIN_WDDM_DEFAULT_POOL_CAP)
+        } else {
+            cap
+        }
+    })
+}
+
+/// Derive `(high_water_bytes, target_bytes)` with 2× hysteresis for the active
+/// backend and workload `phase`.
+///
+/// - On CUDA: derived from [`crate::accelerator::cuda_cache_clear_threshold_bytes`]
+///   and the active allocator ceiling (`CacheLimitCoordinator::active_cap_bytes`,
+///   falling back to `total_device_bytes`, clamped to the 8 GiB Windows WDDM
+///   default pool ceiling on Windows) via [`soft_trim_bounds_for_cuda`].
+/// - On Metal: for [`SoftTrimPhase::Prefill`], derived from
+///   [`crate::accelerator::metal_cache_clear_threshold_bytes`] (which matches
+///   [`soft_trim_bounds_for_metal_cap`] whenever `CacheLimitCoordinator` has an
+///   active cap, and applies conservative host-RAM defaults when no cap is set);
+///   for [`SoftTrimPhase::Decode`], derived from
+///   [`crate::cache_limit::CacheLimitCoordinator::active_cap_bytes`] (falling
+///   back to [`crate::accelerator::caps`] `total_device_bytes`) via
+///   [`soft_trim_bounds_for_metal_cap`].
+/// - On CPU-only hosts: falls back to `active_cap_bytes` / `total_device_bytes`
+///   via [`soft_trim_bounds_for_metal_cap`] (`(0, 0)` when uncapped).
+pub fn soft_trim_bounds(phase: SoftTrimPhase) -> (u64, u64) {
+    if crate::accelerator::cuda_ops_available() {
+        let threshold = crate::accelerator::cuda_cache_clear_threshold_bytes().max(0.0) as u64;
+        let active_cap = crate::cache_limit::coordinator()
+            .active_cap_bytes()
+            .map(|c| c as u64);
+        let total = crate::accelerator::caps().total_device_bytes;
+        let effective_cap =
+            cuda_soft_trim_effective_cap(active_cap, total, cfg!(target_os = "windows"));
+        soft_trim_bounds_for_cuda(phase, threshold, effective_cap)
+    } else if crate::accelerator::metal_ops_available() && phase == SoftTrimPhase::Prefill {
+        let high_water = crate::accelerator::metal_cache_clear_threshold_bytes().max(0.0) as u64;
+        (high_water, high_water / 2)
+    } else {
+        let cap = crate::cache_limit::coordinator()
+            .active_cap_bytes()
+            .map(|c| c as u64)
+            .unwrap_or_else(|| crate::accelerator::caps().total_device_bytes);
+        soft_trim_bounds_for_metal_cap(phase, cap)
+    }
+}
+
+/// Env var overriding the steady-state CUDA default mempool
+/// `cudaMemPoolAttrReleaseThreshold` on Windows WDDM (in MiB).
+///
+/// `0` explicitly disables mempool retention (restores CUDA's default `0`).
+/// Positive integers pin the exact threshold in MiB. Unset / invalid values
+/// use the automatic budget computed by
+/// [`compute_win_wddm_mempool_release_threshold`].
+pub const CUDA_MEMPOOL_RELEASE_THRESHOLD_MB_ENV: &str = "MLX_CUDA_MEMPOOL_RELEASE_THRESHOLD_MB";
+
+/// Default steady-state working-set cap for MLX's `BufferCache` on Windows
+/// WDDM CUDA (4 GiB).
+///
+/// Shared between [`crate::cache_limit::CacheLimitCoordinator`]'s WDDM cap,
+/// [`win_wddm_prefill_soft_trim_target`]'s high-water mark, and the steady
+/// CUDA default mempool `ReleaseThreshold` headroom so `CudaAllocator::free()`
+/// evicts stale prefill buckets incrementally around 4 GiB into the warm CUDA
+/// mempool with zero WDDM kernel unmap stalls.
+pub const WIN_WDDM_CUDA_WORKING_CAP_BYTES: u64 = 4u64 << 30;
+
+/// Maximum bytes evicted in a single Windows WDDM `SoftTrimPhase::Prefill`
+/// trim when cache memory exceeds the steady working cap.
+const WIN_WDDM_PREFILL_MAX_TRIM_STEP: u64 = 512 << 20;
+
+/// Pure parser for [`CUDA_MEMPOOL_RELEASE_THRESHOLD_MB_ENV`].
+/// Accepts non-negative integers in MiB (`Some(0)` explicitly disables
+/// retention); negative, empty, or non-integer values return `None`.
+pub fn parse_cuda_mempool_release_threshold_mb(env_value: Option<&str>) -> Option<u64> {
+    env_value?.trim().parse::<u64>().ok()
+}
+
+/// Pure computation of the steady-state `cudaMemPoolAttrReleaseThreshold` (in
+/// bytes) for Windows WDDM CUDA.
+///
+/// `cudaMemPoolAttrReleaseThreshold` is compared by CUDA against the default
+/// mempool's **total reserved memory** (active model weights + KV pools +
+/// in-flight activations + MLX `BufferCache` + free warm segments in the pool).
+/// Setting a flat 4 GiB threshold on a 36 GiB model would keep
+/// `ReservedMemCurrent > ReleaseThreshold` permanently true and still trigger
+/// WDDM `D3DKMTDestroyAllocation` unmaps on every sync.
+///
+/// Instead, when models/pools are resident (`summed_weights + summed_pools > 0`),
+/// we set the threshold to `resident + 2 × working_cap` (clamped to 85% of
+/// `total_device_bytes`), giving 4 GiB for MLX's `BufferCache` plus 4 GiB for
+/// active prefill scratch and warm evicted segments while capping total pool
+/// retention. When no models or pools remain (`resident == 0`), the threshold
+/// returns to `0` so unloaded memory returns to Windows OS cleanly.
+pub fn compute_win_wddm_mempool_release_threshold(
+    summed_weights: u64,
+    summed_pools: u64,
+    policy_cap_bytes: Option<u64>,
+    total_device_bytes: u64,
+    env_override_mb: Option<u64>,
+) -> u64 {
+    if let Some(mb) = env_override_mb {
+        return mb.saturating_mul(1u64 << 20);
+    }
+    let resident = summed_weights.saturating_add(summed_pools);
+    if resident == 0 {
+        return 0;
+    }
+    let working_cap = policy_cap_bytes
+        .unwrap_or(WIN_WDDM_CUDA_WORKING_CAP_BYTES)
+        .min(WIN_WDDM_CUDA_WORKING_CAP_BYTES);
+    let desired = resident.saturating_add(working_cap.saturating_mul(2));
+    if total_device_bytes > 0 {
+        let max_safe = (total_device_bytes / 20).saturating_mul(17);
+        desired.min(max_safe)
+    } else {
+        desired
+    }
+}
+
+/// Apply the steady-state Windows WDDM CUDA default mempool
+/// `cudaMemPoolAttrReleaseThreshold`, memoized so repeated recomputes with the
+/// same threshold (e.g. per-turn decode limits) issue zero FFI calls.
+pub(crate) fn configure_win_wddm_cuda_mempool_release_threshold(
+    summed_weights: u64,
+    summed_pools: u64,
+    policy_cap_bytes: Option<u64>,
+) {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    if !(cfg!(target_os = "windows") && crate::accelerator::host_has_cuda()) {
+        return;
+    }
+    static LAST_APPLIED: AtomicU64 = AtomicU64::new(u64::MAX);
+    let env_raw = std::env::var(CUDA_MEMPOOL_RELEASE_THRESHOLD_MB_ENV).ok();
+    let env_override_mb = parse_cuda_mempool_release_threshold_mb(env_raw.as_deref());
+    let total_device_bytes = crate::accelerator::caps().total_device_bytes;
+    let threshold = compute_win_wddm_mempool_release_threshold(
+        summed_weights,
+        summed_pools,
+        policy_cap_bytes,
+        total_device_bytes,
+        env_override_mb,
+    );
+    if threshold != u64::MAX && LAST_APPLIED.load(Ordering::Acquire) == threshold {
+        return;
+    }
+    let applied = unsafe { sys::mlx_cuda_set_default_mempool_release_threshold(threshold) };
+    if applied {
+        if threshold != u64::MAX {
+            LAST_APPLIED.store(threshold, Ordering::Release);
+        }
+        tracing::info!(
+            "[cache_limit] Windows CUDA default mempool release threshold set to {:.2} GB \
+             (weights={:.1}GB, pools={:.1}GB, working_cap={:.1}GB)",
+            threshold as f64 / (1u64 << 30) as f64,
+            summed_weights as f64 / (1u64 << 30) as f64,
+            summed_pools as f64 / (1u64 << 30) as f64,
+            policy_cap_bytes.unwrap_or(WIN_WDDM_CUDA_WORKING_CAP_BYTES) as f64
+                / (1u64 << 30) as f64,
+        );
+    }
+}
+
+/// Compute the target cache size for a Windows WDDM CUDA `Prefill`
+/// [`soft_trim_cache`] call, or `None` when no trim is needed.
+///
+/// On Windows WDDM, [`crate::cache_limit::CacheLimitCoordinator`] caps
+/// `mlx_set_cache_limit` at [`WIN_WDDM_CUDA_WORKING_CAP_BYTES`] (4 GiB), so
+/// MLX's `BufferCache` evicts stale entries incrementally on `free()` right at
+/// the cap into the warm CUDA mempool. `soft_trim_cache(Prefill)` therefore
+/// leaves cache untouched while `cache_bytes <= ceiling` (`min(active_cap, 4 GiB)`),
+/// and if cache somehow exceeds `ceiling` (deferred frees or an explicit larger
+/// `MLX_CACHE_LIMIT_GB`), trims incrementally by at most 512 MiB instead of
+/// cliff-dumping half the prefill working set.
+///
+/// An explicit `Some(0)` cache cap still drains immediately to `0`.
+pub fn win_wddm_prefill_soft_trim_target(
+    cache_bytes: u64,
+    active_cap_bytes: Option<u64>,
+    high_water_fallback: u64,
+) -> Option<u64> {
+    if active_cap_bytes == Some(0) {
+        return (cache_bytes > 0).then_some(0);
+    }
+    let ceiling = active_cap_bytes
+        .unwrap_or(high_water_fallback)
+        .min(WIN_WDDM_CUDA_WORKING_CAP_BYTES);
+    if cache_bytes <= ceiling {
+        return None;
+    }
+    if ceiling == 0 {
+        return Some(0);
+    }
+    let step = (ceiling / 2).clamp(1, WIN_WDDM_PREFILL_MAX_TRIM_STEP);
+    let floor_target = ceiling.saturating_sub(step);
+    let target = cache_bytes
+        .saturating_sub(WIN_WDDM_PREFILL_MAX_TRIM_STEP)
+        .max(floor_target);
+    Some(target)
+}
+
+/// Soft-trim MLX's caching allocator using backend-aware 2× hysteresis bounds
+/// for `phase`.
+///
+/// Only trims when current cache memory exceeds `high_water`, evicting oldest
+/// LRU buffers down to `target` without synchronizing GPU streams, clearing
+/// external scratch arenas, or triggering WDDM `cudaMemPoolTrimTo(0)` stalls.
+///
+/// On Windows WDDM CUDA during [`SoftTrimPhase::Prefill`], cache within the
+/// `<= 4 GiB` steady working band is left warm for `CudaAllocator::free()`'s
+/// incremental LRU eviction; only excursions above the ceiling are trimmed
+/// incrementally (at most 512 MiB per call).
 #[inline]
-pub fn soft_trim_metal_cache(phase: SoftTrimPhase) -> u64 {
+pub fn soft_trim_cache(phase: SoftTrimPhase) -> u64 {
     #[cfg(any(test, feature = "test-hooks"))]
     TEST_SOFT_TRIM_CALLS.with(|c| c.set(c.get() + 1));
-    let (high_water, target) = metal_soft_trim_bounds(phase);
+    if cfg!(target_os = "windows")
+        && phase == SoftTrimPhase::Prefill
+        && crate::accelerator::cuda_ops_available()
+    {
+        let active_cap = crate::cache_limit::coordinator()
+            .active_cap_bytes()
+            .map(|c| c as u64);
+        let (high_water_fallback, _) = soft_trim_bounds(phase);
+        let cache = cache_memory_bytes();
+        return match win_wddm_prefill_soft_trim_target(cache, active_cap, high_water_fallback) {
+            Some(target) => trim_cache(target),
+            None => 0,
+        };
+    }
+    let (high_water, target) = soft_trim_bounds(phase);
     trim_cache_if_above(high_water, target)
 }
 
@@ -237,6 +504,7 @@ pub fn synchronize_and_clear_cache() {
         sys::mlx_cuda_release_static_workspaces();
         sys::mlx_clear_cache();
     }
+    trim_cuda_default_mempool_on_clear();
     #[cfg(any(test, feature = "test-hooks"))]
     super::data::host_waits::end(watch);
 }
@@ -305,6 +573,7 @@ fn synchronize_and_clear_cache_checked_inner(context: &str) -> napi::Result<()> 
         sys::mlx_cuda_release_static_workspaces();
         sys::mlx_clear_cache();
     }
+    trim_cuda_default_mempool_on_clear();
     match detail {
         None => Ok(()),
         Some(detail) => Err(Error::from_reason(format!(
@@ -367,16 +636,7 @@ pub fn paged_decode_cache_clear_interval() -> i32 {
 #[inline]
 pub fn maybe_clear_cache_for_paged_step(step: i32) {
     if (step + 1) % paged_decode_cache_clear_interval() == 0 {
-        if crate::accelerator::cuda_ops_available() {
-            if get_cache_memory() <= crate::accelerator::cuda_cache_clear_threshold_bytes() {
-                return;
-            }
-            clear_cache();
-        } else if crate::accelerator::metal_ops_available() {
-            soft_trim_metal_cache(SoftTrimPhase::Decode);
-        } else {
-            clear_cache();
-        }
+        soft_trim_cache(SoftTrimPhase::Decode);
     }
 }
 
@@ -498,11 +758,7 @@ pub fn maybe_eval_clear_for_paged_prefill_layer(
     }
     if (layer_idx + 1).is_multiple_of(interval as usize) {
         super::MxArray::eval_arrays_with_context(&[hidden_states], "paged_prefill_layer_barrier")?;
-        if crate::accelerator::metal_ops_available() {
-            soft_trim_metal_cache(SoftTrimPhase::Prefill);
-        } else {
-            clear_cache();
-        }
+        soft_trim_cache(SoftTrimPhase::Prefill);
     }
     Ok(())
 }
@@ -614,7 +870,7 @@ pub fn maybe_clear_cache_for_privacy_filter_call() {
     static CALLS: AtomicI64 = AtomicI64::new(0);
     let n = CALLS.fetch_add(1, Ordering::Relaxed) + 1;
     if should_clear_for_privacy_filter_call(n, privacy_filter_cache_clear_interval()) {
-        if crate::accelerator::metal_ops_available() {
+        if crate::accelerator::metal_ops_available() || crate::accelerator::cuda_ops_available() {
             trim_cache_if_above(256 << 20, 64 << 20);
         } else {
             clear_cache();
@@ -805,6 +1061,7 @@ pub fn heavy_cleanup() {
         let _ = sys::mlx_compile_clear_cache(); // ignore result, errors logged to stderr
         let _ = sys::mlx_reset_peak_memory(); // best-effort; -1 on degraded-Metal
     }
+    trim_cuda_default_mempool_on_clear();
 }
 
 const WEIGHT_MATERIALIZE_DEFAULT_CHUNK_MB: usize = 512;

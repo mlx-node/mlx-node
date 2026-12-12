@@ -4114,7 +4114,18 @@ fn state_room_tight_live_headroom_falls_back_to_ram_plan_without_idle_credit() {
         memory::system_reserve(base_host.physical)
     };
     let tight_host = memory::HostMemory {
-        free: floor + need - 1,
+        // On CUDA (`!host_has_metal()`), `state_fits_live_for_store` credits
+        // MLX's warm `BufferCache` against `floor + host_net` while still
+        // permitting zero-net (`cell_net == 0`) RAM replacements down to
+        // `CUDA_LIVE_MIN_FREE` (1 GiB). Because hysteresis `trim_cache` keeps
+        // prefill buffers warm instead of wiping the cache to 0, setting
+        // `free = 1 GiB` keeps `free + cache_bytes << floor + need` across the
+        // prefill while keeping zero-net RAM replacement allowed.
+        free: if mlx_core::accelerator::host_has_metal() {
+            floor + need - 1
+        } else {
+            1 << 30
+        },
         file: 0,
         ..base_host
     };
@@ -4565,4 +4576,667 @@ fn ssd_restore_preflight_charges_full_staged_cell_without_ram_credit_and_preserv
     assert!(p1_restored.disk().is_some());
     assert_eq!(logits, cold_logits_on(reuse_inner(), &followup));
     finish(&mut inner);
+}
+
+/// Negative witness cache (`negative_intact_cache`): once a degraded SSD chain
+/// misses and records its missing witness, subsequent `entry_ssd_intact` calls
+/// hit in O(1) across both unrelated removals (epoch bumps) and inserts with
+/// zero re-hashing, advance to a new witness if the first missing block is
+/// re-persisted while another is still missing, and return `true` again once
+/// every missing block is restored.
+#[test]
+fn entry_ssd_intact_negative_witness_hits_across_epochs_and_recovers_on_reinsert() {
+    let _host = memory::scoped_fixture_host();
+    let a = prompt(100, 1);
+    let root = Root::new();
+    let mut inner = on_disk(reuse_inner(), &root);
+    let (_, begun, _) = speculative_turn(&mut inner, &a);
+    assert!(begun);
+    finish(&mut inner);
+    inner.release_scheduled_speculation(1);
+    settle(&mut inner);
+
+    let entry = entry_at(&inner, 96);
+    let fp = disk(&inner).fingerprint();
+    let blocks = entry.depth() / prefix_state::BLOCK_ROWS;
+    let keys: Vec<Vec<u64>> = (0..blocks)
+        .map(|i| entry.extra_keys().get(i).cloned().unwrap_or_default())
+        .collect();
+    let kv_keys = prefix_disk::chain(
+        ColdGroup::Kv,
+        fp,
+        entry.tokens(),
+        &keys,
+        entry.salt(),
+        blocks,
+    );
+    assert_eq!(kv_keys.len(), 3);
+
+    let mgr = store(&inner);
+    let saved_kv1 = mgr
+        .load(kv_keys[1], fp)
+        .expect("settled KV block 1 must load from cold cache");
+    let saved_kv2 = mgr
+        .load(kv_keys[2], fp)
+        .expect("settled KV block 2 must load from cold cache");
+
+    // 1. Warm positive intact cache.
+    assert!(disk(&inner).entry_ssd_intact(entry));
+    assert_eq!(disk(&inner).intact_cache_misses(), 1);
+    assert_eq!(disk(&inner).intact_cache_hits(), 0);
+
+    // 2. Evict KV block 1: first probe misses and caches witness (Kv, kv_keys[1]).
+    assert!(mgr.remove(&kv_keys[1]));
+    assert!(!disk(&inner).entry_ssd_intact(entry));
+    assert_eq!(disk(&inner).intact_cache_misses(), 2);
+    assert_eq!(disk(&inner).intact_cache_hits(), 0);
+
+    // 3. Repeated probe hits the negative witness cache (zero SHA-256 re-hash).
+    assert!(!disk(&inner).entry_ssd_intact(entry));
+    assert_eq!(disk(&inner).intact_cache_misses(), 2);
+    assert_eq!(disk(&inner).intact_cache_hits(), 1);
+
+    // 4. Removing another block (advances removal_epoch) AND inserting an unrelated
+    //    block must NOT invalidate the negative witness hit while kv_keys[1] is absent.
+    let epoch_before = mgr.removal_epoch().unwrap();
+    assert!(mgr.remove(&kv_keys[2]));
+    assert!(mgr.removal_epoch().is_some_and(|e| e > epoch_before));
+    let mut unrelated = saved_kv1.clone();
+    unrelated.key =
+        mlx_paged_attn::ColdCacheKey::chain(ColdGroup::Kv, fp, None, &[99; 16], &[], 7, 0);
+    assert!(mgr.enqueue(unrelated).unwrap());
+    assert!(mgr.drain(Duration::from_secs(5)));
+
+    assert!(!disk(&inner).entry_ssd_intact(entry));
+    assert_eq!(disk(&inner).intact_cache_misses(), 2);
+    assert_eq!(disk(&inner).intact_cache_hits(), 2);
+
+    // 5. Re-inserting kv_keys[1] evicts the old witness and re-verifies:
+    //    kv_keys[2] is still absent, so misses increments and kv_keys[2] becomes the new witness.
+    assert!(mgr.enqueue(saved_kv1).unwrap());
+    assert!(mgr.drain(Duration::from_secs(5)));
+    assert!(!disk(&inner).entry_ssd_intact(entry));
+    assert_eq!(disk(&inner).intact_cache_misses(), 3);
+    assert_eq!(disk(&inner).intact_cache_hits(), 2);
+
+    // Subsequent probe hits on the new witness (Kv, kv_keys[2]).
+    assert!(!disk(&inner).entry_ssd_intact(entry));
+    assert_eq!(disk(&inner).intact_cache_misses(), 3);
+    assert_eq!(disk(&inner).intact_cache_hits(), 3);
+
+    // 6. Re-inserting kv_keys[2] restores the full chain: next probe re-verifies
+    //    and returns true, repopulating the positive intact cache.
+    assert!(mgr.enqueue(saved_kv2).unwrap());
+    assert!(mgr.drain(Duration::from_secs(5)));
+    assert!(disk(&inner).entry_ssd_intact(entry));
+    assert_eq!(disk(&inner).intact_cache_misses(), 4);
+    assert_eq!(disk(&inner).intact_cache_hits(), 3);
+
+    assert!(disk(&inner).entry_ssd_intact(entry));
+    assert_eq!(disk(&inner).intact_cache_misses(), 4);
+    assert_eq!(disk(&inner).intact_cache_hits(), 4);
+}
+
+/// Dedicated read staging buffer: an SSD state restore (`read_state`) must NOT
+/// stall up to `SLOT_WAIT` (2 s) or fail with `Busy` while the background state
+/// writer is holding the write lane's single `staging` buffer in flight.
+#[test]
+fn read_state_does_not_stall_behind_inflight_state_write() {
+    let _host = memory::scoped_fixture_host();
+    let root = Root::new();
+    let mut inner = on_disk_with(reuse_inner(), &root, "fixture", (64, 0));
+    disk_mut(&mut inner).delay = Duration::ZERO;
+
+    // 1. Persist Turn 1's state at row 96 to SSD and demote it to disk-only.
+    let a = prompt(100, 1);
+    turn(&mut inner, 1, &a);
+    finish(&mut inner);
+    settle(&mut inner);
+    let first_id = entry_at(&inner, 96).id();
+    assert!(prefix_state::durable(entry_at(&inner, 96)));
+    assert_eq!(disk(&inner).encoded, 1);
+    inner.prefix_states.release(first_id);
+    let demoted = inner
+        .prefix_states
+        .store
+        .get(first_id)
+        .expect("durable state must remain disk-only after RAM release");
+    assert!(demoted.ram().is_none() && demoted.disk().is_some());
+
+    // 2. Stall the writer and trigger Turn 2's state write so it claims the
+    //    write lane's `self.lane.staging` buffer in flight.
+    let release = stall_writer(&inner);
+    turn(&mut inner, 2, &prompt(100, 2));
+    finish(&mut inner);
+    assert_eq!(
+        disk(&inner).encoded,
+        2,
+        "Turn 2 must claim the write staging buffer while the writer is stalled"
+    );
+
+    // 3. Follow-up on Turn 1's prefix must read from SSD via the dedicated read
+    //    buffer immediately (far below SLOT_WAIT = 2 s) and match cold logits.
+    let b = fork(&a, 98, 110, 3);
+    let started = Instant::now();
+    let (cached, logits) = turn(&mut inner, 3, &b);
+    let elapsed = started.elapsed();
+    assert_eq!(
+        cached, 96,
+        "SSD restore must succeed while a background state write holds staging"
+    );
+    assert_eq!(
+        disk(&inner).overflow_read_allocs(),
+        1,
+        "overflow read staging must be used when need + extra_staging fits"
+    );
+    assert_eq!(count(&inner.telemetry.disk_restored), 1);
+    assert!(
+        elapsed < Duration::from_secs(1),
+        "read_state stalled behind in-flight writer for {elapsed:?} (SLOT_WAIT is 2s)"
+    );
+    assert_eq!(logits, cold_logits_on(reuse_inner(), &b));
+
+    release.send(()).unwrap();
+    finish(&mut inner);
+    settle(&mut inner);
+}
+
+/// While a background state write holds `lane.staging` in flight, `stage_resume_from_disk`
+/// checks `need + extra_staging` against `state_room` and live host headroom without
+/// recording a refusal; when overflow staging does not fit but retained `need` does,
+/// it falls back to `overflow_budget = 0` so `read_state` never allocates an unbudgeted
+/// second buffer and instead waits up to `slot_wait` for `lane.staging`:
+/// - When the writer stays stalled past a short `slot_wait`, both tight `state_room`
+///   and tight live host headroom return `Busy` cleanly with 0 overflow allocations,
+///   preserving P1 intact on SSD and leaving P2 un-evicted.
+/// - When the writer finishes within normal `slot_wait`, the exact same tight limits
+///   reclaim `lane.staging` with 0 overflow allocations, restore P1 cleanly, and match
+///   cold logits.
+#[test]
+fn ssd_restore_charges_overflow_read_staging_against_live_headroom_and_state_room() {
+    use mlx_core::models::qwen3_5::dflash2_state::store::lineage_bytes;
+    let _host = memory::scoped_fixture_host();
+    let root = Root::new();
+    let mut inner = on_disk_with(reuse_inner(), &root, "fixture", (64, 0));
+    disk_mut(&mut inner).delay = Duration::ZERO;
+
+    // 1. Persist Turn 1's state (depth 96) to SSD and demote it to disk-only.
+    let a = prompt(100, 1);
+    turn(&mut inner, 1, &a);
+    finish(&mut inner);
+    inner.release_scheduled_cache(1).unwrap();
+    inner.release_scheduled_recurrent_for(1);
+    settle(&mut inner);
+    let p1_id = entry_at(&inner, 96).id();
+    assert!(prefix_state::durable(entry_at(&inner, 96)));
+    assert_eq!(disk(&inner).encoded, 1);
+    let turn1_ids: Vec<_> = inner
+        .prefix_states
+        .store
+        .entries()
+        .map(|e| e.id())
+        .collect();
+    for id in turn1_ids {
+        inner.prefix_states.release(id);
+    }
+    assert_eq!(
+        inner.prefix_states.store.entries().count(),
+        1,
+        "only durable P1 should remain after releasing Turn 1 RAM entries"
+    );
+    let demoted = inner
+        .prefix_states
+        .store
+        .get(p1_id)
+        .expect("durable state must remain disk-only after RAM release");
+    assert!(demoted.ram().is_none() && demoted.disk().is_some());
+
+    // 2. Stall the writer and trigger Turn 2's state write so it claims
+    //    `lane.staging` in flight. Release Turn 2's row so no parked idle row
+    //    can inflate `projected_state_room_excluding`, and release any extra
+    //    interior checkpoints from Turn 2 so only P1 (disk-only) and P2 (RAM,
+    //    write in-flight) occupy the store.
+    let release = stall_writer(&inner);
+    turn(&mut inner, 2, &prompt(100, 2));
+    finish(&mut inner);
+    inner.release_scheduled_cache(2).unwrap();
+    inner.release_scheduled_recurrent_for(2);
+    assert!(inner.rows.is_empty());
+    assert_eq!(
+        disk(&inner).encoded,
+        2,
+        "Turn 2 must claim the write staging buffer while the writer is stalled"
+    );
+    let p2_id = inner
+        .prefix_states
+        .store
+        .entries()
+        .find(|e| e.id() != p1_id && e.depth() == 96)
+        .expect("Turn 2 must publish a RAM prefix state at row 96")
+        .id();
+    let extra_turn2_ids: Vec<_> = inner
+        .prefix_states
+        .store
+        .entries()
+        .map(|e| e.id())
+        .filter(|&id| id != p1_id && id != p2_id)
+        .collect();
+    for id in extra_turn2_ids {
+        inner.prefix_states.release(id);
+    }
+    assert_eq!(inner.prefix_states.store.entries().count(), 2);
+
+    let row = 96usize;
+    let cell_bytes = memory::state_bytes(
+        &inner.decoder.config,
+        row as u64,
+        GRID as u64,
+        inner.has_mtp,
+    );
+    let need = cell_bytes + lineage_bytes(row, row / prefix_state::BLOCK_ROWS);
+    let extra_staging: u64 = disk(&inner).spans().iter().sum();
+    assert!(extra_staging > 0, "lane staging span must be non-zero");
+    let live_need = need + extra_staging;
+    let b = fork(&a, 98, 110, 3);
+
+    // Shorten `slot_wait` so the stalled-writer `Busy` path stays fast.
+    disk(&inner).set_slot_wait(Duration::from_millis(25));
+
+    // 3a. Tighten `state_room` so retained `need` fits alongside pinned in-flight
+    //     P2 (`!copy.landed` is non-evictable), but `need + extra_staging` does NOT.
+    //     Preflight falls back to `overflow_budget = 0`: 0 overflow allocations,
+    //     `Busy` after `slot_wait`, P1 SSD intact, P2 NOT evicted.
+    let saved_budget = inner.memory_plan.dynamic_budget_bytes;
+    let room_for_need = inner.prefix_states.bytes() + need;
+    assert!(
+        inner.prefix_states.room_for(room_for_need, need).is_some(),
+        "room_for_need must fit retained `need`"
+    );
+    assert!(
+        inner
+            .prefix_states
+            .room_for(room_for_need, live_need)
+            .is_none(),
+        "room_for_need must reject `need + extra_staging`"
+    );
+    inner.activate_paged_seq(3).unwrap();
+    let cur_room = inner.state_room();
+    assert!(cur_room >= room_for_need);
+    inner.memory_plan.dynamic_budget_bytes -= cur_room - room_for_need;
+    assert_eq!(inner.state_room(), room_for_need);
+
+    let refused_room_before = inner.prefix_states.counters.refused_room;
+    let refused_live_before = inner.prefix_states.counters.refused_live;
+    let prefix_room_busy = inner.prime_prefix_state(&b, true, 32, &[], 0).unwrap();
+    assert_eq!(
+        prefix_room_busy.cached, 0,
+        "tight state_room with stalled writer must return Busy after slot_wait"
+    );
+    assert_eq!(
+        disk(&inner).overflow_read_allocs(),
+        0,
+        "tight state_room fallback must pass overflow_budget = 0 (0 overflow allocations)"
+    );
+    assert_eq!(
+        inner.prefix_states.counters.refused_room, refused_room_before,
+        "zero-budget fallback must not record refused_room when retained `need` fits"
+    );
+    assert_eq!(
+        inner.prefix_states.counters.refused_live, refused_live_before,
+        "zero-budget fallback must not record refused_live"
+    );
+    assert_eq!(count(&inner.telemetry.disk_restored), 0);
+    let p1_after_room = inner
+        .prefix_states
+        .store
+        .get(p1_id)
+        .expect("P1 must stay in store after Busy");
+    assert!(p1_after_room.ram().is_none() && p1_after_room.disk().is_some());
+    assert!(disk(&inner).entry_ssd_intact(p1_after_room));
+    assert!(
+        inner
+            .prefix_states
+            .store
+            .get(p2_id)
+            .is_some_and(|e| e.ram().is_some()),
+        "Busy must not evict P2"
+    );
+
+    inner.memory_plan.dynamic_budget_bytes = saved_budget;
+    inner.release_scheduled_cache(3).unwrap();
+    inner.release_scheduled_recurrent_for(3);
+
+    // 3b. Restore full `state_room`, then tighten live host headroom to
+    //     `floor + need` so `need` fits, but `need + extra_staging` does NOT.
+    //     Preflight again falls back to `overflow_budget = 0`: 0 overflow
+    //     allocations, `Busy` after `slot_wait`, P1 SSD intact, P2 NOT evicted.
+    let base_host = memory::fixture_host();
+    let floor = if inner.decoder.weights.plan.use_direct_turn_floor() {
+        memory::DIRECT_TURN_FLOOR
+    } else {
+        memory::system_reserve(base_host.physical)
+    };
+    let tight_host = memory::HostMemory {
+        free: floor + need,
+        file: 0,
+        ..base_host
+    };
+    inner.activate_paged_seq(4).unwrap();
+    let refused_room_after_3a = inner.prefix_states.counters.refused_room;
+    let refused_live_after_3a = inner.prefix_states.counters.refused_live;
+    {
+        let _ignore = memory::scoped_ignore_other_apps_host_memory(false);
+        let _tight = memory::scoped_test_host(tight_host);
+        mlx_core::array::clear_cache();
+        assert!(
+            inner.state_fits_live_for_store(need, need, cell_bytes),
+            "tight_host must accept retained `need` alone"
+        );
+        assert!(
+            !inner.state_fits_live_for_store(live_need, live_need, cell_bytes),
+            "tight_host must reject `need + extra_staging`"
+        );
+        let prefix_live_busy = inner.prime_prefix_state(&b, true, 32, &[], 0).unwrap();
+        assert_eq!(
+            prefix_live_busy.cached, 0,
+            "tight_host with stalled writer must return Busy after slot_wait"
+        );
+    }
+    assert_eq!(
+        disk(&inner).overflow_read_allocs(),
+        0,
+        "tight_host fallback must pass overflow_budget = 0 (0 overflow allocations)"
+    );
+    assert_eq!(
+        inner.prefix_states.counters.refused_live, refused_live_after_3a,
+        "zero-budget fallback must not record refused_live when retained `need` fits"
+    );
+    assert_eq!(
+        inner.prefix_states.counters.refused_room, refused_room_after_3a,
+        "zero-budget fallback must not record refused_room"
+    );
+    assert_eq!(count(&inner.telemetry.disk_restored), 0);
+    let p1_after_live = inner
+        .prefix_states
+        .store
+        .get(p1_id)
+        .expect("P1 must stay in store after Busy");
+    assert!(p1_after_live.ram().is_none() && p1_after_live.disk().is_some());
+    assert!(disk(&inner).entry_ssd_intact(p1_after_live));
+    assert!(
+        inner
+            .prefix_states
+            .store
+            .get(p2_id)
+            .is_some_and(|e| e.ram().is_some()),
+        "Busy must not evict P2"
+    );
+    inner.release_scheduled_cache(4).unwrap();
+    inner.release_scheduled_recurrent_for(4);
+
+    // 4. Restore normal `slot_wait` (2 s) and keep BOTH tight `state_room`
+    //    (`room_for_need`) AND tight live host headroom (`tight_host`) while
+    //    the writer is STILL stalled, releasing it from a background thread
+    //    after ~50 ms. `read_state` waits with `overflow_budget = 0`, reclaims
+    //    `lane.staging` with 0 overflow allocations, restores P1, and matches
+    //    cold logits.
+    disk(&inner).set_slot_wait(Duration::from_secs(2));
+    inner.activate_paged_seq(5).unwrap();
+    let cur_room = inner.state_room();
+    assert!(cur_room >= room_for_need);
+    inner.memory_plan.dynamic_budget_bytes -= cur_room - room_for_need;
+    assert_eq!(inner.state_room(), room_for_need);
+
+    let refused_room_before_restore = inner.prefix_states.counters.refused_room;
+    let refused_live_before_restore = inner.prefix_states.counters.refused_live;
+    let releaser = std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_millis(50));
+        let _ = release.send(());
+    });
+    let prefix = {
+        let _ignore = memory::scoped_ignore_other_apps_host_memory(false);
+        let _tight = memory::scoped_test_host(tight_host);
+        mlx_core::array::clear_cache();
+        inner.prime_prefix_state(&b, true, 32, &[], 0).unwrap()
+    };
+    releaser.join().unwrap();
+    inner.memory_plan.dynamic_budget_bytes = saved_budget;
+
+    let cached = mlx_core::engine::backend::PagedPrefix::effective_cached_prefix_len(&prefix);
+    assert_eq!(
+        cached, row,
+        "SSD restore must succeed via lane.staging when writer finishes within slot_wait under tight limits"
+    );
+    assert_eq!(
+        disk(&inner).overflow_read_allocs(),
+        0,
+        "reclaiming lane.staging under zero-budget fallback must perform 0 overflow allocations"
+    );
+    assert_eq!(count(&inner.telemetry.disk_restored), 1);
+    assert_eq!(
+        inner.prefix_states.counters.refused_room,
+        refused_room_before_restore
+    );
+    assert_eq!(
+        inner.prefix_states.counters.refused_live,
+        refused_live_before_restore
+    );
+    let logits = inner
+        .paged_prefill(&b[cached..], &prefix, super::prefix_reuse::gpu())
+        .unwrap();
+    assert_eq!(f32s(&logits), cold_logits_on(reuse_inner(), &b));
+    finish(&mut inner);
+    settle(&mut inner);
+}
+
+/// On CUDA, MLX's reusable allocator cache (`cache_memory_bytes()`) can credit
+/// GPU `Cell` allocations, but must NEVER authorize a host-only overflow
+/// `Vec<u8>` read-staging buffer when raw host availability would cross
+/// `state_live_floor`. When raw host availability cannot cover `extra_staging`
+/// above `floor` even with a populated CUDA allocator cache, `stage_resume_from_disk`
+/// must fall back to `overflow_budget = 0` (0 overflow allocations) and wait on
+/// `lane.staging`.
+#[test]
+fn cuda_cache_credit_does_not_authorize_host_only_overflow_staging() {
+    use mlx_core::array::{DType, MxArray};
+    use mlx_core::models::qwen3_5::dflash2_state::store::lineage_bytes;
+    if !mlx_core::accelerator::cuda_ops_available() || mlx_core::accelerator::host_has_metal() {
+        return;
+    }
+    let _host = memory::scoped_fixture_host();
+    let root = Root::new();
+    let mut inner = on_disk_with(reuse_inner(), &root, "fixture", (64, 0));
+    disk_mut(&mut inner).delay = Duration::ZERO;
+
+    // 1. Persist Turn 1's state (depth 96) to SSD and demote it to disk-only.
+    let a = prompt(100, 1);
+    turn(&mut inner, 1, &a);
+    finish(&mut inner);
+    inner.release_scheduled_cache(1).unwrap();
+    inner.release_scheduled_recurrent_for(1);
+    settle(&mut inner);
+    let p1_id = entry_at(&inner, 96).id();
+    assert!(prefix_state::durable(entry_at(&inner, 96)));
+    let turn1_ids: Vec<_> = inner
+        .prefix_states
+        .store
+        .entries()
+        .map(|e| e.id())
+        .collect();
+    for id in turn1_ids {
+        inner.prefix_states.release(id);
+    }
+    assert!(
+        inner
+            .prefix_states
+            .store
+            .get(p1_id)
+            .is_some_and(|e| e.ram().is_none() && e.disk().is_some())
+    );
+
+    // 2. Stall the writer and trigger Turn 2's state write so `lane.staging` is
+    //    held in flight.
+    let release = stall_writer(&inner);
+    turn(&mut inner, 2, &prompt(100, 2));
+    finish(&mut inner);
+    inner.release_scheduled_cache(2).unwrap();
+    inner.release_scheduled_recurrent_for(2);
+    assert_eq!(disk(&inner).encoded, 2);
+
+    let row = 96usize;
+    let cell_bytes = memory::state_bytes(
+        &inner.decoder.config,
+        row as u64,
+        GRID as u64,
+        inner.has_mtp,
+    );
+    let need = cell_bytes + lineage_bytes(row, row / prefix_state::BLOCK_ROWS);
+    let extra_staging: u64 = disk(&inner).spans().iter().sum();
+    assert!(extra_staging > 0, "lane staging span must be non-zero");
+    let live_need = need + extra_staging;
+    let b = fork(&a, 98, 110, 3);
+
+    // 3. Seed MLX's CUDA allocator cache with a dropped 32 MiB device buffer so
+    //    `cache_memory_bytes()` easily exceeds `extra_staging + need + 1 MiB`.
+    {
+        let scratch = MxArray::zeros(&[8 * 1024 * 1024], Some(DType::Float32)).unwrap();
+        scratch.eval();
+    }
+    let seeded_cache = mlx_core::array::memory::cache_memory_bytes();
+    assert!(
+        seeded_cache > extra_staging + need + (1 << 20),
+        "expected seeded CUDA allocator cache ({seeded_cache}) > extra_staging + need + 1 MiB"
+    );
+
+    let base_host = memory::fixture_host();
+    let floor = if inner.decoder.weights.plan.use_direct_turn_floor() {
+        memory::DIRECT_TURN_FLOOR
+    } else {
+        memory::system_reserve(base_host.physical)
+    };
+    let host_with_free = |free: u64| memory::HostMemory {
+        free,
+        file: 0,
+        ..base_host
+    };
+
+    // 4. Direct gate checks with populated CUDA `cache_bytes`:
+    //    - At CUDA_LIVE_MIN_FREE (1 GiB, below `floor`): host-only extra must fail.
+    //    - At `floor - 1 MiB`: retained `need` alone passes via CUDA cache credit,
+    //      but host-only `extra_staging` must fail.
+    //    - At `floor + extra_staging - 1`: still 1 byte below `floor` after
+    //      deducting `extra_staging`, so must fail.
+    //    - At `floor + extra_staging`: raw host covers `extra_staging` without
+    //      crossing `floor` and CUDA cache covers `need`, so passes.
+    {
+        let _ignore = memory::scoped_ignore_other_apps_host_memory(false);
+        {
+            let _h = memory::scoped_test_host(host_with_free(1 << 30));
+            assert!(
+                !inner.state_fits_live_for_store_with_host_extra(
+                    live_need,
+                    need,
+                    cell_bytes,
+                    extra_staging,
+                ),
+                "host-only extra_staging at 1 GiB must not borrow CUDA cache credit"
+            );
+        }
+        {
+            let _h = memory::scoped_test_host(host_with_free(floor - (1 << 20)));
+            assert!(
+                inner.state_fits_live_for_store_with_host_extra(need, need, cell_bytes, 0),
+                "retained GPU need alone should credit seeded CUDA cache above 1 GiB"
+            );
+            assert!(
+                !inner.state_fits_live_for_store_with_host_extra(
+                    live_need,
+                    need,
+                    cell_bytes,
+                    extra_staging,
+                ),
+                "host-only extra_staging below floor must be rejected even with seeded CUDA cache"
+            );
+        }
+        {
+            let _h = memory::scoped_test_host(host_with_free(floor + extra_staging - 1));
+            assert!(
+                !inner.state_fits_live_for_store_with_host_extra(
+                    live_need,
+                    need,
+                    cell_bytes,
+                    extra_staging,
+                ),
+                "1 byte below floor after deducting extra_staging must be rejected"
+            );
+        }
+        {
+            let _h = memory::scoped_test_host(host_with_free(floor + extra_staging));
+            assert!(
+                inner.state_fits_live_for_store_with_host_extra(
+                    live_need,
+                    need,
+                    cell_bytes,
+                    extra_staging,
+                ),
+                "raw host covering extra_staging above floor + CUDA cache covering need must pass"
+            );
+        }
+    }
+
+    // 5. End-to-end `stage_resume_from_disk` at `floor - 1 MiB` with populated
+    //    CUDA cache and stalled writer: must NOT allocate an overflow `Vec<u8>`,
+    //    falling back to `overflow_budget = 0` and returning `Busy` after `slot_wait`.
+    disk(&inner).set_slot_wait(Duration::from_millis(25));
+    inner.activate_paged_seq(3).unwrap();
+    let refused_live_before = inner.prefix_states.counters.refused_live;
+    {
+        let _ignore = memory::scoped_ignore_other_apps_host_memory(false);
+        let _h = memory::scoped_test_host(host_with_free(floor - (1 << 20)));
+        let prefix = inner.prime_prefix_state(&b, true, 32, &[], 0).unwrap();
+        assert_eq!(
+            prefix.cached, 0,
+            "zero-budget fallback with stalled writer must return Busy after slot_wait"
+        );
+    }
+    assert_eq!(
+        disk(&inner).overflow_read_allocs(),
+        0,
+        "seeded CUDA cache must never authorize an overflow Vec<u8> allocation"
+    );
+    assert_eq!(
+        inner.prefix_states.counters.refused_live, refused_live_before,
+        "zero-budget fallback must not record refused_live when retained need passes"
+    );
+    inner.release_scheduled_cache(3).unwrap();
+    inner.release_scheduled_recurrent_for(3);
+
+    // 6. Release the stalled writer while waiting under the same tight host +
+    //    seeded CUDA cache: restores P1 via `lane.staging` with 0 overflow allocs.
+    disk(&inner).set_slot_wait(Duration::from_secs(2));
+    inner.activate_paged_seq(4).unwrap();
+    let releaser = std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_millis(50));
+        let _ = release.send(());
+    });
+    let prefix = {
+        let _ignore = memory::scoped_ignore_other_apps_host_memory(false);
+        let _h = memory::scoped_test_host(host_with_free(floor - (1 << 20)));
+        inner.prime_prefix_state(&b, true, 32, &[], 0).unwrap()
+    };
+    releaser.join().unwrap();
+    assert_eq!(
+        mlx_core::engine::backend::PagedPrefix::effective_cached_prefix_len(&prefix),
+        row,
+        "zero-budget wait must reclaim lane.staging and restore P1"
+    );
+    assert_eq!(
+        disk(&inner).overflow_read_allocs(),
+        0,
+        "reclaiming lane.staging must perform 0 overflow allocations"
+    );
+    assert_eq!(count(&inner.telemetry.disk_restored), 1);
+
+    finish(&mut inner);
+    settle(&mut inner);
 }

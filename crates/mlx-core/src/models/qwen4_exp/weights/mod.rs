@@ -9,6 +9,8 @@ use std::io::{Cursor, Read, Seek, SeekFrom};
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+#[cfg(any(unix, windows))]
+use std::sync::atomic::AtomicBool;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 
 use napi::{Error, Result};
@@ -339,10 +341,19 @@ impl Nvfp4ExpertLayerPlan {
     }
 }
 
+/// File-backed byte span for a safetensors MXFP8 `U8 [N, K/32]` scales tensor.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SafeMxfp8Scales {
+    pub path: PathBuf,
+    pub offset: u64,
+    pub bytes: u64,
+}
+
 #[derive(Clone)]
 pub enum Encoding {
     Safe(String),
     SafeFp8E4M3(Arc<[u16; 256]>),
+    SafeMxfp8(SafeMxfp8Scales),
     Gguf(GgufTensorType),
 }
 #[derive(Clone)]
@@ -400,7 +411,7 @@ impl Tensor {
     pub(in crate::models::qwen4_exp) fn gguf_type(&self) -> Option<GgufTensorType> {
         match self.encoding {
             Encoding::Gguf(ty) => Some(ty),
-            Encoding::Safe(_) | Encoding::SafeFp8E4M3(_) => None,
+            Encoding::Safe(_) | Encoding::SafeFp8E4M3(_) | Encoding::SafeMxfp8(_) => None,
         }
     }
     pub(super) fn is_gguf_quantized(&self) -> bool {
@@ -452,6 +463,40 @@ impl Tensor {
             ));
         }
         Ok((self.offset + self.row_bytes()? * start as u64, bytes))
+    }
+
+    pub(super) fn mxfp8_scales_range(
+        &self,
+        sc: &SafeMxfp8Scales,
+        start: usize,
+        rows: usize,
+    ) -> Result<(u64, u64)> {
+        let total_rows = self.rows()?;
+        let width = self.width()?;
+        if rows == 0
+            || start.checked_add(rows).is_none_or(|end| end > total_rows)
+            || !width.is_multiple_of(32)
+        {
+            return Err(err("SSD MXFP8 scales row range is outside the descriptor"));
+        }
+        let scale_row_bytes = (width / 32) as u64;
+        let bytes = scale_row_bytes
+            .checked_mul(rows as u64)
+            .ok_or_else(|| err("SSD MXFP8 scales read size overflow"))?;
+        let rel_offset = scale_row_bytes
+            .checked_mul(start as u64)
+            .ok_or_else(|| err("SSD MXFP8 scales offset overflow"))?;
+        if rel_offset
+            .checked_add(bytes)
+            .is_none_or(|end| end > sc.bytes)
+        {
+            return Err(err("SSD MXFP8 scales read exceeds scales descriptor"));
+        }
+        let offset = sc
+            .offset
+            .checked_add(rel_offset)
+            .ok_or_else(|| err("SSD MXFP8 scales file offset overflow"))?;
+        Ok((offset, bytes))
     }
 }
 
@@ -1103,7 +1148,6 @@ impl MappedFile {
     }
 
     #[inline]
-    #[cfg_attr(not(test), allow(dead_code))]
     #[allow(clippy::len_without_is_empty)]
     pub fn len(&self) -> usize {
         self.len
@@ -1222,6 +1266,7 @@ mod win_mmap {
 
     const PAGE_READONLY: u32 = 0x02;
     const FILE_MAP_READ: u32 = 0x0004;
+    const THREAD_MODE_BACKGROUND_BEGIN: i32 = 0x0001_0000;
 
     #[repr(C)]
     struct Win32MemoryRangeEntry {
@@ -1252,8 +1297,22 @@ mod win_mmap {
         fn UnmapViewOfFile(lpBaseAddress: *const c_void) -> i32;
         fn CloseHandle(hObject: *mut c_void) -> i32;
         fn GetCurrentProcess() -> *mut c_void;
+        fn GetCurrentThread() -> *mut c_void;
+        fn SetThreadPriority(hThread: *mut c_void, nPriority: i32) -> i32;
         fn GetModuleHandleA(lpModuleName: *const u8) -> *mut c_void;
         fn GetProcAddress(hModule: *mut c_void, lpProcName: *const u8) -> *const c_void;
+    }
+
+    /// Lower the current thread's CPU, I/O, and memory priority to Win32
+    /// background mode (`THREAD_MODE_BACKGROUND_BEGIN`) so speculative
+    /// background pre-warm yields to foreground demand page faults.
+    pub(super) fn enter_background_io_priority() {
+        // SAFETY: `GetCurrentThread` returns a valid pseudo-handle and
+        // `SetThreadPriority` with `THREAD_MODE_BACKGROUND_BEGIN` is safe on
+        // the calling thread; failure is non-fatal and ignored.
+        unsafe {
+            let _ = SetThreadPriority(GetCurrentThread(), THREAD_MODE_BACKGROUND_BEGIN);
+        }
     }
 
     fn prefetch_virtual_memory_fn() -> Option<PrefetchVirtualMemoryFn> {
@@ -1320,7 +1379,6 @@ mod win_mmap {
         }
 
         #[inline]
-        #[cfg_attr(not(test), allow(dead_code))]
         #[allow(clippy::len_without_is_empty)]
         pub fn len(&self) -> usize {
             self.len
@@ -1401,6 +1459,180 @@ mod win_mmap {
 
 #[cfg(windows)]
 pub use win_mmap::MappedFile;
+
+/// Minimum total `mmap`-backed safetensors PLE byte size (`64 MiB`) before
+/// spawning a background sequential pre-warm thread (skips tiny unit-test
+/// fixtures unless explicitly tested via helper functions).
+pub const SAFE_PLE_WARM_MIN_BYTES: u64 = 64 << 20;
+
+/// Sequential chunk size issued per `advise_willneed` call by the background
+/// safetensors PLE pre-warmer: `64 MiB` on Windows (`PrefetchVirtualMemory`
+/// prefetches the full range) and `128 KiB` on Unix/Linux (stays within
+/// Linux's default `read_ahead_kb` / `bdi->io_pages` cap so pages inside each
+/// stride are not silently skipped by `MADV_WILLNEED`).
+#[cfg(windows)]
+pub const SAFE_PLE_WARM_CHUNK_BYTES: usize = 64 << 20;
+#[cfg(not(windows))]
+pub const SAFE_PLE_WARM_CHUNK_BYTES: usize = 128 << 10;
+
+/// Minimum host physical RAM (`96 GiB`) required for automatic background
+/// sequential pre-warm of `mmap`-backed safetensors PLE shards.
+pub const SAFE_PLE_WARM_MIN_PHYSICAL_BYTES: u64 = 96u64 << 30;
+
+/// Minimum available RAM headroom (`24 GiB`) that must remain *above* the
+/// safetensors PLE bytes before automatic background pre-warm activates.
+pub const SAFE_PLE_WARM_SAFETY_MARGIN_BYTES: u64 = 24u64 << 30;
+
+/// Parse an optional `MLX_QWEN4_PLE_WARM` value:
+/// - `"1" | "true" | "yes" | "on"` (ASCII case-insensitive) -> `Some(true)`
+/// - `"0" | "false" | "no" | "off"` (ASCII case-insensitive) -> `Some(false)`
+/// - `None` / empty / `"auto"` / unrecognized -> `None` (automatic policy)
+#[inline]
+pub fn parse_ple_warm_env(value: Option<&str>) -> Option<bool> {
+    let raw = value?.trim();
+    if raw.is_empty() || raw.eq_ignore_ascii_case("auto") {
+        return None;
+    }
+    if raw == "1"
+        || raw.eq_ignore_ascii_case("true")
+        || raw.eq_ignore_ascii_case("yes")
+        || raw.eq_ignore_ascii_case("on")
+    {
+        Some(true)
+    } else if raw == "0"
+        || raw.eq_ignore_ascii_case("false")
+        || raw.eq_ignore_ascii_case("no")
+        || raw.eq_ignore_ascii_case("off")
+    {
+        Some(false)
+    } else {
+        None
+    }
+}
+
+/// Resolve explicit background safetensors PLE pre-warm override from
+/// `MLX_QWEN4_PLE_WARM`.
+pub fn safe_ple_warm_env_override() -> Option<bool> {
+    let val = std::env::var("MLX_QWEN4_PLE_WARM").ok();
+    parse_ple_warm_env(val.as_deref())
+}
+
+/// Decide whether to spawn background sequential pre-warm for `mmap`-backed
+/// safetensors PLE shards totaling `ple_total_bytes`:
+/// - `ple_total_bytes < 64 MiB`: always `false` (tiny fixtures never spawn).
+/// - `Some(false)`: disabled by user (`MLX_QWEN4_PLE_WARM=0`).
+/// - `Some(true)`: forced by user (`MLX_QWEN4_PLE_WARM=1`).
+/// - `None` (auto): enabled only on `>= 96 GiB` hosts with `>= ple_total_bytes + 24 GiB`
+///   available RAM.
+#[inline]
+pub const fn should_prewarm_safe_ple(
+    env_override: Option<bool>,
+    phys_bytes: u64,
+    avail_bytes: u64,
+    ple_total_bytes: u64,
+) -> bool {
+    if ple_total_bytes < SAFE_PLE_WARM_MIN_BYTES {
+        return false;
+    }
+    match env_override {
+        Some(false) => false,
+        Some(true) => true,
+        None => {
+            phys_bytes >= SAFE_PLE_WARM_MIN_PHYSICAL_BYTES
+                && avail_bytes >= ple_total_bytes.saturating_add(SAFE_PLE_WARM_SAFETY_MARGIN_BYTES)
+        }
+    }
+}
+
+/// Coalesce overlapping or byte-contiguous `[start, end)` spans in ascending order.
+pub fn coalesce_byte_spans(mut spans: Vec<(u64, u64)>) -> Vec<(u64, u64)> {
+    spans.retain(|&(start, end)| start < end);
+    if spans.is_empty() {
+        return spans;
+    }
+    spans.sort_unstable_by_key(|&(start, end)| (start, end));
+    let mut merged: Vec<(u64, u64)> = Vec::with_capacity(spans.len());
+    for (start, end) in spans {
+        if let Some((_, prev_end)) = merged.last_mut()
+            && start <= *prev_end
+        {
+            *prev_end = (*prev_end).max(end);
+            continue;
+        }
+        merged.push((start, end));
+    }
+    merged
+}
+
+/// Step through coalesced `(mapped, start, end)` spans in sequential
+/// `chunk_bytes` chunks, invoking `advise` on each chunk and aborting
+/// immediately once `cancel` is set. Returns `(warmed_bytes, cancelled)`.
+#[cfg(any(unix, windows))]
+pub fn run_safe_ple_prewarm_with(
+    spans: Vec<(Arc<MappedFile>, u64, u64)>,
+    chunk_bytes: usize,
+    cancel: &AtomicBool,
+    mut advise: impl FnMut(&MappedFile, u64, usize),
+) -> (u64, bool) {
+    let chunk_bytes = chunk_bytes.max(1) as u64;
+    let mut warmed_bytes = 0u64;
+    for (mapped, start, end) in spans {
+        let mut off = start;
+        while off < end {
+            if cancel.load(Ordering::Acquire) {
+                return (warmed_bytes, true);
+            }
+            let len = (end - off).min(chunk_bytes) as usize;
+            advise(&mapped, off, len);
+            warmed_bytes = warmed_bytes.saturating_add(len as u64);
+            off = off.saturating_add(len as u64);
+        }
+    }
+    (warmed_bytes, false)
+}
+
+/// Step through coalesced `(mapped, start, end)` spans in sequential
+/// `chunk_bytes` chunks calling `MappedFile::advise_willneed`, aborting
+/// immediately once `cancel` is set. Never compiled on macOS where
+/// `MADV_WILLNEED` blocks synchronously.
+#[cfg(any(windows, all(unix, not(target_os = "macos"))))]
+pub fn run_safe_ple_prewarm(
+    spans: Vec<(Arc<MappedFile>, u64, u64)>,
+    chunk_bytes: usize,
+    cancel: &AtomicBool,
+) -> (u64, bool) {
+    run_safe_ple_prewarm_with(spans, chunk_bytes, cancel, |mapped, off, len| {
+        mapped.advise_willneed(&[(off, len)]);
+    })
+}
+
+/// RAII cancellation flag embedded in [`Store`] so dropping the store stops any
+/// in-flight background safetensors PLE pre-warm thread before its next chunk
+/// without blocking `Drop` or preventing partial field moves out of [`Store`].
+#[cfg(any(windows, all(unix, not(target_os = "macos"))))]
+struct PleWarmCancelGuard(Arc<AtomicBool>);
+
+#[cfg(any(windows, all(unix, not(target_os = "macos"))))]
+impl PleWarmCancelGuard {
+    fn new() -> Self {
+        Self(Arc::new(AtomicBool::new(false)))
+    }
+
+    fn token(&self) -> Arc<AtomicBool> {
+        Arc::clone(&self.0)
+    }
+
+    fn cancel(&self) {
+        self.0.store(true, Ordering::Release);
+    }
+}
+
+#[cfg(any(windows, all(unix, not(target_os = "macos"))))]
+impl Drop for PleWarmCancelGuard {
+    fn drop(&mut self) {
+        self.cancel();
+    }
+}
 
 /// Bound safetensors shard descriptor retained from `index_safe` so NVFP4 bulk
 /// reads stay pinned to the exact indexed file generation.
@@ -1519,6 +1751,10 @@ pub struct Store {
     pub expert_fills: HashMap<(usize, u32), u32>,
     /// One open descriptor per checkpoint file; row reads `pread` through it.
     files: HashMap<PathBuf, Arc<File>>,
+    /// Cancellation guard for any background safetensors PLE sequential pre-warm
+    /// thread; declared before `mapped_files` so drop cancels pre-warming first.
+    #[cfg(any(windows, all(unix, not(target_os = "macos"))))]
+    ple_warm_cancel: PleWarmCancelGuard,
     /// Read-only `mmap` handles for shard file(s) containing demand-fetched PLE
     /// tables (`per_layer_token_embd.weight` on Unix, safetensors
     /// `.ple_embedding.ngram_embedding.*` on Unix/Windows) for zero-syscall row gathers.
@@ -1528,6 +1764,10 @@ pub struct Store {
     /// false for descriptor-only opens (`Store::open_descriptors`).
     #[cfg(any(unix, windows))]
     ple_files_mapped: bool,
+    /// Persistent parallel worker pool for `mmap`-backed safetensors PLE
+    /// gather/decode (reused across prefills so zero OS threads are spawned per turn).
+    #[cfg(any(unix, windows))]
+    safe_ple_pool: Option<Arc<lookup::SafePlePool>>,
     /// Dedicated read-only file descriptors for `pread`-based PLE decode
     /// (opened with `F_RDAHEAD = 0` on macOS so random row reads never trigger
     /// speculative sequential readahead).
@@ -1667,8 +1907,18 @@ impl Store {
 
         let mut paths: Vec<&Path> = visual
             .iter()
-            .map(|(_, t)| t.path.as_path())
-            .filter(|p| !p.as_os_str().is_empty())
+            .flat_map(|(_, t)| {
+                let extra = match &t.encoding {
+                    Encoding::SafeMxfp8(sc) if !sc.path.as_os_str().is_empty() => {
+                        Some(sc.path.as_path())
+                    }
+                    _ => None,
+                };
+                (!t.path.as_os_str().is_empty())
+                    .then_some(t.path.as_path())
+                    .into_iter()
+                    .chain(extra)
+            })
             .collect();
         paths.sort_unstable();
         paths.dedup();
@@ -1735,6 +1985,11 @@ impl Store {
                     hasher.update([0u8]);
                     hasher.update((7u64).to_le_bytes());
                     hasher.update(b"F8_E4M3");
+                }
+                Encoding::SafeMxfp8(sc) => {
+                    hasher.update([2u8]);
+                    hasher.update(sc.offset.to_le_bytes());
+                    hasher.update(sc.bytes.to_le_bytes());
                 }
                 Encoding::Gguf(ty) => {
                     hasher.update([1u8]);
@@ -1978,10 +2233,14 @@ impl Store {
             layer_leases: HashMap::new(),
             expert_fills: HashMap::new(),
             files: HashMap::new(),
+            #[cfg(any(windows, all(unix, not(target_os = "macos"))))]
+            ple_warm_cancel: PleWarmCancelGuard::new(),
             #[cfg(any(unix, windows))]
             mapped_files: self.mapped_files.clone(),
             #[cfg(any(unix, windows))]
             ple_files_mapped: self.ple_files_mapped,
+            #[cfg(any(unix, windows))]
+            safe_ple_pool: None,
             #[cfg(unix)]
             ple_files: self.ple_files.clone(),
             #[cfg(unix)]
@@ -2681,6 +2940,139 @@ impl Store {
         self.ple_files_mapped = true;
     }
 
+    /// Collect and coalesce contiguous `[start, end)` byte spans per physical
+    /// `mmap`-backed safetensors file for all demand-fetched PLE n-gram weight
+    /// tensors (`*.ple_embedding.ngram_embedding.*.weight`), excluding non-PLE
+    /// tensors and scalar scales. Returns `(coalesced_spans, total_bytes)`.
+    #[cfg(any(unix, windows))]
+    pub fn safe_ple_prewarm_spans(&self) -> (Vec<(Arc<MappedFile>, u64, u64)>, u64) {
+        let mut by_path: std::collections::BTreeMap<&Path, Vec<(u64, u64)>> =
+            std::collections::BTreeMap::new();
+        for (name, tensor) in &self.tensors {
+            if !name.contains(".ple_embedding.ngram_embedding.")
+                || !name.ends_with(".weight")
+                || self.banks.contains_key(name)
+                || tensor.path.as_os_str().is_empty()
+            {
+                continue;
+            }
+            let is_safe_ple_encoding = matches!(tensor.encoding, Encoding::SafeFp8E4M3(_))
+                || matches!(
+                    &tensor.encoding,
+                    Encoding::Safe(dt) if matches!(dt.as_str(), "F8_E4M3" | "BF16" | "F16")
+                );
+            if !is_safe_ple_encoding {
+                continue;
+            }
+            let Some(mapped) = self.mapped_files.get(&tensor.path) else {
+                continue;
+            };
+            let len = tensor
+                .rows()
+                .ok()
+                .zip(tensor.row_bytes().ok())
+                .and_then(|(r, rb)| (r as u64).checked_mul(rb))
+                .unwrap_or(0);
+            if len == 0 {
+                continue;
+            }
+            let max_end = mapped.len() as u64;
+            let start = tensor.offset.min(max_end);
+            let end = tensor.offset.saturating_add(len).min(max_end);
+            if start < end {
+                by_path
+                    .entry(tensor.path.as_path())
+                    .or_default()
+                    .push((start, end));
+            }
+        }
+        let mut out: Vec<(Arc<MappedFile>, u64, u64)> = Vec::new();
+        let mut total_bytes = 0u64;
+        for (path, spans) in by_path {
+            let Some(mapped) = self.mapped_files.get(path) else {
+                continue;
+            };
+            for (start, end) in coalesce_byte_spans(spans) {
+                total_bytes = total_bytes.saturating_add(end - start);
+                out.push((Arc::clone(mapped), start, end));
+            }
+        }
+        (out, total_bytes)
+    }
+
+    /// Spawn a cancelable background thread to sequentially pre-warm
+    /// `mmap`-backed safetensors PLE shards in [`SAFE_PLE_WARM_CHUNK_BYTES`]
+    /// chunks into clean OS page-cache / Standby RAM on high-RAM hosts
+    /// (`>= 96 GiB` physical and `>= ple_total_bytes + 24 GiB` available, or
+    /// `MLX_QWEN4_PLE_WARM=1`). Called after load admission, weight loading,
+    /// and KV pool setup succeed so rejected loads submit zero I/O and warmup
+    /// never competes with initial weight loading.
+    pub(super) fn maybe_start_safe_ple_prewarm(&self) {
+        #[cfg(any(windows, all(unix, not(target_os = "macos"))))]
+        {
+            if self.gguf {
+                return;
+            }
+            let (spans, total_bytes) = self.safe_ple_prewarm_spans();
+            if total_bytes < SAFE_PLE_WARM_MIN_BYTES || spans.is_empty() {
+                return;
+            }
+            let env_override = safe_ple_warm_env_override();
+            let (phys_bytes, avail_bytes) = match super::memory::host_memory() {
+                Ok(hm) => (hm.physical, hm.available()),
+                Err(error) => {
+                    if env_override.is_none() {
+                        tracing::debug!(
+                            target: "mlx_core::qwen4_exp",
+                            error = %error.reason,
+                            "Skipping automatic safetensors PLE pre-warm: post-admission host_memory() failed"
+                        );
+                    }
+                    (0, 0)
+                }
+            };
+            if !should_prewarm_safe_ple(env_override, phys_bytes, avail_bytes, total_bytes) {
+                return;
+            }
+            let cancel = self.ple_warm_cancel.token();
+            let total_gib = total_bytes as f64 / (1u64 << 30) as f64;
+            let span_count = spans.len();
+            tracing::debug!(
+                target: "mlx_core::qwen4_exp",
+                spans = span_count,
+                total_gib = format_args!("{total_gib:.2}"),
+                phys_gib = format_args!("{:.2}", phys_bytes as f64 / (1u64 << 30) as f64),
+                avail_gib = format_args!("{:.2}", avail_bytes as f64 / (1u64 << 30) as f64),
+                "Starting background sequential pre-warm of mmap safetensors PLE shards"
+            );
+            let spawned = std::thread::Builder::new()
+                .name("qwen4-ple-warm".to_string())
+                .spawn(move || {
+                    #[cfg(windows)]
+                    win_mmap::enter_background_io_priority();
+                    let started = std::time::Instant::now();
+                    let (requested_bytes, cancelled) =
+                        run_safe_ple_prewarm(spans, SAFE_PLE_WARM_CHUNK_BYTES, &cancel);
+                    let elapsed_ms = started.elapsed().as_millis() as u64;
+                    let requested_gib = requested_bytes as f64 / (1u64 << 30) as f64;
+                    tracing::debug!(
+                        target: "mlx_core::qwen4_exp",
+                        elapsed_ms,
+                        requested_gib = format_args!("{requested_gib:.2}"),
+                        cancelled,
+                        "Background sequential pre-warm of mmap safetensors PLE shards finished"
+                    );
+                });
+            if let Err(error) = spawned {
+                tracing::debug!(
+                    target: "mlx_core::qwen4_exp",
+                    %error,
+                    "Failed to spawn qwen4-ple-warm background thread"
+                );
+            }
+        }
+    }
+
     /// True when every PLE table in this store is served directly via
     /// `PlePool` / `mmap` (inline Unix `IQ4_NL` / `Q8_0` `per_layer_token_embd.weight`
     /// or Unix/Windows `mmap`-backed FP8/BF16/F16 `.ple_embedding.ngram_embedding.*`
@@ -2751,6 +3143,8 @@ impl Store {
 
     #[cfg(all(any(test, feature = "test-hooks"), any(unix, windows)))]
     pub fn clear_mapped_files_for_test(&mut self) {
+        #[cfg(any(windows, all(unix, not(target_os = "macos"))))]
+        self.ple_warm_cancel.cancel();
         self.mapped_files.clear();
     }
 
@@ -2866,10 +3260,14 @@ impl Store {
             #[cfg(any(test, feature = "test-hooks"))]
             expert_fills: HashMap::new(),
             files: HashMap::new(),
+            #[cfg(any(windows, all(unix, not(target_os = "macos"))))]
+            ple_warm_cancel: PleWarmCancelGuard::new(),
             #[cfg(any(unix, windows))]
             mapped_files: HashMap::new(),
             #[cfg(any(unix, windows))]
             ple_files_mapped: false,
+            #[cfg(any(unix, windows))]
+            safe_ple_pool: None,
             #[cfg(unix)]
             ple_files: HashMap::new(),
             #[cfg(unix)]
@@ -3235,6 +3633,7 @@ impl Store {
             file_len: u64,
             data_base: u64,
             nvfp4: &'a mut HashMap<usize, LayerBuilder>,
+            mxfp8_scales: &'a mut HashMap<String, (SafeMxfp8Scales, [usize; 2])>,
             error: Option<Error>,
         }
 
@@ -3274,7 +3673,7 @@ impl Store {
                 let size: u64 = match d.dtype.as_str() {
                     "U8" | "F8_E4M3" => 1,
                     "BF16" | "F16" => 2,
-                    "F32" => 4,
+                    "F32" | "U32" => 4,
                     "I64" => 8,
                     other => {
                         return Err(err(format!("Unsupported SSD safetensors dtype {other}")));
@@ -3401,9 +3800,33 @@ impl Store {
                     }
                 }
 
+                if d.dtype == "U8"
+                    && let Some(stem) = stripped.strip_suffix(".scales")
+                {
+                    if d.shape.len() != 2 || d.shape[0] == 0 || d.shape[1] == 0 {
+                        return Err(err(format!(
+                            "Invalid MXFP8 scales shape {:?} for {stripped}",
+                            d.shape
+                        )));
+                    }
+                    let weight_key = format!("{stem}.weight");
+                    let sc = SafeMxfp8Scales {
+                        path: self.canon.clone(),
+                        offset,
+                        bytes,
+                    };
+                    if self
+                        .mxfp8_scales
+                        .insert(weight_key, (sc, [d.shape[0], d.shape[1]]))
+                        .is_some()
+                    {
+                        return Err(err(format!("Duplicate MXFP8 scales tensor {stripped}")));
+                    }
+                    return Ok(());
+                }
                 if d.dtype == "U8" {
                     return Err(err(format!(
-                        "Unsupported U8 safetensors weight {stripped}; only per-expert NVFP4 weights are supported"
+                        "Unsupported U8 safetensors weight {stripped}; only per-expert NVFP4 weights and MXFP8 scales are supported"
                     )));
                 }
                 // Allow 0-D scalar scale tensors (e.g. `*.weight_scale` / `*.input_scale`)
@@ -3467,6 +3890,7 @@ impl Store {
         let mut shard_handles: Vec<Nvfp4ShardHandle> = Vec::with_capacity(files.len());
         let mut shard_identities: Vec<(PathBuf, String)> = Vec::with_capacity(files.len());
         let mut nvfp4_builders: HashMap<usize, LayerBuilder> = HashMap::new();
+        let mut mxfp8_scales: HashMap<String, (SafeMxfp8Scales, [usize; 2])> = HashMap::new();
         for path in files {
             let canon = path.canonicalize().map_err(err)?;
             if !canon.starts_with(&root) {
@@ -3539,6 +3963,7 @@ impl Store {
                 file_len,
                 data_base,
                 nvfp4: &mut nvfp4_builders,
+                mxfp8_scales: &mut mxfp8_scales,
                 error: None,
             };
             serde::Deserializer::deserialize_map(&mut de, visitor).map_err(err)?;
@@ -3574,6 +3999,7 @@ impl Store {
             self.nvfp4_experts = plans;
         }
         self.attach_fp8_luts()?;
+        self.attach_mxfp8_scales(mxfp8_scales)?;
         if !shard_identities.is_empty() {
             shard_identities.sort_by(|a, b| a.0.cmp(&b.0));
             shard_identities.dedup_by(|a, b| a.0 == b.0);
@@ -3656,6 +4082,91 @@ impl Store {
             if let Some(tensor) = self.tensors.get_mut(&name) {
                 tensor.encoding = Encoding::SafeFp8E4M3(lut);
             }
+        }
+        Ok(())
+    }
+
+    /// Pair every safetensors `U32 [N, K/4]` packed MXFP8 weight with its
+    /// companion `U8 [N, K/32]` `.scales` tensor (same shard or cross-shard),
+    /// rewriting the descriptor to logical `[N, K]` under `Encoding::SafeMxfp8`.
+    /// Fails closed on any unpaired `U32` weight or orphan `.scales` entry.
+    fn attach_mxfp8_scales(
+        &mut self,
+        mut mxfp8_scales: HashMap<String, (SafeMxfp8Scales, [usize; 2])>,
+    ) -> Result<()> {
+        let mut u32_keys: Vec<String> = self
+            .tensors
+            .iter()
+            .filter(|(_, t)| matches!(&t.encoding, Encoding::Safe(dt) if dt == "U32"))
+            .map(|(k, _)| k.clone())
+            .collect();
+        u32_keys.sort();
+        for name in u32_keys {
+            if !name.ends_with(".weight") {
+                return Err(err(format!(
+                    "Unsupported U32 safetensors tensor {name}; MXFP8 packed weights must end with .weight"
+                )));
+            }
+            let Some((sc, sc_shape)) = mxfp8_scales.remove(&name) else {
+                return Err(err(format!(
+                    "Missing MXFP8 companion .scales tensor for U32 weight {name}"
+                )));
+            };
+            let tensor = self
+                .tensors
+                .get_mut(&name)
+                .ok_or_else(|| err(format!("Missing MXFP8 weight descriptor {name}")))?;
+            if tensor.shape.len() != 2 || tensor.shape[0] == 0 || tensor.shape[1] == 0 {
+                return Err(err(format!(
+                    "Invalid MXFP8 weight shape {:?} for {name}; expected 2-D [N, K/4]",
+                    tensor.shape
+                )));
+            }
+            let n = tensor.shape[0];
+            let k_u32 = tensor.shape[1];
+            let k = k_u32
+                .checked_mul(4)
+                .ok_or_else(|| err(format!("MXFP8 width overflow for {name}")))?;
+            if !k.is_multiple_of(32) {
+                return Err(err(format!(
+                    "Invalid MXFP8 logical width {k} for {name}; must be divisible by 32"
+                )));
+            }
+            let expected_weight_bytes = (n as u64)
+                .checked_mul(k as u64)
+                .ok_or_else(|| err(format!("MXFP8 weight byte size overflow for {name}")))?;
+            if tensor.bytes != expected_weight_bytes {
+                return Err(err(format!(
+                    "Invalid MXFP8 weight byte size {} for {name} (expected {expected_weight_bytes})",
+                    tensor.bytes
+                )));
+            }
+            let expected_sc_shape = [n, k / 32];
+            if sc_shape != expected_sc_shape {
+                return Err(err(format!(
+                    "MXFP8 scales shape {sc_shape:?} does not match weight {name} logical shape [{n}, {k}] (expected {expected_sc_shape:?})"
+                )));
+            }
+            let expected_sc_bytes = (n as u64)
+                .checked_mul((k / 32) as u64)
+                .ok_or_else(|| err(format!("MXFP8 scales byte size overflow for {name}")))?;
+            if sc.bytes != expected_sc_bytes {
+                return Err(err(format!(
+                    "Invalid MXFP8 scales byte size {} for {name} (expected {expected_sc_bytes})",
+                    sc.bytes
+                )));
+            }
+            tensor.shape = vec![n, k];
+            tensor.encoding = Encoding::SafeMxfp8(sc);
+        }
+        if !mxfp8_scales.is_empty() {
+            let mut orphans: Vec<String> = mxfp8_scales.into_keys().collect();
+            orphans.sort();
+            let orphan_stem = orphans[0].strip_suffix(".weight").unwrap_or(&orphans[0]);
+            return Err(err(format!(
+                "Orphan MXFP8 scales tensor {orphan_stem}.scales without matching U32 weight {}",
+                orphans[0]
+            )));
         }
         Ok(())
     }
@@ -4154,6 +4665,11 @@ impl Store {
     /// dropped, never returned: it may be older than this lookup, and only the
     /// read done now says whether the row is readable.
     fn import_rows(&mut self, d: &Tensor, name: &str, start: usize, rows: usize) -> Result<Weight> {
+        if let Encoding::SafeMxfp8(sc) = &d.encoding {
+            let weight_file = self.file(&d.path)?;
+            let scale_file = self.file(&sc.path)?;
+            return d.read_mxfp8_rows(&weight_file, &scale_file, sc, start, rows, true);
+        }
         let fetched = if rows == 1 {
             self.rows
                 .as_ref()
@@ -4203,7 +4719,13 @@ impl Store {
         growth_check: impl FnOnce() -> Result<()>,
     ) -> Result<Weight> {
         let d = self.descriptor(name)?.clone();
-        let (_, bytes) = d.range(start, rows)?;
+        let (_, weight_bytes) = d.range(start, rows)?;
+        let bytes = if let Encoding::SafeMxfp8(sc) = &d.encoding {
+            let (_, scale_bytes) = d.mxfp8_scales_range(sc, start, rows)?;
+            weight_bytes.saturating_add(scale_bytes)
+        } else {
+            weight_bytes
+        };
         let cache_limit = self.cache_limit;
         // Refuse before allocation, also accounting for other models in this
         // process. A freelist spike is transient, so reclaim it and re-poll
@@ -4345,7 +4867,56 @@ impl Tensor {
     /// or accounting is touched; the arrays are lazy.
     pub fn import_rows(&self, start: usize, rows: usize) -> Result<Weight> {
         let file = File::open(&self.path).map_err(err)?;
+        if let Encoding::SafeMxfp8(sc) = &self.encoding {
+            if sc.path == self.path {
+                return self.read_mxfp8_rows(&file, &file, sc, start, rows, true);
+            }
+            let scale_file = File::open(&sc.path).map_err(err)?;
+            return self.read_mxfp8_rows(&file, &scale_file, sc, start, rows, true);
+        }
         self.import_bytes(&self.read_rows(&file, start, rows)?, rows)
+    }
+
+    pub(super) fn read_mxfp8_rows(
+        &self,
+        weight_file: &File,
+        scale_file: &File,
+        sc: &SafeMxfp8Scales,
+        start: usize,
+        rows: usize,
+        cache_qlinear: bool,
+    ) -> Result<Weight> {
+        let width = self.width()?;
+        if !width.is_multiple_of(32) {
+            return Err(err("SSD MXFP8 tensor width must be divisible by 32"));
+        }
+        let w_buf = self.read_rows(weight_file, start, rows)?;
+        let (sc_off, sc_bytes) = self.mxfp8_scales_range(sc, start, rows)?;
+        let mut s_buf = vec![0u8; sc_bytes as usize];
+        scale_file.read_exact_at(&mut s_buf, sc_off).map_err(err)?;
+        let (chunks, rem) = w_buf.as_chunks::<4>();
+        if !rem.is_empty() {
+            return Err(err("SSD MXFP8 packed weight payload is not 4-byte aligned"));
+        }
+        let words: Vec<u32> = chunks.iter().map(|b| u32::from_le_bytes(*b)).collect();
+        let values = MxArray::from_uint32(&words, &[rows as i64, (width / 4) as i64])?;
+        let scales = MxArray::from_uint8(&s_buf, &[rows as i64, (width / 32) as i64])?;
+        let w = Weight {
+            dense_bf16: None,
+            values,
+            scales: Some(scales),
+            biases: None,
+            group: crate::models::quantized_linear::MXFP8_GROUP_SIZE,
+            bits: crate::models::quantized_linear::MXFP8_BITS,
+            mode: crate::models::quantized_linear::MXFP8_MODE.into(),
+            q8_symmetric_128: false,
+            qlinear: None,
+        };
+        Ok(if cache_qlinear {
+            w.with_cached_qlinear()
+        } else {
+            w
+        })
     }
 
     /// The checkpoint bytes of `rows` rows from `start`, through an open
@@ -4373,6 +4944,11 @@ impl Tensor {
         }
         let shape = [rows as i64, self.width()? as i64];
         Ok(match &self.encoding {
+            Encoding::SafeMxfp8(_) => {
+                return Err(err(
+                    "SafeMxfp8 tensor requires companion scales; use import_rows instead of import_bytes",
+                ));
+            }
             Encoding::SafeFp8E4M3(lut) => {
                 let mut out = vec![0u16; buf.len()];
                 for (dst, &src) in out.iter_mut().zip(buf.iter()) {
@@ -4430,7 +5006,11 @@ impl Tensor {
                             .collect::<Vec<_>>(),
                         &shape,
                     )?,
-                    _ => unreachable!(),
+                    other => {
+                        return Err(err(format!(
+                            "Unsupported SSD safetensors dtype {other} in import_bytes"
+                        )));
+                    }
                 };
                 Weight {
                     dense_bf16: None,
@@ -4536,7 +5116,7 @@ impl Store {
         match &d.encoding {
             Encoding::Gguf(ty) => !matches!(ty, GgufTensorType::F32 | GgufTensorType::F16),
             Encoding::Safe(dt) => dt == "BF16",
-            Encoding::SafeFp8E4M3(_) => true,
+            Encoding::SafeFp8E4M3(_) | Encoding::SafeMxfp8(_) => true,
         }
     }
 

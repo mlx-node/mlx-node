@@ -80,6 +80,12 @@
   color: var(--foreground);
 }
 
+.root[data-bare] {
+  position: relative;
+  flex: none;
+  container-type: normal;
+}
+
 .root[data-bare] .label {
   position: absolute;
   width: 1px;

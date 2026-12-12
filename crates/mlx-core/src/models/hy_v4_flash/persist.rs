@@ -789,7 +789,7 @@ impl Disk {
     ) -> Read {
         match self
             .0
-            .read_state(store, key, row, extra_keys, segment_keys, bound)
+            .read_state(store, key, row, extra_keys, segment_keys, bound, 0)
         {
             DiskRead::State(state) => Read::State(state),
             DiskRead::Busy => Read::Busy,

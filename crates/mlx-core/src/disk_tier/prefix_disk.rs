@@ -1174,7 +1174,8 @@ pub enum FlushPolicy {
 /// What [`PrefixDisk::read_state`] gave back.
 pub(crate) enum DiskRead<S> {
     State(S),
-    /// The staging buffer did not come back in time: the object stays.
+    /// The write lane's staging buffer was held in flight and allocating a
+    /// transient overflow read-staging buffer failed: the object stays on disk.
     Busy,
     /// A transient OS I/O error or MLX materialization/eval error occurred while
     /// reading the state or a segment: the object remained indexed on disk and
@@ -1282,11 +1283,34 @@ struct Cursor<Seg> {
     closed: bool,
 }
 
-/// The tier's one-slot state lane: the record shape and the one staging
-/// buffer every state write and read goes through.
+/// Maximum entries kept in [`PrefixDisk::negative_intact_cache`] so long
+/// sessions with repeated evictions stay bounded in memory.
+const MAX_NEGATIVE_INTACT_CACHE: usize = 2048;
+
+/// Maximum KV blocks probed per [`ColdCacheManager::contains_many_in`] lock
+/// acquisition in [`PrefixDisk::top_up_inner`]. Keeps index lock hold time and
+/// allocation bounded under queue-byte or pinned-block backpressure while still
+/// amortizing lock overhead over long chains.
+const TOP_UP_PROBE_BATCH: usize = 256;
+
+/// Fallibly allocate a zero-filled `Vec<u8>` of `bytes` without aborting the
+/// process on host OOM or capacity overflow.
+fn try_alloc_zeroed(bytes: usize) -> Option<Vec<u8>> {
+    let mut buf = Vec::new();
+    buf.try_reserve_exact(bytes).ok()?;
+    buf.resize(bytes, 0);
+    Some(buf)
+}
+
+/// The tier's one-slot state lane: the record shape and the one staging buffer
+/// every state write goes through (and `read_state` reuses whenever idle,
+/// falling back to a transient fallible overflow buffer only while a state
+/// write holds `staging` in flight AND the caller explicitly passes an
+/// `overflow_staging_budget >= lane.bytes`).
 struct Lane {
     spans: Vec<u64>,
     geometry: String,
+    bytes: usize,
     staging: Option<Vec<u8>>,
     landed_tx: Sender<Landed>,
     landed_rx: Receiver<Landed>,
@@ -1301,6 +1325,7 @@ impl Lane {
         Some(Self {
             spans,
             geometry,
+            bytes,
             staging: Some(vec![0; bytes]),
             landed_tx,
             landed_rx,
@@ -1373,6 +1398,14 @@ pub struct PrefixDisk<C: PrefixCodec> {
     /// `(state_key, row, draft_window)` and stamped with the
     /// `ColdCacheManager::removal_epoch` observed under the index lock.
     intact_cache: RefCell<(u64, HashSet<(ColdCacheKey, usize, Option<usize>)>)>,
+    /// Memoized negative [`Self::chain_ssd_intact`] verdicts keyed by
+    /// `(state_key, row, draft_window)` storing one exact missing
+    /// `(ColdGroup, ColdCacheKey)` witness. Re-probing checks only that single
+    /// witness via `contains_in` (one O(1) lock lookup, zero SHA-256 hashes,
+    /// valid across all `removal_epoch` changes); if the witness later
+    /// reappears on SSD, the entry is evicted and full verification runs.
+    negative_intact_cache:
+        RefCell<HashMap<(ColdCacheKey, usize, Option<usize>), (ColdGroup, ColdCacheKey)>>,
     #[cfg(any(test, feature = "test-hooks"))]
     intact_cache_hits: std::cell::Cell<u64>,
     #[cfg(any(test, feature = "test-hooks"))]
@@ -1387,6 +1420,12 @@ pub struct PrefixDisk<C: PrefixCodec> {
     pub landed_states: Vec<ColdCacheKey>,
     #[cfg(any(test, feature = "test-hooks"))]
     pub queue_bytes: u64,
+    #[cfg(test)]
+    top_up_probe_keys: std::cell::Cell<usize>,
+    #[cfg(test)]
+    top_up_probe_batches: std::cell::Cell<usize>,
+    #[cfg(any(test, feature = "test-hooks"))]
+    overflow_read_allocs: std::cell::Cell<usize>,
 }
 
 impl<C: PrefixCodec> PrefixDisk<C> {
@@ -1472,6 +1511,7 @@ impl<C: PrefixCodec> PrefixDisk<C> {
             work_queued_since_plan: false,
             closing_by: None,
             intact_cache: RefCell::new((0, HashSet::new())),
+            negative_intact_cache: RefCell::new(HashMap::new()),
             #[cfg(any(test, feature = "test-hooks"))]
             intact_cache_hits: std::cell::Cell::new(0),
             #[cfg(any(test, feature = "test-hooks"))]
@@ -1486,6 +1526,12 @@ impl<C: PrefixCodec> PrefixDisk<C> {
             landed_states: Vec::new(),
             #[cfg(any(test, feature = "test-hooks"))]
             queue_bytes: QUEUE_BYTES,
+            #[cfg(test)]
+            top_up_probe_keys: std::cell::Cell::new(0),
+            #[cfg(test)]
+            top_up_probe_batches: std::cell::Cell::new(0),
+            #[cfg(any(test, feature = "test-hooks"))]
+            overflow_read_allocs: std::cell::Cell::new(0),
         })
     }
 
@@ -1692,6 +1738,11 @@ impl<C: PrefixCodec> PrefixDisk<C> {
         self.intact_cache_misses.get()
     }
 
+    #[cfg(any(test, feature = "test-hooks"))]
+    pub fn overflow_read_allocs(&self) -> usize {
+        self.overflow_read_allocs.get()
+    }
+
     fn copying(&self) -> bool {
         self.persistent
             || self
@@ -1709,6 +1760,7 @@ impl<C: PrefixCodec> PrefixDisk<C> {
     pub(crate) fn reset(&mut self) {
         self.cursors.clear();
         self.intact_cache.get_mut().1.clear();
+        self.negative_intact_cache.get_mut().clear();
         self.skip_once = true;
     }
 
@@ -1781,7 +1833,11 @@ impl<C: PrefixCodec> PrefixDisk<C> {
             salt,
         };
         let cold = lineage_keys(ColdGroup::Kv, fp, line, C::BLOCK_ROWS as u32);
-        let draft_chain = lineage_keys(ColdGroup::HybridDraft, fp, line, C::BLOCK_ROWS as u32);
+        let draft_chain = if self.codec.has_draft() {
+            lineage_keys(ColdGroup::HybridDraft, fp, line, C::BLOCK_ROWS as u32)
+        } else {
+            Vec::new()
+        };
         let kept = if C::EXTEND_CURSOR {
             self.cursors.remove(&seq).filter(|c| {
                 !c.broken
@@ -2000,68 +2056,126 @@ impl<C: PrefixCodec> PrefixDisk<C> {
         let target = (cursor.registered / C::BLOCK_ROWS).min(cursor.cold.len());
         let mut items: Vec<ParkerItem> = Vec::new();
         let mut begun = skip_begin;
-        while cursor.blocks < target && bytes < queue_bytes {
-            let i = cursor.blocks;
-            if self.manager.contains(&cursor.cold[i]) {
-                cursor.blocks += 1;
-                continue;
+        let mut index_poisoned = false;
+        let mut expanded_while_capped = false;
+        'blocks: while cursor.blocks < target && bytes < queue_bytes {
+            let can_queue = !use_shared_pin || pinned < max_pinned || force;
+            let remaining = target - cursor.blocks;
+            let batch_len = if !can_queue && !expanded_while_capped {
+                1
+            } else {
+                TOP_UP_PROBE_BATCH.min(remaining)
+            };
+            let start = cursor.blocks;
+            let Some((present, batch_epoch)) = self
+                .manager
+                .contains_many_in(ColdGroup::Kv, &cursor.cold[start..start + batch_len])
+            else {
+                index_poisoned = true;
+                break 'blocks;
+            };
+            #[cfg(test)]
+            {
+                self.top_up_probe_keys
+                    .set(self.top_up_probe_keys.get() + batch_len);
+                self.top_up_probe_batches
+                    .set(self.top_up_probe_batches.get() + 1);
             }
-            if use_shared_pin && pinned >= max_pinned && !force {
-                // Pinned-block cap reached during normal top-up: leave the
-                // remaining blocks on the cursor so the parker wakes us once
-                // pinned slots free, keeping `mlx-model` zero-copy.
-                break;
-            }
-            if !begun {
-                if !source.begin(&cursor.lineage) {
-                    return;
+            let batch_end = present.len();
+            for (offset, &is_present) in present.iter().enumerate() {
+                if bytes >= queue_bytes {
+                    break 'blocks;
                 }
-                begun = true;
-            }
-            if use_shared_pin && pinned < max_pinned {
-                let Some(pinned_src) = source.pin_shared_block(i, cursor.hot[i]) else {
+                let i = cursor.blocks;
+                if is_present {
+                    cursor.blocks += 1;
+                    if !can_queue {
+                        expanded_while_capped = true;
+                    }
+                    continue;
+                }
+                if use_shared_pin && pinned >= max_pinned && !force {
+                    // Pinned-block cap reached during normal top-up: leave the
+                    // remaining blocks on the cursor so the parker wakes us once
+                    // pinned slots free, keeping `mlx-model` zero-copy.
+                    break 'blocks;
+                }
+                if !begun {
+                    if !source.begin(&cursor.lineage) {
+                        debug_assert!(items.is_empty());
+                        return;
+                    }
+                    begun = true;
+                }
+                if use_shared_pin && pinned < max_pinned {
+                    let Some(pinned_src) = source.pin_shared_block(i, cursor.hot[i]) else {
+                        cursor.broken = true;
+                        break 'blocks;
+                    };
+                    let layout = fixed_layout.clone().unwrap_or(pinned_src.layout);
+                    let item_bytes = pinned_src.bytes;
+                    let item = ParkerItem::Pinned(PinnedBlockJob {
+                        pinned: pinned_src.pinned,
+                        pool: pinned_src.pool,
+                        key: cursor.cold[i],
+                        fingerprint: fp,
+                        tokens: cursor.lineage[i * C::BLOCK_ROWS..(i + 1) * C::BLOCK_ROWS].to_vec(),
+                        layout,
+                        bytes: item_bytes,
+                    });
+                    bytes += item_bytes;
+                    pinned += 1;
+                    items.push(item);
+                    cursor.blocks += 1;
+                    if offset + 1 < batch_end && bytes < queue_bytes {
+                        match self.manager.removal_epoch() {
+                            Some(epoch) if epoch == batch_epoch => {}
+                            Some(_) => break,
+                            None => {
+                                index_poisoned = true;
+                                break 'blocks;
+                            }
+                        }
+                    }
+                    continue;
+                }
+                let Some(layers) = source.block(i, cursor.hot[i]) else {
                     cursor.broken = true;
-                    break;
+                    break 'blocks;
                 };
-                let layout = fixed_layout.clone().unwrap_or(pinned_src.layout);
-                let item_bytes = pinned_src.bytes;
-                let item = ParkerItem::Pinned(PinnedBlockJob {
-                    pinned: pinned_src.pinned,
-                    pool: pinned_src.pool,
+                let Some(layout) = fixed_layout.clone().or_else(|| source.layout(&layers)) else {
+                    cursor.broken = true;
+                    break 'blocks;
+                };
+                let item = ParkerItem::Ready(ColdObject::Block(ColdCacheBlock {
                     key: cursor.cold[i],
                     fingerprint: fp,
                     tokens: cursor.lineage[i * C::BLOCK_ROWS..(i + 1) * C::BLOCK_ROWS].to_vec(),
                     layout,
-                    bytes: item_bytes,
-                });
-                bytes += item_bytes;
-                pinned += 1;
+                    layers,
+                }));
+                bytes += parker_item_bytes(&item);
                 items.push(item);
                 cursor.blocks += 1;
-                continue;
+                if offset + 1 < batch_end && bytes < queue_bytes {
+                    match self.manager.removal_epoch() {
+                        Some(epoch) if epoch == batch_epoch => {}
+                        Some(_) => break,
+                        None => {
+                            index_poisoned = true;
+                            break 'blocks;
+                        }
+                    }
+                }
             }
-            let Some(layers) = source.block(i, cursor.hot[i]) else {
-                cursor.broken = true;
-                break;
-            };
-            let Some(layout) = fixed_layout.clone().or_else(|| source.layout(&layers)) else {
-                cursor.broken = true;
-                break;
-            };
-            let item = ParkerItem::Ready(ColdObject::Block(ColdCacheBlock {
-                key: cursor.cold[i],
-                fingerprint: fp,
-                tokens: cursor.lineage[i * C::BLOCK_ROWS..(i + 1) * C::BLOCK_ROWS].to_vec(),
-                layout,
-                layers,
-            }));
-            bytes += parker_item_bytes(&item);
-            items.push(item);
-            cursor.blocks += 1;
         }
         let stride = cursor.segment_stride;
         let seg_format = self.codec.segment_format();
-        while !cursor.broken && cursor.segments < cursor.pending.len() && bytes < queue_bytes {
+        while !index_poisoned
+            && !cursor.broken
+            && cursor.segments < cursor.pending.len()
+            && bytes < queue_bytes
+        {
             let k = cursor.segments;
             let Some(key) = draft_segment_key(
                 fp,
@@ -2547,25 +2661,27 @@ impl<C: PrefixCodec> PrefixDisk<C> {
         let Some(&key) = keys(ColdGroup::DFlash2State).last() else {
             return Written::Refused;
         };
-        let draft_chain = keys(ColdGroup::HybridDraft);
         let mut needs: Vec<(ColdCacheKey, ColdGroup)> = keys(ColdGroup::Kv)
             .into_iter()
             .map(|key| (key, ColdGroup::Kv))
             .collect();
         let segments = self.codec.state_segment_count(state);
-        let stride = self.codec.segment_stride();
-        for k in 0..segments {
-            let Some(segment) = draft_segment_key(
-                self.fingerprint,
-                &draft_chain,
-                entry.tokens(),
-                C::BLOCK_ROWS,
-                stride,
-                k,
-            ) else {
-                return Written::Refused;
-            };
-            needs.push((segment, ColdGroup::HybridDraft));
+        if segments > 0 {
+            let draft_chain = keys(ColdGroup::HybridDraft);
+            let stride = self.codec.segment_stride();
+            for k in 0..segments {
+                let Some(segment) = draft_segment_key(
+                    self.fingerprint,
+                    &draft_chain,
+                    entry.tokens(),
+                    C::BLOCK_ROWS,
+                    stride,
+                    k,
+                ) else {
+                    return Written::Refused;
+                };
+                needs.push((segment, ColdGroup::HybridDraft));
+            }
         }
         let label = label_of(entry);
         let Some(layout) = self.lane.layout(row) else {
@@ -2829,6 +2945,19 @@ impl<C: PrefixCodec> PrefixDisk<C> {
         self.chain_ssd_intact_inner(state_key, tokens, keys, salt, row, draft_window)
     }
 
+    fn record_negative_intact_witness(
+        &self,
+        cache_key: (ColdCacheKey, usize, Option<usize>),
+        witness: (ColdGroup, ColdCacheKey),
+    ) {
+        self.intact_cache.borrow_mut().1.remove(&cache_key);
+        let mut neg = self.negative_intact_cache.borrow_mut();
+        if neg.len() >= MAX_NEGATIVE_INTACT_CACHE && !neg.contains_key(&cache_key) {
+            neg.clear();
+        }
+        neg.insert(cache_key, witness);
+    }
+
     /// Pure in-memory check (zero disk I/O) that `state_key` (in
     /// `ColdGroup::DFlash2State`), every KV block of `tokens[..row]` (in
     /// `ColdGroup::Kv`), and any required `HybridDraft` segments for
@@ -2836,8 +2965,11 @@ impl<C: PrefixCodec> PrefixDisk<C> {
     ///
     /// Positive results are memoized per `(state_key, row, draft_window)` at
     /// the `ColdCacheManager::removal_epoch` observed under the single index
-    /// lock acquisition, so repeated eviction checks stay O(1) until a removal
-    /// occurs.
+    /// lock acquisition; negative results memoize the exact first missing
+    /// `(ColdGroup, ColdCacheKey)` witness so repeated checks of degraded
+    /// chains stay O(1) (one `contains_in` lookup, zero SHA-256 hashes) across
+    /// arbitrary epoch changes and automatically re-verify if the witness is
+    /// later re-persisted.
     fn chain_ssd_intact_inner(
         &self,
         state_key: ColdCacheKey,
@@ -2852,6 +2984,18 @@ impl<C: PrefixCodec> PrefixDisk<C> {
             return false;
         }
         let cache_key = (state_key, row, draft_window);
+        // Negative witness fast path: one O(1) index lookup, zero SHA-256
+        // hashes, valid across arbitrary `removal_epoch` and insert changes.
+        let cached_witness = self.negative_intact_cache.borrow().get(&cache_key).copied();
+        if let Some((witness_group, witness_key)) = cached_witness {
+            if !self.manager.contains_in(&witness_key, witness_group) {
+                #[cfg(any(test, feature = "test-hooks"))]
+                self.intact_cache_hits
+                    .set(self.intact_cache_hits.get().saturating_add(1));
+                return false;
+            }
+            self.negative_intact_cache.borrow_mut().remove(&cache_key);
+        }
         let Some(current_epoch) = self.manager.removal_epoch() else {
             return false;
         };
@@ -2871,6 +3015,7 @@ impl<C: PrefixCodec> PrefixDisk<C> {
             .manager
             .contains_in(&state_key, ColdGroup::DFlash2State)
         {
+            self.record_negative_intact_witness(cache_key, (ColdGroup::DFlash2State, state_key));
             return false;
         }
         let line = Lineage {
@@ -2914,22 +3059,29 @@ impl<C: PrefixCodec> PrefixDisk<C> {
             }
             _ => Vec::new(),
         };
-        let Some((ok, epoch)) = self.manager.contains_all_groups(&[
+        let Some((first_missing, epoch)) = self.manager.contains_all_groups_witness(&[
             (ColdGroup::DFlash2State, std::slice::from_ref(&state_key)),
             (ColdGroup::Kv, kv_keys.as_slice()),
             (ColdGroup::HybridDraft, draft_keys.as_slice()),
         ]) else {
             return false;
         };
-        if ok {
-            let mut cache = self.intact_cache.borrow_mut();
-            if epoch != cache.0 {
-                cache.1.clear();
-                cache.0 = epoch;
+        match first_missing {
+            None => {
+                self.negative_intact_cache.borrow_mut().remove(&cache_key);
+                let mut cache = self.intact_cache.borrow_mut();
+                if epoch != cache.0 {
+                    cache.1.clear();
+                    cache.0 = epoch;
+                }
+                cache.1.insert(cache_key);
+                true
             }
-            cache.1.insert(cache_key);
+            Some(witness) => {
+                self.record_negative_intact_witness(cache_key, witness);
+                false
+            }
         }
-        ok
     }
 
     pub(crate) fn chain_whole(
@@ -3075,6 +3227,25 @@ impl<C: PrefixCodec> PrefixDisk<C> {
         adopted
     }
 
+    /// Extra transient host staging bytes [`Self::read_state`] will need right
+    /// now: `0` when the write lane's preallocated `staging` buffer is idle (or
+    /// reclaimed via [`Self::take_landings`]), or `self.lane.bytes` while a
+    /// background state write still holds `staging` in flight.
+    pub(crate) fn read_staging_extra_bytes(
+        &mut self,
+        store: &mut HybridStateStore<C::StoreState>,
+    ) -> u64 {
+        if self.lane.staging.is_none() {
+            let _ = self.take_landings(store);
+        }
+        if self.lane.staging.is_some() {
+            0
+        } else {
+            self.lane.bytes as u64
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn read_state(
         &mut self,
         store: &mut HybridStateStore<C::StoreState>,
@@ -3083,24 +3254,48 @@ impl<C: PrefixCodec> PrefixDisk<C> {
         extra_keys: &[Vec<u64>],
         segment_keys: &[ColdCacheKey],
         bound: u64,
+        overflow_staging_budget: u64,
     ) -> DiskRead<C::DecodedState> {
-        let deadline = Instant::now() + SLOT_WAIT;
-        while self.lane.staging.is_none() {
-            let left = deadline.saturating_duration_since(Instant::now());
-            if left.is_zero() {
-                return DiskRead::Busy;
-            }
-            if let Ok(landing) = self
-                .lane
-                .landed_rx
-                .recv_timeout(left.min(Duration::from_millis(50)))
-            {
-                self.settle_landing(store, landing);
-                self.sync_waiting();
-            }
+        // Reclaim the write lane's staging buffer immediately if a prior write
+        // has already landed.
+        if self.lane.staging.is_none() {
+            let _ = self.take_landings(store);
         }
-        let Some(mut staging) = self.lane.staging.take() else {
-            return DiskRead::Busy;
+        let (mut staging, from_write_lane) = if let Some(buf) = self.lane.staging.take() {
+            (buf, true)
+        } else if overflow_staging_budget >= self.lane.bytes as u64 {
+            // Caller explicitly preflighted transient overflow staging: allocate
+            // fallibly without stalling behind the in-flight state writer.
+            let Some(buf) = try_alloc_zeroed(self.lane.bytes) else {
+                return DiskRead::Busy;
+            };
+            #[cfg(any(test, feature = "test-hooks"))]
+            self.overflow_read_allocs
+                .set(self.overflow_read_allocs.get() + 1);
+            (buf, false)
+        } else {
+            // Caller did not authorize an overflow buffer: never allocate an
+            // unbudgeted second buffer; wait up to slot_wait for the write
+            // lane's staging buffer to land.
+            let deadline = Instant::now() + self.parker.lock().slot_wait();
+            while self.lane.staging.is_none() {
+                let left = deadline.saturating_duration_since(Instant::now());
+                if left.is_zero() {
+                    return DiskRead::Busy;
+                }
+                if let Ok(landing) = self
+                    .lane
+                    .landed_rx
+                    .recv_timeout(left.min(Duration::from_millis(50)))
+                {
+                    self.settle_landing(store, landing);
+                    self.sync_waiting();
+                }
+            }
+            let Some(buf) = self.lane.staging.take() else {
+                return DiskRead::Busy;
+            };
+            (buf, true)
         };
         let stride = self.codec.segment_stride();
         let seg_format = self.codec.segment_format();
@@ -3186,7 +3381,11 @@ impl<C: PrefixCodec> PrefixDisk<C> {
                 }
             }
         })();
-        self.lane.staging = Some(staging);
+        if from_write_lane {
+            self.lane.staging = Some(staging);
+        } else {
+            drop(staging);
+        }
         match read {
             InnerRead::State(state) => DiskRead::State(state),
             InnerRead::Io => DiskRead::Io,
@@ -3227,5 +3426,609 @@ impl<C: PrefixCodec> Drop for PrefixDisk<C> {
         slot.items.clear();
         slot.item_bytes = 0;
         slot.pinned_blocks = 0;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::path::PathBuf;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicU64, Ordering};
+    use std::time::{Duration, Instant};
+
+    use mlx_paged_attn::{
+        ColdCacheBlock, ColdCacheFingerprint, ColdCacheKey, ColdCacheLayout, ColdCacheManager,
+        ColdGroup, ColdLayerBlock, ColdObject,
+    };
+    use napi::Result;
+
+    use super::{
+        Blocks, DiskRead, DiskTelemetry, FlushPolicy, Landed, PrefixCodec, PrefixDisk,
+        TOP_UP_PROBE_BATCH, try_alloc_zeroed,
+    };
+    use crate::disk_tier::store::{HybridStateStore, Lineage, StateBytes, StateClass};
+    use crate::disk_tier::{CacheDisk, DiskTierOptions, PersistentIdentity, open_disk_tier};
+
+    static TEST_DIR_SEQ: AtomicU64 = AtomicU64::new(0);
+
+    fn temp_dir(label: &str) -> PathBuf {
+        let seq = TEST_DIR_SEQ.fetch_add(1, Ordering::Relaxed);
+        let dir = std::env::temp_dir().join(format!(
+            "mlx-prefix-disk-{label}-{}-{seq}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    struct DummyState(u64);
+
+    impl StateBytes for DummyState {
+        fn state_bytes(&self) -> u64 {
+            self.0
+        }
+    }
+
+    struct DummyCodec;
+
+    impl PrefixCodec for DummyCodec {
+        type StoreState = DummyState;
+        type DecodedState = Vec<u8>;
+        type Segment = Vec<u8>;
+
+        const BLOCK_ROWS: usize = 4;
+        const THREAD_NAME: &'static str = "unit-prefix-parker";
+        const LOG_PREFIX: &'static str = "unit_prefix_disk";
+        const EXTEND_CURSOR: bool = true;
+        const FLUSH_POLICY: FlushPolicy = FlushPolicy::DrainCursorsStrict;
+        const COUNT_ON_TIER_BYTES: bool = false;
+
+        fn spans(&self) -> Vec<u64> {
+            vec![16]
+        }
+
+        fn geometry(&self) -> String {
+            "unit-dummy-16".to_string()
+        }
+
+        fn has_draft(&self) -> bool {
+            false
+        }
+
+        fn segment_stride(&self) -> usize {
+            4
+        }
+
+        fn segment_format(&self) -> u32 {
+            1
+        }
+
+        fn state_matches_lane(&self, _: &DummyState, _: usize) -> bool {
+            true
+        }
+
+        fn state_segment_count(&self, _: &DummyState) -> usize {
+            0
+        }
+
+        fn expected_segment_count(&self, _: usize, _: usize) -> usize {
+            0
+        }
+
+        fn encode_state_into(&self, _: &DummyState, into: &mut [u8]) -> Result<bool> {
+            into.fill(0x5A);
+            Ok(true)
+        }
+
+        fn decode_state(&self, bytes: &[u8], _: usize, _: Vec<Vec<u8>>) -> Option<Vec<u8>> {
+            (bytes.len() == 16 && bytes.iter().all(|&b| b == 0x5A)).then(|| bytes.to_vec())
+        }
+
+        fn encode_segment(&self, _: usize, _: &Vec<u8>) -> Result<Option<Vec<u8>>> {
+            Ok(None)
+        }
+
+        fn decode_segment(&self, _: &[u8]) -> Option<Vec<u8>> {
+            None
+        }
+    }
+
+    struct FixedBlocks {
+        bytes_per_block: usize,
+    }
+
+    impl Blocks for FixedBlocks {
+        fn begin(&mut self, _: &[u32]) -> bool {
+            true
+        }
+
+        fn block(&mut self, i: usize, _: u64) -> Option<Vec<ColdLayerBlock>> {
+            Some(vec![ColdLayerBlock {
+                keys: vec![(i as u8).wrapping_add(1); self.bytes_per_block],
+                values: Vec::new(),
+            }])
+        }
+
+        fn layout(&self, layers: &[ColdLayerBlock]) -> Option<ColdCacheLayout> {
+            let first = layers.first()?;
+            Some(ColdCacheLayout {
+                block_size: DummyCodec::BLOCK_ROWS as u32,
+                num_layers: layers.len() as u32,
+                num_kv_heads: 1,
+                head_size: 4,
+                cache_dtype: "Float16".to_string(),
+                key_bytes_per_layer: first.keys.len(),
+                value_bytes_per_layer: first.values.len(),
+            })
+        }
+    }
+
+    struct SharedPinCappedBlocks {
+        max_pinned: usize,
+        begin_calls: usize,
+    }
+
+    impl Blocks for SharedPinCappedBlocks {
+        fn begin(&mut self, _: &[u32]) -> bool {
+            self.begin_calls += 1;
+            true
+        }
+
+        fn block(&mut self, _: usize, _: u64) -> Option<Vec<ColdLayerBlock>> {
+            panic!("shared pin capped test must not fall back to synchronous block copy");
+        }
+
+        fn supports_shared_pin(&self) -> bool {
+            true
+        }
+
+        fn max_pinned_blocks(&self) -> usize {
+            self.max_pinned
+        }
+    }
+
+    fn open_unit_disk(dir: &std::path::Path, ns: &str) -> PrefixDisk<DummyCodec> {
+        let opts = DiskTierOptions {
+            cache_disk: CacheDisk::Bytes(64 << 20),
+            persistent: true,
+            cache_dir: Some(dir.join("cache")),
+            temp_root: Some(dir.join("tmp")),
+        };
+        let fp = ColdCacheFingerprint::from_components([ns.as_bytes()]);
+        let tier = open_disk_tier(
+            &opts,
+            || {
+                Some(PersistentIdentity {
+                    namespace: ns.to_string(),
+                    state: fp,
+                    kv: fp,
+                })
+            },
+            16,
+        )
+        .unwrap();
+        let telemetry = Arc::new(DiskTelemetry::default());
+        let mut disk = PrefixDisk::open_inner(tier, telemetry, DummyCodec).unwrap();
+        disk.minimum = DummyCodec::BLOCK_ROWS;
+        disk.delay = Duration::ZERO;
+        disk
+    }
+
+    #[test]
+    fn try_alloc_zeroed_handles_impossible_and_small_sizes() {
+        assert!(try_alloc_zeroed(usize::MAX).is_none());
+        assert_eq!(try_alloc_zeroed(16), Some(vec![0u8; 16]));
+    }
+
+    #[test]
+    fn read_state_requires_explicit_overflow_budget_when_write_lane_busy() {
+        let dir = temp_dir("overflow-budget");
+        let mut disk = open_unit_disk(&dir, "0123456789abcdef0123456789abcdef");
+        // Keep the wait-and-Busy check fast while exercising the real wait path.
+        disk.parker.lock().slot_wait = Some(Duration::from_millis(25));
+
+        let mut store = HybridStateStore::new(DummyCodec::BLOCK_ROWS as u32);
+        let tokens = [1u32, 2, 3, 4];
+        let id = store
+            .insert(
+                Lineage {
+                    tokens: &tokens,
+                    extra_keys: &[],
+                    salt: 0,
+                },
+                DummyState(16),
+                StateClass::Ordinary,
+            )
+            .unwrap()
+            .id;
+
+        // Write one valid state to SSD and settle it so `key` is readable.
+        disk.published_with_head_inner(&store, 1, tokens.len(), None, Some(id), false);
+        let mut no_blocks = FixedBlocks {
+            bytes_per_block: 32,
+        };
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while Instant::now() < deadline
+            && store
+                .get(id)
+                .and_then(|e| e.disk())
+                .is_none_or(|d| !d.landed)
+        {
+            disk.step_now_inner(&mut store, &mut no_blocks);
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        let key = store.get(id).unwrap().disk().unwrap().key;
+        assert!(disk.lane.staging.is_some());
+
+        // Hold `lane.staging` externally to simulate an in-flight state write.
+        let held_staging = disk.lane.staging.take().unwrap();
+        let lane_bytes = disk.lane.bytes as u64;
+        assert_eq!(lane_bytes, 16);
+
+        // 1. Caller passes budget == 0 (e.g. `hy_v4_flash`): must NOT allocate
+        //    an overflow buffer, waits slot_wait, and returns `DiskRead::Busy`.
+        let res = disk.read_state(&mut store, key, tokens.len(), &[], &[], 1 << 20, 0);
+        assert!(matches!(res, DiskRead::Busy));
+        assert_eq!(
+            disk.overflow_read_allocs.get(),
+            0,
+            "budget == 0 must never allocate an unbudgeted overflow buffer"
+        );
+        assert!(disk.lane.staging.is_none());
+
+        // 2. Partial budget (< lane.bytes) must also refuse overflow allocation.
+        let res = disk.read_state(
+            &mut store,
+            key,
+            tokens.len(),
+            &[],
+            &[],
+            1 << 20,
+            lane_bytes - 1,
+        );
+        assert!(matches!(res, DiskRead::Busy));
+        assert_eq!(
+            disk.overflow_read_allocs.get(),
+            0,
+            "budget < lane.bytes must never allocate an unbudgeted overflow buffer"
+        );
+
+        // 3. Caller explicitly passes `overflow_staging_budget >= lane.bytes`:
+        //    restores immediately via transient overflow buffer without stalling
+        //    and drops the overflow buffer leaving `lane.staging == None`.
+        let started = Instant::now();
+        let res = disk.read_state(&mut store, key, tokens.len(), &[], &[], 1 << 20, lane_bytes);
+        let elapsed = started.elapsed();
+        match res {
+            DiskRead::State(bytes) => assert_eq!(bytes, vec![0x5A; 16]),
+            other => panic!(
+                "budgeted read_state must succeed via transient buffer, got {:?}",
+                std::mem::discriminant(&other)
+            ),
+        }
+        assert_eq!(disk.overflow_read_allocs.get(), 1);
+        assert!(
+            elapsed < Duration::from_secs(1),
+            "budgeted overflow read_state must not stall behind writer ({elapsed:?})"
+        );
+        assert!(
+            disk.lane.staging.is_none(),
+            "transient overflow buffer must be dropped, not stored into lane.staging"
+        );
+
+        // 4. With budget == 0, if the write lands while waiting on `landed_rx`,
+        //    `read_state` reclaims `lane.staging` with zero overflow allocation
+        //    and restores `lane.staging` on exit.
+        disk.parker.lock().slot_wait = Some(Duration::from_secs(2));
+        let tx = disk.lane.landed_tx.clone();
+        let sender = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(15));
+            let _ = tx.send(Landed::State {
+                key,
+                ok: true,
+                payload: held_staging,
+            });
+        });
+        let res = disk.read_state(&mut store, key, tokens.len(), &[], &[], 1 << 20, 0);
+        sender.join().unwrap();
+        match res {
+            DiskRead::State(bytes) => assert_eq!(bytes, vec![0x5A; 16]),
+            other => panic!(
+                "read_state with budget == 0 must succeed once write lands, got {:?}",
+                std::mem::discriminant(&other)
+            ),
+        }
+        assert_eq!(
+            disk.overflow_read_allocs.get(),
+            1,
+            "reclaiming landed write-lane buffer must not allocate an overflow buffer"
+        );
+        assert!(
+            disk.lane.staging.is_some(),
+            "write-lane staging buffer must be restored after read_state"
+        );
+
+        drop(disk);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn top_up_inner_bounds_probing_under_pin_and_queue_backpressure() {
+        let dir = temp_dir("top-up-backpressure");
+        let mut disk = open_unit_disk(&dir, "fedcba9876543210fedcba9876543210");
+        // Pause parker draining so queue/pin state stays deterministic.
+        disk.parker.lock().hold = true;
+
+        let total_blocks = TOP_UP_PROBE_BATCH * 4; // 1024 blocks >> 256 batch
+        let tokens: Vec<u32> = (0..(total_blocks * DummyCodec::BLOCK_ROWS) as u32).collect();
+        let extra_keys: Vec<Vec<u64>> = vec![Vec::new(); total_blocks];
+        let hot: Vec<u64> = (1..=total_blocks as u64).collect();
+        let store = HybridStateStore::new(DummyCodec::BLOCK_ROWS as u32);
+
+        disk.start_inner(1, &tokens, &extra_keys, &hot, 0, DummyCodec::BLOCK_ROWS);
+        disk.published_with_head_inner(&store, 1, tokens.len(), None, None, false);
+
+        // --- Part 1: Shared-pin backpressure (`pinned >= max_pinned`, `!force`) ---
+        // Simulate pinned slots full: repeated retries while head key is missing
+        // must probe only 1 key per call (O(1)), not the remaining 1024-key suffix.
+        disk.parker.lock().pinned_blocks = 2;
+        let mut pin_source = SharedPinCappedBlocks {
+            max_pinned: 2,
+            begin_calls: 0,
+        };
+        for retry in 1..=10 {
+            disk.top_up_inner(1, &mut pin_source, false, false);
+            assert_eq!(
+                disk.cursors.get(&1).unwrap().blocks,
+                0,
+                "cursor must stay at first un-queued missing key"
+            );
+            assert_eq!(
+                disk.top_up_probe_keys.get(),
+                retry,
+                "each pin-capped retry on a missing head must probe exactly 1 key"
+            );
+            assert_eq!(disk.top_up_probe_batches.get(), retry);
+        }
+        assert_eq!(
+            pin_source.begin_calls, 0,
+            "pin-capped retries must not call source.begin()"
+        );
+
+        // Land the first 300 blocks (> TOP_UP_PROBE_BATCH) onto SSD while still
+        // pin-capped: one top_up call should probe 1 key (present) then expand
+        // to TOP_UP_PROBE_BATCH chunks, stopping at block 300 without scanning
+        // the rest of the 1024-block chain.
+        let landed_count = TOP_UP_PROBE_BATCH + 44; // 300
+        let layout = ColdCacheLayout {
+            block_size: DummyCodec::BLOCK_ROWS as u32,
+            num_layers: 1,
+            num_kv_heads: 1,
+            head_size: 4,
+            cache_dtype: "Float16".to_string(),
+            key_bytes_per_layer: 16,
+            value_bytes_per_layer: 0,
+        };
+        let keys_to_land: Vec<_> = disk.cursors.get(&1).unwrap().cold[..landed_count].to_vec();
+        for (i, key) in keys_to_land.into_iter().enumerate() {
+            let block = ColdObject::Block(ColdCacheBlock {
+                key,
+                fingerprint: disk.fingerprint,
+                tokens: tokens[i * DummyCodec::BLOCK_ROWS..(i + 1) * DummyCodec::BLOCK_ROWS]
+                    .to_vec(),
+                layout: layout.clone(),
+                layers: vec![ColdLayerBlock {
+                    keys: vec![1u8; 16],
+                    values: Vec::new(),
+                }],
+            });
+            assert!(
+                disk.manager
+                    .offer(block, Instant::now() + Duration::from_secs(5))
+                    .unwrap()
+                    .is_none()
+            );
+        }
+        assert!(disk.manager.drain(Duration::from_secs(5)));
+
+        disk.top_up_probe_keys.set(0);
+        disk.top_up_probe_batches.set(0);
+        disk.top_up_inner(1, &mut pin_source, false, false);
+        assert_eq!(
+            disk.cursors.get(&1).unwrap().blocks,
+            landed_count,
+            "cursor must advance across newly-landed blocks and stop at the first missing key"
+        );
+        // 1 (head probe) + 256 (batch 1: all present) + 256 (batch 2: hits missing at 300)
+        assert_eq!(
+            disk.top_up_probe_keys.get(),
+            1 + TOP_UP_PROBE_BATCH * 2,
+            "must probe in bounded TOP_UP_PROBE_BATCH chunks rather than scanning all {total_blocks} keys"
+        );
+        assert_eq!(disk.top_up_probe_batches.get(), 3);
+
+        // Subsequent retries while still pin-capped drop right back to 1 key/call.
+        disk.top_up_probe_keys.set(0);
+        for retry in 1..=5 {
+            disk.top_up_inner(1, &mut pin_source, false, false);
+            assert_eq!(disk.cursors.get(&1).unwrap().blocks, landed_count);
+            assert_eq!(disk.top_up_probe_keys.get(), retry);
+        }
+
+        // --- Part 2: Tight `queue_bytes` backpressure (`use_shared_pin == false`) ---
+        disk.parker.lock().pinned_blocks = 0;
+        disk.queue_bytes = 64; // fits 2 blocks of 32 bytes each
+        let mut fixed = FixedBlocks {
+            bytes_per_block: 32,
+        };
+        disk.top_up_probe_keys.set(0);
+        disk.top_up_probe_batches.set(0);
+        disk.top_up_inner(1, &mut fixed, false, false);
+        assert_eq!(
+            disk.cursors.get(&1).unwrap().blocks,
+            landed_count + 2,
+            "tight queue_bytes must enqueue 2 blocks and stop at the first un-queued key"
+        );
+        assert_eq!(
+            disk.top_up_probe_keys.get(),
+            TOP_UP_PROBE_BATCH,
+            "must probe at most one TOP_UP_PROBE_BATCH instead of the remaining 724-key suffix"
+        );
+        assert_eq!(disk.top_up_probe_batches.get(), 1);
+
+        // Retrying while `item_bytes >= queue_bytes` must exit with 0 probes.
+        disk.top_up_probe_keys.set(0);
+        for _ in 0..5 {
+            disk.top_up_inner(1, &mut fixed, false, false);
+            assert_eq!(disk.cursors.get(&1).unwrap().blocks, landed_count + 2);
+            assert_eq!(disk.top_up_probe_keys.get(), 0);
+        }
+
+        disk.parker.lock().hold = false;
+        drop(disk);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn top_up_inner_reprobes_batch_remainder_after_concurrent_eviction() {
+        struct EvictingBlocks {
+            manager: Arc<ColdCacheManager>,
+            evict_on_block: Option<(usize, ColdCacheKey)>,
+            copied: Vec<usize>,
+        }
+
+        impl Blocks for EvictingBlocks {
+            fn begin(&mut self, _: &[u32]) -> bool {
+                true
+            }
+
+            fn block(&mut self, i: usize, _: u64) -> Option<Vec<ColdLayerBlock>> {
+                if let Some((trigger, key)) = self.evict_on_block
+                    && trigger == i
+                {
+                    assert!(
+                        self.manager.remove(&key),
+                        "expected pre-landed later key to be evicted during blocking copy"
+                    );
+                    self.evict_on_block = None;
+                }
+                self.copied.push(i);
+                Some(vec![ColdLayerBlock {
+                    keys: vec![(i as u8).wrapping_add(1); 16],
+                    values: Vec::new(),
+                }])
+            }
+
+            fn layout(&self, layers: &[ColdLayerBlock]) -> Option<ColdCacheLayout> {
+                let first = layers.first()?;
+                Some(ColdCacheLayout {
+                    block_size: DummyCodec::BLOCK_ROWS as u32,
+                    num_layers: layers.len() as u32,
+                    num_kv_heads: 1,
+                    head_size: 4,
+                    cache_dtype: "Float16".to_string(),
+                    key_bytes_per_layer: first.keys.len(),
+                    value_bytes_per_layer: first.values.len(),
+                })
+            }
+        }
+
+        let dir = temp_dir("top-up-reprobe-eviction");
+        let mut disk = open_unit_disk(&dir, "11223344556677889900aabbccddeeff");
+        disk.parker.lock().hold = true;
+
+        let total_blocks = 6;
+        let tokens: Vec<u32> = (0..(total_blocks * DummyCodec::BLOCK_ROWS) as u32).collect();
+        let extra_keys: Vec<Vec<u64>> = vec![Vec::new(); total_blocks];
+        let hot: Vec<u64> = (1..=total_blocks as u64).collect();
+        let store = HybridStateStore::new(DummyCodec::BLOCK_ROWS as u32);
+
+        disk.start_inner(1, &tokens, &extra_keys, &hot, 0, DummyCodec::BLOCK_ROWS);
+        disk.published_with_head_inner(&store, 1, tokens.len(), None, None, false);
+
+        // Pre-land blocks 2..6 onto SSD while leaving blocks 0 and 1 missing,
+        // all within a single `TOP_UP_PROBE_BATCH` (6 < 256).
+        let layout = ColdCacheLayout {
+            block_size: DummyCodec::BLOCK_ROWS as u32,
+            num_layers: 1,
+            num_kv_heads: 1,
+            head_size: 4,
+            cache_dtype: "Float16".to_string(),
+            key_bytes_per_layer: 16,
+            value_bytes_per_layer: 0,
+        };
+        let keys = disk.cursors.get(&1).unwrap().cold.clone();
+        for (i, &key) in keys.iter().enumerate().skip(2) {
+            let block = ColdObject::Block(ColdCacheBlock {
+                key,
+                fingerprint: disk.fingerprint,
+                tokens: tokens[i * DummyCodec::BLOCK_ROWS..(i + 1) * DummyCodec::BLOCK_ROWS]
+                    .to_vec(),
+                layout: layout.clone(),
+                layers: vec![ColdLayerBlock {
+                    keys: vec![(i as u8).wrapping_add(1); 16],
+                    values: Vec::new(),
+                }],
+            });
+            assert!(
+                disk.manager
+                    .offer(block, Instant::now() + Duration::from_secs(5))
+                    .unwrap()
+                    .is_none()
+            );
+        }
+        assert!(disk.manager.drain(Duration::from_secs(5)));
+
+        // Copying block 0 evicts block 4 (which was `true` in the initial batch
+        // snapshot). `top_up_inner` must notice `removal_epoch` advanced, break
+        // out of the stale batch, re-probe 1..6, and copy block 4 instead of
+        // skipping past it.
+        let mut source = EvictingBlocks {
+            manager: Arc::clone(&disk.manager),
+            evict_on_block: Some((0, keys[4])),
+            copied: Vec::new(),
+        };
+        disk.top_up_probe_keys.set(0);
+        disk.top_up_probe_batches.set(0);
+        disk.top_up_inner(1, &mut source, false, false);
+
+        assert_eq!(
+            source.copied,
+            vec![0, 1, 4],
+            "top_up_inner must re-probe after concurrent eviction and copy evicted block 4"
+        );
+        assert_eq!(
+            disk.cursors.get(&1).unwrap().blocks,
+            total_blocks,
+            "cursor must advance across all 6 blocks after re-probing"
+        );
+        assert_eq!(
+            disk.top_up_probe_batches.get(),
+            2,
+            "must run 1 initial probe batch plus 1 re-probe batch after eviction"
+        );
+
+        // Release parker hold and drain to confirm all 6 blocks (including
+        // re-copied block 4) land cleanly on SSD.
+        {
+            let mut slot = disk.parker.lock();
+            slot.hold = false;
+            disk.parker.wake.notify_all();
+        }
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while Instant::now() < deadline && disk.parker.lock().item_bytes > 0 {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(disk.manager.drain(Duration::from_secs(5)));
+        let (present, _) = disk.manager.contains_many_in(ColdGroup::Kv, &keys).unwrap();
+        assert_eq!(
+            present,
+            vec![true; total_blocks],
+            "all 6 blocks including concurrently-evicted block 4 must be present on SSD"
+        );
+
+        drop(disk);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

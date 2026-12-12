@@ -1056,6 +1056,11 @@ fn codex_p1_abort_and_cancelled_prefill_drain_gpu_before_release() {
         .unwrap();
     let dirty_pool_write_ctx = if direct_short_prefill {
         "qwen4::prefill_device_routes::direct"
+    } else if mlx_core::models::qwen4_exp::cuda_qwen4_fast_enabled()
+        && dirty_inner.decoder.weights.plan.direct
+        && !dirty_inner.has_mtp
+    {
+        "qwen4::decoder::logits"
     } else {
         "paged_kv_async_pool_writes"
     };
