@@ -4662,10 +4662,9 @@ fn qwen4_moe_nvfp4_prefill_i512_lpt_and_oob_parity() {
         // Case 3 (reusing workspace after valid call): OOB top_ids at M=64 (Regime 3)
         let m_oob = 64usize;
         let x_oob = bf16_array(&vec![0.5f32; m_oob * H], &[m_oob as i64, H as i64]);
-        let mut oob_ids = vec![0u32; m_oob * K];
-        for p in 0..m_oob * K {
-            oob_ids[p] = if p % 2 == 0 { E as u32 } else { u32::MAX };
-        }
+        let oob_ids: Vec<u32> = (0..m_oob * K)
+            .map(|p| if p % 2 == 0 { E as u32 } else { u32::MAX })
+            .collect();
         let ids_oob = MxArray::from_uint32(&oob_ids, &[m_oob as i64, K as i64]).unwrap();
         let w_oob =
             MxArray::from_float32(&vec![1.0f32; m_oob * K], &[m_oob as i64, K as i64]).unwrap();

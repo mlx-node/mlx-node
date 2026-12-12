@@ -4335,8 +4335,8 @@ mod tests {
         assert_eq!(adapter_b.block_table().unwrap().block_ids(), a_ids);
         assert_eq!(
             adapter_b.block_table().unwrap().physical_revision(),
-            a_ids.len() as u64,
-            "B's request-owned table must record each shared block attachment"
+            1,
+            "B's request-owned table must record the shared prefix batch attachment"
         );
     }
 

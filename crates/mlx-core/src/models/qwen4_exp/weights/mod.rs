@@ -3008,10 +3008,6 @@ impl Store {
     /// and KV pool setup succeed so rejected loads submit zero I/O and warmup
     /// never competes with initial weight loading.
     pub(super) fn maybe_start_safe_ple_prewarm(&self) {
-        #[cfg(not(any(windows, all(unix, not(target_os = "macos")))))]
-        {
-            return;
-        }
         #[cfg(any(windows, all(unix, not(target_os = "macos"))))]
         {
             if self.gguf {
