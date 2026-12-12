@@ -145,7 +145,13 @@ static bool gated_delta_kernel_impl(
         // Build input list
         std::vector<array> inputs = {q_arr, k_arr, v_arr, g_arr, beta_arr, state_arr, T_arr};
         if (has_mask) {
-            inputs.push_back(*reinterpret_cast<array*>(mask_handle));
+            auto& mask_arr = *reinterpret_cast<array*>(mask_handle);
+            if (mask_arr.ndim() != 2 || mask_arr.shape(0) != B || mask_arr.shape(1) != T ||
+                mask_arr.dtype() != mlx::core::bool_) {
+                throw std::invalid_argument(
+                    "mlx_gated_delta_kernel: mask must be a bool array of shape [B, T]");
+            }
+            inputs.push_back(mask_arr);
         }
 
         // Template args: InT (activation dtype), StT (state dtype), Dk, Dv, Hk, Hv

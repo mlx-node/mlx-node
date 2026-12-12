@@ -1868,6 +1868,14 @@ impl<'a> ClairicEngine<'a> {
                         }
                         let choice = choices[slot];
                         let choice_lp = choice_lps[slot];
+                        let row_bm = &flat_bitmask[slot * mask_words..(slot + 1) * mask_words];
+                        check_selected_token_finite(
+                            choice_lp,
+                            row_bm,
+                            grammar_vocab,
+                            step,
+                            &tasks[orig].id,
+                        )?;
                         tokens[orig].push(choice);
                         token_logprobs[orig].push((choice_lp, choice));
 
@@ -1932,6 +1940,13 @@ impl<'a> ClairicEngine<'a> {
                         if done[orig] {
                             continue;
                         }
+                        check_selected_token_finite(
+                            choice_lp,
+                            row_bm,
+                            grammar_vocab,
+                            step,
+                            &tasks[orig].id,
+                        )?;
                         tokens[orig].push(choice);
                         token_logprobs[orig].push((choice_lp, choice));
 
@@ -2105,6 +2120,13 @@ impl<'a> ClairicEngine<'a> {
                     if done[row] {
                         continue;
                     }
+                    check_selected_token_finite(
+                        choice_lp,
+                        &bitmasks[row],
+                        grammar_vocab,
+                        step,
+                        &tasks[row].id,
+                    )?;
 
                     tokens[row].push(choice);
                     token_logprobs[row].push((choice_lp, choice));
@@ -2375,6 +2397,64 @@ fn extract_json_on_inner_impl(
 // =============================================================================
 // Pure helpers
 // =============================================================================
+
+fn bitmask_has_allowed_token(bitmask: &[u32], vocab_size: usize) -> bool {
+    let full_words = vocab_size / 32;
+    let rem = vocab_size % 32;
+    if bitmask.iter().take(full_words).any(|&word| word != 0) {
+        return true;
+    }
+    if rem > 0
+        && let Some(&tail) = bitmask.get(full_words)
+    {
+        let tail_mask = (1u32 << rem) - 1;
+        return (tail & tail_mask) != 0;
+    }
+    false
+}
+
+#[cfg(not(feature = "test-hooks"))]
+fn check_selected_token_finite(
+    choice_lp: f32,
+    row_bitmask: &[u32],
+    grammar_vocab: usize,
+    step: usize,
+    task_id: &str,
+) -> Result<()> {
+    check_selected_token_finite_inner(choice_lp, row_bitmask, grammar_vocab, step, task_id)
+}
+
+#[cfg(feature = "test-hooks")]
+#[doc(hidden)]
+pub fn check_selected_token_finite(
+    choice_lp: f32,
+    row_bitmask: &[u32],
+    grammar_vocab: usize,
+    step: usize,
+    task_id: &str,
+) -> Result<()> {
+    check_selected_token_finite_inner(choice_lp, row_bitmask, grammar_vocab, step, task_id)
+}
+
+fn check_selected_token_finite_inner(
+    choice_lp: f32,
+    row_bitmask: &[u32],
+    grammar_vocab: usize,
+    step: usize,
+    task_id: &str,
+) -> Result<()> {
+    if choice_lp.is_finite() {
+        return Ok(());
+    }
+    if !bitmask_has_allowed_token(row_bitmask, grammar_vocab) {
+        return Err(inference_error(format!(
+            "Grammar produced an empty allowed-token mask at step {step} for task {task_id:?}"
+        )));
+    }
+    Err(inference_error(format!(
+        "No grammar-allowed token had a finite logit at step {step} for task {task_id:?}"
+    )))
+}
 
 /// Run the fused CUDA constrained-selection kernel over `[B, logits_vocab]`
 /// logits (`bf16 | f16 | f32`), optional `[B, mask_words]` `uint32` grammar

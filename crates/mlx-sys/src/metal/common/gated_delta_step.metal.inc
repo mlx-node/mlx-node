@@ -70,7 +70,13 @@ R"(
             if (thread_index_in_simdgroup == 0) {
               y[dv_idx] = static_cast<InT>(out);
             }
+#if HAS_MASK
+          } else if (thread_index_in_simdgroup == 0) {
+            y[dv_idx] = static_cast<InT>(0.0f);
           }
+#else
+          }
+#endif
           // Increment data pointers to next time step
           q_ += Hk * Dk;
           k_ += Hk * Dk;
