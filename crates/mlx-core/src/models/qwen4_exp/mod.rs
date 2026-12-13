@@ -2144,6 +2144,11 @@ impl Qwen4ExpModel {
                                         }
                                     }
                                 };
+                            // Default `auto` mode streams GGUF PLE through
+                            // `PlePool` + bounded `PleRowCache`, so
+                            // `gguf_ple_pin_candidate_bytes()` returns `0`
+                            // unless full-table pinning was explicitly opted in
+                            // via `MLX_QWEN4_PLE_PIN=1`.
                             let candidate_ple = decoder.weights.gguf_ple_pin_candidate_bytes();
                             if candidate_ple > 0 {
                                 let is_unified = crate::accelerator::caps().is_unified_memory;
