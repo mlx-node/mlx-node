@@ -203,7 +203,18 @@ impl QwenImageProcessor {
         std::thread::scope(|scope| {
             let mut handles = Vec::with_capacity(max_workers - 1);
             for _ in 0..(max_workers - 1) {
-                handles.push(scope.spawn(worker));
+                match std::thread::Builder::new()
+                    .name("qwen-img-proc".into())
+                    .spawn_scoped(scope, worker)
+                {
+                    Ok(handle) => handles.push(handle),
+                    Err(err) => {
+                        tracing::debug!(
+                            "qwen vision image worker spawn failed ({err}); draining on calling thread"
+                        );
+                        break;
+                    }
+                }
             }
             let main_res = worker();
             match main_res {

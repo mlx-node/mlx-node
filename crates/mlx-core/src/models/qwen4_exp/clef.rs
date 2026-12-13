@@ -18,6 +18,143 @@ use std::{
 
 /// Cache trim threshold after a Clef-2 decision, matching Clef-1 (`qwen3_5`).
 const CLEF_CLEAR_CACHE_THRESHOLD_BYTES: u64 = 512 * 1024 * 1024;
+/// Desired upfront BF16 paged KV pool blocks for Clef-2 (~82 MiB for 16K ctx).
+const CLEF2_POOL_DESIRED_INITIAL_BLOCKS: u32 = 128;
+/// Minimum useful BF16 paged KV pool runway (~10 MiB); below this headroom,
+/// Clef-2 falls back cleanly to flat KV.
+const CLEF2_POOL_MIN_RUNWAY_BLOCKS: u32 = 16;
+
+/// Size Clef-2's upfront BF16 paged KV pool blocks against available device
+/// headroom. Returns `None` when headroom cannot cover the minimum runway so
+/// `State::open` falls back cleanly to flat KV.
+pub fn plan_clef2_pool_initial_blocks(
+    max_blocks: u32,
+    bytes_per_block: u64,
+    available_headroom_bytes: u64,
+) -> Option<u32> {
+    if max_blocks == 0 || bytes_per_block == 0 {
+        return None;
+    }
+    let desired = max_blocks.min(CLEF2_POOL_DESIRED_INITIAL_BLOCKS);
+    let min_runway = max_blocks.min(CLEF2_POOL_MIN_RUNWAY_BLOCKS);
+    let affordable = available_headroom_bytes / bytes_per_block;
+    if affordable < u64::from(min_runway) {
+        return None;
+    }
+    Some(affordable.clamp(u64::from(min_runway), u64::from(desired)) as u32)
+}
+
+fn decode_image_misses(
+    miss_indices: &[usize],
+    raw: &[Vec<u8>],
+    rotations: &[u16],
+    dims: &[(u32, u32)],
+    max_pixels: usize,
+    cancelled: &AtomicBool,
+    decoded: &mut [Option<DynamicImage>],
+) -> Result<()> {
+    if miss_indices.len() <= 1 {
+        for &idx in miss_indices {
+            check_cancel(cancelled)?;
+            let rgb = decode_image_to_rgb(&raw[idx], rotations[idx], max_pixels)?;
+            if rgb.dimensions() != dims[idx] {
+                return Err(encoding::invalid("image dimensions do not match header"));
+            }
+            decoded[idx] = Some(DynamicImage::ImageRgb8(rgb));
+        }
+        return Ok(());
+    }
+
+    check_cancel(cancelled)?;
+    let worker_count = miss_indices.len().min(
+        std::thread::available_parallelism()
+            .map(usize::from)
+            .unwrap_or(4)
+            .clamp(2, 8),
+    );
+    let next_slot = std::sync::atomic::AtomicUsize::new(0);
+    let mut slot_results: Vec<Option<Result<DynamicImage>>> =
+        (0..miss_indices.len()).map(|_| None).collect();
+    let mut worker_panicked = false;
+
+    let worker = || -> Vec<(usize, Result<DynamicImage>)> {
+        let mut local = Vec::new();
+        loop {
+            let slot = next_slot.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            if slot >= miss_indices.len() {
+                break;
+            }
+            if let Err(err) = check_cancel(cancelled) {
+                local.push((slot, Err(err)));
+                break;
+            }
+            let idx = miss_indices[slot];
+            let res = decode_image_to_rgb(&raw[idx], rotations[idx], max_pixels).and_then(|rgb| {
+                if rgb.dimensions() != dims[idx] {
+                    Err(encoding::invalid("image dimensions do not match header"))
+                } else {
+                    Ok(DynamicImage::ImageRgb8(rgb))
+                }
+            });
+            local.push((slot, res));
+        }
+        local
+    };
+
+    std::thread::scope(|scope| {
+        let helper_count = worker_count.saturating_sub(1);
+        let mut handles = Vec::with_capacity(helper_count);
+        for _ in 0..helper_count {
+            match std::thread::Builder::new()
+                .name("clef2-img-dec".into())
+                .spawn_scoped(scope, worker)
+            {
+                Ok(handle) => handles.push(handle),
+                Err(err) => {
+                    tracing::debug!(
+                        "clef2 image decode worker spawn failed ({err}); draining on calling thread"
+                    );
+                    break;
+                }
+            }
+        }
+        for (slot, res) in worker() {
+            slot_results[slot] = Some(res);
+        }
+        for handle in handles {
+            match handle.join() {
+                Ok(local) => {
+                    for (slot, res) in local {
+                        slot_results[slot] = Some(res);
+                    }
+                }
+                Err(_) => {
+                    worker_panicked = true;
+                }
+            }
+        }
+    });
+
+    for (slot, maybe_res) in slot_results.into_iter().enumerate() {
+        let res = maybe_res.ok_or_else(|| {
+            check_cancel(cancelled).err().unwrap_or_else(|| {
+                if worker_panicked {
+                    Error::from_reason("clef2 image decode worker thread panicked")
+                } else {
+                    encoding::invalid("image payload is invalid")
+                }
+            })
+        })?;
+        decoded[miss_indices[slot]] = Some(res?);
+    }
+    if worker_panicked {
+        return Err(Error::from_reason(
+            "clef2 image decode worker thread panicked",
+        ));
+    }
+    check_cancel(cancelled)?;
+    Ok(())
+}
 
 pub(crate) struct Decide {
     pub request: encoding::Request,
@@ -749,44 +886,108 @@ impl State {
             && super::paged::supports_pool_config(&decoder.config)
         {
             let max_blocks = limit.div_ceil(32).max(1);
-            let initial_blocks = max_blocks.min(128);
             let layout = load_plan::flash_next_layout(&decoder.config);
+            let bytes_per_block = layout.page_bytes();
             let transient = |window: u32| load_plan::transient(&decoder.config, window);
             let state = load_plan::lane_state(&decoder.config, false, Default::default());
             let pool_in = load_plan::pool_input(&decoder.config, &transient, &state);
             let base_plan = pool_in.plan_at(0);
-            let pool_plan = crate::engine::memory_plan::PoolPlan {
-                max_blocks,
-                runway_blocks: initial_blocks,
-                initial_blocks,
-                bytes_per_block: layout.page_bytes(),
-                lane: base_plan.lane,
-                lanes: 1,
-            };
             let growth_guard = crate::cache_limit::pool_growth_lock()
                 .lock()
                 .unwrap_or_else(|e| e.into_inner());
-            let adapter = super::paged::create(&decoder.config, &pool_plan, ceiling)?;
-            let bpb = adapter.bytes_per_block().map_err(Error::from_reason)?;
-            let pool_resident_bytes = adapter.pool_resident_bytes();
-            let guard = crate::cache_limit::coordinator().register_pool(pool_resident_bytes);
-            decoder.paged = Some(adapter);
-            drop(growth_guard);
-            if let Some(adapter) = decoder.paged.as_mut() {
-                crate::engine::persistence::attach_pool_growth_notifier(adapter, &guard);
-                adapter
-                    .layer_kv_pool()
-                    .hold_resident()
-                    .map_err(Error::from_reason)?;
+            let active_bytes = crate::array::memory::active_memory_bytes();
+            let registered_pool_bytes = crate::cache_limit::coordinator().registered_pool_bytes();
+            let headroom_bytes =
+                ceiling.saturating_sub(active_bytes.saturating_add(registered_pool_bytes));
+            let initial_blocks =
+                plan_clef2_pool_initial_blocks(max_blocks, bytes_per_block, headroom_bytes)
+                    .and_then(|planned| {
+                        let projected = load_plan::projected_initial_pool_resident_bytes(
+                            &decoder.config,
+                            planned,
+                            max_blocks,
+                        );
+                        if projected <= headroom_bytes {
+                            Some(planned)
+                        } else {
+                            let min_runway = max_blocks.min(CLEF2_POOL_MIN_RUNWAY_BLOCKS);
+                            let min_projected = load_plan::projected_initial_pool_resident_bytes(
+                                &decoder.config,
+                                min_runway,
+                                max_blocks,
+                            );
+                            (min_projected <= headroom_bytes).then_some(min_runway)
+                        }
+                    });
+            if let Some(initial_blocks) = initial_blocks {
+                let pool_plan = crate::engine::memory_plan::PoolPlan {
+                    max_blocks,
+                    runway_blocks: initial_blocks,
+                    initial_blocks,
+                    bytes_per_block,
+                    lane: base_plan.lane,
+                    lanes: 1,
+                };
+                let init_pool = (|| -> Result<(
+                    crate::transformer::paged_kv_cache_adapter::PagedKVCacheAdapter,
+                    u64,
+                    u64,
+                )> {
+                    let adapter = super::paged::create(&decoder.config, &pool_plan, ceiling)?;
+                    let bpb = adapter.bytes_per_block().map_err(Error::from_reason)?;
+                    let pool_resident_bytes = adapter.pool_resident_bytes();
+                    if pool_resident_bytes > headroom_bytes {
+                        return Err(Error::from_reason(format!(
+                            "initial pool resident bytes ({pool_resident_bytes}) exceed available headroom ({headroom_bytes})"
+                        )));
+                    }
+                    adapter
+                        .layer_kv_pool()
+                        .hold_resident()
+                        .map_err(Error::from_reason)?;
+                    Ok((adapter, bpb, pool_resident_bytes))
+                })();
+                match init_pool {
+                    Ok((adapter, bpb, pool_resident_bytes)) => {
+                        let guard =
+                            crate::cache_limit::coordinator().register_pool(pool_resident_bytes);
+                        decoder.paged = Some(adapter);
+                        drop(growth_guard);
+                        if let Some(adapter) = decoder.paged.as_mut() {
+                            crate::engine::persistence::attach_pool_growth_notifier(
+                                adapter, &guard,
+                            );
+                        }
+                        tracing::info!(
+                            "Clef-2 pool: kv_format={}, initial_blocks={}, max_blocks={}, {} B/block",
+                            decoder.config.kv_format.as_str(),
+                            initial_blocks,
+                            max_blocks,
+                            bpb,
+                        );
+                        Some(guard)
+                    }
+                    Err(err) => {
+                        drop(growth_guard);
+                        tracing::warn!(
+                            "Clef-2 paged KV pool init failed ({err}); falling back to flat KV"
+                        );
+                        decoder.paged = None;
+                        None
+                    }
+                }
+            } else {
+                drop(growth_guard);
+                tracing::warn!(
+                    "Clef-2 paged KV pool skipped: insufficient headroom ({:.1} MiB available, ceiling {:.1} MiB, active {:.1} MiB, registered pools {:.1} MiB); falling back to flat KV",
+                    headroom_bytes as f64 / (1024.0 * 1024.0),
+                    ceiling as f64 / (1024.0 * 1024.0),
+                    active_bytes as f64 / (1024.0 * 1024.0),
+                    registered_pool_bytes as f64 / (1024.0 * 1024.0),
+                );
+                decoder.paged = None;
+                None
             }
-            tracing::info!(
-                "Clef-2 pool: kv_format={}, initial_blocks={}, max_blocks={}, {} B/block",
-                decoder.config.kv_format.as_str(),
-                initial_blocks,
-                max_blocks,
-                bpb,
-            );
-            Some(guard)
         } else {
             None
         };
@@ -932,84 +1133,15 @@ impl State {
                     }
                     miss_indices.push(idx);
                 }
-                if miss_indices.len() <= 1 {
-                    for idx in miss_indices {
-                        check_cancel(&cancelled)?;
-                        let rgb = decode_image_to_rgb(&raw[idx], rotations[idx], MAX_PIXELS)?;
-                        if rgb.dimensions() != dims[idx] {
-                            return Err(encoding::invalid("image dimensions do not match header"));
-                        }
-                        decoded[idx] = Some(DynamicImage::ImageRgb8(rgb));
-                    }
-                } else {
-                    check_cancel(&cancelled)?;
-                    let worker_count = miss_indices.len().min(
-                        std::thread::available_parallelism()
-                            .map(usize::from)
-                            .unwrap_or(4)
-                            .clamp(2, 8),
-                    );
-                    let next_slot = std::sync::atomic::AtomicUsize::new(0);
-                    let miss_ref = &miss_indices;
-                    let raw_ref = &raw;
-                    let rot_ref = &rotations;
-                    let dims_ref = &dims;
-                    let cancel_ref = &cancelled;
-                    let mut slot_results: Vec<Option<Result<DynamicImage>>> =
-                        (0..miss_indices.len()).map(|_| None).collect();
-                    std::thread::scope(|scope| {
-                        let mut handles = Vec::with_capacity(worker_count);
-                        for _ in 0..worker_count {
-                            handles.push(scope.spawn(|| {
-                                let mut local = Vec::new();
-                                loop {
-                                    let slot = next_slot
-                                        .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                                    if slot >= miss_ref.len() {
-                                        break;
-                                    }
-                                    if let Err(err) = check_cancel(cancel_ref) {
-                                        local.push((slot, Err(err)));
-                                        break;
-                                    }
-                                    let idx = miss_ref[slot];
-                                    let res = decode_image_to_rgb(
-                                        &raw_ref[idx],
-                                        rot_ref[idx],
-                                        MAX_PIXELS,
-                                    )
-                                    .and_then(|rgb| {
-                                        if rgb.dimensions() != dims_ref[idx] {
-                                            Err(encoding::invalid(
-                                                "image dimensions do not match header",
-                                            ))
-                                        } else {
-                                            Ok(DynamicImage::ImageRgb8(rgb))
-                                        }
-                                    });
-                                    local.push((slot, res));
-                                }
-                                local
-                            }));
-                        }
-                        for handle in handles {
-                            if let Ok(local) = handle.join() {
-                                for (slot, res) in local {
-                                    slot_results[slot] = Some(res);
-                                }
-                            }
-                        }
-                    });
-                    for (slot, maybe_res) in slot_results.into_iter().enumerate() {
-                        let res = maybe_res.ok_or_else(|| {
-                            check_cancel(&cancelled)
-                                .err()
-                                .unwrap_or_else(|| encoding::invalid("image payload is invalid"))
-                        })?;
-                        decoded[miss_indices[slot]] = Some(res?);
-                    }
-                    check_cancel(&cancelled)?;
-                }
+                decode_image_misses(
+                    &miss_indices,
+                    &raw,
+                    &rotations,
+                    &dims,
+                    MAX_PIXELS,
+                    &cancelled,
+                    &mut decoded,
+                )?;
 
                 let mut media = media::Prepared::new(
                     &record.input_ids,
@@ -1150,4 +1282,41 @@ pub fn parse_and_decode_image_for_test(value: &Value) -> Result<RgbImage> {
         return Err(encoding::invalid("image dimensions do not match header"));
     }
     Ok(rgb)
+}
+
+#[cfg(feature = "test-hooks")]
+#[doc(hidden)]
+pub fn decode_image_misses_for_test(
+    values: &[Value],
+    cancelled: &AtomicBool,
+) -> Result<Vec<RgbImage>> {
+    use mlx_clairic::settings::{MAX_IMAGE_BYTES, MAX_PIXELS};
+    let mut raw = Vec::with_capacity(values.len());
+    let mut rotations = Vec::with_capacity(values.len());
+    let mut dims = Vec::with_capacity(values.len());
+    for value in values {
+        let (bytes, rotation) = parse_image_once(value, MAX_IMAGE_BYTES)?;
+        let dim = probe_oriented_dimensions(&bytes, rotation, MAX_PIXELS)?;
+        raw.push(bytes);
+        rotations.push(rotation);
+        dims.push(dim);
+    }
+    let miss_indices: Vec<usize> = (0..values.len()).collect();
+    let mut decoded: Vec<Option<DynamicImage>> = vec![None; values.len()];
+    decode_image_misses(
+        &miss_indices,
+        &raw,
+        &rotations,
+        &dims,
+        MAX_PIXELS,
+        cancelled,
+        &mut decoded,
+    )?;
+    decoded
+        .into_iter()
+        .map(|slot| match slot {
+            Some(DynamicImage::ImageRgb8(rgb)) => Ok(rgb),
+            _ => Err(encoding::invalid("image payload is invalid")),
+        })
+        .collect()
 }

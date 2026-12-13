@@ -735,3 +735,63 @@ fn clef2_gguf_cross_chunk_speculative_ple_parity_and_invalidation() {
     }
     async_inner.decoder.reset();
 }
+
+#[test]
+fn clef2_plan_pool_initial_blocks_headroom_and_fallback() {
+    use mlx_core::models::qwen4_exp::clef::plan_clef2_pool_initial_blocks;
+
+    // 16K BF16 Clef-2: 512 blocks of ~640 KiB each (~82 MiB for 128 blocks).
+    let max_blocks = 512u32;
+    let bpb = 655_360u64;
+
+    // Ample headroom caps at the 128-block desired upfront runway.
+    assert_eq!(
+        plan_clef2_pool_initial_blocks(max_blocks, bpb, 256 << 20),
+        Some(128)
+    );
+    assert_eq!(
+        plan_clef2_pool_initial_blocks(max_blocks, bpb, 128 * bpb),
+        Some(128)
+    );
+    assert_eq!(
+        plan_clef2_pool_initial_blocks(max_blocks, bpb, 128 * bpb - 1),
+        Some(127)
+    );
+
+    // Moderate headroom steps down smoothly within 16..=128.
+    assert_eq!(
+        plan_clef2_pool_initial_blocks(max_blocks, bpb, 50 * bpb),
+        Some(50)
+    );
+    assert_eq!(
+        plan_clef2_pool_initial_blocks(max_blocks, bpb, 50 * bpb + (bpb - 1)),
+        Some(50)
+    );
+    assert_eq!(
+        plan_clef2_pool_initial_blocks(max_blocks, bpb, 16 * bpb),
+        Some(16)
+    );
+
+    // Below minimum useful runway (16 blocks) falls back cleanly to flat KV (`None`).
+    assert_eq!(
+        plan_clef2_pool_initial_blocks(max_blocks, bpb, 16 * bpb - 1),
+        None
+    );
+    assert_eq!(plan_clef2_pool_initial_blocks(max_blocks, bpb, 0), None);
+
+    // Small `max_blocks < 16` clamps both desired and min_runway to `max_blocks`.
+    assert_eq!(plan_clef2_pool_initial_blocks(8, bpb, 128 * bpb), Some(8));
+    assert_eq!(plan_clef2_pool_initial_blocks(8, bpb, 8 * bpb), Some(8));
+    assert_eq!(plan_clef2_pool_initial_blocks(8, bpb, 8 * bpb - 1), None);
+
+    // Degenerate zero/overflow inputs never panic and fall back to `None`.
+    assert_eq!(plan_clef2_pool_initial_blocks(0, bpb, 256 << 20), None);
+    assert_eq!(
+        plan_clef2_pool_initial_blocks(max_blocks, 0, 256 << 20),
+        None
+    );
+    assert_eq!(
+        plan_clef2_pool_initial_blocks(max_blocks, u64::MAX / 2, u64::MAX),
+        None
+    );
+}
