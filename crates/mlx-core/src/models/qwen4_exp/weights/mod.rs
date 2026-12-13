@@ -27,6 +27,17 @@ use crate::utils::gguf::{
 };
 use crate::utils::gguf_read::ReadAt;
 
+mod cpu;
+#[cfg(feature = "test-hooks")]
+#[doc(hidden)]
+pub fn decode_kquant_cpu_for_test(
+    ty: GgufTensorType,
+    bytes: &[u8],
+    rows: usize,
+    width: usize,
+) -> Result<Option<Weight>> {
+    cpu::decode(ty, bytes, rows, width)
+}
 pub mod expert_slots;
 pub mod linear;
 pub mod lookup;
@@ -1661,6 +1672,8 @@ pub struct Store {
     /// trunk hot/routed/slot residency still excludes `blk.{L}.*`, while MTP
     /// expert banks and MTP cache allowances are disabled cleanly.
     mtp_disabled: bool,
+    /// A decision head reads selected vocabulary rows, never the projection.
+    pub(super) decision_only: bool,
     pub metadata: HashMap<String, GgufMetaValue>,
     pub cache: HashMap<(String, usize, usize), Arc<Weight>>,
     pub order: VecDeque<((String, usize, usize), u64)>,
@@ -2181,6 +2194,7 @@ impl Store {
             gguf: self.gguf,
             inline_mtp_block: self.inline_mtp_block,
             mtp_disabled: self.mtp_disabled,
+            decision_only: self.decision_only,
             metadata: self.metadata.clone(),
             cache: HashMap::new(),
             order: VecDeque::new(),
@@ -3183,6 +3197,7 @@ impl Store {
                 .is_some_and(|e| e.eq_ignore_ascii_case("gguf")),
             inline_mtp_block: None,
             mtp_disabled: false,
+            decision_only: false,
             metadata: HashMap::new(),
             cache: HashMap::new(),
             order: VecDeque::new(),
@@ -4694,6 +4709,14 @@ impl Store {
                 d.read_rows(&file, start, rows)?
             }
         };
+        if self.decision_only
+            && !crate::accelerator::host_has_metal()
+            && !crate::accelerator::host_has_cuda()
+            && let Encoding::Gguf(ty) = d.encoding
+            && let Some(weight) = cpu::decode(ty, &bytes, rows, d.width()?)?
+        {
+            return Ok(weight);
+        }
         d.import_bytes(&bytes, rows)
     }
 

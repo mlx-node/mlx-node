@@ -1,10 +1,60 @@
 # CLEF decisions
 
 CLEF and CLEF Flash are text decision models built on the dense Qwen3.5/Qwen3.8
-backbone. They answer `noul` (yes/no probability), `choice`, and `score` questions
+backbone. [Clef-2](https://huggingface.co/Cloudflare/clef-2) uses the Qwen4-35B-A3B MoE backbone and accepts images as well as text and JSON. All three models answer `noul` (yes/no probability), `choice`, and `score` questions
 in one backbone pass. They are exposed separately from chat models.
 
-## Checkpoints
+## Clef-2
+
+Choose **Clef-2 (35B-A3B)** on the **Models** page or under **System One → Decide**
+to install a pre-quantized GGUF build from
+[`Brooooooklyn/Clef-2-GGUF`](https://huggingface.co/Brooooooklyn/Clef-2-GGUF):
+
+| Build        | Size    | Folder                | Memory floor                                | Notes                                            |
+| ------------ | ------- | --------------------- | ------------------------------------------- | ------------------------------------------------ |
+| `UD-Q6_K`    | 51.1 GB | `clef-2-gguf-ud-q6_k` | 64 GiB RAM (plus 32 GiB+ CUDA on non-macOS) | Recommended · Q8_0 Engram streams from SSD       |
+| `UD-Q4_K_XL` | 36.8 GB | `clef-2-gguf`         | 32 GiB RAM (plus 32 GiB+ CUDA on non-macOS) | 14.4 GB smaller · IQ4_NL Engram streams from SSD |
+
+Both builds bundle the split 2-shard GGUF weights, `mmproj-BF16.gguf`,
+`joint_head.safetensors`, `joint_head_config.json`, `config.json`,
+`tokenizer_config.json`, `tiktoken.model`, and the processor configs in one
+repo. To install from the CLI instead of the app:
+
+```sh
+mlx download model -m Brooooooklyn/Clef-2-GGUF \
+  --glob '*UD-Q6_K-*.gguf' --glob 'mmproj-BF16.gguf' \
+  --glob 'joint_head*' --glob 'tiktoken.model' \
+  --glob '*processor_config.json' \
+  --output models/clef-2-gguf-ud-q6_k
+```
+
+Replace `UD-Q6_K` with `UD-Q4_K_XL` and `--output models/clef-2-gguf` for the
+smaller build.
+
+You can also download the upstream BF16 checkpoint directly with
+`mlx download model -m Cloudflare/clef-2 --output models/clef-2`. Keep the 33
+safetensors shards, index, config, `tiktoken.model`, `tokenizer_config.json`
+and both joint-head files together. Older downloads may lack `tiktoken.model`.
+Run the updated downloader again to complete them. For a read-only checkpoint,
+set `MLX_CLEF2_TIKTOKEN_PATH` to the original Qwen4 rank file. A managed
+install missing a required sidecar such as `tiktoken.model` also offers
+**Update** in the model catalog.
+
+Pass the checkpoint directory or its GGUF path to `ClefModel.load`. Keep the
+sidecars next to the GGUF. Discovery reads the Qwen4 backbone and joint-head
+assets together and routes both formats to Decide. The model runs chunked
+prefill once for all questions, mixes the hidden states, and gathers only
+the output-vocabulary rows referenced by options. It produces no generated
+tokens. The Qwen4 feature cache can reuse images across requests.
+
+In **Decide**, attach images to a single case or import one image per row
+in **Batch**. The optional `images` array accepts one to four embedded PNG, JPEG or WebP
+data URIs or objects with `content_type`, `base64` and optional clockwise
+`rotation` in 90-degree steps. Limits are 4 MiB per file and 8 MiB combined.
+The native Qwen4 processor caps each image at 256 merged tokens. Video input
+is unsupported.
+
+## CLEF and CLEF Flash checkpoints
 
 A checkpoint directory must contain the Qwen config, tokenizer, backbone weights,
 `joint_head_config.json`, and `joint_head.safetensors`. Model discovery identifies
@@ -94,15 +144,26 @@ loader summary logs both counts.
 
 ### In the app's catalog
 
-The Models page and System One offer CLEF Flash (9B) and CLEF (27B) from the
-ggml-org GGUFs (`Clef-Flash-GGUF`, `Clef-GGUF`), one GGUF file per build and no
-other file: no `config.json`, no tokenizer, no mmproj. Q8_0 is the first build
-because it is the build inside the 0.01 gate in the table above. Q4_K_M is
-offered too, as a smaller download. The Q4_K_M number above (0.08, outside the
-gate) is for the 9B, CLEF Flash; there is no Q4_K_M measurement of the 27B, and
-the current uploads have not been measured. The app install path is
-covered by tests with small fixture files only; no install of the real weights
-through the app was run. See [dashboard.md](dashboard.md) for the install rules.
+The Models page and System One offer:
+
+- **CLEF Flash (9B)** and **CLEF (27B)** from the ggml-org GGUFs
+  (`Clef-Flash-GGUF`, `Clef-GGUF`), one GGUF file per build and no other file:
+  no `config.json`, no tokenizer, no mmproj. Q8_0 is the first build because it
+  is the build inside the 0.01 gate in the table above. Q4_K_M is offered too,
+  as a smaller download. The Q4_K_M number above (0.08, outside the gate) is
+  for the 9B, CLEF Flash; there is no Q4_K_M measurement of the 27B, and the
+  current uploads have not been measured.
+- **Clef-2 (35B-A3B)** from `Brooooooklyn/Clef-2-GGUF` (`UD-Q6_K`, 51.1 GB,
+  recommended at 64 GiB+ RAM; `UD-Q4_K_XL`, 36.8 GB, from 32 GiB RAM; both
+  require 32 GiB+ CUDA on non-macOS hosts). Unlike CLEF and CLEF Flash, each
+  Clef-2 build downloads its split 2-shard GGUF together with `mmproj-BF16.gguf`,
+  `joint_head.safetensors`, `joint_head_config.json`, `config.json`,
+  `tokenizer_config.json`, `tiktoken.model`, and the processor configs from the
+  same repository.
+
+The app install path is covered by tests with small fixture files only; no
+install of the real weights through the app was run. See
+[dashboard.md](dashboard.md) for the install rules.
 
 ## TypeScript
 
@@ -146,10 +207,11 @@ Put the checkpoint in a child directory of your models directory:
 mlx serve --models-dir /absolute/path/to/models --model clef-flash --port 8080
 ```
 
-Send `POST /v1/systemone` with `model`, `state`, and `questions`. The response
-contains `model`, `answers`, and `usage`, with `output_tokens: 0`. The
-`x-typesafe-request-id` response header identifies the request. Authentication
-uses the server's existing bearer-token configuration.
+Send `POST /v1/systemone` with `model`, `state`, `questions`, and optional
+`images` (Clef-2 only: up to 4 PNG, JPEG, or WebP attachments; see
+[Clef-2](#clef-2)). The response contains `model`, `answers`, and `usage`, with
+`output_tokens: 0`. The `x-typesafe-request-id` response header identifies the
+request. Authentication uses the server's existing bearer-token configuration.
 
 ```ts
 import { TypeSafeClient } from '@typesafe-ai/sdk';
@@ -187,13 +249,13 @@ Reference fixtures were generated outside this repository using Transformers and
 Cloudflare's reference implementation.
 These checks validate implementation behavior, not trained-model quality.
 
-This first implementation accepts text only, one unpadded request at a time,
+Decisions use one unpadded request at a time,
 with 1–256 questions, 1–255 choice options, and 2–10 score levels. The input limit
 is 16,384 tokens: state is truncated to preserve the complete question schema;
-a schema that cannot fit is rejected. Images and video are rejected. Prefix
-caching, cross-request batching, and packed output heads are unsupported.
+a schema and any images that cannot fit are rejected. CLEF and CLEF Flash
+accept text only. Prefix caching and cross-request batching are unsupported.
 
-Both released BF16 checkpoints passed real-weight acceptance against the Python
+The original CLEF and CLEF Flash BF16 checkpoints passed real-weight acceptance against the Python
 reference, including HTTP and TypeSafe SDK requests. This does
 not establish broad model quality or real-checkpoint quantization quality.
 Structured numeric values use the native JSON number representation;

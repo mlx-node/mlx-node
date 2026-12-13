@@ -105,14 +105,34 @@ export function requestedModel<T extends Pick<SystemOneModelInfo, 'id' | 'name' 
 ): T | undefined {
   const byId = models.find((candidate) => candidate.id === model || candidate.name === model);
   if (byId !== undefined || build === null) return byId;
-  return models.find((candidate) => candidate.variant === build && modelFolder(candidate.path) === model);
+  const direct = models.find(
+    (candidate) => candidate.variant === build && modelFolder(candidate.path).folder === model,
+  );
+  if (direct !== undefined) return direct;
+  return models.find((candidate) => candidate.variant === build && modelFolder(candidate.path).parentFolder === model);
 }
 
-/** The folder of a model in the models directory: its path, or the folder of a GGUF file. */
-function modelFolder(path: string): string {
-  const parts = path.split('/');
+function pathParts(path: string): string[] {
+  const parts: string[] = [];
+  let start = 0;
+  for (let i = 0; i <= path.length; i += 1) {
+    if (i === path.length || path[i] === '/' || path[i] === '\\') {
+      if (i > start) parts.push(path.slice(start, i));
+      start = i + 1;
+    }
+  }
+  return parts;
+}
+
+/** The folder of a model in the models directory: its path, or the folder (and parent folder for variant subfolders) of a GGUF file. */
+function modelFolder(path: string): { folder: string; parentFolder?: string } {
+  const parts = pathParts(path);
   const last = parts[parts.length - 1] ?? '';
-  return (last.toLowerCase().endsWith('.gguf') ? parts[parts.length - 2] : last) ?? '';
+  if (!last.toLowerCase().endsWith('.gguf')) return { folder: last };
+  return {
+    folder: parts[parts.length - 2] ?? '',
+    ...(parts.length >= 3 ? { parentFolder: parts[parts.length - 3] } : {}),
+  };
 }
 
 export function formatModelFamily(modelType: string): string {
@@ -634,13 +654,7 @@ export function buildClairicPayload(params: {
     payload.state = params.stateText;
   }
 
-  const images = params.attachments
-    .filter((a) => a.kind === 'image')
-    .map((a) => ({
-      content_type: a.contentType,
-      base64: a.base64,
-      ...(a.rotation !== 0 ? { rotation: a.rotation } : {}),
-    }));
+  const images = embeddedImages(params.attachments);
   const documents = params.attachments
     .filter((a) => a.kind === 'pdf')
     .map((a) => ({
@@ -667,8 +681,19 @@ export function buildClairicPayload(params: {
   return payload;
 }
 
+function embeddedImages(attachments: readonly MediaAttachment[]) {
+  return attachments
+    .filter((a) => a.kind === 'image')
+    .map((a) => ({
+      content_type: a.contentType,
+      base64: a.base64,
+      ...(a.rotation !== 0 ? { rotation: a.rotation } : {}),
+    }));
+}
+
 /** Convert visual CLEF questions + state into a CLEF JSON payload. */
 export function buildClefPayload(params: {
+  attachments?: readonly MediaAttachment[];
   stateText: string;
   questions: readonly ClefQuestionDraft[];
 }): Record<string, unknown> {
@@ -704,7 +729,8 @@ export function buildClefPayload(params: {
     }
     questionsObj[name] = spec;
   }
-  return { state, questions: questionsObj };
+  const images = embeddedImages(params.attachments ?? []);
+  return { state, questions: questionsObj, ...(images.length ? { images } : {}) };
 }
 
 function scalarToText(value: unknown): string {
@@ -1357,13 +1383,7 @@ export function buildAutoDetectPayload(params: {
     },
   };
 
-  const images = params.attachments
-    .filter((a) => a.kind === 'image')
-    .map((a) => ({
-      content_type: a.contentType,
-      base64: a.base64,
-      ...(a.rotation !== 0 ? { rotation: a.rotation } : {}),
-    }));
+  const images = embeddedImages(params.attachments);
   const documents = params.attachments
     .filter((a) => a.kind === 'pdf')
     .map((a) => ({

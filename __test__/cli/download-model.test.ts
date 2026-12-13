@@ -14,6 +14,7 @@ import {
   isLocalCopyComplete,
   isModelAlreadyDownloaded,
   pickAssetSidecars,
+  shouldIncludeTiktokenModel,
 } from '../../packages/cli/src/commands/download-model-helpers.js';
 
 describe('pickAssetSidecars', () => {
@@ -49,6 +50,11 @@ describe('isDefaultModelDownloadPath', () => {
     expect(isDefaultModelDownloadPath('mtp/weights.safetensors', new Set(['mtp/weights.safetensors']))).toBe(true);
   });
 
+  it('does not unconditionally select tiktoken.model unless previously tracked', () => {
+    expect(isDefaultModelDownloadPath('tiktoken.model', new Set())).toBe(false);
+    expect(isDefaultModelDownloadPath('tiktoken.model', new Set(['tiktoken.model']))).toBe(true);
+  });
+
   it('does not admit unrelated root files', () => {
     expect(isDefaultModelDownloadPath('notes.md', new Set())).toBe(false);
   });
@@ -77,6 +83,50 @@ describe('isDefaultModelDownloadPath', () => {
       expect(isCompatTokenizerPath(file), file).toBe(false);
       expect(isDefaultModelDownloadPath(file, new Set()), file).toBe(false);
     }
+  });
+});
+
+describe('shouldIncludeTiktokenModel', () => {
+  it('selects root tiktoken.model for repos without tokenizer.json or tokenizer-compat/tokenizer.json', () => {
+    expect(
+      shouldIncludeTiktokenModel([
+        'config.json',
+        'joint_head_config.json',
+        'joint_head.safetensors',
+        'tokenizer_config.json',
+        'tiktoken.model',
+        'model.safetensors',
+      ]),
+    ).toBe(true);
+    expect(
+      shouldIncludeTiktokenModel([
+        'config.json',
+        'joint_head_config.json',
+        'joint_head.safetensors',
+        'tokenizer_config.json',
+        'tiktoken.model',
+        'mmproj-BF16.gguf',
+        'UD-Q6_K/Clef-2-UD-Q6_K-00001-of-00002.gguf',
+      ]),
+    ).toBe(true);
+  });
+
+  it('skips tiktoken.model when tokenizer.json or tokenizer-compat/tokenizer.json is present', () => {
+    expect(
+      shouldIncludeTiktokenModel([
+        'config.json',
+        'tiktoken.model',
+        'tokenizer_config.json',
+        'tokenizer-compat/tokenizer.json',
+        'tokenizer-compat/chat_template.jinja',
+      ]),
+    ).toBe(false);
+    expect(shouldIncludeTiktokenModel(['config.json', 'tiktoken.model', 'tokenizer.json'])).toBe(false);
+  });
+
+  it('ignores nested tiktoken.model files and repos without tiktoken.model', () => {
+    expect(shouldIncludeTiktokenModel(['config.json', 'original/tiktoken.model'])).toBe(false);
+    expect(shouldIncludeTiktokenModel(['config.json', 'model.safetensors'])).toBe(false);
   });
 });
 

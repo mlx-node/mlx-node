@@ -574,112 +574,122 @@ impl Decoder {
         }
         // Keep the same complete-block compression and its physical first
         // position, including blocks split across windows or media positions.
-        let id = c.indexer_head_dim as i64;
-        let tail = cache.index_tail.len();
-        let raw = if tail == 0 {
-            projections.ik.reshape(&[t as i64, id])?
-        } else {
-            let mut parts = cache.index_tail.clone();
-            parts.push(projections.ik.reshape(&[t as i64, id])?);
-            MxArray::concatenate_many(parts.iter().collect(), Some(0))?
-        };
+        // Single-chunk stateless decision prefill inside `indexer_budget` never
+        // reads or persists index keys, so skip compression completely.
         let ratio = c.indexer_compress_ratio;
-        let blocks = (tail + t) / ratio;
-        let used = blocks * ratio;
-        if blocks > 0 {
-            let rotated = if super::super::cuda_qwen4_fast_enabled() {
-                let raw_used = raw.slice_axis(0, 0, used as i64)?;
-                self.cuda_compress_index_blocks(&raw_used, i, base - tail)?
-            } else if use_metal_qsa && dtype == DType::BFloat16 {
-                let media = !self.in_mtp() && self.has_media_rope();
-                if !media
-                    && self.yarn.is_none()
-                    && let Some(theta_f32) = Self::exact_f32_rope_theta(c.rope_theta())
-                    && let Ok(base_pos) = i32::try_from(base - tail)
-                    && (blocks - 1)
-                        .checked_mul(ratio)
-                        .and_then(|span| (base - tail).checked_add(span))
-                        .and_then(|end| i32::try_from(end).ok())
-                        .is_some()
-                {
-                    let k_norm_w = self.dense(
-                        &format!("{p}.indexer.k_layernorm.weight"),
-                        &format!("{g}.indexer.k_norm.weight"),
-                    )?;
-                    let weight_offset = if self.gguf() { 0.0 } else { 1.0 };
-                    crate::kernels::qwen4::metal::block_indexer_k_pool_store(
-                        &raw,
-                        None,
-                        &k_norm_w,
-                        None,
-                        None,
-                        None,
-                        None,
-                        None,
-                        blocks,
-                        ratio,
-                        base_pos,
-                        c.rope_dims(),
-                        theta_f32,
-                        c.rms_norm_eps as f32,
-                        weight_offset,
-                        true,
-                    )?
-                    .and_then(|(keys, _)| keys)
+        let skip_indexer_store = self.stateless_decision && !sparse && !self.has_kv_pool();
+        if !skip_indexer_store {
+            if projections.ik.shape_at(2)? == 0 {
+                return Err(Error::from_reason(
+                    "Qwen4 attention window requires non-empty indexer.k_proj",
+                ));
+            }
+            let id = c.indexer_head_dim as i64;
+            let tail = cache.index_tail.len();
+            let raw = if tail == 0 {
+                projections.ik.reshape(&[t as i64, id])?
+            } else {
+                let mut parts = cache.index_tail.clone();
+                parts.push(projections.ik.reshape(&[t as i64, id])?);
+                MxArray::concatenate_many(parts.iter().collect(), Some(0))?
+            };
+            let blocks = (tail + t) / ratio;
+            let used = blocks * ratio;
+            if blocks > 0 {
+                let rotated = if super::super::cuda_qwen4_fast_enabled() {
+                    let raw_used = raw.slice_axis(0, 0, used as i64)?;
+                    self.cuda_compress_index_blocks(&raw_used, i, base - tail)?
+                } else if use_metal_qsa && dtype == DType::BFloat16 {
+                    let media = !self.in_mtp() && self.has_media_rope();
+                    if !media
+                        && self.yarn.is_none()
+                        && let Some(theta_f32) = Self::exact_f32_rope_theta(c.rope_theta())
+                        && let Ok(base_pos) = i32::try_from(base - tail)
+                        && (blocks - 1)
+                            .checked_mul(ratio)
+                            .and_then(|span| (base - tail).checked_add(span))
+                            .and_then(|end| i32::try_from(end).ok())
+                            .is_some()
+                    {
+                        let k_norm_w = self.dense(
+                            &format!("{p}.indexer.k_layernorm.weight"),
+                            &format!("{g}.indexer.k_norm.weight"),
+                        )?;
+                        let weight_offset = if self.gguf() { 0.0 } else { 1.0 };
+                        crate::kernels::qwen4::metal::block_indexer_k_pool_store(
+                            &raw,
+                            None,
+                            &k_norm_w,
+                            None,
+                            None,
+                            None,
+                            None,
+                            None,
+                            blocks,
+                            ratio,
+                            base_pos,
+                            c.rope_dims(),
+                            theta_f32,
+                            c.rms_norm_eps as f32,
+                            weight_offset,
+                            true,
+                        )?
+                        .and_then(|(keys, _)| keys)
+                    } else {
+                        let (block_positions, _, _) = self
+                            .rotary_window_parameters((0..blocks).map(|b| base - tail + b * ratio));
+                        self.metal_block_indexer_k_pool_explicit(
+                            i,
+                            &raw,
+                            None,
+                            blocks,
+                            ratio,
+                            &block_positions,
+                            media,
+                        )?
+                    }
                 } else {
-                    let (block_positions, _, _) =
-                        self.rotary_window_parameters((0..blocks).map(|b| base - tail + b * ratio));
-                    self.metal_block_indexer_k_pool_explicit(
-                        i,
-                        &raw,
-                        None,
-                        blocks,
-                        ratio,
-                        &block_positions,
-                        media,
-                    )?
+                    None
+                };
+                let rotated = match rotated {
+                    Some(keys) => keys,
+                    None => {
+                        let means = raw
+                            .slice_axis(0, 0, used as i64)?
+                            .reshape(&[blocks as i64, ratio as i64, id])?
+                            .astype(DType::Float32)?
+                            .mean(Some(&[1]), Some(false))?
+                            .astype(x.dtype()?)?;
+                        let norms = self.norm(
+                            &means,
+                            &format!("{p}.indexer.k_layernorm.weight"),
+                            &format!("{g}.indexer.k_norm.weight"),
+                            c.indexer_head_dim,
+                            true,
+                        )?;
+                        self.rope_window_positions(
+                            &norms.reshape(&[1, 1, blocks as i64, id])?,
+                            (0..blocks).map(|b| base - tail + b * ratio),
+                        )?
+                        .reshape(&[blocks as i64, id])?
+                    }
+                };
+                let keys = self.append_index_blocks(i, cache, rotated)?;
+                self.submit_state(&[&keys], "qwen4::window::index_keys")?;
+            }
+            cache.index_tail = (used..tail + t)
+                .map(|r| raw.slice_axis(0, r as i64, r as i64 + 1))
+                .collect::<Result<_>>()?;
+            if let Some(local_ckpt) = self.prefill_ckpt_row() {
+                let ckpt_global = base + local_ckpt;
+                if local_ckpt > 0 && local_ckpt < t && ckpt_global.is_multiple_of(ratio) {
+                    if let Some((_, ckpt_caches)) = &mut self.prefill_ckpt {
+                        ckpt_caches[i].index_blocks = ckpt_global / ratio;
+                        ckpt_caches[i].index_tail.clear();
+                    }
+                } else {
+                    self.clear_prefill_ckpt();
                 }
-            } else {
-                None
-            };
-            let rotated = match rotated {
-                Some(keys) => keys,
-                None => {
-                    let means = raw
-                        .slice_axis(0, 0, used as i64)?
-                        .reshape(&[blocks as i64, ratio as i64, id])?
-                        .astype(DType::Float32)?
-                        .mean(Some(&[1]), Some(false))?
-                        .astype(x.dtype()?)?;
-                    let norms = self.norm(
-                        &means,
-                        &format!("{p}.indexer.k_layernorm.weight"),
-                        &format!("{g}.indexer.k_norm.weight"),
-                        c.indexer_head_dim,
-                        true,
-                    )?;
-                    self.rope_window_positions(
-                        &norms.reshape(&[1, 1, blocks as i64, id])?,
-                        (0..blocks).map(|b| base - tail + b * ratio),
-                    )?
-                    .reshape(&[blocks as i64, id])?
-                }
-            };
-            let keys = self.append_index_blocks(i, cache, rotated)?;
-            self.submit_state(&[&keys], "qwen4::window::index_keys")?;
-        }
-        cache.index_tail = (used..tail + t)
-            .map(|r| raw.slice_axis(0, r as i64, r as i64 + 1))
-            .collect::<Result<_>>()?;
-        if let Some(local_ckpt) = self.prefill_ckpt_row() {
-            let ckpt_global = base + local_ckpt;
-            if local_ckpt > 0 && local_ckpt < t && ckpt_global.is_multiple_of(ratio) {
-                if let Some((_, ckpt_caches)) = &mut self.prefill_ckpt {
-                    ckpt_caches[i].index_blocks = ckpt_global / ratio;
-                    ckpt_caches[i].index_tail.clear();
-                }
-            } else {
-                self.clear_prefill_ckpt();
             }
         }
         let scale = (c.head_dim as f64).powf(-0.5);
@@ -944,40 +954,45 @@ impl Decoder {
                     .v
                     .reshape(&[1, t as i64, kh, hd])?
                     .transpose(Some(&[0, 2, 1, 3]))?;
-                let (keys, values) = if let Some(adapter) = &self.paged {
-                    cache.keys = Some(k.clone());
-                    cache.values = Some(v.clone());
-                    if base == 0 {
-                        (k, v)
-                    } else {
-                        let layer = (0..i).filter(|&l| !c.linear(l)).count() as u32;
-                        let ids: Vec<_> = (0..base as i32).collect();
-                        let (pk, pv) = super::super::paged::gather_selected(
-                            adapter,
-                            layer,
-                            &ids,
-                            c.num_key_value_heads,
-                            c.head_dim,
-                        )?;
-                        (
-                            MxArray::concatenate(&pk.astype(x.dtype()?)?, &k, 2)?,
-                            MxArray::concatenate(&pv.astype(x.dtype()?)?, &v, 2)?,
-                        )
-                    }
+                if self.paged.is_none() && self.stateless_decision && base == 0 {
+                    let kv_len = k.shape_at(2)? as usize;
+                    (Some(k.clone()), Some(v.clone()), kv_len, Some((k, v)))
                 } else {
-                    let (keys, values) = cache.append_flat_kv(&k, &v)?;
-                    if let (Some(k_buf), Some(v_buf)) = (&cache.keys, &cache.values) {
-                        self.submit_state(&[k_buf, v_buf], "qwen4::window::kv")?;
-                    }
-                    (keys, values)
-                };
-                let kv_len = keys.shape_at(2)? as usize;
-                (
-                    cache.keys.clone(),
-                    cache.values.clone(),
-                    kv_len,
-                    Some((keys, values)),
-                )
+                    let (keys, values) = if let Some(adapter) = &self.paged {
+                        cache.keys = Some(k.clone());
+                        cache.values = Some(v.clone());
+                        if base == 0 {
+                            (k, v)
+                        } else {
+                            let layer = (0..i).filter(|&l| !c.linear(l)).count() as u32;
+                            let ids: Vec<_> = (0..base as i32).collect();
+                            let (pk, pv) = super::super::paged::gather_selected(
+                                adapter,
+                                layer,
+                                &ids,
+                                c.num_key_value_heads,
+                                c.head_dim,
+                            )?;
+                            (
+                                MxArray::concatenate(&pk.astype(x.dtype()?)?, &k, 2)?,
+                                MxArray::concatenate(&pv.astype(x.dtype()?)?, &v, 2)?,
+                            )
+                        }
+                    } else {
+                        let (keys, values) = cache.append_flat_kv(&k, &v)?;
+                        if let (Some(k_buf), Some(v_buf)) = (&cache.keys, &cache.values) {
+                            self.submit_state(&[k_buf, v_buf], "qwen4::window::kv")?;
+                        }
+                        (keys, values)
+                    };
+                    let kv_len = keys.shape_at(2)? as usize;
+                    (
+                        cache.keys.clone(),
+                        cache.values.clone(),
+                        kv_len,
+                        Some((keys, values)),
+                    )
+                }
             };
         let out = if !self.has_kv_pool()
             && let (Some(kb), Some(vb)) = (&k_buf_for_cuda, &v_buf_for_cuda)

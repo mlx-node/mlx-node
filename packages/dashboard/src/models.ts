@@ -206,17 +206,22 @@ function isDecimalDigits(text: string): boolean {
   return true;
 }
 
+const DECISION_HEAD_SIDECARS: ReadonlySet<string> = new Set(['joint_head.safetensors', 'clair_head.safetensors']);
+
 /**
  * A file that carries a model's weights: safetensors, GGUF, or PaddlePaddle
  * params. The single source of truth for "is this a weight payload" — shared
  * with the download runner (`download.ts` imports it) so the publish-time
- * payload gate and the install check agree. A companion GGUF does not count:
- * a Gemma-style manifest carrying only `mmproj-BF16.gguf` (partial upstream
- * upload, renamed target) must fail the payload gate rather than publish.
+ * payload gate and the install check agree. Companion GGUFs (`mmproj-*`,
+ * `imatrix`, drafts, MTP) and decision head sidecars (`joint_head.safetensors`,
+ * `clair_head.safetensors`) do not count: a manifest carrying only a projector
+ * or decision head must fail the payload gate rather than publish.
  */
 export function isWeightFile(path: string): boolean {
-  if (path.endsWith('.gguf')) return !isGgufCompanionName(basename(path));
-  return path.endsWith('.safetensors') || path.endsWith('.pdiparams');
+  const name = basename(path).toLowerCase();
+  if (name.endsWith('.gguf')) return !isGgufCompanionName(name);
+  if (name.endsWith('.safetensors')) return !DECISION_HEAD_SIDECARS.has(name);
+  return name.endsWith('.pdiparams');
 }
 
 // Glob matching below is byte-identical to the CLI's (`globToRegex` /
@@ -353,10 +358,18 @@ export function isModelPresent(modelDir: string): boolean {
   if (isRegularFile(join(modelDir, 'model.safetensors'))) return true;
   if (isRegularFile(join(modelDir, 'weights.safetensors'))) return true;
   if (isRegularFile(join(modelDir, 'inference.pdiparams'))) return true;
-  // A companion `.gguf` (mmproj/imatrix/dflash/draft) is NOT a loadable model:
-  // counting one as present disables Install on the card for a directory the
-  // loader never lists.
-  if (rootGgufNames(modelDir, entries).length > 0) return true;
+  // A companion `.gguf` (mmproj/imatrix/dflash/draft) or an incomplete split
+  // set (missing a sibling shard or standalone Engram sidecar) is NOT a
+  // loadable model: counting one as present disables Install on the card for
+  // a directory the loader never lists.
+  if (
+    rootGgufNames(modelDir, entries).some((name) => {
+      const parts = resolveGgufParts(name, entries, modelDir);
+      return parts !== undefined && parts.every((part) => isRegularFile(join(modelDir, part)));
+    })
+  ) {
+    return true;
+  }
   if (variantFolderGgufs(modelDir, entries).length > 0) return true;
   // Sharded safetensors: every shard the index references must exist on disk —
   // otherwise an interrupted download that landed the index + only the first
@@ -1045,6 +1058,7 @@ function configlessGguf(
 function detectModelTypeLabel(modelDir: string, config: Record<string, unknown>): string {
   try {
     const family = matchFamily(modelDir, config);
+    if (family === 'qwen4_exp' && hasClefSidecars(modelDir)) return 'clef';
     if (family === 'qwen3_5') {
       if (hasClairicSidecars(modelDir)) return 'clairic';
       if (hasClefSidecars(modelDir)) return 'clef';

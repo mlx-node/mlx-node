@@ -129,6 +129,8 @@ export declare class ClefCancellation {
 /** Native implementation; use the typed ClefModel exported by @mlx-node/lm. */
 export declare class ClefModel {
   static load(path: string): Promise<ClefModel>;
+  /** Await release of model-thread resources without blocking the JS thread. */
+  dispose(): Promise<void>;
   /** Receives raw JSON to retain HTTP object ordering and number spelling. */
   decideJson(request: string, cancellation?: ClefCancellation | undefined | null): Promise<string>;
 }

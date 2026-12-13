@@ -355,7 +355,7 @@ function ModelDrawerBody(props: ModelDrawerProps & { model: LocalModel }): React
               </Badge>
             ) : null}
           </div>
-          {systemOne ? (
+          {systemOne && catalogBuild?.lacksNamedFile !== true ? (
             <Button
               type="button"
               variant="primary"

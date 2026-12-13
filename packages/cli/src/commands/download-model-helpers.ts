@@ -282,6 +282,22 @@ export function isCompatTokenizerPath(path: string): boolean {
   return !rel.includes('/') && (rel.endsWith('.json') || rel.endsWith('.jinja'));
 }
 
+/**
+ * Whether root `tiktoken.model` should be selected automatically for a repo:
+ * only when the repo ships root `tiktoken.model` and has neither `tokenizer.json`
+ * nor `tokenizer-compat/tokenizer.json` (e.g. `Cloudflare/clef-2`, `Brooooooklyn/Clef-2-GGUF`).
+ * Repos like `RadixArk/Qwen4-35B-A3B-NVFP4` ship both `tiktoken.model` and
+ * `tokenizer-compat/tokenizer.json` and must not pull the unused tiktoken file.
+ */
+export function shouldIncludeTiktokenModel(remotePaths: readonly string[]): boolean {
+  let hasTiktoken = false;
+  for (const path of remotePaths) {
+    if (path === 'tokenizer.json' || path === 'tokenizer-compat/tokenizer.json') return false;
+    if (path === 'tiktoken.model') hasTiktoken = true;
+  }
+  return hasTiktoken;
+}
+
 /** Root-default selection plus compat tokenizer assets and nested files already claimed by a prior marker. */
 export function isDefaultModelDownloadPath(path: string, previouslyTracked: ReadonlySet<string>): boolean {
   if (previouslyTracked.has(path)) return true;

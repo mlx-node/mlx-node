@@ -220,11 +220,95 @@ const GGUF_TYPE_UINT64 = 10;
 const GGUF_TYPE_INT64 = 11;
 const GGUF_TYPE_FLOAT64 = 12;
 const MAX_INT32 = 2_147_483_647;
+const MAX_UINT32 = 4_294_967_295n;
+const MAX_PLE_ARRAY_LENGTH = 4096;
+const DEFAULT_GGUF_ALIGNMENT = 32n;
+const MAX_GGUF_ALIGNMENT = 65536n;
+const MAX_UINT64 = 0xffff_ffff_ffff_ffffn;
 const EMBEDDING_LENGTH_SUFFIX = '.embedding_length';
 const CONTEXT_LENGTH_SUFFIX = '.context_length';
 /** Maximum split shard count accepted by the native GGUF loader (`resolve_gguf_shards`). */
 const MAX_SPLIT_SHARDS = 1024;
 const SPLIT_DIGITS = 5;
+
+interface GgmlTypeLayout {
+  readonly blockSize: bigint;
+  readonly typeSize: bigint;
+}
+
+/**
+ * GGML tensor block layouts matching standard GGML formats and native
+ * `GgufTensorType::block_size` / `type_size` (`crates/mlx-core/src/utils/gguf.rs`).
+ * Unknown formats (including `Q8_K = 15`, which native refuses) are omitted so
+ * validation fails closed.
+ */
+const GGML_TYPE_LAYOUT = new Map<number, GgmlTypeLayout>([
+  [0, { blockSize: 1n, typeSize: 4n }], // F32
+  [1, { blockSize: 1n, typeSize: 2n }], // F16
+  [2, { blockSize: 32n, typeSize: 18n }], // Q4_0
+  [3, { blockSize: 32n, typeSize: 20n }], // Q4_1
+  [6, { blockSize: 32n, typeSize: 22n }], // Q5_0
+  [7, { blockSize: 32n, typeSize: 24n }], // Q5_1
+  [8, { blockSize: 32n, typeSize: 34n }], // Q8_0
+  [10, { blockSize: 256n, typeSize: 84n }], // Q2_K
+  [11, { blockSize: 256n, typeSize: 110n }], // Q3_K
+  [12, { blockSize: 256n, typeSize: 144n }], // Q4_K
+  [13, { blockSize: 256n, typeSize: 176n }], // Q5_K
+  [14, { blockSize: 256n, typeSize: 210n }], // Q6_K
+  [16, { blockSize: 256n, typeSize: 66n }], // IQ2_XXS
+  [17, { blockSize: 256n, typeSize: 74n }], // IQ2_XS
+  [18, { blockSize: 256n, typeSize: 98n }], // IQ3_XXS
+  [19, { blockSize: 256n, typeSize: 50n }], // IQ1_S
+  [20, { blockSize: 32n, typeSize: 18n }], // IQ4_NL
+  [21, { blockSize: 256n, typeSize: 110n }], // IQ3_S
+  [22, { blockSize: 256n, typeSize: 82n }], // IQ2_S
+  [23, { blockSize: 256n, typeSize: 136n }], // IQ4_XS
+  [24, { blockSize: 1n, typeSize: 1n }], // I8
+  [25, { blockSize: 1n, typeSize: 2n }], // I16
+  [26, { blockSize: 1n, typeSize: 4n }], // I32
+  [27, { blockSize: 1n, typeSize: 8n }], // I64
+  [28, { blockSize: 1n, typeSize: 8n }], // F64
+  [29, { blockSize: 256n, typeSize: 56n }], // IQ1_M
+  [30, { blockSize: 1n, typeSize: 2n }], // BF16
+  [39, { blockSize: 32n, typeSize: 17n }], // MXFP4
+  [40, { blockSize: 64n, typeSize: 36n }], // NVFP4
+  [43, { blockSize: 32n, typeSize: 33n }], // MXFP8
+]);
+
+/**
+ * Supported standalone Qwen4 Engram tensor types and precision tiers, matching native
+ * `is_supported_qwen4_engram_type` and `engram_dtype_tier` (`crates/mlx-core/src/utils/gguf.rs`).
+ */
+const QWEN4_ENGRAM_DTYPE_TIER = new Map<number, number>([
+  [0, 0], // F32
+  [30, 1], // BF16
+  [1, 2], // F16
+  [8, 3], // Q8_0
+  [7, 4], // Q5_1
+  [20, 5], // IQ4NL
+  [2, 6], // Q4_0
+  [3, 6], // Q4_1
+]);
+
+/**
+ * Compute raw payload size in bytes for a GGUF tensor, failing closed (`undefined`)
+ * on unknown dtypes, zero/overflowing dimensions, or non-block-aligned innermost rows.
+ */
+function ggufTensorByteSize(dims: readonly bigint[], dtype: number): bigint | undefined {
+  if (dims.length === 0) return undefined;
+  const layout = GGML_TYPE_LAYOUT.get(dtype);
+  if (layout === undefined) return undefined;
+  let elements = 1n;
+  for (const dim of dims) {
+    if (dim === 0n) return undefined;
+    elements *= dim;
+    if (elements > MAX_UINT64) return undefined;
+  }
+  if (dims[0]! % layout.blockSize !== 0n) return undefined;
+  const byteSize = (elements / layout.blockSize) * layout.typeSize;
+  if (byteSize > MAX_UINT64) return undefined;
+  return byteSize;
+}
 
 /**
  * Tensor-name infixes that disqualify a `general.architecture = "qwen3"` GGUF
@@ -330,37 +414,201 @@ function fallbackSplitSiblingNames(target: SplitTarget): string[] {
   return names;
 }
 
+interface SplitKeyValues {
+  /** Mirrors native `split_key` (`gguf_source.rs`): integers cast to u64, bool as 0/1. */
+  readonly raw: bigint | undefined;
+  /** Mirrors native `GgufMetaValue::as_u32` (`gguf.rs`): u8/u16/u32 or non-negative i32/u64/i64 <= u32::MAX. */
+  readonly u32: number | undefined;
+}
+
 /**
- * Mirrors native `split_key` (`crates/mlx-core/src/utils/gguf_source.rs`):
- * unsigned/signed integers cast to `u64`, `Bool` as `0n`/`1n`, all other types
- * skipped and returned as `undefined`.
+ * Decode a `split.count` or `split.no` metadata value for both `qwen3`
+ * (`split_key` in `gguf_source.rs`) and `qwen4exp` (`GgufMetaValue::as_u32` in `gguf.rs`).
  */
-async function readSplitKeyValue(reader: HeaderCursor, type: number): Promise<bigint | undefined> {
-  if (type === GGUF_TYPE_UINT8) return BigInt((await reader.bytes(1)).readUInt8());
-  if (type === GGUF_TYPE_INT8) return BigInt.asUintN(64, BigInt((await reader.bytes(1)).readInt8()));
-  if (type === GGUF_TYPE_UINT16) return BigInt((await reader.bytes(2)).readUInt16LE());
-  if (type === GGUF_TYPE_INT16) return BigInt.asUintN(64, BigInt((await reader.bytes(2)).readInt16LE()));
-  if (type === GGUF_TYPE_UINT32) return BigInt((await reader.bytes(4)).readUInt32LE());
-  if (type === GGUF_TYPE_INT32) return BigInt.asUintN(64, BigInt((await reader.bytes(4)).readInt32LE()));
-  if (type === GGUF_TYPE_UINT64) return (await reader.bytes(8)).readBigUInt64LE();
-  if (type === GGUF_TYPE_INT64) return BigInt.asUintN(64, (await reader.bytes(8)).readBigInt64LE());
-  if (type === GGUF_TYPE_BOOL) return (await reader.bytes(1))[0] !== 0 ? 1n : 0n;
+async function readSplitKeyValues(reader: HeaderCursor, type: number): Promise<SplitKeyValues> {
+  if (type === GGUF_TYPE_UINT8) {
+    const value = (await reader.bytes(1)).readUInt8();
+    return { raw: BigInt(value), u32: value };
+  }
+  if (type === GGUF_TYPE_INT8) {
+    return { raw: BigInt.asUintN(64, BigInt((await reader.bytes(1)).readInt8())), u32: undefined };
+  }
+  if (type === GGUF_TYPE_UINT16) {
+    const value = (await reader.bytes(2)).readUInt16LE();
+    return { raw: BigInt(value), u32: value };
+  }
+  if (type === GGUF_TYPE_INT16) {
+    return { raw: BigInt.asUintN(64, BigInt((await reader.bytes(2)).readInt16LE())), u32: undefined };
+  }
+  if (type === GGUF_TYPE_UINT32) {
+    const value = (await reader.bytes(4)).readUInt32LE();
+    return { raw: BigInt(value), u32: value };
+  }
+  if (type === GGUF_TYPE_INT32) {
+    const value = (await reader.bytes(4)).readInt32LE();
+    return { raw: BigInt.asUintN(64, BigInt(value)), u32: value >= 0 ? value : undefined };
+  }
+  if (type === GGUF_TYPE_UINT64) {
+    const value = (await reader.bytes(8)).readBigUInt64LE();
+    return { raw: value, u32: value <= MAX_UINT32 ? Number(value) : undefined };
+  }
+  if (type === GGUF_TYPE_INT64) {
+    const value = (await reader.bytes(8)).readBigInt64LE();
+    return {
+      raw: BigInt.asUintN(64, value),
+      u32: value >= 0n && value <= MAX_UINT32 ? Number(value) : undefined,
+    };
+  }
+  if (type === GGUF_TYPE_BOOL) {
+    return { raw: (await reader.bytes(1))[0] !== 0 ? 1n : 0n, u32: undefined };
+  }
   await reader.skipValue(type);
+  return { raw: undefined, u32: undefined };
+}
+
+function readSplitKeyValuesSync(reader: SyncWindowReader, type: number): SplitKeyValues {
+  if (type === GGUF_TYPE_UINT8) {
+    const value = reader.bytes(1).readUInt8();
+    return { raw: BigInt(value), u32: value };
+  }
+  if (type === GGUF_TYPE_INT8) {
+    return { raw: BigInt.asUintN(64, BigInt(reader.bytes(1).readInt8())), u32: undefined };
+  }
+  if (type === GGUF_TYPE_UINT16) {
+    const value = reader.bytes(2).readUInt16LE();
+    return { raw: BigInt(value), u32: value };
+  }
+  if (type === GGUF_TYPE_INT16) {
+    return { raw: BigInt.asUintN(64, BigInt(reader.bytes(2).readInt16LE())), u32: undefined };
+  }
+  if (type === GGUF_TYPE_UINT32) {
+    const value = reader.bytes(4).readUInt32LE();
+    return { raw: BigInt(value), u32: value };
+  }
+  if (type === GGUF_TYPE_INT32) {
+    const value = reader.bytes(4).readInt32LE();
+    return { raw: BigInt.asUintN(64, BigInt(value)), u32: value >= 0 ? value : undefined };
+  }
+  if (type === GGUF_TYPE_UINT64) {
+    const value = reader.bytes(8).readBigUInt64LE();
+    return { raw: value, u32: value <= MAX_UINT32 ? Number(value) : undefined };
+  }
+  if (type === GGUF_TYPE_INT64) {
+    const value = reader.bytes(8).readBigInt64LE();
+    return {
+      raw: BigInt.asUintN(64, value),
+      u32: value >= 0n && value <= MAX_UINT32 ? Number(value) : undefined,
+    };
+  }
+  if (type === GGUF_TYPE_BOOL) {
+    return { raw: reader.bytes(1)[0] !== 0 ? 1n : 0n, u32: undefined };
+  }
+  reader.skipValue(type);
+  return { raw: undefined, u32: undefined };
+}
+
+function decodeNonNegativeIntArray(element: number, length: number, bytes: Buffer): number[] | undefined {
+  const out: number[] = [];
+  if (element === GGUF_TYPE_UINT32) {
+    for (let i = 0; i < length; i++) out.push(bytes.readUInt32LE(i * 4));
+    return out;
+  }
+  if (element === GGUF_TYPE_INT32) {
+    for (let i = 0; i < length; i++) {
+      const value = bytes.readInt32LE(i * 4);
+      if (value < 0) return undefined;
+      out.push(value);
+    }
+    return out;
+  }
+  if (element === GGUF_TYPE_UINT64) {
+    for (let i = 0; i < length; i++) {
+      const value = bytes.readBigUInt64LE(i * 8);
+      if (value > BigInt(Number.MAX_SAFE_INTEGER)) return undefined;
+      out.push(Number(value));
+    }
+    return out;
+  }
+  if (element === GGUF_TYPE_INT64) {
+    for (let i = 0; i < length; i++) {
+      const value = bytes.readBigInt64LE(i * 8);
+      if (value < 0n || value > BigInt(Number.MAX_SAFE_INTEGER)) return undefined;
+      out.push(Number(value));
+    }
+    return out;
+  }
   return undefined;
 }
 
-function readSplitKeyValueSync(reader: SyncWindowReader, type: number): bigint | undefined {
-  if (type === GGUF_TYPE_UINT8) return BigInt(reader.bytes(1).readUInt8());
-  if (type === GGUF_TYPE_INT8) return BigInt.asUintN(64, BigInt(reader.bytes(1).readInt8()));
-  if (type === GGUF_TYPE_UINT16) return BigInt(reader.bytes(2).readUInt16LE());
-  if (type === GGUF_TYPE_INT16) return BigInt.asUintN(64, BigInt(reader.bytes(2).readInt16LE()));
-  if (type === GGUF_TYPE_UINT32) return BigInt(reader.bytes(4).readUInt32LE());
-  if (type === GGUF_TYPE_INT32) return BigInt.asUintN(64, BigInt(reader.bytes(4).readInt32LE()));
-  if (type === GGUF_TYPE_UINT64) return reader.bytes(8).readBigUInt64LE();
-  if (type === GGUF_TYPE_INT64) return BigInt.asUintN(64, reader.bytes(8).readBigInt64LE());
-  if (type === GGUF_TYPE_BOOL) return reader.bytes(1)[0] !== 0 ? 1n : 0n;
-  reader.skipValue(type);
-  return undefined;
+/**
+ * Mirrors native `meta_non_negative_u64_array` (`crates/mlx-core/src/utils/gguf.rs`):
+ * accepts `ArrayU64`, non-negative `ArrayI64`, `ArrayU32`, or non-negative `ArrayI32`.
+ */
+async function readNonNegativeIntArray(reader: HeaderCursor, type: number): Promise<number[] | undefined> {
+  if (type !== GGUF_TYPE_ARRAY) {
+    await reader.skipValue(type);
+    return undefined;
+  }
+  const element = await reader.u32();
+  const length = await reader.length();
+  const elemSize =
+    element === GGUF_TYPE_UINT32 || element === GGUF_TYPE_INT32
+      ? 4
+      : element === GGUF_TYPE_UINT64 || element === GGUF_TYPE_INT64
+        ? 8
+        : 0;
+  if (elemSize === 0 || length === 0 || length > MAX_PLE_ARRAY_LENGTH) {
+    await reader.skipArrayBody(element, length);
+    return undefined;
+  }
+  return decodeNonNegativeIntArray(element, length, await reader.bytes(length * elemSize));
+}
+
+function readNonNegativeIntArraySync(reader: SyncWindowReader, type: number): number[] | undefined {
+  if (type !== GGUF_TYPE_ARRAY) {
+    reader.skipValue(type);
+    return undefined;
+  }
+  const element = reader.u32();
+  const length = reader.length();
+  const elemSize =
+    element === GGUF_TYPE_UINT32 || element === GGUF_TYPE_INT32
+      ? 4
+      : element === GGUF_TYPE_UINT64 || element === GGUF_TYPE_INT64
+        ? 8
+        : 0;
+  if (elemSize === 0 || length === 0 || length > MAX_PLE_ARRAY_LENGTH) {
+    reader.skipArrayBody(element, length);
+    return undefined;
+  }
+  return decodeNonNegativeIntArray(element, length, reader.bytes(length * elemSize));
+}
+
+function buildQwen4PleMetadata(
+  pleWidth: number | undefined,
+  hasPleLayers: boolean,
+  pleHeadOffsets: readonly number[] | undefined,
+  pleHeadVocabSizes: readonly number[] | undefined,
+): GgufQwen4PleMetadata | undefined {
+  if (!hasPleLayers || pleWidth === undefined || pleWidth <= 0) return undefined;
+  if (
+    pleHeadOffsets === undefined ||
+    pleHeadOffsets.length === 0 ||
+    pleHeadVocabSizes === undefined ||
+    pleHeadVocabSizes.length !== pleHeadOffsets.length
+  ) {
+    return undefined;
+  }
+  let minRows = 0;
+  for (let index = 0; index < pleHeadVocabSizes.length; index++) {
+    const size = pleHeadVocabSizes[index]!;
+    const offset = pleHeadOffsets[index]!;
+    if (size <= 0 || offset !== minRows) return undefined;
+    const next = minRows + size;
+    if (!Number.isSafeInteger(next)) return undefined;
+    minRows = next;
+  }
+  return { width: pleWidth, minRows };
 }
 
 async function readUnsignedIntValue(reader: HeaderCursor, type: number): Promise<number | undefined> {
@@ -445,6 +693,26 @@ function readFloatValueSync(reader: SyncWindowReader, type: number): number | un
   return undefined;
 }
 
+/** Contiguous PLE table metadata read from a `qwen4exp` GGUF header (`discover_qwen4_engram_sidecar`). */
+export interface GgufQwen4PleMetadata {
+  /** `qwen4exp.embedding_length_per_layer_input` (expected row width of `per_layer_token_embd.weight`). */
+  readonly width: number;
+  /** Sum of contiguous `qwen4exp.ple.head_vocab_sizes` (minimum row count of `per_layer_token_embd.weight`). */
+  readonly minRows: number;
+}
+
+/** Validated single-tensor standalone Qwen4 Engram sidecar header (`per_layer_token_embd.weight`). */
+export interface GgufStandaloneEngramMetadata {
+  /** Row width (`dims[0]`). */
+  readonly width: number;
+  /** Row count (`dims[1]`). */
+  readonly rows: number;
+  /** GGML tensor dtype code (`0=F32`, `1=F16`, `2=Q4_0`, `3=Q4_1`, `7=Q5_1`, `8=Q8_0`, `20=IQ4NL`, `30=BF16`). */
+  readonly dtype: number;
+  /** Precision ranking tier matching native `engram_dtype_tier` (lower is higher precision). */
+  readonly dtypeTier: number;
+}
+
 /** Per-checkpoint sampling defaults embedded under GGUF `general.sampling.*`. */
 export interface GgufSamplingMetadata {
   temperature?: number;
@@ -483,6 +751,22 @@ export interface GgufDiscoveryMetadata {
   embeddingLength?: number;
   /** `${architecture}.context_length` of the backbone GGUF. */
   contextLength?: number;
+  /** True when a `qwen4exp` GGUF header carries inline `visual.*` vision tensors. */
+  hasInlineVision?: boolean;
+  /**
+   * `split.count` of a `qwen4exp` GGUF header (decoded via native `GgufMetaValue::as_u32`).
+   * Populated only for `architecture === "qwen4exp"`.
+   */
+  splitCount?: number;
+  /**
+   * `split.no` of a `qwen4exp` GGUF header (decoded via native `GgufMetaValue::as_u32`).
+   * Populated only for `architecture === "qwen4exp"`.
+   */
+  splitNo?: number;
+  /** True when a `qwen4exp` GGUF header already carries `per_layer_token_embd.weight`. */
+  hasPerLayerTokenEmbd?: boolean;
+  /** Validated PLE metadata of a `qwen4exp` GGUF header, used to match standalone Engram sidecars. */
+  qwen4Ple?: GgufQwen4PleMetadata;
   /** Per-checkpoint `general.sampling.*` metadata (`temp`, `top_p`, `top_k`, `min_p`, `penalty_repeat`). */
   sampling?: GgufSamplingMetadata;
 }
@@ -616,6 +900,12 @@ async function readGgufSourceDiscoveryMetadataInternal(
   let projectionDim: number | undefined;
   let splitCount: bigint | undefined;
   let splitNo: bigint | undefined;
+  let splitCountU32: number | undefined;
+  let splitNoU32: number | undefined;
+  let pleWidth: number | undefined;
+  let hasPleLayers = false;
+  let pleHeadOffsets: number[] | undefined;
+  let pleHeadVocabSizes: number[] | undefined;
   const embeddingLengths = new Map<string, number>();
   const contextLengths = new Map<string, number>();
   let tokensCount: number | undefined;
@@ -638,9 +928,21 @@ async function readGgufSourceDiscoveryMetadataInternal(
       architecture = type === GGUF_TYPE_STRING ? await reader.string() : undefined;
       if (type !== GGUF_TYPE_STRING) await reader.skipValue(type);
     } else if (key === 'split.count') {
-      splitCount = await readSplitKeyValue(reader, type);
+      const split = await readSplitKeyValues(reader, type);
+      splitCount = split.raw;
+      splitCountU32 = split.u32;
     } else if (key === 'split.no') {
-      splitNo = await readSplitKeyValue(reader, type);
+      const split = await readSplitKeyValues(reader, type);
+      splitNo = split.raw;
+      splitNoU32 = split.u32;
+    } else if (key === 'qwen4exp.embedding_length_per_layer_input') {
+      pleWidth = await readUnsignedIntValue(reader, type);
+    } else if (key === 'qwen4exp.ple.layers') {
+      hasPleLayers = (await readNonNegativeIntArray(reader, type)) !== undefined;
+    } else if (key === 'qwen4exp.ple.head_offsets') {
+      pleHeadOffsets = await readNonNegativeIntArray(reader, type);
+    } else if (key === 'qwen4exp.ple.head_vocab_sizes') {
+      pleHeadVocabSizes = await readNonNegativeIntArray(reader, type);
     } else if (key === 'tokenizer.chat_template' && type === GGUF_TYPE_STRING) {
       const length = await reader.length();
       if (length <= MAX_CHAT_TEMPLATE_BYTES) {
@@ -715,21 +1017,33 @@ async function readGgufSourceDiscoveryMetadataInternal(
   }
   if (!architecture) throw new Error('GGUF does not declare a non-empty general.architecture');
   let isQwen3NonDense = architecture === 'qwen3' && hasQwen3NonDenseKey;
+  let hasInlineVision = false;
+  let hasPerLayerTokenEmbd = false;
   const qwen3Tracker = architecture === 'qwen3' && !isQwen3NonDense ? new Qwen3TensorShapeTracker() : undefined;
-  if (qwen3Tracker !== undefined && tensors > 0) {
+  const scanQwen4Tensors = architecture === 'qwen4exp';
+  if ((qwen3Tracker !== undefined || scanQwen4Tensors) && tensors > 0) {
     for (let index = 0; index < tensors; index++) {
       const name = await reader.string();
       const rank = await reader.u32();
       if (rank === 0 || rank > 4) throw new Error('invalid GGUF tensor rank');
       reader.skip(rank * 8 + 4 + 8);
-      if (qwen3Tracker.inspect(name)) {
+      if (qwen3Tracker !== undefined && qwen3Tracker.inspect(name)) {
         isQwen3NonDense = true;
         break;
+      }
+      if (scanQwen4Tensors) {
+        if (name.startsWith('visual.')) hasInlineVision = true;
+        if (name === 'per_layer_token_embd.weight') hasPerLayerTokenEmbd = true;
+        if (hasInlineVision && hasPerLayerTokenEmbd) break;
       }
     }
   }
   const embeddingLength = embeddingLengths.get(architecture);
   const contextLength = contextLengths.get(architecture);
+  const qwen4Ple =
+    architecture === 'qwen4exp'
+      ? buildQwen4PleMetadata(pleWidth, hasPleLayers, pleHeadOffsets, pleHeadVocabSizes)
+      : undefined;
   const hasEmbeddedGpt2Tokenizer =
     tokenizerModel === 'gpt2' &&
     tokensCount !== undefined &&
@@ -748,12 +1062,212 @@ async function readGgufSourceDiscoveryMetadataInternal(
       ...(projectionDim !== undefined ? { projectionDim } : {}),
       ...(embeddingLength !== undefined ? { embeddingLength } : {}),
       ...(contextLength !== undefined ? { contextLength } : {}),
+      ...(hasInlineVision ? { hasInlineVision: true } : {}),
+      ...(architecture === 'qwen4exp' && splitCountU32 !== undefined ? { splitCount: splitCountU32 } : {}),
+      ...(architecture === 'qwen4exp' && splitNoU32 !== undefined ? { splitNo: splitNoU32 } : {}),
+      ...(hasPerLayerTokenEmbd ? { hasPerLayerTokenEmbd: true } : {}),
+      ...(qwen4Ple !== undefined ? { qwen4Ple } : {}),
       ...(sampling !== undefined ? { sampling } : {}),
     },
     splitCount,
     splitNo,
     qwen3Tracker: isQwen3NonDense ? undefined : qwen3Tracker,
   };
+}
+
+async function readAlignmentValue(reader: HeaderCursor, type: number): Promise<bigint | undefined> {
+  if (type === GGUF_TYPE_UINT8) return BigInt((await reader.bytes(1)).readUInt8());
+  if (type === GGUF_TYPE_UINT16) return BigInt((await reader.bytes(2)).readUInt16LE());
+  if (type === GGUF_TYPE_UINT32) return BigInt((await reader.bytes(4)).readUInt32LE());
+  if (type === GGUF_TYPE_INT32) return BigInt.asUintN(64, BigInt((await reader.bytes(4)).readInt32LE()));
+  if (type === GGUF_TYPE_UINT64) return (await reader.bytes(8)).readBigUInt64LE();
+  if (type === GGUF_TYPE_INT64) return BigInt.asUintN(64, (await reader.bytes(8)).readBigInt64LE());
+  await reader.skipValue(type);
+  return undefined;
+}
+
+/**
+ * Validate a standalone Qwen4 Engram sidecar GGUF (`engram/*engram*.gguf_file`)
+ * matching native `discover_qwen4_engram_sidecar` (`crates/mlx-core/src/utils/gguf.rs`):
+ * non-split GGUF v3+, single 2-D `per_layer_token_embd.weight` tensor with a
+ * supported Engram dtype, block-aligned width, aligned offset, and in-bounds payload.
+ * Returns `undefined` when unreadable, malformed, wrong-tensor, unsupported-dtype,
+ * or truncated.
+ */
+export async function readStandaloneQwen4EngramMetadata(
+  path: string,
+): Promise<GgufStandaloneEngramMetadata | undefined> {
+  let file: FileHandle | undefined;
+  try {
+    file = await open(path, constants.O_RDONLY | constants.O_NONBLOCK);
+    const info = await file.stat();
+    if (!info.isFile()) return undefined;
+    const reader = new WindowReader(fileSource(file), info.size, 64 * 1024);
+    if ((await reader.bytes(4)).toString() !== 'GGUF') return undefined;
+    if ((await reader.u32()) < 3) return undefined;
+    const tensors = await reader.u64();
+    const count = await reader.u64();
+    checkHeaderCounts(tensors, count);
+    if (tensors !== 1) return undefined;
+    let alignment = DEFAULT_GGUF_ALIGNMENT;
+    const keys = new Set<string>();
+    for (let index = 0; index < count; index++) {
+      const key = await reader.string();
+      if (keys.has(key)) return undefined;
+      keys.add(key);
+      const type = await reader.u32();
+      if (key === 'general.alignment') {
+        const value = await readAlignmentValue(reader, type);
+        if (value === undefined || value === 0n || value > MAX_GGUF_ALIGNMENT || (value & (value - 1n)) !== 0n) {
+          return undefined;
+        }
+        alignment = value;
+      } else if (key === 'split.no') {
+        if ((await readUnsignedIntValue(reader, type)) !== 0) return undefined;
+      } else if (key === 'split.count') {
+        const splitCount = await readUnsignedIntValue(reader, type);
+        if (splitCount === undefined || splitCount > 1) return undefined;
+      } else {
+        await reader.skipValue(type);
+      }
+    }
+    const name = await reader.string();
+    if (name !== 'per_layer_token_embd.weight') return undefined;
+    const rank = await reader.u32();
+    if (rank !== 2) return undefined;
+    const width = (await reader.bytes(8)).readBigUInt64LE();
+    const rows = (await reader.bytes(8)).readBigUInt64LE();
+    if (
+      width === 0n ||
+      rows === 0n ||
+      width > BigInt(Number.MAX_SAFE_INTEGER) ||
+      rows > BigInt(Number.MAX_SAFE_INTEGER)
+    ) {
+      return undefined;
+    }
+    const dtype = await reader.u32();
+    const dtypeTier = QWEN4_ENGRAM_DTYPE_TIER.get(dtype);
+    if (dtypeTier === undefined) return undefined;
+    const dataSize = ggufTensorByteSize([width, rows], dtype);
+    if (dataSize === undefined) return undefined;
+    const offset = (await reader.bytes(8)).readBigUInt64LE();
+    if (offset % alignment !== 0n) return undefined;
+    const headerEnd = BigInt(reader.position);
+    const dataOffset = ((headerEnd + alignment - 1n) / alignment) * alignment;
+    const tensorEnd = dataOffset + offset + dataSize;
+    if (tensorEnd > MAX_UINT64 || tensorEnd > BigInt(info.size)) return undefined;
+    return {
+      width: Number(width),
+      rows: Number(rows),
+      dtype,
+      dtypeTier,
+    };
+  } catch {
+    return undefined;
+  } finally {
+    if (file !== undefined) {
+      await file.close().catch(() => undefined);
+    }
+  }
+}
+
+/**
+ * Validate a GGUF split shard (`00002-of-NNNNN.gguf` .. `NNNNN-of-NNNNN.gguf`):
+ * regular file, valid GGUF v3+ header without duplicate keys or tensor names,
+ * matching `split.no` and `split.count`, at least one tensor, block-aligned
+ * dimensions with a known GGML dtype, aligned offsets, and every tensor's
+ * payload within `fileSize` (matching native `parse_gguf` + `check_tensor_bounds`).
+ */
+export async function isValidGgufSplitPart(
+  path: string,
+  expectedSplitNo: number,
+  expectedSplitCount: number,
+): Promise<boolean> {
+  if (
+    !Number.isSafeInteger(expectedSplitNo) ||
+    !Number.isSafeInteger(expectedSplitCount) ||
+    expectedSplitCount < 2 ||
+    expectedSplitCount > MAX_SPLIT_SHARDS ||
+    expectedSplitNo < 0 ||
+    expectedSplitNo >= expectedSplitCount
+  ) {
+    return false;
+  }
+  let file: FileHandle | undefined;
+  try {
+    file = await open(path, constants.O_RDONLY | constants.O_NONBLOCK);
+    const info = await file.stat();
+    if (!info.isFile()) return false;
+    const fileSize = BigInt(info.size);
+    const reader = new WindowReader(fileSource(file), info.size, 64 * 1024);
+    if ((await reader.bytes(4)).toString() !== 'GGUF') return false;
+    if ((await reader.u32()) < 3) return false;
+    const tensors = await reader.u64();
+    const count = await reader.u64();
+    checkHeaderCounts(tensors, count);
+    if (tensors === 0) return false;
+
+    let alignment = DEFAULT_GGUF_ALIGNMENT;
+    let splitNo: number | undefined;
+    let splitCount: number | undefined;
+    const keys = new Set<string>();
+    for (let index = 0; index < count; index++) {
+      const key = await reader.string();
+      if (keys.has(key)) return false;
+      keys.add(key);
+      const type = await reader.u32();
+      if (key === 'general.alignment') {
+        const value = await readAlignmentValue(reader, type);
+        if (value === undefined || value === 0n || value > MAX_GGUF_ALIGNMENT || (value & (value - 1n)) !== 0n) {
+          return false;
+        }
+        alignment = value;
+      } else if (key === 'split.no') {
+        splitNo = (await readSplitKeyValues(reader, type)).u32;
+      } else if (key === 'split.count') {
+        splitCount = (await readSplitKeyValues(reader, type)).u32;
+      } else {
+        await reader.skipValue(type);
+      }
+    }
+
+    if (splitNo !== expectedSplitNo || splitCount !== expectedSplitCount) return false;
+
+    const tensorNames = new Set<string>();
+    const tensorBounds: Array<{ readonly offset: bigint; readonly byteSize: bigint }> = [];
+    for (let index = 0; index < tensors; index++) {
+      const name = await reader.string();
+      if (tensorNames.has(name)) return false;
+      tensorNames.add(name);
+      const rank = await reader.u32();
+      if (rank === 0 || rank > 4) return false;
+      const dims: bigint[] = [];
+      for (let d = 0; d < rank; d++) {
+        dims.push((await reader.bytes(8)).readBigUInt64LE());
+      }
+      const dtype = await reader.u32();
+      const byteSize = ggufTensorByteSize(dims, dtype);
+      if (byteSize === undefined) return false;
+      const offset = (await reader.bytes(8)).readBigUInt64LE();
+      if (offset % alignment !== 0n) return false;
+      tensorBounds.push({ offset, byteSize });
+    }
+
+    const headerEnd = BigInt(reader.position);
+    const dataOffset = ((headerEnd + alignment - 1n) / alignment) * alignment;
+    if (dataOffset > fileSize) return false;
+    for (const { offset, byteSize } of tensorBounds) {
+      const tensorEnd = dataOffset + offset + byteSize;
+      if (tensorEnd > MAX_UINT64 || tensorEnd > fileSize) return false;
+    }
+    return true;
+  } catch {
+    return false;
+  } finally {
+    if (file !== undefined) {
+      await file.close().catch(() => undefined);
+    }
+  }
 }
 
 /** `general.architecture` (plus lightweight tokenizer/template metadata) of a GGUF source, read in one pass. */
@@ -939,6 +1453,12 @@ function readGgufSingleDiscoveryMetadataSync(path: string): DiscoveryReadResult 
     let projectionDim: number | undefined;
     let splitCount: bigint | undefined;
     let splitNo: bigint | undefined;
+    let splitCountU32: number | undefined;
+    let splitNoU32: number | undefined;
+    let pleWidth: number | undefined;
+    let hasPleLayers = false;
+    let pleHeadOffsets: number[] | undefined;
+    let pleHeadVocabSizes: number[] | undefined;
     const embeddingLengths = new Map<string, number>();
     const contextLengths = new Map<string, number>();
     let tokensCount: number | undefined;
@@ -961,9 +1481,21 @@ function readGgufSingleDiscoveryMetadataSync(path: string): DiscoveryReadResult 
         architecture = type === GGUF_TYPE_STRING ? reader.string() : undefined;
         if (type !== GGUF_TYPE_STRING) reader.skipValue(type);
       } else if (key === 'split.count') {
-        splitCount = readSplitKeyValueSync(reader, type);
+        const split = readSplitKeyValuesSync(reader, type);
+        splitCount = split.raw;
+        splitCountU32 = split.u32;
       } else if (key === 'split.no') {
-        splitNo = readSplitKeyValueSync(reader, type);
+        const split = readSplitKeyValuesSync(reader, type);
+        splitNo = split.raw;
+        splitNoU32 = split.u32;
+      } else if (key === 'qwen4exp.embedding_length_per_layer_input') {
+        pleWidth = readUnsignedIntValueSync(reader, type);
+      } else if (key === 'qwen4exp.ple.layers') {
+        hasPleLayers = readNonNegativeIntArraySync(reader, type) !== undefined;
+      } else if (key === 'qwen4exp.ple.head_offsets') {
+        pleHeadOffsets = readNonNegativeIntArraySync(reader, type);
+      } else if (key === 'qwen4exp.ple.head_vocab_sizes') {
+        pleHeadVocabSizes = readNonNegativeIntArraySync(reader, type);
       } else if (key === 'tokenizer.chat_template' && type === GGUF_TYPE_STRING) {
         const length = reader.length();
         if (length <= MAX_CHAT_TEMPLATE_BYTES) {
@@ -1038,21 +1570,33 @@ function readGgufSingleDiscoveryMetadataSync(path: string): DiscoveryReadResult 
     }
     if (!architecture) throw new Error('GGUF does not declare a non-empty general.architecture');
     let isQwen3NonDense = architecture === 'qwen3' && hasQwen3NonDenseKey;
+    let hasInlineVision = false;
+    let hasPerLayerTokenEmbd = false;
     const qwen3Tracker = architecture === 'qwen3' && !isQwen3NonDense ? new Qwen3TensorShapeTracker() : undefined;
-    if (qwen3Tracker !== undefined && tensors > 0) {
+    const scanQwen4Tensors = architecture === 'qwen4exp';
+    if ((qwen3Tracker !== undefined || scanQwen4Tensors) && tensors > 0) {
       for (let index = 0; index < tensors; index++) {
         const name = reader.string();
         const rank = reader.u32();
         if (rank === 0 || rank > 4) throw new Error('invalid GGUF tensor rank');
         reader.skip(rank * 8 + 4 + 8);
-        if (qwen3Tracker.inspect(name)) {
+        if (qwen3Tracker !== undefined && qwen3Tracker.inspect(name)) {
           isQwen3NonDense = true;
           break;
+        }
+        if (scanQwen4Tensors) {
+          if (name.startsWith('visual.')) hasInlineVision = true;
+          if (name === 'per_layer_token_embd.weight') hasPerLayerTokenEmbd = true;
+          if (hasInlineVision && hasPerLayerTokenEmbd) break;
         }
       }
     }
     const embeddingLength = embeddingLengths.get(architecture);
     const contextLength = contextLengths.get(architecture);
+    const qwen4Ple =
+      architecture === 'qwen4exp'
+        ? buildQwen4PleMetadata(pleWidth, hasPleLayers, pleHeadOffsets, pleHeadVocabSizes)
+        : undefined;
     const hasEmbeddedGpt2Tokenizer =
       tokenizerModel === 'gpt2' &&
       tokensCount !== undefined &&
@@ -1071,6 +1615,11 @@ function readGgufSingleDiscoveryMetadataSync(path: string): DiscoveryReadResult 
         ...(projectionDim !== undefined ? { projectionDim } : {}),
         ...(embeddingLength !== undefined ? { embeddingLength } : {}),
         ...(contextLength !== undefined ? { contextLength } : {}),
+        ...(hasInlineVision ? { hasInlineVision: true } : {}),
+        ...(architecture === 'qwen4exp' && splitCountU32 !== undefined ? { splitCount: splitCountU32 } : {}),
+        ...(architecture === 'qwen4exp' && splitNoU32 !== undefined ? { splitNo: splitNoU32 } : {}),
+        ...(hasPerLayerTokenEmbd ? { hasPerLayerTokenEmbd: true } : {}),
+        ...(qwen4Ple !== undefined ? { qwen4Ple } : {}),
         ...(sampling !== undefined ? { sampling } : {}),
       },
       splitCount,

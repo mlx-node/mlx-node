@@ -289,9 +289,10 @@ export async function routeRequest(
       sendBadRequest(res, error instanceof Error ? error.message : 'Invalid request body');
       return;
     }
+    let preparsed: unknown = undefined;
     try {
-      const parsed: unknown = JSON.parse(raw);
-      if (rejectAudio(parsed) || rejectEmpty(parsed)) return;
+      preparsed = JSON.parse(raw);
+      if (rejectAudio(preparsed) || rejectEmpty(preparsed)) return;
     } catch {
       /* The endpoint reports malformed JSON. */
     }
@@ -310,6 +311,8 @@ export async function routeRequest(
       resolveModel,
       modelWorkCoordinator,
       fingerprint === null || journal === undefined ? undefined : () => journal.begin(fingerprint),
+      undefined,
+      preparsed,
     );
     return;
   }

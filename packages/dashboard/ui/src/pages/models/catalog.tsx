@@ -1362,7 +1362,7 @@ function ActionRow({
     return (
       <>
         <div className={styles.primary}>
-          <InstalledText detailsTo={detailsTo} openTo={openTo} />
+          <InstalledText detailsTo={detailsTo} openTo={build.lacksNamedFile === true ? undefined : openTo} />
           {on !== undefined && state === 'update' && located !== null ? <DoThisOn host={on} /> : null}
         </div>
         {on !== undefined && located !== null ? null : state === 'update' && located !== null ? (
@@ -1976,7 +1976,7 @@ export function CatalogEntryCard(props: {
       draft={draft}
       host={props.host}
       openTo={
-        props.systemOne === true && build.present
+        props.systemOne === true && build.present && build.lacksNamedFile !== true
           ? `/system-one?model=${encodeURIComponent(build.slug)}&build=${encodeURIComponent(build.id)}`
           : undefined
       }

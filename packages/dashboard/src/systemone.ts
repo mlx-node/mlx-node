@@ -368,7 +368,7 @@ export class SystemOneService {
           modelType,
           format: model.format,
           variant: null,
-          supportsImages: modelType === 'clairic',
+          supportsImages: typeof model.images === 'boolean' ? model.images : modelType === 'clairic',
           contextWindow: modelType === 'clairic' ? 65536 : 16384,
           resident: residentNames.has(model.name),
           path: model.path,

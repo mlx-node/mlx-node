@@ -247,6 +247,39 @@ describe('offeredOnHost', () => {
       ]);
       expect(catalogItemForHost(qwen4Item, host(128, 'darwin'))).toBe(qwen4Item);
       expect(catalogItemForHost(qwen4Item, undefined)).toBeUndefined();
+
+      const clef2Item = darwinItems.find((item) => item.label === 'Clef-2 (35B-A3B)')!;
+      expect(clef2Item.builds.map((b) => [b.id, b.slug, b.minMemoryGb, b.minGpuMemoryGb])).toEqual([
+        ['UD-Q6_K', 'clef-2-gguf-ud-q6_k', 64, 32],
+        ['UD-Q4_K_XL', 'clef-2-gguf', undefined, 32],
+      ]);
+      expect(catalogItemForHost(clef2Item, host(24, 'darwin'))).toBeUndefined();
+      expect(catalogItemForHost(clef2Item, host(32, 'darwin'))?.builds.map((b) => b.id)).toEqual(['UD-Q4_K_XL']);
+      expect(catalogItemForHost(clef2Item, host(63, 'darwin'))?.builds.map((b) => b.id)).toEqual(['UD-Q4_K_XL']);
+      expect(catalogItemForHost(clef2Item, host(64, 'darwin'))?.builds.map((b) => b.id)).toEqual([
+        'UD-Q6_K',
+        'UD-Q4_K_XL',
+      ]);
+      expect(catalogItemForHost(clef2Item, host(128, 'darwin'))).toBe(clef2Item);
+      expect(
+        catalogItemForHost(
+          clef2Item,
+          host(32, 'linux', { backend: 'cuda', totalMemoryBytes: 32 * GIB, isUnifiedMemory: false }),
+        )?.builds.map((b) => b.id),
+      ).toEqual(['UD-Q4_K_XL']);
+      expect(
+        catalogItemForHost(
+          clef2Item,
+          host(64, 'linux', { backend: 'cuda', totalMemoryBytes: 32 * GIB, isUnifiedMemory: false }),
+        )?.builds.map((b) => b.id),
+      ).toEqual(['UD-Q6_K', 'UD-Q4_K_XL']);
+      expect(
+        catalogItemForHost(clef2Item, host(128, 'linux', { backend: 'cuda', totalMemoryBytes: 24 * GIB })),
+      ).toBeUndefined();
+      expect(
+        catalogItemForHost(clef2Item, host(128, 'linux', { backend: 'cpu', totalMemoryBytes: 128 * GIB })),
+      ).toBeUndefined();
+      expect(catalogItemForHost(clef2Item, undefined)).toBeUndefined();
     } finally {
       rmSync(modelsDir, { recursive: true, force: true });
     }

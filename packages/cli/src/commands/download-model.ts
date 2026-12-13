@@ -33,6 +33,7 @@ import {
   matchesAnyGlob,
   pickAssetSidecars,
   planGgufProjectors,
+  shouldIncludeTiktokenModel,
   withRetries,
   type GgufLoadEntry,
   type GgufProjectorPlan,
@@ -63,6 +64,7 @@ export {
   isRetriableFetchError,
   pickAssetSidecars,
   planGgufProjectors,
+  shouldIncludeTiktokenModel,
   withRetries,
   type GgufLoadEntry,
   type GgufProjectorPlan,
@@ -205,6 +207,17 @@ async function listModelFilesOnce(
           totalSize += file.size;
         }
       }
+    }
+  }
+
+  if (
+    shouldIncludeTiktokenModel(allFiles.map((file) => file.path)) &&
+    !filesToDownload.some((file) => file.path === 'tiktoken.model')
+  ) {
+    const tiktoken = allFiles.find((file) => file.path === 'tiktoken.model');
+    if (tiktoken !== undefined) {
+      filesToDownload.push(tiktoken);
+      if (tiktoken.size) totalSize += tiktoken.size;
     }
   }
 
@@ -751,13 +764,14 @@ export async function run(argv: string[]) {
           console.log('Use --force to re-verify every file against upstream.\n');
           return;
         }
-        // No root tokenizer and no certified full compat tokenizer set:
-        // inspect the pinned remote manifest once so repos shipping `tokenizer-compat/*`
-        // (e.g. Qwen4 NVFP4) repair missing or truncated compat assets while reusing
-        // already-present shards, and tokenizer-less repos (e.g. DFlash2 drafts) still
-        // short-circuit cleanly — failing open to the already-validated local marker if
-        // the tree endpoint is temporarily unreachable.
-        let missingCompatTokenizer = false;
+        // No root `tokenizer.json` and no certified full `tokenizer-compat/*` set:
+        // inspect the pinned remote manifest once so repos shipping `tiktoken.model`
+        // (e.g. Cloudflare/clef-2) or `tokenizer-compat/*` (e.g. Qwen4 NVFP4) verify
+        // exact byte size and repair missing, uncertified, or truncated tokenizer assets
+        // while reusing already-present shards, and tokenizer-less repos (e.g. DFlash2
+        // drafts) still short-circuit cleanly — failing open to the already-validated
+        // local marker if the tree endpoint is temporarily unreachable.
+        let missingTokenizer = false;
         try {
           console.log('Fetching file list from HuggingFace...\n');
           cachedManifest = await getModelFiles(
@@ -767,8 +781,9 @@ export async function run(argv: string[]) {
             remoteSha,
             completion!.files,
           );
-          missingCompatTokenizer = cachedManifest.filesToDownload.some((f) => {
-            if (!isCompatTokenizerPath(f.path)) return false;
+          missingTokenizer = cachedManifest.filesToDownload.some((f) => {
+            if (f.path !== 'tiktoken.model' && !isCompatTokenizerPath(f.path)) return false;
+            if (!completion!.files.includes(f.path)) return true;
             try {
               const st = statSync(join(outputDir, f.path));
               return !st.isFile() || (f.size > 0 && st.size !== f.size);
@@ -778,9 +793,9 @@ export async function run(argv: string[]) {
           });
         } catch {
           cachedManifest = null;
-          missingCompatTokenizer = false;
+          missingTokenizer = false;
         }
-        if (!missingCompatTokenizer) {
+        if (!missingTokenizer) {
           await repairSidecarsBeforeReturn();
           console.log(`Model already up to date (revision ${remoteSha.slice(0, 7)}).\n`);
           console.log('Use --force to re-verify every file against upstream.\n');
@@ -1257,7 +1272,9 @@ export async function run(argv: string[]) {
     console.log('Note: After download, convert to MLX format:');
     console.log(`    mlx convert --input ${outputDir} --output ${outputDir}-mlx-bf16\n`);
 
-    const requiredFiles = filesToDownload.filter((file) => isCompatTokenizerPath(file.path));
+    const requiredFiles = filesToDownload.filter(
+      (file) => file.path === 'tiktoken.model' || isCompatTokenizerPath(file.path),
+    );
     const success = await verifyDownload(outputDir, weightFiles, requiredFiles);
     if (success) {
       await finalizeSync();

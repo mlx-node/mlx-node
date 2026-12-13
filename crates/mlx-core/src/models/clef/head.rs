@@ -279,26 +279,36 @@ impl JointHead {
             "residual_gate_sigmoid".into(),
             to_target(Activations::sigmoid(&to_f32(gate_raw)?)?)?,
         );
-        let bake_linear = |insert: &mut dyn FnMut(String, MxArray), prefix: &str| -> Result<()> {
-            let weight = self.w(&format!("{prefix}.weight"));
-            insert(format!("{prefix}.weight_t"), weight.transpose(None)?);
-            Ok(())
-        };
-        let bake_cross_attention =
+        let mut consumed_keys: Vec<String> = Vec::new();
+        let mut bake_linear =
             |insert: &mut dyn FnMut(String, MxArray), prefix: &str| -> Result<()> {
-                let weight = self.w(&format!("{prefix}.in_proj_weight"));
-                let bias = self.w(&format!("{prefix}.in_proj_bias"));
-                // Q rows [0,W) of in_proj weight/bias; KV rows [W,3W).
-                let q_w = weight.slice_axis(0, 0, w)?.transpose(None)?;
-                let kv_w = weight.slice_axis(0, w, 3 * w)?.transpose(None)?;
-                let q_b = bias.slice_axis(0, 0, w)?;
-                let kv_b = bias.slice_axis(0, w, 3 * w)?;
-                insert(format!("{prefix}.q"), q_w);
-                insert(format!("{prefix}.kv"), kv_w);
-                insert(format!("{prefix}.q_bias"), q_b);
-                insert(format!("{prefix}.kv_bias"), kv_b);
+                let raw_key = format!("{prefix}.weight");
+                let weight = self.w(&raw_key);
+                insert(format!("{prefix}.weight_t"), weight.transpose(None)?);
+                consumed_keys.push(raw_key);
                 Ok(())
             };
+        let bake_cross_attention = |insert: &mut dyn FnMut(String, MxArray),
+                                    consumed: &mut Vec<String>,
+                                    prefix: &str|
+         -> Result<()> {
+            let weight_key = format!("{prefix}.in_proj_weight");
+            let bias_key = format!("{prefix}.in_proj_bias");
+            let weight = self.w(&weight_key);
+            let bias = self.w(&bias_key);
+            // Q rows [0,W) of in_proj weight/bias; KV rows [W,3W).
+            let q_w = weight.slice_axis(0, 0, w)?.transpose(None)?;
+            let kv_w = weight.slice_axis(0, w, 3 * w)?.transpose(None)?;
+            let q_b = bias.slice_axis(0, 0, w)?;
+            let kv_b = bias.slice_axis(0, w, 3 * w)?;
+            insert(format!("{prefix}.q"), q_w);
+            insert(format!("{prefix}.kv"), kv_w);
+            insert(format!("{prefix}.q_bias"), q_b);
+            insert(format!("{prefix}.kv_bias"), kv_b);
+            consumed.push(weight_key);
+            consumed.push(bias_key);
+            Ok(())
+        };
         for name in [
             "memory_projection",
             "question_projection",
@@ -311,9 +321,10 @@ impl JointHead {
         ] {
             bake_linear(&mut insert, name)?;
         }
+        let mut cross_consumed: Vec<String> = Vec::new();
         for i in 0..self.config.routing_layers {
             let p = format!("evidence_layers.{i}");
-            bake_cross_attention(&mut insert, &format!("{p}.attention"))?;
+            bake_cross_attention(&mut insert, &mut cross_consumed, &format!("{p}.attention"))?;
             bake_linear(&mut insert, &format!("{p}.attention.out_proj"))?;
             bake_linear(&mut insert, &format!("{p}.feedforward.0"))?;
             bake_linear(&mut insert, &format!("{p}.feedforward.3"))?;
@@ -321,13 +332,18 @@ impl JointHead {
         for i in 0..self.config.layers {
             let p = format!("layers.{i}");
             let self_attn = format!("{p}.self_attn");
+            let self_attn_key = format!("{self_attn}.in_proj_weight");
             insert(
                 format!("{self_attn}.in_proj_t"),
-                self.w(&format!("{self_attn}.in_proj_weight"))
-                    .transpose(None)?,
+                self.w(&self_attn_key).transpose(None)?,
             );
+            cross_consumed.push(self_attn_key);
             bake_linear(&mut insert, &format!("{self_attn}.out_proj"))?;
-            bake_cross_attention(&mut insert, &format!("{p}.multihead_attn"))?;
+            bake_cross_attention(
+                &mut insert,
+                &mut cross_consumed,
+                &format!("{p}.multihead_attn"),
+            )?;
             bake_linear(&mut insert, &format!("{p}.multihead_attn.out_proj"))?;
             bake_linear(&mut insert, &format!("{p}.linear1"))?;
             bake_linear(&mut insert, &format!("{p}.linear2"))?;
@@ -335,6 +351,12 @@ impl JointHead {
         let refs: Vec<&MxArray> = inserts.iter().map(|(_, a)| a).collect();
         MxArray::eval_arrays(&refs)?;
         self.derived.extend(inserts);
+        // Drop raw 2D linear/attention weights and split cross-attention biases
+        // whose baked counterparts live in `self.derived` so `JointHead` never
+        // retains or double-counts duplicate GPU tensors.
+        for key in consumed_keys.into_iter().chain(cross_consumed) {
+            self.weights.remove(&key);
+        }
         Ok(())
     }
     pub fn nbytes(&self) -> u64 {
@@ -529,12 +551,29 @@ impl JointHead {
     /// `[vocab, hidden]` table.
     fn group_mean_embeds(
         &self,
-        output: &LinearProj,
+        lookup: impl FnOnce(&[u32]) -> Result<MxArray>,
         ids: &[u32],
         lengths: &[usize],
         dtype: DType,
     ) -> Result<MxArray> {
-        let embeds = output.take_dequantized_rows(ids)?;
+        let mut unique_ids: Vec<u32> = Vec::with_capacity(ids.len());
+        let mut remap: Vec<u32> = Vec::with_capacity(ids.len());
+        let mut seen: HashMap<u32, u32> = HashMap::with_capacity(ids.len());
+        for &id in ids {
+            let pos = *seen.entry(id).or_insert_with(|| {
+                let idx = unique_ids.len() as u32;
+                unique_ids.push(id);
+                idx
+            });
+            remap.push(pos);
+        }
+        let embeds = if unique_ids.len() < ids.len() {
+            let unique_embeds = lookup(&unique_ids)?;
+            let order = MxArray::from_uint32(&remap, &[remap.len() as i64])?;
+            unique_embeds.take(&order, 0)?
+        } else {
+            lookup(ids)?
+        };
         let mut offset = 0;
         let spans: Vec<(usize, usize)> = lengths
             .iter()
@@ -598,6 +637,36 @@ impl JointHead {
         record: &EncodedRecord,
         output: &LinearProj,
     ) -> Result<Vec<Vec<f64>>> {
+        self.forward_with_rows(hidden, record, |ids| output.take_dequantized_rows(ids))
+    }
+
+    #[cfg(not(feature = "test-hooks"))]
+    pub(crate) fn forward_with_rows(
+        &self,
+        hidden: &MxArray,
+        record: &EncodedRecord,
+        lookup: impl FnOnce(&[u32]) -> Result<MxArray>,
+    ) -> Result<Vec<Vec<f64>>> {
+        self.forward_with_rows_impl(hidden, record, lookup)
+    }
+
+    #[cfg(feature = "test-hooks")]
+    #[doc(hidden)]
+    pub fn forward_with_rows(
+        &self,
+        hidden: &MxArray,
+        record: &EncodedRecord,
+        lookup: impl FnOnce(&[u32]) -> Result<MxArray>,
+    ) -> Result<Vec<Vec<f64>>> {
+        self.forward_with_rows_impl(hidden, record, lookup)
+    }
+
+    fn forward_with_rows_impl(
+        &self,
+        hidden: &MxArray,
+        record: &EncodedRecord,
+        lookup: impl FnOnce(&[u32]) -> Result<MxArray>,
+    ) -> Result<Vec<Vec<f64>>> {
         let target_dtype = self.w("hidden_norm.weight").dtype()?;
         let hidden = if hidden.dtype()? == target_dtype {
             hidden.clone()
@@ -641,7 +710,7 @@ impl JointHead {
                 option_lengths.push(end - start);
             }
         }
-        let lexical = self.group_mean_embeds(output, &option_ids_flat, &option_lengths, dtype)?;
+        let lexical = self.group_mean_embeds(lookup, &option_ids_flat, &option_lengths, dtype)?;
         // Option→question gather index, reused by the projection and scoring.
         let mut question_index: Vec<u32> = Vec::with_capacity(option_spans.len());
         let counts: Vec<u32> = record

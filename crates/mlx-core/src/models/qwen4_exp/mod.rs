@@ -2,6 +2,11 @@
 #![cfg_attr(not(test), deny(clippy::unwrap_used, clippy::expect_used))]
 
 pub mod auxiliary;
+#[cfg(not(feature = "test-hooks"))]
+pub(crate) mod clef;
+#[cfg(feature = "test-hooks")]
+#[doc(hidden)]
+pub mod clef;
 pub mod config;
 pub mod copy_history;
 pub mod decoder;

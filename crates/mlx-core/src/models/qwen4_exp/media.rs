@@ -336,6 +336,58 @@ pub fn digest_words(digests: &[ImageCacheDigest]) -> Option<Vec<MediaDigest>> {
 }
 
 impl Prepared {
+    pub(super) fn new(
+        tokens: &[u32],
+        images: Vec<Vec<u8>>,
+        decoded_images: Vec<Option<image::DynamicImage>>,
+        grids_thw: Vec<[i32; 3]>,
+        counts: Vec<usize>,
+        digests: Vec<ImageCacheDigest>,
+        cache_salt: u64,
+    ) -> Result<Self> {
+        let image_runs = find_image_runs(tokens, &counts)?;
+        let last_image_end = image_runs.last().map_or(0, |&(_, end)| end);
+        let image_token_positions = crate::engine::cache::map_expanded_image_token_positions(
+            tokens,
+            IMAGE_TOKEN_ID as u32,
+            &counts,
+            &digests,
+        )
+        .map_err(Error::from_reason)?;
+        let grid_flat: Vec<i32> = grids_thw
+            .iter()
+            .flat_map(|grid| grid.iter().copied())
+            .collect();
+        let grid_arr = MxArray::from_int32(&grid_flat, &[grids_thw.len() as i64, 3])?;
+        let ids = MxArray::from_uint32(tokens, &[1, tokens.len() as i64])?;
+        let (positions_arr, delta) = get_rope_index(&ids, Some(&grid_arr), 2, IMAGE_TOKEN_ID)?;
+        let positions_flat = positions_arr.to_int32()?;
+        let axes: Vec<[i64; 3]> = (0..tokens.len())
+            .map(|i| {
+                [
+                    positions_flat[i] as i64,
+                    positions_flat[tokens.len() + i] as i64,
+                    positions_flat[2 * tokens.len() + i] as i64,
+                ]
+            })
+            .collect();
+
+        Ok(Self {
+            raw_images: images,
+            decoded_images,
+            grids_thw,
+            counts,
+            encoded_features: None,
+            positions: axes,
+            delta,
+            digests,
+            image_runs,
+            image_token_positions,
+            last_image_end,
+            cache_salt,
+        })
+    }
+
     /// Exact causal `(rope_delta, digests, media_prompt_len, splits_image)` at
     /// block row `row` (`row <= positions.len()`). `splits_image` is `true`
     /// only when an image run strictly straddles `row` (`start < row < end`),
@@ -1088,9 +1140,32 @@ impl Inner {
         suffix: &[u32],
         cache_salt: u64,
     ) -> Result<()> {
-        let Some(mut media) = self.media_prefill.take() else {
+        let Some(media) = self.media_prefill.as_mut() else {
             return Ok(());
         };
+        self.vision.encode_suffix(
+            &mut self.decoder,
+            media,
+            base,
+            suffix,
+            cache_salt,
+            self.memory_plan.ceiling_bytes(),
+        )
+    }
+}
+
+impl Vision {
+    /// Shared lazy encoder for generation and joint decisions. Skip cached
+    /// images and retain only feature handles until their prefill chunk.
+    pub(super) fn encode_suffix(
+        &mut self,
+        decoder: &mut super::decoder::Decoder,
+        media: &mut Prepared,
+        base: usize,
+        suffix: &[u32],
+        cache_salt: u64,
+        ceiling: u64,
+    ) -> Result<()> {
         let result = (|| -> Result<()> {
             if base >= media.last_image_end || suffix.is_empty() {
                 media.encoded_features = None;
@@ -1106,14 +1181,14 @@ impl Inner {
                 .copied()
                 .find(|&t| t != IMAGE_TOKEN_ID as u32)
                 .or_else(|| {
-                    self.decoder
+                    decoder
                         .history
                         .iter()
                         .copied()
                         .find(|&t| t != IMAGE_TOKEN_ID as u32)
                 })
                 .unwrap_or(suffix[0]);
-            let text_dtype = self.decoder.embed_token(sample_text_token)?.dtype()?;
+            let text_dtype = decoder.embed_token(sample_text_token)?.dtype()?;
 
             struct UniqueMiss {
                 primary_idx: usize,
@@ -1131,9 +1206,9 @@ impl Inner {
                 if run_end <= base {
                     continue;
                 }
-                self.decoder.check_cancelled()?;
+                decoder.check_cancelled()?;
                 let cache_key = (cache_salt, media.digests[idx], media.grids_thw[idx]);
-                if let Some(cached_feat) = self.vision.get_cached(cache_key) {
+                if let Some(cached_feat) = self.get_cached(cache_key) {
                     per_image_features[idx] = Some(cached_feat);
                     continue;
                 }
@@ -1164,9 +1239,9 @@ impl Inner {
 
             if !unique_misses.is_empty() {
                 let processor = image_processor();
-                self.vision.load(&mut self.decoder.weights)?;
+                self.load(&mut decoder.weights)?;
                 let (vision_cfg, bf16_activations) = {
-                    let encoder = self.vision.encoder.as_ref().ok_or_else(|| {
+                    let encoder = self.encoder.as_ref().ok_or_else(|| {
                         Error::from_reason("Qwen4 vision encoder was not initialized")
                     })?;
                     let bf16 = crate::accelerator::cuda_ops_available()
@@ -1176,9 +1251,9 @@ impl Inner {
                 };
                 let mut cursor = 0usize;
                 while cursor < unique_misses.len() {
-                    self.decoder.check_cancelled()?;
+                    decoder.check_cancelled()?;
                     let headroom_bytes = vision_live_headroom_bytes(
-                        self.memory_plan.ceiling_bytes(),
+                        ceiling,
                         crate::array::memory::memory_limit_bytes(),
                         crate::array::memory::active_memory_bytes(),
                         crate::cache_limit::coordinator().registered_pool_bytes(),
@@ -1232,7 +1307,7 @@ impl Inner {
                                 ));
                             }
                         }
-                        let encoder = self.vision.encoder.as_ref().ok_or_else(|| {
+                        let encoder = self.encoder.as_ref().ok_or_else(|| {
                             Error::from_reason("Qwen4 vision encoder was not initialized")
                         })?;
                         let mut combined = encoder.forward_with_layer_barrier_override(
@@ -1272,14 +1347,14 @@ impl Inner {
                     }
                     #[cfg(any(test, feature = "test-hooks"))]
                     {
-                        self.vision.encoder_forward_calls += batch_misses.len();
-                        self.vision.encoder_microbatch_calls += 1;
+                        self.encoder_forward_calls += batch_misses.len();
+                        self.encoder_microbatch_calls += 1;
                         if force_per_layer_barrier {
-                            self.vision.encoder_forced_barrier_calls += 1;
+                            self.encoder_forced_barrier_calls += 1;
                         }
                     }
                     for (miss, feature) in batch_misses.iter().zip(sliced_features) {
-                        self.vision.insert_cached(miss.key, feature.clone());
+                        self.insert_cached(miss.key, feature.clone());
                         for &idx in &miss.target_indices {
                             per_image_features[idx] = Some(feature.clone());
                         }
@@ -1291,10 +1366,11 @@ impl Inner {
             Ok(())
         })();
         media.decoded_images.clear();
-        self.media_prefill = Some(media);
         result
     }
+}
 
+impl Inner {
     pub fn run_media_owned(
         &mut self,
         args: &mut WholeTurnArgs<'_>,
@@ -1360,47 +1436,15 @@ impl Inner {
             .min(i32::try_from(max_output).unwrap_or(i32::MAX));
         let mut expanded_config = args.config.clone();
         expanded_config.max_new_tokens = Some(expanded_params.max_new_tokens);
-        let image_runs = find_image_runs(&tokens, &counts)?;
-        let last_image_end = image_runs.last().map_or(0, |&(_, end)| end);
-        let image_token_positions = crate::engine::cache::map_expanded_image_token_positions(
+        self.media_prefill = Some(Prepared::new(
             &tokens,
-            IMAGE_TOKEN_ID as u32,
-            &counts,
-            &digests,
-        )
-        .map_err(Error::from_reason)?;
-        let grid_flat: Vec<i32> = grids_thw
-            .iter()
-            .flat_map(|grid| grid.iter().copied())
-            .collect();
-        let grid_arr = MxArray::from_int32(&grid_flat, &[grids_thw.len() as i64, 3])?;
-        let ids = MxArray::from_uint32(&tokens, &[1, tokens.len() as i64])?;
-        let (positions_arr, delta) = get_rope_index(&ids, Some(&grid_arr), 2, IMAGE_TOKEN_ID)?;
-        let positions_flat = positions_arr.to_int32()?;
-        let axes: Vec<[i64; 3]> = (0..tokens.len())
-            .map(|i| {
-                [
-                    positions_flat[i] as i64,
-                    positions_flat[tokens.len() + i] as i64,
-                    positions_flat[2 * tokens.len() + i] as i64,
-                ]
-            })
-            .collect();
-
-        self.media_prefill = Some(Prepared {
-            raw_images: images,
+            images,
             decoded_images,
             grids_thw,
             counts,
-            encoded_features: None,
-            positions: axes,
-            delta,
             digests,
-            image_runs,
-            image_token_positions,
-            last_image_end,
-            cache_salt: args.params.cache_salt,
-        });
+            args.params.cache_salt,
+        )?);
         let arm_draft = matches!(
             args.plan.decoder,
             crate::engine::plan::DecoderPlan::Speculative(

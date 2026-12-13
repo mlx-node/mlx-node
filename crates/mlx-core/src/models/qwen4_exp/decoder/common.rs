@@ -931,7 +931,8 @@ impl Decoder {
         // The reference submits whole layer groups. Inside a checked device
         // transaction, its final join also completes every auxiliary state
         // before bank readers are released or a failed window is replayed.
-        if self.deferred_state_submission() || self.cuda_deferred_state() {
+        if self.stateless_decision || self.deferred_state_submission() || self.cuda_deferred_state()
+        {
             Ok(())
         } else {
             self.submit(arrays, context)
@@ -1140,7 +1141,15 @@ impl Decoder {
         let need_indexer_q = self.verification.is_some()
             || effective_end > self.config.indexer_budget
             || paged_needs_indexer;
-        self.attention_projections_with_indexer_q(x, i, need_indexer_q)
+        // During single-chunk stateless decision prefill with `!sparse` and
+        // non-F32 activations (so `attention_window` always handles the pass),
+        // indexer keys are never read by any subsequent chunk or decode step.
+        let need_indexer_k = !(self.stateless_decision
+            && !need_indexer_q
+            && !self.has_kv_pool()
+            && self.position_override.is_none()
+            && x.dtype()? != DType::Float32);
+        self.attention_projections_with_indexer(x, i, need_indexer_q, need_indexer_k)
     }
 
     pub fn attention_projections_with_indexer_q(
@@ -1148,6 +1157,16 @@ impl Decoder {
         x: &MxArray,
         i: usize,
         need_indexer_q: bool,
+    ) -> Result<AttentionProjections> {
+        self.attention_projections_with_indexer(x, i, need_indexer_q, true)
+    }
+
+    fn attention_projections_with_indexer(
+        &mut self,
+        x: &MxArray,
+        i: usize,
+        need_indexer_q: bool,
+        need_indexer_k: bool,
     ) -> Result<AttentionProjections> {
         let p = format!("layers.{i}.self_attn");
         let g = format!("blk.{i}");
@@ -1181,7 +1200,10 @@ impl Decoder {
         };
         let ih = self.config.indexer_n_heads as i64;
         let id = self.config.indexer_head_dim as i64;
-        let (iq, ik) = if self.gguf() {
+        let (iq, ik) = if !need_indexer_q && !need_indexer_k {
+            let empty = MxArray::zeros(&[1, x.shape_at(1)?, 0], Some(x.dtype()?))?;
+            (empty.clone(), empty)
+        } else if self.gguf() {
             if !need_indexer_q {
                 let ik = if q_in.is_some() {
                     self.weights.linear_with_quantized(

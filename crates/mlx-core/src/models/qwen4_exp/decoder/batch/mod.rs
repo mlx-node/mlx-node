@@ -1225,9 +1225,14 @@ impl Decoder {
                     )?
                 };
                 if let Some((y, next_state, next_hist)) = fused_res {
-                    self.submit_state(&[&next_state, &next_hist], "qwen4::batch::recurrent_state")?;
-                    cache.recurrent = Some(next_state);
-                    cache.conv = Some(next_hist);
+                    if !self.stateless_decision {
+                        self.submit_state(
+                            &[&next_state, &next_hist],
+                            "qwen4::batch::recurrent_state",
+                        )?;
+                        cache.recurrent = Some(next_state);
+                        cache.conv = Some(next_hist);
+                    }
                     return self.linear(
                         &y,
                         &format!("{p}.out_proj.weight"),

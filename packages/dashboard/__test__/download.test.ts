@@ -7154,7 +7154,7 @@ describe('a full record with no config.json of a build that needs one, as before
   });
 });
 
-describe('incomplete split / missing Engram protection on updates', () => {
+describe('incomplete checkpoint protection on updates', () => {
   async function runToTerminal(manager: DownloadManager, slug: string): Promise<DownloadEvent[]> {
     const events: DownloadEvent[] = [];
     const id = manager.start(slug).id;
@@ -7162,6 +7162,112 @@ describe('incomplete split / missing Engram protection on updates', () => {
     await waitFor(() => events.some((event) => ['done', 'error', 'cancelled'].includes(event.type)));
     return events;
   }
+
+  it('offers to repair a same-revision Clef-2 install missing the rank file and verifies the repair', async () => {
+    const slug = 'clef-2-gguf-ud-q6_k';
+    const repo = 'Brooooooklyn/Clef-2-GGUF';
+    const dir = join(modelsDir, slug);
+    const contents: Record<string, string> = {
+      'config.json': JSON.stringify({ model_type: 'qwen4_moe' }),
+      'UD-Q6_K/Clef-2-UD-Q6_K-00001-of-00002.gguf': 'shard1',
+      'UD-Q6_K/Clef-2-UD-Q6_K-00002-of-00002.gguf': 'shard2',
+      'mmproj-BF16.gguf': 'proj',
+      'joint_head.safetensors': 'head',
+      'joint_head_config.json': '{}',
+      'tokenizer_config.json': '{}',
+      'preprocessor_config.json': '{}',
+      'processor_config.json': '{}',
+      'video_preprocessor_config.json': '{}',
+    };
+    const files = Object.keys(contents);
+    mkdirSync(dir);
+    for (const file of files) {
+      mkdirSync(dirname(join(dir, file)), { recursive: true });
+      writeFileSync(join(dir, file), contents[file]!);
+    }
+    writeFileSync(
+      join(dir, MARKER_FILE),
+      JSON.stringify({ repo, revision: SHA_A, files, scope: 'full', completedAt: new Date().toISOString() }),
+    );
+    hub.shaByRepo[repo] = SHA_A;
+    hub.manifests[repo] = files.map((path) => entryOf(path, Buffer.from(contents[path]!)));
+    const m = new DownloadManager({
+      modelsDir,
+      cacheDir,
+      fetchImpl: async (input) => {
+        const url = typeof input === 'string' ? input : input instanceof URL ? input.href : input.url;
+        const path = url.split('/').slice(3).join('/');
+        return new Response(contents[path] ?? contents[basename(path)]!);
+      },
+    });
+    const build = buildState(slug)!;
+    expect(build.present).toBe(true);
+    expect(hasUpdate(build, new Map([[repo, SHA_A]]))).toBe(true);
+
+    const missing = await runToTerminal(m, slug);
+    expect(missing.at(-1)).toMatchObject({ type: 'error', message: expect.stringContaining('tiktoken.model') });
+    expect(hub.downloaded).toEqual([]);
+    expect(readCompletion(dir)?.files).toEqual(files);
+
+    contents['tiktoken.model'] = 'ranks';
+    hub.manifests[repo].push(entryOf('tiktoken.model', Buffer.from('ranks')));
+    expect((await runToTerminal(m, slug)).at(-1)?.type).toBe('done');
+    expect(readCompletion(dir)?.files).toContain('tiktoken.model');
+    expect(existsSync(join(dir, 'tiktoken.model'))).toBe(true);
+    expect(hasUpdate(buildState(slug)!, new Map([[repo, SHA_A]]))).toBe(false);
+    await m.shutdown();
+  });
+
+  it('refuses Clef-2 and Clairic manifests carrying only decision head sidecars without backbone weights', async () => {
+    const clefRepo = 'Brooooooklyn/Clef-2-GGUF';
+    hub.shaByRepo[clefRepo] = SHA_A;
+    hub.manifests[clefRepo] = [
+      entryOf('config.json', Buffer.from(JSON.stringify({ model_type: 'qwen4_moe' }))),
+      entryOf('mmproj-BF16.gguf', Buffer.from('proj')),
+      entryOf('joint_head.safetensors', Buffer.from('head')),
+      entryOf('joint_head_config.json', Buffer.from('{}')),
+      entryOf('tokenizer_config.json', Buffer.from('{}')),
+      entryOf('tiktoken.model', Buffer.from('ranks')),
+      entryOf('preprocessor_config.json', Buffer.from('{}')),
+      entryOf('processor_config.json', Buffer.from('{}')),
+      entryOf('video_preprocessor_config.json', Buffer.from('{}')),
+    ];
+
+    const clairicRepo = 'Brooooooklyn/Clairic-Flash-GGUF';
+    const clairicAssets = 'Cloudflare/clairic-flash';
+    hub.shaByRepo[clairicRepo] = SHA_A;
+    hub.shaByRepo[clairicAssets] = SHA_A;
+    hub.manifests[clairicRepo] = [
+      entryOf('mmproj-BF16.gguf', Buffer.from('proj')),
+      entryOf('clair_head.safetensors', Buffer.from('head')),
+      entryOf('clair_head_config.json', Buffer.from('{}')),
+      entryOf('preprocessor_config.json', Buffer.from('{}')),
+    ];
+    hub.manifests[clairicAssets] = [entryOf('config.json', Buffer.from(JSON.stringify({ model_type: 'qwen3_5' })))];
+
+    const m = new DownloadManager({
+      modelsDir,
+      cacheDir,
+      fetchImpl: makeFetchImpl({}),
+    });
+    try {
+      for (const slug of ['clef-2-gguf-ud-q6_k', 'clef-2-gguf']) {
+        const clefEvents = await runToTerminal(m, slug);
+        expect(clefEvents.at(-1), slug).toMatchObject({
+          type: 'error',
+          message: expect.stringContaining('not a complete model'),
+        });
+      }
+      const clairicEvents = await runToTerminal(m, 'clairic-flash-gguf');
+      expect(clairicEvents.at(-1)).toMatchObject({
+        type: 'error',
+        message: expect.stringContaining('not a complete model'),
+      });
+      expect(hub.downloaded).toEqual([]);
+    } finally {
+      await m.shutdown();
+    }
+  });
 
   it.skipIf(process.platform !== 'darwin')(
     'refuses a Qwen4-35B-A3B update when Hub omits or renames the Engram file and preserves the working install',

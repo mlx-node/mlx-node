@@ -13,16 +13,40 @@ interface Binding extends ModelAdmissionLane {
   model: SystemOneModel;
   canonicalName: string;
   identity: ModelIdentity | undefined;
+  refCount: number;
   pending: number;
   active: number;
   begun: number;
   lastSettleAt: number;
   tail: Promise<void>;
+  onIdle?: () => void;
 }
+function finishIfIdle(binding: Binding): void {
+  if (binding.refCount !== 0 || binding.pending !== 0 || binding.active !== 0 || !binding.onIdle) return;
+  const finish = binding.onIdle;
+  delete binding.onIdle;
+  finish();
+}
+
 export interface DecisionEntry {
   id: string;
   created: number;
   binding: Binding;
+}
+
+interface PendingDecisionDisposal {
+  cancelled: boolean;
+  onCancel?: () => void;
+}
+
+/** Coordination handle for a queued decision-model disposal microtask. */
+export interface DecisionDisposalHandle {
+  /**
+   * Transition a queued disposal from pending to started iff it was not
+   * cancelled by re-registration and the model is still unowned and idle.
+   * Marks the model as disposing/disposed so later `register()` calls throw.
+   */
+  tryStart(): boolean;
 }
 
 /** Injectable seams for {@link DecisionRegistry} (unit tests). */
@@ -54,12 +78,16 @@ export interface ResidentDecisionBinding {
 export class DecisionRegistry {
   private readonly entries = new Map<string, DecisionEntry>();
   private readonly bindings = new WeakMap<SystemOneModel, Binding>();
+  private readonly pendingDisposals = new Map<SystemOneModel, PendingDecisionDisposal>();
+  private readonly disposedModels = new WeakSet<SystemOneModel>();
   private readonly permits = new WeakMap<
     PreDispatchAdmission,
     { binding: Binding; released: boolean; consumed: boolean }
   >();
   private readonly work: WorkLedger;
   private readonly now: () => number;
+  private totalLeases = 0;
+  private totalPreDispatchAdmits = 0;
   constructor(
     private readonly maxQueueDepth?: number,
     deps: DecisionRegistryDeps = {},
@@ -67,18 +95,29 @@ export class DecisionRegistry {
     this.work = deps.work ?? WORK;
     this.now = deps.now ?? Date.now;
   }
+  /** Active/acquired decision leases across all bindings (including unregistered bindings pending teardown). */
+  get dispatchLeaseCount(): number {
+    return this.totalLeases;
+  }
+  /** Unconsumed pre-dispatch decision permits across all bindings. */
+  get preDispatchAdmitCount(): number {
+    return this.totalPreDispatchAdmits;
+  }
   private reserve(binding: Binding): PreDispatchAdmission {
     if (this.maxQueueDepth !== undefined && binding.pending >= this.maxQueueDepth + 1) {
       noteQueueRejection('decision');
       throw new DecisionQueueFullError('CLEF request queue is full');
     }
     binding.pending++;
+    this.totalPreDispatchAdmits++;
     const state = { binding, released: false, consumed: false };
     const permit = {
       release: () => {
         if (!state.released && !state.consumed) {
           state.released = true;
           binding.pending--;
+          this.totalPreDispatchAdmits--;
+          finishIfIdle(binding);
         }
       },
     };
@@ -88,13 +127,74 @@ export class DecisionRegistry {
   lane(name: string): ModelAdmissionLane | undefined {
     return this.entries.get(name)?.binding;
   }
+  /** True once `model.dispose()` has started (or completed) for this instance. */
+  isDisposingOrDisposed(model: SystemOneModel): boolean {
+    return this.disposedModels.has(model);
+  }
+  /** True while `model` has any live alias, pre-dispatch permit, or active dispatch. */
+  hasModel(model: SystemOneModel): boolean {
+    const binding = this.bindings.get(model);
+    return binding !== undefined && (binding.refCount > 0 || binding.pending > 0 || binding.active > 0);
+  }
+  /**
+   * Register a cancellable pending disposal for an idle, unowned model.
+   * Re-registering the same model before `tryStart()` runs cancels the pending
+   * teardown and invokes `onCancel` instead of disposing the live instance.
+   */
+  beginPendingDisposal(model: SystemOneModel, onCancel?: () => void): DecisionDisposalHandle {
+    const previous = this.pendingDisposals.get(model);
+    if (previous) {
+      previous.cancelled = true;
+      this.pendingDisposals.delete(model);
+      previous.onCancel?.();
+    }
+    const token: PendingDecisionDisposal = { cancelled: false, onCancel };
+    this.pendingDisposals.set(model, token);
+    return {
+      tryStart: () => {
+        if (token.cancelled || this.pendingDisposals.get(model) !== token) return false;
+        if (this.hasModel(model)) {
+          token.cancelled = true;
+          this.pendingDisposals.delete(model);
+          return false;
+        }
+        this.pendingDisposals.delete(model);
+        this.disposedModels.add(model);
+        return true;
+      },
+    };
+  }
   register(name: string, model: SystemOneModel, opts?: { identity?: ModelIdentity }): void {
+    if (this.disposedModels.has(model)) {
+      throw new Error('Cannot register a decision model that is disposing or disposed');
+    }
+    const pendingDisposal = this.pendingDisposals.get(model);
+    if (pendingDisposal) {
+      pendingDisposal.cancelled = true;
+      this.pendingDisposals.delete(model);
+      pendingDisposal.onCancel?.();
+    }
+    const existing = this.entries.get(name);
+    if (existing) {
+      if (existing.binding.model === model) {
+        if (existing.binding.identity === undefined && opts?.identity !== undefined) {
+          existing.binding.identity = opts.identity;
+        }
+        delete existing.binding.onIdle;
+        existing.created = Math.floor(Date.now() / 1000);
+        return;
+      }
+      this.entries.delete(name);
+      existing.binding.refCount = Math.max(0, existing.binding.refCount - 1);
+      finishIfIdle(existing.binding);
+    }
     let binding = this.bindings.get(model);
     if (!binding) {
       const created: Binding = {
         model,
         canonicalName: name,
         identity: opts?.identity,
+        refCount: 0,
         pending: 0,
         active: 0,
         begun: 0,
@@ -107,13 +207,27 @@ export class DecisionRegistry {
     } else if (binding.identity === undefined && opts?.identity !== undefined) {
       binding.identity = opts.identity;
     }
+    delete binding.onIdle;
+    binding.refCount += 1;
     this.entries.set(name, { id: name, created: Math.floor(Date.now() / 1000), binding });
   }
   get(name: string): SystemOneModel | undefined {
     return this.entries.get(name)?.binding.model;
   }
-  unregister(name: string): boolean {
-    return this.entries.delete(name);
+  unregister(name: string, onIdle?: (model: SystemOneModel) => void): boolean {
+    const binding = this.entries.get(name)?.binding;
+    if (!binding) return false;
+    this.entries.delete(name);
+    binding.refCount = Math.max(0, binding.refCount - 1);
+    // Aliases, pre-dispatch permits and admitted requests share ownership.
+    // Record teardown even while other aliases remain so dropping the final
+    // alias (e.g. during alias repointing) still disposes once idle;
+    // re-registering the same instance cancels a pending teardown.
+    if (onIdle) {
+      binding.onIdle = () => onIdle(binding.model);
+    }
+    finishIfIdle(binding);
+    return true;
   }
   list(): { id: string; object: string; created: number; owned_by: string }[] {
     return [...this.entries.values()].map((e) => ({
@@ -180,6 +294,8 @@ export class DecisionRegistry {
     if (!state || state.binding !== binding || state.released || state.consumed)
       throw new Error('Invalid CLEF admission permit');
     state.consumed = true;
+    this.totalPreDispatchAdmits--;
+    this.totalLeases++;
     let released = false;
     let used = false;
     const work = this.work;
@@ -193,6 +309,8 @@ export class DecisionRegistry {
         if (!released) {
           released = true;
           binding.pending--;
+          this.totalLeases--;
+          finishIfIdle(binding);
         }
       },
       async run<T>(fn: () => Promise<T>, signal?: AbortSignal): Promise<T> {
@@ -233,6 +351,7 @@ export class DecisionRegistry {
           // A cancelled waiter must not let its successor overtake the
           // still-running predecessor.
           void previous.then(finish);
+          finishIfIdle(binding);
         }
       },
     };

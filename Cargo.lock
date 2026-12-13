@@ -1816,6 +1816,7 @@ dependencies = [
  "base64-simd",
  "cc",
  "criterion",
+ "fancy-regex 0.20.2",
  "futures",
  "half",
  "image",

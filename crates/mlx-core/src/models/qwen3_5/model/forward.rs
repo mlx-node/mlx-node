@@ -887,10 +887,6 @@ impl Qwen35Inner {
             }
         }
         check_cancel(cancelled)?;
-        let rows: Vec<_> = record.questions.iter().zip(probabilities).map(|(q,p)| serde_json::json!({"id":q.id,"type":q.kind,"options":q.option_ids,"probabilities":p})).collect();
-        serde_json::to_string(
-            &serde_json::json!({"questions":rows,"input_tokens":record.input_ids.len()}),
-        )
-        .map_err(|e| Error::from_reason(e.to_string()))
+        encoding::response(&record, probabilities)
     }
 }

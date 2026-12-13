@@ -339,4 +339,91 @@ mod tests {
         assert!(JointHead::span_means(&x_f32, DType::Float32, &[(10, 5)]).is_err());
         assert!(JointHead::span_means(&x_f32, DType::Float32, &[(0, t + 1)]).is_err());
     }
+
+    #[test]
+    fn bake_derived_drops_duplicate_2d_raw_weights_and_deduplicates_option_lookup() {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../__test__/fixtures/clef");
+        let raw_total_bytes: u64 = mlx_core::utils::safetensors::load_safetensors_lazy(
+            root.join("joint_head.safetensors"),
+        )
+        .unwrap()
+        .values()
+        .map(|a| a.nbytes() as u64)
+        .sum();
+        let head = JointHead::load(&root, 8).unwrap();
+
+        for dropped in [
+            "memory_projection.weight",
+            "layers.0.self_attn.in_proj_weight",
+            "evidence_layers.0.attention.in_proj_weight",
+            "evidence_layers.0.attention.in_proj_bias",
+        ] {
+            assert!(
+                !head.weights.contains_key(dropped),
+                "{dropped} should be dropped"
+            );
+        }
+        for retained in [
+            "hidden_norm.weight",
+            "type_embedding.weight",
+            "layers.0.self_attn.in_proj_bias",
+        ] {
+            assert!(
+                head.weights.contains_key(retained),
+                "{retained} should stay live"
+            );
+        }
+        assert!(head.nbytes() < raw_total_bytes + 64);
+
+        // `group_mean_embeds` deduplicates 16 repeated option tokens to 4 unique IDs
+        // while producing identical probabilities to `head.forward`.
+        let fixture: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(root.join("head.json")).unwrap())
+                .unwrap();
+        let array = |name: &str, shape: &[i64]| {
+            let data: Vec<f32> = fixture[name]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|v| v.as_f64().unwrap() as f32)
+                .collect();
+            MxArray::from_float32(&data, shape).unwrap()
+        };
+        let (hidden, output) = (array("hidden", &[1, 24, 8]), array("output", &[32, 8]));
+        let record = EncodedRecord {
+            input_ids: vec![
+                0, 1, 2, 3, 4, 5, 4, 5, 6, 7, 4, 5, 6, 7, 4, 5, 6, 7, 4, 5, 6, 7, 8, 9,
+            ],
+            questions: vec![
+                EncodedQuestion {
+                    id: "q1".into(),
+                    kind: 0,
+                    span: (1, 4),
+                    option_spans: vec![(4, 8), (8, 12)],
+                    option_ids: vec!["true".into(), "false".into()],
+                },
+                EncodedQuestion {
+                    id: "q2".into(),
+                    kind: 0,
+                    span: (1, 4),
+                    option_spans: vec![(12, 16), (16, 20)],
+                    option_ids: vec!["true".into(), "false".into()],
+                },
+            ],
+        };
+        let mut requested_len = 0usize;
+        let actual = head
+            .forward_with_rows(&hidden, &record, |ids| {
+                requested_len = ids.len();
+                output.take(&MxArray::from_uint32(ids, &[ids.len() as i64])?, 0)
+            })
+            .unwrap();
+        assert_eq!(requested_len, 4);
+        let output_proj =
+            LinearProj::Standard(mlx_core::nn::Linear::from_weights(&output, None).unwrap());
+        assert_eq!(
+            actual,
+            head.forward(&hidden, &record, &output_proj).unwrap()
+        );
+    }
 }

@@ -18472,6 +18472,55 @@
             "listed": false
           }
         ]
+      },
+      {
+        "label": "Clef-2 (35B-A3B)",
+        "description": "Multimodal Qwen4 decisions for text, JSON and images",
+        "category": "systemone",
+        "minMemoryGb": 32,
+        "builds": [
+          {
+            "id": "UD-Q6_K",
+            "hfRepo": "Brooooooklyn/Clef-2-GGUF",
+            "sizeGb": 51.1,
+            "source": "GGUF",
+            "note": "Recommended",
+            "included": "Q8_0 Engram streams from SSD · Vision and joint head included",
+            "minMemoryGb": 64,
+            "minGpuMemoryGb": 32,
+            "slug": "clef-2-gguf-ud-q6_k",
+            "installed": false,
+            "present": false,
+            "heldBy": null,
+            "blockedByForeignDir": false,
+            "blocker": null,
+            "localRevision": null,
+            "localAssetsRepo": null,
+            "localAssetsRevision": null,
+            "located": null,
+            "listed": false
+          },
+          {
+            "id": "UD-Q4_K_XL",
+            "hfRepo": "Brooooooklyn/Clef-2-GGUF",
+            "sizeGb": 36.8,
+            "source": "GGUF",
+            "note": "14.4 GB smaller",
+            "included": "IQ4_NL Engram streams from SSD · Vision and joint head included",
+            "minGpuMemoryGb": 32,
+            "slug": "clef-2-gguf",
+            "installed": false,
+            "present": false,
+            "heldBy": null,
+            "blockedByForeignDir": false,
+            "blocker": null,
+            "localRevision": null,
+            "localAssetsRepo": null,
+            "localAssetsRevision": null,
+            "located": null,
+            "listed": false
+          }
+        ]
       }
     ]
   },

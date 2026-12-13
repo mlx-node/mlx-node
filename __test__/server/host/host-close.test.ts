@@ -5,7 +5,7 @@ import { join } from 'node:path';
 import type { LoadableModel } from '@mlx-node/lm';
 import type { ServableModel } from '@mlx-node/server';
 import { FLUSH_MS } from '@mlx-node/server/supervision';
-import { afterEach, describe, expect, it } from 'vite-plus/test';
+import { afterEach, describe, expect, it, vi } from 'vite-plus/test';
 
 import { createInferenceHost, type InferenceHost } from '../../../packages/server/src/host/index.js';
 
@@ -35,6 +35,209 @@ async function modelsDir(): Promise<string> {
 }
 
 describe('host close', () => {
+  async function decisionHost() {
+    const host = await createInferenceHost({
+      port: 0,
+      modelsDir: await modelsDir(),
+      disableStore: true,
+      estimateContextWindow: async () => null,
+      coldCacheDrain: () => true,
+      sweepCacheLeftovers: () => 0,
+    });
+    hosts.push(host);
+    let disposed = 0;
+    const model = {
+      kind: 'decision' as const,
+      async decideRaw(): Promise<never> {
+        throw new Error('not invoked');
+      },
+      async dispose() {
+        await new Promise<void>((resolve) => setImmediate(resolve));
+        disposed++;
+      },
+    };
+    host.server.registry.registerDecision('clef-2', model);
+    host.server.registry.registerDecision('alias', model);
+    return { host, disposals: () => disposed };
+  }
+
+  it('awaits the final decision model disposal once across aliases', async () => {
+    const { host, disposals } = await decisionHost();
+    await host.close({ timeoutMs: 250 });
+    expect(disposals()).toBe(1);
+    expect(host.server.registry.decisions.list()).toHaveLength(0);
+  });
+
+  it('lets a late decision release its model after a forced close', async () => {
+    const { host, disposals } = await decisionHost();
+    const started = Promise.withResolvers<void>();
+    const finish = Promise.withResolvers<void>();
+    const lease = host.server.registry.decisions.acquire('alias')!;
+    const request = host.server.modelWork.withInference(() =>
+      lease.run(async () => {
+        started.resolve();
+        await finish.promise;
+      }),
+    );
+    await started.promise;
+    try {
+      await host.close({ timeoutMs: 0 });
+      expect(disposals()).toBe(0);
+      expect(host.server.registry.decisions.list()).toHaveLength(0);
+    } finally {
+      finish.resolve();
+      await request;
+      lease.release();
+    }
+    await host.server.registry.settleModelDisposals();
+    expect(disposals()).toBe(1);
+  });
+
+  it('disposes a decision model when primary is unregistered with dispose and the last alias drops later without dispose', async () => {
+    const { host, disposals } = await decisionHost();
+    host.server.registry.unregister('clef-2', { dispose: true });
+    expect(disposals()).toBe(0);
+    // Dropping the final alias without `{ dispose: true }` (e.g. during alias repointing) still triggers disposal.
+    host.server.registry.unregister('alias');
+    await host.server.registry.settleModelDisposals();
+    expect(disposals()).toBe(1);
+  });
+
+  it('catches synchronous throws from decision model dispose() without escaping unregister()', async () => {
+    const host = await createInferenceHost({
+      port: 0,
+      modelsDir: await modelsDir(),
+      disableStore: true,
+      estimateContextWindow: async () => null,
+      coldCacheDrain: () => true,
+      sweepCacheLeftovers: () => 0,
+    });
+    hosts.push(host);
+    const released = vi.fn();
+    host.server.registry.setBindingReleaseListener(released);
+    const throwingModel = {
+      kind: 'decision' as const,
+      async decideRaw(): Promise<never> {
+        throw new Error('not invoked');
+      },
+      dispose(): Promise<void> {
+        throw new Error('sync dispose boom');
+      },
+    };
+    host.server.registry.registerDecision('clef-boom', throwingModel);
+    expect(() => host.server.registry.unregister('clef-boom', { dispose: true })).not.toThrow();
+    await expect(host.server.registry.settleModelDisposals()).resolves.toBeUndefined();
+    expect(released).toHaveBeenCalledTimes(1);
+  });
+
+  it('cancels queued decision disposal when the same instance is synchronously re-registered before microtask runs', async () => {
+    const host = await createInferenceHost({
+      port: 0,
+      modelsDir: await modelsDir(),
+      disableStore: true,
+      estimateContextWindow: async () => null,
+      coldCacheDrain: () => true,
+      sweepCacheLeftovers: () => 0,
+    });
+    hosts.push(host);
+    const released = vi.fn();
+    host.server.registry.setBindingReleaseListener(released);
+    let disposed = 0;
+    const decideRaw = vi.fn(async () => ({
+      answers: { flag: { type: 'noul' as const, noul: 0.9 } },
+      usage: { input_tokens: 10, output_tokens: 0 as const },
+    }));
+    const model = {
+      kind: 'decision' as const,
+      decideRaw,
+      async dispose() {
+        disposed++;
+      },
+    };
+
+    host.server.registry.registerDecision('clef-2', model);
+    // Unregister last idle alias with `{ dispose: true }`, then synchronously re-register BEFORE the microtask runs.
+    host.server.registry.unregister('clef-2', { dispose: true });
+    host.server.registry.registerDecision('clef-2', model);
+    await host.server.registry.settleModelDisposals();
+
+    expect(disposed).toBe(0);
+    expect(released).not.toHaveBeenCalled();
+    expect(host.server.registry.decisions.get('clef-2')).toBe(model);
+
+    // Subsequent request through the revived alias succeeds.
+    const lease = host.server.registry.decisions.acquire('clef-2')!;
+    expect(lease).toBeDefined();
+    try {
+      const response = await lease.run(() => {
+        if (!('decideRaw' in lease.model)) throw new Error('expected DecisionModel');
+        return lease.model.decideRaw('{}');
+      });
+      expect(response.answers.flag).toEqual({ type: 'noul', noul: 0.9 });
+    } finally {
+      lease.release();
+    }
+    expect(decideRaw).toHaveBeenCalledTimes(1);
+
+    // Unregistering again without re-registering runs dispose() once.
+    host.server.registry.unregister('clef-2', { dispose: true });
+    await host.server.registry.settleModelDisposals();
+    expect(disposed).toBe(1);
+    expect(released).toHaveBeenCalledTimes(1);
+  });
+
+  it('rejects re-registration once decision model disposal has started or completed', async () => {
+    const host = await createInferenceHost({
+      port: 0,
+      modelsDir: await modelsDir(),
+      disableStore: true,
+      estimateContextWindow: async () => null,
+      coldCacheDrain: () => true,
+      sweepCacheLeftovers: () => 0,
+    });
+    hosts.push(host);
+    const disposeStarted = Promise.withResolvers<void>();
+    const finishDispose = Promise.withResolvers<void>();
+    const model = {
+      kind: 'decision' as const,
+      async decideRaw(): Promise<never> {
+        throw new Error('not invoked');
+      },
+      async dispose() {
+        disposeStarted.resolve();
+        await finishDispose.promise;
+      },
+    };
+    const healthy = {
+      kind: 'decision' as const,
+      async decideRaw(): Promise<never> {
+        throw new Error('not invoked');
+      },
+    };
+
+    host.server.registry.registerDecision('clef-2', model);
+    host.server.registry.unregister('clef-2', { dispose: true });
+    await disposeStarted.promise;
+
+    // Attempting to re-register the in-flight disposing model throws without disturbing existing bindings.
+    host.server.registry.registerDecision('clef-2', healthy);
+    expect(() => host.server.registry.registerDecision('clef-2', model)).toThrow(
+      'Cannot register a decision model that is disposing or disposed',
+    );
+    expect(() => host.server.registry.registerAny('other', model)).toThrow(
+      'Cannot register a decision model that is disposing or disposed',
+    );
+    expect(host.server.registry.decisions.get('clef-2')).toBe(healthy);
+
+    finishDispose.resolve();
+    await host.server.registry.settleModelDisposals();
+
+    // Still rejected after disposal finishes.
+    expect(() => host.server.registry.registerDecision('after-dispose', model)).toThrow(
+      'Cannot register a decision model that is disposing or disposed',
+    );
+  });
+
   // Mutation HC1: a fresh FLUSH_MS deadline per model → red (the second
   // model's deadline is 6 s away, not 2 s).
   it('closes every cache in one flush budget, after the server', async () => {

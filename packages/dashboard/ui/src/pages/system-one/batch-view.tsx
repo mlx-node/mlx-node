@@ -41,6 +41,7 @@ import { Input } from '../../components/arc/input/input';
 import { Popover, PopoverContent, PopoverTrigger } from '../../components/arc/popover/popover';
 import { Select } from '../../components/arc/select/select';
 import { Tooltip } from '../../components/arc/tooltip/tooltip';
+import { normalizeMime, readFileAsDataUrl } from '../../lib/file-read';
 import { formatBytes, formatDuration, formatPercent } from '../../lib/format';
 import {
   type AnswerRouteResult,
@@ -78,6 +79,7 @@ import { SchemaBuilder } from './schema-builder';
 
 export interface BatchViewProps {
   mode: SystemOneMode;
+  supportsDecisionImages?: boolean;
   modelName: string | null;
   fields: readonly FieldDraft[];
   clefQuestions: readonly ClefQuestionDraft[];
@@ -105,30 +107,9 @@ export interface BatchViewProps {
 type FilterMode = 'all' | 'review' | 'errors';
 
 const ACCEPTED_MEDIA_MIME = new Set(['image/png', 'image/jpeg', 'image/jpg', 'image/webp', 'application/pdf']);
+const ACCEPTED_IMAGE_MIME = new Set(['image/png', 'image/jpeg', 'image/jpg', 'image/webp']);
 
 const noop = (): void => {};
-
-function readFileAsDataUrl(file: File): Promise<string> {
-  return new Promise((resolve, reject) => {
-    const reader = new FileReader();
-    reader.onload = () => {
-      if (typeof reader.result === 'string') resolve(reader.result);
-      else reject(new Error('Could not read file'));
-    };
-    reader.onerror = () => reject(reader.error ?? new Error('Could not read file'));
-    reader.readAsDataURL(file);
-  });
-}
-
-function normalizeMediaMime(file: File): string {
-  if (file.type !== '') return file.type.toLowerCase();
-  const lower = file.name.toLowerCase();
-  if (lower.endsWith('.png')) return 'image/png';
-  if (lower.endsWith('.jpg') || lower.endsWith('.jpeg')) return 'image/jpeg';
-  if (lower.endsWith('.webp')) return 'image/webp';
-  if (lower.endsWith('.pdf')) return 'application/pdf';
-  return '';
-}
 
 function stripExtension(name: string): string {
   const dot = name.lastIndexOf('.');
@@ -170,7 +151,7 @@ function triggerFileDownload(content: string, filename: string, mimeType: string
   link.href = url;
   link.download = filename;
   link.click();
-  URL.revokeObjectURL(url);
+  setTimeout(() => URL.revokeObjectURL(url), 1000);
 }
 
 function isPolicyDefault(policy: DecisionPolicy, mode: SystemOneMode): boolean {
@@ -199,6 +180,7 @@ interface ComputedRowMeta {
 /** System One Batch Evaluation Studio: multi-case execution, live threshold routing, agreement scoring, and CSV/JSON import/export. */
 export function BatchView({
   mode,
+  supportsDecisionImages = false,
   modelName,
   fields,
   clefQuestions,
@@ -222,6 +204,7 @@ export function BatchView({
   onClefQuestionsChange,
   onSaveSpec,
 }: BatchViewProps): ReactElement {
+  const allowMedia = mode === 'extract' || supportsDecisionImages;
   const [filter, setFilter] = useState<FilterMode>('all');
   const [samplesOpen, setSamplesOpen] = useState(false);
   const [importOpen, setImportOpen] = useState(false);
@@ -481,8 +464,13 @@ export function BatchView({
     const errors: string[] = [];
 
     for (const file of incoming) {
-      const mime = normalizeMediaMime(file);
-      if (!ACCEPTED_MEDIA_MIME.has(mime)) {
+      const mime = normalizeMime(file);
+      if (mode !== 'extract') {
+        if (!ACCEPTED_IMAGE_MIME.has(mime)) {
+          errors.push(`"${file.name}" is not a supported PNG, JPEG, or WebP image.`);
+          continue;
+        }
+      } else if (!ACCEPTED_MEDIA_MIME.has(mime)) {
         errors.push(`"${file.name}" is not a supported PNG, JPEG, WebP, or PDF file.`);
         continue;
       }
@@ -604,9 +592,37 @@ export function BatchView({
 
   const policyModified = !isPolicyDefault(policy, mode);
   const reviewZoneWidth = Math.max(0, Math.round((policy.yesThreshold - policy.noThreshold) * 100));
+  const hasBlockedDecisionImages =
+    mode === 'decide' && !supportsDecisionImages && rows.some((r) => r.attachments.length > 0);
+
+  const handleClearDecisionImages = (): void => {
+    onRowsChange((prev) =>
+      prev.map((row) =>
+        row.attachments.length === 0
+          ? row
+          : {
+              ...row,
+              attachments: [],
+              status: 'idle',
+              elapsedMs: null,
+              result: undefined,
+              error: undefined,
+            },
+      ),
+    );
+  };
 
   return (
     <div className={styles.root}>
+      {hasBlockedDecisionImages ? (
+        <Alert tone="warning" title="Images require Clef-2">
+          Some cases include images that the selected model cannot read. Switch to Clef-2 or{' '}
+          <Button type="button" variant="secondary" size="sm" disabled={running} onClick={handleClearDecisionImages}>
+            Remove images
+          </Button>
+        </Alert>
+      ) : null}
+
       {rows.length > 0 ? (
         <StatGroup label="Batch evaluation metrics" maxColumns={4}>
           <StatTile
@@ -1036,15 +1052,19 @@ export function BatchView({
             onChange={(e) => void handleTextFileUpload(e)}
             aria-label="Upload CSV, JSONL, JSON, or text file"
           />
-          {mode === 'extract' ? (
+          {allowMedia ? (
             <input
               ref={mediaFileInputRef}
               type="file"
               className={styles.hiddenInput}
-              accept="image/png,image/jpeg,image/webp,application/pdf"
+              accept={
+                mode === 'extract'
+                  ? 'image/png,image/jpeg,image/webp,application/pdf'
+                  : 'image/png,image/jpeg,image/webp'
+              }
               multiple
               onChange={(e) => void handleMediaFilesUpload(e)}
-              aria-label="Upload images or PDFs as batch cases"
+              aria-label={mode === 'extract' ? 'Upload images or PDFs as batch cases' : 'Upload images as batch cases'}
             />
           ) : null}
 
@@ -1060,10 +1080,10 @@ export function BatchView({
                 <FileUp size={13} strokeWidth={1.75} aria-hidden="true" />
                 Pick CSV / JSONL / JSON
               </Button>
-              {mode === 'extract' ? (
+              {allowMedia ? (
                 <Button type="button" variant="secondary" size="sm" onClick={() => mediaFileInputRef.current?.click()}>
                   <ImagePlus size={13} strokeWidth={1.75} aria-hidden="true" />
-                  Pick images / PDFs (1 row each)
+                  {mode === 'extract' ? 'Pick images / PDFs (1 row each)' : 'Pick images (1 row each)'}
                 </Button>
               ) : null}
             </div>
@@ -1461,16 +1481,32 @@ export function BatchView({
                 <span className={styles.drawerSectionLabel}>
                   {mode === 'decide' ? 'Situation / Context' : 'Source input'}
                 </span>
-                {mode === 'extract' ? (
-                  <MediaDropzone
-                    attachments={drawerRow.attachments}
-                    onChange={(next) => updateRow(drawerRow.id, { attachments: next })}
-                    text={drawerRow.stateText}
-                    onTextChange={(next) => updateRow(drawerRow.id, { stateText: next })}
-                    onClear={() => updateRow(drawerRow.id, { stateText: '', attachments: [] })}
-                    disabled={running}
-                    placeholder="Paste text, or drop / paste an image or PDF…"
-                  />
+                {allowMedia || drawerRow.attachments.length > 0 ? (
+                  <>
+                    {!allowMedia && drawerRow.attachments.length > 0 ? (
+                      <Alert tone="warning" title="Images require Clef-2">
+                        Remove the attached images below or switch to Clef-2 to run this case.
+                      </Alert>
+                    ) : null}
+                    <MediaDropzone
+                      key={drawerRow.id}
+                      allowMedia={allowMedia}
+                      allowPdf={mode === 'extract'}
+                      attachments={drawerRow.attachments}
+                      onChange={(next) => updateRow(drawerRow.id, { attachments: next })}
+                      text={drawerRow.stateText}
+                      onTextChange={(next) => updateRow(drawerRow.id, { stateText: next })}
+                      onClear={() => updateRow(drawerRow.id, { stateText: '', attachments: [] })}
+                      disabled={running}
+                      placeholder={
+                        !allowMedia
+                          ? 'Paste plain text or JSON context to evaluate…'
+                          : mode === 'extract'
+                            ? 'Paste text, or drop / paste an image or PDF…'
+                            : 'Paste text or JSON, or drop an image…'
+                      }
+                    />
+                  </>
                 ) : (
                   <textarea
                     className={styles.drawerTextarea}

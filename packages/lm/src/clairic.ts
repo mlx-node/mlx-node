@@ -33,7 +33,7 @@ export class ClairicModel implements ExtractionModel {
   }
 
   async extract(request: ClairicRequest, options?: ClairicExtractionOptions): Promise<ClairicResult> {
-    return this.extractRaw(JSON.stringify(request), options);
+    return this.extractValidated(JSON.stringify(request), request as unknown as Record<string, unknown>, options);
   }
 
   async extractRaw(raw: string, options?: ClairicExtractionOptions): Promise<ClairicResult> {
@@ -52,10 +52,22 @@ export class ClairicModel implements ExtractionModel {
       throw new Error('Invalid Clairic request: request body must be a JSON object');
     }
 
+    return this.extractValidated(raw, parsed as Record<string, unknown>, options);
+  }
+
+  /** @internal Dispatch a request already parsed into a JSON object by the caller (e.g. HTTP endpoint). */
+  async extractValidated(
+    raw: string,
+    parsed: Record<string, unknown>,
+    options?: ClairicExtractionOptions,
+  ): Promise<ClairicResult> {
+    const signal = options?.signal;
+    signal?.throwIfAborted();
+
     let pdfPages: RenderedPdfPage[] | undefined;
-    if ('documents' in parsed && (parsed as Record<string, unknown>).documents !== undefined) {
+    if ('documents' in parsed && parsed.documents !== undefined) {
       try {
-        pdfPages = await renderClairicDocuments(parsed as Record<string, unknown>, { signal });
+        pdfPages = await renderClairicDocuments(parsed, { signal });
       } catch (error) {
         if (signal?.aborted || (error instanceof Error && error.name === 'AbortError')) {
           throw error;

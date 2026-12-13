@@ -186,6 +186,19 @@ const CLAIRIC_SIDECARS = [
   'preprocessor_config.json',
 ];
 
+/** The files a Clef-2 GGUF build takes beside its split weights: vision tower, joint head, tokenizer and processors. */
+const CLEF2_SIDECARS = [
+  'mmproj-BF16.gguf',
+  'joint_head.safetensors',
+  'joint_head_config.json',
+  'config.json',
+  'tokenizer_config.json',
+  'tiktoken.model',
+  'preprocessor_config.json',
+  'processor_config.json',
+  'video_preprocessor_config.json',
+];
+
 export const MODEL_CATALOG: readonly CatalogEntry[] = [
   {
     label: 'Qwen4-35B-A3B',
@@ -568,6 +581,36 @@ export const MODEL_CATALOG: readonly CatalogEntry[] = [
         note: '9.2 GB smaller',
         included: 'Text only · decision head included',
         folderSuffix: 'q4_k_m',
+      },
+    ],
+  },
+  {
+    label: 'Clef-2 (35B-A3B)',
+    description: 'Multimodal Qwen4 decisions for text, JSON and images',
+    category: 'systemone',
+    minMemoryGb: 32,
+    builds: [
+      {
+        id: 'UD-Q6_K',
+        hfRepo: 'Brooooooklyn/Clef-2-GGUF',
+        globs: ['*UD-Q6_K-*.gguf', ...CLEF2_SIDECARS],
+        sizeGb: 51.1,
+        source: 'GGUF',
+        note: 'Recommended',
+        included: 'Q8_0 Engram streams from SSD · Vision and joint head included',
+        folderSuffix: 'ud-q6_k',
+        minMemoryGb: 64,
+        minGpuMemoryGb: 32,
+      },
+      {
+        id: 'UD-Q4_K_XL',
+        hfRepo: 'Brooooooklyn/Clef-2-GGUF',
+        globs: ['*UD-Q4_K_XL-*.gguf', ...CLEF2_SIDECARS],
+        sizeGb: 36.8,
+        source: 'GGUF',
+        note: '14.4 GB smaller',
+        included: 'IQ4_NL Engram streams from SSD · Vision and joint head included',
+        minGpuMemoryGb: 32,
       },
     ],
   },

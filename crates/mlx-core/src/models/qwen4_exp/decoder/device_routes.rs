@@ -324,7 +324,9 @@ impl Decoder {
                     flush_list.push(&output);
                 }
                 flush_list.extend(streams.iter());
-                flush_list.extend(self.pending_state_arrays());
+                if !self.stateless_decision {
+                    flush_list.extend(self.pending_state_arrays());
+                }
                 flush_list.extend(self.pending_ckpt_arrays());
                 if let Some(taps) = &self.hidden_taps {
                     flush_list.extend(taps.last_pass_arrays().iter());

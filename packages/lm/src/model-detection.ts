@@ -1,7 +1,7 @@
 /** Shared filesystem-only model detection for inference and control-panel discovery. */
 import { closeSync, constants, fstatSync, openSync, readFileSync, statSync } from 'node:fs';
-import { open, stat } from 'node:fs/promises';
-import { dirname, extname, join } from 'node:path';
+import { open, realpath, stat } from 'node:fs/promises';
+import { dirname, extname, isAbsolute, join, relative, sep } from 'node:path';
 
 import { MODEL_FAMILY_DATA, matchFamily, type ModelType } from './family-data.js';
 import {
@@ -206,7 +206,7 @@ export async function readModelConfig(modelDir: string): Promise<unknown> {
   }
 }
 
-async function detectQwen35Sidecar(sidecarDir: string, allowClef: boolean): Promise<'clef' | 'clairic' | undefined> {
+async function detectDecisionSidecar(sidecarDir: string, allowClef: boolean): Promise<'clef' | 'clairic' | undefined> {
   const checkSidecar = async (name: string, label: string): Promise<boolean> => {
     try {
       if (!(await stat(join(sidecarDir, name))).isFile()) {
@@ -246,10 +246,117 @@ async function detectQwen35Sidecar(sidecarDir: string, allowClef: boolean): Prom
   return undefined;
 }
 
+function isSameOrAncestorPath(dir: string, target: string): boolean {
+  const rel = relative(dir, target);
+  return rel === '' || (rel !== '..' && !rel.startsWith(`..${sep}`) && !isAbsolute(rel));
+}
+
+export interface Clef2SidecarOptions {
+  /** Whether logical parent `dirname(dirname(ggufPath))` may be searched. Default: `true`. */
+  allowLogicalParent?: boolean;
+  /**
+   * Optional canonical discovery root (`realpath(modelsDir)`). Parent candidates
+   * (logical or canonical) that equal or ascend above this root are skipped so
+   * discovery never leaks outside a model folder into `modelsDir` or its ancestors.
+   */
+  boundaryRootReal?: string;
+  /** Pre-resolved `realpath(ggufPath)` when already computed by the caller. */
+  canonicalPath?: string;
+  /** When true, inspect only logical sibling/parent candidates (used before canonical fallback). */
+  logicalOnly?: boolean;
+  /** When true, ignore Clairic heads until the GGUF header architecture is known to be `qwen4exp`. */
+  ignoreClairic?: boolean;
+}
+
+/**
+ * Resolve the Clef-2 sidecar directory (`config.json` + `joint_head*`) for a `.gguf`
+ * file using the exact same order as Rust `qwen4_exp::clef::sidecar_dir`:
+ *   1. Logical sibling (`dirname(ggufPath)`)
+ *   2. Logical parent (`dirname(dirname(ggufPath))`, bounded during discovery)
+ *   3. Canonical sibling (`dirname(canonical)`)
+ *   4. Canonical parent (`dirname(dirname(canonical))`, bounded during discovery)
+ *
+ * Returns the sidecar directory when valid Clef-2 sidecars (`qwen4_exp` `config.json`
+ * + both `joint_head*` files) are found, or `undefined` when none of the candidate
+ * directories hold Clef-2 sidecars. Throws on incomplete/ambiguous CLEF head assets,
+ * a CLEF head missing `config.json`, or (unless `ignoreClairic` is set) a Clairic
+ * head placed beside a Qwen4 GGUF.
+ */
+export async function resolveClef2SidecarDir(
+  ggufPath: string,
+  options?: Clef2SidecarOptions,
+): Promise<string | undefined> {
+  const logicalSibling = dirname(ggufPath);
+  const logicalParent = dirname(logicalSibling);
+
+  const candidates: Array<{ dir: string; isSibling: boolean }> = [{ dir: logicalSibling, isSibling: true }];
+  if (options?.allowLogicalParent !== false && logicalParent !== logicalSibling) {
+    candidates.push({ dir: logicalParent, isSibling: false });
+  }
+  if (!options?.logicalOnly) {
+    const canonical = options?.canonicalPath ?? (await realpath(ggufPath).catch(() => undefined));
+    const canonicalSibling = canonical !== undefined ? dirname(canonical) : undefined;
+    const canonicalParent = canonicalSibling !== undefined ? dirname(canonicalSibling) : undefined;
+    if (canonicalSibling !== undefined) {
+      candidates.push({ dir: canonicalSibling, isSibling: true });
+    }
+    if (canonicalParent !== undefined && canonicalParent !== canonicalSibling) {
+      candidates.push({ dir: canonicalParent, isSibling: false });
+    }
+  }
+
+  const boundary = options?.boundaryRootReal;
+  const seen = new Set<string>();
+  for (const { dir, isSibling } of candidates) {
+    const dirReal = await realpath(dir).catch(() => dir);
+    if (!isSibling && boundary !== undefined && isSameOrAncestorPath(dirReal, boundary)) {
+      continue;
+    }
+    if (seen.has(dirReal)) continue;
+    seen.add(dirReal);
+
+    const promoted = await detectDecisionSidecar(dir, true);
+    if (promoted === 'clairic') {
+      if (isSibling && !options?.ignoreClairic) {
+        throw new Error('Clairic requires a Qwen3.5 backbone');
+      }
+      continue;
+    }
+    if (promoted === 'clef') {
+      let config: unknown;
+      try {
+        config = await readModelConfig(dir);
+      } catch (err) {
+        if ((err as NodeJS.ErrnoException).code === 'ENOENT') {
+          throw new Error('Clef-2 GGUF requires a sibling config.json');
+        }
+        throw err;
+      }
+      if (matchFamily(dir, config) === 'qwen4_exp') {
+        return dir;
+      }
+      continue;
+    }
+    // No decision head in `dir`. If `dir` carries a `qwen4_exp` config.json
+    // without joint head assets, stop here instead of falling through to
+    // canonical external sidecars, matching Rust `qwen4_exp::clef::sidecar_dir`.
+    try {
+      const config = await readModelConfig(dir);
+      if (matchFamily(dir, config) === 'qwen4_exp') {
+        return undefined;
+      }
+    } catch {
+      // Missing or unrelated config.json — keep searching remaining candidates.
+    }
+  }
+  return undefined;
+}
+
 /** The loader can supply its native header validator without changing family selection. */
 export async function detectModelType(
   modelPath: string,
   readArchitecture?: (path: string) => string | Promise<string>,
+  clef2SidecarOptions?: Clef2SidecarOptions,
 ): Promise<ModelType> {
   const isGguf = extname(modelPath).toLowerCase() === '.gguf';
   const sidecarDir = isGguf ? dirname(modelPath) : modelPath;
@@ -288,8 +395,12 @@ export async function detectModelType(
         }
         throw new Error(`Unsupported GGUF architecture "${metadata.architecture}" in ${modelPath}`);
       }
+      if (type === 'qwen4_exp') {
+        const clef2Dir = await resolveClef2SidecarDir(modelPath, clef2SidecarOptions);
+        if (clef2Dir !== undefined) return 'clef';
+      }
       if (type === 'qwen3_5') {
-        const promoted = await detectQwen35Sidecar(sidecarDir, false);
+        const promoted = await detectDecisionSidecar(sidecarDir, false);
         if (promoted) return promoted;
       }
       return type;
@@ -299,8 +410,11 @@ export async function detectModelType(
     throw new Error(`Cannot detect model type: config.json not found in ${modelPath}`, { cause: error });
   }
   const family = matchFamily(modelPath, config);
-  if (family === 'qwen3_5') {
-    const promoted = await detectQwen35Sidecar(sidecarDir, !isGguf);
+  if (family === 'qwen3_5' || family === 'qwen4_exp') {
+    const promoted = await detectDecisionSidecar(sidecarDir, family === 'qwen4_exp' || !isGguf);
+    if (family === 'qwen4_exp' && promoted === 'clairic') {
+      throw new Error('Clairic requires a Qwen3.5 backbone');
+    }
     if (promoted) return promoted;
   }
   return family;

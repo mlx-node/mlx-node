@@ -272,9 +272,17 @@ export class ModelRegistry {
     return this.get(name) ?? this.decisions.get(name);
   }
   registerDecision(name: string, model: SystemOneModel, opts?: { identity?: ModelIdentity }): void {
-    this.unregister(name);
+    if (this.decisions.isDisposingOrDisposed(model)) {
+      throw new Error('Cannot register a decision model that is disposing or disposed');
+    }
+    const previousLane = this.decisions.lane(name);
+    if (this.models.has(name)) this.unregister(name);
     this.decisions.register(name, model, opts);
-    this.modelLoadAdmissionCoordinator?.bindRequestLoadAdmissions(name, this.decisions.lane(name)!);
+    const nextLane = this.decisions.lane(name)!;
+    if (previousLane && previousLane !== nextLane) {
+      this.modelLoadAdmissionCoordinator?.unbindRequestLoadAdmissions(name, previousLane);
+    }
+    this.modelLoadAdmissionCoordinator?.bindRequestLoadAdmissions(name, nextLane);
   }
   registerAny(name: string, model: ServableModel | SystemOneModel, opts?: RegisterOptions): void {
     if ('kind' in model && model.kind === 'decision') this.registerDecision(name, model, opts);
@@ -555,11 +563,29 @@ export class ModelRegistry {
     const lane = this.decisions.lane(name);
     if (lane) {
       this.modelLoadAdmissionCoordinator?.unbindRequestLoadAdmissions(name, lane);
-      const removed = this.decisions.unregister(name);
-      if (removed && opts?.dispose === true) {
-        this.bindingReleaseListener?.();
-      }
-      return removed;
+      if (!opts?.dispose) return this.decisions.unregister(name);
+      return this.decisions.unregister(name, (model) => {
+        if (!('dispose' in model) || !model.dispose) {
+          this.bindingReleaseListener?.();
+          return;
+        }
+        let disposal!: Promise<void>;
+        const handle = this.decisions.beginPendingDisposal(model, () => {
+          this.modelDisposals.delete(disposal);
+        });
+        disposal = Promise.resolve().then(async () => {
+          if (!handle.tryStart()) return;
+          try {
+            await model.dispose!();
+          } catch (error: unknown) {
+            console.error('[server] failed to dispose a decision model:', error);
+          } finally {
+            this.modelDisposals.delete(disposal);
+            this.bindingReleaseListener?.();
+          }
+        });
+        this.modelDisposals.add(disposal);
+      });
     }
     const entry = this.models.get(name);
     if (!entry) return false;
@@ -573,16 +599,16 @@ export class ModelRegistry {
     return true;
   }
 
-  /** Dispatch leases held across every chat binding. */
+  /** Dispatch leases held across every chat and decision binding. */
   get dispatchLeaseCount(): number {
-    let leases = 0;
+    let leases = this.decisions.dispatchLeaseCount;
     for (const binding of this.sessionRegistriesByModel.values()) leases += binding.inFlight;
     return leases;
   }
 
-  /** Pre-dispatch permits outstanding across every chat binding. */
+  /** Pre-dispatch permits outstanding across every chat and decision binding. */
   get preDispatchAdmitCount(): number {
-    let admits = 0;
+    let admits = this.decisions.preDispatchAdmitCount;
     for (const binding of this.sessionRegistriesByModel.values()) admits += binding.registry.preDispatchAdmitCount;
     return admits;
   }
