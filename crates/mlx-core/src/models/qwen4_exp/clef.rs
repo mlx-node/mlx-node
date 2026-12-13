@@ -195,7 +195,7 @@ struct State {
     vision: media::Vision,
     ceiling: u64,
     next_seq_id: u32,
-    _pool_guard: Option<crate::cache_limit::PoolCacheLimitGuard>,
+    pool_guard: Option<crate::cache_limit::PoolCacheLimitGuard>,
 }
 
 impl Drop for State {
@@ -858,7 +858,7 @@ impl State {
                 vision,
                 ceiling: 0,
                 next_seq_id: 1,
-                _pool_guard: None,
+                pool_guard: None,
             });
         };
         let inventory = weights.load_inventory(&config, vision.available())?;
@@ -1035,7 +1035,7 @@ impl State {
             vision,
             ceiling,
             next_seq_id: 1,
-            _pool_guard: pool_guard,
+            pool_guard,
         })
     }
 
@@ -1215,15 +1215,18 @@ impl State {
         if self.next_seq_id == 0 {
             self.next_seq_id = 1;
         }
+        // `run_decision_with_paged_fallback` resets `decoder` right after
+        // `prefill_decision` (freeing flat KV / indexer / GDN state before
+        // `head.forward_with_rows` loads `output.weight` rows on demand);
         // `head.forward_with_rows` evaluates `probabilities.to_float32()`,
-        // draining `Stream::generation()` before `run_decision_with_paged_fallback`
-        // releases the paged sequence and resets `decoder` once.
+        // draining `Stream::generation()` before the paged sequence is released.
         let probabilities = run_decision_with_paged_fallback(
             &mut self.decoder,
+            &mut self.pool_guard,
             seq_id,
             &record.input_ids,
             media.as_ref(),
-            |decoder, hidden| {
+            |decoder, _pool_guard, hidden| {
                 check_cancel(&cancelled)?;
                 let key = decoder.key("lm_head.weight", "output.weight");
                 self.head.forward_with_rows(&hidden, &record, |ids| {
@@ -1241,21 +1244,27 @@ impl State {
 /// pre-reserving the full prompt's paged blocks before `prefill_decision` when
 /// a paged KV pool is attached.
 ///
-/// If reserving or growing capacity for `input_ids.len()` is refused, releases
-/// any active request cleanly, logs a warning, temporarily parks
-/// `decoder.paged` so THIS request runs transparently on flat KV, and ALWAYS
-/// restores `decoder.paged` in cleanup (on both `Ok` and `Err`).
+/// If reserving or growing capacity for `input_ids.len()` is refused, drains
+/// GPU streams, releases the sequence, drops the physical paged pool and its
+/// coordinator reservation (`pool_guard`), flushes MLX's allocator cache, logs
+/// a warning, and falls back to flat KV without parking/restoring the failed
+/// pool.
+///
+/// Immediately after `prefill_decision`, resets `decoder` (freeing flat KV,
+/// indexer keys, GDN state, and `last_chunk_hidden`) BEFORE invoking
+/// `on_hidden`, while keeping any active paged sequence live until `on_hidden`
+/// finishes evaluating `hidden`.
 fn run_decision_with_paged_fallback<T, F>(
     decoder: &mut Decoder,
+    pool_guard: &mut Option<crate::cache_limit::PoolCacheLimitGuard>,
     seq_id: u32,
     input_ids: &[u32],
     media: Option<&media::Prepared>,
     on_hidden: F,
 ) -> Result<T>
 where
-    F: FnOnce(&mut Decoder, MxArray) -> Result<T>,
+    F: FnOnce(&mut Decoder, Option<&crate::cache_limit::PoolCacheLimitGuard>, MxArray) -> Result<T>,
 {
-    let mut parked_paged = None;
     if let Some(adapter) = decoder.paged.as_mut() {
         let reserve_res = adapter.reset_for_new_request(seq_id).and_then(|()| {
             let total_tokens = u32::try_from(input_ids.len()).map_err(|_| {
@@ -1268,42 +1277,31 @@ where
             Ok(())
         });
         if let Err(err) = reserve_res {
-            if !adapter.pending_pool_write_arrays_for_eval().is_empty() {
-                super::paged::drain_paged_writes_before_release(adapter);
-            }
+            super::paged::drain_paged_writes_before_release(adapter);
             let _ = adapter.release_request();
+            // Drop the physical pool BEFORE dropping `pool_guard` so the
+            // growth notifier closure cannot fire after unregister, then
+            // release the coordinator reservation and flush MLX's allocator
+            // free cache so flat KV prefill gets the freed headroom.
+            decoder.paged = None;
+            *pool_guard = None;
+            crate::array::clear_cache();
             tracing::warn!(
-                "Clef-2 paged pool growth refused for {} tokens ({err}); falling back to flat KV for this request",
+                "Clef-2 paged pool growth refused for {} tokens ({err}); released paged pool and falling back to flat KV",
                 input_ids.len()
             );
-            parked_paged = decoder.paged.take();
         }
     }
-
-    struct RestorePaged<'a> {
-        decoder: &'a mut Decoder,
-        parked: Option<crate::transformer::paged_kv_cache_adapter::PagedKVCacheAdapter>,
-    }
-    impl Drop for RestorePaged<'_> {
-        fn drop(&mut self) {
-            if let Some(parked) = self.parked.take() {
-                self.decoder.paged = Some(parked);
-            }
-        }
-    }
-    let mut guard = RestorePaged {
-        decoder,
-        parked: parked_paged,
-    };
 
     let outcome = (|| -> Result<T> {
-        let hidden = guard.decoder.prefill_decision(input_ids, media)?;
-        on_hidden(guard.decoder, hidden)
+        let hidden = decoder.prefill_decision(input_ids, media)?;
+        decoder.reset();
+        on_hidden(decoder, pool_guard.as_ref(), hidden)
     })();
 
     let release_res = match &outcome {
         Ok(_) => {
-            if let Some(adapter) = guard.decoder.paged.as_mut() {
+            if let Some(adapter) = decoder.paged.as_mut() {
                 if !adapter.pending_pool_write_arrays_for_eval().is_empty() {
                     super::paged::drain_paged_writes_before_release(adapter);
                 }
@@ -1313,19 +1311,15 @@ where
             }
         }
         Err(_) => {
-            if let Some(adapter) = guard.decoder.paged.as_mut() {
+            if let Some(adapter) = decoder.paged.as_mut() {
                 super::paged::drain_paged_writes_before_release(adapter);
                 let _ = adapter.release_request();
             }
             Ok(0)
         }
     };
-    if let Some(parked) = guard.parked.take() {
-        guard.decoder.paged = Some(parked);
-    }
-    guard.decoder.cancelled = None;
-    guard.decoder.reset();
-    drop(guard);
+    decoder.cancelled = None;
+    decoder.reset();
 
     let value = outcome?;
     release_res.map_err(Error::from_reason)?;
@@ -1334,19 +1328,17 @@ where
 
 #[cfg(feature = "test-hooks")]
 #[doc(hidden)]
-pub fn prefill_decision_with_paged_fallback_for_test(
+pub fn prefill_decision_with_paged_fallback_for_test<T, F>(
     decoder: &mut Decoder,
+    pool_guard: &mut Option<crate::cache_limit::PoolCacheLimitGuard>,
     seq_id: u32,
     input_ids: &[u32],
-) -> Result<(MxArray, bool)> {
-    let mut used_flat_fallback = false;
-    let hidden =
-        run_decision_with_paged_fallback(decoder, seq_id, input_ids, None, |dec, hidden| {
-            used_flat_fallback = dec.paged.is_none();
-            MxArray::eval_arrays(&[&hidden])?;
-            Ok(hidden)
-        })?;
-    Ok((hidden, used_flat_fallback))
+    on_hidden: F,
+) -> Result<T>
+where
+    F: FnOnce(&mut Decoder, Option<&crate::cache_limit::PoolCacheLimitGuard>, MxArray) -> Result<T>,
+{
+    run_decision_with_paged_fallback(decoder, pool_guard, seq_id, input_ids, None, on_hidden)
 }
 
 #[cfg(feature = "test-hooks")]
