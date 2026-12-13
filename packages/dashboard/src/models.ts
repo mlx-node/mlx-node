@@ -1089,7 +1089,17 @@ function detectQuantLabel(config: Record<string, unknown>): string | null {
         ? quant.quant_method
         : undefined;
   const bits = typeof quant.bits === 'number' && Number.isFinite(quant.bits) ? quant.bits : undefined;
-  if (mode !== undefined && mode !== 'affine') return mode;
+  if (mode !== undefined && mode !== 'affine') {
+    if (mode === 'nvfp4') {
+      for (const value of Object.values(quant)) {
+        const override = asObject(value);
+        if (override !== undefined && override.mode === 'mxfp8') {
+          return 'nvfp4-mxfp8';
+        }
+      }
+    }
+    return mode;
+  }
   if (bits !== undefined) return `affine-${bits}bit`;
   if (mode === 'affine') return 'affine';
   return null;

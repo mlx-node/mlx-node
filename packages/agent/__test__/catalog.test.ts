@@ -514,7 +514,9 @@ describe('install folders', () => {
       ['Gemma-4-12B', 'MXFP', 'gemma-4-12b-it-mxfp-mlx'],
       ['Nemotron-3.5-Lightning-30B-A3B', 'NVFP4', 'nvidia-nemotron-3.5-lightning-30b-a3b-nvfp4-mlx'],
       ['Clairic Flash (9B)', 'UD-Q4_K_XL', 'clairic-flash-gguf'],
+      ['Clairic Flash (9B)', 'NVFP4-MXFP8', 'clairic-flash-nvfp4-mxfp8'],
       ['Clairic (27B)', 'UD-Q4_K_XL', 'clairic-gguf'],
+      ['Clairic (27B)', 'NVFP4-MXFP8', 'clairic-nvfp4-mxfp8'],
       ['CLEF Flash (9B)', 'Q8_0', 'clef-flash-gguf'],
       ['CLEF Flash (9B)', 'Q4_K_M', 'clef-flash-gguf-q4_k_m'],
       ['CLEF (27B)', 'Q8_0', 'clef-gguf'],
@@ -1385,9 +1387,13 @@ describe('visibleCatalog', () => {
       const expectedGpuFloor =
         entry.label === 'Hy4-flash' && build.id.startsWith('SPARK-')
           ? 96
-          : entry.label === 'Qwen4-35B-A3B' || entry.label === 'Clef-2 (35B-A3B)'
+          : entry.label === 'Qwen4-35B-A3B' ||
+              entry.label === 'Clef-2 (35B-A3B)' ||
+              (entry.label === 'Clairic (27B)' && build.id === 'NVFP4-MXFP8')
             ? 32
-            : undefined;
+            : entry.label === 'Clairic Flash (9B)' && build.id === 'NVFP4-MXFP8'
+              ? 16
+              : undefined;
       expect(build.minGpuMemoryGb, `${entry.label} ${build.id}`).toBe(expectedGpuFloor);
     }
 
@@ -1656,6 +1662,56 @@ describe('visibleSystemOneCatalog', () => {
       }
       expect(catalogTargetForSlug('clef-2-gguf-ud-q6_k', platform)?.repo, platform).toBe('Brooooooklyn/Clef-2-GGUF');
       expect(catalogTargetForSlug('clef-2-gguf', platform)?.repo, platform).toBe('Brooooooklyn/Clef-2-GGUF');
+    }
+  });
+
+  it('offers exclusively NVFP4-MXFP8 for Clairic Flash and Clairic on Spark, and exclusively UD-Q4_K_XL elsewhere', () => {
+    const clairicBuilds = (mem: number, platform: NodeJS.Platform, gpu?: CatalogGpuInfo) => {
+      const sysOne = visibleSystemOneCatalog(mem, platform, gpu);
+      return {
+        flash: sysOne.find((e) => e.label === 'Clairic Flash (9B)')?.builds.map((b) => [b.id, b.hfRepo]),
+        full: sysOne.find((e) => e.label === 'Clairic (27B)')?.builds.map((b) => [b.id, b.hfRepo]),
+      };
+    };
+
+    // macOS: only UD-Q4_K_XL; NVFP4-MXFP8 is absent from targets and updates.
+    expect(clairicBuilds(BIG_MAC, 'darwin')).toEqual({
+      flash: [['UD-Q4_K_XL', 'Brooooooklyn/Clairic-Flash-GGUF']],
+      full: [['UD-Q4_K_XL', 'Brooooooklyn/Clairic-GGUF']],
+    });
+    expect(catalogTargetForSlug('clairic-flash-nvfp4-mxfp8', 'darwin')).toBeUndefined();
+    expect(catalogTargetForSlug('clairic-nvfp4-mxfp8', 'darwin')).toBeUndefined();
+
+    for (const [platform, sparkGpu] of [
+      ['linux', LINUX_SPARK_GPU],
+      ['win32', WIN_SPARK_GPU],
+    ] as const) {
+      // RTX/DGX Spark (unified CUDA): ONLY NVFP4-MXFP8 is offered.
+      expect(clairicBuilds(BIG_MAC, platform, sparkGpu), `${platform} Spark`).toEqual({
+        flash: [['NVFP4-MXFP8', 'Brooooooklyn/Clairic-Flash-NVFP4-MXFP8']],
+        full: [['NVFP4-MXFP8', 'Brooooooklyn/Clairic-NVFP4-MXFP8']],
+      });
+      // Discrete CUDA (non-unified): ONLY UD-Q4_K_XL is offered.
+      expect(clairicBuilds(BIG_MAC, platform, DISCRETE_48G_GPU), `${platform} discrete CUDA`).toEqual({
+        flash: [['UD-Q4_K_XL', 'Brooooooklyn/Clairic-Flash-GGUF']],
+        full: [['UD-Q4_K_XL', 'Brooooooklyn/Clairic-GGUF']],
+      });
+      // CPU-only / unknown GPU: ONLY UD-Q4_K_XL is offered.
+      expect(clairicBuilds(BIG_MAC, platform, CPU_ONLY_128G), `${platform} CPU-only`).toEqual({
+        flash: [['UD-Q4_K_XL', 'Brooooooklyn/Clairic-Flash-GGUF']],
+        full: [['UD-Q4_K_XL', 'Brooooooklyn/Clairic-GGUF']],
+      });
+      expect(clairicBuilds(BIG_MAC, platform, undefined), `${platform} unknown GPU`).toEqual({
+        flash: [['UD-Q4_K_XL', 'Brooooooklyn/Clairic-Flash-GGUF']],
+        full: [['UD-Q4_K_XL', 'Brooooooklyn/Clairic-GGUF']],
+      });
+      // Downloader allowlist on win32/linux includes the Spark NVFP4-MXFP8 repos.
+      expect(catalogTargetForSlug('clairic-flash-nvfp4-mxfp8', platform)?.repo, platform).toBe(
+        'Brooooooklyn/Clairic-Flash-NVFP4-MXFP8',
+      );
+      expect(catalogTargetForSlug('clairic-nvfp4-mxfp8', platform)?.repo, platform).toBe(
+        'Brooooooklyn/Clairic-NVFP4-MXFP8',
+      );
     }
   });
 });

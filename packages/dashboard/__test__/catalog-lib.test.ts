@@ -673,6 +673,75 @@ describe('catalogWithState filters platform-specific builds to match catalogTarg
           const flashNext = items.find((item) => item.label === 'Qwen3.8-Flash-Next');
           expect(flashNext, `${platform} keeps Qwen3.8-Flash-Next`).toBeDefined();
           expect(offeredOnHost(flashNext!, supportedHost), `${platform} flashNext`).toBe(true);
+          // Clairic Flash (9B) and Clairic (27B): Spark-exclusive NVFP4-MXFP8 on unified CUDA,
+          // UD-Q4_K_XL only on discrete CUDA and CPU-only hosts.
+          for (const [label, expectedRepo] of [
+            ['Clairic Flash (9B)', 'Brooooooklyn/Clairic-Flash-NVFP4-MXFP8'],
+            ['Clairic (27B)', 'Brooooooklyn/Clairic-NVFP4-MXFP8'],
+          ] as const) {
+            const clairicItem = items.find((item) => item.label === label);
+            expect(clairicItem, `${platform} has ${label}`).toBeDefined();
+            const sparkClairic = catalogItemForHost(clairicItem!, {
+              totalMemBytes: 128 * GIB,
+              diskFreeBytes: null,
+              platform,
+              gpu: { backend: 'cuda', totalMemoryBytes: 128 * GIB, isUnifiedMemory: true },
+            });
+            expect(
+              sparkClairic?.builds.map((b) => [b.id, b.hfRepo]),
+              `${platform} Spark ${label}`,
+            ).toEqual([['NVFP4-MXFP8', expectedRepo]]);
+            // Existing Spark GGUF install remains manageable alongside the NVFP4-MXFP8 recommendation.
+            const withExistingGguf = {
+              ...clairicItem!,
+              builds: clairicItem!.builds.map((b) => (b.id === 'UD-Q4_K_XL' ? { ...b, present: true } : b)),
+            };
+            const sparkUpgrade = catalogItemForHost(withExistingGguf, {
+              totalMemBytes: 128 * GIB,
+              diskFreeBytes: null,
+              platform,
+              gpu: { backend: 'cuda', totalMemoryBytes: 128 * GIB, isUnifiedMemory: true },
+            });
+            expect(
+              sparkUpgrade?.builds.map((b) => b.id),
+              `${platform} Spark upgrade ${label}`,
+            ).toEqual(['NVFP4-MXFP8', 'UD-Q4_K_XL']);
+            expect(modelPresent(sparkUpgrade!), `${platform} Spark upgrade present ${label}`).toBe(true);
+            // Failed GPU probe retains an already-installed Spark NVFP4-MXFP8 build for management.
+            const withInstalledSpark = {
+              ...clairicItem!,
+              builds: clairicItem!.builds.map((b) => (b.id === 'NVFP4-MXFP8' ? { ...b, present: true } : b)),
+            };
+            const probeFailed = catalogItemForHost(withInstalledSpark, {
+              totalMemBytes: 128 * GIB,
+              diskFreeBytes: null,
+              platform,
+            });
+            expect(
+              probeFailed?.builds.map((b) => b.id),
+              `${platform} GPU probe failed keeps present NVFP4-MXFP8 ${label}`,
+            ).toContain('NVFP4-MXFP8');
+            const discreteClairic = catalogItemForHost(clairicItem!, {
+              totalMemBytes: 128 * GIB,
+              diskFreeBytes: null,
+              platform,
+              gpu: { backend: 'cuda', totalMemoryBytes: 48 * GIB, isUnifiedMemory: false },
+            });
+            expect(
+              discreteClairic?.builds.map((b) => b.id),
+              `${platform} discrete ${label}`,
+            ).toEqual(['UD-Q4_K_XL']);
+            const cpuClairic = catalogItemForHost(clairicItem!, {
+              totalMemBytes: 128 * GIB,
+              diskFreeBytes: null,
+              platform,
+              gpu: { backend: 'cpu', totalMemoryBytes: 128 * GIB },
+            });
+            expect(
+              cpuClairic?.builds.map((b) => b.id),
+              `${platform} CPU ${label}`,
+            ).toEqual(['UD-Q4_K_XL']);
+          }
         }
         expect(offeredOnHost(hy4, supportedHost), `${platform} supported`).toBe(true);
         if (platform !== 'darwin') {

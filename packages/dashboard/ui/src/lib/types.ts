@@ -86,6 +86,8 @@ export interface CatalogBuildItem {
   minGpuMemoryGb?: number;
   /** Promote this build ahead of non-preferred builds on unified-memory CUDA hosts (e.g. DGX Spark / RTX Spark). */
   preferOnUnifiedCuda?: boolean;
+  /** Offer exclusively this build on unified-memory CUDA hosts and hide it on non-unified hosts. */
+  unifiedCudaOnly?: boolean;
   /**
    * Base-model repo the build CURRENTLY sources its tokenizer sidecars from — compared against `localAssetsRepo` so
    * a switched source is itself an update (the marker's repo is what the probe map lacks).

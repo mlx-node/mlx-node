@@ -116,15 +116,20 @@ function classifySystemOneModel(model: SystemOneModelInfo): { base: string; vari
     ['clef', 'CLEF'],
   ];
 
-  const fallbackVariant =
-    typeof model.variant === 'string' && model.variant.trim() !== ''
-      ? model.variant.trim()
-      : model.format.toUpperCase();
+  const explicitVariant =
+    typeof model.variant === 'string' && model.variant.trim() !== '' ? model.variant.trim() : null;
+  const fallbackVariant = explicitVariant ?? model.format.toUpperCase();
 
   for (const [prefix, base] of families) {
     if (matchesPrefixToken(lower, prefix)) {
       const rest = stripLeadingSeparators(raw.slice(prefix.length));
-      return { base, variant: rest.length > 0 ? rest : fallbackVariant };
+      const variant =
+        rest.length === 0
+          ? fallbackVariant
+          : explicitVariant !== null && rest.toLowerCase() === explicitVariant.toLowerCase()
+            ? explicitVariant
+            : rest;
+      return { base, variant };
     }
   }
 

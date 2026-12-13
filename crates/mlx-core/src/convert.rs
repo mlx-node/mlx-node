@@ -3659,6 +3659,7 @@ async fn convert_model_inner(options: ConversionOptions) -> Result<ConversionRes
             "mixed_4_6",
             "qwen3_5",
             "unsloth",
+            "nvfp4_mxfp8",
             "nvidia",
         ];
         if !valid.contains(&recipe.as_str()) {
@@ -3666,6 +3667,12 @@ async fn convert_model_inner(options: ConversionOptions) -> Result<ConversionRes
                 "Unknown quantization recipe: '{}'. Available: {}",
                 recipe,
                 valid.join(", ")
+            )));
+        }
+        if recipe == "nvfp4_mxfp8" && quant_mode != "nvfp4" {
+            return Err(Error::from_reason(format!(
+                "--q-recipe nvfp4_mxfp8 requires --q-mode nvfp4 (got '{}').",
+                quant_mode
             )));
         }
         // Restrict --q-mode nvfp4 + --q-recipe to recipes that have model-aware
@@ -6277,6 +6284,9 @@ mod official_unsloth_recipe_kind_vis {
         QwenMxfp,
         /// Qwen3.5/3.6 hybrid map, preserving NVFP4/plain E4M3 FP8.
         QwenNvfp4,
+        /// Qwen3.5/3.6 hybrid map: early FFN = NVFP4 (+ pow2 lift),
+        /// final 8 FFN + attention/GDN/lm_head = MXFP8, in_proj_a/b = BF16.
+        QwenNvfp4Mxfp8,
         /// Gemma4 MoE map, translated to MXFP4/MXFP8.
         Gemma4MoeMxfp,
         /// Gemma4 MoE map, preserving NVFP4/plain E4M3 FP8.
@@ -6384,7 +6394,13 @@ fn select_official_unsloth_recipe_impl(
     quant_mode: &str,
     is_qwen35_hybrid: bool,
 ) -> Option<OfficialUnslothRecipeKind> {
-    if recipe != "unsloth" || !is_qwen35_hybrid {
+    if !is_qwen35_hybrid {
+        return None;
+    }
+    if recipe == "nvfp4_mxfp8" && quant_mode == "nvfp4" {
+        return Some(OfficialUnslothRecipeKind::QwenNvfp4Mxfp8);
+    }
+    if recipe != "unsloth" {
         return None;
     }
     if quant_mxfp {
@@ -6646,7 +6662,15 @@ fn select_and_validate_official_unsloth_recipe(
                 .to_string(),
         );
     }
-    let official_kind = if is_qwen35_hybrid {
+    let official_kind = if recipe == "nvfp4_mxfp8" {
+        if quant_mode != "nvfp4" || !is_qwen35_hybrid {
+            return Err(
+                "nvfp4_mxfp8 recipe requires --q-mode nvfp4 on a verified Qwen3.5/Qwen3.6 hybrid checkpoint."
+                    .to_string(),
+            );
+        }
+        Some(OfficialUnslothRecipeKind::QwenNvfp4Mxfp8)
+    } else if is_qwen35_hybrid {
         select_official_unsloth_recipe(recipe, quant_mxfp, quant_mode, true)
     } else if recipe == "unsloth" && is_muse_glimmer && quant_mxfp && quant_mode == "affine" {
         Some(OfficialUnslothRecipeKind::MuseGlimmerMxfp)
@@ -6699,12 +6723,21 @@ pub(crate) fn build_official_unsloth_recipe(
     let final_eight_start = num_layers.saturating_sub(8);
     let is_qwen = matches!(
         kind,
-        OfficialUnslothRecipeKind::QwenMxfp | OfficialUnslothRecipeKind::QwenNvfp4
+        OfficialUnslothRecipeKind::QwenMxfp
+            | OfficialUnslothRecipeKind::QwenNvfp4
+            | OfficialUnslothRecipeKind::QwenNvfp4Mxfp8
     );
     let is_muse = kind == OfficialUnslothRecipeKind::MuseGlimmerMxfp;
-    let use_mxfp = matches!(
+    let use_mxfp_low = matches!(
         kind,
         OfficialUnslothRecipeKind::QwenMxfp
+            | OfficialUnslothRecipeKind::Gemma4MoeMxfp
+            | OfficialUnslothRecipeKind::MuseGlimmerMxfp
+    );
+    let use_mxfp8_high = matches!(
+        kind,
+        OfficialUnslothRecipeKind::QwenMxfp
+            | OfficialUnslothRecipeKind::QwenNvfp4Mxfp8
             | OfficialUnslothRecipeKind::Gemma4MoeMxfp
             | OfficialUnslothRecipeKind::MuseGlimmerMxfp
     );
@@ -6730,8 +6763,8 @@ pub(crate) fn build_official_unsloth_recipe(
             group_size: 16,
             mode: "nvfp4".to_string(),
         };
-        let low_ffn = || if use_mxfp { mxfp4() } else { nvfp4() };
-        let high = || if use_mxfp { mxfp8() } else { fp8_e4m3() };
+        let low_ffn = || if use_mxfp_low { mxfp4() } else { nvfp4() };
+        let high = || if use_mxfp8_high { mxfp8() } else { fp8_e4m3() };
 
         if is_muse {
             let Some(layer) = key
@@ -7282,9 +7315,9 @@ pub(crate) fn validate_nvfp4_invariants(
 /// in hybrid Qwen3.5/3.6 models) would be promoted to NVFP4 and corrupt the
 /// model. Returns the formatted error message on failure.
 pub(crate) fn validate_nvfp4_recipe(recipe: &str) -> std::result::Result<(), String> {
-    if recipe != "unsloth" && recipe != "qwen3_5" {
+    if recipe != "unsloth" && recipe != "qwen3_5" && recipe != "nvfp4_mxfp8" {
         return Err(format!(
-            "--q-mode nvfp4 + --q-recipe is currently supported only for 'unsloth' and 'qwen3_5' recipes (got '{}'). Other recipes lack tensor-class exclusions for NVFP4-sensitive layers (e.g. linear_attn.out_proj).",
+            "--q-mode nvfp4 + --q-recipe is currently supported only for 'unsloth', 'nvfp4_mxfp8', and 'qwen3_5' recipes (got '{}'). Other recipes lack tensor-class exclusions for NVFP4-sensitive layers (e.g. linear_attn.out_proj).",
             recipe
         ));
     }

@@ -110,6 +110,12 @@ export interface CatalogBuild {
    * (e.g. DGX Spark / RTX Spark: `platform !== 'darwin' && gpu?.backend === 'cuda' && gpu.isUnifiedMemory === true`).
    */
   preferOnUnifiedCuda?: boolean;
+  /**
+   * When true, offer this build ONLY on unified-memory CUDA hosts (e.g. DGX Spark / RTX Spark),
+   * and hide non-`unifiedCudaOnly` sibling builds of the same entry on those hosts so Spark users
+   * are recommended exclusively this build while macOS / non-Spark hosts keep their existing default.
+   */
+  unifiedCudaOnly?: boolean;
 }
 
 export interface CatalogEntry {
@@ -511,6 +517,20 @@ export const MODEL_CATALOG: readonly CatalogEntry[] = [
         source: 'GGUF',
         included: 'Vision and Clair head included',
       },
+      {
+        // RTX/DGX Spark unified-memory CUDA exclusive: early FFN layers in NVFP4 (+ pow2 lift)
+        // + final 8 FFN, attention, GDN, and lm_head in MXFP8 (in_proj_a/b BF16).
+        // Self-contained SafeTensors layout (config, tokenizer, vision tower, and Clair head).
+        id: 'NVFP4-MXFP8',
+        hfRepo: 'Brooooooklyn/Clairic-Flash-NVFP4-MXFP8',
+        sizeGb: 10.2,
+        source: 'Brooooooklyn NVFP4 + MXFP8',
+        note: 'Recommended on Spark',
+        included: 'NVFP4 FFN + MXFP8 attn/GDN · Vision and Clair head included',
+        platforms: ['win32', 'linux'],
+        minGpuMemoryGb: 16,
+        unifiedCudaOnly: true,
+      },
     ],
   },
   {
@@ -526,6 +546,20 @@ export const MODEL_CATALOG: readonly CatalogEntry[] = [
         sizeGb: 18.9,
         source: 'GGUF',
         included: 'Vision and Clair head included',
+      },
+      {
+        // RTX/DGX Spark unified-memory CUDA exclusive: 56/64 FFN layers in NVFP4 (+ pow2 lift)
+        // + final 8 FFN, attention, GDN, and lm_head in MXFP8 (in_proj_a/b BF16).
+        // Self-contained SafeTensors layout (config, tokenizer, vision tower, and Clair head).
+        id: 'NVFP4-MXFP8',
+        hfRepo: 'Brooooooklyn/Clairic-NVFP4-MXFP8',
+        sizeGb: 24.1,
+        source: 'Brooooooklyn NVFP4 + MXFP8',
+        note: 'Recommended on Spark',
+        included: 'NVFP4 FFN + MXFP8 attn/GDN · Vision and Clair head included',
+        platforms: ['win32', 'linux'],
+        minGpuMemoryGb: 32,
+        unifiedCudaOnly: true,
       },
     ],
   },
@@ -702,12 +736,13 @@ export function catalogSupportedOnPlatform(
  * with at least `minGpuMemoryGb * GIB` bytes of usable device memory.
  */
 export function catalogBuildSupportedOnHost(
-  build: Pick<CatalogBuild, 'platforms' | 'minMemoryGb' | 'minGpuMemoryGb'>,
+  build: Pick<CatalogBuild, 'platforms' | 'minMemoryGb' | 'minGpuMemoryGb' | 'unifiedCudaOnly'>,
   platform: NodeJS.Platform = process.platform,
   gpu?: CatalogGpuInfo,
   totalMemBytes?: number,
 ): boolean {
   if (!catalogSupportedOnPlatform(build, platform)) return false;
+  if (build.unifiedCudaOnly === true && !isUnifiedCudaHost(platform, gpu)) return false;
   if (build.minMemoryGb !== undefined && totalMemBytes !== undefined && totalMemBytes < build.minMemoryGb * GIB) {
     return false;
   }
@@ -731,12 +766,18 @@ function isUnifiedCudaHost(platform: NodeJS.Platform, gpu?: CatalogGpuInfo): boo
   return platform !== 'darwin' && gpu?.backend === 'cuda' && gpu.isUnifiedMemory === true;
 }
 
-function orderBuildsForHost<T extends Pick<CatalogBuild, 'preferOnUnifiedCuda'>>(
+function orderBuildsForHost<T extends Pick<CatalogBuild, 'preferOnUnifiedCuda' | 'unifiedCudaOnly'>>(
   builds: readonly T[],
   platform: NodeJS.Platform,
   gpu?: CatalogGpuInfo,
 ): T[] {
-  if (!isUnifiedCudaHost(platform, gpu) || !builds.some((build) => build.preferOnUnifiedCuda === true)) {
+  if (!isUnifiedCudaHost(platform, gpu)) {
+    return [...builds];
+  }
+  if (builds.some((build) => build.unifiedCudaOnly === true)) {
+    return builds.filter((build) => build.unifiedCudaOnly === true);
+  }
+  if (!builds.some((build) => build.preferOnUnifiedCuda === true)) {
     return [...builds];
   }
   return [

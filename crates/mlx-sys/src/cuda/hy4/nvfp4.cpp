@@ -333,21 +333,45 @@ class Hy4Nvfp4PrefillCuda final : public UnaryPrimitive {
          (N % 16) == 0 && (K % 64) == 0);
 
     if (use_cublas_fp4) {
-      // Path A: Blackwell native FP4 x FP4 CublasQQMM
+      // Path A: Blackwell native FP4 x FP4 CublasQQMM with dynamic global
+      // activation tensor scale (2688 / global_amax -> alpha_device = global_amax / 2688)
+      // so pow2-lifted norms (~5e-4) and large outliers preserve full UE4M3 precision.
+      array partial_amax = alloc_temp({128}, float32, encoder);
+      array alpha_dev = alloc_temp({1}, float32, encoder);
+      array beta_dev = alloc_temp({1}, float32, encoder);
       array x_q = alloc_temp({M, K / 8}, uint32, encoder);
       auto [pad_m, pad_k16] = mlx::core::get_padded_scale_dims(M, K / 16);
       array x_s_swizzled = alloc_temp({pad_m, pad_k16}, uint8, encoder);
+
+      const uint64_t total_u4 = (static_cast<uint64_t>(M) * static_cast<uint64_t>(K)) >> 3;
+      auto amax_fn = cu::jit_kernel(
+          encoder.device(), hy4_nvfp4_prefill_source,
+          "hy4_nvfp4_x_amax_partial");
+      encoder.set_input_array(x);
+      encoder.set_output_array(partial_amax);
+      cu::KernelArgs amax_args;
+      amax_args.append(x);
+      amax_args.append(partial_amax);
+      amax_args.append<uint64_t>(total_u4);
+      encoder.add_kernel_node_raw(
+          amax_fn, dim3(128, 1, 1), dim3(256, 1, 1), {}, 0, amax_args.args());
 
       auto qfn = cu::jit_kernel(
           encoder.device(), hy4_nvfp4_prefill_source,
           "hy4_nvfp4_quantize_x_swizzled");
       encoder.set_input_array(x);
+      encoder.set_input_array(partial_amax);
       encoder.set_output_array(x_q);
       encoder.set_output_array(x_s_swizzled);
+      encoder.set_output_array(alpha_dev);
+      encoder.set_output_array(beta_dev);
       cu::KernelArgs qargs;
       qargs.append(x);
+      qargs.append(partial_amax);
       qargs.append(x_q);
       qargs.append(x_s_swizzled);
+      qargs.append(alpha_dev);
+      qargs.append(beta_dev);
       qargs.append<int32_t>(M);
       qargs.append<int32_t>(K);
       encoder.add_kernel_node_raw(
@@ -358,6 +382,10 @@ class Hy4Nvfp4PrefillCuda final : public UnaryPrimitive {
       array w_s_swizzled = has_swizzled_scales_
           ? cu::ensure_row_contiguous_aligned<16>(inputs[3], stream(), encoder)
           : mlx::core::pad_and_swizzle_scales(scales, encoder, stream());
+
+      mlx::core::GemmScalars scalars;
+      scalars.alpha_device = alpha_dev;
+      scalars.beta_device = beta_dev;
 
       mlx::core::qqmm_impl(
           encoder,
@@ -373,7 +401,8 @@ class Hy4Nvfp4PrefillCuda final : public UnaryPrimitive {
           w,
           x_s_swizzled,
           w_s_swizzled,
-          QuantizationMode::Nvfp4);
+          QuantizationMode::Nvfp4,
+          scalars);
       return;
     }
 

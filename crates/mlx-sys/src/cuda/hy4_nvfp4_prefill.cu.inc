@@ -103,16 +103,76 @@ __device__ __forceinline__ unsigned short hy4_pack_f32x4_to_e2m1x4(
 }
 
 // ============================================================================
+// 0. Per-Tensor Global Amax Partial Reduction (128 blocks x 256 threads)
+//    Input:  x [M, K] BF16 (K % 64 == 0 -> M*K % 8 == 0)
+//    Output: partial_amax [128] float32 (0.0f for unused blocks)
+// ============================================================================
+extern "C" __global__ __launch_bounds__(256, 4) void hy4_nvfp4_x_amax_partial(
+    const nv_bfloat16* __restrict__ x,
+    float* __restrict__ partial_amax,
+    unsigned long long total_u4) {
+  const unsigned int tid = threadIdx.x;
+  const unsigned int lane = tid & 31u;
+  const unsigned int warp = tid >> 5;
+  const uint4* x_u4 = reinterpret_cast<const uint4*>(x);
+
+  float local_max = 0.0f;
+  const unsigned long long stride = static_cast<unsigned long long>(gridDim.x) * 256ull;
+  for (unsigned long long idx = static_cast<unsigned long long>(blockIdx.x) * 256ull + tid;
+       idx < total_u4;
+       idx += stride) {
+    const uint4 raw = x_u4[idx];
+    const __nv_bfloat162* p = reinterpret_cast<const __nv_bfloat162*>(&raw);
+    const float2 f0 = __bfloat1622float2(p[0]);
+    const float2 f1 = __bfloat1622float2(p[1]);
+    const float2 f2 = __bfloat1622float2(p[2]);
+    const float2 f3 = __bfloat1622float2(p[3]);
+    float m0 = fmaxf(fmaxf(fabsf(f0.x), fabsf(f0.y)), fmaxf(fabsf(f1.x), fabsf(f1.y)));
+    float m1 = fmaxf(fmaxf(fabsf(f2.x), fabsf(f2.y)), fmaxf(fabsf(f3.x), fabsf(f3.y)));
+    local_max = fmaxf(local_max, fmaxf(m0, m1));
+  }
+
+#pragma unroll
+  for (int mask = 16; mask > 0; mask >>= 1) {
+    local_max = fmaxf(local_max, __shfl_xor_sync(0xFFFFFFFFu, local_max, mask));
+  }
+
+  __shared__ float s_w[8];
+  if (lane == 0u) {
+    s_w[warp] = local_max;
+  }
+  __syncthreads();
+
+  if (warp == 0u) {
+    float v = (lane < 8u) ? s_w[lane] : 0.0f;
+#pragma unroll
+    for (int mask = 4; mask > 0; mask >>= 1) {
+      v = fmaxf(v, __shfl_xor_sync(0xFFFFFFFFu, v, mask));
+    }
+    if (lane == 0u) {
+      partial_amax[blockIdx.x] = v;
+    }
+  }
+}
+
+// ============================================================================
 // 1. Fused BF16 -> NVFP4 Activation Quantizer + Direct 128x4 Scale Swizzle
-//    Input:  x [M, K] BF16 (K >= 64, K % 64 == 0)
+//    Uses dynamic global tensor scale S_enc = 2688 / global_amax (and outputs
+//    alpha = global_amax / 2688, beta = 0 for cuBLASLt DEVICE pointer mode)
+//    so pow2-lifted norms (~5e-4) and large outliers never underflow/clip UE4M3.
+//    Input:  x [M, K] BF16 (K >= 64, K % 64 == 0), partial_amax [128] float32
 //    Output: x_q [M, K/8] uint32 (packed 8x E2M1 per u32)
 //            x_s_swizzled [pad_M, K/16] uint8 (128x4 cuBLASLt tiled, 0-padded)
+//            alpha_out [1] float32, beta_out [1] float32
 //    Grid: dim3(K / 64, ceil(M / 128), 1), Block: dim3(256, 1, 1)
 // ============================================================================
 extern "C" __global__ __launch_bounds__(256, 4) void hy4_nvfp4_quantize_x_swizzled(
     const nv_bfloat16* __restrict__ x,
+    const float* __restrict__ partial_amax,
     unsigned int* __restrict__ x_q,
     unsigned char* __restrict__ x_s_swizzled,
+    float* __restrict__ alpha_out,
+    float* __restrict__ beta_out,
     int M, int K) {
   const int cb = static_cast<int>(blockIdx.x);
   const int rb = static_cast<int>(blockIdx.y);
@@ -126,6 +186,44 @@ extern "C" __global__ __launch_bounds__(256, 4) void hy4_nvfp4_quantize_x_swizzl
   const int c_in = tid & 3;     // 0..3 (4 consecutive 16-elem groups = 64 cols)
   const int r_half = tid >> 2;  // 0..63
   const int grp_base = lane & ~3;
+
+  __shared__ float s_inv_g;
+  if (tid < 32) {
+    float g_amax = fmaxf(
+        fmaxf(partial_amax[tid], partial_amax[tid + 32]),
+        fmaxf(partial_amax[tid + 64], partial_amax[tid + 96]));
+#pragma unroll
+    for (int mask = 16; mask > 0; mask >>= 1) {
+      g_amax = fmaxf(g_amax, __shfl_xor_sync(0xFFFFFFFFu, g_amax, mask));
+    }
+    if (tid == 0) {
+      if (g_amax > 1e-30f && g_amax < 2688.0f) {
+        // Amplify sub-range / pow2-lifted activations into UE4M3 [0..448] range.
+        s_inv_g = 2688.0f / g_amax;
+        if (cb == 0 && rb == 0) {
+          alpha_out[0] = g_amax * (1.0f / 2688.0f);
+          beta_out[0] = 0.0f;
+        }
+      } else if (g_amax >= 2688.0f || !isfinite(g_amax)) {
+        // Never shrink when an outlier or non-finite value is present, so ordinary
+        // rows cannot be pushed below UE4M3's subnormal floor.
+        s_inv_g = 1.0f;
+        if (cb == 0 && rb == 0) {
+          alpha_out[0] = 1.0f;
+          beta_out[0] = 0.0f;
+        }
+      } else {
+        // All-zero (or sub-1e-30 underflow) input.
+        s_inv_g = 0.0f;
+        if (cb == 0 && rb == 0) {
+          alpha_out[0] = 0.0f;
+          beta_out[0] = 0.0f;
+        }
+      }
+    }
+  }
+  __syncthreads();
+  const float inv_g = s_inv_g;
 
   const uint4* x_u4 = reinterpret_cast<const uint4*>(x);
   uint2* xq_u2 = reinterpret_cast<uint2*>(x_q);
@@ -162,11 +260,11 @@ extern "C" __global__ __launch_bounds__(256, 4) void hy4_nvfp4_quantize_x_swizzl
       amax = fmaxf(amax, fmaxf(fmaxf(fabsf(f4.x), fabsf(f4.y)), fmaxf(fabsf(f5.x), fabsf(f5.y))));
       amax = fmaxf(amax, fmaxf(fmaxf(fabsf(f6.x), fabsf(f6.y)), fmaxf(fabsf(f7.x), fabsf(f7.y))));
 
-      q_s = hy4_f32_to_ue4m3_rn(amax / 6.0f);
+      q_s = hy4_f32_to_ue4m3_rn((amax * inv_g) * (1.0f / 6.0f));
       const float s_f = hy4_fast_e4m3_to_f(q_s);
       uint2 out_q = make_uint2(0u, 0u);
-      if (s_f > 0.0f) {
-        const float inv = 1.0f / s_f;
+      if (s_f > 0.0f && inv_g > 0.0f) {
+        const float inv = inv_g / s_f;
         const unsigned short pk0 =
             hy4_pack_f32x4_to_e2m1x4(f0.x * inv, f0.y * inv, f1.x * inv, f1.y * inv);
         const unsigned short pk1 =

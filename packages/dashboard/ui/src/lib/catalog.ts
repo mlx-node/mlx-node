@@ -10,13 +10,16 @@ const GIB = 2 ** 30;
  * detected CUDA device (`host.gpu`). Fails closed when host or GPU capability info is absent for a gated build.
  */
 export function buildOfferedOnHost(
-  build: Pick<CatalogBuildItem, 'minMemoryGb' | 'minGpuMemoryGb'> & { platforms?: readonly string[] },
+  build: Pick<CatalogBuildItem, 'minMemoryGb' | 'minGpuMemoryGb' | 'unifiedCudaOnly'> & {
+    platforms?: readonly string[];
+  },
   host: HostResponse | undefined,
 ): boolean {
   if (build.platforms !== undefined) {
     if (host === undefined) return false;
     if (host.platform !== undefined && !build.platforms.includes(host.platform)) return false;
   }
+  if (build.unifiedCudaOnly === true && !isUnifiedCudaHost(host)) return false;
   if (build.minMemoryGb !== undefined) {
     if (host === undefined || host.totalMemBytes < build.minMemoryGb * GIB) return false;
   }
@@ -36,7 +39,7 @@ export function buildOfferedOnHost(
  */
 export function offeredOnHost(
   item: Pick<CatalogItem, 'hidden' | 'minMemoryGb' | 'platforms'> & {
-    builds?: readonly (Pick<CatalogBuildItem, 'minMemoryGb' | 'minGpuMemoryGb'> & {
+    builds?: readonly (Pick<CatalogBuildItem, 'minMemoryGb' | 'minGpuMemoryGb' | 'unifiedCudaOnly'> & {
       platforms?: readonly string[];
     })[];
   },
@@ -72,15 +75,23 @@ function isUnifiedCudaHost(host: HostResponse | undefined): boolean {
  */
 export function catalogItemForHost(item: CatalogItem, host: HostResponse | undefined): CatalogItem | undefined {
   if (!offeredOnHost(item, host)) return undefined;
-  const eligible = item.builds.filter((build) => buildOfferedOnHost(build, host));
+  const eligible = item.builds.filter(
+    (build) =>
+      buildOfferedOnHost(build, host) ||
+      (build.unifiedCudaOnly === true && build.present && host?.gpu === undefined && host?.platform !== 'darwin'),
+  );
   if (eligible.length === 0) return undefined;
-  const builds =
-    isUnifiedCudaHost(host) && eligible.some((build) => build.preferOnUnifiedCuda === true)
-      ? [
-          ...eligible.filter((build) => build.preferOnUnifiedCuda === true),
-          ...eligible.filter((build) => build.preferOnUnifiedCuda !== true),
-        ]
-      : eligible;
+  const sparkOnly = eligible.filter((build) => build.unifiedCudaOnly === true);
+  const builds = isUnifiedCudaHost(host)
+    ? sparkOnly.length > 0
+      ? [...sparkOnly, ...eligible.filter((build) => build.unifiedCudaOnly !== true && build.present)]
+      : eligible.some((build) => build.preferOnUnifiedCuda === true)
+        ? [
+            ...eligible.filter((build) => build.preferOnUnifiedCuda === true),
+            ...eligible.filter((build) => build.preferOnUnifiedCuda !== true),
+          ]
+        : eligible
+    : eligible;
   const sameBuilds =
     builds.length === item.builds.length && builds.every((build, index) => build === item.builds[index]);
   return sameBuilds ? item : { ...item, builds };
