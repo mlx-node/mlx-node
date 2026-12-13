@@ -165,10 +165,15 @@ pub fn aggregate_processed_images(images: Vec<ProcessedImage>) -> Result<Process
     let num_images = images.len() as i64;
     let mut all_pixel_values: Vec<MxArray> = Vec::with_capacity(images.len());
     let mut all_grid_thw: Vec<i32> = Vec::with_capacity(images.len() * 3);
+    let mut grids_thw_raw: Vec<[i32; 3]> = Vec::with_capacity(images.len());
 
     for processed in images {
         all_pixel_values.push(processed.pixel_values());
-        all_grid_thw.extend_from_slice(&processed.image_grid_thw());
+        let g = processed.image_grid_thw();
+        all_grid_thw.extend_from_slice(&g);
+        if g.len() == 3 {
+            grids_thw_raw.push([g[0], g[1], g[2]]);
+        }
     }
 
     let pixel_values = if all_pixel_values.len() == 1 {
@@ -179,7 +184,11 @@ pub fn aggregate_processed_images(images: Vec<ProcessedImage>) -> Result<Process
     };
 
     let grid_thw = MxArray::from_int32(&all_grid_thw, &[num_images, 3])?;
-    Ok(ProcessedImages::new(pixel_values, grid_thw))
+    Ok(ProcessedImages::with_grids_raw(
+        pixel_values,
+        grid_thw,
+        grids_thw_raw,
+    ))
 }
 
 /// Processed multiple images output (internal)
@@ -190,6 +199,9 @@ pub struct ProcessedImages {
     pixel_values: MxArray,
     /// Grid dimensions [num_images, 3] with [t, h, w] per image
     grid_thw: MxArray,
+    /// CPU-side `[t, h, w]` grids per image populated at construction time
+    /// without GPU readback, when available.
+    grids_thw_raw: Vec<[i32; 3]>,
 }
 
 impl ProcessedImages {
@@ -198,6 +210,22 @@ impl ProcessedImages {
         Self {
             pixel_values,
             grid_thw,
+            grids_thw_raw: Vec::new(),
+        }
+    }
+
+    /// Create a new ProcessedImages carrying CPU-side `[t, h, w]` grid
+    /// metadata so downstream callers avoid redundant `grid_thw.to_int32()`
+    /// GPU syncs.
+    pub fn with_grids_raw(
+        pixel_values: MxArray,
+        grid_thw: MxArray,
+        grids_thw_raw: Vec<[i32; 3]>,
+    ) -> Self {
+        Self {
+            pixel_values,
+            grid_thw,
+            grids_thw_raw,
         }
     }
 
@@ -209,6 +237,12 @@ impl ProcessedImages {
     /// Get grid dimensions [num_images, 3]
     pub fn grid_thw(&self) -> MxArray {
         self.grid_thw.clone()
+    }
+
+    /// Get CPU-side `[t, h, w]` grid dimensions per image (empty if
+    /// constructed via [`Self::new`] without CPU grid metadata).
+    pub fn grids_thw_raw(&self) -> &[[i32; 3]] {
+        &self.grids_thw_raw
     }
 }
 

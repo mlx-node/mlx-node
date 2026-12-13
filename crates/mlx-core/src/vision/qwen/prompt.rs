@@ -474,6 +474,221 @@ pub fn get_rope_index(
     Ok((position_ids, rope_deltas))
 }
 
+/// Pure-CPU M-RoPE 3D position computation for a single sequence, matching
+/// [`get_rope_index`] bit-for-bit without allocating MLX arrays or incurring
+/// CPU↔GPU sync roundtrips.
+///
+/// Returns `(positions, rope_deltas)` where `positions[i]` is `[t, h, w]` for
+/// token `i` and `rope_deltas = max_position + 1 - tokens.len() as i64`
+/// (or `0` when `tokens` is empty).
+pub fn compute_rope_index_cpu(
+    tokens: &[u32],
+    grids_thw: &[[i32; 3]],
+    spatial_merge_size: i32,
+    image_token_id: i32,
+) -> Result<(Vec<[i64; 3]>, i64)> {
+    if spatial_merge_size <= 0 {
+        return Err(Error::new(
+            Status::InvalidArg,
+            format!("spatial_merge_size must be positive, got {spatial_merge_size}"),
+        ));
+    }
+    let image_token_u32 = u32::try_from(image_token_id).map_err(|_| {
+        Error::new(
+            Status::InvalidArg,
+            format!("image_token_id must be non-negative, got {image_token_id}"),
+        )
+    })?;
+
+    let seq_len = tokens.len();
+    if seq_len == 0 {
+        return Ok((Vec::new(), 0));
+    }
+    let seq_len_i64 = i64::try_from(seq_len)
+        .map_err(|_| Error::new(Status::InvalidArg, "token sequence length exceeds i64"))?;
+
+    let mut image_runs: Vec<(usize, usize)> = Vec::new();
+    {
+        let mut i = 0;
+        while i < seq_len {
+            if tokens[i] == image_token_u32 {
+                let start = i;
+                while i < seq_len && tokens[i] == image_token_u32 {
+                    i += 1;
+                }
+                image_runs.push((start, i));
+            } else {
+                i += 1;
+            }
+        }
+    }
+
+    if image_runs.is_empty() {
+        let positions: Vec<[i64; 3]> = (0..seq_len).map(|i| [i as i64; 3]).collect();
+        return Ok((positions, 0));
+    }
+
+    let num_images = grids_thw.len();
+    if num_images == 0 {
+        return Err(Error::new(
+            Status::InvalidArg,
+            "grid_data must have 3N elements, got 0",
+        ));
+    }
+
+    let merge = i64::from(spatial_merge_size);
+    let mut image_token_info: Vec<(i64, i64, i64, usize)> = Vec::with_capacity(num_images);
+    let mut total_expected_tokens = 0usize;
+
+    for &[t, h, w] in grids_thw {
+        if t < 0 || h < 0 || w < 0 {
+            return Err(Error::new(
+                Status::InvalidArg,
+                format!("vision grid dimensions must be non-negative, got [{t}, {h}, {w}]"),
+            ));
+        }
+        let llm_grid_t = i64::from(t);
+        let llm_grid_h = i64::from(h) / merge;
+        let llm_grid_w = i64::from(w) / merge;
+        let num_tokens_i64 = llm_grid_t
+            .checked_mul(llm_grid_h)
+            .and_then(|n| n.checked_mul(llm_grid_w))
+            .ok_or_else(|| Error::new(Status::InvalidArg, "vision grid token count overflow"))?;
+        let num_tokens = usize::try_from(num_tokens_i64)
+            .map_err(|_| Error::new(Status::InvalidArg, "vision grid token count overflow"))?;
+        total_expected_tokens = total_expected_tokens
+            .checked_add(num_tokens)
+            .ok_or_else(|| Error::new(Status::InvalidArg, "total image token count overflow"))?;
+        image_token_info.push((llm_grid_t, llm_grid_h, llm_grid_w, num_tokens));
+    }
+
+    let total_image_tokens: usize = image_runs.iter().map(|(s, e)| e - s).sum();
+    if total_expected_tokens != total_image_tokens {
+        return Err(Error::new(
+            Status::GenericFailure,
+            format!(
+                "Image token count mismatch: expected {} from grid, found {} in prompt",
+                total_expected_tokens, total_image_tokens,
+            ),
+        ));
+    }
+
+    let per_image_offsets: Vec<(usize, (i64, i64, i64, usize))> = if image_runs.len() == num_images
+    {
+        for (run_idx, (run_start, run_end)) in image_runs.iter().enumerate() {
+            let expected = image_token_info[run_idx].3;
+            let actual = run_end - run_start;
+            if expected != actual {
+                return Err(Error::new(
+                    Status::GenericFailure,
+                    format!(
+                        "Image run {run_idx} has {actual} placeholder tokens but its grid expects {expected}",
+                    ),
+                ));
+            }
+        }
+        image_runs
+            .iter()
+            .zip(image_token_info.iter().copied())
+            .map(|((start, _), info)| (*start, info))
+            .collect()
+    } else if image_runs.len() == 1 {
+        let big_start = image_runs[0].0;
+        let mut offsets = Vec::with_capacity(num_images);
+        let mut cursor = big_start;
+        for info in image_token_info.iter().copied() {
+            offsets.push((cursor, info));
+            cursor = cursor
+                .checked_add(info.3)
+                .ok_or_else(|| Error::new(Status::InvalidArg, "M-RoPE image cursor overflow"))?;
+        }
+        offsets
+    } else {
+        return Err(Error::new(
+            Status::GenericFailure,
+            format!(
+                "Image run layout mismatch: prompt carries {} contiguous image-token runs but {} images \
+                 were processed; expected either one run per image or a single contiguous fallback run \
+                 containing every image's tokens.",
+                image_runs.len(),
+                num_images,
+            ),
+        ));
+    };
+
+    let mut positions: Vec<[i64; 3]> = Vec::with_capacity(seq_len);
+    let mut cursor: usize = 0;
+    let mut current_pos: i64 = 0;
+    let mut max_position: Option<i64> = None;
+
+    for (run_start, (llm_grid_t, llm_grid_h, llm_grid_w, count)) in per_image_offsets {
+        if cursor < run_start {
+            let gap_len = i64::try_from(run_start - cursor)
+                .map_err(|_| Error::new(Status::InvalidArg, "M-RoPE text gap overflow"))?;
+            let gap_end = current_pos
+                .checked_add(gap_len)
+                .ok_or_else(|| Error::new(Status::InvalidArg, "M-RoPE position overflow"))?;
+            for pos in current_pos..gap_end {
+                positions.push([pos, pos, pos]);
+            }
+            let gap_max = gap_end - 1;
+            max_position = Some(max_position.map_or(gap_max, |m| m.max(gap_max)));
+            current_pos = gap_end;
+        }
+
+        let image_base = current_pos;
+        let max_axis = std::cmp::max(
+            llm_grid_t - 1,
+            std::cmp::max(llm_grid_h - 1, llm_grid_w - 1),
+        );
+        let next_pos = image_base
+            .checked_add(max_axis)
+            .and_then(|p| p.checked_add(1))
+            .ok_or_else(|| Error::new(Status::InvalidArg, "M-RoPE position overflow"))?;
+
+        if count > 0 {
+            for t_idx in 0..llm_grid_t {
+                let t_pos = image_base + t_idx;
+                for h_idx in 0..llm_grid_h {
+                    let h_pos = image_base + h_idx;
+                    for w_idx in 0..llm_grid_w {
+                        positions.push([t_pos, h_pos, image_base + w_idx]);
+                    }
+                }
+            }
+            let img_max = image_base + max_axis;
+            max_position = Some(max_position.map_or(img_max, |m| m.max(img_max)));
+        }
+
+        current_pos = next_pos;
+        cursor = run_start
+            .checked_add(count)
+            .ok_or_else(|| Error::new(Status::InvalidArg, "M-RoPE image cursor overflow"))?;
+    }
+
+    if cursor < seq_len {
+        let tail_len = i64::try_from(seq_len - cursor)
+            .map_err(|_| Error::new(Status::InvalidArg, "M-RoPE tail gap overflow"))?;
+        let tail_end = current_pos
+            .checked_add(tail_len)
+            .ok_or_else(|| Error::new(Status::InvalidArg, "M-RoPE position overflow"))?;
+        for pos in current_pos..tail_end {
+            positions.push([pos, pos, pos]);
+        }
+        let tail_max = tail_end - 1;
+        max_position = Some(max_position.map_or(tail_max, |m| m.max(tail_max)));
+    }
+
+    debug_assert_eq!(positions.len(), seq_len);
+    let rope_deltas = max_position
+        .unwrap_or(0)
+        .checked_add(1)
+        .and_then(|p| p.checked_sub(seq_len_i64))
+        .ok_or_else(|| Error::new(Status::InvalidArg, "M-RoPE delta overflow"))?;
+
+    Ok((positions, rope_deltas))
+}
+
 mod rope_plan_vis {
     /// Pure-CPU deterministic M-RoPE plan computed from header-probed image grids
     /// and expanded token IDs, without decoding image pixels or allocating any

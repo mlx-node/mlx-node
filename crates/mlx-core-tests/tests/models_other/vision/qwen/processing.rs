@@ -135,3 +135,265 @@ fn plan_grid_thw_matches_process_rgb_image() -> napi::Result<()> {
     assert_eq!(planned.as_slice(), processed.image_grid_thw().as_slice());
     Ok(())
 }
+
+fn patterned_rgb(width: u32, height: u32, seed: u32) -> RgbImage {
+    let mut rgb = RgbImage::new(width, height);
+    for (x, y, p) in rgb.enumerate_pixels_mut() {
+        *p = image::Rgb([
+            ((x * 5 + y * 3 + seed * 17) & 0xff) as u8,
+            ((x * 7 + y * 11 + seed * 31) & 0xff) as u8,
+            ((x * 13 + y * 2 + seed * 43) & 0xff) as u8,
+        ]);
+    }
+    rgb
+}
+
+fn encode_png_dynamic(img: &DynamicImage) -> Vec<u8> {
+    let mut encoded = Cursor::new(Vec::new());
+    img.write_to(&mut encoded, ImageFormat::Png)
+        .expect("encode test PNG");
+    encoded.into_inner()
+}
+
+#[test]
+fn process_many_with_decoded_parallel_matches_sequential_and_propagates_errors() {
+    use mlx_core::vision::processing::aggregate_processed_images;
+
+    let processor = QwenImageProcessor::new(Some(ImageProcessorConfig {
+        min_pixels: 32 * 32,
+        max_pixels: 96 * 96,
+        patch_size: 16,
+        temporal_patch_size: 2,
+        merge_size: 2,
+        image_mean: vec![0.5; 3],
+        image_std: vec![0.5; 3],
+        do_rescale: true,
+        do_normalize: true,
+    }));
+
+    // 4 varied images: RGB8, RGB8 non-square, RGBA8, wide RGB8
+    let img0 = DynamicImage::ImageRgb8(patterned_rgb(64, 48, 1));
+    let img1 = DynamicImage::ImageRgb8(patterned_rgb(48, 64, 2));
+    let mut rgba2 = image::RgbaImage::new(50, 50);
+    for (x, y, p) in rgba2.enumerate_pixels_mut() {
+        *p = image::Rgba([
+            ((x * 9 + y) & 0xff) as u8,
+            ((y * 7 + x) & 0xff) as u8,
+            ((x + y * 5) & 0xff) as u8,
+            255,
+        ]);
+    }
+    let img2 = DynamicImage::ImageRgba8(rgba2);
+    let img3 = DynamicImage::ImageRgb8(patterned_rgb(96, 32, 4));
+
+    let raw0 = encode_png_dynamic(&img0);
+    let raw1 = encode_png_dynamic(&img1);
+    let raw2 = encode_png_dynamic(&img2);
+    let raw3 = encode_png_dynamic(&img3);
+
+    // Sequential reference via single-image APIs + aggregate_processed_images
+    let seq = aggregate_processed_images(vec![
+        processor.process_bytes(&raw0).unwrap(),
+        processor.process_bytes(&raw1).unwrap(),
+        processor.process_bytes(&raw2).unwrap(),
+        processor.process_bytes(&raw3).unwrap(),
+    ])
+    .unwrap();
+    let seq_pixels: Vec<f32> = seq.pixel_values().to_float32().unwrap().to_vec();
+    let seq_shape: Vec<i64> = seq.pixel_values().shape().unwrap().to_vec();
+    let seq_grid: Vec<i32> = seq.grid_thw().to_int32().unwrap().to_vec();
+
+    let assert_matches_seq = |actual: &mlx_core::vision::processing::ProcessedImages,
+                              label: &str| {
+        assert_eq!(
+            actual.pixel_values().shape().unwrap().as_ref(),
+            seq_shape.as_slice(),
+            "{label}: shape mismatch"
+        );
+        assert_eq!(
+            actual.pixel_values().to_float32().unwrap().as_ref(),
+            seq_pixels.as_slice(),
+            "{label}: pixel values must be bit-identical to sequential processing"
+        );
+        let actual_grid: Vec<i32> = actual.grid_thw().to_int32().unwrap().to_vec();
+        assert_eq!(actual_grid, seq_grid, "{label}: grid_thw mismatch");
+        let actual_raw_flat: Vec<i32> = actual
+            .grids_thw_raw()
+            .iter()
+            .flat_map(|g| g.iter().copied())
+            .collect();
+        assert_eq!(
+            actual_raw_flat, actual_grid,
+            "{label}: grids_thw_raw mismatch"
+        );
+        assert_eq!(
+            actual.grids_thw_raw(),
+            seq.grids_thw_raw(),
+            "{label}: grids_thw_raw vs seq"
+        );
+    };
+
+    // 1. All-predecoded multi-image batch (exercises parallel worker-thread path).
+    // Empty raw slices prove raw bytes are untouched when decoded images are provided.
+    let all_decoded_par = processor
+        .process_many_with_decoded(vec![
+            (&[][..], Some(img0.clone())),
+            (&[][..], Some(img1.clone())),
+            (&[][..], Some(img2.clone())),
+            (&[][..], Some(img3.clone())),
+        ])
+        .unwrap();
+    assert_matches_seq(&all_decoded_par, "all-predecoded parallel");
+
+    // 2. Mixed Some(DynamicImage) + None raw bytes (falls back to sequential decode
+    //    while keeping single upload + CPU grids_thw_raw).
+    let mixed_seq = processor
+        .process_many_with_decoded(vec![
+            (&[][..], Some(img0.clone())),
+            (raw1.as_slice(), None),
+            (&[][..], Some(img2.clone())),
+            (raw3.as_slice(), None),
+        ])
+        .unwrap();
+    assert_matches_seq(&mixed_seq, "mixed sequential fallback");
+
+    // 3. Encoded `process_many` multi-image batch (sequential decode path with
+    //    single MxArray upload + CPU grids_thw_raw).
+    let encoded_many = processor
+        .process_many(&[
+            raw0.as_slice(),
+            raw1.as_slice(),
+            raw2.as_slice(),
+            raw3.as_slice(),
+        ])
+        .unwrap();
+    assert_matches_seq(&encoded_many, "encoded process_many sequential");
+
+    // Single-image fast path (no thread spawn) for both APIs
+    let single_seq = processor.process_bytes(&raw1).unwrap();
+    let expected_single_grid = [[
+        single_seq.image_grid_thw()[0],
+        single_seq.image_grid_thw()[1],
+        single_seq.image_grid_thw()[2],
+    ]];
+    let single_decoded = processor
+        .process_many_with_decoded(vec![(&[][..], Some(img1.clone()))])
+        .unwrap();
+    assert_eq!(
+        single_decoded.pixel_values().to_float32().unwrap().as_ref(),
+        single_seq.pixel_values().to_float32().unwrap().as_ref()
+    );
+    assert_eq!(single_decoded.grids_thw_raw(), &expected_single_grid);
+
+    let single_encoded = processor.process_many(&[raw1.as_slice()]).unwrap();
+    assert_eq!(
+        single_encoded.pixel_values().to_float32().unwrap().as_ref(),
+        single_seq.pixel_values().to_float32().unwrap().as_ref()
+    );
+    assert_eq!(single_encoded.grids_thw_raw(), &expected_single_grid);
+
+    // Empty input rejected with InvalidArg
+    assert!(
+        processor
+            .process_many_with_decoded(std::iter::empty::<(&[u8], Option<DynamicImage>)>())
+            .is_err()
+    );
+    assert!(processor.process_many(&[]).is_err());
+
+    // Error ordering on the ALL-PREDECODED PARALLEL path:
+    // index 1 has zero width (`width must be positive`), index 3 has zero height
+    // (`height must be positive`). Parallel execution must deterministically
+    // propagate the lowest failing index's error.
+    let zero_w = DynamicImage::ImageRgb8(RgbImage::new(0, 10));
+    let zero_h = DynamicImage::ImageRgb8(RgbImage::new(10, 0));
+    let zero_w_err = processor
+        .process_many_with_decoded(vec![(&[][..], Some(zero_w.clone()))])
+        .err()
+        .expect("0x10 image must fail");
+    let zero_h_err = processor
+        .process_many_with_decoded(vec![(&[][..], Some(zero_h.clone()))])
+        .err()
+        .expect("10x0 image must fail");
+    assert_ne!(
+        zero_w_err.reason, zero_h_err.reason,
+        "distinct invalid decoded images must produce distinct errors"
+    );
+
+    let par_multi_err_w_first = processor
+        .process_many_with_decoded(vec![
+            (&[][..], Some(img0.clone())),
+            (&[][..], Some(zero_w.clone())),
+            (&[][..], Some(img2.clone())),
+            (&[][..], Some(zero_h.clone())),
+        ])
+        .err()
+        .expect("parallel batch with multiple invalid decoded images must fail");
+    assert_eq!(par_multi_err_w_first.reason, zero_w_err.reason);
+
+    let par_multi_err_h_first = processor
+        .process_many_with_decoded(vec![
+            (&[][..], Some(img0.clone())),
+            (&[][..], Some(zero_h.clone())),
+            (&[][..], Some(img2.clone())),
+            (&[][..], Some(zero_w)),
+        ])
+        .err()
+        .expect("parallel batch with reversed invalid decoded images must fail");
+    assert_eq!(par_multi_err_h_first.reason, zero_h_err.reason);
+
+    // Error propagation & lowest-index ordering on ENCODED `process_many` (sequential path):
+    // corrupt bytes vs valid-PNG extreme aspect ratio (> 200:1) have distinct errors.
+    let corrupt_bytes: &[u8] = b"not a valid image payload";
+    let extreme_aspect_png = png(300, 1);
+    let corrupt_err = processor.process_bytes(corrupt_bytes).err().unwrap();
+    let aspect_err = processor.process_bytes(&extreme_aspect_png).err().unwrap();
+    assert_ne!(
+        corrupt_err.reason, aspect_err.reason,
+        "corrupt payload and extreme-aspect PNG must produce distinct errors"
+    );
+
+    let encoded_corrupt_err = processor
+        .process_many(&[
+            raw0.as_slice(),
+            raw1.as_slice(),
+            corrupt_bytes,
+            raw3.as_slice(),
+        ])
+        .err()
+        .expect("corrupt image in process_many must fail");
+    assert_eq!(encoded_corrupt_err.reason, corrupt_err.reason);
+
+    let encoded_corrupt_first = processor
+        .process_many(&[
+            raw0.as_slice(),
+            corrupt_bytes,
+            raw2.as_slice(),
+            extreme_aspect_png.as_slice(),
+        ])
+        .err()
+        .expect("process_many with multiple invalid images must fail");
+    assert_eq!(encoded_corrupt_first.reason, corrupt_err.reason);
+
+    let encoded_aspect_first = processor
+        .process_many(&[
+            raw0.as_slice(),
+            extreme_aspect_png.as_slice(),
+            raw2.as_slice(),
+            corrupt_bytes,
+        ])
+        .err()
+        .expect("process_many with reversed invalid images must fail");
+    assert_eq!(encoded_aspect_first.reason, aspect_err.reason);
+
+    // Mixed batch (falls back to sequential) also returns lowest failing index's error.
+    let mixed_multi_err = processor
+        .process_many_with_decoded(vec![
+            (&[][..], Some(img0)),
+            (corrupt_bytes, None),
+            (raw1.as_slice(), None),
+            (&[][..], Some(zero_h)),
+        ])
+        .err()
+        .expect("mixed batch with multiple invalid images must fail");
+    assert_eq!(mixed_multi_err.reason, corrupt_err.reason);
+}

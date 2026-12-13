@@ -1309,14 +1309,23 @@ impl Decoder {
             }
             self.caches[i] = cache;
             if !group && !next.is_empty() && i == prefetch_next_after {
-                self.prefetch_next_window_rows(tokens, next, embeddings.is_none())?;
-                if can_async_ple
-                    && !self.gguf()
-                    && let Err(err) = self.arm_next_chunk_safe_ple(tokens, next)
-                {
-                    tracing::warn!(
-                        "Qwen4 speculative next-chunk PLE prefetch failed ({err}); continuing without prefetch"
-                    );
+                let mut ple_armed = false;
+                if can_async_ple {
+                    match self.arm_next_chunk_ple(tokens, next) {
+                        Ok(armed) => ple_armed = armed,
+                        Err(err) => {
+                            tracing::warn!(
+                                "Qwen4 speculative next-chunk PLE prefetch failed ({err}); continuing without prefetch"
+                            );
+                        }
+                    }
+                }
+                if ple_armed {
+                    if embeddings.is_none() {
+                        self.prefetch_token_embd_rows(next)?;
+                    }
+                } else {
+                    self.prefetch_next_window_rows(tokens, next, embeddings.is_none())?;
                 }
             }
             if group {
@@ -1843,15 +1852,21 @@ impl Decoder {
                 decoder.history.truncate(run.start);
                 decoder.caches[i] = cache;
                 if !run.next_tokens.is_empty() && i == prefetch_next_after {
-                    decoder.prefetch_next_window_rows(&run.tokens, &run.next_tokens, true)?;
-                    if can_async_ple
-                        && !decoder.gguf()
-                        && let Err(err) =
-                            decoder.arm_next_chunk_safe_ple(&run.tokens, &run.next_tokens)
-                    {
-                        tracing::warn!(
-                            "Qwen4 speculative next-chunk PLE prefetch failed ({err}); continuing without prefetch"
-                        );
+                    let mut ple_armed = false;
+                    if can_async_ple {
+                        match decoder.arm_next_chunk_ple(&run.tokens, &run.next_tokens) {
+                            Ok(armed) => ple_armed = armed,
+                            Err(err) => {
+                                tracing::warn!(
+                                    "Qwen4 speculative next-chunk PLE prefetch failed ({err}); continuing without prefetch"
+                                );
+                            }
+                        }
+                    }
+                    if ple_armed {
+                        decoder.prefetch_token_embd_rows(&run.next_tokens)?;
+                    } else {
+                        decoder.prefetch_next_window_rows(&run.tokens, &run.next_tokens, true)?;
                     }
                     run.next_tokens.clear();
                 }
@@ -2210,16 +2225,17 @@ impl Decoder {
         let _guard = Self::cuda_prefill_graphs_guard(tokens.len() > 16);
         let first_window = self.prefill_decision_window(self.history.len(), tokens.len());
         let single_chunk = !tokens.is_empty() && tokens.len() <= first_window;
-        let stateless = single_chunk && tokens.len() > 1 && !self.has_kv_pool();
-        if !(stateless && self.has_media_rope()) {
-            self.pre_reserve_flat_kv_for_prefill_with_extra(
-                tokens.len(),
-                0,
-                tokens.len() > self.config.indexer_budget || !stateless,
-            )?;
+        if !self.has_kv_pool() {
+            let single_stateless = single_chunk && tokens.len() > 1;
+            if !(single_stateless && self.has_media_rope()) {
+                self.pre_reserve_flat_kv_for_prefill_with_extra(
+                    tokens.len(),
+                    0,
+                    tokens.len() > self.config.indexer_budget || !single_stateless,
+                )?;
+            }
         }
         let prev_stateless = self.stateless_decision;
-        self.stateless_decision = stateless;
         let result = (|| -> Result<MxArray> {
             let mut outputs = Vec::new();
             let mut start = 0;
@@ -2227,7 +2243,12 @@ impl Decoder {
                 self.check_cancelled()?;
                 let window = self.prefill_decision_window(self.history.len(), tokens.len());
                 let end = start + Self::next_prefill_chunk_len(tokens.len() - start, window, true);
-                let next = (end + window).min(tokens.len());
+                let next_window =
+                    self.prefill_decision_window(self.history.len() + (end - start), tokens.len());
+                let next =
+                    end + Self::next_prefill_chunk_len(tokens.len() - end, next_window, true);
+                let is_final_chunk = end == tokens.len();
+                self.stateless_decision = is_final_chunk && (end - start) > 1;
                 let embeddings = if let Some(media) = media {
                     let (_, features) = media
                         .encoded_features

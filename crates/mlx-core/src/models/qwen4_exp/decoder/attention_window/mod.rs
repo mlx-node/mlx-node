@@ -574,10 +574,11 @@ impl Decoder {
         }
         // Keep the same complete-block compression and its physical first
         // position, including blocks split across windows or media positions.
-        // Single-chunk stateless decision prefill inside `indexer_budget` never
-        // reads or persists index keys, so skip compression completely.
+        // Stateless decision prefill (single-chunk or final chunk) inside
+        // `indexer_budget` (`!sparse`) never reads or persists index keys, so
+        // skip compression completely (even when paged on Metal).
         let ratio = c.indexer_compress_ratio;
-        let skip_indexer_store = self.stateless_decision && !sparse && !self.has_kv_pool();
+        let skip_indexer_store = self.stateless_decision && !sparse;
         if !skip_indexer_store {
             if projections.ik.shape_at(2)? == 0 {
                 return Err(Error::from_reason(
@@ -677,9 +678,13 @@ impl Decoder {
                 let keys = self.append_index_blocks(i, cache, rotated)?;
                 self.submit_state(&[&keys], "qwen4::window::index_keys")?;
             }
-            cache.index_tail = (used..tail + t)
-                .map(|r| raw.slice_axis(0, r as i64, r as i64 + 1))
-                .collect::<Result<_>>()?;
+            if self.stateless_decision {
+                cache.index_tail.clear();
+            } else {
+                cache.index_tail = (used..tail + t)
+                    .map(|r| raw.slice_axis(0, r as i64, r as i64 + 1))
+                    .collect::<Result<_>>()?;
+            }
             if let Some(local_ckpt) = self.prefill_ckpt_row() {
                 let ckpt_global = base + local_ckpt;
                 if local_ckpt > 0 && local_ckpt < t && ckpt_global.is_multiple_of(ratio) {

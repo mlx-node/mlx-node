@@ -788,3 +788,107 @@ fn clef2_image_pipeline_case_insensitive_corrupt_rgba_white_and_exif() {
         );
     }
 }
+
+#[test]
+fn clef2_parallel_decode_image_misses_order_errors_and_cancel() {
+    let make_png_value = |w: u32, h: u32, px: [u8; 3], rot: u16| -> serde_json::Value {
+        let img = RgbImage::from_pixel(w, h, Rgb(px));
+        let mut cur = Cursor::new(Vec::new());
+        img.write_to(&mut cur, ImageFormat::Png).unwrap();
+        json!({
+            "content_type": "image/png",
+            "base64": b64(cur.into_inner()),
+            "rotation": rot,
+        })
+    };
+
+    let values = vec![
+        make_png_value(4, 2, [10, 20, 30], 0),
+        make_png_value(6, 2, [40, 50, 60], 90),
+        make_png_value(8, 4, [70, 80, 90], 180),
+        make_png_value(2, 6, [100, 110, 120], 270),
+        make_png_value(5, 3, [130, 140, 150], 0),
+        make_png_value(7, 5, [160, 170, 180], 90),
+    ];
+    let expected: Vec<RgbImage> = values
+        .iter()
+        .map(|v| clef2::parse_and_decode_image_for_test(v).unwrap())
+        .collect();
+
+    // Multi-image parallel decode matches single-image decode in exact input order.
+    let cancelled = AtomicBool::new(false);
+    let got = clef2::decode_image_misses_for_test(&values, &cancelled).unwrap();
+    assert_eq!(got.len(), expected.len());
+    for (i, (g, e)) in got.iter().zip(&expected).enumerate() {
+        assert_eq!(g.dimensions(), e.dimensions(), "image {i} dimensions");
+        assert_eq!(g.as_raw(), e.as_raw(), "image {i} pixels");
+    }
+
+    // Corrupt PNG payload inside a multi-image batch surfaces Invalid CLEF request (HTTP 400).
+    let mut cur = Cursor::new(Vec::new());
+    RgbImage::from_pixel(4, 4, Rgb([1, 2, 3]))
+        .write_to(&mut cur, ImageFormat::Png)
+        .unwrap();
+    let mut corrupt_png = cur.into_inner();
+    if let Some(pos) = corrupt_png.windows(4).position(|w| w == b"IDAT") {
+        corrupt_png.truncate(pos + 8);
+        corrupt_png.extend_from_slice(&[0xDE, 0xAD, 0xBE, 0xEF]);
+    }
+    let mut with_corrupt = values.clone();
+    with_corrupt[2] = json!(format!("data:image/png;base64,{}", b64(&corrupt_png)));
+    let err = clef2::decode_image_misses_for_test(&with_corrupt, &cancelled).unwrap_err();
+    assert!(
+        err.reason.contains("Invalid CLEF request:"),
+        "expected Invalid CLEF request, got: {}",
+        err.reason
+    );
+
+    // Pre-cancelled batch aborts cleanly before decoding.
+    let pre_cancelled = AtomicBool::new(true);
+    let cancel_err = clef2::decode_image_misses_for_test(&values, &pre_cancelled).unwrap_err();
+    assert!(
+        !cancel_err.reason.contains("Invalid CLEF request:"),
+        "cancellation must not masquerade as HTTP 400: {}",
+        cancel_err.reason
+    );
+}
+
+#[test]
+fn clef2_plan_decode_workers_bounds_concurrency_by_dims_and_headroom() {
+    use clef2::plan_clef2_decode_workers;
+
+    let one_mp = [(1024, 1024); 4];
+    let four_mp = [(2048, 2048); 4];
+    let sixteen_mp = [(4000, 4000); 4];
+
+    // 1 MP (16 MiB scratch/worker) with ample or unbounded headroom: full 4-way parallel.
+    assert_eq!(plan_clef2_decode_workers(&one_mp, 8, Some(4 << 30)), 4);
+    assert_eq!(plan_clef2_decode_workers(&one_mp, 8, None), 4);
+
+    // 4 MP (64 MiB scratch/worker) with ample or unbounded headroom: 128 MiB cap -> 2-way.
+    assert_eq!(plan_clef2_decode_workers(&four_mp, 8, Some(4 << 30)), 2);
+    assert_eq!(plan_clef2_decode_workers(&four_mp, 8, None), 2);
+
+    // 16 MP (256 MB scratch/worker) even with ample headroom: sequential to avoid spike.
+    assert_eq!(plan_clef2_decode_workers(&sixteen_mp, 8, Some(4 << 30)), 1);
+    assert_eq!(plan_clef2_decode_workers(&sixteen_mp, 8, None), 1);
+
+    // 1 MP under moderate (64 MiB -> 32 MiB budget) and tight (20 MiB -> 10 MiB budget) headroom.
+    assert_eq!(plan_clef2_decode_workers(&one_mp, 8, Some(64 << 20)), 2);
+    assert_eq!(plan_clef2_decode_workers(&one_mp, 8, Some(20 << 20)), 1);
+
+    // Mixed batch with one 16 MP image: max scratch dominates -> sequential.
+    let mixed = [(1024, 1024), (1024, 1024), (4000, 4000), (1024, 1024)];
+    assert_eq!(plan_clef2_decode_workers(&mixed, 8, Some(4 << 30)), 1);
+
+    // Degenerate inputs and 8-worker upper cap.
+    assert_eq!(plan_clef2_decode_workers(&[], 8, None), 1);
+    assert_eq!(plan_clef2_decode_workers(&[(1024, 1024)], 8, None), 1);
+    assert_eq!(plan_clef2_decode_workers(&one_mp, 1, None), 1);
+    assert_eq!(plan_clef2_decode_workers(&one_mp, 0, None), 1);
+    assert_eq!(
+        plan_clef2_decode_workers(&[(0, 1024), (1024, 0)], 8, None),
+        1
+    );
+    assert_eq!(plan_clef2_decode_workers(&[(256, 256); 16], 16, None), 8);
+}

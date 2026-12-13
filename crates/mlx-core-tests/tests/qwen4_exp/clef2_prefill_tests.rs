@@ -7,14 +7,17 @@
 //!    for single-chunk (`stateless_decision = true`, verifying no flat KV /
 //!    indexer / GDN state persistence), singleton (`T = 1`), and multi-chunk.
 
-use std::sync::Arc;
+use std::sync::{
+    Arc,
+    atomic::{AtomicBool, Ordering},
+};
 
 use super::single_pass_ckpt_tests::{
     build_metal_single_pass_fixture, f32s, open_direct_metal_inner,
 };
 use super::support::compact_35b_config;
 use mlx_core::array::MxArray;
-use mlx_core::models::qwen4_exp::memory;
+use mlx_core::models::qwen4_exp::{memory, paged};
 use mlx_core::transformer::KvFormat;
 
 #[test]
@@ -187,5 +190,1263 @@ fn clef2_prefill_decision_matches_reference_single_singleton_and_multichunk() {
                 }
             }
         }
+    }
+}
+
+/// Verify multi-chunk and single-chunk `prefill_decision` with final-chunk
+/// stateless mode matches exact single-pass reference hidden states on BOTH
+/// flat KV and BF16 paged KV (`paged::create_fixture(&config)`), covering:
+/// - dense single-chunk (`<= indexer_budget`, verifying paged skips indexer storage)
+/// - dense multi-chunk (`<= indexer_budget`, final chunk stateless)
+/// - sparse single-chunk (`> indexer_budget`, final chunk stateless)
+/// - sparse multi-chunk (`> indexer_budget`, aligned and non-4-aligned final chunk
+///   verifying `index_tail` is cleared and intra-chunk sparse QSA matches reference)
+#[test]
+fn clef2_prefill_decision_multichunk_final_stateless_flat_and_paged_parity() {
+    let _host = memory::scoped_fixture_host();
+    let (_dir, gguf_path) = build_metal_single_pass_fixture();
+    let mut inner = open_direct_metal_inner(&gguf_path, 32);
+    inner.decoder.prefill_window_pin = None;
+    let config = (*inner.decoder.config).clone();
+    assert_eq!(config.kv_format, KvFormat::Bf16);
+    assert_eq!(config.indexer_budget, 64);
+
+    let cases: [(&str, usize, Vec<u32>); 5] = [
+        (
+            "single_dense_32",
+            64,
+            (1u32..=32).map(|t| (t * 3 + 1) % 61 + 1).collect(),
+        ),
+        (
+            "multi_dense_48",
+            16,
+            (1u32..=48).map(|t| (t * 5 + 2) % 61 + 1).collect(),
+        ),
+        (
+            "single_sparse_80",
+            96,
+            (1u32..=80).map(|t| (t * 7 + 3) % 61 + 1).collect(),
+        ),
+        (
+            "multi_sparse_96",
+            32,
+            (1u32..=96).map(|t| (t * 11 + 4) % 61 + 1).collect(),
+        ),
+        (
+            "multi_sparse_98_unaligned",
+            32,
+            (1u32..=98).map(|t| (t * 13 + 5) % 61 + 1).collect(),
+        ),
+    ];
+
+    let mut seq_id = 1u32;
+    for (label, chunk_size, tokens) in &cases {
+        // Reference: flat single-pass `prefill_chunk` + `hyper_rows`.
+        inner.decoder.paged = None;
+        inner.decoder.reset();
+        inner.decoder.prefill_chunk_size = 128;
+        let _ = inner.decoder.prefill_chunk(tokens, None, false).unwrap();
+        let ref_stream =
+            MxArray::concatenate_many(inner.decoder.last_chunk_hidden.iter().collect(), Some(1))
+                .unwrap();
+        let ref_mixed = inner
+            .decoder
+            .hyper_rows(
+                &ref_stream,
+                "hyper_connection_mixer",
+                "output_hc",
+                false,
+                None,
+            )
+            .unwrap()
+            .0;
+        MxArray::eval_arrays(&[&ref_mixed]).unwrap();
+        let ref_vals = f32s(&ref_mixed);
+
+        for use_paged in [false, true] {
+            let mode = if use_paged { "paged_bf16" } else { "flat" };
+            inner.decoder.paged = if use_paged {
+                Some(paged::create_fixture(&config).unwrap())
+            } else {
+                None
+            };
+            inner.decoder.reset();
+            inner.decoder.prefill_chunk_size = *chunk_size;
+            if let Some(adapter) = inner.decoder.paged.as_mut() {
+                adapter.reset_for_new_request(seq_id).unwrap();
+                seq_id += 1;
+            }
+            let got_mixed = inner.decoder.prefill_decision_for_test(tokens).unwrap();
+            MxArray::eval_arrays(&[&got_mixed]).unwrap();
+            let got_vals = f32s(&got_mixed);
+
+            assert_eq!(
+                got_vals.len(),
+                ref_vals.len(),
+                "{label}/{mode}: hidden length mismatch"
+            );
+            let max_err = got_vals
+                .iter()
+                .zip(&ref_vals)
+                .map(|(a, b)| (a - b).abs())
+                .fold(0.0f32, f32::max);
+            // Multi-chunk and paged MPP tiled BF16 QSA differ from flat single-chunk
+            // reference only by BF16 matmul/tile rounding (~1-2 BF16 ULPs).
+            let tol = if use_paged || tokens.len() > *chunk_size {
+                2e-2
+            } else {
+                1e-3
+            };
+            assert!(
+                max_err < tol,
+                "{label}/{mode}: prefill_decision drifted from reference: max_err={max_err} (tol={tol})"
+            );
+
+            // Final chunk is stateless: no `index_tail` should survive on any QSA layer,
+            // and single-chunk dense (`<= indexer_budget`) should store 0 index blocks
+            // even with a paged KV pool attached.
+            let snap = inner.decoder.snapshot();
+            for (layer, cache) in snap
+                .caches
+                .iter()
+                .enumerate()
+                .take(config.num_hidden_layers)
+            {
+                if !config.linear(layer) {
+                    let (_, idx_blocks, idx_tail) = cache.history_shape();
+                    assert_eq!(
+                        idx_tail, 0,
+                        "{label}/{mode}: final-chunk stateless mode must not retain index_tail on layer {layer}"
+                    );
+                    if *label == "single_dense_32" {
+                        assert_eq!(
+                            idx_blocks, 0,
+                            "{label}/{mode}: single-chunk dense stateless prefill must skip indexer storage on layer {layer}"
+                        );
+                    }
+                }
+            }
+            assert!(
+                !inner.decoder.has_next_chunk_ple(),
+                "{label}/{mode}: final chunk must leave next_chunk_ple empty"
+            );
+
+            if let Some(adapter) = inner.decoder.paged.as_mut() {
+                paged::drain_paged_writes_before_release(adapter);
+                adapter.release_request().unwrap();
+            }
+            inner.decoder.reset();
+        }
+    }
+}
+
+/// Verify paged BF16 `prefill_decision` + `release_request()` leaks 0 blocks on:
+/// 1. Back-to-back successful requests (single-chunk, multi-chunk sparse, singleton).
+/// 2. Cancellation before/during `prefill_decision`.
+/// 3. Mid-prefill error AFTER chunk 0 already allocated paged blocks.
+/// 4. Recovery on a subsequent valid request after cancel + error.
+#[test]
+fn clef2_prefill_decision_paged_release_zero_block_leak_on_success_and_error() {
+    let _host = memory::scoped_fixture_host();
+    let (_dir, gguf_path) = build_metal_single_pass_fixture();
+    let mut inner = open_direct_metal_inner(&gguf_path, 32);
+    inner.decoder.prefill_window_pin = None;
+    let config = (*inner.decoder.config).clone();
+    inner.decoder.paged = Some(paged::create_fixture(&config).unwrap());
+    inner.decoder.prefill_chunk_size = 32;
+
+    let baseline = inner
+        .decoder
+        .paged
+        .as_ref()
+        .unwrap()
+        .block_telemetry()
+        .unwrap();
+    assert_eq!(baseline.allocated_blocks, 0);
+    assert_eq!(baseline.free_blocks, baseline.total_blocks);
+
+    let assert_zero_leak = |decoder: &mlx_core::models::qwen4_exp::decoder::Decoder, ctx: &str| {
+        let adapter = decoder.paged.as_ref().unwrap();
+        let telem = adapter.block_telemetry().unwrap();
+        assert_eq!(
+            telem.allocated_blocks, 0,
+            "{ctx}: leaked paged blocks (allocated={}, free={}/{})",
+            telem.allocated_blocks, telem.free_blocks, telem.total_blocks
+        );
+        assert_eq!(
+            telem.free_blocks, baseline.free_blocks,
+            "{ctx}: free block count changed ({} vs baseline {})",
+            telem.free_blocks, baseline.free_blocks
+        );
+        assert_eq!(
+            adapter.num_allocated_blocks(),
+            0,
+            "{ctx}: active block_table still holds blocks"
+        );
+        assert!(
+            !decoder.has_next_chunk_ple(),
+            "{ctx}: next_chunk_ple must be cleared after cleanup"
+        );
+    };
+
+    // 1. Back-to-back successful requests (single-chunk, multi-chunk sparse, singleton).
+    let mut seq_id = 1u32;
+    let mut saved_ref_96 = Vec::new();
+    for (label, tokens) in [
+        (
+            "success_single_32",
+            (1u32..=32).map(|t| (t * 3) % 61 + 1).collect::<Vec<_>>(),
+        ),
+        (
+            "success_multi_sparse_96",
+            (1u32..=96).map(|t| (t * 5) % 61 + 1).collect::<Vec<_>>(),
+        ),
+        ("success_singleton_1", vec![7u32]),
+    ] {
+        inner
+            .decoder
+            .paged
+            .as_mut()
+            .unwrap()
+            .reset_for_new_request(seq_id)
+            .unwrap();
+        seq_id += 1;
+        let out = inner.decoder.prefill_decision_for_test(&tokens).unwrap();
+        MxArray::eval_arrays(&[&out]).unwrap();
+        if label == "success_multi_sparse_96" {
+            saved_ref_96 = f32s(&out);
+        }
+        {
+            let adapter = inner.decoder.paged.as_mut().unwrap();
+            assert!(
+                adapter.num_allocated_blocks() >= tokens.len().div_ceil(32),
+                "{label}: expected paged blocks to be allocated before release"
+            );
+            if !adapter.pending_pool_write_arrays_for_eval().is_empty() {
+                paged::drain_paged_writes_before_release(adapter);
+            }
+            adapter.release_request().unwrap();
+        }
+        inner.decoder.reset();
+        assert_zero_leak(&inner.decoder, label);
+    }
+
+    // 2. Cancelled request after `reset_for_new_request`.
+    {
+        let cancel = Arc::new(AtomicBool::new(true));
+        inner.decoder.cancelled = Some(Arc::clone(&cancel));
+        inner
+            .decoder
+            .paged
+            .as_mut()
+            .unwrap()
+            .reset_for_new_request(seq_id)
+            .unwrap();
+        seq_id += 1;
+        let tokens: Vec<u32> = (1u32..=64).map(|t| (t * 3) % 61 + 1).collect();
+        let err = inner.decoder.prefill_decision_for_test(&tokens);
+        assert!(err.is_err(), "cancelled prefill_decision must return Err");
+        {
+            let adapter = inner.decoder.paged.as_mut().unwrap();
+            paged::drain_paged_writes_before_release(adapter);
+            let _ = adapter.release_request();
+        }
+        inner.decoder.cancelled = None;
+        inner.decoder.reset();
+        cancel.store(false, Ordering::Relaxed);
+        assert_zero_leak(&inner.decoder, "cancelled_request");
+    }
+
+    // 3. Mid-prefill error AFTER chunk 0 has already allocated paged blocks
+    //    (chunk 0: 32 valid tokens -> allocates 1 block; chunk 1: out-of-vocab token -> Err).
+    {
+        inner
+            .decoder
+            .paged
+            .as_mut()
+            .unwrap()
+            .reset_for_new_request(seq_id)
+            .unwrap();
+        seq_id += 1;
+        let mut bad_tokens: Vec<u32> = (1u32..=64).map(|t| (t * 3) % 61 + 1).collect();
+        bad_tokens[40] = (config.vocab_size as u32) + 123;
+        let err = inner.decoder.prefill_decision_for_test(&bad_tokens);
+        assert!(
+            err.is_err(),
+            "out-of-vocab token in chunk 1 must return Err"
+        );
+        {
+            let adapter = inner.decoder.paged.as_mut().unwrap();
+            assert!(
+                adapter.num_allocated_blocks() >= 1,
+                "chunk 0 should have allocated paged blocks before chunk 1 errored"
+            );
+            paged::drain_paged_writes_before_release(adapter);
+            let _ = adapter.release_request();
+        }
+        inner.decoder.reset();
+        assert_zero_leak(&inner.decoder, "mid_prefill_error");
+    }
+
+    // 4. Recovery: subsequent valid multi-chunk request matches prior output with 0 leaked blocks.
+    {
+        let tokens: Vec<u32> = (1u32..=96).map(|t| (t * 5) % 61 + 1).collect();
+        inner
+            .decoder
+            .paged
+            .as_mut()
+            .unwrap()
+            .reset_for_new_request(seq_id)
+            .unwrap();
+        let out = inner.decoder.prefill_decision_for_test(&tokens).unwrap();
+        MxArray::eval_arrays(&[&out]).unwrap();
+        let got = f32s(&out);
+        let max_err = got
+            .iter()
+            .zip(&saved_ref_96)
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0f32, f32::max);
+        assert!(
+            max_err < 1e-4,
+            "post-error recovery drifted from prior run: max_err={max_err}"
+        );
+        {
+            let adapter = inner.decoder.paged.as_mut().unwrap();
+            paged::drain_paged_writes_before_release(adapter);
+            adapter.release_request().unwrap();
+        }
+        inner.decoder.reset();
+        assert_zero_leak(&inner.decoder, "post_error_recovery");
+    }
+}
+
+/// Verify cross-chunk speculative GGUF PLE async decode (`PlePool` +
+/// `arm_next_chunk_ple` + `take_or_begin_async_ple_prefill`):
+/// 1. Chunk 0 arms `next_chunk_ple` for Chunk 1 on `Q8_0` inline GGUF PLE.
+/// 2. Chunk 1 consumes it and arms Chunk 2; Chunk 2 consumes it and leaves none.
+/// 3. Logits/hidden outputs match synchronous `next = &[]` reference.
+/// 4. Mismatched next tokens and `decoder.reset()` abort/clear any in-flight
+///    speculative `PleDecodeHandle` cleanly.
+/// 5. Multi-chunk `prefill_decision` with paged BF16 + `Q8_0` inline GGUF PLE
+///    matches reference and leaves `next_chunk_ple` empty.
+#[cfg(unix)]
+#[test]
+fn clef2_gguf_cross_chunk_speculative_ple_parity_and_invalidation() {
+    use mlx_core::models::qwen4_exp::weights::{Encoding, MappedFile};
+    use mlx_core::utils::gguf::GgufTensorType;
+
+    let _host = memory::scoped_fixture_host();
+    let (dir, gguf_path) = build_metal_single_pass_fixture();
+
+    // Write a deterministic Q8_0 PLE table matching the fixture's 32x32 shape
+    // (32 rows * 34 B/row = 1088 bytes) so `can_direct_inline("per_layer_token_embd.weight")`
+    // activates `PlePool` async decode.
+    const PLE_KEY: &str = "per_layer_token_embd.weight";
+    const ROWS: usize = 32;
+    const ROW_BYTES: usize = 34; // 1 Q8_0 block (width = 32)
+    let mut raw_q8 = Vec::with_capacity(ROWS * ROW_BYTES);
+    for r in 0..ROWS {
+        let scale = half::f16::from_f32(((r * 5 + 3) % 17) as f32 * 0.02 + 0.05);
+        raw_q8.extend_from_slice(&scale.to_bits().to_le_bytes());
+        for j in 0..32usize {
+            let q = (((r * 13 + j * 7) % 21) as i8) - 10;
+            raw_q8.push(q as u8);
+        }
+    }
+    let ple_path = dir.path().join("ple_q8_0.bin");
+    std::fs::write(&ple_path, &raw_q8).unwrap();
+
+    let attach_q8_ple = |inner: &mut mlx_core::models::qwen4_exp::Inner| {
+        let mapped = Arc::new(MappedFile::open(&ple_path).unwrap().unwrap());
+        inner
+            .decoder
+            .weights
+            .mapped_files
+            .insert(ple_path.clone(), mapped);
+        inner.decoder.weights.banks.remove(PLE_KEY);
+        let desc = inner
+            .decoder
+            .weights
+            .tensors
+            .get_mut(PLE_KEY)
+            .expect("fixture must contain PLE tensor");
+        desc.path = ple_path.clone();
+        desc.offset = 0;
+        desc.bytes = raw_q8.len() as u64;
+        desc.encoding = Encoding::Gguf(GgufTensorType::Q8_0);
+        assert!(
+            inner.decoder.weights.can_direct_inline(PLE_KEY),
+            "Q8_0 GGUF PLE table must enable direct inline PlePool"
+        );
+    };
+
+    let mut async_inner = open_direct_metal_inner(&gguf_path, 32);
+    let mut ref_inner = open_direct_metal_inner(&gguf_path, 32);
+    async_inner.decoder.prefill_window_pin = None;
+    ref_inner.decoder.prefill_window_pin = None;
+    attach_q8_ple(&mut async_inner);
+    attach_q8_ple(&mut ref_inner);
+
+    let c0: Vec<u32> = (0..16).map(|k| (k * 7 + 3) % 61 + 1).collect();
+    let c1: Vec<u32> = (0..16).map(|k| (k * 11 + 5) % 61 + 1).collect();
+    let c2: Vec<u32> = (0..16).map(|k| (k * 13 + 9) % 61 + 1).collect();
+    let alt_c1: Vec<u32> = (0..16).map(|k| (k * 17 + 1) % 61 + 1).collect();
+
+    // 1. Multi-chunk prefill_chunk_ahead: arm on c0 -> consume + arm on c1 -> consume on c2.
+    async_inner.decoder.paged = None;
+    ref_inner.decoder.paged = None;
+    async_inner.decoder.prefill_chunk_size = 32;
+    ref_inner.decoder.prefill_chunk_size = 32;
+
+    let want0 = f32s(&ref_inner.decoder.prefill_chunk(&c0, None, true).unwrap());
+    let got0 = f32s(
+        &async_inner
+            .decoder
+            .prefill_chunk_ahead(&c0, &c1, None, true)
+            .unwrap(),
+    );
+    assert_eq!(got0, want0, "GGUF chunk 0 logits must match reference");
+    assert!(
+        async_inner.decoder.has_next_chunk_ple(),
+        "GGUF chunk 0 with non-empty next must arm next_chunk_ple"
+    );
+
+    let want1 = f32s(&ref_inner.decoder.prefill_chunk(&c1, None, true).unwrap());
+    let got1 = f32s(
+        &async_inner
+            .decoder
+            .prefill_chunk_ahead(&c1, &c2, None, true)
+            .unwrap(),
+    );
+    assert_eq!(got1, want1, "GGUF chunk 1 logits must match reference");
+    assert!(
+        async_inner.decoder.has_next_chunk_ple(),
+        "GGUF chunk 1 with non-empty next must arm next_chunk_ple"
+    );
+
+    let want2 = f32s(&ref_inner.decoder.prefill_chunk(&c2, None, true).unwrap());
+    let got2 = f32s(
+        &async_inner
+            .decoder
+            .prefill_chunk_ahead(&c2, &[], None, true)
+            .unwrap(),
+    );
+    assert_eq!(got2, want2, "GGUF chunk 2 logits must match reference");
+    assert!(
+        !async_inner.decoder.has_next_chunk_ple(),
+        "GGUF final chunk with empty next must leave next_chunk_ple empty"
+    );
+
+    // 2. Stale mismatch discards prefetched GGUF handle cleanly and matches reference.
+    async_inner.decoder.reset();
+    ref_inner.decoder.reset();
+    let _ = ref_inner.decoder.prefill_chunk(&c0, None, false).unwrap();
+    let _ = async_inner
+        .decoder
+        .prefill_chunk_ahead(&c0, &c1, None, false)
+        .unwrap();
+    assert!(async_inner.decoder.has_next_chunk_ple());
+    let want_alt = f32s(
+        &ref_inner
+            .decoder
+            .prefill_chunk(&alt_c1, None, true)
+            .unwrap(),
+    );
+    let got_alt = f32s(
+        &async_inner
+            .decoder
+            .prefill_chunk(&alt_c1, None, true)
+            .unwrap(),
+    );
+    assert_eq!(
+        got_alt, want_alt,
+        "GGUF mismatched chunk must discard stale next_chunk_ple and match reference"
+    );
+    assert!(!async_inner.decoder.has_next_chunk_ple());
+
+    // 3. reset() clears any armed GGUF speculative PLE handle cleanly.
+    async_inner.decoder.reset();
+    let _ = async_inner
+        .decoder
+        .prefill_chunk_ahead(&c0, &c1, None, false)
+        .unwrap();
+    assert!(async_inner.decoder.has_next_chunk_ple());
+    async_inner.decoder.reset();
+    assert!(!async_inner.decoder.has_next_chunk_ple());
+
+    // 4. End-to-end multi-chunk paged BF16 `prefill_decision` with Q8_0 GGUF PLE.
+    let all_tokens: Vec<u32> = [c0, c1, c2].concat();
+    let config = (*async_inner.decoder.config).clone();
+    ref_inner.decoder.reset();
+    ref_inner.decoder.prefill_chunk_size = 64;
+    let _ = ref_inner
+        .decoder
+        .prefill_chunk(&all_tokens, None, false)
+        .unwrap();
+    let ref_stream = MxArray::concatenate_many(
+        ref_inner.decoder.last_chunk_hidden.iter().collect(),
+        Some(1),
+    )
+    .unwrap();
+    let ref_mixed = ref_inner
+        .decoder
+        .hyper_rows(
+            &ref_stream,
+            "hyper_connection_mixer",
+            "output_hc",
+            false,
+            None,
+        )
+        .unwrap()
+        .0;
+    MxArray::eval_arrays(&[&ref_mixed]).unwrap();
+    let ref_vals = f32s(&ref_mixed);
+
+    async_inner.decoder.paged = Some(paged::create_fixture(&config).unwrap());
+    async_inner.decoder.reset();
+    async_inner.decoder.prefill_chunk_size = 16;
+    async_inner
+        .decoder
+        .paged
+        .as_mut()
+        .unwrap()
+        .reset_for_new_request(1)
+        .unwrap();
+    let got_mixed = async_inner
+        .decoder
+        .prefill_decision_for_test(&all_tokens)
+        .unwrap();
+    MxArray::eval_arrays(&[&got_mixed]).unwrap();
+    let got_vals = f32s(&got_mixed);
+    let max_err = got_vals
+        .iter()
+        .zip(&ref_vals)
+        .map(|(a, b)| (a - b).abs())
+        .fold(0.0f32, f32::max);
+    assert!(
+        max_err < 2e-2,
+        "paged BF16 + Q8_0 GGUF speculative PLE prefill_decision drifted: max_err={max_err}"
+    );
+    assert!(!async_inner.decoder.has_next_chunk_ple());
+    {
+        let adapter = async_inner.decoder.paged.as_mut().unwrap();
+        paged::drain_paged_writes_before_release(adapter);
+        adapter.release_request().unwrap();
+    }
+    async_inner.decoder.reset();
+}
+
+#[test]
+fn clef2_plan_pool_initial_blocks_headroom_and_fallback() {
+    use mlx_core::models::qwen4_exp::clef::plan_clef2_pool_initial_blocks;
+
+    // 16K BF16 Clef-2: 512 blocks of ~640 KiB each (~80 MiB for 128 blocks),
+    // plus `RESTORE_STAGING_BYTES` (64 MiB on macOS, 0 elsewhere) charged by
+    // `coordinator().register_pool(...)`.
+    let max_blocks = 512u32;
+    let bpb = 655_360u64;
+    let staging = mlx_paged_attn::RESTORE_STAGING_BYTES;
+
+    // Ample headroom caps at the 128-block desired upfront runway.
+    assert_eq!(
+        plan_clef2_pool_initial_blocks(max_blocks, bpb, staging + (256 << 20)),
+        Some(128)
+    );
+    assert_eq!(
+        plan_clef2_pool_initial_blocks(max_blocks, bpb, staging + 128 * bpb),
+        Some(128)
+    );
+    assert_eq!(
+        plan_clef2_pool_initial_blocks(max_blocks, bpb, staging + 128 * bpb - 1),
+        Some(127)
+    );
+
+    // Moderate headroom steps down smoothly within 16..=128.
+    assert_eq!(
+        plan_clef2_pool_initial_blocks(max_blocks, bpb, staging + 50 * bpb),
+        Some(50)
+    );
+    assert_eq!(
+        plan_clef2_pool_initial_blocks(max_blocks, bpb, staging + 50 * bpb + (bpb - 1)),
+        Some(50)
+    );
+    assert_eq!(
+        plan_clef2_pool_initial_blocks(max_blocks, bpb, staging + 16 * bpb),
+        Some(16)
+    );
+
+    // Below minimum useful runway (16 blocks + staging) falls back cleanly to flat KV (`None`).
+    assert_eq!(
+        plan_clef2_pool_initial_blocks(max_blocks, bpb, staging + 16 * bpb - 1),
+        None
+    );
+    assert_eq!(
+        plan_clef2_pool_initial_blocks(max_blocks, bpb, staging),
+        None
+    );
+    assert_eq!(plan_clef2_pool_initial_blocks(max_blocks, bpb, 0), None);
+
+    // Tight headroom where pages alone fit without `RESTORE_STAGING_BYTES` (64 MiB on macOS):
+    // - 16 blocks (~10 MiB) or 110 blocks (~68.75 MiB) cover >=16 pages alone, but after
+    //   subtracting 64 MiB staging leave <16 blocks -> must return `None` (flat KV fallback).
+    // - 128 blocks (~80 MiB) cover 128 pages alone, but after subtracting 64 MiB staging
+    //   leave ~16 MiB (25 blocks) -> must step down to 25 blocks instead of 128.
+    if staging > 0 {
+        assert_eq!(
+            plan_clef2_pool_initial_blocks(max_blocks, bpb, 16 * bpb),
+            None,
+            "headroom covering 16 pages without RESTORE_STAGING_BYTES must fall back to flat KV"
+        );
+        assert_eq!(
+            plan_clef2_pool_initial_blocks(max_blocks, bpb, 110 * bpb),
+            None,
+            "headroom covering 110 pages alone but <16 pages after RESTORE_STAGING_BYTES must fall back to flat KV"
+        );
+        let expected_after_staging = ((128 * bpb).saturating_sub(staging) / bpb) as u32;
+        assert!(
+            (16..128).contains(&expected_after_staging),
+            "expected step-down block count in 16..128, got {expected_after_staging}"
+        );
+        assert_eq!(
+            plan_clef2_pool_initial_blocks(max_blocks, bpb, 128 * bpb),
+            Some(expected_after_staging),
+            "headroom covering 128 pages without RESTORE_STAGING_BYTES must step down for staging"
+        );
+    }
+
+    // Small `max_blocks < 16` clamps both desired and min_runway to `max_blocks`.
+    assert_eq!(
+        plan_clef2_pool_initial_blocks(8, bpb, staging + 128 * bpb),
+        Some(8)
+    );
+    assert_eq!(
+        plan_clef2_pool_initial_blocks(8, bpb, staging + 8 * bpb),
+        Some(8)
+    );
+    assert_eq!(
+        plan_clef2_pool_initial_blocks(8, bpb, staging + 8 * bpb - 1),
+        None
+    );
+
+    // Degenerate zero/overflow inputs never panic and fall back to `None`.
+    assert_eq!(
+        plan_clef2_pool_initial_blocks(0, bpb, staging + (256 << 20)),
+        None
+    );
+    assert_eq!(
+        plan_clef2_pool_initial_blocks(max_blocks, 0, staging + (256 << 20)),
+        None
+    );
+    assert_eq!(
+        plan_clef2_pool_initial_blocks(max_blocks, u64::MAX / 2, u64::MAX),
+        None
+    );
+}
+
+#[test]
+fn clef2_paged_pool_eligible_requires_bf16_and_native_metal_tiled_qsa() {
+    use mlx_core::kernels::qwen4::metal::sparse_qsa_prefill_supported;
+    use mlx_core::models::qwen4_exp::{clef::clef2_paged_pool_eligible, flash_next_config};
+
+    let mut c35b = compact_35b_config();
+    c35b.kv_format = KvFormat::Bf16;
+    c35b.activation_bf16 = true;
+
+    let mut c_fn = flash_next_config();
+    c_fn.kv_format = KvFormat::Bf16;
+    c_fn.activation_bf16 = true;
+
+    let metal_only =
+        mlx_core::accelerator::host_has_metal() && !mlx_core::accelerator::cuda_ops_available();
+
+    // Pin native Metal tiled QSA support to `true` for deterministic policy checks:
+    // every negative gate must fail even when native kernels are present, and the
+    // positive Metal-only checks must pass regardless of whether the runner has
+    // Metal 4 MPP metallib symbols.
+    memory::with_metal_qsa_native_supported(Some(true), || {
+        // FP16 / FP32 checkpoints (`activation_bf16 == false` or `embedding_is_bf16 == false`)
+        // must stay on flat KV so activations/KV are never silently rounded to BF16.
+        assert!(
+            !clef2_paged_pool_eligible(&c35b, false),
+            "non-BF16 embedding must not attach BF16 paged pool"
+        );
+        {
+            let mut non_bf16_act = c35b.clone();
+            non_bf16_act.activation_bf16 = false;
+            assert!(
+                !clef2_paged_pool_eligible(&non_bf16_act, true),
+                "activation_bf16 == false must not attach BF16 paged pool"
+            );
+            assert!(!clef2_paged_pool_eligible(&non_bf16_act, false));
+        }
+
+        // Non-BF16 KV formats are rejected by Clef-2's BF16 paged pool gate.
+        for fmt in [KvFormat::Int8, KvFormat::Nvfp4] {
+            let mut c = c35b.clone();
+            c.kv_format = fmt;
+            assert!(
+                !clef2_paged_pool_eligible(&c, true),
+                "non-BF16 kv_format ({fmt:?}) must not attach Clef-2 BF16 paged pool"
+            );
+        }
+
+        // Non-tiled head/indexer geometries must stay on flat KV because Metal 4
+        // MPP tiled QSA would not fire for them.
+        for (label, mutate) in [
+            (
+                "num_attention_heads=8",
+                (|c: &mut mlx_core::models::qwen4_exp::config::Config| c.num_attention_heads = 8)
+                    as fn(&mut mlx_core::models::qwen4_exp::config::Config),
+            ),
+            ("num_key_value_heads=4", |c| c.num_key_value_heads = 4),
+            ("head_dim=128", |c| c.head_dim = 128),
+            ("indexer_compress_ratio=8", |c| c.indexer_compress_ratio = 8),
+            ("indexer_n_heads=2", |c| c.indexer_n_heads = 2),
+            ("indexer_head_dim=64", |c| c.indexer_head_dim = 64),
+        ] {
+            let mut c = c35b.clone();
+            mutate(&mut c);
+            assert!(
+                !clef2_paged_pool_eligible(&c, true),
+                "unsupported tiled QSA geometry ({label}) must not attach Clef-2 paged pool"
+            );
+        }
+
+        // BF16 Qwen4-35B (16H) and Flash-Next (24H) geometry on Metal without CUDA.
+        assert_eq!(
+            clef2_paged_pool_eligible(&c35b, true),
+            metal_only,
+            "BF16 Qwen4-35B geometry with native support pinned true must match metal_only"
+        );
+        assert_eq!(
+            clef2_paged_pool_eligible(&c_fn, true),
+            metal_only,
+            "BF16 Flash-Next geometry with native support pinned true must match metal_only"
+        );
+    });
+
+    // Native Metal tiled QSA unavailable -> must stay on flat KV even for BF16 35B/Flash-Next.
+    memory::with_metal_qsa_native_supported(Some(false), || {
+        assert!(
+            !clef2_paged_pool_eligible(&c35b, true),
+            "missing native Metal tiled QSA kernel support must stay on flat KV (35B)"
+        );
+        assert!(
+            !clef2_paged_pool_eligible(&c_fn, true),
+            "missing native Metal tiled QSA kernel support must stay on flat KV (Flash-Next)"
+        );
+    });
+
+    // Live (un-overridden) host check must match actual kernel capability.
+    let live_native_35b = sparse_qsa_prefill_supported(c35b.num_attention_heads as i32, false);
+    let live_native_fn = sparse_qsa_prefill_supported(c_fn.num_attention_heads as i32, false);
+    assert_eq!(
+        clef2_paged_pool_eligible(&c35b, true),
+        metal_only && live_native_35b,
+        "live BF16 Qwen4-35B eligibility must match metal_only && live_native_35b"
+    );
+    assert_eq!(
+        clef2_paged_pool_eligible(&c_fn, true),
+        metal_only && live_native_fn,
+        "live BF16 Flash-Next eligibility must match metal_only && live_native_fn"
+    );
+}
+
+/// Verify Clef-2 pre-reserves prompt pages up front, drops both the physical
+/// paged pool and its `PoolCacheLimitGuard` coordinator reservation BEFORE
+/// running flat-KV fallback on a real tight-ceiling grow refusal, and resets
+/// `decoder.caches` BEFORE invoking `on_hidden` (head scoring) on both flat
+/// fallback and paged success:
+/// 1. Real tight-ceiling grow refusal on a materially sized 4-block pool
+///    (max 16 blocks) with registered `PoolCacheLimitGuard` drops `decoder.paged`,
+///    unregisters the pool from `coordinator()`, resets `decoder.caches` before
+///    `on_hidden`, and matches flat reference parity (`max_err < 1e-4`).
+/// 2. Subsequent request runs cleanly on flat KV with exact single-pass parity.
+/// 3. Error inside `on_hidden` and mid-prefill error during flat fallback leave
+///    `decoder.paged` and `pool_guard` dropped and `decoder.caches` empty.
+/// 4. Normal paged grow success on a fresh 4-block / 16-max pool with ample
+///    ceiling grows up front, updates coordinator bytes, resets non-paged
+///    `decoder.caches` before `on_hidden`, releases all paged blocks with 0
+///    leaks (on both `Ok` and `on_hidden` `Err`), and matches reference parity.
+#[test]
+fn clef2_prefill_decision_paged_grow_refusal_releases_pool_and_resets_before_head() {
+    use mlx_core::cache_limit::{PoolCacheLimitGuard, coordinator};
+    use mlx_core::engine::memory_plan::{ContextBounds, LanePlan, PoolPlan};
+    use mlx_core::models::qwen4_exp::{
+        clef::prefill_decision_with_paged_fallback_for_test, load_plan,
+    };
+
+    let _host = memory::scoped_fixture_host();
+    let (_dir, gguf_path) = build_metal_single_pass_fixture();
+    let mut inner = open_direct_metal_inner(&gguf_path, 32);
+    inner.decoder.prefill_window_pin = None;
+    let config = (*inner.decoder.config).clone();
+
+    // 160 tokens = 5 blocks (> 4 initial blocks, > indexer_budget 64, <= ctx 512).
+    let tokens_160: Vec<u32> = (1u32..=160).map(|t| (t * 7 + 3) % 61 + 1).collect();
+    let tokens_64: Vec<u32> = (1u32..=64).map(|t| (t * 5 + 1) % 61 + 1).collect();
+
+    let compute_flat_single_ref = |decoder: &mut mlx_core::models::qwen4_exp::decoder::Decoder,
+                                   tokens: &[u32]|
+     -> Vec<f32> {
+        decoder.paged = None;
+        decoder.reset();
+        decoder.prefill_chunk_size = tokens.len().max(128);
+        let _ = decoder.prefill_chunk(tokens, None, false).unwrap();
+        let ref_stream =
+            MxArray::concatenate_many(decoder.last_chunk_hidden.iter().collect(), Some(1)).unwrap();
+        let ref_mixed = decoder
+            .hyper_rows(
+                &ref_stream,
+                "hyper_connection_mixer",
+                "output_hc",
+                false,
+                None,
+            )
+            .unwrap()
+            .0;
+        MxArray::eval_arrays(&[&ref_mixed]).unwrap();
+        let vals = f32s(&ref_mixed);
+        decoder.reset();
+        vals
+    };
+
+    let ref_single_160 = compute_flat_single_ref(&mut inner.decoder, &tokens_160);
+    let ref_single_64 = compute_flat_single_ref(&mut inner.decoder, &tokens_64);
+
+    // Exact multi-chunk flat reference (`prefill_chunk_size = 64` -> chunks 64 + 64 + 32)
+    // and proof that multi-chunk `prefill_decision` genuinely populates `decoder.caches`
+    // before `decoder.reset()` runs.
+    let ref_flat_160_multichunk = {
+        inner.decoder.paged = None;
+        inner.decoder.reset();
+        inner.decoder.prefill_chunk_size = 64;
+        let out = inner
+            .decoder
+            .prefill_decision_for_test(&tokens_160)
+            .unwrap();
+        let populated_caches = inner
+            .decoder
+            .caches
+            .iter()
+            .any(|c| c.arrays().next().is_some());
+        assert!(
+            populated_caches,
+            "multi-chunk flat prefill_decision must populate decoder.caches before reset"
+        );
+        MxArray::eval_arrays(&[&out]).unwrap();
+        let vals = f32s(&out);
+        inner.decoder.reset();
+        vals
+    };
+
+    let assert_caches_reset = |decoder: &mlx_core::models::qwen4_exp::decoder::Decoder,
+                               ctx: &str| {
+        for (layer, cache) in decoder.caches.iter().enumerate() {
+            assert!(
+                cache.arrays().next().is_none(),
+                "{ctx}: layer {layer} must have no flat KV / index_k / GDN / PLE arrays"
+            );
+            assert_eq!(
+                cache.history_shape(),
+                (0, 0, 0),
+                "{ctx}: layer {layer} history_shape must be cleared"
+            );
+            assert!(
+                matches!(cache.gdn_state(), (None, None)),
+                "{ctx}: layer {layer} GDN state must be cleared"
+            );
+        }
+        assert!(
+            decoder.last_chunk_hidden.is_empty(),
+            "{ctx}: last_chunk_hidden must be cleared"
+        );
+        assert!(decoder.history.is_empty(), "{ctx}: history must be cleared");
+        assert!(
+            !decoder.has_next_chunk_ple(),
+            "{ctx}: next_chunk_ple must be cleared"
+        );
+    };
+
+    let attach_registered_pool = |decoder: &mut mlx_core::models::qwen4_exp::decoder::Decoder,
+                                  initial_blocks: u32,
+                                  max_blocks: u32,
+                                  ceiling: u64|
+     -> (
+        Option<PoolCacheLimitGuard>,
+        u64,
+        u64,
+        std::sync::Weak<mlx_paged_attn::LayerKVPool>,
+    ) {
+        let layout = load_plan::flash_next_layout(&decoder.config);
+        let bpb = layout.page_bytes();
+        let pool_plan = PoolPlan {
+            max_blocks,
+            runway_blocks: initial_blocks,
+            initial_blocks,
+            bytes_per_block: bpb,
+            lane: LanePlan {
+                window: ContextBounds {
+                    window: max_blocks * 32,
+                    resident: max_blocks * 32,
+                },
+                lane_bytes: 0,
+                extent_pages: u64::from(initial_blocks),
+                capacity_pages: u64::from(max_blocks),
+                kv_bytes: u64::from(max_blocks) * bpb,
+                transient_bytes: 0,
+                minimum_bytes: u64::from(initial_blocks) * bpb,
+            },
+            lanes: 1,
+        };
+        let mut adapter = paged::create(&decoder.config, &pool_plan, ceiling).unwrap();
+        // On CPU-only hosts without Metal/CUDA, `load_time_pool_sizing` fails with
+        // `MetalUnavailable`; allow the ample-ceiling growth case while keeping the
+        // tight-ceiling refusal path completely un-overridden.
+        if ceiling == u64::MAX
+            && !mlx_core::accelerator::host_has_metal()
+            && !mlx_core::accelerator::host_has_cuda()
+        {
+            adapter.set_grow_headroom_probe_override(Some(Arc::new(Ok)));
+        }
+        let resident_bytes = adapter.pool_resident_bytes();
+        assert!(
+            resident_bytes > 0,
+            "materially sized pool must hold non-zero resident bytes"
+        );
+        let pool_weak = Arc::downgrade(adapter.layer_kv_pool());
+        let coord = coordinator();
+        let guard = coord.register_pool(resident_bytes);
+        let guard_id = guard.id();
+        let reader_weak = pool_weak.clone();
+        coord.set_pool_live_reader(
+            guard_id,
+            Some(Arc::new(move || {
+                reader_weak.upgrade().map(|pool| pool.resident_bytes())
+            })),
+        );
+        coord.update_pool(guard_id, resident_bytes);
+        adapter.set_pool_growth_notifier(Some(Arc::new(move |bytes| {
+            coordinator().update_pool(guard_id, bytes);
+        })));
+        decoder.paged = Some(adapter);
+        let own_charge = resident_bytes.saturating_add(mlx_paged_attn::RESTORE_STAGING_BYTES);
+        (Some(guard), guard_id, own_charge, pool_weak)
+    };
+
+    let assert_pool_clean = |decoder: &mlx_core::models::qwen4_exp::decoder::Decoder,
+                             expected_total: u32,
+                             ctx: &str| {
+        let adapter = decoder
+            .paged
+            .as_ref()
+            .unwrap_or_else(|| panic!("{ctx}: decoder.paged must remain attached"));
+        let telem = adapter.block_telemetry().unwrap();
+        assert_eq!(
+            telem.total_blocks, expected_total,
+            "{ctx}: unexpected total_blocks"
+        );
+        assert_eq!(
+            telem.allocated_blocks, 0,
+            "{ctx}: leaked paged blocks (allocated={}, free={}/{})",
+            telem.allocated_blocks, telem.free_blocks, telem.total_blocks
+        );
+        assert_eq!(
+            telem.free_blocks, expected_total,
+            "{ctx}: free block count mismatch"
+        );
+        assert_eq!(
+            adapter.num_allocated_blocks(),
+            0,
+            "{ctx}: active block_table still holds blocks"
+        );
+        assert!(
+            adapter.active_seq_id().is_none(),
+            "{ctx}: active_seq_id must be cleared after cleanup"
+        );
+    };
+
+    // 1. Real tight-ceiling grow refusal on a materially sized 4-block / 16-max pool
+    //    with registered PoolCacheLimitGuard: must drop both physical pool and
+    //    coordinator reservation BEFORE flat prefill, and reset decoder.caches
+    //    BEFORE `on_hidden` runs.
+    {
+        let (mut pool_guard, guard_id, own_charge, pool_weak) =
+            attach_registered_pool(&mut inner.decoder, 4, 16, 1);
+        assert!(pool_weak.upgrade().is_some());
+        let reg_with_pool = coordinator().registered_pool_bytes();
+        let reg_without_ours = coordinator().registered_pool_bytes_excluding(Some(guard_id));
+        assert_eq!(
+            reg_with_pool.saturating_sub(reg_without_ours),
+            own_charge,
+            "coordinator must charge our registered 4-block pool before fallback"
+        );
+
+        inner.decoder.prefill_chunk_size = 64;
+        let got_160 = prefill_decision_with_paged_fallback_for_test(
+            &mut inner.decoder,
+            &mut pool_guard,
+            1,
+            &tokens_160,
+            |dec, guard_in_cb, hidden| {
+                assert!(
+                    dec.paged.is_none(),
+                    "physical paged pool must be dropped before flat fallback / on_hidden"
+                );
+                assert!(
+                    pool_weak.upgrade().is_none(),
+                    "LayerKVPool buffers must already be freed before on_hidden"
+                );
+                assert!(
+                    guard_in_cb.is_none(),
+                    "pool_guard must be dropped before flat fallback / on_hidden"
+                );
+                let reg_after = coordinator().registered_pool_bytes();
+                let reg_after_without_ours =
+                    coordinator().registered_pool_bytes_excluding(Some(guard_id));
+                assert_eq!(
+                    reg_after, reg_after_without_ours,
+                    "pool_guard must be unregistered from coordinator before on_hidden"
+                );
+                if reg_after_without_ours == reg_without_ours {
+                    assert_eq!(
+                        reg_with_pool.saturating_sub(reg_after),
+                        own_charge,
+                        "registered_pool_bytes must drop by the released pool's bytes"
+                    );
+                }
+                assert_caches_reset(dec, "grow_refusal_inside_on_hidden");
+                MxArray::eval_arrays(&[&hidden])?;
+                Ok(hidden)
+            },
+        )
+        .unwrap();
+
+        assert!(inner.decoder.paged.is_none());
+        assert!(pool_guard.is_none());
+        assert!(pool_weak.upgrade().is_none());
+        assert_caches_reset(&inner.decoder, "after_grow_refusal_fallback");
+
+        let vals_160 = f32s(&got_160);
+        assert_eq!(vals_160.len(), ref_flat_160_multichunk.len());
+        let max_err_exact = vals_160
+            .iter()
+            .zip(&ref_flat_160_multichunk)
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0f32, f32::max);
+        assert!(
+            max_err_exact < 1e-4,
+            "flat-KV fallback drifted from flat multi-chunk reference: max_err={max_err_exact}"
+        );
+        let max_err_single = vals_160
+            .iter()
+            .zip(&ref_single_160)
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0f32, f32::max);
+        assert!(
+            max_err_single < 2e-2,
+            "flat-KV fallback drifted from single-pass reference: max_err={max_err_single}"
+        );
+
+        // 2. Subsequent request runs cleanly on flat KV (no pool re-attached) with
+        //    exact single-pass reference parity (`max_err < 1e-4`).
+        inner.decoder.prefill_chunk_size = 128;
+        let got_64 = prefill_decision_with_paged_fallback_for_test(
+            &mut inner.decoder,
+            &mut pool_guard,
+            2,
+            &tokens_64,
+            |dec, guard_in_cb, hidden| {
+                assert!(dec.paged.is_none());
+                assert!(guard_in_cb.is_none());
+                assert_caches_reset(dec, "subsequent_flat_inside_on_hidden");
+                MxArray::eval_arrays(&[&hidden])?;
+                Ok(hidden)
+            },
+        )
+        .unwrap();
+        let vals_64 = f32s(&got_64);
+        assert_eq!(vals_64.len(), ref_single_64.len());
+        let max_err_64 = vals_64
+            .iter()
+            .zip(&ref_single_64)
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0f32, f32::max);
+        assert!(
+            max_err_64 < 1e-4,
+            "subsequent flat-KV request drifted from single-pass reference: max_err={max_err_64}"
+        );
+        assert!(inner.decoder.paged.is_none());
+        assert!(pool_guard.is_none());
+        assert_caches_reset(&inner.decoder, "after_subsequent_flat_request");
+    }
+
+    // 3a. Error returned inside `on_hidden` after grow refusal + flat fallback leaves
+    //     `decoder.paged`, `pool_guard`, and `decoder.caches` completely cleared.
+    {
+        let (mut pool_guard, guard_id, _own_charge, pool_weak) =
+            attach_registered_pool(&mut inner.decoder, 4, 16, 1);
+        inner.decoder.prefill_chunk_size = 64;
+        let err: napi::Result<()> = prefill_decision_with_paged_fallback_for_test(
+            &mut inner.decoder,
+            &mut pool_guard,
+            3,
+            &tokens_160,
+            |dec, guard_in_cb, _hidden| {
+                assert!(dec.paged.is_none());
+                assert!(guard_in_cb.is_none());
+                assert!(pool_weak.upgrade().is_none());
+                assert_caches_reset(dec, "on_hidden_error_before_return");
+                Err(napi::Error::from_reason("injected Clef-2 head error"))
+            },
+        );
+        assert!(err.is_err(), "injected on_hidden error must propagate");
+        assert!(inner.decoder.paged.is_none());
+        assert!(pool_guard.is_none());
+        assert!(pool_weak.upgrade().is_none());
+        assert_eq!(
+            coordinator().registered_pool_bytes(),
+            coordinator().registered_pool_bytes_excluding(Some(guard_id))
+        );
+        assert_caches_reset(&inner.decoder, "after_on_hidden_error");
+    }
+
+    // 3b. Error mid-`prefill_decision` during flat fallback (out-of-vocab token in
+    //     chunk 1 after chunk 0 populated caches) leaves pool/guard dropped and
+    //     defensive post-outcome `decoder.reset()` empties caches.
+    {
+        let (mut pool_guard, guard_id, _own_charge, pool_weak) =
+            attach_registered_pool(&mut inner.decoder, 4, 16, 1);
+        inner.decoder.prefill_chunk_size = 64;
+        let mut bad_tokens_160 = tokens_160.clone();
+        bad_tokens_160[80] = (config.vocab_size as u32) + 77;
+        let err: napi::Result<()> = prefill_decision_with_paged_fallback_for_test(
+            &mut inner.decoder,
+            &mut pool_guard,
+            4,
+            &bad_tokens_160,
+            |_dec, _guard_in_cb, _hidden| {
+                panic!("on_hidden must not run after prefill_decision error");
+            },
+        );
+        assert!(
+            err.is_err(),
+            "out-of-vocab token during flat fallback must return Err"
+        );
+        assert!(inner.decoder.paged.is_none());
+        assert!(pool_guard.is_none());
+        assert!(pool_weak.upgrade().is_none());
+        assert_eq!(
+            coordinator().registered_pool_bytes(),
+            coordinator().registered_pool_bytes_excluding(Some(guard_id))
+        );
+        assert_caches_reset(&inner.decoder, "after_mid_prefill_fallback_error");
+    }
+
+    // 4. Normal paged grow success on a fresh 4-block / 16-max pool with ample ceiling
+    //    and registered `PoolCacheLimitGuard`: grows up front, keeps pool & guard live,
+    //    resets non-paged `decoder.caches` before `on_hidden`, releases all paged blocks
+    //    with 0 leaks (on both `Ok` and `on_hidden` `Err`), and matches reference parity.
+    {
+        let (mut pool_guard, guard_id, initial_charge, pool_weak) =
+            attach_registered_pool(&mut inner.decoder, 4, 16, u64::MAX);
+        assert_eq!(
+            inner
+                .decoder
+                .paged
+                .as_ref()
+                .unwrap()
+                .block_telemetry()
+                .unwrap()
+                .total_blocks,
+            4
+        );
+        inner.decoder.prefill_chunk_size = 64;
+        let got_160_paged = prefill_decision_with_paged_fallback_for_test(
+            &mut inner.decoder,
+            &mut pool_guard,
+            5,
+            &tokens_160,
+            |dec, guard_in_cb, hidden| {
+                let adapter = dec
+                    .paged
+                    .as_ref()
+                    .expect("paged pool must remain attached on ample-ceiling grow success");
+                assert!(
+                    guard_in_cb.is_some(),
+                    "pool_guard must remain live on paged grow success"
+                );
+                assert!(pool_weak.upgrade().is_some());
+                assert!(
+                    adapter.num_allocated_blocks() >= 5,
+                    "paged blocks must remain allocated while on_hidden evaluates hidden"
+                );
+                assert_caches_reset(dec, "paged_grow_success_inside_on_hidden");
+                MxArray::eval_arrays(&[&hidden])?;
+                Ok(hidden)
+            },
+        )
+        .unwrap();
+
+        assert!(inner.decoder.paged.is_some());
+        assert!(pool_guard.is_some());
+        let grown_adapter = inner.decoder.paged.as_ref().unwrap();
+        let grown_total = grown_adapter.block_telemetry().unwrap().total_blocks;
+        assert!(
+            grown_total >= 5,
+            "pool should have grown to at least 5 blocks (got {grown_total})"
+        );
+        let grown_charge = grown_adapter
+            .pool_resident_bytes()
+            .saturating_add(mlx_paged_attn::RESTORE_STAGING_BYTES);
+        assert!(
+            grown_charge > initial_charge,
+            "grown pool resident bytes ({grown_charge}) must exceed initial ({initial_charge})"
+        );
+        let coord_charge = coordinator()
+            .registered_pool_bytes()
+            .saturating_sub(coordinator().registered_pool_bytes_excluding(Some(guard_id)));
+        assert_eq!(
+            coord_charge, grown_charge,
+            "coordinator must reflect grown pool's resident bytes via growth notifier"
+        );
+        assert_pool_clean(&inner.decoder, grown_total, "after_grown_paged_request");
+        assert_caches_reset(&inner.decoder, "after_grown_paged_request");
+
+        let vals_160_paged = f32s(&got_160_paged);
+        assert_eq!(vals_160_paged.len(), ref_single_160.len());
+        let max_err_paged = vals_160_paged
+            .iter()
+            .zip(&ref_single_160)
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0f32, f32::max);
+        assert!(
+            max_err_paged < 2e-2,
+            "grown paged request drifted from reference: max_err={max_err_paged}"
+        );
+
+        // Error inside `on_hidden` on the grown paged pool releases all blocks with 0 leaks
+        // while keeping the healthy pool and `pool_guard` attached.
+        let paged_err: napi::Result<()> = prefill_decision_with_paged_fallback_for_test(
+            &mut inner.decoder,
+            &mut pool_guard,
+            6,
+            &tokens_160,
+            |dec, guard_in_cb, _hidden| {
+                assert!(dec.paged.is_some());
+                assert!(guard_in_cb.is_some());
+                assert_caches_reset(dec, "paged_on_hidden_error");
+                Err(napi::Error::from_reason("injected paged head error"))
+            },
+        );
+        assert!(paged_err.is_err());
+        assert!(pool_guard.is_some());
+        assert_pool_clean(&inner.decoder, grown_total, "after_paged_on_hidden_error");
+        assert_caches_reset(&inner.decoder, "after_paged_on_hidden_error");
+
+        // Drop physical pool before guard so teardown matches `State::drop` ordering.
+        inner.decoder.paged = None;
+        drop(pool_guard);
+        assert!(pool_weak.upgrade().is_none());
     }
 }

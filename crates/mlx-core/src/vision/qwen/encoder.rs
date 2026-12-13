@@ -7,11 +7,10 @@
 /// Architecture: patch_embed → + pos_embed → 27 blocks with 2D RoPE → merger
 use crate::array::MxArray;
 use crate::vision::embeddings::PatchEmbedding;
-use crate::vision::encoder::{VisionEncoderLayer, build_vision_segment_boundaries};
+use crate::vision::encoder::VisionEncoderLayer;
 use crate::vision::projector::SpatialProjector;
 use crate::vision::rope_vision::{
-    VisionRotaryEmbedding, compute_rot_pos_emb_2d, precompute_rotary_cos_sin,
-    precompute_rotary_cos_sin_half,
+    VisionRotaryEmbedding, precompute_rotary_cos_sin, precompute_rotary_cos_sin_half,
 };
 use napi::bindgen_prelude::*;
 use std::collections::HashMap;
@@ -401,6 +400,81 @@ impl QwenVisionEncoder {
         grid_thw: &MxArray,
         force_per_layer_barrier: bool,
     ) -> Result<MxArray> {
+        let grid_shape = grid_thw.shape()?;
+        if grid_shape.len() != 2 || grid_shape[1] != 3 {
+            return Err(Error::new(
+                Status::InvalidArg,
+                format!(
+                    "grid_thw must have shape [num_images, 3], got {:?}",
+                    grid_shape.as_ref()
+                ),
+            ));
+        }
+        let num_images = grid_shape[0] as usize;
+        if num_images == 0 {
+            return Err(Error::new(
+                Status::InvalidArg,
+                "grid_thw must contain at least one image",
+            ));
+        }
+        let grid_data = grid_thw.to_int32()?;
+        let grids: Vec<[i32; 3]> = (0..num_images)
+            .map(|i| [grid_data[i * 3], grid_data[i * 3 + 1], grid_data[i * 3 + 2]])
+            .collect();
+        self.forward_with_grids_and_layer_barrier_override_impl(
+            pixel_values,
+            &grids,
+            force_per_layer_barrier,
+        )
+    }
+
+    /// Forward pass taking CPU-side `[t, h, w]` grids directly so callers that
+    /// already know image grids on CPU avoid every `grid_thw.to_int32()` sync
+    /// across position interpolation, 2D RoPE, segment boundaries, and spatial
+    /// projection.
+    #[cfg(not(feature = "test-hooks"))]
+    pub(crate) fn forward_with_grids_and_layer_barrier_override(
+        &self,
+        pixel_values: &MxArray,
+        grids_raw: &[[i32; 3]],
+        force_per_layer_barrier: bool,
+    ) -> Result<MxArray> {
+        self.forward_with_grids_and_layer_barrier_override_impl(
+            pixel_values,
+            grids_raw,
+            force_per_layer_barrier,
+        )
+    }
+
+    #[cfg(feature = "test-hooks")]
+    #[doc(hidden)]
+    pub fn forward_with_grids_and_layer_barrier_override(
+        &self,
+        pixel_values: &MxArray,
+        grids_raw: &[[i32; 3]],
+        force_per_layer_barrier: bool,
+    ) -> Result<MxArray> {
+        self.forward_with_grids_and_layer_barrier_override_impl(
+            pixel_values,
+            grids_raw,
+            force_per_layer_barrier,
+        )
+    }
+
+    fn forward_with_grids_and_layer_barrier_override_impl(
+        &self,
+        pixel_values: &MxArray,
+        grids_raw: &[[i32; 3]],
+        force_per_layer_barrier: bool,
+    ) -> Result<MxArray> {
+        let num_images = grids_raw.len();
+        if num_images == 0 {
+            return Err(Error::new(
+                Status::InvalidArg,
+                "grid_thw must contain at least one image",
+            ));
+        }
+
         let shape = pixel_values.shape()?;
         let batch = shape[0];
         let seq_len = shape[1];
@@ -431,9 +505,6 @@ impl QwenVisionEncoder {
         let embeddings = embeddings.squeeze(Some(&[0]))?;
 
         // Add position embeddings per image (with bilinear interpolation)
-        let grid_data = grid_thw.to_int32()?;
-        let num_images = grid_thw.shape()?[0] as usize;
-
         let mut h = if let Some(ref pos_embed) = self.pos_embed {
             // Add interpolated position embeddings, memoizing bilinear
             // interpolation and dtype cast by (h_dim, w_dim) across images so
@@ -443,10 +514,10 @@ impl QwenVisionEncoder {
             let mut pos_parts: Vec<MxArray> = Vec::with_capacity(num_images);
             let mut total_pos_tokens = 0i64;
 
-            for img_idx in 0..num_images {
-                let t = grid_data[img_idx * 3] as i64;
-                let h_dim = grid_data[img_idx * 3 + 1] as i64;
-                let w_dim = grid_data[img_idx * 3 + 2] as i64;
+            for &[t_raw, h_raw, w_raw] in grids_raw {
+                let t = i64::from(t_raw);
+                let h_dim = i64::from(h_raw);
+                let w_dim = i64::from(w_raw);
                 total_pos_tokens += t * h_dim * w_dim;
 
                 let grid_key = (h_dim as u32, w_dim as u32);
@@ -494,7 +565,7 @@ impl QwenVisionEncoder {
         // On CUDA, keep untiled half-dim [S, D/2] FP32 (cos, sin) for the fused
         // QKV-split + 2D Vision RoPE kernel.
         let cuda_ops = crate::accelerator::cuda_ops_available();
-        let rotary_pos_emb = compute_rot_pos_emb_2d(&self.rotary_pos_emb, grid_thw)?;
+        let rotary_pos_emb = compute_rot_pos_emb_2d_from_grids(&self.rotary_pos_emb, grids_raw)?;
         let head_dim = self.config.hidden_size / self.config.num_heads;
         let use_half_cos_sin = cuda_ops
             && head_dim > 0
@@ -512,7 +583,8 @@ impl QwenVisionEncoder {
         // all segments share the same length) rather than allocating a
         // `[total_patches, total_patches]` additive mask.
         let total_seq_len = h.shape()?[0];
-        let segment_boundaries = build_vision_segment_boundaries(grid_thw, total_seq_len)?;
+        let segment_boundaries =
+            build_vision_segment_boundaries_from_grids(grids_raw, total_seq_len)?;
 
         // Forward through encoder layers. MLX builds lazy graphs, so leaving all
         // 27 blocks attached to the final merger output retains every layer's
@@ -595,7 +667,7 @@ impl QwenVisionEncoder {
             .merger
             .as_ref()
             .ok_or_else(|| Error::from_reason("Vision encoder merger not initialized"))?;
-        merger.forward(&h, grid_thw)
+        merger.forward_with_grids(&h, grids_raw)
     }
 
     /// Interpolate position embeddings to target grid size
@@ -642,4 +714,82 @@ impl Clone for QwenVisionEncoder {
             metal_bf16_fast_path: self.metal_bf16_fast_path,
         }
     }
+}
+
+fn compute_rot_pos_emb_2d_from_grids(
+    rotary_pos_emb: &VisionRotaryEmbedding,
+    grids_raw: &[[i32; 3]],
+) -> Result<MxArray> {
+    let mut total_patches = 0usize;
+    let mut max_size_i32 = 1i32;
+    for &[t, h, w] in grids_raw {
+        if t < 0 || h <= 0 || w <= 0 {
+            return Err(Error::new(
+                Status::InvalidArg,
+                format!("Invalid vision grid [{t}, {h}, {w}] for 2D rotary embeddings"),
+            ));
+        }
+        let patches = usize::try_from(
+            i64::from(t)
+                .checked_mul(i64::from(h))
+                .and_then(|n| n.checked_mul(i64::from(w)))
+                .ok_or_else(|| Error::from_reason("Vision rotary grid patch count overflow"))?,
+        )
+        .map_err(|_| Error::from_reason("Vision rotary grid patch count overflow"))?;
+        total_patches = total_patches
+            .checked_add(patches)
+            .ok_or_else(|| Error::from_reason("Vision rotary total patch count overflow"))?;
+        max_size_i32 = max_size_i32.max(h).max(w);
+    }
+
+    let mut height_ids: Vec<i32> = Vec::with_capacity(total_patches);
+    let mut width_ids: Vec<i32> = Vec::with_capacity(total_patches);
+
+    for &[t, h, w] in grids_raw {
+        for _ in 0..t {
+            for y in 0..h {
+                for x in 0..w {
+                    height_ids.push(y);
+                    width_ids.push(x);
+                }
+            }
+        }
+    }
+
+    let h_ids = MxArray::from_int32(&height_ids, &[height_ids.len() as i64])?;
+    let w_ids = MxArray::from_int32(&width_ids, &[width_ids.len() as i64])?;
+    let freqs = rotary_pos_emb.forward(max_size_i32 as u32)?;
+    let h_freqs = freqs.take(&h_ids, 0)?;
+    let w_freqs = freqs.take(&w_ids, 0)?;
+    MxArray::concatenate_many(vec![&h_freqs, &w_freqs], Some(-1))
+}
+
+fn build_vision_segment_boundaries_from_grids(
+    grids_raw: &[[i32; 3]],
+    total_seq_len: i64,
+) -> Result<Vec<i64>> {
+    let mut segment_boundaries: Vec<i64> = vec![0];
+    for &[t, h_dim, w_dim] in grids_raw {
+        let t = i64::from(t);
+        let h_dim = i64::from(h_dim);
+        let w_dim = i64::from(w_dim);
+        let segment_len = h_dim
+            .checked_mul(w_dim)
+            .ok_or_else(|| Error::from_reason("Vision segment length overflow"))?;
+        for _ in 0..t {
+            let prev = *segment_boundaries.last().unwrap_or(&0);
+            segment_boundaries.push(
+                prev.checked_add(segment_len).ok_or_else(|| {
+                    Error::from_reason("Vision cumulative segment length overflow")
+                })?,
+            );
+        }
+    }
+    if segment_boundaries.last().copied() != Some(total_seq_len) {
+        return Err(Error::from_reason(format!(
+            "Vision grid covers {} patches but patch embedding produced {total_seq_len}",
+            segment_boundaries.last().copied().unwrap_or(0),
+        )));
+    }
+    Ok(segment_boundaries)
 }
