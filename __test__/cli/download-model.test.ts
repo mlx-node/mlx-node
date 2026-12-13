@@ -49,6 +49,10 @@ describe('isDefaultModelDownloadPath', () => {
     expect(isDefaultModelDownloadPath('mtp/weights.safetensors', new Set(['mtp/weights.safetensors']))).toBe(true);
   });
 
+  it('includes the raw Qwen4 rank file for Clef-2', () => {
+    expect(isDefaultModelDownloadPath('tiktoken.model', new Set())).toBe(true);
+  });
+
   it('does not admit unrelated root files', () => {
     expect(isDefaultModelDownloadPath('notes.md', new Set())).toBe(false);
   });

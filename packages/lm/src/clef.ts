@@ -9,13 +9,16 @@ import {
   type DecisionModel,
 } from './clef-types.js';
 
-/** CLEF/CLEF Flash text inference. All questions share one native backbone pass. */
+/** CLEF, CLEF Flash and multimodal Clef-2 inference. All questions share one native backbone pass. */
 export class ClefModel implements DecisionModel {
   readonly kind = 'decision' as const;
   /** @internal Use ClefModel.load(). */
   constructor(private readonly native: NativeClefModel) {}
   static async load(path: string): Promise<ClefModel> {
     return new ClefModel(await NativeClefModel.load(path));
+  }
+  async dispose(): Promise<void> {
+    await this.native.dispose();
   }
   async decide(request: ClefRequest, options?: { signal?: AbortSignal }): Promise<ClefResult> {
     return this.decideRaw(JSON.stringify(request), options);

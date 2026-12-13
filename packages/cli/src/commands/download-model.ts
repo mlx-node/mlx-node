@@ -742,6 +742,7 @@ export async function run(argv: string[]) {
         };
         const hasCertifiedTokenizer =
           isValidNonEmptyFile('tokenizer.json') ||
+          (isValidNonEmptyFile('joint_head_config.json') && isValidNonEmptyFile('tiktoken.model')) ||
           (compatFiles.includes('tokenizer-compat/tokenizer.json') &&
             compatFiles.includes('tokenizer-compat/chat_template.jinja') &&
             compatFiles.every(isValidNonEmptyFile));
@@ -757,7 +758,7 @@ export async function run(argv: string[]) {
         // already-present shards, and tokenizer-less repos (e.g. DFlash2 drafts) still
         // short-circuit cleanly — failing open to the already-validated local marker if
         // the tree endpoint is temporarily unreachable.
-        let missingCompatTokenizer = false;
+        let missingTokenizer = false;
         try {
           console.log('Fetching file list from HuggingFace...\n');
           cachedManifest = await getModelFiles(
@@ -767,8 +768,8 @@ export async function run(argv: string[]) {
             remoteSha,
             completion!.files,
           );
-          missingCompatTokenizer = cachedManifest.filesToDownload.some((f) => {
-            if (!isCompatTokenizerPath(f.path)) return false;
+          missingTokenizer = cachedManifest.filesToDownload.some((f) => {
+            if (f.path !== 'tiktoken.model' && !isCompatTokenizerPath(f.path)) return false;
             try {
               const st = statSync(join(outputDir, f.path));
               return !st.isFile() || (f.size > 0 && st.size !== f.size);
@@ -778,9 +779,9 @@ export async function run(argv: string[]) {
           });
         } catch {
           cachedManifest = null;
-          missingCompatTokenizer = false;
+          missingTokenizer = false;
         }
-        if (!missingCompatTokenizer) {
+        if (!missingTokenizer) {
           await repairSidecarsBeforeReturn();
           console.log(`Model already up to date (revision ${remoteSha.slice(0, 7)}).\n`);
           console.log('Use --force to re-verify every file against upstream.\n');

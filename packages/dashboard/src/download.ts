@@ -366,12 +366,12 @@ function hasModelPayload(files: ListFileEntry[], selection: Selection): boolean 
 }
 
 function assertModelPayload(repoName: string, files: ListFileEntry[], selection: Selection): void {
-  // A glob with no `*` is the name of a file the build needs. Configless builds
-  // require every named glob; builds with sidecars also require any named Engram
+  // Configless builds and Clef-2 require every named glob. The latter needs
+  // its joint head and tokenizer beside the backbone. Other builds require any named Engram
   // sidecar (e.g. Qwen4-35B-A3B's `engram/...gguf_file`) so an omitted/renamed
   // Engram file fails before downloading shard 1 alone.
   const requiredGlobs =
-    selection.ggufFamily !== undefined
+    selection.ggufFamily !== undefined || selection.globs?.includes('joint_head.safetensors')
       ? selection.globs
       : selection.globs?.filter((glob) => !glob.includes('*') && isGgufEngramName(basename(glob)));
   const missing = missingNamedFile(

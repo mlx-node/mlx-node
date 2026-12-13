@@ -2105,3 +2105,63 @@ impl Decoder {
         result
     }
 }
+
+impl Decoder {
+    /// Retain one [1,T,H] output per chunk, with no per-token views, logits,
+    /// generation scheduler, prefix publication or speculative execution.
+    pub(in super::super) fn prefill_decision(
+        &mut self,
+        tokens: &[u32],
+        media: Option<&super::super::media::Prepared>,
+    ) -> Result<MxArray> {
+        let _guard = Self::cuda_prefill_graphs_guard(tokens.len() > 16);
+        self.pre_reserve_flat_kv_for_prefill(tokens.len())?;
+        let mut outputs = Vec::new();
+        let mut start = 0;
+        while start < tokens.len() {
+            self.check_cancelled()?;
+            let window = self.prefill_pass_window();
+            let end = start + Self::next_prefill_chunk_len(tokens.len() - start, window, true);
+            let next = (end + window).min(tokens.len());
+            let embeddings = if let Some(media) = media {
+                let (_, features) = media
+                    .encoded_features
+                    .as_ref()
+                    .ok_or_else(|| Error::from_reason("Clef-2 missing vision features"))?;
+                super::super::media::splice_media_slice_embeddings(
+                    self,
+                    &tokens[start..end],
+                    &media.image_runs,
+                    features,
+                    start,
+                )?
+            } else {
+                None
+            };
+            let stream = self.prefill_chunk_ahead_with_views(
+                &tokens[start..end],
+                &tokens[end..next],
+                embeddings.as_ref(),
+                false,
+                false,
+            )?;
+            // The singleton decode shortcut already applies the output mixer.
+            let mixed = if end - start == 1 {
+                stream
+            } else {
+                self.hyper_rows(&stream, "hyper_connection_mixer", "output_hc", false, None)?
+                    .0
+            };
+            if end < tokens.len() {
+                // Release the four-stream residual before the next window.
+                MxArray::async_eval_arrays_with_context(&[&mixed], "clef2::mix_chunk")?;
+            }
+            outputs.push(mixed);
+            start = end;
+        }
+        if outputs.len() == 1 {
+            return Ok(outputs.remove(0));
+        }
+        MxArray::concatenate_many(outputs.iter().collect(), Some(1))
+    }
+}

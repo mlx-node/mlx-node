@@ -555,11 +555,21 @@ export class ModelRegistry {
     const lane = this.decisions.lane(name);
     if (lane) {
       this.modelLoadAdmissionCoordinator?.unbindRequestLoadAdmissions(name, lane);
-      const removed = this.decisions.unregister(name);
-      if (removed && opts?.dispose === true) {
-        this.bindingReleaseListener?.();
-      }
-      return removed;
+      if (!opts?.dispose) return this.decisions.unregister(name);
+      return this.decisions.unregister(name, (model) => {
+        if (!('dispose' in model) || !model.dispose) {
+          this.bindingReleaseListener?.();
+          return;
+        }
+        const disposal = model
+          .dispose()
+          .catch((error: unknown) => console.error('[server] failed to dispose a decision model:', error))
+          .finally(() => {
+            this.modelDisposals.delete(disposal);
+            this.bindingReleaseListener?.();
+          });
+        this.modelDisposals.add(disposal);
+      });
     }
     const entry = this.models.get(name);
     if (!entry) return false;

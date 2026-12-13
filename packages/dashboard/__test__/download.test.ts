@@ -7154,7 +7154,7 @@ describe('a full record with no config.json of a build that needs one, as before
   });
 });
 
-describe('incomplete split / missing Engram protection on updates', () => {
+describe('incomplete checkpoint protection on updates', () => {
   async function runToTerminal(manager: DownloadManager, slug: string): Promise<DownloadEvent[]> {
     const events: DownloadEvent[] = [];
     const id = manager.start(slug).id;
@@ -7162,6 +7162,51 @@ describe('incomplete split / missing Engram protection on updates', () => {
     await waitFor(() => events.some((event) => ['done', 'error', 'cancelled'].includes(event.type)));
     return events;
   }
+
+  it('offers to repair a same-revision Clef-2 install missing the rank file and verifies the repair', async () => {
+    const slug = 'clef-2';
+    const repo = 'Cloudflare/clef-2';
+    const dir = join(modelsDir, slug);
+    const shard = 'model-00001-of-00001.safetensors';
+    const contents: Record<string, string> = {
+      'config.json': JSON.stringify({ model_type: 'qwen4_moe' }),
+      [shard]: 'weights',
+      'model.safetensors.index.json': JSON.stringify({ weight_map: { embedding: shard } }),
+      'joint_head.safetensors': 'head',
+      'joint_head_config.json': '{}',
+      'tokenizer_config.json': '{}',
+    };
+    const files = Object.keys(contents);
+    mkdirSync(dir);
+    for (const file of files) writeFileSync(join(dir, file), contents[file]!);
+    writeFileSync(
+      join(dir, MARKER_FILE),
+      JSON.stringify({ repo, revision: SHA_A, files, scope: 'full', completedAt: new Date().toISOString() }),
+    );
+    hub.shaByRepo[repo] = SHA_A;
+    hub.manifests[repo] = files.map((path) => entryOf(path, Buffer.from(contents[path]!)));
+    const m = new DownloadManager({
+      modelsDir,
+      cacheDir,
+      fetchImpl: async (input) => new Response(contents[basename(new Request(input).url)]!),
+    });
+    const build = buildState(slug)!;
+    expect(build.present).toBe(true);
+    expect(hasUpdate(build, new Map([[repo, SHA_A]]))).toBe(true);
+
+    const missing = await runToTerminal(m, slug);
+    expect(missing.at(-1)).toMatchObject({ type: 'error', message: expect.stringContaining('tiktoken.model') });
+    expect(hub.downloaded).toEqual([]);
+    expect(readCompletion(dir)?.files).toEqual(files);
+
+    contents['tiktoken.model'] = 'ranks';
+    hub.manifests[repo].push(entryOf('tiktoken.model', Buffer.from('ranks')));
+    expect((await runToTerminal(m, slug)).at(-1)?.type).toBe('done');
+    expect(readCompletion(dir)?.files).toContain('tiktoken.model');
+    expect(existsSync(join(dir, 'tiktoken.model'))).toBe(true);
+    expect(hasUpdate(buildState(slug)!, new Map([[repo, SHA_A]]))).toBe(false);
+    await m.shutdown();
+  });
 
   it.skipIf(process.platform !== 'darwin')(
     'refuses a Qwen4-35B-A3B update when Hub omits or renames the Engram file and preserves the working install',

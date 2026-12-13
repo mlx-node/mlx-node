@@ -35,6 +35,64 @@ async function modelsDir(): Promise<string> {
 }
 
 describe('host close', () => {
+  async function decisionHost() {
+    const host = await createInferenceHost({
+      port: 0,
+      modelsDir: await modelsDir(),
+      disableStore: true,
+      estimateContextWindow: async () => null,
+      coldCacheDrain: () => true,
+      sweepCacheLeftovers: () => 0,
+    });
+    hosts.push(host);
+    let disposed = 0;
+    const model = {
+      kind: 'decision' as const,
+      async decideRaw(): Promise<never> {
+        throw new Error('not invoked');
+      },
+      async dispose() {
+        await new Promise<void>((resolve) => setImmediate(resolve));
+        disposed++;
+      },
+    };
+    host.server.registry.registerDecision('clef-2', model);
+    host.server.registry.registerDecision('alias', model);
+    return { host, disposals: () => disposed };
+  }
+
+  it('awaits the final decision model disposal once across aliases', async () => {
+    const { host, disposals } = await decisionHost();
+    await host.close({ timeoutMs: 250 });
+    expect(disposals()).toBe(1);
+    expect(host.server.registry.decisions.list()).toHaveLength(0);
+  });
+
+  it('lets a late decision release its model after a forced close', async () => {
+    const { host, disposals } = await decisionHost();
+    const started = Promise.withResolvers<void>();
+    const finish = Promise.withResolvers<void>();
+    const lease = host.server.registry.decisions.acquire('alias')!;
+    const request = host.server.modelWork.withInference(() =>
+      lease.run(async () => {
+        started.resolve();
+        await finish.promise;
+      }),
+    );
+    await started.promise;
+    try {
+      await host.close({ timeoutMs: 0 });
+      expect(disposals()).toBe(0);
+      expect(host.server.registry.decisions.list()).toHaveLength(0);
+    } finally {
+      finish.resolve();
+      await request;
+      lease.release();
+    }
+    await host.server.registry.settleModelDisposals();
+    expect(disposals()).toBe(1);
+  });
+
   // Mutation HC1: a fresh FLUSH_MS deadline per model → red (the second
   // model's deadline is 6 s away, not 2 s).
   it('closes every cache in one flush budget, after the server', async () => {

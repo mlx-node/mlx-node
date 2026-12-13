@@ -173,6 +173,7 @@ export default function SystemOne(): ReactElement {
   const [includeQuantiles, setIncludeQuantiles] = useState<boolean>(false);
   const [returnStateText, setReturnStateText] = useState<boolean>(true);
   const [fields, setFields] = useState<FieldDraft[]>([]);
+  const [decisionImages, setDecisionImages] = useState<MediaAttachment[]>([]);
   const [attachments, setAttachments] = useState<MediaAttachment[]>([]);
 
   // CLEF questions state
@@ -353,6 +354,11 @@ export default function SystemOne(): ReactElement {
 
   const selectedModelForMode: SystemOneModelInfo | undefined =
     modelsForMode.find((m) => m.id === selectedModelId) ?? modelsForMode[0];
+  const supportsDecisionImages = mode === 'decide' && selectedModelForMode?.supportsImages === true;
+  const activeAttachments = useMemo(
+    () => (mode === 'extract' ? attachments : supportsDecisionImages ? decisionImages : []),
+    [mode, attachments, supportsDecisionImages, decisionImages],
+  );
   const pickerDisplayModel: SystemOneModelInfo | undefined =
     selectedModelForMode ?? installedModels.find((m) => m.id === selectedModelId) ?? installedModels[0];
 
@@ -367,7 +373,11 @@ export default function SystemOne(): ReactElement {
   // Computed structured payload from visual editors
   const structuredPayload = useMemo(() => {
     if (mode === 'decide') {
-      return buildClefPayload({ stateText, questions: clefQuestions });
+      return buildClefPayload({
+        stateText,
+        questions: clefQuestions,
+        attachments: supportsDecisionImages ? decisionImages : [],
+      });
     }
     return buildClairicPayload({
       stateText,
@@ -377,7 +387,18 @@ export default function SystemOne(): ReactElement {
       fields,
       attachments,
     });
-  }, [mode, stateText, referenceDate, includeQuantiles, returnStateText, fields, attachments, clefQuestions]);
+  }, [
+    mode,
+    stateText,
+    referenceDate,
+    includeQuantiles,
+    returnStateText,
+    fields,
+    attachments,
+    clefQuestions,
+    decisionImages,
+    supportsDecisionImages,
+  ]);
 
   const formattedPayloadJson = useMemo(() => JSON.stringify(structuredPayload, null, 2), [structuredPayload]);
   const rawJsonValue = rawJsonDraft ?? formattedPayloadJson;
@@ -572,6 +593,7 @@ export default function SystemOne(): ReactElement {
       setRawJsonError(null);
       if (Object.hasOwn(parsed, 'questions') && !Object.hasOwn(parsed, 'fields')) {
         const next = parseClefPayload(parsed);
+        setDecisionImages(restoreHistoryMedia(parsed).attachments);
         setMode('decide');
         setDecideStateText(next.stateText);
         setClefQuestions(next.questions);
@@ -603,7 +625,7 @@ export default function SystemOne(): ReactElement {
       const parsed = parseClefPayload(preset.payload);
       setDecideStateText(parsed.stateText);
       setClefQuestions(parsed.questions);
-      setAttachments([]);
+      setDecisionImages(restoreHistoryMedia(preset.payload).attachments);
     } else {
       const parsed = parseClairicPayload(preset.payload);
       setExtractStateText(parsed.stateText);
@@ -750,7 +772,7 @@ export default function SystemOne(): ReactElement {
       setFocusedSpanField(null);
       setLastRequestPayload(payloadToSend);
       setRequestMode(targetMode);
-      setLastSubmittedAttachments(targetMode === 'extract' ? activeAttachments : []);
+      setLastSubmittedAttachments(activeAttachments);
       try {
         const res = await mutate<{ jobId: string }>('POST', '/systemone/run', {
           model: modelId,
@@ -958,10 +980,12 @@ export default function SystemOne(): ReactElement {
 
       const activeMode = mode;
       const snapshotRows = batchRows.filter(
-        (r) =>
-          targetRowIds.includes(r.id) &&
-          (r.stateText.trim() !== '' || (activeMode === 'extract' && r.attachments.length > 0)),
+        (r) => targetRowIds.includes(r.id) && (r.stateText.trim() !== '' || r.attachments.length > 0),
       );
+      if (activeMode === 'decide' && !supportsDecisionImages && snapshotRows.some((r) => r.attachments.length > 0)) {
+        toast.error('Select Clef-2 to run cases with images.');
+        return;
+      }
       if (snapshotRows.length === 0) {
         toast.info('Add at least one case with text or an attachment first');
         return;
@@ -999,7 +1023,7 @@ export default function SystemOne(): ReactElement {
 
           const payloadToSend =
             activeMode === 'decide'
-              ? buildClefPayload({ stateText: row.stateText, questions: clefQuestions })
+              ? buildClefPayload({ stateText: row.stateText, questions: clefQuestions, attachments: row.attachments })
               : buildClairicPayload({
                   stateText: row.stateText,
                   referenceDate,
@@ -1099,6 +1123,7 @@ export default function SystemOne(): ReactElement {
       hasValidationErrors,
       batchRows,
       setBatchRows,
+      supportsDecisionImages,
       clefQuestions,
       referenceDate,
       includeQuantiles,
@@ -1155,6 +1180,10 @@ export default function SystemOne(): ReactElement {
       return;
     }
 
+    if (mode === 'decide' && !supportsDecisionImages && rawJsonDraft === null && decisionImages.length > 0) {
+      toast.error('Select Clef-2 to run with images or remove the attachments.');
+      return;
+    }
     let payloadToSend: Record<string, unknown> = structuredPayload;
     if (rawJsonDraft !== null) {
       try {
@@ -1166,7 +1195,7 @@ export default function SystemOne(): ReactElement {
       }
     }
 
-    await launchRun(selectedModelForMode.id, payloadToSend, mode, attachments);
+    await launchRun(selectedModelForMode.id, payloadToSend, mode, activeAttachments);
   }, [
     isRunning,
     workspaceMode,
@@ -1178,6 +1207,9 @@ export default function SystemOne(): ReactElement {
     leftView,
     fields.length,
     stateText,
+    activeAttachments,
+    supportsDecisionImages,
+    decisionImages,
     attachments,
     startAutoDetect,
     hasValidationErrors,
@@ -1258,8 +1290,10 @@ export default function SystemOne(): ReactElement {
       const parsed = parseClefPayload(entry.request);
       setDecideStateText(parsed.stateText);
       setClefQuestions(parsed.questions);
-      setAttachments([]);
-      setLastSubmittedAttachments([]);
+      const restored = restoreHistoryMedia(entry.request);
+      omittedCount = restored.omittedCount;
+      setDecisionImages(restored.attachments);
+      setLastSubmittedAttachments(restored.attachments);
     } else {
       const parsed = parseClairicPayload(entry.request);
       const restored = restoreHistoryMedia(entry.request);
@@ -1466,9 +1500,7 @@ export default function SystemOne(): ReactElement {
 
   const missingModelForMode = installedModels.length > 0 && modelsForMode.length === 0;
   const showEmptyInstallCard = stateQuery.data !== undefined && installedModels.length === 0;
-  const runnableBatchCount = batchRows.filter(
-    (r) => r.stateText.trim() !== '' || (mode === 'extract' && r.attachments.length > 0),
-  ).length;
+  const runnableBatchCount = batchRows.filter((r) => r.stateText.trim() !== '' || r.attachments.length > 0).length;
   const runDisabled =
     selectedModelForMode === undefined || sidecarOffline || (workspaceMode === 'batch' && runnableBatchCount === 0);
   const runTooltip = showEmptyInstallCard
@@ -1717,6 +1749,7 @@ export default function SystemOne(): ReactElement {
       {workspaceMode === 'batch' ? (
         <BatchView
           mode={mode}
+          supportsDecisionImages={supportsDecisionImages}
           modelName={selectedModelForMode?.name ?? null}
           fields={fields}
           clefQuestions={clefQuestions}
@@ -1848,13 +1881,31 @@ export default function SystemOne(): ReactElement {
                           {mode === 'decide' ? '1. Context' : '1. Document'}
                         </label>
                         <span className={styles.sectionHint}>
-                          {mode === 'decide'
-                            ? 'Paste text or JSON describing the case to evaluate. Swap inputs anytime without losing your rubric.'
-                            : 'Type text, drop or paste an image/PDF, or both — each is optional.'}
+                          {supportsDecisionImages
+                            ? 'Add text, JSON or up to four images for the same decision.'
+                            : mode === 'decide'
+                              ? 'Paste text or JSON describing the case to evaluate. Swap inputs anytime without losing your rubric.'
+                              : 'Type text, drop or paste an image/PDF, or both — each is optional.'}
                         </span>
                       </div>
                     </div>
 
+                    {mode === 'decide' && !supportsDecisionImages && decisionImages.length > 0 ? (
+                      <Alert tone="warning" title="Images require Clef-2">
+                        Switch to Clef-2 or{' '}
+                        <Button
+                          type="button"
+                          variant="secondary"
+                          size="sm"
+                          onClick={() => {
+                            setDecisionImages([]);
+                            setRawJsonDraft(null);
+                          }}
+                        >
+                          Remove images
+                        </Button>
+                      </Alert>
+                    ) : null}
                     <MediaDropzone
                       textId="system-one-state"
                       text={stateText}
@@ -1862,22 +1913,27 @@ export default function SystemOne(): ReactElement {
                         setRawJsonDraft(null);
                         setStateText(next);
                       }}
-                      attachments={attachments}
-                      allowMedia={mode === 'extract'}
+                      attachments={activeAttachments}
+                      allowMedia={mode === 'extract' || supportsDecisionImages}
+                      allowPdf={mode === 'extract'}
                       disabled={isRunning}
                       placeholder={
-                        mode === 'decide'
-                          ? 'Paste JSON or plain text context to evaluate…'
-                          : 'Paste text, or drop / paste an image or PDF here…'
+                        supportsDecisionImages
+                          ? 'Paste text or JSON, or drop an image…'
+                          : mode === 'decide'
+                            ? 'Paste JSON or plain text context to evaluate…'
+                            : 'Paste text, or drop / paste an image or PDF here…'
                       }
                       onChange={(next) => {
                         setRawJsonDraft(null);
-                        setAttachments(next);
+                        if (mode === 'extract') setAttachments(next);
+                        else setDecisionImages(next);
                       }}
                       onClear={() => {
                         setRawJsonDraft(null);
                         setStateText('');
                         if (mode === 'extract') setAttachments([]);
+                        else setDecisionImages([]);
                       }}
                     />
 
@@ -2068,11 +2124,7 @@ export default function SystemOne(): ReactElement {
                     requestFields={requestFields}
                     mode={mode}
                     presets={SYSTEM_ONE_PRESETS}
-                    canRun={
-                      !runDisabled &&
-                      !isRunning &&
-                      (stateText.trim() !== '' || (mode === 'extract' && attachments.length > 0))
-                    }
+                    canRun={!runDisabled && !isRunning && (stateText.trim() !== '' || activeAttachments.length > 0)}
                     policy={policy}
                     onPolicyChange={setPolicy}
                     onRun={() => void handleRun()}

@@ -1045,6 +1045,7 @@ function configlessGguf(
 function detectModelTypeLabel(modelDir: string, config: Record<string, unknown>): string {
   try {
     const family = matchFamily(modelDir, config);
+    if (family === 'qwen4_exp' && hasClefSidecars(modelDir)) return 'clef';
     if (family === 'qwen3_5') {
       if (hasClairicSidecars(modelDir)) return 'clairic';
       if (hasClefSidecars(modelDir)) return 'clef';

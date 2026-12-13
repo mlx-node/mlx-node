@@ -206,7 +206,7 @@ export async function readModelConfig(modelDir: string): Promise<unknown> {
   }
 }
 
-async function detectQwen35Sidecar(sidecarDir: string, allowClef: boolean): Promise<'clef' | 'clairic' | undefined> {
+async function detectDecisionSidecar(sidecarDir: string, allowClef: boolean): Promise<'clef' | 'clairic' | undefined> {
   const checkSidecar = async (name: string, label: string): Promise<boolean> => {
     try {
       if (!(await stat(join(sidecarDir, name))).isFile()) {
@@ -288,8 +288,11 @@ export async function detectModelType(
         }
         throw new Error(`Unsupported GGUF architecture "${metadata.architecture}" in ${modelPath}`);
       }
+      if (type === 'qwen4_exp' && (await detectDecisionSidecar(sidecarDir, true))) {
+        throw new Error('Clef-2 GGUF requires a sibling config.json');
+      }
       if (type === 'qwen3_5') {
-        const promoted = await detectQwen35Sidecar(sidecarDir, false);
+        const promoted = await detectDecisionSidecar(sidecarDir, false);
         if (promoted) return promoted;
       }
       return type;
@@ -299,8 +302,11 @@ export async function detectModelType(
     throw new Error(`Cannot detect model type: config.json not found in ${modelPath}`, { cause: error });
   }
   const family = matchFamily(modelPath, config);
-  if (family === 'qwen3_5') {
-    const promoted = await detectQwen35Sidecar(sidecarDir, !isGguf);
+  if (family === 'qwen3_5' || family === 'qwen4_exp') {
+    const promoted = await detectDecisionSidecar(sidecarDir, family === 'qwen4_exp' || !isGguf);
+    if (family === 'qwen4_exp' && promoted === 'clairic') {
+      throw new Error('Clairic requires a Qwen3.5 backbone');
+    }
     if (promoted) return promoted;
   }
   return family;

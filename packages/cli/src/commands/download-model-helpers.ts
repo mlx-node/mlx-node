@@ -106,6 +106,7 @@ export const CORE_FILES = [
   'README.md',
   'config.json',
   'tokenizer.json',
+  'tiktoken.model',
   'tokenizer_config.json',
   'special_tokens_map.json',
   'vocab.json',

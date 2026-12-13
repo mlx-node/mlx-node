@@ -456,7 +456,54 @@ const CLEF_REPO_FILES: RepoFiles = [
   ['mmproj-Clef-Q8_0.gguf', 629247456],
 ];
 
-/** The real file list of each published GGUF build's repository. */
+/** Cloudflare/clef-2 at 0fe0dd3, including the native Qwen4 tokenizer. */
+const CLEF2_REPO_FILES: RepoFiles = [
+  ['config.json', 3_831],
+  ['generation_config.json', 201],
+  ['joint_head.safetensors', 218_363_968],
+  ['joint_head_config.json', 137],
+  ['model-00001-of-00033.safetensors', 3_840_087_952],
+  ['model-00002-of-00033.safetensors', 3_840_087_968],
+  ['model-00003-of-00033.safetensors', 3_840_087_968],
+  ['model-00004-of-00033.safetensors', 3_840_087_968],
+  ['model-00005-of-00033.safetensors', 3_840_087_968],
+  ['model-00006-of-00033.safetensors', 3_840_087_968],
+  ['model-00007-of-00033.safetensors', 3_840_087_968],
+  ['model-00008-of-00033.safetensors', 3_840_087_968],
+  ['model-00009-of-00033.safetensors', 3_840_087_976],
+  ['model-00010-of-00033.safetensors', 3_840_087_976],
+  ['model-00011-of-00033.safetensors', 3_657_863_056],
+  ['model-00012-of-00033.safetensors', 3_758_097_088],
+  ['model-00013-of-00033.safetensors', 3_221_226_048],
+  ['model-00014-of-00033.safetensors', 3_221_226_048],
+  ['model-00015-of-00033.safetensors', 3_221_226_048],
+  ['model-00016-of-00033.safetensors', 3_221_226_048],
+  ['model-00017-of-00033.safetensors', 3_221_291_720],
+  ['model-00018-of-00033.safetensors', 3_221_226_048],
+  ['model-00019-of-00033.safetensors', 3_238_003_400],
+  ['model-00020-of-00033.safetensors', 3_223_389_032],
+  ['model-00021-of-00033.safetensors', 3_225_420_512],
+  ['model-00022-of-00033.safetensors', 3_221_226_048],
+  ['model-00023-of-00033.safetensors', 3_221_242_576],
+  ['model-00024-of-00033.safetensors', 3_221_226_048],
+  ['model-00025-of-00033.safetensors', 3_222_274_752],
+  ['model-00026-of-00033.safetensors', 3_221_226_048],
+  ['model-00027-of-00033.safetensors', 3_292_529_656],
+  ['model-00028-of-00033.safetensors', 3_223_323_344],
+  ['model-00029-of-00033.safetensors', 3_221_291_736],
+  ['model-00030-of-00033.safetensors', 3_221_242_576],
+  ['model-00031-of-00033.safetensors', 3_990_681_344],
+  ['model-00032-of-00033.safetensors', 3_983_571_640],
+  ['model-00033-of-00033.safetensors', 1_775_812_056],
+  ['model.safetensors.index.json', 150_088],
+  ['preprocessor_config.json', 476],
+  ['processor_config.json', 132],
+  ['tiktoken.model', 4_827_458],
+  ['tokenizer_config.json', 7_645],
+  ['video_preprocessor_config.json', 471],
+];
+
+/** The real file list of each published build’s repository. */
 const REPO_FILES: ReadonlyMap<string, RepoFiles> = new Map([
   ['unsloth/Inkling-2-Mini-GGUF', INKLING_REPO_FILES],
   ['thinkingmachines/Inkling-2-Mini', INKLING_ORIGINAL_REPO_FILES],
@@ -467,6 +514,7 @@ const REPO_FILES: ReadonlyMap<string, RepoFiles> = new Map([
   ['AngelSlim/Hy4-flash-GGUF', HY4_REPO_FILES],
   ['ggml-org/Clef-Flash-GGUF', CLEF_FLASH_REPO_FILES],
   ['ggml-org/Clef-GGUF', CLEF_REPO_FILES],
+  ['Cloudflare/clef-2', CLEF2_REPO_FILES],
 ]);
 
 describe('install folders', () => {
@@ -498,6 +546,7 @@ describe('install folders', () => {
       ['CLEF Flash (9B)', 'Q4_K_M', 'clef-flash-gguf-q4_k_m'],
       ['CLEF (27B)', 'Q8_0', 'clef-gguf'],
       ['CLEF (27B)', 'Q4_K_M', 'clef-gguf-q4_k_m'],
+      ['Clef-2 (35B-A3B)', 'BF16', 'clef-2'],
       ['Qwen4-35B-A3B', 'Qwen4-35B-A3B DFlash2', 'qwen4-35b-a3b-dflash2'],
       ['Inkling-2-Mini', 'Inkling-2-Mini DFlash2', 'inkling-2-mini-dflash2'],
       ['Qwen3.8-27B', 'DFlash2', 'qwen3.8-27b-dflash2'],
@@ -783,6 +832,7 @@ describe('the files each build installs', () => {
       ['CLEF Flash (9B)', 'Q4_K_M', ['Clef-Flash-Q4_K_M.gguf'], 6_732_781_824],
       ['CLEF (27B)', 'Q8_0', ['Clef-Q8_0.gguf'], 28_732_215_456],
       ['CLEF (27B)', 'Q4_K_M', ['Clef-Q4_K_M.gguf'], 19_540_136_096],
+      ['Clef-2 (35B-A3B)', 'BF16', CLEF2_REPO_FILES.map(([file]) => file), 113_870_076_959],
     ];
     const covered = new Set<CatalogBuild>();
     for (const [label, id, files, bytes] of expected) {
@@ -930,6 +980,7 @@ describe('download targets', () => {
       ['build', 'clef-flash-gguf-q4_k_m', 'ggml-org/Clef-Flash-GGUF'],
       ['build', 'clef-gguf', 'ggml-org/Clef-GGUF'],
       ['build', 'clef-gguf-q4_k_m', 'ggml-org/Clef-GGUF'],
+      ['build', 'clef-2', 'Cloudflare/clef-2'],
     ]);
     for (const entry of MODEL_CATALOG.filter((item) => item.hidden)) {
       for (const build of entry.builds)
@@ -1329,7 +1380,13 @@ describe('visibleCatalog', () => {
         qwen4Builds.map((b) => [b.id, b.hfRepo, b.assetsRepo, b.sizeGb, b.source]),
         platform,
       ).toEqual([
-        ['NVFP4-MXFP8', 'Brooooooklyn/Qwen4-35B-A3B-NVFP4-MXFP8', undefined, 45.1, 'Brooooooklyn MXFP8 + ModelOpt NVFP4'],
+        [
+          'NVFP4-MXFP8',
+          'Brooooooklyn/Qwen4-35B-A3B-NVFP4-MXFP8',
+          undefined,
+          45.1,
+          'Brooooooklyn MXFP8 + ModelOpt NVFP4',
+        ],
         ['UD-Q6_K', 'unsloth/Qwen4-35B-A3B-GGUF', 'Qwen/Qwen4-35B-A3B', 51.9, 'Unsloth GGUF'],
         ['UD-Q4_K_XL', 'unsloth/Qwen4-35B-A3B-GGUF', 'Qwen/Qwen4-35B-A3B', 47.4, 'Unsloth GGUF'],
       ]);
@@ -1416,7 +1473,9 @@ describe('visibleCatalog', () => {
     const nvfp4Build = buildOf('Qwen4-35B-A3B', 'NVFP4-MXFP8');
     expect(catalogBuildSupportedOnHost(nvfp4Build, 'win32', WIN_SPARK_GPU)).toBe(true);
     expect(catalogBuildSupportedOnHost(nvfp4Build, 'linux', LINUX_SPARK_GPU)).toBe(true);
-    expect(catalogBuildSupportedOnHost(nvfp4Build, 'win32', { backend: 'cuda', totalMemoryBytes: 32 * GIB })).toBe(true);
+    expect(catalogBuildSupportedOnHost(nvfp4Build, 'win32', { backend: 'cuda', totalMemoryBytes: 32 * GIB })).toBe(
+      true,
+    );
     expect(catalogBuildSupportedOnHost(nvfp4Build, 'win32', DISCRETE_24G_GPU)).toBe(false);
     expect(catalogBuildSupportedOnHost(nvfp4Build, 'linux', CPU_ONLY_128G)).toBe(false);
     expect(catalogBuildSupportedOnHost(nvfp4Build, 'win32', undefined)).toBe(false);
@@ -1492,6 +1551,7 @@ describe('visibleSystemOneCatalog', () => {
         ],
         'systemone',
       ],
+      ['Clef-2 (35B-A3B)', [['BF16', 'Cloudflare/clef-2', undefined, 113.9]], 'systemone'],
     ]);
     const chatRepos = new Set(visibleCatalog().flatMap((entry) => entry.builds.map((build) => build.hfRepo)));
     for (const entry of sysOne) expect(chatRepos.has(entry.builds[0].hfRepo)).toBe(false);

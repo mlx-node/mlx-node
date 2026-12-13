@@ -78,6 +78,7 @@ import { SchemaBuilder } from './schema-builder';
 
 export interface BatchViewProps {
   mode: SystemOneMode;
+  supportsDecisionImages?: boolean;
   modelName: string | null;
   fields: readonly FieldDraft[];
   clefQuestions: readonly ClefQuestionDraft[];
@@ -199,6 +200,7 @@ interface ComputedRowMeta {
 /** System One Batch Evaluation Studio: multi-case execution, live threshold routing, agreement scoring, and CSV/JSON import/export. */
 export function BatchView({
   mode,
+  supportsDecisionImages = false,
   modelName,
   fields,
   clefQuestions,
@@ -222,6 +224,7 @@ export function BatchView({
   onClefQuestionsChange,
   onSaveSpec,
 }: BatchViewProps): ReactElement {
+  const allowMedia = mode === 'extract' || supportsDecisionImages;
   const [filter, setFilter] = useState<FilterMode>('all');
   const [samplesOpen, setSamplesOpen] = useState(false);
   const [importOpen, setImportOpen] = useState(false);
@@ -482,6 +485,10 @@ export function BatchView({
 
     for (const file of incoming) {
       const mime = normalizeMediaMime(file);
+      if (mode === 'decide' && !mime.startsWith('image/')) {
+        errors.push(`"${file.name}" must be a PNG, JPEG or WebP image.`);
+        continue;
+      }
       if (!ACCEPTED_MEDIA_MIME.has(mime)) {
         errors.push(`"${file.name}" is not a supported PNG, JPEG, WebP, or PDF file.`);
         continue;
@@ -1036,15 +1043,19 @@ export function BatchView({
             onChange={(e) => void handleTextFileUpload(e)}
             aria-label="Upload CSV, JSONL, JSON, or text file"
           />
-          {mode === 'extract' ? (
+          {allowMedia ? (
             <input
               ref={mediaFileInputRef}
               type="file"
               className={styles.hiddenInput}
-              accept="image/png,image/jpeg,image/webp,application/pdf"
+              accept={
+                mode === 'extract'
+                  ? 'image/png,image/jpeg,image/webp,application/pdf'
+                  : 'image/png,image/jpeg,image/webp'
+              }
               multiple
               onChange={(e) => void handleMediaFilesUpload(e)}
-              aria-label="Upload images or PDFs as batch cases"
+              aria-label={mode === 'extract' ? 'Upload images or PDFs as batch cases' : 'Upload images as batch cases'}
             />
           ) : null}
 
@@ -1060,10 +1071,10 @@ export function BatchView({
                 <FileUp size={13} strokeWidth={1.75} aria-hidden="true" />
                 Pick CSV / JSONL / JSON
               </Button>
-              {mode === 'extract' ? (
+              {allowMedia ? (
                 <Button type="button" variant="secondary" size="sm" onClick={() => mediaFileInputRef.current?.click()}>
                   <ImagePlus size={13} strokeWidth={1.75} aria-hidden="true" />
-                  Pick images / PDFs (1 row each)
+                  {mode === 'extract' ? 'Pick images / PDFs (1 row each)' : 'Pick images (1 row each)'}
                 </Button>
               ) : null}
             </div>
@@ -1461,15 +1472,20 @@ export function BatchView({
                 <span className={styles.drawerSectionLabel}>
                   {mode === 'decide' ? 'Situation / Context' : 'Source input'}
                 </span>
-                {mode === 'extract' ? (
+                {allowMedia ? (
                   <MediaDropzone
+                    allowPdf={mode === 'extract'}
                     attachments={drawerRow.attachments}
                     onChange={(next) => updateRow(drawerRow.id, { attachments: next })}
                     text={drawerRow.stateText}
                     onTextChange={(next) => updateRow(drawerRow.id, { stateText: next })}
                     onClear={() => updateRow(drawerRow.id, { stateText: '', attachments: [] })}
                     disabled={running}
-                    placeholder="Paste text, or drop / paste an image or PDF…"
+                    placeholder={
+                      mode === 'extract'
+                        ? 'Paste text, or drop / paste an image or PDF…'
+                        : 'Paste text or JSON, or drop an image…'
+                    }
                   />
                 ) : (
                   <textarea

@@ -529,12 +529,12 @@ impl JointHead {
     /// `[vocab, hidden]` table.
     fn group_mean_embeds(
         &self,
-        output: &LinearProj,
+        lookup: impl FnOnce(&[u32]) -> Result<MxArray>,
         ids: &[u32],
         lengths: &[usize],
         dtype: DType,
     ) -> Result<MxArray> {
-        let embeds = output.take_dequantized_rows(ids)?;
+        let embeds = lookup(ids)?;
         let mut offset = 0;
         let spans: Vec<(usize, usize)> = lengths
             .iter()
@@ -598,6 +598,15 @@ impl JointHead {
         record: &EncodedRecord,
         output: &LinearProj,
     ) -> Result<Vec<Vec<f64>>> {
+        self.forward_with_rows(hidden, record, |ids| output.take_dequantized_rows(ids))
+    }
+
+    pub(crate) fn forward_with_rows(
+        &self,
+        hidden: &MxArray,
+        record: &EncodedRecord,
+        lookup: impl FnOnce(&[u32]) -> Result<MxArray>,
+    ) -> Result<Vec<Vec<f64>>> {
         let target_dtype = self.w("hidden_norm.weight").dtype()?;
         let hidden = if hidden.dtype()? == target_dtype {
             hidden.clone()
@@ -641,7 +650,7 @@ impl JointHead {
                 option_lengths.push(end - start);
             }
         }
-        let lexical = self.group_mean_embeds(output, &option_ids_flat, &option_lengths, dtype)?;
+        let lexical = self.group_mean_embeds(lookup, &option_ids_flat, &option_lengths, dtype)?;
         // Option→question gather index, reused by the projection and scoring.
         let mut question_index: Vec<u32> = Vec::with_capacity(option_spans.len());
         let counts: Vec<u32> = record

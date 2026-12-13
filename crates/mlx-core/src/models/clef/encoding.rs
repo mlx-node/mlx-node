@@ -10,6 +10,8 @@ use serde_json::Value;
 #[serde(deny_unknown_fields)]
 pub struct Request {
     pub state: Value,
+    #[serde(default, deserialize_with = "images")]
+    pub images: Vec<Value>,
     #[serde(rename = "model")]
     pub _model: Option<String>,
     #[serde(deserialize_with = "ordered_questions")]
@@ -23,6 +25,14 @@ pub struct Question {
     pub kind: String,
     pub instructions: Option<Value>,
     pub criteria: Option<Value>,
+}
+
+fn images<'de, D: Deserializer<'de>>(d: D) -> std::result::Result<Vec<Value>, D::Error> {
+    let images = Vec::<Value>::deserialize(d)?;
+    if !(1..=4).contains(&images.len()) {
+        return Err(serde::de::Error::custom("expected 1 to 4 images"));
+    }
+    Ok(images)
 }
 
 // Value's sorted object map must NOT reorder the question sequence. Parsing
@@ -190,6 +200,18 @@ pub fn encode(
     tokenize: impl Fn(&[String]) -> Result<Vec<Vec<u32>>>,
     max_length: usize,
 ) -> Result<EncodedRecord> {
+    if !request.images.is_empty() {
+        return Err(invalid("images require Clef-2"));
+    }
+    encode_with_images(request, tokenize, max_length, &[])
+}
+
+pub fn encode_with_images(
+    request: &Request,
+    tokenize: impl Fn(&[String]) -> Result<Vec<Vec<u32>>>,
+    max_length: usize,
+    image_counts: &[usize],
+) -> Result<EncodedRecord> {
     if request.questions.is_empty() {
         return Err(invalid("questions must not be empty"));
     }
@@ -283,6 +305,16 @@ pub fn encode(
         });
     }
     let mut prefix = encoded[prefix_mark].clone();
+    // Clef-2 uses Qwen4 media delimiters and an independent newline
+    // after the last image. Budget the complete runs before truncating state.
+    for &count in image_counts {
+        prefix.push(248053);
+        prefix.extend(std::iter::repeat_n(248056, count));
+        prefix.push(248054);
+    }
+    if !image_counts.is_empty() {
+        prefix.push(198);
+    }
     let suffix = &encoded[suffix_mark];
     let mut state = encoded[state_mark].clone();
     let fixed = prefix.len() + schema_len + suffix.len();
@@ -310,4 +342,12 @@ pub fn encode(
         input_ids: prefix,
         questions,
     })
+}
+
+pub(crate) fn response(record: &EncodedRecord, probabilities: Vec<Vec<f64>>) -> Result<String> {
+    let rows: Vec<_> = record.questions.iter().zip(probabilities).map(|(q,p)| serde_json::json!({"id":q.id,"type":q.kind,"options":q.option_ids,"probabilities":p})).collect();
+    serde_json::to_string(
+        &serde_json::json!({"questions":rows,"input_tokens":record.input_ids.len()}),
+    )
+    .map_err(|e| Error::from_reason(e.to_string()))
 }

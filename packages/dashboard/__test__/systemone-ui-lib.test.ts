@@ -2,6 +2,8 @@ import { describe, expect, it } from 'vite-plus/test';
 
 import {
   buildAutoDetectPayload,
+  buildClefPayload,
+  createEmptyClefQuestion,
   buildCurlCommand,
   buildNodeSdkSnippet,
   buildPythonSnippet,
@@ -21,6 +23,25 @@ import {
   type DecisionPolicy,
   type MediaAttachment,
 } from '../ui/src/lib/system-one.js';
+
+it('embeds images in a Clef-2 decision while preserving JSON state and rotation', () => {
+  const image: MediaAttachment = {
+    kind: 'image',
+    id: 'a',
+    name: 'photo.png',
+    contentType: 'image/png',
+    sizeBytes: 3,
+    base64: 'AAAA',
+    dataUrl: 'data:image/png;base64,AAAA',
+    rotation: 90,
+  };
+  const questions = [createEmptyClefQuestion('noul', 'visible')];
+  const payload = buildClefPayload({ stateText: '{"page":1}', questions, attachments: [image] });
+  expect(payload.state).toEqual({ page: 1 });
+  expect(payload.images).toEqual([{ content_type: 'image/png', base64: 'AAAA', rotation: 90 }]);
+  expect(payload.questions).toMatchObject({ visible: { type: 'noul' } });
+  expect(buildClefPayload({ stateText: 'text', questions })).not.toHaveProperty('images');
+});
 
 describe('scanNumbersInText', () => {
   it('parses integers, negative values, decimals, and comma-grouped numbers', () => {

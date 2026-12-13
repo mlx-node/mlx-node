@@ -1,5 +1,7 @@
+import { execFileSync } from 'node:child_process';
 import { readFileSync, existsSync, mkdirSync, mkdtempSync, readdirSync, renameSync, rmSync, statSync } from 'node:fs';
 import { dirname, join, resolve } from 'node:path';
+import { fileURLToPath } from 'node:url';
 import { parseArgs } from 'node:util';
 
 import { convertModel, convertForeignWeights, convertGgufToSafetensors, preflightMuseDflashGguf } from '@mlx-node/core';
@@ -202,6 +204,9 @@ Quantization Arguments:
                         quant_predicate.
 
   --q-recipe <string>   Per-layer mixed-bit quantization recipe
+                        Clef-2 BF16 to GGUF: UD-Q6_K or UD-Q4_K_XL
+                        Requires Python 3 + NumPy and GGML_BASE_LIBRARY pointing
+                        to libggml-base. Optional GGUF --imatrix-path needs gguf.
                         Options: mixed_2_6, mixed_3_4, mixed_3_6, mixed_4_6, qwen3_5, unsloth, nvidia
                         "unsloth" defaults to 3-bit base (gate/up=3b, down=4b,
                         embed=5b, lm_head=6b, attn q/k/v=5b+AWQ,
@@ -310,6 +315,7 @@ Examples:
   mlx convert -i .cache/models/qwen3-asr-1.7b-hf -o .cache/models/qwen3-asr-1.7b-mlx-mxfp4 -q --q-mode mxfp4
   mlx convert -i .cache/models/Qwen3.5-35B-A3B-FP8 -o .cache/models/Qwen3.5-35B-A3B-4bit -m qwen3_5_moe -q --q-bits 4
   mlx convert -m pp-lcnet-ori -i .cache/models/PP-LCNet -o ./models/PP-LCNet_x1_0_doc_ori/
+  mlx convert -i models/clef-2 -o models/clef-2-ud-q6_k -q --q-recipe UD-Q6_K
   mlx convert -i model.gguf -o ./models/converted-mlx
   mlx convert -i model-BF16.gguf -o ./models/converted-4bit -q --q-bits 4
   mlx convert -i model-BF16.gguf -o ./models/mixed-4-6 -q --q-recipe mixed_4_6
@@ -359,6 +365,32 @@ export async function run(argv: string[]) {
   const inputPath = resolve(args.input);
   const outputDir = resolve(args.output);
   const verbose = args.verbose!;
+
+  const recipe = args['q-recipe']?.toUpperCase();
+  if (recipe === 'UD-Q6_K' || recipe === 'UD-Q4_K_XL') {
+    if (
+      !args.quantize ||
+      args.dtype ||
+      args['q-bits'] ||
+      args['q-group-size'] ||
+      args['q-mode'] ||
+      args['q-mxfp'] ||
+      args['q-mtp'] ||
+      args['gguf-kquant'] ||
+      args.mmproj ||
+      args.draft ||
+      args['config-dir'] ||
+      (args['model-type'] && args['model-type'] !== 'clef')
+    ) {
+      throw new Error('Clef-2 recipes require -q and a BF16 input directory. The tensor formats are fixed.');
+    }
+    const script = fileURLToPath(new URL('../../scripts/clef2.py', import.meta.url));
+    const matrix = args['imatrix-path'] ? ['--imatrix', resolve(args['imatrix-path'])] : [];
+    execFileSync(process.env.PYTHON ?? 'python3', [script, inputPath, outputDir, recipe, ...matrix], {
+      stdio: 'inherit',
+    });
+    return;
+  }
 
   const parsePositiveInt = (flag: string, raw?: string): number | undefined => {
     if (raw === undefined) return undefined;

@@ -8,6 +8,7 @@ import type { ChatConfig } from '@mlx-node/core';
 
 import { isDraftOnlyConfig, isDraftOnlyDirectory } from './draft-companion.js';
 import {
+  matchFamily,
   launchPresetFor,
   familyTraitsFor,
   NON_GENERATIVE_FAMILY_IDS,
@@ -142,6 +143,15 @@ async function hasRegularFile(path: string): Promise<boolean> {
   } catch {
     return false;
   }
+}
+
+async function hasClef2Tokenizer(dir: string): Promise<boolean> {
+  return (
+    (await hasRegularFile(join(dir, 'tokenizer.json'))) ||
+    ((await hasRegularFile(join(dir, 'tokenizer_config.json'))) &&
+      ((await hasRegularFile(join(dir, 'tiktoken.model'))) ||
+        (!!process.env.MLX_CLEF2_TIKTOKEN_PATH && (await hasRegularFile(process.env.MLX_CLEF2_TIKTOKEN_PATH)))))
+  );
 }
 
 async function hasGgufAssets(modelDir: string, onIoFailure?: (error: unknown) => void): Promise<boolean> {
@@ -1231,7 +1241,11 @@ export async function discoverLocalChatModels(
     // ignore config.json; Gemma4 looks for the projector only when config.json declares a vision tower
     // (gemma4_native_preflight).
     let supportsImages: boolean;
-    if (modelType === 'clef') supportsImages = false;
+    if (modelType === 'clef')
+      supportsImages =
+        nonEmptyRecord(metadata.config) &&
+        matchFamily(metadataRoot, metadata.config) === 'qwen4_exp' &&
+        nonEmptyRecord(metadata.config.vision_config);
     else if (format === 'gguf' && modelType === 'qwen3_5_moe') supportsImages = false;
     else if (format === 'gguf' && modelType === 'qwen3_5') supportsImages = await hasSiblingMmprojGguf(metadataRoot);
     else if (format === 'gguf' && modelType === 'qwen4_exp')
@@ -1310,12 +1324,19 @@ export async function discoverLocalChatModels(
       // promoted by sibling `clair_head.{safetensors,config.json}` assets.
       // Validate filename and header against the Qwen3.5 backbone policy, then
       // register under the promoted `clairic` family.
-      const ggufPolicyModelType: ModelType = modelType === 'clairic' ? 'qwen3_5' : modelType;
+      let ggufMetadata = await readGgufDiscoveryMetadata(canonical);
+      // Clef-2 bundles use Qwen4 GGUF tensor names plus the two HF head sidecars.
+      const ggufPolicyModelType: ModelType =
+        modelType === 'clairic'
+          ? 'qwen3_5'
+          : modelType === 'clef' && ggufMetadata.architecture === 'qwen4exp'
+            ? 'qwen4_exp'
+            : modelType;
+      if (modelType === 'clef' && ggufPolicyModelType === 'qwen4_exp' && !(await hasClef2Tokenizer(assetsRoot))) return;
       const family = familyDataFor(ggufPolicyModelType);
       if (!supportedGgufName(name, ggufPolicyModelType)) return;
       // A sibling config must agree with the target header, never a projector
       // or a legacy non-dense `qwen3` GGUF that the dense Qwen3 loader rejects.
-      let ggufMetadata = await readGgufDiscoveryMetadata(canonical);
       if (ggufMetadata.architecture === 'qwen3' && !ggufMetadata.isQwen3NonDense && path !== canonical) {
         ggufMetadata = await readGgufDiscoveryMetadata(path);
       }
@@ -1470,8 +1491,10 @@ export async function discoverLocalChatModels(
         }
         throw err;
       }
-      if (modelType === 'qwen4_exp') {
-        const config = await readModelConfig(full);
+      const decisionConfig = modelType === 'clef' ? await readModelConfig(full) : undefined;
+      if (modelType === 'qwen4_exp' || (decisionConfig && matchFamily(full, decisionConfig) === 'qwen4_exp')) {
+        if (decisionConfig && !(await hasClef2Tokenizer(full))) continue;
+        const config = decisionConfig ?? (await readModelConfig(full));
         const shards = await resolveSupportedQwen4SafetensorsShards(full, config);
         if (shards === null) {
           if (debug) console.warn(`[mlx] skip ${full}: qwen4_exp directory has no supported safetensors weights`);

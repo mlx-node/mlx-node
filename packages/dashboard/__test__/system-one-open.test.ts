@@ -54,11 +54,22 @@ afterEach(() => {
   rmSync(root, { recursive: true, force: true });
 });
 
-/** The System One models the core lists for the four catalog folders: GGUF ids are file names. */
+/** The System One models the core lists for the catalog folders: GGUF ids are file names. */
 function systemOneModels(): SystemOneModelInfo[] {
   return [
     systemOneModel(join(modelsDir, 'clairic-flash-gguf'), 'Clairic-Flash-UD-Q4_K_XL.gguf', 'UD-Q4_K_XL', 'clairic'),
     systemOneModel(join(modelsDir, 'clairic-gguf'), 'Clairic-UD-Q4_K_XL.gguf', 'UD-Q4_K_XL', 'clairic'),
+    {
+      id: 'clef-2',
+      name: 'clef-2',
+      path: join(modelsDir, 'clef-2'),
+      modelType: 'clef',
+      format: 'mlx',
+      variant: 'BF16',
+      supportsImages: true,
+      contextWindow: 16384,
+      resident: false,
+    },
     // A CLI folder with two builds of CLEF Flash.
     systemOneModel(join(modelsDir, 'clef-flash-gguf'), 'Clef-Flash-Q4_K_M.gguf', 'Q4_K_M', 'clef'),
     systemOneModel(join(modelsDir, 'clef-flash-gguf'), 'Clef-Flash-Q8_0.gguf', 'Q8_0', 'clef'),
@@ -146,6 +157,7 @@ describe('Open on a System One card', () => {
     ['Clairic (27B)', 'clairic-gguf', 'clairic-gguf', 'UD-Q4_K_XL', 'Clairic-UD-Q4_K_XL', 'extract'],
     // The folder holds two builds: the card's build picks its file.
     ['CLEF Flash (9B)', 'clef-flash-gguf', 'clef-flash-gguf', 'Q8_0', 'Clef-Flash-Q8_0', 'decide'],
+    ['Clef-2 (35B-A3B)', 'clef-2', 'clef-2', 'BF16', 'clef-2', 'decide'],
     // The second build of a CLEF entry, in the folder with the suffix.
     ['CLEF (27B)', 'clef-gguf', 'clef-gguf-q4_k_m', 'Q4_K_M', 'Clef-Q4_K_M', 'decide'],
   ])('%s opens its model in its mode', async (_label, entrySlug, buildSlug, build, id, mode) => {
@@ -156,9 +168,36 @@ describe('Open on a System One card', () => {
       'Clef-Flash-Q8_0.gguf': ggufHeader('clef'),
     });
     plant('clef-gguf-q4_k_m', { 'Clef-Q4_K_M.gguf': ggufHeader('clef') });
+    plant('clef-2', {
+      'config.json': JSON.stringify({
+        model_type: 'qwen4_moe',
+        text_config: { hidden_size: 2048 },
+        vision_config: { hidden_size: 1152 },
+      }),
+      'model.safetensors': 'w',
+      'joint_head_config.json': '{}',
+      'joint_head.safetensors': 'w',
+      'tokenizer_config.json': '{}',
+      'tiktoken.model': 'ranks',
+    });
     const href = await openLink(entrySlug, buildSlug);
     expect(href).toBe(`/system-one?model=${buildSlug}&build=${build}`);
     expect(await openAt(href)).toEqual({ mode, model: id });
+  });
+
+  it('offers image inputs for Clef-2 in Single and Batch without offering PDFs', async () => {
+    expect(await openAt('/system-one?model=clef-2&build=BF16')).toEqual({ mode: 'decide', model: 'clef-2' });
+    const root = mounted!.container;
+    const accepted = 'image/png,image/jpeg,image/webp';
+    expect(root.querySelector('input[aria-label="Attach images"]')?.getAttribute('accept')).toBe(accepted);
+    root.querySelector<HTMLButtonElement>('[aria-label="Workspace mode"] [data-value="batch"]')!.click();
+    const importButton = () =>
+      Array.from(root.querySelectorAll('button')).find((el) => el.textContent?.trim() === 'Import');
+    await waitFor(() => importButton() !== undefined);
+    importButton()!.click();
+    const media = () => root.querySelector('input[aria-label="Upload images as batch cases"]');
+    await waitFor(() => media() !== null);
+    expect(media()?.getAttribute('accept')).toBe(accepted);
   });
 
   it('matches a model id before a folder name, and a folder only with the build of its file', () => {
@@ -207,16 +246,16 @@ describe('the System One drawer and the empty card while they load', () => {
     mounted = await renderPage(createElement(MemoryRouter, null, createElement(Both)), (text) =>
       text.includes('Install a System One model to get started'),
     );
-    await waitFor(() => placeholders().card === 4);
-    expect(placeholders()).toEqual({ card: 4, drawer: 4 });
+    await waitFor(() => placeholders().card === 5);
+    expect(placeholders()).toEqual({ card: 5, drawer: 5 });
     const text = document.body.textContent ?? '';
     expect(text).toContain('Download Clairic models for extraction and CLEF models for decisions to this Mac.');
     expect(text).toContain('CLEF models answer yes/no, choice and score questions.');
     held.release();
-    await waitFor(() => document.querySelectorAll('#empty-card [data-model]').length === 4);
+    await waitFor(() => document.querySelectorAll('#empty-card [data-model]').length === 5);
     expect(
       [...document.querySelectorAll('#empty-card [data-model]')].map((card) => card.getAttribute('data-model')),
-    ).toEqual(['clairic-flash-gguf', 'clairic-gguf', 'clef-flash-gguf', 'clef-gguf']);
+    ).toEqual(['clairic-flash-gguf', 'clairic-gguf', 'clef-flash-gguf', 'clef-gguf', 'clef-2']);
   });
 
   it('shows two placeholders before the catalog answers', async () => {
@@ -227,11 +266,28 @@ describe('the System One drawer and the empty card while they load', () => {
     );
     expect(placeholders()).toEqual({ card: 2, drawer: 2 });
     held.release();
-    await waitFor(() => document.querySelectorAll('#empty-card [data-model]').length === 4);
+    await waitFor(() => document.querySelectorAll('#empty-card [data-model]').length === 5);
   });
 });
 
 describe('systemOneModelBases catalog slug matching', () => {
+  it('groups both local Clef-2 conversions with BF16 and selects the requested variant', () => {
+    const models = systemOneModels();
+    for (const variant of ['UD-Q6_K', 'UD-Q4_K_XL']) {
+      models.push({
+        ...systemOneModel(join(modelsDir, `clef-2-${variant.toLowerCase()}`), `Clef-2-${variant}.gguf`, variant),
+        supportsImages: true,
+      });
+    }
+    const group = systemOneModelBases(models, 'Clef-2-UD-Q6_K', false, catalogWithState(modelsDir)).find(
+      (b) => b.base === 'Clef-2',
+    );
+    expect(group?.variants.map((v) => v.label)).toEqual(['BF16', 'UD-Q4_K_XL', 'UD-Q6_K']);
+    expect(group?.facts).toContain('Vision');
+    expect(group?.preselect).toBe('Clef-2-UD-Q6_K');
+    expect(group?.recommended).toBe(true);
+  });
+
   it('matches System One catalog metadata via parent and grandparent GGUF directory slugs from model.path', () => {
     const catalog = catalogWithState(modelsDir);
     const models: SystemOneModelInfo[] = [

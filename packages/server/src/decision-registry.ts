@@ -18,7 +18,15 @@ interface Binding extends ModelAdmissionLane {
   begun: number;
   lastSettleAt: number;
   tail: Promise<void>;
+  onIdle?: () => void;
 }
+function finishIfIdle(binding: Binding): void {
+  if (binding.pending !== 0 || binding.active !== 0 || !binding.onIdle) return;
+  const finish = binding.onIdle;
+  delete binding.onIdle;
+  finish();
+}
+
 export interface DecisionEntry {
   id: string;
   created: number;
@@ -79,6 +87,7 @@ export class DecisionRegistry {
         if (!state.released && !state.consumed) {
           state.released = true;
           binding.pending--;
+          finishIfIdle(binding);
         }
       },
     };
@@ -107,13 +116,23 @@ export class DecisionRegistry {
     } else if (binding.identity === undefined && opts?.identity !== undefined) {
       binding.identity = opts.identity;
     }
+    delete binding.onIdle;
     this.entries.set(name, { id: name, created: Math.floor(Date.now() / 1000), binding });
   }
   get(name: string): SystemOneModel | undefined {
     return this.entries.get(name)?.binding.model;
   }
-  unregister(name: string): boolean {
-    return this.entries.delete(name);
+  unregister(name: string, onIdle?: (model: SystemOneModel) => void): boolean {
+    const binding = this.entries.get(name)?.binding;
+    if (!binding) return false;
+    this.entries.delete(name);
+    // Aliases, pre-dispatch permits and admitted requests share ownership.
+    // Re-registering the same instance cancels a pending teardown.
+    if (onIdle && ![...this.entries.values()].some((entry) => entry.binding === binding)) {
+      binding.onIdle = () => onIdle(binding.model);
+      finishIfIdle(binding);
+    }
+    return true;
   }
   list(): { id: string; object: string; created: number; owned_by: string }[] {
     return [...this.entries.values()].map((e) => ({
@@ -193,6 +212,7 @@ export class DecisionRegistry {
         if (!released) {
           released = true;
           binding.pending--;
+          finishIfIdle(binding);
         }
       },
       async run<T>(fn: () => Promise<T>, signal?: AbortSignal): Promise<T> {
@@ -233,6 +253,7 @@ export class DecisionRegistry {
           // A cancelled waiter must not let its successor overtake the
           // still-running predecessor.
           void previous.then(finish);
+          finishIfIdle(binding);
         }
       },
     };

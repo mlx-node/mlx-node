@@ -70,3 +70,30 @@ mod reference_tests {
         }
     }
 }
+
+#[test]
+fn clef2_images_are_contiguous_and_never_truncated() {
+    use mlx_core::models::clef::encoding::encode_with_images;
+    let req: Request = serde_json::from_str(
+        r#"{"state":"abc","images":["a","b"],"questions":{"q":{"type":"noul"}}}"#,
+    )
+    .unwrap();
+    let tokenize = |frags: &[String]| {
+        Ok(frags
+            .iter()
+            .map(|s| s.chars().map(u32::from).collect())
+            .collect())
+    };
+    assert!(encode(&req, tokenize, 16384).is_err());
+    let full = encode_with_images(&req, tokenize, 16384, &[1, 2]).unwrap();
+    let run = [248053, 248056, 248054, 248053, 248056, 248056, 248054, 198];
+    let start = full
+        .input_ids
+        .windows(run.len())
+        .position(|w| w == run)
+        .unwrap();
+    assert_eq!(full.input_ids[start + run.len()], 97);
+    let short = encode_with_images(&req, tokenize, full.input_ids.len() - 3, &[1, 2]).unwrap();
+    assert_eq!(short.questions[0].span.0 + 3, full.questions[0].span.0);
+    assert!(encode_with_images(&req, tokenize, full.input_ids.len() - 4, &[1, 2]).is_err());
+}

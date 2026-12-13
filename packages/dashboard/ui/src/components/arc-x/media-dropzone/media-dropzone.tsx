@@ -44,6 +44,7 @@ export interface MediaDropzoneProps {
   placeholder?: string;
   /** Allow dropping/pasting/attaching images & PDFs. Defaults to true. */
   allowMedia?: boolean;
+  allowPdf?: boolean;
   onClear?: () => void;
 }
 
@@ -69,6 +70,7 @@ export function MediaDropzone({
   textId,
   placeholder,
   allowMedia = true,
+  allowPdf = true,
   onClear,
 }: MediaDropzoneProps): ReactElement {
   const inputRef = useRef<HTMLInputElement | null>(null);
@@ -95,6 +97,10 @@ export function MediaDropzone({
         break;
       }
       const mime = normalizeMime(file);
+      if (!allowPdf && mime === 'application/pdf') {
+        errors.push('This model accepts only PNG, JPEG and WebP images.');
+        continue;
+      }
       if (!ACCEPTED_MIME.has(mime)) {
         errors.push(`"${file.name}" is not a supported PNG, JPEG, WebP, or PDF file.`);
         continue;
@@ -176,7 +182,9 @@ export function MediaDropzone({
 
   const summaryCopy =
     attachments.length === 0
-      ? 'Drop images or PDF (up to 4, 8 MB max)'
+      ? allowPdf
+        ? 'Drop images or PDF (up to 4, 8 MB max)'
+        : 'Drop images (up to 4, 8 MB max)'
       : `${String(attachments.length)}/${String(CLAIRIC_MAX_IMAGES)} attached · ${formatBytes(totalBytes)} / 8 MB`;
 
   // The rows measure their place only when the list changes. A move of the page around them is not a layout change
@@ -274,11 +282,11 @@ export function MediaDropzone({
               ref={inputRef}
               type="file"
               className={styles.hiddenInput}
-              accept="image/png,image/jpeg,image/webp,application/pdf"
+              accept={allowPdf ? 'image/png,image/jpeg,image/webp,application/pdf' : 'image/png,image/jpeg,image/webp'}
               multiple
               disabled={disabled}
               onChange={handleInputChange}
-              aria-label="Attach images or PDFs"
+              aria-label={allowPdf ? 'Attach images or PDFs' : 'Attach images'}
             />
           ) : null}
 
@@ -310,7 +318,7 @@ export function MediaDropzone({
                     className={styles.attachBtn}
                   >
                     <Paperclip size={13} strokeWidth={1.75} aria-hidden="true" />
-                    {attachments.length > 0 ? 'Add file' : 'Attach image or PDF'}
+                    {attachments.length > 0 ? 'Add file' : allowPdf ? 'Attach image or PDF' : 'Attach image'}
                   </Button>
                   <span className={styles.copy}>
                     {attachments.length > 0
@@ -370,11 +378,11 @@ export function MediaDropzone({
           ref={inputRef}
           type="file"
           className={styles.hiddenInput}
-          accept="image/png,image/jpeg,image/webp,application/pdf"
+          accept={allowPdf ? 'image/png,image/jpeg,image/webp,application/pdf' : 'image/png,image/jpeg,image/webp'}
           multiple
           disabled={disabled}
           onChange={handleInputChange}
-          aria-label="Attach images or PDFs"
+          aria-label={allowPdf ? 'Attach images or PDFs' : 'Attach images'}
         />
         <span className={styles.prompt}>
           <Paperclip size={14} strokeWidth={1.75} className={styles.icon} aria-hidden="true" />

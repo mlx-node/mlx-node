@@ -75,7 +75,7 @@ describe('CLEF System One', () => {
     expect(listing.models.map((v: { name: string }) => v.name)).toEqual(['flash', 'alias']);
     expect((await fetch(`${base}/v1/systemone`)).status).toBe(405);
   });
-  it('rejects malformed and media requests before invoking native inference', async () => {
+  it('rejects malformed requests and invalid images before invoking native inference', async () => {
     const registry = new ModelRegistry();
     const native = model();
     registry.registerDecision('flash', native);
@@ -90,6 +90,27 @@ describe('CLEF System One', () => {
     }
     expect(native.decideRaw).not.toHaveBeenCalled();
   });
+  it('releases the last decision alias after its final lease and waits for disposal', async () => {
+    const registry = new ModelRegistry();
+    const dispose = vi.fn(async () => {});
+    const native = { ...model(), dispose };
+    registry.registerDecision('clef-2', native);
+    registry.registerDecision('alias', native);
+    registry.unregister('alias', { dispose: true });
+    const lease = registry.decisions.acquire('clef-2')!;
+    registry.unregister('clef-2', { dispose: true });
+    expect(dispose).not.toHaveBeenCalled();
+    registry.registerDecision('restored', native);
+    lease.release();
+    expect(dispose).not.toHaveBeenCalled();
+    const last = registry.decisions.acquire('restored')!;
+    registry.unregister('restored', { dispose: true });
+    expect(dispose).not.toHaveBeenCalled();
+    last.release();
+    await registry.settleModelDisposals();
+    expect(dispose).toHaveBeenCalledTimes(1);
+  });
+
   it('shares admission across aliases and re-registration and releases errors', async () => {
     const registry = new ModelRegistry({ maxQueueDepth: 1 });
     const native = model();

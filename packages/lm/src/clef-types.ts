@@ -1,4 +1,6 @@
-/** Text decision requests compatible with TypeSafe System One. */
+import type { ClairicImageInput } from './clairic-types.js';
+
+/** Joint decision requests compatible with TypeSafe System One. */
 export type ClefValue = null | boolean | number | string | ClefValue[] | { [key: string]: ClefValue };
 export type ClefQuestion =
   | { type: 'noul'; instructions?: ClefValue; criteria?: { true?: ClefValue; false?: ClefValue } }
@@ -6,6 +8,8 @@ export type ClefQuestion =
   | { type: 'score'; instructions?: ClefValue; criteria: ClefValue[] };
 export interface ClefRequest {
   state: ClefValue;
+  /** Clef-2 only. Embedded PNG, JPEG or WebP images. */
+  images?: ClairicImageInput[];
   questions: Record<string, ClefQuestion>;
 }
 export type ClefAnswer =
@@ -24,6 +28,7 @@ export interface ClefResult {
 }
 export interface DecisionModel {
   readonly kind: 'decision';
+  dispose?(): Promise<void>;
   /** Raw JSON retains the caller's question ordering. */
   decideRaw(request: string, options?: { signal?: AbortSignal }): Promise<ClefResult>;
 }
@@ -78,8 +83,27 @@ export function validateClefRequest(body: unknown): asserts body is ClefRequest 
   const object = (v: unknown): v is Record<string, unknown> => v !== null && typeof v === 'object' && !Array.isArray(v);
   if (!object(body) || !Object.hasOwn(body, 'state') || !object(body.questions))
     throw new Error('state and a questions object are required');
-  if (Object.keys(body).some((k) => !['state', 'questions', 'model'].includes(k)))
-    throw new Error('Unsupported CLEF field; images and video are not supported');
+  if (Object.keys(body).some((k) => !['state', 'questions', 'model', 'images'].includes(k)))
+    throw new Error('Unsupported CLEF field');
+  if (Object.hasOwn(body, 'images')) {
+    if (!Array.isArray(body.images) || body.images.length < 1 || body.images.length > 4)
+      throw new Error('Supply 1 to 4 images');
+    for (const image of body.images) {
+      if (typeof image === 'string' && /^data:image\/(png|jpe?g|webp);base64,.+/i.test(image)) continue;
+      if (
+        !object(image) ||
+        Object.keys(image).some((k) => !['base64', 'content_type', 'rotation'].includes(k)) ||
+        typeof image.base64 !== 'string' ||
+        !image.base64 ||
+        typeof image.content_type !== 'string' ||
+        !['image/jpeg', 'image/jpg', 'image/png', 'image/webp'].includes(image.content_type) ||
+        (image.rotation !== undefined &&
+          (typeof image.rotation !== 'number' || ![0, 90, 180, 270].includes(image.rotation)))
+      ) {
+        throw new Error('Unsupported CLEF image, expected embedded PNG, JPEG or WebP');
+      }
+    }
+  }
   const questions = Object.values(body.questions);
   if (questions.length < 1 || questions.length > 256) throw new Error('Supply 1 to 256 questions');
   for (const q of questions) {

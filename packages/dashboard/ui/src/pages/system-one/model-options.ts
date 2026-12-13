@@ -11,6 +11,7 @@ const FAMILY_ORDER: Readonly<Record<string, number>> = {
   Clairic: 1,
   'CLEF Flash': 2,
   CLEF: 3,
+  'Clef-2': 4,
 };
 
 /** Strip a trailing parenthetical size tag such as `" (9B)"` from a catalog label, without regex. */
@@ -109,6 +110,8 @@ function classifySystemOneModel(model: SystemOneModelInfo): { base: string; vari
     ['clef-flash', 'CLEF Flash'],
     ['clef_flash', 'CLEF Flash'],
     ['clef flash', 'CLEF Flash'],
+    ['clef-2', 'Clef-2'],
+    ['clef_2', 'Clef-2'],
     ['clef', 'CLEF'],
   ];
 

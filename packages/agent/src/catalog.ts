@@ -571,6 +571,31 @@ export const MODEL_CATALOG: readonly CatalogEntry[] = [
       },
     ],
   },
+  {
+    label: 'Clef-2 (35B-A3B)',
+    description: 'Multimodal Qwen4 decisions for text, JSON and images',
+    category: 'systemone',
+    builds: [
+      {
+        id: 'BF16',
+        hfRepo: 'Cloudflare/clef-2',
+        // Name the required assets so an older install without the Qwen4 ranks
+        // offers Update even if the Hub revision has not changed.
+        globs: [
+          'model-*.safetensors',
+          'model.safetensors.index.json',
+          '*.json',
+          'joint_head.safetensors',
+          'joint_head_config.json',
+          'tokenizer_config.json',
+          'tiktoken.model',
+        ],
+        sizeGb: 113.9,
+        source: 'Cloudflare',
+        included: 'Vision and joint decision head included',
+      },
+    ],
+  },
 ];
 
 /**

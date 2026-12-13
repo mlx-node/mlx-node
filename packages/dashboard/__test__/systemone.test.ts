@@ -172,6 +172,7 @@ describe('catalogWithState category propagation', () => {
       'Brooooooklyn/Clairic-GGUF',
       'ggml-org/Clef-Flash-GGUF',
       'ggml-org/Clef-GGUF',
+      'Cloudflare/clef-2',
     ]);
     for (const item of items) {
       expect(item.category === 'chat' || item.category === 'systemone').toBe(true);

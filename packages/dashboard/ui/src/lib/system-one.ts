@@ -634,13 +634,7 @@ export function buildClairicPayload(params: {
     payload.state = params.stateText;
   }
 
-  const images = params.attachments
-    .filter((a) => a.kind === 'image')
-    .map((a) => ({
-      content_type: a.contentType,
-      base64: a.base64,
-      ...(a.rotation !== 0 ? { rotation: a.rotation } : {}),
-    }));
+  const images = embeddedImages(params.attachments);
   const documents = params.attachments
     .filter((a) => a.kind === 'pdf')
     .map((a) => ({
@@ -667,8 +661,19 @@ export function buildClairicPayload(params: {
   return payload;
 }
 
+function embeddedImages(attachments: readonly MediaAttachment[]) {
+  return attachments
+    .filter((a) => a.kind === 'image')
+    .map((a) => ({
+      content_type: a.contentType,
+      base64: a.base64,
+      ...(a.rotation !== 0 ? { rotation: a.rotation } : {}),
+    }));
+}
+
 /** Convert visual CLEF questions + state into a CLEF JSON payload. */
 export function buildClefPayload(params: {
+  attachments?: readonly MediaAttachment[];
   stateText: string;
   questions: readonly ClefQuestionDraft[];
 }): Record<string, unknown> {
@@ -704,7 +709,8 @@ export function buildClefPayload(params: {
     }
     questionsObj[name] = spec;
   }
-  return { state, questions: questionsObj };
+  const images = embeddedImages(params.attachments ?? []);
+  return { state, questions: questionsObj, ...(images.length ? { images } : {}) };
 }
 
 function scalarToText(value: unknown): string {
@@ -1357,13 +1363,7 @@ export function buildAutoDetectPayload(params: {
     },
   };
 
-  const images = params.attachments
-    .filter((a) => a.kind === 'image')
-    .map((a) => ({
-      content_type: a.contentType,
-      base64: a.base64,
-      ...(a.rotation !== 0 ? { rotation: a.rotation } : {}),
-    }));
+  const images = embeddedImages(params.attachments);
   const documents = params.attachments
     .filter((a) => a.kind === 'pdf')
     .map((a) => ({

@@ -2,6 +2,7 @@
 #![cfg_attr(not(test), deny(clippy::unwrap_used, clippy::expect_used))]
 
 pub mod auxiliary;
+pub(crate) mod clef;
 pub mod config;
 pub mod copy_history;
 pub mod decoder;

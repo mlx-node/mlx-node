@@ -596,7 +596,9 @@ impl Store {
     }
 
     pub(super) fn is_hot(&self, name: &str) -> bool {
-        is_hot(name) && !is_inline_mtp_tensor(name, self.inline_mtp_block)
+        is_hot(name)
+            && !is_inline_mtp_tensor(name, self.inline_mtp_block)
+            && !(self.decision_only && matches!(name, "output.weight" | "lm_head.weight"))
     }
 
     pub(super) fn is_fixed_projection(&self, name: &str, tensor: &Tensor) -> bool {

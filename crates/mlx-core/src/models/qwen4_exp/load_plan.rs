@@ -846,7 +846,7 @@ pub fn vision_reserve_bytes(c: &Config, inventory: &LoadInventory) -> u64 {
 
 /// [`plan_store_with_margin`] with `states` bytes beside the pool in the allowance.
 #[allow(clippy::too_many_arguments)]
-fn plan_lanes_with_margin(
+pub(super) fn plan_lanes_with_margin(
     label: &str,
     c: &Config,
     inventory: &LoadInventory,

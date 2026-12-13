@@ -989,6 +989,17 @@ export async function createInferenceHost(opts: InferenceHostOptions = {}): Prom
         // their HTTP service drained. Dispose every late resident even if one
         // capability's cleanup fails.
         let disposalError: unknown;
+        // Join idle decision threads before the MLX allocator shuts down.
+        // A forced close can leave a request holding the reader lock. Let
+        // its final lease trigger disposal without waiting on a writer lock.
+        try {
+          for (const { id } of server.registry.decisions.list()) {
+            server.registry.unregister(id, { dispose: true });
+          }
+          await server.registry.settleModelDisposals();
+        } catch (error) {
+          disposalError ??= error;
+        }
         for (const [kind, capability] of [
           ['audio', server.registry.audio],
           ['rerank', server.registry.rerank],

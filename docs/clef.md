@@ -1,10 +1,79 @@
 # CLEF decisions
 
 CLEF and CLEF Flash are text decision models built on the dense Qwen3.5/Qwen3.8
-backbone. They answer `noul` (yes/no probability), `choice`, and `score` questions
+backbone. [Clef-2](https://huggingface.co/Cloudflare/clef-2) uses the Qwen4-35B-A3B MoE backbone and accepts images as well as text and JSON. All three models answer `noul` (yes/no probability), `choice`, and `score` questions
 in one backbone pass. They are exposed separately from chat models.
 
-## Checkpoints
+## Clef-2
+
+Choose **Clef-2 (35B-A3B)** under **System One → Decide** or install
+the BF16 checkpoint with `mlx download model -m Cloudflare/clef-2 --output models/clef-2`. Keep the 33
+safetensors shards, index, config, `tiktoken.model`, `tokenizer_config.json`
+and both joint-head files together. Older downloads may lack `tiktoken.model`.
+Run the updated downloader again to complete them. For a read-only checkpoint,
+set `MLX_CLEF2_TIKTOKEN_PATH` to the original Qwen4 rank file. A managed
+install missing the ranks also offers **Update** in the model catalog.
+
+### Local GGUF conversion
+
+Use Python 3.10 or newer with NumPy and a llama.cpp build with the shared
+`ggml-base` library. Set `PYTHON` to the interpreter and `GGML_BASE_LIBRARY`
+to the shared library path if it is outside the system search path.
+Each command streams one bundle into a new directory.
+
+```sh
+mlx convert -i models/clef-2 -o models/clef-2-ud-q6_k -q --q-recipe UD-Q6_K
+mlx convert -i models/clef-2 -o models/clef-2-ud-q4_k_xl -q --q-recipe UD-Q4_K_XL
+```
+
+These recipes follow the per-tensor types in the corresponding
+[Unsloth Qwen4 splits](https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF).
+Layer numbers start at zero.
+
+| Tensor                | UD-Q6_K                          | UD-Q4_K_XL                       |
+| --------------------- | -------------------------------- | -------------------------------- |
+| Routed gate and up    | Q5_K through layer 15, then Q6_K | Q4_K through layer 23, then Q5_K |
+| Routed down           | Q6_K                             | Q5_K through layer 15, then Q6_K |
+| Token embeddings      | Q6_K                             | IQ4_NL                           |
+| PLE n-gram embeddings | Q8_0                             | IQ4_NL                           |
+| Output vocabulary     | Q8_0                             | Q6_K                             |
+
+The default conversion uses unweighted ggml quantization. An optional
+`--imatrix-path calibration.gguf` accepts a matching llama.cpp importance
+matrix and requires the Python `gguf` package. The original Unsloth
+calibration is not bundled. The vision encoder remains BF16 and the joint
+head is copied unchanged. The generation-only MTP head is omitted.
+
+Pass the bundle directory or its GGUF path to `ClefModel.load`. Keep the
+sidecars next to the GGUF. Discovery reads the Qwen4 backbone and joint-head
+assets together and routes both formats to Decide. The model runs chunked
+prefill once for all questions, mixes the hidden states, and gathers only
+the output-vocabulary rows referenced by options. It produces no generated
+tokens. The Qwen4 feature cache can reuse images across requests.
+
+In **Decide**, attach images to a single case or import one image per row
+in **Batch**. The optional `images` array accepts one to four embedded PNG, JPEG or WebP
+data URIs or objects with `content_type`, `base64` and optional clockwise
+`rotation` in 90-degree steps. Limits are 4 MiB per file and 8 MiB combined.
+The native Qwen4 processor caps each image at 256 merged tokens. Video input
+is unsupported.
+
+### Measure Decide through the local server
+
+After building the native addon and workspace packages, run this from the repository root.
+
+```sh
+vp exec oxnode packages/dashboard/scripts/clef2-live-smoke.ts .cache/models Clef-2-UD-Q4_K_XL 3
+```
+
+The script starts a private loopback server, checks the selected model, runs
+the same yes/no case three times, and closes the server. Each line reports
+whether the weights were resident, time from building the UI payload to
+the completed job (`elapsedMs`), the dashboard timer (`jobMs`), the server
+load time (`loadMs`), probability and token counts. The timer excludes app
+startup and rendering. The test skips the dashboard's run history.
+
+## CLEF and CLEF Flash checkpoints
 
 A checkpoint directory must contain the Qwen config, tokenizer, backbone weights,
 `joint_head_config.json`, and `joint_head.safetensors`. Model discovery identifies
@@ -187,13 +256,13 @@ Reference fixtures were generated outside this repository using Transformers and
 Cloudflare's reference implementation.
 These checks validate implementation behavior, not trained-model quality.
 
-This first implementation accepts text only, one unpadded request at a time,
+Decisions use one unpadded request at a time,
 with 1–256 questions, 1–255 choice options, and 2–10 score levels. The input limit
 is 16,384 tokens: state is truncated to preserve the complete question schema;
-a schema that cannot fit is rejected. Images and video are rejected. Prefix
-caching, cross-request batching, and packed output heads are unsupported.
+a schema and any images that cannot fit are rejected. CLEF and CLEF Flash
+accept text only. Prefix caching and cross-request batching are unsupported.
 
-Both released BF16 checkpoints passed real-weight acceptance against the Python
+The original CLEF and CLEF Flash BF16 checkpoints passed real-weight acceptance against the Python
 reference, including HTTP and TypeSafe SDK requests. This does
 not establish broad model quality or real-checkpoint quantization quality.
 Structured numeric values use the native JSON number representation;

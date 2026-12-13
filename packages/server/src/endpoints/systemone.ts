@@ -78,8 +78,8 @@ export async function handleSystemOne(
     } else {
       validateSystemOneClairicEnvelope(parsed);
       mode = 'extract';
-      imageCount = countMediaInputs(record);
     }
+    imageCount = countMediaInputs(record);
     modelName = record.model;
   } catch (error) {
     sendBadRequest(res, (error as Error).message);
