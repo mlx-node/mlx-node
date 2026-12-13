@@ -1,10 +1,7 @@
-import { type CSSProperties, type ReactElement, useEffect, useMemo, useRef } from 'react';
+import { type CSSProperties, type ReactElement, useMemo } from 'react';
 
 import { cn } from '../../../lib/cn';
-import { formatPercent } from '../../../lib/format';
-import type { ClairicSpan, MediaAttachment } from '../../../lib/system-one';
-import { EmptyState } from '../../arc/empty-state/empty-state';
-import { Tooltip } from '../../arc/tooltip/tooltip';
+import type { ClairicSpan } from '../../../lib/system-one';
 import styles from './span-highlighter.module.css';
 
 export interface HighlightSpanEntry {
@@ -17,11 +14,12 @@ export interface HighlightSpanEntry {
 export interface SpanHighlighterProps {
   text: string;
   entries: readonly HighlightSpanEntry[];
-  /** False before the first run: draft text is not evidence, so the view shows the empty state. */
-  hasResult: boolean;
-  focusedField: string | null;
-  onFocusField: (field: string | null) => void;
-  attachments?: readonly MediaAttachment[];
+  /** The field whose spans take the stronger tint and underline; null for none. */
+  activeField: string | null;
+  /** The pointer entered a span (its field) or left every span (null). */
+  onHoverField?: (field: string | null) => void;
+  /** A press on a span. */
+  onSelectField?: (field: string) => void;
   className?: string;
 }
 
@@ -83,151 +81,62 @@ function buildSegments(text: string, entries: readonly HighlightSpanEntry[]): Te
   return segments;
 }
 
-/** Interactive evidence view with color-coded span highlights, field filter legend, and optional attached images. */
+/**
+ * The request text as read-only evidence: each cited span rests at a faint tint of its field's color and flashes once
+ * when it mounts. The mark where a field's first span starts lists it in `data-link-to` (space separated) for `SourceLink`.
+ */
 export function SpanHighlighter({
   text,
   entries,
-  hasResult,
-  focusedField,
-  onFocusField,
-  attachments = [],
+  activeField,
+  onHoverField,
+  onSelectField,
   className,
 }: SpanHighlighterProps): ReactElement {
-  const containerRef = useRef<HTMLPreElement | null>(null);
   const withSpans = useMemo(() => entries.filter((e) => e.spans.length > 0), [entries]);
   const segments = useMemo(() => buildSegments(text, withSpans), [text, withSpans]);
-  const imageAttachments = attachments.filter((a) => a.kind === 'image');
-
-  useEffect(() => {
-    if (focusedField === null || containerRef.current === null) return;
-    const mark = containerRef.current.querySelector<HTMLElement>('[data-focused="true"]');
-    mark?.scrollIntoView({ block: 'nearest', behavior: 'smooth' });
-  }, [focusedField]);
-
-  if (!hasResult) {
-    return (
-      <EmptyState
-        title="No highlights yet"
-        description="Run an extraction on text to see where each answer came from."
-      />
-    );
-  }
-
-  const media =
-    imageAttachments.length > 0 ? (
-      <div
-        className={styles.mediaCol}
-        data-large={text.trim() === '' ? 'true' : undefined}
-        aria-label="Attached evidence images"
-      >
-        {imageAttachments.map((img) => (
-          <figure key={img.id} className={styles.mediaFrame}>
-            <div className={styles.mediaImgWrap}>
-              <img
-                src={img.dataUrl}
-                alt={img.name}
-                className={styles.mediaImg}
-                style={{ transform: `rotate(${String(img.rotation)}deg)` }}
-              />
-            </div>
-            <figcaption className={styles.mediaCaption}>
-              {img.name}
-              {img.rotation !== 0 ? ` · ${String(img.rotation)}°` : ''}
-            </figcaption>
-          </figure>
-        ))}
-      </div>
-    ) : null;
-
-  // The model returns positions in the request text only. A run with no text has nothing to mark.
-  if (text.trim() === '') {
-    if (media === null) {
-      return (
-        <EmptyState
-          title="No text to highlight"
-          description="This run had only an image or PDF. The model marks answers in text only."
-        />
-      );
+  /** Segment key -> the fields whose first span starts there, space separated. */
+  const firstOf = useMemo(() => {
+    const seen = new Set<string>();
+    const out = new Map<string, string>();
+    for (const seg of segments) {
+      const fresh = seg.hits.filter((hit) => !seen.has(hit.field)).map((hit) => hit.field);
+      if (fresh.length === 0) continue;
+      for (const field of fresh) seen.add(field);
+      out.set(seg.key, fresh.join(' '));
     }
-    return (
-      <div className={cn(styles.root, className)}>
-        <p className={styles.note}>
-          <strong>No text to highlight.</strong> This run had only an image. The model marks answers in text only.
-        </p>
-        {media}
-      </div>
-    );
-  }
+    return out;
+  }, [segments]);
 
   return (
     <div className={cn(styles.root, className)}>
-      {withSpans.length > 0 ? (
-        <div className={styles.legend} role="toolbar" aria-label="Filter highlights by field">
-          <button
-            type="button"
-            className={styles.legendBtn}
-            data-active={focusedField === null ? 'true' : undefined}
-            onClick={() => onFocusField(null)}
-          >
-            All highlights ({withSpans.length})
-          </button>
-          {withSpans.map((entry) => {
-            const active = focusedField === entry.field;
-            return (
-              <button
-                key={entry.field}
-                type="button"
-                className={styles.legendBtn}
-                style={{ '--c': entry.color } as CSSProperties}
-                data-active={active ? 'true' : undefined}
-                onClick={() => onFocusField(active ? null : entry.field)}
-              >
-                <span className={styles.swatch} aria-hidden="true" />
-                <span>{entry.field}</span>
-              </button>
-            );
-          })}
-        </div>
-      ) : (
+      {withSpans.length === 0 ? (
         <p className={styles.note}>
           <strong>No answer has a highlight.</strong> The model marks a value only when it finds the value at one place
-          in the text{imageAttachments.length > 0 ? ', so a value that is only in the image has none' : ''}.
+          in the text.
         </p>
-      )}
-
-      <div className={styles.split} data-has-media={imageAttachments.length > 0 ? 'true' : undefined}>
-        <pre ref={containerRef} className={styles.textBox} aria-label="Source text with highlighted spans">
-          {segments.map((seg) => {
-            if (seg.hits.length === 0) return <span key={seg.key}>{seg.text}</span>;
-            const focusedHit = focusedField !== null ? seg.hits.find((h) => h.field === focusedField) : undefined;
-            const primary = focusedHit ?? seg.hits[0]!;
-            const isDim = focusedField !== null && focusedHit === undefined;
-            const isFocused = focusedField !== null && focusedHit !== undefined;
-            const tipText = seg.hits
-              .map((h) =>
-                h.confidence !== undefined
-                  ? `${h.field} · ${formatPercent(h.confidence)} [${String(seg.start)}, ${String(seg.end)})`
-                  : `${h.field} [${String(seg.start)}, ${String(seg.end)})`,
-              )
-              .join(' | ');
-            return (
-              <Tooltip key={seg.key} content={tipText}>
-                <mark
-                  className={styles.mark}
-                  style={{ '--c': primary.color } as CSSProperties}
-                  data-dim={isDim ? 'true' : undefined}
-                  data-focused={isFocused ? 'true' : undefined}
-                  onClick={() => onFocusField(focusedField === primary.field ? null : primary.field)}
-                >
-                  {seg.text}
-                </mark>
-              </Tooltip>
-            );
-          })}
-        </pre>
-
-        {media}
-      </div>
+      ) : null}
+      <pre className={styles.sheet} aria-label="Source text with highlighted spans">
+        {segments.map((seg) => {
+          if (seg.hits.length === 0) return <span key={seg.key}>{seg.text}</span>;
+          const activeHit = activeField !== null ? seg.hits.find((h) => h.field === activeField) : undefined;
+          const primary = activeHit ?? seg.hits[0]!;
+          return (
+            <mark
+              key={seg.key}
+              className={styles.mark}
+              style={{ '--c': primary.color } as CSSProperties}
+              data-active={activeHit !== undefined ? '' : undefined}
+              data-link-to={firstOf.get(seg.key)}
+              onPointerEnter={onHoverField === undefined ? undefined : () => onHoverField(primary.field)}
+              onPointerLeave={onHoverField === undefined ? undefined : () => onHoverField(null)}
+              onClick={onSelectField === undefined ? undefined : () => onSelectField(primary.field)}
+            >
+              {seg.text}
+            </mark>
+          );
+        })}
+      </pre>
     </div>
   );
 }

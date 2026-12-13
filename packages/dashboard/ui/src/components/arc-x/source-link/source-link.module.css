@@ -1,0 +1,65 @@
+.root {
+  position: absolute;
+  inset: 0;
+  z-index: 2;
+  width: 100%;
+  height: 100%;
+  overflow: visible;
+  pointer-events: none;
+}
+
+.group {
+  opacity: 0;
+  transition: opacity var(--duration-instant) var(--ease-standard);
+}
+
+.group[data-on] {
+  opacity: 1;
+  transition: none;
+}
+
+.line {
+  fill: none;
+  stroke: currentColor;
+  stroke-width: 1.5;
+  stroke-linecap: round;
+  stroke-dasharray: 1;
+  stroke-dashoffset: 0;
+}
+
+.anchor,
+.anchorFar {
+  fill: currentColor;
+}
+
+.group[data-on] .line {
+  animation: link-draw var(--duration-standard) var(--ease-enter) both;
+}
+
+.group[data-on] .anchorFar {
+  animation: link-settle var(--duration-fast) var(--ease-enter) var(--duration-standard) both;
+}
+
+@keyframes link-draw {
+  from {
+    stroke-dashoffset: 1;
+  }
+}
+
+@keyframes link-settle {
+  from {
+    opacity: 0;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .group,
+  .group[data-on] {
+    transition: none;
+  }
+
+  .group[data-on] .line,
+  .group[data-on] .anchorFar {
+    animation: none;
+  }
+}
