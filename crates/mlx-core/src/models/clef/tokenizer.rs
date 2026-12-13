@@ -10,12 +10,12 @@ use std::{
     path::Path,
     sync::atomic::AtomicBool,
 };
-use tokenizers::{
-    OffsetReferential, OffsetType, PreTokenizedString, PreTokenizer, SplitDelimiterBehavior,
-    pre_tokenizers::split::{Split, SplitPattern},
-};
 
 const QWEN4_PRETOKENIZE_REGEX: &str = r"(?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\r\n\p{L}\p{N}]?[\p{L}\p{M}]+|\p{N}| ?[^\s\p{L}\p{M}\p{N}]+[\r\n]*|\s*[\r\n]+|\s+(?!\S)|\s+";
+/// Linear-time equivalent of [`QWEN4_PRETOKENIZE_REGEX`] with the trailing
+/// `|\s+(?!\S)|\s+` lookahead collapsed to `|\s+`; the 1-char lookahead
+/// backoff is applied in O(1) after each match without backtracking stack.
+const QWEN4_PRETOKENIZE_REGEX_LINEAR: &str = r"(?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\r\n\p{L}\p{N}]?[\p{L}\p{M}]+|\p{N}| ?[^\s\p{L}\p{M}\p{N}]+[\r\n]*|\s*[\r\n]+|\s+";
 
 /// Short pieces use the zero-heap linear BPE pass; longer single spans switch
 /// to the `O(N log N)` linked-list + min-heap queue to prevent quadratic blowup.
@@ -23,11 +23,17 @@ const BPE_LINEAR_THRESHOLD: usize = 64;
 const CANCEL_PIECE_STRIDE_MASK: usize = 0xFF;
 const CANCEL_HEAP_STRIDE_MASK: usize = 0xFFF;
 
+enum PreTokenizerRegex {
+    Qwen4Linear(regex::Regex),
+    Fancy(fancy_regex::Regex),
+}
+
 pub struct TiktokenTokenizer {
     ranks: HashMap<Vec<u8>, u32>,
+    max_token_bytes: usize,
     added_tokens: HashMap<String, u32>,
     added_regex: regex::Regex,
-    pre_tokenizer: Split,
+    pre_regex: PreTokenizerRegex,
     #[cfg(feature = "test-hooks")]
     vocab_size: usize,
 }
@@ -38,6 +44,8 @@ pub enum ClefTokenizer {
 }
 
 impl ClefTokenizer {
+    #[cfg(feature = "test-hooks")]
+    #[doc(hidden)]
     pub fn encode_batch_sync(
         &self,
         texts: &[String],
@@ -53,7 +61,7 @@ impl ClefTokenizer {
                     if let Some(flag) = cancelled {
                         super::check_cancel(flag)?;
                     }
-                    tok.encode_with_added(text, cancelled)
+                    tok.encode_with_added_bounded(text, None, cancelled)
                 })
                 .collect(),
             Self::Hf(tok) => {
@@ -71,13 +79,44 @@ impl ClefTokenizer {
         }
     }
 
+    #[cfg(feature = "test-hooks")]
+    #[doc(hidden)]
     pub fn encode_literal(&self, text: &str, cancelled: Option<&AtomicBool>) -> Result<Vec<u32>> {
+        self.encode_text_bounded(text, true, None, cancelled)
+    }
+
+    pub fn encode_text_bounded(
+        &self,
+        text: &str,
+        literal: bool,
+        max_tokens: Option<usize>,
+        cancelled: Option<&AtomicBool>,
+    ) -> Result<Vec<u32>> {
         if let Some(flag) = cancelled {
             super::check_cancel(flag)?;
         }
+        if text.is_empty() || max_tokens == Some(0) {
+            return Ok(Vec::new());
+        }
         match self {
-            Self::Tiktoken(tok) => tok.encode_literal(text, cancelled),
-            Self::Hf(tok) => crate::tokenizer::encode_literal_text(tok.inner(), text),
+            Self::Tiktoken(tok) => {
+                if literal {
+                    tok.encode_literal_bounded(text, max_tokens, cancelled)
+                } else {
+                    tok.encode_with_added_bounded(text, max_tokens, cancelled)
+                }
+            }
+            Self::Hf(tok) => {
+                let mut ids = if literal {
+                    crate::tokenizer::encode_literal_text(tok.inner(), text)?
+                } else {
+                    tok.encode_sync(text, Some(false))?
+                };
+                if let Some(limit) = max_tokens {
+                    ids.truncate(limit);
+                }
+                Ok(ids)
+            }
         }
     }
 
@@ -101,57 +140,200 @@ impl ClefTokenizer {
 }
 
 impl TiktokenTokenizer {
-    fn encode_ordinary(
+    fn encode_piece_bounded(
+        &self,
+        mut piece: &[u8],
+        max_tok_bytes: usize,
+        max_tokens: Option<usize>,
+        cancelled: Option<&AtomicBool>,
+        out: &mut Vec<u32>,
+    ) -> Result<bool> {
+        if piece.is_empty() {
+            return Ok(max_tokens.is_none_or(|limit| out.len() < limit));
+        }
+        if let Some(limit) = max_tokens {
+            let need = limit.saturating_sub(out.len());
+            if need == 0 {
+                return Ok(false);
+            }
+            // Bound single-match BPE scratch while guaranteeing >= `need`
+            // emitted tokens (plus 4 tokens of tail slack so the cut cannot
+            // perturb the first `need` tokens).
+            let cap = need
+                .saturating_add(4)
+                .saturating_mul(max_tok_bytes)
+                .max(4096);
+            if piece.len() > cap {
+                piece = &piece[..cap];
+            }
+            byte_pair_encode(piece, &self.ranks, out, cancelled)?;
+            if out.len() >= limit {
+                out.truncate(limit);
+                return Ok(false);
+            }
+            Ok(true)
+        } else {
+            byte_pair_encode(piece, &self.ranks, out, cancelled)?;
+            Ok(true)
+        }
+    }
+
+    fn encode_ordinary_bounded(
         &self,
         text: &str,
-        out: &mut Vec<u32>,
+        max_tokens: Option<usize>,
         cancelled: Option<&AtomicBool>,
+        out: &mut Vec<u32>,
     ) -> Result<()> {
         if let Some(flag) = cancelled {
             super::check_cancel(flag)?;
         }
-        if text.is_empty() {
+        if text.is_empty() || max_tokens.is_some_and(|limit| out.len() >= limit) {
             return Ok(());
         }
-        let mut pts = PreTokenizedString::from(text);
-        self.pre_tokenizer
-            .pre_tokenize(&mut pts)
-            .map_err(|e| Error::from_reason(e.to_string()))?;
-        for (idx, (split, _, _)) in pts
-            .get_splits(OffsetReferential::Original, OffsetType::Byte)
-            .into_iter()
-            .enumerate()
-        {
-            if idx & CANCEL_PIECE_STRIDE_MASK == 0
-                && let Some(flag) = cancelled
-            {
-                super::check_cancel(flag)?;
+        let max_tok_bytes = self.max_token_bytes.max(1);
+        match &self.pre_regex {
+            PreTokenizerRegex::Qwen4Linear(re) => {
+                let mut cursor = 0usize;
+                let mut idx = 0usize;
+                while cursor < text.len() {
+                    if idx & CANCEL_PIECE_STRIDE_MASK == 0
+                        && let Some(flag) = cancelled
+                    {
+                        super::check_cancel(flag)?;
+                    }
+                    idx = idx.wrapping_add(1);
+                    let Some(m) = re.find_at(text, cursor) else {
+                        self.encode_piece_bounded(
+                            &text.as_bytes()[cursor..],
+                            max_tok_bytes,
+                            max_tokens,
+                            cancelled,
+                            out,
+                        )?;
+                        break;
+                    };
+                    if m.start() > cursor
+                        && !self.encode_piece_bounded(
+                            &text.as_bytes()[cursor..m.start()],
+                            max_tok_bytes,
+                            max_tokens,
+                            cancelled,
+                            out,
+                        )?
+                    {
+                        return Ok(());
+                    }
+                    let mut end = m.end();
+                    // Emulate `|\s+(?!\S)|\s+` in O(1): only branch 6 (`\s+`)
+                    // can end in non-CRLF whitespace; when followed by `\S`
+                    // (`end < text.len()`) and >= 2 chars long, leave the last
+                    // whitespace char for the next match.
+                    if end < text.len()
+                        && let Some(last_ch) = text[m.start()..end].chars().next_back()
+                        && last_ch.is_whitespace()
+                        && !matches!(last_ch, '\r' | '\n')
+                    {
+                        let trimmed = end - last_ch.len_utf8();
+                        if trimmed > m.start() {
+                            end = trimmed;
+                        }
+                    }
+                    if !self.encode_piece_bounded(
+                        &text.as_bytes()[m.start()..end],
+                        max_tok_bytes,
+                        max_tokens,
+                        cancelled,
+                        out,
+                    )? {
+                        return Ok(());
+                    }
+                    cursor = end;
+                }
             }
-            byte_pair_encode(split.as_bytes(), &self.ranks, out, cancelled)?;
+            PreTokenizerRegex::Fancy(re) => {
+                let mut cursor = 0usize;
+                for (idx, mat) in re.find_iter(text).enumerate() {
+                    if idx & CANCEL_PIECE_STRIDE_MASK == 0
+                        && let Some(flag) = cancelled
+                    {
+                        super::check_cancel(flag)?;
+                    }
+                    let m = mat.map_err(|e| Error::from_reason(e.to_string()))?;
+                    if m.start() > cursor
+                        && !self.encode_piece_bounded(
+                            &text.as_bytes()[cursor..m.start()],
+                            max_tok_bytes,
+                            max_tokens,
+                            cancelled,
+                            out,
+                        )?
+                    {
+                        return Ok(());
+                    }
+                    if !self.encode_piece_bounded(
+                        m.as_str().as_bytes(),
+                        max_tok_bytes,
+                        max_tokens,
+                        cancelled,
+                        out,
+                    )? {
+                        return Ok(());
+                    }
+                    cursor = cursor.max(m.end());
+                }
+                if cursor < text.len() {
+                    self.encode_piece_bounded(
+                        &text.as_bytes()[cursor..],
+                        max_tok_bytes,
+                        max_tokens,
+                        cancelled,
+                        out,
+                    )?;
+                }
+            }
         }
         Ok(())
     }
 
-    fn encode_literal(&self, text: &str, cancelled: Option<&AtomicBool>) -> Result<Vec<u32>> {
+    fn encode_literal_bounded(
+        &self,
+        text: &str,
+        max_tokens: Option<usize>,
+        cancelled: Option<&AtomicBool>,
+    ) -> Result<Vec<u32>> {
         if let Some(flag) = cancelled {
             super::check_cancel(flag)?;
         }
-        if text.is_empty() {
+        if text.is_empty() || max_tokens == Some(0) {
             return Ok(Vec::new());
         }
-        let mut out = Vec::with_capacity(text.len() / 3 + 1);
-        self.encode_ordinary(text, &mut out, cancelled)?;
+        let init_cap = match max_tokens {
+            Some(limit) => (text.len() / 3 + 1).min(limit),
+            None => text.len() / 3 + 1,
+        };
+        let mut out = Vec::with_capacity(init_cap);
+        self.encode_ordinary_bounded(text, max_tokens, cancelled, &mut out)?;
         Ok(out)
     }
 
-    fn encode_with_added(&self, text: &str, cancelled: Option<&AtomicBool>) -> Result<Vec<u32>> {
+    fn encode_with_added_bounded(
+        &self,
+        text: &str,
+        max_tokens: Option<usize>,
+        cancelled: Option<&AtomicBool>,
+    ) -> Result<Vec<u32>> {
         if let Some(flag) = cancelled {
             super::check_cancel(flag)?;
         }
-        if text.is_empty() {
+        if text.is_empty() || max_tokens == Some(0) {
             return Ok(Vec::new());
         }
-        let mut out = Vec::with_capacity(text.len() / 3 + 1);
+        let init_cap = match max_tokens {
+            Some(limit) => (text.len() / 3 + 1).min(limit),
+            None => text.len() / 3 + 1,
+        };
+        let mut out = Vec::with_capacity(init_cap);
         let mut last = 0usize;
         for (idx, m) in self.added_regex.find_iter(text).enumerate() {
             if idx & CANCEL_PIECE_STRIDE_MASK == 0
@@ -159,8 +341,19 @@ impl TiktokenTokenizer {
             {
                 super::check_cancel(flag)?;
             }
+            if max_tokens.is_some_and(|limit| out.len() >= limit) {
+                return Ok(out);
+            }
             if m.start() > last {
-                self.encode_ordinary(&text[last..m.start()], &mut out, cancelled)?;
+                self.encode_ordinary_bounded(
+                    &text[last..m.start()],
+                    max_tokens,
+                    cancelled,
+                    &mut out,
+                )?;
+                if max_tokens.is_some_and(|limit| out.len() >= limit) {
+                    return Ok(out);
+                }
             }
             let id = self
                 .added_tokens
@@ -169,9 +362,12 @@ impl TiktokenTokenizer {
                 .ok_or_else(|| Error::from_reason("Missing Clef-2 added token"))?;
             out.push(id);
             last = m.end();
+            if max_tokens.is_some_and(|limit| out.len() >= limit) {
+                return Ok(out);
+            }
         }
-        if last < text.len() {
-            self.encode_ordinary(&text[last..], &mut out, cancelled)?;
+        if last < text.len() && max_tokens.is_none_or(|limit| out.len() < limit) {
+            self.encode_ordinary_bounded(&text[last..], max_tokens, cancelled, &mut out)?;
         }
         Ok(out)
     }
@@ -413,6 +609,7 @@ pub fn load(dir: &Path, vocab_size: usize) -> Result<ClefTokenizer> {
 
     let raw_ranks = std::fs::read_to_string(path)?;
     let mut ranks: HashMap<Vec<u8>, u32> = HashMap::with_capacity(vocab_size);
+    let mut max_token_bytes = 0usize;
     for line in raw_ranks.lines().filter(|s| !s.is_empty()) {
         let (raw, id) = line
             .split_once(' ')
@@ -427,6 +624,7 @@ pub fn load(dir: &Path, vocab_size: usize) -> Result<ClefTokenizer> {
             .ok()
             .filter(|&v| v < u32::MAX)
             .ok_or_else(|| Error::from_reason("Invalid Clef-2 vocabulary"))?;
+        max_token_bytes = max_token_bytes.max(bytes.len());
         if bytes.is_empty() || id >= vocab_size || ranks.insert(bytes, id_u32).is_some() {
             return Err(Error::from_reason("Invalid Clef-2 vocabulary"));
         }
@@ -474,6 +672,15 @@ pub fn load(dir: &Path, vocab_size: usize) -> Result<ClefTokenizer> {
         }
     }
 
+    let min_added_id = seen_added_ids
+        .iter()
+        .copied()
+        .min()
+        .ok_or_else(|| Error::from_reason("Empty Clef-2 added_tokens_decoder"))?;
+    if base_count != min_added_id {
+        return Err(Error::from_reason("Incomplete Clef-2 vocabulary"));
+    }
+
     let mut added_keys: Vec<&str> = added_tokens.keys().map(String::as_str).collect();
     added_keys.sort_by(|a, b| b.len().cmp(&a.len()).then_with(|| a.cmp(b)));
     let added_pattern = added_keys
@@ -488,18 +695,23 @@ pub fn load(dir: &Path, vocab_size: usize) -> Result<ClefTokenizer> {
         .as_str()
         .filter(|s| !s.is_empty())
         .unwrap_or(QWEN4_PRETOKENIZE_REGEX);
-    let pre_tokenizer = Split::new(
-        SplitPattern::Regex(regex.to_owned()),
-        SplitDelimiterBehavior::Isolated,
-        false,
-    )
-    .map_err(|e| Error::from_reason(e.to_string()))?;
+    let pre_regex = if regex == QWEN4_PRETOKENIZE_REGEX {
+        PreTokenizerRegex::Qwen4Linear(
+            regex::Regex::new(QWEN4_PRETOKENIZE_REGEX_LINEAR)
+                .map_err(|e| Error::from_reason(e.to_string()))?,
+        )
+    } else {
+        PreTokenizerRegex::Fancy(
+            fancy_regex::Regex::new(regex).map_err(|e| Error::from_reason(e.to_string()))?,
+        )
+    };
 
     Ok(ClefTokenizer::Tiktoken(TiktokenTokenizer {
         ranks,
+        max_token_bytes,
         added_tokens,
         added_regex,
-        pre_tokenizer,
+        pre_regex,
         #[cfg(feature = "test-hooks")]
         vocab_size,
     }))

@@ -190,6 +190,13 @@ fn render(value: &Value) -> String {
         .unwrap_or_else(|| json(value))
 }
 
+fn render_cow(value: &Value) -> std::borrow::Cow<'_, str> {
+    match value.as_str() {
+        Some(s) => std::borrow::Cow::Borrowed(s),
+        None => std::borrow::Cow::Owned(json(value)),
+    }
+}
+
 /// `tokenize` encodes every fragment in ONE call (the tokenizer's batch API)
 /// and returns one id vector per fragment. Fragments stay independent —
 /// BPE may not merge across a boundary — so the token stream is identical to
@@ -211,6 +218,34 @@ const CLEF2_IMAGE_PAD_TOKEN_ID: u32 = crate::vision::qwen::prompt::IMAGE_TOKEN_I
 pub fn encode_with_images(
     request: &Request,
     tokenize: impl Fn(&[String]) -> Result<Vec<Vec<u32>>>,
+    max_length: usize,
+    image_counts: &[usize],
+) -> Result<EncodedRecord> {
+    encode_with_images_budgeted(
+        request,
+        &tokenize,
+        |state, _budget| {
+            let mut batch = tokenize(&[state.to_owned()])?;
+            if batch.len() != 1 {
+                return Err(Error::from_reason(
+                    "CLEF tokenizer returned a mismatched batch",
+                ));
+            }
+            Ok(batch.remove(0))
+        },
+        max_length,
+        image_counts,
+    )
+}
+
+/// Like [`encode_with_images`], but encodes only the fixed prompt template and
+/// schema fragments first so `request.state` is tokenized lazily up to the
+/// remaining `state_budget = max_length - fixed` (and never tokenized when
+/// `fixed >= max_length`).
+pub fn encode_with_images_budgeted(
+    request: &Request,
+    tokenize_fixed: impl FnOnce(&[String]) -> Result<Vec<Vec<u32>>>,
+    tokenize_state: impl FnOnce(&str, usize) -> Result<Vec<u32>>,
     max_length: usize,
     image_counts: &[usize],
 ) -> Result<EncodedRecord> {
@@ -267,10 +302,8 @@ pub fn encode_with_images(
         "\n<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\nJOINT SCHEMA DECISIONS:"
             .into(),
     );
-    let state_mark = frags.len();
-    frags.push(render(&request.state));
 
-    let encoded = tokenize(&frags)?;
+    let encoded = tokenize_fixed(&frags)?;
     if encoded.len() != frags.len() {
         return Err(Error::from_reason(
             "CLEF tokenizer returned a mismatched batch",
@@ -328,14 +361,24 @@ pub fn encode_with_images(
         prefix.push(198);
     }
     let suffix = &encoded[suffix_mark];
-    let mut state = encoded[state_mark].clone();
     let fixed = prefix.len() + schema_len + suffix.len();
     if fixed > max_length {
         return Err(invalid(format!(
             "schema requires {fixed} tokens before state; maximum is {max_length}"
         )));
     }
-    state.truncate(max_length - fixed);
+    let state_budget = max_length - fixed;
+    let state = if state_budget == 0 {
+        Vec::new()
+    } else {
+        let state_text = render_cow(&request.state);
+        let mut ids = tokenize_state(state_text.as_ref(), state_budget)?;
+        if !image_counts.is_empty() && ids.contains(&CLEF2_IMAGE_PAD_TOKEN_ID) {
+            return Err(invalid("text contains reserved image placeholder token"));
+        }
+        ids.truncate(state_budget);
+        ids
+    };
     let offset = prefix.len() + state.len();
     for q in &mut questions {
         q.span.0 += offset;

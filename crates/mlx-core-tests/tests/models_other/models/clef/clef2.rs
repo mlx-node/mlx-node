@@ -302,6 +302,8 @@ fn clef2_tiktoken_native_bpe_matches_embedded_gpt2_json_and_handles_specials() {
         r#"{"a":"你好","emoji":"🚀","n":42}"#,
         "<|im_start|>user\nhello world<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n<tool_call>",
         "literal <|image_pad|> inside text",
+        "don't I'VE We'll it'S   hello   1   !   \n   \r\n  's \t 's  \t's   ",
+        "   \u{2003}hello  \u{00A0}\u{00A0}1  \n  \n  ",
     ]
     .into_iter()
     .map(str::to_owned)
@@ -379,7 +381,25 @@ fn clef2_tiktoken_native_bpe_matches_embedded_gpt2_json_and_handles_specials() {
 
     // Incomplete single-byte vocabulary must be rejected.
     fs::write(bad.path().join("tiktoken.model"), "YQ== 0\n").unwrap();
-    assert!(clef_tokenizer::load(bad.path(), vocab_size).is_err());
+    let err = clef_tokenizer::load(bad.path(), vocab_size).err().unwrap();
+    assert_eq!(err.reason, "Incomplete Clef-2 vocabulary");
+
+    // Truncated rank file (missing 1 rank, or truncated to only the 256 byte
+    // ranks) must be rejected because `base_count != min_added_id`.
+    write_synthetic_tiktoken_dir(bad.path(), vocab_size);
+    let full_ranks = fs::read_to_string(bad.path().join("tiktoken.model")).unwrap();
+    let all_lines: Vec<&str> = full_ranks.lines().collect();
+    assert_eq!(all_lines.len(), base);
+
+    let truncated_by_one = format!("{}\n", all_lines[..all_lines.len() - 1].join("\n"));
+    fs::write(bad.path().join("tiktoken.model"), truncated_by_one).unwrap();
+    let err = clef_tokenizer::load(bad.path(), vocab_size).err().unwrap();
+    assert_eq!(err.reason, "Incomplete Clef-2 vocabulary");
+
+    let truncated_256 = format!("{}\n", all_lines[..256].join("\n"));
+    fs::write(bad.path().join("tiktoken.model"), truncated_256).unwrap();
+    let err = clef_tokenizer::load(bad.path(), vocab_size).err().unwrap();
+    assert_eq!(err.reason, "Incomplete Clef-2 vocabulary");
 }
 
 fn write_custom_tiktoken_dir(dir: &Path, extra_tokens: &[&[u8]], added: &[(&str, usize)]) -> usize {
@@ -610,6 +630,210 @@ fn clef2_tiktoken_heap_bpe_matches_linear_bounded_time_and_cancels() {
 }
 
 #[test]
+fn clef2_tiktoken_bounded_streaming_handles_huge_states_and_cancels() {
+    use mlx_core::models::clef::encoding::{Request, encode_with_images_budgeted};
+
+    let dir = TempDir::new("tok-bounded-streaming");
+    let a16 = vec![b'a'; 16];
+    let a32 = vec![b'a'; 32];
+    let a64 = vec![b'a'; 64];
+    let sp16 = vec![b' '; 16];
+    let extra: Vec<&[u8]> = vec![
+        b"aa",       // 256
+        b"aaaa",     // 257
+        b"aaaaaaaa", // 258
+        &a16,        // 259
+        &a32,        // 260
+        &a64,        // 261
+        b"  ",       // 262
+        b"    ",     // 263
+        b"        ", // 264
+        &sp16,       // 265
+    ];
+    let base = write_custom_tiktoken_dir(
+        dir.path(),
+        &extra,
+        &[
+            ("<|im_start|>", 256 + extra.len()),
+            ("<|im_end|>", 256 + extra.len() + 1),
+            ("<think>", 256 + extra.len() + 2),
+            ("</think>", 256 + extra.len() + 3),
+            ("<|image_pad|>", 256 + extra.len() + 4),
+        ],
+    );
+    let tok = clef_tokenizer::load(dir.path(), base + 8).unwrap();
+
+    // 1. Huge numeric state ("1" * 2_000_000 -> 2M `\p{N}` regex splits) with
+    //    `max_length = 256`: must stream lazily without allocating millions of
+    //    splits, finish well under 50 ms, and match exact truncated prefix tokens.
+    let huge_digits = "1".repeat(2_000_000);
+    let t0 = Instant::now();
+    let digit_ids = tok
+        .encode_text_bounded(&huge_digits, false, Some(256), None)
+        .unwrap();
+    let digit_elapsed = t0.elapsed();
+    assert!(
+        digit_elapsed < Duration::from_millis(50),
+        "bounded numeric tokenization took too long: {digit_elapsed:?}"
+    );
+    assert_eq!(digit_ids, vec![u32::from(b'1'); 256]);
+
+    // End-to-end through `encode_with_images_budgeted` with `state_budget = 256`.
+    let req_empty: Request = serde_json::from_value(json!({
+        "state": "",
+        "questions": { "q": { "type": "noul" } }
+    }))
+    .unwrap();
+    let fixed_len = mlx_core::models::clef::encoding::encode(
+        &req_empty,
+        |frags| tok.encode_batch_sync(frags, None),
+        4096,
+    )
+    .unwrap()
+    .input_ids
+    .len();
+    let max_len = fixed_len + 256;
+
+    let req_digits: Request = serde_json::from_value(json!({
+        "state": huge_digits,
+        "questions": { "q": { "type": "noul" } }
+    }))
+    .unwrap();
+    let req_digits_short: Request = serde_json::from_value(json!({
+        "state": "1".repeat(512),
+        "questions": { "q": { "type": "noul" } }
+    }))
+    .unwrap();
+    let t_enc = Instant::now();
+    let budgeted_digits = encode_with_images_budgeted(
+        &req_digits,
+        |frags| tok.encode_batch_sync(frags, None),
+        |state, budget| tok.encode_text_bounded(state, false, Some(budget), None),
+        max_len,
+        &[],
+    )
+    .unwrap();
+    let enc_elapsed = t_enc.elapsed();
+    assert!(
+        enc_elapsed < Duration::from_millis(50),
+        "encode_with_images_budgeted on 2M digits took too long: {enc_elapsed:?}"
+    );
+    let ref_digits = mlx_core::models::clef::encoding::encode(
+        &req_digits_short,
+        |frags| tok.encode_batch_sync(frags, None),
+        max_len,
+    )
+    .unwrap();
+    assert_eq!(budgeted_digits.input_ids, ref_digits.input_ids);
+    assert_eq!(budgeted_digits.input_ids.len(), max_len);
+
+    // 2. Huge single-match run ("a" * 2_000_000) with `state_budget = 256`:
+    //    must bound BPE scratch memory, finish well under 50 ms, and match
+    //    exact prefix tokens.
+    let huge_as = "a".repeat(2_000_000);
+    let t1 = Instant::now();
+    let a_ids = tok
+        .encode_text_bounded(&huge_as, false, Some(256), None)
+        .unwrap();
+    let a_elapsed = t1.elapsed();
+    assert!(
+        a_elapsed < Duration::from_millis(50),
+        "bounded single-match tokenization took too long: {a_elapsed:?}"
+    );
+    assert_eq!(a_ids, vec![261u32; 256]); // "a"*64 -> 261
+
+    let req_as: Request = serde_json::from_value(json!({
+        "state": huge_as,
+        "questions": { "q": { "type": "noul" } }
+    }))
+    .unwrap();
+    let req_as_ref: Request = serde_json::from_value(json!({
+        "state": "a".repeat(256 * 64),
+        "questions": { "q": { "type": "noul" } }
+    }))
+    .unwrap();
+    let t_enc_a = Instant::now();
+    let budgeted_as = encode_with_images_budgeted(
+        &req_as,
+        |frags| tok.encode_batch_sync(frags, None),
+        |state, budget| tok.encode_text_bounded(state, false, Some(budget), None),
+        max_len,
+        &[],
+    )
+    .unwrap();
+    let enc_a_elapsed = t_enc_a.elapsed();
+    assert!(
+        enc_a_elapsed < Duration::from_millis(50),
+        "encode_with_images_budgeted on 2M 'a's took too long: {enc_a_elapsed:?}"
+    );
+    let ref_as = mlx_core::models::clef::encoding::encode(
+        &req_as_ref,
+        |frags| tok.encode_batch_sync(frags, None),
+        max_len,
+    )
+    .unwrap();
+    assert_eq!(budgeted_as.input_ids, ref_as.input_ids);
+    assert_eq!(budgeted_as.input_ids.len(), max_len);
+
+    // 3. Huge whitespace run (exercises `\s+(?!\S)` lookahead branch).
+    let huge_spaces = format!("{}a", " ".repeat(2_000_000));
+    let t2 = Instant::now();
+    let sp_ids = tok
+        .encode_text_bounded(&huge_spaces, false, Some(256), None)
+        .unwrap();
+    let sp_elapsed = t2.elapsed();
+    assert!(
+        sp_elapsed < Duration::from_millis(100),
+        "bounded whitespace tokenization took too long: {sp_elapsed:?}"
+    );
+    assert_eq!(sp_ids, vec![265u32; 256]); // " "*16 -> 265
+
+    // 4. Added tokens stop immediately at `max_tokens`, and `literal = true`
+    //    neutralizes `<|image_pad|>` while staying bounded.
+    let repeated_added = "<|im_start|>".repeat(100_000);
+    let added_ids = tok
+        .encode_text_bounded(&repeated_added, false, Some(8), None)
+        .unwrap();
+    assert_eq!(added_ids, vec![base as u32; 8]);
+    let pad_literal = tok
+        .encode_text_bounded(&"<|image_pad|>".repeat(100_000), true, Some(16), None)
+        .unwrap();
+    assert_eq!(pad_literal.len(), 16);
+    assert!(pad_literal.iter().all(|&id| (id as usize) < base));
+
+    // 5. Cancellation aborts immediately on bounded tokenization (including
+    //    `max_tokens = Some(0)` and both literal/added paths).
+    let cancelled = AtomicBool::new(true);
+    for (literal, limit) in [(false, Some(256)), (true, Some(256)), (false, Some(0))] {
+        let err = tok
+            .encode_text_bounded(&huge_digits, literal, limit, Some(&cancelled))
+            .unwrap_err();
+        assert_eq!(err.reason, "CLEF inference cancelled");
+    }
+
+    // 6. Custom `pretokenize_regex` in `tokenizer_config.json` exercises the
+    //    `fancy_regex` fallback path and respects `max_tokens`.
+    let custom_dir = TempDir::new("tok-custom-regex");
+    let custom_base = write_custom_tiktoken_dir(custom_dir.path(), &[b"aa"], &[("<|eos|>", 257)]);
+    fs::write(
+        custom_dir.path().join("tokenizer_config.json"),
+        serde_json::to_vec(&json!({
+            "added_tokens_decoder": {
+                custom_base.to_string(): { "content": "<|eos|>", "special": true }
+            },
+            "pretokenize_regex": r"[a-z]+|\s+(?!\S)|\S"
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    let custom_tok = clef_tokenizer::load(custom_dir.path(), custom_base + 4).unwrap();
+    let custom_ids = custom_tok
+        .encode_text_bounded(&"aa ".repeat(10_000), false, Some(6), None)
+        .unwrap();
+    assert_eq!(custom_ids, vec![256, 32, 256, 32, 256, 32]);
+}
+
+#[test]
 #[ignore = "set MLX_CLEF2_PATH to a Clef-2 directory containing tiktoken.model"]
 fn clef2_tiktoken_real_model_parity() {
     let dir = PathBuf::from(std::env::var("MLX_CLEF2_PATH").unwrap());
@@ -647,6 +871,62 @@ fn clef2_tiktoken_real_model_parity() {
         huge_ids[0].len()
     );
     assert!(huge_elapsed < Duration::from_secs(1));
+
+    // Verify bounded streaming on 4M repeated digits and 4M repeated 'a's
+    // matches truncated prefix tokenization and completes in < 50 ms.
+    let digits_4m = "1".repeat(4_000_000);
+    let t_d = Instant::now();
+    let digits_bounded = tok
+        .encode_text_bounded(&digits_4m, false, Some(256), None)
+        .unwrap();
+    let digits_ms = t_d.elapsed().as_secs_f64() * 1000.0;
+    eprintln!("Real Clef-2 4M digits bounded(256): {digits_ms:.2} ms");
+    assert_eq!(digits_bounded.len(), 256);
+    assert_eq!(
+        digits_bounded,
+        tok.encode_batch_sync(&["1".repeat(256)], None).unwrap()[0]
+    );
+    assert!(t_d.elapsed() < Duration::from_millis(50));
+
+    let as_4m = "a".repeat(4_000_000);
+    let t_a = Instant::now();
+    let as_bounded = tok
+        .encode_text_bounded(&as_4m, false, Some(256), None)
+        .unwrap();
+    let as_ms = t_a.elapsed().as_secs_f64() * 1000.0;
+    eprintln!("Real Clef-2 4M 'a's bounded(256): {as_ms:.2} ms");
+    assert_eq!(as_bounded, huge_ids[0][..256]);
+    assert!(t_a.elapsed() < Duration::from_millis(50));
+
+    let spaces_4m = format!("{}x", " ".repeat(4_000_000));
+    let t_s = Instant::now();
+    let spaces_bounded = tok
+        .encode_text_bounded(&spaces_4m, false, Some(256), None)
+        .unwrap();
+    let spaces_ms = t_s.elapsed().as_secs_f64() * 1000.0;
+    eprintln!("Real Clef-2 4M spaces+x bounded(256): {spaces_ms:.2} ms");
+    assert_eq!(spaces_bounded.len(), 256);
+
+    // Also test end-to-end `encode_with_images_budgeted` at `max_length = 256`
+    // on the real Clef-2 tokenizer.
+    let req_4m: mlx_core::models::clef::encoding::Request = serde_json::from_value(json!({
+        "state": digits_4m,
+        "questions": { "q": { "type": "noul" } }
+    }))
+    .unwrap();
+    let t_req = Instant::now();
+    let rec_4m = mlx_core::models::clef::encoding::encode_with_images_budgeted(
+        &req_4m,
+        |frags| tok.encode_batch_sync(frags, None),
+        |state, budget| tok.encode_text_bounded(state, false, Some(budget), None),
+        256,
+        &[],
+    )
+    .unwrap();
+    let req_ms = t_req.elapsed().as_secs_f64() * 1000.0;
+    eprintln!("Real Clef-2 encode_with_images_budgeted(256) on 4M digits: {req_ms:.2} ms");
+    assert_eq!(rec_4m.input_ids.len(), 256);
+    assert!(t_req.elapsed() < Duration::from_millis(50));
 
     if let Ok(parity_path) = std::env::var("MLX_CLEF2_PARITY_JSON") {
         let raw = fs::read_to_string(&parity_path).unwrap();

@@ -755,22 +755,45 @@ impl State {
         }
         self.decoder.refresh_prefill_window();
         let has_images = !request.images.is_empty();
-        let tokenize = |frags: &[String]| -> Result<Vec<Vec<u32>>> {
-            let mut batch = self.tokenizer.encode_batch_sync(frags, Some(&cancelled))?;
-            if has_images {
-                // Prevent literal `<|image_pad|>` in user state or questions
-                // from emitting reserved `IMAGE_TOKEN_ID` and corrupting runs.
-                for (frag, ids) in frags.iter().zip(&mut batch) {
-                    if frag.contains("<|image_pad|>") {
-                        *ids = self.tokenizer.encode_literal(frag, Some(&cancelled))?;
-                    }
-                }
+        let limit = self.decoder.context_window;
+        let frag_cap = limit.saturating_add(1).max(256);
+        let tokenize_fixed = |frags: &[String]| -> Result<Vec<Vec<u32>>> {
+            let mut batch = Vec::with_capacity(frags.len());
+            for frag in frags {
+                // Prevent literal `<|image_pad|>` in questions from emitting
+                // reserved `IMAGE_TOKEN_ID` and corrupting image runs.
+                let literal = has_images && frag.contains("<|image_pad|>");
+                batch.push(self.tokenizer.encode_text_bounded(
+                    frag,
+                    literal,
+                    Some(frag_cap),
+                    Some(&cancelled),
+                )?);
             }
             Ok(batch)
         };
-        let limit = self.decoder.context_window;
+        let tokenize_state = |state_text: &str, state_budget: usize| -> Result<Vec<u32>> {
+            // Prevent literal `<|image_pad|>` in user state from emitting
+            // reserved `IMAGE_TOKEN_ID` and corrupting image runs while
+            // bounding tokenization to the remaining `state_budget`.
+            self.tokenizer.encode_text_bounded(
+                state_text,
+                has_images && state_text.contains("<|image_pad|>"),
+                Some(state_budget),
+                Some(&cancelled),
+            )
+        };
         let (record, media) = if !has_images {
-            (encoding::encode(request, tokenize, limit)?, None)
+            (
+                encoding::encode_with_images_budgeted(
+                    request,
+                    tokenize_fixed,
+                    tokenize_state,
+                    limit,
+                    &[],
+                )?,
+                None,
+            )
         } else {
             use mlx_clairic::{
                 embedded::{validate_image_count, validate_total_image_bytes},
@@ -817,7 +840,13 @@ impl State {
             }
             let (grids, counts) =
                 media::image_processor().plan_grids_and_token_counts_from_dimensions(&dims, 2)?;
-            let record = encoding::encode_with_images(request, tokenize, limit, &counts)?;
+            let record = encoding::encode_with_images_budgeted(
+                request,
+                tokenize_fixed,
+                tokenize_state,
+                limit,
+                &counts,
+            )?;
 
             // Decode only unique cache misses through one unified EXIF +
             // RGBA-over-white + rotation pipeline so rotation == 0 and

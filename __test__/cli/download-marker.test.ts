@@ -1,4 +1,13 @@
-import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import {
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  readdirSync,
+  readFileSync,
+  rmSync,
+  statSync,
+  writeFileSync,
+} from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 
@@ -468,11 +477,36 @@ describe('download marker', () => {
     expect(hub.listCalls).toBe(1);
     expect(dashboardReadCompletion(repairDir)?.files).toContain('tiktoken.model');
 
-    // 4. Now certified: subsequent run short-circuits with zero hub calls.
+    // 4. Certified and matching remote manifest size: subsequent run verifies manifest once, reports up-to-date, and downloads 0 files.
     hub.downloaded = [];
     hub.listCalls = 0;
+    log.mockClear();
     await run(['-m', repo, '--complete', '-o', repairDir, '--cache-dir', cacheDir]);
-    expect(hub.listCalls).toBe(0);
+    expect(hub.listCalls).toBe(1);
     expect(hub.downloaded).toEqual([]);
+    expect(log.mock.calls.some((args) => String(args[0]).includes('Model already up to date'))).toBe(true);
+
+    // 5. Same-revision repair when certified tiktoken.model is truncated (non-empty, wrong byte size):
+    // must NOT short-circuit — re-downloads ONLY tiktoken.model to full size while reusing all shards.
+    writeFileSync(join(repairDir, 'tiktoken.model'), 'x'.repeat(10));
+    expect(statSync(join(repairDir, 'tiktoken.model')).size).toBe(10);
+    hub.downloaded = [];
+    hub.listCalls = 0;
+    log.mockClear();
+    await run(['-m', repo, '--complete', '-o', repairDir, '--cache-dir', cacheDir]);
+    expect(hub.listCalls).toBe(1);
+    expect(hub.downloaded).toEqual(['tiktoken.model']);
+    expect(statSync(join(repairDir, 'tiktoken.model')).size).toBe(64);
+    expect(dashboardReadCompletion(repairDir)?.files).toContain('tiktoken.model');
+
+    // 6. When the tree endpoint is unreachable, a certified tiktoken.model install fails open as up-to-date.
+    hub.listError = Object.assign(new Error('Api error with status 403'), { statusCode: 403 });
+    hub.downloaded = [];
+    hub.listCalls = 0;
+    log.mockClear();
+    await run(['-m', repo, '--complete', '-o', repairDir, '--cache-dir', cacheDir]);
+    expect(hub.listCalls).toBe(1);
+    expect(hub.downloaded).toEqual([]);
+    expect(log.mock.calls.some((args) => String(args[0]).includes('Model already up to date'))).toBe(true);
   });
 });

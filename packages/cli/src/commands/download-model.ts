@@ -755,9 +755,6 @@ export async function run(argv: string[]) {
         };
         const hasCertifiedTokenizer =
           isValidNonEmptyFile('tokenizer.json') ||
-          (completion!.files.includes('tiktoken.model') &&
-            isValidNonEmptyFile('joint_head_config.json') &&
-            isValidNonEmptyFile('tiktoken.model')) ||
           (compatFiles.includes('tokenizer-compat/tokenizer.json') &&
             compatFiles.includes('tokenizer-compat/chat_template.jinja') &&
             compatFiles.every(isValidNonEmptyFile));
@@ -767,12 +764,13 @@ export async function run(argv: string[]) {
           console.log('Use --force to re-verify every file against upstream.\n');
           return;
         }
-        // No root tokenizer and no certified full compat tokenizer set:
-        // inspect the pinned remote manifest once so repos shipping `tokenizer-compat/*`
-        // (e.g. Qwen4 NVFP4) repair missing or truncated compat assets while reusing
-        // already-present shards, and tokenizer-less repos (e.g. DFlash2 drafts) still
-        // short-circuit cleanly — failing open to the already-validated local marker if
-        // the tree endpoint is temporarily unreachable.
+        // No root `tokenizer.json` and no certified full `tokenizer-compat/*` set:
+        // inspect the pinned remote manifest once so repos shipping `tiktoken.model`
+        // (e.g. Cloudflare/clef-2) or `tokenizer-compat/*` (e.g. Qwen4 NVFP4) verify
+        // exact byte size and repair missing, uncertified, or truncated tokenizer assets
+        // while reusing already-present shards, and tokenizer-less repos (e.g. DFlash2
+        // drafts) still short-circuit cleanly — failing open to the already-validated
+        // local marker if the tree endpoint is temporarily unreachable.
         let missingTokenizer = false;
         try {
           console.log('Fetching file list from HuggingFace...\n');

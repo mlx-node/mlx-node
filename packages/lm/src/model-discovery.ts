@@ -18,9 +18,13 @@ import {
   type LaunchPreset,
   type ModelType,
 } from './family-data.js';
+import { readStandaloneQwen4EngramMetadata, type GgufQwen4PleMetadata } from './gguf-metadata.js';
 import {
+  ggufSplitPartNames,
+  ggufSplitPrefixPartNames,
   isBonsaiPq2GgufName,
   isGgufCompanionName,
+  isGgufEngramName,
   isGgufProjectorName,
   isQwen35XlGgufName,
   parseGgufFileName,
@@ -172,6 +176,224 @@ async function hasClef2Tokenizer(dir: string): Promise<boolean> {
   return (
     Boolean(envPath) && (await hasRegularFile(envPath!)) && (await hasRegularFile(join(dir, 'tokenizer_config.json')))
   );
+}
+
+/**
+ * Parse a split shard-1 filename with literal lowercase `-00001-of-<shards:05>`
+ * and return shard 2's expected stem (`<prefix>-00002-of-<shards:05>`), matching
+ * native `qwen4_exp::clef::split_shard2_stem` (`crates/mlx-core/src/models/qwen4_exp/clef.rs`).
+ */
+function clef2SplitShard2Stem(fileName: string): string | undefined {
+  const parsed = parseGgufFileName(fileName);
+  if (parsed === undefined || parsed.ordinal !== 1 || parsed.shards < 2 || parsed.shards > 1024) return undefined;
+  const base = fileName.slice(0, -'.gguf'.length);
+  const suffix = `-00001-of-${String(parsed.shards).padStart(5, '0')}`;
+  if (!base.endsWith(suffix) || base.length <= suffix.length) return undefined;
+  return `${base.slice(0, -suffix.length)}-00002-of-${String(parsed.shards).padStart(5, '0')}`;
+}
+
+async function hasDirectory(path: string): Promise<boolean> {
+  try {
+    return (await stat(path)).isDirectory();
+  } catch {
+    return false;
+  }
+}
+
+async function boundedParentDir(dir: string, modelsDirReal: string): Promise<string | undefined> {
+  const parent = dirname(dir);
+  if (parent === dir) return undefined;
+  const parentReal = await realpath(parent).catch(() => undefined);
+  if (parentReal === undefined || isSameOrAncestorPath(parentReal, modelsDirReal)) return undefined;
+  return parentReal;
+}
+
+async function hasRegularGgufStemInDir(dir: string, expectedStem: string): Promise<boolean> {
+  let entries: Dirent[];
+  try {
+    entries = await readdir(dir, { withFileTypes: true });
+  } catch {
+    return false;
+  }
+  for (const entry of entries) {
+    if (!entry.name.toLowerCase().endsWith('.gguf')) continue;
+    if (entry.name.slice(0, -'.gguf'.length) !== expectedStem) continue;
+    if ((await resolveDirentKind(dir, entry)) === 'file') return true;
+  }
+  return false;
+}
+
+/**
+ * Mirror native `discover_qwen4_engram_sidecar` (`crates/mlx-core/src/utils/gguf.rs`):
+ * search deduplicated `engram/` directories in order, validate candidate
+ * `*engram*.gguf_file` headers/bounds/shape against shard 1's PLE metadata,
+ * deduplicate by canonical path, and fail closed on same-tier dtype ties.
+ */
+async function hasValidStandaloneQwen4Engram(
+  searchDirs: readonly (string | undefined)[],
+  ple: GgufQwen4PleMetadata,
+): Promise<boolean> {
+  const maxRows = ple.minRows + 4096;
+  const seenDirs = new Set<string>();
+  for (const candidateDir of searchDirs) {
+    if (candidateDir === undefined) continue;
+    let canonicalDir: string;
+    try {
+      canonicalDir = await realpath(candidateDir);
+    } catch {
+      continue;
+    }
+    if (seenDirs.has(canonicalDir)) continue;
+    seenDirs.add(canonicalDir);
+
+    const engramDir = join(canonicalDir, 'engram');
+    let entries: Dirent[];
+    try {
+      entries = await readdir(engramDir, { withFileTypes: true });
+    } catch {
+      continue;
+    }
+
+    const validByCanonical = new Map<string, number>();
+    for (const entry of entries) {
+      if (!isGgufEngramName(entry.name) || (await resolveDirentKind(engramDir, entry)) !== 'file') continue;
+      const entryPath = join(engramDir, entry.name);
+      let canonicalEntry: string;
+      try {
+        canonicalEntry = await realpath(entryPath);
+      } catch {
+        continue;
+      }
+      if (validByCanonical.has(canonicalEntry)) continue;
+      const engram = await readStandaloneQwen4EngramMetadata(canonicalEntry);
+      if (engram === undefined) continue;
+      if (engram.width !== ple.width || engram.rows < ple.minRows || engram.rows > maxRows) continue;
+      validByCanonical.set(canonicalEntry, engram.dtypeTier);
+    }
+
+    if (validByCanonical.size === 0) continue;
+    if (validByCanonical.size === 1) return true;
+    let bestTier = Number.POSITIVE_INFINITY;
+    let bestCount = 0;
+    for (const tier of validByCanonical.values()) {
+      if (tier < bestTier) {
+        bestTier = tier;
+        bestCount = 1;
+      } else if (tier === bestTier) {
+        bestCount += 1;
+      }
+    }
+    return bestCount === 1;
+  }
+  return false;
+}
+
+/**
+ * Verify that a Clef-2 GGUF's declared split set is complete before publishing it,
+ * mirroring native `qwen4_exp::clef::resolve_weight_target` + `Store::open`
+ * (`resolve_gguf_shards` / `resolve_gguf_shards_missing_last` + `discover_qwen4_engram_sidecar`).
+ */
+async function hasCompleteClef2GgufSplitSet(opts: {
+  path: string;
+  canonical: string;
+  metadataRoot: string;
+  assetsRoot: string;
+  name: string;
+  variantFolder: string | undefined;
+  modelsDirReal: string;
+  ggufMetadata: GgufDiscoveryMetadata;
+}): Promise<boolean> {
+  const { path, canonical, metadataRoot, assetsRoot, name, variantFolder, modelsDirReal, ggufMetadata } = opts;
+  const headerSplitCount = ggufMetadata.splitCount;
+  if (headerSplitCount !== undefined && (headerSplitCount === 0 || headerSplitCount > 1024)) return false;
+  if (ggufMetadata.splitNo !== undefined && ggufMetadata.splitNo !== 0) return false;
+
+  const logicalParsed = parseGgufFileName(name);
+  const canonicalName = basename(canonical);
+  const canonicalParsed = parseGgufFileName(canonicalName);
+  const declaredSplitCount =
+    headerSplitCount !== undefined && headerSplitCount > 1
+      ? headerSplitCount
+      : logicalParsed !== undefined && logicalParsed.shards > 1
+        ? logicalParsed.shards
+        : canonicalParsed !== undefined && canonicalParsed.shards > 1
+          ? canonicalParsed.shards
+          : 1;
+  if (declaredSplitCount <= 1) return true;
+
+  const logicalParent = variantFolder !== undefined ? await boundedParentDir(metadataRoot, modelsDirReal) : undefined;
+  const canonicalParent = await boundedParentDir(assetsRoot, modelsDirReal);
+  const hasEngramDirIn = async (dirs: readonly (string | undefined)[]): Promise<boolean> => {
+    for (const dir of dirs) {
+      if (dir !== undefined && (await hasDirectory(join(dir, 'engram')))) return true;
+    }
+    return false;
+  };
+
+  let useCanonical = false;
+  if (path !== canonical) {
+    const localShard2Stem = clef2SplitShard2Stem(name);
+    const localClaimed =
+      localShard2Stem !== undefined &&
+      ((await hasRegularGgufStemInDir(metadataRoot, localShard2Stem)) ||
+        (await hasEngramDirIn([metadataRoot, logicalParent])));
+    if (!localClaimed) {
+      const canonShard2Stem = clef2SplitShard2Stem(canonicalName);
+      if (
+        canonShard2Stem !== undefined &&
+        ((await hasRegularGgufStemInDir(assetsRoot, canonShard2Stem)) ||
+          (await hasEngramDirIn([assetsRoot, canonicalParent])))
+      ) {
+        useCanonical = true;
+      }
+    }
+  }
+
+  const targetDir = useCanonical ? assetsRoot : metadataRoot;
+  const targetName = useCanonical ? canonicalName : name;
+  const targetParsed = parseGgufFileName(targetName);
+  if (targetParsed === undefined || targetParsed.ordinal !== 1 || targetParsed.shards !== declaredSplitCount) {
+    return false;
+  }
+
+  let dirEntries: Dirent[];
+  try {
+    dirEntries = await readdir(targetDir, { withFileTypes: true });
+  } catch {
+    return false;
+  }
+  const entryKinds = await Promise.all(dirEntries.map((entry) => resolveDirentKind(targetDir, entry)));
+  const ggufNamesInDir: string[] = [];
+  const regularGgufFiles = new Set<string>();
+  for (let index = 0; index < dirEntries.length; index++) {
+    const entryName = dirEntries[index]!.name;
+    if (!entryName.toLowerCase().endsWith('.gguf')) continue;
+    ggufNamesInDir.push(entryName);
+    if (entryKinds[index] === 'file') regularGgufFiles.add(entryName);
+  }
+
+  const fullParts = ggufSplitPartNames(targetName, ggufNamesInDir);
+  if (fullParts !== undefined && fullParts.length === declaredSplitCount) {
+    return fullParts.every((part) => regularGgufFiles.has(part));
+  }
+
+  const prefixParts = ggufSplitPrefixPartNames(targetName, ggufNamesInDir);
+  if (
+    prefixParts === undefined ||
+    prefixParts.length !== declaredSplitCount - 1 ||
+    !prefixParts.every((part) => regularGgufFiles.has(part))
+  ) {
+    return false;
+  }
+
+  if (ggufMetadata.hasPerLayerTokenEmbd === true || ggufMetadata.qwen4Ple === undefined) {
+    return false;
+  }
+
+  const engramDirs = useCanonical
+    ? [assetsRoot, canonicalParent]
+    : [metadataRoot, logicalParent, assetsRoot, canonicalParent];
+  return await hasValidStandaloneQwen4Engram(engramDirs, ggufMetadata.qwen4Ple);
 }
 
 async function hasGgufAssets(modelDir: string, onIoFailure?: (error: unknown) => void): Promise<boolean> {
@@ -1419,6 +1641,22 @@ export async function discoverLocalChatModels(
         ggufMetadata = await readGgufDiscoveryMetadata(path);
       }
       if (ggufHeaderModelType(ggufMetadata) !== ggufPolicyModelType) return;
+      if (
+        isClef2 &&
+        !(await hasCompleteClef2GgufSplitSet({
+          path,
+          canonical,
+          metadataRoot,
+          assetsRoot,
+          name,
+          variantFolder,
+          modelsDirReal,
+          ggufMetadata,
+        }))
+      ) {
+        if (debug) console.warn(`[mlx] skip ${path}: incomplete Clef-2 split GGUF set`);
+        return;
+      }
       if (
         family?.ggufDiscovery?.requiresAssets &&
         !(await hasGgufAssets(effectiveAssetsRoot, (error) => reportFailure(error, path)))

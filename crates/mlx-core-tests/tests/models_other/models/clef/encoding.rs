@@ -139,3 +139,95 @@ fn clef2_encode_with_images_rejects_count_mismatch_and_stray_image_pad() {
         err.reason
     );
 }
+
+#[test]
+fn clef2_encode_with_images_budgeted_skips_state_when_fixed_exceeds_limit_and_enforces_budget() {
+    use mlx_core::models::clef::encoding::{encode_with_images, encode_with_images_budgeted};
+
+    let req: Request = serde_json::from_str(
+        r#"{"state":"abcdefghij","images":["a"],"questions":{"q":{"type":"noul"}}}"#,
+    )
+    .unwrap();
+    let tokenize = |frags: &[String]| {
+        Ok(frags
+            .iter()
+            .map(|s| s.chars().map(u32::from).collect())
+            .collect())
+    };
+    let full = encode_with_images(&req, tokenize, 16384, &[2]).unwrap();
+    let fixed = full.input_ids.len() - 10; // "abcdefghij" is 10 chars
+
+    // 1. When `fixed > max_length`, `tokenize_state` must NEVER be called.
+    let mut state_called = false;
+    let err = encode_with_images_budgeted(
+        &req,
+        tokenize,
+        |_state, _budget| {
+            state_called = true;
+            Ok(Vec::new())
+        },
+        fixed - 1,
+        &[2],
+    )
+    .unwrap_err();
+    assert!(
+        !state_called,
+        "tokenize_state must not run when fixed > max_length"
+    );
+    assert!(
+        err.reason
+            .contains(&format!("schema requires {fixed} tokens before state")),
+        "unexpected error: {}",
+        err.reason
+    );
+
+    // 2. When `fixed == max_length`, `state_budget == 0`, state is skipped cleanly.
+    let mut zero_budget_called = false;
+    let zero = encode_with_images_budgeted(
+        &req,
+        tokenize,
+        |_state, _budget| {
+            zero_budget_called = true;
+            Ok(Vec::new())
+        },
+        fixed,
+        &[2],
+    )
+    .unwrap();
+    assert!(!zero_budget_called);
+    assert_eq!(zero.input_ids.len(), fixed);
+
+    // 3. When `fixed < max_length`, `tokenize_state` receives exact `state_budget`
+    //    and any excess tokens returned by `tokenize_state` are truncated.
+    let mut seen_budget = None;
+    let budgeted = encode_with_images_budgeted(
+        &req,
+        tokenize,
+        |state, budget| {
+            seen_budget = Some(budget);
+            Ok(state.chars().map(u32::from).collect())
+        },
+        fixed + 4,
+        &[2],
+    )
+    .unwrap();
+    assert_eq!(seen_budget, Some(4));
+    let expected = encode_with_images(&req, tokenize, fixed + 4, &[2]).unwrap();
+    assert_eq!(budgeted.input_ids, expected.input_ids);
+    assert_eq!(budgeted.questions[0].span, expected.questions[0].span);
+
+    // 4. Stray reserved image pad token returned by `tokenize_state` is rejected.
+    let err = encode_with_images_budgeted(
+        &req,
+        tokenize,
+        |_state, _budget| Ok(vec![97, 248056, 98]),
+        fixed + 4,
+        &[2],
+    )
+    .unwrap_err();
+    assert!(
+        err.reason.contains("reserved image placeholder token"),
+        "unexpected error: {}",
+        err.reason
+    );
+}

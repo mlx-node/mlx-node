@@ -22,6 +22,7 @@ test-hooks = ["mlx-paged-attn/test-hooks"]
 
 [dependencies]
 base64-simd = { workspace = true }
+fancy-regex = { workspace = true }
 futures = { workspace = true }
 half = { workspace = true }
 libc = { workspace = true }

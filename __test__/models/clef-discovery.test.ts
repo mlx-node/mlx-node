@@ -46,19 +46,66 @@ function kvStr(key: string, value: string): Buffer {
   return Buffer.concat([ggufStr(key), ggufU32(8), ggufStr(value)]);
 }
 
+function kvU16(key: string, value: number): Buffer {
+  const buf = Buffer.alloc(2);
+  buf.writeUInt16LE(value);
+  return Buffer.concat([ggufStr(key), ggufU32(2), buf]);
+}
+
 function kvU32(key: string, value: number): Buffer {
   return Buffer.concat([ggufStr(key), ggufU32(4), ggufU32(value)]);
+}
+
+function kvU32Array(key: string, values: readonly number[]): Buffer {
+  return Buffer.concat([ggufStr(key), ggufU32(9), ggufU32(4), ggufU64(values.length), ...values.map(ggufU32)]);
 }
 
 function kvBool(key: string, value: boolean): Buffer {
   return Buffer.concat([ggufStr(key), ggufU32(7), Buffer.from([value ? 1 : 0])]);
 }
 
-function qwen4Gguf(opts?: { embeddingLength?: number; inlineVision?: boolean }): Buffer {
+function qwen4Gguf(opts?: {
+  embeddingLength?: number;
+  inlineVision?: boolean;
+  splitCount?: number;
+  splitNo?: number;
+  ple?: { width: number; layers: number[]; headOffsets: number[]; headVocabSizes: number[] };
+  includePerLayerEmbd?: boolean;
+}): Buffer {
   const entries = [kvStr('general.architecture', 'qwen4exp')];
   if (opts?.embeddingLength !== undefined) entries.push(kvU32('qwen4exp.embedding_length', opts.embeddingLength));
-  const tensors = opts?.inlineVision ? [{ name: 'visual.patch_embed.proj.weight', dims: [1152, 3, 16, 16] }] : [];
+  if (opts?.splitCount !== undefined) entries.push(kvU16('split.count', opts.splitCount));
+  if (opts?.splitNo !== undefined) entries.push(kvU16('split.no', opts.splitNo));
+  if (opts?.ple !== undefined) {
+    entries.push(
+      kvU32('qwen4exp.embedding_length_per_layer_input', opts.ple.width),
+      kvU32Array('qwen4exp.ple.layers', opts.ple.layers),
+      kvU32Array('qwen4exp.ple.head_offsets', opts.ple.headOffsets),
+      kvU32Array('qwen4exp.ple.head_vocab_sizes', opts.ple.headVocabSizes),
+    );
+  }
+  const tensors: Array<{ name: string; dims?: number[]; dtype?: number }> = [];
+  if (opts?.inlineVision) tensors.push({ name: 'visual.patch_embed.proj.weight', dims: [1152, 3, 16, 16] });
+  if (opts?.includePerLayerEmbd) tensors.push({ name: 'per_layer_token_embd.weight', dims: [32, 64], dtype: 8 });
   return buildGguf(entries, tensors);
+}
+
+function standaloneEngramGguf(opts: {
+  width: number;
+  rows: number;
+  dtype?: number;
+  tensorName?: string;
+  truncateBytes?: number;
+}): Buffer {
+  const dtype = opts.dtype ?? 8; // Q8_0
+  const tensorName = opts.tensorName ?? 'per_layer_token_embd.weight';
+  const header = buildGguf([], [{ name: tensorName, dims: [opts.width, opts.rows], dtype }]);
+  const alignedHeaderLen = Math.ceil(header.length / 32) * 32;
+  const blockSize = dtype === 0 || dtype === 1 || dtype === 30 ? 1 : 32;
+  const typeSize = dtype === 0 ? 4 : dtype === 1 || dtype === 30 ? 2 : dtype === 8 ? 34 : 18;
+  const dataBytes = ((opts.width * opts.rows) / blockSize) * typeSize;
+  const full = Buffer.concat([header, Buffer.alloc(alignedHeaderLen - header.length + dataBytes)]);
+  return opts.truncateBytes ? full.subarray(0, full.length - opts.truncateBytes) : full;
 }
 
 function mmprojGguf(projectionDim = 2048): Buffer {
@@ -402,6 +449,120 @@ it('matches Rust tiktoken.model-before-tokenizer.json precedence in Clef-2 disco
   expect(await discoverLocalChatModels(root, { includeDecisions: true })).toMatchObject([
     { modelType: 'clef', supportsImages: true },
   ]);
+});
+
+it('skips incomplete split Clef-2 GGUFs unless shard 2 or a valid standalone Engram sidecar is present', async () => {
+  const root = await mkdtemp(join(tmpdir(), 'clef-2-split-check-'));
+  dirs.push(root);
+  const ple = { width: 32, layers: [0, 1], headOffsets: [0, 32], headVocabSizes: [32, 32] };
+
+  // 1. Partial Clef-2 copy with ONLY shard 1 (split.count = 2) + sidecars (no shard 2, no engram/) -> skipped.
+  const partialDir = join(root, 'clef-2-partial');
+  await mkdir(partialDir);
+  await writeFile(join(partialDir, 'config.json'), JSON.stringify(CLEF2_CONFIG));
+  await writeFile(join(partialDir, 'joint_head_config.json'), '{}');
+  await writeFile(join(partialDir, 'joint_head.safetensors'), 'fixture');
+  await writeFile(join(partialDir, 'tokenizer_config.json'), '{}');
+  await writeFile(join(partialDir, 'tiktoken.model'), 'fixture');
+  const shard1 = join(partialDir, 'Clef-2-UD-Q6_K-00001-of-00002.gguf');
+  await writeFile(shard1, qwen4Gguf({ embeddingLength: 2048, splitCount: 2, splitNo: 0, ple }));
+  expect(await discoverLocalChatModels(root, { includeDecisions: true })).toEqual([]);
+
+  // 2. Same partial shard 1 + a corrupt/empty dummy engram/*.gguf_file -> skipped.
+  const engramDir = join(partialDir, 'engram');
+  await mkdir(engramDir);
+  const engramPath = join(engramDir, 'Clef-2-engram-Q8_0.gguf_file');
+  await writeFile(engramPath, 'corrupt-engram');
+  expect(await discoverLocalChatModels(root, { includeDecisions: true })).toEqual([]);
+  await writeFile(engramPath, '');
+  expect(await discoverLocalChatModels(root, { includeDecisions: true })).toEqual([]);
+
+  // Truncated standalone engram (valid header, truncated tensor payload) -> skipped.
+  await writeFile(engramPath, standaloneEngramGguf({ width: 32, rows: 64, dtype: 8, truncateBytes: 16 }));
+  expect(await discoverLocalChatModels(root, { includeDecisions: true })).toEqual([]);
+
+  // Wrong tensor name or mismatched shape -> skipped.
+  await writeFile(engramPath, standaloneEngramGguf({ width: 32, rows: 64, dtype: 8, tensorName: 'other.weight' }));
+  expect(await discoverLocalChatModels(root, { includeDecisions: true })).toEqual([]);
+  await writeFile(engramPath, standaloneEngramGguf({ width: 64, rows: 64, dtype: 8 }));
+  expect(await discoverLocalChatModels(root, { includeDecisions: true })).toEqual([]);
+
+  // 3. Valid standalone engram/Clef-2-engram-Q8_0.gguf_file -> discovered cleanly as modelType: 'clef'.
+  await writeFile(engramPath, standaloneEngramGguf({ width: 32, rows: 64, dtype: 8 }));
+  expect(await discoverLocalChatModels(root)).toEqual([]);
+  expect(await discoverLocalChatModels(root, { includeDecisions: true })).toMatchObject([
+    { path: shard1, modelType: 'clef', variant: 'UD-Q6_K', contextWindow: 16384 },
+  ]);
+
+  // Same-tier ambiguous engram tie fails closed.
+  const tiedEngram = join(engramDir, 'Clef-2-engram-alt-Q8_0.gguf_file');
+  await writeFile(tiedEngram, standaloneEngramGguf({ width: 32, rows: 64, dtype: 8 }));
+  expect(await discoverLocalChatModels(root, { includeDecisions: true })).toEqual([]);
+  await rm(tiedEngram);
+
+  // Non-zero split.no on shard 1 is rejected even when standalone engram exists.
+  await writeFile(shard1, qwen4Gguf({ embeddingLength: 2048, splitCount: 2, splitNo: 1, ple }));
+  expect(await discoverLocalChatModels(root, { includeDecisions: true })).toEqual([]);
+
+  // Quant-subfolder layout with parent engram/Clef-2-engram-Q8_0.gguf_file (Brooooooklyn/Clef-2-GGUF) -> discovered.
+  await rm(partialDir, { recursive: true });
+  const repoDir = join(root, 'clef-2-gguf');
+  const q6Dir = join(repoDir, 'UD-Q6_K');
+  const parentEngramDir = join(repoDir, 'engram');
+  await Promise.all([mkdir(q6Dir, { recursive: true }), mkdir(parentEngramDir, { recursive: true })]);
+  await writeFile(join(repoDir, 'config.json'), JSON.stringify(CLEF2_CONFIG));
+  await writeFile(join(repoDir, 'joint_head_config.json'), '{}');
+  await writeFile(join(repoDir, 'joint_head.safetensors'), 'fixture');
+  await writeFile(join(repoDir, 'tokenizer_config.json'), '{}');
+  await writeFile(join(repoDir, 'tiktoken.model'), 'fixture');
+  const subShard1 = join(q6Dir, 'Clef-2-UD-Q6_K-00001-of-00002.gguf');
+  await writeFile(subShard1, qwen4Gguf({ embeddingLength: 2048, splitCount: 2, splitNo: 0, ple }));
+  await writeFile(
+    join(parentEngramDir, 'Clef-2-engram-Q8_0.gguf_file'),
+    standaloneEngramGguf({ width: 32, rows: 64, dtype: 8 }),
+  );
+  expect(await discoverLocalChatModels(root, { includeDecisions: true })).toMatchObject([
+    { path: subShard1, modelType: 'clef', variant: 'UD-Q6_K', contextWindow: 16384 },
+  ]);
+
+  // If shard 1 already embeds per_layer_token_embd.weight, a standalone engram cannot replace missing shard 2.
+  await writeFile(
+    subShard1,
+    qwen4Gguf({ embeddingLength: 2048, splitCount: 2, splitNo: 0, ple, includePerLayerEmbd: true }),
+  );
+  expect(await discoverLocalChatModels(root, { includeDecisions: true })).toEqual([]);
+});
+
+it('validates canonical split siblings for renamed Clef-2 symlinks', async () => {
+  const root = await mkdtemp(join(tmpdir(), 'clef-2-renamed-symlink-'));
+  dirs.push(root);
+  const extDir = join(root, 'external-clef-2');
+  const modelsDir = join(root, 'models');
+  const managedDir = join(modelsDir, 'custom-clef2');
+  await Promise.all([mkdir(extDir, { recursive: true }), mkdir(managedDir, { recursive: true })]);
+
+  const extShard1 = join(extDir, 'Clef-2-UD-Q6_K-00001-of-00002.gguf');
+  const extShard2 = join(extDir, 'Clef-2-UD-Q6_K-00002-of-00002.gguf');
+  await writeFile(extShard1, qwen4Gguf({ embeddingLength: 2048, splitCount: 2, splitNo: 0 }));
+  await writeFile(extShard2, 'shard2');
+
+  await writeFile(join(managedDir, 'config.json'), JSON.stringify(CLEF2_CONFIG));
+  await writeFile(join(managedDir, 'joint_head_config.json'), '{}');
+  await writeFile(join(managedDir, 'joint_head.safetensors'), 'fixture');
+  await writeFile(join(managedDir, 'tokenizer_config.json'), '{}');
+  await writeFile(join(managedDir, 'tiktoken.model'), 'fixture');
+  const renamedLink = join(managedDir, 'custom-clef2.gguf');
+  await symlink(extShard1, renamedLink);
+
+  // External dir has shard 2 -> discovered cleanly.
+  expect(await discoverLocalChatModels(modelsDir)).toEqual([]);
+  expect(await discoverLocalChatModels(modelsDir, { includeDecisions: true })).toMatchObject([
+    { path: renamedLink, modelType: 'clef', contextWindow: 16384 },
+  ]);
+
+  // External dir lacks shard 2 (and has no engram/) -> skipped.
+  await rm(extShard2);
+  expect(await discoverLocalChatModels(modelsDir, { includeDecisions: true })).toEqual([]);
 });
 
 it('accepts only bounded embedded images on decision requests', async () => {
