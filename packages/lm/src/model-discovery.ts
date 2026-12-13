@@ -33,6 +33,7 @@ import {
   readDirectoryChatTemplate,
   readGgufDiscoveryMetadata,
   readModelConfig,
+  resolveClef2SidecarDir,
   type GgufDiscoveryMetadata,
 } from './model-detection.js';
 import {
@@ -553,6 +554,11 @@ async function readSafetensorsHeader(filePath: string): Promise<ParsedSafetensor
 function isPathWithinRoot(canonicalRoot: string, canonicalTarget: string): boolean {
   const rel = relative(canonicalRoot, canonicalTarget);
   return rel !== '' && rel !== '..' && !rel.startsWith(`..${sep}`) && !isAbsolute(rel);
+}
+
+function isSameOrAncestorPath(dir: string, target: string): boolean {
+  const rel = relative(dir, target);
+  return rel === '' || (rel !== '..' && !rel.startsWith(`..${sep}`) && !isAbsolute(rel));
 }
 
 async function readBoundedRegularFile(filePath: string, maxBytes: number): Promise<Buffer | null> {
@@ -1358,36 +1364,43 @@ export async function discoverLocalChatModels(
       // loading it reaches the same canonical file either way.
       const canonical = await realpath(path);
       const assetsRoot = dirname(canonical);
-      const modelType = await detectModelType(canonical);
-
-      // Resolve where Clef-2 sidecars live (sibling `assetsRoot` for flat bundles,
-      // parent folder for quant-subfolder bundles like `<repo>/UD-Q6_K/Clef-2-...gguf`)
-      // and determine the GGUF policy family BEFORE reading the GGUF header so
-      // non-matching quant names are filtered without extra I/O and a CLEF-1 GGUF
-      // beside a Clef-2 config.json is rejected instead of admitted as multimodal Clef-2.
+      const clef2Options = {
+        allowLogicalParent: variantFolder !== undefined,
+        boundaryRootReal: modelsDirReal,
+        canonicalPath: canonical,
+      };
+      // Resolve Clef-2 sidecars in logical-before-canonical, sibling-before-parent
+      // order (matching Rust `qwen4_exp::clef::sidecar_dir`, bounded by `modelsDirReal`)
+      // BEFORE reading the GGUF header so:
+      // - Cross-volume Locate bundles (where the managed logical folder holds Clef-2's
+      //   `config.json`, `joint_head*`, and tokenizer while the symlinked external
+      //   GGUF has no sidecars) are classified as `'clef'`, never `'qwen4_exp'`.
+      // - A CLEF-1 (or non-`qwen4exp`) GGUF beside a Clef-2 `config.json` is still
+      //   rejected by the GGUF header check below.
+      let modelType: ModelType;
       let effectiveAssetsRoot = assetsRoot;
       let isClef2 = false;
-      if (modelType === 'clef') {
-        let clefConfig: unknown;
-        try {
-          clefConfig = await readModelConfig(assetsRoot);
-        } catch (err) {
-          if (errorCode(err) === 'ENOENT' && variantFolder !== undefined) {
-            const parentAssetsRoot = dirname(assetsRoot);
-            if (parentAssetsRoot !== assetsRoot && parentAssetsRoot !== modelsDirReal) {
-              try {
-                clefConfig = await readModelConfig(parentAssetsRoot);
-                effectiveAssetsRoot = parentAssetsRoot;
-              } catch (parentErr) {
-                if (errorCode(parentErr) !== 'ENOENT') throw parentErr;
-              }
-            }
-          } else if (errorCode(err) !== 'ENOENT') {
-            throw err;
+      const logicalClef2Dir =
+        path !== canonical
+          ? await resolveClef2SidecarDir(path, { ...clef2Options, logicalOnly: true, ignoreClairic: true })
+          : undefined;
+      if (logicalClef2Dir !== undefined) {
+        modelType = 'clef';
+        effectiveAssetsRoot = logicalClef2Dir;
+        isClef2 = true;
+      } else {
+        modelType = await detectModelType(canonical, undefined, {
+          allowLogicalParent: true,
+          boundaryRootReal: modelsDirReal,
+          canonicalPath: canonical,
+        });
+        if (modelType === 'qwen4_exp' || modelType === 'clef') {
+          const clef2Dir = await resolveClef2SidecarDir(path, clef2Options);
+          if (clef2Dir !== undefined) {
+            modelType = 'clef';
+            effectiveAssetsRoot = clef2Dir;
+            isClef2 = true;
           }
-        }
-        if (clefConfig !== undefined && matchFamily(effectiveAssetsRoot, clefConfig) === 'qwen4_exp') {
-          isClef2 = true;
         }
       }
 
@@ -1417,18 +1430,20 @@ export async function discoverLocalChatModels(
       const names = ggufNames(name, repoFolder, variantFolder);
       const splitFileId = names.split ? name.slice(0, -'.gguf'.length) : undefined;
       // Mirror Rust's `attach_mmproj` sibling-before-parent (logical before canonical)
-      // search order while never scanning `modelsDir` (or its parent) for flat GGUFs.
+      // search order while never scanning `modelsDir` (or its ancestors) for flat GGUFs.
       const projectorDirs: string[] = [metadataRoot, assetsRoot];
       if (variantFolder !== undefined) {
         const logicalParent = dirname(metadataRoot);
         if (logicalParent !== metadataRoot) {
           const logicalParentReal = await realpath(logicalParent).catch(() => undefined);
-          if (logicalParentReal !== undefined && logicalParentReal !== modelsDirReal) {
+          if (logicalParentReal !== undefined && !isSameOrAncestorPath(logicalParentReal, modelsDirReal)) {
             projectorDirs.push(logicalParentReal);
           }
         }
+      }
+      if (variantFolder !== undefined || isClef2) {
         const canonicalParent = dirname(assetsRoot);
-        if (canonicalParent !== assetsRoot && canonicalParent !== modelsDirReal) {
+        if (canonicalParent !== assetsRoot && !isSameOrAncestorPath(canonicalParent, modelsDirReal)) {
           projectorDirs.push(canonicalParent);
         }
       }

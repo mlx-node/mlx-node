@@ -566,6 +566,196 @@ describe('Decide JSON view + text-only model guard and PDF filtering', () => {
     });
     await waitFor(() => !(rootEl.textContent ?? '').includes('Images require Clef-2'));
   });
+
+  it('removes only images from a valid JSON draft while preserving typed criteria and unblocking Run', async () => {
+    const calls: Array<{ method: string; path: string; body?: unknown }> = [];
+    const textOnlyState: SystemOneState = {
+      sidecarRunning: true,
+      models: [
+        {
+          id: 'Clef-Flash-Q8_0',
+          name: 'Clef-Flash-Q8_0',
+          modelType: 'clef',
+          format: 'gguf',
+          variant: 'Q8_0',
+          supportsImages: false,
+          contextWindow: 16384,
+          resident: false,
+          path: join(modelsDir, 'clef-flash-gguf', 'Clef-Flash-Q8_0.gguf'),
+        },
+        {
+          id: 'clef-2',
+          name: 'clef-2',
+          modelType: 'clef',
+          format: 'mlx',
+          variant: 'BF16',
+          supportsImages: true,
+          contextWindow: 16384,
+          resident: false,
+          path: join(modelsDir, 'clef-2'),
+        },
+      ],
+      activeJobId: null,
+      history: [],
+    };
+    restoreApi = stubApi(
+      {
+        ...routes(),
+        '/systemone/state': textOnlyState,
+        'POST /systemone/run': { jobId: 'job-typed' },
+      },
+      { onCall: (call) => calls.push({ method: call.method, path: call.path, body: call.body }) },
+    );
+
+    mounted = await renderPage(
+      createElement(MemoryRouter, { initialEntries: ['/system-one?model=Clef-Flash-Q8_0'] }, createElement(SystemOne)),
+      (text) => text.includes('Try an example'),
+    );
+    const rootEl = mounted.container;
+    await waitFor(
+      () => rootEl.querySelector('button[aria-haspopup="menu"]')?.getAttribute('title') === 'Clef-Flash-Q8_0',
+    );
+
+    act(() => {
+      rootEl.querySelector<HTMLButtonElement>('[aria-label="Input view"] [data-value="json"]')!.click();
+    });
+    const textarea = () => rootEl.querySelector<HTMLTextAreaElement>('textarea[aria-label="Raw JSON request payload"]');
+    await waitFor(() => textarea() !== null);
+
+    const typedPayloadWithoutImages = {
+      state: { ticket_id: 42, urgent: true },
+      questions: {
+        severity: { type: 'score', criteria: [0, 1, 2] },
+        escalate: { type: 'noul', criteria: { true: true, false: false } },
+      },
+    };
+    const rawWithTypedCriteriaAndImage = JSON.stringify(
+      {
+        ...typedPayloadWithoutImages,
+        images: ['data:image/png;base64,AAAA'],
+      },
+      null,
+      2,
+    );
+    act(() => {
+      setNativeTextareaValue(textarea()!, rawWithTypedCriteriaAndImage);
+    });
+    await waitFor(() => (rootEl.textContent ?? '').includes('Images require Clef-2'));
+
+    act(() => {
+      byRole(rootEl, 'button', 'Remove images')!.click();
+    });
+    await waitFor(() => !(rootEl.textContent ?? '').includes('Images require Clef-2'));
+
+    const afterRemove = JSON.parse(textarea()!.value) as Record<string, unknown>;
+    expect(Object.hasOwn(afterRemove, 'images')).toBe(false);
+    expect(afterRemove).toEqual(typedPayloadWithoutImages);
+    const severity = (afterRemove.questions as Record<string, { criteria: unknown[] }>).severity!;
+    expect(severity.criteria).toEqual([0, 1, 2]);
+    expect(severity.criteria.every((v) => typeof v === 'number')).toBe(true);
+
+    // Run is now unblocked and submits the exact typed JSON payload without images.
+    act(() => {
+      byRole(rootEl, 'button', 'Run')!.click();
+    });
+    await waitFor(() => calls.some((c) => c.method === 'POST' && c.path.endsWith('/systemone/run')));
+    const runCall = calls.find((c) => c.method === 'POST' && c.path.endsWith('/systemone/run'));
+    expect(runCall?.body).toEqual({
+      model: 'Clef-Flash-Q8_0',
+      payload: typedPayloadWithoutImages,
+      mode: 'decide',
+    });
+  });
+
+  it('clears decisionImages without destroying an invalid raw JSON draft on Remove images', async () => {
+    const calls: Array<{ method: string; path: string; body?: unknown }> = [];
+    const textOnlyState: SystemOneState = {
+      sidecarRunning: true,
+      models: [
+        {
+          id: 'Clef-Flash-Q8_0',
+          name: 'Clef-Flash-Q8_0',
+          modelType: 'clef',
+          format: 'gguf',
+          variant: 'Q8_0',
+          supportsImages: false,
+          contextWindow: 16384,
+          resident: false,
+          path: join(modelsDir, 'clef-flash-gguf', 'Clef-Flash-Q8_0.gguf'),
+        },
+        {
+          id: 'clef-2',
+          name: 'clef-2',
+          modelType: 'clef',
+          format: 'mlx',
+          variant: 'BF16',
+          supportsImages: true,
+          contextWindow: 16384,
+          resident: false,
+          path: join(modelsDir, 'clef-2'),
+        },
+      ],
+      activeJobId: null,
+      history: [],
+    };
+    restoreApi = stubApi(
+      {
+        ...routes(),
+        '/systemone/state': textOnlyState,
+        'POST /systemone/run': { jobId: 'job-invalid' },
+      },
+      { onCall: (call) => calls.push({ method: call.method, path: call.path, body: call.body }) },
+    );
+
+    mounted = await renderPage(
+      createElement(MemoryRouter, { initialEntries: ['/system-one?model=Clef-Flash-Q8_0'] }, createElement(SystemOne)),
+      (text) => text.includes('Try an example'),
+    );
+    const rootEl = mounted.container;
+    await waitFor(
+      () => rootEl.querySelector('button[aria-haspopup="menu"]')?.getAttribute('title') === 'Clef-Flash-Q8_0',
+    );
+
+    act(() => {
+      rootEl.querySelector<HTMLButtonElement>('[aria-label="Input view"] [data-value="json"]')!.click();
+    });
+    const textarea = () => rootEl.querySelector<HTMLTextAreaElement>('textarea[aria-label="Raw JSON request payload"]');
+    await waitFor(() => textarea() !== null);
+
+    // Seed decisionImages via a valid payload with an image.
+    const rawWithImage = JSON.stringify({
+      state: 'Initial state',
+      questions: { severity: { type: 'score', criteria: [0, 1, 2] } },
+      images: ['data:image/png;base64,AAAA'],
+    });
+    act(() => {
+      setNativeTextareaValue(textarea()!, rawWithImage);
+    });
+    await waitFor(() => (rootEl.textContent ?? '').includes('Images require Clef-2'));
+
+    // Introduce a syntax error while editing: decisionImages remains non-empty so the banner stays up.
+    const brokenDraft = '{"state": "work in progress", "questions": { "severity": { "criteria": [0, 1, 2]';
+    act(() => {
+      setNativeTextareaValue(textarea()!, brokenDraft);
+    });
+    await waitFor(() => (rootEl.textContent ?? '').includes('Invalid JSON:'));
+    expect(rootEl.textContent ?? '').toContain('Images require Clef-2');
+
+    // Clicking Remove images clears decisionImages and dismisses the image warning, but keeps the user's draft text.
+    act(() => {
+      byRole(rootEl, 'button', 'Remove images')!.click();
+    });
+    await waitFor(() => !(rootEl.textContent ?? '').includes('Images require Clef-2'));
+    expect(textarea()!.value).toBe(brokenDraft);
+    expect(rootEl.textContent ?? '').toContain('Invalid JSON:');
+
+    // Run stays blocked because the JSON syntax error is still present.
+    act(() => {
+      byRole(rootEl, 'button', 'Run')!.click();
+    });
+    await new Promise((resolve) => setTimeout(resolve, 25));
+    expect(calls.filter((c) => c.path.includes('/systemone/run'))).toEqual([]);
+  });
 });
 
 describe('BatchView Decide text-only image recovery and Decide error copy', () => {

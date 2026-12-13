@@ -34,6 +34,21 @@ export interface DecisionEntry {
   binding: Binding;
 }
 
+interface PendingDecisionDisposal {
+  cancelled: boolean;
+  onCancel?: () => void;
+}
+
+/** Coordination handle for a queued decision-model disposal microtask. */
+export interface DecisionDisposalHandle {
+  /**
+   * Transition a queued disposal from pending to started iff it was not
+   * cancelled by re-registration and the model is still unowned and idle.
+   * Marks the model as disposing/disposed so later `register()` calls throw.
+   */
+  tryStart(): boolean;
+}
+
 /** Injectable seams for {@link DecisionRegistry} (unit tests). */
 export interface DecisionRegistryDeps {
   /** Lane time ledger each running decision credits; defaults to the process-wide {@link WORK}. */
@@ -63,6 +78,8 @@ export interface ResidentDecisionBinding {
 export class DecisionRegistry {
   private readonly entries = new Map<string, DecisionEntry>();
   private readonly bindings = new WeakMap<SystemOneModel, Binding>();
+  private readonly pendingDisposals = new Map<SystemOneModel, PendingDecisionDisposal>();
+  private readonly disposedModels = new WeakSet<SystemOneModel>();
   private readonly permits = new WeakMap<
     PreDispatchAdmission,
     { binding: Binding; released: boolean; consumed: boolean }
@@ -110,7 +127,53 @@ export class DecisionRegistry {
   lane(name: string): ModelAdmissionLane | undefined {
     return this.entries.get(name)?.binding;
   }
+  /** True once `model.dispose()` has started (or completed) for this instance. */
+  isDisposingOrDisposed(model: SystemOneModel): boolean {
+    return this.disposedModels.has(model);
+  }
+  /** True while `model` has any live alias, pre-dispatch permit, or active dispatch. */
+  hasModel(model: SystemOneModel): boolean {
+    const binding = this.bindings.get(model);
+    return binding !== undefined && (binding.refCount > 0 || binding.pending > 0 || binding.active > 0);
+  }
+  /**
+   * Register a cancellable pending disposal for an idle, unowned model.
+   * Re-registering the same model before `tryStart()` runs cancels the pending
+   * teardown and invokes `onCancel` instead of disposing the live instance.
+   */
+  beginPendingDisposal(model: SystemOneModel, onCancel?: () => void): DecisionDisposalHandle {
+    const previous = this.pendingDisposals.get(model);
+    if (previous) {
+      previous.cancelled = true;
+      this.pendingDisposals.delete(model);
+      previous.onCancel?.();
+    }
+    const token: PendingDecisionDisposal = { cancelled: false, onCancel };
+    this.pendingDisposals.set(model, token);
+    return {
+      tryStart: () => {
+        if (token.cancelled || this.pendingDisposals.get(model) !== token) return false;
+        if (this.hasModel(model)) {
+          token.cancelled = true;
+          this.pendingDisposals.delete(model);
+          return false;
+        }
+        this.pendingDisposals.delete(model);
+        this.disposedModels.add(model);
+        return true;
+      },
+    };
+  }
   register(name: string, model: SystemOneModel, opts?: { identity?: ModelIdentity }): void {
+    if (this.disposedModels.has(model)) {
+      throw new Error('Cannot register a decision model that is disposing or disposed');
+    }
+    const pendingDisposal = this.pendingDisposals.get(model);
+    if (pendingDisposal) {
+      pendingDisposal.cancelled = true;
+      this.pendingDisposals.delete(model);
+      pendingDisposal.onCancel?.();
+    }
     const existing = this.entries.get(name);
     if (existing) {
       if (existing.binding.model === model) {

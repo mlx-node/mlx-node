@@ -121,6 +121,17 @@ function sameImageAttachments(a: readonly MediaAttachment[], b: readonly MediaAt
   return true;
 }
 
+function stripImagesFromRawJson(rawJson: string): string {
+  try {
+    const parsed: unknown = JSON.parse(rawJson);
+    if (!isPlainObject(parsed) || !Object.hasOwn(parsed, 'images')) return rawJson;
+    const { images: _removed, ...rest } = parsed;
+    return JSON.stringify(rest, null, 2);
+  } catch {
+    return rawJson;
+  }
+}
+
 export default function SystemOne(): ReactElement {
   const [searchParams, setSearchParams] = useSearchParams();
   const requestedModelParam = searchParams.get('model');
@@ -1599,8 +1610,7 @@ export default function SystemOne(): ReactElement {
           disabled={isRunning}
           onClick={() => {
             setDecisionImages([]);
-            setRawJsonDraft(null);
-            setRawJsonError(null);
+            setRawJsonDraft((prev) => (prev === null ? null : stripImagesFromRawJson(prev)));
           }}
         >
           Remove images

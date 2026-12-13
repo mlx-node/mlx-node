@@ -49,20 +49,42 @@ fn directory(path: &Path) -> &Path {
     }
 }
 
+fn is_qwen4_model_type(raw: &Value) -> bool {
+    matches!(
+        raw["model_type"].as_str(),
+        Some("qwen4_moe" | "qwen4_exp" | "qwen4_moe_text" | "qwen4_exp_text")
+    )
+}
+
 fn has_sidecars(dir: &Path) -> bool {
-    dir.join("config.json").is_file() || dir.join("joint_head_config.json").is_file()
+    if dir.join("joint_head_config.json").is_file() || dir.join("joint_head.safetensors").is_file()
+    {
+        return true;
+    }
+    let config = dir.join("config.json");
+    if !config.is_file() {
+        return false;
+    }
+    let Ok(bytes) = std::fs::read(config) else {
+        return false;
+    };
+    serde_json::from_slice::<Value>(&bytes)
+        .ok()
+        .is_some_and(|raw| is_qwen4_model_type(&raw))
 }
 
 /// Directory containing Clef-2 sidecars (`config.json`, `joint_head*`,
-/// `tiktoken.model`). Checks the sibling directory first, then falls back to
-/// the parent directory when an explicit `.gguf` sits inside a quantization
-/// subdirectory (e.g. `<root>/UD-Q6_K/Clef-2-UD-Q6_K-00001-of-00002.gguf`).
+/// `tiktoken.model`). Checks logical sibling, logical parent, canonical
+/// sibling, then canonical parent (deduplicated by canonical path) when
+/// `path` is a `.gguf` file — covering both cross-volume Locate managed
+/// bundles (sidecars in logical managed folder) and bare symlinks pointing
+/// to a complete external Clef-2 checkpoint.
 fn sidecar_dir(path: &Path) -> PathBuf {
     let dir = directory(path);
-    if !is_gguf_path(path) || has_sidecars(dir) {
+    if !is_gguf_path(path) {
         return dir.to_path_buf();
     }
-    let parent = dir
+    let logical_parent = dir
         .parent()
         .filter(|p| !p.as_os_str().is_empty())
         .map(Path::to_path_buf)
@@ -78,10 +100,37 @@ fn sidecar_dir(path: &Path) -> PathBuf {
                 .parent()
                 .map(Path::to_path_buf)
         });
-    if let Some(parent) = parent
-        && has_sidecars(&parent)
+    let canonical = path.canonicalize().ok();
+    let canonical_sibling = canonical
+        .as_deref()
+        .and_then(Path::parent)
+        .filter(|p| !p.as_os_str().is_empty())
+        .map(Path::to_path_buf);
+    let canonical_parent = canonical_sibling
+        .as_deref()
+        .and_then(Path::parent)
+        .filter(|p| !p.as_os_str().is_empty())
+        .map(Path::to_path_buf);
+
+    let mut seen: HashSet<PathBuf> = HashSet::with_capacity(4);
+    for candidate in [
+        Some(dir.to_path_buf()),
+        logical_parent,
+        canonical_sibling,
+        canonical_parent,
+    ]
+    .into_iter()
+    .flatten()
     {
-        return parent;
+        let key = candidate
+            .canonicalize()
+            .unwrap_or_else(|_| candidate.clone());
+        if !seen.insert(key) {
+            continue;
+        }
+        if has_sidecars(&candidate) {
+            return candidate;
+        }
     }
     dir.to_path_buf()
 }
@@ -198,10 +247,7 @@ pub fn is_checkpoint(path: &Path) -> Result<bool> {
     let Ok(raw) = serde_json::from_slice::<Value>(&bytes) else {
         return Ok(false);
     };
-    if !matches!(
-        raw["model_type"].as_str(),
-        Some("qwen4_moe" | "qwen4_exp" | "qwen4_moe_text" | "qwen4_exp_text")
-    ) {
+    if !is_qwen4_model_type(&raw) {
         return Ok(false);
     }
     if !dir.join("joint_head_config.json").is_file()

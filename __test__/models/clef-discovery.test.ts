@@ -1,4 +1,4 @@
-import { mkdtemp, writeFile, rm, mkdir } from 'node:fs/promises';
+import { mkdir, mkdtemp, rm, symlink, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 
@@ -217,6 +217,110 @@ it('discovers quant-subfolder split Clef-2 GGUFs (Brooooooklyn/Clef-2-GGUF layou
   // Removing parent config.json fails closed in detectModelType.
   await rm(join(repoDir, 'config.json'));
   await expect(detectModelType(q6Shard1)).rejects.toThrow('requires a sibling config.json');
+});
+
+it('classifies cross-volume Locate Clef-2 symlinks as clef (never qwen4_exp) across external/managed mmproj and missing tokenizer', async () => {
+  const root = await mkdtemp(join(tmpdir(), 'clef-2-xvol-'));
+  dirs.push(root);
+  const extDir = join(root, 'external-volume');
+  const extQ6Dir = join(extDir, 'UD-Q6_K');
+  const modelsDir = join(root, 'models');
+  const managedDir = join(modelsDir, 'clef-2-gguf-ud-q6_k');
+  const managedQ6Dir = join(managedDir, 'UD-Q6_K');
+  await Promise.all([mkdir(extQ6Dir, { recursive: true }), mkdir(managedQ6Dir, { recursive: true })]);
+
+  // External volume holds ONLY split Clef-2 GGUFs + mmproj-BF16.gguf (no decision sidecars).
+  const extShard1 = join(extQ6Dir, 'Clef-2-UD-Q6_K-00001-of-00002.gguf');
+  const extShard2 = join(extQ6Dir, 'Clef-2-UD-Q6_K-00002-of-00002.gguf');
+  await writeFile(extShard1, qwen4Gguf({ embeddingLength: 2048 }));
+  await writeFile(extShard2, 'shard2');
+  await writeFile(join(extDir, 'mmproj-BF16.gguf'), mmprojGguf(2048));
+
+  // Managed folder symlinks split GGUFs under UD-Q6_K/ and stores Clef-2 sidecars in managed root.
+  const linkShard1 = join(managedQ6Dir, 'Clef-2-UD-Q6_K-00001-of-00002.gguf');
+  const linkShard2 = join(managedQ6Dir, 'Clef-2-UD-Q6_K-00002-of-00002.gguf');
+  await symlink(extShard1, linkShard1);
+  await symlink(extShard2, linkShard2);
+  await writeFile(join(managedDir, 'config.json'), JSON.stringify(CLEF2_CONFIG));
+  await writeFile(join(managedDir, 'joint_head_config.json'), '{}');
+  await writeFile(join(managedDir, 'joint_head.safetensors'), 'fixture');
+  await writeFile(join(managedDir, 'tokenizer_config.json'), '{}');
+  await writeFile(join(managedDir, 'tiktoken.model'), 'fixture');
+
+  // 1. mmproj-BF16.gguf ONLY on external parent dir: classified as clef (never qwen4_exp), supportsImages: true.
+  expect(await detectModelType(linkShard1)).toBe('clef');
+  expect(await discoverLocalChatModels(modelsDir)).toEqual([]);
+  expect(await discoverLocalChatModels(modelsDir, { includeDecisions: true })).toMatchObject([
+    { path: linkShard1, modelType: 'clef', supportsImages: true, variant: 'UD-Q6_K', contextWindow: 16384 },
+  ]);
+
+  // 2. mmproj-BF16.gguf ONLY in external sibling UD-Q6_K/ dir: still supportsImages: true.
+  await rm(join(extDir, 'mmproj-BF16.gguf'));
+  await writeFile(join(extQ6Dir, 'mmproj-BF16.gguf'), mmprojGguf(2048));
+  expect(await discoverLocalChatModels(modelsDir)).toEqual([]);
+  expect(await discoverLocalChatModels(modelsDir, { includeDecisions: true })).toMatchObject([
+    { path: linkShard1, modelType: 'clef', supportsImages: true, variant: 'UD-Q6_K' },
+  ]);
+
+  // 3. mmproj-BF16.gguf ONLY in managed root dir: still supportsImages: true.
+  await rm(join(extQ6Dir, 'mmproj-BF16.gguf'));
+  expect(await discoverLocalChatModels(modelsDir, { includeDecisions: true })).toMatchObject([
+    { path: linkShard1, modelType: 'clef', supportsImages: false, variant: 'UD-Q6_K' },
+  ]);
+  await writeFile(join(managedDir, 'mmproj-BF16.gguf'), mmprojGguf(2048));
+  expect(await discoverLocalChatModels(modelsDir)).toEqual([]);
+  expect(await discoverLocalChatModels(modelsDir, { includeDecisions: true })).toMatchObject([
+    { path: linkShard1, modelType: 'clef', supportsImages: true, variant: 'UD-Q6_K' },
+  ]);
+
+  // 4. Missing tiktoken.model in managed dir: skipped by decision discovery AND never published as qwen4_exp chat.
+  await rm(join(managedDir, 'tiktoken.model'));
+  expect(await detectModelType(linkShard1)).toBe('clef');
+  expect(await discoverLocalChatModels(modelsDir)).toEqual([]);
+  expect(await discoverLocalChatModels(modelsDir, { includeDecisions: true })).toEqual([]);
+});
+
+it('resolves bare symlinks pointing to a complete external Clef-2 folder and rejects non-qwen4exp symlinks in Clef-2 bundles', async () => {
+  const root = await mkdtemp(join(tmpdir(), 'clef-2-bare-symlink-'));
+  dirs.push(root);
+  const extRepo = join(root, 'external-clef-2');
+  const extQ6 = join(extRepo, 'UD-Q6_K');
+  const modelsDir = join(root, 'models');
+  await Promise.all([mkdir(extQ6, { recursive: true }), mkdir(modelsDir, { recursive: true })]);
+
+  await writeFile(join(extRepo, 'config.json'), JSON.stringify(CLEF2_CONFIG));
+  await writeFile(join(extRepo, 'joint_head_config.json'), '{}');
+  await writeFile(join(extRepo, 'joint_head.safetensors'), 'fixture');
+  await writeFile(join(extRepo, 'tokenizer_config.json'), '{}');
+  await writeFile(join(extRepo, 'tiktoken.model'), 'fixture');
+  await writeFile(join(extRepo, 'mmproj-BF16.gguf'), mmprojGguf(2048));
+  const extShard1 = join(extQ6, 'Clef-2-UD-Q6_K-00001-of-00002.gguf');
+  await writeFile(extShard1, qwen4Gguf({ embeddingLength: 2048 }));
+  await writeFile(join(extQ6, 'Clef-2-UD-Q6_K-00002-of-00002.gguf'), 'shard2');
+
+  const bareLink = join(modelsDir, 'Clef-2-UD-Q6_K-00001-of-00002.gguf');
+  await symlink(extShard1, bareLink);
+  expect(await detectModelType(bareLink)).toBe('clef');
+  expect(await discoverLocalChatModels(modelsDir)).toEqual([]);
+  expect(await discoverLocalChatModels(modelsDir, { includeDecisions: true })).toMatchObject([
+    { path: bareLink, modelType: 'clef', supportsImages: true, contextWindow: 16384 },
+  ]);
+
+  // A CLEF-1 GGUF symlinked into a managed Clef-2 bundle must still be rejected by GGUF header validation.
+  const badManaged = join(modelsDir, 'bad-clef2-bundle');
+  await mkdir(badManaged);
+  await writeFile(join(badManaged, 'config.json'), JSON.stringify(CLEF2_CONFIG));
+  await writeFile(join(badManaged, 'joint_head_config.json'), '{}');
+  await writeFile(join(badManaged, 'joint_head.safetensors'), 'fixture');
+  await writeFile(join(badManaged, 'tokenizer_config.json'), '{}');
+  await writeFile(join(badManaged, 'tiktoken.model'), 'fixture');
+  const extClef1 = join(root, 'Clef-1-Q8_0.gguf');
+  await writeFile(extClef1, buildGguf([kvStr('general.architecture', 'clef')]));
+  await symlink(extClef1, join(badManaged, 'Clef-1-Q8_0.gguf'));
+
+  const discovered = await discoverLocalChatModels(modelsDir, { includeDecisions: true });
+  expect(discovered).toHaveLength(1);
+  expect(discovered[0]!.path).toBe(bareLink);
 });
 
 it('rejects a CLEF-1 GGUF placed beside a Clef-2 config.json and reports Clairic mismatch on configless qwen4exp GGUF', async () => {

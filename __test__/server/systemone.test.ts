@@ -278,6 +278,48 @@ describe('CLEF System One', () => {
     );
   });
 
+  it('snapshots score criteria in ClefModel.decide() so in-flight caller mutations cannot corrupt score legends', async () => {
+    const started = deferred();
+    const finish = deferred();
+    let capturedRaw = '';
+    const nativeMock = {
+      decideJson: vi.fn(async (raw: string) => {
+        capturedRaw = raw;
+        started.resolve();
+        await finish.promise;
+        return JSON.stringify({
+          input_tokens: 18,
+          questions: [{ id: 'rating', type: 2, options: ['0', '1', '2'], probabilities: [0.7, 0.2, 0.1] }],
+        });
+      }),
+      dispose: vi.fn(async () => {}),
+    };
+    const clef = new ClefModel(nativeMock as unknown as import('@mlx-node/core').ClefModel);
+    const req: import('@mlx-node/lm').ClefRequest = {
+      state: 'incident report',
+      questions: {
+        rating: { type: 'score', criteria: ['high', 'medium', 'low'] },
+      },
+    };
+
+    const pending = clef.decide(req);
+    await started.promise;
+
+    // Mutate criteria in place AND swap the question entry while native inference is in flight.
+    if (req.questions.rating.type === 'score') {
+      req.questions.rating.criteria[0] = 'critical';
+    }
+    req.questions.rating = { type: 'noul' };
+
+    finish.resolve();
+    const decided = await pending;
+    expect(JSON.parse(capturedRaw).questions.rating.criteria).toEqual(['high', 'medium', 'low']);
+    expect(decided.answers.rating).toMatchObject({
+      type: 'score',
+      legend: { '0': 'high', '1': 'medium', '2': 'low' },
+    });
+  });
+
   it('shares admission across aliases and re-registration and releases errors', async () => {
     const registry = new ModelRegistry({ maxQueueDepth: 1 });
     const native = model();

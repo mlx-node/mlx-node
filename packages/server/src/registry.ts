@@ -272,9 +272,17 @@ export class ModelRegistry {
     return this.get(name) ?? this.decisions.get(name);
   }
   registerDecision(name: string, model: SystemOneModel, opts?: { identity?: ModelIdentity }): void {
-    this.unregister(name);
+    if (this.decisions.isDisposingOrDisposed(model)) {
+      throw new Error('Cannot register a decision model that is disposing or disposed');
+    }
+    const previousLane = this.decisions.lane(name);
+    if (this.models.has(name)) this.unregister(name);
     this.decisions.register(name, model, opts);
-    this.modelLoadAdmissionCoordinator?.bindRequestLoadAdmissions(name, this.decisions.lane(name)!);
+    const nextLane = this.decisions.lane(name)!;
+    if (previousLane && previousLane !== nextLane) {
+      this.modelLoadAdmissionCoordinator?.unbindRequestLoadAdmissions(name, previousLane);
+    }
+    this.modelLoadAdmissionCoordinator?.bindRequestLoadAdmissions(name, nextLane);
   }
   registerAny(name: string, model: ServableModel | SystemOneModel, opts?: RegisterOptions): void {
     if ('kind' in model && model.kind === 'decision') this.registerDecision(name, model, opts);
@@ -561,16 +569,21 @@ export class ModelRegistry {
           this.bindingReleaseListener?.();
           return;
         }
-        const disposal = Promise.resolve()
-          .then(() => model.dispose!())
-          .then(
-            () => undefined,
-            (error: unknown) => console.error('[server] failed to dispose a decision model:', error),
-          )
-          .finally(() => {
+        let disposal!: Promise<void>;
+        const handle = this.decisions.beginPendingDisposal(model, () => {
+          this.modelDisposals.delete(disposal);
+        });
+        disposal = Promise.resolve().then(async () => {
+          if (!handle.tryStart()) return;
+          try {
+            await model.dispose!();
+          } catch (error: unknown) {
+            console.error('[server] failed to dispose a decision model:', error);
+          } finally {
             this.modelDisposals.delete(disposal);
             this.bindingReleaseListener?.();
-          });
+          }
+        });
         this.modelDisposals.add(disposal);
       });
     }

@@ -474,6 +474,97 @@ fn clef2_path_discovery_split_gguf_and_is_checkpoint() {
     assert_eq!(err.reason, "Ambiguous CLEF and Clairic checkpoint");
 }
 
+#[cfg(unix)]
+#[test]
+fn clef2_sidecar_dir_resolves_logical_managed_and_canonical_symlink_targets() {
+    use std::os::unix::fs::symlink;
+
+    // 1. Cross-volume Locate layout: external volume holds only split GGUFs in
+    //    `UD-Q6_K/`, managed bundle symlinks them into `<managed>/UD-Q6_K/` and
+    //    stores Clef-2 sidecars in `<managed>/` (logical parent).
+    let ext = TempDir::new("symlink-ext");
+    let ext_q6 = ext.path().join("UD-Q6_K");
+    fs::create_dir_all(&ext_q6).unwrap();
+    let ext_shard1 = ext_q6.join("Clef-2-UD-Q6_K-00001-of-00002.gguf");
+    let ext_shard2 = ext_q6.join("Clef-2-UD-Q6_K-00002-of-00002.gguf");
+    fs::write(&ext_shard1, b"stub").unwrap();
+    fs::write(&ext_shard2, b"stub").unwrap();
+
+    let managed = TempDir::new("symlink-managed");
+    let managed_q6 = managed.path().join("UD-Q6_K");
+    fs::create_dir_all(&managed_q6).unwrap();
+    let link_shard1 = managed_q6.join("Clef-2-UD-Q6_K-00001-of-00002.gguf");
+    let link_shard2 = managed_q6.join("Clef-2-UD-Q6_K-00002-of-00002.gguf");
+    symlink(&ext_shard1, &link_shard1).unwrap();
+    symlink(&ext_shard2, &link_shard2).unwrap();
+    fs::write(
+        managed.path().join("config.json"),
+        r#"{"model_type":"qwen4_moe"}"#,
+    )
+    .unwrap();
+    fs::write(managed.path().join("joint_head_config.json"), "{}").unwrap();
+    fs::write(managed.path().join("joint_head.safetensors"), b"stub").unwrap();
+
+    assert_eq!(clef2::sidecar_dir_for_test(&link_shard1), managed.path());
+    assert!(clef2::is_checkpoint(&link_shard1).unwrap());
+    // External path alone has no sidecars.
+    assert!(!clef2::is_checkpoint(&ext_shard1).unwrap());
+
+    // 2. Bare symlink pointing to a complete external Clef-2 folder (both
+    //    quant-subfolder target with canonical parent sidecars and flat target
+    //    with canonical sibling sidecars).
+    let ext_complete = TempDir::new("symlink-ext-complete");
+    let ext_sub = ext_complete.path().join("UD-Q6_K");
+    fs::create_dir_all(&ext_sub).unwrap();
+    let ext_sub_shard1 = ext_sub.join("Clef-2-UD-Q6_K-00001-of-00002.gguf");
+    let ext_flat_gguf = ext_complete.path().join("Clef-2-UD-Q6_K.gguf");
+    fs::write(&ext_sub_shard1, b"stub").unwrap();
+    fs::write(&ext_flat_gguf, b"stub").unwrap();
+    fs::write(
+        ext_complete.path().join("config.json"),
+        r#"{"model_type":"qwen4_moe"}"#,
+    )
+    .unwrap();
+    fs::write(ext_complete.path().join("joint_head_config.json"), "{}").unwrap();
+    fs::write(ext_complete.path().join("joint_head.safetensors"), b"stub").unwrap();
+
+    let bare_root = TempDir::new("symlink-bare-root");
+    let bare_sub_link = bare_root.path().join("Clef-2-UD-Q6_K-00001-of-00002.gguf");
+    let bare_flat_link = bare_root.path().join("Clef-2-UD-Q6_K.gguf");
+    symlink(&ext_sub_shard1, &bare_sub_link).unwrap();
+    symlink(&ext_flat_gguf, &bare_flat_link).unwrap();
+
+    let ext_complete_canon = ext_complete.path().canonicalize().unwrap();
+    assert_eq!(
+        clef2::sidecar_dir_for_test(&bare_sub_link),
+        ext_complete_canon
+    );
+    assert!(clef2::is_checkpoint(&bare_sub_link).unwrap());
+    assert_eq!(
+        clef2::sidecar_dir_for_test(&bare_flat_link),
+        ext_complete_canon
+    );
+    assert!(clef2::is_checkpoint(&bare_flat_link).unwrap());
+
+    // 3. When BOTH logical managed parent AND canonical target parent have
+    //    sidecars, logical managed parent takes precedence.
+    let dual_managed = TempDir::new("symlink-dual-managed");
+    let dual_q6 = dual_managed.path().join("UD-Q6_K");
+    fs::create_dir_all(&dual_q6).unwrap();
+    let dual_link = dual_q6.join("Clef-2-UD-Q6_K-00001-of-00002.gguf");
+    symlink(&ext_sub_shard1, &dual_link).unwrap();
+    fs::write(
+        dual_managed.path().join("config.json"),
+        r#"{"model_type":"qwen4_moe"}"#,
+    )
+    .unwrap();
+    fs::write(dual_managed.path().join("joint_head_config.json"), "{}").unwrap();
+    fs::write(dual_managed.path().join("joint_head.safetensors"), b"stub").unwrap();
+
+    assert_eq!(clef2::sidecar_dir_for_test(&dual_link), dual_managed.path());
+    assert!(clef2::is_checkpoint(&dual_link).unwrap());
+}
+
 fn encode_png_rgba(img: &RgbaImage) -> Vec<u8> {
     let mut cur = Cursor::new(Vec::new());
     img.write_to(&mut cur, ImageFormat::Png).unwrap();

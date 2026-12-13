@@ -22,7 +22,11 @@ export class ClefModel implements DecisionModel {
   }
   async decide(request: ClefRequest, options?: { signal?: AbortSignal }): Promise<ClefResult> {
     validateClefRequest(request);
-    return this.decideValidated(JSON.stringify(request), request, options);
+    // Snapshot only `questions` (never `state` or multi-MB `images`) so caller
+    // mutations to `request.questions` while inference is in flight cannot alter
+    // formatted score legends relative to the serialized request.
+    const questions = structuredClone(request.questions);
+    return this.decideValidated(JSON.stringify({ ...request, questions }), { state: null, questions }, options);
   }
   async decideRaw(raw: string, options?: { signal?: AbortSignal }): Promise<ClefResult> {
     const request: unknown = JSON.parse(raw);
