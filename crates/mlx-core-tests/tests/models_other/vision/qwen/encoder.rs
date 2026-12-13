@@ -454,4 +454,31 @@ pub(crate) mod tests {
             );
         }
     }
+
+    #[test]
+    fn test_forward_with_grids_matches_forward_with_layer_barrier_override() {
+        let encoder = tiny_encoder(2);
+        let hidden_states = random_array(&[1, 8, 3, 2, 2]);
+        let grids = [[1, 2, 2], [2, 1, 2]];
+        let grid_thw = MxArray::from_int32(&[1, 2, 2, 2, 1, 2], &[2, 3]).unwrap();
+
+        for force_barrier in [false, true] {
+            let ref_out = encoder
+                .forward_with_layer_barrier_override(&hidden_states, &grid_thw, force_barrier)
+                .unwrap();
+            let cpu_grid_out = encoder
+                .forward_with_grids_and_layer_barrier_override(
+                    &hidden_states,
+                    &grids,
+                    force_barrier,
+                )
+                .unwrap();
+            MxArray::eval_arrays(&[&ref_out, &cpu_grid_out]).unwrap();
+            assert_eq!(
+                cpu_grid_out.to_float32().unwrap().as_ref(),
+                ref_out.to_float32().unwrap().as_ref(),
+                "CPU-grid encoder forward must match grid_thw forward bit-for-bit (force_barrier={force_barrier})"
+            );
+        }
+    }
 }

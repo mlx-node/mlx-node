@@ -849,6 +849,25 @@ impl Decoder {
         self.prefetch_ple_rows_after_tail(history.as_slice(), tokens)
     }
 
+    /// Prefetch only `token_embd` rows for `tokens` (no-op when resident or
+    /// skipped). Used when speculative async PLE decoding already covers `tokens`.
+    pub(super) fn prefetch_token_embd_rows(&mut self, tokens: &[u32]) -> Result<()> {
+        if tokens.is_empty() {
+            return Ok(());
+        }
+        let embedding = self.embed_key();
+        if !self.weights.skips_row_prefetch(&embedding) {
+            if tokens.len() == 1 {
+                self.weights
+                    .prefetch_table_rows(&embedding, &[tokens[0] as usize])?;
+            } else {
+                let rows: Vec<usize> = tokens.iter().map(|&t| t as usize).collect();
+                self.weights.prefetch_table_rows(&embedding, &rows)?;
+            }
+        }
+        Ok(())
+    }
+
     /// Request the next prefill window's embedding and PLE rows (after
     /// `self.history ++ current_tokens`). Called once Layer 0 + PLE have
     /// already been submitted to GPU so hashing/dedup/SSD `pread` for chunk
@@ -863,16 +882,7 @@ impl Decoder {
             return Ok(());
         }
         if embed {
-            let embedding = self.embed_key();
-            if !self.weights.skips_row_prefetch(&embedding) {
-                if next.len() == 1 {
-                    self.weights
-                        .prefetch_table_rows(&embedding, &[next[0] as usize])?;
-                } else {
-                    let rows: Vec<usize> = next.iter().map(|&t| t as usize).collect();
-                    self.weights.prefetch_table_rows(&embedding, &rows)?;
-                }
-            }
+            self.prefetch_token_embd_rows(next)?;
         }
         let through = HistoryTail::from_concat(
             &self.history,
@@ -1143,7 +1153,7 @@ impl Decoder {
     /// Start async parallel PLE decoding for `ple_layers` over `tokens`
     /// continuing `history_tail` (the last `ngram_size - 1` tokens preceding
     /// `tokens`). Shared by [`Self::begin_async_ple_prefill`] and cross-chunk
-    /// prefetching ([`Self::arm_next_chunk_safe_ple`]).
+    /// prefetching ([`Self::arm_next_chunk_ple`]).
     pub(super) fn begin_async_ple_prefill_after(
         &mut self,
         ple_layers: &[usize],
@@ -1234,17 +1244,27 @@ impl Decoder {
         self.begin_async_ple_prefill_after(ple_layers, tail.as_slice(), tokens)
     }
 
-    /// Arm cross-chunk background `SafePlePool` decoding for `next` (following
+    /// Arm cross-chunk background PLE decoding (`PlePool` for GGUF or
+    /// `SafePlePool` for safetensors) for `next` (following
     /// `self.history ++ current_tokens`) so Chunk `N+1` decodes on CPU while
     /// Chunk `N` executes its remaining GPU layers.
-    pub(super) fn arm_next_chunk_safe_ple(
+    ///
+    /// Returns `Ok(true)` when every PLE layer for `next` was armed into
+    /// `self.next_chunk_ple` (allowing callers to skip redundant warm-only PLE
+    /// prefetching for the same chunk).
+    pub(super) fn arm_next_chunk_ple(
         &mut self,
         current_tokens: &[u32],
         next: &[u32],
-    ) -> Result<()> {
+    ) -> Result<bool> {
         // Single-token chunks route to `decode_token` and never consume `next_chunk_ple`.
-        if next.len() <= 1 || self.gguf() || !self.can_async_safe_ple() {
-            return Ok(());
+        let eligible = if self.gguf() {
+            self.weights.can_direct_inline(GGUF_PLE_KEY)
+        } else {
+            self.can_async_safe_ple()
+        };
+        if next.len() <= 1 || !eligible {
+            return Ok(false);
         }
         let layers = self.config.num_hidden_layers;
         let mut ple_layers: Vec<usize> = self
@@ -1255,24 +1275,25 @@ impl Decoder {
             .filter(|&l| l > 0 && l < layers && self.ple_meta_for(l).is_some())
             .collect();
         if ple_layers.is_empty() {
-            return Ok(());
+            return Ok(false);
         }
         ple_layers.sort_unstable();
         ple_layers.dedup();
+        let total_ple_layers = ple_layers.len();
         // Cap speculative cross-chunk PLE output buffers to 64 MiB (covers
         // single-PLE models like Qwen4-35B at 4K tokens ~16-20 MiB completely,
         // while keeping multi-PLE checkpoints bounded within prefill scratch).
-        const MAX_NEXT_CHUNK_SAFE_PLE_BYTES: usize = 64 * 1024 * 1024;
+        const MAX_NEXT_CHUNK_PLE_BYTES: usize = 64 * 1024 * 1024;
         let layer_bytes = next
             .len()
             .saturating_mul(self.config.ple_embed_dim)
             .saturating_mul(std::mem::size_of::<u16>());
-        let max_layers = MAX_NEXT_CHUNK_SAFE_PLE_BYTES
+        let max_layers = MAX_NEXT_CHUNK_PLE_BYTES
             .checked_div(layer_bytes)
             .unwrap_or(0);
         ple_layers.truncate(max_layers);
         if ple_layers.is_empty() {
-            return Ok(());
+            return Ok(false);
         }
         let need = self.config.ngram_size.saturating_sub(1);
         let next_tail = HistoryTail::from_concat(&self.history, current_tokens, need);
@@ -1280,13 +1301,16 @@ impl Decoder {
         if let Some(batch) =
             self.begin_async_ple_prefill_after(&ple_layers, next_tail.as_slice(), next)?
         {
+            let armed_all = ple_layers.len() == total_ple_layers
+                && ple_layers.iter().all(|&l| batch.has_layer(l));
             self.next_chunk_ple = Some(PrefetchedChunkPle {
                 history_tail: next_tail,
                 tokens: next.to_vec(),
                 batch,
             });
+            return Ok(armed_all);
         }
-        Ok(())
+        Ok(false)
     }
 
     fn begin_async_safe_ple_prefill_after(

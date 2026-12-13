@@ -135,19 +135,21 @@ mod tests {
             "self_attn should not bake unused cross-attention q/kv slices"
         );
 
-        if mlx_core::accelerator::cuda_ops_available() {
+        if mlx_core::accelerator::cuda_ops_available()
+            || mlx_core::accelerator::metal_ops_available()
+        {
             for (name, tensor) in &mixed_head.weights {
                 assert_eq!(
                     tensor.dtype().unwrap(),
                     DType::BFloat16,
-                    "expected unified BFloat16 weight on CUDA for {name}"
+                    "expected unified BFloat16 weight on CUDA/Metal for {name}"
                 );
             }
             for (name, tensor) in &mixed_head.derived {
                 assert_eq!(
                     tensor.dtype().unwrap(),
                     DType::BFloat16,
-                    "expected unified BFloat16 derived tensor on CUDA for {name}"
+                    "expected unified BFloat16 derived tensor on CUDA/Metal for {name}"
                 );
             }
         }

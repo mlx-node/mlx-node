@@ -4,7 +4,7 @@
 use std::sync::{Mutex, OnceLock};
 
 use mlx_core::array::MxArray;
-use mlx_core::vision::qwen::prompt::{IMAGE_TOKEN_ID, get_rope_index};
+use mlx_core::vision::qwen::prompt::{IMAGE_TOKEN_ID, compute_rope_index_cpu, get_rope_index};
 
 const IMG: i32 = IMAGE_TOKEN_ID;
 const TEXT_A: i32 = 100;
@@ -286,4 +286,116 @@ fn multi_image_already_expanded_distinct_grids_preserve_per_image_offsets() {
     // image 1 base=3, max_axis = max(0,3,3) = 3 → current_pos = 7
     // Trailing TEXT_B at 7.
     assert_eq!(*t.last().unwrap(), 7);
+}
+
+fn assert_cpu_matches_get_rope_index(tokens: &[u32], grids: &[[i32; 3]], merge: i32, img_id: i32) {
+    let tokens_i32: Vec<i32> = tokens.iter().map(|&t| t as i32).collect();
+    let grids_i64: Vec<(i64, i64, i64)> = grids
+        .iter()
+        .map(|&[t, h, w]| (i64::from(t), i64::from(h), i64::from(w)))
+        .collect();
+    let (ids, grid_arr) = mk_inputs(&tokens_i32, &grids_i64);
+    let (ref_pos, ref_delta) = get_rope_index(&ids, grid_arr.as_ref(), merge, img_id).unwrap();
+    let (rt, rh, rw) = extract_positions(&ref_pos);
+    let expected: Vec<[i64; 3]> = (0..tokens.len())
+        .map(|i| [i64::from(rt[i]), i64::from(rh[i]), i64::from(rw[i])])
+        .collect();
+
+    let (cpu_pos, cpu_delta) = compute_rope_index_cpu(tokens, grids, merge, img_id).unwrap();
+    assert_eq!(cpu_pos, expected, "CPU M-RoPE positions diverged");
+    assert_eq!(cpu_delta, ref_delta, "CPU M-RoPE delta diverged");
+}
+
+#[test]
+fn compute_rope_index_cpu_matches_get_rope_index_across_0_1_and_4_images() {
+    let _g = mlx_lock().lock().unwrap();
+    let img = IMG as u32;
+    let a = TEXT_A as u32;
+    let b = TEXT_B as u32;
+
+    // Empty token slice
+    let (empty_pos, empty_delta) = compute_rope_index_cpu(&[], &[], 2, IMG).unwrap();
+    assert!(empty_pos.is_empty());
+    assert_eq!(empty_delta, 0);
+
+    // 0 images (pure text, empty grids)
+    assert_cpu_matches_get_rope_index(&[a, b, a, b, a], &[], 2, IMG);
+
+    // 0 image tokens in prompt even when grids slice is non-empty
+    assert_cpu_matches_get_rope_index(&[a, b, a], &[[1, 4, 4]], 2, IMG);
+
+    // 1 image: middle, leading, and image-final (asymmetric spatial > temporal)
+    let mut single_mid = vec![a, b];
+    single_mid.extend(std::iter::repeat_n(img, 8));
+    single_mid.extend([a, b]);
+    assert_cpu_matches_get_rope_index(&single_mid, &[[2, 4, 4]], 2, IMG);
+
+    let mut single_lead = vec![img; 6];
+    single_lead.extend([a, b, a]);
+    assert_cpu_matches_get_rope_index(&single_lead, &[[1, 4, 6]], 2, IMG);
+
+    let mut single_final = vec![a];
+    single_final.extend(std::iter::repeat_n(img, 4));
+    assert_cpu_matches_get_rope_index(&single_final, &[[1, 4, 4]], 2, IMG);
+
+    // 4 images with mixed grids separated by non-contiguous text gaps
+    let grids_4 = [[1, 4, 4], [2, 4, 6], [1, 6, 4], [1, 8, 6]];
+    // Merged counts (merge=2): 4, 12, 6, 12
+    let mut multi_sep = vec![a, b];
+    multi_sep.extend(std::iter::repeat_n(img, 4));
+    multi_sep.extend([a]);
+    multi_sep.extend(std::iter::repeat_n(img, 12));
+    multi_sep.extend([b, a, b]);
+    multi_sep.extend(std::iter::repeat_n(img, 6));
+    multi_sep.extend([a, b]);
+    multi_sep.extend(std::iter::repeat_n(img, 12));
+    multi_sep.extend([a]);
+    assert_cpu_matches_get_rope_index(&multi_sep, &grids_4, 2, IMG);
+
+    // 4 images with mixed grids as one contiguous already-expanded run (no trailing text)
+    let mut multi_contig = vec![a, b, a];
+    multi_contig.extend(std::iter::repeat_n(img, 4 + 12 + 6 + 12));
+    assert_cpu_matches_get_rope_index(&multi_contig, &grids_4, 2, IMG);
+}
+
+#[test]
+fn compute_rope_index_cpu_rejects_invalid_and_overflow_inputs() {
+    let img = IMG as u32;
+    let a = TEXT_A as u32;
+
+    // Non-positive spatial_merge_size
+    assert!(compute_rope_index_cpu(&[a], &[], 0, IMG).is_err());
+    assert!(compute_rope_index_cpu(&[a], &[], -2, IMG).is_err());
+
+    // Negative image_token_id
+    assert!(compute_rope_index_cpu(&[a], &[], 2, -1).is_err());
+
+    // Image tokens present but empty grids
+    assert!(compute_rope_index_cpu(&[a, img, a], &[], 2, IMG).is_err());
+
+    // Negative grid dimensions
+    assert!(compute_rope_index_cpu(&[a, img], &[[-1, 4, 4]], 2, IMG).is_err());
+    assert!(compute_rope_index_cpu(&[a, img], &[[1, -4, 4]], 2, IMG).is_err());
+    assert!(compute_rope_index_cpu(&[a, img], &[[1, 4, -4]], 2, IMG).is_err());
+
+    // Overflowing grid token count
+    assert!(compute_rope_index_cpu(&[a, img], &[[i32::MAX, i32::MAX, i32::MAX]], 1, IMG).is_err());
+
+    // Run count mismatch (2 runs, 1 grid)
+    let err = compute_rope_index_cpu(&[a, img, img, a, img, img], &[[1, 4, 4]], 2, IMG)
+        .expect_err("expected run count mismatch error");
+    assert!(
+        err.reason.contains("Image run layout mismatch"),
+        "got: {}",
+        err.reason
+    );
+
+    // Per-run length mismatch (2 runs, 2 grids, same total but wrong split)
+    let mut bad_split = vec![a];
+    bad_split.extend(std::iter::repeat_n(img, 2));
+    bad_split.push(a);
+    bad_split.extend(std::iter::repeat_n(img, 6));
+    let err = compute_rope_index_cpu(&bad_split, &[[1, 4, 4], [1, 4, 4]], 2, IMG)
+        .expect_err("expected per-run length mismatch");
+    assert!(err.reason.contains("Image run 0"), "got: {}", err.reason);
 }

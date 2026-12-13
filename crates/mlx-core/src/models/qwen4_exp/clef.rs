@@ -31,6 +31,17 @@ struct State {
     head: JointHead,
     vision: media::Vision,
     ceiling: u64,
+    next_seq_id: u32,
+    _pool_guard: Option<crate::cache_limit::PoolCacheLimitGuard>,
+}
+
+impl Drop for State {
+    fn drop(&mut self) {
+        if let Some(adapter) = self.decoder.paged.as_mut() {
+            super::paged::drain_paged_writes_before_release(adapter);
+            let _ = adapter.release_request();
+        }
+    }
 }
 
 fn is_gguf_path(path: &Path) -> bool {
@@ -603,9 +614,9 @@ pub(crate) async fn load(path: String) -> Result<ModelThread<Decide>> {
                 return;
             }
             let result = state.decide(&request, cancelled);
-            // Never carry KV, PLE history or cancellation into the next record.
+            // `decide` releases any paged sequence and resets `decoder` once on
+            // every exit path; clear cancellation defensively and trim cache.
             state.decoder.cancelled = None;
-            state.decoder.reset();
             trim_clef_cache();
             let _ = reply.send(result);
         },
@@ -632,6 +643,8 @@ impl State {
             Store::open_descriptors(&weights_target)?
         };
         let mut config = load_plan::checkpoint_config(&weights, &weights_target)?;
+        // Keep exact BF16 KV precision on Clef-2 (zero quantization calibration drift).
+        config.kv_format = crate::transformer::KvFormat::Bf16;
         let limit = config.max_position_embeddings.min(16384) as u32;
         load_plan::serve_context("Clef-2", &mut config, Some(limit))?;
         weights.set_mtp_disabled(true);
@@ -681,6 +694,8 @@ impl State {
                 head,
                 vision,
                 ceiling: 0,
+                next_seq_id: 1,
+                _pool_guard: None,
             });
         };
         let inventory = weights.load_inventory(&config, vision.available())?;
@@ -724,6 +739,57 @@ impl State {
         )?;
         decoder.weights.prepare_hot()?;
         decoder.weights.prepare_post_hot_banks()?;
+        // Attach a single-sequence BF16 paged KV pool on Metal so multi-chunk
+        // multimodal prefill routes through Metal 4 MPP Tiled QSA with exact
+        // BF16 KV precision and full chunk sizes. On CUDA, `can_use_cuda_paged_qsa`
+        // rejects M-RoPE (`has_media_rope()`), so keeping flat BF16 KV on CUDA
+        // lets `cuda_flat_sdpa` run tiled sparse QSA for both text and vision.
+        let pool_guard = if crate::accelerator::host_has_metal()
+            && !crate::accelerator::cuda_ops_available()
+            && super::paged::supports_pool_config(&decoder.config)
+        {
+            let max_blocks = limit.div_ceil(32).max(1);
+            let initial_blocks = max_blocks.min(128);
+            let layout = load_plan::flash_next_layout(&decoder.config);
+            let transient = |window: u32| load_plan::transient(&decoder.config, window);
+            let state = load_plan::lane_state(&decoder.config, false, Default::default());
+            let pool_in = load_plan::pool_input(&decoder.config, &transient, &state);
+            let base_plan = pool_in.plan_at(0);
+            let pool_plan = crate::engine::memory_plan::PoolPlan {
+                max_blocks,
+                runway_blocks: initial_blocks,
+                initial_blocks,
+                bytes_per_block: layout.page_bytes(),
+                lane: base_plan.lane,
+                lanes: 1,
+            };
+            let growth_guard = crate::cache_limit::pool_growth_lock()
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            let adapter = super::paged::create(&decoder.config, &pool_plan, ceiling)?;
+            let bpb = adapter.bytes_per_block().map_err(Error::from_reason)?;
+            let pool_resident_bytes = adapter.pool_resident_bytes();
+            let guard = crate::cache_limit::coordinator().register_pool(pool_resident_bytes);
+            decoder.paged = Some(adapter);
+            drop(growth_guard);
+            if let Some(adapter) = decoder.paged.as_mut() {
+                crate::engine::persistence::attach_pool_growth_notifier(adapter, &guard);
+                adapter
+                    .layer_kv_pool()
+                    .hold_resident()
+                    .map_err(Error::from_reason)?;
+            }
+            tracing::info!(
+                "Clef-2 pool: kv_format={}, initial_blocks={}, max_blocks={}, {} B/block",
+                decoder.config.kv_format.as_str(),
+                initial_blocks,
+                max_blocks,
+                bpb,
+            );
+            Some(guard)
+        } else {
+            None
+        };
         decoder.weights.publish_live();
         decoder.adopt_plan(limit as usize, plan.allowance_tokens);
         // Do not synchronously pin the 11–22 GB GGUF PLE table on Clef-2:
@@ -739,6 +805,8 @@ impl State {
             head,
             vision,
             ceiling,
+            next_seq_id: 1,
+            _pool_guard: pool_guard,
         })
     }
 
@@ -748,158 +816,294 @@ impl State {
         cancelled: Arc<AtomicBool>,
     ) -> Result<String> {
         let _stream = StreamContext::new(Stream::generation());
-        check_cancel(&cancelled)?;
-        self.decoder.cancelled = Some(cancelled.clone());
-        if let Err(error) = self.decoder.weights.begin_turn() {
-            tracing::warn!("clef2 residency: direct fill not resumed: {error}");
-        }
-        self.decoder.refresh_prefill_window();
-        let has_images = !request.images.is_empty();
-        let limit = self.decoder.context_window;
-        let frag_cap = limit.saturating_add(1).max(256);
-        let tokenize_fixed = |frags: &[String]| -> Result<Vec<Vec<u32>>> {
-            let mut batch = Vec::with_capacity(frags.len());
-            for frag in frags {
-                // Prevent literal `<|image_pad|>` in questions from emitting
-                // reserved `IMAGE_TOKEN_ID` and corrupting image runs.
-                let literal = has_images && frag.contains("<|image_pad|>");
-                batch.push(self.tokenizer.encode_text_bounded(
-                    frag,
-                    literal,
-                    Some(frag_cap),
-                    Some(&cancelled),
-                )?);
+        let prepared = (|| -> Result<(encoding::EncodedRecord, Option<media::Prepared>)> {
+            check_cancel(&cancelled)?;
+            self.decoder.cancelled = Some(cancelled.clone());
+            if let Err(error) = self.decoder.weights.begin_turn() {
+                tracing::warn!("clef2 residency: direct fill not resumed: {error}");
             }
-            Ok(batch)
-        };
-        let tokenize_state = |state_text: &str, state_budget: usize| -> Result<Vec<u32>> {
-            // Prevent literal `<|image_pad|>` in user state from emitting
-            // reserved `IMAGE_TOKEN_ID` and corrupting image runs while
-            // bounding tokenization to the remaining `state_budget`.
-            self.tokenizer.encode_text_bounded(
-                state_text,
-                has_images && state_text.contains("<|image_pad|>"),
-                Some(state_budget),
-                Some(&cancelled),
-            )
-        };
-        let (record, media) = if !has_images {
-            (
-                encoding::encode_with_images_budgeted(
+            self.decoder.refresh_prefill_window();
+            let has_images = !request.images.is_empty();
+            let limit = self.decoder.context_window;
+            let frag_cap = limit.saturating_add(1).max(256);
+            let tokenize_fixed = |frags: &[String]| -> Result<Vec<Vec<u32>>> {
+                let mut batch = Vec::with_capacity(frags.len());
+                for frag in frags {
+                    // Prevent literal `<|image_pad|>` in questions from emitting
+                    // reserved `IMAGE_TOKEN_ID` and corrupting image runs.
+                    let literal = has_images && frag.contains("<|image_pad|>");
+                    batch.push(self.tokenizer.encode_text_bounded(
+                        frag,
+                        literal,
+                        Some(frag_cap),
+                        Some(&cancelled),
+                    )?);
+                }
+                Ok(batch)
+            };
+            let tokenize_state = |state_text: &str, state_budget: usize| -> Result<Vec<u32>> {
+                // Prevent literal `<|image_pad|>` in user state from emitting
+                // reserved `IMAGE_TOKEN_ID` and corrupting image runs while
+                // bounding tokenization to the remaining `state_budget`.
+                self.tokenizer.encode_text_bounded(
+                    state_text,
+                    has_images && state_text.contains("<|image_pad|>"),
+                    Some(state_budget),
+                    Some(&cancelled),
+                )
+            };
+            let (record, media) = if !has_images {
+                let rec = encoding::encode_with_images_budgeted(
                     request,
                     tokenize_fixed,
                     tokenize_state,
                     limit,
                     &[],
-                )?,
-                None,
-            )
-        } else {
-            use mlx_clairic::{
-                embedded::{validate_image_count, validate_total_image_bytes},
-                settings::{MAX_IMAGE_BYTES, MAX_IMAGES, MAX_IMAGES_BYTES, MAX_PIXELS},
+                )?;
+                (rec, None)
+            } else {
+                use mlx_clairic::{
+                    embedded::{validate_image_count, validate_total_image_bytes},
+                    settings::{MAX_IMAGE_BYTES, MAX_IMAGES, MAX_IMAGES_BYTES, MAX_PIXELS},
+                };
+                if !self.vision.available() {
+                    return Err(encoding::invalid("Clef-2 vision weights are missing"));
+                }
+                validate_image_count(request.images.len(), MAX_IMAGES)
+                    .map_err(|e| encoding::invalid(e.message))?;
+                let mut raw = Vec::with_capacity(request.images.len());
+                let mut rotations = Vec::with_capacity(request.images.len());
+                for value in &request.images {
+                    check_cancel(&cancelled)?;
+                    let (bytes, rotation) = parse_image_once(value, MAX_IMAGE_BYTES)?;
+                    raw.push(bytes);
+                    rotations.push(rotation);
+                }
+                validate_total_image_bytes(raw.iter().map(Vec::len), MAX_IMAGES_BYTES)
+                    .map_err(|e| encoding::invalid(e.message))?;
+
+                // Compute cache digests from `(raw_bytes, rotation)` before any
+                // pixel decoding so cache hits bypass full decode + rotation.
+                for (bytes, &rot) in raw.iter_mut().zip(&rotations) {
+                    bytes.extend(rot.to_le_bytes());
+                }
+                let digests = crate::engine::cache::compute_image_cache_keys(&raw).1;
+                for bytes in &mut raw {
+                    bytes.truncate(bytes.len().saturating_sub(2));
+                }
+
+                // Header-only dimension + EXIF probe (cheap on cache hits).
+                let mut dims = Vec::with_capacity(raw.len());
+                let mut total_pixels: u64 = 0;
+                for (bytes, &rot) in raw.iter().zip(&rotations) {
+                    check_cancel(&cancelled)?;
+                    let dim = probe_oriented_dimensions(bytes, rot, MAX_PIXELS)?;
+                    total_pixels = total_pixels
+                        .saturating_add(u64::from(dim.0).saturating_mul(u64::from(dim.1)));
+                    if total_pixels > media::IMAGE_LIMITS.max_total_pixels {
+                        return Err(encoding::invalid("image dimensions are too large"));
+                    }
+                    dims.push(dim);
+                }
+                let (grids, counts) = media::image_processor()
+                    .plan_grids_and_token_counts_from_dimensions(&dims, 2)?;
+                let record = encoding::encode_with_images_budgeted(
+                    request,
+                    tokenize_fixed,
+                    tokenize_state,
+                    limit,
+                    &counts,
+                )?;
+
+                // Decode only unique cache misses through one unified EXIF +
+                // RGBA-over-white + rotation pipeline so rotation == 0 and
+                // rotation != 0 match and corrupt pixels always return HTTP 400.
+                let mut decoded: Vec<Option<DynamicImage>> = vec![None; raw.len()];
+                let mut seen_misses: HashSet<(crate::engine::cache::ImageCacheDigest, [i32; 3])> =
+                    HashSet::new();
+                let mut miss_indices: Vec<usize> = Vec::new();
+                for idx in 0..raw.len() {
+                    check_cancel(&cancelled)?;
+                    if self.vision.has_cached(&(0, digests[idx], grids[idx])) {
+                        continue;
+                    }
+                    if !seen_misses.insert((digests[idx], grids[idx])) {
+                        continue;
+                    }
+                    miss_indices.push(idx);
+                }
+                if miss_indices.len() <= 1 {
+                    for idx in miss_indices {
+                        check_cancel(&cancelled)?;
+                        let rgb = decode_image_to_rgb(&raw[idx], rotations[idx], MAX_PIXELS)?;
+                        if rgb.dimensions() != dims[idx] {
+                            return Err(encoding::invalid("image dimensions do not match header"));
+                        }
+                        decoded[idx] = Some(DynamicImage::ImageRgb8(rgb));
+                    }
+                } else {
+                    check_cancel(&cancelled)?;
+                    let worker_count = miss_indices.len().min(
+                        std::thread::available_parallelism()
+                            .map(usize::from)
+                            .unwrap_or(4)
+                            .clamp(2, 8),
+                    );
+                    let next_slot = std::sync::atomic::AtomicUsize::new(0);
+                    let miss_ref = &miss_indices;
+                    let raw_ref = &raw;
+                    let rot_ref = &rotations;
+                    let dims_ref = &dims;
+                    let cancel_ref = &cancelled;
+                    let mut slot_results: Vec<Option<Result<DynamicImage>>> =
+                        (0..miss_indices.len()).map(|_| None).collect();
+                    std::thread::scope(|scope| {
+                        let mut handles = Vec::with_capacity(worker_count);
+                        for _ in 0..worker_count {
+                            handles.push(scope.spawn(|| {
+                                let mut local = Vec::new();
+                                loop {
+                                    let slot = next_slot
+                                        .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                                    if slot >= miss_ref.len() {
+                                        break;
+                                    }
+                                    if let Err(err) = check_cancel(cancel_ref) {
+                                        local.push((slot, Err(err)));
+                                        break;
+                                    }
+                                    let idx = miss_ref[slot];
+                                    let res = decode_image_to_rgb(
+                                        &raw_ref[idx],
+                                        rot_ref[idx],
+                                        MAX_PIXELS,
+                                    )
+                                    .and_then(|rgb| {
+                                        if rgb.dimensions() != dims_ref[idx] {
+                                            Err(encoding::invalid(
+                                                "image dimensions do not match header",
+                                            ))
+                                        } else {
+                                            Ok(DynamicImage::ImageRgb8(rgb))
+                                        }
+                                    });
+                                    local.push((slot, res));
+                                }
+                                local
+                            }));
+                        }
+                        for handle in handles {
+                            if let Ok(local) = handle.join() {
+                                for (slot, res) in local {
+                                    slot_results[slot] = Some(res);
+                                }
+                            }
+                        }
+                    });
+                    for (slot, maybe_res) in slot_results.into_iter().enumerate() {
+                        let res = maybe_res.ok_or_else(|| {
+                            check_cancel(&cancelled)
+                                .err()
+                                .unwrap_or_else(|| encoding::invalid("image payload is invalid"))
+                        })?;
+                        decoded[miss_indices[slot]] = Some(res?);
+                    }
+                    check_cancel(&cancelled)?;
+                }
+
+                let mut media = media::Prepared::new(
+                    &record.input_ids,
+                    raw,
+                    decoded,
+                    grids,
+                    counts,
+                    digests,
+                    0,
+                )
+                .map_err(|e| encoding::invalid(e.reason))?;
+                self.vision.encode_suffix(
+                    &mut self.decoder,
+                    &mut media,
+                    0,
+                    &record.input_ids,
+                    0,
+                    self.ceiling,
+                )?;
+                self.decoder.positions = std::mem::take(&mut media.positions);
+                self.decoder.rope_delta = media.delta;
+                (record, Some(media))
             };
-            if !self.vision.available() {
-                return Err(encoding::invalid("Clef-2 vision weights are missing"));
+            check_cancel(&cancelled)?;
+            // Poll background direct fill again after tokenization/vision so
+            // `DirectIdentity` activates immediately once expert fill settles.
+            if self.decoder.weights.refresh_direct_fill_ready() {
+                self.decoder.refresh_prefill_window();
             }
-            validate_image_count(request.images.len(), MAX_IMAGES)
-                .map_err(|e| encoding::invalid(e.message))?;
-            let mut raw = Vec::with_capacity(request.images.len());
-            let mut rotations = Vec::with_capacity(request.images.len());
-            for value in &request.images {
-                check_cancel(&cancelled)?;
-                let (bytes, rotation) = parse_image_once(value, MAX_IMAGE_BYTES)?;
-                raw.push(bytes);
-                rotations.push(rotation);
+            Ok((record, media))
+        })();
+        let (record, media) = match prepared {
+            Ok(ok) => ok,
+            Err(err) => {
+                self.decoder.cancelled = None;
+                self.decoder.reset();
+                return Err(err);
             }
-            validate_total_image_bytes(raw.iter().map(Vec::len), MAX_IMAGES_BYTES)
-                .map_err(|e| encoding::invalid(e.message))?;
-
-            // Compute cache digests from `(raw_bytes, rotation)` before any
-            // pixel decoding so cache hits bypass full decode + rotation.
-            for (bytes, &rot) in raw.iter_mut().zip(&rotations) {
-                bytes.extend(rot.to_le_bytes());
-            }
-            let digests = crate::engine::cache::compute_image_cache_keys(&raw).1;
-            for bytes in &mut raw {
-                bytes.truncate(bytes.len().saturating_sub(2));
-            }
-
-            // Header-only dimension + EXIF probe (cheap on cache hits).
-            let mut dims = Vec::with_capacity(raw.len());
-            let mut total_pixels: u64 = 0;
-            for (bytes, &rot) in raw.iter().zip(&rotations) {
-                check_cancel(&cancelled)?;
-                let dim = probe_oriented_dimensions(bytes, rot, MAX_PIXELS)?;
-                total_pixels =
-                    total_pixels.saturating_add(u64::from(dim.0).saturating_mul(u64::from(dim.1)));
-                if total_pixels > media::IMAGE_LIMITS.max_total_pixels {
-                    return Err(encoding::invalid("image dimensions are too large"));
-                }
-                dims.push(dim);
-            }
-            let (grids, counts) =
-                media::image_processor().plan_grids_and_token_counts_from_dimensions(&dims, 2)?;
-            let record = encoding::encode_with_images_budgeted(
-                request,
-                tokenize_fixed,
-                tokenize_state,
-                limit,
-                &counts,
-            )?;
-
-            // Decode only unique cache misses through one unified EXIF +
-            // RGBA-over-white + rotation pipeline so rotation == 0 and
-            // rotation != 0 match and corrupt pixels always return HTTP 400.
-            let mut decoded: Vec<Option<DynamicImage>> = vec![None; raw.len()];
-            let mut seen_misses: HashSet<(crate::engine::cache::ImageCacheDigest, [i32; 3])> =
-                HashSet::new();
-            for idx in 0..raw.len() {
-                check_cancel(&cancelled)?;
-                if self.vision.has_cached(&(0, digests[idx], grids[idx])) {
-                    continue;
-                }
-                if !seen_misses.insert((digests[idx], grids[idx])) {
-                    continue;
-                }
-                let rgb = decode_image_to_rgb(&raw[idx], rotations[idx], MAX_PIXELS)?;
-                if rgb.dimensions() != dims[idx] {
-                    return Err(encoding::invalid("image dimensions do not match header"));
-                }
-                decoded[idx] = Some(DynamicImage::ImageRgb8(rgb));
-            }
-
-            let mut media =
-                media::Prepared::new(&record.input_ids, raw, decoded, grids, counts, digests, 0)
-                    .map_err(|e| encoding::invalid(e.reason))?;
-            self.vision.encode_suffix(
-                &mut self.decoder,
-                &mut media,
-                0,
-                &record.input_ids,
-                0,
-                self.ceiling,
-            )?;
-            self.decoder.positions = std::mem::take(&mut media.positions);
-            self.decoder.rope_delta = media.delta;
-            (record, Some(media))
         };
-        check_cancel(&cancelled)?;
-        // Poll background direct fill again after tokenization/vision so
-        // `DirectIdentity` activates immediately once expert fill settles.
-        if self.decoder.weights.refresh_direct_fill_ready() {
-            self.decoder.refresh_prefill_window();
+
+        let seq_id = self.next_seq_id;
+        self.next_seq_id = self.next_seq_id.wrapping_add(1);
+        if self.next_seq_id == 0 {
+            self.next_seq_id = 1;
         }
-        let hidden = self
-            .decoder
-            .prefill_decision(&record.input_ids, media.as_ref())?;
+        if let Some(adapter) = self.decoder.paged.as_mut()
+            && let Err(err) = adapter.reset_for_new_request(seq_id)
+        {
+            super::paged::drain_paged_writes_before_release(adapter);
+            let _ = adapter.release_request();
+            self.decoder.cancelled = None;
+            self.decoder.reset();
+            return Err(Error::from_reason(err));
+        }
+
+        let prefill_and_head = (|| -> Result<Vec<Vec<f64>>> {
+            let hidden = self
+                .decoder
+                .prefill_decision(&record.input_ids, media.as_ref())?;
+            check_cancel(&cancelled)?;
+            let key = self.decoder.key("lm_head.weight", "output.weight");
+            self.head.forward_with_rows(&hidden, &record, |ids| {
+                let ids: Vec<_> = ids.iter().map(|&id| id as usize).collect();
+                self.decoder.weights.lookup_rows(&key, &ids)
+            })
+        })();
+
+        let probabilities = match prefill_and_head {
+            Ok(ok) => ok,
+            Err(err) => {
+                if let Some(adapter) = self.decoder.paged.as_mut() {
+                    super::paged::drain_paged_writes_before_release(adapter);
+                    let _ = adapter.release_request();
+                }
+                self.decoder.cancelled = None;
+                self.decoder.reset();
+                return Err(err);
+            }
+        };
+
+        // `head.forward_with_rows` evaluated `probabilities.to_float32()`,
+        // draining `Stream::generation()`. Release the paged sequence and
+        // reset `decoder` once before building the response.
+        let release_res = if let Some(adapter) = self.decoder.paged.as_mut() {
+            if !adapter.pending_pool_write_arrays_for_eval().is_empty() {
+                super::paged::drain_paged_writes_before_release(adapter);
+            }
+            adapter.release_request()
+        } else {
+            Ok(0)
+        };
+        self.decoder.cancelled = None;
         self.decoder.reset();
-        check_cancel(&cancelled)?;
-        let key = self.decoder.key("lm_head.weight", "output.weight");
-        let probabilities = self.head.forward_with_rows(&hidden, &record, |ids| {
-            let ids: Vec<_> = ids.iter().map(|&id| id as usize).collect();
-            self.decoder.weights.lookup_rows(&key, &ids)
-        })?;
+        release_res.map_err(Error::from_reason)?;
         check_cancel(&cancelled)?;
         encoding::response(&record, probabilities)
     }

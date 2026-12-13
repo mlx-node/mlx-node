@@ -3,6 +3,7 @@
 /// Handles image preprocessing including smart resizing, normalization,
 /// and patch extraction. Adapted from PaddleOCR-VL processing module
 /// with model-specific resize budgets.
+use crate::array::MxArray;
 use crate::vision::processing::{
     ImageProcessorConfig, ProcessedImage, ProcessedImages, aggregate_processed_images,
     extract_image_patches, extract_image_patches_raw, smart_resize,
@@ -12,6 +13,8 @@ use image::imageops::FilterType;
 use image::{DynamicImage, GenericImageView, RgbImage};
 use napi::bindgen_prelude::*;
 use std::io::Cursor;
+use std::sync::Mutex;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct QwenImageGeometry {
@@ -102,32 +105,196 @@ impl QwenImageProcessor {
 
     /// Process multiple images from encoded bytes
     pub fn process_many(&self, images: &[&[u8]]) -> Result<ProcessedImages> {
-        let processed: Vec<ProcessedImage> = images
-            .iter()
-            .map(|data| self.process_bytes(data))
-            .collect::<Result<_>>()?;
-        aggregate_processed_images(processed)
-    }
-
-    /// Process a single already-decoded [`DynamicImage`] without re-decoding raw bytes.
-    pub(crate) fn process_dynamic_image(&self, img: DynamicImage) -> Result<ProcessedImage> {
-        self.process_image(img)
+        self.process_many_with_decoded_impl(images.iter().map(|&data| (data, None)))
     }
 
     /// Process multiple images, reusing already-decoded [`DynamicImage`]s when
     /// present and falling back to decoding raw bytes when `None`.
+    ///
+    /// For multi-image batches (`len > 1`), image decode, `CatmullRom` resize,
+    /// and LUT-normalized patch extraction run in parallel on CPU via
+    /// `std::thread::scope` (capped at `min(len, available_parallelism, 4)`),
+    /// then concatenate into a single `MxArray::from_float32` +
+    /// `MxArray::from_int32`. Single-image batches run inline with zero thread
+    /// spawn overhead.
+    #[cfg(not(feature = "test-hooks"))]
     pub(crate) fn process_many_with_decoded<'a>(
         &self,
         images: impl IntoIterator<Item = (&'a [u8], Option<DynamicImage>)>,
     ) -> Result<ProcessedImages> {
-        let processed: Vec<ProcessedImage> = images
-            .into_iter()
-            .map(|(raw, decoded)| match decoded {
-                Some(img) => self.process_dynamic_image(img),
-                None => self.process_bytes(raw),
-            })
-            .collect::<Result<_>>()?;
-        aggregate_processed_images(processed)
+        self.process_many_with_decoded_impl(images)
+    }
+
+    #[cfg(feature = "test-hooks")]
+    #[doc(hidden)]
+    pub fn process_many_with_decoded<'a>(
+        &self,
+        images: impl IntoIterator<Item = (&'a [u8], Option<DynamicImage>)>,
+    ) -> Result<ProcessedImages> {
+        self.process_many_with_decoded_impl(images)
+    }
+
+    fn process_many_with_decoded_impl<'a>(
+        &self,
+        images: impl IntoIterator<Item = (&'a [u8], Option<DynamicImage>)>,
+    ) -> Result<ProcessedImages> {
+        let mut items: Vec<(&'a [u8], Option<DynamicImage>)> = images.into_iter().collect();
+        if items.is_empty() {
+            return Err(Error::new(Status::InvalidArg, "images cannot be empty"));
+        }
+        if items.len() == 1 {
+            let (raw, decoded) = items.remove(0);
+            let single = self.process_one_raw(raw, decoded)?;
+            return build_processed_images_from_raw(vec![single]);
+        }
+
+        let num_images = items.len();
+        let max_workers = std::thread::available_parallelism()
+            .map(|n| n.get())
+            .unwrap_or(1)
+            .min(4)
+            .min(num_images);
+
+        if max_workers <= 1 {
+            let mut raw_results = Vec::with_capacity(num_images);
+            for (raw, decoded) in items {
+                raw_results.push(self.process_one_raw(raw, decoded)?);
+            }
+            return build_processed_images_from_raw(raw_results);
+        }
+
+        type RawPatchTuple = (Vec<f32>, [i32; 3], usize);
+
+        // Pop items strictly in ascending index order (`0..num_images`) so if
+        // worker B fails at index `j` and sets `failed`, every lower index `< j`
+        // has already been claimed and will finish — preserving deterministic
+        // lowest-index error propagation matching sequential execution.
+        let queue = Mutex::new(items.into_iter().enumerate());
+        let failed = AtomicBool::new(false);
+
+        let worker = || -> Result<Vec<(usize, Result<RawPatchTuple>)>> {
+            let mut local = Vec::new();
+            loop {
+                if failed.load(Ordering::Relaxed) {
+                    break;
+                }
+                let next_item = {
+                    let mut guard = queue.lock().map_err(|_| {
+                        Error::from_reason("vision image processing queue lock poisoned")
+                    })?;
+                    guard.next()
+                };
+                let Some((idx, (raw, decoded))) = next_item else {
+                    break;
+                };
+                let res = self.process_one_raw(raw, decoded);
+                if res.is_err() {
+                    failed.store(true, Ordering::Relaxed);
+                }
+                local.push((idx, res));
+            }
+            Ok(local)
+        };
+
+        let mut ordered: Vec<Option<Result<RawPatchTuple>>> =
+            (0..num_images).map(|_| None).collect();
+        let mut infra_err: Option<Error> = None;
+
+        std::thread::scope(|scope| {
+            let mut handles = Vec::with_capacity(max_workers - 1);
+            for _ in 0..(max_workers - 1) {
+                handles.push(scope.spawn(worker));
+            }
+            let main_res = worker();
+            match main_res {
+                Ok(local) => {
+                    for (idx, res) in local {
+                        ordered[idx] = Some(res);
+                    }
+                }
+                Err(e) => {
+                    failed.store(true, Ordering::Relaxed);
+                    infra_err = Some(e);
+                }
+            }
+            for handle in handles {
+                match handle.join() {
+                    Ok(Ok(local)) => {
+                        for (idx, res) in local {
+                            ordered[idx] = Some(res);
+                        }
+                    }
+                    Ok(Err(e)) => {
+                        if infra_err.is_none() {
+                            infra_err = Some(e);
+                        }
+                    }
+                    Err(_) => {
+                        if infra_err.is_none() {
+                            infra_err = Some(Error::from_reason(
+                                "vision image processing worker thread panicked",
+                            ));
+                        }
+                    }
+                }
+            }
+        });
+
+        let mut raw_results = Vec::with_capacity(num_images);
+        for slot in ordered {
+            match slot {
+                Some(Ok(raw)) => raw_results.push(raw),
+                Some(Err(e)) => return Err(e),
+                None => {
+                    if let Some(e) = infra_err.take() {
+                        return Err(e);
+                    }
+                    return Err(Error::from_reason(
+                        "vision image processing worker dropped an image slot",
+                    ));
+                }
+            }
+        }
+        if let Some(e) = infra_err {
+            return Err(e);
+        }
+
+        build_processed_images_from_raw(raw_results)
+    }
+
+    fn process_one_raw(
+        &self,
+        raw: &[u8],
+        decoded: Option<DynamicImage>,
+    ) -> Result<(Vec<f32>, [i32; 3], usize)> {
+        match decoded {
+            Some(img) => self.process_dynamic_image_raw(img),
+            None => self.process_bytes_raw(raw),
+        }
+    }
+
+    fn process_bytes_raw(&self, data: &[u8]) -> Result<(Vec<f32>, [i32; 3], usize)> {
+        let img = image::load_from_memory(data).map_err(|e| {
+            crate::vision::validate::image_processing_error(format!("Failed to decode image: {e}"))
+        })?;
+        self.process_dynamic_image_raw(img)
+    }
+
+    fn process_dynamic_image_raw(&self, img: DynamicImage) -> Result<(Vec<f32>, [i32; 3], usize)> {
+        match img {
+            DynamicImage::ImageRgb8(rgb) => self.process_rgb_image_raw(&rgb),
+            other => {
+                let (orig_width, orig_height) = other.dimensions();
+                let geometry = self.plan_geometry(orig_width, orig_height)?;
+                let resized = other.resize_exact(
+                    geometry.resized_width as u32,
+                    geometry.resized_height as u32,
+                    FilterType::CatmullRom,
+                );
+                let rgb_img: RgbImage = resized.into_rgb8();
+                extract_image_patches_raw(&rgb_img, &self.config)
+            }
+        }
     }
 
     /// Plan the exact merged language-token count for each encoded image
@@ -326,15 +493,13 @@ impl QwenImageProcessor {
 
     /// Internal: Process a loaded image
     fn process_image(&self, img: DynamicImage) -> Result<ProcessedImage> {
-        let (orig_width, orig_height) = img.dimensions();
-
-        let geometry = self.plan_geometry(orig_width, orig_height)?;
-        let new_height = geometry.resized_height;
-        let new_width = geometry.resized_width;
-
-        let resized = img.resize_exact(new_width as u32, new_height as u32, FilterType::CatmullRom);
-        let rgb_img: RgbImage = resized.to_rgb8();
-        self.process_resized_rgb(&rgb_img, geometry)
+        let (patch_data, grid, patch_size) = self.process_dynamic_image_raw(img)?;
+        let num_patches = (grid[0] as i64) * (grid[1] as i64) * (grid[2] as i64);
+        let pixel_values = MxArray::from_float32(
+            &patch_data,
+            &[num_patches, 3, patch_size as i64, patch_size as i64],
+        )?;
+        Ok(ProcessedImage::new(pixel_values, grid.to_vec()))
     }
 
     fn process_resized_rgb(
@@ -344,4 +509,72 @@ impl QwenImageProcessor {
     ) -> Result<ProcessedImage> {
         extract_image_patches(rgb_img, &self.config)
     }
+}
+
+fn build_processed_images_from_raw(
+    raw_results: Vec<(Vec<f32>, [i32; 3], usize)>,
+) -> Result<ProcessedImages> {
+    if raw_results.is_empty() {
+        return Err(Error::new(Status::InvalidArg, "images cannot be empty"));
+    }
+    if raw_results.len() == 1 {
+        let Some((patch_data, grid, patch_size)) = raw_results.into_iter().next() else {
+            return Err(Error::new(Status::InvalidArg, "images cannot be empty"));
+        };
+        let num_patches = i64::from(grid[0]) * i64::from(grid[1]) * i64::from(grid[2]);
+        let pixel_values = MxArray::from_float32(
+            &patch_data,
+            &[num_patches, 3, patch_size as i64, patch_size as i64],
+        )?;
+        let grid_thw = MxArray::from_int32(&grid, &[1, 3])?;
+        return Ok(ProcessedImages::with_grids_raw(
+            pixel_values,
+            grid_thw,
+            vec![grid],
+        ));
+    }
+
+    let patch_size = raw_results[0].2;
+    let mut total_elems = 0usize;
+    let mut total_patches = 0i64;
+    for (buf, grid, ps) in &raw_results {
+        if *ps != patch_size {
+            return Err(Error::new(
+                Status::InvalidArg,
+                format!("mismatched patch_size in image batch: expected {patch_size}, got {ps}"),
+            ));
+        }
+        total_elems = total_elems
+            .checked_add(buf.len())
+            .ok_or_else(|| Error::from_reason("image batch patch buffer overflow"))?;
+        let patches = i64::from(grid[0])
+            .checked_mul(i64::from(grid[1]))
+            .and_then(|n| n.checked_mul(i64::from(grid[2])))
+            .ok_or_else(|| Error::from_reason("image batch patch count overflow"))?;
+        total_patches = total_patches
+            .checked_add(patches)
+            .ok_or_else(|| Error::from_reason("image batch patch count overflow"))?;
+    }
+
+    let num_images = raw_results.len();
+    let mut all_patches = Vec::with_capacity(total_elems);
+    let mut grid_flat = Vec::with_capacity(num_images * 3);
+    let mut grids_raw = Vec::with_capacity(num_images);
+
+    for (buf, grid, _) in raw_results {
+        all_patches.extend_from_slice(&buf);
+        grid_flat.extend_from_slice(&grid);
+        grids_raw.push(grid);
+    }
+
+    let pixel_values = MxArray::from_float32(
+        &all_patches,
+        &[total_patches, 3, patch_size as i64, patch_size as i64],
+    )?;
+    let grid_thw = MxArray::from_int32(&grid_flat, &[num_images as i64, 3])?;
+    Ok(ProcessedImages::with_grids_raw(
+        pixel_values,
+        grid_thw,
+        grids_raw,
+    ))
 }

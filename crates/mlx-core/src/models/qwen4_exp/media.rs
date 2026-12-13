@@ -5,11 +5,11 @@ use crate::array::MxArray;
 use crate::engine::backend::{TurnOutput, WholeTurnArgs};
 use crate::engine::cache::ImageCacheDigest;
 use crate::vision::qwen::prompt::{
-    IMAGE_TOKEN_ID, compute_image_token_counts_per_image, get_rope_index, inject_image_placeholders,
+    IMAGE_TOKEN_ID, compute_rope_index_cpu, inject_image_placeholders,
 };
 use crate::vision::qwen::{
     encoder::{QwenVisionConfig, QwenVisionEncoder},
-    processing::QwenImageProcessor,
+    processing::{QwenImageProcessor, merged_image_token_count},
 };
 use napi::{Error, Result};
 use std::collections::{HashMap, HashSet, VecDeque};
@@ -354,23 +354,7 @@ impl Prepared {
             &digests,
         )
         .map_err(Error::from_reason)?;
-        let grid_flat: Vec<i32> = grids_thw
-            .iter()
-            .flat_map(|grid| grid.iter().copied())
-            .collect();
-        let grid_arr = MxArray::from_int32(&grid_flat, &[grids_thw.len() as i64, 3])?;
-        let ids = MxArray::from_uint32(tokens, &[1, tokens.len() as i64])?;
-        let (positions_arr, delta) = get_rope_index(&ids, Some(&grid_arr), 2, IMAGE_TOKEN_ID)?;
-        let positions_flat = positions_arr.to_int32()?;
-        let axes: Vec<[i64; 3]> = (0..tokens.len())
-            .map(|i| {
-                [
-                    positions_flat[i] as i64,
-                    positions_flat[tokens.len() + i] as i64,
-                    positions_flat[2 * tokens.len() + i] as i64,
-                ]
-            })
-            .collect();
+        let (axes, delta) = compute_rope_index_cpu(tokens, &grids_thw, 2, IMAGE_TOKEN_ID)?;
 
         Ok(Self {
             raw_images: images,
@@ -955,6 +939,63 @@ impl Vision {
         Ok(())
     }
 }
+/// Determine the output dtype produced by `decoder.embed_tokens` directly from
+/// resident bank metadata or the checkpoint tensor descriptor without reading
+/// or dequantizing any embedding row. Falls back to `decoder.embed_token` only
+/// for unknown safetensors encodings.
+fn embed_text_dtype(
+    decoder: &mut super::decoder::Decoder,
+    fallback_tokens: &[u32],
+) -> Result<crate::array::DType> {
+    let key = decoder.embed_key();
+    if let Some(bank) = decoder.weights.banks.get(key.as_ref()) {
+        return if bank.scales.is_some() {
+            Ok(crate::array::DType::BFloat16)
+        } else {
+            bank.values.dtype()
+        };
+    }
+    if let Ok(desc) = decoder.weights.descriptor(key.as_ref()) {
+        use super::weights::Encoding;
+        use crate::array::DType;
+        use crate::utils::gguf::GgufTensorType;
+        match &desc.encoding {
+            Encoding::Gguf(ty) => {
+                return Ok(match ty {
+                    GgufTensorType::F32 => DType::Float32,
+                    GgufTensorType::F16 => DType::Float16,
+                    // Dense BF16 and every quantized GGUF embedding type
+                    // (affine, K-quant, MXFP4/NVFP4/MXFP8, inline mmap
+                    // Q8_0/IQ4NL) decode/dequantize to BFloat16 in `lookup_rows`.
+                    _ => DType::BFloat16,
+                });
+            }
+            Encoding::Safe(dt) => match dt.as_str() {
+                "F32" => return Ok(DType::Float32),
+                "F16" => return Ok(DType::Float16),
+                "BF16" | "F8_E4M3" => return Ok(DType::BFloat16),
+                _ => {}
+            },
+            Encoding::SafeFp8E4M3(_) | Encoding::SafeMxfp8(_) => {
+                return Ok(DType::BFloat16);
+            }
+        }
+    }
+    let sample_text_token = fallback_tokens
+        .iter()
+        .copied()
+        .find(|&t| t != IMAGE_TOKEN_ID as u32)
+        .or_else(|| {
+            decoder
+                .history
+                .iter()
+                .copied()
+                .find(|&t| t != IMAGE_TOKEN_ID as u32)
+        })
+        .unwrap_or_else(|| fallback_tokens.first().copied().unwrap_or(0));
+    decoder.embed_token(sample_text_token)?.dtype()
+}
+
 /// Build bounded per-slice spliced embeddings covering absolute prompt range
 /// `[base .. base + chunk.len())` (bounded by `<= prefill_chunk_size`) for
 /// both cold media prefill and scheduled partial-image bridges. Returns
@@ -980,19 +1021,7 @@ pub fn splice_media_slice_embeddings(
             "Qwen4 cached media feature layout mismatch",
         ));
     }
-    let sample_text_token = chunk
-        .iter()
-        .copied()
-        .find(|&t| t != IMAGE_TOKEN_ID as u32)
-        .or_else(|| {
-            decoder
-                .history
-                .iter()
-                .copied()
-                .find(|&t| t != IMAGE_TOKEN_ID as u32)
-        })
-        .unwrap_or(chunk[0]);
-    let text_dtype = decoder.embed_token(sample_text_token)?.dtype()?;
+    let text_dtype = embed_text_dtype(decoder, chunk)?;
 
     let mut pieces: Vec<MxArray> = Vec::with_capacity(image_runs.len() * 2 + 1);
     let mut cursor = base;
@@ -1105,24 +1134,7 @@ impl Inner {
             cached_features[idx] = Some(feat);
         }
 
-        let grid_flat: Vec<i32> = spec
-            .grids_thw
-            .iter()
-            .flat_map(|grid| grid.iter().copied())
-            .collect();
-        let grid_arr = MxArray::from_int32(&grid_flat, &[spec.grids_thw.len() as i64, 3])?;
-        let ids = MxArray::from_uint32(tokens, &[1, tokens.len() as i64])?;
-        let (positions_arr, delta) = get_rope_index(&ids, Some(&grid_arr), 2, IMAGE_TOKEN_ID)?;
-        let positions_flat = positions_arr.to_int32()?;
-        let axes: Vec<[i64; 3]> = (0..tokens.len())
-            .map(|i| {
-                [
-                    positions_flat[i] as i64,
-                    positions_flat[tokens.len() + i] as i64,
-                    positions_flat[2 * tokens.len() + i] as i64,
-                ]
-            })
-            .collect();
+        let (axes, delta) = compute_rope_index_cpu(tokens, &spec.grids_thw, 2, IMAGE_TOKEN_ID)?;
 
         Ok((axes, delta, cached_features))
     }
@@ -1176,19 +1188,7 @@ impl Vision {
             {
                 return Ok(());
             }
-            let sample_text_token = suffix
-                .iter()
-                .copied()
-                .find(|&t| t != IMAGE_TOKEN_ID as u32)
-                .or_else(|| {
-                    decoder
-                        .history
-                        .iter()
-                        .copied()
-                        .find(|&t| t != IMAGE_TOKEN_ID as u32)
-                })
-                .unwrap_or(suffix[0]);
-            let text_dtype = decoder.embed_token(sample_text_token)?.dtype()?;
+            let text_dtype = embed_text_dtype(decoder, suffix)?;
 
             struct UniqueMiss {
                 primary_idx: usize,
@@ -1293,8 +1293,11 @@ impl Vision {
                             batch_inputs.push((raw.as_slice(), decoded));
                         }
                         let batch = processor.process_many_with_decoded(batch_inputs)?;
-                        let grid = batch.grid_thw();
-                        let actual = compute_image_token_counts_per_image(&grid, 2)?;
+                        let grids_raw = batch.grids_thw_raw();
+                        let actual: Vec<usize> = grids_raw
+                            .iter()
+                            .map(|&[t, h, w]| merged_image_token_count(t, h, w, 2))
+                            .collect::<Result<_>>()?;
                         if actual.len() != batch_misses.len() {
                             return Err(Error::from_reason(
                                 "Qwen4 vision planned token count mismatch",
@@ -1310,9 +1313,9 @@ impl Vision {
                         let encoder = self.encoder.as_ref().ok_or_else(|| {
                             Error::from_reason("Qwen4 vision encoder was not initialized")
                         })?;
-                        let mut combined = encoder.forward_with_layer_barrier_override(
+                        let mut combined = encoder.forward_with_grids_and_layer_barrier_override(
                             &batch.pixel_values().expand_dims(0)?,
-                            &grid,
+                            grids_raw,
                             force_per_layer_barrier,
                         )?;
                         if combined.dtype()? != text_dtype {

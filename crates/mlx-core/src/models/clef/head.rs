@@ -190,12 +190,16 @@ impl JointHead {
         // GGUF head extraction leaves norms, biases, and scalars in Float32 while
         // Q8_0 linear/attention weights decode to Float16. Because `forward` casts
         // `hidden` to `hidden_norm.weight`'s dtype, mixed F32+F16 would force the
-        // entire head into FP32 + per-call F16->F32 promotions on CUDA. Unify the
-        // mixed GGUF signature to BFloat16 (matching HF `joint_head.safetensors`),
-        // preserving the raw FP32 scalars for exact `clip+exp`/`sigmoid` in
-        // `bake_derived()`, while leaving all-Float32 and all-BFloat16 checkpoints
-        // untouched.
-        let raw_scalars = if crate::accelerator::cuda_ops_available() && has_f32 && has_f16 {
+        // entire head into FP32 + per-call F16->F32 promotions on CUDA and Metal.
+        // Unify the mixed GGUF signature to BFloat16 (matching HF
+        // `joint_head.safetensors`), preserving the raw FP32 scalars for exact
+        // `clip+exp`/`sigmoid` in `bake_derived()`, while leaving all-Float32 and
+        // all-BFloat16 checkpoints untouched.
+        let raw_scalars = if (crate::accelerator::cuda_ops_available()
+            || crate::accelerator::metal_ops_available())
+            && has_f32
+            && has_f16
+        {
             let saved = (
                 weights["prior_logit_scale"].clone(),
                 weights["joint_logit_scale"].clone(),

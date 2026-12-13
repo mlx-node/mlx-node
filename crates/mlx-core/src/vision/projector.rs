@@ -87,16 +87,33 @@ impl SpatialProjector {
             ));
         }
 
-        // Get grid values
+        // Get grid values once and delegate to the zero-sync CPU-grid path.
         let grid_data = grid_thw.to_int32()?;
+        let grids: Vec<[i32; 3]> = (0..num_images)
+            .map(|i| [grid_data[i * 3], grid_data[i * 3 + 1], grid_data[i * 3 + 2]])
+            .collect();
+        self.forward_with_grids(x, &grids)
+    }
+
+    /// Forward pass taking CPU-side `[t, h, w]` grids directly without a
+    /// `grid_thw.to_int32()` GPU sync.
+    pub(crate) fn forward_with_grids(&self, x: &MxArray, grids: &[[i32; 3]]) -> Result<MxArray> {
+        let num_images = grids.len();
+        if num_images == 0 {
+            return Err(Error::new(
+                Status::InvalidArg,
+                "grid_thw must contain at least one image",
+            ));
+        }
+
         let merge = self.spatial_merge_size as i64;
 
         // Validate grid dimensions up front and compute total patch rows.
         let mut total_patches = 0i64;
-        for img_idx in 0..num_images {
-            let t = grid_data[img_idx * 3] as i64;
-            let h = grid_data[img_idx * 3 + 1] as i64;
-            let w = grid_data[img_idx * 3 + 2] as i64;
+        for (img_idx, &[t_raw, h_raw, w_raw]) in grids.iter().enumerate() {
+            let t = i64::from(t_raw);
+            let h = i64::from(h_raw);
+            let w = i64::from(w_raw);
 
             if h % merge != 0 {
                 return Err(Error::new(
@@ -135,10 +152,10 @@ impl SpatialProjector {
         let mut merged_parts: Vec<MxArray> = Vec::with_capacity(num_images);
         let mut start_idx = 0i64;
 
-        for img_idx in 0..num_images {
-            let t = grid_data[img_idx * 3] as i64;
-            let h = grid_data[img_idx * 3 + 1] as i64;
-            let w = grid_data[img_idx * 3 + 2] as i64;
+        for &[t_raw, h_raw, w_raw] in grids {
+            let t = i64::from(t_raw);
+            let h = i64::from(h_raw);
+            let w = i64::from(w_raw);
 
             let num_patches = t * h * w;
             let end_idx = start_idx + num_patches;
