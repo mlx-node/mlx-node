@@ -271,14 +271,20 @@ function estimateBase64Bytes(base64: string): number {
   return Math.max(0, Math.floor((base64.length * 3) / 4) - padding);
 }
 
+function normalizeContentType(raw: string): string {
+  const lower = raw.trim().toLowerCase();
+  return lower === 'image/jpg' ? 'image/jpeg' : lower;
+}
+
 function parseDataUrl(text: string): { contentType: string; base64: string } | null {
-  if (!text.startsWith('data:')) return null;
+  if (text.slice(0, 5).toLowerCase() !== 'data:') return null;
+  const semi = text.indexOf(';', 5);
+  if (semi === -1) return null;
   const marker = ';base64,';
-  const idx = text.indexOf(marker);
-  if (idx === -1) return null;
-  const contentType = text.slice(5, idx).trim();
-  const base64 = text.slice(idx + marker.length);
-  if (contentType === '' || base64 === '') return null;
+  if (text.slice(semi, semi + marker.length).toLowerCase() !== marker) return null;
+  const contentType = normalizeContentType(text.slice(5, semi));
+  const base64 = text.slice(semi + marker.length);
+  if (contentType === '' || contentType.includes(',') || base64 === '') return null;
   return { contentType, base64 };
 }
 
@@ -317,14 +323,14 @@ export function restoreHistoryMedia(
         }
         const parsed = parseDataUrl(item);
         if (parsed !== null) {
-          if (!allowPdf && parsed.contentType.toLowerCase() === 'application/pdf') continue;
+          if (!allowPdf && parsed.contentType === 'application/pdf') continue;
           attachments.push({
             id: nextDraftId(kind),
             name: defaultName,
             contentType: parsed.contentType,
             sizeBytes: estimateBase64Bytes(parsed.base64),
             base64: parsed.base64,
-            dataUrl: item,
+            dataUrl: `data:${parsed.contentType};base64,${parsed.base64}`,
             rotation: 0,
             kind,
           });
@@ -339,9 +345,9 @@ export function restoreHistoryMedia(
       }
 
       if (typeof item.base64 === 'string' && item.base64.length > 0) {
-        const contentType =
-          typeof item.content_type === 'string' && item.content_type.length > 0 ? item.content_type : defaultMime;
-        if (!allowPdf && contentType.toLowerCase() === 'application/pdf') continue;
+        const normalizedType = typeof item.content_type === 'string' ? normalizeContentType(item.content_type) : '';
+        const contentType = normalizedType.length > 0 ? normalizedType : defaultMime;
+        if (!allowPdf && contentType === 'application/pdf') continue;
         const name = typeof item.name === 'string' && item.name.length > 0 ? item.name : defaultName;
         attachments.push({
           id: nextDraftId(kind),

@@ -5,7 +5,6 @@ use crate::{
     model_thread::{ModelThread, ResponseTx},
     models::clef::{check_cancel, encoding, head::JointHead, tokenizer},
     stream::{Stream, StreamContext},
-    tokenizer::Qwen3Tokenizer,
 };
 use image::{DynamicImage, ImageDecoder, ImageReader, Limits, RgbImage, metadata::Orientation};
 use napi::{Error, Result};
@@ -28,7 +27,7 @@ pub(crate) struct Decide {
 
 struct State {
     decoder: Decoder,
-    tokenizer: Qwen3Tokenizer,
+    tokenizer: tokenizer::ClefTokenizer,
     head: JointHead,
     vision: media::Vision,
     ceiling: u64,
@@ -73,19 +72,8 @@ fn has_sidecars(dir: &Path) -> bool {
         .is_some_and(|raw| is_qwen4_model_type(&raw))
 }
 
-/// Directory containing Clef-2 sidecars (`config.json`, `joint_head*`,
-/// `tiktoken.model`). Checks logical sibling, logical parent, canonical
-/// sibling, then canonical parent (deduplicated by canonical path) when
-/// `path` is a `.gguf` file — covering both cross-volume Locate managed
-/// bundles (sidecars in logical managed folder) and bare symlinks pointing
-/// to a complete external Clef-2 checkpoint.
-fn sidecar_dir(path: &Path) -> PathBuf {
-    let dir = directory(path);
-    if !is_gguf_path(path) {
-        return dir.to_path_buf();
-    }
-    let logical_parent = dir
-        .parent()
+fn logical_parent_dir(dir: &Path) -> Option<PathBuf> {
+    dir.parent()
         .filter(|p| !p.as_os_str().is_empty())
         .map(Path::to_path_buf)
         .or_else(|| {
@@ -99,7 +87,21 @@ fn sidecar_dir(path: &Path) -> PathBuf {
                 .unwrap_or(abs)
                 .parent()
                 .map(Path::to_path_buf)
-        });
+        })
+}
+
+/// Directory containing Clef-2 sidecars (`config.json`, `joint_head*`,
+/// `tiktoken.model`). Checks logical sibling, logical parent, canonical
+/// sibling, then canonical parent (deduplicated by canonical path) when
+/// `path` is a `.gguf` file — covering both cross-volume Locate managed
+/// bundles (sidecars in logical managed folder) and bare symlinks pointing
+/// to a complete external Clef-2 checkpoint.
+fn sidecar_dir(path: &Path) -> PathBuf {
+    let dir = directory(path);
+    if !is_gguf_path(path) {
+        return dir.to_path_buf();
+    }
+    let logical_parent = logical_parent_dir(dir);
     let canonical = path.canonicalize().ok();
     let canonical_sibling = canonical
         .as_deref()
@@ -157,6 +159,63 @@ fn gguf_split_part(path: &Path) -> Option<(u32, u32)> {
     let part: u32 = part_str.parse().ok()?;
     let count: u32 = count_str.parse().ok()?;
     (count >= 2 && (1..=count).contains(&part)).then_some((part, count))
+}
+
+fn split_shard2_stem(path: &Path) -> Option<String> {
+    let (1, count) = gguf_split_part(path)? else {
+        return None;
+    };
+    let stem = path.file_stem()?.to_str()?;
+    let prefix = stem.strip_suffix(&format!("-00001-of-{count:05}"))?;
+    Some(format!("{prefix}-00002-of-{count:05}"))
+}
+
+fn has_gguf_stem_in_dir(dir: &Path, expected_stem: &str) -> bool {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return false;
+    };
+    entries.flatten().any(|entry| {
+        let path = entry.path();
+        path.is_file()
+            && is_gguf_path(&path)
+            && path.file_stem().and_then(|s| s.to_str()) == Some(expected_stem)
+    })
+}
+
+/// Resolve the path passed to `Store::open` / `Store::open_descriptors`.
+///
+/// When `target` is a bare symlink to split GGUF shard 1 whose sibling shard 2
+/// lives beside the canonical target rather than beside the symlink (and no
+/// local `engram/` sidecar exists in the logical directory or its parent),
+/// return the canonical target so `resolve_gguf_shards` locates every split.
+fn resolve_weight_target(target: &Path) -> PathBuf {
+    if !is_gguf_path(target) {
+        return target.to_path_buf();
+    }
+    let Some(local_shard2_stem) = split_shard2_stem(target) else {
+        return target.to_path_buf();
+    };
+    let dir = directory(target);
+    if has_gguf_stem_in_dir(dir, &local_shard2_stem) {
+        return target.to_path_buf();
+    }
+    let has_local_engram = dir.join("engram").is_dir()
+        || logical_parent_dir(dir).is_some_and(|parent| parent.join("engram").is_dir());
+    if has_local_engram {
+        return target.to_path_buf();
+    }
+    let Ok(canonical) = target.canonicalize() else {
+        return target.to_path_buf();
+    };
+    if canonical == target || !is_gguf_path(&canonical) {
+        return target.to_path_buf();
+    }
+    if let Some(canon_shard2_stem) = split_shard2_stem(&canonical)
+        && has_gguf_stem_in_dir(directory(&canonical), &canon_shard2_stem)
+    {
+        return canonical;
+    }
+    target.to_path_buf()
 }
 
 fn is_mmproj_name(path: &Path) -> bool {
@@ -550,15 +609,16 @@ impl State {
         let dir = sidecar_dir(&path);
         let raw: Value = serde_json::from_slice(&std::fs::read(dir.join("config.json"))?)?;
         let target = discover_target(&path)?;
+        let weights_target = resolve_weight_target(&target);
         // CPU-only builds use the bounded on-demand store directly. GPU
         // builds also plan hot projections and resident expert banks.
         let gpu = crate::accelerator::host_has_metal() || crate::accelerator::host_has_cuda();
         let mut weights = if gpu {
-            Store::open(&target)?
+            Store::open(&weights_target)?
         } else {
-            Store::open_descriptors(&target)?
+            Store::open_descriptors(&weights_target)?
         };
-        let mut config = load_plan::checkpoint_config(&weights, &target)?;
+        let mut config = load_plan::checkpoint_config(&weights, &weights_target)?;
         let limit = config.max_position_embeddings.min(16384) as u32;
         load_plan::serve_context("Clef-2", &mut config, Some(limit))?;
         weights.set_mtp_disabled(true);
@@ -683,13 +743,13 @@ impl State {
         self.decoder.refresh_prefill_window();
         let has_images = !request.images.is_empty();
         let tokenize = |frags: &[String]| -> Result<Vec<Vec<u32>>> {
-            let mut batch = self.tokenizer.encode_batch_sync(frags, Some(false))?;
+            let mut batch = self.tokenizer.encode_batch_sync(frags)?;
             if has_images {
                 // Prevent literal `<|image_pad|>` in user state or questions
                 // from emitting reserved `IMAGE_TOKEN_ID` and corrupting runs.
                 for (frag, ids) in frags.iter().zip(&mut batch) {
                     if frag.contains("<|image_pad|>") {
-                        *ids = crate::tokenizer::encode_literal_text(self.tokenizer.inner(), frag)?;
+                        *ids = self.tokenizer.encode_literal(frag)?;
                     }
                 }
             }
@@ -819,6 +879,12 @@ pub fn sidecar_dir_for_test(path: &Path) -> PathBuf {
 #[doc(hidden)]
 pub fn discover_target_for_test(path: &Path) -> Result<PathBuf> {
     discover_target(path)
+}
+
+#[cfg(feature = "test-hooks")]
+#[doc(hidden)]
+pub fn resolve_weight_target_for_test(path: &Path) -> PathBuf {
+    resolve_weight_target(path)
 }
 
 #[cfg(feature = "test-hooks")]

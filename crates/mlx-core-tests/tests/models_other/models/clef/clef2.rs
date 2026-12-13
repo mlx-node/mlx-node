@@ -9,7 +9,6 @@ use mlx_core::array::DType;
 use mlx_core::models::clef::tokenizer as clef_tokenizer;
 use mlx_core::models::qwen4_exp::clef as clef2;
 use mlx_core::models::qwen4_exp::weights::decode_kquant_cpu_for_test;
-use mlx_core::tokenizer::encode_literal_text;
 use mlx_core::utils::gguf::{GgufMetaValue, GgufTensorType, embedded_gpt2_tokenizer_json};
 use mlx_core::utils::gguf_kquant::{get_scale_min_k4, q4k_code, q5k_code, q6k_code};
 use serde_json::json;
@@ -209,17 +208,16 @@ fn write_synthetic_tiktoken_dir(dir: &Path, vocab_size: usize) -> (Vec<Vec<u8>>,
 }
 
 #[test]
-fn clef2_tiktoken_direct_bpe_matches_embedded_gpt2_json_and_handles_specials() {
+fn clef2_tiktoken_native_bpe_matches_embedded_gpt2_json_and_handles_specials() {
     let dir = TempDir::new("tok");
     let vocab_size = 296usize;
     let (entries, base) = write_synthetic_tiktoken_dir(dir.path(), vocab_size);
 
     let tok = clef_tokenizer::load(dir.path(), vocab_size).unwrap();
-    let inner = tok.inner();
-    assert_eq!(inner.get_vocab_size(true), vocab_size);
+    assert_eq!(tok.vocab_size(), vocab_size);
 
     // Build the legacy reference via `embedded_gpt2_tokenizer_json` and verify
-    // exact token-ID parity across diverse inputs.
+    // exact token-ID parity across diverse inputs on a monotone vocabulary.
     let mut next = 256u32;
     let alphabet: [char; 256] = std::array::from_fn(|b| match b {
         33..=126 | 161..=172 | 174..=255 => b as u8 as char,
@@ -295,45 +293,230 @@ fn clef2_tiktoken_direct_bpe_matches_embedded_gpt2_json_and_handles_specials() {
     let ref_tok =
         tokenizers::Tokenizer::from_bytes(serde_json::to_vec(&ref_json).unwrap()).unwrap();
 
-    let samples = [
+    let samples: Vec<String> = [
+        "",
         "hello world!",
         "ababababa helloworld 12345",
         r#"{"a":"你好","emoji":"🚀","n":42}"#,
         "<|im_start|>user\nhello world<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n<tool_call>",
         "literal <|image_pad|> inside text",
-    ];
-    for sample in samples {
-        let got = inner.encode(sample, false).unwrap().get_ids().to_vec();
-        let expected = ref_tok.encode(sample, false).unwrap().get_ids().to_vec();
-        assert_eq!(got, expected, "token ID mismatch for sample {sample:?}");
+    ]
+    .into_iter()
+    .map(str::to_owned)
+    .collect();
+    let got_batch = tok.encode_batch_sync(&samples).unwrap();
+    for (sample, got) in samples.iter().zip(&got_batch) {
+        let expected = ref_tok
+            .encode(sample.as_str(), false)
+            .unwrap()
+            .get_ids()
+            .to_vec();
+        assert_eq!(got, &expected, "token ID mismatch for sample {sample:?}");
     }
 
-    // Verify special vs non-special control tags match Qwen4 policy:
-    // `<|im_start|>` & `<|image_pad|>` are special, `<think>`/`</think>`/`<tool_call>` are non-special.
-    let added_vocab = inner.get_added_vocabulary();
-    assert!(added_vocab.is_special_token("<|im_start|>"));
-    assert!(added_vocab.is_special_token("<|image_pad|>"));
-    assert!(!added_vocab.is_special_token("<think>"));
-    assert!(!added_vocab.is_special_token("</think>"));
-    assert!(!added_vocab.is_special_token("<tool_call>"));
-
-    // Verify `encode_literal_text` neutralizes `<|image_pad|>` to ordinary BPE tokens.
+    // Verify added tokens emit their exact configured IDs.
+    let im_start_id = (base + 1) as u32;
+    let im_end_id = (base + 2) as u32;
     let image_pad_id = (base + 3) as u32;
-    let raw_ids = inner
-        .encode("say <|image_pad|> now", false)
-        .unwrap()
-        .get_ids()
-        .to_vec();
-    assert!(raw_ids.contains(&image_pad_id));
-    let literal_ids = encode_literal_text(inner, "say <|image_pad|> now").unwrap();
-    assert!(!literal_ids.contains(&image_pad_id));
+    let think_id = (base + 4) as u32;
+    let think_end_id = (base + 5) as u32;
+    let tool_call_id = (base + 6) as u32;
+    let control_ids = tok
+        .encode_batch_sync(&["<|im_start|><|im_end|><think></think><tool_call>".to_owned()])
+        .unwrap();
+    assert_eq!(
+        control_ids[0],
+        vec![im_start_id, im_end_id, think_id, think_end_id, tool_call_id]
+    );
 
-    // Error cases: out-of-range added token ID, duplicate added token, incomplete vocab.
+    // Verify `encode_literal` neutralizes `<|image_pad|>` (and other added tokens)
+    // to ordinary BPE tokens.
+    let raw_ids = tok
+        .encode_batch_sync(&["say <|image_pad|> now".to_owned()])
+        .unwrap()
+        .remove(0);
+    assert!(raw_ids.contains(&image_pad_id));
+    let literal_ids = tok.encode_literal("say <|image_pad|> now").unwrap();
+    assert!(!literal_ids.contains(&image_pad_id));
+    assert!(literal_ids.iter().all(|&id| (id as usize) < base));
+    assert!(tok.encode_literal("").unwrap().is_empty());
+
+    // Error cases: out-of-range added token ID, non-contiguous ranks,
+    // duplicate added token content, incomplete vocab.
     let bad = TempDir::new("tok-bad");
     write_synthetic_tiktoken_dir(bad.path(), vocab_size);
     assert!(clef_tokenizer::load(bad.path(), base + 2).is_err());
+
+    // Duplicate added token content must be rejected.
+    let dup_cfg = json!({
+        "added_tokens_decoder": {
+            (base).to_string(): { "content": "<|dup|>", "special": true },
+            (base + 1).to_string(): { "content": "<|dup|>", "special": true }
+        }
+    });
+    fs::write(
+        bad.path().join("tokenizer_config.json"),
+        serde_json::to_vec(&dup_cfg).unwrap(),
+    )
+    .unwrap();
+    assert!(clef_tokenizer::load(bad.path(), vocab_size).is_err());
+
+    // Non-contiguous ranks (gap in base ranks) must be rejected.
+    write_synthetic_tiktoken_dir(bad.path(), vocab_size);
+    let mut non_contig = String::new();
+    for b in 0..=255u8 {
+        let rank = if b == 255 { 260usize } else { usize::from(b) };
+        let b64 = base64_simd::STANDARD.encode_to_string([b]);
+        non_contig.push_str(&format!("{b64} {rank}\n"));
+    }
+    fs::write(bad.path().join("tiktoken.model"), non_contig).unwrap();
+    assert!(clef_tokenizer::load(bad.path(), vocab_size).is_err());
+
+    // Incomplete single-byte vocabulary must be rejected.
     fs::write(bad.path().join("tiktoken.model"), "YQ== 0\n").unwrap();
     assert!(clef_tokenizer::load(bad.path(), vocab_size).is_err());
+}
+
+fn write_custom_tiktoken_dir(dir: &Path, extra_tokens: &[&[u8]], added: &[(&str, usize)]) -> usize {
+    let mut lines = String::new();
+    for b in 0..=255u8 {
+        let b64 = base64_simd::STANDARD.encode_to_string([b]);
+        lines.push_str(&format!("{b64} {b}\n"));
+    }
+    for (idx, bytes) in extra_tokens.iter().enumerate() {
+        let rank = 256 + idx;
+        let b64 = base64_simd::STANDARD.encode_to_string(bytes);
+        lines.push_str(&format!("{b64} {rank}\n"));
+    }
+    fs::write(dir.join("tiktoken.model"), lines).unwrap();
+
+    let mut decoder = serde_json::Map::new();
+    for &(content, id) in added {
+        decoder.insert(
+            id.to_string(),
+            json!({ "content": content, "special": true }),
+        );
+    }
+    fs::write(
+        dir.join("tokenizer_config.json"),
+        serde_json::to_vec(&json!({ "added_tokens_decoder": decoder })).unwrap(),
+    )
+    .unwrap();
+    256 + extra_tokens.len()
+}
+
+#[test]
+fn clef2_tiktoken_merges_higher_rank_constituents_breaks_ties_leftmost_and_matches_longest_added() {
+    // 1. Constituent rank > merged pair rank (reproduces the exact real-file
+    //    `"anjutkanmanaged"` bug where `rank("utkan") > rank("anjutkan")`).
+    let dir = TempDir::new("tok-higher-constituent");
+    let extra: &[&[u8]] = &[
+        b"an",       // 256
+        b"anj",      // 257
+        b"ut",       // 258
+        b"ka",       // 259
+        b"kan",      // 260
+        b"anjutkan", // 261 = "anj" (257) + "utkan" (262), constituent 262 > 261!
+        b"utkan",    // 262
+        b"ma",       // 263
+        b"man",      // 264
+        b"ag",       // 265
+        b"ed",       // 266
+        b"aged",     // 267
+        b"managed",  // 268
+    ];
+    let base = write_custom_tiktoken_dir(
+        dir.path(),
+        extra,
+        &[("<|tok|>", 269), ("<|tok|>_extended", 270)],
+    );
+    let tok = clef_tokenizer::load(dir.path(), base + 8).unwrap();
+
+    // Must merge "anj" + "utkan" -> "anjutkan" (261) instead of leaving [257, 262, 268].
+    let got = tok
+        .encode_batch_sync(&["anjutkanmanaged".to_owned()])
+        .unwrap();
+    assert_eq!(got[0], vec![261, 268]);
+
+    // Added-token regex must prefer the longest match when one token is a prefix of another.
+    let prefix_ids = tok
+        .encode_batch_sync(&["<|tok|>_extended<|tok|>".to_owned()])
+        .unwrap();
+    assert_eq!(prefix_ids[0], vec![270, 269]);
+
+    // 2. Leftmost tie-breaking on overlapping same-rank merges.
+    let tie_dir = TempDir::new("tok-tiebreak");
+    let tie_extra: &[&[u8]] = &[
+        b"aa",  // 256
+        b"ab",  // 257
+        b"ba",  // 258
+        b"aab", // 259
+        b"baa", // 260
+    ];
+    let tie_base = write_custom_tiktoken_dir(tie_dir.path(), tie_extra, &[("<|eos|>", 261)]);
+    let tie_tok = clef_tokenizer::load(tie_dir.path(), tie_base + 4).unwrap();
+
+    // "aaa": overlapping "aa" at 0..2 and 1..3 share rank 256 -> leftmost 0..2 wins.
+    let aaa = tie_tok.encode_batch_sync(&["aaa".to_owned()]).unwrap();
+    assert_eq!(aaa[0], vec![256, u32::from(b'a')]);
+
+    // "baaab": overlapping "aa" at 1..3 and 2..4 share rank 256 -> leftmost 1..3 wins,
+    // producing ["baa", "ab"] = [260, 257] instead of rightmost ["ba", "aab"] = [258, 259].
+    let baaab = tie_tok.encode_batch_sync(&["baaab".to_owned()]).unwrap();
+    assert_eq!(baaab[0], vec![260, 257]);
+}
+
+#[test]
+#[ignore = "set MLX_CLEF2_PATH to a Clef-2 directory containing tiktoken.model"]
+fn clef2_tiktoken_real_model_parity() {
+    let dir = PathBuf::from(std::env::var("MLX_CLEF2_PATH").unwrap());
+    let start = std::time::Instant::now();
+    let tok = clef_tokenizer::load(&dir, 248_320).unwrap();
+    let elapsed_ms = start.elapsed().as_secs_f64() * 1000.0;
+    eprintln!("Clef-2 tiktoken load time: {elapsed_ms:.2} ms");
+
+    let got = tok
+        .encode_batch_sync(&["anjutkanmanaged".to_owned()])
+        .unwrap();
+    assert_eq!(got[0], vec![157094, 24468]);
+
+    if let Ok(parity_path) = std::env::var("MLX_CLEF2_PARITY_JSON") {
+        let raw = fs::read_to_string(&parity_path).unwrap();
+        let cases: Vec<serde_json::Value> = serde_json::from_str(&raw).unwrap();
+        let texts: Vec<String> = cases
+            .iter()
+            .map(|c| c["text"].as_str().unwrap().to_owned())
+            .collect();
+        let batch = tok.encode_batch_sync(&texts).unwrap();
+        for (idx, (case, got_added)) in cases.iter().zip(&batch).enumerate() {
+            let text = case["text"].as_str().unwrap();
+            let exp_added: Vec<u32> = case["with_added"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|v| v.as_u64().unwrap() as u32)
+                .collect();
+            let exp_literal: Vec<u32> = case["literal"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|v| v.as_u64().unwrap() as u32)
+                .collect();
+            assert_eq!(
+                got_added, &exp_added,
+                "encode_batch_sync mismatch on case #{idx} ({text:?})"
+            );
+            let got_literal = tok.encode_literal(text).unwrap();
+            assert_eq!(
+                got_literal, exp_literal,
+                "encode_literal mismatch on case #{idx} ({text:?})"
+            );
+        }
+        eprintln!(
+            "Verified 100% parity (encode_batch_sync + encode_literal) across {} strings!",
+            cases.len()
+        );
+    }
 }
 
 #[test]
@@ -563,6 +746,132 @@ fn clef2_sidecar_dir_resolves_logical_managed_and_canonical_symlink_targets() {
 
     assert_eq!(clef2::sidecar_dir_for_test(&dual_link), dual_managed.path());
     assert!(clef2::is_checkpoint(&dual_link).unwrap());
+}
+
+#[cfg(unix)]
+fn write_minimal_qwen4_split_gguf(path: &Path, split_no: u32, split_count: u32, tensor_name: &str) {
+    let push_str = |buf: &mut Vec<u8>, s: &str| {
+        buf.extend_from_slice(&(s.len() as u64).to_le_bytes());
+        buf.extend_from_slice(s.as_bytes());
+    };
+    let mut b = b"GGUF".to_vec();
+    b.extend_from_slice(&3u32.to_le_bytes()); // version 3
+    b.extend_from_slice(&1u64.to_le_bytes()); // 1 tensor
+    b.extend_from_slice(&4u64.to_le_bytes()); // 4 metadata KV entries
+    push_str(&mut b, "general.architecture");
+    b.extend_from_slice(&8u32.to_le_bytes()); // STRING
+    push_str(&mut b, "qwen4exp");
+    for (key, value) in [
+        ("split.no", split_no),
+        ("split.count", split_count),
+        ("split.tensors.count", split_count),
+    ] {
+        push_str(&mut b, key);
+        b.extend_from_slice(&4u32.to_le_bytes()); // UINT32
+        b.extend_from_slice(&value.to_le_bytes());
+    }
+    push_str(&mut b, tensor_name);
+    b.extend_from_slice(&2u32.to_le_bytes()); // 2D
+    b.extend_from_slice(&4u64.to_le_bytes()); // dim0
+    b.extend_from_slice(&1u64.to_le_bytes()); // dim1
+    b.extend_from_slice(&0u32.to_le_bytes()); // F32
+    b.extend_from_slice(&0u64.to_le_bytes()); // offset 0
+    while !b.len().is_multiple_of(32) {
+        b.push(0);
+    }
+    for _ in 0..4 {
+        b.extend_from_slice(&(split_no as f32 + 1.0).to_le_bytes());
+    }
+    fs::write(path, b).unwrap();
+}
+
+#[cfg(unix)]
+#[test]
+fn clef2_bare_symlink_split_gguf_resolves_to_canonical_and_opens_both_shards() {
+    use mlx_core::models::qwen4_exp::weights::Store;
+    use std::os::unix::fs::symlink;
+
+    // External complete Clef-2 checkpoint with a 2-shard split GGUF in `UD-Q6_K/`
+    // and Clef-2 sidecars in the parent directory.
+    let ext = TempDir::new("bare-split-ext");
+    let ext_q6 = ext.path().join("UD-Q6_K");
+    fs::create_dir_all(&ext_q6).unwrap();
+    let ext_shard1 = ext_q6.join("Clef-2-UD-Q6_K-00001-of-00002.gguf");
+    let ext_shard2 = ext_q6.join("Clef-2-UD-Q6_K-00002-of-00002.gguf");
+    write_minimal_qwen4_split_gguf(&ext_shard1, 0, 2, "part0.weight");
+    write_minimal_qwen4_split_gguf(&ext_shard2, 1, 2, "part1.weight");
+    fs::write(
+        ext.path().join("config.json"),
+        r#"{"model_type":"qwen4_moe"}"#,
+    )
+    .unwrap();
+    fs::write(ext.path().join("joint_head_config.json"), "{}").unwrap();
+    fs::write(ext.path().join("joint_head.safetensors"), b"stub").unwrap();
+
+    // 1. Bare symlink to ONLY shard 1 inside an otherwise empty directory.
+    let link_dir = TempDir::new("bare-split-link");
+    let bare_link = link_dir.path().join("Clef-2-UD-Q6_K-00001-of-00002.gguf");
+    symlink(&ext_shard1, &bare_link).unwrap();
+
+    assert!(clef2::is_checkpoint(&bare_link).unwrap());
+    assert_eq!(
+        clef2::sidecar_dir_for_test(&bare_link),
+        ext.path().canonicalize().unwrap()
+    );
+    // Opening the raw bare symlink directly fails because shard 2 is not beside it.
+    assert!(Store::open_descriptors(&bare_link).is_err());
+
+    let resolved = clef2::resolve_weight_target_for_test(&bare_link);
+    assert_eq!(resolved, ext_shard1.canonicalize().unwrap());
+    let store = Store::open_descriptors(&resolved).unwrap();
+    assert!(store.tensors.contains_key("part0.weight"));
+    assert!(store.tensors.contains_key("part1.weight"));
+
+    // 2. Managed cross-volume Locate layout with BOTH shards linked keeps the logical path.
+    let managed = TempDir::new("managed-split");
+    let managed_q6 = managed.path().join("UD-Q6_K");
+    fs::create_dir_all(&managed_q6).unwrap();
+    let managed_shard1 = managed_q6.join("Clef-2-UD-Q6_K-00001-of-00002.gguf");
+    let managed_shard2 = managed_q6.join("Clef-2-UD-Q6_K-00002-of-00002.gguf");
+    symlink(&ext_shard1, &managed_shard1).unwrap();
+    symlink(&ext_shard2, &managed_shard2).unwrap();
+
+    assert_eq!(
+        clef2::resolve_weight_target_for_test(&managed_shard1),
+        managed_shard1
+    );
+    let managed_store = Store::open_descriptors(&managed_shard1).unwrap();
+    assert!(managed_store.tensors.contains_key("part0.weight"));
+    assert!(managed_store.tensors.contains_key("part1.weight"));
+
+    // 3. Managed layout with an `engram/` sidecar dir in logical parent keeps the logical path
+    //    even when shard 2 is absent locally.
+    let managed_engram = TempDir::new("managed-engram");
+    let managed_engram_q6 = managed_engram.path().join("UD-Q6_K");
+    fs::create_dir_all(&managed_engram_q6).unwrap();
+    fs::create_dir_all(managed_engram.path().join("engram")).unwrap();
+    let engram_shard1 = managed_engram_q6.join("Clef-2-UD-Q6_K-00001-of-00002.gguf");
+    symlink(&ext_shard1, &engram_shard1).unwrap();
+    assert_eq!(
+        clef2::resolve_weight_target_for_test(&engram_shard1),
+        engram_shard1
+    );
+
+    // 4. Flat external directory with uppercase `.GGUF` sibling shard 2.
+    let flat_ext = TempDir::new("bare-split-flat");
+    let flat_shard1 = flat_ext.path().join("Clef-2-00001-of-00002.gguf");
+    let flat_shard2 = flat_ext.path().join("Clef-2-00002-of-00002.GGUF");
+    write_minimal_qwen4_split_gguf(&flat_shard1, 0, 2, "part0.weight");
+    write_minimal_qwen4_split_gguf(&flat_shard2, 1, 2, "part1.weight");
+    let flat_link_dir = TempDir::new("bare-split-flat-link");
+    let flat_link = flat_link_dir.path().join("Clef-2-00001-of-00002.gguf");
+    symlink(&flat_shard1, &flat_link).unwrap();
+
+    let flat_resolved = clef2::resolve_weight_target_for_test(&flat_link);
+    assert_eq!(flat_resolved, flat_shard1.canonicalize().unwrap());
+    let flat_store = Store::open_descriptors(&flat_resolved).unwrap();
+    assert!(flat_store.tensors.contains_key("part0.weight"));
+    assert!(flat_store.tensors.contains_key("part1.weight"));
 }
 
 fn encode_png_rgba(img: &RgbaImage) -> Vec<u8> {

@@ -756,6 +756,86 @@ describe('Decide JSON view + text-only model guard and PDF filtering', () => {
     await new Promise((resolve) => setTimeout(resolve, 25));
     expect(calls.filter((c) => c.path.includes('/systemone/run'))).toEqual([]);
   });
+
+  it('preserves uppercase data URI images across JSON -> Visual switch and submits identical base64 bytes on Clef-2', async () => {
+    const calls: Array<{ method: string; path: string; body?: unknown }> = [];
+    const validPngBase64 =
+      'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==';
+    const clef2State: SystemOneState = {
+      sidecarRunning: true,
+      models: [
+        {
+          id: 'clef-2',
+          name: 'clef-2',
+          modelType: 'clef',
+          format: 'mlx',
+          variant: 'BF16',
+          supportsImages: true,
+          contextWindow: 16384,
+          resident: false,
+          path: join(modelsDir, 'clef-2'),
+        },
+      ],
+      activeJobId: null,
+      history: [],
+    };
+    restoreApi = stubApi(
+      {
+        ...routes(),
+        '/systemone/state': clef2State,
+        'POST /systemone/run': { jobId: 'job-uppercase-uri' },
+      },
+      { onCall: (call) => calls.push({ method: call.method, path: call.path, body: call.body }) },
+    );
+
+    mounted = await renderPage(
+      createElement(MemoryRouter, { initialEntries: ['/system-one?model=clef-2'] }, createElement(SystemOne)),
+      (text) => text.includes('Try an example'),
+    );
+    const rootEl = mounted.container;
+    await waitFor(() => rootEl.querySelector('button[aria-haspopup="menu"]')?.getAttribute('title') === 'clef-2');
+
+    // Switch to JSON view and paste a valid Decide payload with an uppercase data URI image.
+    act(() => {
+      rootEl.querySelector<HTMLButtonElement>('[aria-label="Input view"] [data-value="json"]')!.click();
+    });
+    const textarea = () => rootEl.querySelector<HTMLTextAreaElement>('textarea[aria-label="Raw JSON request payload"]');
+    await waitFor(() => textarea() !== null);
+
+    const rawPayload = JSON.stringify({
+      state: 'Inspect attached screenshot',
+      questions: { approved: { type: 'noul' } },
+      images: [`DATA:IMAGE/PNG;BASE64,${validPngBase64}`],
+    });
+    act(() => {
+      setNativeTextareaValue(textarea()!, rawPayload);
+    });
+    await waitFor(() => textarea()!.value.includes('DATA:IMAGE/PNG;BASE64,'));
+
+    // Switch back to Visual view: canonical data URL thumbnail renders and image is retained.
+    act(() => {
+      rootEl.querySelector<HTMLButtonElement>('[aria-label="Input view"] [data-value="visual"]')!.click();
+    });
+    await waitFor(() => rootEl.querySelector('img[src^="data:image/png;base64,"]') !== null);
+    const previewImg = rootEl.querySelector<HTMLImageElement>('img[src^="data:image/png;base64,"]');
+    expect(previewImg?.getAttribute('src')).toBe(`data:image/png;base64,${validPngBase64}`);
+
+    // Click Run and verify POST /api/systemone/run preserves the image and exact base64 bytes.
+    act(() => {
+      byRole(rootEl, 'button', 'Run')!.click();
+    });
+    await waitFor(() => calls.some((c) => c.method === 'POST' && c.path.endsWith('/systemone/run')));
+    const runCall = calls.find((c) => c.method === 'POST' && c.path.endsWith('/systemone/run'));
+    expect(runCall?.body).toEqual({
+      model: 'clef-2',
+      payload: {
+        state: 'Inspect attached screenshot',
+        questions: { approved: { type: 'noul' } },
+        images: [{ content_type: 'image/png', base64: validPngBase64 }],
+      },
+      mode: 'decide',
+    });
+  });
 });
 
 describe('BatchView Decide text-only image recovery and Decide error copy', () => {

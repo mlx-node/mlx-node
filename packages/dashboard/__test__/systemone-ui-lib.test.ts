@@ -664,6 +664,64 @@ describe('restoreHistoryMedia, systemOneModelBases, and nested requestedModel', 
     expect(extractRestored.omittedCount).toBe(1);
   });
 
+  it('parses uppercase data URIs and uppercase object content_type while preserving exact base64 bytes', () => {
+    const pngBase64 =
+      'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==';
+    const jpegBase64 = '/9j/4AAQSkZJRgABAQAAAQABAAD/2wBDAAgGBgcGBQgHBwcJCQgKDBQNDAsLDBkSEw8UHRof';
+    const payload = {
+      images: [
+        `DATA:IMAGE/PNG;BASE64,${pngBase64}`,
+        `DaTa:ImAgE/JpG;BaSe64,${jpegBase64}`,
+        { content_type: 'IMAGE/JPEG', base64: jpegBase64, rotation: 180 },
+        { content_type: 'IMAGE/JPG', base64: jpegBase64 },
+        'DATA:APPLICATION/PDF;BASE64,JVBERi0=',
+        'DATA:text/plain,not-base64;BASE64,AAAA',
+      ],
+      documents: ['DATA:APPLICATION/PDF;BASE64,JVBERi0='],
+    };
+
+    const decideRestored = restoreHistoryMedia(payload, { allowPdf: false });
+    expect(decideRestored.attachments).toHaveLength(4);
+    expect(decideRestored.attachments[0]).toMatchObject({
+      kind: 'image',
+      contentType: 'image/png',
+      base64: pngBase64,
+      dataUrl: `data:image/png;base64,${pngBase64}`,
+      rotation: 0,
+    });
+    expect(decideRestored.attachments[1]).toMatchObject({
+      kind: 'image',
+      contentType: 'image/jpeg',
+      base64: jpegBase64,
+      dataUrl: `data:image/jpeg;base64,${jpegBase64}`,
+      rotation: 0,
+    });
+    expect(decideRestored.attachments[2]).toMatchObject({
+      kind: 'image',
+      contentType: 'image/jpeg',
+      base64: jpegBase64,
+      dataUrl: `data:image/jpeg;base64,${jpegBase64}`,
+      rotation: 180,
+    });
+    expect(decideRestored.attachments[3]).toMatchObject({
+      kind: 'image',
+      contentType: 'image/jpeg',
+      base64: jpegBase64,
+      dataUrl: `data:image/jpeg;base64,${jpegBase64}`,
+      rotation: 0,
+    });
+
+    const extractRestored = restoreHistoryMedia(payload);
+    const pdfs = extractRestored.attachments.filter((a) => a.kind === 'pdf');
+    expect(pdfs).toHaveLength(1);
+    expect(pdfs[0]).toMatchObject({
+      kind: 'pdf',
+      contentType: 'application/pdf',
+      base64: 'JVBERi0=',
+      dataUrl: 'data:application/pdf;base64,JVBERi0=',
+    });
+  });
+
   it('recognizes "clef 2" prefix and falls back to model.variant or format instead of hardcoding BF16', () => {
     const models: SystemOneModelInfo[] = [
       {
