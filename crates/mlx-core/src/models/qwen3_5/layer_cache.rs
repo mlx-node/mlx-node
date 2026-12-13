@@ -114,6 +114,12 @@ impl Qwen3_5LayerCache {
                 }
             }
             Self::FullAttention(c) => {
+                if let Some(pk) = c.prefix_keys_ref() {
+                    out.push(pk);
+                }
+                if let Some(pv) = c.prefix_values_ref() {
+                    out.push(pv);
+                }
                 if let Some(k) = c.keys_ref() {
                     out.push(k);
                 }

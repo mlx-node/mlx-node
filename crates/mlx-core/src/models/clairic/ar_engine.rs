@@ -4,8 +4,11 @@
 //! Direct Rust/MLX port of upstream `clairic_runtime/mlx_engine.py::MLXEngine`
 //! (lines 355-918), sharing one `Qwen35Inner` backbone across both paths.
 
-use std::collections::HashMap;
-use std::sync::{Arc, OnceLock, atomic::AtomicBool};
+use std::collections::{HashMap, HashSet, VecDeque};
+use std::sync::{
+    Arc, Mutex, OnceLock, Weak,
+    atomic::{AtomicBool, AtomicUsize, Ordering},
+};
 use std::time::Instant;
 
 use image::RgbImage;
@@ -76,6 +79,25 @@ const STEPWISE_EVAL_TOKEN_THRESHOLD: usize = 4096;
 /// Minimum common prefix length (in tokens) required to create a shared
 /// text-only prefix cache entry for a multi-task batch.
 const MIN_TEXT_PREFIX_TOKENS: usize = 64;
+
+/// Minimum extra shared post-`<|vision_end|>` text tokens required to create a
+/// request-local 2-level media prefix extension for multi-task chunks.
+const MIN_MEDIA_POST_VISION_EXTENSION_TOKENS: usize = 32;
+
+/// Maximum number of transient post-`<|vision_end|>` extended media snapshots
+/// retained per request (LRU-bounded and also evicted by [`ClairicEngine::check_memory`]).
+const MAX_MEDIA_POST_VISION_EXTENSIONS: usize = 2;
+
+/// Maximum patches packed into a single batched vision encoder forward on
+/// unified-memory or >=24 GiB CUDA GPUs (matches `encoder.rs`'s deferred
+/// layer-barrier cutoff).
+const CUDA_VISION_MICROBATCH_MAX_PATCHES_LARGE: usize = 32_768;
+/// Maximum patches packed into a single batched vision encoder forward on
+/// smaller (<24 GiB) discrete CUDA GPUs.
+const CUDA_VISION_MICROBATCH_MAX_PATCHES_SMALL: usize = 8_192;
+/// Device memory threshold (24 GiB) selecting the larger CUDA vision microbatch
+/// patch budget.
+const CUDA_VISION_LARGE_MEM_BYTES: u64 = 24u64 * 1024 * 1024 * 1024;
 
 static PHASE_TIMING_ENABLED: OnceLock<bool> = OnceLock::new();
 
@@ -253,7 +275,24 @@ pub struct ClairicEngine<'a> {
     options: EngineOptions,
     media_features: HashMap<String, MxArray>,
     media_grids: HashMap<String, [i32; 3]>,
+    /// Per-request image digest memoization keyed by `Arc::as_ptr(img) as usize`.
+    /// Holds a `Weak<RgbImage>` so the allocation address cannot be reused by a
+    /// new `Arc<RgbImage>` within the same request; always cleared in
+    /// [`Self::clear_request_caches`].
+    image_digests: HashMap<usize, (Weak<RgbImage>, String)>,
+    /// Per-request multi-image slice digest memoization keyed by `Arc::as_ptr`
+    /// sequences (with `Weak` guards preventing ABA reuse within a request).
+    media_slice_digests: HashMap<Vec<usize>, (Vec<Weak<RgbImage>>, String)>,
+    /// Index from `(media_content_digest, prefix_hash)` to request-local
+    /// `self.prefix_caches` keys (for base media snapshots declined by
+    /// `clairic_cache`, so multi-image crop extension still finds them).
+    media_prefix_by_digest: HashMap<(String, String), PrefixCacheKey>,
     prefix_caches: HashMap<PrefixCacheKey, PrefixSnapshot>,
+    /// Bounded LRU cache of transient post-`<|vision_end|>` extended media
+    /// snapshots, kept separate from base `prefix_caches` so distinct chunk
+    /// headers cannot accumulate unbounded duplicate KV copies in one request.
+    media_ext_caches: HashMap<PrefixCacheKey, PrefixSnapshot>,
+    media_ext_order: VecDeque<PrefixCacheKey>,
     text_prefix_tokens: Vec<(Vec<u32>, String)>,
     timings: PhaseTimings,
     request_start: Option<Instant>,
@@ -287,7 +326,12 @@ impl<'a> ClairicEngine<'a> {
             },
             media_features: HashMap::new(),
             media_grids: HashMap::new(),
+            image_digests: HashMap::new(),
+            media_slice_digests: HashMap::new(),
+            media_prefix_by_digest: HashMap::new(),
             prefix_caches: HashMap::new(),
+            media_ext_caches: HashMap::new(),
+            media_ext_order: VecDeque::new(),
             text_prefix_tokens: Vec::new(),
             timings: PhaseTimings::default(),
             request_start: None,
@@ -386,7 +430,12 @@ impl<'a> ClairicEngine<'a> {
         let t_clear = timing_now();
         self.media_features.clear();
         self.media_grids.clear();
+        self.image_digests.clear();
+        self.media_slice_digests.clear();
+        self.media_prefix_by_digest.clear();
         self.prefix_caches.clear();
+        self.media_ext_caches.clear();
+        self.media_ext_order.clear();
         self.text_prefix_tokens.clear();
         if crate::accelerator::cuda_ops_available() {
             let cache_bytes = crate::array::get_cache_memory();
@@ -625,17 +674,18 @@ impl<'a> ClairicEngine<'a> {
         let vision_end = self.vision_end_token_id();
 
         // Precompute canonical media key per task for grouping & prefix caching.
-        let effective_keys: Vec<Option<String>> = tasks
-            .iter()
-            .map(|task| {
-                task.media_key.clone().or_else(|| {
-                    task.media
-                        .as_deref()
-                        .filter(|imgs| !imgs.is_empty())
-                        .map(rgb_arcs_digest)
-                })
-            })
-            .collect();
+        let mut effective_keys: Vec<Option<String>> = Vec::with_capacity(tasks.len());
+        for task in tasks {
+            let key = match task.media_key.clone() {
+                Some(k) => Some(k),
+                None => task
+                    .media
+                    .as_deref()
+                    .filter(|imgs| !imgs.is_empty())
+                    .map(|imgs| self.memoized_media_slice_digest(imgs)),
+            };
+            effective_keys.push(key);
+        }
 
         // Group tasks by (max_new_tokens, resolved stop_token_ids), preserving first-seen order.
         let mut group_order: Vec<(usize, Vec<u32>)> = Vec::new();
@@ -827,7 +877,8 @@ impl<'a> ClairicEngine<'a> {
         let cap_f = cap as f64;
         if crate::array::get_active_memory() > cap_f {
             while crate::array::get_active_memory() > cap_f
-                && (self.inner.clairic_cache.evict_oldest_prefix()
+                && (self.evict_oldest_media_ext()
+                    || self.inner.clairic_cache.evict_oldest_prefix()
                     || self.inner.clairic_cache.evict_oldest_media())
             {}
             crate::array::clear_cache();
@@ -841,70 +892,312 @@ impl<'a> ClairicEngine<'a> {
         Ok(())
     }
 
-    /// Encode one `RgbImage` through `QwenImageProcessor` + `QwenVisionEncoder`
-    /// and cache its `(features, grid_thw)` in the request-local map and the
-    /// cross-request content-addressed [`super::persistent_cache::ClairicPersistentCache`].
-    fn encode_image_cached(&mut self, img: &RgbImage) -> Result<(MxArray, [i32; 3])> {
-        let key = rgb_image_digest(img);
-        if let (Some(feats), Some(&grid)) =
-            (self.media_features.get(&key), self.media_grids.get(&key))
+    fn evict_oldest_media_ext(&mut self) -> bool {
+        while let Some(oldest) = self.media_ext_order.pop_front() {
+            if self.media_ext_caches.remove(&oldest).is_some() {
+                return true;
+            }
+        }
+        false
+    }
+
+    fn touch_media_ext_key(&mut self, key: &PrefixCacheKey) {
+        if let Some(pos) = self.media_ext_order.iter().position(|k| k == key) {
+            self.media_ext_order.remove(pos);
+        }
+        self.media_ext_order.push_back(key.clone());
+    }
+
+    fn reserve_media_ext_slot(&mut self, key: &PrefixCacheKey) {
+        if self.media_ext_caches.contains_key(key) {
+            return;
+        }
+        while self.media_ext_caches.len() >= MAX_MEDIA_POST_VISION_EXTENSIONS {
+            if !self.evict_oldest_media_ext() {
+                break;
+            }
+        }
+    }
+
+    fn insert_media_ext_snapshot(&mut self, key: PrefixCacheKey, snapshot: PrefixSnapshot) {
+        if let Some(pos) = self.media_ext_order.iter().position(|k| k == &key) {
+            self.media_ext_order.remove(pos);
+        }
+        self.reserve_media_ext_slot(&key);
+        self.media_ext_order.push_back(key.clone());
+        self.media_ext_caches.insert(key, snapshot);
+    }
+
+    /// Return the content SHA-256 digest of a single `Arc<RgbImage>`, memoized
+    /// per-request by `Arc::as_ptr` (guarded by `Weak` against ABA reuse).
+    fn memoized_image_digest(&mut self, img: &Arc<RgbImage>) -> String {
+        let ptr = Arc::as_ptr(img) as usize;
+        if let Some((weak, digest)) = self.image_digests.get(&ptr)
+            && weak.strong_count() > 0
         {
-            return Ok((feats.clone(), grid));
+            return digest.clone();
         }
-        if let Some((feats, grid)) = self.inner.clairic_cache.get_media(&key) {
-            self.media_features.insert(key.clone(), feats.clone());
-            self.media_grids.insert(key, grid);
-            return Ok((feats, grid));
-        }
-        let t_vision = timing_now();
-        let processor =
-            self.inner.image_processor.as_ref().ok_or_else(|| {
-                inference_error("QwenImageProcessor is not loaded for image input")
-            })?;
-        let encoder =
-            self.inner.vision_encoder.as_ref().ok_or_else(|| {
-                inference_error("QwenVisionEncoder is not loaded for image input")
-            })?;
+        let digest = rgb_image_digest(img.as_ref());
+        self.image_digests
+            .insert(ptr, (Arc::downgrade(img), digest.clone()));
+        digest
+    }
 
-        let processed = processor.process_rgb_image(img)?;
-        let grid_vec = processed.image_grid_thw();
-        if grid_vec.len() != 3 {
-            return Err(inference_error(format!(
-                "Expected 3-element image_grid_thw, got {:?}",
-                grid_vec
-            )));
+    /// Return the canonical content SHA-256 digest for an ordered slice of
+    /// `Arc<RgbImage>`, memoized per-request by pointer sequence.
+    fn memoized_media_slice_digest(&mut self, imgs: &[Arc<RgbImage>]) -> String {
+        let ptrs: Vec<usize> = imgs.iter().map(|img| Arc::as_ptr(img) as usize).collect();
+        if let Some((weaks, digest)) = self.media_slice_digests.get(&ptrs)
+            && weaks.iter().all(|w| w.strong_count() > 0)
+        {
+            return digest.clone();
         }
-        let grid = [grid_vec[0], grid_vec[1], grid_vec[2]];
-        let pv = processed.pixel_values();
-        let pv_shape = pv.shape()?;
-        if pv_shape.len() != 4 {
-            return Err(inference_error(format!(
-                "Expected 4D processed pixel_values, got {:?}",
-                pv_shape.as_ref()
-            )));
-        }
-        let pixels_5d = pv.reshape(&[1, pv_shape[0], pv_shape[1], pv_shape[2], pv_shape[3]])?;
-        let grid_arr = MxArray::from_int32(&grid, &[1, 3])?;
-        let _cuda_graphs_guard = crate::accelerator::CudaGraphsGuard::disable_for_prefill();
-        let features = encoder.forward(&pixels_5d, &grid_arr)?;
-        MxArray::eval_arrays(&[&features])?;
+        let digest = rgb_arcs_digest(imgs);
+        let weaks: Vec<Weak<RgbImage>> = imgs.iter().map(Arc::downgrade).collect();
+        self.media_slice_digests
+            .insert(ptrs, (weaks, digest.clone()));
+        digest
+    }
 
-        if let Some(start) = t_vision {
-            self.timings.vision_ms += elapsed_ms(start);
-            self.timings.vision_images += 1;
-            let patches = u64::try_from(grid[0])
-                .unwrap_or(0)
-                .saturating_mul(u64::try_from(grid[1]).unwrap_or(0))
-                .saturating_mul(u64::try_from(grid[2]).unwrap_or(0));
-            self.timings.vision_patches += patches;
+    /// Encode a slice of `Arc<RgbImage>` through `QwenImageProcessor` +
+    /// `QwenVisionEncoder`, reusing request-local and persistent caches via
+    /// memoized `image_digests`.
+    ///
+    /// Unique cache misses are preprocessed in parallel via `std::thread::scope`
+    /// (pure CPU, no MLX FFI on worker threads). On CUDA, misses are packed into
+    /// patch-budgeted microbatches (32,768 patches on unified/>=24 GiB, 8,192 on
+    /// smaller discrete CUDA) for a single `encoder.forward` + `eval_arrays` per
+    /// microbatch; Metal/CPU keep 1 image per forward.
+    fn encode_images_batch_cached(
+        &mut self,
+        imgs: &[&Arc<RgbImage>],
+    ) -> Result<Vec<(MxArray, [i32; 3])>> {
+        if imgs.is_empty() {
+            return Ok(Vec::new());
         }
 
-        self.inner
-            .clairic_cache
-            .insert_media(key.clone(), features.clone(), grid);
-        self.media_features.insert(key.clone(), features.clone());
-        self.media_grids.insert(key, grid);
-        Ok((features, grid))
+        let mut keys: Vec<String> = Vec::with_capacity(imgs.len());
+        let mut miss_keys: Vec<String> = Vec::new();
+        let mut miss_imgs: Vec<&Arc<RgbImage>> = Vec::new();
+        let mut seen_misses: HashSet<String> = HashSet::new();
+
+        for &img in imgs {
+            let key = self.memoized_image_digest(img);
+            if !self.media_features.contains_key(&key) {
+                if let Some((feats, grid)) = self.inner.clairic_cache.get_media(&key) {
+                    self.media_features.insert(key.clone(), feats);
+                    self.media_grids.insert(key.clone(), grid);
+                } else if seen_misses.insert(key.clone()) {
+                    miss_keys.push(key.clone());
+                    miss_imgs.push(img);
+                }
+            }
+            keys.push(key);
+        }
+
+        if !miss_imgs.is_empty() {
+            let t_vision = timing_now();
+            let merge_size = self.spatial_merge_size();
+            let encoded_misses: Vec<(String, MxArray, [i32; 3], u64)> = {
+                let processor = self.inner.image_processor.as_ref().ok_or_else(|| {
+                    inference_error("QwenImageProcessor is not loaded for image input")
+                })?;
+                let encoder = self.inner.vision_encoder.as_ref().ok_or_else(|| {
+                    inference_error("QwenVisionEncoder is not loaded for image input")
+                })?;
+
+                // Pure-CPU resize + LUT patch extraction (parallel when >= 2 unique misses).
+                let prepared: Vec<(Vec<f32>, [i32; 3], usize)> = if miss_imgs.len() >= 2 {
+                    let worker_count = std::thread::available_parallelism()
+                        .map(usize::from)
+                        .unwrap_or(4)
+                        .min(16)
+                        .min(miss_imgs.len());
+                    let next_idx = AtomicUsize::new(0);
+                    let slots: Vec<Mutex<Option<Result<(Vec<f32>, [i32; 3], usize)>>>> =
+                        (0..miss_imgs.len()).map(|_| Mutex::new(None)).collect();
+                    std::thread::scope(|s| {
+                        for _ in 0..worker_count {
+                            s.spawn(|| {
+                                loop {
+                                    let idx = next_idx.fetch_add(1, Ordering::Relaxed);
+                                    if idx >= miss_imgs.len() {
+                                        break;
+                                    }
+                                    let res =
+                                        processor.process_rgb_image_raw(miss_imgs[idx].as_ref());
+                                    if let Ok(mut guard) = slots[idx].lock() {
+                                        *guard = Some(res);
+                                    }
+                                }
+                            });
+                        }
+                    });
+                    slots
+                        .into_iter()
+                        .map(|m| {
+                            m.into_inner()
+                                .map_err(|_| inference_error("vision preprocess worker poisoned"))?
+                                .ok_or_else(|| inference_error("vision preprocess slot missing"))?
+                        })
+                        .collect::<Result<Vec<_>>>()?
+                } else {
+                    vec![processor.process_rgb_image_raw(miss_imgs[0].as_ref())?]
+                };
+
+                // Pack misses into patch-budgeted microbatches on CUDA; keep 1 image
+                // per forward on Metal/CPU so Metal memory/precision behavior is untouched.
+                let cuda_ops = crate::accelerator::cuda_ops_available();
+                let max_batch_patches: usize = if cuda_ops {
+                    let caps = crate::accelerator::caps();
+                    if caps.is_unified_memory
+                        || caps.total_device_bytes >= CUDA_VISION_LARGE_MEM_BYTES
+                    {
+                        CUDA_VISION_MICROBATCH_MAX_PATCHES_LARGE
+                    } else {
+                        CUDA_VISION_MICROBATCH_MAX_PATCHES_SMALL
+                    }
+                } else {
+                    0
+                };
+
+                let mut microbatches: Vec<std::ops::Range<usize>> = Vec::new();
+                if !cuda_ops || prepared.len() == 1 {
+                    for i in 0..prepared.len() {
+                        microbatches.push(i..i + 1);
+                    }
+                } else {
+                    let mut start = 0usize;
+                    while start < prepared.len() {
+                        let mut end = start;
+                        let mut batch_patches = 0usize;
+                        let first_patch_size = prepared[start].2;
+                        while end < prepared.len() {
+                            let (_, grid, ps) = &prepared[end];
+                            let img_patches = (grid[0].max(0) as usize)
+                                .saturating_mul(grid[1].max(0) as usize)
+                                .saturating_mul(grid[2].max(0) as usize);
+                            if end > start
+                                && (*ps != first_patch_size
+                                    || batch_patches.saturating_add(img_patches)
+                                        > max_batch_patches)
+                            {
+                                break;
+                            }
+                            batch_patches = batch_patches.saturating_add(img_patches);
+                            end += 1;
+                        }
+                        microbatches.push(start..end);
+                        start = end;
+                    }
+                }
+
+                let _cuda_graphs_guard = crate::accelerator::CudaGraphsGuard::disable_for_prefill();
+                let mut results: Vec<(String, MxArray, [i32; 3], u64)> =
+                    Vec::with_capacity(prepared.len());
+
+                for range in microbatches {
+                    let k = range.len();
+                    let patch_size = prepared[range.start].2 as i64;
+                    let mut total_patches = 0i64;
+                    let mut total_floats = 0usize;
+                    let mut grids_flat: Vec<i32> = Vec::with_capacity(k * 3);
+                    let mut merged_counts: Vec<usize> = Vec::with_capacity(k);
+
+                    for idx in range.clone() {
+                        let (ref buf, grid, _) = prepared[idx];
+                        let img_patches =
+                            i64::from(grid[0]) * i64::from(grid[1]) * i64::from(grid[2]);
+                        total_patches += img_patches;
+                        total_floats += buf.len();
+                        grids_flat.extend_from_slice(&grid);
+                        merged_counts.push(merged_image_token_count(
+                            grid[0], grid[1], grid[2], merge_size,
+                        )?);
+                    }
+
+                    let pixels_5d = if k == 1 {
+                        MxArray::from_float32(
+                            &prepared[range.start].0,
+                            &[1, total_patches, 3, patch_size, patch_size],
+                        )?
+                    } else {
+                        let mut concat_buf = Vec::with_capacity(total_floats);
+                        for idx in range.clone() {
+                            concat_buf.extend_from_slice(&prepared[idx].0);
+                        }
+                        MxArray::from_float32(
+                            &concat_buf,
+                            &[1, total_patches, 3, patch_size, patch_size],
+                        )?
+                    };
+                    let grid_arr = MxArray::from_int32(&grids_flat, &[k as i64, 3])?;
+                    let features = encoder.forward(&pixels_5d, &grid_arr)?;
+                    MxArray::eval_arrays(&[&features])?;
+
+                    if k == 1 {
+                        let idx = range.start;
+                        let grid = prepared[idx].1;
+                        let patches = u64::try_from(total_patches).unwrap_or(0);
+                        results.push((miss_keys[idx].clone(), features, grid, patches));
+                    } else {
+                        // Detach each image's slice into its own tightly-sized
+                        // buffer in ONE batched `eval_arrays` so `insert_media`
+                        // never triggers K separate view-detachment evals.
+                        let mut slices: Vec<MxArray> = Vec::with_capacity(k);
+                        let mut offset = 0i64;
+                        for &merged in &merged_counts {
+                            let end = offset + merged as i64;
+                            let slice = features.slice_axis(0, offset, end)?;
+                            slices.push(slice.deep_copy()?);
+                            offset = end;
+                        }
+                        let slice_refs: Vec<&MxArray> = slices.iter().collect();
+                        MxArray::eval_arrays(&slice_refs)?;
+                        for (idx, feats) in range.zip(slices) {
+                            let grid = prepared[idx].1;
+                            let patches = u64::try_from(grid[0])
+                                .unwrap_or(0)
+                                .saturating_mul(u64::try_from(grid[1]).unwrap_or(0))
+                                .saturating_mul(u64::try_from(grid[2]).unwrap_or(0));
+                            results.push((miss_keys[idx].clone(), feats, grid, patches));
+                        }
+                    }
+                }
+                results
+            };
+
+            if let Some(start) = t_vision {
+                self.timings.vision_ms += elapsed_ms(start);
+                self.timings.vision_images += encoded_misses.len() as u64;
+                for &(_, _, _, patches) in &encoded_misses {
+                    self.timings.vision_patches += patches;
+                }
+            }
+
+            for (key, features, grid, _) in encoded_misses {
+                self.inner
+                    .clairic_cache
+                    .insert_media(key.clone(), features.clone(), grid);
+                self.media_features.insert(key.clone(), features);
+                self.media_grids.insert(key, grid);
+            }
+        }
+
+        keys.into_iter()
+            .map(|key| {
+                let feats = self
+                    .media_features
+                    .get(&key)
+                    .ok_or_else(|| inference_error("encoded vision features missing from cache"))?
+                    .clone();
+                let grid = *self
+                    .media_grids
+                    .get(&key)
+                    .ok_or_else(|| inference_error("encoded vision grid missing from cache"))?;
+                Ok((feats, grid))
+            })
+            .collect()
     }
 
     /// Embed a batch of sequences (with optional per-row images), right-padding
@@ -920,6 +1213,17 @@ impl<'a> ClairicEngine<'a> {
         let image_token_id = self.image_token_id();
         let merge_size = self.spatial_merge_size();
 
+        let all_imgs: Vec<&Arc<RgbImage>> = media
+            .iter()
+            .flatten()
+            .flat_map(|imgs| imgs.iter())
+            .collect();
+        let mut encoded_iter = if all_imgs.is_empty() {
+            Vec::new().into_iter()
+        } else {
+            self.encode_images_batch_cached(&all_imgs)?.into_iter()
+        };
+
         let mut expanded_sequences: Vec<Vec<u32>> = Vec::with_capacity(batch);
         let mut row_features: Vec<MxArray> = Vec::new();
         let mut row_grids: Vec<Option<Vec<i32>>> = Vec::with_capacity(batch);
@@ -932,8 +1236,10 @@ impl<'a> ClairicEngine<'a> {
                 any_media = true;
                 let mut counts = Vec::with_capacity(imgs.len());
                 let mut grids_flat = Vec::with_capacity(imgs.len() * 3);
-                for img in *imgs {
-                    let (feats, grid) = self.encode_image_cached(img)?;
+                for _ in *imgs {
+                    let (feats, grid) = encoded_iter.next().ok_or_else(|| {
+                        inference_error("encoded vision image count mismatch in embed_batch")
+                    })?;
                     let merged = merged_image_token_count(grid[0], grid[1], grid[2], merge_size)?;
                     counts.push(merged);
                     grids_flat.extend_from_slice(&grid);
@@ -1029,11 +1335,11 @@ impl<'a> ClairicEngine<'a> {
     /// maintaining right-padded full-attention and GDN masks & caches
     /// (`mlx_engine.py::_forward`).
     ///
-    /// Returns a [`LayerResidual`] so small decode steps (`B * T <= 16`)
-    /// preserve cross-layer `AddRMSNorm` fusion across all layers and into
-    /// `final_norm`, while prefill passes (`B * T > 16`) materialize each
-    /// layer's hidden state to avoid holding an extra `[B*T, H]` tensor alive
-    /// across layers.
+    /// Returns a [`LayerResidual`] so small decode steps (`B * T <= 16`) and
+    /// non-stepwise CUDA prefill passes (`B * T <= STEPWISE_EVAL_TOKEN_THRESHOLD`)
+    /// preserve cross-layer `AddRMSNorm` (and Sym8 `AddRMSNormHadamardQuant`)
+    /// fusion across all layers and into `final_norm`, while Metal/CPU prefill
+    /// and stepwise segments materialize each layer's hidden state.
     fn forward_segment_pending(
         &mut self,
         h: MxArray,
@@ -1107,7 +1413,9 @@ impl<'a> ClairicEngine<'a> {
         let _cuda_graphs_guard = (segment_tokens > CUDA_GRAPHS_MAX_TOKENS)
             .then(crate::accelerator::CudaGraphsGuard::disable_for_prefill);
         let stepwise = segment_tokens > STEPWISE_EVAL_TOKEN_THRESHOLD;
-        let use_pending = !stepwise && segment_tokens <= CUDA_GRAPHS_MAX_TOKENS;
+        let use_pending = !stepwise
+            && (segment_tokens <= CUDA_GRAPHS_MAX_TOKENS
+                || crate::accelerator::cuda_ops_available());
         let mut cache_opt = cache;
 
         let out = if use_pending {
@@ -1287,79 +1595,188 @@ impl<'a> ClairicEngine<'a> {
         else {
             return Ok(None);
         };
-        let cut = ve_pos + 1;
+        let ve_cut = ve_pos + 1;
 
         // Every row must retain at least 1 suffix token and contain no image
-        // tokens after the cut.
+        // tokens after the vision-end cut.
         let image_token = self.image_token_id().max(0) as u32;
         if seq_slices
             .iter()
-            .any(|s| s.len() <= cut || s[cut..].contains(&image_token))
+            .any(|s| s.len() <= ve_cut || s[ve_cut..].contains(&image_token))
         {
             return Ok(None);
         }
 
-        let prefix_tokens = &seq_slices[0][..cut];
-        let prefix_hash = hash_u32_slice(prefix_tokens);
-        let cache_key = PrefixCacheKey::Media {
-            media_key: first_key.to_string(),
-            prefix_hash: prefix_hash.clone(),
+        // 2-level hierarchical post-`<|vision_end|>` extension for multi-task
+        // chunks sharing a long instruction/schema/row-proposal header.
+        let min_len = seq_slices.iter().map(|s| s.len()).min().unwrap_or(0);
+        let full_cut = common_len.min(min_len.saturating_sub(1));
+        let use_full_ext = tasks.len() >= 2
+            && full_cut >= ve_cut.saturating_add(MIN_MEDIA_POST_VISION_EXTENSION_TOKENS);
+        let full_key = if use_full_ext {
+            let full_hash = hash_u32_slice(&seq_slices[0][..full_cut]);
+            let key = PrefixCacheKey::Media {
+                media_key: first_key.to_string(),
+                prefix_hash: full_hash,
+            };
+            if self.media_ext_caches.contains_key(&key) {
+                self.timings.prefix_hits += 1;
+                self.touch_media_ext_key(&key);
+                return self
+                    .broadcast_media_ext_snapshot(&key, tasks.len(), full_cut)
+                    .map(Some);
+            }
+            Some(key)
+        } else {
+            None
         };
+
+        let base_tokens = &seq_slices[0][..ve_cut];
+        let base_hash = hash_u32_slice(base_tokens);
+        let base_key = PrefixCacheKey::Media {
+            media_key: first_key.to_string(),
+            prefix_hash: base_hash.clone(),
+        };
+
+        // Check request-local `self.prefix_caches` BEFORE computing `content_digest`.
+        if self.prefix_caches.contains_key(&base_key) {
+            self.timings.prefix_hits += 1;
+            if let Some(full_key) = full_key {
+                self.reserve_media_ext_slot(&full_key);
+                let base_state = {
+                    let base_snap = self
+                        .prefix_caches
+                        .get(&base_key)
+                        .ok_or_else(|| inference_error("Prefix cache entry vanished"))?;
+                    clone_prefix_snapshot_for_extend(base_snap)?
+                };
+                let ext_snapshot = self.extend_prefix_snapshot(
+                    base_state,
+                    &seq_slices[0][ve_cut..full_cut],
+                    None,
+                    cancelled,
+                )?;
+                self.insert_media_ext_snapshot(full_key.clone(), ext_snapshot);
+                return self
+                    .broadcast_media_ext_snapshot(&full_key, tasks.len(), full_cut)
+                    .map(Some);
+            }
+            return self
+                .broadcast_prefix_snapshot(&base_key, tasks.len(), ve_cut)
+                .map(Some);
+        }
+
         let content_digest = tasks[0]
             .media
             .as_deref()
             .filter(|imgs| !imgs.is_empty())
-            .map(rgb_arcs_digest);
+            .map(|imgs| self.memoized_media_slice_digest(imgs));
 
-        if self.prefix_caches.contains_key(&cache_key) {
+        if let Some(ref cd) = content_digest {
+            if let Some(full_key) = full_key.as_ref() {
+                if self
+                    .inner
+                    .clairic_cache
+                    .get_prefix(cd, &base_hash)
+                    .is_some()
+                {
+                    self.reserve_media_ext_slot(full_key);
+                    let base_state_opt = self
+                        .inner
+                        .clairic_cache
+                        .get_prefix(cd, &base_hash)
+                        .map(clone_prefix_snapshot_for_extend)
+                        .transpose()?;
+                    if let Some(base_state) = base_state_opt {
+                        self.timings.prefix_hits += 1;
+                        let ext_snapshot = self.extend_prefix_snapshot(
+                            base_state,
+                            &seq_slices[0][ve_cut..full_cut],
+                            None,
+                            cancelled,
+                        )?;
+                        self.insert_media_ext_snapshot(full_key.clone(), ext_snapshot);
+                        return self
+                            .broadcast_media_ext_snapshot(full_key, tasks.len(), full_cut)
+                            .map(Some);
+                    }
+                }
+            } else if let Some(snapshot) = self.inner.clairic_cache.get_prefix(cd, &base_hash) {
+                let cache_len = snapshot.cache_len;
+                let next_position = snapshot.next_position;
+                let t_bcast = timing_now();
+                let broadcast_layers =
+                    broadcast_layer_caches(&snapshot.caches, tasks.len() as i64)?;
+                self.timings.prefix_hits += 1;
+                if let Some(start) = t_bcast {
+                    self.timings.prefix_broadcast_ms += elapsed_ms(start);
+                }
+                return Ok(Some((
+                    BatchCacheState {
+                        layers: broadcast_layers,
+                        valid: None,
+                        cache_len,
+                        next_positions: vec![next_position; tasks.len()],
+                    },
+                    ve_cut,
+                )));
+            }
+        }
+
+        // Reserve an extension slot before cold base prefill / shorter-prefix
+        // extension so old transient extensions are freed prior to GPU allocation.
+        if let Some(ref fk) = full_key {
+            self.reserve_media_ext_slot(fk);
+        }
+
+        // Base cache miss: if `media` has >= 2 images (e.g. `[img0, crop1]`),
+        // try extending an already-cached prefix covering `[img0..img_{k-1}]`
+        // instead of re-prefilling earlier images from scratch.
+        let base_snapshot = if let Some(imgs) =
+            tasks[0].media.as_deref().filter(|imgs| imgs.len() >= 2)
+            && let Some((shorter_state, earlier_cut, k)) = self
+                .try_find_shorter_media_prefix_state(
+                    base_tokens,
+                    ve_pos,
+                    imgs,
+                    vision_end,
+                    image_token,
+                )? {
             self.timings.prefix_hits += 1;
+            self.extend_prefix_snapshot(
+                shorter_state,
+                &base_tokens[earlier_cut..],
+                Some(&imgs[k..]),
+                cancelled,
+            )?
+        } else {
+            self.compute_prefix_snapshot(base_tokens, tasks[0].media.as_deref(), cancelled)?
+        };
+
+        if let Some(full_key) = full_key {
+            let base_state = clone_prefix_snapshot_for_extend(&base_snapshot)?;
+            self.store_media_base_snapshot(content_digest, base_hash, base_key, base_snapshot);
+            let ext_snapshot = self.extend_prefix_snapshot(
+                base_state,
+                &seq_slices[0][ve_cut..full_cut],
+                None,
+                cancelled,
+            )?;
+            self.insert_media_ext_snapshot(full_key.clone(), ext_snapshot);
             return self
-                .broadcast_prefix_snapshot(&cache_key, tasks.len(), cut)
+                .broadcast_media_ext_snapshot(&full_key, tasks.len(), full_cut)
                 .map(Some);
         }
 
-        if let Some(ref cd) = content_digest
-            && let Some(snapshot) = self.inner.clairic_cache.get_prefix(cd, &prefix_hash)
-        {
-            let cache_len = snapshot.cache_len;
-            let next_position = snapshot.next_position;
-            let t_bcast = timing_now();
-            let broadcast_layers = broadcast_layer_caches(&snapshot.caches, tasks.len() as i64)?;
-            self.timings.prefix_hits += 1;
-            if let Some(start) = t_bcast {
-                self.timings.prefix_broadcast_ms += elapsed_ms(start);
-            }
-            return Ok(Some((
-                BatchCacheState {
-                    layers: broadcast_layers,
-                    valid: None,
-                    cache_len,
-                    next_positions: vec![next_position; tasks.len()],
-                },
-                cut,
-            )));
-        }
-
-        let snapshot =
-            self.compute_prefix_snapshot(prefix_tokens, tasks[0].media.as_deref(), cancelled)?;
-        let cache_len = snapshot.cache_len;
-        let next_position = snapshot.next_position;
+        let cache_len = base_snapshot.cache_len;
+        let next_position = base_snapshot.next_position;
         let t_bcast = timing_now();
-        let broadcast_layers = broadcast_layer_caches(&snapshot.caches, tasks.len() as i64)?;
+        let broadcast_layers = broadcast_layer_caches(&base_snapshot.caches, tasks.len() as i64)?;
         if let Some(start) = t_bcast {
             self.timings.prefix_broadcast_ms += elapsed_ms(start);
         }
 
-        let retained_local = if let Some(cd) = content_digest {
-            self.inner
-                .clairic_cache
-                .insert_prefix(cd, prefix_hash, snapshot)
-        } else {
-            Some(snapshot)
-        };
-        if let Some(snapshot) = retained_local {
-            self.prefix_caches.insert(cache_key, snapshot);
-        }
+        self.store_media_base_snapshot(content_digest, base_hash, base_key, base_snapshot);
 
         Ok(Some((
             BatchCacheState {
@@ -1368,8 +1785,173 @@ impl<'a> ClairicEngine<'a> {
                 cache_len,
                 next_positions: vec![next_position; tasks.len()],
             },
-            cut,
+            ve_cut,
         )))
+    }
+
+    fn store_media_base_snapshot(
+        &mut self,
+        content_digest: Option<String>,
+        base_hash: String,
+        base_key: PrefixCacheKey,
+        snapshot: PrefixSnapshot,
+    ) {
+        let retained_local = if let Some(ref cd) = content_digest {
+            self.inner
+                .clairic_cache
+                .insert_prefix(cd.clone(), base_hash.clone(), snapshot)
+        } else {
+            Some(snapshot)
+        };
+        if let Some(snapshot) = retained_local {
+            if let Some(cd) = content_digest {
+                self.media_prefix_by_digest
+                    .insert((cd, base_hash), base_key.clone());
+            }
+            self.prefix_caches.insert(base_key, snapshot);
+        }
+    }
+
+    /// Search for the longest already-cached prefix snapshot covering an earlier
+    /// `<|vision_end|>` boundary inside `base_tokens` for `imgs[..k]` (`1 <= k < imgs.len()`).
+    ///
+    /// Verifies that `base_tokens[..earlier_cut]` carries exact image-token
+    /// placeholders for `imgs[..k]` and `base_tokens[earlier_cut..]` carries
+    /// exact placeholders for `imgs[k..]` before matching caches.
+    fn try_find_shorter_media_prefix_state(
+        &mut self,
+        base_tokens: &[u32],
+        ve_pos: usize,
+        imgs: &[Arc<RgbImage>],
+        vision_end: u32,
+        image_token: u32,
+    ) -> Result<Option<(BatchCacheState, usize, usize)>> {
+        if imgs.len() < 2 || vision_end == image_token {
+            return Ok(None);
+        }
+
+        let merge_size = self.spatial_merge_size();
+        let expected_counts: Option<Vec<usize>> =
+            if let Some(processor) = self.inner.image_processor.as_ref() {
+                let mut counts = Vec::with_capacity(imgs.len());
+                for img in imgs {
+                    let (w, h) = img.dimensions();
+                    let grid = processor.plan_grid_thw(w, h)?;
+                    counts.push(merged_image_token_count(
+                        grid[0], grid[1], grid[2], merge_size,
+                    )?);
+                }
+                Some(counts)
+            } else {
+                None
+            };
+
+        for earlier_ve_pos in (0..ve_pos).rev() {
+            if base_tokens[earlier_ve_pos] != vision_end {
+                continue;
+            }
+            let earlier_cut = earlier_ve_pos + 1;
+            let prefix_runs = image_token_runs(&base_tokens[..earlier_cut], image_token);
+            let suffix_runs = image_token_runs(&base_tokens[earlier_cut..], image_token);
+            let k = prefix_runs.len();
+            if k == 0 || k >= imgs.len() || k + suffix_runs.len() != imgs.len() {
+                continue;
+            }
+
+            let unexpanded_ok =
+                prefix_runs.iter().all(|&c| c == 1) && suffix_runs.iter().all(|&c| c == 1);
+            let expanded_ok = expected_counts.as_ref().is_some_and(|exp| {
+                prefix_runs.as_slice() == &exp[..k] && suffix_runs.as_slice() == &exp[k..]
+            });
+            if !unexpanded_ok && !expanded_ok {
+                continue;
+            }
+
+            let sub_digest = self.memoized_media_slice_digest(&imgs[..k]);
+            let sub_hash = hash_u32_slice(&base_tokens[..earlier_cut]);
+
+            if let Some(local_key) = self
+                .media_prefix_by_digest
+                .get(&(sub_digest.clone(), sub_hash.clone()))
+                && let Some(snap) = self.prefix_caches.get(local_key)
+            {
+                return Ok(Some((
+                    clone_prefix_snapshot_for_extend(snap)?,
+                    earlier_cut,
+                    k,
+                )));
+            }
+            if let Some(snap) = self.inner.clairic_cache.get_prefix(&sub_digest, &sub_hash) {
+                return Ok(Some((
+                    clone_prefix_snapshot_for_extend(snap)?,
+                    earlier_cut,
+                    k,
+                )));
+            }
+        }
+
+        Ok(None)
+    }
+
+    /// Extend a deep-copied `B=1` base prefix cache state with `suffix_tokens`
+    /// and optional `extra_media`, shifting M-RoPE `position_ids` by
+    /// `+ base_next_pos` (preserving `Int32` dtype) and evaluating the extended
+    /// caches.
+    fn extend_prefix_snapshot(
+        &mut self,
+        base_state: BatchCacheState,
+        suffix_tokens: &[u32],
+        extra_media: Option<&[Arc<RgbImage>]>,
+        cancelled: Option<&Arc<AtomicBool>>,
+    ) -> Result<PrefixSnapshot> {
+        let base_next_pos = base_state.next_positions.first().copied().unwrap_or(0);
+        if suffix_tokens.is_empty() {
+            return Ok(PrefixSnapshot {
+                caches: base_state.layers,
+                cache_len: base_state.cache_len,
+                next_position: base_next_pos,
+            });
+        }
+        let t_prefix = timing_now();
+        let pad_id = self.pad_token_id();
+        let embedded = self.embed_batch(&[suffix_tokens], &[extra_media], pad_id)?;
+        let suffix_expanded_len = embedded.lengths.first().copied().unwrap_or(0);
+        let position_ids = if base_next_pos != 0 {
+            embedded
+                .position_ids
+                .add(&MxArray::scalar_int(base_next_pos)?)?
+        } else {
+            embedded.position_ids
+        };
+        let prefill_graphs_guard = (suffix_expanded_len.max(0) as usize > CUDA_GRAPHS_MAX_TOKENS)
+            .then(crate::accelerator::CudaGraphsGuard::disable_for_prefill);
+        let (_, state_opt) = self.run_segmented(
+            embedded.inputs_embeds,
+            position_ids,
+            None,
+            Some(base_state),
+            true,
+            cancelled,
+        )?;
+        let state =
+            state_opt.ok_or_else(|| inference_error("Prefix extension returned no cache state"))?;
+        state.eval_caches_only()?;
+        self.check_memory()?;
+        drop(prefill_graphs_guard);
+        let next_position = state
+            .next_positions
+            .first()
+            .copied()
+            .unwrap_or(base_next_pos + suffix_expanded_len);
+        self.timings.prefix_misses += 1;
+        if let Some(start) = t_prefix {
+            self.timings.prefix_prefill_ms += elapsed_ms(start);
+        }
+        Ok(PrefixSnapshot {
+            caches: state.layers,
+            cache_len: state.cache_len,
+            next_position,
+        })
     }
 
     fn try_text_prefix(
@@ -1530,6 +2112,35 @@ impl<'a> ClairicEngine<'a> {
             .prefix_caches
             .get(cache_key)
             .ok_or_else(|| inference_error("Prefix cache entry vanished"))?;
+        let cache_len = snapshot.cache_len;
+        let next_position = snapshot.next_position;
+        let batch_i64 = batch_size as i64;
+        let t_bcast = timing_now();
+        let broadcast_layers = broadcast_layer_caches(&snapshot.caches, batch_i64)?;
+        if let Some(start) = t_bcast {
+            self.timings.prefix_broadcast_ms += elapsed_ms(start);
+        }
+        Ok((
+            BatchCacheState {
+                layers: broadcast_layers,
+                valid: None,
+                cache_len,
+                next_positions: vec![next_position; batch_size],
+            },
+            cut,
+        ))
+    }
+
+    fn broadcast_media_ext_snapshot(
+        &mut self,
+        cache_key: &PrefixCacheKey,
+        batch_size: usize,
+        cut: usize,
+    ) -> Result<(BatchCacheState, usize)> {
+        let snapshot = self
+            .media_ext_caches
+            .get(cache_key)
+            .ok_or_else(|| inference_error("Media extension prefix cache entry vanished"))?;
         let cache_len = snapshot.cache_len;
         let next_position = snapshot.next_position;
         let batch_i64 = batch_size as i64;
@@ -2039,12 +2650,9 @@ impl<'a> ClairicEngine<'a> {
                         }
                     })
                     .collect();
-                let feed_arr = MxArray::from_uint32(&feed_ids, &[b_next as i64, 1])?;
+                let (feed_arr, pos_3d) =
+                    pack_decode_feed_and_positions(&feed_ids, &cache.next_positions)?;
                 let feed_embeds = self.inner.embedding.forward(&feed_arr)?;
-
-                // Build [3, B_cur, 1] rotary position_ids from cache.next_positions.
-                let pos_1d = MxArray::from_int32(&cache.next_positions, &[1, b_next as i64, 1])?;
-                let pos_3d = MxArray::tile(&pos_1d, &[3, 1, 1])?;
 
                 if b_next > CUDA_GRAPHS_MAX_TOKENS {
                     prefill_graphs_guard =
@@ -2168,12 +2776,9 @@ impl<'a> ClairicEngine<'a> {
                         }
                     })
                     .collect();
-                let feed_arr = MxArray::from_uint32(&feed_ids, &[size as i64, 1])?;
+                let (feed_arr, pos_3d) =
+                    pack_decode_feed_and_positions(&feed_ids, &cache.next_positions)?;
                 let feed_embeds = self.inner.embedding.forward(&feed_arr)?;
-
-                // Build [3, B, 1] rotary position_ids from cache.next_positions.
-                let pos_1d = MxArray::from_int32(&cache.next_positions, &[1, size as i64, 1])?;
-                let pos_3d = MxArray::tile(&pos_1d, &[3, 1, 1])?;
 
                 let residual = self.forward_segment_pending(
                     feed_embeds,
@@ -2740,10 +3345,21 @@ fn batch_cost_inner(
     let shared = if prefix_cache && sequences.len() > 1 {
         let common = common_prefix_len(sequences);
         if has_media {
-            sequences[0][..common]
+            let ve_cut = sequences[0][..common]
                 .iter()
                 .rposition(|&tok| tok == vision_end)
-                .map_or(0, |idx| idx + 1)
+                .map_or(0, |idx| idx + 1);
+            if ve_cut > 0 {
+                let min_len = sequences.iter().map(|s| s.len()).min().unwrap_or(0);
+                let full_cut = common.min(min_len.saturating_sub(1));
+                if full_cut >= ve_cut.saturating_add(MIN_MEDIA_POST_VISION_EXTENSION_TOKENS) {
+                    full_cut
+                } else {
+                    ve_cut
+                }
+            } else {
+                0
+            }
         } else {
             let min_len = sequences.iter().map(|s| s.len()).min().unwrap_or(0);
             let cut = common.min(min_len.saturating_sub(1));
@@ -2849,10 +3465,67 @@ fn compute_next_positions(
     Ok(next_pos)
 }
 
+/// Count the lengths of each contiguous run of `image_token` in `tokens`.
+fn image_token_runs(tokens: &[u32], image_token: u32) -> Vec<usize> {
+    let mut runs = Vec::new();
+    let mut i = 0;
+    while i < tokens.len() {
+        if tokens[i] == image_token {
+            let start = i;
+            while i < tokens.len() && tokens[i] == image_token {
+                i += 1;
+            }
+            runs.push(i - start);
+        } else {
+            i += 1;
+        }
+    }
+    runs
+}
+
+/// Deep-copy a `B=1` [`PrefixSnapshot`] into an independent mutable
+/// [`BatchCacheState`] so extending it never mutates the cached base snapshot.
+fn clone_prefix_snapshot_for_extend(base: &PrefixSnapshot) -> Result<BatchCacheState> {
+    let layers = broadcast_layer_caches(&base.caches, 1)?;
+    Ok(BatchCacheState {
+        layers,
+        valid: None,
+        cache_len: base.cache_len,
+        next_positions: vec![base.next_position],
+    })
+}
+
+/// Pack decode token IDs (`[B, 1]`) and 3-axis rotary `position_ids` (`[3, B, 1]`)
+/// into a single contiguous `int32[4, B, 1]` host-to-device upload, eliminating
+/// one H2D upload and the GPU `tile([3, 1, 1])` launch on every decode step.
+fn pack_decode_feed_and_positions(
+    feed_ids: &[u32],
+    next_positions: &[i32],
+) -> Result<(MxArray, MxArray)> {
+    let b = feed_ids.len();
+    debug_assert_eq!(b, next_positions.len());
+    if b > 0 && feed_ids.iter().all(|&id| id <= i32::MAX as u32) {
+        let mut buf = Vec::with_capacity(b * 4);
+        buf.extend(feed_ids.iter().map(|&id| id as i32));
+        for _ in 0..3 {
+            buf.extend_from_slice(next_positions);
+        }
+        let packed = MxArray::from_int32(&buf, &[4, b as i64, 1])?;
+        let feed_arr = packed.slice_axis(0, 0, 1)?.reshape(&[b as i64, 1])?;
+        let pos_3d = packed.slice_axis(0, 1, 4)?;
+        return Ok((feed_arr, pos_3d));
+    }
+    let feed_arr = MxArray::from_uint32(feed_ids, &[b as i64, 1])?;
+    let pos_1d = MxArray::from_int32(next_positions, &[1, b as i64, 1])?;
+    let pos_3d = MxArray::tile(&pos_1d, &[3, 1, 1])?;
+    Ok((feed_arr, pos_3d))
+}
+
 fn broadcast_layer_caches(
     prefix_caches: &[Qwen3_5LayerCache],
     batch: i64,
 ) -> Result<Vec<Qwen3_5LayerCache>> {
+    let use_shared_prefix = crate::accelerator::cuda_ops_available() && batch > 1;
     prefix_caches
         .iter()
         .map(|slot| match slot {
@@ -2860,7 +3533,11 @@ fn broadcast_layer_caches(
                 Ok(Qwen3_5LayerCache::Linear(ac.broadcast_batch(batch)?))
             }
             Qwen3_5LayerCache::FullAttention(kv) => {
-                Ok(Qwen3_5LayerCache::FullAttention(kv.broadcast_batch(batch)?))
+                if use_shared_prefix {
+                    Ok(Qwen3_5LayerCache::FullAttention(kv.share_prefix(batch)?))
+                } else {
+                    Ok(Qwen3_5LayerCache::FullAttention(kv.broadcast_batch(batch)?))
+                }
             }
         })
         .collect()

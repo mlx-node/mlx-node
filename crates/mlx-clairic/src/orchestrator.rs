@@ -214,6 +214,123 @@ fn extract_document_base64_size(doc: &Value) -> Result<usize> {
     }
 }
 
+enum MediaDecodeWork<'a> {
+    Image(&'a ValidatedImage),
+    PdfPage(RenderedPdfPageData),
+}
+
+/// Decode and orient all validated images and pre-rendered PDF pages, computing
+/// `rgb_image_digest` for each PDF page.
+///
+/// Runs in parallel via `std::thread::scope` when
+/// `validated_images.len() + rendered_pdf_pages.len() >= 2`, preserving exact
+/// item ordering and sequential first-error semantics.
+fn decode_and_orient_media(
+    validated_images: &[ValidatedImage],
+    rendered_pdf_pages: Vec<RenderedPdfPageData>,
+) -> Result<(Vec<Arc<RgbImage>>, Vec<String>)> {
+    let image_count = validated_images.len();
+    let pdf_page_count = rendered_pdf_pages.len();
+    let total = image_count + pdf_page_count;
+    if total == 0 {
+        return Ok((Vec::new(), Vec::new()));
+    }
+
+    let max_threads = if total >= 2 {
+        std::thread::available_parallelism()
+            .map(|n| n.get())
+            .unwrap_or(1)
+            .min(total)
+    } else {
+        1
+    };
+
+    if max_threads <= 1 {
+        let mut decoded_images = Vec::with_capacity(total);
+        let mut pdf_digests = Vec::with_capacity(pdf_page_count);
+        for img in validated_images {
+            decoded_images.push(Arc::new(img.to_rgb_image()?));
+        }
+        for page in rendered_pdf_pages {
+            let rgb = page.into_rgb_image()?;
+            pdf_digests.push(rgb_image_digest(&rgb));
+            decoded_images.push(Arc::new(rgb));
+        }
+        return Ok((decoded_images, pdf_digests));
+    }
+
+    let mut work: Vec<Option<MediaDecodeWork<'_>>> = Vec::with_capacity(total);
+    for img in validated_images {
+        work.push(Some(MediaDecodeWork::Image(img)));
+    }
+    for page in rendered_pdf_pages {
+        work.push(Some(MediaDecodeWork::PdfPage(page)));
+    }
+
+    let mut results: Vec<Option<Result<(Arc<RgbImage>, Option<String>)>>> =
+        (0..total).map(|_| None).collect();
+    let chunk_size = total.div_ceil(max_threads);
+
+    let join_results: Vec<Result<()>> = std::thread::scope(|scope| {
+        let mut handles = Vec::with_capacity(max_threads);
+        for (work_chunk, res_chunk) in work
+            .chunks_mut(chunk_size)
+            .zip(results.chunks_mut(chunk_size))
+        {
+            handles.push(scope.spawn(move || -> Result<()> {
+                for (item_slot, dst) in work_chunk.iter_mut().zip(res_chunk.iter_mut()) {
+                    let Some(item) = item_slot.take() else {
+                        return Err(inference_error("missing media decode work item"));
+                    };
+                    let outcome = match item {
+                        MediaDecodeWork::Image(img) => {
+                            img.to_rgb_image().map(|rgb| (Arc::new(rgb), None))
+                        }
+                        MediaDecodeWork::PdfPage(page) => page.into_rgb_image().map(|rgb| {
+                            let digest = rgb_image_digest(&rgb);
+                            (Arc::new(rgb), Some(digest))
+                        }),
+                    };
+                    let is_err = outcome.is_err();
+                    *dst = Some(outcome);
+                    if is_err {
+                        break;
+                    }
+                }
+                Ok(())
+            }));
+        }
+        handles
+            .into_iter()
+            .map(|h| match h.join() {
+                Ok(r) => r,
+                Err(_) => Err(inference_error(
+                    "Worker thread panicked during media decode/orientation",
+                )),
+            })
+            .collect()
+    });
+
+    for res in join_results {
+        res?;
+    }
+
+    let mut decoded_images = Vec::with_capacity(total);
+    let mut pdf_digests = Vec::with_capacity(pdf_page_count);
+    for slot in results {
+        let Some(outcome) = slot else {
+            return Err(inference_error("missing media decode result"));
+        };
+        let (rgb, digest) = outcome?;
+        decoded_images.push(rgb);
+        if let Some(d) = digest {
+            pdf_digests.push(d);
+        }
+    }
+
+    Ok((decoded_images, pdf_digests))
+}
+
 fn parse_request(
     raw_request: &str,
     rendered_pdf_pages: Vec<RenderedPdfPageData>,
@@ -355,14 +472,9 @@ fn parse_request(
     contracts::validate_public_request(fields_val, ref_val.as_ref())?;
 
     // Decode & orient images and pre-rendered PDF pages
-    let mut decoded_images: Vec<Arc<RgbImage>> =
-        Vec::with_capacity(validated_images.len() + rendered_pdf_pages.len());
-    for img in &validated_images {
-        decoded_images.push(Arc::new(img.to_rgb_image()?));
-    }
-    for page in &rendered_pdf_pages {
-        decoded_images.push(Arc::new(page.to_rgb_image()?));
-    }
+    let pdf_page_count = rendered_pdf_pages.len();
+    let (decoded_images, pdf_digests) =
+        decode_and_orient_media(&validated_images, rendered_pdf_pages)?;
 
     let source_media_key = if !decoded_images.is_empty() {
         let mut hasher = Sha256::new();
@@ -371,8 +483,8 @@ fn parse_request(
                 validated_images.iter().map(MediaKeyItem::from).collect();
             hasher.update(media_cache_key(&items).as_bytes());
         }
-        for page_img in decoded_images.iter().skip(validated_images.len()) {
-            hasher.update(rgb_image_digest(page_img).as_bytes());
+        for digest in &pdf_digests {
+            hasher.update(digest.as_bytes());
         }
         Some(hex_digest(&hasher.finalize()))
     } else {
@@ -383,7 +495,7 @@ fn parse_request(
         internal: InternalRequest {
             state,
             image_count: validated_images.len(),
-            pdf_page_count: rendered_pdf_pages.len(),
+            pdf_page_count,
             decoded_images,
             source_media_key,
             fields: fields.clone(),
@@ -4402,5 +4514,135 @@ mod tests {
         let err = expand_request(&cancel_req, ClairicProfile::Flash, Some(&cancelled)).unwrap_err();
         assert_eq!(err.to_string(), CANCELLED_MESSAGE);
         assert!(err.is_cancelled());
+    }
+
+    #[test]
+    fn parallel_media_decode_preserves_order_digests_and_first_error() {
+        use crate::embedded::encode_rgb_png_to_validated;
+        use image::Rgb;
+
+        // Build 2 distinct validated PNG images + 4 distinct rendered PDF pages (total = 6 >= 2).
+        let img0 = RgbImage::from_pixel(12, 8, Rgb([10, 20, 30]));
+        let img1 = RgbImage::from_pixel(14, 10, Rgb([40, 50, 60]));
+        let val0 = encode_rgb_png_to_validated(&img0).expect("encode img0");
+        let val1 = encode_rgb_png_to_validated(&img1).expect("encode img1");
+
+        let make_page = |w: u32, h: u32, color: [u8; 3], page_index: usize| {
+            let rgb = RgbImage::from_pixel(w, h, Rgb(color)).into_raw();
+            RenderedPdfPageData {
+                rgb,
+                width: w,
+                height: h,
+                document_index: 0,
+                page_index,
+            }
+        };
+        let pages = vec![
+            make_page(16, 12, [100, 110, 120], 0),
+            make_page(18, 14, [130, 140, 150], 1),
+            make_page(20, 16, [160, 170, 180], 2),
+            make_page(22, 18, [190, 200, 210], 3),
+        ];
+
+        // Sequential reference
+        let expected_imgs: Vec<RgbImage> = vec![
+            val0.to_rgb_image().unwrap(),
+            val1.to_rgb_image().unwrap(),
+            pages[0].to_rgb_image().unwrap(),
+            pages[1].to_rgb_image().unwrap(),
+            pages[2].to_rgb_image().unwrap(),
+            pages[3].to_rgb_image().unwrap(),
+        ];
+        let expected_digests: Vec<String> =
+            expected_imgs[2..].iter().map(rgb_image_digest).collect();
+
+        // Parallel `decode_and_orient_media`
+        let (decoded, digests) =
+            decode_and_orient_media(&[val0.clone(), val1.clone()], pages.clone())
+                .expect("parallel decode");
+        assert_eq!(decoded.len(), 6);
+        assert_eq!(digests, expected_digests);
+        for (idx, (got, exp)) in decoded.iter().zip(expected_imgs.iter()).enumerate() {
+            assert_eq!(got.dimensions(), exp.dimensions(), "dim mismatch at {idx}");
+            assert_eq!(got.as_raw(), exp.as_raw(), "pixel mismatch at {idx}");
+        }
+
+        // End-to-end `parse_request` (respecting `MAX_IMAGES = 4`: 2 images + 2 PDF pages)
+        // verifies `pdf_page_count` and exact `source_media_key`.
+        let req_json = json!({
+            "images": [
+                { "content_type": val0.content_type, "base64": val0.base64 },
+                { "content_type": val1.content_type, "base64": val1.base64 }
+            ],
+            "documents": ["data:application/pdf;base64,JVBERi0xLjQ="],
+            "fields": { "ok": { "type": "boolean" } }
+        })
+        .to_string();
+        let parsed =
+            parse_request(&req_json, pages[..2].to_vec()).expect("parse_request multi-page");
+        assert_eq!(parsed.internal.image_count, 2);
+        assert_eq!(parsed.internal.pdf_page_count, 2);
+        assert_eq!(parsed.internal.decoded_images.len(), 4);
+        let mut ref_hasher = Sha256::new();
+        let key_items: Vec<MediaKeyItem<'_>> =
+            [&val0, &val1].into_iter().map(MediaKeyItem::from).collect();
+        ref_hasher.update(media_cache_key(&key_items).as_bytes());
+        for d in &expected_digests[..2] {
+            ref_hasher.update(d.as_bytes());
+        }
+        assert_eq!(
+            parsed.internal.source_media_key.as_deref(),
+            Some(hex_digest(&ref_hasher.finalize()).as_str())
+        );
+
+        // First-error preservation across parallel workers:
+        // Put invalid items at multiple positions and ensure the earliest error always wins.
+        let bad_img = ValidatedImage {
+            content_type: "image/png".to_string(),
+            base64: "!!!".to_string(),
+            rotation: None,
+        };
+        let bad_page_dim = RenderedPdfPageData {
+            rgb: Vec::new(),
+            width: 0,
+            height: 10,
+            document_index: 0,
+            page_index: 0,
+        };
+        let bad_page_len = RenderedPdfPageData {
+            rgb: vec![0u8; 7],
+            width: 10,
+            height: 10,
+            document_index: 0,
+            page_index: 1,
+        };
+
+        // Case A: image error at index 1 precedes PDF errors at indices 2 and 3.
+        let expected_img_err = bad_img.to_rgb_image().unwrap_err().to_string();
+        for _ in 0..8 {
+            let err = decode_and_orient_media(
+                &[val0.clone(), bad_img.clone()],
+                vec![bad_page_dim.clone(), bad_page_len.clone()],
+            )
+            .unwrap_err()
+            .to_string();
+            assert_eq!(err, expected_img_err);
+        }
+
+        // Case B: PDF error at index 2 (zero dims) precedes PDF error at index 3 (bad length).
+        let expected_dim_err = bad_page_dim.to_rgb_image().unwrap_err().to_string();
+        for _ in 0..8 {
+            let err = decode_and_orient_media(
+                &[val0.clone(), val1.clone()],
+                vec![
+                    bad_page_dim.clone(),
+                    bad_page_len.clone(),
+                    make_page(10, 10, [1, 2, 3], 2),
+                ],
+            )
+            .unwrap_err()
+            .to_string();
+            assert_eq!(err, expected_dim_err);
+        }
     }
 }

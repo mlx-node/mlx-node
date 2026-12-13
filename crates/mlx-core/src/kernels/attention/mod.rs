@@ -484,3 +484,80 @@ pub fn sdpa_tree_few(
         ActiveBackend::MetalGpu | ActiveBackend::Cpu => Ok(None),
     }
 }
+
+/// Small-query (`Q in 1..=16`) Flash-Decoding SDPA on CUDA with fused
+/// `[B, Q, Hq * D]` layout and `sigmoid(gate)` epilogue.
+#[inline]
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn sdpa_few_gated(
+    queries: &MxArray,
+    keys: &MxArray,
+    values: &MxArray,
+    gate: &MxArray,
+    mask: Option<&MxArray>,
+    head_dim: i64,
+    gqa: i64,
+    seq_len: i64,
+    scale: f32,
+    is_causal: bool,
+) -> Result<Option<MxArray>> {
+    match active_backend() {
+        ActiveBackend::CudaGpu => cuda::sdpa_few_gated(
+            queries, keys, values, gate, mask, head_dim, gqa, seq_len, scale, is_causal,
+        ),
+        ActiveBackend::MetalGpu | ActiveBackend::Cpu => Ok(None),
+    }
+}
+
+/// Zero-copy shared-prefix small-query (`Q in 1..=16`) Flash-Decoding SDPA on CUDA
+/// with optional fused `[B, Q, Hq * D]` + `sigmoid(gate)` epilogue.
+#[inline]
+#[allow(clippy::too_many_arguments)]
+pub fn sdpa_few_shared_prefix(
+    queries: &MxArray,
+    prefix_k: &MxArray,
+    prefix_v: &MxArray,
+    suffix_k: &MxArray,
+    suffix_v: &MxArray,
+    gate: Option<&MxArray>,
+    mask: Option<&MxArray>,
+    head_dim: i64,
+    gqa: i64,
+    seq_len: i64,
+    scale: f32,
+    is_causal: bool,
+) -> Result<Option<MxArray>> {
+    match active_backend() {
+        ActiveBackend::CudaGpu => cuda::sdpa_few_shared_prefix(
+            queries, prefix_k, prefix_v, suffix_k, suffix_v, gate, mask, head_dim, gqa, seq_len,
+            scale, is_causal,
+        ),
+        ActiveBackend::MetalGpu | ActiveBackend::Cpu => Ok(None),
+    }
+}
+
+/// Two-phase shared-prefix FlashAttention-2 `D=256` BF16 prefill SDPA on CUDA
+/// (`Q_len >= 9`) with optional fused `[B, Q, Hq * 256]` + `sigmoid(gate)` epilogue.
+#[inline]
+#[allow(clippy::too_many_arguments)]
+pub fn sdpa_prefill_d256_shared_prefix(
+    queries: &MxArray,
+    prefix_k: &MxArray,
+    prefix_v: &MxArray,
+    suffix_k: &MxArray,
+    suffix_v: &MxArray,
+    gate: Option<&MxArray>,
+    mask: Option<&MxArray>,
+    head_dim: i64,
+    seq_len: i64,
+    scale: f32,
+    is_causal: bool,
+) -> Result<Option<MxArray>> {
+    match active_backend() {
+        ActiveBackend::CudaGpu => cuda::sdpa_prefill_d256_shared_prefix(
+            queries, prefix_k, prefix_v, suffix_k, suffix_v, gate, mask, head_dim, seq_len, scale,
+            is_causal,
+        ),
+        ActiveBackend::MetalGpu | ActiveBackend::Cpu => Ok(None),
+    }
+}

@@ -3119,6 +3119,36 @@ unsafe extern "C-unwind" {
         is_causal: bool,
     ) -> *mut mlx_array;
 
+    /// Tensor-Core split-KV Flash-Decoding for D in {128, 256} with fused
+    /// `[B, Q, Hq * D]` (BTHD) output layout and `sigmoid(gate)` epilogue.
+    pub fn mlx_sdpa_tc_few_gated_cuda(
+        q: *mut mlx_array,
+        k: *mut mlx_array,
+        v: *mut mlx_array,
+        gate: *mut mlx_array,
+        mask: *mut mlx_array,
+        scale: f32,
+        is_causal: bool,
+    ) -> *mut mlx_array;
+
+    /// Zero-copy shared-prefix Tensor-Core split-KV Flash-Decoding (`Q in 1..=16`,
+    /// `D in {128, 256}`, BF16). Reads immutable shared prefix `k_pre`/`v_pre`
+    /// `[1, Hkv, P, D]` and per-sequence suffix `k_suf`/`v_suf` `[B, Hkv, S, D]`
+    /// (respecting explicit `mask` entries across both `[0..P)` and `[P..P+S)`).
+    /// When `gate` is non-null, outputs fused `[B, Q, Hq * D]` multiplied by
+    /// `sigmoid(gate)`; otherwise `[B, Hq, Q, D]`.
+    pub fn mlx_sdpa_tc_few_shared_prefix_cuda(
+        q: *mut mlx_array,
+        k_pre: *mut mlx_array,
+        v_pre: *mut mlx_array,
+        k_suf: *mut mlx_array,
+        v_suf: *mut mlx_array,
+        gate: *mut mlx_array,
+        mask: *mut mlx_array,
+        scale: f32,
+        is_causal: bool,
+    ) -> *mut mlx_array;
+
     /// Tensor-Core split-KV Flash-Decoding for tree verify (`Q in 1..=16`, D in {128, 256},
     /// `tree_mask` uint32 `[Q]` bitmask over speculative tree nodes past `cache_len`).
     pub fn mlx_sdpa_tc_tree_few_cuda(
@@ -3166,6 +3196,23 @@ unsafe extern "C-unwind" {
         q: *mut mlx_array,
         k: *mut mlx_array,
         v: *mut mlx_array,
+        gate: *mut mlx_array,
+        mask: *mut mlx_array,
+        scale: f32,
+        is_causal: bool,
+    ) -> *mut mlx_array;
+
+    /// Two-phase shared-prefix FlashAttention-2 D=256 BF16 prefill SDPA on CUDA.
+    /// Reads shared prefix `k_pre`/`v_pre` `[1, Hkv, P, 256]` (L2-shared across
+    /// all `B`) followed by per-sequence suffix `k_suf`/`v_suf` `[B, Hkv, S, 256]`,
+    /// applying explicit `mask` entries across both `[0..P)` and `[P..P+S)`.
+    /// When `gate` is non-null, fuses `[B, Q, Hq * 256]` layout + `sigmoid(gate)` epilogue.
+    pub fn mlx_cuda_sdpa_prefill_d256_shared_prefix(
+        q: *mut mlx_array,
+        k_pre: *mut mlx_array,
+        v_pre: *mut mlx_array,
+        k_suf: *mut mlx_array,
+        v_suf: *mut mlx_array,
         gate: *mut mlx_array,
         mask: *mut mlx_array,
         scale: f32,
@@ -4487,6 +4534,18 @@ unsafe extern "C" {
         weight_f32: *mut mlx_array,
         eps: f32,
     ) -> *mut mlx_array;
+    /// Fused CUDA 2D Vision RoPE + QKV split + layout transpose to `[K, H, L, D]`.
+    pub fn mlx_vision_qkv_rope_split_cuda(
+        qkv: *const mlx_array,
+        cos: *const mlx_array,
+        sin: *const mlx_array,
+        num_heads: i32,
+        head_dim: i32,
+        batch_segments: i32,
+        out_q: *mut *mut mlx_array,
+        out_k: *mut *mut mlx_array,
+        out_v: *mut *mut mlx_array,
+    ) -> bool;
     /// Fused CUDA grammar bitmask + argmax + FP64-accumulated log-sum-exp.
     pub fn mlx_clairic_grammar_select_cuda(
         logits: *mut mlx_array,

@@ -5,17 +5,169 @@ pub mod ebnf_to_lark;
 pub mod suffix_masker;
 pub mod tok_env;
 
-use std::sync::Arc;
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex};
 
 use llguidance::api::{ParserLimits, TopLevelGrammar};
 use llguidance::{Matcher, ParserFactory};
+use sha2::{Digest, Sha256};
 use tokenizers::Tokenizer;
 use toktrie::{SimpleVob, TokEnv};
 
 use crate::errors::{ClairicError, Result};
 use ebnf_to_lark::clairic_ebnf_to_lark;
-use suffix_masker::SuffixAutomatonMasker;
+use suffix_masker::{SuffixAutomatonMasker, SuffixDfa};
 use tok_env::build_tok_env;
+
+/// Default maximum number of compiled grammar prototypes cached per [`GrammarEngine`].
+const DEFAULT_GRAMMAR_CACHE_CAPACITY: usize = 256;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+struct ParserLimitsKey {
+    max_items_in_row: usize,
+    initial_lexer_fuel: u64,
+    step_lexer_fuel: u64,
+    step_max_items: usize,
+    max_lexer_states: usize,
+    max_grammar_size: usize,
+    precompute_large_lexemes: bool,
+    verbose_errors: bool,
+}
+
+impl From<&ParserLimits> for ParserLimitsKey {
+    fn from(limits: &ParserLimits) -> Self {
+        Self {
+            max_items_in_row: limits.max_items_in_row,
+            initial_lexer_fuel: limits.initial_lexer_fuel,
+            step_lexer_fuel: limits.step_lexer_fuel,
+            step_max_items: limits.step_max_items,
+            max_lexer_states: limits.max_lexer_states,
+            max_grammar_size: limits.max_grammar_size,
+            precompute_large_lexemes: limits.precompute_large_lexemes,
+            verbose_errors: limits.verbose_errors,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+enum GrammarCacheKey {
+    JsonSchema {
+        canonical_json: String,
+        limits: ParserLimitsKey,
+    },
+    Lark {
+        grammar: String,
+        limits: ParserLimitsKey,
+    },
+    ClairicEbnf {
+        grammar: String,
+        limits: ParserLimitsKey,
+    },
+    GroundedText {
+        source_sha256: [u8; 32],
+        norm_sha256: Option<[u8; 32]>,
+        nullable: bool,
+    },
+}
+
+#[derive(Clone)]
+enum CachedPrototype {
+    LlGuidance(Arc<Matcher>),
+    Suffix(Arc<SuffixDfa>),
+}
+
+struct CacheEntry {
+    prototype: CachedPrototype,
+    last_used: u64,
+}
+
+struct GrammarPrototypeCache {
+    capacity: usize,
+    clock: u64,
+    entries: HashMap<GrammarCacheKey, CacheEntry>,
+    #[cfg(test)]
+    hits: usize,
+    #[cfg(test)]
+    misses: usize,
+}
+
+impl GrammarPrototypeCache {
+    fn new(capacity: usize) -> Self {
+        Self {
+            capacity,
+            clock: 0,
+            entries: HashMap::with_capacity(capacity.min(DEFAULT_GRAMMAR_CACHE_CAPACITY)),
+            #[cfg(test)]
+            hits: 0,
+            #[cfg(test)]
+            misses: 0,
+        }
+    }
+
+    fn get(&mut self, key: &GrammarCacheKey) -> Option<CachedPrototype> {
+        if let Some(entry) = self.entries.get_mut(key) {
+            self.clock += 1;
+            entry.last_used = self.clock;
+            #[cfg(test)]
+            {
+                self.hits += 1;
+            }
+            Some(entry.prototype.clone())
+        } else {
+            #[cfg(test)]
+            {
+                self.misses += 1;
+            }
+            None
+        }
+    }
+
+    fn insert(&mut self, key: GrammarCacheKey, prototype: CachedPrototype) {
+        if self.capacity == 0 {
+            return;
+        }
+        self.clock += 1;
+        let tick = self.clock;
+        if let Some(entry) = self.entries.get_mut(&key) {
+            entry.prototype = prototype;
+            entry.last_used = tick;
+            return;
+        }
+        if self.entries.len() >= self.capacity
+            && let Some(evict_key) = self
+                .entries
+                .iter()
+                .min_by_key(|(_, entry)| entry.last_used)
+                .map(|(k, _)| k.clone())
+        {
+            self.entries.remove(&evict_key);
+        }
+        self.entries.insert(
+            key,
+            CacheEntry {
+                prototype,
+                last_used: tick,
+            },
+        );
+    }
+}
+
+fn sha256_bytes(bytes: &[u8]) -> [u8; 32] {
+    let digest = Sha256::digest(bytes);
+    let mut out = [0u8; 32];
+    out.copy_from_slice(&digest);
+    out
+}
+
+/// Serialize a JSON Schema into a cache key string preserving exact object key insertion order.
+///
+/// With `serde_json/preserve_order`, `llguidance` depends on insertion order not only inside
+/// `"properties"` maps, but also across schema keywords such as `"properties"` vs `"allOf"`
+/// (as well as literal values like `"const"`/`"enum"`). Serializing verbatim keeps cache lookups
+/// exact without risking false collisions across differently ordered schemas.
+fn canonical_json_schema_key(value: &serde_json::Value) -> String {
+    serde_json::to_string(value).unwrap_or_default()
+}
 
 /// Grammar specification supported by [`GrammarEngine`].
 #[derive(Debug, Clone)]
@@ -45,6 +197,7 @@ pub struct GrammarEngine {
     vocab_size: usize,
     eos_token_id: u32,
     stop_token_ids: Vec<u32>,
+    cache: Arc<Mutex<GrammarPrototypeCache>>,
 }
 
 impl GrammarEngine {
@@ -75,7 +228,28 @@ impl GrammarEngine {
             vocab_size,
             eos_token_id,
             stop_token_ids: stops,
+            cache: Arc::new(Mutex::new(GrammarPrototypeCache::new(
+                DEFAULT_GRAMMAR_CACHE_CAPACITY,
+            ))),
         })
+    }
+
+    #[cfg(test)]
+    fn with_cache_capacity(&self, capacity: usize) -> Self {
+        Self {
+            factory: Arc::clone(&self.factory),
+            tok_env: self.tok_env.clone(),
+            vocab_size: self.vocab_size,
+            eos_token_id: self.eos_token_id,
+            stop_token_ids: self.stop_token_ids.clone(),
+            cache: Arc::new(Mutex::new(GrammarPrototypeCache::new(capacity))),
+        }
+    }
+
+    #[cfg(test)]
+    fn cache_stats(&self) -> (usize, usize, usize) {
+        let cache = self.cache.lock().unwrap_or_else(|e| e.into_inner());
+        (cache.entries.len(), cache.hits, cache.misses)
     }
 
     pub fn vocab_size(&self) -> usize {
@@ -105,34 +279,105 @@ impl GrammarEngine {
         spec: &GrammarSpec,
         limits: Option<ParserLimits>,
     ) -> Result<GrammarMatcher> {
-        let backend = match spec {
-            GrammarSpec::JsonSchema(schema) => {
-                let grm = TopLevelGrammar::from_json_schema(schema.clone());
-                MatcherBackend::LlGuidance(Box::new(self.build_llg_matcher(grm, limits)?))
-            }
-            GrammarSpec::Lark(lark) => {
-                let grm = TopLevelGrammar::from_lark(lark.clone());
-                MatcherBackend::LlGuidance(Box::new(self.build_llg_matcher(grm, limits)?))
-            }
-            GrammarSpec::ClairicEbnf(ebnf) => {
-                let lark = clairic_ebnf_to_lark(ebnf)?;
-                let grm = TopLevelGrammar::from_lark(lark);
-                MatcherBackend::LlGuidance(Box::new(self.build_llg_matcher(grm, limits)?))
-            }
+        let limits_key =
+            ParserLimitsKey::from(limits.as_ref().unwrap_or_else(|| self.factory.limits()));
+        let key = match spec {
+            GrammarSpec::JsonSchema(schema) => GrammarCacheKey::JsonSchema {
+                canonical_json: canonical_json_schema_key(schema),
+                limits: limits_key,
+            },
+            GrammarSpec::Lark(lark) => GrammarCacheKey::Lark {
+                grammar: lark.clone(),
+                limits: limits_key,
+            },
+            GrammarSpec::ClairicEbnf(ebnf) => GrammarCacheKey::ClairicEbnf {
+                grammar: ebnf.clone(),
+                limits: limits_key,
+            },
             GrammarSpec::GroundedText {
                 source,
                 normalized_source,
                 nullable,
             } => {
-                let masker = SuffixAutomatonMasker::new(
-                    self.tok_env.clone(),
-                    source,
-                    normalized_source.as_deref(),
-                    *nullable,
-                    self.stop_token_ids.clone(),
-                )?;
-                MatcherBackend::Suffix(masker)
+                let norm_str = normalized_source
+                    .as_deref()
+                    .filter(|&n| n != source.as_str() && !n.is_empty());
+                GrammarCacheKey::GroundedText {
+                    source_sha256: sha256_bytes(source.as_bytes()),
+                    norm_sha256: norm_str.map(|n| sha256_bytes(n.as_bytes())),
+                    nullable: *nullable,
+                }
             }
+        };
+
+        // Look up cached prototype under lock, then immediately release the lock before
+        // calling `deep_clone()` so parallel workers never serialize on the cache mutex.
+        let cached = {
+            let mut cache = self.cache.lock().unwrap_or_else(|e| e.into_inner());
+            cache.get(&key)
+        };
+
+        let backend = match cached {
+            Some(CachedPrototype::LlGuidance(proto)) => {
+                MatcherBackend::LlGuidance(Box::new(proto.deep_clone()))
+            }
+            Some(CachedPrototype::Suffix(dfa)) => {
+                MatcherBackend::Suffix(SuffixAutomatonMasker::from_dfa(
+                    self.tok_env.clone(),
+                    dfa,
+                    self.stop_token_ids.clone(),
+                ))
+            }
+            None => match spec {
+                GrammarSpec::JsonSchema(schema) => {
+                    let grm = TopLevelGrammar::from_json_schema(schema.clone());
+                    let proto = Arc::new(self.build_llg_matcher(grm, limits)?);
+                    {
+                        let mut cache = self.cache.lock().unwrap_or_else(|e| e.into_inner());
+                        cache.insert(key, CachedPrototype::LlGuidance(Arc::clone(&proto)));
+                    }
+                    MatcherBackend::LlGuidance(Box::new(proto.deep_clone()))
+                }
+                GrammarSpec::Lark(lark) => {
+                    let grm = TopLevelGrammar::from_lark(lark.clone());
+                    let proto = Arc::new(self.build_llg_matcher(grm, limits)?);
+                    {
+                        let mut cache = self.cache.lock().unwrap_or_else(|e| e.into_inner());
+                        cache.insert(key, CachedPrototype::LlGuidance(Arc::clone(&proto)));
+                    }
+                    MatcherBackend::LlGuidance(Box::new(proto.deep_clone()))
+                }
+                GrammarSpec::ClairicEbnf(ebnf) => {
+                    let lark = clairic_ebnf_to_lark(ebnf)?;
+                    let grm = TopLevelGrammar::from_lark(lark);
+                    let proto = Arc::new(self.build_llg_matcher(grm, limits)?);
+                    {
+                        let mut cache = self.cache.lock().unwrap_or_else(|e| e.into_inner());
+                        cache.insert(key, CachedPrototype::LlGuidance(Arc::clone(&proto)));
+                    }
+                    MatcherBackend::LlGuidance(Box::new(proto.deep_clone()))
+                }
+                GrammarSpec::GroundedText {
+                    source,
+                    normalized_source,
+                    nullable,
+                } => {
+                    let dfa = Arc::new(SuffixDfa::new(
+                        source,
+                        normalized_source.as_deref(),
+                        *nullable,
+                    ));
+                    {
+                        let mut cache = self.cache.lock().unwrap_or_else(|e| e.into_inner());
+                        cache.insert(key, CachedPrototype::Suffix(Arc::clone(&dfa)));
+                    }
+                    MatcherBackend::Suffix(SuffixAutomatonMasker::from_dfa(
+                        self.tok_env.clone(),
+                        dfa,
+                        self.stop_token_ids.clone(),
+                    ))
+                }
+            },
         };
 
         Ok(GrammarMatcher {
@@ -168,10 +413,21 @@ impl GrammarEngine {
     }
 }
 
-#[derive(Clone)]
 enum MatcherBackend {
     LlGuidance(Box<Matcher>),
     Suffix(SuffixAutomatonMasker),
+}
+
+impl Clone for MatcherBackend {
+    fn clone(&self) -> Self {
+        match self {
+            // CRITICAL: `Matcher::clone()` shares `Arc<Mutex<Box<SharedState>>>`,
+            // which serializes parallel workers and can poison sibling matchers.
+            // Always deep-clone so each matcher owns independent parser/lexer state.
+            Self::LlGuidance(m) => Self::LlGuidance(Box::new(m.deep_clone())),
+            Self::Suffix(s) => Self::Suffix(s.clone()),
+        }
+    }
 }
 
 /// Stateful per-sequence constrained decoding matcher.
@@ -1228,5 +1484,432 @@ mod tests {
             )
             .is_err()
         );
+    }
+
+    #[test]
+    fn prototype_cache_hit_matches_fresh_compilation_and_respects_property_order() {
+        fn assert_send_sync<T: Send + Sync>() {}
+        assert_send_sync::<GrammarEngine>();
+
+        let engine = load_clef_engine();
+        let fresh_engine = engine.with_cache_capacity(0);
+
+        let obj_spec = GrammarSpec::JsonSchema(json!({
+            "type": "object",
+            "properties": {
+                "ok": { "type": "boolean" },
+                "score": { "type": "number" }
+            },
+            "required": ["ok", "score"],
+            "additionalProperties": false
+        }));
+        // Identical schema with identical key insertion order -> cache hit.
+        let obj_spec_identical = GrammarSpec::JsonSchema(json!({
+            "type": "object",
+            "properties": {
+                "ok": { "type": "boolean" },
+                "score": { "type": "number" }
+            },
+            "required": ["ok", "score"],
+            "additionalProperties": false
+        }));
+        // Different `properties` order -> llguidance enforces key order, MUST NOT collide!
+        let obj_spec_swapped_props = GrammarSpec::JsonSchema(json!({
+            "type": "object",
+            "properties": {
+                "score": { "type": "number" },
+                "ok": { "type": "boolean" }
+            },
+            "required": ["ok", "score"],
+            "additionalProperties": false
+        }));
+
+        let lark_spec = GrammarSpec::Lark(r#"start: "yes" | "no""#.to_string());
+        let ebnf_spec =
+            GrammarSpec::ClairicEbnf(r#"root ::= "alpha" | "beta" | "null""#.to_string());
+        let grounded_spec = GrammarSpec::GroundedText {
+            source: "Acme Corp\nTotal: $42.00".to_string(),
+            normalized_source: Some("Acme Corp Total: $42.00".to_string()),
+            nullable: true,
+        };
+
+        let cases: [(&GrammarSpec, &str); 4] = [
+            (&obj_spec, r#"{"ok":true,"score":0.95}"#),
+            (&lark_spec, "yes"),
+            (&ebnf_spec, "beta"),
+            (&grounded_spec, r#""Total: $42.00""#),
+        ];
+
+        for (spec, sample) in cases {
+            let mut m_fresh = fresh_engine.compile(spec).expect("fresh compile");
+            let mut m_miss = engine.compile(spec).expect("cache miss compile");
+            let mut m_hit = engine.compile(spec).expect("cache hit compile");
+
+            let tokens = engine.tok_env().tokenize(sample);
+            for tok in tokens {
+                let bits_fresh = m_fresh.compute_allowed_bitmask().expect("fresh bits");
+                let bits_miss = m_miss.compute_allowed_bitmask().expect("miss bits");
+                let bits_hit = m_hit.compute_allowed_bitmask().expect("hit bits");
+                assert_eq!(bits_fresh, bits_miss);
+                assert_eq!(bits_fresh, bits_hit);
+                assert!(m_fresh.accept_token(tok).expect("fresh accept"));
+                assert!(m_miss.accept_token(tok).expect("miss accept"));
+                assert!(m_hit.accept_token(tok).expect("hit accept"));
+            }
+            let eos = engine.eos_token_id();
+            assert_eq!(
+                m_fresh.compute_allowed_bitmask().expect("fresh eos bits"),
+                m_hit.compute_allowed_bitmask().expect("hit eos bits")
+            );
+            assert!(m_fresh.accept_token(eos).expect("fresh eos"));
+            assert!(m_miss.accept_token(eos).expect("miss eos"));
+            assert!(m_hit.accept_token(eos).expect("hit eos"));
+            assert!(m_hit.is_terminated());
+        }
+
+        // Verify GroundedText shares the exact underlying Arc<SuffixDfa> across compiles.
+        let g1 = engine.compile(&grounded_spec).expect("g1");
+        let g2 = engine.compile(&grounded_spec).expect("g2");
+        match (&g1.backend, &g2.backend) {
+            (MatcherBackend::Suffix(s1), MatcherBackend::Suffix(s2)) => {
+                assert!(Arc::ptr_eq(s1.dfa_arc(), s2.dfa_arc()));
+            }
+            _ => panic!("expected Suffix backend"),
+        }
+
+        // Identical schema hits the cached entry; swapped `properties` keys miss
+        // and enforce the swapped JSON property order.
+        let (len_before, hits_before, misses_before) = engine.cache_stats();
+        let _identical = engine
+            .compile(&obj_spec_identical)
+            .expect("identical schema hit");
+        let (len_after_hit, hits_after_hit, misses_after_hit) = engine.cache_stats();
+        assert_eq!(len_after_hit, len_before);
+        assert_eq!(hits_after_hit, hits_before + 1);
+        assert_eq!(misses_after_hit, misses_before);
+
+        assert!(run_sequence(
+            &engine,
+            &obj_spec_swapped_props,
+            r#"{"score":0.95,"ok":true}"#
+        ));
+        assert!(!run_sequence(
+            &engine,
+            &obj_spec_swapped_props,
+            r#"{"ok":true,"score":0.95}"#
+        ));
+        let (len_after_swap, _, misses_after_swap) = engine.cache_stats();
+        assert_eq!(len_after_swap, len_before + 1);
+        assert_eq!(misses_after_swap, misses_before + 1);
+
+        // Distinct ParserLimits must not collide with default limits.
+        let custom_limits = ParserLimits {
+            max_items_in_row: 1234,
+            ..ParserLimits::default()
+        };
+        let _custom = engine
+            .compile_with_limits(&obj_spec, Some(custom_limits))
+            .expect("custom limits compile");
+        let (len_after_limits, _, misses_after_limits) = engine.cache_stats();
+        assert_eq!(len_after_limits, len_after_swap + 1);
+        assert_eq!(misses_after_limits, misses_after_swap + 1);
+    }
+
+    #[test]
+    fn cached_matchers_advance_independently_in_parallel_threads() {
+        let engine = load_clef_engine();
+        let spec = GrammarSpec::JsonSchema(json!({
+            "type": "object",
+            "properties": {
+                "flag": { "type": "boolean" },
+                "value": { "type": "number" }
+            },
+            "required": ["flag", "value"],
+            "additionalProperties": false
+        }));
+
+        // Warm cache, then instantiate 6 matchers from the same cached prototype plus 2 clones.
+        let mut m0 = engine.compile(&spec).expect("warm compile");
+        let sequences = [
+            r#"{"flag":true,"value":1}"#,
+            r#"{"flag":false,"value":25}"#,
+            r#"{"flag":true,"value":-3.5}"#,
+            r#"{"flag":false,"value":0}"#,
+            r#"{"flag":true,"value":999}"#,
+            r#"{"flag":false,"value":42.25}"#,
+            r#"{"flag":true,"value":7}"#,
+            r#"{"flag":false,"value":88}"#,
+        ];
+
+        let mut matchers: Vec<GrammarMatcher> = (0..6)
+            .map(|_| engine.compile(&spec).expect("cached compile"))
+            .collect();
+        // Also verify `GrammarMatcher::clone()` produces independent deep-cloned state.
+        matchers.push(m0.clone());
+        matchers.push(m0.clone());
+
+        // Advance `m0` partially before threads start; clones & cached matchers must remain at start.
+        let prefix_tokens = engine.tok_env().tokenize(r#"{"flag":true"#);
+        for &tok in &prefix_tokens {
+            let _ = m0.compute_allowed_bitmask().expect("m0 mask");
+            assert!(m0.accept_token(tok).expect("m0 accept"));
+        }
+
+        // Run all 8 matchers concurrently across OS threads on distinct sequences.
+        let tok_env = engine.tok_env().clone();
+        let eos = engine.eos_token_id();
+        std::thread::scope(|scope| {
+            let handles: Vec<_> = matchers
+                .into_iter()
+                .zip(sequences)
+                .map(|(mut matcher, seq)| {
+                    let env = tok_env.clone();
+                    scope.spawn(move || {
+                        let toks = env.tokenize(seq);
+                        for tok in toks {
+                            let bits = matcher.compute_allowed_bitmask().expect("thread mask");
+                            let idx = tok as usize;
+                            assert!(
+                                (bits[idx / 32] >> (idx & 31)) & 1 != 0,
+                                "token {tok} should be allowed for {seq}"
+                            );
+                            assert!(
+                                matcher.accept_token(tok).expect("thread accept"),
+                                "failed to accept token {tok} for {seq}"
+                            );
+                        }
+                        let final_bits = matcher.compute_allowed_bitmask().expect("final mask");
+                        let eos_idx = eos as usize;
+                        assert!(
+                            (final_bits[eos_idx / 32] >> (eos_idx & 31)) & 1 != 0,
+                            "EOS should be allowed after {seq}"
+                        );
+                        assert!(matcher.accept_token(eos).expect("accept eos"));
+                        assert!(matcher.is_terminated());
+                    })
+                })
+                .collect();
+            for handle in handles {
+                handle.join().expect("parallel matcher thread panicked");
+            }
+        });
+
+        // Verify `m0` is still intact at its partial prefix and can finish its own sequence.
+        for tok in engine.tok_env().tokenize(r#","value":123}"#) {
+            let _ = m0.compute_allowed_bitmask().expect("m0 resume mask");
+            assert!(m0.accept_token(tok).expect("m0 resume accept"));
+        }
+        assert!(m0.accept_token(eos).expect("m0 eos"));
+        assert!(m0.is_terminated());
+
+        // Also verify `fill_batch_allowed_bitmasks_flat` across parallel cached matchers.
+        let mask_words = engine.vocab_size().div_ceil(32);
+        let mut batch: Vec<GrammarMatcher> = (0..4)
+            .map(|_| engine.compile(&spec).expect("batch cached"))
+            .collect();
+        let mut dst = Vec::new();
+        fill_batch_allowed_bitmasks_flat(
+            &mut batch,
+            &[0, 1, 2, 3],
+            &[true, true, true, true],
+            &mut dst,
+            mask_words,
+        )
+        .expect("flat parallel on cached matchers");
+        let row0 = &dst[..mask_words];
+        for slot in 1..4 {
+            assert_eq!(row0, &dst[slot * mask_words..(slot + 1) * mask_words]);
+        }
+    }
+
+    #[test]
+    fn prototype_cache_bounded_lru_eviction() {
+        let base_engine = load_clef_engine();
+
+        // 1. Exact LRU eviction order with small capacity = 3.
+        let small = base_engine.with_cache_capacity(3);
+        let g0 = GrammarSpec::Lark(r#"start: "k0""#.to_string());
+        let g1 = GrammarSpec::Lark(r#"start: "k1""#.to_string());
+        let g2 = GrammarSpec::Lark(r#"start: "k2""#.to_string());
+        let g3 = GrammarSpec::Lark(r#"start: "k3""#.to_string());
+
+        let _ = small.compile(&g0).expect("g0 miss");
+        let _ = small.compile(&g1).expect("g1 miss");
+        let _ = small.compile(&g2).expect("g2 miss");
+        // Touch g0 so g1 becomes the least recently used entry.
+        let _ = small.compile(&g0).expect("g0 hit");
+        assert_eq!(small.cache_stats(), (3, 1, 3));
+
+        // Inserting g3 must evict g1 (LRU), keeping g0, g2, g3.
+        let _ = small.compile(&g3).expect("g3 miss");
+        assert_eq!(small.cache_stats(), (3, 1, 4));
+
+        // g0 and g2 should still hit; g1 should miss (evicted).
+        let _ = small.compile(&g0).expect("g0 still cached");
+        let _ = small.compile(&g2).expect("g2 still cached");
+        assert_eq!(small.cache_stats(), (3, 3, 4));
+        let _ = small.compile(&g1).expect("g1 evicted -> miss");
+        assert_eq!(small.cache_stats(), (3, 3, 5));
+
+        // 2. Bounded capacity with default 256 limit using fast GroundedText grammars.
+        let default_engine = base_engine.with_cache_capacity(DEFAULT_GRAMMAR_CACHE_CAPACITY);
+        let total = DEFAULT_GRAMMAR_CACHE_CAPACITY + 24;
+        for i in 0..total {
+            let spec = GrammarSpec::GroundedText {
+                source: format!("doc-{i}"),
+                normalized_source: None,
+                nullable: false,
+            };
+            let _ = default_engine.compile(&spec).expect("compile grounded");
+        }
+        let (len, hits, misses) = default_engine.cache_stats();
+        assert_eq!(len, DEFAULT_GRAMMAR_CACHE_CAPACITY);
+        assert_eq!(hits, 0);
+        assert_eq!(misses, total);
+
+        // Most recently inserted entry hits cleanly.
+        let latest = GrammarSpec::GroundedText {
+            source: format!("doc-{}", total - 1),
+            normalized_source: None,
+            nullable: false,
+        };
+        assert!(run_sequence(
+            &default_engine,
+            &latest,
+            &format!("\"doc-{}\"", total - 1)
+        ));
+        let (len2, hits2, _) = default_engine.cache_stats();
+        assert_eq!(len2, DEFAULT_GRAMMAR_CACHE_CAPACITY);
+        assert_eq!(hits2, 1);
+    }
+
+    #[test]
+    fn defs_named_properties_preserves_inner_property_order_in_cache() {
+        let engine = load_clef_engine();
+
+        // Definition literally named `"properties"` referenced via `#/$defs/properties`,
+        // with opposite inner `properties` key orders (`a, b` vs `b, a`).
+        let schema_ab = json!({
+            "$defs": {
+                "properties": {
+                    "type": "object",
+                    "properties": {
+                        "a": { "type": "string" },
+                        "b": { "type": "number" }
+                    },
+                    "required": ["a", "b"],
+                    "additionalProperties": false
+                }
+            },
+            "$ref": "#/$defs/properties"
+        });
+        let schema_ba = json!({
+            "$defs": {
+                "properties": {
+                    "type": "object",
+                    "properties": {
+                        "b": { "type": "number" },
+                        "a": { "type": "string" }
+                    },
+                    "required": ["a", "b"],
+                    "additionalProperties": false
+                }
+            },
+            "$ref": "#/$defs/properties"
+        });
+
+        // Distinct canonical cache keys!
+        assert_ne!(
+            canonical_json_schema_key(&schema_ab),
+            canonical_json_schema_key(&schema_ba)
+        );
+
+        let spec_ab = GrammarSpec::JsonSchema(schema_ab);
+        let spec_ba = GrammarSpec::JsonSchema(schema_ba);
+
+        // Compile & verify `schema_ab` enforces `a` before `b`.
+        assert!(run_sequence(&engine, &spec_ab, r#"{"a":"hi","b":1}"#));
+        assert!(!run_sequence(&engine, &spec_ab, r#"{"b":1,"a":"hi"}"#));
+
+        let (len_after_ab, _, misses_after_ab) = engine.cache_stats();
+
+        // Compile & verify `schema_ba` misses cache and enforces `b` before `a`.
+        assert!(run_sequence(&engine, &spec_ba, r#"{"b":1,"a":"hi"}"#));
+        assert!(!run_sequence(&engine, &spec_ba, r#"{"a":"hi","b":1}"#));
+
+        let (len_after_ba, _, misses_after_ba) = engine.cache_stats();
+        assert_eq!(len_after_ba, len_after_ab + 1);
+        assert_eq!(misses_after_ba, misses_after_ab + 1);
+    }
+
+    #[test]
+    fn allof_and_properties_keyword_order_do_not_collide_in_cache() {
+        let engine = load_clef_engine();
+        let fresh_engine = engine.with_cache_capacity(0);
+
+        // `properties` before `allOf` vs `allOf` before `properties`:
+        // under `serde_json/preserve_order`, llguidance resolves these in keyword order.
+        let schema_props_first = json!({
+            "type": "object",
+            "properties": {
+                "a": { "type": "string" }
+            },
+            "allOf": [{
+                "properties": {
+                    "b": { "type": "number" }
+                }
+            }],
+            "required": ["a", "b"]
+        });
+        let schema_allof_first = json!({
+            "type": "object",
+            "allOf": [{
+                "properties": {
+                    "b": { "type": "number" }
+                }
+            }],
+            "properties": {
+                "a": { "type": "string" }
+            },
+            "required": ["a", "b"]
+        });
+
+        assert_ne!(
+            canonical_json_schema_key(&schema_props_first),
+            canonical_json_schema_key(&schema_allof_first)
+        );
+
+        let spec_pf = GrammarSpec::JsonSchema(schema_props_first);
+        let spec_af = GrammarSpec::JsonSchema(schema_allof_first);
+
+        // Warm cache with `spec_pf`, then verify `spec_af` misses cache and matches fresh masks.
+        let mut m_pf_cached = engine.compile(&spec_pf).expect("compile pf cached");
+        let mut m_pf_fresh = fresh_engine.compile(&spec_pf).expect("compile pf fresh");
+        let (len_after_pf, _, misses_after_pf) = engine.cache_stats();
+
+        let mut m_af_cached = engine.compile(&spec_af).expect("compile af cached");
+        let mut m_af_fresh = fresh_engine.compile(&spec_af).expect("compile af fresh");
+        let (len_after_af, _, misses_after_af) = engine.cache_stats();
+
+        assert_eq!(len_after_af, len_after_pf + 1);
+        assert_eq!(misses_after_af, misses_after_pf + 1);
+
+        // Verify token masks from cached matchers match fresh compilation step-by-step.
+        for (sample, cached, fresh) in [
+            (r#"{"a":"x","b":1}"#, &mut m_pf_cached, &mut m_pf_fresh),
+            (r#"{"b":1,"a":"x"}"#, &mut m_af_cached, &mut m_af_fresh),
+        ] {
+            for tok in engine.tok_env().tokenize(sample) {
+                let bits_cached = cached.compute_allowed_bitmask().expect("cached bits");
+                let bits_fresh = fresh.compute_allowed_bitmask().expect("fresh bits");
+                assert_eq!(bits_cached, bits_fresh);
+                let acc_cached = cached.accept_token(tok).expect("cached accept");
+                let acc_fresh = fresh.accept_token(tok).expect("fresh accept");
+                assert_eq!(acc_cached, acc_fresh);
+                if !acc_cached {
+                    break;
+                }
+            }
+        }
     }
 }

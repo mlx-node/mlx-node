@@ -10,9 +10,43 @@ use crate::nn::activations::Activations;
 use crate::nn::{LayerNorm, Linear};
 use crate::vision::rope_vision::{
     apply_rotary_pos_emb_vision_precomputed, precompute_rotary_cos_sin,
+    precompute_rotary_cos_sin_half,
 };
+use mlx_sys as sys;
 use napi::bindgen_prelude::*;
 use std::sync::Arc;
+
+/// If `segment_boundaries` partitions `0..seq_len` into `K >= 1` equal-length
+/// segments of length `L > 0` (`K * L == seq_len`), returns `Some((K, L))`.
+/// Otherwise returns `None`.
+fn uniform_segment_layout(segment_boundaries: &[i64], seq_len: i64) -> Option<(i64, i64)> {
+    let num_segments = segment_boundaries.len().checked_sub(1)?;
+    if num_segments == 0 {
+        return None;
+    }
+    let seg_len = segment_boundaries[1] - segment_boundaries[0];
+    if seg_len <= 0 {
+        return None;
+    }
+    if segment_boundaries
+        .windows(2)
+        .all(|pair| pair[1] - pair[0] == seg_len)
+        && (num_segments as i64).checked_mul(seg_len) == Some(seq_len)
+    {
+        Some((num_segments as i64, seg_len))
+    } else {
+        None
+    }
+}
+
+fn tile_half_cos_sin(cos: &MxArray, sin: &MxArray) -> Result<(MxArray, MxArray)> {
+    let half_dim = cos.shape_at(1)?;
+    let cos_3d = cos.reshape(&[-1, 1, half_dim])?;
+    let sin_3d = sin.reshape(&[-1, 1, half_dim])?;
+    let cos_full = MxArray::tile(&cos_3d, &[1, 1, 2])?;
+    let sin_full = MxArray::tile(&sin_3d, &[1, 1, 2])?;
+    Ok((cos_full, sin_full))
+}
 
 #[cfg(all(test, not(feature = "test-hooks")))]
 thread_local! {
@@ -208,6 +242,187 @@ impl VisionAttention {
         mask.reshape(&[1, seq_len, seq_len])
     }
 
+    fn try_fused_qkv_rope_split_cuda(
+        &self,
+        qkv: &MxArray,
+        cos: &MxArray,
+        sin: &MxArray,
+        batch_segments: i64,
+    ) -> Option<(MxArray, MxArray, MxArray)> {
+        if !crate::accelerator::cuda_ops_available()
+            || self.head_dim == 0
+            || !self.head_dim.is_multiple_of(2)
+            || batch_segments < 1
+        {
+            return None;
+        }
+        let num_heads = i32::try_from(self.num_heads).ok()?;
+        let head_dim = i32::try_from(self.head_dim).ok()?;
+        let batch_segments_i32 = i32::try_from(batch_segments).ok()?;
+        let mut out_q = std::ptr::null_mut();
+        let mut out_k = std::ptr::null_mut();
+        let mut out_v = std::ptr::null_mut();
+        let ok = unsafe {
+            sys::mlx_vision_qkv_rope_split_cuda(
+                qkv.as_raw_ptr().cast_const(),
+                cos.as_raw_ptr().cast_const(),
+                sin.as_raw_ptr().cast_const(),
+                num_heads,
+                head_dim,
+                batch_segments_i32,
+                &mut out_q,
+                &mut out_k,
+                &mut out_v,
+            )
+        };
+        if !ok || out_q.is_null() || out_k.is_null() || out_v.is_null() {
+            if !out_q.is_null() {
+                unsafe { sys::mlx_array_delete(out_q) };
+            }
+            if !out_k.is_null() {
+                unsafe { sys::mlx_array_delete(out_k) };
+            }
+            if !out_v.is_null() {
+                unsafe { sys::mlx_array_delete(out_v) };
+            }
+            return None;
+        }
+        let q = MxArray::from_handle(out_q, "vision_qkv_rope_split_cuda:q").ok()?;
+        let k = MxArray::from_handle(out_k, "vision_qkv_rope_split_cuda:k").ok()?;
+        let v = MxArray::from_handle(out_v, "vision_qkv_rope_split_cuda:v").ok()?;
+        Some((q, k, v))
+    }
+
+    fn attention_inputs(
+        &self,
+        x: &MxArray,
+        rotary_pos_emb: Option<&MxArray>,
+        rotary_cos_sin: Option<(&MxArray, &MxArray)>,
+        batch_segments: i64,
+    ) -> Result<(MxArray, MxArray, MxArray, i64)> {
+        let shape = x.shape()?;
+        let seq_len = shape[0];
+        let _dim = shape[1];
+
+        // QKV projection: [seq_len, dim] -> [seq_len, dim*3]
+        let qkv = self.qkv.forward(x)?;
+
+        // CUDA fused fast path: QKV split + exact FP32 2D RoPE + transpose directly to
+        // [batch_segments, num_heads, seq_len / batch_segments, head_dim].
+        let mut owned_full_cos_sin: Option<(MxArray, MxArray)> = None;
+        if let Some((cos, sin)) = rotary_cos_sin {
+            let cos_ndim = cos.ndim()?;
+            if cos_ndim == 2 {
+                if let Some((q, k, v)) =
+                    self.try_fused_qkv_rope_split_cuda(&qkv, cos, sin, batch_segments)
+                {
+                    return Ok((q, k, v, seq_len));
+                }
+                owned_full_cos_sin = Some(tile_half_cos_sin(cos, sin)?);
+            } else if crate::accelerator::cuda_ops_available()
+                && self.head_dim > 0
+                && self.head_dim.is_multiple_of(2)
+                && cos_ndim == 3
+                && sin.ndim()? == 3
+                && cos.shape_at(1)? == 1
+                && sin.shape_at(1)? == 1
+                && cos.shape_at(2)? == i64::from(self.head_dim)
+                && sin.shape_at(2)? == i64::from(self.head_dim)
+            {
+                let half = i64::from(self.head_dim / 2);
+                let cos_h = cos.slice_axis(2, 0, half)?.squeeze(Some(&[1]))?;
+                let sin_h = sin.slice_axis(2, 0, half)?.squeeze(Some(&[1]))?;
+                if let Some((q, k, v)) =
+                    self.try_fused_qkv_rope_split_cuda(&qkv, &cos_h, &sin_h, batch_segments)
+                {
+                    return Ok((q, k, v, seq_len));
+                }
+            }
+        } else if let Some(freqs) = rotary_pos_emb
+            && crate::accelerator::cuda_ops_available()
+            && self.head_dim > 0
+            && self.head_dim.is_multiple_of(2)
+        {
+            let (cos_h, sin_h) = precompute_rotary_cos_sin_half(freqs)?;
+            if let Some((q, k, v)) =
+                self.try_fused_qkv_rope_split_cuda(&qkv, &cos_h, &sin_h, batch_segments)
+            {
+                return Ok((q, k, v, seq_len));
+            }
+            owned_full_cos_sin = Some(tile_half_cos_sin(&cos_h, &sin_h)?);
+        }
+
+        // Reshape to [seq_len, 3, num_heads, head_dim]
+        let qkv = qkv.reshape(&[seq_len, 3, self.num_heads as i64, self.head_dim as i64])?;
+
+        // Transpose to [3, seq_len, num_heads, head_dim]
+        let qkv = qkv.transpose(Some(&[1, 0, 2, 3]))?;
+
+        // Split Q, K, V: each [1, seq_len, num_heads, head_dim] -> [seq_len, num_heads, head_dim]
+        let q = qkv.slice_axis(0, 0, 1)?.squeeze(Some(&[0]))?;
+        let k = qkv.slice_axis(0, 1, 2)?.squeeze(Some(&[0]))?;
+        let v = qkv.slice_axis(0, 2, 3)?.squeeze(Some(&[0]))?;
+
+        // Apply rotary position embeddings if provided
+        let (q, k) = if let Some((ref cos, ref sin)) = owned_full_cos_sin {
+            let q_rot = apply_rotary_pos_emb_vision_precomputed(&q, cos, sin)?;
+            let k_rot = apply_rotary_pos_emb_vision_precomputed(&k, cos, sin)?;
+            (q_rot, k_rot)
+        } else if let Some((cos, sin)) = rotary_cos_sin {
+            let q_rot = apply_rotary_pos_emb_vision_precomputed(&q, cos, sin)?;
+            let k_rot = apply_rotary_pos_emb_vision_precomputed(&k, cos, sin)?;
+            (q_rot, k_rot)
+        } else if let Some(freqs) = rotary_pos_emb {
+            let (cos, sin) = precompute_rotary_cos_sin(freqs)?;
+            let q_rot = apply_rotary_pos_emb_vision_precomputed(&q, &cos, &sin)?;
+            let k_rot = apply_rotary_pos_emb_vision_precomputed(&k, &cos, &sin)?;
+            (q_rot, k_rot)
+        } else {
+            (q, k)
+        };
+
+        // Reshape to [batch_segments, seg_len, num_heads, head_dim] then transpose to
+        // [batch_segments, num_heads, seg_len, head_dim] for SDPA
+        let seg_len = seq_len / batch_segments;
+        let q = q
+            .reshape(&[
+                batch_segments,
+                seg_len,
+                self.num_heads as i64,
+                self.head_dim as i64,
+            ])?
+            .transpose(Some(&[0, 2, 1, 3]))?;
+        let k = k
+            .reshape(&[
+                batch_segments,
+                seg_len,
+                self.num_heads as i64,
+                self.head_dim as i64,
+            ])?
+            .transpose(Some(&[0, 2, 1, 3]))?;
+        let v = v
+            .reshape(&[
+                batch_segments,
+                seg_len,
+                self.num_heads as i64,
+                self.head_dim as i64,
+            ])?
+            .transpose(Some(&[0, 2, 1, 3]))?;
+
+        Ok((q, k, v, seq_len))
+    }
+
+    fn project_attention_output(&self, output: MxArray, seq_len: i64) -> Result<MxArray> {
+        // Transpose back: [K, num_heads, seg_len, head_dim] -> [K, seg_len, num_heads, head_dim]
+        let output = output.transpose(Some(&[0, 2, 1, 3]))?;
+
+        // Reshape: [seq_len, dim] (K * seg_len == seq_len)
+        let output = output.reshape(&[seq_len, (self.num_heads * self.head_dim) as i64])?;
+
+        // Output projection
+        self.out_proj.forward(&output)
+    }
+
     /// Forward pass using a pre-built additive attention mask.
     ///
     /// Prefer this over [`Self::forward`] when calling it once per layer
@@ -223,79 +438,15 @@ impl VisionAttention {
     ///
     /// # Returns
     /// * Output tensor [seq_len, dim]
-    fn attention_inputs(
-        &self,
-        x: &MxArray,
-        rotary_pos_emb: Option<&MxArray>,
-        rotary_cos_sin: Option<(&MxArray, &MxArray)>,
-    ) -> Result<(MxArray, MxArray, MxArray, i64)> {
-        let shape = x.shape()?;
-        let seq_len = shape[0];
-        let _dim = shape[1];
-
-        // QKV projection: [seq_len, dim] -> [seq_len, dim*3]
-        let qkv = self.qkv.forward(x)?;
-
-        // Reshape to [seq_len, 3, num_heads, head_dim]
-        let qkv = qkv.reshape(&[seq_len, 3, self.num_heads as i64, self.head_dim as i64])?;
-
-        // Transpose to [3, seq_len, num_heads, head_dim]
-        let qkv = qkv.transpose(Some(&[1, 0, 2, 3]))?;
-
-        // Split Q, K, V: each [1, seq_len, num_heads, head_dim] -> [seq_len, num_heads, head_dim]
-        let q = qkv.slice_axis(0, 0, 1)?.squeeze(Some(&[0]))?;
-        let k = qkv.slice_axis(0, 1, 2)?.squeeze(Some(&[0]))?;
-        let v = qkv.slice_axis(0, 2, 3)?.squeeze(Some(&[0]))?;
-
-        // Apply rotary position embeddings if provided
-        let (q, k) = if let Some((cos, sin)) = rotary_cos_sin {
-            let q_rot = apply_rotary_pos_emb_vision_precomputed(&q, cos, sin)?;
-            let k_rot = apply_rotary_pos_emb_vision_precomputed(&k, cos, sin)?;
-            (q_rot, k_rot)
-        } else if let Some(freqs) = rotary_pos_emb {
-            let (cos, sin) = precompute_rotary_cos_sin(freqs)?;
-            let q_rot = apply_rotary_pos_emb_vision_precomputed(&q, &cos, &sin)?;
-            let k_rot = apply_rotary_pos_emb_vision_precomputed(&k, &cos, &sin)?;
-            (q_rot, k_rot)
-        } else {
-            (q, k)
-        };
-
-        // Reshape to [1, seq_len, num_heads, head_dim] then transpose to
-        // [1, num_heads, seq_len, head_dim] for SDPA
-        let q = q
-            .reshape(&[1, seq_len, self.num_heads as i64, self.head_dim as i64])?
-            .transpose(Some(&[0, 2, 1, 3]))?;
-        let k = k
-            .reshape(&[1, seq_len, self.num_heads as i64, self.head_dim as i64])?
-            .transpose(Some(&[0, 2, 1, 3]))?;
-        let v = v
-            .reshape(&[1, seq_len, self.num_heads as i64, self.head_dim as i64])?
-            .transpose(Some(&[0, 2, 1, 3]))?;
-
-        Ok((q, k, v, seq_len))
-    }
-
-    fn project_attention_output(&self, output: MxArray, seq_len: i64) -> Result<MxArray> {
-        // Transpose back: [1, num_heads, seq_len, head_dim] -> [1, seq_len, num_heads, head_dim]
-        let output = output.transpose(Some(&[0, 2, 1, 3]))?;
-
-        // Reshape: [seq_len, dim]
-        let output = output.reshape(&[seq_len, (self.num_heads * self.head_dim) as i64])?;
-
-        // Output projection
-        self.out_proj.forward(&output)
-    }
-
     pub fn forward_with_mask(
         &self,
         x: &MxArray,
         attention_mask: Option<&MxArray>,
         rotary_pos_emb: Option<&MxArray>,
     ) -> Result<MxArray> {
-        let (q, k, v, seq_len) = self.attention_inputs(x, rotary_pos_emb, None)?;
+        let (q, k, v, seq_len) = self.attention_inputs(x, rotary_pos_emb, None, 1)?;
 
-        // Use fused scaled dot-product attention (Metal kernel)
+        // Use fused scaled dot-product attention (Metal/CUDA kernel)
         // mask shape [1, seq_len, seq_len] broadcasts to [1, num_heads, seq_len, seq_len]
         let output = scaled_dot_product_attention(&q, &k, &v, self.scale as f64, attention_mask)?;
 
@@ -309,7 +460,7 @@ impl VisionAttention {
         rotary_pos_emb: Option<&MxArray>,
         rotary_cos_sin: Option<(&MxArray, &MxArray)>,
     ) -> Result<MxArray> {
-        let (q, k, v, seq_len) = self.attention_inputs(x, rotary_pos_emb, rotary_cos_sin)?;
+        let seq_len = x.shape()?[0];
         if segment_boundaries.len() < 2
             || segment_boundaries.first().copied() != Some(0)
             || segment_boundaries.last().copied() != Some(seq_len)
@@ -323,25 +474,31 @@ impl VisionAttention {
             ));
         }
 
-        let mut outputs = Vec::with_capacity(segment_boundaries.len() - 1);
-        for pair in segment_boundaries.windows(2) {
-            let start = pair[0];
-            let end = pair[1];
-            let q_segment = q.slice_axis(2, start, end)?;
-            let k_segment = k.slice_axis(2, start, end)?;
-            let v_segment = v.slice_axis(2, start, end)?;
-            outputs.push(scaled_dot_product_attention(
-                &q_segment,
-                &k_segment,
-                &v_segment,
-                self.scale as f64,
-                None,
-            )?);
-        }
+        let uniform = uniform_segment_layout(segment_boundaries, seq_len);
+        let batch_segments = uniform.map_or(1, |(k, _)| k);
+        let (q, k, v, _) =
+            self.attention_inputs(x, rotary_pos_emb, rotary_cos_sin, batch_segments)?;
 
-        let output = if outputs.len() == 1 {
-            outputs.remove(0)
+        let output = if uniform.is_some() {
+            // Uniform-length segments (single image or uniform multi-page PDF/frames):
+            // q, k, v are already [K, num_heads, L, head_dim] -> single batched SDPA.
+            scaled_dot_product_attention(&q, &k, &v, self.scale as f64, None)?
         } else {
+            let mut outputs = Vec::with_capacity(segment_boundaries.len() - 1);
+            for pair in segment_boundaries.windows(2) {
+                let start = pair[0];
+                let end = pair[1];
+                let q_segment = q.slice_axis(2, start, end)?;
+                let k_segment = k.slice_axis(2, start, end)?;
+                let v_segment = v.slice_axis(2, start, end)?;
+                outputs.push(scaled_dot_product_attention(
+                    &q_segment,
+                    &k_segment,
+                    &v_segment,
+                    self.scale as f64,
+                    None,
+                )?);
+            }
             let refs: Vec<&MxArray> = outputs.iter().collect();
             MxArray::concatenate_many(refs, Some(2))?
         };
@@ -534,6 +691,19 @@ impl VisionEncoderLayer {
         &self.layer_norm2
     }
 
+    fn add_residual_layer_norm(
+        norm: &LayerNorm,
+        x: &MxArray,
+        residual: &MxArray,
+    ) -> Result<(MxArray, MxArray)> {
+        if let Some(pair) = norm.forward_bias_residual_add(x, None, residual) {
+            return Ok(pair);
+        }
+        let h = residual.add(x)?;
+        let normed = norm.forward(&h)?;
+        Ok((h, normed))
+    }
+
     /// Forward pass using a pre-built additive attention mask.
     ///
     /// Prefer this over [`Self::forward`] when a caller runs multiple layers
@@ -555,16 +725,16 @@ impl VisionEncoderLayer {
         attention_mask: Option<&MxArray>,
         rotary_pos_emb: Option<&MxArray>,
     ) -> Result<MxArray> {
-        // Self-attention with residual
+        // Self-attention with residual fused into layer_norm2
         let normed = self.layer_norm1.forward(hidden_states)?;
         let attn_output =
             self.self_attn
                 .forward_with_mask(&normed, attention_mask, rotary_pos_emb)?;
-        let hidden_states = hidden_states.add(&attn_output)?;
+        let (hidden_states, normed2) =
+            Self::add_residual_layer_norm(&self.layer_norm2, &attn_output, hidden_states)?;
 
         // MLP with residual
-        let normed = self.layer_norm2.forward(&hidden_states)?;
-        let mlp_output = self.mlp.forward(&normed)?;
+        let mlp_output = self.mlp.forward(&normed2)?;
         hidden_states.add(&mlp_output)
     }
 
@@ -581,10 +751,10 @@ impl VisionEncoderLayer {
         let attn_output =
             self.self_attn
                 .forward_segmented(&normed, segment_boundaries, rotary_pos_emb)?;
-        let hidden_states = hidden_states.add(&attn_output)?;
+        let (hidden_states, normed2) =
+            Self::add_residual_layer_norm(&self.layer_norm2, &attn_output, hidden_states)?;
 
-        let normed = self.layer_norm2.forward(&hidden_states)?;
-        let mlp_output = self.mlp.forward(&normed)?;
+        let mlp_output = self.mlp.forward(&normed2)?;
         hidden_states.add(&mlp_output)
     }
 
@@ -597,16 +767,36 @@ impl VisionEncoderLayer {
         rotary_cos_sin: Option<(&MxArray, &MxArray)>,
     ) -> Result<MxArray> {
         let normed = self.layer_norm1.forward(hidden_states)?;
-        let attn_output = self.self_attn.forward_segmented_with_cos_sin(
+        let (hidden_states, mlp_output) = self.forward_segmented_from_normed(
+            hidden_states,
             &normed,
             segment_boundaries,
             rotary_cos_sin,
         )?;
-        let hidden_states = hidden_states.add(&attn_output)?;
-
-        let normed = self.layer_norm2.forward(&hidden_states)?;
-        let mlp_output = self.mlp.forward(&normed)?;
         hidden_states.add(&mlp_output)
+    }
+
+    /// Forward with segmented attention given an already-normalized `normed1`
+    /// (`layer_norm1(hidden_states)`), returning `(hidden_states_after_attn, mlp_output)`
+    /// so multi-layer callers can fuse `hidden_states_after_attn + mlp_output`
+    /// into the next layer's `layer_norm1`.
+    pub(crate) fn forward_segmented_from_normed(
+        &self,
+        hidden_states: &MxArray,
+        normed1: &MxArray,
+        segment_boundaries: &[i64],
+        rotary_cos_sin: Option<(&MxArray, &MxArray)>,
+    ) -> Result<(MxArray, MxArray)> {
+        let attn_output = self.self_attn.forward_segmented_with_cos_sin(
+            normed1,
+            segment_boundaries,
+            rotary_cos_sin,
+        )?;
+        let (hidden_states, normed2) =
+            Self::add_residual_layer_norm(&self.layer_norm2, &attn_output, hidden_states)?;
+
+        let mlp_output = self.mlp.forward(&normed2)?;
+        Ok((hidden_states, mlp_output))
     }
 
     /// Forward pass, building the attention mask from `cu_seqlens` internally.
@@ -627,16 +817,16 @@ impl VisionEncoderLayer {
         cu_seqlens: &MxArray,
         rotary_pos_emb: Option<&MxArray>,
     ) -> Result<MxArray> {
-        // Self-attention with residual
+        // Self-attention with residual fused into layer_norm2
         let normed = self.layer_norm1.forward(hidden_states)?;
         let attn_output = self
             .self_attn
             .forward(&normed, cu_seqlens, rotary_pos_emb)?;
-        let hidden_states = hidden_states.add(&attn_output)?;
+        let (hidden_states, normed2) =
+            Self::add_residual_layer_norm(&self.layer_norm2, &attn_output, hidden_states)?;
 
         // MLP with residual
-        let normed = self.layer_norm2.forward(&hidden_states)?;
-        let mlp_output = self.mlp.forward(&normed)?;
+        let mlp_output = self.mlp.forward(&normed2)?;
         hidden_states.add(&mlp_output)
     }
 }
