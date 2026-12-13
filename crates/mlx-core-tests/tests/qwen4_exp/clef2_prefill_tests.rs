@@ -1565,6 +1565,7 @@ fn clef2_prefill_decision_window_cuda_paged_and_flat_multimodal() {
 /// - dense multi-chunk (final chunk stateless)
 /// - sparse single-chunk (`> indexer_budget`, final chunk stateless)
 /// - sparse multi-chunk with unaligned tail (non-multiple of `compress_ratio = 4`)
+///
 /// Plus post-vision AR single-token decode parity with `rope_delta != 0`.
 #[test]
 fn clef2_prefill_decision_multimodal_mrope_cuda_flat_and_paged_parity() {
