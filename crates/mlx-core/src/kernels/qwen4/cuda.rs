@@ -940,7 +940,8 @@ pub fn router_topk_cuda(logits: &MxArray, top_k: usize) -> Result<Option<(MxArra
 /// Fused CUDA indexer K-pool compression (1 launch replacing 6-8 MLX ops):
 /// `raw [blocks * 4, D]` BF16 -> unweighted F32 mean of 4 rows -> BF16 ->
 /// RMSNorm (`norm_w + weight_offset`) -> leading split-half NeoX partial RoPE
-/// (standard or YaRN) -> `[blocks, D]` BF16.
+/// (standard, YaRN via `inv_freq`, or explicit M-RoPE via `cos_tbl`/`sin_tbl`)
+/// -> `[blocks, D]` BF16.
 #[inline]
 #[allow(dead_code, clippy::too_many_arguments)]
 pub fn index_kpool_compress_cuda(
@@ -954,15 +955,21 @@ pub fn index_kpool_compress_cuda(
     weight_offset: f32,
     start_pos: usize,
     pos_stride: usize,
+    cos_tbl: Option<&MxArray>,
+    sin_tbl: Option<&MxArray>,
 ) -> Result<Option<MxArray>> {
     if active_backend() != ActiveBackend::CudaGpu
         || rope_dims > i32::MAX as usize
         || start_pos > i32::MAX as usize
         || pos_stride > i32::MAX as usize
+        || cos_tbl.is_some() != sin_tbl.is_some()
+        || (inv_freq.is_some() && cos_tbl.is_some())
     {
         return Ok(None);
     }
     let inv_freq_ptr = inv_freq.map_or(std::ptr::null_mut(), MxArray::as_raw_ptr);
+    let cos_tbl_ptr = cos_tbl.map_or(std::ptr::null_mut(), MxArray::as_raw_ptr);
+    let sin_tbl_ptr = sin_tbl.map_or(std::ptr::null_mut(), MxArray::as_raw_ptr);
     let handle = unsafe {
         sys::mlx_qwen4_index_kpool_compress_cuda(
             raw.as_raw_ptr(),
@@ -975,6 +982,8 @@ pub fn index_kpool_compress_cuda(
             weight_offset,
             start_pos as i32,
             pos_stride as i32,
+            cos_tbl_ptr,
+            sin_tbl_ptr,
         )
     };
     if handle.is_null() {
@@ -1050,8 +1059,11 @@ pub fn index_kpool_compress_gather_cuda(
     )?))
 }
 
-/// YaRN-capable fused CUDA QK-Norm + non-traditional partial RoPE + in-place
-/// KV-cache store (sequential when `depths` is `None`, tree when `Some`).
+/// YaRN- and M-RoPE-capable fused CUDA QK-Norm + non-traditional partial RoPE
+/// + in-place KV-cache store (sequential when `depths` is `None`, tree when `Some`).
+///
+/// Exactly one of `inv_freq` (YaRN) or `(cos_tbl, sin_tbl)` (explicit M-RoPE
+/// BF16 `[T, rope_dims/2]` tables) must be provided.
 ///
 /// Returns `(q_out [B, Hq, T, D], k_cache_out, v_cache_out)`.
 #[inline]
@@ -1062,7 +1074,7 @@ pub(crate) fn qk_norm_rope_kv_store_yarn_cuda(
     v_in: &MxArray,
     q_norm_w: &MxArray,
     k_norm_w: &MxArray,
-    inv_freq: &MxArray,
+    inv_freq: Option<&MxArray>,
     depths: Option<&MxArray>,
     k_cache: &MxArray,
     v_cache: &MxArray,
@@ -1071,14 +1083,22 @@ pub(crate) fn qk_norm_rope_kv_store_yarn_cuda(
     rope_scale: f32,
     mscale: f32,
     offset: usize,
+    cos_tbl: Option<&MxArray>,
+    sin_tbl: Option<&MxArray>,
 ) -> Result<Option<(MxArray, MxArray, MxArray)>> {
     if active_backend() != ActiveBackend::CudaGpu
         || rope_dims > i32::MAX as usize
         || offset > i32::MAX as usize
+        || cos_tbl.is_some() != sin_tbl.is_some()
+        || (inv_freq.is_some() && cos_tbl.is_some())
+        || (inv_freq.is_none() && cos_tbl.is_none())
     {
         return Ok(None);
     }
+    let inv_freq_ptr = inv_freq.map_or(std::ptr::null_mut(), MxArray::as_raw_ptr);
     let depths_ptr = depths.map_or(std::ptr::null_mut(), MxArray::as_raw_ptr);
+    let cos_tbl_ptr = cos_tbl.map_or(std::ptr::null_mut(), MxArray::as_raw_ptr);
+    let sin_tbl_ptr = sin_tbl.map_or(std::ptr::null_mut(), MxArray::as_raw_ptr);
     let mut out_q = std::ptr::null_mut();
     let mut out_k = std::ptr::null_mut();
     let mut out_v = std::ptr::null_mut();
@@ -1089,7 +1109,7 @@ pub(crate) fn qk_norm_rope_kv_store_yarn_cuda(
             v_in.as_raw_ptr(),
             q_norm_w.as_raw_ptr(),
             k_norm_w.as_raw_ptr(),
-            inv_freq.as_raw_ptr(),
+            inv_freq_ptr,
             depths_ptr,
             k_cache.as_raw_ptr(),
             v_cache.as_raw_ptr(),
@@ -1101,6 +1121,8 @@ pub(crate) fn qk_norm_rope_kv_store_yarn_cuda(
             &mut out_q,
             &mut out_k,
             &mut out_v,
+            cos_tbl_ptr,
+            sin_tbl_ptr,
         )
     };
     if !ok || out_q.is_null() || out_k.is_null() || out_v.is_null() {
@@ -1113,8 +1135,9 @@ pub(crate) fn qk_norm_rope_kv_store_yarn_cuda(
     )))
 }
 
-/// Fused CUDA paged QK-Norm + partial NeoX RoPE (standard or YaRN) + in-place
-/// token-major KV pool write (`mlx_qwen4_paged_qk_norm_rope_kv_write_cuda`).
+/// Fused CUDA paged QK-Norm + partial NeoX RoPE (standard, YaRN via `inv_freq`,
+/// or explicit M-RoPE via `cos_tbl`/`sin_tbl`) + in-place token-major KV pool
+/// write (`mlx_qwen4_paged_qk_norm_rope_kv_write_cuda`).
 ///
 /// Supports BF16 pools (`k_scales = None, v_scales = None`) and NVFP4 pools
 /// (`k_scales = Some(..), v_scales = Some(..)`).
@@ -1143,6 +1166,8 @@ pub(crate) fn paged_qk_norm_rope_kv_write_cuda(
     mscale: f32,
     q_head_stride: usize,
     weight_offset: f32,
+    cos_tbl: Option<&MxArray>,
+    sin_tbl: Option<&MxArray>,
 ) -> Result<Option<(MxArray, MxArray, MxArray, Option<MxArray>, Option<MxArray>)>> {
     paged_qk_norm_rope_kv_write_cuda_impl(
         q_in,
@@ -1164,6 +1189,8 @@ pub(crate) fn paged_qk_norm_rope_kv_write_cuda(
         mscale,
         q_head_stride,
         weight_offset,
+        cos_tbl,
+        sin_tbl,
     )
 }
 
@@ -1191,6 +1218,8 @@ pub fn paged_qk_norm_rope_kv_write_cuda(
     mscale: f32,
     q_head_stride: usize,
     weight_offset: f32,
+    cos_tbl: Option<&MxArray>,
+    sin_tbl: Option<&MxArray>,
 ) -> Result<Option<(MxArray, MxArray, MxArray, Option<MxArray>, Option<MxArray>)>> {
     paged_qk_norm_rope_kv_write_cuda_impl(
         q_in,
@@ -1212,6 +1241,8 @@ pub fn paged_qk_norm_rope_kv_write_cuda(
         mscale,
         q_head_stride,
         weight_offset,
+        cos_tbl,
+        sin_tbl,
     )
 }
 
@@ -1236,16 +1267,22 @@ fn paged_qk_norm_rope_kv_write_cuda_impl(
     mscale: f32,
     q_head_stride: usize,
     weight_offset: f32,
+    cos_tbl: Option<&MxArray>,
+    sin_tbl: Option<&MxArray>,
 ) -> Result<Option<(MxArray, MxArray, MxArray, Option<MxArray>, Option<MxArray>)>> {
     if active_backend() != ActiveBackend::CudaGpu
         || rope_dims > i32::MAX as usize
         || q_head_stride > i32::MAX as usize
+        || cos_tbl.is_some() != sin_tbl.is_some()
+        || (inv_freq.is_some() && cos_tbl.is_some())
     {
         return Ok(None);
     }
     let ks_ptr = k_scales.map_or(std::ptr::null_mut(), MxArray::as_raw_ptr);
     let vs_ptr = v_scales.map_or(std::ptr::null_mut(), MxArray::as_raw_ptr);
     let inv_freq_ptr = inv_freq.map_or(std::ptr::null_mut(), MxArray::as_raw_ptr);
+    let cos_tbl_ptr = cos_tbl.map_or(std::ptr::null_mut(), MxArray::as_raw_ptr);
+    let sin_tbl_ptr = sin_tbl.map_or(std::ptr::null_mut(), MxArray::as_raw_ptr);
     let mut out_q = std::ptr::null_mut();
     let mut out_k = std::ptr::null_mut();
     let mut out_v = std::ptr::null_mut();
@@ -1286,6 +1323,8 @@ fn paged_qk_norm_rope_kv_write_cuda_impl(
             } else {
                 std::ptr::null_mut()
             },
+            cos_tbl_ptr,
+            sin_tbl_ptr,
         )
     };
     if !ok || out_q.is_null() || out_k.is_null() || out_v.is_null() {

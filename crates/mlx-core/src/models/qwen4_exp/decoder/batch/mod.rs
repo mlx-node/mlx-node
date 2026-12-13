@@ -1288,15 +1288,28 @@ impl Decoder {
             } else {
                 conv.astype(DType::Float32)?
             };
-            math::gdn_prepare(
-                &qkv,
-                &a_prep,
-                &b_prep,
-                &conv_f32,
-                &mut cache.conv,
-                &scale,
-                &dt,
-            )?
+            if self.stateless_decision && cuda_gdn_eligible {
+                let mut conv_slot = cache.conv.clone();
+                math::gdn_prepare(
+                    &qkv,
+                    &a_prep,
+                    &b_prep,
+                    &conv_f32,
+                    &mut conv_slot,
+                    &scale,
+                    &dt,
+                )?
+            } else {
+                math::gdn_prepare(
+                    &qkv,
+                    &a_prep,
+                    &b_prep,
+                    &conv_f32,
+                    &mut cache.conv,
+                    &scale,
+                    &dt,
+                )?
+            }
         } else {
             None
         };

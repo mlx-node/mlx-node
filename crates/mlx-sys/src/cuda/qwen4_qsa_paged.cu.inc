@@ -189,10 +189,10 @@ __device__ __forceinline__ bool pqsa_bsearch_exists(
 )cuda"
 R"cuda(
 // ----------------------------------------------------------------------------
-// Kernel 1: qwen4_paged_qk_norm_rope_kv_write_cuda<W_IS_F32, HAS_YARN, IS_NVFP4>
+// Kernel 1: qwen4_paged_qk_norm_rope_kv_write_cuda<W_IS_F32, ROPE_MODE, IS_NVFP4>
 // Fused Paged QK-Norm (optional centered weight_offset) + Leading Split-Half
-// NeoX Partial RoPE (standard or YaRN) + Head-Major Q Output [1, Hq, T, 256]
-// + In-Place KV Pool Write:
+// NeoX Partial RoPE (ROPE_MODE: 0=1D base, 1=YaRN inv_freq, 2=BF16 cos/sin) +
+// Head-Major Q Output [1, Hq, T, 256] + In-Place KV Pool Write:
 //   - IS_NVFP4 == false: BF16 VT [num_blocks, Hkv, block_size, 256]
 //   - IS_NVFP4 == true:  NVFP4 VT [num_blocks, Hkv, block_size, 128] uint8
 //                        + scales [num_blocks, Hkv, block_size, 16] uint8 (UE4M3)
@@ -201,7 +201,7 @@ R"cuda(
 // Grid:  dim3(ceil(T * (Hq + 2 * Hkv) / warps_per_cta), 1, 1)
 // Block: dim3(warps_per_cta * 32, 1, 1) (warps_per_cta = 1 or 4)
 // ----------------------------------------------------------------------------
-template <bool W_IS_F32, bool HAS_YARN, bool IS_NVFP4>
+template <bool W_IS_F32, int ROPE_MODE, bool IS_NVFP4>
 __global__ __launch_bounds__(128) void qwen4_paged_qk_norm_rope_kv_write_cuda(
     const nv_bfloat16* __restrict__ q_in,
     const nv_bfloat16* __restrict__ k_in,
@@ -211,6 +211,8 @@ __global__ __launch_bounds__(128) void qwen4_paged_qk_norm_rope_kv_write_cuda(
     const int* __restrict__ slot_mapping,
     const int* __restrict__ positions,
     const float* __restrict__ inv_freq,
+    const nv_bfloat16* __restrict__ cos_tbl,
+    const nv_bfloat16* __restrict__ sin_tbl,
     nv_bfloat16* __restrict__ q_out,
     void* __restrict__ k_pool_raw,
     void* __restrict__ v_pool_raw,
@@ -372,15 +374,20 @@ __global__ __launch_bounds__(128) void qwen4_paged_qk_norm_rope_kv_write_cuda(
   if (rope_dims == 64) {
     // Qwen4 fast path: rope_dims=64 -> half_rope=32 -> pair (lane, lane+32)
     // lives in registers n[0] & n[1] of the same lane (0 SMEM for BF16)!
-    const int pos = positions[t];
     float costheta, sintheta;
-    if constexpr (HAS_YARN) {
+    if constexpr (ROPE_MODE == 2) {
+      const size_t cs_idx = static_cast<size_t>(t) * 32 + lane;
+      costheta = __bfloat162float(cos_tbl[cs_idx]);
+      sintheta = __bfloat162float(sin_tbl[cs_idx]);
+    } else if constexpr (ROPE_MODE == 1) {
+      const int pos = positions[t];
       const float theta = static_cast<float>(
           static_cast<double>(pos) * static_cast<double>(rope_scale) *
           static_cast<double>(inv_freq[lane]));
       costheta = cosf(theta) * mscale;
       sintheta = sinf(theta) * mscale;
     } else {
+      const int pos = positions[t];
       const float d_frac = static_cast<float>(lane) * (1.0f / 32.0f);
       const float theta =
           (rope_scale * static_cast<float>(pos)) * exp2f(-d_frac * log2_base);
@@ -405,10 +412,17 @@ __global__ __launch_bounds__(128) void qwen4_paged_qk_norm_rope_kv_write_cuda(
     }
     __syncwarp();
     const int half_rope = rope_dims >> 1;
-    const int pos = positions[t];
+    int pos = 0;
+    if constexpr (ROPE_MODE != 2) {
+      pos = positions[t];
+    }
     for (int i = lane; i < half_rope; i += 32) {
       float costheta, sintheta;
-      if constexpr (HAS_YARN) {
+      if constexpr (ROPE_MODE == 2) {
+        const size_t cs_idx = static_cast<size_t>(t) * half_rope + i;
+        costheta = __bfloat162float(cos_tbl[cs_idx]);
+        sintheta = __bfloat162float(sin_tbl[cs_idx]);
+      } else if constexpr (ROPE_MODE == 1) {
         const float theta = static_cast<float>(
             static_cast<double>(pos) * static_cast<double>(rope_scale) *
             static_cast<double>(inv_freq[i]));

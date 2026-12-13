@@ -3629,6 +3629,8 @@ impl Decoder {
                             mscale,
                             2 * c.head_dim,
                             0.0,
+                            None,
+                            None,
                         )?
                     {
                         if let Some(adapter) = self.paged.as_mut() {
@@ -4666,6 +4668,8 @@ impl Decoder {
                     mscale,
                     2 * c.head_dim,
                     0.0,
+                    None,
+                    None,
                 )?
             else {
                 return Ok(None);

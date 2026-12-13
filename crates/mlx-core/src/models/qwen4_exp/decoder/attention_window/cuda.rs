@@ -217,7 +217,8 @@ impl Decoder {
 
     /// Single-launch CUDA indexer K-pool compression:
     /// `raw [blocks * 4, D]` BF16 -> unweighted F32 mean of 4 rows -> BF16 ->
-    /// RMSNorm(`k_layernorm`) -> partial RoPE (standard or YaRN) -> `[blocks, D]` BF16.
+    /// RMSNorm(`k_layernorm`) -> partial RoPE (standard, YaRN, or M-RoPE) ->
+    /// `[blocks, D]` BF16.
     pub(in super::super) fn cuda_compress_index_blocks(
         &mut self,
         raw: &MxArray,
@@ -225,13 +226,19 @@ impl Decoder {
         start_pos: usize,
     ) -> Result<Option<MxArray>> {
         let c = self.config.clone();
+        let ratio = c.indexer_compress_ratio;
+        let media = !self.in_mtp() && self.has_media_rope();
         if !super::super::super::cuda_qwen4_fast_enabled()
-            || c.indexer_compress_ratio != 4
-            || self.has_media_rope()
+            || ratio != 4
             || raw.dtype()? != DType::BFloat16
         {
             return Ok(None);
         }
+        let raw_rows = raw.shape_at(0)? as usize;
+        if raw_rows == 0 || !raw_rows.is_multiple_of(ratio) {
+            return Ok(None);
+        }
+        let blocks = raw_rows / ratio;
         let p = format!("layers.{i}.self_attn");
         let g = format!("blk.{i}");
         let w = self.dense(
@@ -242,22 +249,35 @@ impl Decoder {
             return Ok(None);
         }
         let weight_offset = if self.gguf() { 0.0f32 } else { 1.0f32 };
-        let (inv_freq, mscale) = match &self.cuda_yarn_params {
-            Some((arr, ms)) => (Some(arr), *ms),
-            None if self.yarn.is_some() => return Ok(None),
-            None => (None, 1.0f32),
+        let (inv_freq, mscale, cos_sin) = if media {
+            let (block_positions, _, _) =
+                self.rotary_window_parameters((0..blocks).map(|b| start_pos + b * ratio));
+            let pair = self.rotary_cos_sin_explicit(block_positions, true)?;
+            (None, 1.0f32, Some(pair))
+        } else {
+            match self.cuda_yarn_params.clone() {
+                Some((arr, ms)) => (Some(arr), ms, None),
+                None if self.yarn.is_some() => return Ok(None),
+                None => (None, 1.0f32, None),
+            }
+        };
+        let (cos_tbl, sin_tbl) = match &cos_sin {
+            Some((c, s)) => (Some(c), Some(s)),
+            None => (None, None),
         };
         crate::kernels::qwen4::index_kpool_compress_cuda(
             raw,
             &w,
-            inv_freq,
+            inv_freq.as_ref(),
             c.rope_dims(),
             c.rope_theta() as f32,
             mscale,
             c.rms_norm_eps as f32,
             weight_offset,
             start_pos,
-            c.indexer_compress_ratio,
+            ratio,
+            cos_tbl,
+            sin_tbl,
         )
     }
 
@@ -329,11 +349,11 @@ impl Decoder {
         t: usize,
         submit_context: &str,
     ) -> Result<Option<(MxArray, MxArray, MxArray, usize)>> {
+        let media = !self.in_mtp() && self.has_media_rope();
         if !super::super::super::cuda_qwen4_fast_enabled()
             || self.paged.is_some()
             || cache.draft_rows.is_some()
-            || self.has_media_rope()
-            || (self.yarn.is_some() && self.cuda_yarn_params.is_none())
+            || (!media && self.yarn.is_some() && self.cuda_yarn_params.is_none())
             || qg.dtype()? != DType::BFloat16
             || k_proj.dtype()? != DType::BFloat16
             || v_proj.dtype()? != DType::BFloat16
@@ -360,18 +380,47 @@ impl Decoder {
             &format!("{p}.k_norm.weight"),
             &format!("{g}.attn_k_norm.weight"),
         )?;
-        let (offset, k_buf, v_buf) = cache.ensure_flat_kv_capacity(kh, hd, t, DType::BFloat16)?;
+        let ephemeral_kv = self.stateless_decision && base == 0;
+        let (offset, k_buf, v_buf) = if ephemeral_kv {
+            (
+                0usize,
+                MxArray::zeros(&[1, kh, t as i64, hd], Some(DType::BFloat16))?,
+                MxArray::zeros(&[1, kh, t as i64, hd], Some(DType::BFloat16))?,
+            )
+        } else {
+            cache.ensure_flat_kv_capacity(kh, hd, t, DType::BFloat16)?
+        };
         let q_in = qg.slice_axis(3, 0, hd)?;
         let k_in = k_proj.reshape(&[1, t as i64, kh, hd])?;
         let v_in = v_proj.reshape(&[1, t as i64, kh, hd])?;
-        let fused = if let Some((inv_freq, mscale)) = self.cuda_yarn_params.clone() {
+        let fused = if media {
+            let (cos, sin) = self.rotary_cos_sin_window(base, t)?;
             crate::kernels::qwen4::qk_norm_rope_kv_store_yarn_cuda(
                 &q_in,
                 &k_in,
                 &v_in,
                 &qw,
                 &kw,
-                &inv_freq,
+                None,
+                None,
+                &k_buf,
+                &v_buf,
+                c.rms_norm_eps as f32,
+                c.rope_dims(),
+                1.0,
+                1.0,
+                offset,
+                Some(&cos),
+                Some(&sin),
+            )?
+        } else if let Some((inv_freq, mscale)) = self.cuda_yarn_params.clone() {
+            crate::kernels::qwen4::qk_norm_rope_kv_store_yarn_cuda(
+                &q_in,
+                &k_in,
+                &v_in,
+                &qw,
+                &kw,
+                Some(&inv_freq),
                 None,
                 &k_buf,
                 &v_buf,
@@ -380,6 +429,8 @@ impl Decoder {
                 1.0,
                 mscale,
                 offset,
+                None,
+                None,
             )?
         } else {
             crate::kernels::kv::qk_norm_rope_kv_store(
@@ -401,10 +452,12 @@ impl Decoder {
             return Ok(None);
         };
         let kv_len = offset + t;
-        cache.keys = Some(new_k.clone());
-        cache.values = Some(new_v.clone());
-        cache.flat_kv_rows = Some(kv_len);
-        self.submit_state(&[&new_k, &new_v], submit_context)?;
+        if !ephemeral_kv {
+            cache.keys = Some(new_k.clone());
+            cache.values = Some(new_v.clone());
+            cache.flat_kv_rows = Some(kv_len);
+            self.submit_state(&[&new_k, &new_v], submit_context)?;
+        }
         let _ = nh;
         Ok(Some((q_out, new_k, new_v, kv_len)))
     }
@@ -646,7 +699,6 @@ impl Decoder {
             && (c.num_attention_heads / c.num_key_value_heads) <= 16
             && c.indexer_compress_ratio == 4
             && (1..=512).contains(&(c.indexer_budget / c.indexer_compress_ratio))
-            && !self.has_media_rope()
             && (self.yarn.is_none() || self.cuda_yarn_params.is_some())
             && self.position_override.is_none()
             && dtype == DType::BFloat16
@@ -778,9 +830,18 @@ impl Decoder {
         let (kh, hd) = (c.num_key_value_heads as i64, c.head_dim as i64);
         let k_in = projections.k.reshape(&[1, t as i64, kh, hd])?;
         let v_in = projections.v.reshape(&[1, t as i64, kh, hd])?;
-        let (inv_freq, mscale) = match self.cuda_yarn_params.clone() {
-            Some((inv, ms)) => (Some(inv), ms),
-            None => (None, 1.0f32),
+        let media = !self.in_mtp() && self.has_media_rope();
+        let (inv_freq, mscale, cos_sin) = if media {
+            (None, 1.0f32, Some(self.rotary_cos_sin_window(base, t)?))
+        } else {
+            match self.cuda_yarn_params.clone() {
+                Some((inv, ms)) => (Some(inv), ms, None),
+                None => (None, 1.0f32, None),
+            }
+        };
+        let (cos_tbl, sin_tbl) = match &cos_sin {
+            Some((c, s)) => (Some(c), Some(s)),
+            None => (None, None),
         };
         let Some((q, k_pool_out, v_pool_out, k_scale_out, v_scale_out)) =
             crate::kernels::qwen4::paged_qk_norm_rope_kv_write_cuda(
@@ -803,6 +864,8 @@ impl Decoder {
                 mscale,
                 2 * c.head_dim,
                 0.0,
+                cos_tbl,
+                sin_tbl,
             )?
         else {
             return Ok(None);
@@ -820,22 +883,34 @@ impl Decoder {
         }
 
         // Compress complete 4-token indexer blocks into `index_pool`.
-        let id = c.indexer_head_dim as i64;
-        let tail = cache.index_tail.len();
-        let raw = if tail == 0 {
-            projections.ik.reshape(&[t as i64, id])?
+        // Stateless decision prefill inside `indexer_budget` (`!sparse`) never
+        // reads or persists index keys, so skip compression completely.
+        let skip_indexer_store = self.stateless_decision && !sparse;
+        if skip_indexer_store {
+            cache.index_tail.clear();
         } else {
-            let mut raw = cache.index_tail.clone();
-            raw.push(projections.ik.reshape(&[t as i64, id])?);
-            MxArray::concatenate_many(raw.iter().collect(), Some(0))?
-        };
-        let ratio = c.indexer_compress_ratio;
-        let blocks = (tail + t) / ratio;
-        let used = blocks * ratio;
-        if blocks > 0 {
-            let raw_used = raw.slice_axis(0, 0, used as i64)?;
-            let rotated =
-                if let Some(fast) = self.cuda_compress_index_blocks(&raw_used, i, base - tail)? {
+            if projections.ik.shape_at(2)? == 0 {
+                return Err(Error::from_reason(
+                    "Qwen4 attention window requires non-empty indexer.k_proj",
+                ));
+            }
+            let id = c.indexer_head_dim as i64;
+            let tail = cache.index_tail.len();
+            let raw = if tail == 0 {
+                projections.ik.reshape(&[t as i64, id])?
+            } else {
+                let mut raw = cache.index_tail.clone();
+                raw.push(projections.ik.reshape(&[t as i64, id])?);
+                MxArray::concatenate_many(raw.iter().collect(), Some(0))?
+            };
+            let ratio = c.indexer_compress_ratio;
+            let blocks = (tail + t) / ratio;
+            let used = blocks * ratio;
+            if blocks > 0 {
+                let raw_used = raw.slice_axis(0, 0, used as i64)?;
+                let rotated = if let Some(fast) =
+                    self.cuda_compress_index_blocks(&raw_used, i, base - tail)?
+                {
                     fast
                 } else {
                     let means = raw_used
@@ -856,12 +931,17 @@ impl Decoder {
                     )?
                     .reshape(&[blocks as i64, id])?
                 };
-            let keys = self.append_index_blocks(i, cache, rotated)?;
-            self.submit_state(&[&keys], "qwen4::window::index_keys")?;
+                let keys = self.append_index_blocks(i, cache, rotated)?;
+                self.submit_state(&[&keys], "qwen4::window::index_keys")?;
+            }
+            if self.stateless_decision {
+                cache.index_tail.clear();
+            } else {
+                cache.index_tail = (used..tail + t)
+                    .map(|r| raw.slice_axis(0, r as i64, r as i64 + 1))
+                    .collect::<Result<_>>()?;
+            }
         }
-        cache.index_tail = (used..tail + t)
-            .map(|r| raw.slice_axis(0, r as i64, r as i64 + 1))
-            .collect::<Result<_>>()?;
 
         let use_sparse = sparse && cache.index_blocks > topk;
         let iq_rot = if use_sparse {
@@ -1029,9 +1109,18 @@ impl Decoder {
         let (kh, hd) = (c.num_key_value_heads as i64, c.head_dim as i64);
         let k_in = projections.k.reshape(&[1, 1, kh, hd])?;
         let v_in = projections.v.reshape(&[1, 1, kh, hd])?;
-        let (inv_freq, mscale) = match self.cuda_yarn_params.clone() {
-            Some((inv, ms)) => (Some(inv), ms),
-            None => (None, 1.0f32),
+        let media = !self.in_mtp() && self.has_media_rope();
+        let (inv_freq, mscale, cos_sin) = if media {
+            (None, 1.0f32, Some(self.rotary_cos_sin_window(pos, 1)?))
+        } else {
+            match self.cuda_yarn_params.clone() {
+                Some((inv, ms)) => (Some(inv), ms, None),
+                None => (None, 1.0f32, None),
+            }
+        };
+        let (cos_tbl, sin_tbl) = match &cos_sin {
+            Some((c, s)) => (Some(c), Some(s)),
+            None => (None, None),
         };
         let Some((q, k_pool_out, v_pool_out, k_scale_out, v_scale_out)) =
             crate::kernels::qwen4::paged_qk_norm_rope_kv_write_cuda(
@@ -1054,6 +1143,8 @@ impl Decoder {
                 mscale,
                 2 * c.head_dim,
                 0.0,
+                cos_tbl,
+                sin_tbl,
             )?
         else {
             return Ok(None);
@@ -1253,9 +1344,18 @@ impl Decoder {
         )?;
         let positions: Vec<i32> = (0..rows).map(|j| (base + j) as i32).collect();
         let pos_arr = MxArray::from_int32(&positions, &[rows as i64])?;
-        let (inv_freq, mscale) = match self.cuda_yarn_params.clone() {
-            Some((inv, ms)) => (Some(inv), ms),
-            None => (None, 1.0f32),
+        let media = !self.in_mtp() && self.has_media_rope();
+        let (inv_freq, mscale, cos_sin) = if media {
+            (None, 1.0f32, Some(self.rotary_cos_sin_window(base, rows)?))
+        } else {
+            match self.cuda_yarn_params.clone() {
+                Some((inv, ms)) => (Some(inv), ms, None),
+                None => (None, 1.0f32, None),
+            }
+        };
+        let (cos_tbl, sin_tbl) = match &cos_sin {
+            Some((c, s)) => (Some(c), Some(s)),
+            None => (None, None),
         };
         let Some((q_all, k_pool_out, v_pool_out, k_scale_out, v_scale_out)) =
             crate::kernels::qwen4::paged_qk_norm_rope_kv_write_cuda(
@@ -1278,6 +1378,8 @@ impl Decoder {
                 mscale,
                 2 * c.head_dim,
                 0.0,
+                cos_tbl,
+                sin_tbl,
             )?
         else {
             return Ok(None);
@@ -2249,6 +2351,8 @@ impl Decoder {
                 mscale,
                 2 * c.head_dim,
                 0.0,
+                None,
+                None,
             )?
             .ok_or_else(|| {
                 Error::from_reason(
@@ -2623,6 +2727,8 @@ impl Decoder {
                     mscale,
                     2 * c.head_dim,
                     0.0,
+                    None,
+                    None,
                 )?
                 .ok_or_else(|| {
                     Error::from_reason("Qwen4 CUDA paged_qk_norm_rope_kv_write_cuda(tree) failed")
@@ -2799,7 +2905,7 @@ impl Decoder {
                 &v_in,
                 &qw,
                 &kw,
-                &inv_freq,
+                Some(&inv_freq),
                 Some(&views.depths_i32),
                 &k_buf,
                 &v_buf,
@@ -2808,6 +2914,8 @@ impl Decoder {
                 1.0,
                 mscale,
                 offset,
+                None,
+                None,
             )?
             .ok_or_else(|| {
                 Error::from_reason("Qwen4 CUDA qk_norm_rope_kv_store_yarn_cuda(tree) failed")

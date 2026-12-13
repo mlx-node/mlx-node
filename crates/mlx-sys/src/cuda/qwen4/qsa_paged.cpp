@@ -402,7 +402,7 @@ class Qwen4PagedQkNormRopeKvWriteCuda final : public Primitive {
  public:
   Qwen4PagedQkNormRopeKvWriteCuda(
       Stream stream,
-      bool has_yarn,
+      int rope_mode,
       bool is_nvfp4,
       int Hq,
       int Hkv,
@@ -414,7 +414,7 @@ class Qwen4PagedQkNormRopeKvWriteCuda final : public Primitive {
       float mscale,
       float weight_offset)
       : Primitive(stream),
-        has_yarn_(has_yarn),
+        rope_mode_(rope_mode),
         is_nvfp4_(is_nvfp4),
         Hq_(Hq),
         Hkv_(Hkv),
@@ -442,8 +442,7 @@ class Qwen4PagedQkNormRopeKvWriteCuda final : public Primitive {
     const array& k_pool = inputs[5];
     const array& v_pool = inputs[6];
     const array& slots_raw = inputs[7];
-    const array& pos_raw = inputs[8];
-    const size_t scale_base = has_yarn_ ? 10u : 9u;
+    const size_t scale_base = (rope_mode_ == 0) ? 9u : 10u;
     const array* k_scales_in = is_nvfp4_ ? &inputs[scale_base] : nullptr;
     const array* v_scales_in = is_nvfp4_ ? &inputs[scale_base + 1u] : nullptr;
 
@@ -452,7 +451,12 @@ class Qwen4PagedQkNormRopeKvWriteCuda final : public Primitive {
     if (kp_buf == vp_buf || kp_buf == q_raw.buffer().ptr() ||
         kp_buf == k_raw.buffer().ptr() || kp_buf == v_raw.buffer().ptr() ||
         vp_buf == q_raw.buffer().ptr() || vp_buf == k_raw.buffer().ptr() ||
-        vp_buf == v_raw.buffer().ptr()) {
+        vp_buf == v_raw.buffer().ptr() ||
+        (rope_mode_ == 2 &&
+         (kp_buf == inputs[8].buffer().ptr() ||
+          kp_buf == inputs[9].buffer().ptr() ||
+          vp_buf == inputs[8].buffer().ptr() ||
+          vp_buf == inputs[9].buffer().ptr()))) {
       throw std::invalid_argument(
           "Qwen4PagedQkNormRopeKvWriteCuda: pool buffer aliases input");
     }
@@ -463,7 +467,12 @@ class Qwen4PagedQkNormRopeKvWriteCuda final : public Primitive {
           vs_buf == kp_buf || vs_buf == vp_buf ||
           ks_buf == q_raw.buffer().ptr() || ks_buf == k_raw.buffer().ptr() ||
           ks_buf == v_raw.buffer().ptr() || vs_buf == q_raw.buffer().ptr() ||
-          vs_buf == k_raw.buffer().ptr() || vs_buf == v_raw.buffer().ptr()) {
+          vs_buf == k_raw.buffer().ptr() || vs_buf == v_raw.buffer().ptr() ||
+          (rope_mode_ == 2 &&
+           (ks_buf == inputs[8].buffer().ptr() ||
+            ks_buf == inputs[9].buffer().ptr() ||
+            vs_buf == inputs[8].buffer().ptr() ||
+            vs_buf == inputs[9].buffer().ptr()))) {
         throw std::invalid_argument(
             "Qwen4PagedQkNormRopeKvWriteCuda: scale plane aliases pool or input");
       }
@@ -492,14 +501,32 @@ class Qwen4PagedQkNormRopeKvWriteCuda final : public Primitive {
     array kw = cu::ensure_row_contiguous_aligned<4>(kw_raw, stream(), encoder);
     array slots =
         cu::ensure_row_contiguous_aligned<4>(slots_raw, stream(), encoder);
-    array positions =
-        cu::ensure_row_contiguous_aligned<4>(pos_raw, stream(), encoder);
+    std::optional<array> positions_opt;
+    CUdeviceptr positions_ptr = 0;
     std::optional<array> inv_freq_opt;
     CUdeviceptr inv_freq_ptr = 0;
-    if (has_yarn_) {
-      inv_freq_opt.emplace(
-          cu::ensure_row_contiguous_aligned<4>(inputs[9], stream(), encoder));
-      inv_freq_ptr = reinterpret_cast<CUdeviceptr>(gpu_ptr<void>(*inv_freq_opt));
+    std::optional<array> cos_tbl_opt;
+    std::optional<array> sin_tbl_opt;
+    CUdeviceptr cos_tbl_ptr = 0;
+    CUdeviceptr sin_tbl_ptr = 0;
+    if (rope_mode_ == 2) {
+      cos_tbl_opt.emplace(
+          cu::ensure_row_contiguous_aligned<2>(inputs[8], stream(), encoder));
+      sin_tbl_opt.emplace(
+          cu::ensure_row_contiguous_aligned<2>(inputs[9], stream(), encoder));
+      cos_tbl_ptr = reinterpret_cast<CUdeviceptr>(gpu_ptr<void>(*cos_tbl_opt));
+      sin_tbl_ptr = reinterpret_cast<CUdeviceptr>(gpu_ptr<void>(*sin_tbl_opt));
+    } else {
+      positions_opt.emplace(
+          cu::ensure_row_contiguous_aligned<4>(inputs[8], stream(), encoder));
+      positions_ptr =
+          reinterpret_cast<CUdeviceptr>(gpu_ptr<void>(*positions_opt));
+      if (rope_mode_ == 1) {
+        inv_freq_opt.emplace(
+            cu::ensure_row_contiguous_aligned<4>(inputs[9], stream(), encoder));
+        inv_freq_ptr =
+            reinterpret_cast<CUdeviceptr>(gpu_ptr<void>(*inv_freq_opt));
+      }
     }
 
     const int T = q_in.shape(1);
@@ -530,9 +557,15 @@ class Qwen4PagedQkNormRopeKvWriteCuda final : public Primitive {
     encoder.set_input_array(qw);
     encoder.set_input_array(kw);
     encoder.set_input_array(slots);
-    encoder.set_input_array(positions);
+    if (positions_opt) {
+      encoder.set_input_array(*positions_opt);
+    }
     if (inv_freq_opt) {
       encoder.set_input_array(*inv_freq_opt);
+    }
+    if (cos_tbl_opt) {
+      encoder.set_input_array(*cos_tbl_opt);
+      encoder.set_input_array(*sin_tbl_opt);
     }
     encoder.set_output_array(outputs[0]);
     encoder.set_output_array(outputs[1]);
@@ -543,25 +576,29 @@ class Qwen4PagedQkNormRopeKvWriteCuda final : public Primitive {
     }
 
     const bool w_is_f32 = (qw.dtype() == float32);
-    static constexpr const char* kEntries[2][2][2] = {
+    static constexpr const char* kEntries[2][3][2] = {
         {
-            {"qwen4_paged_qk_norm_rope_kv_write_cuda<false, false, false>",
-             "qwen4_paged_qk_norm_rope_kv_write_cuda<false, false, true>"},
-            {"qwen4_paged_qk_norm_rope_kv_write_cuda<false, true, false>",
-             "qwen4_paged_qk_norm_rope_kv_write_cuda<false, true, true>"},
+            {"qwen4_paged_qk_norm_rope_kv_write_cuda<false, 0, false>",
+             "qwen4_paged_qk_norm_rope_kv_write_cuda<false, 0, true>"},
+            {"qwen4_paged_qk_norm_rope_kv_write_cuda<false, 1, false>",
+             "qwen4_paged_qk_norm_rope_kv_write_cuda<false, 1, true>"},
+            {"qwen4_paged_qk_norm_rope_kv_write_cuda<false, 2, false>",
+             "qwen4_paged_qk_norm_rope_kv_write_cuda<false, 2, true>"},
         },
         {
-            {"qwen4_paged_qk_norm_rope_kv_write_cuda<true, false, false>",
-             "qwen4_paged_qk_norm_rope_kv_write_cuda<true, false, true>"},
-            {"qwen4_paged_qk_norm_rope_kv_write_cuda<true, true, false>",
-             "qwen4_paged_qk_norm_rope_kv_write_cuda<true, true, true>"},
+            {"qwen4_paged_qk_norm_rope_kv_write_cuda<true, 0, false>",
+             "qwen4_paged_qk_norm_rope_kv_write_cuda<true, 0, true>"},
+            {"qwen4_paged_qk_norm_rope_kv_write_cuda<true, 1, false>",
+             "qwen4_paged_qk_norm_rope_kv_write_cuda<true, 1, true>"},
+            {"qwen4_paged_qk_norm_rope_kv_write_cuda<true, 2, false>",
+             "qwen4_paged_qk_norm_rope_kv_write_cuda<true, 2, true>"},
         },
     };
     auto kernel = cu::jit_kernel(
         encoder.device(), qwen4_qsa_paged_source,
-        kEntries[w_is_f32 ? 1 : 0][has_yarn_ ? 1 : 0][is_nvfp4_ ? 1 : 0]);
+        kEntries[w_is_f32 ? 1 : 0][rope_mode_][is_nvfp4_ ? 1 : 0]);
 
-    const float log2_base = (rope_dims_ > 0 && !has_yarn_)
+    const float log2_base = (rope_dims_ > 0 && rope_mode_ == 0)
         ? std::log2(rope_base_)
         : 0.0f;
     const int64_t total_warps =
@@ -587,8 +624,10 @@ class Qwen4PagedQkNormRopeKvWriteCuda final : public Primitive {
     args.append(qw);
     args.append(kw);
     args.append(slots);
-    args.append(positions);
+    args.append<CUdeviceptr>(positions_ptr);
     args.append<CUdeviceptr>(inv_freq_ptr);
+    args.append<CUdeviceptr>(cos_tbl_ptr);
+    args.append<CUdeviceptr>(sin_tbl_ptr);
     args.append(outputs[0]);
     args.append(outputs[1]);
     args.append(outputs[2]);
@@ -622,7 +661,7 @@ class Qwen4PagedQkNormRopeKvWriteCuda final : public Primitive {
   std::vector<Shape> output_shapes(const std::vector<array>& inputs) override {
     const int T = inputs[0].shape(1);
     if (is_nvfp4_) {
-      const size_t scale_base = has_yarn_ ? 10u : 9u;
+      const size_t scale_base = (rope_mode_ == 0) ? 9u : 10u;
       return {
           Shape{1, Hq_, T, 256},
           inputs[5].shape(),
@@ -637,8 +676,8 @@ class Qwen4PagedQkNormRopeKvWriteCuda final : public Primitive {
   bool is_equivalent(const Primitive& other) const override {
     const auto* rhs =
         dynamic_cast<const Qwen4PagedQkNormRopeKvWriteCuda*>(&other);
-    return rhs && has_yarn_ == rhs->has_yarn_ && is_nvfp4_ == rhs->is_nvfp4_ &&
-        Hq_ == rhs->Hq_ && Hkv_ == rhs->Hkv_ &&
+    return rhs && rope_mode_ == rhs->rope_mode_ &&
+        is_nvfp4_ == rhs->is_nvfp4_ && Hq_ == rhs->Hq_ && Hkv_ == rhs->Hkv_ &&
         q_head_stride_ == rhs->q_head_stride_ && eps_ == rhs->eps_ &&
         rope_dims_ == rhs->rope_dims_ && rope_base_ == rhs->rope_base_ &&
         rope_scale_ == rhs->rope_scale_ && mscale_ == rhs->mscale_ &&
@@ -655,7 +694,7 @@ class Qwen4PagedQkNormRopeKvWriteCuda final : public Primitive {
   }
 
  private:
-  bool has_yarn_;
+  int rope_mode_;
   bool is_nvfp4_;
   int Hq_;
   int Hkv_;
@@ -2320,7 +2359,9 @@ extern "C" bool mlx_qwen4_paged_qk_norm_rope_kv_write_cuda(
     mlx_array** out_k_pool,
     mlx_array** out_v_pool,
     mlx_array** out_k_scales,
-    mlx_array** out_v_scales) {
+    mlx_array** out_v_scales,
+    mlx_array* cos_tbl_h,
+    mlx_array* sin_tbl_h) {
   if (out_q) *out_q = nullptr;
   if (out_k_pool) *out_k_pool = nullptr;
   if (out_v_pool) *out_v_pool = nullptr;
@@ -2329,8 +2370,21 @@ extern "C" bool mlx_qwen4_paged_qk_norm_rope_kv_write_cuda(
   try {
     using namespace mlx::core;
     using namespace mlx::core::qwen4_ops;
+    const bool has_cos = (cos_tbl_h != nullptr);
+    const bool has_sin = (sin_tbl_h != nullptr);
+    if (has_cos != has_sin) {
+      return false;
+    }
+    const bool has_cos_sin = has_cos;
+    const bool has_yarn = (inv_freq_h != nullptr);
+    if (has_yarn && has_cos_sin) {
+      return false;
+    }
+    const int rope_mode = has_cos_sin ? 2 : (has_yarn ? 1 : 0);
+
     if (!q_in_h || !k_in_h || !v_in_h || !q_norm_w_h || !k_norm_w_h ||
-        !k_pool_h || !v_pool_h || !slot_mapping_h || !positions_h ||
+        !k_pool_h || !v_pool_h || !slot_mapping_h ||
+        (rope_mode != 2 && !positions_h) ||
         !out_q || !out_k_pool || !out_v_pool ||
         default_device() != Device::gpu ||
         !std::isfinite(eps) || eps < 0.0f ||
@@ -2345,7 +2399,6 @@ extern "C" bool mlx_qwen4_paged_qk_norm_rope_kv_write_cuda(
     const auto& kp = *reinterpret_cast<array*>(k_pool_h);
     const auto& vp = *reinterpret_cast<array*>(v_pool_h);
     const auto& slots = *reinterpret_cast<array*>(slot_mapping_h);
-    const auto& pos = *reinterpret_cast<array*>(positions_h);
 
     const bool is_nvfp4 = (kp.dtype() == uint8);
     const bool w_ok = (qw.dtype() == kw.dtype()) &&
@@ -2355,7 +2408,7 @@ extern "C" bool mlx_qwen4_paged_qk_norm_rope_kv_write_cuda(
         : (kp.dtype() == bfloat16 && vp.dtype() == bfloat16);
     if (qa.dtype() != bfloat16 || ka.dtype() != bfloat16 ||
         va.dtype() != bfloat16 || !w_ok || !pool_dtype_ok ||
-        slots.dtype() != int32 || pos.dtype() != int32) {
+        slots.dtype() != int32) {
       return false;
     }
     const int expected_pool_d = is_nvfp4 ? 128 : 256;
@@ -2400,29 +2453,48 @@ extern "C" bool mlx_qwen4_paged_qk_norm_rope_kv_write_cuda(
       }
       return false;
     };
-    if (!kv_ok(ka) || !kv_ok(va) || slots.ndim() != 1 || slots.shape(0) != T ||
-        pos.ndim() != 1 || pos.shape(0) != T) {
+    if (!kv_ok(ka) || !kv_ok(va) || slots.ndim() != 1 || slots.shape(0) != T) {
       return false;
     }
     if (rope_dims < 0 || rope_dims > 256 || (rope_dims & 1) != 0) {
       return false;
     }
 
-    const bool has_yarn = (inv_freq_h != nullptr);
-    std::vector<array> inputs{qa, ka, va, qw, kw, kp, vp, slots, pos};
-    if (has_yarn) {
-      if (rope_dims < 2 || !(mscale > 0.0f) || !std::isfinite(mscale)) {
+    std::vector<array> inputs{qa, ka, va, qw, kw, kp, vp, slots};
+    if (rope_mode == 2) {
+      if (rope_dims < 2) {
         return false;
       }
-      const auto& inv_freq = *reinterpret_cast<array*>(inv_freq_h);
-      if (inv_freq.dtype() != float32 || inv_freq.ndim() != 1 ||
-          inv_freq.shape(0) != rope_dims / 2) {
+      const auto& cos_tbl = *reinterpret_cast<array*>(cos_tbl_h);
+      const auto& sin_tbl = *reinterpret_cast<array*>(sin_tbl_h);
+      if (cos_tbl.dtype() != bfloat16 || sin_tbl.dtype() != bfloat16 ||
+          cos_tbl.ndim() != 2 || sin_tbl.ndim() != 2 ||
+          cos_tbl.shape(0) != T || cos_tbl.shape(1) != rope_dims / 2 ||
+          sin_tbl.shape() != cos_tbl.shape()) {
         return false;
       }
-      inputs.push_back(inv_freq);
+      inputs.push_back(cos_tbl);
+      inputs.push_back(sin_tbl);
     } else {
-      if (rope_dims > 0 && (!(rope_base > 0.0f) || !std::isfinite(rope_base))) {
+      const auto& pos = *reinterpret_cast<array*>(positions_h);
+      if (pos.dtype() != int32 || pos.ndim() != 1 || pos.shape(0) != T) {
         return false;
+      }
+      inputs.push_back(pos);
+      if (rope_mode == 1) {
+        if (rope_dims < 2 || !(mscale > 0.0f) || !std::isfinite(mscale)) {
+          return false;
+        }
+        const auto& inv_freq = *reinterpret_cast<array*>(inv_freq_h);
+        if (inv_freq.dtype() != float32 || inv_freq.ndim() != 1 ||
+            inv_freq.shape(0) != rope_dims / 2) {
+          return false;
+        }
+        inputs.push_back(inv_freq);
+      } else {
+        if (rope_dims > 0 && (!(rope_base > 0.0f) || !std::isfinite(rope_base))) {
+          return false;
+        }
       }
     }
 
@@ -2450,7 +2522,7 @@ extern "C" bool mlx_qwen4_paged_qk_norm_rope_kv_write_cuda(
         std::move(out_shapes),
         std::move(out_dtypes),
         std::make_shared<Qwen4PagedQkNormRopeKvWriteCuda>(
-            stream, has_yarn, is_nvfp4, Hq, Hkv, eff_q_head_stride, eps,
+            stream, rope_mode, is_nvfp4, Hq, Hkv, eff_q_head_stride, eps,
             rope_dims, rope_base, rope_scale, mscale, weight_offset),
         std::move(inputs));
     *out_q = reinterpret_cast<mlx_array*>(new array(std::move(outputs[0])));
@@ -3079,7 +3151,9 @@ extern "C" bool mlx_qwen4_paged_qk_norm_rope_kv_write_cuda(
     mlx_array** out_k_pool,
     mlx_array** out_v_pool,
     mlx_array** out_k_scales,
-    mlx_array** out_v_scales) {
+    mlx_array** out_v_scales,
+    mlx_array* cos_tbl_h,
+    mlx_array* sin_tbl_h) {
   if (out_q) *out_q = nullptr;
   if (out_k_pool) *out_k_pool = nullptr;
   if (out_v_pool) *out_v_pool = nullptr;
@@ -3089,7 +3163,7 @@ extern "C" bool mlx_qwen4_paged_qk_norm_rope_kv_write_cuda(
   (void)k_pool_h; (void)v_pool_h; (void)k_scales_h; (void)v_scales_h;
   (void)slot_mapping_h; (void)positions_h; (void)inv_freq_h; (void)eps;
   (void)rope_dims; (void)rope_base; (void)rope_scale; (void)mscale;
-  (void)q_head_stride; (void)weight_offset;
+  (void)q_head_stride; (void)weight_offset; (void)cos_tbl_h; (void)sin_tbl_h;
   return false;
 }
 

@@ -130,8 +130,7 @@ impl Decoder {
     }
 
     /// Whether Metal native tiled QSA prefill can serve media/M-RoPE turns on
-    /// this decoder (Metal explicit rotary tables support M-RoPE, unlike CUDA's
-    /// paged QSA path which requires `!self.has_media_rope()`).
+    /// this decoder (Metal explicit rotary tables support M-RoPE).
     ///
     /// Config geometry and `activation_bf16` are enforced inside
     /// `memory::prefill_scratch_with_tiled`.
@@ -140,6 +139,12 @@ impl Decoder {
             && crate::engine::persistence::compiled_forward_backend_available()
             && (self.paged.as_ref().is_some_and(|a| a.block_size() == 32) || self.ssd_kv.is_some())
             && super::super::memory::metal_tiled_qsa_native_supported(&self.config)
+    }
+
+    /// Whether CUDA paged BF16 QSA prefill can serve media/M-RoPE turns on
+    /// this decoder via explicit `(cos_tbl, sin_tbl)` rotary tables.
+    pub fn cuda_media_tiled_qsa_eligible(&self) -> bool {
+        super::super::cuda_qwen4_fast_enabled() && self.can_use_cuda_paged_qsa(DType::BFloat16)
     }
 
     /// The rows of a prefill pass that starts after `history_len` tokens.
@@ -152,7 +157,9 @@ impl Decoder {
     pub fn prefill_rows_at(&self, history_len: usize) -> usize {
         self.prefill_rows_at_mode(
             history_len,
-            !self.has_media_rope() || self.metal_media_tiled_qsa_eligible(),
+            !self.has_media_rope()
+                || self.metal_media_tiled_qsa_eligible()
+                || self.cuda_media_tiled_qsa_eligible(),
         )
     }
 
@@ -217,7 +224,8 @@ impl Decoder {
         let allow_tiled = !self.has_media_rope()
             || total_tokens <= self.config.indexer_budget
             || cuda_flat_tiled
-            || self.metal_media_tiled_qsa_eligible();
+            || self.metal_media_tiled_qsa_eligible()
+            || self.cuda_media_tiled_qsa_eligible();
         if allow_tiled {
             return self.prefill_rows_at_mode(history_len, true);
         }
@@ -2227,12 +2235,8 @@ impl Decoder {
         let single_chunk = !tokens.is_empty() && tokens.len() <= first_window;
         if !self.has_kv_pool() {
             let single_stateless = single_chunk && tokens.len() > 1;
-            if !(single_stateless && self.has_media_rope()) {
-                self.pre_reserve_flat_kv_for_prefill_with_extra(
-                    tokens.len(),
-                    0,
-                    tokens.len() > self.config.indexer_budget || !single_stateless,
-                )?;
+            if !single_stateless {
+                self.pre_reserve_flat_kv_for_prefill_with_extra(tokens.len(), 0, true)?;
             }
         }
         let prev_stateless = self.stateless_decision;

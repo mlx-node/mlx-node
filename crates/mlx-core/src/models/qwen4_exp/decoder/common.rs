@@ -1142,15 +1142,13 @@ impl Decoder {
             || effective_end > self.config.indexer_budget
             || paged_needs_indexer;
         // During stateless decision prefill (single-chunk or final chunk) with
-        // `!need_indexer_q` (so `!sparse`), `!use_cuda_paged` (since CUDA paged
-        // prefill reshapes `projections.ik` unconditionally), and non-F32
-        // activations (so `attention_window` always handles the pass), indexer
-        // keys are never read by this chunk or any subsequent chunk/decode step.
+        // `!need_indexer_q` (so `!sparse`) and non-F32 activations (so
+        // `attention_window` always handles the pass, including CUDA paged),
+        // indexer keys are never read by this chunk or any subsequent
+        // chunk/decode step.
         let dtype = x.dtype()?;
-        let use_cuda_paged = self.can_use_cuda_paged_qsa(dtype);
         let need_indexer_k = !(self.stateless_decision
             && !need_indexer_q
-            && !use_cuda_paged
             && self.position_override.is_none()
             && dtype != DType::Float32);
         self.attention_projections_with_indexer(x, i, need_indexer_q, need_indexer_k)
