@@ -795,3 +795,269 @@ fn clef2_plan_pool_initial_blocks_headroom_and_fallback() {
         None
     );
 }
+
+#[test]
+fn clef2_paged_pool_eligible_requires_bf16_and_native_metal_tiled_qsa() {
+    use mlx_core::models::qwen4_exp::{clef::clef2_paged_pool_eligible, flash_next_config};
+
+    let mut c35b = compact_35b_config();
+    c35b.kv_format = KvFormat::Bf16;
+    c35b.activation_bf16 = true;
+
+    // FP16 / FP32 checkpoints (`activation_bf16 == false` or `embedding_is_bf16 == false`)
+    // must stay on flat KV so activations/KV are never silently rounded to BF16.
+    assert!(
+        !clef2_paged_pool_eligible(&c35b, false),
+        "non-BF16 embedding must not attach BF16 paged pool"
+    );
+    {
+        let mut non_bf16_act = c35b.clone();
+        non_bf16_act.activation_bf16 = false;
+        assert!(
+            !clef2_paged_pool_eligible(&non_bf16_act, true),
+            "activation_bf16 == false must not attach BF16 paged pool"
+        );
+        assert!(!clef2_paged_pool_eligible(&non_bf16_act, false));
+    }
+
+    // Non-BF16 KV formats are rejected by Clef-2's BF16 paged pool gate.
+    for fmt in [KvFormat::Int8, KvFormat::Nvfp4] {
+        let mut c = c35b.clone();
+        c.kv_format = fmt;
+        assert!(
+            !clef2_paged_pool_eligible(&c, true),
+            "non-BF16 kv_format ({fmt:?}) must not attach Clef-2 BF16 paged pool"
+        );
+    }
+
+    // Non-tiled head/indexer geometries must stay on flat KV because Metal 4
+    // MPP tiled QSA would not fire for them.
+    for (label, mutate) in [
+        (
+            "num_attention_heads=8",
+            (|c: &mut mlx_core::models::qwen4_exp::config::Config| c.num_attention_heads = 8)
+                as fn(&mut mlx_core::models::qwen4_exp::config::Config),
+        ),
+        ("num_key_value_heads=4", |c| c.num_key_value_heads = 4),
+        ("head_dim=128", |c| c.head_dim = 128),
+        ("indexer_compress_ratio=8", |c| c.indexer_compress_ratio = 8),
+        ("indexer_n_heads=2", |c| c.indexer_n_heads = 2),
+        ("indexer_head_dim=64", |c| c.indexer_head_dim = 64),
+    ] {
+        let mut c = c35b.clone();
+        mutate(&mut c);
+        assert!(
+            !clef2_paged_pool_eligible(&c, true),
+            "unsupported tiled QSA geometry ({label}) must not attach Clef-2 paged pool"
+        );
+    }
+
+    // Native Metal tiled QSA unavailable -> must stay on flat KV even for BF16 35B geometry.
+    assert!(
+        !memory::with_metal_qsa_native_supported(Some(false), || {
+            clef2_paged_pool_eligible(&c35b, true)
+        }),
+        "missing native Metal tiled QSA kernel support must stay on flat KV"
+    );
+
+    // BF16 Qwen4-35B (16H) and Flash-Next (24H) geometry on Metal without CUDA.
+    let mut c_fn = flash_next_config();
+    c_fn.kv_format = KvFormat::Bf16;
+    c_fn.activation_bf16 = true;
+    let metal_only =
+        mlx_core::accelerator::host_has_metal() && !mlx_core::accelerator::cuda_ops_available();
+    if metal_only {
+        assert!(
+            clef2_paged_pool_eligible(&c35b, true),
+            "BF16 Qwen4-35B geometry must be eligible on Metal"
+        );
+        assert!(
+            clef2_paged_pool_eligible(&c_fn, true),
+            "BF16 Flash-Next geometry must be eligible on Metal"
+        );
+    } else {
+        assert!(!clef2_paged_pool_eligible(&c35b, true));
+        assert!(!clef2_paged_pool_eligible(&c_fn, true));
+    }
+}
+
+/// Verify Clef-2 pre-reserves prompt pages up front and transparently falls
+/// back to flat KV for a single request when paged pool growth is refused:
+/// 1. Multi-block sparse prompt against a 1-block initial pool with injected
+///    grow refusal succeeds on flat KV with exact reference parity, leaks 0
+///    blocks, and restores `decoder.paged`.
+/// 2. An error during the flat-KV fallback still restores `decoder.paged` and
+///    leaks 0 blocks.
+/// 3. A subsequent short 1-block prompt still runs on the restored paged pool.
+/// 4. Clearing the grow refusal allows a multi-block prompt to grow the pool
+///    up front and run on paged KV with exact parity and 0 leaked blocks.
+#[test]
+fn clef2_prefill_decision_paged_grow_refusal_falls_back_to_flat_kv_and_restores_pool() {
+    use mlx_core::models::qwen4_exp::clef::prefill_decision_with_paged_fallback_for_test;
+
+    let _host = memory::scoped_fixture_host();
+    let (_dir, gguf_path) = build_metal_single_pass_fixture();
+    let mut inner = open_direct_metal_inner(&gguf_path, 32);
+    inner.decoder.prefill_window_pin = None;
+    let config = (*inner.decoder.config).clone();
+
+    let tokens_96: Vec<u32> = (1u32..=96).map(|t| (t * 7 + 3) % 61 + 1).collect();
+    let tokens_32: Vec<u32> = (1u32..=32).map(|t| (t * 5 + 1) % 61 + 1).collect();
+
+    let compute_flat_ref = |decoder: &mut mlx_core::models::qwen4_exp::decoder::Decoder,
+                            tokens: &[u32]|
+     -> Vec<f32> {
+        decoder.paged = None;
+        decoder.reset();
+        decoder.prefill_chunk_size = 128;
+        let _ = decoder.prefill_chunk(tokens, None, false).unwrap();
+        let ref_stream =
+            MxArray::concatenate_many(decoder.last_chunk_hidden.iter().collect(), Some(1)).unwrap();
+        let ref_mixed = decoder
+            .hyper_rows(
+                &ref_stream,
+                "hyper_connection_mixer",
+                "output_hc",
+                false,
+                None,
+            )
+            .unwrap()
+            .0;
+        MxArray::eval_arrays(&[&ref_mixed]).unwrap();
+        let vals = f32s(&ref_mixed);
+        decoder.reset();
+        vals
+    };
+
+    let ref_96 = compute_flat_ref(&mut inner.decoder, &tokens_96);
+    let ref_32 = compute_flat_ref(&mut inner.decoder, &tokens_32);
+
+    // Attach a 1-block initial pool (max 8 blocks) and inject a pool grow refusal.
+    let mut adapter = paged::create_with_blocks(&config, 1, 8).unwrap();
+    adapter.set_grow_to_override(Some(Arc::new(|_pool, _target| {
+        Err("injected Clef-2 pool grow refusal".to_string())
+    })));
+    inner.decoder.paged = Some(adapter);
+    inner.decoder.prefill_chunk_size = 32;
+
+    let assert_pool_clean = |decoder: &mlx_core::models::qwen4_exp::decoder::Decoder,
+                             expected_total: u32,
+                             ctx: &str| {
+        let adapter = decoder
+            .paged
+            .as_ref()
+            .unwrap_or_else(|| panic!("{ctx}: decoder.paged must be restored"));
+        let telem = adapter.block_telemetry().unwrap();
+        assert_eq!(
+            telem.total_blocks, expected_total,
+            "{ctx}: unexpected total_blocks"
+        );
+        assert_eq!(
+            telem.allocated_blocks, 0,
+            "{ctx}: leaked paged blocks (allocated={}, free={}/{})",
+            telem.allocated_blocks, telem.free_blocks, telem.total_blocks
+        );
+        assert_eq!(
+            telem.free_blocks, expected_total,
+            "{ctx}: free block count mismatch"
+        );
+        assert_eq!(
+            adapter.num_allocated_blocks(),
+            0,
+            "{ctx}: active block_table still holds blocks"
+        );
+        assert!(
+            adapter.active_seq_id().is_none(),
+            "{ctx}: active_seq_id must be cleared after cleanup"
+        );
+    };
+
+    // 1. Multi-block prompt (3 blocks > 1-block pool) triggers grow refusal ->
+    //    transparent per-request flat-KV fallback with exact reference parity.
+    let (got_96, used_fallback_1) =
+        prefill_decision_with_paged_fallback_for_test(&mut inner.decoder, 1, &tokens_96).unwrap();
+    assert!(
+        used_fallback_1,
+        "grow refusal on 96-token prompt must fall back to flat KV"
+    );
+    let vals_96 = f32s(&got_96);
+    assert_eq!(vals_96.len(), ref_96.len());
+    let max_err_96 = vals_96
+        .iter()
+        .zip(&ref_96)
+        .map(|(a, b)| (a - b).abs())
+        .fold(0.0f32, f32::max);
+    assert!(
+        max_err_96 < 2e-2,
+        "flat-KV fallback drifted from reference: max_err={max_err_96}"
+    );
+    assert_pool_clean(&inner.decoder, 1, "after_grow_refusal_fallback");
+
+    // 2. Error during flat-KV fallback must still restore `decoder.paged` and leak 0 blocks.
+    let mut bad_tokens_96 = tokens_96.clone();
+    bad_tokens_96[40] = (config.vocab_size as u32) + 77;
+    let err = prefill_decision_with_paged_fallback_for_test(&mut inner.decoder, 2, &bad_tokens_96);
+    assert!(
+        err.is_err(),
+        "out-of-vocab prompt during flat-KV fallback must return Err"
+    );
+    assert_pool_clean(&inner.decoder, 1, "after_fallback_error");
+
+    // 3. Subsequent short 1-block prompt still benefits from the restored paged pool.
+    let (got_32, used_fallback_3) =
+        prefill_decision_with_paged_fallback_for_test(&mut inner.decoder, 3, &tokens_32).unwrap();
+    assert!(
+        !used_fallback_3,
+        "short 32-token prompt must run on the restored 1-block paged pool"
+    );
+    let vals_32 = f32s(&got_32);
+    assert_eq!(vals_32.len(), ref_32.len());
+    let max_err_32 = vals_32
+        .iter()
+        .zip(&ref_32)
+        .map(|(a, b)| (a - b).abs())
+        .fold(0.0f32, f32::max);
+    assert!(
+        max_err_32 < 2e-2,
+        "post-fallback paged request drifted from reference: max_err={max_err_32}"
+    );
+    assert_pool_clean(&inner.decoder, 1, "after_short_paged_request");
+
+    // 4. Clearing the grow refusal lets pre-reserve grow the pool and serve
+    //    the 96-token prompt on paged KV with 0 leaked blocks.
+    inner
+        .decoder
+        .paged
+        .as_mut()
+        .unwrap()
+        .set_grow_to_override(None);
+    let (got_96_paged, used_fallback_4) =
+        prefill_decision_with_paged_fallback_for_test(&mut inner.decoder, 4, &tokens_96).unwrap();
+    assert!(
+        !used_fallback_4,
+        "96-token prompt must use paged KV once pool growth is permitted"
+    );
+    let vals_96_paged = f32s(&got_96_paged);
+    let max_err_96_paged = vals_96_paged
+        .iter()
+        .zip(&ref_96)
+        .map(|(a, b)| (a - b).abs())
+        .fold(0.0f32, f32::max);
+    assert!(
+        max_err_96_paged < 2e-2,
+        "grown paged request drifted from reference: max_err={max_err_96_paged}"
+    );
+    let grown_total = inner
+        .decoder
+        .paged
+        .as_ref()
+        .unwrap()
+        .block_telemetry()
+        .unwrap()
+        .total_blocks;
+    assert!(
+        grown_total >= 3,
+        "pool should have grown to at least 3 blocks (got {grown_total})"
+    );
+    assert_pool_clean(&inner.decoder, grown_total, "after_grown_paged_request");
+}

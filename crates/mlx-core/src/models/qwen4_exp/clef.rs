@@ -1,7 +1,8 @@
 //! Clef-2 uses only the Qwen4 trunk. The vocabulary table supplies lexical
 //! features for the joint head and is never projected over the prompt.
-use super::{decoder::Decoder, load_plan, media, memory, weights::Store};
+use super::{config, decoder::Decoder, load_plan, media, memory, weights::Store};
 use crate::{
+    array::MxArray,
     model_thread::{ModelThread, ResponseTx},
     models::clef::{check_cancel, encoding, head::JointHead, tokenizer},
     stream::{Stream, StreamContext},
@@ -23,6 +24,31 @@ const CLEF2_POOL_DESIRED_INITIAL_BLOCKS: u32 = 128;
 /// Minimum useful BF16 paged KV pool runway (~10 MiB); below this headroom,
 /// Clef-2 falls back cleanly to flat KV.
 const CLEF2_POOL_MIN_RUNWAY_BLOCKS: u32 = 16;
+
+/// Whether Clef-2 should attach a Metal BF16 paged KV pool for `config`.
+///
+/// Only attaches when Metal 4 MPP / SIMD tiled paged QSA will actually fire
+/// with exact BF16 precision (`decoder/attention_window/mod.rs`):
+/// - Metal host without CUDA
+/// - BF16 KV format, BF16 activations, and BF16 token embedding (so FP16 and
+///   FP32 checkpoints stay on flat KV and are never silently rounded to BF16)
+/// - Supported 32-token pool and tiled QSA head/indexer geometry
+/// - Native Metal tiled QSA kernel support on the active device/metallib
+pub fn clef2_paged_pool_eligible(config: &config::Config, embedding_is_bf16: bool) -> bool {
+    crate::accelerator::host_has_metal()
+        && !crate::accelerator::cuda_ops_available()
+        && config.kv_format == crate::transformer::KvFormat::Bf16
+        && config.activation_bf16
+        && embedding_is_bf16
+        && matches!(config.num_attention_heads, 16 | 24)
+        && config.num_key_value_heads == 2
+        && config.head_dim == 256
+        && config.indexer_compress_ratio == 4
+        && config.indexer_n_heads == 4
+        && config.indexer_head_dim == 128
+        && super::paged::supports_pool_config(config)
+        && super::memory::metal_tiled_qsa_native_supported(config)
+}
 
 /// Size Clef-2's upfront BF16 paged KV pool blocks against available device
 /// headroom. Returns `None` when headroom cannot cover the minimum runway so
@@ -876,15 +902,17 @@ impl State {
         )?;
         decoder.weights.prepare_hot()?;
         decoder.weights.prepare_post_hot_banks()?;
-        // Attach a single-sequence BF16 paged KV pool on Metal so multi-chunk
-        // multimodal prefill routes through Metal 4 MPP Tiled QSA with exact
-        // BF16 KV precision and full chunk sizes. On CUDA, `can_use_cuda_paged_qsa`
-        // rejects M-RoPE (`has_media_rope()`), so keeping flat BF16 KV on CUDA
-        // lets `cuda_flat_sdpa` run tiled sparse QSA for both text and vision.
-        let pool_guard = if crate::accelerator::host_has_metal()
-            && !crate::accelerator::cuda_ops_available()
-            && super::paged::supports_pool_config(&decoder.config)
-        {
+        // Attach a single-sequence BF16 paged KV pool on Metal only when BF16
+        // activations and native Metal 4 MPP Tiled QSA are active, so multi-chunk
+        // multimodal prefill gets exact BF16 KV precision and full chunk sizes
+        // while FP16/FP32 or non-tiled checkpoints stay on flat KV. On CUDA,
+        // `can_use_cuda_paged_qsa` rejects M-RoPE (`has_media_rope()`), so
+        // keeping flat BF16 KV on CUDA lets `cuda_flat_sdpa` run tiled sparse
+        // QSA for both text and vision.
+        let pool_guard = if clef2_paged_pool_eligible(
+            &decoder.config,
+            decoder.weights.embedding_is_bf16(),
+        ) {
             let max_blocks = limit.div_ceil(32).max(1);
             let layout = load_plan::flash_next_layout(&decoder.config);
             let bytes_per_block = layout.page_bytes();
@@ -1187,58 +1215,138 @@ impl State {
         if self.next_seq_id == 0 {
             self.next_seq_id = 1;
         }
-        if let Some(adapter) = self.decoder.paged.as_mut()
-            && let Err(err) = adapter.reset_for_new_request(seq_id)
-        {
-            super::paged::drain_paged_writes_before_release(adapter);
-            let _ = adapter.release_request();
-            self.decoder.cancelled = None;
-            self.decoder.reset();
-            return Err(Error::from_reason(err));
-        }
-
-        let prefill_and_head = (|| -> Result<Vec<Vec<f64>>> {
-            let hidden = self
-                .decoder
-                .prefill_decision(&record.input_ids, media.as_ref())?;
-            check_cancel(&cancelled)?;
-            let key = self.decoder.key("lm_head.weight", "output.weight");
-            self.head.forward_with_rows(&hidden, &record, |ids| {
-                let ids: Vec<_> = ids.iter().map(|&id| id as usize).collect();
-                self.decoder.weights.lookup_rows(&key, &ids)
-            })
-        })();
-
-        let probabilities = match prefill_and_head {
-            Ok(ok) => ok,
-            Err(err) => {
-                if let Some(adapter) = self.decoder.paged.as_mut() {
-                    super::paged::drain_paged_writes_before_release(adapter);
-                    let _ = adapter.release_request();
-                }
-                self.decoder.cancelled = None;
-                self.decoder.reset();
-                return Err(err);
-            }
-        };
-
-        // `head.forward_with_rows` evaluated `probabilities.to_float32()`,
-        // draining `Stream::generation()`. Release the paged sequence and
-        // reset `decoder` once before building the response.
-        let release_res = if let Some(adapter) = self.decoder.paged.as_mut() {
-            if !adapter.pending_pool_write_arrays_for_eval().is_empty() {
-                super::paged::drain_paged_writes_before_release(adapter);
-            }
-            adapter.release_request()
-        } else {
-            Ok(0)
-        };
-        self.decoder.cancelled = None;
-        self.decoder.reset();
-        release_res.map_err(Error::from_reason)?;
+        // `head.forward_with_rows` evaluates `probabilities.to_float32()`,
+        // draining `Stream::generation()` before `run_decision_with_paged_fallback`
+        // releases the paged sequence and resets `decoder` once.
+        let probabilities = run_decision_with_paged_fallback(
+            &mut self.decoder,
+            seq_id,
+            &record.input_ids,
+            media.as_ref(),
+            |decoder, hidden| {
+                check_cancel(&cancelled)?;
+                let key = decoder.key("lm_head.weight", "output.weight");
+                self.head.forward_with_rows(&hidden, &record, |ids| {
+                    let ids: Vec<_> = ids.iter().map(|&id| id as usize).collect();
+                    decoder.weights.lookup_rows(&key, &ids)
+                })
+            },
+        )?;
         check_cancel(&cancelled)?;
         encoding::response(&record, probabilities)
     }
+}
+
+/// Run a Clef-2 decision prefill + caller continuation against `decoder`,
+/// pre-reserving the full prompt's paged blocks before `prefill_decision` when
+/// a paged KV pool is attached.
+///
+/// If reserving or growing capacity for `input_ids.len()` is refused, releases
+/// any active request cleanly, logs a warning, temporarily parks
+/// `decoder.paged` so THIS request runs transparently on flat KV, and ALWAYS
+/// restores `decoder.paged` in cleanup (on both `Ok` and `Err`).
+fn run_decision_with_paged_fallback<T, F>(
+    decoder: &mut Decoder,
+    seq_id: u32,
+    input_ids: &[u32],
+    media: Option<&media::Prepared>,
+    on_hidden: F,
+) -> Result<T>
+where
+    F: FnOnce(&mut Decoder, MxArray) -> Result<T>,
+{
+    let mut parked_paged = None;
+    if let Some(adapter) = decoder.paged.as_mut() {
+        let reserve_res = adapter.reset_for_new_request(seq_id).and_then(|()| {
+            let total_tokens = u32::try_from(input_ids.len()).map_err(|_| {
+                format!(
+                    "prompt length {} exceeds paged cache token limit",
+                    input_ids.len()
+                )
+            })?;
+            adapter.allocate_suffix_blocks(total_tokens)?;
+            Ok(())
+        });
+        if let Err(err) = reserve_res {
+            if !adapter.pending_pool_write_arrays_for_eval().is_empty() {
+                super::paged::drain_paged_writes_before_release(adapter);
+            }
+            let _ = adapter.release_request();
+            tracing::warn!(
+                "Clef-2 paged pool growth refused for {} tokens ({err}); falling back to flat KV for this request",
+                input_ids.len()
+            );
+            parked_paged = decoder.paged.take();
+        }
+    }
+
+    struct RestorePaged<'a> {
+        decoder: &'a mut Decoder,
+        parked: Option<crate::transformer::paged_kv_cache_adapter::PagedKVCacheAdapter>,
+    }
+    impl Drop for RestorePaged<'_> {
+        fn drop(&mut self) {
+            if let Some(parked) = self.parked.take() {
+                self.decoder.paged = Some(parked);
+            }
+        }
+    }
+    let mut guard = RestorePaged {
+        decoder,
+        parked: parked_paged,
+    };
+
+    let outcome = (|| -> Result<T> {
+        let hidden = guard.decoder.prefill_decision(input_ids, media)?;
+        on_hidden(guard.decoder, hidden)
+    })();
+
+    let release_res = match &outcome {
+        Ok(_) => {
+            if let Some(adapter) = guard.decoder.paged.as_mut() {
+                if !adapter.pending_pool_write_arrays_for_eval().is_empty() {
+                    super::paged::drain_paged_writes_before_release(adapter);
+                }
+                adapter.release_request()
+            } else {
+                Ok(0)
+            }
+        }
+        Err(_) => {
+            if let Some(adapter) = guard.decoder.paged.as_mut() {
+                super::paged::drain_paged_writes_before_release(adapter);
+                let _ = adapter.release_request();
+            }
+            Ok(0)
+        }
+    };
+    if let Some(parked) = guard.parked.take() {
+        guard.decoder.paged = Some(parked);
+    }
+    guard.decoder.cancelled = None;
+    guard.decoder.reset();
+    drop(guard);
+
+    let value = outcome?;
+    release_res.map_err(Error::from_reason)?;
+    Ok(value)
+}
+
+#[cfg(feature = "test-hooks")]
+#[doc(hidden)]
+pub fn prefill_decision_with_paged_fallback_for_test(
+    decoder: &mut Decoder,
+    seq_id: u32,
+    input_ids: &[u32],
+) -> Result<(MxArray, bool)> {
+    let mut used_flat_fallback = false;
+    let hidden =
+        run_decision_with_paged_fallback(decoder, seq_id, input_ids, None, |dec, hidden| {
+            used_flat_fallback = dec.paged.is_none();
+            MxArray::eval_arrays(&[&hidden])?;
+            Ok(hidden)
+        })?;
+    Ok((hidden, used_flat_fallback))
 }
 
 #[cfg(feature = "test-hooks")]
