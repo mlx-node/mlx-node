@@ -530,6 +530,7 @@ function OnePasswordFill({ time }: { time: number }): ReactElement {
                       picker={pickerModel(page, HARBOR_MATCH)}
                       open={false}
                       onOpenChange={NOOP}
+                      onPress={NOOP}
                       onPick={NOOP}
                       mac
                       search={null}

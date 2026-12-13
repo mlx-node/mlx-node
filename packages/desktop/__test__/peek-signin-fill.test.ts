@@ -31,6 +31,7 @@ import {
   FRAME_ANSWER_MS,
   FRAME_CLEAR_CHANNEL,
   FRAME_FILL_CHANNEL,
+  type FrameField,
   type FrameFill,
   type FrameForms,
   isPeekCode,
@@ -321,6 +322,7 @@ function setup(helper?: (request: HelperRequest, cancel?: AbortSignal) => Promis
     push: (snapshot) => {
       pushed.push(structuredClone(snapshot));
     },
+    pushField: () => {},
     log: (line) => {
       logs.push(line);
     },
@@ -1161,6 +1163,170 @@ describe('the one-time code grant', () => {
     s.signin.report(s.guest, s.frame, LOGIN);
     expect(await grantOf(s)).toBeNull();
   });
+
+  it("fills the code the page sends to any code form on the login's site, whatever the line names", async () => {
+    // Password and code on one page: the line still says filled when the person moves to the code field.
+    const mixed = setup();
+    mixed.signin.report(mixed.guest, mixed.frame, { ...LOGIN, code: true, codeLength: 6 });
+    expect((await loginFill(mixed)).kind).toBe('filled');
+    expect(flowOf(mixed)?.phase).toBe('filled');
+    expect(await codeFill(mixed, mixed.frame, { frame: 'f1' })).toEqual({ kind: 'filled', filled: ['one-time code'] });
+    expect(fillsOf(mixed.frame).at(-1)).toMatchObject({ target: 'code', code: CODE });
+
+    // Two code forms on the login's site: the code prompt names the first, the person focused the other.
+    const { s } = await filledThenCode();
+    const second = fakeFrame('c2', 'https://github.com', false);
+    s.signin.report(s.guest, second, CODE_FORM);
+    s.signin.submitted(7, 'f1');
+    s.signin.report(s.guest, s.frame, NONE_FORMS);
+    expect(flowOf(s)).toMatchObject({ phase: 'code', frame: 'c1' });
+    expect(await codeFill(s, second, { frame: 'c2' })).toEqual({ kind: 'filled', filled: ['one-time code'] });
+  });
+
+  it('refuses for no grant before it asks 1Password or changes the line, so the page asks the person instead', async () => {
+    const { s, frame } = await filledThenCode();
+    expect(await codeFill(s, frame)).toEqual({ kind: 'filled', filled: ['one-time code'] });
+    vi.advanceTimersByTime(PUSH_DEBOUNCE_MS);
+    const shown = flowOf(s);
+    expect(shown?.phase).toBe('code-filled');
+    const asked = s.asked.length;
+    const pushed = s.pushed.length;
+    const sent = frame.sent.length;
+    expect(await codeFill(s, frame)).toEqual({ kind: 'refused', code: 'no-grant' });
+    vi.advanceTimersByTime(PUSH_DEBOUNCE_MS);
+    expect(s.asked).toHaveLength(asked);
+    expect(frame.sent).toHaveLength(sent);
+    expect(flowOf(s)).toEqual(shown);
+    expect(s.pushed).toHaveLength(pushed);
+    expect(s.signin.heldValues()).toBe(0);
+  });
+});
+
+describe("a code alone, on the person's sheet", () => {
+  const onlyRequest = (over: Partial<FillRequest> = {}): FillRequest => codeRequest({ step: 'code-only', ...over });
+
+  /** A page whose frame c1 at `origin` holds a code form, with no login fill before it. */
+  function codePage(origin = 'https://github.com') {
+    const s = setup();
+    const frame = fakeFrame('c1', origin, false);
+    s.signin.report(s.guest, frame, CODE_FORM);
+    return { s, frame };
+  }
+
+  it('fills one code with no login fill before it, and leaves a grant with nothing left to fill', async () => {
+    const { s, frame } = codePage();
+    const request = onlyRequest();
+    const reply = s.signin.call(request);
+    vi.advanceTimersByTime(PUSH_DEBOUNCE_MS);
+    const waiting = s.pushed.at(-1)?.flow;
+    expect(waiting).toEqual({ phase: 'waiting', title: 'GitHub', host: 'github.com', step: 'code-only' });
+    expect(readPeekSnapshot(structuredClone(s.pushed.at(-1)))?.flow).toEqual(waiting);
+    expect(PageTypes.readPeekSnapshot(structuredClone(s.pushed.at(-1)))?.flow).toEqual(waiting);
+    await settle();
+    expect(s.asked).toEqual([
+      { op: 'reveal-code', account: 'Personal', vaultId: 'v1', itemId: 'github', origin: 'https://github.com' },
+    ]);
+    expect(fillsOf(frame)).toMatchObject([{ target: 'code', username: null, password: null, code: CODE }]);
+    expect(s.frame.sent).toEqual([]);
+    frameFilled(s, frame, ['one-time code']);
+    expect(await reply).toEqual({ kind: 'filled', filled: ['one-time code'] });
+    expect(flowOf(s)).toEqual({ phase: 'code-filled', title: 'GitHub', host: 'github.com', until: request.until });
+    expect(await grantOf(s)).toMatchObject({ itemId: 'github', site: 'github.com', codeDone: true, owner: 'person' });
+    // One code: the approval covers no other, and a code prompt never follows it.
+    const reads = s.f.reads();
+    expect(await s.signin.call(codeRequest())).toEqual({ kind: 'refused', code: 'no-grant' });
+    expect(s.f.reads()).toBe(reads);
+    expect(fillsOf(frame)).toHaveLength(1);
+    s.signin.report(s.guest, frame, CODE_FORM);
+    expect(flowOf(s)?.phase).toBe('code-filled');
+    vi.advanceTimersByTime(CODE_GRANT_MS);
+    expect(flowOf(s)).toBeNull();
+    expect(await grantOf(s)).toBeNull();
+  });
+
+  it("takes the place of a login's grant, whose code then needs its own approval", async () => {
+    const s = setup();
+    expect((await loginFill(s)).kind).toBe('filled');
+    const frame = fakeFrame('c1', 'https://github.com', false);
+    s.signin.report(s.guest, frame, CODE_FORM);
+    const reply = s.signin.call(onlyRequest({ itemId: 'gitlab', title: 'GitHub too' }));
+    await settle();
+    frameFilled(s, frame, ['one-time code']);
+    expect(await reply).toEqual({ kind: 'filled', filled: ['one-time code'] });
+    expect(await grantOf(s)).toMatchObject({ itemId: 'gitlab', codeDone: true });
+    expect(await s.signin.call(codeRequest())).toEqual({ kind: 'refused', code: 'no-grant' });
+  });
+
+  it("is the person's only, and a code that rides a grant still needs one", async () => {
+    const { s, frame } = codePage();
+    for (const owner of ['agent:s1', 'agent:session-1'] as const) {
+      expect(await s.signin.call(onlyRequest({ owner }))).toEqual({ kind: 'refused', code: 'not-allowed' });
+    }
+    expect(await s.signin.call(codeRequest())).toEqual({ kind: 'refused', code: 'no-grant' });
+    expect(s.asked).toEqual([]);
+    expect(frame.sent).toEqual([]);
+    expect(flowOf(s)).toBeNull();
+  });
+
+  it('refuses, asking 1Password nothing, where any fill is refused', async () => {
+    const cases: Array<[string, (s: Setup, frame: FakeFrame) => FillRequest, PeekCode]> = [
+      ['an origin no login may fill', () => onlyRequest({ origin: 'http://github.com' }), 'not-https'],
+      ['another origin than the frame', () => onlyRequest({ origin: 'https://gist.github.com' }), 'frame-moved'],
+      [
+        'a frame that moved since it reported',
+        (_s, frame) => {
+          frame.at = 'https://gist.github.com';
+          return onlyRequest({ origin: 'https://gist.github.com' });
+        },
+        'frame-moved',
+      ],
+      ['a frame with no code form', () => onlyRequest({ frame: 'f1' }), 'no-form'],
+      ['the approval over', () => onlyRequest({ until: Date.now() }), 'timed-out'],
+    ];
+    for (const [name, request, code] of cases) {
+      const { s, frame } = codePage();
+      expect(await s.signin.call(request(s, frame)), name).toEqual({ kind: 'refused', code });
+      expect(s.asked, name).toEqual([]);
+      expect(frame.sent, name).toEqual([]);
+      expect(await grantOf(s), name).toBeNull();
+    }
+  });
+
+  it("is refused by 1Password for a site the item does not list, and by the frame's move before the send", async () => {
+    const other = codePage('https://github.io');
+    expect(await other.s.signin.call(onlyRequest({ origin: 'https://github.io' }))).toEqual({
+      kind: 'refused',
+      code: 'not-for-site',
+    });
+    expect(other.frame.sent).toEqual([]);
+    expect(await grantOf(other.s)).toBeNull();
+
+    const { s, frame } = codePage();
+    s.f.hold();
+    const reply = s.signin.call(onlyRequest());
+    await settle();
+    frame.at = 'https://evil.test';
+    s.f.release();
+    expect(await reply).toEqual({ kind: 'refused', code: 'frame-moved' });
+    expect(frame.sent).toEqual([]);
+    expect(s.signin.heldValues()).toBe(0);
+    expect(await grantOf(s)).toBeNull();
+  });
+
+  it('drops a late reply unread, and takes one fill per page at a time', async () => {
+    const { s, frame } = codePage();
+    s.f.hold();
+    const reply = s.signin.call(onlyRequest());
+    await settle();
+    expect(await s.signin.call(onlyRequest())).toEqual({ kind: 'refused', code: 'busy' });
+    expect(await s.signin.call({ op: 'cancel', guest: 7 })).toEqual({ kind: 'ok' });
+    expect(await reply).toEqual({ kind: 'refused', code: 'cancelled' });
+    s.f.release();
+    await settle();
+    expect(frame.sent).toEqual([]);
+    expect(s.logs).toEqual([PEEK_LOG.lateAnswer]);
+    expect(await grantOf(s)).toBeNull();
+  });
 });
 
 describe('clear', () => {
@@ -1404,6 +1570,49 @@ describe('after the filled form is submitted', () => {
     expect(flowOf(s)?.phase).toBe('code-filled');
   });
 
+  it('a code page reached through a step with no form, past the settle and the verdict window, still asks for the code', async () => {
+    // GitHub with a passkey or GitHub Mobile: the password goes, a page with no form asks for those first, and the
+    // person picks the authenticator app there.
+    const s = await submittedFill();
+    const step = fakeFrame('w1', 'https://github.com');
+    navigate(s, 'https://github.com/sessions/two-factor/webauthn', NONE_FORMS, step);
+    vi.advanceTimersByTime(SETTLE_MS);
+    expect(flowOf(s)?.phase).toBe('signed-in');
+    vi.advanceTimersByTime(VERDICT_WINDOW_MS);
+    const code = fakeFrame('c1', 'https://github.com');
+    navigate(s, 'https://github.com/sessions/two-factor/app', CODE_FORM, code);
+    expect(flowOf(s)).toEqual({ phase: 'code', title: 'GitHub', host: 'github.com', frame: 'c1' });
+    vi.advanceTimersByTime(PUSH_DEBOUNCE_MS);
+    expect(s.pushed.at(-1)?.flow).toEqual({ phase: 'code', title: 'GitHub', host: 'github.com', frame: 'c1' });
+    const reply = s.signin.call(codeRequest());
+    await settle();
+    frameFilled(s, code, ['one-time code']);
+    expect(await reply).toEqual({ kind: 'filled', filled: ['one-time code'] });
+    expect(flowOf(s)?.phase).toBe('code-filled');
+    // The one code is used: a code form after it asks for nothing.
+    s.signin.report(s.guest, code, NONE_FORMS);
+    s.signin.report(s.guest, code, CODE_FORM);
+    expect(flowOf(s)?.phase).toBe('code-filled');
+  });
+
+  it('a late code page asks for nothing once the grant ended, before any submit, or after a failed sign-in', async () => {
+    const late = await submittedFill();
+    navigate(late, 'https://github.com/sessions/two-factor/webauthn', NONE_FORMS);
+    vi.advanceTimersByTime(CODE_GRANT_MS);
+    navigate(late, 'https://github.com/sessions/two-factor/app', CODE_FORM);
+    expect(flowOf(late)).toBeNull();
+    // The person left the login page by a link: the filled form never went.
+    const unsent = setup();
+    expect((await loginFill(unsent)).kind).toBe('filled');
+    navigate(unsent, 'https://github.com/sessions/two-factor/app', CODE_FORM);
+    expect(flowOf(unsent)).toBeNull();
+    const failed = await submittedFill();
+    navigate(failed, 'https://github.com/login', LOGIN);
+    expect(flowOf(failed)?.phase).toBe('failed');
+    navigate(failed, 'https://github.com/sessions/two-factor/app', CODE_FORM);
+    expect(flowOf(failed)).toBeNull();
+  });
+
   it("a code prompt names the code form on the login's site, and the page's Fill code goes there, not to another site's", async () => {
     // The login goes into a github.com frame inside a shop's page; the shop's top page also has a code-like field.
     const s = setup();
@@ -1510,6 +1719,112 @@ describe('after the filled form is submitted', () => {
     expect((await reply).kind).toBe('filled');
     signup.signin.report(signup.guest, signup.frame, SIGNUP);
     expect(flowOf(signup)?.phase).toBe('filled');
+  });
+
+  it("a code form of another site neither ends the watch nor asks; the login site's code form after it asks", async () => {
+    const s = await submittedFill();
+    // A frame of another site (a captcha, an embed) shows a code-like field while the submitted form stays.
+    s.signin.report(s.guest, fakeFrame('x1', 'https://captcha.example', false), CODE_FORM);
+    expect(flowOf(s)?.phase).toBe('filled');
+    // The page swaps its login form for the code form, in the same document.
+    s.signin.report(s.guest, s.frame, CODE_FORM);
+    expect(flowOf(s)).toEqual({ phase: 'code', title: 'GitHub', host: 'github.com', frame: 'f1' });
+    const reply = s.signin.call(codeRequest({ frame: 'f1' }));
+    await settle();
+    frameFilled(s, s.frame, ['one-time code']);
+    expect(await reply).toEqual({ kind: 'filled', filled: ['one-time code'] });
+  });
+
+  it('a code form back after its code fill was submitted ends the code-filled line; the next code needs its own sheet', async () => {
+    for (const back of ['the same document', 'a new document'] as const) {
+      const s = await submittedFill();
+      const code = fakeFrame('c1', 'https://github.com', false);
+      navigate(s, 'https://github.com/sessions/two-factor', CODE_FORM, code);
+      const filled = s.signin.call(codeRequest());
+      await settle();
+      frameFilled(s, code, ['one-time code']);
+      expect((await filled).kind, back).toBe('filled');
+      s.signin.submitted(7, 'c1');
+      if (back === 'the same document') {
+        // The site did not take the code: its field goes while it checks, and comes back empty.
+        s.signin.report(s.guest, code, NONE_FORMS);
+        expect(flowOf(s)?.phase, back).toBe('code-filled');
+        s.signin.report(s.guest, code, CODE_FORM);
+      } else {
+        navigate(s, 'https://github.com/sessions/two-factor', CODE_FORM, code);
+      }
+      expect(flowOf(s), back).toBeNull();
+      vi.advanceTimersByTime(PUSH_DEBOUNCE_MS);
+      expect(s.pushed.at(-1)?.flow, back).toBeNull();
+      // The grant's one code went: no Fill code rides it again, before or after the window.
+      const reads = s.f.reads();
+      expect(await s.signin.call(codeRequest()), back).toEqual({ kind: 'refused', code: 'no-grant' });
+      vi.advanceTimersByTime(VERDICT_WINDOW_MS);
+      s.signin.report(s.guest, code, CODE_FORM);
+      expect(flowOf(s), back).toBeNull();
+      expect(s.f.reads(), back).toBe(reads);
+      const only = s.signin.call(codeRequest({ step: 'code-only' }));
+      await settle();
+      frameFilled(s, code, ['one-time code']);
+      expect(await only, back).toEqual({ kind: 'filled', filled: ['one-time code'] });
+      expect(flowOf(s)?.phase, back).toBe('code-filled');
+    }
+  });
+
+  it('a new focus at a code field of the frame whose code fill went ends the code-filled line, not one before the submit', async () => {
+    const codeAt: FrameField = {
+      role: 'code',
+      start: true,
+      rect: { x: 24, y: 300, width: 320, height: 36 },
+      viewport: { width: 1280, height: 800 },
+    };
+    // A submitted login whose frame shows a code field too: its focus is no answer to a code that went.
+    const mixed = setup();
+    mixed.signin.report(mixed.guest, mixed.frame, { ...LOGIN, code: true, codeLength: 6 });
+    expect((await loginFill(mixed)).kind).toBe('filled');
+    mixed.signin.submitted(7, 'f1');
+    mixed.signin.field(mixed.guest, mixed.frame, codeAt);
+    expect(flowOf(mixed)?.phase).toBe('filled');
+
+    const s = await submittedFill();
+    const code = fakeFrame('c1', 'https://github.com', false);
+    navigate(s, 'https://github.com/sessions/two-factor', { ...CODE_FORM, login: true }, code);
+    const other = fakeFrame('c2', 'https://github.com', false);
+    s.signin.report(s.guest, other, CODE_FORM);
+    expect(flowOf(s)).toMatchObject({ phase: 'code', frame: 'c1' });
+    const filled = s.signin.call(codeRequest());
+    await settle();
+    frameFilled(s, code, ['one-time code']);
+    expect((await filled).kind).toBe('filled');
+    // Before the submit, a focus of the field, the fill's own or the person's, is no sign the code was not taken.
+    s.signin.field(s.guest, code, codeAt);
+    s.signin.field(s.guest, code, { role: null });
+    expect(flowOf(s)?.phase).toBe('code-filled');
+    s.signin.submitted(7, 'c1');
+    // Another frame's code field, a login field's focus, or a move of a focus that went on before: still the line.
+    s.signin.field(s.guest, other, codeAt);
+    s.signin.field(s.guest, code, { ...codeAt, role: 'username' });
+    s.signin.field(s.guest, code, { ...codeAt, start: false });
+    expect(flowOf(s)?.phase).toBe('code-filled');
+    // The site swapped the field for an empty one within one scan: no forms report tells it, only the new focus.
+    s.signin.field(s.guest, code, codeAt);
+    expect(flowOf(s)).toBeNull();
+    vi.advanceTimersByTime(PUSH_DEBOUNCE_MS);
+    expect(s.pushed.at(-1)?.flow).toBeNull();
+    // The code that went has its verdict: what the page does next gives none, and the grant's one code went.
+    navigate(s, 'https://github.com/', NONE_FORMS, code);
+    vi.advanceTimersByTime(SETTLE_MS);
+    expect(flowOf(s)).toBeNull();
+    s.signin.report(s.guest, code, CODE_FORM);
+    const reads = s.f.reads();
+    expect(await s.signin.call(codeRequest())).toEqual({ kind: 'refused', code: 'no-grant' });
+    expect(s.f.reads()).toBe(reads);
+    vi.advanceTimersByTime(VERDICT_WINDOW_MS);
+    expect(flowOf(s)).toBeNull();
+    const only = s.signin.call(codeRequest({ step: 'code-only' }));
+    await settle();
+    frameFilled(s, code, ['one-time code']);
+    expect(await only).toEqual({ kind: 'filled', filled: ['one-time code'] });
   });
 
   it('a code form shows nothing once the grant cannot fill the code', async () => {
@@ -1802,6 +2117,7 @@ describe('the peek wire', () => {
       { op: 'drop-grant', owner: 'person' },
       fillRequest(),
       fillRequest({ step: 'code', owner: 'agent:session-1', title: '' }),
+      fillRequest({ step: 'code-only' }),
     ];
     for (const request of good) expect(readPeekRequest(structuredClone(request))).toEqual(request);
     for (const bad of [
@@ -1943,6 +2259,7 @@ function seam() {
     push: (snapshot) => {
       pushed.push(structuredClone(snapshot));
     },
+    pushField: () => {},
     log: (line) => logs.push(line),
     openApp: () => {
       throw new Error('no fill opens 1Password');

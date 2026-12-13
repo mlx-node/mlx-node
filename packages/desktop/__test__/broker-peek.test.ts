@@ -502,6 +502,7 @@ function mainHarness() {
     now: () => 1_000,
     delay: () => () => {},
     push(): void {},
+    pushField(): void {},
     log(): void {},
     openApp(): void {},
   });

@@ -1,5 +1,5 @@
 import { ArrowLeft, ArrowRight, Lock, RotateCw, Server, X } from 'lucide-react';
-import type { ReactElement, ReactNode } from 'react';
+import type { ReactElement, ReactNode, Ref } from 'react';
 
 import { IconButton } from '../components/arc-x/icon-button/icon-button';
 import { MiddleText } from '../components/arc-x/middle-text/middle-text';
@@ -101,6 +101,7 @@ export function PageAddress({
   mac,
   keyShown,
   signInKey,
+  keyRef,
   onEdit,
 }: {
   url: string;
@@ -109,6 +110,8 @@ export function PageAddress({
   /** The pill keeps room for the key. */
   keyShown: boolean;
   signInKey: ReactNode;
+  /** The key's slot: the hint for a field inside a subframe hangs under it. */
+  keyRef?: Ref<HTMLSpanElement>;
   onEdit: () => void;
 }): ReactElement {
   return (
@@ -119,7 +122,11 @@ export function PageAddress({
           <MiddleText className={styles.addressText} text={url} title={url} />
         </button>
       </Tooltip>
-      {signInKey === null ? null : <span className={peekStyles.keySlot}>{signInKey}</span>}
+      {signInKey === null ? null : (
+        <span ref={keyRef} className={peekStyles.keySlot}>
+          {signInKey}
+        </span>
+      )}
     </div>
   );
 }

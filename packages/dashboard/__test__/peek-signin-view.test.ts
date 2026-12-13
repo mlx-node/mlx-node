@@ -14,14 +14,18 @@ import { INTEGRATIONS } from '../ui/src/lib/integrations-strings.js';
 import { BOOK_USERNAMES_MAX } from '../ui/src/lib/onepassword-types.js';
 import {
   cancelOutFills,
+  chooseCodeFrame,
   chooseFrame,
   chosenVault,
   clearsCancelledFill,
   codeFillText,
   codeForm,
+  codeRideAfter,
   codeText,
   flowKey,
   formGone,
+  HINT_ROWS_MAX,
+  hintModel,
   foundKey,
   foundLogin,
   keyButtonModel,
@@ -29,6 +33,7 @@ import {
   makeRowStep,
   makeTarget,
   matchOrigins,
+  menuCodeForm,
   menuFocusesRow,
   neverHold,
   type NoticeKnown,
@@ -42,6 +47,7 @@ import {
   PEEK_SAVE_CALL_MS,
   pickerModel,
   retryForm,
+  ridesGrant,
   sameForm,
   sameSignUpMenu,
   saveAfter,
@@ -65,6 +71,7 @@ import {
   PASSWORD_UPDATE_ENABLED,
   PEEK_MATCH_ORIGINS_MAX,
   type PeekCode,
+  type PeekFieldAt,
   type PeekFlow,
   type PeekForm,
   type PeekLogin,
@@ -77,7 +84,7 @@ import {
   type PeekTyped,
 } from '../ui/src/lib/peek-types.js';
 import { keyCommand, type KeyPress } from '../ui/src/lib/web-commands.js';
-import { WEB } from '../ui/src/lib/web-strings.js';
+import { WEB, withKeys } from '../ui/src/lib/web-strings.js';
 
 const MAIN = 'https://console.example.com';
 
@@ -913,7 +920,7 @@ describe('the sign-up menu', () => {
 
   it('is wired so: the key menu pins the sign-up menu as it opens, closes when it changes, and Make sends the pinned one', () => {
     const tab = readFileSync(new URL('../ui/src/shell/web-page.tsx', import.meta.url), 'utf8');
-    const open = tab.slice(tab.indexOf('const openPicker = useCallback('), tab.indexOf('/** The picker closed'));
+    const open = tab.slice(tab.indexOf('const openMenu = useCallback('), tab.indexOf('/** The picker closed'));
     expect(open).toContain('setMenuFor(signUpNow.current);');
     expect(open.indexOf('setMenuFor(signUpNow.current);')).toBeLessThan(open.indexOf('setPickerOpen(true);'));
     expect(tab).toContain('const menuHolds = sameSignUpMenu(menuFor, signUp);');
@@ -1570,7 +1577,7 @@ describe('the passkey sheet', () => {
     expect(tab).toContain(
       'const passkey = sheet === null ? passkeySheetModel(signin, match, os, outside.name, passkeyClosed, hidden) : null;',
     );
-    const open = between(tab, 'const open = (login: PeekLogin', 'const form = chooseFrame(signin, login);');
+    const open = between(tab, 'const open = (login: PeekLogin', 'const form = at ?? chooseFrame(signin, login);');
     expect(open).toContain('const request = passkeyKey(signin);');
     expect(open).toContain('if (request !== null) setPasskeyClosed(request);');
     expect(tab).toContain('const asked = passkeyAsked(signin);');
@@ -1579,5 +1586,233 @@ describe('the passkey sheet', () => {
     expect(sheet).toContain(
       '(focusCancel ? cancel.current : (primary.current ?? cancel.current))?.focus({ preventScroll: true });',
     );
+  });
+});
+
+describe('the hint under a focused field', () => {
+  const at = (over: Partial<PeekFieldAt> = {}): PeekFieldAt =>
+    ({
+      guest: 7,
+      frame: 'f1',
+      role: 'username',
+      rect: { x: 10, y: 100, width: 300, height: 32 },
+      viewport: { width: 1280, height: 800 },
+      ...over,
+    }) as PeekFieldAt;
+  const ids = (model: ReturnType<typeof hintModel>) => model?.rows.map((row) => [row.id, row.missing]) ?? null;
+  const S = WEB.signIn;
+  const codeOnly = { password: false, otp: true, passkey: false };
+
+  it('lists the logins that can fill the field, those 1Password still has first, and counts only the rest of those', () => {
+    const gone = (id: string) => login({ id, title: `Gone ${id}`, missing: true });
+    const logins = [
+      gone('m1'),
+      gone('m2'),
+      gone('m3'),
+      login({ id: 'o1', title: 'Code only', methods: codeOnly }),
+      login({ id: 'g1', title: 'Good' }),
+    ];
+    const model = hintModel(snap(), match(logins), at(), false, true);
+    expect(ids(model)).toEqual([
+      ['g1', false],
+      ['m1', true],
+      ['m2', true],
+    ]);
+    expect(model?.rows[0]?.line).toBe(S.hint.fill);
+    expect(model?.more).toBe(withKeys(S.hint.more.replace('{n}', '1'), WEB.keys.keyMenu, true));
+    expect(model?.live).toBe(
+      `${S.hint.liveOne.replace('{title}', 'Good')} ${S.hint.liveKeys.replace('{keys}', WEB.keys.keyMenu.mac)}`,
+    );
+    expect(hintModel(snap(), match(logins.slice(0, 4)), at(), false, true)).toBeNull();
+  });
+
+  it('under a code field, lists the logins with a one-time code for its code form, while a code is what comes next', () => {
+    const code = form({ frame: 'c1', kind: 'code' });
+    const logins = [
+      login({ id: 'p1', title: 'Password only', methods: { password: true, otp: false, passkey: false } }),
+    ];
+    logins.push(login({ id: 'g1', title: 'Good' }), login({ id: 'o1', title: 'Code only', methods: codeOnly }));
+    const field = at({ frame: 'c1', role: 'code' });
+    const page = (flow: PeekFlow | null) => snap({ forms: [form(), code], flow });
+    const prompt: PeekFlow = { phase: 'code', title: 'Good', host: code.host, frame: 'c1' };
+    for (const flow of [null, prompt, { phase: 'filled', title: 'Good', host: code.host, until: 1 } as const]) {
+      const model = hintModel(page(flow), match(logins), field, false, false);
+      expect(ids(model), JSON.stringify(flow)).toEqual([
+        ['g1', false],
+        ['o1', false],
+      ]);
+      expect(model?.form).toEqual(code);
+      expect(model?.rows.map((row) => row.line)).toEqual([S.hint.code, S.hint.code]);
+      expect(model?.live).toBe(
+        `${S.hint.liveCodeMany.replace('{n}', '2')} ${S.hint.liveKeys.replace('{keys}', WEB.keys.keyMenu.other)}`,
+      );
+    }
+    const quiet: PeekFlow[] = [
+      { phase: 'waiting', title: 'Good', host: code.host, step: 'code-only' },
+      { phase: 'code-filled', title: 'Good', host: code.host, until: 1 },
+    ];
+    for (const flow of quiet) expect(hintModel(page(flow), match(logins), field, false, false)).toBeNull();
+    // The login field of the same page stays quiet while the code prompt asks, and a code field needs a code form.
+    expect(hintModel(page(prompt), match(logins), at(), false, false)).toBeNull();
+    expect(hintModel(page(null), match(logins), at({ role: 'code' }), false, false)).toBeNull();
+  });
+
+  it('under a code field of a page that also makes a new password, shows while a login can fill its code; the key stays the sign-up one', () => {
+    const code = form({ frame: 'c1', kind: 'code' });
+    const reset = snap({ forms: [form({ frame: 'n1', kind: 'signup' }), code] });
+    const field = at({ frame: 'c1', role: 'code' });
+    const logins = [login({ id: 'g1', title: 'Good' })];
+    expect(keyButtonModel(reset, match(logins))).toMatchObject({ visible: true, dot: false });
+    expect(signUpMenuModel(reset, match(logins))).not.toBeNull();
+    expect(ids(hintModel(reset, match(logins), field, false, true))).toEqual([['g1', false]]);
+    expect(menuCodeForm(reset, logins[0] as PeekLogin, hintModel(reset, match(logins), field, false, true))).toEqual(
+      code,
+    );
+    // Peek off, a page it may not fill, or no login that can fill the code: no hint.
+    expect(hintModel(reset, match(logins, false), field, false, true)).toBeNull();
+    expect(hintModel({ ...reset, fillable: false }, match(logins), field, false, true)).toBeNull();
+    expect(hintModel(reset, match([login({ missing: true })]), field, false, true)).toBeNull();
+    expect(hintModel(reset, match([login({ methods: { ...codeOnly, otp: false } })]), field, false, true)).toBeNull();
+    expect(hintModel(reset, match([login({ origins: ['https://other.example'] })]), field, false, true)).toBeNull();
+    // A login field there still needs the key's dot.
+    const both = snap({ forms: [form({ frame: 'n1', kind: 'signup' }), form({ frame: 'l1' })] });
+    expect(hintModel(both, match(logins), at({ frame: 'l1' }), false, true)).not.toBeNull();
+    expect(hintModel(reset, match(logins), at({ frame: 'n1', role: 'password' }), false, true)).toBeNull();
+    // The key menu lists no login there: every one shows, and no line points to it for more.
+    const many = ['a', 'b', 'c', 'd'].map((id) => login({ id, title: id }));
+    const all = hintModel(reset, match(many), field, false, true);
+    expect(all?.rows.map((row) => row.id)).toEqual(['a', 'b', 'c', 'd']);
+    expect(all?.more).toBeNull();
+    // Nor does the hint name the key menu's keys there: that menu cannot pick a code.
+    expect(all?.foot).toBeNull();
+    expect(all?.live).toBe(S.hint.liveCodeMany.replace('{n}', '4'));
+    expect(hintModel(reset, match(logins), field, false, true)?.live).toBe(
+      S.hint.liveCodeOne.replace('{title}', 'Good'),
+    );
+    expect(hintModel(snap({ forms: [code] }), match(many), field, false, true)?.rows).toHaveLength(HINT_ROWS_MAX);
+  });
+
+  it("rides the approval of the person's own fill of the same login on the page, whatever the line names", () => {
+    const code = form({ frame: 'c1', kind: 'code', top: false });
+    const filled = { guest: 7, pick: { book: 'b1' }, otp: true };
+    // Password and code on one page (the line says filled), a code prompt that names another code form, or none.
+    const flows: Array<PeekFlow | null> = [
+      { phase: 'filled', title: 'Example Cloud', host: code.host, until: 1 },
+      { phase: 'code', title: 'Example Cloud', host: code.host, frame: 'c2' },
+      { phase: 'code', title: 'Example Cloud', host: code.host, frame: 'c1' },
+      { phase: 'signed-in', title: 'Example Cloud', host: code.host },
+      null,
+    ];
+    for (const flow of flows) {
+      expect(ridesGrant(snap({ forms: [form(), code], flow }), filled, login()), JSON.stringify(flow)).toBe(true);
+    }
+    // No fill of the person's on this page, of another login, one with no code, or one search found: its own sheet.
+    const page = snap({ forms: [code] });
+    expect(ridesGrant(page, null, login())).toBe(false);
+    expect(ridesGrant(page, { ...filled, guest: 8 }, login())).toBe(false);
+    expect(ridesGrant(page, filled, login({ id: 'b2' }))).toBe(false);
+    expect(ridesGrant(page, { ...filled, otp: false }, login())).toBe(false);
+    expect(ridesGrant(page, { guest: 7, pick: { account: 'a', vaultId: 'v', itemId: 'b1' }, otp: true }, login())).toBe(
+      false,
+    );
+  });
+
+  it('after a ride, asks on the sheet with no line when MAIN holds no approval for the code, and tells any other refusal', () => {
+    expect(codeRideAfter({ ok: true, filled: ['one-time code'] })).toBeNull();
+    expect(codeRideAfter({ ok: false, code: 'cancelled' })).toBeNull();
+    expect(codeRideAfter({ ok: false, code: 'no-grant' })).toBe('sheet');
+    for (const code of ALL_CODES.filter((one) => one !== 'cancelled' && one !== 'no-grant')) {
+      expect(codeRideAfter({ ok: false, code }), code).toBe(code);
+    }
+  });
+
+  it("is wired so: a code pick rides the person's fill first, and only no-grant opens the code's own sheet", () => {
+    const tab = readFileSync(new URL('../ui/src/shell/web-page.tsx', import.meta.url), 'utf8');
+    const from = tab.indexOf('const pickCode = (login: PeekLogin, form: PeekForm): void => {');
+    expect(from).toBeGreaterThanOrEqual(0);
+    const pickCode = tab.slice(from, tab.indexOf('const pick = (', from));
+    expect(pickCode).toContain('if (!ridesGrant(signin, filled, login)) return ask();');
+    expect(pickCode).toContain(
+      "peekFill({ guest, frame: form.frame, origin: form.origin, pick: filled.pick, step: 'code' })",
+    );
+    expect(pickCode).toContain('if (serial.current === mine) ask();');
+    expect(pickCode).toContain('} else if (after !== null) setCodeRefused({ guest, code: after });');
+    expect(pickCode).not.toContain('flow');
+    expect(tab).toContain("if (phase !== 'refused' && phase !== 'waiting') setCodeRefused(null);");
+  });
+
+  it("finds the code form a login's code alone fills only where the login has a code and no login form of its own", () => {
+    const code = form({ frame: 'c1', kind: 'code', top: false });
+    const top = form({ frame: 'c2', kind: 'code' });
+    expect(chooseCodeFrame(snap({ forms: [code, top] }), login())).toEqual(top);
+    expect(chooseCodeFrame(snap({ forms: [code] }), login())).toEqual(code);
+    expect(chooseCodeFrame(snap({ forms: [code] }), login({ methods: { ...codeOnly, otp: false } }))).toBeNull();
+    expect(chooseCodeFrame(snap({ forms: [form(), code] }), login())).toBeNull();
+    expect(chooseCodeFrame(snap({ forms: [code] }), login({ origins: ['https://other.example'] }))).toBeNull();
+    expect(retryForm(snap({ forms: [code] }), login(), code, 'code-only')).toEqual({ form: code, send: true });
+    expect(retryForm(snap({ forms: [code] }), login(), code)).toEqual({ form: null, send: false });
+  });
+
+  it('on a page with a login form too, sends a key menu pick under a code hint to its code form, and Try again keeps it', () => {
+    const code = form({ frame: 'c1', kind: 'code', top: false });
+    const page = snap({ forms: [form(), code] });
+    const codeHint = hintModel(page, match([login()]), at({ frame: 'c1', role: 'code' }), false, true);
+    expect(codeHint?.form).toEqual(code);
+    expect(menuCodeForm(page, login(), codeHint)).toEqual(code);
+    // A login hint or none, a login with no code or not for the code form's origin, the code form gone, or another
+    // page: the rule with no hint, so the login's own sheet here.
+    expect(menuCodeForm(page, login(), hintModel(page, match([login()]), at(), false, true))).toBeNull();
+    expect(menuCodeForm(page, login(), null)).toBeNull();
+    expect(menuCodeForm(page, login({ methods: { ...codeOnly, otp: false } }), codeHint)).toBeNull();
+    expect(menuCodeForm(page, login({ origins: ['https://other.example'] }), codeHint)).toBeNull();
+    expect(menuCodeForm(snap(), login(), codeHint)).toBeNull();
+    expect(menuCodeForm({ ...page, guest: 8 }, login(), codeHint)).toBeNull();
+    const moved = form({ frame: 'c1', kind: 'code', top: false, origin: 'https://login.example.com' });
+    expect(
+      menuCodeForm(snap({ forms: [form(), moved] }), login({ origins: [MAIN, moved.origin] }), codeHint),
+    ).toBeNull();
+    // With no login form of its own, the code form it fills alone, as before.
+    expect(menuCodeForm(snap({ forms: [code] }), login(), null)).toEqual(code);
+
+    expect(retryForm(page, login(), code, 'code-only')).toEqual({ form: code, send: true });
+    // Gone, or now at another origin: the rule with no hint, asked again, never sent unseen.
+    const other = form({ frame: 'c2', kind: 'code' });
+    expect(retryForm(snap({ forms: [other] }), login(), code, 'code-only')).toEqual({ form: other, send: false });
+    expect(retryForm(snap({ forms: [form(), other] }), login(), code, 'code-only')).toEqual({
+      form: null,
+      send: false,
+    });
+    expect(retryForm(snap({ forms: [form(), moved] }), login(), code, 'code-only')).toEqual({
+      form: null,
+      send: false,
+    });
+    // A login sheet keeps the rule it had.
+    expect(retryForm(page, login(), form())).toEqual({ form: form(), send: true });
+  });
+
+  it('is wired so: the key menu keeps the hint it opened over, from its key press too, and its pick asks menuCodeForm', () => {
+    const tab = readFileSync(new URL('../ui/src/shell/web-page.tsx', import.meta.url), 'utf8');
+    expect(tab).toContain('hintNow.current = hint;');
+    expect(tab).toContain('const openPicker = useCallback((): void => openMenu(hintNow.current), [openMenu]);');
+    expect(tab).toContain('if (next) openMenu(pressHint.current ?? hintNow.current);');
+    expect(tab).toContain('const code = signin === null ? null : menuCodeForm(signin, login, menuHint.current);');
+    expect(tab).toContain('const next = retryForm(signin, sheet.login, sheet.form, sheet.step);');
+    expect(tab).toContain('onPress={signIn.onKeyPress}');
+    const key = readFileSync(new URL('../ui/src/shell/peek-key.tsx', import.meta.url), 'utf8');
+    expect(key).toContain('onPointerDown={onPress}');
+  });
+
+  it('asks for a code alone on its own sheet, which names the site and says only the code is filled', () => {
+    const code = form({ frame: 'c1', kind: 'code' });
+    const sheet = (phase: 'asking' | 'error', why: PeekCode | null) =>
+      sheetModel(snap({ forms: [code] }), login(), code, phase, why, 'mac', false, 'code-only');
+    expect(sheet('asking', null)).toMatchObject({
+      title: S.codeSheetTitle,
+      body: ['Portato fills only the one-time code on ', { strong: code.host }, '.'],
+      primary: S.fill,
+    });
+    expect(sheet('error', 'no-field').error).toBe(S.noCode);
+    expect(sheet('error', 'get-form').error).toBe(S.getFormCode);
+    expect(sheet('error', 'not-for-site').error).toBe(S.notForSite);
   });
 });

@@ -29,7 +29,7 @@ import { fill } from '../lib/chat-strings';
 import type { OnePasswordAccount } from '../lib/onepassword-types';
 import { bookUsernames } from '../lib/password-book-calls';
 import { makeOutcomeAt, makeOutcomes } from '../lib/peek-make-outcomes';
-import { setTabGuest, useSignin } from '../lib/peek-signin';
+import { setTabGuest, useSignin, useSigninField } from '../lib/peek-signin';
 import {
   onePasswordAccounts,
   peekCancel,
@@ -54,14 +54,19 @@ import {
   chosenVault,
   clearsCancelledFill,
   codeForm,
+  codeRideAfter,
+  type FilledPick,
   flowKey,
   formGone,
   foundKey,
   foundLogin,
+  type HintModel,
+  hintModel,
   keyButtonModel,
   makeHeld,
   makeTarget,
   matchOrigins,
+  menuCodeForm,
   neverHold,
   type NoticeAction,
   noticeModel,
@@ -72,6 +77,7 @@ import {
   passkeySheetModel,
   pickerModel,
   retryForm,
+  ridesGrant,
   sameSignUpMenu,
   type SaveAction,
   saveAfter,
@@ -88,11 +94,13 @@ import {
   sheetAfter,
   sheetModel,
   type SheetStage,
+  type SheetStep,
   type SignUpMenuModel,
   signUpMenuModel,
 } from '../lib/peek-signin-view';
 import type {
   PeekCode,
+  PeekFieldAt,
   PeekForm,
   PeekLogin,
   PeekMakeResult,
@@ -122,6 +130,7 @@ import {
   type WebTab,
 } from '../lib/web-view';
 import { AgentBar, AgentBlocked, agentView, focusTakeOver } from './agent-bar';
+import { PeekHint } from './peek-hint';
 import { PeekKey } from './peek-key';
 import { PeekNotice, PeekSaveNotice } from './peek-notice';
 import { PeekSheet } from './peek-sheet';
@@ -241,14 +250,9 @@ interface SheetState {
   /** A login search found: the person's fill only, once, and it joins no book. Null: a book login. */
   found: PeekSearchResult | null;
   form: PeekForm | null;
+  /** `code-only`: the login's one-time code alone, into a code form. */
+  step: SheetStep;
   stage: SheetStage;
-}
-
-/** The login the page filled last, for Fill code. */
-interface FilledPick {
-  guest: number;
-  pick: PeekPick;
-  otp: boolean;
 }
 
 /** The picker's search: what the person typed, the origin it asks about, and its answer (null while it runs). */
@@ -471,17 +475,31 @@ interface OutsideBrowser {
  * Sign in with 1Password in one tab: the page's snapshot from MAIN, the book logins that match it, the picker and its
  * search, the sheet and the fill, the line under the toolbar, and the sheet for a page that asks for a passkey. The
  * page never holds a value: a fill names the login and the frame, and MAIN does the rest. `hidden`: the key is out of
- * sight (the address is being edited), its picker closes, and the passkey sheet waits.
+ * sight (the address is being edited), its picker closes, and the passkey sheet waits. Also the hint under the page's
+ * focused login field; `behind`: the page is out of sight (another tab is in front, or it failed), so is the hint.
  */
 function usePeekSignin(
   tabId: number,
   enabled: boolean,
   hidden: boolean,
+  behind: boolean,
   page: RefObject<WebviewElement | null>,
   outside: OutsideBrowser,
 ) {
   const snapshot = useSignin(tabId);
   const signin = enabled ? snapshot : null;
+  const focusedField = useSigninField(tabId);
+  const field = enabled ? focusedField : null;
+  const fieldNow = useRef(field);
+  fieldNow.current = field;
+  /** A press on the hint is in progress: the field's blur it causes may come first, and the hint stays for its click. */
+  const [pressing, setPressing] = useState(false);
+  /** The field the hint showed for when the press began. */
+  const pressedField = useRef<PeekFieldAt | null>(null);
+  const onHintPress = useCallback((down: boolean): void => {
+    if (down) pressedField.current = fieldNow.current;
+    setPressing(down);
+  }, []);
   const origins = signin === null ? [] : matchOrigins(signin);
   const originsKey = origins.length === 0 ? null : JSON.stringify(origins);
   const [matchAsk, setMatchAsk] = useState(0);
@@ -591,16 +609,39 @@ function usePeekSignin(
 
   const phase = signin?.flow?.phase ?? null;
   useEffect(() => {
-    // A refused code fill is told until the page's fill moves on.
-    if (phase !== 'code' && phase !== 'refused' && phase !== 'waiting') setCodeRefused(null);
+    // A refused code fill is told until the page's fill moves on: a code prompt that comes after asks anew.
+    if (phase !== 'refused' && phase !== 'waiting') setCodeRefused(null);
   }, [phase]);
 
-  const openPicker = useCallback((): void => {
+  /** The hint of the latest render. */
+  const hintNow = useRef<HintModel | null>(null);
+  /** The hint that showed as the key menu opened: a pick there fills the code of its code field ({@link menuCodeForm}). */
+  const menuHint = useRef<HintModel | null>(null);
+  /** The hint that showed as a press on the key began: the click that opens the menu comes after the field's blur. */
+  const pressHint = useRef<HintModel | null>(null);
+
+  const openMenu = useCallback((over: HintModel | null): void => {
     returnTo.current = document.activeElement;
+    menuHint.current = over;
     setSearch(null);
     setMenuFor(signUpNow.current);
     setPickerOpen(true);
     setMatchAsk((n) => n + 1);
+  }, []);
+  const openPicker = useCallback((): void => openMenu(hintNow.current), [openMenu]);
+
+  const onKeyPress = useCallback((): void => {
+    pressHint.current = hintNow.current;
+    const end = (): void => {
+      window.removeEventListener('pointerup', end, true);
+      window.removeEventListener('pointercancel', end, true);
+      // After the click this press makes, which comes in the same task as its pointerup.
+      setTimeout(() => {
+        pressHint.current = null;
+      }, 0);
+    };
+    window.addEventListener('pointerup', end, true);
+    window.addEventListener('pointercancel', end, true);
   }, []);
 
   /** The picker closed with no sheet taking the focus: the page gets it back when the picker was opened from there. */
@@ -652,13 +693,14 @@ function usePeekSignin(
     setSheet({ ...current, form, stage: { phase: 'waiting' } });
     setCodeRefused(null);
     const pick = pickOf(current);
+    const { step } = current;
     const sent = sendOutFill(out.current, current.guest);
     const settled = (): void => settleOutFill(out.current, sent);
-    peekFill({ guest: current.guest, frame: form.frame, origin: form.origin, pick, step: 'login' }).then(
+    peekFill({ guest: current.guest, frame: form.frame, origin: form.origin, pick, step }).then(
       (result) => {
         settled();
         if (clearsCancelledFill(sent, result)) void peekClearCancelled(sent.guest).catch(() => {});
-        if (result.ok && serial.current === mine) {
+        if (result.ok && step === 'login' && serial.current === mine) {
           setFilled({ guest: current.guest, pick, otp: current.found === null && current.login.methods.otp });
         }
         answer(mine, sheetAfter(result));
@@ -673,27 +715,59 @@ function usePeekSignin(
   /** The passkey request whose sheet the person closed, or answered with a fill sheet. */
   const [passkeyClosed, setPasskeyClosed] = useState<string | null>(null);
 
-  const open = (login: PeekLogin, found: PeekSearchResult | null): void => {
+  /** `at`: the form the sheet names, when the person picked the login for one (the hint under its field). */
+  const open = (login: PeekLogin, found: PeekSearchResult | null, at: PeekForm | null = null): void => {
     setPickerOpen(false);
     if (signin === null) return;
     // A fill sheet answers the page's passkey request: its sheet does not come back when the fill sheet closes.
     const request = passkeyKey(signin);
     if (request !== null) setPasskeyClosed(request);
-    const form = chooseFrame(signin, login);
+    const form = at ?? chooseFrame(signin, login);
     serial.current += 1;
     setSheet({
       guest: signin.guest,
       login,
       found,
       form,
+      step: 'login',
       stage: form === null ? { phase: 'error', code: 'no-form' } : { phase: 'asking' },
     });
+  };
+
+  /**
+   * The book login's one-time code into code form `form`: on the approval of the person's own fill of that login on
+   * this page when there was one ({@link ridesGrant}), else, or once MAIN says no approval covers it, on its own sheet.
+   */
+  const pickCode = (login: PeekLogin, form: PeekForm): void => {
+    setPickerOpen(false);
+    if (signin === null) return;
+    const guest = signin.guest;
+    const ask = (): void => {
+      serial.current += 1;
+      setSheet({ guest, login, found: null, form, step: 'code-only', stage: { phase: 'asking' } });
+    };
+    if (!ridesGrant(signin, filled, login)) return ask();
+    const mine = serial.current;
+    setCodeRefused(null);
+    toPage();
+    peekFill({ guest, frame: form.frame, origin: form.origin, pick: filled.pick, step: 'code' }).then(
+      (result) => {
+        const after = codeRideAfter(result);
+        // The sheet only while no other came or went since the pick.
+        if (after === 'sheet') {
+          if (serial.current === mine) ask();
+        } else if (after !== null) setCodeRefused({ guest, code: after });
+      },
+      () => setCodeRefused({ guest, code: 'failed' }),
+    );
   };
 
   const pick = (id: string): void => {
     const login = match?.logins.find((one) => one.id === id);
     if (login === undefined || login.missing) return setPickerOpen(false);
-    open(login, null);
+    const code = signin === null ? null : menuCodeForm(signin, login, menuHint.current);
+    if (code !== null) pickCode(login, code);
+    else open(login, null);
   };
 
   const pickFound = (found: string): void => {
@@ -722,7 +796,7 @@ function usePeekSignin(
       closeSheet('back');
       return;
     }
-    const next = retryForm(signin, sheet.login, sheet.form);
+    const next = retryForm(signin, sheet.login, sheet.form, sheet.step);
     const current = signin === null ? sheet : { ...sheet, guest: signin.guest };
     if (next.send && next.form !== null) send(current, next.form);
     else
@@ -797,6 +871,35 @@ function usePeekSignin(
     page.current?.focus();
   };
 
+  const hint = hintModel(
+    signin,
+    match,
+    field ?? (pressing ? pressedField.current : null),
+    hidden || behind || pickerShown || sheet !== null || passkey !== null,
+    isMacPlatform(),
+  );
+  hintNow.current = hint;
+
+  /**
+   * A row of the hint: the sheet for that login and the form of the focused field, as the picker's row opens it; under
+   * a code field, its code ({@link pickCode}). Only a row the hint shows now, in the same show (`show`), so a pick from
+   * a show that ended does nothing.
+   */
+  const hintPick = (show: string, id: string): void => {
+    if (hint === null || hint.key !== show || !hint.rows.some((row) => row.id === id && !row.missing)) return;
+    const login = match?.logins.find((one) => one.id === id);
+    if (login === undefined || login.missing || !login.origins.includes(hint.form.origin)) return;
+    // The sheet gives the focus back to the page, whose field had it.
+    returnTo.current = page.current;
+    if (hint.form.kind === 'code') {
+      if (login.methods.otp) pickCode(login, hint.form);
+    } else open(login, null, hint.form);
+  };
+  const hintPickNow = useRef(hintPick);
+  hintPickNow.current = hintPick;
+  // A fading panel keeps the handler it last rendered with: this one always asks the hint of the latest render.
+  const onHintPick = useCallback((show: string, id: string): void => hintPickNow.current(show, id), []);
+
   const model =
     sheet === null || signin === null
       ? null
@@ -808,6 +911,7 @@ function usePeekSignin(
           sheet.stage.phase === 'error' ? sheet.stage.code : null,
           os,
           sheet.found !== null,
+          sheet.step,
         );
   const guest = signin?.guest ?? null;
   const shownFlow = flowKey(signin);
@@ -825,9 +929,10 @@ function usePeekSignin(
     picker: signin === null || match === null ? null : pickerModel(signin, match),
     pickerOpen: pickerShown,
     onPickerOpenChange: (next: boolean): void => {
-      if (next) openPicker();
+      if (next) openMenu(pressHint.current ?? hintNow.current);
       else setPickerOpen(false);
     },
+    onKeyPress,
     openPicker,
     pick,
     search: search === null ? null : searchModel(search.query, search.answer),
@@ -847,7 +952,13 @@ function usePeekSignin(
     sheet: model ?? passkey?.model ?? null,
     sheetShown:
       sheet !== null
-        ? JSON.stringify([sheet.login.id, sheet.form?.frame ?? null, sheet.form?.origin ?? null, sheet.stage])
+        ? JSON.stringify([
+            sheet.login.id,
+            sheet.step,
+            sheet.form?.frame ?? null,
+            sheet.form?.origin ?? null,
+            sheet.stage,
+          ])
         : passkey !== null
           ? JSON.stringify(['passkey', passkey.key, passkey.model.primary])
           : '',
@@ -880,6 +991,9 @@ function usePeekSignin(
       toPage();
     },
     pickerCloseFocus,
+    hint,
+    onHintPick,
+    onHintPress,
   };
 }
 
@@ -1094,7 +1208,13 @@ function PageTabPage({
     else if (tab.kind !== 'agent' || tabKindOf(page.url) !== null) openInBrowser(page.url);
   };
   // MAIN reads sign-in forms of web and local guests only: an agent tab's session runs no frame preload.
-  const signIn = usePeekSignin(tab.id, signsIn, editing, ref, { name: browser.name, open: openOutside });
+  const pageGone = page.crashed || page.failure !== null;
+  const signIn = usePeekSignin(tab.id, signsIn, editing, !active || pageGone, ref, {
+    name: browser.name,
+    open: openOutside,
+  });
+  /** The key's slot in the address pill, while it shows. */
+  const [keySlot, setKeySlot] = useState<HTMLSpanElement | null>(null);
   const keyShown = signIn.keyShown && signIn.picker !== null;
   const keyShownRef = useRef(keyShown);
   keyShownRef.current = keyShown;
@@ -1366,6 +1486,7 @@ function PageTabPage({
         mac={mac}
         keyShown={keyShown}
         onEdit={startEdit}
+        keyRef={setKeySlot}
         signInKey={
           keyShown && signIn.picker !== null ? (
             <PeekKey
@@ -1373,6 +1494,7 @@ function PageTabPage({
               picker={signIn.picker}
               open={signIn.pickerOpen}
               onOpenChange={signIn.onPickerOpenChange}
+              onPress={signIn.onKeyPress}
               onPick={signIn.pick}
               mac={mac}
               search={signIn.search}
@@ -1645,6 +1767,15 @@ function PageTabPage({
             </div>
           ) : null}
         </div>
+        {signsIn ? (
+          <PeekHint
+            model={signIn.hint}
+            page={element}
+            keyAnchor={keySlot}
+            onPick={signIn.onHintPick}
+            onPress={signIn.onHintPress}
+          />
+        ) : null}
       </div>
     </div>
   );

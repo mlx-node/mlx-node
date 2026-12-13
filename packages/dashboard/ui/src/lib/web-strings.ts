@@ -62,6 +62,25 @@ export const WEB = {
     /** Derived plural. */
     keyMany: 'Sign in with 1Password, {n} logins for this site',
     keyMenu: 'Open the key menu',
+    /** The hint under a focused login or one-time code field of the page (derived). */
+    hint: {
+      /** The panel's name. */
+      label: 'Logins for this field',
+      /** The second line of each login row. */
+      fill: 'Fill with 1Password',
+      /** The second line of each login row under a one-time code field. */
+      code: 'Fill one-time code',
+      /** After the rows when more logins match; the key menu's keys follow. */
+      more: '{n} more in the key menu',
+      /** Read to a screen reader once per show. */
+      liveOne: '1Password can fill {title}.',
+      liveMany: '1Password can fill {n} logins.',
+      /** Under a one-time code field. */
+      liveCodeOne: '1Password can fill the one-time code of {title}.',
+      liveCodeMany: '1Password can fill the one-time code of {n} logins.',
+      /** After the live line when the key menu lists logins; `{keys}` are the key menu's. */
+      liveKeys: '{keys} opens the key menu.',
+    },
     pickerTitle: 'Sign in to {host}',
     rowLine: '{username} · {vault}',
     /** The single forms are derived. */
@@ -74,6 +93,10 @@ export const WEB = {
     body: 'Portato fills {parts} on {host}, and the one-time code if the next page asks within 2 minutes.',
     /** A login with no one-time code (derived). */
     bodyNoCode: 'Portato fills {parts} on {host}.',
+    /** The sheet for a one-time code alone, from the hint or the key menu on a code page (derived). */
+    codeSheetTitle: 'Fill the one-time code?',
+    /** `{host}` is drawn in medium weight. */
+    bodyCode: 'Portato fills only the one-time code on {host}.',
     /** `email` when the username has an @; the other two are derived. */
     parts: { email: 'the email and password', username: 'the username and password', password: 'the password' },
     /** `{frameHost}` is drawn in medium weight. */

@@ -117,6 +117,7 @@ function setup(origin = 'https://github.com', forms: FrameForms = LOGIN) {
     push: (snapshot) => {
       pushed.push(structuredClone(snapshot));
     },
+    pushField: () => {},
     log: (line) => {
       logs.push(line);
     },

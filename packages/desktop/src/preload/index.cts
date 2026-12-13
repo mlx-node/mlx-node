@@ -381,7 +381,7 @@ function isPeekFlow(value: unknown): boolean {
   }
   switch (flow.phase) {
     case 'waiting':
-      return flow.step === 'login' || flow.step === 'code';
+      return flow.step === 'login' || flow.step === 'code' || flow.step === 'code-only';
     case 'filled':
     case 'code-filled':
       return typeof flow.until === 'number' && Number.isSafeInteger(flow.until) && flow.until >= 0;
@@ -453,6 +453,50 @@ function isPeekSnapshot(value: unknown): boolean {
     (snapshot.flow === null || isPeekFlow(snapshot.flow)) &&
     (snapshot.passkey === null || isPeekPasskey(snapshot.passkey)) &&
     (snapshot.typed === null || isPeekTyped(snapshot.typed))
+  );
+}
+
+/**
+ * MAIN's focused login or code field of one page: its frame key, which field, its box in that frame's viewport and the
+ * viewport's size, never a value or any text of the page. Keep in sync with `WEB_SIGNIN_FIELD_CHANNEL`,
+ * `WEB_SIGNIN_FIELD_MESSAGE`, `FIELD_PX_MAX` and `readPeekField` in `src/onepassword/peek-protocol.ts`.
+ */
+const WEB_SIGNIN_FIELD_CHANNEL = 'mlx:web-signin-field';
+const WEB_SIGNIN_FIELD_MESSAGE = 'mlx:web-signin-field';
+const FIELD_PX_MAX = 100_000;
+
+function isPx(value: unknown, min: number): boolean {
+  return typeof value === 'number' && Number.isSafeInteger(value) && value >= min && value <= FIELD_PX_MAX;
+}
+
+function isFieldRect(value: unknown): boolean {
+  if (typeof value !== 'object' || value === null || Array.isArray(value) || Object.keys(value).length !== 4) {
+    return false;
+  }
+  const rect = value as { x?: unknown; y?: unknown; width?: unknown; height?: unknown };
+  return isPx(rect.x, -FIELD_PX_MAX) && isPx(rect.y, -FIELD_PX_MAX) && isPx(rect.width, 1) && isPx(rect.height, 1);
+}
+
+function isFieldViewport(value: unknown): boolean {
+  if (typeof value !== 'object' || value === null || Array.isArray(value) || Object.keys(value).length !== 2) {
+    return false;
+  }
+  const viewport = value as { width?: unknown; height?: unknown };
+  return isPx(viewport.width, 1) && isPx(viewport.height, 1);
+}
+
+function isPeekField(value: unknown): boolean {
+  if (typeof value !== 'object' || value === null || Array.isArray(value)) return false;
+  const field = value as { guest?: unknown; frame?: unknown; role?: unknown; rect?: unknown; viewport?: unknown };
+  const keys = Object.keys(value).length;
+  if (typeof field.guest !== 'number' || !Number.isSafeInteger(field.guest) || field.guest < 1) return false;
+  if (field.frame === null) return keys === 2;
+  return (
+    keys === 5 &&
+    isText(field.frame, PEEK_FRAME_KEY_MAX) &&
+    (field.role === 'username' || field.role === 'password' || field.role === 'code') &&
+    (field.rect === null || isFieldRect(field.rect)) &&
+    isFieldViewport(field.viewport)
   );
 }
 
@@ -615,6 +659,11 @@ ipcRenderer.on(AGENT_TAB_CHANNEL, (_event: IpcRendererEvent, message: unknown) =
 ipcRenderer.on(WEB_SIGNIN_CHANNEL, (_event: IpcRendererEvent, snapshot: unknown) => {
   if (!isPeekSnapshot(snapshot)) return;
   window.postMessage({ type: WEB_SIGNIN_MESSAGE, snapshot }, '*');
+});
+
+ipcRenderer.on(WEB_SIGNIN_FIELD_CHANNEL, (_event: IpcRendererEvent, field: unknown) => {
+  if (!isPeekField(field)) return;
+  window.postMessage({ type: WEB_SIGNIN_FIELD_MESSAGE, field }, '*');
 });
 
 ipcRenderer.on(CONTROL_PANEL_STATUS_ICON_CHANNEL, (_event: IpcRendererEvent, requestId: unknown, show: unknown) => {

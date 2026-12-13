@@ -1,6 +1,6 @@
 /**
- * Peek sign-in snapshots, as the page reads them, and the `/api/onepassword/peek/*` route shapes. The snapshot half is
- * a copy of `packages/desktop/src/onepassword/peek-protocol.ts`, pinned equal by type in
+ * Peek sign-in snapshots and focused fields, as the page reads them, and the `/api/onepassword/peek/*` route shapes.
+ * The snapshot and field half is a copy of `packages/desktop/src/onepassword/peek-protocol.ts`, pinned equal by type in
  * `packages/desktop/__test__/peek-signin-registry.test.ts`; the route half is a copy of
  * `packages/dashboard/src/onepassword/peek-types.ts`, pinned in `packages/dashboard/__test__/peek-service.test.ts`. No
  * shape here holds a value.
@@ -27,7 +27,11 @@ export interface PeekForm {
   getForm: boolean;
 }
 
-export type PeekStep = 'login' | 'code';
+/**
+ * The login, the one-time code the login's approval covers (`code`), or one one-time code alone that the person's sheet
+ * approved (`code-only`).
+ */
+export type PeekStep = 'login' | 'code' | 'code-only';
 
 export type FilledPart = 'username' | 'password' | 'one-time code';
 
@@ -150,7 +154,7 @@ function readPeekFlow(value: unknown): PeekFlow | null {
   if (!isText(title, 0, PEEK_TITLE_MAX) || !isText(host, 1, PEEK_ORIGIN_MAX)) return null;
   switch (phase) {
     case 'waiting':
-      return step === 'login' || step === 'code' ? { phase, title, host, step } : null;
+      return step === 'login' || step === 'code' || step === 'code-only' ? { phase, title, host, step } : null;
     case 'filled':
     case 'code-filled':
       return isTime(until) ? { phase, title, host, until } : null;
@@ -205,6 +209,74 @@ export function readPeekSnapshot(value: unknown): PeekSnapshot | null {
     read.push(one);
   }
   return { guest, mainOrigin, fillable, forms: read, flow: readFlow, passkey: readPasskey, typed: readTyped };
+}
+
+/** The `type` of the window message the desktop preload posts with a page's focused login or code field. */
+export const WEB_SIGNIN_FIELD_MESSAGE = 'mlx:web-signin-field';
+
+/** A field's box and a viewport's size are whole CSS px, each coordinate within this. */
+export const PEEK_FIELD_PX_MAX = 100_000;
+
+export type FieldRole = 'username' | 'password' | 'code';
+
+/** A field's box in its frame's viewport. */
+export interface FieldRect {
+  x: number;
+  y: number;
+  width: number;
+  height: number;
+}
+
+export interface FieldViewport {
+  width: number;
+  height: number;
+}
+
+/**
+ * A page's focused login or code field: `frame` names a frame of the snapshot's forms whose login form (for `code`, its
+ * code form) holds it, `rect` is its box in that frame's viewport (null while it is out of view), `viewport` that
+ * viewport's size. `frame` null: no such field has the focus.
+ */
+export type PeekField =
+  | { guest: number; frame: string; role: FieldRole; rect: FieldRect | null; viewport: FieldViewport }
+  | { guest: number; frame: null };
+
+export type PeekFieldAt = Extract<PeekField, { frame: string }>;
+
+function isPx(value: unknown, min: number): value is number {
+  return typeof value === 'number' && Number.isSafeInteger(value) && value >= min && value <= PEEK_FIELD_PX_MAX;
+}
+
+function readFieldRect(value: unknown): FieldRect | null {
+  if (typeof value !== 'object' || value === null || Array.isArray(value) || Object.keys(value).length !== 4) {
+    return null;
+  }
+  const { x, y, width, height } = value as Record<string, unknown>;
+  if (!isPx(x, -PEEK_FIELD_PX_MAX) || !isPx(y, -PEEK_FIELD_PX_MAX) || !isPx(width, 1) || !isPx(height, 1)) return null;
+  return { x, y, width, height };
+}
+
+function readFieldViewport(value: unknown): FieldViewport | null {
+  if (typeof value !== 'object' || value === null || Array.isArray(value) || Object.keys(value).length !== 2) {
+    return null;
+  }
+  const { width, height } = value as Record<string, unknown>;
+  return isPx(width, 1) && isPx(height, 1) ? { width, height } : null;
+}
+
+export function readPeekField(value: unknown): PeekField | null {
+  if (typeof value !== 'object' || value === null || Array.isArray(value)) return null;
+  const record = value as Record<string, unknown>;
+  const { guest, frame, role, rect, viewport } = record;
+  const keys = Object.keys(record).length;
+  if (typeof guest !== 'number' || !Number.isSafeInteger(guest) || guest < 1) return null;
+  if (frame === null) return keys === 2 ? { guest, frame: null } : null;
+  if (keys !== 5 || !isText(frame, 1, PEEK_FRAME_KEY_MAX)) return null;
+  if (role !== 'username' && role !== 'password' && role !== 'code') return null;
+  const box = rect === null ? null : readFieldRect(rect);
+  const view = readFieldViewport(viewport);
+  if ((rect !== null && box === null) || view === null) return null;
+  return { guest, frame, role, rect: box, viewport: view };
 }
 
 /** A Password book login that may fill one of the asked origins (a hint; MAIN decides). */

@@ -33,6 +33,7 @@
 .keySlot .key.key {
   width: calc(var(--control-height-sm) - var(--space-2));
   height: calc(var(--control-height-sm) - var(--space-2));
+  overflow: visible;
   min-height: 0;
   border-radius: var(--radius-pill);
 }
@@ -409,6 +410,36 @@
 .vaultButton > svg {
   flex: none;
   color: var(--text-secondary);
+}
+
+/* Over the page and its loading bar, under the sheet's layer; only the hint takes a press. */
+.hintLayer {
+  position: absolute;
+  z-index: 2;
+  inset: 0;
+  overflow: hidden;
+  pointer-events: none;
+}
+
+/* The picker's surface, under a field of the page. */
+.hint {
+  position: absolute;
+  box-sizing: border-box;
+  display: grid;
+  overflow-y: auto;
+  gap: 2px;
+  padding: var(--space-2);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-panel);
+  background: var(--surface-raised);
+  color: var(--foreground);
+  box-shadow: var(--shadow-floating);
+  pointer-events: auto;
+}
+
+/* A show that ended takes no press while it fades. */
+.hint[data-leaving] {
+  pointer-events: none;
 }
 
 /* Read by a screen reader, not shown. */

@@ -355,6 +355,7 @@ export function seam() {
     now: () => Date.now(),
     delay,
     push: pushSnapshot,
+    pushField: () => {},
     log: (line) => logs.push(line),
     openApp: () => {
       opened += 1;

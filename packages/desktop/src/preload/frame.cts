@@ -3,6 +3,15 @@
  * or local page, sandboxed, in its own isolated world. It tells MAIN whether the frame holds a login, sign-up or
  * one-time code form, and never a value. It exposes nothing to the page.
  *
+ * While the username or password field a login fill would write, or the field a code fill would write the one-time
+ * code into, has the focus, it tells MAIN which of them it is, the field's box in the frame's viewport and that
+ * viewport's size, again whenever either changes (looked at once per animation frame while the field is in view and the
+ * document shows, until both held still for a second); no box while no part of it shows past the viewport and the
+ * boxes that clip it, or while the field is out of the page's view through the frames that embed this one; and that no
+ * such field has the focus once that field loses it, the person types in it or presses Escape there. A focus the page fakes, and one
+ * the field gets back with the frame's own (the app gave the page the focus back), are not told. Never a value, a name
+ * or any text of the page.
+ *
  * It writes a login, a one-time code or a made password only when MAIN sends this frame a fill, and only while its own
  * origin is the one the fill names, never into a form that declares GET; it keeps no value after the fill, and Clear
  * empties the fields it filled. When a form holding those fields is submitted, it tells MAIN that much and nothing more,
@@ -63,6 +72,10 @@ const CODE_BOXES_MAX = 8;
 
 /** Keep in sync with `FRAME_PASSKEY_CHANNEL` in `src/onepassword/peek-protocol.ts`. */
 const FRAME_PASSKEY_CHANNEL = 'mlx:frame-passkey';
+
+/** Keep in sync with `FRAME_FIELD_CHANNEL` and `FIELD_PX_MAX` in `src/onepassword/peek-protocol.ts`. */
+const FRAME_FIELD_CHANNEL = 'mlx:frame-field';
+const FIELD_PX_MAX = 100_000;
 
 /** The `type` of the page message {@link watchPasskeys} posts; the literal inside it is pinned equal by a test. */
 const PASSKEY_MESSAGE = 'mlx:passkey';
@@ -150,6 +163,51 @@ export interface FrameUsername {
 export type PasskeyOp = 'get' | 'create';
 
 export type FramePasskey = { op: PasskeyOp; phase: 'start' } | { op: PasskeyOp; phase: 'end'; ok: boolean };
+
+/**
+ * Copies of `FieldRole`, `FieldRect`, `FieldViewport` and `FrameField` in `src/onepassword/peek-protocol.ts`, pinned
+ * equal by type.
+ */
+export type FieldRole = 'username' | 'password' | 'code';
+
+export interface FieldRect {
+  x: number;
+  y: number;
+  width: number;
+  height: number;
+}
+
+export interface FieldViewport {
+  width: number;
+  height: number;
+}
+
+export type FrameField =
+  | { role: FieldRole; start: boolean; rect: FieldRect | null; viewport: FieldViewport }
+  | { role: null };
+
+/**
+ * One ancestor of a focused field, as far as it clips the field: its computed `position`, `overflow-x` and
+ * `overflow-y`, whether paint containment clips it to its padding box whatever its overflow says, whether it is the
+ * containing block of a fixed box (a transform, a filter, a perspective, layout or paint containment), and its padding
+ * box in the viewport (null where it clips nothing).
+ */
+export interface ClipAncestor {
+  position: string;
+  overflowX: string;
+  overflowY: string;
+  paint: boolean;
+  holdsFixed: boolean;
+  box: FieldRect | null;
+}
+
+/** An area that clips a field, its edges in the viewport; an axis it does not clip runs to infinity. */
+export interface FieldClip {
+  left: number;
+  top: number;
+  right: number;
+  bottom: number;
+}
 
 /** One field a fill writes, as an index into the frame's fields, and which part goes there. */
 export interface PlannedField {
@@ -606,6 +664,89 @@ export function fillAnswer(
 }
 
 /**
+ * Which part a fill writes into field `at` ({@link planFill}): the username or the password of a login fill while the
+ * frame holds a login form, or the one-time code of a code fill (`code`) while it holds a code form. Null for any other
+ * field, and for one in a form that declares GET, which a fill refuses.
+ */
+export function focusRole(fields: readonly FieldInfo[], at: number): FieldRole | null {
+  const field = fields[at];
+  if (field === undefined || field.getForm) return null;
+  const forms = classifyFields(fields);
+  if (forms.login) {
+    const planned = planFill(fields, 'login', ['username', 'password']).find((one) => one.index === at);
+    if (planned?.part === 'username' || planned?.part === 'password') return planned.part;
+  }
+  if (forms.code && planFill(fields, 'code', ['one-time code']).some((one) => one.index === at)) return 'code';
+  return null;
+}
+
+function px(value: number, min: number): number {
+  return Math.min(FIELD_PX_MAX, Math.max(min, Math.round(Number.isFinite(value) ? value : 0)));
+}
+
+/**
+ * The areas that clip a field placed with `position`, from its `ancestors`, nearest first. An ancestor clips the field
+ * only on the field's chain of containing blocks: an absolutely placed box passes every unpositioned ancestor up to its
+ * containing block, a fixed one every ancestor up to one that holds fixed boxes.
+ */
+export function fieldClips(position: string, ancestors: readonly ClipAncestor[]): FieldClip[] {
+  const clips: FieldClip[] = [];
+  let placed = position;
+  for (const one of ancestors) {
+    const holds =
+      placed === 'fixed' ? one.holdsFixed : placed === 'absolute' ? one.position !== 'static' || one.holdsFixed : true;
+    if (!holds) continue;
+    placed = one.position;
+    const x = one.paint || one.overflowX !== 'visible';
+    const y = one.paint || one.overflowY !== 'visible';
+    if (one.box === null || !(x || y)) continue;
+    clips.push({
+      left: x ? one.box.x : Number.NEGATIVE_INFINITY,
+      top: y ? one.box.y : Number.NEGATIVE_INFINITY,
+      right: x ? one.box.x + one.box.width : Number.POSITIVE_INFINITY,
+      bottom: y ? one.box.y + one.box.height : Number.POSITIVE_INFINITY,
+    });
+  }
+  return clips;
+}
+
+/**
+ * What the frame sends on `FRAME_FIELD_CHANNEL` for the focused field `role` whose box (`getBoundingClientRect`) is
+ * `box`, in a viewport `width` by `height` CSS px, clipped by `clips` ({@link fieldClips}), and nothing else: whether
+ * it is the focus's first report, whole px within {@link FIELD_PX_MAX}, and no box while the field is empty or no part
+ * of it shows in the viewport and every clip.
+ */
+export function fieldReport(
+  role: FieldRole,
+  start: boolean,
+  box: FieldRect,
+  width: number,
+  height: number,
+  clips: readonly FieldClip[],
+): Extract<FrameField, { role: FieldRole }> {
+  const viewport = { width: px(width, 1), height: px(height, 1) };
+  let left = Math.max(0, box.x);
+  let top = Math.max(0, box.y);
+  let right = Math.min(width, box.x + box.width);
+  let bottom = Math.min(height, box.y + box.height);
+  for (const clip of clips) {
+    left = Math.max(left, clip.left);
+    top = Math.max(top, clip.top);
+    right = Math.min(right, clip.right);
+    bottom = Math.min(bottom, clip.bottom);
+  }
+  const shows = box.width > 0 && box.height > 0 && right > left && bottom > top;
+  if (!shows) return { role, start, rect: null, viewport };
+  const rect = {
+    x: px(box.x, -FIELD_PX_MAX),
+    y: px(box.y, -FIELD_PX_MAX),
+    width: px(box.width, 1),
+    height: px(box.height, 1),
+  };
+  return { role, start, rect, viewport };
+}
+
+/**
  * Runs in the page's own world (`contextBridge.executeInMainWorld`), which serializes it: it may use only its argument
  * and the page's globals, nothing of this file. It wraps `get` and `create` of `CredentialsContainer` so that a call
  * whose options hold `publicKey`, and do not ask for conditional mediation (a quiet autofill offer, not a request),
@@ -807,9 +948,9 @@ function reportKey(forms: FrameForms): string {
 /**
  * The first report of a document is always sent, so a frame that MAIN still knows from its last document is
  * corrected; after that, only a changed report. A page restored from the back-forward cache sends again: MAIN dropped
- * its forms when that navigation committed.
+ * its forms when that navigation committed. `scanned` runs after each scan of a page change, its report sent first.
  */
-function watch(doc: Document, win: Window, reads: FormReads): void {
+function watch(doc: Document, win: Window, reads: FormReads, scanned: () => void): void {
   let lastSent: string | null = null;
   let scan: ReturnType<typeof setTimeout> | null = null;
   const report = (always: boolean): void => {
@@ -824,6 +965,7 @@ function watch(doc: Document, win: Window, reads: FormReads): void {
     scan = setTimeout(() => {
       scan = null;
       report(false);
+      scanned();
     }, SCAN_DELAY_MS);
   };
   const start = (): void => {
@@ -849,6 +991,318 @@ function watch(doc: Document, win: Window, reads: FormReads): void {
   win.addEventListener('pageshow', (event: PageTransitionEvent) => report(event.persisted));
   if (doc.readyState === 'loading') doc.addEventListener('DOMContentLoaded', start, { once: true });
   else start();
+}
+
+/** The input `target` is, or null. */
+function inputOf(target: EventTarget | null | undefined): HTMLInputElement | null {
+  const input = target as HTMLInputElement | null | undefined;
+  return input !== null && input !== undefined && input.localName === 'input' ? input : null;
+}
+
+/** How many ancestors of the focused field are read for what clips it; past them, only the viewport does. */
+const CLIP_DEPTH_MAX = 64;
+
+/** What `element` is as an ancestor that may clip a field ({@link ClipAncestor}). */
+function clipAncestor(element: HTMLElement, win: Window): ClipAncestor {
+  const style = win.getComputedStyle(element);
+  const unboxed: ClipAncestor = {
+    position: 'static',
+    overflowX: 'visible',
+    overflowY: 'visible',
+    paint: false,
+    holdsFixed: false,
+    box: null,
+  };
+  // No box, no position; an inline box is positioned but clips nothing.
+  if (style.display === 'contents') return unboxed;
+  if (style.display === 'inline') return { ...unboxed, position: style.position };
+  const contain = style.contain.split(' ');
+  const paint = contain.includes('paint') || contain.includes('strict') || contain.includes('content');
+  const holdsFixed =
+    paint ||
+    contain.includes('layout') ||
+    style.transform !== 'none' ||
+    style.perspective !== 'none' ||
+    style.filter !== 'none';
+  const clips = paint || style.overflowX !== 'visible' || style.overflowY !== 'visible';
+  const border = clips ? element.getBoundingClientRect() : null;
+  const box =
+    border === null
+      ? null
+      : {
+          x: border.x + element.clientLeft,
+          y: border.y + element.clientTop,
+          width: element.clientWidth,
+          height: element.clientHeight,
+        };
+  return { position: style.position, overflowX: style.overflowX, overflowY: style.overflowY, paint, holdsFixed, box };
+}
+
+/** What clips `input`, up to the body, whose overflow is the viewport's. */
+function clipsOf(input: HTMLInputElement, doc: Document, win: Window): FieldClip[] {
+  const ancestors: ClipAncestor[] = [];
+  for (
+    let at = input.parentElement;
+    at !== null && at !== doc.body && at !== doc.documentElement && ancestors.length < CLIP_DEPTH_MAX;
+    at = at.parentElement
+  ) {
+    ancestors.push(clipAncestor(at, win));
+  }
+  return fieldClips(win.getComputedStyle(input).position, ancestors);
+}
+
+/** The field whose box this frame tells MAIN: never its value. */
+interface Focused {
+  input: HTMLInputElement;
+  role: FieldRole;
+  /** Where the last report put the field, serialized; null before the first, which starts the focus at MAIN. */
+  sent: string | null;
+  /** The animation frame the next look waits for; null while the looks sleep, out of view or with the document hidden. */
+  frame: number | null;
+  resized: ResizeObserver;
+  /** Whether the field is in the page's view, measured against the top frame's viewport through every frame between. */
+  seen: IntersectionObserver;
+  /** What `seen` said last; null before its first answer, which the first report waits for. */
+  inView: boolean | null;
+  /** The field's box and the viewport's size at the last report. */
+  at: string;
+  /** A scroll or a size change since the last report: what clips the field may have moved, so the next look reports. */
+  nudged: boolean;
+  /** The animation frame time since which the box held still; null until the first look after a change or a wake. */
+  still: number | null;
+}
+
+/** The looks sleep once the field's box and the viewport held still this long, until an event wakes them. */
+export const LOOK_IDLE_MS = 1_000;
+
+/** Events at an element of the page, heard in the capture phase, that may move the field with no scroll or resize. */
+const MOVE_EVENTS = ['transitionstart', 'transitionend', 'animationstart', 'animationend'] as const;
+
+function boxAt(box: DOMRect, win: Window): string {
+  return `${box.x} ${box.y} ${box.width} ${box.height} ${win.innerWidth} ${win.innerHeight}`;
+}
+
+/**
+ * Tells MAIN where the focused field a login fill or a code fill writes is ({@link focusRole}, {@link fieldReport}),
+ * from the document's first forms report on (`watch` is called first, so MAIN knows the frame by then). Listened for
+ * on the window in the capture phase, before any page script. A focus counts only when the browser moved it (a page's
+ * own focus event does not) to the document's active element. While the field has the focus, is in view and the
+ * document shows, it reads the field's box once per animation frame and reports when that box or the viewport changed,
+ * or a scroll or a size change came: a transform or a script can move the field and fire nothing. Once nothing changed
+ * for {@link LOOK_IDLE_MS}, the looks sleep until a scroll, a resize, a size change, a change of view, or the start or
+ * end of a transition or an animation in the page wakes them. A scroll inside the page reaches here too: a scroll event
+ * goes past the window in the capture phase wherever it is fired. An intersection observer says whether the field is
+ * in the page's view, through every frame that embeds this one, of other sites too; out of it, the report has no box,
+ * it says so at once, and the looks stop until it is back, as the browser runs no animation frame in a frame of another
+ * site that is out of view. A focus's first report waits for that observer's first answer, which comes after the next
+ * rendering, and a focus that ends before it is told is never told, so however often the page moves the focus, at most
+ * one start and one end go out per frame. A focus that comes back with the frame's own, to the field that had it when
+ * the frame lost it, is no new one: the app gave the page the focus back (the approval sheet closed, another tab), so a
+ * hint the person answered or left stays away. Nor is a focus at the field this frame's fill focused last (`gave`)
+ * when it is the next one, now or once the frame has the focus again: no hint comes under what Portato just filled,
+ * and MAIN takes no such start after a submit for the page asking for a code again. A press in the page makes the
+ * next one new. A field that had the
+ * browser's focus before it was one a fill writes (the page added the password field later) is told from the scan of
+ * the page change that made it one, and a told field the page change made no longer one is told gone; an end the
+ * person made (typing, Escape) stays. Returns that scan's step, for `watch` to call after each scan.
+ */
+function watchField(
+  doc: Document,
+  win: Window,
+  reads: FormReads,
+): { scanned: () => void; gave: (input: HTMLInputElement) => void } {
+  let focused: Focused | null = null;
+  /** The field that had the focus when the frame lost it, until a press in the page or another focus. */
+  let away: HTMLInputElement | null = null;
+  /** The field a fill gave the focus to, until a press in the page, another focus, or its blur. */
+  let given: HTMLInputElement | null = null;
+  /** The field with the browser's focus that no fill writes yet, until it loses it or another focus. */
+  let waiting: HTMLInputElement | null = null;
+  let ready = doc.readyState !== 'loading';
+  const send = (report: FrameField): void => ipcRenderer.send(FRAME_FIELD_CHANNEL, report);
+  const roleOf = (input: HTMLInputElement): FieldRole | null => {
+    const inputs = inputsOf(doc);
+    const at = inputs.indexOf(input);
+    return at < 0 ? null : focusRole(fieldsOf(inputs, reads), at);
+  };
+  const place = (box: DOMRect): void => {
+    if (focused === null || focused.inView === null) return;
+    const { input, role, inView } = focused;
+    focused.at = boxAt(box, win);
+    focused.nudged = false;
+    const clips = inView ? clipsOf(input, doc, win) : [];
+    const shown = fieldReport(role, focused.sent === null, box, win.innerWidth, win.innerHeight, clips);
+    const report = inView ? shown : { ...shown, rect: null };
+    const sent = JSON.stringify([report.rect, report.viewport]);
+    if (sent === focused.sent) return;
+    focused.sent = sent;
+    send(report);
+  };
+  const look = (time: number): void => {
+    if (focused === null) return;
+    focused.frame = null;
+    const box = focused.input.getBoundingClientRect();
+    if (focused.nudged || boxAt(box, win) !== focused.at) {
+      place(box);
+      focused.still = time;
+    } else if (focused.still === null) {
+      focused.still = time;
+    } else if (time - focused.still >= LOOK_IDLE_MS) {
+      return;
+    }
+    focused.frame = win.requestAnimationFrame(look);
+  };
+  /** Looks again from the next animation frame, for at least {@link LOOK_IDLE_MS}, while the field is in view and shows. */
+  const wake = (): void => {
+    if (focused === null) return;
+    focused.still = null;
+    if (focused.frame === null && focused.inView === true && !doc.hidden) {
+      focused.frame = win.requestAnimationFrame(look);
+    }
+  };
+  const nudge = (): void => {
+    if (focused === null) return;
+    focused.nudged = true;
+    wake();
+  };
+  const end = (): void => {
+    if (focused === null) return;
+    if (focused.frame !== null) win.cancelAnimationFrame(focused.frame);
+    focused.resized.disconnect();
+    focused.seen.disconnect();
+    const told = focused.sent !== null;
+    focused = null;
+    if (told) send({ role: null });
+  };
+  const track = (input: HTMLInputElement, role: FieldRole): void => {
+    // What is above the field can grow and leave a box that clips it where it was: the document's own box tells.
+    const resized = new ResizeObserver(nudge);
+    const seen = new IntersectionObserver((entries) => {
+      const last = entries[entries.length - 1];
+      // The browser may still run a callback it queued before `end` disconnected this observer.
+      if (focused === null || focused.seen !== seen || last === undefined) return;
+      focused.inView = last.isIntersecting;
+      place(focused.input.getBoundingClientRect());
+      if (focused.inView) wake();
+      else if (focused.frame !== null) {
+        win.cancelAnimationFrame(focused.frame);
+        focused.frame = null;
+      }
+    });
+    focused = { input, role, sent: null, frame: null, resized, seen, inView: null, at: '', nudged: false, still: null };
+    resized.observe(input);
+    resized.observe(doc.documentElement);
+    seen.observe(input);
+  };
+  const begin = (input: HTMLInputElement): void => {
+    if (input === focused?.input) return;
+    end();
+    waiting = null;
+    const role = roleOf(input);
+    if (role === null) waiting = input;
+    else track(input, role);
+  };
+  const rescan = (): void => {
+    if (focused !== null) {
+      const { input } = focused;
+      const role = roleOf(input);
+      if (role === focused.role) return;
+      end();
+      if (role === null) waiting = input;
+      else track(input, role);
+      return;
+    }
+    const input = waiting;
+    if (input === null || input !== doc.activeElement) return;
+    const role = roleOf(input);
+    if (role === null) return;
+    waiting = null;
+    track(input, role);
+  };
+  win.addEventListener(
+    'focusin',
+    (event: FocusEvent) => {
+      if (!event.isTrusted) return;
+      const input = inputOf(event.target);
+      const back = input !== null && (input === away || input === given);
+      away = null;
+      given = null;
+      if (ready && input !== null && !back && input === doc.activeElement) begin(input);
+    },
+    { capture: true },
+  );
+  win.addEventListener(
+    'focusout',
+    (event: FocusEvent) => {
+      if (event.target === waiting) waiting = null;
+      if (event.target === given) given = null;
+      if (focused !== null && event.target === focused.input) end();
+    },
+    { capture: true },
+  );
+  // Not in the capture phase: an element's blur does not bubble, so only the frame's own reaches here.
+  win.addEventListener('blur', (event: FocusEvent) => {
+    if (event.target === win) away = inputOf(doc.activeElement);
+  });
+  win.addEventListener(
+    'pointerdown',
+    (event: PointerEvent) => {
+      if (!event.isTrusted) return;
+      away = null;
+      given = null;
+    },
+    { capture: true },
+  );
+  win.addEventListener(
+    'keydown',
+    (event: KeyboardEvent) => {
+      if (event.isTrusted && event.key === 'Escape' && focused !== null && event.target === focused.input) end();
+    },
+    { capture: true },
+  );
+  win.addEventListener(
+    'input',
+    (event: Event) => {
+      if (event.isTrusted && focused !== null && event.target === focused.input) end();
+    },
+    { capture: true },
+  );
+  win.addEventListener('scroll', nudge, { capture: true, passive: true });
+  win.addEventListener('resize', nudge, { passive: true });
+  for (const type of MOVE_EVENTS) win.addEventListener(type, nudge, { capture: true, passive: true });
+  // Fired at the document: it passes the window in the capture phase.
+  win.addEventListener(
+    'visibilitychange',
+    () => {
+      if (focused === null) return;
+      if (doc.hidden && focused.frame !== null) {
+        win.cancelAnimationFrame(focused.frame);
+        focused.frame = null;
+      } else if (!doc.hidden) {
+        nudge();
+      }
+    },
+    { capture: true },
+  );
+  win.addEventListener('pagehide', () => {
+    waiting = null;
+    end();
+  });
+  const start = (): void => {
+    ready = true;
+    const input = inputOf(doc.activeElement);
+    if (input !== null) begin(input);
+  };
+  if (ready) start();
+  else doc.addEventListener('DOMContentLoaded', start, { once: true });
+  return {
+    scanned: () => {
+      if (ready) rescan();
+    },
+    gave: (input) => {
+      given = input;
+    },
+  };
 }
 
 /** The text, then `input` and `change`, as typing does. The page's handlers for both run inside this call. */
@@ -982,13 +1436,13 @@ interface HeldSubmit {
 /**
  * Fills on MAIN's word only, never on its own: on `FRAME_FILL_CHANNEL`, while `location.origin` is the fill's origin
  * and before its `until` (MAIN's clock and this one are the machine's). Both hold at each value it writes: a field is
- * clicked and focused as a person would, and the page's handlers for those and for the earlier fields' events run
- * inside this handler, for as long as they take. Once either fails, it writes no more, empties the fields it wrote,
+ * clicked and focused as a person would (named to `gave` first, so that focus starts no hint), and the page's handlers
+ * for those and for the earlier fields' events run inside this handler, for as long as they take. Once either fails, it writes no more, empties the fields it wrote,
  * and answers nothing. Otherwise it answers on `FRAME_FILLED_CHANNEL` and keeps only the fields it wrote, weakly, so
  * Clear can empty them and a submit of their form can be told apart; the fill and its texts are let go when the
  * handler returns.
  */
-function listen(doc: Document, win: Window, reads: FormReads): void {
+function listen(doc: Document, win: Window, reads: FormReads, gave: (input: HTMLInputElement) => void): void {
   let last: { fillId: string; inputs: Array<WeakRef<HTMLInputElement>> } | null = null;
   const typed = new WeakMap<HTMLInputElement, Typed>();
   /** Every input a fill wrote, until this frame empties it. */
@@ -1142,6 +1596,7 @@ function listen(doc: Document, win: Window, reads: FormReads): void {
         const written: HTMLInputElement[] = [];
         for (const { index, text } of texts) {
           const input = inputs[index] as HTMLInputElement;
+          gave(input);
           input.click();
           input.focus();
           if (Date.now() >= fill.until || win.location.origin !== fill.origin) {
@@ -1187,7 +1642,10 @@ function passkeys(win: Window): void {
 
 if (typeof document !== 'undefined' && typeof window !== 'undefined') {
   const reads = formReads(document);
-  watch(document, window, reads);
-  listen(document, window, reads);
+  let rescan = (): void => {};
+  watch(document, window, reads, () => rescan());
+  const field = watchField(document, window, reads);
+  rescan = field.scanned;
+  listen(document, window, reads, field.gave);
   passkeys(window);
 }

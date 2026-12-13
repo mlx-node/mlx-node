@@ -9,7 +9,10 @@ import { describe, expect, it } from 'vite-plus/test';
 // compile here instead of quietly weakening the assertion.
 import * as rpcProtocol from '../../dashboard/src/rpc/protocol.js';
 import { DASHBOARD_PORT_MESSAGE } from '../../dashboard/src/rpc/protocol.js';
-import { WEB_SIGNIN_MESSAGE as UI_WEB_SIGNIN_MESSAGE } from '../../dashboard/ui/src/lib/peek-types.js';
+import {
+  WEB_SIGNIN_FIELD_MESSAGE as UI_WEB_SIGNIN_FIELD_MESSAGE,
+  WEB_SIGNIN_MESSAGE as UI_WEB_SIGNIN_MESSAGE,
+} from '../../dashboard/ui/src/lib/peek-types.js';
 import { FOLDER_PICKED_MESSAGE, PICK_FOLDER_MESSAGE } from '../../dashboard/ui/src/lib/pick-folder.js';
 import {
   PREVIEW_MESSAGE as UI_PREVIEW_MESSAGE,
@@ -111,10 +114,13 @@ import {
 } from '../src/main/window-policy.js';
 import * as windowPolicy from '../src/main/window-policy.js';
 import {
+  FIELD_PX_MAX,
   PEEK_FORMS_MAX,
   PEEK_FRAME_KEY_MAX,
   PEEK_TITLE_MAX,
   WEB_SIGNIN_CHANNEL,
+  WEB_SIGNIN_FIELD_CHANNEL,
+  WEB_SIGNIN_FIELD_MESSAGE,
   WEB_SIGNIN_MESSAGE,
 } from '../src/onepassword/peek-protocol.js';
 import { HELPER_ORIGIN_MAX } from '../src/onepassword/protocol.js';
@@ -1040,6 +1046,19 @@ describe('the preload contract', () => {
     expect(source).toContain('if (!isPeekSnapshot(snapshot)) return;');
     expect(source).toContain(`window.postMessage({ type: WEB_SIGNIN_MESSAGE, snapshot }, '*')`);
     expect(UI_WEB_SIGNIN_MESSAGE).toBe(WEB_SIGNIN_MESSAGE);
+  });
+
+  it('hard-codes the focused field channel, page message and bound, and posts only a field it checked', () => {
+    expect(source).toContain(`const WEB_SIGNIN_FIELD_CHANNEL = '${WEB_SIGNIN_FIELD_CHANNEL}';`);
+    expect(source).toContain(`const WEB_SIGNIN_FIELD_MESSAGE = '${WEB_SIGNIN_FIELD_MESSAGE}';`);
+    expect(source).toContain('const FIELD_PX_MAX = 100_000;');
+    expect(FIELD_PX_MAX).toBe(100_000);
+    expect(source).toContain(
+      'ipcRenderer.on(WEB_SIGNIN_FIELD_CHANNEL, (_event: IpcRendererEvent, field: unknown) => {',
+    );
+    expect(source).toContain('if (!isPeekField(field)) return;');
+    expect(source).toContain(`window.postMessage({ type: WEB_SIGNIN_FIELD_MESSAGE, field }, '*')`);
+    expect(UI_WEB_SIGNIN_FIELD_MESSAGE).toBe(WEB_SIGNIN_FIELD_MESSAGE);
   });
 
   it('passes only the request id and a fixed purpose word of a folder request to MAIN', () => {

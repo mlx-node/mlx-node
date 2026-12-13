@@ -1,10 +1,10 @@
 /**
- * The wire of Peek sign-in, Electron-free: what a page's frames report to MAIN, the metadata snapshots MAIN sends the
- * app window, the calls that fill a frame or save a login, and the two messages that carry a value: `FrameFill` (MAIN to
- * the one frame a fill goes to) and `FrameSubmit` (a frame to MAIN, the password the person typed). No other shape here
- * holds a value. The frame preload (`src/preload/frame.cts`) and the app preload (`src/preload/index.cts`) keep literal
- * copies of the channel names and the shapes they read; the page keeps a copy of the snapshot types and reader
- * (`packages/dashboard/ui/src/lib/peek-types.ts`). Tests pin each copy.
+ * The wire of Peek sign-in, Electron-free: what a page's frames report to MAIN, the metadata snapshots and focused
+ * field boxes MAIN sends the app window, the calls that fill a frame or save a login, and the two messages that carry a
+ * value: `FrameFill` (MAIN to the one frame a fill goes to) and `FrameSubmit` (a frame to MAIN, the password the person
+ * typed). No other shape here holds a value. The frame preload (`src/preload/frame.cts`) and the app preload
+ * (`src/preload/index.cts`) keep literal copies of the channel names and the shapes they read; the page keeps a copy of
+ * the snapshot and field types and readers (`packages/dashboard/ui/src/lib/peek-types.ts`). Tests pin each copy.
  */
 
 import {
@@ -57,6 +57,84 @@ export function readFrameForms(value: unknown): FrameForms | null {
 }
 
 /**
+ * Frame → MAIN, on the guest's own `ipc`: the username or password field a login fill of the frame writes, or the field
+ * a code fill writes the one-time code into, has the focus, its box in the frame's viewport and that viewport's size,
+ * again as either changes; or (`role` null) no such field has it now. `start` is true only on the first report of a focus: frames of other sites run in other processes,
+ * so MAIN may hear a frame's last move or its blur after another frame's start, and only a start takes the focus from
+ * another frame. `rect` is null while no part of the field shows. Never a value or any text of the page.
+ */
+export const FRAME_FIELD_CHANNEL = 'mlx:frame-field';
+
+/** A field's box and a viewport's size are whole CSS px, each coordinate within this. */
+export const FIELD_PX_MAX = 100_000;
+
+export type FieldRole = 'username' | 'password' | 'code';
+
+export interface FieldRect {
+  x: number;
+  y: number;
+  width: number;
+  height: number;
+}
+
+export interface FieldViewport {
+  width: number;
+  height: number;
+}
+
+export type FrameField =
+  | { role: FieldRole; start: boolean; rect: FieldRect | null; viewport: FieldViewport }
+  | { role: null };
+
+function isPx(value: unknown, min: number): value is number {
+  return typeof value === 'number' && Number.isSafeInteger(value) && value >= min && value <= FIELD_PX_MAX;
+}
+
+function readFieldRect(value: unknown): FieldRect | null {
+  if (typeof value !== 'object' || value === null || Array.isArray(value) || Object.keys(value).length !== 4) {
+    return null;
+  }
+  const { x, y, width, height } = value as Record<string, unknown>;
+  if (!isPx(x, -FIELD_PX_MAX) || !isPx(y, -FIELD_PX_MAX) || !isPx(width, 1) || !isPx(height, 1)) return null;
+  return { x, y, width, height };
+}
+
+function readFieldViewport(value: unknown): FieldViewport | null {
+  if (typeof value !== 'object' || value === null || Array.isArray(value) || Object.keys(value).length !== 2) {
+    return null;
+  }
+  const { width, height } = value as Record<string, unknown>;
+  return isPx(width, 1) && isPx(height, 1) ? { width, height } : null;
+}
+
+/** Where a frame's field is, as {@link readFrameField} and {@link readPeekField} read it past their own keys. */
+function readFieldAt(
+  record: Record<string, unknown>,
+): { role: FieldRole; rect: FieldRect | null; viewport: FieldViewport } | null {
+  const { role, rect, viewport } = record;
+  if (role !== 'username' && role !== 'password' && role !== 'code') return null;
+  const box = rect === null ? null : readFieldRect(rect);
+  const view = readFieldViewport(viewport);
+  if ((rect !== null && box === null) || view === null) return null;
+  return { role, rect: box, viewport: view };
+}
+
+/**
+ * A frame's field report: exactly `{role: null}`, or `{role, start, rect, viewport}` within {@link FIELD_PX_MAX}; null
+ * otherwise.
+ */
+export function readFrameField(value: unknown): FrameField | null {
+  if (typeof value !== 'object' || value === null || Array.isArray(value)) return null;
+  const record = value as Record<string, unknown>;
+  const keys = Object.keys(record).length;
+  if (record.role === null) return keys === 1 ? { role: null } : null;
+  const { start } = record;
+  if (keys !== 4 || typeof start !== 'boolean') return null;
+  const at = readFieldAt(record);
+  return at === null ? null : { role: at.role, start, rect: at.rect, viewport: at.viewport };
+}
+
+/**
  * Frame → MAIN, on the guest's own `ipc`: the page called `navigator.credentials.get` or `create` for a passkey
  * (`start`), or that call settled (`end`, `ok` when it gave a credential). A page can send this itself: it may show a
  * sheet and the Password book's Passkey chip for its own site, and nothing more.
@@ -100,8 +178,15 @@ export interface PeekForm {
   getForm: boolean;
 }
 
-/** Which fill a sheet or an agent card approved: the login, or the one-time code after it. */
-export type PeekStep = 'login' | 'code';
+/**
+ * Which fill a sheet or an agent card approved: the login, the one-time code after it that the login's approval covers
+ * (`code`), or, from the person's own sheet only, one one-time code alone (`code-only`).
+ */
+export type PeekStep = 'login' | 'code' | 'code-only';
+
+function isPeekStep(value: unknown): value is PeekStep {
+  return value === 'login' || value === 'code' || value === 'code-only';
+}
 
 export type FilledPart = 'username' | 'password' | 'one-time code';
 
@@ -217,7 +302,7 @@ function readPeekFlow(value: unknown): PeekFlow | null {
   if (!isText(title, 0, PEEK_TITLE_MAX) || !isText(host, 1, HELPER_ORIGIN_MAX)) return null;
   switch (phase) {
     case 'waiting':
-      return step === 'login' || step === 'code' ? { phase, title, host, step } : null;
+      return isPeekStep(step) ? { phase, title, host, step } : null;
     case 'filled':
     case 'code-filled':
       return isTime(until) ? { phase, title, host, until } : null;
@@ -275,6 +360,33 @@ export function readPeekSnapshot(value: unknown): PeekSnapshot | null {
     read.push(one);
   }
   return { guest, mainOrigin, fillable, forms: read, flow: readFlow, passkey: readPasskey, typed: readTyped };
+}
+
+/** MAIN → app window: where a guest's focused login or code field is. Apart from the snapshot, which it never rebuilds. */
+export const WEB_SIGNIN_FIELD_CHANNEL = 'mlx:web-signin-field';
+/** App preload → page: the `type` of the window message that carries it. */
+export const WEB_SIGNIN_FIELD_MESSAGE = 'mlx:web-signin-field';
+
+/**
+ * A page's focused login or code field: `frame` is MAIN's key of a live frame whose last report showed a form of that
+ * kind (a login form, or for `code` a code form) at its live origin; `role`, `rect` and `viewport` are what that frame
+ * said. `frame` null: no such field has the focus.
+ */
+export type PeekField =
+  | { guest: number; frame: string; role: FieldRole; rect: FieldRect | null; viewport: FieldViewport }
+  | { guest: number; frame: null };
+
+/** A field message: exactly `{guest, frame: null}`, or `{guest, frame, role, rect, viewport}`; null otherwise. */
+export function readPeekField(value: unknown): PeekField | null {
+  if (typeof value !== 'object' || value === null || Array.isArray(value)) return null;
+  const record = value as Record<string, unknown>;
+  const { guest, frame } = record;
+  const keys = Object.keys(record).length;
+  if (typeof guest !== 'number' || !Number.isSafeInteger(guest) || guest < 1) return null;
+  if (frame === null) return keys === 2 ? { guest, frame: null } : null;
+  if (keys !== 5 || !isText(frame, 1, PEEK_FRAME_KEY_MAX)) return null;
+  const at = readFieldAt(record);
+  return at === null ? null : { guest, frame, ...at };
 }
 
 /** What one Peek page's live grant allows: the one-time code of the login the person or an agent approved. */
@@ -474,8 +586,7 @@ export function readPeekRequest(value: unknown): PeekRequest | null {
         return null;
       }
       if (!isHelperAccount(account) || !isHelperId(vaultId) || !isHelperId(itemId) || !isHoldTime(until)) return null;
-      if (!isText(title, 0, PEEK_TITLE_MAX) || (step !== 'login' && step !== 'code') || !isPeekOwner(owner))
-        return null;
+      if (!isText(title, 0, PEEK_TITLE_MAX) || !isPeekStep(step) || !isPeekOwner(owner)) return null;
       return { op: 'fill', guest, frame, origin, account, vaultId, itemId, title, step, owner, until };
     }
     default:
