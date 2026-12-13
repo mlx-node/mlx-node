@@ -10,10 +10,15 @@
  * the helper starts no read or 1Password prompt for it later. A login fill leaves a grant: the same owner may fill that
  * login's one-time code once, on the same site, within `CODE_GRANT_MS` of the approval (the fill's `until`), which
  * bounds the password's release too, and until `drop-grant` for that owner (what an agent's Fill once ran for ended).
+ * The person's own sheet may also approve one one-time code alone (`code-only`), with no grant: the code is checked as
+ * a login is, and once it went nothing of that approval is left to fill. An agent's card never approves one.
  *
  * After a fill, MAIN watches the page: once the frame says a form holding the filled fields was submitted, what the page
  * does next gives a verdict (`signin-verdict.ts`) that the snapshot's flow shows. A page that fails the sign-in has the
- * filled fields emptied.
+ * filled fields emptied. Only a code form on the login's site counts as the code being next. One that shows up after
+ * the verdict, while the grant may still fill its code, asks for that code too: a two-factor page can come after a step
+ * with no form. One that shows up after a filled code was submitted, or a new focus at a code field of its frame, ends
+ * that code's line: the site did not take it.
  *
  * Save: while the Control Panel has capture on, a password the person typed into a page and submitted is held, one per
  * page, until a Save or Update sends it to the helper, Not now drops it, the page goes to another site or away, or
@@ -28,6 +33,13 @@
  * ends; the snapshot shows the last such request, so the window can say what the system does with it. A page can send
  * these itself, so a start counts once per {@link PASSKEY_REPORT_MS} per page, and an end only ends a shown start of
  * the same origin and kind; a frame of another site is not heard.
+ *
+ * The focused field: a frame says which of its fields a login fill or a code fill writes has the focus and where it is,
+ * as it moves, and when none has it. MAIN forwards that to the window that holds the page only while the frame is live
+ * and its last report showed a form of that kind at its live origin, apart from the snapshot and at most once per
+ * {@link FIELD_PUSH_MS} per page, the last state always; a new main document ends it. Frames of other sites run in
+ * other processes, so their reports may cross: only a frame's start takes the focus from another frame, and a move or
+ * a blur counts only from the frame that holds it.
  */
 
 import {
@@ -37,7 +49,9 @@ import {
   FRAME_ASK_USERNAME_CHANNEL,
   FRAME_CLEAR_CHANNEL,
   FRAME_FILL_CHANNEL,
+  type FieldRole,
   type FilledPart,
+  type FrameField,
   type FramePasskey,
   type FrameAskUsername,
   type FrameClear,
@@ -49,6 +63,7 @@ import {
   PEEK_FORMS_MAX,
   PEEK_TITLE_MAX,
   type PeekCode,
+  type PeekField,
   type PeekFlow,
   type PeekForm,
   type PeekFormKind,
@@ -102,6 +117,8 @@ export interface PeekSigninDeps {
   now(): number;
   delay(fn: () => void, ms: number): () => void;
   push(snapshot: PeekSnapshot): void;
+  /** Where a page's focused login or code field is, for the window that holds the page. */
+  pushField(field: PeekField): void;
   log(line: string): void;
   /** Opens the 1Password app. */
   openApp(): void;
@@ -125,6 +142,8 @@ export interface PeekSignin {
    * `origin` is of the main frame's site.
    */
   passkey(guest: GuestHandle, origin: string | null, report: FramePasskey): void;
+  /** A frame said where its focused login or code field is, or that none has the focus. */
+  field(guest: GuestHandle, frame: FrameHandle, report: FrameField): void;
   focused(guestId: number): void;
   gone(guestId: number): void;
   snapshot(guestId: number): PeekSnapshot | null;
@@ -152,6 +171,9 @@ export const PEEK_FRAMES_MAX = 32;
 /** A page's passkey start counts once in this long; a start sooner after the last one is dropped. */
 export const PASSKEY_REPORT_MS = 5_000;
 
+/** A page's focused field goes to the window at most once in this long; what comes between, only its last state. */
+export const FIELD_PUSH_MS = 16;
+
 /** Every line the fill logs: none names an account, origin, title, username, or says what 1Password answered. */
 export const PEEK_LOG = {
   lateAnswer: '[mlx] peek sign-in: a 1Password answer came after its fill ended and was dropped',
@@ -166,6 +188,8 @@ interface GrantEntry {
   host: string;
   /** The page's site when the grant was made: a main document on another site drops the grant. */
   mainSite: string | null;
+  /** A form holding the filled fields was submitted. */
+  submitted: boolean;
   cancelExpiry: () => void;
 }
 
@@ -176,6 +200,8 @@ interface Watch {
   fillId: string;
   title: string;
   host: string;
+  /** The login's site: only a code form there can take its code, so only one there says a code is next. */
+  site: string;
   /** The main document's origin and path at the last submit; null until a submit. */
   path: string | null;
   events: VerdictEvent[];
@@ -238,6 +264,12 @@ interface FrameEntry {
   forms: FrameForms;
 }
 
+/** The frame whose login or code field has the focus, and its last report. */
+interface FieldEntry {
+  frame: FrameHandle;
+  report: Extract<FrameField, { role: FieldRole }>;
+}
+
 interface LastFill {
   frame: FrameHandle;
   fillId: string;
@@ -265,6 +297,13 @@ interface GuestEntry {
   passkey: PeekPasskey | null;
   /** When the last passkey start counted; null before any. */
   passkeyAt: number | null;
+  field: FieldEntry | null;
+  /** The last field message pushed, serialized; null before any. */
+  fieldSent: string | null;
+  /** Ends the wait before the next field push; null when none waits. */
+  fieldWait: (() => void) | null;
+  /** The field changed during that wait. */
+  fieldDue: boolean;
 }
 
 function kindsOf(forms: FrameForms): PeekFormKind[] {
@@ -305,10 +344,15 @@ function readRevealed(reply: unknown, step: FillRequest['step']): Revealed {
       return { username, password };
     }
   }
-  if (step === 'code' && kind === 'code-secret' && keys === 2 && typeof code === 'string' && code !== '') {
+  if (step !== 'login' && kind === 'code-secret' && keys === 2 && typeof code === 'string' && code !== '') {
     return { code };
   }
   return 'failed';
+}
+
+/** Which fields a fill of `step` writes. */
+function targetOf(step: FillRequest['step']): FrameFill['target'] {
+  return step === 'login' ? 'login' : 'code';
 }
 
 /** What a frame's answer means for the fill: the parts it filled, or why it filled none. */
@@ -430,6 +474,10 @@ export function createPeekSignin(deps: PeekSigninDeps): PeekSignin {
         typed: null,
         passkey: null,
         passkeyAt: null,
+        field: null,
+        fieldSent: null,
+        fieldWait: null,
+        fieldDue: false,
       };
       guests.set(guest.id, entry);
     }
@@ -549,6 +597,40 @@ export function createPeekSignin(deps: PeekSigninDeps): PeekSignin {
     return { kind: 'saved', saved: { vaultId, itemId, vault, ...sent.login } };
   }
 
+  /**
+   * The page's focused field, while its frame is live and its last report showed a form of its kind (a code form for a
+   * code field, else a login form) at its live origin.
+   */
+  function fieldOf(entry: GuestEntry): PeekField {
+    const kept = entry.field;
+    const known = kept === null ? undefined : entry.frames.get(kept.frame.key);
+    const shown = known !== undefined && (kept?.report.role === 'code' ? known.forms.code : known.forms.login);
+    if (kept === null || known === undefined || !shown || kept.frame.origin() !== known.origin) {
+      return { guest: entry.guest.id, frame: null };
+    }
+    const { role, rect, viewport } = kept.report;
+    return { guest: entry.guest.id, frame: kept.frame.key, role, rect, viewport };
+  }
+
+  /** Pushes the page's focused field when it changed, at most once per {@link FIELD_PUSH_MS}. */
+  function pushField(entry: GuestEntry): void {
+    if (entry.fieldWait !== null) {
+      entry.fieldDue = true;
+      return;
+    }
+    const field = fieldOf(entry);
+    const serialized = JSON.stringify(field);
+    if (serialized === entry.fieldSent || (entry.fieldSent === null && field.frame === null)) return;
+    entry.fieldSent = serialized;
+    deps.pushField(field);
+    entry.fieldWait = deps.delay(() => {
+      entry.fieldWait = null;
+      if (!entry.fieldDue) return;
+      entry.fieldDue = false;
+      if (guests.get(entry.guest.id) === entry && entry.guest.alive()) pushField(entry);
+    }, FIELD_PUSH_MS);
+  }
+
   function schedulePush(entry: GuestEntry): void {
     if (entry.cancelPush !== null) return;
     entry.cancelPush = deps.delay(() => {
@@ -597,6 +679,7 @@ export function createPeekSignin(deps: PeekSigninDeps): PeekSignin {
       },
       host: target.host,
       mainSite: siteOfOrigin(entry.guest.mainOrigin()),
+      submitted: false,
       cancelExpiry: () => {},
     };
     grant.cancelExpiry = deps.delay(() => {
@@ -627,9 +710,20 @@ export function createPeekSignin(deps: PeekSigninDeps): PeekSignin {
   }
 
   /** Watches the page the fill went to, until its verdict. */
-  function startWatch(entry: GuestEntry, fill: Job, title: string, host: string): void {
+  function startWatch(entry: GuestEntry, fill: Job, title: string, target: FillableOrigin): void {
     endWatch(entry);
-    entry.watch = { frame: fill.frame, fillId: fill.id, title, host, path: null, events: [], cancelWake: () => {} };
+    const { host } = target;
+    const site = siteOf(target);
+    entry.watch = {
+      frame: fill.frame,
+      fillId: fill.id,
+      title,
+      host,
+      site,
+      path: null,
+      events: [],
+      cancelWake: () => {},
+    };
   }
 
   /** The verdict on the page's events so far, and what it changes; a page still pending is asked again later. */
@@ -656,6 +750,8 @@ export function createPeekSignin(deps: PeekSigninDeps): PeekSignin {
         endWatch(entry);
         const asked = codeFrame(entry);
         if (asked !== null) entry.flow = { phase: 'code', title, host, frame: asked.frame.key };
+        // The site did not take the code that went: its line ends, and the next code needs the person's own sheet.
+        else if (entry.flow?.phase === 'code-filled') entry.flow = null;
         break;
       }
       case 'signed-in':
@@ -702,14 +798,44 @@ export function createPeekSignin(deps: PeekSigninDeps): PeekSignin {
     if (filled === undefined || (!filled.forms.login && !filled.forms.signup)) entry.flow = null;
   }
 
-  /** Whether the page's live frames hold a login form, and a code form, as one verdict event. */
+  /**
+   * A code form on the login's site that shows up once the verdict is over, while the grant may still fill its code and
+   * the filled form went: a two-factor page reached through a step with no form (a passkey, a phone prompt) settled as
+   * signed in first. Only over no notice or that signed-in one.
+   */
+  function lateCode(entry: GuestEntry): void {
+    const kept = entry.grant;
+    const phase = entry.flow?.phase ?? null;
+    if (kept === null || !kept.submitted || entry.watch !== null || (phase !== null && phase !== 'signed-in')) return;
+    const asked = codeFrame(entry);
+    if (asked !== null)
+      entry.flow = { phase: 'code', title: kept.grant.title, host: kept.host, frame: asked.frame.key };
+  }
+
+  /**
+   * A new focus at a code field of the frame whose code fill was submitted, while its code-filled line stands: the site
+   * asks for a code again in a field it swapped in faster than a forms report tells. The line ends as when the code
+   * form comes back, and the grant stays spent. The frame's own fill never starts a focus.
+   */
+  function codeAgain(entry: GuestEntry, frame: FrameHandle): void {
+    const watch = entry.watch;
+    const shown = fieldOf(entry);
+    if (entry.flow?.phase !== 'code-filled' || watch === null || watch.path === null) return;
+    if (watch.frame.key !== frame.key || shown.frame !== frame.key || shown.role !== 'code') return;
+    endWatch(entry);
+    entry.flow = null;
+    schedulePush(entry);
+  }
+
+  /** Whether the page's live frames hold a login form, and a code form on the watched login's site, as one event. */
   function formsEvent(entry: GuestEntry): VerdictEvent {
     const frames = liveFrames(entry);
+    const site = entry.watch?.site ?? null;
     return {
       t: deps.now(),
       kind: 'forms',
       login: frames.some((frame) => frame.forms.login),
-      code: frames.some((frame) => frame.forms.code),
+      code: frames.some((frame) => frame.forms.code && siteOfOrigin(frame.origin) === site),
     };
   }
 
@@ -837,6 +963,8 @@ export function createPeekSignin(deps: PeekSigninDeps): PeekSignin {
   }
 
   async function fill(request: FillRequest): Promise<PeekReply> {
+    // A code alone is released only on the person's own sheet: an agent's card approves a login.
+    if (request.step === 'code-only' && request.owner !== 'person') return refused('not-allowed');
     // The approval's end as MAIN takes it: never past its own 2 minutes from now.
     const approved = Math.min(request.until, deps.now() + CODE_GRANT_MS);
     if (deps.now() >= approved) return refused('timed-out');
@@ -874,7 +1002,7 @@ export function createPeekSignin(deps: PeekSigninDeps): PeekSignin {
     schedulePush(entry);
 
     const sent = await askHelper(entry, current, approved);
-    const result = sent === null ? frameResult(request.step, await awaitFrame(current)) : sent;
+    const result = sent === null ? frameResult(targetOf(request.step), await awaitFrame(current)) : sent;
     if (guests.get(request.guest) !== entry) return refused('no-guest');
     if (entry.fill === current) entry.fill = null;
     if (typeof result === 'string' && entry.lastFill?.fillId === current.id) {
@@ -888,9 +1016,16 @@ export function createPeekSignin(deps: PeekSigninDeps): PeekSignin {
       entry.flow = result === 'cancelled' ? null : { phase: 'refused', title, host: target.host, code: result };
       reply = refused(result);
     } else {
-      const until = grant === null ? setGrant(entry, request, target, approved).grant.until : grant.grant.until;
-      entry.flow = { phase: grant === null ? 'filled' : 'code-filled', title, host: target.host, until };
-      startWatch(entry, current, title, target.host);
+      let until: number;
+      if (grant !== null) until = grant.grant.until;
+      else {
+        const made = setGrant(entry, request, target, approved);
+        // The sheet approved this one code: its grant has nothing left to fill, and stands only for the notice.
+        if (request.step === 'code-only') made.grant.codeDone = true;
+        until = made.grant.until;
+      }
+      entry.flow = { phase: request.step === 'login' ? 'filled' : 'code-filled', title, host: target.host, until };
+      startWatch(entry, current, title, target);
       reply = { kind: 'filled', filled: result };
     }
     schedulePush(entry);
@@ -1150,7 +1285,9 @@ export function createPeekSignin(deps: PeekSigninDeps): PeekSignin {
       }
       witness(entry, formsEvent(entry));
       recheckFlow(entry);
+      lateCode(entry);
       schedulePush(entry);
+      pushField(entry);
     },
     navigated(guestId): void {
       const entry = guests.get(guestId);
@@ -1158,6 +1295,8 @@ export function createPeekSignin(deps: PeekSigninDeps): PeekSignin {
       entry.frames.clear();
       entry.httpLogins.clear();
       entry.passkey = null;
+      entry.field = null;
+      pushField(entry);
       entry.fill?.stop('frame-moved');
       entry.lastFill = null;
       dropFlow(entry);
@@ -1193,6 +1332,7 @@ export function createPeekSignin(deps: PeekSigninDeps): PeekSignin {
       const entry = guests.get(guestId);
       const watch = entry?.watch ?? null;
       if (entry === undefined || watch === null || watch.frame.key !== frameKey) return;
+      if (entry.grant !== null) entry.grant.submitted = true;
       watch.path = entry.guest.mainPath() ?? '';
       watch.events = [{ t: deps.now(), kind: 'submitted' }];
       judge(entry);
@@ -1219,12 +1359,28 @@ export function createPeekSignin(deps: PeekSigninDeps): PeekSignin {
       }
       schedulePush(entry);
     },
+    field(guest, frame, report): void {
+      if (!guest.alive()) return;
+      const entry = entryOf(guest);
+      const holds = entry.field?.frame.key === frame.key;
+      if (report.role === null) {
+        if (!holds) return;
+        entry.field = null;
+      } else if ((!report.start && !holds) || frame.origin() === null) {
+        return;
+      } else {
+        entry.field = { frame, report };
+        if (report.start) codeAgain(entry, frame);
+      }
+      pushField(entry);
+    },
     focused(guestId): void {
       focusedAt.set(guestId, deps.now());
     },
     gone(guestId): void {
       const entry = guests.get(guestId);
       entry?.cancelPush?.();
+      entry?.fieldWait?.();
       entry?.fill?.stop('no-guest');
       if (entry !== undefined) {
         dropGrant(entry);

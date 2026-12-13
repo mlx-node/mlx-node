@@ -2,9 +2,9 @@
  * Runs a real sandboxed preload (`src/preload/*.cts`) in a test. Vite does not compile `.cts`, so oxc-node strips the
  * types and turns its imports and exports into calls this loader answers, and `node:vm` runs it in this realm. The
  * only module it can import is the `electron` the test hands in: any other import throws, as a relative `require`
- * does in a sandboxed preload. `document`, `window` and `MutationObserver` are what the test passes, `undefined` by
- * default, so the preload's DOM half stays off unless a test plays the page. `HTMLFormElement` and `Element` are this
- * file's {@link FakeForm} and {@link FakeElement}.
+ * does in a sandboxed preload. `document`, `window`, `MutationObserver`, `ResizeObserver` and `IntersectionObserver`
+ * are what the test passes, `undefined` by default, so the preload's DOM half stays off unless a test plays the page.
+ * `HTMLFormElement` and `Element` are this file's {@link FakeForm} and {@link FakeElement}.
  */
 
 import { readFileSync } from 'node:fs';
@@ -22,6 +22,8 @@ export interface PreloadScope {
   document?: unknown;
   window?: unknown;
   MutationObserver?: unknown;
+  ResizeObserver?: unknown;
+  IntersectionObserver?: unknown;
 }
 
 const RUNNER_NAMES = [
@@ -46,7 +48,15 @@ export function loadPreload<T>(name: 'frame' | 'index', scope: PreloadScope): T 
   const refuse = (specifier: string): never => {
     throw new Error(`a sandboxed preload cannot import ${specifier}`);
   };
-  const globals = ['document', 'window', 'MutationObserver', 'HTMLFormElement', 'Element'];
+  const globals = [
+    'document',
+    'window',
+    'MutationObserver',
+    'ResizeObserver',
+    'IntersectionObserver',
+    'HTMLFormElement',
+    'Element',
+  ];
   const run = runInThisContext(`(function (${[...RUNNER_NAMES, ...globals].join(', ')}) {"use strict";\n${code}\n})`, {
     filename: file,
   }) as (...args: unknown[]) => void;
@@ -62,6 +72,8 @@ export function loadPreload<T>(name: 'frame' | 'index', scope: PreloadScope): T 
     scope.document,
     scope.window,
     scope.MutationObserver,
+    scope.ResizeObserver,
+    scope.IntersectionObserver,
     FakeForm,
     FakeElement,
   );

@@ -4,7 +4,7 @@
  * alone could change the answer (`verdictWakeAt`).
  *
  * Within {@link VERDICT_WINDOW_MS} of the last submit:
- * - a one-time code form shows up: `code`;
+ * - a one-time code form on the login's site shows up: `code`;
  * - else the main document left the submitted path, its frames reported, and for {@link SETTLE_MS} since the first of
  *   the reports that followed none has held a login or code form (the settle may end past the window): `signed-in`;
  * - else the main document came back to the submitted path with a login form: `failed`;
@@ -15,7 +15,7 @@ export type VerdictEvent =
   | { t: number; kind: 'submitted' }
   /** `samePath`: the new main document is at the origin and path of the submit. */
   | { t: number; kind: 'navigated'; samePath: boolean }
-  /** The page's frames after a report: whether any holds a login form, or a code form. */
+  /** The page's frames after a report: whether any holds a login form, or a code form on the login's site. */
   | { t: number; kind: 'forms'; login: boolean; code: boolean };
 
 export type Verdict = 'pending' | 'code' | 'signed-in' | 'failed' | 'unknown';

@@ -310,9 +310,10 @@ export class PeekService {
 
   /**
    * Asks MAIN to fill one frame. The person's fill needs "Sign in from Peek"; an agent's needs "Agents can ask to sign
-   * in" (the person approved it on the agent's card). A book id not in the book is `not-found`, and a book login
-   * 1Password no longer has is marked missing. An item that search found is the person's pick only: one no kept list
-   * has is `not-found`, and one whose websites do not fill the origin is `not-for-site`, both before MAIN is asked.
+   * in" (the person approved it on the agent's card); a code alone (`code-only`) is the person's only, `not-allowed`
+   * for an agent. A book id not in the book is `not-found`, and a book login 1Password no longer has is marked
+   * missing. An item that search found is the person's pick only: one no kept list has is `not-found`, and one whose
+   * websites do not fill the origin is `not-for-site`, both before MAIN is asked.
    * `signal` aborting ends the fill as `cancelled`: before MAIN is asked, or by MAIN's `cancel-fill` for this owner,
    * which drops 1Password's late answer and empties what reached the page. A {@link cancel} of its page before MAIN is
    * asked ends it `cancelled` too. `until` (epoch ms) ends the approval's 2 minutes: the agent card's Fill once, else
@@ -344,6 +345,8 @@ export class PeekService {
   ): Promise<PeekFillResult> {
     const { settings } = await this.#deps.book.state();
     if (!isPeekOwner(owner)) return failed('failed');
+    // A code alone is the person's own sheet's: an agent's card approves a login.
+    if (input.step === 'code-only' && owner !== 'person') return failed('not-allowed');
     if (owner === 'person' ? !settings.peek : !settings.agents) return failed('off');
     const target = await this.#target(input, owner);
     if (typeof target === 'string') return failed(target);
@@ -547,7 +550,10 @@ export function peekMatchInput(body: unknown): string[] {
   });
 }
 
-/** `POST /api/onepassword/peek/fill`: `{guest, frame, origin, pick, step}`, each within MAIN's bounds. */
+/**
+ * `POST /api/onepassword/peek/fill`: `{guest, frame, origin, pick, step}`, each within MAIN's bounds; `step` is `login`,
+ * `code` (the code the login's approval covers) or `code-only` (one code the person's sheet approved).
+ */
 export function peekFillInput(body: unknown): PeekFillInput {
   if (!isPlainObject(body)) throw ApiError.badRequest('The body must be an object.');
   onlyKeys(body, ['guest', 'frame', 'origin', 'pick', 'step']);
@@ -557,7 +563,8 @@ export function peekFillInput(body: unknown): PeekFillInput {
     throw ApiError.badRequest('Name the frame.');
   }
   if (!isPeekWireText(origin, PEEK_ORIGIN_MAX)) throw ApiError.badRequest('That origin is not valid.');
-  if (step !== 'login' && step !== 'code') throw ApiError.badRequest('Fill the login or the code.');
+  if (step !== 'login' && step !== 'code' && step !== 'code-only')
+    throw ApiError.badRequest('Fill the login or the code.');
   return { guest, frame, origin, pick: pickOf(body.pick), step };
 }
 

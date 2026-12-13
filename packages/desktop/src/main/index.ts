@@ -70,7 +70,7 @@ import { electronOnePasswordSpawn } from './onepassword-child.js';
 import { createOnePasswordHost, type OnePasswordHost } from './onepassword-host.js';
 import { createSwitchProbe, runLaunchctl } from './onepassword-switch.js';
 import { resolveAppPaths, type AppPaths } from './paths.js';
-import { openOnePasswordApp, pushSnapshot } from './peek-signin-electron.js';
+import { openOnePasswordApp, pushField, pushSnapshot } from './peek-signin-electron.js';
 import { createPeekSignin } from './peek-signin.js';
 import { installAppProtocol, registerSchemes } from './protocol.js';
 import { createQuitHandler } from './quit.js';
@@ -881,6 +881,7 @@ async function bootstrap(): Promise<void> {
       return () => clearTimeout(timer);
     },
     push: pushSnapshot,
+    pushField,
     log: (line) => console.error(line),
     openApp: () => openOnePasswordApp((url) => shell.openExternal(url)),
   });

@@ -287,6 +287,19 @@ describe('fill', () => {
     expect(h.sent).toMatchObject([{ op: 'fill', owner: 'agent:s1', step: 'code' }]);
   });
 
+  it("sends a code alone for the person's sheet only: an agent's is not-allowed, with MAIN asked nothing", async () => {
+    const h = harness({ settings: { peek: true, agents: true }, answer: () => filled });
+    for (const owner of ['agent:s1', 'agent:session-2'] as const) {
+      expect(await h.service.fill(fillInput({ step: 'code-only' }), owner)).toEqual({ ok: false, code: 'not-allowed' });
+    }
+    expect(h.sent).toEqual([]);
+    await h.service.fill(fillInput({ step: 'code-only' }));
+    expect(h.sent).toMatchObject([{ op: 'fill', owner: 'person', step: 'code-only' }]);
+    const off = harness({ settings: { peek: false, agents: true }, answer: () => filled });
+    expect(await off.service.fill(fillInput({ step: 'code-only' }))).toEqual({ ok: false, code: 'off' });
+    expect(off.sent).toEqual([]);
+  });
+
   it("ends as cancelled when its signal aborts: MAIN is not asked, or is told to cancel this owner's fill", async () => {
     const before = harness({ settings: { peek: true, agents: true }, answer: () => filled });
     const gone = new AbortController();
@@ -825,6 +838,7 @@ describe('the route inputs', () => {
     expect(peekFillInput(fillInput())).toEqual(fillInput());
     const item = fillInput({ pick: { account: 'Personal', vaultId: 'v1', itemId: 'github' }, step: 'code' });
     expect(peekFillInput(item)).toEqual(item);
+    expect(peekFillInput(fillInput({ step: 'code-only' }))).toEqual(fillInput({ step: 'code-only' }));
     expect(peekFillInput(fillInput({ frame: 'f'.repeat(64), origin: 'x'.repeat(2048) }))).toMatchObject({
       frame: 'f'.repeat(64),
     });

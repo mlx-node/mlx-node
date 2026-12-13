@@ -13,9 +13,16 @@ import type { WebContents } from 'electron';
 import { afterEach, beforeEach, describe, expect, expectTypeOf, it, vi } from 'vite-plus/test';
 
 import * as PageTypes from '../../dashboard/ui/src/lib/peek-types.js';
-import { attachGuest, ONEPASSWORD_APP_URL, openOnePasswordApp, pathOf } from '../src/main/peek-signin-electron.js';
+import {
+  attachGuest,
+  ONEPASSWORD_APP_URL,
+  openOnePasswordApp,
+  pathOf,
+  pushField,
+} from '../src/main/peek-signin-electron.js';
 import {
   createPeekSignin,
+  FIELD_PUSH_MS,
   type FrameHandle,
   type GuestHandle,
   PASSKEY_REPORT_MS,
@@ -24,13 +31,20 @@ import {
   PUSH_DEBOUNCE_MS,
 } from '../src/main/peek-signin.js';
 import {
+  FIELD_PX_MAX,
+  type FieldRect,
+  type FieldRole,
+  type FieldViewport,
+  FRAME_FIELD_CHANNEL,
   FRAME_FORMS_CHANNEL,
   FRAME_PASSKEY_CHANNEL,
+  type FrameField,
   type FrameForms,
   PEEK_FORMS_MAX,
   PEEK_FRAME_KEY_MAX,
   PEEK_TITLE_MAX,
   type PeekCode,
+  type PeekField,
   type PeekFlow,
   type PeekForm,
   type PeekFormKind,
@@ -39,9 +53,13 @@ import {
   type PeekStep,
   type PeekTyped,
   PEEK_USERNAME_MAX,
+  readFrameField,
   readFrameForms,
+  readPeekField,
   readPeekSnapshot,
   WEB_SIGNIN_CHANNEL,
+  WEB_SIGNIN_FIELD_CHANNEL,
+  WEB_SIGNIN_FIELD_MESSAGE,
   WEB_SIGNIN_MESSAGE,
 } from '../src/onepassword/peek-protocol.js';
 import { HELPER_ORIGIN_MAX } from '../src/onepassword/protocol.js';
@@ -86,6 +104,7 @@ function fakeGuest(id: number, main: string | null = 'https://github.com'): Fake
 }
 
 let pushed: PeekSnapshot[];
+let fields: PeekField[];
 let signin: PeekSignin;
 
 function make(): PeekSignin {
@@ -99,6 +118,9 @@ function make(): PeekSignin {
     push: (snapshot) => {
       pushed.push(structuredClone(snapshot));
     },
+    pushField: (field) => {
+      fields.push(structuredClone(field));
+    },
     log: () => {
       throw new Error('the registry logs nothing');
     },
@@ -111,6 +133,7 @@ function make(): PeekSignin {
 beforeEach(() => {
   vi.useFakeTimers();
   pushed = [];
+  fields = [];
   signin = make();
 });
 afterEach(() => {
@@ -425,6 +448,7 @@ function snapshotCases(): unknown[] {
     ...Object.values(EVERY_PHASE).map((flow) => ({ ...good, flow })),
     { ...good, flow: waiting },
     { ...good, flow: { ...waiting, step: 'code', title: '' } },
+    { ...good, flow: { ...waiting, step: 'code-only' } },
     { ...good, flow: filled },
     { ...good, flow: { ...filled, phase: 'code-filled', until: 0 } },
     ...FLOW_CODES.map((code) => ({ ...good, flow: { phase: 'refused', title: 'GitHub', host: 'github.com', code } })),
@@ -516,7 +540,7 @@ function snapshotCases(): unknown[] {
 }
 
 /** The real app preload, run with a page that records what it is posted. */
-function appPreload(): { relay(snapshot: unknown): void; posted: unknown[] } {
+function appPreload(): { relay(snapshot: unknown): void; relayField(field: unknown): void; posted: unknown[] } {
   const { electron, listeners } = fakeElectron();
   const posted: unknown[] = [];
   const window = {
@@ -528,8 +552,14 @@ function appPreload(): { relay(snapshot: unknown): void; posted: unknown[] } {
   const document = { readyState: 'complete', addEventListener: () => undefined };
   loadPreload('index', { electron, document, window });
   const relay = listeners.get(WEB_SIGNIN_CHANNEL);
+  const relayField = listeners.get(WEB_SIGNIN_FIELD_CHANNEL);
   if (relay === undefined) throw new Error('the app preload does not listen for snapshots');
-  return { relay: (snapshot) => relay({}, structuredClone(snapshot)), posted };
+  if (relayField === undefined) throw new Error('the app preload does not listen for fields');
+  return {
+    relay: (snapshot) => relay({}, structuredClone(snapshot)),
+    relayField: (field) => relayField({}, structuredClone(field)),
+    posted,
+  };
 }
 
 describe('the app preload relays snapshots', () => {
@@ -887,5 +917,311 @@ describe('passkey requests', () => {
       { origin: null, report: { op: 'get', phase: 'end', ok: true } },
     ]);
     guest.emit('destroyed');
+  });
+});
+
+const RECT: FieldRect = { x: 24, y: 300, width: 320, height: 36 };
+/** Where a field is, as MAIN pushes it. */
+const WHERE = { role: 'username', rect: RECT, viewport: { width: 1280, height: 800 } } as const;
+const where = (y: number): typeof WHERE => ({ ...WHERE, rect: { ...RECT, y } });
+/** A focus's first report. */
+const AT: Extract<FrameField, { role: FieldRole }> = { ...WHERE, start: true };
+/** A later report of the same focus. */
+const moved = (y: number): typeof AT => ({ ...where(y), start: false });
+const GONE: FrameField = { role: null };
+
+function fieldCases(): unknown[] {
+  const good = { guest: 7, frame: 'f1', ...WHERE };
+  return [
+    good,
+    { ...good, rect: null },
+    { ...good, role: 'password' },
+    { ...good, role: 'code' },
+    { guest: 7, frame: null },
+    null,
+    [],
+    'f1',
+    { guest: 0, frame: null },
+    { guest: 1.5, frame: null },
+    { guest: '7', frame: null },
+    { guest: 7, frame: null, role: 'username' },
+    { guest: 7 },
+    { ...good, frame: '' },
+    { ...good, frame: 'f'.repeat(PEEK_FRAME_KEY_MAX + 1) },
+    { ...good, frame: 7 },
+    { ...good, role: null },
+    { ...good, role: 'email' },
+    { ...good, value: 'S3CRET' },
+    { guest: 7, frame: 'f1', role: 'username', rect: null },
+    { ...good, rect: { ...RECT, x: 1.5 } },
+    { ...good, rect: { ...RECT, height: 0 } },
+    { ...good, rect: { ...RECT, x: FIELD_PX_MAX + 1 } },
+    { ...good, rect: { ...RECT, text: 'octocat' } },
+    { ...good, viewport: { width: 0, height: 800 } },
+    { ...good, viewport: { width: 1280, height: Number.POSITIVE_INFINITY } },
+    { ...good, viewport: { width: 1280 } },
+  ];
+}
+
+describe('the focused login field', () => {
+  it("forwards a frame's field while its last report shows a login form at its live origin", () => {
+    const guest = fakeGuest(7);
+    const top = fakeFrame('f1', 'https://github.com', true);
+    signin.field(guest, top, AT);
+    expect(fields).toEqual([]);
+    signin.report(guest, top, LOGIN);
+    expect(fields).toEqual([{ guest: 7, frame: 'f1', ...WHERE }]);
+    signin.report(guest, top, NONE);
+    vi.advanceTimersByTime(FIELD_PUSH_MS);
+    expect(fields.at(-1)).toEqual({ guest: 7, frame: null });
+    signin.report(guest, top, LOGIN);
+    vi.advanceTimersByTime(FIELD_PUSH_MS);
+    expect(fields.at(-1)).toEqual({ guest: 7, frame: 'f1', ...WHERE });
+    // The frame holds another document now: its field is not this login's.
+    top.at = 'https://evil.test';
+    signin.field(guest, top, moved(10));
+    vi.advanceTimersByTime(FIELD_PUSH_MS);
+    expect(fields.at(-1)).toEqual({ guest: 7, frame: null });
+    expect(pushed).toEqual([]);
+  });
+
+  it("forwards a code field only while the frame's last report shows a code form, and a login field only with a login form", () => {
+    const guest = fakeGuest(7);
+    const frame = fakeFrame('f2', 'https://github.com');
+    const code = { ...AT, role: 'code' } as const;
+    signin.report(guest, frame, CODE);
+    signin.field(guest, frame, code);
+    expect(fields).toEqual([{ guest: 7, frame: 'f2', ...WHERE, role: 'code' }]);
+    signin.report(guest, frame, LOGIN);
+    vi.advanceTimersByTime(FIELD_PUSH_MS);
+    expect(fields.at(-1)).toEqual({ guest: 7, frame: null });
+    signin.field(guest, frame, AT);
+    vi.advanceTimersByTime(FIELD_PUSH_MS);
+    expect(fields.at(-1)).toEqual({ guest: 7, frame: 'f2', ...WHERE });
+    signin.field(guest, frame, code);
+    vi.advanceTimersByTime(FIELD_PUSH_MS);
+    expect(fields.at(-1)).toEqual({ guest: 7, frame: null });
+    expect(pushed).toEqual([]);
+  });
+
+  it('forwards no field of a frame that shows no login form, has no origin, or of a dead page', () => {
+    const guest = fakeGuest(7);
+    const code = fakeFrame('f2', 'https://accounts.example.com');
+    signin.report(guest, code, CODE);
+    signin.field(guest, code, AT);
+    const gone = fakeFrame('f3', null);
+    signin.report(guest, gone, LOGIN);
+    signin.field(guest, gone, AT);
+    const dead = fakeGuest(8);
+    const frame = fakeFrame('f1', 'https://github.com', true);
+    signin.report(dead, frame, LOGIN);
+    dead.live = false;
+    signin.field(dead, frame, AT);
+    vi.advanceTimersByTime(FIELD_PUSH_MS * 4);
+    expect(fields).toEqual([]);
+  });
+
+  it("ends only on the gone of the frame whose field has the focus: another frame's late blur ends nothing", () => {
+    const guest = fakeGuest(7);
+    const top = fakeFrame('f1', 'https://github.com', true);
+    const inner = fakeFrame('f2', 'https://github.com');
+    signin.report(guest, top, LOGIN);
+    signin.report(guest, inner, LOGIN);
+    signin.field(guest, inner, AT);
+    vi.advanceTimersByTime(FIELD_PUSH_MS);
+    signin.field(guest, top, { ...AT, role: 'password' });
+    vi.advanceTimersByTime(FIELD_PUSH_MS);
+    signin.field(guest, inner, GONE);
+    vi.advanceTimersByTime(FIELD_PUSH_MS);
+    expect(fields).toEqual([
+      { guest: 7, frame: 'f2', ...WHERE },
+      { guest: 7, frame: 'f1', ...WHERE, role: 'password' },
+    ]);
+    signin.field(guest, top, GONE);
+    vi.advanceTimersByTime(FIELD_PUSH_MS);
+    expect(fields.at(-1)).toEqual({ guest: 7, frame: null });
+  });
+
+  it("keeps the focus a frame started when another frame's last move and blur reach MAIN after that start", () => {
+    const guest = fakeGuest(7);
+    const top = fakeFrame('f1', 'https://github.com', true);
+    const inner = fakeFrame('f2', 'https://github.com');
+    signin.report(guest, top, LOGIN);
+    signin.report(guest, inner, LOGIN);
+    signin.field(guest, top, AT);
+    vi.advanceTimersByTime(FIELD_PUSH_MS);
+    // The person went to the inner frame's field; the top frame's move and blur, sent first, come after its start.
+    signin.field(guest, inner, { ...AT, role: 'password' });
+    vi.advanceTimersByTime(FIELD_PUSH_MS);
+    signin.field(guest, top, moved(250));
+    vi.advanceTimersByTime(FIELD_PUSH_MS);
+    signin.field(guest, top, GONE);
+    vi.advanceTimersByTime(FIELD_PUSH_MS);
+    expect(fields).toEqual([
+      { guest: 7, frame: 'f1', ...WHERE },
+      { guest: 7, frame: 'f2', ...WHERE, role: 'password' },
+    ]);
+    // The frame that holds the focus still moves it, and only a new start takes it.
+    signin.field(guest, inner, { ...moved(120), role: 'password' });
+    vi.advanceTimersByTime(FIELD_PUSH_MS);
+    expect(fields.at(-1)).toEqual({ guest: 7, frame: 'f2', ...where(120), role: 'password' });
+    signin.field(guest, top, AT);
+    vi.advanceTimersByTime(FIELD_PUSH_MS);
+    expect(fields.at(-1)).toEqual({ guest: 7, frame: 'f1', ...WHERE });
+    signin.field(guest, top, GONE);
+    signin.field(guest, top, moved(400));
+    vi.advanceTimersByTime(FIELD_PUSH_MS);
+    expect(fields.at(-1)).toEqual({ guest: 7, frame: null });
+    expect(fields).toHaveLength(5);
+  });
+
+  it(`pushes at most once per ${FIELD_PUSH_MS} ms, the last state always, and nothing it pushed already`, () => {
+    const guest = fakeGuest(7);
+    const top = fakeFrame('f1', 'https://github.com', true);
+    signin.report(guest, top, LOGIN);
+    signin.field(guest, top, AT);
+    for (let y = 0; y < 50; y += 1) signin.field(guest, top, moved(y));
+    expect(fields).toHaveLength(1);
+    vi.advanceTimersByTime(FIELD_PUSH_MS);
+    expect(fields).toEqual([
+      { guest: 7, frame: 'f1', ...WHERE },
+      { guest: 7, frame: 'f1', ...where(49) },
+    ]);
+    for (let at = 0; at < 160; at += 1) {
+      signin.field(guest, top, moved(at % 2 === 0 ? 100 : 200));
+      vi.advanceTimersByTime(1);
+    }
+    vi.advanceTimersByTime(FIELD_PUSH_MS);
+    expect(fields.length).toBeLessThanOrEqual(2 + 160 / FIELD_PUSH_MS + 1);
+    expect(fields.at(-1)).toEqual({ guest: 7, frame: 'f1', ...where(200) });
+    const before = fields.length;
+    vi.advanceTimersByTime(FIELD_PUSH_MS * 4);
+    signin.field(guest, top, moved(200));
+    expect(fields).toHaveLength(before);
+  });
+
+  it('ends at a new main document, and pushes nothing after the page is gone', () => {
+    const guest = fakeGuest(7);
+    const top = fakeFrame('f1', 'https://github.com', true);
+    signin.report(guest, top, LOGIN);
+    signin.field(guest, top, AT);
+    vi.advanceTimersByTime(FIELD_PUSH_MS);
+    signin.movedInPage(7);
+    vi.advanceTimersByTime(FIELD_PUSH_MS);
+    expect(fields).toHaveLength(1);
+    signin.navigated(7);
+    expect(fields).toEqual([
+      { guest: 7, frame: 'f1', ...WHERE },
+      { guest: 7, frame: null },
+    ]);
+    // A move the old document sent before it went is no focus of the new one.
+    signin.report(guest, top, LOGIN);
+    signin.field(guest, top, moved(5));
+    vi.advanceTimersByTime(FIELD_PUSH_MS * 4);
+    expect(fields).toHaveLength(2);
+    // Within the wait: what changed goes only when it ends, and a gone page ends it with nothing sent.
+    signin.field(guest, top, AT);
+    expect(fields).toHaveLength(3);
+    signin.field(guest, top, moved(5));
+    signin.gone(7);
+    vi.advanceTimersByTime(FIELD_PUSH_MS * 4);
+    expect(fields).toHaveLength(3);
+    expect(signin.heldValues()).toBe(0);
+  });
+
+  it('goes from a real frame report through MAIN and the app preload to the page reader', () => {
+    const frameCode = loadFramePreload();
+    const raw = structuredClone(
+      frameCode.fieldReport('password', true, { x: 8.2, y: 120, width: 280, height: 40 }, 900, 700, []),
+    );
+    const report = readFrameField(raw);
+    expect(report).not.toBeNull();
+    const guest = fakeGuest(12);
+    const top = fakeFrame('f1', 'https://github.com', true);
+    signin.report(guest, top, LOGIN);
+    signin.field(guest, top, report!);
+    const preload = appPreload();
+    preload.relayField(fields[0]);
+    const message = preload.posted[0] as { type: unknown; field: unknown };
+    expect(message.type).toBe(PageTypes.WEB_SIGNIN_FIELD_MESSAGE);
+    expect(PageTypes.readPeekField(message.field)).toEqual({
+      guest: 12,
+      frame: 'f1',
+      role: 'password',
+      rect: { x: 8, y: 120, width: 280, height: 40 },
+      viewport: { width: 900, height: 700 },
+    });
+  });
+
+  it('has a page copy with the same types, limits and reader as MAIN', () => {
+    expectTypeOf<PageTypes.PeekField>().toEqualTypeOf<PeekField>();
+    expectTypeOf<PageTypes.FieldRole>().toEqualTypeOf<FieldRole>();
+    expectTypeOf<PageTypes.FieldRect>().toEqualTypeOf<FieldRect>();
+    expectTypeOf<PageTypes.FieldViewport>().toEqualTypeOf<FieldViewport>();
+    expect(PageTypes.WEB_SIGNIN_FIELD_MESSAGE).toBe(WEB_SIGNIN_FIELD_MESSAGE);
+    expect(PageTypes.PEEK_FIELD_PX_MAX).toBe(FIELD_PX_MAX);
+    for (const value of fieldCases()) {
+      expect(PageTypes.readPeekField(value), JSON.stringify(value)).toEqual(readPeekField(value));
+    }
+    expect(fieldCases().filter((value) => readPeekField(value) !== null)).toHaveLength(5);
+  });
+
+  it('is relayed by the app preload exactly as the page reader takes it', () => {
+    const preload = appPreload();
+    for (const value of fieldCases()) {
+      const before = preload.posted.length;
+      preload.relayField(value);
+      if (readPeekField(value) === null) {
+        expect(preload.posted.length, JSON.stringify(value)).toBe(before);
+      } else {
+        expect(preload.posted.at(-1), JSON.stringify(value)).toEqual({ type: WEB_SIGNIN_FIELD_MESSAGE, field: value });
+      }
+    }
+  });
+
+  it("reads a frame's field on the guest's own ipc, only from a frame with a key, and pushes to its own window", () => {
+    const seen: Array<{ key: string; report: unknown }> = [];
+    const recorder = {
+      report: () => undefined,
+      field: (_guest: unknown, frame: FrameHandle, report: unknown) => seen.push({ key: frame.key, report }),
+      gone: () => undefined,
+    };
+    const ipc = new EventEmitter();
+    const guest = Object.assign(new EventEmitter(), {
+      id: 43,
+      ipc,
+      isDestroyed: () => false,
+      getTitle: () => '',
+      getURL: () => 'https://github.com/login',
+      mainFrame: null,
+    });
+    const sent: Array<{ channel: string; payload: unknown }> = [];
+    const embedder = {
+      isDestroyed: () => false,
+      send: (channel: string, payload: unknown) => sent.push({ channel, payload }),
+    };
+    attachGuest(guest as unknown as WebContents, embedder as unknown as WebContents, recorder as unknown as PeekSignin);
+    const frame = { processId: 3, frameToken: 'top', origin: 'https://github.com', detached: false, parent: null };
+    const top = Object.assign(frame, { isDestroyed: () => false });
+    const field = (from: unknown, raw: unknown): void => {
+      ipc.emit(FRAME_FIELD_CHANNEL, { senderFrame: from }, structuredClone(raw));
+    };
+    field(top, AT);
+    ipc.emit(FRAME_FORMS_CHANNEL, { senderFrame: top }, structuredClone(LOGIN));
+    field(top, AT);
+    field(top, { ...AT, value: 'S3CRET' });
+    field(null, AT);
+    field({ ...top, frameToken: 'other' }, AT);
+    field(top, GONE);
+    expect(seen.map((one) => one.report)).toEqual([AT, GONE]);
+    expect(new Set(seen.map((one) => one.key)).size).toBe(1);
+    pushField({ guest: 43, frame: null });
+    pushField({ guest: 44, frame: null });
+    expect(sent).toEqual([{ channel: WEB_SIGNIN_FIELD_CHANNEL, payload: { guest: 43, frame: null } }]);
+    guest.emit('destroyed');
+    const glue = readFileSync(fileURLToPath(new URL('../src/main/peek-signin-electron.ts', import.meta.url)), 'utf8');
+    expect(glue).toContain('guest.ipc.on(FRAME_FIELD_CHANNEL, (event, raw: unknown) => {');
+    const index = readFileSync(fileURLToPath(new URL('../src/main/index.ts', import.meta.url)), 'utf8');
+    expect(index).toContain('    pushField,\n');
   });
 });

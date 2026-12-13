@@ -1,8 +1,9 @@
 /**
  * Pure rules of Sign in with 1Password in Peek: when the key button shows, what its picker and its search list, which
  * frame a login fills, what the approval sheet and the line under the toolbar say, and how a fill's answer moves the
- * sheet. Also the save line for a login the person typed, the sign-up menu's Make a strong password, and the sheet for
- * a page that asks for a passkey. Every input is a snapshot from MAIN or a route answer; nothing here holds a value.
+ * sheet. Also the save line for a login the person typed, the sign-up menu's Make a strong password, the sheet for a
+ * page that asks for a passkey, and the hint under a focused login or code field and where it goes. Every input is a snapshot
+ * or a focused field from MAIN, or a route answer; nothing here holds a value.
  */
 
 import { fill } from './chat-strings';
@@ -16,25 +17,30 @@ import {
 } from './onepassword-types';
 import { titleLetter } from './password-book-view';
 import {
+  type FieldRect,
   PASSWORD_UPDATE_ENABLED,
   PEEK_MATCH_ORIGINS_MAX,
   type PeekCode,
+  type PeekFieldAt,
   type PeekFillResult,
+  type PeekFlow,
   type PeekForm,
   type PeekHoldInput,
   type PeekLogin,
   type PeekMakeResult,
   type PeekMatch,
   type PeekOffer,
+  type PeekPick,
   type PeekSaveResult,
   type PeekSaveVault,
   type PeekSearch,
   type PeekSearchResult,
   type PeekSnapshot,
+  type PeekStep,
   type PeekTyped,
 } from './peek-types';
 import type { HostOs } from './platform';
-import { WEB } from './web-strings';
+import { WEB, withKeys } from './web-strings';
 
 const OP = INTEGRATIONS.onePassword;
 const BOOK = INTEGRATIONS.book;
@@ -56,6 +62,9 @@ export const PEEK_FILL_CALL_MS = 2 * 60_000 + 15_000;
 export const PEEK_SAVE_CALL_MS = 6 * 60_000;
 
 export type SheetPhase = 'asking' | 'waiting' | 'error';
+
+/** What the sheet approves: a login, or one one-time code alone (`code-only`). */
+export type SheetStep = Exclude<PeekStep, 'code'>;
 
 /** Where the sheet is: approving, waiting for MAIN's answer, or showing why nothing was filled. */
 export type SheetStage = { phase: 'asking' } | { phase: 'waiting' } | { phase: 'error'; code: PeekCode };
@@ -472,6 +481,56 @@ export function chooseFrame(s: PeekSnapshot, login: PeekLogin): PeekForm | null 
   return fits.find((form) => form.top) ?? fits[0] ?? null;
 }
 
+/**
+ * The code form the login's one-time code alone may fill, on a page with no login form it fills: one at an origin it
+ * matches, the top frame first. Null for a login with no one-time code.
+ */
+export function chooseCodeFrame(s: PeekSnapshot, login: PeekLogin): PeekForm | null {
+  if (!login.methods.otp || chooseFrame(s, login) !== null) return null;
+  const fits = s.forms.filter((form) => form.kind === 'code' && login.origins.includes(form.origin));
+  return fits.find((form) => form.top) ?? fits[0] ?? null;
+}
+
+/**
+ * Where the key menu's pick of `login` fills its code alone: under the code field whose hint showed as the menu opened
+ * (`over`), that field's code form while the page still has it, for a login with a one-time code that lists its
+ * origin; else {@link chooseCodeFrame}. Null: the login's own sheet.
+ */
+export function menuCodeForm(s: PeekSnapshot, login: PeekLogin, over: HintModel | null): PeekForm | null {
+  if (over !== null && over.form.kind === 'code' && over.field.guest === s.guest && login.methods.otp) {
+    const form = s.forms.find((one) => sameForm(one, over.form));
+    if (form !== undefined && login.origins.includes(form.origin)) return form;
+  }
+  return chooseCodeFrame(s, login);
+}
+
+/** The login the person's own sheet last filled on a page, for its one-time code. */
+export interface FilledPick {
+  guest: number;
+  pick: PeekPick;
+  otp: boolean;
+}
+
+/**
+ * Whether a pick of `login`'s one-time code first asks MAIN to fill it on the approval of the person's own fill of
+ * that login on this page (`filled`), whatever the line under the toolbar names: MAIN alone knows whether that approval
+ * still covers a code there ({@link codeRideAfter}). Otherwise the code asks on its own sheet.
+ */
+export function ridesGrant(s: PeekSnapshot, filled: FilledPick | null, login: PeekLogin): filled is FilledPick {
+  if (filled === null || filled.guest !== s.guest || !filled.otp) return false;
+  return 'book' in filled.pick && filled.pick.book === login.id;
+}
+
+/**
+ * What a code pick that asked MAIN on the approval of the person's fill does with the answer: nothing more once it
+ * filled or was cancelled; `'sheet'` when no approval covers that code (`no-grant`), so the person approves it on its
+ * own sheet and no line tells it; else the code the line under the toolbar tells.
+ */
+export function codeRideAfter(result: PeekFillResult): 'sheet' | PeekCode | null {
+  if (result.ok || result.code === 'cancelled') return null;
+  return result.code === 'no-grant' ? 'sheet' : result.code;
+}
+
 export function sameForm(a: PeekForm | null, b: PeekForm | null): boolean {
   if (a === null || b === null) return false;
   return a.frame === b.frame && a.origin === b.origin && a.kind === b.kind && a.top === b.top;
@@ -483,15 +542,19 @@ export function formGone(s: PeekSnapshot | null, form: PeekForm): boolean {
 }
 
 /**
- * Try again: the frame the login fills now. `send` only when it is the frame the sheet shows; another frame goes back
- * to asking, so the person approves the frame they see.
+ * Try again: the frame the login, or its code alone, fills now. A code alone keeps the code form its sheet shows while
+ * the page still has it, a login form of the login beside it or not. `send` only when it is the frame the sheet shows;
+ * another frame goes back to asking, so the person approves the frame they see.
  */
 export function retryForm(
   s: PeekSnapshot | null,
   login: PeekLogin,
   shown: PeekForm | null,
+  step: SheetStep = 'login',
 ): { form: PeekForm | null; send: boolean } {
-  const form = s === null ? null : chooseFrame(s, login);
+  if (s === null) return { form: null, send: false };
+  const kept = step === 'code-only' ? s.forms.find((form) => sameForm(form, shown)) : undefined;
+  const form = kept ?? (step === 'login' ? chooseFrame(s, login) : chooseCodeFrame(s, login));
   return { form, send: sameForm(form, shown) };
 }
 
@@ -545,16 +608,17 @@ export function codeText(code: PeekCode, os: HostOs): string {
   }
 }
 
-function bodyOf(s: PeekSnapshot, login: PeekLogin, form: PeekForm, found: boolean): RichText {
+function bodyOf(s: PeekSnapshot, login: PeekLogin, form: PeekForm, found: boolean, step: SheetStep): RichText {
   const sites = crossSites(s, form);
   if (sites !== null) return richFill(S.crossSite, sites, 'frameHost');
+  if (step === 'code-only') return richFill(S.bodyCode, { host: form.host }, 'host');
   if (found) return richFill(S.bodyFound, { host: form.host }, 'host');
   const username = login.username;
   const parts = username === null ? S.parts.password : username.includes('@') ? S.parts.email : S.parts.username;
   return richFill(login.methods.otp ? S.body : S.bodyNoCode, { parts, host: form.host }, 'host');
 }
 
-/** `found`: a login search found (`foundLogin`), not a book login. */
+/** `found`: a login search found (`foundLogin`), not a book login. `step` `code-only`: the login's one-time code alone. */
 export function sheetModel(
   s: PeekSnapshot,
   login: PeekLogin,
@@ -563,6 +627,7 @@ export function sheetModel(
   code: PeekCode | null,
   os: HostOs,
   found = false,
+  step: SheetStep = 'login',
 ): SheetModel {
   const item: SheetItem = {
     letter: titleLetter(login.title),
@@ -571,9 +636,9 @@ export function sheetModel(
     dimmed: false,
   };
   const base: SheetModel = {
-    title: S.sheetTitle,
+    title: step === 'login' ? S.sheetTitle : S.codeSheetTitle,
     item,
-    body: form === null ? [] : bodyOf(s, login, form, found),
+    body: form === null ? [] : bodyOf(s, login, form, found, step),
     note: null,
     waiting: null,
     error: null,
@@ -584,7 +649,7 @@ export function sheetModel(
   if (phase === 'waiting') return { ...base, waiting: OP.waiting };
   const why = code ?? 'failed';
   const retry = CODE_LINES[why][1];
-  const error = codeText(why, os);
+  const error = step === 'login' ? codeText(why, os) : codeFillText(why, os);
   if (why === 'not-found') {
     const missing = { ...item, line: S.notFoundLine, dimmed: true };
     return { ...base, item: missing, body: [], error, primary: found ? null : S.removeFromBook };
@@ -1042,4 +1107,186 @@ export function passkeyAsked(s: PeekSnapshot | null): { key: string; origin: str
   const key = passkeyKey(s);
   const passkey = s?.passkey ?? null;
   return key === null || passkey === null ? null : { key, origin: passkey.origin };
+}
+
+/** A login the hint under a focused field lists. */
+export interface HintRow {
+  /** The book id. */
+  id: string;
+  letter: string;
+  title: string;
+  /** " · {username}" after the title, as the search rows show it; null with none. */
+  user: string | null;
+  line: string;
+  /** Gone from 1Password: dimmed, and it cannot be picked. */
+  missing: boolean;
+}
+
+export interface HintModel {
+  /** Names the show: another field, or the form's other field, pops a new panel. */
+  key: string;
+  /** The login form the focused field is in (for a `code` field, its code form): a pick fills there. */
+  form: PeekForm;
+  /** The focused field, in view: its box in its frame's viewport. */
+  field: PeekFieldAt & { rect: FieldRect };
+  rows: HintRow[];
+  /** After the rows when more logins that fill the field match than {@link HINT_ROWS_MAX}, with the key menu's keys. */
+  more: string | null;
+  /** The key menu's keys, when every login shows. */
+  foot: string | null;
+  /** Read to a screen reader once per show. */
+  live: string;
+}
+
+export const HINT_ROWS_MAX = 3;
+
+/** While the page's fill runs or what it filled stands, there is no hint: the fields hold the login, or a code is next. */
+const HINT_QUIET_PHASES: ReadonlySet<PeekFlow['phase']> = new Set<PeekFlow['phase']>([
+  'waiting',
+  'filled',
+  'code',
+  'code-filled',
+]);
+
+/** Under a code field, only a fill that runs or a code that was filled quiets the hint: the code is what is next. */
+const HINT_QUIET_CODE_PHASES: ReadonlySet<PeekFlow['phase']> = new Set<PeekFlow['phase']>(['waiting', 'code-filled']);
+
+/**
+ * The hint under a focused login or code field, or null when it does not show. It shows for the field MAIN says has
+ * the focus and is in view, in a login form of the snapshot (a code form for a `code` field), while the key shows with
+ * its dot (for a `code` field, while Peek may fill the page: a page that also makes a new password has a sign-up key
+ * with no dot, and the hint is the way to its code), nothing is open over the page (`blocked`: the address is edited,
+ * the picker or a sheet is open, the tab is behind) and no fill runs or stands. It lists the book logins that list that
+ * form's origin and can fill the field (a password, or a one-time code for a `code` field), those 1Password still has
+ * first, while one of them can be picked. The rest stay in the key menu; where that is the sign-up menu, every one
+ * shows. A pick opens the sheet, or fills the code ({@link ridesGrant}).
+ */
+export function hintModel(
+  s: PeekSnapshot | null,
+  m: PeekMatch | null,
+  field: PeekFieldAt | null,
+  blocked: boolean,
+  mac: boolean,
+): HintModel | null {
+  if (s === null || m === null || field === null || blocked || field.guest !== s.guest) return null;
+  const key = keyButtonModel(s, m);
+  const code = field.role === 'code';
+  const quiet = code ? HINT_QUIET_CODE_PHASES : HINT_QUIET_PHASES;
+  const shows = code ? m.enabled && s.fillable : key.visible && key.dot;
+  if (!shows || (s.flow !== null && quiet.has(s.flow.phase))) return null;
+  const kind = code ? 'code' : 'login';
+  const form = s.forms.find((one) => one.kind === kind && one.frame === field.frame);
+  const rect = field.rect;
+  if (form === undefined || rect === null) return null;
+  const fits = m.logins.filter(
+    (login) => login.origins.includes(form.origin) && (code ? login.methods.otp : login.methods.password),
+  );
+  const pickable = fits.filter((login) => !login.missing);
+  const first = pickable[0];
+  if (first === undefined) return null;
+  const logins = [...pickable, ...fits.filter((login) => login.missing)];
+  // On a sign-up page the key opens the sign-up menu, which lists no login: the hint shows them all and names no keys.
+  const menu = signUpForm(s) === null;
+  const shown = menu ? logins.slice(0, HINT_ROWS_MAX) : logins;
+  const rest = logins.length - shown.length;
+  const keys = mac ? WEB.keys.keyMenu.mac : WEB.keys.keyMenu.other;
+  const said = code
+    ? pickable.length === 1
+      ? fill(S.hint.liveCodeOne, { title: first.title })
+      : fill(S.hint.liveCodeMany, { n: pickable.length })
+    : pickable.length === 1
+      ? fill(S.hint.liveOne, { title: first.title })
+      : fill(S.hint.liveMany, { n: pickable.length });
+  const live = menu ? `${said} ${fill(S.hint.liveKeys, { keys })}` : said;
+  return {
+    key: JSON.stringify([s.guest, field.frame, field.role]),
+    form,
+    field: { ...field, rect },
+    rows: shown.map((login) => ({
+      id: login.id,
+      letter: titleLetter(login.title),
+      title: login.title,
+      user:
+        login.username === null || login.username === '' ? null : fill(BOOK.titleLine, { username: login.username }),
+      line: login.missing ? S.notFoundLine : code ? S.hint.code : S.hint.fill,
+      missing: login.missing,
+    })),
+    more: rest > 0 ? withKeys(fill(S.hint.more, { n: rest }), WEB.keys.keyMenu, mac) : null,
+    foot: rest > 0 || !menu ? null : withKeys(S.keyMenu, WEB.keys.keyMenu, mac),
+    live,
+  };
+}
+
+/** A box in the hint layer's own coordinates (CSS px): `getBoundingClientRect` less the layer's. */
+export interface HintBox {
+  x: number;
+  y: number;
+  width: number;
+  height: number;
+}
+
+export interface HintPlace {
+  x: number;
+  /** The panel's top edge; above the field (`origin` 'bottom left'), its bottom edge, so it grows up from there. */
+  y: number;
+  width: number;
+  /** The room on its side of the field or under the key: more rows scroll. */
+  maxHeight: number;
+  /** Where it grows from: the field's start edge below or above it, or the key's end. */
+  origin: 'top left' | 'bottom left' | 'top right';
+}
+
+export const HINT_WIDTH_MIN = 272;
+export const HINT_WIDTH_MAX = 360;
+/** Under the key, the picker's width. */
+const HINT_KEY_WIDTH = 340;
+const HINT_GAP = 4;
+const HINT_INSET = 4;
+/** With less room than this under the field, and more above, the hint opens above it. */
+const HINT_FLIP_ROOM = 300;
+/** One login row (52 px) with the panel's padding and border: with less room than this, no hint. */
+const HINT_ROOM_MIN = 72;
+
+function clamp(value: number, min: number, max: number): number {
+  return Math.max(min, Math.min(max, value));
+}
+
+/**
+ * Where the hint goes for a field of the page's top frame. `page` is the `<webview>` box and `scale` its client width
+ * over the guest's `innerWidth`, which covers any page and window zoom, so the field's box maps onto it. As wide as the
+ * field within [{@link HINT_WIDTH_MIN}, {@link HINT_WIDTH_MAX}], at its start edge, 4 px under it; above it with less
+ * than {@link HINT_FLIP_ROOM} px left below and more above. No taller than the room on that side, so never over the
+ * field, and wholly inside the page, so never over the toolbar. Null when that side has less than
+ * {@link HINT_ROOM_MIN} px, the page has no width or the scale is unknown.
+ */
+export function hintPlace(page: HintBox, scale: number, rect: FieldRect): HintPlace | null {
+  if (!Number.isFinite(scale) || scale <= 0 || page.width <= 2 * HINT_INSET) return null;
+  const left = page.x + rect.x * scale;
+  const top = page.y + rect.y * scale;
+  const bottom = top + rect.height * scale;
+  const width = Math.min(clamp(rect.width * scale, HINT_WIDTH_MIN, HINT_WIDTH_MAX), page.width - 2 * HINT_INSET);
+  const roomBelow = page.y + page.height - HINT_INSET - (bottom + HINT_GAP);
+  const roomAbove = top - HINT_GAP - (page.y + HINT_INSET);
+  const flip = roomBelow < HINT_FLIP_ROOM && roomAbove > roomBelow;
+  const maxHeight = flip ? roomAbove : roomBelow;
+  if (maxHeight < HINT_ROOM_MIN) return null;
+  const x = clamp(left, page.x + HINT_INSET, page.x + page.width - HINT_INSET - width);
+  return flip
+    ? { x, y: top - HINT_GAP, width, maxHeight, origin: 'bottom left' }
+    : { x, y: bottom + HINT_GAP, width, maxHeight, origin: 'top left' };
+}
+
+/**
+ * Where the hint goes for a field of a subframe: under the key button (`key`), end-aligned as the picker is, wholly
+ * inside the page and no taller than the room under its top. Null when that room is less than {@link HINT_ROOM_MIN} px
+ * or the page has no width.
+ */
+export function hintKeyPlace(page: HintBox, key: HintBox): HintPlace | null {
+  if (page.width <= 2 * HINT_INSET) return null;
+  const width = Math.min(HINT_KEY_WIDTH, page.width - 2 * HINT_INSET);
+  const y = Math.max(key.y + key.height + HINT_GAP, page.y + HINT_INSET);
+  const maxHeight = page.y + page.height - HINT_INSET - y;
+  if (maxHeight < HINT_ROOM_MIN) return null;
+  const x = clamp(key.x + key.width - width, page.x + HINT_INSET, page.x + page.width - HINT_INSET - width);
+  return { x, y, width, maxHeight, origin: 'top right' };
 }

@@ -24,8 +24,11 @@ export interface PeekForm {
   getForm: boolean;
 }
 
-/** Which fill a sheet or an agent card approved: the login, or the one-time code after it. */
-export type PeekStep = 'login' | 'code';
+/**
+ * Which fill a sheet or an agent card approved: the login, the one-time code after it that the login's approval covers
+ * (`code`), or, from the person's own sheet only, one one-time code alone (`code-only`).
+ */
+export type PeekStep = 'login' | 'code' | 'code-only';
 
 export type FilledPart = 'username' | 'password' | 'one-time code';
 

@@ -406,7 +406,7 @@ export class AgentLogins implements LoginsSource {
     peek: NonNullable<AgentLoginsDeps['peek']>,
     login: BookLogin,
     place: Place,
-    step: PeekStep,
+    step: Exclude<PeekStep, 'code-only'>,
     owner: PeekOwner,
     signal: AbortSignal,
     until: number,

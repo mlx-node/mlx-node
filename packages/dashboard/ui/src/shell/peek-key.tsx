@@ -45,6 +45,8 @@ export interface PeekKeyProps {
   picker: PickerModel;
   open: boolean;
   onOpenChange: (open: boolean) => void;
+  /** A press on the key began: the page's field loses the focus to it before its click opens the menu. */
+  onPress: () => void;
   /** A login row, by its book id. */
   onPick: (id: string) => void;
   mac: boolean;
@@ -71,15 +73,17 @@ export interface PeekKeyProps {
 
 /**
  * A login's mark, title and line; `user` follows the title in secondary text, where the title's ellipsis cuts it
- * first. `dimmed`, it is a plain row that cannot be picked.
+ * first. `dimmed`, it is a plain row that cannot be picked. The picker's rows, and the hint's under a field (out of the
+ * Tab order there: `tabIndex` -1).
  */
-function Row({
+export function Row({
   letter,
   title,
   user,
   line,
   end,
   dimmed,
+  tabIndex,
   onPick,
 }: {
   letter: string;
@@ -88,6 +92,7 @@ function Row({
   line: string;
   end?: ReactNode;
   dimmed: boolean;
+  tabIndex?: number;
   onPick: () => void;
 }): ReactElement {
   const text = (
@@ -111,7 +116,7 @@ function Row({
     );
   }
   return (
-    <button type="button" data-peek-row="" className={styles.pickRow} onClick={onPick}>
+    <button type="button" data-peek-row="" className={styles.pickRow} tabIndex={tabIndex} onClick={onPick}>
       {text}
     </button>
   );
@@ -171,6 +176,7 @@ export function PeekKey({
   picker,
   open,
   onOpenChange,
+  onPress,
   onPick,
   mac,
   search,
@@ -195,6 +201,7 @@ export function PeekKey({
           label={model.label}
           tooltip={withKeys(S.keyMenu, WEB.keys.keyMenu, mac)}
           aria-keyshortcuts={mac ? 'Alt+Meta+L' : 'Control+Alt+L'}
+          onPointerDown={onPress}
           icon={
             <span className={styles.keyIcon}>
               <KeyRound size={16} strokeWidth={1.75} aria-hidden="true" />

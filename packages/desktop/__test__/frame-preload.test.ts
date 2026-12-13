@@ -13,11 +13,16 @@ import { afterEach, beforeEach, describe, expect, expectTypeOf, it, vi } from 'v
 
 import { PASSKEY_REPORT_MS } from '../src/main/peek-signin.js';
 import {
+  FIELD_PX_MAX,
+  type FieldRect,
+  type FieldRole,
+  type FieldViewport,
   type FilledPart,
   FRAME_ASK_USERNAME_CHANNEL,
   FRAME_CLEAR_CHANNEL,
   FRAME_CODE_LENGTH_MAX,
   FRAME_CODE_LENGTH_MIN,
+  FRAME_FIELD_CHANNEL,
   FRAME_FILL_CHANNEL,
   FRAME_FILL_ID_MAX,
   FRAME_FILLED_CHANNEL,
@@ -26,6 +31,7 @@ import {
   FRAME_SUBMIT_CHANNEL,
   FRAME_SUBMITTED_CHANNEL,
   FRAME_USERNAME_CHANNEL,
+  type FrameField,
   type FrameFill,
   type FrameFilled,
   type FrameForms,
@@ -35,6 +41,7 @@ import {
   type FrameSubmitted,
   type FrameUsername,
   PEEK_USERNAME_MAX,
+  readFrameField,
   readFrameFilled,
   readFrameForms,
   readFramePasskey,
@@ -45,8 +52,14 @@ import {
 } from '../src/onepassword/peek-protocol.js';
 import { HELPER_SECRET_MAX } from '../src/onepassword/protocol.js';
 import type {
+  ClipAncestor,
+  FieldClip,
   FieldInfo,
+  FieldRect as FieldRectCopy,
+  FieldRole as FieldRoleCopy,
+  FieldViewport as FieldViewportCopy,
   FilledPart as FilledPartCopy,
+  FrameField as FrameFieldCopy,
   FrameFill as FrameFillCopy,
   FrameFilled as FrameFilledCopy,
   FrameForms as FrameCopy,
@@ -79,7 +92,7 @@ import {
 } from './frame-preload-load.js';
 
 const frame = loadFramePreload();
-const { SUBMIT_ACT_MS } = frame;
+const { LOOK_IDLE_MS, SUBMIT_ACT_MS } = frame;
 const source = readFileSync(fileURLToPath(new URL('../src/preload/frame.cts', import.meta.url)), 'utf8');
 
 function field(over: Partial<FieldInfo> = {}): FieldInfo {
@@ -428,6 +441,9 @@ describe('the frame preload source', () => {
     expect(frame.TYPED_KEEP_MS).toBe(TYPED_HOLD_MS);
     expect(source).toContain(`const FRAME_PASSKEY_CHANNEL = '${FRAME_PASSKEY_CHANNEL}';`);
     expect(source).toContain("const PASSKEY_MESSAGE = 'mlx:passkey';");
+    expect(source).toContain(`const FRAME_FIELD_CHANNEL = '${FRAME_FIELD_CHANNEL}';`);
+    expect(source).toContain('const FIELD_PX_MAX = 100_000;');
+    expect(FIELD_PX_MAX).toBe(100_000);
   });
 
   it('sends only its reports and answers, and listens only for a fill, a clear and a username ask', () => {
@@ -440,6 +456,7 @@ describe('the frame preload source', () => {
     }
     expect(calls).toEqual([
       'ipcRenderer.send(FRAME_FORMS_CHANNEL',
+      'ipcRenderer.send(FRAME_FIELD_CHANNEL',
       'ipcRenderer.send(FRAME_SUBMITTED_CHANNEL',
       'ipcRenderer.send(FRAME_SUBMIT_CHANNEL',
       'ipcRenderer.on(FRAME_FILL_CHANNEL',
@@ -456,6 +473,9 @@ describe('the frame preload source', () => {
     );
     expect(source).toContain('ipcRenderer.send(FRAME_USERNAME_CHANNEL, usernameAnswer(fillId, fields, values));');
     expect(source).toContain('ipcRenderer.send(FRAME_FORMS_CHANNEL, forms);');
+    expect(source).toContain(
+      'const send = (report: FrameField): void => ipcRenderer.send(FRAME_FIELD_CHANNEL, report);',
+    );
     expect(source).toContain('const forms = formsReport(fieldsOf(inputsOf(doc), reads));');
     expect(source).toContain('ipcRenderer.send(FRAME_FILLED_CHANNEL, answer);');
     expect(source).toContain('ipcRenderer.send(FRAME_SUBMITTED_CHANNEL, submittedReport());');
@@ -475,7 +495,7 @@ describe('the frame preload source', () => {
 
   it('starts its page half only where a document exists, with the form getters taken before any page script', () => {
     expect(source).toContain(
-      "if (typeof document !== 'undefined' && typeof window !== 'undefined') {\n  const reads = formReads(document);\n  watch(document, window, reads);\n  listen(document, window, reads);\n  passkeys(window);\n}",
+      "if (typeof document !== 'undefined' && typeof window !== 'undefined') {\n  const reads = formReads(document);\n  let rescan = (): void => {};\n  watch(document, window, reads, () => rescan());\n  const field = watchField(document, window, reads);\n  rescan = field.scanned;\n  listen(document, window, reads, field.gave);\n  passkeys(window);\n}",
     );
   });
 });
@@ -2486,5 +2506,1049 @@ describe('the passkey watch as the frame preload starts it', () => {
     await expect(waiting).resolves.toBe('credential');
     await flush();
     expect(page.reports()).toEqual([[{ op: 'get', phase: 'start' }], [{ op: 'get', phase: 'end', ok: true }]]);
+  });
+});
+
+/** GitHub's two-factor field (`/sessions/two-factor/app`), as the frame reads it. */
+const GITHUB_OTP = field({
+  name: 'app_otp',
+  id: 'app_totp',
+  autocomplete: 'one-time-code',
+  label: 'Authentication code',
+  placeholder: 'XXXXXX',
+});
+
+describe('the focused login field', () => {
+  it('names the part a login fill writes into the field, in a login form only', () => {
+    expect(frame.focusRole([email(), password()], 0)).toBe('username');
+    expect(frame.focusRole([email(), password()], 1)).toBe('password');
+    expect(frame.focusRole([password({ autocomplete: 'current-password' })], 0)).toBe('password');
+    expect(frame.focusRole([email(), password(), field({ type: 'search', form: 1 })], 2)).toBeNull();
+    expect(frame.focusRole([email(), password()], 2)).toBeNull();
+    expect(frame.focusRole([email(), newPassword(), newPassword()], 0)).toBeNull();
+    expect(frame.focusRole([field({ type: 'search' })], 0)).toBeNull();
+    expect(frame.focusRole([email({ getForm: true }), password({ getForm: true })], 1)).toBeNull();
+  });
+
+  it('names the field a code fill writes the one-time code into, in a code form only', () => {
+    expect(frame.classifyFields([GITHUB_OTP])).toEqual(forms({ code: true }));
+    expect(frame.focusRole([GITHUB_OTP], 0)).toBe('code');
+    expect(boxes(6).map((_, at) => frame.focusRole(boxes(6), at))).toEqual(Array(6).fill('code'));
+    // The fill writes the first code field: a second one, and an email beside it, get nothing.
+    const two = [email(), GITHUB_OTP, field({ name: 'otp' })];
+    expect(two.map((_, at) => frame.focusRole(two, at))).toEqual([null, 'code', null]);
+    const both = [email(), password(), field({ name: 'code' })];
+    expect(both.map((_, at) => frame.focusRole(both, at))).toEqual(['username', 'password', 'code']);
+    expect(frame.focusRole([field({ name: 'otp', readOnly: true })], 0)).toBeNull();
+    expect(frame.focusRole([field({ name: 'otp', getForm: true })], 0)).toBeNull();
+    expect(frame.focusRole([field({ name: 'zip_code' })], 0)).toBeNull();
+    expect(frame.focusRole(boxes(3), 0)).toBeNull();
+  });
+
+  it('reports whole px within the bound, whether it starts the focus, and no box while the field is out of view', () => {
+    const at = { x: 10.4, y: 200.6, width: 300.2, height: 31.5 };
+    expect(frame.fieldReport('username', true, at, 1280.4, 800, [])).toEqual({
+      role: 'username',
+      start: true,
+      rect: { x: 10, y: 201, width: 300, height: 32 },
+      viewport: { width: 1280, height: 800 },
+    });
+    expect(frame.fieldReport('password', false, { x: -40, y: -10, width: 300, height: 32 }, 1280, 800, [])).toEqual({
+      role: 'password',
+      start: false,
+      rect: { x: -40, y: -10, width: 300, height: 32 },
+      viewport: { width: 1280, height: 800 },
+    });
+    const out = [
+      { x: 0, y: -32, width: 300, height: 32 },
+      { x: 0, y: 800, width: 300, height: 32 },
+      { x: -300, y: 0, width: 300, height: 32 },
+      { x: 1280, y: 0, width: 300, height: 32 },
+      { x: 0, y: 0, width: 0, height: 32 },
+    ];
+    for (const box of out) {
+      expect(frame.fieldReport('username', false, box, 1280, 800, []), JSON.stringify(box)).toEqual({
+        role: 'username',
+        start: false,
+        rect: null,
+        viewport: { width: 1280, height: 800 },
+      });
+    }
+    const huge = frame.fieldReport('username', true, { x: -1e9, y: 10, width: 2e9, height: 0.4 }, 1e7, 1e7, []);
+    expect(huge).toEqual({
+      role: 'username',
+      start: true,
+      rect: { x: -FIELD_PX_MAX, y: 10, width: FIELD_PX_MAX, height: 1 },
+      viewport: { width: FIELD_PX_MAX, height: FIELD_PX_MAX },
+    });
+    expect(frame.fieldReport('password', true, { x: 0, y: 0, width: 10, height: 10 }, 0, 0.2, []).viewport).toEqual({
+      width: 1,
+      height: 1,
+    });
+    for (const report of [huge, frame.fieldReport('password', false, out[0]!, 1280, 800, [])]) {
+      expect(readFrameField(structuredClone(report))).toEqual(report);
+    }
+  });
+
+  it('shows no box for a field no part of which shows inside every box that clips it', () => {
+    const box = { x: 24, y: 300, width: 320, height: 36 };
+    const rect = (clips: FieldClip[]) => frame.fieldReport('username', false, box, 1280, 800, clips).rect;
+    const all = Number.POSITIVE_INFINITY;
+    // A scroller from y 100 to 300: the field just below it shows nowhere; one px in, and its whole box goes.
+    expect(rect([{ left: 0, top: 100, right: 600, bottom: 300 }])).toBeNull();
+    expect(rect([{ left: 0, top: 100, right: 600, bottom: 301 }])).toEqual(box);
+    expect(rect([{ left: -all, top: -all, right: all, bottom: 200 }])).toBeNull();
+    expect(rect([{ left: 344, top: -all, right: all, bottom: all }])).toBeNull();
+    expect(rect([{ left: 343, top: -all, right: all, bottom: all }])).toEqual(box);
+    // Each clip holds a part of the field, but no part is in both.
+    const leftPart = { left: 0, top: 0, right: 100, bottom: 800 };
+    expect(rect([leftPart, { left: 200, top: 0, right: 1280, bottom: 800 }])).toBeNull();
+    expect(rect([leftPart, { left: 50, top: 0, right: 1280, bottom: 800 }])).toEqual(box);
+    // Out of the viewport, a clip that holds it shows nothing either.
+    expect(frame.fieldReport('username', false, { ...box, y: 900 }, 1280, 800, [leftPart]).rect).toBeNull();
+  });
+
+  it('clips a field only by the ancestors on its chain of containing blocks', () => {
+    const plain = (over: Partial<ClipAncestor> = {}): ClipAncestor => ({
+      position: 'static',
+      overflowX: 'visible',
+      overflowY: 'visible',
+      paint: false,
+      holdsFixed: false,
+      box: null,
+      ...over,
+    });
+    const scroller = (over: Partial<ClipAncestor> = {}): ClipAncestor =>
+      plain({ overflowX: 'auto', overflowY: 'hidden', box: { x: 0, y: 100, width: 600, height: 200 }, ...over });
+    const edges = { left: 0, top: 100, right: 600, bottom: 300 };
+    const small = { x: 10, y: 10, width: 50, height: 50 };
+    const smallEdges = { left: 10, top: 10, right: 60, bottom: 60 };
+    const all = Number.POSITIVE_INFINITY;
+    expect(frame.fieldClips('static', [plain(), scroller()])).toEqual([edges]);
+    expect(frame.fieldClips('relative', [scroller(), scroller({ box: small })])).toEqual([edges, smallEdges]);
+    expect(frame.fieldClips('static', [scroller({ overflowX: 'visible' })])).toEqual([
+      { left: -all, top: 100, right: all, bottom: 300 },
+    ]);
+    expect(frame.fieldClips('static', [scroller({ overflowY: 'visible', overflowX: 'clip' })])).toEqual([
+      { left: 0, top: -all, right: 600, bottom: all },
+    ]);
+    expect(frame.fieldClips('static', [scroller({ overflowX: 'visible', overflowY: 'visible' })])).toEqual([]);
+    expect(frame.fieldClips('static', [scroller({ overflowX: 'visible', overflowY: 'visible', paint: true })])).toEqual(
+      [edges],
+    );
+    // An absolutely placed field passes the unpositioned ancestors up to its containing block.
+    expect(
+      frame.fieldClips('absolute', [scroller(), plain({ position: 'relative' }), scroller({ box: small })]),
+    ).toEqual([smallEdges]);
+    expect(frame.fieldClips('absolute', [scroller({ position: 'sticky' })])).toEqual([edges]);
+    expect(frame.fieldClips('absolute', [scroller({ holdsFixed: true })])).toEqual([edges]);
+    // A fixed one passes every ancestor up to one that holds fixed boxes.
+    const positioned = [scroller(), scroller({ position: 'relative' }), scroller({ position: 'absolute' })];
+    expect(frame.fieldClips('fixed', positioned)).toEqual([]);
+    expect(frame.fieldClips('fixed', [scroller(), plain({ holdsFixed: true }), scroller({ box: small })])).toEqual([
+      smallEdges,
+    ]);
+    // An ancestor placed absolutely takes the field past the unpositioned ones above it.
+    expect(
+      frame.fieldClips('static', [
+        plain({ position: 'absolute' }),
+        scroller(),
+        scroller({ position: 'relative', box: small }),
+      ]),
+    ).toEqual([smallEdges]);
+  });
+
+  it('is read by MAIN only as exactly what the frame sends', () => {
+    const at = {
+      role: 'password',
+      start: false,
+      rect: { x: 0, y: -5, width: 10, height: 10 },
+      viewport: { width: 9, height: 9 },
+    };
+    expect(readFrameField(at)).toEqual(at);
+    expect(readFrameField({ ...at, start: true })).toEqual({ ...at, start: true });
+    expect(readFrameField({ ...at, rect: null })).toEqual({ ...at, rect: null });
+    expect(readFrameField({ role: null })).toEqual({ role: null });
+    const { start: _start, ...noStart } = at;
+    const refused: unknown[] = [
+      null,
+      [],
+      'username',
+      { role: null, rect: null },
+      { role: null, start: true },
+      noStart,
+      { ...at, start: 1 },
+      { ...at, start: 'true' },
+      { ...at, start: null },
+      { role: 'email', start: true, rect: null, viewport: at.viewport },
+      { ...at, value: 'S3CRET' },
+      { role: 'username', start: true, rect: null },
+      { ...at, rect: { ...at.rect, x: 0.5 } },
+      { ...at, rect: { ...at.rect, width: 0 } },
+      { ...at, rect: { ...at.rect, y: -FIELD_PX_MAX - 1 } },
+      { ...at, rect: { ...at.rect, name: 'password' } },
+      { ...at, rect: { x: 0, y: 0, width: 10 } },
+      { ...at, viewport: { width: 0, height: 9 } },
+      { ...at, viewport: { width: FIELD_PX_MAX + 1, height: 9 } },
+      { ...at, viewport: { width: Number.NaN, height: 9 } },
+      { ...at, viewport: { width: 9, height: 9, scale: 2 } },
+      { ...at, viewport: [9, 9] },
+    ];
+    for (const value of refused) expect(readFrameField(value), JSON.stringify(value)).toBeNull();
+  });
+
+  it('keeps its copies of the field types equal to MAIN', () => {
+    expectTypeOf<FieldRoleCopy>().toEqualTypeOf<FieldRole>();
+    expectTypeOf<FieldRectCopy>().toEqualTypeOf<FieldRect>();
+    expectTypeOf<FieldViewportCopy>().toEqualTypeOf<FieldViewport>();
+    expectTypeOf<FrameFieldCopy>().toEqualTypeOf<FrameField>();
+    expectTypeOf(frame.fieldReport).returns.toEqualTypeOf<Extract<FrameField, { role: FieldRole }>>();
+  });
+});
+
+/** What the fake page's `getComputedStyle` gives an element that sets none of it. */
+const STYLE = {
+  display: 'block',
+  position: 'static',
+  overflowX: 'visible',
+  overflowY: 'visible',
+  contain: 'none',
+  transform: 'none',
+  perspective: 'none',
+  filter: 'none',
+};
+
+/** An ancestor of the page's inputs, nearest first: its computed style and its border box, `border` px wide. */
+interface FakeBlock {
+  style?: Partial<typeof STYLE>;
+  box?: FieldRect;
+  border?: number;
+}
+
+/**
+ * The real `frame.cts` over a page whose inputs take the focus, move and get typed in: its window is a {@link FakeTarget}
+ * that keeps the listeners the preload adds, and it runs each animation frame and resize callback when the test says.
+ * Its intersection observers answer whether their field is in the page's view: first after the frame that follows
+ * `observe`, as the browser's do, then whenever the test says it changed. The inputs sit in `blocks`, nearest first,
+ * then the body.
+ */
+function fieldPage(
+  fields: FieldInfo[],
+  {
+    readyState = 'complete',
+    method = 'post',
+    blocks = [] as FakeBlock[],
+  }: { readyState?: string; method?: string; blocks?: FakeBlock[] } = {},
+) {
+  const { electron, sent, listeners } = fakeElectron();
+  const form = fakeForm('a', { querySelectorAll: () => [] }, method);
+  const documentElement = { localName: 'html', parentElement: null };
+  const body = { localName: 'body', parentElement: documentElement };
+  const ancestors = blocks.map((block) => {
+    const box = block.box ?? { x: 0, y: 0, width: 1280, height: 800 };
+    const border = block.border ?? 0;
+    const style = { ...STYLE, ...block.style };
+    // An inline box has no client area.
+    const inline = style.display === 'inline';
+    return Object.assign(new FakeTarget(), {
+      localName: 'div',
+      parentElement: null as unknown,
+      computed: style,
+      clientLeft: inline ? 0 : border,
+      clientTop: inline ? 0 : border,
+      clientWidth: inline ? 0 : box.width - 2 * border,
+      clientHeight: inline ? 0 : box.height - 2 * border,
+      getBoundingClientRect: () => box,
+    });
+  });
+  ancestors.forEach((block, at) => {
+    block.parentElement = ancestors[at + 1] ?? body;
+  });
+  const inputs = fields.map((info) => {
+    const input = Object.assign(fakeInput(info), {
+      form,
+      listening: [],
+      parentElement: ancestors[0] ?? body,
+      box: { x: 24, y: 300, width: 320, height: 36 },
+      /** How often its box was read. */
+      boxReads: 0,
+      getBoundingClientRect: () => {
+        input.boxReads += 1;
+        return input.box;
+      },
+    });
+    return input;
+  });
+  const frames = new Map<number, (time: number) => void>();
+  let frameIds = 0;
+  /** The time an animation frame runs at (ms): each run of the frames that wait is one 16 ms frame later. */
+  let clock = 0;
+  const resizes: Array<() => void> = [];
+  const observed: unknown[] = [];
+  let disconnected = 0;
+  class FakeResizeObserver {
+    constructor(callback: () => void) {
+      resizes.push(callback);
+    }
+    observe(target: unknown): void {
+      observed.push(target);
+    }
+    disconnect(): void {
+      disconnected += 1;
+    }
+  }
+  const mutations: Array<() => void> = [];
+  class FakeMutationObserver {
+    constructor(callback: () => void) {
+      mutations.push(callback);
+    }
+    observe(): void {}
+  }
+  /** Each intersection observer the preload made, in order: what it watches, and whether it answered yet. */
+  const views: Array<{
+    callback: (entries: Array<{ target: unknown; isIntersecting: boolean }>) => void;
+    targets: unknown[];
+    answered: boolean;
+  }> = [];
+  let inView = true;
+  const answer = (view: (typeof views)[number]): void => {
+    view.answered = true;
+    view.callback(view.targets.map((target) => ({ target, isIntersecting: inView })));
+  };
+  class FakeIntersectionObserver {
+    readonly #view: (typeof views)[number];
+    constructor(callback: (typeof views)[number]['callback'], options?: unknown) {
+      expect(options).toBeUndefined();
+      this.#view = { callback, targets: [], answered: false };
+      views.push(this.#view);
+    }
+    observe(target: unknown): void {
+      this.#view.targets.push(target);
+    }
+    disconnect(): void {
+      this.#view.targets = [];
+    }
+  }
+  let styleReads = 0;
+  const loaded: Array<() => void> = [];
+  const document = {
+    readyState,
+    hidden: false,
+    activeElement: null as unknown,
+    documentElement,
+    body,
+    addEventListener: (type: string, listener: () => void, options: unknown) => {
+      if (type !== 'DOMContentLoaded') return;
+      expect(options).toEqual({ once: true });
+      loaded.push(listener);
+    },
+    querySelectorAll: (selector: string) => (selector === 'input' ? inputs : []),
+  };
+  const window = Object.assign(new FakeTarget(), {
+    location: { origin: 'https://github.com' },
+    innerWidth: 1280,
+    innerHeight: 800,
+    getComputedStyle: (element: { computed?: typeof STYLE }) => {
+      styleReads += 1;
+      return element.computed ?? STYLE;
+    },
+    requestAnimationFrame: (callback: (time: number) => void) => {
+      frameIds += 1;
+      frames.set(frameIds, callback);
+      return frameIds;
+    },
+    cancelAnimationFrame: (id: number) => {
+      frames.delete(id);
+    },
+  });
+  loadPreload<FramePreload>('frame', {
+    electron,
+    document,
+    window,
+    MutationObserver: FakeMutationObserver,
+    ResizeObserver: FakeResizeObserver,
+    IntersectionObserver: FakeIntersectionObserver,
+  });
+  const target = (at: number): FakeTarget => inputs[at] as unknown as FakeTarget;
+  const event = (type: string, on: unknown, isTrusted = true, bubbles = true) =>
+    fakeEvent(type, on, { isTrusted, bubbles, cancelable: false });
+  return {
+    document,
+    inputs,
+    ancestors,
+    observed,
+    disconnected: () => disconnected,
+    channels: () => sent.map((one) => one.channel),
+    reports: () => sent.filter((one) => one.channel === FRAME_FIELD_CHANNEL).map((one) => one.args[0]),
+    /** MAIN's fill reaches the frame. */
+    fill(payload: FrameFill): void {
+      listeners.get(FRAME_FILL_CHANNEL)?.({}, structuredClone(payload));
+    },
+    load(): void {
+      document.readyState = 'interactive';
+      for (const listener of loaded.splice(0)) listener();
+    },
+    /** The browser moves the focus to the field: it is the active element first, then its `focusin` comes. */
+    focus(at: number): void {
+      document.activeElement = inputs[at];
+      dispatch([window, target(at)], event('focusin', inputs[at]));
+    },
+    /** A `focusin` at the field that leaves the active element as it is: the page's own, unless `isTrusted`. */
+    focusEvent(at: number, isTrusted = false): void {
+      dispatch([window, target(at)], event('focusin', inputs[at], isTrusted));
+    },
+    blur(at: number): void {
+      dispatch([window, target(at)], event('focusout', inputs[at]));
+      document.activeElement = null;
+    },
+    /** The frame loses the focus, as when the app takes it: the field's own blur, then the window's. */
+    frameBlur(at: number): void {
+      dispatch([window, target(at)], event('focusout', inputs[at]));
+      dispatch([window], event('blur', window, true, false));
+    },
+    /** The frame gets the focus back: the window's, then the field's own. */
+    frameFocus(at: number): void {
+      document.activeElement = inputs[at];
+      dispatch([window], event('focus', window, true, false));
+      dispatch([window, target(at)], event('focusin', inputs[at]));
+    },
+    press(at: number, isTrusted = true): void {
+      dispatch([window, target(at)], event('pointerdown', inputs[at], isTrusted));
+    },
+    type(at: number, isTrusted = true): void {
+      dispatch([window, target(at)], event('input', inputs[at], isTrusted));
+    },
+    key(at: number, key: string, isTrusted = true): void {
+      dispatch([window, target(at)], Object.assign(event('keydown', inputs[at], isTrusted), { key }));
+    },
+    scroll(): void {
+      dispatch([window], event('scroll', window, true, false));
+    },
+    /** A scroll of the block `at` of the page: fired at it, not bubbling. */
+    scrollBlock(at: number): void {
+      const block = ancestors[at];
+      if (block === undefined) throw new Error('no such block');
+      dispatch([window, block], event('scroll', block, true, false));
+    },
+    resize(): void {
+      dispatch([window], event('resize', window, true, false));
+    },
+    hide(): void {
+      dispatch([window], event('pagehide', window, true, false));
+    },
+    observerFires(): void {
+      for (const callback of resizes) callback();
+    },
+    /** A transition or an animation of an element of the page (the first input) starts or ends: fired at it. */
+    moves(type: string): void {
+      dispatch([window, target(0)], event(type, inputs[0]));
+    },
+    /** The page changed what the scan reads: the mutation observer hears it, then the scan runs 300 ms later. */
+    changed(): void {
+      for (const callback of mutations) callback();
+      vi.advanceTimersByTime(300);
+    },
+    pendingFrames: () => frames.size,
+    /** Runs the animation frames that wait; then, unless `answers` is false, the observers that did not answer yet do. */
+    runFrames(answers = true): void {
+      clock += 16;
+      const due = [...frames.values()];
+      frames.clear();
+      for (const callback of due) callback(clock);
+      if (answers) for (const view of views) if (!view.answered && view.targets.length > 0) answer(view);
+    },
+    /** Runs animation frames for `ms`, while any waits. */
+    idle(ms: number): void {
+      const until = clock + ms;
+      while (clock < until && frames.size > 0) this.runFrames();
+    },
+    styleReads: () => styleReads,
+    /** What each intersection observer watches now, in the order the preload made them. */
+    watched: () => views.map((view) => view.targets),
+    /** Whether the field is in the page's view changes: each observer that answered and watches it answers now. */
+    intersect(shows: boolean): void {
+      inView = shows;
+      for (const view of views) if (view.answered && view.targets.length > 0) answer(view);
+    },
+    /** Observer `at` answers whatever it watches now: a callback the browser queued before its disconnect. */
+    staleAnswer(at: number, shows: boolean): void {
+      views[at]?.callback(inputs.map((input) => ({ target: input, isIntersecting: shows })));
+    },
+    /** The document is hidden or shows again, as the browser says it. */
+    setHidden(hidden: boolean): void {
+      document.hidden = hidden;
+      dispatch([window], event('visibilitychange', document, true, true));
+    },
+  };
+}
+
+/** A focus's first report, of the username field where the fake page puts it. */
+const AT = {
+  role: 'username',
+  start: true,
+  rect: { x: 24, y: 300, width: 320, height: 36 },
+  viewport: { width: 1280, height: 800 },
+};
+const PASSWORD_AT = { ...AT, role: 'password' };
+/** A later report of the same focus. */
+const movedTo = (rect: FieldRect | null) => ({ ...AT, start: false, rect });
+
+describe('the focused field report as the page runs', () => {
+  it('tells where the focused field is at the next animation frame, again once per frame as it moves, and never its value', () => {
+    const page = fieldPage([email(), password()]);
+    page.focus(0);
+    expect(page.reports()).toEqual([]);
+    page.runFrames();
+    expect(page.reports()).toEqual([AT]);
+    expect(page.observed).toEqual([page.inputs[0], page.document.documentElement]);
+    page.inputs[0]!.box = { x: 24, y: 250, width: 320, height: 36 };
+    page.scroll();
+    page.scroll();
+    page.resize();
+    page.observerFires();
+    expect(page.pendingFrames()).toBe(1);
+    expect(page.reports()).toHaveLength(1);
+    page.runFrames();
+    const moved = movedTo({ ...AT.rect, y: 250 });
+    expect(page.reports()).toEqual([AT, moved]);
+    page.scroll();
+    page.runFrames();
+    expect(page.reports()).toEqual([AT, moved]);
+    page.inputs[0]!.box = { x: 24, y: 900, width: 320, height: 36 };
+    page.observerFires();
+    page.runFrames();
+    expect(page.reports().at(-1)).toEqual(movedTo(null));
+    for (const report of page.reports()) {
+      expect(readFrameField(structuredClone(report))).toEqual(report);
+      expect(Object.keys(report as object).sort()).toEqual(['rect', 'role', 'start', 'viewport']);
+    }
+    expect(page.inputs.map((input) => input.reads)).toEqual([0, 0]);
+  });
+
+  it('tells that no field has the focus once the field loses it, and stops reporting', () => {
+    const page = fieldPage([email(), password()]);
+    page.focus(0);
+    page.runFrames();
+    page.scroll();
+    page.blur(0);
+    expect(page.pendingFrames()).toBe(0);
+    expect(page.disconnected()).toBe(1);
+    page.focus(1);
+    page.runFrames();
+    expect(page.reports()).toEqual([AT, { role: null }, PASSWORD_AT]);
+    // Another field's blur ends nothing.
+    page.blur(0);
+    expect(page.reports()).toHaveLength(3);
+    page.hide();
+    expect(page.reports().at(-1)).toEqual({ role: null });
+    page.scroll();
+    page.runFrames();
+    expect(page.reports()).toHaveLength(4);
+  });
+
+  it('tells about no field outside a login form or a code form', () => {
+    for (const [fields, method] of [
+      [[email(), newPassword(), newPassword()], 'post'],
+      [boxes(3), 'post'],
+      [[field({ type: 'search' })], 'post'],
+      [[email(), password()], 'get'],
+      [[GITHUB_OTP], 'get'],
+    ] as const) {
+      const page = fieldPage([...fields], { method });
+      for (let at = 0; at < page.inputs.length; at += 1) {
+        page.focus(at);
+        page.runFrames();
+      }
+      expect(page.reports(), JSON.stringify(fields)).toEqual([]);
+    }
+  });
+
+  it('ends at the first trusted input or Escape in the field, and tells again only at a new focus', () => {
+    const page = fieldPage([email(), password()]);
+    page.focus(0);
+    page.runFrames();
+    page.type(0, false);
+    page.key(0, 'Escape', false);
+    page.key(0, 'Enter');
+    page.type(1);
+    expect(page.reports()).toEqual([AT]);
+    page.type(0);
+    expect(page.reports()).toEqual([AT, { role: null }]);
+    page.type(0);
+    page.scroll();
+    page.runFrames();
+    page.blur(0);
+    expect(page.reports()).toEqual([AT, { role: null }]);
+    page.focus(0);
+    page.runFrames();
+    page.key(0, 'Escape');
+    page.key(0, 'Escape');
+    expect(page.reports()).toEqual([AT, { role: null }, AT, { role: null }]);
+    // A focus that ends before its frame is never told, its end neither.
+    page.focus(1);
+    page.type(1);
+    page.runFrames();
+    expect(page.reports()).toHaveLength(4);
+  });
+
+  it('keeps quiet when the field gets the focus back with its frame, and a press in the page makes the next focus new', () => {
+    const page = fieldPage([email(), password()]);
+    page.focus(0);
+    page.runFrames();
+    page.frameBlur(0);
+    page.frameFocus(0);
+    page.runFrames();
+    expect(page.reports()).toEqual([AT, { role: null }]);
+    page.frameBlur(0);
+    page.press(0, false);
+    page.frameFocus(0);
+    page.runFrames();
+    expect(page.reports()).toEqual([AT, { role: null }]);
+    page.frameBlur(0);
+    page.press(0);
+    page.focus(0);
+    page.runFrames();
+    expect(page.reports()).toEqual([AT, { role: null }, AT]);
+    // Another field than the one that had it is a new focus too.
+    page.frameBlur(0);
+    page.frameFocus(1);
+    page.runFrames();
+    expect(page.reports()).toEqual([AT, { role: null }, AT, { role: null }, PASSWORD_AT]);
+  });
+
+  it("starts no focus at the field the frame's fill focused, at once or once the frame has the focus back", () => {
+    const codeAt = { ...AT, role: 'code' };
+    // The frame has the focus: the browser moves it inside the fill.
+    const page = fieldPage([GITHUB_OTP]);
+    page.inputs[0]!.focus = () => page.focus(0);
+    page.fill(codeFill('482913'));
+    page.runFrames();
+    expect(page.channels()).toContain(FRAME_FILLED_CHANNEL);
+    expect(page.reports()).toEqual([]);
+    page.blur(0);
+    page.focus(0);
+    page.runFrames();
+    expect(page.reports()).toEqual([codeAt]);
+
+    // The app holds the focus: the browser tells the fill's focus once the frame gets it back.
+    const later = fieldPage([GITHUB_OTP]);
+    later.fill(codeFill('482913'));
+    later.frameFocus(0);
+    later.runFrames();
+    expect(later.reports()).toEqual([]);
+    later.blur(0);
+    later.focus(0);
+    later.runFrames();
+    expect(later.reports()).toEqual([codeAt]);
+
+    // A focus at another field first, a press in the page, or the field's blur before its focus came, makes the next
+    // focus at it new.
+    const moved = fieldPage([email(), password()]);
+    moved.fill(fillOf());
+    moved.frameFocus(0);
+    moved.runFrames();
+    moved.blur(0);
+    moved.focus(1);
+    moved.runFrames();
+    expect(moved.reports()).toEqual([AT, { role: null }, PASSWORD_AT]);
+    const pressed = fieldPage([GITHUB_OTP]);
+    pressed.fill(codeFill('482913'));
+    pressed.press(0);
+    pressed.focus(0);
+    pressed.runFrames();
+    expect(pressed.reports()).toEqual([codeAt]);
+    const kept = fieldPage([GITHUB_OTP]);
+    kept.focus(0);
+    kept.runFrames();
+    kept.fill(codeFill('482913'));
+    kept.blur(0);
+    kept.focus(0);
+    kept.runFrames();
+    expect(kept.reports()).toEqual([codeAt, { role: null }, codeAt]);
+  });
+
+  it('waits for the document to load, after its forms report, then tells about the field focused before', () => {
+    const page = fieldPage([email(), password()], { readyState: 'loading' });
+    page.focus(1);
+    page.runFrames();
+    expect(page.reports()).toEqual([]);
+    page.load();
+    page.runFrames();
+    expect(page.reports()).toEqual([PASSWORD_AT]);
+    expect(page.channels()).toEqual([FRAME_FORMS_CHANNEL, FRAME_FIELD_CHANNEL]);
+  });
+
+  it('tells no focus the page fakes, nor one at a field that is not the active element, nor the same focus twice', () => {
+    const page = fieldPage([email(), password()]);
+    page.focusEvent(0);
+    page.document.activeElement = page.inputs[0];
+    page.focusEvent(0);
+    page.focusEvent(1, true);
+    for (let turn = 0; turn < 100; turn += 1) page.focusEvent(turn % 2);
+    expect(page.pendingFrames()).toBe(0);
+    page.runFrames();
+    expect(page.reports()).toEqual([]);
+    page.focus(0);
+    page.runFrames();
+    for (let turn = 0; turn < 100; turn += 1) page.focusEvent(turn % 2);
+    page.focusEvent(0, true);
+    page.runFrames();
+    expect(page.reports()).toEqual([AT]);
+    // The page's own focus event does not make the field that had the focus when the frame lost it new again.
+    page.frameBlur(0);
+    page.focusEvent(0);
+    page.frameFocus(0);
+    page.runFrames();
+    expect(page.reports()).toEqual([AT, { role: null }]);
+  });
+
+  it('tells at most one end and one start per animation frame, however fast the page moves the focus', () => {
+    const page = fieldPage([email(), password()]);
+    page.focus(0);
+    page.runFrames();
+    for (let turn = 0; turn < 100; turn += 1) {
+      page.blur(turn % 2);
+      page.focus((turn + 1) % 2);
+    }
+    expect(page.reports()).toEqual([AT, { role: null }]);
+    expect(page.pendingFrames()).toBe(0);
+    page.runFrames();
+    expect(page.reports()).toEqual([AT, { role: null }, AT]);
+  });
+
+  it('shows no box once the field scrolls out of a block that clips it, and tells so at the next frame', () => {
+    // A scroller from y 100 to 300 with a 10 px border, in an inline box that clips nothing, in a plain block.
+    const page = fieldPage([email(), password()], {
+      blocks: [
+        {
+          style: { overflowY: 'auto', overflowX: 'hidden' },
+          box: { x: 0, y: 100, width: 600, height: 200 },
+          border: 10,
+        },
+        { style: { display: 'inline', overflowX: 'hidden', overflowY: 'hidden' } },
+        {},
+      ],
+    });
+    const at = { x: 24, y: 150, width: 320, height: 36 };
+    page.inputs[0]!.box = at;
+    page.focus(0);
+    page.runFrames();
+    expect(page.reports()).toEqual([{ ...AT, rect: at }]);
+    // Under the scroller's border, in the viewport: nothing of it shows.
+    page.inputs[0]!.box = { ...at, y: 292 };
+    page.scrollBlock(0);
+    expect(page.pendingFrames()).toBe(1);
+    page.runFrames();
+    expect(page.reports().at(-1)).toEqual(movedTo(null));
+    page.inputs[0]!.box = { ...at, y: 280 };
+    page.scrollBlock(0);
+    page.runFrames();
+    expect(page.reports().at(-1)).toEqual(movedTo({ ...at, y: 280 }));
+    expect(page.reports()).toHaveLength(3);
+  });
+
+  it('lets a fixed field pass the blocks that clip only what flows in them', () => {
+    const page = fieldPage([email(), password()], {
+      blocks: [{ style: { overflowY: 'hidden' }, box: { x: 0, y: 0, width: 600, height: 100 } }],
+    });
+    Object.assign(page.inputs[0]!, { computed: { ...STYLE, position: 'fixed' } });
+    page.focus(0);
+    page.runFrames();
+    expect(page.reports()).toEqual([AT]);
+    page.blur(0);
+    page.focus(1);
+    page.runFrames();
+    expect(page.reports().at(-1)).toEqual({ ...PASSWORD_AT, rect: null });
+  });
+
+  it('tells a move that no scroll, resize or size change signals, at one box read per animation frame while it holds still', () => {
+    const page = fieldPage([email(), password()]);
+    page.focus(0);
+    page.runFrames();
+    expect(page.reports()).toEqual([AT]);
+    const input = page.inputs[0]!;
+    const reads = input.boxReads;
+    const styles = page.styleReads();
+    page.runFrames();
+    page.runFrames();
+    expect(input.boxReads - reads).toBe(2);
+    expect(page.styleReads()).toBe(styles);
+    expect(page.reports()).toEqual([AT]);
+    // A login modal slides into place by a transform after the focus: only the field's box tells.
+    input.box = { ...AT.rect, y: 120 };
+    page.runFrames();
+    expect(page.reports()).toEqual([AT, movedTo({ ...AT.rect, y: 120 })]);
+    page.runFrames();
+    expect(page.reports()).toHaveLength(2);
+  });
+
+  it('looks no more once the focus ends, nor while the document is hidden, and looks again once it shows', () => {
+    const page = fieldPage([email(), password()]);
+    page.focus(0);
+    page.runFrames();
+    expect(page.pendingFrames()).toBe(1);
+    page.blur(0);
+    expect(page.pendingFrames()).toBe(0);
+    page.inputs[0]!.box = { ...AT.rect, y: 120 };
+    page.runFrames();
+    expect(page.reports()).toEqual([AT, { role: null }]);
+    page.inputs[0]!.box = AT.rect;
+    page.focus(0);
+    page.runFrames();
+    page.setHidden(true);
+    expect(page.pendingFrames()).toBe(0);
+    page.inputs[0]!.box = { ...AT.rect, y: 120 };
+    page.scroll();
+    page.resize();
+    page.observerFires();
+    page.setHidden(true);
+    expect(page.pendingFrames()).toBe(0);
+    page.setHidden(false);
+    page.setHidden(false);
+    expect(page.pendingFrames()).toBe(1);
+    page.runFrames();
+    expect(page.reports()).toEqual([AT, { role: null }, AT, movedTo({ ...AT.rect, y: 120 })]);
+    // A focus that comes while the document is hidden looks once it shows.
+    page.blur(0);
+    page.setHidden(true);
+    page.focus(1);
+    expect(page.pendingFrames()).toBe(0);
+    page.setHidden(false);
+    page.runFrames();
+    expect(page.reports().at(-1)).toEqual(PASSWORD_AT);
+  });
+
+  it('makes the first report wait for the answer of whether the field is in view, and one out of view starts with no box', () => {
+    const page = fieldPage([email(), password()]);
+    page.focus(0);
+    page.runFrames(false);
+    page.runFrames(false);
+    expect(page.reports()).toEqual([]);
+    page.runFrames();
+    expect(page.reports()).toEqual([AT]);
+    expect(page.watched()).toEqual([[page.inputs[0]]]);
+    page.blur(0);
+    expect(page.watched()).toEqual([[]]);
+    page.intersect(false);
+    page.focus(1);
+    page.runFrames();
+    expect(page.reports()).toEqual([AT, { role: null }, { ...PASSWORD_AT, rect: null }]);
+  });
+
+  it('shows no box at once while the field is out of the page view through the frames that hold this one, and again once it is back', () => {
+    const page = fieldPage([email(), password()]);
+    page.focus(0);
+    page.runFrames();
+    // The outer page scrolls this frame away: no scroll reaches it and its animation frames may stop, only the answer comes.
+    page.intersect(false);
+    expect(page.reports()).toEqual([AT, movedTo(null)]);
+    page.inputs[0]!.box = { ...AT.rect, y: 120 };
+    page.scroll();
+    page.runFrames();
+    expect(page.reports()).toHaveLength(2);
+    page.intersect(true);
+    expect(page.reports()).toEqual([AT, movedTo(null), movedTo({ ...AT.rect, y: 120 })]);
+    page.intersect(true);
+    page.runFrames();
+    expect(page.reports()).toHaveLength(3);
+  });
+
+  it('drops an answer about a focus that ended, one that ended before it was told too', () => {
+    const page = fieldPage([email(), password()]);
+    page.focus(0);
+    page.runFrames();
+    page.blur(0);
+    expect(page.reports()).toEqual([AT, { role: null }]);
+    // The browser may run a callback it queued before the disconnect.
+    page.staleAnswer(0, true);
+    page.staleAnswer(0, false);
+    expect(page.reports()).toEqual([AT, { role: null }]);
+    page.focus(1);
+    page.runFrames();
+    page.staleAnswer(0, false);
+    page.runFrames();
+    expect(page.reports()).toEqual([AT, { role: null }, PASSWORD_AT]);
+    page.blur(1);
+    page.focus(0);
+    page.blur(0);
+    page.staleAnswer(2, true);
+    page.runFrames();
+    expect(page.reports()).toEqual([AT, { role: null }, PASSWORD_AT, { role: null }]);
+  });
+
+  it('tells the field a code fill writes the one-time code into, a code field or a split box, as a login field', () => {
+    const page = fieldPage([GITHUB_OTP]);
+    page.focus(0);
+    page.runFrames();
+    page.inputs[0]!.box = { ...AT.rect, y: 120 };
+    page.scroll();
+    page.runFrames();
+    page.blur(0);
+    const code = { ...AT, role: 'code' };
+    expect(page.reports()).toEqual([code, { ...code, start: false, rect: { ...AT.rect, y: 120 } }, { role: null }]);
+    for (const report of page.reports()) expect(readFrameField(structuredClone(report))).toEqual(report);
+    const split = fieldPage(boxes(6));
+    split.focus(3);
+    split.runFrames();
+    expect(split.reports()).toEqual([code]);
+  });
+
+  describe('a page change', () => {
+    beforeEach(() => {
+      vi.useFakeTimers();
+    });
+    afterEach(() => {
+      vi.useRealTimers();
+    });
+
+    it('tells a focused field from the scan that made it one a fill writes, and that it is gone from the one that made it none', () => {
+      // The page focuses the username, then shows the password field.
+      const page = fieldPage([email(), password({ visible: false })]);
+      const shown = page.inputs[1]!.info;
+      page.focus(0);
+      page.runFrames();
+      expect(page.reports()).toEqual([]);
+      shown.visible = true;
+      page.changed();
+      expect(page.channels()).toEqual([FRAME_FORMS_CHANNEL, FRAME_FORMS_CHANNEL]);
+      page.runFrames();
+      expect(page.reports()).toEqual([AT]);
+      shown.visible = false;
+      page.changed();
+      expect(page.reports()).toEqual([AT, { role: null }]);
+      shown.visible = true;
+      page.changed();
+      page.runFrames();
+      expect(page.reports()).toEqual([AT, { role: null }, AT]);
+      // A scan that changes nothing for the field tells nothing.
+      page.changed();
+      page.runFrames();
+      expect(page.reports()).toHaveLength(3);
+    });
+
+    it('starts no field the person ended, left or never focused', () => {
+      const page = fieldPage([email(), password({ visible: false })]);
+      const shown = page.inputs[1]!.info;
+      shown.visible = true;
+      page.focus(0);
+      page.runFrames();
+      page.key(0, 'Escape');
+      shown.visible = false;
+      page.changed();
+      shown.visible = true;
+      page.changed();
+      page.runFrames();
+      expect(page.reports()).toEqual([AT, { role: null }]);
+      // Focused before the password showed, then left.
+      shown.visible = false;
+      page.changed();
+      page.blur(0);
+      page.focus(0);
+      page.document.activeElement = page.inputs[1];
+      shown.visible = true;
+      page.changed();
+      page.runFrames();
+      expect(page.reports()).toHaveLength(2);
+      // The page's own focus event at the username.
+      const faked = fieldPage([email(), password({ visible: false })]);
+      faked.document.activeElement = faked.inputs[0];
+      faked.focusEvent(0);
+      faked.inputs[1]!.info.visible = true;
+      faked.changed();
+      faked.runFrames();
+      expect(faked.reports()).toEqual([]);
+    });
+
+    it('starts no field the page made one while the app holds the focus, nor once the frame gets it back', () => {
+      const page = fieldPage([email(), password({ visible: false })]);
+      page.focus(0);
+      // The key menu or a sheet takes the focus; the field stays the document's active element.
+      page.frameBlur(0);
+      page.inputs[1]!.info.visible = true;
+      page.changed();
+      page.runFrames();
+      expect(page.reports()).toEqual([]);
+      page.frameFocus(0);
+      page.changed();
+      page.runFrames();
+      expect(page.reports()).toEqual([]);
+    });
+
+    it('starts a code field the page made one, as a login field', () => {
+      const page = fieldPage([field({ name: 'otp', visible: false }), field({ name: 'otp', id: 'second' })]);
+      page.focus(1);
+      page.runFrames();
+      expect(page.reports()).toEqual([{ ...AT, role: 'code' }]);
+      // The first code field shows: the fill now writes that one, not the focused one.
+      page.inputs[0]!.info.visible = true;
+      page.changed();
+      expect(page.reports()).toEqual([{ ...AT, role: 'code' }, { role: null }]);
+    });
+  });
+
+  it(`looks no more once the box held still for ${LOOK_IDLE_MS} ms, until a scroll, a resize, a size change, a transition or an animation wakes it`, () => {
+    const page = fieldPage([email(), password()]);
+    page.focus(0);
+    page.runFrames();
+    expect(page.reports()).toEqual([AT]);
+    const input = page.inputs[0]!;
+    page.idle(LOOK_IDLE_MS - 32);
+    expect(page.pendingFrames()).toBe(1);
+    page.idle(64);
+    expect(page.pendingFrames()).toBe(0);
+    const wakers: Array<[string, () => void]> = [
+      ['scroll', () => page.scroll()],
+      ['resize', () => page.resize()],
+      ['size change', () => page.observerFires()],
+      ...['transitionstart', 'transitionend', 'animationstart', 'animationend'].map((type): [string, () => void] => [
+        type,
+        () => page.moves(type),
+      ]),
+    ];
+    let y = AT.rect.y;
+    for (const [name, wake] of wakers) {
+      y -= 10;
+      input.box = { ...AT.rect, y };
+      const reads = input.boxReads;
+      page.runFrames();
+      expect(input.boxReads, name).toBe(reads);
+      wake();
+      expect(page.pendingFrames(), name).toBe(1);
+      page.runFrames();
+      expect(page.reports().at(-1), name).toEqual(movedTo({ ...AT.rect, y }));
+      page.idle(LOOK_IDLE_MS + 32);
+      expect(page.pendingFrames(), name).toBe(0);
+    }
+    // A field that keeps moving keeps the looks awake.
+    for (let at = 0; at < 120; at += 1) {
+      input.box = { ...AT.rect, y: at };
+      if (at === 0) page.scroll();
+      page.runFrames();
+      expect(page.pendingFrames()).toBe(1);
+    }
+    expect(page.reports().at(-1)).toEqual(movedTo({ ...AT.rect, y: 119 }));
+  });
+
+  it('looks at no box while the field is out of the page view, and from its answer that it is back', () => {
+    const page = fieldPage([email(), password()]);
+    page.focus(0);
+    page.runFrames();
+    page.intersect(false);
+    expect(page.pendingFrames()).toBe(0);
+    const input = page.inputs[0]!;
+    const reads = input.boxReads;
+    input.box = { ...AT.rect, y: 120 };
+    page.scroll();
+    page.resize();
+    page.observerFires();
+    page.moves('transitionstart');
+    page.setHidden(true);
+    page.setHidden(false);
+    expect(page.pendingFrames()).toBe(0);
+    page.runFrames();
+    expect(input.boxReads).toBe(reads);
+    page.intersect(true);
+    expect(page.reports().at(-1)).toEqual(movedTo({ ...AT.rect, y: 120 }));
+    expect(page.pendingFrames()).toBe(1);
   });
 });
