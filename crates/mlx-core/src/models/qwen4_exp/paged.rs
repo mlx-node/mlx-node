@@ -755,6 +755,10 @@ impl PagedBackend for Inner {
         self.exclusive_draft_armed = false;
         self.media_specs.remove(&seq);
         self.prefill_runs.remove(&seq);
+        self.sync_open_mtp_wave_before_drain(
+            "qwen4::mtp::abort_turn_eval",
+            "qwen4::mtp::abort_turn_sync",
+        );
         self.abort_scheduled_solo_verify_tree_impl(seq);
         self.abort_scheduled_solo_verify_tree_metal(seq);
         if self.decoder.pending_tree_commit_owner() == Some(seq) {
@@ -2462,6 +2466,14 @@ impl Inner {
             .as_ref()
             .is_some_and(|adapter| adapter.block_table_for(victim).is_some());
         if had_table {
+            // Confirm any open in-place-GDN MTP wave via checked GPU sync
+            // BEFORE `drain_paged_writes_before_release` runs unchecked
+            // `Stream::synchronize()` (which would consume Metal's one-shot
+            // error before a surviving peer commits).
+            self.sync_open_mtp_wave_before_drain(
+                "qwen4::mtp::evict_idle_row_eval",
+                "qwen4::mtp::evict_idle_row_sync",
+            );
             // If a live peer owns a deferred Metal tree commit, synchronously
             // evaluate and check GPU errors BEFORE `drain_paged_writes_before_release`
             // runs unchecked `Stream::synchronize()` (which would swallow a Metal
@@ -5307,7 +5319,7 @@ impl HybridSchedulerBackend for Inner {
         self.draft.is_some()
     }
     fn scheduled_sampled_rows(&self) -> bool {
-        self.draft.is_some()
+        self.draft.is_some() || self.decoder.weights.inline_mtp_block.is_some()
     }
     fn measured_prefill_cut(&self) -> Option<MeasuredConfig> {
         Some(MeasuredConfig {
@@ -6509,6 +6521,14 @@ impl HybridSchedulerBackend for Inner {
         if self.active_seq == Some(seq) {
             let _ = self.decoder.take_prefill_ckpt();
         }
+        // Confirm any open in-place-GDN MTP wave via checked GPU sync BEFORE
+        // any unchecked stream drain (`synchronize`, `drain_paged_writes_before_release`)
+        // can consume Metal's one-shot command-buffer error while a sibling lane
+        // is still waiting to commit.
+        self.sync_open_mtp_wave_before_drain(
+            "qwen4::mtp::release_cache_eval",
+            "qwen4::mtp::release_cache_sync",
+        );
         self.abort_scheduled_solo_verify_tree_impl(seq);
         self.abort_scheduled_solo_verify_tree_metal(seq);
         if self.decoder.pending_tree_commit_owner() == Some(seq) {
@@ -6588,6 +6608,10 @@ impl HybridSchedulerBackend for Inner {
         if self.active_seq == Some(seq) {
             let _ = self.decoder.take_prefill_ckpt();
         }
+        self.sync_open_mtp_wave_before_drain(
+            "qwen4::mtp::preempt_cache_eval",
+            "qwen4::mtp::preempt_cache_sync",
+        );
         self.abort_scheduled_solo_verify_tree_impl(seq);
         self.abort_scheduled_solo_verify_tree_metal(seq);
         if self.decoder.pending_tree_commit_owner() == Some(seq) {
@@ -6652,6 +6676,10 @@ impl HybridSchedulerBackend for Inner {
         set_last_prefill_slice_synchronized(self, false);
         self.media_specs.remove(&seq);
         self.prefill_runs.remove(&seq);
+        self.sync_open_mtp_wave_before_drain(
+            "qwen4::mtp::release_recurrent_eval",
+            "qwen4::mtp::release_recurrent_sync",
+        );
         self.abort_scheduled_solo_verify_tree_impl(seq);
         self.abort_scheduled_solo_verify_tree_metal(seq);
         // Only flush/discard a deferred Metal tree commit when `seq` itself owns
@@ -7390,6 +7418,11 @@ fn migrate_paged_to_ssd_kv(
         }
 
         let mut released_live_seqs = Vec::new();
+        let _ = ctx.mtp.sync_open_wave_checked(
+            ctx.decoder.paged.as_mut(),
+            "qwen4::mtp::ssd_kv_activate_eval",
+            "qwen4::mtp::ssd_kv_activate_sync",
+        );
         if let Some(adapter) = &mut ctx.decoder.paged {
             drain_paged_writes_before_release(adapter);
             let live_seqs = adapter.live_seq_ids();
@@ -7666,6 +7699,11 @@ impl BarrierKvReclaimer<'_> {
                         .as_ref()
                         .is_some_and(|adapter| adapter.block_table_for(victim).is_some());
                     if had_table {
+                        let _ = self.mtp.sync_open_wave_checked(
+                            decoder.paged.as_mut(),
+                            "qwen4::mtp::barrier_evict_eval",
+                            "qwen4::mtp::barrier_evict_sync",
+                        );
                         decoder.eval_and_quarantine_pending_tree_commit(
                             self.keep_seq,
                             "qwen4::decoder::barrier_evict",

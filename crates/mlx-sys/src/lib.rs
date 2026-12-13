@@ -5084,6 +5084,13 @@ unsafe extern "C" {
         outputs: *mut *mut mlx_array,
     ) -> bool;
 
+    /// Returns `true` iff `state` satisfies every native MLX buffer/shape/layout
+    /// invariant required for in-place Metal deferred-GDN donation (`S_pre -> S_settled`):
+    /// evaluated, non-tracer, uniquely owned (`is_donatable()`, `data_shared_ptr().use_count() == 1`,
+    /// and `is_owned()`), row-contiguous, `offset() == 0`, `[1, HV, 128, 128]` FP32, and
+    /// `buffer_size()` within `[nbytes, allocator::max_reusable_size(nbytes)]`.
+    pub fn mlx_qwen4_gdn_state_can_donate(state: *const mlx_array) -> bool;
+
     /// Zero-concat multi-lane (`1..=8` lanes) AOT Metal deferred-fold GDN verify
     /// kernel taking separate per-lane `state_ins[0..num_lanes]`, indirect
     /// `conv_in_lane_idx[0..num_lanes]`, inline `row_offsets`/`prev_row_offsets`/
@@ -5112,6 +5119,7 @@ unsafe extern "C" {
         prev_row_offsets: *const i32,
         prev_masks: *const u32,
         conv_in_lane_idx: *const u32,
+        inplace_state_mask: u32,
         eps: f64,
         tiled_heads: bool,
         outputs: *mut *mut mlx_array,
@@ -5275,6 +5283,7 @@ unsafe extern "C" {
         eps: f64,
         tiled_heads: bool,
         sigmoid_gate: bool,
+        inplace_state: bool,
         outputs: *mut *mut mlx_array,
     ) -> bool;
 

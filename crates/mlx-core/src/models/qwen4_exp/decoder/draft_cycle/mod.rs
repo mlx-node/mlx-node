@@ -1367,9 +1367,17 @@ impl Drop for DraftStepper<'_> {
             Some(Verified::TreeDeferred { ticket, .. }) => {
                 self.decoder.abort_tree_deferred(ticket);
             }
-            Some(Verified::TreeMetal { tree_len, .. }) => {
+            Some(Verified::TreeMetal {
+                tree_len, ticket, ..
+            }) => {
                 aborted_metal_tree = true;
-                self.decoder.abort_tree_metal(self.seq, tree_len);
+                self.decoder.abort_tree_metal_checked(
+                    self.seq,
+                    tree_len,
+                    ticket.gdn_in_place_mutated,
+                    Some(ticket.start_fault_epoch),
+                    None,
+                );
             }
             Some(Verified::States {
                 position,
@@ -2094,8 +2102,16 @@ impl DsparkStepper for DraftStepper<'_> {
             Verified::TreeDeferred { .. } => Err(Error::from_reason(
                 "Qwen4 draft linear commit called on a pending tree verify",
             )),
-            Verified::TreeMetal { tree_len, .. } => {
-                self.decoder.abort_tree_metal(self.seq, tree_len);
+            Verified::TreeMetal {
+                tree_len, ticket, ..
+            } => {
+                self.decoder.abort_tree_metal_checked(
+                    self.seq,
+                    tree_len,
+                    ticket.gdn_in_place_mutated,
+                    Some(ticket.start_fault_epoch),
+                    None,
+                );
                 Err(Error::from_reason(
                     "Qwen4 draft linear commit called on a pending tree verify",
                 ))

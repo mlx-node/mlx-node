@@ -2346,77 +2346,188 @@ impl Decoder {
                             }
                         }
                     } else {
-                        let mut states_in = Vec::with_capacity(num_lanes);
+                        // Perform all fallible prep BEFORE taking active lanes'
+                        // `recurrent` so unique `Arc::strong_count == 1` states
+                        // can be donated in-place (`S_pre -> S_settled`, folding
+                        // already-committed `prev_masks[l]` with zero allocation)
+                        // while inactive or shared lanes stay untouched.
+                        let qkv_2d = projections.qkv.reshape(&[row_cursor as i64, width])?;
+                        let mut fallback_zeros: Vec<Option<MxArray>> =
+                            Vec::with_capacity(num_lanes);
                         for lane in lanes.iter() {
-                            let s_in = match &lane.state.caches[i].recurrent {
-                                Some(s) => s.clone(),
-                                None => MxArray::zeros(&[1, nh, vd, kd], Some(DType::Float32))?,
-                            };
-                            states_in.push(s_in);
-                        }
-                        let state_refs: Vec<&MxArray> = states_in.iter().collect();
-                        if let Some(r) =
-                            crate::kernels::qwen4::metal::gdn_verify_batch_deferred_lanes(
-                                &projections.qkv,
-                                &projections.z,
-                                &projections.a,
-                                &projections.b,
-                                &conv_w,
-                                &scale,
-                                &dt,
-                                &norm_w,
-                                &state_refs,
-                                &conv_in_for_lanes,
-                                &pqkv_b,
-                                &pk_b,
-                                &pv_b,
-                                &pg_b,
-                                &pb_b,
-                                &row_offsets,
-                                &lanes_proffs,
-                                &prev_masks,
-                                &conv_in_idx,
-                                c.rms_norm_eps,
-                                self.gguf(),
-                            )?
-                        {
-                            let qkv_2d = projections.qkv.reshape(&[row_cursor as i64, width])?;
-                            let conv_out_arc = std::sync::Arc::new(r.conv_out.clone());
-                            let shared_tape = std::sync::Arc::new(SharedGdnBatchTape {
-                                qkv: qkv_2d.clone(),
-                                k: r.k_tape.clone(),
-                                v: r.v_tape.clone(),
-                                g: r.g_tape.clone(),
-                                beta: r.beta_tape.clone(),
-                            });
-                            let mut updates = Vec::with_capacity(num_lanes);
-                            for (l, s_l) in r.state_outs.into_iter().enumerate() {
-                                let conv_origin =
-                                    Some((std::sync::Arc::clone(&conv_out_arc), l as u32));
-                                let shared_batch =
-                                    Some((std::sync::Arc::clone(&shared_tape), row_offsets[l]));
-                                updates.push(GdnVerifyTape::Deferred {
-                                    settled_state: s_l,
-                                    settled_conv: r.conv_out.clone(),
-                                    settled_conv_origin: conv_origin,
-                                    qkv: qkv_2d.clone(),
-                                    k: r.k_tape.clone(),
-                                    v: r.v_tape.clone(),
-                                    g: r.g_tape.clone(),
-                                    beta: r.beta_tape.clone(),
-                                    shared_batch,
-                                });
+                            if lane.state.caches[i].recurrent.is_some() {
+                                fallback_zeros.push(None);
+                            } else {
+                                fallback_zeros.push(Some(MxArray::zeros(
+                                    &[1, nh, vd, kd],
+                                    Some(DType::Float32),
+                                )?));
                             }
-                            // Stage on `lane.ticket` only; leave `lane.state.caches[i]`
-                            // and `lane.state.metal_pending_gdn[i]` untouched until
-                            // `commit_mtp` so a mid-wave failure preserves the exact
-                            // original evaluated state and replay tape for clean retry.
-                            for (lane, tape) in lanes.iter_mut().zip(updates) {
-                                if let Some(ticket) = lane.ticket.as_mut() {
-                                    ticket.gdn_tapes[i] = Some(tape);
+                        }
+                        let mut took_donated = Vec::with_capacity(num_lanes);
+                        let mut owned_states_in = Vec::with_capacity(num_lanes);
+                        for (l, (lane, zero)) in lanes.iter_mut().zip(fallback_zeros).enumerate() {
+                            let can_donate = prev_masks[l] != 0
+                                && lane.state.caches[i].recurrent.as_ref().is_some_and(
+                                    crate::kernels::qwen4::metal::can_donate_gdn_state,
+                                );
+                            if can_donate {
+                                match lane.state.caches[i].recurrent.take() {
+                                    Some(s) => {
+                                        took_donated.push(true);
+                                        owned_states_in.push(s);
+                                    }
+                                    None => {
+                                        took_donated.push(false);
+                                        let z = zero.ok_or_else(|| {
+                                            Error::from_reason(
+                                                "Qwen4 deferred GDN missing preallocated zero state",
+                                            )
+                                        })?;
+                                        owned_states_in.push(z);
+                                    }
+                                }
+                            } else {
+                                took_donated.push(false);
+                                match &lane.state.caches[i].recurrent {
+                                    Some(s) => owned_states_in.push(s.clone()),
+                                    None => {
+                                        let z = zero.ok_or_else(|| {
+                                            Error::from_reason(
+                                                "Qwen4 deferred GDN missing preallocated zero state",
+                                            )
+                                        })?;
+                                        owned_states_in.push(z);
+                                    }
                                 }
                             }
-                            return Ok(r.out);
+                        }
+                        match crate::kernels::qwen4::metal::gdn_verify_batch_deferred_lanes_owned(
+                            &projections.qkv,
+                            &projections.z,
+                            &projections.a,
+                            &projections.b,
+                            &conv_w,
+                            &scale,
+                            &dt,
+                            &norm_w,
+                            owned_states_in,
+                            &conv_in_for_lanes,
+                            &pqkv_b,
+                            &pk_b,
+                            &pv_b,
+                            &pg_b,
+                            &pb_b,
+                            &row_offsets,
+                            &lanes_proffs,
+                            &prev_masks,
+                            &conv_in_idx,
+                            c.rms_norm_eps,
+                            self.gguf(),
+                        )? {
+                            crate::kernels::qwen4::GdnDeferredLanesOutcome::Ready(r) => {
+                                let crate::kernels::qwen4::GdnVerifyBatchLanesOutputs {
+                                    out,
+                                    state_outs,
+                                    conv_out,
+                                    k_tape,
+                                    v_tape,
+                                    g_tape,
+                                    beta_tape,
+                                } = r;
+                                let conv_out_arc = std::sync::Arc::new(conv_out.clone());
+                                let shared_tape = std::sync::Arc::new(SharedGdnBatchTape {
+                                    qkv: qkv_2d.clone(),
+                                    k: k_tape.clone(),
+                                    v: v_tape.clone(),
+                                    g: g_tape.clone(),
+                                    beta: beta_tape.clone(),
+                                });
+                                // Immediately install settled `recurrent` and clear
+                                // `metal_pending_gdn[i]` ONLY on lanes that actually
+                                // donated in-place (`took_donated[l] == true`), so an
+                                // in-place donated lane can never double-fold
+                                // `prev_*` on retry or ticket drop while inactive,
+                                // shared (e.g. prefix-snapshot), and unevaluated lanes
+                                // keep their pre-wave caches and replay tapes intact
+                                // (staging `s_l` on `ticket.gdn_tapes[i]` for commit).
+                                let mut ticket_states: Vec<MxArray> = Vec::with_capacity(num_lanes);
+                                for (l, (lane, s_l)) in lanes.iter_mut().zip(state_outs).enumerate()
+                                {
+                                    if took_donated[l] {
+                                        lane.state.caches[i].recurrent = Some(s_l.clone());
+                                        if let Some(slot) = lane.state.metal_pending_gdn.get_mut(i)
+                                        {
+                                            *slot = None;
+                                        }
+                                        ticket_states.push(s_l);
+                                    } else if prev_masks[l] != 0 {
+                                        ticket_states.push(s_l);
+                                    } else if let Some(orig) = &lane.state.caches[i].recurrent {
+                                        ticket_states.push(orig.clone());
+                                    } else {
+                                        ticket_states.push(s_l);
+                                    }
+                                }
+                                // Keep donated lanes' `conv` + `conv_origin` in sync
+                                // with their settled `recurrent` (lazy views backed
+                                // by `conv_out_arc`; `push_pending_cache_arrays`
+                                // evaluates `conv_out_arc` once across all lanes).
+                                for (l, lane) in lanes.iter_mut().enumerate() {
+                                    if took_donated[l] {
+                                        let l_i64 = l as i64;
+                                        let c_l = if num_lanes == 1 {
+                                            conv_out_arc.reshape(&[hist_len, width])?
+                                        } else {
+                                            conv_out_arc
+                                                .slice_axis(0, l_i64, l_i64 + 1)?
+                                                .reshape(&[hist_len, width])?
+                                        };
+                                        let origin = (
+                                            std::sync::Arc::downgrade(&c_l.handle),
+                                            std::sync::Arc::clone(&conv_out_arc),
+                                            l as u32,
+                                        );
+                                        lane.state.caches[i].conv = Some(c_l);
+                                        lane.state.caches[i].conv_origin = Some(origin);
+                                    }
+                                }
+                                for (l, (lane, s_l)) in
+                                    lanes.iter_mut().zip(ticket_states).enumerate()
+                                {
+                                    if let Some(ticket) = lane.ticket.as_mut() {
+                                        ticket.gdn_tapes[i] = Some(GdnVerifyTape::Deferred {
+                                            settled_state: s_l,
+                                            settled_conv: conv_out.clone(),
+                                            settled_conv_origin: Some((
+                                                std::sync::Arc::clone(&conv_out_arc),
+                                                l as u32,
+                                            )),
+                                            qkv: qkv_2d.clone(),
+                                            k: k_tape.clone(),
+                                            v: v_tape.clone(),
+                                            g: g_tape.clone(),
+                                            beta: beta_tape.clone(),
+                                            shared_batch: Some((
+                                                std::sync::Arc::clone(&shared_tape),
+                                                row_offsets[l],
+                                            )),
+                                        });
+                                    }
+                                }
+                                return Ok(out);
+                            }
+                            crate::kernels::qwen4::GdnDeferredLanesOutcome::Unsupported(
+                                returned_states,
+                            ) => {
+                                for ((lane, &took), s) in
+                                    lanes.iter_mut().zip(&took_donated).zip(returned_states)
+                                {
+                                    if took {
+                                        lane.state.caches[i].recurrent = Some(s);
+                                    }
+                                }
+                            }
                         }
                     }
                 }
@@ -3000,20 +3111,21 @@ impl Decoder {
             self.gather_block_cache
                 .borrow_mut()
                 .get_or_build_row(table, page_size, pos + 1)?;
-        let r2l = MxArray::from_int32(&[0], &[1])?;
-        let qends = MxArray::from_int32(&[(pos + 1) as i32], &[1])?;
-        let (sel, dense) = match selected_block_ids {
-            Some(ids) => {
-                let topk = ids.size()? as i64;
-                (
-                    ids.reshape(&[1, topk])?.astype(DType::Int32)?,
-                    MxArray::from_int32(&[0], &[1])?,
-                )
-            }
-            None => (
-                MxArray::zeros(&[1, 1], Some(DType::Int32))?,
-                MxArray::from_int32(&[1], &[1])?,
-            ),
+        let (r2l, qends, sel, dense) = {
+            let mut scalars = self.solo_metal_qsa_scalars.borrow_mut();
+            let r2l = scalars.zero_1d()?;
+            let qends = scalars.qends((pos + 1) as i32)?;
+            let (sel, dense) = match selected_block_ids {
+                Some(ids) => {
+                    let topk = ids.size()? as i64;
+                    (
+                        ids.reshape(&[1, topk])?.astype(DType::Int32)?,
+                        scalars.zero_1d()?,
+                    )
+                }
+                None => (scalars.zero_1x1()?, scalars.one_1d()?),
+            };
+            (r2l, qends, sel, dense)
         };
         let kp = adapter.key_pool_array(layer).map_err(Error::from_reason)?;
         let vp = adapter

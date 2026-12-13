@@ -310,6 +310,747 @@ fn sync_history_with_anchor_steady_state_past_compaction_does_not_rebuild() {
     assert_eq!(full.proposals(1), vec![900_005]);
 }
 
+#[test]
+fn lookup_index_cold_bulk_sync_presized_parity_and_bounded_heap() {
+    // 96K tokens: > 64K and strictly below `MAX_WINDOW_TOKENS` (131_072),
+    // exercising the cold Wave-1 pre-sized `rebuild_from_tail` path in `append`.
+    let hist_len = 96_000usize;
+    assert!(hist_len > 65_536 && hist_len < LookupIndex::MAX_WINDOW_TOKENS);
+
+    let mut hist: Vec<u32> = (0..hist_len as u32)
+        .map(|i| (i.wrapping_mul(2654435761) >> 20) & 0x3FF)
+        .collect();
+    // Embed a distinct repeating motif so match_info/proposals verify real hits.
+    let motif = [
+        910_001u32, 910_002, 910_003, 910_004, 910_005, 910_006, 910_007,
+    ];
+    hist[12_345..12_345 + motif.len()].copy_from_slice(&motif);
+    hist[hist_len - 3..hist_len].copy_from_slice(&motif[..3]);
+    let anchor = motif[3];
+
+    let mut bulk = LookupIndex::new();
+    bulk.sync_history_with_anchor(&hist, anchor);
+
+    let mut stepwise = LookupIndex::new();
+    for &tok in &hist {
+        stepwise.append(&[tok]);
+    }
+    let stepwise_hist_bytes = stepwise.heap_bytes();
+    stepwise.append(&[anchor]);
+
+    assert_eq!(bulk.total_len(), hist_len + 1);
+    assert_eq!(bulk.total_len(), stepwise.total_len());
+    assert_eq!(bulk.len(), stepwise.len());
+    assert_eq!(bulk.tokens(), stepwise.tokens());
+    assert_eq!(bulk.match_info(), stepwise.match_info());
+    assert_eq!(bulk.match_info().match_len, 4);
+    assert_eq!(
+        bulk.proposals(MAX_LOOKUP_CHAIN),
+        stepwise.proposals(MAX_LOOKUP_CHAIN)
+    );
+    assert_eq!(bulk.proposals(3), vec![910_005, 910_006, 910_007]);
+
+    // Pre-sized heap must stay bounded at or below power-of-two stepwise growth.
+    assert!(
+        bulk.heap_bytes() <= stepwise.heap_bytes(),
+        "cold bulk sync heap ({} B) exceeded stepwise power-of-two growth ({} B)",
+        bulk.heap_bytes(),
+        stepwise.heap_bytes()
+    );
+
+    // Pure cold bulk `append` (and post-`reset` cold bulk `append`) matches the
+    // exact upfront allocation budget (proving zero `finish_grow` reallocations
+    // and zero intermediate hash-table rehashes) and stays <= stepwise growth.
+    let mut cold_append = LookupIndex::new();
+    cold_append.append(&hist);
+    let est_edges = hist_len * 2 + hist_len / 4;
+    let expected_cold_bytes = (hist_len * 4
+        + (hist_len * 2) * 16
+        + est_edges * 16
+        + (est_edges * 2).next_power_of_two() * 4) as u64;
+    assert_eq!(
+        cold_append.heap_bytes(),
+        expected_cold_bytes,
+        "cold bulk append triggered unexpected Vec growth or slots rehash"
+    );
+    assert!(
+        cold_append.heap_bytes() <= stepwise_hist_bytes,
+        "cold bulk append heap ({} B) exceeded stepwise heap ({} B)",
+        cold_append.heap_bytes(),
+        stepwise_hist_bytes
+    );
+
+    cold_append.reset();
+    cold_append.sync_history_with_anchor(&hist, anchor);
+    assert_eq!(cold_append.total_len(), stepwise.total_len());
+    assert_eq!(cold_append.match_info(), stepwise.match_info());
+    assert_eq!(
+        cold_append.proposals(MAX_LOOKUP_CHAIN),
+        stepwise.proposals(MAX_LOOKUP_CHAIN)
+    );
+
+    // Steady-state re-entry is a zero-allocation no-op, and follow-up single-token
+    // decode steps maintain bit-exact parity across `last` / `capped` / `recent`.
+    let ptr_before = bulk.tokens().as_ptr();
+    bulk.sync_history_with_anchor(&hist, anchor);
+    assert_eq!(bulk.tokens().as_ptr(), ptr_before);
+
+    let mut cur_anchor = anchor;
+    for next_tok in [910_005u32, 910_006, 910_007, 999_999] {
+        hist.push(cur_anchor);
+        cur_anchor = next_tok;
+        bulk.sync_history_with_anchor(&hist, cur_anchor);
+        stepwise.append(&[cur_anchor]);
+        assert_eq!(bulk.total_len(), stepwise.total_len());
+        assert_eq!(bulk.len(), stepwise.len());
+        assert_eq!(bulk.match_info(), stepwise.match_info());
+        assert_eq!(
+            bulk.proposals(MAX_LOOKUP_CHAIN),
+            stepwise.proposals(MAX_LOOKUP_CHAIN)
+        );
+    }
+}
+
+#[test]
+fn lookup_index_non_empty_bulk_catchup_parity() {
+    let mut bulk = LookupIndex::new();
+    let mut stepwise = LookupIndex::new();
+
+    // Seed with an already-populated prefix (500 tokens).
+    let mut prefix: Vec<u32> = (0..500u32)
+        .map(|i| (i.wrapping_mul(2654435761) >> 22) & 0xFF)
+        .collect();
+    let prefix_motif = [920_001u32, 920_002, 920_003, 920_004, 920_005, 920_006];
+    prefix[100..100 + prefix_motif.len()].copy_from_slice(&prefix_motif);
+    // Tail of prefix forms the first half of a cross-boundary motif.
+    let boundary_motif = [930_001u32, 930_002, 930_003, 930_004, 930_005, 930_006];
+    prefix[498..500].copy_from_slice(&boundary_motif[..2]);
+
+    bulk.append(&prefix);
+    for &tok in &prefix {
+        stepwise.append(&[tok]);
+    }
+    assert_eq!(bulk.match_info(), stepwise.match_info());
+
+    // Batch 1: exact bulk pre-size threshold (256 tokens), completing the
+    // cross-boundary motif at its start and matching `prefix_motif` at its end
+    // (proving pre-existing edges survive upfront `slots` rehashing).
+    let mut batch1: Vec<u32> = (500..756u32)
+        .map(|i| (i.wrapping_mul(2654435761) >> 22) & 0xFF)
+        .collect();
+    batch1[0..4].copy_from_slice(&boundary_motif[2..]);
+    batch1[253..256].copy_from_slice(&prefix_motif[..3]);
+
+    // Batch 2: 4,096 tokens forcing a multi-step upfront `slots` growth, ending
+    // with the cross-boundary motif and seeding a batch2-local motif.
+    let mut batch2: Vec<u32> = (756..756 + 4_096u32)
+        .map(|i| (i.wrapping_mul(2654435761) >> 21) & 0x1FF)
+        .collect();
+    let batch2_motif = [940_001u32, 940_002, 940_003, 940_004, 940_005];
+    batch2[1_000..1_000 + batch2_motif.len()].copy_from_slice(&batch2_motif);
+    batch2[4_092..4_096].copy_from_slice(&boundary_motif[..4]);
+
+    // Batch 3: 12,000 tokens containing an adversarial `a b^k c` run whose
+    // local SAM transition density approaches `3k` edges (exceeding the `2N`
+    // upfront estimate) to verify `connect()` fallback growth stays bit-exact.
+    let mut batch3: Vec<u32> = (0..12_000u32)
+        .map(|i| (i.wrapping_mul(2654435761) >> 20) & 0x3FF)
+        .collect();
+    batch3[500] = 950_001;
+    for slot in &mut batch3[501..1_501] {
+        *slot = 950_002;
+    }
+    batch3[1_501] = 950_003;
+    batch3[11_997..12_000].copy_from_slice(&batch2_motif[..3]);
+
+    for (batch_idx, batch) in [batch1.as_slice(), batch2.as_slice(), batch3.as_slice()]
+        .into_iter()
+        .enumerate()
+    {
+        bulk.append(batch);
+        for &tok in batch {
+            stepwise.append(&[tok]);
+        }
+        assert_eq!(
+            bulk.total_len(),
+            stepwise.total_len(),
+            "total_len mismatch after batch {batch_idx}"
+        );
+        assert_eq!(
+            bulk.len(),
+            stepwise.len(),
+            "len mismatch after batch {batch_idx}"
+        );
+        assert_eq!(bulk.tokens(), stepwise.tokens());
+        assert_eq!(
+            bulk.match_info(),
+            stepwise.match_info(),
+            "match_info mismatch after batch {batch_idx}"
+        );
+        assert!(
+            bulk.match_info().match_len >= LookupIndex::MIN_MATCH,
+            "expected non-trivial match after batch {batch_idx}"
+        );
+        assert_eq!(
+            bulk.proposals(MAX_LOOKUP_CHAIN),
+            stepwise.proposals(MAX_LOOKUP_CHAIN),
+            "proposals mismatch after batch {batch_idx}"
+        );
+    }
+
+    // Follow-up single-token appends verify suffix-link / `capped` parity.
+    for tok in [940_004u32, 940_005, 950_002, 950_002, 950_002, 950_003] {
+        bulk.append(&[tok]);
+        stepwise.append(&[tok]);
+        assert_eq!(bulk.total_len(), stepwise.total_len());
+        assert_eq!(bulk.match_info(), stepwise.match_info());
+        assert_eq!(
+            bulk.proposals(MAX_LOOKUP_CHAIN),
+            stepwise.proposals(MAX_LOOKUP_CHAIN)
+        );
+    }
+
+    // Also verify `sync_history_with_anchor` non-empty bulk catch-up path.
+    let mut hist: Vec<u32> = (0..600u32)
+        .map(|i| (i.wrapping_mul(2654435761) >> 22) & 0xFF)
+        .collect();
+    hist[50..50 + prefix_motif.len()].copy_from_slice(&prefix_motif);
+    let mut sync_bulk = LookupIndex::new();
+    let mut sync_ref = LookupIndex::new();
+    sync_bulk.sync_history_with_anchor(&hist, 777);
+    for &tok in &hist {
+        sync_ref.append(&[tok]);
+    }
+    sync_ref.append(&[777]);
+    assert_eq!(sync_bulk.match_info(), sync_ref.match_info());
+
+    // Advance history by 2,048 unseen tokens (including the previous anchor `777`)
+    // plus a new anchor completing `prefix_motif`.
+    hist.push(777);
+    let catchup_start = hist.len();
+    hist.extend((0..2_045u32).map(|i| (i.wrapping_mul(2654435761) >> 21) & 0x1FF));
+    hist.extend_from_slice(&prefix_motif[..2]);
+    let catchup_anchor = prefix_motif[2];
+
+    sync_bulk.sync_history_with_anchor(&hist, catchup_anchor);
+    for &tok in &hist[catchup_start..] {
+        sync_ref.append(&[tok]);
+    }
+    sync_ref.append(&[catchup_anchor]);
+
+    assert_eq!(sync_bulk.total_len(), sync_ref.total_len());
+    assert_eq!(sync_bulk.len(), sync_ref.len());
+    assert_eq!(sync_bulk.tokens(), sync_ref.tokens());
+    assert_eq!(sync_bulk.match_info(), sync_ref.match_info());
+    assert_eq!(sync_bulk.match_info().match_len, 3);
+    assert_eq!(
+        sync_bulk.proposals(MAX_LOOKUP_CHAIN),
+        sync_ref.proposals(MAX_LOOKUP_CHAIN)
+    );
+    assert_eq!(sync_bulk.proposals(3), vec![920_004, 920_005, 920_006]);
+}
+
+#[test]
+fn lookup_index_repetitive_prompts_bounded_heap_and_parity() {
+    let n = LookupIndex::MAX_WINDOW_TOKENS - 1; // 131,071 tokens (right below window)
+
+    // 1. 131,071 identical tokens: pure cold bulk `append` AND `sync_history_with_anchor`.
+    {
+        let identical = vec![7u32; n];
+        let mut bulk = LookupIndex::new();
+        bulk.append(&identical);
+
+        let mut stepwise = LookupIndex::new();
+        for &tok in &identical {
+            stepwise.append(&[tok]);
+        }
+
+        assert_eq!(bulk.total_len(), stepwise.total_len());
+        assert_eq!(bulk.len(), stepwise.len());
+        assert_eq!(bulk.tokens(), stepwise.tokens());
+        assert_eq!(bulk.match_info(), stepwise.match_info());
+        assert_eq!(bulk.match_info().match_len, LookupIndex::MAX_MATCH);
+        assert_eq!(
+            bulk.proposals(MAX_LOOKUP_CHAIN),
+            stepwise.proposals(MAX_LOOKUP_CHAIN)
+        );
+        assert!(
+            bulk.heap_bytes() <= stepwise.heap_bytes(),
+            "identical-token bulk heap ({} B) exceeded stepwise heap ({} B)",
+            bulk.heap_bytes(),
+            stepwise.heap_bytes()
+        );
+        assert!(
+            bulk.heap_bytes() <= 6_500_000,
+            "identical-token bulk heap ({} B) exceeded 6.5 MB cap",
+            bulk.heap_bytes()
+        );
+
+        let mut sync_bulk = LookupIndex::new();
+        sync_bulk.sync_history_with_anchor(&identical[..n - 1], 7);
+        assert_eq!(sync_bulk.total_len(), stepwise.total_len());
+        assert_eq!(sync_bulk.match_info(), stepwise.match_info());
+        assert!(
+            sync_bulk.heap_bytes() <= stepwise.heap_bytes(),
+            "identical-token sync_history_with_anchor heap ({} B) exceeded stepwise heap ({} B)",
+            sync_bulk.heap_bytes(),
+            stepwise.heap_bytes()
+        );
+        assert!(
+            sync_bulk.heap_bytes() <= 6_500_000,
+            "identical-token sync_history_with_anchor heap ({} B) exceeded 6.5 MB cap",
+            sync_bulk.heap_bytes()
+        );
+    }
+
+    // 2. Low-period repetitive prompt (period 8, length 131,071).
+    {
+        let periodic: Vec<u32> = (0..n as u32).map(|i| 100 + (i % 8)).collect();
+        let mut bulk = LookupIndex::new();
+        bulk.append(&periodic);
+
+        let mut stepwise = LookupIndex::new();
+        for &tok in &periodic {
+            stepwise.append(&[tok]);
+        }
+
+        assert_eq!(bulk.total_len(), stepwise.total_len());
+        assert_eq!(bulk.len(), stepwise.len());
+        assert_eq!(bulk.tokens(), stepwise.tokens());
+        assert_eq!(bulk.match_info(), stepwise.match_info());
+        assert_eq!(
+            bulk.proposals(MAX_LOOKUP_CHAIN),
+            stepwise.proposals(MAX_LOOKUP_CHAIN)
+        );
+        assert!(
+            bulk.heap_bytes() <= stepwise.heap_bytes(),
+            "low-period bulk heap ({} B) exceeded stepwise heap ({} B)",
+            bulk.heap_bytes(),
+            stepwise.heap_bytes()
+        );
+    }
+
+    // 3. Half-repetitive prompt (65,535 dense + 65,536 identical, length 131,071).
+    {
+        let half = n / 2;
+        let mut mixed: Vec<u32> = Vec::with_capacity(n);
+        mixed.extend((0..half as u32).map(|i| (i.wrapping_mul(2654435761) >> 20) & 0x3FF));
+        mixed.resize(n, 42);
+        let motif = [880_001u32, 880_002, 880_003, 880_004, 880_005];
+        mixed[10_000..10_000 + motif.len()].copy_from_slice(&motif);
+        mixed[n - 3..n].copy_from_slice(&motif[..3]);
+
+        let mut bulk = LookupIndex::new();
+        bulk.append(&mixed);
+
+        let mut stepwise = LookupIndex::new();
+        for &tok in &mixed {
+            stepwise.append(&[tok]);
+        }
+
+        assert_eq!(bulk.total_len(), stepwise.total_len());
+        assert_eq!(bulk.len(), stepwise.len());
+        assert_eq!(bulk.tokens(), stepwise.tokens());
+        assert_eq!(bulk.match_info(), stepwise.match_info());
+        assert_eq!(
+            bulk.proposals(MAX_LOOKUP_CHAIN),
+            stepwise.proposals(MAX_LOOKUP_CHAIN)
+        );
+        assert_eq!(bulk.proposals(2), vec![880_004, 880_005]);
+        assert!(
+            bulk.heap_bytes() <= stepwise.heap_bytes(),
+            "half-repetitive bulk heap ({} B) exceeded stepwise heap ({} B)",
+            bulk.heap_bytes(),
+            stepwise.heap_bytes()
+        );
+    }
+
+    // 4. Adversarial anti-sample repetitive prompt: mostly identical tokens with
+    //    unique tokens placed at the 256 probe offsets so upfront sizing picks
+    //    dense capacity, verifying post-bulk compaction trims `states`/`edges`
+    //    and rehashes `slots` back down cleanly.
+    {
+        let mut anti_sample = vec![7u32; n];
+        let total_bigrams = n - 1;
+        let span = (total_bigrams - 1) as u128;
+        for s in 0..256usize {
+            let k = 1 + ((s as u128 * span) / 255u128) as usize;
+            anti_sample[k] = 10_000 + s as u32;
+        }
+        let mut bulk = LookupIndex::new();
+        bulk.append(&anti_sample);
+
+        let mut stepwise = LookupIndex::new();
+        for &tok in &anti_sample {
+            stepwise.append(&[tok]);
+        }
+
+        assert_eq!(bulk.total_len(), stepwise.total_len());
+        assert_eq!(bulk.len(), stepwise.len());
+        assert_eq!(bulk.match_info(), stepwise.match_info());
+        assert_eq!(
+            bulk.proposals(MAX_LOOKUP_CHAIN),
+            stepwise.proposals(MAX_LOOKUP_CHAIN)
+        );
+        assert!(
+            bulk.heap_bytes() <= stepwise.heap_bytes(),
+            "anti-sample compacted bulk heap ({} B) exceeded stepwise heap ({} B)",
+            bulk.heap_bytes(),
+            stepwise.heap_bytes()
+        );
+    }
+
+    // 5. Non-empty bulk catch-up of repetitive tokens after a small dense prefix.
+    {
+        let prefix: Vec<u32> = (0..500u32)
+            .map(|i| (i.wrapping_mul(2654435761) >> 22) & 0xFF)
+            .collect();
+        let rep_tail = vec![9u32; 64_000];
+        let mut bulk = LookupIndex::new();
+        let mut stepwise = LookupIndex::new();
+        bulk.append(&prefix);
+        bulk.append(&rep_tail);
+        for &tok in prefix.iter().chain(&rep_tail) {
+            stepwise.append(&[tok]);
+        }
+        assert_eq!(bulk.total_len(), stepwise.total_len());
+        assert_eq!(bulk.match_info(), stepwise.match_info());
+        assert_eq!(
+            bulk.proposals(MAX_LOOKUP_CHAIN),
+            stepwise.proposals(MAX_LOOKUP_CHAIN)
+        );
+        assert!(
+            bulk.heap_bytes() <= stepwise.heap_bytes(),
+            "non-empty repetitive catch-up heap ({} B) exceeded stepwise heap ({} B)",
+            bulk.heap_bytes(),
+            stepwise.heap_bytes()
+        );
+    }
+}
+
+#[test]
+fn lookup_index_warm_multi_batch_catchup_no_grow_shrink_thrashing() {
+    // Cold 64,000 identical tokens followed by 256 warm batches of 256 identical
+    // tokens (129,536 total < MAX_WINDOW_TOKENS = 131,072). Warm non-empty
+    // `append` must preserve Vec amortized doubling capacity (no per-batch
+    // shrink-and-regrow thrashing) while keeping bit-exact parity and heap
+    // bounded at or below token-by-token growth.
+    let cold = vec![7u32; 64_000];
+    let warm_batch = vec![7u32; 256];
+    let warm_batches = 256usize;
+    let total_tokens = cold.len() + warm_batch.len() * warm_batches;
+    assert_eq!(total_tokens, 129_536);
+    assert!(total_tokens < LookupIndex::MAX_WINDOW_TOKENS);
+
+    let mut bulk = LookupIndex::new();
+    bulk.append(&cold);
+
+    let mut prev_heap = bulk.heap_bytes();
+    let mut heap_changes = 0usize;
+    for batch_idx in 0..warm_batches {
+        bulk.append(&warm_batch);
+        let cur_heap = bulk.heap_bytes();
+        assert!(
+            cur_heap >= prev_heap,
+            "warm catch-up batch {batch_idx} unexpectedly shrank heap ({prev_heap} -> {cur_heap} B)"
+        );
+        if cur_heap != prev_heap {
+            heap_changes += 1;
+            prev_heap = cur_heap;
+        }
+    }
+    assert!(
+        heap_changes <= 4,
+        "warm multi-batch catch-up caused {heap_changes} capacity changes across {warm_batches} batches (grow-shrink thrashing!)"
+    );
+
+    let mut stepwise = LookupIndex::new();
+    for _ in 0..total_tokens {
+        stepwise.append(&[7u32]);
+    }
+
+    assert_eq!(bulk.total_len(), stepwise.total_len());
+    assert_eq!(bulk.len(), stepwise.len());
+    assert_eq!(bulk.tokens(), stepwise.tokens());
+    assert_eq!(bulk.match_info(), stepwise.match_info());
+    assert_eq!(
+        bulk.proposals(MAX_LOOKUP_CHAIN),
+        stepwise.proposals(MAX_LOOKUP_CHAIN)
+    );
+    assert!(
+        bulk.heap_bytes() <= stepwise.heap_bytes(),
+        "warm multi-batch catch-up heap ({} B) exceeded stepwise heap ({} B)",
+        bulk.heap_bytes(),
+        stepwise.heap_bytes()
+    );
+}
+
+#[test]
+fn lookup_index_warm_periodic_catchup_exact_lower_bound_no_false_boundary_crossing() {
+    // Codex Round 3 regression: a 130,750-token period-16 prompt built
+    // incrementally leaves `states.len() <= 131,072`, `edges.len() <= 131,072`,
+    // and `slots.len() == 262,144` (~5.5 MiB). Warm-appending a 256-token
+    // continuation of the same period-16 pattern keeps live `states`/`edges`
+    // strictly `<= 131,072`. Using the exact lower bound `tokens.len()` instead
+    // of `estimate_bulk_capacities` prevents a false crossing of `131,072`
+    // (which would otherwise double retained heap to ~10.5 MiB and trigger an
+    // unneeded slot-table rehash).
+    let prefix_len = 130_750usize;
+    let batch_len = 256usize;
+    let prefix: Vec<u32> = (0..prefix_len as u32).map(|i| 100 + (i % 16)).collect();
+    let batch: Vec<u32> = (prefix_len as u32..(prefix_len + batch_len) as u32)
+        .map(|i| 100 + (i % 16))
+        .collect();
+
+    let mut bulk = LookupIndex::new();
+    let mut stepwise = LookupIndex::new();
+    for &tok in &prefix {
+        bulk.append(&[tok]);
+        stepwise.append(&[tok]);
+    }
+
+    let heap_before = bulk.heap_bytes();
+    let slots_before = bulk.slots_len();
+    let tokens_ptr_before = bulk.tokens().as_ptr();
+    assert_eq!(slots_before, 262_144);
+    assert!(
+        heap_before <= 6_500_000,
+        "pre-batch periodic heap ({heap_before} B) unexpectedly exceeded 6.5 MB"
+    );
+
+    // Warm non-empty bulk catch-up of 256 tokens right below 131,072.
+    bulk.append(&batch);
+    for &tok in &batch {
+        stepwise.append(&[tok]);
+    }
+
+    assert_eq!(bulk.total_len(), prefix_len + batch_len);
+    assert_eq!(bulk.total_len(), stepwise.total_len());
+    assert_eq!(bulk.len(), stepwise.len());
+    assert_eq!(bulk.tokens(), stepwise.tokens());
+    assert_eq!(bulk.match_info(), stepwise.match_info());
+    assert_eq!(bulk.match_info().match_len, LookupIndex::MAX_MATCH);
+    assert_eq!(
+        bulk.proposals(MAX_LOOKUP_CHAIN),
+        stepwise.proposals(MAX_LOOKUP_CHAIN)
+    );
+    assert_eq!(
+        bulk.slots_len(),
+        slots_before,
+        "warm periodic catch-up triggered an unneeded slot rehash ({slots_before} -> {})",
+        bulk.slots_len()
+    );
+    assert_eq!(
+        bulk.tokens().as_ptr(),
+        tokens_ptr_before,
+        "warm periodic catch-up unexpectedly reallocated tokens buffer"
+    );
+    assert_eq!(
+        bulk.heap_bytes(),
+        heap_before,
+        "warm periodic catch-up crossed 131,072 tier unnecessarily ({heap_before} -> {} B)",
+        bulk.heap_bytes()
+    );
+    assert_eq!(
+        bulk.heap_bytes(),
+        stepwise.heap_bytes(),
+        "warm periodic catch-up heap ({} B) diverged from stepwise ({} B)",
+        bulk.heap_bytes(),
+        stepwise.heap_bytes()
+    );
+    assert!(
+        bulk.heap_bytes() <= 6_500_000,
+        "warm periodic catch-up heap ({} B) exceeded 6.5 MB cap",
+        bulk.heap_bytes()
+    );
+}
+
+#[test]
+fn lookup_index_cold_identical_sync_then_single_token_append_and_push_snap_to_pow2_tier() {
+    // Codex Round 4 regression: cold `sync_history_with_anchor` on 131,006
+    // identical history tokens + 1 identical anchor fills `tokens` (131,007),
+    // `states` (131,008), and `edges` (131,007) to exact capacity. The very
+    // next 1-token `append(&[tok])` or `push(tok)` MUST snap to the 131,072
+    // power-of-two tier (~5.5 MiB, <= stepwise) rather than doubling
+    // `131,007 -> 262,014` (~10 MiB retained!).
+    let hist = vec![7u32; 131_006];
+    let anchor = 7u32;
+    let next_tok = 7u32;
+
+    let mut bulk_append = LookupIndex::new();
+    bulk_append.sync_history_with_anchor(&hist, anchor);
+    assert_eq!(bulk_append.len(), 131_007);
+    bulk_append.append(&[next_tok]);
+
+    let mut bulk_push = LookupIndex::new();
+    bulk_push.sync_history_with_anchor(&hist, anchor);
+    assert_eq!(bulk_push.len(), 131_007);
+    bulk_push.push(next_tok);
+
+    let mut stepwise = LookupIndex::new();
+    for _ in 0..131_008 {
+        stepwise.append(&[7u32]);
+    }
+
+    for (label, idx) in [("append(&[tok])", &bulk_append), ("push(tok)", &bulk_push)] {
+        assert_eq!(idx.total_len(), stepwise.total_len(), "{label}: total_len");
+        assert_eq!(idx.len(), stepwise.len(), "{label}: len");
+        assert_eq!(idx.tokens(), stepwise.tokens(), "{label}: tokens");
+        assert_eq!(
+            idx.match_info(),
+            stepwise.match_info(),
+            "{label}: match_info"
+        );
+        assert_eq!(idx.match_info().match_len, LookupIndex::MAX_MATCH);
+        assert_eq!(
+            idx.proposals(MAX_LOOKUP_CHAIN),
+            stepwise.proposals(MAX_LOOKUP_CHAIN),
+            "{label}: proposals"
+        );
+        assert_eq!(
+            idx.slots_len(),
+            262_144,
+            "{label}: unexpected slot rehash after 1-token decode step"
+        );
+        assert!(
+            idx.heap_bytes() <= stepwise.heap_bytes(),
+            "{label}: heap ({} B) exceeded stepwise heap ({} B)",
+            idx.heap_bytes(),
+            stepwise.heap_bytes()
+        );
+        assert!(
+            idx.heap_bytes() <= 6_500_000,
+            "{label}: heap ({} B) exceeded 6.5 MB cap (doubled instead of snapping to 131,072 tier!)",
+            idx.heap_bytes()
+        );
+    }
+
+    // Continuing up to the 131,071-token edge (states.len() == 131,072) stays
+    // in the same 131,072 capacity tier with zero reallocations.
+    let tier_heap = bulk_append.heap_bytes();
+    for _ in 0..63 {
+        bulk_append.append(&[7u32]);
+        bulk_push.push(7u32);
+        stepwise.append(&[7u32]);
+    }
+    assert_eq!(bulk_append.len(), 131_071);
+    assert_eq!(bulk_append.heap_bytes(), tier_heap);
+    assert_eq!(bulk_push.heap_bytes(), tier_heap);
+    assert_eq!(bulk_append.heap_bytes(), stepwise.heap_bytes());
+    assert_eq!(bulk_push.heap_bytes(), stepwise.heap_bytes());
+    assert_eq!(bulk_append.match_info(), stepwise.match_info());
+    assert_eq!(bulk_push.match_info(), stepwise.match_info());
+}
+
+#[test]
+fn lookup_index_cold_periodic_131k_caps_retained_capacity_at_pow2_tier() {
+    // Codex Round 5 regression: cold `append` & `sync_history_with_anchor` on
+    // 131,000 period-16 tokens produce `states.len() = 131,001` and
+    // `edges.len() = 131,015`, both fitting in the 131,072 power-of-two tier.
+    // Upfront sizing allocates 163,766 (<= 1.5x live length), so post-bulk
+    // compaction MUST cap retained capacity at `len.next_power_of_two()`
+    // (131,072) so heap stays <= stepwise (~5.50 MiB, <= 5_800_000 B).
+    let n = 131_000usize;
+    let periodic: Vec<u32> = (0..n as u32).map(|i| 100 + (i % 16)).collect();
+
+    let mut bulk_append = LookupIndex::new();
+    bulk_append.append(&periodic);
+
+    let mut bulk_sync = LookupIndex::new();
+    bulk_sync.sync_history_with_anchor(&periodic[..n - 1], periodic[n - 1]);
+
+    let mut stepwise = LookupIndex::new();
+    for &tok in &periodic {
+        stepwise.append(&[tok]);
+    }
+
+    for (label, idx) in [
+        ("cold append", &bulk_append),
+        ("cold sync_history_with_anchor", &bulk_sync),
+    ] {
+        assert_eq!(idx.total_len(), stepwise.total_len(), "{label}: total_len");
+        assert_eq!(idx.len(), stepwise.len(), "{label}: len");
+        assert_eq!(idx.tokens(), stepwise.tokens(), "{label}: tokens");
+        assert_eq!(
+            idx.match_info(),
+            stepwise.match_info(),
+            "{label}: match_info"
+        );
+        assert_eq!(idx.match_info().match_len, LookupIndex::MAX_MATCH);
+        assert_eq!(
+            idx.proposals(MAX_LOOKUP_CHAIN),
+            stepwise.proposals(MAX_LOOKUP_CHAIN),
+            "{label}: proposals"
+        );
+        assert_eq!(
+            idx.slots_len(),
+            262_144,
+            "{label}: expected 262,144 hash slots for 131,015 edges"
+        );
+        assert!(
+            idx.heap_bytes() <= stepwise.heap_bytes(),
+            "{label}: heap ({} B) exceeded stepwise ({} B)",
+            idx.heap_bytes(),
+            stepwise.heap_bytes()
+        );
+        assert!(
+            idx.heap_bytes() <= 5_800_000,
+            "{label}: heap ({} B) exceeded 5.8 MB tier cap (131,072 states/edges + 262,144 slots)",
+            idx.heap_bytes()
+        );
+    }
+
+    // Follow-up single-token decode step stays within the 131,072 tier with
+    // bit-exact parity against stepwise.
+    let next_tok = 100 + (n as u32 % 16);
+    bulk_append.append(&[next_tok]);
+    bulk_sync.push(next_tok);
+    stepwise.append(&[next_tok]);
+    for (label, idx) in [
+        ("post-append step", &bulk_append),
+        ("post-sync push", &bulk_sync),
+    ] {
+        assert_eq!(idx.total_len(), stepwise.total_len(), "{label}");
+        assert_eq!(idx.match_info(), stepwise.match_info(), "{label}");
+        assert_eq!(
+            idx.proposals(MAX_LOOKUP_CHAIN),
+            stepwise.proposals(MAX_LOOKUP_CHAIN),
+            "{label}"
+        );
+        assert_eq!(idx.slots_len(), 262_144, "{label}");
+        assert!(
+            idx.heap_bytes() <= stepwise.heap_bytes(),
+            "{label}: heap ({} B) exceeded stepwise ({} B)",
+            idx.heap_bytes(),
+            stepwise.heap_bytes()
+        );
+        assert!(idx.heap_bytes() <= 5_800_000, "{label}");
+    }
+
+    // Dense 128K (`MAX_WINDOW_TOKENS = 131,072`): upfront dense `est_states = 2N`
+    // (`262,144`) stays inside the 262,144 power-of-two tier and `<= stepwise`.
+    let dense_128k: Vec<u32> = (0..LookupIndex::MAX_WINDOW_TOKENS as u32)
+        .map(|i| (i.wrapping_mul(2654435761) >> 20) & 0x3FF)
+        .collect();
+    let mut dense_bulk = LookupIndex::new();
+    dense_bulk.append(&dense_128k);
+    let mut dense_stepwise = LookupIndex::new();
+    for &tok in &dense_128k {
+        dense_stepwise.append(&[tok]);
+    }
+    assert_eq!(dense_bulk.match_info(), dense_stepwise.match_info());
+    assert_eq!(
+        dense_bulk.proposals(MAX_LOOKUP_CHAIN),
+        dense_stepwise.proposals(MAX_LOOKUP_CHAIN)
+    );
+    assert!(
+        dense_bulk.heap_bytes() <= dense_stepwise.heap_bytes(),
+        "dense 128K cold bulk heap ({} B) exceeded stepwise ({} B)",
+        dense_bulk.heap_bytes(),
+        dense_stepwise.heap_bytes()
+    );
+}
+
 // --- LookupAcceptance & VerifyBudget tests ---
 
 #[test]

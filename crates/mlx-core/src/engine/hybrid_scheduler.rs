@@ -7595,12 +7595,29 @@ impl<B: HybridSchedulerBackend> HybridSchedulerState<B> {
         if self.judge_policy() != JudgePolicy::Ledger {
             return;
         }
-        let tokens = |turn: &Turn<B>| -> Vec<u32> {
-            turn.payload.preemption_replay.as_ref().map_or_else(
-                || turn.payload.prompt_tokens.clone(),
-                |replay| replay.tokens.clone(),
+        fn tokens<B: PagedBackend>(turn: &Turn<B>) -> &[u32] {
+            turn.payload
+                .preemption_replay
+                .as_ref()
+                .map_or(turn.payload.prompt_tokens.as_slice(), |replay| {
+                    replay.tokens.as_slice()
+                })
+        }
+        let unchanged = self
+            .prepared_waiting
+            .iter()
+            .chain(&self.held)
+            .map(|prepared| (prepared.seq_id, prepared.admitted.tokens.len()))
+            .chain(
+                self.scheduler
+                    .turns()
+                    .filter(|turn| turn.status != TurnStatus::Running)
+                    .map(|turn| (turn.seq_id, tokens::<B>(turn).len())),
             )
-        };
+            .eq(self.wanted_signature.iter().copied());
+        if unchanged {
+            return;
+        }
         let signature: Vec<(SeqId, usize)> = self
             .prepared_waiting
             .iter()
@@ -7610,12 +7627,9 @@ impl<B: HybridSchedulerBackend> HybridSchedulerState<B> {
                 self.scheduler
                     .turns()
                     .filter(|turn| turn.status != TurnStatus::Running)
-                    .map(|turn| (turn.seq_id, tokens(turn).len())),
+                    .map(|turn| (turn.seq_id, tokens::<B>(turn).len())),
             )
             .collect();
-        if signature == self.wanted_signature {
-            return;
-        }
         let prompts = self
             .prepared_waiting
             .iter()
@@ -7625,7 +7639,7 @@ impl<B: HybridSchedulerBackend> HybridSchedulerState<B> {
                 self.scheduler
                     .turns()
                     .filter(|turn| turn.status != TurnStatus::Running)
-                    .map(tokens),
+                    .map(|turn| tokens::<B>(turn).to_vec()),
             )
             .collect();
         self.wanted_signature = signature;

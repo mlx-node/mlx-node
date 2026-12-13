@@ -35,6 +35,23 @@ pub const PLE_ROW_CACHE_WAYS: usize = 8;
 pub const PLE_ROW_CACHE_DEFAULT_MB: usize = 256;
 /// Default [`PleRowCache`] payload size on `>= 64 GiB` hosts (512 MiB).
 pub const PLE_ROW_CACHE_LARGE_HOST_MB: usize = 512;
+/// Maximum unique disk-missed rows in a [`PleDecodePriority::Prefill`] batch
+/// that still populate [`PleRowCache`]. Larger cold prefill batches still probe
+/// `AnchorCache` and `PleRowCache::get`, but bypass cache inserts so they do
+/// not evict warm decode rows.
+pub const PLE_PREFILL_CACHE_INSERT_MAX_MISSES: usize = 512;
+
+/// Scheduling and cache-admission priority for [`PlePool`] decode batches.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PleDecodePriority {
+    /// Latency-critical decode/verify step: scheduled ahead of in-flight
+    /// prefill spans and always populates [`PleRowCache`].
+    Decode,
+    /// Prefill chunk: yields cleanly between spans when a `Decode` batch
+    /// arrives and bypasses [`PleRowCache`] writes when unique misses exceed
+    /// [`PLE_PREFILL_CACHE_INSERT_MAX_MISSES`].
+    Prefill,
+}
 
 /// Maximum batch size served synchronously on the calling thread from a
 /// [`PinnedPleTable`] (zero syscalls, zero mutexes, zero worker wakeups).
@@ -856,12 +873,22 @@ impl CacheShard {
             )
     }
 
-    fn release(&mut self) -> usize {
+    fn release_counted(&mut self) -> (usize, u64, u64) {
         let bytes = self.resident_bytes();
+        let mut occupied_rows = 0u64;
+        for set in &self.sets {
+            for &(tid, _) in &set.keys {
+                if tid != 0 {
+                    occupied_rows += 1;
+                }
+            }
+        }
+        let evicted_bytes = occupied_rows
+            .saturating_mul(self.row_width.saturating_mul(std::mem::size_of::<u16>()) as u64);
         self.sets = Vec::new();
         self.set_mask = 0;
         self.payload = Vec::new();
-        bytes
+        (bytes, occupied_rows, evicted_bytes)
     }
 
     fn ensure_allocated(&mut self) {
@@ -887,6 +914,12 @@ pub struct PleRowCache {
     row_width: AtomicUsize,
     /// Registered table identities mapping `TableIdentity -> table_id` (`1..=N`).
     tables: RwLock<Vec<TableIdentity>>,
+    /// Total occupied-way CLOCK replacements and pressure-evicted rows.
+    evictions: AtomicU64,
+    /// Total decoded BF16 payload bytes evicted across CLOCK replacements and `evict_to`.
+    evicted_bytes: AtomicU64,
+    /// Optional shared `Store::lookup` telemetry sink for `residencyInfo()`.
+    lookup_stats: Option<Arc<super::LookupStats>>,
 }
 
 impl PleRowCache {
@@ -908,6 +941,12 @@ impl PleRowCache {
     /// lazily on first insert so unused pools or width reconfigurations
     /// (e.g. Flash-Next `width = 160`) incur zero throwaway allocations.
     pub fn new(cache_mb: usize) -> Self {
+        Self::new_with_stats(cache_mb, None)
+    }
+
+    /// Create a [`PleRowCache`] with up to `cache_mb` MiB of BF16 row payload
+    /// and an optional [`super::LookupStats`] telemetry sink.
+    pub fn new_with_stats(cache_mb: usize, lookup_stats: Option<Arc<super::LookupStats>>) -> Self {
         if cache_mb == 0 {
             return Self::disabled();
         }
@@ -926,6 +965,9 @@ impl PleRowCache {
             sets_per_shard: AtomicUsize::new(sets_per_shard),
             row_width: AtomicUsize::new(PLE_ROW_CACHE_WIDTH),
             tables: RwLock::new(Vec::new()),
+            evictions: AtomicU64::new(0),
+            evicted_bytes: AtomicU64::new(0),
+            lookup_stats,
         }
     }
 
@@ -936,12 +978,23 @@ impl PleRowCache {
             sets_per_shard: AtomicUsize::new(0),
             row_width: AtomicUsize::new(0),
             tables: RwLock::new(Vec::new()),
+            evictions: AtomicU64::new(0),
+            evicted_bytes: AtomicU64::new(0),
+            lookup_stats: None,
         }
     }
 
     /// Eagerly allocate a [`PleRowCache`] with an exact number of 8-way sets
     /// per shard (useful for deterministic CLOCK eviction unit tests).
     pub fn with_sets_per_shard(sets_per_shard: usize) -> Self {
+        Self::with_sets_per_shard_and_stats(sets_per_shard, None)
+    }
+
+    /// Like [`Self::with_sets_per_shard`], forwarding evictions to `lookup_stats`.
+    pub fn with_sets_per_shard_and_stats(
+        sets_per_shard: usize,
+        lookup_stats: Option<Arc<super::LookupStats>>,
+    ) -> Self {
         if sets_per_shard == 0 {
             return Self::disabled();
         }
@@ -958,6 +1011,32 @@ impl PleRowCache {
             sets_per_shard: AtomicUsize::new(sets_per_shard),
             row_width: AtomicUsize::new(PLE_ROW_CACHE_WIDTH),
             tables: RwLock::new(Vec::new()),
+            evictions: AtomicU64::new(0),
+            evicted_bytes: AtomicU64::new(0),
+            lookup_stats,
+        }
+    }
+
+    #[inline]
+    pub fn evictions(&self) -> u64 {
+        self.evictions.load(Ordering::Relaxed)
+    }
+
+    #[inline]
+    pub fn evicted_bytes(&self) -> u64 {
+        self.evicted_bytes.load(Ordering::Relaxed)
+    }
+
+    #[inline]
+    pub(super) fn record_evictions(&self, rows: u64, bytes: u64) {
+        if rows == 0 {
+            return;
+        }
+        self.evictions.fetch_add(rows, Ordering::Relaxed);
+        self.evicted_bytes.fetch_add(bytes, Ordering::Relaxed);
+        if let Some(stats) = &self.lookup_stats {
+            stats.evicted_rows.fetch_add(rows, Ordering::Relaxed);
+            stats.evicted_row_bytes.fetch_add(bytes, Ordering::Relaxed);
         }
     }
 
@@ -1147,25 +1226,27 @@ impl PleRowCache {
         set.keys.contains(&target)
     }
 
-    /// Insert one decoded BF16 row into its shard/set using 8-way CLOCK eviction.
+    /// Insert one decoded BF16 row into its shard/set using 8-way CLOCK eviction,
+    /// returning the evicted row's decoded BF16 byte size if an occupied way was
+    /// replaced (`0` on update-in-place, empty-way fill, or disabled/invalid input).
     #[inline]
-    pub fn insert(&self, table_id: u32, row_id: usize, src: &[u16]) {
+    pub(super) fn insert_raw(&self, table_id: u32, row_id: usize, src: &[u16]) -> u64 {
         if table_id == 0 || !self.is_enabled() {
-            return;
+            return 0;
         }
         let Ok(row_u32) = u32::try_from(row_id) else {
-            return;
+            return 0;
         };
         let (h, shard_idx) = Self::hash_and_shard(table_id, row_u32);
         let mut shard = self.shards[shard_idx]
             .write()
             .unwrap_or_else(|e| e.into_inner());
         if src.len() != shard.row_width {
-            return;
+            return 0;
         }
         shard.ensure_allocated();
         if shard.sets.is_empty() {
-            return;
+            return 0;
         }
         let width = shard.row_width;
         let set_idx = Self::set_index(h, shard.sets.len(), shard.set_mask);
@@ -1181,20 +1262,20 @@ impl PleRowCache {
                     set.ref_bits.fetch_or(bit, Ordering::Relaxed);
                     let slot_start = (base + w) * width;
                     shard.payload[slot_start..slot_start + width].copy_from_slice(src);
-                    return;
+                    return 0;
                 }
                 if k.0 == 0 && first_empty.is_none() {
                     first_empty = Some(w);
                 }
             }
         }
-        let victim = if let Some(empty_w) = first_empty {
+        let (victim, evicted_bytes) = if let Some(empty_w) = first_empty {
             let set = &mut shard.sets[set_idx];
             set.keys[empty_w] = target;
             let cur = set.ref_bits.load(Ordering::Relaxed);
             set.ref_bits
                 .store(cur & !(1u8 << empty_w), Ordering::Relaxed);
-            empty_w
+            (empty_w, 0u64)
         } else {
             let set = &mut shard.sets[set_idx];
             let mut ref_bits = set.ref_bits.load(Ordering::Relaxed);
@@ -1213,10 +1294,23 @@ impl PleRowCache {
             ref_bits &= !(1u8 << chosen);
             set.ref_bits.store(ref_bits, Ordering::Relaxed);
             set.hand = hand as u8;
-            chosen
+            (
+                chosen,
+                width.saturating_mul(std::mem::size_of::<u16>()) as u64,
+            )
         };
         let slot_start = (base + victim) * width;
         shard.payload[slot_start..slot_start + width].copy_from_slice(src);
+        evicted_bytes
+    }
+
+    /// Insert one decoded BF16 row into its shard/set using 8-way CLOCK eviction.
+    #[inline]
+    pub fn insert(&self, table_id: u32, row_id: usize, src: &[u16]) {
+        let evicted_bytes = self.insert_raw(table_id, row_id, src);
+        if evicted_bytes > 0 {
+            self.record_evictions(1, evicted_bytes);
+        }
     }
 
     /// Clear all cached rows and table registrations.
@@ -1253,14 +1347,24 @@ impl PleRowCache {
         }
         if target_bytes == 0 {
             let mut freed = 0usize;
+            let mut evicted_rows = 0u64;
+            let mut evicted_bytes = 0u64;
             for shard in &self.shards {
-                freed = freed
-                    .saturating_add(shard.write().unwrap_or_else(|e| e.into_inner()).release());
+                let (drop_bytes, rows, bytes) = shard
+                    .write()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .release_counted();
+                freed = freed.saturating_add(drop_bytes);
+                evicted_rows = evicted_rows.saturating_add(rows);
+                evicted_bytes = evicted_bytes.saturating_add(bytes);
             }
+            self.record_evictions(evicted_rows, evicted_bytes);
             return freed;
         }
         let mut current = self.resident_bytes();
         let mut freed = 0usize;
+        let mut evicted_rows = 0u64;
+        let mut evicted_bytes = 0u64;
         if current <= target_bytes {
             return 0;
         }
@@ -1268,10 +1372,16 @@ impl PleRowCache {
             if current <= target_bytes {
                 break;
             }
-            let drop_bytes = shard.write().unwrap_or_else(|e| e.into_inner()).release();
+            let (drop_bytes, rows, bytes) = shard
+                .write()
+                .unwrap_or_else(|e| e.into_inner())
+                .release_counted();
             current = current.saturating_sub(drop_bytes);
             freed = freed.saturating_add(drop_bytes);
+            evicted_rows = evicted_rows.saturating_add(rows);
+            evicted_bytes = evicted_bytes.saturating_add(bytes);
         }
+        self.record_evictions(evicted_rows, evicted_bytes);
         freed
     }
 }
@@ -2134,6 +2244,7 @@ enum DecodeSource {
         table_offset: u64,
         table_id: u32,
         row_cache: Arc<PleRowCache>,
+        cache_inserts: bool,
         spans: Vec<RawSpan>,
     },
     Pinned {
@@ -2255,6 +2366,7 @@ pub struct PleDecodeHandle {
     ready_out: Option<Vec<u16>>,
     dups: Vec<(usize, usize)>,
     width: usize,
+    misses: usize,
 }
 
 impl PleDecodeHandle {
@@ -2267,7 +2379,15 @@ impl PleDecodeHandle {
             ready_out: Some(out),
             dups: Vec::new(),
             width: 0,
+            misses: 0,
         }
+    }
+
+    /// Number of unique cache-missed rows requiring disk `pread` in this batch
+    /// (`0` for ready, pinned, or 100%-cache-hit handles; `<= ids.len()`).
+    #[inline]
+    pub fn misses(&self) -> usize {
+        self.misses
     }
 
     /// Join the async decode batch, helping steal any remaining tasks inline
@@ -2285,7 +2405,7 @@ impl PleDecodeHandle {
             // Lock-free fast path when workers already completed the batch
             // during Layer 0 GPU compute.
             if !job.done.load(Ordering::Acquire) {
-                run_decode_job(&job);
+                run_decode_job(&job, None);
                 if !job.done.load(Ordering::Acquire) {
                     let mut guard = job.done_mu.lock().unwrap_or_else(|e| e.into_inner());
                     while !job.done.load(Ordering::Acquire) {
@@ -2395,10 +2515,14 @@ impl Drop for PrefetchPanicGuard<'_> {
 
 struct PoolState {
     stop: bool,
-    /// Weak handles so dropping a [`PleDecodeHandle`] before any worker claims
-    /// the job immediately frees its BF16 output buffer even if all workers are
-    /// blocked in `read_exact_at`.
-    urgent: VecDeque<std::sync::Weak<DecodeJob>>,
+    /// Weak handles to high-priority (`PleDecodePriority::Decode`) decode jobs
+    /// so dropping a [`PleDecodeHandle`] before any worker claims the job
+    /// immediately frees its BF16 output buffer even if all workers are blocked
+    /// in `read_exact_at`.
+    high: VecDeque<Weak<DecodeJob>>,
+    /// Weak handles to normal-priority (`PleDecodePriority::Prefill`) decode
+    /// jobs, which yield between spans whenever `has_high` is set.
+    normal: VecDeque<Weak<DecodeJob>>,
     prefetch: Option<Arc<PrefetchJob>>,
     prefetch_gen: u64,
 }
@@ -2406,10 +2530,20 @@ struct PoolState {
 struct PoolShared {
     state: Mutex<PoolState>,
     cv: Condvar,
-    /// Mirrors `!state.urgent.is_empty()` under `state` so background
-    /// page-cache-only prefetch chunks can yield immediately when an urgent
-    /// decode arrives without polling the mutex per row.
+    /// Mirrors `!state.high.is_empty()` under `state` so workers running
+    /// `normal` prefill decode spans yield immediately when a high-priority
+    /// `Decode` job arrives without polling the mutex per span.
+    has_high: AtomicBool,
+    /// Mirrors `!state.high.is_empty() || !state.normal.is_empty()` under
+    /// `state` so background page-cache-only prefetch chunks yield immediately
+    /// when any decode or prefill job arrives without polling the mutex per row.
     has_urgent: AtomicBool,
+    /// Total unique rows served from `AnchorCache` or `PleRowCache` in
+    /// `submit_decode*`.
+    hits: AtomicU64,
+    /// Total unique rows that missed both caches and required disk `pread` in
+    /// `submit_decode*`.
+    misses: AtomicU64,
     anchor_cache: RwLock<Option<Arc<AnchorCache>>>,
     row_cache: Arc<PleRowCache>,
 }
@@ -2454,6 +2588,17 @@ impl PlePool {
     /// Start a persistent pool with an explicit [`PleRowCache`] payload size in
     /// MiB (`0` disables the slab cache).
     pub fn new_with_cache_mb(worker_count: usize, cache_mb: usize) -> io::Result<Self> {
+        Self::new_with_cache_mb_and_stats(worker_count, cache_mb, None)
+    }
+
+    /// Start a persistent pool with an explicit [`PleRowCache`] payload size in
+    /// MiB (`0` disables the slab cache) and an optional [`super::LookupStats`]
+    /// telemetry sink.
+    pub fn new_with_cache_mb_and_stats(
+        worker_count: usize,
+        cache_mb: usize,
+        lookup_stats: Option<Arc<super::LookupStats>>,
+    ) -> io::Result<Self> {
         #[cfg(any(test, feature = "test-hooks"))]
         if worker_count > 0 && FAIL_PLE_POOL_SPAWN.with(std::cell::Cell::get) {
             return Err(io::Error::new(
@@ -2464,14 +2609,18 @@ impl PlePool {
         let shared = Arc::new(PoolShared {
             state: Mutex::new(PoolState {
                 stop: false,
-                urgent: VecDeque::new(),
+                high: VecDeque::new(),
+                normal: VecDeque::new(),
                 prefetch: None,
                 prefetch_gen: 0,
             }),
             cv: Condvar::new(),
+            has_high: AtomicBool::new(false),
             has_urgent: AtomicBool::new(false),
+            hits: AtomicU64::new(0),
+            misses: AtomicU64::new(0),
             anchor_cache: RwLock::new(None),
-            row_cache: Arc::new(PleRowCache::new(cache_mb)),
+            row_cache: Arc::new(PleRowCache::new_with_stats(cache_mb, lookup_stats)),
         });
         // Construct `Self` before spawning so a partial spawn failure joins
         // any already-started workers cleanly via `Drop`.
@@ -2493,6 +2642,58 @@ impl PlePool {
     #[inline]
     pub fn row_cache_capacity_rows(&self) -> usize {
         self.shared.row_cache.capacity_rows()
+    }
+
+    /// Total occupied-way CLOCK replacements and pressure-evicted rows in this
+    /// pool's [`PleRowCache`].
+    #[inline]
+    pub fn row_cache_evictions(&self) -> u64 {
+        self.shared.row_cache.evictions()
+    }
+
+    /// Total decoded BF16 bytes evicted from this pool's [`PleRowCache`].
+    #[inline]
+    pub fn row_cache_evicted_bytes(&self) -> u64 {
+        self.shared.row_cache.evicted_bytes()
+    }
+
+    /// Total unique cache hits served in [`Self::submit_decode`] /
+    /// [`Self::submit_decode_with_priority`].
+    #[inline]
+    pub fn hits(&self) -> u64 {
+        self.shared.hits.load(Ordering::Relaxed)
+    }
+
+    /// Total unique disk misses observed in [`Self::submit_decode`] /
+    /// [`Self::submit_decode_with_priority`].
+    #[inline]
+    pub fn misses(&self) -> u64 {
+        self.shared.misses.load(Ordering::Relaxed)
+    }
+
+    fn enqueue_decode_job(&self, job: &Arc<DecodeJob>, priority: PleDecodePriority) {
+        if self.workers.is_empty() {
+            return;
+        }
+        let mut state = self.shared.state.lock().unwrap_or_else(|e| e.into_inner());
+        if state.stop {
+            return;
+        }
+        match priority {
+            PleDecodePriority::Decode => {
+                state.high.retain(|w| w.strong_count() > 0);
+                state.high.push_back(Arc::downgrade(job));
+                self.shared.has_high.store(true, Ordering::Release);
+                self.shared.has_urgent.store(true, Ordering::Release);
+            }
+            PleDecodePriority::Prefill => {
+                state.normal.retain(|w| w.strong_count() > 0);
+                state.normal.push_back(Arc::downgrade(job));
+                self.shared.has_urgent.store(true, Ordering::Release);
+            }
+        }
+        drop(state);
+        self.shared.cv.notify_all();
     }
 
     /// Register `table` in the pool's [`PleRowCache`] (`0` if disabled or
@@ -2612,16 +2813,36 @@ impl PlePool {
         self.shared.cv.notify_all();
     }
 
-    /// Submit an urgent async decode batch for `ids`.
+    /// Submit an urgent async decode batch for `ids` at [`PleDecodePriority::Decode`].
     ///
     /// Deduplicates `ids`, sorts unique misses ascending by `row_id`, serves
-    /// any hits directly from a lock-free [`AnchorCache`] snapshot, and wakes
-    /// the worker pool to decode only the remaining unique rows in parallel.
+    /// any hits directly from a lock-free [`AnchorCache`] snapshot or
+    /// [`PleRowCache`], and wakes the worker pool to decode only the remaining
+    /// unique rows in parallel.
     pub fn submit_decode(
         &self,
         file: Arc<File>,
         table: TableIdentity,
         ids: &[usize],
+    ) -> io::Result<PleDecodeHandle> {
+        self.submit_decode_with_priority(file, table, ids, PleDecodePriority::Decode)
+    }
+
+    /// Submit an async decode batch for `ids` with explicit [`PleDecodePriority`].
+    ///
+    /// - [`PleDecodePriority::Decode`] schedules into the high-priority queue
+    ///   (preempting in-flight prefill spans) and always inserts decoded misses
+    ///   into [`PleRowCache`].
+    /// - [`PleDecodePriority::Prefill`] schedules into the normal queue (yielding
+    ///   between spans when a `Decode` batch arrives) and skips [`PleRowCache`]
+    ///   writes when unique misses exceed [`PLE_PREFILL_CACHE_INSERT_MAX_MISSES`],
+    ///   while still probing `AnchorCache` and `PleRowCache::get`.
+    pub fn submit_decode_with_priority(
+        &self,
+        file: Arc<File>,
+        table: TableIdentity,
+        ids: &[usize],
+        priority: PleDecodePriority,
     ) -> io::Result<PleDecodeHandle> {
         let total_elems = ids
             .len()
@@ -2648,6 +2869,7 @@ impl PlePool {
         let mut tasks: Vec<DecodeTask> = Vec::with_capacity(order.len());
         let mut dups: Vec<(usize, usize)> = Vec::new();
         let mut prev: Option<(usize, usize)> = None;
+        let mut cache_hits = 0usize;
 
         // Both `order` and `cache.row_ids` are sorted ascending, so a linear
         // two-pointer merge scan replaces `N` binary searches and fast-skips
@@ -2682,6 +2904,7 @@ impl PlePool {
                     out_vec[dst_start..dst_start + width]
                         .copy_from_slice(&c.data[src_start..src_start + width]);
                     cache_idx += 1;
+                    cache_hits += 1;
                 } else if table_id != 0
                     && self.shared.row_cache.get(
                         table_id,
@@ -2690,6 +2913,7 @@ impl PlePool {
                     )
                 {
                     // Served directly from the 64-shard CLOCK slab cache.
+                    cache_hits += 1;
                 } else {
                     tasks.push(DecodeTask {
                         row_id,
@@ -2707,13 +2931,15 @@ impl PlePool {
                     continue;
                 }
                 let dst_start = out_slot * width;
-                if table_id == 0
-                    || !self.shared.row_cache.get(
+                if table_id != 0
+                    && self.shared.row_cache.get(
                         table_id,
                         row_id,
                         &mut out_vec[dst_start..dst_start + width],
                     )
                 {
+                    cache_hits += 1;
+                } else {
                     tasks.push(DecodeTask {
                         row_id,
                         first_out_slot: out_slot,
@@ -2723,6 +2949,12 @@ impl PlePool {
             }
         }
 
+        if cache_hits > 0 {
+            self.shared
+                .hits
+                .fetch_add(cache_hits as u64, Ordering::Relaxed);
+        }
+
         // 100% AnchorCache + PleRowCache hit: zero mutex locks, zero worker wakeups, zero preads.
         if tasks.is_empty() {
             return Ok(PleDecodeHandle {
@@ -2730,8 +2962,18 @@ impl PlePool {
                 ready_out: Some(out_vec),
                 dups,
                 width: table.width,
+                misses: 0,
             });
         }
+
+        let misses = tasks.len();
+        self.shared
+            .misses
+            .fetch_add(misses as u64, Ordering::Relaxed);
+        let cache_inserts = match priority {
+            PleDecodePriority::Decode => true,
+            PleDecodePriority::Prefill => misses <= PLE_PREFILL_CACHE_INSERT_MAX_MISSES,
+        };
 
         let ranges: Vec<(u64, u64)> = tasks
             .iter()
@@ -2753,6 +2995,7 @@ impl PlePool {
                 table_offset: table.table_offset,
                 table_id,
                 row_cache: Arc::clone(&self.shared.row_cache),
+                cache_inserts,
                 spans,
             },
             format: table.format,
@@ -2774,27 +3017,20 @@ impl PlePool {
             error: Mutex::new(None),
         });
 
-        if !self.workers.is_empty() {
-            let mut state = self.shared.state.lock().unwrap_or_else(|e| e.into_inner());
-            if !state.stop {
-                state.urgent.retain(|w| w.strong_count() > 0);
-                state.urgent.push_back(Arc::downgrade(&job));
-                self.shared.has_urgent.store(true, Ordering::Release);
-                drop(state);
-                self.shared.cv.notify_all();
-            }
-        }
+        self.enqueue_decode_job(&job, priority);
 
         Ok(PleDecodeHandle {
             job: Some(job),
             ready_out: None,
             dups,
             width: table.width,
+            misses,
         })
     }
 
     /// Decode `ids` directly from a host-pinned [`PinnedPleTable`] with zero
-    /// `pread` syscalls, zero span coalescing, and zero [`PleRowCache`] churn.
+    /// `pread` syscalls, zero span coalescing, and zero [`PleRowCache`] churn
+    /// at [`PleDecodePriority::Decode`].
     ///
     /// - Small batches (`<= PINNED_PLE_SYNC_MAX_ROWS`) or 0-worker pools decode
     ///   synchronously on the calling thread and return [`PleDecodeHandle::ready`].
@@ -2804,6 +3040,17 @@ impl PlePool {
         &self,
         pinned: Arc<PinnedPleTable>,
         ids: &[usize],
+    ) -> io::Result<PleDecodeHandle> {
+        self.submit_decode_pinned_with_priority(pinned, ids, PleDecodePriority::Decode)
+    }
+
+    /// Like [`Self::submit_decode_pinned`], scheduling parallel pinned chunks
+    /// at the requested [`PleDecodePriority`].
+    pub fn submit_decode_pinned_with_priority(
+        &self,
+        pinned: Arc<PinnedPleTable>,
+        ids: &[usize],
+        priority: PleDecodePriority,
     ) -> io::Result<PleDecodeHandle> {
         if ids.is_empty() {
             return Ok(PleDecodeHandle::ready(Vec::new()));
@@ -2863,6 +3110,7 @@ impl PlePool {
                 ready_out: Some(out_vec),
                 dups,
                 width,
+                misses: 0,
             });
         }
 
@@ -2898,20 +3146,14 @@ impl PlePool {
             error: Mutex::new(None),
         });
 
-        let mut state = self.shared.state.lock().unwrap_or_else(|e| e.into_inner());
-        if !state.stop {
-            state.urgent.retain(|w| w.strong_count() > 0);
-            state.urgent.push_back(Arc::downgrade(&job));
-            self.shared.has_urgent.store(true, Ordering::Release);
-            drop(state);
-            self.shared.cv.notify_all();
-        }
+        self.enqueue_decode_job(&job, priority);
 
         Ok(PleDecodeHandle {
             job: Some(job),
             ready_out: None,
             dups,
             width,
+            misses: 0,
         })
     }
 }
@@ -2921,7 +3163,9 @@ impl Drop for PlePool {
         {
             let mut state = self.shared.state.lock().unwrap_or_else(|e| e.into_inner());
             state.stop = true;
-            state.urgent.clear();
+            state.high.clear();
+            state.normal.clear();
+            self.shared.has_high.store(false, Ordering::Release);
             self.shared.has_urgent.store(false, Ordering::Release);
             if let Some(pf) = state.prefetch.take() {
                 pf.cancelled.store(true, Ordering::Release);
@@ -2934,10 +3178,28 @@ impl Drop for PlePool {
     }
 }
 
+fn peek_live_decode_job(queue: &mut VecDeque<Weak<DecodeJob>>) -> Option<Arc<DecodeJob>> {
+    while let Some(front) = queue.front() {
+        let Some(job) = front.upgrade() else {
+            queue.pop_front();
+            continue;
+        };
+        if job.aborted.load(Ordering::Acquire)
+            || job.next_unit.load(Ordering::Relaxed) >= job.total_units
+        {
+            queue.pop_front();
+        } else {
+            return Some(job);
+        }
+    }
+    None
+}
+
 fn worker_loop(shared: Arc<PoolShared>) {
     loop {
         enum Work {
-            Urgent(Arc<DecodeJob>),
+            High(Arc<DecodeJob>),
+            Normal(Arc<DecodeJob>),
             Prefetch(Arc<PrefetchJob>),
         }
 
@@ -2947,25 +3209,15 @@ fn worker_loop(shared: Arc<PoolShared>) {
                 if state.stop {
                     return;
                 }
-                // Drain dropped/completed/aborted/claimed urgent jobs from front.
-                let mut next_urgent = None;
-                while let Some(front) = state.urgent.front() {
-                    let Some(job) = front.upgrade() else {
-                        state.urgent.pop_front();
-                        continue;
-                    };
-                    if job.aborted.load(Ordering::Acquire)
-                        || job.next_unit.load(Ordering::Relaxed) >= job.total_units
-                    {
-                        state.urgent.pop_front();
-                    } else {
-                        next_urgent = Some(job);
-                        break;
-                    }
-                }
-                if let Some(job) = next_urgent {
+                if let Some(job) = peek_live_decode_job(&mut state.high) {
+                    shared.has_high.store(true, Ordering::Release);
                     shared.has_urgent.store(true, Ordering::Release);
-                    break Work::Urgent(job);
+                    break Work::High(job);
+                }
+                shared.has_high.store(false, Ordering::Release);
+                if let Some(job) = peek_live_decode_job(&mut state.normal) {
+                    shared.has_urgent.store(true, Ordering::Release);
+                    break Work::Normal(job);
                 }
                 shared.has_urgent.store(false, Ordering::Release);
                 // Drop finished/cancelled prefetch jobs.
@@ -2983,16 +3235,19 @@ fn worker_loop(shared: Arc<PoolShared>) {
         };
 
         match work {
-            Work::Urgent(job) => run_decode_job(&job),
+            Work::High(job) => run_decode_job(&job, None),
+            Work::Normal(job) => run_decode_job(&job, Some(&shared.has_high)),
             Work::Prefetch(pf) => run_prefetch_chunk(&pf, &shared),
         }
     }
 }
 
 /// Execute coalesced span reads (or pinned RAM chunks) from `job` until all
-/// work units are claimed or `job.aborted` is set. Called both by worker
-/// threads and inline by [`PleDecodeHandle::join`].
-fn run_decode_job(job: &DecodeJob) {
+/// work units are claimed, `job.aborted` is set, or `yield_on` signals higher
+/// priority work. Called both by worker threads and inline by
+/// [`PleDecodeHandle::join`] (which passes `yield_on = None` so joiners never
+/// starve).
+fn run_decode_job(job: &DecodeJob, yield_on: Option<&AtomicBool>) {
     let _guard = ActiveWorkerGuard::enter(job);
 
     match &job.source {
@@ -3003,6 +3258,9 @@ fn run_decode_job(job: &DecodeJob) {
         } => {
             loop {
                 if job.aborted.load(Ordering::Acquire) {
+                    break;
+                }
+                if yield_on.is_some_and(|flag| flag.load(Ordering::Acquire)) {
                     break;
                 }
                 let chunk_idx = job.next_unit.fetch_add(1, Ordering::Relaxed);
@@ -3043,6 +3301,7 @@ fn run_decode_job(job: &DecodeJob) {
             table_offset,
             table_id,
             row_cache,
+            cache_inserts,
             spans,
         } => {
             let mut stack_buf = [0u8; STACK_RAW_ROW_BYTES];
@@ -3050,6 +3309,9 @@ fn run_decode_job(job: &DecodeJob) {
 
             loop {
                 if job.aborted.load(Ordering::Acquire) {
+                    break;
+                }
+                if yield_on.is_some_and(|flag| flag.load(Ordering::Acquire)) {
                     break;
                 }
                 let span_idx = job.next_unit.fetch_add(1, Ordering::Relaxed);
@@ -3069,8 +3331,14 @@ fn run_decode_job(job: &DecodeJob) {
 
                 match file.read_exact_at(read_buf, span.start_off) {
                     Ok(()) => {
+                        let mut span_evicted_rows = 0u64;
+                        let mut span_evicted_bytes = 0u64;
                         for task in &job.tasks[span.lo..span.hi] {
                             if job.aborted.load(Ordering::Acquire) {
+                                if span_evicted_rows > 0 {
+                                    row_cache
+                                        .record_evictions(span_evicted_rows, span_evicted_bytes);
+                                }
                                 return;
                             }
                             let off = *table_offset + (task.row_id as u64) * (job.row_bytes as u64);
@@ -3087,9 +3355,16 @@ fn run_decode_job(job: &DecodeJob) {
                                 )
                             };
                             job.format.decode_row(raw, dst);
-                            if *table_id != 0 {
-                                row_cache.insert(*table_id, task.row_id, dst);
+                            if *cache_inserts && *table_id != 0 {
+                                let eb = row_cache.insert_raw(*table_id, task.row_id, dst);
+                                if eb > 0 {
+                                    span_evicted_rows += 1;
+                                    span_evicted_bytes += eb;
+                                }
                             }
+                        }
+                        if span_evicted_rows > 0 {
+                            row_cache.record_evictions(span_evicted_rows, span_evicted_bytes);
                         }
                         let prev = job.remaining_units.fetch_sub(1, Ordering::AcqRel);
                         if prev == 1 {

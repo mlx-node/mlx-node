@@ -898,7 +898,7 @@ impl Decoder {
                 .fetch_add(built as u64, std::sync::atomic::Ordering::Relaxed);
             self.layer_inputs = Some(inputs);
             self.device_routes = DeviceRouteMode::Tentative(Vec::with_capacity(layers - from));
-            let tentative = self.decode_layers_head(from, x, token, head);
+            let tentative = self.decode_layers_head(from, x, token, head, None);
             pass = self.check_device_pass(tentative)?;
         }
     }
@@ -1209,7 +1209,7 @@ impl Decoder {
             (self.config.num_hidden_layers - from) as u64,
             std::sync::atomic::Ordering::Relaxed,
         );
-        match self.decode_layers_head(from, x, token, head)? {
+        match self.decode_layers_head(from, x, token, head, None)? {
             LayerPass::Done(out) => Ok(out),
             LayerPass::Stopped { at } => Err(Error::from_reason(format!(
                 "Qwen4 decode replay stopped before layer {at}"

@@ -1106,8 +1106,19 @@ impl Decoder {
                         len += 1;
                     })?;
                 }
-                self.weights
-                    .begin_async_ple_lookup(GGUF_PLE_KEY, &stack_rows[..len])?
+                #[cfg(any(unix, windows))]
+                {
+                    self.weights.begin_async_ple_lookup_with_priority(
+                        GGUF_PLE_KEY,
+                        &stack_rows[..len],
+                        super::super::weights::ple_pool::PleDecodePriority::Decode,
+                    )?
+                }
+                #[cfg(not(any(unix, windows)))]
+                {
+                    self.weights
+                        .begin_async_ple_lookup(GGUF_PLE_KEY, &stack_rows[..len])?
+                }
             } else {
                 let mut rows = Vec::with_capacity(total);
                 for &(history, tokens) in lanes {
@@ -1115,7 +1126,18 @@ impl Decoder {
                         rows.push(id as usize);
                     })?;
                 }
-                self.weights.begin_async_ple_lookup(GGUF_PLE_KEY, &rows)?
+                #[cfg(any(unix, windows))]
+                {
+                    self.weights.begin_async_ple_lookup_with_priority(
+                        GGUF_PLE_KEY,
+                        &rows,
+                        super::super::weights::ple_pool::PleDecodePriority::Decode,
+                    )?
+                }
+                #[cfg(not(any(unix, windows)))]
+                {
+                    self.weights.begin_async_ple_lookup(GGUF_PLE_KEY, &rows)?
+                }
             };
             if let Some(handle) = handle {
                 entries.push(PendingPleEntry {
@@ -1186,14 +1208,36 @@ impl Decoder {
                     stack_rows[len] = id as usize;
                     len += 1;
                 })?;
-                self.weights
-                    .begin_async_ple_lookup(GGUF_PLE_KEY, &stack_rows[..len])?
+                #[cfg(any(unix, windows))]
+                {
+                    self.weights.begin_async_ple_lookup_with_priority(
+                        GGUF_PLE_KEY,
+                        &stack_rows[..len],
+                        super::super::weights::ple_pool::PleDecodePriority::Prefill,
+                    )?
+                }
+                #[cfg(not(any(unix, windows)))]
+                {
+                    self.weights
+                        .begin_async_ple_lookup(GGUF_PLE_KEY, &stack_rows[..len])?
+                }
             } else {
                 let mut rows = Vec::with_capacity(total);
                 self.emit_ple_hash_ids_after(layer, history_tail, tokens, |id| {
                     rows.push(id as usize);
                 })?;
-                self.weights.begin_async_ple_lookup(GGUF_PLE_KEY, &rows)?
+                #[cfg(any(unix, windows))]
+                {
+                    self.weights.begin_async_ple_lookup_with_priority(
+                        GGUF_PLE_KEY,
+                        &rows,
+                        super::super::weights::ple_pool::PleDecodePriority::Prefill,
+                    )?
+                }
+                #[cfg(not(any(unix, windows)))]
+                {
+                    self.weights.begin_async_ple_lookup(GGUF_PLE_KEY, &rows)?
+                }
             };
             if let Some(handle) = handle {
                 entries.push(PendingPleEntry {
@@ -1409,14 +1453,36 @@ impl Decoder {
                     stack_rows[len] = id as usize;
                     len += 1;
                 })?;
-                self.weights
-                    .begin_async_ple_lookup(GGUF_PLE_KEY, &stack_rows[..len])?
+                #[cfg(any(unix, windows))]
+                {
+                    self.weights.begin_async_ple_lookup_with_priority(
+                        GGUF_PLE_KEY,
+                        &stack_rows[..len],
+                        super::super::weights::ple_pool::PleDecodePriority::Decode,
+                    )?
+                }
+                #[cfg(not(any(unix, windows)))]
+                {
+                    self.weights
+                        .begin_async_ple_lookup(GGUF_PLE_KEY, &stack_rows[..len])?
+                }
             } else {
                 let mut rows = Vec::with_capacity(total);
                 self.emit_ple_hash_ids_tree(i, &self.history, tokens, parent, |id| {
                     rows.push(id as usize);
                 })?;
-                self.weights.begin_async_ple_lookup(GGUF_PLE_KEY, &rows)?
+                #[cfg(any(unix, windows))]
+                {
+                    self.weights.begin_async_ple_lookup_with_priority(
+                        GGUF_PLE_KEY,
+                        &rows,
+                        super::super::weights::ple_pool::PleDecodePriority::Decode,
+                    )?
+                }
+                #[cfg(not(any(unix, windows)))]
+                {
+                    self.weights.begin_async_ple_lookup(GGUF_PLE_KEY, &rows)?
+                }
             };
             if let Some(handle) = handle {
                 entries.push(PendingPleEntry {

@@ -12169,3 +12169,1455 @@ fn qwen4_qsa_sparse_sdpa_flat_qtiled_gqa8_parity() {
         );
     }
 }
+
+// =========================================================================
+// 27. Metal In-Place GDN State Donation Parity & Safety
+//     (`Qwen4GdnVerifyBatchDeferredLanes` & `Qwen4GdnVerifyTreeDeferred`)
+// =========================================================================
+
+#[test]
+fn qwen4_gdn_verify_batch_deferred_lanes_metal_inplace_donation_and_safety() {
+    use mlx_core::kernels::qwen4::metal as km;
+    if !mlx_core::accelerator::host_has_metal()
+        || !mlx_core::engine::persistence::compiled_forward_backend_available()
+    {
+        return;
+    }
+
+    const D: usize = 128;
+    const KC: usize = 4;
+    const HIST: usize = KC - 1;
+    const EPS: f64 = 1e-6;
+    let mut rng = Rng::new(0x4D45_544C_6001);
+
+    let f32_bits = |arr: &MxArray| -> Vec<u32> {
+        arr.to_float32()
+            .unwrap()
+            .iter()
+            .copied()
+            .map(f32::to_bits)
+            .collect()
+    };
+    let make_gpu_state = |vals: &[f32], hv: usize| -> MxArray {
+        let s = MxArray::from_float32(vals, &[1, hv as i64, D as i64, D as i64]).unwrap();
+        let dev = s.deep_copy().unwrap();
+        dev.eval();
+        mlx_core::array::synchronize();
+        dev
+    };
+
+    // Part 1: Donation & 0-ULP parity across Hv=48/32 and L=2,3,6,8 (concurrent chunks).
+    let cases: &[(usize, usize, bool, &[i32], &[u32])] = &[
+        (16, 48, true, &[0, 2, 4, 7], &[0b1011, 0, 0b1101]),
+        (16, 32, false, &[0, 3, 6], &[0b111, 0b101]),
+        (
+            16,
+            48,
+            true,
+            &[0, 3, 6, 9, 12, 15, 18],
+            &[0b101, 0, 0b1101, 0b11, 0, 0b111],
+        ),
+        (
+            16,
+            48,
+            true,
+            &[0, 3, 6, 9, 12, 15, 18, 21, 24],
+            &[0b1011, 0, 0b111, 0b1, 0b1101, 0, 0b101, 0b1111],
+        ),
+    ];
+
+    for &(hk, hv, tiled_heads, roffs, pmasks) in cases {
+        let num_lanes = pmasks.len();
+        let t_tot = roffs[num_lanes] as usize;
+        let w = (2 * hk + hv) * D;
+        let z_dim = hv * D;
+        let mut proffs = vec![0i32; num_lanes];
+        let mut p_cur = 0i32;
+        for l in 0..num_lanes {
+            if pmasks[l] != 0 {
+                proffs[l] = p_cur;
+                p_cur += 4;
+            }
+        }
+        let p_tot = p_cur.max(1) as usize;
+        let cin_idx: Vec<u32> = (0..num_lanes as u32).collect();
+        let tag = format!(
+            "metal_lanes(hk={hk},hv={hv},tiled={tiled_heads},L={num_lanes},vsplits={:?})",
+            std::env::var("MLX_QWEN4_GDN_FORCE_VSPLITS").ok()
+        );
+
+        let qkv = bf16_array(
+            &(0..t_tot * w)
+                .map(|_| f32_round_bf16(rng.uniform(-0.8, 0.8)))
+                .collect::<Vec<_>>(),
+            &[1, t_tot as i64, w as i64],
+        );
+        let z = bf16_array(
+            &(0..t_tot * z_dim)
+                .map(|_| f32_round_bf16(rng.uniform(-0.8, 0.8)))
+                .collect::<Vec<_>>(),
+            &[1, t_tot as i64, z_dim as i64],
+        );
+        let a = bf16_array(
+            &(0..t_tot * hv)
+                .map(|_| f32_round_bf16(rng.uniform(-0.5, 0.5)))
+                .collect::<Vec<_>>(),
+            &[1, t_tot as i64, hv as i64],
+        );
+        let b = bf16_array(
+            &(0..t_tot * hv)
+                .map(|_| f32_round_bf16(rng.uniform(-0.5, 0.5)))
+                .collect::<Vec<_>>(),
+            &[1, t_tot as i64, hv as i64],
+        );
+        let conv_w = MxArray::from_float32(
+            &(0..w * KC)
+                .map(|_| rng.uniform(-0.2, 0.2))
+                .collect::<Vec<_>>(),
+            &[w as i64, KC as i64],
+        )
+        .unwrap();
+        let scale = MxArray::from_float32(
+            &(0..hv)
+                .map(|_| rng.uniform(-0.5, -0.05))
+                .collect::<Vec<_>>(),
+            &[hv as i64],
+        )
+        .unwrap();
+        let dt = MxArray::from_float32(
+            &(0..hv).map(|_| rng.uniform(-0.3, 0.3)).collect::<Vec<_>>(),
+            &[hv as i64],
+        )
+        .unwrap();
+        let norm_w = MxArray::from_float32(
+            &(0..D).map(|_| rng.uniform(0.7, 1.3)).collect::<Vec<_>>(),
+            &[D as i64],
+        )
+        .unwrap();
+        let conv_in = bf16_array(
+            &(0..num_lanes * HIST * w)
+                .map(|_| f32_round_bf16(rng.uniform(-0.6, 0.6)))
+                .collect::<Vec<_>>(),
+            &[num_lanes as i64, HIST as i64, w as i64],
+        );
+        let prev_qkv = bf16_array(
+            &(0..p_tot * w)
+                .map(|_| f32_round_bf16(rng.uniform(-0.7, 0.7)))
+                .collect::<Vec<_>>(),
+            &[p_tot as i64, w as i64],
+        );
+        let prev_k = bf16_array(
+            &(0..p_tot * hk * D)
+                .map(|_| f32_round_bf16(rng.uniform(-0.5, 0.5)))
+                .collect::<Vec<_>>(),
+            &[p_tot as i64, hk as i64, D as i64],
+        );
+        let prev_v = bf16_array(
+            &(0..p_tot * hv * D)
+                .map(|_| f32_round_bf16(rng.uniform(-0.5, 0.5)))
+                .collect::<Vec<_>>(),
+            &[p_tot as i64, hv as i64, D as i64],
+        );
+        let prev_g = MxArray::from_float32(
+            &(0..p_tot * hv)
+                .map(|_| rng.uniform(0.7, 0.99))
+                .collect::<Vec<_>>(),
+            &[p_tot as i64, hv as i64],
+        )
+        .unwrap();
+        let prev_beta = MxArray::from_float32(
+            &(0..p_tot * hv)
+                .map(|_| rng.uniform(0.05, 0.5))
+                .collect::<Vec<_>>(),
+            &[p_tot as i64, hv as i64],
+        )
+        .unwrap();
+
+        let state_vals: Vec<Vec<f32>> = (0..num_lanes)
+            .map(|_| (0..hv * D * D).map(|_| rng.uniform(-0.3, 0.3)).collect())
+            .collect();
+        let state_ins: Vec<MxArray> = state_vals
+            .iter()
+            .map(|vals| make_gpu_state(vals, hv))
+            .collect();
+        let state_in_bits: Vec<Vec<u32>> = state_ins.iter().map(&f32_bits).collect();
+        let state_in_ptrs: Vec<*const std::ffi::c_void> =
+            state_ins.iter().map(MxArray::buffer_ptr).collect();
+
+        // A. Borrowed wrapper MUST be strictly non-mutating on active lanes, read-only alias on inactive.
+        let s_refs: Vec<&MxArray> = state_ins.iter().collect();
+        let borrowed = km::gdn_verify_batch_deferred_lanes(
+            &qkv,
+            &z,
+            &a,
+            &b,
+            &conv_w,
+            &scale,
+            &dt,
+            &norm_w,
+            &s_refs,
+            &conv_in,
+            &prev_qkv,
+            &prev_k,
+            &prev_v,
+            &prev_g,
+            &prev_beta,
+            roffs,
+            &proffs,
+            pmasks,
+            &cin_idx,
+            EPS,
+            tiled_heads,
+        )
+        .unwrap()
+        .expect("borrowed gdn_verify_batch_deferred_lanes admitted");
+        let ref_out_bits = borrowed.out.to_uint16_native().unwrap();
+        let ref_conv_bits = borrowed.conv_out.to_uint16_native().unwrap();
+        let ref_k_bits = borrowed.k_tape.to_uint16_native().unwrap();
+        let ref_v_bits = borrowed.v_tape.to_uint16_native().unwrap();
+        let ref_g_bits = f32_bits(&borrowed.g_tape);
+        let ref_beta_bits = f32_bits(&borrowed.beta_tape);
+        let mut ref_state_bits = Vec::with_capacity(num_lanes);
+        for l in 0..num_lanes {
+            borrowed.state_outs[l].eval();
+            let got_ptr = borrowed.state_outs[l].buffer_ptr();
+            if pmasks[l] != 0 {
+                assert_ne!(
+                    got_ptr, state_in_ptrs[l],
+                    "{tag} lane {l}: borrowed wrapper MUST allocate fresh buffer"
+                );
+            } else {
+                assert_eq!(
+                    got_ptr, state_in_ptrs[l],
+                    "{tag} lane {l}: inactive lane MUST alias read-only"
+                );
+            }
+            assert_eq!(
+                f32_bits(&state_ins[l]),
+                state_in_bits[l],
+                "{tag} lane {l}: borrowed state_in was mutated!"
+            );
+            ref_state_bits.push(f32_bits(&borrowed.state_outs[l]));
+        }
+
+        // B. Owned uniquely (`Arc::strong_count == 1`): active lanes donate exact MTL buffer in-place,
+        //    inactive lanes alias read-only, 0-ULP parity across all 6 + L outputs.
+        let owned_states: Vec<MxArray> = state_vals
+            .iter()
+            .map(|vals| make_gpu_state(vals, hv))
+            .collect();
+        let owned_ptrs: Vec<*const std::ffi::c_void> =
+            owned_states.iter().map(MxArray::buffer_ptr).collect();
+        let GdnDeferredLanesOutcome::Ready(don) = km::gdn_verify_batch_deferred_lanes_owned(
+            &qkv,
+            &z,
+            &a,
+            &b,
+            &conv_w,
+            &scale,
+            &dt,
+            &norm_w,
+            owned_states,
+            &conv_in,
+            &prev_qkv,
+            &prev_k,
+            &prev_v,
+            &prev_g,
+            &prev_beta,
+            roffs,
+            &proffs,
+            pmasks,
+            &cin_idx,
+            EPS,
+            tiled_heads,
+        )
+        .unwrap() else {
+            panic!("{tag}: owned gdn_verify_batch_deferred_lanes_owned not admitted");
+        };
+        assert_eq!(
+            don.out.to_uint16_native().unwrap(),
+            ref_out_bits,
+            "{tag} owned out 0-ULP mismatch"
+        );
+        assert_eq!(
+            don.conv_out.to_uint16_native().unwrap(),
+            ref_conv_bits,
+            "{tag} owned conv_out 0-ULP mismatch"
+        );
+        assert_eq!(
+            don.k_tape.to_uint16_native().unwrap(),
+            ref_k_bits,
+            "{tag} owned k_tape 0-ULP mismatch"
+        );
+        assert_eq!(
+            don.v_tape.to_uint16_native().unwrap(),
+            ref_v_bits,
+            "{tag} owned v_tape 0-ULP mismatch"
+        );
+        assert_eq!(
+            f32_bits(&don.g_tape),
+            ref_g_bits,
+            "{tag} owned g_tape 0-ULP mismatch"
+        );
+        assert_eq!(
+            f32_bits(&don.beta_tape),
+            ref_beta_bits,
+            "{tag} owned beta_tape 0-ULP mismatch"
+        );
+        for l in 0..num_lanes {
+            don.state_outs[l].eval();
+            assert_eq!(
+                don.state_outs[l].buffer_ptr(),
+                owned_ptrs[l],
+                "{tag} lane {l} (pmask={}): MUST reuse exact GPU buffer",
+                pmasks[l]
+            );
+            assert_eq!(
+                f32_bits(&don.state_outs[l]),
+                ref_state_bits[l],
+                "{tag} lane {l}: donated state_out 0-ULP mismatch"
+            );
+        }
+
+        // C. Mixed ownership (`Arc::strong_count == 2` on odd lanes): even active lanes donate,
+        //    odd active lanes allocate fresh buffers and keep snapshots untouched.
+        let mixed_states: Vec<MxArray> = state_vals
+            .iter()
+            .map(|vals| make_gpu_state(vals, hv))
+            .collect();
+        let mixed_ptrs: Vec<*const std::ffi::c_void> =
+            mixed_states.iter().map(MxArray::buffer_ptr).collect();
+        let held_snapshots: Vec<Option<MxArray>> = (0..num_lanes)
+            .map(|l| (l % 2 == 1).then(|| mixed_states[l].clone()))
+            .collect();
+        let GdnDeferredLanesOutcome::Ready(mix) = km::gdn_verify_batch_deferred_lanes_owned(
+            &qkv,
+            &z,
+            &a,
+            &b,
+            &conv_w,
+            &scale,
+            &dt,
+            &norm_w,
+            mixed_states,
+            &conv_in,
+            &prev_qkv,
+            &prev_k,
+            &prev_v,
+            &prev_g,
+            &prev_beta,
+            roffs,
+            &proffs,
+            pmasks,
+            &cin_idx,
+            EPS,
+            tiled_heads,
+        )
+        .unwrap() else {
+            panic!("{tag}: mixed owned call not admitted");
+        };
+        assert_eq!(mix.out.to_uint16_native().unwrap(), ref_out_bits);
+        for l in 0..num_lanes {
+            mix.state_outs[l].eval();
+            let got_ptr = mix.state_outs[l].buffer_ptr();
+            if pmasks[l] == 0 {
+                assert_eq!(got_ptr, mixed_ptrs[l], "{tag} mixed inactive lane {l}");
+            } else if l % 2 == 0 {
+                assert_eq!(
+                    got_ptr, mixed_ptrs[l],
+                    "{tag} mixed owned active lane {l} MUST donate"
+                );
+            } else {
+                assert_ne!(
+                    got_ptr, mixed_ptrs[l],
+                    "{tag} mixed shared active lane {l} MUST NOT donate"
+                );
+                assert_eq!(
+                    f32_bits(held_snapshots[l].as_ref().unwrap()),
+                    state_in_bits[l],
+                    "{tag} mixed shared active lane {l}: snapshot mutated!"
+                );
+            }
+            assert_eq!(f32_bits(&mix.state_outs[l]), ref_state_bits[l]);
+        }
+    }
+
+    // Part 2: Native aliasing, slice/slab, duplicate handle, lazy input/consumer,
+    //         pooled oversized BufferCache reuse, and chained 2-step donation (Hv=48).
+    {
+        const HK: usize = 16;
+        const HV: usize = 48;
+        const W: usize = (2 * HK + HV) * D;
+        const Z_DIM: usize = HV * D;
+        const T_TOT: usize = 2;
+        const P_TOT: usize = 3;
+
+        let make_wave_inputs = |rng: &mut Rng| {
+            let qkv = bf16_array(
+                &(0..T_TOT * W)
+                    .map(|_| f32_round_bf16(rng.uniform(-0.8, 0.8)))
+                    .collect::<Vec<_>>(),
+                &[1, T_TOT as i64, W as i64],
+            );
+            let z = bf16_array(
+                &(0..T_TOT * Z_DIM)
+                    .map(|_| f32_round_bf16(rng.uniform(-0.8, 0.8)))
+                    .collect::<Vec<_>>(),
+                &[1, T_TOT as i64, Z_DIM as i64],
+            );
+            let a = bf16_array(
+                &(0..T_TOT * HV)
+                    .map(|_| f32_round_bf16(rng.uniform(-0.5, 0.5)))
+                    .collect::<Vec<_>>(),
+                &[1, T_TOT as i64, HV as i64],
+            );
+            let b = bf16_array(
+                &(0..T_TOT * HV)
+                    .map(|_| f32_round_bf16(rng.uniform(-0.5, 0.5)))
+                    .collect::<Vec<_>>(),
+                &[1, T_TOT as i64, HV as i64],
+            );
+            let prev_qkv = bf16_array(
+                &(0..P_TOT * W)
+                    .map(|_| f32_round_bf16(rng.uniform(-0.7, 0.7)))
+                    .collect::<Vec<_>>(),
+                &[P_TOT as i64, W as i64],
+            );
+            let prev_k = bf16_array(
+                &(0..P_TOT * HK * D)
+                    .map(|_| f32_round_bf16(rng.uniform(-0.5, 0.5)))
+                    .collect::<Vec<_>>(),
+                &[P_TOT as i64, HK as i64, D as i64],
+            );
+            let prev_v = bf16_array(
+                &(0..P_TOT * HV * D)
+                    .map(|_| f32_round_bf16(rng.uniform(-0.5, 0.5)))
+                    .collect::<Vec<_>>(),
+                &[P_TOT as i64, HV as i64, D as i64],
+            );
+            let prev_g = MxArray::from_float32(
+                &(0..P_TOT * HV)
+                    .map(|_| rng.uniform(0.7, 0.99))
+                    .collect::<Vec<_>>(),
+                &[P_TOT as i64, HV as i64],
+            )
+            .unwrap();
+            let prev_beta = MxArray::from_float32(
+                &(0..P_TOT * HV)
+                    .map(|_| rng.uniform(0.05, 0.5))
+                    .collect::<Vec<_>>(),
+                &[P_TOT as i64, HV as i64],
+            )
+            .unwrap();
+            (qkv, z, a, b, prev_qkv, prev_k, prev_v, prev_g, prev_beta)
+        };
+
+        let (qkv1, z1, a1, b1, pqkv1, pk1, pv1, pg1, pb1) = make_wave_inputs(&mut rng);
+        let (qkv2, z2, a2, b2, pqkv2, pk2, pv2, pg2, pb2) = make_wave_inputs(&mut rng);
+        let conv_w = MxArray::from_float32(
+            &(0..W * KC)
+                .map(|_| rng.uniform(-0.2, 0.2))
+                .collect::<Vec<_>>(),
+            &[W as i64, KC as i64],
+        )
+        .unwrap();
+        let scale = MxArray::from_float32(
+            &(0..HV)
+                .map(|_| rng.uniform(-0.5, -0.05))
+                .collect::<Vec<_>>(),
+            &[HV as i64],
+        )
+        .unwrap();
+        let dt = MxArray::from_float32(
+            &(0..HV).map(|_| rng.uniform(-0.3, 0.3)).collect::<Vec<_>>(),
+            &[HV as i64],
+        )
+        .unwrap();
+        let norm_w = MxArray::from_float32(
+            &(0..D).map(|_| rng.uniform(0.7, 1.3)).collect::<Vec<_>>(),
+            &[D as i64],
+        )
+        .unwrap();
+        let conv_in = bf16_array(
+            &(0..HIST * W)
+                .map(|_| f32_round_bf16(rng.uniform(-0.6, 0.6)))
+                .collect::<Vec<_>>(),
+            &[1, HIST as i64, W as i64],
+        );
+
+        let s0_vals: Vec<f32> = (0..HV * D * D).map(|_| rng.uniform(-0.3, 0.3)).collect();
+        let s0_ref_bits: Vec<u32> = s0_vals.iter().copied().map(f32::to_bits).collect();
+        let s0_plus_one_bits: Vec<u32> = s0_vals.iter().map(|&v| (v + 1.0f32).to_bits()).collect();
+        let one = MxArray::from_float32(&[1.0f32], &[1]).unwrap();
+        let zero = MxArray::from_float32(&[0.0f32], &[1]).unwrap();
+        one.eval();
+        zero.eval();
+
+        let ref_s0 = make_gpu_state(&s0_vals, HV);
+        let ref1 = km::gdn_verify_batch_deferred_lanes(
+            &qkv1,
+            &z1,
+            &a1,
+            &b1,
+            &conv_w,
+            &scale,
+            &dt,
+            &norm_w,
+            &[&ref_s0],
+            &conv_in,
+            &pqkv1,
+            &pk1,
+            &pv1,
+            &pg1,
+            &pb1,
+            &[0, T_TOT as i32],
+            &[0],
+            &[0b101],
+            &[0],
+            EPS,
+            true,
+        )
+        .unwrap()
+        .expect("ref1 admitted");
+        let ref1_out_bits = ref1.out.to_uint16_native().unwrap();
+        let ref1_conv_bits = ref1.conv_out.to_uint16_native().unwrap();
+        let ref1_state_bits = f32_bits(&ref1.state_outs[0]);
+
+        let ref2 = km::gdn_verify_batch_deferred_lanes(
+            &qkv2,
+            &z2,
+            &a2,
+            &b2,
+            &conv_w,
+            &scale,
+            &dt,
+            &norm_w,
+            &[&ref1.state_outs[0]],
+            &ref1.conv_out,
+            &pqkv2,
+            &pk2,
+            &pv2,
+            &pg2,
+            &pb2,
+            &[0, T_TOT as i32],
+            &[0],
+            &[0b111],
+            &[0],
+            EPS,
+            true,
+        )
+        .unwrap()
+        .expect("ref2 admitted");
+        let ref2_out_bits = ref2.out.to_uint16_native().unwrap();
+        let ref2_conv_bits = ref2.conv_out.to_uint16_native().unwrap();
+        let ref2_state_bits = f32_bits(&ref2.state_outs[0]);
+
+        let run_step1 = |states: Vec<MxArray>| -> GdnVerifyBatchLanesOutputs {
+            let GdnDeferredLanesOutcome::Ready(r) = km::gdn_verify_batch_deferred_lanes_owned(
+                &qkv1,
+                &z1,
+                &a1,
+                &b1,
+                &conv_w,
+                &scale,
+                &dt,
+                &norm_w,
+                states,
+                &conv_in,
+                &pqkv1,
+                &pk1,
+                &pv1,
+                &pg1,
+                &pb1,
+                &[0, T_TOT as i32],
+                &[0],
+                &[0b101],
+                &[0],
+                EPS,
+                true,
+            )
+            .unwrap() else {
+                panic!("step1 owned call not admitted");
+            };
+            r
+        };
+
+        // (a) Retained evaluated native view (`reshape`): MUST NOT donate, view untouched.
+        {
+            let s0 = make_gpu_state(&s0_vals, HV);
+            let s0_ptr = s0.buffer_ptr();
+            let view = s0.reshape(&[-1]).unwrap();
+            view.eval();
+            mlx_core::array::synchronize();
+            assert_eq!(view.buffer_ptr(), s0_ptr);
+            let res = run_step1(vec![s0]);
+            res.state_outs[0].eval();
+            assert_ne!(
+                res.state_outs[0].buffer_ptr(),
+                s0_ptr,
+                "evaluated native view MUST block donation"
+            );
+            assert_eq!(res.out.to_uint16_native().unwrap(), ref1_out_bits);
+            assert_eq!(f32_bits(&res.state_outs[0]), ref1_state_bits);
+            assert_eq!(f32_bits(&view), s0_ref_bits, "view was corrupted!");
+        }
+
+        // (b) Pre-existing lazy consumer (`s0 + 1`): MUST NOT donate, lazy reads original `s0`.
+        {
+            let s0 = make_gpu_state(&s0_vals, HV);
+            let s0_ptr = s0.buffer_ptr();
+            let lazy = s0.add(&one).unwrap();
+            let res = run_step1(vec![s0]);
+            res.state_outs[0].eval();
+            assert_ne!(
+                res.state_outs[0].buffer_ptr(),
+                s0_ptr,
+                "pre-existing lazy consumer MUST block donation"
+            );
+            assert_eq!(f32_bits(&res.state_outs[0]), ref1_state_bits);
+            assert_eq!(
+                f32_bits(&lazy),
+                s0_plus_one_bits,
+                "pre-existing lazy consumer observed mutated state!"
+            );
+        }
+
+        // (c) Lazy unevaluated input (`s0 + 0`): `is_available == false`, allocates fresh cleanly.
+        {
+            let s0 = make_gpu_state(&s0_vals, HV);
+            let lazy_in = s0.add(&zero).unwrap();
+            drop(s0);
+            let res = run_step1(vec![lazy_in]);
+            assert_eq!(res.out.to_uint16_native().unwrap(), ref1_out_bits);
+            assert_eq!(f32_bits(&res.state_outs[0]), ref1_state_bits);
+        }
+
+        // (d) Slice with `offset != 0` from a 2-lane slab: MUST NOT donate even after dropping slab.
+        {
+            let mut slab_vals = Vec::with_capacity(2 * s0_vals.len());
+            slab_vals.extend_from_slice(&s0_vals);
+            slab_vals.extend_from_slice(&s0_vals);
+            let slab =
+                MxArray::from_float32(&slab_vals, &[2, HV as i64, D as i64, D as i64]).unwrap();
+            let slab_dev = slab.deep_copy().unwrap();
+            slab_dev.eval();
+            let slice_off = slab_dev.slice_axis(0, 1, 2).unwrap();
+            slice_off.eval();
+            drop(slab_dev);
+            drop(slab);
+            mlx_core::array::synchronize();
+            let slice_ptr = slice_off.buffer_ptr();
+            let res = run_step1(vec![slice_off]);
+            res.state_outs[0].eval();
+            assert_ne!(
+                res.state_outs[0].buffer_ptr(),
+                slice_ptr,
+                "slice with offset != 0 MUST NOT donate slab buffer"
+            );
+            assert_eq!(f32_bits(&res.state_outs[0]), ref1_state_bits);
+        }
+
+        // (e) Oversized `offset == 0` slice from a 3-lane (9 MiB) slab: `buffer_size() > max_reusable_size(3 MiB)`
+        //     MUST NOT donate so we never pin a 9 MiB slab for a 3 MiB state.
+        {
+            let mut slab_vals = Vec::with_capacity(3 * s0_vals.len());
+            for _ in 0..3 {
+                slab_vals.extend_from_slice(&s0_vals);
+            }
+            let slab =
+                MxArray::from_float32(&slab_vals, &[3, HV as i64, D as i64, D as i64]).unwrap();
+            let slab_dev = slab.deep_copy().unwrap();
+            slab_dev.eval();
+            let slice0 = slab_dev.slice_axis(0, 0, 1).unwrap();
+            slice0.eval();
+            drop(slab_dev);
+            drop(slab);
+            mlx_core::array::synchronize();
+            let slice_ptr = slice0.buffer_ptr();
+            let res = run_step1(vec![slice0]);
+            res.state_outs[0].eval();
+            assert_ne!(
+                res.state_outs[0].buffer_ptr(),
+                slice_ptr,
+                "oversized 9 MiB slab slice MUST NOT donate into 3 MiB state"
+            );
+            assert_eq!(f32_bits(&res.state_outs[0]), ref1_state_bits);
+        }
+
+        // (f) Duplicate lane handles (both Rust `clone()` AND distinct-Arc native `reshape` view).
+        {
+            let qkv_2l = MxArray::concatenate(&qkv1, &qkv1, 1).unwrap();
+            let z_2l = MxArray::concatenate(&z1, &z1, 1).unwrap();
+            let a_2l = MxArray::concatenate(&a1, &a1, 1).unwrap();
+            let b_2l = MxArray::concatenate(&b1, &b1, 1).unwrap();
+            let conv_2l = MxArray::concatenate(&conv_in, &conv_in, 0).unwrap();
+            let run_2l = |s_vec: Vec<MxArray>| -> GdnVerifyBatchLanesOutputs {
+                let GdnDeferredLanesOutcome::Ready(r) = km::gdn_verify_batch_deferred_lanes_owned(
+                    &qkv_2l,
+                    &z_2l,
+                    &a_2l,
+                    &b_2l,
+                    &conv_w,
+                    &scale,
+                    &dt,
+                    &norm_w,
+                    s_vec,
+                    &conv_2l,
+                    &pqkv1,
+                    &pk1,
+                    &pv1,
+                    &pg1,
+                    &pb1,
+                    &[0, T_TOT as i32, (2 * T_TOT) as i32],
+                    &[0, 0],
+                    &[0b101, 0b101],
+                    &[0, 1],
+                    EPS,
+                    true,
+                )
+                .unwrap() else {
+                    panic!("dup-lane 2L call not admitted");
+                };
+                r
+            };
+
+            // Rust Arc duplicate
+            let s0 = make_gpu_state(&s0_vals, HV);
+            let s0_ptr = s0.buffer_ptr();
+            let dup_res = run_2l(vec![s0.clone(), s0]);
+            for (l, state_out) in dup_res.state_outs.iter().enumerate() {
+                state_out.eval();
+                assert_ne!(
+                    state_out.buffer_ptr(),
+                    s0_ptr,
+                    "duplicate Arc lane {l} MUST NOT donate"
+                );
+                assert_eq!(f32_bits(state_out), ref1_state_bits);
+            }
+
+            // Distinct Rust Arcs sharing identical MTL::Buffer via evaluated `reshape`
+            let s_a = make_gpu_state(&s0_vals, HV);
+            let s_a_ptr = s_a.buffer_ptr();
+            let s_b = s_a.reshape(&[1, HV as i64, D as i64, D as i64]).unwrap();
+            s_b.eval();
+            mlx_core::array::synchronize();
+            assert_eq!(s_b.buffer_ptr(), s_a_ptr);
+            let alias_res = run_2l(vec![s_a, s_b]);
+            for (l, state_out) in alias_res.state_outs.iter().enumerate() {
+                state_out.eval();
+                assert_ne!(
+                    state_out.buffer_ptr(),
+                    s_a_ptr,
+                    "aliased native buffer lane {l} MUST NOT donate"
+                );
+                assert_eq!(f32_bits(state_out), ref1_state_bits);
+            }
+        }
+
+        // (g) Pooled oversized Metal `BufferCache` buffer (3.75 MiB cached buffer reused
+        //     for 3 MiB state): `buffer_size() <= max_reusable_size(3 MiB)` MUST still donate!
+        {
+            // Allocate host source BEFORE clearing cache so `from_float32` does not
+            // pop `oversized` out of Metal's unified-memory BufferCache.
+            let s_host =
+                MxArray::from_float32(&s0_vals, &[1, HV as i64, D as i64, D as i64]).unwrap();
+            mlx_core::array::synchronize();
+            mlx_core::array::clear_cache();
+            // Allocate 1.25x state size (3.75 MiB < 4.5 MiB reuse upper bound) on GPU,
+            // materialize, and drop into Metal BufferCache.
+            let oversized_elems = (HV * D * D) + (HV * D * D) / 4;
+            let oversized = MxArray::zeros(&[oversized_elems as i64], Some(DType::Float32))
+                .unwrap()
+                .add(&zero)
+                .unwrap();
+            oversized.eval();
+            mlx_core::array::synchronize();
+            let oversized_ptr = oversized.buffer_ptr();
+            assert!(!oversized_ptr.is_null());
+            drop(oversized);
+
+            // Now materialize the 3 MiB state via GPU op so MetalAllocator reuses the cached buffer.
+            let s_pooled = s_host.add(&zero).unwrap();
+            s_pooled.eval();
+            drop(s_host);
+            mlx_core::array::synchronize();
+            let pooled_ptr = s_pooled.buffer_ptr();
+            assert_eq!(
+                pooled_ptr, oversized_ptr,
+                "expected Metal BufferCache to recycle oversized buffer for 3 MiB state"
+            );
+
+            let res = run_step1(vec![s_pooled]);
+            res.state_outs[0].eval();
+            assert_eq!(
+                res.state_outs[0].buffer_ptr(),
+                pooled_ptr,
+                "pooled 3.5 MiB BufferCache buffer within max_reusable_size(3 MiB) MUST donate in-place"
+            );
+            assert_eq!(res.out.to_uint16_native().unwrap(), ref1_out_bits);
+            assert_eq!(res.conv_out.to_uint16_native().unwrap(), ref1_conv_bits);
+            assert_eq!(f32_bits(&res.state_outs[0]), ref1_state_bits);
+        }
+
+        // (h) Chained 2-step donation with `synchronize()`: step1 -> eval -> drop siblings ->
+        //     `synchronize()` -> step2 -> eval MUST reuse exact buffer across both steps!
+        {
+            let init_s0 = make_gpu_state(&s0_vals, HV);
+            let init_ptr = init_s0.buffer_ptr();
+            let mut step1 = run_step1(vec![init_s0]);
+            assert_eq!(step1.out.to_uint16_native().unwrap(), ref1_out_bits);
+            assert_eq!(step1.conv_out.to_uint16_native().unwrap(), ref1_conv_bits);
+            step1.state_outs[0].eval();
+            let step1_conv = step1.conv_out;
+            let step1_s0 = step1.state_outs.pop().unwrap();
+            drop(step1.out);
+            drop(step1.k_tape);
+            drop(step1.v_tape);
+            drop(step1.g_tape);
+            drop(step1.beta_tape);
+            // Drain Metal completion handlers so `retain_inputs` releases `data_shared_ptr`.
+            mlx_core::array::synchronize();
+            let step1_ptr = step1_s0.buffer_ptr();
+            assert_eq!(
+                step1_ptr, init_ptr,
+                "chained step1 MUST reuse init_s0 buffer in-place"
+            );
+
+            let GdnDeferredLanesOutcome::Ready(step2) = km::gdn_verify_batch_deferred_lanes_owned(
+                &qkv2,
+                &z2,
+                &a2,
+                &b2,
+                &conv_w,
+                &scale,
+                &dt,
+                &norm_w,
+                vec![step1_s0],
+                &step1_conv,
+                &pqkv2,
+                &pk2,
+                &pv2,
+                &pg2,
+                &pb2,
+                &[0, T_TOT as i32],
+                &[0],
+                &[0b111],
+                &[0],
+                EPS,
+                true,
+            )
+            .unwrap() else {
+                panic!("chained step2 not admitted");
+            };
+            assert_eq!(step2.out.to_uint16_native().unwrap(), ref2_out_bits);
+            assert_eq!(step2.conv_out.to_uint16_native().unwrap(), ref2_conv_bits);
+            step2.state_outs[0].eval();
+            assert_eq!(
+                step2.state_outs[0].buffer_ptr(),
+                step1_ptr,
+                "chained step2 MUST reuse step1 exact buffer in-place after synchronize()"
+            );
+            assert_eq!(f32_bits(&step2.state_outs[0]), ref2_state_bits);
+        }
+    }
+
+    // Re-run in a child process with `MLX_QWEN4_GDN_FORCE_VSPLITS=2` to verify the
+    // split-V (`qwen4_gdn_verify_batch_deferred_lanes_split` + `RmsGate`) donation path.
+    if std::env::var_os("MLX_QWEN4_GDN_FORCE_VSPLITS").is_none() {
+        let out = std::process::Command::new(std::env::current_exe().unwrap())
+            .arg("--exact")
+            .arg("kernels::tests::qwen4_gdn_verify_batch_deferred_lanes_metal_inplace_donation_and_safety")
+            .arg("--nocapture")
+            .env("MLX_QWEN4_GDN_FORCE_VSPLITS", "2")
+            .output()
+            .expect("spawn split-V child test");
+        assert!(
+            out.status.success(),
+            "split-V child test failed:\nstdout:\n{}\nstderr:\n{}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+}
+
+#[test]
+fn qwen4_gdn_verify_tree_deferred_metal_inplace_donation_and_safety() {
+    use mlx_core::kernels::qwen4::metal as km;
+    if !mlx_core::accelerator::host_has_metal()
+        || !mlx_core::engine::persistence::compiled_forward_backend_available()
+    {
+        return;
+    }
+
+    const D: usize = 128;
+    const KC: usize = 4;
+    const HIST: usize = KC - 1;
+    const EPS: f64 = 1e-6;
+    const T_TOT: usize = 6;
+    const P_TOT: usize = 4;
+    let mut rng = Rng::new(0x5452_4545_6002);
+
+    let f32_bits = |arr: &MxArray| -> Vec<u32> {
+        arr.to_float32()
+            .unwrap()
+            .iter()
+            .copied()
+            .map(f32::to_bits)
+            .collect()
+    };
+    let make_gpu_state = |vals: &[f32], hv: usize| -> MxArray {
+        let s = MxArray::from_float32(vals, &[1, hv as i64, D as i64, D as i64]).unwrap();
+        let dev = s.deep_copy().unwrap();
+        dev.eval();
+        mlx_core::array::synchronize();
+        dev
+    };
+
+    // Branching tree of 6 nodes:
+    //   0 (root) -> 1 -> 2 -> 3
+    //            \-> 4 -> 5
+    let tree_ancestors_vals: [u32; T_TOT] = [
+        0b000001, // 0
+        0b000011, // 1
+        0b000111, // 2
+        0b001111, // 3
+        0b010001, // 4
+        0b110001, // 5
+    ];
+    let conv_taps_vals: [i32; T_TOT * KC] = [
+        -3, -2, -1, 0, // 0
+        -2, -1, 0, 1, // 1
+        -1, 0, 1, 2, // 2
+        0, 1, 2, 3, // 3
+        -2, -1, 0, 4, // 4
+        -1, 0, 4, 5, // 5
+    ];
+    let tree_ancestors = MxArray::from_uint32(&tree_ancestors_vals, &[T_TOT as i64]).unwrap();
+    let conv_taps = MxArray::from_int32(&conv_taps_vals, &[T_TOT as i64, KC as i64]).unwrap();
+    let pmask_active = MxArray::from_uint32(&[0b1011u32], &[1]).unwrap();
+    let pmask_zero = MxArray::from_uint32(&[0u32], &[1]).unwrap();
+
+    for &(hk, hv, tiled_heads, sigmoid_gate) in
+        &[(16usize, 48usize, true, true), (16, 32, false, false)]
+    {
+        let w = (2 * hk + hv) * D;
+        let z_dim = hv * D;
+        let tag = format!(
+            "metal_tree(hk={hk},hv={hv},tiled={tiled_heads},sig={sigmoid_gate},vsplits={:?})",
+            std::env::var("MLX_QWEN4_GDN_FORCE_VSPLITS").ok()
+        );
+
+        let qkv = bf16_array(
+            &(0..T_TOT * w)
+                .map(|_| f32_round_bf16(rng.uniform(-0.8, 0.8)))
+                .collect::<Vec<_>>(),
+            &[1, T_TOT as i64, w as i64],
+        );
+        let z = bf16_array(
+            &(0..T_TOT * z_dim)
+                .map(|_| f32_round_bf16(rng.uniform(-0.8, 0.8)))
+                .collect::<Vec<_>>(),
+            &[1, T_TOT as i64, z_dim as i64],
+        );
+        let a = bf16_array(
+            &(0..T_TOT * hv)
+                .map(|_| f32_round_bf16(rng.uniform(-0.5, 0.5)))
+                .collect::<Vec<_>>(),
+            &[1, T_TOT as i64, hv as i64],
+        );
+        let b = bf16_array(
+            &(0..T_TOT * hv)
+                .map(|_| f32_round_bf16(rng.uniform(-0.5, 0.5)))
+                .collect::<Vec<_>>(),
+            &[1, T_TOT as i64, hv as i64],
+        );
+        let conv_w = MxArray::from_float32(
+            &(0..w * KC)
+                .map(|_| rng.uniform(-0.2, 0.2))
+                .collect::<Vec<_>>(),
+            &[w as i64, KC as i64],
+        )
+        .unwrap();
+        let scale = MxArray::from_float32(
+            &(0..hv)
+                .map(|_| rng.uniform(-0.5, -0.05))
+                .collect::<Vec<_>>(),
+            &[hv as i64],
+        )
+        .unwrap();
+        let dt = MxArray::from_float32(
+            &(0..hv).map(|_| rng.uniform(-0.3, 0.3)).collect::<Vec<_>>(),
+            &[hv as i64],
+        )
+        .unwrap();
+        let norm_w = MxArray::from_float32(
+            &(0..D).map(|_| rng.uniform(0.7, 1.3)).collect::<Vec<_>>(),
+            &[D as i64],
+        )
+        .unwrap();
+        let conv_in = bf16_array(
+            &(0..HIST * w)
+                .map(|_| f32_round_bf16(rng.uniform(-0.6, 0.6)))
+                .collect::<Vec<_>>(),
+            &[1, HIST as i64, w as i64],
+        );
+        let prev_qkv = bf16_array(
+            &(0..P_TOT * w)
+                .map(|_| f32_round_bf16(rng.uniform(-0.7, 0.7)))
+                .collect::<Vec<_>>(),
+            &[P_TOT as i64, w as i64],
+        );
+        let prev_k = bf16_array(
+            &(0..P_TOT * hk * D)
+                .map(|_| f32_round_bf16(rng.uniform(-0.5, 0.5)))
+                .collect::<Vec<_>>(),
+            &[P_TOT as i64, hk as i64, D as i64],
+        );
+        let prev_v = bf16_array(
+            &(0..P_TOT * hv * D)
+                .map(|_| f32_round_bf16(rng.uniform(-0.5, 0.5)))
+                .collect::<Vec<_>>(),
+            &[P_TOT as i64, hv as i64, D as i64],
+        );
+        let prev_g = MxArray::from_float32(
+            &(0..P_TOT * hv)
+                .map(|_| rng.uniform(0.7, 0.99))
+                .collect::<Vec<_>>(),
+            &[P_TOT as i64, hv as i64],
+        )
+        .unwrap();
+        let prev_beta = MxArray::from_float32(
+            &(0..P_TOT * hv)
+                .map(|_| rng.uniform(0.05, 0.5))
+                .collect::<Vec<_>>(),
+            &[P_TOT as i64, hv as i64],
+        )
+        .unwrap();
+
+        let s0_vals: Vec<f32> = (0..hv * D * D).map(|_| rng.uniform(-0.3, 0.3)).collect();
+        let s0_ref_bits: Vec<u32> = s0_vals.iter().copied().map(f32::to_bits).collect();
+
+        // A. Active `pmask != 0`: borrowed strictly non-mutating vs owned in-place donation.
+        let s_borrowed = make_gpu_state(&s0_vals, hv);
+        let s_borrowed_ptr = s_borrowed.buffer_ptr();
+        let ref_act = km::gdn_verify_tree_deferred(
+            &qkv,
+            &z,
+            &a,
+            &b,
+            &conv_w,
+            &scale,
+            &dt,
+            &norm_w,
+            &s_borrowed,
+            &conv_in,
+            &prev_qkv,
+            &prev_k,
+            &prev_v,
+            &prev_g,
+            &prev_beta,
+            &pmask_active,
+            &tree_ancestors,
+            &conv_taps,
+            EPS,
+            tiled_heads,
+            sigmoid_gate,
+        )
+        .unwrap()
+        .expect("borrowed gdn_verify_tree_deferred admitted");
+        ref_act.state_out.eval();
+        assert_ne!(
+            ref_act.state_out.buffer_ptr(),
+            s_borrowed_ptr,
+            "{tag} borrowed tree MUST allocate fresh buffer"
+        );
+        assert_eq!(
+            f32_bits(&s_borrowed),
+            s0_ref_bits,
+            "{tag} borrowed tree mutated state_in!"
+        );
+        let ref_out_bits = ref_act.out.to_uint16_native().unwrap();
+        let ref_conv_bits = ref_act.conv_out.to_uint16_native().unwrap();
+        let ref_k_bits = ref_act.k_tape.to_uint16_native().unwrap();
+        let ref_v_bits = ref_act.v_tape.to_uint16_native().unwrap();
+        let ref_g_bits = f32_bits(&ref_act.g_tape);
+        let ref_beta_bits = f32_bits(&ref_act.beta_tape);
+        let ref_state_bits = f32_bits(&ref_act.state_out);
+
+        // Owned active -> donates exact buffer in-place.
+        let s_owned = make_gpu_state(&s0_vals, hv);
+        let s_owned_ptr = s_owned.buffer_ptr();
+        let GdnDeferredTreeOutcome::Ready(don) = km::gdn_verify_tree_deferred_owned(
+            &qkv,
+            &z,
+            &a,
+            &b,
+            &conv_w,
+            &scale,
+            &dt,
+            &norm_w,
+            s_owned,
+            &conv_in,
+            &prev_qkv,
+            &prev_k,
+            &prev_v,
+            &prev_g,
+            &prev_beta,
+            &pmask_active,
+            &tree_ancestors,
+            &conv_taps,
+            EPS,
+            tiled_heads,
+            sigmoid_gate,
+            true,
+        )
+        .unwrap() else {
+            panic!("{tag} owned tree active not admitted");
+        };
+        don.state_out.eval();
+        assert_eq!(
+            don.state_out.buffer_ptr(),
+            s_owned_ptr,
+            "{tag} owned tree active MUST donate exact GPU buffer in-place"
+        );
+        assert_eq!(don.out.to_uint16_native().unwrap(), ref_out_bits);
+        assert_eq!(don.conv_out.to_uint16_native().unwrap(), ref_conv_bits);
+        assert_eq!(don.k_tape.to_uint16_native().unwrap(), ref_k_bits);
+        assert_eq!(don.v_tape.to_uint16_native().unwrap(), ref_v_bits);
+        assert_eq!(f32_bits(&don.g_tape), ref_g_bits);
+        assert_eq!(f32_bits(&don.beta_tape), ref_beta_bits);
+        assert_eq!(f32_bits(&don.state_out), ref_state_bits);
+
+        // Shared (`Arc::strong_count == 2`) with `allow_inplace = true` -> fresh alloc, clone untouched.
+        let s_shared = make_gpu_state(&s0_vals, hv);
+        let s_shared_ptr = s_shared.buffer_ptr();
+        let s_snap = s_shared.clone();
+        let GdnDeferredTreeOutcome::Ready(sh) = km::gdn_verify_tree_deferred_owned(
+            &qkv,
+            &z,
+            &a,
+            &b,
+            &conv_w,
+            &scale,
+            &dt,
+            &norm_w,
+            s_shared,
+            &conv_in,
+            &prev_qkv,
+            &prev_k,
+            &prev_v,
+            &prev_g,
+            &prev_beta,
+            &pmask_active,
+            &tree_ancestors,
+            &conv_taps,
+            EPS,
+            tiled_heads,
+            sigmoid_gate,
+            true,
+        )
+        .unwrap() else {
+            panic!("{tag} shared tree active not admitted");
+        };
+        sh.state_out.eval();
+        assert_ne!(
+            sh.state_out.buffer_ptr(),
+            s_shared_ptr,
+            "{tag} shared tree active MUST NOT donate"
+        );
+        assert_eq!(f32_bits(&sh.state_out), ref_state_bits);
+        assert_eq!(
+            f32_bits(&s_snap),
+            s0_ref_bits,
+            "{tag} shared snapshot mutated!"
+        );
+
+        // B. Inactive `pmask == 0` with `allow_inplace = false`: kernel writes `s_out4` unconditionally,
+        //    so caller passes `allow_inplace = false` and gets a fresh buffer with 0-ULP parity.
+        let ref_zero = km::gdn_verify_tree_deferred(
+            &qkv,
+            &z,
+            &a,
+            &b,
+            &conv_w,
+            &scale,
+            &dt,
+            &norm_w,
+            &s_borrowed,
+            &conv_in,
+            &prev_qkv,
+            &prev_k,
+            &prev_v,
+            &prev_g,
+            &prev_beta,
+            &pmask_zero,
+            &tree_ancestors,
+            &conv_taps,
+            EPS,
+            tiled_heads,
+            sigmoid_gate,
+        )
+        .unwrap()
+        .expect("borrowed tree pmask=0 admitted");
+        let s_zero_owned = make_gpu_state(&s0_vals, hv);
+        let s_zero_ptr = s_zero_owned.buffer_ptr();
+        let GdnDeferredTreeOutcome::Ready(got_zero) = km::gdn_verify_tree_deferred_owned(
+            &qkv,
+            &z,
+            &a,
+            &b,
+            &conv_w,
+            &scale,
+            &dt,
+            &norm_w,
+            s_zero_owned,
+            &conv_in,
+            &prev_qkv,
+            &prev_k,
+            &prev_v,
+            &prev_g,
+            &prev_beta,
+            &pmask_zero,
+            &tree_ancestors,
+            &conv_taps,
+            EPS,
+            tiled_heads,
+            sigmoid_gate,
+            false,
+        )
+        .unwrap() else {
+            panic!("{tag} owned tree pmask=0 not admitted");
+        };
+        got_zero.state_out.eval();
+        assert_ne!(
+            got_zero.state_out.buffer_ptr(),
+            s_zero_ptr,
+            "{tag} pmask=0 with allow_inplace=false MUST allocate fresh buffer"
+        );
+        assert_eq!(
+            got_zero.out.to_uint16_native().unwrap(),
+            ref_zero.out.to_uint16_native().unwrap()
+        );
+        assert_eq!(f32_bits(&got_zero.state_out), s0_ref_bits);
+
+        // C. Safety & chained 2-step donation on Hv=48.
+        if hv == 48 {
+            let one = MxArray::from_float32(&[1.0f32], &[1]).unwrap();
+            let zero = MxArray::from_float32(&[0.0f32], &[1]).unwrap();
+            one.eval();
+            zero.eval();
+            let s0_plus_one_bits: Vec<u32> =
+                s0_vals.iter().map(|&v| (v + 1.0f32).to_bits()).collect();
+
+            // Pre-existing lazy consumer
+            let s_l = make_gpu_state(&s0_vals, hv);
+            let s_l_ptr = s_l.buffer_ptr();
+            let lazy = s_l.add(&one).unwrap();
+            let GdnDeferredTreeOutcome::Ready(r_l) = km::gdn_verify_tree_deferred_owned(
+                &qkv,
+                &z,
+                &a,
+                &b,
+                &conv_w,
+                &scale,
+                &dt,
+                &norm_w,
+                s_l,
+                &conv_in,
+                &prev_qkv,
+                &prev_k,
+                &prev_v,
+                &prev_g,
+                &prev_beta,
+                &pmask_active,
+                &tree_ancestors,
+                &conv_taps,
+                EPS,
+                tiled_heads,
+                sigmoid_gate,
+                true,
+            )
+            .unwrap() else {
+                panic!("tree lazy consumer not admitted");
+            };
+            r_l.state_out.eval();
+            assert_ne!(r_l.state_out.buffer_ptr(), s_l_ptr);
+            assert_eq!(f32_bits(&r_l.state_out), ref_state_bits);
+            assert_eq!(f32_bits(&lazy), s0_plus_one_bits);
+
+            // Pooled oversized (1.25x) BufferCache buffer -> still donates!
+            let s_host =
+                MxArray::from_float32(&s0_vals, &[1, hv as i64, D as i64, D as i64]).unwrap();
+            mlx_core::array::synchronize();
+            mlx_core::array::clear_cache();
+            let oversized_elems = (hv * D * D) + (hv * D * D) / 4;
+            let oversized = MxArray::zeros(&[oversized_elems as i64], Some(DType::Float32))
+                .unwrap()
+                .add(&zero)
+                .unwrap();
+            oversized.eval();
+            mlx_core::array::synchronize();
+            let oversized_ptr = oversized.buffer_ptr();
+            drop(oversized);
+            let s_pooled = s_host.add(&zero).unwrap();
+            s_pooled.eval();
+            drop(s_host);
+            mlx_core::array::synchronize();
+            assert_eq!(s_pooled.buffer_ptr(), oversized_ptr);
+            let GdnDeferredTreeOutcome::Ready(r_p) = km::gdn_verify_tree_deferred_owned(
+                &qkv,
+                &z,
+                &a,
+                &b,
+                &conv_w,
+                &scale,
+                &dt,
+                &norm_w,
+                s_pooled,
+                &conv_in,
+                &prev_qkv,
+                &prev_k,
+                &prev_v,
+                &prev_g,
+                &prev_beta,
+                &pmask_active,
+                &tree_ancestors,
+                &conv_taps,
+                EPS,
+                tiled_heads,
+                sigmoid_gate,
+                true,
+            )
+            .unwrap() else {
+                panic!("tree pooled not admitted");
+            };
+            r_p.state_out.eval();
+            assert_eq!(
+                r_p.state_out.buffer_ptr(),
+                oversized_ptr,
+                "{tag} pooled 3.5 MiB BufferCache buffer MUST donate in-place"
+            );
+            assert_eq!(f32_bits(&r_p.state_out), ref_state_bits);
+
+            // Chained 2-step tree donation with `synchronize()`
+            let ref_step2 = km::gdn_verify_tree_deferred(
+                &qkv,
+                &z,
+                &a,
+                &b,
+                &conv_w,
+                &scale,
+                &dt,
+                &norm_w,
+                &ref_act.state_out,
+                &ref_act.conv_out,
+                &prev_qkv,
+                &prev_k,
+                &prev_v,
+                &prev_g,
+                &prev_beta,
+                &pmask_active,
+                &tree_ancestors,
+                &conv_taps,
+                EPS,
+                tiled_heads,
+                sigmoid_gate,
+            )
+            .unwrap()
+            .expect("tree ref step2 admitted");
+            let ref_step2_state_bits = f32_bits(&ref_step2.state_out);
+
+            let init_s = make_gpu_state(&s0_vals, hv);
+            let init_ptr = init_s.buffer_ptr();
+            let GdnDeferredTreeOutcome::Ready(step1) = km::gdn_verify_tree_deferred_owned(
+                &qkv,
+                &z,
+                &a,
+                &b,
+                &conv_w,
+                &scale,
+                &dt,
+                &norm_w,
+                init_s,
+                &conv_in,
+                &prev_qkv,
+                &prev_k,
+                &prev_v,
+                &prev_g,
+                &prev_beta,
+                &pmask_active,
+                &tree_ancestors,
+                &conv_taps,
+                EPS,
+                tiled_heads,
+                sigmoid_gate,
+                true,
+            )
+            .unwrap() else {
+                panic!("tree chained step1 not admitted");
+            };
+            step1.state_out.eval();
+            step1.conv_out.eval();
+            let s1 = step1.state_out;
+            let c1 = step1.conv_out;
+            drop(step1.out);
+            drop(step1.k_tape);
+            drop(step1.v_tape);
+            drop(step1.g_tape);
+            drop(step1.beta_tape);
+            mlx_core::array::synchronize();
+            assert_eq!(s1.buffer_ptr(), init_ptr, "{tag} tree step1 MUST donate");
+
+            let GdnDeferredTreeOutcome::Ready(step2) = km::gdn_verify_tree_deferred_owned(
+                &qkv,
+                &z,
+                &a,
+                &b,
+                &conv_w,
+                &scale,
+                &dt,
+                &norm_w,
+                s1,
+                &c1,
+                &prev_qkv,
+                &prev_k,
+                &prev_v,
+                &prev_g,
+                &prev_beta,
+                &pmask_active,
+                &tree_ancestors,
+                &conv_taps,
+                EPS,
+                tiled_heads,
+                sigmoid_gate,
+                true,
+            )
+            .unwrap() else {
+                panic!("tree chained step2 not admitted");
+            };
+            step2.state_out.eval();
+            assert_eq!(
+                step2.state_out.buffer_ptr(),
+                init_ptr,
+                "{tag} tree step2 MUST reuse step1 exact buffer in-place after synchronize()"
+            );
+            assert_eq!(f32_bits(&step2.state_out), ref_step2_state_bits);
+        }
+    }
+
+    if std::env::var_os("MLX_QWEN4_GDN_FORCE_VSPLITS").is_none() {
+        let out = std::process::Command::new(std::env::current_exe().unwrap())
+            .arg("--exact")
+            .arg("kernels::tests::qwen4_gdn_verify_tree_deferred_metal_inplace_donation_and_safety")
+            .arg("--nocapture")
+            .env("MLX_QWEN4_GDN_FORCE_VSPLITS", "2")
+            .output()
+            .expect("spawn tree split-V child test");
+        assert!(
+            out.status.success(),
+            "tree split-V child test failed:\nstdout:\n{}\nstderr:\n{}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+}

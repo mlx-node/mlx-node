@@ -941,12 +941,17 @@ impl Decoder {
                 mix_taps.push(mixed);
             }
             if !union {
+                let ple_ready = match pending_ple.as_deref() {
+                    Some(batch) if batch.has_layer(i + 1) => !batch.has_unfinished_for_layer(i + 1),
+                    _ => self.weights.pinned_ple_bytes() > 0,
+                };
                 let (next_stream, next_norm) = self.mlp_matrix_for_attention_next(
                     &stream,
                     i,
                     carried_mlp,
                     carry_next_norm,
                     pass.metal_paced,
+                    ple_ready,
                 )?;
                 streams[w] = next_stream;
                 if carry_next_norm {
@@ -1011,7 +1016,11 @@ impl Decoder {
             routed.into_iter().zip(&inputs).zip(sums).enumerate()
         {
             let branch = self.with_shared_expert(mixed, &sum, i)?;
-            streams[w] = self.mlp_inject(&stream, &branch, gate, i)?;
+            let ple_ready = match pending_ple.as_deref() {
+                Some(batch) if batch.has_layer(i + 1) => !batch.has_unfinished_for_layer(i + 1),
+                _ => self.weights.pinned_ple_bytes() > 0,
+            };
+            streams[w] = self.mlp_inject(&stream, &branch, gate, i, ple_ready)?;
         }
         Ok(())
     }
@@ -1755,14 +1764,12 @@ impl Decoder {
             // without double-window budget overshoot. Solo/unbudgeted passes
             // (`budget_ms <= 0` or infinite) keep zero mid-pass barriers for peak
             // throughput.
+            let budgeted = budget_ms > 0.0 && budget_ms.is_finite();
             let metal_paced = crate::accelerator::supports_async_overlap()
                 && !super::super::cuda_qwen4_fast_enabled()
                 && crate::engine::persistence::compiled_forward_backend_available()
-                && budget_ms > 0.0
-                && budget_ms.is_finite();
-            let gpu_paced = (super::super::cuda_qwen4_fast_enabled() || metal_paced)
-                && budget_ms > 0.0
-                && budget_ms.is_finite();
+                && budgeted;
+            let gpu_paced = (super::super::cuda_qwen4_fast_enabled() || metal_paced) && budgeted;
             let window_layers = Self::resumable_prefill_window_layers(
                 metal_paced,
                 budget_ms,
@@ -1861,7 +1868,7 @@ impl Decoder {
                 decoder.caches[i] = cache;
                 if !run.next_tokens.is_empty() && i == prefetch_next_after {
                     let mut ple_armed = false;
-                    if can_async_ple {
+                    if can_async_ple && !budgeted {
                         match decoder.arm_next_chunk_ple(&run.tokens, &run.next_tokens) {
                             Ok(armed) => ple_armed = armed,
                             Err(err) => {

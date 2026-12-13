@@ -71,6 +71,7 @@ impl LookupIndex {
     pub const MAX_WINDOW_TOKENS: usize = 131_072;
 
     const INITIAL_SLOTS: usize = 1024;
+    const BULK_PRESIZE_THRESHOLD: usize = 256;
     const NONE: u32 = u32::MAX;
 
     pub fn new() -> Self {
@@ -81,6 +82,12 @@ impl LookupIndex {
     #[doc(hidden)]
     pub fn with_max_window(max_window: usize) -> Self {
         Self::with_max_window_inner(max_window.max(Self::MIN_MATCH + 1))
+    }
+
+    #[cfg(feature = "test-hooks")]
+    #[doc(hidden)]
+    pub fn slots_len(&self) -> usize {
+        self.slots.len()
     }
 
     fn with_max_window_inner(max_window: usize) -> Self {
@@ -197,26 +204,214 @@ impl LookupIndex {
         if exact_match {
             return;
         }
-        self.sync_history(history);
+        let synced = self.total_len;
+        let diverged = synced > history.len()
+            || (synced > 0 && self.tokens.last().copied() != Some(history[synced - 1]));
+        if diverged {
+            self.reset();
+        }
+        if self.tokens.is_empty()
+            && history.len() >= Self::BULK_PRESIZE_THRESHOLD
+            && history.len() < self.max_window
+        {
+            self.rebuild_from_tail_with_extra(history, Some(anchor), expected_len);
+            return;
+        }
+        let synced = self.total_len;
+        if synced < history.len() {
+            self.append(&history[synced..]);
+        }
         self.append(&[anchor]);
+    }
+
+    /// Estimated SAM transition count for dense `token_len` tokens (`2.25 * N`).
+    ///
+    /// A suffix automaton has at most `2N - 1` states and `3N - 4` transitions.
+    /// Real text, code, and Zipfian BPE streams consistently land in
+    /// `2.03N..2.16N` edges, so sizing `edges` at `2N` overflows near the end
+    /// of a bulk build and doubles `edges` to `4N`, whereas `2.25N` avoids
+    /// `finish_grow` and intermediate hash-table rehashes on realistic
+    /// long-context prompts.
+    #[inline]
+    fn estimated_edges(token_len: usize) -> usize {
+        token_len.saturating_mul(2).saturating_add(token_len / 4)
+    }
+
+    /// O(1) zero-allocation density probe over up to 256 evenly-spaced bigrams
+    /// in `slice`, returning `(est_states, est_edges)` for `slice.len() + extra_len`
+    /// tokens. Keeps dense prose/code/BPE prompts at `(2N, 2.25N)` (a SAM of
+    /// length `N >= 2` has at most `2N - 1` states including root, so `2N`
+    /// always fits with zero reallocs and stays within `262,144` at `N = 128K`)
+    /// while avoiding multi-MiB over-allocation on repetitive, low-period, or
+    /// half-repetitive prompts.
+    fn estimate_bulk_capacities(slice: &[u32], extra_len: usize) -> (usize, usize) {
+        const MAX_BIGRAM_SAMPLES: usize = 256;
+        let n = slice.len().saturating_add(extra_len);
+        if slice.len() < 2 {
+            return (n.saturating_add(1), n);
+        }
+        let total_bigrams = slice.len() - 1;
+        let sample_count = total_bigrams.min(MAX_BIGRAM_SAMPLES);
+        let mut samples = [0u64; MAX_BIGRAM_SAMPLES];
+        if sample_count == total_bigrams {
+            for (s, slot) in samples[..sample_count].iter_mut().enumerate() {
+                let k = s + 1;
+                *slot = (u64::from(slice[k - 1]) << 32) | u64::from(slice[k]);
+            }
+        } else {
+            let span = (total_bigrams - 1) as u128;
+            let denom = (sample_count - 1) as u128;
+            for (s, slot) in samples[..sample_count].iter_mut().enumerate() {
+                let k = 1 + ((s as u128 * span) / denom) as usize;
+                *slot = (u64::from(slice[k - 1]) << 32) | u64::from(slice[k]);
+            }
+        }
+        let buf = &mut samples[..sample_count];
+        buf.sort_unstable();
+        let mut unique = 1usize;
+        for pair in buf.windows(2) {
+            if pair[0] != pair[1] {
+                unique += 1;
+            }
+        }
+        if unique <= 1 {
+            // Constant token run: exact SAM size is `N + 1` states and `N` edges.
+            (n.saturating_add(1), n)
+        } else if unique.saturating_mul(8) <= sample_count {
+            // Very repetitive / short-period stream (`r <= 0.125`).
+            let cap = n.saturating_add(n / 4).saturating_add(16);
+            (cap, cap)
+        } else if unique.saturating_mul(8) <= sample_count.saturating_mul(5) {
+            // Medium diversity / half-repetitive stream (`0.125 < r <= 0.625`).
+            let est_states = n.saturating_add(n / 2).saturating_add(16);
+            let est_edges = n.saturating_add(n.saturating_mul(3) / 4).saturating_add(16);
+            (est_states, est_edges)
+        } else {
+            // Normal dense text / code / BPE stream (`r > 0.625`).
+            // Max states in a SAM of length `N >= 2` is `2N - 1` (including root),
+            // so `2N` always fits without realloc and never crosses `262,144` at
+            // `N = 131,072`.
+            (n.saturating_mul(2), Self::estimated_edges(n))
+        }
+    }
+
+    #[inline]
+    fn slots_for_edges(edge_count: usize) -> Option<usize> {
+        edge_count
+            .saturating_mul(2)
+            .checked_next_power_of_two()
+            .map(|n| n.max(Self::INITIAL_SLOTS))
+    }
+
+    /// Ensure `vec` can hold `additional` more elements, snapping warm growth
+    /// onto the power-of-two capacity lattice (floor `4`, matching `Vec::push`)
+    /// so post-cold-build pushes and warm batches align with token-by-token
+    /// `Vec` doubling boundaries (at most one snap from an exact cold-build
+    /// capacity, then O(log N) amortized 2x doublings with zero grow-shrink
+    /// thrashing).
+    #[inline]
+    fn reserve_pow2<T>(vec: &mut Vec<T>, additional: usize) {
+        let Some(needed) = vec.len().checked_add(additional) else {
+            vec.reserve(additional);
+            return;
+        };
+        if vec.capacity() >= needed {
+            return;
+        }
+        Self::reserve_pow2_slow(vec, needed, additional);
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn reserve_pow2_slow<T>(vec: &mut Vec<T>, needed: usize, additional: usize) {
+        if let Some(target) = needed.checked_next_power_of_two() {
+            let target = target.max(4);
+            vec.reserve_exact(target.saturating_sub(vec.len()));
+        } else {
+            vec.reserve(additional);
+        }
+    }
+
+    /// Push `value` onto `vec`, snapping exact cold-build capacity onto the
+    /// next power-of-two tier instead of letting `Vec::push` double an exact
+    /// non-power-of-two capacity (e.g. `131,007 -> 262,014` instead of
+    /// `131,072`).
+    #[inline]
+    fn push_pow2<T>(vec: &mut Vec<T>, value: T) {
+        if vec.len() == vec.capacity() {
+            Self::reserve_pow2(vec, 1);
+        }
+        vec.push(value);
+    }
+
+    /// Shrink an over-provisioned vector after a cold bulk build or window
+    /// compaction so retained capacity never exceeds the smallest power-of-two
+    /// tier fitting `vec.len()` (floor `4`, matching token-by-token growth) and
+    /// trims genuinely oversized allocations (`> 1.5x` live length) to
+    /// `len + headroom` clamped to that tier.
+    fn compact_vec_after_bulk<T>(vec: &mut Vec<T>) {
+        let len = vec.len();
+        let tier = len.checked_next_power_of_two().unwrap_or(len).max(4);
+        let target = if vec.capacity() > len.saturating_mul(3) / 2 {
+            let headroom = (len / 32).clamp(64, 512);
+            len.saturating_add(headroom).min(tier)
+        } else if vec.capacity() > tier {
+            tier
+        } else {
+            return;
+        };
+        if vec.capacity() > target {
+            vec.shrink_to(target);
+        }
+    }
+
+    /// Reclaim over-provisioned vector capacity (> 1.5x live length or strictly
+    /// above the smallest power-of-two tier fitting live length) and an
+    /// over-provisioned hash table after a cold bulk build or window compaction,
+    /// leaving decode headroom up to the live power-of-two tier.
+    fn compact_excess_after_bulk(&mut self) {
+        Self::compact_vec_after_bulk(&mut self.states);
+        Self::compact_vec_after_bulk(&mut self.edges);
+        if let Some(target_slots) = Self::slots_for_edges(self.edges.len())
+            && target_slots < self.slots.len()
+        {
+            self.rehash_slots(target_slots);
+        }
     }
 
     /// Rebuild the automaton from `tail` (`tail.len() <= self.max_window`) and
     /// restore logical stream length `new_total`, releasing any oversized
     /// allocations from before compaction.
     fn rebuild_from_tail(&mut self, tail: &[u32], new_total: usize) {
-        self.tokens = Vec::with_capacity(tail.len());
-        self.states = Vec::with_capacity(tail.len().saturating_mul(2).saturating_add(1));
+        self.rebuild_from_tail_with_extra(tail, None, new_total);
+    }
+
+    fn rebuild_from_tail_with_extra(
+        &mut self,
+        tail: &[u32],
+        extra_token: Option<u32>,
+        new_total: usize,
+    ) {
+        // Drop old backing buffers before allocating the rebuilt SAM so
+        // compaction never holds old + new tables simultaneously.
+        self.tokens = Vec::new();
+        self.states = Vec::new();
+        self.edges = Vec::new();
+        self.slots = Vec::new();
+
+        let extra_len = usize::from(extra_token.is_some());
+        let total_tokens = tail.len().saturating_add(extra_len);
+        let (est_states, est_edges) = Self::estimate_bulk_capacities(tail, extra_len);
+        self.tokens = Vec::with_capacity(total_tokens);
+        self.states = Vec::with_capacity(est_states);
         self.states.push(SamState {
             length: 0,
             link: Self::NONE,
             edges: Self::NONE,
             recent: 0,
         });
-        self.edges = Vec::with_capacity(tail.len().saturating_mul(2));
-        let slot_cap = (tail.len().saturating_mul(4))
-            .next_power_of_two()
-            .max(Self::INITIAL_SLOTS);
+        self.edges = Vec::with_capacity(est_edges);
+        let slot_cap = Self::slots_for_edges(est_edges).unwrap_or(Self::INITIAL_SLOTS);
         self.slots = vec![0; slot_cap];
         self.last = 0;
         self.capped = 0;
@@ -225,6 +420,10 @@ impl LookupIndex {
         for &token in tail {
             self.push_unchecked(token);
         }
+        if let Some(token) = extra_token {
+            self.push_unchecked(token);
+        }
+        self.compact_excess_after_bulk();
         self.total_len = new_total;
     }
 
@@ -249,7 +448,34 @@ impl LookupIndex {
             self.rebuild_from_tail(&tail, new_total);
             return;
         }
-        self.tokens.reserve(tokens.len());
+        if tokens.len() >= Self::BULK_PRESIZE_THRESHOLD {
+            if self.tokens.is_empty() {
+                // Cold bulk build below `max_window`: delegate directly to
+                // `rebuild_from_tail` so upfront sizing avoids intermediate
+                // `Vec` growth and hash-table rehashes.
+                self.rebuild_from_tail(tokens, new_total);
+                return;
+            }
+            // Non-empty bulk catch-up: every pushed token unconditionally adds
+            // `>= 1` state and `>= 1` edge, so `tokens.len()` is an exact lower
+            // bound on new states, edges, and slot capacity. Reserve only that
+            // exact lower bound snapped to the power-of-two capacity lattice
+            // and let `push_unchecked` / `connect` advance to the next tier
+            // only when live counts actually cross it (zero false boundary
+            // crossings and zero grow-shrink thrashing).
+            let min_new = tokens.len();
+            Self::reserve_pow2(&mut self.tokens, min_new);
+            Self::reserve_pow2(&mut self.states, min_new);
+            Self::reserve_pow2(&mut self.edges, min_new);
+            let min_edges = self.edges.len().saturating_add(min_new);
+            if let Some(needed_slots) = Self::slots_for_edges(min_edges)
+                && needed_slots > self.slots.len()
+            {
+                self.rehash_slots(needed_slots);
+            }
+        } else {
+            Self::reserve_pow2(&mut self.tokens, tokens.len());
+        }
         for &token in tokens {
             self.push_unchecked(token);
         }
@@ -273,27 +499,33 @@ impl LookupIndex {
 
     fn push_unchecked(&mut self, token: u32) {
         if self.states.is_empty() {
-            self.states.push(SamState {
-                length: 0,
-                link: Self::NONE,
-                edges: Self::NONE,
-                recent: 0,
-            });
+            Self::push_pow2(
+                &mut self.states,
+                SamState {
+                    length: 0,
+                    link: Self::NONE,
+                    edges: Self::NONE,
+                    recent: 0,
+                },
+            );
         }
         if self.slots.is_empty() {
             self.slots.resize(Self::INITIAL_SLOTS, 0);
         }
         let position = self.tokens.len() as u32;
-        self.tokens.push(token);
+        Self::push_pow2(&mut self.tokens, token);
 
         let current = self.states.len() as u32;
         let next_len = self.states[self.last as usize].length + 1;
-        self.states.push(SamState {
-            length: next_len,
-            link: 0,
-            edges: Self::NONE,
-            recent: position,
-        });
+        Self::push_pow2(
+            &mut self.states,
+            SamState {
+                length: next_len,
+                link: 0,
+                edges: Self::NONE,
+                recent: position,
+            },
+        );
 
         let mut state = self.last;
         while state != Self::NONE && self.find(state, token) == Self::NONE {
@@ -314,7 +546,7 @@ impl LookupIndex {
                     edges: Self::NONE,
                     recent: self.states[next as usize].recent,
                 };
-                self.states.push(clone_state);
+                Self::push_pow2(&mut self.states, clone_state);
 
                 let mut edge = self.states[next as usize].edges;
                 while edge != Self::NONE {
@@ -453,23 +685,32 @@ impl LookupIndex {
         self.slots[slot] = edge_idx + 1;
     }
 
+    fn rehash_slots(&mut self, new_len: usize) {
+        debug_assert!(new_len.is_power_of_two() && new_len >= Self::INITIAL_SLOTS);
+        debug_assert!(self.edges.len().saturating_mul(2) <= new_len);
+        self.slots = Vec::new();
+        self.slots = vec![0; new_len];
+        for idx in 0..self.edges.len() as u32 {
+            self.place(idx);
+        }
+    }
+
     fn connect(&mut self, from: u32, token: u32, to: u32) {
         let edge_idx = self.edges.len() as u32;
         let prev_head = self.states[from as usize].edges;
-        self.edges.push(SamEdge {
-            from,
-            token,
-            to,
-            next: prev_head,
-        });
+        Self::push_pow2(
+            &mut self.edges,
+            SamEdge {
+                from,
+                token,
+                to,
+                next: prev_head,
+            },
+        );
         self.states[from as usize].edges = edge_idx;
         if 2 * self.edges.len() > self.slots.len() {
             let new_len = self.slots.len() * 2;
-            self.slots.clear();
-            self.slots.resize(new_len, 0);
-            for idx in 0..self.edges.len() as u32 {
-                self.place(idx);
-            }
+            self.rehash_slots(new_len);
         } else {
             self.place(edge_idx);
         }

@@ -477,6 +477,13 @@ inline array ensure_gdn_2d_or_b1(array arr, int rows, int cols) {
   return mlx::core::reshape(std::move(arr), {rows, cols});
 }
 
+inline array ensure_gdn_shape(array arr, const Shape &target) {
+  if (arr.shape() == target) {
+    return arr;
+  }
+  return mlx::core::reshape(std::move(arr), target);
+}
+
 inline const array &ensure_gdn_strided_2d_ref(
     const array &input, std::optional<array> &copy_slot, mlx::core::Stream s,
     mlx::core::metal::CommandEncoder &enc, uint32_t &out_stride_t,
@@ -985,6 +992,7 @@ public:
   Qwen4GdnVerifyBatchDeferredLanes(
       mlx::core::Stream s, float eps, bool tiled_heads, uint32_t v_splits,
       uint32_t hk, uint32_t hv, uint32_t num_lanes,
+      uint32_t inplace_state_mask,
       std::array<int32_t, 9> row_offsets,
       std::array<int32_t, 8> prev_row_offsets,
       std::array<uint32_t, 8> prev_masks,
@@ -995,7 +1003,8 @@ public:
                      "Qwen4GdnVerifyBatchDeferredLanes has no fallback");
                }),
         eps_(eps), tiled_heads_(tiled_heads), v_splits_(v_splits), hk_(hk),
-        hv_(hv), num_lanes_(num_lanes), row_offsets_(row_offsets),
+        hv_(hv), num_lanes_(num_lanes),
+        inplace_state_mask_(inplace_state_mask), row_offsets_(row_offsets),
         prev_row_offsets_(prev_row_offsets), prev_masks_(prev_masks),
         conv_in_lane_idx_(conv_in_lane_idx) {}
 
@@ -1009,7 +1018,9 @@ public:
         static_cast<const Qwen4GdnVerifyBatchDeferredLanes &>(other);
     return eps_ == o.eps_ && tiled_heads_ == o.tiled_heads_ &&
            v_splits_ == o.v_splits_ && hk_ == o.hk_ && hv_ == o.hv_ &&
-           num_lanes_ == o.num_lanes_ && row_offsets_ == o.row_offsets_ &&
+           num_lanes_ == o.num_lanes_ &&
+           inplace_state_mask_ == o.inplace_state_mask_ &&
+           row_offsets_ == o.row_offsets_ &&
            prev_row_offsets_ == o.prev_row_offsets_ &&
            prev_masks_ == o.prev_masks_ &&
            conv_in_lane_idx_ == o.conv_in_lane_idx_;
@@ -1106,18 +1117,66 @@ public:
       return *dummy_state_out;
     };
 
+    std::array<bool, kGdnDeferredLanesMaxLanes> distinct_buf{};
+    const size_t total_inputs = inputs.size();
+    for (uint32_t l = 0u; l < num_lanes_; ++l) {
+      const size_t self_idx = 14u + l;
+      const void *bp = inputs[self_idx].data_shared_ptr()
+                           ? inputs[self_idx].buffer().ptr()
+                           : nullptr;
+      if (bp == nullptr) {
+        distinct_buf[l] = false;
+        continue;
+      }
+      bool unique = true;
+      for (size_t j = 0u; j < total_inputs; ++j) {
+        if (j == self_idx) {
+          continue;
+        }
+        const void *other_bp =
+            inputs[j].data_shared_ptr() ? inputs[j].buffer().ptr() : nullptr;
+        if (other_bp == bp) {
+          unique = false;
+          break;
+        }
+      }
+      distinct_buf[l] = unique;
+    }
+
     uint32_t write_state_mask = 0u;
     std::array<array *, kGdnDeferredLanesMaxLanes> state_out_bind{};
     for (uint32_t l = 0u; l < num_lanes_; ++l) {
       const auto &raw = inputs[14 + l];
+      auto &dst = outputs[6 + l];
       if (prev_masks_[l] == 0u && raw.flags().row_contiguous &&
           (raw.offset() % 16u) == 0u) {
-        outputs[6 + l].copy_shared_buffer(raw);
+        dst.copy_shared_buffer(raw);
         state_out_bind[l] = &get_dummy_state_out();
       } else {
-        outputs[6 + l].set_data(
-            mlx::core::allocator::malloc(outputs[6 + l].nbytes()));
-        state_out_bind[l] = &outputs[6 + l];
+        // Multi-output `array::make_arrays` copies `inputs` into every sibling
+        // output, so `mlx::core::is_donatable(raw, dst)` is always false here.
+        // Instead, the C entry validated native `is_donatable()` by reference
+        // before `make_arrays`, the Rust owned wrapper dropped `state_ins`
+        // before returning lazy outputs, and here we re-verify unique owned
+        // buffer, disjointness, and Metal `allocator::max_reusable_size`
+        // before donating in-place (`S_pre -> S_settled`).
+        const bool donate =
+            ((inplace_state_mask_ & (1u << l)) != 0u) && distinct_buf[l] &&
+            state_in_bound[l] == &raw && !raw.is_tracer() && !dst.is_tracer() &&
+            raw.dtype() == mlx::core::float32 && raw.shape() == dst.shape() &&
+            raw.flags().row_contiguous && raw.offset() == 0 &&
+            raw.data_shared_ptr() != nullptr &&
+            raw.data_shared_ptr().use_count() == 1 &&
+            raw.data_shared_ptr()->is_owned() &&
+            raw.buffer_size() >= dst.nbytes() &&
+            raw.buffer_size() <=
+                mlx::core::allocator::max_reusable_size(dst.nbytes());
+        if (donate) {
+          dst.copy_shared_buffer(raw);
+        } else {
+          dst.set_data(mlx::core::allocator::malloc(dst.nbytes()));
+        }
+        state_out_bind[l] = &dst;
         write_state_mask |= (1u << l);
       }
     }
@@ -1329,6 +1388,7 @@ private:
   uint32_t hk_;
   uint32_t hv_;
   uint32_t num_lanes_;
+  uint32_t inplace_state_mask_;
   std::array<int32_t, 9> row_offsets_;
   std::array<int32_t, 8> prev_row_offsets_;
   std::array<uint32_t, 8> prev_masks_;
@@ -1339,14 +1399,15 @@ class Qwen4GdnVerifyTreeDeferred final : public mlx::core::fast::Custom {
 public:
   Qwen4GdnVerifyTreeDeferred(mlx::core::Stream s, float eps, bool tiled_heads,
                              bool sigmoid_gate, uint32_t v_splits, uint32_t hk,
-                             uint32_t hv)
+                             uint32_t hv, bool inplace_state)
       : Custom(s,
                [](std::vector<array>) -> std::vector<array> {
                  throw std::runtime_error(
                      "Qwen4GdnVerifyTreeDeferred has no fallback");
                }),
         eps_(eps), tiled_heads_(tiled_heads), sigmoid_gate_(sigmoid_gate),
-        v_splits_(v_splits), hk_(hk), hv_(hv) {}
+        v_splits_(v_splits), hk_(hk), hv_(hv),
+        inplace_state_(inplace_state) {}
 
   DEFINE_NAME(Qwen4GdnVerifyTreeDeferred)
 
@@ -1357,7 +1418,7 @@ public:
     const auto &o = static_cast<const Qwen4GdnVerifyTreeDeferred &>(other);
     return eps_ == o.eps_ && tiled_heads_ == o.tiled_heads_ &&
            sigmoid_gate_ == o.sigmoid_gate_ && v_splits_ == o.v_splits_ &&
-           hk_ == o.hk_ && hv_ == o.hv_;
+           hk_ == o.hk_ && hv_ == o.hv_ && inplace_state_ == o.inplace_state_;
   }
 
   std::vector<Shape>
@@ -1420,8 +1481,52 @@ public:
         bound[i] = &ensure_gdn_contiguous_ref(inputs[i], copies[i], s, enc);
       }
     }
-    for (auto &o : outputs) {
-      o.set_data(mlx::core::allocator::malloc(o.nbytes()));
+    bool distinct_buf = false;
+    if (const void *bp = inputs[8].data_shared_ptr()
+                             ? inputs[8].buffer().ptr()
+                             : nullptr;
+        bp != nullptr) {
+      distinct_buf = true;
+      for (size_t j = 0; j < inputs.size(); ++j) {
+        if (j == 8) {
+          continue;
+        }
+        const void *other_bp =
+            inputs[j].data_shared_ptr() ? inputs[j].buffer().ptr() : nullptr;
+        if (other_bp == bp) {
+          distinct_buf = false;
+          break;
+        }
+      }
+    }
+    for (size_t i = 0; i < outputs.size(); ++i) {
+      if (i == 1) {
+        const auto &raw = inputs[8];
+        auto &dst = outputs[1];
+        // The kernel writes `s_out4` unconditionally, so callers only pass
+        // `inplace_state_ == true` when `prev_path_mask != 0` and the input
+        // state is owned exclusively (`Arc::strong_count == 1`). Re-verify
+        // unique owned buffer, disjointness, and Metal `max_reusable_size`
+        // before donating in-place (`S_pre -> S_settled`).
+        const bool donate =
+            inplace_state_ && distinct_buf && bound[8] == &raw &&
+            !raw.is_tracer() && !dst.is_tracer() &&
+            raw.dtype() == mlx::core::float32 && raw.shape() == dst.shape() &&
+            raw.flags().row_contiguous && raw.offset() == 0 &&
+            raw.data_shared_ptr() != nullptr &&
+            raw.data_shared_ptr().use_count() == 1 &&
+            raw.data_shared_ptr()->is_owned() &&
+            raw.buffer_size() >= dst.nbytes() &&
+            raw.buffer_size() <=
+                mlx::core::allocator::max_reusable_size(dst.nbytes());
+        if (donate) {
+          dst.copy_shared_buffer(raw);
+        } else {
+          dst.set_data(mlx::core::allocator::malloc(dst.nbytes()));
+        }
+      } else {
+        outputs[i].set_data(mlx::core::allocator::malloc(outputs[i].nbytes()));
+      }
     }
 
     const uint32_t total_rows = static_cast<uint32_t>(bound[0]->shape(-2));
@@ -1509,6 +1614,7 @@ private:
   uint32_t v_splits_;
   uint32_t hk_;
   uint32_t hv_;
+  bool inplace_state_;
 };
 
 class Qwen4GdnReplaySettle final : public mlx::core::fast::Custom {
@@ -1611,9 +1717,38 @@ private:
   uint32_t hk_;
   uint32_t hv_;
 };
+
+bool gdn_state_is_donatable_ref(const array &s_ref) {
+  return s_ref.is_available() && !s_ref.is_tracer() &&
+         s_ref.data_shared_ptr() != nullptr && s_ref.is_donatable() &&
+         s_ref.offset() == 0 && s_ref.flags().row_contiguous &&
+         s_ref.data_shared_ptr().use_count() == 1 &&
+         s_ref.data_shared_ptr()->is_owned() &&
+         s_ref.dtype() == mlx::core::float32 && s_ref.ndim() == 4 &&
+         s_ref.shape(0) == 1 && s_ref.shape(1) >= 1 &&
+         s_ref.shape(2) == 128 && s_ref.shape(3) == 128 &&
+         s_ref.buffer_size() >= s_ref.nbytes() &&
+         s_ref.buffer_size() <=
+             mlx::core::allocator::max_reusable_size(s_ref.nbytes());
+}
 #endif
 
 } // namespace
+
+extern "C" bool mlx_qwen4_gdn_state_can_donate(const mlx_array *state) {
+  if (!state)
+    return false;
+#ifdef MLX_NODE_METAL_ENABLED
+  try {
+    const auto &s_ref = *reinterpret_cast<const array *>(state);
+    return gdn_state_is_donatable_ref(s_ref);
+  } catch (...) {
+    return false;
+  }
+#else
+  return false;
+#endif
+}
 
 extern "C" bool mlx_qwen4_gdn_decode_batch(
     mlx_array *qkv, mlx_array *z, mlx_array *a, mlx_array *b,
@@ -1725,10 +1860,10 @@ extern "C" bool mlx_qwen4_gdn_decode_batch(
             ? std::move(b_a)
             : mlx::core::astype(b_a, mlx::core::float32),
         num_lanes, hv);
-    conv_a = mlx::core::reshape(conv_a, {width, kc});
-    scale_a = mlx::core::reshape(scale_a, {hv});
-    dt_a = mlx::core::reshape(dt_a, {hv});
-    norm_a = mlx::core::reshape(norm_a, {128});
+    conv_a = ensure_gdn_shape(std::move(conv_a), {width, kc});
+    scale_a = ensure_gdn_shape(std::move(scale_a), {hv});
+    dt_a = ensure_gdn_shape(std::move(dt_a), {hv});
+    norm_a = ensure_gdn_shape(std::move(norm_a), {128});
 
     std::vector<array> inputs{
         std::move(qkv_a),  std::move(z_a),    std::move(a_a),
@@ -1925,10 +2060,10 @@ extern "C" bool mlx_qwen4_gdn_verify_batch_deferred(
             ? std::move(b_a)
             : mlx::core::astype(b_a, mlx::core::float32),
         t_tot, hv);
-    conv_a = mlx::core::reshape(conv_a, {width, kc});
-    scale_a = mlx::core::reshape(scale_a, {hv});
-    dt_a = mlx::core::reshape(dt_a, {hv});
-    norm_a = mlx::core::reshape(norm_a, {128});
+    conv_a = ensure_gdn_shape(std::move(conv_a), {width, kc});
+    scale_a = ensure_gdn_shape(std::move(scale_a), {hv});
+    dt_a = ensure_gdn_shape(std::move(dt_a), {hv});
+    norm_a = ensure_gdn_shape(std::move(norm_a), {128});
 
     std::vector<array> inputs{
         std::move(qkv_a),  std::move(z_a),     std::move(a_a),
@@ -1994,8 +2129,8 @@ extern "C" bool mlx_qwen4_gdn_verify_batch_deferred_lanes(
     mlx_array *prev_qkv, mlx_array *prev_k, mlx_array *prev_v,
     mlx_array *prev_g, mlx_array *prev_beta, const int32_t *row_offsets,
     const int32_t *prev_row_offsets, const uint32_t *prev_masks,
-    const uint32_t *conv_in_lane_idx, double eps, bool tiled_heads,
-    mlx_array **outputs) {
+    const uint32_t *conv_in_lane_idx, uint32_t inplace_state_mask, double eps,
+    bool tiled_heads, mlx_array **outputs) {
   if (!outputs || num_lanes < 1 || num_lanes > 8)
     return false;
   for (int i = 0; i < 6 + num_lanes; ++i)
@@ -2053,22 +2188,48 @@ extern "C" bool mlx_qwen4_gdn_verify_batch_deferred_lanes(
       return false;
     }
 
-    std::vector<array> states;
-    states.reserve(num_lanes);
+    // Verify native MLX donatability per lane BEFORE copying any state handle
+    // into `states`, `inputs`, or `array::make_arrays` (which bumps
+    // `array_desc_.use_count()` across sibling outputs). Inspecting `s_ref`
+    // strictly by reference ensures `s_ref.is_donatable()` is true iff no
+    // lazy graph consumer, evaluated view/reshape/slice, or extra handle
+    // shares the descriptor or underlying storage buffer.
+    uint32_t verified_inplace_mask = 0u;
     int hv = 0;
     for (int l = 0; l < num_lanes; ++l) {
-      auto st = *reinterpret_cast<const array *>(state_ins[l]);
-      if (st.dtype() != mlx::core::float32 || st.ndim() != 4 ||
-          st.shape(0) != 1 || st.shape(1) < 1 || st.shape(2) != 128 ||
-          st.shape(3) != 128) {
+      const auto &s_ref = *reinterpret_cast<const array *>(state_ins[l]);
+      if (s_ref.dtype() != mlx::core::float32 || s_ref.ndim() != 4 ||
+          s_ref.shape(0) != 1 || s_ref.shape(1) < 1 || s_ref.shape(2) != 128 ||
+          s_ref.shape(3) != 128) {
         return false;
       }
       if (l == 0) {
-        hv = st.shape(1);
-      } else if (st.shape(1) != hv) {
+        hv = s_ref.shape(1);
+      } else if (s_ref.shape(1) != hv) {
         return false;
       }
-      states.push_back(std::move(st));
+      if (((inplace_state_mask & (1u << l)) != 0u) && prev_masks[l] != 0u) {
+        bool dup_lane = false;
+        for (int j = 0; j < num_lanes; ++j) {
+          if (j != l &&
+              (state_ins[j] == state_ins[l] ||
+               (state_ins[j] != nullptr &&
+                reinterpret_cast<const array *>(state_ins[j])->id() ==
+                    s_ref.id()))) {
+            dup_lane = true;
+            break;
+          }
+        }
+        if (!dup_lane && gdn_state_is_donatable_ref(s_ref)) {
+          verified_inplace_mask |= (1u << l);
+        }
+      }
+    }
+
+    std::vector<array> states;
+    states.reserve(num_lanes);
+    for (int l = 0; l < num_lanes; ++l) {
+      states.push_back(*reinterpret_cast<const array *>(state_ins[l]));
     }
 
     if (cin_a.ndim() != 3 || cin_a.shape(0) < 1 || cin_a.shape(1) < 1 ||
@@ -2178,10 +2339,10 @@ extern "C" bool mlx_qwen4_gdn_verify_batch_deferred_lanes(
             ? std::move(b_a)
             : mlx::core::astype(b_a, mlx::core::float32),
         t_tot, hv);
-    conv_a = mlx::core::reshape(conv_a, {width, kc});
-    scale_a = mlx::core::reshape(scale_a, {hv});
-    dt_a = mlx::core::reshape(dt_a, {hv});
-    norm_a = mlx::core::reshape(norm_a, {128});
+    conv_a = ensure_gdn_shape(std::move(conv_a), {width, kc});
+    scale_a = ensure_gdn_shape(std::move(scale_a), {hv});
+    dt_a = ensure_gdn_shape(std::move(dt_a), {hv});
+    norm_a = ensure_gdn_shape(std::move(norm_a), {128});
 
     std::vector<array> inputs;
     inputs.reserve(14 + num_lanes);
@@ -2220,8 +2381,8 @@ extern "C" bool mlx_qwen4_gdn_verify_batch_deferred_lanes(
     auto prim = std::make_shared<Qwen4GdnVerifyBatchDeferredLanes>(
         stream, static_cast<float>(eps), tiled_heads, v_splits,
         static_cast<uint32_t>(hk), static_cast<uint32_t>(hv),
-        static_cast<uint32_t>(num_lanes), roff_arr, proff_arr, pmask_arr,
-        cin_idx_arr);
+        static_cast<uint32_t>(num_lanes), verified_inplace_mask, roff_arr,
+        proff_arr, pmask_arr, cin_idx_arr);
     auto res = array::make_arrays(std::move(out_shapes), std::move(out_dtypes),
                                   prim, std::move(inputs));
     std::vector<std::unique_ptr<array>> owned;
@@ -2258,6 +2419,7 @@ extern "C" bool mlx_qwen4_gdn_verify_batch_deferred_lanes(
   (void)prev_row_offsets;
   (void)prev_masks;
   (void)conv_in_lane_idx;
+  (void)inplace_state_mask;
   (void)eps;
   (void)tiled_heads;
   return false;
@@ -2270,8 +2432,9 @@ extern "C" bool mlx_qwen4_gdn_verify_tree_deferred(
     mlx_array *state_in, mlx_array *conv_in, mlx_array *prev_qkv,
     mlx_array *prev_k, mlx_array *prev_v, mlx_array *prev_g,
     mlx_array *prev_beta, mlx_array *prev_path_mask,
-    mlx_array *tree_ancestors, mlx_array *conv_taps,
-    double eps, bool tiled_heads, bool sigmoid_gate, mlx_array **outputs) {
+    mlx_array *tree_ancestors, mlx_array *conv_taps, double eps,
+    bool tiled_heads, bool sigmoid_gate, bool inplace_state,
+    mlx_array **outputs) {
   if (!outputs)
     return false;
   for (int i = 0; i < 7; ++i)
@@ -2296,7 +2459,6 @@ extern "C" bool mlx_qwen4_gdn_verify_tree_deferred(
     auto scale_a = *reinterpret_cast<array *>(scale);
     auto dt_a = *reinterpret_cast<array *>(dt);
     auto norm_a = *reinterpret_cast<array *>(norm_w);
-    auto state_a = *reinterpret_cast<array *>(state_in);
     auto cin_a = *reinterpret_cast<array *>(conv_in);
     auto pqkv_a = *reinterpret_cast<array *>(prev_qkv);
     auto pk_a = *reinterpret_cast<array *>(prev_k);
@@ -2306,6 +2468,15 @@ extern "C" bool mlx_qwen4_gdn_verify_tree_deferred(
     auto pmask_a = *reinterpret_cast<array *>(prev_path_mask);
     auto anc_a = *reinterpret_cast<array *>(tree_ancestors);
     auto taps_a = *reinterpret_cast<array *>(conv_taps);
+
+    // Verify native MLX donatability by reference BEFORE copying `state_in`
+    // into `state_a` or `array::make_arrays` (which bumps
+    // `array_desc_.use_count()` across sibling outputs). Checking after the
+    // other 17 inputs are copied also rejects aliasing with any sibling input.
+    const auto &s_ref = *reinterpret_cast<const array *>(state_in);
+    const bool verified_inplace =
+        inplace_state && gdn_state_is_donatable_ref(s_ref);
+    auto state_a = s_ref;
 
     if (qkv_a.dtype() != mlx::core::bfloat16 ||
         z_a.dtype() != mlx::core::bfloat16 ||
@@ -2425,12 +2596,12 @@ extern "C" bool mlx_qwen4_gdn_verify_tree_deferred(
             ? std::move(b_a)
             : mlx::core::astype(b_a, mlx::core::float32),
         t_tot, hv);
-    conv_a = mlx::core::reshape(conv_a, {width, kc});
-    scale_a = mlx::core::reshape(scale_a, {hv});
-    dt_a = mlx::core::reshape(dt_a, {hv});
-    norm_a = mlx::core::reshape(norm_a, {128});
-    pmask_a = mlx::core::reshape(pmask_a, {1});
-    taps_a = mlx::core::reshape(taps_a, {t_tot, kc});
+    conv_a = ensure_gdn_shape(std::move(conv_a), {width, kc});
+    scale_a = ensure_gdn_shape(std::move(scale_a), {hv});
+    dt_a = ensure_gdn_shape(std::move(dt_a), {hv});
+    norm_a = ensure_gdn_shape(std::move(norm_a), {128});
+    pmask_a = ensure_gdn_shape(std::move(pmask_a), {1});
+    taps_a = ensure_gdn_shape(std::move(taps_a), {t_tot, kc});
 
     std::vector<array> inputs{
         std::move(qkv_a),  std::move(z_a),    std::move(a_a),
@@ -2442,7 +2613,7 @@ extern "C" bool mlx_qwen4_gdn_verify_tree_deferred(
     };
     auto prim = std::make_shared<Qwen4GdnVerifyTreeDeferred>(
         stream, static_cast<float>(eps), tiled_heads, sigmoid_gate, v_splits,
-        static_cast<uint32_t>(hk), static_cast<uint32_t>(hv));
+        static_cast<uint32_t>(hk), static_cast<uint32_t>(hv), verified_inplace);
     auto res = array::make_arrays(
         {Shape{1, t_tot, v_width}, Shape{1, hv, 128, 128},
          Shape{1, hist_len, width}, Shape{t_tot, hk, 128},
@@ -2486,6 +2657,7 @@ extern "C" bool mlx_qwen4_gdn_verify_tree_deferred(
   (void)eps;
   (void)tiled_heads;
   (void)sigmoid_gate;
+  (void)inplace_state;
   return false;
 #endif
 }

@@ -1379,6 +1379,11 @@ pub struct PagedKVCacheAdapter {
     /// a cleared one-shot MLX stream error cannot let a subsequent retry copy
     /// or publish incomplete KV pages before a full cache purge/reset.
     gpu_sync_faulted: bool,
+    /// Monotonic counter incremented every time `record_gpu_sync_fault()` is
+    /// called (never reset), so per-wave completion checks distinguish a NEW
+    /// fault raised during an open wave from an older sticky `gpu_sync_faulted`
+    /// left by a prior unrelated pool resize.
+    gpu_sync_fault_epoch: u64,
 
     /// The memory plan's ceiling a pool growth is probed against; `None`
     /// probes the automatic hard budget.
@@ -1650,6 +1655,7 @@ impl PagedKVCacheAdapter {
             refusals: Mutex::new(BTreeMap::new()),
             growth_hold: false,
             gpu_sync_faulted: false,
+            gpu_sync_fault_epoch: 0,
             memory_ceiling: None,
             admission: None,
             #[cfg(any(test, feature = "test-hooks"))]
@@ -4410,7 +4416,7 @@ impl PagedKVCacheAdapter {
         // reallocating the underlying GPU buffers. Abort without calling
         // `grow_to` if a prior GPU write failed.
         if let Err(e) = synchronize_gpu_streams_checked("paged_kv_pool_grow") {
-            self.gpu_sync_faulted = true;
+            self.record_gpu_sync_fault();
             tracing::warn!(
                 target: "mlx_core::paged_kv",
                 "paged KV pool grow aborted: GPU stream synchronize failed: {e}"
@@ -4419,7 +4425,7 @@ impl PagedKVCacheAdapter {
         }
         let had_pending_writes = !self.pending_pool_write_arrays_for_eval().is_empty();
         if let Err(e) = self.eval_pending_pool_writes() {
-            self.gpu_sync_faulted = true;
+            self.record_gpu_sync_fault();
             tracing::warn!(
                 target: "mlx_core::paged_kv",
                 "paged KV pool grow aborted: could not flush pending pool writes: {e}"
@@ -4434,7 +4440,7 @@ impl PagedKVCacheAdapter {
         if had_pending_writes
             && let Err(e) = synchronize_gpu_streams_checked("paged_kv_pool_grow_post_flush")
         {
-            self.gpu_sync_faulted = true;
+            self.record_gpu_sync_fault();
             tracing::warn!(
                 target: "mlx_core::paged_kv",
                 "paged KV pool grow aborted: post-flush GPU stream synchronize failed: {e}"
@@ -4914,7 +4920,7 @@ impl PagedKVCacheAdapter {
             .lock()
             .unwrap_or_else(|e| e.into_inner());
         if let Err(e) = synchronize_gpu_streams_checked("paged_kv_pool_shrink") {
-            self.gpu_sync_faulted = true;
+            self.record_gpu_sync_fault();
             tracing::warn!(
                 target: "mlx_core::paged_kv",
                 "paged KV pool shrink aborted: GPU stream synchronize failed: {e}"
@@ -4923,7 +4929,7 @@ impl PagedKVCacheAdapter {
         }
         let had_pending_writes = !self.pending_pool_write_arrays_for_eval().is_empty();
         if let Err(e) = self.eval_pending_pool_writes() {
-            self.gpu_sync_faulted = true;
+            self.record_gpu_sync_fault();
             tracing::warn!(
                 target: "mlx_core::paged_kv",
                 "paged KV pool shrink aborted: could not flush pending pool writes: {e}"
@@ -4933,7 +4939,7 @@ impl PagedKVCacheAdapter {
         if had_pending_writes
             && let Err(e) = synchronize_gpu_streams_checked("paged_kv_pool_shrink_post_flush")
         {
-            self.gpu_sync_faulted = true;
+            self.record_gpu_sync_fault();
             tracing::warn!(
                 target: "mlx_core::paged_kv",
                 "paged KV pool shrink aborted: post-flush GPU stream synchronize failed: {e}"
@@ -10825,12 +10831,21 @@ impl PagedKVCacheAdapter {
         Ok(released)
     }
 
+    fn record_gpu_sync_fault(&mut self) {
+        self.gpu_sync_faulted = true;
+        self.gpu_sync_fault_epoch = self.gpu_sync_fault_epoch.wrapping_add(1);
+    }
+
     pub(crate) fn is_gpu_sync_faulted(&self) -> bool {
         self.gpu_sync_faulted
     }
 
+    pub(crate) fn gpu_sync_fault_epoch(&self) -> u64 {
+        self.gpu_sync_fault_epoch
+    }
+
     pub fn mark_gpu_sync_faulted(&mut self) {
-        self.gpu_sync_faulted = true;
+        self.record_gpu_sync_fault();
     }
 
     /// Finish the current turn but keep the request's live state in the

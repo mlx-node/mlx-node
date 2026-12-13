@@ -398,6 +398,15 @@ impl DecoderState {
             .filter(|s| s.is_some())
             .count()
     }
+    pub(super) fn clear_gdn_caches(&mut self) {
+        for cache in &mut self.caches {
+            cache.recurrent = None;
+            cache.conv = None;
+            cache.conv_origin = None;
+        }
+        self.metal_pending_gdn.fill(None);
+        self.cuda_pending_gdn.fill(None);
+    }
     #[cfg(any(test, feature = "test-hooks"))]
     pub fn caches(&self) -> &[LayerCache] {
         &self.caches
@@ -411,6 +420,70 @@ impl DecoderState {
         self.cuda_pending_gdn.iter().any(Option::is_some)
     }
 }
+
+/// Reusable constant & per-step 1-element Int32 Metal arrays for solo AR
+/// paged/SSD QSA attention and indexer selection (shared across all QSA layers
+/// of a decode step without allocating ~50 tiny `MxArray`s per token).
+#[derive(Default)]
+pub(super) struct SoloMetalQsaScalars {
+    zero_1d: Option<MxArray>,
+    one_1d: Option<MxArray>,
+    zero_1x1: Option<MxArray>,
+    qends: Option<(i32, MxArray)>,
+    nb: Option<(i32, MxArray)>,
+}
+
+impl SoloMetalQsaScalars {
+    pub(super) fn zero_1d(&mut self) -> Result<MxArray> {
+        if let Some(arr) = &self.zero_1d {
+            return Ok(arr.clone());
+        }
+        let arr = MxArray::from_int32(&[0], &[1])?;
+        self.zero_1d = Some(arr.clone());
+        Ok(arr)
+    }
+
+    pub(super) fn one_1d(&mut self) -> Result<MxArray> {
+        if let Some(arr) = &self.one_1d {
+            return Ok(arr.clone());
+        }
+        let arr = MxArray::from_int32(&[1], &[1])?;
+        self.one_1d = Some(arr.clone());
+        Ok(arr)
+    }
+
+    pub(super) fn zero_1x1(&mut self) -> Result<MxArray> {
+        if let Some(arr) = &self.zero_1x1 {
+            return Ok(arr.clone());
+        }
+        let arr = MxArray::zeros(&[1, 1], Some(DType::Int32))?;
+        self.zero_1x1 = Some(arr.clone());
+        Ok(arr)
+    }
+
+    pub(super) fn qends(&mut self, val: i32) -> Result<MxArray> {
+        if let Some((cached, arr)) = &self.qends
+            && *cached == val
+        {
+            return Ok(arr.clone());
+        }
+        let arr = MxArray::from_int32(&[val], &[1])?;
+        self.qends = Some((val, arr.clone()));
+        Ok(arr)
+    }
+
+    pub(super) fn nb(&mut self, val: i32) -> Result<MxArray> {
+        if let Some((cached, arr)) = &self.nb
+            && *cached == val
+        {
+            return Ok(arr.clone());
+        }
+        let arr = MxArray::from_int32(&[val], &[1])?;
+        self.nb = Some((val, arr.clone()));
+        Ok(arr)
+    }
+}
+
 pub struct Decoder {
     pub prefill_chunk_size: usize,
     /// The tokens one sequence may hold: the memory plan's window once the
@@ -469,6 +542,8 @@ pub struct Decoder {
     /// prefill chunk (avoids rebuilding identical host `Vec<i32>`s 10–12× per chunk).
     sparse_qsa_meta_cache:
         std::cell::RefCell<Option<(usize, usize, usize, usize, MxArray, MxArray, MxArray)>>,
+    /// Cached 1-element Int32 Metal scalars shared across solo AR QSA layers.
+    solo_metal_qsa_scalars: std::cell::RefCell<SoloMetalQsaScalars>,
     /// Per-sequence cached `[num_blocks]` page-table `MxArray` for `gather_window`.
     gather_block_cache: std::cell::RefCell<super::paged::GatherBlockTableCache>,
     /// Cached `[head_dim]` BF16 Q/K norm weights for fused CUDA `qk_norm_rope_kv_store`
@@ -831,6 +906,7 @@ impl Decoder {
             rotary_tables: Default::default(),
             rotary_cos_sin_cache: Default::default(),
             sparse_qsa_meta_cache: Default::default(),
+            solo_metal_qsa_scalars: Default::default(),
             gather_block_cache: Default::default(),
             cuda_qk_norm_bf16: Default::default(),
             cuda_solo_ar_qsa_meta: None,
@@ -2517,20 +2593,21 @@ impl Decoder {
             (bt, kp, vp, ks, vs)
         };
 
-        let r2l = MxArray::from_int32(&[0], &[1])?;
-        let qends = MxArray::from_int32(&[(pos + 1) as i32], &[1])?;
-        let (sel_2d, dense) = match selected_blocks.as_ref() {
-            Some(ids) => {
-                let k = ids.size()? as i64;
-                (
-                    ids.reshape(&[1, k])?.astype(DType::Int32)?,
-                    MxArray::from_int32(&[0], &[1])?,
-                )
-            }
-            None => (
-                MxArray::zeros(&[1, 1], Some(DType::Int32))?,
-                MxArray::from_int32(&[1], &[1])?,
-            ),
+        let (r2l, qends, sel_2d, dense) = {
+            let mut scalars = self.solo_metal_qsa_scalars.borrow_mut();
+            let r2l = scalars.zero_1d()?;
+            let qends = scalars.qends((pos + 1) as i32)?;
+            let (sel_2d, dense) = match selected_blocks.as_ref() {
+                Some(ids) => {
+                    let k = ids.size()? as i64;
+                    (
+                        ids.reshape(&[1, k])?.astype(DType::Int32)?,
+                        scalars.zero_1d()?,
+                    )
+                }
+                None => (scalars.zero_1x1()?, scalars.one_1d()?),
+            };
+            (r2l, qends, sel_2d, dense)
         };
         let scale = (c.head_dim as f32).powf(-0.5);
         let out = if let Some(gated) =
@@ -2705,8 +2782,10 @@ impl Decoder {
             )?;
             self.rope(&iq_norm, pos)?.reshape(&[1, 4, 128])?
         };
-        let r2l = MxArray::from_int32(&[0], &[1])?;
-        let nb_arr = MxArray::from_int32(&[nb as i32], &[1])?;
+        let (r2l, nb_arr) = {
+            let mut scalars = self.solo_metal_qsa_scalars.borrow_mut();
+            (scalars.zero_1d()?, scalars.nb(nb as i32)?)
+        };
         let Some(sel) = crate::kernels::qwen4::metal::paged_indexer_select(
             &iq_rot, &plane, &bt, &r2l, &nb_arr, topk, nb,
         )?
@@ -4196,6 +4275,7 @@ impl Decoder {
         result
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn layer_with_norm(
         &mut self,
         x: MxArray,
@@ -4204,9 +4284,17 @@ impl Decoder {
         cache: &mut LayerCache,
         attn_normed: Option<&MxArray>,
         fuse_next_norm: bool,
+        pending_ple: Option<&mut ple::PendingPleBatch>,
     ) -> Result<(MxArray, Option<MxArray>)> {
-        let (x, normed) =
-            self.attention_block_for_mlp_with_norm(x, token, i, cache, true, attn_normed)?;
+        let (x, normed) = self.attention_block_for_mlp_with_norm(
+            x,
+            token,
+            i,
+            cache,
+            true,
+            attn_normed,
+            pending_ple,
+        )?;
         let (mixed, gate) = self.hyper_with_norm(
             &x,
             &format!("layers.{i}.mlp_hyper_connection"),
@@ -4271,9 +4359,10 @@ impl Decoder {
         cache: &mut LayerCache,
         normalize: bool,
     ) -> Result<(MxArray, Option<MxArray>)> {
-        self.attention_block_for_mlp_with_norm(x, token, i, cache, normalize, None)
+        self.attention_block_for_mlp_with_norm(x, token, i, cache, normalize, None, None)
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn attention_block_for_mlp_with_norm(
         &mut self,
         mut x: MxArray,
@@ -4282,10 +4371,11 @@ impl Decoder {
         cache: &mut LayerCache,
         normalize: bool,
         attn_normed: Option<&MxArray>,
+        pending_ple: Option<&mut ple::PendingPleBatch>,
     ) -> Result<(MxArray, Option<MxArray>)> {
         let has_ple = self.config.ple_layer_ids.contains(&(i + 1));
         if has_ple {
-            x = self.ple_apply(&x, &[token], i, cache, None)?;
+            x = self.ple_apply(&x, &[token], i, cache, pending_ple)?;
         }
         let (mixed, gate) = self.hyper_with_norm(
             &x,
@@ -4338,6 +4428,25 @@ impl Decoder {
             MxArray::concatenate_many(parts.iter().collect(), Some(0))?
         };
         rows.reshape(&[1, tokens.len() as i64, width as i64])
+    }
+
+    /// True when the active embedding table is a resident row bank capable of
+    /// on-device token embedding lookup without host readback.
+    pub(super) fn can_embed_tokens_device(&self) -> bool {
+        let key = self.embed_key();
+        self.weights.has_row_bank(&key)
+    }
+
+    /// On-device embedding lookup for a 1-D `[N]` token-ID array, returning
+    /// `[1, N, hidden_size]` matching [`Self::embed_tokens`].
+    pub(super) fn embed_tokens_device(&self, ids: &MxArray) -> Result<Option<MxArray>> {
+        let key = self.embed_key();
+        let Some(rows) = self.weights.lookup_rows_device(&key, ids)? else {
+            return Ok(None);
+        };
+        let n = ids.shape_at(0)?;
+        let width = self.config.hidden_size as i64;
+        rows.reshape(&[1, n, width]).map(Some)
     }
 
     pub fn verify_chunk(&mut self, tokens: &[u32]) -> Result<(MxArray, Vec<DecoderState>)> {
@@ -4535,6 +4644,32 @@ impl Decoder {
         embedding: Option<&MxArray>,
         embedding_ahead: bool,
     ) -> Result<MxArray> {
+        Ok(self
+            .begin_decode_token_inner(token, next, embedding, embedding_ahead, false)?
+            .0)
+    }
+
+    /// Like [`Self::begin_decode_token`], additionally arming a single-job
+    /// async [`ple::PendingPleBatch`] before Layer 0 when outside MTP so PLE
+    /// `pread` + NEON decoding overlaps with Layer 0 GPU compute.
+    fn begin_decode_token_with_ple(
+        &mut self,
+        token: u32,
+        next: &[u32],
+        embedding: Option<&MxArray>,
+        embedding_ahead: bool,
+    ) -> Result<(MxArray, Option<ple::PendingPleBatch>)> {
+        self.begin_decode_token_inner(token, next, embedding, embedding_ahead, true)
+    }
+
+    fn begin_decode_token_inner(
+        &mut self,
+        token: u32,
+        next: &[u32],
+        embedding: Option<&MxArray>,
+        embedding_ahead: bool,
+        arm_async_ple: bool,
+    ) -> Result<(MxArray, Option<ple::PendingPleBatch>)> {
         self.flush_pending_tree_commit("qwen4::decoder::begin_decode_token")?;
         let base = self.history.len();
         if base + 1 > self.context_window || token as usize >= self.config.vocab_size {
@@ -4565,13 +4700,36 @@ impl Decoder {
             }
             ssd_kv.record_tokens(&[token])?;
         }
-        self.prefetch_window_rows(&[token], next, embedding.is_none() && embedding_ahead)?;
+        let pending_ple = if arm_async_ple && !self.in_mtp() {
+            let tail = ple::HistoryTail::from_slice(
+                &self.history,
+                self.config.ngram_size.saturating_sub(1),
+            );
+            let token_slice = [token];
+            self.begin_async_ple_lanes(&[(tail.as_slice(), &token_slice)])?
+        } else {
+            None
+        };
+        if pending_ple.is_some() {
+            let prefetch_embed = embedding.is_none() && embedding_ahead;
+            if prefetch_embed {
+                self.prefetch_token_embd_rows(&[token])?;
+            }
+            if !next.is_empty() {
+                self.prefetch_next_window_rows(&[token], next, prefetch_embed)?;
+            }
+        } else {
+            self.prefetch_window_rows(&[token], next, embedding.is_none() && embedding_ahead)?;
+        }
         self.check_cancelled()?;
         let row = match embedding {
             Some(e) => e.slice_axis(1, 0, 1)?,
             None => self.embed_token(token)?,
         };
-        MxArray::tile(&row, &[1, 1, self.config.hc_count as i32])
+        Ok((
+            MxArray::tile(&row, &[1, 1, self.config.hc_count as i32])?,
+            pending_ple,
+        ))
     }
 
     /// Whether this decode token keeps its layer inputs: a tentative pass
@@ -4633,12 +4791,13 @@ impl Decoder {
         embedding_ahead: bool,
         head: DecodeHead,
     ) -> Result<LayerPass> {
-        let x = self.begin_decode_token(token, next, embedding, embedding_ahead)?;
+        let (x, pending_ple) =
+            self.begin_decode_token_with_ple(token, next, embedding, embedding_ahead)?;
         self.begin_taps();
         self.layer_inputs = self
             .keeps_layer_inputs()
             .then(|| Vec::with_capacity(self.config.num_hidden_layers));
-        let pass = self.decode_layers_head(0, x, token, head)?;
+        let pass = self.decode_layers_head(0, x, token, head, pending_ple)?;
         self.group_streams = Vec::new();
         Ok(pass)
     }
@@ -4662,7 +4821,7 @@ impl Decoder {
         } else {
             DecodeHead::Hidden
         };
-        self.decode_layers_head(from, x, token, head)
+        self.decode_layers_head(from, x, token, head, None)
     }
 
     fn decode_layers_head(
@@ -4671,6 +4830,7 @@ impl Decoder {
         mut x: MxArray,
         token: u32,
         head: DecodeHead,
+        mut pending_ple: Option<ple::PendingPleBatch>,
     ) -> Result<LayerPass> {
         let layers = self.config.num_hidden_layers;
         let submit_span = self.decode_submit_span();
@@ -4708,8 +4868,21 @@ impl Decoder {
                 return Ok(LayerPass::Stopped { at: i });
             }
             let mut cache = std::mem::take(&mut self.caches[i]);
-            let (next, carried_normed) =
-                self.layer_with_norm(x, token, i, &mut cache, next_normed.as_ref(), fuse_fast)?;
+            let (next, carried_normed) = self.layer_with_norm(
+                x,
+                token,
+                i,
+                &mut cache,
+                next_normed.as_ref(),
+                fuse_fast,
+                pending_ple.as_mut(),
+            )?;
+            if pending_ple
+                .as_ref()
+                .is_some_and(ple::PendingPleBatch::is_empty)
+            {
+                pending_ple = None;
+            }
             #[cfg(any(test, feature = "test-hooks"))]
             if let Some(outputs) = &mut self.layer_outputs {
                 outputs.push((i, next.clone()));

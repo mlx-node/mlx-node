@@ -79,7 +79,13 @@ impl Decoder {
         position: usize,
         cache: &mut LayerCache,
     ) -> Result<()> {
-        self.draft_rows_window(hidden, tokens, position, cache, false)?;
+        self.draft_rows_window(
+            hidden,
+            DraftTokenInput::Host(tokens),
+            position,
+            cache,
+            false,
+        )?;
         let arrays: Vec<_> = cache.arrays().collect();
         MxArray::flush_graph_barrier_with_context(&arrays, "qwen4::mtp::history_cache")
     }
@@ -116,7 +122,30 @@ impl Decoder {
         cache: &mut LayerCache,
     ) -> Result<(MxArray, MxArray, LayerCache)> {
         let (next, mixed, draft) = self
-            .draft_rows_window(hidden, tokens, position, cache, true)?
+            .draft_rows_window(hidden, DraftTokenInput::Host(tokens), position, cache, true)?
+            .ok_or_else(|| Error::from_reason("Qwen4 MTP draft step produced no head"))?;
+        let logits = self.linear(&mixed, "lm_head.weight", "output.weight")?;
+        Ok((next, logits, draft))
+    }
+
+    /// Device-token variant of [`draft_step_window`] (`hidden` is `[1, 1, 4H]`,
+    /// `token_id` is 1-D `[1]`), keeping chained draft steps on GPU with zero
+    /// host readback.
+    pub(in super::super) fn draft_step_window_device(
+        &mut self,
+        hidden: &MxArray,
+        token_id: &MxArray,
+        position: usize,
+        cache: &mut LayerCache,
+    ) -> Result<(MxArray, MxArray, LayerCache)> {
+        let (next, mixed, draft) = self
+            .draft_rows_window(
+                hidden,
+                DraftTokenInput::Device(token_id),
+                position,
+                cache,
+                true,
+            )?
             .ok_or_else(|| Error::from_reason("Qwen4 MTP draft step produced no head"))?;
         let logits = self.linear(&mixed, "lm_head.weight", "output.weight")?;
         Ok((next, logits, draft))
@@ -154,34 +183,75 @@ impl Decoder {
         cache: &mut LayerCache,
     ) -> Result<(MxArray, MxArray, LayerCache)> {
         let (next, mixed, draft) = self
-            .draft_rows_window(hidden, tokens, position, cache, true)?
+            .draft_rows_window(hidden, DraftTokenInput::Host(tokens), position, cache, true)?
             .ok_or_else(|| Error::from_reason("Qwen4 MTP draft step produced no head"))?;
         let id = if let Some(id) = self.lm_head_greedy(&mixed)? {
-            id
+            id.reshape(&[1])?
         } else {
             self.linear(&mixed, "lm_head.weight", "output.weight")?
-                .reshape(&[-1])?
                 .argmax(-1, None)?
+                .reshape(&[1])?
+                .astype(DType::Int32)?
+        };
+        Ok((next, id, draft))
+    }
+
+    /// Device-token variant of [`draft_step_greedy_window`] (`hidden` is
+    /// `[1, 1, 4H]`, `token_id` is 1-D `[1]`), returning `Int32 [1]` without
+    /// host readback.
+    pub(in super::super) fn draft_step_greedy_window_device(
+        &mut self,
+        hidden: &MxArray,
+        token_id: &MxArray,
+        position: usize,
+        cache: &mut LayerCache,
+    ) -> Result<(MxArray, MxArray, LayerCache)> {
+        let (next, mixed, draft) = self
+            .draft_rows_window(
+                hidden,
+                DraftTokenInput::Device(token_id),
+                position,
+                cache,
+                true,
+            )?
+            .ok_or_else(|| Error::from_reason("Qwen4 MTP draft step produced no head"))?;
+        let id = if let Some(id) = self.lm_head_greedy(&mixed)? {
+            id.reshape(&[1])?
+        } else {
+            self.linear(&mixed, "lm_head.weight", "output.weight")?
+                .argmax(-1, None)?
+                .reshape(&[1])?
                 .astype(DType::Int32)?
         };
         Ok((next, id, draft))
     }
 
     /// Scope, position and the target page adapter are restored on every
-    /// error path. `hidden` is a contiguous `[1, tokens.len(), 4H]` window.
+    /// error path. `hidden` is a contiguous `[1, n, 4H]` window.
     fn draft_rows_window(
         &mut self,
         hidden: &MxArray,
-        tokens: &[u32],
+        tokens: DraftTokenInput<'_>,
         position: usize,
         cache: &mut LayerCache,
         head: bool,
     ) -> Result<Option<(MxArray, MxArray, LayerCache)>> {
-        if tokens.is_empty()
-            || tokens.len() > self.prefill_chunk_size
+        let n = match tokens {
+            DraftTokenInput::Host(slice) => slice.len(),
+            DraftTokenInput::Device(ids) => {
+                if !head || ids.ndim()? != 1 || ids.shape_at(0)? != 1 {
+                    return Err(Error::from_reason(
+                        "Qwen4 MTP device token input requires head=true and 1-D [1] ids",
+                    ));
+                }
+                1
+            }
+        };
+        if n == 0
+            || n > self.prefill_chunk_size
             || hidden.ndim()? != 3
             || hidden.shape_at(0)? != 1
-            || hidden.shape_at(1)? as usize != tokens.len()
+            || hidden.shape_at(1)? as usize != n
         {
             return Err(Error::from_reason(
                 "Qwen4 MTP history window exceeds admission",
@@ -203,7 +273,12 @@ impl Decoder {
         }
         cache.draft_rows = Some(rows);
         self.check_cancelled()?;
-        let embedding = self.embed_tokens(tokens)?;
+        let embedding = match tokens {
+            DraftTokenInput::Host(slice) => self.embed_tokens(slice)?,
+            DraftTokenInput::Device(ids) => self.embed_tokens_device(ids)?.ok_or_else(|| {
+                Error::from_reason("Qwen4 MTP device embedding requires a resident row bank")
+            })?,
+        };
         let pages = self.paged.take();
         let ssd = self.ssd_kv.take();
         let old_position = self.position_override.take();
@@ -215,7 +290,6 @@ impl Decoder {
         }
         let result = (|| {
             let c = self.config.clone();
-            let n = tokens.len();
             let mtp_layer = inline_mtp.unwrap_or(0);
             let g = format!("blk.{mtp_layer}");
             let x = if inline_mtp.is_some() {
@@ -547,18 +621,20 @@ impl Decoder {
         Ok(())
     }
 
-    /// Batched greedy inline MTP draft step across `W >= 2` concurrent lanes.
+    /// Shared batched inline MTP `blk.{L}` core across `W >= 2` concurrent lanes.
     ///
-    /// Shares ONE set of `blk.{L}` projection, MoE (`metal_fused_router` +
-    /// `rows::routed_shared_experts`), and `lm_head_greedy` weight reads across
-    /// all `W` lanes, while advancing each lane's flat draft KV cache at its
-    /// own position and length. Returns lazy `(next_hidden_cat, ids, drafts)`
-    /// where `next_hidden_cat` is `[1, W, hc_count * hidden_size]`, `ids` is
-    /// `Int32 [W]`, and `drafts[j]` is lane `j`'s speculative cache after its
-    /// anchor row (for subsequent neural draft steps `1..depth`).
-    pub(in super::super) fn draft_step_greedy_window_batch(
+    /// Shares ONE set of `blk.{L}` projection and MoE (`metal_fused_router` +
+    /// `rows::routed_shared_experts`) weight reads across all `W` lanes, while
+    /// advancing each lane's flat draft KV cache at its own position and length.
+    /// When `device_tokens` is `Some(ids_w)`, every lane must have `tokens.len() == 1`
+    /// (`history == 0`) and `ids_w` must be 1-D `[W]`, embedding directly on GPU
+    /// via [`Self::embed_tokens_device`]. Returns lazy `(next_hidden_cat, mixed, drafts)`
+    /// where `next_hidden_cat` is `[1, W, hc_count * hidden_size]`, `mixed` is
+    /// `[1, W, hidden_size]`, and `drafts[j]` is lane `j`'s speculative cache.
+    pub(in super::super) fn draft_step_mixed_window_batch(
         &mut self,
         lanes: &mut [InlineMtpBatchLane<'_>],
+        device_tokens: Option<&MxArray>,
     ) -> Result<(MxArray, MxArray, Vec<LayerCache>)> {
         let Some(block) = self.weights.inline_mtp_block else {
             return Err(Error::from_reason(
@@ -569,6 +645,18 @@ impl Decoder {
             return Err(Error::from_reason(
                 "Qwen4 batched inline MTP requires at least 2 lanes",
             ));
+        }
+        if let Some(ids_w) = device_tokens {
+            if ids_w.ndim()? != 1 || ids_w.shape_at(0)? as usize != lanes.len() {
+                return Err(Error::from_reason(
+                    "Qwen4 batched inline MTP device tokens shape mismatch",
+                ));
+            }
+            if lanes.iter().any(|l| l.tokens.len() != 1) {
+                return Err(Error::from_reason(
+                    "Qwen4 batched inline MTP device tokens require history == 0 per lane",
+                ));
+            }
         }
         let mut total_rows = 0usize;
         for lane in lanes.iter_mut() {
@@ -604,14 +692,24 @@ impl Decoder {
             ));
         }
         self.check_cancelled()?;
-        let mut all_tokens = Vec::with_capacity(total_rows);
         let mut hidden_parts = Vec::with_capacity(lanes.len());
         for lane in lanes.iter() {
-            all_tokens.extend_from_slice(&lane.tokens);
             hidden_parts.push(lane.hidden.clone());
         }
         let all_hidden = concatenate_hidden_axis1(&hidden_parts)?;
-        let embedding = self.embed_tokens(&all_tokens)?;
+        let embedding = if let Some(ids_w) = device_tokens {
+            self.embed_tokens_device(ids_w)?.ok_or_else(|| {
+                Error::from_reason(
+                    "Qwen4 batched inline MTP device embedding requires a resident row bank",
+                )
+            })?
+        } else {
+            let mut all_tokens = Vec::with_capacity(total_rows);
+            for lane in lanes.iter() {
+                all_tokens.extend_from_slice(&lane.tokens);
+            }
+            self.embed_tokens(&all_tokens)?
+        };
 
         let pages = self.paged.take();
         let ssd = self.ssd_kv.take();
@@ -751,9 +849,20 @@ impl Decoder {
         self.paged = pages;
         self.ssd_kv = ssd;
         self.position_override = old_position;
-        let (next_hidden_cat, mixed, draft_caches) = result?;
+        result
+    }
+
+    /// Batched greedy inline MTP draft step across `W >= 2` concurrent lanes
+    /// with optional on-device `device_tokens` (`[W]`).
+    pub(in super::super) fn draft_step_greedy_window_batch_with_device(
+        &mut self,
+        lanes: &mut [InlineMtpBatchLane<'_>],
+        device_tokens: Option<&MxArray>,
+    ) -> Result<(MxArray, MxArray, Vec<LayerCache>)> {
+        let (next_hidden_cat, mixed, draft_caches) =
+            self.draft_step_mixed_window_batch(lanes, device_tokens)?;
         let ids = if let Some(ids) = self.lm_head_greedy(&mixed)? {
-            ids
+            ids.reshape(&[lanes.len() as i64])?
         } else {
             self.linear(&mixed, "lm_head.weight", "output.weight")?
                 .argmax(-1, None)?
@@ -762,10 +871,38 @@ impl Decoder {
         };
         Ok((next_hidden_cat, ids, draft_caches))
     }
+
+    /// Batched greedy inline MTP draft step across `W >= 2` concurrent lanes.
+    pub(in super::super) fn draft_step_greedy_window_batch(
+        &mut self,
+        lanes: &mut [InlineMtpBatchLane<'_>],
+    ) -> Result<(MxArray, MxArray, Vec<LayerCache>)> {
+        self.draft_step_greedy_window_batch_with_device(lanes, None)
+    }
+
+    /// Batched logits inline MTP draft step across `W >= 2` concurrent lanes
+    /// (for sampled or mixed greedy+sampled waves), sharing ONE `blk.{L}` +
+    /// `lm_head` pass across all `W` lanes. Returns `(next_hidden_cat [1, W, 4H],
+    /// logits [1, W, V], draft_caches)`.
+    pub(in super::super) fn draft_step_logits_window_batch(
+        &mut self,
+        lanes: &mut [InlineMtpBatchLane<'_>],
+        device_tokens: Option<&MxArray>,
+    ) -> Result<(MxArray, MxArray, Vec<LayerCache>)> {
+        let (next_hidden_cat, mixed, draft_caches) =
+            self.draft_step_mixed_window_batch(lanes, device_tokens)?;
+        let logits = self.linear(&mixed, "lm_head.weight", "output.weight")?;
+        Ok((next_hidden_cat, logits, draft_caches))
+    }
+}
+
+enum DraftTokenInput<'a> {
+    Host(&'a [u32]),
+    Device(&'a MxArray),
 }
 
 /// One lane's input window and flat draft cache for
-/// [`Decoder::draft_step_greedy_window_batch`].
+/// [`Decoder::draft_step_mixed_window_batch`].
 pub(in super::super) struct InlineMtpBatchLane<'a> {
     pub hidden: MxArray,
     pub tokens: Vec<u32>,

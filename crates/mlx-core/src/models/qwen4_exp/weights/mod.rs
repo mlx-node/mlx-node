@@ -2833,7 +2833,12 @@ impl Store {
         } else {
             ple_pool::default_ple_cache_mb()
         };
-        let pool = match ple_pool::PlePool::new_with_cache_mb(workers, cache_mb) {
+        let stats = Some(Arc::clone(&self.lookup));
+        let pool = match ple_pool::PlePool::new_with_cache_mb_and_stats(
+            workers,
+            cache_mb,
+            stats.clone(),
+        ) {
             Ok(pool) => Arc::new(pool),
             Err(spawn_err) if workers > 0 => {
                 tracing::warn!(
@@ -2842,7 +2847,10 @@ impl Store {
                     error = %spawn_err,
                     "PLE worker pool spawn failed; falling back to calling-thread inline decode"
                 );
-                Arc::new(ple_pool::PlePool::new_with_cache_mb(0, cache_mb).map_err(err)?)
+                Arc::new(
+                    ple_pool::PlePool::new_with_cache_mb_and_stats(0, cache_mb, stats)
+                        .map_err(err)?,
+                )
             }
             Err(spawn_err) => return Err(err(spawn_err)),
         };

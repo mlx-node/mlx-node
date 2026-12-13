@@ -407,7 +407,17 @@ impl Decoder {
                     }
                 }
             }
-            let should_submit = self.verify_lanes_should_submit(i, direct_metal, direct_cuda);
+            let ple_ready = match pending_ple.as_ref() {
+                Some(batch) if batch.has_layer(i + 1) => !batch.has_unfinished_for_layer(i + 1),
+                _ => self.weights.pinned_ple_bytes() > 0,
+            };
+            let should_submit = Self::verify_lanes_should_submit_for_ple(
+                layers,
+                i,
+                direct_metal,
+                direct_cuda,
+                ple_ready,
+            );
             if should_submit {
                 if let Some(ref normed) = carried_normed {
                     let extra = Self::carried_hc_prologue_arrays(normed);
@@ -1862,7 +1872,17 @@ impl Decoder {
                     }
                 }
             }
-            let should_submit = self.verify_lanes_should_submit(i, direct_metal, direct_cuda);
+            let ple_ready = match pending_ple.as_ref() {
+                Some(batch) if batch.has_layer(i + 1) => !batch.has_unfinished_for_layer(i + 1),
+                _ => self.weights.pinned_ple_bytes() > 0,
+            };
+            let should_submit = Self::verify_lanes_should_submit_for_ple(
+                layers,
+                i,
+                direct_metal,
+                direct_cuda,
+                ple_ready,
+            );
             if should_submit {
                 if let Some(ref normed) = carried_normed {
                     let extra = Self::carried_hc_prologue_arrays(normed);

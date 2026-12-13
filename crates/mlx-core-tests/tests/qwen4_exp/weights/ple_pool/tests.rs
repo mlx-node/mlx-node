@@ -4472,3 +4472,467 @@ fn post_pin_load_plan_waits_for_critical_pressure_pass_before_first_slot_take() 
         registered_base
     );
 }
+
+#[test]
+fn ple_pool_prefill_bypass_preserves_warm_decode_rows_and_populates_small_batches() {
+    let rows = 5_000usize;
+    let width = PLE_ROW_CACHE_WIDTH;
+    let offset = 64usize;
+    let (raw, row_bytes) = build_synthetic_table(InlinePleFormat::Q8_0, rows, width, offset);
+    let tmp = TempBin::new(&raw);
+    let file = Arc::new(File::open(&tmp.path).unwrap());
+    let table = TableIdentity {
+        path: tmp.path.clone(),
+        table_offset: offset as u64,
+        format: InlinePleFormat::Q8_0,
+        width,
+        row_bytes,
+    };
+
+    // 1 MiB PleRowCache holds 4,096 rows total (64 shards * 8 sets * 8 ways).
+    let pool = PlePool::new_with_cache_mb(2, 1).unwrap();
+    assert_eq!(pool.row_cache_capacity_rows(), 4096);
+
+    // 1. Warm 32 rows at Decode priority -> populates PleRowCache.
+    let warm_ids: Vec<usize> = (0..32).collect();
+    let warm_handle = pool
+        .submit_decode_with_priority(
+            Arc::clone(&file),
+            table.clone(),
+            &warm_ids,
+            PleDecodePriority::Decode,
+        )
+        .unwrap();
+    assert_eq!(warm_handle.misses(), 32);
+    let warm_got = warm_handle.join().unwrap();
+    assert_eq!(
+        warm_got,
+        reference_decode(
+            InlinePleFormat::Q8_0,
+            &raw,
+            offset,
+            row_bytes,
+            width,
+            &warm_ids
+        )
+    );
+    let warm_recheck = pool
+        .submit_decode_with_priority(
+            Arc::clone(&file),
+            table.clone(),
+            &warm_ids,
+            PleDecodePriority::Decode,
+        )
+        .unwrap();
+    assert!(warm_recheck.is_done());
+    assert_eq!(warm_recheck.misses(), 0);
+    assert_eq!(warm_recheck.join().unwrap(), warm_got);
+
+    // 2. Large cold Prefill batch (4,500 misses > PLE_PREFILL_CACHE_INSERT_MAX_MISSES
+    //    and larger than the entire 4,096-row cache!) must bypass PleRowCache::insert
+    //    and NOT evict warm Decode rows.
+    let large_prefill: Vec<usize> = (500..5000).collect();
+    assert!(large_prefill.len() > PLE_PREFILL_CACHE_INSERT_MAX_MISSES);
+    let prefill_handle = pool
+        .submit_decode_with_priority(
+            Arc::clone(&file),
+            table.clone(),
+            &large_prefill,
+            PleDecodePriority::Prefill,
+        )
+        .unwrap();
+    assert_eq!(prefill_handle.misses(), large_prefill.len());
+    let prefill_got = prefill_handle.join().unwrap();
+    assert_eq!(
+        prefill_got,
+        reference_decode(
+            InlinePleFormat::Q8_0,
+            &raw,
+            offset,
+            row_bytes,
+            width,
+            &large_prefill
+        )
+    );
+    assert_eq!(
+        pool.row_cache_evictions(),
+        0,
+        "large Prefill batch (>512 misses) must bypass PleRowCache writes with 0 evictions"
+    );
+
+    // Every warm Decode row must still be an instant 100% cache hit.
+    let warm_after = pool
+        .submit_decode_with_priority(
+            Arc::clone(&file),
+            table.clone(),
+            &warm_ids,
+            PleDecodePriority::Decode,
+        )
+        .unwrap();
+    assert!(
+        warm_after.is_done(),
+        "warm Decode rows must survive large Prefill chunk"
+    );
+    assert_eq!(warm_after.misses(), 0);
+    assert_eq!(warm_after.join().unwrap(), warm_got);
+
+    // Large Prefill still probes PleRowCache::get for warm hits while bypassing
+    // inserts for its >512 cold misses.
+    let mut mixed_prefill: Vec<usize> = warm_ids.clone();
+    mixed_prefill.extend(1000..1600);
+    let mixed_handle = pool
+        .submit_decode_with_priority(
+            Arc::clone(&file),
+            table.clone(),
+            &mixed_prefill,
+            PleDecodePriority::Prefill,
+        )
+        .unwrap();
+    assert_eq!(
+        mixed_handle.misses(),
+        600,
+        "large Prefill must serve warm hits from PleRowCache and only miss cold rows"
+    );
+    assert_eq!(
+        mixed_handle.join().unwrap(),
+        reference_decode(
+            InlinePleFormat::Q8_0,
+            &raw,
+            offset,
+            row_bytes,
+            width,
+            &mixed_prefill
+        )
+    );
+    assert_eq!(pool.row_cache_evictions(), 0);
+
+    // 3. Small Prefill batch (<= 512 misses) MUST still populate PleRowCache.
+    let small_prefill: Vec<usize> = (100..228).collect();
+    assert!(small_prefill.len() <= PLE_PREFILL_CACHE_INSERT_MAX_MISSES);
+    let small_h1 = pool
+        .submit_decode_with_priority(
+            Arc::clone(&file),
+            table.clone(),
+            &small_prefill,
+            PleDecodePriority::Prefill,
+        )
+        .unwrap();
+    assert_eq!(small_h1.misses(), small_prefill.len());
+    let small_got = small_h1.join().unwrap();
+    let small_h2 = pool
+        .submit_decode_with_priority(
+            Arc::clone(&file),
+            table,
+            &small_prefill,
+            PleDecodePriority::Decode,
+        )
+        .unwrap();
+    assert!(
+        small_h2.is_done(),
+        "small Prefill batch (<=512 misses) must populate PleRowCache"
+    );
+    assert_eq!(small_h2.misses(), 0);
+    assert_eq!(small_h2.join().unwrap(), small_got);
+}
+
+#[test]
+fn ple_pool_decode_priority_preempts_inflight_prefill_without_starvation() {
+    let _pin_lock = crate::support::PINNED_PLE_TEST_LOCK
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    // Space sampled rows by 300 rows (300 * 136 B = 40.8 KiB > 32 KiB coalesce
+    // gap) so the Prefill job spans 64 distinct I/O units and yields cleanly
+    // between spans on a single worker when Decode jobs arrive.
+    let stride = 300usize;
+    let num_spans = 64usize;
+    let rows = stride * num_spans + 32;
+    let width = PLE_ROW_CACHE_WIDTH;
+    let offset = 64usize;
+    let (raw, row_bytes) = build_synthetic_table(InlinePleFormat::Q8_0, rows, width, offset);
+    let tmp = TempBin::new(&raw);
+    let file = Arc::new(File::open(&tmp.path).unwrap());
+    let table = TableIdentity {
+        path: tmp.path.clone(),
+        table_offset: offset as u64,
+        format: InlinePleFormat::Q8_0,
+        width,
+        row_bytes,
+    };
+
+    let prefill_ids: Vec<usize> = (0..num_spans).map(|k| k * stride).collect();
+    let decode_ids_a: Vec<usize> = vec![1, 2, 3, 4, 5, 6, 7, 8];
+    let decode_ids_b: Vec<usize> = vec![10, 11, 12, 13, 14, 15, 16, 17];
+
+    // Single-worker pool with 0 MiB cache so every batch executes real disk spans.
+    let pool = PlePool::new_with_cache_mb(1, 0).unwrap();
+
+    let prefill_handle = pool
+        .submit_decode_with_priority(
+            Arc::clone(&file),
+            table.clone(),
+            &prefill_ids,
+            PleDecodePriority::Prefill,
+        )
+        .unwrap();
+    let decode_handle_a = pool
+        .submit_decode_with_priority(
+            Arc::clone(&file),
+            table.clone(),
+            &decode_ids_a,
+            PleDecodePriority::Decode,
+        )
+        .unwrap();
+    let decode_handle_b = pool
+        .submit_decode_with_priority(
+            Arc::clone(&file),
+            table.clone(),
+            &decode_ids_b,
+            PleDecodePriority::Decode,
+        )
+        .unwrap();
+
+    assert_eq!(
+        decode_handle_a.join().unwrap(),
+        reference_decode(
+            InlinePleFormat::Q8_0,
+            &raw,
+            offset,
+            row_bytes,
+            width,
+            &decode_ids_a
+        )
+    );
+    assert_eq!(
+        decode_handle_b.join().unwrap(),
+        reference_decode(
+            InlinePleFormat::Q8_0,
+            &raw,
+            offset,
+            row_bytes,
+            width,
+            &decode_ids_b
+        )
+    );
+
+    // Wait for the worker itself to finish the yielded Prefill job (without
+    // relying on `join()`'s inline work-stealing) to prove zero lost wakeups
+    // and zero starvation after `high` drains.
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while !prefill_handle.is_done() && Instant::now() < deadline {
+        thread::sleep(Duration::from_millis(1));
+    }
+    assert!(
+        prefill_handle.is_done(),
+        "worker must automatically resume and finish normal Prefill job after high Decode drains"
+    );
+    assert_eq!(
+        prefill_handle.join().unwrap(),
+        reference_decode(
+            InlinePleFormat::Q8_0,
+            &raw,
+            offset,
+            row_bytes,
+            width,
+            &prefill_ids
+        )
+    );
+
+    // Same priority + non-starvation check for parallel pinned chunks (>64 unique rows).
+    let pinned = Arc::new(
+        PinnedPleTable::load_from_file(
+            &file,
+            tmp.path.clone(),
+            offset as u64,
+            InlinePleFormat::Q8_0,
+            width,
+            row_bytes,
+            rows,
+        )
+        .unwrap(),
+    );
+    let pinned_prefill_ids: Vec<usize> = (0..512).collect();
+    let pinned_decode_ids: Vec<usize> = (600..700).collect();
+    let pinned_pf = pool
+        .submit_decode_pinned_with_priority(
+            Arc::clone(&pinned),
+            &pinned_prefill_ids,
+            PleDecodePriority::Prefill,
+        )
+        .unwrap();
+    let pinned_dec = pool
+        .submit_decode_pinned_with_priority(
+            Arc::clone(&pinned),
+            &pinned_decode_ids,
+            PleDecodePriority::Decode,
+        )
+        .unwrap();
+    assert_eq!(pinned_pf.misses(), 0);
+    assert_eq!(pinned_dec.misses(), 0);
+    assert_eq!(
+        pinned_dec.join().unwrap(),
+        reference_decode(
+            InlinePleFormat::Q8_0,
+            &raw,
+            offset,
+            row_bytes,
+            width,
+            &pinned_decode_ids
+        )
+    );
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while !pinned_pf.is_done() && Instant::now() < deadline {
+        thread::sleep(Duration::from_millis(1));
+    }
+    assert!(
+        pinned_pf.is_done(),
+        "worker must resume normal pinned Prefill job after high pinned Decode drains"
+    );
+    assert_eq!(
+        pinned_pf.join().unwrap(),
+        reference_decode(
+            InlinePleFormat::Q8_0,
+            &raw,
+            offset,
+            row_bytes,
+            width,
+            &pinned_prefill_ids
+        )
+    );
+}
+
+#[test]
+fn ple_pool_telemetry_misses_evictions_and_lookup_stats_accounting() {
+    use mlx_core::models::qwen4_exp::weights::LookupStats;
+    let _pin_lock = crate::support::PINNED_PLE_TEST_LOCK
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+
+    // 1. PleRowCache CLOCK replacement & evict_to(0) eviction accounting.
+    let cache_stats = Arc::new(LookupStats::default());
+    let cache = PleRowCache::with_sets_per_shard_and_stats(1, Some(Arc::clone(&cache_stats)));
+    let dummy = dummy_table(
+        "/tmp/evict_stats.gguf",
+        0,
+        InlinePleFormat::Q8_0,
+        PLE_ROW_CACHE_WIDTH,
+    );
+    let tid = cache.register_table(&dummy);
+    let row_decoded_bytes = (PLE_ROW_CACHE_WIDTH * std::mem::size_of::<u16>()) as u64;
+
+    let mut same_set = Vec::new();
+    let mut cand = 0usize;
+    while same_set.len() < PLE_ROW_CACHE_WAYS + 2 {
+        let (shard, set) = cache.locate_for_test(tid, cand as u32);
+        if shard == 0 && set == 0 {
+            same_set.push(cand);
+        }
+        cand += 1;
+    }
+
+    // Filling empty ways must record 0 evictions.
+    for (idx, &row_id) in same_set[..PLE_ROW_CACHE_WAYS].iter().enumerate() {
+        cache.insert(tid, row_id, &make_row((idx + 1) as u16));
+    }
+    assert_eq!(cache.evictions(), 0);
+    assert_eq!(cache.evicted_bytes(), 0);
+    assert_eq!(cache_stats.evicted_rows(), 0);
+    assert_eq!(cache_stats.evicted_row_bytes(), 0);
+
+    // Updating an existing key in place must record 0 evictions.
+    cache.insert(tid, same_set[0], &make_row(100));
+    assert_eq!(cache.evictions(), 0);
+    assert_eq!(cache_stats.evicted_rows(), 0);
+
+    // Replacing 2 occupied ways via CLOCK must record exactly 2 evictions.
+    cache.insert(tid, same_set[PLE_ROW_CACHE_WAYS], &make_row(200));
+    cache.insert(tid, same_set[PLE_ROW_CACHE_WAYS + 1], &make_row(201));
+    assert_eq!(cache.evictions(), 2);
+    assert_eq!(cache.evicted_bytes(), 2 * row_decoded_bytes);
+    assert_eq!(cache_stats.evicted_rows(), 2);
+    assert_eq!(cache_stats.evicted_row_bytes(), 2 * row_decoded_bytes);
+
+    // evict_to(0) drops the 8 remaining occupied rows in shard 0.
+    let freed = cache.evict_to(0);
+    assert!(freed > 0);
+    let total_evicted = (2 + PLE_ROW_CACHE_WAYS) as u64;
+    assert_eq!(cache.evictions(), total_evicted);
+    assert_eq!(cache.evicted_bytes(), total_evicted * row_decoded_bytes);
+    assert_eq!(cache_stats.evicted_rows(), total_evicted);
+    assert_eq!(
+        cache_stats.evicted_row_bytes(),
+        total_evicted * row_decoded_bytes
+    );
+
+    // 2. PlePool hits/misses/evictions + pinned 0-miss invariant.
+    let width = PLE_ROW_CACHE_WIDTH;
+    let total_rows = 256usize;
+    let offset = 64usize;
+    let (raw, row_bytes) = build_synthetic_table(InlinePleFormat::Iq4Nl, total_rows, width, offset);
+    let tmp = TempBin::new(&raw);
+    let file = Arc::new(File::open(&tmp.path).unwrap());
+    let table = TableIdentity {
+        path: tmp.path.clone(),
+        table_offset: offset as u64,
+        format: InlinePleFormat::Iq4Nl,
+        width,
+        row_bytes,
+    };
+
+    let pool_stats = Arc::new(LookupStats::default());
+    let pool = PlePool::new_with_cache_mb_and_stats(2, 1, Some(Arc::clone(&pool_stats))).unwrap();
+
+    // 10 requested rows with 6 unique IDs -> 6 misses, 0 hits.
+    let ids = vec![3usize, 17, 3, 42, 99, 17, 0, 200, 42, 3];
+    let h1 = pool
+        .submit_decode(Arc::clone(&file), table.clone(), &ids)
+        .unwrap();
+    assert_eq!(h1.misses(), 6);
+    let _ = h1.join().unwrap();
+    assert_eq!(pool.misses(), 6);
+    assert_eq!(pool.hits(), 0);
+
+    // Warm repeat -> 0 misses, 6 unique hits, synchronous completion.
+    let h2 = pool
+        .submit_decode(Arc::clone(&file), table.clone(), &ids)
+        .unwrap();
+    assert!(h2.is_done());
+    assert_eq!(h2.misses(), 0);
+    let _ = h2.join().unwrap();
+    assert_eq!(pool.misses(), 6);
+    assert_eq!(pool.hits(), 6);
+
+    // Pressure eviction records the 6 resident rows in both PleRowCache and LookupStats.
+    assert!(pool.evict_to(0) > 0);
+    assert_eq!(pool.row_cache_evictions(), 6);
+    assert_eq!(pool.row_cache_evicted_bytes(), 6 * row_decoded_bytes);
+    assert_eq!(pool_stats.evicted_rows(), 6);
+    assert_eq!(pool_stats.evicted_row_bytes(), 6 * row_decoded_bytes);
+
+    // Pinned table lookups (both sync <=64 and async >64) always report 0 misses
+    // and never touch eviction counters.
+    let pinned = Arc::new(
+        PinnedPleTable::load_from_file(
+            &file,
+            tmp.path.clone(),
+            offset as u64,
+            InlinePleFormat::Iq4Nl,
+            width,
+            row_bytes,
+            total_rows,
+        )
+        .unwrap(),
+    );
+    let p_sync = pool
+        .submit_decode_pinned(Arc::clone(&pinned), &ids)
+        .unwrap();
+    assert_eq!(p_sync.misses(), 0);
+    let _ = p_sync.join().unwrap();
+    let many: Vec<usize> = (0..128).collect();
+    let p_async = pool
+        .submit_decode_pinned_with_priority(Arc::clone(&pinned), &many, PleDecodePriority::Prefill)
+        .unwrap();
+    assert_eq!(p_async.misses(), 0);
+    let _ = p_async.join().unwrap();
+    assert_eq!(pool.misses(), 6);
+    assert_eq!(pool_stats.evicted_rows(), 6);
+}
