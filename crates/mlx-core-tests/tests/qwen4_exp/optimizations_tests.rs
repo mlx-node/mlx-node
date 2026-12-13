@@ -7080,6 +7080,11 @@ fn wave2_metal_tree_deferred_gdn_inplace_donation_abort_and_quarantine() {
             ("greedy_readback", 0.0f64, None),
             ("sampled_readback", 0.7f64, Some(32i32)),
         ] {
+            if temperature > 0.0 && !unsafe { mlx_sys::mlx_dflash2_sampled_tree_supported() } {
+                // Paravirtualized macOS CI GPUs lack Apple7 family support required by
+                // `dflash2_rows_tree_select`, so sampled solo tree declines there.
+                continue;
+            }
             let mut tested = make_direct_solo_tree_inner();
             assert!(
                 tested.decoder.metal_tree_capable(),
@@ -7320,6 +7325,11 @@ fn wave2_metal_solo_tree_healthy_commit_runs_single_checked_gpu_sync() {
             ("greedy_solo_tree", 0.0f64, None),
             ("sampled_solo_tree", 0.7f64, Some(32i32)),
         ] {
+            if temperature > 0.0 && !unsafe { mlx_sys::mlx_dflash2_sampled_tree_supported() } {
+                // Paravirtualized macOS CI GPUs lack Apple7 family support required by
+                // `dflash2_rows_tree_select`, so sampled solo tree declines there.
+                continue;
+            }
             let mut tested = make_direct_solo_tree_inner();
             assert!(tested.decoder.metal_tree_capable());
             let cfg = tested.decoder.config.clone();
