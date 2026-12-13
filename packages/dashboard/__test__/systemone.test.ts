@@ -172,7 +172,12 @@ describe('catalogWithState category propagation', () => {
       'Brooooooklyn/Clairic-GGUF',
       'ggml-org/Clef-Flash-GGUF',
       'ggml-org/Clef-GGUF',
-      'Cloudflare/clef-2',
+      'Brooooooklyn/Clef-2-GGUF',
+    ]);
+    const clef2 = systemOne.find((item) => item.label === 'Clef-2 (35B-A3B)');
+    expect(clef2?.builds.map((build) => [build.id, build.slug, build.sizeGb])).toEqual([
+      ['UD-Q6_K', 'clef-2-gguf-ud-q6_k', 51.1],
+      ['UD-Q4_K_XL', 'clef-2-gguf', 36.8],
     ]);
     for (const item of items) {
       expect(item.category === 'chat' || item.category === 'systemone').toBe(true);
@@ -560,5 +565,81 @@ describe('SystemOneService', () => {
       omitted: true,
     });
     expect(SYSTEMONE_HISTORY_LIMIT).toBe(30);
+  });
+
+  it('honors endpoint model.images for endpoint-only decision models and falls back by modelType when omitted', async () => {
+    const endpoint: InferenceEndpoint = {
+      version: 1,
+      pid: process.pid,
+      url: 'http://127.0.0.1:9999',
+      token: 'tok',
+      models: [
+        {
+          name: 'clef-2-remote',
+          path: '/remote/clef-2',
+          base: 'clef-2',
+          variant: 'BF16',
+          format: 'mlx',
+          modelType: 'clef',
+          kind: 'decision',
+          images: true,
+        },
+        {
+          name: 'clef-text-remote',
+          path: '/remote/clef-text',
+          base: 'clef',
+          variant: 'Q8_0',
+          format: 'gguf',
+          modelType: 'clef',
+          kind: 'decision',
+          images: false,
+        },
+        {
+          name: 'clef-unspecified-remote',
+          path: '/remote/clef-unspecified',
+          base: 'clef',
+          variant: 'Q8_0',
+          format: 'gguf',
+          modelType: 'clef',
+          kind: 'decision',
+        },
+        {
+          name: 'clairic-text-only-remote',
+          path: '/remote/clairic-text-only',
+          base: 'clairic',
+          variant: 'UD-Q4_K_XL',
+          format: 'gguf',
+          modelType: 'clairic',
+          kind: 'decision',
+          images: false,
+        },
+        {
+          name: 'clairic-unspecified-remote',
+          path: '/remote/clairic-unspecified',
+          base: 'clairic',
+          variant: 'UD-Q4_K_XL',
+          format: 'gguf',
+          modelType: 'clairic',
+          kind: 'decision',
+        },
+      ],
+    };
+
+    const service = new SystemOneService({
+      modelsDir,
+      readEndpoint: async () => endpoint,
+      historyPath,
+    });
+    try {
+      const state = await service.state();
+      const byId = new Map(state.models.map((m) => [m.id, m.supportsImages]));
+      expect(byId.get('clef-2-remote')).toBe(true);
+      expect(byId.get('clef-text-remote')).toBe(false);
+      expect(byId.get('clef-unspecified-remote')).toBe(false);
+      expect(byId.get('clairic-text-only-remote')).toBe(false);
+      expect(byId.get('clairic-unspecified-remote')).toBe(true);
+    } finally {
+      await service.close();
+    }
   });
 });

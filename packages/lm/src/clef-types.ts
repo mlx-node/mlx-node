@@ -31,6 +31,8 @@ export interface DecisionModel {
   dispose?(): Promise<void>;
   /** Raw JSON retains the caller's question ordering. */
   decideRaw(request: string, options?: { signal?: AbortSignal }): Promise<ClefResult>;
+  /** @internal Dispatch a request already parsed and validated by the caller. */
+  decideValidated?(raw: string, request: ClefRequest, options?: { signal?: AbortSignal }): Promise<ClefResult>;
 }
 export interface ClefNativeResult {
   input_tokens: number;
@@ -85,18 +87,18 @@ export function validateClefRequest(body: unknown): asserts body is ClefRequest 
     throw new Error('state and a questions object are required');
   if (Object.keys(body).some((k) => !['state', 'questions', 'model', 'images'].includes(k)))
     throw new Error('Unsupported CLEF field');
-  if (Object.hasOwn(body, 'images')) {
+  if (body.images !== undefined) {
     if (!Array.isArray(body.images) || body.images.length < 1 || body.images.length > 4)
       throw new Error('Supply 1 to 4 images');
     for (const image of body.images) {
-      if (typeof image === 'string' && /^data:image\/(png|jpe?g|webp);base64,.+/i.test(image)) continue;
+      if (typeof image === 'string' && /^data:image\/(png|jpe?g|webp);base64,.+/is.test(image)) continue;
       if (
         !object(image) ||
         Object.keys(image).some((k) => !['base64', 'content_type', 'rotation'].includes(k)) ||
         typeof image.base64 !== 'string' ||
         !image.base64 ||
         typeof image.content_type !== 'string' ||
-        !['image/jpeg', 'image/jpg', 'image/png', 'image/webp'].includes(image.content_type) ||
+        !['image/jpeg', 'image/jpg', 'image/png', 'image/webp'].includes(image.content_type.toLowerCase()) ||
         (image.rotation !== undefined &&
           (typeof image.rotation !== 'number' || ![0, 90, 180, 270].includes(image.rotation)))
       ) {

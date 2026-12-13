@@ -28,6 +28,16 @@ use crate::utils::gguf::{
 use crate::utils::gguf_read::ReadAt;
 
 mod cpu;
+#[cfg(feature = "test-hooks")]
+#[doc(hidden)]
+pub fn decode_kquant_cpu_for_test(
+    ty: GgufTensorType,
+    bytes: &[u8],
+    rows: usize,
+    width: usize,
+) -> Result<Option<Weight>> {
+    cpu::decode(ty, bytes, rows, width)
+}
 pub mod expert_slots;
 pub mod linear;
 pub mod lookup;

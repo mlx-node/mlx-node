@@ -112,17 +112,23 @@ function classifySystemOneModel(model: SystemOneModelInfo): { base: string; vari
     ['clef flash', 'CLEF Flash'],
     ['clef-2', 'Clef-2'],
     ['clef_2', 'Clef-2'],
+    ['clef 2', 'Clef-2'],
     ['clef', 'CLEF'],
   ];
+
+  const fallbackVariant =
+    typeof model.variant === 'string' && model.variant.trim() !== ''
+      ? model.variant.trim()
+      : model.format.toUpperCase();
 
   for (const [prefix, base] of families) {
     if (matchesPrefixToken(lower, prefix)) {
       const rest = stripLeadingSeparators(raw.slice(prefix.length));
-      return { base, variant: rest.length > 0 ? rest : 'BF16' };
+      return { base, variant: rest.length > 0 ? rest : fallbackVariant };
     }
   }
 
-  return { base: raw || model.id, variant: model.format.toUpperCase() };
+  return { base: raw || model.id, variant: fallbackVariant };
 }
 
 function formatContextFact(contextWindow: number): string | null {
@@ -285,10 +291,14 @@ function isOmittedStringPlaceholder(value: string): boolean {
  * Large attachments stripped by history sanitization are counted in `omittedCount`
  * so callers can inform the user without leaving unrelated draft files behind.
  */
-export function restoreHistoryMedia(request: Record<string, unknown>): {
+export function restoreHistoryMedia(
+  request: Record<string, unknown>,
+  options: { allowPdf?: boolean } = {},
+): {
   attachments: MediaAttachment[];
   omittedCount: number;
 } {
+  const allowPdf = options.allowPdf !== false;
   const attachments: MediaAttachment[] = [];
   let omittedCount = 0;
 
@@ -307,6 +317,7 @@ export function restoreHistoryMedia(request: Record<string, unknown>): {
         }
         const parsed = parseDataUrl(item);
         if (parsed !== null) {
+          if (!allowPdf && parsed.contentType.toLowerCase() === 'application/pdf') continue;
           attachments.push({
             id: nextDraftId(kind),
             name: defaultName,
@@ -330,6 +341,7 @@ export function restoreHistoryMedia(request: Record<string, unknown>): {
       if (typeof item.base64 === 'string' && item.base64.length > 0) {
         const contentType =
           typeof item.content_type === 'string' && item.content_type.length > 0 ? item.content_type : defaultMime;
+        if (!allowPdf && contentType.toLowerCase() === 'application/pdf') continue;
         const name = typeof item.name === 'string' && item.name.length > 0 ? item.name : defaultName;
         attachments.push({
           id: nextDraftId(kind),
@@ -346,7 +358,7 @@ export function restoreHistoryMedia(request: Record<string, unknown>): {
   };
 
   ingest(request.images, 'image');
-  ingest(request.documents, 'pdf');
+  if (allowPdf) ingest(request.documents, 'pdf');
 
   return { attachments, omittedCount };
 }

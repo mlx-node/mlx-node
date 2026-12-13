@@ -25,6 +25,7 @@ import { handleModels } from '../src/api/handlers/models.js';
 import { type CatalogBuildItem, catalogWithState, heldByOtherBuild } from '../src/catalog.js';
 import {
   DOWNLOAD_COMPLETE_MARKER,
+  catalogFolderModel,
   defaultModelsDir,
   deleteLocalModel,
   discoverLocalModels,
@@ -1842,11 +1843,59 @@ describe('isWeightFile — companion GGUFs (projector, calibration, draft, MTP) 
     expect(isWeightFile('mtp-gemma-4-26B-A4B-it.gguf')).toBe(false);
     expect(isWeightFile('MTP/mtp-Qwen3.8-27B-Q4_0.gguf')).toBe(false);
 
+    // Decision head sidecars are never standalone model backbone weights.
+    expect(isWeightFile('joint_head.safetensors')).toBe(false);
+    expect(isWeightFile('sub/joint_head.safetensors')).toBe(false);
+    expect(isWeightFile('clair_head.safetensors')).toBe(false);
+    expect(isWeightFile('CLAIR_HEAD.SAFETENSORS')).toBe(false);
+
     // The real targets and non-GGUF weights stay payloads.
     expect(isWeightFile('gemma-4-26B-A4B-it-UD-Q4_K_XL.gguf')).toBe(true);
     expect(isWeightFile('Qwen3.8-27B-UD-Q4_K_XL.gguf')).toBe(true);
+    expect(isWeightFile('UD-Q6_K/Clef-2-UD-Q6_K-00001-of-00002.gguf')).toBe(true);
     expect(isWeightFile('model.safetensors')).toBe(true);
+    expect(isWeightFile('model-00001-of-00004.safetensors')).toBe(true);
     expect(isWeightFile('model.pdiparams')).toBe(true);
+  });
+
+  it('isModelInstalled rejects markers listing only config.json and decision head sidecars without backbone weights', () => {
+    const clefHeadOnly = join(modelsDir, 'clef-head-only');
+    mkdirSync(clefHeadOnly, { recursive: true });
+    writeFileSync(join(clefHeadOnly, 'config.json'), JSON.stringify({ model_type: 'qwen4_moe' }));
+    writeFileSync(join(clefHeadOnly, 'joint_head.safetensors'), 'head');
+    writeFileSync(join(clefHeadOnly, 'joint_head_config.json'), '{}');
+    writeFileSync(join(clefHeadOnly, 'tiktoken.model'), 'ranks');
+    writeFileSync(
+      join(clefHeadOnly, DOWNLOAD_COMPLETE_MARKER),
+      JSON.stringify({
+        repo: 'Cloudflare/clef-2',
+        revision: 'a'.repeat(40),
+        files: ['config.json', 'joint_head.safetensors', 'joint_head_config.json', 'tiktoken.model'],
+        scope: 'full',
+        completedAt: '2026-01-01T00:00:00.000Z',
+      }),
+    );
+    expect(isModelInstalled(clefHeadOnly)).toBe(false);
+    expect(isModelPresent(clefHeadOnly)).toBe(false);
+
+    const clairicHeadOnly = join(modelsDir, 'clairic-head-only');
+    mkdirSync(clairicHeadOnly, { recursive: true });
+    writeFileSync(join(clairicHeadOnly, 'config.json'), JSON.stringify({ model_type: 'qwen3_5' }));
+    writeFileSync(join(clairicHeadOnly, 'clair_head.safetensors'), 'head');
+    writeFileSync(join(clairicHeadOnly, 'clair_head_config.json'), '{}');
+    writeFileSync(join(clairicHeadOnly, 'mmproj-BF16.gguf'), 'proj');
+    writeFileSync(
+      join(clairicHeadOnly, DOWNLOAD_COMPLETE_MARKER),
+      JSON.stringify({
+        repo: 'Brooooooklyn/Clairic-Flash-GGUF',
+        revision: 'a'.repeat(40),
+        files: ['config.json', 'clair_head.safetensors', 'clair_head_config.json', 'mmproj-BF16.gguf'],
+        scope: 'full',
+        completedAt: '2026-01-01T00:00:00.000Z',
+      }),
+    );
+    expect(isModelInstalled(clairicHeadOnly)).toBe(false);
+    expect(isModelPresent(clairicHeadOnly)).toBe(false);
   });
 });
 
@@ -2322,5 +2371,76 @@ describe('catalog blocker: what is in the way, measured without following or ope
     });
     expect(isModelPresent(tiedEngrams)).toBe(false);
     expect(ggufBuilds(tiedEngrams, 'qwen4-engram-tie')).toEqual([]);
+  });
+
+  it('supports Clef-2 split GGUF + mmproj + joint_head + tiktoken layouts (2-part and engram)', () => {
+    const CLEF2_CFG = JSON.stringify({
+      model_type: 'qwen4_moe',
+      text_config: { hidden_size: 2048, max_position_embeddings: 262144 },
+      vision_config: { hidden_size: 1152 },
+    });
+    const plant = (name: string, files: Record<string, string>): string => {
+      const dir = join(modelsDir, name);
+      for (const [rel, body] of Object.entries(files)) {
+        mkdirSync(dirname(join(dir, rel)), { recursive: true });
+        writeFileSync(join(dir, rel), body);
+      }
+      return dir;
+    };
+
+    const twoPartDir = plant('clef-2-gguf-q6', {
+      'config.json': CLEF2_CFG,
+      'tokenizer_config.json': '{}',
+      'tiktoken.model': 'ranks',
+      'joint_head.safetensors': 'head',
+      'joint_head_config.json': '{}',
+      'mmproj-BF16.gguf': 'proj',
+      'UD-Q6_K/Clef-2-UD-Q6_K-00001-of-00002.gguf': 's1',
+      'UD-Q6_K/Clef-2-UD-Q6_K-00002-of-00002.gguf': 's2',
+    });
+    expect(isModelPresent(twoPartDir)).toBe(true);
+    expect(catalogFolderModel(twoPartDir, 'clef-2-gguf-q6', 'qwen4_exp', false)).toEqual({
+      configless: false,
+      builds: ['UD-Q6_K'],
+    });
+
+    const engramDir = plant('clef-2-gguf-q4', {
+      'config.json': CLEF2_CFG,
+      'tokenizer_config.json': '{}',
+      'tiktoken.model': 'ranks',
+      'joint_head.safetensors': 'head',
+      'joint_head_config.json': '{}',
+      'mmproj-BF16.gguf': 'proj',
+      'UD-Q4_K_XL/Clef-2-UD-Q4_K_XL-00001-of-00002.gguf': 's1',
+      'engram/Clef-2-engram-Q8_0.gguf_file': 'engram',
+    });
+    expect(isModelPresent(engramDir)).toBe(true);
+    expect(catalogFolderModel(engramDir, 'clef-2-gguf-q4', 'qwen4_exp', false)).toEqual({
+      configless: false,
+      builds: ['UD-Q4_K_XL'],
+    });
+
+    // Incomplete root split GGUF (shard 1 without shard 2 or engram) fails closed.
+    const incompleteRootSplit = plant('clef-2-incomplete-root', {
+      'config.json': CLEF2_CFG,
+      'joint_head.safetensors': 'head',
+      'joint_head_config.json': '{}',
+      'mmproj-BF16.gguf': 'proj',
+      'Clef-2-UD-Q6_K-00001-of-00002.gguf': 's1',
+    });
+    expect(isModelPresent(incompleteRootSplit)).toBe(false);
+    expect(catalogFolderModel(incompleteRootSplit, 'clef-2-incomplete-root', 'qwen4_exp', false)).toBeUndefined();
+
+    const listed = discoverLocalModels(modelsDir, { includeStats: false }).models;
+    expect(listed.find((m) => m.name === 'clef-2-gguf-q6')).toMatchObject({
+      modelType: 'clef',
+      quant: 'UD-Q6_K',
+      contextWindow: 262144,
+    });
+    expect(listed.find((m) => m.name === 'clef-2-gguf-q4')).toMatchObject({
+      modelType: 'clef',
+      quant: 'UD-Q4_K_XL',
+      contextWindow: 262144,
+    });
   });
 });

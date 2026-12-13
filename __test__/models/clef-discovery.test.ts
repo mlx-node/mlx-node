@@ -6,10 +6,83 @@ import { afterEach, expect, it } from 'vite-plus/test';
 
 import { detectModelType } from '../../packages/lm/src/model-detection.js';
 import { discoverLocalChatModels } from '../../packages/lm/src/model-discovery.js';
+
 const dirs: string[] = [];
 afterEach(async () => {
   await Promise.all(dirs.splice(0).map((d) => rm(d, { recursive: true, force: true })));
 });
+
+function ggufStr(text: string): Buffer {
+  const bytes = Buffer.from(text);
+  const len = Buffer.alloc(8);
+  len.writeBigUInt64LE(BigInt(bytes.length));
+  return Buffer.concat([len, bytes]);
+}
+
+function ggufU32(value: number): Buffer {
+  const buf = Buffer.alloc(4);
+  buf.writeUInt32LE(value);
+  return buf;
+}
+
+function ggufU64(value: number | bigint): Buffer {
+  const buf = Buffer.alloc(8);
+  buf.writeBigUInt64LE(BigInt(value));
+  return buf;
+}
+
+function buildGguf(
+  entries: Buffer[],
+  tensors: ReadonlyArray<{ name: string; dims?: number[]; dtype?: number }> = [],
+): Buffer {
+  const header = Buffer.concat([Buffer.from('GGUF'), ggufU32(3), ggufU64(tensors.length), ggufU64(entries.length)]);
+  const tensorBufs = tensors.map(({ name, dims = [4], dtype = 0 }) =>
+    Buffer.concat([ggufStr(name), ggufU32(dims.length), ...dims.map((d) => ggufU64(d)), ggufU32(dtype), ggufU64(0)]),
+  );
+  return Buffer.concat([header, ...entries, ...tensorBufs]);
+}
+
+function kvStr(key: string, value: string): Buffer {
+  return Buffer.concat([ggufStr(key), ggufU32(8), ggufStr(value)]);
+}
+
+function kvU32(key: string, value: number): Buffer {
+  return Buffer.concat([ggufStr(key), ggufU32(4), ggufU32(value)]);
+}
+
+function kvBool(key: string, value: boolean): Buffer {
+  return Buffer.concat([ggufStr(key), ggufU32(7), Buffer.from([value ? 1 : 0])]);
+}
+
+function qwen4Gguf(opts?: { embeddingLength?: number; inlineVision?: boolean }): Buffer {
+  const entries = [kvStr('general.architecture', 'qwen4exp')];
+  if (opts?.embeddingLength !== undefined) entries.push(kvU32('qwen4exp.embedding_length', opts.embeddingLength));
+  const tensors = opts?.inlineVision ? [{ name: 'visual.patch_embed.proj.weight', dims: [1152, 3, 16, 16] }] : [];
+  return buildGguf(entries, tensors);
+}
+
+function mmprojGguf(projectionDim = 2048): Buffer {
+  return buildGguf([
+    kvStr('general.architecture', 'clip'),
+    kvBool('clip.has_vision_encoder', true),
+    kvStr('clip.projector_type', 'qwen3vl_merger'),
+    kvU32('clip.vision.projection_dim', projectionDim),
+  ]);
+}
+
+function safetensorsBytes(headerObj: Record<string, unknown>, dataBytes = 2): Buffer {
+  const header = Buffer.from(JSON.stringify(headerObj));
+  const n = Buffer.alloc(8);
+  n.writeBigUInt64LE(BigInt(header.length));
+  return Buffer.concat([n, header, Buffer.alloc(dataBytes)]);
+}
+
+const CLEF2_CONFIG = {
+  model_type: 'qwen4_moe',
+  text_config: { hidden_size: 2048, max_position_embeddings: 262144 },
+  vision_config: { hidden_size: 1152 },
+};
+
 it('recognizes CLEF assets, fails closed on an incomplete head, and separates chat discovery', async () => {
   const root = await mkdtemp(join(tmpdir(), 'clef-detection-'));
   dirs.push(root);
@@ -39,12 +112,7 @@ it.each(['BF16', 'UD-Q4_K_XL', 'UD-Q6_K'])('routes Clef-2 %s exclusively to Syst
   dirs.push(root);
   const dir = join(root, 'clef-2');
   await mkdir(dir);
-  const config = {
-    model_type: 'qwen4_moe',
-    text_config: { hidden_size: 2048, max_position_embeddings: 262144 },
-    vision_config: { hidden_size: 1152 },
-  };
-  await writeFile(join(dir, 'config.json'), JSON.stringify(config));
+  await writeFile(join(dir, 'config.json'), JSON.stringify(CLEF2_CONFIG));
   await writeFile(join(dir, 'joint_head_config.json'), '{}');
   await expect(detectModelType(dir)).rejects.toThrow('Incomplete CLEF');
   await writeFile(join(dir, 'joint_head.safetensors'), 'fixture');
@@ -52,29 +120,16 @@ it.each(['BF16', 'UD-Q4_K_XL', 'UD-Q6_K'])('routes Clef-2 %s exclusively to Syst
   await writeFile(join(dir, 'tiktoken.model'), 'fixture');
   let path = dir;
   if (recipe === 'BF16') {
-    const header = Buffer.from(
-      JSON.stringify({
+    await writeFile(
+      join(dir, 'model.safetensors'),
+      safetensorsBytes({
         'model.language_model.embed_tokens.weight': { dtype: 'BF16', shape: [1], data_offsets: [0, 2] },
       }),
     );
-    const n = Buffer.alloc(8);
-    n.writeBigUInt64LE(BigInt(header.length));
-    await writeFile(join(dir, 'model.safetensors'), Buffer.concat([n, header, Buffer.alloc(2)]));
   } else {
+    // Legacy single-file Clef-2 GGUF with inline visual.* tensors.
     path = join(dir, `Clef-2-${recipe}.gguf`);
-    const header = Buffer.alloc(24);
-    header.write('GGUF');
-    header.writeUInt32LE(3, 4);
-    header.writeBigUInt64LE(1n, 16);
-    const str = (text: string) => {
-      const n = Buffer.alloc(8);
-      n.writeBigUInt64LE(BigInt(text.length));
-      return Buffer.concat([n, Buffer.from(text)]);
-    };
-    await writeFile(
-      path,
-      Buffer.concat([header, str('general.architecture'), Buffer.from([8, 0, 0, 0]), str('qwen4exp')]),
-    );
+    await writeFile(path, qwen4Gguf({ embeddingLength: 2048, inlineVision: true }));
   }
   expect(await detectModelType(path)).toBe('clef');
   expect(await discoverLocalChatModels(root)).toEqual([]);
@@ -87,12 +142,183 @@ it.each(['BF16', 'UD-Q4_K_XL', 'UD-Q6_K'])('routes Clef-2 %s exclusively to Syst
   }
 });
 
+it('discovers flat split Clef-2 GGUFs with companion mmproj-BF16.gguf and reports text-only without mmproj or inline visual', async () => {
+  const root = await mkdtemp(join(tmpdir(), 'clef-2-flat-split-'));
+  dirs.push(root);
+  const dir = join(root, 'clef-2-ud-q6_k');
+  await mkdir(dir);
+  await writeFile(join(dir, 'config.json'), JSON.stringify(CLEF2_CONFIG));
+  await writeFile(join(dir, 'joint_head_config.json'), '{}');
+  await writeFile(join(dir, 'joint_head.safetensors'), 'fixture');
+  await writeFile(join(dir, 'tokenizer_config.json'), '{}');
+  await writeFile(join(dir, 'tiktoken.model'), 'fixture');
+  const shard1 = join(dir, 'Clef-2-UD-Q6_K-00001-of-00002.gguf');
+  await writeFile(shard1, qwen4Gguf({ embeddingLength: 2048 }));
+  await writeFile(join(dir, 'Clef-2-UD-Q6_K-00002-of-00002.gguf'), 'not-parsed');
+
+  // Without mmproj or inline visual.* tensors, GGUF Clef-2 must report supportsImages: false even with vision_config.
+  expect(await discoverLocalChatModels(root)).toEqual([]);
+  expect(await discoverLocalChatModels(root, { includeDecisions: true })).toMatchObject([
+    { path: shard1, modelType: 'clef', supportsImages: false, variant: 'UD-Q6_K', contextWindow: 16384 },
+  ]);
+
+  // Adding a valid companion mmproj-BF16.gguf enables image support.
+  await writeFile(join(dir, 'mmproj-BF16.gguf'), mmprojGguf(2048));
+  expect(await discoverLocalChatModels(root, { includeDecisions: true })).toMatchObject([
+    { path: shard1, modelType: 'clef', supportsImages: true, variant: 'UD-Q6_K', contextWindow: 16384 },
+  ]);
+});
+
+it('discovers quant-subfolder split Clef-2 GGUFs (Brooooooklyn/Clef-2-GGUF layout) with parent mmproj-BF16.gguf', async () => {
+  const root = await mkdtemp(join(tmpdir(), 'clef-2-subfolder-'));
+  dirs.push(root);
+  const repoDir = join(root, 'clef-2-gguf');
+  const q6Dir = join(repoDir, 'UD-Q6_K');
+  const q4Dir = join(repoDir, 'UD-Q4_K_XL');
+  const engramDir = join(repoDir, 'engram');
+  await Promise.all([
+    mkdir(q6Dir, { recursive: true }),
+    mkdir(q4Dir, { recursive: true }),
+    mkdir(engramDir, { recursive: true }),
+  ]);
+
+  await writeFile(join(repoDir, 'config.json'), JSON.stringify(CLEF2_CONFIG));
+  await writeFile(join(repoDir, 'joint_head_config.json'), '{}');
+  await writeFile(join(repoDir, 'joint_head.safetensors'), 'fixture');
+  await writeFile(join(repoDir, 'tokenizer_config.json'), '{}');
+  await writeFile(join(repoDir, 'tiktoken.model'), 'fixture');
+  await writeFile(join(repoDir, 'mmproj-BF16.gguf'), mmprojGguf(2048));
+  await writeFile(join(engramDir, 'Clef-2-engram-Q8_0.gguf_file'), 'engram');
+
+  const q6Shard1 = join(q6Dir, 'Clef-2-UD-Q6_K-00001-of-00002.gguf');
+  const q4Shard1 = join(q4Dir, 'Clef-2-UD-Q4_K_XL-00001-of-00002.gguf');
+  await writeFile(q6Shard1, qwen4Gguf({ embeddingLength: 2048 }));
+  await writeFile(join(q6Dir, 'Clef-2-UD-Q6_K-00002-of-00002.gguf'), 'shard2');
+  await writeFile(q4Shard1, qwen4Gguf({ embeddingLength: 2048 }));
+  await writeFile(join(q4Dir, 'Clef-2-UD-Q4_K_XL-00002-of-00002.gguf'), 'shard2');
+
+  expect(await detectModelType(q6Shard1)).toBe('clef');
+  expect(await detectModelType(q4Shard1)).toBe('clef');
+  expect(await discoverLocalChatModels(root)).toEqual([]);
+
+  const decisions = await discoverLocalChatModels(root, { includeDecisions: true });
+  expect(decisions).toMatchObject([
+    { path: q4Shard1, modelType: 'clef', supportsImages: true, variant: 'UD-Q4_K_XL', contextWindow: 16384 },
+    { path: q6Shard1, modelType: 'clef', supportsImages: true, variant: 'UD-Q6_K', contextWindow: 16384 },
+  ]);
+
+  // Removing parent mmproj drops image support while keeping discovery intact.
+  await rm(join(repoDir, 'mmproj-BF16.gguf'));
+  expect(await discoverLocalChatModels(root, { includeDecisions: true })).toMatchObject([
+    { path: q4Shard1, modelType: 'clef', supportsImages: false, variant: 'UD-Q4_K_XL' },
+    { path: q6Shard1, modelType: 'clef', supportsImages: false, variant: 'UD-Q6_K' },
+  ]);
+
+  // Removing parent config.json fails closed in detectModelType.
+  await rm(join(repoDir, 'config.json'));
+  await expect(detectModelType(q6Shard1)).rejects.toThrow('requires a sibling config.json');
+});
+
+it('rejects a CLEF-1 GGUF placed beside a Clef-2 config.json and reports Clairic mismatch on configless qwen4exp GGUF', async () => {
+  const root = await mkdtemp(join(tmpdir(), 'clef-audit-'));
+  dirs.push(root);
+
+  // Audit bug 1: CLEF-1 GGUF (`general.architecture: "clef"`) beside Clef-2 config.json must NOT be admitted.
+  const mixedDir = join(root, 'mixed-clef');
+  await mkdir(mixedDir);
+  await writeFile(join(mixedDir, 'config.json'), JSON.stringify(CLEF2_CONFIG));
+  await writeFile(join(mixedDir, 'joint_head_config.json'), '{}');
+  await writeFile(join(mixedDir, 'joint_head.safetensors'), 'fixture');
+  await writeFile(join(mixedDir, 'tokenizer_config.json'), '{}');
+  await writeFile(join(mixedDir, 'tiktoken.model'), 'fixture');
+  await writeFile(join(mixedDir, 'Clef-1-Q8_0.gguf'), buildGguf([kvStr('general.architecture', 'clef')]));
+  expect(await discoverLocalChatModels(root, { includeDecisions: true })).toEqual([]);
+
+  // Audit bug 2: configless qwen4exp GGUF beside Clairic sidecars must throw Clairic error, not Clef-2 config error.
+  const clairicMismatch = join(root, 'clairic-on-qwen4');
+  await mkdir(clairicMismatch);
+  const qwen4Path = join(clairicMismatch, 'Qwen4-UD-Q4_K_XL.gguf');
+  await writeFile(qwen4Path, qwen4Gguf({ embeddingLength: 2048 }));
+  await writeFile(join(clairicMismatch, 'clair_head_config.json'), '{}');
+  await writeFile(join(clairicMismatch, 'clair_head.safetensors'), 'fixture');
+  await expect(detectModelType(qwen4Path)).rejects.toThrow('Clairic requires a Qwen3.5 backbone');
+});
+
+it('does not let unsupported FP8 safetensors suppress Clef-2 GGUFs in root or variant folders', async () => {
+  const root = await mkdtemp(join(tmpdir(), 'clef-2-fp8-fallback-'));
+  dirs.push(root);
+  const repoDir = join(root, 'clef-2-mixed');
+  const variantDir = join(repoDir, 'UD-Q6_K');
+  await mkdir(variantDir, { recursive: true });
+  await writeFile(join(repoDir, 'config.json'), JSON.stringify(CLEF2_CONFIG));
+  await writeFile(join(repoDir, 'joint_head_config.json'), '{}');
+  await writeFile(join(repoDir, 'joint_head.safetensors'), 'fixture');
+  await writeFile(join(repoDir, 'tokenizer_config.json'), '{}');
+  await writeFile(join(repoDir, 'tiktoken.model'), 'fixture');
+  await writeFile(join(repoDir, 'mmproj-BF16.gguf'), mmprojGguf(2048));
+  // Unsupported FP8 safetensors inside the variant folder alongside the working Clef-2 GGUF.
+  await writeFile(join(variantDir, 'config.json'), JSON.stringify(CLEF2_CONFIG));
+  await writeFile(join(variantDir, 'joint_head_config.json'), '{}');
+  await writeFile(join(variantDir, 'joint_head.safetensors'), 'fixture');
+  await writeFile(
+    join(variantDir, 'model.safetensors'),
+    safetensorsBytes(
+      {
+        'model.language_model.layers.0.self_attn.q_proj.weight': { dtype: 'F8_E4M3', shape: [1], data_offsets: [0, 1] },
+      },
+      1,
+    ),
+  );
+  const ggufPath = join(variantDir, 'Clef-2-UD-Q6_K-00001-of-00002.gguf');
+  await writeFile(ggufPath, qwen4Gguf({ embeddingLength: 2048 }));
+  await writeFile(join(variantDir, 'Clef-2-UD-Q6_K-00002-of-00002.gguf'), 'shard2');
+  await writeFile(join(variantDir, 'tokenizer_config.json'), '{}');
+  await writeFile(join(variantDir, 'tiktoken.model'), 'fixture');
+
+  const decisions = await discoverLocalChatModels(root, { includeDecisions: true });
+  expect(decisions).toMatchObject([{ path: ggufPath, modelType: 'clef', supportsImages: true, variant: 'UD-Q6_K' }]);
+});
+
+it('matches Rust tiktoken.model-before-tokenizer.json precedence in Clef-2 discovery', async () => {
+  const root = await mkdtemp(join(tmpdir(), 'clef-2-tok-'));
+  dirs.push(root);
+  const dir = join(root, 'clef-2');
+  await mkdir(dir);
+  await writeFile(join(dir, 'config.json'), JSON.stringify(CLEF2_CONFIG));
+  await writeFile(join(dir, 'joint_head_config.json'), '{}');
+  await writeFile(join(dir, 'joint_head.safetensors'), 'fixture');
+  await writeFile(join(dir, 'Clef-2-UD-Q6_K.gguf'), qwen4Gguf({ embeddingLength: 2048, inlineVision: true }));
+  // Both tiktoken.model and tokenizer.json present, WITHOUT tokenizer_config.json: Rust fails on missing tokenizer_config.json!
+  await writeFile(join(dir, 'tiktoken.model'), 'fixture');
+  await writeFile(join(dir, 'tokenizer.json'), '{}');
+  expect(await discoverLocalChatModels(root, { includeDecisions: true })).toEqual([]);
+
+  // Removing tiktoken.model allows tokenizer.json alone to satisfy Rust.
+  await rm(join(dir, 'tiktoken.model'));
+  expect(await discoverLocalChatModels(root, { includeDecisions: true })).toMatchObject([
+    { modelType: 'clef', supportsImages: true },
+  ]);
+});
+
 it('accepts only bounded embedded images on decision requests', async () => {
   const { validateClefRequest } = await import('../../packages/lm/src/clef-types.js');
   const body = { state: '', questions: { visible: { type: 'noul' } } };
   const image = { content_type: 'image/png', base64: 'aGVsbG8=', rotation: 90 };
-  expect(() => validateClefRequest({ ...body, images: [image, 'data:image/jpeg;base64,aGVsbG8='] })).not.toThrow();
+  expect(() =>
+    validateClefRequest({
+      ...body,
+      images: [
+        image,
+        { ...image, content_type: 'IMAGE/PNG' },
+        { ...image, content_type: 'Image/Jpeg' },
+        'data:image/jpeg;base64,aGVs\nbG8=',
+      ],
+    }),
+  ).not.toThrow();
+  // Explicit `images: undefined` is treated the same as omitted `images`.
+  expect(() => validateClefRequest({ ...body, images: undefined })).not.toThrow();
   for (const images of [
+    null,
     [],
     [image, image, image, image, image],
     ['https://example.com/image.png'],

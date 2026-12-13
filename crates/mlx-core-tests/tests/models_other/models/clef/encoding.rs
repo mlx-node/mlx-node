@@ -97,3 +97,45 @@ fn clef2_images_are_contiguous_and_never_truncated() {
     assert_eq!(short.questions[0].span.0 + 3, full.questions[0].span.0);
     assert!(encode_with_images(&req, tokenize, full.input_ids.len() - 4, &[1, 2]).is_err());
 }
+
+#[test]
+fn clef2_encode_with_images_rejects_count_mismatch_and_stray_image_pad() {
+    use mlx_core::models::clef::encoding::encode_with_images;
+    let req: Request = serde_json::from_str(
+        r#"{"state":"hello <|image_pad|> world","images":["a","b"],"questions":{"q":{"type":"noul"}}}"#,
+    )
+    .unwrap();
+    let tokenize_plain = |frags: &[String]| {
+        Ok(frags
+            .iter()
+            .map(|s| s.chars().map(u32::from).collect())
+            .collect())
+    };
+    let err = encode_with_images(&req, tokenize_plain, 16384, &[1]).unwrap_err();
+    assert!(
+        err.reason.contains("Invalid CLEF request:"),
+        "expected invalid request error for image count mismatch, got: {}",
+        err.reason
+    );
+
+    // Simulate a tokenizer that turned literal `<|image_pad|>` inside user text
+    // into the reserved Qwen4 image placeholder ID (248056).
+    let tokenize_with_stray_pad = |frags: &[String]| {
+        Ok(frags
+            .iter()
+            .map(|s| {
+                if s.contains("<|image_pad|>") {
+                    vec![100, 248056, 101]
+                } else {
+                    s.chars().map(u32::from).collect()
+                }
+            })
+            .collect())
+    };
+    let err = encode_with_images(&req, tokenize_with_stray_pad, 16384, &[1, 2]).unwrap_err();
+    assert!(
+        err.reason.contains("Invalid CLEF request:"),
+        "expected invalid request error for stray image pad token, got: {}",
+        err.reason
+    );
+}

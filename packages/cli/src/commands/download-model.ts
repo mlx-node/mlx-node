@@ -33,6 +33,7 @@ import {
   matchesAnyGlob,
   pickAssetSidecars,
   planGgufProjectors,
+  shouldIncludeTiktokenModel,
   withRetries,
   type GgufLoadEntry,
   type GgufProjectorPlan,
@@ -63,6 +64,7 @@ export {
   isRetriableFetchError,
   pickAssetSidecars,
   planGgufProjectors,
+  shouldIncludeTiktokenModel,
   withRetries,
   type GgufLoadEntry,
   type GgufProjectorPlan,
@@ -205,6 +207,17 @@ async function listModelFilesOnce(
           totalSize += file.size;
         }
       }
+    }
+  }
+
+  if (
+    shouldIncludeTiktokenModel(allFiles.map((file) => file.path)) &&
+    !filesToDownload.some((file) => file.path === 'tiktoken.model')
+  ) {
+    const tiktoken = allFiles.find((file) => file.path === 'tiktoken.model');
+    if (tiktoken !== undefined) {
+      filesToDownload.push(tiktoken);
+      if (tiktoken.size) totalSize += tiktoken.size;
     }
   }
 
@@ -742,7 +755,9 @@ export async function run(argv: string[]) {
         };
         const hasCertifiedTokenizer =
           isValidNonEmptyFile('tokenizer.json') ||
-          (isValidNonEmptyFile('joint_head_config.json') && isValidNonEmptyFile('tiktoken.model')) ||
+          (completion!.files.includes('tiktoken.model') &&
+            isValidNonEmptyFile('joint_head_config.json') &&
+            isValidNonEmptyFile('tiktoken.model')) ||
           (compatFiles.includes('tokenizer-compat/tokenizer.json') &&
             compatFiles.includes('tokenizer-compat/chat_template.jinja') &&
             compatFiles.every(isValidNonEmptyFile));
@@ -770,6 +785,7 @@ export async function run(argv: string[]) {
           );
           missingTokenizer = cachedManifest.filesToDownload.some((f) => {
             if (f.path !== 'tiktoken.model' && !isCompatTokenizerPath(f.path)) return false;
+            if (!completion!.files.includes(f.path)) return true;
             try {
               const st = statSync(join(outputDir, f.path));
               return !st.isFile() || (f.size > 0 && st.size !== f.size);
@@ -1258,7 +1274,9 @@ export async function run(argv: string[]) {
     console.log('Note: After download, convert to MLX format:');
     console.log(`    mlx convert --input ${outputDir} --output ${outputDir}-mlx-bf16\n`);
 
-    const requiredFiles = filesToDownload.filter((file) => isCompatTokenizerPath(file.path));
+    const requiredFiles = filesToDownload.filter(
+      (file) => file.path === 'tiktoken.model' || isCompatTokenizerPath(file.path),
+    );
     const success = await verifyDownload(outputDir, weightFiles, requiredFiles);
     if (success) {
       await finalizeSync();

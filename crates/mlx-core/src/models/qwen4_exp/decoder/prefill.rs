@@ -194,6 +194,86 @@ impl Decoder {
         self.prefill_chunk_size
     }
 
+    /// Chunk window for [`Decoder::prefill_decision`] (Clef-2 single-pass hidden
+    /// state prefill without a paged pool).
+    ///
+    /// Preserves [`Decoder::prefill_rows_at`] for chat/paged paths while
+    /// avoiding the legacy FP32 non-tiled scratch collapse on multimodal prompts:
+    /// - When `total_tokens <= indexer_budget`, sparse QSA never runs (only
+    ///   causal FlashAttention SDPA + BF16 MLP/GDN/PLE), matching tiled scratch.
+    /// - On CUDA without a paged pool, `cuda_flat_sdpa` runs tiled BF16 QSA
+    ///   (`qsa_sparse_sdpa_cuda`) even when sparse.
+    /// - On Metal sparse multimodal without a paged pool, prices BF16 tiled
+    ///   base scratch plus flat `qsa_select` block scores and flat BF16 KV.
+    pub(in super::super) fn prefill_decision_window(
+        &self,
+        history_len: usize,
+        total_tokens: usize,
+    ) -> usize {
+        let cuda_flat_tiled = super::super::cuda_qwen4_fast_enabled()
+            && !self.has_kv_pool()
+            && self.config.activation_bf16
+            && self.config.head_dim == 256;
+        let allow_tiled = !self.has_media_rope()
+            || total_tokens <= self.config.indexer_budget
+            || cuda_flat_tiled
+            || self.metal_media_tiled_qsa_eligible();
+        if allow_tiled {
+            return self.prefill_rows_at_mode(history_len, true);
+        }
+        if !super::super::cuda_qwen4_fast_enabled()
+            && crate::engine::persistence::compiled_forward_backend_available()
+            && self.config.activation_bf16
+        {
+            let remaining = total_tokens.saturating_sub(history_len).max(1);
+            let mut window = self.prefill_slice_size().max(1).min(remaining);
+            let budget = match (self.host_prefill_scratch, self.planned_scratch) {
+                (Some(a), Some(b)) => Some(a.min(b)),
+                (Some(a), None) | (None, Some(a)) => Some(a),
+                (None, None) => None,
+            };
+            if let Some(budget) = budget {
+                let c = &self.config;
+                let ratio = c.indexer_compress_ratio.max(1) as u64;
+                let scratch_for = |w: usize| -> u64 {
+                    let end_ctx = history_len.saturating_add(w).min(total_tokens);
+                    let base =
+                        super::super::memory::prefill_scratch_with_tiled(c, w, end_ctx, true);
+                    let blocks = end_ctx as u64 / ratio;
+                    let flat_qsa = (w as u64)
+                        .saturating_mul(c.indexer_n_heads as u64 * 8 + 24)
+                        .saturating_mul(blocks)
+                        .saturating_add(
+                            2u64.saturating_mul(c.num_key_value_heads as u64)
+                                .saturating_mul(end_ctx as u64)
+                                .saturating_mul(c.head_dim as u64)
+                                .saturating_mul(2),
+                        );
+                    base.saturating_add(flat_qsa)
+                };
+                while window > super::super::MAX_PREFILL_CHUNK && scratch_for(window) > budget {
+                    window = window
+                        .saturating_sub(super::super::prefix_state::BLOCK_ROWS)
+                        .max(super::super::MAX_PREFILL_CHUNK);
+                }
+                while window > 1 && scratch_for(window) > budget {
+                    window /= 2;
+                }
+            }
+            return window;
+        }
+        self.prefill_rows_at_mode(history_len, false)
+    }
+
+    #[cfg(any(test, feature = "test-hooks"))]
+    pub fn prefill_decision_window_for_test(
+        &self,
+        history_len: usize,
+        total_tokens: usize,
+    ) -> usize {
+        self.prefill_decision_window(history_len, total_tokens)
+    }
+
     /// Traverse a bounded prompt chunk layer by layer, sharing weight reads
     /// and projections across its tokens. Verification retains singleton
     /// arithmetic and captures state at every accepted frontier.
@@ -351,6 +431,15 @@ impl Decoder {
     /// across all full-attention layers so multi-chunk prefills never trigger
     /// repeated KV reallocation + `concatenate` copies mid-prompt.
     fn pre_reserve_flat_kv_for_prefill(&mut self, prompt_len: usize) -> Result<()> {
+        self.pre_reserve_flat_kv_for_prefill_with_extra(prompt_len, 128, true)
+    }
+
+    fn pre_reserve_flat_kv_for_prefill_with_extra(
+        &mut self,
+        prompt_len: usize,
+        extra: usize,
+        reserve_index: bool,
+    ) -> Result<()> {
         if !super::super::cuda_qwen4_fast_enabled()
             || self.has_kv_pool()
             || !self.weights.embedding_is_bf16()
@@ -362,7 +451,7 @@ impl Decoder {
         let head_dim = self.config.head_dim as i64;
         let idx_dim = self.config.indexer_head_dim as i64;
         let ratio = self.config.indexer_compress_ratio.max(1);
-        let add_tokens = prompt_len + 128;
+        let add_tokens = prompt_len.saturating_add(extra);
         let mut grown: Vec<MxArray> = Vec::new();
         for (layer, cache) in self.caches.iter_mut().enumerate() {
             if self.config.linear(layer) {
@@ -378,11 +467,13 @@ impl Decoder {
                 grown.push(k_buf);
                 grown.push(v_buf);
             }
-            let add_blocks = (cache.index_tail.len() + add_tokens) / ratio + 1;
-            if let Some(idx_buf) =
-                cache.ensure_flat_index_capacity(idx_dim, add_blocks, DType::BFloat16)?
-            {
-                grown.push(idx_buf);
+            if reserve_index {
+                let add_blocks = (cache.index_tail.len() + add_tokens) / ratio + 1;
+                if let Some(idx_buf) =
+                    cache.ensure_flat_index_capacity(idx_dim, add_blocks, DType::BFloat16)?
+                {
+                    grown.push(idx_buf);
+                }
             }
         }
         if !grown.is_empty() {
@@ -1354,7 +1445,9 @@ impl Decoder {
                 completed.extend(self.last_chunk_hidden.iter());
             }
             if super::super::cuda_qwen4_fast_enabled() {
-                completed.extend(self.pending_state_arrays());
+                if !self.stateless_decision {
+                    completed.extend(self.pending_state_arrays());
+                }
                 completed.extend(pool_writes.iter());
             }
             completed.extend(self.pending_ckpt_arrays());
@@ -2115,53 +2208,73 @@ impl Decoder {
         media: Option<&super::super::media::Prepared>,
     ) -> Result<MxArray> {
         let _guard = Self::cuda_prefill_graphs_guard(tokens.len() > 16);
-        self.pre_reserve_flat_kv_for_prefill(tokens.len())?;
-        let mut outputs = Vec::new();
-        let mut start = 0;
-        while start < tokens.len() {
-            self.check_cancelled()?;
-            let window = self.prefill_pass_window();
-            let end = start + Self::next_prefill_chunk_len(tokens.len() - start, window, true);
-            let next = (end + window).min(tokens.len());
-            let embeddings = if let Some(media) = media {
-                let (_, features) = media
-                    .encoded_features
-                    .as_ref()
-                    .ok_or_else(|| Error::from_reason("Clef-2 missing vision features"))?;
-                super::super::media::splice_media_slice_embeddings(
-                    self,
-                    &tokens[start..end],
-                    &media.image_runs,
-                    features,
-                    start,
-                )?
-            } else {
-                None
-            };
-            let stream = self.prefill_chunk_ahead_with_views(
-                &tokens[start..end],
-                &tokens[end..next],
-                embeddings.as_ref(),
-                false,
-                false,
+        let first_window = self.prefill_decision_window(self.history.len(), tokens.len());
+        let single_chunk = !tokens.is_empty() && tokens.len() <= first_window;
+        let stateless = single_chunk && tokens.len() > 1 && !self.has_kv_pool();
+        if !(stateless && self.has_media_rope()) {
+            self.pre_reserve_flat_kv_for_prefill_with_extra(
+                tokens.len(),
+                0,
+                tokens.len() > self.config.indexer_budget || !stateless,
             )?;
-            // The singleton decode shortcut already applies the output mixer.
-            let mixed = if end - start == 1 {
-                stream
-            } else {
-                self.hyper_rows(&stream, "hyper_connection_mixer", "output_hc", false, None)?
-                    .0
-            };
-            if end < tokens.len() {
-                // Release the four-stream residual before the next window.
-                MxArray::async_eval_arrays_with_context(&[&mixed], "clef2::mix_chunk")?;
+        }
+        let prev_stateless = self.stateless_decision;
+        self.stateless_decision = stateless;
+        let result = (|| -> Result<MxArray> {
+            let mut outputs = Vec::new();
+            let mut start = 0;
+            while start < tokens.len() {
+                self.check_cancelled()?;
+                let window = self.prefill_decision_window(self.history.len(), tokens.len());
+                let end = start + Self::next_prefill_chunk_len(tokens.len() - start, window, true);
+                let next = (end + window).min(tokens.len());
+                let embeddings = if let Some(media) = media {
+                    let (_, features) = media
+                        .encoded_features
+                        .as_ref()
+                        .ok_or_else(|| Error::from_reason("Clef-2 missing vision features"))?;
+                    super::super::media::splice_media_slice_embeddings(
+                        self,
+                        &tokens[start..end],
+                        &media.image_runs,
+                        features,
+                        start,
+                    )?
+                } else {
+                    None
+                };
+                let stream = self.prefill_chunk_ahead_with_views(
+                    &tokens[start..end],
+                    &tokens[end..next],
+                    embeddings.as_ref(),
+                    false,
+                    false,
+                )?;
+                // The singleton decode shortcut already applies the output mixer.
+                let mixed = if end - start == 1 {
+                    stream
+                } else {
+                    self.hyper(&stream, "hyper_connection_mixer", "output_hc", false)?
+                        .0
+                };
+                if end < tokens.len() {
+                    // Release the four-stream residual before the next window.
+                    MxArray::async_eval_arrays_with_context(&[&mixed], "clef2::mix_chunk")?;
+                }
+                outputs.push(mixed);
+                start = end;
             }
-            outputs.push(mixed);
-            start = end;
-        }
-        if outputs.len() == 1 {
-            return Ok(outputs.remove(0));
-        }
-        MxArray::concatenate_many(outputs.iter().collect(), Some(1))
+            if outputs.len() == 1 {
+                return Ok(outputs.remove(0));
+            }
+            MxArray::concatenate_many(outputs.iter().collect(), Some(1))
+        })();
+        self.stateless_decision = prev_stateless;
+        result
+    }
+
+    #[cfg(any(test, feature = "test-hooks"))]
+    pub fn prefill_decision_for_test(&mut self, tokens: &[u32]) -> Result<MxArray> {
+        self.prefill_decision(tokens, None)
     }
 }

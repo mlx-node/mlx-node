@@ -353,6 +353,12 @@ export interface ExtractionModel {
   readonly kind: 'decision';
   /** Raw JSON retains the caller's field ordering. */
   extractRaw(request: string, options?: ClairicExtractionOptions): Promise<ClairicResult>;
+  /** @internal Dispatch a request already parsed by the caller. */
+  extractValidated?(
+    raw: string,
+    parsed: Record<string, unknown>,
+    options?: ClairicExtractionOptions,
+  ): Promise<ClairicResult>;
 }
 
 function isPlainObject(value: unknown): value is Record<string, unknown> {

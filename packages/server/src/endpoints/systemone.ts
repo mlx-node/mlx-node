@@ -2,8 +2,8 @@ import { randomUUID } from 'node:crypto';
 import type { IncomingMessage, ServerResponse } from 'node:http';
 
 import * as core from '@mlx-node/core';
-import { validateSystemOneClairicEnvelope } from '@mlx-node/lm/clairic-types';
-import { validateClefRequest } from '@mlx-node/lm/clef-types';
+import { validateSystemOneClairicEnvelope, type ExtractionModel } from '@mlx-node/lm/clairic-types';
+import { validateClefRequest, type ClefRequest, type DecisionModel } from '@mlx-node/lm/clef-types';
 
 import { DecisionQueueFullError } from '../decision-registry.js';
 import { sendBadRequest, sendInternalError, sendNotFound, sendRateLimit } from '../errors.js';
@@ -42,6 +42,8 @@ export async function handleSystemOne(
   beginTurn?: () => () => void,
   /** Injectable metrics trace sink for unit tests. */
   traceSink?: Pick<MetricsTrace, 'record'>,
+  /** Already-parsed JSON body from the router, avoiding duplicate `JSON.parse` on large media payloads. */
+  preparsed?: unknown,
 ): Promise<void> {
   // Bind BEFORE admission so a registerDecision inside resolveModel
   // synchronously transfers every outstanding cold permit, matching the
@@ -52,11 +54,12 @@ export async function handleSystemOne(
   const requestId = randomUUID();
   const requestStartMs = Date.now();
   res.setHeader('x-typesafe-request-id', requestId);
+  let parsed: unknown;
   let modelName: string;
   let mode: 'decide' | 'extract';
   let imageCount = 0;
   try {
-    const parsed: unknown = JSON.parse(raw);
+    parsed = preparsed !== undefined ? preparsed : JSON.parse(raw);
     if (parsed === null || typeof parsed !== 'object' || Array.isArray(parsed)) {
       throw new Error('Request body must be a JSON object');
     }
@@ -186,14 +189,20 @@ export async function handleSystemOne(
           }
         };
         try {
-          const result =
-            mode === 'extract'
-              ? await (dispatch.model as Extract<typeof dispatch.model, { extractRaw: unknown }>).extractRaw(raw, {
-                  signal: abort.signal,
-                })
-              : await (dispatch.model as Extract<typeof dispatch.model, { decideRaw: unknown }>).decideRaw(raw, {
-                  signal: abort.signal,
-                });
+          let result;
+          if (mode === 'extract') {
+            const extraction = dispatch.model as ExtractionModel;
+            result =
+              typeof extraction.extractValidated === 'function'
+                ? await extraction.extractValidated(raw, parsed as Record<string, unknown>, { signal: abort.signal })
+                : await extraction.extractRaw(raw, { signal: abort.signal });
+          } else {
+            const decision = dispatch.model as DecisionModel;
+            result =
+              typeof decision.decideValidated === 'function'
+                ? await decision.decideValidated(raw, parsed as ClefRequest, { signal: abort.signal })
+                : await decision.decideRaw(raw, { signal: abort.signal });
+          }
           if (abort.signal.aborted) {
             emitTrace('cancelled', result.usage);
             abort.signal.throwIfAborted();

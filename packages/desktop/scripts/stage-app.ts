@@ -12,7 +12,7 @@
 
 import { cpSync, existsSync, mkdirSync, readdirSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
 import { isBuiltin } from 'node:module';
-import { join, relative, resolve, sep } from 'node:path';
+import { dirname, join, relative, resolve, sep } from 'node:path';
 import { pathToFileURL } from 'node:url';
 
 import { build } from 'vite-plus/pack';
@@ -20,6 +20,7 @@ import { build } from 'vite-plus/pack';
 import { APP_NAME } from '../src/app-name.js';
 import {
   APP_ASSET_DIRS,
+  APP_ASSET_FILES,
   APP_ENTRIES,
   APP_FRAME_PRELOAD,
   APP_KEPT_PACKAGES,
@@ -668,6 +669,11 @@ export async function stageApp(opts: StageAppOptions): Promise<StageResult> {
   cpSync(join(desktopDir, APP_FRAME_PRELOAD), join(stageDir, APP_FRAME_PRELOAD));
   for (const [to, from] of Object.entries(APP_ASSET_DIRS)) {
     cpSync(workspacePath(repoRoot, from), join(stageDir, to), { recursive: true, dereference: true });
+  }
+  for (const [to, from] of Object.entries(APP_ASSET_FILES)) {
+    const dest = join(stageDir, to);
+    mkdirSync(dirname(dest), { recursive: true });
+    cpSync(workspacePath(repoRoot, from), dest, { dereference: true });
   }
   stageRuntimeBuildFiles(desktopDir, stageDir, opts.platform);
 

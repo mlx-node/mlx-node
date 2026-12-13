@@ -339,4 +339,104 @@ mod tests {
         assert!(JointHead::span_means(&x_f32, DType::Float32, &[(10, 5)]).is_err());
         assert!(JointHead::span_means(&x_f32, DType::Float32, &[(0, t + 1)]).is_err());
     }
+
+    #[test]
+    fn bake_derived_drops_duplicate_2d_raw_weights_and_deduplicates_option_lookup() {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../__test__/fixtures/clef");
+        let raw_weights = mlx_core::utils::safetensors::load_safetensors_lazy(
+            root.join("joint_head.safetensors"),
+        )
+        .unwrap();
+        let raw_total_bytes: u64 = raw_weights.values().map(|a| a.nbytes() as u64).sum();
+        let head = JointHead::load(&root, 8).unwrap();
+
+        // Baked 2D linear/attention weights and split cross-attention biases
+        // must no longer be retained in `head.weights`.
+        assert!(!head.weights.contains_key("memory_projection.weight"));
+        assert!(
+            !head
+                .weights
+                .contains_key("layers.0.self_attn.in_proj_weight")
+        );
+        assert!(
+            !head
+                .weights
+                .contains_key("evidence_layers.0.attention.in_proj_weight")
+        );
+        assert!(
+            !head
+                .weights
+                .contains_key("evidence_layers.0.attention.in_proj_bias")
+        );
+        // Active 1D norms/biases, self-attn bias, and type embeddings stay live.
+        assert!(head.weights.contains_key("hidden_norm.weight"));
+        assert!(head.weights.contains_key("type_embedding.weight"));
+        assert!(head.weights.contains_key("layers.0.self_attn.in_proj_bias"));
+        // With duplicate 2D raw tensors dropped, total `nbytes()` stays close
+        // to the original checkpoint size (plus tiny baked scalars), well under
+        // the old 2x raw+derived double-count.
+        assert!(
+            head.nbytes() < raw_total_bytes + 64,
+            "expected baked JointHead nbytes ({}) to avoid doubling raw size ({})",
+            head.nbytes(),
+            raw_total_bytes
+        );
+
+        // Verify `group_mean_embeds` deduplicates repeated option token IDs
+        // while returning identical probabilities to a non-deduplicated lookup.
+        let fixture: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(root.join("head.json")).unwrap())
+                .unwrap();
+        let array = |name: &str, shape: &[i64]| {
+            let data: Vec<f32> = fixture[name]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|v| v.as_f64().unwrap() as f32)
+                .collect();
+            MxArray::from_float32(&data, shape).unwrap()
+        };
+        let hidden = array("hidden", &[1, 24, 8]);
+        let output = array("output", &[32, 8]);
+        // Repeat the same option token IDs across 4 options (16 tokens total, only 4 unique).
+        let repeated_ids = vec![
+            0, 1, 2, 3, 4, 5, 4, 5, 6, 7, 4, 5, 6, 7, 4, 5, 6, 7, 4, 5, 6, 7, 8, 9,
+        ];
+        let record = EncodedRecord {
+            input_ids: repeated_ids,
+            questions: vec![
+                EncodedQuestion {
+                    id: "q1".into(),
+                    kind: 0,
+                    span: (1, 4),
+                    option_spans: vec![(4, 8), (8, 12)],
+                    option_ids: vec!["true".into(), "false".into()],
+                },
+                EncodedQuestion {
+                    id: "q2".into(),
+                    kind: 0,
+                    span: (1, 4),
+                    option_spans: vec![(12, 16), (16, 20)],
+                    option_ids: vec!["true".into(), "false".into()],
+                },
+            ],
+        };
+        let mut requested_len = 0usize;
+        let actual = head
+            .forward_with_rows(&hidden, &record, |ids| {
+                requested_len = ids.len();
+                let idx = MxArray::from_uint32(ids, &[ids.len() as i64])?;
+                output.take(&idx, 0)
+            })
+            .unwrap();
+        assert_eq!(
+            requested_len, 4,
+            "expected 16 repeated option tokens to deduplicate to 4 unique IDs"
+        );
+        // Compare against `LinearProj` (exact same math via `forward`).
+        let output_proj =
+            LinearProj::Standard(mlx_core::nn::Linear::from_weights(&output, None).unwrap());
+        let expected = head.forward(&hidden, &record, &output_proj).unwrap();
+        assert_eq!(actual, expected);
+    }
 }

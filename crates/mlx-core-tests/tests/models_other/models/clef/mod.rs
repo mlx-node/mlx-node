@@ -1,3 +1,4 @@
+mod clef2;
 mod encoding;
 mod head;
 

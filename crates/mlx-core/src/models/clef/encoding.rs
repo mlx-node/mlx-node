@@ -206,6 +206,8 @@ pub fn encode(
     encode_with_images(request, tokenize, max_length, &[])
 }
 
+const CLEF2_IMAGE_PAD_TOKEN_ID: u32 = crate::vision::qwen::prompt::IMAGE_TOKEN_ID as u32;
+
 pub fn encode_with_images(
     request: &Request,
     tokenize: impl Fn(&[String]) -> Result<Vec<Vec<u32>>>,
@@ -214,6 +216,9 @@ pub fn encode_with_images(
 ) -> Result<EncodedRecord> {
     if request.questions.is_empty() {
         return Err(invalid("questions must not be empty"));
+    }
+    if image_counts.len() != request.images.len() {
+        return Err(invalid("image count mismatch"));
     }
     // Fragment texts plus the mark identifying each span's fragment index.
     let mut frags: Vec<String> = vec!["\n\nSCHEMA FIELDS:\n".into()];
@@ -271,6 +276,13 @@ pub fn encode_with_images(
             "CLEF tokenizer returned a mismatched batch",
         ));
     }
+    if !image_counts.is_empty()
+        && encoded
+            .iter()
+            .any(|ids| ids.contains(&CLEF2_IMAGE_PAD_TOKEN_ID))
+    {
+        return Err(invalid("text contains reserved image placeholder token"));
+    }
     // Schema token lengths in emission order; marks below prefix_mark are schema.
     let mut schema_len = 0usize;
     let mut mark_offsets = vec![0usize; prefix_mark];
@@ -309,7 +321,7 @@ pub fn encode_with_images(
     // after the last image. Budget the complete runs before truncating state.
     for &count in image_counts {
         prefix.push(248053);
-        prefix.extend(std::iter::repeat_n(248056, count));
+        prefix.extend(std::iter::repeat_n(CLEF2_IMAGE_PAD_TOKEN_ID, count));
         prefix.push(248054);
     }
     if !image_counts.is_empty() {

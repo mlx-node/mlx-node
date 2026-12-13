@@ -13,6 +13,7 @@ interface Binding extends ModelAdmissionLane {
   model: SystemOneModel;
   canonicalName: string;
   identity: ModelIdentity | undefined;
+  refCount: number;
   pending: number;
   active: number;
   begun: number;
@@ -21,7 +22,7 @@ interface Binding extends ModelAdmissionLane {
   onIdle?: () => void;
 }
 function finishIfIdle(binding: Binding): void {
-  if (binding.pending !== 0 || binding.active !== 0 || !binding.onIdle) return;
+  if (binding.refCount !== 0 || binding.pending !== 0 || binding.active !== 0 || !binding.onIdle) return;
   const finish = binding.onIdle;
   delete binding.onIdle;
   finish();
@@ -68,6 +69,8 @@ export class DecisionRegistry {
   >();
   private readonly work: WorkLedger;
   private readonly now: () => number;
+  private totalLeases = 0;
+  private totalPreDispatchAdmits = 0;
   constructor(
     private readonly maxQueueDepth?: number,
     deps: DecisionRegistryDeps = {},
@@ -75,18 +78,28 @@ export class DecisionRegistry {
     this.work = deps.work ?? WORK;
     this.now = deps.now ?? Date.now;
   }
+  /** Active/acquired decision leases across all bindings (including unregistered bindings pending teardown). */
+  get dispatchLeaseCount(): number {
+    return this.totalLeases;
+  }
+  /** Unconsumed pre-dispatch decision permits across all bindings. */
+  get preDispatchAdmitCount(): number {
+    return this.totalPreDispatchAdmits;
+  }
   private reserve(binding: Binding): PreDispatchAdmission {
     if (this.maxQueueDepth !== undefined && binding.pending >= this.maxQueueDepth + 1) {
       noteQueueRejection('decision');
       throw new DecisionQueueFullError('CLEF request queue is full');
     }
     binding.pending++;
+    this.totalPreDispatchAdmits++;
     const state = { binding, released: false, consumed: false };
     const permit = {
       release: () => {
         if (!state.released && !state.consumed) {
           state.released = true;
           binding.pending--;
+          this.totalPreDispatchAdmits--;
           finishIfIdle(binding);
         }
       },
@@ -98,12 +111,27 @@ export class DecisionRegistry {
     return this.entries.get(name)?.binding;
   }
   register(name: string, model: SystemOneModel, opts?: { identity?: ModelIdentity }): void {
+    const existing = this.entries.get(name);
+    if (existing) {
+      if (existing.binding.model === model) {
+        if (existing.binding.identity === undefined && opts?.identity !== undefined) {
+          existing.binding.identity = opts.identity;
+        }
+        delete existing.binding.onIdle;
+        existing.created = Math.floor(Date.now() / 1000);
+        return;
+      }
+      this.entries.delete(name);
+      existing.binding.refCount = Math.max(0, existing.binding.refCount - 1);
+      finishIfIdle(existing.binding);
+    }
     let binding = this.bindings.get(model);
     if (!binding) {
       const created: Binding = {
         model,
         canonicalName: name,
         identity: opts?.identity,
+        refCount: 0,
         pending: 0,
         active: 0,
         begun: 0,
@@ -117,6 +145,7 @@ export class DecisionRegistry {
       binding.identity = opts.identity;
     }
     delete binding.onIdle;
+    binding.refCount += 1;
     this.entries.set(name, { id: name, created: Math.floor(Date.now() / 1000), binding });
   }
   get(name: string): SystemOneModel | undefined {
@@ -126,12 +155,15 @@ export class DecisionRegistry {
     const binding = this.entries.get(name)?.binding;
     if (!binding) return false;
     this.entries.delete(name);
+    binding.refCount = Math.max(0, binding.refCount - 1);
     // Aliases, pre-dispatch permits and admitted requests share ownership.
-    // Re-registering the same instance cancels a pending teardown.
-    if (onIdle && ![...this.entries.values()].some((entry) => entry.binding === binding)) {
+    // Record teardown even while other aliases remain so dropping the final
+    // alias (e.g. during alias repointing) still disposes once idle;
+    // re-registering the same instance cancels a pending teardown.
+    if (onIdle) {
       binding.onIdle = () => onIdle(binding.model);
-      finishIfIdle(binding);
     }
+    finishIfIdle(binding);
     return true;
   }
   list(): { id: string; object: string; created: number; owned_by: string }[] {
@@ -199,6 +231,8 @@ export class DecisionRegistry {
     if (!state || state.binding !== binding || state.released || state.consumed)
       throw new Error('Invalid CLEF admission permit');
     state.consumed = true;
+    this.totalPreDispatchAdmits--;
+    this.totalLeases++;
     let released = false;
     let used = false;
     const work = this.work;
@@ -212,6 +246,7 @@ export class DecisionRegistry {
         if (!released) {
           released = true;
           binding.pending--;
+          this.totalLeases--;
           finishIfIdle(binding);
         }
       },

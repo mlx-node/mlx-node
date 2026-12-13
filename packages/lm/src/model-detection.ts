@@ -288,8 +288,34 @@ export async function detectModelType(
         }
         throw new Error(`Unsupported GGUF architecture "${metadata.architecture}" in ${modelPath}`);
       }
-      if (type === 'qwen4_exp' && (await detectDecisionSidecar(sidecarDir, true))) {
-        throw new Error('Clef-2 GGUF requires a sibling config.json');
+      if (type === 'qwen4_exp') {
+        const promoted = await detectDecisionSidecar(sidecarDir, true);
+        if (promoted === 'clef') {
+          throw new Error('Clef-2 GGUF requires a sibling config.json');
+        }
+        if (promoted === 'clairic') {
+          throw new Error('Clairic requires a Qwen3.5 backbone');
+        }
+        // Quant-subfolder layout (e.g. `<repo>/UD-Q6_K/Clef-2-UD-Q6_K-00001-of-00002.gguf`):
+        // Clef-2 places `config.json` and `joint_head.{config.json,safetensors}` in the parent repo root.
+        const parentDir = dirname(sidecarDir);
+        if (parentDir !== sidecarDir) {
+          const parentPromoted = await detectDecisionSidecar(parentDir, true);
+          if (parentPromoted === 'clef') {
+            let parentConfig: unknown;
+            try {
+              parentConfig = await readModelConfig(parentDir);
+            } catch (parentError) {
+              if ((parentError as NodeJS.ErrnoException).code === 'ENOENT') {
+                throw new Error('Clef-2 GGUF requires a sibling config.json');
+              }
+              throw parentError;
+            }
+            if (matchFamily(parentDir, parentConfig) === 'qwen4_exp') {
+              return 'clef';
+            }
+          }
+        }
       }
       if (type === 'qwen3_5') {
         const promoted = await detectDecisionSidecar(sidecarDir, false);

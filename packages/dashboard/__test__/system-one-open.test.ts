@@ -9,10 +9,11 @@
 
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { dirname, join } from 'node:path';
 
+import { MediaDropzone } from '@/components/arc-x/media-dropzone/media-dropzone';
 import { useHost } from '@/lib/host';
-import { requestedModel } from '@/lib/system-one';
+import { createBatchRow, DEFAULT_DECISION_POLICY, type MediaAttachment, requestedModel } from '@/lib/system-one';
 import type {
   CatalogResponse,
   CatalogUpdatesResponse,
@@ -24,16 +25,17 @@ import { useJson } from '@/lib/use-api';
 import Models from '@/pages/models';
 import { useModelDownloads } from '@/pages/models/use-model-downloads';
 import SystemOne from '@/pages/system-one';
+import { BatchView } from '@/pages/system-one/batch-view';
 import { systemOneModelBases } from '@/pages/system-one/model-options';
 import { NoSystemOneModelsCard, SystemOneModelsDrawer } from '@/pages/system-one/models-drawer';
-import { createElement, type ReactNode } from 'react';
+import { act, createElement, type ReactNode, useState } from 'react';
 import { MemoryRouter } from 'react-router-dom';
 import { afterEach, beforeEach, describe, expect, it } from 'vite-plus/test';
 
 import { catalogWithState } from '../src/catalog.js';
-import { discoverLocalModels } from '../src/models.js';
+import { DOWNLOAD_COMPLETE_MARKER, discoverLocalModels } from '../src/models.js';
 import { ggufHeader } from './helpers/configless-gguf-fixtures.js';
-import { deferred, renderPage, type RenderedPage, stubApi, waitFor } from './render.js';
+import { byRole, deferred, renderPage, type RenderedPage, stubApi, waitFor } from './render.js';
 
 let root: string;
 let modelsDir: string;
@@ -60,12 +62,23 @@ function systemOneModels(): SystemOneModelInfo[] {
     systemOneModel(join(modelsDir, 'clairic-flash-gguf'), 'Clairic-Flash-UD-Q4_K_XL.gguf', 'UD-Q4_K_XL', 'clairic'),
     systemOneModel(join(modelsDir, 'clairic-gguf'), 'Clairic-UD-Q4_K_XL.gguf', 'UD-Q4_K_XL', 'clairic'),
     {
-      id: 'clef-2',
-      name: 'clef-2',
-      path: join(modelsDir, 'clef-2'),
+      id: 'Clef-2-UD-Q6_K',
+      name: 'Clef-2-UD-Q6_K',
+      path: join(modelsDir, 'clef-2-gguf-ud-q6_k', 'UD-Q6_K', 'Clef-2-UD-Q6_K-00001-of-00002.gguf'),
       modelType: 'clef',
-      format: 'mlx',
-      variant: 'BF16',
+      format: 'gguf',
+      variant: 'UD-Q6_K',
+      supportsImages: true,
+      contextWindow: 16384,
+      resident: false,
+    },
+    {
+      id: 'Clef-2-UD-Q4_K_XL',
+      name: 'Clef-2-UD-Q4_K_XL',
+      path: join(modelsDir, 'clef-2-gguf', 'UD-Q4_K_XL', 'Clef-2-UD-Q4_K_XL-00001-of-00002.gguf'),
+      modelType: 'clef',
+      format: 'gguf',
+      variant: 'UD-Q4_K_XL',
       supportsImages: true,
       contextWindow: 16384,
       resident: false,
@@ -101,7 +114,7 @@ function routes(): Record<string, unknown> {
   return {
     '/systemone/state': state,
     '/models': { ...discoverLocalModels(modelsDir), dir: modelsDir },
-    '/host': { totalMemBytes: 128 * 1024 ** 3, diskFreeBytes: null },
+    '/host': { totalMemBytes: 128 * 1024 ** 3, diskFreeBytes: null, platform: 'darwin' },
     '/catalog': { items: catalogWithState(modelsDir) },
     '/catalog/updates': { items: [] },
     '/downloads': { jobs: [] },
@@ -147,8 +160,12 @@ async function openAt(href: string): Promise<{ mode: string | null; model: strin
 }
 
 function plant(folder: string, files: Record<string, Buffer | string>): void {
-  mkdirSync(join(modelsDir, folder));
-  for (const [name, bytes] of Object.entries(files)) writeFileSync(join(modelsDir, folder, name), bytes);
+  mkdirSync(join(modelsDir, folder), { recursive: true });
+  for (const [name, bytes] of Object.entries(files)) {
+    const dest = join(modelsDir, folder, name);
+    mkdirSync(dirname(dest), { recursive: true });
+    writeFileSync(dest, bytes);
+  }
 }
 
 describe('Open on a System One card', () => {
@@ -157,10 +174,27 @@ describe('Open on a System One card', () => {
     ['Clairic (27B)', 'clairic-gguf', 'clairic-gguf', 'UD-Q4_K_XL', 'Clairic-UD-Q4_K_XL', 'extract'],
     // The folder holds two builds: the card's build picks its file.
     ['CLEF Flash (9B)', 'clef-flash-gguf', 'clef-flash-gguf', 'Q8_0', 'Clef-Flash-Q8_0', 'decide'],
-    ['Clef-2 (35B-A3B)', 'clef-2', 'clef-2', 'BF16', 'clef-2', 'decide'],
+    ['Clef-2 (35B-A3B) UD-Q6_K', 'clef-2-gguf-ud-q6_k', 'clef-2-gguf-ud-q6_k', 'UD-Q6_K', 'Clef-2-UD-Q6_K', 'decide'],
+    ['Clef-2 (35B-A3B) UD-Q4_K_XL', 'clef-2-gguf-ud-q6_k', 'clef-2-gguf', 'UD-Q4_K_XL', 'Clef-2-UD-Q4_K_XL', 'decide'],
     // The second build of a CLEF entry, in the folder with the suffix.
     ['CLEF (27B)', 'clef-gguf', 'clef-gguf-q4_k_m', 'Q4_K_M', 'Clef-Q4_K_M', 'decide'],
   ])('%s opens its model in its mode', async (_label, entrySlug, buildSlug, build, id, mode) => {
+    const clef2Config = JSON.stringify({
+      model_type: 'qwen4_moe',
+      text_config: { hidden_size: 2048 },
+      vision_config: { hidden_size: 1152 },
+    });
+    const clef2Sidecars = {
+      'config.json': clef2Config,
+      'mmproj-BF16.gguf': 'proj',
+      'joint_head_config.json': '{}',
+      'joint_head.safetensors': 'w',
+      'tokenizer_config.json': '{}',
+      'tiktoken.model': 'ranks',
+      'preprocessor_config.json': '{}',
+      'processor_config.json': '{}',
+      'video_preprocessor_config.json': '{}',
+    };
     plant('clairic-flash-gguf', { 'config.json': '{}', 'Clairic-Flash-UD-Q4_K_XL.gguf': 'w' });
     plant('clairic-gguf', { 'config.json': '{}', 'Clairic-UD-Q4_K_XL.gguf': 'w' });
     plant('clef-flash-gguf', {
@@ -168,17 +202,15 @@ describe('Open on a System One card', () => {
       'Clef-Flash-Q8_0.gguf': ggufHeader('clef'),
     });
     plant('clef-gguf-q4_k_m', { 'Clef-Q4_K_M.gguf': ggufHeader('clef') });
-    plant('clef-2', {
-      'config.json': JSON.stringify({
-        model_type: 'qwen4_moe',
-        text_config: { hidden_size: 2048 },
-        vision_config: { hidden_size: 1152 },
-      }),
-      'model.safetensors': 'w',
-      'joint_head_config.json': '{}',
-      'joint_head.safetensors': 'w',
-      'tokenizer_config.json': '{}',
-      'tiktoken.model': 'ranks',
+    plant('clef-2-gguf-ud-q6_k', {
+      ...clef2Sidecars,
+      'UD-Q6_K/Clef-2-UD-Q6_K-00001-of-00002.gguf': 's1',
+      'UD-Q6_K/Clef-2-UD-Q6_K-00002-of-00002.gguf': 's2',
+    });
+    plant('clef-2-gguf', {
+      ...clef2Sidecars,
+      'UD-Q4_K_XL/Clef-2-UD-Q4_K_XL-00001-of-00002.gguf': 's1',
+      'UD-Q4_K_XL/Clef-2-UD-Q4_K_XL-00002-of-00002.gguf': 's2',
     });
     const href = await openLink(entrySlug, buildSlug);
     expect(href).toBe(`/system-one?model=${buildSlug}&build=${build}`);
@@ -186,7 +218,10 @@ describe('Open on a System One card', () => {
   });
 
   it('offers image inputs for Clef-2 in Single and Batch without offering PDFs', async () => {
-    expect(await openAt('/system-one?model=clef-2&build=BF16')).toEqual({ mode: 'decide', model: 'clef-2' });
+    expect(await openAt('/system-one?model=clef-2-gguf-ud-q6_k&build=UD-Q6_K')).toEqual({
+      mode: 'decide',
+      model: 'Clef-2-UD-Q6_K',
+    });
     const root = mounted!.container;
     const accepted = 'image/png,image/jpeg,image/webp';
     expect(root.querySelector('input[aria-label="Attach images"]')?.getAttribute('accept')).toBe(accepted);
@@ -241,7 +276,7 @@ describe('the System One drawer and the empty card while they load', () => {
   }
 
   it('shows one placeholder per System One entry once the catalog is there, and names both kinds', async () => {
-    const held = deferred({ totalMemBytes: 128 * 1024 ** 3, diskFreeBytes: null });
+    const held = deferred({ totalMemBytes: 128 * 1024 ** 3, diskFreeBytes: null, platform: 'darwin' });
     restoreApi = stubApi({ ...routes(), '/host': held.body });
     mounted = await renderPage(createElement(MemoryRouter, null, createElement(Both)), (text) =>
       text.includes('Install a System One model to get started'),
@@ -255,7 +290,7 @@ describe('the System One drawer and the empty card while they load', () => {
     await waitFor(() => document.querySelectorAll('#empty-card [data-model]').length === 5);
     expect(
       [...document.querySelectorAll('#empty-card [data-model]')].map((card) => card.getAttribute('data-model')),
-    ).toEqual(['clairic-flash-gguf', 'clairic-gguf', 'clef-flash-gguf', 'clef-gguf', 'clef-2']);
+    ).toEqual(['clairic-flash-gguf', 'clairic-gguf', 'clef-flash-gguf', 'clef-gguf', 'clef-2-gguf-ud-q6_k']);
   });
 
   it('shows two placeholders before the catalog answers', async () => {
@@ -271,14 +306,19 @@ describe('the System One drawer and the empty card while they load', () => {
 });
 
 describe('systemOneModelBases catalog slug matching', () => {
-  it('groups both local Clef-2 conversions with BF16 and selects the requested variant', () => {
+  it('groups both GGUF Clef-2 builds with a local BF16 checkpoint and selects the requested variant', () => {
     const models = systemOneModels();
-    for (const variant of ['UD-Q6_K', 'UD-Q4_K_XL']) {
-      models.push({
-        ...systemOneModel(join(modelsDir, `clef-2-${variant.toLowerCase()}`), `Clef-2-${variant}.gguf`, variant),
-        supportsImages: true,
-      });
-    }
+    models.push({
+      id: 'clef-2',
+      name: 'clef-2',
+      path: join(modelsDir, 'clef-2'),
+      modelType: 'clef',
+      format: 'mlx',
+      variant: 'BF16',
+      supportsImages: true,
+      contextWindow: 16384,
+      resident: false,
+    });
     const group = systemOneModelBases(models, 'Clef-2-UD-Q6_K', false, catalogWithState(modelsDir)).find(
       (b) => b.base === 'Clef-2',
     );
@@ -338,5 +378,464 @@ describe('systemOneModelBases catalog slug matching', () => {
     expect(byBase.get('AliasTwo')?.note).toBeTruthy();
     expect(byBase.get('CustomLocal')?.recommended).toBeUndefined();
     expect(byBase.get('CustomLocal')?.note).toBeUndefined();
+  });
+});
+
+function sampleImage(id = 'img-1', name = 'photo.png'): MediaAttachment {
+  return {
+    id,
+    name,
+    contentType: 'image/png',
+    sizeBytes: 3,
+    base64: 'AAAA',
+    dataUrl: 'data:image/png;base64,AAAA',
+    rotation: 0,
+    kind: 'image',
+  };
+}
+
+function setNativeTextareaValue(textarea: HTMLTextAreaElement, value: string): void {
+  Reflect.set(HTMLTextAreaElement.prototype, 'value', value, textarea);
+  textarea.dispatchEvent(new Event('input', { bubbles: true }));
+}
+
+describe('lacksNamedFile hides Open on Models card and Open in System One in ModelDrawer', () => {
+  it('hides Open and Open in System One when Clef-2 lacks tiktoken.model and restores them once repaired', async () => {
+    const slug = 'clef-2-gguf-ud-q6_k';
+    const files: Record<string, string> = {
+      'config.json': JSON.stringify({
+        model_type: 'qwen4_moe',
+        text_config: { hidden_size: 2048 },
+        vision_config: { hidden_size: 1152 },
+      }),
+      'UD-Q6_K/Clef-2-UD-Q6_K-00001-of-00002.gguf': 's1',
+      'UD-Q6_K/Clef-2-UD-Q6_K-00002-of-00002.gguf': 's2',
+      'mmproj-BF16.gguf': 'proj',
+      'joint_head_config.json': '{}',
+      'joint_head.safetensors': 'h',
+      'tokenizer_config.json': '{}',
+      'preprocessor_config.json': '{}',
+      'processor_config.json': '{}',
+      'video_preprocessor_config.json': '{}',
+    };
+    plant(slug, {
+      ...files,
+      [DOWNLOAD_COMPLETE_MARKER]: JSON.stringify({
+        repo: 'Brooooooklyn/Clef-2-GGUF',
+        revision: 'a'.repeat(40),
+        files: Object.keys(files),
+        scope: 'full',
+        completedAt: '2026-01-01T00:00:00.000Z',
+      }),
+    });
+
+    const metricRoutes = {
+      '/metrics/summary': { totals: { turns: 0, ok: 0, error: 0, cancelled: 0 }, byModel: [], latency: null },
+      '/metrics/timeseries': { points: [] },
+      '/metrics/speculative': { models: [] },
+      '/metrics/turns': { rows: [] },
+    };
+    restoreApi = stubApi({ ...routes(), ...metricRoutes });
+    mounted = await renderPage(
+      createElement(MemoryRouter, { initialEntries: ['/models'] }, createElement(Models)),
+      (text) => text.includes('System One models'),
+    );
+    await waitFor(() => mounted!.container.querySelector(`#system-one-models [data-model="${slug}"]`) !== null, 3000);
+    const card = mounted.container.querySelector<HTMLElement>(`#system-one-models [data-model="${slug}"]`)!;
+    await waitFor(() => byRole(card, 'button', 'Update') !== null);
+    expect(card.querySelector('a[href^="/system-one"]')).toBeNull();
+    // Open the ModelDrawer via Details link (or URL focus): Open in System One must be hidden while lacksNamedFile is true.
+    act(() => {
+      card.querySelector<HTMLAnchorElement>(`a[href="/models?focus=${slug}"]`)!.click();
+    });
+    await waitFor(() => document.body.textContent?.includes('On disk') === true);
+    expect(byRole(document.body, 'button', 'Open in System One')).toBeNull();
+    mounted.unmount();
+    mounted = undefined;
+    restoreApi();
+    restoreApi = undefined;
+
+    // Adding tiktoken.model clears lacksNamedFile and enables both Open affordances.
+    writeFileSync(join(modelsDir, slug, 'tiktoken.model'), 'ranks');
+    restoreApi = stubApi({ ...routes(), ...metricRoutes });
+    mounted = await renderPage(
+      createElement(MemoryRouter, { initialEntries: [`/models?focus=${slug}`] }, createElement(Models)),
+      (text) => text.includes('System One models'),
+    );
+    await waitFor(
+      () =>
+        mounted!.container.querySelector(`#system-one-models [data-model="${slug}"] a[href^="/system-one"]`) !== null,
+      3000,
+    );
+    await waitFor(() => byRole(document.body, 'button', 'Open in System One') !== null);
+  });
+});
+
+describe('Decide JSON view + text-only model guard and PDF filtering', () => {
+  it('blocks raw JSON images on text-only CLEF, shows the warning in JSON view, preserves decisionImages on text edits, and ignores PDFs', async () => {
+    const calls: Array<{ method: string; path: string; body?: unknown }> = [];
+    const textOnlyState: SystemOneState = {
+      sidecarRunning: true,
+      models: [
+        {
+          id: 'Clef-Flash-Q8_0',
+          name: 'Clef-Flash-Q8_0',
+          modelType: 'clef',
+          format: 'gguf',
+          variant: 'Q8_0',
+          supportsImages: false,
+          contextWindow: 16384,
+          resident: false,
+          path: join(modelsDir, 'clef-flash-gguf', 'Clef-Flash-Q8_0.gguf'),
+        },
+        {
+          id: 'clef-2',
+          name: 'clef-2',
+          modelType: 'clef',
+          format: 'mlx',
+          variant: 'BF16',
+          supportsImages: true,
+          contextWindow: 16384,
+          resident: false,
+          path: join(modelsDir, 'clef-2'),
+        },
+      ],
+      activeJobId: null,
+      history: [],
+    };
+    restoreApi = stubApi(
+      {
+        ...routes(),
+        '/systemone/state': textOnlyState,
+        'POST /systemone/run': { jobId: 'job-1' },
+      },
+      { onCall: (call) => calls.push({ method: call.method, path: call.path, body: call.body }) },
+    );
+
+    mounted = await renderPage(
+      createElement(MemoryRouter, { initialEntries: ['/system-one?model=Clef-Flash-Q8_0'] }, createElement(SystemOne)),
+      (text) => text.includes('Try an example'),
+    );
+    const rootEl = mounted.container;
+    await waitFor(
+      () => rootEl.querySelector('button[aria-haspopup="menu"]')?.getAttribute('title') === 'Clef-Flash-Q8_0',
+    );
+
+    // Switch left pane to JSON view.
+    act(() => {
+      rootEl.querySelector<HTMLButtonElement>('[aria-label="Input view"] [data-value="json"]')!.click();
+    });
+    const textarea = () => rootEl.querySelector<HTMLTextAreaElement>('textarea[aria-label="Raw JSON request payload"]');
+    await waitFor(() => textarea() !== null);
+
+    // Paste Decide JSON with an image AND a PDF document: PDF must be ignored, image triggers warning & blocks Run.
+    const rawWithImageAndPdf = JSON.stringify({
+      state: 'Inspect this',
+      questions: { ok: { type: 'noul' } },
+      images: [{ content_type: 'image/png', base64: 'AAAA' }],
+      documents: [{ content_type: 'application/pdf', base64: 'JVBERi0=' }],
+    });
+    act(() => {
+      setNativeTextareaValue(textarea()!, rawWithImageAndPdf);
+    });
+    await waitFor(() => (rootEl.textContent ?? '').includes('Images require Clef-2'));
+
+    // Clicking Run must be blocked — no POST /systemone/run call.
+    const runBtn = byRole(rootEl, 'button', 'Run')!;
+    act(() => {
+      runBtn.click();
+    });
+    await new Promise((resolve) => setTimeout(resolve, 25));
+    expect(calls.filter((c) => c.path.includes('/systemone/run'))).toEqual([]);
+
+    // Editing raw JSON WITHOUT an `images` key on a text-only model must NOT wipe `decisionImages`:
+    // the warning banner stays visible and switching to Visual still remembers the image.
+    const rawWithoutImages = JSON.stringify({
+      state: 'Edited text only',
+      questions: { ok: { type: 'noul' } },
+    });
+    act(() => {
+      setNativeTextareaValue(textarea()!, rawWithoutImages);
+    });
+    await waitFor(() => textarea()!.value.includes('Edited text only'));
+    expect(rootEl.textContent ?? '').toContain('Images require Clef-2');
+
+    // Clicking Remove images clears the warning banner.
+    act(() => {
+      byRole(rootEl, 'button', 'Remove images')!.click();
+    });
+    await waitFor(() => !(rootEl.textContent ?? '').includes('Images require Clef-2'));
+  });
+});
+
+describe('BatchView Decide text-only image recovery and Decide error copy', () => {
+  it('shows warning banner with Remove images, keeps chips removable in Case Inspector, and omits PDF from Decide errors', async () => {
+    const initialRow = createBatchRow({
+      label: 'Image Case',
+      stateText: 'Check receipt',
+      attachments: [sampleImage('img-batch-1', 'receipt.png')],
+    });
+    function Harness(): ReactNode {
+      const [rows, setRows] = useState([initialRow]);
+      return createElement(BatchView, {
+        mode: 'decide',
+        supportsDecisionImages: false,
+        modelName: 'Clef-Flash-Q8_0',
+        fields: [],
+        clefQuestions: [],
+        fieldWarnings: {},
+        clefWarnings: {},
+        policy: DEFAULT_DECISION_POLICY,
+        onPolicyChange: () => {},
+        rows,
+        onRowsChange: setRows,
+        primaryColumn: '',
+        onPrimaryColumnChange: () => {},
+        running: false,
+        runningRowId: null,
+        canRun: true,
+        runTooltip: 'Run',
+        onRunAll: () => {},
+        onRunRow: () => {},
+        onCancel: () => {},
+        onLoadSample: () => {},
+        onFieldsChange: () => {},
+        onClefQuestionsChange: () => {},
+      });
+    }
+
+    mounted = await renderPage(createElement(Harness), (text) => text.includes('Images require Clef-2'));
+    const rootEl = mounted.container;
+
+    // Open Case Inspector while !allowMedia: attachment chip + Remove button are visible, no Attach input.
+    act(() => {
+      byRole(rootEl, 'button', 'Inspect case 1')!.click();
+    });
+    await waitFor(() => byRole(document.body, 'button', 'Remove receipt.png') !== null);
+    expect(document.body.querySelector('input[type="file"][aria-label*="Attach"]')).toBeNull();
+
+    // Remove via the chip's Remove button clears the warning banner too.
+    act(() => {
+      byRole(document.body, 'button', 'Remove receipt.png')!.click();
+    });
+    await waitFor(() => !(rootEl.textContent ?? '').includes('Images require Clef-2'));
+  });
+
+  it('clears all batch row images via the top banner Remove images button', async () => {
+    const rowA = createBatchRow({ label: 'Case A', stateText: 'a', attachments: [sampleImage('a1', 'a.png')] });
+    const rowB = createBatchRow({ label: 'Case B', stateText: 'b', attachments: [sampleImage('b1', 'b.png')] });
+    function Harness(): ReactNode {
+      const [rows, setRows] = useState([rowA, rowB]);
+      return createElement(BatchView, {
+        mode: 'decide',
+        supportsDecisionImages: false,
+        modelName: 'Clef-Flash-Q8_0',
+        fields: [],
+        clefQuestions: [],
+        fieldWarnings: {},
+        clefWarnings: {},
+        policy: DEFAULT_DECISION_POLICY,
+        onPolicyChange: () => {},
+        rows,
+        onRowsChange: setRows,
+        primaryColumn: '',
+        onPrimaryColumnChange: () => {},
+        running: false,
+        runningRowId: null,
+        canRun: true,
+        runTooltip: 'Run',
+        onRunAll: () => {},
+        onRunRow: () => {},
+        onCancel: () => {},
+        onLoadSample: () => {},
+        onFieldsChange: () => {},
+        onClefQuestionsChange: () => {},
+      });
+    }
+
+    mounted = await renderPage(createElement(Harness), (text) => text.includes('Images require Clef-2'));
+    act(() => {
+      byRole(mounted!.container, 'button', 'Remove images')!.click();
+    });
+    await waitFor(() => !(mounted!.container.textContent ?? '').includes('Images require Clef-2'));
+  });
+
+  it('reports image-only error copy when uploading unsupported files in Batch Decide mode', async () => {
+    function Harness(): ReactNode {
+      const [rows, setRows] = useState(() => [createBatchRow({ label: 'Case 1', stateText: 'hi' })]);
+      return createElement(BatchView, {
+        mode: 'decide',
+        supportsDecisionImages: true,
+        modelName: 'clef-2',
+        fields: [],
+        clefQuestions: [],
+        fieldWarnings: {},
+        clefWarnings: {},
+        policy: DEFAULT_DECISION_POLICY,
+        onPolicyChange: () => {},
+        rows,
+        onRowsChange: setRows,
+        primaryColumn: '',
+        onPrimaryColumnChange: () => {},
+        running: false,
+        runningRowId: null,
+        canRun: true,
+        runTooltip: 'Run',
+        onRunAll: () => {},
+        onRunRow: () => {},
+        onCancel: () => {},
+        onLoadSample: () => {},
+        onFieldsChange: () => {},
+        onClefQuestionsChange: () => {},
+      });
+    }
+
+    mounted = await renderPage(createElement(Harness), (text) => text.includes('Import'));
+    act(() => {
+      byRole(mounted!.container, 'button', 'Import')!.click();
+    });
+    const mediaInput = () =>
+      mounted!.container.querySelector<HTMLInputElement>('input[aria-label="Upload images as batch cases"]');
+    await waitFor(() => mediaInput() !== null);
+
+    const gif = new File(['gif'], 'loop.gif', { type: 'image/gif' });
+    Object.defineProperty(mediaInput()!, 'files', { value: [gif], configurable: true });
+    act(() => {
+      mediaInput()!.dispatchEvent(new Event('change', { bubbles: true }));
+    });
+    await waitFor(() => (mounted!.container.textContent ?? '').includes('loop.gif'));
+    expect(mounted.container.textContent).toContain('PNG, JPEG, or WebP image');
+    expect(mounted.container.textContent).not.toContain('or PDF');
+  });
+});
+
+describe('MediaDropzone async race, sticky error reset, non-composer allowMedia, and Decide copy', () => {
+  const OriginalFileReader = globalThis.FileReader;
+
+  afterEach(() => {
+    globalThis.FileReader = OriginalFileReader;
+  });
+
+  it('does not resurrect removed attachments when an in-flight FileReader completes, and cancels reads on Clear / mode change', async () => {
+    const pendingReads: Array<{ finish: (dataUrl: string) => void }> = [];
+    class DeferredFileReader {
+      result: string | null = null;
+      error: Error | null = null;
+      onload: (() => void) | null = null;
+      onerror: (() => void) | null = null;
+      readAsDataURL(): void {
+        pendingReads.push({
+          finish: (dataUrl: string) => {
+            this.result = dataUrl;
+            this.onload?.();
+          },
+        });
+      }
+    }
+    globalThis.FileReader = DeferredFileReader as unknown as typeof FileReader;
+
+    let latestAttachments: MediaAttachment[] = [];
+    let setAllowMediaExternal!: (v: boolean) => void;
+    function Harness(): ReactNode {
+      const [attachments, setAttachments] = useState<MediaAttachment[]>([sampleImage('existing-1', 'first.png')]);
+      const [text, setText] = useState('');
+      const [allowMedia, setAllowMedia] = useState(true);
+      latestAttachments = attachments;
+      setAllowMediaExternal = setAllowMedia;
+      return createElement(MediaDropzone, {
+        textId: 'dz-test',
+        text,
+        onTextChange: setText,
+        attachments,
+        onChange: setAttachments,
+        allowMedia,
+        allowPdf: false,
+        onClear: () => {
+          setText('');
+          setAttachments([]);
+        },
+      });
+    }
+
+    mounted = await renderPage(createElement(Harness), (text) => text.includes('first.png'));
+    const input = mounted.container.querySelector<HTMLInputElement>('input[type="file"]')!;
+    const fileB = new File(['bbb'], 'second.png', { type: 'image/png' });
+    Object.defineProperty(input, 'files', { value: [fileB], configurable: true });
+    act(() => {
+      input.dispatchEvent(new Event('change', { bubbles: true }));
+    });
+    await waitFor(() => pendingReads.length === 1);
+
+    // Concurrently remove `first.png` before `second.png` finishes reading.
+    act(() => {
+      byRole(mounted!.container, 'button', 'Remove first.png')!.click();
+    });
+    expect(latestAttachments).toEqual([]);
+
+    // Now finish reading `second.png`: `first.png` must NOT be resurrected!
+    await act(async () => {
+      pendingReads[0]!.finish('data:image/png;base64,QkJC');
+      await Promise.resolve();
+    });
+    expect(latestAttachments.map((a) => a.name)).toEqual(['second.png']);
+
+    // Start another read, then flip allowMedia=false before it resolves: stale read must be ignored.
+    const fileC = new File(['ccc'], 'third.png', { type: 'image/png' });
+    Object.defineProperty(input, 'files', { value: [fileC], configurable: true });
+    act(() => {
+      input.dispatchEvent(new Event('change', { bubbles: true }));
+    });
+    await waitFor(() => pendingReads.length === 2);
+
+    act(() => {
+      setAllowMediaExternal(false);
+    });
+    await act(async () => {
+      pendingReads[1]!.finish('data:image/png;base64,Q0ND');
+      await Promise.resolve();
+    });
+    expect(latestAttachments.map((a) => a.name)).toEqual(['second.png']);
+  });
+
+  it('uses image-only error copy when allowPdf=false, resets error on prop changes, and guards non-composer allowMedia', async () => {
+    let setAllowPdfExternal!: (v: boolean) => void;
+    let setAllowMediaExternal!: (v: boolean) => void;
+    function Harness(): ReactNode {
+      const [attachments, setAttachments] = useState<MediaAttachment[]>([]);
+      const [allowPdf, setAllowPdf] = useState(false);
+      const [allowMedia, setAllowMedia] = useState(true);
+      setAllowPdfExternal = setAllowPdf;
+      setAllowMediaExternal = setAllowMedia;
+      return createElement(MediaDropzone, {
+        attachments,
+        onChange: setAttachments,
+        allowMedia,
+        allowPdf,
+      });
+    }
+
+    mounted = await renderPage(createElement(Harness), (text) => text.includes('Drop images (up to 4, 8 MB max)'));
+    const input = mounted.container.querySelector<HTMLInputElement>('input[type="file"]')!;
+    const badFile = new File(['gif'], 'anim.gif', { type: 'image/gif' });
+    Object.defineProperty(input, 'files', { value: [badFile], configurable: true });
+    act(() => {
+      input.dispatchEvent(new Event('change', { bubbles: true }));
+    });
+    await waitFor(() => (mounted!.container.textContent ?? '').includes('anim.gif'));
+    expect(mounted.container.textContent).toContain('PNG, JPEG, or WebP image');
+    expect(mounted.container.textContent).not.toContain('PDF');
+
+    // Flipping allowPdf resets the sticky error.
+    act(() => {
+      setAllowPdfExternal(true);
+    });
+    await waitFor(() => !(mounted!.container.textContent ?? '').includes('anim.gif'));
+
+    // Flipping allowMedia=false in non-composer mode removes file input and Attach button.
+    act(() => {
+      setAllowMediaExternal(false);
+    });
+    await waitFor(() => mounted!.container.querySelector('input[type="file"]') === null);
+    expect(byRole(mounted.container, 'button', 'Attach')).toBeNull();
   });
 });

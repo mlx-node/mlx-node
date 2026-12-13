@@ -6,6 +6,7 @@ import {
   type DragEvent,
   type ReactElement,
   type ReactNode,
+  useEffect,
   useRef,
   useState,
 } from 'react';
@@ -74,26 +75,45 @@ export function MediaDropzone({
   onClear,
 }: MediaDropzoneProps): ReactElement {
   const inputRef = useRef<HTMLInputElement | null>(null);
+  const attachmentsRef = useRef(attachments);
+  attachmentsRef.current = attachments;
+  const onChangeRef = useRef(onChange);
+  onChangeRef.current = onChange;
+  const epochRef = useRef(0);
   const staticMotion = useStaticMotion();
   const [dragging, setDragging] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
+  useEffect(() => {
+    setError(null);
+    setDragging(false);
+    return () => {
+      epochRef.current += 1;
+    };
+  }, [allowMedia, allowPdf, textId]);
+
   const totalBytes = attachments.reduce((sum, item) => sum + item.sizeBytes, 0);
   const isComposer = text !== undefined && onTextChange !== undefined;
+  const maxFilesError = allowPdf
+    ? `Up to ${String(CLAIRIC_MAX_IMAGES)} images or PDFs are supported per request.`
+    : `Up to ${String(CLAIRIC_MAX_IMAGES)} images are supported per request.`;
 
   const ingestFiles = async (fileList: FileList | File[]): Promise<void> => {
+    if (disabled || !allowMedia) return;
+    const epoch = epochRef.current;
     setError(null);
     const incoming = Array.from(fileList);
     if (incoming.length === 0) return;
 
-    const added: MediaAttachment[] = [];
+    const read: MediaAttachment[] = [];
     const errors: string[] = [];
-    let runningCount = attachments.length;
-    let runningBytes = totalBytes;
+    let runningCount = attachmentsRef.current.length;
+    let runningBytes = attachmentsRef.current.reduce((sum, item) => sum + item.sizeBytes, 0);
 
     for (const file of incoming) {
+      if (epochRef.current !== epoch) return;
       if (runningCount >= CLAIRIC_MAX_IMAGES) {
-        errors.push(`Up to ${String(CLAIRIC_MAX_IMAGES)} images or PDFs are supported per request.`);
+        errors.push(maxFilesError);
         break;
       }
       const mime = normalizeMime(file);
@@ -102,7 +122,11 @@ export function MediaDropzone({
         continue;
       }
       if (!ACCEPTED_MIME.has(mime)) {
-        errors.push(`"${file.name}" is not a supported PNG, JPEG, WebP, or PDF file.`);
+        errors.push(
+          allowPdf
+            ? `"${file.name}" is not a supported PNG, JPEG, WebP, or PDF file.`
+            : `"${file.name}" is not a supported PNG, JPEG, or WebP image.`,
+        );
         continue;
       }
       if (file.size > CLAIRIC_MAX_MEDIA_BYTES) {
@@ -115,10 +139,11 @@ export function MediaDropzone({
       }
       try {
         const dataUrl = await readFileAsDataUrl(file);
+        if (epochRef.current !== epoch) return;
         const comma = dataUrl.indexOf(',');
         const base64 = comma === -1 ? '' : dataUrl.slice(comma + 1);
         const kind = mime === 'application/pdf' ? 'pdf' : 'image';
-        added.push({
+        read.push({
           id: nextDraftId(kind),
           name: file.name,
           contentType: mime === 'image/jpg' ? 'image/jpeg' : mime,
@@ -131,17 +156,42 @@ export function MediaDropzone({
         runningCount += 1;
         runningBytes += file.size;
       } catch {
+        if (epochRef.current !== epoch) return;
         errors.push(`Could not read "${file.name}".`);
       }
     }
 
+    if (epochRef.current !== epoch) return;
+
+    const latest = attachmentsRef.current;
+    const added: MediaAttachment[] = [];
+    let latestCount = latest.length;
+    let latestBytes = latest.reduce((sum, item) => sum + item.sizeBytes, 0);
+    for (const item of read) {
+      if (latestCount >= CLAIRIC_MAX_IMAGES) {
+        errors.push(maxFilesError);
+        break;
+      }
+      if (latestBytes + item.sizeBytes > CLAIRIC_MAX_TOTAL_MEDIA_BYTES) {
+        errors.push(`Adding "${item.name}" exceeds the 8 MiB combined media limit.`);
+        continue;
+      }
+      added.push(item);
+      latestCount += 1;
+      latestBytes += item.sizeBytes;
+    }
+
     if (errors.length > 0) setError(errors.join(' '));
-    if (added.length > 0) onChange([...attachments, ...added]);
+    if (added.length > 0) {
+      const next = [...latest, ...added];
+      attachmentsRef.current = next;
+      onChangeRef.current(next);
+    }
   };
 
   const handleInputChange = (event: ChangeEvent<HTMLInputElement>): void => {
     const files = event.target.files;
-    if (files !== null && files.length > 0) {
+    if (!disabled && allowMedia && files !== null && files.length > 0) {
       void ingestFiles(files);
     }
     event.target.value = '';
@@ -172,19 +222,27 @@ export function MediaDropzone({
   };
 
   const rotateItem = (id: string): void => {
-    onChange(attachments.map((item) => (item.id === id ? { ...item, rotation: nextRotation(item.rotation) } : item)));
+    const next = attachmentsRef.current.map((item) =>
+      item.id === id ? { ...item, rotation: nextRotation(item.rotation) } : item,
+    );
+    attachmentsRef.current = next;
+    onChangeRef.current(next);
   };
 
   const removeItem = (id: string): void => {
     setError(null);
-    onChange(attachments.filter((item) => item.id !== id));
+    const next = attachmentsRef.current.filter((item) => item.id !== id);
+    attachmentsRef.current = next;
+    onChangeRef.current(next);
   };
 
   const summaryCopy =
     attachments.length === 0
-      ? allowPdf
-        ? 'Drop images or PDF (up to 4, 8 MB max)'
-        : 'Drop images (up to 4, 8 MB max)'
+      ? !allowMedia
+        ? 'Attachments unavailable'
+        : allowPdf
+          ? 'Drop images or PDF (up to 4, 8 MB max)'
+          : 'Drop images (up to 4, 8 MB max)'
       : `${String(attachments.length)}/${String(CLAIRIC_MAX_IMAGES)} attached · ${formatBytes(totalBytes)} / 8 MB`;
 
   // The rows measure their place only when the list changes. A move of the page around them is not a layout change
@@ -232,7 +290,7 @@ export function MediaDropzone({
                 </span>
               </div>
               <div className={styles.itemBtns}>
-                {item.kind === 'image' ? (
+                {allowMedia && item.kind === 'image' ? (
                   <IconButton
                     label={`Rotate ${item.name} (${String(item.rotation)}°)`}
                     icon={<RotateCw size={13} strokeWidth={1.75} aria-hidden="true" />}
@@ -258,7 +316,10 @@ export function MediaDropzone({
     const compactText = allowMedia && attachments.length > 0 && text.length === 0;
     const resolvedPlaceholder = compactText
       ? 'Optional note or extra context for the attached file…'
-      : (placeholder ?? 'Paste text, or drop / paste an image or PDF here…');
+      : (placeholder ??
+        (allowPdf
+          ? 'Paste text, or drop / paste an image or PDF here…'
+          : 'Paste text, or drop / paste an image here…'));
 
     return (
       <div className={cn(styles.root, className)}>
@@ -301,9 +362,7 @@ export function MediaDropzone({
             onChange={(event) => onTextChange(event.target.value)}
           />
 
-          {allowMedia && attachmentStrip !== null ? (
-            <div className={styles.composerMedia}>{attachmentStrip}</div>
-          ) : null}
+          {attachmentStrip !== null ? <div className={styles.composerMedia}>{attachmentStrip}</div> : null}
 
           <div className={styles.composerBar}>
             <div className={styles.composerBarLeft}>
@@ -339,7 +398,11 @@ export function MediaDropzone({
                   variant="ghost"
                   size="sm"
                   disabled={disabled}
-                  onClick={onClear}
+                  onClick={() => {
+                    epochRef.current += 1;
+                    setError(null);
+                    onClear();
+                  }}
                   className={styles.attachBtn}
                 >
                   Clear
@@ -363,8 +426,9 @@ export function MediaDropzone({
       <div
         className={styles.bar}
         data-dragging={dragging ? 'true' : undefined}
-        data-disabled={disabled ? 'true' : undefined}
+        data-disabled={disabled || !allowMedia ? 'true' : undefined}
         onDragOver={(event) => {
+          if (!allowMedia) return;
           event.preventDefault();
           if (!disabled) setDragging(true);
         }}
@@ -374,32 +438,36 @@ export function MediaDropzone({
         }}
         onDrop={handleDrop}
       >
-        <input
-          ref={inputRef}
-          type="file"
-          className={styles.hiddenInput}
-          accept={allowPdf ? 'image/png,image/jpeg,image/webp,application/pdf' : 'image/png,image/jpeg,image/webp'}
-          multiple
-          disabled={disabled}
-          onChange={handleInputChange}
-          aria-label={allowPdf ? 'Attach images or PDFs' : 'Attach images'}
-        />
+        {allowMedia ? (
+          <input
+            ref={inputRef}
+            type="file"
+            className={styles.hiddenInput}
+            accept={allowPdf ? 'image/png,image/jpeg,image/webp,application/pdf' : 'image/png,image/jpeg,image/webp'}
+            multiple
+            disabled={disabled}
+            onChange={handleInputChange}
+            aria-label={allowPdf ? 'Attach images or PDFs' : 'Attach images'}
+          />
+        ) : null}
         <span className={styles.prompt}>
           <Paperclip size={14} strokeWidth={1.75} className={styles.icon} aria-hidden="true" />
           <span className={styles.copy}>{summaryCopy}</span>
         </span>
         <span className={styles.actions}>
           {extraAction}
-          <Button
-            type="button"
-            variant="ghost"
-            size="sm"
-            disabled={disabled || attachments.length >= CLAIRIC_MAX_IMAGES}
-            onClick={() => inputRef.current?.click()}
-            className={styles.attachBtn}
-          >
-            Attach
-          </Button>
+          {allowMedia ? (
+            <Button
+              type="button"
+              variant="ghost"
+              size="sm"
+              disabled={disabled || attachments.length >= CLAIRIC_MAX_IMAGES}
+              onClick={() => inputRef.current?.click()}
+              className={styles.attachBtn}
+            >
+              Attach
+            </Button>
+          ) : null}
         </span>
       </div>
 

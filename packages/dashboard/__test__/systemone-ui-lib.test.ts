@@ -17,12 +17,15 @@ import {
   exportBatchToCsv,
   normalizePolicy,
   parseBatchImportText,
+  requestedModel,
   scanNumbersInText,
   summarizeRouting,
   type ClefAnswer,
   type DecisionPolicy,
   type MediaAttachment,
 } from '../ui/src/lib/system-one.js';
+import type { SystemOneModelInfo } from '../ui/src/lib/types.js';
+import { restoreHistoryMedia, systemOneModelBases } from '../ui/src/pages/system-one/model-options.js';
 
 it('embeds images in a Clef-2 decision while preserving JSON state and rotation', () => {
   const image: MediaAttachment = {
@@ -632,5 +635,95 @@ describe('API guide snippets (Python, Node SDK & custom endpointUrl)', () => {
     });
     expect(sdkExtract).toContain("import { ClairicModel } from '@mlx-node/lm';");
     expect(sdkExtract).toContain('model.extract(');
+  });
+});
+
+describe('restoreHistoryMedia, systemOneModelBases, and nested requestedModel', () => {
+  it('filters PDFs when allowPdf is false while preserving images, and restores both by default', () => {
+    const payload = {
+      images: [
+        { content_type: 'image/png', base64: 'AAAA', rotation: 90 },
+        { content_type: 'application/pdf', base64: 'JVBERi0=' },
+        'data:application/pdf;base64,JVBERi0=',
+      ],
+      documents: [{ content_type: 'application/pdf', base64: 'JVBERi0=' }, { omitted: true }],
+    };
+
+    const decideRestored = restoreHistoryMedia(payload, { allowPdf: false });
+    expect(decideRestored.attachments).toHaveLength(1);
+    expect(decideRestored.attachments[0]).toMatchObject({
+      kind: 'image',
+      contentType: 'image/png',
+      base64: 'AAAA',
+      rotation: 90,
+    });
+    expect(decideRestored.omittedCount).toBe(0);
+
+    const extractRestored = restoreHistoryMedia(payload);
+    expect(extractRestored.attachments.filter((a) => a.kind === 'pdf')).toHaveLength(1);
+    expect(extractRestored.omittedCount).toBe(1);
+  });
+
+  it('recognizes "clef 2" prefix and falls back to model.variant or format instead of hardcoding BF16', () => {
+    const models: SystemOneModelInfo[] = [
+      {
+        id: 'clef-2-4bit',
+        name: 'Clef 2',
+        modelType: 'clef',
+        format: 'mlx',
+        variant: '4-bit',
+        supportsImages: true,
+        contextWindow: 16384,
+        resident: false,
+        path: '/models/clef-2-4bit',
+      },
+      {
+        id: 'clef-2-endpoint',
+        name: 'clef-2',
+        modelType: 'clef',
+        format: 'gguf',
+        variant: null,
+        supportsImages: true,
+        contextWindow: 16384,
+        resident: false,
+        path: '/models/clef-2',
+      },
+      {
+        id: 'clef-2-space-q6',
+        name: 'Clef 2 UD-Q6_K',
+        modelType: 'clef',
+        format: 'gguf',
+        variant: 'UD-Q6_K',
+        supportsImages: true,
+        contextWindow: 16384,
+        resident: false,
+        path: '/models/clef-2-gguf/UD-Q6_K/Clef-2-UD-Q6_K-00001-of-00002.gguf',
+      },
+    ];
+
+    const bases = systemOneModelBases(models, null, false);
+    expect(bases).toHaveLength(1);
+    expect(bases[0]!.base).toBe('Clef-2');
+    expect(bases[0]!.variants.map((v) => v.label)).toEqual(['4-bit', 'GGUF', 'UD-Q6_K']);
+  });
+
+  it('matches nested variant-folder GGUF paths (POSIX and Windows) in requestedModel', () => {
+    const models = [
+      {
+        id: 'Clef-2-UD-Q6_K',
+        name: 'Clef-2-UD-Q6_K',
+        variant: 'UD-Q6_K',
+        path: '/models/clef-2-gguf/UD-Q6_K/Clef-2-UD-Q6_K-00001-of-00002.gguf',
+      },
+      {
+        id: 'Clef-2-UD-Q4_K_XL',
+        name: 'Clef-2-UD-Q4_K_XL',
+        variant: 'UD-Q4_K_XL',
+        path: 'C:\\models\\clef-2-win\\UD-Q4_K_XL\\Clef-2-UD-Q4_K_XL-00001-of-00002.gguf',
+      },
+    ];
+    expect(requestedModel(models, 'clef-2-gguf', 'UD-Q6_K')?.id).toBe('Clef-2-UD-Q6_K');
+    expect(requestedModel(models, 'clef-2-win', 'UD-Q4_K_XL')?.id).toBe('Clef-2-UD-Q4_K_XL');
+    expect(requestedModel(models, 'clef-2-gguf', 'UD-Q4_K_XL')).toBeUndefined();
   });
 });

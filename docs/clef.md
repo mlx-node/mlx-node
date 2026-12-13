@@ -6,20 +6,49 @@ in one backbone pass. They are exposed separately from chat models.
 
 ## Clef-2
 
-Choose **Clef-2 (35B-A3B)** under **System One → Decide** or install
-the BF16 checkpoint with `mlx download model -m Cloudflare/clef-2 --output models/clef-2`. Keep the 33
+Choose **Clef-2 (35B-A3B)** on the **Models** page or under **System One → Decide**
+to install a pre-quantized GGUF build from
+[`Brooooooklyn/Clef-2-GGUF`](https://huggingface.co/Brooooooklyn/Clef-2-GGUF):
+
+| Build        | Size    | Folder                | Memory floor                                | Notes                                            |
+| ------------ | ------- | --------------------- | ------------------------------------------- | ------------------------------------------------ |
+| `UD-Q6_K`    | 51.1 GB | `clef-2-gguf-ud-q6_k` | 64 GiB RAM (plus 32 GiB+ CUDA on non-macOS) | Recommended · Q8_0 Engram streams from SSD       |
+| `UD-Q4_K_XL` | 36.8 GB | `clef-2-gguf`         | 32 GiB RAM (plus 32 GiB+ CUDA on non-macOS) | 14.4 GB smaller · IQ4_NL Engram streams from SSD |
+
+Both builds bundle the split 2-shard GGUF weights, `mmproj-BF16.gguf`,
+`joint_head.safetensors`, `joint_head_config.json`, `config.json`,
+`tokenizer_config.json`, `tiktoken.model`, and the processor configs in one
+repo. To install from the CLI instead of the app:
+
+```sh
+mlx download model -m Brooooooklyn/Clef-2-GGUF \
+  --glob '*UD-Q6_K-*.gguf' --glob 'mmproj-BF16.gguf' \
+  --glob 'joint_head*' --glob 'tiktoken.model' \
+  --glob '*processor_config.json' \
+  --output models/clef-2-gguf-ud-q6_k
+```
+
+Replace `UD-Q6_K` with `UD-Q4_K_XL` and `--output models/clef-2-gguf` for the
+smaller build.
+
+You can also download the upstream BF16 checkpoint directly with
+`mlx download model -m Cloudflare/clef-2 --output models/clef-2`. Keep the 33
 safetensors shards, index, config, `tiktoken.model`, `tokenizer_config.json`
 and both joint-head files together. Older downloads may lack `tiktoken.model`.
 Run the updated downloader again to complete them. For a read-only checkpoint,
 set `MLX_CLEF2_TIKTOKEN_PATH` to the original Qwen4 rank file. A managed
-install missing the ranks also offers **Update** in the model catalog.
+install missing a required sidecar such as `tiktoken.model` also offers
+**Update** in the model catalog.
 
 ### Local GGUF conversion
 
-Use Python 3.10 or newer with NumPy and a llama.cpp build with the shared
-`ggml-base` library. Set `PYTHON` to the interpreter and `GGML_BASE_LIBRARY`
-to the shared library path if it is outside the system search path.
-Each command streams one bundle into a new directory.
+To convert a local `Cloudflare/clef-2` BF16 checkpoint yourself instead of
+downloading `Brooooooklyn/Clef-2-GGUF`, use Python 3.10 or newer with NumPy
+and a llama.cpp build with the shared `ggml-base` library. Set `PYTHON` to
+the interpreter and `GGML_BASE_LIBRARY` to the shared library path if it is
+outside the system search path. Each command streams one bundle (split 2-shard
+GGUF weights, `mmproj-BF16.gguf`, and the copied joint head, tokenizer, and
+processor configs) into a new directory.
 
 ```sh
 mlx convert -i models/clef-2 -o models/clef-2-ud-q6_k -q --q-recipe UD-Q6_K
@@ -163,15 +192,26 @@ loader summary logs both counts.
 
 ### In the app's catalog
 
-The Models page and System One offer CLEF Flash (9B) and CLEF (27B) from the
-ggml-org GGUFs (`Clef-Flash-GGUF`, `Clef-GGUF`), one GGUF file per build and no
-other file: no `config.json`, no tokenizer, no mmproj. Q8_0 is the first build
-because it is the build inside the 0.01 gate in the table above. Q4_K_M is
-offered too, as a smaller download. The Q4_K_M number above (0.08, outside the
-gate) is for the 9B, CLEF Flash; there is no Q4_K_M measurement of the 27B, and
-the current uploads have not been measured. The app install path is
-covered by tests with small fixture files only; no install of the real weights
-through the app was run. See [dashboard.md](dashboard.md) for the install rules.
+The Models page and System One offer:
+
+- **CLEF Flash (9B)** and **CLEF (27B)** from the ggml-org GGUFs
+  (`Clef-Flash-GGUF`, `Clef-GGUF`), one GGUF file per build and no other file:
+  no `config.json`, no tokenizer, no mmproj. Q8_0 is the first build because it
+  is the build inside the 0.01 gate in the table above. Q4_K_M is offered too,
+  as a smaller download. The Q4_K_M number above (0.08, outside the gate) is
+  for the 9B, CLEF Flash; there is no Q4_K_M measurement of the 27B, and the
+  current uploads have not been measured.
+- **Clef-2 (35B-A3B)** from `Brooooooklyn/Clef-2-GGUF` (`UD-Q6_K`, 51.1 GB,
+  recommended at 64 GiB+ RAM; `UD-Q4_K_XL`, 36.8 GB, from 32 GiB RAM; both
+  require 32 GiB+ CUDA on non-macOS hosts). Unlike CLEF and CLEF Flash, each
+  Clef-2 build downloads its split 2-shard GGUF together with `mmproj-BF16.gguf`,
+  `joint_head.safetensors`, `joint_head_config.json`, `config.json`,
+  `tokenizer_config.json`, `tiktoken.model`, and the processor configs from the
+  same repository.
+
+The app install path is covered by tests with small fixture files only; no
+install of the real weights through the app was run. See
+[dashboard.md](dashboard.md) for the install rules.
 
 ## TypeScript
 
@@ -215,10 +255,11 @@ Put the checkpoint in a child directory of your models directory:
 mlx serve --models-dir /absolute/path/to/models --model clef-flash --port 8080
 ```
 
-Send `POST /v1/systemone` with `model`, `state`, and `questions`. The response
-contains `model`, `answers`, and `usage`, with `output_tokens: 0`. The
-`x-typesafe-request-id` response header identifies the request. Authentication
-uses the server's existing bearer-token configuration.
+Send `POST /v1/systemone` with `model`, `state`, `questions`, and optional
+`images` (Clef-2 only: up to 4 PNG, JPEG, or WebP attachments; see
+[Clef-2](#clef-2)). The response contains `model`, `answers`, and `usage`, with
+`output_tokens: 0`. The `x-typesafe-request-id` response header identifies the
+request. Authentication uses the server's existing bearer-token configuration.
 
 ```ts
 import { TypeSafeClient } from '@typesafe-ai/sdk';

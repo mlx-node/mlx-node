@@ -5,6 +5,7 @@ import { Alert } from '../../components/arc/alert/alert';
 import { Button } from '../../components/arc/button/button';
 import { Drawer, DrawerContent } from '../../components/arc/drawer/drawer';
 import { EmptyState } from '../../components/arc/empty-state/empty-state';
+import { catalogItemsForHost } from '../../lib/catalog';
 import type { CatalogItem, CatalogResponse, CatalogUpdatesResponse, HostResponse } from '../../lib/types';
 import type { AsyncState } from '../../lib/use-api';
 import { PageSection } from '../../shell/page';
@@ -19,6 +20,13 @@ export function isSystemOneCatalogItem(item: CatalogItem): boolean {
 
 /** Placeholders before the catalog answers: one row of the grid. */
 const PLACEHOLDERS_BEFORE_CATALOG = 2;
+
+function visibleSystemOneItems(catalog: CatalogResponse | undefined, host: HostResponse | undefined): CatalogItem[] {
+  return catalogItemsForHost(
+    (catalog?.items ?? []).filter((item) => !item.hidden && isSystemOneCatalogItem(item)),
+    host,
+  );
+}
 
 /** The loading cards: one per System One entry once the catalog is there. */
 function SystemOnePlaceholders({ catalog }: { catalog: AsyncState<CatalogResponse> }): ReactElement {
@@ -52,7 +60,7 @@ export function SystemOneModelsDrawer({
   host,
   downloads,
 }: SystemOneModelsDrawerProps): ReactElement {
-  const items = (catalog.data?.items ?? []).filter((item) => !item.hidden && isSystemOneCatalogItem(item));
+  const items = visibleSystemOneItems(catalog.data, host.data);
   const { chosen, choose } = useChosenBuilds();
 
   return (
@@ -118,13 +126,13 @@ export function NoSystemOneModelsCard({
   host: AsyncState<HostResponse>;
   downloads: ModelDownloads;
 }): ReactElement {
-  const items = (catalog.data?.items ?? []).filter((item) => !item.hidden && isSystemOneCatalogItem(item));
+  const items = visibleSystemOneItems(catalog.data, host.data);
   const { chosen, choose } = useChosenBuilds();
 
   return (
     <PageSection
       title="Install a System One model to get started"
-      description="Clairic models extract fields from text, images and PDFs. CLEF models answer yes/no, choice and score questions. The 9B models are faster, the 27B models more accurate."
+      description="Clairic models extract fields from text, images and PDFs. CLEF models answer yes/no, choice and score questions. The 9B models are faster, the 27B models more accurate, and Clef-2 (35B-A3B) adds image support for decisions."
     >
       {(catalog.data === undefined && catalog.error === undefined) || host.loading ? (
         <SystemOnePlaceholders catalog={catalog} />

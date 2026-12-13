@@ -21,11 +21,16 @@ export class ClefModel implements DecisionModel {
     await this.native.dispose();
   }
   async decide(request: ClefRequest, options?: { signal?: AbortSignal }): Promise<ClefResult> {
-    return this.decideRaw(JSON.stringify(request), options);
+    validateClefRequest(request);
+    return this.decideValidated(JSON.stringify(request), request, options);
   }
   async decideRaw(raw: string, options?: { signal?: AbortSignal }): Promise<ClefResult> {
     const request: unknown = JSON.parse(raw);
     validateClefRequest(request);
+    return this.decideValidated(raw, request, options);
+  }
+  /** @internal Dispatch a request already parsed and validated by the caller (e.g. HTTP endpoint). */
+  async decideValidated(raw: string, request: ClefRequest, options?: { signal?: AbortSignal }): Promise<ClefResult> {
     const signal = options?.signal;
     signal?.throwIfAborted();
     const cancellation = new ClefCancellation();

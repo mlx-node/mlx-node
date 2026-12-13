@@ -108,7 +108,7 @@ Optional Arguments:
   --model-type, -m      Model type (auto-detected if not specified)
                         Options: paddleocr-vl, pp-lcnet-ori, uvdoc, qwen3_asr, qwen3_tts,
                         qwen3_5, qwen3_5_moe, lfm2_moe, lfm2, qianfan-ocr,
-                        privacy-filter, muse_glimmer, nemotron_h, k2_horizon
+                        privacy-filter, muse_glimmer, nemotron_h, k2_horizon, clef
   --verbose, -v         Enable verbose logging
   --help, -h            Show this help message
 
@@ -295,6 +295,9 @@ Model Types:
                         target dtype, then re-quantized by the requested
                         --q-mode (mxfp8 recommended — matches the source
                         precision class).
+  clef                  Clef-2 multimodal decision model (BF16 SafeTensors to
+                        native Qwen4 GGUF bundle via -q --q-recipe UD-Q6_K or
+                        UD-Q4_K_XL).
 
 GGUF Support:
   When --input points to a .gguf file, the converter automatically parses the
@@ -367,7 +370,11 @@ export async function run(argv: string[]) {
   const verbose = args.verbose!;
 
   const recipe = args['q-recipe']?.toUpperCase();
-  if (recipe === 'UD-Q6_K' || recipe === 'UD-Q4_K_XL') {
+  if (recipe === 'UD-Q6_K' || recipe === 'UD-Q4_K_XL' || args['model-type'] === 'clef') {
+    if (recipe !== 'UD-Q6_K' && recipe !== 'UD-Q4_K_XL') {
+      console.error('Error: --model-type clef requires -q and --q-recipe UD-Q6_K or UD-Q4_K_XL');
+      process.exit(1);
+    }
     if (
       !args.quantize ||
       args.dtype ||
@@ -382,13 +389,48 @@ export async function run(argv: string[]) {
       args['config-dir'] ||
       (args['model-type'] && args['model-type'] !== 'clef')
     ) {
-      throw new Error('Clef-2 recipes require -q and a BF16 input directory. The tensor formats are fixed.');
+      console.error('Error: Clef-2 recipes require -q and a BF16 input directory. The tensor formats are fixed.');
+      process.exit(1);
+    }
+    if (!existsSync(inputPath)) {
+      console.error(`Error: Input directory not found: ${inputPath}`);
+      process.exit(1);
+    }
+    if (!statSync(inputPath).isDirectory()) {
+      console.error(`Error: Clef-2 conversion requires a BF16 input directory: ${inputPath}`);
+      process.exit(1);
+    }
+    const clefImatrixPath = args['imatrix-path'] ? resolve(args['imatrix-path']) : undefined;
+    if (clefImatrixPath !== undefined) {
+      if (!existsSync(clefImatrixPath)) {
+        console.error(`Error: imatrix file not found: ${clefImatrixPath}`);
+        process.exit(1);
+      }
+      if (!clefImatrixPath.endsWith('.gguf') && !clefImatrixPath.endsWith('.gguf_file')) {
+        console.error('Error: --imatrix-path must point to a .gguf or .gguf_file');
+        process.exit(1);
+      }
     }
     const script = fileURLToPath(new URL('../../scripts/clef2.py', import.meta.url));
-    const matrix = args['imatrix-path'] ? ['--imatrix', resolve(args['imatrix-path'])] : [];
-    execFileSync(process.env.PYTHON ?? 'python3', [script, inputPath, outputDir, recipe, ...matrix], {
-      stdio: 'inherit',
-    });
+    if (!existsSync(script)) {
+      console.error(`Error: Clef-2 conversion script not found: ${script}`);
+      process.exit(1);
+    }
+    const python = process.env.PYTHON ?? 'python3';
+    const matrix = clefImatrixPath ? ['--imatrix', clefImatrixPath] : [];
+    try {
+      execFileSync(python, [script, inputPath, outputDir, recipe, ...matrix], {
+        stdio: 'inherit',
+      });
+    } catch (error: unknown) {
+      const err = error as NodeJS.ErrnoException & { status?: number | null };
+      if (typeof err.status === 'number' && err.status !== 0) {
+        process.exit(err.status);
+      }
+      const detail = err.code === 'ENOENT' ? `Python executable not found: ${python}` : err.message || String(error);
+      console.error(`Error: Clef-2 conversion failed: ${detail}`);
+      process.exit(1);
+    }
     return;
   }
 

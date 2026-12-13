@@ -5,7 +5,7 @@ import { join } from 'node:path';
 import type { LoadableModel } from '@mlx-node/lm';
 import type { ServableModel } from '@mlx-node/server';
 import { FLUSH_MS } from '@mlx-node/server/supervision';
-import { afterEach, describe, expect, it } from 'vite-plus/test';
+import { afterEach, describe, expect, it, vi } from 'vite-plus/test';
 
 import { createInferenceHost, type InferenceHost } from '../../../packages/server/src/host/index.js';
 
@@ -91,6 +91,43 @@ describe('host close', () => {
     }
     await host.server.registry.settleModelDisposals();
     expect(disposals()).toBe(1);
+  });
+
+  it('disposes a decision model when primary is unregistered with dispose and the last alias drops later without dispose', async () => {
+    const { host, disposals } = await decisionHost();
+    host.server.registry.unregister('clef-2', { dispose: true });
+    expect(disposals()).toBe(0);
+    // Dropping the final alias without `{ dispose: true }` (e.g. during alias repointing) still triggers disposal.
+    host.server.registry.unregister('alias');
+    await host.server.registry.settleModelDisposals();
+    expect(disposals()).toBe(1);
+  });
+
+  it('catches synchronous throws from decision model dispose() without escaping unregister()', async () => {
+    const host = await createInferenceHost({
+      port: 0,
+      modelsDir: await modelsDir(),
+      disableStore: true,
+      estimateContextWindow: async () => null,
+      coldCacheDrain: () => true,
+      sweepCacheLeftovers: () => 0,
+    });
+    hosts.push(host);
+    const released = vi.fn();
+    host.server.registry.setBindingReleaseListener(released);
+    const throwingModel = {
+      kind: 'decision' as const,
+      async decideRaw(): Promise<never> {
+        throw new Error('not invoked');
+      },
+      dispose(): Promise<void> {
+        throw new Error('sync dispose boom');
+      },
+    };
+    host.server.registry.registerDecision('clef-boom', throwingModel);
+    expect(() => host.server.registry.unregister('clef-boom', { dispose: true })).not.toThrow();
+    await expect(host.server.registry.settleModelDisposals()).resolves.toBeUndefined();
+    expect(released).toHaveBeenCalledTimes(1);
   });
 
   // Mutation HC1: a fresh FLUSH_MS deadline per model → red (the second

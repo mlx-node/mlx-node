@@ -483,6 +483,8 @@ export interface GgufDiscoveryMetadata {
   embeddingLength?: number;
   /** `${architecture}.context_length` of the backbone GGUF. */
   contextLength?: number;
+  /** True when a `qwen4exp` GGUF header carries inline `visual.*` vision tensors. */
+  hasInlineVision?: boolean;
   /** Per-checkpoint `general.sampling.*` metadata (`temp`, `top_p`, `top_k`, `min_p`, `penalty_repeat`). */
   sampling?: GgufSamplingMetadata;
 }
@@ -715,15 +717,21 @@ async function readGgufSourceDiscoveryMetadataInternal(
   }
   if (!architecture) throw new Error('GGUF does not declare a non-empty general.architecture');
   let isQwen3NonDense = architecture === 'qwen3' && hasQwen3NonDenseKey;
+  let hasInlineVision = false;
   const qwen3Tracker = architecture === 'qwen3' && !isQwen3NonDense ? new Qwen3TensorShapeTracker() : undefined;
-  if (qwen3Tracker !== undefined && tensors > 0) {
+  const scanInlineVision = architecture === 'qwen4exp';
+  if ((qwen3Tracker !== undefined || scanInlineVision) && tensors > 0) {
     for (let index = 0; index < tensors; index++) {
       const name = await reader.string();
       const rank = await reader.u32();
       if (rank === 0 || rank > 4) throw new Error('invalid GGUF tensor rank');
       reader.skip(rank * 8 + 4 + 8);
-      if (qwen3Tracker.inspect(name)) {
+      if (qwen3Tracker !== undefined && qwen3Tracker.inspect(name)) {
         isQwen3NonDense = true;
+        break;
+      }
+      if (scanInlineVision && name.startsWith('visual.')) {
+        hasInlineVision = true;
         break;
       }
     }
@@ -748,6 +756,7 @@ async function readGgufSourceDiscoveryMetadataInternal(
       ...(projectionDim !== undefined ? { projectionDim } : {}),
       ...(embeddingLength !== undefined ? { embeddingLength } : {}),
       ...(contextLength !== undefined ? { contextLength } : {}),
+      ...(hasInlineVision ? { hasInlineVision: true } : {}),
       ...(sampling !== undefined ? { sampling } : {}),
     },
     splitCount,
@@ -1038,15 +1047,21 @@ function readGgufSingleDiscoveryMetadataSync(path: string): DiscoveryReadResult 
     }
     if (!architecture) throw new Error('GGUF does not declare a non-empty general.architecture');
     let isQwen3NonDense = architecture === 'qwen3' && hasQwen3NonDenseKey;
+    let hasInlineVision = false;
     const qwen3Tracker = architecture === 'qwen3' && !isQwen3NonDense ? new Qwen3TensorShapeTracker() : undefined;
-    if (qwen3Tracker !== undefined && tensors > 0) {
+    const scanInlineVision = architecture === 'qwen4exp';
+    if ((qwen3Tracker !== undefined || scanInlineVision) && tensors > 0) {
       for (let index = 0; index < tensors; index++) {
         const name = reader.string();
         const rank = reader.u32();
         if (rank === 0 || rank > 4) throw new Error('invalid GGUF tensor rank');
         reader.skip(rank * 8 + 4 + 8);
-        if (qwen3Tracker.inspect(name)) {
+        if (qwen3Tracker !== undefined && qwen3Tracker.inspect(name)) {
           isQwen3NonDense = true;
+          break;
+        }
+        if (scanInlineVision && name.startsWith('visual.')) {
+          hasInlineVision = true;
           break;
         }
       }
@@ -1071,6 +1086,7 @@ function readGgufSingleDiscoveryMetadataSync(path: string): DiscoveryReadResult 
         ...(projectionDim !== undefined ? { projectionDim } : {}),
         ...(embeddingLength !== undefined ? { embeddingLength } : {}),
         ...(contextLength !== undefined ? { contextLength } : {}),
+        ...(hasInlineVision ? { hasInlineVision: true } : {}),
         ...(sampling !== undefined ? { sampling } : {}),
       },
       splitCount,

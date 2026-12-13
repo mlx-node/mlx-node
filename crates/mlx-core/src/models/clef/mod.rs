@@ -9,7 +9,11 @@ pub(crate) mod head;
 #[cfg(feature = "test-hooks")]
 #[doc(hidden)]
 pub mod head;
+#[cfg(not(feature = "test-hooks"))]
 pub(crate) mod tokenizer;
+#[cfg(feature = "test-hooks")]
+#[doc(hidden)]
+pub mod tokenizer;
 use crate::models::qwen3_5::{
     model::{Qwen3_5Model, Qwen35FamilyCommand},
     persistence,

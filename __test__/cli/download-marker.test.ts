@@ -385,4 +385,94 @@ describe('download marker', () => {
     expect(hub.downloaded).toEqual([]);
     expect(log.mock.calls.some((args) => String(args[0]).includes('Model already up to date'))).toBe(true);
   });
+
+  it('downloads and certifies tiktoken.model for Cloudflare/clef-2 and repairs missing or uncertified tiktoken.model at the same revision', async () => {
+    const repo = 'Cloudflare/clef-2';
+    hub.sha = 'c'.repeat(40);
+    hub.manifest = [
+      { type: 'file', path: 'config.json', size: 12 },
+      { type: 'file', path: 'model.safetensors', size: 40 },
+      { type: 'file', path: 'joint_head_config.json', size: 16 },
+      { type: 'file', path: 'joint_head.safetensors', size: 24 },
+      { type: 'file', path: 'tokenizer_config.json', size: 20 },
+      { type: 'file', path: 'tiktoken.model', size: 64 },
+    ];
+    hub.snapshotDir = mkdtempSync(join(tmpdir(), 'mlx-clef2-snap-'));
+    const cacheDir = mkdtempSync(join(tmpdir(), 'mlx-clef2-cache-'));
+    const freshDir = join(dir, 'clef2-fresh');
+    const repairDir = join(dir, 'clef2-repair');
+    onTestFinished(() => {
+      for (const path of [hub.snapshotDir, cacheDir]) rmSync(path, { recursive: true, force: true });
+    });
+    const log = vi.spyOn(console, 'log').mockImplementation(() => {});
+    onTestFinished(() => log.mockRestore());
+
+    // 1. Fresh install selects and certifies tiktoken.model when no tokenizer.json or tokenizer-compat exists.
+    await run(['-m', repo, '--complete', '-o', freshDir, '--cache-dir', cacheDir]);
+    const freshMarker = dashboardReadCompletion(freshDir);
+    expect(freshMarker?.scope).toBe('full');
+    expect(freshMarker?.files).toContain('tiktoken.model');
+    expect(existsSync(join(freshDir, 'tiktoken.model'))).toBe(true);
+
+    // 2. Same-revision repair when tiktoken.model is missing from both disk and marker.
+    mkdirSync(repairDir, { recursive: true });
+    writeFileSync(join(repairDir, 'config.json'), '{}'.padEnd(12));
+    writeFileSync(join(repairDir, 'model.safetensors'), 'x'.repeat(40));
+    writeFileSync(join(repairDir, 'joint_head_config.json'), 'x'.repeat(16));
+    writeFileSync(join(repairDir, 'joint_head.safetensors'), 'x'.repeat(24));
+    writeFileSync(join(repairDir, 'tokenizer_config.json'), 'x'.repeat(20));
+    writeFileSync(
+      join(repairDir, DOWNLOAD_COMPLETE_MARKER),
+      JSON.stringify({
+        repo,
+        revision: hub.sha,
+        files: [
+          'config.json',
+          'joint_head.safetensors',
+          'joint_head_config.json',
+          'model.safetensors',
+          'tokenizer_config.json',
+        ],
+        scope: 'full',
+        completedAt: '2026-12-06T00:00:00.000Z',
+      }),
+    );
+
+    hub.downloaded = [];
+    hub.listCalls = 0;
+    await run(['-m', repo, '--complete', '-o', repairDir, '--cache-dir', cacheDir]);
+    expect(hub.downloaded).toEqual(['tiktoken.model']);
+    expect(dashboardReadCompletion(repairDir)?.files).toContain('tiktoken.model');
+
+    // 3. Same-revision marker that does NOT certify tiktoken.model even though a file is on disk must NOT short-circuit
+    // without re-certifying tiktoken.model.
+    writeFileSync(
+      join(repairDir, DOWNLOAD_COMPLETE_MARKER),
+      JSON.stringify({
+        repo,
+        revision: hub.sha,
+        files: [
+          'config.json',
+          'joint_head.safetensors',
+          'joint_head_config.json',
+          'model.safetensors',
+          'tokenizer_config.json',
+        ],
+        scope: 'full',
+        completedAt: '2026-12-06T00:00:00.000Z',
+      }),
+    );
+    hub.downloaded = [];
+    hub.listCalls = 0;
+    await run(['-m', repo, '--complete', '-o', repairDir, '--cache-dir', cacheDir]);
+    expect(hub.listCalls).toBe(1);
+    expect(dashboardReadCompletion(repairDir)?.files).toContain('tiktoken.model');
+
+    // 4. Now certified: subsequent run short-circuits with zero hub calls.
+    hub.downloaded = [];
+    hub.listCalls = 0;
+    await run(['-m', repo, '--complete', '-o', repairDir, '--cache-dir', cacheDir]);
+    expect(hub.listCalls).toBe(0);
+    expect(hub.downloaded).toEqual([]);
+  });
 });

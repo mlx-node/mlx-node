@@ -2817,6 +2817,24 @@ impl Store {
         let resident_token_embd = resident_token_embd_bytes > 0;
         let inline_ple = self.ple_served_inline();
         let read_staging = self.read_staging_bytes()?;
+        let mut rows = super::super::load_plan::row_cache_share_with_options(
+            c,
+            read_staging,
+            resident_token_embd,
+            inline_ple,
+        );
+        if self.decision_only {
+            // Decision-only mode skips pinning `output.weight` / `lm_head.weight`
+            // as a hot bank and gathers option-token lexical rows on demand via
+            // `lookup_rows`. Reserve a bounded LRU share for those rows even when
+            // `token_embd` is resident and PLE is served inline.
+            let output_row_cache = (64u64 << 20).min(
+                (c.vocab_size as u64)
+                    .saturating_mul(c.hidden_size as u64)
+                    .saturating_mul(2),
+            );
+            rows.all = rows.all.saturating_add(output_row_cache);
+        }
         Ok(super::super::load_plan::LoadInventory {
             store_fixed_bytes,
             vision_bytes,
@@ -2824,12 +2842,7 @@ impl Store {
                 all: routed,
                 minimum,
             },
-            rows: super::super::load_plan::row_cache_share_with_options(
-                c,
-                read_staging,
-                resident_token_embd,
-                inline_ple,
-            ),
+            rows,
         })
     }
 

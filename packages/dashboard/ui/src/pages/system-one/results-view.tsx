@@ -560,7 +560,7 @@ export function ResultsView({
             <span className={styles.stepNum}>1</span>
             <span>
               {mode === 'decide'
-                ? 'Paste sample context & define questions on the left (or load a Batch)'
+                ? 'Paste text or JSON (or attach images with Clef-2) and define questions on the left'
                 : 'Paste text or attach an image / PDF and define fields on the left'}
             </span>
           </li>

@@ -104,6 +104,23 @@ interface RunFailure {
   mode: SystemOneMode;
 }
 
+function sameImageAttachments(a: readonly MediaAttachment[], b: readonly MediaAttachment[]): boolean {
+  if (a.length !== b.length) return false;
+  for (let i = 0; i < a.length; i += 1) {
+    const left = a[i]!;
+    const right = b[i]!;
+    if (
+      left.kind !== right.kind ||
+      left.contentType !== right.contentType ||
+      left.base64 !== right.base64 ||
+      left.rotation !== right.rotation
+    ) {
+      return false;
+    }
+  }
+  return true;
+}
+
 export default function SystemOne(): ReactElement {
   const [searchParams, setSearchParams] = useSearchParams();
   const requestedModelParam = searchParams.get('model');
@@ -400,8 +417,23 @@ export default function SystemOne(): ReactElement {
     supportsDecisionImages,
   ]);
 
-  const formattedPayloadJson = useMemo(() => JSON.stringify(structuredPayload, null, 2), [structuredPayload]);
+  const formattedPayloadJson = useMemo(
+    () =>
+      workspaceMode === 'single' && leftView === 'json' && rawJsonDraft === null
+        ? JSON.stringify(structuredPayload, null, 2)
+        : '',
+    [workspaceMode, leftView, rawJsonDraft, structuredPayload],
+  );
   const rawJsonValue = rawJsonDraft ?? formattedPayloadJson;
+  const rawJsonHasImages = useMemo(() => {
+    if (mode !== 'decide' || supportsDecisionImages || rawJsonDraft === null) return false;
+    try {
+      const parsed: unknown = JSON.parse(rawJsonDraft);
+      return isPlainObject(parsed) && Array.isArray(parsed.images) && parsed.images.length > 0;
+    } catch {
+      return false;
+    }
+  }, [mode, supportsDecisionImages, rawJsonDraft]);
 
   // Validation
   const fieldWarnings = useMemo(() => validateFieldDrafts(fields), [fields]);
@@ -593,7 +625,10 @@ export default function SystemOne(): ReactElement {
       setRawJsonError(null);
       if (Object.hasOwn(parsed, 'questions') && !Object.hasOwn(parsed, 'fields')) {
         const next = parseClefPayload(parsed);
-        setDecisionImages(restoreHistoryMedia(parsed).attachments);
+        if (supportsDecisionImages || Object.hasOwn(parsed, 'images')) {
+          const nextImages = restoreHistoryMedia(parsed, { allowPdf: false }).attachments;
+          setDecisionImages((prev) => (sameImageAttachments(prev, nextImages) ? prev : nextImages));
+        }
         setMode('decide');
         setDecideStateText(next.stateText);
         setClefQuestions(next.questions);
@@ -625,7 +660,7 @@ export default function SystemOne(): ReactElement {
       const parsed = parseClefPayload(preset.payload);
       setDecideStateText(parsed.stateText);
       setClefQuestions(parsed.questions);
-      setDecisionImages(restoreHistoryMedia(preset.payload).attachments);
+      setDecisionImages(restoreHistoryMedia(preset.payload, { allowPdf: false }).attachments);
     } else {
       const parsed = parseClairicPayload(preset.payload);
       setExtractStateText(parsed.stateText);
@@ -1180,10 +1215,6 @@ export default function SystemOne(): ReactElement {
       return;
     }
 
-    if (mode === 'decide' && !supportsDecisionImages && rawJsonDraft === null && decisionImages.length > 0) {
-      toast.error('Select Clef-2 to run with images or remove the attachments.');
-      return;
-    }
     let payloadToSend: Record<string, unknown> = structuredPayload;
     if (rawJsonDraft !== null) {
       try {
@@ -1193,6 +1224,15 @@ export default function SystemOne(): ReactElement {
         toast.error('Invalid JSON payload');
         return;
       }
+    }
+    const payloadHasImages = Array.isArray(payloadToSend.images) && payloadToSend.images.length > 0;
+    if (
+      mode === 'decide' &&
+      !supportsDecisionImages &&
+      (payloadHasImages || (rawJsonDraft === null && decisionImages.length > 0))
+    ) {
+      toast.error('Select Clef-2 to run with images or remove the attachments.');
+      return;
     }
 
     await launchRun(selectedModelForMode.id, payloadToSend, mode, activeAttachments);
@@ -1290,7 +1330,7 @@ export default function SystemOne(): ReactElement {
       const parsed = parseClefPayload(entry.request);
       setDecideStateText(parsed.stateText);
       setClefQuestions(parsed.questions);
-      const restored = restoreHistoryMedia(entry.request);
+      const restored = restoreHistoryMedia(entry.request, { allowPdf: false });
       omittedCount = restored.omittedCount;
       setDecisionImages(restored.attachments);
       setLastSubmittedAttachments(restored.attachments);
@@ -1337,7 +1377,7 @@ export default function SystemOne(): ReactElement {
     link.href = url;
     link.download = `system-one-${selectedModelForMode?.name ?? 'result'}.json`;
     link.click();
-    URL.revokeObjectURL(url);
+    setTimeout(() => URL.revokeObjectURL(url), 1000);
   };
 
   // Hotkey: ⌘↵ to Run
@@ -1456,41 +1496,53 @@ export default function SystemOne(): ReactElement {
     (mode === 'decide'
       ? '~/.mlx-node/models/clef-flash'
       : '~/.mlx-node/models/clairic-flash-gguf/Clairic-Flash-UD-Q4_K_XL.gguf');
+  const needJsonToolbarSnippets = workspaceMode === 'single' && leftView === 'json';
+  const needCodePanel = workspaceMode === 'single' && rightTab === 'code';
+  const needCurlSnippet = apiGuideOpen || needJsonToolbarSnippets || (needCodePanel && codeFormat === 'curl');
+  const needTsSnippet = apiGuideOpen || needJsonToolbarSnippets || (needCodePanel && codeFormat === 'ts');
+  const needPythonSnippet = apiGuideOpen || (needCodePanel && codeFormat === 'python');
+  const needSdkSnippet = apiGuideOpen || (needCodePanel && codeFormat === 'sdk');
   const curlSnippet = useMemo(
-    () => buildCurlCommand(activeModelSlug, structuredPayload, apiEndpointUrl),
-    [activeModelSlug, structuredPayload, apiEndpointUrl],
+    () => (needCurlSnippet ? buildCurlCommand(activeModelSlug, structuredPayload, apiEndpointUrl) : ''),
+    [needCurlSnippet, activeModelSlug, structuredPayload, apiEndpointUrl],
   );
   const tsSnippet = useMemo(
     () =>
-      buildTypeScriptSnippet({
-        model: activeModelSlug,
-        mode,
-        payload: structuredPayload,
-        policy,
-        endpointUrl: apiEndpointUrl,
-      }),
-    [activeModelSlug, mode, structuredPayload, policy, apiEndpointUrl],
+      needTsSnippet
+        ? buildTypeScriptSnippet({
+            model: activeModelSlug,
+            mode,
+            payload: structuredPayload,
+            policy,
+            endpointUrl: apiEndpointUrl,
+          })
+        : '',
+    [needTsSnippet, activeModelSlug, mode, structuredPayload, policy, apiEndpointUrl],
   );
   const pythonSnippet = useMemo(
     () =>
-      buildPythonSnippet({
-        model: activeModelSlug,
-        mode,
-        payload: structuredPayload,
-        policy,
-        endpointUrl: apiEndpointUrl,
-      }),
-    [activeModelSlug, mode, structuredPayload, policy, apiEndpointUrl],
+      needPythonSnippet
+        ? buildPythonSnippet({
+            model: activeModelSlug,
+            mode,
+            payload: structuredPayload,
+            policy,
+            endpointUrl: apiEndpointUrl,
+          })
+        : '',
+    [needPythonSnippet, activeModelSlug, mode, structuredPayload, policy, apiEndpointUrl],
   );
   const sdkSnippet = useMemo(
     () =>
-      buildNodeSdkSnippet({
-        modelPath: activeModelPath,
-        mode,
-        payload: structuredPayload,
-        policy,
-      }),
-    [activeModelPath, mode, structuredPayload, policy],
+      needSdkSnippet
+        ? buildNodeSdkSnippet({
+            modelPath: activeModelPath,
+            mode,
+            payload: structuredPayload,
+            policy,
+          })
+        : '',
+    [needSdkSnippet, activeModelPath, mode, structuredPayload, policy],
   );
 
   const handleJumpToSpan = (fieldName: string): void => {
@@ -1535,6 +1587,26 @@ export default function SystemOne(): ReactElement {
   ]
     .filter((part): part is string => part !== null)
     .join(' · ');
+
+  const decisionImagesWarning =
+    mode === 'decide' && !supportsDecisionImages && (decisionImages.length > 0 || rawJsonHasImages) ? (
+      <Alert tone="warning" title="Images require Clef-2">
+        Switch to Clef-2 or{' '}
+        <Button
+          type="button"
+          variant="secondary"
+          size="sm"
+          disabled={isRunning}
+          onClick={() => {
+            setDecisionImages([]);
+            setRawJsonDraft(null);
+            setRawJsonError(null);
+          }}
+        >
+          Remove images
+        </Button>
+      </Alert>
+    ) : null;
 
   return (
     <Page busy={stateQuery.refreshing}>
@@ -1890,22 +1962,7 @@ export default function SystemOne(): ReactElement {
                       </div>
                     </div>
 
-                    {mode === 'decide' && !supportsDecisionImages && decisionImages.length > 0 ? (
-                      <Alert tone="warning" title="Images require Clef-2">
-                        Switch to Clef-2 or{' '}
-                        <Button
-                          type="button"
-                          variant="secondary"
-                          size="sm"
-                          onClick={() => {
-                            setDecisionImages([]);
-                            setRawJsonDraft(null);
-                          }}
-                        >
-                          Remove images
-                        </Button>
-                      </Alert>
-                    ) : null}
+                    {decisionImagesWarning}
                     <MediaDropzone
                       textId="system-one-state"
                       text={stateText}
@@ -2026,6 +2083,7 @@ export default function SystemOne(): ReactElement {
                       <CopyButton value={curlSnippet} label="Copy cURL" />
                     </div>
                   </div>
+                  {decisionImagesWarning}
                   {rawJsonError !== null ? (
                     <div className={styles.rawErrorStrip} role="alert">
                       {`Invalid JSON: ${rawJsonError}`}

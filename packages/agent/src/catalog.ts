@@ -186,6 +186,19 @@ const CLAIRIC_SIDECARS = [
   'preprocessor_config.json',
 ];
 
+/** The files a Clef-2 GGUF build takes beside its split weights: vision tower, joint head, tokenizer and processors. */
+const CLEF2_SIDECARS = [
+  'mmproj-BF16.gguf',
+  'joint_head.safetensors',
+  'joint_head_config.json',
+  'config.json',
+  'tokenizer_config.json',
+  'tiktoken.model',
+  'preprocessor_config.json',
+  'processor_config.json',
+  'video_preprocessor_config.json',
+];
+
 export const MODEL_CATALOG: readonly CatalogEntry[] = [
   {
     label: 'Qwen4-35B-A3B',
@@ -575,24 +588,29 @@ export const MODEL_CATALOG: readonly CatalogEntry[] = [
     label: 'Clef-2 (35B-A3B)',
     description: 'Multimodal Qwen4 decisions for text, JSON and images',
     category: 'systemone',
+    minMemoryGb: 32,
     builds: [
       {
-        id: 'BF16',
-        hfRepo: 'Cloudflare/clef-2',
-        // Name the required assets so an older install without the Qwen4 ranks
-        // offers Update even if the Hub revision has not changed.
-        globs: [
-          'model-*.safetensors',
-          'model.safetensors.index.json',
-          '*.json',
-          'joint_head.safetensors',
-          'joint_head_config.json',
-          'tokenizer_config.json',
-          'tiktoken.model',
-        ],
-        sizeGb: 113.9,
-        source: 'Cloudflare',
-        included: 'Vision and joint decision head included',
+        id: 'UD-Q6_K',
+        hfRepo: 'Brooooooklyn/Clef-2-GGUF',
+        globs: ['*UD-Q6_K-*.gguf', ...CLEF2_SIDECARS],
+        sizeGb: 51.1,
+        source: 'GGUF',
+        note: 'Recommended',
+        included: 'Q8_0 Engram streams from SSD · Vision and joint head included',
+        folderSuffix: 'ud-q6_k',
+        minMemoryGb: 64,
+        minGpuMemoryGb: 32,
+      },
+      {
+        id: 'UD-Q4_K_XL',
+        hfRepo: 'Brooooooklyn/Clef-2-GGUF',
+        globs: ['*UD-Q4_K_XL-*.gguf', ...CLEF2_SIDECARS],
+        sizeGb: 36.8,
+        source: 'GGUF',
+        note: '14.4 GB smaller',
+        included: 'IQ4_NL Engram streams from SSD · Vision and joint head included',
+        minGpuMemoryGb: 32,
       },
     ],
   },

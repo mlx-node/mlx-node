@@ -41,12 +41,12 @@ const DECIDE_TIPS: readonly ApiTipItem[] = [
     body: 'CLEF evaluates every Yes/No, choice, and rating question over the same context in one pass — combine them into one `questions` object instead of separate HTTP calls.',
   },
   {
-    title: 'Pass structured JSON in state',
-    body: 'CLEF accepts plain text or structured JSON objects in `state`. Consistent JSON keys keep probabilities well-calibrated across production traffic.',
+    title: 'Pass structured JSON and images with Clef-2',
+    body: 'CLEF accepts plain text or structured JSON objects in `state`. With Clef-2 (35B-A3B), you can also attach up to 4 PNG, JPEG, or WebP images (`images: [{ content_type, base64 }]`, max 4 MiB/file) alongside `state`.',
   },
   {
     title: 'Drop-in Cloudflare Workers AI schema',
-    body: 'The request and response payload match `@cf/cloudflare/clef` — swap the endpoint URL to move seamlessly between local Apple Silicon and cloud.',
+    body: 'The request and response payload match `@cf/cloudflare/clef` and Clef-2 — swap the endpoint URL to move seamlessly between local Apple Silicon and cloud.',
   },
 ];
 

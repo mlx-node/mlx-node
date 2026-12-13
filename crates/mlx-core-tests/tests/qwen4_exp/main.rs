@@ -8,6 +8,7 @@
 #![allow(clippy::type_complexity)]
 #![cfg_attr(not(target_os = "macos"), allow(dead_code, unused_imports))]
 
+mod clef2_prefill_tests;
 mod copy_history_tests;
 mod decoder {
     mod batch {

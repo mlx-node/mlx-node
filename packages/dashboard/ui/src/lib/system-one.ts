@@ -105,14 +105,34 @@ export function requestedModel<T extends Pick<SystemOneModelInfo, 'id' | 'name' 
 ): T | undefined {
   const byId = models.find((candidate) => candidate.id === model || candidate.name === model);
   if (byId !== undefined || build === null) return byId;
-  return models.find((candidate) => candidate.variant === build && modelFolder(candidate.path) === model);
+  const direct = models.find(
+    (candidate) => candidate.variant === build && modelFolder(candidate.path).folder === model,
+  );
+  if (direct !== undefined) return direct;
+  return models.find((candidate) => candidate.variant === build && modelFolder(candidate.path).parentFolder === model);
 }
 
-/** The folder of a model in the models directory: its path, or the folder of a GGUF file. */
-function modelFolder(path: string): string {
-  const parts = path.split('/');
+function pathParts(path: string): string[] {
+  const parts: string[] = [];
+  let start = 0;
+  for (let i = 0; i <= path.length; i += 1) {
+    if (i === path.length || path[i] === '/' || path[i] === '\\') {
+      if (i > start) parts.push(path.slice(start, i));
+      start = i + 1;
+    }
+  }
+  return parts;
+}
+
+/** The folder of a model in the models directory: its path, or the folder (and parent folder for variant subfolders) of a GGUF file. */
+function modelFolder(path: string): { folder: string; parentFolder?: string } {
+  const parts = pathParts(path);
   const last = parts[parts.length - 1] ?? '';
-  return (last.toLowerCase().endsWith('.gguf') ? parts[parts.length - 2] : last) ?? '';
+  if (!last.toLowerCase().endsWith('.gguf')) return { folder: last };
+  return {
+    folder: parts[parts.length - 2] ?? '',
+    ...(parts.length >= 3 ? { parentFolder: parts[parts.length - 3] } : {}),
+  };
 }
 
 export function formatModelFamily(modelType: string): string {

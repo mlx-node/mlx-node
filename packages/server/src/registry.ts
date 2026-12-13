@@ -561,9 +561,12 @@ export class ModelRegistry {
           this.bindingReleaseListener?.();
           return;
         }
-        const disposal = model
-          .dispose()
-          .catch((error: unknown) => console.error('[server] failed to dispose a decision model:', error))
+        const disposal = Promise.resolve()
+          .then(() => model.dispose!())
+          .then(
+            () => undefined,
+            (error: unknown) => console.error('[server] failed to dispose a decision model:', error),
+          )
           .finally(() => {
             this.modelDisposals.delete(disposal);
             this.bindingReleaseListener?.();
@@ -583,16 +586,16 @@ export class ModelRegistry {
     return true;
   }
 
-  /** Dispatch leases held across every chat binding. */
+  /** Dispatch leases held across every chat and decision binding. */
   get dispatchLeaseCount(): number {
-    let leases = 0;
+    let leases = this.decisions.dispatchLeaseCount;
     for (const binding of this.sessionRegistriesByModel.values()) leases += binding.inFlight;
     return leases;
   }
 
-  /** Pre-dispatch permits outstanding across every chat binding. */
+  /** Pre-dispatch permits outstanding across every chat and decision binding. */
   get preDispatchAdmitCount(): number {
-    let admits = 0;
+    let admits = this.decisions.preDispatchAdmitCount;
     for (const binding of this.sessionRegistriesByModel.values()) admits += binding.registry.preDispatchAdmitCount;
     return admits;
   }

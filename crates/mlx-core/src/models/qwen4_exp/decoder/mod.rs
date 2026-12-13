@@ -447,6 +447,10 @@ pub struct Decoder {
     /// decode pass the cancel flag is left to the step-boundary snapshot,
     /// so a stop never fails the pass (or a batched pass's peer rows).
     pub decode_pass: bool,
+    /// Active during single-chunk stateless `prefill_decision` (`tokens.len() > 1`,
+    /// no KV pool) where `Decoder::reset()` runs immediately afterward: skips
+    /// unused KV/GDN/indexer persistence without affecting multi-chunk or chat paths.
+    pub(super) stateless_decision: bool,
     pub paged: Option<crate::transformer::paged_kv_cache_adapter::PagedKVCacheAdapter>,
     pub ssd_kv: Option<super::ssd_kv::SsdKvPool>,
     paged_chunk_start: usize,
@@ -817,6 +821,7 @@ impl Decoder {
             media_prompt_len: 0,
             cancelled: None,
             decode_pass: false,
+            stateless_decision: false,
             paged: None,
             ssd_kv: None,
             paged_chunk_start: 0,
@@ -1590,6 +1595,7 @@ impl Decoder {
         self.metal_pending_gdn = vec![None; self.config.num_hidden_layers];
         self.verification = None;
         self.device_routes = DeviceRouteMode::Off;
+        self.stateless_decision = false;
         self.layer_inputs = None;
         self.route_guard = RouteGuard::default();
         self.history.clear();

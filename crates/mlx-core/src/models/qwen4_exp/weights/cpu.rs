@@ -25,11 +25,14 @@ pub(super) fn decode(
         return Err(err("Invalid K-quant row payload"));
     }
     let mut values = vec![0u16; elements];
-    for (src, dst) in bytes.chunks_exact(block).zip(values.chunks_exact_mut(256)) {
+    for (src, dst) in bytes
+        .chunks_exact(block)
+        .zip(values.as_chunks_mut::<256>().0)
+    {
         let scale = |i| f16::from_le_bytes([src[i], src[i + 1]]).to_f32();
         if ty == GgufTensorType::Q6K {
             let d = scale(208);
-            for (j, group) in dst.chunks_exact_mut(16).enumerate() {
+            for (j, group) in dst.as_chunks_mut::<16>().0.iter_mut().enumerate() {
                 let step = d * f32::from(src[192 + j] as i8);
                 for (i, out) in group.iter_mut().enumerate() {
                     *out =
@@ -38,7 +41,7 @@ pub(super) fn decode(
             }
         } else {
             let (d, min) = (scale(0), scale(2));
-            for (j, group) in dst.chunks_exact_mut(32).enumerate() {
+            for (j, group) in dst.as_chunks_mut::<32>().0.iter_mut().enumerate() {
                 let (a, b) = get_scale_min_k4(j, &src[4..16]);
                 let (step, offset) = (d * f32::from(a), min * f32::from(b));
                 for (i, out) in group.iter_mut().enumerate() {

@@ -11,9 +11,15 @@ import type { AddressInfo } from 'node:net';
 import type { ClairicResult, DecisionModel, ExtractionModel } from '@mlx-node/lm';
 import { afterEach, describe, expect, it, vi } from 'vite-plus/test';
 
-vi.mock('@mlx-node/core', () => ({ __internal__: { clearCache: () => {} } }));
+vi.mock('@mlx-node/core', () => ({
+  __internal__: { clearCache: () => {} },
+  ClefCancellation: class {
+    cancel() {}
+  },
+}));
 
 import { formatClefResult, validateClefRequest } from '../../packages/lm/src/clef-types.js';
+import { ClefModel } from '../../packages/lm/src/clef.js';
 import { DecisionQueueFullError } from '../../packages/server/src/decision-registry.js';
 import { handleSystemOne } from '../../packages/server/src/endpoints/systemone.js';
 import { createHandler } from '../../packages/server/src/handler.js';
@@ -109,6 +115,167 @@ describe('CLEF System One', () => {
     last.release();
     await registry.settleModelDisposals();
     expect(dispose).toHaveBeenCalledTimes(1);
+  });
+
+  it('preserves pending disposal when primary alias unregisters with dispose and final alias is repointed without dispose', async () => {
+    const registry = new ModelRegistry();
+    const dispose = vi.fn(async () => {});
+    const native = { ...model(), dispose };
+    const replacement = model();
+    registry.registerDecision('clef-2', native);
+    registry.registerDecision('alias', native);
+    registry.unregister('clef-2', { dispose: true });
+    expect(dispose).not.toHaveBeenCalled();
+    // Re-pointing the last alias to another model calls unregister('alias') without { dispose: true }.
+    registry.registerDecision('alias', replacement);
+    await registry.settleModelDisposals();
+    expect(dispose).toHaveBeenCalledTimes(1);
+  });
+
+  it('blocks swap freeFirst while a decision lease or pre-dispatch permit is held, and frees first when idle', async () => {
+    const registry = new ModelRegistry();
+    const events: string[] = [];
+    const decisionDispose = vi.fn(async () => {
+      events.push('dispose-clef');
+    });
+    const clef = { ...model(), dispose: decisionDispose };
+    const chat = {
+      chatStream: async function* () {},
+    } as unknown as import('@mlx-node/lm').LoadableModel;
+    const entries = [
+      {
+        name: 'clef-2',
+        path: '/clef-2',
+        modelType: 'clef' as const,
+        preset: { sampling: {}, maxOutputTokens: 0 },
+        contextWindow: 16384,
+        supportsImages: true,
+        base: 'clef-2',
+        variant: 'UD-Q6_K',
+        format: 'gguf' as const,
+      },
+      {
+        name: 'qwen4',
+        path: '/qwen4',
+        modelType: 'qwen4_exp' as const,
+        preset: { sampling: {}, maxOutputTokens: 1024 },
+        contextWindow: 262144,
+        supportsImages: true,
+        base: 'qwen4',
+        variant: 'UD-Q4_K_XL',
+        format: 'gguf' as const,
+      },
+    ];
+
+    // 1. Active decision lease prevents freeFirst from dropping aliases or disposing before load.
+    const loadBusy = vi.fn(async (path: string) => {
+      events.push(`load:${path}`);
+      return path === '/clef-2' ? (clef as unknown as import('@mlx-node/lm').LoadableModel) : chat;
+    });
+    const busyController = makeSwapController(
+      entries,
+      registry,
+      loadBusy,
+      'clef-2',
+      undefined,
+      (e) => e.name === 'qwen4',
+    );
+    await busyController.resolveModel('clef-2');
+    await busyController.resolveModel('alias');
+    const lease = registry.decisions.acquire('alias')!;
+    expect(registry.dispatchLeaseCount).toBe(1);
+
+    await busyController.resolveModel('qwen4');
+    expect(events).toEqual(['load:/clef-2', 'load:/qwen4']);
+    expect(decisionDispose).not.toHaveBeenCalled();
+    lease.release();
+    expect(registry.dispatchLeaseCount).toBe(0);
+    await registry.settleModelDisposals();
+    expect(decisionDispose).toHaveBeenCalledTimes(1);
+
+    // 2. Unconsumed pre-dispatch permit also blocks freeFirst.
+    const registry2 = new ModelRegistry();
+    const events2: string[] = [];
+    const dispose2 = vi.fn(async () => {
+      events2.push('dispose-clef');
+    });
+    const clef2 = { ...model(), dispose: dispose2 };
+    const load2 = vi.fn(async (path: string) => {
+      events2.push(`load:${path}`);
+      return path === '/clef-2' ? (clef2 as unknown as import('@mlx-node/lm').LoadableModel) : chat;
+    });
+    const controller2 = makeSwapController(entries, registry2, load2, 'clef-2', undefined, (e) => e.name === 'qwen4');
+    await controller2.resolveModel('clef-2');
+    const permit = registry2.decisions.lane('clef-2')!.beginPreDispatchAdmission();
+    expect(registry2.preDispatchAdmitCount).toBe(1);
+    await controller2.resolveModel('qwen4');
+    expect(events2).toEqual(['load:/clef-2', 'load:/qwen4']);
+    expect(dispose2).not.toHaveBeenCalled();
+    permit.release();
+    expect(registry2.preDispatchAdmitCount).toBe(0);
+    await registry2.settleModelDisposals();
+    expect(dispose2).toHaveBeenCalledTimes(1);
+
+    // 3. Idle decision model IS disposed before loadsAlone target loads.
+    const registry3 = new ModelRegistry();
+    const events3: string[] = [];
+    const dispose3 = vi.fn(async () => {
+      events3.push('dispose-clef');
+    });
+    const clef3 = { ...model(), dispose: dispose3 };
+    const load3 = vi.fn(async (path: string) => {
+      events3.push(`load:${path}`);
+      return path === '/clef-2' ? (clef3 as unknown as import('@mlx-node/lm').LoadableModel) : chat;
+    });
+    const controller3 = makeSwapController(entries, registry3, load3, 'clef-2', undefined, (e) => e.name === 'qwen4');
+    await controller3.resolveModel('clef-2');
+    await controller3.resolveModel('qwen4');
+    expect(events3).toEqual(['load:/clef-2', 'dispose-clef', 'load:/qwen4']);
+  });
+
+  it('parses large /v1/systemone CLEF request JSON only once across router, endpoint, and ClefModel', async () => {
+    const nativeMock = {
+      decideJson: vi.fn(async () =>
+        JSON.stringify({
+          input_tokens: 42,
+          questions: [{ id: 'flag', type: 0, options: ['true', 'false'], probabilities: [0.8, 0.2] }],
+        }),
+      ),
+      dispose: vi.fn(async () => {}),
+    };
+    const clef = new ClefModel(nativeMock as unknown as import('@mlx-node/core').ClefModel);
+    const registry = new ModelRegistry();
+    registry.registerDecision('clef-2', clef);
+    const base = await start(registry);
+
+    const payload = JSON.stringify({
+      model: 'clef-2',
+      state: 'check image',
+      images: [{ content_type: 'IMAGE/PNG', base64: 'AAAA' }],
+      questions: { flag: { type: 'noul' } },
+    });
+    const parseSpy = vi.spyOn(JSON, 'parse');
+    try {
+      const response = await fetch(`${base}/v1/systemone`, { method: 'POST', body: payload });
+      expect(response.status).toBe(200);
+      const requestParses = parseSpy.mock.calls.filter(([arg]) => arg === payload);
+      expect(requestParses).toHaveLength(1);
+      expect(nativeMock.decideJson).toHaveBeenCalledWith(payload, expect.anything());
+    } finally {
+      parseSpy.mockRestore();
+    }
+
+    // ClefModel.decide() validates in place without reparsing its own serialized JSON; decideRaw() still validates.
+    const decideSpy = vi.spyOn(JSON, 'parse');
+    try {
+      await clef.decide({ state: 'ok', images: undefined, questions: { flag: { type: 'noul' } } });
+      expect(decideSpy.mock.calls.filter(([arg]) => String(arg).includes('"state":"ok"'))).toHaveLength(0);
+    } finally {
+      decideSpy.mockRestore();
+    }
+    await expect(clef.decideRaw(JSON.stringify({ state: 'ok', questions: {} }))).rejects.toThrow(
+      'Supply 1 to 256 questions',
+    );
   });
 
   it('shares admission across aliases and re-registration and releases errors', async () => {

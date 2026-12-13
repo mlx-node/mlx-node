@@ -47,12 +47,15 @@ describe('classifyModel', () => {
       'Clairic (27B)': 'cloudflare',
       'CLEF Flash (9B)': 'cloudflare',
       'CLEF (27B)': 'cloudflare',
+      'Clef-2 (35B-A3B)': 'cloudflare',
     });
   });
 
   it.each([
     ['clairic-flash-gguf', 'cloudflare'],
     ['clef-v1', 'cloudflare'],
+    ['clef-2', 'cloudflare'],
+    ['Clef-2-UD-Q6_K', 'cloudflare'],
     // The Local models rows of the CLEF builds: the file stem and the folder.
     ['Clef-Flash-Q8_0', 'cloudflare'],
     ['clef-gguf-q4_k_m', 'cloudflare'],
