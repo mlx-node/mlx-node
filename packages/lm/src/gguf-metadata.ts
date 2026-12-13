@@ -231,24 +231,84 @@ const CONTEXT_LENGTH_SUFFIX = '.context_length';
 const MAX_SPLIT_SHARDS = 1024;
 const SPLIT_DIGITS = 5;
 
+interface GgmlTypeLayout {
+  readonly blockSize: bigint;
+  readonly typeSize: bigint;
+}
+
 /**
- * Supported standalone Qwen4 Engram tensor types, matching native
- * `is_supported_qwen4_engram_type`, `engram_dtype_tier`, `block_size`, and `type_size`
- * (`crates/mlx-core/src/utils/gguf.rs`).
+ * GGML tensor block layouts matching standard GGML formats and native
+ * `GgufTensorType::block_size` / `type_size` (`crates/mlx-core/src/utils/gguf.rs`).
+ * Unknown formats (including `Q8_K = 15`, which native refuses) are omitted so
+ * validation fails closed.
  */
-const QWEN4_ENGRAM_DTYPE_INFO = new Map<
-  number,
-  { readonly blockSize: bigint; readonly typeSize: bigint; readonly tier: number }
->([
-  [0, { blockSize: 1n, typeSize: 4n, tier: 0 }], // F32
-  [30, { blockSize: 1n, typeSize: 2n, tier: 1 }], // BF16
-  [1, { blockSize: 1n, typeSize: 2n, tier: 2 }], // F16
-  [8, { blockSize: 32n, typeSize: 34n, tier: 3 }], // Q8_0
-  [7, { blockSize: 32n, typeSize: 24n, tier: 4 }], // Q5_1
-  [20, { blockSize: 32n, typeSize: 18n, tier: 5 }], // IQ4NL
-  [2, { blockSize: 32n, typeSize: 18n, tier: 6 }], // Q4_0
-  [3, { blockSize: 32n, typeSize: 20n, tier: 6 }], // Q4_1
+const GGML_TYPE_LAYOUT = new Map<number, GgmlTypeLayout>([
+  [0, { blockSize: 1n, typeSize: 4n }], // F32
+  [1, { blockSize: 1n, typeSize: 2n }], // F16
+  [2, { blockSize: 32n, typeSize: 18n }], // Q4_0
+  [3, { blockSize: 32n, typeSize: 20n }], // Q4_1
+  [6, { blockSize: 32n, typeSize: 22n }], // Q5_0
+  [7, { blockSize: 32n, typeSize: 24n }], // Q5_1
+  [8, { blockSize: 32n, typeSize: 34n }], // Q8_0
+  [10, { blockSize: 256n, typeSize: 84n }], // Q2_K
+  [11, { blockSize: 256n, typeSize: 110n }], // Q3_K
+  [12, { blockSize: 256n, typeSize: 144n }], // Q4_K
+  [13, { blockSize: 256n, typeSize: 176n }], // Q5_K
+  [14, { blockSize: 256n, typeSize: 210n }], // Q6_K
+  [16, { blockSize: 256n, typeSize: 66n }], // IQ2_XXS
+  [17, { blockSize: 256n, typeSize: 74n }], // IQ2_XS
+  [18, { blockSize: 256n, typeSize: 98n }], // IQ3_XXS
+  [19, { blockSize: 256n, typeSize: 50n }], // IQ1_S
+  [20, { blockSize: 32n, typeSize: 18n }], // IQ4_NL
+  [21, { blockSize: 256n, typeSize: 110n }], // IQ3_S
+  [22, { blockSize: 256n, typeSize: 82n }], // IQ2_S
+  [23, { blockSize: 256n, typeSize: 136n }], // IQ4_XS
+  [24, { blockSize: 1n, typeSize: 1n }], // I8
+  [25, { blockSize: 1n, typeSize: 2n }], // I16
+  [26, { blockSize: 1n, typeSize: 4n }], // I32
+  [27, { blockSize: 1n, typeSize: 8n }], // I64
+  [28, { blockSize: 1n, typeSize: 8n }], // F64
+  [29, { blockSize: 256n, typeSize: 56n }], // IQ1_M
+  [30, { blockSize: 1n, typeSize: 2n }], // BF16
+  [39, { blockSize: 32n, typeSize: 17n }], // MXFP4
+  [40, { blockSize: 64n, typeSize: 36n }], // NVFP4
+  [43, { blockSize: 32n, typeSize: 33n }], // MXFP8
 ]);
+
+/**
+ * Supported standalone Qwen4 Engram tensor types and precision tiers, matching native
+ * `is_supported_qwen4_engram_type` and `engram_dtype_tier` (`crates/mlx-core/src/utils/gguf.rs`).
+ */
+const QWEN4_ENGRAM_DTYPE_TIER = new Map<number, number>([
+  [0, 0], // F32
+  [30, 1], // BF16
+  [1, 2], // F16
+  [8, 3], // Q8_0
+  [7, 4], // Q5_1
+  [20, 5], // IQ4NL
+  [2, 6], // Q4_0
+  [3, 6], // Q4_1
+]);
+
+/**
+ * Compute raw payload size in bytes for a GGUF tensor, failing closed (`undefined`)
+ * on unknown dtypes, zero/overflowing dimensions, or non-block-aligned innermost rows.
+ */
+function ggufTensorByteSize(dims: readonly bigint[], dtype: number): bigint | undefined {
+  if (dims.length === 0) return undefined;
+  const layout = GGML_TYPE_LAYOUT.get(dtype);
+  if (layout === undefined) return undefined;
+  let elements = 1n;
+  for (const dim of dims) {
+    if (dim === 0n) return undefined;
+    elements *= dim;
+    if (elements > MAX_UINT64) return undefined;
+  }
+  if (dims[0]! % layout.blockSize !== 0n) return undefined;
+  const byteSize = (elements / layout.blockSize) * layout.typeSize;
+  if (byteSize > MAX_UINT64) return undefined;
+  return byteSize;
+}
 
 /**
  * Tensor-name infixes that disqualify a `general.architecture = "qwen3"` GGUF
@@ -1085,27 +1145,124 @@ export async function readStandaloneQwen4EngramMetadata(
     ) {
       return undefined;
     }
-    const elements = width * rows;
-    if (elements > MAX_UINT64) return undefined;
     const dtype = await reader.u32();
-    const dtypeInfo = QWEN4_ENGRAM_DTYPE_INFO.get(dtype);
-    if (dtypeInfo === undefined || width % dtypeInfo.blockSize !== 0n) return undefined;
+    const dtypeTier = QWEN4_ENGRAM_DTYPE_TIER.get(dtype);
+    if (dtypeTier === undefined) return undefined;
+    const dataSize = ggufTensorByteSize([width, rows], dtype);
+    if (dataSize === undefined) return undefined;
     const offset = (await reader.bytes(8)).readBigUInt64LE();
     if (offset % alignment !== 0n) return undefined;
     const headerEnd = BigInt(reader.position);
     const dataOffset = ((headerEnd + alignment - 1n) / alignment) * alignment;
-    const dataSize = (elements / dtypeInfo.blockSize) * dtypeInfo.typeSize;
-    if (dataSize > MAX_UINT64) return undefined;
     const tensorEnd = dataOffset + offset + dataSize;
     if (tensorEnd > MAX_UINT64 || tensorEnd > BigInt(info.size)) return undefined;
     return {
       width: Number(width),
       rows: Number(rows),
       dtype,
-      dtypeTier: dtypeInfo.tier,
+      dtypeTier,
     };
   } catch {
     return undefined;
+  } finally {
+    if (file !== undefined) {
+      await file.close().catch(() => undefined);
+    }
+  }
+}
+
+/**
+ * Validate a GGUF split shard (`00002-of-NNNNN.gguf` .. `NNNNN-of-NNNNN.gguf`):
+ * regular file, valid GGUF v3+ header without duplicate keys or tensor names,
+ * matching `split.no` and `split.count`, at least one tensor, block-aligned
+ * dimensions with a known GGML dtype, aligned offsets, and every tensor's
+ * payload within `fileSize` (matching native `parse_gguf` + `check_tensor_bounds`).
+ */
+export async function isValidGgufSplitPart(
+  path: string,
+  expectedSplitNo: number,
+  expectedSplitCount: number,
+): Promise<boolean> {
+  if (
+    !Number.isSafeInteger(expectedSplitNo) ||
+    !Number.isSafeInteger(expectedSplitCount) ||
+    expectedSplitCount < 2 ||
+    expectedSplitCount > MAX_SPLIT_SHARDS ||
+    expectedSplitNo < 0 ||
+    expectedSplitNo >= expectedSplitCount
+  ) {
+    return false;
+  }
+  let file: FileHandle | undefined;
+  try {
+    file = await open(path, constants.O_RDONLY | constants.O_NONBLOCK);
+    const info = await file.stat();
+    if (!info.isFile()) return false;
+    const fileSize = BigInt(info.size);
+    const reader = new WindowReader(fileSource(file), info.size, 64 * 1024);
+    if ((await reader.bytes(4)).toString() !== 'GGUF') return false;
+    if ((await reader.u32()) < 3) return false;
+    const tensors = await reader.u64();
+    const count = await reader.u64();
+    checkHeaderCounts(tensors, count);
+    if (tensors === 0) return false;
+
+    let alignment = DEFAULT_GGUF_ALIGNMENT;
+    let splitNo: number | undefined;
+    let splitCount: number | undefined;
+    const keys = new Set<string>();
+    for (let index = 0; index < count; index++) {
+      const key = await reader.string();
+      if (keys.has(key)) return false;
+      keys.add(key);
+      const type = await reader.u32();
+      if (key === 'general.alignment') {
+        const value = await readAlignmentValue(reader, type);
+        if (value === undefined || value === 0n || value > MAX_GGUF_ALIGNMENT || (value & (value - 1n)) !== 0n) {
+          return false;
+        }
+        alignment = value;
+      } else if (key === 'split.no') {
+        splitNo = (await readSplitKeyValues(reader, type)).u32;
+      } else if (key === 'split.count') {
+        splitCount = (await readSplitKeyValues(reader, type)).u32;
+      } else {
+        await reader.skipValue(type);
+      }
+    }
+
+    if (splitNo !== expectedSplitNo || splitCount !== expectedSplitCount) return false;
+
+    const tensorNames = new Set<string>();
+    const tensorBounds: Array<{ readonly offset: bigint; readonly byteSize: bigint }> = [];
+    for (let index = 0; index < tensors; index++) {
+      const name = await reader.string();
+      if (tensorNames.has(name)) return false;
+      tensorNames.add(name);
+      const rank = await reader.u32();
+      if (rank === 0 || rank > 4) return false;
+      const dims: bigint[] = [];
+      for (let d = 0; d < rank; d++) {
+        dims.push((await reader.bytes(8)).readBigUInt64LE());
+      }
+      const dtype = await reader.u32();
+      const byteSize = ggufTensorByteSize(dims, dtype);
+      if (byteSize === undefined) return false;
+      const offset = (await reader.bytes(8)).readBigUInt64LE();
+      if (offset % alignment !== 0n) return false;
+      tensorBounds.push({ offset, byteSize });
+    }
+
+    const headerEnd = BigInt(reader.position);
+    const dataOffset = ((headerEnd + alignment - 1n) / alignment) * alignment;
+    if (dataOffset > fileSize) return false;
+    for (const { offset, byteSize } of tensorBounds) {
+      const tensorEnd = dataOffset + offset + byteSize;
+      if (tensorEnd > MAX_UINT64 || tensorEnd > fileSize) return false;
+    }
+    return true;
+  } catch {
+    return false;
   } finally {
     if (file !== undefined) {
       await file.close().catch(() => undefined);

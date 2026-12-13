@@ -18,7 +18,7 @@ import {
   type LaunchPreset,
   type ModelType,
 } from './family-data.js';
-import { readStandaloneQwen4EngramMetadata, type GgufQwen4PleMetadata } from './gguf-metadata.js';
+import { isValidGgufSplitPart, readStandaloneQwen4EngramMetadata, type GgufQwen4PleMetadata } from './gguf-metadata.js';
 import {
   ggufSplitPartNames,
   ggufSplitPrefixPartNames,
@@ -374,7 +374,13 @@ async function hasCompleteClef2GgufSplitSet(opts: {
 
   const fullParts = ggufSplitPartNames(targetName, ggufNamesInDir);
   if (fullParts !== undefined && fullParts.length === declaredSplitCount) {
-    return fullParts.every((part) => regularGgufFiles.has(part));
+    if (!fullParts.every((part) => regularGgufFiles.has(part))) return false;
+    for (let idx = 1; idx < fullParts.length; idx++) {
+      if (!(await isValidGgufSplitPart(join(targetDir, fullParts[idx]!), idx, declaredSplitCount))) {
+        return false;
+      }
+    }
+    return true;
   }
 
   const prefixParts = ggufSplitPrefixPartNames(targetName, ggufNamesInDir);
@@ -384,6 +390,11 @@ async function hasCompleteClef2GgufSplitSet(opts: {
     !prefixParts.every((part) => regularGgufFiles.has(part))
   ) {
     return false;
+  }
+  for (let idx = 1; idx < prefixParts.length; idx++) {
+    if (!(await isValidGgufSplitPart(join(targetDir, prefixParts[idx]!), idx, declaredSplitCount))) {
+      return false;
+    }
   }
 
   if (ggufMetadata.hasPerLayerTokenEmbd === true || ggufMetadata.qwen4Ple === undefined) {

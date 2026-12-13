@@ -187,6 +187,7 @@ export default function SystemOne(): ReactElement {
   const [rightTab, setRightTab] = useState<'answers' | 'evidence' | 'code'>('answers');
   const [codeFormat, setCodeFormat] = useState<CodeFormat>('json');
   const [focusInvalidNonce, setFocusInvalidNonce] = useState(0);
+  const [mediaResetKey, setMediaResetKey] = useState(0);
 
   // Calibrated routing & confidence thresholds
   const [policy, setPolicy] = useState<DecisionPolicy>(DEFAULT_DECISION_POLICY);
@@ -660,6 +661,7 @@ export default function SystemOne(): ReactElement {
   const applyPreset = useCallback((preset: SystemOnePreset): void => {
     pendingAutoDetectRef.current = null;
     setAutoDetecting(false);
+    setMediaResetKey((n) => n + 1);
     setSpecsOpen(false);
     setRawJsonDraft(null);
     setRawJsonError(null);
@@ -1328,6 +1330,7 @@ export default function SystemOne(): ReactElement {
   };
 
   const handleRestoreHistory = (entry: SystemOneHistoryEntry): void => {
+    setMediaResetKey((n) => n + 1);
     setRawJsonDraft(null);
     setRawJsonError(null);
     setFocusedSpanField(null);
@@ -1609,6 +1612,7 @@ export default function SystemOne(): ReactElement {
           size="sm"
           disabled={isRunning}
           onClick={() => {
+            setMediaResetKey((n) => n + 1);
             setDecisionImages([]);
             setRawJsonDraft((prev) => (prev === null ? null : stripImagesFromRawJson(prev)));
           }}
@@ -1975,6 +1979,7 @@ export default function SystemOne(): ReactElement {
                     {decisionImagesWarning}
                     <MediaDropzone
                       textId="system-one-state"
+                      resetKey={mediaResetKey}
                       text={stateText}
                       onTextChange={(next) => {
                         setRawJsonDraft(null);
@@ -1997,6 +2002,7 @@ export default function SystemOne(): ReactElement {
                         else setDecisionImages(next);
                       }}
                       onClear={() => {
+                        setMediaResetKey((n) => n + 1);
                         setRawJsonDraft(null);
                         setStateText('');
                         if (mode === 'extract') setAttachments([]);

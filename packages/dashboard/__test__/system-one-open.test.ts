@@ -1108,4 +1108,131 @@ describe('MediaDropzone async race, sticky error reset, non-composer allowMedia,
     await waitFor(() => mounted!.container.querySelector('input[type="file"]') === null);
     expect(byRole(mounted.container, 'button', 'Attach')).toBeNull();
   });
+
+  it('discards pending Clef-2 image reads when clicking a Decide preset or restoring Decide history in the same mode', async () => {
+    const pendingReads: Array<{ finish: (dataUrl: string) => void }> = [];
+    class DeferredFileReader {
+      result: string | null = null;
+      error: Error | null = null;
+      onload: (() => void) | null = null;
+      onerror: (() => void) | null = null;
+      readAsDataURL(): void {
+        pendingReads.push({
+          finish: (dataUrl: string) => {
+            this.result = dataUrl;
+            this.onload?.();
+          },
+        });
+      }
+    }
+    globalThis.FileReader = DeferredFileReader as unknown as typeof FileReader;
+
+    const historyPng =
+      'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==';
+    const clef2State: SystemOneState = {
+      sidecarRunning: true,
+      models: [
+        {
+          id: 'clef-2',
+          name: 'clef-2',
+          modelType: 'clef',
+          format: 'mlx',
+          variant: 'BF16',
+          supportsImages: true,
+          contextWindow: 16384,
+          resident: false,
+          path: join(modelsDir, 'clef-2'),
+        },
+      ],
+      activeJobId: null,
+      history: [
+        {
+          id: 'hist-decide-1',
+          model: 'clef-2',
+          mode: 'decide',
+          createdAt: Date.now() - 60_000,
+          elapsedMs: 120,
+          status: 'done',
+          fieldCount: 1,
+          inputTokens: 16,
+          outputTokens: 8,
+          request: {
+            state: 'Restored history case',
+            questions: { ok: { type: 'noul' } },
+            images: [{ content_type: 'image/png', base64: historyPng }],
+          },
+          result: { answers: { ok: { type: 'noul', noul: 0.9 } } },
+        },
+      ],
+    };
+    restoreApi = stubApi({ ...routes(), '/systemone/state': clef2State });
+    mounted = await renderPage(
+      createElement(MemoryRouter, { initialEntries: ['/system-one?model=clef-2'] }, createElement(SystemOne)),
+      (text) => text.includes('Try an example'),
+    );
+    const rootEl = mounted.container;
+    await waitFor(() => rootEl.querySelector('button[aria-haspopup="menu"]')?.getAttribute('title') === 'clef-2');
+
+    // 1. Start attaching an image on Clef-2, then click a Decide preset in the same mode before the read resolves.
+    const fileInput = () => rootEl.querySelector<HTMLInputElement>('input[aria-label="Attach images"]')!;
+    const staleForPreset = new File(['old-preset'], 'stale-preset.png', { type: 'image/png' });
+    Object.defineProperty(fileInput(), 'files', { value: [staleForPreset], configurable: true });
+    act(() => {
+      fileInput().dispatchEvent(new Event('change', { bubbles: true }));
+    });
+    await waitFor(() => pendingReads.length === 1);
+
+    const presetBtn = Array.from(rootEl.querySelectorAll('button')).find((el) =>
+      (el.textContent ?? '').includes('Score a hiring decision'),
+    );
+    expect(presetBtn).toBeDefined();
+    act(() => {
+      presetBtn!.click();
+    });
+    await waitFor(() =>
+      (rootEl.querySelector<HTMLTextAreaElement>('#system-one-state')?.value ?? '').includes('Avery Chen'),
+    );
+
+    await act(async () => {
+      pendingReads[0]!.finish('data:image/png;base64,T0xE');
+      await Promise.resolve();
+    });
+    expect(rootEl.querySelector('[role="list"][aria-label="Attached media"]')).toBeNull();
+    expect(rootEl.textContent ?? '').not.toContain('stale-preset.png');
+
+    // 2. Start attaching another image, then restore a Decide history entry in the same mode before the read resolves.
+    const staleForHistory = new File(['old-history'], 'stale-history.png', { type: 'image/png' });
+    Object.defineProperty(fileInput(), 'files', { value: [staleForHistory], configurable: true });
+    act(() => {
+      fileInput().dispatchEvent(new Event('change', { bubbles: true }));
+    });
+    await waitFor(() => pendingReads.length === 2);
+
+    const historyBtn = rootEl.querySelector<HTMLButtonElement>('button[aria-label^="History & compare"]');
+    expect(historyBtn).not.toBeNull();
+    act(() => {
+      historyBtn!.click();
+    });
+    await waitFor(() => byRole(document.body, 'button', 'Restore this run') !== null);
+    act(() => {
+      byRole(document.body, 'button', 'Restore this run')!.click();
+    });
+    await waitFor(
+      () => rootEl.querySelector<HTMLTextAreaElement>('#system-one-state')?.value === 'Restored history case',
+    );
+    await waitFor(
+      () => rootEl.querySelectorAll('[role="list"][aria-label="Attached media"] [role="listitem"]').length === 1,
+    );
+
+    await act(async () => {
+      pendingReads[1]!.finish('data:image/png;base64,T0xEMg==');
+      await Promise.resolve();
+    });
+    const attachedItems = rootEl.querySelectorAll('[role="list"][aria-label="Attached media"] [role="listitem"]');
+    expect(attachedItems).toHaveLength(1);
+    expect(rootEl.textContent ?? '').not.toContain('stale-history.png');
+    expect(rootEl.querySelector<HTMLImageElement>('img[src^="data:image/png;base64,"]')?.getAttribute('src')).toBe(
+      `data:image/png;base64,${historyPng}`,
+    );
+  });
 });

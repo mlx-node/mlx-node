@@ -46,6 +46,8 @@ export interface MediaDropzoneProps {
   /** Allow dropping/pasting/attaching images & PDFs. Defaults to true. */
   allowMedia?: boolean;
   allowPdf?: boolean;
+  /** Changing this key clears transient error/drag state and discards in-flight file reads. */
+  resetKey?: number | string;
   onClear?: () => void;
 }
 
@@ -72,6 +74,7 @@ export function MediaDropzone({
   placeholder,
   allowMedia = true,
   allowPdf = true,
+  resetKey,
   onClear,
 }: MediaDropzoneProps): ReactElement {
   const inputRef = useRef<HTMLInputElement | null>(null);
@@ -90,7 +93,7 @@ export function MediaDropzone({
     return () => {
       epochRef.current += 1;
     };
-  }, [allowMedia, allowPdf, textId]);
+  }, [allowMedia, allowPdf, textId, resetKey]);
 
   const totalBytes = attachments.reduce((sum, item) => sum + item.sizeBytes, 0);
   const isComposer = text !== undefined && onTextChange !== undefined;

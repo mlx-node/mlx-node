@@ -108,6 +108,32 @@ function standaloneEngramGguf(opts: {
   return opts.truncateBytes ? full.subarray(0, full.length - opts.truncateBytes) : full;
 }
 
+function splitPartGguf(opts?: {
+  splitNo?: number;
+  splitCount?: number;
+  tensorName?: string;
+  dims?: number[];
+  dtype?: number;
+  omitTensor?: boolean;
+  truncateBytes?: number;
+}): Buffer {
+  const entries: Buffer[] = [];
+  if (opts?.splitNo !== undefined) entries.push(kvU16('split.no', opts.splitNo));
+  if (opts?.splitCount !== undefined) entries.push(kvU16('split.count', opts.splitCount));
+  const dims = opts?.dims ?? [32, 2];
+  const dtype = opts?.dtype ?? 8; // Q8_0
+  const tensors = opts?.omitTensor ? [] : [{ name: opts?.tensorName ?? 'per_layer_token_embd.weight', dims, dtype }];
+  const header = buildGguf(entries, tensors);
+  if (opts?.omitTensor) return header;
+  const alignedHeaderLen = Math.ceil(header.length / 32) * 32;
+  const blockSize = dtype === 0 || dtype === 1 || dtype === 30 ? 1 : 32;
+  const typeSize = dtype === 0 ? 4 : dtype === 1 || dtype === 30 ? 2 : dtype === 8 ? 34 : 18;
+  const elements = dims.reduce((a, b) => a * b, 1);
+  const dataBytes = (elements / blockSize) * typeSize;
+  const full = Buffer.concat([header, Buffer.alloc(alignedHeaderLen - header.length + dataBytes)]);
+  return opts?.truncateBytes ? full.subarray(0, full.length - opts.truncateBytes) : full;
+}
+
 function mmprojGguf(projectionDim = 2048): Buffer {
   return buildGguf([
     kvStr('general.architecture', 'clip'),
@@ -201,7 +227,7 @@ it('discovers flat split Clef-2 GGUFs with companion mmproj-BF16.gguf and report
   await writeFile(join(dir, 'tiktoken.model'), 'fixture');
   const shard1 = join(dir, 'Clef-2-UD-Q6_K-00001-of-00002.gguf');
   await writeFile(shard1, qwen4Gguf({ embeddingLength: 2048 }));
-  await writeFile(join(dir, 'Clef-2-UD-Q6_K-00002-of-00002.gguf'), 'not-parsed');
+  await writeFile(join(dir, 'Clef-2-UD-Q6_K-00002-of-00002.gguf'), splitPartGguf({ splitNo: 1, splitCount: 2 }));
 
   // Without mmproj or inline visual.* tensors, GGUF Clef-2 must report supportsImages: false even with vision_config.
   expect(await discoverLocalChatModels(root)).toEqual([]);
@@ -240,9 +266,9 @@ it('discovers quant-subfolder split Clef-2 GGUFs (Brooooooklyn/Clef-2-GGUF layou
   const q6Shard1 = join(q6Dir, 'Clef-2-UD-Q6_K-00001-of-00002.gguf');
   const q4Shard1 = join(q4Dir, 'Clef-2-UD-Q4_K_XL-00001-of-00002.gguf');
   await writeFile(q6Shard1, qwen4Gguf({ embeddingLength: 2048 }));
-  await writeFile(join(q6Dir, 'Clef-2-UD-Q6_K-00002-of-00002.gguf'), 'shard2');
+  await writeFile(join(q6Dir, 'Clef-2-UD-Q6_K-00002-of-00002.gguf'), splitPartGguf({ splitNo: 1, splitCount: 2 }));
   await writeFile(q4Shard1, qwen4Gguf({ embeddingLength: 2048 }));
-  await writeFile(join(q4Dir, 'Clef-2-UD-Q4_K_XL-00002-of-00002.gguf'), 'shard2');
+  await writeFile(join(q4Dir, 'Clef-2-UD-Q4_K_XL-00002-of-00002.gguf'), splitPartGguf({ splitNo: 1, splitCount: 2 }));
 
   expect(await detectModelType(q6Shard1)).toBe('clef');
   expect(await detectModelType(q4Shard1)).toBe('clef');
@@ -280,7 +306,7 @@ it('classifies cross-volume Locate Clef-2 symlinks as clef (never qwen4_exp) acr
   const extShard1 = join(extQ6Dir, 'Clef-2-UD-Q6_K-00001-of-00002.gguf');
   const extShard2 = join(extQ6Dir, 'Clef-2-UD-Q6_K-00002-of-00002.gguf');
   await writeFile(extShard1, qwen4Gguf({ embeddingLength: 2048 }));
-  await writeFile(extShard2, 'shard2');
+  await writeFile(extShard2, splitPartGguf({ splitNo: 1, splitCount: 2 }));
   await writeFile(join(extDir, 'mmproj-BF16.gguf'), mmprojGguf(2048));
 
   // Managed folder symlinks split GGUFs under UD-Q6_K/ and stores Clef-2 sidecars in managed root.
@@ -343,7 +369,7 @@ it('resolves bare symlinks pointing to a complete external Clef-2 folder and rej
   await writeFile(join(extRepo, 'mmproj-BF16.gguf'), mmprojGguf(2048));
   const extShard1 = join(extQ6, 'Clef-2-UD-Q6_K-00001-of-00002.gguf');
   await writeFile(extShard1, qwen4Gguf({ embeddingLength: 2048 }));
-  await writeFile(join(extQ6, 'Clef-2-UD-Q6_K-00002-of-00002.gguf'), 'shard2');
+  await writeFile(join(extQ6, 'Clef-2-UD-Q6_K-00002-of-00002.gguf'), splitPartGguf({ splitNo: 1, splitCount: 2 }));
 
   const bareLink = join(modelsDir, 'Clef-2-UD-Q6_K-00001-of-00002.gguf');
   await symlink(extShard1, bareLink);
@@ -422,7 +448,7 @@ it('does not let unsupported FP8 safetensors suppress Clef-2 GGUFs in root or va
   );
   const ggufPath = join(variantDir, 'Clef-2-UD-Q6_K-00001-of-00002.gguf');
   await writeFile(ggufPath, qwen4Gguf({ embeddingLength: 2048 }));
-  await writeFile(join(variantDir, 'Clef-2-UD-Q6_K-00002-of-00002.gguf'), 'shard2');
+  await writeFile(join(variantDir, 'Clef-2-UD-Q6_K-00002-of-00002.gguf'), splitPartGguf({ splitNo: 1, splitCount: 2 }));
   await writeFile(join(variantDir, 'tokenizer_config.json'), '{}');
   await writeFile(join(variantDir, 'tiktoken.model'), 'fixture');
 
@@ -544,7 +570,7 @@ it('validates canonical split siblings for renamed Clef-2 symlinks', async () =>
   const extShard1 = join(extDir, 'Clef-2-UD-Q6_K-00001-of-00002.gguf');
   const extShard2 = join(extDir, 'Clef-2-UD-Q6_K-00002-of-00002.gguf');
   await writeFile(extShard1, qwen4Gguf({ embeddingLength: 2048, splitCount: 2, splitNo: 0 }));
-  await writeFile(extShard2, 'shard2');
+  await writeFile(extShard2, splitPartGguf({ splitNo: 1, splitCount: 2 }));
 
   await writeFile(join(managedDir, 'config.json'), JSON.stringify(CLEF2_CONFIG));
   await writeFile(join(managedDir, 'joint_head_config.json'), '{}');
@@ -563,6 +589,66 @@ it('validates canonical split siblings for renamed Clef-2 symlinks', async () =>
   // External dir lacks shard 2 (and has no engram/) -> skipped.
   await rm(extShard2);
   expect(await discoverLocalChatModels(modelsDir, { includeDecisions: true })).toEqual([]);
+});
+
+it('rejects Clef-2 split bundles with corrupt, truncated, or mismatched shard-2 GGUFs', async () => {
+  const root = await mkdtemp(join(tmpdir(), 'clef-2-corrupt-shard2-'));
+  dirs.push(root);
+  const ple = { width: 32, layers: [0, 1], headOffsets: [0, 32], headVocabSizes: [32, 32] };
+  const dir = join(root, 'clef-2');
+  const engramDir = join(dir, 'engram');
+  await mkdir(engramDir, { recursive: true });
+  await writeFile(join(dir, 'config.json'), JSON.stringify(CLEF2_CONFIG));
+  await writeFile(join(dir, 'joint_head_config.json'), '{}');
+  await writeFile(join(dir, 'joint_head.safetensors'), 'fixture');
+  await writeFile(join(dir, 'tokenizer_config.json'), '{}');
+  await writeFile(join(dir, 'tiktoken.model'), 'fixture');
+  // Even with a valid standalone engram present, a corrupt shard 2 on disk must fail closed (matching Rust resolve_gguf_shards).
+  await writeFile(
+    join(engramDir, 'Clef-2-engram-Q8_0.gguf_file'),
+    standaloneEngramGguf({ width: 32, rows: 64, dtype: 8 }),
+  );
+  const shard1 = join(dir, 'Clef-2-UD-Q6_K-00001-of-00002.gguf');
+  const shard2 = join(dir, 'Clef-2-UD-Q6_K-00002-of-00002.gguf');
+  await writeFile(shard1, qwen4Gguf({ embeddingLength: 2048, splitCount: 2, splitNo: 0, ple }));
+
+  const badShard2Cases: Array<[string, Buffer | string]> = [
+    ['non-GGUF text', 'not-a-gguf'],
+    ['empty file', ''],
+    ['truncated payload', splitPartGguf({ splitNo: 1, splitCount: 2, truncateBytes: 8 })],
+    ['zero tensors', splitPartGguf({ splitNo: 1, splitCount: 2, omitTensor: true })],
+    ['wrong split.no (0)', splitPartGguf({ splitNo: 0, splitCount: 2 })],
+    ['wrong split.no (2)', splitPartGguf({ splitNo: 2, splitCount: 2 })],
+    ['missing split.no', splitPartGguf({ splitCount: 2 })],
+    ['wrong split.count (3)', splitPartGguf({ splitNo: 1, splitCount: 3 })],
+    ['missing split.count', splitPartGguf({ splitNo: 1 })],
+    ['unsupported dtype (Q8_K)', splitPartGguf({ splitNo: 1, splitCount: 2, dtype: 15 })],
+  ];
+  for (const [, content] of badShard2Cases) {
+    await writeFile(shard2, content);
+    expect(await discoverLocalChatModels(root, { includeDecisions: true })).toEqual([]);
+  }
+
+  // Replacing shard 2 with a valid GGUF split part restores discovery.
+  await writeFile(shard2, splitPartGguf({ splitNo: 1, splitCount: 2 }));
+  expect(await discoverLocalChatModels(root, { includeDecisions: true })).toMatchObject([
+    { path: shard1, modelType: 'clef', variant: 'UD-Q6_K', contextWindow: 16384 },
+  ]);
+
+  // 3-part split with missing final shard 3 + valid engram must also validate intermediate shard 2.
+  await rm(shard1);
+  await rm(shard2);
+  const threeShard1 = join(dir, 'Clef-2-UD-Q6_K-00001-of-00003.gguf');
+  const threeShard2 = join(dir, 'Clef-2-UD-Q6_K-00002-of-00003.gguf');
+  await writeFile(threeShard1, qwen4Gguf({ embeddingLength: 2048, splitCount: 3, splitNo: 0, ple }));
+  await writeFile(threeShard2, splitPartGguf({ splitNo: 1, splitCount: 2 })); // wrong split.count
+  expect(await discoverLocalChatModels(root, { includeDecisions: true })).toEqual([]);
+  await writeFile(threeShard2, splitPartGguf({ splitNo: 1, splitCount: 3, truncateBytes: 8 }));
+  expect(await discoverLocalChatModels(root, { includeDecisions: true })).toEqual([]);
+  await writeFile(threeShard2, splitPartGguf({ splitNo: 1, splitCount: 3 }));
+  expect(await discoverLocalChatModels(root, { includeDecisions: true })).toMatchObject([
+    { path: threeShard1, modelType: 'clef', variant: 'UD-Q6_K', contextWindow: 16384 },
+  ]);
 });
 
 it('accepts only bounded embedded images on decision requests', async () => {
