@@ -56,8 +56,10 @@ pub fn clef2_paged_pool_eligible(config: &config::Config, embedding_is_bf16: boo
 }
 
 /// Size Clef-2's upfront BF16 paged KV pool blocks against available device
-/// headroom. Returns `None` when headroom cannot cover the minimum runway so
-/// `State::open` falls back cleanly to flat KV.
+/// headroom after accounting for [`mlx_paged_attn::RESTORE_STAGING_BYTES`]
+/// (the full coordinator charge on `register_pool`). Returns `None` when
+/// remaining headroom cannot cover the minimum runway so `State::open` falls
+/// back cleanly to flat KV.
 pub fn plan_clef2_pool_initial_blocks(
     max_blocks: u32,
     bytes_per_block: u64,
@@ -68,7 +70,9 @@ pub fn plan_clef2_pool_initial_blocks(
     }
     let desired = max_blocks.min(CLEF2_POOL_DESIRED_INITIAL_BLOCKS);
     let min_runway = max_blocks.min(CLEF2_POOL_MIN_RUNWAY_BLOCKS);
-    let affordable = available_headroom_bytes / bytes_per_block;
+    let pool_budget =
+        available_headroom_bytes.saturating_sub(mlx_paged_attn::RESTORE_STAGING_BYTES);
+    let affordable = pool_budget / bytes_per_block;
     if affordable < u64::from(min_runway) {
         return None;
     }
@@ -977,7 +981,9 @@ impl State {
                             planned,
                             max_blocks,
                         );
-                        if projected <= headroom_bytes {
+                        if projected.saturating_add(mlx_paged_attn::RESTORE_STAGING_BYTES)
+                            <= headroom_bytes
+                        {
                             Some(planned)
                         } else {
                             let min_runway = max_blocks.min(CLEF2_POOL_MIN_RUNWAY_BLOCKS);
@@ -986,7 +992,9 @@ impl State {
                                 min_runway,
                                 max_blocks,
                             );
-                            (min_projected <= headroom_bytes).then_some(min_runway)
+                            (min_projected.saturating_add(mlx_paged_attn::RESTORE_STAGING_BYTES)
+                                <= headroom_bytes)
+                                .then_some(min_runway)
                         }
                     });
             if let Some(initial_blocks) = initial_blocks {
@@ -1006,9 +1014,12 @@ impl State {
                     let adapter = super::paged::create(&decoder.config, &pool_plan, ceiling)?;
                     let bpb = adapter.bytes_per_block().map_err(Error::from_reason)?;
                     let pool_resident_bytes = adapter.pool_resident_bytes();
-                    if pool_resident_bytes > headroom_bytes {
+                    let total_charge =
+                        pool_resident_bytes.saturating_add(mlx_paged_attn::RESTORE_STAGING_BYTES);
+                    if total_charge > headroom_bytes {
                         return Err(Error::from_reason(format!(
-                            "initial pool resident bytes ({pool_resident_bytes}) exceed available headroom ({headroom_bytes})"
+                            "initial pool total charge ({total_charge} bytes: resident {pool_resident_bytes} + staging {}) exceeds available headroom ({headroom_bytes})",
+                            mlx_paged_attn::RESTORE_STAGING_BYTES
                         )));
                     }
                     adapter

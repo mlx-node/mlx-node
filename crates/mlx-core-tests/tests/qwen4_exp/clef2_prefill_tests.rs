@@ -740,54 +740,101 @@ fn clef2_gguf_cross_chunk_speculative_ple_parity_and_invalidation() {
 fn clef2_plan_pool_initial_blocks_headroom_and_fallback() {
     use mlx_core::models::qwen4_exp::clef::plan_clef2_pool_initial_blocks;
 
-    // 16K BF16 Clef-2: 512 blocks of ~640 KiB each (~82 MiB for 128 blocks).
+    // 16K BF16 Clef-2: 512 blocks of ~640 KiB each (~80 MiB for 128 blocks),
+    // plus `RESTORE_STAGING_BYTES` (64 MiB on macOS, 0 elsewhere) charged by
+    // `coordinator().register_pool(...)`.
     let max_blocks = 512u32;
     let bpb = 655_360u64;
+    let staging = mlx_paged_attn::RESTORE_STAGING_BYTES;
 
     // Ample headroom caps at the 128-block desired upfront runway.
     assert_eq!(
-        plan_clef2_pool_initial_blocks(max_blocks, bpb, 256 << 20),
+        plan_clef2_pool_initial_blocks(max_blocks, bpb, staging + (256 << 20)),
         Some(128)
     );
     assert_eq!(
-        plan_clef2_pool_initial_blocks(max_blocks, bpb, 128 * bpb),
+        plan_clef2_pool_initial_blocks(max_blocks, bpb, staging + 128 * bpb),
         Some(128)
     );
     assert_eq!(
-        plan_clef2_pool_initial_blocks(max_blocks, bpb, 128 * bpb - 1),
+        plan_clef2_pool_initial_blocks(max_blocks, bpb, staging + 128 * bpb - 1),
         Some(127)
     );
 
     // Moderate headroom steps down smoothly within 16..=128.
     assert_eq!(
-        plan_clef2_pool_initial_blocks(max_blocks, bpb, 50 * bpb),
+        plan_clef2_pool_initial_blocks(max_blocks, bpb, staging + 50 * bpb),
         Some(50)
     );
     assert_eq!(
-        plan_clef2_pool_initial_blocks(max_blocks, bpb, 50 * bpb + (bpb - 1)),
+        plan_clef2_pool_initial_blocks(max_blocks, bpb, staging + 50 * bpb + (bpb - 1)),
         Some(50)
     );
     assert_eq!(
-        plan_clef2_pool_initial_blocks(max_blocks, bpb, 16 * bpb),
+        plan_clef2_pool_initial_blocks(max_blocks, bpb, staging + 16 * bpb),
         Some(16)
     );
 
-    // Below minimum useful runway (16 blocks) falls back cleanly to flat KV (`None`).
+    // Below minimum useful runway (16 blocks + staging) falls back cleanly to flat KV (`None`).
     assert_eq!(
-        plan_clef2_pool_initial_blocks(max_blocks, bpb, 16 * bpb - 1),
+        plan_clef2_pool_initial_blocks(max_blocks, bpb, staging + 16 * bpb - 1),
+        None
+    );
+    assert_eq!(
+        plan_clef2_pool_initial_blocks(max_blocks, bpb, staging),
         None
     );
     assert_eq!(plan_clef2_pool_initial_blocks(max_blocks, bpb, 0), None);
 
+    // Tight headroom where pages alone fit without `RESTORE_STAGING_BYTES` (64 MiB on macOS):
+    // - 16 blocks (~10 MiB) or 110 blocks (~68.75 MiB) cover >=16 pages alone, but after
+    //   subtracting 64 MiB staging leave <16 blocks -> must return `None` (flat KV fallback).
+    // - 128 blocks (~80 MiB) cover 128 pages alone, but after subtracting 64 MiB staging
+    //   leave ~16 MiB (25 blocks) -> must step down to 25 blocks instead of 128.
+    if staging > 0 {
+        assert_eq!(
+            plan_clef2_pool_initial_blocks(max_blocks, bpb, 16 * bpb),
+            None,
+            "headroom covering 16 pages without RESTORE_STAGING_BYTES must fall back to flat KV"
+        );
+        assert_eq!(
+            plan_clef2_pool_initial_blocks(max_blocks, bpb, 110 * bpb),
+            None,
+            "headroom covering 110 pages alone but <16 pages after RESTORE_STAGING_BYTES must fall back to flat KV"
+        );
+        let expected_after_staging = ((128 * bpb).saturating_sub(staging) / bpb) as u32;
+        assert!(
+            (16..128).contains(&expected_after_staging),
+            "expected step-down block count in 16..128, got {expected_after_staging}"
+        );
+        assert_eq!(
+            plan_clef2_pool_initial_blocks(max_blocks, bpb, 128 * bpb),
+            Some(expected_after_staging),
+            "headroom covering 128 pages without RESTORE_STAGING_BYTES must step down for staging"
+        );
+    }
+
     // Small `max_blocks < 16` clamps both desired and min_runway to `max_blocks`.
-    assert_eq!(plan_clef2_pool_initial_blocks(8, bpb, 128 * bpb), Some(8));
-    assert_eq!(plan_clef2_pool_initial_blocks(8, bpb, 8 * bpb), Some(8));
-    assert_eq!(plan_clef2_pool_initial_blocks(8, bpb, 8 * bpb - 1), None);
+    assert_eq!(
+        plan_clef2_pool_initial_blocks(8, bpb, staging + 128 * bpb),
+        Some(8)
+    );
+    assert_eq!(
+        plan_clef2_pool_initial_blocks(8, bpb, staging + 8 * bpb),
+        Some(8)
+    );
+    assert_eq!(
+        plan_clef2_pool_initial_blocks(8, bpb, staging + 8 * bpb - 1),
+        None
+    );
 
     // Degenerate zero/overflow inputs never panic and fall back to `None`.
-    assert_eq!(plan_clef2_pool_initial_blocks(0, bpb, 256 << 20), None);
     assert_eq!(
-        plan_clef2_pool_initial_blocks(max_blocks, 0, 256 << 20),
+        plan_clef2_pool_initial_blocks(0, bpb, staging + (256 << 20)),
+        None
+    );
+    assert_eq!(
+        plan_clef2_pool_initial_blocks(max_blocks, 0, staging + (256 << 20)),
         None
     );
     assert_eq!(

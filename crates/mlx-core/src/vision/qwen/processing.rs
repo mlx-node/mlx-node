@@ -111,12 +111,15 @@ impl QwenImageProcessor {
     /// Process multiple images, reusing already-decoded [`DynamicImage`]s when
     /// present and falling back to decoding raw bytes when `None`.
     ///
-    /// For multi-image batches (`len > 1`), image decode, `CatmullRom` resize,
-    /// and LUT-normalized patch extraction run in parallel on CPU via
-    /// `std::thread::scope` (capped at `min(len, available_parallelism, 4)`),
-    /// then concatenate into a single `MxArray::from_float32` +
-    /// `MxArray::from_int32`. Single-image batches run inline with zero thread
-    /// spawn overhead.
+    /// For multi-image batches (`len > 1`) where every item is already decoded
+    /// (`Some(DynamicImage)`) under the caller's own memory budget, `CatmullRom`
+    /// resize and LUT-normalized patch extraction run in parallel on CPU via
+    /// `std::thread::scope` (capped at `min(len, available_parallelism, 4)`).
+    /// When any item requires raw-byte decoding (`None`, e.g. [`Self::process_many`]),
+    /// items run sequentially so full-resolution decoded images never overlap in
+    /// host RAM. In all cases, extracted patches concatenate into a single
+    /// `MxArray::from_float32` + `MxArray::from_int32` with CPU `grids_thw_raw`.
+    /// Single-image batches run inline with zero thread spawn overhead.
     #[cfg(not(feature = "test-hooks"))]
     pub(crate) fn process_many_with_decoded<'a>(
         &self,
@@ -149,11 +152,19 @@ impl QwenImageProcessor {
         }
 
         let num_images = items.len();
-        let max_workers = std::thread::available_parallelism()
-            .map(|n| n.get())
-            .unwrap_or(1)
-            .min(4)
-            .min(num_images);
+        // Only fan out across worker threads when the caller has already decoded
+        // every image under its own memory budget so un-decoded full-resolution
+        // images never overlap in host RAM.
+        let all_predecoded = items.iter().all(|(_, decoded)| decoded.is_some());
+        let max_workers = if all_predecoded {
+            std::thread::available_parallelism()
+                .map(|n| n.get())
+                .unwrap_or(1)
+                .min(4)
+                .min(num_images)
+        } else {
+            1
+        };
 
         if max_workers <= 1 {
             let mut raw_results = Vec::with_capacity(num_images);
