@@ -1074,9 +1074,9 @@ fn retain_recent_compact_and_fork_with_extra_capacity() -> Result<()> {
     Ok(())
 }
 
-/// Regression test: mutating a source `KVCache` after `share_prefix` (via `trim`
-/// + `update_and_fetch`, `trim` + `qk_norm_rope_update_and_fetch_positions`, or
-/// `reset_keep_capacity` + refill within existing capacity) must copy-on-write
+/// Regression test: mutating a source `KVCache` after `share_prefix` (via
+/// `trim` and `update_and_fetch`, `trim` and `qk_norm_rope_update_and_fetch_positions`,
+/// or `reset_keep_capacity` and refill within existing capacity) must copy-on-write
 /// detach the source buffers so the shared prefix retains its original bytes.
 #[test]
 fn share_prefix_survives_source_trim_and_refill() -> Result<()> {
