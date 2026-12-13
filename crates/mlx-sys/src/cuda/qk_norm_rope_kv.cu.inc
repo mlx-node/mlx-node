@@ -8,7 +8,8 @@ R"cuda(
 //   - rope_pos: position fed into RoPE (offset + t, offset + depths[t], or positions[b,t])
 //   - W_IS_F32: when true, q_norm_w / k_norm_w are float[D] and norm skips intermediate
 //               BF16 rounding (matches PreciseF32 q_norm/k_norm bit-for-bit).
-template <bool D256, bool W_IS_F32, bool HAS_YARN = false>
+//   - ROPE_MODE: 0 = 1D base, 1 = YaRN inv_freq, 2 = BF16 cos_tbl/sin_tbl [T, rope_dims/2]
+template <bool D256, bool W_IS_F32, int ROPE_MODE = 0>
 __device__ __forceinline__ void qk_norm_rope_kv_store_impl(
     const nv_bfloat16* __restrict__ q_in,
     const nv_bfloat16* __restrict__ k_in,
@@ -29,7 +30,9 @@ __device__ __forceinline__ void qk_norm_rope_kv_store_impl(
     float* s_warp,
     nv_bfloat16* s_buf,
     const float* __restrict__ inv_freq_table = nullptr,
-    float yarn_mscale = 1.0f) {
+    float yarn_mscale = 1.0f,
+    const nv_bfloat16* __restrict__ cos_tbl = nullptr,
+    const nv_bfloat16* __restrict__ sin_tbl = nullptr) {
   const int t = blockIdx.x;
   const int hy = blockIdx.y;
   const int b = blockIdx.z;
@@ -125,7 +128,11 @@ __device__ __forceinline__ void qk_norm_rope_kv_store_impl(
       const int half_rope = rope_dims >> 1;
       if (tid < half_rope) {
         float costheta, sintheta;
-        if constexpr (HAS_YARN) {
+        if constexpr (ROPE_MODE == 2) {
+          const size_t cs_idx = static_cast<size_t>(t) * half_rope + tid;
+          costheta = __bfloat162float(cos_tbl[cs_idx]);
+          sintheta = __bfloat162float(sin_tbl[cs_idx]);
+        } else if constexpr (ROPE_MODE == 1) {
           const float theta = static_cast<float>(
               static_cast<double>(rope_pos) * static_cast<double>(rope_scale) *
               static_cast<double>(inv_freq_table[tid]));
@@ -198,7 +205,11 @@ __device__ __forceinline__ void qk_norm_rope_kv_store_impl(
       const int half_rope = rope_dims >> 1;
       for (int i = tid; i < half_rope; i += 128) {
         float costheta, sintheta;
-        if constexpr (HAS_YARN) {
+        if constexpr (ROPE_MODE == 2) {
+          const size_t cs_idx = static_cast<size_t>(t) * half_rope + i;
+          costheta = __bfloat162float(cos_tbl[cs_idx]);
+          sintheta = __bfloat162float(sin_tbl[cs_idx]);
+        } else if constexpr (ROPE_MODE == 1) {
           const float theta = static_cast<float>(
               static_cast<double>(rope_pos) * static_cast<double>(rope_scale) *
               static_cast<double>(inv_freq_table[i]));
@@ -789,11 +800,11 @@ __global__ __launch_bounds__(128) void mlx_qk_norm_rope_cuda_kernel(
 }
 )cuda"
 R"cuda(
-// YaRN variant of fused QK-Norm + Non-Traditional Partial RoPE + In-Place KV-Cache Store.
-// Uses precomputed inv_freq[rope_dims/2] + attention mscale so long-context YaRN
-// keeps the single-launch fused path.
+// YaRN / M-RoPE variant of fused QK-Norm + Non-Traditional Partial RoPE + In-Place KV-Cache Store.
+// ROPE_MODE == 1: precomputed inv_freq[rope_dims/2] + attention mscale (YaRN).
+// ROPE_MODE == 2: explicit BF16 cos_tbl/sin_tbl [T, rope_dims/2] (M-RoPE).
 // Grid: dim3(T, Hq + Hkv, B), Block: dim3(128, 1, 1)
-template <bool D256, bool W_IS_F32>
+template <bool D256, bool W_IS_F32, int ROPE_MODE = 1>
 __global__ __launch_bounds__(128) void mlx_qk_norm_rope_kv_store_yarn_cuda_kernel(
     const nv_bfloat16* __restrict__ q_in,
     const nv_bfloat16* __restrict__ k_in,
@@ -801,6 +812,8 @@ __global__ __launch_bounds__(128) void mlx_qk_norm_rope_kv_store_yarn_cuda_kerne
     const void* __restrict__ q_norm_w,
     const void* __restrict__ k_norm_w,
     const float* __restrict__ inv_freq,
+    const nv_bfloat16* __restrict__ cos_tbl,
+    const nv_bfloat16* __restrict__ sin_tbl,
     nv_bfloat16* __restrict__ q_out,
     nv_bfloat16* __restrict__ k_cache,
     nv_bfloat16* __restrict__ v_cache,
@@ -814,17 +827,17 @@ __global__ __launch_bounds__(128) void mlx_qk_norm_rope_kv_store_yarn_cuda_kerne
   __shared__ float s_warp[4];
   __shared__ nv_bfloat16 s_buf[D256 ? 256 : 1024];
   const int pos = offset + static_cast<int>(blockIdx.x);
-  qk_norm_rope_kv_store_impl<D256, W_IS_F32, true>(
+  qk_norm_rope_kv_store_impl<D256, W_IS_F32, ROPE_MODE>(
       q_in, k_in, v_in, q_norm_w, k_norm_w, q_out, k_cache, v_cache,
       T, Hq, D, rope_dims, 0.0f, rope_scale, eps, pos, pos,
       q_sb, q_st, q_sh, k_sb, k_st, k_sh, v_sb, v_st, v_sh,
       kc_sb, kc_sh, kc_st, vc_sb, vc_sh, vc_st, s_warp, s_buf,
-      inv_freq, mscale);
+      inv_freq, mscale, cos_tbl, sin_tbl);
 }
 
-// Tree-RoPE + YaRN variant: RoPE pos = offset + depths[t], KV slot = offset + t.
+// Tree-RoPE + YaRN/M-RoPE variant: RoPE pos = offset + depths[t], KV slot = offset + t.
 // Grid: dim3(T, Hq + Hkv, B), Block: dim3(128, 1, 1)
-template <bool D256, bool W_IS_F32>
+template <bool D256, bool W_IS_F32, int ROPE_MODE = 1>
 __global__ __launch_bounds__(128) void mlx_qk_norm_rope_kv_store_tree_yarn_cuda_kernel(
     const nv_bfloat16* __restrict__ q_in,
     const nv_bfloat16* __restrict__ k_in,
@@ -832,6 +845,8 @@ __global__ __launch_bounds__(128) void mlx_qk_norm_rope_kv_store_tree_yarn_cuda_
     const void* __restrict__ q_norm_w,
     const void* __restrict__ k_norm_w,
     const float* __restrict__ inv_freq,
+    const nv_bfloat16* __restrict__ cos_tbl,
+    const nv_bfloat16* __restrict__ sin_tbl,
     const int* __restrict__ depths,
     nv_bfloat16* __restrict__ q_out,
     nv_bfloat16* __restrict__ k_cache,
@@ -847,12 +862,15 @@ __global__ __launch_bounds__(128) void mlx_qk_norm_rope_kv_store_tree_yarn_cuda_
   __shared__ nv_bfloat16 s_buf[D256 ? 256 : 1024];
   const int t = static_cast<int>(blockIdx.x);
   const int kv_pos = offset + t;
-  const int rope_pos = offset + depths[t];
-  qk_norm_rope_kv_store_impl<D256, W_IS_F32, true>(
+  int rope_pos = 0;
+  if constexpr (ROPE_MODE != 2) {
+    rope_pos = offset + depths[t];
+  }
+  qk_norm_rope_kv_store_impl<D256, W_IS_F32, ROPE_MODE>(
       q_in, k_in, v_in, q_norm_w, k_norm_w, q_out, k_cache, v_cache,
       T, Hq, D, rope_dims, 0.0f, rope_scale, eps, kv_pos, rope_pos,
       q_sb, q_st, q_sh, k_sb, k_st, k_sh, v_sb, v_st, v_sh,
       kc_sb, kc_sh, kc_st, vc_sb, vc_sh, vc_st, s_warp, s_buf,
-      inv_freq, mscale);
+      inv_freq, mscale, cos_tbl, sin_tbl);
 }
 )cuda"

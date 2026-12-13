@@ -30,18 +30,25 @@ const CLEF2_DECODE_TRANSIENT_BYTES_PER_PIXEL: u64 = 16;
 /// Cap on concurrent image decode scratch across parallel workers (128 MiB).
 const CLEF2_PARALLEL_DECODE_SCRATCH_CAP_BYTES: u64 = 128 << 20;
 
-/// Whether Clef-2 should attach a Metal BF16 paged KV pool for `config`.
+/// Whether Clef-2 should attach a BF16 paged KV pool for `config`.
 ///
-/// Only attaches when Metal 4 MPP / SIMD tiled paged QSA will actually fire
-/// with exact BF16 precision (`decoder/attention_window/mod.rs`):
-/// - Metal host without CUDA
+/// Attaches on either Metal native tiled QSA or CUDA SM 8.0+ paged QSA when
+/// exact BF16 precision and supported 32-token pool / QSA geometry hold:
+/// - Metal host without CUDA with native Metal tiled QSA kernel support, OR
+///   CUDA SM 8.0+ with CUDA fast ops, paged CUDA enabled, and a CUDA-supported
+///   paged config
 /// - BF16 KV format, BF16 activations, and BF16 token embedding (so FP16 and
 ///   FP32 checkpoints stay on flat KV and are never silently rounded to BF16)
 /// - Supported 32-token pool and tiled QSA head/indexer geometry
-/// - Native Metal tiled QSA kernel support on the active device/metallib
 pub fn clef2_paged_pool_eligible(config: &config::Config, embedding_is_bf16: bool) -> bool {
-    crate::accelerator::host_has_metal()
+    let metal_ok = crate::accelerator::host_has_metal()
         && !crate::accelerator::cuda_ops_available()
+        && super::memory::metal_tiled_qsa_native_supported(config);
+    let cuda_ok = super::cuda_paged_qsa_sm_supported()
+        && super::cuda_qwen4_fast_enabled()
+        && super::paged_cuda_enabled()
+        && super::paged_config_supported(config);
+    (metal_ok || cuda_ok)
         && config.kv_format == crate::transformer::KvFormat::Bf16
         && config.activation_bf16
         && embedding_is_bf16
@@ -52,7 +59,6 @@ pub fn clef2_paged_pool_eligible(config: &config::Config, embedding_is_bf16: boo
         && config.indexer_n_heads == 4
         && config.indexer_head_dim == 128
         && super::paged::supports_pool_config(config)
-        && super::memory::metal_tiled_qsa_native_supported(config)
 }
 
 /// Size Clef-2's upfront BF16 paged KV pool blocks against available device
@@ -948,13 +954,11 @@ impl State {
         )?;
         decoder.weights.prepare_hot()?;
         decoder.weights.prepare_post_hot_banks()?;
-        // Attach a single-sequence BF16 paged KV pool on Metal only when BF16
-        // activations and native Metal 4 MPP Tiled QSA are active, so multi-chunk
-        // multimodal prefill gets exact BF16 KV precision and full chunk sizes
-        // while FP16/FP32 or non-tiled checkpoints stay on flat KV. On CUDA,
-        // `can_use_cuda_paged_qsa` rejects M-RoPE (`has_media_rope()`), so
-        // keeping flat BF16 KV on CUDA lets `cuda_flat_sdpa` run tiled sparse
-        // QSA for both text and vision.
+        // Attach a single-sequence BF16 paged KV pool on Metal (native Metal 4
+        // MPP Tiled QSA) or CUDA SM 8.0+ (paged BF16 QSA with M-RoPE table
+        // support) so multi-chunk multimodal prefill gets exact BF16 KV
+        // precision and full chunk sizes, while FP16/FP32 or non-tiled
+        // checkpoints stay on flat KV.
         let pool_guard = if clef2_paged_pool_eligible(
             &decoder.config,
             decoder.weights.embedding_is_bf16(),

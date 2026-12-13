@@ -529,7 +529,7 @@ fn clef2_prefill_decision_paged_release_zero_block_leak_on_success_and_error() {
 ///    speculative `PleDecodeHandle` cleanly.
 /// 5. Multi-chunk `prefill_decision` with paged BF16 + `Q8_0` inline GGUF PLE
 ///    matches reference and leaves `next_chunk_ple` empty.
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 #[test]
 fn clef2_gguf_cross_chunk_speculative_ple_parity_and_invalidation() {
     use mlx_core::models::qwen4_exp::weights::{Encoding, MappedFile};
@@ -858,11 +858,16 @@ fn clef2_paged_pool_eligible_requires_bf16_and_native_metal_tiled_qsa() {
 
     let metal_only =
         mlx_core::accelerator::host_has_metal() && !mlx_core::accelerator::cuda_ops_available();
+    let cuda_ok_35b = !mlx_core::accelerator::host_has_metal()
+        && mlx_core::models::qwen4_exp::cuda_qwen4_fast_enabled()
+        && mlx_core::models::qwen4_exp::paged_backend_enabled_for_config(&c35b);
+    let cuda_ok_fn = !mlx_core::accelerator::host_has_metal()
+        && mlx_core::models::qwen4_exp::cuda_qwen4_fast_enabled()
+        && mlx_core::models::qwen4_exp::paged_backend_enabled_for_config(&c_fn);
 
     // Pin native Metal tiled QSA support to `true` for deterministic policy checks:
     // every negative gate must fail even when native kernels are present, and the
-    // positive Metal-only checks must pass regardless of whether the runner has
-    // Metal 4 MPP metallib symbols.
+    // positive Metal/CUDA checks must match host capabilities.
     memory::with_metal_qsa_native_supported(Some(true), || {
         // FP16 / FP32 checkpoints (`activation_bf16 == false` or `embedding_is_bf16 == false`)
         // must stay on flat KV so activations/KV are never silently rounded to BF16.
@@ -890,8 +895,8 @@ fn clef2_paged_pool_eligible_requires_bf16_and_native_metal_tiled_qsa() {
             );
         }
 
-        // Non-tiled head/indexer geometries must stay on flat KV because Metal 4
-        // MPP tiled QSA would not fire for them.
+        // Non-tiled head/indexer geometries must stay on flat KV because tiled
+        // QSA would not fire for them.
         for (label, mutate) in [
             (
                 "num_attention_heads=8",
@@ -912,28 +917,31 @@ fn clef2_paged_pool_eligible_requires_bf16_and_native_metal_tiled_qsa() {
             );
         }
 
-        // BF16 Qwen4-35B (16H) and Flash-Next (24H) geometry on Metal without CUDA.
+        // BF16 Qwen4-35B (16H) and Flash-Next (24H) geometry on Metal or CUDA SM 8.0+.
         assert_eq!(
             clef2_paged_pool_eligible(&c35b, true),
-            metal_only,
-            "BF16 Qwen4-35B geometry with native support pinned true must match metal_only"
+            metal_only || cuda_ok_35b,
+            "BF16 Qwen4-35B geometry with native Metal support pinned true must match metal_only || cuda_ok_35b"
         );
         assert_eq!(
             clef2_paged_pool_eligible(&c_fn, true),
-            metal_only,
-            "BF16 Flash-Next geometry with native support pinned true must match metal_only"
+            metal_only || cuda_ok_fn,
+            "BF16 Flash-Next geometry with native Metal support pinned true must match metal_only || cuda_ok_fn"
         );
     });
 
-    // Native Metal tiled QSA unavailable -> must stay on flat KV even for BF16 35B/Flash-Next.
+    // Native Metal tiled QSA unavailable -> Metal stays on flat KV, while CUDA SM 8.0+
+    // remains eligible via its native CUDA paged BF16 QSA path.
     memory::with_metal_qsa_native_supported(Some(false), || {
-        assert!(
-            !clef2_paged_pool_eligible(&c35b, true),
-            "missing native Metal tiled QSA kernel support must stay on flat KV (35B)"
+        assert_eq!(
+            clef2_paged_pool_eligible(&c35b, true),
+            cuda_ok_35b,
+            "missing native Metal tiled QSA must stay on flat KV on Metal while remaining eligible on CUDA SM 8.0+ (35B)"
         );
-        assert!(
-            !clef2_paged_pool_eligible(&c_fn, true),
-            "missing native Metal tiled QSA kernel support must stay on flat KV (Flash-Next)"
+        assert_eq!(
+            clef2_paged_pool_eligible(&c_fn, true),
+            cuda_ok_fn,
+            "missing native Metal tiled QSA must stay on flat KV on Metal while remaining eligible on CUDA SM 8.0+ (Flash-Next)"
         );
     });
 
@@ -942,13 +950,13 @@ fn clef2_paged_pool_eligible_requires_bf16_and_native_metal_tiled_qsa() {
     let live_native_fn = sparse_qsa_prefill_supported(c_fn.num_attention_heads as i32, false);
     assert_eq!(
         clef2_paged_pool_eligible(&c35b, true),
-        metal_only && live_native_35b,
-        "live BF16 Qwen4-35B eligibility must match metal_only && live_native_35b"
+        (metal_only && live_native_35b) || cuda_ok_35b,
+        "live BF16 Qwen4-35B eligibility must match (metal_only && live_native_35b) || cuda_ok_35b"
     );
     assert_eq!(
         clef2_paged_pool_eligible(&c_fn, true),
-        metal_only && live_native_fn,
-        "live BF16 Flash-Next eligibility must match metal_only && live_native_fn"
+        (metal_only && live_native_fn) || cuda_ok_fn,
+        "live BF16 Flash-Next eligibility must match (metal_only && live_native_fn) || cuda_ok_fn"
     );
 }
 
@@ -1448,5 +1456,355 @@ fn clef2_prefill_decision_paged_grow_refusal_releases_pool_and_resets_before_hea
         inner.decoder.paged = None;
         drop(pool_guard);
         assert!(pool_weak.upgrade().is_none());
+    }
+}
+
+/// Verify multimodal (`has_media_rope() == true`) prefill chunk windows on CUDA
+/// SM 8.0+ stay tiled (`>= 1024`) for both flat KV (`prefill_decision_window`)
+/// and paged BF16 QSA (`prefill_rows_at` + `prefill_decision_window`), and that
+/// `cuda_media_tiled_qsa_eligible()` fires when a BF16 paged pool is attached.
+#[test]
+fn clef2_prefill_decision_window_cuda_paged_and_flat_multimodal() {
+    use mlx_core::array::DType;
+
+    if !mlx_core::models::qwen4_exp::cuda_paged_qsa_sm_supported()
+        || !mlx_core::models::qwen4_exp::cuda_qwen4_fast_enabled()
+    {
+        return;
+    }
+
+    let _host = memory::scoped_fixture_host();
+    let (_dir, gguf_path) = build_metal_single_pass_fixture();
+    let mut inner = open_direct_metal_inner(&gguf_path, 4096);
+    {
+        let c = compact_35b_config();
+        let cfg = Arc::make_mut(&mut inner.decoder.config);
+        cfg.hidden_size = c.hidden_size;
+        cfg.num_hidden_layers = c.num_hidden_layers;
+        cfg.num_attention_heads = c.num_attention_heads;
+        cfg.num_key_value_heads = c.num_key_value_heads;
+        cfg.head_dim = c.head_dim;
+        cfg.num_experts = c.num_experts;
+        cfg.num_experts_per_tok = c.num_experts_per_tok;
+        cfg.moe_intermediate_size = c.moe_intermediate_size;
+        cfg.shared_expert_intermediate_size = c.shared_expert_intermediate_size;
+        cfg.linear_num_value_heads = c.linear_num_value_heads;
+        cfg.ple_embed_dim = c.ple_embed_dim;
+        cfg.indexer_budget = c.indexer_budget;
+        cfg.indexer_compress_ratio = c.indexer_compress_ratio;
+        cfg.indexer_n_heads = c.indexer_n_heads;
+        cfg.indexer_head_dim = c.indexer_head_dim;
+        cfg.kv_format = KvFormat::Bf16;
+        cfg.activation_bf16 = true;
+        cfg.max_position_embeddings = 16_384;
+    }
+    let cfg = (*inner.decoder.config).clone();
+    inner.decoder.prefill_window_pin = None;
+    inner.decoder.prefill_chunk_size = 4096;
+    // Budget comfortably covering 1024-row tiled scratch while rejecting FP32 non-tiled collapse.
+    let tiled_1024_scratch = memory::prefill_scratch_with_tiled(&cfg, 1024, 8192, true);
+    inner.decoder.host_prefill_scratch = Some(tiled_1024_scratch);
+    inner.decoder.planned_scratch = Some(tiled_1024_scratch);
+
+    // Populate realistic 3D M-RoPE positions + non-zero rope_delta.
+    inner.decoder.positions = (0..64i64)
+        .map(|k| {
+            if k < 8 {
+                [k, k, k]
+            } else if k < 40 {
+                let patch = k - 8;
+                [8, 8 + patch / 8, 8 + patch % 8]
+            } else {
+                let p = 16 + (k - 40);
+                [p, p, p]
+            }
+        })
+        .collect();
+    inner.decoder.rope_delta = -24;
+    assert!(inner.decoder.has_media_rope());
+
+    // 1. Flat KV (`paged = None`): `prefill_decision_window` stays tiled (`>= 1024`).
+    inner.decoder.paged = None;
+    assert!(!inner.decoder.cuda_media_tiled_qsa_eligible());
+    let flat_win = inner.decoder.prefill_decision_window_for_test(0, 4096);
+    assert!(
+        flat_win >= 1024,
+        "CUDA flat multimodal prefill_decision_window should stay tiled >= 1024, got {flat_win}"
+    );
+
+    // 2. Paged BF16 QSA (`paged = Some(...)`): both `prefill_rows_at` and
+    //    `prefill_decision_window` unlock tiled chunking (`>= 1024`) on M-RoPE.
+    let mut small_pool_cfg = cfg.clone();
+    small_pool_cfg.num_hidden_layers = 4;
+    inner.decoder.paged = Some(paged::create_fixture(&small_pool_cfg).unwrap());
+    assert!(
+        inner.decoder.can_use_cuda_paged_qsa(DType::BFloat16),
+        "CUDA paged BF16 QSA must accept M-RoPE turns"
+    );
+    assert!(
+        inner.decoder.cuda_media_tiled_qsa_eligible(),
+        "cuda_media_tiled_qsa_eligible must be true with CUDA paged BF16 QSA attached"
+    );
+    let paged_rows = inner.decoder.prefill_rows_at(0);
+    let paged_decision = inner.decoder.prefill_decision_window_for_test(0, 4096);
+    assert!(
+        paged_rows >= 1024,
+        "CUDA paged multimodal prefill_rows_at should stay tiled >= 1024, got {paged_rows}"
+    );
+    assert!(
+        paged_decision >= 1024,
+        "CUDA paged multimodal prefill_decision_window should stay tiled >= 1024, got {paged_decision}"
+    );
+    inner.decoder.paged = None;
+}
+
+/// Verify multimodal 3D M-RoPE (`positions` + `rope_delta != 0`) `prefill_decision`
+/// numerical parity on BOTH flat and paged BF16 QSA across:
+/// - dense single-chunk (`stateless_decision = true`, verifying no flat KV,
+///   no indexer storage, and no GDN `recurrent`/`conv` persistence on CUDA/Metal)
+/// - dense multi-chunk (final chunk stateless)
+/// - sparse single-chunk (`> indexer_budget`, final chunk stateless)
+/// - sparse multi-chunk with unaligned tail (non-multiple of `compress_ratio = 4`)
+///
+/// Plus post-vision AR single-token decode parity with `rope_delta != 0`.
+#[test]
+fn clef2_prefill_decision_multimodal_mrope_cuda_flat_and_paged_parity() {
+    use mlx_core::array::DType;
+
+    let _host = memory::scoped_fixture_host();
+    let (_dir, gguf_path) = build_metal_single_pass_fixture();
+    let mut inner = open_direct_metal_inner(&gguf_path, 32);
+    inner.decoder.prefill_window_pin = None;
+    let config = (*inner.decoder.config).clone();
+    assert_eq!(config.kv_format, KvFormat::Bf16);
+    assert_eq!(config.indexer_budget, 64);
+
+    let build_mrope_positions = |len: usize| -> (Vec<[i64; 3]>, i64) {
+        let mut positions = Vec::with_capacity(len);
+        let img_start = 4usize.min(len);
+        let img_len = 24usize.min(len.saturating_sub(img_start));
+        let img_end = img_start + img_len;
+        let mut max_pos = 0i64;
+        for idx in 0..len {
+            let p = if idx < img_start {
+                let v = idx as i64;
+                [v, v, v]
+            } else if idx < img_end {
+                let k = (idx - img_start) as i64;
+                let t = img_start as i64 + (k / 12);
+                let h = img_start as i64 + ((k % 12) / 4);
+                let w = img_start as i64 + (k % 4);
+                [t, h, w]
+            } else {
+                let v = (img_start as i64 + 6) + (idx - img_end) as i64;
+                [v, v, v]
+            };
+            max_pos = max_pos.max(p[0]).max(p[1]).max(p[2]);
+            positions.push(p);
+        }
+        // Non-zero rope_delta (matching real Qwen-VL image grid compression).
+        let rope_delta = (max_pos + 1) - (len as i64);
+        assert_ne!(
+            rope_delta, 0,
+            "fixture M-RoPE must exercise rope_delta != 0"
+        );
+        (positions, rope_delta)
+    };
+
+    let cases: [(&str, usize, Vec<u32>); 4] = [
+        (
+            "mrope_single_dense_32",
+            64,
+            (1u32..=32).map(|t| (t * 3 + 5) % 61 + 1).collect(),
+        ),
+        (
+            "mrope_multi_dense_48",
+            16,
+            (1u32..=48).map(|t| (t * 5 + 3) % 61 + 1).collect(),
+        ),
+        (
+            "mrope_single_sparse_80",
+            96,
+            (1u32..=80).map(|t| (t * 7 + 1) % 61 + 1).collect(),
+        ),
+        (
+            "mrope_multi_sparse_98_unaligned",
+            32,
+            (1u32..=98).map(|t| (t * 13 + 7) % 61 + 1).collect(),
+        ),
+    ];
+
+    let fast_gdn_stateless = mlx_core::models::qwen4_exp::cuda_qwen4_fast_enabled()
+        || (!mlx_core::accelerator::cuda_ops_available()
+            && mlx_core::engine::persistence::compiled_forward_backend_available());
+    let mut seq_id = 1u32;
+
+    for (label, chunk_size, tokens) in &cases {
+        let (positions, rope_delta) = build_mrope_positions(tokens.len());
+
+        // Reference: flat single-pass `prefill_chunk` + `hyper_rows` with identical 3D M-RoPE.
+        inner.decoder.paged = None;
+        inner.decoder.reset();
+        inner.decoder.positions = positions.clone();
+        inner.decoder.rope_delta = rope_delta;
+        inner.decoder.prefill_chunk_size = 128;
+        let _ = inner.decoder.prefill_chunk(tokens, None, false).unwrap();
+        let ref_stream =
+            MxArray::concatenate_many(inner.decoder.last_chunk_hidden.iter().collect(), Some(1))
+                .unwrap();
+        let ref_mixed = inner
+            .decoder
+            .hyper_rows(
+                &ref_stream,
+                "hyper_connection_mixer",
+                "output_hc",
+                false,
+                None,
+            )
+            .unwrap()
+            .0;
+        MxArray::eval_arrays(&[&ref_mixed]).unwrap();
+        let ref_vals = f32s(&ref_mixed);
+
+        for use_paged in [false, true] {
+            let mode = if use_paged { "paged_bf16" } else { "flat" };
+            inner.decoder.paged = if use_paged {
+                Some(paged::create_fixture(&config).unwrap())
+            } else {
+                None
+            };
+            inner.decoder.reset();
+            inner.decoder.positions = positions.clone();
+            inner.decoder.rope_delta = rope_delta;
+            inner.decoder.prefill_chunk_size = *chunk_size;
+            assert!(inner.decoder.has_media_rope());
+            if use_paged
+                && mlx_core::models::qwen4_exp::cuda_paged_qsa_sm_supported()
+                && mlx_core::models::qwen4_exp::cuda_qwen4_fast_enabled()
+            {
+                assert!(
+                    inner.decoder.can_use_cuda_paged_qsa(DType::BFloat16),
+                    "{label}/{mode}: CUDA paged BF16 QSA must admit M-RoPE"
+                );
+            }
+            if let Some(adapter) = inner.decoder.paged.as_mut() {
+                adapter.reset_for_new_request(seq_id).unwrap();
+                seq_id += 1;
+            }
+            let got_mixed = inner.decoder.prefill_decision_for_test(tokens).unwrap();
+            MxArray::eval_arrays(&[&got_mixed]).unwrap();
+            let got_vals = f32s(&got_mixed);
+
+            assert_eq!(
+                got_vals.len(),
+                ref_vals.len(),
+                "{label}/{mode}: len mismatch"
+            );
+            let max_err = got_vals
+                .iter()
+                .zip(&ref_vals)
+                .map(|(a, b)| (a - b).abs())
+                .fold(0.0f32, f32::max);
+            let tol = if use_paged || tokens.len() > *chunk_size {
+                2e-2
+            } else {
+                2e-3
+            };
+            assert!(
+                max_err < tol,
+                "{label}/{mode}: multimodal M-RoPE prefill_decision drifted: max_err={max_err} (tol={tol})"
+            );
+
+            let is_single_chunk = tokens.len() <= *chunk_size;
+            let snap = inner.decoder.snapshot();
+            for (layer, cache) in snap
+                .caches
+                .iter()
+                .enumerate()
+                .take(config.num_hidden_layers)
+            {
+                if config.linear(layer) {
+                    if is_single_chunk && fast_gdn_stateless {
+                        assert!(
+                            matches!(cache.gdn_state(), (None, None)),
+                            "{label}/{mode}: single-chunk stateless GDN must not persist recurrent/conv on layer {layer}"
+                        );
+                    }
+                } else {
+                    let (flat_kv, idx_blocks, idx_tail) = cache.history_shape();
+                    assert_eq!(
+                        idx_tail, 0,
+                        "{label}/{mode}: final-chunk stateless mode must not retain index_tail on layer {layer}"
+                    );
+                    if *label == "mrope_single_dense_32" {
+                        assert_eq!(
+                            idx_blocks, 0,
+                            "{label}/{mode}: single-chunk dense stateless prefill must skip indexer storage on layer {layer}"
+                        );
+                    }
+                    if is_single_chunk && !use_paged {
+                        assert_eq!(
+                            flat_kv, 0,
+                            "{label}/{mode}: single-chunk flat stateless prefill must not persist flat KV on layer {layer}"
+                        );
+                    }
+                }
+            }
+
+            if let Some(adapter) = inner.decoder.paged.as_mut() {
+                paged::drain_paged_writes_before_release(adapter);
+            }
+        }
+    }
+
+    // Verify post-vision single-token AR decode (`rope_delta != 0`) matches between
+    // flat and paged BF16 QSA (exercises `cuda_paged_attention_single` M-RoPE path).
+    {
+        let prompt: Vec<u32> = (1u32..=36).map(|t| (t * 5 + 1) % 61 + 1).collect();
+        let (positions, rope_delta) = build_mrope_positions(prompt.len());
+        let next_tok = 17u32;
+
+        inner.decoder.paged = None;
+        inner.decoder.reset();
+        inner.decoder.positions = positions.clone();
+        inner.decoder.rope_delta = rope_delta;
+        inner.decoder.prefill_chunk_size = 64;
+        let _ = inner.decoder.prefill_chunk(&prompt, None, false).unwrap();
+        let ref_ar = inner
+            .decoder
+            .prefill_chunk(&[next_tok], None, false)
+            .unwrap();
+        MxArray::eval_arrays(&[&ref_ar]).unwrap();
+        let ref_ar_vals = f32s(&ref_ar);
+
+        inner.decoder.paged = Some(paged::create_fixture(&config).unwrap());
+        inner.decoder.reset();
+        inner.decoder.positions = positions;
+        inner.decoder.rope_delta = rope_delta;
+        inner.decoder.prefill_chunk_size = 64;
+        if let Some(adapter) = inner.decoder.paged.as_mut() {
+            adapter.reset_for_new_request(seq_id).unwrap();
+        }
+        let _ = inner.decoder.prefill_chunk(&prompt, None, false).unwrap();
+        let paged_ar = inner
+            .decoder
+            .prefill_chunk(&[next_tok], None, false)
+            .unwrap();
+        MxArray::eval_arrays(&[&paged_ar]).unwrap();
+        let paged_ar_vals = f32s(&paged_ar);
+        if let Some(adapter) = inner.decoder.paged.as_mut() {
+            paged::drain_paged_writes_before_release(adapter);
+        }
+
+        assert_eq!(paged_ar_vals.len(), ref_ar_vals.len());
+        let max_err = paged_ar_vals
+            .iter()
+            .zip(&ref_ar_vals)
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0f32, f32::max);
+        assert!(
+            max_err < 2e-2,
+            "post-vision AR decode (rope_delta={rope_delta}) paged vs flat drifted: max_err={max_err}"
+        );
     }
 }

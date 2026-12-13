@@ -1,9 +1,9 @@
-//! Persistent parallel `pread` + NEON decode worker pool for Unix GGUF PLE
-//! tables (`Q8_0` and `IQ4_NL`).
+//! Persistent parallel positional-read (`ReadAt`) + decode worker pool for
+//! Unix/Windows GGUF PLE tables (`Q8_0` and `IQ4_NL`).
 //!
 //! On macOS/XNU, `madvise(MADV_WILLNEED)` blocks synchronously on SSD page-ins
 //! and parallel `mmap` faults serialize on `vm_object` locks. Issuing parallel
-//! positional `pread`s (`FileExt::read_exact_at`) from a persistent worker pool
+//! positional reads (`ReadAt::read_exact_at`) from a persistent worker pool
 //! with `F_RDAHEAD = 0` overlaps random SSD/page-cache reads and BF16 decoding
 //! cleanly with Layer 0 GPU compute.
 
@@ -11,7 +11,6 @@ use std::collections::VecDeque;
 use std::fs::File;
 use std::io;
 use std::mem::ManuallyDrop;
-use std::os::unix::fs::FileExt;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, OnceLock, RwLock, Weak};
@@ -19,6 +18,7 @@ use std::thread::{self, JoinHandle};
 use std::time::Instant;
 
 use crate::moe_stream::row_io::{RawSpan, coalesce_unaligned_spans};
+use crate::utils::gguf_read::ReadAt;
 
 /// Default row width (in BF16 `u16` elements = 256 B/row) served by [`PleRowCache`].
 pub const PLE_ROW_CACHE_WIDTH: usize = 128;

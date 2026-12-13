@@ -5982,6 +5982,8 @@ unsafe extern "C" {
         weight_offset: f32,
         start_pos: i32,
         pos_stride: i32,
+        cos_tbl_h: *mut mlx_array,
+        sin_tbl_h: *mut mlx_array,
     ) -> *mut mlx_array;
 
     pub fn mlx_qwen4_index_kpool_compress_gather_cuda(
@@ -6017,6 +6019,8 @@ unsafe extern "C" {
         out_q: *mut *mut mlx_array,
         out_k_cache: *mut *mut mlx_array,
         out_v_cache: *mut *mut mlx_array,
+        cos_tbl_h: *mut mlx_array,
+        sin_tbl_h: *mut mlx_array,
     ) -> bool;
 
     pub fn mlx_qwen4_paged_qk_norm_rope_kv_write_cuda(
@@ -6044,6 +6048,8 @@ unsafe extern "C" {
         out_v_pool: *mut *mut mlx_array,
         out_k_scales: *mut *mut mlx_array,
         out_v_scales: *mut *mut mlx_array,
+        cos_tbl_h: *mut mlx_array,
+        sin_tbl_h: *mut mlx_array,
     ) -> bool;
 
     pub fn mlx_qwen4_paged_qsa_prefill_cuda(

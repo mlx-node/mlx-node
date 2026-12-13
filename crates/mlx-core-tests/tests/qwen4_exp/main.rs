@@ -118,7 +118,7 @@ mod weights {
         mod stage1d_lookup_tests;
         mod tests;
     }
-    #[cfg(unix)]
+    #[cfg(any(unix, windows))]
     mod ple_pool {
         mod tests;
     }

@@ -7555,6 +7555,8 @@ fn qwen4_index_kpool_compress_gather_cuda_zero_ulp_parity() {
                 w_off,
                 block_positions[b] as usize,
                 4,
+                None,
+                None,
             )
             .unwrap()
             .expect("index_kpool_compress_cuda admitted");
@@ -7803,6 +7805,8 @@ fn nvfp4_qk_norm_rope_kv_write_and_gather_pages_parity() {
                     mscale,
                     D,
                     w_off,
+                    None,
+                    None,
                 )
                 .unwrap()
                 .expect("BF16 paged_qk_norm_rope_kv_write_cuda admitted");
@@ -7873,6 +7877,8 @@ fn nvfp4_qk_norm_rope_kv_write_and_gather_pages_parity() {
                     mscale,
                     D,
                     w_off,
+                    None,
+                    None,
                 )
                 .unwrap()
                 .expect("NVFP4 paged_qk_norm_rope_kv_write_cuda admitted");
@@ -8510,6 +8516,8 @@ fn nvfp4_paged_dense_prefill_d256_ulp_parity() {
             1.0,
             D,
             0.0,
+            None,
+            None,
         )
         .unwrap()
         .expect("NVFP4 write admitted");
@@ -8750,6 +8758,8 @@ fn nvfp4_fp8_paged_sparse_prefill_qtiled_and_indep4w_ulp_parity() {
             1.0,
             D,
             0.0,
+            None,
+            None,
         )
         .unwrap()
         .expect("NVFP4 write admitted");
@@ -9068,6 +9078,8 @@ fn nvfp4_fp8_paged_batch_index_and_sdpa_all_modes_ulp_parity() {
         1.0,
         D,
         0.0,
+        None,
+        None,
     )
     .unwrap()
     .expect("NVFP4 batch write admitted");
@@ -9588,6 +9600,8 @@ fn nvfp4_fp8_tree_extra_index_keys_bit_exact_near_topk_cutoff() {
         1.0,
         D,
         0.0,
+        None,
+        None,
     )
     .unwrap()
     .expect("NVFP4 write admitted");
@@ -11655,5 +11669,503 @@ fn qsa_paged_prefill_fused_gate_zero_ulp_parity() {
                 "qg with last dim != 512 must be rejected"
             );
         }
+    }
+}
+
+#[test]
+fn qwen4_paged_qk_norm_rope_kv_write_mrope_cos_sin_cuda_parity() {
+    if !cuda_available() {
+        return;
+    }
+    const NUM_BLOCKS: usize = 4;
+    const BLOCK_SIZE: usize = 32;
+    const HQ: usize = 16;
+    const HKV: usize = 2; // GQA = 8
+    const D: usize = 256;
+    const T: usize = 23;
+    const EPS: f32 = 1e-6;
+    const ROPE_BASE: f32 = 1_000_000.0;
+
+    let mut rng = Rng::new(0x4D52_4F50_0001);
+    let q_vals: Vec<f32> = (0..T * HQ * D)
+        .map(|_| f32_round_bf16(rng.uniform(-2.5, 2.5)))
+        .collect();
+    let qg_vals: Vec<f32> = (0..T * HQ * (2 * D))
+        .map(|idx| {
+            let d = idx % (2 * D);
+            let row = idx / (2 * D);
+            if d < D {
+                q_vals[row * D + d]
+            } else {
+                f32_round_bf16(rng.uniform(-1.5, 1.5))
+            }
+        })
+        .collect();
+    let k_vals: Vec<f32> = (0..T * HKV * D)
+        .map(|_| f32_round_bf16(rng.uniform(-2.5, 2.5)))
+        .collect();
+    let v_vals: Vec<f32> = (0..T * HKV * D)
+        .map(|_| f32_round_bf16(rng.uniform(-3.0, 3.0)))
+        .collect();
+    let qw_vals: Vec<f32> = (0..D)
+        .map(|_| f32_round_bf16(rng.uniform(0.5, 1.5)))
+        .collect();
+    let kw_vals: Vec<f32> = (0..D)
+        .map(|_| f32_round_bf16(rng.uniform(0.5, 1.5)))
+        .collect();
+
+    let q_in = bf16_array(&q_vals, &[1, T as i64, HQ as i64, D as i64]);
+    let qg_in = bf16_array(&qg_vals, &[1, T as i64, HQ as i64, (2 * D) as i64]);
+    let k_in = bf16_array(&k_vals, &[1, T as i64, HKV as i64, D as i64]);
+    let v_in = bf16_array(&v_vals, &[1, T as i64, HKV as i64, D as i64]);
+    let qw_bf16 = bf16_array(&qw_vals, &[D as i64]);
+    let kw_bf16 = bf16_array(&kw_vals, &[D as i64]);
+    let qw_f32 = MxArray::from_float32(&qw_vals, &[D as i64]).unwrap();
+    let kw_f32 = MxArray::from_float32(&kw_vals, &[D as i64]).unwrap();
+
+    let slot_vec: Vec<i32> = (0..T)
+        .map(|i| ((i * 5 + 2) % (NUM_BLOCKS * BLOCK_SIZE)) as i32)
+        .collect();
+    let pos_vec: Vec<i32> = (0..T).map(|i| i as i32).collect();
+    let slots = MxArray::from_int32(&slot_vec, &[T as i64]).unwrap();
+    let positions = MxArray::from_int32(&pos_vec, &[T as i64]).unwrap();
+
+    // 3D M-RoPE positions (text + 2D image grid + shifted text).
+    let mrope_pos: Vec<[f32; 3]> = (0..T)
+        .map(|t| {
+            if t < 4 {
+                [t as f32, t as f32, t as f32]
+            } else if t < 16 {
+                let p = t - 4;
+                [4.0, 4.0 + (p / 4) as f32, 4.0 + (p % 4) as f32]
+            } else {
+                let s = 10.0 + (t - 16) as f32;
+                [s, s, s]
+            }
+        })
+        .collect();
+
+    for &rope_dims in &[64usize, 128usize] {
+        let half = rope_dims / 2;
+        let sec_t = half / 2;
+        let sec_h = half / 4;
+        let mut cos_vals = vec![0.0f32; T * half];
+        let mut sin_vals = vec![0.0f32; T * half];
+        for t in 0..T {
+            for i in 0..half {
+                let axis = if i < sec_t {
+                    0
+                } else if i < sec_t + sec_h {
+                    1
+                } else {
+                    2
+                };
+                let inv_f = 1.0f32 / ROPE_BASE.powf((2 * i) as f32 / rope_dims as f32);
+                let angle = mrope_pos[t][axis] * inv_f;
+                cos_vals[t * half + i] = f32_round_bf16(angle.cos());
+                sin_vals[t * half + i] = f32_round_bf16(angle.sin());
+            }
+        }
+        let cos_tbl = bf16_array(&cos_vals, &[T as i64, half as i64]);
+        let sin_tbl = bf16_array(&sin_vals, &[T as i64, half as i64]);
+        let inv_freq_vals: Vec<f32> = (0..half)
+            .map(|i| 1.0f32 / ROPE_BASE.powf((2 * i) as f32 / rope_dims as f32))
+            .collect();
+        let inv_freq = MxArray::from_float32(&inv_freq_vals, &[half as i64]).unwrap();
+
+        for &(strided_qg, w_is_f32) in &[(false, false), (true, false), (true, true)] {
+            let (q_arg, q_stride) = if strided_qg {
+                (&qg_in, 2 * D)
+            } else {
+                (&q_in, D)
+            };
+            let (qw, kw, w_off) = if w_is_f32 {
+                (&qw_f32, &kw_f32, 1.0f32)
+            } else {
+                (&qw_bf16, &kw_bf16, 0.0f32)
+            };
+
+            let k_pool = MxArray::zeros(
+                &[NUM_BLOCKS as i64, HKV as i64, BLOCK_SIZE as i64, D as i64],
+                Some(DType::BFloat16),
+            )
+            .unwrap();
+            let v_pool = MxArray::zeros(
+                &[NUM_BLOCKS as i64, HKV as i64, BLOCK_SIZE as i64, D as i64],
+                Some(DType::BFloat16),
+            )
+            .unwrap();
+
+            // Contract rejections: partial cos/sin or simultaneous inv_freq + cos/sin.
+            assert!(
+                paged_qk_norm_rope_kv_write_cuda(
+                    q_arg,
+                    &k_in,
+                    &v_in,
+                    qw,
+                    kw,
+                    &k_pool,
+                    &v_pool,
+                    None,
+                    None,
+                    &slots,
+                    &positions,
+                    None,
+                    EPS,
+                    rope_dims,
+                    ROPE_BASE,
+                    1.0,
+                    1.0,
+                    q_stride,
+                    w_off,
+                    Some(&cos_tbl),
+                    None,
+                )
+                .unwrap()
+                .is_none(),
+                "half-present cos_tbl without sin_tbl must be rejected"
+            );
+            assert!(
+                paged_qk_norm_rope_kv_write_cuda(
+                    q_arg,
+                    &k_in,
+                    &v_in,
+                    qw,
+                    kw,
+                    &k_pool,
+                    &v_pool,
+                    None,
+                    None,
+                    &slots,
+                    &positions,
+                    Some(&inv_freq),
+                    EPS,
+                    rope_dims,
+                    ROPE_BASE,
+                    1.0,
+                    1.0,
+                    q_stride,
+                    w_off,
+                    Some(&cos_tbl),
+                    Some(&sin_tbl),
+                )
+                .unwrap()
+                .is_none(),
+                "simultaneous inv_freq and cos_tbl/sin_tbl must be rejected"
+            );
+
+            let (q_out, kp_out, vp_out, _, _) = paged_qk_norm_rope_kv_write_cuda(
+                q_arg,
+                &k_in,
+                &v_in,
+                qw,
+                kw,
+                &k_pool,
+                &v_pool,
+                None,
+                None,
+                &slots,
+                &positions,
+                None,
+                EPS,
+                rope_dims,
+                ROPE_BASE,
+                1.0,
+                1.0,
+                q_stride,
+                w_off,
+                Some(&cos_tbl),
+                Some(&sin_tbl),
+            )
+            .unwrap()
+            .expect("M-RoPE cos/sin paged_qk_norm_rope_kv_write_cuda admitted");
+
+            let (k_got, v_got) =
+                gather_pages_cuda(&kp_out, &vp_out, None, None, &slots, HKV, D, BLOCK_SIZE)
+                    .unwrap()
+                    .expect("gather_pages_cuda admitted");
+
+            let rms_rope_ref = |src: &[f32], heads: usize, w: &[f32]| -> Vec<f32> {
+                let mut out = vec![0.0f32; heads * T * D];
+                for t in 0..T {
+                    for h in 0..heads {
+                        let row = &src[(t * heads + h) * D..(t * heads + h + 1) * D];
+                        let ms: f32 = row.iter().map(|&x| x * x).sum::<f32>() / (D as f32);
+                        let inv_rms = 1.0f32 / (ms + EPS).sqrt();
+                        let mut normed = [0.0f32; D];
+                        for d in 0..D {
+                            normed[d] = if !w_is_f32 && w_off == 0.0 {
+                                f32_round_bf16(w[d] * f32_round_bf16(row[d] * inv_rms))
+                            } else {
+                                f32_round_bf16(row[d] * inv_rms * (w[d] + w_off))
+                            };
+                        }
+                        let dst = &mut out[(h * T + t) * D..(h * T + t + 1) * D];
+                        for i in 0..half {
+                            let c = cos_vals[t * half + i];
+                            let s = sin_vals[t * half + i];
+                            let x0 = normed[i];
+                            let x1 = normed[i + half];
+                            dst[i] = f32_round_bf16(x0 * c - x1 * s);
+                            dst[i + half] = f32_round_bf16(x1 * c + x0 * s);
+                        }
+                        for d in rope_dims..D {
+                            dst[d] = f32_round_bf16(normed[d]);
+                        }
+                    }
+                }
+                out
+            };
+
+            let q_ref = rms_rope_ref(&q_vals, HQ, &qw_vals);
+            let k_ref = rms_rope_ref(&k_vals, HKV, &kw_vals);
+            let mut v_ref = vec![0.0f32; HKV * T * D];
+            for t in 0..T {
+                for h in 0..HKV {
+                    v_ref[(h * T + t) * D..(h * T + t + 1) * D]
+                        .copy_from_slice(&v_vals[(t * HKV + h) * D..(t * HKV + h + 1) * D]);
+                }
+            }
+
+            let label =
+                format!("mrope_paged_write(rd={rope_dims}, qg={strided_qg}, f32w={w_is_f32})");
+            assert_bf16_ulp_close(
+                &format!("{label} Q"),
+                &q_out,
+                &bf16_array(&q_ref, &[1, HQ as i64, T as i64, D as i64]),
+                1,
+            );
+            assert_bf16_ulp_close(
+                &format!("{label} K"),
+                &k_got,
+                &bf16_array(&k_ref, &[1, HKV as i64, T as i64, D as i64]),
+                1,
+            );
+            assert_bf16_ulp_close(
+                &format!("{label} V"),
+                &v_got,
+                &bf16_array(&v_ref, &[1, HKV as i64, T as i64, D as i64]),
+                0,
+            );
+        }
+    }
+}
+
+#[test]
+fn qwen4_index_kpool_compress_mrope_cos_sin_cuda_parity() {
+    if !cuda_available() {
+        return;
+    }
+    const D: usize = 128;
+    const ROPE_DIMS: usize = 64;
+    const HALF: usize = ROPE_DIMS / 2;
+    const RATIO: usize = 4;
+    const BLOCKS: usize = 11;
+    const T: usize = BLOCKS * RATIO;
+    const EPS: f32 = 1e-6;
+    const ROPE_BASE: f32 = 1_000_000.0;
+
+    let mut rng = Rng::new(0x4D52_4F50_0002);
+    let raw_vals: Vec<f32> = (0..T * D)
+        .map(|_| f32_round_bf16(rng.uniform(-2.0, 2.0)))
+        .collect();
+    let w_vals: Vec<f32> = (0..D)
+        .map(|_| f32_round_bf16(rng.uniform(0.5, 1.5)))
+        .collect();
+    let raw = bf16_array(&raw_vals, &[T as i64, D as i64]);
+    let w_bf16 = bf16_array(&w_vals, &[D as i64]);
+    let w_f32 = MxArray::from_float32(&w_vals, &[D as i64]).unwrap();
+
+    // 3D M-RoPE per-block cos/sin tables `[BLOCKS, ROPE_DIMS / 2]`.
+    let mut cos_vals = vec![0.0f32; BLOCKS * HALF];
+    let mut sin_vals = vec![0.0f32; BLOCKS * HALF];
+    for b in 0..BLOCKS {
+        let pos3 = [b as f32 * 2.0, (b % 4) as f32 + 3.0, (b / 4) as f32 + 7.0];
+        for i in 0..HALF {
+            let axis = if i < 16 {
+                0
+            } else if i < 24 {
+                1
+            } else {
+                2
+            };
+            let inv_f = 1.0f32 / ROPE_BASE.powf((2 * i) as f32 / ROPE_DIMS as f32);
+            let angle = pos3[axis] * inv_f;
+            cos_vals[b * HALF + i] = f32_round_bf16(angle.cos());
+            sin_vals[b * HALF + i] = f32_round_bf16(angle.sin());
+        }
+    }
+    let cos_tbl = bf16_array(&cos_vals, &[BLOCKS as i64, HALF as i64]);
+    let sin_tbl = bf16_array(&sin_vals, &[BLOCKS as i64, HALF as i64]);
+    let inv_freq_vals: Vec<f32> = (0..HALF)
+        .map(|i| 1.0f32 / ROPE_BASE.powf((2 * i) as f32 / ROPE_DIMS as f32))
+        .collect();
+    let inv_freq = MxArray::from_float32(&inv_freq_vals, &[HALF as i64]).unwrap();
+
+    // Contract rejections.
+    assert!(
+        index_kpool_compress_cuda(
+            &raw,
+            &w_bf16,
+            None,
+            ROPE_DIMS,
+            ROPE_BASE,
+            1.0,
+            EPS,
+            0.0,
+            0,
+            RATIO,
+            Some(&cos_tbl),
+            None,
+        )
+        .unwrap()
+        .is_none()
+    );
+    assert!(
+        index_kpool_compress_cuda(
+            &raw,
+            &w_bf16,
+            Some(&inv_freq),
+            ROPE_DIMS,
+            ROPE_BASE,
+            1.0,
+            EPS,
+            0.0,
+            0,
+            RATIO,
+            Some(&cos_tbl),
+            Some(&sin_tbl),
+        )
+        .unwrap()
+        .is_none()
+    );
+
+    for &w_is_f32 in &[false, true] {
+        let (norm_w, w_off) = if w_is_f32 {
+            (&w_f32, 1.0f32)
+        } else {
+            (&w_bf16, 0.0f32)
+        };
+        let got = index_kpool_compress_cuda(
+            &raw,
+            norm_w,
+            None,
+            ROPE_DIMS,
+            ROPE_BASE,
+            1.0,
+            EPS,
+            w_off,
+            0,
+            RATIO,
+            Some(&cos_tbl),
+            Some(&sin_tbl),
+        )
+        .unwrap()
+        .expect("M-RoPE cos/sin index_kpool_compress_cuda admitted");
+
+        let mut want = vec![0.0f32; BLOCKS * D];
+        for b in 0..BLOCKS {
+            let mut mean = [0.0f32; D];
+            for d in 0..D {
+                let sum = raw_vals[(b * RATIO) * D + d]
+                    + raw_vals[(b * RATIO + 1) * D + d]
+                    + raw_vals[(b * RATIO + 2) * D + d]
+                    + raw_vals[(b * RATIO + 3) * D + d];
+                mean[d] = f32_round_bf16(sum * 0.25);
+            }
+            let ms: f32 = mean.iter().map(|&x| x * x).sum::<f32>() / (D as f32);
+            let inv_rms = 1.0f32 / (ms + EPS).sqrt();
+            let mut normed = [0.0f32; D];
+            for d in 0..D {
+                normed[d] = f32_round_bf16(mean[d] * inv_rms * (w_vals[d] + w_off));
+            }
+            let dst = &mut want[b * D..(b + 1) * D];
+            for i in 0..HALF {
+                let c = cos_vals[b * HALF + i];
+                let s = sin_vals[b * HALF + i];
+                let x0 = normed[i];
+                let x1 = normed[i + HALF];
+                dst[i] = f32_round_bf16(x0 * c - x1 * s);
+                dst[i + HALF] = f32_round_bf16(x1 * c + x0 * s);
+            }
+            for d in ROPE_DIMS..D {
+                dst[d] = f32_round_bf16(normed[d]);
+            }
+        }
+        let want_arr = bf16_array(&want, &[BLOCKS as i64, D as i64]);
+        assert_bf16_ulp_close(
+            &format!("mrope_index_kpool_compress(f32w={w_is_f32})"),
+            &got,
+            &want_arr,
+            1,
+        );
+    }
+}
+
+#[test]
+fn qwen4_qsa_sparse_sdpa_flat_qtiled_gqa8_parity() {
+    if !cuda_available() {
+        return;
+    }
+    const HQ: usize = 16;
+    const HKV: usize = 2; // GQA = 8
+    const D: usize = 256;
+    const ID: usize = 128;
+    const KV_LEN: usize = 4095;
+    const NUM_BLOCKS: usize = KV_LEN / 4; // 1023
+    let scale = 1.0f32 / (D as f32).sqrt();
+    let idx_scale = 1.0f32 / (ID as f32).sqrt();
+    let mut rng = Rng::new(0x6771_6138_0001);
+
+    let k_vals: Vec<f32> = (0..HKV * KV_LEN * D)
+        .map(|_| f32_round_bf16(rng.uniform(-0.8, 0.8)))
+        .collect();
+    let v_vals: Vec<f32> = (0..HKV * KV_LEN * D)
+        .map(|_| f32_round_bf16(rng.uniform(-0.8, 0.8)))
+        .collect();
+    let pk_vals: Vec<f32> = (0..NUM_BLOCKS * ID)
+        .map(|_| f32_round_bf16(rng.uniform(-1.0, 1.0)))
+        .collect();
+    let k_arr = bf16_array(&k_vals, &[1, HKV as i64, KV_LEN as i64, D as i64]);
+    let v_arr = bf16_array(&v_vals, &[1, HKV as i64, KV_LEN as i64, D as i64]);
+    let pk_arr = bf16_array(&pk_vals, &[NUM_BLOCKS as i64, ID as i64]);
+
+    // Exercise split-K (`q_len <= 16`) and the fixed flat Q-tiled kernel (`q_len in {64, 128}`).
+    for q_len in [1usize, 8, 16, 64, 128] {
+        let q_vals: Vec<f32> = (0..HQ * q_len * D)
+            .map(|_| f32_round_bf16(rng.uniform(-0.8, 0.8)))
+            .collect();
+        let iq_vals: Vec<f32> = (0..4 * q_len * ID)
+            .map(|_| f32_round_bf16(rng.uniform(-1.0, 1.0)))
+            .collect();
+        let q_arr = bf16_array(&q_vals, &[1, HQ as i64, q_len as i64, D as i64]);
+        let iq_arr = bf16_array(&iq_vals, &[1, 4, q_len as i64, ID as i64]);
+
+        let got = qsa_sparse_sdpa_cuda(
+            &q_arr,
+            &k_arr,
+            &v_arr,
+            &iq_arr,
+            &pk_arr,
+            None,
+            KV_LEN as i32,
+            NUM_BLOCKS as i32,
+            scale,
+            idx_scale,
+            0,
+        )
+        .unwrap()
+        .expect("qsa_sparse_sdpa GQA=8 causal admitted");
+        let want = cpu_qsa_ref(
+            &q_vals, &k_vals, &v_vals, &iq_vals, &pk_vals, None, HQ, HKV, q_len, KV_LEN,
+            NUM_BLOCKS, scale,
+        );
+        assert_close(
+            &format!("qsa_sparse_sdpa_flat_qtiled_gqa8(K={KV_LEN}, Q={q_len})"),
+            &read_bf16_f32(&got),
+            &want,
+            2.5e-2,
+            5e-3,
+        );
     }
 }

@@ -522,6 +522,54 @@ fn mxfp8_safe_loader_two_shard_and_dispatch() {
         );
     }
 
+    // Unbanked `lookup_rows` on `SafeMxfp8` (both same-shard `lm_head.weight`
+    // and cross-shard `k_proj.weight`, exercising unsorted + duplicate IDs and
+    // second-call LRU hits as used by Clef-2 `JointHead`).
+    for (name, ref_w, ref_s, ids) in [
+        (
+            "lm_head.weight",
+            &lm_words,
+            &lm_scales,
+            &[7usize, 0, 127, 7, 42][..],
+        ),
+        (
+            "layers.0.self_attn.k_proj.weight",
+            &k_words,
+            &k_scales,
+            &[3usize, 63, 0, 3][..],
+        ),
+    ] {
+        let rows_cold = store.lookup_rows(name, ids).unwrap();
+        let rows_warm = store.lookup_rows(name, ids).unwrap();
+        assert_eq!(rows_cold.dtype().unwrap(), DType::BFloat16);
+        assert_eq!(
+            rows_cold.shape().unwrap().as_ref(),
+            &[ids.len() as i64, k as i64]
+        );
+        assert_eq!(
+            rows_cold.to_uint16_native().unwrap().to_vec(),
+            rows_warm.to_uint16_native().unwrap().to_vec(),
+            "{name}: warm SafeMxfp8 lookup_rows cache hit must match cold read bit-for-bit"
+        );
+        let full_w =
+            MxArray::from_uint32(ref_w, &[(ref_w.len() / (k / 4)) as i64, (k / 4) as i64]).unwrap();
+        let full_s =
+            MxArray::from_uint8(ref_s, &[(ref_s.len() / (k / 32)) as i64, (k / 32) as i64])
+                .unwrap();
+        let full_dense = dequant_mxfp8_bf16(&full_w, &full_s);
+        let idx = MxArray::from_int32(
+            &ids.iter().map(|&i| i as i32).collect::<Vec<_>>(),
+            &[ids.len() as i64],
+        )
+        .unwrap();
+        let want = full_dense.take(&idx, 0).unwrap();
+        assert_eq!(
+            rows_cold.to_uint16_native().unwrap().to_vec(),
+            want.to_uint16_native().unwrap().to_vec(),
+            "{name}: SafeMxfp8 lookup_rows must match full MXFP8 dequantization bit-for-bit"
+        );
+    }
+
     // Prepare resident banks and verify `Weight::bytes() == runtime_bytes()`.
     store.prepare_fixture_hot().unwrap();
     for name in [

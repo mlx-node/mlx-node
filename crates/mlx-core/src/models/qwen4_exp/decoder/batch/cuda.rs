@@ -440,8 +440,10 @@ impl Decoder {
                 )?
             };
             if let Some((out, next_state)) = cuda_out {
-                self.submit_state(&[&next_state], "qwen4::batch::recurrent_state")?;
-                cache.recurrent = Some(next_state);
+                if !self.stateless_decision {
+                    self.submit_state(&[&next_state], "qwen4::batch::recurrent_state")?;
+                    cache.recurrent = Some(next_state);
+                }
                 return self
                     .linear(
                         &out,
