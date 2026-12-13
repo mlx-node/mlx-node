@@ -20,6 +20,10 @@ static const char audio_fused_ops_cuda_source[] =
 #include "cuda/audio_fused_ops.cu.inc"
     ;
 
+static const char vision_rope_cuda_source[] =
+#include "cuda/vision_rope.cu.inc"
+    ;
+
 bool is_supported_audio_float_dtype(mlx::core::Dtype dt) {
   return dt == mlx::core::float32 || dt == mlx::core::bfloat16 ||
       dt == mlx::core::float16;
@@ -1077,6 +1081,159 @@ class FusedAddBiasLayerNormCuda final : public mlx::core::Primitive {
   float eps_;
 };
 
+class VisionQkvRopeSplitCuda final : public mlx::core::Primitive {
+ public:
+  VisionQkvRopeSplitCuda(
+      mlx::core::Stream stream,
+      int32_t num_heads,
+      int32_t head_dim,
+      int32_t batch_segments)
+      : Primitive(stream),
+        num_heads_(num_heads),
+        head_dim_(head_dim),
+        batch_segments_(batch_segments) {}
+
+  void eval_cpu(const std::vector<array>&, std::vector<array>&) override {
+    throw std::runtime_error("VisionQkvRopeSplitCuda requires CUDA");
+  }
+
+  void eval_gpu(const std::vector<array>& inputs, std::vector<array>& outputs) override {
+    using namespace mlx::core;
+    auto& encoder = cu::get_command_encoder(stream());
+    auto owned = cu::contiguous_inputs(inputs, stream(), encoder);
+    if (owned.size() != 3u) {
+      throw std::invalid_argument("VisionQkvRopeSplitCuda: expected 3 inputs");
+    }
+    const auto& qkv = owned[0];
+    const auto& cos_arr = owned[1];
+    const auto& sin_arr = owned[2];
+    const auto dt = qkv.dtype();
+    if (!is_supported_audio_float_dtype(dt) ||
+        cos_arr.dtype() != float32 || sin_arr.dtype() != float32 ||
+        qkv.ndim() != 2 || cos_arr.ndim() != 2 || sin_arr.ndim() != 2 ||
+        num_heads_ < 1 || head_dim_ < 2 || (head_dim_ & 1) != 0 ||
+        batch_segments_ < 1) {
+      throw std::invalid_argument("VisionQkvRopeSplitCuda: invalid input or params");
+    }
+    const int64_t S = qkv.shape(0);
+    const int64_t half = static_cast<int64_t>(head_dim_) / 2;
+    const int64_t expected_cols =
+        3LL * static_cast<int64_t>(num_heads_) * static_cast<int64_t>(head_dim_);
+    if (S < 1 ||
+        S > static_cast<int64_t>(std::numeric_limits<int32_t>::max()) ||
+        (S % static_cast<int64_t>(batch_segments_)) != 0 ||
+        qkv.shape(1) != expected_cols ||
+        cos_arr.shape(0) != S || cos_arr.shape(1) != half ||
+        sin_arr.shape(0) != S || sin_arr.shape(1) != half ||
+        static_cast<int64_t>(num_heads_) * half >
+            static_cast<int64_t>(std::numeric_limits<int32_t>::max())) {
+      throw std::invalid_argument("VisionQkvRopeSplitCuda: shape mismatch");
+    }
+    const int64_t L = S / static_cast<int64_t>(batch_segments_);
+
+    encoder.set_input_array(qkv);
+    encoder.set_input_array(cos_arr);
+    encoder.set_input_array(sin_arr);
+
+    auto& out_q = outputs[0];
+    auto& out_k = outputs[1];
+    auto& out_v = outputs[2];
+    out_q.set_data(cu::malloc_async(out_q.nbytes(), encoder));
+    out_k.set_data(cu::malloc_async(out_k.nbytes(), encoder));
+    out_v.set_data(cu::malloc_async(out_v.nbytes(), encoder));
+    encoder.set_output_array(out_q);
+    encoder.set_output_array(out_k);
+    encoder.set_output_array(out_v);
+
+    const uintptr_t elem_align_mask =
+        (dt == float32) ? uintptr_t{15} : uintptr_t{7};
+    const uintptr_t qkv_ptr_bits =
+        reinterpret_cast<uintptr_t>(gpu_ptr<void>(qkv)) |
+        reinterpret_cast<uintptr_t>(gpu_ptr<void>(out_q)) |
+        reinterpret_cast<uintptr_t>(gpu_ptr<void>(out_k)) |
+        reinterpret_cast<uintptr_t>(gpu_ptr<void>(out_v));
+    const uintptr_t cs_ptr_bits =
+        reinterpret_cast<uintptr_t>(gpu_ptr<void>(cos_arr)) |
+        reinterpret_cast<uintptr_t>(gpu_ptr<void>(sin_arr));
+    const bool use_vec4 =
+        ((half & 3) == 0) &&
+        ((qkv_ptr_bits & elem_align_mask) == 0) &&
+        ((cs_ptr_bits & uintptr_t{15}) == 0);
+
+    static constexpr const char* kVec4Entries[3][2] = {
+        {"mlx_vision_qkv_rope_split_vec4_cuda<nv_bfloat16,false>",
+         "mlx_vision_qkv_rope_split_vec4_cuda<nv_bfloat16,true>"},
+        {"mlx_vision_qkv_rope_split_vec4_cuda<__half,false>",
+         "mlx_vision_qkv_rope_split_vec4_cuda<__half,true>"},
+        {"mlx_vision_qkv_rope_split_vec4_cuda<float,false>",
+         "mlx_vision_qkv_rope_split_vec4_cuda<float,true>"},
+    };
+    static constexpr const char* kScalarEntries[3][2] = {
+        {"mlx_vision_qkv_rope_split_cuda<nv_bfloat16,false>",
+         "mlx_vision_qkv_rope_split_cuda<nv_bfloat16,true>"},
+        {"mlx_vision_qkv_rope_split_cuda<__half,false>",
+         "mlx_vision_qkv_rope_split_cuda<__half,true>"},
+        {"mlx_vision_qkv_rope_split_cuda<float,false>",
+         "mlx_vision_qkv_rope_split_cuda<float,true>"},
+    };
+    const int dt_idx = audio_dtype_index(dt);
+    const int b1_idx = (batch_segments_ == 1) ? 1 : 0;
+    const char* entry = use_vec4 ? kVec4Entries[dt_idx][b1_idx]
+                                 : kScalarEntries[dt_idx][b1_idx];
+    auto kernel = cu::jit_kernel(encoder.device(), vision_rope_cuda_source, entry);
+
+    cu::KernelArgs args;
+    args.append(qkv);
+    args.append(cos_arr);
+    args.append(sin_arr);
+    args.append(out_q);
+    args.append(out_k);
+    args.append(out_v);
+    args.append<int32_t>(static_cast<int32_t>(S));
+    args.append<int32_t>(num_heads_);
+    args.append<int32_t>(head_dim_);
+    args.append<int32_t>(static_cast<int32_t>(L));
+
+    const int64_t work_per_tok = static_cast<int64_t>(num_heads_) *
+        (use_vec4 ? (half >> 2) : half);
+    const int64_t aligned_work = ((work_per_tok + 31) / 32) * 32;
+    const int block_x = static_cast<int>(
+        std::min<int64_t>(256, std::max<int64_t>(32, aligned_work)));
+    encoder.add_kernel_node_raw(
+        kernel,
+        dim3(static_cast<uint32_t>(S), 1, 1),
+        dim3(static_cast<uint32_t>(block_x), 1, 1),
+        {},
+        0,
+        args.args());
+  }
+
+  DEFINE_NAME(VisionQkvRopeSplitCuda)
+  bool is_equivalent(const mlx::core::Primitive& other) const override {
+    const auto* rhs = dynamic_cast<const VisionQkvRopeSplitCuda*>(&other);
+    return rhs && rhs->num_heads_ == num_heads_ &&
+        rhs->head_dim_ == head_dim_ &&
+        rhs->batch_segments_ == batch_segments_;
+  }
+  std::vector<mlx::core::Shape> output_shapes(const std::vector<array>& inputs) override {
+    using namespace mlx::core;
+    const int64_t S = inputs[0].shape(0);
+    const int64_t L = S / static_cast<int64_t>(batch_segments_);
+    Shape out_shape{
+        static_cast<ShapeElem>(batch_segments_),
+        static_cast<ShapeElem>(num_heads_),
+        static_cast<ShapeElem>(L),
+        static_cast<ShapeElem>(head_dim_),
+    };
+    return {out_shape, out_shape, out_shape};
+  }
+
+ private:
+  int32_t num_heads_;
+  int32_t head_dim_;
+  int32_t batch_segments_;
+};
+
 }  // namespace
 #endif
 
@@ -1641,5 +1798,116 @@ extern "C" mlx_array* mlx_rmsnorm_precise_f32_cuda(
   (void)weight_f32_handle;
   (void)eps;
   return nullptr;
+#endif
+}
+
+// Fused CUDA 2D Vision RoPE + QKV split + layout transpose:
+//   qkv: [S, 3 * H * D] (BF16/FP16/FP32) laid out as [S, 3, H, D]
+//   cos, sin: [S, D / 2] (FP32) untiled half-dim
+//   out_q, out_k, out_v: 3 x [K, H, L, D] (same dtype as qkv), L = S / K
+// Applies exact FP32 RoPE without FMA contraction to Q and K, and copies V.
+extern "C" bool mlx_vision_qkv_rope_split_cuda(
+    const mlx_array* qkv_handle,
+    const mlx_array* cos_handle,
+    const mlx_array* sin_handle,
+    int32_t num_heads,
+    int32_t head_dim,
+    int32_t batch_segments,
+    mlx_array** out_q,
+    mlx_array** out_k,
+    mlx_array** out_v) {
+  if (out_q) *out_q = nullptr;
+  if (out_k) *out_k = nullptr;
+  if (out_v) *out_v = nullptr;
+#ifdef MLX_NODE_CUDA_ENABLED
+  try {
+    using namespace mlx::core;
+    if (!qkv_handle || !cos_handle || !sin_handle || !out_q || !out_k ||
+        !out_v || default_device() != Device::gpu) {
+      return false;
+    }
+    if (num_heads < 1 || head_dim < 2 || (head_dim & 1) != 0 ||
+        batch_segments < 1) {
+      return false;
+    }
+    const auto& qkv = *reinterpret_cast<const array*>(qkv_handle);
+    const auto& cos_arr = *reinterpret_cast<const array*>(cos_handle);
+    const auto& sin_arr = *reinterpret_cast<const array*>(sin_handle);
+    const auto dt = qkv.dtype();
+    if (!is_supported_audio_float_dtype(dt) ||
+        cos_arr.dtype() != float32 || sin_arr.dtype() != float32 ||
+        qkv.ndim() != 2 || cos_arr.ndim() != 2 || sin_arr.ndim() != 2) {
+      return false;
+    }
+    const int64_t S = qkv.shape(0);
+    const int64_t half = static_cast<int64_t>(head_dim) / 2;
+    const int64_t expected_cols =
+        3LL * static_cast<int64_t>(num_heads) * static_cast<int64_t>(head_dim);
+    if (S < 1 ||
+        S > static_cast<int64_t>(std::numeric_limits<int32_t>::max()) ||
+        (S % static_cast<int64_t>(batch_segments)) != 0 ||
+        qkv.shape(1) != expected_cols ||
+        cos_arr.shape(0) != S || cos_arr.shape(1) != half ||
+        sin_arr.shape(0) != S || sin_arr.shape(1) != half ||
+        static_cast<int64_t>(num_heads) * half >
+            static_cast<int64_t>(std::numeric_limits<int32_t>::max())) {
+      return false;
+    }
+    const int64_t L = S / static_cast<int64_t>(batch_segments);
+    Shape out_shape{
+        static_cast<ShapeElem>(batch_segments),
+        static_cast<ShapeElem>(num_heads),
+        static_cast<ShapeElem>(L),
+        static_cast<ShapeElem>(head_dim),
+    };
+    auto outs = array::make_arrays(
+        {out_shape, out_shape, out_shape},
+        {dt, dt, dt},
+        std::make_shared<VisionQkvRopeSplitCuda>(
+            default_stream(Device::gpu), num_heads, head_dim, batch_segments),
+        {qkv, cos_arr, sin_arr});
+    *out_q = reinterpret_cast<mlx_array*>(new array(std::move(outs[0])));
+    *out_k = reinterpret_cast<mlx_array*>(new array(std::move(outs[1])));
+    *out_v = reinterpret_cast<mlx_array*>(new array(std::move(outs[2])));
+    return true;
+  } catch (const std::exception& e) {
+    if (out_q && *out_q) {
+      delete reinterpret_cast<mlx::core::array*>(*out_q);
+      *out_q = nullptr;
+    }
+    if (out_k && *out_k) {
+      delete reinterpret_cast<mlx::core::array*>(*out_k);
+      *out_k = nullptr;
+    }
+    if (out_v && *out_v) {
+      delete reinterpret_cast<mlx::core::array*>(*out_v);
+      *out_v = nullptr;
+    }
+    std::fprintf(stderr, "mlx_vision_qkv_rope_split_cuda: %s\n", e.what());
+    return false;
+  } catch (...) {
+    if (out_q && *out_q) {
+      delete reinterpret_cast<mlx::core::array*>(*out_q);
+      *out_q = nullptr;
+    }
+    if (out_k && *out_k) {
+      delete reinterpret_cast<mlx::core::array*>(*out_k);
+      *out_k = nullptr;
+    }
+    if (out_v && *out_v) {
+      delete reinterpret_cast<mlx::core::array*>(*out_v);
+      *out_v = nullptr;
+    }
+    std::fprintf(stderr, "mlx_vision_qkv_rope_split_cuda: unknown exception\n");
+    return false;
+  }
+#else
+  (void)qkv_handle;
+  (void)cos_handle;
+  (void)sin_handle;
+  (void)num_heads;
+  (void)head_dim;
+  (void)batch_segments;
+  return false;
 #endif
 }

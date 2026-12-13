@@ -427,6 +427,40 @@ pub fn apply_interleaved_rotary(
     Ok((q_out, k_out))
 }
 
+/// Precompute FP32 half-dim `(cos, sin)` tensors from vision RoPE frequencies
+/// without tiling.
+///
+/// Used by the fused CUDA 2D Vision RoPE + QKV split kernel, which reads
+/// untiled `[seq_len, head_dim / 2]` FP32 `(cos, sin)` directly in registers.
+///
+/// # Arguments
+/// * `freqs` - Frequency tensor of shape `[seq_len, dim]` where `dim = head_dim / 2`
+///
+/// # Returns
+/// * `(cos, sin)` each of shape `[seq_len, dim]` in FP32
+pub fn precompute_rotary_cos_sin_half(freqs: &MxArray) -> Result<(MxArray, MxArray)> {
+    let freqs_f32 = if freqs.dtype()? != DType::Float32 {
+        freqs.astype(DType::Float32)?
+    } else {
+        freqs.clone()
+    };
+    let shape = freqs_f32.shape()?;
+    if shape.len() != 2 {
+        return Err(Error::new(
+            Status::InvalidArg,
+            format!(
+                "precompute_rotary_cos_sin_half expects 2D freqs [seq_len, dim], got {:?}",
+                shape.as_ref()
+            ),
+        ));
+    }
+
+    let cos = freqs_f32.cos()?;
+    let sin = freqs_f32.sin()?;
+
+    Ok((cos, sin))
+}
+
 /// Precompute FP32 `(cos, sin)` tensors from vision RoPE frequencies.
 ///
 /// Computing `cos`/`sin` and tiling once per image avoids repeating trig and

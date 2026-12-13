@@ -13,7 +13,7 @@ use serde_json::Value;
 
 use super::{
     errors::{ClairicError, Result, invalid_request},
-    orientation::{orient_document, rotate_cw},
+    orientation::{orient_document_owned, rotate_cw},
     settings::{MAX_IMAGE_BYTES, MAX_IMAGES, MAX_IMAGES_BYTES, MAX_PIXELS},
 };
 
@@ -78,7 +78,7 @@ pub struct ValidatedImage {
     /// Canonical base64 encoding of the validated image bytes.
     pub base64: String,
     /// Explicit clockwise rotation (`0`, `90`, `180`, `270`) when provided by caller;
-    /// `None` means auto-orient via [`orient_document`].
+    /// `None` means auto-orient via [`orient_document_owned`].
     pub rotation: Option<u16>,
 }
 
@@ -133,14 +133,14 @@ impl ValidatedImage {
     /// Decode the validated image to an `RgbImage`:
     /// 1. Applies EXIF orientation (`ImageDecoder::orientation()` -> `DynamicImage::apply_orientation`).
     /// 2. Composites any alpha channel onto a solid white `(255, 255, 255)` RGB background.
-    /// 3. Applies explicit clockwise rotation if provided, otherwise runs [`orient_document`].
+    /// 3. Applies explicit clockwise rotation if provided, otherwise runs [`orient_document_owned`].
     pub fn to_rgb_image(&self) -> Result<RgbImage> {
         let bytes = decode_flexible_base64(&self.base64)?;
         let rgb = decode_bytes_to_rgb(&bytes, MAX_PIXELS)?;
         if let Some(deg) = self.rotation {
             Ok(if deg == 0 { rgb } else { rotate_cw(&rgb, deg) })
         } else {
-            Ok(orient_document(&rgb))
+            Ok(orient_document_owned(rgb))
         }
     }
 }
@@ -156,8 +156,7 @@ pub struct RenderedPdfPageData {
 }
 
 impl RenderedPdfPageData {
-    /// Validate dimensions & buffer size, build an `RgbImage`, and run [`orient_document`].
-    pub fn to_rgb_image(&self) -> Result<RgbImage> {
+    fn validate_rgb_buffer(&self) -> Result<()> {
         if self.width == 0 || self.height == 0 {
             return Err(EmbeddedImageError::new(
                 "invalid_image",
@@ -189,11 +188,27 @@ impl RenderedPdfPageData {
             )
             .into());
         }
+        Ok(())
+    }
+
+    /// Validate dimensions & buffer size, build an `RgbImage`, and run [`orient_document_owned`].
+    pub fn to_rgb_image(&self) -> Result<RgbImage> {
+        self.validate_rgb_buffer()?;
         let image =
             RgbImage::from_raw(self.width, self.height, self.rgb.clone()).ok_or_else(|| {
                 EmbeddedImageError::new("invalid_image", "PDF page RGB buffer is invalid")
             })?;
-        Ok(orient_document(&image))
+        Ok(orient_document_owned(image))
+    }
+
+    /// Validate dimensions & buffer size, consume `self.rgb` without cloning, and run
+    /// [`orient_document_owned`] (zero-copy for upright pages).
+    pub fn into_rgb_image(self) -> Result<RgbImage> {
+        self.validate_rgb_buffer()?;
+        let image = RgbImage::from_raw(self.width, self.height, self.rgb).ok_or_else(|| {
+            EmbeddedImageError::new("invalid_image", "PDF page RGB buffer is invalid")
+        })?;
+        Ok(orient_document_owned(image))
     }
 
     /// Raw RGB byte size of this rendered page.
@@ -739,6 +754,54 @@ mod tests {
         let rgb = page.to_rgb_image().unwrap();
         assert_eq!(rgb.dimensions(), (20, 10));
 
+        // Zero-copy parity for upright `into_rgb_image`
+        let ptr_before = page.rgb.as_ptr();
+        let owned_rgb = page.into_rgb_image().unwrap();
+        assert_eq!(owned_rgb.as_raw().as_ptr(), ptr_before);
+        assert_eq!(owned_rgb.dimensions(), rgb.dimensions());
+        assert_eq!(owned_rgb.as_raw(), rgb.as_raw());
+
+        // Rotated synthetic text page parity between `to_rgb_image` and `into_rgb_image`
+        let mut upright = RgbImage::from_pixel(600, 500, Rgb([255, 255, 255]));
+        let black = Rgb([10, 10, 10]);
+        for row in 0..6u32 {
+            let base_y = 40 + row * 68;
+            for col in 0..18u32 {
+                let x = 40 + col * 28;
+                if col % 3 == 0 {
+                    for dy in 0..4 {
+                        for dx in 0..4 {
+                            upright.put_pixel(x + 3 + dx, base_y + dy, black);
+                        }
+                    }
+                    for dy in 0..20 {
+                        for dx in 0..4 {
+                            upright.put_pixel(x + 3 + dx, base_y + 8 + dy, black);
+                        }
+                    }
+                } else {
+                    for dy in 0..24 {
+                        for dx in 0..10 {
+                            upright.put_pixel(x + dx, base_y + 4 + dy, black);
+                        }
+                    }
+                }
+            }
+        }
+        let rot90 = rotate_cw(&upright, 270);
+        let rot_page = RenderedPdfPageData {
+            width: rot90.width(),
+            height: rot90.height(),
+            rgb: rot90.into_raw(),
+            document_index: 0,
+            page_index: 1,
+        };
+        let ref_oriented = rot_page.to_rgb_image().unwrap();
+        let owned_oriented = rot_page.into_rgb_image().unwrap();
+        assert_eq!(owned_oriented.dimensions(), upright.dimensions());
+        assert_eq!(owned_oriented.as_raw(), ref_oriented.as_raw());
+        assert_eq!(owned_oriented.as_raw(), upright.as_raw());
+
         let bad = RenderedPdfPageData {
             rgb: vec![255u8; 10],
             width: 20,
@@ -746,7 +809,9 @@ mod tests {
             document_index: 0,
             page_index: 0,
         };
-        assert!(bad.to_rgb_image().is_err());
+        let ref_err = bad.to_rgb_image().unwrap_err().to_string();
+        let owned_err = bad.into_rgb_image().unwrap_err().to_string();
+        assert_eq!(owned_err, ref_err);
     }
 
     #[test]

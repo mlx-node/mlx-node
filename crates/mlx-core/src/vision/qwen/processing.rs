@@ -5,7 +5,7 @@
 /// with model-specific resize budgets.
 use crate::vision::processing::{
     ImageProcessorConfig, ProcessedImage, ProcessedImages, aggregate_processed_images,
-    extract_image_patches, smart_resize,
+    extract_image_patches, extract_image_patches_raw, smart_resize,
 };
 use image::ImageReader;
 use image::imageops::FilterType;
@@ -269,6 +269,24 @@ impl QwenImageProcessor {
     #[doc(hidden)]
     pub fn process_rgb_image(&self, img: &RgbImage) -> Result<ProcessedImage> {
         self.process_rgb_image_impl(img)
+    }
+
+    /// Process a single already-decoded RGB image into pure-CPU normalized
+    /// patch floats (`[num_patches, 3, patch_h, patch_w]`), `[t, h, w]` grid,
+    /// and `patch_size` without creating MLX arrays (safe on worker threads).
+    pub(crate) fn process_rgb_image_raw(
+        &self,
+        img: &RgbImage,
+    ) -> Result<(Vec<f32>, [i32; 3], usize)> {
+        let (orig_width, orig_height) = img.dimensions();
+        let geometry = self.plan_geometry(orig_width, orig_height)?;
+        let rgb_img = image::imageops::resize(
+            img,
+            geometry.resized_width as u32,
+            geometry.resized_height as u32,
+            FilterType::CatmullRom,
+        );
+        extract_image_patches_raw(&rgb_img, &self.config)
     }
 
     fn process_rgb_image_impl(&self, img: &RgbImage) -> Result<ProcessedImage> {

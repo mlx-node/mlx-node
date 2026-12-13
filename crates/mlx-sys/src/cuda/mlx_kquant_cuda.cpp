@@ -607,6 +607,128 @@ KQuantPrefillWorkspace& get_kquant_prefill_workspace(int dev, int stream_idx) {
   return map->try_emplace(key).first->second;
 }
 
+enum class KQuantPrefillPath {
+  Bf16,
+  Int8_256,
+  Int8Fallback,
+};
+
+struct KQuantPrefillDispatch {
+  KQuantPrefillPath path = KQuantPrefillPath::Int8Fallback;
+  CUfunction fn = nullptr;
+  int smem_bytes = 0;
+};
+
+int kquant_max_optin_smem(int cuda_dev) {
+  static std::mutex mu;
+  static std::unordered_map<int, int> cache;
+  std::lock_guard<std::mutex> lk(mu);
+  if (auto it = cache.find(cuda_dev); it != cache.end()) {
+    return it->second;
+  }
+  int val = 0;
+  if (cuDeviceGetAttribute(
+          &val, CU_DEVICE_ATTRIBUTE_MAX_SHARED_MEMORY_PER_BLOCK_OPTIN,
+          cuda_dev) != CUDA_SUCCESS ||
+      val < 0) {
+    val = 0;
+  }
+  cache.emplace(cuda_dev, val);
+  return val;
+}
+
+bool kquant_configure_kernel(
+    CUfunction fn, int dyn_smem_bytes, int carveout_pct) {
+  static std::mutex mu;
+  static std::unordered_map<CUfunction, int> configured;
+  std::lock_guard<std::mutex> lk(mu);
+  if (auto it = configured.find(fn);
+      it != configured.end() && it->second >= dyn_smem_bytes) {
+    return true;
+  }
+  if (dyn_smem_bytes > 0) {
+    if (cuFuncSetAttribute(
+            fn, CU_FUNC_ATTRIBUTE_MAX_DYNAMIC_SHARED_SIZE_BYTES,
+            dyn_smem_bytes) != CUDA_SUCCESS) {
+      return false;
+    }
+  }
+  if (carveout_pct >= 0) {
+    cuFuncSetAttribute(
+        fn, CU_FUNC_ATTRIBUTE_PREFERRED_SHARED_MEMORY_CARVEOUT, carveout_pct);
+  }
+  configured[fn] = dyn_smem_bytes;
+  return true;
+}
+
+int kquant_bf16_smem_bytes(int mode) {
+  // Exact DynSmem size in mlx_node_kquant_prefill_t64_bf16<mode>:
+  // mode 0,3: 47104 B, mode 1: 48640 B, mode 2: 50176 B.
+  const int bits = (mode == 1) ? 5 : ((mode == 2) ? 6 : 4);
+  return 24576 + 3 * 2 * (16 * bits) * 16 + 16384;
+}
+
+int kquant_int8_256_smem_bytes(int mode) {
+  // Exact DynSmem size in mlx_node_kquant_prefill_t64_int8_256<mode>:
+  // mode 0 (Q4_K): 94464 B, mode 1 (Q5_K): 97536 B, mode 3 (IQ4_XS): 85056 B.
+  const int bits = (mode == 1) ? 5 : 4;
+  const bool has_min = (mode == 0 || mode == 1);
+  return 49152 + 16384 + 3 * 2 * 2 * (16 * bits) * 16 + 2048 + 2048 + 1024 +
+      (has_min ? (1024 + 4096 + 4096 + 256) : 64) + 1024 + 1024;
+}
+
+KQuantPrefillDispatch resolve_kquant_prefill_dispatch(
+    cu::CommandEncoder& encoder, int mode, int M) {
+  static constexpr const char* kPrefillFallbackEntries[6] = {
+      "mlx_node_kquant_prefill_t64<0>",
+      "mlx_node_kquant_prefill_t64<1>",
+      "mlx_node_kquant_prefill_t64<2>",
+      "mlx_node_kquant_prefill_t64<3>",
+      "mlx_node_kquant_prefill_t64<4>",
+      "mlx_node_kquant_prefill_t64<5>",
+  };
+  static constexpr const char* kPrefillBf16Entries[4] = {
+      "mlx_node_kquant_prefill_t64_bf16<0>",
+      "mlx_node_kquant_prefill_t64_bf16<1>",
+      "mlx_node_kquant_prefill_t64_bf16<2>",
+      "mlx_node_kquant_prefill_t64_bf16<3>",
+  };
+  static constexpr const char* kPrefillInt8_256Entries[4] = {
+      "mlx_node_kquant_prefill_t64_int8_256<0>",
+      "mlx_node_kquant_prefill_t64_int8_256<1>",
+      nullptr,
+      "mlx_node_kquant_prefill_t64_int8_256<3>",
+  };
+
+  const int sm_major = encoder.device().compute_capability_major();
+  if (sm_major >= 8 && mode >= 0 && mode <= 3) {
+    const int max_optin = kquant_max_optin_smem(encoder.device().cuda_device());
+    if (mode == 2 || M < 256) {
+      const int smem = kquant_bf16_smem_bytes(mode);
+      if (max_optin >= smem) {
+        CUfunction fn = cu::jit_kernel(
+            encoder.device(), kquant_prefill_source, kPrefillBf16Entries[mode]);
+        if (kquant_configure_kernel(fn, smem, 100)) {
+          return {KQuantPrefillPath::Bf16, fn, smem};
+        }
+      }
+    } else if (kPrefillInt8_256Entries[mode] != nullptr) {
+      const int smem = kquant_int8_256_smem_bytes(mode);
+      if (max_optin >= smem) {
+        CUfunction fn = cu::jit_kernel(
+            encoder.device(), kquant_prefill_source,
+            kPrefillInt8_256Entries[mode]);
+        if (kquant_configure_kernel(fn, smem, 100)) {
+          return {KQuantPrefillPath::Int8_256, fn, smem};
+        }
+      }
+    }
+  }
+  CUfunction fn = cu::jit_kernel(
+      encoder.device(), kquant_prefill_source, kPrefillFallbackEntries[mode]);
+  return {KQuantPrefillPath::Int8Fallback, fn, 0};
+}
+
 class KQuantPrefill : public UnaryPrimitive {
 public:
   explicit KQuantPrefill(Stream stream, int mode)
@@ -634,6 +756,34 @@ public:
       throw std::invalid_argument("KQuantPrefill: unsupported replay shape");
     }
     const int M = static_cast<int>(M64);
+    const auto disp = resolve_kquant_prefill_dispatch(encoder, mode_, M);
+
+    out.set_data(cu::malloc_async(out.nbytes(), encoder));
+
+    if (disp.path == KQuantPrefillPath::Bf16) {
+      encoder.set_input_array(x);
+      encoder.set_input_array(w);
+      encoder.set_input_array(scales);
+      encoder.set_input_array(biases);
+      encoder.set_output_array(out);
+      cu::KernelArgs args;
+      args.append(w);
+      args.append(scales);
+      args.append(biases);
+      args.append(x);
+      args.append(out);
+      args.append<int32_t>(M);
+      args.append<int32_t>(N);
+      args.append<int32_t>(K);
+      const uint32_t num_tiles = static_cast<uint32_t>(
+          static_cast<int64_t>((M + 127) / 128) *
+          static_cast<int64_t>(((N / 64) + 1) / 2));
+      encoder.add_kernel_node_raw(
+          disp.fn, dim3(num_tiles), dim3(256), {},
+          static_cast<uint32_t>(disp.smem_bytes), args.args());
+      return;
+    }
+
     const int M_pad = ((M + 127) / 128) * 128;
     const uint64_t need_xq64 =
         static_cast<uint64_t>(M_pad) * static_cast<uint64_t>(K);
@@ -672,8 +822,6 @@ public:
       }
     });
 
-    out.set_data(cu::malloc_async(out.nbytes(), encoder));
-
     encoder.set_input_array(x);
     encoder.set_output_array(xq);
     encoder.set_output_array(x_scales);
@@ -692,16 +840,6 @@ public:
     encoder.add_kernel_node_raw(
         quantize, dim3(q_grid), dim3(256), {}, 0, qargs.args());
 
-    static constexpr const char* kPrefillEntries[6] = {
-        "mlx_node_kquant_prefill_t64<0>",
-        "mlx_node_kquant_prefill_t64<1>",
-        "mlx_node_kquant_prefill_t64<2>",
-        "mlx_node_kquant_prefill_t64<3>",
-        "mlx_node_kquant_prefill_t64<4>",
-        "mlx_node_kquant_prefill_t64<5>",
-    };
-    auto matmul = cu::jit_kernel(
-        encoder.device(), kquant_prefill_source, kPrefillEntries[mode_]);
     encoder.set_input_array(w);
     encoder.set_input_array(scales);
     encoder.set_input_array(biases);
@@ -726,10 +864,19 @@ public:
     args.append<int32_t>(M_pad);
     args.append<int32_t>(N);
     args.append<int32_t>(K);
-    const uint32_t num_tiles =
-        static_cast<uint32_t>((M_pad / 128) * (N / 64));
-    encoder.add_kernel_node_raw(
-        matmul, dim3(num_tiles), dim3(256), {}, 0, args.args());
+    if (disp.path == KQuantPrefillPath::Int8_256) {
+      const uint32_t num_tiles = static_cast<uint32_t>(
+          static_cast<int64_t>((M_pad + 255) / 256) *
+          static_cast<int64_t>(((N / 64) + 1) / 2));
+      encoder.add_kernel_node_raw(
+          disp.fn, dim3(num_tiles), dim3(256), {},
+          static_cast<uint32_t>(disp.smem_bytes), args.args());
+    } else {
+      const uint32_t num_tiles = static_cast<uint32_t>(
+          static_cast<int64_t>(M_pad / 128) * static_cast<int64_t>(N / 64));
+      encoder.add_kernel_node_raw(
+          disp.fn, dim3(num_tiles), dim3(256), {}, 0, args.args());
+    }
   }
 
   DEFINE_NAME(KQuantPrefill)
@@ -863,107 +1010,152 @@ public:
       throw std::invalid_argument("KQuantPrefillMulti: unsupported replay shape");
     }
     const int M = static_cast<int>(M64);
-    const int M_pad = ((M + 127) / 128) * 128;
-    const uint64_t need_xq64 =
-        static_cast<uint64_t>(M_pad) * static_cast<uint64_t>(K);
-    if (need_xq64 > KQuantPrefillWorkspace::kMaxInt32Size) {
-      throw std::invalid_argument("KQuantPrefillMulti: workspace size exceeds int32");
-    }
-    const int units = K / 256;
-    const int64_t total_groups = static_cast<int64_t>(M_pad) * units;
 
-    const size_t need_xq = static_cast<size_t>(need_xq64);
-    const size_t need_scales =
-        static_cast<size_t>(units) * static_cast<size_t>(M_pad);
-    const size_t need_qsums = need_scales * 8;
-    auto& ws = get_kquant_prefill_workspace(
-        encoder.device().cuda_device(), stream().index);
-    uint64_t my_gen = 0;
-    std::optional<array> xq_ref, x_scales_ref, x_qsums_ref;
-    {
-      std::lock_guard<std::mutex> lk(ws.mu);
-      ws.ensure_locked(need_xq, need_scales, need_qsums, encoder);
-      my_gen = ++ws.use_gen;
-      xq_ref = *ws.xq;
-      x_scales_ref = *ws.x_scales;
-      x_qsums_ref = *ws.x_qsums;
-    }
-    const array& xq = *xq_ref;
-    const array& x_scales = *x_scales_ref;
-    const array& x_qsums = *x_qsums_ref;
-    encoder.add_temporary(xq);
-    encoder.add_temporary(x_scales);
-    encoder.add_temporary(x_qsums);
-    encoder.add_completed_handler([&ws, my_gen]() {
-      std::lock_guard<std::mutex> lk(ws.mu);
-      if (ws.use_gen == my_gen) {
-        ws.reset_locked();
-      }
-    });
-
-    encoder.set_input_array(x);
-    encoder.set_output_array(xq);
-    encoder.set_output_array(x_scales);
-    encoder.set_output_array(x_qsums);
-    auto quantize = cu::jit_kernel(
-        encoder.device(), kquant_prefill_source, "mlx_node_kquant_quantize_prefill");
-    cu::KernelArgs qargs;
-    qargs.append(x);
-    qargs.append(xq);
-    qargs.append(x_scales);
-    qargs.append(x_qsums);
-    qargs.append<int32_t>(M);
-    qargs.append<int32_t>(M_pad);
-    qargs.append<int32_t>(K);
-    const uint32_t q_grid = static_cast<uint32_t>((total_groups + 7) / 8);
-    encoder.add_kernel_node_raw(
-        quantize, dim3(q_grid), dim3(256), {}, 0, qargs.args());
-
-    static constexpr const char* kPrefillEntries[6] = {
-        "mlx_node_kquant_prefill_t64<0>",
-        "mlx_node_kquant_prefill_t64<1>",
-        "mlx_node_kquant_prefill_t64<2>",
-        "mlx_node_kquant_prefill_t64<3>",
-        "mlx_node_kquant_prefill_t64<4>",
-        "mlx_node_kquant_prefill_t64<5>",
-    };
+    std::vector<KQuantPrefillDispatch> dispatches;
+    dispatches.reserve(count);
+    bool any_int8 = false;
     for (size_t p = 0; p < count; ++p) {
-      array w = cu::ensure_row_contiguous_aligned<16>(inputs[1 + p * 3], stream(), encoder);
-      array scales = cu::ensure_row_contiguous_aligned<16>(inputs[2 + p * 3], stream(), encoder);
-      array biases = cu::ensure_row_contiguous_aligned<4>(inputs[3 + p * 3], stream(), encoder);
-      const int N = w.shape(0);
-      auto& out = outputs[p];
-      out.set_data(cu::malloc_async(out.nbytes(), encoder));
-      auto matmul = cu::jit_kernel(
-          encoder.device(), kquant_prefill_source, kPrefillEntries[modes_[p]]);
-      encoder.set_input_array(w);
-      encoder.set_input_array(scales);
-      encoder.set_input_array(biases);
-      encoder.set_input_array(xq);
-      encoder.set_input_array(x_scales);
-      encoder.set_input_array(x_qsums);
-      encoder.set_output_array(out);
-      // Mark persistent workspace buffers as outputs of each GEMM so CUDA Graph
-      // dependency tracking enforces strict happens-before before reuse.
+      const auto disp = resolve_kquant_prefill_dispatch(encoder, modes_[p], M);
+      if (disp.path != KQuantPrefillPath::Bf16) {
+        any_int8 = true;
+      }
+      dispatches.push_back(disp);
+    }
+
+    const int M_pad = ((M + 127) / 128) * 128;
+    std::optional<array> xq_ref, x_scales_ref, x_qsums_ref;
+    if (any_int8) {
+      const uint64_t need_xq64 =
+          static_cast<uint64_t>(M_pad) * static_cast<uint64_t>(K);
+      if (need_xq64 > KQuantPrefillWorkspace::kMaxInt32Size) {
+        throw std::invalid_argument(
+            "KQuantPrefillMulti: workspace size exceeds int32");
+      }
+      const int units = K / 256;
+      const int64_t total_groups = static_cast<int64_t>(M_pad) * units;
+
+      const size_t need_xq = static_cast<size_t>(need_xq64);
+      const size_t need_scales =
+          static_cast<size_t>(units) * static_cast<size_t>(M_pad);
+      const size_t need_qsums = need_scales * 8;
+      auto& ws = get_kquant_prefill_workspace(
+          encoder.device().cuda_device(), stream().index);
+      uint64_t my_gen = 0;
+      {
+        std::lock_guard<std::mutex> lk(ws.mu);
+        ws.ensure_locked(need_xq, need_scales, need_qsums, encoder);
+        my_gen = ++ws.use_gen;
+        xq_ref = *ws.xq;
+        x_scales_ref = *ws.x_scales;
+        x_qsums_ref = *ws.x_qsums;
+      }
+      const array& xq = *xq_ref;
+      const array& x_scales = *x_scales_ref;
+      const array& x_qsums = *x_qsums_ref;
+      encoder.add_temporary(xq);
+      encoder.add_temporary(x_scales);
+      encoder.add_temporary(x_qsums);
+      encoder.add_completed_handler([&ws, my_gen]() {
+        std::lock_guard<std::mutex> lk(ws.mu);
+        if (ws.use_gen == my_gen) {
+          ws.reset_locked();
+        }
+      });
+
+      encoder.set_input_array(x);
       encoder.set_output_array(xq);
       encoder.set_output_array(x_scales);
       encoder.set_output_array(x_qsums);
-      cu::KernelArgs args;
-      args.append(w);
-      args.append(scales);
-      args.append(biases);
-      args.append(xq);
-      args.append(x_scales);
-      args.append(x_qsums);
-      args.append(out);
-      args.append<int32_t>(M);
-      args.append<int32_t>(M_pad);
-      args.append<int32_t>(N);
-      args.append<int32_t>(K);
-      const uint32_t num_tiles =
-          static_cast<uint32_t>((M_pad / 128) * (N / 64));
+      auto quantize = cu::jit_kernel(
+          encoder.device(), kquant_prefill_source,
+          "mlx_node_kquant_quantize_prefill");
+      cu::KernelArgs qargs;
+      qargs.append(x);
+      qargs.append(xq);
+      qargs.append(x_scales);
+      qargs.append(x_qsums);
+      qargs.append<int32_t>(M);
+      qargs.append<int32_t>(M_pad);
+      qargs.append<int32_t>(K);
+      const uint32_t q_grid = static_cast<uint32_t>((total_groups + 7) / 8);
       encoder.add_kernel_node_raw(
-          matmul, dim3(num_tiles), dim3(256), {}, 0, args.args());
+          quantize, dim3(q_grid), dim3(256), {}, 0, qargs.args());
+    }
+
+    for (size_t p = 0; p < count; ++p) {
+      array w = cu::ensure_row_contiguous_aligned<16>(
+          inputs[1 + p * 3], stream(), encoder);
+      array scales = cu::ensure_row_contiguous_aligned<16>(
+          inputs[2 + p * 3], stream(), encoder);
+      array biases = cu::ensure_row_contiguous_aligned<4>(
+          inputs[3 + p * 3], stream(), encoder);
+      const int N = w.shape(0);
+      auto& out = outputs[p];
+      out.set_data(cu::malloc_async(out.nbytes(), encoder));
+      const auto& disp = dispatches[p];
+      if (disp.path == KQuantPrefillPath::Bf16) {
+        encoder.set_input_array(x);
+        encoder.set_input_array(w);
+        encoder.set_input_array(scales);
+        encoder.set_input_array(biases);
+        encoder.set_output_array(out);
+        cu::KernelArgs args;
+        args.append(w);
+        args.append(scales);
+        args.append(biases);
+        args.append(x);
+        args.append(out);
+        args.append<int32_t>(M);
+        args.append<int32_t>(N);
+        args.append<int32_t>(K);
+        const uint32_t num_tiles = static_cast<uint32_t>(
+            static_cast<int64_t>((M + 127) / 128) *
+            static_cast<int64_t>(((N / 64) + 1) / 2));
+        encoder.add_kernel_node_raw(
+            disp.fn, dim3(num_tiles), dim3(256), {},
+            static_cast<uint32_t>(disp.smem_bytes), args.args());
+      } else {
+        const array& xq = *xq_ref;
+        const array& x_scales = *x_scales_ref;
+        const array& x_qsums = *x_qsums_ref;
+        encoder.set_input_array(w);
+        encoder.set_input_array(scales);
+        encoder.set_input_array(biases);
+        encoder.set_input_array(xq);
+        encoder.set_input_array(x_scales);
+        encoder.set_input_array(x_qsums);
+        encoder.set_output_array(out);
+        // Mark persistent workspace buffers as outputs of each GEMM so CUDA Graph
+        // dependency tracking enforces strict happens-before before reuse.
+        encoder.set_output_array(xq);
+        encoder.set_output_array(x_scales);
+        encoder.set_output_array(x_qsums);
+        cu::KernelArgs args;
+        args.append(w);
+        args.append(scales);
+        args.append(biases);
+        args.append(xq);
+        args.append(x_scales);
+        args.append(x_qsums);
+        args.append(out);
+        args.append<int32_t>(M);
+        args.append<int32_t>(M_pad);
+        args.append<int32_t>(N);
+        args.append<int32_t>(K);
+        if (disp.path == KQuantPrefillPath::Int8_256) {
+          const uint32_t num_tiles = static_cast<uint32_t>(
+              static_cast<int64_t>((M_pad + 255) / 256) *
+              static_cast<int64_t>(((N / 64) + 1) / 2));
+          encoder.add_kernel_node_raw(
+              disp.fn, dim3(num_tiles), dim3(256), {},
+              static_cast<uint32_t>(disp.smem_bytes), args.args());
+        } else {
+          const uint32_t num_tiles = static_cast<uint32_t>(
+              static_cast<int64_t>(M_pad / 128) * static_cast<int64_t>(N / 64));
+          encoder.add_kernel_node_raw(
+              disp.fn, dim3(num_tiles), dim3(256), {}, 0, args.args());
+        }
+      }
     }
   }
 

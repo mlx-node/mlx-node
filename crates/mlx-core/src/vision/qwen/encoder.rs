@@ -11,6 +11,7 @@ use crate::vision::encoder::{VisionEncoderLayer, build_vision_segment_boundaries
 use crate::vision::projector::SpatialProjector;
 use crate::vision::rope_vision::{
     VisionRotaryEmbedding, compute_rot_pos_emb_2d, precompute_rotary_cos_sin,
+    precompute_rotary_cos_sin_half,
 };
 use napi::bindgen_prelude::*;
 use std::collections::HashMap;
@@ -434,55 +435,81 @@ impl QwenVisionEncoder {
         let num_images = grid_thw.shape()?[0] as usize;
 
         let mut h = if let Some(ref pos_embed) = self.pos_embed {
-            // Add interpolated position embeddings
-            let mut result_parts: Vec<MxArray> = Vec::new();
-            let mut start = 0i64;
+            // Add interpolated position embeddings, memoizing bilinear
+            // interpolation and dtype cast by (h_dim, w_dim) across images so
+            // uniform multi-page batches compute interpolation only once.
+            let embed_dtype = embeddings.dtype()?;
+            let mut pos_cache: HashMap<(u32, u32), MxArray> = HashMap::new();
+            let mut pos_parts: Vec<MxArray> = Vec::with_capacity(num_images);
+            let mut total_pos_tokens = 0i64;
 
             for img_idx in 0..num_images {
                 let t = grid_data[img_idx * 3] as i64;
                 let h_dim = grid_data[img_idx * 3 + 1] as i64;
                 let w_dim = grid_data[img_idx * 3 + 2] as i64;
-                let end = start + t * h_dim * w_dim;
+                total_pos_tokens += t * h_dim * w_dim;
 
-                let img_embeddings = embeddings.slice_axis(0, start, end)?;
-
-                // Interpolate position embeddings for this image's grid size
-                let pos = self.interpolate_pos_embed(pos_embed, h_dim as u32, w_dim as u32)?;
+                let grid_key = (h_dim as u32, w_dim as u32);
+                let base_pos = if let Some(cached) = pos_cache.get(&grid_key) {
+                    cached.clone()
+                } else {
+                    let interp = self.interpolate_pos_embed(pos_embed, grid_key.0, grid_key.1)?;
+                    let cast = if interp.dtype()? != embed_dtype {
+                        interp.astype(embed_dtype)?
+                    } else {
+                        interp
+                    };
+                    if num_images > 1 {
+                        pos_cache.insert(grid_key, cast.clone());
+                    }
+                    cast
+                };
                 let pos = if t > 1 {
-                    let pos_refs: Vec<&MxArray> = (0..t).map(|_| &pos).collect();
+                    let pos_refs: Vec<&MxArray> = (0..t).map(|_| &base_pos).collect();
                     MxArray::concatenate_many(pos_refs, Some(0))?
                 } else {
-                    pos
+                    base_pos
                 };
-                let embed_dtype = img_embeddings.dtype()?;
-                let pos = if pos.dtype()? != embed_dtype {
-                    pos.astype(embed_dtype)?
-                } else {
-                    pos
-                };
-
-                let img_with_pos = img_embeddings.add(&pos)?;
-                result_parts.push(img_with_pos);
-                start = end;
+                pos_parts.push(pos);
             }
 
-            if result_parts.len() == 1 {
-                result_parts.remove(0)
+            let all_pos = if pos_parts.len() == 1 {
+                pos_parts.remove(0)
             } else {
-                let refs: Vec<&MxArray> = result_parts.iter().collect();
+                let refs: Vec<&MxArray> = pos_parts.iter().collect();
                 MxArray::concatenate_many(refs, Some(0))?
+            };
+            if total_pos_tokens == embeddings.shape()?[0] {
+                embeddings.add(&all_pos)?
+            } else {
+                embeddings
+                    .slice_axis(0, 0, total_pos_tokens)?
+                    .add(&all_pos)?
             }
         } else {
             embeddings
         };
 
-        // Compute 2D rotary position embeddings and hoist (cos, sin) once for all layers
+        // Compute 2D rotary position embeddings and hoist (cos, sin) once for all layers.
+        // On CUDA, keep untiled half-dim [S, D/2] FP32 (cos, sin) for the fused
+        // QKV-split + 2D Vision RoPE kernel.
+        let cuda_ops = crate::accelerator::cuda_ops_available();
         let rotary_pos_emb = compute_rot_pos_emb_2d(&self.rotary_pos_emb, grid_thw)?;
-        let (rot_cos, rot_sin) = precompute_rotary_cos_sin(&rotary_pos_emb)?;
+        let head_dim = self.config.hidden_size / self.config.num_heads;
+        let use_half_cos_sin = cuda_ops
+            && head_dim > 0
+            && head_dim % 2 == 0
+            && rotary_pos_emb.shape()?.as_ref().get(1).copied() == Some((head_dim / 2) as i64);
+        let (rot_cos, rot_sin) = if use_half_cos_sin {
+            precompute_rotary_cos_sin_half(&rotary_pos_emb)?
+        } else {
+            precompute_rotary_cos_sin(&rotary_pos_emb)?
+        };
 
         // Build cumulative image/frame boundaries. Qwen vision attention is
         // block-diagonal across these segments. Keep the boundaries on the CPU
-        // and dispatch one fused SDPA per segment rather than allocating a
+        // and dispatch one fused SDPA per segment (or a single batched SDPA when
+        // all segments share the same length) rather than allocating a
         // `[total_patches, total_patches]` additive mask.
         let total_seq_len = h.shape()?[0];
         let segment_boundaries = build_vision_segment_boundaries(grid_thw, total_seq_len)?;
@@ -496,7 +523,6 @@ impl QwenVisionEncoder {
         // materialization below their device memory-scaled patch cutoffs so
         // typical images and bounded microbatches fuse into one lazy graph
         // evaluated by the caller.
-        let cuda_ops = crate::accelerator::cuda_ops_available();
         let metal_ops = crate::accelerator::metal_ops_available();
         let caps = crate::accelerator::caps();
         let materialize_per_layer = force_per_layer_barrier
@@ -508,31 +534,59 @@ impl QwenVisionEncoder {
                 caps.is_unified_memory,
                 caps.total_device_bytes,
             );
-        for (layer_idx, layer) in self.layers.iter().enumerate() {
-            h = layer.forward_segmented_with_cos_sin(
-                &h,
-                &segment_boundaries,
-                Some((&rot_cos, &rot_sin)),
-            )?;
-            if materialize_per_layer {
-                let context = format!("qwen3_5_vision_layer_{layer_idx}");
-                MxArray::eval_arrays_with_context(&[&h], &context).map_err(|error| {
-                    Error::from_reason(format!(
-                        "Qwen vision layer {layer_idx} materialization failed: {error}"
-                    ))
-                })?;
-                if force_per_layer_barrier {
-                    crate::array::clear_cache();
+        if !materialize_per_layer && !self.layers.is_empty() {
+            // Fuse each block's trailing `h + mlp_output` residual add into the
+            // next block's `layer_norm1` in a single kernel dispatch.
+            let mut normed = self.layers[0].layer_norm1().forward(&h)?;
+            for (layer_idx, layer) in self.layers.iter().enumerate() {
+                let (h_after_attn, mlp_output) = layer.forward_segmented_from_normed(
+                    &h,
+                    &normed,
+                    &segment_boundaries,
+                    Some((&rot_cos, &rot_sin)),
+                )?;
+                if let Some(next_layer) = self.layers.get(layer_idx + 1) {
+                    let next_ln1 = next_layer.layer_norm1();
+                    if let Some((next_h, next_normed)) =
+                        next_ln1.forward_bias_residual_add(&mlp_output, None, &h_after_attn)
+                    {
+                        h = next_h;
+                        normed = next_normed;
+                    } else {
+                        h = h_after_attn.add(&mlp_output)?;
+                        normed = next_ln1.forward(&h)?;
+                    }
                 } else {
-                    crate::array::soft_trim_cache(crate::array::SoftTrimPhase::Prefill);
+                    h = h_after_attn.add(&mlp_output)?;
                 }
-                tracing::debug!(
-                    target: "mlx_core::inference",
-                    event = "vision_layer_materialized",
-                    layer = layer_idx,
-                    patch_count = total_seq_len,
-                    "Qwen vision layer residual materialized"
-                );
+            }
+        } else {
+            for (layer_idx, layer) in self.layers.iter().enumerate() {
+                h = layer.forward_segmented_with_cos_sin(
+                    &h,
+                    &segment_boundaries,
+                    Some((&rot_cos, &rot_sin)),
+                )?;
+                if materialize_per_layer {
+                    let context = format!("qwen3_5_vision_layer_{layer_idx}");
+                    MxArray::eval_arrays_with_context(&[&h], &context).map_err(|error| {
+                        Error::from_reason(format!(
+                            "Qwen vision layer {layer_idx} materialization failed: {error}"
+                        ))
+                    })?;
+                    if force_per_layer_barrier {
+                        crate::array::clear_cache();
+                    } else {
+                        crate::array::soft_trim_cache(crate::array::SoftTrimPhase::Prefill);
+                    }
+                    tracing::debug!(
+                        target: "mlx_core::inference",
+                        event = "vision_layer_materialized",
+                        layer = layer_idx,
+                        patch_count = total_seq_len,
+                        "Qwen vision layer residual materialized"
+                    );
+                }
             }
         }
 

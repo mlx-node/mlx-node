@@ -646,3 +646,208 @@ pub(super) fn sdpa_tree_few(
         Ok(Some(MxArray::from_handle(handle, "sdpa_tc_tree_few_cuda")?))
     }
 }
+
+#[inline]
+#[allow(clippy::too_many_arguments)]
+pub(super) fn sdpa_few_gated(
+    queries: &MxArray,
+    keys: &MxArray,
+    values: &MxArray,
+    gate: &MxArray,
+    mask: Option<&MxArray>,
+    head_dim: i64,
+    gqa: i64,
+    seq_len: i64,
+    scale: f32,
+    is_causal: bool,
+) -> Result<Option<MxArray>> {
+    let m = gqa * seq_len;
+    let ok_single = (1..=96).contains(&m);
+    let ok_two_tile = seq_len > 8 && gqa * 8 <= 96;
+    let dim_ok = if is_causal {
+        head_dim == 256 && gqa > 1
+    } else {
+        (head_dim == 128 || head_dim == 256) && gqa >= 1
+    };
+    if !(1..=16).contains(&seq_len)
+        || !dim_ok
+        || (!ok_single && !ok_two_tile)
+        || queries.dtype()? != DType::BFloat16
+        || keys.dtype()? != DType::BFloat16
+        || values.dtype()? != DType::BFloat16
+        || gate.dtype()? != DType::BFloat16
+        || gate.ndim()? != 3
+    {
+        return Ok(None);
+    }
+    let mask_ptr = match mask {
+        Some(m) => {
+            if is_causal || m.ndim()? != 4 {
+                return Ok(None);
+            }
+            m.as_raw_ptr()
+        }
+        None => std::ptr::null_mut(),
+    };
+    let handle = unsafe {
+        sys::mlx_sdpa_tc_few_gated_cuda(
+            queries.as_raw_ptr(),
+            keys.as_raw_ptr(),
+            values.as_raw_ptr(),
+            gate.as_raw_ptr(),
+            mask_ptr,
+            scale,
+            is_causal,
+        )
+    };
+    if handle.is_null() {
+        Ok(None)
+    } else {
+        Ok(Some(MxArray::from_handle(
+            handle,
+            "sdpa_tc_few_gated_cuda",
+        )?))
+    }
+}
+
+#[inline]
+#[allow(clippy::too_many_arguments)]
+pub(super) fn sdpa_few_shared_prefix(
+    queries: &MxArray,
+    prefix_k: &MxArray,
+    prefix_v: &MxArray,
+    suffix_k: &MxArray,
+    suffix_v: &MxArray,
+    gate: Option<&MxArray>,
+    mask: Option<&MxArray>,
+    head_dim: i64,
+    gqa: i64,
+    seq_len: i64,
+    scale: f32,
+    is_causal: bool,
+) -> Result<Option<MxArray>> {
+    let m = gqa * seq_len;
+    let ok_single = (1..=96).contains(&m);
+    let ok_two_tile = seq_len > 8 && gqa * 8 <= 96;
+    let dim_ok = if is_causal {
+        head_dim == 256 && gqa > 1
+    } else {
+        (head_dim == 128 || head_dim == 256) && gqa >= 1
+    };
+    if !(1..=16).contains(&seq_len)
+        || !dim_ok
+        || (!ok_single && !ok_two_tile)
+        || queries.dtype()? != DType::BFloat16
+        || prefix_k.dtype()? != DType::BFloat16
+        || prefix_v.dtype()? != DType::BFloat16
+        || suffix_k.dtype()? != DType::BFloat16
+        || suffix_v.dtype()? != DType::BFloat16
+    {
+        return Ok(None);
+    }
+    let gate_ptr = match gate {
+        Some(g) => {
+            if g.dtype()? != DType::BFloat16 || g.ndim()? != 3 {
+                return Ok(None);
+            }
+            g.as_raw_ptr()
+        }
+        None => std::ptr::null_mut(),
+    };
+    let mask_ptr = match mask {
+        Some(m) => {
+            if is_causal || m.ndim()? != 4 {
+                return Ok(None);
+            }
+            m.as_raw_ptr()
+        }
+        None => std::ptr::null_mut(),
+    };
+    let handle = unsafe {
+        sys::mlx_sdpa_tc_few_shared_prefix_cuda(
+            queries.as_raw_ptr(),
+            prefix_k.as_raw_ptr(),
+            prefix_v.as_raw_ptr(),
+            suffix_k.as_raw_ptr(),
+            suffix_v.as_raw_ptr(),
+            gate_ptr,
+            mask_ptr,
+            scale,
+            is_causal,
+        )
+    };
+    if handle.is_null() {
+        Ok(None)
+    } else {
+        Ok(Some(MxArray::from_handle(
+            handle,
+            "sdpa_tc_few_shared_prefix_cuda",
+        )?))
+    }
+}
+
+#[inline]
+#[allow(clippy::too_many_arguments)]
+pub(super) fn sdpa_prefill_d256_shared_prefix(
+    queries: &MxArray,
+    prefix_k: &MxArray,
+    prefix_v: &MxArray,
+    suffix_k: &MxArray,
+    suffix_v: &MxArray,
+    gate: Option<&MxArray>,
+    mask: Option<&MxArray>,
+    head_dim: i64,
+    seq_len: i64,
+    scale: f32,
+    is_causal: bool,
+) -> Result<Option<MxArray>> {
+    if seq_len < 9
+        || head_dim != 256
+        || queries.dtype()? != DType::BFloat16
+        || prefix_k.dtype()? != DType::BFloat16
+        || prefix_v.dtype()? != DType::BFloat16
+        || suffix_k.dtype()? != DType::BFloat16
+        || suffix_v.dtype()? != DType::BFloat16
+    {
+        return Ok(None);
+    }
+    let gate_ptr = match gate {
+        Some(g) => {
+            if g.dtype()? != DType::BFloat16 || g.ndim()? != 3 {
+                return Ok(None);
+            }
+            g.as_raw_ptr()
+        }
+        None => std::ptr::null_mut(),
+    };
+    let mask_ptr = match mask {
+        Some(m) => {
+            if m.ndim()? != 4 {
+                return Ok(None);
+            }
+            m.as_raw_ptr()
+        }
+        None => std::ptr::null_mut(),
+    };
+    let handle = unsafe {
+        sys::mlx_cuda_sdpa_prefill_d256_shared_prefix(
+            queries.as_raw_ptr(),
+            prefix_k.as_raw_ptr(),
+            prefix_v.as_raw_ptr(),
+            suffix_k.as_raw_ptr(),
+            suffix_v.as_raw_ptr(),
+            gate_ptr,
+            mask_ptr,
+            scale,
+            is_causal,
+        )
+    };
+    if handle.is_null() {
+        Ok(None)
+    } else {
+        Ok(Some(MxArray::from_handle(
+            handle,
+            "sdpa_prefill_d256_shared_prefix_cuda",
+        )?))
+    }
+}

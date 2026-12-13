@@ -479,6 +479,17 @@ pub fn orient_document(image: &RgbImage) -> RgbImage {
     }
 }
 
+/// Detect page orientation and rotate clockwise to upright if sufficient evidence exists,
+/// returning `image` directly without cloning when no rotation is needed (`rotation == 0`).
+pub fn orient_document_owned(image: RgbImage) -> RgbImage {
+    let (rotation, _) = document_rotation(&image);
+    if rotation == 0 {
+        image
+    } else {
+        rotate_cw(&image, rotation)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -573,5 +584,27 @@ mod tests {
         let restored_270 = orient_document(&rot_cw_90);
         assert_eq!(restored_270.dimensions(), upright.dimensions());
         assert_eq!(restored_270.as_raw(), upright.as_raw());
+    }
+
+    #[test]
+    fn orient_document_owned_matches_orient_document_and_is_zero_copy_when_upright() {
+        let upright = synthetic_upright_text_page();
+        let upright_copy = upright.clone();
+        let ptr_before = upright_copy.as_raw().as_ptr();
+        let owned_0 = orient_document_owned(upright_copy);
+        assert_eq!(
+            owned_0.as_raw().as_ptr(),
+            ptr_before,
+            "upright image must be returned without cloning its pixel buffer"
+        );
+        assert_eq!(owned_0.as_raw(), orient_document(&upright).as_raw());
+
+        for deg in [90u16, 180, 270] {
+            let rotated = rotate_cw(&upright, deg);
+            let ref_out = orient_document(&rotated);
+            let owned_out = orient_document_owned(rotated);
+            assert_eq!(owned_out.dimensions(), ref_out.dimensions());
+            assert_eq!(owned_out.as_raw(), ref_out.as_raw());
+        }
     }
 }

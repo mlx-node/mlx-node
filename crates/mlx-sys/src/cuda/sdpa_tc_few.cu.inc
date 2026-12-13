@@ -47,6 +47,21 @@ __device__ __forceinline__ unsigned int sdpa_pack_bf16x2(float lo, float hi) {
   return *reinterpret_cast<const unsigned int*>(&v);
 }
 
+__device__ __forceinline__ unsigned int sdpa_few_gate_pack_bf16x2(
+    float o_lo, float o_hi, __nv_bfloat162 g_bf) {
+  const __nv_bfloat162 o_bf = __floats2bfloat162_rn(o_lo, o_hi);
+  const float g0 = __low2float(g_bf);
+  const float g1 = __high2float(g_bf);
+  const float y0 = 1.0f / (1.0f + expf(fabsf(g0)));
+  const float y1 = 1.0f / (1.0f + expf(fabsf(g1)));
+  const __nv_bfloat162 s_bf = __floats2bfloat162_rn(
+      (g0 < 0.0f) ? y0 : (1.0f - y0),
+      (g1 < 0.0f) ? y1 : (1.0f - y1));
+  return sdpa_pack_bf16x2(
+      __low2float(o_bf) * __low2float(s_bf),
+      __high2float(o_bf) * __high2float(s_bf));
+}
+
 template <int W>
 __device__ __forceinline__ int sdpa_few_swiz(int row, int c8) {
   return row * W + ((c8 ^ (row & 7)) << 3);
@@ -101,7 +116,7 @@ R"cuda(
 //              3=tree bitmask uint32[Q_len] + cache_len,
 //              4=batched per-lane optional bool mask (nullptr => unmasked).
 // - Grid: (num_splits, Hkv, B * num_q_tiles), Block: (32, NUM_WARPS).
-template <int D, int NUM_WARPS, int MASK_MODE, int Q_HI_MODE>
+template <int D, int NUM_WARPS, int MASK_MODE, int Q_HI_MODE, bool SHARED_PREFIX = false>
 __device__ __forceinline__ void sdpa_tc_split_impl(
     const nv_bfloat16* __restrict__ Q_base,
     const nv_bfloat16* __restrict__ K_base,
@@ -113,7 +128,10 @@ __device__ __forceinline__ void sdpa_tc_split_impl(
     int Hkv, int gqa, int Q_len, int K_len, int cache_len,
     long long k_ss, long long v_ss,
     float scale_log2, int my_splits, int partial_splits, int num_q_tiles,
-    long long mask_sq, int b, int hkv, int split, int qtile) {
+    long long mask_sq, int b, int hkv, int split, int qtile,
+    const nv_bfloat16* __restrict__ K_pre_base = nullptr,
+    const nv_bfloat16* __restrict__ V_pre_base = nullptr,
+    int P_len = 0, long long kp_ss = 0, long long vp_ss = 0) {
   constexpr int BN = 32;
   constexpr int D_TILES = D / 8;
   const int q_tile_offset = qtile * 8;
@@ -126,7 +144,9 @@ __device__ __forceinline__ void sdpa_tc_split_impl(
   const int M_total = gqa * Q_len;
   const int M_tile = gqa * q_tile_len;
 
-  const int total_tiles = (K_len + BN - 1) / BN;
+  const int prefix_tiles = SHARED_PREFIX ? ((P_len + BN - 1) / BN) : 0;
+  const int suffix_tiles = (K_len + BN - 1) / BN;
+  const int total_tiles = prefix_tiles + suffix_tiles;
   const int tiles_per_split = (total_tiles + my_splits - 1) / my_splits;
   const int tile_start = split * tiles_per_split;
   const int tile_end = (tile_start + tiles_per_split < total_tiles)
@@ -213,10 +233,23 @@ __device__ __forceinline__ void sdpa_tc_split_impl(
   const int q_ld_c8_base = (lane >> 4) & 1;
 
   if (tile_start < tile_end) {
-    if (tile_start < num_full_tiles && (tile_start + 1) * BN <= K_len) {
-      sdpa_few_load_kv_unchecked<D, NUM_WARPS>(sK, K_base, k_ss, tile_start * BN, tid);
+    if constexpr (SHARED_PREFIX) {
+      const bool pre0 = (tile_start < prefix_tiles);
+      const int st0 = (pre0 ? tile_start : (tile_start - prefix_tiles)) * BN;
+      const int len0 = pre0 ? P_len : K_len;
+      const nv_bfloat16* k0 = pre0 ? K_pre_base : K_base;
+      const long long kss0 = pre0 ? kp_ss : k_ss;
+      if (st0 + BN <= len0) {
+        sdpa_few_load_kv_unchecked<D, NUM_WARPS>(sK, k0, kss0, st0, tid);
+      } else {
+        sdpa_few_load_kv_checked<D, NUM_WARPS>(sK, k0, kss0, st0, len0, tid);
+      }
     } else {
-      sdpa_few_load_kv_checked<D, NUM_WARPS>(sK, K_base, k_ss, tile_start * BN, K_len, tid);
+      if (tile_start < num_full_tiles && (tile_start + 1) * BN <= K_len) {
+        sdpa_few_load_kv_unchecked<D, NUM_WARPS>(sK, K_base, k_ss, tile_start * BN, tid);
+      } else {
+        sdpa_few_load_kv_checked<D, NUM_WARPS>(sK, K_base, k_ss, tile_start * BN, K_len, tid);
+      }
     }
   }
 
@@ -230,20 +263,35 @@ __device__ __forceinline__ void sdpa_tc_split_impl(
 )cuda"
 R"cuda(
   for (int tile = tile_start; tile < tile_end; ++tile) {
-    const int k_start = tile * BN;
+    const bool is_pre = SHARED_PREFIX && (tile < prefix_tiles);
+    const int local_tile = is_pre ? tile : (tile - prefix_tiles);
+    const int k_start = local_tile * BN;
+    const int cur_len = is_pre ? P_len : K_len;
     const bool is_full = (MASK_MODE == 2)
         ? false
-        : ((MASK_MODE == 4 && mask_ptr != nullptr)
-               ? false
-               : ((tile < num_full_tiles) && (k_start + BN <= K_len)));
+        : (is_pre
+               ? (k_start + BN <= P_len)
+               : ((MASK_MODE == 4 && mask_ptr != nullptr)
+                      ? false
+                      : ((local_tile < num_full_tiles) && (k_start + BN <= K_len))));
 
     sdpa_few_cp_wait0();
     __syncthreads();
 
-    if (k_start + BN <= K_len) {
-      sdpa_few_load_kv_unchecked<D, NUM_WARPS>(sV, V_base, v_ss, k_start, tid);
+    if constexpr (SHARED_PREFIX) {
+      const nv_bfloat16* cur_V = is_pre ? V_pre_base : V_base;
+      const long long cur_v_ss = is_pre ? vp_ss : v_ss;
+      if (k_start + BN <= cur_len) {
+        sdpa_few_load_kv_unchecked<D, NUM_WARPS>(sV, cur_V, cur_v_ss, k_start, tid);
+      } else {
+        sdpa_few_load_kv_checked<D, NUM_WARPS>(sV, cur_V, cur_v_ss, k_start, cur_len, tid);
+      }
     } else {
-      sdpa_few_load_kv_checked<D, NUM_WARPS>(sV, V_base, v_ss, k_start, K_len, tid);
+      if (k_start + BN <= K_len) {
+        sdpa_few_load_kv_unchecked<D, NUM_WARPS>(sV, V_base, v_ss, k_start, tid);
+      } else {
+        sdpa_few_load_kv_checked<D, NUM_WARPS>(sV, V_base, v_ss, k_start, K_len, tid);
+      }
     }
 
     float s_acc[4][4] = {};
@@ -337,19 +385,34 @@ R"cuda(
         local_max0 = fmaxf(local_max0, fmaxf(s_acc[nt][0], s_acc[nt][1]));
         local_max1 = fmaxf(local_max1, fmaxf(s_acc[nt][2], s_acc[nt][3]));
       }
+    } else if (is_pre && (MASK_MODE != 2)) {
+#pragma unroll
+      for (int nt = 0; nt < 4; ++nt) {
+        const int c0 = k_start + nt * 8 + 2 * tid_in_grp;
+        const int c1 = c0 + 1;
+        const bool v00 = (c0 < P_len);
+        const bool v01 = (c1 < P_len);
+        s_acc[nt][0] = v00 ? (s_acc[nt][0] * scale_log2) : -1e30f;
+        s_acc[nt][1] = v01 ? (s_acc[nt][1] * scale_log2) : -1e30f;
+        s_acc[nt][2] = v00 ? (s_acc[nt][2] * scale_log2) : -1e30f;
+        s_acc[nt][3] = v01 ? (s_acc[nt][3] * scale_log2) : -1e30f;
+        local_max0 = fmaxf(local_max0, fmaxf(s_acc[nt][0], s_acc[nt][1]));
+        local_max1 = fmaxf(local_max1, fmaxf(s_acc[nt][2], s_acc[nt][3]));
+      }
     } else {
       if constexpr (MASK_MODE == 2 || MASK_MODE == 4) {
         if (MASK_MODE == 2 || mask_ptr != nullptr) {
           const int col_base = k_start + 2 * tid_in_grp;
           const unsigned char* bmask =
-              reinterpret_cast<const unsigned char*>(mask_ptr);
+              reinterpret_cast<const unsigned char*>(mask_ptr) +
+              ((SHARED_PREFIX && !is_pre) ? P_len : 0);
           const unsigned char* b0 = bmask + (long long)q_pos0 * mask_sq + col_base;
 #pragma unroll
           for (int nt = 0; nt < 4; ++nt) {
             const int c0 = col_base + nt * 8;
             const int c1 = c0 + 1;
-            const bool v00 = (c0 < K_len) && __ldg(b0 + nt * 8);
-            const bool v01 = (c1 < K_len) && __ldg(b0 + nt * 8 + 1);
+            const bool v00 = (c0 < cur_len) && __ldg(b0 + nt * 8);
+            const bool v01 = (c1 < cur_len) && __ldg(b0 + nt * 8 + 1);
             s_acc[nt][0] = v00 ? (s_acc[nt][0] * scale_log2) : -1e30f;
             s_acc[nt][1] = v01 ? (s_acc[nt][1] * scale_log2) : -1e30f;
             local_max0 = fmaxf(local_max0, fmaxf(s_acc[nt][0], s_acc[nt][1]));
@@ -359,8 +422,8 @@ R"cuda(
           for (int nt = 0; nt < 4; ++nt) {
             const int c0 = col_base + nt * 8;
             const int c1 = c0 + 1;
-            const bool v10 = (c0 < K_len) && __ldg(b1 + nt * 8);
-            const bool v11 = (c1 < K_len) && __ldg(b1 + nt * 8 + 1);
+            const bool v10 = (c0 < cur_len) && __ldg(b1 + nt * 8);
+            const bool v11 = (c1 < cur_len) && __ldg(b1 + nt * 8 + 1);
             s_acc[nt][2] = v10 ? (s_acc[nt][2] * scale_log2) : -1e30f;
             s_acc[nt][3] = v11 ? (s_acc[nt][3] * scale_log2) : -1e30f;
             local_max1 = fmaxf(local_max1, fmaxf(s_acc[nt][2], s_acc[nt][3]));
@@ -483,11 +546,25 @@ R"cuda(
     __syncthreads();
 
     if (tile + 1 < tile_end) {
-      const int next_start = (tile + 1) * BN;
-      if (next_start + BN <= K_len) {
-        sdpa_few_load_kv_unchecked<D, NUM_WARPS>(sK, K_base, k_ss, next_start, tid);
+      if constexpr (SHARED_PREFIX) {
+        const int next_tile = tile + 1;
+        const bool next_pre = (next_tile < prefix_tiles);
+        const int next_start = (next_pre ? next_tile : (next_tile - prefix_tiles)) * BN;
+        const int next_len = next_pre ? P_len : K_len;
+        const nv_bfloat16* next_K = next_pre ? K_pre_base : K_base;
+        const long long next_k_ss = next_pre ? kp_ss : k_ss;
+        if (next_start + BN <= next_len) {
+          sdpa_few_load_kv_unchecked<D, NUM_WARPS>(sK, next_K, next_k_ss, next_start, tid);
+        } else {
+          sdpa_few_load_kv_checked<D, NUM_WARPS>(sK, next_K, next_k_ss, next_start, next_len, tid);
+        }
       } else {
-        sdpa_few_load_kv_checked<D, NUM_WARPS>(sK, K_base, k_ss, next_start, K_len, tid);
+        const int next_start = (tile + 1) * BN;
+        if (next_start + BN <= K_len) {
+          sdpa_few_load_kv_unchecked<D, NUM_WARPS>(sK, K_base, k_ss, next_start, tid);
+        } else {
+          sdpa_few_load_kv_checked<D, NUM_WARPS>(sK, K_base, k_ss, next_start, K_len, tid);
+        }
       }
     }
 
@@ -608,6 +685,47 @@ void mlx_node_sdpa_tc_split(
 
 template <int D, int NUM_WARPS, int MASK_MODE, int Q_HI_MODE>
 __global__ __launch_bounds__(NUM_WARPS * 32, (NUM_WARPS <= 3) ? 2 : 1)
+void mlx_node_sdpa_tc_split_shared_prefix(
+    const nv_bfloat16* __restrict__ Q,
+    const nv_bfloat16* __restrict__ K_pre,
+    const nv_bfloat16* __restrict__ V_pre,
+    const nv_bfloat16* __restrict__ K_suf,
+    const nv_bfloat16* __restrict__ V_suf,
+    const void* __restrict__ mask_ptr,
+    nv_bfloat16* __restrict__ partial_O,
+    float* __restrict__ partial_m,
+    float* __restrict__ partial_l,
+    int Hkv, int gqa, int Q_len, int P_len, int S_len,
+    long long kp_sh, long long kp_ss,
+    long long vp_sh, long long vp_ss,
+    long long ks_sb, long long ks_sh, long long ks_ss,
+    long long vs_sb, long long vs_sh, long long vs_ss,
+    float scale_log2, int num_splits, int num_q_tiles,
+    long long mask_sb, long long mask_sq) {
+  const int split = blockIdx.x;
+  const int hkv = blockIdx.y;
+  const int bz = blockIdx.z;
+  const int b = (num_q_tiles == 2) ? (bz >> 1) : bz;
+  const int qtile = (num_q_tiles == 2) ? (bz & 1) : 0;
+  const int M_total = gqa * Q_len;
+  const nv_bfloat16* Q_base = Q + ((long long)b * Hkv + hkv) * (long long)M_total * D;
+  const nv_bfloat16* K_pre_base = K_pre + (long long)hkv * kp_sh;
+  const nv_bfloat16* V_pre_base = V_pre + (long long)hkv * vp_sh;
+  const nv_bfloat16* K_suf_base = K_suf + (long long)b * ks_sb + (long long)hkv * ks_sh;
+  const nv_bfloat16* V_suf_base = V_suf + (long long)b * vs_sb + (long long)hkv * vs_sh;
+  const void* lane_mask = (MASK_MODE == 2)
+      ? static_cast<const void*>(
+            reinterpret_cast<const unsigned char*>(mask_ptr) + (long long)b * mask_sb)
+      : mask_ptr;
+  sdpa_tc_split_impl<D, NUM_WARPS, MASK_MODE, Q_HI_MODE, true>(
+      Q_base, K_suf_base, V_suf_base, lane_mask, partial_O, partial_m, partial_l,
+      Hkv, gqa, Q_len, S_len, 0, ks_ss, vs_ss, scale_log2,
+      num_splits, num_splits, num_q_tiles, mask_sq, b, hkv, split, qtile,
+      K_pre_base, V_pre_base, P_len, kp_ss, vp_ss);
+}
+
+template <int D, int NUM_WARPS, int MASK_MODE, int Q_HI_MODE>
+__global__ __launch_bounds__(NUM_WARPS * 32, (NUM_WARPS <= 3) ? 2 : 1)
 void mlx_node_sdpa_tc_split_batched(
     const nv_bfloat16* __restrict__ Q,
     SdpaFewBatchedParams params,
@@ -638,15 +756,19 @@ void mlx_node_sdpa_tc_split_batched(
 R"cuda(
 // Vectorized 1-warp-per-row BF16 partial_O reduction in log2 space.
 // OUT_BTHD=false: writes [B, Hq, Q_len, D].
-// OUT_BTHD=true:  writes [B, Q_len, Hq * D] directly (zero transpose copy).
+// OUT_BTHD=true, GATED=false: writes [B, Q_len, Hq * D] directly (zero transpose copy).
+// OUT_BTHD=true, GATED=true:  writes [B, Q_len, Hq * D] multiplied by sigmoid(gate).
 // Grid: (M, Hkv, B), Block: (32, 1, 1).
-template <int D, bool OUT_BTHD>
+template <int D, bool OUT_BTHD, bool GATED = false>
 __global__ void mlx_node_sdpa_tc_reduce(
     const nv_bfloat16* __restrict__ partial_O,
     const float* __restrict__ partial_m,
     const float* __restrict__ partial_l,
     nv_bfloat16* __restrict__ out,
-    int Hkv, int M, int num_splits, int gqa, int Q_len) {
+    int Hkv, int M, int num_splits, int gqa, int Q_len,
+    const nv_bfloat16* __restrict__ gate_ptr = nullptr,
+    long long gate_sb = 0,
+    long long gate_st = 0) {
   const int row = blockIdx.x;
   const int hkv = blockIdx.y;
   const int b = blockIdx.z;
@@ -693,10 +815,12 @@ __global__ void mlx_node_sdpa_tc_reduce(
   }
   const float inv = (l_sum > 0.0f) ? (1.0f / l_sum) : 0.0f;
   long long out_row_idx;
+  int q_pos = 0;
+  int hq = 0;
   if constexpr (OUT_BTHD) {
     const int gqa_head = row / Q_len;
-    const int q_pos = row - gqa_head * Q_len;
-    const int hq = hkv * gqa + gqa_head;
+    q_pos = row - gqa_head * Q_len;
+    hq = hkv * gqa + gqa_head;
     const int Hq = Hkv * gqa;
     out_row_idx = ((long long)b * Q_len + q_pos) * (long long)Hq + hq;
   } else {
@@ -705,22 +829,54 @@ __global__ void mlx_node_sdpa_tc_reduce(
     out_row_idx = bh * M + row;
   }
   nv_bfloat16* dst = out + out_row_idx * D + lane * ELEMS;
-  if constexpr (ELEMS == 8) {
-    uint4 packed;
-    unsigned int* u = reinterpret_cast<unsigned int*>(&packed);
+  if constexpr (OUT_BTHD && GATED) {
+    const nv_bfloat16* gsrc =
+        gate_ptr + (long long)b * gate_sb + (long long)q_pos * gate_st +
+        (long long)hq * D + lane * ELEMS;
+    if constexpr (ELEMS == 8) {
+      uint4 packed;
+      unsigned int* u = reinterpret_cast<unsigned int*>(&packed);
 #pragma unroll
-    for (int i = 0; i < 4; ++i) {
-      u[i] = sdpa_pack_bf16x2(o_sum[2 * i] * inv, o_sum[2 * i + 1] * inv);
+      for (int i = 0; i < 4; ++i) {
+        const __nv_bfloat162 gv =
+            *reinterpret_cast<const __nv_bfloat162*>(gsrc + 2 * i);
+        u[i] = sdpa_few_gate_pack_bf16x2(
+            o_sum[2 * i] * inv, o_sum[2 * i + 1] * inv, gv);
+      }
+      *reinterpret_cast<uint4*>(dst) = packed;
+    } else {
+      uint2 packed;
+      unsigned int* u = reinterpret_cast<unsigned int*>(&packed);
+#pragma unroll
+      for (int i = 0; i < 2; ++i) {
+        const __nv_bfloat162 gv =
+            *reinterpret_cast<const __nv_bfloat162*>(gsrc + 2 * i);
+        u[i] = sdpa_few_gate_pack_bf16x2(
+            o_sum[2 * i] * inv, o_sum[2 * i + 1] * inv, gv);
+      }
+      *reinterpret_cast<uint2*>(dst) = packed;
     }
-    *reinterpret_cast<uint4*>(dst) = packed;
   } else {
-    uint2 packed;
-    unsigned int* u = reinterpret_cast<unsigned int*>(&packed);
+    (void)gate_ptr;
+    (void)gate_sb;
+    (void)gate_st;
+    if constexpr (ELEMS == 8) {
+      uint4 packed;
+      unsigned int* u = reinterpret_cast<unsigned int*>(&packed);
 #pragma unroll
-    for (int i = 0; i < 2; ++i) {
-      u[i] = sdpa_pack_bf16x2(o_sum[2 * i] * inv, o_sum[2 * i + 1] * inv);
+      for (int i = 0; i < 4; ++i) {
+        u[i] = sdpa_pack_bf16x2(o_sum[2 * i] * inv, o_sum[2 * i + 1] * inv);
+      }
+      *reinterpret_cast<uint4*>(dst) = packed;
+    } else {
+      uint2 packed;
+      unsigned int* u = reinterpret_cast<unsigned int*>(&packed);
+#pragma unroll
+      for (int i = 0; i < 2; ++i) {
+        u[i] = sdpa_pack_bf16x2(o_sum[2 * i] * inv, o_sum[2 * i + 1] * inv);
+      }
+      *reinterpret_cast<uint2*>(dst) = packed;
     }
-    *reinterpret_cast<uint2*>(dst) = packed;
   }
 }
 

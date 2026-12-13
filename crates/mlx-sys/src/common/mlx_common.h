@@ -43,6 +43,14 @@ namespace mlx_node {
 std::shared_mutex& mlx_cuda_graphs_eval_mutex() noexcept;
 uint32_t& mlx_cuda_graphs_eval_read_depth() noexcept;
 
+// Copy an already-available, row-contiguous CUDA device array (`cbuf->device >= 0`)
+// into host buffer `dst` using a persistent per-device pinned staging buffer and
+// non-blocking D2H stream, avoiding MLX's `array::data<T>()` -> `move_to_unified_memory()`
+// (`cudaMallocHost`/`cudaFreeHost`) churn. Returns `false` for host/unified arrays
+// (`cbuf->device < 0`) or fallback cases so the caller falls back to `host.data<T>()`.
+bool mlx_cuda_copy_device_array_to_host(
+    const mlx::core::array& host, void* dst, size_t nbytes);
+
 class CudaGraphsEvalReadLock {
  public:
   CudaGraphsEvalReadLock() {
@@ -385,31 +393,24 @@ bool copy_to_buffer_as(const array& arr, T* out, size_t len, mlx::core::Dtype dt
   if (len == 0) return true;
   try {
     CudaGraphsEvalReadLock graphs_eval_lock;
-    if (arr.dtype() == dtype) {
-      array host = arr;
-      if (!host.is_available()) {
-        host.eval();
-      }
-      // Check row_contiguous after evaluation: unscheduled arrays default
-      // ArrayDesc::flags to {true, true, true} until their primitive sets the
-      // actual strides/flags. Also avoids calling contiguous() unconditionally
-      // (which would copy a small contiguous slice backed by a large parent).
-      if (!host.flags().row_contiguous) {
-        host = contiguous(host);
-        host.eval();
-      }
-      const T* data = host.data<T>();
-      std::copy(data, data + len, out);
-      return true;
+    array host = (arr.dtype() == dtype) ? arr : astype(flatten(arr), dtype);
+    if (!host.is_available()) {
+      host.eval();
     }
-    auto host = astype(flatten(arr), dtype);
-    host.eval();
-    // Calling contiguous unconditionally would also copy a small contiguous
-    // slice backed by a large parent allocation (MLX's retention heuristic).
+    // Check row_contiguous after evaluation: unscheduled arrays default
+    // ArrayDesc::flags to {true, true, true} until their primitive sets the
+    // actual strides/flags. Also avoids calling contiguous() unconditionally
+    // (which would copy a small contiguous slice backed by a large parent).
     if (!host.flags().row_contiguous) {
       host = contiguous(host);
       host.eval();
     }
+#ifdef MLX_NODE_CUDA_ENABLED
+    if (mlx_node::mlx_cuda_copy_device_array_to_host(
+            host, out, len * sizeof(T))) {
+      return true;
+    }
+#endif
     const T* data = host.data<T>();
     std::copy(data, data + len, out);
     return true;

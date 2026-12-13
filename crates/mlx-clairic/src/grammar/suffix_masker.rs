@@ -243,7 +243,7 @@ enum Phase {
     Dead,
 }
 
-struct SuffixDfa {
+pub(crate) struct SuffixDfa {
     raw: CharSamByteDfa,
     norm: Option<CharSamByteDfa>,
     nullable: bool,
@@ -251,7 +251,7 @@ struct SuffixDfa {
 }
 
 impl SuffixDfa {
-    fn new(source: &str, normalized_source: Option<&str>, nullable: bool) -> Self {
+    pub(crate) fn new(source: &str, normalized_source: Option<&str>, nullable: bool) -> Self {
         let norm_str = normalized_source.filter(|&n| n != source && !n.is_empty());
         let both_empty = source.is_empty() && norm_str.is_none();
         let allow_empty_string = both_empty && !nullable;
@@ -406,17 +406,31 @@ impl SuffixAutomatonMasker {
         stop_token_ids: Vec<TokenId>,
     ) -> Result<Self> {
         let dfa = Arc::new(SuffixDfa::new(source, normalized_source, nullable));
+        Ok(Self::from_dfa(tok_env, dfa, stop_token_ids))
+    }
+
+    /// Instantiate a masker backed by a shared precompiled [`SuffixDfa`].
+    pub(crate) fn from_dfa(
+        tok_env: TokEnv,
+        dfa: Arc<SuffixDfa>,
+        stop_token_ids: Vec<TokenId>,
+    ) -> Self {
         let mut stops = stop_token_ids;
         let primary_eos = tok_env.tok_trie().eos_token();
         if !stops.contains(&primary_eos) {
             stops.insert(0, primary_eos);
         }
-        Ok(Self {
+        Self {
             tok_env,
             dfa,
             phase: Phase::Start,
             stop_token_ids: stops,
-        })
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn dfa_arc(&self) -> &Arc<SuffixDfa> {
+        &self.dfa
     }
 
     /// Returns `true` when the grammar has reached a terminal accepting state

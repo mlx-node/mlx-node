@@ -115,7 +115,7 @@ __device__ __forceinline__ void sdpa_p256_load_kv_checked(
 //    [B, Q_len, Hq * 256] row-contiguous multiplied by sigmoid(gate) (GATED_BTHD=true).
 // gate (when GATED_BTHD=true): [B, Q_len, Hq * 256] bf16 (last dim contiguous,
 //    gate_sb and gate_st even, 4B aligned base pointer).
-template <int MASK_MODE, bool GATED_BTHD = false>
+template <int MASK_MODE, bool GATED_BTHD = false, bool SHARED_PREFIX = false>
 __global__ __launch_bounds__(128, 2) void mlx_node_sdpa_prefill_d256(
     const nv_bfloat16* __restrict__ Q,
     const nv_bfloat16* __restrict__ K,
@@ -130,7 +130,12 @@ __global__ __launch_bounds__(128, 2) void mlx_node_sdpa_prefill_d256(
     long long mask_sb, long long mask_sq,
     const nv_bfloat16* __restrict__ gate_ptr = nullptr,
     long long gate_sb = 0,
-    long long gate_st = 0) {
+    long long gate_st = 0,
+    const nv_bfloat16* __restrict__ K_pre = nullptr,
+    const nv_bfloat16* __restrict__ V_pre = nullptr,
+    int P_len = 0,
+    long long kp_sh = 0, long long kp_ss = 0,
+    long long vp_sh = 0, long long vp_ss = 0) {
   constexpr int BR = 64;
   constexpr int BC = 32;
   constexpr int D = 256;
@@ -150,9 +155,11 @@ __global__ __launch_bounds__(128, 2) void mlx_node_sdpa_prefill_d256(
   const int tid_in_grp = lane & 3;
 
   const int q_block_start = q_block * BR;
-  const int num_tiles = (MASK_MODE == 0 || MASK_MODE == 3)
+  const int num_pre_tiles = SHARED_PREFIX ? ((P_len + BC - 1) / BC) : 0;
+  const int num_suf_tiles = (MASK_MODE == 0 || MASK_MODE == 3)
       ? (((K_len - Q_len) + ((q_block_start + BR - 1 < Q_len) ? (q_block_start + BR - 1) : (Q_len - 1))) / BC + 1)
       : ((K_len + BC - 1) / BC);
+  const int num_tiles = num_pre_tiles + num_suf_tiles;
   const int num_full_tiles = (MASK_MODE == 0)
       ? (((K_len - Q_len) + q_block_start + 1) / BC)
       : ((MASK_MODE == 2) ? (K_len / BC) : 0);
@@ -191,8 +198,18 @@ __global__ __launch_bounds__(128, 2) void mlx_node_sdpa_prefill_d256(
 
   const nv_bfloat16* K_base = K + (long long)b * k_sb + (long long)hkv * k_sh;
   const nv_bfloat16* V_base = V + (long long)b * v_sb + (long long)hkv * v_sh;
+  const nv_bfloat16* K_pre_base =
+      SHARED_PREFIX ? (K_pre + (long long)hkv * kp_sh) : nullptr;
+  const nv_bfloat16* V_pre_base =
+      SHARED_PREFIX ? (V_pre + (long long)hkv * vp_sh) : nullptr;
 
-  if constexpr (MASK_MODE == 0) {
+  if constexpr (SHARED_PREFIX) {
+    if (BC <= P_len) {
+      sdpa_p256_load_kv_unchecked(sK, K_pre_base, kp_ss, 0, tid);
+    } else {
+      sdpa_p256_load_kv_checked(sK, K_pre_base, kp_ss, 0, P_len, tid);
+    }
+  } else if constexpr (MASK_MODE == 0) {
     if (num_full_tiles > 0) {
       sdpa_p256_load_kv_unchecked(sK, K_base, k_ss, 0, tid);
     } else {
@@ -230,12 +247,23 @@ __global__ __launch_bounds__(128, 2) void mlx_node_sdpa_prefill_d256(
   for (int tile = 0; tile < num_tiles; ++tile) {
 )cuda"
 R"cuda(
-    const int k_start = tile * BC;
+    const bool is_pre = SHARED_PREFIX && (tile < num_pre_tiles);
+    const int local_tile = is_pre ? tile : (tile - num_pre_tiles);
+    const int k_start = local_tile * BC;
 
     sdpa_p256_cp_wait0();
     __syncthreads();
 
-    if constexpr (MASK_MODE == 0) {
+    if constexpr (SHARED_PREFIX) {
+      const nv_bfloat16* cur_V = is_pre ? V_pre_base : V_base;
+      const long long cur_v_ss = is_pre ? vp_ss : v_ss;
+      const int cur_len = is_pre ? P_len : K_len;
+      if (k_start + BC <= cur_len) {
+        sdpa_p256_load_kv_unchecked(sV, cur_V, cur_v_ss, k_start, tid);
+      } else {
+        sdpa_p256_load_kv_checked(sV, cur_V, cur_v_ss, k_start, cur_len, tid);
+      }
+    } else if constexpr (MASK_MODE == 0) {
       if (tile < num_full_tiles) {
         sdpa_p256_load_kv_unchecked(sV, V_base, v_ss, k_start, tid);
       } else {
@@ -299,16 +327,18 @@ R"cuda(
     float local_max0 = -1e30f;
     float local_max1 = -1e30f;
     if constexpr (MASK_MODE == 1) {
+      const int cur_len = is_pre ? P_len : K_len;
       const int col_base = k_start + 2 * tid_in_grp;
-      const unsigned char* bmask = mask_ptr + (long long)b * mask_sb;
+      const unsigned char* bmask =
+          mask_ptr + (long long)b * mask_sb + ((SHARED_PREFIX && !is_pre) ? P_len : 0);
       const unsigned char* b0 =
           bmask + (long long)(row0_abs < Q_len ? row0_abs : 0) * mask_sq + col_base;
 #pragma unroll
       for (int nt = 0; nt < 4; ++nt) {
         const int c0 = col_base + nt * 8;
         const int c1 = c0 + 1;
-        const bool v00 = (c0 < K_len) && __ldg(b0 + nt * 8);
-        const bool v01 = (c1 < K_len) && __ldg(b0 + nt * 8 + 1);
+        const bool v00 = (c0 < cur_len) && __ldg(b0 + nt * 8);
+        const bool v01 = (c1 < cur_len) && __ldg(b0 + nt * 8 + 1);
         s_acc[nt][0] = v00 ? (s_acc[nt][0] * scale_log2) : -1e30f;
         s_acc[nt][1] = v01 ? (s_acc[nt][1] * scale_log2) : -1e30f;
         local_max0 = fmaxf(local_max0, fmaxf(s_acc[nt][0], s_acc[nt][1]));
@@ -319,24 +349,28 @@ R"cuda(
       for (int nt = 0; nt < 4; ++nt) {
         const int c0 = col_base + nt * 8;
         const int c1 = c0 + 1;
-        const bool v10 = (c0 < K_len) && __ldg(b1 + nt * 8);
-        const bool v11 = (c1 < K_len) && __ldg(b1 + nt * 8 + 1);
+        const bool v10 = (c0 < cur_len) && __ldg(b1 + nt * 8);
+        const bool v11 = (c1 < cur_len) && __ldg(b1 + nt * 8 + 1);
         s_acc[nt][2] = v10 ? (s_acc[nt][2] * scale_log2) : -1e30f;
         s_acc[nt][3] = v11 ? (s_acc[nt][3] * scale_log2) : -1e30f;
         local_max1 = fmaxf(local_max1, fmaxf(s_acc[nt][2], s_acc[nt][3]));
       }
     } else if constexpr (MASK_MODE == 3) {
-      const unsigned char* b_valid = mask_ptr + (long long)b * mask_sb;
+      const int cur_len = is_pre ? P_len : K_len;
+      const unsigned char* b_valid =
+          mask_ptr + (long long)b * mask_sb + ((SHARED_PREFIX && !is_pre) ? P_len : 0);
       const int kc = k_start + lane;
-      const bool lane_valid = (kc < K_len) && (__ldg(b_valid + kc) != 0);
+      const bool lane_valid = (kc < cur_len) && (__ldg(b_valid + kc) != 0);
       const unsigned int valid_bits = __ballot_sync(0xffffffffu, lane_valid);
       const int base_off = (K_len - Q_len) - k_start;
       {
         const int rel0 = base_off + ((row0_abs < Q_len) ? row0_abs : (Q_len - 1));
-        unsigned int rm0 = (rel0 < 0)
-            ? 0u
-            : ((rel0 >= 32) ? valid_bits
-                            : ((valid_bits & ((1u << rel0) - 1u)) | (1u << rel0)));
+        unsigned int rm0 = is_pre
+            ? valid_bits
+            : ((rel0 < 0)
+                   ? 0u
+                   : ((rel0 >= 32) ? valid_bits
+                                   : ((valid_bits & ((1u << rel0) - 1u)) | (1u << rel0))));
         rm0 >>= (2 * tid_in_grp);
 #pragma unroll
         for (int nt = 0; nt < 4; ++nt) {
@@ -347,10 +381,12 @@ R"cuda(
       }
       {
         const int rel1 = base_off + ((row1_abs < Q_len) ? row1_abs : (Q_len - 1));
-        unsigned int rm1 = (rel1 < 0)
-            ? 0u
-            : ((rel1 >= 32) ? valid_bits
-                            : ((valid_bits & ((1u << rel1) - 1u)) | (1u << rel1)));
+        unsigned int rm1 = is_pre
+            ? valid_bits
+            : ((rel1 < 0)
+                   ? 0u
+                   : ((rel1 >= 32) ? valid_bits
+                                   : ((valid_bits & ((1u << rel1) - 1u)) | (1u << rel1))));
         rm1 >>= (2 * tid_in_grp);
 #pragma unroll
         for (int nt = 0; nt < 4; ++nt) {
@@ -359,7 +395,31 @@ R"cuda(
           local_max1 = fmaxf(local_max1, fmaxf(s_acc[nt][2], s_acc[nt][3]));
         }
       }
-    } else if (tile < num_full_tiles) {
+    } else if (is_pre) {
+      if (k_start + BC <= P_len) {
+#pragma unroll
+        for (int nt = 0; nt < 4; ++nt) {
+          s_acc[nt][0] *= scale_log2;
+          s_acc[nt][1] *= scale_log2;
+          s_acc[nt][2] *= scale_log2;
+          s_acc[nt][3] *= scale_log2;
+          local_max0 = fmaxf(local_max0, fmaxf(s_acc[nt][0], s_acc[nt][1]));
+          local_max1 = fmaxf(local_max1, fmaxf(s_acc[nt][2], s_acc[nt][3]));
+        }
+      } else {
+#pragma unroll
+        for (int nt = 0; nt < 4; ++nt) {
+          const int c0 = k_start + nt * 8 + 2 * tid_in_grp;
+          const int c1 = c0 + 1;
+          s_acc[nt][0] = (c0 < P_len) ? (s_acc[nt][0] * scale_log2) : -1e30f;
+          s_acc[nt][1] = (c1 < P_len) ? (s_acc[nt][1] * scale_log2) : -1e30f;
+          s_acc[nt][2] = (c0 < P_len) ? (s_acc[nt][2] * scale_log2) : -1e30f;
+          s_acc[nt][3] = (c1 < P_len) ? (s_acc[nt][3] * scale_log2) : -1e30f;
+          local_max0 = fmaxf(local_max0, fmaxf(s_acc[nt][0], s_acc[nt][1]));
+          local_max1 = fmaxf(local_max1, fmaxf(s_acc[nt][2], s_acc[nt][3]));
+        }
+      }
+    } else if (local_tile < num_full_tiles) {
 #pragma unroll
       for (int nt = 0; nt < 4; ++nt) {
         s_acc[nt][0] *= scale_log2;
@@ -475,18 +535,32 @@ R"cuda(
     __syncthreads();
 
     if (tile + 1 < num_tiles) {
-      const int next_start = (tile + 1) * BC;
-      if constexpr (MASK_MODE == 0) {
-        if (tile + 1 < num_full_tiles) {
-          sdpa_p256_load_kv_unchecked(sK, K_base, k_ss, next_start, tid);
+      if constexpr (SHARED_PREFIX) {
+        const int next_t = tile + 1;
+        const bool next_pre = (next_t < num_pre_tiles);
+        const int next_start = (next_pre ? next_t : (next_t - num_pre_tiles)) * BC;
+        const int next_len = next_pre ? P_len : K_len;
+        const nv_bfloat16* next_K = next_pre ? K_pre_base : K_base;
+        const long long next_k_ss = next_pre ? kp_ss : k_ss;
+        if (next_start + BC <= next_len) {
+          sdpa_p256_load_kv_unchecked(sK, next_K, next_k_ss, next_start, tid);
         } else {
-          sdpa_p256_load_kv_checked(sK, K_base, k_ss, next_start, K_len, tid);
+          sdpa_p256_load_kv_checked(sK, next_K, next_k_ss, next_start, next_len, tid);
         }
       } else {
-        if (next_start + BC <= K_len) {
-          sdpa_p256_load_kv_unchecked(sK, K_base, k_ss, next_start, tid);
+        const int next_start = (tile + 1) * BC;
+        if constexpr (MASK_MODE == 0) {
+          if (tile + 1 < num_full_tiles) {
+            sdpa_p256_load_kv_unchecked(sK, K_base, k_ss, next_start, tid);
+          } else {
+            sdpa_p256_load_kv_checked(sK, K_base, k_ss, next_start, K_len, tid);
+          }
         } else {
-          sdpa_p256_load_kv_checked(sK, K_base, k_ss, next_start, K_len, tid);
+          if (next_start + BC <= K_len) {
+            sdpa_p256_load_kv_unchecked(sK, K_base, k_ss, next_start, tid);
+          } else {
+            sdpa_p256_load_kv_checked(sK, K_base, k_ss, next_start, K_len, tid);
+          }
         }
       }
     }

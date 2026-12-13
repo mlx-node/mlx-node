@@ -8,6 +8,7 @@ use crate::inference_trace::{
 use crate::nn::rope_scaling::{RopeScaling, rotary_inverse_frequencies};
 use crate::nn::{Activations, Linear, RMSNorm, RoPE};
 use crate::transformer::KVCache;
+use crate::transformer::kv_cache::KvFetch;
 use crate::transformer::paged_kv_cache_adapter::{PagedKVCacheAdapter, SeqId};
 use crate::vision::rope_vision::{
     MultimodalRoPE, apply_interleaved_rotary, apply_multimodal_rotary_pos_emb_interleaved,
@@ -1494,16 +1495,17 @@ impl Qwen3_5Attention {
         // Capture prefix KV length BEFORE appending tree/block rows so
         // `sdpa_tree_few` and tree RoPE know the exact prefix boundary.
         let pre_cache_len = cache.as_ref().map_or(0, |c| c.get_offset());
+        let has_shared_prefix = cache.as_ref().is_some_and(|c| c.has_shared_prefix());
         let precise_f32 = self.q_norm.is_precise_f32();
         let norm_policy_matches = precise_f32 == self.k_norm.is_precise_f32();
         let common_fused_ok = !self.rope.traditional
             && !self.rope.is_scaled()
             && self.q_norm.eps_f32().to_bits() == self.k_norm.eps_f32().to_bits()
             && norm_policy_matches;
-        let fused_qkv = if common_fused_ok && position_ids.is_none() {
-            if !precise_f32 {
+        let fused_qkv: Option<(MxArray, KvFetch)> = if common_fused_ok && position_ids.is_none() {
+            if !precise_f32 && !has_shared_prefix {
                 if let Some(c) = cache.as_deref_mut() {
-                    if let Some(tv) = tree {
+                    let triple = if let Some(tv) = tree {
                         c.qk_norm_rope_update_and_fetch_tree(
                             &queries,
                             &keys,
@@ -1529,7 +1531,8 @@ impl Qwen3_5Attention {
                             self.rope.base,
                             self.rope.scale,
                         )?
-                    }
+                    };
+                    triple.map(|(q, k, v)| (q, KvFetch::Contiguous { keys: k, values: v }))
                 } else if tree.is_none() && crate::accelerator::cuda_ops_available() {
                     let offsets = MxArray::zeros(&[batch], Some(DType::Int32))?;
                     if let Some((q_rot, k_rot)) = crate::kernels::attention::qk_norm_rope_offsets(
@@ -1543,7 +1546,13 @@ impl Qwen3_5Attention {
                         self.rope.scale,
                         self.rope.dims,
                     )? {
-                        Some((q_rot, k_rot, values.transpose(Some(&[0, 2, 1, 3]))?))
+                        Some((
+                            q_rot,
+                            KvFetch::Contiguous {
+                                keys: k_rot,
+                                values: values.transpose(Some(&[0, 2, 1, 3]))?,
+                            },
+                        ))
                     } else {
                         None
                     }
@@ -1570,7 +1579,7 @@ impl Qwen3_5Attention {
                     MxArray::tile(&pos_1d, &[batch_i32, 1])?
                 };
                 if let Some(c) = cache.as_deref_mut() {
-                    c.qk_norm_rope_update_and_fetch_positions(
+                    c.qk_norm_rope_update_and_fetch_positions_split(
                         &queries,
                         &keys,
                         &values,
@@ -1581,7 +1590,7 @@ impl Qwen3_5Attention {
                         self.rope.dims,
                         self.rope.base,
                         self.rope.scale,
-                        true,
+                        precise_f32,
                     )?
                 } else if let Some((q_rot, k_rot)) =
                     crate::kernels::attention::qk_norm_rope_positions(
@@ -1594,11 +1603,17 @@ impl Qwen3_5Attention {
                         self.rope.dims,
                         self.rope.base,
                         self.rope.scale,
-                        true,
+                        precise_f32,
                     )?
                 {
                     let v_t = values.transpose(Some(&[0, 2, 1, 3]))?;
-                    Some((q_rot, k_rot, v_t))
+                    Some((
+                        q_rot,
+                        KvFetch::Contiguous {
+                            keys: k_rot,
+                            values: v_t,
+                        },
+                    ))
                 } else {
                     None
                 }
@@ -1620,7 +1635,7 @@ impl Qwen3_5Attention {
         {
             let pos_t = pos_ids.slice_axis(0, 0, 1)?.squeeze(Some(&[0]))?;
             if let Some(c) = cache.as_deref_mut() {
-                c.qk_norm_rope_update_and_fetch_positions(
+                c.qk_norm_rope_update_and_fetch_positions_split(
                     &queries,
                     &keys,
                     &values,
@@ -1646,7 +1661,13 @@ impl Qwen3_5Attention {
                 precise_f32,
             )? {
                 let v_t = values.transpose(Some(&[0, 2, 1, 3]))?;
-                Some((q_rot, k_rot, v_t))
+                Some((
+                    q_rot,
+                    KvFetch::Contiguous {
+                        keys: k_rot,
+                        values: v_t,
+                    },
+                ))
             } else {
                 None
             }
@@ -1654,8 +1675,8 @@ impl Qwen3_5Attention {
             None
         };
 
-        let (queries, keys, values) = if let Some(triple) = fused_qkv {
-            triple
+        let (queries, kv_fetch) = if let Some(pair) = fused_qkv {
+            pair
         } else {
             let (queries, keys) = if let Some(tv) = tree {
                 // Non-CUDA / Metal / YaRN tree fallback: QK-norm + per-node
@@ -1740,12 +1761,12 @@ impl Qwen3_5Attention {
             let values = values.transpose(Some(&[0, 2, 1, 3]))?;
 
             // Update KV cache (expects [B, H, T, D])
-            let (keys, values) = if let Some(c) = cache {
-                c.update_and_fetch(&keys, &values)?
+            let fetch = if let Some(c) = cache {
+                c.update_and_fetch_split(&keys, &values)?
             } else {
-                (keys, values)
+                KvFetch::Contiguous { keys, values }
             };
-            (queries, keys, values)
+            (queries, fetch)
         };
 
         enum AttentionOutput {
@@ -1755,57 +1776,23 @@ impl Qwen3_5Attention {
             Ungated(MxArray),
         }
 
-        // Scaled dot-product attention using fast kernel.
-        // When `tree` is `Some`: use `sdpa_tree_few` on CUDA (mask_mode=3) or
-        // an explicit boolean ancestor mask fallback on Metal/CPU.
-        // When no explicit mask is provided:
-        //   - seq_len > 1 (prefill): use "causal" mode — MLX's fused Metal kernel handles
-        //     causal masking internally without materializing an O(N²) mask array.
-        //     This matches Python mlx-lm's `create_attention_mask` returning "causal".
-        //   - seq_len == 1 (decode): no mask needed (single token only attends to past).
-        // When an explicit mask is provided (e.g., sliding window): use it directly.
-        let output = if let Some(tv) = tree {
+        // Zero-copy shared-prefix CUDA fast path: attends directly over
+        // `[1, Hkv, P, D]` shared prefix + `[B, Hkv, S, D]` suffix without
+        // tiling the prefix across `B`. On any contract miss, materializes
+        // contiguous KV via `into_contiguous` so fallback never fails.
+        let shared_prefix_out: Option<AttentionOutput> = if tree.is_none()
+            && let KvFetch::Split {
+                ref prefix_k,
+                ref prefix_v,
+                ref suffix_k,
+                ref suffix_v,
+            } = kv_fetch
+        {
             let gqa = (self.num_heads / self.num_kv_heads.max(1)) as i64;
-            if let Some(out) = crate::kernels::attention::sdpa_tree_few(
-                &queries,
-                &keys,
-                &values,
-                &tv.mask_u32,
-                pre_cache_len,
-                self.head_dim as i64,
-                gqa,
-                seq_len,
-                self.scale,
-            )? {
-                AttentionOutput::Ungated(out)
-            } else {
-                let kv_len = keys.shape_at(2)?;
-                let prefix_len = usize::try_from(pre_cache_len).map_err(|_| {
-                    Error::from_reason("Qwen3_5Attention tree SDPA: negative cache_len")
-                })?;
-                let tree_len = seq_len as usize;
-                let masks = tv.mask_u32.to_uint32()?;
-                let mut visible = Vec::with_capacity(tree_len * kv_len as usize);
-                for &row_mask in masks.iter().take(tree_len) {
-                    visible.resize(visible.len() + prefix_len, 1u8);
-                    for j in 0..tree_len {
-                        visible.push(u8::from(((row_mask >> j) & 1) != 0));
-                    }
-                }
-                let tree_mask = MxArray::from_uint8(&visible, &[1, 1, seq_len, kv_len])?
-                    .not_equal(&MxArray::from_uint8(&[0], &[1])?)?;
-                AttentionOutput::Ungated(scaled_dot_product_attention(
-                    &queries,
-                    &keys,
-                    &values,
-                    self.scale as f64,
-                    Some(&tree_mask),
-                )?)
-            }
-        } else if let Some(attn_mask) = mask {
-            match attn_mask {
-                AttentionMask::CausalValid(m) => {
-                    let kv_len = keys.shape_at(2)?;
+            let head_dim = self.head_dim as i64;
+            match mask {
+                Some(AttentionMask::CausalValid(m)) => {
+                    let kv_len = kv_fetch.kv_len()?;
                     if seq_len < 9
                         || kv_len < seq_len
                         || m.ndim()? != 4
@@ -1819,212 +1806,491 @@ impl Qwen3_5Attention {
                             m.shape()?.as_ref()
                         )));
                     }
-                    if self.head_dim == 256
-                        && let Some(out) =
-                            crate::kernels::attention::sdpa_prefill_d256_causal_valid_gated(
-                                &queries, &keys, &values, &gate, m, self.scale,
-                            )?
-                    {
-                        AttentionOutput::Gated(out)
-                    } else if self.head_dim == 256
-                        && let Some(out) =
-                            crate::kernels::attention::sdpa_prefill_d256_causal_valid(
-                                &queries, &keys, &values, m, self.scale,
-                            )?
-                    {
-                        AttentionOutput::Ungated(out)
+                    if let Some(out) = crate::kernels::attention::sdpa_prefill_d256_shared_prefix(
+                        &queries,
+                        prefix_k,
+                        prefix_v,
+                        suffix_k,
+                        suffix_v,
+                        Some(&gate),
+                        Some(m),
+                        head_dim,
+                        seq_len,
+                        self.scale,
+                        true,
+                    )? {
+                        Some(AttentionOutput::Gated(out))
                     } else {
-                        // Never pass a causal-omitted `[B, 1, 1, K]` validity mask
-                        // directly to non-causal SDPA: materialize the full causal
-                        // + validity + self-diagonal `[B, 1, Q, K]` boolean mask.
-                        let offset = kv_len - seq_len;
-                        let m_sliced = if m.shape_at(3)? > kv_len {
-                            Some(m.slice_axis(3, 0, kv_len)?)
-                        } else {
-                            None
-                        };
-                        let valid_4d = m_sliced.as_ref().unwrap_or(m);
-                        let key_index =
-                            MxArray::arange(0.0, kv_len as f64, Some(1.0), Some(DType::Int32))?
-                                .reshape(&[1, 1, 1, kv_len])?;
-                        let row_index = MxArray::arange(
-                            offset as f64,
-                            kv_len as f64,
-                            Some(1.0),
-                            Some(DType::Int32),
-                        )?
-                        .reshape(&[1, 1, seq_len, 1])?;
-                        let causal = key_index.less_equal(&row_index)?;
-                        let diag = key_index.equal(&row_index)?;
-                        let visible = valid_4d.logical_or(&diag)?;
-                        let full_mask = causal.logical_and(&visible)?;
-                        AttentionOutput::Ungated(scaled_dot_product_attention(
+                        crate::kernels::attention::sdpa_prefill_d256_shared_prefix(
                             &queries,
-                            &keys,
-                            &values,
-                            self.scale as f64,
-                            Some(&full_mask),
-                        )?)
+                            prefix_k,
+                            prefix_v,
+                            suffix_k,
+                            suffix_v,
+                            None,
+                            Some(m),
+                            head_dim,
+                            seq_len,
+                            self.scale,
+                            true,
+                        )?
+                        .map(AttentionOutput::Ungated)
                     }
                 }
-                AttentionMask::Full(m) => {
-                    let gqa = (self.num_heads / self.num_kv_heads.max(1)) as i64;
-                    if let Some(out) = crate::kernels::attention::sdpa_masked_few(
+                Some(AttentionMask::Full(m)) => {
+                    if let Some(out) = crate::kernels::attention::sdpa_few_shared_prefix(
                         &queries,
-                        &keys,
-                        &values,
-                        m,
-                        self.head_dim as i64,
+                        prefix_k,
+                        prefix_v,
+                        suffix_k,
+                        suffix_v,
+                        Some(&gate),
+                        Some(m),
+                        head_dim,
                         gqa,
                         seq_len,
                         self.scale,
+                        false,
                     )? {
-                        AttentionOutput::Ungated(out)
+                        Some(AttentionOutput::Gated(out))
+                    } else if let Some(out) = crate::kernels::attention::sdpa_few_shared_prefix(
+                        &queries,
+                        prefix_k,
+                        prefix_v,
+                        suffix_k,
+                        suffix_v,
+                        None,
+                        Some(m),
+                        head_dim,
+                        gqa,
+                        seq_len,
+                        self.scale,
+                        false,
+                    )? {
+                        Some(AttentionOutput::Ungated(out))
                     } else if let Some(out) =
-                        crate::kernels::attention::sdpa_prefill_d256_masked_gated(
+                        crate::kernels::attention::sdpa_prefill_d256_shared_prefix(
+                            &queries,
+                            prefix_k,
+                            prefix_v,
+                            suffix_k,
+                            suffix_v,
+                            Some(&gate),
+                            Some(m),
+                            head_dim,
+                            seq_len,
+                            self.scale,
+                            false,
+                        )?
+                    {
+                        Some(AttentionOutput::Gated(out))
+                    } else {
+                        crate::kernels::attention::sdpa_prefill_d256_shared_prefix(
+                            &queries,
+                            prefix_k,
+                            prefix_v,
+                            suffix_k,
+                            suffix_v,
+                            None,
+                            Some(m),
+                            head_dim,
+                            seq_len,
+                            self.scale,
+                            false,
+                        )?
+                        .map(AttentionOutput::Ungated)
+                    }
+                }
+                None if seq_len > 1 => {
+                    if let Some(out) = crate::kernels::attention::sdpa_few_shared_prefix(
+                        &queries,
+                        prefix_k,
+                        prefix_v,
+                        suffix_k,
+                        suffix_v,
+                        Some(&gate),
+                        None,
+                        head_dim,
+                        gqa,
+                        seq_len,
+                        self.scale,
+                        true,
+                    )? {
+                        Some(AttentionOutput::Gated(out))
+                    } else if let Some(out) = crate::kernels::attention::sdpa_few_shared_prefix(
+                        &queries, prefix_k, prefix_v, suffix_k, suffix_v, None, None, head_dim,
+                        gqa, seq_len, self.scale, true,
+                    )? {
+                        Some(AttentionOutput::Ungated(out))
+                    } else if let Some(out) =
+                        crate::kernels::attention::sdpa_prefill_d256_shared_prefix(
+                            &queries,
+                            prefix_k,
+                            prefix_v,
+                            suffix_k,
+                            suffix_v,
+                            Some(&gate),
+                            None,
+                            head_dim,
+                            seq_len,
+                            self.scale,
+                            true,
+                        )?
+                    {
+                        Some(AttentionOutput::Gated(out))
+                    } else {
+                        crate::kernels::attention::sdpa_prefill_d256_shared_prefix(
+                            &queries, prefix_k, prefix_v, suffix_k, suffix_v, None, None, head_dim,
+                            seq_len, self.scale, true,
+                        )?
+                        .map(AttentionOutput::Ungated)
+                    }
+                }
+                None => {
+                    if let Some(out) = crate::kernels::attention::sdpa_few_shared_prefix(
+                        &queries,
+                        prefix_k,
+                        prefix_v,
+                        suffix_k,
+                        suffix_v,
+                        Some(&gate),
+                        None,
+                        head_dim,
+                        gqa,
+                        seq_len,
+                        self.scale,
+                        false,
+                    )? {
+                        Some(AttentionOutput::Gated(out))
+                    } else {
+                        crate::kernels::attention::sdpa_few_shared_prefix(
+                            &queries, prefix_k, prefix_v, suffix_k, suffix_v, None, None, head_dim,
+                            gqa, seq_len, self.scale, false,
+                        )?
+                        .map(AttentionOutput::Ungated)
+                    }
+                }
+            }
+        } else {
+            None
+        };
+
+        // Scaled dot-product attention using fast kernel.
+        // When `tree` is `Some`: use `sdpa_tree_few` on CUDA (mask_mode=3) or
+        // an explicit boolean ancestor mask fallback on Metal/CPU.
+        // When no explicit mask is provided:
+        //   - seq_len > 1 (prefill): use "causal" mode — MLX's fused Metal kernel handles
+        //     causal masking internally without materializing an O(N²) mask array.
+        //     This matches Python mlx-lm's `create_attention_mask` returning "causal".
+        //   - seq_len == 1 (decode): no mask needed (single token only attends to past).
+        // When an explicit mask is provided (e.g., sliding window): use it directly.
+        let output = if let Some(out) = shared_prefix_out {
+            out
+        } else {
+            let (keys, values) = kv_fetch.into_contiguous(batch)?;
+            if let Some(tv) = tree {
+                let gqa = (self.num_heads / self.num_kv_heads.max(1)) as i64;
+                if let Some(out) = crate::kernels::attention::sdpa_tree_few(
+                    &queries,
+                    &keys,
+                    &values,
+                    &tv.mask_u32,
+                    pre_cache_len,
+                    self.head_dim as i64,
+                    gqa,
+                    seq_len,
+                    self.scale,
+                )? {
+                    AttentionOutput::Ungated(out)
+                } else {
+                    let kv_len = keys.shape_at(2)?;
+                    let prefix_len = usize::try_from(pre_cache_len).map_err(|_| {
+                        Error::from_reason("Qwen3_5Attention tree SDPA: negative cache_len")
+                    })?;
+                    let tree_len = seq_len as usize;
+                    let masks = tv.mask_u32.to_uint32()?;
+                    let mut visible = Vec::with_capacity(tree_len * kv_len as usize);
+                    for &row_mask in masks.iter().take(tree_len) {
+                        visible.resize(visible.len() + prefix_len, 1u8);
+                        for j in 0..tree_len {
+                            visible.push(u8::from(((row_mask >> j) & 1) != 0));
+                        }
+                    }
+                    let tree_mask = MxArray::from_uint8(&visible, &[1, 1, seq_len, kv_len])?
+                        .not_equal(&MxArray::from_uint8(&[0], &[1])?)?;
+                    AttentionOutput::Ungated(scaled_dot_product_attention(
+                        &queries,
+                        &keys,
+                        &values,
+                        self.scale as f64,
+                        Some(&tree_mask),
+                    )?)
+                }
+            } else if let Some(attn_mask) = mask {
+                match attn_mask {
+                    AttentionMask::CausalValid(m) => {
+                        let kv_len = keys.shape_at(2)?;
+                        if seq_len < 9
+                            || kv_len < seq_len
+                            || m.ndim()? != 4
+                            || (m.shape_at(0)? != batch && m.shape_at(0)? != 1)
+                            || m.shape_at(1)? != 1
+                            || m.shape_at(2)? != 1
+                            || m.shape_at(3)? < kv_len
+                        {
+                            return Err(Error::from_reason(format!(
+                                "Qwen3_5Attention causal valid mask invalid geometry: batch={batch}, seq_len={seq_len}, kv_len={kv_len}, mask_shape={:?}",
+                                m.shape()?.as_ref()
+                            )));
+                        }
+                        if self.head_dim == 256
+                            && let Some(out) =
+                                crate::kernels::attention::sdpa_prefill_d256_causal_valid_gated(
+                                    &queries, &keys, &values, &gate, m, self.scale,
+                                )?
+                        {
+                            AttentionOutput::Gated(out)
+                        } else if self.head_dim == 256
+                            && let Some(out) =
+                                crate::kernels::attention::sdpa_prefill_d256_causal_valid(
+                                    &queries, &keys, &values, m, self.scale,
+                                )?
+                        {
+                            AttentionOutput::Ungated(out)
+                        } else {
+                            // Never pass a causal-omitted `[B, 1, 1, K]` validity mask
+                            // directly to non-causal SDPA: materialize the full causal
+                            // + validity + self-diagonal `[B, 1, Q, K]` boolean mask.
+                            let offset = kv_len - seq_len;
+                            let m_sliced = if m.shape_at(3)? > kv_len {
+                                Some(m.slice_axis(3, 0, kv_len)?)
+                            } else {
+                                None
+                            };
+                            let valid_4d = m_sliced.as_ref().unwrap_or(m);
+                            let key_index =
+                                MxArray::arange(0.0, kv_len as f64, Some(1.0), Some(DType::Int32))?
+                                    .reshape(&[1, 1, 1, kv_len])?;
+                            let row_index = MxArray::arange(
+                                offset as f64,
+                                kv_len as f64,
+                                Some(1.0),
+                                Some(DType::Int32),
+                            )?
+                            .reshape(&[1, 1, seq_len, 1])?;
+                            let causal = key_index.less_equal(&row_index)?;
+                            let diag = key_index.equal(&row_index)?;
+                            let visible = valid_4d.logical_or(&diag)?;
+                            let full_mask = causal.logical_and(&visible)?;
+                            AttentionOutput::Ungated(scaled_dot_product_attention(
+                                &queries,
+                                &keys,
+                                &values,
+                                self.scale as f64,
+                                Some(&full_mask),
+                            )?)
+                        }
+                    }
+                    AttentionMask::Full(m) => {
+                        let gqa = (self.num_heads / self.num_kv_heads.max(1)) as i64;
+                        if let Some(out) = crate::kernels::attention::sdpa_few_gated(
                             &queries,
                             &keys,
                             &values,
                             &gate,
-                            m,
+                            Some(m),
                             self.head_dim as i64,
+                            gqa,
                             seq_len,
                             self.scale,
-                        )?
-                    {
-                        AttentionOutput::Gated(out)
-                    } else if let Some(out) = crate::kernels::attention::sdpa_prefill_d256_masked(
-                        &queries,
-                        &keys,
-                        &values,
-                        m,
-                        self.head_dim as i64,
-                        seq_len,
-                        self.scale,
-                    )? {
-                        AttentionOutput::Ungated(out)
-                    } else {
-                        AttentionOutput::Ungated(scaled_dot_product_attention(
+                            false,
+                        )? {
+                            AttentionOutput::Gated(out)
+                        } else if let Some(out) = crate::kernels::attention::sdpa_masked_few(
                             &queries,
                             &keys,
                             &values,
-                            self.scale as f64,
-                            Some(m),
-                        )?)
+                            m,
+                            self.head_dim as i64,
+                            gqa,
+                            seq_len,
+                            self.scale,
+                        )? {
+                            AttentionOutput::Ungated(out)
+                        } else if let Some(out) =
+                            crate::kernels::attention::sdpa_prefill_d256_masked_gated(
+                                &queries,
+                                &keys,
+                                &values,
+                                &gate,
+                                m,
+                                self.head_dim as i64,
+                                seq_len,
+                                self.scale,
+                            )?
+                        {
+                            AttentionOutput::Gated(out)
+                        } else if let Some(out) =
+                            crate::kernels::attention::sdpa_prefill_d256_masked(
+                                &queries,
+                                &keys,
+                                &values,
+                                m,
+                                self.head_dim as i64,
+                                seq_len,
+                                self.scale,
+                            )?
+                        {
+                            AttentionOutput::Ungated(out)
+                        } else {
+                            AttentionOutput::Ungated(scaled_dot_product_attention(
+                                &queries,
+                                &keys,
+                                &values,
+                                self.scale as f64,
+                                Some(m),
+                            )?)
+                        }
                     }
                 }
-            }
-        } else if seq_len > 1 {
-            // The fused vector kernel launches 32×gqa×qL threads in its
-            // 2-pass variant — qL·gqa > 32 exceeds the threadgroup limit and
-            // MLX falls back to a ~15-op unfused graph (expand + scores matmul
-            // + arange mask + where + softmax + matmul). Speculative verify
-            // blocks land just over the bound (e.g. qL=7, gqa=6 → 42).
-            // Splitting the query block keeps each call inside the fused
-            // kernel: causal alignment follows from qL_off = kL − qL, so the
-            // head chunk runs against keys truncated to kL − tail while the
-            // tail chunk sees the full cache. CUDA launches one block per
-            // query row and can verify the whole block without this split.
-            let gqa = (self.num_heads / self.num_kv_heads.max(1)) as i64;
-            let vector_dims = matches!(self.head_dim, 64 | 96 | 128 | 256);
-            let tail = if (1..=32).contains(&gqa) {
-                (32 / gqa).min(seq_len - 1)
-            } else {
-                0
-            };
-            if vector_dims
-                && tail >= 1
-                && seq_len <= 8
-                && seq_len * gqa > 32
-                && !crate::accelerator::cuda_ops_available()
-            {
-                let head_len = seq_len - tail;
-                let kv_len = keys.shape_at(2)?;
-                let q_parts = queries.split_sections(&[head_len], 2)?;
-                let kv_split = keys.split_sections(&[kv_len - tail], 2)?;
-                let vv_split = values.split_sections(&[kv_len - tail], 2)?;
-                let out_head = if head_len > 1 {
-                    scaled_dot_product_attention_causal(
-                        &q_parts[0],
-                        &kv_split[0],
-                        &vv_split[0],
-                        self.scale as f64,
-                    )?
+            } else if seq_len > 1 {
+                // The fused vector kernel launches 32×gqa×qL threads in its
+                // 2-pass variant — qL·gqa > 32 exceeds the threadgroup limit and
+                // MLX falls back to a ~15-op unfused graph (expand + scores matmul
+                // + arange mask + where + softmax + matmul). Speculative verify
+                // blocks land just over the bound (e.g. qL=7, gqa=6 → 42).
+                // Splitting the query block keeps each call inside the fused
+                // kernel: causal alignment follows from qL_off = kL − qL, so the
+                // head chunk runs against keys truncated to kL − tail while the
+                // tail chunk sees the full cache. CUDA launches one block per
+                // query row and can verify the whole block without this split.
+                let gqa = (self.num_heads / self.num_kv_heads.max(1)) as i64;
+                let vector_dims = matches!(self.head_dim, 64 | 96 | 128 | 256);
+                let tail = if (1..=32).contains(&gqa) {
+                    (32 / gqa).min(seq_len - 1)
                 } else {
-                    // Single-row head: causal is a no-op, it attends to the
-                    // whole truncated prefix.
-                    scaled_dot_product_attention(
-                        &q_parts[0],
-                        &kv_split[0],
-                        &vv_split[0],
+                    0
+                };
+                if vector_dims
+                    && tail >= 1
+                    && seq_len <= 8
+                    && seq_len * gqa > 32
+                    && !crate::accelerator::cuda_ops_available()
+                {
+                    let head_len = seq_len - tail;
+                    let kv_len = keys.shape_at(2)?;
+                    let q_parts = queries.split_sections(&[head_len], 2)?;
+                    let kv_split = keys.split_sections(&[kv_len - tail], 2)?;
+                    let vv_split = values.split_sections(&[kv_len - tail], 2)?;
+                    let out_head = if head_len > 1 {
+                        scaled_dot_product_attention_causal(
+                            &q_parts[0],
+                            &kv_split[0],
+                            &vv_split[0],
+                            self.scale as f64,
+                        )?
+                    } else {
+                        // Single-row head: causal is a no-op, it attends to the
+                        // whole truncated prefix.
+                        scaled_dot_product_attention(
+                            &q_parts[0],
+                            &kv_split[0],
+                            &vv_split[0],
+                            self.scale as f64,
+                            None,
+                        )?
+                    };
+                    let out_tail = scaled_dot_product_attention_causal(
+                        &q_parts[1],
+                        &keys,
+                        &values,
+                        self.scale as f64,
+                    )?;
+                    AttentionOutput::Ungated(MxArray::concatenate(&out_head, &out_tail, 2)?)
+                } else if let Some(out) = crate::kernels::attention::sdpa_few_gated(
+                    &queries,
+                    &keys,
+                    &values,
+                    &gate,
+                    None,
+                    self.head_dim as i64,
+                    gqa,
+                    seq_len,
+                    self.scale,
+                    true,
+                )? {
+                    AttentionOutput::Gated(out)
+                } else if let Some(out) = crate::kernels::attention::sdpa_causal_few(
+                    &queries,
+                    &keys,
+                    &values,
+                    self.head_dim as i64,
+                    gqa,
+                    seq_len,
+                    self.scale,
+                )? {
+                    AttentionOutput::Ungated(out)
+                } else if let Some(out) = crate::kernels::attention::sdpa_prefill_d256_gated(
+                    &queries,
+                    &keys,
+                    &values,
+                    &gate,
+                    self.head_dim as i64,
+                    seq_len,
+                    self.scale,
+                )? {
+                    AttentionOutput::Gated(out)
+                } else if let Some(out) = crate::kernels::attention::sdpa_prefill_d256(
+                    &queries,
+                    &keys,
+                    &values,
+                    self.head_dim as i64,
+                    seq_len,
+                    self.scale,
+                )? {
+                    AttentionOutput::Ungated(out)
+                } else {
+                    AttentionOutput::Ungated(scaled_dot_product_attention_causal(
+                        &queries,
+                        &keys,
+                        &values,
+                        self.scale as f64,
+                    )?)
+                }
+            } else {
+                let gqa = (self.num_heads / self.num_kv_heads.max(1)) as i64;
+                if let Some(out) = crate::kernels::attention::sdpa_few_gated(
+                    &queries,
+                    &keys,
+                    &values,
+                    &gate,
+                    None,
+                    self.head_dim as i64,
+                    gqa,
+                    seq_len,
+                    self.scale,
+                    false,
+                )? {
+                    AttentionOutput::Gated(out)
+                } else if let Some(out) = crate::kernels::attention::sdpa_unmasked_few(
+                    &queries,
+                    &keys,
+                    &values,
+                    self.head_dim as i64,
+                    gqa,
+                    seq_len,
+                    self.scale,
+                )? {
+                    AttentionOutput::Ungated(out)
+                } else {
+                    AttentionOutput::Ungated(scaled_dot_product_attention(
+                        &queries,
+                        &keys,
+                        &values,
                         self.scale as f64,
                         None,
-                    )?
-                };
-                let out_tail = scaled_dot_product_attention_causal(
-                    &q_parts[1],
-                    &keys,
-                    &values,
-                    self.scale as f64,
-                )?;
-                AttentionOutput::Ungated(MxArray::concatenate(&out_head, &out_tail, 2)?)
-            } else if let Some(out) = crate::kernels::attention::sdpa_causal_few(
-                &queries,
-                &keys,
-                &values,
-                self.head_dim as i64,
-                gqa,
-                seq_len,
-                self.scale,
-            )? {
-                AttentionOutput::Ungated(out)
-            } else if let Some(out) = crate::kernels::attention::sdpa_prefill_d256_gated(
-                &queries,
-                &keys,
-                &values,
-                &gate,
-                self.head_dim as i64,
-                seq_len,
-                self.scale,
-            )? {
-                AttentionOutput::Gated(out)
-            } else if let Some(out) = crate::kernels::attention::sdpa_prefill_d256(
-                &queries,
-                &keys,
-                &values,
-                self.head_dim as i64,
-                seq_len,
-                self.scale,
-            )? {
-                AttentionOutput::Ungated(out)
-            } else {
-                AttentionOutput::Ungated(scaled_dot_product_attention_causal(
-                    &queries,
-                    &keys,
-                    &values,
-                    self.scale as f64,
-                )?)
-            }
-        } else {
-            let gqa = (self.num_heads / self.num_kv_heads.max(1)) as i64;
-            if let Some(out) = crate::kernels::attention::sdpa_unmasked_few(
-                &queries,
-                &keys,
-                &values,
-                self.head_dim as i64,
-                gqa,
-                seq_len,
-                self.scale,
-            )? {
-                AttentionOutput::Ungated(out)
-            } else {
-                AttentionOutput::Ungated(scaled_dot_product_attention(
-                    &queries,
-                    &keys,
-                    &values,
-                    self.scale as f64,
-                    None,
-                )?)
+                    )?)
+                }
             }
         };
 

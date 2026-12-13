@@ -212,14 +212,16 @@ impl ProcessedImages {
     }
 }
 
-/// Normalize a resized RGB image and pack pixels into `[num_patches, 3, patch_h, patch_w]`
-/// with `grid_thw = [1, grid_h, grid_w]`.
+/// Normalize a resized RGB image into a contiguous `Vec<f32>` laid out in
+/// `[num_patches, 3, patch_h, patch_w]` order along with `[grid_t, grid_h, grid_w]`
+/// and `patch_size`.
 ///
-/// Shared by both PaddleOCR-VL and Qwen VLM image processors.
-pub fn extract_image_patches(
+/// Pure CPU helper (no MLX FFI calls), safe to run across worker threads via
+/// `std::thread::scope`.
+pub(crate) fn extract_image_patches_raw(
     rgb_img: &RgbImage,
     config: &ImageProcessorConfig,
-) -> Result<ProcessedImage> {
+) -> Result<(Vec<f32>, [i32; 3], usize)> {
     let patch_size = usize::try_from(config.patch_size).map_err(|_| {
         Error::new(
             Status::InvalidArg,
@@ -274,48 +276,84 @@ pub fn extract_image_patches(
         [1.0; 3]
     };
 
+    // Precompute per-channel u8 -> f32 normalization LUT using the exact same
+    // floating-point operations as the scalar formula (100% bit-identical).
+    let mut lut = [[0.0f32; 256]; 3];
+    for c in 0..channels {
+        for (i, slot) in lut[c].iter_mut().enumerate() {
+            let mut value = i as f32;
+            if config.do_rescale {
+                value /= 255.0;
+            }
+            if config.do_normalize {
+                value = (value - mean[c]) / std[c];
+            }
+            *slot = value;
+        }
+    }
+
     let grid_h = height / patch_size;
     let grid_w = width / patch_size;
     let grid_t = 1usize;
     let num_patches = grid_t * grid_h * grid_w;
+    let patch_area = patch_size * patch_size;
+    let patch_elems = channels * patch_area;
 
     // Extract normalized patches directly in [num_patches, C, patch_h, patch_w] order
-    let mut patch_data: Vec<f32> =
-        Vec::with_capacity(num_patches * channels * patch_size * patch_size);
+    // by indexing raw interleaved RGB bytes once per pixel and writing all 3 channel planes.
+    let mut patch_data: Vec<f32> = vec![0.0f32; num_patches * patch_elems];
+    let raw = rgb_img.as_raw();
+    let row_stride = width * channels;
+    let [lut_r, lut_g, lut_b] = lut;
 
+    let mut patch_iter = patch_data.chunks_exact_mut(patch_elems);
     for ph in 0..grid_h {
+        let y_base = ph * patch_size;
         for pw in 0..grid_w {
-            for c in 0..channels {
-                for py in 0..patch_size {
-                    let y = (ph * patch_size + py) as u32;
-                    for px in 0..patch_size {
-                        let x = (pw * patch_size + px) as u32;
-                        let mut value = rgb_img.get_pixel(x, y)[c] as f32;
-                        if config.do_rescale {
-                            value /= 255.0;
-                        }
-                        if config.do_normalize {
-                            value = (value - mean[c]) / std[c];
-                        }
-                        patch_data.push(value);
-                    }
+            let x_base = pw * patch_size;
+            let Some(dst) = patch_iter.next() else {
+                break;
+            };
+            let (dst_r, rest) = dst.split_at_mut(patch_area);
+            let (dst_g, dst_b) = rest.split_at_mut(patch_area);
+            for py in 0..patch_size {
+                let row_off = (y_base + py) * row_stride + x_base * channels;
+                let src_row = &raw[row_off..row_off + patch_size * channels];
+                let dst_off = py * patch_size;
+                let dr = &mut dst_r[dst_off..dst_off + patch_size];
+                let dg = &mut dst_g[dst_off..dst_off + patch_size];
+                let db = &mut dst_b[dst_off..dst_off + patch_size];
+                for px in 0..patch_size {
+                    let s = px * 3;
+                    dr[px] = lut_r[src_row[s] as usize];
+                    dg[px] = lut_g[src_row[s + 1] as usize];
+                    db[px] = lut_b[src_row[s + 2] as usize];
                 }
             }
         }
     }
 
+    Ok((
+        patch_data,
+        [grid_t as i32, grid_h as i32, grid_w as i32],
+        patch_size,
+    ))
+}
+
+/// Normalize a resized RGB image and pack pixels into `[num_patches, 3, patch_h, patch_w]`
+/// with `grid_thw = [1, grid_h, grid_w]`.
+///
+/// Shared by both PaddleOCR-VL and Qwen VLM image processors.
+pub fn extract_image_patches(
+    rgb_img: &RgbImage,
+    config: &ImageProcessorConfig,
+) -> Result<ProcessedImage> {
+    let (patch_data, grid, patch_size) = extract_image_patches_raw(rgb_img, config)?;
+    let num_patches = (grid[0] as usize) * (grid[1] as usize) * (grid[2] as usize);
     let pixel_values = MxArray::from_float32(
         &patch_data,
-        &[
-            num_patches as i64,
-            channels as i64,
-            patch_size as i64,
-            patch_size as i64,
-        ],
+        &[num_patches as i64, 3, patch_size as i64, patch_size as i64],
     )?;
 
-    Ok(ProcessedImage::new(
-        pixel_values,
-        vec![grid_t as i32, grid_h as i32, grid_w as i32],
-    ))
+    Ok(ProcessedImage::new(pixel_values, grid.to_vec()))
 }

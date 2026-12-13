@@ -1,3 +1,5 @@
+use std::sync::atomic::{AtomicBool, Ordering};
+
 use crate::array::{DType, MxArray};
 use napi::bindgen_prelude::*;
 
@@ -132,12 +134,82 @@ struct StorePlan {
     seq_len: i32,
 }
 
+/// Result of fetching KV cache contents for attention.
+pub(crate) enum KvFetch {
+    /// Standard contiguous `[B, Hkv, K_len, D]` K/V tensors.
+    Contiguous { keys: MxArray, values: MxArray },
+    /// Zero-copy shared prefix `[1, Hkv, P, D]` + per-sequence suffix `[B, Hkv, S, D]`.
+    Split {
+        prefix_k: MxArray,
+        prefix_v: MxArray,
+        suffix_k: MxArray,
+        suffix_v: MxArray,
+    },
+}
+
+impl KvFetch {
+    /// Total logical key/value sequence length (`K_len` or `P + S`).
+    pub(crate) fn kv_len(&self) -> Result<i64> {
+        match self {
+            Self::Contiguous { keys, .. } => keys.shape_at(2),
+            Self::Split {
+                prefix_k, suffix_k, ..
+            } => Ok(prefix_k.shape_at(2)? + suffix_k.shape_at(2)?),
+        }
+    }
+
+    /// Materialize into contiguous `[B, Hkv, K_total, D]` tensors for fallback paths
+    /// that do not natively accept split prefix + suffix KV buffers.
+    pub(crate) fn into_contiguous(self, batch: i64) -> Result<(MxArray, MxArray)> {
+        match self {
+            Self::Contiguous { keys, values } => Ok((keys, values)),
+            Self::Split {
+                prefix_k,
+                prefix_v,
+                suffix_k,
+                suffix_v,
+            } => {
+                let batch_i32 = i32::try_from(batch)
+                    .ok()
+                    .filter(|&b| b >= 1)
+                    .ok_or_else(|| {
+                        Error::from_reason(format!(
+                            "KvFetch::into_contiguous: invalid batch {batch}"
+                        ))
+                    })?;
+                let pk = if batch_i32 == 1 {
+                    prefix_k
+                } else {
+                    MxArray::tile(&prefix_k, &[batch_i32, 1, 1, 1])?
+                };
+                let pv = if batch_i32 == 1 {
+                    prefix_v
+                } else {
+                    MxArray::tile(&prefix_v, &[batch_i32, 1, 1, 1])?
+                };
+                Ok((
+                    MxArray::concatenate(&pk, &suffix_k, 2)?,
+                    MxArray::concatenate(&pv, &suffix_v, 2)?,
+                ))
+            }
+        }
+    }
+}
+
 /// Key-Value cache for efficient transformer inference.
 ///
 /// Uses pre-allocated buffers with in-place assignment to avoid O(N²) concatenation overhead.
 /// Defaults to 256-token allocation chunks. Short, bounded sequences can use a
 /// smaller growth step without changing the logical cache or reset semantics.
+///
+/// Optionally holds an immutable batch-1 shared prefix (`prefix_keys`/`prefix_values`,
+/// `[1, Hkv, prefix_len, D]`) created via [`Self::share_prefix`] so batched decoding
+/// avoids tiling the prefix `B` times; new tokens append only to the compact suffix
+/// buffers (`keys`/`values`, `[B, Hkv, cap_S, D]`).
 pub struct KVCache {
+    prefix_keys: Option<MxArray>,
+    prefix_values: Option<MxArray>,
+    prefix_len: i32,
     keys: Option<MxArray>,
     values: Option<MxArray>,
     offset: i32,
@@ -145,6 +217,10 @@ pub struct KVCache {
     /// Rows the first allocation must hold (set by [`Self::reserve`] while
     /// the cache is still empty); 0 when nothing is reserved.
     pending_rows: i64,
+    /// Set to `true` when [`Self::share_prefix`] hands out shallow views into
+    /// `self.keys`/`self.values`. Any subsequent in-place mutation detaches
+    /// via copy-on-write before writing so shared prefixes stay immutable.
+    shared_prefix_out: AtomicBool,
 }
 
 impl Default for KVCache {
@@ -157,12 +233,38 @@ impl KVCache {
     /// Creates a new empty KV cache.
     pub fn new() -> Self {
         Self {
+            prefix_keys: None,
+            prefix_values: None,
+            prefix_len: 0,
             keys: None,
             values: None,
             offset: 0,
             step: 256, // Pre-allocate 256 tokens at a time (matching MLX-LM)
             pending_rows: 0,
+            shared_prefix_out: AtomicBool::new(false),
         }
+    }
+
+    /// Detach owned `keys`/`values` buffers before any in-place mutation if
+    /// [`Self::share_prefix`] has previously handed out shallow views into them.
+    /// Evaluates the detached copies so CUDA in-place KV store primitives see
+    /// populated strides and distinct backing buffers.
+    fn detach_shared_buffers_if_needed(&mut self) -> Result<()> {
+        if !self.shared_prefix_out.load(Ordering::Acquire) {
+            return Ok(());
+        }
+        let new_k = self.keys.as_ref().map(MxArray::deep_copy).transpose()?;
+        let new_v = self.values.as_ref().map(MxArray::deep_copy).transpose()?;
+        match (&new_k, &new_v) {
+            (Some(k), Some(v)) => MxArray::eval_arrays(&[k, v])?,
+            (Some(k), None) => MxArray::eval_arrays(&[k])?,
+            (None, Some(v)) => MxArray::eval_arrays(&[v])?,
+            (None, None) => {}
+        }
+        self.keys = new_k;
+        self.values = new_v;
+        self.shared_prefix_out.store(false, Ordering::Release);
+        Ok(())
     }
 
     /// Choose allocation granularity for a workload with a known sequence bound.
@@ -227,8 +329,8 @@ impl KVCache {
         } else {
             None
         };
-        let retained = keep_rows.unwrap_or(self.capacity()?);
-        if retained + new_rows > i64::from(i32::MAX) {
+        let retained = keep_rows.unwrap_or(self.suffix_capacity()?);
+        if i64::from(self.prefix_len) + retained + new_rows > i64::from(i32::MAX) {
             return Err(Error::from_reason("KV cache allocation is too large"));
         }
         let k_shape = [batch_size, n_kv_heads, new_rows, k_head_dim];
@@ -245,19 +347,14 @@ impl KVCache {
         Ok(())
     }
 
-    /// Updates the cache with new keys and values, and returns all cached keys/values.
-    ///
-    /// # Arguments
-    /// * `keys` - New keys to add, shape: (batch, n_kv_heads, seq_len, head_dim)
-    /// * `values` - New values to add, shape: (batch, n_kv_heads, seq_len, head_dim)
-    ///
-    /// # Returns
-    /// Array containing [cached_keys, cached_values] including the new entries
-    pub fn update_and_fetch(
+    /// Updates the cache with new keys and values, returning either contiguous
+    /// K/V tensors or a zero-copy `(prefix, suffix)` split when this cache was
+    /// initialized via [`Self::share_prefix`].
+    pub(crate) fn update_and_fetch_split(
         &mut self,
         keys: &MxArray,
         values: &MxArray,
-    ) -> Result<(MxArray, MxArray)> {
+    ) -> Result<KvFetch> {
         // Extract dimensions without copying entire shape vectors
         let batch_size = keys.shape_at(0)?;
         let n_kv_heads = keys.shape_at(1)?;
@@ -279,6 +376,7 @@ impl KVCache {
             keys.dtype()?,
             values.dtype()?,
         )?;
+        self.detach_shared_buffers_if_needed()?;
 
         // In-place assignment: write new keys/values to pre-allocated buffer
         // This is O(N) instead of O(N²) concatenation!
@@ -325,7 +423,42 @@ impl KVCache {
             .ok_or_else(|| Error::from_reason("KV cache values missing after buffer update"))?
             .slice_axis(2, 0, self.offset as i64)?;
 
-        Ok((result_keys, result_values))
+        if self.prefix_len > 0 {
+            let (Some(pk), Some(pv)) = (&self.prefix_keys, &self.prefix_values) else {
+                return Err(Error::from_reason(
+                    "KV cache shared prefix buffers missing while prefix_len > 0",
+                ));
+            };
+            Ok(KvFetch::Split {
+                prefix_k: pk.clone(),
+                prefix_v: pv.clone(),
+                suffix_k: result_keys,
+                suffix_v: result_values,
+            })
+        } else {
+            Ok(KvFetch::Contiguous {
+                keys: result_keys,
+                values: result_values,
+            })
+        }
+    }
+
+    /// Updates the cache with new keys and values, and returns all cached keys/values.
+    ///
+    /// # Arguments
+    /// * `keys` - New keys to add, shape: (batch, n_kv_heads, seq_len, head_dim)
+    /// * `values` - New values to add, shape: (batch, n_kv_heads, seq_len, head_dim)
+    ///
+    /// # Returns
+    /// Array containing [cached_keys, cached_values] including the new entries
+    pub fn update_and_fetch(
+        &mut self,
+        keys: &MxArray,
+        values: &MxArray,
+    ) -> Result<(MxArray, MxArray)> {
+        let batch_size = keys.shape_at(0)?;
+        self.update_and_fetch_split(keys, values)?
+            .into_contiguous(batch_size)
     }
 
     /// Fused CUDA QK-Norm + non-traditional partial RoPE + in-place KV store.
@@ -349,7 +482,8 @@ impl KVCache {
         rope_base: f32,
         rope_scale: f32,
     ) -> Result<Option<(MxArray, MxArray, MxArray)>> {
-        if !crate::accelerator::cuda_ops_available()
+        if self.prefix_len > 0
+            || !crate::accelerator::cuda_ops_available()
             || q_in.dtype()? != DType::BFloat16
             || k_in.dtype()? != DType::BFloat16
             || v_in.dtype()? != DType::BFloat16
@@ -381,6 +515,7 @@ impl KVCache {
             DType::BFloat16,
             DType::BFloat16,
         )?;
+        self.detach_shared_buffers_if_needed()?;
         let (Some(cached_keys), Some(cached_values)) = (&self.keys, &self.values) else {
             return Ok(None);
         };
@@ -502,7 +637,8 @@ impl KVCache {
         rope_scale: f32,
         rope_traditional: bool,
     ) -> Result<Option<(MxArray, MxArray, MxArray)>> {
-        if rope_traditional
+        if self.prefix_len > 0
+            || rope_traditional
             || !crate::accelerator::cuda_ops_available()
             || q.dtype()? != DType::BFloat16
             || k.dtype()? != DType::BFloat16
@@ -537,6 +673,7 @@ impl KVCache {
             DType::BFloat16,
             DType::BFloat16,
         )?;
+        self.detach_shared_buffers_if_needed()?;
         let (Some(cached_keys), Some(cached_values)) = (&self.keys, &self.values) else {
             return Ok(None);
         };
@@ -578,12 +715,14 @@ impl KVCache {
     /// Explicit-positions variant of [`Self::qk_norm_rope_update_and_fetch`]:
     /// applies QK-Norm (optionally in `PreciseF32` with FP32 weights) +
     /// non-traditional partial RoPE at per-token `positions[b, t]` (`int32[B, T]`)
-    /// while storing K/V in place at slot `offset + t`.
+    /// while storing K/V in place at suffix slot `self.offset + t`.
     ///
+    /// When `self.prefix_len > 0`, returns `KvFetch::Split { prefix_k, prefix_v, suffix_k, suffix_v }`
+    /// with zero prefix copy; otherwise returns `KvFetch::Contiguous`.
     /// Returns `Ok(None)` without advancing `self.offset` if the CUDA kernel
     /// is unavailable or declines the shape/dtype contract.
     #[allow(clippy::too_many_arguments)]
-    pub(crate) fn qk_norm_rope_update_and_fetch_positions(
+    pub(crate) fn qk_norm_rope_update_and_fetch_positions_split(
         &mut self,
         q_in: &MxArray,
         k_in: &MxArray,
@@ -596,7 +735,7 @@ impl KVCache {
         rope_base: f32,
         rope_scale: f32,
         precise_f32: bool,
-    ) -> Result<Option<(MxArray, MxArray, MxArray)>> {
+    ) -> Result<Option<(MxArray, KvFetch)>> {
         let expected_w_dt = if precise_f32 {
             DType::Float32
         } else {
@@ -641,6 +780,7 @@ impl KVCache {
             DType::BFloat16,
             DType::BFloat16,
         )?;
+        self.detach_shared_buffers_if_needed()?;
         let (Some(cached_keys), Some(cached_values)) = (&self.keys, &self.values) else {
             return Ok(None);
         };
@@ -677,7 +817,130 @@ impl KVCache {
             .as_ref()
             .ok_or_else(|| Error::from_reason("KV cache values missing after buffer update"))?
             .slice_axis(2, 0, self.offset as i64)?;
-        Ok(Some((q_out, result_keys, result_values)))
+        if self.prefix_len > 0 {
+            let (Some(pk), Some(pv)) = (&self.prefix_keys, &self.prefix_values) else {
+                return Err(Error::from_reason(
+                    "KV cache shared prefix buffers missing while prefix_len > 0",
+                ));
+            };
+            Ok(Some((
+                q_out,
+                KvFetch::Split {
+                    prefix_k: pk.clone(),
+                    prefix_v: pv.clone(),
+                    suffix_k: result_keys,
+                    suffix_v: result_values,
+                },
+            )))
+        } else {
+            Ok(Some((
+                q_out,
+                KvFetch::Contiguous {
+                    keys: result_keys,
+                    values: result_values,
+                },
+            )))
+        }
+    }
+
+    /// Contiguous wrapper over [`Self::qk_norm_rope_update_and_fetch_positions_split`].
+    #[cfg(not(feature = "test-hooks"))]
+    #[allow(dead_code, clippy::too_many_arguments)]
+    pub(crate) fn qk_norm_rope_update_and_fetch_positions(
+        &mut self,
+        q_in: &MxArray,
+        k_in: &MxArray,
+        v_in: &MxArray,
+        q_norm_w: &MxArray,
+        k_norm_w: &MxArray,
+        positions: &MxArray,
+        eps: f32,
+        rope_dims: i32,
+        rope_base: f32,
+        rope_scale: f32,
+        precise_f32: bool,
+    ) -> Result<Option<(MxArray, MxArray, MxArray)>> {
+        self.qk_norm_rope_update_and_fetch_positions_inner(
+            q_in,
+            k_in,
+            v_in,
+            q_norm_w,
+            k_norm_w,
+            positions,
+            eps,
+            rope_dims,
+            rope_base,
+            rope_scale,
+            precise_f32,
+        )
+    }
+
+    #[cfg(feature = "test-hooks")]
+    #[doc(hidden)]
+    #[allow(clippy::too_many_arguments)]
+    pub fn qk_norm_rope_update_and_fetch_positions(
+        &mut self,
+        q_in: &MxArray,
+        k_in: &MxArray,
+        v_in: &MxArray,
+        q_norm_w: &MxArray,
+        k_norm_w: &MxArray,
+        positions: &MxArray,
+        eps: f32,
+        rope_dims: i32,
+        rope_base: f32,
+        rope_scale: f32,
+        precise_f32: bool,
+    ) -> Result<Option<(MxArray, MxArray, MxArray)>> {
+        self.qk_norm_rope_update_and_fetch_positions_inner(
+            q_in,
+            k_in,
+            v_in,
+            q_norm_w,
+            k_norm_w,
+            positions,
+            eps,
+            rope_dims,
+            rope_base,
+            rope_scale,
+            precise_f32,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn qk_norm_rope_update_and_fetch_positions_inner(
+        &mut self,
+        q_in: &MxArray,
+        k_in: &MxArray,
+        v_in: &MxArray,
+        q_norm_w: &MxArray,
+        k_norm_w: &MxArray,
+        positions: &MxArray,
+        eps: f32,
+        rope_dims: i32,
+        rope_base: f32,
+        rope_scale: f32,
+        precise_f32: bool,
+    ) -> Result<Option<(MxArray, MxArray, MxArray)>> {
+        let batch_size = k_in.shape_at(0)?;
+        let Some((q_out, fetch)) = self.qk_norm_rope_update_and_fetch_positions_split(
+            q_in,
+            k_in,
+            v_in,
+            q_norm_w,
+            k_norm_w,
+            positions,
+            eps,
+            rope_dims,
+            rope_base,
+            rope_scale,
+            precise_f32,
+        )?
+        else {
+            return Ok(None);
+        };
+        let (keys, values) = fetch.into_contiguous(batch_size)?;
+        Ok(Some((q_out, keys, values)))
     }
 
     /// Append a block of K and V rows with ONE store dispatch for the whole
@@ -734,6 +997,7 @@ impl KVCache {
             keys.dtype()?,
             values.dtype()?,
         )?;
+        self.detach_shared_buffers_if_needed()?;
         let (Some(cached_keys), Some(cached_values)) = (&self.keys, &self.values) else {
             return Err(Error::from_reason(
                 "KV cache buffers missing after buffer update",
@@ -763,22 +1027,32 @@ impl KVCache {
 
     /// Resets the cache, clearing all stored keys and values.
     pub fn reset(&mut self) {
+        self.prefix_keys = None;
+        self.prefix_values = None;
+        self.prefix_len = 0;
         self.keys = None;
         self.values = None;
         self.offset = 0;
         self.pending_rows = 0;
+        self.shared_prefix_out.store(false, Ordering::Release);
     }
 
     /// Reset the logical sequence while retaining the allocated buffers.
     /// No value beyond the new offset is observable by update_and_fetch.
     #[cfg(not(feature = "test-hooks"))]
     pub(crate) fn reset_keep_capacity(&mut self) {
+        self.prefix_keys = None;
+        self.prefix_values = None;
+        self.prefix_len = 0;
         self.offset = 0;
     }
 
     #[cfg(feature = "test-hooks")]
     #[doc(hidden)]
     pub fn reset_keep_capacity(&mut self) {
+        self.prefix_keys = None;
+        self.prefix_values = None;
+        self.prefix_len = 0;
         self.offset = 0;
     }
 
@@ -797,11 +1071,15 @@ impl KVCache {
 
     fn fork_inner(&self) -> Result<Self> {
         Ok(Self {
+            prefix_keys: self.prefix_keys.clone(),
+            prefix_values: self.prefix_values.clone(),
+            prefix_len: self.prefix_len,
             keys: self.keys.as_ref().map(MxArray::deep_copy).transpose()?,
             values: self.values.as_ref().map(MxArray::deep_copy).transpose()?,
             offset: self.offset,
             step: self.step,
             pending_rows: self.pending_rows,
+            shared_prefix_out: AtomicBool::new(false),
         })
     }
 
@@ -833,20 +1111,28 @@ impl KVCache {
             .ok_or_else(|| Error::from_reason("KV cache fork capacity overflow"))?;
         match (&self.keys, &self.values) {
             (None, None) => Ok(Self {
+                prefix_keys: self.prefix_keys.clone(),
+                prefix_values: self.prefix_values.clone(),
+                prefix_len: self.prefix_len,
                 keys: None,
                 values: None,
                 offset: self.offset,
                 step: self.step,
                 pending_rows: self.pending_rows.max(extra),
+                shared_prefix_out: AtomicBool::new(false),
             }),
             (Some(keys), Some(values)) => {
                 if self.offset <= 0 {
                     return Ok(Self {
+                        prefix_keys: self.prefix_keys.clone(),
+                        prefix_values: self.prefix_values.clone(),
+                        prefix_len: self.prefix_len,
                         keys: None,
                         values: None,
                         offset: 0,
                         step: self.step,
                         pending_rows: self.pending_rows.max(extra),
+                        shared_prefix_out: AtomicBool::new(false),
                     });
                 }
                 let offset = i64::from(self.offset);
@@ -863,11 +1149,15 @@ impl KVCache {
                     MxArray::concatenate(&live, &pad, 2)
                 };
                 Ok(Self {
+                    prefix_keys: self.prefix_keys.clone(),
+                    prefix_values: self.prefix_values.clone(),
+                    prefix_len: self.prefix_len,
                     keys: Some(live_plus_pad(keys)?),
                     values: Some(live_plus_pad(values)?),
                     offset: self.offset,
                     step: self.step,
                     pending_rows: 0,
+                    shared_prefix_out: AtomicBool::new(false),
                 })
             }
             _ => Err(Error::from_reason(
@@ -896,17 +1186,25 @@ impl KVCache {
             self.keys = None;
             self.values = None;
             self.offset = 0;
+            self.shared_prefix_out.store(false, Ordering::Release);
             return Ok(());
         }
         let offset = i64::from(self.offset);
         match (&mut self.keys, &mut self.values) {
             (None, None) => Ok(()),
             (Some(keys), Some(values)) => {
+                let mut detached_k = false;
+                let mut detached_v = false;
                 if keys.shape_at(2)? > offset {
                     *keys = keys.slice_axis(2, 0, offset)?.deep_copy()?;
+                    detached_k = true;
                 }
                 if values.shape_at(2)? > offset {
                     *values = values.slice_axis(2, 0, offset)?.deep_copy()?;
+                    detached_v = true;
+                }
+                if detached_k && detached_v {
+                    self.shared_prefix_out.store(false, Ordering::Release);
                 }
                 Ok(())
             }
@@ -934,6 +1232,140 @@ impl KVCache {
         self.step = step;
     }
 
+    /// Zero-copy shared-prefix view of a batch-1 prefix cache `[1, Hkv, P, D]`
+    /// for batched decoding across `batch` sequences.
+    ///
+    /// Keeps the immutable prefix `[1, Hkv, P, D]` uncopied in `prefix_keys` /
+    /// `prefix_values` and allocates only compact suffix buffers (`step = 64`)
+    /// on subsequent appends. Marks `self` for copy-on-write detachment so any
+    /// later in-place mutation of `self` cannot overwrite the shared prefix.
+    pub fn share_prefix(&self, batch: i64) -> Result<Self> {
+        let _batch_i32 = i32::try_from(batch)
+            .ok()
+            .filter(|&b| b >= 1)
+            .ok_or_else(|| {
+                Error::from_reason(format!(
+                    "KVCache::share_prefix requires batch in 1..=i32::MAX, got {batch}"
+                ))
+            })?;
+        if self.prefix_len > 0 {
+            let (Some(pk), Some(pv)) = (&self.prefix_keys, &self.prefix_values) else {
+                return Err(Error::from_reason(
+                    "KVCache::share_prefix found missing prefix buffers while prefix_len > 0",
+                ));
+            };
+            if self.offset <= 0 {
+                return Ok(Self {
+                    prefix_keys: Some(pk.clone()),
+                    prefix_values: Some(pv.clone()),
+                    prefix_len: self.prefix_len,
+                    keys: None,
+                    values: None,
+                    offset: 0,
+                    step: 64,
+                    pending_rows: 0,
+                    shared_prefix_out: AtomicBool::new(false),
+                });
+            }
+            let (Some(keys), Some(values)) = (&self.keys, &self.values) else {
+                return Err(Error::from_reason(
+                    "KVCache::share_prefix found missing suffix buffers while offset > 0",
+                ));
+            };
+            let k_batch = keys.shape_at(0)?;
+            let v_batch = values.shape_at(0)?;
+            if k_batch != 1 || v_batch != 1 {
+                return Err(Error::from_reason(format!(
+                    "KVCache::share_prefix requires batch=1, got keys={k_batch}, values={v_batch}"
+                )));
+            }
+            let total = self
+                .prefix_len
+                .checked_add(self.offset)
+                .ok_or_else(|| Error::from_reason("KVCache::share_prefix length overflow"))?;
+            let k_suf = keys.slice_axis(2, 0, i64::from(self.offset))?;
+            let v_suf = values.slice_axis(2, 0, i64::from(self.offset))?;
+            let merged_k = MxArray::concatenate(pk, &k_suf, 2)?;
+            let merged_v = MxArray::concatenate(pv, &v_suf, 2)?;
+            // `merged_k`/`merged_v` are lazy views over `self.keys`/`self.values`;
+            // force copy-on-write if `self` is later mutated in place.
+            self.shared_prefix_out.store(true, Ordering::Release);
+            return Ok(Self {
+                prefix_keys: Some(merged_k),
+                prefix_values: Some(merged_v),
+                prefix_len: total,
+                keys: None,
+                values: None,
+                offset: 0,
+                step: 64,
+                pending_rows: 0,
+                shared_prefix_out: AtomicBool::new(false),
+            });
+        }
+
+        match (&self.keys, &self.values) {
+            (None, None) => Ok(Self {
+                prefix_keys: None,
+                prefix_values: None,
+                prefix_len: 0,
+                keys: None,
+                values: None,
+                offset: 0,
+                step: 64,
+                pending_rows: 0,
+                shared_prefix_out: AtomicBool::new(false),
+            }),
+            (Some(keys), Some(values)) => {
+                let k_batch = keys.shape_at(0)?;
+                let v_batch = values.shape_at(0)?;
+                if k_batch != 1 || v_batch != 1 {
+                    return Err(Error::from_reason(format!(
+                        "KVCache::share_prefix requires batch=1, got keys={k_batch}, values={v_batch}"
+                    )));
+                }
+                if self.offset <= 0 {
+                    return Ok(Self {
+                        prefix_keys: None,
+                        prefix_values: None,
+                        prefix_len: 0,
+                        keys: None,
+                        values: None,
+                        offset: 0,
+                        step: 64,
+                        pending_rows: 0,
+                        shared_prefix_out: AtomicBool::new(false),
+                    });
+                }
+                let p = i64::from(self.offset);
+                let pk = if keys.shape_at(2)? == p {
+                    keys.clone()
+                } else {
+                    keys.slice_axis(2, 0, p)?
+                };
+                let pv = if values.shape_at(2)? == p {
+                    values.clone()
+                } else {
+                    values.slice_axis(2, 0, p)?
+                };
+                self.shared_prefix_out.store(true, Ordering::Release);
+                Ok(Self {
+                    prefix_keys: Some(pk),
+                    prefix_values: Some(pv),
+                    prefix_len: self.offset,
+                    keys: None,
+                    values: None,
+                    offset: 0,
+                    step: 64,
+                    pending_rows: 0,
+                    shared_prefix_out: AtomicBool::new(false),
+                })
+            }
+            _ => Err(Error::from_reason(
+                "KVCache::share_prefix found mismatched keys/values state",
+            )),
+        }
+    }
+
     /// Broadcast a batch-1 prefix cache `[1, Hkv, offset, D]` to `[batch, Hkv, offset, D]`.
     ///
     /// Returns an error if `batch < 1`, if only one of `keys`/`values` is populated,
@@ -947,13 +1379,75 @@ impl KVCache {
                     "KVCache::broadcast_batch requires batch in 1..=i32::MAX, got {batch}"
                 ))
             })?;
+        if self.prefix_len > 0 {
+            let (Some(pk), Some(pv)) = (&self.prefix_keys, &self.prefix_values) else {
+                return Err(Error::from_reason(
+                    "KVCache::broadcast_batch found missing prefix buffers while prefix_len > 0",
+                ));
+            };
+            let tile_or_copy = |buf: &MxArray| -> Result<MxArray> {
+                if batch == 1 {
+                    buf.deep_copy()
+                } else {
+                    MxArray::tile(buf, &[batch_i32, 1, 1, 1])
+                }
+            };
+            let pk_b = tile_or_copy(pk)?;
+            let pv_b = tile_or_copy(pv)?;
+            if self.offset <= 0 {
+                return Ok(Self {
+                    prefix_keys: None,
+                    prefix_values: None,
+                    prefix_len: 0,
+                    keys: Some(pk_b),
+                    values: Some(pv_b),
+                    offset: self.prefix_len,
+                    step: self.step,
+                    pending_rows: self.pending_rows,
+                    shared_prefix_out: AtomicBool::new(false),
+                });
+            }
+            let (Some(keys), Some(values)) = (&self.keys, &self.values) else {
+                return Err(Error::from_reason(
+                    "KVCache::broadcast_batch found missing suffix buffers while offset > 0",
+                ));
+            };
+            let k_batch = keys.shape_at(0)?;
+            let v_batch = values.shape_at(0)?;
+            if k_batch != 1 || v_batch != 1 {
+                return Err(Error::from_reason(format!(
+                    "KVCache::broadcast_batch requires batch=1, got keys={k_batch}, values={v_batch}"
+                )));
+            }
+            let total = self
+                .prefix_len
+                .checked_add(self.offset)
+                .ok_or_else(|| Error::from_reason("KVCache::broadcast_batch length overflow"))?;
+            let ks_b = tile_or_copy(&keys.slice_axis(2, 0, i64::from(self.offset))?)?;
+            let vs_b = tile_or_copy(&values.slice_axis(2, 0, i64::from(self.offset))?)?;
+            return Ok(Self {
+                prefix_keys: None,
+                prefix_values: None,
+                prefix_len: 0,
+                keys: Some(MxArray::concatenate(&pk_b, &ks_b, 2)?),
+                values: Some(MxArray::concatenate(&pv_b, &vs_b, 2)?),
+                offset: total,
+                step: self.step,
+                pending_rows: self.pending_rows,
+                shared_prefix_out: AtomicBool::new(false),
+            });
+        }
         match (&self.keys, &self.values) {
             (None, None) => Ok(Self {
+                prefix_keys: None,
+                prefix_values: None,
+                prefix_len: 0,
                 keys: None,
                 values: None,
                 offset: self.offset,
                 step: self.step,
                 pending_rows: self.pending_rows,
+                shared_prefix_out: AtomicBool::new(false),
             }),
             (Some(keys), Some(values)) => {
                 let k_batch = keys.shape_at(0)?;
@@ -965,11 +1459,15 @@ impl KVCache {
                 }
                 if self.offset <= 0 {
                     return Ok(Self {
+                        prefix_keys: None,
+                        prefix_values: None,
+                        prefix_len: 0,
                         keys: None,
                         values: None,
                         offset: 0,
                         step: self.step,
                         pending_rows: self.pending_rows,
+                        shared_prefix_out: AtomicBool::new(false),
                     });
                 }
                 let offset = i64::from(self.offset);
@@ -984,11 +1482,15 @@ impl KVCache {
                     )
                 };
                 Ok(Self {
+                    prefix_keys: None,
+                    prefix_values: None,
+                    prefix_len: 0,
                     keys: Some(new_k),
                     values: Some(new_v),
                     offset: self.offset,
                     step: self.step,
                     pending_rows: self.pending_rows,
+                    shared_prefix_out: AtomicBool::new(false),
                 })
             }
             _ => Err(Error::from_reason(
@@ -1016,6 +1518,7 @@ impl KVCache {
                 let new_v = values.take(indices, 0)?;
                 self.keys = Some(new_k);
                 self.values = Some(new_v);
+                self.shared_prefix_out.store(false, Ordering::Release);
                 Ok(())
             }
             _ => Err(Error::from_reason(
@@ -1042,6 +1545,29 @@ impl KVCache {
     }
 
     fn retain_recent_inner(&mut self, rows: usize) -> Result<()> {
+        let total = self.prefix_len.saturating_add(self.offset);
+        if rows >= total as usize {
+            return Ok(());
+        }
+        if self.prefix_len > 0 {
+            if rows <= self.offset as usize {
+                self.prefix_keys = None;
+                self.prefix_values = None;
+                self.prefix_len = 0;
+            } else {
+                let keep_prefix = (rows - self.offset as usize) as i64;
+                let start = i64::from(self.prefix_len) - keep_prefix;
+                let end = i64::from(self.prefix_len);
+                if let Some(pk) = &mut self.prefix_keys {
+                    *pk = pk.slice_axis(2, start, end)?;
+                }
+                if let Some(pv) = &mut self.prefix_values {
+                    *pv = pv.slice_axis(2, start, end)?;
+                }
+                self.prefix_len = keep_prefix as i32;
+                return Ok(());
+            }
+        }
         if rows >= self.offset as usize {
             return Ok(());
         }
@@ -1074,6 +1600,7 @@ impl KVCache {
             *buffer = Some(new_buf);
         }
         self.offset = keep as i32;
+        self.shared_prefix_out.store(false, Ordering::Release);
         Ok(())
     }
 
@@ -1093,6 +1620,7 @@ impl KVCache {
     }
 
     fn reserve_inner(&mut self, rows: i64) -> Result<()> {
+        let rows = rows - i64::from(self.prefix_len);
         if rows <= 0 {
             return Ok(());
         }
@@ -1108,7 +1636,7 @@ impl KVCache {
             self.pending_rows = self.pending_rows.max(target);
             return Ok(());
         };
-        if self.capacity()? >= rows {
+        if self.suffix_capacity()? >= rows {
             return Ok(());
         }
         let values = self
@@ -1132,17 +1660,16 @@ impl KVCache {
         self.append_rows(Some(self.offset as i64), new_k, new_v)
     }
 
-    /// Rows the key buffer can hold without growing (0 before the first
-    /// allocation).
-    #[cfg(not(feature = "test-hooks"))]
-    pub(crate) fn capacity(&self) -> Result<i64> {
+    fn suffix_capacity(&self) -> Result<i64> {
         self.keys.as_ref().map_or(Ok(0), |keys| keys.shape_at(2))
     }
 
+    /// Rows the key buffer can hold without growing (0 before the first
+    /// allocation).
     #[cfg(feature = "test-hooks")]
     #[doc(hidden)]
     pub fn capacity(&self) -> Result<i64> {
-        self.keys.as_ref().map_or(Ok(0), |keys| keys.shape_at(2))
+        Ok(i64::from(self.prefix_len) + self.suffix_capacity()?)
     }
 
     /// Pending row reservation recorded by [`Self::reserve`] before the first
@@ -1168,11 +1695,13 @@ impl KVCache {
             }
             self.keys = Some(new_k);
             self.values = Some(new_v);
+            self.shared_prefix_out.store(false, Ordering::Release);
             return Ok(());
         };
         if keep_rows == Some(0) {
             self.keys = Some(new_k);
             self.values = Some(new_v);
+            self.shared_prefix_out.store(false, Ordering::Release);
             return Ok(());
         }
         let keep = |cached: &MxArray| -> Result<MxArray> {
@@ -1186,20 +1715,43 @@ impl KVCache {
         let new_values = MxArray::concatenate(&kept_values, &new_v, 2)?;
         self.keys = Some(new_keys);
         self.values = Some(new_values);
+        self.shared_prefix_out.store(false, Ordering::Release);
         Ok(())
     }
 
-    /// Returns the current offset (number of cached tokens).
+    /// Returns the current offset (total logical number of cached tokens,
+    /// including any shared prefix).
     pub fn get_offset(&self) -> i32 {
-        self.offset
+        self.prefix_len + self.offset
     }
 
-    /// Get a reference to the cached keys.
+    /// Whether this cache holds an immutable shared prefix (`prefix_len > 0`).
+    pub(crate) fn has_shared_prefix(&self) -> bool {
+        self.prefix_len > 0
+    }
+
+    /// Number of tokens in the immutable shared prefix (0 when contiguous).
+    #[allow(dead_code)]
+    pub fn prefix_len(&self) -> i32 {
+        self.prefix_len
+    }
+
+    /// Get a reference to the immutable shared prefix keys, if any.
+    pub fn prefix_keys_ref(&self) -> Option<&MxArray> {
+        self.prefix_keys.as_ref()
+    }
+
+    /// Get a reference to the immutable shared prefix values, if any.
+    pub fn prefix_values_ref(&self) -> Option<&MxArray> {
+        self.prefix_values.as_ref()
+    }
+
+    /// Get a reference to the cached keys (suffix buffer when shared-prefix is active).
     pub fn keys_ref(&self) -> Option<&MxArray> {
         self.keys.as_ref()
     }
 
-    /// Get a reference to the cached values.
+    /// Get a reference to the cached values (suffix buffer when shared-prefix is active).
     pub fn values_ref(&self) -> Option<&MxArray> {
         self.values.as_ref()
     }
@@ -1241,12 +1793,32 @@ impl KVCache {
     /// This doesn't actually deallocate memory - it just updates the offset.
     /// The next `update_and_fetch` call will overwrite the trimmed data in-place.
     pub fn trim(&mut self, new_len: i32) {
-        if new_len < 0 {
+        if new_len <= 0 {
+            self.prefix_keys = None;
+            self.prefix_values = None;
+            self.prefix_len = 0;
             self.offset = 0;
+        } else if self.prefix_len > 0 {
+            if new_len < self.prefix_len {
+                if let Some(pk) = &mut self.prefix_keys
+                    && let Ok(sliced) = pk.slice_axis(2, 0, i64::from(new_len))
+                {
+                    *pk = sliced;
+                }
+                if let Some(pv) = &mut self.prefix_values
+                    && let Ok(sliced) = pv.slice_axis(2, 0, i64::from(new_len))
+                {
+                    *pv = sliced;
+                }
+                self.prefix_len = new_len;
+                self.offset = 0;
+            } else if new_len < self.prefix_len + self.offset {
+                self.offset = new_len - self.prefix_len;
+            }
         } else if new_len < self.offset {
             self.offset = new_len;
         }
-        // If new_len >= offset, do nothing (can't grow via trim)
+        // If new_len >= total offset, do nothing (can't grow via trim)
     }
 
     /// Compact accepted speculative tree rows from `base_offset + accepted_nodes[r]`
@@ -1286,9 +1858,11 @@ impl KVCache {
         is_contiguous_prefix: bool,
         accepted_i32: Option<&MxArray>,
     ) -> Result<()> {
-        if base_offset < 0 {
+        let total_offset = self.prefix_len + self.offset;
+        if base_offset < self.prefix_len {
             return Err(Error::from_reason(format!(
-                "KVCache::compact_tree_rows: negative base_offset {base_offset}"
+                "KVCache::compact_tree_rows: base_offset {base_offset} < prefix_len {}",
+                self.prefix_len
             )));
         }
         if accepted_nodes.len() > 16 {
@@ -1301,10 +1875,9 @@ impl KVCache {
         let target = base_offset
             .checked_add(keep)
             .ok_or_else(|| Error::from_reason("KVCache::compact_tree_rows: frontier overflow"))?;
-        if target > self.offset {
+        if target > total_offset {
             return Err(Error::from_reason(format!(
-                "KVCache::compact_tree_rows: frontier {target} exceeds cache offset {}",
-                self.offset
+                "KVCache::compact_tree_rows: frontier {target} exceeds cache offset {total_offset}",
             )));
         }
         for (idx, &node) in accepted_nodes.iter().enumerate() {
@@ -1321,10 +1894,9 @@ impl KVCache {
             let src = base_offset
                 .checked_add(node as i32)
                 .ok_or_else(|| Error::from_reason("KVCache::compact_tree_rows: row overflow"))?;
-            if src >= self.offset {
+            if src >= total_offset {
                 return Err(Error::from_reason(format!(
-                    "KVCache::compact_tree_rows: source row {src} >= cache offset {}",
-                    self.offset
+                    "KVCache::compact_tree_rows: source row {src} >= cache offset {total_offset}",
                 )));
             }
         }
@@ -1333,6 +1905,9 @@ impl KVCache {
             return Ok(());
         }
 
+        self.detach_shared_buffers_if_needed()?;
+        let local_base = base_offset - self.prefix_len;
+        let local_target = target - self.prefix_len;
         let (Some(k_cache), Some(v_cache)) = (&self.keys, &self.values) else {
             return Err(Error::from_reason(
                 "KVCache::compact_tree_rows: cache buffers missing",
@@ -1348,19 +1923,19 @@ impl KVCache {
             }
         };
         if let Some((new_k, new_v)) =
-            crate::kernels::kv::kv_compact_rows(k_cache, v_cache, base_offset, idx_ref)?
+            crate::kernels::kv::kv_compact_rows(k_cache, v_cache, local_base, idx_ref)?
         {
             self.keys = Some(new_k);
             self.values = Some(new_v);
-            self.offset = target;
+            self.offset = local_target;
             return Ok(());
         }
 
         // Non-CUDA fallback: gather all accepted rows first (avoiding any
-        // overlap hazard), then write them into `base_offset..target`.
+        // overlap hazard), then write them into `local_base..local_target`.
         let abs_indices: Vec<i32> = accepted_nodes
             .iter()
-            .map(|&n| base_offset + n as i32)
+            .map(|&n| local_base + n as i32)
             .collect();
         let abs_arr = MxArray::from_int32(&abs_indices, &[abs_indices.len() as i64])?;
         let gathered_k = k_cache.take(&abs_arr, 2)?;
@@ -1368,20 +1943,20 @@ impl KVCache {
         if let Some(cached_keys) = self.keys.as_mut() {
             cached_keys.slice_assign_axis_inplace(
                 2,
-                i64::from(base_offset),
-                i64::from(target),
+                i64::from(local_base),
+                i64::from(local_target),
                 &gathered_k,
             )?;
         }
         if let Some(cached_values) = self.values.as_mut() {
             cached_values.slice_assign_axis_inplace(
                 2,
-                i64::from(base_offset),
-                i64::from(target),
+                i64::from(local_base),
+                i64::from(local_target),
                 &gathered_v,
             )?;
         }
-        self.offset = target;
+        self.offset = local_target;
         Ok(())
     }
 }

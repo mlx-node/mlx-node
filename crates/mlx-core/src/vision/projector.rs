@@ -79,22 +79,25 @@ impl SpatialProjector {
                 ),
             ));
         }
-        let num_images = grid_shape[0];
+        let num_images = grid_shape[0] as usize;
+        if num_images == 0 {
+            return Err(Error::new(
+                Status::InvalidArg,
+                "grid_thw must contain at least one image",
+            ));
+        }
 
         // Get grid values
         let grid_data = grid_thw.to_int32()?;
+        let merge = self.spatial_merge_size as i64;
 
-        // Process each image and collect results
-        let mut processed_features: Vec<MxArray> = Vec::new();
-        let mut start_idx = 0i64;
-
-        for img_idx in 0..num_images as usize {
+        // Validate grid dimensions up front and compute total patch rows.
+        let mut total_patches = 0i64;
+        for img_idx in 0..num_images {
             let t = grid_data[img_idx * 3] as i64;
             let h = grid_data[img_idx * 3 + 1] as i64;
             let w = grid_data[img_idx * 3 + 2] as i64;
 
-            // Validate h and w are divisible by spatial_merge_size
-            let merge = self.spatial_merge_size as i64;
             if h % merge != 0 {
                 return Err(Error::new(
                     Status::InvalidArg,
@@ -113,27 +116,45 @@ impl SpatialProjector {
                     ),
                 ));
             }
+            total_patches += t * h * w;
+        }
+
+        // `pre_norm` (LayerNorm) is strictly row-wise across the last axis, so
+        // hoist it once over all patch rows instead of running K separate norms.
+        let x_rows = x.shape()?[0];
+        let x_for_norm = if x_rows == total_patches {
+            x.clone()
+        } else {
+            x.slice_axis(0, 0, total_patches)?
+        };
+        let x_normed = self.pre_norm.forward(&x_for_norm)?;
+        let dim = x_normed.shape()?[1];
+        let merged_dim = merge * merge * dim;
+
+        // Merge each image's spatial patches and collect into one contiguous batch.
+        let mut merged_parts: Vec<MxArray> = Vec::with_capacity(num_images);
+        let mut start_idx = 0i64;
+
+        for img_idx in 0..num_images {
+            let t = grid_data[img_idx * 3] as i64;
+            let h = grid_data[img_idx * 3 + 1] as i64;
+            let w = grid_data[img_idx * 3 + 2] as i64;
 
             let num_patches = t * h * w;
             let end_idx = start_idx + num_patches;
 
-            // Extract features for this image: [num_patches, dim]
-            let x_img = x.slice_axis(0, start_idx, end_idx)?;
+            let x_img = if num_images == 1 {
+                x_normed.clone()
+            } else {
+                x_normed.slice_axis(0, start_idx, end_idx)?
+            };
 
-            // Apply pre-norm
-            let x_normed = self.pre_norm.forward(&x_img)?;
-
-            // Get feature dimension
-            let dim = x_normed.shape()?[1];
-
-            // Compute merged grid size
-            let merge = self.spatial_merge_size as i64;
             let h_block = h / merge;
             let w_block = w / merge;
 
             // Reshape for spatial merge:
             // [t*h*w, d] -> [t, h_block, merge, w_block, merge, d]
-            let x_reshaped = x_normed.reshape(&[t, h_block, merge, w_block, merge, dim])?;
+            let x_reshaped = x_img.reshape(&[t, h_block, merge, w_block, merge, dim])?;
 
             // Transpose to group merge dimensions together:
             // [t, h_block, w_block, merge, merge, d]
@@ -142,25 +163,23 @@ impl SpatialProjector {
             // Flatten merged patches:
             // [t * h_block * w_block, merge * merge * d]
             let merged_patches = t * h_block * w_block;
-            let merged_dim = merge * merge * dim;
             let x_flat = x_transposed.reshape(&[merged_patches, merged_dim])?;
 
-            // Apply MLP: linear_1 -> GELU -> linear_2
-            let hidden = self.linear_1.forward(&x_flat)?;
-            let activated = Activations::gelu(&hidden)?;
-            let output = self.linear_2.forward(&activated)?;
-
-            processed_features.push(output);
+            merged_parts.push(x_flat);
             start_idx = end_idx;
         }
 
-        // Concatenate all processed features
-        if processed_features.len() == 1 {
-            Ok(processed_features.remove(0))
+        // Concatenate all merged patches and run ONE MLP pass (linear_1 -> GELU -> linear_2)
+        // across all images instead of K separate GEMM pairs.
+        let all_merged = if merged_parts.len() == 1 {
+            merged_parts.remove(0)
         } else {
-            let refs: Vec<&MxArray> = processed_features.iter().collect();
-            MxArray::concatenate_many(refs, Some(0))
-        }
+            let refs: Vec<&MxArray> = merged_parts.iter().collect();
+            MxArray::concatenate_many(refs, Some(0))?
+        };
+        let hidden = self.linear_1.forward(&all_merged)?;
+        let activated = Activations::gelu(&hidden)?;
+        self.linear_2.forward(&activated)
     }
 
     /// Get the pre-norm LayerNorm

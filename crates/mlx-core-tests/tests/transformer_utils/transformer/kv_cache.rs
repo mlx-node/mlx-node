@@ -1073,3 +1073,319 @@ fn retain_recent_compact_and_fork_with_extra_capacity() -> Result<()> {
     assert_eq!(forked.capacity()?, 0);
     Ok(())
 }
+
+/// Regression test: mutating a source `KVCache` after `share_prefix` (via `trim`
+/// + `update_and_fetch`, `trim` + `qk_norm_rope_update_and_fetch_positions`, or
+/// `reset_keep_capacity` + refill within existing capacity) must copy-on-write
+/// detach the source buffers so the shared prefix retains its original bytes.
+#[test]
+fn share_prefix_survives_source_trim_and_refill() -> Result<()> {
+    let (b, hq, hkv, d) = (1i64, 4i64, 2i64, 64i64);
+    let prefix_len = 12i64;
+    let mut src = KVCache::new(); // default step = 256 (> 12) so refills stay in capacity
+    let k0 = rand_bf16(&[b, hkv, prefix_len, d]);
+    let v0 = rand_bf16(&[b, hkv, prefix_len, d]);
+    src.update_and_fetch(&k0, &v0)?;
+    MxArray::eval_arrays(&[src.keys_ref().unwrap(), src.values_ref().unwrap()])?;
+
+    let orig_k = k0.deep_copy()?;
+    let orig_v = v0.deep_copy()?;
+    MxArray::eval_arrays(&[&orig_k, &orig_v])?;
+
+    // 1. `share_prefix` -> `trim` + `update_and_fetch` in existing capacity.
+    let shared_a = src.share_prefix(2)?;
+    assert_eq!(shared_a.get_offset(), prefix_len as i32);
+    src.trim(4);
+    let fill_k = rand_bf16(&[b, hkv, 8, d]);
+    let fill_v = rand_bf16(&[b, hkv, 8, d]);
+    let (refilled_k, refilled_v) = src.update_and_fetch(&fill_k, &fill_v)?;
+    MxArray::eval_arrays(&[&refilled_k, &refilled_v])?;
+
+    let pk_a = shared_a.prefix_keys_ref().expect("shared_a prefix_k");
+    let pv_a = shared_a.prefix_values_ref().expect("shared_a prefix_v");
+    assert!(
+        bits_equal(pk_a, &orig_k),
+        "shared prefix keys were overwritten after source trim + update_and_fetch"
+    );
+    assert!(
+        bits_equal(pv_a, &orig_v),
+        "shared prefix values were overwritten after source trim + update_and_fetch"
+    );
+    assert!(bits_equal(&refilled_k.slice_axis(2, 4, 12)?, &fill_k));
+    assert!(bits_equal(&refilled_v.slice_axis(2, 4, 12)?, &fill_v));
+
+    // 2. `share_prefix` -> `trim` + `qk_norm_rope_update_and_fetch_positions` (CUDA in-place path).
+    let snap_k2 = refilled_k.deep_copy()?;
+    let snap_v2 = refilled_v.deep_copy()?;
+    MxArray::eval_arrays(&[&snap_k2, &snap_v2])?;
+    let shared_b = src.share_prefix(2)?;
+    src.trim(2);
+    let q_in = rand_bf16(&[b, 8, hq, d]);
+    let k_in = rand_bf16(&[b, 8, hkv, d]);
+    let v_in = rand_bf16(&[b, 8, hkv, d]);
+    let qw = MxArray::ones(&[d], Some(DType::BFloat16))?;
+    let kw = MxArray::ones(&[d], Some(DType::BFloat16))?;
+    let pos_vals: Vec<i32> = (2..10).collect();
+    let positions = MxArray::from_int32(&pos_vals, &[b, 8])?;
+    if let Some((_q_out, k_after, v_after)) = src.qk_norm_rope_update_and_fetch_positions(
+        &q_in, &k_in, &v_in, &qw, &kw, &positions, 1e-6, 32, 10000.0, 1.0, false,
+    )? {
+        MxArray::eval_arrays(&[&k_after, &v_after])?;
+    } else {
+        // Non-CUDA fallback still exercises copy-on-write on the second share.
+        let k_t = k_in.transpose(Some(&[0, 2, 1, 3]))?;
+        let v_t = v_in.transpose(Some(&[0, 2, 1, 3]))?;
+        let (k_after, v_after) = src.update_and_fetch(&k_t, &v_t)?;
+        MxArray::eval_arrays(&[&k_after, &v_after])?;
+    }
+    let pk_b = shared_b.prefix_keys_ref().expect("shared_b prefix_k");
+    let pv_b = shared_b.prefix_values_ref().expect("shared_b prefix_v");
+    assert!(
+        bits_equal(pk_b, &snap_k2),
+        "shared prefix keys were overwritten after source trim + qk_norm_rope_update_and_fetch_positions"
+    );
+    assert!(
+        bits_equal(pv_b, &snap_v2),
+        "shared prefix values were overwritten after source trim + qk_norm_rope_update_and_fetch_positions"
+    );
+
+    // 3. `share_prefix` -> `reset_keep_capacity` + refill within retained buffer.
+    let cur_len = i64::from(src.get_offset());
+    let snap_k3 = src
+        .keys_ref()
+        .unwrap()
+        .slice_axis(2, 0, cur_len)?
+        .deep_copy()?;
+    let snap_v3 = src
+        .values_ref()
+        .unwrap()
+        .slice_axis(2, 0, cur_len)?
+        .deep_copy()?;
+    MxArray::eval_arrays(&[&snap_k3, &snap_v3])?;
+    let shared_c = src.share_prefix(2)?;
+    src.reset_keep_capacity();
+    let fill_k3 = rand_bf16(&[b, hkv, cur_len, d]);
+    let fill_v3 = rand_bf16(&[b, hkv, cur_len, d]);
+    let (k3_after, v3_after) = src.update_and_fetch(&fill_k3, &fill_v3)?;
+    MxArray::eval_arrays(&[&k3_after, &v3_after])?;
+    assert!(
+        bits_equal(shared_c.prefix_keys_ref().unwrap(), &snap_k3),
+        "shared prefix keys were overwritten after reset_keep_capacity + refill"
+    );
+    assert!(
+        bits_equal(shared_c.prefix_values_ref().unwrap(), &snap_v3),
+        "shared prefix values were overwritten after reset_keep_capacity + refill"
+    );
+    Ok(())
+}
+
+/// Regression test: CUDA shared-prefix SDPA (`sdpa_few_shared_prefix` and
+/// `sdpa_prefill_d256_shared_prefix`) must honor `false` mask entries inside
+/// BOTH complete prefix tiles (`[0..32)`) and partial prefix tiles (`[32..P)`),
+/// matching contiguous SDPA reference output.
+#[test]
+fn cuda_shared_prefix_sdpa_respects_prefix_mask_bits() -> Result<()> {
+    if !unsafe { mlx_sys::mlx_cuda_is_available() } {
+        return Ok(());
+    }
+    use mlx_core::array::attention::scaled_dot_product_attention;
+    use mlx_core::kernels::attention::{sdpa_few_shared_prefix, sdpa_prefill_d256_shared_prefix};
+    use mlx_core::nn::Activations;
+
+    let (b, hq, hkv, d) = (2i64, 8i64, 2i64, 256i64);
+    let gqa = hq / hkv;
+    let p_len = 40i64; // 1 complete tile [0..32) + 1 partial tile [32..40)
+    let s_len = 16i64;
+    let k_total = p_len + s_len;
+    let scale = (d as f32).powf(-0.5);
+
+    let k_pre = rand_bf16(&[1, hkv, p_len, d]);
+    let v_pre = rand_bf16(&[1, hkv, p_len, d]);
+    let k_suf = rand_bf16(&[b, hkv, s_len, d]);
+    let v_suf = rand_bf16(&[b, hkv, s_len, d]);
+
+    let k_pre_tiled = MxArray::tile(&k_pre, &[b as i32, 1, 1, 1])?;
+    let v_pre_tiled = MxArray::tile(&v_pre, &[b as i32, 1, 1, 1])?;
+    let k_full = MxArray::concatenate(&k_pre_tiled, &k_suf, 2)?;
+    let v_full = MxArray::concatenate(&v_pre_tiled, &v_suf, 2)?;
+
+    // Validity mask [B, 1, 1, K_total] with `false` bits in complete prefix tile
+    // (row 0 col 5; row 1 entire first tile 0..32!), partial prefix tile
+    // (row 0 col 35; row 1 col 37), and suffix tile (row 0 col 42; row 1 col 44).
+    let mut valid_u8 = vec![1u8; (b * k_total) as usize];
+    valid_u8[5] = 0; // row 0, complete prefix tile
+    valid_u8[35] = 0; // row 0, partial prefix tile
+    valid_u8[42] = 0; // row 0, suffix tile
+    for c in 0..32usize {
+        valid_u8[k_total as usize + c] = 0; // row 1, entire complete prefix tile masked
+    }
+    valid_u8[k_total as usize + 37] = 0; // row 1, partial prefix tile
+    valid_u8[k_total as usize + 44] = 0; // row 1, suffix tile
+    let zero_u8 = MxArray::from_uint8(&[0], &[1])?;
+    let valid_mask = MxArray::from_uint8(&valid_u8, &[b, 1, 1, k_total])?.not_equal(&zero_u8)?;
+
+    let max_abs_diff = |a: &MxArray, b_arr: &MxArray| -> Result<f32> {
+        let af = a.astype(DType::Float32)?.to_float32()?;
+        let bf = b_arr.astype(DType::Float32)?.to_float32()?;
+        assert_eq!(af.len(), bf.len());
+        let mut max_d = 0.0f32;
+        for (&x, &y) in af.iter().zip(bf.iter()) {
+            assert!(
+                x.is_finite() && y.is_finite(),
+                "non-finite SDPA output: {x} vs {y}"
+            );
+            max_d = max_d.max((x - y).abs());
+        }
+        Ok(max_d)
+    };
+
+    // 1. `sdpa_few_shared_prefix` (Q=1 and Q=4, MASK_MODE=2, ungated + gated).
+    for q_len in [1i64, 4i64] {
+        let q = rand_bf16(&[b, hq, q_len, d]);
+        let gate = rand_bf16(&[b, q_len, hq * d]);
+        let ref_out = scaled_dot_product_attention(
+            &q,
+            &k_full,
+            &v_full,
+            f64::from(scale),
+            Some(&valid_mask),
+        )?;
+        let got_ungated = sdpa_few_shared_prefix(
+            &q,
+            &k_pre,
+            &v_pre,
+            &k_suf,
+            &v_suf,
+            None,
+            Some(&valid_mask),
+            d,
+            gqa,
+            q_len,
+            scale,
+            false,
+        )?
+        .expect("sdpa_few_shared_prefix ungated should dispatch on CUDA");
+        let diff_u = max_abs_diff(&got_ungated, &ref_out)?;
+        assert!(
+            diff_u < 5e-2,
+            "sdpa_few_shared_prefix ungated Q={q_len} mismatch vs contiguous ref: max_diff={diff_u}"
+        );
+
+        let ref_bthd = ref_out
+            .transpose(Some(&[0, 2, 1, 3]))?
+            .reshape(&[b, q_len, hq * d])?;
+        let ref_gated = Activations::sigmoid_mul_compiled(&gate, &ref_bthd)?;
+        let got_gated = sdpa_few_shared_prefix(
+            &q,
+            &k_pre,
+            &v_pre,
+            &k_suf,
+            &v_suf,
+            Some(&gate),
+            Some(&valid_mask),
+            d,
+            gqa,
+            q_len,
+            scale,
+            false,
+        )?
+        .expect("sdpa_few_shared_prefix gated should dispatch on CUDA");
+        let diff_g = max_abs_diff(&got_gated, &ref_gated)?;
+        assert!(
+            diff_g < 5e-2,
+            "sdpa_few_shared_prefix gated Q={q_len} mismatch vs contiguous ref: max_diff={diff_g}"
+        );
+
+        // Mutation check: masked output must noticeably differ from unmasked output.
+        let unmasked = sdpa_few_shared_prefix(
+            &q, &k_pre, &v_pre, &k_suf, &v_suf, None, None, d, gqa, q_len, scale, false,
+        )?
+        .expect("sdpa_few_shared_prefix unmasked should dispatch on CUDA");
+        let diff_vs_unmasked = max_abs_diff(&got_ungated, &unmasked)?;
+        assert!(
+            diff_vs_unmasked > 1e-2,
+            "prefix mask had no effect on sdpa_few_shared_prefix Q={q_len} (diff={diff_vs_unmasked})"
+        );
+    }
+
+    // 2. `sdpa_prefill_d256_shared_prefix` (Q=16, both Full mask MASK_MODE=1 and CausalValid MASK_MODE=3).
+    let q_pre = rand_bf16(&[b, hq, s_len, d]);
+    let gate_pre = rand_bf16(&[b, s_len, hq * d]);
+
+    // 2a. Full explicit 4D bool mask (`is_causal = false`, MASK_MODE = 1).
+    let full_mask = MxArray::tile(&valid_mask, &[1, 1, s_len as i32, 1])?;
+    let ref_full =
+        scaled_dot_product_attention(&q_pre, &k_full, &v_full, f64::from(scale), Some(&full_mask))?;
+    let ref_full_gated = Activations::sigmoid_mul_compiled(
+        &gate_pre,
+        &ref_full
+            .transpose(Some(&[0, 2, 1, 3]))?
+            .reshape(&[b, s_len, hq * d])?,
+    )?;
+    let got_full_gated = sdpa_prefill_d256_shared_prefix(
+        &q_pre,
+        &k_pre,
+        &v_pre,
+        &k_suf,
+        &v_suf,
+        Some(&gate_pre),
+        Some(&full_mask),
+        d,
+        s_len,
+        scale,
+        false,
+    )?
+    .expect("sdpa_prefill_d256_shared_prefix MASK_MODE=1 should dispatch on CUDA");
+    let diff_full = max_abs_diff(&got_full_gated, &ref_full_gated)?;
+    assert!(
+        diff_full < 5e-2,
+        "sdpa_prefill_d256_shared_prefix MASK_MODE=1 mismatch: max_diff={diff_full}"
+    );
+
+    // 2b. CausalValid 1D bool mask (`is_causal = true`, MASK_MODE = 3).
+    let key_idx = MxArray::arange(0.0, k_total as f64, Some(1.0), Some(DType::Int32))?
+        .reshape(&[1, 1, 1, k_total])?;
+    let row_idx = MxArray::arange(
+        (k_total - s_len) as f64,
+        k_total as f64,
+        Some(1.0),
+        Some(DType::Int32),
+    )?
+    .reshape(&[1, 1, s_len, 1])?;
+    let causal_valid_ref = key_idx
+        .less_equal(&row_idx)?
+        .logical_and(&valid_mask.logical_or(&key_idx.equal(&row_idx)?)?)?;
+    let ref_cv = scaled_dot_product_attention(
+        &q_pre,
+        &k_full,
+        &v_full,
+        f64::from(scale),
+        Some(&causal_valid_ref),
+    )?;
+    let ref_cv_gated = Activations::sigmoid_mul_compiled(
+        &gate_pre,
+        &ref_cv
+            .transpose(Some(&[0, 2, 1, 3]))?
+            .reshape(&[b, s_len, hq * d])?,
+    )?;
+    let got_cv_gated = sdpa_prefill_d256_shared_prefix(
+        &q_pre,
+        &k_pre,
+        &v_pre,
+        &k_suf,
+        &v_suf,
+        Some(&gate_pre),
+        Some(&valid_mask),
+        d,
+        s_len,
+        scale,
+        true,
+    )?
+    .expect("sdpa_prefill_d256_shared_prefix MASK_MODE=3 should dispatch on CUDA");
+    let diff_cv = max_abs_diff(&got_cv_gated, &ref_cv_gated)?;
+    assert!(
+        diff_cv < 5e-2,
+        "sdpa_prefill_d256_shared_prefix MASK_MODE=3 mismatch: max_diff={diff_cv}"
+    );
+    Ok(())
+}
