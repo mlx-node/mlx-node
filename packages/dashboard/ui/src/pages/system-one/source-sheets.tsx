@@ -72,6 +72,7 @@ function ImageSheet({
   const [size, setSize] = useState<{ width: number; height: number } | null>(null);
   const quarter = item.rotation === 90 || item.rotation === 270;
   const aspect = size === null ? 4 / 3 : quarter ? size.height / size.width : size.width / size.height;
+  const shownWidth = size === null ? null : quarter ? size.height : size.width;
 
   return (
     <figure className={styles.mediaSheet}>
@@ -80,7 +81,13 @@ function ImageSheet({
         scanning={scanning}
         index={index}
         className={styles.pictureFrame}
-        style={{ '--aspect': aspect, '--turn': `${String(item.rotation)}deg` } as CSSProperties}
+        style={
+          {
+            '--aspect': aspect,
+            '--turn': `${String(item.rotation)}deg`,
+            '--natural-w': shownWidth === null ? undefined : `${String(shownWidth)}px`,
+          } as CSSProperties
+        }
       >
         <img
           src={item.dataUrl}

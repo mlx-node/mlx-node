@@ -3,6 +3,7 @@
   flex-direction: column;
   gap: var(--space-4);
   min-width: 0;
+  container: s1-batch / inline-size;
 }
 
 .tooltipWrap {
@@ -109,7 +110,7 @@
   flex-wrap: wrap;
   align-items: center;
   gap: var(--space-2);
-  flex: none;
+  flex: 0 1 auto;
 }
 
 .policyRow {
@@ -226,13 +227,38 @@
   min-width: 0;
 }
 
+/*
+ * The actions keep one place whatever the cases add to either side (Clear, the primary field): a row of their own,
+ * or, when the batch is wide enough, the top right while the filters wrap beside them.
+ */
+.toolbarRight {
+  flex-basis: 100%;
+}
+
+@container s1-batch (min-width: 1000px) {
+  .toolbar {
+    flex-wrap: nowrap;
+    align-items: baseline;
+  }
+
+  .toolbarLeft {
+    flex: 1 1 0;
+  }
+
+  .toolbarRight {
+    flex: none;
+  }
+}
+
+/* Half the height of one row (26px pill, 3px padding, 1px border): a pill on one row, round corners when it wraps. */
 .filterPills {
   display: inline-flex;
+  flex-wrap: wrap;
   align-items: center;
   gap: 4px;
   padding: 3px;
   border: 1px solid var(--border);
-  border-radius: var(--radius-pill);
+  border-radius: 17px;
   background: var(--surface);
 }
 
@@ -249,6 +275,7 @@
   font: inherit;
   font-size: var(--text-xs);
   font-weight: 500;
+  white-space: nowrap;
   cursor: pointer;
   transition:
     background-color var(--duration-fast) var(--ease-standard),
@@ -546,7 +573,7 @@
 }
 
 .table thead th {
-  padding: 10px 12px;
+  padding: 10px 8px;
   border-bottom: 1px solid var(--border);
   background: color-mix(in oklab, var(--surface-muted) 65%, var(--surface));
   color: var(--text-secondary);
@@ -557,9 +584,17 @@
 }
 
 .table tbody td {
-  padding: 10px 12px;
+  padding: 10px 8px;
   border-bottom: 1px solid var(--border-subtle);
   vertical-align: top;
+}
+
+.table tr > :first-child {
+  padding-left: 12px;
+}
+
+.table tr > :last-child {
+  padding-right: 12px;
 }
 
 .table tbody tr:last-child td {
@@ -595,31 +630,51 @@
   box-shadow: inset 2px 0 0 var(--accent);
 }
 
+/*
+ * The case column gives way first, its texts cut, so a few answer columns fit a 1024px window. Narrower, the table
+ * scrolls sideways anyway, so the case column keeps room for its label.
+ */
 .colIndex {
-  width: 56px;
+  width: 44px;
 }
 
-.colCase {
-  min-width: 220px;
+.colCase,
+.cellCase {
+  min-width: 100px;
   max-width: 320px;
 }
 
+@container s1-batch (max-width: 739px) {
+  .colCase,
+  .cellCase {
+    min-width: 220px;
+  }
+}
+
 .colAnswer {
-  min-width: 150px;
+  min-width: 88px;
   max-width: 240px;
 }
 
 .colExpected {
-  min-width: 148px;
-  width: 164px;
+  min-width: 96px;
+  width: 128px;
 }
 
 .colActions {
-  width: 104px;
+  width: 1%;
   text-align: right;
 }
 
+/* In a squeezed column the primary tag drops below the name instead of widening the table. */
 .colHeadInner {
+  display: inline-flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 4px 6px;
+}
+
+.colHeadLabel {
   display: inline-flex;
   align-items: center;
   gap: 6px;
@@ -699,11 +754,6 @@
 }
 
 /* Case / Input Cell */
-.cellCase {
-  min-width: 220px;
-  max-width: 320px;
-}
-
 .caseCell {
   display: grid;
   gap: 4px;
@@ -825,7 +875,7 @@
 
 /* Answer Cells */
 .cellAnswer {
-  min-width: 145px;
+  min-width: 88px;
   max-width: 240px;
 }
 
@@ -868,7 +918,7 @@
 
 /* Expected Cell */
 .cellExpected {
-  min-width: 148px;
+  min-width: 96px;
 }
 
 .expectedWrap {
@@ -1076,11 +1126,8 @@
 }
 
 .summaryHint {
-  overflow: hidden;
   font-size: var(--text-xs);
   color: var(--text-muted);
-  text-overflow: ellipsis;
-  white-space: nowrap;
 }
 
 @media (max-width: 720px) {

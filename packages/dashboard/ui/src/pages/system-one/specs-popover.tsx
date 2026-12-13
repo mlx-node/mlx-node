@@ -1,5 +1,5 @@
 import { BookOpen, ChevronDown, Trash2 } from 'lucide-react';
-import { type FormEvent, type ReactElement, useMemo, useState } from 'react';
+import { type FormEvent, type ReactElement, type Ref, useMemo, useState } from 'react';
 
 import { CompactField } from '../../components/arc-x/compact-field/compact-field';
 import { IconButton } from '../../components/arc-x/icon-button/icon-button';
@@ -13,6 +13,8 @@ import styles from './system-one.module.css';
 export interface SpecsPopoverProps {
   open: boolean;
   onOpenChange: (open: boolean) => void;
+  /** The Specs button the popover hangs from. */
+  triggerRef?: Ref<HTMLButtonElement>;
   mode: SystemOneMode;
   presets: readonly SystemOnePreset[];
   savedSpecs: readonly SavedSpec[];
@@ -36,6 +38,7 @@ function specCountLabel(spec: SavedSpec): string {
 export function SpecsPopover({
   open,
   onOpenChange,
+  triggerRef,
   mode,
   presets,
   savedSpecs,
@@ -68,7 +71,7 @@ export function SpecsPopover({
   return (
     <Popover open={open} onOpenChange={onOpenChange}>
       <PopoverTrigger asChild>
-        <Button type="button" variant="secondary" size="sm">
+        <Button ref={triggerRef} type="button" variant="secondary" size="sm">
           <BookOpen size={14} strokeWidth={1.75} aria-hidden="true" />
           {savedSpecs.length > 0 ? `Specs (${String(savedSpecs.length)})` : 'Specs'}
           <ChevronDown size={13} strokeWidth={1.75} aria-hidden="true" />

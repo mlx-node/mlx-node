@@ -259,6 +259,7 @@
 
 .inlineEditor {
   display: grid;
+  grid-template-columns: minmax(0, 1fr);
   gap: var(--space-3-5);
   margin: 4px 0 14px;
   padding: 14px 16px;
@@ -275,6 +276,7 @@
 
 .editorFooter {
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
   justify-content: space-between;
   gap: var(--space-2);
@@ -284,6 +286,7 @@
 
 .editorMoveGroup {
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
   gap: var(--space-1);
 }
@@ -376,9 +379,22 @@
 
 .subToolbarActions {
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
+  justify-content: flex-end;
   gap: var(--space-2);
   margin-left: auto;
+}
+
+/* Side by side, the code formats and their copy action keep one row: the format control scrolls inside itself. */
+@container s1-frame (min-width: 960px) {
+  .codeToolbar {
+    flex-wrap: nowrap;
+  }
+
+  .codeToolbar > .subToolbarActions {
+    flex: none;
+  }
 }
 
 .rawErrorStrip {
@@ -912,6 +928,7 @@
 
 .paneHead {
   display: flex;
+  flex: none;
   flex-wrap: wrap;
   align-items: center;
   justify-content: space-between;
@@ -984,6 +1001,29 @@
   align-content: start;
   gap: var(--space-3);
   min-width: 0;
+}
+
+/* The input box (MediaDropzone): its track is the column, so its bar cannot widen it. */
+.sourceInput {
+  grid-template-columns: minmax(0, 1fr);
+}
+
+/* Side by side, the input box grows into the free height of the pane. */
+@container s1-frame (min-width: 960px) {
+  .sourceEdit {
+    display: flex;
+    flex: 1 0 auto;
+    flex-direction: column;
+  }
+
+  .sourceInput {
+    flex: 1 0 auto;
+    grid-template-rows: 1fr;
+  }
+
+  .sourceInput textarea {
+    flex: 1 1 auto;
+  }
 }
 
 .evidenceCanvas {
@@ -1061,11 +1101,14 @@
   min-width: 0;
 }
 
-/* An image or a page, as large as fits: the full width, or the visible height of the pane, whichever is smaller. */
+/*
+ * An image or a page, as large as fits: the full width, or the visible height of the pane, whichever is smaller. An
+ * image is never drawn wider than its own pixels (--natural-w, its width as turned; the 2px are the border).
+ */
 .pictureFrame {
   --sheet-max-h: calc(100cqh - 4.5rem);
 
-  width: min(100%, calc(var(--sheet-max-h) * var(--aspect)));
+  width: min(100%, calc(var(--natural-w, 100%) + 2px), calc(var(--sheet-max-h) * var(--aspect)));
   margin-inline: auto;
   border: 1px solid var(--border-subtle);
   background: var(--background);
@@ -1156,8 +1199,19 @@
 
 .examplesGrid {
   display: grid;
-  grid-template-columns: repeat(auto-fill, minmax(200px, 1fr));
+  grid-template-columns: minmax(0, 1fr);
   gap: var(--space-2);
+}
+
+/* Two columns, so four examples fill two rows; an odd last card takes the whole row. */
+@container s1-frame (min-width: 480px) {
+  .examplesGrid {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+
+  .exampleCard:last-child:nth-child(odd) {
+    grid-column: 1 / -1;
+  }
 }
 
 .exampleCard {
@@ -1347,9 +1401,8 @@
 
 .rowHead {
   display: flex;
-  flex-wrap: wrap;
   align-items: center;
-  gap: 4px var(--space-2);
+  gap: var(--space-2);
   min-width: 0;
 }
 
@@ -1371,19 +1424,19 @@
   cursor: pointer;
 }
 
+/* No min-width: 0, so the chips wrap among themselves but never run under the row action. */
 .rowEnd {
   display: flex;
   flex: 0 1 auto;
   align-items: center;
-  min-width: 0;
   margin-left: auto;
 }
 
-/* A long name wraps instead of running under the answer chips. */
+/* A long name is cut, not broken; the type and the description wrap below it. */
 .rowMain .rowName {
+  flex: 0 1 auto;
+  min-width: 0;
   max-width: 100%;
-  overflow-wrap: anywhere;
-  white-space: normal;
 }
 
 .rowAction {
@@ -1697,6 +1750,15 @@
   gap: 2px var(--space-2);
   min-width: 0;
   min-height: 28px;
+}
+
+/* The logo and the model name wrap as one: a narrow strip cuts the name, never parts it from its logo. */
+.runWho {
+  display: flex;
+  flex: 0 1 auto;
+  align-items: center;
+  gap: var(--space-2);
+  min-width: 0;
 }
 
 .runLogo {
@@ -2031,6 +2093,26 @@
 .apiStepNote code {
   font-family: var(--font-code);
   font-size: var(--text-xs);
+}
+
+/* A narrow drawer: the number moves into the title's line, so the code tabs get the whole width. */
+.apiSteps {
+  container: s1-api / inline-size;
+}
+
+@container s1-api (max-width: 359px) {
+  .apiStep {
+    grid-template-columns: minmax(0, 1fr);
+  }
+
+  .apiStepNum,
+  .apiStepBody {
+    grid-area: 1 / 1;
+  }
+
+  .apiStepTitle {
+    padding-left: calc(24px + var(--space-3));
+  }
 }
 
 @media (prefers-reduced-motion: reduce) {

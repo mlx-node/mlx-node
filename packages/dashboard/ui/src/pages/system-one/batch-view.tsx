@@ -1203,8 +1203,10 @@ export function BatchView({
                     return (
                       <th key={col} className={styles.colAnswer}>
                         <span className={styles.colHeadInner}>
-                          <span className={styles.colHeadDot} style={{ background: dotColor }} aria-hidden="true" />
-                          <span className={styles.colHeadName}>{col}</span>
+                          <span className={styles.colHeadLabel}>
+                            <span className={styles.colHeadDot} style={{ background: dotColor }} aria-hidden="true" />
+                            <span className={styles.colHeadName}>{col}</span>
+                          </span>
                           {isPrimary ? (
                             <Tooltip content="Expected column compares against this field">
                               <span className={styles.primaryTag}>primary</span>

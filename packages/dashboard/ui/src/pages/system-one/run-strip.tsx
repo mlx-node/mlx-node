@@ -107,9 +107,11 @@ export function RunStrip(props: RunStripProps): ReactElement {
     <section className={styles.runStrip} aria-label="Run" data-held={props.running ? '' : undefined}>
       <div className={styles.runStripTop}>
         <div ref={props.headRef} className={styles.runHead}>
-          {props.modelId !== null ? <ModelLogo model={props.modelId} className={styles.runLogo} /> : null}
-          <span className={styles.runModel} title={props.modelName}>
-            {props.modelName}
+          <span className={styles.runWho}>
+            {props.modelId !== null ? <ModelLogo model={props.modelId} className={styles.runLogo} /> : null}
+            <span className={styles.runModel} title={props.modelName}>
+              {props.modelName}
+            </span>
           </span>
           {/* Three faces in one cell: rest, failed and running. The face of the last run stays under a short run. */}
           <span className={styles.runFaces}>

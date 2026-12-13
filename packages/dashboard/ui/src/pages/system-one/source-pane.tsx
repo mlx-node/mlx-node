@@ -202,6 +202,7 @@ export function SourcePane(props: SourcePaneProps): ReactElement {
             <div className={styles.sourceEdit}>
               {props.notice}
               <MediaDropzone
+                className={styles.sourceInput}
                 textId={TEXT_ID}
                 resetKey={props.mediaResetKey}
                 text={props.text}

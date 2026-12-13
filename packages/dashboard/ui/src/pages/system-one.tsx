@@ -20,6 +20,7 @@ import SegmentedControl from '../components/arc/segmented-control/segmented-cont
 import { Switch } from '../components/arc/switch/switch';
 import { Tooltip } from '../components/arc/tooltip/tooltip';
 import { DashboardApiError, getJson, mutate, subscribeSystemOne, type Subscription } from '../lib/api';
+import { cn } from '../lib/cn';
 import { getConnectionGeneration, subscribeConnection } from '../lib/connection';
 import { errMessage } from '../lib/errors';
 import { useHost } from '../lib/host';
@@ -413,6 +414,12 @@ export default function SystemOne(): ReactElement {
   const [historyDrawerOpen, setHistoryDrawerOpen] = useState(false);
   const [apiGuideOpen, setApiGuideOpen] = useState(false);
   const [specsOpen, setSpecsOpen] = useState(false);
+  const specsTriggerRef = useRef<HTMLButtonElement | null>(null);
+  /** Save opens the Specs popover from below the list: the page scrolls back to its button first, so it opens on screen. */
+  const openSpecsToSave = (): void => {
+    specsTriggerRef.current?.scrollIntoView({ block: 'nearest' });
+    setSpecsOpen(true);
+  };
   /** The row linked to its source span: pinned by a press, or under the pointer. */
   const [selectedKey, setSelectedKey] = useKept(KEPT.selectedKey);
   const [hoverKey, setHoverKey] = useState<string | null>(null);
@@ -1422,7 +1429,7 @@ export default function SystemOne(): ReactElement {
     setResult(entry.result);
     setResultSeq((n) => n + 1);
     setResultMode(entry.mode);
-    setResultRun(entry.result !== undefined ? { model: entry.model, at: entry.createdAt } : null);
+    setResultRun({ model: entry.model, at: entry.createdAt });
     setLastElapsedMs(entry.elapsedMs);
     const restoredError = entry.error;
     setRunFailure((prev) =>
@@ -1992,6 +1999,7 @@ export default function SystemOne(): ReactElement {
             <SpecsPopover
               open={specsOpen}
               onOpenChange={setSpecsOpen}
+              triggerRef={specsTriggerRef}
               mode={mode}
               presets={SYSTEM_ONE_PRESETS}
               savedSpecs={savedSpecs}
@@ -2119,7 +2127,7 @@ export default function SystemOne(): ReactElement {
             setRawJsonDraft(null);
             setClefQuestions(next);
           }}
-          onSaveSpec={() => setSpecsOpen(true)}
+          onSaveSpec={openSpecsToSave}
         />
       ) : (
         <div ref={frameRef} className={styles.frame} data-notice={notice !== null ? '' : undefined}>
@@ -2227,7 +2235,7 @@ export default function SystemOne(): ReactElement {
                         (stateText.trim() !== '' || attachments.length > 0)
                       }
                       autoDetecting={autoDetecting}
-                      onSaveSpec={() => setSpecsOpen(true)}
+                      onSaveSpec={openSpecsToSave}
                     />
                   ) : answerView === 'request' ? (
                     <div className={styles.jsonStack}>
@@ -2254,7 +2262,7 @@ export default function SystemOne(): ReactElement {
                     </div>
                   ) : (
                     <div className={styles.jsonStack}>
-                      <div className={styles.subToolbar}>
+                      <div className={cn(styles.subToolbar, styles.codeToolbar)}>
                         <SegmentedControl
                           label="Code format"
                           options={[
