@@ -8,7 +8,6 @@ import { EmptyState } from '../../components/arc/empty-state/empty-state';
 import { catalogItemsForHost } from '../../lib/catalog';
 import type { CatalogItem, CatalogResponse, CatalogUpdatesResponse, HostResponse } from '../../lib/types';
 import type { AsyncState } from '../../lib/use-api';
-import { PageSection } from '../../shell/page';
 import { CatalogCardPlaceholder, CatalogEntryCard, CatalogGrid, useChosenBuilds } from '../models/catalog';
 import type { ModelDownloads } from '../models/use-model-downloads';
 
@@ -113,53 +112,5 @@ export function SystemOneModelsDrawer({
         </div>
       </DrawerContent>
     </Drawer>
-  );
-}
-
-/** Inline onboarding card displayed when 0 System One models are installed. */
-export function NoSystemOneModelsCard({
-  catalog,
-  host,
-  downloads,
-}: {
-  catalog: AsyncState<CatalogResponse>;
-  host: AsyncState<HostResponse>;
-  downloads: ModelDownloads;
-}): ReactElement {
-  const items = visibleSystemOneItems(catalog.data, host.data);
-  const { chosen, choose } = useChosenBuilds();
-
-  return (
-    <PageSection
-      title="Install a System One model to get started"
-      description="Clairic models extract fields from text, images and PDFs. CLEF models answer yes/no, choice and score questions. The 9B models are faster, the 27B models more accurate, and Clef-2 (35B-A3B) adds image support for decisions."
-    >
-      {(catalog.data === undefined && catalog.error === undefined) || host.loading ? (
-        <SystemOnePlaceholders catalog={catalog} />
-      ) : items.length > 0 ? (
-        <CatalogGrid>
-          {items.map((item) => (
-            <CatalogEntryCard
-              key={item.label}
-              item={item}
-              downloads={downloads}
-              host={host.data}
-              chosen={chosen}
-              choose={choose}
-            />
-          ))}
-        </CatalogGrid>
-      ) : (
-        <EmptyState
-          title="No System One models installed"
-          description="Install a Clairic or CLEF checkpoint from Models or via `mlx download`."
-          action={
-            <Link className="link" to="/models">
-              Open Models
-            </Link>
-          }
-        />
-      )}
-    </PageSection>
   );
 }

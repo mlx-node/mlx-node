@@ -1,5 +1,5 @@
-import { AlertTriangle, ArrowDown, ArrowUp, BookmarkPlus, ChevronRight, Plus, Sparkles, Trash2 } from 'lucide-react';
-import { type ReactElement, useEffect, useRef, useState } from 'react';
+import { AlertTriangle, ArrowDown, ArrowUp, ChevronRight, Plus, Trash2 } from 'lucide-react';
+import { type ReactElement, useState } from 'react';
 
 import { IconButton } from '../../components/arc-x/icon-button/icon-button';
 import { TagInput } from '../../components/arc-x/tag-input/tag-input';
@@ -24,21 +24,6 @@ import {
   supportsSourceOnly,
 } from '../../lib/system-one';
 import styles from './system-one.module.css';
-
-export interface SchemaBuilderProps {
-  fields: readonly FieldDraft[];
-  warnings: Readonly<Record<string, string[]>>;
-  onChange: (next: FieldDraft[]) => void;
-  disabled?: boolean;
-  /** Increment to auto-expand the first field with validation warnings. */
-  focusInvalidNonce?: number;
-  /** Trigger 1-click Clairic auto-detection of fields from the current document/image. */
-  onAutoDetect?: () => void;
-  autoDetecting?: boolean;
-  canAutoDetect?: boolean;
-  /** Save the current field schema to the reusable Specs library. */
-  onSaveSpec?: () => void;
-}
 
 const TYPE_OPTIONS: Array<{ value: ClairicFieldType; label: string }> = [
   { value: 'text', label: 'Text' },
@@ -71,7 +56,7 @@ const SCALE_OPTIONS: Array<{ value: ClairicEstimateScale; label: string }> = [
 const DURATION_OPTIONS = DURATION_UNITS.map((unit) => ({ value: unit, label: unit }));
 const INTERVAL_OPTIONS = FORECAST_INTERVALS.map((interval) => ({ value: interval, label: interval }));
 
-function compactTypeSummary(field: FieldDraft): string {
+export function compactTypeSummary(field: FieldDraft): string {
   if (field.type === 'list') return `list of ${field.listItemKind}`;
   if (field.type === 'enum' && field.enumValues.length > 0) {
     return `${String(field.enumValues.length)} choices`;
@@ -87,35 +72,39 @@ function compactTypeSummary(field: FieldDraft): string {
   return field.type;
 }
 
-/** Flat hairline accordion schema builder for all 13 Clairic extraction & typed-head field types. */
-export function SchemaBuilder({
+/** A new draft named after its place in the list. */
+export function nextFieldDraft(fields: readonly FieldDraft[]): FieldDraft {
+  return createEmptyFieldDraft('text', `field_${String(fields.length + 1)}`);
+}
+
+export interface FieldEditorProps {
+  fields: readonly FieldDraft[];
+  index: number;
+  warnings: readonly string[];
+  disabled?: boolean;
+  onChange: (next: FieldDraft[]) => void;
+  onClose: () => void;
+}
+
+/** The editor of one Clairic field: name, type, instructions and the options of its type, with its warnings. */
+export function FieldEditor({
   fields,
+  index,
   warnings,
-  onChange,
   disabled = false,
-  focusInvalidNonce = 0,
-  onAutoDetect,
-  autoDetecting = false,
-  canAutoDetect = false,
-  onSaveSpec,
-}: SchemaBuilderProps): ReactElement {
-  const [expandedId, setExpandedId] = useState<string | null>(null);
-  const lastFocusNonceRef = useRef(0);
+  onChange,
+  onClose,
+}: FieldEditorProps): ReactElement | null {
+  const field = fields[index];
+  if (field === undefined) return null;
 
-  useEffect(() => {
-    if (focusInvalidNonce <= 0 || focusInvalidNonce === lastFocusNonceRef.current) return;
-    lastFocusNonceRef.current = focusInvalidNonce;
-    const firstInvalid = fields.find((f) => (warnings[f.id]?.length ?? 0) > 0);
-    if (firstInvalid !== undefined) setExpandedId(firstInvalid.id);
-  }, [focusInvalidNonce, fields, warnings]);
-
-  const updateField = (id: string, patch: Partial<FieldDraft>): void => {
-    onChange(fields.map((field) => (field.id === id ? { ...field, ...patch } : field)));
+  const updateField = (patch: Partial<FieldDraft>): void => {
+    onChange(fields.map((item) => (item.id === field.id ? { ...item, ...patch } : item)));
   };
 
-  const changeType = (field: FieldDraft, nextType: ClairicFieldType): void => {
+  const changeType = (nextType: ClairicFieldType): void => {
     const fresh = createEmptyFieldDraft(nextType, field.name);
-    updateField(field.id, {
+    updateField({
       type: nextType,
       enumValues: nextType === 'enum' && field.enumValues.length === 0 ? fresh.enumValues : field.enumValues,
       min: (nextType === 'estimate' || nextType === 'forecast') && field.min === '' ? fresh.min : field.min,
@@ -124,12 +113,7 @@ export function SchemaBuilder({
     });
   };
 
-  const removeField = (id: string): void => {
-    if (expandedId === id) setExpandedId(null);
-    onChange(fields.filter((field) => field.id !== id));
-  };
-
-  const moveField = (index: number, delta: -1 | 1): void => {
+  const moveField = (delta: -1 | 1): void => {
     const target = index + delta;
     if (target < 0 || target >= fields.length) return;
     const copy = [...fields];
@@ -138,9 +122,290 @@ export function SchemaBuilder({
     onChange(copy);
   };
 
-  const addField = (type: ClairicFieldType = 'text'): void => {
-    const nextNum = fields.length + 1;
-    const created = createEmptyFieldDraft(type, `field_${String(nextNum)}`);
+  const removeField = (): void => {
+    onClose();
+    onChange(fields.filter((item) => item.id !== field.id));
+  };
+
+  return (
+    <div className={styles.inlineEditor}>
+      <div className={styles.editorTopGrid}>
+        <Input
+          label="Field name"
+          placeholder="field_name"
+          value={field.name}
+          disabled={disabled}
+          onChange={(event) => updateField({ name: event.target.value })}
+          className="font-mono"
+        />
+        <Select
+          label="Type"
+          options={TYPE_OPTIONS}
+          value={field.type}
+          disabled={disabled}
+          onValueChange={(value) => changeType(value as ClairicFieldType)}
+        />
+      </div>
+
+      <Input
+        label="What to look for"
+        placeholder="e.g. Issuing company name or final total due…"
+        value={field.instructions}
+        disabled={disabled}
+        onChange={(event) => updateField({ instructions: event.target.value })}
+      />
+
+      <div className={styles.switchRow}>
+        <Switch
+          label="Allow null"
+          checked={field.nullable}
+          disabled={disabled}
+          onCheckedChange={(checked) => updateField({ nullable: checked })}
+        />
+        {supportsSourceOnly(field.type) ? (
+          <Switch
+            label="Source only"
+            checked={field.sourceOnly}
+            disabled={disabled}
+            onCheckedChange={(checked) => updateField({ sourceOnly: checked })}
+          />
+        ) : null}
+        {supportsKnowledge(field.type) ? (
+          <Switch
+            label="Prior knowledge"
+            checked={field.knowledge}
+            disabled={disabled}
+            onCheckedChange={(checked) => updateField({ knowledge: checked })}
+          />
+        ) : null}
+        {supportsNumericOptions(field.type) ? (
+          <Switch
+            label="Integer only"
+            checked={field.integer}
+            disabled={disabled}
+            onCheckedChange={(checked) => updateField({ integer: checked })}
+          />
+        ) : null}
+      </div>
+
+      {supportsNumericOptions(field.type) ? (
+        <div className={styles.twoCol}>
+          <Input
+            label="Decimals"
+            type="number"
+            min={0}
+            step={1}
+            placeholder="e.g. 2"
+            value={field.decimals}
+            disabled={disabled}
+            onChange={(event) => updateField({ decimals: event.target.value })}
+          />
+          {field.type === 'duration' ? (
+            <Select
+              label="Duration unit"
+              options={DURATION_OPTIONS}
+              value={field.durationUnit}
+              disabled={disabled}
+              onValueChange={(value) => updateField({ durationUnit: value as ClairicDurationUnit })}
+            />
+          ) : (
+            <Input
+              label="Unit"
+              placeholder="e.g. USD, kg"
+              value={field.unit}
+              disabled={disabled}
+              onChange={(event) => updateField({ unit: event.target.value })}
+            />
+          )}
+        </div>
+      ) : null}
+
+      {field.type === 'enum' ? (
+        <TagInput
+          label="Allowed values"
+          values={field.enumValues}
+          onChange={(next) => updateField({ enumValues: next })}
+          placeholder="Add option and press Enter…"
+          hint="Comma or Enter adds a value."
+        />
+      ) : null}
+
+      {field.type === 'list' ? (
+        <div className={styles.subOptions}>
+          <div className={styles.twoCol}>
+            <Select
+              label="Item type"
+              options={LIST_ITEM_OPTIONS}
+              value={field.listItemKind}
+              disabled={disabled}
+              onValueChange={(value) => updateField({ listItemKind: value as ClairicListItemKind })}
+            />
+            <Input
+              label="Max items"
+              type="number"
+              min={1}
+              step={1}
+              placeholder="e.g. 8"
+              value={field.listMaxItems}
+              disabled={disabled}
+              onChange={(event) => updateField({ listMaxItems: event.target.value })}
+              description="Leave blank for up to 32 items."
+            />
+          </div>
+          {field.listItemKind === 'object' ? (
+            <div className={styles.jsonSubField}>
+              <label htmlFor={`list-props-${field.id}`} className={styles.smallLabel}>
+                Item object properties (JSON)
+              </label>
+              <textarea
+                id={`list-props-${field.id}`}
+                aria-label="Item object properties (JSON)"
+                className={styles.codeTextarea}
+                rows={4}
+                value={field.listObjectPropertiesJson}
+                disabled={disabled}
+                spellCheck={false}
+                onChange={(event) => updateField({ listObjectPropertiesJson: event.target.value })}
+              />
+            </div>
+          ) : null}
+        </div>
+      ) : null}
+
+      {field.type === 'object' ? (
+        <div className={styles.jsonSubField}>
+          <label htmlFor={`obj-props-${field.id}`} className={styles.smallLabel}>
+            Nested properties (JSON)
+          </label>
+          <textarea
+            id={`obj-props-${field.id}`}
+            aria-label="Nested properties (JSON)"
+            className={styles.codeTextarea}
+            rows={4}
+            value={field.objectPropertiesJson}
+            disabled={disabled}
+            spellCheck={false}
+            onChange={(event) => updateField({ objectPropertiesJson: event.target.value })}
+          />
+        </div>
+      ) : null}
+
+      {field.type === 'estimate' || field.type === 'forecast' ? (
+        <div className={styles.subOptions}>
+          <div className={styles.threeCol}>
+            <Input
+              label="Min"
+              placeholder="0 or YYYY-MM-DD"
+              value={field.min}
+              disabled={disabled}
+              onChange={(event) => updateField({ min: event.target.value })}
+            />
+            <Input
+              label="Max"
+              placeholder="100 or YYYY-MM-DD"
+              value={field.max}
+              disabled={disabled}
+              onChange={(event) => updateField({ max: event.target.value })}
+            />
+            <Input
+              label="Unit"
+              placeholder="e.g. orders"
+              value={field.unit}
+              disabled={disabled}
+              onChange={(event) => updateField({ unit: event.target.value })}
+            />
+          </div>
+          <div className={field.type === 'forecast' ? styles.threeCol : styles.twoCol}>
+            <Select
+              label="Scale"
+              options={SCALE_OPTIONS}
+              value={field.scale}
+              disabled={disabled}
+              onValueChange={(value) => updateField({ scale: value as ClairicEstimateScale })}
+            />
+            {field.type === 'forecast' ? (
+              <>
+                <Input
+                  label="Horizon"
+                  type="number"
+                  min={1}
+                  step={1}
+                  value={field.horizon}
+                  disabled={disabled}
+                  onChange={(event) => updateField({ horizon: event.target.value })}
+                />
+                <Select
+                  label="Interval"
+                  options={INTERVAL_OPTIONS}
+                  value={field.interval}
+                  disabled={disabled}
+                  onValueChange={(value) => updateField({ interval: value as ClairicForecastInterval })}
+                />
+              </>
+            ) : null}
+          </div>
+        </div>
+      ) : null}
+
+      {warnings.length > 0 ? (
+        <div className={styles.warningList} role="alert">
+          {warnings.map((msg) => (
+            <span key={msg} className={styles.warningLine}>
+              <AlertTriangle size={12} strokeWidth={1.75} aria-hidden="true" />
+              <span>{msg}</span>
+            </span>
+          ))}
+        </div>
+      ) : null}
+
+      <div className={styles.editorFooter}>
+        <div className={styles.editorMoveGroup}>
+          <Button
+            type="button"
+            variant="ghost"
+            size="sm"
+            disabled={disabled || index === 0}
+            onClick={() => moveField(-1)}
+          >
+            <ArrowUp size={13} strokeWidth={1.75} aria-hidden="true" />
+            Move up
+          </Button>
+          <Button
+            type="button"
+            variant="ghost"
+            size="sm"
+            disabled={disabled || index === fields.length - 1}
+            onClick={() => moveField(1)}
+          >
+            <ArrowDown size={13} strokeWidth={1.75} aria-hidden="true" />
+            Move down
+          </Button>
+          <Button type="button" variant="ghost" size="sm" disabled={disabled} onClick={removeField}>
+            <Trash2 size={13} strokeWidth={1.75} aria-hidden="true" />
+            Remove
+          </Button>
+        </div>
+        <Button type="button" variant="ghost" size="sm" onClick={onClose}>
+          Done
+        </Button>
+      </div>
+    </div>
+  );
+}
+
+export interface SchemaBuilderProps {
+  fields: readonly FieldDraft[];
+  warnings: Readonly<Record<string, string[]>>;
+  onChange: (next: FieldDraft[]) => void;
+  disabled?: boolean;
+}
+
+/** The field list of the Batch schema drawer: one row per field that opens its editor in place. */
+export function SchemaBuilder({ fields, warnings, onChange, disabled = false }: SchemaBuilderProps): ReactElement {
+  const [expandedId, setExpandedId] = useState<string | null>(null);
+
+  const addField = (): void => {
+    const created = nextFieldDraft(fields);
     onChange([...fields, created]);
     setExpandedId(created.id);
   };
@@ -148,85 +413,30 @@ export function SchemaBuilder({
   return (
     <div className={styles.fieldsSection}>
       <div className={styles.sectionHeader}>
-        <div className={styles.sectionHeadingGroup}>
-          <span className={styles.sectionLabel}>
-            2. What to extract <span className={styles.sectionCount}>({fields.length})</span>
-          </span>
-          <span className={styles.sectionHint}>
-            {fields.length === 0
-              ? 'Leave empty and press Run — or click Auto-detect to generate fields.'
-              : 'Pick the fields to pull out. Click any row to edit.'}
-          </span>
-        </div>
-        <div className={styles.sectionHeaderActions}>
-          {onAutoDetect !== undefined ? (
-            <Button
-              type="button"
-              variant="ghost"
-              size="sm"
-              loading={autoDetecting}
-              disabled={disabled || !canAutoDetect}
-              onClick={onAutoDetect}
-            >
-              <Sparkles size={13} strokeWidth={1.75} aria-hidden="true" />
-              Auto-detect
-            </Button>
-          ) : null}
-          {onSaveSpec !== undefined && fields.length > 0 ? (
-            <Button type="button" variant="ghost" size="sm" disabled={disabled} onClick={onSaveSpec}>
-              <BookmarkPlus size={13} strokeWidth={1.75} aria-hidden="true" />
-              Save
-            </Button>
-          ) : null}
-          <Button type="button" variant="ghost" size="sm" disabled={disabled} onClick={() => addField('text')}>
-            <Plus size={14} strokeWidth={1.75} aria-hidden="true" />
-            Add field
-          </Button>
-        </div>
+        <span className={styles.sectionLabel}>
+          Fields <span className={styles.sectionCount}>{fields.length}</span>
+        </span>
+        <Button type="button" variant="ghost" size="sm" disabled={disabled} onClick={addField}>
+          <Plus size={14} strokeWidth={1.75} aria-hidden="true" />
+          Add field
+        </Button>
       </div>
 
       {fields.length === 0 ? (
         <div className={styles.emptySection}>
-          <EmptyState
-            title="Auto-detect or add fields"
-            description="Press Run right away to auto-detect fields from your document or photo, or define them manually."
-            action={
-              <div className={styles.emptyActions}>
-                {onAutoDetect !== undefined ? (
-                  <Button
-                    type="button"
-                    variant="secondary"
-                    size="sm"
-                    loading={autoDetecting}
-                    disabled={disabled || !canAutoDetect}
-                    onClick={onAutoDetect}
-                  >
-                    <Sparkles size={13} strokeWidth={1.75} aria-hidden="true" />
-                    Auto-detect fields
-                  </Button>
-                ) : null}
-                <Button type="button" variant="ghost" size="sm" disabled={disabled} onClick={() => addField('text')}>
-                  <Plus size={14} strokeWidth={1.75} aria-hidden="true" />
-                  Add manually
-                </Button>
-              </div>
-            }
-          />
+          <EmptyState title="No fields yet" description="Add the fields to pull out of every case." />
         </div>
       ) : (
         <div className={styles.accordionList}>
           {fields.map((field, index) => {
             const expanded = expandedId === field.id;
             const fieldWarnings = warnings[field.id] ?? [];
-            const hasWarnings = fieldWarnings.length > 0;
-            const color = fieldAccentColor(index);
-
             return (
               <div
                 key={field.id}
                 className={styles.accordionRow}
                 data-open={expanded ? 'true' : undefined}
-                data-invalid={hasWarnings ? 'true' : undefined}
+                data-invalid={fieldWarnings.length > 0 ? 'true' : undefined}
               >
                 <div className={styles.rowHeaderWrap}>
                   <button
@@ -235,7 +445,11 @@ export function SchemaBuilder({
                     aria-expanded={expanded}
                     onClick={() => setExpandedId(expanded ? null : field.id)}
                   >
-                    <span className={styles.rowDot} style={{ background: color }} aria-hidden="true" />
+                    <span
+                      className={styles.rowDot}
+                      style={{ background: fieldAccentColor(index) }}
+                      aria-hidden="true"
+                    />
                     <span className={field.name.trim() === '' ? styles.rowNameEmpty : styles.rowName}>
                       {field.name.trim() || 'untitled'}
                     </span>
@@ -243,7 +457,7 @@ export function SchemaBuilder({
                     {field.instructions.trim() !== '' ? (
                       <span className={styles.rowDesc}>{field.instructions.trim()}</span>
                     ) : null}
-                    {hasWarnings ? (
+                    {fieldWarnings.length > 0 ? (
                       <AlertTriangle
                         size={13}
                         strokeWidth={1.75}
@@ -258,278 +472,22 @@ export function SchemaBuilder({
                       label={`Remove field ${field.name || String(index + 1)}`}
                       icon={<Trash2 size={13} strokeWidth={1.75} aria-hidden="true" />}
                       disabled={disabled}
-                      onClick={() => removeField(field.id)}
+                      onClick={() => {
+                        if (expanded) setExpandedId(null);
+                        onChange(fields.filter((item) => item.id !== field.id));
+                      }}
                     />
                   </div>
                 </div>
-
                 {expanded ? (
-                  <div className={styles.inlineEditor}>
-                    <div className={styles.editorTopGrid}>
-                      <Input
-                        label="Field name"
-                        placeholder="field_name"
-                        value={field.name}
-                        disabled={disabled}
-                        onChange={(event) => updateField(field.id, { name: event.target.value })}
-                        className="font-mono"
-                      />
-                      <Select
-                        label="Type"
-                        options={TYPE_OPTIONS}
-                        value={field.type}
-                        disabled={disabled}
-                        onValueChange={(value) => changeType(field, value as ClairicFieldType)}
-                      />
-                    </div>
-
-                    <Input
-                      label="What to look for"
-                      placeholder="e.g. Issuing company name or final total due…"
-                      value={field.instructions}
-                      disabled={disabled}
-                      onChange={(event) => updateField(field.id, { instructions: event.target.value })}
-                    />
-
-                    <div className={styles.switchRow}>
-                      <Switch
-                        label="Allow null"
-                        checked={field.nullable}
-                        disabled={disabled}
-                        onCheckedChange={(checked) => updateField(field.id, { nullable: checked })}
-                      />
-                      {supportsSourceOnly(field.type) ? (
-                        <Switch
-                          label="Source only"
-                          checked={field.sourceOnly}
-                          disabled={disabled}
-                          onCheckedChange={(checked) => updateField(field.id, { sourceOnly: checked })}
-                        />
-                      ) : null}
-                      {supportsKnowledge(field.type) ? (
-                        <Switch
-                          label="Prior knowledge"
-                          checked={field.knowledge}
-                          disabled={disabled}
-                          onCheckedChange={(checked) => updateField(field.id, { knowledge: checked })}
-                        />
-                      ) : null}
-                      {supportsNumericOptions(field.type) ? (
-                        <Switch
-                          label="Integer only"
-                          checked={field.integer}
-                          disabled={disabled}
-                          onCheckedChange={(checked) => updateField(field.id, { integer: checked })}
-                        />
-                      ) : null}
-                    </div>
-
-                    {supportsNumericOptions(field.type) ? (
-                      <div className={styles.twoCol}>
-                        <Input
-                          label="Decimals"
-                          type="number"
-                          min={0}
-                          step={1}
-                          placeholder="e.g. 2"
-                          value={field.decimals}
-                          disabled={disabled}
-                          onChange={(event) => updateField(field.id, { decimals: event.target.value })}
-                        />
-                        {field.type === 'duration' ? (
-                          <Select
-                            label="Duration unit"
-                            options={DURATION_OPTIONS}
-                            value={field.durationUnit}
-                            disabled={disabled}
-                            onValueChange={(value) =>
-                              updateField(field.id, { durationUnit: value as ClairicDurationUnit })
-                            }
-                          />
-                        ) : (
-                          <Input
-                            label="Unit"
-                            placeholder="e.g. USD, kg"
-                            value={field.unit}
-                            disabled={disabled}
-                            onChange={(event) => updateField(field.id, { unit: event.target.value })}
-                          />
-                        )}
-                      </div>
-                    ) : null}
-
-                    {field.type === 'enum' ? (
-                      <TagInput
-                        label="Allowed values"
-                        values={field.enumValues}
-                        onChange={(next) => updateField(field.id, { enumValues: next })}
-                        placeholder="Add option and press Enter…"
-                        hint="Comma or Enter adds a value."
-                      />
-                    ) : null}
-
-                    {field.type === 'list' ? (
-                      <div className={styles.subOptions}>
-                        <div className={styles.twoCol}>
-                          <Select
-                            label="Item type"
-                            options={LIST_ITEM_OPTIONS}
-                            value={field.listItemKind}
-                            disabled={disabled}
-                            onValueChange={(value) =>
-                              updateField(field.id, { listItemKind: value as ClairicListItemKind })
-                            }
-                          />
-                          <Input
-                            label="Max items"
-                            type="number"
-                            min={1}
-                            step={1}
-                            placeholder="e.g. 8"
-                            value={field.listMaxItems}
-                            disabled={disabled}
-                            onChange={(event) => updateField(field.id, { listMaxItems: event.target.value })}
-                            description="Leave blank for up to 32 items."
-                          />
-                        </div>
-                        {field.listItemKind === 'object' ? (
-                          <div className={styles.jsonSubField}>
-                            <label htmlFor={`list-props-${field.id}`} className={styles.smallLabel}>
-                              Item object properties (JSON)
-                            </label>
-                            <textarea
-                              id={`list-props-${field.id}`}
-                              aria-label="Item object properties (JSON)"
-                              className={styles.codeTextarea}
-                              rows={4}
-                              value={field.listObjectPropertiesJson}
-                              disabled={disabled}
-                              spellCheck={false}
-                              onChange={(event) =>
-                                updateField(field.id, { listObjectPropertiesJson: event.target.value })
-                              }
-                            />
-                          </div>
-                        ) : null}
-                      </div>
-                    ) : null}
-
-                    {field.type === 'object' ? (
-                      <div className={styles.jsonSubField}>
-                        <label htmlFor={`obj-props-${field.id}`} className={styles.smallLabel}>
-                          Nested properties (JSON)
-                        </label>
-                        <textarea
-                          id={`obj-props-${field.id}`}
-                          aria-label="Nested properties (JSON)"
-                          className={styles.codeTextarea}
-                          rows={4}
-                          value={field.objectPropertiesJson}
-                          disabled={disabled}
-                          spellCheck={false}
-                          onChange={(event) => updateField(field.id, { objectPropertiesJson: event.target.value })}
-                        />
-                      </div>
-                    ) : null}
-
-                    {field.type === 'estimate' || field.type === 'forecast' ? (
-                      <div className={styles.subOptions}>
-                        <div className={styles.threeCol}>
-                          <Input
-                            label="Min"
-                            placeholder="0 or YYYY-MM-DD"
-                            value={field.min}
-                            disabled={disabled}
-                            onChange={(event) => updateField(field.id, { min: event.target.value })}
-                          />
-                          <Input
-                            label="Max"
-                            placeholder="100 or YYYY-MM-DD"
-                            value={field.max}
-                            disabled={disabled}
-                            onChange={(event) => updateField(field.id, { max: event.target.value })}
-                          />
-                          <Input
-                            label="Unit"
-                            placeholder="e.g. orders"
-                            value={field.unit}
-                            disabled={disabled}
-                            onChange={(event) => updateField(field.id, { unit: event.target.value })}
-                          />
-                        </div>
-                        <div className={field.type === 'forecast' ? styles.threeCol : styles.twoCol}>
-                          <Select
-                            label="Scale"
-                            options={SCALE_OPTIONS}
-                            value={field.scale}
-                            disabled={disabled}
-                            onValueChange={(value) => updateField(field.id, { scale: value as ClairicEstimateScale })}
-                          />
-                          {field.type === 'forecast' ? (
-                            <>
-                              <Input
-                                label="Horizon"
-                                type="number"
-                                min={1}
-                                step={1}
-                                value={field.horizon}
-                                disabled={disabled}
-                                onChange={(event) => updateField(field.id, { horizon: event.target.value })}
-                              />
-                              <Select
-                                label="Interval"
-                                options={INTERVAL_OPTIONS}
-                                value={field.interval}
-                                disabled={disabled}
-                                onValueChange={(value) =>
-                                  updateField(field.id, { interval: value as ClairicForecastInterval })
-                                }
-                              />
-                            </>
-                          ) : null}
-                        </div>
-                      </div>
-                    ) : null}
-
-                    {hasWarnings ? (
-                      <div className={styles.warningList} role="alert">
-                        {fieldWarnings.map((msg) => (
-                          <span key={msg} className={styles.warningLine}>
-                            <AlertTriangle size={12} strokeWidth={1.75} aria-hidden="true" />
-                            <span>{msg}</span>
-                          </span>
-                        ))}
-                      </div>
-                    ) : null}
-
-                    <div className={styles.editorFooter}>
-                      <div className={styles.editorMoveGroup}>
-                        <Button
-                          type="button"
-                          variant="ghost"
-                          size="sm"
-                          disabled={disabled || index === 0}
-                          onClick={() => moveField(index, -1)}
-                        >
-                          <ArrowUp size={13} strokeWidth={1.75} aria-hidden="true" />
-                          Move up
-                        </Button>
-                        <Button
-                          type="button"
-                          variant="ghost"
-                          size="sm"
-                          disabled={disabled || index === fields.length - 1}
-                          onClick={() => moveField(index, 1)}
-                        >
-                          <ArrowDown size={13} strokeWidth={1.75} aria-hidden="true" />
-                          Move down
-                        </Button>
-                      </div>
-                      <Button type="button" variant="ghost" size="sm" onClick={() => setExpandedId(null)}>
-                        Done
-                      </Button>
-                    </div>
-                  </div>
+                  <FieldEditor
+                    fields={fields}
+                    index={index}
+                    warnings={fieldWarnings}
+                    disabled={disabled}
+                    onChange={onChange}
+                    onClose={() => setExpandedId(null)}
+                  />
                 ) : null}
               </div>
             );

@@ -21,7 +21,7 @@ import {
   Upload,
   X,
 } from 'lucide-react';
-import { type ChangeEvent, type ReactElement, useCallback, useMemo, useRef, useState } from 'react';
+import { type ChangeEvent, type ReactElement, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 
 import { CodePanel } from '../../components/arc-x/code-panel/code-panel';
 import { CompactField } from '../../components/arc-x/compact-field/compact-field';
@@ -29,11 +29,9 @@ import { Disclosure } from '../../components/arc-x/disclosure/disclosure';
 import { IconButton } from '../../components/arc-x/icon-button/icon-button';
 import { MediaDropzone } from '../../components/arc-x/media-dropzone/media-dropzone';
 import { Panel } from '../../components/arc-x/panel/panel';
-import { Meter } from '../../components/arc-x/split-bar/split-bar';
-import { StatGroup, StatTile } from '../../components/arc-x/stat-tile/stat-tile';
 import { WaitOrb } from '../../components/arc-x/wait-orb/wait-orb';
 import { Alert } from '../../components/arc/alert/alert';
-import { Badge, type BadgeTone } from '../../components/arc/badge/badge';
+import { Badge } from '../../components/arc/badge/badge';
 import { Button } from '../../components/arc/button/button';
 import { Drawer, DrawerContent, useDrawerItem } from '../../components/arc/drawer/drawer';
 import { EmptyState } from '../../components/arc/empty-state/empty-state';
@@ -42,7 +40,7 @@ import { Popover, PopoverContent, PopoverTrigger } from '../../components/arc/po
 import { Select } from '../../components/arc/select/select';
 import { Tooltip } from '../../components/arc/tooltip/tooltip';
 import { normalizeMime, readFileAsDataUrl } from '../../lib/file-read';
-import { formatBytes, formatDuration, formatPercent } from '../../lib/format';
+import { formatBytes, formatDuration, formatPercent, NO_VALUE } from '../../lib/format';
 import {
   type AnswerRouteResult,
   type BatchRow,
@@ -72,9 +70,11 @@ import {
   type SystemOneMode,
 } from '../../lib/system-one';
 import { toast } from '../../lib/toast';
+import { BatchSummary, type CaseCell, CaseStrip, type RoutingCounts } from './batch-summary';
 import styles from './batch-view.module.css';
 import { ClefBuilder } from './clef-builder';
 import { ResultsView } from './results-view';
+import { routeChipOf } from './route-chip';
 import { SchemaBuilder } from './schema-builder';
 
 export interface BatchViewProps {
@@ -104,12 +104,10 @@ export interface BatchViewProps {
   onSaveSpec?: () => void;
 }
 
-type FilterMode = 'all' | 'review' | 'errors';
+type FilterMode = 'all' | 'review' | 'disagree' | 'errors';
 
 const ACCEPTED_MEDIA_MIME = new Set(['image/png', 'image/jpeg', 'image/jpg', 'image/webp', 'application/pdf']);
 const ACCEPTED_IMAGE_MIME = new Set(['image/png', 'image/jpeg', 'image/jpg', 'image/webp']);
-
-const noop = (): void => {};
 
 function stripExtension(name: string): string {
   const dot = name.lastIndexOf('.');
@@ -212,6 +210,8 @@ export function BatchView({
   const [importError, setImportError] = useState<string | null>(null);
   const [specDrawerOpen, setSpecDrawerOpen] = useState(false);
   const [inspectRowId, setInspectRowId] = useState<string | null>(null);
+  /** The case picked in the case strip, and a count that scrolls its row into view on every pick. */
+  const [focusRow, setFocusRow] = useState<{ id: string; seq: number } | null>(null);
 
   const textFileInputRef = useRef<HTMLInputElement | null>(null);
   const mediaFileInputRef = useRef<HTMLInputElement | null>(null);
@@ -323,6 +323,8 @@ export function BatchView({
     let latencyCount = 0;
     let evaluatedExpected = 0;
     let matchedExpected = 0;
+    let disagreeRows = 0;
+    const routing: RoutingCounts = { auto: 0, review: 0, missing: 0, autoYes: 0, autoNo: 0 };
 
     for (const row of rows) {
       const meta = rowMetaMap.get(row.id);
@@ -338,6 +340,17 @@ export function BatchView({
         if (meta.expectedMatch !== null) {
           evaluatedExpected += 1;
           if (meta.expectedMatch) matchedExpected += 1;
+          else disagreeRows += 1;
+        }
+        if (row.status === 'done' && meta.answers !== null) {
+          for (const answer of Object.values(meta.answers)) {
+            const route = routeCellAnswer(answer, mode, policy).route;
+            if (route === 'auto-yes') routing.autoYes += 1;
+            else if (route === 'auto-no') routing.autoNo += 1;
+            else if (route === 'auto') routing.auto += 1;
+            else if (route === 'missing') routing.missing += 1;
+            else routing.review += 1;
+          }
         }
       }
     }
@@ -348,18 +361,55 @@ export function BatchView({
       autoRoutedRows,
       needsReviewRows,
       avgMs: latencyCount > 0 ? latencySum / latencyCount : null,
+      totalMs: latencyCount > 0 ? latencySum : null,
+      disagreeRows,
+      routing,
       autoRoutedRatio: doneCount > 0 ? autoRoutedRows / doneCount : null,
       evaluatedExpected,
       matchedExpected,
       agreementRatio: evaluatedExpected > 0 ? matchedExpected / evaluatedExpected : null,
     };
-  }, [rows, rowMetaMap]);
+  }, [rows, rowMetaMap, mode, policy]);
 
   const filteredRows = useMemo(() => {
     if (filter === 'all') return rows;
     if (filter === 'errors') return rows.filter((row) => row.status === 'error');
+    if (filter === 'disagree') return rows.filter((row) => rowMetaMap.get(row.id)?.expectedMatch === false);
     return rows.filter((row) => rowMetaMap.get(row.id)?.needsReview === true);
   }, [rows, filter, rowMetaMap]);
+
+  const caseCells = useMemo<CaseCell[]>(
+    () =>
+      rows.map((row, index) => {
+        const meta = rowMetaMap.get(row.id);
+        const state =
+          row.status === 'running' || row.id === runningRowId
+            ? 'running'
+            : row.status === 'error'
+              ? 'error'
+              : row.status === 'done'
+                ? meta?.expectedMatch === true
+                  ? 'match'
+                  : meta?.expectedMatch === false
+                    ? 'differs'
+                    : 'done'
+                : 'idle';
+        return { id: row.id, number: index + 1, state };
+      }),
+    [rows, rowMetaMap, runningRowId],
+  );
+
+  const pickCase = (id: string): void => {
+    if (!filteredRows.some((row) => row.id === id)) setFilter('all');
+    setFocusRow((prev) => ({ id, seq: (prev?.seq ?? 0) + 1 }));
+  };
+
+  useEffect(() => {
+    if (focusRow === null) return;
+    const row = document.getElementById(`batch-row-${focusRow.id}`);
+    const reduce = window.matchMedia('(prefers-reduced-motion: reduce)').matches;
+    row?.scrollIntoView({ block: 'nearest', behavior: reduce ? 'auto' : 'smooth' });
+  }, [focusRow]);
 
   const samplesForMode = useMemo(() => SYSTEM_ONE_BATCH_SAMPLES.filter((s) => s.mode === mode), [mode]);
   const samplesOtherMode = useMemo(() => SYSTEM_ONE_BATCH_SAMPLES.filter((s) => s.mode !== mode), [mode]);
@@ -624,67 +674,18 @@ export function BatchView({
       ) : null}
 
       {rows.length > 0 ? (
-        <StatGroup label="Batch evaluation metrics" maxColumns={4}>
-          <StatTile
-            label="Progress"
-            value={`${String(kpis.doneCount)} / ${String(rows.length)}`}
-            countUp={false}
-            hint={
-              kpis.avgMs !== null ? `${formatDuration(kpis.avgMs)} avg` : running ? 'Running cases…' : 'Ready to run'
-            }
+        <div className={styles.summaryCard}>
+          <BatchSummary
+            mode={mode}
+            matched={kpis.matchedExpected}
+            evaluated={kpis.evaluatedExpected}
+            routing={kpis.routing}
+            totalMs={kpis.totalMs}
+            meanMs={kpis.avgMs}
+            doneCount={kpis.doneCount}
           />
-          <StatTile
-            label="Auto-routed"
-            value={kpis.doneCount > 0 ? formatPercent(kpis.autoRoutedRatio) : '—'}
-            countUp={false}
-            hint={
-              kpis.doneCount > 0
-                ? `${String(kpis.autoRoutedRows)} of ${String(kpis.doneCount)} within policy`
-                : 'Updates live with thresholds'
-            }
-            footer={
-              // Before the first result the bar is an empty track of the batch size: an unknown value adds a caption
-              // line, and the tile would change height when the first case ends.
-              <Meter
-                label="Auto-routed cases"
-                value={kpis.doneCount > 0 ? kpis.autoRoutedRows : 0}
-                max={kpis.doneCount > 0 ? kpis.doneCount : rows.length}
-                warnAt={1.1}
-                dangerAt={1.1}
-                size="dense"
-              />
-            }
-          />
-          <StatTile
-            label="Needs review"
-            value={String(kpis.needsReviewRows)}
-            countUp={false}
-            hint={
-              kpis.errorCount > 0
-                ? `${String(kpis.errorCount)} ${kpis.errorCount === 1 ? 'error' : 'errors'}`
-                : kpis.doneCount > 0
-                  ? kpis.needsReviewRows === 0
-                    ? 'Zero flagged cases'
-                    : 'Flagged by live policy'
-                  : 'Waiting for results'
-            }
-          />
-          {kpis.evaluatedExpected > 0 ? (
-            <StatTile
-              label="Agreement"
-              value={formatPercent(kpis.agreementRatio)}
-              countUp={false}
-              hint={`${String(kpis.matchedExpected)} / ${String(kpis.evaluatedExpected)} on ${effectivePrimaryColumn}`}
-            />
-          ) : (
-            <StatTile
-              label="Columns"
-              value={String(columns.length)}
-              countUp={false}
-              hint={mode === 'decide' ? 'Active rubric questions' : 'Active extraction fields'}
-            />
-          )}
-        </StatGroup>
+          <CaseStrip cases={caseCells} focusedId={focusRow?.id ?? null} onSelect={pickCase} />
+        </div>
       ) : null}
 
       <Panel ariaLabel="Batch specification and live routing policy" padding="none" className={styles.specPanel}>
@@ -702,8 +703,8 @@ export function BatchView({
               {activeSpecs.length === 0 ? (
                 <span className={styles.specEmpty}>
                   {mode === 'decide'
-                    ? 'No questions configured yet — click Edit questions or pick a sample batch.'
-                    : 'No fields configured yet — click Edit fields or pick a sample batch.'}
+                    ? 'No questions yet. Use Edit questions, or pick a sample batch.'
+                    : 'No fields yet. Use Edit fields, or pick a sample batch.'}
                 </span>
               ) : (
                 activeSpecs.map((spec) => {
@@ -889,6 +890,16 @@ export function BatchView({
             <button
               type="button"
               className={styles.filterPill}
+              data-tone={kpis.disagreeRows > 0 ? 'danger' : undefined}
+              aria-pressed={filter === 'disagree'}
+              onClick={() => setFilter('disagree')}
+            >
+              <span>Disagree</span>
+              <span className={styles.filterCount}>{kpis.disagreeRows}</span>
+            </button>
+            <button
+              type="button"
+              className={styles.filterPill}
               data-tone={kpis.errorCount > 0 ? 'danger' : undefined}
               aria-pressed={filter === 'errors'}
               onClick={() => setFilter('errors')}
@@ -1022,7 +1033,7 @@ export function BatchView({
             <div className={styles.importHeading}>
               <span className={styles.specLabel}>Import cases</span>
               <span className={styles.importHint}>
-                Paste CSV (with headers like label, input, expected), JSONL, JSON array, or one case per line — or pick
+                Paste CSV (with headers like label, input, expected), JSONL, a JSON array or one case per line, or pick
                 files.
               </span>
             </div>
@@ -1157,11 +1168,19 @@ export function BatchView({
       ) : filteredRows.length === 0 ? (
         <Panel ariaLabel="No matching batch rows" className={styles.emptyFilterPanel}>
           <EmptyState
-            title={filter === 'errors' ? 'No errors in this batch' : 'No cases need review'}
+            title={
+              filter === 'errors'
+                ? 'No errors in this batch'
+                : filter === 'disagree'
+                  ? 'No case differs from expected'
+                  : 'No cases need review'
+            }
             description={
               filter === 'errors'
-                ? 'Every executed case completed without an error.'
-                : 'All completed cases satisfy your current live threshold policy.'
+                ? 'Every case that ran finished without an error.'
+                : filter === 'disagree'
+                  ? 'Every case with an expected value matches it on the primary field.'
+                  : 'Every finished case routes automatically under the current thresholds.'
             }
             action={
               <Button type="button" variant="secondary" size="sm" onClick={() => setFilter('all')}>
@@ -1221,9 +1240,11 @@ export function BatchView({
                   return (
                     <tr
                       key={row.id}
+                      id={`batch-row-${row.id}`}
                       className={styles.row}
                       data-status={statusKind}
                       data-selected={inspectRowId === row.id ? 'true' : undefined}
+                      data-focused={focusRow?.id === row.id ? '' : undefined}
                     >
                       <td className={styles.cellIndex}>
                         <div className={styles.indexWrap}>
@@ -1236,9 +1257,9 @@ export function BatchView({
                             <Tooltip
                               content={
                                 statusKind === 'done'
-                                  ? 'Completed — auto-routed'
+                                  ? 'Done, routes automatically'
                                   : statusKind === 'review'
-                                    ? 'Completed — needs review'
+                                    ? 'Done, needs review'
                                     : statusKind === 'error'
                                       ? 'Error'
                                       : statusKind === 'queued'
@@ -1290,7 +1311,7 @@ export function BatchView({
                                 ? compactPreview(row.stateText)
                                 : firstMedia !== undefined
                                   ? `${firstMedia.name}${row.attachments.length > 1 ? ` +${String(row.attachments.length - 1)}` : ''}`
-                                  : 'Empty input — click to edit'}
+                                  : 'Empty input. Click to edit.'}
                             </span>
                           </button>
 
@@ -1315,14 +1336,14 @@ export function BatchView({
                         if (!hasAns) {
                           return (
                             <td key={col} className={styles.cellAnswer}>
-                              <span className={styles.cellEmpty}>—</span>
+                              <span className={styles.cellEmpty}>{NO_VALUE}</span>
                             </td>
                           );
                         }
                         const routed = routeCellAnswer(rawAns, mode, policy);
                         const summary = formatAnswerSummary(rawAns);
                         const confVal = routed.isNull && routed.pNull !== null ? routed.pNull : routed.confidence;
-                        const tone: BadgeTone = routed.tone;
+                        const tone = routeChipOf(routed.route, mode === 'decide').tone;
 
                         return (
                           <td key={col} className={styles.cellAnswer}>
@@ -1559,13 +1580,7 @@ export function BatchView({
                       result={drawerRow.result}
                       requestFields={requestFieldsMap}
                       mode={mode}
-                      presets={[]}
-                      canRun={false}
-                      onRun={noop}
-                      onPickPreset={noop}
                       policy={policy}
-                      onPolicyChange={onPolicyChange}
-                      hidePolicyBar
                     />
                   </div>
 

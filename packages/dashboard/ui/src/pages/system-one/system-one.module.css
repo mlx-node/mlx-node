@@ -1,8 +1,8 @@
-.headerControls,
 .headerActions {
   display: flex;
-  flex-wrap: nowrap;
+  flex-wrap: wrap;
   align-items: center;
+  justify-content: flex-end;
   gap: var(--space-2);
 }
 
@@ -21,14 +21,6 @@
 
 .runSlot > button {
   flex: 1 1 auto;
-}
-
-.popoverList {
-  display: grid;
-  gap: 2px;
-  min-width: 18rem;
-  max-width: 24rem;
-  padding: var(--space-1-5);
 }
 
 .popoverItem {
@@ -67,64 +59,6 @@
   color: var(--text-secondary);
 }
 
-.offlineStrip {
-  display: flex;
-  flex-wrap: wrap;
-  align-items: center;
-  justify-content: space-between;
-  gap: var(--space-2);
-  padding: 10px 16px;
-  border: 1px solid var(--border);
-  border-radius: var(--radius-control);
-  background: var(--surface-muted);
-  color: var(--text-secondary);
-  font-size: var(--text-xs);
-}
-
-.workspace {
-  display: grid;
-  grid-template-columns: minmax(0, 1.05fr) minmax(0, 1fr);
-  align-items: stretch;
-  gap: var(--space-4);
-  min-width: 0;
-  min-height: 540px;
-}
-
-@media (max-width: 980px) {
-  .workspace {
-    grid-template-columns: minmax(0, 1fr);
-    min-height: 0;
-  }
-}
-
-/* Match NowPanel breathing room: 20px inset padding, spacious header, zero full-bleed borders hitting rounded corners. */
-.panePanel {
-  display: flex;
-  flex-direction: column;
-  min-height: 0;
-  padding: 20px;
-}
-
-.panePanel > header {
-  margin-bottom: var(--space-4);
-}
-
-.paneContent {
-  display: flex;
-  flex: 1 1 auto;
-  flex-direction: column;
-  min-width: 0;
-  min-height: 0;
-}
-
-.visualStack {
-  display: flex;
-  flex: 1 1 auto;
-  flex-direction: column;
-  gap: 20px;
-  min-width: 0;
-}
-
 .jsonStack {
   display: flex;
   flex: 1 1 auto;
@@ -133,122 +67,14 @@
   min-width: 0;
 }
 
-/* Output status line. Its faces share one grid cell, so the box has the height of the tallest face. */
-.runLine {
-  display: grid;
-  align-items: center;
-  box-sizing: border-box;
-  min-height: 44px;
-  margin-bottom: var(--space-3);
-  padding: 10px 14px;
-  border-radius: var(--radius-control);
-  background: var(--surface-muted);
-}
-
-.runLine > * {
-  grid-area: 1 / 1;
-  min-width: 0;
-}
-
-/* A run shorter than the hold changes nothing here. */
-.runLineWait {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: var(--space-3);
-  animation: run-line-arrive var(--duration-fast) var(--ease-enter) var(--duration-hold) both;
-}
-
-.runLine > [data-leaving] {
-  pointer-events: none;
-  animation: run-line-leave var(--duration-fast) var(--ease-standard) var(--duration-hold) both;
-}
-
-@keyframes run-line-arrive {
-  from {
-    opacity: 0;
-  }
-}
-
-@keyframes run-line-leave {
-  to {
-    opacity: 0;
-  }
-}
-
-.runLineRest {
-  margin: 0;
-  overflow: hidden;
-  font-size: var(--text-sm);
-  color: var(--text-secondary);
-  text-overflow: ellipsis;
-  white-space: nowrap;
-}
-
-.runLineFailed {
-  display: flex;
-  align-items: flex-start;
-  gap: var(--space-2);
-}
-
-.runLineFailed > svg {
-  flex: none;
-  margin-top: 2px;
-  color: var(--danger);
-}
-
-.runLineFailed > p {
-  display: -webkit-box;
-  margin: 0;
-  overflow: hidden;
-  font-size: var(--text-sm);
-  line-height: 1.5;
-  color: var(--text-secondary);
-  overflow-wrap: anywhere;
-  user-select: text;
-  -webkit-box-orient: vertical;
-  -webkit-line-clamp: 3;
-}
-
-.runLineFailed strong {
-  color: var(--foreground);
-  font-weight: 500;
-}
-
 .answerNoValue {
   color: var(--text-muted);
-}
-
-/* Left pane: Source + Options + inset hairline + Fields */
-.sourceSection {
-  display: grid;
-  gap: 12px;
-  min-width: 0;
-}
-
-.sourceHead {
-  display: flex;
-  align-items: flex-start;
-  justify-content: space-between;
-  gap: var(--space-2);
-}
-
-.sectionHeadingGroup {
-  display: grid;
-  gap: 2px;
-  min-width: 0;
 }
 
 .sectionHint {
   font-size: var(--text-xs);
   color: var(--text-muted);
   line-height: 1.4;
-}
-
-.sourceHeadRight {
-  display: flex;
-  align-items: center;
-  gap: var(--space-1-5);
 }
 
 .sectionLabel {
@@ -269,42 +95,6 @@
   color: var(--text-secondary);
 }
 
-.charCount {
-  font-size: var(--text-xs);
-  color: var(--text-muted);
-  font-variant-numeric: tabular-nums;
-}
-
-.clearBtn {
-  min-height: 1.35rem;
-  padding-inline: var(--space-1-5);
-  font-size: var(--text-xs);
-}
-
-.stateTextarea {
-  box-sizing: border-box;
-  width: 100%;
-  min-height: 8rem;
-  padding: 12px 14px;
-  border: 1px solid var(--border-subtle);
-  border-radius: var(--radius-control);
-  background: var(--surface-muted);
-  color: var(--foreground);
-  font-family: var(--font-body);
-  font-size: var(--text-sm);
-  line-height: var(--leading-prose);
-  resize: vertical;
-  transition:
-    border-color var(--duration-fast) var(--ease-standard),
-    background-color var(--duration-fast) var(--ease-standard);
-}
-
-.stateTextarea:focus {
-  outline: none;
-  border-color: var(--border-strong);
-  background: var(--surface);
-}
-
 .optionsDisclosure {
   margin-inline: -8px;
 }
@@ -320,12 +110,6 @@
   flex-wrap: wrap;
   align-items: center;
   gap: var(--space-4);
-}
-
-.sectionDivider {
-  height: 1px;
-  background: var(--border-subtle);
-  flex: none;
 }
 
 /* Inset hairline accordion for Fields & Questions (modeled on KeyValue rows) */
@@ -345,32 +129,13 @@
   gap: 2px var(--space-2);
 }
 
-.sectionHeader > .sectionHeadingGroup {
-  display: contents;
-}
-
 .sectionHeader .sectionHint {
   grid-row: 2;
   grid-column: 1 / -1;
 }
 
-.sectionHeaderActions {
-  display: flex;
-  flex: none;
-  align-items: center;
-  gap: var(--space-1);
-}
-
 .emptySection {
   padding-block: var(--space-4);
-}
-
-.emptyActions {
-  display: flex;
-  flex-wrap: wrap;
-  align-items: center;
-  justify-content: center;
-  gap: var(--space-2);
 }
 
 .accordionList {
@@ -419,13 +184,6 @@
 
 .accordionRow[data-open='true'] .rowTrigger {
   background: var(--row-hover);
-}
-
-.rowDot {
-  width: 6px;
-  height: 6px;
-  border-radius: var(--radius-pill);
-  flex: none;
 }
 
 .rowName,
@@ -653,221 +411,11 @@
   background: var(--surface);
 }
 
-/* Right pane: Output Answers / Highlights / Raw JSON */
-.emptyCenter {
-  display: flex;
-  flex: 1 1 auto;
-  align-items: center;
-  justify-content: center;
-  min-height: 440px;
-  padding: var(--space-6);
-}
-
-.onboarding {
-  display: flex;
-  flex-direction: column;
-  gap: 18px;
-  min-width: 0;
-}
-
-.onboardingHead {
-  display: grid;
-  gap: 4px;
-}
-
-.onboardingTitle {
-  margin: 0;
-  font-size: var(--text-sm);
-  font-weight: 500;
-  color: var(--foreground);
-}
-
-.onboardingDesc {
-  margin: 0;
-  font-size: var(--text-sm);
-  color: var(--text-secondary);
-  line-height: var(--leading-prose);
-}
-
-.onboardingSteps {
-  display: grid;
-  gap: 8px;
-  margin: 0;
-  padding: 0;
-  list-style: none;
-  font-size: var(--text-xs);
-  color: var(--text-secondary);
-}
-
-.onboardingSteps li {
-  display: flex;
-  align-items: center;
-  gap: var(--space-2-5);
-}
-
-.stepNum {
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  width: 18px;
-  height: 18px;
-  border-radius: var(--radius-pill);
-  background: var(--surface-muted);
-  border: 1px solid var(--border-subtle);
-  color: var(--foreground);
-  font-size: var(--text-xs);
-  font-weight: 500;
-  font-variant-numeric: tabular-nums;
-  flex: none;
-}
-
-.onboardingPresets {
-  display: grid;
-  gap: var(--space-2);
-  padding-top: var(--space-3);
-  border-top: 1px solid var(--border-subtle);
-}
-
-.onboardingList {
-  display: flex;
-  flex-direction: column;
-}
-
-.onboardingRow {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: var(--space-3);
-  width: calc(100% + 16px);
-  margin-inline: -8px;
-  padding: 10px 8px;
-  border: 0;
-  border-radius: var(--radius-control);
-  background: transparent;
-  box-shadow: inset 0 -1px 0 var(--border-subtle);
-  color: var(--foreground);
-  font: inherit;
-  text-align: left;
-  cursor: pointer;
-  transition: background-color var(--duration-fast) var(--ease-standard);
-}
-
-.onboardingRow:last-child {
-  box-shadow: none;
-}
-
-.onboardingRow:hover {
-  background: var(--row-hover);
-}
-
-.onboardingRowText {
-  display: grid;
-  gap: 2px;
-  min-width: 0;
-}
-
-.onboardingRowTitle {
-  display: flex;
-  align-items: center;
-  gap: var(--space-1-5);
-  font-size: var(--text-sm);
-  font-weight: 500;
-  color: var(--foreground);
-}
-
-.onboardingRowDesc {
-  font-size: var(--text-xs);
-  color: var(--text-secondary);
-  line-height: 1.4;
-}
-
-.onboardingArrow {
-  flex: none;
-  color: var(--text-muted);
-  transition:
-    transform var(--duration-fast) var(--ease-standard),
-    color var(--duration-fast) var(--ease-standard);
-}
-
-.onboardingRow:hover .onboardingArrow {
-  color: var(--foreground);
-  transform: translateX(2px);
-}
-
-.answerList {
-  display: flex;
-  flex-direction: column;
-  min-width: 0;
-  transition: opacity var(--duration-standard) var(--ease-standard);
-}
-
-/* Answers of the run before, while the next run is in flight. */
-.answerList[data-held] {
-  opacity: 0.5;
-}
-
-.answerRow {
-  display: grid;
-  gap: var(--space-2);
-  padding-block: 12px;
-  box-shadow: inset 0 -1px 0 var(--border-subtle);
-  min-width: 0;
-}
-
-.answerRow:first-child {
-  padding-top: 2px;
-}
-
-.answerRow:last-child {
-  padding-bottom: 0;
-  box-shadow: none;
-}
-
-.answerHead {
-  display: flex;
-  flex-wrap: wrap;
-  align-items: center;
-  justify-content: space-between;
-  gap: var(--space-2);
-}
-
-.answerTitleGroup {
-  display: flex;
-  align-items: center;
-  gap: var(--space-2);
-  min-width: 0;
-}
-
-.answerName {
-  font-family: var(--font-code);
-  font-size: var(--text-sm);
-  font-weight: 500;
-  color: var(--foreground);
-  min-width: 0;
-  overflow-wrap: anywhere;
-}
-
-.answerType {
-  font-size: var(--text-xs);
-  color: var(--text-muted);
-}
-
 .answerPills {
   display: flex;
   flex-wrap: wrap;
   align-items: center;
   gap: var(--space-1-5);
-}
-
-.spanBtn {
-  min-height: 1.35rem;
-  padding-inline: var(--space-1-5);
-  font-size: var(--text-xs);
-}
-
-.answerBody {
-  min-width: 0;
-  padding-left: 14px;
 }
 
 .scalarValue {
@@ -935,24 +483,6 @@
 
 .flatTable tr:last-child td {
   box-shadow: none;
-}
-
-.probList {
-  display: grid;
-  gap: var(--space-2);
-  padding-left: 14px;
-}
-
-.probRow {
-  display: grid;
-  gap: 4px;
-}
-
-.probMeta {
-  display: flex;
-  justify-content: space-between;
-  gap: var(--space-2);
-  font-size: var(--text-xs);
 }
 
 /* History drawer styles (shared with history-drawer.tsx) */
@@ -1211,69 +741,6 @@
   pointer-events: auto;
 }
 
-/* Live decision routing policy strip */
-.policyBar {
-  display: grid;
-  gap: var(--space-2-5);
-  margin-bottom: var(--space-3-5);
-  padding: 10px 12px;
-  border: 1px solid var(--border-subtle);
-  border-radius: var(--radius-control);
-  background: var(--surface-muted);
-}
-
-.policyTop {
-  display: flex;
-  flex-wrap: wrap;
-  align-items: center;
-  justify-content: space-between;
-  gap: var(--space-2);
-}
-
-.policyTitle {
-  font-size: var(--text-xs);
-  font-weight: 500;
-  color: var(--text-secondary);
-}
-
-.policyCounts {
-  display: flex;
-  flex-wrap: wrap;
-  align-items: center;
-  gap: var(--space-1-5);
-  font-variant-numeric: tabular-nums;
-}
-
-.policySliders {
-  display: grid;
-  grid-template-columns: repeat(auto-fit, minmax(150px, 1fr));
-  gap: var(--space-2-5) var(--space-4);
-}
-
-.policySliderGroup {
-  display: grid;
-  gap: 5px;
-  min-width: 0;
-  cursor: pointer;
-}
-
-.policySliderHead {
-  display: flex;
-  align-items: baseline;
-  justify-content: space-between;
-  gap: var(--space-2);
-  font-size: var(--text-xs);
-  color: var(--text-secondary);
-}
-
-.policySliderVal {
-  color: var(--foreground);
-  font-family: var(--font-code);
-  font-size: var(--text-xs);
-  font-weight: 500;
-  font-variant-numeric: tabular-nums;
-}
-
 .policyRange {
   -webkit-appearance: none;
   appearance: none;
@@ -1336,21 +803,744 @@
   box-shadow: var(--control-thumb-shadow);
 }
 
-/* 3-zone calibrated Yes/No decision track */
+.apiCmdLine {
+  display: flex;
+  align-items: center;
+  gap: var(--space-2);
+  min-width: 0;
+  min-height: 40px;
+  padding: 4px 6px 4px 12px;
+  border: 1px solid var(--border-subtle);
+  border-radius: var(--radius-control);
+  background: var(--surface-muted);
+}
+
+.apiCmdText {
+  flex: 1 1 auto;
+  min-width: 0;
+  font-family: var(--font-code);
+  font-size: var(--text-xs);
+  color: var(--foreground);
+}
+
+.emptyCenter {
+  display: flex;
+  flex: 1 1 auto;
+  align-items: center;
+  justify-content: center;
+  min-height: 240px;
+  padding: var(--space-6);
+}
+
+/* Workspace bar: Single or Batch, then the models and API drawers. */
+.workspaceBar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--space-2);
+}
+
+.workspaceBarEnd {
+  display: flex;
+  align-items: center;
+  gap: var(--space-1);
+}
+
+.apiLive {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  margin-left: 2px;
+}
+
+.apiLivePort {
+  font-family: var(--font-code);
+  font-size: var(--text-xs);
+  color: var(--text-secondary);
+  font-variant-numeric: tabular-nums;
+}
+
+/*
+ * The workspace frame. At 960px and wider the two panes sit side by side, the frame fills the window below the
+ * header (--s1-above is the space above it) and each pane scrolls inside itself. Narrower, the panes stack and grow.
+ */
+.frame {
+  --s1-above: 226px;
+  position: relative;
+  min-width: 0;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-surface);
+  background: var(--surface);
+  container: s1-frame / inline-size;
+}
+
+.frame[data-notice] {
+  --s1-above: 278px;
+}
+
+.frame > svg {
+  display: none;
+}
+
+.frameBody {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+  overflow: clip;
+  border-radius: inherit;
+}
+
+.frameGrid {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  min-width: 0;
+}
+
+.sourcePane,
+.answerPane {
+  position: relative;
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+  min-height: 0;
+}
+
+.answerPane {
+  box-shadow: inset 0 1px 0 var(--border-subtle);
+}
+
+.paneHead {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--space-2) var(--space-3);
+  min-height: 32px;
+  padding: var(--space-4) var(--space-5) var(--space-3);
+}
+
+.paneTitleGroup {
+  display: grid;
+  gap: 2px;
+  min-width: 0;
+}
+
+.paneTitle {
+  margin: 0;
+  font-size: var(--text-sm);
+  font-weight: 500;
+  color: var(--foreground);
+}
+
+.paneHint {
+  font-size: var(--text-xs);
+  line-height: 1.4;
+  color: var(--text-muted);
+}
+
+.paneScroll {
+  display: flex;
+  flex: 1 1 auto;
+  flex-direction: column;
+  min-width: 0;
+  min-height: 0;
+  padding: var(--space-1) var(--space-5) var(--space-5);
+}
+
+@container s1-frame (min-width: 960px) {
+  .frameBody {
+    height: max(560px, calc(100dvh - var(--s1-above)));
+  }
+
+  .frameGrid {
+    flex: 1 1 0;
+    grid-template-columns: minmax(0, 1fr) minmax(380px, 0.9fr);
+    min-height: 0;
+  }
+
+  .answerPane {
+    box-shadow: inset 1px 0 0 var(--border-subtle);
+  }
+
+  .paneScroll {
+    overflow: auto;
+    overscroll-behavior: contain;
+  }
+
+  /* The visible height of the pane sizes the pictures (`100cqh` in .pictureFrame). */
+  .paneBody {
+    container-type: size;
+  }
+
+  .frame > svg {
+    display: block;
+  }
+}
+
+/* Source pane */
+.sourceEdit {
+  display: grid;
+  align-content: start;
+  gap: var(--space-3);
+  min-width: 0;
+}
+
+.evidenceCanvas {
+  display: flex;
+  flex: 1 1 auto;
+  flex-direction: column;
+  gap: var(--space-4);
+  padding: var(--space-4);
+  border-radius: var(--radius-control);
+  background: var(--surface-muted);
+}
+
+.paneBody {
+  position: relative;
+  display: flex;
+  flex: 1 1 auto;
+  flex-direction: column;
+  min-width: 0;
+  min-height: 0;
+}
+
+/* One sheet the model reads: the text, an image, a PDF page. */
+.sheetFrame {
+  position: relative;
+  overflow: hidden;
+  border-radius: var(--radius-control);
+}
+
+.textSheet {
+  margin: 0;
+  padding: var(--space-5) var(--space-5) var(--space-6);
+  border: 1px solid var(--border-subtle);
+  border-radius: inherit;
+  background: var(--background);
+  color: var(--foreground);
+  font-family: var(--font-code);
+  font-size: var(--text-code);
+  line-height: 1.8;
+  white-space: pre-wrap;
+  word-break: break-word;
+}
+
+.mediaSheet {
+  display: grid;
+  gap: var(--space-2);
+  min-width: 0;
+  margin: 0;
+}
+
+.sheetCaption {
+  display: flex;
+  align-items: baseline;
+  gap: var(--space-2);
+  min-width: 0;
+  font-size: var(--text-xs);
+  color: var(--text-secondary);
+}
+
+.sheetName {
+  overflow: hidden;
+  min-width: 0;
+  color: var(--foreground);
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.sheetMeta {
+  flex: none;
+  font-variant-numeric: tabular-nums;
+}
+
+.pageStack {
+  display: grid;
+  gap: var(--space-3);
+  min-width: 0;
+}
+
+/* An image or a page, as large as fits: the full width, or the visible height of the pane, whichever is smaller. */
+.pictureFrame {
+  --sheet-max-h: calc(100cqh - 4.5rem);
+
+  width: min(100%, calc(var(--sheet-max-h) * var(--aspect)));
+  margin-inline: auto;
+  border: 1px solid var(--border-subtle);
+  background: var(--background);
+  aspect-ratio: var(--aspect);
+}
+
+.sheetPicture {
+  position: absolute;
+  top: 50%;
+  left: 50%;
+  display: block;
+  width: 100%;
+  height: 100%;
+  object-fit: contain;
+  transform: translate(-50%, -50%) rotate(var(--turn, 0deg));
+}
+
+/* A quarter turn: the frame has the turned shape, so the picture is laid out with its sides swapped, then turned. */
+.sheetPicture[data-quarter] {
+  width: calc(100% / var(--aspect));
+  height: calc(100% * var(--aspect));
+}
+
+.pageWaiting {
+  background: color-mix(in oklab, var(--background) 70%, var(--surface-muted));
+}
+
+.sheetNote {
+  margin: 0;
+  font-size: var(--text-xs);
+  color: var(--text-secondary);
+  text-align: center;
+}
+
+/* While a run reads, a band of light sweeps each sheet. Its edge sits at the bottom of a sheet-tall box, so
+   translateY(-100%) → 0 carries it from top to bottom; the sweep time follows the sheet's height. */
+.sheetScan {
+  position: absolute;
+  inset: 0;
+  z-index: 1;
+  overflow: hidden;
+  border-radius: inherit;
+  pointer-events: none;
+}
+
+.sheetScan::before {
+  position: absolute;
+  inset: 0;
+  background: linear-gradient(
+    to bottom,
+    transparent calc(100% - 4.5rem),
+    color-mix(in oklab, var(--model-1) 12%, transparent) calc(100% - 1px),
+    color-mix(in oklab, var(--model-1) 55%, transparent) calc(100% - 1px)
+  );
+  content: '';
+  opacity: 0;
+  transform: translateY(-100%);
+  animation: scan-sweep var(--sweep) var(--ease-in-out) calc(var(--duration-hold) * (1 + min(var(--i, 0), 6))) infinite;
+}
+
+@keyframes scan-sweep {
+  0% {
+    opacity: 0;
+    transform: translateY(-100%);
+  }
+
+  12%,
+  88% {
+    opacity: 1;
+  }
+
+  100% {
+    opacity: 0;
+    transform: translateY(0);
+  }
+}
+
+.examples {
+  display: grid;
+  gap: var(--space-2);
+  padding-top: var(--space-2);
+}
+
+.examplesTitle {
+  font-size: var(--text-xs);
+  color: var(--text-secondary);
+}
+
+.examplesGrid {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(200px, 1fr));
+  gap: var(--space-2);
+}
+
+.exampleCard {
+  display: grid;
+  align-content: start;
+  gap: 2px;
+  padding: 10px 12px;
+  border: 1px solid var(--border-subtle);
+  border-radius: var(--radius-control);
+  background: transparent;
+  color: inherit;
+  font: inherit;
+  text-align: left;
+  cursor: pointer;
+  transition:
+    background-color var(--duration-fast) var(--ease-standard),
+    border-color var(--duration-fast) var(--ease-standard);
+}
+
+.exampleCard:hover {
+  border-color: var(--border);
+  background: var(--row-hover);
+}
+
+.exampleCard:disabled {
+  cursor: default;
+  opacity: 0.6;
+}
+
+.exampleLabel {
+  font-size: var(--text-sm);
+  font-weight: 500;
+  color: var(--foreground);
+}
+
+.exampleDesc {
+  font-size: var(--text-xs);
+  line-height: 1.4;
+  color: var(--text-secondary);
+}
+
+/* Routing policy row under the answer pane head */
+.policyRow {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: flex-end;
+  justify-content: space-between;
+  gap: var(--space-2) var(--space-4);
+  padding: 0 var(--space-5) var(--space-3);
+  box-shadow: inset 0 -1px 0 var(--border-subtle);
+}
+
+.policySliders {
+  display: flex;
+  flex: 1 1 240px;
+  flex-wrap: wrap;
+  gap: var(--space-2) var(--space-4);
+  min-width: 0;
+}
+
+.policySlider {
+  display: grid;
+  flex: 1 1 140px;
+  gap: 4px;
+  min-width: 120px;
+  max-width: 220px;
+  cursor: pointer;
+}
+
+.policySliderHead {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: var(--space-2);
+  font-size: var(--text-xs);
+  color: var(--text-secondary);
+}
+
+.policySliderVal {
+  color: var(--foreground);
+  font-family: var(--font-code);
+  font-size: var(--text-xs);
+  font-weight: 500;
+  font-variant-numeric: tabular-nums;
+}
+
+.policyCounts {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--space-1-5);
+}
+
+.countChip,
+.routeChip {
+  --tone: var(--text-secondary);
+  display: inline-flex;
+  align-items: center;
+  box-sizing: border-box;
+  min-height: 20px;
+  padding: 0 8px;
+  border-radius: 5px;
+  background: color-mix(in oklab, var(--tone) 12%, var(--surface));
+  color: color-mix(in oklab, var(--tone) 84%, var(--foreground));
+  font-size: 11px;
+  font-weight: 500;
+  font-variant-numeric: tabular-nums;
+  line-height: 1;
+  white-space: nowrap;
+  transition:
+    background-color var(--duration-fast) var(--ease-standard),
+    color var(--duration-fast) var(--ease-standard);
+}
+
+.countChip[data-tone='success'],
+.routeChip[data-tone='success'] {
+  --tone: var(--success);
+}
+
+.countChip[data-tone='warning'],
+.routeChip[data-tone='warning'] {
+  --tone: var(--warning);
+}
+
+.routeChip[data-tone='danger'] {
+  --tone: var(--danger);
+}
+
+/* The merged list: one row per field or question, with its answer once a run has one. */
+.listWrap {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-3);
+  min-width: 0;
+}
+
+.answerList {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+  transition: opacity var(--duration-standard) var(--ease-standard);
+}
+
+/* Answers of the run before, while the next run is in flight. */
+.answerList[data-held] {
+  opacity: 0.5;
+  transition-delay: var(--duration-hold);
+}
+
+.row {
+  position: relative;
+  display: grid;
+  gap: 6px;
+  min-width: 0;
+  margin-inline: -10px;
+  padding: 8px 10px;
+  border-radius: var(--radius-control);
+  box-shadow: inset 0 -1px 0 var(--border-subtle);
+  transition:
+    background-color var(--duration-fast) var(--ease-standard),
+    box-shadow var(--duration-fast) var(--ease-standard);
+}
+
+.row:last-child {
+  box-shadow: none;
+}
+
+.row[data-active] {
+  background: var(--row-hover);
+}
+
+.row[data-selected] {
+  background: color-mix(in oklab, var(--c, var(--accent)) 8%, var(--surface));
+}
+
+/* Below the auto-accept cutoff: a rule on the leading edge. */
+.row[data-review]::before {
+  position: absolute;
+  top: 8px;
+  bottom: 8px;
+  left: 0;
+  width: 2px;
+  border-radius: 1px;
+  background: var(--warning);
+  content: '';
+}
+
+.rowHead {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 4px var(--space-2);
+  min-width: 0;
+}
+
+.rowMain {
+  display: flex;
+  flex: 1 1 auto;
+  flex-wrap: wrap;
+  row-gap: 2px;
+  align-items: center;
+  gap: var(--space-2-5);
+  min-width: 0;
+  min-height: 28px;
+  padding: 0;
+  border: 0;
+  background: transparent;
+  color: var(--foreground);
+  font: inherit;
+  text-align: left;
+  cursor: pointer;
+}
+
+.rowEnd {
+  display: flex;
+  flex: 0 1 auto;
+  align-items: center;
+  min-width: 0;
+  margin-left: auto;
+}
+
+/* A long name wraps instead of running under the answer chips. */
+.rowMain .rowName {
+  max-width: 100%;
+  overflow-wrap: anywhere;
+  white-space: normal;
+}
+
+.rowAction {
+  display: flex;
+  flex: none;
+  align-items: center;
+  opacity: 0;
+  transition: opacity var(--duration-fast) var(--ease-standard);
+}
+
+.row:hover .rowAction,
+.row:focus-within .rowAction,
+.rowAction[data-shown] {
+  opacity: 1;
+}
+
+@media (pointer: coarse) {
+  .rowAction {
+    opacity: 1;
+  }
+}
+
+.rowValue {
+  min-width: 0;
+  padding-left: calc(6px + var(--space-2-5));
+}
+
+.rowValue[data-land] {
+  animation: row-land var(--duration-standard) var(--ease-enter) calc(var(--i, 0) * var(--stagger-item)) both;
+}
+
+@keyframes row-land {
+  from {
+    opacity: 0;
+    transform: translateY(4px);
+  }
+}
+
+.rowDot {
+  flex: none;
+  width: 6px;
+  height: 6px;
+  border-radius: var(--radius-pill);
+  background: var(--c, var(--text-muted));
+}
+
+.editorClip {
+  overflow: hidden;
+}
+
+.listFooter {
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--space-1);
+}
+
+.listEmpty {
+  display: grid;
+  flex: 1 1 auto;
+  align-content: center;
+  justify-items: center;
+  gap: var(--space-1-5);
+  min-height: 240px;
+  padding: var(--space-6) var(--space-4);
+  text-align: center;
+}
+
+.listEmptyTitle {
+  margin: 0;
+  font-size: var(--text-sm);
+  font-weight: 500;
+  color: var(--foreground);
+}
+
+.listEmptyText {
+  margin: 0;
+  font-size: var(--text-xs);
+  color: var(--text-secondary);
+}
+
+.listEmptyActions {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: center;
+  gap: var(--space-1);
+  margin-top: var(--space-2);
+}
+
+.clefValue {
+  font-size: var(--text-sm);
+  font-weight: 500;
+  color: var(--foreground);
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+
+.confText {
+  font-size: var(--text-xs);
+  color: var(--text-secondary);
+  font-variant-numeric: tabular-nums;
+}
+
+.badgeWrap {
+  display: inline-flex;
+}
+
+/* Read-only answers, as the Batch case drawer shows them. */
+.readRow {
+  display: grid;
+  gap: 6px;
+  min-width: 0;
+  padding: 10px 0;
+  box-shadow: inset 0 -1px 0 var(--border-subtle);
+}
+
+.readRow:last-child {
+  box-shadow: none;
+}
+
+.readRow[data-review] {
+  position: relative;
+  padding-left: 10px;
+}
+
+.readRow[data-review]::before {
+  position: absolute;
+  top: 10px;
+  bottom: 10px;
+  left: 0;
+  width: 2px;
+  border-radius: 1px;
+  background: var(--warning);
+  content: '';
+}
+
+.readHead {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--space-2);
+  min-width: 0;
+}
+
+/* Yes/no: a 0 to 100 track in three zones, the two cutoffs, and the answer as a dot. */
 .decisionTrackWrap {
   display: grid;
   gap: 6px;
+  max-width: 420px;
   padding-top: 2px;
 }
 
 .decisionTrack {
   position: relative;
   display: flex;
-  align-items: stretch;
   height: 8px;
   border-radius: var(--radius-pill);
   background: var(--surface-muted);
-  box-shadow: inset 0 0 0 1px var(--border-subtle);
 }
 
 .decisionZoneNo,
@@ -1362,70 +1552,56 @@
 
 .decisionZoneNo {
   border-radius: var(--radius-pill) 0 0 var(--radius-pill);
-  background: color-mix(in oklab, var(--text-muted) 22%, transparent);
+  background: color-mix(in oklab, var(--danger) 10%, transparent);
 }
 
 .decisionZoneReview {
-  background: color-mix(in oklab, var(--warning) 26%, transparent);
+  background: color-mix(in oklab, var(--warning) 10%, transparent);
 }
 
 .decisionZoneYes {
   border-radius: 0 var(--radius-pill) var(--radius-pill) 0;
-  background: color-mix(in oklab, var(--success) 28%, transparent);
+  background: color-mix(in oklab, var(--success) 10%, transparent);
 }
 
 .decisionTick {
   position: absolute;
   top: -3px;
   bottom: -3px;
-  width: 0;
-  border-left: 1.5px dashed var(--text-secondary);
-  transform: translateX(-0.75px);
-  pointer-events: none;
+  width: 1.5px;
+  border-radius: 1px;
+  background: var(--text-secondary);
+  transform: translateX(-50%);
+  transition: left var(--duration-fast) var(--ease-standard);
 }
 
 .decisionPip {
   position: absolute;
   top: 50%;
+  box-sizing: border-box;
   width: 12px;
   height: 12px;
   border: 2px solid var(--surface);
   border-radius: var(--radius-pill);
   background: var(--foreground);
-  box-shadow:
-    0 0 0 1px color-mix(in oklab, var(--foreground) 24%, transparent),
-    var(--shadow-resting);
   transform: translate(-50%, -50%);
-  pointer-events: none;
-  transition:
-    left var(--duration-fast) var(--ease-standard),
-    background-color var(--duration-fast) var(--ease-standard);
+  transition: background-color var(--duration-fast) var(--ease-standard);
 }
 
 .decisionPip[data-route='auto-yes'] {
   background: var(--success);
-  box-shadow:
-    0 0 0 1px color-mix(in oklab, var(--success) 55%, transparent),
-    var(--shadow-resting);
 }
 
 .decisionPip[data-route='auto-no'] {
-  background: var(--text-secondary);
-  box-shadow:
-    0 0 0 1px color-mix(in oklab, var(--text-secondary) 45%, transparent),
-    var(--shadow-resting);
+  background: var(--danger);
 }
 
 .decisionPip[data-route='review'] {
   background: var(--warning);
-  box-shadow:
-    0 0 0 1px color-mix(in oklab, var(--warning) 60%, transparent),
-    var(--shadow-resting);
 }
 
 .decisionAxis {
   display: flex;
-  align-items: center;
   justify-content: space-between;
   gap: var(--space-2);
   font-size: var(--text-xs);
@@ -1433,313 +1609,470 @@
   font-variant-numeric: tabular-nums;
 }
 
-/* Meter with confidence threshold cutoff tick */
-.meterWithCutoff {
-  position: relative;
+/* Choice and rating: one bar per option, the top one in the row's color, the cutoff as a tick. */
+.probList {
+  display: grid;
+  gap: 6px;
+  max-width: 480px;
 }
 
-.meterCutoffTick {
-  position: absolute;
-  top: -2px;
-  bottom: -2px;
-  width: 0;
-  border-left: 1.5px dashed color-mix(in oklab, var(--text-secondary) 75%, transparent);
-  transform: translateX(-0.75px);
-  pointer-events: none;
-}
-
-/* Review-routed answer row accent */
-.answerRow[data-review='true'] {
-  margin-inline: -10px;
-  padding-inline: 10px;
-  border-radius: var(--radius-inset);
-  background: color-mix(in oklab, var(--warning) 6%, transparent);
-  box-shadow:
-    inset 2px 0 0 color-mix(in oklab, var(--warning) 70%, transparent),
-    inset 0 -1px 0 var(--border-subtle);
-}
-
-.answerRow[data-review='true']:first-child {
-  padding-top: 10px;
-}
-
-.answerRow[data-review='true']:last-child {
-  padding-bottom: 12px;
-  box-shadow: inset 2px 0 0 color-mix(in oklab, var(--warning) 70%, transparent);
-}
-
-/* Compact live API endpoint strip */
-.apiStrip {
-  display: flex;
-  flex-wrap: wrap;
+.probRow {
+  display: grid;
+  grid-template-columns: minmax(0, 10rem) minmax(60px, 1fr) 4ch;
   align-items: center;
-  justify-content: space-between;
-  gap: var(--space-2-5);
-  padding: 8px 14px;
-  border: 1px solid var(--border);
-  border-radius: var(--radius-control);
-  background: var(--surface);
-  min-width: 0;
+  gap: var(--space-2);
+  font-size: var(--text-xs);
 }
 
-.apiStripLeft {
+.probLabel {
+  overflow: hidden;
+  color: var(--text-secondary);
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.probRow[data-top] .probLabel {
+  color: var(--foreground);
+  font-weight: 500;
+}
+
+.probTrack {
+  position: relative;
+  height: 6px;
+  border-radius: var(--radius-pill);
+  background: var(--surface-muted);
+}
+
+.probFill {
+  position: absolute;
+  inset-block: 0;
+  left: 0;
+  border-radius: var(--radius-pill);
+  background: color-mix(in oklab, var(--text-muted) 35%, transparent);
+}
+
+.probRow[data-top] .probFill {
+  background: var(--c, var(--accent));
+}
+
+.probTick {
+  position: absolute;
+  top: -3px;
+  bottom: -3px;
+  width: 1.5px;
+  border-radius: 1px;
+  background: var(--text-secondary);
+  transform: translateX(-50%);
+  transition: left var(--duration-fast) var(--ease-standard);
+}
+
+.probPct {
+  color: var(--text-secondary);
+  text-align: right;
+  font-variant-numeric: tabular-nums;
+}
+
+/* Run strip: the foot of the workspace frame. */
+.runStrip {
+  display: grid;
+  flex: none;
+  min-width: 0;
+  box-shadow: inset 0 1px 0 var(--border-subtle);
+  container: s1-strip / inline-size;
+}
+
+.runStripTop {
   display: flex;
-  flex-wrap: wrap;
   align-items: center;
   gap: var(--space-2);
   min-width: 0;
+  padding: 10px var(--space-5) 0;
 }
 
-.apiStripUrl {
-  font-family: var(--font-code);
-  font-size: var(--text-xs);
-  color: var(--foreground);
-  word-break: break-all;
-}
-
-.apiStripMeta {
-  display: inline-flex;
-  align-items: center;
-  gap: 6px;
-  font-size: var(--text-xs);
-  color: var(--text-secondary);
-}
-
-.apiStripMeta code {
-  padding: 1px 5px;
-  border-radius: 5px;
-  background: var(--surface-muted);
-  font-family: var(--font-code);
-  font-size: var(--text-xs);
-  color: var(--foreground);
-}
-
-.apiLiveDot {
-  width: 6px;
-  height: 6px;
-  border-radius: var(--radius-pill);
-  background: var(--success);
-  flex: none;
-}
-
-.apiStripActions {
+.runHead {
   display: flex;
-  align-items: center;
-  gap: var(--space-1-5);
-  margin-left: auto;
-}
-
-/* Inline API tip callout inside empty Output onboarding */
-.apiOnboardingTip {
-  display: flex;
+  flex: 1 1 auto;
   flex-wrap: wrap;
+  align-items: center;
+  gap: 2px var(--space-2);
+  min-width: 0;
+  min-height: 28px;
+}
+
+.runLogo {
+  flex: none;
+  width: 16px;
+  height: 16px;
+}
+
+.runModel {
+  flex: 0 1 auto;
+  min-width: 0;
+  overflow: hidden;
+  font-size: var(--text-sm);
+  font-weight: 500;
+  color: var(--foreground);
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+/* Three faces in one grid cell, so the strip keeps the height of the tallest. */
+.runFaces {
+  display: grid;
+  flex: 1 1 14rem;
+  align-items: center;
+  min-width: 0;
+}
+
+.runFaces > * {
+  grid-area: 1 / 1;
+  min-width: 0;
+}
+
+.runRest {
+  font-size: var(--text-sm);
+  color: var(--text-secondary);
+  font-variant-numeric: tabular-nums;
+  animation: face-in var(--duration-fast) var(--ease-enter);
+}
+
+.runFailed {
+  display: flex;
+  align-items: flex-start;
+  gap: var(--space-1-5);
+  animation: face-in var(--duration-fast) var(--ease-enter);
+}
+
+.runFailed > svg {
+  flex: none;
+  margin-top: 3px;
+  color: var(--danger);
+}
+
+.runFailedText {
+  font-size: var(--text-sm);
+  line-height: 1.45;
+  color: var(--text-secondary);
+  overflow-wrap: anywhere;
+  user-select: text;
+}
+
+.runFailedText strong {
+  color: var(--foreground);
+  font-weight: 500;
+}
+
+/* A run shorter than the hold changes nothing here. */
+.runWait {
+  display: flex;
   align-items: center;
   justify-content: space-between;
   gap: var(--space-3);
-  padding: 12px 14px;
-  border: 1px solid var(--border-subtle);
-  border-radius: var(--radius-control);
+  min-width: 0;
+  animation: face-in var(--duration-fast) var(--ease-enter) var(--duration-hold) both;
+}
+
+.runFaces > [data-leaving] {
+  pointer-events: none;
+  animation: face-out var(--duration-instant) var(--ease-standard) var(--duration-hold) both;
+}
+
+@keyframes face-in {
+  from {
+    opacity: 0;
+    transform: translateY(2px);
+  }
+}
+
+@keyframes face-out {
+  to {
+    opacity: 0;
+  }
+}
+
+.runDetailsButton {
+  flex: none;
+}
+
+.runDetailsChevron {
+  transition: transform var(--duration-fast) var(--ease-standard);
+}
+
+.runDetailsButton[aria-expanded='true'] .runDetailsChevron {
+  transform: rotate(180deg);
+}
+
+.runCells {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  min-width: 0;
+  padding: 8px var(--space-5) 12px;
+  transition: opacity var(--duration-standard) var(--ease-standard);
+}
+
+.runStrip[data-held] .runCells {
+  opacity: 0.5;
+  transition-delay: var(--duration-hold);
+}
+
+.runCell {
+  display: grid;
+  align-content: start;
+  gap: 2px;
+  min-width: 0;
+  padding: 0 var(--space-4);
+}
+
+.runCell:first-child {
+  padding-left: 0;
+}
+
+.runCell + .runCell {
+  box-shadow: inset 1px 0 0 var(--border-subtle);
+}
+
+.runCellLabel {
+  font-size: var(--text-xs);
+  color: var(--text-secondary);
+}
+
+.runCellValue {
+  font-size: var(--text-base);
+  font-weight: 500;
+  line-height: 1.3;
+  color: var(--foreground);
+  font-variant-numeric: tabular-nums;
+}
+
+.runCellUnit {
+  margin-left: 3px;
+  font-size: var(--text-xs);
+  font-weight: 400;
+  color: var(--text-secondary);
+}
+
+.runCellHint {
+  font-size: var(--text-xs);
+  line-height: 1.4;
+  color: var(--text-muted);
+  font-variant-numeric: tabular-nums;
+}
+
+.runCellMeter {
+  display: block;
+  padding-top: 6px;
+}
+
+.runDetailsClip {
+  overflow: hidden;
+}
+
+.runDetails {
+  display: grid;
+  grid-template-columns: minmax(0, 220px) minmax(0, 1fr);
+  gap: var(--space-6);
+  padding: var(--space-3) var(--space-5) var(--space-4);
+  box-shadow: inset 0 1px 0 var(--border-subtle);
+}
+
+@container s1-strip (max-width: 719px) {
+  .runCells {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    row-gap: var(--space-3);
+  }
+
+  .runCell:nth-child(odd) {
+    padding-left: 0;
+    box-shadow: none;
+  }
+
+  .runDetails {
+    grid-template-columns: minmax(0, 1fr);
+    gap: var(--space-4);
+  }
+}
+
+.runTokenTable {
+  width: 100%;
+  border-collapse: collapse;
+  font-size: var(--text-xs);
+  font-variant-numeric: tabular-nums;
+}
+
+.runTokenTable caption {
+  padding-bottom: 6px;
+  color: var(--text-secondary);
+  text-align: left;
+}
+
+.runTokenTable th,
+.runTokenTable td {
+  padding: 4px 0;
+}
+
+.runTokenTable th {
+  color: var(--text-secondary);
+  font-weight: 400;
+  text-align: left;
+}
+
+.runTokenTable td {
+  color: var(--foreground);
+  text-align: right;
+}
+
+.runTokenTable tr[data-total] th,
+.runTokenTable tr[data-total] td {
+  box-shadow: inset 0 1px 0 var(--border-subtle);
+  color: var(--foreground);
+  font-weight: 500;
+}
+
+.runConfList {
+  display: grid;
+  align-content: start;
+  gap: 6px;
+  min-width: 0;
+}
+
+.runConfCaption {
+  padding-bottom: 2px;
+  font-size: var(--text-xs);
+  color: var(--text-secondary);
+}
+
+.runConfRow {
+  display: grid;
+  grid-template-columns: minmax(0, 10rem) minmax(60px, 1fr) 4ch;
+  align-items: center;
+  gap: var(--space-2);
+  font-size: var(--text-xs);
+}
+
+.runConfName {
+  overflow: hidden;
+  font-family: var(--font-code);
+  color: var(--foreground);
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.runConfTrack {
+  position: relative;
+  height: 6px;
+  overflow: hidden;
+  border-radius: var(--radius-pill);
   background: var(--surface-muted);
 }
 
-.apiOnboardingTipText {
-  display: grid;
-  gap: 3px;
-  min-width: 0;
-  flex: 1 1 220px;
+.runConfFill {
+  position: absolute;
+  inset-block: 0;
+  left: 0;
+  border-radius: var(--radius-pill);
+  background: var(--c, var(--accent));
 }
 
-.apiOnboardingTipTitle {
-  display: inline-flex;
-  align-items: center;
-  gap: 6px;
+.runConfPct {
+  color: var(--text-secondary);
+  text-align: right;
+  font-variant-numeric: tabular-nums;
+}
+
+/* API drawer: three numbered steps. */
+.apiSteps {
+  display: grid;
+  gap: var(--space-6);
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+.apiStep {
+  display: grid;
+  grid-template-columns: 24px minmax(0, 1fr);
+  gap: var(--space-3);
+}
+
+.apiStepNum {
+  display: grid;
+  place-items: center;
+  width: 24px;
+  height: 24px;
+  border-radius: var(--radius-pill);
+  background: var(--surface-muted);
+  color: var(--text-secondary);
   font-size: var(--text-xs);
   font-weight: 500;
-  color: var(--foreground);
+  font-variant-numeric: tabular-nums;
 }
 
-.apiOnboardingTipDesc {
-  margin: 0;
-  font-size: var(--text-xs);
-  color: var(--text-secondary);
-  line-height: 1.45;
-}
-
-.apiOnboardingTipDesc code {
-  padding: 1px 4px;
-  border-radius: 4px;
-  background: var(--surface);
-  border: 1px solid var(--border-subtle);
-  font-family: var(--font-code);
-  font-size: var(--text-xs);
-  color: var(--foreground);
-}
-
-/* API Guide slide-over drawer */
-.apiGuideStack {
-  display: grid;
-  gap: 22px;
-  min-width: 0;
-}
-
-.apiGuideSection {
+.apiStepBody {
   display: grid;
   gap: var(--space-2-5);
   min-width: 0;
 }
 
-.apiGuideStepHead {
-  display: flex;
-  flex-wrap: wrap;
-  align-items: center;
-  gap: var(--space-2);
-}
-
-.apiGuideStepTitle {
+.apiStepTitle {
+  margin: 3px 0 0;
   font-size: var(--text-sm);
   font-weight: 500;
   color: var(--foreground);
 }
 
-.apiEndpointCard {
-  display: grid;
-  gap: 8px;
-  padding: 12px 14px;
-  border: 1px solid var(--border);
-  border-radius: var(--radius-control);
-  background: var(--surface-muted);
-}
-
-.apiEndpointRow {
-  display: flex;
-  align-items: center;
-  gap: var(--space-2);
-  min-width: 0;
-}
-
-.apiEndpointUrl {
-  flex: 1 1 auto;
-  min-width: 0;
-  font-family: var(--font-code);
-  font-size: var(--text-xs);
-  color: var(--foreground);
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-}
-
-.apiEndpointMeta {
-  display: flex;
-  flex-wrap: wrap;
-  align-items: center;
-  gap: 6px;
-  font-size: var(--text-xs);
-  color: var(--text-secondary);
-  font-family: var(--font-code);
-}
-
-.apiCmdBox {
-  display: grid;
-  gap: 6px;
-  padding: 10px 12px;
-  border: 1px solid var(--border-subtle);
-  border-radius: var(--radius-control);
-  background: var(--surface);
-}
-
-.apiCmdLine {
-  display: flex;
-  align-items: center;
-  gap: var(--space-2);
-  min-width: 0;
-}
-
-.apiCmdText {
-  flex: 1 1 auto;
-  min-width: 0;
-  font-family: var(--font-code);
-  font-size: var(--text-xs);
-  color: var(--foreground);
-}
-
-.apiCmdHint {
+.apiStepNote {
   margin: 0;
   font-size: var(--text-xs);
+  line-height: 1.5;
   color: var(--text-secondary);
-  line-height: 1.45;
+  overflow-wrap: anywhere;
 }
 
-.apiCmdHint code {
-  padding: 1px 4px;
-  border-radius: 4px;
-  background: var(--surface-muted);
+.apiStepNote code {
   font-family: var(--font-code);
   font-size: var(--text-xs);
-  color: var(--foreground);
-}
-
-.apiCodeToolbar {
-  display: flex;
-  flex-wrap: wrap;
-  align-items: center;
-  justify-content: space-between;
-  gap: var(--space-2);
-}
-
-.apiTipsList {
-  display: grid;
-  gap: 0;
-  border: 1px solid var(--border-subtle);
-  border-radius: var(--radius-control);
-  background: var(--surface);
-  overflow: hidden;
-}
-
-.apiTipRow {
-  display: grid;
-  gap: 3px;
-  padding: 11px 14px;
-  box-shadow: inset 0 -1px 0 var(--border-subtle);
-}
-
-.apiTipRow:last-child {
-  box-shadow: none;
-}
-
-.apiTipTitle {
-  font-size: var(--text-xs);
-  font-weight: 500;
-  color: var(--foreground);
-}
-
-.apiTipBody {
-  margin: 0;
-  font-size: var(--text-xs);
-  color: var(--text-secondary);
-  line-height: 1.45;
 }
 
 @media (prefers-reduced-motion: reduce) {
-  .runLineWait,
-  .runLine > [data-leaving] {
+  .runRest,
+  .runFailed,
+  .runWait,
+  .rowValue[data-land] {
     animation: none;
   }
 
-  .runLine > [data-leaving] {
+  .runFaces > [data-leaving] {
     visibility: hidden;
+    animation: none;
+  }
+
+  .sheetScan {
+    display: none;
+  }
+
+  .sheetScan::before {
+    animation: none;
   }
 
   .answerList,
+  .row,
+  .rowAction,
   .rowChevron,
   .rowTrigger,
   .rowHoverAction,
-  .stateTextarea,
   .specsItem,
   .specsItemDelete,
+  .exampleCard,
+  .countChip,
+  .routeChip,
   .decisionZoneNo,
   .decisionZoneReview,
   .decisionZoneYes,
-  .decisionPip {
+  .decisionTick,
+  .decisionPip,
+  .probTick,
+  .runCells,
+  .runDetailsChevron {
     transition-duration: var(--duration-instant);
   }
 }

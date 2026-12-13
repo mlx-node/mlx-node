@@ -590,6 +590,11 @@
   background: color-mix(in oklab, var(--accent) 6%, var(--surface));
 }
 
+/* The row picked in the case strip. */
+.row[data-focused] {
+  box-shadow: inset 2px 0 0 var(--accent);
+}
+
 .colIndex {
   width: 56px;
 }
@@ -1023,6 +1028,166 @@
   display: inline-flex;
   align-items: center;
   gap: 4px;
+}
+
+/* Summary row: agreement, routing, time. */
+.summaryCard {
+  min-width: 0;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-surface);
+  background: var(--surface);
+}
+
+.summary {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+}
+
+.summaryCell {
+  display: grid;
+  align-content: start;
+  gap: var(--space-1);
+  min-width: 0;
+  padding: var(--space-4) var(--space-5);
+}
+
+.summaryCell + .summaryCell {
+  box-shadow: inset 1px 0 0 var(--border-subtle);
+}
+
+.summaryLabel {
+  font-size: var(--text-xs);
+  color: var(--text-secondary);
+}
+
+.summaryValue {
+  font-size: 22px;
+  font-weight: 500;
+  line-height: 1.2;
+  color: var(--foreground);
+  font-variant-numeric: tabular-nums;
+}
+
+.summaryUnit {
+  margin-left: 4px;
+  font-size: var(--text-sm);
+  font-weight: 400;
+  color: var(--text-secondary);
+}
+
+.summaryHint {
+  overflow: hidden;
+  font-size: var(--text-xs);
+  color: var(--text-muted);
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+@media (max-width: 720px) {
+  .summary {
+    grid-template-columns: minmax(0, 1fr);
+  }
+
+  .summaryCell + .summaryCell {
+    box-shadow: inset 0 1px 0 var(--border-subtle);
+  }
+}
+
+/* Case strip: one cell per case. */
+.caseStrip {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px;
+  padding: var(--space-3) var(--space-5);
+  box-shadow: inset 0 1px 0 var(--border-subtle);
+}
+
+.caseCellButton {
+  display: grid;
+  place-items: center;
+  box-sizing: border-box;
+  width: 22px;
+  height: 22px;
+  padding: 0;
+  border: 1px solid var(--border);
+  border-radius: 5px;
+  background: transparent;
+  color: var(--background);
+  font-size: 11px;
+  font-weight: 500;
+  line-height: 1;
+  cursor: pointer;
+  transition:
+    background-color var(--duration-standard) var(--ease-standard),
+    border-color var(--duration-standard) var(--ease-standard),
+    color var(--duration-standard) var(--ease-standard);
+}
+
+.caseCellButton:hover {
+  border-color: var(--border-strong);
+}
+
+.caseCellButton[data-state='match'] {
+  border-color: var(--success);
+  background: var(--success);
+}
+
+.caseCellButton[data-state='differs'] {
+  border-color: var(--danger);
+  background: var(--danger);
+}
+
+.caseCellButton[data-state='error'] {
+  border-color: var(--danger);
+  color: var(--danger);
+}
+
+.caseCellButton[data-state='done'] {
+  border-color: var(--border-strong);
+  background: var(--surface-muted);
+}
+
+.caseCellButton[data-state='running'] {
+  border-color: var(--accent);
+  background: color-mix(in oklab, var(--accent) 35%, transparent);
+  animation: case-breathe var(--duration-pulse) var(--ease-in-out) infinite alternate;
+}
+
+.caseCellButton[data-focused] {
+  box-shadow:
+    0 0 0 1px var(--background),
+    0 0 0 2px var(--foreground);
+}
+
+.caseGlyph {
+  display: grid;
+  place-items: center;
+  animation: case-glyph var(--duration-standard) var(--ease-enter);
+}
+
+@keyframes case-breathe {
+  to {
+    background: color-mix(in oklab, var(--accent) 65%, transparent);
+  }
+}
+
+@keyframes case-glyph {
+  from {
+    opacity: 0;
+    transform: scale(0.4);
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .caseCellButton,
+  .caseCellButton[data-state='running'] {
+    animation: none;
+    transition: none;
+  }
+
+  .caseGlyph {
+    animation: none;
+  }
 }
 
 @media (prefers-reduced-motion: reduce) {

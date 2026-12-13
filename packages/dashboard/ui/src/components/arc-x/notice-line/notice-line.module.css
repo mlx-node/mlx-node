@@ -34,6 +34,19 @@
   white-space: nowrap;
 }
 
+.root[data-wrap] .text {
+  overflow: visible;
+  padding-block: var(--space-1);
+  white-space: normal;
+}
+
+.action {
+  display: flex;
+  flex: none;
+  align-items: center;
+  padding-right: var(--space-1);
+}
+
 .more {
   font-variant-numeric: tabular-nums;
 }

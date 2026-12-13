@@ -26,8 +26,9 @@ import Models from '@/pages/models';
 import { useModelDownloads } from '@/pages/models/use-model-downloads';
 import SystemOne from '@/pages/system-one';
 import { BatchView } from '@/pages/system-one/batch-view';
+import { forgetKeptState } from '@/pages/system-one/kept-state';
 import { systemOneModelBases } from '@/pages/system-one/model-options';
-import { NoSystemOneModelsCard, SystemOneModelsDrawer } from '@/pages/system-one/models-drawer';
+import { SystemOneModelsDrawer } from '@/pages/system-one/models-drawer';
 import { act, createElement, type ReactNode, useState } from 'react';
 import { MemoryRouter } from 'react-router-dom';
 import { afterEach, beforeEach, describe, expect, it } from 'vite-plus/test';
@@ -51,6 +52,7 @@ beforeEach(() => {
 afterEach(() => {
   mounted?.unmount();
   mounted = undefined;
+  forgetKeptState();
   restoreApi?.();
   restoreApi = undefined;
   rmSync(root, { recursive: true, force: true });
@@ -242,7 +244,7 @@ async function openSystemOne(opts: {
   await waitFor(() => rootEl.querySelector('button[aria-haspopup="menu"]')?.getAttribute('title') === opts.model);
   const textarea = () => rootEl.querySelector<HTMLTextAreaElement>('textarea[aria-label="Raw JSON request payload"]')!;
   if (opts.jsonView) {
-    click(rootEl.querySelector<HTMLButtonElement>('[aria-label="Input view"] [data-value="json"]'));
+    click(rootEl.querySelector<HTMLButtonElement>('[aria-label="Answer view"] [data-value="request"]'));
     await waitFor(() => textarea() !== null);
   }
   return {
@@ -355,53 +357,59 @@ describe('Open on a System One card', () => {
   });
 });
 
-describe('the System One drawer and the empty card while they load', () => {
-  function Both(): ReactNode {
+describe('the System One drawer while it loads', () => {
+  function Drawer(): ReactNode {
     const models = useJson<ModelsResponse>('/models');
     const catalog = useJson<CatalogResponse>('/catalog');
     const host = useHost();
     const updates = useJson<CatalogUpdatesResponse>('/catalog/updates');
     const downloads = useModelDownloads(models, catalog, updates, host);
+    // The drawer renders in a portal; the text in the container tells renderPage the tree mounted.
     return createElement(
       'div',
       null,
-      createElement('div', { id: 'empty-card' }, createElement(NoSystemOneModelsCard, { catalog, host, downloads })),
+      'drawer harness',
       createElement(SystemOneModelsDrawer, { open: true, onOpenChange: () => {}, catalog, host, updates, downloads }),
     );
   }
 
-  function placeholders(): { card: number; drawer: number } {
-    const card = document.querySelectorAll('#empty-card [aria-label="Loading recommended model"]').length;
-    return { card, drawer: document.querySelectorAll('[aria-label="Loading recommended model"]').length - card };
+  function placeholders(): number {
+    return document.querySelectorAll('[aria-label="Loading recommended model"]').length;
   }
 
-  it('shows one placeholder per System One entry once the catalog is there, and names both kinds', async () => {
+  it('shows one placeholder per System One entry once the catalog is there, then the entries in order', async () => {
     const held = deferred({ totalMemBytes: 128 * 1024 ** 3, diskFreeBytes: null, platform: 'darwin' });
     restoreApi = stubApi({ ...routes(), '/host': held.body });
-    mounted = await renderPage(createElement(MemoryRouter, null, createElement(Both)), (text) =>
-      text.includes('Install a System One model to get started'),
+    mounted = await renderPage(createElement(MemoryRouter, null, createElement(Drawer)), (text) =>
+      text.includes('drawer harness'),
     );
-    await waitFor(() => placeholders().card === 5);
-    expect(placeholders()).toEqual({ card: 5, drawer: 5 });
-    const text = document.body.textContent ?? '';
-    expect(text).toContain('Download Clairic models for extraction and CLEF models for decisions to this Mac.');
-    expect(text).toContain('CLEF models answer yes/no, choice and score questions.');
+    expect(document.body.textContent ?? '').toContain(
+      'Download Clairic models for extraction and CLEF models for decisions to this Mac.',
+    );
+    await waitFor(() => placeholders() === 5);
     held.release();
-    await waitFor(() => document.querySelectorAll('#empty-card [data-model]').length === 5);
-    expect(
-      [...document.querySelectorAll('#empty-card [data-model]')].map((card) => card.getAttribute('data-model')),
-    ).toEqual(['clairic-flash-gguf', 'clairic-gguf', 'clef-flash-gguf', 'clef-gguf', 'clef-2-gguf-ud-q6_k']);
+    await waitFor(() => document.querySelectorAll('[data-model]').length === 5);
+    expect([...document.querySelectorAll('[data-model]')].map((card) => card.getAttribute('data-model'))).toEqual([
+      'clairic-flash-gguf',
+      'clairic-gguf',
+      'clef-flash-gguf',
+      'clef-gguf',
+      'clef-2-gguf-ud-q6_k',
+    ]);
   });
 
   it('shows two placeholders before the catalog answers', async () => {
     const held = deferred({ items: catalogWithState(modelsDir) });
     restoreApi = stubApi({ ...routes(), '/catalog': held.body });
-    mounted = await renderPage(createElement(MemoryRouter, null, createElement(Both)), (text) =>
-      text.includes('Install a System One model to get started'),
+    mounted = await renderPage(createElement(MemoryRouter, null, createElement(Drawer)), (text) =>
+      text.includes('drawer harness'),
     );
-    expect(placeholders()).toEqual({ card: 2, drawer: 2 });
+    expect(document.body.textContent ?? '').toContain(
+      'Download Clairic models for extraction and CLEF models for decisions to this Mac.',
+    );
+    expect(placeholders()).toBe(2);
     held.release();
-    await waitFor(() => document.querySelectorAll('#empty-card [data-model]').length === 5);
+    await waitFor(() => document.querySelectorAll('[data-model]').length === 5);
   });
 });
 
@@ -594,7 +602,7 @@ describe('Decide JSON view + text-only model guard and PDF filtering', () => {
     const req = { state: 'Inspect attached screenshot', questions: { approved: { type: 'noul' } } };
     setTextarea(textarea(), JSON.stringify({ ...req, images: [`DATA:IMAGE/PNG;BASE64,${VALID_PNG_BASE64}`] }));
     await waitFor(() => textarea().value.includes('DATA:IMAGE/PNG;BASE64,'));
-    click(rootEl.querySelector<HTMLButtonElement>('[aria-label="Input view"] [data-value="visual"]'));
+    click(rootEl.querySelector<HTMLButtonElement>('[aria-label="Answer view"] [data-value="fields"]'));
     await waitFor(() => rootEl.querySelector('img[src^="data:image/png;base64,"]') !== null);
     expect(rootEl.querySelector('img[src^="data:image/png;base64,"]')?.getAttribute('src')).toBe(
       `data:image/png;base64,${VALID_PNG_BASE64}`,
@@ -793,8 +801,12 @@ describe('MediaDropzone async race, sticky error reset, non-composer allowMedia,
     click(rootEl.querySelector<HTMLButtonElement>('button[aria-label^="History & compare"]'));
     await waitFor(() => byRole(document.body, 'button', 'Restore this run') !== null);
     click(byRole(document.body, 'button', 'Restore this run'));
-    await waitFor(() => stateValue() === 'Restored history case' && attached().length === 1);
+    // A restored run shows what it read; the stale read lands while the input is not on screen.
+    await waitFor(() => (rootEl.textContent ?? '').includes('Restored history case'));
+    expect(rootEl.querySelector('#system-one-state')).toBeNull();
     await reader.finish(1, 'data:image/png;base64,T0xEMg==');
+    click(byRole(rootEl, 'button', 'Edit'));
+    await waitFor(() => stateValue() === 'Restored history case');
     expect(attached()).toHaveLength(1);
     expect(rootEl.textContent ?? '').not.toContain('stale-history.png');
     expect(rootEl.querySelector('img[src^="data:image/png;base64,"]')?.getAttribute('src')).toBe(

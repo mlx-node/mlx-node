@@ -154,6 +154,8 @@ All files compile under `ui/tsconfig.json` as shipped; no type fix was needed.
 
 `components/arc-x/context-panel/context-window.tsx` follows the layout of the Arc Pro block `context-window` (the grid with its legend beside it, the threshold key in the legend). No Arc Pro source is copied: the grid is our `arc-x/cell-grid`.
 
+The System One page (`pages/system-one/`: the source and answer panes, the run strip, the Batch summary and case strip, the API drawer steps) and `components/arc-x/source-link/` follow the layout of the Arc Pro blocks `document-extract`, `generation-stats`, `ticket-router`, `eval-suite` and `install-snippet`. No Arc Pro source is copied.
+
 `components/arc-x/activity-terrain/` is adapted from the Arc Pro block `activity-terrain`. That block is Arc Pro source,
 licensed with the owner's Arc Pro plan. It is not MIT: the first line of this file and `LICENSE` in this folder do not
 cover it, and its files are not vendored here. The folder lives under `arc-x` because most of every file changed, so it

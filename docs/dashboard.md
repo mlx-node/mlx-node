@@ -336,7 +336,7 @@ Fourteen routes. Ten sit in the sidebar (`⌘1`…`⌘9` jump to the first nine;
 | ------------------------- | -------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | `/`                       | Overview       | Live engine panel and health list; token activity (five lifetime tiles and a 53-week day grid, see [Token activity](#token-activity)); "Last 24 hours" tiles (each opens a detail panel in place); turns per hour; storage tiles; latest turns                                                                                             | live channel, `/metrics/summary`, `/metrics/timeseries`, `/metrics/token-activity`, `/metrics/turns`, `/models`, `/cache`, `/downloads`                                      |
 | `/chat`                   | Chat           | Chat and Work: the conversation list (search over both modes), the thread, the composer: the + menu (files and photos, web search, crawler), model picker, (Work) folder chip (bar once set); Work's permission and plan cards. `?c=<id>` opens a conversation, `?mode=chat\|work` the New screen. See [Chat and Work](#chat-and-work)     | `/chat/*` routes, the Chat host and conversation streams, live channel                                                                                                       |
-| `/system-one`             | System One     | Structured extraction (Clairic) and calibrated decisions (CLEF): visual field/rubric builders, live routing thresholds, batch evaluation studio, saved specs, run history, and copyable `/v1/systemone` API snippets                                                                                                                       | `/systemone/*` routes, `/models`, `/catalog`, live channel                                                                                                                   |
+| `/system-one`             | System One     | Extract (Clairic) and Decide (CLEF) in one frame: the source on the left; on the right the fields or questions merged with their answers (and Request and Code views), routing thresholds, a run strip, a line from a selected row to its span. Batch scores cases against expected values. Saved specs, history, an API drawer            | `/systemone/*` routes, `/models`, `/catalog`, live channel                                                                                                                   |
 | `/sessions`               | Sessions       | `mlx agent` sessions and the app's conversations (tagged Chat or Work): search, directory filter, live filter, summary tiles, sortable table                                                                                                                                                                                               | `/sessions`                                                                                                                                                                  |
 | `/sessions/:id`           | Session detail | Activity tab (session totals, per-turn charts, turn inspector with an agent timeline (one lane per agent, handoffs, replay; live while the turn runs), subagents) and Transcript tab (turn groups, find); a live session shows its open thinking block and running tool                                                                    | `/sessions/:id`, `/sessions/:id/timeline`                                                                                                                                    |
 | `/metrics`                | Metrics        | Six tabs: Summary · Speed · Usage · Speculation · Failures · Turns. One header with range and model filter; only the open tab queries. KPI tiles pick the main chart; `?detail=` opens a tile's panel                                                                                                                                      | the six `/metrics/*` routes                                                                                                                                                  |
@@ -357,13 +357,22 @@ away fails with the same sentence; neither makes a folder in place of the link. 
 `ModelsDirUnavailableError`) and the CLI say the same words, and the desktop sidecar exits 78 on it, so the
 supervisor stops at once instead of retrying.
 
-A System One run changes only the Output card. The four metric tiles are always there and show "—" when the mode
-on screen has no result. The Output status line is always there too, with three faces in one box: rest ("No run yet"
-or "Last run · model · time"), running, and failed. A failed run puts its text in that line, removes the answers and
-shows each requested row with "—", so answers of an earlier input never sit under an error; a toast is added only
-when the line is not in view. Nothing in the card reacts before `--duration-hold`, so a run that fails at once
-changes nothing on a repeat. The Highlights tab marks character ranges in the request text only: a run with only an
-image or PDF has no text to mark, and the tab says so and shows the image.
+A System One run changes only the workspace frame. The run strip at its foot is always there: its four cells
+(latency, routing, tokens, confidence) show "—" when the mode on screen has no result, and its status has three
+faces in one box: rest ("No run yet" or "Done in 3.38 s · 22:00"), running, and failed. A failed run puts its text
+in the strip, removes the answers and shows each requested row with "—", so answers of an earlier input never sit
+under an error; a toast is added only when the strip is not in view. Nothing in the frame reacts before
+`--duration-hold`, so a run that fails at once changes nothing on a repeat. While a run reads its input, the source
+pane shows what it reads as sheets: the text, each image as large as the pane allows (with its rotation), and the
+first 6 pages of each PDF drawn by pdf.js (`use-pdf-pages.ts`); a band sweeps each sheet, its time set by the sheet's
+height. The sheets stay after the run while the input still matches the request, in both modes. After an Extract run
+whose request had text and `return_state_text`, the text sheet shows each cited span tinted in its row's color.
+Typing, pasting, dropping or Edit returns to the input, and changing the input drops the sheets.
+
+Leaving the page keeps its state (`pages/system-one/kept-state.ts`): the input, the fields, the run in flight and its
+result are module state, not component state, so a later visit shows them as they are. A single run is watched again
+on return, or read from `/systemone/jobs/:id` if it ended meanwhile. A batch goes on while the page is away, and its
+Stop works from the next visit; the page never takes a batch's job for a single run.
 
 The Engine header has the app engine's Start / Stop button, the only one in the app (`pages/engine/engine-control.tsx`).
 It shows only when `GET /api/host` says `engineControl: true` (the runtime runs inside the desktop app) and the
@@ -697,8 +706,7 @@ route, so it never waits behind the worker's walk of the model folders that `/ap
 for `/catalog` before `/models` for the same reason. Until `/api/host` settles, the Recommended and System One sections keep their
 loading shape and show no count, so "N of M installed" is never counted over a list that is still filtered. When it
 fails, the entries with a floor stay hidden. Onboarding and the System One drawer read the same request. The System
-One drawer and its empty card show one placeholder per System One entry once `/api/catalog` has answered, and two
-before.
+One drawer shows one placeholder per System One entry once `/api/catalog` has answered, and two before.
 The setup wizard filters the same way (`visibleCatalog`). Below the floor the page hides the card, its palette
 commands and its share of the "N of M installed" count. An installed copy on a smaller Mac stays in the local list,
 and loads where its load admission accepts the RAM (Hy4-flash from 39 GiB).

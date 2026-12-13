@@ -1,19 +1,17 @@
-import { CircleX, Code2, Download, FileDown, History, Play, Square } from 'lucide-react';
+import { Code2, Download, FileDown, History, Play, Square } from 'lucide-react';
 import { type ReactElement, useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore } from 'react';
 import { Link, useSearchParams } from 'react-router-dom';
 
 import { CodePanel } from '../components/arc-x/code-panel/code-panel';
 import { Disclosure } from '../components/arc-x/disclosure/disclosure';
-import { MediaDropzone } from '../components/arc-x/media-dropzone/media-dropzone';
+import { LiveDot } from '../components/arc-x/live-dot/live-dot';
 import { ModelPicker } from '../components/arc-x/model-picker/model-picker';
+import { useStaticMotion } from '../components/arc-x/motion/use-static-motion';
+import { NoticeLine } from '../components/arc-x/notice-line/notice-line';
 import { shownShare } from '../components/arc-x/number-value/number-value';
-import { Panel } from '../components/arc-x/panel/panel';
-import { type HighlightSpanEntry, SpanHighlighter } from '../components/arc-x/span-highlighter/span-highlighter';
-import { Meter } from '../components/arc-x/split-bar/split-bar';
-import { StatGroup, StatTile } from '../components/arc-x/stat-tile/stat-tile';
-import { WaitLine } from '../components/arc-x/wait-line/wait-line';
+import { SourceLink } from '../components/arc-x/source-link/source-link';
+import type { HighlightSpanEntry } from '../components/arc-x/span-highlighter/span-highlighter';
 import { Alert } from '../components/arc/alert/alert';
-import { Badge } from '../components/arc/badge/badge';
 import { Button } from '../components/arc/button/button';
 import { CopyButton } from '../components/arc/copy-button/copy-button';
 import { EmptyState } from '../components/arc/empty-state/empty-state';
@@ -21,11 +19,9 @@ import { Input } from '../components/arc/input/input';
 import SegmentedControl from '../components/arc/segmented-control/segmented-control';
 import { Switch } from '../components/arc/switch/switch';
 import { Tooltip } from '../components/arc/tooltip/tooltip';
-import { WaitClock } from '../components/wait-clock';
 import { DashboardApiError, getJson, mutate, subscribeSystemOne, type Subscription } from '../lib/api';
 import { getConnectionGeneration, subscribeConnection } from '../lib/connection';
 import { errMessage } from '../lib/errors';
-import { formatClock, formatCount, formatDurationParts, formatPercent } from '../lib/format';
 import { useHost } from '../lib/host';
 import { useRuntimeLive } from '../lib/live';
 import {
@@ -39,12 +35,14 @@ import {
   buildPythonSnippet,
   buildSuggestedFields,
   buildTypeScriptSnippet,
+  type ClefAnswer,
   type ClefQuestionDraft,
   createBatchRow,
   createSpecId,
   type DecisionPolicy,
   DEFAULT_DECISION_POLICY,
   DEFAULT_SYSTEMONE_ENDPOINT,
+  evaluateClefAnswerRoute,
   extractAnswerSpans,
   fieldAccentColor,
   type FieldDraft,
@@ -81,27 +79,89 @@ import { type AppCommand, useCommands } from '../shell/commands';
 import { type Hotkey, useHotkeys } from '../shell/hotkeys';
 import { Page, PageHeader } from '../shell/page';
 import { useModelDownloads } from './models/use-model-downloads';
+import { AnswerList, type AnswerRow, PolicyRow } from './system-one/answer-pane';
 import { ApiGuideDrawer } from './system-one/api-guide-drawer';
 import { BatchView } from './system-one/batch-view';
-import { ClefBuilder } from './system-one/clef-builder';
+import { compactQuestionType } from './system-one/clef-builder';
 import { HistoryDrawer } from './system-one/history-drawer';
+import { kept, keptRef, useKept } from './system-one/kept-state';
 import { restoreHistoryMedia, systemOneModelBases } from './system-one/model-options';
-import { NoSystemOneModelsCard, SystemOneModelsDrawer } from './system-one/models-drawer';
-import { ResultsView } from './system-one/results-view';
-import { SchemaBuilder } from './system-one/schema-builder';
+import { SystemOneModelsDrawer } from './system-one/models-drawer';
+import { friendlyFieldType } from './system-one/results-view';
+import { type FieldConfidence, RunStrip } from './system-one/run-strip';
+import { compactTypeSummary } from './system-one/schema-builder';
+import { type SourceEvidence, SourcePane, type SourceRead } from './system-one/source-pane';
 import { SpecsPopover } from './system-one/specs-popover';
 import styles from './system-one/system-one.module.css';
 
 type WorkspaceMode = 'single' | 'batch';
+type AnswerView = 'fields' | 'request' | 'code';
 type CodeFormat = 'json' | 'ts' | 'python' | 'curl' | 'sdk';
 
-/** The last failure of a run or of an auto-detect, shown in the Output status line until the next one ends. */
+/** Scroll `box` (when it scrolls) so `target` is in view, by the box's own scroll, never the page's. */
+function scrollIntoBox(box: HTMLElement | null, target: Element | null, instant: boolean): void {
+  if (box === null || target === null || box.scrollHeight <= box.clientHeight) return;
+  const area = box.getBoundingClientRect();
+  const rect = target.getBoundingClientRect();
+  const margin = 12;
+  if (rect.top >= area.top + margin && rect.bottom <= area.bottom - margin) return;
+  const top = box.scrollTop + rect.top - area.top - Math.max(margin, (area.height - rect.height) / 2);
+  box.scrollTo({ top: Math.max(0, top), behavior: instant ? 'auto' : 'smooth' });
+}
+
+/** The last failure of a run or of an auto-detect, shown in the run strip until the next one ends. */
 interface RunFailure {
   seq: number;
   kind: 'run' | 'detect';
   title: string;
   text: string;
   mode: SystemOneMode;
+}
+
+function sameJson(a: unknown, b: unknown): boolean {
+  if (typeof a === 'string' || typeof b === 'string') return a === b;
+  return JSON.stringify(a ?? null) === JSON.stringify(b ?? null);
+}
+
+function sameMediaList(a: unknown, b: unknown): boolean {
+  const left: unknown[] = Array.isArray(a) ? a : [];
+  const right: unknown[] = Array.isArray(b) ? b : [];
+  if (left.length !== right.length) return false;
+  for (let i = 0; i < left.length; i += 1) {
+    const x = left[i];
+    const y = right[i];
+    if (typeof x === 'string' || typeof y === 'string') {
+      if (x !== y) return false;
+      continue;
+    }
+    if (!isPlainObject(x) || !isPlainObject(y)) return false;
+    if (x.base64 !== y.base64 || x.content_type !== y.content_type || (x.rotation ?? 0) !== (y.rotation ?? 0)) {
+      return false;
+    }
+  }
+  return true;
+}
+
+/** Both requests read the same input: the same state, images and documents. */
+function sameSource(a: Record<string, unknown>, b: Record<string, unknown>): boolean {
+  return sameJson(a.state, b.state) && sameMediaList(a.images, b.images) && sameMediaList(a.documents, b.documents);
+}
+
+function payloadText(payload: Record<string, unknown>): string {
+  const state = payload.state;
+  if (typeof state === 'string') return state;
+  return state === undefined || state === null ? '' : JSON.stringify(state, null, 2);
+}
+
+function stripImagesFromRawJson(rawJson: string): string {
+  try {
+    const parsed: unknown = JSON.parse(rawJson);
+    if (!isPlainObject(parsed) || !Object.hasOwn(parsed, 'images')) return rawJson;
+    const { images: _removed, ...rest } = parsed;
+    return JSON.stringify(rest, null, 2);
+  } catch {
+    return rawJson;
+  }
 }
 
 function sameImageAttachments(a: readonly MediaAttachment[], b: readonly MediaAttachment[]): boolean {
@@ -121,16 +181,65 @@ function sameImageAttachments(a: readonly MediaAttachment[], b: readonly MediaAt
   return true;
 }
 
-function stripImagesFromRawJson(rawJson: string): string {
-  try {
-    const parsed: unknown = JSON.parse(rawJson);
-    if (!isPlainObject(parsed) || !Object.hasOwn(parsed, 'images')) return rawJson;
-    const { images: _removed, ...rest } = parsed;
-    return JSON.stringify(rest, null, 2);
-  } catch {
-    return rawJson;
-  }
-}
+/** The page's input, its run and its result, kept while you are on another page (see kept-state.ts). */
+const KEPT = {
+  mode: kept<SystemOneMode>('extract'),
+  workspaceMode: kept<WorkspaceMode>('single'),
+  selectedModelId: kept<string>(''),
+  answerView: kept<AnswerView>('fields'),
+  codeFormat: kept<CodeFormat>('json'),
+  policy: kept<DecisionPolicy>(DEFAULT_DECISION_POLICY),
+  extractStateText: kept<string>(''),
+  decideStateText: kept<string>(''),
+  referenceDate: kept<string>(''),
+  includeQuantiles: kept<boolean>(false),
+  returnStateText: kept<boolean>(true),
+  fields: kept<FieldDraft[]>([]),
+  decisionImages: kept<MediaAttachment[]>([]),
+  attachments: kept<MediaAttachment[]>([]),
+  clefQuestions: kept<ClefQuestionDraft[]>([]),
+  extractBatchRows: kept<BatchRow[]>([]),
+  decideBatchRows: kept<BatchRow[]>([]),
+  extractPrimaryCol: kept<string>(''),
+  decidePrimaryCol: kept<string>(''),
+  batchRunning: kept(false),
+  batchRunningRowId: kept<string | null>(null),
+  rawJsonDraft: kept<string | null>(null),
+  rawJsonError: kept<string | null>(null),
+  activeJob: kept<SystemOneJobSnapshot | null>(null),
+  result: kept<Record<string, unknown> | undefined>(undefined),
+  resultMode: kept<SystemOneMode | null>(null),
+  requestMode: kept<SystemOneMode | null>(null),
+  lastElapsedMs: kept<number | null>(null),
+  lastRequestPayload: kept<Record<string, unknown> | null>(null),
+  runFailure: kept<RunFailure | null>(null),
+  resultRun: kept<{ model: string; at: number } | null>(null),
+  resultSeq: kept(0),
+  submitting: kept(false),
+  autoDetecting: kept(false),
+  cancelling: kept(false),
+  selectedKey: kept<string | null>(null),
+};
+
+/** An auto-detect in flight, and what to run with the fields it finds. */
+const pendingAutoDetectRef = keptRef<{
+  jobId: string;
+  thenRun: boolean;
+  modelId: string;
+  stateText: string;
+  referenceDate: string;
+  includeQuantiles: boolean;
+  returnStateText: boolean;
+  attachments: MediaAttachment[];
+} | null>(null);
+// A batch keeps running while the page is away; a later visit stops it with these.
+const batchCancelledRef = keptRef(false);
+const batchActiveJobIdRef = keptRef<string | null>(null);
+const batchActiveSubRef = keptRef<Subscription | null>(null);
+/** The jobs a batch started. The page attaches to the engine's active job only when it is not one of them. */
+const batchJobIdsRef = keptRef<readonly string[]>([]);
+/** The mounted page's state reload, for a batch that ends after the page that started it left. */
+const reloadStateRef = keptRef<() => void>(() => {});
 
 export default function SystemOne(): ReactElement {
   const [searchParams, setSearchParams] = useSearchParams();
@@ -180,45 +289,39 @@ export default function SystemOne(): ReactElement {
   const sidecarOffline =
     liveRunning !== undefined ? !liveRunning : stateQuery.data !== undefined && !stateQuery.data.sidecarRunning;
 
-  const [mode, setMode] = useState<SystemOneMode>('extract');
-  const [workspaceMode, setWorkspaceMode] = useState<WorkspaceMode>('single');
-  const [selectedModelId, setSelectedModelId] = useState<string>('');
-  const [leftView, setLeftView] = useState<'visual' | 'json'>('visual');
-  const [rightTab, setRightTab] = useState<'answers' | 'evidence' | 'code'>('answers');
-  const [codeFormat, setCodeFormat] = useState<CodeFormat>('json');
+  const [mode, setMode] = useKept(KEPT.mode);
+  const [workspaceMode, setWorkspaceMode] = useKept(KEPT.workspaceMode);
+  const [selectedModelId, setSelectedModelId] = useKept(KEPT.selectedModelId);
+  const [answerView, setAnswerView] = useKept(KEPT.answerView);
+  const [codeFormat, setCodeFormat] = useKept(KEPT.codeFormat);
   const [focusInvalidNonce, setFocusInvalidNonce] = useState(0);
   const [mediaResetKey, setMediaResetKey] = useState(0);
 
   // Calibrated routing & confidence thresholds
-  const [policy, setPolicy] = useState<DecisionPolicy>(DEFAULT_DECISION_POLICY);
+  const [policy, setPolicy] = useKept(KEPT.policy);
 
   // Reusable local library of saved schemas & rubrics
   const [savedSpecs, setSavedSpecs] = useState<SavedSpec[]>(() => loadSavedSpecs());
 
-  // Start clean & empty — both text and media are optional; examples are 1-click on the right.
-  const [extractStateText, setExtractStateText] = useState<string>('');
-  const [decideStateText, setDecideStateText] = useState<string>('');
-  const [referenceDate, setReferenceDate] = useState<string>('');
-  const [includeQuantiles, setIncludeQuantiles] = useState<boolean>(false);
-  const [returnStateText, setReturnStateText] = useState<boolean>(true);
-  const [fields, setFields] = useState<FieldDraft[]>([]);
-  const [decisionImages, setDecisionImages] = useState<MediaAttachment[]>([]);
-  const [attachments, setAttachments] = useState<MediaAttachment[]>([]);
+  const [extractStateText, setExtractStateText] = useKept(KEPT.extractStateText);
+  const [decideStateText, setDecideStateText] = useKept(KEPT.decideStateText);
+  const [referenceDate, setReferenceDate] = useKept(KEPT.referenceDate);
+  const [includeQuantiles, setIncludeQuantiles] = useKept(KEPT.includeQuantiles);
+  const [returnStateText, setReturnStateText] = useKept(KEPT.returnStateText);
+  const [fields, setFields] = useKept(KEPT.fields);
+  const [decisionImages, setDecisionImages] = useKept(KEPT.decisionImages);
+  const [attachments, setAttachments] = useKept(KEPT.attachments);
 
   // CLEF questions state
-  const [clefQuestions, setClefQuestions] = useState<ClefQuestionDraft[]>([]);
+  const [clefQuestions, setClefQuestions] = useKept(KEPT.clefQuestions);
 
   // Batch evaluation state (separate per mode so switching Extract <-> Decide preserves datasets)
-  const [extractBatchRows, setExtractBatchRows] = useState<BatchRow[]>([]);
-  const [decideBatchRows, setDecideBatchRows] = useState<BatchRow[]>([]);
-  const [extractPrimaryCol, setExtractPrimaryCol] = useState<string>('');
-  const [decidePrimaryCol, setDecidePrimaryCol] = useState<string>('');
-  const [batchRunning, setBatchRunning] = useState(false);
-  const [batchRunningRowId, setBatchRunningRowId] = useState<string | null>(null);
-  const batchCancelledRef = useRef(false);
-  const batchActiveJobIdRef = useRef<string | null>(null);
-  const batchActiveSubRef = useRef<Subscription | null>(null);
-  const unmountedRef = useRef(false);
+  const [extractBatchRows, setExtractBatchRows] = useKept(KEPT.extractBatchRows);
+  const [decideBatchRows, setDecideBatchRows] = useKept(KEPT.decideBatchRows);
+  const [extractPrimaryCol, setExtractPrimaryCol] = useKept(KEPT.extractPrimaryCol);
+  const [decidePrimaryCol, setDecidePrimaryCol] = useKept(KEPT.decidePrimaryCol);
+  const [batchRunning, setBatchRunning] = useKept(KEPT.batchRunning);
+  const [batchRunningRowId, setBatchRunningRowId] = useKept(KEPT.batchRunningRowId);
 
   const batchRows = mode === 'decide' ? decideBatchRows : extractBatchRows;
   const setBatchRows = useCallback(
@@ -267,20 +370,21 @@ export default function SystemOne(): ReactElement {
   }, [activeColumnNames, primaryColumn, mode, setPrimaryColumn]);
 
   // Bidirectional Raw JSON editor
-  const [rawJsonDraft, setRawJsonDraft] = useState<string | null>(null);
-  const [rawJsonError, setRawJsonError] = useState<string | null>(null);
+  const [rawJsonDraft, setRawJsonDraft] = useKept(KEPT.rawJsonDraft);
+  const [rawJsonError, setRawJsonError] = useKept(KEPT.rawJsonError);
 
   // Active single-run & output state
-  const [activeJob, setActiveJob] = useState<SystemOneJobSnapshot | null>(null);
-  const [result, setResult] = useState<Record<string, unknown> | undefined>(undefined);
+  const [activeJob, setActiveJob] = useKept(KEPT.activeJob);
+  const [result, setResult] = useKept(KEPT.result);
   /** The mode `result` came from, and the mode of the last submitted request: the other mode must not show them. */
-  const [resultMode, setResultMode] = useState<SystemOneMode | null>(null);
-  const [requestMode, setRequestMode] = useState<SystemOneMode | null>(null);
-  const [lastElapsedMs, setLastElapsedMs] = useState<number | null>(null);
-  const [lastRequestPayload, setLastRequestPayload] = useState<Record<string, unknown> | null>(null);
-  const [lastSubmittedAttachments, setLastSubmittedAttachments] = useState<MediaAttachment[]>([]);
-  const [runFailure, setRunFailure] = useState<RunFailure | null>(null);
-  const [resultRun, setResultRun] = useState<{ model: string; at: number } | null>(null);
+  const [resultMode, setResultMode] = useKept(KEPT.resultMode);
+  const [requestMode, setRequestMode] = useKept(KEPT.requestMode);
+  const [lastElapsedMs, setLastElapsedMs] = useKept(KEPT.lastElapsedMs);
+  const [lastRequestPayload, setLastRequestPayload] = useKept(KEPT.lastRequestPayload);
+  const [runFailure, setRunFailure] = useKept(KEPT.runFailure);
+  const [resultRun, setResultRun] = useKept(KEPT.resultRun);
+  /** Counts the results that landed: each new one draws its values and opens its evidence again. */
+  const [resultSeq, setResultSeq] = useKept(KEPT.resultSeq);
   const runLineRef = useRef<HTMLDivElement | null>(null);
 
   const failRun = useCallback(
@@ -298,9 +402,9 @@ export default function SystemOne(): ReactElement {
     },
     [],
   );
-  const [submitting, setSubmitting] = useState(false);
-  const [autoDetecting, setAutoDetecting] = useState(false);
-  const [cancelling, setCancelling] = useState(false);
+  const [submitting, setSubmitting] = useKept(KEPT.submitting);
+  const [autoDetecting, setAutoDetecting] = useKept(KEPT.autoDetecting);
+  const [cancelling, setCancelling] = useKept(KEPT.cancelling);
   const [unloading, setUnloading] = useState(false);
   const [clearingHistory, setClearingHistory] = useState(false);
 
@@ -309,29 +413,16 @@ export default function SystemOne(): ReactElement {
   const [historyDrawerOpen, setHistoryDrawerOpen] = useState(false);
   const [apiGuideOpen, setApiGuideOpen] = useState(false);
   const [specsOpen, setSpecsOpen] = useState(false);
-  const [focusedSpanField, setFocusedSpanField] = useState<string | null>(null);
+  /** The row linked to its source span: pinned by a press, or under the pointer. */
+  const [selectedKey, setSelectedKey] = useKept(KEPT.selectedKey);
+  const [hoverKey, setHoverKey] = useState<string | null>(null);
 
   const subRef = useRef<Subscription | null>(null);
   const subscribedJobIdRef = useRef<string | null>(null);
   const subscribedConnRef = useRef<number>(connectionGen);
   const lastReconciledKeyRef = useRef<string | null>(null);
-  const pendingAutoDetectRef = useRef<{
-    jobId: string;
-    thenRun: boolean;
-    modelId: string;
-    stateText: string;
-    referenceDate: string;
-    includeQuantiles: boolean;
-    returnStateText: boolean;
-    attachments: MediaAttachment[];
-  } | null>(null);
   const launchRunRef = useRef<
-    (
-      modelId: string,
-      payloadToSend: Record<string, unknown>,
-      targetMode: SystemOneMode,
-      activeAttachments: MediaAttachment[],
-    ) => Promise<void>
+    (modelId: string, payloadToSend: Record<string, unknown>, targetMode: SystemOneMode) => Promise<void>
   >(async () => {});
 
   // Reload System One models when a download finishes and refreshes `/models`.
@@ -431,10 +522,10 @@ export default function SystemOne(): ReactElement {
 
   const formattedPayloadJson = useMemo(
     () =>
-      workspaceMode === 'single' && leftView === 'json' && rawJsonDraft === null
+      workspaceMode === 'single' && answerView === 'request' && rawJsonDraft === null
         ? JSON.stringify(structuredPayload, null, 2)
         : '',
-    [workspaceMode, leftView, rawJsonDraft, structuredPayload],
+    [workspaceMode, answerView, rawJsonDraft, structuredPayload],
   );
   const rawJsonValue = rawJsonDraft ?? formattedPayloadJson;
   const rawJsonHasImages = useMemo(() => {
@@ -482,7 +573,7 @@ export default function SystemOne(): ReactElement {
           setRawJsonError(null);
           setRunFailure(null);
           if (pending.thenRun) {
-            toast.info(`Detected ${suggested.categoryLabel} — extracting ${String(suggested.fields.length)} fields…`);
+            toast.info(`Detected ${suggested.categoryLabel}. Extracting ${String(suggested.fields.length)} fields…`);
             const nextPayload = buildClairicPayload({
               stateText: pending.stateText,
               referenceDate: pending.referenceDate,
@@ -491,9 +582,9 @@ export default function SystemOne(): ReactElement {
               fields: suggested.fields,
               attachments: pending.attachments,
             });
-            void launchRunRef.current(pending.modelId, nextPayload, 'extract', pending.attachments);
+            void launchRunRef.current(pending.modelId, nextPayload, 'extract');
           } else {
-            toast.success(`Detected ${suggested.categoryLabel} — ${String(suggested.fields.length)} fields ready`);
+            toast.success(`Detected ${suggested.categoryLabel}: ${String(suggested.fields.length)} fields ready`);
           }
         } else if (snap.status === 'error') {
           failRun('detect', 'Auto-detect failed', snap.error ?? 'The engine gave no reason.', 'extract');
@@ -506,6 +597,7 @@ export default function SystemOne(): ReactElement {
       setActiveJob(snap.status === 'running' ? snap : null);
       if (snap.status === 'done') {
         setResult(snap.result);
+        setResultSeq((n) => n + 1);
         setResultMode(snap.mode);
         setResultRun({ model: snap.model, at: snap.startedAt });
         setLastElapsedMs(snap.elapsedMs);
@@ -550,7 +642,7 @@ export default function SystemOne(): ReactElement {
   // Re-attach if backend already has an active job on mount or after RPC reconnect
   useEffect(() => {
     const jobId = stateQuery.data?.activeJobId;
-    if (jobId != null && jobId !== '' && batchActiveJobIdRef.current !== jobId) {
+    if (jobId != null && jobId !== '' && !batchJobIdsRef.current.includes(jobId)) {
       attachJobSubscription(jobId);
     }
   }, [stateQuery.data?.activeJobId, connectionGen, attachJobSubscription]);
@@ -607,24 +699,13 @@ export default function SystemOne(): ReactElement {
     };
   }, [activeJob, stateQuery.data, connectionGen, attachJobSubscription, applyJobSnapshot, closeSubscription]);
 
-  // Clean up subscriptions and abort active batch runs on unmount
+  // Leaving the page drops this page's watch of a single run; the run and a batch go on, and a later visit
+  // attaches again (above).
+  useEffect(() => closeSubscription, [closeSubscription]);
+
   useEffect(() => {
-    unmountedRef.current = false;
-    return () => {
-      unmountedRef.current = true;
-      batchCancelledRef.current = true;
-      closeSubscription();
-      batchActiveSubRef.current?.close();
-      batchActiveSubRef.current = null;
-      const activeBatchId = batchActiveJobIdRef.current;
-      if (activeBatchId !== null) {
-        batchActiveJobIdRef.current = null;
-        void mutate<{ ok: true }>('POST', `/systemone/jobs/${encodeURIComponent(activeBatchId)}/cancel`).catch(
-          () => {},
-        );
-      }
-    };
-  }, [closeSubscription]);
+    reloadStateRef.current = stateQuery.reload;
+  }, [stateQuery.reload]);
 
   const applyRawJson = (text: string): void => {
     setRawJsonDraft(text);
@@ -666,7 +747,7 @@ export default function SystemOne(): ReactElement {
     setRawJsonDraft(null);
     setRawJsonError(null);
     setRunFailure(null);
-    setFocusedSpanField(null);
+    setSelectedKey(null);
     setMode(preset.mode);
     setWorkspaceMode('single');
     if (preset.mode === 'decide') {
@@ -810,17 +891,11 @@ export default function SystemOne(): ReactElement {
   );
 
   const launchRun = useCallback(
-    async (
-      modelId: string,
-      payloadToSend: Record<string, unknown>,
-      targetMode: SystemOneMode,
-      activeAttachments: MediaAttachment[],
-    ): Promise<void> => {
+    async (modelId: string, payloadToSend: Record<string, unknown>, targetMode: SystemOneMode): Promise<void> => {
       setSubmitting(true);
-      setFocusedSpanField(null);
+      setSelectedKey(null);
       setLastRequestPayload(payloadToSend);
       setRequestMode(targetMode);
-      setLastSubmittedAttachments(activeAttachments);
       try {
         const res = await mutate<{ jobId: string }>('POST', '/systemone/run', {
           model: modelId,
@@ -929,7 +1004,8 @@ export default function SystemOne(): ReactElement {
         mode: targetMode,
         skipHistory: true,
       });
-      if (batchCancelledRef.current || unmountedRef.current) {
+      batchJobIdsRef.current = [...batchJobIdsRef.current.slice(-31), jobId];
+      if (batchCancelledRef.current) {
         void mutate<{ ok: true }>('POST', `/systemone/jobs/${encodeURIComponent(jobId)}/cancel`).catch(() => {});
         return {
           id: jobId,
@@ -956,17 +1032,6 @@ export default function SystemOne(): ReactElement {
         };
         const pollUntilTerminal = (): void => {
           if (settled) return;
-          if (unmountedRef.current) {
-            finish({
-              id: jobId,
-              status: 'cancelled',
-              model: modelId,
-              mode: targetMode,
-              startedAt: Date.now(),
-              elapsedMs: 0,
-            });
-            return;
-          }
           void getJson<SystemOneJobSnapshot>(`/systemone/jobs/${encodeURIComponent(jobId)}`)
             .then((snap) => {
               if (settled) return;
@@ -1054,7 +1119,7 @@ export default function SystemOne(): ReactElement {
       let stoppedEarly = false;
       try {
         for (const row of snapshotRows) {
-          if (batchCancelledRef.current || unmountedRef.current) {
+          if (batchCancelledRef.current) {
             stoppedEarly = true;
             break;
           }
@@ -1083,7 +1148,6 @@ export default function SystemOne(): ReactElement {
 
           try {
             const snap = await runJobToCompletion(selectedModelForMode.id, payloadToSend, activeMode);
-            if (unmountedRef.current) return;
             if (snap.status === 'done') {
               completedCount += 1;
               setBatchRows(
@@ -1126,7 +1190,6 @@ export default function SystemOne(): ReactElement {
               );
             }
           } catch (err) {
-            if (unmountedRef.current) return;
             failedCount += 1;
             setBatchRows(
               (prev) =>
@@ -1140,7 +1203,6 @@ export default function SystemOne(): ReactElement {
           }
         }
 
-        if (unmountedRef.current) return;
         if (stoppedEarly || batchCancelledRef.current) {
           setBatchRows(
             (prev) => prev.map((item) => (item.status === 'queued' ? { ...item, status: 'idle' } : item)),
@@ -1155,12 +1217,10 @@ export default function SystemOne(): ReactElement {
           }
         }
       } finally {
-        if (!unmountedRef.current) {
-          setBatchRunning(false);
-          setBatchRunningRowId(null);
-          setCancelling(false);
-          stateQuery.reload();
-        }
+        setBatchRunning(false);
+        setBatchRunningRowId(null);
+        setCancelling(false);
+        reloadStateRef.current();
       }
     },
     [
@@ -1178,7 +1238,6 @@ export default function SystemOne(): ReactElement {
       returnStateText,
       fields,
       runJobToCompletion,
-      stateQuery.reload,
     ],
   );
 
@@ -1214,7 +1273,7 @@ export default function SystemOne(): ReactElement {
       toast.error('Fix JSON syntax errors before running');
       return;
     }
-    if (leftView !== 'json' && mode === 'extract' && fields.length === 0) {
+    if (answerView !== 'request' && mode === 'extract' && fields.length === 0) {
       if (stateText.trim() === '' && attachments.length === 0) {
         toast.info('Paste text or attach an image/PDF first');
         return;
@@ -1222,7 +1281,7 @@ export default function SystemOne(): ReactElement {
       await startAutoDetect({ thenRun: true });
       return;
     }
-    if (leftView !== 'json' && hasValidationErrors) {
+    if (answerView !== 'request' && hasValidationErrors) {
       setFocusInvalidNonce((n) => n + 1);
       toast.error('Fix highlighted field warnings before running');
       return;
@@ -1248,7 +1307,7 @@ export default function SystemOne(): ReactElement {
       return;
     }
 
-    await launchRun(selectedModelForMode.id, payloadToSend, mode, activeAttachments);
+    await launchRun(selectedModelForMode.id, payloadToSend, mode);
   }, [
     isRunning,
     workspaceMode,
@@ -1257,10 +1316,9 @@ export default function SystemOne(): ReactElement {
     mode,
     sidecarOffline,
     rawJsonError,
-    leftView,
+    answerView,
     fields.length,
     stateText,
-    activeAttachments,
     supportsDecisionImages,
     decisionImages,
     attachments,
@@ -1333,7 +1391,7 @@ export default function SystemOne(): ReactElement {
     setMediaResetKey((n) => n + 1);
     setRawJsonDraft(null);
     setRawJsonError(null);
-    setFocusedSpanField(null);
+    setSelectedKey(null);
     setMode(entry.mode);
     setWorkspaceMode('single');
     const matching = installedModels.find((m) => m.id === entry.model || m.name === entry.model);
@@ -1347,7 +1405,6 @@ export default function SystemOne(): ReactElement {
       const restored = restoreHistoryMedia(entry.request, { allowPdf: false });
       omittedCount = restored.omittedCount;
       setDecisionImages(restored.attachments);
-      setLastSubmittedAttachments(restored.attachments);
     } else {
       const parsed = parseClairicPayload(entry.request);
       const restored = restoreHistoryMedia(entry.request);
@@ -1358,12 +1415,12 @@ export default function SystemOne(): ReactElement {
       setReturnStateText(parsed.returnStateText);
       setFields(parsed.fields);
       setAttachments(restored.attachments);
-      setLastSubmittedAttachments(restored.attachments);
     }
 
     setLastRequestPayload(entry.request);
     setRequestMode(entry.mode);
     setResult(entry.result);
+    setResultSeq((n) => n + 1);
     setResultMode(entry.mode);
     setResultRun(entry.result !== undefined ? { model: entry.model, at: entry.createdAt } : null);
     setLastElapsedMs(entry.elapsedMs);
@@ -1376,7 +1433,7 @@ export default function SystemOne(): ReactElement {
 
     if (omittedCount > 0) {
       toast.info('Restored run (media omitted)', {
-        description: `${String(omittedCount)} large attachment${omittedCount === 1 ? '' : 's'} not saved in history — re-attach before running again.`,
+        description: `${String(omittedCount)} large attachment${omittedCount === 1 ? ' was' : 's were'} not saved in history. Attach ${omittedCount === 1 ? 'it' : 'them'} again before the next run.`,
       });
     } else {
       toast.success('Restored run from history');
@@ -1461,36 +1518,186 @@ export default function SystemOne(): ReactElement {
   const shownRequestPayload = requestMode === mode ? lastRequestPayload : null;
   const summary = useMemo(() => summarizeResult(shownResult), [shownResult]);
   const routingSummary = useMemo(() => summarizeRouting(shownResult, policy), [shownResult, policy]);
-  const latencyParts = formatDurationParts(lastElapsedMs);
 
   const requestFields = useMemo(() => {
     const src = shownRequestPayload ?? structuredPayload;
     return isPlainObject(src.fields) ? (src.fields as Record<string, unknown>) : {};
   }, [shownRequestPayload, structuredPayload]);
 
-  /** The fields or questions of the request in flight: the Output lists them while their answers load. */
+  /** The fields or questions of the request in flight: the list shows them while their answers load. */
   const pendingNames = useMemo(() => {
     const src = shownRequestPayload ?? structuredPayload;
     if (isPlainObject(src.fields)) return Object.keys(src.fields);
     return isPlainObject(src.questions) ? Object.keys(src.questions) : [];
   }, [shownRequestPayload, structuredPayload]);
 
-  const evidenceText = useMemo(() => {
-    if (shownResult !== undefined && typeof shownResult.state_text === 'string') return shownResult.state_text;
-    const req = shownRequestPayload ?? structuredPayload;
-    if (typeof req.state === 'string') return req.state;
-    return stateText;
-  }, [shownResult, shownRequestPayload, structuredPayload, stateText]);
+  // A run started in one mode keeps its own wording and stays out of the other mode's list.
+  const runMode = activeJob?.mode ?? mode;
+  const runModelId = activeJob?.model ?? selectedModelForMode?.id ?? null;
+  const runModelName =
+    installedModels.find((m) => m.id === runModelId)?.name ?? runModelId ?? selectedModelForMode?.name ?? 'model';
+  const engineLoading = live?.processes.some((p) => p.status === 'running' && p.loading.length > 0) ?? false;
+  const runPending = isRunning && !batchRunning && !autoDetecting && runMode === mode;
+  const shownFailure = runFailure?.mode === mode ? runFailure : null;
 
-  const spanEntries = useMemo<HighlightSpanEntry[]>(() => {
-    if (shownResult === undefined || !isPlainObject(shownResult.answers)) return [];
-    return Object.entries(shownResult.answers).map(([field, raw], index) => ({
-      field,
-      color: fieldAccentColor(index),
-      confidence: isPlainObject(raw) && typeof raw.confidence === 'number' ? raw.confidence : undefined,
-      spans: extractAnswerSpans(raw),
-    }));
-  }, [shownResult]);
+  /** The schema and the answers as one list: each draft, then answers and requested names no draft holds. */
+  const answerRows = useMemo<AnswerRow[]>(() => {
+    const answers = shownResult !== undefined && isPlainObject(shownResult.answers) ? shownResult.answers : null;
+    const requested = new Set(pendingNames);
+    const pendingRun = runPending && answers === null;
+    const failedRun = !runPending && shownFailure?.kind === 'run' && answers === null;
+    const warningsOf: Readonly<Record<string, string[]>> = mode === 'decide' ? clefWarnings : fieldWarnings;
+    const rows: AnswerRow[] = [];
+    const named = new Set<string>();
+    const push = (row: Omit<AnswerRow, 'color' | 'pending' | 'failed' | 'answer' | 'spec'>): void => {
+      const hasName = row.name !== '' && !row.key.startsWith('draft:');
+      const answer = hasName && answers !== null && Object.hasOwn(answers, row.name) ? answers[row.name] : undefined;
+      const spec = hasName && isPlainObject(requestFields[row.name]) ? requestFields[row.name] : null;
+      rows.push({
+        ...row,
+        color: fieldAccentColor(rows.length),
+        answer,
+        spec: spec as Record<string, unknown> | null,
+        pending: pendingRun && hasName && requested.has(row.name),
+        failed: failedRun && hasName && requested.has(row.name),
+      });
+    };
+    const drafts: ReadonlyArray<FieldDraft | ClefQuestionDraft> = mode === 'decide' ? clefQuestions : fields;
+    drafts.forEach((draft, index) => {
+      const name = draft.name.trim();
+      const key = name === '' || named.has(name) ? `draft:${draft.id}` : name;
+      if (name !== '') named.add(name);
+      push({
+        key,
+        name,
+        draftIndex: index,
+        typeLabel:
+          mode === 'decide' ? compactQuestionType(draft as ClefQuestionDraft) : compactTypeSummary(draft as FieldDraft),
+        description: draft.instructions.trim(),
+        warnings: warningsOf[draft.id] ?? [],
+      });
+    });
+    const extraNames = [
+      ...(answers !== null ? Object.keys(answers) : []),
+      ...(pendingRun || failedRun ? pendingNames : []),
+    ];
+    for (const name of extraNames) {
+      if (named.has(name)) continue;
+      named.add(name);
+      const raw = answers?.[name];
+      const spec = isPlainObject(requestFields[name]) ? requestFields[name] : null;
+      const clefType = isPlainObject(raw) && typeof raw.type === 'string' ? raw.type : null;
+      push({
+        key: name,
+        name,
+        draftIndex: null,
+        typeLabel:
+          clefType === 'noul'
+            ? 'yes / no'
+            : clefType === 'choice'
+              ? 'choice'
+              : clefType === 'score'
+                ? 'rating'
+                : friendlyFieldType(typeof spec?.type === 'string' ? spec.type : undefined),
+        description: '',
+        warnings: [],
+      });
+    }
+    return rows;
+  }, [
+    shownResult,
+    pendingNames,
+    runPending,
+    shownFailure?.kind,
+    mode,
+    clefWarnings,
+    fieldWarnings,
+    requestFields,
+    clefQuestions,
+    fields,
+  ]);
+
+  const spanEntries = useMemo<HighlightSpanEntry[]>(
+    () =>
+      answerRows
+        .filter((row) => row.answer !== undefined)
+        .map((row) => ({
+          field: row.key,
+          color: row.color,
+          confidence:
+            isPlainObject(row.answer) && typeof row.answer.confidence === 'number' ? row.answer.confidence : undefined,
+          spans: extractAnswerSpans(row.answer),
+        })),
+    [answerRows],
+  );
+
+  const fieldConfidence = useMemo<FieldConfidence[]>(() => {
+    const out: FieldConfidence[] = [];
+    for (const row of answerRows) {
+      if (row.answer === undefined) continue;
+      const raw = row.answer;
+      const confidence =
+        mode === 'decide' && isPlainObject(raw) && typeof raw.type === 'string'
+          ? evaluateClefAnswerRoute(raw as unknown as ClefAnswer, policy).confidence
+          : isPlainObject(raw) && typeof raw.confidence === 'number'
+            ? raw.confidence
+            : null;
+      if (confidence !== null && Number.isFinite(confidence))
+        out.push({ name: row.name, color: row.color, confidence });
+    }
+    return out;
+  }, [answerRows, mode, policy]);
+
+  /** The text of the shown run with its cited spans, while the input still holds that text. */
+  const evidence = useMemo<SourceEvidence | null>(() => {
+    if (mode !== 'extract' || shownResult === undefined || shownRequestPayload === null) return null;
+    const requestText = typeof shownRequestPayload.state === 'string' ? shownRequestPayload.state : '';
+    const options = isPlainObject(shownRequestPayload.options) ? shownRequestPayload.options : null;
+    if (requestText.trim() === '' || options?.return_state_text !== true || requestText !== stateText) return null;
+    const text = typeof shownResult.state_text === 'string' ? shownResult.state_text : requestText;
+    return { key: String(resultSeq), text, entries: spanEntries };
+  }, [mode, shownResult, shownRequestPayload, stateText, resultSeq, spanEntries]);
+
+  /** What the running run reads, or the shown run while the input still holds what it read. */
+  const scanning = isRunning && !batchRunning && runMode === mode;
+  const read = useMemo<SourceRead | null>(() => {
+    let key: string;
+    let payload: Record<string, unknown> | null;
+    if (scanning) {
+      key = 'scan';
+      payload = autoDetecting ? null : lastRequestPayload;
+    } else if (
+      shownResult !== undefined &&
+      shownRequestPayload !== null &&
+      sameSource(shownRequestPayload, structuredPayload)
+    ) {
+      key = String(resultSeq);
+      payload = shownRequestPayload;
+    } else {
+      return null;
+    }
+    let text = stateText;
+    let media: readonly MediaAttachment[] = activeAttachments;
+    // A run sent from an edited Request JSON reads that JSON, not the input.
+    if (rawJsonDraft !== null && payload !== null) {
+      text = payloadText(payload);
+      media = restoreHistoryMedia(payload, { allowPdf: mode === 'extract' }).attachments;
+    }
+    if (text.trim() === '' && media.length === 0) return null;
+    return { key, text, media };
+  }, [
+    scanning,
+    autoDetecting,
+    lastRequestPayload,
+    shownResult,
+    shownRequestPayload,
+    structuredPayload,
+    resultSeq,
+    stateText,
+    activeAttachments,
+    rawJsonDraft,
+    mode,
+  ]);
 
   const liveServeProcess = useMemo(
     () => live?.processes.find((p) => p.status === 'running' && p.host !== 'desktop') ?? null,
@@ -1510,10 +1717,10 @@ export default function SystemOne(): ReactElement {
     (mode === 'decide'
       ? '~/.mlx-node/models/clef-flash'
       : '~/.mlx-node/models/clairic-flash-gguf/Clairic-Flash-UD-Q4_K_XL.gguf');
-  const needJsonToolbarSnippets = workspaceMode === 'single' && leftView === 'json';
-  const needCodePanel = workspaceMode === 'single' && rightTab === 'code';
-  const needCurlSnippet = apiGuideOpen || needJsonToolbarSnippets || (needCodePanel && codeFormat === 'curl');
-  const needTsSnippet = apiGuideOpen || needJsonToolbarSnippets || (needCodePanel && codeFormat === 'ts');
+  const needRequestSnippets = workspaceMode === 'single' && answerView === 'request';
+  const needCodePanel = workspaceMode === 'single' && answerView === 'code';
+  const needCurlSnippet = apiGuideOpen || needRequestSnippets || (needCodePanel && codeFormat === 'curl');
+  const needTsSnippet = apiGuideOpen || needRequestSnippets || (needCodePanel && codeFormat === 'ts');
   const needPythonSnippet = apiGuideOpen || (needCodePanel && codeFormat === 'python');
   const needSdkSnippet = apiGuideOpen || (needCodePanel && codeFormat === 'sdk');
   const curlSnippet = useMemo(
@@ -1559,40 +1766,46 @@ export default function SystemOne(): ReactElement {
     [needSdkSnippet, activeModelPath, mode, structuredPayload, policy],
   );
 
-  const handleJumpToSpan = (fieldName: string): void => {
-    setFocusedSpanField(fieldName);
-    setRightTab('evidence');
+  // Linking a row and its span. Each side scrolls only its own pane.
+  const staticMotion = useStaticMotion();
+  const frameRef = useRef<HTMLDivElement | null>(null);
+  const sourceScrollRef = useRef<HTMLDivElement | null>(null);
+  const answerScrollRef = useRef<HTMLDivElement | null>(null);
+  const activeKey = hoverKey ?? selectedKey;
+  const activeRow = activeKey === null ? undefined : answerRows.find((row) => row.key === activeKey);
+  const sourceLink =
+    activeRow !== undefined && evidence !== null ? { key: activeRow.key, color: activeRow.color } : null;
+  const markOf = (key: string): Element | null =>
+    sourceScrollRef.current?.querySelector(`[data-link-to~="${CSS.escape(key)}"]`) ?? null;
+  const rowOf = (key: string): Element | null =>
+    answerScrollRef.current?.querySelector(`[data-link-from="${CSS.escape(key)}"]`) ?? null;
+  const selectRow = (key: string | null): void => {
+    setSelectedKey(key);
+    if (key !== null) scrollIntoBox(sourceScrollRef.current, markOf(key), staticMotion);
+  };
+  const hoverSpan = (key: string | null): void => {
+    setHoverKey(key);
+    if (key !== null) scrollIntoBox(answerScrollRef.current, rowOf(key), staticMotion);
+  };
+  const selectSpan = (key: string): void => {
+    setSelectedKey(key);
+    scrollIntoBox(answerScrollRef.current, rowOf(key), staticMotion);
   };
 
-  const missingModelForMode = installedModels.length > 0 && modelsForMode.length === 0;
-  const showEmptyInstallCard = stateQuery.data !== undefined && installedModels.length === 0;
+  const noModelsAtAll = stateQuery.data !== undefined && installedModels.length === 0;
+  const missingModelForMode = stateQuery.data !== undefined && modelsForMode.length === 0;
   const runnableBatchCount = batchRows.filter((r) => r.stateText.trim() !== '' || r.attachments.length > 0).length;
   const runDisabled =
     selectedModelForMode === undefined || sidecarOffline || (workspaceMode === 'batch' && runnableBatchCount === 0);
-  const runTooltip = showEmptyInstallCard
+  const runTooltip = noModelsAtAll
     ? 'Install a System One model first'
     : sidecarOffline
-      ? 'Inference engine is stopped. Start it on the Engine page.'
+      ? 'The engine is stopped. Start it on the Engine page.'
       : missingModelForMode
-        ? `No ${mode === 'decide' ? 'CLEF decision' : 'Clairic extraction'} model installed`
+        ? `No ${mode === 'decide' ? 'CLEF' : 'Clairic'} model on this Mac yet`
         : workspaceMode === 'batch' && runnableBatchCount === 0
           ? 'Add at least one case to run batch'
           : 'Run (⌘↵)';
-
-  // A run started in one mode keeps its own wording and stays out of the other mode's Output.
-  const runMode = activeJob?.mode ?? mode;
-  const runModelName = activeJob?.model ?? selectedModelForMode?.name ?? 'model';
-  const engineLoading = live?.processes.some((p) => p.status === 'running' && p.loading.length > 0) ?? false;
-  const runPending = isRunning && !batchRunning && !autoDetecting && runMode === mode;
-  const shownFailure = runFailure?.mode === mode ? runFailure : null;
-  const runLineRest =
-    shownResult === undefined
-      ? 'No run yet'
-      : resultRun === null
-        ? 'Last run'
-        : `Last run · ${resultRun.model} · ${formatClock(resultRun.at)}`;
-  // CLEF answers are probabilities with no text spans, so Decide has no Highlights tab.
-  const outputTab = mode === 'decide' && rightTab === 'evidence' ? 'answers' : rightTab;
 
   const optionsMeta = [
     referenceDate.trim() !== '' ? referenceDate.trim() : null,
@@ -1622,17 +1835,124 @@ export default function SystemOne(): ReactElement {
       </Alert>
     ) : null;
 
+  const notice =
+    stateQuery.error !== undefined ? (
+      <NoticeLine
+        wrap
+        tone="warning"
+        text={`Could not reach System One. ${stateQuery.error.message}`}
+        action={
+          <Button type="button" variant="ghost" size="sm" onClick={stateQuery.reload}>
+            Try again
+          </Button>
+        }
+      />
+    ) : sidecarOffline && installedModels.length > 0 ? (
+      <NoticeLine
+        wrap
+        tone="neutral"
+        text="The engine is stopped. Start it to run."
+        action={
+          <Link className="link" to="/engine">
+            Open Engine
+          </Link>
+        }
+      />
+    ) : missingModelForMode ? (
+      <NoticeLine
+        wrap
+        tone="neutral"
+        text={
+          mode === 'decide'
+            ? 'No CLEF model on this Mac yet. You can still write questions and set thresholds.'
+            : 'No Clairic model on this Mac yet. Install one to run.'
+        }
+        action={
+          <Button type="button" variant="ghost" size="sm" onClick={() => setModelsDrawerOpen(true)}>
+            Get models
+          </Button>
+        }
+      />
+    ) : null;
+
+  const listEmpty = (mode === 'decide' ? clefQuestions.length : fields.length) === 0;
+  const examples =
+    listEmpty && stateText.trim() === '' && activeAttachments.length === 0
+      ? SYSTEM_ONE_PRESETS.filter((preset) => preset.mode === mode).slice(0, 4)
+      : [];
+  const decideHasYesNo = clefQuestions.length === 0 || clefQuestions.some((q) => q.type === 'noul');
+  const decideHasChoice = clefQuestions.length === 0 || clefQuestions.some((q) => q.type !== 'noul');
+
+  const extractOptions =
+    mode === 'extract' ? (
+      <Disclosure
+        title="Options"
+        meta={optionsMeta || undefined}
+        defaultOpen={false}
+        className={styles.optionsDisclosure}
+      >
+        <div className={styles.optionsBody}>
+          <Input
+            label="Reference date"
+            placeholder="YYYY-MM-DD"
+            description="Anchor date used to resolve relative phrases like 'next Tuesday'."
+            value={referenceDate}
+            disabled={isRunning}
+            onChange={(event) => {
+              setRawJsonDraft(null);
+              setReferenceDate(event.target.value);
+            }}
+          />
+          <div className={styles.switchRow}>
+            <Switch
+              label="Include uncertainty curve (P10–P90)"
+              checked={includeQuantiles}
+              disabled={isRunning}
+              onCheckedChange={(checked) => {
+                setRawJsonDraft(null);
+                setIncludeQuantiles(checked);
+              }}
+            />
+            <Switch
+              label="Keep text for highlights"
+              checked={returnStateText}
+              disabled={isRunning}
+              onCheckedChange={(checked) => {
+                setRawJsonDraft(null);
+                setReturnStateText(checked);
+              }}
+            />
+          </div>
+        </div>
+      </Disclosure>
+    ) : null;
+
   return (
     <Page busy={stateQuery.refreshing}>
       <PageHeader
         title="System One"
         description={
           mode === 'decide'
-            ? 'Score situations with calibrated Yes/No, choice, and rubric probabilities.'
-            : 'Pull facts, numbers, and forecasts from any text, image, or PDF.'
+            ? 'Score a case with calibrated yes/no, choice and rating answers.'
+            : 'Pull typed fields from text, images and PDFs.'
         }
         controls={
-          <div className={styles.headerControls}>
+          <SegmentedControl
+            label="System One mode"
+            options={[
+              { value: 'extract', label: 'Extract' },
+              { value: 'decide', label: 'Decide' },
+            ]}
+            value={mode}
+            onValueChange={(next) => {
+              setMode(next as SystemOneMode);
+              setRawJsonDraft(null);
+              setRawJsonError(null);
+            }}
+          />
+        }
+        actions={
+          <div className={styles.headerActions}>
             <ModelPicker
               value={pickerDisplayModel?.id ?? null}
               bases={modelBases}
@@ -1669,30 +1989,6 @@ export default function SystemOne(): ReactElement {
               }
             />
 
-            <SegmentedControl
-              label="System One mode"
-              options={[
-                { value: 'extract', label: 'Extract' },
-                { value: 'decide', label: 'Decide' },
-              ]}
-              value={mode}
-              onValueChange={(next) => {
-                setMode(next as SystemOneMode);
-                setRawJsonDraft(null);
-                setRawJsonError(null);
-              }}
-            />
-
-            <SegmentedControl
-              label="Workspace mode"
-              options={[
-                { value: 'single', label: 'Single' },
-                { value: 'batch', label: 'Batch' },
-              ]}
-              value={workspaceMode}
-              onValueChange={(next) => setWorkspaceMode(next as WorkspaceMode)}
-            />
-
             <SpecsPopover
               open={specsOpen}
               onOpenChange={setSpecsOpen}
@@ -1705,10 +2001,7 @@ export default function SystemOne(): ReactElement {
               onSaveCurrent={handleSaveCurrentSpec}
               onDeleteSavedSpec={handleDeleteSavedSpec}
             />
-          </div>
-        }
-        actions={
-          <div className={styles.headerActions}>
+
             <Tooltip content="History & compare">
               <Button
                 type="button"
@@ -1725,11 +2018,6 @@ export default function SystemOne(): ReactElement {
                 ) : null}
               </Button>
             </Tooltip>
-
-            <Button type="button" variant="ghost" size="sm" onClick={() => setModelsDrawerOpen(true)}>
-              <Download size={14} strokeWidth={1.75} aria-hidden="true" />
-              Models
-            </Button>
 
             {isRunning ? (
               <span className={styles.runSlot}>
@@ -1764,73 +2052,41 @@ export default function SystemOne(): ReactElement {
         }
       />
 
-      {stateQuery.error !== undefined ? (
-        <Alert tone="warning" title="Could not reach System One runtime">
-          <span className="grid justify-items-start gap-2">
-            <span>{stateQuery.error.message}</span>
-            <Button variant="secondary" size="sm" onClick={stateQuery.reload}>
-              Try again
-            </Button>
-          </span>
-        </Alert>
-      ) : null}
-
-      {sidecarOffline && installedModels.length > 0 ? (
-        <div className={styles.offlineStrip} role="status">
-          <span>Inference engine is stopped. Start it on the Engine page to run queries.</span>
-          <Link className="link" to="/engine">
-            Open Engine
-          </Link>
-        </div>
-      ) : null}
-
-      {missingModelForMode ? (
-        <div className={styles.offlineStrip} role="status">
-          <span>
-            {mode === 'decide'
-              ? 'No CLEF decision model installed yet. You can still design rubrics, edit thresholds, and import test batches — install a CLEF model to run.'
-              : 'No Clairic extraction model installed yet. Install a Clairic model from Models to run extractions.'}
-          </span>
+      <div className={styles.workspaceBar}>
+        <SegmentedControl
+          label="Workspace mode"
+          options={[
+            { value: 'single', label: 'Single' },
+            { value: 'batch', label: 'Batch' },
+          ]}
+          value={workspaceMode}
+          onValueChange={(next) => setWorkspaceMode(next as WorkspaceMode)}
+        />
+        <div className={styles.workspaceBarEnd}>
           <Button type="button" variant="ghost" size="sm" onClick={() => setModelsDrawerOpen(true)}>
-            Open Models
+            <Download size={14} strokeWidth={1.75} aria-hidden="true" />
+            Get models
           </Button>
-        </div>
-      ) : null}
-
-      {showEmptyInstallCard ? (
-        <NoSystemOneModelsCard catalog={catalogQuery} host={hostQuery} downloads={downloads} />
-      ) : null}
-
-      <div className={styles.apiStrip} role="region" aria-label="Local System One API endpoint">
-        <div className={styles.apiStripLeft}>
-          <Badge size="sm" color="sky">
-            POST
-          </Badge>
-          <code className={styles.apiStripUrl}>{apiEndpointUrl}</code>
-          <span className={styles.apiStripMeta}>
+          <Button
+            type="button"
+            variant="ghost"
+            size="sm"
+            aria-label={liveServePort !== null ? `API, mlx serve live on port ${String(liveServePort)}` : undefined}
+            onClick={() => setApiGuideOpen(true)}
+          >
+            <Code2 size={14} strokeWidth={1.75} aria-hidden="true" />
+            API
             {liveServePort !== null ? (
-              <>
-                <span className={styles.apiLiveDot} aria-hidden="true" />
-                <span>{`mlx serve live on :${String(liveServePort)}`}</span>
-              </>
-            ) : (
-              <span>
-                Run <code>mlx serve</code> in terminal to call from your app
+              <span className={styles.apiLive} aria-hidden="true">
+                <LiveDot tone="success" size={6} label="Live" />
+                <span className={styles.apiLivePort}>{`:${String(liveServePort)}`}</span>
               </span>
-            )}
-          </span>
-        </div>
-        <div className={styles.apiStripActions}>
-          <CopyButton
-            value={liveServePort !== null ? apiEndpointUrl : 'mlx serve --port 8080'}
-            label={liveServePort !== null ? 'Copy URL' : 'Copy mlx serve'}
-          />
-          <Button type="button" variant="ghost" size="sm" onClick={() => setApiGuideOpen(true)}>
-            <Code2 size={13} strokeWidth={1.75} aria-hidden="true" />
-            API Guide
+            ) : null}
           </Button>
         </div>
       </div>
+
+      {notice}
 
       {workspaceMode === 'batch' ? (
         <BatchView
@@ -1866,438 +2122,252 @@ export default function SystemOne(): ReactElement {
           onSaveSpec={() => setSpecsOpen(true)}
         />
       ) : (
-        <>
-          {/* Always mounted: a row that comes and goes with a run moves the two cards below it. */}
-          <StatGroup label="System One run metrics" maxColumns={4}>
-            <StatTile
-              label="Latency"
-              value={shownResult === undefined ? null : latencyParts.value}
-              unit={shownResult === undefined ? undefined : latencyParts.unit}
-              countUp={false}
-              held={runPending}
-            />
-            <StatTile
-              label="Routing"
-              value={
-                shownResult === undefined
-                  ? null
-                  : routingSummary.totalCount > 0
-                    ? `${formatCount(routingSummary.autoCount)} / ${formatCount(routingSummary.totalCount)}`
-                    : formatCount(summary.extractedCount + summary.nullCount)
-              }
-              hint={
-                shownResult === undefined
-                  ? 'No answers yet'
-                  : [
-                      `${formatCount(routingSummary.autoCount)} auto`,
-                      routingSummary.reviewCount > 0 ? `${formatCount(routingSummary.reviewCount)} review` : null,
-                      routingSummary.missingCount > 0 ? `${formatCount(routingSummary.missingCount)} missing` : null,
-                      summary.truncated ? 'truncated' : null,
-                    ]
-                      .filter((part): part is string => part !== null)
-                      .join(' · ')
-              }
-              countUp={false}
-              held={runPending}
-            />
-            <StatTile
-              label="Tokens"
-              value={
-                summary.inputTokens === null && summary.outputTokens === null
-                  ? null
-                  : formatCount((summary.inputTokens ?? 0) + (summary.outputTokens ?? 0))
-              }
-              hint={[
-                summary.inputTokens !== null ? `${formatCount(summary.inputTokens)} in` : null,
-                summary.outputTokens !== null ? `${formatCount(summary.outputTokens)} out` : null,
-                summary.imageTokens !== null && summary.imageTokens > 0
-                  ? `${formatCount(summary.imageTokens)} img`
-                  : null,
-              ]
-                .filter((part): part is string => part !== null)
-                .join(' · ')}
-              countUp={false}
-              held={runPending}
-            />
-            <StatTile
-              label="Confidence"
-              value={summary.meanConfidence === null ? null : formatPercent(summary.meanConfidence)}
-              footer={
-                summary.meanConfidence !== null ? (
-                  <Meter
-                    label="Confidence"
-                    value={summary.meanConfidence * 100}
-                    max={100}
-                    unit="%"
-                    warnAt={1.01}
-                    dangerAt={1.01}
+        <div ref={frameRef} className={styles.frame} data-notice={notice !== null ? '' : undefined}>
+          <div className={styles.frameBody}>
+            <div className={styles.frameGrid}>
+              <SourcePane
+                mode={mode}
+                supportsDecisionImages={supportsDecisionImages}
+                text={stateText}
+                onTextChange={(next) => {
+                  setRawJsonDraft(null);
+                  setStateText(next);
+                }}
+                attachments={activeAttachments}
+                onAttachmentsChange={(next) => {
+                  setRawJsonDraft(null);
+                  if (mode === 'extract') setAttachments(next);
+                  else setDecisionImages(next);
+                }}
+                mediaResetKey={mediaResetKey}
+                onClear={() => {
+                  setMediaResetKey((n) => n + 1);
+                  setRawJsonDraft(null);
+                  setStateText('');
+                  if (mode === 'extract') setAttachments([]);
+                  else setDecisionImages([]);
+                }}
+                disabled={isRunning}
+                notice={decisionImagesWarning}
+                options={extractOptions}
+                evidence={evidence}
+                read={read}
+                activeField={activeKey}
+                onHoverField={hoverSpan}
+                onSelectField={selectSpan}
+                onClearSelection={() => setSelectedKey(null)}
+                examples={examples}
+                onPickExample={applyPreset}
+                scanning={scanning}
+                scrollRef={sourceScrollRef}
+              />
+
+              <section className={styles.answerPane} aria-labelledby="system-one-answer-title">
+                <header className={styles.paneHead}>
+                  <h2 id="system-one-answer-title" className={styles.paneTitle}>
+                    {mode === 'decide' ? 'Questions' : 'Fields'}
+                  </h2>
+                  <SegmentedControl
+                    label="Answer view"
+                    options={[
+                      { value: 'fields', label: mode === 'decide' ? 'Questions' : 'Fields' },
+                      { value: 'request', label: 'Request' },
+                      { value: 'code', label: 'Code' },
+                    ]}
+                    value={answerView}
+                    onValueChange={(next) => {
+                      if (next !== 'request' && rawJsonError === null) setRawJsonDraft(null);
+                      setAnswerView(next as AnswerView);
+                    }}
                   />
-                ) : undefined
-              }
-              countUp={false}
-              held={runPending}
-            />
-          </StatGroup>
+                </header>
 
-          <div className={styles.workspace}>
-            <Panel
-              title="Input"
-              className={styles.panePanel}
-              actions={
-                <SegmentedControl
-                  label="Input view"
-                  options={[
-                    { value: 'visual', label: 'Visual' },
-                    { value: 'json', label: 'JSON' },
-                  ]}
-                  value={leftView}
-                  onValueChange={(next) => {
-                    if (next === 'visual' && rawJsonError === null) setRawJsonDraft(null);
-                    setLeftView(next as 'visual' | 'json');
-                  }}
-                />
-              }
-            >
-              {leftView === 'visual' ? (
-                <div className={styles.visualStack}>
-                  <div className={styles.sourceSection}>
-                    <div className={styles.sourceHead}>
-                      <div className={styles.sectionHeadingGroup}>
-                        <label htmlFor="system-one-state" className={styles.sectionLabel}>
-                          {mode === 'decide' ? '1. Context' : '1. Document'}
-                        </label>
-                        <span className={styles.sectionHint}>
-                          {supportsDecisionImages
-                            ? 'Add text, JSON or up to four images for the same decision.'
-                            : mode === 'decide'
-                              ? 'Paste text or JSON describing the case to evaluate. Swap inputs anytime without losing your rubric.'
-                              : 'Type text, drop or paste an image/PDF, or both — each is optional.'}
-                        </span>
-                      </div>
-                    </div>
+                {answerView === 'fields' ? (
+                  <PolicyRow
+                    mode={mode}
+                    policy={policy}
+                    onPolicyChange={setPolicy}
+                    yesNo={decideHasYesNo}
+                    choice={decideHasChoice}
+                    counts={shownResult !== undefined ? routingSummary : null}
+                  />
+                ) : null}
 
-                    {decisionImagesWarning}
-                    <MediaDropzone
-                      textId="system-one-state"
-                      resetKey={mediaResetKey}
-                      text={stateText}
-                      onTextChange={(next) => {
+                <div ref={answerScrollRef} className={styles.paneScroll} data-link-clip="">
+                  {answerView === 'fields' ? (
+                    <AnswerList
+                      mode={mode}
+                      rows={answerRows}
+                      fields={fields}
+                      clefQuestions={clefQuestions}
+                      fieldWarnings={fieldWarnings}
+                      clefWarnings={clefWarnings}
+                      onFieldsChange={(next) => {
                         setRawJsonDraft(null);
-                        setStateText(next);
+                        setFields(next);
                       }}
-                      attachments={activeAttachments}
-                      allowMedia={mode === 'extract' || supportsDecisionImages}
-                      allowPdf={mode === 'extract'}
-                      disabled={isRunning}
-                      placeholder={
-                        supportsDecisionImages
-                          ? 'Paste text or JSON, or drop an image…'
-                          : mode === 'decide'
-                            ? 'Paste JSON or plain text context to evaluate…'
-                            : 'Paste text, or drop / paste an image or PDF here…'
-                      }
-                      onChange={(next) => {
-                        setRawJsonDraft(null);
-                        if (mode === 'extract') setAttachments(next);
-                        else setDecisionImages(next);
-                      }}
-                      onClear={() => {
-                        setMediaResetKey((n) => n + 1);
-                        setRawJsonDraft(null);
-                        setStateText('');
-                        if (mode === 'extract') setAttachments([]);
-                        else setDecisionImages([]);
-                      }}
-                    />
-
-                    {mode === 'extract' ? (
-                      <Disclosure
-                        title="Options"
-                        meta={optionsMeta || undefined}
-                        defaultOpen={false}
-                        className={styles.optionsDisclosure}
-                      >
-                        <div className={styles.optionsBody}>
-                          <Input
-                            label="Reference date"
-                            placeholder="YYYY-MM-DD"
-                            description="Anchor date used to resolve relative phrases like 'next Tuesday'."
-                            value={referenceDate}
-                            disabled={isRunning}
-                            onChange={(event) => {
-                              setRawJsonDraft(null);
-                              setReferenceDate(event.target.value);
-                            }}
-                          />
-                          <div className={styles.switchRow}>
-                            <Switch
-                              label="Include uncertainty curve (P10–P90)"
-                              checked={includeQuantiles}
-                              disabled={isRunning}
-                              onCheckedChange={(checked) => {
-                                setRawJsonDraft(null);
-                                setIncludeQuantiles(checked);
-                              }}
-                            />
-                            <Switch
-                              label="Keep text for highlights"
-                              checked={returnStateText}
-                              disabled={isRunning}
-                              onCheckedChange={(checked) => {
-                                setRawJsonDraft(null);
-                                setReturnStateText(checked);
-                              }}
-                            />
-                          </div>
-                        </div>
-                      </Disclosure>
-                    ) : null}
-                  </div>
-
-                  <div className={styles.sectionDivider} />
-
-                  {mode === 'decide' ? (
-                    <ClefBuilder
-                      questions={clefQuestions}
-                      warnings={clefWarnings}
-                      disabled={isRunning}
-                      focusInvalidNonce={focusInvalidNonce}
-                      onSaveSpec={() => setSpecsOpen(true)}
-                      onChange={(next) => {
+                      onClefQuestionsChange={(next) => {
                         setRawJsonDraft(null);
                         setClefQuestions(next);
                       }}
-                    />
-                  ) : (
-                    <SchemaBuilder
-                      fields={fields}
-                      warnings={fieldWarnings}
                       disabled={isRunning}
+                      policy={policy}
+                      held={runPending && shownResult !== undefined}
+                      landKey={String(resultSeq)}
+                      activeKey={activeKey}
+                      selectedKey={selectedKey}
+                      onHoverKey={setHoverKey}
+                      onSelectKey={selectRow}
                       focusInvalidNonce={focusInvalidNonce}
-                      onSaveSpec={() => setSpecsOpen(true)}
                       onAutoDetect={() => void startAutoDetect({ thenRun: false })}
-                      autoDetecting={autoDetecting}
                       canAutoDetect={
                         !isRunning &&
                         !sidecarOffline &&
                         selectedModelForMode?.modelType === 'clairic' &&
                         (stateText.trim() !== '' || attachments.length > 0)
                       }
-                      onChange={(next) => {
-                        setRawJsonDraft(null);
-                        setFields(next);
-                      }}
+                      autoDetecting={autoDetecting}
+                      onSaveSpec={() => setSpecsOpen(true)}
                     />
-                  )}
-                </div>
-              ) : (
-                <div className={styles.jsonStack}>
-                  <div className={styles.subToolbar}>
-                    <span className={styles.subToolbarHint}>Synced with visual editor</span>
-                    <div className={styles.subToolbarActions}>
-                      <CopyButton value={tsSnippet} label="Copy TypeScript" />
-                      <CopyButton value={curlSnippet} label="Copy cURL" />
-                    </div>
-                  </div>
-                  {decisionImagesWarning}
-                  {rawJsonError !== null ? (
-                    <div className={styles.rawErrorStrip} role="alert">
-                      {`Invalid JSON: ${rawJsonError}`}
-                    </div>
-                  ) : null}
-                  <textarea
-                    aria-label="Raw JSON request payload"
-                    className={styles.rawJsonFill}
-                    value={rawJsonValue}
-                    disabled={isRunning}
-                    spellCheck={false}
-                    onChange={(event) => applyRawJson(event.target.value)}
-                  />
-                </div>
-              )}
-            </Panel>
-
-            <Panel
-              title="Output"
-              className={styles.panePanel}
-              actions={
-                <SegmentedControl
-                  label="Output view"
-                  options={
-                    mode === 'decide'
-                      ? [
-                          { value: 'answers', label: 'Answers' },
-                          { value: 'code', label: 'Code & JSON' },
-                        ]
-                      : [
-                          { value: 'answers', label: 'Answers' },
-                          { value: 'evidence', label: 'Highlights' },
-                          { value: 'code', label: 'Code & JSON' },
-                        ]
-                  }
-                  value={outputTab}
-                  onValueChange={(next) => {
-                    const tab = next as 'answers' | 'evidence' | 'code';
-                    setRightTab(tab);
-                    if (tab === 'code' && shownResult === undefined && codeFormat === 'json') {
-                      setCodeFormat('ts');
-                    }
-                  }}
-                />
-              }
-            >
-              <div className={styles.paneContent}>
-                {/* One box with three faces: rest, running, failed. It is always mounted, and the face of the last run
-                    stays in the cell during a run, so the answers below do not move. */}
-                <div ref={runLineRef} className={styles.runLine}>
-                  {shownFailure !== null ? (
-                    <div
-                      key={shownFailure.seq}
-                      className={styles.runLineFailed}
-                      role={isRunning ? undefined : 'alert'}
-                      aria-hidden={isRunning ? true : undefined}
-                      data-leaving={isRunning ? '' : undefined}
-                    >
-                      <CircleX size={16} strokeWidth={1.75} aria-hidden="true" />
-                      <p title={shownFailure.text}>
-                        <strong>{shownFailure.title}</strong> {shownFailure.text}
-                      </p>
+                  ) : answerView === 'request' ? (
+                    <div className={styles.jsonStack}>
+                      <div className={styles.subToolbar}>
+                        <span className={styles.subToolbarHint}>Synced with the list</span>
+                        <div className={styles.subToolbarActions}>
+                          <CopyButton value={tsSnippet} label="Copy TypeScript" />
+                          <CopyButton value={curlSnippet} label="Copy cURL" />
+                        </div>
+                      </div>
+                      {rawJsonError !== null ? (
+                        <div className={styles.rawErrorStrip} role="alert">
+                          {`Invalid JSON: ${rawJsonError}`}
+                        </div>
+                      ) : null}
+                      <textarea
+                        aria-label="Raw JSON request payload"
+                        className={styles.rawJsonFill}
+                        value={rawJsonValue}
+                        disabled={isRunning}
+                        spellCheck={false}
+                        onChange={(event) => applyRawJson(event.target.value)}
+                      />
                     </div>
                   ) : (
-                    <p
-                      className={styles.runLineRest}
-                      aria-hidden={isRunning ? true : undefined}
-                      data-leaving={isRunning ? '' : undefined}
-                    >
-                      {runLineRest}
-                    </p>
-                  )}
-                  {isRunning ? (
-                    <div className={styles.runLineWait} role="status" aria-live="polite">
-                      <WaitLine
-                        orb={engineLoading ? 'load' : 'think'}
-                        text={
-                          engineLoading
-                            ? `Loading ${runModelName}…`
-                            : autoDetecting
-                              ? `Detecting fields with ${runModelName}…`
-                              : `Running ${runMode === 'decide' ? 'decision' : 'extraction'} on ${runModelName}…`
-                        }
-                      />
-                      {activeJob !== null ? <WaitClock since={activeJob.startedAt} /> : null}
-                    </div>
-                  ) : null}
-                </div>
-
-                {outputTab === 'answers' ? (
-                  <ResultsView
-                    result={shownResult}
-                    pending={runPending}
-                    failed={shownFailure?.kind === 'run'}
-                    pendingNames={pendingNames}
-                    requestFields={requestFields}
-                    mode={mode}
-                    presets={SYSTEM_ONE_PRESETS}
-                    canRun={!runDisabled && !isRunning && (stateText.trim() !== '' || activeAttachments.length > 0)}
-                    policy={policy}
-                    onPolicyChange={setPolicy}
-                    onRun={() => void handleRun()}
-                    onPickPreset={applyPreset}
-                    onJumpToSpan={handleJumpToSpan}
-                    onOpenApiGuide={() => setApiGuideOpen(true)}
-                    apiEndpointUrl={apiEndpointUrl}
-                  />
-                ) : outputTab === 'evidence' ? (
-                  <SpanHighlighter
-                    text={evidenceText}
-                    entries={spanEntries}
-                    hasResult={shownResult !== undefined}
-                    focusedField={focusedSpanField}
-                    onFocusField={setFocusedSpanField}
-                    attachments={requestMode === mode ? lastSubmittedAttachments : []}
-                  />
-                ) : (
-                  <div className={styles.jsonStack}>
-                    <div className={styles.subToolbar}>
-                      <SegmentedControl
-                        label="Code format"
-                        options={[
-                          { value: 'json', label: 'JSON' },
-                          { value: 'ts', label: 'TypeScript' },
-                          { value: 'python', label: 'Python' },
-                          { value: 'curl', label: 'cURL' },
-                          { value: 'sdk', label: 'Node SDK' },
-                        ]}
-                        value={codeFormat}
-                        onValueChange={(next) => setCodeFormat(next as CodeFormat)}
-                      />
-                      <div className={styles.subToolbarActions}>
-                        {codeFormat === 'json' ? (
-                          shownResult !== undefined ? (
-                            <>
-                              <CopyButton value={resultJson} label="Copy JSON" />
-                              <Button type="button" variant="secondary" size="sm" onClick={handleDownloadJson}>
-                                <FileDown size={14} strokeWidth={1.75} aria-hidden="true" />
-                                Download
-                              </Button>
-                            </>
-                          ) : null
-                        ) : codeFormat === 'ts' ? (
-                          <CopyButton value={tsSnippet} label="Copy TypeScript" />
-                        ) : codeFormat === 'python' ? (
-                          <CopyButton value={pythonSnippet} label="Copy Python" />
-                        ) : codeFormat === 'curl' ? (
-                          <CopyButton value={curlSnippet} label="Copy cURL" />
-                        ) : (
-                          <CopyButton value={sdkSnippet} label="Copy SDK" />
-                        )}
-                      </div>
-                    </div>
-
-                    {codeFormat === 'json' ? (
-                      shownResult === undefined ? (
-                        <div className={styles.emptyCenter}>
-                          <EmptyState
-                            title="No response JSON yet"
-                            description="Run a query to inspect the raw response, or switch to TypeScript, Python, cURL, or Node SDK above to copy threshold-ready API code."
-                          />
+                    <div className={styles.jsonStack}>
+                      <div className={styles.subToolbar}>
+                        <SegmentedControl
+                          label="Code format"
+                          options={[
+                            { value: 'json', label: 'Response' },
+                            { value: 'ts', label: 'TypeScript' },
+                            { value: 'python', label: 'Python' },
+                            { value: 'curl', label: 'cURL' },
+                            { value: 'sdk', label: 'Node SDK' },
+                          ]}
+                          value={codeFormat}
+                          onValueChange={(next) => setCodeFormat(next as CodeFormat)}
+                        />
+                        <div className={styles.subToolbarActions}>
+                          {codeFormat === 'json' ? (
+                            shownResult !== undefined ? (
+                              <>
+                                <CopyButton value={resultJson} label="Copy JSON" />
+                                <Button type="button" variant="secondary" size="sm" onClick={handleDownloadJson}>
+                                  <FileDown size={14} strokeWidth={1.75} aria-hidden="true" />
+                                  Download
+                                </Button>
+                              </>
+                            ) : null
+                          ) : codeFormat === 'ts' ? (
+                            <CopyButton value={tsSnippet} label="Copy TypeScript" />
+                          ) : codeFormat === 'python' ? (
+                            <CopyButton value={pythonSnippet} label="Copy Python" />
+                          ) : codeFormat === 'curl' ? (
+                            <CopyButton value={curlSnippet} label="Copy cURL" />
+                          ) : (
+                            <CopyButton value={sdkSnippet} label="Copy SDK" />
+                          )}
                         </div>
+                      </div>
+
+                      {codeFormat === 'json' ? (
+                        shownResult === undefined ? (
+                          <div className={styles.emptyCenter}>
+                            <EmptyState title="No response yet" description="Run once to see it." />
+                          </div>
+                        ) : (
+                          <CodePanel code={resultJson} label="System One JSON response" language="json" ownText wrap />
+                        )
+                      ) : codeFormat === 'ts' ? (
+                        <CodePanel
+                          code={tsSnippet}
+                          label="TypeScript threshold routing snippet"
+                          language="typescript"
+                          ownText
+                          wrap
+                        />
+                      ) : codeFormat === 'python' ? (
+                        <CodePanel
+                          code={pythonSnippet}
+                          label="Python threshold routing snippet"
+                          language="python"
+                          ownText
+                          wrap
+                        />
+                      ) : codeFormat === 'curl' ? (
+                        <CodePanel code={curlSnippet} label="cURL request snippet" language="shell" ownText wrap />
                       ) : (
-                        <CodePanel code={resultJson} label="System One JSON response" language="json" ownText wrap />
-                      )
-                    ) : codeFormat === 'ts' ? (
-                      <CodePanel
-                        code={tsSnippet}
-                        label="TypeScript threshold routing snippet"
-                        language="typescript"
-                        ownText
-                        wrap
-                      />
-                    ) : codeFormat === 'python' ? (
-                      <CodePanel
-                        code={pythonSnippet}
-                        label="Python threshold routing snippet"
-                        language="python"
-                        ownText
-                        wrap
-                      />
-                    ) : codeFormat === 'curl' ? (
-                      <CodePanel code={curlSnippet} label="cURL request snippet" language="shell" ownText wrap />
-                    ) : (
-                      <CodePanel
-                        code={sdkSnippet}
-                        label="@mlx-node/lm in-process SDK snippet"
-                        language="typescript"
-                        ownText
-                        wrap
-                      />
-                    )}
-                  </div>
-                )}
-              </div>
-            </Panel>
+                        <CodePanel
+                          code={sdkSnippet}
+                          label="@mlx-node/lm in-process SDK snippet"
+                          language="typescript"
+                          ownText
+                          wrap
+                        />
+                      )}
+                    </div>
+                  )}
+                </div>
+              </section>
+            </div>
+
+            <RunStrip
+              headRef={runLineRef}
+              mode={mode}
+              modelId={isRunning ? runModelId : (resultRun?.model ?? selectedModelForMode?.id ?? null)}
+              modelName={
+                isRunning
+                  ? runModelName
+                  : (installedModels.find((m) => m.id === resultRun?.model)?.name ??
+                    resultRun?.model ??
+                    selectedModelForMode?.name ??
+                    'No model')
+              }
+              running={isRunning && !batchRunning}
+              runningText={
+                engineLoading
+                  ? `Loading ${runModelName}…`
+                  : autoDetecting
+                    ? `Detecting fields with ${runModelName}…`
+                    : `Running ${runMode === 'decide' ? 'decision' : 'extraction'} on ${runModelName}…`
+              }
+              runningOrb={engineLoading ? 'load' : 'think'}
+              runningSince={activeJob?.startedAt ?? null}
+              failure={shownFailure}
+              done={shownResult !== undefined ? { elapsedMs: lastElapsedMs, at: resultRun?.at ?? null } : null}
+              routing={shownResult !== undefined ? routingSummary : null}
+              tokens={
+                shownResult !== undefined
+                  ? { input: summary.inputTokens, output: summary.outputTokens, image: summary.imageTokens }
+                  : null
+              }
+              meanConfidence={summary.meanConfidence}
+              truncated={summary.truncated}
+              fieldConfidence={fieldConfidence}
+            />
           </div>
-        </>
+          <SourceLink root={frameRef} link={sourceLink} />
+        </div>
       )}
 
       <SystemOneModelsDrawer
@@ -2325,6 +2395,7 @@ export default function SystemOne(): ReactElement {
         modelId={activeModelSlug}
         endpointUrl={apiEndpointUrl}
         liveServePort={liveServePort}
+        policy={policy}
         tsSnippet={tsSnippet}
         pythonSnippet={pythonSnippet}
         curlSnippet={curlSnippet}
