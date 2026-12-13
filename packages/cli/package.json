@@ -15,8 +15,7 @@
     "mlx": "./dist/cli.js"
   },
   "files": [
-    "dist",
-    "scripts/clef2.py"
+    "dist"
   ],
   "type": "module",
   "scripts": {

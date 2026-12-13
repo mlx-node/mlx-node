@@ -40,40 +40,7 @@ set `MLX_CLEF2_TIKTOKEN_PATH` to the original Qwen4 rank file. A managed
 install missing a required sidecar such as `tiktoken.model` also offers
 **Update** in the model catalog.
 
-### Local GGUF conversion
-
-To convert a local `Cloudflare/clef-2` BF16 checkpoint yourself instead of
-downloading `Brooooooklyn/Clef-2-GGUF`, use Python 3.10 or newer with NumPy
-and a llama.cpp build with the shared `ggml-base` library. Set `PYTHON` to
-the interpreter and `GGML_BASE_LIBRARY` to the shared library path if it is
-outside the system search path. Each command streams one bundle (split 2-shard
-GGUF weights, `mmproj-BF16.gguf`, and the copied joint head, tokenizer, and
-processor configs) into a new directory.
-
-```sh
-mlx convert -i models/clef-2 -o models/clef-2-ud-q6_k -q --q-recipe UD-Q6_K
-mlx convert -i models/clef-2 -o models/clef-2-ud-q4_k_xl -q --q-recipe UD-Q4_K_XL
-```
-
-These recipes follow the per-tensor types in the corresponding
-[Unsloth Qwen4 splits](https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF).
-Layer numbers start at zero.
-
-| Tensor                | UD-Q6_K                          | UD-Q4_K_XL                       |
-| --------------------- | -------------------------------- | -------------------------------- |
-| Routed gate and up    | Q5_K through layer 15, then Q6_K | Q4_K through layer 23, then Q5_K |
-| Routed down           | Q6_K                             | Q5_K through layer 15, then Q6_K |
-| Token embeddings      | Q6_K                             | IQ4_NL                           |
-| PLE n-gram embeddings | Q8_0                             | IQ4_NL                           |
-| Output vocabulary     | Q8_0                             | Q6_K                             |
-
-The default conversion uses unweighted ggml quantization. An optional
-`--imatrix-path calibration.gguf` accepts a matching llama.cpp importance
-matrix and requires the Python `gguf` package. The original Unsloth
-calibration is not bundled. The vision encoder remains BF16 and the joint
-head is copied unchanged. The generation-only MTP head is omitted.
-
-Pass the bundle directory or its GGUF path to `ClefModel.load`. Keep the
+Pass the checkpoint directory or its GGUF path to `ClefModel.load`. Keep the
 sidecars next to the GGUF. Discovery reads the Qwen4 backbone and joint-head
 assets together and routes both formats to Decide. The model runs chunked
 prefill once for all questions, mixes the hidden states, and gathers only
@@ -86,21 +53,6 @@ data URIs or objects with `content_type`, `base64` and optional clockwise
 `rotation` in 90-degree steps. Limits are 4 MiB per file and 8 MiB combined.
 The native Qwen4 processor caps each image at 256 merged tokens. Video input
 is unsupported.
-
-### Measure Decide through the local server
-
-After building the native addon and workspace packages, run this from the repository root.
-
-```sh
-vp exec oxnode packages/dashboard/scripts/clef2-live-smoke.ts .cache/models Clef-2-UD-Q4_K_XL 3
-```
-
-The script starts a private loopback server, checks the selected model, runs
-the same yes/no case three times, and closes the server. Each line reports
-whether the weights were resident, time from building the UI payload to
-the completed job (`elapsedMs`), the dashboard timer (`jobMs`), the server
-load time (`loadMs`), probability and token counts. The timer excludes app
-startup and rendering. The test skips the dashboard's run history.
 
 ## CLEF and CLEF Flash checkpoints
 

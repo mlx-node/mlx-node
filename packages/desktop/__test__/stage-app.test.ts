@@ -190,23 +190,12 @@ function seedApp(root: string): void {
   const cli = join(root, 'packages', 'cli');
   write(
     join(cli, 'package.json'),
-    JSON.stringify({
-      name: '@mlx-node/cli',
-      version: '0.0.7',
-      files: ['dist', 'scripts/clef2.py'],
-      dependencies: { '@mlx-node/lm': '*' },
-    }),
+    JSON.stringify({ name: '@mlx-node/cli', version: '0.0.7', files: ['dist'], dependencies: { '@mlx-node/lm': '*' } }),
   );
   write(
     join(cli, 'dist', 'cli.js'),
-    "#!/usr/bin/env node\nimport pkg from '../package.json' with { type: 'json' };\nconst { renderClairicDocuments } = await import('@mlx-node/lm');\nexport const convertScript = async () => (await import('./commands/convert.js')).clef2Script();\nexport default [pkg.version, renderClairicDocuments];\n",
+    "#!/usr/bin/env node\nimport pkg from '../package.json' with { type: 'json' };\nconst { renderClairicDocuments } = await import('@mlx-node/lm');\nexport default [pkg.version, renderClairicDocuments];\n",
   );
-  write(
-    join(cli, 'dist', 'commands', 'convert.js'),
-    "export const clef2Script = () => new URL('../../scripts/clef2.py', import.meta.url).href;\n",
-  );
-  write(join(cli, 'scripts', 'clef2.py'), '# clef2 converter\n');
-  write(join(cli, 'scripts', 'test_clef2.py'), '# unit test — must not ship\n');
 
   const dashboard = join(root, 'packages', 'dashboard');
   write(
@@ -402,20 +391,6 @@ describe('stageApp', () => {
       join(stage, 'dist', 'chat', 'logins', 'server.js'),
     ]);
     expect(fileURLToPath(located.skills)).toBe(join(stage, 'skills') + sep);
-    expect(existsSync(join(stage, 'scripts', 'clef2.py'))).toBe(true);
-    expect(existsSync(join(stage, 'scripts', 'test_clef2.py'))).toBe(false);
-
-    const cliRun = spawnSync(
-      process.execPath,
-      [
-        '--input-type=module',
-        '-e',
-        `const m = await import(${JSON.stringify(pathToFileURL(join(stage, 'dist', 'cli.js')).href)}); process.stdout.write(await m.convertScript());`,
-      ],
-      { encoding: 'utf8' },
-    );
-    expect(cliRun.stderr).toBe('');
-    expect(fileURLToPath(cliRun.stdout)).toBe(join(stage, 'scripts', 'clef2.py'));
   });
 
   it('emits a bundle the packaged-app import check accepts, and that names a chunk it loses', async () => {
@@ -573,10 +548,7 @@ describe('stageApp', () => {
     const cli = JSON.parse(readFileSync(cliManifest, 'utf8')) as { dependencies: Record<string, string> };
     cli.dependencies.openai = '1.0.0';
     writeFileSync(cliManifest, JSON.stringify(cli));
-    write(
-      join(root, 'packages', 'cli', 'dist', 'cli.js'),
-      "import openai from 'openai';\nexport const convert = () => import('./commands/convert.js');\nexport default openai;\n",
-    );
+    write(join(root, 'packages', 'cli', 'dist', 'cli.js'), "import openai from 'openai';\nexport default openai;\n");
     await expect(stageApp({ repoRoot: root, stageDir: stage })).resolves.toMatchObject({ appDir: stage });
 
     write(

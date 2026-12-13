@@ -171,11 +171,6 @@ Default dataset: `openai/gsm8k`. Parquet inputs are automatically converted to J
 
 ## `mlx convert`
 
-For Clef-2, `-q --q-recipe UD-Q6_K` and `-q --q-recipe UD-Q4_K_XL` produce
-Qwen4 GGUF bundles with the original joint head. See the
-[Clef-2 conversion guide](clef.md#local-gguf-conversion) for dependencies,
-calibration and per-layer tensor types.
-
 The convert command uses `--input` / `--output` (not `--model`).
 
 ### Dtype conversion

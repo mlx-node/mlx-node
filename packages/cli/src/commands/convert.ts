@@ -1,7 +1,5 @@
-import { execFileSync } from 'node:child_process';
 import { readFileSync, existsSync, mkdirSync, mkdtempSync, readdirSync, renameSync, rmSync, statSync } from 'node:fs';
 import { dirname, join, resolve } from 'node:path';
-import { fileURLToPath } from 'node:url';
 import { parseArgs } from 'node:util';
 
 import { convertModel, convertForeignWeights, convertGgufToSafetensors, preflightMuseDflashGguf } from '@mlx-node/core';
@@ -108,7 +106,7 @@ Optional Arguments:
   --model-type, -m      Model type (auto-detected if not specified)
                         Options: paddleocr-vl, pp-lcnet-ori, uvdoc, qwen3_asr, qwen3_tts,
                         qwen3_5, qwen3_5_moe, lfm2_moe, lfm2, qianfan-ocr,
-                        privacy-filter, muse_glimmer, nemotron_h, k2_horizon, clef
+                        privacy-filter, muse_glimmer, nemotron_h, k2_horizon
   --verbose, -v         Enable verbose logging
   --help, -h            Show this help message
 
@@ -204,9 +202,6 @@ Quantization Arguments:
                         quant_predicate.
 
   --q-recipe <string>   Per-layer mixed-bit quantization recipe
-                        Clef-2 BF16 to GGUF: UD-Q6_K or UD-Q4_K_XL
-                        Requires Python 3 + NumPy and GGML_BASE_LIBRARY pointing
-                        to libggml-base. Optional GGUF --imatrix-path needs gguf.
                         Options: mixed_2_6, mixed_3_4, mixed_3_6, mixed_4_6, qwen3_5, unsloth, nvidia
                         "unsloth" defaults to 3-bit base (gate/up=3b, down=4b,
                         embed=5b, lm_head=6b, attn q/k/v=5b+AWQ,
@@ -295,9 +290,6 @@ Model Types:
                         target dtype, then re-quantized by the requested
                         --q-mode (mxfp8 recommended — matches the source
                         precision class).
-  clef                  Clef-2 multimodal decision model (BF16 SafeTensors to
-                        native Qwen4 GGUF bundle via -q --q-recipe UD-Q6_K or
-                        UD-Q4_K_XL).
 
 GGUF Support:
   When --input points to a .gguf file, the converter automatically parses the
@@ -318,7 +310,6 @@ Examples:
   mlx convert -i .cache/models/qwen3-asr-1.7b-hf -o .cache/models/qwen3-asr-1.7b-mlx-mxfp4 -q --q-mode mxfp4
   mlx convert -i .cache/models/Qwen3.5-35B-A3B-FP8 -o .cache/models/Qwen3.5-35B-A3B-4bit -m qwen3_5_moe -q --q-bits 4
   mlx convert -m pp-lcnet-ori -i .cache/models/PP-LCNet -o ./models/PP-LCNet_x1_0_doc_ori/
-  mlx convert -i models/clef-2 -o models/clef-2-ud-q6_k -q --q-recipe UD-Q6_K
   mlx convert -i model.gguf -o ./models/converted-mlx
   mlx convert -i model-BF16.gguf -o ./models/converted-4bit -q --q-bits 4
   mlx convert -i model-BF16.gguf -o ./models/mixed-4-6 -q --q-recipe mixed_4_6
@@ -368,71 +359,6 @@ export async function run(argv: string[]) {
   const inputPath = resolve(args.input);
   const outputDir = resolve(args.output);
   const verbose = args.verbose!;
-
-  const recipe = args['q-recipe']?.toUpperCase();
-  if (recipe === 'UD-Q6_K' || recipe === 'UD-Q4_K_XL' || args['model-type'] === 'clef') {
-    if (recipe !== 'UD-Q6_K' && recipe !== 'UD-Q4_K_XL') {
-      console.error('Error: --model-type clef requires -q and --q-recipe UD-Q6_K or UD-Q4_K_XL');
-      process.exit(1);
-    }
-    if (
-      !args.quantize ||
-      args.dtype ||
-      args['q-bits'] ||
-      args['q-group-size'] ||
-      args['q-mode'] ||
-      args['q-mxfp'] ||
-      args['q-mtp'] ||
-      args['gguf-kquant'] ||
-      args.mmproj ||
-      args.draft ||
-      args['config-dir'] ||
-      (args['model-type'] && args['model-type'] !== 'clef')
-    ) {
-      console.error('Error: Clef-2 recipes require -q and a BF16 input directory. The tensor formats are fixed.');
-      process.exit(1);
-    }
-    if (!existsSync(inputPath)) {
-      console.error(`Error: Input directory not found: ${inputPath}`);
-      process.exit(1);
-    }
-    if (!statSync(inputPath).isDirectory()) {
-      console.error(`Error: Clef-2 conversion requires a BF16 input directory: ${inputPath}`);
-      process.exit(1);
-    }
-    const clefImatrixPath = args['imatrix-path'] ? resolve(args['imatrix-path']) : undefined;
-    if (clefImatrixPath !== undefined) {
-      if (!existsSync(clefImatrixPath)) {
-        console.error(`Error: imatrix file not found: ${clefImatrixPath}`);
-        process.exit(1);
-      }
-      if (!clefImatrixPath.endsWith('.gguf') && !clefImatrixPath.endsWith('.gguf_file')) {
-        console.error('Error: --imatrix-path must point to a .gguf or .gguf_file');
-        process.exit(1);
-      }
-    }
-    const script = fileURLToPath(new URL('../../scripts/clef2.py', import.meta.url));
-    if (!existsSync(script)) {
-      console.error(`Error: Clef-2 conversion script not found: ${script}`);
-      process.exit(1);
-    }
-    const python = process.env.PYTHON ?? 'python3';
-    const matrix = clefImatrixPath ? ['--imatrix', clefImatrixPath] : [];
-    try {
-      execFileSync(python, [script, inputPath, outputDir, recipe, ...matrix], {
-        stdio: 'inherit',
-      });
-    } catch (error: unknown) {
-      const err = error as NodeJS.ErrnoException & { status?: number | null };
-      if (typeof err.status === 'number' && err.status !== 0) {
-        process.exit(err.status);
-      }
-      const detail = err.code === 'ENOENT' ? `Python executable not found: ${python}` : err.message || String(error);
-      console.error(`Error: Clef-2 conversion failed: ${detail}`);
-      process.exit(1);
-    }
-    return;
-  }
 
   const parsePositiveInt = (flag: string, raw?: string): number | undefined => {
     if (raw === undefined) return undefined;
