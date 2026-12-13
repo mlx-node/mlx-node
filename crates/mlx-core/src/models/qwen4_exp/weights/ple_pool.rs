@@ -36,12 +36,6 @@ pub const PLE_ROW_CACHE_DEFAULT_MB: usize = 256;
 /// Default [`PleRowCache`] payload size on `>= 64 GiB` hosts (512 MiB).
 pub const PLE_ROW_CACHE_LARGE_HOST_MB: usize = 512;
 
-/// Minimum host physical RAM (96 GiB) required for automatic host-RAM pinning
-/// of the raw quantized GGUF PLE table (`per_layer_token_embd.weight`).
-pub const PLE_AUTO_PIN_MIN_PHYSICAL_BYTES: u64 = 96u64 << 30;
-/// Minimum free RAM headroom (24 GiB) that must remain *above* the pinned PLE
-/// table and the model's own non-PLE weights before auto-pinning activates.
-pub const PLE_AUTO_PIN_SAFETY_MARGIN_BYTES: u64 = 24u64 << 30;
 /// Maximum batch size served synchronously on the calling thread from a
 /// [`PinnedPleTable`] (zero syscalls, zero mutexes, zero worker wakeups).
 pub const PINNED_PLE_SYNC_MAX_ROWS: usize = 64;
@@ -690,103 +684,67 @@ pub fn parse_ple_pin_env(value: Option<&str>) -> Option<bool> {
     }
 }
 
+#[cfg(any(test, feature = "test-hooks"))]
+type PlePinOverride = Option<Option<bool>>;
+
+#[cfg(any(test, feature = "test-hooks"))]
+thread_local! {
+    static PLE_PIN_OVERRIDE: std::cell::Cell<PlePinOverride> =
+        const { std::cell::Cell::new(None) };
+}
+
+/// RAII guard restoring the thread-local `MLX_QWEN4_PLE_PIN` override on drop.
+#[cfg(any(test, feature = "test-hooks"))]
+pub struct PlePinOverrideGuard(PlePinOverride);
+
+#[cfg(any(test, feature = "test-hooks"))]
+impl Drop for PlePinOverrideGuard {
+    fn drop(&mut self) {
+        PLE_PIN_OVERRIDE.with(|cell| cell.set(self.0));
+    }
+}
+
+/// Temporarily override `MLX_QWEN4_PLE_PIN` on the current thread for tests
+/// without mutating process environment variables (`None` forces `auto`,
+/// `Some(false)` simulates `0`, `Some(true)` simulates `1`).
+#[cfg(any(test, feature = "test-hooks"))]
+pub fn scoped_ple_pin_override(override_val: Option<bool>) -> PlePinOverrideGuard {
+    let prev = PLE_PIN_OVERRIDE.with(|cell| cell.replace(Some(override_val)));
+    PlePinOverrideGuard(prev)
+}
+
 /// Resolve explicit host-RAM PLE pin override from `MLX_QWEN4_PLE_PIN`.
 pub fn ple_pin_env_override() -> Option<bool> {
+    #[cfg(any(test, feature = "test-hooks"))]
+    if let Some(override_val) = PLE_PIN_OVERRIDE.with(std::cell::Cell::get) {
+        return override_val;
+    }
     let val = std::env::var("MLX_QWEN4_PLE_PIN").ok();
     parse_ple_pin_env(val.as_deref())
 }
 
 /// Decide whether to host-pin a raw quantized GGUF PLE table of `ple_bytes`:
 /// - `ple_bytes == 0`: always `false`.
-/// - `Some(false)`: disabled by user (`MLX_QWEN4_PLE_PIN=0`).
-/// - `Some(true)`: forced by user (`MLX_QWEN4_PLE_PIN=1`), refusing only if
+/// - `None` (default `auto`) or `Some(false)` (`MLX_QWEN4_PLE_PIN=0`):
+///   always `false` — stream through `PlePool` + bounded `PleRowCache`
+///   regardless of host RAM (matching Splash's `--ple-memory auto`).
+/// - `Some(true)` (`MLX_QWEN4_PLE_PIN=1`): explicit opt-in full-table pin
+///   (matching Splash's `--ple-memory off`), refusing only if
 ///   `ple_bytes > phys_bytes` to prevent a guaranteed OOM panic.
-/// - `None` (auto): enabled only on `>= 96 GiB` hosts when live conservative
-///   headroom covers `ple_bytes + 24 GiB` safety margin.
 #[inline]
 pub const fn should_pin_ple(
     env_override: Option<bool>,
     phys_bytes: u64,
-    free_headroom_bytes: u64,
+    _free_headroom_bytes: u64,
     ple_bytes: u64,
 ) -> bool {
     if ple_bytes == 0 {
         return false;
     }
     match env_override {
-        Some(false) => false,
         Some(true) => ple_bytes <= phys_bytes,
-        None => {
-            phys_bytes >= PLE_AUTO_PIN_MIN_PHYSICAL_BYTES
-                && free_headroom_bytes >= ple_bytes.saturating_add(PLE_AUTO_PIN_SAFETY_MARGIN_BYTES)
-        }
+        None | Some(false) => false,
     }
-}
-
-/// Compute host RAM headroom (bytes) available for auto-pinning a raw
-/// quantized GGUF PLE table, aligned with `memory::direct_gate_beside` and
-/// `memory::bank_gate_beside`:
-///
-/// - `other_pinned_ple_bytes` is the total host RAM reserved by *other*
-///   stores' live or in-flight [`PinnedPleTable`] allocations not already
-///   included in `self_mlx_bytes`.
-/// - `in_flight_ple_bytes` is the subset of `own_present` reserved by in-flight
-///   [`PinnedPleTable`] loads whose pages have not yet faulted into
-///   `host.non_reclaimable()`.
-/// - When `ignores_other_apps` is `true` (live macOS Metal), other apps' host
-///   memory is not subtracted; only this process's MLX footprint, sibling
-///   pinned PLE tables, and this store's remaining `hot_bytes` load are
-///   subtracted from `host.physical`.
-/// - When `ignores_other_apps` is `false` (non-Metal / Linux / host-gated
-///   tests), `host.non_reclaimable()` already counts resident sibling pinned
-///   PLE bytes inside `host.anonymous`, so `resident_own_present`
-///   (`own_present - in_flight_ple_bytes`) is excluded from `other_anon`
-///   (preventing compression credit on our own resident footprint) without
-///   subtracting resident PLE bytes a second time, while `in_flight_ple_bytes`
-///   is subtracted explicitly on top of `non_reclaimable` so unfaulted
-///   in-flight reservations cannot be masked by other apps' `non_reclaimable`.
-/// - If `active_ceiling_unified` is already set on unified memory, headroom is
-///   also clamped to `ceiling - own_footprint`.
-#[allow(clippy::too_many_arguments)]
-#[inline]
-pub fn ple_auto_pin_headroom_bytes(
-    host: &crate::utils::host::HostMemory,
-    ignores_other_apps: bool,
-    self_mlx_bytes: u64,
-    own_resident_bytes: u64,
-    other_pinned_ple_bytes: u64,
-    in_flight_ple_bytes: u64,
-    hot_bytes: u64,
-    active_ceiling_unified: Option<u64>,
-) -> u64 {
-    let remaining_model_load = hot_bytes.saturating_sub(own_resident_bytes);
-    let own_present = self_mlx_bytes
-        .max(own_resident_bytes)
-        .saturating_add(other_pinned_ple_bytes);
-    let own_footprint = own_present.saturating_add(remaining_model_load);
-    let mut headroom = if ignores_other_apps {
-        host.physical.saturating_sub(own_footprint)
-    } else {
-        let resident_own_present = own_present.saturating_sub(in_flight_ple_bytes);
-        let other_anon = host
-            .anonymous
-            .saturating_sub(host.purgeable)
-            .saturating_sub(resident_own_present);
-        let credit = host.compressible_spare_credit_for(other_anon);
-        let non_reclaimable = host
-            .non_reclaimable()
-            .saturating_sub(credit)
-            .max(resident_own_present);
-        host.physical
-            .saturating_sub(non_reclaimable)
-            .saturating_sub(in_flight_ple_bytes)
-            .saturating_sub(remaining_model_load)
-    };
-    if let Some(ceiling) = active_ceiling_unified {
-        let cap_headroom = ceiling.saturating_sub(own_footprint);
-        headroom = headroom.min(cap_headroom);
-    }
-    headroom
 }
 
 /// Resolve [`PleRowCache`] payload budget (MiB), respecting `MLX_QWEN4_PLE_CACHE_MB`
@@ -3328,9 +3286,7 @@ mod tests {
 
     #[test]
     fn critical_pressure_releases_releasable_slot_and_preserves_inflight_reader() {
-        if ple_pin_env_override() == Some(true) {
-            return;
-        }
+        let _ple_auto = scoped_ple_pin_override(None);
         let _guard = PIN_SLOT_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         assert_eq!(total_pinned_ple_bytes(), 0);
         assert_eq!(maybe_release_pinned_ple_on_critical_pressure(), 0);
@@ -3475,9 +3431,7 @@ mod tests {
 
     #[test]
     fn install_unarmed_stays_safe_until_arm_pressure_release() {
-        if ple_pin_env_override() == Some(true) {
-            return;
-        }
+        let _ple_auto = scoped_ple_pin_override(None);
         let _guard = PIN_SLOT_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         assert_eq!(total_pinned_ple_bytes(), 0);
 
@@ -3538,9 +3492,7 @@ mod tests {
 
     #[test]
     fn arm_pressure_release_immediately_releases_when_already_critical() {
-        if ple_pin_env_override() == Some(true) {
-            return;
-        }
+        let _ple_auto = scoped_ple_pin_override(None);
         let _guard = PIN_SLOT_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         assert_eq!(total_pinned_ple_bytes(), 0);
 
@@ -3647,9 +3599,7 @@ mod tests {
 
     #[test]
     fn critical_pressure_publishes_all_pending_reclamations_before_first_drop() {
-        if ple_pin_env_override() == Some(true) {
-            return;
-        }
+        let _ple_auto = scoped_ple_pin_override(None);
         let _guard = PIN_SLOT_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         assert_eq!(total_pinned_ple_bytes(), 0);
         assert_eq!(pending_ple_reclamations(), 0);
@@ -3692,6 +3642,7 @@ mod tests {
         let entered_bg = Arc::clone(&entered);
         let release_bg = Arc::clone(&release);
         let pressure_thread = thread::spawn(move || {
+            let _ple_auto = scoped_ple_pin_override(None);
             let _barrier = scoped_ple_release_drop_barrier(entered_bg, release_bg);
             release_pinned_ple_if_critical(Some(Pressure::Critical))
         });
