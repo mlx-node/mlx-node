@@ -24,6 +24,11 @@ const CLEF2_POOL_DESIRED_INITIAL_BLOCKS: u32 = 128;
 /// Minimum useful BF16 paged KV pool runway (~10 MiB); below this headroom,
 /// Clef-2 falls back cleanly to flat KV.
 const CLEF2_POOL_MIN_RUNWAY_BLOCKS: u32 = 16;
+/// Conservative per-pixel transient scratch memory during image decode:
+/// RGBA16 (8) + RGBA8 (4) + rotate/work buffer (4).
+const CLEF2_DECODE_TRANSIENT_BYTES_PER_PIXEL: u64 = 16;
+/// Cap on concurrent image decode scratch across parallel workers (128 MiB).
+const CLEF2_PARALLEL_DECODE_SCRATCH_CAP_BYTES: u64 = 128 << 20;
 
 /// Whether Clef-2 should attach a Metal BF16 paged KV pool for `config`.
 ///
@@ -70,16 +75,59 @@ pub fn plan_clef2_pool_initial_blocks(
     Some(affordable.clamp(u64::from(min_runway), u64::from(desired)) as u32)
 }
 
+/// Bound parallel image decode worker concurrency by probed image dimensions
+/// and available memory headroom so large multi-image requests do not spike
+/// transient decode scratch memory.
+pub fn plan_clef2_decode_workers(
+    miss_dims: &[(u32, u32)],
+    cpu_parallelism: usize,
+    available_headroom_bytes: Option<u64>,
+) -> usize {
+    if miss_dims.len() <= 1 || cpu_parallelism <= 1 {
+        return 1;
+    }
+    let max_workers = miss_dims.len().min(cpu_parallelism.clamp(1, 8));
+    let max_scratch_per_worker = miss_dims
+        .iter()
+        .map(|&(w, h)| {
+            u64::from(w)
+                .saturating_mul(u64::from(h))
+                .saturating_mul(CLEF2_DECODE_TRANSIENT_BYTES_PER_PIXEL)
+        })
+        .max()
+        .unwrap_or(0);
+    if max_scratch_per_worker == 0 {
+        return 1;
+    }
+    let budget = match available_headroom_bytes {
+        Some(headroom) => (headroom / 2).min(CLEF2_PARALLEL_DECODE_SCRATCH_CAP_BYTES),
+        None => CLEF2_PARALLEL_DECODE_SCRATCH_CAP_BYTES,
+    };
+    let mem_workers =
+        usize::try_from((budget / max_scratch_per_worker).max(1)).unwrap_or(max_workers);
+    max_workers.min(mem_workers).max(1)
+}
+
 fn decode_image_misses(
     miss_indices: &[usize],
     raw: &[Vec<u8>],
     rotations: &[u16],
     dims: &[(u32, u32)],
     max_pixels: usize,
+    available_headroom_bytes: Option<u64>,
     cancelled: &AtomicBool,
     decoded: &mut [Option<DynamicImage>],
 ) -> Result<()> {
-    if miss_indices.len() <= 1 {
+    let worker_count = if miss_indices.len() <= 1 {
+        1
+    } else {
+        let miss_dims: Vec<(u32, u32)> = miss_indices.iter().map(|&idx| dims[idx]).collect();
+        let cpu_parallelism = std::thread::available_parallelism()
+            .map(usize::from)
+            .unwrap_or(4);
+        plan_clef2_decode_workers(&miss_dims, cpu_parallelism, available_headroom_bytes)
+    };
+    if worker_count <= 1 {
         for &idx in miss_indices {
             check_cancel(cancelled)?;
             let rgb = decode_image_to_rgb(&raw[idx], rotations[idx], max_pixels)?;
@@ -92,12 +140,6 @@ fn decode_image_misses(
     }
 
     check_cancel(cancelled)?;
-    let worker_count = miss_indices.len().min(
-        std::thread::available_parallelism()
-            .map(usize::from)
-            .unwrap_or(4)
-            .clamp(2, 8),
-    );
     let next_slot = std::sync::atomic::AtomicUsize::new(0);
     let mut slot_results: Vec<Option<Result<DynamicImage>>> =
         (0..miss_indices.len()).map(|_| None).collect();
@@ -1161,12 +1203,18 @@ impl State {
                     }
                     miss_indices.push(idx);
                 }
+                let decode_headroom = (self.ceiling > 0).then(|| {
+                    let active = crate::array::memory::active_memory_bytes();
+                    let pools = crate::cache_limit::coordinator().registered_pool_bytes();
+                    self.ceiling.saturating_sub(active.saturating_add(pools))
+                });
                 decode_image_misses(
                     &miss_indices,
                     &raw,
                     &rotations,
                     &dims,
                     MAX_PIXELS,
+                    decode_headroom,
                     &cancelled,
                     &mut decoded,
                 )?;
@@ -1409,6 +1457,7 @@ pub fn decode_image_misses_for_test(
         &rotations,
         &dims,
         MAX_PIXELS,
+        None,
         cancelled,
         &mut decoded,
     )?;

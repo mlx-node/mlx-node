@@ -852,3 +852,43 @@ fn clef2_parallel_decode_image_misses_order_errors_and_cancel() {
         cancel_err.reason
     );
 }
+
+#[test]
+fn clef2_plan_decode_workers_bounds_concurrency_by_dims_and_headroom() {
+    use clef2::plan_clef2_decode_workers;
+
+    let one_mp = [(1024, 1024); 4];
+    let four_mp = [(2048, 2048); 4];
+    let sixteen_mp = [(4000, 4000); 4];
+
+    // 1 MP (16 MiB scratch/worker) with ample or unbounded headroom: full 4-way parallel.
+    assert_eq!(plan_clef2_decode_workers(&one_mp, 8, Some(4 << 30)), 4);
+    assert_eq!(plan_clef2_decode_workers(&one_mp, 8, None), 4);
+
+    // 4 MP (64 MiB scratch/worker) with ample or unbounded headroom: 128 MiB cap -> 2-way.
+    assert_eq!(plan_clef2_decode_workers(&four_mp, 8, Some(4 << 30)), 2);
+    assert_eq!(plan_clef2_decode_workers(&four_mp, 8, None), 2);
+
+    // 16 MP (256 MB scratch/worker) even with ample headroom: sequential to avoid spike.
+    assert_eq!(plan_clef2_decode_workers(&sixteen_mp, 8, Some(4 << 30)), 1);
+    assert_eq!(plan_clef2_decode_workers(&sixteen_mp, 8, None), 1);
+
+    // 1 MP under moderate (64 MiB -> 32 MiB budget) and tight (20 MiB -> 10 MiB budget) headroom.
+    assert_eq!(plan_clef2_decode_workers(&one_mp, 8, Some(64 << 20)), 2);
+    assert_eq!(plan_clef2_decode_workers(&one_mp, 8, Some(20 << 20)), 1);
+
+    // Mixed batch with one 16 MP image: max scratch dominates -> sequential.
+    let mixed = [(1024, 1024), (1024, 1024), (4000, 4000), (1024, 1024)];
+    assert_eq!(plan_clef2_decode_workers(&mixed, 8, Some(4 << 30)), 1);
+
+    // Degenerate inputs and 8-worker upper cap.
+    assert_eq!(plan_clef2_decode_workers(&[], 8, None), 1);
+    assert_eq!(plan_clef2_decode_workers(&[(1024, 1024)], 8, None), 1);
+    assert_eq!(plan_clef2_decode_workers(&one_mp, 1, None), 1);
+    assert_eq!(plan_clef2_decode_workers(&one_mp, 0, None), 1);
+    assert_eq!(
+        plan_clef2_decode_workers(&[(0, 1024), (1024, 0)], 8, None),
+        1
+    );
+    assert_eq!(plan_clef2_decode_workers(&[(256, 256); 16], 16, None), 8);
+}
