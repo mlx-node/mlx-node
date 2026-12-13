@@ -5,8 +5,10 @@
 use crate::tokenizer::Qwen3Tokenizer;
 use napi::{Error, Result};
 use std::{
-    collections::{HashMap, HashSet},
+    cmp::Reverse,
+    collections::{BinaryHeap, HashMap, HashSet},
     path::Path,
+    sync::atomic::AtomicBool,
 };
 use tokenizers::{
     OffsetReferential, OffsetType, PreTokenizedString, PreTokenizer, SplitDelimiterBehavior,
@@ -14,6 +16,12 @@ use tokenizers::{
 };
 
 const QWEN4_PRETOKENIZE_REGEX: &str = r"(?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\r\n\p{L}\p{N}]?[\p{L}\p{M}]+|\p{N}| ?[^\s\p{L}\p{M}\p{N}]+[\r\n]*|\s*[\r\n]+|\s+(?!\S)|\s+";
+
+/// Short pieces use the zero-heap linear BPE pass; longer single spans switch
+/// to the `O(N log N)` linked-list + min-heap queue to prevent quadratic blowup.
+const BPE_LINEAR_THRESHOLD: usize = 64;
+const CANCEL_PIECE_STRIDE_MASK: usize = 0xFF;
+const CANCEL_HEAP_STRIDE_MASK: usize = 0xFFF;
 
 pub struct TiktokenTokenizer {
     ranks: HashMap<Vec<u8>, u32>,
@@ -30,19 +38,45 @@ pub enum ClefTokenizer {
 }
 
 impl ClefTokenizer {
-    pub fn encode_batch_sync(&self, texts: &[String]) -> Result<Vec<Vec<u32>>> {
+    pub fn encode_batch_sync(
+        &self,
+        texts: &[String],
+        cancelled: Option<&AtomicBool>,
+    ) -> Result<Vec<Vec<u32>>> {
+        if let Some(flag) = cancelled {
+            super::check_cancel(flag)?;
+        }
         match self {
             Self::Tiktoken(tok) => texts
                 .iter()
-                .map(|text| tok.encode_with_added(text))
+                .map(|text| {
+                    if let Some(flag) = cancelled {
+                        super::check_cancel(flag)?;
+                    }
+                    tok.encode_with_added(text, cancelled)
+                })
                 .collect(),
-            Self::Hf(tok) => tok.encode_batch_sync(texts, Some(false)),
+            Self::Hf(tok) => {
+                if let Some(flag) = cancelled {
+                    let mut out = Vec::with_capacity(texts.len());
+                    for text in texts {
+                        super::check_cancel(flag)?;
+                        out.push(tok.encode_sync(text, Some(false))?);
+                    }
+                    Ok(out)
+                } else {
+                    tok.encode_batch_sync(texts, Some(false))
+                }
+            }
         }
     }
 
-    pub fn encode_literal(&self, text: &str) -> Result<Vec<u32>> {
+    pub fn encode_literal(&self, text: &str, cancelled: Option<&AtomicBool>) -> Result<Vec<u32>> {
+        if let Some(flag) = cancelled {
+            super::check_cancel(flag)?;
+        }
         match self {
-            Self::Tiktoken(tok) => tok.encode_literal(text),
+            Self::Tiktoken(tok) => tok.encode_literal(text, cancelled),
             Self::Hf(tok) => crate::tokenizer::encode_literal_text(tok.inner(), text),
         }
     }
@@ -55,10 +89,27 @@ impl ClefTokenizer {
             Self::Hf(tok) => tok.inner().get_vocab_size(true),
         }
     }
+
+    #[cfg(feature = "test-hooks")]
+    #[doc(hidden)]
+    pub fn ranks_for_test(&self) -> Option<&HashMap<Vec<u8>, u32>> {
+        match self {
+            Self::Tiktoken(tok) => Some(&tok.ranks),
+            Self::Hf(_) => None,
+        }
+    }
 }
 
 impl TiktokenTokenizer {
-    fn encode_ordinary(&self, text: &str, out: &mut Vec<u32>) -> Result<()> {
+    fn encode_ordinary(
+        &self,
+        text: &str,
+        out: &mut Vec<u32>,
+        cancelled: Option<&AtomicBool>,
+    ) -> Result<()> {
+        if let Some(flag) = cancelled {
+            super::check_cancel(flag)?;
+        }
         if text.is_empty() {
             return Ok(());
         }
@@ -66,30 +117,50 @@ impl TiktokenTokenizer {
         self.pre_tokenizer
             .pre_tokenize(&mut pts)
             .map_err(|e| Error::from_reason(e.to_string()))?;
-        for (split, _, _) in pts.get_splits(OffsetReferential::Original, OffsetType::Byte) {
-            byte_pair_encode(split.as_bytes(), &self.ranks, out)?;
+        for (idx, (split, _, _)) in pts
+            .get_splits(OffsetReferential::Original, OffsetType::Byte)
+            .into_iter()
+            .enumerate()
+        {
+            if idx & CANCEL_PIECE_STRIDE_MASK == 0
+                && let Some(flag) = cancelled
+            {
+                super::check_cancel(flag)?;
+            }
+            byte_pair_encode(split.as_bytes(), &self.ranks, out, cancelled)?;
         }
         Ok(())
     }
 
-    fn encode_literal(&self, text: &str) -> Result<Vec<u32>> {
+    fn encode_literal(&self, text: &str, cancelled: Option<&AtomicBool>) -> Result<Vec<u32>> {
+        if let Some(flag) = cancelled {
+            super::check_cancel(flag)?;
+        }
         if text.is_empty() {
             return Ok(Vec::new());
         }
         let mut out = Vec::with_capacity(text.len() / 3 + 1);
-        self.encode_ordinary(text, &mut out)?;
+        self.encode_ordinary(text, &mut out, cancelled)?;
         Ok(out)
     }
 
-    fn encode_with_added(&self, text: &str) -> Result<Vec<u32>> {
+    fn encode_with_added(&self, text: &str, cancelled: Option<&AtomicBool>) -> Result<Vec<u32>> {
+        if let Some(flag) = cancelled {
+            super::check_cancel(flag)?;
+        }
         if text.is_empty() {
             return Ok(Vec::new());
         }
         let mut out = Vec::with_capacity(text.len() / 3 + 1);
         let mut last = 0usize;
-        for m in self.added_regex.find_iter(text) {
+        for (idx, m) in self.added_regex.find_iter(text).enumerate() {
+            if idx & CANCEL_PIECE_STRIDE_MASK == 0
+                && let Some(flag) = cancelled
+            {
+                super::check_cancel(flag)?;
+            }
             if m.start() > last {
-                self.encode_ordinary(&text[last..m.start()], &mut out)?;
+                self.encode_ordinary(&text[last..m.start()], &mut out, cancelled)?;
             }
             let id = self
                 .added_tokens
@@ -100,7 +171,7 @@ impl TiktokenTokenizer {
             last = m.end();
         }
         if last < text.len() {
-            self.encode_ordinary(&text[last..], &mut out)?;
+            self.encode_ordinary(&text[last..], &mut out, cancelled)?;
         }
         Ok(out)
     }
@@ -111,7 +182,12 @@ impl TiktokenTokenizer {
 /// Iteratively merges the adjacent slice pair whose concatenated bytes have
 /// the smallest rank in `ranks` (breaking ties leftmost-first), even when a
 /// constituent's rank exceeds the merged result's rank.
-fn byte_pair_encode(piece: &[u8], ranks: &HashMap<Vec<u8>, u32>, out: &mut Vec<u32>) -> Result<()> {
+fn byte_pair_encode(
+    piece: &[u8],
+    ranks: &HashMap<Vec<u8>, u32>,
+    out: &mut Vec<u32>,
+    cancelled: Option<&AtomicBool>,
+) -> Result<()> {
     if piece.is_empty() {
         return Ok(());
     }
@@ -119,7 +195,18 @@ fn byte_pair_encode(piece: &[u8], ranks: &HashMap<Vec<u8>, u32>, out: &mut Vec<u
         out.push(id);
         return Ok(());
     }
+    if piece.len() <= BPE_LINEAR_THRESHOLD {
+        byte_pair_encode_linear(piece, ranks, out)
+    } else {
+        byte_pair_encode_heap(piece, ranks, out, cancelled)
+    }
+}
 
+fn byte_pair_encode_linear(
+    piece: &[u8],
+    ranks: &HashMap<Vec<u8>, u32>,
+    out: &mut Vec<u32>,
+) -> Result<()> {
     let mut parts: Vec<(usize, u32)> = Vec::with_capacity(piece.len() + 1);
     let mut min_rank: (u32, usize) = (u32::MAX, usize::MAX);
     for i in 0..piece.len() - 1 {
@@ -168,6 +255,135 @@ fn byte_pair_encode(piece: &[u8], ranks: &HashMap<Vec<u8>, u32>, out: &mut Vec<u
         out.push(id);
     }
     Ok(())
+}
+
+/// Bounded `O(N log N)` doubly-linked list + min-heap BPE merge queue producing
+/// bit-for-bit identical token IDs to [`byte_pair_encode_linear`], including
+/// non-monotone merges and leftmost tie-breaking.
+fn byte_pair_encode_heap(
+    piece: &[u8],
+    ranks: &HashMap<Vec<u8>, u32>,
+    out: &mut Vec<u32>,
+    cancelled: Option<&AtomicBool>,
+) -> Result<()> {
+    const NONE: usize = usize::MAX;
+    let n = piece.len();
+    // Node `i` always begins at byte offset `i` and spans `piece[i..end[i]]`.
+    let mut prev: Vec<usize> = (0..n).map(|i| if i == 0 { NONE } else { i - 1 }).collect();
+    let mut next: Vec<usize> = (0..n)
+        .map(|i| if i + 1 < n { i + 1 } else { NONE })
+        .collect();
+    let mut end: Vec<usize> = (1..=n).collect();
+    let mut alive: Vec<bool> = vec![true; n];
+
+    let mut initial = Vec::with_capacity(n.saturating_sub(1));
+    for i in 0..n.saturating_sub(1) {
+        if i & CANCEL_HEAP_STRIDE_MASK == 0
+            && let Some(flag) = cancelled
+        {
+            super::check_cancel(flag)?;
+        }
+        if let Some(&rank) = ranks.get(&piece[i..i + 2]) {
+            initial.push(Reverse((rank, i)));
+        }
+    }
+    let mut heap = BinaryHeap::from(initial);
+
+    let mut steps = 0usize;
+    while let Some(Reverse((rank, i))) = heap.pop() {
+        if steps & CANCEL_HEAP_STRIDE_MASK == 0
+            && let Some(flag) = cancelled
+        {
+            super::check_cancel(flag)?;
+        }
+        steps = steps.wrapping_add(1);
+        if !alive[i] {
+            continue;
+        }
+        let j = next[i];
+        if j == NONE || !alive[j] {
+            continue;
+        }
+        if ranks.get(&piece[i..end[j]]) != Some(&rank) {
+            continue;
+        }
+
+        end[i] = end[j];
+        alive[j] = false;
+        let k = next[j];
+        next[i] = k;
+        if k != NONE {
+            prev[k] = i;
+        }
+
+        let p = prev[i];
+        if p != NONE
+            && let Some(&r) = ranks.get(&piece[p..end[i]])
+        {
+            heap.push(Reverse((r, p)));
+        }
+        if k != NONE
+            && let Some(&r) = ranks.get(&piece[i..end[k]])
+        {
+            heap.push(Reverse((r, i)));
+        }
+    }
+
+    let mut node = 0usize;
+    let mut emitted = 0usize;
+    while node != NONE {
+        if emitted & CANCEL_HEAP_STRIDE_MASK == 0
+            && let Some(flag) = cancelled
+        {
+            super::check_cancel(flag)?;
+        }
+        emitted = emitted.wrapping_add(1);
+        let token = &piece[node..end[node]];
+        let id = ranks
+            .get(token)
+            .copied()
+            .ok_or_else(|| Error::from_reason("Incomplete Clef-2 vocabulary"))?;
+        out.push(id);
+        node = next[node];
+    }
+    Ok(())
+}
+
+#[cfg(feature = "test-hooks")]
+#[doc(hidden)]
+pub fn byte_pair_encode_linear_for_test(
+    piece: &[u8],
+    ranks: &HashMap<Vec<u8>, u32>,
+) -> Result<Vec<u32>> {
+    let mut out = Vec::new();
+    if piece.is_empty() {
+        return Ok(out);
+    }
+    if let Some(&id) = ranks.get(piece) {
+        out.push(id);
+        return Ok(out);
+    }
+    byte_pair_encode_linear(piece, ranks, &mut out)?;
+    Ok(out)
+}
+
+#[cfg(feature = "test-hooks")]
+#[doc(hidden)]
+pub fn byte_pair_encode_heap_for_test(
+    piece: &[u8],
+    ranks: &HashMap<Vec<u8>, u32>,
+    cancelled: Option<&AtomicBool>,
+) -> Result<Vec<u32>> {
+    let mut out = Vec::new();
+    if piece.is_empty() {
+        return Ok(out);
+    }
+    if let Some(&id) = ranks.get(piece) {
+        out.push(id);
+        return Ok(out);
+    }
+    byte_pair_encode_heap(piece, ranks, &mut out, cancelled)?;
+    Ok(out)
 }
 
 pub fn load(dir: &Path, vocab_size: usize) -> Result<ClefTokenizer> {

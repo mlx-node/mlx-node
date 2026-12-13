@@ -182,26 +182,25 @@ fn has_gguf_stem_in_dir(dir: &Path, expected_stem: &str) -> bool {
     })
 }
 
+fn has_engram_dir(dir: &Path) -> bool {
+    dir.join("engram").is_dir()
+        || logical_parent_dir(dir).is_some_and(|parent| parent.join("engram").is_dir())
+}
+
 /// Resolve the path passed to `Store::open` / `Store::open_descriptors`.
 ///
-/// When `target` is a bare symlink to split GGUF shard 1 whose sibling shard 2
-/// lives beside the canonical target rather than beside the symlink (and no
-/// local `engram/` sidecar exists in the logical directory or its parent),
-/// return the canonical target so `resolve_gguf_shards` locates every split.
+/// Handles both bare symlinks preserving the `-00001-of-MMMMM` split suffix
+/// (when neither shard 2 nor a local `engram/` sidecar sits beside the
+/// symlink) and renamed symlinks pointing to a canonical split shard 1 whose
+/// sibling shard 2 or `engram/` sidecar lives beside the canonical target.
 fn resolve_weight_target(target: &Path) -> PathBuf {
     if !is_gguf_path(target) {
         return target.to_path_buf();
     }
-    let Some(local_shard2_stem) = split_shard2_stem(target) else {
-        return target.to_path_buf();
-    };
     let dir = directory(target);
-    if has_gguf_stem_in_dir(dir, &local_shard2_stem) {
-        return target.to_path_buf();
-    }
-    let has_local_engram = dir.join("engram").is_dir()
-        || logical_parent_dir(dir).is_some_and(|parent| parent.join("engram").is_dir());
-    if has_local_engram {
+    if let Some(local_shard2_stem) = split_shard2_stem(target)
+        && (has_gguf_stem_in_dir(dir, &local_shard2_stem) || has_engram_dir(dir))
+    {
         return target.to_path_buf();
     }
     let Ok(canonical) = target.canonicalize() else {
@@ -210,10 +209,11 @@ fn resolve_weight_target(target: &Path) -> PathBuf {
     if canonical == target || !is_gguf_path(&canonical) {
         return target.to_path_buf();
     }
-    if let Some(canon_shard2_stem) = split_shard2_stem(&canonical)
-        && has_gguf_stem_in_dir(directory(&canonical), &canon_shard2_stem)
-    {
-        return canonical;
+    if let Some(canon_shard2_stem) = split_shard2_stem(&canonical) {
+        let canon_dir = directory(&canonical);
+        if has_gguf_stem_in_dir(canon_dir, &canon_shard2_stem) || has_engram_dir(canon_dir) {
+            return canonical;
+        }
     }
     target.to_path_buf()
 }
@@ -294,6 +294,16 @@ fn discover_target(path: &Path) -> Result<PathBuf> {
     }
 }
 
+fn is_qwen4_gguf_file(path: &Path) -> bool {
+    let Ok(gguf) = crate::utils::gguf::parse_gguf(path) else {
+        return false;
+    };
+    gguf.metadata
+        .get("general.architecture")
+        .and_then(crate::utils::gguf::GgufMetaValue::as_str)
+        == Some("qwen4exp")
+}
+
 pub fn is_checkpoint(path: &Path) -> Result<bool> {
     let dir = sidecar_dir(path);
     let config = dir.join("config.json");
@@ -307,6 +317,9 @@ pub fn is_checkpoint(path: &Path) -> Result<bool> {
         return Ok(false);
     };
     if !is_qwen4_model_type(&raw) {
+        return Ok(false);
+    }
+    if is_gguf_path(path) && path.is_file() && !is_qwen4_gguf_file(path) {
         return Ok(false);
     }
     if !dir.join("joint_head_config.json").is_file()
@@ -743,13 +756,13 @@ impl State {
         self.decoder.refresh_prefill_window();
         let has_images = !request.images.is_empty();
         let tokenize = |frags: &[String]| -> Result<Vec<Vec<u32>>> {
-            let mut batch = self.tokenizer.encode_batch_sync(frags)?;
+            let mut batch = self.tokenizer.encode_batch_sync(frags, Some(&cancelled))?;
             if has_images {
                 // Prevent literal `<|image_pad|>` in user state or questions
                 // from emitting reserved `IMAGE_TOKEN_ID` and corrupting runs.
                 for (frag, ids) in frags.iter().zip(&mut batch) {
                     if frag.contains("<|image_pad|>") {
-                        *ids = self.tokenizer.encode_literal(frag)?;
+                        *ids = self.tokenizer.encode_literal(frag, Some(&cancelled))?;
                     }
                 }
             }

@@ -2,6 +2,8 @@ use std::collections::HashMap;
 use std::fs;
 use std::io::Cursor;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::AtomicBool;
+use std::time::{Duration, Instant};
 
 use half::{bf16, f16};
 use image::{ImageFormat, Rgb, RgbImage, Rgba, RgbaImage};
@@ -304,7 +306,7 @@ fn clef2_tiktoken_native_bpe_matches_embedded_gpt2_json_and_handles_specials() {
     .into_iter()
     .map(str::to_owned)
     .collect();
-    let got_batch = tok.encode_batch_sync(&samples).unwrap();
+    let got_batch = tok.encode_batch_sync(&samples, None).unwrap();
     for (sample, got) in samples.iter().zip(&got_batch) {
         let expected = ref_tok
             .encode(sample.as_str(), false)
@@ -322,7 +324,10 @@ fn clef2_tiktoken_native_bpe_matches_embedded_gpt2_json_and_handles_specials() {
     let think_end_id = (base + 5) as u32;
     let tool_call_id = (base + 6) as u32;
     let control_ids = tok
-        .encode_batch_sync(&["<|im_start|><|im_end|><think></think><tool_call>".to_owned()])
+        .encode_batch_sync(
+            &["<|im_start|><|im_end|><think></think><tool_call>".to_owned()],
+            None,
+        )
         .unwrap();
     assert_eq!(
         control_ids[0],
@@ -332,14 +337,14 @@ fn clef2_tiktoken_native_bpe_matches_embedded_gpt2_json_and_handles_specials() {
     // Verify `encode_literal` neutralizes `<|image_pad|>` (and other added tokens)
     // to ordinary BPE tokens.
     let raw_ids = tok
-        .encode_batch_sync(&["say <|image_pad|> now".to_owned()])
+        .encode_batch_sync(&["say <|image_pad|> now".to_owned()], None)
         .unwrap()
         .remove(0);
     assert!(raw_ids.contains(&image_pad_id));
-    let literal_ids = tok.encode_literal("say <|image_pad|> now").unwrap();
+    let literal_ids = tok.encode_literal("say <|image_pad|> now", None).unwrap();
     assert!(!literal_ids.contains(&image_pad_id));
     assert!(literal_ids.iter().all(|&id| (id as usize) < base));
-    assert!(tok.encode_literal("").unwrap().is_empty());
+    assert!(tok.encode_literal("", None).unwrap().is_empty());
 
     // Error cases: out-of-range added token ID, non-contiguous ranks,
     // duplicate added token content, incomplete vocab.
@@ -434,13 +439,13 @@ fn clef2_tiktoken_merges_higher_rank_constituents_breaks_ties_leftmost_and_match
 
     // Must merge "anj" + "utkan" -> "anjutkan" (261) instead of leaving [257, 262, 268].
     let got = tok
-        .encode_batch_sync(&["anjutkanmanaged".to_owned()])
+        .encode_batch_sync(&["anjutkanmanaged".to_owned()], None)
         .unwrap();
     assert_eq!(got[0], vec![261, 268]);
 
     // Added-token regex must prefer the longest match when one token is a prefix of another.
     let prefix_ids = tok
-        .encode_batch_sync(&["<|tok|>_extended<|tok|>".to_owned()])
+        .encode_batch_sync(&["<|tok|>_extended<|tok|>".to_owned()], None)
         .unwrap();
     assert_eq!(prefix_ids[0], vec![270, 269]);
 
@@ -457,28 +462,191 @@ fn clef2_tiktoken_merges_higher_rank_constituents_breaks_ties_leftmost_and_match
     let tie_tok = clef_tokenizer::load(tie_dir.path(), tie_base + 4).unwrap();
 
     // "aaa": overlapping "aa" at 0..2 and 1..3 share rank 256 -> leftmost 0..2 wins.
-    let aaa = tie_tok.encode_batch_sync(&["aaa".to_owned()]).unwrap();
+    let aaa = tie_tok
+        .encode_batch_sync(&["aaa".to_owned()], None)
+        .unwrap();
     assert_eq!(aaa[0], vec![256, u32::from(b'a')]);
 
     // "baaab": overlapping "aa" at 1..3 and 2..4 share rank 256 -> leftmost 1..3 wins,
     // producing ["baa", "ab"] = [260, 257] instead of rightmost ["ba", "aab"] = [258, 259].
-    let baaab = tie_tok.encode_batch_sync(&["baaab".to_owned()]).unwrap();
+    let baaab = tie_tok
+        .encode_batch_sync(&["baaab".to_owned()], None)
+        .unwrap();
     assert_eq!(baaab[0], vec![260, 257]);
+}
+
+#[test]
+fn clef2_tiktoken_heap_bpe_matches_linear_bounded_time_and_cancels() {
+    // Build a vocabulary exercising monotone merges, non-monotone merges
+    // (`rank(constituent) > rank(merged)`), overlapping same-rank ties, and
+    // power-of-two repeated-character cascades up to 64 bytes.
+    let dir = TempDir::new("tok-heap-bpe");
+    let a16 = vec![b'a'; 16];
+    let a32 = vec![b'a'; 32];
+    let a64 = vec![b'a'; 64];
+    let extra: Vec<&[u8]> = vec![
+        b"aa",       // 256
+        b"aaaa",     // 257
+        b"aaaaaaaa", // 258
+        &a16,        // 259
+        &a32,        // 260
+        &a64,        // 261
+        b"ab",       // 262
+        b"ba",       // 263
+        b"aab",      // 264
+        b"baa",      // 265
+        b"aba",      // 266
+        b"bab",      // 267
+        b"an",       // 268
+        b"anj",      // 269
+        b"ut",       // 270
+        b"ka",       // 271
+        b"kan",      // 272
+        b"anjutkan", // 273 = "anj"(269) + "utkan"(274) -> non-monotone!
+        b"utkan",    // 274
+        b"ma",       // 275
+        b"man",      // 276
+        b"ag",       // 277
+        b"ed",       // 278
+        b"aged",     // 279
+        b"managed",  // 280
+        b"baaab",    // 281 = "baa"(265) + "ab"(262)
+        b"abaa",     // 282 = "ab"(262) + "aa"(256), rank > 265
+        b"baabaa",   // 283 = "baa"(265) + "baa"(265)
+        b"utkanm",   // 284 (competes with non-monotone "anjutkan")
+    ];
+    let base = write_custom_tiktoken_dir(dir.path(), &extra, &[("<|eos|>", 256 + extra.len())]);
+    let tok = clef_tokenizer::load(dir.path(), base + 4).unwrap();
+    let ranks = tok.ranks_for_test().expect("tiktoken ranks");
+
+    // 1. Exact bit-for-bit parity between linear and heap BPE across boundary
+    //    lengths, non-monotone spans, overlapping ties, and random inputs.
+    let mut cases: Vec<Vec<u8>> = vec![
+        Vec::new(),
+        b"a".to_vec(),
+        b"aa".to_vec(),
+        b"aaa".to_vec(),
+        b"baaab".to_vec(),
+        "a".repeat(63).into_bytes(),
+        "a".repeat(64).into_bytes(),
+        "a".repeat(65).into_bytes(),
+        "a".repeat(66).into_bytes(),
+        "a".repeat(137).into_bytes(),
+        "anjutkanmanaged".repeat(12).into_bytes(), // 180 bytes, non-monotone
+        "baaab".repeat(25).into_bytes(),           // 125 bytes, overlapping ties
+        "ababababa".repeat(20).into_bytes(),       // 180 bytes, alternating ties
+        "aaabaaabanjutkanmanagedbaaab".repeat(6).into_bytes(),
+    ];
+    let alphabet = b"abnjutkmgde";
+    for seed in 1u64..=32 {
+        let len = 65 + ((seed as usize * 37) % 240);
+        let raw = deterministic_bytes(len, seed.wrapping_mul(0x9E37_79B9_7F4A_7C15));
+        let span: Vec<u8> = raw
+            .into_iter()
+            .map(|b| alphabet[usize::from(b) % alphabet.len()])
+            .collect();
+        cases.push(span);
+    }
+
+    for (idx, piece) in cases.iter().enumerate() {
+        let expected = clef_tokenizer::byte_pair_encode_linear_for_test(piece, ranks).unwrap();
+        let actual = clef_tokenizer::byte_pair_encode_heap_for_test(piece, ranks, None).unwrap();
+        assert_eq!(
+            actual,
+            expected,
+            "heap vs linear BPE mismatch on case #{idx} (len={})",
+            piece.len()
+        );
+        // Also verify full tokenizer dispatch (> 64 bytes routes through heap path).
+        if let Ok(s) = std::str::from_utf8(piece)
+            && !s.is_empty()
+        {
+            let via_tok = tok.encode_literal(s, None).unwrap();
+            assert_eq!(
+                via_tok, expected,
+                "encode_literal dispatch mismatch on case #{idx}"
+            );
+        }
+    }
+
+    // 2. Bounded complexity guard: 200,000+ repeated-character single span
+    //    must complete well under 1 second with exact leftmost-merged output.
+    let huge = "a".repeat(200_003);
+    let started = Instant::now();
+    let encoded = tok
+        .encode_batch_sync(std::slice::from_ref(&huge), None)
+        .unwrap();
+    let elapsed = started.elapsed();
+    assert!(
+        elapsed < Duration::from_secs(1),
+        "O(N log N) BPE on 200,003-byte span took too long: {elapsed:?}"
+    );
+    let mut expected_huge = vec![261u32; 200_003 / 64]; // "a"*64 -> 261
+    expected_huge.push(256); // trailing "aa" -> 256
+    expected_huge.push(u32::from(b'a')); // final 'a'
+    assert_eq!(encoded[0], expected_huge);
+
+    // 3. Cancellation aborts immediately across encode_batch_sync, encode_literal,
+    //    empty inputs, and the heap merge queue itself.
+    let cancelled = AtomicBool::new(true);
+    let err = tok
+        .encode_batch_sync(std::slice::from_ref(&huge), Some(&cancelled))
+        .unwrap_err();
+    assert_eq!(err.reason, "CLEF inference cancelled");
+
+    let err = tok.encode_batch_sync(&[], Some(&cancelled)).unwrap_err();
+    assert_eq!(err.reason, "CLEF inference cancelled");
+
+    let err = tok.encode_literal(&huge, Some(&cancelled)).unwrap_err();
+    assert_eq!(err.reason, "CLEF inference cancelled");
+
+    let err = tok.encode_literal("", Some(&cancelled)).unwrap_err();
+    assert_eq!(err.reason, "CLEF inference cancelled");
+
+    let err =
+        clef_tokenizer::byte_pair_encode_heap_for_test(huge.as_bytes(), ranks, Some(&cancelled))
+            .unwrap_err();
+    assert_eq!(err.reason, "CLEF inference cancelled");
 }
 
 #[test]
 #[ignore = "set MLX_CLEF2_PATH to a Clef-2 directory containing tiktoken.model"]
 fn clef2_tiktoken_real_model_parity() {
     let dir = PathBuf::from(std::env::var("MLX_CLEF2_PATH").unwrap());
-    let start = std::time::Instant::now();
+    let start = Instant::now();
     let tok = clef_tokenizer::load(&dir, 248_320).unwrap();
     let elapsed_ms = start.elapsed().as_secs_f64() * 1000.0;
     eprintln!("Clef-2 tiktoken load time: {elapsed_ms:.2} ms");
 
     let got = tok
-        .encode_batch_sync(&["anjutkanmanaged".to_owned()])
+        .encode_batch_sync(&["anjutkanmanaged".to_owned()], None)
         .unwrap();
     assert_eq!(got[0], vec![157094, 24468]);
+
+    let ranks = tok.ranks_for_test().expect("real Clef-2 tiktoken ranks");
+    for long_piece in [
+        "anjutkanmanaged".repeat(12),
+        "a".repeat(257),
+        "supercalifragilisticexpialidocious".repeat(6),
+    ] {
+        let lin =
+            clef_tokenizer::byte_pair_encode_linear_for_test(long_piece.as_bytes(), ranks).unwrap();
+        let heap =
+            clef_tokenizer::byte_pair_encode_heap_for_test(long_piece.as_bytes(), ranks, None)
+                .unwrap();
+        assert_eq!(heap, lin, "real-model heap vs linear mismatch");
+    }
+
+    let huge = "a".repeat(200_000);
+    let t0 = Instant::now();
+    let huge_ids = tok.encode_batch_sync(&[huge], None).unwrap();
+    let huge_elapsed = t0.elapsed();
+    eprintln!(
+        "Real Clef-2 200,000-byte repeated-'a' encode: {:.2} ms ({} tokens)",
+        huge_elapsed.as_secs_f64() * 1000.0,
+        huge_ids[0].len()
+    );
+    assert!(huge_elapsed < Duration::from_secs(1));
 
     if let Ok(parity_path) = std::env::var("MLX_CLEF2_PARITY_JSON") {
         let raw = fs::read_to_string(&parity_path).unwrap();
@@ -487,7 +655,7 @@ fn clef2_tiktoken_real_model_parity() {
             .iter()
             .map(|c| c["text"].as_str().unwrap().to_owned())
             .collect();
-        let batch = tok.encode_batch_sync(&texts).unwrap();
+        let batch = tok.encode_batch_sync(&texts, None).unwrap();
         for (idx, (case, got_added)) in cases.iter().zip(&batch).enumerate() {
             let text = case["text"].as_str().unwrap();
             let exp_added: Vec<u32> = case["with_added"]
@@ -506,7 +674,7 @@ fn clef2_tiktoken_real_model_parity() {
                 got_added, &exp_added,
                 "encode_batch_sync mismatch on case #{idx} ({text:?})"
             );
-            let got_literal = tok.encode_literal(text).unwrap();
+            let got_literal = tok.encode_literal(text, None).unwrap();
             assert_eq!(
                 got_literal, exp_literal,
                 "encode_literal mismatch on case #{idx} ({text:?})"
@@ -517,6 +685,21 @@ fn clef2_tiktoken_real_model_parity() {
             cases.len()
         );
     }
+}
+
+fn write_minimal_gguf_with_arch(path: &Path, arch: &str) {
+    let push_str = |buf: &mut Vec<u8>, s: &str| {
+        buf.extend_from_slice(&(s.len() as u64).to_le_bytes());
+        buf.extend_from_slice(s.as_bytes());
+    };
+    let mut b = b"GGUF".to_vec();
+    b.extend_from_slice(&3u32.to_le_bytes()); // version 3
+    b.extend_from_slice(&0u64.to_le_bytes()); // 0 tensors
+    b.extend_from_slice(&1u64.to_le_bytes()); // 1 metadata KV
+    push_str(&mut b, "general.architecture");
+    b.extend_from_slice(&8u32.to_le_bytes()); // STRING
+    push_str(&mut b, arch);
+    fs::write(path, b).unwrap();
 }
 
 #[test]
@@ -578,8 +761,8 @@ fn clef2_path_discovery_split_gguf_and_is_checkpoint() {
     let shard2 = quant_sub
         .path()
         .join("UD-Q6_K/Clef-2-UD-Q6_K-00002-of-00002.gguf");
-    fs::write(&shard1, b"stub").unwrap();
-    fs::write(&shard2, b"stub").unwrap();
+    write_minimal_gguf_with_arch(&shard1, "qwen4exp");
+    write_minimal_gguf_with_arch(&shard2, "qwen4exp");
     fs::write(
         quant_sub.path().join("engram/engram-Q8_0.gguf_file"),
         b"stub",
@@ -670,8 +853,8 @@ fn clef2_sidecar_dir_resolves_logical_managed_and_canonical_symlink_targets() {
     fs::create_dir_all(&ext_q6).unwrap();
     let ext_shard1 = ext_q6.join("Clef-2-UD-Q6_K-00001-of-00002.gguf");
     let ext_shard2 = ext_q6.join("Clef-2-UD-Q6_K-00002-of-00002.gguf");
-    fs::write(&ext_shard1, b"stub").unwrap();
-    fs::write(&ext_shard2, b"stub").unwrap();
+    write_minimal_gguf_with_arch(&ext_shard1, "qwen4exp");
+    write_minimal_gguf_with_arch(&ext_shard2, "qwen4exp");
 
     let managed = TempDir::new("symlink-managed");
     let managed_q6 = managed.path().join("UD-Q6_K");
@@ -701,8 +884,8 @@ fn clef2_sidecar_dir_resolves_logical_managed_and_canonical_symlink_targets() {
     fs::create_dir_all(&ext_sub).unwrap();
     let ext_sub_shard1 = ext_sub.join("Clef-2-UD-Q6_K-00001-of-00002.gguf");
     let ext_flat_gguf = ext_complete.path().join("Clef-2-UD-Q6_K.gguf");
-    fs::write(&ext_sub_shard1, b"stub").unwrap();
-    fs::write(&ext_flat_gguf, b"stub").unwrap();
+    write_minimal_gguf_with_arch(&ext_sub_shard1, "qwen4exp");
+    write_minimal_gguf_with_arch(&ext_flat_gguf, "qwen4exp");
     fs::write(
         ext_complete.path().join("config.json"),
         r#"{"model_type":"qwen4_moe"}"#,
@@ -872,6 +1055,123 @@ fn clef2_bare_symlink_split_gguf_resolves_to_canonical_and_opens_both_shards() {
     let flat_store = Store::open_descriptors(&flat_resolved).unwrap();
     assert!(flat_store.tensors.contains_key("part0.weight"));
     assert!(flat_store.tensors.contains_key("part1.weight"));
+}
+
+#[cfg(unix)]
+#[test]
+fn clef2_renamed_split_gguf_symlink_resolves_canonical_and_opens_both_shards() {
+    use mlx_core::models::qwen4_exp::weights::Store;
+    use std::os::unix::fs::symlink;
+
+    let ext = TempDir::new("renamed-split-ext");
+    let ext_q6 = ext.path().join("UD-Q6_K");
+    fs::create_dir_all(&ext_q6).unwrap();
+    let ext_shard1 = ext_q6.join("Clef-2-UD-Q6_K-00001-of-00002.gguf");
+    let ext_shard2 = ext_q6.join("Clef-2-UD-Q6_K-00002-of-00002.gguf");
+    write_minimal_qwen4_split_gguf(&ext_shard1, 0, 2, "part0.weight");
+    write_minimal_qwen4_split_gguf(&ext_shard2, 1, 2, "part1.weight");
+    fs::write(
+        ext.path().join("config.json"),
+        r#"{"model_type":"qwen4_moe"}"#,
+    )
+    .unwrap();
+    fs::write(ext.path().join("joint_head_config.json"), "{}").unwrap();
+    fs::write(ext.path().join("joint_head.safetensors"), b"stub").unwrap();
+
+    // 1. Renamed symlink lacking `-00001-of-00002` resolves to canonical shard 1
+    //    and opens tensors from BOTH split shards.
+    let link_dir = TempDir::new("renamed-split-link");
+    let renamed = link_dir.path().join("custom-name.gguf");
+    symlink(&ext_shard1, &renamed).unwrap();
+
+    assert!(clef2::is_checkpoint(&renamed).unwrap());
+    assert!(Store::open_descriptors(&renamed).is_err());
+
+    let resolved = clef2::resolve_weight_target_for_test(&renamed);
+    assert_eq!(resolved, ext_shard1.canonicalize().unwrap());
+    let store = Store::open_descriptors(&resolved).unwrap();
+    assert!(store.tensors.contains_key("part0.weight"));
+    assert!(store.tensors.contains_key("part1.weight"));
+
+    // 2. Even if an `engram/` directory sits beside the renamed symlink, the
+    //    renamed stem cannot resolve shards locally so canonical shard 1 wins.
+    fs::create_dir_all(link_dir.path().join("engram")).unwrap();
+    assert_eq!(
+        clef2::resolve_weight_target_for_test(&renamed),
+        ext_shard1.canonicalize().unwrap()
+    );
+
+    // 3. Renamed symlink pointing to a split shard 1 whose canonical parent
+    //    holds an `engram/` sidecar (instead of shard 2) also resolves to canonical.
+    let ext_engram = TempDir::new("renamed-split-engram-ext");
+    let ext_engram_q6 = ext_engram.path().join("UD-Q6_K");
+    fs::create_dir_all(&ext_engram_q6).unwrap();
+    fs::create_dir_all(ext_engram.path().join("engram")).unwrap();
+    let ext_engram_shard1 = ext_engram_q6.join("Clef-2-UD-Q6_K-00001-of-00002.gguf");
+    write_minimal_qwen4_split_gguf(&ext_engram_shard1, 0, 2, "part0.weight");
+    let engram_link_dir = TempDir::new("renamed-split-engram-link");
+    let renamed_engram = engram_link_dir.path().join("custom-engram.gguf");
+    symlink(&ext_engram_shard1, &renamed_engram).unwrap();
+    assert_eq!(
+        clef2::resolve_weight_target_for_test(&renamed_engram),
+        ext_engram_shard1.canonicalize().unwrap()
+    );
+
+    // 4. Renamed symlink to a non-split single GGUF preserves its logical path.
+    let single_gguf = ext.path().join("Clef-2-Q8_0.gguf");
+    write_minimal_gguf_with_arch(&single_gguf, "qwen4exp");
+    let single_link = link_dir.path().join("custom-single.gguf");
+    symlink(&single_gguf, &single_link).unwrap();
+    assert_eq!(
+        clef2::resolve_weight_target_for_test(&single_link),
+        single_link
+    );
+}
+
+#[test]
+fn clef2_is_checkpoint_does_not_block_legacy_clef1_gguf_near_qwen4_config() {
+    // 1. Sibling directory with a Qwen4 config.json (and NO joint_head*):
+    //    a legacy CLEF-1 GGUF (`general.architecture = "clef"`) must return
+    //    Ok(false) so ClefModel::load falls through to the legacy CLEF-1 loader,
+    //    whereas a genuine `qwen4exp` GGUF still errors on missing joint head.
+    let dir = TempDir::new("legacy-clef1-near-qwen4");
+    fs::write(
+        dir.path().join("config.json"),
+        r#"{"model_type":"qwen4_moe"}"#,
+    )
+    .unwrap();
+    let legacy_sibling = dir.path().join("Clef-1-Q8_0.gguf");
+    let qwen4_sibling = dir.path().join("Clef-2-Q8_0.gguf");
+    write_minimal_gguf_with_arch(&legacy_sibling, "clef");
+    write_minimal_gguf_with_arch(&qwen4_sibling, "qwen4exp");
+
+    assert!(!clef2::is_checkpoint(&legacy_sibling).unwrap());
+    let err = clef2::is_checkpoint(&qwen4_sibling).unwrap_err();
+    assert_eq!(err.reason, "Clef-2 requires both joint head assets");
+
+    // 2. Subdirectory under a parent holding a Qwen4 config.json (no joint_head*):
+    //    legacy CLEF-1 GGUF returns Ok(false), `qwen4exp` GGUF still errors.
+    let sub = dir.path().join("sub");
+    fs::create_dir_all(&sub).unwrap();
+    let legacy_sub = sub.join("Clef-1-Q4_K_M.gguf");
+    let qwen4_sub = sub.join("Clef-2-Q6_K.gguf");
+    write_minimal_gguf_with_arch(&legacy_sub, "clef");
+    write_minimal_gguf_with_arch(&qwen4_sub, "qwen4exp");
+
+    assert!(!clef2::is_checkpoint(&legacy_sub).unwrap());
+    let err = clef2::is_checkpoint(&qwen4_sub).unwrap_err();
+    assert_eq!(err.reason, "Clef-2 requires both joint head assets");
+
+    // 3. Even when a full Clef-2 checkpoint (config.json + joint_head*) sits in
+    //    the same or parent directory, a legacy CLEF-1 GGUF still returns Ok(false)
+    //    while the `qwen4exp` GGUF returns Ok(true).
+    fs::write(dir.path().join("joint_head_config.json"), "{}").unwrap();
+    fs::write(dir.path().join("joint_head.safetensors"), b"stub").unwrap();
+
+    assert!(!clef2::is_checkpoint(&legacy_sibling).unwrap());
+    assert!(!clef2::is_checkpoint(&legacy_sub).unwrap());
+    assert!(clef2::is_checkpoint(&qwen4_sibling).unwrap());
+    assert!(clef2::is_checkpoint(&qwen4_sub).unwrap());
 }
 
 fn encode_png_rgba(img: &RgbaImage) -> Vec<u8> {
