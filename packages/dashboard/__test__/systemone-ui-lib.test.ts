@@ -784,4 +784,60 @@ describe('restoreHistoryMedia, systemOneModelBases, and nested requestedModel', 
     expect(requestedModel(models, 'clef-2-win', 'UD-Q4_K_XL')?.id).toBe('Clef-2-UD-Q4_K_XL');
     expect(requestedModel(models, 'clef-2-gguf', 'UD-Q4_K_XL')).toBeUndefined();
   });
+
+  it('prefers explicit uppercase model.variant for SafeTensors Clairic NVFP4-MXFP8 slugs', () => {
+    const models: SystemOneModelInfo[] = [
+      {
+        id: 'clairic-flash-nvfp4-mxfp8',
+        name: 'clairic-flash-nvfp4-mxfp8',
+        modelType: 'clairic',
+        format: 'mlx',
+        variant: 'NVFP4-MXFP8',
+        supportsImages: true,
+        contextWindow: 65536,
+        resident: false,
+        path: '/models/clairic-flash-nvfp4-mxfp8',
+      },
+      {
+        id: 'clairic-nvfp4-mxfp8',
+        name: 'clairic-nvfp4-mxfp8',
+        modelType: 'clairic',
+        format: 'mlx',
+        variant: 'NVFP4-MXFP8',
+        supportsImages: true,
+        contextWindow: 65536,
+        resident: false,
+        path: '/models/clairic-nvfp4-mxfp8',
+      },
+      {
+        id: 'clairic-flash-baseline-nvfp4-mxfp8',
+        name: 'clairic-flash-baseline-nvfp4-mxfp8',
+        modelType: 'clairic',
+        format: 'mlx',
+        variant: 'NVFP4-MXFP8',
+        supportsImages: true,
+        contextWindow: 65536,
+        resident: false,
+        path: '/models/clairic-flash-baseline-nvfp4-mxfp8',
+      },
+      {
+        id: 'clairic-flash-finetune-nvfp4-mxfp8',
+        name: 'clairic-flash-finetune-nvfp4-mxfp8',
+        modelType: 'clairic',
+        format: 'mlx',
+        variant: 'NVFP4-MXFP8',
+        supportsImages: true,
+        contextWindow: 65536,
+        resident: false,
+        path: '/models/clairic-flash-finetune-nvfp4-mxfp8',
+      },
+    ];
+    const bases = systemOneModelBases(models, null, false);
+    expect(bases.map((b) => [b.base, b.variants.map((v) => v.label)])).toEqual([
+      ['Clairic Flash', ['baseline-nvfp4-mxfp8', 'finetune-nvfp4-mxfp8', 'NVFP4-MXFP8']],
+      ['Clairic', ['NVFP4-MXFP8']],
+    ]);
+    expect(requestedModel(models, 'clairic-flash-nvfp4-mxfp8', 'NVFP4-MXFP8')?.id).toBe('clairic-flash-nvfp4-mxfp8');
+    expect(requestedModel(models, 'clairic-nvfp4-mxfp8', 'NVFP4-MXFP8')?.id).toBe('clairic-nvfp4-mxfp8');
+  });
 });

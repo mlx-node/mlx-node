@@ -431,7 +431,16 @@ export async function run(argv: string[]) {
     process.exit(1);
   }
 
-  const validRecipes = ['mixed_2_6', 'mixed_3_4', 'mixed_3_6', 'mixed_4_6', 'qwen3_5', 'unsloth', 'nvidia'];
+  const validRecipes = [
+    'mixed_2_6',
+    'mixed_3_4',
+    'mixed_3_6',
+    'mixed_4_6',
+    'qwen3_5',
+    'unsloth',
+    'nvfp4_mxfp8',
+    'nvidia',
+  ];
   if (quantRecipe !== undefined) {
     if (!args.quantize) {
       console.error('Error: --q-recipe requires --quantize (-q) to be enabled');
@@ -452,9 +461,18 @@ export async function run(argv: string[]) {
     // linear_attn.out_proj — KLD ~6.0 in hybrid Qwen3.5/3.6 models). The
     // generic `mixed_*` recipes lack these skip lists, so they would silently
     // promote highly-sensitive layers to NVFP4 and corrupt the model.
-    if (quantMode === 'nvfp4' && quantRecipe !== 'unsloth' && quantRecipe !== 'qwen3_5') {
+    if (quantRecipe === 'nvfp4_mxfp8' && quantMode !== 'nvfp4') {
+      console.error(`Error: --q-recipe nvfp4_mxfp8 requires --q-mode nvfp4 (got '${quantMode ?? 'affine'}').`);
+      process.exit(1);
+    }
+    if (
+      quantMode === 'nvfp4' &&
+      quantRecipe !== 'unsloth' &&
+      quantRecipe !== 'qwen3_5' &&
+      quantRecipe !== 'nvfp4_mxfp8'
+    ) {
       console.error(
-        `Error: --q-mode nvfp4 + --q-recipe is currently supported only for 'unsloth' and 'qwen3_5' recipes (got '${quantRecipe}'). Other recipes lack tensor-class exclusions for NVFP4-sensitive layers (e.g. linear_attn.out_proj).`,
+        `Error: --q-mode nvfp4 + --q-recipe is currently supported only for 'unsloth', 'nvfp4_mxfp8', and 'qwen3_5' recipes (got '${quantRecipe}'). Other recipes lack tensor-class exclusions for NVFP4-sensitive layers (e.g. linear_attn.out_proj).`,
       );
       process.exit(1);
     }

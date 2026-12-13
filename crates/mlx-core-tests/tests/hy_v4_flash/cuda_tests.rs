@@ -563,6 +563,53 @@ fn cuda_nvfp4_few_and_prefill_parity() {
             );
         }
     }
+
+    // Regression: pow2-lifted activations (~5e-4, below UE4M3 subnormal floor 2^-9),
+    // mixed outlier row (4096) + small ordinary row (1/128) in the same tensor, and all-zero.
+    let (m, n, k) = (128usize, 256usize, 256usize);
+    let w_f32 = arr(&rng.vec_f32(n * k, 1.0 / (k as f32).sqrt()), &[n, k]);
+    let (w_q, s_q) = quantize_nvfp4(&w_f32);
+    let w_deq = dequantize_nvfp4(&w_q, &s_q);
+    let w_deq_t = w_deq.transpose(Some(&[1, 0])).unwrap();
+    let swz = hy4_cuda::nvfp4_swizzle_scales(&s_q).unwrap().unwrap();
+    {
+        let x = bf16_arr(&rng.vec_f32(m * k, 5.0e-4f32), &[m, k]);
+        let ref_y = x.astype(DType::Float32).unwrap().matmul(&w_deq_t).unwrap();
+        let ref_vals = read_f32(&ref_y);
+        let got = hy4_cuda::nvfp4_prefill(&x, &w_q, &s_q, Some(&swz), Nvfp4PrefillMode::CublasFp4)
+            .unwrap()
+            .expect("nvfp4_prefill(CublasFp4) must run on pow2-lifted activations");
+        let (max_e, rel_e) = error_stats(&read_f32(&got), &ref_vals);
+        assert!(
+            rel_e < 0.16,
+            "nvfp4_prefill(CublasFp4) x_scale=5e-4: rel_l2={rel_e:.4e} max_abs={max_e:.4e}"
+        );
+    }
+    {
+        // Row 0 has a 4096 outlier; rows 1..M have 1/128 ordinary activations that must NOT zero.
+        let mut x_mix = rng.vec_f32(m * k, 1.0 / 128.0);
+        x_mix[0] = 4096.0;
+        let x = bf16_arr(&x_mix, &[m, k]);
+        let ref_y = x.astype(DType::Float32).unwrap().matmul(&w_deq_t).unwrap();
+        let ref_vals = read_f32(&ref_y);
+        let got = hy4_cuda::nvfp4_prefill(&x, &w_q, &s_q, Some(&swz), Nvfp4PrefillMode::CublasFp4)
+            .unwrap()
+            .expect("nvfp4_prefill(CublasFp4) mixed outlier+small");
+        let got_vals = read_f32(&got);
+        let (_, rel_small) = error_stats(&got_vals[n..], &ref_vals[n..]);
+        assert!(
+            rel_small < 0.25,
+            "nvfp4_prefill(CublasFp4) small rows corrupted by outlier row: rel_l2={rel_small:.4e}"
+        );
+    }
+    let zeros = bf16_arr(&vec![0.0f32; m * k], &[m, k]);
+    let got_zero =
+        hy4_cuda::nvfp4_prefill(&zeros, &w_q, &s_q, Some(&swz), Nvfp4PrefillMode::CublasFp4)
+            .unwrap()
+            .expect("nvfp4_prefill(CublasFp4) zero input");
+    for v in read_f32(&got_zero) {
+        assert_eq!(v, 0.0, "expected exact 0.0 for all-zero input, got {v}");
+    }
 }
 
 #[test]

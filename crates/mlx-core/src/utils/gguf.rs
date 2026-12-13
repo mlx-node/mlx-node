@@ -7229,6 +7229,12 @@ pub async fn convert_gguf_to_safetensors(
             // official class map for both translated MXFP and DGX NVFP4;
             // plain affine and ambiguous/non-Qwen inputs retain Dynamic 2.0.
             let is_qwen35_hybrid = is_qwen35_hybrid_gguf(&gguf.metadata, &weight_keys);
+            if recipe == "nvfp4_mxfp8" {
+                return Err(Error::from_reason(
+                    "--q-recipe nvfp4_mxfp8 is supported only for SafeTensors checkpoints (requires power-of-two NVFP4 lift)."
+                        .to_string(),
+                ));
+            }
             let official_unsloth_kind = crate::convert::select_official_unsloth_recipe(
                 recipe,
                 quant_mxfp,

@@ -3868,14 +3868,15 @@ fn nvfp4_recipe_rejects_mixed_4_6() {
     let err = validate_nvfp4_recipe("mixed_4_6")
         .expect_err("mixed_4_6 must be rejected under --q-mode nvfp4");
     assert!(
-        err.contains("supported only for 'unsloth' and 'qwen3_5'"),
-        "error must mention restriction to 'unsloth' and 'qwen3_5', got: {err}"
+        err.contains("supported only for 'unsloth', 'nvfp4_mxfp8', and 'qwen3_5'"),
+        "error must mention restriction to 'unsloth', 'nvfp4_mxfp8', and 'qwen3_5', got: {err}"
     );
 }
 
 #[test]
 fn nvfp4_recipe_accepts_unsloth_and_qwen3_5() {
     validate_nvfp4_recipe("unsloth").expect("unsloth recipe must be accepted");
+    validate_nvfp4_recipe("nvfp4_mxfp8").expect("nvfp4_mxfp8 recipe must be accepted");
     validate_nvfp4_recipe("qwen3_5").expect("qwen3_5 recipe must be accepted");
 }
 
