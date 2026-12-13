@@ -89,7 +89,7 @@ export function RunStrip(props: RunStripProps): ReactElement {
   const tokenTotal =
     props.tokens === null || (props.tokens.input === null && props.tokens.output === null)
       ? null
-      : (props.tokens.input ?? 0) + (props.tokens.output ?? 0) + (props.tokens.image ?? 0);
+      : (props.tokens.input ?? 0) + (props.tokens.output ?? 0);
   const routing = props.routing;
   const rest =
     props.done === null
@@ -246,7 +246,7 @@ export function RunStrip(props: RunStripProps): ReactElement {
                     <td>{props.tokens?.input == null ? NO_VALUE : formatCount(props.tokens.input)}</td>
                   </tr>
                   <tr>
-                    <th scope="row">Image</th>
+                    <th scope="row">Image, in input</th>
                     <td>{props.tokens?.image == null ? NO_VALUE : formatCount(props.tokens.image)}</td>
                   </tr>
                   <tr>

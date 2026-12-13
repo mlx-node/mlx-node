@@ -187,7 +187,7 @@ export function AnswerList(props: AnswerListProps): ReactElement {
 
           return (
             <div
-              key={row.key}
+              key={draftId !== null ? `draft:${draftId}` : `answer:${row.key}`}
               role="listitem"
               className={styles.row}
               style={{ '--c': row.color } as CSSProperties}
