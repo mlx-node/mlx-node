@@ -622,7 +622,7 @@ impl Qwen3Tokenizer {
                 MultimodalContentOrder::TextThenMedia,
                 None,
                 inputs.render_ctx.clone(),
-                inline_splits.as_deref(),
+                inline_splits.as_ref(),
             )
         };
 
