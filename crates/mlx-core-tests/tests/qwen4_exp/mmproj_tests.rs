@@ -10387,7 +10387,7 @@ fn literal_image_pad_in_coding_agent_turn_never_poisons_cold_replay_or_vlm_turn(
         "{% if item.type == 'image' %}<|vision_start|> <|image_pad|> <|vision_end|> ",
         "{% else %}{{ item.text }} {% endif %}",
         "{% endfor %}{% endif %}",
-        "{% for tc in message.tool_calls or [] %} {{ tc.function.name }} {{ tc.function.arguments | tojson }} {% endfor %}",
+        "{% for tc in message.tool_calls or [] %} <function={{ tc.function.name }}>{% for k, v in tc.function.arguments | items %} <parameter={{ k }}>{{ v }}</parameter>{% endfor %} </function> {% endfor %}",
         " <|im_end|> {% endfor %}",
         "{% if add_generation_prompt %}<|im_start|> assistant {% endif %}",
     );
@@ -10402,12 +10402,19 @@ fn literal_image_pad_in_coding_agent_turn_never_poisons_cold_replay_or_vlm_turn(
 
     let guard_quote =
         "// Hard safety guard: unconditionally refuse to cold-prefill `<|image_pad|>`";
-    // Non-vacuity: raw encoding of the source-code quote produces IMAGE_TOKEN_ID.
+    // Non-vacuity: raw encoding of both the source-code quote and a Qwen3.8-style
+    // `<parameter=arg<|image_pad|>` closing-tag boundary produces IMAGE_TOKEN_ID.
     assert!(
         tok.encode_sync(guard_quote, Some(false))
             .unwrap()
             .contains(&(IMAGE_TOKEN_ID as u32)),
         "raw quote must encode to IMAGE_TOKEN_ID so sanitization is non-vacuous"
+    );
+    assert!(
+        tok.encode_sync("<parameter=arg<|image_pad|>", Some(false))
+            .unwrap()
+            .contains(&(IMAGE_TOKEN_ID as u32)),
+        "raw <parameter=arg<|image_pad|> boundary must encode to IMAGE_TOKEN_ID"
     );
     assert_eq!(
         tok.control_markers(),
@@ -10426,7 +10433,9 @@ fn literal_image_pad_in_coding_agent_turn_never_poisons_cold_replay_or_vlm_turn(
                 tool_calls: Some(vec![ToolCall {
                     id: Some("call_read_1".into()),
                     name: "read_file".into(),
-                    arguments: r#"{"path":"paged.rs","needle":"<|image_pad|>"}"#.into(),
+                    arguments:
+                        r#"{"path":"paged.rs","needle":"<|image_pad|>","arg<|image_pad|":"val"}"#
+                            .into(),
                 }]),
                 tool_call_id: None,
                 is_error: None,
@@ -10527,10 +10536,35 @@ fn literal_image_pad_in_coding_agent_turn_never_poisons_cold_replay_or_vlm_turn(
     let vlm_turn = driver
         .session_start(
             "vlm-owner",
-            vec![image_user_message(
-                &png,
-                "describe literal <|image_pad|> here".into(),
-            )],
+            vec![
+                image_user_message(&png, "describe literal <|image_pad|> here".into()),
+                ChatMessage {
+                    role: "assistant".into(),
+                    content: String::new(),
+                    tool_calls: Some(vec![ToolCall {
+                        id: Some("call_vlm_1".into()),
+                        name: "inspect_crop".into(),
+                        arguments: r#"{"arg<|image_pad|":"val"}"#.into(),
+                    }]),
+                    tool_call_id: None,
+                    is_error: None,
+                    reasoning_content: None,
+                    thinking_enabled: None,
+                    images: None,
+                    audio: None,
+                },
+                ChatMessage {
+                    role: "tool".into(),
+                    content: "ok".into(),
+                    tool_calls: None,
+                    tool_call_id: Some("call_vlm_1".into()),
+                    is_error: None,
+                    reasoning_content: None,
+                    thinking_enabled: None,
+                    images: None,
+                    audio: None,
+                },
+            ],
             ChatConfig {
                 max_new_tokens: Some(4),
                 temperature: Some(0.0),
@@ -10538,7 +10572,7 @@ fn literal_image_pad_in_coding_agent_turn_never_poisons_cold_replay_or_vlm_turn(
                 ..Default::default()
             },
         )
-        .expect("real VLM turn with literal <|image_pad|> in user text must succeed");
+        .expect("real VLM turn with literal <|image_pad|> and stem key must succeed");
     assert!(!vlm_turn.raw_text.is_empty() || vlm_turn.num_tokens > 0);
     assert_eq!(
         driver.state.inner.vision.encoder_forward_calls(),
