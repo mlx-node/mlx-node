@@ -806,18 +806,23 @@ pub struct Decoder {
     /// Cached check of whether every GDN layer's `norm` and `conv1d` weights are
     /// Float32 (required by Metal AOT `gdn_verify_tree_deferred`).
     pub metal_gdn_weights_f32: Option<bool>,
-    /// Deferred Metal solo tree-commit arrays (PLE conv, QSA index planes/tails)
+    /// Deferred Metal tree-commit arrays (PLE conv, QSA index planes/tails)
     /// held until fused into the next `propose_tree_lattice` eval or drained at
     /// any boundary via [`Self::flush_pending_tree_commit`].
     pub pending_tree_commit_flush: Vec<MxArray>,
-    /// True when a deferred Metal solo tree commit also left unsubmitted dirty
+    /// True when a deferred Metal tree commit also left unsubmitted dirty
     /// KV compaction / index pool writes on `self.paged`.
     pub has_deferred_tree_commit_pool_writes: bool,
-    /// Owning sequence of the active deferred Metal solo tree commit (`Some(seq)`
-    /// while `pending_tree_commit_flush` or `has_deferred_tree_commit_pool_writes`
-    /// is armed). Used so peer teardown/eviction never discards another active
-    /// sequence's committed KV/index writes.
-    pub pending_tree_commit_seq: Option<crate::transformer::paged_kv_cache_adapter::SeqId>,
+    /// True when an asynchronously submitted Metal tree commit (solo flushed
+    /// or multi-lane async commit) included KV compaction / index pool writes
+    /// that have not yet been confirmed by checked GPU stream sync.
+    pub has_submitted_tree_commit_pool_writes: bool,
+    /// Owning sequence IDs of active unconfirmed Metal tree commits (both
+    /// unsubmitted deferred solo writes and already-submitted async commits
+    /// awaiting checked GPU completion). Used so peer teardown/eviction never
+    /// discards another active sequence's committed KV/index writes and any
+    /// completion failure quarantines EVERY committed owner.
+    pub pending_tree_commit_seqs: Vec<crate::transformer::paged_kv_cache_adapter::SeqId>,
     /// Per-sequence quarantine of failed deferred Metal solo tree commits.
     /// Keying by `SeqId` isolates a failed owner so healthy peer lanes continue
     /// proposing/decoding unaffected while the failed owner fails closed on its
@@ -1123,7 +1128,8 @@ impl Decoder {
             metal_gdn_weights_f32: None,
             pending_tree_commit_flush: Vec::new(),
             has_deferred_tree_commit_pool_writes: false,
-            pending_tree_commit_seq: None,
+            has_submitted_tree_commit_pool_writes: false,
+            pending_tree_commit_seqs: Vec::new(),
             failed_tree_commit_seqs: std::collections::HashMap::new(),
             verify_headroom_wave: 0,
             capture_chunk_hidden: ChunkHiddenCapture::PerRow,
@@ -1836,9 +1842,31 @@ impl Decoder {
         self.weights.check_forward_headroom()
     }
 
+    /// True when unsubmitted deferred Metal tree-commit arrays or dirty paged
+    /// pool writes are still queued on this decoder (not yet flushed to GPU).
+    #[inline]
+    pub fn has_deferred_tree_commit_writes(&self) -> bool {
+        !self.pending_tree_commit_flush.is_empty() || self.has_deferred_tree_commit_pool_writes
+    }
+
+    /// True when ANY Metal tree commit is still unconfirmed — either unsubmitted
+    /// deferred writes OR already-submitted async target commit writes awaiting
+    /// checked GPU stream completion.
     #[inline]
     pub fn has_pending_tree_commit(&self) -> bool {
-        !self.pending_tree_commit_flush.is_empty() || self.has_deferred_tree_commit_pool_writes
+        self.has_deferred_tree_commit_writes() || !self.pending_tree_commit_seqs.is_empty()
+    }
+
+    /// Record `seqs` as unconfirmed Metal tree-commit owners (deduplicated).
+    pub(in super::super) fn record_pending_tree_commit_seqs(
+        &mut self,
+        seqs: &[crate::transformer::paged_kv_cache_adapter::SeqId],
+    ) {
+        for &seq in seqs {
+            if !self.pending_tree_commit_seqs.contains(&seq) {
+                self.pending_tree_commit_seqs.push(seq);
+            }
+        }
     }
 
     /// Record a deferred Metal solo tree-commit failure for `seq` so `seq`
@@ -1883,22 +1911,51 @@ impl Decoder {
         Ok(())
     }
 
+    /// Slice of all sequence IDs with unconfirmed Metal tree commits.
+    #[inline]
+    pub fn pending_tree_commit_owners(
+        &self,
+    ) -> &[crate::transformer::paged_kv_cache_adapter::SeqId] {
+        &self.pending_tree_commit_seqs
+    }
+
+    /// True when `seq` is among the unconfirmed Metal tree-commit owners.
+    #[inline]
+    pub fn pending_tree_commit_owns(
+        &self,
+        seq: crate::transformer::paged_kv_cache_adapter::SeqId,
+    ) -> bool {
+        self.pending_tree_commit_seqs.contains(&seq)
+    }
+
+    /// True when `seq` is the SOLE owner of the active pending Metal tree commit.
+    #[inline]
+    pub fn pending_tree_commit_only_owner(
+        &self,
+        seq: crate::transformer::paged_kv_cache_adapter::SeqId,
+    ) -> bool {
+        self.has_pending_tree_commit() && self.pending_tree_commit_seqs.as_slice() == [seq]
+    }
+
+    /// Returns `Some(seq)` when `seq` is the sole unconfirmed Metal tree-commit
+    /// owner (backwards-compatible helper for solo tree callers/tests).
     #[inline]
     pub fn pending_tree_commit_owner(
         &self,
     ) -> Option<crate::transformer::paged_kv_cache_adapter::SeqId> {
-        if self.has_pending_tree_commit() {
-            self.pending_tree_commit_seq
+        if self.has_pending_tree_commit() && self.pending_tree_commit_seqs.len() == 1 {
+            self.pending_tree_commit_seqs.first().copied()
         } else {
             None
         }
     }
 
-    /// Clear deferred Metal solo tree-commit state and mark pool writes
-    /// submitted ONLY after a caller successfully flushed or evaluated them.
-    pub(super) fn clear_pending_tree_commit_submitted(&mut self) {
+    /// Clear all pending Metal tree-commit state and mark any deferred pool
+    /// writes submitted ONLY after checked GPU stream completion succeeded.
+    pub(in super::super) fn clear_pending_tree_commit_confirmed(&mut self) {
         self.pending_tree_commit_flush.clear();
-        self.pending_tree_commit_seq = None;
+        self.pending_tree_commit_seqs.clear();
+        self.has_submitted_tree_commit_pool_writes = false;
         if self.has_deferred_tree_commit_pool_writes {
             self.has_deferred_tree_commit_pool_writes = false;
             if let Some(adapter) = self.paged.as_mut() {
@@ -1907,13 +1964,15 @@ impl Decoder {
         }
     }
 
-    /// Discard deferred Metal solo tree-commit flush arrays without submitting
-    /// (called on reset/abort/failure cleanup after GPU sync). Also discards
-    /// any dirty paged-pool write handles if this deferred commit owned them so
-    /// a failed/aborted sequence never leaks dirty native pool arrays to peers.
+    /// Discard pending Metal tree-commit flush arrays and ownership tracking
+    /// without submitting (called on reset/abort/failure cleanup after GPU
+    /// sync). Also discards any unsubmitted dirty paged-pool write handles if
+    /// this deferred commit owned them so a failed/aborted sequence never leaks
+    /// dirty native pool arrays to peers.
     pub(in super::super) fn discard_pending_tree_commit(&mut self) {
         self.pending_tree_commit_flush.clear();
-        self.pending_tree_commit_seq = None;
+        self.pending_tree_commit_seqs.clear();
+        self.has_submitted_tree_commit_pool_writes = false;
         if self.has_deferred_tree_commit_pool_writes {
             self.has_deferred_tree_commit_pool_writes = false;
             if let Some(adapter) = self.paged.as_mut() {
@@ -1922,23 +1981,27 @@ impl Decoder {
         }
     }
 
-    /// Flush any deferred Metal solo tree-commit arrays and dirty KV/index pool
-    /// writes in one barrier before crossing any boundary.
+    /// Flush any unsubmitted deferred Metal tree-commit arrays and dirty
+    /// KV/index pool writes in one async barrier before crossing a boundary.
+    /// Keeps [`Self::pending_tree_commit_seqs`] armed until checked GPU
+    /// completion (`eval_pending_tree_commit` / `clear_pending_tree_commit_confirmed`).
     pub fn flush_pending_tree_commit(&mut self, ctx: &str) -> Result<()> {
         self.drain_pending_tree_commit(ctx, false)
     }
 
-    /// Synchronously evaluate and confirm any deferred Metal solo tree-commit
-    /// arrays and dirty KV/index pool writes (used on turn close before
-    /// retaining a warm cache so a GPU execution failure invalidates reuse).
+    /// Synchronously evaluate and confirm any pending Metal tree-commit arrays
+    /// and dirty/submitted KV/index pool writes via checked GPU stream sync
+    /// (used on turn close, peer release/preemption, and tree entry so a GPU
+    /// execution failure quarantines owners and invalidates warm reuse).
     pub(in super::super) fn eval_pending_tree_commit(&mut self, ctx: &str) -> Result<()> {
         self.drain_pending_tree_commit(ctx, true)
     }
 
-    /// Synchronously evaluate and confirm any deferred Metal solo tree-commit
-    /// writes via checked GPU stream sync. On failure, synchronizes, discards
-    /// pending commit/pool-write state, and quarantines the owning sequence
-    /// (falling back to `default_owner` if unset) before returning the error.
+    /// Synchronously evaluate and confirm any pending Metal tree-commit writes
+    /// via checked GPU stream sync. On failure, synchronizes, discards pending
+    /// commit/pool-write state, and quarantines EVERY owning sequence in
+    /// [`Self::pending_tree_commit_owners`] (falling back to `default_owner` if
+    /// empty) before returning the error.
     pub(in super::super) fn eval_and_quarantine_pending_tree_commit(
         &mut self,
         default_owner: crate::transformer::paged_kv_cache_adapter::SeqId,
@@ -1947,21 +2010,69 @@ impl Decoder {
         if !self.has_pending_tree_commit() {
             return Ok(());
         }
-        let owner = self.pending_tree_commit_owner().unwrap_or(default_owner);
+        let owners = self.pending_tree_commit_owners().to_vec();
         if let Err(err) = self.eval_pending_tree_commit(ctx) {
             crate::array::synchronize();
             self.discard_pending_tree_commit();
-            self.mark_tree_commit_failed(owner, err.reason.clone());
+            if owners.is_empty() {
+                self.mark_tree_commit_failed(default_owner, err.reason.clone());
+            } else {
+                for owner in owners {
+                    self.mark_tree_commit_failed(owner, err.reason.clone());
+                }
+            }
             return Err(err);
         }
         Ok(())
     }
 
     fn drain_pending_tree_commit(&mut self, ctx: &str, sync_eval: bool) -> Result<()> {
+        if !sync_eval {
+            if !self.has_deferred_tree_commit_writes() {
+                return Ok(());
+            }
+            if self.has_deferred_tree_commit_pool_writes
+                && self.paged.as_ref().is_some_and(
+                    crate::transformer::paged_kv_cache_adapter::PagedKVCacheAdapter::is_gpu_sync_faulted,
+                )
+            {
+                return Err(Error::from_reason(format!(
+                    "paged KV adapter already hit a GPU sync fault before deferred tree commit in {ctx}"
+                )));
+            }
+            let pool_writes = if self.has_deferred_tree_commit_pool_writes {
+                self.paged
+                    .as_ref()
+                    .map(
+                        crate::transformer::paged_kv_cache_adapter::PagedKVCacheAdapter::pending_pool_write_arrays_for_eval,
+                    )
+                    .unwrap_or_default()
+            } else {
+                Vec::new()
+            };
+            let refs: Vec<&MxArray> = self
+                .pending_tree_commit_flush
+                .iter()
+                .chain(pool_writes.iter())
+                .collect();
+            if !refs.is_empty() {
+                MxArray::flush_graph_barrier_with_context(&refs, ctx)?;
+            }
+            self.pending_tree_commit_flush.clear();
+            if self.has_deferred_tree_commit_pool_writes {
+                self.has_deferred_tree_commit_pool_writes = false;
+                self.has_submitted_tree_commit_pool_writes = true;
+                if let Some(adapter) = self.paged.as_mut() {
+                    adapter.mark_pending_pool_writes_submitted();
+                }
+            }
+            return Ok(());
+        }
+
         if !self.has_pending_tree_commit() {
             return Ok(());
         }
-        if self.has_deferred_tree_commit_pool_writes
+        if (self.has_deferred_tree_commit_pool_writes || self.has_submitted_tree_commit_pool_writes)
             && self.paged.as_ref().is_some_and(
                 crate::transformer::paged_kv_cache_adapter::PagedKVCacheAdapter::is_gpu_sync_faulted,
             )
@@ -1986,22 +2097,17 @@ impl Decoder {
             .chain(pool_writes.iter())
             .collect();
         if !refs.is_empty() {
-            if sync_eval {
-                MxArray::eval_arrays_with_context(&refs, ctx)?;
-            } else {
-                MxArray::flush_graph_barrier_with_context(&refs, ctx)?;
-            }
+            MxArray::eval_arrays_with_context(&refs, ctx)?;
         }
-        if sync_eval {
-            // Follow `eval_arrays_with_context` with checked GPU stream sync:
-            // MLX's `array::wait()` skips `check_error()` if Metal's completion
-            // handler already signaled the event, whereas `synchronize()` runs
-            // `error_.check()` unconditionally so a failed GPU command buffer
-            // fails closed before `finalize_paged_turn` or peer release continues.
-            let sync_ctx = format!("{ctx}::sync");
-            crate::transformer::paged_kv_cache_adapter::synchronize_gpu_streams_checked(&sync_ctx)?;
-        }
-        self.clear_pending_tree_commit_submitted();
+        // Follow `eval_arrays_with_context` (or prior async submission) with
+        // checked GPU stream sync: MLX's `array::wait()` skips `check_error()`
+        // if Metal's completion handler already signaled the event, whereas
+        // `synchronize()` runs `error_.check()` unconditionally so a failed
+        // GPU command buffer fails closed before `finalize_paged_turn`, next
+        // wave, or peer release continues.
+        let sync_ctx = format!("{ctx}::sync");
+        crate::transformer::paged_kv_cache_adapter::synchronize_gpu_streams_checked(&sync_ctx)?;
+        self.clear_pending_tree_commit_confirmed();
         Ok(())
     }
 

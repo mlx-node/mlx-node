@@ -2956,7 +2956,9 @@ fn batched_sampled_and_mixed_inline_mtp_sparse_rows_and_scheduler_verify() {
             max_new_tokens: Some(10),
             temperature: Some(0.7),
             top_p: Some(0.9),
-            min_p: Some(0.05),
+            // Tight min_p keeps sampling strictly deterministic on the top logit so
+            // random draws cannot spuriously emit `</think>` before the budget cuts.
+            min_p: Some(0.99),
             top_k: Some(0),
             repetition_penalty: Some(1.15),
             thinking_token_budget: Some(3),

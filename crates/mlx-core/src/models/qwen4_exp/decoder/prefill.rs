@@ -2234,7 +2234,7 @@ impl Decoder {
                         if !flush.is_empty() {
                             MxArray::eval_arrays_with_context(&flush, "qwen4::prefill::pause")?;
                         }
-                        if metal_paced && !direct_identity {
+                        if metal_paced || direct_identity {
                             crate::array::memory::synchronize_checked(
                                 "qwen4::prefill::pause::sync",
                             )?;

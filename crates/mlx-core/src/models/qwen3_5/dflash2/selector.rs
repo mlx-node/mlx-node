@@ -98,19 +98,6 @@ pub enum SelectorPath {
     },
 }
 
-/// Compute lossless per-position draft confidence `q_max[pos] = max_k q[pos, k]`
-/// (`[L]` Float32, lazy on-device) directly from the temperature-scaled top-K
-/// candidate probabilities already produced by `sampled_path`.
-///
-/// Because `q_max` depends strictly on the draft distribution `q` and never on
-/// the drawn token at `pos`, conditioning speculative verification length on it
-/// preserves exact target sampling distribution (100% lossless) with zero extra
-/// vocabulary pass.
-#[inline]
-fn sampled_confidence_q_max(probs: &MxArray) -> Result<MxArray> {
-    probs.max(Some(&[-1]), Some(false))
-}
-
 /// The sampled predecessor walk on the device (Metal or CUDA): candidates
 /// `[1,L,K]` i32, scores `[L,K,K]` f32, one uniform per position drawn from
 /// `rng` on the host. `None` (CPU or contract miss) keeps the host walk.
@@ -392,11 +379,6 @@ impl CandidateSelector {
             && let Some(path) =
                 device_sampled_path(candidates, scores, effective_vocab, temperature, rng)
         {
-            if let Some(confidence) = confidence
-                && let SelectorPath::Sampled { ref rows, .. } = path
-            {
-                *confidence = Some(sampled_confidence_q_max(&rows.probs)?);
-            }
             return Ok((path, Vec::new()));
         }
 
@@ -558,17 +540,7 @@ impl CandidateSelector {
                 && let Some(path) =
                     device_sampled_path(cands_i, scores_i, effective_vocab, lane.temperature, *rng)
             {
-                let lane_res = (|| {
-                    let conf = if lane.want_confidence
-                        && let SelectorPath::Sampled { ref rows, .. } = path
-                    {
-                        Some(sampled_confidence_q_max(&rows.probs)?)
-                    } else {
-                        None
-                    };
-                    Ok((path, Vec::new(), conf))
-                })();
-                results[i] = Some(lane_res);
+                results[i] = Some(Ok((path, Vec::new(), None)));
             } else {
                 host_indices.push(i);
             }

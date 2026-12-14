@@ -2412,6 +2412,8 @@ pub(in super::super) struct DraftLane {
     /// Online Suffix Automaton (SAM) prompt/generation n-gram lookup index for
     /// scheduled solo verify trees and multi-lane waves (`MIN_MATCH = 3..64`).
     pub(in super::super) lookup_index: LookupIndex,
+    /// Cache-isolation domain (`cache_salt`) bound to `lookup_index`.
+    pub(in super::super) lookup_cache_salt: u64,
     /// Online calibration of SAM lookup vs DFlash2 draft acceptance.
     pub(in super::super) lookup_acceptance: LookupAcceptance,
     /// Previous multi-lane SAM lookup offer awaiting next-cycle calibration.
@@ -2434,6 +2436,7 @@ impl DraftLane {
             pending_taps: Vec::new(),
             pre_propose_rollback: None,
             lookup_index: LookupIndex::new(),
+            lookup_cache_salt: 0,
             lookup_acceptance: LookupAcceptance::new(),
             last_lookup_offer: None,
             last_q_max: None,
@@ -2633,6 +2636,8 @@ pub struct DraftSlot {
     solo_context: DFlash2ContextCache,
     /// Persistent SAM lookup index for non-scheduled / flat turns (`active_seq == None`).
     solo_lookup_index: LookupIndex,
+    /// Cache-isolation domain (`cache_salt`) bound to `solo_lookup_index`.
+    solo_lookup_cache_salt: u64,
     solo_seq: Option<SeqId>,
     /// Monotonic counter stamped onto `DraftLane::last_used_gen` for LRU idle SAM capping.
     sam_use_gen: u64,
@@ -2810,11 +2815,17 @@ impl DraftSlot {
         self.sam_use_gen
     }
 
-    /// If `seq`'s lane does not already hold a SAM matching a prefix of `history`,
-    /// move (`std::mem::take`) the longest matching warm SAM from an inactive peer
-    /// lane into `seq` (0 clones, 0 extra RAM).
-    pub(super) fn adopt_matching_idle_lookup(&mut self, seq: SeqId, history: &[u32]) {
-        adopt_matching_idle_lookup_in_lanes(&mut self.lanes, seq, history);
+    /// If `seq`'s lane does not already hold a SAM in `cache_salt` matching a
+    /// prefix of `history`, reset on salt change and move (`std::mem::take`) the
+    /// longest matching warm SAM from an inactive peer lane in the SAME
+    /// `cache_salt` domain into `seq` (0 clones, 0 extra RAM).
+    pub(super) fn adopt_matching_idle_lookup(
+        &mut self,
+        seq: SeqId,
+        history: &[u32],
+        cache_salt: u64,
+    ) {
+        adopt_matching_idle_lookup_in_lanes(&mut self.lanes, seq, history, cache_salt);
     }
 
     /// Keep at most [`MAX_WARM_IDLE_SAMS`] inactive lanes with non-zero SAM heap,
@@ -2851,20 +2862,25 @@ fn adopt_matching_idle_lookup_in_lanes(
     lanes: &mut std::collections::HashMap<SeqId, DraftLane>,
     seq: SeqId,
     history: &[u32],
+    cache_salt: u64,
 ) {
-    if history.is_empty() {
-        return;
-    }
-    let Some(target) = lanes.get(&seq) else {
+    let Some(target) = lanes.get_mut(&seq) else {
         return;
     };
-    if target.lookup_index.matches_prefix(history) {
+    if target.lookup_cache_salt != cache_salt {
+        target.lookup_index = LookupIndex::new();
+        target.lookup_cache_salt = cache_salt;
+    }
+    if history.is_empty() || target.lookup_index.matches_prefix(history) {
         return;
     }
     let donor = lanes
         .iter()
         .filter(|&(&peer, lane)| {
-            peer != seq && !lane.active_turn && lane.lookup_index.matches_prefix(history)
+            peer != seq
+                && !lane.active_turn
+                && lane.lookup_cache_salt == cache_salt
+                && lane.lookup_index.matches_prefix(history)
         })
         .max_by_key(|&(&peer, lane)| (lane.lookup_index.total_len(), lane.last_used_gen, peer))
         .map(|(&peer, _)| peer);
@@ -2876,6 +2892,7 @@ fn adopt_matching_idle_lookup_in_lanes(
         };
         if let Some(target_lane) = lanes.get_mut(&seq) {
             target_lane.lookup_index = adopted;
+            target_lane.lookup_cache_salt = cache_salt;
         }
     }
 }
@@ -2915,6 +2932,7 @@ impl super::super::Inner {
                 DRAFT_RING_GUARD_SLOTS,
             ),
             solo_lookup_index: LookupIndex::new(),
+            solo_lookup_cache_salt: 0,
             lanes: std::collections::HashMap::new(),
             last_seq: None,
             solo_seq: None,
@@ -3139,6 +3157,23 @@ impl super::super::Inner {
         }
     }
 
+    /// Resolve the active cache-isolation domain (`cache_salt`) for `seq`,
+    /// preferring the live paged request binding, then SSD-KV owner binding,
+    /// then request `params.cache_salt`, then `pending_turn_salt`, else `0`.
+    pub(super) fn resolved_seq_cache_salt(&self, seq: SeqId, param_salt: Option<u64>) -> u64 {
+        self.decoder
+            .paged
+            .as_ref()
+            .and_then(|adapter| adapter.request_cache_salt_for(seq))
+            .or_else(|| {
+                self.ssd_kv_owner
+                    .and_then(|(owner, salt)| (owner == seq).then_some(salt))
+            })
+            .or(param_salt)
+            .or_else(|| self.pending_turn_salt.get())
+            .unwrap_or(0)
+    }
+
     /// Reset `seq`'s draft context and pending taps on a cold prefill or
     /// prefix-mismatch reset while keeping `active_turn` and target taps intact.
     pub(in super::super) fn reset_draft_lane_context(&mut self, seq: SeqId) {
@@ -3153,6 +3188,7 @@ impl super::super::Inner {
             lane.pending_taps.clear();
             lane.pre_propose_rollback = None;
             lane.lookup_index = LookupIndex::new();
+            lane.lookup_cache_salt = 0;
             lane.last_lookup_offer = None;
             lane.last_q_max = None;
         }
@@ -3241,6 +3277,7 @@ impl super::super::Inner {
             slot.last_seq = None;
             slot.solo_context.reset();
             slot.solo_lookup_index = LookupIndex::new();
+            slot.solo_lookup_cache_salt = 0;
             slot.solo_seq = None;
             slot.exclusive_decode_checkpoint = None;
             slot.cost_model.clear_pending_verify();
@@ -3310,6 +3347,7 @@ impl super::super::Inner {
         let turn_salt = self.pending_turn_salt.get().unwrap_or(0);
         let in_chat_barrier = self.in_chat_barrier;
         let active_seq = self.active_seq;
+        let seq_salt = active_seq.map_or(turn_salt, |seq| self.resolved_seq_cache_salt(seq, None));
         let has_paged = self.decoder.paged.is_some();
         let exclusive_cp_seq = active_seq.filter(|&seq| {
             has_paged
@@ -3333,7 +3371,7 @@ impl super::super::Inner {
                 if !slot.lanes.contains_key(&seq) {
                     slot.lanes.insert(seq, DraftLane::new(&slot.model));
                 }
-                slot.adopt_matching_idle_lookup(seq, &self.decoder.history);
+                slot.adopt_matching_idle_lookup(seq, &self.decoder.history, seq_salt);
                 let lane = slot
                     .lanes
                     .entry(seq)
@@ -3353,9 +3391,12 @@ impl super::super::Inner {
                 }
                 (&mut lane.context, &mut lane.lookup_index)
             } else {
-                if slot.solo_seq != active_seq {
-                    slot.solo_context.reset();
+                if slot.solo_seq != active_seq || slot.solo_lookup_cache_salt != seq_salt {
+                    if slot.solo_seq != active_seq {
+                        slot.solo_context.reset();
+                    }
                     slot.solo_lookup_index = LookupIndex::new();
+                    slot.solo_lookup_cache_salt = seq_salt;
                     slot.solo_seq = active_seq;
                 }
                 (&mut slot.solo_context, &mut slot.solo_lookup_index)
@@ -3761,17 +3802,18 @@ impl super::super::Inner {
                 },
                 None => block,
             };
-            let calibrated_conf: Option<Vec<f32>> = if !use_static_rule && !has_override_conf {
-                block.confidence.as_ref().map(|raw| {
-                    let acc = slot.verify_budget.acceptance(!greedy);
-                    raw.iter()
-                        .enumerate()
-                        .map(|(pos, &q)| acc.estimate(q, pos))
-                        .collect()
-                })
-            } else {
-                None
-            };
+            let calibrated_conf: Option<Vec<f32>> =
+                if greedy && !use_static_rule && !has_override_conf {
+                    block.confidence.as_ref().map(|raw| {
+                        let acc = slot.verify_budget.acceptance(false);
+                        raw.iter()
+                            .enumerate()
+                            .map(|(pos, &q)| acc.estimate(q, pos))
+                            .collect()
+                    })
+                } else {
+                    None
+                };
             let conf_for_rule = calibrated_conf.as_deref().or(block.confidence.as_deref());
             let lane = slot
                 .lanes
@@ -3819,15 +3861,19 @@ impl super::super::Inner {
         if !greedy {
             lane.record.offer_count(row, anchor, offered_len);
         }
-        lane.last_q_max = raw_q_max.filter(|_| offered_len > 0).map(|mut q| {
-            q.truncate(offered_len);
-            LastQMaxOffer {
-                position: row,
-                anchor,
-                sampled: !greedy,
-                q_max: q,
-            }
-        });
+        lane.last_q_max = if greedy && offered_len > 0 {
+            raw_q_max.map(|mut q| {
+                q.truncate(offered_len);
+                LastQMaxOffer {
+                    position: row,
+                    anchor,
+                    sampled: false,
+                    q_max: q,
+                }
+            })
+        } else {
+            None
+        };
         if proposal.draft_ids.is_empty() {
             self.decoder
                 .weights
@@ -3851,17 +3897,20 @@ impl super::super::Inner {
         &mut self,
         requests: &mut [ScheduledProposalRequest<'_>],
     ) -> Vec<Result<DsparkProposal>> {
-        let pending_owner = self.decoder.pending_tree_commit_owner();
+        let pending_owners = self.decoder.pending_tree_commit_owners().to_vec();
         if let Err(err) = self
             .decoder
             .flush_pending_tree_commit("qwen4::draft::propose_batch")
         {
-            if let Some(owner_seq) = pending_owner {
-                // Quarantine only the failed owner so healthy lanes in this
+            if !pending_owners.is_empty() {
+                // Quarantine only the failed owners so healthy lanes in this
                 // wave continue proposing unaffected.
                 crate::array::synchronize();
                 self.decoder.discard_pending_tree_commit();
-                self.decoder.mark_tree_commit_failed(owner_seq, err.reason);
+                for owner_seq in pending_owners {
+                    self.decoder
+                        .mark_tree_commit_failed(owner_seq, err.reason.clone());
+                }
             } else {
                 return (0..requests.len())
                     .map(|_| Err(Error::from_reason(err.reason.clone())))
@@ -4183,6 +4232,7 @@ impl super::super::Inner {
                 continue;
             }
             let anchor = requests[idx].anchor;
+            let seq_salt = self.resolved_seq_cache_salt(seq, Some(requests[idx].params.cache_salt));
             let active_seq = self.active_seq;
             let decoder_history = self.decoder.history.as_slice();
             let rows = &self.rows;
@@ -4217,8 +4267,10 @@ impl super::super::Inner {
                     if let Some(offer) = lane.last_lookup_offer.take() {
                         observe_lookup_offer(&mut lane.lookup_acceptance, &offer, history, anchor);
                     }
-                    if !lane.lookup_index.matches_with_anchor(history, anchor) {
-                        slot.adopt_matching_idle_lookup(seq, history);
+                    if lane.lookup_cache_salt != seq_salt
+                        || !lane.lookup_index.matches_with_anchor(history, anchor)
+                    {
+                        slot.adopt_matching_idle_lookup(seq, history, seq_salt);
                     }
                     let lane = slot
                         .lanes
@@ -5186,7 +5238,7 @@ impl super::super::Inner {
                         anchor: req.anchor,
                         temperature,
                         device_path,
-                        want_confidence: e.rule,
+                        want_confidence: e.rule && e.greedy,
                     });
                     batch_rngs.push(req.rng);
                 }
@@ -6191,6 +6243,9 @@ impl super::super::Inner {
                         let calibrated_confs: Vec<Option<Vec<f32>>> = decoded_ok
                             .iter()
                             .map(|item| {
+                                if !item.greedy {
+                                    return None;
+                                }
                                 let raw_conf = match &item.payload {
                                     DecodedPayload::Adaptive { confidence, .. } => {
                                         confidence.as_deref()?
@@ -6198,7 +6253,7 @@ impl super::super::Inner {
                                     DecodedPayload::Fixed { .. } => return None,
                                 };
                                 let slot = self.draft.as_ref()?;
-                                let acc = slot.verify_budget.acceptance(!item.greedy);
+                                let acc = slot.verify_budget.acceptance(false);
                                 Some(
                                     raw_conf
                                         .iter()
@@ -6333,7 +6388,8 @@ impl super::super::Inner {
                                 if !item.greedy {
                                     item.lane.record.offer_count(item.pos, item.anchor, len);
                                 }
-                                item.lane.last_q_max = if item.pending_lookup_offer.is_none()
+                                item.lane.last_q_max = if item.greedy
+                                    && item.pending_lookup_offer.is_none()
                                     && len > 0
                                     && let Some(mut q) = raw_q_max
                                 {
@@ -6341,7 +6397,7 @@ impl super::super::Inner {
                                     Some(LastQMaxOffer {
                                         position: item.pos,
                                         anchor: item.anchor,
-                                        sampled: !item.greedy,
+                                        sampled: false,
                                         q_max: q,
                                     })
                                 } else {
@@ -6466,6 +6522,7 @@ impl super::super::Inner {
             slot.last_seq = None;
             slot.solo_context.reset();
             slot.solo_lookup_index = LookupIndex::new();
+            slot.solo_lookup_cache_salt = 0;
             slot.solo_seq = None;
             slot.exclusive_decode_checkpoint = None;
             slot.cost_model.clear_pending_verify();
@@ -6531,6 +6588,10 @@ impl crate::engine::dspark_turn::FlatDsparkBackend for super::super::Inner {
         let (prefill_tokens, cached_prefix_len) = if can_reuse {
             if let Some(slot) = self.draft.as_mut() {
                 slot.solo_context.clear_pre_propose_handles();
+                if slot.solo_lookup_cache_salt != params.cache_salt {
+                    slot.solo_lookup_index = LookupIndex::new();
+                    slot.solo_lookup_cache_salt = params.cache_salt;
+                }
                 slot.solo_seq = self.active_seq;
                 slot.lanes.clear();
                 slot.open_draft_turns.clear();
@@ -6548,6 +6609,7 @@ impl crate::engine::dspark_turn::FlatDsparkBackend for super::super::Inner {
             if let Some(slot) = self.draft.as_mut() {
                 slot.solo_context.reset();
                 slot.solo_lookup_index = LookupIndex::new();
+                slot.solo_lookup_cache_salt = params.cache_salt;
                 slot.solo_seq = self.active_seq;
                 slot.lanes.clear();
                 slot.open_draft_turns.clear();
@@ -6909,7 +6971,7 @@ mod sam_batch_tests {
         lanes.insert(2, lane2);
 
         // Adopt moves seq 1's warm SAM into seq 2 with zero clones / zero extra RAM.
-        adopt_matching_idle_lookup_in_lanes(&mut lanes, 2, &turn2_history);
+        adopt_matching_idle_lookup_in_lanes(&mut lanes, 2, &turn2_history, 0);
         assert_eq!(
             lanes[&2].lookup_index.tokens().as_ptr(),
             warm_ptr,
@@ -6980,5 +7042,52 @@ mod sam_batch_tests {
         // Active lane (seq 50) is never trimmed regardless of its generation.
         assert!(lanes[&50].lookup_index.heap_bytes() > 0);
         assert_eq!(lanes[&50].lookup_index.total_len(), hist.len());
+    }
+
+    #[test]
+    fn persistent_sam_cache_salt_isolates_cross_tenant_adoption_and_same_seq_reuse() {
+        let cfg = test_draft_config();
+        let mut lanes: std::collections::HashMap<SeqId, DraftLane> =
+            std::collections::HashMap::new();
+        let history: Vec<u32> = (100u32..500u32).collect();
+        let mut extended = history.clone();
+        extended.extend_from_slice(&[901, 902, 903]);
+
+        // Idle donor seq 1 belongs to tenant salt A (0xAAAA).
+        let mut donor_a = DraftLane::new_for_config(&cfg);
+        donor_a.active_turn = false;
+        donor_a.last_used_gen = 1;
+        donor_a.lookup_cache_salt = 0xAAAA;
+        donor_a.lookup_index.sync_history(&history);
+        let donor_a_ptr = donor_a.lookup_index.tokens().as_ptr();
+        lanes.insert(1, donor_a);
+
+        // New seq 2 belongs to tenant salt B (0xBBBB): MUST NOT adopt donor_a.
+        let mut lane_b = DraftLane::new_for_config(&cfg);
+        lane_b.active_turn = true;
+        lane_b.last_used_gen = 2;
+        lane_b.lookup_cache_salt = 0xBBBB;
+        lanes.insert(2, lane_b);
+        adopt_matching_idle_lookup_in_lanes(&mut lanes, 2, &extended, 0xBBBB);
+        assert!(
+            lanes[&2].lookup_index.is_empty(),
+            "cross-salt tenant MUST NOT adopt idle SAM from a different cache_salt"
+        );
+        assert_eq!(lanes[&2].lookup_cache_salt, 0xBBBB);
+        assert_eq!(
+            lanes[&1].lookup_index.tokens().as_ptr(),
+            donor_a_ptr,
+            "donor_a SAM must remain intact after rejected cross-salt adoption"
+        );
+
+        // Reusing the SAME SeqId (seq 1) under a different salt (0xCCCC) MUST reset
+        // seq 1's warm SAM even when history matches its old prefix (or is empty).
+        adopt_matching_idle_lookup_in_lanes(&mut lanes, 1, &extended, 0xCCCC);
+        assert!(
+            lanes[&1].lookup_index.is_empty(),
+            "same SeqId changing cache_salt MUST reset its warm SAM"
+        );
+        assert_eq!(lanes[&1].lookup_cache_salt, 0xCCCC);
+        assert_eq!(lanes[&1].lookup_index.heap_bytes(), 0);
     }
 }

@@ -1051,6 +1051,154 @@ fn lookup_index_cold_periodic_131k_caps_retained_capacity_at_pow2_tier() {
     );
 }
 
+#[test]
+fn lookup_index_multi_turn_over_128k_incremental_append_without_rebuild() {
+    // Turn 1 exceeds `MAX_WINDOW_TOKENS` (131,072), compacting to the trailing
+    // 131,072 tokens while preserving `total_len = 140,000`.
+    let turn1_len = LookupIndex::MAX_WINDOW_TOKENS + 8_928;
+    assert_eq!(turn1_len, 140_000);
+    let mut history: Vec<u32> = (0..turn1_len as u32)
+        .map(|i| (i.wrapping_mul(2654435761) >> 20) & 0x3FF)
+        .collect();
+    // Place a distinct repeating motif inside the trailing 128K window.
+    let motif = [960_001u32, 960_002, 960_003, 960_004, 960_005, 960_006];
+    let motif_pos = turn1_len - 4_096;
+    history[motif_pos..motif_pos + motif.len()].copy_from_slice(&motif);
+
+    let mut idx = LookupIndex::new();
+    idx.sync_history(&history);
+    assert_eq!(idx.total_len(), turn1_len);
+    assert_eq!(idx.len(), LookupIndex::MAX_WINDOW_TOKENS);
+    assert!(idx.matches_prefix(&history));
+
+    // Turn 2 adds 250 user tokens ending with `motif[..4]` (`len = 131,322 <= 196,608`
+    // rebuild threshold): `sync_history` MUST append only the 250 new tokens
+    // incrementally without resetting or rebuilding back down to `MAX_WINDOW_TOKENS`.
+    history.extend((0..246u32).map(|i| 20_000 + i));
+    history.extend_from_slice(&motif[..4]);
+    assert!(idx.matches_prefix(&history));
+    let len_before = idx.len();
+    idx.sync_history(&history);
+    assert_eq!(idx.total_len(), turn1_len + 250);
+    assert_eq!(
+        idx.len(),
+        len_before + 250,
+        "Turn 2 over 128K must append incrementally without rebuilding to MAX_WINDOW_TOKENS"
+    );
+    assert_eq!(idx.match_info().match_len, 4);
+    assert_eq!(idx.proposals(2), vec![960_005, 960_006]);
+
+    // Turn 3 via `sync_history_with_anchor` appends only the new suffix + anchor.
+    let mut turn3_hist = history.clone();
+    turn3_hist.extend((0..64u32).map(|i| 30_000 + i));
+    turn3_hist.extend_from_slice(&motif[..2]);
+    let turn3_anchor = motif[2];
+    let len_before_t3 = idx.len();
+    idx.sync_history_with_anchor(&turn3_hist, turn3_anchor);
+    assert_eq!(idx.total_len(), turn3_hist.len() + 1);
+    assert_eq!(idx.len(), len_before_t3 + 67);
+    assert_eq!(idx.match_info().match_len, 3);
+    // Most recent occurrence of `motif[..3]` is Turn 2's suffix followed by
+    // `motif[3]` and Turn 3's `30_000, 30_001` prefix, verifying incremental
+    // SAM continuity across both Turn 2 and Turn 3 without rebuilding.
+    assert_eq!(idx.proposals(3), vec![960_004, 30_000, 30_001]);
+}
+
+#[test]
+fn lookup_index_matches_prefix_rejects_head_mid_tail_collisions_and_truncation() {
+    let mut idx = LookupIndex::with_max_window(128);
+    let base: Vec<u32> = (0..200u32).map(|i| 1_000 + i).collect();
+
+    // Empty index never matches any history.
+    assert!(!idx.matches_prefix(&base));
+    assert!(!idx.matches_prefix(&[]));
+
+    idx.sync_history(&base);
+    // Compacted to trailing 128 tokens (`base[72..200]`).
+    assert_eq!(idx.total_len(), 200);
+    assert_eq!(idx.len(), 128);
+    let win_start = idx.total_len() - idx.len();
+    assert_eq!(win_start, 72);
+    assert!(idx.matches_prefix(&base));
+
+    // Extending `base` still matches.
+    let mut extended = base.clone();
+    extended.extend_from_slice(&[5_000, 5_001, 5_002]);
+    assert!(idx.matches_prefix(&extended));
+
+    // Shorter history (truncation) must be rejected.
+    assert!(!idx.matches_prefix(&base[..199]));
+
+    // 1. Tail collision: same last token (`base[199]`), same head & mid, but
+    //    different token inside the trailing 32-token span (`win_start + 128 - 10`).
+    let mut bad_tail = extended.clone();
+    bad_tail[win_start + 128 - 10] ^= 0xFFFF;
+    assert!(
+        !idx.matches_prefix(&bad_tail),
+        "must reject trailing-32 mismatch even when final token collides"
+    );
+
+    // 2. Leading-16 collision inside the cached window: same first token (`base[win_start]`)
+    //    and same final 32 tokens, but differs at `win_start + 7`.
+    let mut bad_head = extended.clone();
+    bad_head[win_start + 7] ^= 0xFFFF;
+    assert!(
+        !idx.matches_prefix(&bad_head),
+        "must reject leading-16 mismatch inside cached window"
+    );
+
+    // 3. Midpoint-16 collision: same leading 16 and same trailing 32, differs at midpoint.
+    let mid_idx = win_start + (128 - 16) / 2 + 4;
+    let mut bad_mid = extended.clone();
+    bad_mid[mid_idx] ^= 0xFFFF;
+    assert!(
+        !idx.matches_prefix(&bad_mid),
+        "must reject midpoint-16 mismatch even when head and tail match"
+    );
+
+    // 4. Interior single-token diff: head 16, midpoint 16, and tail 32 are all
+    //    identical, but a single token at offset 40 inside the cached window differs.
+    let interior_idx = win_start + 40;
+    let mut bad_interior = extended.clone();
+    bad_interior[interior_idx] ^= 0xFFFF;
+    assert!(
+        !idx.matches_prefix(&bad_interior),
+        "exact full-window verification must reject interior single-token diff at offset 40"
+    );
+
+    // `sync_history` must reset and rebuild on a midpoint-colliding conversation
+    // instead of keeping stale Turn-1 states.
+    let mut collided = extended.clone();
+    collided[mid_idx] = 888_888;
+    collided[mid_idx + 1] = 888_889;
+    collided[mid_idx + 2] = 888_890;
+    collided[mid_idx + 3] = 888_891;
+    let tail_len = collided.len();
+    collided[tail_len - 3..tail_len].copy_from_slice(&[888_888, 888_889, 888_890]);
+    idx.sync_history(&collided);
+    assert_eq!(idx.total_len(), collided.len());
+    assert_eq!(idx.proposals(1), vec![888_891]);
+
+    // `sync_history_with_anchor` must also reject same-length, same-anchor
+    // conversations that collide on window start, last history token, AND
+    // anchor, differing only at midpoint.
+    let anchor = *collided.last().unwrap();
+    let other_win_start = collided.len() - idx.len();
+    let other_mid = other_win_start + (idx.len() - 1 - 16) / 2 + 6;
+    let mut exact_collide = collided[..collided.len() - 1].to_vec();
+    // Overwrite the old motif at `mid_idx` (`888_891`) and place a new
+    // continuation (`777_780`) inside the midpoint window while keeping the
+    // exact same window start, final history tokens, and `anchor` (`888_890`).
+    exact_collide[mid_idx..mid_idx + 4].copy_from_slice(&[666_001, 666_002, 666_003, 666_004]);
+    exact_collide[other_mid..other_mid + 4].copy_from_slice(&[888_888, 888_889, 888_890, 777_780]);
+    assert_eq!(exact_collide[other_win_start], collided[other_win_start]);
+    assert_eq!(exact_collide.last(), collided[..collided.len() - 1].last());
+    assert!(!idx.matches_with_anchor(&exact_collide, anchor));
+    idx.sync_history_with_anchor(&exact_collide, anchor);
+    assert_eq!(idx.total_len(), collided.len());
+    assert_eq!(idx.proposals(1), vec![777_780]);
+}
+
 // --- LookupAcceptance & VerifyBudget tests ---
 
 #[test]

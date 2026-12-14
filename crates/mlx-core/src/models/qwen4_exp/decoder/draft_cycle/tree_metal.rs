@@ -2830,7 +2830,7 @@ impl Decoder {
         {
             self.pending_tree_commit_flush.extend(flush_arrays);
             self.has_deferred_tree_commit_pool_writes = true;
-            self.pending_tree_commit_seq = Some(seq);
+            self.record_pending_tree_commit_seqs(&[seq]);
         } else {
             // Flush PLE conv updates, index pool writes, and any KV compaction writes
             // in ONE barrier (no extra CPU sync or redundant pool-write barrier on Metal!).
@@ -2841,6 +2841,8 @@ impl Decoder {
                     crate::transformer::paged_kv_cache_adapter::PagedKVCacheAdapter::pending_pool_write_arrays_for_eval,
                 )
                 .unwrap_or_default();
+            let had_pool_writes =
+                self.has_deferred_tree_commit_pool_writes || !pool_writes.is_empty();
             let cap = self.pending_tree_commit_flush.len() + flush_arrays.len() + pool_writes.len();
             let mut all_refs: Vec<&MxArray> = Vec::with_capacity(cap);
             let mut seen: std::collections::HashSet<usize> =
@@ -2855,7 +2857,8 @@ impl Decoder {
                     all_refs.push(a);
                 }
             }
-            if !all_refs.is_empty() {
+            let submitted_any = !all_refs.is_empty();
+            if submitted_any {
                 MxArray::flush_graph_barrier_with_context(
                     &all_refs,
                     "qwen4::decoder::tree_commit",
@@ -2863,7 +2866,12 @@ impl Decoder {
             }
             self.pending_tree_commit_flush.clear();
             self.has_deferred_tree_commit_pool_writes = false;
-            self.pending_tree_commit_seq = None;
+            if had_pool_writes {
+                self.has_submitted_tree_commit_pool_writes = true;
+            }
+            if submitted_any || had_pool_writes {
+                self.record_pending_tree_commit_seqs(&[seq]);
+            }
             if let Some(adapter) = self.paged.as_mut() {
                 adapter.mark_pending_pool_writes_submitted();
             }
@@ -3075,7 +3083,7 @@ impl Decoder {
             let reason = format_abort_gdn_failure_reason(verify_error, &sync_res, gpu_sync_faulted);
             self.mark_tree_commit_failed(seq, reason);
         }
-        if self.pending_tree_commit_owner() == Some(seq) {
+        if self.pending_tree_commit_only_owner(seq) {
             self.discard_pending_tree_commit();
         }
         if let Some(adapter) = self.paged.as_mut() {
@@ -3235,7 +3243,8 @@ fn propose_solo_tree_metal_fused(
             "qwen4::solo_tree_propose_fused::sync",
         ) {
             Some(err)
-        } else if decoder.has_deferred_tree_commit_pool_writes
+        } else if (decoder.has_deferred_tree_commit_pool_writes
+            || decoder.has_submitted_tree_commit_pool_writes)
             && decoder.paged.as_ref().is_some_and(
                 crate::transformer::paged_kv_cache_adapter::PagedKVCacheAdapter::is_gpu_sync_faulted,
             )
@@ -3250,19 +3259,25 @@ fn propose_solo_tree_metal_fused(
         None
     };
     if let Some(err) = post_eval_err {
-        let owner = decoder.pending_tree_commit_owner().unwrap_or(seq);
+        let owners = decoder.pending_tree_commit_owners().to_vec();
         context.restore_pre_propose_handles();
         crate::array::synchronize();
         if let Some(adapter) = decoder.paged.as_mut() {
             adapter.discard_pending_pool_writes();
         }
         decoder.discard_pending_tree_commit();
-        decoder.mark_tree_commit_failed(owner, err.reason.clone());
+        if owners.is_empty() {
+            decoder.mark_tree_commit_failed(seq, err.reason.clone());
+        } else {
+            for owner in owners {
+                decoder.mark_tree_commit_failed(owner, err.reason.clone());
+            }
+        }
         return Err(err);
     }
-    // Clear deferred tree-commit state and mark pool writes submitted ONLY
+    // Clear pending tree-commit state and mark pool writes submitted ONLY
     // after both the fused eval AND checked GPU stream sync returned `Ok(())`.
-    decoder.clear_pending_tree_commit_submitted();
+    decoder.clear_pending_tree_commit_confirmed();
     let lattice = match draft.lattice_from_arrays(&cands, &scores, draft_slots) {
         Ok(lattice) => {
             context.clear_pre_propose_handles();
@@ -4267,6 +4282,7 @@ impl Inner {
             return Ok(None);
         }
 
+        let seq_salt = self.resolved_seq_cache_salt(req.seq_id, Some(req.params.cache_salt));
         let mut follow_dirty = false;
         let lookup = {
             let slot = self
@@ -4302,7 +4318,7 @@ impl Inner {
                 return Ok(None);
             }
             if lookup_enabled {
-                slot.adopt_matching_idle_lookup(req.seq_id, req.token_history);
+                slot.adopt_matching_idle_lookup(req.seq_id, req.token_history, seq_salt);
             }
             let lane = slot
                 .lanes
@@ -4875,7 +4891,7 @@ impl Inner {
             let reason = format_abort_gdn_failure_reason(verify_error, &sync_res, gpu_sync_faulted);
             self.decoder.mark_tree_commit_failed(seq, reason);
         }
-        if self.decoder.pending_tree_commit_owner() == Some(seq) {
+        if self.decoder.pending_tree_commit_only_owner(seq) {
             self.decoder.discard_pending_tree_commit();
         }
         if let Some(adapter) = self.decoder.paged.as_mut() {

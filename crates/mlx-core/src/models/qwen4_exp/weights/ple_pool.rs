@@ -930,6 +930,10 @@ pub struct PleRowCache {
     evictions: AtomicU64,
     /// Total raw quantized payload bytes evicted across CLOCK replacements and `evict_to`.
     evicted_bytes: AtomicU64,
+    /// Monotonic epoch bumped before every `evict_to` slab release so in-flight
+    /// background/inline lookups started prior to pressure eviction skip
+    /// re-allocating freed shard slabs.
+    admission_gen: AtomicU64,
     /// Optional shared `Store::lookup` telemetry sink for `residencyInfo()`.
     lookup_stats: Option<Arc<super::LookupStats>>,
 }
@@ -998,6 +1002,7 @@ impl PleRowCache {
             tables: RwLock::new(Vec::new()),
             evictions: AtomicU64::new(0),
             evicted_bytes: AtomicU64::new(0),
+            admission_gen: AtomicU64::new(0),
             lookup_stats,
         }
     }
@@ -1012,6 +1017,7 @@ impl PleRowCache {
             tables: RwLock::new(Vec::new()),
             evictions: AtomicU64::new(0),
             evicted_bytes: AtomicU64::new(0),
+            admission_gen: AtomicU64::new(0),
             lookup_stats: None,
         }
     }
@@ -1047,8 +1053,17 @@ impl PleRowCache {
             tables: RwLock::new(Vec::new()),
             evictions: AtomicU64::new(0),
             evicted_bytes: AtomicU64::new(0),
+            admission_gen: AtomicU64::new(0),
             lookup_stats,
         }
+    }
+
+    /// Current cache admission epoch, bumped before every `evict_to` slab
+    /// release so in-flight lookups started before pressure eviction skip
+    /// re-allocating freed shard slabs.
+    #[inline]
+    pub fn admission_gen(&self) -> u64 {
+        self.admission_gen.load(Ordering::Acquire)
     }
 
     #[inline]
@@ -1339,7 +1354,27 @@ impl PleRowCache {
         src: &[u8],
         hot: bool,
     ) -> u64 {
+        self.insert_raw_with_ref_if_gen(table_id, row_id, src, hot, None)
+    }
+
+    /// Like [`Self::insert_raw_with_ref`], skipping admission (before allocating
+    /// any shard slab) when `expected_gen` is `Some(g)` and `evict_to` has
+    /// advanced [`Self::admission_gen`] past `g`.
+    #[inline]
+    pub(crate) fn insert_raw_with_ref_if_gen(
+        &self,
+        table_id: u32,
+        row_id: usize,
+        src: &[u8],
+        hot: bool,
+        expected_gen: Option<u64>,
+    ) -> u64 {
         if table_id == 0 || !self.is_enabled() {
+            return 0;
+        }
+        if let Some(expected) = expected_gen
+            && self.admission_gen.load(Ordering::Acquire) != expected
+        {
             return 0;
         }
         let Ok(row_u32) = u32::try_from(row_id) else {
@@ -1349,6 +1384,11 @@ impl PleRowCache {
         let mut shard = self.shards[shard_idx]
             .write()
             .unwrap_or_else(|e| e.into_inner());
+        if let Some(expected) = expected_gen
+            && self.admission_gen.load(Ordering::Acquire) != expected
+        {
+            return 0;
+        }
         if src.len() != shard.row_bytes {
             return 0;
         }
@@ -1448,6 +1488,24 @@ impl PleRowCache {
         }
     }
 
+    /// Like [`Self::insert_with_ref`], skipping slab allocation and insertion if
+    /// `evict_to` advanced [`Self::admission_gen`] past `expected_gen`.
+    #[inline]
+    pub fn insert_with_ref_if_gen(
+        &self,
+        table_id: u32,
+        row_id: usize,
+        src: &[u8],
+        hot: bool,
+        expected_gen: u64,
+    ) {
+        let evicted_bytes =
+            self.insert_raw_with_ref_if_gen(table_id, row_id, src, hot, Some(expected_gen));
+        if evicted_bytes > 0 {
+            self.record_evictions(1, evicted_bytes);
+        }
+    }
+
     /// Insert one raw quantized row into its shard/set with cold (`hot = false`)
     /// CLOCK-safe admission.
     #[inline]
@@ -1488,6 +1546,7 @@ impl PleRowCache {
             return 0;
         }
         if target_bytes == 0 {
+            self.admission_gen.fetch_add(1, Ordering::AcqRel);
             let mut freed = 0usize;
             let mut evicted_rows = 0u64;
             let mut evicted_bytes = 0u64;
@@ -1510,6 +1569,7 @@ impl PleRowCache {
         if current <= target_bytes {
             return 0;
         }
+        self.admission_gen.fetch_add(1, Ordering::AcqRel);
         for shard in &self.shards {
             if current <= target_bytes {
                 break;
@@ -2484,6 +2544,7 @@ struct DecodeJob {
     format: InlinePleFormat,
     width: usize,
     row_bytes: usize,
+    admission_gen: u64,
     tasks: Vec<DecodeTask>,
     total_units: usize,
     out_ptr: *mut u16,
@@ -2761,6 +2822,7 @@ impl Drop for PleDecodeHandle {
 /// Replaceable generation-tagged background prefetch job.
 struct PrefetchJob {
     generation: u64,
+    admission_gen: u64,
     file: Arc<File>,
     table: TableIdentity,
     table_id: u32,
@@ -3142,6 +3204,18 @@ impl PlePool {
             .get_decoded(table_id, row_id, format, dst)
     }
 
+    /// Total heap bytes currently allocated across the pool's [`PleRowCache`] slabs.
+    #[inline]
+    pub fn row_cache_resident_bytes(&self) -> usize {
+        self.shared.row_cache.resident_bytes()
+    }
+
+    /// Current [`PleRowCache`] admission epoch (`evict_to` increments it).
+    #[inline]
+    pub fn row_cache_admission_gen(&self) -> u64 {
+        self.shared.row_cache.admission_gen()
+    }
+
     /// Insert one raw quantized row into the pool's [`PleRowCache`] with explicit
     /// hot/cold CLOCK admission.
     #[inline]
@@ -3149,6 +3223,22 @@ impl PlePool {
         self.shared
             .row_cache
             .insert_with_ref(table_id, row_id, src, hot);
+    }
+
+    /// Like [`Self::row_cache_insert_with_ref`], skipping admission if `evict_to`
+    /// bumped [`Self::row_cache_admission_gen`] past `expected_gen`.
+    #[inline]
+    pub fn row_cache_insert_with_ref_if_gen(
+        &self,
+        table_id: u32,
+        row_id: usize,
+        src: &[u8],
+        hot: bool,
+        expected_gen: u64,
+    ) {
+        self.shared
+            .row_cache
+            .insert_with_ref_if_gen(table_id, row_id, src, hot, expected_gen);
     }
 
     /// Insert one raw quantized row into the pool's [`PleRowCache`] with cold
@@ -3159,21 +3249,33 @@ impl PlePool {
     }
 
     /// Release cached PLE rows under memory pressure down to `target_bytes`
-    /// (`0` frees all [`PleRowCache`] slabs, drops [`AnchorCache`], and drains
-    /// recycled BF16 output buffers).
+    /// (`0` cancels active prefetch, drops [`AnchorCache`], frees all
+    /// [`PleRowCache`] slabs, and drains recycled BF16 output buffers).
     pub fn evict_to(&self, target_bytes: usize) -> usize {
-        let mut freed = self.shared.row_cache.evict_to(target_bytes);
         if target_bytes == 0 {
-            if let Some(old) = self
-                .shared
-                .anchor_cache
-                .write()
-                .unwrap_or_else(|e| e.into_inner())
-                .take()
+            // Hold `state` across prefetch cancellation, generation bump, and
+            // `anchor_cache` clear (strict lock order `state -> anchor_cache`)
+            // so a finishing prefetch worker can neither keep reading disk nor
+            // re-publish a stale `AnchorCache` snapshot after `evict_to(0)`.
+            let mut freed = 0usize;
             {
-                freed =
-                    freed.saturating_add(old.data.len().saturating_mul(std::mem::size_of::<u16>()));
+                let mut state = self.shared.state.lock().unwrap_or_else(|e| e.into_inner());
+                if let Some(old) = state.prefetch.take() {
+                    old.cancelled.store(true, Ordering::Release);
+                }
+                state.prefetch_gen = state.prefetch_gen.wrapping_add(1);
+                if let Some(old) = self
+                    .shared
+                    .anchor_cache
+                    .write()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .take()
+                {
+                    freed = freed
+                        .saturating_add(old.data.len().saturating_mul(std::mem::size_of::<u16>()));
+                }
             }
+            freed = freed.saturating_add(self.shared.row_cache.evict_to(0));
             let drained: Vec<Vec<u16>> = {
                 let mut recycled = self
                     .shared
@@ -3186,8 +3288,9 @@ impl PlePool {
                 freed =
                     freed.saturating_add(buf.capacity().saturating_mul(std::mem::size_of::<u16>()));
             }
+            return freed;
         }
-        freed
+        self.shared.row_cache.evict_to(target_bytes)
     }
 
     /// Snapshot the current [`AnchorCache`] (`Arc::clone` under read lock,
@@ -3255,8 +3358,10 @@ impl PlePool {
         };
 
         let table_id = self.shared.row_cache.register_table(&table);
+        let admission_gen = self.shared.row_cache.admission_gen();
         let job = Arc::new(PrefetchJob {
             generation,
+            admission_gen,
             file,
             table,
             table_id,
@@ -3327,6 +3432,7 @@ impl PlePool {
             .anchor_cache_snapshot()
             .filter(|c| c.matches_table(&table));
         let table_id = self.shared.row_cache.register_table(&table);
+        let admission_gen = self.shared.row_cache.admission_gen();
         let width = table.width;
         let insert_hot = matches!(priority, PleDecodePriority::Decode);
 
@@ -3368,6 +3474,7 @@ impl PlePool {
                 format: table.format,
                 width,
                 row_bytes: table.row_bytes,
+                admission_gen,
                 tasks: Vec::new(),
                 total_units: 0,
                 out_ptr,
@@ -3539,6 +3646,7 @@ impl PlePool {
             format: table.format,
             width: table.width,
             row_bytes: table.row_bytes,
+            admission_gen,
             tasks,
             total_units: n_spans,
             out_ptr,
@@ -3668,6 +3776,7 @@ impl PlePool {
             format,
             width,
             row_bytes,
+            admission_gen: 0,
             tasks,
             total_units: num_chunks,
             out_ptr,
@@ -3907,8 +4016,13 @@ fn execute_file_spans(
                     };
                     job.format.decode_row(raw, dst);
                     if table_id != 0 {
-                        let eb =
-                            row_cache.insert_raw_with_ref(table_id, task.row_id, raw, insert_hot);
+                        let eb = row_cache.insert_raw_with_ref_if_gen(
+                            table_id,
+                            task.row_id,
+                            raw,
+                            insert_hot,
+                            Some(job.admission_gen),
+                        );
                         if eb > 0 {
                             span_evicted_rows += 1;
                             span_evicted_bytes += eb;
@@ -4379,7 +4493,10 @@ fn run_prefetch_chunk(job: &PrefetchJob, shared: &PoolShared, span_buf: &mut Vec
         // `cancelled || has_urgent` before every span claim so urgent requests
         // preempt immediately without skipping any unread suffix.
         for _ in 0..PREFETCH_WARM_CHUNK_SPANS {
-            if job.cancelled.load(Ordering::Acquire) || shared.has_urgent.load(Ordering::Acquire) {
+            if job.cancelled.load(Ordering::Acquire)
+                || shared.has_urgent.load(Ordering::Acquire)
+                || shared.row_cache.admission_gen() != job.admission_gen
+            {
                 return;
             }
             let span_idx = job.next_span.fetch_add(1, Ordering::Relaxed);
@@ -4415,6 +4532,7 @@ fn run_prefetch_chunk(job: &PrefetchJob, shared: &PoolShared, span_buf: &mut Vec
                 for &row_id in span_rows {
                     if job.cancelled.load(Ordering::Acquire)
                         || shared.has_urgent.load(Ordering::Acquire)
+                        || shared.row_cache.admission_gen() != job.admission_gen
                     {
                         if span_evicted_rows > 0 {
                             shared
@@ -4429,9 +4547,13 @@ fn run_prefetch_chunk(job: &PrefetchJob, shared: &PoolShared, span_buf: &mut Vec
                     let off = job.table.table_offset + (row_id as u64) * (row_bytes as u64);
                     let rel = (off - span.start_off) as usize;
                     let raw = &read_buf[rel..rel + row_bytes];
-                    let eb = shared
-                        .row_cache
-                        .insert_raw_with_ref(job.table_id, row_id, raw, false);
+                    let eb = shared.row_cache.insert_raw_with_ref_if_gen(
+                        job.table_id,
+                        row_id,
+                        raw,
+                        false,
+                        Some(job.admission_gen),
+                    );
                     if eb > 0 {
                         span_evicted_rows += 1;
                         span_evicted_bytes += eb;
@@ -4517,9 +4639,13 @@ fn run_prefetch_chunk(job: &PrefetchJob, shared: &PoolShared, span_buf: &mut Vec
                 unsafe { std::slice::from_raw_parts_mut(job.out_ptr.add(idx * width), width) };
             job.table.format.decode_row(raw, dst);
             if job.table_id != 0 {
-                let eb = shared
-                    .row_cache
-                    .insert_raw_with_ref(job.table_id, row_id, raw, false);
+                let eb = shared.row_cache.insert_raw_with_ref_if_gen(
+                    job.table_id,
+                    row_id,
+                    raw,
+                    false,
+                    Some(job.admission_gen),
+                );
                 if eb > 0 {
                     span_evicted_rows += 1;
                     span_evicted_bytes += eb;
@@ -4552,7 +4678,10 @@ fn run_prefetch_chunk(job: &PrefetchJob, shared: &PoolShared, span_buf: &mut Vec
         // reversed) so a superseded prefetch can never overwrite a newer
         // decoded snapshot.
         let state = shared.state.lock().unwrap_or_else(|e| e.into_inner());
-        if !state.stop && state.prefetch_gen == job.generation {
+        if !state.stop
+            && !job.cancelled.load(Ordering::Acquire)
+            && state.prefetch_gen == job.generation
+        {
             *shared
                 .anchor_cache
                 .write()

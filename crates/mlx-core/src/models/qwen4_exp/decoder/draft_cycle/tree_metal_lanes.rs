@@ -731,11 +731,16 @@ impl Decoder {
             )));
         }
 
-        if let Some(owner) = self.pending_tree_commit_owner() {
-            self.eval_and_quarantine_pending_tree_commit(
-                owner,
+        if self.has_pending_tree_commit()
+            && let Err(err) = self.eval_and_quarantine_pending_tree_commit(
+                lanes[0].seq,
                 "qwen4::decoder::verify_lanes_tree_entry",
-            )?;
+            )
+        {
+            for lane in lanes.iter() {
+                self.check_tree_commit_failed(lane.seq)?;
+            }
+            let _ = err;
         }
 
         self.rotary_tables.get_mut().clear();
@@ -3110,16 +3115,19 @@ impl Inner {
             .unwrap_or(0);
 
         self.in_decode_pass(|inner| {
-            // Flush any deferred solo Metal tree commit cleanly before entering
-            // the multi-lane wave.
-            if let Some(owner) = inner.decoder.pending_tree_commit_owner() {
-                inner.decoder.eval_and_quarantine_pending_tree_commit(
-                    owner,
+            // Confirm any prior pending Metal tree commit (solo deferred or
+            // prior multi-lane async commit) cleanly via checked GPU sync
+            // before entering this multi-lane wave.
+            if inner.decoder.has_pending_tree_commit()
+                && let Err(err) = inner.decoder.eval_and_quarantine_pending_tree_commit(
+                    lanes[0].seq_id,
                     "qwen4::decoder::multi_lane_tree_entry",
-                )?;
+                )
+            {
                 for req in lanes.iter() {
                     inner.decoder.check_tree_commit_failed(req.seq_id)?;
                 }
+                let _ = err;
             }
 
             // 1. Drain active taps + batch-sync DFlash2 contexts + sync SAM lookup.
@@ -3128,6 +3136,10 @@ impl Inner {
                     inner.drain_active_taps_to_lane(req.seq_id);
                 }
             }
+            let lane_salts: Vec<u64> = lanes
+                .iter()
+                .map(|req| inner.resolved_seq_cache_salt(req.seq_id, Some(req.params.cache_salt)))
+                .collect();
             let (draft_model, tree_fixed_max_nodes, lookup_enabled) = {
                 let slot = inner.draft.as_mut().ok_or_else(|| {
                     Error::from_reason("Qwen4 scheduled multi-lane Metal tree missing draft slot")
@@ -3238,7 +3250,7 @@ impl Inner {
                 }
 
                 let lookup_on = slot.lookup_enabled && metal_tree_lookup_enabled();
-                for req in lanes.iter() {
+                for (idx, req) in lanes.iter().enumerate() {
                     if !req.speculative {
                         continue;
                     }
@@ -3263,7 +3275,11 @@ impl Inner {
                         return Ok(None);
                     }
                     if lookup_on {
-                        slot.adopt_matching_idle_lookup(req.seq_id, req.token_history);
+                        slot.adopt_matching_idle_lookup(
+                            req.seq_id,
+                            req.token_history,
+                            lane_salts[idx],
+                        );
                         let Some(lane) = slot.lanes.get_mut(&req.seq_id) else {
                             return Ok(None);
                         };
@@ -4589,7 +4605,7 @@ impl Inner {
                 //    compaction pool writes + non-eager taps) asynchronously FIRST
                 //    so GPU begins executing immediately and a draft error can never
                 //    fail already-committed target turns.
-                let target_flush_res = (|| -> Result<()> {
+                let target_flush_res = (|| -> Result<(bool, bool)> {
                     let pool_writes = inner
                         .decoder
                         .paged
@@ -4598,7 +4614,9 @@ impl Inner {
                             crate::transformer::paged_kv_cache_adapter::PagedKVCacheAdapter::pending_pool_write_arrays_for_eval,
                         )
                         .unwrap_or_default();
-                    let cap = target_flush_arrays.len() + pool_writes.len() + non_eager_taps.len() * 8;
+                    let had_pool_writes = !pool_writes.is_empty();
+                    let cap =
+                        target_flush_arrays.len() + pool_writes.len() + non_eager_taps.len() * 8;
                     let mut target_refs: Vec<&MxArray> = Vec::with_capacity(cap);
                     let mut seen: HashSet<usize> = HashSet::with_capacity(cap);
                     for a in target_flush_arrays.iter().chain(pool_writes.iter()) {
@@ -4613,7 +4631,8 @@ impl Inner {
                             }
                         }
                     }
-                    if !target_refs.is_empty() {
+                    let submitted_any = !target_refs.is_empty();
+                    if submitted_any {
                         MxArray::flush_graph_barrier_with_context(
                             &target_refs,
                             "qwen4::draft::commit_multi_lane_tree_metal",
@@ -4622,14 +4641,32 @@ impl Inner {
                     if let Some(adapter) = inner.decoder.paged.as_mut() {
                         adapter.mark_pending_pool_writes_submitted();
                     }
-                    Ok(())
+                    Ok((submitted_any, had_pool_writes))
                 })();
-                if let Err(err) = target_flush_res {
-                    crate::array::synchronize();
-                    if let Some(adapter) = inner.decoder.paged.as_mut() {
-                        adapter.discard_pending_pool_writes();
+                match target_flush_res {
+                    Ok((submitted_any, had_pool_writes)) => {
+                        if submitted_any || had_pool_writes {
+                            inner
+                                .decoder
+                                .record_pending_tree_commit_seqs(&committed_seqs);
+                            if had_pool_writes {
+                                inner.decoder.has_submitted_tree_commit_pool_writes = true;
+                            }
+                        }
                     }
-                    return Err(err);
+                    Err(err) => {
+                        crate::array::synchronize();
+                        if let Some(adapter) = inner.decoder.paged.as_mut() {
+                            adapter.discard_pending_pool_writes();
+                        }
+                        inner.decoder.discard_pending_tree_commit();
+                        for &seq_id in &committed_seqs {
+                            inner
+                                .decoder
+                                .mark_tree_commit_failed(seq_id, err.reason.clone());
+                        }
+                        return Err(err);
+                    }
                 }
 
                 // 2. Track D3-C Stage-A eager DFlash2 context append: fuse +
@@ -4640,6 +4677,7 @@ impl Inner {
                 if !eager_ready.is_empty()
                     && let Some(slot) = inner.draft.as_mut()
                 {
+                    let decoder = &mut inner.decoder;
                     let model = Arc::clone(&slot.model);
                     let mut extracted: Vec<(
                         SeqId,
@@ -4696,7 +4734,50 @@ impl Inner {
                                     lane.context.collect_arrays(&mut draft_flush);
                                 }
                                 if let Err(err) = submit_eager_draft_flush_metal(&draft_flush) {
-                                    crate::array::synchronize();
+                                    // NEVER run unchecked `crate::array::synchronize()`
+                                    // before confirming the already-submitted async target
+                                    // commit above, or it would swallow Metal's one-shot
+                                    // stream error for committed target turns.
+                                    match crate::transformer::paged_kv_cache_adapter::synchronize_gpu_streams_checked(
+                                        "qwen4::draft::eager_flush_err_sync",
+                                    ) {
+                                        Ok(()) => {
+                                            if !decoder.has_deferred_tree_commit_writes() {
+                                                if decoder.has_submitted_tree_commit_pool_writes
+                                                    && decoder.paged.as_ref().is_some_and(
+                                                        crate::transformer::paged_kv_cache_adapter::PagedKVCacheAdapter::is_gpu_sync_faulted,
+                                                    )
+                                                {
+                                                    let owners = decoder
+                                                        .pending_tree_commit_owners()
+                                                        .to_vec();
+                                                    decoder.discard_pending_tree_commit();
+                                                    for owner in owners {
+                                                        decoder.mark_tree_commit_failed(
+                                                            owner,
+                                                            "paged KV adapter hit a GPU sync fault during multi-lane tree commit".to_string(),
+                                                        );
+                                                    }
+                                                } else {
+                                                    decoder
+                                                        .clear_pending_tree_commit_confirmed();
+                                                }
+                                            }
+                                        }
+                                        Err(sync_err) => {
+                                            let owners = decoder
+                                                .pending_tree_commit_owners()
+                                                .to_vec();
+                                            crate::array::synchronize();
+                                            decoder.discard_pending_tree_commit();
+                                            for owner in owners {
+                                                decoder.mark_tree_commit_failed(
+                                                    owner,
+                                                    sync_err.reason.clone(),
+                                                );
+                                            }
+                                        }
+                                    }
                                     return Err(err);
                                 }
                                 Ok(())

@@ -4976,6 +4976,7 @@ fn cold_placeholder_safety_guard_non_preemptible_media_lane_and_exclusive_drain_
                     executed_greedy_epilogue_batch: 0,
                     rows_alloc_evicted: 0,
                     prefill_wall_micros: 0,
+                    prefill_io_wait_micros: 0,
                     decode_wall_micros: 0,
                 })
             }

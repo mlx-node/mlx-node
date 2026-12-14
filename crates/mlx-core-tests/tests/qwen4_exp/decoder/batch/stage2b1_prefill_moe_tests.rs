@@ -371,6 +371,37 @@ fn direct_identity_prefill_skips_ple_flush_when_pinned_and_skips_cadence_when_me
         Decoder::resumable_prefill_window_layers(true, 120.0, 48, 2048, 96_000),
         8
     );
+    // Metal generous pass budgets (`>= 150 ms`, e.g. 180 ms default) keep
+    // 8-layer pacing windows up to 128K (`deep_pos_cutoff = 131_072`), while
+    // dropping to 4 layers at/above 131_072 for >2K chunks.
+    assert_eq!(
+        Decoder::resumable_prefill_window_layers(true, 180.0, 48, 4096, 32_768),
+        8
+    );
+    assert_eq!(
+        Decoder::resumable_prefill_window_layers(true, 180.0, 48, 4096, 131_071),
+        8
+    );
+    assert_eq!(
+        Decoder::resumable_prefill_window_layers(true, 180.0, 48, 4096, 131_072),
+        4
+    );
+    assert_eq!(
+        Decoder::resumable_prefill_window_layers(true, 150.0, 48, 4096, 131_071),
+        8
+    );
+    assert_eq!(
+        Decoder::resumable_prefill_window_layers(true, 150.0, 48, 4096, 131_072),
+        4
+    );
+    assert_eq!(
+        Decoder::resumable_prefill_window_layers(true, 149.9, 48, 4096, 32_768),
+        4
+    );
+    assert_eq!(
+        Decoder::resumable_prefill_window_layers(true, 180.0, 48, 2048, 200_000),
+        8
+    );
 }
 
 #[test]

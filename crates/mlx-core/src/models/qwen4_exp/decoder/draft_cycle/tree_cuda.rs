@@ -1055,6 +1055,7 @@ impl super::super::super::Inner {
         self.in_decode_pass(|inner| {
             inner.activate_paged_seq(seq_id)?;
             inner.drain_active_taps_to_lane(seq_id);
+            let seq_salt = inner.resolved_seq_cache_salt(seq_id, Some(req.params.cache_salt));
             let (draft_model, tree_fixed_max_nodes, lookup_enabled) = {
                 let slot = inner.draft.as_mut().ok_or_else(|| {
                     Error::from_reason("Qwen4 scheduled solo tree missing draft slot")
@@ -1080,7 +1081,7 @@ impl super::super::super::Inner {
                     return Ok(None);
                 }
                 if slot.lookup_enabled {
-                    slot.adopt_matching_idle_lookup(seq_id, token_history);
+                    slot.adopt_matching_idle_lookup(seq_id, token_history, seq_salt);
                     let lane = slot.lanes.get_mut(&seq_id).ok_or_else(|| {
                         Error::from_reason("Qwen4 scheduled solo tree missing draft lane")
                     })?;
@@ -1815,6 +1816,10 @@ impl super::super::super::Inner {
                     inner.drain_active_taps_to_lane(req.seq_id);
                 }
             }
+            let lane_salts: Vec<u64> = lanes
+                .iter()
+                .map(|req| inner.resolved_seq_cache_salt(req.seq_id, Some(req.params.cache_salt)))
+                .collect();
             let (draft_model, tree_fixed_max_nodes, lookup_enabled) = {
                 let slot = inner.draft.as_mut().ok_or_else(|| {
                     Error::from_reason("Qwen4 scheduled multi-lane tree missing draft slot")
@@ -1927,7 +1932,7 @@ impl super::super::super::Inner {
 
                 // Catch up any remaining speculative lanes via solo `follow_history`
                 // and sync each speculative lane's SAM lookup index.
-                for req in lanes.iter() {
+                for (idx, req) in lanes.iter().enumerate() {
                     if !req.speculative {
                         continue;
                     }
@@ -1953,7 +1958,11 @@ impl super::super::super::Inner {
                         return Ok(None);
                     }
                     if slot.lookup_enabled {
-                        slot.adopt_matching_idle_lookup(req.seq_id, req.token_history);
+                        slot.adopt_matching_idle_lookup(
+                            req.seq_id,
+                            req.token_history,
+                            lane_salts[idx],
+                        );
                         let Some(lane) = slot.lanes.get_mut(&req.seq_id) else {
                             return Ok(None);
                         };

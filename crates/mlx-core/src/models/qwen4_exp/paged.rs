@@ -598,27 +598,49 @@ impl PagedBackend for Inner {
         }
         let mut keep_reuse = reuse;
         let mut promote_reuse = reuse;
-        if let Err(err) = self.decoder.check_tree_commit_failed(seq).and_then(|()| {
-            self.decoder
-                .eval_pending_tree_commit("qwen4::decoder::finalize_paged_turn")
-        }) {
+        let mut invalidate_seq = false;
+        if let Err(err) = self.decoder.check_tree_commit_failed(seq) {
             tracing::warn!(
                 target: "mlx_core::qwen4_exp::prefix",
                 seq,
                 error = %err,
-                "failed to flush pending Metal tree commit on turn close; invalidating warm cache for seq"
+                "quarantined Metal tree commit failure on turn close; invalidating warm cache for seq"
             );
-            self.decoder.clear_tree_commit_failed(seq);
-            crate::array::synchronize();
-            if self.decoder.pending_tree_commit_owner() == Some(seq)
-                || self.decoder.pending_tree_commit_owner().is_none()
+            invalidate_seq = true;
+        }
+        if self.decoder.has_pending_tree_commit() {
+            let owners = self.decoder.pending_tree_commit_owners().to_vec();
+            if let Err(err) = self
+                .decoder
+                .eval_pending_tree_commit("qwen4::decoder::finalize_paged_turn")
             {
+                tracing::warn!(
+                    target: "mlx_core::qwen4_exp::prefix",
+                    seq,
+                    owners = ?owners,
+                    error = %err,
+                    "failed to confirm pending Metal tree commit on turn close; quarantining peers and invalidating failed owners"
+                );
+                crate::array::synchronize();
+                self.decoder.discard_pending_tree_commit();
+                for &owner in &owners {
+                    if owner != seq {
+                        self.decoder
+                            .mark_tree_commit_failed(owner, err.reason.clone());
+                    }
+                }
+                if owners.is_empty() || owners.contains(&seq) {
+                    invalidate_seq = true;
+                }
+            }
+        }
+        self.decoder.clear_tree_commit_failed(seq);
+        if invalidate_seq {
+            if self.decoder.pending_tree_commit_only_owner(seq) {
                 self.decoder.discard_pending_tree_commit();
             }
             keep_reuse = false;
             promote_reuse = false;
-        } else {
-            self.decoder.clear_tree_commit_failed(seq);
         }
         if keep_reuse {
             if let Err(err) = self.decoder.settle_cuda_pending_gdn() {
@@ -790,19 +812,37 @@ impl PagedBackend for Inner {
         self.abort_scheduled_solo_verify_tree_metal(seq);
         self.abort_scheduled_multi_lane_verify_tree_impl(&[seq]);
         self.abort_scheduled_multi_lane_verify_tree_metal(&[seq]);
-        if self.decoder.pending_tree_commit_owner() == Some(seq) {
+        if self.decoder.pending_tree_commit_only_owner(seq) {
             if self
                 .decoder
                 .flush_pending_tree_commit("qwen4::decoder::abort_paged_turn")
                 .is_err()
             {
                 crate::array::synchronize();
-                self.decoder.discard_pending_tree_commit();
             }
+            self.decoder.discard_pending_tree_commit();
         } else if self.decoder.has_pending_tree_commit() {
-            let _ = self
+            let owners = self.decoder.pending_tree_commit_owners().to_vec();
+            if let Err(err) = self
                 .decoder
-                .eval_pending_tree_commit("qwen4::decoder::abort_paged_turn");
+                .eval_pending_tree_commit("qwen4::decoder::abort_paged_turn")
+            {
+                tracing::warn!(
+                    target: "mlx_core::qwen4_exp::prefix",
+                    seq,
+                    owners = ?owners,
+                    error = %err,
+                    "live peer's pending Metal tree commit failed during abort_paged_turn; quarantining surviving peers"
+                );
+                crate::array::synchronize();
+                self.decoder.discard_pending_tree_commit();
+                for owner_seq in owners {
+                    if owner_seq != seq {
+                        self.decoder
+                            .mark_tree_commit_failed(owner_seq, err.reason.clone());
+                    }
+                }
+            }
         }
         self.decoder.clear_tree_commit_failed(seq);
         self.discard_bf16_decode_checkpoint(seq);
@@ -2456,7 +2496,7 @@ impl Inner {
             && !self.open_turns.contains(&id)
             && !self.active_scheduled_seqs.contains(&id)
             && !self.prefill_runs.contains_key(&id)
-            && self.decoder.pending_tree_commit_owner() != Some(id)
+            && !self.decoder.pending_tree_commit_owns(id)
             && !self.ssd_kv_owner.is_some_and(|(s, _)| s == id)
     }
 
@@ -2513,17 +2553,17 @@ impl Inner {
             // runs unchecked `Stream::synchronize()` (which would swallow a Metal
             // execution error). Same eval-and-quarantine pattern as
             // `release_scheduled_cache`.
-            if self.decoder.pending_tree_commit_owner() == Some(victim) {
+            if self.decoder.pending_tree_commit_only_owner(victim) {
                 if self
                     .decoder
                     .flush_pending_tree_commit("qwen4::decoder::evict_idle_row")
                     .is_err()
                 {
                     crate::array::synchronize();
-                    self.decoder.discard_pending_tree_commit();
                 }
+                self.decoder.discard_pending_tree_commit();
             } else if self.decoder.has_pending_tree_commit() {
-                let owner = self.decoder.pending_tree_commit_owner();
+                let owners = self.decoder.pending_tree_commit_owners().to_vec();
                 if let Err(err) = self
                     .decoder
                     .eval_pending_tree_commit("qwen4::decoder::evict_idle_row")
@@ -2531,14 +2571,17 @@ impl Inner {
                     tracing::warn!(
                         target: "mlx_core::qwen4_exp::prefix",
                         victim,
-                        owner = ?owner,
+                        owners = ?owners,
                         error = %err,
-                        "live owner's deferred Metal tree commit failed during idle row eviction; quarantining owner and continuing eviction"
+                        "live owner's pending Metal tree commit failed during idle row eviction; quarantining surviving owners and continuing eviction"
                     );
                     crate::array::synchronize();
                     self.decoder.discard_pending_tree_commit();
-                    if let Some(owner_seq) = owner {
-                        self.decoder.mark_tree_commit_failed(owner_seq, err.reason);
+                    for owner_seq in owners {
+                        if owner_seq != victim {
+                            self.decoder
+                                .mark_tree_commit_failed(owner_seq, err.reason.clone());
+                        }
                     }
                 }
             }
@@ -3250,7 +3293,7 @@ impl Inner {
             // failed buffers/pool writes so dirty handles never leak, and allow
             // parking to proceed so switching to a healthy peer never blames
             // that peer for the outgoing owner's failure.
-            let owner = self.decoder.pending_tree_commit_owner().unwrap_or(seq);
+            let owners = self.decoder.pending_tree_commit_owners().to_vec();
             if let Err(err) = self
                 .decoder
                 .flush_pending_tree_commit("qwen4::decoder::park_row")
@@ -3258,13 +3301,20 @@ impl Inner {
                 tracing::warn!(
                     target: "mlx_core::qwen4_exp::prefix",
                     seq,
-                    owner,
+                    owners = ?owners,
                     error = %err,
-                    "deferred Metal tree commit flush failed while parking sequence; quarantining owner and discarding failed writes"
+                    "deferred Metal tree commit flush failed while parking sequence; quarantining owners and discarding failed writes"
                 );
                 crate::array::synchronize();
                 self.decoder.discard_pending_tree_commit();
-                self.decoder.mark_tree_commit_failed(owner, err.reason);
+                if owners.is_empty() {
+                    self.decoder.mark_tree_commit_failed(seq, err.reason);
+                } else {
+                    for owner in owners {
+                        self.decoder
+                            .mark_tree_commit_failed(owner, err.reason.clone());
+                    }
+                }
             }
             self.drain_active_taps_to_lane(seq);
             let state = self.take_active_state(seq);
@@ -3276,18 +3326,29 @@ impl Inner {
         let switched = self.active_seq != Some(seq);
         if switched {
             self.park_row()?;
-            let pending_owner = self.decoder.pending_tree_commit_owner();
+            let pending_owners = self.decoder.pending_tree_commit_owners().to_vec();
             if let Err(err) = self
                 .decoder
                 .flush_pending_tree_commit("qwen4::decoder::activate_row")
             {
-                if let Some(owner) = pending_owner
-                    && owner != seq
-                {
+                if !pending_owners.is_empty() && !pending_owners.contains(&seq) {
                     crate::array::synchronize();
                     self.decoder.discard_pending_tree_commit();
-                    self.decoder.mark_tree_commit_failed(owner, err.reason);
+                    for owner in pending_owners {
+                        self.decoder
+                            .mark_tree_commit_failed(owner, err.reason.clone());
+                    }
                 } else {
+                    if pending_owners.contains(&seq) {
+                        crate::array::synchronize();
+                        self.decoder.discard_pending_tree_commit();
+                        for owner in pending_owners {
+                            if owner != seq {
+                                self.decoder
+                                    .mark_tree_commit_failed(owner, err.reason.clone());
+                            }
+                        }
+                    }
                     return Err(err);
                 }
             }
@@ -5647,7 +5708,7 @@ impl HybridSchedulerBackend for Inner {
         // `release_scheduled_cache`, `preempt_scheduled_cache`,
         // `release_scheduled_recurrent_for`, and `abort_paged_turn`.
         if !self.prefix_states.decode_tracks.contains_key(&seq)
-            && self.decoder.pending_tree_commit_owner() != Some(seq)
+            && !self.decoder.pending_tree_commit_owns(seq)
         {
             self.close_prefix_turn(seq);
         }
@@ -6848,23 +6909,24 @@ impl HybridSchedulerBackend for Inner {
         self.abort_scheduled_solo_verify_tree_metal(seq);
         self.abort_scheduled_multi_lane_verify_tree_impl(&[seq]);
         self.abort_scheduled_multi_lane_verify_tree_metal(&[seq]);
-        if self.decoder.pending_tree_commit_owner() == Some(seq) {
+        if self.decoder.pending_tree_commit_only_owner(seq) {
             if self
                 .decoder
                 .flush_pending_tree_commit("qwen4::decoder::release_cache")
                 .is_err()
             {
                 crate::array::synchronize();
-                self.decoder.discard_pending_tree_commit();
             }
+            self.decoder.discard_pending_tree_commit();
         } else if self.decoder.has_pending_tree_commit() {
-            // A live peer owns the deferred commit: synchronously evaluate and
-            // run checked GPU stream sync BEFORE `drain_paged_writes_before_release`
-            // runs unchecked `Stream::synchronize()` (which would swallow a Metal
-            // execution error). If the owner's commit fails, quarantine ONLY that
-            // owner by `SeqId`, drop its failed buffers after sync, and still
-            // release `seq`'s own block table so healthy peers continue unaffected.
-            let owner = self.decoder.pending_tree_commit_owner();
+            // A live peer owns (or shares) the pending commit: synchronously
+            // evaluate and run checked GPU stream sync BEFORE
+            // `drain_paged_writes_before_release` runs unchecked
+            // `Stream::synchronize()` (which would swallow a Metal execution
+            // error). If the commit fails, quarantine every surviving owner by
+            // `SeqId`, drop failed buffers after sync, and still release `seq`'s
+            // own block table so healthy peers continue unaffected.
+            let owners = self.decoder.pending_tree_commit_owners().to_vec();
             if let Err(err) = self
                 .decoder
                 .eval_pending_tree_commit("qwen4::decoder::release_cache")
@@ -6872,14 +6934,17 @@ impl HybridSchedulerBackend for Inner {
                 tracing::warn!(
                     target: "mlx_core::qwen4_exp::prefix",
                     seq,
-                    owner = ?owner,
+                    owners = ?owners,
                     error = %err,
-                    "live owner's deferred Metal tree commit failed during peer cache release; quarantining owner and releasing peer"
+                    "live owner's pending Metal tree commit failed during peer cache release; quarantining surviving owners and releasing peer"
                 );
                 crate::array::synchronize();
                 self.decoder.discard_pending_tree_commit();
-                if let Some(owner_seq) = owner {
-                    self.decoder.mark_tree_commit_failed(owner_seq, err.reason);
+                for owner_seq in owners {
+                    if owner_seq != seq {
+                        self.decoder
+                            .mark_tree_commit_failed(owner_seq, err.reason.clone());
+                    }
                 }
             }
         }
@@ -6937,22 +7002,23 @@ impl HybridSchedulerBackend for Inner {
         self.abort_scheduled_solo_verify_tree_metal(seq);
         self.abort_scheduled_multi_lane_verify_tree_impl(&[seq]);
         self.abort_scheduled_multi_lane_verify_tree_metal(&[seq]);
-        if self.decoder.pending_tree_commit_owner() == Some(seq) {
+        if self.decoder.pending_tree_commit_only_owner(seq) {
             if self
                 .decoder
                 .flush_pending_tree_commit("qwen4::decoder::preempt_cache")
                 .is_err()
             {
                 crate::array::synchronize();
-                self.decoder.discard_pending_tree_commit();
             }
+            self.decoder.discard_pending_tree_commit();
         } else if self.decoder.has_pending_tree_commit() {
-            // Live peer owns the deferred commit: synchronously confirm completion
-            // BEFORE `drain_paged_writes_before_release` can swallow a Metal error.
-            // If the owner's commit fails, quarantine ONLY that owner by `SeqId`,
-            // drop its failed buffers after sync, and still release the preemption
-            // victim's block table so memory-pressure preemption never strands it.
-            let owner = self.decoder.pending_tree_commit_owner();
+            // Live peer owns (or shares) the pending commit: synchronously
+            // confirm completion BEFORE `drain_paged_writes_before_release` can
+            // swallow a Metal error. If the commit fails, quarantine every
+            // surviving owner by `SeqId`, drop failed buffers after sync, and
+            // still release the preemption victim's block table so memory-
+            // pressure preemption never strands it.
+            let owners = self.decoder.pending_tree_commit_owners().to_vec();
             if let Err(err) = self
                 .decoder
                 .eval_pending_tree_commit("qwen4::decoder::preempt_cache")
@@ -6960,14 +7026,17 @@ impl HybridSchedulerBackend for Inner {
                 tracing::warn!(
                     target: "mlx_core::qwen4_exp::prefix",
                     seq,
-                    owner = ?owner,
+                    owners = ?owners,
                     error = %err,
-                    "live owner's deferred Metal tree commit failed during peer preemption; quarantining owner and releasing victim"
+                    "live owner's pending Metal tree commit failed during peer preemption; quarantining surviving owners and releasing victim"
                 );
                 crate::array::synchronize();
                 self.decoder.discard_pending_tree_commit();
-                if let Some(owner_seq) = owner {
-                    self.decoder.mark_tree_commit_failed(owner_seq, err.reason);
+                for owner_seq in owners {
+                    if owner_seq != seq {
+                        self.decoder
+                            .mark_tree_commit_failed(owner_seq, err.reason.clone());
+                    }
                 }
             }
         }
@@ -7011,16 +7080,47 @@ impl HybridSchedulerBackend for Inner {
         self.abort_scheduled_solo_verify_tree_metal(seq);
         self.abort_scheduled_multi_lane_verify_tree_impl(&[seq]);
         self.abort_scheduled_multi_lane_verify_tree_metal(&[seq]);
-        // Only flush/discard a deferred Metal tree commit when `seq` itself owns
-        // it; evicting a parked peer must NEVER drop an active sequence's writes.
-        if self.decoder.pending_tree_commit_owner() == Some(seq)
-            && self
+        // Only flush/discard a pending Metal tree commit when `seq` is its SOLE
+        // owner; if `self.active_seq == Some(seq)` and a surviving peer owns or
+        // shares a pending commit, confirm and quarantine surviving peers BEFORE
+        // `self.decoder.reset()` discards `pending_tree_commit_seqs`.
+        if self.decoder.pending_tree_commit_only_owner(seq) {
+            if self
                 .decoder
                 .flush_pending_tree_commit("qwen4::decoder::release_recurrent")
                 .is_err()
-        {
-            crate::array::synchronize();
+            {
+                crate::array::synchronize();
+            }
             self.decoder.discard_pending_tree_commit();
+        } else if self.active_seq == Some(seq)
+            && self
+                .decoder
+                .pending_tree_commit_owners()
+                .iter()
+                .any(|&owner| owner != seq)
+        {
+            let owners = self.decoder.pending_tree_commit_owners().to_vec();
+            if let Err(err) = self
+                .decoder
+                .eval_pending_tree_commit("qwen4::decoder::release_recurrent")
+            {
+                tracing::warn!(
+                    target: "mlx_core::qwen4_exp::prefix",
+                    seq,
+                    owners = ?owners,
+                    error = %err,
+                    "live peer's pending Metal tree commit failed during active recurrent release; quarantining surviving peers"
+                );
+                crate::array::synchronize();
+                self.decoder.discard_pending_tree_commit();
+                for owner_seq in owners {
+                    if owner_seq != seq {
+                        self.decoder
+                            .mark_tree_commit_failed(owner_seq, err.reason.clone());
+                    }
+                }
+            }
         }
         self.decoder.clear_tree_commit_failed(seq);
         self.discard_bf16_decode_checkpoint(seq);

@@ -2150,6 +2150,7 @@ impl Store {
         let row_cache_tid = pool
             .as_ref()
             .map_or(0, |p| p.register_row_cache_table(&table));
+        let row_cache_gen = pool.as_ref().map_or(0, |p| p.row_cache_admission_gen());
         let row_bytes = table.row_bytes;
         let shape = [ids.len() as i64, width as i64];
         let insert_hot = ids.len() <= super::ple_pool::PLE_PREFILL_CACHE_INSERT_MAX_MISSES;
@@ -2191,7 +2192,13 @@ impl Store {
                 if row_cache_tid != 0
                     && let Some(p) = pool.as_deref()
                 {
-                    p.row_cache_insert_with_ref(row_cache_tid, row_id, raw_buf, insert_hot);
+                    p.row_cache_insert_with_ref_if_gen(
+                        row_cache_tid,
+                        row_id,
+                        raw_buf,
+                        insert_hot,
+                        row_cache_gen,
+                    );
                 }
             }
             Ok(inline_misses)

@@ -171,27 +171,16 @@ impl LookupIndex {
 
     #[inline]
     fn matches_window(cached: &[u32], window: &[u32]) -> bool {
-        let len = cached.len();
-        if len == 0 || len != window.len() {
-            return false;
-        }
-        let tail_n = len.min(32);
-        if cached[len - tail_n..] != window[len - tail_n..] {
-            return false;
-        }
-        let head_n = len.min(16);
-        if cached[..head_n] != window[..head_n] {
-            return false;
-        }
-        let mid_n = len.min(16);
-        let mid_start = (len - mid_n) / 2;
-        cached[mid_start..mid_start + mid_n] == window[mid_start..mid_start + mid_n]
+        !cached.is_empty()
+            && cached.len() == window.len()
+            && cached[cached.len() - 1] == window[window.len() - 1]
+            && cached == window
     }
 
     /// Return `true` when this index is non-empty, `self.total_len <= history.len()`,
-    /// and its cached trailing window matches `history[win_start..self.total_len]`
-    /// on the trailing `min(len, 32)`, leading `min(len, 16)`, and midpoint
-    /// `min(len, 16)` tokens.
+    /// and its cached trailing window equals `history[win_start..self.total_len]`
+    /// token-for-token (O(1) fast-reject on the trailing token, exact full-window
+    /// equality over `<= MAX_WINDOW_TOKENS`).
     pub fn matches_prefix(&self, history: &[u32]) -> bool {
         let len = self.tokens.len();
         if len == 0 || self.total_len > history.len() {
@@ -204,8 +193,8 @@ impl LookupIndex {
     }
 
     /// Return `true` when this index already represents `history ++ [anchor]`
-    /// (same logical length, matching trailing `anchor`, and window agreement
-    /// across leading/midpoint/trailing spans of the cached `history` window).
+    /// (same logical length, matching trailing `anchor`, and exact full-window
+    /// equality across the cached `history` window).
     pub fn matches_with_anchor(&self, history: &[u32], anchor: u32) -> bool {
         let expected_len = history.len().saturating_add(1);
         if self.total_len != expected_len || self.tokens.last().copied() != Some(anchor) {

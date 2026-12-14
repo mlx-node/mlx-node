@@ -4675,6 +4675,7 @@ impl<P> StepExecutor<P> for BlockEveryRow {
             executed_greedy_epilogue_batch: 0,
             rows_alloc_evicted: 0,
             prefill_wall_micros: 0,
+            prefill_io_wait_micros: 0,
             decode_wall_micros: 0,
         })
     }
@@ -4728,6 +4729,7 @@ impl<P> StepExecutor<P> for RunEveryRow {
             executed_greedy_epilogue_batch: 0,
             rows_alloc_evicted: 0,
             prefill_wall_micros: 0,
+            prefill_io_wait_micros: 0,
             decode_wall_micros: 0,
         })
     }
@@ -6213,6 +6215,7 @@ impl<P> StepExecutor<ScheduledTurn<P>> for OneRowOutOfMemory {
             executed_greedy_epilogue_batch: 0,
             rows_alloc_evicted: 0,
             prefill_wall_micros: 0,
+            prefill_io_wait_micros: 0,
             decode_wall_micros: 0,
         })
     }
