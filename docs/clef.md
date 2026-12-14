@@ -7,15 +7,16 @@ in one backbone pass. They are exposed separately from chat models.
 ## Clef-2
 
 Choose **Clef-2 (35B-A3B)** on the **Models** page or under **System One → Decide**
-to install a pre-quantized GGUF build from
-[`Brooooooklyn/Clef-2-GGUF`](https://huggingface.co/Brooooooklyn/Clef-2-GGUF):
+to install the macOS `UD-Q6_K` GGUF build from
+[`Brooooooklyn/Clef-2-GGUF`](https://huggingface.co/Brooooooklyn/Clef-2-GGUF) or the RTX/DGX Spark `NVFP4-MXFP8` build from
+[`Brooooooklyn/Clef-2-NVFP4-MXFP8`](https://huggingface.co/Brooooooklyn/Clef-2-NVFP4-MXFP8):
 
-| Build        | Size    | Folder                | Memory floor                                | Notes                                            |
-| ------------ | ------- | --------------------- | ------------------------------------------- | ------------------------------------------------ |
-| `UD-Q6_K`    | 51.1 GB | `clef-2-gguf-ud-q6_k` | 64 GiB RAM (plus 32 GiB+ CUDA on non-macOS) | Recommended · Q8_0 Engram streams from SSD       |
-| `UD-Q4_K_XL` | 36.8 GB | `clef-2-gguf`         | 32 GiB RAM (plus 32 GiB+ CUDA on non-macOS) | 14.4 GB smaller · IQ4_NL Engram streams from SSD |
+| Build         | Size    | Folder                | Platform & memory floor             | Notes                                                         |
+| ------------- | ------- | --------------------- | ----------------------------------- | ------------------------------------------------------------- |
+| `UD-Q6_K`     | 51.1 GB | `clef-2-gguf-ud-q6_k` | macOS · 64 GiB RAM                  | Q8_0 Engram streams from SSD · Vision and joint head included |
+| `NVFP4-MXFP8` | 45.3 GB | `clef-2-nvfp4-mxfp8`  | RTX/DGX Spark · 32 GiB unified CUDA | MXFP8 dense + NVFP4 experts · FP8 Engram streams from SSD     |
 
-Both builds bundle the split 2-shard GGUF weights, `mmproj-BF16.gguf`,
+The `UD-Q6_K` build bundles the split 2-shard GGUF weights, `mmproj-BF16.gguf`,
 `joint_head.safetensors`, `joint_head_config.json`, `config.json`,
 `tokenizer_config.json`, `tiktoken.model`, and the processor configs in one
 repo. To install from the CLI instead of the app:
@@ -27,9 +28,6 @@ mlx download model -m Brooooooklyn/Clef-2-GGUF \
   --glob '*processor_config.json' \
   --output models/clef-2-gguf-ud-q6_k
 ```
-
-Replace `UD-Q6_K` with `UD-Q4_K_XL` and `--output models/clef-2-gguf` for the
-smaller build.
 
 You can also download the upstream BF16 checkpoint directly with
 `mlx download model -m Cloudflare/clef-2 --output models/clef-2`. Keep the 33
@@ -153,13 +151,13 @@ The Models page and System One offer:
   as a smaller download. The Q4_K_M number above (0.08, outside the gate) is
   for the 9B, CLEF Flash; there is no Q4_K_M measurement of the 27B, and the
   current uploads have not been measured.
-- **Clef-2 (35B-A3B)** from `Brooooooklyn/Clef-2-GGUF` (`UD-Q6_K`, 51.1 GB,
-  recommended at 64 GiB+ RAM; `UD-Q4_K_XL`, 36.8 GB, from 32 GiB RAM; both
-  require 32 GiB+ CUDA on non-macOS hosts). Unlike CLEF and CLEF Flash, each
-  Clef-2 build downloads its split 2-shard GGUF together with `mmproj-BF16.gguf`,
-  `joint_head.safetensors`, `joint_head_config.json`, `config.json`,
-  `tokenizer_config.json`, `tiktoken.model`, and the processor configs from the
-  same repository.
+- **Clef-2 (35B-A3B)** from `Brooooooklyn/Clef-2-GGUF` on macOS (`UD-Q6_K`,
+  51.1 GB, 64 GiB+ RAM) and `Brooooooklyn/Clef-2-NVFP4-MXFP8` on RTX/DGX Spark
+  (`NVFP4-MXFP8`, 45.3 GB, 32 GiB+ unified CUDA). Unlike CLEF and CLEF Flash,
+  the `UD-Q6_K` build downloads its split 2-shard GGUF together with
+  `mmproj-BF16.gguf`, `joint_head.safetensors`, `joint_head_config.json`,
+  `config.json`, `tokenizer_config.json`, `tiktoken.model`, and the processor
+  configs from the same repository.
 
 The app install path is covered by tests with small fixture files only; no
 install of the real weights through the app was run. See

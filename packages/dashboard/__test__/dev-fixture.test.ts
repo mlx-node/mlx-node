@@ -363,7 +363,7 @@ describe('dev fixture content for the manage pages', () => {
   });
 
   it('holds one catalog slug with a GGUF folder that Update can adopt', () => {
-    const builds = catalogWithState(fixturePaths(readonlyHome).modelsDir).flatMap((item) => item.builds);
+    const builds = catalogWithState(fixturePaths(readonlyHome).modelsDir, 'darwin').flatMap((item) => item.builds);
     const build = builds.find((item) => item.slug === CATALOG_UPDATE.slug);
     expect(build).toMatchObject({ present: false, installed: false, blockedByForeignDir: true });
     expect(build?.blocker).toMatchObject({ kind: 'directory', fileCount: 4, truncated: false, holdsModel: true });
@@ -401,7 +401,7 @@ describe('dev fixture content for the manage pages', () => {
 
   it('holds one catalog model that Locate made from a folder on another disk, with links inside the home', () => {
     const modelsDir = fixturePaths(twiceHome).modelsDir;
-    const build = catalogWithState(modelsDir)
+    const build = catalogWithState(modelsDir, 'darwin')
       .flatMap((item) => item.builds)
       .find((item) => item.slug === CATALOG_LOCATED.slug);
     const source = realpathSync(join(twiceHome, CATALOG_LOCATED.source));

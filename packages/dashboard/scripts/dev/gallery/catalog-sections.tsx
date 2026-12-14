@@ -122,12 +122,12 @@ const FLASH_NEXT = build({
   slug: 'qwen3.8-flash-next-gguf',
 });
 const CLAIRIC_FLASH = build({
-  id: 'UD-Q4_K_XL',
+  id: 'UD-Q6_K',
   hfRepo: 'Brooooooklyn/Clairic-Flash-GGUF',
-  sizeGb: 7.6,
+  sizeGb: 10.2,
   source: 'GGUF',
   included: 'Vision and Clair head included',
-  slug: 'clairic-flash-gguf',
+  slug: 'clairic-flash-gguf-ud-q6_k',
 });
 
 function qwen(builds: [CatalogBuildItem, CatalogBuildItem], draft = DRAFT): CatalogItem {
@@ -219,7 +219,7 @@ const FILE: CatalogBlocker = { ...LEFTOVER, kind: 'file', sizeBytes: 4096, names
 const LOCKED: CatalogBlocker = { ...LEFTOVER, fileCount: 0, sizeBytes: 0, names: [], truncated: true, locked: true };
 /** The server's sentence of an Update plan that a cleanup solves. */
 const REFUSED_UPDATE =
-  '"Clairic-Flash-UD-Q4_K_XL.gguf" in "clairic-flash-gguf" is not the catalog file. Its size is different. Move it out of the folder, then use Update again. Update then downloads the catalog file (6,429,716,416 bytes).';
+  '"Clairic-Flash-UD-Q6_K.gguf" in "clairic-flash-gguf-ud-q6_k" is not the catalog file. Its size is different. Move it out of the folder, then use Update again. Update then downloads the catalog file (8,987,439,040 bytes).';
 
 const PLAN: AdoptPlanResponse = {
   repo: CLAIRIC_FLASH.hfRepo,
@@ -227,7 +227,7 @@ const PLAN: AdoptPlanResponse = {
   token: 'a1'.repeat(32),
   revision: 'b'.repeat(40),
   assetsRevision: 'c'.repeat(40),
-  check: { count: 3, bytes: 7_611_143_561 },
+  check: { count: 3, bytes: 10_170_629_468 },
   download: { count: 6, bytes: 12_800_000 },
   other: { count: 1, bytes: 1765, names: ['README.md'] },
 };

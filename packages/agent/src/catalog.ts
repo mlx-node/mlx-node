@@ -81,11 +81,17 @@ export interface CatalogBuild {
   /** What comes with the weights, for the extras line. */
   included?: string;
   /**
-   * Only on a build whose repository an earlier build of the catalog already installs: the tail of its folder name
-   * ({@link catalogBuildSlug}). Written here, never derived from the order of builds, so moving a build inside its
-   * entry never moves a folder.
+   * Only on a build whose repository an earlier build of the catalog already installs (or historically installed via
+   * {@link retiredIds}): the tail of its folder name ({@link catalogBuildSlug}). Written here, never derived from the
+   * order of builds, so moving a build inside its entry never moves a folder.
    */
   folderSuffix?: string;
+  /**
+   * Build IDs previously shipped from {@link hfRepo} that are no longer offered (e.g. `['UD-Q4_K_XL']` after moving
+   * to `UD-Q6_K`). Folders whose GGUF weights name one of these retired builds neither spoof this build's
+   * `present`/`installed` state nor get silently overwritten.
+   */
+  retiredIds?: readonly string[];
   /**
    * Platforms where this specific build is supported (absent means every platform supported by the entry).
    * Non-matching platforms omit this build from {@link visibleCatalog}, {@link visibleSystemOneCatalog},
@@ -511,13 +517,16 @@ export const MODEL_CATALOG: readonly CatalogEntry[] = [
     category: 'systemone',
     builds: [
       {
-        id: 'UD-Q4_K_XL',
+        id: 'UD-Q6_K',
         hfRepo: 'Brooooooklyn/Clairic-Flash-GGUF',
-        globs: ['*UD-Q4_K_XL*', ...CLAIRIC_SIDECARS],
+        globs: ['*UD-Q6_K.gguf', ...CLAIRIC_SIDECARS],
         assetsRepo: 'Cloudflare/clairic-flash',
-        sizeGb: 7.6,
+        sizeGb: 10.2,
         source: 'GGUF',
         included: 'Vision and Clair head included',
+        folderSuffix: 'ud-q6_k',
+        retiredIds: ['UD-Q4_K_XL'],
+        platforms: ['darwin'],
       },
       {
         // RTX/DGX Spark unified-memory CUDA exclusive: early FFN layers in NVFP4 (+ pow2 lift)
@@ -540,13 +549,16 @@ export const MODEL_CATALOG: readonly CatalogEntry[] = [
     category: 'systemone',
     builds: [
       {
-        id: 'UD-Q4_K_XL',
+        id: 'UD-Q6_K',
         hfRepo: 'Brooooooklyn/Clairic-GGUF',
-        globs: ['*UD-Q4_K_XL*', ...CLAIRIC_SIDECARS],
+        globs: ['*UD-Q6_K.gguf', ...CLAIRIC_SIDECARS],
         assetsRepo: 'Cloudflare/clairic',
-        sizeGb: 18.9,
+        sizeGb: 23.2,
         source: 'GGUF',
         included: 'Vision and Clair head included',
+        folderSuffix: 'ud-q6_k',
+        retiredIds: ['UD-Q4_K_XL'],
+        platforms: ['darwin'],
       },
       {
         // RTX/DGX Spark unified-memory CUDA exclusive: 56/64 FFN layers in NVFP4 (+ pow2 lift)
@@ -630,21 +642,11 @@ export const MODEL_CATALOG: readonly CatalogEntry[] = [
         globs: ['*UD-Q6_K-*.gguf', ...CLEF2_SIDECARS],
         sizeGb: 51.1,
         source: 'GGUF',
-        note: 'Recommended',
         included: 'Q8_0 Engram streams from SSD · Vision and joint head included',
         folderSuffix: 'ud-q6_k',
+        retiredIds: ['UD-Q4_K_XL'],
+        platforms: ['darwin'],
         minMemoryGb: 64,
-        minGpuMemoryGb: 32,
-      },
-      {
-        id: 'UD-Q4_K_XL',
-        hfRepo: 'Brooooooklyn/Clef-2-GGUF',
-        globs: ['*UD-Q4_K_XL-*.gguf', ...CLEF2_SIDECARS],
-        sizeGb: 36.8,
-        source: 'GGUF',
-        note: '14.4 GB smaller',
-        included: 'IQ4_NL Engram streams from SSD · Vision and joint head included',
-        minGpuMemoryGb: 32,
       },
       {
         // RTX/DGX Spark unified-memory CUDA exclusive: MXFP8 dense projections +
@@ -871,10 +873,12 @@ export function catalogTargetForSlug(
 
 /**
  * Whether another build of the catalog supported on `platform`, hidden entries included, installs the same repository
- * as `build` on this platform. Such a build's folder must name the build in its weight file to count as that build.
+ * as `build` on this platform, or `build` declares {@link CatalogBuild.retiredIds} previously shipped from its own
+ * repository. Such a build's folder must name the build in its weight file to count as that build.
  */
 export function catalogSharesRepo(build: CatalogBuild, platform: NodeJS.Platform = process.platform): boolean {
   const repo = catalogBuildRepo(build, platform);
+  if (repo === build.hfRepo && (build.retiredIds?.length ?? 0) > 0) return true;
   return MODEL_CATALOG.some(
     (entry) =>
       catalogSupportedOnPlatform(entry, platform) &&

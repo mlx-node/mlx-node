@@ -760,8 +760,8 @@ export class DownloadConflictError extends Error {
 }
 
 /** The catalog build or draft that installs to the folder `slug`; any other folder is refused. */
-function catalogTarget(slug: string): CatalogTarget {
-  const target = catalogTargetForSlug(slug);
+function catalogTarget(slug: string, platform: NodeJS.Platform = process.platform): CatalogTarget {
+  const target = catalogTargetForSlug(slug, platform);
   if (target === undefined) throw new Error(`"${slug}" is not a folder of the model catalog`);
   return target;
 }
@@ -781,14 +781,17 @@ interface Selection {
 }
 
 /** The {@link ConfiglessBuild} of `target` when it installs with no `config.json`; a draft needs one. */
-function configlessOf(target: CatalogTarget): ConfiglessBuild | undefined {
-  return target.kind === 'build' ? configlessBuildOf(target.entry, target.build) : undefined;
+function configlessOf(
+  target: CatalogTarget,
+  platform: NodeJS.Platform = process.platform,
+): ConfiglessBuild | undefined {
+  return target.kind === 'build' ? configlessBuildOf(target.entry, target.build, platform) : undefined;
 }
 
 /** The selection a job of `target` plans; a draft has none. */
-function selectionOf(target: CatalogTarget): Selection {
+function selectionOf(target: CatalogTarget, platform: NodeJS.Platform = process.platform): Selection {
   if (target.kind === 'draft') return {};
-  const ggufFamily = configlessOf(target)?.family;
+  const ggufFamily = configlessOf(target, platform)?.family;
   return {
     ...(target.globs !== undefined ? { globs: target.globs } : {}),
     ...(target.assetsRepo !== undefined ? { assetsRepo: target.assetsRepo } : {}),
@@ -1540,6 +1543,8 @@ export class DownloadManager {
   private readonly moveToTrash: (path: string) => Promise<void>;
   /** Called when a job left its model in the models folder, before its `done` event. Must not throw. */
   private readonly onInstalled: (() => void) | undefined;
+  /** Platform whose catalog targets this manager serves (defaults to `process.platform`). */
+  private readonly platform: NodeJS.Platform;
 
   constructor(opts: {
     modelsDir: string;
@@ -1550,9 +1555,11 @@ export class DownloadManager {
     diskDeadlineMs?: number;
     moveToTrash?: (path: string) => Promise<void>;
     onInstalled?: () => void;
+    platform?: NodeJS.Platform;
   }) {
     this.modelsDir = opts.modelsDir;
     this.onInstalled = opts.onInstalled;
+    this.platform = opts.platform ?? process.platform;
     this.cacheDir = opts.cacheDir ?? DEFAULT_CACHE_DIR;
     this.fetchImpl = opts.fetchImpl ?? globalThis.fetch;
     this.probeTimeoutMs = opts.probeTimeoutMs ?? CATALOG_SHA_PROBE_TIMEOUT_MS;
@@ -1607,7 +1614,7 @@ export class DownloadManager {
     // so admitting one here allocates a job that fails mid-download with a 401
     // instead of being refused up front. No UI reaches this for a hidden entry
     // (the Models page filters `!item.hidden`); a direct API POST does.
-    const target = catalogTarget(slug);
+    const target = catalogTarget(slug, this.platform);
     // Refused before a job exists: nothing is fetched into the HF cache and nothing is made under the link.
     assertModelsDirAvailable(this.modelsDir);
     const asked = opts?.replaceBlocker;
@@ -1663,7 +1670,7 @@ export class DownloadManager {
    */
   private assertNotHeld(target: CatalogTarget): void {
     if (target.kind !== 'build') return;
-    const held = heldByOtherBuild(this.modelsDir, target.slug);
+    const held = heldByOtherBuild(this.modelsDir, target.slug, this.platform);
     if (held !== null) {
       throw new DownloadConflictError(
         `"${target.slug}" holds ${held}. Delete it in Local models, then install ${target.build.id}.`,
@@ -1685,7 +1692,7 @@ export class DownloadManager {
       );
     }
     const identity = entryIdentity(target);
-    const now = catalogBlocker(this.modelsDir, slug);
+    const now = catalogBlocker(this.modelsDir, slug, this.platform);
     if (
       identity === null ||
       now === null ||
@@ -1717,7 +1724,7 @@ export class DownloadManager {
   async planAdoption(slug: string): Promise<AdoptPlanSummary> {
     if (this.closed) throw new DownloadsClosedError();
     assertModelsDirAvailable(this.modelsDir);
-    const target = catalogTarget(slug);
+    const target = catalogTarget(slug, this.platform);
     if (this.activeJobFor(slug) !== undefined) {
       throw new DownloadConflictError('A download of this model is already in the queue. Cancel it, then use Update.');
     }
@@ -1829,7 +1836,7 @@ export class DownloadManager {
    */
   async planLocate(slug: string, picked: string): Promise<LocatePlanSummary> {
     if (this.closed) throw new DownloadsClosedError();
-    const target = catalogTarget(slug);
+    const target = catalogTarget(slug, this.platform);
     if (target.kind !== 'build') throw new DownloadConflictError('Locate is not offered for companion weights.');
     assertModelsDirAvailable(this.modelsDir);
     if (this.activeJobFor(slug) !== undefined) throw new DownloadConflictError(LOCATE_QUEUED);
@@ -1920,7 +1927,7 @@ export class DownloadManager {
       );
     }
     // Through a link the engine reads the config.json beside the real GGUF, and then does not load it as this build.
-    if (plan.mode === 'linked' && selectionOf(target).ggufFamily !== undefined) {
+    if (plan.mode === 'linked' && selectionOf(target, this.platform).ggufFamily !== undefined) {
       const beside = plan.use.find(
         (item) => isWeightFile(item.path) && existsSync(join(dirname(item.realPath), 'config.json')),
       );
@@ -1941,7 +1948,7 @@ export class DownloadManager {
   ): Promise<LocatePlan | null> {
     const found: { dir: string; record: DownloadCompletion }[] = [];
     let otherBuild: string | null = null;
-    const family = selectionOf(target).ggufFamily;
+    const family = selectionOf(target, this.platform).ggufFamily;
     for (const dir of folders) {
       const record = await readRecord(dir);
       if (record === undefined || !isLocatableRecord(record, target.repo)) continue;
@@ -1989,7 +1996,7 @@ export class DownloadManager {
 
   /** The build of `target`'s model whose file filter takes every one of `weights`, other than `target`, or `null`. */
   private otherBuildTaking(target: BuildTarget, weights: readonly string[]): string | null {
-    for (const other of catalogTargets()) {
+    for (const other of catalogTargets(this.platform)) {
       if (other.kind !== 'build' || other.entry !== target.entry || other.slug === target.slug) continue;
       if (other.repo.toLowerCase() !== target.repo.toLowerCase()) continue;
       if (weights.length > 0 && weights.every((path) => buildTakes(other, path))) return other.build.id;
@@ -2270,12 +2277,12 @@ export class DownloadManager {
     folders: readonly string[],
     fetchImpl: typeof fetch,
   ): Promise<string | null> {
-    for (const other of catalogTargets()) {
+    for (const other of catalogTargets(this.platform)) {
       if (other.kind !== 'build' || other.entry !== target.entry || other.slug === target.slug) continue;
       let weights: ListFileEntry[];
       try {
         const revision = await this.resolveRevision(other.repo, fetchImpl);
-        const globs = selectionOf(other).globs?.map(globToRegex);
+        const globs = selectionOf(other, this.platform).globs?.map(globToRegex);
         weights = (await this.listWantedFiles(other.repo, revision, globs, fetchImpl)).filter((file) =>
           isWeightFile(file.path),
         );
@@ -2586,7 +2593,7 @@ export class DownloadManager {
     const shas = new Map<string, string | null>();
     const reads = new Map<string, number>();
     await Promise.all(
-      catalogUpdateRepos().map(async (repo) => {
+      catalogUpdateRepos(this.platform).map(async (repo) => {
         const at = ++this.resolveSeq;
         try {
           // RAW fetch, never `wrappedFetch`. That wrapper attributes every
@@ -2708,7 +2715,7 @@ export class DownloadManager {
   }> {
     const repoName = target.repo;
     const revision = await this.resolveRevision(repoName, fetchImpl);
-    const selection = selectionOf(target);
+    const selection = selectionOf(target, this.platform);
     const files = await this.listWantedFiles(repoName, revision, selection.globs?.map(globToRegex), fetchImpl);
     assertModelPayload(repoName, files, selection);
     const sidecarPlan =
@@ -2792,7 +2799,7 @@ export class DownloadManager {
       // Recover/reap an orphaned publish backup for THIS model — AFTER the preflight,
       // so a foreign finalDir link was already refused and can't be followed here.
       // Pid-gated: a live peer's active publish backup is never reclaimed.
-      await this.recoverBackup(slug, finalDir, configlessOf(job.target));
+      await this.recoverBackup(slug, finalDir, configlessOf(job.target, this.platform));
 
       // Re-run the preflight after recovery: recovery puts back an owned backup or an
       // entry a crashed cleanup moved aside, and this refuses any unowned occupant at finalDir before
@@ -2814,7 +2821,7 @@ export class DownloadManager {
       // The file-selection fields of the target `start` looked up: a draft and
       // a platform-specific override repo (the pre-converted CUDA build) carry
       // no globs and no sidecar source.
-      const selection = selectionOf(job.target);
+      const selection = selectionOf(job.target, this.platform);
       const globs = selection.globs?.map(globToRegex);
 
       const files = await this.listWantedFiles(job.repo, revision, globs, this.wrappedFetch);
@@ -2872,7 +2879,7 @@ export class DownloadManager {
         installed.repo === job.repo &&
         installed.revision === revision &&
         files.every((file) => installed.files.includes(file.path)) &&
-        isModelInstalled(finalDir, configlessOf(job.target)) &&
+        isModelInstalled(finalDir, configlessOf(job.target, this.platform)) &&
         (job.target.kind !== 'draft' || isDraftCompanion(finalDir, job.target.entry.ggufFamily, job.target.repo)) &&
         (sidecarPlan === null || (await this.refreshInstalledAssets(sidecarPlan, finalDir, files, installed)));
       // `refreshInstalledAssets` is the one pre-publish path that mutates the
@@ -3234,7 +3241,7 @@ export class DownloadManager {
       }
       await linkInto(target, slug, DOWNLOAD_COMPLETE_MARKER, stagedMarker, markerFingerprint, added, madeDirs);
       await fsyncDir(target);
-      if (!isModelInstalled(target, configlessOf(job.target))) {
+      if (!isModelInstalled(target, configlessOf(job.target, this.platform))) {
         throw new Error(`"${slug}" changed on disk during the update.`);
       }
     } catch (error) {
@@ -3293,7 +3300,7 @@ export class DownloadManager {
     if (!plan.byRecord) this.noteJobRevision(job.repo, plan.revision, at);
     if (plan.token !== confirmed.token) throw new Error(LOCATE_CHANGED);
     const finalDir = this.assertLocateSlugFree(slug);
-    await this.recoverBackup(slug, finalDir, configlessOf(target));
+    await this.recoverBackup(slug, finalDir, configlessOf(target, this.platform));
     this.assertLocateSlugFree(slug);
 
     const sizeOf = (file: ListFileEntry): number => (file.size > 0 ? file.size : 0);

@@ -555,23 +555,28 @@ each projector against the loader's pick on the real repo listing); the download
 the manifest and stages the sidecars before publishing. Inkling-2-Mini Original is the safetensors release of
 `thinkingmachines/Inkling-2-Mini` and takes the default filter. Qwen3.8-Flash-Next keeps its four shards in the repo
 folder `UD-Q4_K_XL/`, and downloads keep repo paths, so they land in `<slug>/UD-Q4_K_XL/` with the sidecars at the
-root. The System One section offers Clairic Flash (9B) and Clairic (27B), one build each, and CLEF Flash (9B),
-CLEF (27B), and Clef-2 (35B-A3B), two builds each:
+root. The System One section offers Clairic Flash (9B), Clairic (27B), and Clef-2 (35B-A3B) (`UD-Q6_K` on macOS;
+`NVFP4-MXFP8` on RTX/DGX Spark) alongside CLEF Flash (9B) and CLEF (27B) (two GGUF builds each):
 
-| Model            | Build      | Folder                   | Size    |
-| ---------------- | ---------- | ------------------------ | ------- |
-| CLEF Flash (9B)  | Q8_0       | `clef-flash-gguf`        | 9.7 GB  |
-| CLEF Flash (9B)  | Q4_K_M     | `clef-flash-gguf-q4_k_m` | 6.7 GB  |
-| CLEF (27B)       | Q8_0       | `clef-gguf`              | 28.7 GB |
-| CLEF (27B)       | Q4_K_M     | `clef-gguf-q4_k_m`       | 19.5 GB |
-| Clef-2 (35B-A3B) | UD-Q6_K    | `clef-2-gguf-ud-q6_k`    | 51.1 GB |
-| Clef-2 (35B-A3B) | UD-Q4_K_XL | `clef-2-gguf`            | 36.8 GB |
+| Model              | Build       | Folder                       | Size    | Platform                     |
+| ------------------ | ----------- | ---------------------------- | ------- | ---------------------------- |
+| Clairic Flash (9B) | UD-Q6_K     | `clairic-flash-gguf-ud-q6_k` | 10.2 GB | macOS                        |
+| Clairic Flash (9B) | NVFP4-MXFP8 | `clairic-flash-nvfp4-mxfp8`  | 10.2 GB | RTX/DGX Spark (16 GiB+ CUDA) |
+| Clairic (27B)      | UD-Q6_K     | `clairic-gguf-ud-q6_k`       | 23.2 GB | macOS                        |
+| Clairic (27B)      | NVFP4-MXFP8 | `clairic-nvfp4-mxfp8`        | 24.1 GB | RTX/DGX Spark (32 GiB+ CUDA) |
+| CLEF Flash (9B)    | Q8_0        | `clef-flash-gguf`            | 9.7 GB  | All platforms                |
+| CLEF Flash (9B)    | Q4_K_M      | `clef-flash-gguf-q4_k_m`     | 6.7 GB  | All platforms                |
+| CLEF (27B)         | Q8_0        | `clef-gguf`                  | 28.7 GB | All platforms                |
+| CLEF (27B)         | Q4_K_M      | `clef-gguf-q4_k_m`           | 19.5 GB | All platforms                |
+| Clef-2 (35B-A3B)   | UD-Q6_K     | `clef-2-gguf-ud-q6_k`        | 51.1 GB | macOS (64 GiB+ RAM)          |
+| Clef-2 (35B-A3B)   | NVFP4-MXFP8 | `clef-2-nvfp4-mxfp8`         | 45.3 GB | RTX/DGX Spark (32 GiB+ CUDA) |
 
-Clef-2 (35B-A3B) builds take their split 2-shard GGUF (`UD-Q6_K/` or `UD-Q4_K_XL/`) together with `mmproj-BF16.gguf`,
+Clef-2 (35B-A3B) on macOS takes its split 2-shard `UD-Q6_K/` GGUF together with `mmproj-BF16.gguf`,
 `joint_head.safetensors`, `joint_head_config.json`, `config.json`, `tokenizer_config.json`, `tiktoken.model`, and the
-processor configs from `Brooooooklyn/Clef-2-GGUF` (32 GiB RAM floor; `UD-Q6_K` requires 64 GiB RAM; non-macOS hosts
-also require 32 GiB+ CUDA). Because Clef-2 ships its own `config.json` and named sidecars, it is not a configless build;
-a managed install missing any named sidecar (such as `tiktoken.model`) sets `lacksNamedFile` and offers Update.
+processor configs from `Brooooooklyn/Clef-2-GGUF` (64 GiB RAM floor); RTX/DGX Spark installs `NVFP4-MXFP8` from
+`Brooooooklyn/Clef-2-NVFP4-MXFP8` (32 GiB+ unified CUDA). Because Clef-2 ships its own `config.json` and named sidecars,
+it is not a configless build; a managed install missing any named sidecar (such as `tiktoken.model`) sets `lacksNamedFile`
+and offers Update.
 
 A CLEF (9B / 27B) build takes one file, by its exact name, out of `ggml-org/Clef-Flash-GGUF` or `ggml-org/Clef-GGUF` (`*Q8_0*`
 would also take the mmproj file, which CLEF never uses). The GGUF carries the tokenizer and the decision head, and it

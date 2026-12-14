@@ -167,45 +167,41 @@ describe('catalogWithState category propagation', () => {
   it('tags chat and systemone entries with their category', () => {
     const items = catalogWithState(modelsDir);
     const systemOne = items.filter((item) => item.category === 'systemone');
-    expect(systemOne.map((item) => item.builds[0].hfRepo)).toEqual([
-      'Brooooooklyn/Clairic-Flash-GGUF',
-      'Brooooooklyn/Clairic-GGUF',
-      'ggml-org/Clef-Flash-GGUF',
-      'ggml-org/Clef-GGUF',
-      'Brooooooklyn/Clef-2-GGUF',
-    ]);
-    const clef2 = systemOne.find((item) => item.label === 'Clef-2 (35B-A3B)');
-    const expectedClef2 =
-      process.platform === 'win32' || process.platform === 'linux'
+    const isWinOrLinux = process.platform === 'win32' || process.platform === 'linux';
+    expect(systemOne.map((item) => item.builds[0].hfRepo)).toEqual(
+      isWinOrLinux
         ? [
-            ['UD-Q6_K', 'clef-2-gguf-ud-q6_k', 51.1],
-            ['UD-Q4_K_XL', 'clef-2-gguf', 36.8],
-            ['NVFP4-MXFP8', 'clef-2-nvfp4-mxfp8', 45.3],
+            'Brooooooklyn/Clairic-Flash-NVFP4-MXFP8',
+            'Brooooooklyn/Clairic-NVFP4-MXFP8',
+            'ggml-org/Clef-Flash-GGUF',
+            'ggml-org/Clef-GGUF',
+            'Brooooooklyn/Clef-2-NVFP4-MXFP8',
           ]
         : [
-            ['UD-Q6_K', 'clef-2-gguf-ud-q6_k', 51.1],
-            ['UD-Q4_K_XL', 'clef-2-gguf', 36.8],
-          ];
+            'Brooooooklyn/Clairic-Flash-GGUF',
+            'Brooooooklyn/Clairic-GGUF',
+            'ggml-org/Clef-Flash-GGUF',
+            'ggml-org/Clef-GGUF',
+            'Brooooooklyn/Clef-2-GGUF',
+          ],
+    );
+    const clef2 = systemOne.find((item) => item.label === 'Clef-2 (35B-A3B)');
+    const expectedClef2 = isWinOrLinux
+      ? [['NVFP4-MXFP8', 'clef-2-nvfp4-mxfp8', 45.3]]
+      : [['UD-Q6_K', 'clef-2-gguf-ud-q6_k', 51.1]];
     expect(clef2?.builds.map((build) => [build.id, build.slug, build.sizeGb])).toEqual(expectedClef2);
     expect(
       catalogWithState(modelsDir, 'darwin')
         .find((item) => item.label === 'Clef-2 (35B-A3B)')
         ?.builds.map((build) => [build.id, build.slug, build.sizeGb]),
-    ).toEqual([
-      ['UD-Q6_K', 'clef-2-gguf-ud-q6_k', 51.1],
-      ['UD-Q4_K_XL', 'clef-2-gguf', 36.8],
-    ]);
+    ).toEqual([['UD-Q6_K', 'clef-2-gguf-ud-q6_k', 51.1]]);
     for (const platform of ['win32', 'linux'] as const) {
       expect(
         catalogWithState(modelsDir, platform)
           .find((item) => item.label === 'Clef-2 (35B-A3B)')
           ?.builds.map((build) => [build.id, build.slug, build.sizeGb]),
         platform,
-      ).toEqual([
-        ['UD-Q6_K', 'clef-2-gguf-ud-q6_k', 51.1],
-        ['UD-Q4_K_XL', 'clef-2-gguf', 36.8],
-        ['NVFP4-MXFP8', 'clef-2-nvfp4-mxfp8', 45.3],
-      ]);
+      ).toEqual([['NVFP4-MXFP8', 'clef-2-nvfp4-mxfp8', 45.3]]);
     }
     for (const item of items) {
       expect(item.category === 'chat' || item.category === 'systemone').toBe(true);

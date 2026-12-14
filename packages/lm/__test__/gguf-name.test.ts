@@ -110,6 +110,9 @@ describe('isQwen35XlGgufName', () => {
   it('admits the Unsloth Dynamic K and IQ targets after a separator, in any case', () => {
     for (const name of [
       'Qwen3.8-27B-UD-Q4_K_XL.gguf',
+      'Qwen3.8-27B-UD-Q6_K.gguf',
+      'Clairic-UD-Q6_K.gguf',
+      'Clairic-Flash-UD-Q6_K.gguf',
       'Q4_K_XL.gguf',
       'm.q12_k_m.GGUF',
       'M_IQ2_XXS.gguf',

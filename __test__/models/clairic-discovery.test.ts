@@ -117,7 +117,7 @@ describe('Clairic model detection and discovery', () => {
   it('promotes a Qwen3.5 GGUF checkpoint to clairic when sibling clair_head assets are present', async () => {
     const root = await mkdtemp(join(tmpdir(), 'clairic-gguf-detect-'));
     dirs.push(root);
-    const ggufPath = join(root, 'Clairic-Flash-UD-Q4_K_XL.gguf');
+    const ggufPath = join(root, 'Clairic-Flash-UD-Q6_K.gguf');
 
     // Minimal valid GGUF v3 header with general.architecture = "qwen35"
     const archKey = Buffer.from('general.architecture', 'utf8');
