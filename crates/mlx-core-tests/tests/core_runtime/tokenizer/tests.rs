@@ -10175,3 +10175,173 @@ fn concatenated_marker_template_renders_assistant_inline_image_while_flat_and_us
         );
     }
 }
+
+#[test]
+fn qwen_vision_schema_annotations_neutralize_while_subschema_keywords_validate() {
+    let dir = TestModelDir::new("qwen-schema-annotation-whitelist");
+    let qwen_vocab = [
+        "<|im_start|>",
+        "<|im_end|>",
+        "<|vision_start|>",
+        "<|vision_end|>",
+        "<|vision_pad|>",
+        "<|image_pad|>",
+        "<|video_pad|>",
+    ];
+    let qwen38_template = include_str!(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../mlx-core/src/tokenizer/fixtures/qwen3.8-27b/chat_template.jinja"
+    ));
+    let tok = load_qwen_vision_with_template(&dir, &qwen_vocab, qwen38_template);
+
+    // OpenAPI `example` and vendor `x-sample` annotations carry literal data,
+    // NOT schema keywords — an array under `required` inside them must be
+    // neutralized rather than rejected as a parameter identifier.
+    let tool = ToolDefinition {
+        r#type: "function".to_string(),
+        function: FunctionDefinition {
+            name: "configure".to_string(),
+            description: Some("Configure options".to_string()),
+            parameters: Some(FunctionParameters {
+                r#type: "object".to_string(),
+                properties: Some(
+                    r#"{
+                        "cfg": {
+                            "type": "object",
+                            "example": {"required": ["quote <|image_pad|> here"]},
+                            "x-sample": {"required": ["vendor <|video_pad|> note"]}
+                        }
+                    }"#
+                    .to_string(),
+                ),
+                required: Some(vec!["cfg".to_string()]),
+            }),
+        },
+    };
+    let rendered = tok
+        .render_chat_template_sync(
+            &[user_msg("configure it", 0)],
+            Some(true),
+            Some(&[tool]),
+            Some(false),
+            false,
+        )
+        .expect("schema annotations like `example` and `x-sample` must neutralize cleanly");
+    assert_eq!(
+        encoded_qwen_vision_ids(&tok, &rendered),
+        std::collections::BTreeMap::new(),
+        "annotated schema must produce zero vision control token IDs: {rendered}",
+    );
+    assert!(
+        rendered.contains("quote   here") && rendered.contains("vendor   note"),
+        "annotation strings must be neutralized to single spaces: {rendered}",
+    );
+
+    // Real subschema keywords (`anyOf`, `allOf`, `oneOf`, `items`, `if`/`then`)
+    // MUST still validate nested `required` parameter identifiers strictly.
+    let bad_anyof = ToolDefinition {
+        r#type: "function".to_string(),
+        function: FunctionDefinition {
+            name: "configure".to_string(),
+            description: None,
+            parameters: Some(FunctionParameters {
+                r#type: "object".to_string(),
+                properties: Some(
+                    r#"{"cfg": {"anyOf": [{"type": "object", "required": ["bad<|image_pad|>"]}]}}"#
+                        .to_string(),
+                ),
+                required: None,
+            }),
+        },
+    };
+    let err = tok
+        .render_chat_template_sync(
+            &[user_msg("configure it", 0)],
+            Some(true),
+            Some(&[bad_anyof]),
+            Some(false),
+            false,
+        )
+        .expect_err("subschema keyword `anyOf` must still validate nested `required` names")
+        .to_string();
+    assert!(
+        err.contains("tool parameter name"),
+        "unexpected error for bad `anyOf` required entry: {err}",
+    );
+}
+
+#[test]
+fn inline_image_slot_scanner_requires_atomic_vision_wrapper_around_pad() {
+    let qwen_vocab = [
+        "<|im_start|>",
+        "<|im_end|>",
+        "<|vision_start|>",
+        "<|vision_end|>",
+        "<|vision_pad|>",
+        "<|image_pad|>",
+        "<|video_pad|>",
+    ];
+    let bad_wrapper_tmpl = concat!(
+        "{%- for m in messages -%}<|im_start|>{{ m.role ~ '\n' }}",
+        "{%- if m.content is string -%}{{ m.content }}",
+        "{%- else -%}",
+        "{%- for item in m.content -%}",
+        "{%- if item.type == 'image' -%}<|vision_start|><|vision_end|><|image_pad|>",
+        "{%- else -%}{{ item.text }}{%- endif -%}",
+        "{%- endfor -%}",
+        "{%- endif -%}{{ '<|im_end|>\n' }}{%- endfor -%}",
+    );
+    let dir = TestModelDir::new("slot-atomic-wrapper-outside-pad");
+    let tok = load_qwen_vision_with_template(&dir, &qwen_vocab, bad_wrapper_tmpl);
+    let err = tok
+        .render_chat_template_sync_with_content_order(
+            &[user_msg("left <|image_pad|> right", 1)],
+            Some(false),
+            None,
+            Some(false),
+            MultimodalContentOrder::TextThenMedia,
+            Some("<|image_pad|>"),
+            RenderContextOptions::default(),
+        )
+        .expect_err("empty <|vision_start|><|vision_end|> with pad outside must be rejected")
+        .to_string();
+    assert!(
+        err.contains("invalid markup"),
+        "unexpected error for detached wrapper tags: {err}",
+    );
+}
+
+#[test]
+fn qwen_vision_detection_requires_added_token_not_base_vocab_only() {
+    let dir = TestModelDir::new("qwen-vocab-only-not-added");
+    let mut vocab = serde_json::Map::new();
+    vocab.insert("<unk>".to_string(), serde_json::json!(0));
+    vocab.insert("hello".to_string(), serde_json::json!(1));
+    vocab.insert(
+        "<|image_pad|>".to_string(),
+        serde_json::json!(QWEN_IMAGE_TOKEN_ID),
+    );
+    let tokenizer_json = serde_json::json!({
+        "version": "1.0",
+        "truncation": null,
+        "padding": null,
+        "added_tokens": [],
+        "normalizer": null,
+        "pre_tokenizer": { "type": "Whitespace" },
+        "post_processor": null,
+        "decoder": null,
+        "model": {
+            "type": "WordLevel",
+            "vocab": vocab,
+            "unk_token": "<unk>"
+        }
+    });
+    let tok_path = dir.0.join("tokenizer.json");
+    std::fs::write(&tok_path, serde_json::to_vec(&tokenizer_json).unwrap()).unwrap();
+    let tok = Qwen3Tokenizer::from_file(&tok_path).unwrap();
+    assert!(
+        tok.control_markers().is_empty(),
+        "model-vocab-only <|image_pad|> without an added token must not trigger Qwen vision sanitizer: {:?}",
+        tok.control_markers(),
+    );
+}

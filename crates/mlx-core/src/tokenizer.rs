@@ -2582,12 +2582,27 @@ impl Qwen3Tokenizer {
                                 JsonWalkMode::SchemaNode
                             }
                             JsonWalkMode::SchemaNode => match key.as_str() {
-                                "default" | "const" | "enum" | "examples" => JsonWalkMode::Data,
                                 "properties" | "patternProperties" | "$defs" | "definitions"
                                 | "dependentSchemas" => JsonWalkMode::SchemaMap,
                                 "dependencies" => JsonWalkMode::DependencyMap,
                                 "dependentRequired" => JsonWalkMode::RequiredMap,
-                                _ => JsonWalkMode::SchemaNode,
+                                "items"
+                                | "additionalItems"
+                                | "additionalProperties"
+                                | "contains"
+                                | "propertyNames"
+                                | "not"
+                                | "if"
+                                | "then"
+                                | "else"
+                                | "allOf"
+                                | "anyOf"
+                                | "oneOf"
+                                | "prefixItems"
+                                | "unevaluatedItems"
+                                | "unevaluatedProperties"
+                                | "contentSchema" => JsonWalkMode::SchemaNode,
+                                _ => JsonWalkMode::Data,
                             },
                         };
                         changed |=
@@ -3477,45 +3492,44 @@ impl Qwen3Tokenizer {
         }
         let mut rest = slot_text;
         let mut found = 0usize;
-        let mut vision_starts = 0usize;
-        let mut vision_ends = 0usize;
         while !rest.is_empty() {
             rest = rest.trim_start();
             if rest.is_empty() {
                 break;
+            }
+            if expected_marker == "<|image_pad|>" {
+                if let Some(after_pic) = rest.strip_prefix("Picture ") {
+                    let digits = after_pic.bytes().take_while(u8::is_ascii_digit).count();
+                    let Some(after_colon) = (digits > 0)
+                        .then(|| after_pic[digits..].strip_prefix(':'))
+                        .flatten()
+                    else {
+                        return false;
+                    };
+                    rest = after_colon.trim_start();
+                }
+                if let Some(after_start) = rest.strip_prefix("<|vision_start|>") {
+                    let Some(after_pad) = after_start.trim_start().strip_prefix("<|image_pad|>")
+                    else {
+                        return false;
+                    };
+                    let Some(after_end) = after_pad.trim_start().strip_prefix("<|vision_end|>")
+                    else {
+                        return false;
+                    };
+                    found += 1;
+                    rest = after_end;
+                    continue;
+                }
             }
             if let Some(after) = rest.strip_prefix(expected_marker) {
                 found += 1;
                 rest = after;
                 continue;
             }
-            if expected_marker == "<|image_pad|>" {
-                if let Some(after) = rest.strip_prefix("<|vision_start|>") {
-                    vision_starts += 1;
-                    rest = after;
-                    continue;
-                }
-                if let Some(after) = rest.strip_prefix("<|vision_end|>") {
-                    vision_ends += 1;
-                    if vision_ends > vision_starts {
-                        return false;
-                    }
-                    rest = after;
-                    continue;
-                }
-                if let Some(after_pic) = rest.strip_prefix("Picture ") {
-                    let digits = after_pic.bytes().take_while(u8::is_ascii_digit).count();
-                    if digits > 0
-                        && let Some(after_colon) = after_pic[digits..].strip_prefix(':')
-                    {
-                        rest = after_colon;
-                        continue;
-                    }
-                }
-            }
             return false;
         }
-        found == expected_count && vision_starts == vision_ends
+        found == expected_count
     }
 
     /// Verify that an actual render carrying `inline_image_splits` preserved
@@ -5795,15 +5809,23 @@ fn hy4_control_markers(tokenizer: &Tokenizer) -> Option<&'static [&'static str]>
 /// `<|image_pad|>`. Gating on `IMAGE_TOKEN_ID` keeps those 151K checkpoints
 /// untouched while matching every Qwen 248K checkpoint and VLM test fixture.
 fn qwen_vision_control_markers(tokenizer: &Tokenizer) -> Option<&'static [&'static str]> {
-    if tokenizer.token_to_id("<|image_pad|>")
-        != Some(crate::vision::qwen::prompt::IMAGE_TOKEN_ID as u32)
+    let added = tokenizer.get_added_vocabulary().get_added_tokens_decoder();
+    let image_pad_id = crate::vision::qwen::prompt::IMAGE_TOKEN_ID as u32;
+    if !added
+        .get(&image_pad_id)
+        .is_some_and(|tok| tok.content == "<|image_pad|>")
     {
         return None;
     }
-    let has_vision_start = tokenizer.token_to_id("<|vision_start|>").is_some();
-    let has_vision_end = tokenizer.token_to_id("<|vision_end|>").is_some();
-    let has_vision_pad = tokenizer.token_to_id("<|vision_pad|>").is_some();
-    let has_video_pad = tokenizer.token_to_id("<|video_pad|>").is_some();
+    let has_added = |marker: &str| {
+        tokenizer
+            .token_to_id(marker)
+            .is_some_and(|id| added.get(&id).is_some_and(|tok| tok.content == marker))
+    };
+    let has_vision_start = has_added("<|vision_start|>");
+    let has_vision_end = has_added("<|vision_end|>");
+    let has_vision_pad = has_added("<|vision_pad|>");
+    let has_video_pad = has_added("<|video_pad|>");
     match (
         has_vision_start,
         has_vision_end,
@@ -5817,7 +5839,7 @@ fn qwen_vision_control_markers(tokenizer: &Tokenizer) -> Option<&'static [&'stat
             let present: Vec<String> = QWEN_VISION_CONTROL_MARKERS
                 .iter()
                 .copied()
-                .filter(|marker| tokenizer.token_to_id(marker).is_some())
+                .filter(|marker| has_added(marker))
                 .map(str::to_string)
                 .collect();
             Some(intern_marker_set(present))
