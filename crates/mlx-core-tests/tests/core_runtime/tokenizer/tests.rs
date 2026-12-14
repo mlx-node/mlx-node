@@ -8635,3 +8635,578 @@ fn qwen36_and_custom_templates_verify_actual_inline_image_render_count_and_order
         );
     }
 }
+
+#[test]
+fn qwen_vision_malformed_json_promotion_after_marker_strip_is_refused() {
+    let template =
+        include_str!("../../../../mlx-core/src/tokenizer/fixtures/qwen3.8-27b/chat_template.jinja");
+    let qwen_vocab = [
+        "<|im_start|>",
+        "<|im_end|>",
+        "<|vision_start|>",
+        "<|vision_end|>",
+        "<|vision_pad|>",
+        "<|image_pad|>",
+        "<|video_pad|>",
+    ];
+    let dir = TestModelDir::new("qwen38-malformed-json-promotion");
+    let tokenizer = load_qwen_vision_with_template(&dir, &qwen_vocab, template);
+    let markers = mlx_core::tokenizer::QWEN_VISION_CONTROL_MARKERS;
+
+    let make_schema_tool = |props_json: &str| ToolDefinition {
+        r#type: "function".to_string(),
+        function: FunctionDefinition {
+            name: "read_file".to_string(),
+            description: Some("Inspect file".to_string()),
+            parameters: Some(FunctionParameters {
+                r#type: "object".to_string(),
+                properties: Some(props_json.to_string()),
+                required: None,
+            }),
+        },
+    };
+
+    // 1. Malformed JSON that becomes parseable ONLY once control markers are
+    //    replaced with spaces MUST be refused in both `ToolCall::arguments` and
+    //    `FunctionParameters::properties`, so marker-corrupted input can never
+    //    bypass `sanitize_json_markers` key validation or silently rename keys.
+    for (label, malformed_payload) in [
+        (
+            "prefix marker + stem key",
+            r#"<|vision_pad|>{"arg<|image_pad|": 1}"#,
+        ),
+        (
+            "prefix marker + full marker key",
+            r#"<|vision_pad|>{"k<|image_pad|>": 1}"#,
+        ),
+        (
+            "suffix marker after valid object",
+            r#"{"a": 1}<|vision_pad|>"#,
+        ),
+        (
+            "interior marker before key",
+            r#"{<|vision_pad|>"arg<|image_pad|": 1}"#,
+        ),
+    ] {
+        // Non-vacuity: originally invalid JSON, valid JSON after marker stripping.
+        assert!(
+            serde_json::from_str::<serde_json::Value>(malformed_payload).is_err(),
+            "{label}: fixture must be invalid JSON before marker stripping",
+        );
+        let stripped = Qwen3Tokenizer::sanitize_marker_content(malformed_payload, markers);
+        assert!(
+            serde_json::from_str::<serde_json::Value>(&stripped).is_ok(),
+            "{label}: fixture must become valid JSON after marker stripping",
+        );
+
+        // Refused in `ToolCall::arguments` (direct sanitize AND full Qwen3.8 render).
+        let arg_err = Qwen3Tokenizer::sanitize_messages(
+            &[assistant_with_tool_call(
+                "read_file",
+                Some("call_1"),
+                malformed_payload,
+            )],
+            markers,
+        )
+        .expect_err(&format!("{label}: malformed arguments must be refused"));
+        assert!(
+            arg_err.contains("malformed JSON became parseable"),
+            "{label}: unexpected argument promotion error: {arg_err}",
+        );
+        let render_arg_err = tokenizer
+            .render_chat_template_sync(
+                &[
+                    user_msg("inspect", 0),
+                    assistant_with_tool_call("read_file", Some("call_1"), malformed_payload),
+                    tool_result_answering("call_1"),
+                ],
+                Some(false),
+                None,
+                Some(false),
+                false,
+            )
+            .expect_err(&format!(
+                "{label}: malformed arguments must fail closed at render time"
+            ))
+            .to_string();
+        assert!(
+            render_arg_err.contains("malformed JSON became parseable"),
+            "{label}: unexpected render argument promotion error: {render_arg_err}",
+        );
+
+        // Refused in `FunctionParameters::properties` (direct sanitize AND full Qwen3.8 render).
+        let tool = make_schema_tool(malformed_payload);
+        let prop_err = Qwen3Tokenizer::sanitize_tools(Some(std::slice::from_ref(&tool)), markers)
+            .expect_err(&format!("{label}: malformed properties must be refused"));
+        assert!(
+            prop_err.contains("malformed JSON became parseable"),
+            "{label}: unexpected properties promotion error: {prop_err}",
+        );
+        let render_prop_err = tokenizer
+            .render_chat_template_sync(
+                &[user_msg("inspect", 0)],
+                Some(false),
+                Some(&[tool]),
+                Some(false),
+                false,
+            )
+            .expect_err(&format!(
+                "{label}: malformed properties must fail closed at render time"
+            ))
+            .to_string();
+        assert!(
+            render_prop_err.contains("malformed JSON became parseable"),
+            "{label}: unexpected render properties promotion error: {render_prop_err}",
+        );
+    }
+
+    // Also applies to non-Qwen marker sets (e.g. Muse).
+    let muse = mlx_core::tokenizer::MUSE_GLIMMER_CONTROL_MARKERS;
+    let muse_err = Qwen3Tokenizer::sanitize_messages(
+        &[assistant_with_tool_call(
+            "wx.forecast",
+            Some("call_1"),
+            r#"<|eot|>{"city<|start|": 1}"#,
+        )],
+        muse,
+    )
+    .expect_err("Muse malformed JSON promoted by marker stripping must be refused");
+    assert!(
+        muse_err.contains("malformed JSON became parseable"),
+        "unexpected Muse promotion error: {muse_err}",
+    );
+
+    // 2. Valid JSON still enters `Ok(mut value)` and neutralizes values cleanly.
+    let valid_json = r#"{"path": "paged.rs", "needle": "<|image_pad|>"}"#;
+    let sanitized_valid = Qwen3Tokenizer::sanitize_messages(
+        &[assistant_with_tool_call(
+            "read_file",
+            Some("call_1"),
+            valid_json,
+        )],
+        markers,
+    )
+    .expect("valid JSON with marker in value must sanitize");
+    let parsed_valid: serde_json::Value =
+        serde_json::from_str(&sanitized_valid[0].tool_calls.as_ref().unwrap()[0].arguments)
+            .expect("sanitized valid JSON must parse");
+    assert_eq!(
+        parsed_valid,
+        serde_json::json!({ "path": "paged.rs", "needle": " " }),
+    );
+
+    // 3. Genuinely unparseable non-JSON still fails `from_str(&cleaned)` and
+    //    neutralizes markers to spaces without error.
+    let plain_non_json = "not json <|image_pad|>";
+    let sanitized_non_json = Qwen3Tokenizer::sanitize_messages(
+        &[assistant_with_tool_call(
+            "read_file",
+            Some("call_1"),
+            plain_non_json,
+        )],
+        markers,
+    )
+    .expect("genuinely unparseable non-JSON arguments must neutralize cleanly");
+    assert_eq!(
+        sanitized_non_json[0].tool_calls.as_ref().unwrap()[0].arguments,
+        "not json  ",
+    );
+    let sanitized_non_json_tool =
+        Qwen3Tokenizer::sanitize_tools(Some(&[make_schema_tool(plain_non_json)]), markers)
+            .expect("genuinely unparseable non-JSON properties must neutralize cleanly")
+            .expect("Some in, Some out");
+    assert_eq!(
+        sanitized_non_json_tool[0]
+            .function
+            .parameters
+            .as_ref()
+            .and_then(|p| p.properties.as_deref()),
+        Some("not json  "),
+    );
+    // A template that renders raw string `tool_call.arguments` receives the
+    // neutralized string `"not json  "` with zero vision token IDs.
+    let string_args_tmpl = concat!(
+        "{%- for m in messages -%}<|im_start|>{{ m.role }}\n{{ m.content }}",
+        "{%- if m.tool_calls -%}",
+        "{%- for tc in m.tool_calls -%}",
+        "<tool_call><function={{ tc.name }}>",
+        "{%- if tc.arguments is mapping -%}",
+        "{%- for k, v in tc.arguments|items -%}<parameter={{ k }}>{{ v }}</parameter>{%- endfor -%}",
+        "{%- else -%}{{ tc.arguments }}{%- endif -%}",
+        "</function></tool_call>",
+        "{%- endfor -%}",
+        "{%- endif -%}<|im_end|>\n{%- endfor -%}",
+    );
+    let str_args_dir = TestModelDir::new("qwen-string-args-non-json");
+    let str_args_tok = load_qwen_vision_with_template(&str_args_dir, &qwen_vocab, string_args_tmpl);
+    let rendered_non_json = str_args_tok
+        .render_chat_template_sync(
+            &[
+                user_msg("inspect", 0),
+                assistant_with_tool_call("read_file", Some("call_1"), plain_non_json),
+            ],
+            Some(false),
+            None,
+            Some(false),
+            false,
+        )
+        .expect("genuinely unparseable non-JSON arguments must render on string-args template");
+    assert!(
+        rendered_non_json.contains("<function=read_file>not json  </function>"),
+        "expected neutralized raw string arguments: {rendered_non_json}",
+    );
+    assert_eq!(
+        encoded_qwen_vision_ids(&str_args_tok, &rendered_non_json),
+        std::collections::BTreeMap::new(),
+        "neutralized non-JSON must emit zero vision IDs: {rendered_non_json}",
+    );
+}
+
+#[test]
+fn inline_image_verifier_preserves_part_count_and_checks_stripped_shadow_parity() {
+    let qwen38_template =
+        include_str!("../../../../mlx-core/src/tokenizer/fixtures/qwen3.8-27b/chat_template.jinja");
+    let spacing_template = concat!(
+        "{% for message in messages %}<|im_start|> {{ message.role }} ",
+        "{% if message.content is string %}{{ message.content }}",
+        "{% else %}{% for item in message.content %}",
+        "{% if item.type == 'image' %}<|vision_start|><|image_pad|><|vision_end|> ",
+        "{% else %}{{ item.text }} {% endif %}",
+        "{% endfor %}{% endif %}<|im_end|> {% endfor %}",
+    );
+    let qwen_vocab = [
+        "<|im_start|>",
+        "<|im_end|>",
+        "<|vision_start|>",
+        "<|vision_end|>",
+        "<|vision_pad|>",
+        "<|image_pad|>",
+        "<|video_pad|>",
+    ];
+    let wrapper = "<|vision_start|><|image_pad|><|vision_end|>";
+    let assistant_with_images = |content: &str, num_images: usize| -> ChatMessage {
+        let mut msg = user_msg(content, num_images);
+        msg.role = "assistant".to_string();
+        msg
+    };
+
+    // 1. Trailing empty segment (`"before <|image_pad|>"`, `parts.len() == 2`) on
+    //    a custom template that reverses `[text, image]` ONLY when
+    //    `m.content | length == 2` MUST be refused (shadow must NOT synthesize a
+    //    3rd empty text part that hides the length-2 branch!).
+    let reverse_len2_text_first = concat!(
+        "{%- for m in messages -%}<|im_start|>{{ m.role }}\n",
+        "{%- if m.content is string -%}{{ m.content }}",
+        "{%- elif m.content | length == 2 and m.content[0].type == 'text' and m.content[1].type == 'image' -%}",
+        "<|vision_start|><|image_pad|><|vision_end|>{{ m.content[0].text }}",
+        "{%- else -%}",
+        "{%- for item in m.content -%}",
+        "{%- if item.type == 'image' -%}<|vision_start|><|image_pad|><|vision_end|>",
+        "{%- else -%}{{ item.text }}{%- endif -%}",
+        "{%- endfor -%}",
+        "{%- endif -%}<|im_end|>\n{%- endfor -%}",
+    );
+    let dir_rev_trail = TestModelDir::new("reverse-len2-trailing-empty");
+    let tok_rev_trail =
+        load_qwen_vision_with_template(&dir_rev_trail, &qwen_vocab, reverse_len2_text_first);
+
+    // Non-vacuity: 3-part `"before <|image_pad|> after"` succeeds for both roles.
+    tok_rev_trail
+        .render_chat_template_sync_with_content_order(
+            &[user_msg("before <|image_pad|> after", 1)],
+            Some(false),
+            None,
+            Some(false),
+            MultimodalContentOrder::TextThenMedia,
+            Some("<|image_pad|>"),
+            RenderContextOptions::default(),
+        )
+        .expect("non-vacuity: 3-part user message must pass");
+    tok_rev_trail
+        .render_chat_template_sync(
+            &[
+                user_msg("show", 0),
+                assistant_with_images("before <|image_pad|> after", 1),
+            ],
+            Some(false),
+            None,
+            Some(false),
+            false,
+        )
+        .expect("non-vacuity: 3-part assistant message must pass");
+
+    // 2-part `"before <|image_pad|>"` triggers the length-2 reversal and is refused.
+    let err_user_trail = tok_rev_trail
+        .render_chat_template_sync_with_content_order(
+            &[user_msg("before <|image_pad|>", 1)],
+            Some(false),
+            None,
+            Some(false),
+            MultimodalContentOrder::TextThenMedia,
+            Some("<|image_pad|>"),
+            RenderContextOptions::default(),
+        )
+        .expect_err("user trailing-empty 2-part reversal must be refused")
+        .to_string();
+    assert!(
+        err_user_trail.contains("inline image placeholder"),
+        "unexpected user trailing-empty reversal error: {err_user_trail}",
+    );
+    let err_asst_trail = tok_rev_trail
+        .render_chat_template_sync(
+            &[
+                user_msg("show", 0),
+                assistant_with_images("before <|image_pad|>", 1),
+            ],
+            Some(false),
+            None,
+            Some(false),
+            false,
+        )
+        .expect_err("assistant trailing-empty 2-part reversal must be refused")
+        .to_string();
+    assert!(
+        err_asst_trail.contains("inline image placeholder"),
+        "unexpected assistant trailing-empty reversal error: {err_asst_trail}",
+    );
+
+    // 2. Leading empty segment (`"<|image_pad|> after"`, `parts.len() == 2`) on
+    //    a custom template that moves `[image, text]` to `[text, image]` ONLY
+    //    when `m.content | length == 2` MUST be refused!
+    let reverse_len2_img_first = concat!(
+        "{%- for m in messages -%}<|im_start|>{{ m.role }}\n",
+        "{%- if m.content is string -%}{{ m.content }}",
+        "{%- elif m.content | length == 2 and m.content[0].type == 'image' and m.content[1].type == 'text' -%}",
+        "{{ m.content[1].text }}<|vision_start|><|image_pad|><|vision_end|>",
+        "{%- else -%}",
+        "{%- for item in m.content -%}",
+        "{%- if item.type == 'image' -%}<|vision_start|><|image_pad|><|vision_end|>",
+        "{%- else -%}{{ item.text }}{%- endif -%}",
+        "{%- endfor -%}",
+        "{%- endif -%}<|im_end|>\n{%- endfor -%}",
+    );
+    let dir_rev_lead = TestModelDir::new("reverse-len2-leading-empty");
+    let tok_rev_lead =
+        load_qwen_vision_with_template(&dir_rev_lead, &qwen_vocab, reverse_len2_img_first);
+
+    let err_user_lead = tok_rev_lead
+        .render_chat_template_sync_with_content_order(
+            &[user_msg("<|image_pad|> after", 1)],
+            Some(false),
+            None,
+            Some(false),
+            MultimodalContentOrder::TextThenMedia,
+            Some("<|image_pad|>"),
+            RenderContextOptions::default(),
+        )
+        .expect_err("user leading-empty 2-part reversal must be refused")
+        .to_string();
+    assert!(
+        err_user_lead.contains("inline image placeholder"),
+        "unexpected user leading-empty reversal error: {err_user_lead}",
+    );
+    let err_asst_lead = tok_rev_lead
+        .render_chat_template_sync(
+            &[
+                user_msg("show", 0),
+                assistant_with_images("<|image_pad|> after", 1),
+            ],
+            Some(false),
+            None,
+            Some(false),
+            false,
+        )
+        .expect_err("assistant leading-empty 2-part reversal must be refused")
+        .to_string();
+    assert!(
+        err_asst_lead.contains("inline image placeholder"),
+        "unexpected assistant leading-empty reversal error: {err_asst_lead}",
+    );
+
+    // 3. Only-image (`"<|image_pad|>"`) and adjacent-image
+    //    (`"a <|image_pad|><|image_pad|> b"`) SUCCEED cleanly on BOTH
+    //    `qwen3.8-27b/chat_template.jinja` AND a `{{ item.text }} `-spacing
+    //    template (matching `mmproj_tests.rs`), for both user and assistant.
+    for (tmpl_name, tmpl) in [
+        ("qwen3.8-27b", qwen38_template),
+        ("spacing-template", spacing_template),
+    ] {
+        let dir = TestModelDir::new(&format!("empty-seg-ok-{tmpl_name}"));
+        let tok = load_qwen_vision_with_template(&dir, &qwen_vocab, tmpl);
+
+        // 3a. Only-image `"<|image_pad|>"` (0 emitted boundary tags).
+        let rendered_only_user = tok
+            .render_chat_template_sync_with_content_order(
+                &[user_msg("<|image_pad|>", 1)],
+                Some(false),
+                None,
+                Some(false),
+                MultimodalContentOrder::TextThenMedia,
+                Some("<|image_pad|>"),
+                RenderContextOptions::default(),
+            )
+            .unwrap_or_else(|e| panic!("{tmpl_name}: user only-image must succeed: {e}"));
+        assert_eq!(
+            encoded_qwen_vision_ids(&tok, &rendered_only_user)
+                .get(&(QWEN_IMAGE_TOKEN_ID, "<|image_pad|>"))
+                .copied()
+                .unwrap_or(0),
+            1,
+            "{tmpl_name}: user only-image must emit exactly 1 IMAGE_TOKEN_ID: {rendered_only_user}",
+        );
+        let rendered_only_asst = tok
+            .render_chat_template_sync(
+                &[
+                    user_msg("show", 0),
+                    assistant_with_images("<|image_pad|>", 1),
+                    user_msg("explain", 0),
+                ],
+                Some(false),
+                None,
+                Some(false),
+                false,
+            )
+            .unwrap_or_else(|e| panic!("{tmpl_name}: assistant only-image must succeed: {e}"));
+        assert_eq!(
+            encoded_qwen_vision_ids(&tok, &rendered_only_asst)
+                .get(&(QWEN_IMAGE_TOKEN_ID, "<|image_pad|>"))
+                .copied()
+                .unwrap_or(0),
+            1,
+            "{tmpl_name}: assistant only-image must emit exactly 1 IMAGE_TOKEN_ID: {rendered_only_asst}",
+        );
+
+        // 3b. Two adjacent images `"a <|image_pad|><|image_pad|> b"` (empty middle segment).
+        let rendered_adj_user = tok
+            .render_chat_template_sync_with_content_order(
+                &[user_msg("a <|image_pad|><|image_pad|> b", 2)],
+                Some(false),
+                None,
+                Some(false),
+                MultimodalContentOrder::TextThenMedia,
+                Some("<|image_pad|>"),
+                RenderContextOptions::default(),
+            )
+            .unwrap_or_else(|e| panic!("{tmpl_name}: user adjacent images must succeed: {e}"));
+        assert_eq!(
+            encoded_qwen_vision_ids(&tok, &rendered_adj_user)
+                .get(&(QWEN_IMAGE_TOKEN_ID, "<|image_pad|>"))
+                .copied()
+                .unwrap_or(0),
+            2,
+            "{tmpl_name}: user adjacent images must emit 2 IMAGE_TOKEN_IDs: {rendered_adj_user}",
+        );
+        if tmpl_name == "qwen3.8-27b" {
+            assert!(
+                rendered_adj_user.contains(&format!("a {wrapper}{wrapper} b")),
+                "qwen3.8 adjacent images must preserve exact order: {rendered_adj_user}",
+            );
+        }
+        let rendered_adj_asst = tok
+            .render_chat_template_sync(
+                &[
+                    user_msg("show two", 0),
+                    assistant_with_images("a <|image_pad|><|image_pad|> b", 2),
+                    user_msg("compare", 0),
+                ],
+                Some(false),
+                None,
+                Some(false),
+                false,
+            )
+            .unwrap_or_else(|e| panic!("{tmpl_name}: assistant adjacent images must succeed: {e}"));
+        assert_eq!(
+            encoded_qwen_vision_ids(&tok, &rendered_adj_asst)
+                .get(&(QWEN_IMAGE_TOKEN_ID, "<|image_pad|>"))
+                .copied()
+                .unwrap_or(0),
+            2,
+            "{tmpl_name}: assistant adjacent images must emit 2 IMAGE_TOKEN_IDs: {rendered_adj_asst}",
+        );
+        if tmpl_name == "qwen3.8-27b" {
+            assert!(
+                rendered_adj_asst.contains(&format!("a {wrapper}{wrapper} b")),
+                "qwen3.8 assistant adjacent images must preserve exact order: {rendered_adj_asst}",
+            );
+        }
+    }
+
+    // 4. Custom templates whose output depends on `item.text | length > 12`
+    //    (so attaching a boundary tag changes the template branch) MUST be
+    //    refused because `stripped_shadow != rendered`:
+    //    (a) Extra output emitted only when `item.text | length > 12`.
+    //    (b) Adversarial reversal ONLY when `item.text | length <= 12` (so the
+    //        shadow render stays ordered and passes tag-order checks, while the
+    //        real render reversed the parts — caught exclusively by
+    //        `stripped != rendered`!).
+    let len_branch_templates = [
+        (
+            "emits extra marker when item.text | length > 12",
+            concat!(
+                "{%- for m in messages -%}<|im_start|>{{ m.role }}\n",
+                "{%- if m.content is string -%}{{ m.content }}",
+                "{%- else -%}",
+                "{%- for item in m.content -%}",
+                "{%- if item.type == 'image' -%}<|vision_start|><|image_pad|><|vision_end|>",
+                "{%- else -%}{%- if item.text | length > 12 -%}[LONG]{%- endif -%}{{ item.text }}{%- endif -%}",
+                "{%- endfor -%}",
+                "{%- endif -%}<|im_end|>\n{%- endfor -%}",
+            ),
+            "before <|image_pad|> after",
+        ),
+        (
+            "reverses [text, image] only when item.text | length <= 12 (shadow behaves normally)",
+            concat!(
+                "{%- for m in messages -%}<|im_start|>{{ m.role }}\n",
+                "{%- if m.content is string -%}{{ m.content }}",
+                "{%- elif m.content | length == 2 and m.content[0].type == 'text' and m.content[1].type == 'image' and m.content[0].text | length <= 12 -%}",
+                "<|vision_start|><|image_pad|><|vision_end|>{{ m.content[0].text }}",
+                "{%- else -%}",
+                "{%- for item in m.content -%}",
+                "{%- if item.type == 'image' -%}<|vision_start|><|image_pad|><|vision_end|>",
+                "{%- else -%}{{ item.text }}{%- endif -%}",
+                "{%- endfor -%}",
+                "{%- endif -%}<|im_end|>\n{%- endfor -%}",
+            ),
+            "before <|image_pad|>",
+        ),
+    ];
+    for (label, tmpl, content) in len_branch_templates {
+        let dir = TestModelDir::new("len-branch-divergent-shadow");
+        let tok = load_qwen_vision_with_template(&dir, &qwen_vocab, tmpl);
+
+        let err_user = tok
+            .render_chat_template_sync_with_content_order(
+                &[user_msg(content, 1)],
+                Some(false),
+                None,
+                Some(false),
+                MultimodalContentOrder::TextThenMedia,
+                Some("<|image_pad|>"),
+                RenderContextOptions::default(),
+            )
+            .expect_err(&format!("{label}: user divergent shadow must be refused"))
+            .to_string();
+        assert!(
+            err_user.contains("diverged from actual render after stripping boundary tags"),
+            "{label}: unexpected user divergent-shadow error: {err_user}",
+        );
+
+        let err_asst = tok
+            .render_chat_template_sync(
+                &[user_msg("show", 0), assistant_with_images(content, 1)],
+                Some(false),
+                None,
+                Some(false),
+                false,
+            )
+            .expect_err(&format!(
+                "{label}: assistant divergent shadow must be refused"
+            ))
+            .to_string();
+        assert!(
+            err_asst.contains("diverged from actual render after stripping boundary tags"),
+            "{label}: unexpected assistant divergent-shadow error: {err_asst}",
+        );
+    }
+}

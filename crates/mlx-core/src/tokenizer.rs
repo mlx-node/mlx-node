@@ -2568,9 +2568,10 @@ impl Qwen3Tokenizer {
     /// same string they did before — and what makes it idempotent: a second pass
     /// finds nothing and rewrites nothing.
     ///
-    /// Unparseable input is neutralised as plain text. For Muse-Glimmer such a
-    /// string cannot render at all (`render_atem` raises unless `arguments` parses
-    /// to a mapping), but the fallback does not rely on that staying true.
+    /// Unparseable input is neutralised as plain text — unless replacing control
+    /// markers with spaces turns originally malformed JSON into parseable JSON,
+    /// in which case it is refused instead of promoting marker-corrupted input
+    /// into structured JSON that bypassed [`Self::sanitize_json_markers`].
     fn sanitize_json_string_field(
         raw: &str,
         markers: &[&str],
@@ -2590,7 +2591,18 @@ impl Qwen3Tokenizer {
                     Ok(raw.to_string())
                 }
             }
-            Err(_) => Ok(Self::sanitize_marker_content(raw, markers)),
+            Err(_) => {
+                let cleaned = Self::sanitize_marker_content(raw, markers);
+                if cleaned != raw && serde_json::from_str::<serde_json::Value>(&cleaned).is_ok() {
+                    return Err(
+                        "invalid JSON field: malformed JSON became parseable only after \
+                         neutralising control markers; refusing to promote marker-corrupted input \
+                         into structured JSON"
+                            .to_string(),
+                    );
+                }
+                Ok(cleaned)
+            }
         }
     }
 
@@ -3437,6 +3449,13 @@ impl Qwen3Tokenizer {
     /// every verified inline image in its exact count and slot order (neither
     /// dropped, duplicated, nor reordered — e.g. by Qwen3.6's `</think>` split
     /// or an input-dependent branch that the cached static probe cannot see).
+    ///
+    /// Boundary sentinels are attached only to existing non-empty text segments
+    /// (empty segments stay empty so `parts.len()` and every `parts[i]["type"]`
+    /// match the real render identically). After rendering the shadow prompt,
+    /// every emitted boundary tag is verified left-to-right for exact pad count
+    /// and ordering while stripping the exact tags in a single pass, and the
+    /// stripped shadow output must match `rendered` byte-for-byte.
     #[allow(clippy::too_many_arguments)]
     fn verify_inline_image_render(
         tmpl: &minijinja::Template<'_, '_>,
@@ -3447,6 +3466,20 @@ impl Qwen3Tokenizer {
         content_order: MultimodalContentOrder,
         existing_image_placeholder: Option<&str>,
     ) -> std::result::Result<(), String> {
+        let non_split_image_count = |msg: &ChatMessage| -> usize {
+            if !matches!(msg.role.as_str(), "user" | "tool") {
+                return 0;
+            }
+            let image_count = msg.images.as_ref().map_or(0, Vec::len);
+            if image_count == 0 {
+                return 0;
+            }
+            let suppress_image_parts = existing_image_placeholder
+                .filter(|placeholder| !placeholder.is_empty())
+                .is_some_and(|placeholder| msg.content.contains(placeholder));
+            if suppress_image_parts { 0 } else { image_count }
+        };
+
         let mut expected_total = 0usize;
         let mut has_inline_image = false;
         for (idx, msg) in messages.iter().enumerate() {
@@ -3456,13 +3489,8 @@ impl Qwen3Tokenizer {
                 if count > 0 {
                     has_inline_image = true;
                 }
-            } else if matches!(msg.role.as_str(), "user" | "tool") {
-                let suppress_image_parts = existing_image_placeholder
-                    .filter(|placeholder| !placeholder.is_empty())
-                    .is_some_and(|placeholder| msg.content.contains(placeholder));
-                if !suppress_image_parts {
-                    expected_total += msg.images.as_ref().map_or(0, Vec::len);
-                }
+            } else {
+                expected_total += non_split_image_count(msg);
             }
         }
         if !has_inline_image {
@@ -3506,17 +3534,20 @@ impl Qwen3Tokenizer {
             .enumerate()
             .map(|(msg_idx, opt_segs)| {
                 opt_segs.as_ref().map(|segs| {
+                    use std::fmt::Write;
                     let k = segs.len().saturating_sub(1);
                     let mut tagged_segs = Vec::with_capacity(segs.len());
                     for (j, seg) in segs.iter().enumerate() {
+                        if seg.is_empty() {
+                            tagged_segs.push(String::new());
+                            continue;
+                        }
                         let mut s = String::new();
                         if j > 0 {
-                            use std::fmt::Write;
-                            let _ = write!(s, "{prefix}{msg_idx}_{}_r__", j - 1);
+                            let _ = write!(s, "{prefix}{msg_idx}_{j}_r__");
                         }
                         s.push_str(seg);
                         if j < k {
-                            use std::fmt::Write;
                             let _ = write!(s, "{prefix}{msg_idx}_{j}_l__");
                         }
                         tagged_segs.push(s);
@@ -3553,41 +3584,82 @@ impl Qwen3Tokenizer {
         }
 
         let mut cursor = 0usize;
-        for (msg_idx, opt_segs) in splits.iter().enumerate() {
-            let Some(segs) = opt_segs else {
-                continue;
-            };
-            let k = segs.len().saturating_sub(1);
-            for j in 0..k {
-                let left = format!("{prefix}{msg_idx}_{j}_l__");
-                let right = format!("{prefix}{msg_idx}_{j}_r__");
-                let Some(rel_left) = shadow[cursor..].find(&left) else {
+        let mut expected_before_next_tag = 0usize;
+        let mut stripped = String::with_capacity(rendered.len());
+
+        {
+            let mut expect_tag = |tag: &str,
+                                  expected_pads: usize,
+                                  msg_idx: usize,
+                                  seg_idx: usize|
+             -> std::result::Result<(), String> {
+                let Some(rel) = shadow[cursor..].find(tag) else {
                     return Err(format!(
                         "rendered prompt dropped, duplicated, or reordered a verified inline \
-                         image placeholder (missing left boundary for message {msg_idx}, \
-                         image {j})"
+                         image placeholder (missing boundary tag {tag:?} for message {msg_idx}, \
+                         segment {seg_idx})"
                     ));
                 };
-                let after_left = cursor + rel_left + left.len();
-                let Some(rel_right) = shadow[after_left..].find(&right) else {
+                let tag_start = cursor + rel;
+                let between = &shadow[cursor..tag_start];
+                let actual_pads = between.matches("<|image_pad|>").count();
+                if actual_pads != expected_pads || between.contains(&prefix) {
                     return Err(format!(
                         "rendered prompt dropped, duplicated, or reordered a verified inline \
-                         image placeholder (missing right boundary for message {msg_idx}, \
-                         image {j})"
-                    ));
-                };
-                let right_start = after_left + rel_right;
-                let between = &shadow[after_left..right_start];
-                let slot_pads = between.matches("<|image_pad|>").count();
-                if slot_pads != 1 || between.contains(&prefix) {
-                    return Err(format!(
-                        "rendered prompt dropped, duplicated, or reordered a verified inline \
-                         image placeholder (message {msg_idx}, image {j} emitted {slot_pads} \
-                         occurrence(s) of \"<|image_pad|>\" in its slot, expected 1)"
+                         image placeholder (message {msg_idx}, segment {seg_idx}: expected \
+                         {expected_pads} occurrence(s) of \"<|image_pad|>\" before boundary tag \
+                         {tag:?}, got {actual_pads})"
                     ));
                 }
-                cursor = right_start + right.len();
+                stripped.push_str(between);
+                cursor = tag_start + tag.len();
+                Ok(())
+            };
+
+            for (msg_idx, msg) in messages.iter().enumerate() {
+                if let Some(segs) = splits.get(msg_idx).and_then(Option::as_ref) {
+                    let k = segs.len().saturating_sub(1);
+                    for (j, seg) in segs.iter().enumerate() {
+                        if !seg.is_empty() {
+                            if j > 0 {
+                                let right_tag = format!("{prefix}{msg_idx}_{j}_r__");
+                                expect_tag(&right_tag, expected_before_next_tag, msg_idx, j)?;
+                                expected_before_next_tag = 0;
+                            }
+                            if j < k {
+                                let left_tag = format!("{prefix}{msg_idx}_{j}_l__");
+                                expect_tag(&left_tag, expected_before_next_tag, msg_idx, j)?;
+                                expected_before_next_tag = 0;
+                            }
+                        }
+                        if j < k {
+                            expected_before_next_tag += 1;
+                        }
+                    }
+                } else {
+                    expected_before_next_tag += non_split_image_count(msg);
+                }
             }
+        }
+
+        let tail = &shadow[cursor..];
+        let tail_pads = tail.matches("<|image_pad|>").count();
+        if tail_pads != expected_before_next_tag || tail.contains(&prefix) {
+            return Err(format!(
+                "rendered prompt dropped, duplicated, or reordered a verified inline image \
+                 placeholder (trailing segment emitted {tail_pads} occurrence(s) of \
+                 \"<|image_pad|>\", expected {expected_before_next_tag})"
+            ));
+        }
+        stripped.push_str(tail);
+
+        if stripped != rendered {
+            return Err(
+                "rendered prompt could not verify inline image placeholder positions: \
+                 boundary-tagged shadow render diverged from actual render after stripping \
+                 boundary tags"
+                    .to_string(),
+            );
         }
 
         Ok(())
