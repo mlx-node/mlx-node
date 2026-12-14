@@ -42,10 +42,25 @@ export interface FakeEngine {
 export const SELECT_PATH = '/v1/messages/count_tokens';
 export const UNLOAD_PATH = '/v1/models/unload';
 export const REFRESH_PATH = '/v1/models/refresh';
+export const PERF_METRICS_PATH = '/v1/debug/perf-metrics';
 
 export const DEFAULT_ENGINE_SCRIPT: EngineScript = (request) => {
   if (request.method === 'POST' && request.path === SELECT_PATH) return { json: { input_tokens: 1 } };
   if (request.method === 'POST' && request.path === UNLOAD_PATH) return { json: { unloaded: [] } };
+  if (request.method === 'POST' && request.path === PERF_METRICS_PATH) {
+    let enabled = false;
+    let sessionIds: string[] = [];
+    try {
+      const parsed = JSON.parse(request.body) as { enabled?: unknown; sessionIds?: unknown };
+      enabled = parsed.enabled === true;
+      sessionIds = Array.isArray(parsed.sessionIds)
+        ? parsed.sessionIds.filter((s): s is string => typeof s === 'string')
+        : [];
+    } catch {
+      return { status: 400, json: { error: 'bad json' } };
+    }
+    return { json: { ok: true, enabled, accepted: sessionIds } };
+  }
   return { status: 404, json: { error: 'not found' } };
 };
 

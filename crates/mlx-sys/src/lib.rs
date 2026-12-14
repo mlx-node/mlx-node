@@ -777,6 +777,8 @@ unsafe extern "C-unwind" {
     pub fn mlx_cuda_compute_capability(out_major: *mut i32, out_minor: *mut i32) -> bool;
     pub fn mlx_cuda_sm_count() -> i32;
     pub fn mlx_device_static_memory_info(out_total: *mut u64, out_is_unified: *mut bool) -> i32;
+    pub fn mlx_gpu_device_name(out_buf: *mut std::ffi::c_char, buf_len: usize) -> i32;
+    pub fn mlx_version() -> *const std::ffi::c_char;
     pub fn mlx_device_free_memory(out_free: *mut u64) -> i32;
     pub fn mlx_metal_is_nax_available() -> bool;
     /// Compiles and checks portable BF16/FP16 D256 attention pipelines.

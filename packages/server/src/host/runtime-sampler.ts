@@ -15,7 +15,7 @@ import { cpus, totalmem } from 'node:os';
 import { join, resolve } from 'node:path';
 
 import * as core from '@mlx-node/core';
-import { hostFormFactor, memoryStats, type SchedulerStats } from '@mlx-node/core';
+import { hostFormFactor, memoryStats, type RuntimeCapabilities, type SchedulerStats } from '@mlx-node/core';
 import { MODEL_FAMILY_DATA } from '@mlx-node/lm/family-data';
 
 import pkgJson from '../../package.json' with { type: 'json' };
@@ -41,7 +41,11 @@ import {
   type HostFormFactor,
   type HostKind,
   type RuntimeCapability,
+  type RuntimeGovernorDFlash2Snapshot,
   type RuntimeGovernorPressure,
+  type RuntimeGovernorRecord,
+  type RuntimeGovernorSchedulerSnapshot,
+  type RuntimeHardwareFingerprint,
   type RuntimeLiveFile,
   type RuntimeLiveGovernor,
   type RuntimeLiveLoad,
@@ -85,35 +89,129 @@ export const HEARTBEAT_BUSY_MS = 1000;
 export const HEARTBEAT_IDLE_MS = 5000;
 export const SAMPLE_BUSY_MS = 5000;
 export const SAMPLE_IDLE_MS = 60_000;
+export const GOV_BUSY_MS = 30_000;
+export const GOV_COUNTER_DEBOUNCE_MS = 5_000;
 export const EDGE_COALESCE_MS = 250;
 const MODEL_META_REFRESH_MS = SAMPLE_BUSY_MS;
 export const SCHED_IDLE_SETTLE_MS = 500;
 export const LIVE_TURNS_MAX = 32;
 export const LIVE_DEAD_AFTER_MS = 300_000;
+const GOV_DECISIONS_MAX = 32;
+const GOV_DECISION_LEN_MAX = 240;
+const GOV_ACCOUNTS_MAX = 32;
+const GOV_SCHEDULERS_MAX = 16;
+const LIVE_ERROR_LEN_MAX = 300;
 
 const DAY_MS = 86_400_000;
 
-/** The part of the server's health the heartbeat reads. */
+/** The part of the server's health the heartbeat and governor snapshots read. */
 export interface SamplerHealth {
   status: ServerHealthStatus;
+  unhealthyModels?: Array<{ id: string; reason: string | null }>;
+  lastLoad?: {
+    label: string | null;
+    startedAt: number;
+    finishedAt?: number;
+    ok?: boolean;
+    error?: string | null;
+  } | null;
   memory_governor?: {
+    limit?: number;
+    charged?: number;
+    headroom?: number;
     pressure?: string;
     denied_reservations?: number;
     host?: {
       measured: boolean;
+      available?: number;
       spare: number;
       spare_reserve: number;
       headroom: number;
       system_pressure: string;
       growth_allowed: boolean;
     };
+    accounts?: Array<{ name: string; current: number }>;
+    claims?: { waiting: number; bytes: number; oldest_ms: number };
+    resource_waits?: {
+      memory: number;
+      concurrency: number;
+      suspended: number;
+      draining: boolean;
+      held_behind_refusal: number;
+      oldest_ms: number;
+    };
     counters?: {
+      replans?: number;
+      resource_suspensions?: number;
+      resource_resumptions?: number;
+      resource_timeouts?: number;
+      capacity_exhausted?: number;
       publications_refused: number;
       metal_out_of_memory: number;
     };
+    ttft_parts_ms?: { own_prefill: number; claim_wait: number; decode: number; other_prefill: number };
+    decode_gap_causes?: {
+      prefill_unit: { gaps: number; ms: number };
+      claim_wait: { gaps: number; ms: number };
+      ssd_read: { gaps: number; ms: number };
+      pool_release: { gaps: number; ms: number };
+      replan: { gaps: number; ms: number };
+      other: { gaps: number; ms: number };
+      prefill_ms: number;
+    };
+    decode_gap_ms?: { p50: number; p99: number; max: number };
+    decisions?: string[];
+    scheduler?: Array<{
+      model?: string;
+      model_id: number;
+      queued: number;
+      waiting_resources: number;
+      waiting_prefix: number;
+      prefilling: number;
+      decoding: number;
+      prefill_batches: number;
+      prefill_rows: number;
+      decode_batches: number;
+      decode_batches_by_width: Record<string, number>;
+      decode_gap_target_ms: number;
+      contended_prefill_ms: { p50: number; p95: number; p99: number; max: number; total: number; samples: number };
+      prefill_units: number;
+      bound_cuts: number;
+      replans: number;
+    }>;
     dflash2_states: {
+      checkpoint_publications?: number;
+      replay_state_publications?: number;
+      junction_materializations?: number;
+      checkpoint_publication_failures?: number;
+      replay_state_publication_failures?: number;
+      junction_materialization_failures?: number;
+      deduplicated_state_publications?: number;
+      recycled_state_publications?: number;
+      checkpoint_retirements?: number;
+      lazy_junctions?: number;
+      checkpoint_evictions?: number;
+      evictions?: number;
+      entries?: number;
+      bytes?: number;
+      checkpoint_entries?: number;
+      checkpoint_bytes?: number;
+      in_use?: number;
+      disk_entries?: number;
+      disk_bytes?: number;
+      offloads?: number;
+      offload_failures?: number;
+      invalidations?: number;
+      disk_promotions?: number;
+      disk_promotions_skipped?: number;
       disk_state_publications?: number;
-      disk: { mode: string; limit_bytes: number };
+      disk: {
+        mode: string;
+        limit_bytes: number;
+        held_bytes?: number;
+        taken_back?: { states: number };
+        write_behind?: { waiting: number; durable: number; unneeded: number; refused: number };
+      };
     };
   };
 }
@@ -139,6 +237,10 @@ export interface RuntimeSamplerDeps {
   wiredLimit?: () => number;
   /** Laptop or desktop; defaults to the native addon, read once per sampler. */
   formFactor?: () => HostFormFactor | null;
+  /** Runtime backend/GPU capabilities; defaults to the native addon, read once per sampler. */
+  runtimeCapabilities?: () => Partial<RuntimeCapabilities> | null;
+  /** Free device VRAM reader (CUDA); defaults to the native addon when backend is `'cuda'`. */
+  freeDeviceMemory?: () => number | null;
   /** Runtime directory; defaults to {@link metricsRuntimeDir}. */
   dir?: string;
   /** Liveness probe for the start-up sweep. */
@@ -213,18 +315,29 @@ function safeWiredLimit(): number {
   }
 }
 
-/** Process-level Darwin footprint and host swap sample. */
+/** Process-level OS footprint, disk reads, swap, and memorystatus sample. */
 export interface ProcessMemorySample {
   physFootprint: number;
   peakPhysFootprint: number;
-  swapUsed: number | null;
+  swapUsed?: number | null;
+  diskReadBytes?: number | null;
+  swapTotal?: number | null;
+  memorystatusLevel?: number | null;
+}
+
+/** True when `proc_pid_rusage()` actually measured the process (non-zero footprint vs unsupported `(0, 0, 0)` sentinel). */
+function hasMeasuredRusage(stats: ProcessMemorySample): boolean {
+  return typeof stats.physFootprint === 'number' && Number.isFinite(stats.physFootprint) && stats.physFootprint > 0;
 }
 
 interface CoreProcessMemoryModule {
   processMemoryStats?: () => {
     physFootprint: number;
     peakPhysFootprint: number;
+    diskReadBytes?: number | null;
     swapUsed?: number | null;
+    swapTotal?: number | null;
+    memorystatusLevel?: number | null;
   };
 }
 
@@ -251,14 +364,84 @@ function safeProcessMemory(): ProcessMemorySample | null {
       typeof stats.swapUsed === 'number' && Number.isFinite(stats.swapUsed) && stats.swapUsed >= 0
         ? stats.swapUsed
         : null;
+    const diskReadBytes =
+      typeof stats.diskReadBytes === 'number' && Number.isFinite(stats.diskReadBytes) && stats.diskReadBytes >= 0
+        ? stats.diskReadBytes
+        : null;
+    const swapTotal =
+      typeof stats.swapTotal === 'number' && Number.isFinite(stats.swapTotal) && stats.swapTotal >= 0
+        ? stats.swapTotal
+        : null;
+    const memorystatusLevel =
+      typeof stats.memorystatusLevel === 'number' &&
+      Number.isFinite(stats.memorystatusLevel) &&
+      stats.memorystatusLevel >= 0
+        ? stats.memorystatusLevel
+        : null;
     return {
       physFootprint: stats.physFootprint,
       peakPhysFootprint,
       swapUsed,
+      ...(diskReadBytes !== null ? { diskReadBytes } : {}),
+      ...(swapTotal !== null ? { swapTotal } : {}),
+      ...(memorystatusLevel !== null ? { memorystatusLevel } : {}),
     };
   } catch {
     return null;
   }
+}
+
+function safeRuntimeCapabilities(): Partial<RuntimeCapabilities> | null {
+  try {
+    const read = (core as { getRuntimeCapabilities?: () => Partial<RuntimeCapabilities> }).getRuntimeCapabilities;
+    if (typeof read !== 'function') return null;
+    const caps = read();
+    return caps && typeof caps === 'object' ? caps : null;
+  } catch {
+    return null;
+  }
+}
+
+function hardwareFingerprintOf(caps: Partial<RuntimeCapabilities> | null): RuntimeHardwareFingerprint {
+  if (!caps) return {};
+  const out: RuntimeHardwareFingerprint = {};
+  if (typeof caps.backend === 'string' && caps.backend.trim().length > 0) out.backend = caps.backend.trim();
+  if (typeof caps.gpuName === 'string' && caps.gpuName.trim().length > 0) out.gpuName = caps.gpuName.trim();
+  if (typeof caps.gpuCoreCount === 'number' && Number.isInteger(caps.gpuCoreCount) && caps.gpuCoreCount > 0) {
+    out.gpuCoreCount = caps.gpuCoreCount;
+  }
+  if (typeof caps.appleGpuGen === 'number' && Number.isInteger(caps.appleGpuGen) && caps.appleGpuGen > 0) {
+    out.appleGpuGen = caps.appleGpuGen;
+  }
+  if (typeof caps.metalNax === 'boolean') out.metalNax = caps.metalNax;
+  if (typeof caps.cudaSmMajor === 'number' && Number.isInteger(caps.cudaSmMajor) && caps.cudaSmMajor >= 0) {
+    out.cudaSmMajor = caps.cudaSmMajor;
+  }
+  if (typeof caps.cudaSmMinor === 'number' && Number.isInteger(caps.cudaSmMinor) && caps.cudaSmMinor >= 0) {
+    out.cudaSmMinor = caps.cudaSmMinor;
+  }
+  if (typeof caps.isUnifiedMemory === 'boolean') out.isUnifiedMemory = caps.isUnifiedMemory;
+  if (typeof caps.mlxVersion === 'string' && caps.mlxVersion.trim().length > 0) out.mlxVersion = caps.mlxVersion.trim();
+  return out;
+}
+
+function safeFreeDeviceMemory(backend: string | undefined): number | null {
+  if (backend !== 'cuda') return null;
+  try {
+    const read = (core as { queryFreeDeviceMemoryBytes?: () => number | null }).queryFreeDeviceMemoryBytes;
+    if (typeof read !== 'function') return null;
+    const bytes = read();
+    return typeof bytes === 'number' && Number.isFinite(bytes) && bytes >= 0 ? bytes : null;
+  } catch {
+    return null;
+  }
+}
+
+function sanitizeLineText(value: unknown, maxLen: number): string | undefined {
+  if (typeof value !== 'string') return undefined;
+  const cleaned = value.replace(/[\r\n]+/g, ' ').trim();
+  if (cleaned.length === 0) return undefined;
+  return cleaned.length > maxLen ? cleaned.slice(0, maxLen) : cleaned;
 }
 
 function safeFormFactor(): HostFormFactor | null {
@@ -483,6 +666,201 @@ function liveGovernor(gov: SamplerHealth['memory_governor']): RuntimeLiveGoverno
   };
 }
 
+function buildGovernorRecord(
+  gov: SamplerHealth['memory_governor'],
+  ts: number,
+  startedAt: number,
+): RuntimeGovernorRecord | null {
+  if (gov === undefined || gov.host === undefined || gov.counters === undefined) return null;
+  const pressure = governorPressure(gov.pressure);
+  const hostPressure = governorPressure(gov.host.system_pressure);
+  if (pressure === null || hostPressure === null || typeof gov.host.growth_allowed !== 'boolean') return null;
+  const rec: RuntimeGovernorRecord = {
+    v: 1,
+    k: 'gov',
+    ts,
+    pid: process.pid,
+    startedAt,
+    pressure,
+    hostPressure,
+    growthAllowed: gov.host.growth_allowed,
+    limitBytes: nonNegOr0(gov.limit),
+    chargedBytes: nonNegOr0(gov.charged),
+    headroomBytes: nonNegOr0(gov.headroom),
+    replans: nonNegOr0(gov.counters.replans),
+    resourceSuspensions: nonNegOr0(gov.counters.resource_suspensions),
+    resourceResumptions: nonNegOr0(gov.counters.resource_resumptions),
+    resourceTimeouts: nonNegOr0(gov.counters.resource_timeouts),
+    capacityExhausted: nonNegOr0(gov.counters.capacity_exhausted),
+    metalOutOfMemory: nonNegOr0(gov.counters.metal_out_of_memory),
+    publicationsRefused: nonNegOr0(gov.counters.publications_refused),
+    deniedReservations: nonNegOr0(gov.denied_reservations),
+  };
+  if (gov.ttft_parts_ms !== undefined) {
+    rec.ttftPartsMs = {
+      ownPrefill: nonNegOr0(gov.ttft_parts_ms.own_prefill),
+      claimWait: nonNegOr0(gov.ttft_parts_ms.claim_wait),
+      decode: nonNegOr0(gov.ttft_parts_ms.decode),
+      otherPrefill: nonNegOr0(gov.ttft_parts_ms.other_prefill),
+    };
+  }
+  if (gov.decode_gap_ms !== undefined) {
+    rec.decodeGapMs = {
+      p50: nonNegOr0(gov.decode_gap_ms.p50),
+      p99: nonNegOr0(gov.decode_gap_ms.p99),
+      max: nonNegOr0(gov.decode_gap_ms.max),
+    };
+  }
+  if (gov.decode_gap_causes !== undefined) {
+    const gc = gov.decode_gap_causes;
+    rec.decodeGapCauses = {
+      prefillUnit: { gaps: nonNegOr0(gc.prefill_unit?.gaps), ms: nonNegOr0(gc.prefill_unit?.ms) },
+      claimWait: { gaps: nonNegOr0(gc.claim_wait?.gaps), ms: nonNegOr0(gc.claim_wait?.ms) },
+      ssdRead: { gaps: nonNegOr0(gc.ssd_read?.gaps), ms: nonNegOr0(gc.ssd_read?.ms) },
+      poolRelease: { gaps: nonNegOr0(gc.pool_release?.gaps), ms: nonNegOr0(gc.pool_release?.ms) },
+      replan: { gaps: nonNegOr0(gc.replan?.gaps), ms: nonNegOr0(gc.replan?.ms) },
+      other: { gaps: nonNegOr0(gc.other?.gaps), ms: nonNegOr0(gc.other?.ms) },
+      prefillMs: nonNegOr0(gc.prefill_ms),
+    };
+  }
+  if (gov.claims !== undefined) {
+    rec.claims = {
+      waiting: nonNegOr0(gov.claims.waiting),
+      bytes: nonNegOr0(gov.claims.bytes),
+      oldestMs: nonNegOr0(gov.claims.oldest_ms),
+    };
+  }
+  if (gov.resource_waits !== undefined) {
+    rec.resourceWaits = {
+      memory: nonNegOr0(gov.resource_waits.memory),
+      concurrency: nonNegOr0(gov.resource_waits.concurrency),
+      suspended: nonNegOr0(gov.resource_waits.suspended),
+      draining: gov.resource_waits.draining === true,
+      heldBehindRefusal: nonNegOr0(gov.resource_waits.held_behind_refusal),
+      oldestMs: nonNegOr0(gov.resource_waits.oldest_ms),
+    };
+  }
+  if (Array.isArray(gov.accounts) && gov.accounts.length > 0) {
+    const accounts: Array<{ name: string; current: number }> = [];
+    for (const acc of gov.accounts) {
+      if (accounts.length >= GOV_ACCOUNTS_MAX) break;
+      const name = sanitizeLineText(acc?.name, 64);
+      if (name !== undefined) accounts.push({ name, current: nonNegOr0(acc.current) });
+    }
+    if (accounts.length > 0) rec.accounts = accounts;
+  }
+  if (Array.isArray(gov.scheduler) && gov.scheduler.length > 0) {
+    const schedulers: RuntimeGovernorSchedulerSnapshot[] = [];
+    for (const s of gov.scheduler) {
+      if (schedulers.length >= GOV_SCHEDULERS_MAX) break;
+      const model = sanitizeLineText(s.model, 128);
+      const byWidth: Record<string, number> = {};
+      if (s.decode_batches_by_width && typeof s.decode_batches_by_width === 'object') {
+        for (const [k, v] of Object.entries(s.decode_batches_by_width)) {
+          const safeKey = sanitizeLineText(k, 16);
+          if (safeKey !== undefined) byWidth[safeKey] = nonNegOr0(v);
+        }
+      }
+      schedulers.push({
+        ...(model !== undefined ? { model } : {}),
+        modelId: nonNegOr0(s.model_id),
+        queued: nonNegOr0(s.queued),
+        waitingResources: nonNegOr0(s.waiting_resources),
+        waitingPrefix: nonNegOr0(s.waiting_prefix),
+        prefilling: nonNegOr0(s.prefilling),
+        decoding: nonNegOr0(s.decoding),
+        prefillBatches: nonNegOr0(s.prefill_batches),
+        prefillRows: nonNegOr0(s.prefill_rows),
+        decodeBatches: nonNegOr0(s.decode_batches),
+        decodeBatchesByWidth: byWidth,
+        decodeGapTargetMs: nonNegOr0(s.decode_gap_target_ms),
+        contendedPrefillMs: {
+          p50: nonNegOr0(s.contended_prefill_ms?.p50),
+          p95: nonNegOr0(s.contended_prefill_ms?.p95),
+          p99: nonNegOr0(s.contended_prefill_ms?.p99),
+          max: nonNegOr0(s.contended_prefill_ms?.max),
+          total: nonNegOr0(s.contended_prefill_ms?.total),
+          samples: nonNegOr0(s.contended_prefill_ms?.samples),
+        },
+        prefillUnits: nonNegOr0(s.prefill_units),
+        boundCuts: nonNegOr0(s.bound_cuts),
+        replans: nonNegOr0(s.replans),
+      });
+    }
+    if (schedulers.length > 0) rec.scheduler = schedulers;
+  }
+  if (gov.dflash2_states !== undefined) {
+    const ds = gov.dflash2_states;
+    const snapshot: RuntimeGovernorDFlash2Snapshot = {
+      entries: nonNegOr0(ds.entries),
+      bytes: nonNegOr0(ds.bytes),
+      checkpointEntries: nonNegOr0(ds.checkpoint_entries),
+      checkpointBytes: nonNegOr0(ds.checkpoint_bytes),
+      inUse: nonNegOr0(ds.in_use),
+      evictions: nonNegOr0(ds.evictions),
+      checkpointEvictions: nonNegOr0(ds.checkpoint_evictions),
+      diskEntries: nonNegOr0(ds.disk_entries),
+      diskBytes: nonNegOr0(ds.disk_bytes),
+      offloads: nonNegOr0(ds.offloads),
+      offloadFailures: nonNegOr0(ds.offload_failures),
+      invalidations: nonNegOr0(ds.invalidations),
+      diskPromotions: nonNegOr0(ds.disk_promotions),
+      diskPromotionsSkipped: nonNegOr0(ds.disk_promotions_skipped),
+      diskStatePublications: nonNegOr0(ds.disk_state_publications),
+      checkpointPublications: nonNegOr0(ds.checkpoint_publications),
+      replayStatePublications: nonNegOr0(ds.replay_state_publications),
+      junctionMaterializations: nonNegOr0(ds.junction_materializations),
+      checkpointPublicationFailures: nonNegOr0(ds.checkpoint_publication_failures),
+      replayStatePublicationFailures: nonNegOr0(ds.replay_state_publication_failures),
+      junctionMaterializationFailures: nonNegOr0(ds.junction_materialization_failures),
+      deduplicatedStatePublications: nonNegOr0(ds.deduplicated_state_publications),
+      recycledStatePublications: nonNegOr0(ds.recycled_state_publications),
+      checkpointRetirements: nonNegOr0(ds.checkpoint_retirements),
+      lazyJunctions: nonNegOr0(ds.lazy_junctions),
+      disk: {
+        mode: sanitizeLineText(ds.disk?.mode, 32) ?? 'off',
+        limitBytes: nonNegOr0(ds.disk?.limit_bytes),
+        heldBytes: nonNegOr0(ds.disk?.held_bytes),
+        takenBack: nonNegOr0(ds.disk?.taken_back?.states),
+        writeBehind: {
+          waiting: nonNegOr0(ds.disk?.write_behind?.waiting),
+          durable: nonNegOr0(ds.disk?.write_behind?.durable),
+          unneeded: nonNegOr0(ds.disk?.write_behind?.unneeded),
+          refused: nonNegOr0(ds.disk?.write_behind?.refused),
+        },
+      },
+    };
+    rec.dflash2States = snapshot;
+  }
+  if (Array.isArray(gov.decisions) && gov.decisions.length > 0) {
+    const tail = gov.decisions.slice(-GOV_DECISIONS_MAX);
+    const decisions: string[] = [];
+    for (const line of tail) {
+      const cleaned = sanitizeLineText(line, GOV_DECISION_LEN_MAX);
+      if (cleaned !== undefined) decisions.push(cleaned);
+    }
+    if (decisions.length > 0) rec.decisions = decisions;
+  }
+  return rec;
+}
+
+function governorPressureKey(rec: RuntimeGovernorRecord): string {
+  return `${rec.pressure}:${rec.hostPressure}:${rec.growthAllowed ? 1 : 0}`;
+}
+
+function governorCounterKey(rec: RuntimeGovernorRecord): string {
+  return [
+    rec.replans,
+    rec.resourceSuspensions,
+    rec.resourceResumptions,
+    rec.resourceTimeouts,
+    rec.capacityExhausted,
+    rec.metalOutOfMemory,
+    rec.publicationsRefused,
+    rec.deniedReservations,
+  ].join(':');
+}
+
 function allDigits(text: string): boolean {
   if (text.length === 0) return false;
   for (let i = 0; i < text.length; i++) {
@@ -570,6 +948,7 @@ interface TickSnapshot {
   queued: number;
   mem?: { activeBytes: number; peakBytes: number; cacheBytes: number };
   procMem?: ProcessMemorySample | null;
+  freeVramBytes?: number | null;
   rss?: number;
   rejected?: number;
   health?: SamplerHealth | null;
@@ -591,8 +970,10 @@ class Sampler implements RuntimeSampler {
   private readonly startedAt: number;
   private readonly memory: () => { activeBytes: number; peakBytes: number; cacheBytes: number };
   private readonly processMemory: () => ProcessMemorySample | null;
+  private readonly freeDeviceMemory: () => number | null;
   private readonly wiredLimit: number;
   private readonly formFactor: HostFormFactor | null;
+  private readonly hardware: RuntimeHardwareFingerprint;
   private timer: ReturnType<typeof setTimeout> | null = null;
   private nextTickAt = 0;
   private stopped = false;
@@ -607,6 +988,9 @@ class Sampler implements RuntimeSampler {
   private lastSampleAt: number | null = null;
   private lastSampleBusy = false;
   private lastResidentKey = '';
+  private lastGovAt: number | null = null;
+  private lastGovPressureKey = '';
+  private lastGovCounterKey = '';
   private prevCounters: TurnCounters;
   private prevRejected: number;
 
@@ -636,6 +1020,14 @@ class Sampler implements RuntimeSampler {
     this.processMemory = deps.processMemory ?? safeProcessMemory;
     this.wiredLimit = finiteOr0((deps.wiredLimit ?? safeWiredLimit)());
     this.formFactor = (deps.formFactor ?? safeFormFactor)();
+    let caps: Partial<RuntimeCapabilities> | null = null;
+    try {
+      caps = (deps.runtimeCapabilities ?? safeRuntimeCapabilities)();
+    } catch {
+      caps = null;
+    }
+    this.hardware = hardwareFingerprintOf(caps);
+    this.freeDeviceMemory = deps.freeDeviceMemory ?? (() => safeFreeDeviceMemory(this.hardware.backend));
     this.trace =
       deps.trace ??
       new RuntimeTrace({
@@ -651,6 +1043,7 @@ class Sampler implements RuntimeSampler {
           wiredLimitBytes: this.wiredLimit,
           totalMemBytes: totalmem(),
           chip: (cpus()[0]?.model ?? '').trim(),
+          ...this.hardware,
         },
       });
     this.prevCounters = turnCounters();
@@ -823,6 +1216,18 @@ class Sampler implements RuntimeSampler {
     return snap.procMem;
   }
 
+  private freeVramOf(snap: TickSnapshot): number | null {
+    if (snap.freeVramBytes === undefined) {
+      try {
+        const value = this.freeDeviceMemory();
+        snap.freeVramBytes = typeof value === 'number' && Number.isFinite(value) && value >= 0 ? value : null;
+      } catch {
+        snap.freeVramBytes = null;
+      }
+    }
+    return snap.freeVramBytes;
+  }
+
   private rssOf(snap: TickSnapshot): number {
     snap.rss ??= process.memoryUsage.rss();
     return snap.rss;
@@ -870,6 +1275,7 @@ class Sampler implements RuntimeSampler {
         this.writeSample(now, views, busy, snap, work);
         this.lastResidentKey = residentKey;
       }
+      this.maybeWriteGovernor(now, busy, this.healthOf(snap), false);
       this.snapshotSchedulers(now, views);
       settleDelay = this.nextSchedulerSettleDelayMs(now, views);
       tickOk = true;
@@ -924,10 +1330,39 @@ class Sampler implements RuntimeSampler {
     if (dropped > 0) rec.dropped = dropped;
     const procMem = this.procMemOf(snap);
     if (procMem !== null) {
-      rec.physFootprint = procMem.physFootprint;
-      rec.peakPhysFootprint = procMem.peakPhysFootprint;
-      if (procMem.swapUsed !== null) rec.swapUsed = procMem.swapUsed;
+      if (hasMeasuredRusage(procMem)) {
+        rec.physFootprint = procMem.physFootprint;
+        if (
+          typeof procMem.peakPhysFootprint === 'number' &&
+          Number.isFinite(procMem.peakPhysFootprint) &&
+          procMem.peakPhysFootprint >= 0
+        ) {
+          rec.peakPhysFootprint = procMem.peakPhysFootprint;
+        }
+        if (
+          typeof procMem.diskReadBytes === 'number' &&
+          Number.isFinite(procMem.diskReadBytes) &&
+          procMem.diskReadBytes >= 0
+        ) {
+          rec.diskReadBytes = procMem.diskReadBytes;
+        }
+      }
+      if (typeof procMem.swapUsed === 'number' && Number.isFinite(procMem.swapUsed) && procMem.swapUsed >= 0) {
+        rec.swapUsed = procMem.swapUsed;
+      }
+      if (typeof procMem.swapTotal === 'number' && Number.isFinite(procMem.swapTotal) && procMem.swapTotal >= 0) {
+        rec.swapTotal = procMem.swapTotal;
+      }
+      if (
+        typeof procMem.memorystatusLevel === 'number' &&
+        Number.isFinite(procMem.memorystatusLevel) &&
+        procMem.memorystatusLevel >= 0
+      ) {
+        rec.memorystatusLevel = procMem.memorystatusLevel;
+      }
     }
+    const freeVramBytes = this.freeVramOf(snap);
+    if (freeVramBytes !== null) rec.freeVramBytes = freeVramBytes;
     const pipelines = this.pipelineStats();
     if (pipelines !== null) rec.pipelinesCreatedWhileServing = pipelines.createdServing;
     this.prevCounters = counters;
@@ -936,6 +1371,27 @@ class Sampler implements RuntimeSampler {
     this.lastSampleAt = now;
     this.lastSampleBusy = busy;
     this.busySinceSample = busy;
+    this.trace.append(rec);
+  }
+
+  private maybeWriteGovernor(now: number, busy: boolean, health: SamplerHealth | null, forceOnSched: boolean): void {
+    const gov = health?.memory_governor;
+    if (gov === undefined) return;
+    const rec = buildGovernorRecord(gov, now, this.startedAt);
+    if (rec === null) return;
+    const pressureKey = governorPressureKey(rec);
+    const counterKey = governorCounterKey(rec);
+    const elapsed = this.lastGovAt === null ? Infinity : now - this.lastGovAt;
+    const shouldWrite =
+      this.lastGovAt === null ||
+      forceOnSched ||
+      pressureKey !== this.lastGovPressureKey ||
+      (counterKey !== this.lastGovCounterKey && elapsed >= GOV_COUNTER_DEBOUNCE_MS) ||
+      (busy && elapsed >= GOV_BUSY_MS);
+    if (!shouldWrite) return;
+    this.lastGovAt = now;
+    this.lastGovPressureKey = pressureKey;
+    this.lastGovCounterKey = counterKey;
     this.trace.append(rec);
   }
 
@@ -1044,6 +1500,9 @@ class Sampler implements RuntimeSampler {
       ssdRestoreWaiting: finiteOr0(stats.ssdRestoreWaiting),
       ssdRestoreBytes: finiteOr0(stats.ssdRestoreBytes),
       ssdRestoreWaitMs: finiteOr0(stats.ssdRestoreWaitMs),
+      prefillTokens: finiteOr0(stats.prefillTokens),
+      prefillMicros: finiteOr0(stats.prefillMicros),
+      replans: finiteOr0(stats.replans),
       occHist: (stats.decodeBatchOccupancyHist ?? []).map((b) => [finiteOr0(b.occupancy), finiteOr0(b.steps)]),
     };
     state.pool = {
@@ -1054,6 +1513,11 @@ class Sampler implements RuntimeSampler {
       reclaimableBlocks: rec.reclaimableBlocks,
     };
     this.trace.append(rec);
+    try {
+      this.maybeWriteGovernor(ts, false, this.deps.health(), true);
+    } catch {
+      // Best-effort governor flush alongside idle scheduler stats.
+    }
   }
 
   private liveModel(view: BindingView, now: number, busy: boolean): RuntimeLiveModel {
@@ -1143,9 +1607,34 @@ class Sampler implements RuntimeSampler {
   ): RuntimeLiveFile {
     const mem = this.memOf(snap);
     const procMem = this.procMemOf(snap);
+    const freeVramBytes = this.freeVramOf(snap);
     const counters = snap.counters;
     const health = this.healthOf(snap);
     const models = views.map((view) => this.liveModel(view, now, busy));
+    const unhealthyModels =
+      health?.unhealthyModels && health.unhealthyModels.length > 0
+        ? health.unhealthyModels.map((entry) => ({
+            name: sanitizeLineText(entry.id, 128) ?? 'unknown',
+            reason: sanitizeLineText(entry.reason, LIVE_ERROR_LEN_MAX) ?? 'unhealthy',
+          }))
+        : undefined;
+    let lastLoad: RuntimeLiveFile['lastLoad'];
+    if (
+      health?.lastLoad != null &&
+      typeof health.lastLoad.startedAt === 'number' &&
+      Number.isFinite(health.lastLoad.startedAt)
+    ) {
+      const error = sanitizeLineText(health.lastLoad.error, LIVE_ERROR_LEN_MAX);
+      lastLoad = {
+        label: sanitizeLineText(health.lastLoad.label, 128) ?? 'unknown',
+        startedAt: health.lastLoad.startedAt,
+        ...(typeof health.lastLoad.finishedAt === 'number' && Number.isFinite(health.lastLoad.finishedAt)
+          ? { finishedAt: health.lastLoad.finishedAt }
+          : {}),
+        ...(typeof health.lastLoad.ok === 'boolean' ? { ok: health.lastLoad.ok } : {}),
+        ...(error !== undefined ? { error } : {}),
+      };
+    }
     return {
       v: 3,
       pid: process.pid,
@@ -1155,6 +1644,7 @@ class Sampler implements RuntimeSampler {
       host: this.deps.host.kind,
       version: String(pkgJson.version),
       port: this.deps.host.port,
+      ...this.hardware,
       formFactor: this.formFactor,
       persistPagedCache: this.deps.host.persistPagedCache,
       coldCapture: liveColdCapture(this.deps.host.coldCapture),
@@ -1175,12 +1665,38 @@ class Sampler implements RuntimeSampler {
         ...(procMem === null
           ? {}
           : {
-              physFootprint: procMem.physFootprint,
-              peakPhysFootprint: procMem.peakPhysFootprint,
-              ...(procMem.swapUsed === null ? {} : { swapUsed: procMem.swapUsed }),
+              ...(hasMeasuredRusage(procMem)
+                ? {
+                    physFootprint: procMem.physFootprint,
+                    ...(typeof procMem.peakPhysFootprint === 'number' &&
+                    Number.isFinite(procMem.peakPhysFootprint) &&
+                    procMem.peakPhysFootprint >= 0
+                      ? { peakPhysFootprint: procMem.peakPhysFootprint }
+                      : {}),
+                    ...(typeof procMem.diskReadBytes === 'number' &&
+                    Number.isFinite(procMem.diskReadBytes) &&
+                    procMem.diskReadBytes >= 0
+                      ? { diskReadBytes: procMem.diskReadBytes }
+                      : {}),
+                  }
+                : {}),
+              ...(typeof procMem.swapUsed === 'number' && Number.isFinite(procMem.swapUsed) && procMem.swapUsed >= 0
+                ? { swapUsed: procMem.swapUsed }
+                : {}),
+              ...(typeof procMem.swapTotal === 'number' && Number.isFinite(procMem.swapTotal) && procMem.swapTotal >= 0
+                ? { swapTotal: procMem.swapTotal }
+                : {}),
+              ...(typeof procMem.memorystatusLevel === 'number' &&
+              Number.isFinite(procMem.memorystatusLevel) &&
+              procMem.memorystatusLevel >= 0
+                ? { memorystatusLevel: procMem.memorystatusLevel }
+                : {}),
             }),
+        ...(freeVramBytes === null ? {} : { freeVramBytes }),
       },
       governor: liveGovernor(health?.memory_governor),
+      ...(unhealthyModels !== undefined ? { unhealthyModels } : {}),
+      ...(lastLoad !== undefined ? { lastLoad } : {}),
       work: { ms: roundedWorkMs(work.ms) },
       rates: { windowMs: rates.windowMs, outputTps: rates.outputTps, prefillTps: rates.prefillTps },
       loading: this.liveLoads(),

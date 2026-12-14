@@ -169,7 +169,7 @@ import {
   type StripNotice,
 } from './chat/blockers';
 import { BrowserAskCard } from './chat/browser-ask';
-import { ComposerMenu, modelBases, PlanChip, planChip, startModel } from './chat/composer-tools';
+import { ComposerMenu, modelBases, PerfMetricsChip, PlanChip, planChip, startModel } from './chat/composer-tools';
 import {
   conversationPath,
   deleteContent,
@@ -1007,21 +1007,25 @@ export default function Chat(): ReactElement {
           ? isNew || conversationId === null
             ? CHAT.history.exportEmpty
             : null
-          : slash.op === 'rewind'
-            ? isNew || conversationId === null || rewindLast === null
-              ? CHAT.history.rewindEmpty
-              : (rewindReason ?? rewindAt(rewindLast))
-            : slash.op === 'fork'
-              ? isNew || conversationId === null
-                ? CHAT.history.forkEmpty
-                : forkReason
-              : slash.op === 'recap'
+          : slash.op === 'perf-metrics'
+            ? isNew || conversationId === null
+              ? CHAT.perfMetrics.empty
+              : null
+            : slash.op === 'rewind'
+              ? isNew || conversationId === null || rewindLast === null
+                ? CHAT.history.rewindEmpty
+                : (rewindReason ?? rewindAt(rewindLast))
+              : slash.op === 'fork'
                 ? isNew || conversationId === null
-                  ? CHAT.history.recapEmpty
-                  : recapReason
-                : isNew || conversationId === null
-                  ? CHAT.history.compactEmpty
-                  : compactReason;
+                  ? CHAT.history.forkEmpty
+                  : forkReason
+                : slash.op === 'recap'
+                  ? isNew || conversationId === null
+                    ? CHAT.history.recapEmpty
+                    : recapReason
+                  : isNew || conversationId === null
+                    ? CHAT.history.compactEmpty
+                    : compactReason;
   let blocked = blocker?.reason;
   if (blocked === undefined && isNew && mode === 'work') blocked = placeBlock(newPick);
   if (blocked === undefined && isNew && mode === 'work' && newFolder !== null && folderTooLong(newFolder))
@@ -1247,8 +1251,24 @@ export default function Chat(): ReactElement {
 
   const [exportOpen, setExportOpen] = useState(false);
 
-  /** A typed app command runs its op as the menu row does; `/context` also while an answer runs. */
-  const runAppCommand = (text: string, op: AppCommandName): void => {
+  const perfMetrics = !isNew && conv?.conversation.perfMetrics === true;
+  const savePerfMetrics = async (targetId: string, next: boolean): Promise<void> => {
+    try {
+      await mutate<ConversationInfo>('PATCH', conversationPath(targetId), { perfMetrics: next });
+      const text = next ? CHAT.perfMetrics.on : CHAT.perfMetrics.off;
+      if (shownPlaceRef.current === targetId) setStripError({ tone: 'neutral', text });
+      announce(text);
+    } catch {
+      toast.error(CHAT.perfMetrics.failed);
+    }
+  };
+  const disablePerfMetrics = (): void => {
+    if (isNew || conversationId === null) return;
+    void savePerfMetrics(conversationId, false);
+  };
+
+  /** A typed app command runs its op as the menu row does; `/context`, `/export-for-debug` and `/perf-metrics` also while an answer runs. */
+  const runAppCommand = (text: string, op: AppCommandName, args: string): void => {
     const takeCommand = (): void => {
       if (readDraft(place) === text) setDraft(slashRest(text));
     };
@@ -1259,6 +1279,20 @@ export default function Chat(): ReactElement {
       return;
     }
     if (conversationId === null || isNew) return;
+    if (op === 'perf-metrics') {
+      if (readDraft(place) === text) setDraft('');
+      const arg = args.trim().toLowerCase();
+      if (arg !== '' && arg !== 'on' && arg !== 'off') {
+        setStripError({ tone: 'warning', text: CHAT.perfMetrics.usage });
+        announce(CHAT.perfMetrics.usage);
+        focusComposer();
+        return;
+      }
+      const next = arg === '' ? !perfMetrics : arg === 'on';
+      void savePerfMetrics(conversationId, next);
+      focusComposer();
+      return;
+    }
     if (op === 'context') {
       takeCommand();
       historyActions.showContext(conversationId);
@@ -1304,7 +1338,7 @@ export default function Chat(): ReactElement {
     const typed = slashDraft(text, mode, commandList);
     if (typed.kind === 'unknown') return;
     if (typed.kind === 'app') {
-      runAppCommand(text, typed.op);
+      runAppCommand(text, typed.op, typed.args);
       return;
     }
     if (modeBlocker(connected, host, mode, noLocalModels) !== null) return;
@@ -1545,7 +1579,7 @@ export default function Chat(): ReactElement {
     // App commands are never queued: one whose op is on while the agent is busy (`/context`) runs now.
     const typed = slashDraft(text, mode, commandList);
     if (typed.kind === 'app') {
-      runAppCommand(text, typed.op);
+      runAppCommand(text, typed.op, typed.args);
       return;
     }
     if (typed.kind === 'unknown') return;
@@ -3801,6 +3835,7 @@ export default function Chat(): ReactElement {
         />
       ) : null}
       {mode === 'work' ? <PlanChip view={plan} busy={busy} onToggle={togglePlan} /> : null}
+      <PerfMetricsChip active={perfMetrics} onDisable={disablePerfMetrics} />
     </>
   );
 

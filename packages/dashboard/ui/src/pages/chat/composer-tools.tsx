@@ -1,4 +1,4 @@
-import { FileText, Folder, Globe, Mail, NotebookPen, Paperclip, Plus, SquareSlash } from 'lucide-react';
+import { FileText, Folder, Gauge, Globe, Mail, NotebookPen, Paperclip, Plus, SquareSlash } from 'lucide-react';
 import { type ReactElement, useCallback, useEffect, useRef, useState } from 'react';
 import { useNavigate } from 'react-router-dom';
 
@@ -955,6 +955,35 @@ export function PlanChip({
         give={2}
         data-plan-chip=""
         onClick={onToggle}
+      />
+    </Tooltip>
+  );
+}
+
+/**
+ * Chat and Work: the opt-in `/perf-metrics` indicator chip in the tools row.
+ * Hidden when off; visible when active; clicking turns perf metrics off for the conversation.
+ */
+export function PerfMetricsChip({
+  active,
+  onDisable,
+}: {
+  active: boolean;
+  onDisable: () => void;
+}): ReactElement | null {
+  if (!active) return null;
+  return (
+    <Tooltip content={CHAT.perfMetrics.tip}>
+      <ToolChip
+        icon={<Gauge size={14} strokeWidth={1.75} />}
+        label={CHAT.perfMetrics.chip}
+        aria-label={CHAT.perfMetrics.chip}
+        state="on"
+        tone="active"
+        pressed
+        give={2}
+        data-perf-metrics-chip=""
+        onClick={onDisable}
       />
     </Tooltip>
   );

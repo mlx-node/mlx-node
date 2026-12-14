@@ -44,7 +44,7 @@ export {
   type RemoteReplyPost,
 } from './liveness.js';
 export { LEDGER_DIR_ENV, readAppEnds } from '../panel-ledger.js';
-export { WINDOWS_STORE_ENV } from '../main/child-env.js';
+export { TRACE_DIR_ENV, WINDOWS_STORE_ENV } from '../main/child-env.js';
 
 /** The part of the runtime a pong reads: in-memory lookups, no worker call, no fs. */
 export interface PongRuntime {

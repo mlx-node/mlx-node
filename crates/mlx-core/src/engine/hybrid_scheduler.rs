@@ -40,7 +40,9 @@ use crate::engine::governor::ledger::{
     Taken as LedgerTaken, UnitKey as LedgerKey, UnitRuns, Victim, VictimQuery, VictimSource,
     WantedChains,
 };
-use crate::engine::governor::metrics::{GapClock, PassWork, Timeline, TtftClock, WholeTurnScope};
+use crate::engine::governor::metrics::{
+    Gap, GapCause, GapClock, PassWork, Timeline, TtftClock, TtftPart, WholeTurnScope,
+};
 use crate::engine::governor::wait::{
     LaneWork, ResourceWait, WaitReason, Waiter, defer_resource_retry, defer_wait, note_refusal,
     resource_timeout, retry_ready, sync_claims, tick,
@@ -2797,12 +2799,77 @@ pub(crate) struct TurnClock {
     gap: GapClock,
     token_events: u64,
     seen_events: u64,
+    /// Per-turn decode-gap cause accumulator, populated only when per-request
+    /// `perf_metrics` is enabled on a ledger-governed turn (`None` = zero overhead).
+    turn_gaps: Option<crate::profiling::TurnDecodeGapCauses>,
 }
 
 impl TurnClock {
+    pub(crate) fn with_ttft(ttft: TtftClock, perf_metrics: bool) -> Self {
+        Self {
+            ttft,
+            gap: GapClock::default(),
+            token_events: 0,
+            seen_events: 0,
+            turn_gaps: perf_metrics.then(crate::profiling::TurnDecodeGapCauses::default),
+        }
+    }
+
     /// Tokens went out to the client.
     pub(crate) fn token_event(&mut self) {
         self.token_events += 1;
+    }
+
+    /// Accumulate a completed inter-token gap into this turn's cause counters
+    /// when per-request `perf_metrics` is active. Zero overhead when off.
+    pub(crate) fn record_gap(&mut self, gap: &Gap) {
+        let Some(causes) = self.turn_gaps.as_mut() else {
+            return;
+        };
+        if let Some(cause) = gap.cause {
+            match cause {
+                GapCause::PrefillUnit => {
+                    causes.prefill_unit = causes.prefill_unit.saturating_add(1);
+                    causes.prefill_ms += gap.prefill_seconds * 1000.0;
+                }
+                GapCause::ClaimWait => {
+                    causes.claim_wait = causes.claim_wait.saturating_add(1);
+                }
+                GapCause::SsdRead => {
+                    causes.ssd_read = causes.ssd_read.saturating_add(1);
+                }
+                GapCause::PoolRelease => {
+                    causes.pool_release = causes.pool_release.saturating_add(1);
+                }
+                GapCause::Replan => {
+                    causes.replan = causes.replan.saturating_add(1);
+                }
+                GapCause::Other => {
+                    causes.other = causes.other.saturating_add(1);
+                }
+            }
+        }
+    }
+
+    /// Snapshot per-turn TTFT breakdown (ms) and decode-gap cause counters.
+    /// Returns `(None, None)` when per-request `perf_metrics` is disabled.
+    pub(crate) fn perf_snapshot(
+        &self,
+    ) -> (
+        Option<crate::profiling::TurnTtftPartsMs>,
+        Option<crate::profiling::TurnDecodeGapCauses>,
+    ) {
+        let Some(gaps) = self.turn_gaps else {
+            return (None, None);
+        };
+        let held = self.ttft.held;
+        let ttft_parts = crate::profiling::TurnTtftPartsMs {
+            own_prefill: held[TtftPart::OwnPrefill as usize] * 1000.0,
+            claim_wait: held[TtftPart::ClaimWait as usize] * 1000.0,
+            decode: held[TtftPart::Decode as usize] * 1000.0,
+            other_prefill: held[TtftPart::OtherPrefill as usize] * 1000.0,
+        };
+        (Some(ttft_parts), Some(gaps))
     }
 }
 
@@ -3652,7 +3719,7 @@ impl<B: HybridSchedulerBackend> HybridStepExecutor<'_, B> {
         }
         if turn.payload.params.max_new_tokens == 0 {
             turn.payload.clock.token_event();
-            if turn.payload.params.report_performance {
+            if turn.payload.params.report_performance || turn.payload.params.perf_metrics {
                 turn.payload.first_token_instant = Some(Instant::now());
             }
             turn.payload.profiler.snapshot_memory_after();
@@ -3718,7 +3785,9 @@ impl<B: HybridSchedulerBackend> HybridStepExecutor<'_, B> {
         // The prefill-sampled token is emitted only here, one decode forward
         // later; stamping TTFT at the sample hides that forward (seconds on a
         // cold request) inside decode time.
-        if turn.payload.params.report_performance && turn.payload.first_token_instant.is_none() {
+        if (turn.payload.params.report_performance || turn.payload.params.perf_metrics)
+            && turn.payload.first_token_instant.is_none()
+        {
             turn.payload.first_token_instant = Some(Instant::now());
         }
     }
@@ -8010,6 +8079,9 @@ impl<B: HybridSchedulerBackend> HybridSchedulerState<B> {
                 clock.seen_events = clock.token_events;
                 let parts = clock.ttft.first_tokens();
                 let gap = clock.gap.token(now, releases, replans);
+                if let Some(gap) = gap {
+                    clock.record_gap(&gap);
+                }
                 if !scratch {
                     if let Some(parts) = parts {
                         governor.first_tokens(&parts);
@@ -10671,10 +10743,11 @@ impl<B: HybridSchedulerBackend> HybridSchedulerState<B> {
             .saturating_add(restore.as_ref().map_or(0, B::restore_reserved_blocks));
         let is_streaming = response.sink().is_some();
         let generation_stream = Stream::generation();
-        let mut profiler = DecodeProfiler::new(
+        let mut profiler = DecodeProfiler::new_for_request(
             self.inner
                 .profiler_label(admitted.plan.is_delta, is_streaming),
             self.inner.family_name(),
+            admitted.params.perf_metrics,
         );
         profiler.set_prompt_tokens(
             self.inner
@@ -10683,13 +10756,16 @@ impl<B: HybridSchedulerBackend> HybridSchedulerState<B> {
         profiler.snapshot_memory_before();
         // On the ledger a request's TTFT runs from its arrival (Splash counts
         // from submission).
-        let generation_start = admitted.params.report_performance.then(|| {
-            if self.judge_policy() == JudgePolicy::Ledger {
-                enqueued_at
-            } else {
-                Instant::now()
-            }
-        });
+        let is_ledger = self.judge_policy() == JudgePolicy::Ledger;
+        let generation_start = (admitted.params.report_performance || admitted.params.perf_metrics)
+            .then(|| {
+                if is_ledger {
+                    enqueued_at
+                } else {
+                    Instant::now()
+                }
+            });
+        let clock_perf_metrics = admitted.params.perf_metrics && is_ledger;
         let reuse_cache = admitted.plan.is_delta || admitted.params.reuse_cache;
         let extra_eos_ids = admitted.params.extra_eos_ids.clone();
         #[cfg(any(test, feature = "test-hooks"))]
@@ -10767,10 +10843,7 @@ impl<B: HybridSchedulerBackend> HybridSchedulerState<B> {
             cell,
             draft_lane: None,
             turn_history_pin: admitted.turn_history_pin,
-            clock: TurnClock {
-                ttft,
-                ..TurnClock::default()
-            },
+            clock: TurnClock::with_ttft(ttft, clock_perf_metrics),
             prompt_parts,
             stream_stalled_since: None,
         };
@@ -11846,6 +11919,7 @@ impl<B: HybridSchedulerBackend> HybridSchedulerState<B> {
                 return;
             }
         }
+        let (ttft_parts_ms, decode_gap_causes) = turn.payload.clock.perf_snapshot();
         let sink = turn.payload.response.sink();
         let finish = if vacated {
             engine::paged_turn::emit_paged_turn_result::<B>
@@ -11879,6 +11953,8 @@ impl<B: HybridSchedulerBackend> HybridSchedulerState<B> {
                 turn_history_pin: crate::tokenizer::turn_history::TurnHistoryPin::from_option(
                     turn.payload.turn_history_pin.as_ref(),
                 ),
+                ttft_parts_ms,
+                decode_gap_causes,
             },
         );
         self.inner.release_scheduled_speculation(turn.seq_id);
@@ -13255,4 +13331,91 @@ pub fn stream_rx_is_stalled_aborted_for_test(
     rx: &crate::model_thread::StreamRx<ChatStreamChunk>,
 ) -> bool {
     rx.is_stalled_aborted()
+}
+
+#[cfg(test)]
+mod turn_clock_perf_tests {
+    use super::*;
+
+    #[test]
+    fn turn_clock_perf_disabled_returns_none_and_ignores_gaps() {
+        let mut ttft = TtftClock::default();
+        ttft.hold(0.25, Some(TtftPart::OwnPrefill));
+        let mut clock = TurnClock::with_ttft(ttft, false);
+        clock.record_gap(&Gap {
+            seconds: 0.8,
+            cause: Some(GapCause::PrefillUnit),
+            prefill_seconds: 0.75,
+        });
+        assert_eq!(clock.perf_snapshot(), (None, None));
+    }
+
+    #[test]
+    fn turn_clock_perf_enabled_captures_ttft_parts_and_all_gap_causes() {
+        let mut ttft = TtftClock::default();
+        ttft.hold(0.125, Some(TtftPart::OwnPrefill));
+        ttft.hold(0.050, Some(TtftPart::ClaimWait));
+        ttft.hold(0.030, Some(TtftPart::Decode));
+        ttft.hold(0.200, Some(TtftPart::OtherPrefill));
+
+        let mut clock = TurnClock::with_ttft(ttft, true);
+        // Sub-threshold gap (cause: None) must not increment any counter.
+        clock.record_gap(&Gap {
+            seconds: 0.1,
+            cause: None,
+            prefill_seconds: 0.0,
+        });
+        // Every attributed GapCause increments its matching counter.
+        clock.record_gap(&Gap {
+            seconds: 0.7,
+            cause: Some(GapCause::PrefillUnit),
+            prefill_seconds: 0.65,
+        });
+        clock.record_gap(&Gap {
+            seconds: 0.9,
+            cause: Some(GapCause::PrefillUnit),
+            prefill_seconds: 0.85,
+        });
+        clock.record_gap(&Gap {
+            seconds: 0.6,
+            cause: Some(GapCause::ClaimWait),
+            prefill_seconds: 0.0,
+        });
+        clock.record_gap(&Gap {
+            seconds: 0.6,
+            cause: Some(GapCause::SsdRead),
+            prefill_seconds: 0.0,
+        });
+        clock.record_gap(&Gap {
+            seconds: 0.6,
+            cause: Some(GapCause::PoolRelease),
+            prefill_seconds: 0.0,
+        });
+        clock.record_gap(&Gap {
+            seconds: 0.6,
+            cause: Some(GapCause::Replan),
+            prefill_seconds: 0.0,
+        });
+        clock.record_gap(&Gap {
+            seconds: 0.6,
+            cause: Some(GapCause::Other),
+            prefill_seconds: 0.0,
+        });
+
+        let (ttft_parts, gap_causes) = clock.perf_snapshot();
+        let parts = ttft_parts.expect("ttft_parts_ms");
+        assert!((parts.own_prefill - 125.0).abs() < 1e-6);
+        assert!((parts.claim_wait - 50.0).abs() < 1e-6);
+        assert!((parts.decode - 30.0).abs() < 1e-6);
+        assert!((parts.other_prefill - 200.0).abs() < 1e-6);
+
+        let causes = gap_causes.expect("decode_gap_causes");
+        assert_eq!(causes.prefill_unit, 2);
+        assert_eq!(causes.claim_wait, 1);
+        assert_eq!(causes.ssd_read, 1);
+        assert_eq!(causes.pool_release, 1);
+        assert_eq!(causes.replan, 1);
+        assert_eq!(causes.other, 1);
+        assert!((causes.prefill_ms - 1500.0).abs() < 1e-6);
+    }
 }

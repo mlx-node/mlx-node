@@ -98,6 +98,17 @@ export function inSpans(at: number | null, spans: ReadonlyArray<[number, number]
   return spans.some(([from, to]) => at >= from && at <= to);
 }
 
+/** Whether a trace ending at `ts` (lasting `durationMs`) falls in a rewound span of its session. */
+export function isRewoundTrace(ts: number, durationMs: number | null, cut: RewindCut | null): boolean {
+  if (cut === null || cut.spans.length === 0) return false;
+  if (inSpans(ts, cut.spans)) return true;
+  if (durationMs !== null && durationMs > 0) {
+    const startTs = ts - Math.trunc(durationMs);
+    if (inSpans(startTs, cut.spans)) return true;
+  }
+  return false;
+}
+
 /** An append-only JSON lines file without its lines whose `field` time falls in a rewound span. */
 export function dropRewoundLines(raw: string, field: string, spans: ReadonlyArray<[number, number]>): string {
   if (spans.length === 0) return raw;

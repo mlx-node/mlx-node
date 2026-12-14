@@ -86,6 +86,10 @@ export interface WorkerApiContext extends ApiPaths {
   chatIndex: () => WorkIndex;
   /** `scratch-folders.json`: the folders Work without a folder made. Only their rows are marked. Read only here. */
   scratchFolders: string;
+  /** Per-session prompt size files (`~/.mlx-node/metrics/context`). */
+  contextSizesDir?: string;
+  /** Per-session composer records (`~/.mlx-node/chat/composer`), used to read session-level flags like `perfMetrics`. */
+  composerDir?: string;
   /** Where Export for debug saves its zip (`~/Downloads`). */
   exportDir?: string;
   /** Export for debug's snapshots, between the scan and the save. */

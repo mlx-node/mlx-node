@@ -28,6 +28,7 @@ import {
 } from './idle-sweeper.js';
 import { runGuardedModelLoad, type LoadModelOptions } from './load-model.js';
 import { ModelWorkCoordinator } from './model-work-coordinator.js';
+import type { PerfMetricsRegistry } from './perf-metrics-registry.js';
 import { ModelRegistry } from './registry.js';
 import { RerankService, resolveRerankLimits, type RerankServiceOptions } from './rerank-service.js';
 import { activeSSEStreamCountForResponses } from './streaming.js';
@@ -450,6 +451,8 @@ export interface ServerInstance {
   suspendDrains(): () => void;
   /** The weights' idle release, when {@link ServerConfig.releaseWeights} is set. */
   readonly weights: WeightResidency | null;
+  /** Per-session registry toggling opt-in `/perf-metrics on` profiling. */
+  readonly perfMetrics: PerfMetricsRegistry;
 }
 
 /**
@@ -721,6 +724,7 @@ export async function createServer(config?: ServerConfig): Promise<ServerInstanc
     health,
     close,
     weights,
+    perfMetrics: registry.perfMetrics,
     loadModel(opts: LoadModelOptions): Promise<void> {
       return runGuardedModelLoad({ idleSweeper: chatSweeper, modelWorkCoordinator, registry }, opts);
     },

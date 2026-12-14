@@ -37,9 +37,23 @@ pub struct RuntimeCapabilities {
     pub supports_dense_dflash2: bool,
     /// Whether MoE DFlash2 speculative decoding is supported.
     pub supports_moe_dflash2: bool,
+    /// Human-readable GPU device name (e.g. `"Apple M4 Max"`, `"NVIDIA GB10"`), if available.
+    pub gpu_name: Option<String>,
+    /// GPU core count (Metal GPU cores on Apple Silicon; CUDA SM count on NVIDIA), if reported.
+    pub gpu_core_count: Option<u32>,
+    /// Apple GPU architecture generation (e.g. M1=13 .. M5=17), or absent off Metal.
+    pub apple_gpu_gen: Option<u32>,
+    /// Whether Metal NAX kernels are available on this device, or absent off Metal.
+    pub metal_nax: Option<bool>,
+    /// CUDA compute capability major version, or absent off CUDA.
+    pub cuda_sm_major: Option<u32>,
+    /// CUDA compute capability minor version, or absent off CUDA.
+    pub cuda_sm_minor: Option<u32>,
+    /// Linked MLX C++ library version string (e.g. `"0.33.0"`), if available.
+    pub mlx_version: Option<String>,
 }
 
-/// Query static host backend and runtime feature capabilities.
+/// Query static host backend and runtime feature capabilities (context-free).
 #[napi]
 pub fn get_runtime_capabilities() -> RuntimeCapabilities {
     let c = caps();
@@ -58,7 +72,20 @@ pub fn get_runtime_capabilities() -> RuntimeCapabilities {
         supports_fused_gdn: is_metal || is_cuda,
         supports_dense_dflash2: is_metal || is_cuda,
         supports_moe_dflash2: is_metal,
+        gpu_name: c.gpu_name.clone(),
+        gpu_core_count: c.gpu_core_count,
+        apple_gpu_gen: c.apple_gpu_gen,
+        metal_nax: is_metal.then_some(c.metal_nax),
+        cuda_sm_major: c.cuda_sm.map(|(major, _)| u32::from(major)),
+        cuda_sm_minor: c.cuda_sm.map(|(_, minor)| u32::from(minor)),
+        mlx_version: c.mlx_version.clone(),
     }
+}
+
+/// Query dynamic free GPU memory in bytes (NVML-first on discrete CUDA), if available.
+#[napi]
+pub fn query_free_device_memory_bytes() -> Option<f64> {
+    query_free_device_memory().map(|b| b as f64)
 }
 
 /// Static GPU backend compiled into and detected on this host (constant per process).
@@ -78,7 +105,7 @@ pub enum ActiveBackend {
 }
 
 /// Static device capabilities cached once lazily on first query.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone)]
 #[allow(dead_code)]
 pub struct BackendCaps {
     pub host_gpu: HostGpuBackend,
@@ -87,6 +114,9 @@ pub struct BackendCaps {
     pub cuda_sm: Option<(u8, u8)>,
     pub apple_gpu_gen: Option<u32>,
     pub metal_nax: bool,
+    pub gpu_name: Option<String>,
+    pub gpu_core_count: Option<u32>,
+    pub mlx_version: Option<String>,
 }
 
 const DEV_UNINIT: u8 = 2;
@@ -141,6 +171,48 @@ fn probe_caps() -> BackendCaps {
         (None, false)
     };
 
+    let gpu_name = if host_gpu != HostGpuBackend::None {
+        let mut buf = [0u8; 256];
+        let rc = unsafe {
+            mlx_sys::mlx_gpu_device_name(buf.as_mut_ptr() as *mut std::ffi::c_char, buf.len())
+        };
+        if rc == 0 {
+            let nul = buf.iter().position(|&b| b == 0).unwrap_or(buf.len());
+            let name = String::from_utf8_lossy(&buf[..nul]).trim().to_string();
+            (!name.is_empty()).then_some(name)
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+
+    let gpu_core_count = match host_gpu {
+        HostGpuBackend::Metal => {
+            let count = unsafe { mlx_sys::mlx_gpu_reported_core_count() };
+            (count > 0).then_some(count as u32)
+        }
+        HostGpuBackend::Cuda => {
+            let count = unsafe { mlx_sys::mlx_cuda_sm_count() };
+            (count > 0).then_some(count as u32)
+        }
+        HostGpuBackend::None => None,
+    };
+
+    let mlx_version = {
+        let ptr = unsafe { mlx_sys::mlx_version() };
+        if ptr.is_null() {
+            None
+        } else {
+            // SAFETY: `mlx_version()` returns a static NUL-terminated C string (or `""`).
+            let version = unsafe { std::ffi::CStr::from_ptr(ptr) }
+                .to_string_lossy()
+                .trim()
+                .to_string();
+            (!version.is_empty()).then_some(version)
+        }
+    };
+
     // Seed the default-device atomic mirror lazily on first probe.
     let raw_dev = unsafe { mlx_sys::mlx_default_device() };
     let mirrored = if raw_dev == 0 { DEV_CPU } else { DEV_GPU };
@@ -154,6 +226,9 @@ fn probe_caps() -> BackendCaps {
         cuda_sm,
         apple_gpu_gen,
         metal_nax,
+        gpu_name,
+        gpu_core_count,
+        mlx_version,
     }
 }
 
@@ -715,6 +790,47 @@ mod tests {
         if cuda_ops_available() {
             assert_eq!(CUDA_GRAPHS_DISABLE_STATE.lock().unwrap().0, 0);
             assert_eq!(unsafe { mlx_sys::mlx_cuda_get_use_graphs() }, initial);
+        }
+    }
+
+    #[test]
+    fn runtime_capabilities_static_fields_are_consistent() {
+        let caps = super::get_runtime_capabilities();
+        assert!(
+            matches!(caps.backend.as_str(), "metal" | "cuda" | "cpu"),
+            "unexpected backend: {}",
+            caps.backend
+        );
+        if let Some(ref version) = caps.mlx_version {
+            assert!(!version.is_empty());
+        }
+        match caps.backend.as_str() {
+            "metal" => {
+                assert!(caps.metal_nax.is_some());
+                assert!(caps.cuda_sm_major.is_none());
+                assert!(caps.cuda_sm_minor.is_none());
+            }
+            "cuda" => {
+                assert!(caps.metal_nax.is_none());
+                assert!(caps.apple_gpu_gen.is_none());
+                assert!(caps.cuda_sm_major.is_some());
+                assert!(caps.cuda_sm_minor.is_some());
+                assert!(caps.gpu_name.as_deref().is_some_and(|s| !s.is_empty()));
+                assert!(caps.gpu_core_count.is_some_and(|c| c > 0));
+            }
+            "cpu" => {
+                assert!(caps.metal_nax.is_none());
+                assert!(caps.apple_gpu_gen.is_none());
+                assert!(caps.cuda_sm_major.is_none());
+                assert!(caps.cuda_sm_minor.is_none());
+                assert!(caps.gpu_name.is_none());
+                assert!(caps.gpu_core_count.is_none());
+            }
+            _ => unreachable!(),
+        }
+        // query_free_device_memory_bytes must not panic and, when Some, is positive.
+        if let Some(free) = super::query_free_device_memory_bytes() {
+            assert!(free > 0.0);
         }
     }
 }

@@ -1476,6 +1476,10 @@ export interface RuntimeProcessLive {
     physFootprint?: number;
     peakPhysFootprint?: number;
     swapUsed?: number;
+    swapTotal?: number;
+    diskReadBytes?: number;
+    memorystatusLevel?: number;
+    freeVramBytes?: number;
   };
   /** Memory governor pressure and publication counters; null while inactive or from an older engine. */
   governor: RuntimeLiveGovernor | null;

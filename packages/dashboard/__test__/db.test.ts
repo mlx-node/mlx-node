@@ -10,6 +10,7 @@ import { describe, expect, it } from 'vite-plus/test';
 import { EXPECTED_COLUMNS, openDashboardDb, SCHEMA_VERSION } from '../src/db/open.js';
 import {
   ALL_TABLES,
+  runtimeGov,
   runtimeLoads,
   runtimeProcs,
   runtimeSamples,
@@ -185,7 +186,7 @@ describe('dashboard db', () => {
   // version ahead) is as unusable as an older one — an exact-match check must
   // reject it and rebuild, not open it blind.
   it('stores the measured prefill window and rebuilds an index stamped 9', () => {
-    expect(SCHEMA_VERSION).toBe(17);
+    expect(SCHEMA_VERSION).toBe(18);
     const d = mkdtempSync(join(tmpdir(), 'dash-prefill-'));
     const file = join(d, 'index.db');
     const seed = openDashboardDb(file);
@@ -571,7 +572,7 @@ describe('dashboard db', () => {
     // live schema via `fixtureTable`, so a new column lands in all of them at
     // once and each keeps exactly the one gap `expectFixtureGaps` pins.
     const uv = first.sqlite.prepare('PRAGMA user_version').get() as { user_version: number };
-    expect(uv.user_version).toBe(17);
+    expect(uv.user_version).toBe(18);
     first.close();
 
     // Reopening the rebuilt file validates in place: no second quarantine.
@@ -717,15 +718,18 @@ describe('dashboard db', () => {
       'idx_runtime_samples_source_file',
       'idx_runtime_sched_ts',
       'idx_runtime_loads_ts',
+      'idx_runtime_gov_proc_ts',
+      'idx_runtime_gov_source_file',
     ]) {
       expect(indexes).toContain(name);
     }
     close();
   });
 
-  it('EXPECTED_COLUMNS covers all seven tables', () => {
+  it('EXPECTED_COLUMNS covers all eight tables', () => {
     expect(Object.keys(EXPECTED_COLUMNS).sort()).toEqual([
       'runtime_files',
+      'runtime_gov',
       'runtime_loads',
       'runtime_procs',
       'runtime_samples',
@@ -909,6 +913,212 @@ describe('dashboard db', () => {
       warmupPeakBytes: 22_000_000_000,
     });
     dash.close();
+    rmSync(d, { recursive: true, force: true });
+  });
+
+  it('rebuilds a version 17 index with v18 telemetry columns and runtime_gov table', () => {
+    const d = mkdtempSync(join(tmpdir(), 'dash-v17-'));
+    const file = join(d, 'index.db');
+    const raw = new DatabaseSync(file);
+    raw.exec(
+      fixtureSchema(['runtime_gov'], {
+        traces: [
+          'slot_reason',
+          'setup_ms',
+          'decode_elapsed_ms',
+          'mem_cache_bytes',
+          'error_code',
+          'perf_metrics',
+          'turn_config_json',
+          'perf_detail_json',
+        ],
+        runtime_procs: [
+          'backend',
+          'gpu_name',
+          'gpu_core_count',
+          'apple_gpu_gen',
+          'metal_nax',
+          'cuda_sm_major',
+          'cuda_sm_minor',
+          'is_unified_memory',
+          'mlx_version',
+          'uptime_ms',
+        ],
+        runtime_samples: [
+          'phys_footprint',
+          'peak_phys_footprint',
+          'swap_used',
+          'swap_total',
+          'disk_read_bytes',
+          'memorystatus_level',
+          'free_vram_bytes',
+          'dropped',
+          'pipelines_created_while_serving',
+        ],
+        runtime_sched: ['prefill_tokens', 'prefill_micros', 'replans'],
+      }),
+    );
+    raw.exec('PRAGMA user_version = 17;');
+    raw.close();
+
+    const dash = openDashboardDb(file);
+    expect(readdirSync(d).filter((n) => n.startsWith('index.db.corrupt-'))).toHaveLength(1);
+
+    dash.db
+      .insert(traces)
+      .values(
+        traceRow('t-v18', {
+          slotReason: 'memory',
+          setupMs: 12.5,
+          decodeElapsedMs: 432.1,
+          memCacheBytes: 1_048_576,
+          errorCode: 'E_METAL_OOM',
+          perfMetrics: 1,
+          turnConfigJson: JSON.stringify({ kvFormat: 'int8', paged: true }),
+          perfDetailJson: JSON.stringify({
+            itlMs: { samples: 4, mean: 12.5, p50: 12, p95: 15, p99: 16, max: 16, stallsOver500Ms: 0 },
+          }),
+        }),
+      )
+      .run();
+    dash.db
+      .insert(runtimeProcs)
+      .values({
+        procKey: '100-42',
+        pid: 42,
+        startedAt: 100,
+        backend: 'metal',
+        gpuName: 'Apple M5 Max',
+        gpuCoreCount: 40,
+        appleGpuGen: 16,
+        metalNax: 1,
+        cudaSmMajor: 0,
+        cudaSmMinor: 0,
+        isUnifiedMemory: 1,
+        mlxVersion: '0.30.1',
+        firstTs: 100,
+        lastTs: 200,
+        exitTs: 200,
+        uptimeMs: 100,
+      })
+      .run();
+    dash.db
+      .insert(runtimeSamples)
+      .values({
+        procKey: '100-42',
+        ts: 150,
+        busy: 1,
+        physFootprint: 10_000,
+        peakPhysFootprint: 12_000,
+        swapUsed: 100,
+        swapTotal: 1000,
+        diskReadBytes: 4096,
+        memorystatusLevel: 65,
+        freeVramBytes: 0,
+        dropped: 2,
+        pipelinesCreatedWhileServing: 7,
+        sourceFile: 'f.jsonl',
+      })
+      .run();
+    dash.db
+      .insert(runtimeSched)
+      .values({
+        procKey: '100-42',
+        ts: 160,
+        model: 'm',
+        prefillTokens: 2048,
+        prefillMicros: 55_000,
+        replans: 3,
+        sourceFile: 'f.jsonl',
+      })
+      .run();
+    dash.db
+      .insert(runtimeGov)
+      .values({
+        procKey: '100-42',
+        ts: 170,
+        pressure: 'warning',
+        hostPressure: 'normal',
+        growthAllowed: 0,
+        limitBytes: 100_000,
+        chargedBytes: 80_000,
+        headroomBytes: 20_000,
+        replans: 2,
+        resourceSuspensions: 1,
+        resourceResumptions: 1,
+        resourceTimeouts: 0,
+        capacityExhausted: 0,
+        metalOutOfMemory: 0,
+        publicationsRefused: 3,
+        deniedReservations: 4,
+        detailJson: JSON.stringify({ decisions: ['shrink_pool'] }),
+        sourceFile: 'f.jsonl',
+      })
+      .run();
+
+    expect(dash.db.select().from(traces).all()[0]).toMatchObject({
+      slotReason: 'memory',
+      setupMs: 12.5,
+      decodeElapsedMs: 432.1,
+      memCacheBytes: 1_048_576,
+      errorCode: 'E_METAL_OOM',
+      perfMetrics: 1,
+    });
+    expect(dash.db.select().from(runtimeProcs).all()[0]).toMatchObject({
+      backend: 'metal',
+      gpuName: 'Apple M5 Max',
+      gpuCoreCount: 40,
+      appleGpuGen: 16,
+      metalNax: 1,
+      isUnifiedMemory: 1,
+      mlxVersion: '0.30.1',
+      uptimeMs: 100,
+    });
+    expect(dash.db.select().from(runtimeSamples).all()[0]).toMatchObject({
+      physFootprint: 10_000,
+      peakPhysFootprint: 12_000,
+      swapUsed: 100,
+      swapTotal: 1000,
+      diskReadBytes: 4096,
+      memorystatusLevel: 65,
+      freeVramBytes: 0,
+      dropped: 2,
+      pipelinesCreatedWhileServing: 7,
+    });
+    expect(dash.db.select().from(runtimeSched).all()[0]).toMatchObject({
+      prefillTokens: 2048,
+      prefillMicros: 55_000,
+      replans: 3,
+    });
+    expect(dash.db.select().from(runtimeGov).all()[0]).toMatchObject({
+      procKey: '100-42',
+      pressure: 'warning',
+      hostPressure: 'normal',
+      growthAllowed: 0,
+      limitBytes: 100_000,
+      chargedBytes: 80_000,
+      headroomBytes: 20_000,
+      publicationsRefused: 3,
+      deniedReservations: 4,
+      detailJson: JSON.stringify({ decisions: ['shrink_pool'] }),
+    });
+
+    const plan = (
+      dash.sqlite
+        .prepare('EXPLAIN QUERY PLAN SELECT ts FROM runtime_gov WHERE proc_key = ? ORDER BY ts DESC LIMIT 1')
+        .all('100-42') as Array<{ detail: string }>
+    )
+      .map((r) => r.detail)
+      .join(' | ');
+    expect(plan).toContain('idx_runtime_gov_proc_ts');
+
+    dash.close();
+
+    // Reopening validates in place without a second quarantine.
+    const second = openDashboardDb(file);
+    expect(second.db.select().from(runtimeGov).all()).toHaveLength(1);
+    second.close();
+    expect(readdirSync(d).filter((n) => n.startsWith('index.db.corrupt-'))).toHaveLength(1);
     rmSync(d, { recursive: true, force: true });
   });
 });

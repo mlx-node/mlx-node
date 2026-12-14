@@ -52,6 +52,8 @@ pub struct FinishPagedTurnArgs<'a> {
     pub sink: Option<&'a dyn ChunkSink>,
     pub emitter: Option<Box<dyn StreamEmitter>>,
     pub turn_history_pin: crate::tokenizer::turn_history::TurnHistoryPin<'a>,
+    pub ttft_parts_ms: Option<crate::profiling::TurnTtftPartsMs>,
+    pub decode_gap_causes: Option<crate::profiling::TurnDecodeGapCauses>,
 }
 
 pub fn finish_paged_turn<B: PagedBackend>(
@@ -109,7 +111,7 @@ fn emit_paged_turn_result_at<B: PagedBackend>(
 ) -> Result<TurnOutput> {
     let perf_prefill_tokens =
         backend.paged_perf_prefill_tokens(args.prompt_tokens.len(), args.suffix_len);
-    let performance = if args.params.report_performance {
+    let performance = if args.params.report_performance || args.params.perf_metrics {
         compute_performance_metrics(
             args.generation_start,
             args.first_token_instant,
@@ -133,6 +135,11 @@ fn emit_paged_turn_result_at<B: PagedBackend>(
                 };
             }
             backend.augment_performance(args.profiler, &mut metrics);
+            args.profiler.fill_request_perf_metrics(&mut metrics);
+            if args.params.perf_metrics {
+                metrics.ttft_parts_ms = args.ttft_parts_ms;
+                metrics.decode_gap_causes = args.decode_gap_causes;
+            }
             metrics
         })
     } else {
@@ -259,7 +266,7 @@ pub fn run_paged_turn<B: PagedBackend>(
     let tokenizer = args.tokenizer.clone();
     let eos_id = args.eos_id;
     let p = args.params;
-    let report_perf = p.report_performance;
+    let report_perf = p.report_performance || p.perf_metrics;
     let max_new_tokens = p.max_new_tokens;
     let thinking = args.thinking;
     let is_delta = args.plan.is_delta;
@@ -331,9 +338,10 @@ pub fn run_paged_turn<B: PagedBackend>(
         .wired_limit_bytes()
         .map(|bytes| crate::stream::WiredLimitContext::new(bytes, vec![generation_stream]));
 
-    let mut profiler = crate::decode_profiler::DecodeProfiler::new(
+    let mut profiler = crate::decode_profiler::DecodeProfiler::new_for_request(
         backend.profiler_label(is_delta, is_streaming),
         backend.family_name(),
+        p.perf_metrics,
     );
     profiler.set_prompt_tokens(suffix_len as u32);
     profiler.snapshot_memory_before();
@@ -583,6 +591,8 @@ pub fn run_paged_turn<B: PagedBackend>(
             sink: args.sink,
             emitter: turn_streaming.map(|ts| ts.emitter),
             turn_history_pin: crate::tokenizer::turn_history::TurnHistoryPin::Ambient,
+            ttft_parts_ms: None,
+            decode_gap_causes: None,
         },
         generation_finished_at,
     )

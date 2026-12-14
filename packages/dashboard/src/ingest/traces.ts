@@ -28,6 +28,7 @@ type ParsedTrace = Record<string, unknown>;
 const OUTCOMES = ['ok', 'error', 'cancelled'];
 const ERROR_KINDS = ['finish_error', 'exception'];
 const FAIL_PHASES = ['queued', 'slot', 'prepare', 'prefill', 'decode'];
+export const SLOT_REASONS = ['exclusive', 'coalesce', 'prefill_order', 'memory', 'lane'] as const;
 const ENDPOINTS = ['messages', 'responses', 'systemone', 'other'];
 const DISPATCHES = ['start', 'continue', 'continue_tool'];
 const STATE_TIER_MODES = ['persistent', 'temp', 'off'];
@@ -35,6 +36,10 @@ const CLIENT_CALLS = ['turn', 'compact', 'side'];
 export const EXPERT_RESIDENCIES = ['direct', 'host-gate', 'store-plan', 'rows', 'mmap', 'streamed'] as const;
 const REASONING_CLOSES = ['model', 'budget', 'cycle', 'open'] as const;
 const THINKING_BUDGET_FROM = ['request', 'server'] as const;
+const KV_FORMATS = ['int8', 'bf16'] as const;
+const KV_QUANTS = ['symmetric_int8', 'none'] as const;
+const MODEL_FORMATS = ['gguf', 'mlx'] as const;
+const REASONING_EFFORTS = ['none', 'off', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max'] as const;
 /** Per-turn SSD-streaming & residency delta counters (matches `RESIDENCY_DELTA_FIELDS` in `@mlx-node/server`). */
 export const RESIDENCY_DELTA_FIELDS = [
   'slotHits',
@@ -75,6 +80,18 @@ export const RESIDENCY_DELTA_FIELDS = [
   'residencyPromotionRefusals',
   'draftOneRowCycles',
   'laneSteps',
+  'prefetchedRows',
+  'lateRows',
+  'decodedRowEvictions',
+  'decodedRowEvictedBytes',
+  'prefixDiskDurable',
+  'prefixDiskUnneeded',
+  'prefixDiskRefused',
+  'prefixDiskRestored',
+  'prefixDiskDroppedChain',
+  'prefixDiskStateBytesWritten',
+  'engramBytesRead',
+  'bankSwitches',
 ] as const;
 const EXTRA_NONNEG_INT_FIELDS = [
   'statePublicationsRefused',
@@ -90,13 +107,51 @@ const EXTRA_NONNEG_INT_FIELDS = [
 const CLIENT_SESSION_MIN = 8;
 const CLIENT_SESSION_MAX = 64;
 const MTP_ACCEPT_BY_POS_MAX = 16;
+const SAFE_ERROR_CODE_MAX = 64;
+const SAFE_IDENT_MAX = 64;
+const PROFILE_PHASES_MAX = 64;
+const ITL_TOP_STALLS_MAX = 8;
+const TURN_CONFIG_MAX_BYTES = 4096;
+const PERF_DETAIL_MAX_BYTES = 16 * 1024;
 
 function numOrNull(value: unknown): number | null {
   return typeof value === 'number' && Number.isFinite(value) ? value : null;
 }
 
+function nonNegOrNull(value: unknown): number | null {
+  return typeof value === 'number' && Number.isFinite(value) && value >= 0 ? value : null;
+}
+
 function strOrNull(value: unknown): string | null {
   return typeof value === 'string' ? value : null;
+}
+
+function safeErrorCodeOrNull(value: unknown): string | null {
+  if (typeof value !== 'string' || value.length === 0 || value.length > SAFE_ERROR_CODE_MAX) return null;
+  for (let i = 0; i < value.length; i++) {
+    const c = value.charCodeAt(i);
+    const digit = c >= 48 && c <= 57;
+    const upper = c >= 65 && c <= 90;
+    const lower = c >= 97 && c <= 122;
+    if (!digit && !upper && !lower && c !== 95 && c !== 46 && c !== 45) return null;
+  }
+  return value;
+}
+
+function safeIdentifierOrUndefined(value: unknown, maxLen = SAFE_IDENT_MAX): string | undefined {
+  if (typeof value !== 'string' || value.length === 0 || value.length > maxLen) return undefined;
+  for (let i = 0; i < value.length; i++) {
+    const c = value.charCodeAt(i);
+    const digit = c >= 48 && c <= 57;
+    const upper = c >= 65 && c <= 90;
+    const lower = c >= 97 && c <= 122;
+    if (!digit && !upper && !lower && c !== 95 && c !== 46 && c !== 58 && c !== 43 && c !== 45) return undefined;
+  }
+  return value;
+}
+
+function isPlainObject(value: unknown): value is Record<string, unknown> {
+  return typeof value === 'object' && value !== null && !Array.isArray(value);
 }
 
 /** Encode a JSONL boolean into the SQLite 0/1 column; non-booleans → null. */
@@ -225,8 +280,249 @@ export function parseResidencyDeltas(text: unknown): Record<string, number | str
   } catch {
     return null;
   }
-  if (typeof parsed !== 'object' || parsed === null || Array.isArray(parsed)) return null;
-  return pickResidencyDeltas(parsed as Record<string, unknown>);
+  if (!isPlainObject(parsed)) return null;
+  return pickResidencyDeltas(parsed);
+}
+
+/** Allowlisted `turnConfig` object (never paths, secrets, or free text); returns null when empty/invalid. */
+export function pickTurnConfig(value: unknown): Record<string, number | string | boolean> | null {
+  if (!isPlainObject(value)) return null;
+  const out: Record<string, number | string | boolean> = {};
+  let hasAny = false;
+  const kvFormat = enumOrNull(value.kvFormat, KV_FORMATS);
+  if (kvFormat !== null) {
+    out.kvFormat = kvFormat;
+    hasAny = true;
+  }
+  const kvQuant = enumOrNull(value.kvQuant, KV_QUANTS);
+  if (kvQuant !== null) {
+    out.kvQuant = kvQuant;
+    hasAny = true;
+  }
+  if (typeof value.paged === 'boolean') {
+    out.paged = value.paged;
+    hasAny = true;
+  }
+  for (const key of [
+    'pagedPrefillChunk',
+    'pagedPrefillEvalInterval',
+    'pagedDecodeCacheClearInterval',
+    'maxConcurrent',
+    'mtpDepth',
+    'topK',
+  ] as const) {
+    const n = countOrUndefined(value[key]);
+    if (n !== undefined) {
+      out[key] = n;
+      hasAny = true;
+    }
+  }
+  const modelVariant = safeIdentifierOrUndefined(value.modelVariant);
+  if (modelVariant !== undefined) {
+    out.modelVariant = modelVariant;
+    hasAny = true;
+  }
+  const modelFormat = enumOrNull(value.modelFormat, MODEL_FORMATS);
+  if (modelFormat !== null) {
+    out.modelFormat = modelFormat;
+    hasAny = true;
+  }
+  for (const key of ['enableMtp', 'mtpAdaptiveDepth', 'reuseCache'] as const) {
+    if (typeof value[key] === 'boolean') {
+      out[key] = value[key];
+      hasAny = true;
+    }
+  }
+  const reasoningEffort = enumOrNull(value.reasoningEffort, REASONING_EFFORTS);
+  if (reasoningEffort !== null) {
+    out.reasoningEffort = reasoningEffort;
+    hasAny = true;
+  }
+  for (const key of ['temperature', 'topP'] as const) {
+    const n = nonNegOrUndefined(value[key]);
+    if (n !== undefined) {
+      out[key] = n;
+      hasAny = true;
+    }
+  }
+  return hasAny ? out : null;
+}
+
+function pickItlStats(value: unknown): Record<string, unknown> | undefined {
+  if (!isPlainObject(value)) return undefined;
+  const samples = countOrUndefined(value.samples);
+  const mean = nonNegOrUndefined(value.mean);
+  const p50 = nonNegOrUndefined(value.p50);
+  const p95 = nonNegOrUndefined(value.p95);
+  const p99 = nonNegOrUndefined(value.p99);
+  const max = nonNegOrUndefined(value.max);
+  const stallsOver500Ms = countOrUndefined(value.stallsOver500Ms);
+  if (
+    samples === undefined ||
+    mean === undefined ||
+    p50 === undefined ||
+    p95 === undefined ||
+    p99 === undefined ||
+    max === undefined ||
+    stallsOver500Ms === undefined
+  ) {
+    return undefined;
+  }
+  const out: Record<string, unknown> = { samples, mean, p50, p95, p99, max, stallsOver500Ms };
+  if (Array.isArray(value.topStalls)) {
+    const stalls: Array<{ tokenIndex: number; ms: number }> = [];
+    for (const item of value.topStalls as unknown[]) {
+      if (stalls.length >= ITL_TOP_STALLS_MAX) break;
+      if (!isPlainObject(item)) continue;
+      const tokenIndex = countOrUndefined(item.tokenIndex);
+      const ms = nonNegOrUndefined(item.ms);
+      if (tokenIndex !== undefined && ms !== undefined) stalls.push({ tokenIndex, ms });
+    }
+    if (stalls.length > 0) out.topStalls = stalls;
+  }
+  return out;
+}
+
+function pickTtftParts(value: unknown): Record<string, number> | undefined {
+  if (!isPlainObject(value)) return undefined;
+  const ownPrefill = nonNegOrUndefined(value.ownPrefill);
+  const claimWait = nonNegOrUndefined(value.claimWait);
+  const decode = nonNegOrUndefined(value.decode);
+  const otherPrefill = nonNegOrUndefined(value.otherPrefill);
+  if (ownPrefill === undefined || claimWait === undefined || decode === undefined || otherPrefill === undefined) {
+    return undefined;
+  }
+  return { ownPrefill, claimWait, decode, otherPrefill };
+}
+
+function pickDecodeGapCauses(value: unknown): Record<string, number> | undefined {
+  if (!isPlainObject(value)) return undefined;
+  const prefillUnit = countOrUndefined(value.prefillUnit);
+  const claimWait = countOrUndefined(value.claimWait);
+  const ssdRead = countOrUndefined(value.ssdRead);
+  const poolRelease = countOrUndefined(value.poolRelease);
+  const replan = countOrUndefined(value.replan);
+  const other = countOrUndefined(value.other);
+  const prefillMs = nonNegOrUndefined(value.prefillMs);
+  if (
+    prefillUnit === undefined ||
+    claimWait === undefined ||
+    ssdRead === undefined ||
+    poolRelease === undefined ||
+    replan === undefined ||
+    other === undefined ||
+    prefillMs === undefined
+  ) {
+    return undefined;
+  }
+  return { prefillUnit, claimWait, ssdRead, poolRelease, replan, other, prefillMs };
+}
+
+function pickProfilePhases(value: unknown): Array<Record<string, number | string>> | undefined {
+  if (!Array.isArray(value)) return undefined;
+  const out: Array<Record<string, number | string>> = [];
+  for (const item of value as unknown[]) {
+    if (out.length >= PROFILE_PHASES_MAX) break;
+    if (!isPlainObject(item)) continue;
+    const name = safeIdentifierOrUndefined(item.name);
+    const totalMs = nonNegOrUndefined(item.totalMs);
+    const count = countOrUndefined(item.count);
+    if (name === undefined || totalMs === undefined || count === undefined) continue;
+    const avgUsPerToken = nonNegOrUndefined(item.avgUsPerToken);
+    out.push(avgUsPerToken !== undefined ? { name, totalMs, avgUsPerToken, count } : { name, totalMs, count });
+  }
+  return out.length > 0 ? out : undefined;
+}
+
+function pickTurnMem(value: unknown): Record<string, number> | undefined {
+  if (!isPlainObject(value)) return undefined;
+  const out: Record<string, number> = {};
+  let hasAny = false;
+  for (const key of [
+    'physFootprint',
+    'peakPhysFootprint',
+    'swapUsed',
+    'diskReadBytesDelta',
+    'memorystatusLevel',
+  ] as const) {
+    const n = nonNegOrUndefined(value[key]);
+    if (n !== undefined) {
+      out[key] = n;
+      hasAny = true;
+    }
+  }
+  return hasAny ? out : undefined;
+}
+
+function pickTurnGovDelta(value: unknown): Record<string, number> | undefined {
+  if (!isPlainObject(value)) return undefined;
+  const replans = countOrUndefined(value.replans);
+  const resourceSuspensions = countOrUndefined(value.resourceSuspensions);
+  const resourceTimeouts = countOrUndefined(value.resourceTimeouts);
+  const deniedReservations = countOrUndefined(value.deniedReservations);
+  const metalOutOfMemory = countOrUndefined(value.metalOutOfMemory);
+  const publicationsRefused = countOrUndefined(value.publicationsRefused);
+  if (
+    replans === undefined ||
+    resourceSuspensions === undefined ||
+    resourceTimeouts === undefined ||
+    deniedReservations === undefined ||
+    metalOutOfMemory === undefined ||
+    publicationsRefused === undefined
+  ) {
+    return undefined;
+  }
+  return {
+    replans,
+    resourceSuspensions,
+    resourceTimeouts,
+    deniedReservations,
+    metalOutOfMemory,
+    publicationsRefused,
+  };
+}
+
+/** Extract allowlisted opt-in `/perf-metrics` detail fields from a trace record; returns null when none are valid. */
+export function pickPerfDetail(raw: Record<string, unknown>): Record<string, unknown> | null {
+  const out: Record<string, unknown> = {};
+  let hasAny = false;
+  const itlMs = pickItlStats(raw.itlMs);
+  if (itlMs !== undefined) {
+    out.itlMs = itlMs;
+    hasAny = true;
+  }
+  const ttftPartsMs = pickTtftParts(raw.ttftPartsMs);
+  if (ttftPartsMs !== undefined) {
+    out.ttftPartsMs = ttftPartsMs;
+    hasAny = true;
+  }
+  const decodeGapCauses = pickDecodeGapCauses(raw.decodeGapCauses);
+  if (decodeGapCauses !== undefined) {
+    out.decodeGapCauses = decodeGapCauses;
+    hasAny = true;
+  }
+  const profilePhases = pickProfilePhases(raw.profilePhases);
+  if (profilePhases !== undefined) {
+    out.profilePhases = profilePhases;
+    hasAny = true;
+  }
+  const turnMem = pickTurnMem(raw.turnMem);
+  if (turnMem !== undefined) {
+    out.turnMem = turnMem;
+    hasAny = true;
+  }
+  const turnGovDelta = pickTurnGovDelta(raw.turnGovDelta);
+  if (turnGovDelta !== undefined) {
+    out.turnGovDelta = turnGovDelta;
+    hasAny = true;
+  }
+  return hasAny ? out : null;
+}
+
+function serializeCapped(obj: Record<string, unknown> | null, maxBytes: number): string | null {
+  if (obj === null) return null;
+  const json = JSON.stringify(obj);
+  return Buffer.byteLength(json) <= maxBytes ? json : null;
 }
 
 /** The eight kinds when each is a count and they sum to the row's prompt tokens, else all NULL. */
@@ -289,6 +585,7 @@ function traceRow(trace: ParsedTrace, sourceFile: string): typeof traces.$inferI
     // v1 wrote successful turns only, and has no outcome field.
     outcome: trace.outcome === undefined ? 'ok' : (enumOrNull(trace.outcome, OUTCOMES) ?? 'ok'),
     errorKind: enumOrNull(trace.errorKind, ERROR_KINDS),
+    errorCode: safeErrorCodeOrNull(trace.errorCode),
     failPhase: enumOrNull(trace.failPhase, FAIL_PHASES),
     endpoint: enumOrNull(trace.endpoint, ENDPOINTS),
     stream: boolToInt(trace.stream),
@@ -309,7 +606,10 @@ function traceRow(trace: ParsedTrace, sourceFile: string): typeof traces.$inferI
     preDispatchMs: numOrNull(trace.preDispatchMs),
     waitMs: numOrNull(trace.waitMs),
     slotMs: numOrNull(trace.slotMs),
+    slotReason: enumOrNull(trace.slotReason, SLOT_REASONS),
     prepareMs: numOrNull(trace.prepareMs),
+    setupMs: nonNegOrNull(trace.setupMs),
+    decodeElapsedMs: nonNegOrNull(trace.decodeElapsedMs),
     finishReason: strOrNull(trace.finishReason),
     promptTokens: numOrNull(trace.promptTokens),
     ...promptPartsOf(trace),
@@ -325,6 +625,7 @@ function traceRow(trace: ParsedTrace, sourceFile: string): typeof traces.$inferI
     concurrencyPeak: numOrNull(trace.concurrencyPeak),
     memActiveBytes: numOrNull(trace.memActiveBytes),
     memPeakBytes: numOrNull(trace.memPeakBytes),
+    memCacheBytes: nonNegOrNull(trace.memCacheBytes),
     pipelinesCreated: numOrNull(trace.pipelinesCreated),
     pipelineCreateMs: numOrNull(trace.pipelineCreateMs),
     coldHits: numOrNull(trace.coldHits),
@@ -357,6 +658,9 @@ function traceRow(trace: ParsedTrace, sourceFile: string): typeof traces.$inferI
     expertResidency: enumOrNull(trace.expertResidency, EXPERT_RESIDENCIES),
     expertSlots: countOrUndefined(trace.expertSlots) ?? null,
     residencyDeltas: deltas === null ? null : JSON.stringify(deltas),
+    perfMetrics: boolToInt(trace.perfMetrics),
+    turnConfigJson: serializeCapped(pickTurnConfig(trace.turnConfig), TURN_CONFIG_MAX_BYTES),
+    perfDetailJson: serializeCapped(pickPerfDetail(trace), PERF_DETAIL_MAX_BYTES),
     sourceFile,
   };
 }

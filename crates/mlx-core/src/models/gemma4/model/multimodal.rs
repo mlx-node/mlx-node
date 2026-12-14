@@ -843,6 +843,9 @@ impl Gemma4Inner {
             mtp_cycles: None,
             mtp_mean_depth: None,
             profile_phases: None,
+            itl_ms: None,
+            ttft_parts_ms: None,
+            decode_gap_causes: None,
         });
 
         let starts_in_prompted_channel = self.output_starts_in_reasoning_channel();
@@ -1111,6 +1114,9 @@ impl Gemma4Inner {
             mtp_cycles: None,
             mtp_mean_depth: None,
             profile_phases: None,
+            itl_ms: None,
+            ttft_parts_ms: None,
+            decode_gap_causes: None,
         });
 
         let parsed_tool_calls = stream_parser.tool_calls();

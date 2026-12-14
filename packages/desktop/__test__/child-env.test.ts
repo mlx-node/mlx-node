@@ -18,6 +18,7 @@ import {
   controlPanelEnvOverrides,
   onePasswordHelperEnv,
   sidecarEnvOverrides,
+  TRACE_DIR_ENV,
   WINDOWS_STORE_ENV,
 } from '../src/main/child-env.js';
 import { resolveAppPaths } from '../src/main/paths.js';
@@ -100,6 +101,14 @@ describe('controlPanelEnvOverrides', () => {
     expect(controlPanelEnvOverrides({ modelsDir: null, windowsStore: false })).toEqual({});
     expect(controlPanelEnvOverrides({ modelsDir: '/models' })).not.toHaveProperty(WINDOWS_STORE_ENV);
   });
+
+  it('propagates the desktop traceDir when non-empty and omits it when absent or empty', () => {
+    expect(controlPanelEnvOverrides({ modelsDir: null, traceDir: '/tmp/desktop-traces' })).toEqual({
+      [TRACE_DIR_ENV]: '/tmp/desktop-traces',
+    });
+    expect(controlPanelEnvOverrides({ modelsDir: null, traceDir: '' })).toEqual({});
+    expect(controlPanelEnvOverrides({ modelsDir: null })).not.toHaveProperty(TRACE_DIR_ENV);
+  });
 });
 
 describe('buildControlPanelEnv', () => {
@@ -116,6 +125,7 @@ describe('buildControlPanelEnv', () => {
       },
       modelsDir: '/Volumes/ssd/models',
       ledgerDir: '/Users/dev/.mlx-node/ledger',
+      traceDir: '/Users/dev/Library/Logs/mlx-node',
       windowsStore: true,
       extraCaBundlePath: '/tmp/extra-ca.pem',
       desktopCli: '{"executable":"/app/mlx-node"}',
@@ -125,6 +135,7 @@ describe('buildControlPanelEnv', () => {
     expect(env.HOME).toBe('/Users/dev');
     expect(env.MLX_MODELS_DIR).toBe('/Volumes/ssd/models');
     expect(env.MLX_PANEL_LEDGER_DIR).toBe('/Users/dev/.mlx-node/ledger');
+    expect(env[TRACE_DIR_ENV]).toBe('/Users/dev/Library/Logs/mlx-node');
     expect(env[WINDOWS_STORE_ENV]).toBe('1');
     expect(env.NODE_EXTRA_CA_CERTS).toBe('/tmp/extra-ca.pem');
     expect(env.MLX_DESKTOP_CLI).toBe('{"executable":"/app/mlx-node"}');

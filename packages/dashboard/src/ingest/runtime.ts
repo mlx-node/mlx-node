@@ -12,7 +12,7 @@ import type { StatementSync } from 'node:sqlite';
 import { eq } from 'drizzle-orm';
 
 import type { DashboardDb } from '../db/open.js';
-import { runtimeFiles, runtimeLoads, runtimeProcs, runtimeSamples, runtimeSched } from '../db/schema.js';
+import { runtimeFiles, runtimeGov, runtimeLoads, runtimeProcs, runtimeSamples, runtimeSched } from '../db/schema.js';
 import { metricsRuntimeDir } from '../paths.js';
 import {
   liveSourceNames,
@@ -33,10 +33,17 @@ export interface RuntimeIngestResult {
 export const RUNTIME_RETENTION_DAYS = 14;
 const DAY_MS = 86_400_000;
 const OCC_HIST_MAX = 512;
+const GOV_ACCOUNTS_MAX = 32;
+const GOV_SCHEDULERS_MAX = 16;
+const GOV_WIDTHS_MAX = 64;
+const GOV_DECISIONS_MAX = 32;
+const GOV_DECISION_LEN_MAX = 240;
+const GOV_DETAIL_MAX_BYTES = 32 * 1024;
 
 const HEALTH = ['ok', 'loading', 'degraded', 'error'];
 const HOSTS = ['serve', 'launch', 'desktop', 'embedded'];
 const CAPABILITIES = ['chat', 'audio', 'rerank', 'decision'];
+const GOVERNOR_PRESSURES = ['normal', 'warning', 'critical'];
 
 type Rec = Record<string, unknown>;
 type Bind = number | string | null;
@@ -67,6 +74,282 @@ function member(value: unknown, allowed: readonly string[]): string | null {
 
 function flag(value: unknown): number | null {
   return typeof value === 'boolean' ? (value ? 1 : 0) : null;
+}
+
+function isObj(value: unknown): value is Rec {
+  return typeof value === 'object' && value !== null && !Array.isArray(value);
+}
+
+function shortText(value: unknown, maxLen: number): string | null {
+  if (typeof value !== 'string') return null;
+  const cleaned = value.replace(/[\r\n]+/g, ' ').trim();
+  if (cleaned.length === 0 || cleaned.length > maxLen) return null;
+  return cleaned;
+}
+
+function pickGapCause(value: unknown): { gaps: number; ms: number } | null {
+  if (!isObj(value)) return null;
+  const gaps = nonNegInt(value.gaps);
+  const ms = nonNeg(value.ms);
+  return gaps !== null && ms !== null ? { gaps, ms } : null;
+}
+
+const DFLASH2_NUMERIC_FIELDS = [
+  'entries',
+  'bytes',
+  'checkpointEntries',
+  'checkpointBytes',
+  'inUse',
+  'evictions',
+  'checkpointEvictions',
+  'diskEntries',
+  'diskBytes',
+  'offloads',
+  'offloadFailures',
+  'invalidations',
+  'diskPromotions',
+  'diskPromotionsSkipped',
+  'diskStatePublications',
+  'checkpointPublications',
+  'replayStatePublications',
+  'junctionMaterializations',
+  'checkpointPublicationFailures',
+  'replayStatePublicationFailures',
+  'junctionMaterializationFailures',
+  'deduplicatedStatePublications',
+  'recycledStatePublications',
+  'checkpointRetirements',
+  'lazyJunctions',
+] as const;
+
+const SCHED_SNAP_INT_FIELDS = [
+  'modelId',
+  'queued',
+  'waitingResources',
+  'waitingPrefix',
+  'prefilling',
+  'decoding',
+  'prefillBatches',
+  'prefillRows',
+  'decodeBatches',
+  'prefillUnits',
+  'boundCuts',
+  'replans',
+] as const;
+
+function pickGovScheduler(value: unknown): Rec | null {
+  if (!isObj(value)) return null;
+  const out: Rec = {};
+  const model = shortText(value.model, 128);
+  if (model !== null) out.model = model;
+  for (const key of SCHED_SNAP_INT_FIELDS) {
+    const n = nonNegInt(value[key]);
+    if (n === null) return null;
+    out[key] = n;
+  }
+  const decodeGapTargetMs = nonNeg(value.decodeGapTargetMs);
+  if (decodeGapTargetMs === null) return null;
+  out.decodeGapTargetMs = decodeGapTargetMs;
+  if (!isObj(value.decodeBatchesByWidth)) return null;
+  const byWidth: Record<string, number> = {};
+  let widthCount = 0;
+  for (const [k, v] of Object.entries(value.decodeBatchesByWidth)) {
+    if (widthCount >= GOV_WIDTHS_MAX) break;
+    const safeKey = shortText(k, 16);
+    const n = nonNegInt(v);
+    if (safeKey !== null && n !== null) {
+      byWidth[safeKey] = n;
+      widthCount++;
+    }
+  }
+  out.decodeBatchesByWidth = byWidth;
+  if (!isObj(value.contendedPrefillMs)) return null;
+  const cp = value.contendedPrefillMs;
+  const p50 = nonNeg(cp.p50);
+  const p95 = nonNeg(cp.p95);
+  const p99 = nonNeg(cp.p99);
+  const max = nonNeg(cp.max);
+  const total = nonNeg(cp.total);
+  const samples = nonNegInt(cp.samples);
+  if (p50 === null || p95 === null || p99 === null || max === null || total === null || samples === null) return null;
+  out.contendedPrefillMs = { p50, p95, p99, max, total, samples };
+  return out;
+}
+
+function pickGovDFlash2(value: unknown): Rec | null {
+  if (!isObj(value) || !isObj(value.disk) || !isObj(value.disk.writeBehind)) return null;
+  const out: Rec = {};
+  for (const key of DFLASH2_NUMERIC_FIELDS) {
+    const n = nonNeg(value[key]);
+    if (n === null) return null;
+    out[key] = n;
+  }
+  const mode = shortText(value.disk.mode, 32);
+  const limitBytes = nonNeg(value.disk.limitBytes);
+  const heldBytes = nonNeg(value.disk.heldBytes);
+  const takenBack = nonNegInt(value.disk.takenBack);
+  const wb = value.disk.writeBehind;
+  const waiting = nonNegInt(wb.waiting);
+  const durable = nonNegInt(wb.durable);
+  const unneeded = nonNegInt(wb.unneeded);
+  const refused = nonNegInt(wb.refused);
+  if (
+    mode === null ||
+    limitBytes === null ||
+    heldBytes === null ||
+    takenBack === null ||
+    waiting === null ||
+    durable === null ||
+    unneeded === null ||
+    refused === null
+  ) {
+    return null;
+  }
+  out.disk = {
+    mode,
+    limitBytes,
+    heldBytes,
+    takenBack,
+    writeBehind: { waiting, durable, unneeded, refused },
+  };
+  return out;
+}
+
+function govDetailJson(rec: Rec): string | null {
+  const detail: Rec = {};
+  let hasAny = false;
+  if (isObj(rec.ttftPartsMs)) {
+    const t = rec.ttftPartsMs;
+    const ownPrefill = nonNeg(t.ownPrefill);
+    const claimWait = nonNeg(t.claimWait);
+    const decode = nonNeg(t.decode);
+    const otherPrefill = nonNeg(t.otherPrefill);
+    if (ownPrefill !== null && claimWait !== null && decode !== null && otherPrefill !== null) {
+      detail.ttftPartsMs = { ownPrefill, claimWait, decode, otherPrefill };
+      hasAny = true;
+    }
+  }
+  if (isObj(rec.decodeGapMs)) {
+    const g = rec.decodeGapMs;
+    const p50 = nonNeg(g.p50);
+    const p99 = nonNeg(g.p99);
+    const max = nonNeg(g.max);
+    if (p50 !== null && p99 !== null && max !== null) {
+      detail.decodeGapMs = { p50, p99, max };
+      hasAny = true;
+    }
+  }
+  if (isObj(rec.decodeGapCauses)) {
+    const c = rec.decodeGapCauses;
+    const prefillUnit = pickGapCause(c.prefillUnit);
+    const claimWait = pickGapCause(c.claimWait);
+    const ssdRead = pickGapCause(c.ssdRead);
+    const poolRelease = pickGapCause(c.poolRelease);
+    const replan = pickGapCause(c.replan);
+    const other = pickGapCause(c.other);
+    const prefillMs = nonNeg(c.prefillMs);
+    if (
+      prefillUnit !== null &&
+      claimWait !== null &&
+      ssdRead !== null &&
+      poolRelease !== null &&
+      replan !== null &&
+      other !== null &&
+      prefillMs !== null
+    ) {
+      detail.decodeGapCauses = { prefillUnit, claimWait, ssdRead, poolRelease, replan, other, prefillMs };
+      hasAny = true;
+    }
+  }
+  if (isObj(rec.claims)) {
+    const waiting = nonNegInt(rec.claims.waiting);
+    const bytes = nonNeg(rec.claims.bytes);
+    const oldestMs = nonNeg(rec.claims.oldestMs);
+    if (waiting !== null && bytes !== null && oldestMs !== null) {
+      detail.claims = { waiting, bytes, oldestMs };
+      hasAny = true;
+    }
+  }
+  if (isObj(rec.resourceWaits)) {
+    const w = rec.resourceWaits;
+    const memory = nonNegInt(w.memory);
+    const concurrency = nonNegInt(w.concurrency);
+    const suspended = nonNegInt(w.suspended);
+    const heldBehindRefusal = nonNegInt(w.heldBehindRefusal);
+    const oldestMs = nonNeg(w.oldestMs);
+    if (
+      memory !== null &&
+      concurrency !== null &&
+      suspended !== null &&
+      typeof w.draining === 'boolean' &&
+      heldBehindRefusal !== null &&
+      oldestMs !== null
+    ) {
+      detail.resourceWaits = {
+        memory,
+        concurrency,
+        suspended,
+        draining: w.draining,
+        heldBehindRefusal,
+        oldestMs,
+      };
+      hasAny = true;
+    }
+  }
+  if (Array.isArray(rec.accounts)) {
+    const accounts: Array<{ name: string; current: number }> = [];
+    for (const item of rec.accounts) {
+      if (accounts.length >= GOV_ACCOUNTS_MAX) break;
+      if (!isObj(item)) continue;
+      const name = shortText(item.name, 64);
+      const current = nonNeg(item.current);
+      if (name !== null && current !== null) accounts.push({ name, current });
+    }
+    if (accounts.length > 0) {
+      detail.accounts = accounts;
+      hasAny = true;
+    }
+  }
+  if (Array.isArray(rec.scheduler)) {
+    const schedulers: Rec[] = [];
+    for (const item of rec.scheduler) {
+      if (schedulers.length >= GOV_SCHEDULERS_MAX) break;
+      const snap = pickGovScheduler(item);
+      if (snap !== null) schedulers.push(snap);
+    }
+    if (schedulers.length > 0) {
+      detail.scheduler = schedulers;
+      hasAny = true;
+    }
+  }
+  const dflash2States = pickGovDFlash2(rec.dflash2States);
+  if (dflash2States !== null) {
+    detail.dflash2States = dflash2States;
+    hasAny = true;
+  }
+  if (Array.isArray(rec.decisions)) {
+    const decisions: string[] = [];
+    for (const item of rec.decisions) {
+      if (decisions.length >= GOV_DECISIONS_MAX) break;
+      if (typeof item !== 'string') continue;
+      const cleaned = item.replace(/[\r\n]+/g, ' ').trim();
+      if (cleaned.length > 0) decisions.push(cleaned.slice(0, GOV_DECISION_LEN_MAX));
+    }
+    if (decisions.length > 0) {
+      detail.decisions = decisions;
+      hasAny = true;
+    }
+  }
+  if (!hasAny) return null;
+  const json = JSON.stringify(detail);
+  if (Buffer.byteLength(json) <= GOV_DETAIL_MAX_BYTES) return json;
+  if ('decisions' in detail) {
+    delete detail.decisions;
+    if (Object.keys(detail).length === 0) return null;
+    const trimmed = JSON.stringify(detail);
+    if (Buffer.byteLength(trimmed) <= GOV_DETAIL_MAX_BYTES) return trimmed;
+  }
+  return null;
 }
 
 /** JSON text of `[[occupancy, steps], …]` pairs of finite numbers, else null. */
@@ -128,6 +411,7 @@ interface Statements {
   sample: StatementSync;
   sched: StatementSync;
   load: StatementSync;
+  gov: StatementSync;
   fileProcKeys: StatementSync;
   pruneProc: StatementSync;
 }
@@ -142,16 +426,25 @@ function prepare(dash: DashboardDb): Statements {
          last_ts = MAX(last_ts, excluded.last_ts)`,
     ),
     procInfo: sqlite.prepare(
-      `UPDATE runtime_procs SET host = ?, version = ?, port = ?, chip = ?, wired_limit_bytes = ?, total_mem_bytes = ?
+      `UPDATE runtime_procs
+       SET host = ?, version = ?, port = ?, chip = ?, wired_limit_bytes = ?, total_mem_bytes = ?,
+           backend = ?, gpu_name = ?, gpu_core_count = ?, apple_gpu_gen = ?, metal_nax = ?,
+           cuda_sm_major = ?, cuda_sm_minor = ?, is_unified_memory = ?, mlx_version = ?
        WHERE proc_key = ?`,
     ),
-    procExit: sqlite.prepare('UPDATE runtime_procs SET exit_ts = MAX(COALESCE(exit_ts, 0), ?) WHERE proc_key = ?'),
+    procExit: sqlite.prepare(
+      `UPDATE runtime_procs
+       SET exit_ts = MAX(COALESCE(exit_ts, 0), ?1),
+           uptime_ms = CASE WHEN ?2 IS NOT NULL THEN MAX(COALESCE(uptime_ms, 0), ?2) ELSE uptime_ms END
+       WHERE proc_key = ?3`,
+    ),
     sample: sqlite.prepare(
       `INSERT INTO runtime_samples (proc_key, ts, dt_ms, busy, busy_ms, health, mem_active, mem_peak, mem_cache, rss,
-         in_flight, queued, resident, d_ok, d_error, d_cancelled, d_out_tokens, d_rejected, loading_ms, waiting_ms,
-         prepare_ms, prefill_ms, decode_ms, running_ms, rate_out_tokens, rate_out_ms, rate_prefill_tokens,
-         rate_prefill_ms, source_file)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+         phys_footprint, peak_phys_footprint, swap_used, swap_total, disk_read_bytes, memorystatus_level,
+         free_vram_bytes, in_flight, queued, resident, d_ok, d_error, d_cancelled, d_out_tokens, d_rejected,
+         dropped, pipelines_created_while_serving, loading_ms, waiting_ms, prepare_ms, prefill_ms, decode_ms,
+         running_ms, rate_out_tokens, rate_out_ms, rate_prefill_tokens, rate_prefill_ms, source_file)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
     ),
     sched: sqlite.prepare(
       `INSERT INTO runtime_sched (proc_key, ts, model, block_capacity, allocated_blocks, free_blocks,
@@ -159,8 +452,8 @@ function prepare(dash: DashboardDb): Statements {
          reserved_block_bytes, reserved_state_bytes, global_steps, admitted, completed, max_batch_occupancy,
          fused_greedy_epilogue_steps, admission_deferred_blocks, admission_deferred_state, rows_alloc_evicted,
          preemptions, preemptions_recompute, preemptions_ssd, ssd_restore_waiting, ssd_restore_bytes,
-         ssd_restore_wait_ms, turns, occ_hist, source_file)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+         ssd_restore_wait_ms, turns, prefill_tokens, prefill_micros, replans, occ_hist, source_file)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
     ),
     load: sqlite.prepare(
       `INSERT INTO runtime_loads (proc_key, ts, model, model_type, capability, ms, ok, residency, expert_slots,
@@ -169,16 +462,24 @@ function prepare(dash: DashboardDb): Statements {
          warmup_skipped, warmup_reset, warmup_pipelines, warmup_compile_ms, warmup_peak_bytes, source_file)
        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
     ),
+    gov: sqlite.prepare(
+      `INSERT INTO runtime_gov (proc_key, ts, pressure, host_pressure, growth_allowed, limit_bytes, charged_bytes,
+         headroom_bytes, replans, resource_suspensions, resource_resumptions, resource_timeouts, capacity_exhausted,
+         metal_out_of_memory, publications_refused, denied_reservations, detail_json, source_file)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+    ),
     fileProcKeys: sqlite.prepare(
       `SELECT proc_key FROM runtime_samples WHERE source_file = ?1
        UNION SELECT proc_key FROM runtime_sched WHERE source_file = ?1
-       UNION SELECT proc_key FROM runtime_loads WHERE source_file = ?1`,
+       UNION SELECT proc_key FROM runtime_loads WHERE source_file = ?1
+       UNION SELECT proc_key FROM runtime_gov WHERE source_file = ?1`,
     ),
     pruneProc: sqlite.prepare(
       `DELETE FROM runtime_procs WHERE proc_key = ?1
          AND NOT EXISTS (SELECT 1 FROM runtime_samples WHERE proc_key = ?1)
          AND NOT EXISTS (SELECT 1 FROM runtime_sched WHERE proc_key = ?1)
-         AND NOT EXISTS (SELECT 1 FROM runtime_loads WHERE proc_key = ?1)`,
+         AND NOT EXISTS (SELECT 1 FROM runtime_loads WHERE proc_key = ?1)
+         AND NOT EXISTS (SELECT 1 FROM runtime_gov WHERE proc_key = ?1)`,
     ),
   };
 }
@@ -204,6 +505,15 @@ function ingestRecord(st: Statements, rec: Rec, sourceFile: string): string | nu
         str(rec.chip),
         num(rec.wiredLimitBytes),
         num(rec.totalMemBytes),
+        shortText(rec.backend, 64),
+        shortText(rec.gpuName, 128),
+        nonNegInt(rec.gpuCoreCount),
+        nonNegInt(rec.appleGpuGen),
+        flag(rec.metalNax),
+        nonNegInt(rec.cudaSmMajor),
+        nonNegInt(rec.cudaSmMinor),
+        flag(rec.isUnifiedMemory),
+        shortText(rec.mlxVersion, 64),
         procKey,
       );
       return procKey;
@@ -223,6 +533,13 @@ function ingestRecord(st: Statements, rec: Rec, sourceFile: string): string | nu
         num(rec.memPeak),
         num(rec.memCache),
         num(rec.rss),
+        nonNeg(rec.physFootprint),
+        nonNeg(rec.peakPhysFootprint),
+        nonNeg(rec.swapUsed),
+        nonNeg(rec.swapTotal),
+        nonNeg(rec.diskReadBytes),
+        nonNeg(rec.memorystatusLevel),
+        nonNeg(rec.freeVramBytes),
         num(rec.inFlight),
         num(rec.queued),
         num(rec.resident),
@@ -231,6 +548,8 @@ function ingestRecord(st: Statements, rec: Rec, sourceFile: string): string | nu
         num(rec.dCancelled),
         num(rec.dOutTokens),
         num(rec.dRejected),
+        nonNegInt(rec.dropped),
+        nonNegInt(rec.pipelinesCreatedWhileServing),
         ...SAMPLE_WORK.map((field) => num(rec[field])),
         sourceFile,
       );
@@ -246,6 +565,9 @@ function ingestRecord(st: Statements, rec: Rec, sourceFile: string): string | nu
         ts,
         model,
         ...SCHED_NUMERIC.map((field) => num(rec[field])),
+        nonNegInt(rec.prefillTokens),
+        nonNegInt(rec.prefillMicros),
+        nonNegInt(rec.replans),
         occHistText(rec.occHist),
         sourceFile,
       );
@@ -286,9 +608,66 @@ function ingestRecord(st: Statements, rec: Rec, sourceFile: string): string | nu
       );
       return procKey;
     }
+    case 'gov': {
+      const pressure = member(rec.pressure, GOVERNOR_PRESSURES);
+      const hostPressure = member(rec.hostPressure, GOVERNOR_PRESSURES);
+      const growthAllowed = flag(rec.growthAllowed);
+      const limitBytes = nonNeg(rec.limitBytes);
+      const chargedBytes = nonNeg(rec.chargedBytes);
+      const headroomBytes = nonNeg(rec.headroomBytes);
+      const replans = nonNegInt(rec.replans);
+      const resourceSuspensions = nonNegInt(rec.resourceSuspensions);
+      const resourceResumptions = nonNegInt(rec.resourceResumptions);
+      const resourceTimeouts = nonNegInt(rec.resourceTimeouts);
+      const capacityExhausted = nonNegInt(rec.capacityExhausted);
+      const metalOutOfMemory = nonNegInt(rec.metalOutOfMemory);
+      const publicationsRefused = nonNegInt(rec.publicationsRefused);
+      const deniedReservations = nonNegInt(rec.deniedReservations);
+      if (
+        pressure === null ||
+        hostPressure === null ||
+        growthAllowed === null ||
+        limitBytes === null ||
+        chargedBytes === null ||
+        headroomBytes === null ||
+        replans === null ||
+        resourceSuspensions === null ||
+        resourceResumptions === null ||
+        resourceTimeouts === null ||
+        capacityExhausted === null ||
+        metalOutOfMemory === null ||
+        publicationsRefused === null ||
+        deniedReservations === null
+      ) {
+        return null;
+      }
+      run(st.upsertProc, procKey, pid, startedAt, ts, ts);
+      run(
+        st.gov,
+        procKey,
+        ts,
+        pressure,
+        hostPressure,
+        growthAllowed,
+        limitBytes,
+        chargedBytes,
+        headroomBytes,
+        replans,
+        resourceSuspensions,
+        resourceResumptions,
+        resourceTimeouts,
+        capacityExhausted,
+        metalOutOfMemory,
+        publicationsRefused,
+        deniedReservations,
+        govDetailJson(rec),
+        sourceFile,
+      );
+      return procKey;
+    }
     case 'exit':
       run(st.upsertProc, procKey, pid, startedAt, ts, ts);
-      run(st.procExit, ts, procKey);
+      run(st.procExit, ts, nonNegInt(rec.uptimeMs), procKey);
       return procKey;
     default:
       return null;
@@ -302,6 +681,7 @@ function deleteFileRows(dash: DashboardDb, st: Statements, name: string, procKey
   db.delete(runtimeSamples).where(eq(runtimeSamples.sourceFile, name)).run();
   db.delete(runtimeSched).where(eq(runtimeSched.sourceFile, name)).run();
   db.delete(runtimeLoads).where(eq(runtimeLoads.sourceFile, name)).run();
+  db.delete(runtimeGov).where(eq(runtimeGov.sourceFile, name)).run();
 }
 
 function clearAll(dash: DashboardDb): void {
@@ -309,6 +689,7 @@ function clearAll(dash: DashboardDb): void {
   db.delete(runtimeSamples).run();
   db.delete(runtimeSched).run();
   db.delete(runtimeLoads).run();
+  db.delete(runtimeGov).run();
   db.delete(runtimeProcs).run();
   db.delete(runtimeFiles).run();
 }

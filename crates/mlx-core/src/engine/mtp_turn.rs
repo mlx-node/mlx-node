@@ -2140,16 +2140,17 @@ pub(crate) fn run_flat_mtp_turn<B: FlatMtpBackend>(
             .min(i32::try_from((limit + 1).saturating_sub(args.tokens.len())).unwrap_or(i32::MAX)),
         None => p.max_new_tokens,
     };
-    let report = p.report_performance;
+    let report = p.report_performance || p.perf_metrics;
     let started = report.then(Instant::now);
 
     let stream = Stream::generation();
     let mut wired = backend
         .wired_limit_bytes()
         .map(|b| WiredLimitContext::new(b, vec![stream]));
-    let mut profiler = DecodeProfiler::new(
+    let mut profiler = DecodeProfiler::new_for_request(
         backend.profiler_label(args.plan.is_delta, args.sink.is_some()),
         backend.family_name(),
+        p.perf_metrics,
     );
     profiler.snapshot_memory_before();
 
@@ -2225,6 +2226,7 @@ pub(crate) fn run_flat_mtp_turn<B: FlatMtpBackend>(
     let performance = if report {
         compute_performance_metrics(started, first, prefill_len, generated.len()).map(|mut m| {
             backend.augment_performance(&profiler, &mut m);
+            profiler.fill_request_perf_metrics(&mut m);
             m
         })
     } else {

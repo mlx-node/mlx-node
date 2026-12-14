@@ -1147,6 +1147,9 @@ pub struct SchedulerStatsJs {
     pub preemptions: f64,
     pub preemptions_recompute: f64,
     pub preemptions_ssd: f64,
+    pub prefill_tokens: f64,
+    pub prefill_micros: f64,
+    pub replans: f64,
 }
 
 impl SchedulerStats {
@@ -1184,6 +1187,9 @@ impl SchedulerStats {
             preemptions: self.preemptions as f64,
             preemptions_recompute: self.preemptions_recompute as f64,
             preemptions_ssd: self.preemptions_ssd as f64,
+            prefill_tokens: self.prefill_tokens as f64,
+            prefill_micros: self.prefill_micros as f64,
+            replans: self.replans as f64,
         }
     }
 }
@@ -3370,5 +3376,19 @@ mod tests {
         let overdue_started = lane(4, 5, 50_000, true, Some(2048));
         assert!(leads_before(&overdue_started, &overdue_unstarted));
         assert!(!leads_before(&overdue_unstarted, &overdue_started));
+    }
+
+    #[test]
+    fn scheduler_stats_to_js_exports_prefill_and_replan_counters() {
+        let stats = SchedulerStats {
+            prefill_tokens: 12_345,
+            prefill_micros: 678_900,
+            replans: 7,
+            ..SchedulerStats::default()
+        };
+        let js = stats.to_js();
+        assert_eq!(js.prefill_tokens, 12_345.0);
+        assert_eq!(js.prefill_micros, 678_900.0);
+        assert_eq!(js.replans, 7.0);
     }
 }

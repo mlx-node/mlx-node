@@ -901,6 +901,7 @@ async function bootstrap(): Promise<void> {
         baseEnv: process.env,
         modelsDir: settings.modelsDir,
         ledgerDir,
+        traceDir: paths.traceDir,
         windowsStore,
         extraCaBundlePath,
         desktopCli: JSON.stringify(cliConfig),

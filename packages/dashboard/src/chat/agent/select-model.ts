@@ -5,6 +5,7 @@
  *   engine binds every later request (the agent's title helper included) to it. The engine sends the response headers
  *   only after the load, so the call has no header timeout of its own (`fetch` gives up after 300 s without headers);
  * - `POST /v1/models/unload`, and `POST /v1/models/refresh` after the models folder changed;
+ * - `POST /v1/debug/perf-metrics`, toggling opt-in per-session profiling;
  * - `POST /v1/messages` of Export for debug's model check: one non-streamed answer, with no tools.
  */
 
@@ -18,6 +19,9 @@ const UNLOAD_BODY_MAX = 64 * 1024;
 /** The refresh answers after the engine read its models folder, which can be on a slow disk. */
 export const REFRESH_MAX_MS = 60_000;
 const REFRESH_BODY_MAX = 1024;
+/** The per-session perf-metrics toggle answers at once; this only bounds a hung engine. */
+export const PERF_METRICS_MAX_MS = 5_000;
+const PERF_METRICS_BODY_MAX = 1024;
 
 /** What an engine call needs: the address, the token and the names the engine serves. */
 export interface SelectTarget {
@@ -179,6 +183,27 @@ export async function refreshModels(
   }
   const models = typeof parsed === 'object' && parsed !== null ? (parsed as { models?: unknown }).models : null;
   return typeof models === 'number' ? { models } : 'failed';
+}
+
+export type PerfMetricsAnswer = 'ok' | 'unsupported' | 'auth' | 'failed' | 'socket' | 'aborted';
+
+/** `POST /v1/debug/perf-metrics` with `{ sessionIds, enabled }`. Resolves; never rejects. */
+export async function setPerfMetrics(
+  target: Pick<SelectTarget, 'url' | 'token'>,
+  sessionIds: readonly string[],
+  enabled: boolean,
+  options: { maxMs: number; signal?: AbortSignal },
+): Promise<PerfMetricsAnswer> {
+  const url = engineUrl(target.url, '/v1/debug/perf-metrics');
+  if (url === null) return 'socket';
+  const body = JSON.stringify({ sessionIds: [...sessionIds], enabled });
+  const result = await post(url, target.token, body, { ...options, bodyMax: PERF_METRICS_BODY_MAX });
+  if (result === 'socket' || result === 'aborted') return result;
+  if (result === 'timeout') return 'failed';
+  if (result.status === 200) return 'ok';
+  if (result.status === 404) return 'unsupported';
+  if (result.status === 401 || result.status === 403) return 'auth';
+  return 'failed';
 }
 
 const MESSAGE_BODY_MAX = 256 * 1024;

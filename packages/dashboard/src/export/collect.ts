@@ -11,13 +11,27 @@ import { join } from 'node:path';
 import type { AgentSessionsReader, SessionIndex, SessionRef } from '../agent-sessions/reader.js';
 import { subagentDescendants } from '../agent-sessions/reader.js';
 import type { TranscriptEntry, TurnMetric } from '../agent-sessions/types.js';
+import { withTracePrefill } from '../api/handlers/session-prefill.js';
 import { readBrowserShot } from '../chat/browser-shots.js';
 import { parseBrowserResultText } from '../chat/browser/result-text.js';
 import type { DashboardDb } from '../db/open.js';
-import { parseResidencyDeltas } from '../ingest/traces.js';
+import { parseResidencyDeltas, pickPerfDetail, pickTurnConfig } from '../ingest/traces.js';
 import type { FileFormat, SnapFile } from './process.js';
-import { dropRewoundLines, inSpans, rewindCut, rewindTime, type RewindCut } from './rewind.js';
+import { dropRewoundLines, inSpans, isRewoundTrace, rewindCut, rewindTime, type RewindCut } from './rewind.js';
 import type { ExportGroup } from './types.js';
+
+/** One file or table that was skipped, truncated, or row-capped during collection. */
+export interface ExportOmission {
+  path: string;
+  reason: string;
+  bytes?: number;
+  limit?: number;
+}
+
+/** An omission tagged with the export groups that control whether it applies to a saved zip. */
+export interface ScopedOmission extends ExportOmission {
+  groups?: readonly ExportGroup[];
+}
 
 /** One whole file read is cut here; a session's `updates.jsonl` is about 3 MB as a rule. */
 const FILE_MAX_BYTES = 64 * 1024 * 1024;
@@ -49,6 +63,7 @@ const SESSION_FILES: readonly SessionFileSpec[] = [
   { name: 'chat_history.jsonl', to: 'conversation/chat_history.jsonl', group: 'conversation', format: 'jsonl' },
   { name: 'system_prompt.txt', to: 'agent/system_prompt.txt', group: 'agent', format: 'text' },
   { name: 'prompt_context.json', to: 'agent/prompt_context.json', group: 'agent', format: 'json' },
+  { name: 'tool_definitions.json', to: 'agent/tool_definitions.json', group: 'agent', format: 'json' },
   { name: 'events.jsonl', to: 'agent/events.jsonl', group: 'agent', format: 'jsonl' },
   { name: 'summary.json', to: 'agent/summary.json', group: 'agent', format: 'json' },
   { name: 'rewind_points.jsonl', to: 'agent/rewind_points.jsonl', group: 'agent', format: 'jsonl' },
@@ -56,10 +71,24 @@ const SESSION_FILES: readonly SessionFileSpec[] = [
 ];
 
 /** A regular file (no link, no FIFO) of at most `max` bytes, as text; null when it is not one. */
-function readRegular(path: string, max: number): string | null {
+function readRegular(
+  path: string,
+  max: number,
+  omission?: { path: string; groups: readonly ExportGroup[]; list: ScopedOmission[] },
+): string | null {
   try {
     const st = lstatSync(path);
-    if (!st.isFile() || st.size > max) return null;
+    if (!st.isFile()) return null;
+    if (st.size > max) {
+      omission?.list.push({
+        path: omission.path,
+        reason: 'file_too_large',
+        bytes: st.size,
+        limit: max,
+        groups: omission.groups,
+      });
+      return null;
+    }
     return readHeadTail(path, st.size, st.size);
   } catch {
     return null;
@@ -107,13 +136,50 @@ function terminalLogs(dir: string): string[] {
   }
 }
 
-function readLog(path: string): string | null {
+function readLog(
+  path: string,
+  omission: { path: string; groups: readonly ExportGroup[]; list: ScopedOmission[] },
+): string | null {
   try {
     const st = lstatSync(path);
     if (!st.isFile()) return null;
+    if (st.size > LOG_KEEP_BYTES) {
+      omission.list.push({
+        path: omission.path,
+        reason: 'truncated',
+        bytes: st.size,
+        limit: LOG_KEEP_BYTES,
+        groups: omission.groups,
+      });
+    }
     return readHeadTail(path, st.size, LOG_KEEP_BYTES);
   } catch {
     return null;
+  }
+}
+
+function isValidRunId(name: string): boolean {
+  if (name === '' || name === '.' || name === '..') return false;
+  for (let i = 0; i < name.length; i++) {
+    const c = name.charCodeAt(i);
+    if (c === 0x2f || c === 0x5c || c === 0) return false;
+  }
+  return true;
+}
+
+function workflowRunIds(dir: string): string[] {
+  const root = join(dir, 'workflows');
+  try {
+    const st = lstatSync(root);
+    if (!st.isDirectory() || st.isSymbolicLink()) return [];
+    const out: string[] = [];
+    for (const entry of readdirSync(root, { withFileTypes: true })) {
+      if (!isValidRunId(entry.name) || entry.isSymbolicLink() || !entry.isDirectory()) continue;
+      out.push(entry.name);
+    }
+    return out.sort();
+  } catch {
+    return [];
   }
 }
 
@@ -158,27 +224,96 @@ export function transcriptMarkdown(title: string, entries: readonly TranscriptEn
   return `${out.join('\n')}\n`;
 }
 
-/** The engine trace rows of the turns of `sessions`: every column but the trace file's name and the cache folder. */
-function traceRows(db: DashboardDb, sessions: readonly string[]): Map<string, string> {
-  const out = new Map<string, string>();
-  const statement = db.sqlite.prepare(
-    `SELECT * FROM traces WHERE client_session = ? ORDER BY ts LIMIT ${String(TRACE_ROWS_MAX)}`,
-  );
+function parseAllowlistedJson(
+  text: unknown,
+  picker: (raw: Record<string, unknown>) => Record<string, unknown> | null,
+): Record<string, unknown> | null {
+  if (typeof text !== 'string') return null;
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(text);
+  } catch {
+    return null;
+  }
+  if (!isRecord(parsed)) return null;
+  return picker(parsed);
+}
+
+export interface CollectedTraceRecord {
+  sessionId: string;
+  isSubagent: boolean;
+  row: Record<string, unknown>;
+}
+
+interface TraceCollection {
+  bySession: Map<string, string>;
+  records: CollectedTraceRecord[];
+}
+
+/** The engine trace rows of the turns of `sessions`: every column but internal/path columns, with rewound turns dropped. */
+function traceRows(
+  db: DashboardDb,
+  rootId: string,
+  sessions: readonly string[],
+  rewindCuts: ReadonlyMap<string, RewindCut>,
+  omissions: ScopedOmission[],
+): TraceCollection {
+  const bySession = new Map<string, string>();
+  const records: CollectedTraceRecord[] = [];
+  const statement = db.sqlite.prepare(`SELECT * FROM traces WHERE client_session = ? ORDER BY ts ASC, id ASC`);
   for (const id of sessions) {
+    const isSubagent = id !== rootId;
+    const cut = rewindCuts.get(id) ?? null;
     const lines: string[] = [];
-    for (const row of statement.all(id)) {
+    let capped = false;
+    for (const rawRow of statement.iterate(id) as Iterable<Record<string, unknown>>) {
+      const ts = typeof rawRow.ts === 'bigint' ? Number(rawRow.ts) : typeof rawRow.ts === 'number' ? rawRow.ts : null;
+      const durationMs =
+        typeof rawRow.duration_ms === 'bigint'
+          ? Number(rawRow.duration_ms)
+          : typeof rawRow.duration_ms === 'number'
+            ? rawRow.duration_ms
+            : null;
+      if (ts !== null && isRewoundTrace(ts, durationMs, cut)) continue;
+      if (lines.length >= TRACE_ROWS_MAX) {
+        capped = true;
+        break;
+      }
       const record: Record<string, unknown> = {};
-      for (const [key, value] of Object.entries(row)) {
-        if (key === 'id' || key === 'source_file' || key === 'cold_root' || key === 'residency_deltas') continue;
+      for (const [key, value] of Object.entries(rawRow)) {
+        if (
+          key === 'id' ||
+          key === 'source_file' ||
+          key === 'cold_root' ||
+          key === 'residency_deltas' ||
+          key === 'turn_config_json' ||
+          key === 'perf_detail_json'
+        ) {
+          continue;
+        }
         record[key] = typeof value === 'bigint' ? Number(value) : value;
       }
-      const deltas = parseResidencyDeltas(row.residency_deltas);
+      const deltas = parseResidencyDeltas(rawRow.residency_deltas);
       if (deltas !== null) Object.assign(record, deltas);
+      const turnConfig = parseAllowlistedJson(rawRow.turn_config_json, pickTurnConfig);
+      if (turnConfig !== null) record.turnConfig = turnConfig;
+      const perfDetail = parseAllowlistedJson(rawRow.perf_detail_json, pickPerfDetail);
+      if (perfDetail !== null) record.perfDetail = perfDetail;
       lines.push(JSON.stringify(record));
+      records.push({ sessionId: id, isSubagent, row: record });
     }
-    if (lines.length > 0) out.set(id, `${lines.join('\n')}\n`);
+    if (capped) {
+      const path = isSubagent ? `subagents/${id}/metrics/traces.jsonl` : 'metrics/traces.jsonl';
+      omissions.push({
+        path,
+        reason: 'row_limit',
+        limit: TRACE_ROWS_MAX,
+        groups: isSubagent ? ['subagents', 'trace'] : ['trace'],
+      });
+    }
+    if (lines.length > 0) bySession.set(id, `${lines.join('\n')}\n`);
   }
-  return out;
+  return { bySession, records };
 }
 
 export interface SessionSource {
@@ -221,6 +356,7 @@ function isRecord(value: unknown): value is Record<string, unknown> {
  */
 interface ShotBudget {
   left: number;
+  max: number;
   byHash: Map<string, Buffer>;
 }
 
@@ -229,6 +365,9 @@ function collectBrowserShots(
   sessionId: string,
   updatesRaw: string,
   shotBudget: ShotBudget,
+  prefix: string,
+  child: boolean,
+  omissions: ScopedOmission[],
 ): Map<string, Buffer> | undefined {
   if (browserShotsDir === undefined || !updatesRaw.includes(SHOT_SEPARATE_LINE)) return undefined;
   const shots = new Map<string, Buffer>();
@@ -273,12 +412,28 @@ function collectBrowserShots(
       continue;
     }
     // Optional screenshots use their own deduplicated cap and never abort a text-only export with 413.
-    if (buf.length > shotBudget.left) continue;
+    if (buf.length > shotBudget.left) {
+      omissions.push({
+        path: `${prefix}pictures (sidecar ${callId})`,
+        reason: 'shot_budget_exceeded',
+        bytes: buf.length,
+        limit: shotBudget.max,
+        groups: child ? ['subagents', 'pictures'] : ['pictures'],
+      });
+      continue;
+    }
     shotBudget.left -= buf.length;
     shotBudget.byHash.set(hash, buf);
     shots.set(callId, buf);
   }
   return shots.size > 0 ? shots : undefined;
+}
+
+export interface CollectedTurnSummary {
+  sessionId: string;
+  isSubagent: boolean;
+  turns: TurnMetric[];
+  transcript: TranscriptEntry[];
 }
 
 function sessionFiles(
@@ -288,13 +443,29 @@ function sessionFiles(
   label: string,
   budget: Budget,
   shotBudget: ShotBudget,
-): { files: SnapFile[]; cut: RewindCut | null } {
+  omissions: ScopedOmission[],
+  contextSizesDir?: string,
+): { files: SnapFile[]; cut: RewindCut | null; turnSummary: CollectedTurnSummary | null } {
   const files: SnapFile[] = [];
   const groups = (group: ExportGroup): ExportGroup[] => (child ? ['subagents', group] : [group]);
-  const updates = readRegular(join(source.ref.dir, 'updates.jsonl'), FILE_MAX_BYTES);
+  const updatesPath = `${prefix}conversation/updates.jsonl`;
+  const updates = readRegular(join(source.ref.dir, 'updates.jsonl'), FILE_MAX_BYTES, {
+    path: updatesPath,
+    groups: groups('conversation'),
+    list: omissions,
+  });
   const cut = updates === null ? null : rewindCut(updates);
   for (const spec of SESSION_FILES) {
-    let raw = spec.name === 'updates.jsonl' ? updates : readRegular(join(source.ref.dir, spec.name), FILE_MAX_BYTES);
+    const outPath = `${prefix}${spec.to}`;
+    const fileGroups = groups(spec.group);
+    let raw =
+      spec.name === 'updates.jsonl'
+        ? updates
+        : readRegular(join(source.ref.dir, spec.name), FILE_MAX_BYTES, {
+            path: outPath,
+            groups: fileGroups,
+            list: omissions,
+          });
     if (raw === null) continue;
     if (cut !== null) {
       const field = REWIND_TIME_FIELDS[spec.name];
@@ -303,11 +474,11 @@ function sessionFiles(
     }
     const browserShots =
       spec.name === 'updates.jsonl'
-        ? collectBrowserShots(source.reader.browserShotsDir, source.ref.id, raw, shotBudget)
+        ? collectBrowserShots(source.reader.browserShotsDir, source.ref.id, raw, shotBudget, prefix, child, omissions)
         : undefined;
     take(budget, files, {
-      path: `${prefix}${spec.to}`,
-      groups: groups(spec.group),
+      path: outPath,
+      groups: fileGroups,
       format: spec.format,
       raw,
       label: spec.format === 'updates' ? label : `${label === '' ? '' : `${label}, `}${spec.to}`,
@@ -315,13 +486,82 @@ function sessionFiles(
       ...(browserShots === undefined ? {} : { browserShots }),
     });
   }
+  if (contextSizesDir !== undefined) {
+    const outPath = `${prefix}agent/context_sizes.json`;
+    const fileGroups = groups('agent');
+    const raw = readRegular(join(contextSizesDir, `${source.ref.id}.json`), FILE_MAX_BYTES, {
+      path: outPath,
+      groups: fileGroups,
+      list: omissions,
+    });
+    if (raw !== null) {
+      take(budget, files, {
+        path: outPath,
+        groups: fileGroups,
+        format: 'json',
+        raw,
+        label: label === '' ? 'agent/context_sizes.json' : `${label}, agent/context_sizes.json`,
+        messages: false,
+      });
+    }
+  }
+  let workflowNum = 0;
+  for (const runId of workflowRunIds(source.ref.dir)) {
+    if (cut !== null && cut.text.includes(runId) && !cut.updates.includes(runId)) continue;
+    const nextNum = workflowNum + 1;
+    const safeName = `workflow-${nextNum}.json`;
+    const outPath = `${prefix}agent/workflows/${safeName}`;
+    const fileGroups = groups('agent');
+    const prevOmissions = omissions.length;
+    const raw = readRegular(join(source.ref.dir, 'workflows', runId, 'state.json'), FILE_MAX_BYTES, {
+      path: outPath,
+      groups: fileGroups,
+      list: omissions,
+    });
+    if (raw === null) {
+      if (omissions.length > prevOmissions) workflowNum = nextNum;
+      continue;
+    }
+    workflowNum = nextNum;
+    let content = raw;
+    try {
+      const parsed: unknown = JSON.parse(raw);
+      if (isRecord(parsed)) {
+        const stateObj = isRecord(parsed.state) ? parsed.state : null;
+        const hasRunId =
+          typeof parsed.runId === 'string' ||
+          typeof parsed.run_id === 'string' ||
+          typeof parsed.id === 'string' ||
+          (stateObj !== null && (typeof stateObj.run_id === 'string' || typeof stateObj.runId === 'string'));
+        if (!hasRunId) {
+          content = JSON.stringify({ runId, ...parsed });
+        }
+      }
+    } catch {
+      // Leave non-JSON raw text untouched; processFile redacts it safely.
+    }
+    take(budget, files, {
+      path: outPath,
+      groups: fileGroups,
+      format: 'json',
+      raw: content,
+      label: label === '' ? `agent/workflows/${safeName}` : `${label}, agent/workflows/${safeName}`,
+      messages: false,
+    });
+  }
   const logs = terminalLogs(source.ref.dir).filter((name) => cut === null || !cut.calls.has(name.slice(0, -4)));
   logs.forEach((name, n) => {
-    const raw = readLog(join(source.ref.dir, 'terminal', name));
+    const outPath = `${prefix}terminal/${name}`;
+    const fileGroups = groups('terminal');
+    const raw = readLog(join(source.ref.dir, 'terminal', name), {
+      path: outPath,
+      groups: fileGroups,
+      list: omissions,
+    });
     if (raw === null) return;
     take(budget, files, {
-      path: `${prefix}terminal/${name}`,
-      groups: groups('terminal'),
+      path: outPath,
+      groups: fileGroups,
       format: 'text',
       raw,
       label: label === '' ? `Command ${n + 1}` : `${label}, command ${n + 1}`,
@@ -329,7 +569,14 @@ function sessionFiles(
     });
   });
   const detail = source.detail();
+  let turnSummary: CollectedTurnSummary | null = null;
   if (detail !== null) {
+    turnSummary = {
+      sessionId: source.ref.id,
+      isSubagent: child,
+      turns: detail.turns,
+      transcript: detail.transcript,
+    };
     take(budget, files, {
       path: `${prefix}conversation/transcript.md`,
       groups: groups('conversation'),
@@ -347,7 +594,7 @@ function sessionFiles(
       messages: false,
     });
   }
-  return { files, cut };
+  return { files, cut, turnSummary };
 }
 
 /** The subagents a rewind took out: started in a rewound span or named by a rewound line, and their own subagents. */
@@ -371,6 +618,21 @@ export interface CollectedSession {
   subagents: number;
   /** The parent session id and every non-rewound subagent session id included in the snapshot. */
   sessionIds: string[];
+  /** Rewind cuts by session id (for filtering rewound traces and runtime windows). */
+  rewindCuts: ReadonlyMap<string, RewindCut>;
+  /** Exported (non-rewound) trace records across parent and subagents. */
+  traceRecords: CollectedTraceRecord[];
+  /** Enriched turns and transcripts for parent and subagents. */
+  turnSummaries: CollectedTurnSummary[];
+  contextUsed?: number;
+  endUsed?: number;
+  transcriptError?: string;
+  omissions: ScopedOmission[];
+  rewoundChildIds: string[];
+}
+
+export interface CollectSessionOptions {
+  contextSizesDir?: string;
 }
 
 function shortId(id: string): string {
@@ -389,22 +651,76 @@ export function collectSession(
   db: DashboardDb,
   maxBytes = SNAPSHOT_MAX_BYTES,
   maxShotBytes = SIDECAR_SHOTS_MAX_BYTES,
+  options?: CollectSessionOptions,
 ): CollectedSession {
   const { reader, index, ref } = pick;
+  const parentDetailRef: { current: ReturnType<AgentSessionsReader['detail']> } = { current: null };
+  const enrichedDetailOf = (id: string) => {
+    const raw = reader.detail(id);
+    if (raw === null) return null;
+    try {
+      return withTracePrefill(db.sqlite, raw);
+    } catch {
+      return raw;
+    }
+  };
   const detailOf = (id: string): ReturnType<SessionSource['detail']> => {
-    const detail = reader.detail(id);
+    const detail = enrichedDetailOf(id);
+    if (id === ref.id) parentDetailRef.current = detail;
     return detail === null ? null : { title: detail.session.title, transcript: detail.transcript, turns: detail.turns };
   };
-  const parentDetail = reader.detail(ref.id);
   const budget: Budget = { left: maxBytes };
-  const shotBudget: ShotBudget = { left: maxShotBytes, byHash: new Map() };
-  const parent = sessionFiles({ reader, ref, detail: () => detailOf(ref.id) }, '', false, '', budget, shotBudget);
+  const shotBudget: ShotBudget = { left: maxShotBytes, max: maxShotBytes, byHash: new Map() };
+  const omissions: ScopedOmission[] = [];
+  const rewindCuts = new Map<string, RewindCut>();
+  const turnSummaries: CollectedTurnSummary[] = [];
+  const parent = sessionFiles(
+    { reader, ref, detail: () => detailOf(ref.id) },
+    '',
+    false,
+    '',
+    budget,
+    shotBudget,
+    omissions,
+    options?.contextSizesDir,
+  );
+  if (parent.cut !== null) rewindCuts.set(ref.id, parent.cut);
+  if (parent.turnSummary !== null) turnSummaries.push(parent.turnSummary);
   const files = parent.files;
   const rewound = new Set<string>();
   rewoundChildren(index, ref.id, parent.cut, rewound);
   const children = subagentDescendants(index, ref.id);
-  const traces = traceRows(db, [ref.id, ...children.map((c) => c.id)]);
-  const parentTraces = traces.get(ref.id);
+  let kept = 0;
+  const sessionIds = [ref.id];
+  const keptChildren: SessionRef[] = [];
+  for (const child of children) {
+    const parentId = index.parentOf.get(child.id)?.parentId;
+    if (rewound.has(child.id) || (parentId !== undefined && rewound.has(parentId))) {
+      rewound.add(child.id);
+      continue;
+    }
+    kept++;
+    sessionIds.push(child.id);
+    keptChildren.push(child);
+    const prefix = `subagents/${child.id}/`;
+    const label = `Subagent ${shortId(child.id)}`;
+    const own = sessionFiles(
+      { reader, ref: child, detail: () => detailOf(child.id) },
+      prefix,
+      true,
+      label,
+      budget,
+      shotBudget,
+      omissions,
+      options?.contextSizesDir,
+    );
+    files.push(...own.files);
+    if (own.cut !== null) rewindCuts.set(child.id, own.cut);
+    if (own.turnSummary !== null) turnSummaries.push(own.turnSummary);
+    rewoundChildren(index, child.id, own.cut, rewound);
+  }
+  const traces = traceRows(db, ref.id, sessionIds, rewindCuts, omissions);
+  const parentTraces = traces.bySession.get(ref.id);
   if (parentTraces !== undefined) {
     take(budget, files, {
       path: 'metrics/traces.jsonl',
@@ -415,30 +731,11 @@ export function collectSession(
       messages: false,
     });
   }
-  let kept = 0;
-  const sessionIds = [ref.id];
-  for (const child of children) {
-    const parentId = index.parentOf.get(child.id)?.parentId;
-    if (rewound.has(child.id) || (parentId !== undefined && rewound.has(parentId))) {
-      rewound.add(child.id);
-      continue;
-    }
-    kept++;
-    sessionIds.push(child.id);
-    const prefix = `subagents/${child.id}/`;
-    const label = `Subagent ${shortId(child.id)}`;
-    const own = sessionFiles(
-      { reader, ref: child, detail: () => detailOf(child.id) },
-      prefix,
-      true,
-      label,
-      budget,
-      shotBudget,
-    );
-    files.push(...own.files);
-    rewoundChildren(index, child.id, own.cut, rewound);
-    const rows = traces.get(child.id);
+  for (const child of keptChildren) {
+    const rows = traces.bySession.get(child.id);
     if (rows !== undefined) {
+      const prefix = `subagents/${child.id}/`;
+      const label = `Subagent ${shortId(child.id)}`;
       take(budget, files, {
         path: `${prefix}metrics/traces.jsonl`,
         groups: ['subagents', 'trace'],
@@ -449,23 +746,42 @@ export function collectSession(
       });
     }
   }
-  for (const link of index.childrenOf.get(ref.id) ?? []) {
-    if (rewound.has(link.childId)) continue;
-    const raw = readRegular(join(ref.dir, 'subagents', link.childId, 'meta.json'), FILE_MAX_BYTES);
-    if (raw === null) continue;
-    take(budget, files, {
-      path: `subagents/${link.childId}/meta.json`,
-      groups: ['subagents', 'agent'],
-      format: 'json',
-      raw,
-      label: `Subagent ${shortId(link.childId)}, meta.json`,
-      messages: false,
-    });
+  // Collect `meta.json` for every surviving descendant subagent (depth 1, 2, ...).
+  const seenMeta = new Set<string>();
+  for (const owner of [ref, ...keptChildren]) {
+    for (const link of index.childrenOf.get(owner.id) ?? []) {
+      if (rewound.has(link.childId) || seenMeta.has(link.childId)) continue;
+      seenMeta.add(link.childId);
+      const outPath = `subagents/${link.childId}/meta.json`;
+      const raw = readRegular(join(owner.dir, 'subagents', link.childId, 'meta.json'), FILE_MAX_BYTES, {
+        path: outPath,
+        groups: ['subagents', 'agent'],
+        list: omissions,
+      });
+      if (raw === null) continue;
+      take(budget, files, {
+        path: outPath,
+        groups: ['subagents', 'agent'],
+        format: 'json',
+        raw,
+        label: `Subagent ${shortId(link.childId)}, meta.json`,
+        messages: false,
+      });
+    }
   }
+  const parentDetail = parentDetailRef.current;
   return {
     files,
     model: parentDetail?.session.model ?? null,
     subagents: kept,
     sessionIds,
+    rewindCuts,
+    traceRecords: traces.records,
+    turnSummaries,
+    ...(parentDetail?.contextUsed !== undefined ? { contextUsed: parentDetail.contextUsed } : {}),
+    ...(parentDetail?.endUsed !== undefined ? { endUsed: parentDetail.endUsed } : {}),
+    ...(parentDetail?.transcriptError !== undefined ? { transcriptError: parentDetail.transcriptError } : {}),
+    omissions,
+    rewoundChildIds: [...rewound],
   };
 }

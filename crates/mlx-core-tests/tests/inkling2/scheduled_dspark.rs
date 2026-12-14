@@ -307,6 +307,7 @@ mod unit_tests {
                 min_p: Some(0.0),
             }),
             report_performance: false,
+            perf_metrics: false,
             reuse_cache: true,
             include_reasoning: false,
             extra_eos_ids: Vec::new(),
@@ -746,6 +747,7 @@ mod unit_tests {
                 min_p: Some(0.0),
             }),
             report_performance: false,
+            perf_metrics: false,
             reuse_cache: true,
             include_reasoning: false,
             extra_eos_ids: Vec::new(),
@@ -1304,6 +1306,7 @@ mod unit_tests {
                 min_p: Some(0.0),
             }),
             report_performance: false,
+            perf_metrics: false,
             reuse_cache: true,
             include_reasoning: false,
             extra_eos_ids: Vec::new(),
@@ -1452,6 +1455,7 @@ mod unit_tests {
                 ..SamplingConfig::default()
             }),
             report_performance: false,
+            perf_metrics: false,
             reuse_cache: true,
             include_reasoning: false,
             extra_eos_ids: Vec::new(),
@@ -1666,6 +1670,7 @@ mod unit_tests {
                 ..SamplingConfig::default()
             }),
             report_performance: false,
+            perf_metrics: false,
             reuse_cache: true,
             include_reasoning: false,
             extra_eos_ids: Vec::new(),
@@ -1755,6 +1760,7 @@ mod unit_tests {
                 ..SamplingConfig::default()
             }),
             report_performance: false,
+            perf_metrics: false,
             reuse_cache: true,
             include_reasoning: false,
             extra_eos_ids: Vec::new(),
@@ -2143,6 +2149,7 @@ mod unit_tests {
                 ..SamplingConfig::default()
             }),
             report_performance: false,
+            perf_metrics: false,
             reuse_cache: true,
             include_reasoning: false,
             extra_eos_ids: Vec::new(),

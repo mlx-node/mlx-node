@@ -1641,7 +1641,7 @@ fn run_admitted_turn<B: ChatBackend>(
     let audio = admitted.audio;
     let turn_plan = admitted.plan;
     let reuse_cache = p.reuse_cache;
-    let report_perf = p.report_performance;
+    let report_perf = p.report_performance || p.perf_metrics;
     let max_new_tokens = match backend.context_token_limit() {
         Some(limit) => p
             .max_new_tokens
@@ -1780,9 +1780,10 @@ fn run_admitted_turn<B: ChatBackend>(
         .wired_limit_bytes()
         .map(|bytes| crate::stream::WiredLimitContext::new(bytes, vec![generation_stream]));
 
-    let mut profiler = DecodeProfiler::new(
+    let mut profiler = DecodeProfiler::new_for_request(
         backend.profiler_label(is_delta, streaming.is_some()),
         backend.family_name(),
+        p.perf_metrics,
     );
     profiler.set_prompt_tokens(prefill_tokens.len() as u32);
     profiler.snapshot_memory_before();
@@ -1964,6 +1965,7 @@ fn run_admitted_turn<B: ChatBackend>(
             // MTP acceptance fields + profile_phases when profiling is
             // on).
             backend.augment_performance(&profiler, &mut m);
+            profiler.fill_request_perf_metrics(&mut m);
             m
         })
     } else {

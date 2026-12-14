@@ -17,6 +17,7 @@
  */
 
 import { existsSync, mkdirSync, readFileSync } from 'node:fs';
+import { statfs } from 'node:fs/promises';
 import { homedir } from 'node:os';
 import { dirname, isAbsolute, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -205,6 +206,10 @@ export interface DashboardRuntimeOptions {
   runtimeDir?: string;
   /** Desktop supervisor state file. Default `desktopSupervisorStatePath()`. */
   supervisorPath?: string;
+  /** Desktop supervisor trace/log folder (where `inference-<generation>.native-errors.log` lives). */
+  traceDir?: string;
+  /** Direct override/test hook resolving the native error log file path for debug exports. */
+  nativeErrorFile?: () => string | null;
   cacheRoot?: string;
   /** The model caches root. Default `~/.cache/mlx-node/prefix-cache`. */
   prefixCacheRoot?: string;
@@ -511,6 +516,9 @@ export function createDashboardRuntime(opts: DashboardRuntimeOptions = {}): Dash
     chatIndexPath: paths.conversations,
     scratchFolders: paths.scratchFolders,
     browserShotsDir: paths.browserShots,
+    contextSizesDir:
+      chatOpts.contextSizes ??
+      (opts.tracesDir !== undefined ? join(dirname(tracesDir), 'context') : metricsContextDir()),
     exportDir: opts.exportDir ?? join(chatOpts.homeDir ?? homedir(), 'Downloads'),
   };
   const worker = opts.inProcessWorker
@@ -882,18 +890,44 @@ export function createDashboardRuntime(opts: DashboardRuntimeOptions = {}): Dash
     send: (target, payload, options) => createMessage(target, payload, options),
   });
   context.exportChecks = exportChecks;
-  const exportHost = () =>
-    exportHostInput({
+  const exportHost = () => {
+    const livePromise = live.readLocalNow().catch(() => null);
+    return exportHostInput({
       ...keySources,
-      live: () => live.readLocalNow(),
+      live: async () => {
+        const current = await livePromise;
+        if (current === null) throw new Error('live state unavailable');
+        return current;
+      },
       names: exportNames,
       version: appVersion,
       browser: () => ({ available: browser !== undefined }),
+      diskFreeBytes: async () => {
+        try {
+          const fs = await statfs(modelsDir);
+          return Number(fs.bavail) * Number(fs.bsize);
+        } catch {
+          return null;
+        }
+      },
+      gpu: async () => (await hostGpu()) ?? null,
+      nativeErrorFile: async () => {
+        if (opts.nativeErrorFile !== undefined) return opts.nativeErrorFile();
+        const envFile = workBase.MLX_NATIVE_ERROR_FILE?.trim();
+        if (envFile !== undefined && envFile.length > 0) return envFile;
+        const dir = opts.traceDir?.trim() || workBase.MLX_DESKTOP_TRACE_DIR?.trim();
+        if (dir === undefined || dir.length === 0) return null;
+        const current = await livePromise;
+        const gen = current?.supervisor?.generation;
+        if (typeof gen !== 'number' || !Number.isSafeInteger(gen) || gen <= 0) return null;
+        return join(dir, `inference-${gen}.native-errors.log`);
+      },
       chatState: async () => {
         const state = await chat.state();
         return { agent: { tag: state.agent.tag }, models: state.models };
       },
     });
+  };
 
   // The boot ingest runs inside the worker; only the periodic rescan is driven
   // from here. It is the backstop of the live watcher's ingest, and reports to it.

@@ -235,9 +235,9 @@ describe('TurnTraceModel', () => {
       coldSidecarCaptureReached: 0,
       durationMs: 0,
     });
-    // A non-streamed turn has no progress handle, so no prefill window.
-    expect('prefillMs' in lines[0]!).toBe(false);
-    expect('prefillTokens' in lines[0]!).toBe(false);
+    // Non-streamed turn derives prefillMs & prefillTokens from prefillTokensPerSecond & (promptTokens - cachedTokens).
+    expect(lines[0]!.prefillTokens).toBe(40);
+    expect(lines[0]!.prefillMs).toBe(50);
     expect('prefillTps' in lines[0]!).toBe(false);
     // Free text from the result must never reach the file.
     const raw = readFileSync(traceFile(dir), 'utf8');
@@ -2682,6 +2682,297 @@ describe('TurnTraceModel', () => {
       [2, 3, 102],
       [1, 2, 106],
     ]);
+  });
+
+  it('emits always-on slotReason, setupMs, decodeElapsedMs, memCacheBytes, turnConfig, and sanitized errorCode while gating opt-in perfMetrics fields', async () => {
+    const procMemSpy = vi.fn(() => ({
+      physFootprint: 4_000_000_000,
+      peakPhysFootprint: 4_500_000_000,
+      diskReadBytes: 1_000_000,
+      swapUsed: 50_000_000,
+      memorystatusLevel: 65,
+    }));
+    const govFullSpy = vi.fn(() => ({
+      replans: 1,
+      resourceSuspensions: 0,
+      resourceTimeouts: 0,
+      deniedReservations: 0,
+      metalOutOfMemory: 0,
+      publicationsRefused: 0,
+    }));
+    const progress: ChatStreamProgress = {
+      phase: 'done',
+      slotReason: 'memory',
+      waitMs: 5,
+      slotMs: 12,
+      prepareMs: 18,
+      setupMs: 7.5,
+      prefillTotal: 200,
+      prefillElapsedMs: 120,
+      decodeElapsedMs: 450,
+      generatedTokens: 10,
+    };
+    const perfWithOptIn = {
+      ttftMs: 150,
+      prefillTokensPerSecond: 1600,
+      decodeTokensPerSecond: 40,
+      itlMs: {
+        samples: 9,
+        mean: 25,
+        p50: 20,
+        p95: 45,
+        p99: 600,
+        max: 620,
+        stallsOver500Ms: 1,
+        topStalls: [{ tokenIndex: 4, ms: 620 }],
+      },
+      ttftPartsMs: { ownPrefill: 110, claimWait: 12, decode: 8, otherPrefill: 20 },
+      decodeGapCauses: {
+        prefillUnit: 1,
+        claimWait: 0,
+        ssdRead: 0,
+        poolRelease: 0,
+        replan: 0,
+        other: 0,
+        prefillMs: 620,
+      },
+      profilePhases: [
+        { name: 'forward', totalMs: 300, avgUsPerToken: 30000, count: 10 },
+        { name: 'bad phase with spaces', totalMs: 10, avgUsPerToken: 1000, count: 10 },
+      ],
+    };
+
+    // 1. Default turn (perfMetrics OFF): emits always-on fields, NO opt-in fields, does NOT call procMem/govFull.
+    const innerOff = Object.assign(
+      streamWith(() => progress, makeFinalEvent({ performance: perfWithOptIn })),
+      { hasBlockPagedCache: () => true, maxConcurrentSequences: () => 4 },
+    );
+    const modelOff = new TurnTraceModel(
+      innerOff,
+      deps({
+        identity: {
+          modelId: 'Qwen3.5-27B',
+          modelType: 'qwen3_5',
+          contextWindow: 131072,
+          variant: '4bit',
+          format: 'mlx',
+        },
+        kvFormat: 'int8',
+        maxConcurrent: 4,
+        memory: () => ({ activeBytes: 1_000, peakBytes: 2_000, cacheBytes: 500 }),
+        processMemory: procMemSpy,
+        governorFullStats: govFullSpy,
+      }),
+    );
+    for await (const _ of modelOff.chatStreamSessionStart([], {
+      enableMtp: true,
+      mtpDepth: 3,
+      mtpAdaptiveDepth: false,
+      reuseCache: true,
+      reasoningEffort: 'high',
+      temperature: 0.7,
+      topP: 0.9,
+      topK: 40,
+    })) {
+      // drain
+    }
+    expect(procMemSpy).not.toHaveBeenCalled();
+    expect(govFullSpy).not.toHaveBeenCalled();
+
+    // 2. Opt-in turn (perfMetrics ON via header/config): emits all opt-in fields + turnMem + turnGovDelta.
+    let procCall = 0;
+    let govCall = 0;
+    const innerOn = Object.assign(
+      streamWith(() => progress, makeFinalEvent({ performance: perfWithOptIn })),
+      { hasBlockPagedCache: () => true, maxConcurrentSequences: () => 4 },
+    );
+    const modelOn = new TurnTraceModel(
+      innerOn,
+      deps({
+        identity: {
+          modelId: 'Qwen3.5-27B',
+          modelType: 'qwen3_5',
+          contextWindow: 131072,
+          variant: '4bit',
+          format: 'mlx',
+        },
+        kvFormat: 'int8',
+        maxConcurrent: 4,
+        memory: () => ({ activeBytes: 1_000, peakBytes: 2_000, cacheBytes: 500 }),
+        processMemory: () =>
+          procCall++ === 0
+            ? {
+                physFootprint: 4_000_000_000,
+                peakPhysFootprint: 4_500_000_000,
+                diskReadBytes: 1_000_000,
+                swapUsed: 50_000_000,
+                memorystatusLevel: 65,
+              }
+            : {
+                physFootprint: 4_100_000_000,
+                peakPhysFootprint: 4_600_000_000,
+                diskReadBytes: 1_250_000,
+                swapUsed: 52_000_000,
+                memorystatusLevel: 62,
+              },
+        governorFullStats: () =>
+          govCall++ === 0
+            ? {
+                replans: 1,
+                resourceSuspensions: 0,
+                resourceTimeouts: 0,
+                deniedReservations: 2,
+                metalOutOfMemory: 0,
+                publicationsRefused: 1,
+              }
+            : {
+                replans: 3,
+                resourceSuspensions: 1,
+                resourceTimeouts: 0,
+                deniedReservations: 2,
+                metalOutOfMemory: 1,
+                publicationsRefused: 2,
+              },
+      }),
+    );
+    const optInCfg: TracedChatConfig = {};
+    stampClient(optInCfg, { 'x-mlx-perf-metrics': 'true' });
+    for await (const _ of modelOn.chatStreamSessionStart([], optInCfg)) {
+      // drain
+    }
+
+    // 3. Thrown error carries sanitized errorCode without leaking prompt/user text.
+    const throwingInner = makeInner({
+      chatSessionStart: vi.fn(async () => {
+        throw new Error('MetalOutOfMemory while decoding secret prompt "password123"');
+      }),
+    });
+    const modelErr = new TurnTraceModel(
+      throwingInner,
+      deps({
+        processMemory: () => ({
+          physFootprint: 5_000_000_000,
+          peakPhysFootprint: 5_000_000_000,
+          diskReadBytes: 2_000_000,
+        }),
+        governorFullStats: () => ({
+          replans: 0,
+          resourceSuspensions: 0,
+          resourceTimeouts: 0,
+          deniedReservations: 0,
+          metalOutOfMemory: 1,
+          publicationsRefused: 0,
+        }),
+      }),
+    );
+    await expect(modelErr.chatSessionStart([], { perfMetrics: true })).rejects.toThrow();
+
+    const [offLine, onLine, errLine] = readTraceLines(dir);
+    expect(offLine).toMatchObject({
+      outcome: 'ok',
+      slotReason: 'memory',
+      setupMs: 7.5,
+      decodeElapsedMs: 450,
+      memCacheBytes: 500,
+      turnConfig: {
+        kvFormat: 'int8',
+        kvQuant: 'symmetric_int8',
+        paged: true,
+        maxConcurrent: 4,
+        modelVariant: '4bit',
+        modelFormat: 'mlx',
+        enableMtp: true,
+        mtpDepth: 3,
+        mtpAdaptiveDepth: false,
+        reuseCache: true,
+        reasoningEffort: 'high',
+        temperature: 0.7,
+        topP: 0.9,
+        topK: 40,
+      },
+    });
+    expect('perfMetrics' in offLine!).toBe(false);
+    expect('itlMs' in offLine!).toBe(false);
+    expect('ttftPartsMs' in offLine!).toBe(false);
+    expect('decodeGapCauses' in offLine!).toBe(false);
+    expect('profilePhases' in offLine!).toBe(false);
+    expect('turnMem' in offLine!).toBe(false);
+    expect('turnGovDelta' in offLine!).toBe(false);
+
+    expect(onLine).toMatchObject({
+      perfMetrics: true,
+      itlMs: perfWithOptIn.itlMs,
+      ttftPartsMs: perfWithOptIn.ttftPartsMs,
+      decodeGapCauses: perfWithOptIn.decodeGapCauses,
+      profilePhases: [{ name: 'forward', totalMs: 300, avgUsPerToken: 30000, count: 10 }],
+      turnMem: {
+        physFootprint: 4_100_000_000,
+        peakPhysFootprint: 4_600_000_000,
+        swapUsed: 52_000_000,
+        diskReadBytesDelta: 250_000,
+        memorystatusLevel: 62,
+      },
+      turnGovDelta: {
+        replans: 2,
+        resourceSuspensions: 1,
+        resourceTimeouts: 0,
+        deniedReservations: 0,
+        metalOutOfMemory: 1,
+        publicationsRefused: 1,
+      },
+    });
+
+    expect(errLine).toMatchObject({
+      outcome: 'error',
+      errorKind: 'exception',
+      errorCode: 'MetalOutOfMemory',
+      perfMetrics: true,
+      turnMem: { physFootprint: 5_000_000_000, peakPhysFootprint: 5_000_000_000, diskReadBytesDelta: 0 },
+    });
+    expect(JSON.stringify(errLine)).not.toContain('password123');
+  });
+
+  it('omits diskReadBytesDelta for unsupported platform sentinel (0, 0, 0) but preserves genuine measured zero', async () => {
+    const trace = new MetricsTrace({ dir, now: () => FIXED_NOW });
+    // 1. Windows/Linux sentinel: physFootprint === 0 -> omit diskReadBytesDelta (and empty turnMem).
+    const sentinelModel = new TurnTraceModel(
+      makeInner(),
+      deps({
+        trace,
+        processMemory: () => ({
+          physFootprint: 0,
+          peakPhysFootprint: 0,
+          diskReadBytes: 0,
+        }),
+      }),
+    );
+    await sentinelModel.chatSessionStart([], { perfMetrics: true });
+
+    // 2. macOS genuine measured zero: physFootprint > 0 and diskReadBytes === 0 at start & end -> emit delta 0.
+    const measuredZeroModel = new TurnTraceModel(
+      makeInner(),
+      deps({
+        trace,
+        processMemory: () => ({
+          physFootprint: 128_000_000,
+          peakPhysFootprint: 128_000_000,
+          diskReadBytes: 0,
+        }),
+      }),
+    );
+    await measuredZeroModel.chatSessionStart([], { perfMetrics: true });
+
+    const [sentinelLine, measuredZeroLine] = readTraceLines(dir);
+    expect(sentinelLine!.perfMetrics).toBe(true);
+    expect('turnMem' in sentinelLine!).toBe(false);
+    expect(measuredZeroLine).toMatchObject({
+      perfMetrics: true,
+      turnMem: {
+        physFootprint: 128_000_000,
+        peakPhysFootprint: 128_000_000,
+        diskReadBytesDelta: 0,
+      },
+    });
   });
 });
 

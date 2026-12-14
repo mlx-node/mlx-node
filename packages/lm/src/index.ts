@@ -102,6 +102,10 @@ export type {
   PrefixBreakpointHint,
   ToolCallResult,
   PerformanceMetrics,
+  ItlStall,
+  ItlStats,
+  TurnTtftPartsMs,
+  TurnDecodeGapCauses,
 } from '@mlx-node/core';
 
 // Streaming chat API
@@ -160,7 +164,7 @@ export {
 } from './models/qwen3-configs.js';
 
 // Model loading & runtime capabilities
-export { getRuntimeCapabilities, type RuntimeCapabilities } from '@mlx-node/core';
+export { getRuntimeCapabilities, queryFreeDeviceMemoryBytes, type RuntimeCapabilities } from '@mlx-node/core';
 export {
   loadModel,
   loadSession,

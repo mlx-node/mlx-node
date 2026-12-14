@@ -1472,6 +1472,8 @@ mod tests {
                 sink: None,
                 emitter: None,
                 turn_history_pin: mlx_core::tokenizer::turn_history::TurnHistoryPin::Ambient,
+                ttft_parts_ms: None,
+                decode_gap_causes: None,
             },
         )
         .expect("scheduled finish");
@@ -1985,6 +1987,8 @@ mod tests {
                     sink: None,
                     emitter: None,
                     turn_history_pin: mlx_core::tokenizer::turn_history::TurnHistoryPin::Ambient,
+                    ttft_parts_ms: None,
+                    decode_gap_causes: None,
                 },
             )
             .expect("sync finish_paged_turn");
@@ -2026,6 +2030,8 @@ mod tests {
                     sink: Some(&sink),
                     emitter: Some(emitter),
                     turn_history_pin: mlx_core::tokenizer::turn_history::TurnHistoryPin::Ambient,
+                    ttft_parts_ms: None,
+                    decode_gap_causes: None,
                 },
             )
             .expect("stream finish_paged_turn");
@@ -2206,6 +2212,8 @@ mod tests {
                 first_token_instant: Some(first_token_instant),
                 reasoning: mlx_core::engine::penalties::ReasoningOutcome::default(),
                 turn_history_pin: mlx_core::tokenizer::turn_history::TurnHistoryPin::Ambient,
+                ttft_parts_ms: None,
+                decode_gap_causes: None,
                 profiler: &profiler,
                 stream_skip_special: false,
                 streamed_text_len: 0,

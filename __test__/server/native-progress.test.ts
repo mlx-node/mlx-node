@@ -149,4 +149,42 @@ describe('residency snapshot', () => {
     expect(residencySnapshotOf({ ...hy4Base, residency: 'unknown' })).toBeNull();
     expect(residencySnapshotOf({ ...hy4Base, totalExpertSlots: 0 })).toBeNull();
   });
+
+  it('captures extended Hy4-flash and DeepseekV41 residency snapshots', () => {
+    const hy4Full = residencySnapshotOf({
+      ...hy4Base,
+      engramBytesRead: 65_536,
+      bankSwitches: 3,
+      prefixDiskDurable: 4,
+      prefixDiskUnneeded: 1,
+      prefixDiskRefused: 0,
+      prefixDiskRestored: 2,
+      prefixDiskDroppedChain: 0,
+      prefixDiskStateBytesWritten: 4_096_000,
+    });
+    expect(hy4Full?.counters).toMatchObject({
+      engramBytesRead: 65_536,
+      bankSwitches: 3,
+      prefixDiskDurable: 4,
+      prefixDiskRestored: 2,
+      prefixDiskStateBytesWritten: 4_096_000,
+    });
+
+    const deepseek = residencySnapshotOf({
+      denseBytes: 10_000_000_000,
+      fixedBytes: 14_000_000_000,
+      expertCacheSlots: 128,
+      bankResidentAfterTurnBytes: 2_000_000_000,
+      bankSwitches: 5,
+      inTurn: false,
+    });
+    expect(deepseek).toEqual({
+      residency: 'streamed',
+      expertSlots: 128,
+      expertCount: 128,
+      load: { anonymousNeedBytes: 14_000_000_000 },
+      counters: { bankSwitches: 5 },
+    });
+    expect(expertsLiveOf(deepseek!)).toEqual({ inMemory: 128, total: 128, streaming: true });
+  });
 });

@@ -2870,7 +2870,7 @@ impl NemotronHInner {
         let think_end_id = tokenizer.think_end_id();
         let think_end_str = tokenizer.think_end_str().map(|s| s.to_string());
         let max_new_tokens = p.max_new_tokens;
-        let report_perf = p.report_performance;
+        let report_perf = p.report_performance || p.perf_metrics;
         let generation_start = report_perf.then(std::time::Instant::now);
         let mut first_token_instant: Option<std::time::Instant> = None;
 
@@ -2893,9 +2893,10 @@ impl NemotronHInner {
         let _wired_ctx = ChatBackend::wired_limit_bytes(self)
             .map(|bytes| crate::stream::WiredLimitContext::new(bytes, vec![generation_stream]));
 
-        let mut profiler = crate::decode_profiler::DecodeProfiler::new(
+        let mut profiler = crate::decode_profiler::DecodeProfiler::new_for_request(
             ChatBackend::profiler_label(self, is_delta, is_streaming),
             ChatBackend::family_name(self),
+            p.perf_metrics,
         );
         profiler.set_prompt_tokens(prefill_tokens.len() as u32);
         profiler.snapshot_memory_before();
@@ -3001,6 +3002,7 @@ impl NemotronHInner {
                 )
                 .map(|mut metrics| {
                     ChatBackend::augment_performance(self, &profiler, &mut metrics);
+                    profiler.fill_request_perf_metrics(&mut metrics);
                     metrics
                 })
             })

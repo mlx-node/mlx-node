@@ -127,6 +127,7 @@ fn chat_config(reasoning_effort: Option<&str>) -> ChatConfig {
         thinking_end_text: None,
         include_reasoning: Some(true),
         report_performance: Some(false),
+        perf_metrics: None,
         reuse_cache: Some(true),
         enable_mtp: None,
         mtp_depth: None,

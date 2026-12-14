@@ -22,10 +22,11 @@ import { afterEach, beforeEach, describe, expect, it } from 'vite-plus/test';
 import {
   EXPERT_RESIDENCIES as SERVER_EXPERT_RESIDENCIES,
   RESIDENCY_DELTA_FIELDS as SERVER_RESIDENCY_DELTA_FIELDS,
+  TURN_SLOT_REASONS as SERVER_TURN_SLOT_REASONS,
 } from '../../server/src/metrics-trace.js';
 import { openDashboardDb, type DashboardDb } from '../src/db/open.js';
 import { traceFiles, traces } from '../src/db/schema.js';
-import { EXPERT_RESIDENCIES, ingestTraces, RESIDENCY_DELTA_FIELDS } from '../src/ingest/traces.js';
+import { EXPERT_RESIDENCIES, ingestTraces, RESIDENCY_DELTA_FIELDS, SLOT_REASONS } from '../src/ingest/traces.js';
 
 const FIXTURE_TRACES = fileURLToPath(new URL('./fixtures/traces', import.meta.url));
 const DAY_MS = 86_400_000;
@@ -1031,6 +1032,172 @@ describe('ingestTraces', () => {
     expect(nonMoe.expertResidency).toBeNull();
     expect(nonMoe.expertSlots).toBeNull();
     expect(nonMoe.residencyDeltas).toBeNull();
+  });
+
+  it('ingests v18 turn telemetry, turnConfig, and opt-in perf detail while sanitizing invalid inputs', async () => {
+    expect([...SLOT_REASONS]).toEqual([...SERVER_TURN_SLOT_REASONS]);
+    mkdirSync(dir, { recursive: true });
+    const full = {
+      v: 2,
+      traceId: 'trace-perf-full',
+      ts: 1782036500000,
+      pid: 8888,
+      model: 'Qwen4-35B-A3B',
+      outcome: 'error',
+      errorKind: 'finish_error',
+      errorCode: 'E_METAL_OOM-1.2',
+      failPhase: 'decode',
+      slotReason: 'prefill_order',
+      setupMs: 14.25,
+      decodeElapsedMs: 1850.5,
+      memCacheBytes: 2_500_000_000,
+      perfMetrics: true,
+      turnConfig: {
+        kvFormat: 'int8',
+        kvQuant: 'symmetric_int8',
+        paged: true,
+        pagedPrefillChunk: 2048,
+        pagedPrefillEvalInterval: 4,
+        pagedDecodeCacheClearInterval: 16,
+        maxConcurrent: 4,
+        modelVariant: 'Qwen4-35B-A3B:4bit',
+        modelFormat: 'mlx',
+        enableMtp: true,
+        mtpDepth: 3,
+        mtpAdaptiveDepth: false,
+        reuseCache: true,
+        reasoningEffort: 'high',
+        temperature: 0.7,
+        topP: 0.95,
+        topK: 40,
+        secretPath: '/Users/alice/private',
+      },
+      itlMs: {
+        samples: 32,
+        mean: 18.4,
+        p50: 16.0,
+        p95: 25.0,
+        p99: 42.5,
+        max: 612.0,
+        stallsOver500Ms: 1,
+        topStalls: [{ tokenIndex: 17, ms: 612.0 }],
+      },
+      ttftPartsMs: { ownPrefill: 120.5, claimWait: 5.2, decode: 18.1, otherPrefill: 2.0 },
+      decodeGapCauses: {
+        prefillUnit: 1,
+        claimWait: 2,
+        ssdRead: 3,
+        poolRelease: 0,
+        replan: 1,
+        other: 0,
+        prefillMs: 44.5,
+      },
+      profilePhases: [
+        { name: 'attn_qkv', totalMs: 88.2, avgUsPerToken: 2756.25, count: 32 },
+        { name: 'bad path/name', totalMs: 10, count: 1 },
+      ],
+      turnMem: {
+        physFootprint: 18_000_000_000,
+        peakPhysFootprint: 21_000_000_000,
+        swapUsed: 128_000_000,
+        diskReadBytesDelta: 8_388_608,
+        memorystatusLevel: 58,
+      },
+      turnGovDelta: {
+        replans: 1,
+        resourceSuspensions: 0,
+        resourceTimeouts: 0,
+        deniedReservations: 2,
+        metalOutOfMemory: 1,
+        publicationsRefused: 3,
+      },
+    };
+    const malformed = {
+      v: 2,
+      traceId: 'trace-perf-bad',
+      ts: 1782036501000,
+      pid: 8888,
+      model: 'Qwen4-35B-A3B',
+      outcome: 'error',
+      errorCode: 'bad error with spaces / slash',
+      slotReason: 'unknown_reason',
+      setupMs: -5,
+      decodeElapsedMs: Number.NaN,
+      memCacheBytes: -100,
+      perfMetrics: 'yes',
+      turnConfig: { kvFormat: 'fp4', modelVariant: '../etc/passwd', temperature: -1 },
+      itlMs: { samples: -1 },
+      ttftPartsMs: { ownPrefill: 1 },
+      decodeGapCauses: { prefillUnit: 1.5 },
+      profilePhases: [{ name: 'has spaces', totalMs: 1, count: 1 }],
+      turnMem: { physFootprint: -10 },
+      turnGovDelta: { replans: 'one' },
+    };
+    const legacy = {
+      v: 2,
+      traceId: 'trace-perf-legacy',
+      ts: 1782036502000,
+      pid: 8888,
+      model: 'Qwen4-35B-A3B',
+      outcome: 'ok',
+    };
+    writeFileSync(
+      join(dir, '2026-12-14-8888.jsonl'),
+      `${JSON.stringify(full)}\n${JSON.stringify(malformed)}\n${JSON.stringify(legacy)}\n`,
+    );
+
+    await ingestTraces(dash, dir);
+
+    const good = dash.db.select().from(traces).where(eq(traces.traceId, 'trace-perf-full')).all()[0];
+    expect(good).toMatchObject({
+      errorCode: 'E_METAL_OOM-1.2',
+      slotReason: 'prefill_order',
+      setupMs: 14.25,
+      decodeElapsedMs: 1850.5,
+      memCacheBytes: 2_500_000_000,
+      perfMetrics: 1,
+    });
+    expect(JSON.parse(good.turnConfigJson!)).toEqual({
+      kvFormat: 'int8',
+      kvQuant: 'symmetric_int8',
+      paged: true,
+      pagedPrefillChunk: 2048,
+      pagedPrefillEvalInterval: 4,
+      pagedDecodeCacheClearInterval: 16,
+      maxConcurrent: 4,
+      modelVariant: 'Qwen4-35B-A3B:4bit',
+      modelFormat: 'mlx',
+      enableMtp: true,
+      mtpDepth: 3,
+      mtpAdaptiveDepth: false,
+      reuseCache: true,
+      reasoningEffort: 'high',
+      temperature: 0.7,
+      topP: 0.95,
+      topK: 40,
+    });
+    expect(JSON.parse(good.perfDetailJson!)).toEqual({
+      itlMs: full.itlMs,
+      ttftPartsMs: full.ttftPartsMs,
+      decodeGapCauses: full.decodeGapCauses,
+      profilePhases: [{ name: 'attn_qkv', totalMs: 88.2, avgUsPerToken: 2756.25, count: 32 }],
+      turnMem: full.turnMem,
+      turnGovDelta: full.turnGovDelta,
+    });
+
+    for (const id of ['trace-perf-bad', 'trace-perf-legacy']) {
+      const row = dash.db.select().from(traces).where(eq(traces.traceId, id)).all()[0];
+      expect(row).toMatchObject({
+        errorCode: null,
+        slotReason: null,
+        setupMs: null,
+        decodeElapsedMs: null,
+        memCacheBytes: null,
+        perfMetrics: null,
+        turnConfigJson: null,
+        perfDetailJson: null,
+      });
+    }
   });
 
   // A stat FAILURE is not a deletion. A trace root that is readable but not

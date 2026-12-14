@@ -135,6 +135,32 @@ int32_t mlx_device_static_memory_info(uint64_t* out_total, bool* out_is_unified)
   return rc < 0 ? -1 : 0;
 }
 
+// Query GPU device name without spinning up a CUDA context. Writes a
+// NUL-terminated UTF-8 string into `out_buf` and returns 0 on success, or -1
+// if unavailable (e.g. CPU-only host) or on caught exception.
+int32_t mlx_gpu_device_name(char* out_buf, size_t buf_len) {
+  if (out_buf == nullptr || buf_len == 0) {
+    return -1;
+  }
+  out_buf[0] = '\0';
+  int32_t rc = mlx_node::metal_gpu_device_name(out_buf, buf_len);
+  if (rc != 0) {
+    return rc > 0 ? 0 : -1;
+  }
+  rc = mlx_node::cuda_gpu_device_name(out_buf, buf_len);
+  return rc > 0 ? 0 : -1;
+}
+
+// Query the linked MLX C++ library version string. Returns "" on exception.
+const char* mlx_version() {
+  try {
+    const char* version = mlx::core::version();
+    return version != nullptr ? version : "";
+  } catch (...) {
+    return "";
+  }
+}
+
 // Set the wired memory limit. Writes the previous limit through `out_old_limit`
 // (which may be null). Wired memory cannot be paged out (important for Metal
 // GPU). Uses mlx::core::set_wired_limit (not metal-specific).

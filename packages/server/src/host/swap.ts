@@ -56,7 +56,13 @@ export interface ChatSwapController extends SwapController {
 }
 
 function identityOf(entry: DiscoveredModel): ModelIdentity {
-  return { modelId: entry.name, modelType: String(entry.modelType), contextWindow: entry.contextWindow };
+  return {
+    modelId: entry.name,
+    modelType: String(entry.modelType),
+    contextWindow: entry.contextWindow,
+    ...(entry.variant ? { variant: entry.variant } : {}),
+    ...(entry.format === 'gguf' || entry.format === 'mlx' ? { format: entry.format } : {}),
+  };
 }
 
 function isDecisionEntry(entry: DiscoveredModel | undefined): boolean {

@@ -18,7 +18,7 @@ export interface DashboardDb {
  * rather than migrated in place. The index is disposable and repopulated from
  * JSONL on boot, so a rebuild never loses source-of-truth data.
  */
-export const SCHEMA_VERSION = 17;
+export const SCHEMA_VERSION = 18;
 
 const DDL = `
 CREATE TABLE IF NOT EXISTS traces (
@@ -36,6 +36,7 @@ CREATE TABLE IF NOT EXISTS traces (
   model_key TEXT NOT NULL,
   outcome TEXT NOT NULL,
   error_kind TEXT,
+  error_code TEXT,
   fail_phase TEXT,
   endpoint TEXT,
   stream INTEGER,
@@ -56,7 +57,10 @@ CREATE TABLE IF NOT EXISTS traces (
   pre_dispatch_ms REAL,
   wait_ms REAL,
   slot_ms REAL,
+  slot_reason TEXT,
   prepare_ms REAL,
+  setup_ms REAL,
+  decode_elapsed_ms REAL,
   finish_reason TEXT,
   prompt_tokens INTEGER,
   prompt_system INTEGER,
@@ -79,6 +83,7 @@ CREATE TABLE IF NOT EXISTS traces (
   concurrency_peak INTEGER,
   mem_active_bytes INTEGER,
   mem_peak_bytes INTEGER,
+  mem_cache_bytes INTEGER,
   pipelines_created INTEGER,
   pipeline_create_ms REAL,
   cold_hits INTEGER,
@@ -107,6 +112,9 @@ CREATE TABLE IF NOT EXISTS traces (
   expert_residency TEXT,
   expert_slots INTEGER,
   residency_deltas TEXT,
+  perf_metrics INTEGER,
+  turn_config_json TEXT,
+  perf_detail_json TEXT,
   source_file TEXT
 );
 
@@ -136,9 +144,19 @@ CREATE TABLE IF NOT EXISTS runtime_procs (
   chip TEXT,
   wired_limit_bytes INTEGER,
   total_mem_bytes INTEGER,
+  backend TEXT,
+  gpu_name TEXT,
+  gpu_core_count INTEGER,
+  apple_gpu_gen INTEGER,
+  metal_nax INTEGER,
+  cuda_sm_major INTEGER,
+  cuda_sm_minor INTEGER,
+  is_unified_memory INTEGER,
+  mlx_version TEXT,
   first_ts INTEGER NOT NULL,
   last_ts INTEGER NOT NULL,
-  exit_ts INTEGER
+  exit_ts INTEGER,
+  uptime_ms INTEGER
 );
 
 CREATE TABLE IF NOT EXISTS runtime_samples (
@@ -153,6 +171,13 @@ CREATE TABLE IF NOT EXISTS runtime_samples (
   mem_peak INTEGER,
   mem_cache INTEGER,
   rss INTEGER,
+  phys_footprint INTEGER,
+  peak_phys_footprint INTEGER,
+  swap_used INTEGER,
+  swap_total INTEGER,
+  disk_read_bytes INTEGER,
+  memorystatus_level INTEGER,
+  free_vram_bytes INTEGER,
   in_flight INTEGER,
   queued INTEGER,
   resident INTEGER,
@@ -161,6 +186,8 @@ CREATE TABLE IF NOT EXISTS runtime_samples (
   d_cancelled INTEGER,
   d_out_tokens INTEGER,
   d_rejected INTEGER,
+  dropped INTEGER,
+  pipelines_created_while_serving INTEGER,
   loading_ms INTEGER,
   waiting_ms INTEGER,
   prepare_ms INTEGER,
@@ -203,6 +230,9 @@ CREATE TABLE IF NOT EXISTS runtime_sched (
   ssd_restore_waiting INTEGER,
   ssd_restore_bytes INTEGER,
   ssd_restore_wait_ms REAL,
+  prefill_tokens INTEGER,
+  prefill_micros INTEGER,
+  replans INTEGER,
   turns INTEGER,
   occ_hist TEXT,
   source_file TEXT NOT NULL
@@ -238,6 +268,28 @@ CREATE TABLE IF NOT EXISTS runtime_loads (
   source_file TEXT NOT NULL
 );
 
+CREATE TABLE IF NOT EXISTS runtime_gov (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  proc_key TEXT NOT NULL,
+  ts INTEGER NOT NULL,
+  pressure TEXT NOT NULL,
+  host_pressure TEXT NOT NULL,
+  growth_allowed INTEGER NOT NULL,
+  limit_bytes INTEGER NOT NULL,
+  charged_bytes INTEGER NOT NULL,
+  headroom_bytes INTEGER NOT NULL,
+  replans INTEGER NOT NULL,
+  resource_suspensions INTEGER NOT NULL,
+  resource_resumptions INTEGER NOT NULL,
+  resource_timeouts INTEGER NOT NULL,
+  capacity_exhausted INTEGER NOT NULL,
+  metal_out_of_memory INTEGER NOT NULL,
+  publications_refused INTEGER NOT NULL,
+  denied_reservations INTEGER NOT NULL,
+  detail_json TEXT,
+  source_file TEXT NOT NULL
+);
+
 CREATE INDEX IF NOT EXISTS idx_traces_ts ON traces (ts);
 CREATE INDEX IF NOT EXISTS idx_traces_model_ts ON traces (model_key, ts);
 CREATE INDEX IF NOT EXISTS idx_traces_session_id ON traces (session_id);
@@ -248,6 +300,8 @@ CREATE INDEX IF NOT EXISTS idx_runtime_samples_ts ON runtime_samples (ts);
 CREATE INDEX IF NOT EXISTS idx_runtime_samples_source_file ON runtime_samples (source_file);
 CREATE INDEX IF NOT EXISTS idx_runtime_sched_ts ON runtime_sched (ts);
 CREATE INDEX IF NOT EXISTS idx_runtime_loads_ts ON runtime_loads (ts);
+CREATE INDEX IF NOT EXISTS idx_runtime_gov_proc_ts ON runtime_gov (proc_key, ts);
+CREATE INDEX IF NOT EXISTS idx_runtime_gov_source_file ON runtime_gov (source_file);
 `;
 
 /** Lower-cased fragments of SQLite errors that mean the file on disk is not a usable database. */

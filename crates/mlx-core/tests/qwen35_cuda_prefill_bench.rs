@@ -73,6 +73,7 @@ fn chat_cfg(max_new_tokens: i32, salt: &str) -> ChatConfig {
         thinking_end_text: None,
         include_reasoning: Some(false),
         report_performance: Some(true),
+        perf_metrics: None,
         reuse_cache: Some(true),
         enable_mtp: Some(false),
         mtp_depth: None,

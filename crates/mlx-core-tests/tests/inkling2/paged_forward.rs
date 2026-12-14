@@ -1541,6 +1541,7 @@ mod stream_emitter_tests {
             thinking_end_text: None,
             include_reasoning: None,
             report_performance: None,
+            perf_metrics: None,
             reuse_cache: None,
             enable_mtp: None,
             mtp_depth: None,

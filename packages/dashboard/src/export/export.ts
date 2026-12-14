@@ -3,13 +3,24 @@
  */
 
 import { createHash, randomUUID } from 'node:crypto';
-import { closeSync, existsSync, linkSync, mkdirSync, openSync, renameSync, unlinkSync, writeFileSync } from 'node:fs';
+import {
+  closeSync,
+  existsSync,
+  linkSync,
+  lstatSync,
+  mkdirSync,
+  openSync,
+  readFileSync,
+  renameSync,
+  unlinkSync,
+  writeFileSync,
+} from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, sep } from 'node:path';
 
 import type { AgentSessionsReader, SessionRef } from '../agent-sessions/reader.js';
 import type { DashboardDb } from '../db/open.js';
-import { collectSession, type SessionPick } from './collect.js';
+import { collectSession, type ExportOmission, type ScopedOmission, type SessionPick } from './collect.js';
 import {
   AGENT_KINDS,
   isCredentialSpan,
@@ -18,8 +29,10 @@ import {
   type FindingKind,
   type RuleNames,
 } from './detect.js';
-import { FindingTable, type Finding, type RedactContext } from './findings.js';
+import { FindingTable, redactPieces, type Finding, type RedactContext } from './findings.js';
+import { buildPerfSummary, type PerfSummary } from './perf-summary.js';
 import { PictureBox, processFile, type SnapFile } from './process.js';
+import { isRewoundTrace, type RewindCut } from './rewind.js';
 import { scrubOf, type ScrubSystem } from './scrub.js';
 import {
   EXPORT_GROUPS,
@@ -35,6 +48,19 @@ import {
 } from './types.js';
 import { writeZip, type ZipEntry } from './zip.js';
 
+export interface ExportHostGpu {
+  backend: string;
+  totalMemoryBytes: number;
+  isUnifiedMemory?: boolean;
+}
+
+export interface NativeErrorLogCapture {
+  text: string;
+  bytes: number;
+  limit: number;
+  truncated: boolean;
+}
+
 /** What only the transport thread knows: the app's secrets, this computer's names, and the setup facts. */
 export interface ExportHostInput {
   needles: string[];
@@ -44,6 +70,8 @@ export interface ExportHostInput {
   setup: SetupFacts;
   /** The engine's supervisor as the app sees it, free text already scrubbed; null when it does not answer. */
   engine: EngineFacts | null;
+  /** Tail of `MLX_NATIVE_ERROR_FILE`, if configured and readable. Redacted by `scanSnapshot`/`saveExport`. */
+  nativeErrorLog?: NativeErrorLogCapture | null;
 }
 
 export interface EngineProcessModelFacts {
@@ -68,6 +96,14 @@ export interface EngineProcessModelFacts {
   images: boolean | null;
 }
 
+export interface EngineProcessLoadFacts {
+  model: string;
+  startedAt: number;
+  phase: string;
+  stepsDone: number | null;
+  steps: number | null;
+}
+
 export interface EngineProcessFacts {
   status: string;
   ageMs: number;
@@ -75,11 +111,33 @@ export interface EngineProcessFacts {
   startedAt: number;
   host: string;
   version: string;
+  backend?: string;
+  gpuName?: string;
+  gpuCoreCount?: number;
+  appleGpuGen?: number;
+  metalNax?: boolean;
+  cudaSmMajor?: number;
+  cudaSmMinor?: number;
+  isUnifiedMemory?: boolean;
+  mlxVersion?: string;
   formFactor: string | null;
   persistPagedCache: boolean | null;
   coldCapture: { blocks: number; ms: number } | null;
   health: string;
-  mem: { active: number; peak: number; cache: number; wiredLimit: number; rss: number };
+  mem: {
+    active: number;
+    peak: number;
+    cache: number;
+    wiredLimit: number;
+    rss: number;
+    physFootprint?: number;
+    peakPhysFootprint?: number;
+    swapUsed?: number;
+    swapTotal?: number;
+    diskReadBytes?: number;
+    memorystatusLevel?: number;
+    freeVramBytes?: number;
+  };
   governor: {
     pressure: string;
     hostPressure: string;
@@ -92,6 +150,19 @@ export interface EngineProcessFacts {
     deniedReservations: number;
     metalOutOfMemory: number;
   } | null;
+  work?: {
+    ms: {
+      loading: number;
+      waiting: number;
+      prepare: number;
+      prefill: number;
+      decode: number;
+      running: number;
+    };
+  };
+  loading?: EngineProcessLoadFacts[];
+  unhealthyModels?: Array<{ name: string; reason: string }>;
+  lastLoad?: { label: string; startedAt: number; finishedAt?: number; ok?: boolean; error?: string };
   rates: { windowMs: number; outputTps: number | null; prefillTps: number | null };
   counters: { ok: number; error: number; cancelled: number; outputTokens: number; loads: number; rejected: number };
   models: EngineProcessModelFacts[];
@@ -124,9 +195,19 @@ export interface EngineRuntimeProc {
   chip: string | null;
   wiredLimitBytes: number | null;
   totalMemBytes: number | null;
+  backend: string | null;
+  gpuName: string | null;
+  gpuCoreCount: number | null;
+  appleGpuGen: number | null;
+  metalNax: boolean | null;
+  cudaSmMajor: number | null;
+  cudaSmMinor: number | null;
+  isUnifiedMemory: boolean | null;
+  mlxVersion: string | null;
   firstTs: number;
   lastTs: number;
   exitTs: number | null;
+  uptimeMs: number | null;
 }
 
 export interface EngineRuntimeLoad {
@@ -157,6 +238,26 @@ export interface EngineRuntimeLoad {
   warmupPeakBytes: number | null;
 }
 
+export interface EngineRuntimeSchedDelta {
+  baselineTs: number | null;
+  globalSteps: number | null;
+  admitted: number | null;
+  completed: number | null;
+  preemptions: number | null;
+  preemptionsRecompute: number | null;
+  preemptionsSsd: number | null;
+  admissionDeferredBlocks: number | null;
+  admissionDeferredState: number | null;
+  rowsAllocEvicted: number | null;
+  ssdRestoreBytes: number | null;
+  ssdRestoreWaitMs: number | null;
+  prefillTokens: number | null;
+  prefillMicros: number | null;
+  replans: number | null;
+  turns: number | null;
+  occHistDelta: Array<[number, number]> | null;
+}
+
 export interface EngineRuntimeSched {
   procKey: string;
   ts: number;
@@ -185,14 +286,41 @@ export interface EngineRuntimeSched {
   ssdRestoreWaiting: number | null;
   ssdRestoreBytes: number | null;
   ssdRestoreWaitMs: number | null;
+  prefillTokens: number | null;
+  prefillMicros: number | null;
+  replans: number | null;
   turns: number | null;
   occHist: Array<[number, number]> | null;
+  delta?: EngineRuntimeSchedDelta | null;
 }
 
 export interface EngineRuntimeFacts {
   procs: EngineRuntimeProc[];
   loads: EngineRuntimeLoad[];
   sched: EngineRuntimeSched[];
+}
+
+export interface SetupHardwareGpu {
+  backend: string | null;
+  name: string | null;
+  coreCount: number | null;
+  appleGpuGen: number | null;
+  metalNax: boolean | null;
+  cudaSm: string | null;
+  totalMemoryBytes: number | null;
+  freeMemoryBytes: number | null;
+  isUnifiedMemory: boolean | null;
+  mlxVersion: string | null;
+}
+
+export interface SetupHardware {
+  platform: string;
+  release: string;
+  arch: string;
+  chip: string | null;
+  memoryBytes: number | null;
+  diskFreeBytes: number | null;
+  gpu: SetupHardwareGpu | null;
 }
 
 /** The keys the transport thread read again for a save. */
@@ -208,6 +336,8 @@ export interface SetupFacts {
   arch: string;
   chip: string | null;
   memoryBytes: number | null;
+  diskFreeBytes?: number | null;
+  gpu?: ExportHostGpu | null;
   agent: string | null;
   browser?: { available: boolean };
   models: Array<{
@@ -234,6 +364,16 @@ export interface Snapshot {
   knownIds: ReadonlySet<string>;
   /** The session's model, from its files. */
   model: string | null;
+  /** Files or tables skipped, truncated, or row-capped during collection. */
+  omissions: ScopedOmission[];
+  /** Pre-computed perf digest, also summarized in `README.md`. */
+  perfSummary: PerfSummary | null;
+  /** Root-only `metrics/perf_summary.json` raw text when subagents exist and are excluded at save time. */
+  perfSummaryRootOnlyJson?: string | null;
+  /** Root-only replacements (or `null` to omit) for session-wide files when subagents are excluded at save time. */
+  rootOnlyFiles?: ReadonlyMap<string, string | null>;
+  /** Omissions scoped to the root session only when subagents are excluded at save time. */
+  rootOnlyOmissions?: ScopedOmission[];
 }
 
 const SNAPSHOTS_KEPT = 2;
@@ -277,15 +417,22 @@ function ruleNames(names: ScrubSystem): RedactContext['names'] {
   return { homes: scrub.homes, user: scrub.user, hosts: scrub.host };
 }
 
-const ENGINE_ERRORS_SHOWN = 10;
+const ENGINE_SESSION_ERRORS_MAX = 20;
+const ENGINE_GLOBAL_ERRORS_MAX = 10;
 /** Covers `SCHED_IDLE_SETTLE_MS` (500 ms) + `HEARTBEAT_IDLE_MS` (5 s) + probe latency without leaking later sessions. */
 const SCHED_AFTER_SLACK_MS = 10_000;
+/** Padding around session traces when pulling `runtime_samples` and `runtime_gov` series. */
+const SERIES_WINDOW_PAD_MS = 60_000;
 /** 2× `runtime-sampler.ts`'s 60 s idle heartbeat interval: guards PID reuse when an earlier process crashed without an exit record. */
 const CRASH_PROC_SLACK_MS = 120_000;
 const RUNTIME_PROCS_MAX = 16;
 const RUNTIME_FALLBACK_PROCS_MAX = 4;
 const RUNTIME_LOADS_MAX = 64;
 const RUNTIME_SCHED_MAX = 64;
+const RUNTIME_SAMPLES_MAX = 4_000;
+const RUNTIME_SCHED_ROWS_MAX = 512;
+const RUNTIME_GOV_ROWS_MAX = 512;
+const COMPOSER_READ_MAX = 4 * 1024 * 1024;
 
 function rowNum(value: unknown): number | null {
   if (typeof value === 'bigint') return Number(value);
@@ -320,8 +467,10 @@ function parseOccHist(value: unknown): Array<[number, number]> | null {
   return out;
 }
 
-const PROC_COLUMNS =
-  'proc_key, pid, started_at, host, version, chip, wired_limit_bytes, total_mem_bytes, first_ts, last_ts, exit_ts';
+const PROC_COLUMNS = `proc_key, pid, started_at, host, version, chip, wired_limit_bytes, total_mem_bytes,
+  backend, gpu_name, gpu_core_count, apple_gpu_gen, metal_nax,
+  cuda_sm_major, cuda_sm_minor, is_unified_memory, mlx_version,
+  first_ts, last_ts, exit_ts, uptime_ms`;
 
 const LOAD_COLUMNS = `id, proc_key, ts, model, model_type, capability, ms, ok,
   residency, expert_slots, expert_count,
@@ -331,7 +480,7 @@ const LOAD_COLUMNS = `id, proc_key, ts, model, model_type, capability, ms, ok,
   warmup_ms, warmup_steps, warmup_skipped, warmup_reset,
   warmup_pipelines, warmup_compile_ms, warmup_peak_bytes`;
 
-const SCHED_COLUMNS = `proc_key, ts, model,
+const SCHED_COLUMNS = `id, proc_key, ts, model,
   block_capacity, allocated_blocks, free_blocks, reclaimable_blocks,
   watermark_blocks, reserved_blocks,
   memory_capacity_bytes, memory_watermark_bytes,
@@ -341,6 +490,7 @@ const SCHED_COLUMNS = `proc_key, ts, model,
   admission_deferred_state, rows_alloc_evicted,
   preemptions, preemptions_recompute, preemptions_ssd,
   ssd_restore_waiting, ssd_restore_bytes, ssd_restore_wait_ms,
+  prefill_tokens, prefill_micros, replans,
   turns, occ_hist`;
 
 interface TimeSpan {
@@ -370,9 +520,19 @@ function mapRuntimeProc(row: Record<string, unknown>): EngineRuntimeProc {
     chip: rowStr(row.chip),
     wiredLimitBytes: rowNum(row.wired_limit_bytes),
     totalMemBytes: rowNum(row.total_mem_bytes),
+    backend: rowStr(row.backend),
+    gpuName: rowStr(row.gpu_name),
+    gpuCoreCount: rowNum(row.gpu_core_count),
+    appleGpuGen: rowNum(row.apple_gpu_gen),
+    metalNax: rowBool(row.metal_nax),
+    cudaSmMajor: rowNum(row.cuda_sm_major),
+    cudaSmMinor: rowNum(row.cuda_sm_minor),
+    isUnifiedMemory: rowBool(row.is_unified_memory),
+    mlxVersion: rowStr(row.mlx_version),
     firstTs: rowNum(row.first_ts) ?? 0,
     lastTs: rowNum(row.last_ts) ?? 0,
     exitTs: rowNum(row.exit_ts),
+    uptimeMs: rowNum(row.uptime_ms),
   };
 }
 
@@ -435,17 +595,187 @@ function mapRuntimeSched(row: Record<string, unknown>): EngineRuntimeSched {
     ssdRestoreWaiting: rowNum(row.ssd_restore_waiting),
     ssdRestoreBytes: rowNum(row.ssd_restore_bytes),
     ssdRestoreWaitMs: rowNum(row.ssd_restore_wait_ms),
+    prefillTokens: rowNum(row.prefill_tokens),
+    prefillMicros: rowNum(row.prefill_micros),
+    replans: rowNum(row.replans),
     turns: rowNum(row.turns),
     occHist: parseOccHist(row.occ_hist),
   };
 }
 
-/**
- * Historical engine runtime records (`runtime_procs`, `runtime_loads`, and latest `runtime_sched` per `(proc_key, model)`),
- * scoped per process instance (`proc_key`) and per model to the time span of the session's + subagents' traces, with a
- * bounded recent fallback when the session has no traces. Omits `port` and `source_file`.
- */
-export function engineRuntime(dash: DashboardDb, sessionIds: readonly string[]): EngineRuntimeFacts {
+function diffCounter(endVal: number | null, baseVal: number | null): number | null {
+  if (endVal === null) return null;
+  if (baseVal === null) return endVal;
+  return Math.max(0, endVal - baseVal);
+}
+
+function diffOccHist(
+  endHist: Array<[number, number]> | null,
+  baseHist: Array<[number, number]> | null,
+): Array<[number, number]> | null {
+  if (endHist === null) return null;
+  const baseMap = new Map<number, number>();
+  if (baseHist !== null) {
+    for (const [occ, steps] of baseHist) baseMap.set(occ, (baseMap.get(occ) ?? 0) + steps);
+  }
+  const out: Array<[number, number]> = [];
+  for (const [occ, steps] of endHist) {
+    const delta = steps - (baseMap.get(occ) ?? 0);
+    if (delta > 0) out.push([occ, delta]);
+  }
+  return out.sort((a, b) => a[0] - b[0]);
+}
+
+function computeSchedDelta(end: EngineRuntimeSched, baseline: EngineRuntimeSched | null): EngineRuntimeSchedDelta {
+  return {
+    baselineTs: baseline === null ? null : baseline.ts,
+    globalSteps: diffCounter(end.globalSteps, baseline?.globalSteps ?? null),
+    admitted: diffCounter(end.admitted, baseline?.admitted ?? null),
+    completed: diffCounter(end.completed, baseline?.completed ?? null),
+    preemptions: diffCounter(end.preemptions, baseline?.preemptions ?? null),
+    preemptionsRecompute: diffCounter(end.preemptionsRecompute, baseline?.preemptionsRecompute ?? null),
+    preemptionsSsd: diffCounter(end.preemptionsSsd, baseline?.preemptionsSsd ?? null),
+    admissionDeferredBlocks: diffCounter(end.admissionDeferredBlocks, baseline?.admissionDeferredBlocks ?? null),
+    admissionDeferredState: diffCounter(end.admissionDeferredState, baseline?.admissionDeferredState ?? null),
+    rowsAllocEvicted: diffCounter(end.rowsAllocEvicted, baseline?.rowsAllocEvicted ?? null),
+    ssdRestoreBytes: diffCounter(end.ssdRestoreBytes, baseline?.ssdRestoreBytes ?? null),
+    ssdRestoreWaitMs: diffCounter(end.ssdRestoreWaitMs, baseline?.ssdRestoreWaitMs ?? null),
+    prefillTokens: diffCounter(end.prefillTokens, baseline?.prefillTokens ?? null),
+    prefillMicros: diffCounter(end.prefillMicros, baseline?.prefillMicros ?? null),
+    replans: diffCounter(end.replans, baseline?.replans ?? null),
+    turns: diffCounter(end.turns, baseline?.turns ?? null),
+    occHistDelta: diffOccHist(end.occHist, baseline?.occHist ?? null),
+  };
+}
+
+function stripDbRow(row: Record<string, unknown>, omit: readonly string[]): Record<string, unknown> {
+  const out: Record<string, unknown> = {};
+  for (const [key, value] of Object.entries(row)) {
+    if (omit.includes(key)) continue;
+    out[key] = typeof value === 'bigint' ? Number(value) : value;
+  }
+  return out;
+}
+
+function mapSchedJsonlRow(row: Record<string, unknown>): Record<string, unknown> {
+  const out = stripDbRow(row, ['id', 'source_file', 'occ_hist']);
+  out.occ_hist = parseOccHist(row.occ_hist);
+  return out;
+}
+
+function mapGovJsonlRow(row: Record<string, unknown>): Record<string, unknown> {
+  const out = stripDbRow(row, ['id', 'source_file', 'detail_json']);
+  if (typeof row.detail_json === 'string') {
+    const parsed = parseLine(row.detail_json);
+    if (isObject(parsed)) Object.assign(out, parsed);
+  }
+  return out;
+}
+
+interface CollectedRuntimeBundle {
+  runtime: EngineRuntimeFacts;
+  samples: Array<Record<string, unknown>>;
+  schedRows: Array<Record<string, unknown>>;
+  governorRows: Array<Record<string, unknown>>;
+}
+
+function runtimeSamplesWindow(
+  sqlite: DashboardDb['sqlite'],
+  orderedProcs: readonly EngineRuntimeProc[],
+  byProcKey: ReadonlyMap<string, ProcTraceSpan>,
+): { samples: Array<Record<string, unknown>>; capped: boolean } {
+  if (orderedProcs.length === 0) return { samples: [], capped: false };
+  const baselineBeforeStmt = sqlite.prepare(
+    `SELECT * FROM runtime_samples WHERE proc_key = ? AND ts <= ? ORDER BY ts DESC, id DESC LIMIT 1`,
+  );
+  const earliestInWindowStmt = sqlite.prepare(
+    `SELECT * FROM runtime_samples WHERE proc_key = ? AND ts >= ? AND ts <= ? ORDER BY ts ASC, id ASC LIMIT 1`,
+  );
+  const latestStmt = sqlite.prepare(
+    `SELECT * FROM runtime_samples WHERE proc_key = ? AND ts <= ? ORDER BY ts DESC, id DESC LIMIT 1`,
+  );
+  const windowStmt = sqlite.prepare(
+    `SELECT * FROM runtime_samples WHERE proc_key = ? AND ts >= ? AND ts <= ? ORDER BY ts ASC, id ASC LIMIT ?`,
+  );
+
+  interface ProcWindow {
+    proc: EngineRuntimeProc;
+    fromTs: number;
+    windowEnd: number;
+    pinnedIds: Set<number>;
+  }
+
+  const pinnedById = new Map<number, Record<string, unknown>>();
+  const procWindows: ProcWindow[] = [];
+
+  for (const proc of orderedProcs) {
+    const entry = byProcKey.get(proc.procKey)!;
+    const firstTs = entry.minStartTs;
+    const fromTs = firstTs - SERIES_WINDOW_PAD_MS;
+    const windowEnd =
+      proc.exitTs !== null
+        ? Math.min(entry.maxTs + SERIES_WINDOW_PAD_MS, proc.exitTs)
+        : entry.maxTs + SERIES_WINDOW_PAD_MS;
+    const pinnedIds = new Set<number>();
+
+    const baselineRow =
+      (baselineBeforeStmt.get(proc.procKey, firstTs) as Record<string, unknown> | undefined) ??
+      (earliestInWindowStmt.get(proc.procKey, fromTs, windowEnd) as Record<string, unknown> | undefined);
+    if (baselineRow !== undefined) {
+      const id = rowNum(baselineRow.id) ?? 0;
+      pinnedIds.add(id);
+      pinnedById.set(id, baselineRow);
+    }
+
+    const latestRow = latestStmt.get(proc.procKey, windowEnd) as Record<string, unknown> | undefined;
+    if (latestRow !== undefined) {
+      const id = rowNum(latestRow.id) ?? 0;
+      pinnedIds.add(id);
+      pinnedById.set(id, latestRow);
+    }
+
+    procWindows.push({ proc, fromTs, windowEnd, pinnedIds });
+  }
+
+  const remaining = Math.max(0, RUNTIME_SAMPLES_MAX - pinnedById.size);
+  const baseShare = Math.floor(remaining / procWindows.length);
+  const extra = remaining % procWindows.length;
+  const interiorRows: Array<Record<string, unknown>> = [];
+  let capped = false;
+
+  for (let i = 0; i < procWindows.length; i++) {
+    const pw = procWindows[i]!;
+    const share = baseShare + (i < extra ? 1 : 0);
+    const fetchLimit = share + pw.pinnedIds.size + 1;
+    const rows = windowStmt.all(pw.proc.procKey, pw.fromTs, pw.windowEnd, fetchLimit) as Array<Record<string, unknown>>;
+    const unpinned: Array<Record<string, unknown>> = [];
+    for (const row of rows) {
+      const id = rowNum(row.id) ?? 0;
+      if (pinnedById.has(id)) continue;
+      unpinned.push(row);
+    }
+    if (unpinned.length > share) {
+      capped = true;
+      for (let j = 0; j < share; j++) interiorRows.push(unpinned[j]!);
+    } else {
+      for (const row of unpinned) interiorRows.push(row);
+    }
+  }
+
+  const combined = [...pinnedById.values(), ...interiorRows];
+  combined.sort((a, b) => (rowNum(a.ts) ?? 0) - (rowNum(b.ts) ?? 0) || (rowNum(a.id) ?? 0) - (rowNum(b.id) ?? 0));
+  return {
+    samples: combined.map((row) => stripDbRow(row, ['id', 'source_file'])),
+    capped,
+  };
+}
+
+function collectEngineRuntime(
+  dash: DashboardDb,
+  sessionIds: readonly string[],
+  rewindCuts?: ReadonlyMap<string, RewindCut>,
+  omissions?: ScopedOmission[],
+): CollectedRuntimeBundle {
   const { sqlite } = dash;
   const traces: SessionTrace[] = [];
   const pids = new Set<number>();
@@ -455,10 +785,12 @@ export function engineRuntime(dash: DashboardDb, sessionIds: readonly string[]):
 
   const traceStmt = sqlite.prepare(`SELECT pid, model_key, ts, duration_ms FROM traces WHERE client_session = ?`);
   for (const id of sessionIds) {
+    const cut = rewindCuts?.get(id) ?? null;
     for (const row of traceStmt.all(id) as Array<Record<string, unknown>>) {
       const ts = rowNum(row.ts);
       if (ts === null) continue;
       const durationMs = rowNum(row.duration_ms);
+      if (isRewoundTrace(ts, durationMs, cut)) continue;
       const startTs = durationMs !== null && durationMs > 0 ? ts - Math.trunc(durationMs) : ts;
       const pid = rowNum(row.pid);
       const modelKey = rowStr(row.model_key);
@@ -563,7 +895,9 @@ export function engineRuntime(dash: DashboardDb, sessionIds: readonly string[]):
   const procs = (hasTraces ? [...byProcKey.values()].map((e) => e.proc) : [...fallbackProcs.values()])
     .sort((a, b) => b.startedAt - a.startedAt || a.procKey.localeCompare(b.procKey))
     .slice(0, RUNTIME_PROCS_MAX);
-  if (procs.length === 0) return { procs: [], loads: [], sched: [] };
+  if (procs.length === 0) {
+    return { runtime: { procs: [], loads: [], sched: [] }, samples: [], schedRows: [], governorRows: [] };
+  }
 
   const loadPrevByModelStmt = hasTraces
     ? sqlite.prepare(
@@ -620,6 +954,15 @@ export function engineRuntime(dash: DashboardDb, sessionIds: readonly string[]):
          LIMIT 1`,
       )
     : null;
+  const schedWindowByModelStmt = hasTraces
+    ? sqlite.prepare(
+        `SELECT ${SCHED_COLUMNS}
+         FROM runtime_sched
+         WHERE proc_key = ? AND model = ? AND ts > ? AND ts <= ?
+         ORDER BY ts ASC, id ASC
+         LIMIT ?`,
+      )
+    : null;
   const schedBoundedStmt = hasTraces
     ? sqlite.prepare(
         `SELECT ${SCHED_COLUMNS}
@@ -650,10 +993,61 @@ export function engineRuntime(dash: DashboardDb, sessionIds: readonly string[]):
   const schedCutoffOf = (maxTs: number, exitTs: number | null): number =>
     exitTs !== null ? Math.min(maxTs + SCHED_AFTER_SLACK_MS, exitTs) : maxTs + SCHED_AFTER_SLACK_MS;
 
+  interface SeriesEntry {
+    ts: number;
+    id: number;
+    pinned: boolean;
+    row: Record<string, unknown>;
+  }
+  const upsertSeries = (
+    map: Map<string, SeriesEntry>,
+    key: string,
+    row: Record<string, unknown>,
+    pinned: boolean,
+  ): void => {
+    const id = rowNum(row.id) ?? 0;
+    const ts = rowNum(row.ts) ?? 0;
+    const existing = map.get(key);
+    if (existing === undefined) {
+      map.set(key, { ts, id, pinned, row });
+    } else {
+      if (id > existing.id) {
+        existing.id = id;
+        existing.row = row;
+      }
+      if (pinned) existing.pinned = true;
+    }
+  };
+  const countNonPinned = (map: ReadonlyMap<string, SeriesEntry>): number => {
+    let count = 0;
+    for (const entry of map.values()) if (!entry.pinned) count++;
+    return count;
+  };
+  const selectCappedSeries = (
+    map: ReadonlyMap<string, SeriesEntry>,
+    cap: number,
+    sqlTruncated: boolean,
+  ): { rows: SeriesEntry[]; truncated: boolean } => {
+    const allEntries = [...map.values()].sort((a, b) => a.ts - b.ts || a.id - b.id);
+    const truncated = sqlTruncated || allEntries.length > cap;
+    if (!truncated) return { rows: allEntries, truncated: false };
+    const pinnedEntries = allEntries.filter((e) => e.pinned).slice(0, cap);
+    const nonPinnedBudget = Math.max(0, cap - pinnedEntries.length);
+    const nonPinnedEntries = allEntries.filter((e) => !e.pinned).slice(0, nonPinnedBudget);
+    const selected = [...pinnedEntries, ...nonPinnedEntries].sort((a, b) => a.ts - b.ts || a.id - b.id);
+    return { rows: selected, truncated: true };
+  };
+
   const allLoads: Array<{ id: number; load: EngineRuntimeLoad }> = [];
   const allSched: EngineRuntimeSched[] = [];
+  const rawSchedSeries = new Map<string, SeriesEntry>();
+  let schedSeriesSqlTruncated = false;
   const pushLoad = (row: Record<string, unknown>): void => {
     allLoads.push({ id: rowNum(row.id) ?? 0, load: mapRuntimeLoad(row) });
+  };
+  const pushSchedSeriesRow = (row: Record<string, unknown>, pinned: boolean): void => {
+    const key = `${String(row.proc_key)}\u0000${String(row.model)}\u0000${String(rowNum(row.ts) ?? 0)}`;
+    upsertSeries(rawSchedSeries, key, row, pinned);
   };
 
   for (const proc of procs) {
@@ -672,16 +1066,46 @@ export function engineRuntime(dash: DashboardDb, sessionIds: readonly string[]):
           for (const row of windowLoads) pushLoad(row);
           const latestLoadRow = windowLoads[0] ?? prevLoad;
           const schedMinTs = latestLoadRow !== undefined ? (rowNum(latestLoadRow.ts) ?? 0) : 0;
+          const firstLoadTs = prevLoad !== undefined ? (rowNum(prevLoad.ts) ?? 0) : schedMinTs;
           const baseCutoff = schedCutoffOf(span.maxTs, proc.exitTs);
           const nextLoadRow = loadNextByModelStmt!.get(proc.procKey, model, span.maxTs, baseCutoff) as
             | Record<string, unknown>
             | undefined;
           const nextLoadTs = nextLoadRow !== undefined ? rowNum(nextLoadRow.ts) : null;
           const schedMaxTs = nextLoadTs !== null ? Math.min(baseCutoff, nextLoadTs - 1) : baseCutoff;
+
+          // Pin baseline snapshot (last sched <= minStartTs after load) and latest endpoint for exact deltas.
+          const baselineSeriesRow = schedByModelStmt!.get(proc.procKey, model, firstLoadTs, span.minStartTs) as
+            | Record<string, unknown>
+            | undefined;
+          if (baselineSeriesRow !== undefined) pushSchedSeriesRow(baselineSeriesRow, true);
+
           const schedRow = schedByModelStmt!.get(proc.procKey, model, schedMinTs, schedMaxTs) as
             | Record<string, unknown>
             | undefined;
-          if (schedRow !== undefined) allSched.push(mapRuntimeSched(schedRow));
+          if (schedRow !== undefined) {
+            pushSchedSeriesRow(schedRow, true);
+            const mappedEnd = mapRuntimeSched(schedRow);
+            const reloadedDuringSession = windowLoads.length > 0 && schedMinTs > span.minStartTs;
+            const deltaBaseline =
+              reloadedDuringSession || baselineSeriesRow === undefined ? null : mapRuntimeSched(baselineSeriesRow);
+            mappedEnd.delta = computeSchedDelta(mappedEnd, deltaBaseline);
+            allSched.push(mappedEnd);
+          }
+
+          if (!schedSeriesSqlTruncated) {
+            const remaining = Math.max(0, RUNTIME_SCHED_ROWS_MAX - countNonPinned(rawSchedSeries));
+            const fetchLimit = remaining + 2;
+            const windowRows = schedWindowByModelStmt!.all(
+              proc.procKey,
+              model,
+              span.minStartTs,
+              schedMaxTs,
+              fetchLimit,
+            ) as Array<Record<string, unknown>>;
+            if (windowRows.length >= fetchLimit) schedSeriesSqlTruncated = true;
+            for (const row of windowRows) pushSchedSeriesRow(row, false);
+          }
         }
       } else {
         const loadRows = loadBoundedStmt!.all(proc.procKey, entry.minStartTs, entry.maxTs) as Array<
@@ -693,7 +1117,10 @@ export function engineRuntime(dash: DashboardDb, sessionIds: readonly string[]):
           entry.minStartTs,
           schedCutoffOf(entry.maxTs, proc.exitTs),
         ) as Array<Record<string, unknown>>;
-        for (const row of schedRows) allSched.push(mapRuntimeSched(row));
+        for (const row of schedRows) {
+          allSched.push(mapRuntimeSched(row));
+          pushSchedSeriesRow(row, true);
+        }
       }
     } else {
       const loadRows = loadUnboundedStmt!.all(proc.procKey) as Array<Record<string, unknown>>;
@@ -702,6 +1129,86 @@ export function engineRuntime(dash: DashboardDb, sessionIds: readonly string[]):
       for (const row of schedRows) allSched.push(mapRuntimeSched(row));
     }
   }
+
+  // Session-windowed runtime_samples and runtime_gov (only when traces attributed processes).
+  const samples: Array<Record<string, unknown>> = [];
+  const governorRows: Array<Record<string, unknown>> = [];
+
+  if (hasTraces) {
+    const orderedProcs = [...procs].sort((a, b) => {
+      const sa = byProcKey.get(a.procKey)!.minStartTs;
+      const sb = byProcKey.get(b.procKey)!.minStartTs;
+      return sa - sb || a.procKey.localeCompare(b.procKey);
+    });
+    const sampleWindow = runtimeSamplesWindow(sqlite, orderedProcs, byProcKey);
+    samples.push(...sampleWindow.samples);
+    if (sampleWindow.capped) {
+      omissions?.push({
+        path: 'metrics/runtime_samples.jsonl',
+        reason: 'row_limit',
+        limit: RUNTIME_SAMPLES_MAX,
+        groups: ['metrics'],
+      });
+    }
+
+    const govBaselineStmt = sqlite.prepare(
+      `SELECT * FROM runtime_gov WHERE proc_key = ? AND ts <= ? ORDER BY ts DESC, id DESC LIMIT 1`,
+    );
+    const govLatestStmt = sqlite.prepare(
+      `SELECT * FROM runtime_gov WHERE proc_key = ? AND ts >= ? AND ts <= ? ORDER BY ts DESC, id DESC LIMIT 1`,
+    );
+    const govWindowStmt = sqlite.prepare(
+      `SELECT * FROM runtime_gov WHERE proc_key = ? AND ts >= ? AND ts <= ? ORDER BY ts ASC, id ASC LIMIT ?`,
+    );
+    const rawGov = new Map<string, SeriesEntry>();
+    let govSqlTruncated = false;
+    const pushGovRow = (row: Record<string, unknown>, pinned: boolean): void => {
+      const key = `${String(row.proc_key)}\u0000${String(rowNum(row.ts) ?? 0)}`;
+      upsertSeries(rawGov, key, row, pinned);
+    };
+    for (const proc of orderedProcs) {
+      const entry = byProcKey.get(proc.procKey)!;
+      const fromTs = entry.minStartTs - SERIES_WINDOW_PAD_MS;
+      const toTs =
+        proc.exitTs !== null
+          ? Math.min(entry.maxTs + SERIES_WINDOW_PAD_MS, proc.exitTs)
+          : entry.maxTs + SERIES_WINDOW_PAD_MS;
+      const baseRow = govBaselineStmt.get(proc.procKey, entry.minStartTs) as Record<string, unknown> | undefined;
+      if (baseRow !== undefined) pushGovRow(baseRow, true);
+      const latestRow = govLatestStmt.get(proc.procKey, fromTs, toTs) as Record<string, unknown> | undefined;
+      if (latestRow !== undefined) pushGovRow(latestRow, true);
+      if (!govSqlTruncated) {
+        const remaining = Math.max(0, RUNTIME_GOV_ROWS_MAX - countNonPinned(rawGov));
+        const fetchLimit = remaining + 3;
+        const windowRows = govWindowStmt.all(proc.procKey, fromTs, toTs, fetchLimit) as Array<Record<string, unknown>>;
+        if (windowRows.length >= fetchLimit) govSqlTruncated = true;
+        for (const row of windowRows) pushGovRow(row, false);
+      }
+    }
+    const cappedGov = selectCappedSeries(rawGov, RUNTIME_GOV_ROWS_MAX, govSqlTruncated);
+    if (cappedGov.truncated) {
+      omissions?.push({
+        path: 'metrics/runtime_governor.jsonl',
+        reason: 'row_limit',
+        limit: RUNTIME_GOV_ROWS_MAX,
+        groups: ['metrics'],
+      });
+    }
+    for (const item of cappedGov.rows) {
+      governorRows.push(mapGovJsonlRow(item.row));
+    }
+  }
+
+  const cappedSched = selectCappedSeries(rawSchedSeries, RUNTIME_SCHED_ROWS_MAX, schedSeriesSqlTruncated);
+  if (cappedSched.truncated) {
+    omissions?.push({
+      path: 'metrics/runtime_sched.jsonl',
+      reason: 'row_limit',
+      limit: RUNTIME_SCHED_ROWS_MAX,
+      groups: ['metrics'],
+    });
+  }
+  const schedRows = cappedSched.rows.map((item) => mapSchedJsonlRow(item.row));
 
   const loads = allLoads
     .sort(
@@ -718,44 +1225,215 @@ export function engineRuntime(dash: DashboardDb, sessionIds: readonly string[]):
     .sort((a, b) => b.ts - a.ts || a.procKey.localeCompare(b.procKey) || a.model.localeCompare(b.model))
     .slice(0, RUNTIME_SCHED_MAX);
 
-  return { procs, loads, sched };
+  return { runtime: { procs, loads, sched }, samples, schedRows, governorRows };
 }
 
-/** The newest failed engine requests of any session: what failed and where, no text of a request. */
-function engineErrors(db: DashboardDb): Array<Record<string, unknown>> {
-  const rows = db.sqlite
+/**
+ * Historical engine runtime records (`runtime_procs`, `runtime_loads`, and latest `runtime_sched` per `(proc_key, model)`),
+ * scoped per process instance (`proc_key`) and per model to the time span of the session's + subagents' traces, with a
+ * bounded recent fallback when the session has no traces. Omits `port` and `source_file`.
+ */
+export function engineRuntime(
+  dash: DashboardDb,
+  sessionIds: readonly string[],
+  rewindCuts?: ReadonlyMap<string, RewindCut>,
+): EngineRuntimeFacts {
+  return collectEngineRuntime(dash, sessionIds, rewindCuts).runtime;
+}
+
+const ERROR_COLUMNS = `trace_id, client_session, ts, model_key, error_kind, error_code, fail_phase, endpoint, dispatch,
+  duration_ms, finish_reason, prompt_tokens, prefill_done_tokens, mem_active_bytes, mem_peak_bytes,
+  concurrency, ctx_window, queue_ms, load_wait_ms, wait_ms, slot_ms, prepare_ms`;
+
+function roundMsOrNull(value: unknown): number | null {
+  const n = rowNum(value);
+  return n === null ? null : Math.round(n * 10) / 10;
+}
+
+function mapEngineError(row: Record<string, unknown>, inSession: boolean): Record<string, unknown> {
+  const ts = rowNum(row.ts);
+  const durationMs = rowNum(row.duration_ms);
+  return {
+    at: ts !== null ? new Date(ts).toISOString() : null,
+    model: rowStr(row.model_key),
+    kind: rowStr(row.error_kind),
+    errorCode: rowStr(row.error_code),
+    phase: rowStr(row.fail_phase),
+    endpoint: rowStr(row.endpoint),
+    dispatch: rowStr(row.dispatch),
+    durationMs: durationMs !== null ? Math.round(durationMs) : null,
+    finishReason: rowStr(row.finish_reason),
+    promptTokens: rowNum(row.prompt_tokens),
+    prefillDoneTokens: rowNum(row.prefill_done_tokens),
+    memActiveBytes: rowNum(row.mem_active_bytes),
+    memPeakBytes: rowNum(row.mem_peak_bytes),
+    concurrency: rowNum(row.concurrency),
+    ctxWindow: rowNum(row.ctx_window),
+    queueMs: roundMsOrNull(row.queue_ms),
+    loadWaitMs: roundMsOrNull(row.load_wait_ms),
+    waitMs: roundMsOrNull(row.wait_ms),
+    slotMs: roundMsOrNull(row.slot_ms),
+    prepareMs: roundMsOrNull(row.prepare_ms),
+    inSession,
+  };
+}
+
+/** Failed engine requests: session-scoped first (up to 20), then global recent errors (up to 10 total/remaining). */
+function engineErrors(
+  db: DashboardDb,
+  sessionIds: readonly string[],
+  rewindCuts?: ReadonlyMap<string, RewindCut>,
+  excludeSessionIds?: ReadonlySet<string>,
+): Array<Record<string, unknown>> {
+  const seen = new Set<string>();
+  const sessionRaw: Array<{ ts: number; row: Record<string, unknown> }> = [];
+  const sessStmt = db.sqlite.prepare(
+    `SELECT ${ERROR_COLUMNS} FROM traces WHERE outcome = 'error' AND client_session = ? ORDER BY ts DESC, id DESC LIMIT ${String(ENGINE_SESSION_ERRORS_MAX)}`,
+  );
+  for (const id of sessionIds) {
+    const cut = rewindCuts?.get(id) ?? null;
+    for (const row of sessStmt.all(id) as Array<Record<string, unknown>>) {
+      const ts = rowNum(row.ts);
+      const durationMs = rowNum(row.duration_ms);
+      if (ts !== null && isRewoundTrace(ts, durationMs, cut)) continue;
+      const traceId = rowStr(row.trace_id);
+      if (traceId !== null) seen.add(traceId);
+      sessionRaw.push({ ts: ts ?? 0, row });
+    }
+  }
+  sessionRaw.sort((a, b) => b.ts - a.ts);
+  const sessionOut = sessionRaw.slice(0, ENGINE_SESSION_ERRORS_MAX).map((e) => mapEngineError(e.row, true));
+
+  const remaining = Math.max(0, ENGINE_GLOBAL_ERRORS_MAX - sessionOut.length);
+  if (remaining === 0) return sessionOut;
+
+  const globalRows = db.sqlite
     .prepare(
-      `SELECT ts, model_key, error_kind, fail_phase, endpoint, dispatch, duration_ms FROM traces WHERE outcome = 'error' ORDER BY ts DESC LIMIT ${String(ENGINE_ERRORS_SHOWN)}`,
+      `SELECT ${ERROR_COLUMNS} FROM traces WHERE outcome = 'error' ORDER BY ts DESC, id DESC LIMIT ${String(ENGINE_GLOBAL_ERRORS_MAX + ENGINE_SESSION_ERRORS_MAX)}`,
     )
     .all() as Array<Record<string, unknown>>;
-  return rows.map((row) => ({
-    at: typeof row.ts === 'number' ? new Date(row.ts).toISOString() : null,
-    model: row.model_key ?? null,
-    kind: row.error_kind ?? null,
-    phase: row.fail_phase ?? null,
-    endpoint: row.endpoint ?? null,
-    dispatch: row.dispatch ?? null,
-    durationMs: typeof row.duration_ms === 'number' ? Math.round(row.duration_ms) : null,
-  }));
+  const sessionSet = new Set(sessionIds);
+  const globalOut: Array<Record<string, unknown>> = [];
+  for (const row of globalRows) {
+    if (globalOut.length >= remaining) break;
+    const traceId = rowStr(row.trace_id);
+    if (traceId !== null && seen.has(traceId)) continue;
+    const cs = rowStr(row.client_session);
+    if (cs !== null && excludeSessionIds?.has(cs)) continue;
+    if (cs !== null && sessionSet.has(cs)) {
+      const ts = rowNum(row.ts);
+      const durationMs = rowNum(row.duration_ms);
+      if (ts !== null && isRewoundTrace(ts, durationMs, rewindCuts?.get(cs) ?? null)) continue;
+    }
+    globalOut.push(mapEngineError(row, false));
+  }
+  return [...sessionOut, ...globalOut];
+}
+
+function readPerfMetricsEnabled(composerDir: string | undefined, sessionId: string): boolean {
+  if (composerDir === undefined) return false;
+  const path = join(composerDir, `${sessionId}.json`);
+  try {
+    const st = lstatSync(path);
+    if (!st.isFile() || st.size > COMPOSER_READ_MAX) return false;
+    const parsed = JSON.parse(readFileSync(path, 'utf8')) as unknown;
+    return isObject(parsed) && parsed.perfMetrics === true;
+  } catch {
+    return false;
+  }
+}
+
+function resolveHardware(host: ExportHostInput, runtime: EngineRuntimeFacts): SetupHardware {
+  const s = host.setup;
+  const liveProc =
+    host.engine?.processes.find(
+      (p) => p.backend !== undefined || p.gpuName !== undefined || p.mlxVersion !== undefined,
+    ) ??
+    host.engine?.processes[0] ??
+    null;
+  const rtProc =
+    runtime.procs.find((p) => p.backend !== null || p.gpuName !== null || p.mlxVersion !== null) ??
+    runtime.procs[0] ??
+    null;
+  const hostGpu = s.gpu ?? null;
+
+  const backend = liveProc?.backend ?? rtProc?.backend ?? hostGpu?.backend ?? null;
+  const name = liveProc?.gpuName ?? rtProc?.gpuName ?? null;
+  const coreCount = liveProc?.gpuCoreCount ?? rtProc?.gpuCoreCount ?? null;
+  const appleGpuGen = liveProc?.appleGpuGen ?? rtProc?.appleGpuGen ?? null;
+  const metalNax = liveProc?.metalNax ?? rtProc?.metalNax ?? null;
+  const smMajor = liveProc?.cudaSmMajor ?? rtProc?.cudaSmMajor ?? null;
+  const smMinor = liveProc?.cudaSmMinor ?? rtProc?.cudaSmMinor ?? null;
+  const cudaSm = smMajor !== null && smMinor !== null ? `${smMajor}.${smMinor}` : null;
+  const isUnifiedMemory = liveProc?.isUnifiedMemory ?? rtProc?.isUnifiedMemory ?? hostGpu?.isUnifiedMemory ?? null;
+  const memoryBytes = s.memoryBytes ?? rtProc?.totalMemBytes ?? null;
+  const totalMemoryBytes = hostGpu?.totalMemoryBytes ?? (isUnifiedMemory === true ? memoryBytes : null);
+  const freeMemoryBytes = liveProc?.mem.freeVramBytes ?? null;
+  const mlxVersion = liveProc?.mlxVersion ?? rtProc?.mlxVersion ?? null;
+
+  const hasGpu =
+    backend !== null ||
+    name !== null ||
+    coreCount !== null ||
+    appleGpuGen !== null ||
+    metalNax !== null ||
+    cudaSm !== null ||
+    totalMemoryBytes !== null ||
+    freeMemoryBytes !== null ||
+    isUnifiedMemory !== null ||
+    mlxVersion !== null;
+
+  return {
+    platform: s.platform,
+    release: s.release,
+    arch: s.arch,
+    chip: s.chip ?? rtProc?.chip ?? null,
+    memoryBytes,
+    diskFreeBytes: s.diskFreeBytes ?? null,
+    gpu: hasGpu
+      ? {
+          backend,
+          name,
+          coreCount,
+          appleGpuGen,
+          metalNax,
+          cudaSm,
+          totalMemoryBytes,
+          freeMemoryBytes,
+          isUnifiedMemory,
+          mlxVersion,
+        }
+      : null,
+  };
 }
 
 function setupFile(
   host: ExportHostInput,
+  hardware: SetupHardware,
   origin: string,
   model: string | null,
+  perfMetrics: { enabled: boolean; tracedPerfTurns: number },
   errors: Array<Record<string, unknown>>,
   runtime: EngineRuntimeFacts,
 ): SnapFile {
   const s = host.setup;
   const known = model === null ? undefined : s.models.find((m) => m.id === model);
+  const hasRuntimeHistory = runtime.procs.length > 0 || runtime.loads.length > 0 || runtime.sched.length > 0;
+  const engine =
+    host.engine !== null
+      ? { ...host.engine, recentErrors: errors, runtime }
+      : errors.length > 0 || hasRuntimeHistory
+        ? { status: 'offline', supervisor: null, processes: [], recentErrors: errors, runtime }
+        : null;
   const setup = {
     portato: s.portato,
     os: { platform: s.platform, release: s.release, arch: s.arch },
     chip: s.chip,
     memoryBytes: s.memoryBytes,
+    hardware,
     agent: s.agent,
     ...(s.browser === undefined ? {} : { browser: s.browser }),
-    session: { mode: origin, model },
+    session: { mode: origin, model, perfMetrics },
     model:
       known === undefined
         ? null
@@ -766,7 +1444,7 @@ function setupFile(
             family: known.family,
             contextWindow: known.contextTokens,
           },
-    engine: host.engine === null ? null : { ...host.engine, recentErrors: errors, runtime },
+    engine,
   };
   return {
     path: 'setup.json',
@@ -784,7 +1462,39 @@ export interface SnapshotSources {
   dash: DashboardDb;
   /** The Work conversations of the user's agent home. */
   workIds: ReadonlySet<string>;
+  /** Per-session prompt size files (`~/.mlx-node/metrics/context`). */
+  contextSizesDir?: string;
+  /** Per-session composer records (`~/.mlx-node/chat/composer`). */
+  composerDir?: string;
   now?: () => number;
+}
+
+function addModelName(set: Set<string>, value: unknown): void {
+  if (typeof value === 'string' && value.length > 0 && value !== 'unknown') set.add(value);
+}
+
+function filterEngineForRootOnly(engine: EngineFacts | null, childOnlyModels: ReadonlySet<string>): EngineFacts | null {
+  if (engine === null || childOnlyModels.size === 0) return engine;
+  return {
+    ...engine,
+    processes: engine.processes.map((proc) => {
+      const { lastLoad, loading, unhealthyModels, ...rest } = proc;
+      const filteredModels = proc.models.filter((m) => !childOnlyModels.has(m.name));
+      const filteredLoading = loading === undefined ? undefined : loading.filter((l) => !childOnlyModels.has(l.model));
+      const filteredUnhealthy =
+        unhealthyModels === undefined ? undefined : unhealthyModels.filter((u) => !childOnlyModels.has(u.name));
+      const keptLastLoad = lastLoad !== undefined && !childOnlyModels.has(lastLoad.label) ? lastLoad : undefined;
+      return {
+        ...rest,
+        models: filteredModels,
+        ...(filteredLoading !== undefined ? { loading: filteredLoading } : {}),
+        ...(filteredUnhealthy !== undefined && filteredUnhealthy.length > 0
+          ? { unhealthyModels: filteredUnhealthy }
+          : {}),
+        ...(keptLastLoad !== undefined ? { lastLoad: keptLastLoad } : {}),
+      };
+    }),
+  };
 }
 
 /** The session's snapshot, or null when neither agent home holds it. */
@@ -801,17 +1511,279 @@ export function takeSnapshot(sources: SnapshotSources, sessionId: string, host: 
     }
   }
   if (pick === null) return null;
-  const collected = collectSession(pick, sources.dash);
-  const files = [
+  const collected = collectSession(pick, sources.dash, undefined, undefined, {
+    contextSizesDir: sources.contextSizesDir,
+  });
+  const baseOmissions: ScopedOmission[] = [...collected.omissions];
+  const omissions: ScopedOmission[] = [...baseOmissions];
+  const rewoundChildIds = new Set(collected.rewoundChildIds);
+  const runtimeBundle = collectEngineRuntime(sources.dash, collected.sessionIds, collected.rewindCuts, omissions);
+  if (rewoundChildIds.size > 0) {
+    for (let i = 0; i < runtimeBundle.governorRows.length; i++) {
+      const row = runtimeBundle.governorRows[i]!;
+      if ('decisions' in row) {
+        const next = { ...row };
+        delete next.decisions;
+        runtimeBundle.governorRows[i] = next;
+      }
+    }
+  }
+  const errors = engineErrors(
+    sources.dash,
+    collected.sessionIds,
+    collected.rewindCuts,
+    rewoundChildIds.size > 0 ? rewoundChildIds : undefined,
+  );
+  const hardware = resolveHardware(host, runtimeBundle.runtime);
+  const perfMetricsEnabled = readPerfMetricsEnabled(sources.composerDir, sessionId);
+  const tracedPerfTurns = collected.traceRecords.filter((t) => t.row.perf_metrics === 1).length;
+  const known = collected.model === null ? null : (host.setup.models.find((m) => m.id === collected.model) ?? null);
+  const knownModel =
+    known === null
+      ? null
+      : {
+          id: known.id,
+          format: known.format,
+          variant: known.variant,
+          family: known.family,
+          contextWindow: known.contextTokens,
+        };
+  const perfSummary = buildPerfSummary({
+    sessionId,
+    mode: origin,
+    model: collected.model,
+    knownModel,
+    hardware,
+    engine: host.engine,
+    runtime: runtimeBundle.runtime,
+    samples: runtimeBundle.samples,
+    governorRows: runtimeBundle.governorRows,
+    traceRecords: collected.traceRecords,
+    turnSummaries: collected.turnSummaries,
+    subagentCount: collected.subagents,
+    perfMetricsEnabled,
+    ...(collected.contextUsed !== undefined ? { contextUsed: collected.contextUsed } : {}),
+    ...(collected.endUsed !== undefined ? { endUsed: collected.endUsed } : {}),
+    ...(collected.transcriptError !== undefined ? { transcriptError: collected.transcriptError } : {}),
+  });
+
+  let perfSummaryRootOnlyJson: string | null = null;
+  let rootOnlyFiles: Map<string, string | null> | undefined;
+  let rootOnlyOmissions: ScopedOmission[] | undefined;
+
+  if (collected.subagents > 0) {
+    const childSessionIds = new Set([...collected.sessionIds.filter((id) => id !== sessionId), ...rewoundChildIds]);
+    const rootRuntimeOmissions: ScopedOmission[] = [];
+    const rootRuntimeBundle = collectEngineRuntime(
+      sources.dash,
+      [sessionId],
+      collected.rewindCuts,
+      rootRuntimeOmissions,
+    );
+    const rootErrors = engineErrors(sources.dash, [sessionId], collected.rewindCuts, childSessionIds);
+    const rootTraceRecords = collected.traceRecords.filter((t) => !t.isSubagent);
+    const childTraceRecords = collected.traceRecords.filter((t) => t.isSubagent);
+    const rootTurnSummaries = collected.turnSummaries.filter((t) => !t.isSubagent);
+    const childTurnSummaries = collected.turnSummaries.filter((t) => t.isSubagent);
+
+    const rootModels = new Set<string>();
+    addModelName(rootModels, collected.model);
+    for (const { row } of rootTraceRecords) {
+      addModelName(rootModels, row.model_id);
+      addModelName(rootModels, row.model);
+      addModelName(rootModels, row.model_key);
+    }
+    for (const summary of rootTurnSummaries) {
+      for (const t of summary.turns) addModelName(rootModels, t.model);
+    }
+
+    const childOnlyModels = new Set<string>();
+    const addChildModel = (value: unknown): void => {
+      if (typeof value === 'string' && value.length > 0 && value !== 'unknown' && !rootModels.has(value)) {
+        childOnlyModels.add(value);
+      }
+    };
+    for (const { row } of childTraceRecords) {
+      addChildModel(row.model_id);
+      addChildModel(row.model);
+      addChildModel(row.model_key);
+    }
+    for (const summary of childTurnSummaries) {
+      for (const t of summary.turns) addChildModel(t.model);
+    }
+    for (const file of collected.files) {
+      if (!file.groups.includes('subagents')) continue;
+      if (!file.path.endsWith('/summary.json') && !file.path.endsWith('/meta.json')) continue;
+      const parsed = parseLine(file.raw);
+      if (!isObject(parsed)) continue;
+      addChildModel(parsed.current_model_id);
+      addChildModel(parsed.model);
+      addChildModel(parsed.model_id);
+    }
+
+    const rootEngine = filterEngineForRootOnly(host.engine, childOnlyModels);
+    const rootHost: ExportHostInput = rootEngine === host.engine ? host : { ...host, engine: rootEngine };
+    const rootRuntime: EngineRuntimeFacts =
+      childOnlyModels.size === 0
+        ? rootRuntimeBundle.runtime
+        : {
+            procs: rootRuntimeBundle.runtime.procs,
+            loads: rootRuntimeBundle.runtime.loads.filter((l) => !childOnlyModels.has(l.model)),
+            sched: rootRuntimeBundle.runtime.sched.filter((s) => !childOnlyModels.has(s.model)),
+          };
+    const rootSchedRows =
+      childOnlyModels.size === 0
+        ? rootRuntimeBundle.schedRows
+        : rootRuntimeBundle.schedRows.filter((r) => {
+            const m = rowStr(r.model);
+            return m === null || !childOnlyModels.has(m);
+          });
+
+    // In root-only exports when excluded subagents exist, omit unattributed process-wide
+    // `decisions` from all governor rows: a child turn may still be in flight (no settled trace
+    // yet) while sharing the same engine, so ownership of free-form decision text cannot be
+    // guaranteed.
+    const rootGovernorRows = rootRuntimeBundle.governorRows.map((row) => {
+      const dropDecisions = 'decisions' in row;
+      const filterScheduler = Array.isArray(row.scheduler) && childOnlyModels.size > 0;
+      if (!dropDecisions && !filterScheduler) return row;
+      const next: Record<string, unknown> = { ...row };
+      if (dropDecisions) delete next.decisions;
+      if (filterScheduler) {
+        const filtered = (row.scheduler as unknown[]).filter((item) => {
+          if (!isObject(item)) return true;
+          const m = rowStr(item.model);
+          return m === null || !childOnlyModels.has(m);
+        });
+        if (filtered.length > 0) next.scheduler = filtered;
+        else delete next.scheduler;
+      }
+      return next;
+    });
+
+    const rootHardware = resolveHardware(rootHost, rootRuntime);
+    const rootTracedPerfTurns = rootTraceRecords.filter((t) => t.row.perf_metrics === 1).length;
+    const rootPerfSummary = buildPerfSummary({
+      sessionId,
+      mode: origin,
+      model: collected.model,
+      knownModel,
+      hardware: rootHardware,
+      engine: rootEngine,
+      runtime: rootRuntime,
+      samples: rootRuntimeBundle.samples,
+      governorRows: rootGovernorRows,
+      traceRecords: rootTraceRecords,
+      turnSummaries: rootTurnSummaries,
+      subagentCount: 0,
+      perfMetricsEnabled,
+      ...(collected.contextUsed !== undefined ? { contextUsed: collected.contextUsed } : {}),
+      ...(collected.endUsed !== undefined ? { endUsed: collected.endUsed } : {}),
+      ...(collected.transcriptError !== undefined ? { transcriptError: collected.transcriptError } : {}),
+    });
+    perfSummaryRootOnlyJson = `${JSON.stringify(rootPerfSummary, null, 2)}\n`;
+    rootOnlyFiles = new Map<string, string | null>([
+      [
+        'setup.json',
+        setupFile(
+          rootHost,
+          rootHardware,
+          origin,
+          collected.model,
+          { enabled: perfMetricsEnabled, tracedPerfTurns: rootTracedPerfTurns },
+          rootErrors,
+          rootRuntime,
+        ).raw,
+      ],
+      [
+        'metrics/runtime_samples.jsonl',
+        rootRuntimeBundle.samples.length > 0
+          ? `${rootRuntimeBundle.samples.map((r) => JSON.stringify(r)).join('\n')}\n`
+          : null,
+      ],
+      [
+        'metrics/runtime_sched.jsonl',
+        rootSchedRows.length > 0 ? `${rootSchedRows.map((r) => JSON.stringify(r)).join('\n')}\n` : null,
+      ],
+      [
+        'metrics/runtime_governor.jsonl',
+        rootGovernorRows.length > 0 ? `${rootGovernorRows.map((r) => JSON.stringify(r)).join('\n')}\n` : null,
+      ],
+    ]);
+    rootOnlyOmissions = [...baseOmissions, ...rootRuntimeOmissions];
+  }
+
+  const files: SnapFile[] = [
     ...collected.files,
     setupFile(
       host,
+      hardware,
       origin,
       collected.model,
-      engineErrors(sources.dash),
-      engineRuntime(sources.dash, collected.sessionIds),
+      { enabled: perfMetricsEnabled, tracedPerfTurns },
+      errors,
+      runtimeBundle.runtime,
     ),
+    {
+      path: 'metrics/perf_summary.json',
+      groups: ['metrics'],
+      format: 'json',
+      raw: `${JSON.stringify(perfSummary, null, 2)}\n`,
+      label: 'metrics/perf_summary.json',
+      messages: false,
+    },
   ];
+  if (runtimeBundle.samples.length > 0) {
+    files.push({
+      path: 'metrics/runtime_samples.jsonl',
+      groups: ['metrics'],
+      format: 'jsonl',
+      raw: `${runtimeBundle.samples.map((r) => JSON.stringify(r)).join('\n')}\n`,
+      label: 'metrics/runtime_samples.jsonl',
+      messages: false,
+    });
+  }
+  if (runtimeBundle.schedRows.length > 0) {
+    files.push({
+      path: 'metrics/runtime_sched.jsonl',
+      groups: ['metrics'],
+      format: 'jsonl',
+      raw: `${runtimeBundle.schedRows.map((r) => JSON.stringify(r)).join('\n')}\n`,
+      label: 'metrics/runtime_sched.jsonl',
+      messages: false,
+    });
+  }
+  if (runtimeBundle.governorRows.length > 0) {
+    files.push({
+      path: 'metrics/runtime_governor.jsonl',
+      groups: ['metrics'],
+      format: 'jsonl',
+      raw: `${runtimeBundle.governorRows.map((r) => JSON.stringify(r)).join('\n')}\n`,
+      label: 'metrics/runtime_governor.jsonl',
+      messages: false,
+    });
+  }
+  if (host.nativeErrorLog !== undefined && host.nativeErrorLog !== null && host.nativeErrorLog.text.length > 0) {
+    files.push({
+      path: 'engine/native_errors.log',
+      groups: ['setup'],
+      format: 'text',
+      raw: host.nativeErrorLog.text,
+      label: 'engine/native_errors.log',
+      messages: false,
+    });
+    if (host.nativeErrorLog.truncated) {
+      const nativeOmission: ScopedOmission = {
+        path: 'engine/native_errors.log',
+        reason: 'truncated',
+        bytes: host.nativeErrorLog.bytes,
+        limit: host.nativeErrorLog.limit,
+        groups: ['setup'],
+      };
+      omissions.push(nativeOmission);
+      rootOnlyOmissions?.push(nativeOmission);
+    }
+  }
   const snapshot: Snapshot = {
     id: randomUUID(),
     sessionId,
@@ -823,6 +1795,11 @@ export function takeSnapshot(sources: SnapshotSources, sessionId: string, host: 
     personal: null,
     knownIds: knownIds(files, sessionId, ruleNames(host.names)),
     model: collected.model,
+    omissions,
+    perfSummary,
+    perfSummaryRootOnlyJson,
+    ...(rootOnlyFiles !== undefined ? { rootOnlyFiles } : {}),
+    ...(rootOnlyOmissions !== undefined ? { rootOnlyOmissions } : {}),
   };
   return snapshot;
 }
@@ -1047,14 +2024,24 @@ const KIND_WORDS: Record<FindingKind, string> = {
   other: 'other text the model found',
 };
 
+function formatGb(bytes: number | null): string | null {
+  if (bytes === null || bytes <= 0) return null;
+  return `${(bytes / 1024 ** 3).toFixed(1)} GB`;
+}
+
 function readme(
   snapshot: Snapshot,
+  redactedPerf: PerfSummary | null,
+  redactMeta: (text: string) => string,
   files: readonly string[],
   counts: ReadonlyMap<FindingKind, number>,
   kept: number,
   check: ExportCheckRun | null,
   keysComplete: boolean,
+  omissions: readonly ExportOmission[],
 ): string {
+  const perf = redactedPerf;
+  const fileSet = new Set(files);
   const lines = [
     '# Portato debug export',
     '',
@@ -1063,11 +2050,47 @@ function readme(
     '',
     `Session: ${snapshot.sessionId}`,
     `Taken: ${new Date(snapshot.takenAt).toISOString()}`,
-    `Portato: ${snapshot.host.setup.portato}`,
-    '',
-    '## Redacted',
-    '',
+    `Portato: ${redactMeta(snapshot.host.setup.portato)}`,
   ];
+  if (perf !== null && fileSet.has('metrics/perf_summary.json')) {
+    lines.push('', '## Perf snapshot', '');
+    const hwParts = [`${perf.device.platform}/${perf.device.arch}`];
+    if (perf.device.chip !== null) hwParts.push(perf.device.chip);
+    if (perf.device.gpu !== null) {
+      const gpuParts = [
+        perf.device.gpu.name,
+        perf.device.gpu.backend,
+        perf.device.gpu.coreCount !== null ? `${perf.device.gpu.coreCount} cores` : null,
+        perf.device.gpu.cudaSm !== null ? `sm_${perf.device.gpu.cudaSm}` : null,
+      ].filter((p): p is string => p !== null);
+      if (gpuParts.length > 0) hwParts.push(`GPU: ${gpuParts.join(' ')}`);
+    }
+    const ram = formatGb(perf.device.memoryBytes);
+    if (ram !== null) hwParts.push(`${ram} RAM`);
+    lines.push(`- Hardware: ${hwParts.join(', ')}`);
+    lines.push(
+      `- Model & session: ${perf.session.model ?? 'unknown'} (${perf.session.mode}), ${perf.session.totalTurns} turn(s), ${perf.session.subagentCount} subagent(s)`,
+    );
+    lines.push(
+      `- /perf-metrics: ${perf.session.perfMetricsEnabled ? 'enabled' : 'off'} (${perf.session.tracedPerfTurns} traced perf turn(s))`,
+    );
+    const perfParts: string[] = [];
+    if (perf.rollup.tokens.cacheHitPct !== null) perfParts.push(`cache hit ${perf.rollup.tokens.cacheHitPct}%`);
+    if (perf.rollup.latency.ttftMs !== null) perfParts.push(`median TTFT ${perf.rollup.latency.ttftMs.median} ms`);
+    if (perf.rollup.latency.prefillTps !== null) {
+      perfParts.push(`median prefill ${perf.rollup.latency.prefillTps.median} tok/s`);
+    }
+    if (perf.rollup.latency.decodeTps !== null) {
+      perfParts.push(`median decode ${perf.rollup.latency.decodeTps.median} tok/s`);
+    }
+    if (perfParts.length > 0) lines.push(`- Throughput & latency: ${perfParts.join(', ')}`);
+    lines.push(
+      perf.anomalies.length === 0
+        ? '- Flagged anomalies: 0'
+        : `- Flagged anomalies: ${perf.anomalies.length} (${perf.anomalies.map((a) => a.kind).join(', ')})`,
+    );
+  }
+  lines.push('', '## Redacted', '');
   const kinds = [...counts.entries()].filter(([, n]) => n > 0);
   if (kinds.length === 0) lines.push('Nothing.');
   for (const [kind, n] of kinds) lines.push(`- ${KIND_WORDS[kind]}: ${n}`);
@@ -1086,8 +2109,48 @@ function readme(
   lines.push(
     check === null
       ? '- Model check: not run.'
-      : `- Model check: ${check.model} read ${Math.floor(check.share * 100)}% of the readable transcripts. It did not read the raw records, the agent files or the command output. What it named was redacted unless you kept it.`,
+      : `- Model check: ${redactMeta(check.model)} read ${Math.floor(check.share * 100)}% of the readable transcripts. It did not read the raw records, the agent files or the command output. What it named was redacted unless you kept it.`,
   );
+  if (omissions.length > 0) {
+    lines.push('', '## Omissions', '');
+    for (const o of omissions) {
+      const detail =
+        o.bytes !== undefined && o.limit !== undefined
+          ? `${o.reason} (${o.bytes} bytes, limit ${o.limit})`
+          : o.limit !== undefined
+            ? `${o.reason} (limit ${o.limit})`
+            : o.reason;
+      lines.push(`- ${o.path}: ${detail}`);
+    }
+  }
+  const guide: string[] = [];
+  if (fileSet.has('metrics/perf_summary.json')) {
+    guide.push(
+      '- `metrics/perf_summary.json`: pre-computed hardware, session rollup, per-turn waterfall, and anomalies.',
+    );
+  }
+  if (fileSet.has('setup.json')) {
+    guide.push(
+      '- `setup.json`: machine/GPU hardware fingerprint, engine live snapshot, recent errors, and runtime history.',
+    );
+  }
+  if (fileSet.has('metrics/runtime_samples.jsonl')) {
+    guide.push(
+      '- `metrics/runtime_samples.jsonl`: session-windowed engine memory, swap, VRAM, and throughput samples.',
+    );
+  }
+  if (fileSet.has('metrics/runtime_sched.jsonl')) {
+    guide.push('- `metrics/runtime_sched.jsonl`: baseline and in-window scheduler snapshots.');
+  }
+  if (fileSet.has('metrics/runtime_governor.jsonl')) {
+    guide.push('- `metrics/runtime_governor.jsonl`: memory governor snapshots, decode-gap causes, and decisions.');
+  }
+  if (fileSet.has('engine/native_errors.log')) {
+    guide.push('- `engine/native_errors.log`: redacted tail of the native engine error log.');
+  }
+  if (guide.length > 0) {
+    lines.push('', '## Perf & engine files', '', ...guide);
+  }
   lines.push('', '## Files', '');
   for (const file of files) lines.push(`- ${file}`);
   lines.push('');
@@ -1124,27 +2187,63 @@ export async function saveExport(
   const table = new FindingTable();
   const ctx = context(snapshot, table, extras, (f) => f.kind === 'secret' || !kept.has(keyOf(f)), needles);
   const pictures = new PictureBox(contents.has('pictures'));
+  const rootOnlyMode = !contents.has('subagents') && snapshot.subagents > 0;
+  let redactedPerfSummary: PerfSummary | null = null;
   const entries: ZipEntry[] = [];
   for (const file of snapshot.files) {
     if (!picked(file, contents)) continue;
+    let effectiveFile = file;
+    if (rootOnlyMode) {
+      if (file.path === 'metrics/perf_summary.json' && snapshot.perfSummaryRootOnlyJson != null) {
+        effectiveFile = { ...file, raw: snapshot.perfSummaryRootOnlyJson };
+      } else if (snapshot.rootOnlyFiles?.has(file.path)) {
+        const replacement = snapshot.rootOnlyFiles.get(file.path) ?? null;
+        if (replacement === null) continue;
+        effectiveFile = { ...file, raw: replacement };
+      }
+    }
     const readBrowserShot =
-      file.browserShots === undefined ? undefined : (callId: string) => file.browserShots!.get(callId) ?? null;
+      effectiveFile.browserShots === undefined
+        ? undefined
+        : (callId: string) => effectiveFile.browserShots!.get(callId) ?? null;
+    const redactedText = processFile(effectiveFile, {
+      ctx,
+      pictures,
+      ...(readBrowserShot === undefined ? {} : { readBrowserShot }),
+    });
+    if (effectiveFile.path === 'metrics/perf_summary.json') {
+      try {
+        redactedPerfSummary = JSON.parse(redactedText) as PerfSummary;
+      } catch {
+        redactedPerfSummary = null;
+      }
+    }
     entries.push({
-      name: file.path,
-      data: Buffer.from(
-        processFile(file, { ctx, pictures, ...(readBrowserShot === undefined ? {} : { readBrowserShot }) }),
-        'utf8',
-      ),
+      name: effectiveFile.path,
+      data: Buffer.from(redactedText, 'utf8'),
     });
     await turn();
   }
   for (const picture of pictures.list()) entries.push({ name: picture.path, data: picture.bytes });
   const redactions: Partial<Record<FindingKind, number>> = {};
   for (const [kind, n] of ctx.counts) redactions[kind] = n;
+  const metaCtx: RedactContext = { ...ctx, counts: new Map() };
+  const redactMeta = (text: string): string =>
+    redactPieces([text], metaCtx, { where: 'README.md', group: 'setup' }, true, false).join('');
+  const sourceOmissions =
+    rootOnlyMode && snapshot.rootOnlyOmissions !== undefined ? snapshot.rootOnlyOmissions : snapshot.omissions;
+  const omissions: ExportOmission[] = sourceOmissions
+    .filter((o) => o.groups === undefined || o.groups.every((g) => contents.has(g)))
+    .map(({ path, reason, bytes, limit }) => ({
+      path: redactMeta(path),
+      reason,
+      ...(bytes !== undefined ? { bytes } : {}),
+      ...(limit !== undefined ? { limit } : {}),
+    }));
   const manifest = {
     exportedAt: new Date(now).toISOString(),
     takenAt: new Date(snapshot.takenAt).toISOString(),
-    portato: snapshot.host.setup.portato,
+    portato: redactMeta(snapshot.host.setup.portato),
     sessionId: snapshot.sessionId,
     contents: EXPORT_GROUPS.filter((g) => contents.has(g)),
     files: entries.map((e) => ({
@@ -1153,12 +2252,26 @@ export async function saveExport(
       sha256: createHash('sha256').update(e.data).digest('hex'),
     })),
     redactions,
+    omissions,
   };
   const listed = entries.map((e) => e.name);
   const head: ZipEntry[] = [
     {
       name: 'README.md',
-      data: Buffer.from(readme(snapshot, listed, ctx.counts, kept.size, choice.check, keysComplete), 'utf8'),
+      data: Buffer.from(
+        readme(
+          snapshot,
+          redactedPerfSummary,
+          redactMeta,
+          listed,
+          ctx.counts,
+          kept.size,
+          choice.check,
+          keysComplete,
+          omissions,
+        ),
+        'utf8',
+      ),
     },
     { name: 'manifest.json', data: Buffer.from(`${JSON.stringify(manifest, null, 2)}\n`, 'utf8') },
   ];

@@ -973,7 +973,7 @@ impl Inner {
         let tokens = args.tokens;
         let p = args.params;
         let reuse_cache = p.reuse_cache;
-        let report_perf = p.report_performance;
+        let report_perf = p.report_performance || p.perf_metrics;
         let max_new_tokens = p.max_new_tokens;
         let generation_start = report_perf.then(Instant::now);
         let mut first_token_instant: Option<Instant> = None;
@@ -993,9 +993,10 @@ impl Inner {
         let mut generated_tokens = Vec::with_capacity(generated_capacity_hint(max_new_tokens));
         let mut finish_reason = String::from("length");
         let generation_stream = Stream::generation();
-        let mut profiler = DecodeProfiler::new(
+        let mut profiler = DecodeProfiler::new_for_request(
             self.profiler_label(false, args.sink.is_some()),
             self.family_name(),
+            p.perf_metrics,
         );
         profiler.set_prompt_tokens(prefill_tokens.len() as u32);
         profiler.snapshot_memory_before();
@@ -1106,6 +1107,7 @@ impl Inner {
             )
             .map(|mut m| {
                 self.augment_performance(&profiler, &mut m);
+                profiler.fill_request_perf_metrics(&mut m);
                 m
             })
         } else {

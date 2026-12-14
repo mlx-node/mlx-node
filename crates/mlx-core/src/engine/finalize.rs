@@ -80,6 +80,9 @@ pub fn compute_performance_metrics(
         mtp_cycles: None,
         mtp_mean_depth: None,
         profile_phases: None,
+        itl_ms: None,
+        ttft_parts_ms: None,
+        decode_gap_causes: None,
     })
 }
 

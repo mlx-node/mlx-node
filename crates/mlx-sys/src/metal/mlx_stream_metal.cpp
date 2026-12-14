@@ -84,6 +84,36 @@ int32_t metal_device_static_memory_info(
   return 0;
 }
 
+int32_t metal_gpu_device_name(char* out_buf, size_t buf_len) {
+#ifdef MLX_NODE_METAL_ENABLED
+  try {
+    if (mlx::core::metal::is_available()) {
+      if (out_buf == nullptr || buf_len == 0) {
+        return -1;
+      }
+      const auto& info = mlx::core::gpu::device_info(0);
+      auto it = info.find("device_name");
+      if (it != info.end() && std::holds_alternative<std::string>(it->second)) {
+        const auto& name = std::get<std::string>(it->second);
+        if (!name.empty()) {
+          size_t copy_len = std::min(name.size(), buf_len - 1);
+          std::memcpy(out_buf, name.data(), copy_len);
+          out_buf[copy_len] = '\0';
+          return 1;
+        }
+      }
+      return -1;
+    }
+  } catch (...) {
+    return -1;
+  }
+#else
+  (void)out_buf;
+  (void)buf_len;
+#endif
+  return 0;
+}
+
 }  // namespace mlx_node
 
 extern "C" {

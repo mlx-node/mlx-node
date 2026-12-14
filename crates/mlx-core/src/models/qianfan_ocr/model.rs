@@ -816,7 +816,8 @@ impl QianfanOCRInner {
             .ngram_size
             .unwrap_or(crate::sampling::DEFAULT_NGRAM_SIZE);
         let reuse_cache = config.reuse_cache.unwrap_or(true);
-        let report_perf = config.report_performance.unwrap_or(false);
+        let report_perf =
+            config.report_performance.unwrap_or(false) || config.perf_metrics.unwrap_or(false);
 
         let generation_start = if report_perf {
             Some(std::time::Instant::now())
@@ -1057,6 +1058,9 @@ impl QianfanOCRInner {
                     mtp_cycles: None,
                     mtp_mean_depth: None,
                     profile_phases: None,
+                    itl_ms: None,
+                    ttft_parts_ms: None,
+                    decode_gap_causes: None,
                 })
             } else {
                 None
@@ -1148,7 +1152,8 @@ impl QianfanOCRInner {
                 .ngram_size
                 .unwrap_or(crate::sampling::DEFAULT_NGRAM_SIZE);
             let reuse_cache = config.reuse_cache.unwrap_or(true);
-            let report_perf = config.report_performance.unwrap_or(false);
+            let report_perf =
+                config.report_performance.unwrap_or(false) || config.perf_metrics.unwrap_or(false);
             let include_reasoning = crate::engine::resolve_include_reasoning(&config);
             let thinking_enabled = crate::engine::resolve_enable_thinking(&config).unwrap_or(true);
 
@@ -1440,6 +1445,9 @@ impl QianfanOCRInner {
                     mtp_cycles: None,
                     mtp_mean_depth: None,
                     profile_phases: None,
+                    itl_ms: None,
+                    ttft_parts_ms: None,
+                    decode_gap_causes: None,
                 })
             } else {
                 None

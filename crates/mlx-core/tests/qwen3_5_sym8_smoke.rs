@@ -69,6 +69,7 @@ async fn sym8_checkpoint_loads_and_generates_coherent_text() {
         thinking_end_text: None,
         include_reasoning: Some(true),
         report_performance: Some(true),
+        perf_metrics: None,
         reuse_cache: Some(true),
         enable_mtp: None,
         mtp_depth: None,

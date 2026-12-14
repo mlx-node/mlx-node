@@ -572,6 +572,131 @@ describe('live: watcher', () => {
     }
   });
 
+  it('preserves hardware fingerprint, extended mem fields, unhealthyModels, and lastLoad while staying backward compatible', () => {
+    const base = liveFile(31);
+    const rich = parseLiveFile(
+      liveFile(31, {
+        backend: 'metal',
+        gpuName: 'Apple M5 Max',
+        gpuCoreCount: 40,
+        appleGpuGen: 16,
+        metalNax: true,
+        cudaSmMajor: 0,
+        cudaSmMinor: 0,
+        isUnifiedMemory: true,
+        mlxVersion: '0.30.1',
+        mem: {
+          ...base.mem,
+          physFootprint: 20_000,
+          peakPhysFootprint: 25_000,
+          swapUsed: 100,
+          swapTotal: 4096,
+          diskReadBytes: 8192,
+          memorystatusLevel: 68,
+          freeVramBytes: 0,
+        },
+        unhealthyModels: [{ name: 'Qwen4-35B-A3B', reason: 'model thread panicked' }],
+        lastLoad: {
+          label: 'Qwen4-35B-A3B',
+          startedAt: T - 10_000,
+          finishedAt: T - 4_000,
+          ok: false,
+          error: 'out of memory',
+        },
+      }),
+    );
+    expect(rich).not.toBeNull();
+    expect(rich).toMatchObject({
+      backend: 'metal',
+      gpuName: 'Apple M5 Max',
+      gpuCoreCount: 40,
+      appleGpuGen: 16,
+      metalNax: true,
+      cudaSmMajor: 0,
+      cudaSmMinor: 0,
+      isUnifiedMemory: true,
+      mlxVersion: '0.30.1',
+      unhealthyModels: [{ name: 'Qwen4-35B-A3B', reason: 'model thread panicked' }],
+      lastLoad: {
+        label: 'Qwen4-35B-A3B',
+        startedAt: T - 10_000,
+        finishedAt: T - 4_000,
+        ok: false,
+        error: 'out of memory',
+      },
+    });
+    expect(rich!.mem).toEqual({
+      active: 1,
+      peak: 2,
+      cache: 3,
+      wiredLimit: 4,
+      rss: 5,
+      physFootprint: 20_000,
+      peakPhysFootprint: 25_000,
+      swapUsed: 100,
+      swapTotal: 4096,
+      diskReadBytes: 8192,
+      memorystatusLevel: 68,
+      freeVramBytes: 0,
+    });
+
+    // Backward compatibility: older heartbeat without any of the new optional fields omits them cleanly.
+    const older = parseLiveFile(base);
+    expect(older).not.toBeNull();
+    for (const key of [
+      'backend',
+      'gpuName',
+      'gpuCoreCount',
+      'appleGpuGen',
+      'metalNax',
+      'cudaSmMajor',
+      'cudaSmMinor',
+      'isUnifiedMemory',
+      'mlxVersion',
+      'unhealthyModels',
+      'lastLoad',
+    ]) {
+      expect(key in older!).toBe(false);
+    }
+    for (const memKey of ['swapTotal', 'diskReadBytes', 'memorystatusLevel', 'freeVramBytes']) {
+      expect(memKey in older!.mem).toBe(false);
+    }
+
+    // Malformed optional fields are dropped individually without rejecting the heartbeat.
+    const messy = parseLiveFile({
+      ...base,
+      backend: '',
+      gpuCoreCount: 0,
+      appleGpuGen: -1,
+      metalNax: 'yes',
+      cudaSmMajor: 1.5,
+      isUnifiedMemory: 1,
+      mlxVersion: 'x'.repeat(65),
+      mem: {
+        ...base.mem,
+        swapTotal: -1,
+        diskReadBytes: 'bad',
+        memorystatusLevel: Number.NaN,
+        freeVramBytes: -5,
+      },
+      unhealthyModels: [{ name: '', reason: 'oops' }, { name: 'good', reason: 'panicked' }, 'bad'],
+      lastLoad: { label: '', startedAt: T },
+    });
+    expect(messy).not.toBeNull();
+    expect('backend' in messy!).toBe(false);
+    expect('gpuCoreCount' in messy!).toBe(false);
+    expect('appleGpuGen' in messy!).toBe(false);
+    expect('metalNax' in messy!).toBe(false);
+    expect('cudaSmMajor' in messy!).toBe(false);
+    expect('isUnifiedMemory' in messy!).toBe(false);
+    expect('mlxVersion' in messy!).toBe(false);
+    expect('lastLoad' in messy!).toBe(false);
+    expect(messy!.unhealthyModels).toEqual([{ name: 'good', reason: 'panicked' }]);
+    for (const memKey of ['swapTotal', 'diskReadBytes', 'memorystatusLevel', 'freeVramBytes']) {
+      expect(memKey in messy!.mem).toBe(false);
+    }
+  });
+
   it('reads governor pressure and counters; an older engine or malformed payload degrades to null', () => {
     const valid = {
       pressure: 'warning' as const,

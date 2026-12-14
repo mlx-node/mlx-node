@@ -15,10 +15,13 @@ import { afterEach, beforeEach, describe, expect, it } from 'vite-plus/test';
 
 import {
   RUNTIME_FILE_MAX_BYTES,
+  RUNTIME_GOV_FILE_MAX_BYTES,
   RuntimeTrace,
   SINK_QUEUE_MAX,
+  type RuntimeGovernorRecord,
   type RuntimeProcRecord,
   type RuntimeSampleRecord,
+  type RuntimeSchedRecord,
   type RuntimeTraceRecord,
 } from '../../packages/server/src/runtime-trace.js';
 
@@ -82,6 +85,68 @@ function load(ts: number): RuntimeTraceRecord {
 
 function exit(ts: number): RuntimeTraceRecord {
   return { v: 1, k: 'exit', ts, pid: process.pid, startedAt: PROC.startedAt, uptimeMs: 5 };
+}
+
+function sched(ts: number): RuntimeSchedRecord {
+  return {
+    v: 1,
+    k: 'sched',
+    ts,
+    pid: process.pid,
+    startedAt: PROC.startedAt,
+    model: 'm',
+    turns: 1,
+    blockCapacity: 64,
+    allocatedBlocks: 8,
+    freeBlocks: 56,
+    reclaimableBlocks: 0,
+    watermarkBlocks: 0,
+    reservedBlocks: 0,
+    memoryCapacityBytes: 1024,
+    memoryWatermarkBytes: 0,
+    reservedBlockBytes: 0,
+    reservedStateBytes: 0,
+    globalSteps: 1,
+    admitted: 1,
+    completed: 1,
+    maxBatchOccupancy: 1,
+    fusedGreedyEpilogueSteps: 0,
+    admissionDeferredBlocks: 0,
+    admissionDeferredState: 0,
+    rowsAllocEvicted: 0,
+    preemptions: 0,
+    preemptionsRecompute: 0,
+    preemptionsSsd: 0,
+    ssdRestoreWaiting: 0,
+    ssdRestoreBytes: 0,
+    ssdRestoreWaitMs: 0,
+    occHist: [[1, 1]],
+  };
+}
+
+function gov(ts: number, overrides: Partial<RuntimeGovernorRecord> = {}): RuntimeGovernorRecord {
+  return {
+    v: 1,
+    k: 'gov',
+    ts,
+    pid: process.pid,
+    startedAt: PROC.startedAt,
+    pressure: 'normal',
+    hostPressure: 'normal',
+    growthAllowed: true,
+    limitBytes: 64_000_000_000,
+    chargedBytes: 32_000_000_000,
+    headroomBytes: 32_000_000_000,
+    replans: 0,
+    resourceSuspensions: 0,
+    resourceResumptions: 0,
+    resourceTimeouts: 0,
+    capacityExhausted: 0,
+    metalOutOfMemory: 0,
+    publicationsRefused: 0,
+    deniedReservations: 0,
+    ...overrides,
+  };
 }
 
 function readRecords(file: string): RuntimeTraceRecord[] {
@@ -157,11 +222,13 @@ describe('RuntimeTrace', () => {
 
     trace.append(sample(DAY1));
     trace.append(load(DAY1));
-    trace.append(sample(DAY1 + 1));
-    trace.append(exit(DAY1 + 2));
+    trace.append(sched(DAY1 + 1));
+    trace.append(sample(DAY1 + 2));
+    trace.append(exit(DAY1 + 3));
     await trace.close();
 
     expect(readRecords(file).map((r) => r.k)).toEqual(['proc', 'load', 'exit']);
+    expect(trace.takeDropped()).toBe(3);
   });
 
   it('writes a proc header per process when two processes with one pid share a day file', async () => {
@@ -225,5 +292,165 @@ describe('RuntimeTrace', () => {
       expect(existsSync(join(dir, value))).toBe(false);
     }
     expect(readdirSync(dir)).toEqual([]);
+  });
+
+  it('persists gov records up to 16 KiB without dropping them at the 4 KiB regular line cap', async () => {
+    const trace = new RuntimeTrace({
+      dir,
+      proc: { ...PROC, backend: 'metal', gpuName: 'Apple M4 Max', gpuCoreCount: 40 },
+    });
+    const decisions = Array.from({ length: 32 }, (_, i) => `decision-${i}: ${'x'.repeat(180)}`);
+    trace.append({
+      v: 1,
+      k: 'gov',
+      ts: DAY1,
+      pid: process.pid,
+      startedAt: PROC.startedAt,
+      pressure: 'warning',
+      hostPressure: 'normal',
+      growthAllowed: false,
+      limitBytes: 64_000_000_000,
+      chargedBytes: 50_000_000_000,
+      headroomBytes: 14_000_000_000,
+      replans: 2,
+      resourceSuspensions: 1,
+      resourceResumptions: 1,
+      resourceTimeouts: 0,
+      capacityExhausted: 0,
+      metalOutOfMemory: 0,
+      publicationsRefused: 3,
+      deniedReservations: 1,
+      decisions,
+    });
+    await trace.close();
+
+    const records = readRecords(trace.fileFor(DAY1));
+    expect(records.map((r) => r.k)).toEqual(['proc', 'gov']);
+    expect(records[0]).toMatchObject({ backend: 'metal', gpuName: 'Apple M4 Max', gpuCoreCount: 40 });
+    expect(records[1]).toMatchObject({ k: 'gov', pressure: 'warning', replans: 2, publicationsRefused: 3 });
+  });
+
+  it('caps gov records at RUNTIME_GOV_FILE_MAX_BYTES, reports dropped, keeps sample/sched flowing, and resets on day rollover', async () => {
+    const trace = new RuntimeTrace({ dir, proc: PROC });
+    // Each gov line is ~15 KiB (< 16 KiB GOV_LINE_MAX_BYTES), so ~275 lines cross the 4 MiB sub-quota.
+    const bigDecisions = Array.from({ length: 62 }, (_, i) => `d${String(i).padStart(2, '0')}-${'x'.repeat(230)}`);
+    const template = gov(DAY1, { decisions: bigDecisions });
+    const lineBytes = Buffer.byteLength(`${JSON.stringify(template)}\n`);
+    expect(lineBytes).toBeGreaterThan(14 * 1024);
+    expect(lineBytes).toBeLessThan(16 * 1024);
+
+    const expectedFit = Math.floor(RUNTIME_GOV_FILE_MAX_BYTES / lineBytes);
+    const totalToSend = expectedFit + 5;
+    const drain = async () => {
+      const pending = (trace as unknown as { draining: Promise<void> | null }).draining;
+      if (pending !== null) await pending;
+    };
+
+    // Send in batches well below SINK_QUEUE_MAX so drops come strictly from the gov byte sub-quota.
+    for (let i = 0; i < totalToSend; i++) {
+      trace.append({ ...template, ts: DAY1 + i });
+      if ((i + 1) % 100 === 0) await drain();
+    }
+    await drain();
+
+    // Subsequent sample and sched records must STILL be written even after gov hits its 4 MiB cap.
+    const droppedGov = trace.takeDropped();
+    expect(droppedGov).toBe(totalToSend - expectedFit);
+    trace.append(sample(DAY1 + totalToSend, { dropped: droppedGov }));
+    trace.append(sched(DAY1 + totalToSend + 1));
+    // Day rollover resets the per-file gov sub-quota so DAY2 accepts gov records again.
+    trace.append(gov(DAY2));
+    await trace.close();
+
+    const day1Records = readRecords(trace.fileFor(DAY1));
+    const day1Govs = day1Records.filter((r) => r.k === 'gov');
+    expect(day1Govs).toHaveLength(expectedFit);
+    expect(day1Govs.length * lineBytes).toBeLessThanOrEqual(RUNTIME_GOV_FILE_MAX_BYTES);
+    const day1Samples = day1Records.filter((r): r is RuntimeSampleRecord => r.k === 'sample');
+    expect(day1Samples).toHaveLength(1);
+    expect(day1Samples[0]!.dropped).toBe(droppedGov);
+    expect(day1Records.filter((r) => r.k === 'sched')).toHaveLength(1);
+    expect(trace.takeDropped()).toBe(0);
+
+    const day2Records = readRecords(trace.fileFor(DAY2));
+    expect(day2Records.map((r) => r.k)).toEqual(['proc', 'gov']);
+  });
+
+  it('restores existing gov bytes when a new sink reopens a daily file', async () => {
+    const bigDecisions = Array.from({ length: 62 }, (_, i) => `d${String(i).padStart(2, '0')}-${'x'.repeat(230)}`);
+    const template = gov(DAY1, { decisions: bigDecisions });
+    const lineBytes = Buffer.byteLength(`${JSON.stringify(template)}\n`);
+    const expectedFit = Math.floor(RUNTIME_GOV_FILE_MAX_BYTES / lineBytes);
+
+    const drainSink = async (sink: RuntimeTrace) => {
+      const pending = (sink as unknown as { draining: Promise<void> | null }).draining;
+      if (pending !== null) await pending;
+    };
+
+    // Sink #1 fills the daily file to one record below RUNTIME_GOV_FILE_MAX_BYTES, plus a non-gov
+    // record containing the substring "gov" to verify only actual k:'gov' records count.
+    const sink1 = new RuntimeTrace({ dir, proc: PROC });
+    sink1.append({ ...(load(DAY1) as Extract<RuntimeTraceRecord, { k: 'load' }>), model: 'gov' });
+    for (let i = 0; i < expectedFit - 1; i++) {
+      sink1.append({ ...template, ts: DAY1 + i });
+      if ((i + 1) % 100 === 0) await drainSink(sink1);
+    }
+    await sink1.close();
+    expect(sink1.takeDropped()).toBe(0);
+
+    // Sink #2 reopens the same daily file: only 1 more gov record fits; the rest must be dropped,
+    // while sample and sched records continue writing cleanly.
+    const sink2StartedAt = DAY1 - 100;
+    const sink2 = new RuntimeTrace({ dir, proc: { ...PROC, startedAt: sink2StartedAt, port: 9091 } });
+    for (let i = 0; i < 4; i++) {
+      sink2.append({ ...template, ts: DAY1 + expectedFit + i, startedAt: sink2StartedAt });
+    }
+    await drainSink(sink2);
+    expect(sink2.takeDropped()).toBe(3);
+
+    sink2.append(sample(DAY1 + expectedFit + 10, { startedAt: sink2StartedAt, dropped: 3 }));
+    sink2.append({ ...sched(DAY1 + expectedFit + 11), startedAt: sink2StartedAt });
+    await sink2.close();
+    expect(sink2.takeDropped()).toBe(0);
+
+    // Sink #3 reopens the now-full daily file: every gov record is dropped, and sample/sched still write.
+    const sink3StartedAt = DAY1 - 50;
+    const sink3 = new RuntimeTrace({ dir, proc: { ...PROC, startedAt: sink3StartedAt, port: 9092 } });
+    for (let i = 0; i < 3; i++) {
+      sink3.append({ ...template, ts: DAY1 + expectedFit + 20 + i, startedAt: sink3StartedAt });
+    }
+    await drainSink(sink3);
+    expect(sink3.takeDropped()).toBe(3);
+
+    sink3.append(sample(DAY1 + expectedFit + 30, { startedAt: sink3StartedAt, dropped: 3 }));
+    sink3.append({ ...sched(DAY1 + expectedFit + 31), startedAt: sink3StartedAt });
+    await sink3.close();
+    expect(sink3.takeDropped()).toBe(0);
+
+    const file = sink1.fileFor(DAY1);
+    const records = readRecords(file);
+    const govRecords = records.filter((r) => r.k === 'gov');
+    expect(govRecords).toHaveLength(expectedFit);
+
+    let totalGovBytes = 0;
+    const raw = readFileSync(file);
+    let offset = 0;
+    while (offset < raw.length) {
+      const nl = raw.indexOf(0x0a, offset);
+      const lineEnd = nl === -1 ? raw.length : nl;
+      const nextOffset = nl === -1 ? raw.length : nl + 1;
+      if (lineEnd > offset) {
+        const rec = JSON.parse(raw.toString('utf8', offset, lineEnd)) as RuntimeTraceRecord;
+        if (rec.k === 'gov') totalGovBytes += nextOffset - offset;
+      }
+      offset = nextOffset;
+    }
+    expect(totalGovBytes).toBe(expectedFit * lineBytes);
+    expect(totalGovBytes).toBeLessThanOrEqual(RUNTIME_GOV_FILE_MAX_BYTES);
+
+    const samples = records.filter((r): r is RuntimeSampleRecord => r.k === 'sample');
+    expect(samples).toHaveLength(2);
+    expect(samples.map((s) => s.startedAt)).toEqual([sink2StartedAt, sink3StartedAt]);
+    expect(records.filter((r) => r.k === 'sched')).toHaveLength(2);
   });
 });

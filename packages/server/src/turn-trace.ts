@@ -42,6 +42,7 @@ import type {
   ColdCacheStats,
   ColdSidecarStats,
   PerformanceMetrics,
+  ProcessMemoryStats,
   PromptParts,
 } from '@mlx-node/core';
 import {
@@ -60,19 +61,24 @@ import {
   MetricsTrace,
   metricsEnvDisabled,
   RESIDENCY_DELTA_FIELDS,
+  safeErrorCode,
   STATE_TIER_MODES,
   type ClientCall,
   type ResidencyDeltaField,
   type MetricsTraceInput,
   type TurnBudgetFrom,
+  type TurnConfigRecord,
   type TurnDispatch,
   type TurnEndpoint,
   type TurnErrorKind,
   type TurnFailPhase,
+  type TurnGovDeltaRecord,
+  type TurnMemRecord,
 } from './metrics-trace.js';
 import { readPipelineStats, readResidency, type PipelineStats, type TurnProgressSnapshot } from './native-progress.js';
 import { reasoningOutcomeOf, type NativeReasoningOutcome } from './native-thinking.js';
-import type { MeasuredPrefill } from './timing.js';
+import type { PerfMetricsRegistry } from './perf-metrics-registry.js';
+import { resolveServerTuningForUsage, type MeasuredPrefill } from './timing.js';
 import { WORK, type LaneMark, type WorkLedger } from './work-ledger.js';
 
 /** Read the process-wide cold-tier snapshot; the native addon may be absent (unit tests). */
@@ -135,14 +141,88 @@ function safeGovernorStats(): GovernorTurnStats | null {
 }
 
 /** Process-wide memory reader; the native addon may be absent (unit tests). */
-function safeMemory(): { activeBytes: number; peakBytes: number } | undefined {
+function safeMemory(): { activeBytes: number; peakBytes: number; cacheBytes: number } | undefined {
   try {
     if (typeof core.getMemorySnapshot !== 'function') return undefined;
     const snapshot = core.getMemorySnapshot();
-    return { activeBytes: snapshot.activeBytes, peakBytes: snapshot.peakBytes };
+    return { activeBytes: snapshot.activeBytes, peakBytes: snapshot.peakBytes, cacheBytes: snapshot.cacheBytes };
   } catch {
     return undefined;
   }
+}
+
+/** True when `proc_pid_rusage()` actually measured the process (non-zero footprint vs unsupported `(0, 0, 0)` sentinel). */
+function hasMeasuredRusage(stats: ProcessMemoryStats | null | undefined): boolean {
+  return (
+    stats != null &&
+    typeof stats.physFootprint === 'number' &&
+    Number.isFinite(stats.physFootprint) &&
+    stats.physFootprint > 0
+  );
+}
+
+/** OS-level process memory reader (used only on opt-in `/perf-metrics on` turns). */
+function safeProcessMemory(): ProcessMemoryStats | null {
+  try {
+    const read = (core as { processMemoryStats?: () => ProcessMemoryStats }).processMemoryStats;
+    if (typeof read !== 'function') return null;
+    const stats = read();
+    if (!stats || typeof stats !== 'object') return null;
+    const hasHostPressure =
+      (typeof stats.swapUsed === 'number' && Number.isFinite(stats.swapUsed) && stats.swapUsed >= 0) ||
+      (typeof stats.memorystatusLevel === 'number' &&
+        Number.isFinite(stats.memorystatusLevel) &&
+        stats.memorystatusLevel >= 0);
+    if (!hasMeasuredRusage(stats) && !hasHostPressure) return null;
+    return stats;
+  } catch {
+    return null;
+  }
+}
+
+/** Process-wide governor counter snapshot for opt-in `/perf-metrics on` per-turn deltas. */
+function safeFullGovernorCounters(): TurnGovDeltaRecord | null {
+  try {
+    if (typeof core.memoryGovernorStatus !== 'function') return null;
+    const status = core.memoryGovernorStatus();
+    if (status === null || status === undefined) return null;
+    return {
+      replans: status.counters.replans,
+      resourceSuspensions: status.counters.resourceSuspensions,
+      resourceTimeouts: status.counters.resourceTimeouts,
+      deniedReservations: status.deniedReservations,
+      metalOutOfMemory: status.counters.metalOutOfMemory,
+      publicationsRefused: status.counters.publicationsRefused,
+    };
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Extract a short allowlisted error tag from a thrown error without ever
+ * copying arbitrary message text that might include user data.
+ */
+export function errorCodeOf(err: unknown): string | undefined {
+  if (typeof err !== 'object' || err === null) return undefined;
+  const record = err as { code?: unknown; name?: unknown; message?: unknown };
+  const fromCode = safeErrorCode(record.code);
+  if (fromCode !== undefined) return fromCode;
+  const fromName = safeErrorCode(record.name);
+  if (fromName !== undefined && fromName !== 'Error') return fromName;
+  if (typeof record.message === 'string') {
+    const msg = record.message;
+    if (/metal.*out\s*of\s*memory|MetalOutOfMemory/i.test(msg)) return 'MetalOutOfMemory';
+    if (/capacity\s*exhausted|CapacityExhausted/i.test(msg)) return 'CapacityExhausted';
+    if (/context\s*length\s*exceeded|ContextLengthExceeded|prompt.*too\s*long|exceeds.*context/i.test(msg)) {
+      return 'ContextLengthExceeded';
+    }
+    if (/timed?\s*out|TimeoutError|ETIMEDOUT/i.test(msg)) return 'TimeoutError';
+    if (/abort(ed)?|AbortError/i.test(msg)) return 'AbortError';
+    if (/out\s*of\s*memory|cudaErrorMemoryAllocation|\bOOM\b/i.test(msg)) return 'OutOfMemory';
+    if (/model\s*thread.*(panic|dead|exited|unhealthy)/i.test(msg)) return 'ModelThreadDead';
+  }
+  return fromName;
 }
 
 /** Request timing the serve endpoints stamp on the dispatched config. */
@@ -161,6 +241,10 @@ export interface ModelIdentity {
   modelId: string;
   modelType: string;
   contextWindow: number;
+  /** Packaging variant (e.g. `'4bit'`, `'Q4_K_M'`). */
+  variant?: string;
+  /** Checkpoint format (`'gguf'` | `'mlx'`). */
+  format?: 'gguf' | 'mlx';
 }
 
 /** Process-wide, monotonic. Read by the runtime sampler. */
@@ -331,6 +415,8 @@ export const CLIENT_SESSION_HEADER = 'x-grok-session-id';
 /** Sent on the agent's main turns only. */
 export const CLIENT_TURN_HEADER = 'x-grok-turn-idx';
 export const CLIENT_REQUEST_HEADER = 'x-grok-req-id';
+/** Optional per-request header enabling opt-in native perf metrics (`1` or `true`). */
+export const PERF_METRICS_HEADER = 'x-mlx-perf-metrics';
 const COMPACT_REQUEST_PREFIX = 'xai-compact-';
 const CLIENT_TURN_DIGITS_MAX = 15;
 
@@ -338,6 +424,14 @@ const CLIENT_TURN_DIGITS_MAX = 15;
 export function clientSessionOf(headers: RequestHeaders): string | undefined {
   const value = headers?.[CLIENT_SESSION_HEADER];
   return typeof value === 'string' ? clientSessionId(value.trim()) : undefined;
+}
+
+function perfMetricsHeaderOn(headers: RequestHeaders): boolean {
+  const raw = headers?.[PERF_METRICS_HEADER];
+  const value = typeof raw === 'string' ? raw : Array.isArray(raw) ? raw[0] : undefined;
+  if (typeof value !== 'string') return false;
+  const normalized = value.trim().toLowerCase();
+  return normalized === '1' || normalized === 'true';
 }
 
 /** A turn index of ASCII digits only; undefined otherwise. */
@@ -353,8 +447,11 @@ function clientTurnOf(value: string | string[] | undefined): number | undefined 
   return Number.isSafeInteger(turn) ? turn : undefined;
 }
 
-/** Stamp the agent's session, its call kind and turn index on the config; nothing when the session is not an id. */
+/** Stamp the agent's session, its call kind, turn index, and optional perf-metrics header on the config. */
 export function stampClient(config: TracedChatConfig, headers: RequestHeaders): void {
+  if (perfMetricsHeaderOn(headers)) {
+    config.perfMetrics = true;
+  }
   const session = clientSessionOf(headers);
   if (session === undefined) return;
   config.clientSession = session;
@@ -404,13 +501,23 @@ export interface TurnTraceDeps {
   /** The served window, read once by the model registry; the identity's trained window when absent. */
   ctxWindow?: number;
   /** Memory reader for the turn-end snapshot; defaults to the native addon. */
-  memory?: () => { activeBytes: number; peakBytes: number } | undefined;
+  memory?: () => { activeBytes: number; peakBytes: number; cacheBytes?: number } | undefined;
   /** Process-wide pipeline counter; defaults to the native addon. Null while the counter is off. */
   pipelineStats?: () => PipelineStats | null;
   /** Lane time ledger the turns credit; defaults to the process-wide {@link WORK}. */
   work?: WorkLedger;
   /** Folder of the per-session prompt size files; defaults to {@link contextSizesDir}. */
   contextDir?: string;
+  /** Per-session registry toggling opt-in `/perf-metrics on` profiling. */
+  perfMetrics?: Pick<PerfMetricsRegistry, 'isEnabled'>;
+  /** Served KV cache format from load-time context limits (`'int8'` | `'bf16'`). */
+  kvFormat?: 'int8' | 'bf16';
+  /** Configured concurrent dispatch capacity for this model binding. */
+  maxConcurrent?: number;
+  /** OS process memory reader (invoked only when `perfMetrics` is enabled for a turn). */
+  processMemory?: () => ProcessMemoryStats | null;
+  /** Process-wide governor counter reader (invoked only when `perfMetrics` is enabled for a turn). */
+  governorFullStats?: () => TurnGovDeltaRecord | null;
 }
 
 /**
@@ -503,6 +610,14 @@ interface TurnContext {
   thinkingBudget: number | undefined;
   thinkingGuard: boolean;
   outputCap: number | undefined;
+  /** Whether opt-in `/perf-metrics on` profiling is active for this turn. */
+  perfMetrics: boolean;
+  /** Process memory baseline captured at turn begin when `perfMetrics` is active. */
+  beginProcMem: ProcessMemoryStats | null;
+  /** Governor counters baseline captured at turn begin when `perfMetrics` is active. */
+  beginGovFull: TurnGovDeltaRecord | null;
+  /** Allowlisted effective inference configuration captured at turn begin. */
+  turnConfig: TurnConfigRecord | undefined;
 }
 
 /**
@@ -783,6 +898,9 @@ export class TurnTraceModel implements SessionCapableModel {
       }
     }
     const traced = config as TracedChatConfig | null | undefined;
+    const perfMetrics =
+      traced?.perfMetrics === true ||
+      (traced?.clientSession !== undefined && this.deps.perfMetrics?.isEnabled(traced.clientSession) === true);
     const startMs = this.now();
     const ctx: TurnContext = {
       traceId: randomUUID(),
@@ -813,6 +931,10 @@ export class TurnTraceModel implements SessionCapableModel {
       thinkingBudget: config?.thinkingTokenBudget ?? undefined,
       thinkingGuard: config?.thinkingCycleGuard === true,
       outputCap: config?.maxNewTokens ?? undefined,
+      perfMetrics,
+      beginProcMem: perfMetrics ? this.readProcessMemory() : null,
+      beginGovFull: perfMetrics ? this.readFullGovernorCounters() : null,
+      turnConfig: this.buildTurnConfig(config),
     };
     (marks.live ??= new Set()).add(ctx);
     (coldMarks.liveCold ??= new Set()).add(ctx);
@@ -915,6 +1037,179 @@ export class TurnTraceModel implements SessionCapableModel {
     }
   }
 
+  private readProcessMemory(): ProcessMemoryStats | null {
+    try {
+      return (this.deps.processMemory ?? safeProcessMemory)();
+    } catch {
+      return null;
+    }
+  }
+
+  private readFullGovernorCounters(): TurnGovDeltaRecord | null {
+    try {
+      return (this.deps.governorFullStats ?? safeFullGovernorCounters)();
+    } catch {
+      return null;
+    }
+  }
+
+  private buildTurnConfig(config: ChatConfig | null | undefined): TurnConfigRecord | undefined {
+    const out: TurnConfigRecord = {};
+    let hasAny = false;
+    const kvFormat = this.deps.kvFormat;
+    if (kvFormat === 'int8' || kvFormat === 'bf16') {
+      out.kvFormat = kvFormat;
+      out.kvQuant = kvFormat === 'int8' ? 'symmetric_int8' : 'none';
+      hasAny = true;
+    }
+    let paged: boolean | undefined;
+    if (typeof this.inner.hasBlockPagedCache === 'function') {
+      try {
+        paged = this.inner.hasBlockPagedCache() === true;
+      } catch {
+        paged = undefined;
+      }
+    }
+    if (paged !== undefined) {
+      out.paged = paged;
+      hasAny = true;
+      if (paged) {
+        const tuning = resolveServerTuningForUsage();
+        if (tuning.server_paged_prefill_chunk_size !== undefined) {
+          out.pagedPrefillChunk = tuning.server_paged_prefill_chunk_size;
+        }
+        if (tuning.server_paged_prefill_eval_interval !== undefined) {
+          out.pagedPrefillEvalInterval = tuning.server_paged_prefill_eval_interval;
+        }
+        if (tuning.server_paged_decode_cache_clear_interval !== undefined) {
+          out.pagedDecodeCacheClearInterval = tuning.server_paged_decode_cache_clear_interval;
+        }
+      }
+    }
+    let maxConcurrent = this.deps.maxConcurrent;
+    if (maxConcurrent === undefined && typeof this.inner.maxConcurrentSequences === 'function') {
+      try {
+        const reported = this.inner.maxConcurrentSequences();
+        if (typeof reported === 'number' && Number.isInteger(reported) && reported > 0) {
+          maxConcurrent = reported;
+        }
+      } catch {
+        // Ignore model query failures.
+      }
+    }
+    if (typeof maxConcurrent === 'number' && Number.isInteger(maxConcurrent) && maxConcurrent > 0) {
+      out.maxConcurrent = maxConcurrent;
+      hasAny = true;
+    }
+    if (this.deps.identity?.variant !== undefined) {
+      out.modelVariant = this.deps.identity.variant;
+      hasAny = true;
+    }
+    if (this.deps.identity?.format !== undefined) {
+      out.modelFormat = this.deps.identity.format;
+      hasAny = true;
+    }
+    if (config != null) {
+      if (typeof config.enableMtp === 'boolean') {
+        out.enableMtp = config.enableMtp;
+        hasAny = true;
+      }
+      if (typeof config.mtpDepth === 'number' && Number.isInteger(config.mtpDepth) && config.mtpDepth >= 0) {
+        out.mtpDepth = config.mtpDepth;
+        hasAny = true;
+      }
+      if (typeof config.mtpAdaptiveDepth === 'boolean') {
+        out.mtpAdaptiveDepth = config.mtpAdaptiveDepth;
+        hasAny = true;
+      }
+      if (typeof config.reuseCache === 'boolean') {
+        out.reuseCache = config.reuseCache;
+        hasAny = true;
+      }
+      if (typeof config.reasoningEffort === 'string' && config.reasoningEffort.length > 0) {
+        out.reasoningEffort = config.reasoningEffort;
+        hasAny = true;
+      }
+      if (typeof config.temperature === 'number' && Number.isFinite(config.temperature) && config.temperature >= 0) {
+        out.temperature = config.temperature;
+        hasAny = true;
+      }
+      if (typeof config.topP === 'number' && Number.isFinite(config.topP) && config.topP >= 0) {
+        out.topP = config.topP;
+        hasAny = true;
+      }
+      if (typeof config.topK === 'number' && Number.isInteger(config.topK) && config.topK >= 0) {
+        out.topK = config.topK;
+        hasAny = true;
+      }
+    }
+    return hasAny ? out : undefined;
+  }
+
+  private attachPerfMetrics(ctx: TurnContext, rec: MetricsTraceInput, perf: PerformanceMetrics | undefined): void {
+    if (!ctx.perfMetrics) return;
+    rec.perfMetrics = true;
+    if (perf !== undefined) {
+      if (perf.itlMs !== undefined) rec.itlMs = perf.itlMs;
+      if (perf.ttftPartsMs !== undefined) rec.ttftPartsMs = perf.ttftPartsMs;
+      if (perf.decodeGapCauses !== undefined) rec.decodeGapCauses = perf.decodeGapCauses;
+      if (perf.profilePhases !== undefined) rec.profilePhases = perf.profilePhases;
+    }
+    const endProcMem = this.readProcessMemory();
+    if (endProcMem !== null) {
+      const turnMem: TurnMemRecord = {};
+      const endMeasured = hasMeasuredRusage(endProcMem);
+      if (endMeasured) {
+        turnMem.physFootprint = endProcMem.physFootprint;
+        if (
+          typeof endProcMem.peakPhysFootprint === 'number' &&
+          Number.isFinite(endProcMem.peakPhysFootprint) &&
+          endProcMem.peakPhysFootprint > 0
+        ) {
+          turnMem.peakPhysFootprint = endProcMem.peakPhysFootprint;
+        }
+      }
+      if (typeof endProcMem.swapUsed === 'number' && Number.isFinite(endProcMem.swapUsed) && endProcMem.swapUsed >= 0) {
+        turnMem.swapUsed = endProcMem.swapUsed;
+      }
+      if (
+        endMeasured &&
+        hasMeasuredRusage(ctx.beginProcMem) &&
+        typeof ctx.beginProcMem!.diskReadBytes === 'number' &&
+        Number.isFinite(ctx.beginProcMem!.diskReadBytes) &&
+        ctx.beginProcMem!.diskReadBytes >= 0 &&
+        typeof endProcMem.diskReadBytes === 'number' &&
+        Number.isFinite(endProcMem.diskReadBytes) &&
+        endProcMem.diskReadBytes >= ctx.beginProcMem!.diskReadBytes
+      ) {
+        turnMem.diskReadBytesDelta = endProcMem.diskReadBytes - ctx.beginProcMem!.diskReadBytes;
+      }
+      if (
+        typeof endProcMem.memorystatusLevel === 'number' &&
+        Number.isFinite(endProcMem.memorystatusLevel) &&
+        endProcMem.memorystatusLevel >= 0
+      ) {
+        turnMem.memorystatusLevel = endProcMem.memorystatusLevel;
+      }
+      if (Object.keys(turnMem).length > 0) rec.turnMem = turnMem;
+    }
+    if (ctx.beginGovFull !== null) {
+      const endGovFull = this.readFullGovernorCounters();
+      if (endGovFull !== null) {
+        const clamped = (end: number, begin: number): number =>
+          Number.isFinite(end) && Number.isFinite(begin) && end >= begin ? Math.floor(end - begin) : 0;
+        rec.turnGovDelta = {
+          replans: clamped(endGovFull.replans, ctx.beginGovFull.replans),
+          resourceSuspensions: clamped(endGovFull.resourceSuspensions, ctx.beginGovFull.resourceSuspensions),
+          resourceTimeouts: clamped(endGovFull.resourceTimeouts, ctx.beginGovFull.resourceTimeouts),
+          deniedReservations: clamped(endGovFull.deniedReservations, ctx.beginGovFull.deniedReservations),
+          metalOutOfMemory: clamped(endGovFull.metalOutOfMemory, ctx.beginGovFull.metalOutOfMemory),
+          publicationsRefused: clamped(endGovFull.publicationsRefused, ctx.beginGovFull.publicationsRefused),
+        };
+      }
+    }
+  }
+
   /** The fields every outcome shares: identity, timing, counts, overlap, memory, phase timers, pipelines. */
   private baseRecord(ctx: TurnContext, snap: TurnProgressSnapshot | null): MetricsTraceInput {
     const now = this.now();
@@ -950,7 +1245,7 @@ export class TurnTraceModel implements SessionCapableModel {
       concurrency: ctx.concurrency,
       concurrencyPeak: ctx.concurrencyPeak,
     };
-    let memory: { activeBytes: number; peakBytes: number } | undefined;
+    let memory: { activeBytes: number; peakBytes: number; cacheBytes?: number } | undefined;
     try {
       memory = (this.deps.memory ?? safeMemory)();
     } catch {
@@ -959,11 +1254,16 @@ export class TurnTraceModel implements SessionCapableModel {
     if (memory) {
       rec.memActiveBytes = memory.activeBytes;
       rec.memPeakBytes = memory.peakBytes;
+      if (memory.cacheBytes !== undefined) rec.memCacheBytes = memory.cacheBytes;
     }
+    if (ctx.turnConfig !== undefined) rec.turnConfig = ctx.turnConfig;
     if (snap !== null) {
       rec.waitMs = snap.waitMs;
       rec.slotMs = snap.slotMs;
+      rec.slotReason = snap.slotReason;
       rec.prepareMs = snap.prepareMs;
+      rec.setupMs = snap.setupMs;
+      rec.decodeElapsedMs = snap.decodeElapsedMs;
     }
     const begin = ctx.pipelines;
     const end = begin === null ? null : this.pipelineStats();
@@ -1045,7 +1345,20 @@ export class TurnTraceModel implements SessionCapableModel {
       if (measured !== undefined) {
         rec.prefillMs = measured.prefillMs;
         rec.prefillTokens = measured.prefillTokens;
+      } else if (!ctx.stream && ctx.progress === null && perf) {
+        const tps = perf.prefillTokensPerSecond;
+        const prompt = final.promptTokens;
+        const cached =
+          typeof final.cachedTokens === 'number' && Number.isFinite(final.cachedTokens) && final.cachedTokens >= 0
+            ? final.cachedTokens
+            : 0;
+        const prefillToks = Number.isInteger(prompt) && prompt > 0 ? Math.max(0, prompt - Math.min(cached, prompt)) : 0;
+        if (typeof tps === 'number' && Number.isFinite(tps) && tps > 0 && prefillToks > 0) {
+          rec.prefillMs = (prefillToks / tps) * 1000;
+          rec.prefillTokens = prefillToks;
+        }
       }
+      this.attachPerfMetrics(ctx, rec, perf);
       // One delta per counter field: current minus the LAST record's mark
       // (beginTurn seeds an unmarked field from that turn's own baseline, so
       // the first record reports a real per-turn delta too), then advance
@@ -1183,6 +1496,7 @@ export class TurnTraceModel implements SessionCapableModel {
     outcome: 'error' | 'cancelled',
     errorKind?: TurnErrorKind,
     final?: TurnFinal,
+    errorCode?: string,
   ): void {
     if (ctx.done) return;
     const snap = this.readProgress(ctx);
@@ -1194,7 +1508,10 @@ export class TurnTraceModel implements SessionCapableModel {
       const rec = this.baseRecord(ctx, snap);
       rec.outcome = outcome;
       rec.finishReason = outcome === 'cancelled' ? 'cancelled' : 'error';
-      if (outcome === 'error') rec.errorKind = errorKind;
+      if (outcome === 'error') {
+        rec.errorKind = errorKind;
+        if (errorCode !== undefined) rec.errorCode = errorCode;
+      }
       rec.failPhase = failPhaseOf(snap);
       if (final !== undefined) {
         rec.promptTokens = final.promptTokens;
@@ -1211,6 +1528,7 @@ export class TurnTraceModel implements SessionCapableModel {
         }
       }
       if (snap !== null) rec.prefillDoneTokens = snap.prefillDone;
+      this.attachPerfMetrics(ctx, rec, final?.performance);
       this.residencyDeltas(rec);
       this.trace.record(rec);
     } catch {
@@ -1333,8 +1651,10 @@ export class TurnTraceModel implements SessionCapableModel {
     signal?: AbortSignal,
   ): Promise<ChatResult> {
     const ctx = this.beginTurn(config, messages, kind, false, signal, undefined);
+    const effectiveConfig =
+      ctx?.perfMetrics === true && config?.perfMetrics !== true ? { ...config, perfMetrics: true } : config;
     try {
-      const result = await this.inner[kind](messages, config, signal);
+      const result = await this.inner[kind](messages, effectiveConfig, signal);
       if (ctx !== null) {
         if (result.finishReason !== 'error') this.finishTurn(ctx, result);
         else this.recordFailure(ctx, 'error', 'finish_error', result);
@@ -1353,7 +1673,7 @@ export class TurnTraceModel implements SessionCapableModel {
   private settleThrown(ctx: TurnContext, err: unknown, signal: AbortSignal | undefined): void {
     if (isMediaHeldRestartError(err)) this.rerouteTurn(ctx);
     else if (signal?.aborted === true) this.recordFailure(ctx, 'cancelled');
-    else this.recordFailure(ctx, 'error', 'exception');
+    else this.recordFailure(ctx, 'error', 'exception', undefined, errorCodeOf(err));
   }
 
   /** The shared body of the three streaming dispatch entry points. */
@@ -1365,9 +1685,11 @@ export class TurnTraceModel implements SessionCapableModel {
     control?: ChatStreamControl,
   ): AsyncGenerator<ChatStreamEvent> {
     const ctx = this.beginTurn(config, messages, kind, true, signal, control);
+    const effectiveConfig =
+      ctx?.perfMetrics === true && config?.perfMetrics !== true ? { ...config, perfMetrics: true } : config;
     let thrown: { err: unknown } | null = null;
     try {
-      for await (const event of this.inner[kind](messages, config, signal, ctx?.progress ?? control)) {
+      for await (const event of this.inner[kind](messages, effectiveConfig, signal, ctx?.progress ?? control)) {
         if (ctx !== null && event.done) {
           if (event.finishReason !== 'error') this.finishTurn(ctx, event);
           else this.recordFailure(ctx, 'error', 'finish_error', event);
