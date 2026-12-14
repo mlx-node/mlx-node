@@ -192,9 +192,8 @@ const CLAIRIC_SIDECARS = [
   'preprocessor_config.json',
 ];
 
-/** The files a Clef-2 GGUF build takes beside its split weights: vision tower, joint head, tokenizer and processors. */
-const CLEF2_SIDECARS = [
-  'mmproj-BF16.gguf',
+/** The files a Clef-2 SafeTensors build takes beside its sharded weights: joint head, tokenizer and processors. */
+const CLEF2_SAFETENSORS_SIDECARS = [
   'joint_head.safetensors',
   'joint_head_config.json',
   'config.json',
@@ -204,6 +203,9 @@ const CLEF2_SIDECARS = [
   'processor_config.json',
   'video_preprocessor_config.json',
 ];
+
+/** The files a Clef-2 GGUF build takes beside its split weights: vision tower, joint head, tokenizer and processors. */
+const CLEF2_SIDECARS = ['mmproj-BF16.gguf', ...CLEF2_SAFETENSORS_SIDECARS];
 
 export const MODEL_CATALOG: readonly CatalogEntry[] = [
   {
@@ -645,6 +647,28 @@ export const MODEL_CATALOG: readonly CatalogEntry[] = [
         note: '14.4 GB smaller',
         included: 'IQ4_NL Engram streams from SSD · Vision and joint head included',
         minGpuMemoryGb: 32,
+      },
+      {
+        // RTX/DGX Spark unified-memory CUDA exclusive: MXFP8 dense projections +
+        // ModelOpt NVFP4 routed experts, BF16 vision tower + joint head, and FP8
+        // PLE Engram shards streamed from SSD. Explicit globs are required
+        // because the no-glob default skips `tiktoken.model`, and naming
+        // `joint_head.safetensors` activates the completeness and repair checks.
+        id: 'NVFP4-MXFP8',
+        hfRepo: 'Brooooooklyn/Clef-2-NVFP4-MXFP8',
+        globs: [
+          'model-*.safetensors',
+          'model.safetensors.index.json',
+          'generation_config.json',
+          ...CLEF2_SAFETENSORS_SIDECARS,
+        ],
+        sizeGb: 45.3,
+        source: 'Brooooooklyn MXFP8 + ModelOpt NVFP4',
+        note: 'Recommended on Spark',
+        included: 'MXFP8 dense + NVFP4 experts · FP8 Engram streams from SSD · Vision and joint head included',
+        platforms: ['win32', 'linux'],
+        minGpuMemoryGb: 32,
+        unifiedCudaOnly: true,
       },
     ],
   },

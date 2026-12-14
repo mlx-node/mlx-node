@@ -785,7 +785,7 @@ describe('restoreHistoryMedia, systemOneModelBases, and nested requestedModel', 
     expect(requestedModel(models, 'clef-2-gguf', 'UD-Q4_K_XL')).toBeUndefined();
   });
 
-  it('prefers explicit uppercase model.variant for SafeTensors Clairic NVFP4-MXFP8 slugs', () => {
+  it('prefers explicit uppercase model.variant for SafeTensors Clairic and Clef-2 NVFP4-MXFP8 slugs', () => {
     const models: SystemOneModelInfo[] = [
       {
         id: 'clairic-flash-nvfp4-mxfp8',
@@ -831,13 +831,26 @@ describe('restoreHistoryMedia, systemOneModelBases, and nested requestedModel', 
         resident: false,
         path: '/models/clairic-flash-finetune-nvfp4-mxfp8',
       },
+      {
+        id: 'clef-2-nvfp4-mxfp8',
+        name: 'clef-2-nvfp4-mxfp8',
+        modelType: 'clef',
+        format: 'mlx',
+        variant: 'NVFP4-MXFP8',
+        supportsImages: true,
+        contextWindow: 16384,
+        resident: false,
+        path: '/models/clef-2-nvfp4-mxfp8',
+      },
     ];
     const bases = systemOneModelBases(models, null, false);
     expect(bases.map((b) => [b.base, b.variants.map((v) => v.label)])).toEqual([
       ['Clairic Flash', ['baseline-nvfp4-mxfp8', 'finetune-nvfp4-mxfp8', 'NVFP4-MXFP8']],
       ['Clairic', ['NVFP4-MXFP8']],
+      ['Clef-2', ['NVFP4-MXFP8']],
     ]);
     expect(requestedModel(models, 'clairic-flash-nvfp4-mxfp8', 'NVFP4-MXFP8')?.id).toBe('clairic-flash-nvfp4-mxfp8');
     expect(requestedModel(models, 'clairic-nvfp4-mxfp8', 'NVFP4-MXFP8')?.id).toBe('clairic-nvfp4-mxfp8');
+    expect(requestedModel(models, 'clef-2-nvfp4-mxfp8', 'NVFP4-MXFP8')?.id).toBe('clef-2-nvfp4-mxfp8');
   });
 });

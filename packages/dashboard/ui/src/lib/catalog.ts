@@ -68,17 +68,32 @@ function isUnifiedCudaHost(host: HostResponse | undefined): boolean {
   );
 }
 
+function retainedPresentSparkBuild(
+  build: Pick<CatalogBuildItem, 'minMemoryGb' | 'unifiedCudaOnly' | 'present'> & {
+    platforms?: readonly string[];
+  },
+  host: HostResponse | undefined,
+): boolean {
+  if (build.unifiedCudaOnly !== true || !build.present) return false;
+  if (host === undefined || host.gpu !== undefined || host.platform === 'darwin') return false;
+  if (build.platforms !== undefined && host.platform !== undefined && !build.platforms.includes(host.platform)) {
+    return false;
+  }
+  if (build.minMemoryGb !== undefined && host.totalMemBytes < build.minMemoryGb * GIB) return false;
+  return true;
+}
+
 /**
  * `item` restricted to builds eligible on `host`, with `preferOnUnifiedCuda` builds stably promoted to the front on
  * unified-memory CUDA hosts (e.g. DGX Spark / RTX Spark), or `undefined` when the entry is not offered on `host`.
  * Preserves object identity when every build qualifies in its original order.
  */
 export function catalogItemForHost(item: CatalogItem, host: HostResponse | undefined): CatalogItem | undefined {
-  if (!offeredOnHost(item, host)) return undefined;
+  if (!offeredOnHost({ hidden: item.hidden, minMemoryGb: item.minMemoryGb, platforms: item.platforms }, host)) {
+    return undefined;
+  }
   const eligible = item.builds.filter(
-    (build) =>
-      buildOfferedOnHost(build, host) ||
-      (build.unifiedCudaOnly === true && build.present && host?.gpu === undefined && host?.platform !== 'darwin'),
+    (build) => buildOfferedOnHost(build, host) || retainedPresentSparkBuild(build, host),
   );
   if (eligible.length === 0) return undefined;
   const sparkOnly = eligible.filter((build) => build.unifiedCudaOnly === true);
