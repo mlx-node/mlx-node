@@ -576,6 +576,27 @@ describe('schedules', () => {
     expect(schedulesOf(t)[0]!.firing).toBeNull();
   });
 
+  it('findBySubagentId resolves distinct subagent_id and direct child_session_id, and isScheduledRun tracks live firing runs', () => {
+    const t = new ActivityTracker();
+    t.apply(schedule('scheduled_task_created', 's1'));
+    // Fire before spawn: isScheduledRun matches subagent_id immediately, findBySubagentId returns null until spawned.
+    t.apply(fired('s1', 'sub-sched-1'));
+    expect(t.findBySubagentId('sub-sched-1')).toBeNull();
+    expect(t.isScheduledRun('child-sched-1', 'sub-sched-1')).toBe(true);
+    expect(t.isScheduledRun('sub-sched-1')).toBe(true);
+    expect(t.isScheduledRun('other-child', 'other-sub')).toBe(false);
+
+    t.apply(xai({ sessionUpdate: 'subagent_spawned', subagent_id: 'sub-sched-1', child_session_id: 'child-sched-1' }));
+    expect(t.findBySubagentId('sub-sched-1')).toBe('child-sched-1');
+    expect(t.findBySubagentId('child-sched-1')).toBe('child-sched-1');
+    expect(t.findBySubagentId('missing')).toBeNull();
+
+    // Ending the scheduled helper clears both lookups.
+    t.apply(xai({ sessionUpdate: 'subagent_finished', subagent_id: 'sub-sched-1', child_session_id: 'child-sched-1' }));
+    expect(t.findBySubagentId('sub-sched-1')).toBeNull();
+    expect(t.isScheduledRun('child-sched-1', 'sub-sched-1')).toBe(false);
+  });
+
   // Mutation: set `firing` with no look at the helpers that ended → a fire read after its run ended reads "Running now".
   it('a fire read after its run ended does not fire; a fire first makes the schedule live', () => {
     const t = new ActivityTracker();

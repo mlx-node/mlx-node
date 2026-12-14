@@ -29,12 +29,13 @@ Once a model is installed, the engine starts by itself when the app launches. St
 
 ## Chat
 
-Chat talks to a local model. It has no shell and no file access. It sees only what you attach.
+Chat talks to a local model. It has no shell and no file access. It sees what you attach, web results when you turn on a provider, mail if you connect Gmail, and the web pages it opens in its browser tab.
 
 - Attach text files, pictures and PDFs of up to 20 pages with ⌘U, paste or drop. Pictures and PDFs need a model that takes images.
 - Code in an answer is colored by language.
 - Pick the thinking level (Off, Low, Medium, High) in the model picker, for models that have one.
 - Web search is off until you choose a provider under **Web Search** (DuckDuckGo needs no key; other providers use your own key).
+- Chat can open, click, type and read web pages in an isolated browser tab in **Peek** while you watch.
 
 ## Work {#work}
 
@@ -44,20 +45,36 @@ Work runs the same agent in a folder you choose. There it can read and edit file
 - Each edit is shown as a diff.
 - You can queue messages while an answer is running.
 - Web search uses the same provider as Chat; API keys stay out of the shell.
+- Work can open your `localhost` dev server or web pages in **Peek** to test UI changes while you watch.
+
+## Peek and browser use
+
+**Peek** (`⌥⌘B` on macOS, `Ctrl+Alt+B` on Linux and Windows) is a side pane beside your conversation for links, `localhost` dev servers, HTML and SVG code-block previews, and agent browser tabs.
+
+- **Links:** choose whether a plain click opens links in Peek or your default browser under **Settings › Appearance › Links**. `⇧`-click always peeks; `⌘`-click (`Ctrl`-click on Linux and Windows) always opens your default browser.
+- **Agent browser tabs:** in both Chat and Work, the agent can open, click, type, press keys, scroll, go back, read text and (with a vision model) take screenshots in a tab while you watch. The bar under the toolbar lets you **Take over** (use the page while the agent waits), **Hand back** (the agent continues from the current page) or **Stop** (end browsing for this turn).
+- **Isolation:** each conversation's agent tab runs in its own in-memory browser session, cleared when the tab closes or the conversation is deleted. File uploads and downloads are blocked, page OK/Cancel dialogs are always answered Cancel, and `browser_open` only opens HTTPS URLs you wrote, search results listed, or links read from a page (plus `http://localhost:<port>` dev servers in Work).
+
+## Integrations
+
+Connect optional apps under **Settings › Integrations**. Portato has no server of its own; each integration talks directly from your computer.
+
+- **Gmail:** connect up to 5 Google accounts directly with Google (OAuth with PKCE). Toggle **Use in Chat** and **Use in Work** per account. The model can search, read and draft mail, while only you can send a draft (with a 5-second Undo). **Ask before web search** (on by default) gates every web search, page read, `browser_open` and `browser_type` after a mail read, in every permission mode including Bypass.
+- **1Password:** connect the 1Password desktop app (turn on **Integrate with 1Password SDKs** in 1Password › Settings › Developer) and choose which logins appear in your **Password book**. Passwords stay in 1Password and never reach the model. **Sign in from Peek** (`⌥⌘L` / `Ctrl+Alt+L`) fills logins and one-time codes into Peek tabs you opened, and can save new logins or generate strong passwords. **Agents can ask to sign in** (off by default) lets Chat and Work ask to fill a Password book login into a sign-in form you opened in Peek — never into an agent browser tab — with your approval on every fill. You can also link web search API keys and remote server tokens from 1Password.
 
 ## Permission modes
 
-A card shows the exact command, file or tool input and waits until you deny or allow it. Reading, listing and searching files never shows a card, in any mode.
+A card shows the exact command, file or tool input and waits until you deny or allow it. Reading, listing and searching files never shows a card, in any mode. In a browser tab, reading, scrolling and going back run without a card; the first click, typing or key on a site in a turn asks once (Bypass skips that first-act card). After a conversation reads Gmail with **Ask before web search** on, every web search, page fetch, `browser_open` and `browser_type` waits for your approval in Chat and Work, even in Bypass.
 
 <!-- caption: What shows a card in each permission mode -->
 
-| Mode   | A card waits for you                                                                                                  | Runs without a card                                                                                                                                                                                 |
-| ------ | --------------------------------------------------------------------------------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| Ask    | Each shell command and plan. File edits, MCP tool calls and other requests, except the ones under Runs without a card | Reading, listing and searching files. Edits, once you chose **Allow all edits in this conversation**. A tool you chose **Always allow** for. Calls that an allow rule allows, yours or the folder's |
-| Auto   | Everything else, such as MCP tool calls, edits outside the folder and `/tmp`, and commands the app cannot check       | Commands the app knows, written plainly, and edits that land inside the folder or in `/tmp`, up to 100 per answer                                                                                   |
-| Bypass | A plan                                                                                                                | Every other request, anywhere                                                                                                                                                                       |
+| Mode   | A card waits for you                                                                                                                            | Runs without a card                                                                                                                                                                                 |
+| ------ | ----------------------------------------------------------------------------------------------------------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Ask    | Each shell command, plan, and first browser click/type/key on a site per turn. File edits, MCP tool calls and other requests unless covered     | Reading, listing and searching files; browser reads/scroll/back. Edits after **Allow all edits in this conversation**. Tools with **Always allow**. Calls an allow rule covers, yours or the folder's |
+| Auto   | Everything else, such as MCP tool calls, first browser click/type/key on a site per turn, edits outside the folder and `/tmp`, unchecked commands | Commands the app knows, written plainly, and edits that land inside the folder or in `/tmp`, up to 100 per answer; browser reads/scroll/back                                                        |
+| Bypass | A plan, and (after a Gmail read with **Ask before web search** on) every web search, page fetch, `browser_open` and `browser_type`              | Every other request, anywhere                                                                                                                                                                       |
 
-A new conversation starts in Ask. Moving up a mode asks you to confirm. The mode goes back to Ask when the Control Panel restarts. On a Mac, Auto also covers `/tmp`, and the confirm before Auto names it.
+A new conversation starts in Ask by default, unless you choose another default in **Settings › Coding**. Moving up a mode asks you to confirm. Per-conversation changes return to your default when the Control Panel restarts. On a Mac, Auto also covers `/tmp`, and the confirm before Auto names it.
 
 ### What Ask does not cover
 
@@ -130,14 +147,16 @@ Sharing is off until you pick a mode. The title bar pill reads **This Mac · Sha
 
 ## Keyboard (macOS) {#keyboard}
 
-| Keys     | Action                               |
-| -------- | ------------------------------------ |
-| ⌘1 to ⌘9 | Jump to the first nine sidebar pages |
-| ⌘K       | Open the command palette             |
-| ⌘⇧O      | New conversation                     |
-| ⌘⇧M      | Switch between Chat and Work         |
-| ⌘U       | Attach files                         |
-| ⌘,       | Settings                             |
+| Keys     | Action                                      |
+| -------- | ------------------------------------------- |
+| ⌘1 to ⌘9 | Jump to the first nine sidebar pages        |
+| ⌘K       | Open the command palette                    |
+| ⌘⇧O      | New conversation                            |
+| ⌘⇧M      | Switch between Chat and Work                |
+| ⌘U       | Attach files                                |
+| ⌥⌘B      | Show or hide Peek                           |
+| ⌥⌘L      | Open the 1Password key menu in Peek         |
+| ⌘,       | Settings                                    |
 
 ## Where things live
 

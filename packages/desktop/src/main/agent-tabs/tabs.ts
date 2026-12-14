@@ -304,6 +304,8 @@ export interface AgentTabs {
   documentGone(doc: string): void;
   /** The window is destroyed: the attach waiting ends now, whether a document of it took the ticket or not. */
   windowGone(): void;
+  /** The window switched to a paired computer: close every local tab and end any pending attach/waiters. */
+  leaveWindow(): void;
   /** The work mode of the conversation that owns a partition, or null. */
   modeOf(partition: string): 'chat' | 'work' | null;
   userAction(ticket: string, action: UserAction): void;
@@ -317,6 +319,8 @@ interface Turn {
   owner: string;
   acted: boolean;
   aborted: boolean;
+  /** Wakes a pre-attach wait (`until`, `attachSlot`, `tab.attached`) immediately on abort or childGone. */
+  wake: (() => void) | null;
 }
 
 interface Waiting {
@@ -392,9 +396,11 @@ export function createAgentTabs(host: AgentTabsHost): AgentTabs {
   const attachQueue = createAttachQueue();
   const attachWaiters: Array<() => void> = [];
   const calls = new Map<string, Tab>();
+  /** Abort callbacks for active `op: { kind: 'close' }` calls awaiting partition cleanup. */
+  const closeAborts = new Map<string, () => void>();
   /** Sessions whose closed guest or data is not gone yet: no new guest joins them before. */
   const cleaning = new Map<string, Promise<void>>();
-  /** Sessions whose data could not be cleared: no tab opens in them again. */
+  /** Sessions whose data could not be cleared: no tab opens in them until a retry close clears them. */
   const dirty = new Set<string>();
   let focusSeq = 0;
   /** The number of the last tab bound. */
@@ -510,10 +516,10 @@ export function createAgentTabs(host: AgentTabsHost): AgentTabs {
     const before = cleaning.get(partition);
     const done = (async () => {
       await before;
-      await guestGone;
-      if (dirty.has(partition)) return;
+      if (guestGone !== null) await guestGone;
       try {
         await host.clear(partition);
+        dirty.delete(partition);
       } catch {
         dirty.add(partition);
       }
@@ -537,23 +543,28 @@ export function createAgentTabs(host: AgentTabsHost): AgentTabs {
     return [...tab.owners.owners].slice(0, EVENT_OWNERS_MAX);
   }
 
-  /** Stop, drop the binding and the session's data. The record and its stopped owners stay unless `forget`. */
-  function closeTab(tab: Tab, tellSpa: boolean, forget: boolean): void {
-    const owners = stopTab(tab, TAB_CLOSED);
-    const ticket = tab.ticket;
-    if (ticket !== null) attachQueue.cancel(ticket);
-    tab.attached?.(false);
-    tab.attached = null;
-    tab.ticket = null;
-    tab.bound = null;
-    tab.action = null;
-    tab.outcome = null;
-    for (const resolve of tab.focusWaits.values()) resolve(false);
-    tab.focusWaits.clear();
-    clearAfter(tab.partition, tab.guestGone);
-    tab.guestGone = null;
-    if (ticket !== null) {
-      if (tellSpa) host.send({ type: 'close', ticket });
+  /** Stop, drop the binding and the session's data. Returns true if it scheduled `clearAfter`. The record and its stopped owners stay unless `forget`. */
+  function closeTab(tab: Tab, tellSpa: boolean, forget: boolean): boolean {
+    const active = tab.ticket !== null || tab.turn !== null || tab.waiting.length > 0 || tab.owners.owners.size > 0;
+    let scheduledClear = false;
+    if (active) {
+      const owners = stopTab(tab, TAB_CLOSED);
+      const ticket = tab.ticket;
+      if (ticket !== null) attachQueue.cancel(ticket);
+      tab.attached?.(false);
+      tab.attached = null;
+      tab.ticket = null;
+      tab.bound = null;
+      tab.action = null;
+      tab.outcome = null;
+      for (const resolve of tab.focusWaits.values()) resolve(false);
+      tab.focusWaits.clear();
+      if (ticket !== null || tab.guestGone !== null) {
+        clearAfter(tab.partition, tab.guestGone);
+        scheduledClear = true;
+      }
+      tab.guestGone = null;
+      if (ticket !== null && tellSpa) host.send({ type: 'close', ticket });
       host.emit({ conv: tab.conv, kind: 'closed', gen: genOf(tab.conv), owners });
     }
     if (forget) {
@@ -564,6 +575,7 @@ export function createAgentTabs(host: AgentTabsHost): AgentTabs {
       });
       if (!tab.busy && tab.waiting.length === 0) tabs.delete(tab.conv);
     }
+    return scheduledClear;
   }
 
   /**
@@ -611,22 +623,34 @@ export function createAgentTabs(host: AgentTabsHost): AgentTabs {
     next.go();
   }
 
-  /** True once the attach slot may be free; false at `deadline`, when the wait leaves the queue. */
-  function attachSlot(deadline: number): Promise<boolean> {
+  /** True once the attach slot may be free; false at `deadline` or abort, when the wait leaves the queue. */
+  function attachSlot(deadline: number, turn: Turn): Promise<boolean> {
     if (attachQueue.pending() === null) return Promise.resolve(true);
+    if (turn.aborted) return Promise.resolve(false);
     return new Promise((resolve) => {
-      const woken = (): void => {
+      let settled = false;
+      const finish = (ok: boolean): void => {
+        if (settled) return;
+        settled = true;
         clearTimeout(timer);
-        resolve(true);
+        if (turn.wake === wakeAbort) turn.wake = null;
+        resolve(ok);
+      };
+      const woken = (): void => finish(true);
+      const wakeAbort = (): void => {
+        const at = attachWaiters.indexOf(woken);
+        if (at !== -1) attachWaiters.splice(at, 1);
+        finish(false);
       };
       const timer = setTimeout(
         () => {
           const at = attachWaiters.indexOf(woken);
           if (at !== -1) attachWaiters.splice(at, 1);
-          resolve(false);
+          finish(false);
         },
         Math.max(0, deadline - Date.now()),
       );
+      turn.wake = wakeAbort;
       attachWaiters.push(woken);
     });
   }
@@ -653,14 +677,22 @@ export function createAgentTabs(host: AgentTabsHost): AgentTabs {
     return null;
   }
 
-  /** Whether `wait` settled before `deadline`. */
-  function until(wait: Promise<void>, deadline: number): Promise<boolean> {
+  /** Whether `wait` settled before `deadline` (and before `turn` aborted, if supplied). */
+  function until(wait: Promise<void>, deadline: number, turn?: Turn): Promise<boolean> {
+    if (turn?.aborted) return Promise.resolve(false);
     return new Promise((resolve) => {
-      const timer = setTimeout(() => resolve(false), Math.max(0, deadline - Date.now()));
-      void wait.then(() => {
+      let settled = false;
+      const finish = (ok: boolean): void => {
+        if (settled) return;
+        settled = true;
         clearTimeout(timer);
-        resolve(true);
-      });
+        if (turn !== undefined && turn.wake === wakeAbort) turn.wake = null;
+        resolve(ok);
+      };
+      const wakeAbort = (): void => finish(false);
+      const timer = setTimeout(() => finish(false), Math.max(0, deadline - Date.now()));
+      if (turn !== undefined) turn.wake = wakeAbort;
+      void wait.then(() => finish(true));
     });
   }
 
@@ -678,12 +710,12 @@ export function createAgentTabs(host: AgentTabsHost): AgentTabs {
       if (dirty.has(tab.partition)) return leave(fail('failed', 'the tab did not start'));
       const clearing = cleaning.get(tab.partition);
       if (clearing !== undefined) {
-        if (!(await until(clearing, deadline))) return leave(fail('timeout'));
+        if (!(await until(clearing, deadline, turn))) return leave(fail('timeout'));
         continue;
       }
       if (attachQueue.pending() === null) break;
       // Not woken for the slot: nothing to hand on.
-      if (!(await attachSlot(deadline))) return halted(tab, turn) ? fail('stopped') : fail('timeout');
+      if (!(await attachSlot(deadline, turn))) return halted(tab, turn) ? fail('stopped') : fail('timeout');
     }
     // No await from the count to the reservation: two opens that waited together must not both see room.
     if (turn.aborted || tab.owners.stopped.has(turn.owner) || !tab.owners.owners.has(turn.owner)) {
@@ -703,18 +735,21 @@ export function createAgentTabs(host: AgentTabsHost): AgentTabs {
     tab.ticket = ticket;
     const budgetFirst = deadline - Date.now() < ATTACH_WAIT_MS;
     const bound = await new Promise<boolean>((resolve) => {
-      const timer = setTimeout(
-        () => {
-          tab.attached = null;
-          resolve(false);
-        },
-        Math.min(ATTACH_WAIT_MS, Math.max(0, deadline - Date.now())),
-      );
-      tab.attached = (ok) => {
+      let settled = false;
+      const finish = (ok: boolean): void => {
+        if (settled) return;
+        settled = true;
         clearTimeout(timer);
+        tab.attached = null;
+        if (turn.wake === wakeAbort) turn.wake = null;
         resolve(ok);
       };
+      const wakeAbort = (): void => finish(false);
+      const timer = setTimeout(() => finish(false), Math.min(ATTACH_WAIT_MS, Math.max(0, deadline - Date.now())));
+      tab.attached = finish;
+      turn.wake = wakeAbort;
       host.send({ type: 'open', ticket, conv: tab.conv, mode: tab.mode });
+      if (turn.aborted) finish(false);
     });
     tab.attached = null;
     if (!bound || tab.bound === null) {
@@ -869,7 +904,31 @@ export function createAgentTabs(host: AgentTabsHost): AgentTabs {
       return { ok: true, page: blankFacts('about:blank'), walk: null, read: null, image: null };
     }
     if (op.kind === 'close') {
-      if (existing !== undefined) closeTab(existing, true, true);
+      const partition = agentPartition(conv);
+      const deadline = Date.now() + opBudgetMs(op);
+      const attempted = existing !== undefined && closeTab(existing, true, true);
+      if (!attempted && !cleaning.has(partition) && dirty.has(partition)) {
+        clearAfter(partition, null);
+      }
+      const pendingClear = cleaning.get(partition);
+      if (pendingClear !== undefined) {
+        const outcome = await new Promise<'done' | 'timeout' | 'aborted'>((resolve) => {
+          let settled = false;
+          const finish = (result: 'done' | 'timeout' | 'aborted'): void => {
+            if (settled) return;
+            settled = true;
+            clearTimeout(timer);
+            closeAborts.delete(id);
+            resolve(result);
+          };
+          const timer = setTimeout(() => finish('timeout'), Math.max(0, deadline - Date.now()));
+          closeAborts.set(id, () => finish('aborted'));
+          void pendingClear.then(() => finish('done'));
+        });
+        if (outcome === 'aborted') return fail('stopped');
+        if (outcome === 'timeout') return fail('timeout');
+      }
+      if (dirty.has(partition)) return fail('failed');
       return { ok: true, page: blankFacts('about:blank'), walk: null, read: null, image: null };
     }
     const raised = gens.get(conv);
@@ -887,7 +946,7 @@ export function createAgentTabs(host: AgentTabsHost): AgentTabs {
       forgetIfEmpty(tab);
       return dropped;
     }
-    const turn: Turn = { id, owner, acted: false, aborted: false };
+    const turn: Turn = { id, owner, acted: false, aborted: false, wake: null };
     tab.turn = turn;
     let done: Promise<void> = Promise.resolve();
     try {
@@ -922,7 +981,7 @@ export function createAgentTabs(host: AgentTabsHost): AgentTabs {
         const setup = setUp(tab, turn, opened);
         // Past the budget the reply goes, and the tab's next op waits for the setup to end.
         done = setup.then(() => undefined);
-        if (!(await until(done, deadline))) return fail(halted(tab, turn) ? 'stopped' : 'timeout');
+        if (!(await until(done, deadline, turn))) return fail(halted(tab, turn) ? 'stopped' : 'timeout');
         const set = await setup;
         if (set === 'stopped') return fail('stopped');
         if (set === 'failed') return fail('failed', 'the tab did not start');
@@ -940,9 +999,15 @@ export function createAgentTabs(host: AgentTabsHost): AgentTabs {
       const started = runOp(tab, turn, op, deadline);
       done = started.done;
       const reply = await started.reply;
-      let answer = turn.aborted ? fail('stopped') : reply;
-      if (!reply.ok && (reply.code === 'failed' || reply.code === 'timeout') && tab.bound === null) {
-        answer = fail(tab.owners.stopped.has(owner) ? 'stopped' : 'no-tab');
+      let answer = reply;
+      if (turn.aborted) {
+        if (!reply.ok && (reply.code === 'sent-stopped' || reply.code === 'sent-taken-over')) {
+          answer = reply;
+        } else {
+          answer = fail(turn.acted ? 'sent-stopped' : 'stopped');
+        }
+      } else if (!reply.ok && (reply.code === 'failed' || reply.code === 'timeout') && tab.bound === null) {
+        answer = fail(tab.owners.stopped.has(owner) ? (turn.acted ? 'sent-stopped' : 'stopped') : 'no-tab');
       }
       // Told to the agent bar once the op has wound down, beside the step it named; an op that ended before it named
       // one (a crashed page) leaves the last step's outcome.
@@ -977,10 +1042,17 @@ export function createAgentTabs(host: AgentTabsHost): AgentTabs {
         }));
     },
     abort(id) {
+      const closeAbort = closeAborts.get(id);
+      if (closeAbort !== undefined) {
+        closeAborts.delete(id);
+        closeAbort();
+        return;
+      }
       const tab = calls.get(id);
       if (tab === undefined) return;
       if (tab.turn !== null && tab.turn.id === id) {
         tab.turn.aborted = true;
+        tab.turn.wake?.();
         tab.bound?.driver.hurry();
         return;
       }
@@ -991,8 +1063,13 @@ export function createAgentTabs(host: AgentTabsHost): AgentTabs {
       }
     },
     childGone() {
+      for (const abortClose of closeAborts.values()) abortClose();
+      closeAborts.clear();
       for (const tab of tabs.values()) {
-        if (tab.turn !== null) tab.turn.aborted = true;
+        if (tab.turn !== null) {
+          tab.turn.aborted = true;
+          tab.turn.wake?.();
+        }
         for (const waiting of tab.waiting.splice(0)) waiting.drop(fail('stopped'));
         setState(tab, (s) => {
           s.owners.clear();
@@ -1030,6 +1107,21 @@ export function createAgentTabs(host: AgentTabsHost): AgentTabs {
       const tab = pending === null ? undefined : tabs.get(pending.conv);
       if (pending === null || tab === undefined || tab.ticket !== pending.ticket) return;
       tab.attached?.(false);
+    },
+    leaveWindow() {
+      for (const tab of tabs.values()) {
+        if (tab.ticket !== null) {
+          closeTab(tab, true, false);
+        } else if (tab.turn !== null || tab.waiting.length > 0) {
+          if (tab.turn !== null) tab.turn.aborted = true;
+          const owners = stopTab(tab, TAB_CLOSED);
+          tab.turn?.wake?.();
+          host.emit({ conv: tab.conv, kind: 'closed', gen: genOf(tab.conv), owners });
+        }
+      }
+      const pending = attachQueue.pending();
+      if (pending !== null) attachQueue.cancel(pending.ticket);
+      while (attachWaiters.length > 0) attachDone();
     },
     attach(guest, inSession, bind) {
       const pending = attachQueue.pair(guest, inSession);

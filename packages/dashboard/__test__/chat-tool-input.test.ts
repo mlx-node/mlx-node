@@ -5,6 +5,7 @@ import {
   TOOL_INPUT_TEXT_MAX,
   WEB_INPUT_KEYS,
   webInputKeys,
+  webInputOptions,
   type ReadSteps,
 } from '../src/chat/agent/tool-input.js';
 import { TOOL_DEFINITIONS } from '../src/chat/web/tools.js';
@@ -156,5 +157,91 @@ describe('readToolInputText', () => {
     expect(count(deep)).toBeLessThanOrEqual(deep.length + 2);
     expect(count(`{"query": "${'a'.repeat(1_000_000)}"}`)).toBe(0);
     expect(count(`${' '.repeat(1_000)}x`)).toBeLessThanOrEqual(1_001);
+  });
+
+  it('reads allowed booleans on browser_type and 1-element string arrays on browser_press without weakening other tools', () => {
+    const typeKeys = webInputKeys('mlx_browser__browser_type');
+    const typeOpts = webInputOptions('mlx_browser__browser_type');
+    const pressKeys = webInputKeys('mlx_browser__browser_press');
+    const pressOpts = webInputOptions('mlx_browser__browser_press');
+    expect(typeOpts).toEqual({ booleans: ['press', 'submit', 'then'] });
+    expect(pressOpts).toEqual({ singleStringArrays: ['key', 'keys', 'press'] });
+    expect(webInputOptions('mlx_web__web_fetch')).toBeUndefined();
+    expect(webInputOptions('__proto__')).toBeUndefined();
+
+    expect(readToolInputText('{"ref":"e1","text":"hi","submit":true}', typeKeys, undefined, typeOpts)).toEqual({
+      kind: 'object',
+      value: { ref: 'e1', text: 'hi', submit: true },
+    });
+    expect(
+      readToolInputText('{"ref":"e1","text":"hi","press":false,"then":true}', typeKeys, undefined, typeOpts),
+    ).toEqual({
+      kind: 'object',
+      value: JSON.parse('{"ref":"e1","text":"hi","press":false,"then":true}') as Record<string, unknown>,
+    });
+    // String values on those keys still work too.
+    expect(readToolInputText('{"ref":"e1","text":"hi","submit":"Enter"}', typeKeys, undefined, typeOpts)).toEqual({
+      kind: 'object',
+      value: { ref: 'e1', text: 'hi', submit: 'Enter' },
+    });
+    // Booleans remain unreadable on keys not listed in booleans.
+    expect(readToolInputText('{"ref":true,"text":"hi"}', typeKeys, undefined, typeOpts)).toEqual({
+      kind: 'unreadable',
+    });
+    expect(readToolInputText('{"url":true}', FETCH, undefined, webInputOptions('mlx_web__web_fetch'))).toEqual({
+      kind: 'unreadable',
+    });
+
+    // 1-element string arrays on browser_press.
+    expect(readToolInputText('{"key":["Enter"]}', pressKeys, undefined, pressOpts)).toEqual({
+      kind: 'object',
+      value: { key: ['Enter'] },
+    });
+    expect(readToolInputText('{"keys": [ "Tab" ]}', pressKeys, undefined, pressOpts)).toEqual({
+      kind: 'object',
+      value: { keys: ['Tab'] },
+    });
+    expect(readToolInputText('{"press":["Escape"]}', pressKeys, undefined, pressOpts)).toEqual({
+      kind: 'object',
+      value: { press: ['Escape'] },
+    });
+    // Empty, multi-element, non-string, lone-surrogate, or disallowed-key arrays remain unreadable.
+    for (const bad of [
+      '{"key":[]}',
+      '{"key":["Enter","Tab"]}',
+      '{"key":[1]}',
+      '{"key":[true]}',
+      '{"key":["\\ud800"]}',
+      '{"key":[["Enter"]]}',
+      '{"key":null}',
+    ]) {
+      expect([bad, readToolInputText(bad, pressKeys, undefined, pressOpts).kind]).toEqual([bad, 'unreadable']);
+    }
+    expect(readToolInputText('{"url":["https://a.example/"]}', FETCH)).toEqual({ kind: 'unreadable' });
+
+    // Malformed arrays / booleans are still not-object.
+    for (const malformed of [
+      '{"key":["Enter",]}',
+      '{"key":["Enter"',
+      '{"key":[Enter]}',
+      '{"ref":"e1","submit":tru}',
+      '{"ref":"e1","submit":fals}',
+    ]) {
+      expect([
+        malformed,
+        readToolInputText(
+          malformed,
+          malformed.includes('submit') ? typeKeys : pressKeys,
+          undefined,
+          malformed.includes('submit') ? typeOpts : pressOpts,
+        ).kind,
+      ]).toEqual([malformed, 'not-object']);
+    }
+
+    // Step count stays O(n) on deeply nested arrays even when singleStringArrays is enabled.
+    const steps: ReadSteps = { count: 0 };
+    const deep = `{"key": ${'['.repeat(4_000)}${']'.repeat(4_000)}}`;
+    expect(readToolInputText(deep, pressKeys, steps, pressOpts).kind).toBe('unreadable');
+    expect(steps.count).toBeLessThanOrEqual(deep.length + 2);
   });
 });

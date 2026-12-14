@@ -27,12 +27,13 @@ import { BROWSER } from '../lib/browser-strings';
 import {
   type BrowserEntry,
   browserCallOf,
+  browserDetail,
+  browserErrorDetail,
   browserPageHost,
   browserTitle,
   type BrowserVerb,
   browserVerb,
   quietText,
-  typedDetail,
 } from '../lib/browser-tools';
 import { CHAT, fill } from '../lib/chat-strings';
 import type { ChatMode, LiveActivity, TaskLive } from '../lib/chat-types';
@@ -462,7 +463,7 @@ export function BrowserRow(props: {
   let status: ToolStatus = mapped.status;
   let statusText: string | undefined;
   let name: string = done;
-  let detail: string | undefined = verb === 'type' ? typedDetail(browser) : undefined;
+  let detail: string | undefined = browserDetail(browser);
   const output = entry.output !== undefined && entry.output !== '' ? entry.output : null;
   let body: ReactNode =
     output === null ? undefined : (
@@ -503,7 +504,7 @@ export function BrowserRow(props: {
   } else if (result?.kind === 'error' || mapped.status === 'failed' || mapped.status === 'other') {
     status = 'failed';
     name = failed;
-    detail = result?.kind === 'error' ? (result.reason ?? undefined) : undefined;
+    detail = result?.kind === 'error' ? browserErrorDetail(result) : undefined;
   } else if (result?.kind === 'shot' && entry.pictures !== undefined && entry.pictures.length > 0) {
     body = <PictureStrip call={entry.id} pictures={entry.pictures} path={title ?? result.url} />;
   }

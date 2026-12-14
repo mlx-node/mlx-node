@@ -3999,7 +3999,12 @@ function helperStep(session, h, toolCallId) {
     startedAt,
     address: h.address === false ? null : `addr-${child}`,
     own: null,
-    cancel: () => finish('cancelled', false),
+    cancel: () => {
+      if (h.cancelEndOn === undefined) return finish('cancelled', false);
+      void gateOpens(h.cancelEndOn).then((open) => {
+        if (open && helpers.has(child)) finish('cancelled', false);
+      });
+    },
   };
   helpers.set(child, held);
   session.lastHelper = child;

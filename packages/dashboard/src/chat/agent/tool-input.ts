@@ -48,6 +48,24 @@ export function webInputKeys(toolName: string): readonly string[] {
   return Object.hasOwn(WEB_INPUT_KEYS, toolName) ? WEB_INPUT_KEYS[toolName as keyof typeof WEB_INPUT_KEYS] : [];
 }
 
+/** Extra value shapes allowed for named keys in a JSON tool input text, beyond strings and finite numbers. */
+export interface ToolInputOptions {
+  /** Keys whose value may also be a JSON boolean (`true` or `false`). */
+  booleans?: readonly string[];
+  /** Keys whose value may also be a 1-element array holding a single string (`["Enter"]`). */
+  singleStringArrays?: readonly string[];
+}
+
+const WEB_INPUT_OPTIONS: Readonly<Record<string, ToolInputOptions>> = {
+  mlx_browser__browser_type: { booleans: ['press', 'submit', 'then'] },
+  mlx_browser__browser_press: { singleStringArrays: ['key', 'keys', 'press'] },
+};
+
+/** Extra value shapes a tool name accepts in a text input, or undefined when only strings and finite numbers apply. */
+export function webInputOptions(toolName: string): ToolInputOptions | undefined {
+  return Object.hasOwn(WEB_INPUT_OPTIONS, toolName) ? WEB_INPUT_OPTIONS[toolName] : undefined;
+}
+
 /** A longer text is not read. */
 export const TOOL_INPUT_TEXT_MAX = 8192;
 
@@ -228,8 +246,7 @@ class Reader {
   }
 
   /** Any JSON value, with no recursion: the open objects and arrays are a stack of their closing characters. */
-  value(): boolean {
-    const open: number[] = [];
+  value(open: number[] = []): boolean {
     for (;;) {
       this.space();
       const c = this.at();
@@ -279,6 +296,7 @@ export function readToolInputText(
   text: string,
   keys: readonly string[],
   steps: ReadSteps = { count: 0 },
+  options?: ToolInputOptions,
 ): ToolInputText {
   let first = 0;
   while (first < text.length && (isJsonSpace(text.charCodeAt(first)) || text.charCodeAt(first) === 0xfeff)) {
@@ -321,7 +339,7 @@ export function readToolInputText(
       r.step();
       r.space();
       const c = r.at();
-      let item: string | number | null = null;
+      let item: string | number | boolean | [string] | null = null;
       if (c === QUOTE) {
         r.step();
         item = r.string();
@@ -329,6 +347,39 @@ export function readToolInputText(
       } else if (c === MINUS || isDigit(c)) {
         item = r.number();
         if (item === null) return NOT_OBJECT;
+      } else if (c === 0x74 && fresh && options?.booleans?.includes(key) === true) {
+        if (!r.word('true')) return NOT_OBJECT;
+        item = true;
+      } else if (c === 0x66 && fresh && options?.booleans?.includes(key) === true) {
+        if (!r.word('false')) return NOT_OBJECT;
+        item = false;
+      } else if (c === OPEN_BRACKET && fresh && options?.singleStringArrays?.includes(key) === true) {
+        r.step();
+        r.space();
+        const elemStart = r.at();
+        if (elemStart === CLOSE_BRACKET) {
+          r.step();
+          r.odd = true;
+        } else if (elemStart === QUOTE) {
+          r.step();
+          const elem = r.string();
+          if (elem === null) return NOT_OBJECT;
+          r.space();
+          const afterElem = r.at();
+          if (afterElem === CLOSE_BRACKET) {
+            r.step();
+            item = [elem];
+          } else if (afterElem === COMMA) {
+            r.step();
+            r.odd = true;
+            if (!r.value([CLOSE_BRACKET])) return NOT_OBJECT;
+          } else {
+            return NOT_OBJECT;
+          }
+        } else {
+          r.odd = true;
+          if (!r.value([CLOSE_BRACKET])) return NOT_OBJECT;
+        }
       } else {
         if (!r.value()) return NOT_OBJECT;
         r.odd = true;

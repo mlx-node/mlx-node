@@ -21,6 +21,7 @@ import {
 } from './browser-result-text';
 import { BROWSER } from './browser-strings';
 import { fill } from './chat-strings';
+import { formatNumber } from './format';
 import type { TranscriptEntry } from './types';
 import { displayHost, httpUrl, oneLine } from './web-tools';
 
@@ -181,19 +182,56 @@ export function typedDetail(browser: BrowserEntry): string | undefined {
   return n === 1 ? BROWSER.oneCharacter : fill(BROWSER.characters, { n });
 }
 
+/** Extra detail on a browser row: character count on type, find/offset on snapshot/read, direction on scroll. */
+export function browserDetail(browser: BrowserEntry): string | undefined {
+  const verb = browserVerb(browser);
+  if (verb === 'type') return typedDetail(browser);
+  if (verb === 'read') {
+    const call = browser.call;
+    if (call?.tool !== 'browser_snapshot' && call?.tool !== 'browser_read') return undefined;
+    const parts: string[] = [];
+    if (call.find !== null) parts.push(fill(BROWSER.detail.find, { words: oneLine(call.find) }));
+    if (call.offset > 0) parts.push(fill(BROWSER.detail.offset, { n: formatNumber(call.offset) }));
+    return parts.length > 0 ? parts.join(' · ') : undefined;
+  }
+  if (verb === 'scroll') {
+    const direction =
+      browser.did?.kind === 'scrolled'
+        ? browser.did.direction
+        : browser.call?.tool === 'browser_scroll'
+          ? browser.call.direction
+          : null;
+    return direction === null ? undefined : BROWSER.detail.scroll[direction];
+  }
+  return undefined;
+}
+
 /** Codes of calls that did not act because of the user, the app's rules or the window: a quiet row, never red. */
 export type QuietCode = keyof typeof BROWSER.quiet;
+export type BrowserErrorDetailCode = Exclude<BrowserErrorCode, QuietCode>;
+
+const REMOTE_WINDOW_REASON = 'the window shows another computer';
+const ERROR_TEXT: Readonly<Record<BrowserErrorDetailCode, string>> = BROWSER.errors;
 
 function quietCode(code: BrowserErrorCode): QuietCode | null {
   return Object.hasOwn(BROWSER.quiet, code) ? (code as QuietCode) : null;
 }
 
-/** A quiet row's words, or null for a call that is not quiet; a call its tab's close stopped says so. */
+/** A quiet row's words, or null for a call that is not quiet; a call its tab's close or remote mode stopped says so. */
 export function quietText(result: BrowserResult | null): string | null {
   if (result?.kind !== 'error') return null;
   const code = quietCode(result.code);
   if (code === null) return null;
-  return code === 'stopped' && result.reason === TAB_CLOSED_REASON ? BROWSER.closedTab : BROWSER.quiet[code];
+  if (code === 'stopped' && result.reason === TAB_CLOSED_REASON) return BROWSER.closedTab;
+  if (code === 'no-window' && result.reason === REMOTE_WINDOW_REASON) return BROWSER.quietRemote;
+  return BROWSER.quiet[code];
+}
+
+/** Detail text for a non-quiet browser error: `reason` when given, else the fixed text for `code`. */
+export function browserErrorDetail(result: Extract<BrowserResult, { kind: 'error' }>): string {
+  if (result.reason !== null) return result.reason;
+  if (Object.hasOwn(ERROR_TEXT, result.code)) return ERROR_TEXT[result.code as BrowserErrorDetailCode];
+  return BROWSER.errors['browser-error'];
 }
 
 const [ACT_DENIED_START = '', ACT_DENIED_END = ''] = BROWSER.deniedNote.act.split('{host}');

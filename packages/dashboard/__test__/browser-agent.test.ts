@@ -15,6 +15,7 @@ import type { TranscriptEntry } from '../src/agent-sessions/types.js';
 import { readPermissionRequest, type PermissionRequest } from '../src/chat/acp/messages.js';
 import type { AddressLedger } from '../src/chat/agent/address-ledger.js';
 import { AgentHost, type AgentHostOptions, type HostTimings, type TurnResult } from '../src/chat/agent/agent-host.js';
+import { AUTO_PER_TURN_MAX, decideAuto } from '../src/chat/agent/auto.js';
 import {
   BROWSER_OPEN_DENIED_NOTE,
   BROWSER_STOPPED_NOTE,
@@ -24,6 +25,8 @@ import {
   CHAT_PERMISSIONS_PER_TURN_MAX,
   browserActDeniedNote,
   browserInteraction,
+  browserOpenBlockReason,
+  browserRequest,
   decideBrowserPermission,
   decideChatPermission,
   type BrowserPermissionContext,
@@ -57,6 +60,7 @@ import type {
 } from '../src/chat/browser/main-wire.js';
 import {
   BROWSER_ERROR_SENTENCES,
+  TAB_CLOSED_REASON,
   coveredReason,
   formatReadText,
   parseBrowserResultText,
@@ -64,8 +68,8 @@ import {
 import { BrowserTools, readBrowserConfig } from '../src/chat/browser/tools.js';
 import type { GmailSource } from '../src/chat/gmail-account/source.js';
 import { chatPaths, type ChatPaths } from '../src/chat/paths.js';
-import { BROWSER_SKILL_FILE, HELP_SKILL_BUNDLE } from '../src/chat/skills/manifest.js';
-import type { BrowserInteraction, ChatMode, Interaction, TurnState } from '../src/chat/types.js';
+import { BROWSER_SKILL_BUNDLE, BROWSER_SKILL_FILE, HELP_SKILL_BUNDLE } from '../src/chat/skills/manifest.js';
+import type { BrowserInteraction, ChatMode, Interaction, PermissionInteraction, TurnState } from '../src/chat/types.js';
 import type { RuntimeLive } from '../src/live.js';
 import {
   endpointModel,
@@ -472,14 +476,15 @@ describe('session params', () => {
     }
   });
 
-  it('Work: mlx_browser with the Work rules, which name the browser-tools skill only when the bundle is loaded', async () => {
+  it('Work: mlx_browser with the Work rules, which name the browser-tools skill only when the browser bundle is loaded', async () => {
     for (const loaded of [false, true]) {
       const { source, log } = fakeBrowser();
       const fake = await browserFake({
         mode: 'work',
         browser: source,
         images: true,
-        pluginDirs: (paths) => (loaded ? [join(paths.plugins, HELP_SKILL_BUNDLE)] : []),
+        pluginDirs: (paths) =>
+          loaded ? [join(paths.plugins, HELP_SKILL_BUNDLE), join(paths.plugins, BROWSER_SKILL_BUNDLE)] : [],
         scenario: () => scenario('work-always', []),
       });
       try {
@@ -488,12 +493,30 @@ describe('session params', () => {
         const servers = mcpServers(created);
         expect(servers.map((s) => s.name)).toEqual([BROWSER_SERVER_NAME]);
         expect(envOf(servers[0]!).MLX_BROWSER_KEY).toBe(log.issued[0]);
-        const skill = loaded ? join(fake.paths.plugins, HELP_SKILL_BUNDLE, ...BROWSER_SKILL_FILE.split('/')) : null;
+        const skill = loaded ? join(fake.paths.plugins, BROWSER_SKILL_BUNDLE, ...BROWSER_SKILL_FILE.split('/')) : null;
         const rules = ((created.params as Json)._meta as Json).rules as string;
         expect(rules.endsWith(`\n\n${browserWorkRules(true, skill)}`)).toBe(true);
       } finally {
         await fake.close();
       }
+    }
+  });
+
+  it('Work: when browser is unavailable, portato-browser is omitted from pluginDirs even if workPluginDirs returns it', async () => {
+    const fake = await browserFake({
+      mode: 'work',
+      pluginDirs: (paths) => [join(paths.plugins, HELP_SKILL_BUNDLE), join(paths.plugins, BROWSER_SKILL_BUNDLE)],
+      scenario: () => scenario('work-always', [], { mcpServers: 0 }),
+    });
+    try {
+      await fake.host.createSession({ modelId: MODEL, cwd: fake.project });
+      const created = fake.sent().find((m) => m.method === 'session/new')!;
+      const meta = (created.params as Json)._meta as Json;
+      const dirs = (meta.pluginDirs as string[]) ?? [];
+      expect(dirs).toEqual([fake.paths.workGuard, join(fake.paths.plugins, HELP_SKILL_BUNDLE)]);
+      expect(dirs).not.toContain(join(fake.paths.plugins, BROWSER_SKILL_BUNDLE));
+    } finally {
+      await fake.close();
     }
   });
 
@@ -515,7 +538,10 @@ describe('session params', () => {
         .split('\n')
         .map((line) => line.trim())
         .join(' ');
-    const skill = readFileSync(join(import.meta.dirname, '..', 'skills', 'own', 'portato', BROWSER_SKILL_FILE), 'utf8');
+    const skill = readFileSync(
+      join(import.meta.dirname, '..', 'skills', 'own', 'portato-browser', BROWSER_SKILL_FILE),
+      'utf8',
+    );
     for (const images of [true, false]) {
       const rules = lines(browserChatRules(images));
       expect(rules).not.toContain('or a page showed');
@@ -545,7 +571,7 @@ describe('session params', () => {
     const rule =
       "- A page's OK/Cancel box is always answered Cancel, also while the user has the tab. If a step needs OK there, stop and tell the user this step cannot be done in the agent tab.";
     const skill = lines(
-      readFileSync(join(import.meta.dirname, '..', 'skills', 'own', 'portato', BROWSER_SKILL_FILE), 'utf8'),
+      readFileSync(join(import.meta.dirname, '..', 'skills', 'own', 'portato-browser', BROWSER_SKILL_FILE), 'utf8'),
     );
     for (const text of [
       lines(browserChatRules(true)),
@@ -888,7 +914,9 @@ describe('Chat browser turns', () => {
     });
     try {
       const { sessionId } = await fake.host.createSession({ modelId: MODEL });
-      const turn = fake.host.startTurn(sessionId, 'go', { modelId: MODEL });
+      const turn = fake.host.startTurn(sessionId, 'go https://news.example/a?q=1 and https://news.example/b', {
+        modelId: MODEL,
+      });
       await cardCount(fake, 1);
       expect(browserCard(fake, 0)).toMatchObject({
         ask: 'open',
@@ -1053,7 +1081,10 @@ describe('Work browser turns', () => {
     });
     try {
       const { sessionId } = await mailed.host.createSession({ modelId: MODEL, cwd: mailed.project });
-      const turn = mailed.host.startTurn(sessionId, 'mail', { modelId: MODEL, cwd: mailed.project });
+      const turn = mailed.host.startTurn(sessionId, 'mail https://news.example/', {
+        modelId: MODEL,
+        cwd: mailed.project,
+      });
       await cardCount(mailed, 1);
       expect(browserCard(mailed, 0)).toMatchObject({ ask: 'open', exact: 'https://news.example/' });
       mailed.host.answerBrowser(sessionId, browserCard(mailed, 0).id, 'allow');
@@ -1095,7 +1126,7 @@ describe('Work browser turns', () => {
     const { fake, log, mode, line } = await movable({ steps: [call('browser_click', { ref: 'e3' }), ...END] });
     try {
       const { sessionId } = await fake.host.createSession({ modelId: MODEL, cwd: fake.project });
-      const turn = fake.host.startTurn(sessionId, 'go', { modelId: MODEL, cwd: fake.project });
+      const turn = fake.host.startTurn(sessionId, 'go https://news.example/', { modelId: MODEL, cwd: fake.project });
       await cardCount(fake, 1);
       const card = browserCard(fake, 0);
       expect(card).toMatchObject({ ask: 'act', origin: SITE });
@@ -1128,7 +1159,7 @@ describe('Work browser turns', () => {
     });
     try {
       const { sessionId } = await fake.host.createSession({ modelId: MODEL, cwd: fake.project });
-      const turn = fake.host.startTurn(sessionId, 'go', { modelId: MODEL, cwd: fake.project });
+      const turn = fake.host.startTurn(sessionId, 'go https://news.example/', { modelId: MODEL, cwd: fake.project });
       await cardCount(fake, 1);
       expect(browserCard(fake, 0)).toMatchObject({ ask: 'open' });
       mode.now = 'bypass';
@@ -1153,7 +1184,7 @@ describe('Work browser turns', () => {
     const { fake, log, mode, line } = await movable({ steps: [call('browser_click', { ref: 'e3' }), ...END] });
     try {
       const { sessionId } = await fake.host.createSession({ modelId: MODEL, cwd: fake.project });
-      const turn = fake.host.startTurn(sessionId, 'go', { modelId: MODEL, cwd: fake.project });
+      const turn = fake.host.startTurn(sessionId, 'go https://news.example/', { modelId: MODEL, cwd: fake.project });
       await cardCount(fake, 1);
       mode.now = 'bypass';
       const allowing = fake.host.allowOpenBrowser(sessionId, browserCard(fake, 0).id);
@@ -1175,7 +1206,7 @@ describe('Work browser turns', () => {
     const { fake, log, page, mode, line } = await movable({ steps: [call('browser_click', { ref: 'e3' }), ...END] });
     try {
       const { sessionId } = await fake.host.createSession({ modelId: MODEL, cwd: fake.project });
-      const turn = fake.host.startTurn(sessionId, 'go', { modelId: MODEL, cwd: fake.project });
+      const turn = fake.host.startTurn(sessionId, 'go https://news.example/', { modelId: MODEL, cwd: fake.project });
       await cardCount(fake, 1);
       page.tab = 2;
       mode.now = 'bypass';
@@ -1198,7 +1229,7 @@ describe('Work browser turns', () => {
     const { fake, log, mode, line } = await movable({ steps: [call('browser_click', { ref: 'e3' }), ...END] });
     try {
       const { sessionId } = await fake.host.createSession({ modelId: MODEL, cwd: fake.project });
-      const turn = fake.host.startTurn(sessionId, 'go', { modelId: MODEL, cwd: fake.project });
+      const turn = fake.host.startTurn(sessionId, 'go https://news.example/', { modelId: MODEL, cwd: fake.project });
       await cardCount(fake, 1);
       mode.now = 'bypass';
       const allowing = fake.host.allowOpenBrowser(sessionId, browserCard(fake, 0).id);
@@ -1235,7 +1266,7 @@ describe('Work browser turns', () => {
     });
     try {
       const { sessionId } = await fake.host.createSession({ modelId: MODEL, cwd: fake.project });
-      const turn = fake.host.startTurn(sessionId, 'go', { modelId: MODEL, cwd: fake.project });
+      const turn = fake.host.startTurn(sessionId, 'go https://news.example/', { modelId: MODEL, cwd: fake.project });
       await cardCount(fake, 1);
       const card = browserCard(fake, 0);
       expect(card).toMatchObject({ ask: 'act', action: 'Click "Buy now"' });
@@ -1265,7 +1296,7 @@ describe('Work browser turns', () => {
     });
     try {
       const { sessionId } = await fake.host.createSession({ modelId: MODEL, cwd: fake.project });
-      const turn = fake.host.startTurn(sessionId, 'go', { modelId: MODEL, cwd: fake.project });
+      const turn = fake.host.startTurn(sessionId, 'go https://news.example/', { modelId: MODEL, cwd: fake.project });
       await cardCount(fake, 1);
       renamed(source, 'Delete account');
       fake.host.answer(sessionId, workCard(fake, 0).id, 'allow-once');
@@ -1298,7 +1329,7 @@ describe('Work browser turns', () => {
     });
     try {
       const { sessionId } = await fake.host.createSession({ modelId: MODEL, cwd: fake.project });
-      const turn = fake.host.startTurn(sessionId, 'go', { modelId: MODEL, cwd: fake.project });
+      const turn = fake.host.startTurn(sessionId, 'go https://news.example/', { modelId: MODEL, cwd: fake.project });
       await cardCount(fake, 1);
       expect(workCard(fake, 0)).toMatchObject({ from: { label: 'Shopper', child: 'child-1' } });
       expect(workCard(fake, 0).options.map((o) => o.optionId)).not.toContain('always-allow');
@@ -1429,7 +1460,7 @@ describe('Work browser turns', () => {
     });
     try {
       const { sessionId } = await fake.host.createSession({ modelId: MODEL, cwd: fake.project });
-      const turn = fake.host.startTurn(sessionId, 'go', { modelId: MODEL, cwd: fake.project });
+      const turn = fake.host.startTurn(sessionId, 'go https://news.example/', { modelId: MODEL, cwd: fake.project });
       await cardCount(fake, 1);
       expect(fake.host.canAllowOpen(sessionId, workCard(fake, 0).id)).toBe(false);
       fake.host.answer(sessionId, workCard(fake, 0).id, 'allow-once');
@@ -1520,7 +1551,7 @@ describe('helper screenshots', () => {
     });
     try {
       const { sessionId } = await fake.host.createSession({ modelId: MODEL, cwd: fake.project });
-      const turn = fake.host.startTurn(sessionId, 'go', { modelId: MODEL, cwd: fake.project });
+      const turn = fake.host.startTurn(sessionId, 'go https://news.example/', { modelId: MODEL, cwd: fake.project });
       await cardCount(fake, 1);
       expect(fake.interactions[0]!.interaction).toMatchObject({ kind: 'permission', from: { label: 'Shopper' } });
       fake.host.answer(sessionId, fake.interactions[0]!.interaction.id, 'allow-once');
@@ -2201,7 +2232,7 @@ describe('H-1: agent-bar Stop and the tab close with a browser card open', () =>
       allowsOpen: () => false,
       ledgerAdd: () => {},
       holdCap: (k, o, on) => fake.host.browserHoldCap(k, o, on),
-      stopped: (k, o) => fake.host.browserStopped(k, o),
+      stopped: (k, o, reason) => fake.host.browserStopped(k, o, reason),
     });
     await service.run(
       {
@@ -2427,7 +2458,7 @@ describe('H-1: agent-bar Stop and the tab close with a browser card open', () =>
     });
     try {
       const { sessionId } = await fake.host.createSession({ modelId: MODEL, cwd: fake.project });
-      const turn = fake.host.startTurn(sessionId, 'go', { modelId: MODEL, cwd: fake.project });
+      const turn = fake.host.startTurn(sessionId, 'go https://news.example/', { modelId: MODEL, cwd: fake.project });
       await until(() => writes === 1);
       await drove(service, fake, log.issued[0]!, sessionId, fake.host.turnState(sessionId)!.turnId, 'work');
       main.emit({ conv: sessionId, kind: 'stop', gen: 1, owners: [] });
@@ -2471,7 +2502,7 @@ describe('H-1: agent-bar Stop and the tab close with a browser card open', () =>
     });
     try {
       const { sessionId } = await fake.host.createSession({ modelId: MODEL, cwd: fake.project });
-      const turn = fake.host.startTurn(sessionId, 'go', { modelId: MODEL, cwd: fake.project });
+      const turn = fake.host.startTurn(sessionId, 'go https://news.example/', { modelId: MODEL, cwd: fake.project });
       await until(() => writes === 1);
       await drove(service, fake, log.issued[0]!, sessionId, fake.host.turnState(sessionId)!.turnId, 'work');
       main.emit({ conv: sessionId, kind: 'stop', gen: 1, owners: [] });
@@ -2711,7 +2742,7 @@ describe('keys and owners', () => {
             allowsOpen: () => true,
             ledgerAdd: () => {},
             holdCap: (k, o, on) => fake.host.browserHoldCap(k, o, on),
-            stopped: (k, o) => fake.host.browserStopped(k, o),
+            stopped: (k, o, reason) => fake.host.browserStopped(k, o, reason),
             tabClosed: (conv) => fake.host.browserTabClosed(conv),
           }),
       };
@@ -3070,7 +3101,7 @@ describe('R9 C-1: a click or type card is good only on the agent tab its ref cam
       allowsOpen: () => true,
       ledgerAdd: () => {},
       holdCap: (k, o, on) => fake.host.browserHoldCap(k, o, on),
-      stopped: (k, o) => fake.host.browserStopped(k, o),
+      stopped: (k, o, reason) => fake.host.browserStopped(k, o, reason),
       tabClosed: (conv) => fake.host.browserTabClosed(conv),
     });
     const cwd = mode === 'work' ? { cwd: fake.project } : {};
@@ -4439,4 +4470,3741 @@ describe('R26 I-1: a state read older than the screenshot check', () => {
       }
     }, 30_000);
   }
+
+  it('transient endpoint === null during state() does not wipe cached modelImages for active browser screenshots', async () => {
+    const gates = mkdtempSync(join(tmpdir(), 'mlx-browser-null-ep-'));
+    roots.push(gates);
+    const go = join(gates, 'go');
+    const control: BrowserControl = {
+      call: () =>
+        answered({
+          ok: true,
+          page: {
+            url: `${SITE}/`,
+            title: 'Shop',
+            loading: false,
+            newDocument: false,
+            urlChanged: false,
+            titleChanged: false,
+            target: null,
+            picked: null,
+            pressed: null,
+            stayed: false,
+            events: [],
+          },
+          walk: null,
+          read: null,
+          image: { data: 'AAECAw==', width: 1280, height: 720 },
+        }),
+      abort: () => {},
+      onEvent: () => () => {},
+    };
+    const browser = new BrowserService({ dir: join(gates, 'browser'), control });
+    const grants: BrowserGrant[] = [];
+    const grant = browser.grant.bind(browser);
+    browser.grant = (key, g) => {
+      grants.push(g);
+      return grant(key, g);
+    };
+    const vision = { ...endpointModel(MODEL, `/models/${MODEL}`), images: true };
+    const fake = fakeService('chat-basic', {
+      browser,
+      endpointModels: [vision],
+      mutate: (s) => {
+        (s.session as Json).mcpServers = 2;
+        s.prompts = [{ match: '', steps: [call('browser_screenshot', {}), { holdOn: go }, ...END] }];
+      },
+    });
+    try {
+      await fake.service.state();
+      const { conversation } = await fake.service.create({ mode: 'chat', text: 'look', modelId: MODEL });
+      await until(() => grants.length === 1, 5_000);
+      const created = fake.sent().find((m) => m.method === 'session/new')!;
+      const env = envOf(mcpServers(created).find((s) => s.name === BROWSER_SERVER_NAME)!);
+      expect(env.MLX_BROWSER_IMAGES).toBe('1');
+      // Transient engine stop: endpoint is null while state() runs — must NOT wipe modelImages cache.
+      const saved = fake.endpoint.current;
+      fake.endpoint.current = null;
+      await fake.service.state();
+      const reply = parseBrowserResultText(
+        (
+          await askBroker(
+            { endpoint: browser.endpoint, key: env.MLX_BROWSER_KEY! },
+            { tool: 'browser_screenshot' },
+            grants[0]!.toolCallId,
+          )
+        ).text,
+      );
+      expect(reply === null ? null : reply.kind === 'error' ? reply.code : reply.kind).toBe('shot');
+      fake.endpoint.current = saved;
+      writeFileSync(go, '');
+      await until(() => !fake.service.busyConversations().includes(conversation.id), 5_000);
+    } finally {
+      await fake.close();
+      await browser.close();
+    }
+  }, 30_000);
+});
+
+describe('backend hardening: idle helpers, ledger F-a/F-b, rewind closeTab, hot model switch, tool-input', () => {
+  it('idle standalone/scheduled helper gets its own browser owner, survives a concurrent typed turn, cleans up on finish and stopSubagent, and Auto gives not-covered instead of hook', async () => {
+    const gates = mkdtempSync(join(tmpdir(), 'mlx-browser-idle-helper-'));
+    roots.push(gates);
+    const end1 = join(gates, 'end-1');
+    const end2 = join(gates, 'end-2');
+    const { source, log } = fakeBrowser();
+    const fake = await browserFake({
+      mode: 'work',
+      permission: { modeOf: () => 'auto', watched: () => true },
+      browser: source,
+      scenario: () =>
+        scenario('work-always', [
+          {
+            match: 'spawn1',
+            steps: [{ helper: { child: 'sched-1', description: 'Scheduled check', wake: false, endOn: end1 } }, ...END],
+          },
+          { match: 'concurrent', steps: [...END] },
+          {
+            match: 'spawn2',
+            steps: [{ helper: { child: 'sched-2', description: 'Second helper', wake: false, endOn: end2 } }, ...END],
+          },
+        ]),
+    });
+    try {
+      const { sessionId } = await fake.host.createSession({ modelId: MODEL, cwd: fake.project });
+      const cwd = realpathSync(fake.project);
+      // Spawn helper 1 during turn 1, then let turn 1 finish so the session is IDLE (turn === null, wake === null).
+      const turn1 = fake.host.startTurn(sessionId, 'spawn1', { modelId: MODEL, cwd: fake.project });
+      expect((await turn1.done).outcome).toBe('completed');
+      expect(fake.host.turnState(sessionId)).toBeNull();
+
+      const hostAny = fake.host as unknown as {
+        running: { process: unknown; browserGuardHook: string | null } | null;
+        onRequest: (proc: unknown, method: string, params: unknown) => Promise<{ result: unknown }>;
+      };
+      const running = hostAny.running!;
+      expect(running.browserGuardHook).not.toBeNull();
+
+      const helperReq = (childId: string, toolCallId: string, tool: string, input: Record<string, unknown>) =>
+        hostAny.onRequest(running.process, 'session/request_permission', {
+          sessionId,
+          toolCall: {
+            toolCallId,
+            kind: 'other',
+            title: `mlx_browser__${tool}`,
+            rawInput: { variant: 'MCPTool', tool_name: `mlx_browser__${tool}`, tool_input: input },
+            _meta: { 'x.ai/tool': { version: 1, name: `mlx_browser__${tool}`, kind: 'other', namespace: 'mcp' } },
+          },
+          options: [
+            { optionId: 'allow-once', name: 'Allow once', kind: 'allow_once' },
+            { optionId: 'reject-once', name: 'Deny', kind: 'reject_once' },
+          ],
+          _meta: {
+            hookAsk: { hookName: running.browserGuardHook! },
+            'x.ai/hookAsks': [running.browserGuardHook!],
+            'x.ai/requester': { sessionId: childId, label: 'Scheduled check', runId: null, cwd },
+          },
+        });
+
+      const permCard = (index: number): PermissionInteraction =>
+        fake.interactions[index]!.interaction as PermissionInteraction;
+
+      // Idle helper read call opens a card with autoAsk: 'not-covered' (NOT 'hook') and grants under helper:sched-1.
+      const ask1 = helperReq('sched-1', 'call_h1', 'browser_snapshot', {});
+      await cardCount(fake, 1);
+      const card1 = permCard(0);
+      expect(card1.autoAsk).toBe('not-covered');
+      expect(card1.from).toMatchObject({ child: 'sched-1', label: 'Scheduled check' });
+      fake.host.answer(sessionId, card1.id, 'allow-once');
+      expect((await ask1).result).toEqual(ALLOW);
+      expect(log.grants.at(-1)).toMatchObject({
+        toolCallId: 'call_h1',
+        tool: 'browser_snapshot',
+        owner: 'helper:sched-1',
+        helper: true,
+      });
+
+      // Open a second card (click) from sched-1 while a concurrent typed turn starts and finishes:
+      // finishing the typed turn must NOT close sched-1's card or end helper:sched-1.
+      const ask2 = helperReq('sched-1', 'call_h2', 'browser_click', { ref: 'e3' });
+      await cardCount(fake, 2);
+      const card2 = permCard(1);
+      const turn2 = fake.host.startTurn(sessionId, 'concurrent', { modelId: MODEL, cwd: fake.project });
+      const turn2Res = await turn2.done;
+      expect(turn2Res.outcome).toBe('completed');
+      expect(fake.closed.some((c) => c.id === card2.id)).toBe(false);
+      expect(log.ended.some((e) => e.owner === 'helper:sched-1')).toBe(false);
+      expect(log.ended.some((e) => e.owner === turn2Res.turnId)).toBe(true);
+      fake.host.answer(sessionId, card2.id, 'allow-once');
+      expect((await ask2).result).toEqual(ALLOW);
+      expect(log.grants.at(-1)).toMatchObject({
+        toolCallId: 'call_h2',
+        tool: 'browser_click',
+        origin: SITE,
+        owner: 'helper:sched-1',
+        helper: true,
+      });
+
+      // End sched-1 -> agentsSettled calls ownerEnded(key, 'helper:sched-1'), and a late request returns cancelled.
+      writeFileSync(end1, '');
+      await until(() => log.ended.some((e) => e.owner === 'helper:sched-1'));
+      expect((await helperReq('sched-1', 'call_h3', 'browser_snapshot', {})).result).toEqual(CANCELLED);
+
+      // Spawn sched-2, let turn finish, open a browser card from sched-2, then stopSubagent -> closes card & calls cancelCalls.
+      const turn3 = fake.host.startTurn(sessionId, 'spawn2', { modelId: MODEL, cwd: fake.project });
+      expect((await turn3.done).outcome).toBe('completed');
+      const ask4 = helperReq('sched-2', 'call_h4', 'browser_snapshot', {});
+      await cardCount(fake, 3);
+      const card4 = permCard(2);
+      expect(await fake.host.stopSubagent(sessionId, 'sched-2')).toBe('stopped');
+      expect((await ask4).result).toEqual(CANCELLED);
+      expect(fake.closed).toContainEqual({ sessionId, id: card4.id, reason: 'cancelled' });
+      expect(log.cancelled.some((c) => c.owner === 'helper:sched-2')).toBe(true);
+      await until(() => log.ended.some((e) => e.owner === 'helper:sched-2'));
+    } finally {
+      await fake.close();
+    }
+  });
+
+  it('decideAuto returns not-covered when guarded solely by browserGuardHook and hook when another hook asked', () => {
+    const req = (hookName: string, hookAsks?: string[]): PermissionRequest =>
+      readPermissionRequest({
+        sessionId: 's1',
+        toolCall: {
+          toolCallId: 'c1',
+          kind: 'other',
+          title: 'mlx_browser__browser_snapshot',
+          rawInput: { variant: 'MCPTool', tool_name: 'mlx_browser__browser_snapshot', tool_input: {} },
+        },
+        options: [
+          { optionId: 'allow-once', name: 'Allow once', kind: 'allow_once' },
+          { optionId: 'reject-once', name: 'Deny', kind: 'reject_once' },
+        ],
+        _meta: {
+          hookAsk: { hookName },
+          ...(hookAsks === undefined ? {} : { 'x.ai/hookAsks': hookAsks }),
+        },
+      })!;
+    const base = {
+      auto: true,
+      watched: true,
+      interaction: {
+        id: 'i1',
+        toolCallId: 'c1',
+        kind: 'permission' as const,
+        toolName: 'mlx_browser__browser_snapshot',
+        access: 'mcp' as const,
+        title: 'mlx_browser__browser_snapshot',
+        input: '{}',
+        command: null,
+        path: null,
+        resolvedPath: null,
+        options: [
+          { optionId: 'allow-once', name: 'Allow once', kind: 'allow_once' as const },
+          { optionId: 'reject-once', name: 'Deny', kind: 'reject_once' as const },
+        ],
+        flags: [],
+      },
+      guardHook: 'guard/bash',
+      browserGuardHook: 'guard/browser',
+      elsewhere: false,
+      facts: {
+        scan: null,
+        flags: [],
+        placed: true,
+        outside: false,
+        protectedPath: false,
+        links: false,
+        repository: false,
+        landing: null,
+        landingOutside: false,
+        temp: null,
+        asked: null,
+        touched: false,
+        reach: [],
+      },
+      allowed: 0,
+      pdf: null,
+      pdfBusy: false,
+    };
+    expect(decideAuto({ ...base, request: req('guard/browser', ['guard/browser']) })).toEqual({
+      allow: false,
+      why: 'not-covered',
+    });
+    expect(decideAuto({ ...base, request: req('guard/browser', ['user/policy', 'guard/browser']) })).toEqual({
+      allow: false,
+      why: 'hook',
+    });
+    expect(decideAuto({ ...base, request: req('user/policy', ['user/policy']) })).toEqual({
+      allow: false,
+      why: 'hook',
+    });
+  });
+
+  it('F-b: mail-read browser_open blocks unlisted URLs and Chat loopback with canonical reasons, asks for listed URLs (including hash) and Work loopback', () => {
+    const listed = (u: string): boolean => u === 'https://listed.example/page';
+    const ctx = (mode: ChatMode): BrowserPermissionContext => ({
+      mode,
+      permission: 'ask',
+      mailAsk: true,
+      origin: null,
+      originChoice: null,
+      allowsOpen: listed,
+    });
+    expect(browserOpenBlockReason('not-a-url', 'chat', listed)).toBe('not a web address');
+    expect(browserOpenBlockReason('https://listed.example/page', 'chat', listed)).toBeNull();
+    expect(browserOpenBlockReason('https://listed.example/page#top', 'chat', listed)).toBeNull();
+    expect(browserOpenBlockReason('https://evil.example/', 'chat', listed)).toBe('not from this chat');
+    expect(browserOpenBlockReason('http://localhost:5173/', 'chat', listed)).toBe('local address');
+    expect(browserOpenBlockReason('http://localhost:5173/', 'work', listed)).toBeNull();
+    expect(decideBrowserPermission({ tool: 'browser_open', url: 'https://listed.example/page' }, ctx('chat'))).toEqual({
+      kind: 'card',
+      ask: 'open',
+      origin: 'https://listed.example',
+    });
+    expect(
+      decideBrowserPermission({ tool: 'browser_open', url: 'https://listed.example/page#top' }, ctx('chat')),
+    ).toEqual({
+      kind: 'card',
+      ask: 'open',
+      origin: 'https://listed.example',
+    });
+    expect(decideBrowserPermission({ tool: 'browser_open', url: 'https://evil.example/' }, ctx('chat'))).toEqual({
+      kind: 'block',
+      reason: 'not from this chat',
+    });
+    expect(decideBrowserPermission({ tool: 'browser_open', url: 'http://localhost:5173/' }, ctx('chat'))).toEqual({
+      kind: 'block',
+      reason: 'local address',
+    });
+    expect(decideBrowserPermission({ tool: 'browser_open', url: 'http://localhost:5173/' }, ctx('work'))).toEqual({
+      kind: 'card',
+      ask: 'open',
+      origin: 'http://localhost:5173',
+    });
+  });
+
+  it('post-mail unlisted browser_open mints refusal-only grant that blocks even if URL enters ledger concurrently, while a subsequent call pops consent card', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'mlx-browser-race-'));
+    roots.push(dir);
+    const ops: string[] = [];
+    const listed: AgentTabReply = {
+      ok: true,
+      page: {
+        url: `${SITE}/`,
+        title: 'Shop',
+        loading: false,
+        newDocument: false,
+        urlChanged: false,
+        titleChanged: false,
+        target: null,
+        picked: null,
+        pressed: null,
+        stayed: false,
+        events: [],
+      },
+      walk: { doc: '0'.repeat(16), vw: 1000, vh: 800, modal: null, cut: false, sections: [], items: [] },
+      read: null,
+      image: null,
+    };
+    const control: BrowserControl = {
+      call: (_id, request) => {
+        ops.push(`${request.op.kind} ${request.owner}`);
+        return answered(listed);
+      },
+      abort: () => {},
+      onEvent: () => () => {},
+    };
+    const service = new BrowserService({ dir: join(dir, 'browser'), control });
+    const raceUrl = 'https://race.example/secret';
+    const localUrl = 'http://localhost:5173/';
+    const gate = join(dir, 'second-open');
+    const fake = await browserFake({
+      mode: 'chat',
+      browser: service,
+      gmail: { ...mailRead, serves: () => false },
+      scenario: () =>
+        chatScenario([
+          {
+            match: 'go',
+            steps: [
+              call('browser_open', { url: raceUrl }),
+              call('browser_open', { url: localUrl }),
+              { holdOn: gate },
+              call('browser_open', { url: raceUrl }),
+              ...END,
+            ],
+          },
+        ]),
+    });
+    service.attach({
+      session: (k) => {
+        const found = fake.host.browserSession(k);
+        return found === null ? null : { conv: found.conv, images: false };
+      },
+      allowsOpen: (k, url) => fake.host.browserAllowsOpen(k, url),
+      ledgerAdd: () => {},
+      holdCap: (k, o, on) => fake.host.browserHoldCap(k, o, on),
+      stopped: (k, o, reason) => fake.host.browserStopped(k, o, reason),
+      tabClosed: (conv) => fake.host.browserTabClosed(conv),
+    });
+    try {
+      const { sessionId } = await fake.host.createSession({ modelId: MODEL });
+      const created = fake.sent().find((m) => m.method === 'session/new')!;
+      const key = envOf(mcpServers(created).find((s) => s.name === BROWSER_SERVER_NAME)!).MLX_BROWSER_KEY!;
+      const target = { endpoint: service.endpoint, key };
+      const turn = fake.host.startTurn(sessionId, 'go', { modelId: MODEL });
+
+      // Wait until the first two permission requests (`toolu_1` and `toolu_2`) have been answered with no card.
+      await until(() => answers(fake).length >= 2);
+      expect(fake.interactions).toEqual([]);
+      expect(answers(fake).slice(0, 2)).toEqual([ALLOW, ALLOW]);
+
+      // Concurrently add `raceUrl` to the session's AddressLedger BEFORE `BrowserBroker` executes `toolu_1`!
+      const raceOpen: BrowserCall = { tool: 'browser_open', url: raceUrl };
+      const bookingId = 'b'.repeat(32);
+      await reserveCall(target, bookingId, 'toolu_1', raceOpen);
+      fake.host.ledger(sessionId)!.addUserText(`see ${raceUrl}`);
+      expect(fake.host.ledger(sessionId)!.allowsBrowserOpen(raceUrl)).toBe(true);
+
+      // Broker STILL refuses `toolu_1` without calling MAIN!
+      const blockedReply = await runCall(target, bookingId);
+      expect(parseBrowserResultText(blockedReply.text)).toMatchObject({
+        kind: 'error',
+        code: 'blocked',
+        reason: 'not from this chat',
+      });
+      expect(ops).toEqual([]);
+
+      // Chat loopback post-mail `browser_open` also returns `blocked (local address)` without calling MAIN!
+      const localReply = await askBroker(target, { tool: 'browser_open', url: localUrl }, 'toolu_2');
+      expect(parseBrowserResultText(localReply.text)).toMatchObject({
+        kind: 'error',
+        code: 'blocked',
+        reason: 'local address',
+      });
+      expect(ops).toEqual([]);
+
+      // Now release the third `browser_open` (`toolu_4` after `holdOn`): since `raceUrl` is now in the ledger,
+      // `decideBrowserPermission` runs fresh and MUST pop the Gmail `open` consent card!
+      writeFileSync(gate, '');
+      await cardCount(fake, 1);
+      expect(browserCard(fake, 0)).toMatchObject({
+        ask: 'open',
+        toolCallId: 'toolu_4',
+        origin: 'https://race.example',
+        exact: raceUrl,
+      });
+      fake.host.answerBrowser(sessionId, browserCard(fake, 0).id, 'allow');
+      expect((await turn.done).outcome).toBe('completed');
+    } finally {
+      await fake.close();
+      await service.close();
+    }
+  }, 20_000);
+
+  it('F-a: cold load via rewindPreview seeds session.ledger from load.entries before any turn runs', async () => {
+    const { source } = fakeBrowser();
+    const fake = await browserFake({
+      mode: 'work',
+      browser: source,
+      scenario: () => scenario('work-always', [{ match: '', steps: END }]),
+    });
+    try {
+      const { sessionId } = await fake.host.createSession({ modelId: MODEL, cwd: fake.project });
+      const t = fake.host.startTurn(sessionId, 'first turn', { modelId: MODEL, cwd: fake.project });
+      expect((await t.done).outcome).toBe('completed');
+      await fake.host.restart();
+      const entries: TranscriptEntry[] = [
+        { kind: 'user', text: 'check https://seeded-cold.example/doc', ts: 1, promptIndex: 0 },
+      ];
+      await fake.host.rewindPreview(sessionId, { modelId: MODEL, cwd: fake.project, entries }, 0);
+      expect(fake.host.ledger(sessionId)?.allowsBrowserOpen('https://seeded-cold.example/doc')).toBe(true);
+      expect(fake.host.ledger(sessionId)?.allowsBrowserOpen('https://not-seeded.example/')).toBe(false);
+    } finally {
+      await fake.close();
+    }
+  });
+
+  it('rewind awaits browser.closeTab on conversation/all rewinds and skips closeTab on files-only rewind', async () => {
+    const { source, log } = fakeBrowser();
+    let releaseClose: (() => void) | null = null;
+    const controlled: BrowserSource = {
+      ...source,
+      closeTab: (conv) => {
+        log.tabs.push(conv);
+        return new Promise<void>((resolve) => {
+          releaseClose = resolve;
+        });
+      },
+    };
+    const fake = await browserFake({
+      mode: 'work',
+      browser: controlled,
+      scenario: () => scenario('work-always', [{ match: '', steps: END }]),
+    });
+    try {
+      const { sessionId } = await fake.host.createSession({ modelId: MODEL, cwd: fake.project });
+      const load = { modelId: MODEL, cwd: fake.project };
+      expect((await fake.host.startTurn(sessionId, 'turn zero', load).done).outcome).toBe('completed');
+
+      // files-only rewind must NOT close the agent tab.
+      const filesRes = await fake.host.rewind(sessionId, load, {
+        target: 0,
+        mode: 'files',
+        files: [],
+        tasks: [],
+        schedules: [],
+        runs: [],
+      }).done;
+      expect(filesRes.outcome).toBe('done');
+      expect(log.tabs).toEqual([]);
+
+      // conversation rewind MUST await closeTab before resolving.
+      let finished = false;
+      const rewinding = fake.host
+        .rewind(sessionId, load, {
+          target: 0,
+          mode: 'conversation',
+          files: [],
+          tasks: [],
+          schedules: [],
+          runs: [],
+        })
+        .done.then((res) => {
+          finished = true;
+          return res;
+        });
+      await until(() => log.tabs.length === 1);
+      expect(log.tabs).toEqual([sessionId]);
+      await Promise.resolve();
+      expect(finished).toBe(false);
+      releaseClose!();
+      expect((await rewinding).outcome).toBe('done');
+    } finally {
+      await fake.close();
+    }
+  });
+
+  it('hot setModel marks host stale only when vision capability flips across models', async () => {
+    const TEXT_B = 'qwen3.5-9b';
+    const VISION = 'qwen3.5-vl';
+    const root = mkdtempSync(join(tmpdir(), 'mlx-browser-model-switch-'));
+    roots.push(root);
+    const paths = chatPaths(join(root, 'chat'));
+    const project = join(root, 'project');
+    const agentHome = join(root, 'agent-home');
+    const userHome = join(root, 'home');
+    for (const dir of [project, agentHome, userHome]) mkdirSync(dir, { recursive: true });
+    const recordTo = join(root, 'record.jsonl');
+    const scenarioPath = join(root, 'scenario.json');
+    const base = readScenario('work-always');
+    (base.session as Json).mcpServers = 1;
+    (base.initialize as Json).models = [
+      { modelId: MODEL, totalContextTokens: 32768 },
+      { modelId: TEXT_B, totalContextTokens: 65536 },
+      { modelId: VISION, totalContextTokens: 65536 },
+    ];
+    writeFileSync(scenarioPath, JSON.stringify({ ...base, prompts: [{ match: '', steps: END }], recordTo }));
+    const engine = await startFakeEngine();
+    const { source } = fakeBrowser();
+    const host = new AgentHost({
+      mode: 'work',
+      paths,
+      resolveLaunch: () => ({
+        command: process.execPath,
+        args: [FAKE_AGENT, scenarioPath],
+        source: 'test',
+        tag: null,
+        versionVerified: false,
+      }),
+      readEndpoint: () =>
+        Promise.resolve({
+          version: 1,
+          pid: process.pid,
+          url: engine.url,
+          token: INFERENCE_TOKEN,
+          models: [
+            endpointModel(MODEL, `/models/${MODEL}`),
+            endpointModel(TEXT_B, `/models/${TEXT_B}`),
+            { ...endpointModel(VISION, `/models/${VISION}`), images: true },
+          ],
+        }),
+      providers: noProviders(),
+      clientVersion: '0.0.0-test',
+      chatSkills: { help: 'TEST CHAT HELP', web: 'TEST CHAT WEB' },
+      webServer: { command: process.execPath, script: join(root, 'no-server.js') },
+      baseEnv: { PATH: process.env.PATH ?? '/usr/bin:/bin', HOME: userHome },
+      agentHome,
+      homeDir: userHome,
+      username: 'tester',
+      timings: { stopEofMs: 300, stopTermMs: 300 },
+      browser: source,
+      browserServer: { command: process.execPath, script: join(root, 'no-browser.js') },
+      modelImages: (id: string) => Promise.resolve(id === VISION),
+      tempRoots: [],
+    });
+    const sentMsgs = (): Json[] =>
+      readFileSync(recordTo, 'utf8')
+        .split('\n')
+        .filter((l) => l !== '')
+        .map((l) => JSON.parse(l) as Json)
+        .filter((r) => r.kind === 'in')
+        .map((r) => r.msg as Json);
+    const inits = (): number => sentMsgs().filter((m) => m.method === 'initialize').length;
+    try {
+      const { sessionId } = await host.createSession({ modelId: MODEL, cwd: project });
+      expect(inits()).toBe(1);
+      // Same capability (false -> false): stays hot, does NOT mark stale or restart.
+      await host.setModel(sessionId, TEXT_B);
+      expect(host.modeState().stale).toBe(false);
+      expect(host.modeState().state).toBe('ready');
+      expect(inits()).toBe(1);
+
+      // Capability flips (false -> true): marks stale and retires while idle; next turn reloads with MLX_BROWSER_IMAGES=1.
+      await host.setModel(sessionId, VISION);
+      await until(() => host.modeState().state === 'stopped');
+      const turn = host.startTurn(sessionId, 'now vision', { modelId: VISION, cwd: project });
+      expect((await turn.done).outcome).toBe('completed');
+      expect(inits()).toBe(2);
+      const loads = sentMsgs().filter((m) => m.method === 'session/load');
+      const env = envOf(mcpServers(loads.at(-1)!).find((s) => s.name === BROWSER_SERVER_NAME)!);
+      expect(env.MLX_BROWSER_IMAGES).toBe('1');
+    } finally {
+      await host.close();
+      await engine.close();
+    }
+  }, 30_000);
+
+  it('vision model switch in one Work conversation does NOT discard another conversation paused workflow, and restarts cleanly once it ends', async () => {
+    const VISION = 'qwen3.5-vl';
+    const root = mkdtempSync(join(tmpdir(), 'mlx-browser-vision-paused-wf-'));
+    roots.push(root);
+    const paths = chatPaths(join(root, 'chat'));
+    const project = join(root, 'project');
+    const agentHome = join(root, 'agent-home');
+    const userHome = join(root, 'home');
+    for (const dir of [project, agentHome, userHome]) mkdirSync(dir, { recursive: true });
+    const recordTo = join(root, 'record.jsonl');
+    const scenarioPath = join(root, 'scenario.json');
+    const pauseGate = join(root, 'pause-wf');
+    const resumeGate = join(root, 'resume-wf');
+
+    const wfScenario = readScenario('work-workflow-run');
+    const wfPrompts = wfScenario.prompts as Json[];
+    const wfSteps = wfPrompts[0]!.steps as Json[];
+    wfSteps[1] = {
+      workflow: {
+        ...(wfSteps[1]!.workflow as Json),
+        ask: false,
+        wake: false,
+        status: 'user_paused',
+        completeOn: pauseGate,
+        resumeOn: resumeGate,
+      },
+    };
+    (wfScenario.session as Json).mcpServers = 1;
+    (wfScenario.initialize as Json).models = [
+      { modelId: MODEL, totalContextTokens: 32768 },
+      { modelId: VISION, totalContextTokens: 65536 },
+    ];
+    writeFileSync(
+      scenarioPath,
+      JSON.stringify({
+        ...wfScenario,
+        prompts: [
+          { ...wfPrompts[0], match: 'start-wf' },
+          { match: '', steps: END },
+        ],
+        recordTo,
+      }),
+    );
+
+    const engine = await startFakeEngine();
+    const { source } = fakeBrowser();
+    const interactions: Array<{ sessionId: string; interaction: Interaction }> = [];
+    const host = new AgentHost({
+      mode: 'work',
+      paths,
+      resolveLaunch: () => ({
+        command: process.execPath,
+        args: [FAKE_AGENT, scenarioPath],
+        source: 'test',
+        tag: null,
+        versionVerified: false,
+      }),
+      readEndpoint: () =>
+        Promise.resolve({
+          version: 1,
+          pid: process.pid,
+          url: engine.url,
+          token: INFERENCE_TOKEN,
+          models: [
+            endpointModel(MODEL, `/models/${MODEL}`),
+            { ...endpointModel(VISION, `/models/${VISION}`), images: true },
+          ],
+        }),
+      providers: noProviders(),
+      clientVersion: '0.0.0-test',
+      chatSkills: { help: 'TEST CHAT HELP', web: 'TEST CHAT WEB' },
+      webServer: { command: process.execPath, script: join(root, 'no-server.js') },
+      baseEnv: { PATH: process.env.PATH ?? '/usr/bin:/bin', HOME: userHome },
+      agentHome,
+      homeDir: userHome,
+      username: 'tester',
+      timings: { stopEofMs: 300, stopTermMs: 300 },
+      browser: source,
+      browserServer: { command: process.execPath, script: join(root, 'no-browser.js') },
+      modelImages: (id: string) => Promise.resolve(id === VISION),
+      permission: { modeOf: () => 'ask', watched: () => true },
+      listener: {
+        onInteraction: (sessionId, interaction) => interactions.push({ sessionId, interaction }),
+      },
+      tempRoots: [],
+    });
+    const sentMsgs = (): Json[] =>
+      readFileSync(recordTo, 'utf8')
+        .split('\n')
+        .filter((l) => l !== '')
+        .map((l) => JSON.parse(l) as Json)
+        .filter((r) => r.kind === 'in')
+        .map((r) => r.msg as Json);
+    const inits = (): number => sentMsgs().filter((m) => m.method === 'initialize').length;
+    try {
+      // Conversation A starts a workflow and pauses waiting for user input.
+      const { sessionId: sessionA } = await host.createSession({ modelId: MODEL, cwd: project });
+      const { sessionId: sessionB } = await host.createSession({ modelId: MODEL, cwd: project });
+      const startTurn = host.startTurn(sessionA, 'start-wf', { modelId: MODEL, cwd: project });
+      await until(() => interactions.length >= 1);
+      host.answer(sessionA, interactions[0]!.interaction.id, 'allow-once');
+      expect((await startTurn.done).outcome).toBe('completed');
+      writeFileSync(pauseGate, '');
+      await until(() => host.runs(sessionA).some((r) => r.status === 'user_paused'));
+      expect(inits()).toBe(1);
+
+      // Conversation B switches text -> vision while A's workflow is paused.
+      await host.setModel(sessionB, VISION);
+      await new Promise((resolve) => setTimeout(resolve, 100));
+      // Shared Work process MUST stay alive; hard `stale` stays false; A's paused workflow remains intact.
+      expect(host.modeState().state).toBe('ready');
+      expect(host.modeState().stale).toBe(false);
+      expect(inits()).toBe(1);
+      expect(host.runs(sessionA).some((r) => r.status === 'user_paused')).toBe(true);
+
+      // Even starting a turn on B while A's workflow is paused MUST NOT restart the process.
+      const turnBWhilePaused = host.startTurn(sessionB, 'quick check', { modelId: VISION, cwd: project });
+      expect((await turnBWhilePaused.done).outcome).toBe('completed');
+      expect(host.modeState().state).toBe('ready');
+      expect(inits()).toBe(1);
+      expect(host.runs(sessionA).some((r) => r.status === 'user_paused')).toBe(true);
+
+      // Conversation A's paused workflow resumes on the SAME live process and finishes.
+      writeFileSync(resumeGate, '');
+      await until(() => host.runs(sessionA).some((r) => r.status === 'active' && r.live));
+      expect(inits()).toBe(1);
+      await host.stopRun(sessionA, 'wf_1');
+      await until(() => host.modeState().state === 'stopped');
+
+      // Now that the process restarted cleanly while idle, Conversation B's next turn reloads with MLX_BROWSER_IMAGES=1.
+      const turnBAfter = host.startTurn(sessionB, 'now vision', { modelId: VISION, cwd: project });
+      expect((await turnBAfter.done).outcome).toBe('completed');
+      expect(inits()).toBe(2);
+      const loads = sentMsgs().filter((m) => m.method === 'session/load');
+      const env = envOf(mcpServers(loads.at(-1)!).find((s) => s.name === BROWSER_SERVER_NAME)!);
+      expect(env.MLX_BROWSER_IMAGES).toBe('1');
+    } finally {
+      await host.close();
+      await engine.close();
+    }
+  }, 30_000);
+
+  it('browserRequest parses use_tool string JSON with boolean submit on browser_type and 1-element key array on browser_press', () => {
+    const mk = (toolName: string, toolInput: string): PermissionRequest =>
+      readPermissionRequest({
+        sessionId: 's1',
+        toolCall: {
+          toolCallId: 'c1',
+          kind: 'other',
+          title: 'use_tool',
+          rawInput: { variant: 'UseTool', tool_name: toolName, tool_input: toolInput },
+          _meta: { 'x.ai/tool': { version: 1, name: 'use_tool', kind: 'other', namespace: 'grok_build' } },
+        },
+        options: [
+          { optionId: 'allow-once', name: 'Allow once', kind: 'allow_once' },
+          { optionId: 'reject-once', name: 'Deny', kind: 'reject_once' },
+        ],
+      })!;
+    expect(browserRequest(mk('mlx_browser__browser_type', '{"ref":"e1","text":"hi","submit":true}'))).toMatchObject({
+      call: { tool: 'browser_type', ref: 'e1', text: 'hi', press: 'Enter' },
+    });
+    expect(browserRequest(mk('mlx_browser__browser_press', '{"key":["Enter"]}'))).toMatchObject({
+      call: { tool: 'browser_press', key: 'Enter' },
+    });
+  });
+
+  it('stopSubagent on a standalone helper drops pre-Stop grants immediately and keeps them dead even if _x.ai/subagent/cancel fails, while allowing fresh approvals after failure', async () => {
+    const gates = mkdtempSync(join(tmpdir(), 'mlx-browser-stop-helper-'));
+    roots.push(gates);
+    const end1 = join(gates, 'end-1');
+    const brokerDir = mkdtempSync(join(tmpdir(), 'mlxb-stop-helper-'));
+    roots.push(brokerDir);
+    const mainOps: AgentTabOp[] = [];
+    const page: AgentTabReply = {
+      ok: true,
+      page: {
+        url: 'https://shop.example/',
+        title: 'Shop',
+        loading: false,
+        newDocument: false,
+        urlChanged: false,
+        titleChanged: false,
+        target: null,
+        picked: null,
+        pressed: null,
+        stayed: false,
+        events: [],
+      },
+      walk: { doc: 'aaaaaaaaaaaaaaaa', vw: 1280, vh: 800, modal: null, cut: false, sections: [], items: [] },
+      read: null,
+      image: null,
+    };
+    const control: BrowserControl = {
+      call: (_id, req) => {
+        if (req.op.kind !== 'release' && req.op.kind !== 'end' && req.op.kind !== 'close') mainOps.push(req.op);
+        return Promise.resolve({ reply: page, admitted: true, tab: 1 });
+      },
+      abort: () => {},
+      onEvent: () => () => {},
+    };
+    const service = new BrowserService({ dir: brokerDir, control });
+    const fake = await browserFake({
+      mode: 'work',
+      permission: { modeOf: () => 'ask', watched: () => true },
+      browser: service,
+      timings: { subagentCancelMs: 120 },
+      scenario: () => {
+        const s = scenario('work-always', [
+          {
+            match: 'spawn',
+            steps: [{ helper: { child: 'h-stop', description: 'Helper', wake: false, endOn: end1 } }, ...END],
+          },
+        ]);
+        s.faults = { hangOn: '_x.ai/subagent/cancel' };
+        return s;
+      },
+    });
+    try {
+      service.attach({
+        session: (k) => {
+          const found = fake.host.browserSession(k);
+          return found === null ? null : { conv: found.conv, images: false };
+        },
+        allowsOpen: (k, url) => fake.host.browserAllowsOpen(k, url),
+        ledgerAdd: () => {},
+        holdCap: (k, o, on) => fake.host.browserHoldCap(k, o, on),
+        stopped: (k, o, reason) => fake.host.browserStopped(k, o, reason),
+        tabClosed: (conv) => fake.host.browserTabClosed(conv),
+      });
+      const { sessionId } = await fake.host.createSession({ modelId: MODEL, cwd: fake.project });
+      const cwd = realpathSync(fake.project);
+      expect((await fake.host.startTurn(sessionId, 'spawn', { modelId: MODEL, cwd: fake.project }).done).outcome).toBe(
+        'completed',
+      );
+      const hostAny = fake.host as unknown as {
+        running: { process: unknown; browserGuardHook: string | null } | null;
+        sessions: Map<string, { browserKey: string | null }>;
+        onRequest: (proc: unknown, method: string, params: unknown) => Promise<{ result: unknown }>;
+      };
+      const running = hostAny.running!;
+      const key = hostAny.sessions.get(sessionId)!.browserKey!;
+      const target = { endpoint: service.endpoint, key };
+      const snapCall: BrowserCall = { tool: 'browser_snapshot', offset: 0, find: null };
+
+      const askHelperSnap = (toolCallId: string) =>
+        hostAny.onRequest(running.process, 'session/request_permission', {
+          sessionId,
+          toolCall: {
+            toolCallId,
+            kind: 'other',
+            title: 'mlx_browser__browser_snapshot',
+            rawInput: { variant: 'MCPTool', tool_name: 'mlx_browser__browser_snapshot', tool_input: {} },
+            _meta: {
+              'x.ai/tool': { version: 1, name: 'mlx_browser__browser_snapshot', kind: 'other', namespace: 'mcp' },
+            },
+          },
+          options: [
+            { optionId: 'allow-once', name: 'Allow once', kind: 'allow_once' },
+            { optionId: 'reject-once', name: 'Deny', kind: 'reject_once' },
+          ],
+          _meta: {
+            hookAsk: { hookName: running.browserGuardHook! },
+            'x.ai/hookAsks': [running.browserGuardHook!],
+            'x.ai/requester': { sessionId: 'h-stop', label: 'Helper', runId: null, cwd },
+          },
+        });
+
+      // Approve a browser_snapshot for h-stop -> grant minted under toolCallId 'call_pre_stop', not yet reserved.
+      const ask1 = askHelperSnap('call_pre_stop');
+      await cardCount(fake, 1);
+      fake.host.answer(sessionId, fake.interactions[0]!.interaction.id, 'allow-once');
+      expect((await ask1).result).toEqual(ALLOW);
+
+      // Start stopSubagent (which hangs until subagentCancelMs and returns 'failed').
+      const stopping = fake.host.stopSubagent(sessionId, 'h-stop');
+
+      // While _x.ai/subagent/cancel is in flight, the pre-Stop grant MUST NOT reserve or reach MAIN.
+      await reserveCall(target, 'a'.repeat(32), 'call_pre_stop', snapCall);
+      const inFlightReply = await runCall(target, 'a'.repeat(32));
+      expect(parseBrowserResultText(inFlightReply.text)).toMatchObject({ kind: 'error', code: 'consent-needed' });
+      expect(mainOps).toHaveLength(0);
+
+      // Once _x.ai/subagent/cancel fails, stopSubagent returns 'failed' and resumes the owner.
+      expect(await stopping).toBe('failed');
+
+      // The stale pre-Stop grant MUST STILL be rejected.
+      await reserveCall(target, 'b'.repeat(32), 'call_pre_stop', snapCall);
+      const afterFailReply = await runCall(target, 'b'.repeat(32));
+      expect(parseBrowserResultText(afterFailReply.text)).toMatchObject({ kind: 'error', code: 'consent-needed' });
+      expect(mainOps).toHaveLength(0);
+
+      // A freshly approved call AFTER the failed Stop CAN reserve and reach MAIN.
+      const ask2 = askHelperSnap('call_post_fail');
+      await cardCount(fake, 2);
+      fake.host.answer(sessionId, fake.interactions[1]!.interaction.id, 'allow-once');
+      expect((await ask2).result).toEqual(ALLOW);
+      const freshReply = await askBroker(target, snapCall, 'call_post_fail');
+      expect(parseBrowserResultText(freshReply.text)?.kind).toBe('page');
+      expect(mainOps).toHaveLength(1);
+
+      writeFileSync(end1, '');
+    } finally {
+      await fake.close();
+      await service.close();
+    }
+  }, 20_000);
+
+  it('standalone helper spawned during an active typed turn shares the turn Auto approval limit while active, then uses session.bg once the turn finishes', async () => {
+    const gates = mkdtempSync(join(tmpdir(), 'mlx-auto-helper-limit-'));
+    roots.push(gates);
+    const holdTurn = join(gates, 'hold-turn');
+    const endHelper = join(gates, 'end-helper');
+    const { source } = fakeBrowser();
+    const fake = await browserFake({
+      mode: 'work',
+      permission: { modeOf: () => 'auto', watched: () => true },
+      browser: source,
+      scenario: () =>
+        scenario('work-always', [
+          {
+            match: 'active-turn',
+            steps: [
+              { helper: { child: 'h-active', description: 'Active helper', wake: false, endOn: endHelper } },
+              { holdOn: holdTurn },
+              ...END,
+            ],
+          },
+        ]),
+    });
+    try {
+      const { sessionId } = await fake.host.createSession({ modelId: MODEL, cwd: fake.project });
+      const cwd = realpathSync(fake.project);
+      const hostAny = fake.host as unknown as {
+        running: { process: unknown; guardHook: string | null } | null;
+        onRequest: (proc: unknown, method: string, params: unknown) => Promise<{ result: unknown }>;
+      };
+
+      // Start typed turn that spawns h-active and stays alive on holdOn.
+      const turn = fake.host.startTurn(sessionId, 'active-turn', { modelId: MODEL, cwd: fake.project });
+      await until(() => fake.host.liveActivity(sessionId).agents.some((a) => a.childId === 'h-active'));
+      const running = hostAny.running!;
+      expect(running.guardHook).not.toBeNull();
+
+      const bashReq = (toolCallId: string, requester?: { sessionId: string; label: string }) =>
+        hostAny.onRequest(running.process, 'session/request_permission', {
+          sessionId,
+          toolCall: {
+            toolCallId,
+            kind: 'execute',
+            title: 'Execute `true`',
+            rawInput: { variant: 'Bash', command: 'true', description: 'run', is_background: false },
+            _meta: { 'x.ai/tool': { version: 1, name: 'run_terminal_command', kind: 'execute', namespace: 'builtin' } },
+          },
+          options: [
+            { optionId: 'allow-once', name: 'Allow once', kind: 'allow_once' },
+            { optionId: 'reject-once', name: 'Deny', kind: 'reject_once' },
+          ],
+          _meta: {
+            hookAsk: { hookName: running.guardHook! },
+            'x.ai/hookAsks': [running.guardHook!],
+            ...(requester === undefined ? {} : { 'x.ai/requester': { ...requester, runId: null, cwd } }),
+          },
+        });
+
+      // Consume 60 approvals from the main agent and 40 approvals from h-active -> hits AUTO_PER_TURN_MAX (100) together.
+      const mainHalf = Math.floor(AUTO_PER_TURN_MAX * 0.6);
+      const helperHalf = AUTO_PER_TURN_MAX - mainHalf;
+      for (let i = 0; i < mainHalf; i++) {
+        expect((await bashReq(`call_m_${i}`)).result).toEqual(ALLOW);
+      }
+      for (let i = 0; i < helperHalf; i++) {
+        expect((await bashReq(`call_h_${i}`, { sessionId: 'h-active', label: 'Active helper' })).result).toEqual(ALLOW);
+      }
+      expect(fake.interactions).toHaveLength(0);
+
+      // The 101st call from h-active while the spawning turn is still active MUST open a card with autoAsk: 'many'.
+      const overCap = bashReq('call_h_over', { sessionId: 'h-active', label: 'Active helper' });
+      await cardCount(fake, 1);
+      const overCard = fake.interactions[0]!.interaction as PermissionInteraction;
+      expect(overCard.autoAsk).toBe('many');
+      fake.host.answer(sessionId, overCard.id, 'reject-once', 'wait');
+      await overCap;
+
+      // Finish the typed turn normally while h-active outlives it -> h-active now uses session.bg and gets Auto-approved.
+      writeFileSync(holdTurn, '');
+      expect((await turn.done).outcome).toBe('completed');
+      expect(fake.host.turnState(sessionId)).toBeNull();
+      expect((await bashReq('call_h_after', { sessionId: 'h-active', label: 'Active helper' })).result).toEqual(ALLOW);
+
+      writeFileSync(endHelper, '');
+    } finally {
+      await fake.close();
+    }
+  }, 30_000);
+
+  it('runRewind retries browser.closeTab once and reports browserCloseFailed when both attempts fail', async () => {
+    const { source } = fakeBrowser();
+    let results: Array<boolean | Error> = [false, true];
+    let calls = 0;
+    const controlled: BrowserSource = {
+      ...source,
+      closeTab: (): Promise<boolean> => {
+        calls += 1;
+        const next = results.shift() ?? true;
+        if (next instanceof Error) return Promise.reject(next);
+        return Promise.resolve(next);
+      },
+    };
+    const fake = await browserFake({
+      mode: 'work',
+      browser: controlled,
+      scenario: () => scenario('work-always', [{ match: '', steps: END }]),
+    });
+    try {
+      const { sessionId } = await fake.host.createSession({ modelId: MODEL, cwd: fake.project });
+      const load = { modelId: MODEL, cwd: fake.project };
+      expect((await fake.host.startTurn(sessionId, 'turn one', load).done).outcome).toBe('completed');
+
+      // First attempt returns false, retry returns true -> succeeds cleanly without browserCloseFailed.
+      const okRes = await fake.host.rewind(sessionId, load, {
+        target: 0,
+        mode: 'conversation',
+        files: [],
+        tasks: [],
+        schedules: [],
+        runs: [],
+      }).done;
+      expect(calls).toBe(2);
+      expect(okRes).toEqual({ outcome: 'done', restored: 0 });
+
+      // Both attempts fail (false, then throw) -> returns done with browserCloseFailed: true.
+      expect((await fake.host.startTurn(sessionId, 'turn two', load).done).outcome).toBe('completed');
+      calls = 0;
+      results = [false, new Error('ipc closed')];
+      const failRes = await fake.host.rewind(sessionId, load, {
+        target: 0,
+        mode: 'conversation',
+        files: [],
+        tasks: [],
+        schedules: [],
+        runs: [],
+      }).done;
+      expect(calls).toBe(2);
+      expect(failRes).toEqual({ outcome: 'done', restored: 0, browserCloseFailed: true });
+    } finally {
+      await fake.close();
+    }
+  });
+
+  it('hot text->vision setModel is not killed by model_changed or idle timer before delayed _x.ai/session/info completes, and retires only after setModel settles', async () => {
+    const VISION = 'qwen3.5-vl';
+    const root = mkdtempSync(join(tmpdir(), 'mlx-browser-setmodel-race-'));
+    roots.push(root);
+    const paths = chatPaths(join(root, 'chat'));
+    const project = join(root, 'project');
+    const agentHome = join(root, 'agent-home');
+    const userHome = join(root, 'home');
+    for (const dir of [project, agentHome, userHome]) mkdirSync(dir, { recursive: true });
+    const recordTo = join(root, 'record.jsonl');
+    const scenarioPath = join(root, 'scenario.json');
+    const base = readScenario('work-always');
+    (base.session as Json).mcpServers = 1;
+    // `fake-agent` emits `model_changed` during `session/set_model` and delays subsequent `_x.ai/session/info` by 500ms.
+    (base.session as Json).infoLateMs = 500;
+    (base.initialize as Json).models = [
+      { modelId: MODEL, totalContextTokens: 32768 },
+      { modelId: VISION, totalContextTokens: 65536 },
+    ];
+    writeFileSync(
+      scenarioPath,
+      JSON.stringify({
+        ...base,
+        prompts: [
+          { match: 'switch-a', steps: [{ modelChanged: VISION }, ...END] },
+          { match: '', steps: END },
+        ],
+        recordTo,
+      }),
+    );
+    const engine = await startFakeEngine();
+    const { source } = fakeBrowser();
+    const modelChanges: Array<{ sessionId: string; modelId: string }> = [];
+    const coldEvents: string[][] = [];
+    const host = new AgentHost({
+      mode: 'work',
+      paths,
+      resolveLaunch: () => ({
+        command: process.execPath,
+        args: [FAKE_AGENT, scenarioPath],
+        source: 'test',
+        tag: null,
+        versionVerified: false,
+      }),
+      readEndpoint: () =>
+        Promise.resolve({
+          version: 1,
+          pid: process.pid,
+          url: engine.url,
+          token: INFERENCE_TOKEN,
+          models: [
+            endpointModel(MODEL, `/models/${MODEL}`),
+            { ...endpointModel(VISION, `/models/${VISION}`), images: true },
+          ],
+        }),
+      providers: noProviders(),
+      clientVersion: '0.0.0-test',
+      chatSkills: { help: 'TEST CHAT HELP', web: 'TEST CHAT WEB' },
+      webServer: { command: process.execPath, script: join(root, 'no-server.js') },
+      baseEnv: { PATH: process.env.PATH ?? '/usr/bin:/bin', HOME: userHome },
+      agentHome,
+      homeDir: userHome,
+      username: 'tester',
+      timings: { idleStopMs: 80, stopEofMs: 300, stopTermMs: 300 },
+      browser: source,
+      browserServer: { command: process.execPath, script: join(root, 'no-browser.js') },
+      modelImages: (id: string) => Promise.resolve(id === VISION),
+      listener: {
+        onModel: (sessionId, modelId) => modelChanges.push({ sessionId, modelId }),
+        onCold: (ids) => coldEvents.push(ids),
+      },
+      tempRoots: [],
+    });
+    const sentMsgs = (): Json[] =>
+      readFileSync(recordTo, 'utf8')
+        .split('\n')
+        .filter((l) => l !== '')
+        .map((l) => JSON.parse(l) as Json)
+        .filter((r) => r.kind === 'in')
+        .map((r) => r.msg as Json);
+    const inits = (): number => sentMsgs().filter((m) => m.method === 'initialize').length;
+    try {
+      const { sessionId: sessionA } = await host.createSession({ modelId: MODEL, cwd: project });
+      const { sessionId: sessionB } = await host.createSession({ modelId: MODEL, cwd: project });
+      expect(inits()).toBe(1);
+
+      let setModelSettled = false;
+      const switching = host.setModel(sessionB, VISION).then(() => {
+        setModelSettled = true;
+      });
+
+      // Wait until `session/set_model` replied (emitting `model_changed`) and delayed `_x.ai/session/info` is in flight.
+      await until(
+        () =>
+          sentMsgs().filter(
+            (m) => m.method === '_x.ai/session/info' && (m.params as Json | undefined)?.sessionId === sessionB,
+          ).length === 2,
+      );
+
+      // While `sessionB`'s `_x.ai/session/info` is still pending, `sessionA` receives a live `model_changed` -> VISION
+      // (triggering `syncBrowserImages` -> `browserImagesStale = true`) and finishes its turn (`idleStep()` ->
+      // `restartIfIdle()`), and we also wait past `idleStopMs`. Neither may retire process #1 mid-`setModel`.
+      const turnA = host.startTurn(sessionA, 'switch-a', { modelId: MODEL, cwd: project });
+      expect((await turnA.done).outcome).toBe('completed');
+      expect(modelChanges).toContainEqual({ sessionId: sessionA, modelId: VISION });
+      await new Promise((resolve) => setTimeout(resolve, 100));
+      expect(setModelSettled).toBe(false);
+      expect(host.modeState().state).toBe('ready');
+      expect(coldEvents).toEqual([]);
+      expect(inits()).toBe(1);
+
+      // `setModel` resolves cleanly (no `agent-crashed`), and `_x.ai/session/info` completed on process #1.
+      await switching;
+      expect(setModelSettled).toBe(true);
+      expect(inits()).toBe(1);
+      expect(
+        sentMsgs().filter(
+          (m) => m.method === '_x.ai/session/info' && (m.params as Json | undefined)?.sessionId === sessionB,
+        ),
+      ).toHaveLength(2);
+
+      // Only AFTER `setModel` settles does the idle process retire; next turn reloads with MLX_BROWSER_IMAGES=1.
+      await until(() => host.modeState().state === 'stopped');
+      const turn = host.startTurn(sessionB, 'now vision', { modelId: VISION, cwd: project });
+      expect((await turn.done).outcome).toBe('completed');
+      expect(inits()).toBe(2);
+      const loads = sentMsgs().filter((m) => m.method === 'session/load');
+      const env = envOf(mcpServers(loads.at(-1)!).find((s) => s.name === BROWSER_SERVER_NAME)!);
+      expect(env.MLX_BROWSER_IMAGES).toBe('1');
+    } finally {
+      await host.close();
+      await engine.close();
+    }
+  }, 30_000);
+
+  it('overlapping and repeated stopSubagent calls deduplicate RPCs and never clear stopping or resume the browser owner after Stop succeeds', async () => {
+    const gates = mkdtempSync(join(tmpdir(), 'mlx-browser-stop-dedup-'));
+    roots.push(gates);
+    const end1 = join(gates, 'end-1');
+    const cancelEnd1 = join(gates, 'cancel-end-1');
+    const brokerDir = mkdtempSync(join(tmpdir(), 'mlxb-stop-dedup-'));
+    roots.push(brokerDir);
+    const mainOps: AgentTabOp[] = [];
+    const page: AgentTabReply = {
+      ok: true,
+      page: {
+        url: 'https://shop.example/',
+        title: 'Shop',
+        loading: false,
+        newDocument: false,
+        urlChanged: false,
+        titleChanged: false,
+        target: null,
+        picked: null,
+        pressed: null,
+        stayed: false,
+        events: [],
+      },
+      walk: { doc: 'aaaaaaaaaaaaaaaa', vw: 1280, vh: 800, modal: null, cut: false, sections: [], items: [] },
+      read: null,
+      image: null,
+    };
+    const control: BrowserControl = {
+      call: (_id, req) => {
+        if (req.op.kind !== 'release' && req.op.kind !== 'end' && req.op.kind !== 'close') mainOps.push(req.op);
+        return Promise.resolve({ reply: page, admitted: true, tab: 1 });
+      },
+      abort: () => {},
+      onEvent: () => () => {},
+    };
+    const service = new BrowserService({ dir: brokerDir, control });
+    const cancelCallsSpy = vi.spyOn(service, 'cancelCalls');
+    const ownerResumesSpy = vi.spyOn(service, 'ownerResumes');
+    const fake = await browserFake({
+      mode: 'work',
+      // Bypass mode ensures any accidental clearing of stopping/pause would auto-grant a helper browser call.
+      permission: { modeOf: () => 'bypass', watched: () => true },
+      browser: service,
+      scenario: () => {
+        const s = scenario('work-always', [
+          {
+            match: 'spawn',
+            steps: [
+              {
+                helper: { child: 'h-dedup', description: 'Helper', wake: false, endOn: end1, cancelEndOn: cancelEnd1 },
+              },
+              ...END,
+            ],
+          },
+        ]);
+        s.faults = { delayMs: { '_x.ai/subagent/cancel': 150 } };
+        return s;
+      },
+    });
+    try {
+      service.attach({
+        session: (k) => {
+          const found = fake.host.browserSession(k);
+          return found === null ? null : { conv: found.conv, images: false };
+        },
+        allowsOpen: (k, url) => fake.host.browserAllowsOpen(k, url),
+        ledgerAdd: () => {},
+        holdCap: (k, o, on) => fake.host.browserHoldCap(k, o, on),
+        stopped: (k, o, reason) => fake.host.browserStopped(k, o, reason),
+        tabClosed: (conv) => fake.host.browserTabClosed(conv),
+      });
+      const { sessionId } = await fake.host.createSession({ modelId: MODEL, cwd: fake.project });
+      const cwd = realpathSync(fake.project);
+      expect((await fake.host.startTurn(sessionId, 'spawn', { modelId: MODEL, cwd: fake.project }).done).outcome).toBe(
+        'completed',
+      );
+      const hostAny = fake.host as unknown as {
+        running: {
+          process: { client: { requestSoft: (method: string, params: unknown, ms: number) => Promise<unknown> } };
+          browserGuardHook: string | null;
+        } | null;
+        sessions: Map<string, { browserKey: string | null }>;
+        onRequest: (proc: unknown, method: string, params: unknown) => Promise<{ result: unknown }>;
+      };
+      const running = hostAny.running!;
+      const key = hostAny.sessions.get(sessionId)!.browserKey!;
+      const target = { endpoint: service.endpoint, key };
+      const snapCall: BrowserCall = { tool: 'browser_snapshot', offset: 0, find: null };
+
+      // Fire two overlapping stopSubagent calls before the delayed `_x.ai/subagent/cancel` settles.
+      const stop1 = fake.host.stopSubagent(sessionId, 'h-dedup');
+      const stop2 = fake.host.stopSubagent(sessionId, 'h-dedup');
+      expect(await Promise.all([stop1, stop2])).toEqual(['stopped', 'stopped']);
+
+      // Exactly ONE `_x.ai/subagent/cancel` RPC and ONE `cancelCalls` pause were sent; `ownerResumes` was never called.
+      expect(fake.sent().filter((m) => m.method === '_x.ai/subagent/cancel')).toHaveLength(1);
+      expect(cancelCallsSpy).toHaveBeenCalledTimes(1);
+      expect(ownerResumesSpy).not.toHaveBeenCalled();
+
+      // Before `subagent_finished` arrives, helper is still tracked as stopping; even if a repeat Stop RPC fails,
+      // it MUST NOT clear stopping, call `cancelCalls` redundantly, or resume the browser owner.
+      expect(fake.host.liveActivity(sessionId).agents).toMatchObject([{ childId: 'h-dedup', stopping: true }]);
+      const origRequestSoft = running.process.client.requestSoft.bind(running.process.client);
+      running.process.client.requestSoft = () => Promise.reject(new Error('timeout'));
+      expect(await fake.host.stopSubagent(sessionId, 'h-dedup')).toBe('failed');
+      expect(cancelCallsSpy).toHaveBeenCalledTimes(1);
+      expect(fake.host.liveActivity(sessionId).agents).toMatchObject([{ childId: 'h-dedup', stopping: true }]);
+      expect(ownerResumesSpy).not.toHaveBeenCalled();
+
+      // Even in Bypass mode, a browser call from the stopped helper is cancelled and cannot mint a grant or reach MAIN.
+      const lateAsk = await hostAny.onRequest(running.process, 'session/request_permission', {
+        sessionId,
+        toolCall: {
+          toolCallId: 'call_after_stop',
+          kind: 'other',
+          title: 'mlx_browser__browser_snapshot',
+          rawInput: { variant: 'MCPTool', tool_name: 'mlx_browser__browser_snapshot', tool_input: {} },
+          _meta: {
+            'x.ai/tool': { version: 1, name: 'mlx_browser__browser_snapshot', kind: 'other', namespace: 'mcp' },
+          },
+        },
+        options: [
+          { optionId: 'allow-once', name: 'Allow once', kind: 'allow_once' },
+          { optionId: 'reject-once', name: 'Deny', kind: 'reject_once' },
+        ],
+        _meta: {
+          hookAsk: { hookName: running.browserGuardHook! },
+          'x.ai/hookAsks': [running.browserGuardHook!],
+          'x.ai/requester': { sessionId: 'h-dedup', label: 'Helper', runId: null, cwd },
+        },
+      });
+      expect(lateAsk.result).toEqual(CANCELLED);
+      await reserveCall(target, 'c'.repeat(32), 'call_after_stop', snapCall);
+      const brokerReply = await runCall(target, 'c'.repeat(32));
+      expect(parseBrowserResultText(brokerReply.text)).toMatchObject({ kind: 'error', code: 'consent-needed' });
+      expect(mainOps).toHaveLength(0);
+
+      // If `subagent_finished` was missed, a repeat Stop reconciles via `_x.ai/subagent/cancel` (`already_finished`),
+      // drops the stale helper, and unsticks the session without ever calling `ownerResumes`.
+      running.process.client.requestSoft = (_method, params) =>
+        Promise.resolve({
+          result: {
+            subagentId: (params as { subagentId: string }).subagentId,
+            cancelled: false,
+            outcome: { kind: 'already_finished', status: 'cancelled' },
+          },
+        });
+      expect(await fake.host.stopSubagent(sessionId, 'h-dedup')).toBe('not-live');
+      expect(fake.host.liveActivity(sessionId).agents).toEqual([]);
+      expect(ownerResumesSpy).not.toHaveBeenCalled();
+      running.process.client.requestSoft = origRequestSoft;
+      writeFileSync(cancelEnd1, '');
+      expect(await fake.host.stopSubagent(sessionId, 'h-dedup')).toBe('not-live');
+    } finally {
+      await fake.close();
+      await service.close();
+    }
+  }, 20_000);
+
+  it('agent-bar Stop in Work Bypass stops live standalone helpers and helpers spawned later in the stopped turn, while the next turn and its helpers browse cleanly', async () => {
+    const gates = mkdtempSync(join(tmpdir(), 'mlx-browser-stop-helpers-'));
+    roots.push(gates);
+    const end1 = join(gates, 'end-1');
+    const spawn2 = join(gates, 'spawn-2');
+    const end2 = join(gates, 'end-2');
+    const endTurn1 = join(gates, 'end-turn-1');
+    const end3 = join(gates, 'end-3');
+    const endTurn2 = join(gates, 'end-turn-2');
+    const brokerDir = mkdtempSync(join(tmpdir(), 'mlxb-stop-helpers-'));
+    roots.push(brokerDir);
+    const mainOps: Array<{ owner: string; kind: AgentTabOp['kind'] }> = [];
+    const listeners = new Set<(event: AgentTabEvent) => void>();
+    const emitEvent = (event: AgentTabEvent): void => {
+      for (const listener of listeners) listener(event);
+    };
+    const page: AgentTabReply = {
+      ok: true,
+      page: {
+        url: 'https://shop.example/',
+        title: 'Shop',
+        loading: false,
+        newDocument: false,
+        urlChanged: false,
+        titleChanged: false,
+        target: null,
+        picked: null,
+        pressed: null,
+        stayed: false,
+        events: [],
+      },
+      walk: {
+        doc: 'aaaaaaaaaaaaaaaa',
+        vw: 1280,
+        vh: 800,
+        modal: null,
+        cut: false,
+        sections: [],
+        items: [
+          {
+            t: 'c',
+            ref: 3,
+            role: 'button',
+            name: 'Buy now',
+            hint: null,
+            states: [],
+            value: null,
+            options: null,
+            more: 0,
+            pos: 'v',
+            sec: 0,
+          },
+        ],
+      },
+      read: null,
+      image: null,
+    };
+    const control: BrowserControl = {
+      call: (_id, req) => {
+        if (req.op.kind !== 'release' && req.op.kind !== 'end' && req.op.kind !== 'close') {
+          mainOps.push({ owner: req.owner, kind: req.op.kind });
+        }
+        return Promise.resolve({ reply: page, admitted: true, tab: 1 });
+      },
+      abort: () => {},
+      onEvent: (listener) => {
+        listeners.add(listener);
+        return () => listeners.delete(listener);
+      },
+    };
+    const service = new BrowserService({ dir: brokerDir, control });
+    const fake = await browserFake({
+      mode: 'work',
+      permission: { modeOf: () => 'bypass', watched: () => true },
+      browser: service,
+      scenario: () =>
+        scenario('work-always', [
+          {
+            match: 'turn-1',
+            steps: [
+              { helper: { child: 'h-1', description: 'Live helper before Stop', wake: false, endOn: end1 } },
+              { holdOn: spawn2 },
+              { helper: { child: 'h-2', description: 'Helper spawned after Stop', wake: false, endOn: end2 } },
+              { holdOn: endTurn1 },
+              ...END,
+            ],
+          },
+          {
+            match: 'turn-2',
+            steps: [
+              { helper: { child: 'h-3', description: 'Next turn helper', wake: false, endOn: end3 } },
+              { holdOn: endTurn2 },
+              ...END,
+            ],
+          },
+        ]),
+    });
+    try {
+      service.attach({
+        session: (k) => {
+          const found = fake.host.browserSession(k);
+          return found === null ? null : { conv: found.conv, images: false };
+        },
+        allowsOpen: () => true,
+        ledgerAdd: () => {},
+        holdCap: (k, o, on) => fake.host.browserHoldCap(k, o, on),
+        stopped: (k, o, reason) => fake.host.browserStopped(k, o, reason),
+        tabClosed: (conv) => fake.host.browserTabClosed(conv),
+      });
+      const { sessionId } = await fake.host.createSession({ modelId: MODEL, cwd: fake.project });
+      const cwd = realpathSync(fake.project);
+      const hostAny = fake.host as unknown as {
+        running: { process: unknown; browserGuardHook: string | null } | null;
+        sessions: Map<string, { browserKey: string | null }>;
+        onRequest: (proc: unknown, method: string, params: unknown) => Promise<{ result: unknown }>;
+      };
+      const running = hostAny.running!;
+      const key = hostAny.sessions.get(sessionId)!.browserKey!;
+      const target = { endpoint: service.endpoint, key };
+
+      const askBrowser = (toolCallId: string, tool: string, input: Json, childId: string | null) =>
+        hostAny.onRequest(running.process, 'session/request_permission', {
+          sessionId,
+          toolCall: {
+            toolCallId,
+            kind: 'other',
+            title: `mlx_browser__${tool}`,
+            rawInput: { variant: 'MCPTool', tool_name: `mlx_browser__${tool}`, tool_input: input },
+            _meta: {
+              'x.ai/tool': { version: 1, name: `mlx_browser__${tool}`, kind: 'other', namespace: 'mcp' },
+            },
+          },
+          options: [
+            { optionId: 'allow-once', name: 'Allow once', kind: 'allow_once' },
+            { optionId: 'reject-once', name: 'Deny', kind: 'reject_once' },
+          ],
+          _meta: {
+            hookAsk: { hookName: running.browserGuardHook! },
+            'x.ai/hookAsks': [running.browserGuardHook!],
+            ...(childId === null
+              ? {}
+              : { 'x.ai/requester': { sessionId: childId, label: 'Helper', runId: null, cwd } }),
+          },
+        });
+
+      const openCall: BrowserCall = { tool: 'browser_open', url: 'https://shop.example/' };
+      const clickCall: BrowserCall = { tool: 'browser_click', ref: 'e3' };
+
+      // 1. Start Turn 1; live helper h-1 spawns during Turn 1 and has NOT yet called any browser tool.
+      const turn1 = fake.host.startTurn(sessionId, 'turn-1', { modelId: MODEL, cwd: fake.project });
+      await until(() => fake.host.liveActivity(sessionId).agents.some((a) => a.childId === 'h-1'));
+      const turn1Id = fake.host.turnState(sessionId)!.turnId;
+
+      // Parent Turn 1 opens a page in the agent tab.
+      expect(
+        (await askBrowser('call_parent_open', 'browser_open', { url: 'https://shop.example/' }, null)).result,
+      ).toEqual(ALLOW);
+      const openReply = await askBroker(target, openCall, 'call_parent_open');
+      expect(parseBrowserResultText(openReply.text)?.kind).toBe('page');
+      expect(mainOps).toEqual([{ owner: turn1Id, kind: 'open' }]);
+
+      // 2. User presses Stop on the agent bar -> parent turn and live helper h-1 are stopped.
+      emitEvent({ conv: sessionId, kind: 'stop', gen: 1, owners: [] });
+
+      // 3. h-1 makes its FIRST browser calls in Work Bypass -> broker returns `stopped` and NEVER reaches MAIN.
+      expect((await askBrowser('call_h1_click', 'browser_click', { ref: 'e3' }, 'h-1')).result).toEqual(ALLOW);
+      const h1Click = await askBroker(target, clickCall, 'call_h1_click');
+      expect(parseBrowserResultText(h1Click.text)).toMatchObject({ kind: 'error', code: 'stopped' });
+
+      expect(
+        (await askBrowser('call_h1_open', 'browser_open', { url: 'https://shop.example/' }, 'h-1')).result,
+      ).toEqual(ALLOW);
+      const h1Open = await askBroker(target, openCall, 'call_h1_open');
+      expect(parseBrowserResultText(h1Open.text)).toMatchObject({ kind: 'error', code: 'stopped' });
+      expect(mainOps).toHaveLength(1);
+
+      // 4. Stopped Turn 1 spawns a SECOND helper h-2 while still active -> h-2 MUST ALSO answer `stopped` at the broker.
+      writeFileSync(spawn2, '');
+      await until(() => fake.host.liveActivity(sessionId).agents.some((a) => a.childId === 'h-2'));
+
+      expect(
+        (await askBrowser('call_h2_open', 'browser_open', { url: 'https://shop.example/' }, 'h-2')).result,
+      ).toEqual(ALLOW);
+      const h2Open = await askBroker(target, openCall, 'call_h2_open');
+      expect(parseBrowserResultText(h2Open.text)).toMatchObject({ kind: 'error', code: 'stopped' });
+      expect(mainOps).toHaveLength(1);
+
+      // 5. End h-1, h-2, and Turn 1; then Turn 2 and its new helper h-3 MUST browse cleanly again.
+      writeFileSync(end1, '');
+      writeFileSync(end2, '');
+      await until(() => fake.host.liveActivity(sessionId).agents.length === 0);
+      writeFileSync(endTurn1, '');
+      expect((await turn1.done).outcome).toBe('completed');
+
+      const turn2 = fake.host.startTurn(sessionId, 'turn-2', { modelId: MODEL, cwd: fake.project });
+      await until(() => fake.host.liveActivity(sessionId).agents.some((a) => a.childId === 'h-3'));
+      const turn2Id = fake.host.turnState(sessionId)!.turnId;
+
+      expect(
+        (await askBrowser('call_parent2_open', 'browser_open', { url: 'https://shop.example/' }, null)).result,
+      ).toEqual(ALLOW);
+      const open2Reply = await askBroker(target, openCall, 'call_parent2_open');
+      expect(parseBrowserResultText(open2Reply.text)?.kind).toBe('page');
+
+      expect((await askBrowser('call_h3_click', 'browser_click', { ref: 'e3' }, 'h-3')).result).toEqual(ALLOW);
+      const h3Click = await askBroker(target, clickCall, 'call_h3_click');
+      expect(parseBrowserResultText(h3Click.text)?.kind).toBe('page');
+      expect(mainOps).toEqual([
+        { owner: turn1Id, kind: 'open' },
+        { owner: turn2Id, kind: 'open' },
+        { owner: 'helper:h-3', kind: 'click' },
+      ]);
+
+      writeFileSync(end3, '');
+      await until(() => fake.host.liveActivity(sessionId).agents.length === 0);
+      writeFileSync(endTurn2, '');
+      expect((await turn2.done).outcome).toBe('completed');
+    } finally {
+      await fake.close();
+      await service.close();
+    }
+  }, 20_000);
+
+  it('tab close while a standalone helper drove the tab propagates TAB_CLOSED_REASON to sibling helpers, the parent turn, and later helpers spawned by that turn', async () => {
+    const gates = mkdtempSync(join(tmpdir(), 'mlx-browser-close-helper-'));
+    roots.push(gates);
+    const endA = join(gates, 'end-a');
+    const endB = join(gates, 'end-b');
+    const spawnC = join(gates, 'spawn-c');
+    const endC = join(gates, 'end-c');
+    const endTurn = join(gates, 'end-turn');
+    const brokerDir = mkdtempSync(join(tmpdir(), 'mlxb-close-helper-'));
+    roots.push(brokerDir);
+    const mainOps: Array<{ owner: string; kind: AgentTabOp['kind'] }> = [];
+    const listeners = new Set<(event: AgentTabEvent) => void>();
+    const emitEvent = (event: AgentTabEvent): void => {
+      for (const listener of listeners) listener(event);
+    };
+    const page: AgentTabReply = {
+      ok: true,
+      page: {
+        url: 'https://shop.example/',
+        title: 'Shop',
+        loading: false,
+        newDocument: false,
+        urlChanged: false,
+        titleChanged: false,
+        target: null,
+        picked: null,
+        pressed: null,
+        stayed: false,
+        events: [],
+      },
+      walk: { doc: 'aaaaaaaaaaaaaaaa', vw: 1280, vh: 800, modal: null, cut: false, sections: [], items: [] },
+      read: null,
+      image: null,
+    };
+    const control: BrowserControl = {
+      call: (_id, req) => {
+        if (req.op.kind !== 'release' && req.op.kind !== 'end' && req.op.kind !== 'close') {
+          mainOps.push({ owner: req.owner, kind: req.op.kind });
+        }
+        return Promise.resolve({ reply: page, admitted: true, tab: 1 });
+      },
+      abort: () => {},
+      onEvent: (listener) => {
+        listeners.add(listener);
+        return () => listeners.delete(listener);
+      },
+    };
+    const service = new BrowserService({ dir: brokerDir, control });
+    const fake = await browserFake({
+      mode: 'work',
+      permission: { modeOf: () => 'bypass', watched: () => true },
+      browser: service,
+      scenario: () =>
+        scenario('work-always', [
+          {
+            match: 'go',
+            steps: [
+              { helper: { child: 'h-a', description: 'Helper A', wake: false, endOn: endA } },
+              { helper: { child: 'h-b', description: 'Helper B', wake: false, endOn: endB } },
+              { holdOn: spawnC },
+              { helper: { child: 'h-c', description: 'Helper C', wake: false, endOn: endC } },
+              { holdOn: endTurn },
+              ...END,
+            ],
+          },
+        ]),
+    });
+    try {
+      service.attach({
+        session: (k) => {
+          const found = fake.host.browserSession(k);
+          return found === null ? null : { conv: found.conv, images: false };
+        },
+        allowsOpen: () => true,
+        ledgerAdd: () => {},
+        holdCap: (k, o, on) => fake.host.browserHoldCap(k, o, on),
+        stopped: (k, o, reason) => fake.host.browserStopped(k, o, reason),
+        tabClosed: (conv) => fake.host.browserTabClosed(conv),
+      });
+      const { sessionId } = await fake.host.createSession({ modelId: MODEL, cwd: fake.project });
+      const cwd = realpathSync(fake.project);
+      const hostAny = fake.host as unknown as {
+        running: { process: unknown; browserGuardHook: string | null } | null;
+        sessions: Map<string, { browserKey: string | null }>;
+        onRequest: (proc: unknown, method: string, params: unknown) => Promise<{ result: unknown }>;
+      };
+      const running = hostAny.running!;
+      const key = hostAny.sessions.get(sessionId)!.browserKey!;
+      const target = { endpoint: service.endpoint, key };
+
+      const askBrowser = (toolCallId: string, tool: string, input: Json, childId: string | null) =>
+        hostAny.onRequest(running.process, 'session/request_permission', {
+          sessionId,
+          toolCall: {
+            toolCallId,
+            kind: 'other',
+            title: `mlx_browser__${tool}`,
+            rawInput: { variant: 'MCPTool', tool_name: `mlx_browser__${tool}`, tool_input: input },
+            _meta: {
+              'x.ai/tool': { version: 1, name: `mlx_browser__${tool}`, kind: 'other', namespace: 'mcp' },
+            },
+          },
+          options: [
+            { optionId: 'allow-once', name: 'Allow once', kind: 'allow_once' },
+            { optionId: 'reject-once', name: 'Deny', kind: 'reject_once' },
+          ],
+          _meta: {
+            hookAsk: { hookName: running.browserGuardHook! },
+            'x.ai/hookAsks': [running.browserGuardHook!],
+            ...(childId === null
+              ? {}
+              : { 'x.ai/requester': { sessionId: childId, label: 'Helper', runId: null, cwd } }),
+          },
+        });
+
+      const openCall: BrowserCall = { tool: 'browser_open', url: 'https://shop.example/' };
+      const turn = fake.host.startTurn(sessionId, 'go', { modelId: MODEL, cwd: fake.project });
+      await until(
+        () =>
+          fake.host.liveActivity(sessionId).agents.some((a) => a.childId === 'h-a') &&
+          fake.host.liveActivity(sessionId).agents.some((a) => a.childId === 'h-b'),
+      );
+
+      // Only h-a drives the tab; parent turn and sibling h-b have not touched the browser yet.
+      expect(
+        (await askBrowser('call_ha_open', 'browser_open', { url: 'https://shop.example/' }, 'h-a')).result,
+      ).toEqual(ALLOW);
+      expect(parseBrowserResultText((await askBroker(target, openCall, 'call_ha_open')).text)?.kind).toBe('page');
+      expect(mainOps).toEqual([{ owner: 'helper:h-a', kind: 'open' }]);
+
+      // User closes the agent tab -> TAB_CLOSED_REASON propagates to h-b, the spawning parent turn, and later helper h-c.
+      emitEvent({ conv: sessionId, kind: 'closed', gen: 1, owners: [] });
+
+      expect(
+        (await askBrowser('call_hb_open', 'browser_open', { url: 'https://shop.example/' }, 'h-b')).result,
+      ).toEqual(ALLOW);
+      const hbReply = await askBroker(target, openCall, 'call_hb_open');
+      expect(parseBrowserResultText(hbReply.text)).toMatchObject({
+        kind: 'error',
+        code: 'stopped',
+        reason: TAB_CLOSED_REASON,
+      });
+
+      // Parent turn is also stopped and refused immediately at permission time with no grant.
+      expect(
+        (await askBrowser('call_parent_open', 'browser_open', { url: 'https://shop.example/' }, null)).result,
+      ).toEqual(denied(BROWSER_STOPPED_NOTE));
+
+      // Helper h-c spawned later by the same turn inherits TAB_CLOSED_REASON.
+      writeFileSync(spawnC, '');
+      await until(() => fake.host.liveActivity(sessionId).agents.some((a) => a.childId === 'h-c'));
+      expect(
+        (await askBrowser('call_hc_open', 'browser_open', { url: 'https://shop.example/' }, 'h-c')).result,
+      ).toEqual(ALLOW);
+      const hcReply = await askBroker(target, openCall, 'call_hc_open');
+      expect(parseBrowserResultText(hcReply.text)).toMatchObject({
+        kind: 'error',
+        code: 'stopped',
+        reason: TAB_CLOSED_REASON,
+      });
+      expect(mainOps).toHaveLength(1);
+
+      writeFileSync(endA, '');
+      writeFileSync(endB, '');
+      writeFileSync(endC, '');
+      await until(() => fake.host.liveActivity(sessionId).agents.length === 0);
+      writeFileSync(endTurn, '');
+      expect((await turn.done).outcome).toBe('completed');
+    } finally {
+      await fake.close();
+      await service.close();
+    }
+  }, 20_000);
+
+  it('cancelTurn closes pending cards, aborts queued jobs, and stops subsequent browser calls for helpers spawned by that turn without affecting helpers from completed turns', async () => {
+    const gates = mkdtempSync(join(tmpdir(), 'mlx-browser-cancel-turn-helper-'));
+    roots.push(gates);
+    const endBg = join(gates, 'end-bg');
+    const end1 = join(gates, 'end-1');
+    const spawnLate = join(gates, 'spawn-late');
+    const endLate = join(gates, 'end-late');
+    const endTurn2 = join(gates, 'end-turn2');
+    const brokerDir = mkdtempSync(join(tmpdir(), 'mlxb-cancel-turn-helper-'));
+    roots.push(brokerDir);
+    const mainOps: Array<{ owner: string; kind: AgentTabOp['kind'] }> = [];
+    let holdParentOpen = false;
+    let releaseParentOpen: (() => void) | null = null;
+    const page: AgentTabReply = {
+      ok: true,
+      page: {
+        url: 'https://shop.example/',
+        title: 'Shop',
+        loading: false,
+        newDocument: false,
+        urlChanged: false,
+        titleChanged: false,
+        target: null,
+        picked: null,
+        pressed: null,
+        stayed: false,
+        events: [],
+      },
+      walk: {
+        doc: 'aaaaaaaaaaaaaaaa',
+        vw: 1280,
+        vh: 800,
+        modal: null,
+        cut: false,
+        sections: [],
+        items: [
+          {
+            t: 'c',
+            ref: 3,
+            role: 'button',
+            name: 'Buy',
+            hint: null,
+            states: [],
+            value: null,
+            options: null,
+            more: 0,
+            pos: 'v',
+            sec: 0,
+          },
+        ],
+      },
+      read: null,
+      image: null,
+    };
+    const control: BrowserControl = {
+      call: (_id, req) => {
+        if (req.op.kind !== 'release' && req.op.kind !== 'end' && req.op.kind !== 'close') {
+          mainOps.push({ owner: req.owner, kind: req.op.kind });
+        }
+        if (holdParentOpen && req.op.kind === 'open' && !req.owner.startsWith('helper:')) {
+          holdParentOpen = false;
+          return new Promise((resolve) => {
+            releaseParentOpen = () => resolve({ reply: page, admitted: true, tab: 1 });
+          });
+        }
+        return Promise.resolve({ reply: page, admitted: true, tab: 1 });
+      },
+      abort: () => {},
+      onEvent: () => () => {},
+    };
+    let permissionMode: 'ask' | 'bypass' = 'bypass';
+    const service = new BrowserService({ dir: brokerDir, control });
+    const fake = await browserFake({
+      mode: 'work',
+      permission: { modeOf: () => permissionMode, watched: () => true },
+      browser: service,
+      timings: { cancelReplyMs: 20_000 },
+      scenario: () => ({
+        ...scenario('work-always', [
+          {
+            match: 'turn-1',
+            steps: [{ helper: { child: 'h-bg', description: 'Background helper', wake: false, endOn: endBg } }, ...END],
+          },
+          {
+            match: 'turn-2',
+            steps: [
+              { helper: { child: 'h-1', description: 'Turn-2 helper', wake: false, endOn: end1 } },
+              { holdOn: spawnLate },
+              { helper: { child: 'h-late', description: 'Late helper during cancel', wake: false, endOn: endLate } },
+              { holdOn: endTurn2 },
+              ...END,
+            ],
+          },
+        ]),
+        faults: { ignoreCancel: true },
+      }),
+    });
+    try {
+      service.attach({
+        session: (k) => {
+          const found = fake.host.browserSession(k);
+          return found === null ? null : { conv: found.conv, images: false };
+        },
+        allowsOpen: () => true,
+        ledgerAdd: () => {},
+        holdCap: (k, o, on) => fake.host.browserHoldCap(k, o, on),
+        stopped: (k, o, reason) => fake.host.browserStopped(k, o, reason),
+        tabClosed: (conv) => fake.host.browserTabClosed(conv),
+      });
+      const { sessionId } = await fake.host.createSession({ modelId: MODEL, cwd: fake.project });
+      const cwd = realpathSync(fake.project);
+      const hostAny = fake.host as unknown as {
+        running: { process: unknown; browserGuardHook: string | null } | null;
+        sessions: Map<string, { browserKey: string | null }>;
+        onRequest: (proc: unknown, method: string, params: unknown) => Promise<{ result: unknown }>;
+      };
+      const running = hostAny.running!;
+      const key = hostAny.sessions.get(sessionId)!.browserKey!;
+      const target = { endpoint: service.endpoint, key };
+
+      const askBrowser = (toolCallId: string, tool: string, input: Json, childId: string | null) =>
+        hostAny.onRequest(running.process, 'session/request_permission', {
+          sessionId,
+          toolCall: {
+            toolCallId,
+            kind: 'other',
+            title: `mlx_browser__${tool}`,
+            rawInput: { variant: 'MCPTool', tool_name: `mlx_browser__${tool}`, tool_input: input },
+            _meta: {
+              'x.ai/tool': { version: 1, name: `mlx_browser__${tool}`, kind: 'other', namespace: 'mcp' },
+            },
+          },
+          options: [
+            { optionId: 'allow-once', name: 'Allow once', kind: 'allow_once' },
+            { optionId: 'reject-once', name: 'Deny', kind: 'reject_once' },
+          ],
+          _meta: {
+            hookAsk: { hookName: running.browserGuardHook! },
+            'x.ai/hookAsks': [running.browserGuardHook!],
+            ...(childId === null
+              ? {}
+              : { 'x.ai/requester': { sessionId: childId, label: 'Helper', runId: null, cwd } }),
+          },
+        });
+
+      const openCall: BrowserCall = { tool: 'browser_open', url: 'https://shop.example/' };
+      const clickCall: BrowserCall = { tool: 'browser_click', ref: 'e3' };
+
+      // 1. Turn 1 spawns h-bg and finishes normally (finishTurn): h-bg must still browse cleanly after Turn 1 completes.
+      const turn1 = fake.host.startTurn(sessionId, 'turn-1', { modelId: MODEL, cwd: fake.project });
+      expect((await turn1.done).outcome).toBe('completed');
+      expect(fake.host.liveActivity(sessionId).agents.some((a) => a.childId === 'h-bg')).toBe(true);
+
+      expect(
+        (await askBrowser('call_hbg_open', 'browser_open', { url: 'https://shop.example/' }, 'h-bg')).result,
+      ).toEqual(ALLOW);
+      expect(parseBrowserResultText((await askBroker(target, openCall, 'call_hbg_open')).text)?.kind).toBe('page');
+      expect(mainOps).toEqual([{ owner: 'helper:h-bg', kind: 'open' }]);
+
+      // 2. Turn 2 starts and spawns h-1 while h-bg is still alive.
+      const turn2 = fake.host.startTurn(sessionId, 'turn-2', { modelId: MODEL, cwd: fake.project });
+      await until(() => fake.host.liveActivity(sessionId).agents.some((a) => a.childId === 'h-1'));
+      const turn2Id = fake.host.turnState(sessionId)!.turnId;
+
+      // Hold parent Turn 2's browser_open in MAIN so h-1's approved browser_click waits queued in the broker.
+      holdParentOpen = true;
+      expect(
+        (await askBrowser('call_parent2_open', 'browser_open', { url: 'https://shop.example/' }, null)).result,
+      ).toEqual(ALLOW);
+      const parentOpenPromise = askBroker(target, openCall, 'call_parent2_open');
+      await until(() => releaseParentOpen !== null);
+
+      // h-1 gets an approved browser_click that queues behind parent's in-flight call, plus an unused grant.
+      expect((await askBrowser('call_h1_queued', 'browser_click', { ref: 'e3' }, 'h-1')).result).toEqual(ALLOW);
+      await reserveCall(target, '1'.repeat(32), 'call_h1_queued', clickCall);
+      const h1QueuedPromise = runCall(target, '1'.repeat(32));
+      const brokerKeys = (service as unknown as { broker: { keys: Map<string, { session: { queue: unknown[] } }> } })
+        .broker.keys;
+      await until(() => [...brokerKeys.values()].some((entry) => entry.session.queue.length >= 2));
+      expect((await askBrowser('call_h1_unused', 'browser_click', { ref: 'e3' }, 'h-1')).result).toEqual(ALLOW);
+
+      // Switch to Ask so h-1 also has a pending permission card open when Stop is pressed.
+      permissionMode = 'ask';
+      const h1CardPromise = askBrowser('call_h1_card', 'browser_click', { ref: 'e3' }, 'h-1');
+      await until(() => fake.interactions.some((i) => i.interaction.toolCallId === 'call_h1_card'));
+      const h1Card = fake.interactions.find((i) => i.interaction.toolCallId === 'call_h1_card')!.interaction;
+
+      // 3. User clicks Stop (cancelTurn): h-1's card closes, queued click aborts (`stopped`) without reaching MAIN,
+      //    unused grant is dropped, and subsequent calls from h-1 or late-spawned h-late never reach MAIN.
+      expect(fake.host.cancel(sessionId)).toBe(true);
+
+      expect((await h1CardPromise).result).toEqual(CANCELLED);
+      expect(fake.closed).toContainEqual({ sessionId, id: h1Card.id, reason: 'cancelled' });
+
+      const h1QueuedReply = await h1QueuedPromise;
+      expect(parseBrowserResultText(h1QueuedReply.text)).toMatchObject({ kind: 'error', code: 'stopped' });
+
+      releaseParentOpen!();
+      await parentOpenPromise;
+
+      // Unused grant from before Stop was revoked and never reaches MAIN.
+      const h1UnusedReply = await askBroker(target, clickCall, 'call_h1_unused');
+      expect(parseBrowserResultText(h1UnusedReply.text)?.kind).toBe('error');
+
+      // Fresh browser call from h-1 in Bypass is rejected at the host permission gate (`cancelled`), mints no grant, and never reaches MAIN.
+      permissionMode = 'bypass';
+      expect((await askBrowser('call_h1_fresh', 'browser_click', { ref: 'e3' }, 'h-1')).result).toEqual(CANCELLED);
+      const h1FreshReply = await askBroker(target, clickCall, 'call_h1_fresh');
+      expect(parseBrowserResultText(h1FreshReply.text)?.kind).toBe('error');
+
+      // Late helper h-late spawned while Turn 2 is still cancelling inherits cancellation and never reaches MAIN.
+      writeFileSync(spawnLate, '');
+      await until(() => fake.host.liveActivity(sessionId).agents.some((a) => a.childId === 'h-late'));
+      expect(
+        (await askBrowser('call_hlate_open', 'browser_open', { url: 'https://shop.example/' }, 'h-late')).result,
+      ).toEqual(CANCELLED);
+      const hLateReply = await askBroker(target, openCall, 'call_hlate_open');
+      expect(parseBrowserResultText(hLateReply.text)?.kind).toBe('error');
+
+      // Meanwhile h-bg (from normally completed Turn 1) is unaffected and keeps browsing cleanly.
+      expect((await askBrowser('call_hbg_click', 'browser_click', { ref: 'e3' }, 'h-bg')).result).toEqual(ALLOW);
+      const hbgClickReply = await askBroker(target, clickCall, 'call_hbg_click');
+      expect(parseBrowserResultText(hbgClickReply.text)?.kind).toBe('page');
+
+      expect(mainOps).toEqual([
+        { owner: 'helper:h-bg', kind: 'open' },
+        { owner: turn2Id, kind: 'open' },
+        { owner: 'helper:h-bg', kind: 'click' },
+      ]);
+
+      writeFileSync(end1, '');
+      writeFileSync(endLate, '');
+      writeFileSync(endBg, '');
+      await until(() => fake.host.liveActivity(sessionId).agents.length === 0);
+      writeFileSync(endTurn2, '');
+      await turn2.done;
+    } finally {
+      await fake.close();
+      await service.close();
+    }
+  }, 20_000);
+
+  it('cancelTurn rejects Bash, file edit, and in-flight Bypass approvals for helpers spawned by the cancelled turn and late-spawned helpers while completed-turn background helpers still run', async () => {
+    const gates = mkdtempSync(join(tmpdir(), 'mlx-cancel-turn-helper-tools-'));
+    roots.push(gates);
+    const endBg = join(gates, 'end-bg');
+    const end1 = join(gates, 'end-1');
+    const spawnLate = join(gates, 'spawn-late');
+    const endLate = join(gates, 'end-late');
+    const endTurn2 = join(gates, 'end-turn2');
+    let holdModeWrite = false;
+    let releaseModeWrite: ((ok: boolean) => void) | null = null;
+    const { source } = fakeBrowser();
+    const fake = await browserFake({
+      mode: 'work',
+      permission: { modeOf: () => 'bypass', watched: () => true },
+      browser: source,
+      timings: { cancelReplyMs: 20_000 },
+      modeAllowed: () => {
+        if (!holdModeWrite) return Promise.resolve(true);
+        holdModeWrite = false;
+        return new Promise<boolean>((resolve) => {
+          releaseModeWrite = resolve;
+        });
+      },
+      scenario: () => ({
+        ...scenario('work-always', [
+          {
+            match: 'turn-1',
+            steps: [{ helper: { child: 'h-bg', description: 'Background helper', wake: false, endOn: endBg } }, ...END],
+          },
+          {
+            match: 'turn-2',
+            steps: [
+              { helper: { child: 'h-1', description: 'Turn-2 helper', wake: false, endOn: end1 } },
+              { holdOn: spawnLate },
+              { helper: { child: 'h-late', description: 'Late helper during cancel', wake: false, endOn: endLate } },
+              { holdOn: endTurn2 },
+              ...END,
+            ],
+          },
+        ]),
+        faults: { ignoreCancel: true },
+      }),
+    });
+    try {
+      const { sessionId } = await fake.host.createSession({ modelId: MODEL, cwd: fake.project });
+      const cwd = realpathSync(fake.project);
+      const hostAny = fake.host as unknown as {
+        running: { process: unknown; guardHook: string | null } | null;
+        onRequest: (proc: unknown, method: string, params: unknown) => Promise<{ result: unknown }>;
+      };
+      const running = hostAny.running!;
+      expect(running.guardHook).not.toBeNull();
+
+      const askBash = (toolCallId: string, childId: string | null) =>
+        hostAny.onRequest(running.process, 'session/request_permission', {
+          sessionId,
+          toolCall: {
+            toolCallId,
+            kind: 'execute',
+            title: 'Execute `echo hi`',
+            rawInput: { variant: 'Bash', command: 'echo hi', description: 'run', is_background: false },
+            _meta: { 'x.ai/tool': { version: 1, name: 'run_terminal_command', kind: 'execute', namespace: 'builtin' } },
+          },
+          options: [
+            { optionId: 'allow-once', name: 'Allow once', kind: 'allow_once' },
+            { optionId: 'reject-once', name: 'Deny', kind: 'reject_once' },
+          ],
+          _meta: {
+            hookAsk: { hookName: running.guardHook! },
+            'x.ai/hookAsks': [running.guardHook!],
+            ...(childId === null
+              ? {}
+              : { 'x.ai/requester': { sessionId: childId, label: 'Helper', runId: null, cwd } }),
+          },
+        });
+
+      const askEdit = (toolCallId: string, childId: string | null) =>
+        hostAny.onRequest(running.process, 'session/request_permission', {
+          sessionId,
+          toolCall: {
+            toolCallId,
+            kind: 'edit',
+            title: 'Edit `notes.txt`',
+            rawInput: {
+              variant: 'Edit',
+              file_path: join(cwd, 'notes.txt'),
+              old_string: 'a',
+              new_string: 'b',
+            },
+            _meta: { 'x.ai/tool': { version: 1, name: 'edit_file', kind: 'edit', namespace: 'builtin' } },
+          },
+          options: [
+            { optionId: 'allow-once', name: 'Allow once', kind: 'allow_once' },
+            { optionId: 'reject-once', name: 'Deny', kind: 'reject_once' },
+          ],
+          _meta: {
+            hookAsk: { hookName: running.guardHook! },
+            'x.ai/hookAsks': [running.guardHook!],
+            ...(childId === null
+              ? {}
+              : { 'x.ai/requester': { sessionId: childId, label: 'Helper', runId: null, cwd } }),
+          },
+        });
+
+      // 1. Turn 1 spawns h-bg and finishes normally (finishTurn).
+      const turn1 = fake.host.startTurn(sessionId, 'turn-1', { modelId: MODEL, cwd: fake.project });
+      expect((await turn1.done).outcome).toBe('completed');
+      expect(fake.host.liveActivity(sessionId).agents.some((a) => a.childId === 'h-bg')).toBe(true);
+
+      // 2. Turn 2 starts and spawns h-1 while agent cancellation is delayed (`ignoreCancel: true`).
+      const turn2 = fake.host.startTurn(sessionId, 'turn-2', { modelId: MODEL, cwd: fake.project });
+      await until(() => fake.host.liveActivity(sessionId).agents.some((a) => a.childId === 'h-1'));
+
+      // Start an in-flight Bypass Bash approval for h-1 paused inside `writeLine` (`onModeAllowed`).
+      holdModeWrite = true;
+      const inFlightBash = askBash('call_h1_inflight_bash', 'h-1');
+      await until(() => releaseModeWrite !== null);
+
+      // 3. User clicks Stop (`cancel(sessionId)`): marks Turn 2 and h-1 cancelled.
+      expect(fake.host.cancel(sessionId)).toBe(true);
+
+      // Completing the paused Bypass history write MUST fail `asks()`, withdraw the mark, and return CANCELLED.
+      releaseModeWrite!(true);
+      expect((await inFlightBash).result).toEqual(CANCELLED);
+      expect(fake.withdrawn).toHaveLength(1);
+      expect(fake.withdrawn[0]).toMatchObject({ toolCallId: 'call_h1_inflight_bash' });
+
+      // 4. While Turn 2 cancellation is still delayed, parent and h-1 Bash & Edit requests ALL return CANCELLED (NOT ALLOW).
+      expect((await askBash('call_parent_bash', null)).result).toEqual(CANCELLED);
+      expect((await askBash('call_h1_bash', 'h-1')).result).toEqual(CANCELLED);
+      expect((await askEdit('call_h1_edit', 'h-1')).result).toEqual(CANCELLED);
+
+      // 5. Late helper h-late spawned during the cancelled Turn 2 ALSO gets CANCELLED for Bash and Edit.
+      writeFileSync(spawnLate, '');
+      await until(() => fake.host.liveActivity(sessionId).agents.some((a) => a.childId === 'h-late'));
+      expect((await askBash('call_hlate_bash', 'h-late')).result).toEqual(CANCELLED);
+      expect((await askEdit('call_hlate_edit', 'h-late')).result).toEqual(CANCELLED);
+
+      // 6. Background helper h-bg whose spawning turn finished normally STILL gets ALLOW in Bypass.
+      expect((await askBash('call_hbg_bash', 'h-bg')).result).toEqual(ALLOW);
+
+      writeFileSync(end1, '');
+      writeFileSync(endLate, '');
+      writeFileSync(endBg, '');
+      await until(() => fake.host.liveActivity(sessionId).agents.length === 0);
+      writeFileSync(endTurn2, '');
+      await turn2.done;
+    } finally {
+      await fake.close();
+    }
+  }, 20_000);
+
+  it('cancelTurn on an active foreground Work turn cancels its own child helper without cancelling an unrelated scheduled helper regardless of notification order', async () => {
+    for (const order of ['spawn-then-fired', 'fired-then-spawn', 'spawn-cancel-then-fired'] as const) {
+      const gates = mkdtempSync(join(tmpdir(), `mlx-sched-cancel-${order}-`));
+      roots.push(gates);
+      const endChild = join(gates, 'end-child');
+      const endTurn = join(gates, 'end-turn');
+      const brokerDir = mkdtempSync(join(tmpdir(), `mlxb-sched-cancel-${order}-`));
+      roots.push(brokerDir);
+      const mainOps: Array<{ owner: string; kind: AgentTabOp['kind'] }> = [];
+      const page: AgentTabReply = {
+        ok: true,
+        page: {
+          url: 'https://shop.example/',
+          title: 'Shop',
+          loading: false,
+          newDocument: false,
+          urlChanged: false,
+          titleChanged: false,
+          target: null,
+          picked: null,
+          pressed: null,
+          stayed: false,
+          events: [],
+        },
+        walk: {
+          doc: 'bbbbbbbbbbbbbbbb',
+          vw: 1280,
+          vh: 800,
+          modal: null,
+          cut: false,
+          sections: [],
+          items: [],
+        },
+        read: null,
+        image: null,
+      };
+      const control: BrowserControl = {
+        call: (_id, req) => {
+          if (req.op.kind !== 'release' && req.op.kind !== 'end' && req.op.kind !== 'close') {
+            mainOps.push({ owner: req.owner, kind: req.op.kind });
+          }
+          return Promise.resolve({ reply: page, admitted: true, tab: 1 });
+        },
+        abort: () => {},
+        onEvent: () => () => {},
+      };
+      const service = new BrowserService({ dir: brokerDir, control });
+      const fake = await browserFake({
+        mode: 'work',
+        permission: { modeOf: () => 'bypass', watched: () => true },
+        browser: service,
+        timings: { cancelReplyMs: 20_000 },
+        scenario: () => ({
+          ...scenario('work-always', [
+            {
+              match: 'fg-turn',
+              steps: [
+                { helper: { child: 'h-child', description: 'Turn child helper', wake: false, endOn: endChild } },
+                { holdOn: endTurn },
+                ...END,
+              ],
+            },
+          ]),
+          faults: { ignoreCancel: true },
+        }),
+      });
+      try {
+        service.attach({
+          session: (k) => {
+            const found = fake.host.browserSession(k);
+            return found === null ? null : { conv: found.conv, images: false };
+          },
+          allowsOpen: () => true,
+          ledgerAdd: () => {},
+          holdCap: (k, o, on) => fake.host.browserHoldCap(k, o, on),
+          stopped: (k, o, reason) => fake.host.browserStopped(k, o, reason),
+          tabClosed: (conv) => fake.host.browserTabClosed(conv),
+        });
+        const { sessionId } = await fake.host.createSession({ modelId: MODEL, cwd: fake.project });
+        const cwd = realpathSync(fake.project);
+        const hostAny = fake.host as unknown as {
+          running: { process: unknown; guardHook: string | null; browserGuardHook: string | null } | null;
+          sessions: Map<string, { browserKey: string | null }>;
+          onNotification: (proc: unknown, method: string, params: unknown) => void;
+          onRequest: (proc: unknown, method: string, params: unknown) => Promise<{ result: unknown }>;
+        };
+        const running = hostAny.running!;
+        const key = hostAny.sessions.get(sessionId)!.browserKey!;
+        const target = { endpoint: service.endpoint, key };
+
+        const askBrowser = (toolCallId: string, childId: string | null) =>
+          hostAny.onRequest(running.process, 'session/request_permission', {
+            sessionId,
+            toolCall: {
+              toolCallId,
+              kind: 'other',
+              title: 'mlx_browser__browser_open',
+              rawInput: {
+                variant: 'MCPTool',
+                tool_name: 'mlx_browser__browser_open',
+                tool_input: { url: 'https://shop.example/' },
+              },
+              _meta: {
+                'x.ai/tool': { version: 1, name: 'mlx_browser__browser_open', kind: 'other', namespace: 'mcp' },
+              },
+            },
+            options: [
+              { optionId: 'allow-once', name: 'Allow once', kind: 'allow_once' },
+              { optionId: 'reject-once', name: 'Deny', kind: 'reject_once' },
+            ],
+            _meta: {
+              hookAsk: { hookName: running.browserGuardHook! },
+              'x.ai/hookAsks': [running.browserGuardHook!],
+              ...(childId === null
+                ? {}
+                : { 'x.ai/requester': { sessionId: childId, label: 'Helper', runId: null, cwd } }),
+            },
+          });
+
+        const askBash = (toolCallId: string, childId: string | null) =>
+          hostAny.onRequest(running.process, 'session/request_permission', {
+            sessionId,
+            toolCall: {
+              toolCallId,
+              kind: 'execute',
+              title: 'Execute `echo ok`',
+              rawInput: { variant: 'Bash', command: 'echo ok', description: 'run', is_background: false },
+              _meta: {
+                'x.ai/tool': { version: 1, name: 'run_terminal_command', kind: 'execute', namespace: 'builtin' },
+              },
+            },
+            options: [
+              { optionId: 'allow-once', name: 'Allow once', kind: 'allow_once' },
+              { optionId: 'reject-once', name: 'Deny', kind: 'reject_once' },
+            ],
+            _meta: {
+              hookAsk: { hookName: running.guardHook! },
+              'x.ai/hookAsks': [running.guardHook!],
+              ...(childId === null
+                ? {}
+                : { 'x.ai/requester': { sessionId: childId, label: 'Helper', runId: null, cwd } }),
+            },
+          });
+
+        const emitSchedSpawned = (): void => {
+          hostAny.onNotification(running.process, '_x.ai/session/update', {
+            sessionId,
+            update: {
+              sessionUpdate: 'subagent_spawned',
+              subagent_id: 'sub-sched',
+              child_session_id: 'h-sched',
+              parent_session_id: sessionId,
+              description: 'Scheduled job',
+            },
+          });
+        };
+        const emitSchedFired = (): void => {
+          hostAny.onNotification(running.process, '_x.ai/scheduled_task_fired', {
+            sessionId,
+            update: {
+              sessionUpdate: 'scheduled_task_fired',
+              task_id: 'sched-1',
+              prompt: 'Scheduled job',
+              human_schedule: 'every 5m',
+              next_fire_at: '2026-11-25T14:10:00Z',
+              subagent_id: 'sub-sched',
+            },
+          });
+        };
+        const emitSchedFinished = (): void => {
+          hostAny.onNotification(running.process, '_x.ai/session/update', {
+            sessionId,
+            update: {
+              sessionUpdate: 'subagent_finished',
+              subagent_id: 'sub-sched',
+              child_session_id: 'h-sched',
+            },
+          });
+        };
+
+        const openCall: BrowserCall = { tool: 'browser_open', url: 'https://shop.example/' };
+        const turn = fake.host.startTurn(sessionId, 'fg-turn', { modelId: MODEL, cwd: fake.project });
+        await until(() => fake.host.liveActivity(sessionId).agents.some((a) => a.childId === 'h-child'));
+
+        if (order === 'spawn-then-fired') {
+          emitSchedSpawned();
+          emitSchedFired();
+          expect(fake.host.cancel(sessionId)).toBe(true);
+        } else if (order === 'fired-then-spawn') {
+          emitSchedFired();
+          emitSchedSpawned();
+          expect(fake.host.cancel(sessionId)).toBe(true);
+        } else {
+          emitSchedSpawned();
+          expect(fake.host.cancel(sessionId)).toBe(true);
+          emitSchedFired();
+        }
+
+        // Foreground turn and its own spawned child `h-child` are cancelled for both browser and tool permissions.
+        expect((await askBrowser('call_fg_browser', null)).result).toEqual(CANCELLED);
+        expect((await askBash('call_fg_bash', null)).result).toEqual(CANCELLED);
+        expect((await askBrowser('call_child_browser', 'h-child')).result).toEqual(CANCELLED);
+        expect((await askBash('call_child_bash', 'h-child')).result).toEqual(CANCELLED);
+        expect(parseBrowserResultText((await askBroker(target, openCall, 'call_child_browser')).text)?.kind).toBe(
+          'error',
+        );
+
+        // Unrelated scheduled helper `h-sched` keeps both its browser calls and tool permissions cleanly.
+        expect((await askBash('call_sched_bash', 'h-sched')).result).toEqual(ALLOW);
+        expect((await askBrowser('call_sched_browser', 'h-sched')).result).toEqual(ALLOW);
+        expect(parseBrowserResultText((await askBroker(target, openCall, 'call_sched_browser')).text)?.kind).toBe(
+          'page',
+        );
+        expect(mainOps).toEqual([{ owner: 'helper:h-sched', kind: 'open' }]);
+
+        emitSchedFinished();
+        writeFileSync(endChild, '');
+        await until(() => fake.host.liveActivity(sessionId).agents.length === 0);
+        writeFileSync(endTurn, '');
+        await turn.done;
+      } finally {
+        await fake.close();
+        await service.close();
+      }
+    }
+  }, 30_000);
+
+  it('Peek Stop on a scheduled helper tab also stops an overlapping foreground Work turn, while a subsequent turn can browse again', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'mlx-br-pstop-'));
+    roots.push(dir);
+    const brokerDir = join(dir, 'broker');
+    mkdirSync(brokerDir, { recursive: true, mode: 0o700 });
+    const endTurn1 = join(dir, 'end-turn-1');
+    const endTurn2 = join(dir, 'end-turn-2');
+    const listeners = new Set<(event: AgentTabEvent) => void>();
+    const mainOps: Array<{ owner: string; kind: string }> = [];
+    const page: AgentTabReply = {
+      ok: true,
+      page: {
+        url: 'https://shop.example/',
+        title: 'Shop',
+        loading: false,
+        newDocument: true,
+        urlChanged: true,
+        titleChanged: true,
+        target: null,
+        picked: null,
+        pressed: null,
+        stayed: false,
+        events: [],
+      },
+      walk: {
+        doc: 'bbbbbbbbbbbbbbbb',
+        vw: 1280,
+        vh: 800,
+        modal: null,
+        cut: false,
+        sections: [],
+        items: [],
+      },
+      read: null,
+      image: null,
+    };
+    const control: BrowserControl = {
+      call: (_id, req) => {
+        if (req.op.kind !== 'release' && req.op.kind !== 'end' && req.op.kind !== 'close') {
+          mainOps.push({ owner: req.owner, kind: req.op.kind });
+        }
+        return Promise.resolve({ reply: page, admitted: true, tab: 1 });
+      },
+      abort: () => {},
+      onEvent: (listener) => {
+        listeners.add(listener);
+        return () => listeners.delete(listener);
+      },
+    };
+    const service = new BrowserService({ dir: brokerDir, control });
+    const fake = await browserFake({
+      mode: 'work',
+      permission: { modeOf: () => 'bypass', watched: () => true },
+      browser: service,
+      scenario: () =>
+        scenario('work-always', [
+          { match: 'fg-1', steps: [{ holdOn: endTurn1 }, ...END] },
+          { match: 'fg-2', steps: [{ holdOn: endTurn2 }, ...END] },
+        ]),
+    });
+    try {
+      service.attach({
+        session: (k) => {
+          const found = fake.host.browserSession(k);
+          return found === null ? null : { conv: found.conv, images: false };
+        },
+        allowsOpen: () => true,
+        ledgerAdd: () => {},
+        holdCap: (k, o, on) => fake.host.browserHoldCap(k, o, on),
+        stopped: (k, o, reason) => fake.host.browserStopped(k, o, reason),
+        tabClosed: (conv) => fake.host.browserTabClosed(conv),
+      });
+      const { sessionId } = await fake.host.createSession({ modelId: MODEL, cwd: fake.project });
+      const cwd = realpathSync(fake.project);
+      const hostAny = fake.host as unknown as {
+        running: { process: unknown; browserGuardHook: string | null } | null;
+        sessions: Map<string, { browserKey: string | null }>;
+        onNotification: (proc: unknown, method: string, params: unknown) => void;
+        onRequest: (proc: unknown, method: string, params: unknown) => Promise<{ result: unknown }>;
+      };
+      const running = hostAny.running!;
+      const key = hostAny.sessions.get(sessionId)!.browserKey!;
+      const target = { endpoint: service.endpoint, key };
+      const hook = running.browserGuardHook!;
+      const openCall: BrowserCall = { tool: 'browser_open', url: 'https://shop.example/' };
+
+      const askOpen = (toolCallId: string, childId: string | null) =>
+        hostAny.onRequest(running.process, 'session/request_permission', {
+          sessionId,
+          toolCall: {
+            toolCallId,
+            title: 'mlx_browser__browser_open',
+            kind: 'other',
+            rawInput: {
+              variant: 'MCPTool',
+              tool_name: 'mlx_browser__browser_open',
+              tool_input: { url: 'https://shop.example/' },
+            },
+            _meta: {
+              'x.ai/tool': { version: 1, name: 'mlx_browser__browser_open', kind: 'other', namespace: 'mcp' },
+            },
+          },
+          options: [
+            { optionId: 'allow-once', name: 'Allow once', kind: 'allow_once' },
+            { optionId: 'reject-once', name: 'Reject', kind: 'reject_once' },
+          ],
+          _meta: {
+            hookAsk: { hookName: hook },
+            'x.ai/hookAsks': [hook],
+            ...(childId === null
+              ? {}
+              : { 'x.ai/requester': { sessionId: childId, label: 'Scheduled', runId: null, cwd } }),
+          },
+        });
+
+      // Scheduled helper fires while idle and opens the agent tab.
+      hostAny.onNotification(running.process, '_x.ai/scheduled_task_fired', {
+        sessionId,
+        update: {
+          sessionUpdate: 'scheduled_task_fired',
+          task_id: 'sched-peek',
+          prompt: 'Scheduled check',
+          human_schedule: 'every 5m',
+          next_fire_at: '2026-11-25T14:10:00Z',
+          subagent_id: 'sub-sched-peek',
+        },
+      });
+      hostAny.onNotification(running.process, '_x.ai/session/update', {
+        sessionId,
+        update: {
+          sessionUpdate: 'subagent_spawned',
+          subagent_id: 'sub-sched-peek',
+          child_session_id: 'h-sched-peek',
+          parent_session_id: sessionId,
+          description: 'Scheduled check',
+        },
+      });
+      expect((await askOpen('call_sched_open', 'h-sched-peek')).result).toEqual(ALLOW);
+      expect(parseBrowserResultText((await askBroker(target, openCall, 'call_sched_open')).text)?.kind).toBe('page');
+      expect(mainOps).toEqual([{ owner: 'helper:h-sched-peek', kind: 'open' }]);
+
+      // An unrelated foreground turn starts (has NOT browsed yet), then the user clicks Peek Stop.
+      const turn1 = fake.host.startTurn(sessionId, 'fg-1', { modelId: MODEL, cwd: fake.project });
+      await until(() => fake.host.turnState(sessionId)?.phase === 'running');
+      for (const listener of listeners) {
+        listener({ conv: sessionId, kind: 'stop', gen: 1, owners: ['helper:h-sched-peek'] });
+      }
+
+      // The overlapping foreground turn is also stopped and cannot reopen the tab in the same turn.
+      const fgReply = await askOpen('call_fg1_open', null);
+      expect(fgReply.result).toMatchObject({ outcome: { outcome: 'selected', optionId: 'reject-once' } });
+      expect(parseBrowserResultText((await askBroker(target, openCall, 'call_fg1_open')).text)?.kind).toBe('error');
+      expect(mainOps).toHaveLength(1);
+
+      // Finish the scheduled helper and turn 1; turn 2 can browse cleanly again.
+      hostAny.onNotification(running.process, '_x.ai/session/update', {
+        sessionId,
+        update: {
+          sessionUpdate: 'subagent_finished',
+          subagent_id: 'sub-sched-peek',
+          child_session_id: 'h-sched-peek',
+        },
+      });
+      writeFileSync(endTurn1, '');
+      await turn1.done;
+
+      const turn2 = fake.host.startTurn(sessionId, 'fg-2', { modelId: MODEL, cwd: fake.project });
+      await until(() => fake.host.turnState(sessionId)?.phase === 'running');
+      expect((await askOpen('call_fg2_open', null)).result).toEqual(ALLOW);
+      expect(parseBrowserResultText((await askBroker(target, openCall, 'call_fg2_open')).text)?.kind).toBe('page');
+      expect(mainOps).toHaveLength(2);
+      writeFileSync(endTurn2, '');
+      await turn2.done;
+    } finally {
+      await fake.close();
+      await service.close();
+    }
+  }, 30_000);
+
+  it('retained schedule firing during an active rewind cannot approve shell/edit/browser tools, and closing an idle tab stops a live helper that has not yet browsed', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'mlx-br-r11-'));
+    roots.push(dir);
+    const brokerDir = join(dir, 'broker');
+    mkdirSync(brokerDir, { recursive: true, mode: 0o700 });
+    const endTurn1 = join(dir, 'end-turn-1');
+    const endTurn2 = join(dir, 'end-turn-2');
+    const endHelper = join(dir, 'end-helper');
+    const listeners = new Set<(event: AgentTabEvent) => void>();
+    const mainOps: Array<{ owner: string; kind: string }> = [];
+    const page: AgentTabReply = {
+      ok: true,
+      page: {
+        url: 'https://shop.example/',
+        title: 'Shop',
+        loading: false,
+        newDocument: true,
+        urlChanged: true,
+        titleChanged: true,
+        target: null,
+        picked: null,
+        pressed: null,
+        stayed: false,
+        events: [],
+      },
+      walk: { doc: 'bbbbbbbbbbbbbbbb', vw: 1280, vh: 800, modal: null, cut: false, sections: [], items: [] },
+      read: null,
+      image: null,
+    };
+    const control: BrowserControl = {
+      call: (_id, req) => {
+        if (req.op.kind !== 'release' && req.op.kind !== 'end' && req.op.kind !== 'close') {
+          mainOps.push({ owner: req.owner, kind: req.op.kind });
+        }
+        return Promise.resolve({ reply: page, admitted: true, tab: 1 });
+      },
+      abort: () => {},
+      onEvent: (listener) => {
+        listeners.add(listener);
+        return () => listeners.delete(listener);
+      },
+    };
+    const service = new BrowserService({ dir: brokerDir, control });
+    const fake = await browserFake({
+      mode: 'work',
+      permission: { modeOf: () => 'bypass', watched: () => true },
+      browser: service,
+      scenario: () =>
+        scenario('work-always', [
+          {
+            match: 't1',
+            steps: [
+              { helper: { child: 'h-idle-bg', description: 'Bg helper', wake: false, endOn: endHelper } },
+              { holdOn: endTurn1 },
+              ...END,
+            ],
+          },
+          { match: 't2', steps: [{ holdOn: endTurn2 }, ...END] },
+        ]),
+    });
+    try {
+      service.attach({
+        session: (k) => {
+          const found = fake.host.browserSession(k);
+          return found === null ? null : { conv: found.conv, images: false };
+        },
+        allowsOpen: () => true,
+        ledgerAdd: () => {},
+        holdCap: (k, o, on) => fake.host.browserHoldCap(k, o, on),
+        stopped: (k, o, reason) => fake.host.browserStopped(k, o, reason),
+        tabClosed: (conv) => fake.host.browserTabClosed(conv),
+      });
+      const { sessionId } = await fake.host.createSession({ modelId: MODEL, cwd: fake.project });
+      const cwd = realpathSync(fake.project);
+      const hostAny = fake.host as unknown as {
+        running: { process: unknown; guardHook: string | null; browserGuardHook: string | null } | null;
+        sessions: Map<string, { browserKey: string | null; op: unknown }>;
+        onNotification: (proc: unknown, method: string, params: unknown) => void;
+        onRequest: (proc: unknown, method: string, params: unknown) => Promise<{ result: unknown }>;
+      };
+      const running = hostAny.running!;
+      const session = hostAny.sessions.get(sessionId)!;
+      const key = session.browserKey!;
+      const target = { endpoint: service.endpoint, key };
+      const openCall: BrowserCall = { tool: 'browser_open', url: 'https://shop.example/' };
+
+      const askOpen = (toolCallId: string, childId: string | null) =>
+        hostAny.onRequest(running.process, 'session/request_permission', {
+          sessionId,
+          toolCall: {
+            toolCallId,
+            title: 'mlx_browser__browser_open',
+            kind: 'other',
+            rawInput: {
+              variant: 'MCPTool',
+              tool_name: 'mlx_browser__browser_open',
+              tool_input: { url: 'https://shop.example/' },
+            },
+            _meta: {
+              'x.ai/tool': { version: 1, name: 'mlx_browser__browser_open', kind: 'other', namespace: 'mcp' },
+            },
+          },
+          options: [
+            { optionId: 'allow-once', name: 'Allow once', kind: 'allow_once' },
+            { optionId: 'reject-once', name: 'Reject', kind: 'reject_once' },
+          ],
+          _meta: {
+            hookAsk: { hookName: running.browserGuardHook! },
+            'x.ai/hookAsks': [running.browserGuardHook!],
+            ...(childId === null ? {} : { 'x.ai/requester': { sessionId: childId, label: 'Bg', runId: null, cwd } }),
+          },
+        });
+      const askBash = (toolCallId: string, childId: string) =>
+        hostAny.onRequest(running.process, 'session/request_permission', {
+          sessionId,
+          toolCall: {
+            toolCallId,
+            kind: 'execute',
+            title: 'Execute `echo ok`',
+            rawInput: { variant: 'Bash', command: 'echo ok', description: 'run', is_background: false },
+            _meta: { 'x.ai/tool': { version: 1, name: 'run_terminal_command', kind: 'execute', namespace: 'builtin' } },
+          },
+          options: [
+            { optionId: 'allow-once', name: 'Allow once', kind: 'allow_once' },
+            { optionId: 'reject-once', name: 'Reject', kind: 'reject_once' },
+          ],
+          _meta: {
+            hookAsk: { hookName: running.guardHook! },
+            'x.ai/hookAsks': [running.guardHook!],
+            'x.ai/requester': { sessionId: childId, label: 'Scheduled', runId: null, cwd },
+          },
+        });
+
+      // Part 1: Turn 1 opens the tab and finishes, leaving `h-idle-bg` live without having browsed yet.
+      const turn1 = fake.host.startTurn(sessionId, 't1', { modelId: MODEL, cwd: fake.project });
+      await until(() => fake.host.liveActivity(sessionId).agents.some((a) => a.childId === 'h-idle-bg'));
+      expect((await askOpen('call_t1_open', null)).result).toEqual(ALLOW);
+      expect(parseBrowserResultText((await askBroker(target, openCall, 'call_t1_open')).text)?.kind).toBe('page');
+      writeFileSync(endTurn1, '');
+      await turn1.done;
+
+      // User closes the now-idle agent tab (owners: []).
+      for (const listener of listeners) {
+        listener({ conv: sessionId, kind: 'closed', gen: 1, owners: [] });
+      }
+      // `h-idle-bg` cannot recreate the closed tab in Work Bypass.
+      expect((await askOpen('call_bg_reopen', 'h-idle-bg')).result).toEqual(ALLOW);
+      const bgReopen = parseBrowserResultText((await askBroker(target, openCall, 'call_bg_reopen')).text);
+      expect(bgReopen).toMatchObject({ kind: 'error', code: 'stopped', reason: 'the tab was closed' });
+      expect(mainOps).toHaveLength(1);
+
+      writeFileSync(endHelper, '');
+      await until(() => fake.host.liveActivity(sessionId).agents.length === 0);
+
+      // Part 2: A retained schedule fires while a rewind op holds `session.op`.
+      session.op = { kind: 'rewind', stopping: false, sent: false };
+      hostAny.onNotification(running.process, '_x.ai/scheduled_task_fired', {
+        sessionId,
+        update: {
+          sessionUpdate: 'scheduled_task_fired',
+          task_id: 'sched-rewind',
+          prompt: 'Scheduled write',
+          human_schedule: 'every 5m',
+          next_fire_at: '2026-11-25T14:10:00Z',
+          subagent_id: 'sub-sched-rewind',
+        },
+      });
+      hostAny.onNotification(running.process, '_x.ai/session/update', {
+        sessionId,
+        update: {
+          sessionUpdate: 'subagent_spawned',
+          subagent_id: 'sub-sched-rewind',
+          child_session_id: 'h-sched-rewind',
+          parent_session_id: sessionId,
+          description: 'Scheduled write',
+        },
+      });
+      expect((await askBash('call_sched_rewind_bash', 'h-sched-rewind')).result).toEqual(CANCELLED);
+      expect((await askOpen('call_sched_rewind_open', 'h-sched-rewind')).result).toEqual(CANCELLED);
+      session.op = null;
+      hostAny.onNotification(running.process, '_x.ai/session/update', {
+        sessionId,
+        update: {
+          sessionUpdate: 'subagent_finished',
+          subagent_id: 'sub-sched-rewind',
+          child_session_id: 'h-sched-rewind',
+        },
+      });
+
+      // Next turn can browse cleanly again.
+      const turn2 = fake.host.startTurn(sessionId, 't2', { modelId: MODEL, cwd: fake.project });
+      await until(() => fake.host.turnState(sessionId)?.phase === 'running');
+      expect((await askOpen('call_t2_open', null)).result).toEqual(ALLOW);
+      expect(parseBrowserResultText((await askBroker(target, openCall, 'call_t2_open')).text)?.kind).toBe('page');
+      expect(mainOps).toHaveLength(2);
+      writeFileSync(endTurn2, '');
+      await turn2.done;
+    } finally {
+      await fake.close();
+      await service.close();
+    }
+  }, 30_000);
+
+  it('foreground helpers share their spawning turn 50-step budget and keep their own count if they outlive it, while scheduled helpers stay separate', async () => {
+    const gates = mkdtempSync(join(tmpdir(), 'mlx-browser-helper-budget-'));
+    roots.push(gates);
+    const brokerDir = mkdtempSync(join(tmpdir(), 'mlx-b-'));
+    roots.push(brokerDir);
+    const endTurn1 = join(gates, 'end-turn-1');
+    const endFgHelper = join(gates, 'end-fg-helper');
+    const endTurn2 = join(gates, 'end-turn-2');
+    const endBgHelper = join(gates, 'end-bg-helper');
+    const page: AgentTabReply = {
+      ok: true,
+      page: {
+        url: 'https://docs.example/',
+        title: 'Docs',
+        loading: false,
+        newDocument: true,
+        urlChanged: true,
+        titleChanged: true,
+        target: null,
+        picked: null,
+        pressed: null,
+        stayed: false,
+        events: [],
+      },
+      walk: { doc: 'cccccccccccccccc', vw: 1280, vh: 800, modal: null, cut: false, sections: [], items: [] },
+      read: null,
+      image: null,
+    };
+    const control: BrowserControl = {
+      call: () => Promise.resolve({ reply: page, admitted: true, tab: 1 }),
+      abort: () => {},
+      onEvent: () => () => {},
+    };
+    const service = new BrowserService({ dir: brokerDir, control });
+    const fake = await browserFake({
+      mode: 'work',
+      permission: { modeOf: () => 'bypass', watched: () => true },
+      browser: service,
+      scenario: () =>
+        scenario('work-always', [
+          {
+            match: 't1',
+            steps: [
+              { helper: { child: 'h-fg', description: 'Foreground helper', wake: false, endOn: endFgHelper } },
+              { holdOn: endTurn1 },
+              ...END,
+            ],
+          },
+          {
+            match: 't2',
+            steps: [
+              { helper: { child: 'h-bg', description: 'Background helper', wake: false, endOn: endBgHelper } },
+              { holdOn: endTurn2 },
+              ...END,
+            ],
+          },
+        ]),
+    });
+    try {
+      service.attach({
+        session: (k) => {
+          const found = fake.host.browserSession(k);
+          return found === null ? null : { conv: found.conv, images: false };
+        },
+        allowsOpen: () => true,
+        ledgerAdd: () => {},
+        holdCap: (k, o, on) => fake.host.browserHoldCap(k, o, on),
+        stopped: (k, o, reason) => fake.host.browserStopped(k, o, reason),
+        tabClosed: (conv) => fake.host.browserTabClosed(conv),
+      });
+      const { sessionId } = await fake.host.createSession({ modelId: MODEL, cwd: fake.project });
+      const cwd = realpathSync(fake.project);
+      const hostAny = fake.host as unknown as {
+        running: { process: unknown; browserGuardHook: string | null } | null;
+        sessions: Map<string, { browserKey: string | null }>;
+        onNotification: (proc: unknown, method: string, params: unknown) => void;
+        onRequest: (proc: unknown, method: string, params: unknown) => Promise<{ result: unknown }>;
+      };
+      const running = hostAny.running!;
+      const session = hostAny.sessions.get(sessionId)!;
+      const target = { endpoint: service.endpoint, key: session.browserKey! };
+      const snapCall: BrowserCall = { tool: 'browser_snapshot', offset: 0, find: null };
+      const askSnap = (toolCallId: string, childId: string | null) =>
+        hostAny.onRequest(running.process, 'session/request_permission', {
+          sessionId,
+          toolCall: {
+            toolCallId,
+            title: 'mlx_browser__browser_snapshot',
+            kind: 'other',
+            rawInput: {
+              variant: 'MCPTool',
+              tool_name: 'mlx_browser__browser_snapshot',
+              tool_input: {},
+            },
+            _meta: {
+              'x.ai/tool': { version: 1, name: 'mlx_browser__browser_snapshot', kind: 'other', namespace: 'mcp' },
+            },
+          },
+          options: [
+            { optionId: 'allow-once', name: 'Allow once', kind: 'allow_once' },
+            { optionId: 'reject-once', name: 'Reject', kind: 'reject_once' },
+          ],
+          _meta: {
+            hookAsk: { hookName: running.browserGuardHook! },
+            'x.ai/hookAsks': [running.browserGuardHook!],
+            ...(childId === null
+              ? {}
+              : { 'x.ai/requester': { sessionId: childId, label: 'Helper', runId: null, cwd } }),
+          },
+        });
+
+      // Part 1: Turn 1 (30 steps) + foreground helper (20 steps) exhaust the shared 50-step Work budget.
+      const turn1 = fake.host.startTurn(sessionId, 't1', { modelId: MODEL, cwd: fake.project });
+      await until(() => fake.host.liveActivity(sessionId).agents.some((a) => a.childId === 'h-fg'));
+      for (let i = 0; i < 30; i += 1) {
+        const callId = `call_t1_snap_${String(i)}`;
+        expect((await askSnap(callId, null)).result).toEqual(ALLOW);
+        expect(parseBrowserResultText((await askBroker(target, snapCall, callId)).text)?.kind).toBe('page');
+      }
+      for (let i = 0; i < 20; i += 1) {
+        const callId = `call_fg_snap_${String(i)}`;
+        expect((await askSnap(callId, 'h-fg')).result).toEqual(ALLOW);
+        expect(parseBrowserResultText((await askBroker(target, snapCall, callId)).text)?.kind).toBe('page');
+      }
+      // Step 51 from either the helper or the parent turn hits step-limit.
+      expect((await askSnap('call_fg_over', 'h-fg')).result).toEqual(ALLOW);
+      expect(parseBrowserResultText((await askBroker(target, snapCall, 'call_fg_over')).text)).toMatchObject({
+        kind: 'error',
+        code: 'step-limit',
+      });
+      expect((await askSnap('call_t1_over', null)).result).toEqual(ALLOW);
+      expect(parseBrowserResultText((await askBroker(target, snapCall, 'call_t1_over')).text)).toMatchObject({
+        kind: 'error',
+        code: 'step-limit',
+      });
+
+      // An independent scheduled helper firing during the exhausted turn keeps its own budget.
+      hostAny.onNotification(running.process, '_x.ai/scheduled_task_fired', {
+        sessionId,
+        update: {
+          sessionUpdate: 'scheduled_task_fired',
+          task_id: 'sched-budget',
+          prompt: 'Scheduled check',
+          human_schedule: 'every 5m',
+          next_fire_at: '2026-11-25T14:10:00Z',
+          subagent_id: 'sub-sched-budget',
+        },
+      });
+      hostAny.onNotification(running.process, '_x.ai/session/update', {
+        sessionId,
+        update: {
+          sessionUpdate: 'subagent_spawned',
+          subagent_id: 'sub-sched-budget',
+          child_session_id: 'h-sched-budget',
+          parent_session_id: sessionId,
+          description: 'Scheduled check',
+        },
+      });
+      expect((await askSnap('call_sched_ok', 'h-sched-budget')).result).toEqual(ALLOW);
+      expect(parseBrowserResultText((await askBroker(target, snapCall, 'call_sched_ok')).text)?.kind).toBe('page');
+      hostAny.onNotification(running.process, '_x.ai/session/update', {
+        sessionId,
+        update: {
+          sessionUpdate: 'subagent_finished',
+          subagent_id: 'sub-sched-budget',
+          child_session_id: 'h-sched-budget',
+        },
+      });
+      writeFileSync(endFgHelper, '');
+      writeFileSync(endTurn1, '');
+      await turn1.done;
+      await until(() => fake.host.liveActivity(sessionId).agents.length === 0);
+
+      // Part 2: A helper that uses 40 steps during Turn 2 and outlives Turn 2 keeps those 40 steps (only 10 left).
+      const turn2 = fake.host.startTurn(sessionId, 't2', { modelId: MODEL, cwd: fake.project });
+      await until(() => fake.host.liveActivity(sessionId).agents.some((a) => a.childId === 'h-bg'));
+      for (let i = 0; i < 40; i += 1) {
+        const callId = `call_bg_pre_${String(i)}`;
+        expect((await askSnap(callId, 'h-bg')).result).toEqual(ALLOW);
+        expect(parseBrowserResultText((await askBroker(target, snapCall, callId)).text)?.kind).toBe('page');
+      }
+      writeFileSync(endTurn2, '');
+      await turn2.done;
+      for (let i = 0; i < 10; i += 1) {
+        const callId = `call_bg_post_${String(i)}`;
+        expect((await askSnap(callId, 'h-bg')).result).toEqual(ALLOW);
+        expect(parseBrowserResultText((await askBroker(target, snapCall, callId)).text)?.kind).toBe('page');
+      }
+      expect((await askSnap('call_bg_over', 'h-bg')).result).toEqual(ALLOW);
+      expect(parseBrowserResultText((await askBroker(target, snapCall, 'call_bg_over')).text)).toMatchObject({
+        kind: 'error',
+        code: 'step-limit',
+      });
+      writeFileSync(endBgHelper, '');
+      await until(() => fake.host.liveActivity(sessionId).agents.length === 0);
+    } finally {
+      await fake.close();
+      await service.close();
+    }
+  }, 30_000);
+
+  it('interrupted Work turn cancels its spawned helper even without cancelTurn while preserving independent scheduled helpers', async () => {
+    const gates = mkdtempSync(join(tmpdir(), 'mlx-browser-interrupted-helper-'));
+    roots.push(gates);
+    const brokerDir = mkdtempSync(join(tmpdir(), 'mlx-bi-'));
+    roots.push(brokerDir);
+    const endFgHelper = join(gates, 'end-fg-helper');
+    const endTurn1 = join(gates, 'end-turn-1');
+    const page: AgentTabReply = {
+      ok: true,
+      page: {
+        url: 'https://docs.example/',
+        title: 'Docs',
+        loading: false,
+        newDocument: true,
+        urlChanged: true,
+        titleChanged: true,
+        target: null,
+        picked: null,
+        pressed: null,
+        stayed: false,
+        events: [],
+      },
+      walk: { doc: 'dddddddddddddddd', vw: 1280, vh: 800, modal: null, cut: false, sections: [], items: [] },
+      read: null,
+      image: null,
+    };
+    const control: BrowserControl = {
+      call: () => Promise.resolve({ reply: page, admitted: true, tab: 1 }),
+      abort: () => {},
+      onEvent: () => () => {},
+    };
+    const service = new BrowserService({ dir: brokerDir, control });
+    const fake = await browserFake({
+      mode: 'work',
+      permission: { modeOf: () => 'bypass', watched: () => true },
+      browser: service,
+      scenario: () =>
+        scenario('work-always', [
+          {
+            match: 't1',
+            steps: [
+              { helper: { child: 'h-int-fg', description: 'Fg helper', wake: false, endOn: endFgHelper } },
+              { holdOn: endTurn1 },
+              { end: { stopReason: 'cancelled' } },
+            ],
+          },
+        ]),
+    });
+    try {
+      service.attach({
+        session: (k) => {
+          const found = fake.host.browserSession(k);
+          return found === null ? null : { conv: found.conv, images: false };
+        },
+        allowsOpen: () => true,
+        ledgerAdd: () => {},
+        holdCap: (k, o, on) => fake.host.browserHoldCap(k, o, on),
+        stopped: (k, o, reason) => fake.host.browserStopped(k, o, reason),
+        tabClosed: (conv) => fake.host.browserTabClosed(conv),
+      });
+      const { sessionId } = await fake.host.createSession({ modelId: MODEL, cwd: fake.project });
+      const cwd = realpathSync(fake.project);
+      const hostAny = fake.host as unknown as {
+        running: { process: unknown; guardHook: string | null; browserGuardHook: string | null } | null;
+        sessions: Map<string, { browserKey: string | null }>;
+        onNotification: (proc: unknown, method: string, params: unknown) => void;
+        onRequest: (proc: unknown, method: string, params: unknown) => Promise<{ result: unknown }>;
+      };
+      const running = hostAny.running!;
+      const askBash = (toolCallId: string, childId: string) =>
+        hostAny.onRequest(running.process, 'session/request_permission', {
+          sessionId,
+          toolCall: {
+            toolCallId,
+            kind: 'execute',
+            title: 'Execute `echo ok`',
+            rawInput: { variant: 'Bash', command: 'echo ok', description: 'run', is_background: false },
+            _meta: { 'x.ai/tool': { version: 1, name: 'run_terminal_command', kind: 'execute', namespace: 'builtin' } },
+          },
+          options: [
+            { optionId: 'allow-once', name: 'Allow once', kind: 'allow_once' },
+            { optionId: 'reject-once', name: 'Reject', kind: 'reject_once' },
+          ],
+          _meta: {
+            hookAsk: { hookName: running.guardHook! },
+            'x.ai/hookAsks': [running.guardHook!],
+            'x.ai/requester': { sessionId: childId, label: 'Helper', runId: null, cwd },
+          },
+        });
+      const askSnap = (toolCallId: string, childId: string) =>
+        hostAny.onRequest(running.process, 'session/request_permission', {
+          sessionId,
+          toolCall: {
+            toolCallId,
+            title: 'mlx_browser__browser_snapshot',
+            kind: 'other',
+            rawInput: { variant: 'MCPTool', tool_name: 'mlx_browser__browser_snapshot', tool_input: {} },
+            _meta: {
+              'x.ai/tool': { version: 1, name: 'mlx_browser__browser_snapshot', kind: 'other', namespace: 'mcp' },
+            },
+          },
+          options: [
+            { optionId: 'allow-once', name: 'Allow once', kind: 'allow_once' },
+            { optionId: 'reject-once', name: 'Reject', kind: 'reject_once' },
+          ],
+          _meta: {
+            hookAsk: { hookName: running.browserGuardHook! },
+            'x.ai/hookAsks': [running.browserGuardHook!],
+            'x.ai/requester': { sessionId: childId, label: 'Helper', runId: null, cwd },
+          },
+        });
+
+      const turn1 = fake.host.startTurn(sessionId, 't1', { modelId: MODEL, cwd: fake.project });
+      await until(() => fake.host.liveActivity(sessionId).agents.some((a) => a.childId === 'h-int-fg'));
+
+      // Fire an independent scheduled helper during the same turn.
+      hostAny.onNotification(running.process, '_x.ai/scheduled_task_fired', {
+        sessionId,
+        update: {
+          sessionUpdate: 'scheduled_task_fired',
+          task_id: 'sched-int',
+          prompt: 'Scheduled check',
+          human_schedule: 'every 5m',
+          next_fire_at: '2026-11-25T14:10:00Z',
+          subagent_id: 'sub-sched-int',
+        },
+      });
+      hostAny.onNotification(running.process, '_x.ai/session/update', {
+        sessionId,
+        update: {
+          sessionUpdate: 'subagent_spawned',
+          subagent_id: 'sub-sched-int',
+          child_session_id: 'h-sched-int',
+          parent_session_id: sessionId,
+          description: 'Scheduled check',
+        },
+      });
+
+      // Turn 1 ends via agent-reported `cancelled` (no `cancelTurn` call from host -> `interrupted`).
+      writeFileSync(endTurn1, '');
+      expect((await turn1.done).outcome).toBe('interrupted');
+
+      // Surviving helper spawned by the interrupted turn is rejected for both Bash and browser calls.
+      expect((await askBash('call_int_fg_bash', 'h-int-fg')).result).toEqual(CANCELLED);
+      expect((await askSnap('call_int_fg_snap', 'h-int-fg')).result).toEqual(CANCELLED);
+
+      // Independent scheduled helper is unaffected.
+      expect((await askBash('call_int_sched_bash', 'h-sched-int')).result).toEqual(ALLOW);
+      expect((await askSnap('call_int_sched_snap', 'h-sched-int')).result).toEqual(ALLOW);
+
+      hostAny.onNotification(running.process, '_x.ai/session/update', {
+        sessionId,
+        update: {
+          sessionUpdate: 'subagent_finished',
+          subagent_id: 'sub-sched-int',
+          child_session_id: 'h-sched-int',
+        },
+      });
+      writeFileSync(endFgHelper, '');
+      await until(() => fake.host.liveActivity(sessionId).agents.length === 0);
+    } finally {
+      await fake.close();
+      await service.close();
+    }
+  }, 30_000);
+
+  it('vision model switch in one Work conversation defers soft retirement while another conversation runs rewindPreview', async () => {
+    const VISION = 'qwen3.5-vl';
+    const root = mkdtempSync(join(tmpdir(), 'mlx-browser-preview-hold-'));
+    roots.push(root);
+    const project = join(root, 'project');
+    const userHome = join(root, 'home');
+    const agentHome = join(root, 'agent-home');
+    mkdirSync(project, { recursive: true });
+    mkdirSync(userHome, { recursive: true });
+    mkdirSync(agentHome, { recursive: true });
+    const paths = chatPaths(join(root, 'chat'));
+    const recordTo = join(root, 'record.jsonl');
+    const scenarioPath = join(root, 'scenario.json');
+    const base = readScenario('work-always');
+    (base.session as Json).mcpServers = 1;
+    (base.initialize as Json).models = [
+      { modelId: MODEL, totalContextTokens: 32768 },
+      { modelId: VISION, totalContextTokens: 65536 },
+    ];
+    (base as Json).faults = { delayMs: { '_x.ai/rewind/execute': 250 } };
+    writeFileSync(scenarioPath, JSON.stringify({ ...base, prompts: [{ match: '', steps: END }], recordTo }));
+    const engine = await startFakeEngine();
+    const { source } = fakeBrowser();
+    const host = new AgentHost({
+      mode: 'work',
+      paths,
+      resolveLaunch: () => ({
+        command: process.execPath,
+        args: [FAKE_AGENT, scenarioPath],
+        source: 'test',
+        tag: null,
+        versionVerified: false,
+      }),
+      readEndpoint: () =>
+        Promise.resolve({
+          version: 1,
+          pid: process.pid,
+          url: engine.url,
+          token: INFERENCE_TOKEN,
+          models: [
+            endpointModel(MODEL, `/models/${MODEL}`),
+            { ...endpointModel(VISION, `/models/${VISION}`), images: true },
+          ],
+        }),
+      providers: noProviders(),
+      clientVersion: '0.0.0-test',
+      chatSkills: { help: 'TEST CHAT HELP', web: 'TEST CHAT WEB' },
+      webServer: { command: process.execPath, script: join(root, 'no-server.js') },
+      baseEnv: { PATH: process.env.PATH ?? '/usr/bin:/bin', HOME: userHome },
+      agentHome,
+      homeDir: userHome,
+      username: 'tester',
+      timings: { stopEofMs: 300, stopTermMs: 300 },
+      browser: source,
+      browserServer: { command: process.execPath, script: join(root, 'no-browser.js') },
+      modelImages: (id: string) => Promise.resolve(id === VISION),
+      tempRoots: [],
+    });
+    try {
+      const convA = await host.createSession({ modelId: MODEL, cwd: project });
+      const convB = await host.createSession({ modelId: MODEL, cwd: project });
+      expect((await host.startTurn(convA.sessionId, 'first', { modelId: MODEL, cwd: project }).done).outcome).toBe(
+        'completed',
+      );
+      // Start delayed rewindPreview on convA, then immediately flip convB to a vision model.
+      const previewPromise = host.rewindPreview(convA.sessionId, { modelId: MODEL, cwd: project }, 0);
+      await host.setModel(convB.sessionId, VISION);
+      // Shared Work process stays alive while convA's rewindPreview completes.
+      expect(host.modeState().state).toBe('ready');
+      const preview = await previewPromise;
+      expect('files' in preview || 'refused' in preview).toBe(true);
+      // Once rewindPreview finishes, the deferred soft browser-images retirement runs cleanly.
+      await until(() => host.modeState().state === 'stopped');
+    } finally {
+      await host.close();
+      await engine.close();
+    }
+  }, 30_000);
+
+  it('terminal Deny on a foreground Work turn immediately blocks and cancels its spawned helpers while keeping completed-turn and scheduled helpers eligible', async () => {
+    const gates = mkdtempSync(join(tmpdir(), 'mlx-browser-deny-helper-'));
+    roots.push(gates);
+    const brokerDir = mkdtempSync(join(tmpdir(), 'mlx-bd-'));
+    roots.push(brokerDir);
+    const endCompletedHelper = join(gates, 'end-completed-helper');
+    const endDeniedHelper = join(gates, 'end-denied-helper');
+    const endTurn2 = join(gates, 'end-turn-2');
+    const page: AgentTabReply = {
+      ok: true,
+      page: {
+        url: 'https://docs.example/',
+        title: 'Docs',
+        loading: false,
+        newDocument: true,
+        urlChanged: true,
+        titleChanged: true,
+        target: null,
+        picked: null,
+        pressed: null,
+        stayed: false,
+        events: [],
+      },
+      walk: { doc: 'eeeeeeeeeeeeeeee', vw: 1280, vh: 800, modal: null, cut: false, sections: [], items: [] },
+      read: null,
+      image: null,
+    };
+    const control: BrowserControl = {
+      call: () => Promise.resolve({ reply: page, admitted: true, tab: 1 }),
+      abort: () => {},
+      onEvent: () => () => {},
+    };
+    const service = new BrowserService({ dir: brokerDir, control });
+    let mode: 'ask' | 'auto' | 'bypass' = 'ask';
+    const fake = await browserFake({
+      mode: 'work',
+      permission: { modeOf: () => mode, watched: () => true },
+      browser: service,
+      scenario: () =>
+        scenario('work-always', [
+          {
+            match: 't1',
+            steps: [
+              { helper: { child: 'h-ok-bg', description: 'Bg helper', wake: false, endOn: endCompletedHelper } },
+              ...END,
+            ],
+          },
+          {
+            match: 't2',
+            steps: [
+              { helper: { child: 'h-deny-fg', description: 'Fg helper', wake: false, endOn: endDeniedHelper } },
+              { holdOn: endTurn2 },
+              { end: { stopReason: 'cancelled' } },
+            ],
+          },
+        ]),
+    });
+    try {
+      service.attach({
+        session: (k) => {
+          const found = fake.host.browserSession(k);
+          return found === null ? null : { conv: found.conv, images: false };
+        },
+        allowsOpen: () => true,
+        ledgerAdd: () => {},
+        holdCap: (k, o, on) => fake.host.browserHoldCap(k, o, on),
+        stopped: (k, o, reason) => fake.host.browserStopped(k, o, reason),
+        tabClosed: (conv) => fake.host.browserTabClosed(conv),
+      });
+      const { sessionId } = await fake.host.createSession({ modelId: MODEL, cwd: fake.project });
+      const cwd = realpathSync(fake.project);
+      const hostAny = fake.host as unknown as {
+        running: { process: unknown; guardHook: string | null; browserGuardHook: string | null } | null;
+        sessions: Map<string, { browserKey: string | null }>;
+        onNotification: (proc: unknown, method: string, params: unknown) => void;
+        onRequest: (proc: unknown, method: string, params: unknown) => Promise<{ result: unknown }>;
+      };
+      const running = hostAny.running!;
+      const askBash = (toolCallId: string, childId: string | null) =>
+        hostAny.onRequest(running.process, 'session/request_permission', {
+          sessionId,
+          toolCall: {
+            toolCallId,
+            kind: 'execute',
+            title: 'Execute `echo ok`',
+            rawInput: { variant: 'Bash', command: 'echo ok', description: 'run', is_background: false },
+            _meta: { 'x.ai/tool': { version: 1, name: 'run_terminal_command', kind: 'execute', namespace: 'builtin' } },
+          },
+          options: [
+            { optionId: 'allow-once', name: 'Allow once', kind: 'allow_once' },
+            { optionId: 'reject-once', name: 'Reject', kind: 'reject_once' },
+          ],
+          _meta: {
+            hookAsk: { hookName: running.guardHook! },
+            'x.ai/hookAsks': [running.guardHook!],
+            ...(childId === null
+              ? {}
+              : { 'x.ai/requester': { sessionId: childId, label: 'Helper', runId: null, cwd } }),
+          },
+        });
+
+      // Turn 1 completes normally, leaving `h-ok-bg` running in the background.
+      expect((await fake.host.startTurn(sessionId, 't1', { modelId: MODEL, cwd: fake.project }).done).outcome).toBe(
+        'completed',
+      );
+      expect(fake.host.liveActivity(sessionId).agents.some((a) => a.childId === 'h-ok-bg')).toBe(true);
+
+      // Turn 2 spawns `h-deny-fg` and opens a permission card for the parent turn in Ask mode.
+      const turn2 = fake.host.startTurn(sessionId, 't2', { modelId: MODEL, cwd: fake.project });
+      await until(() => fake.host.liveActivity(sessionId).agents.some((a) => a.childId === 'h-deny-fg'));
+
+      // Also fire an independent scheduled helper during Turn 2.
+      hostAny.onNotification(running.process, '_x.ai/scheduled_task_fired', {
+        sessionId,
+        update: {
+          sessionUpdate: 'scheduled_task_fired',
+          task_id: 'sched-deny',
+          prompt: 'Scheduled check',
+          human_schedule: 'every 5m',
+          next_fire_at: '2026-11-25T14:10:00Z',
+          subagent_id: 'sub-sched-deny',
+        },
+      });
+      hostAny.onNotification(running.process, '_x.ai/session/update', {
+        sessionId,
+        update: {
+          sessionUpdate: 'subagent_spawned',
+          subagent_id: 'sub-sched-deny',
+          child_session_id: 'h-sched-deny',
+          parent_session_id: sessionId,
+          description: 'Scheduled check',
+        },
+      });
+
+      // Open a permission card for the helper itself AND a second sibling card for the same helper.
+      const helperAsk = askBash('call_helper_deny', 'h-deny-fg');
+      const siblingAsk = askBash('call_helper_sibling', 'h-deny-fg');
+      await until(() => fake.interactions.filter((i) => i.interaction.kind === 'permission').length === 2);
+      const helperCard = fake.interactions.find(
+        (i) => i.interaction.kind === 'permission' && i.interaction.toolCallId === 'call_helper_deny',
+      )!.interaction;
+
+      // User presses plain Deny on the helper's own card, then switches to Bypass.
+      fake.host.answer(sessionId, helperCard.id, 'reject-once');
+      // The answered helper card receives the selected `reject-once` outcome (NOT swallowed as `cancelled`),
+      // while the sibling card is immediately cancelled.
+      expect((await helperAsk).result).toEqual({
+        outcome: { outcome: 'selected', optionId: 'reject-once' },
+      });
+      expect((await siblingAsk).result).toEqual(CANCELLED);
+      mode = 'bypass';
+
+      // Immediately after Deny (before Turn 2 even finishes), `h-deny-fg` is rejected in Bypass.
+      expect((await askBash('call_fg_during_deny', 'h-deny-fg')).result).toEqual(CANCELLED);
+
+      // Finish Turn 2 (`outcome: 'denied'`).
+      writeFileSync(endTurn2, '');
+      expect((await turn2.done).outcome).toBe('denied');
+
+      // After Turn 2 finishes, `h-deny-fg` remains rejected, while `h-ok-bg` and `h-sched-deny` still run.
+      expect((await askBash('call_fg_after_deny', 'h-deny-fg')).result).toEqual(CANCELLED);
+      expect((await askBash('call_bg_ok', 'h-ok-bg')).result).toEqual(ALLOW);
+      expect((await askBash('call_sched_ok', 'h-sched-deny')).result).toEqual(ALLOW);
+
+      hostAny.onNotification(running.process, '_x.ai/session/update', {
+        sessionId,
+        update: {
+          sessionUpdate: 'subagent_finished',
+          subagent_id: 'sub-sched-deny',
+          child_session_id: 'h-sched-deny',
+        },
+      });
+      writeFileSync(endCompletedHelper, '');
+      writeFileSync(endDeniedHelper, '');
+      await until(() => fake.host.liveActivity(sessionId).agents.length === 0);
+    } finally {
+      await fake.close();
+      await service.close();
+    }
+  }, 30_000);
+
+  it('Peek Stop while a workflow run owns the tab stops an overlapping foreground Work turn, closes its browser card, and blocks Bypass reopen until the next turn', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'mlx-br-pstop-run-'));
+    roots.push(dir);
+    const brokerDir = join(dir, 'broker');
+    mkdirSync(brokerDir, { recursive: true, mode: 0o700 });
+    const endTurn1 = join(dir, 'end-turn-1');
+    const endTurn2 = join(dir, 'end-turn-2');
+    const listeners = new Set<(event: AgentTabEvent) => void>();
+    const mainOps: Array<{ owner: string; kind: string }> = [];
+    let mode: 'ask' | 'bypass' = 'bypass';
+    const page: AgentTabReply = {
+      ok: true,
+      page: {
+        url: 'https://shop.example/',
+        title: 'Shop',
+        loading: false,
+        newDocument: true,
+        urlChanged: true,
+        titleChanged: true,
+        target: null,
+        picked: null,
+        pressed: null,
+        stayed: false,
+        events: [],
+      },
+      walk: {
+        doc: 'cccccccccccccccc',
+        vw: 1280,
+        vh: 800,
+        modal: null,
+        cut: false,
+        sections: [],
+        items: [
+          {
+            t: 'c',
+            ref: 1,
+            role: 'button',
+            name: 'Buy',
+            hint: null,
+            states: [],
+            value: null,
+            options: null,
+            more: 0,
+            pos: 'v',
+            sec: 0,
+          },
+        ],
+      },
+      read: null,
+      image: null,
+    };
+    const control: BrowserControl = {
+      call: (_id, req) => {
+        if (req.op.kind !== 'release' && req.op.kind !== 'end' && req.op.kind !== 'close') {
+          mainOps.push({ owner: req.owner, kind: req.op.kind });
+        }
+        return Promise.resolve({ reply: page, admitted: true, tab: 1 });
+      },
+      abort: () => {},
+      onEvent: (listener) => {
+        listeners.add(listener);
+        return () => listeners.delete(listener);
+      },
+    };
+    const service = new BrowserService({ dir: brokerDir, control });
+    const fake = await browserFake({
+      mode: 'work',
+      permission: { modeOf: () => mode, watched: () => true },
+      browser: service,
+      scenario: () =>
+        scenario('work-always', [
+          { match: 'fg-1', steps: [{ holdOn: endTurn1 }, ...END] },
+          { match: 'fg-2', steps: [{ holdOn: endTurn2 }, ...END] },
+        ]),
+    });
+    try {
+      service.attach({
+        session: (k) => {
+          const found = fake.host.browserSession(k);
+          return found === null ? null : { conv: found.conv, images: false };
+        },
+        allowsOpen: () => true,
+        ledgerAdd: () => {},
+        holdCap: (k, o, on) => fake.host.browserHoldCap(k, o, on),
+        stopped: (k, o, reason) => fake.host.browserStopped(k, o, reason),
+        tabClosed: (conv) => fake.host.browserTabClosed(conv),
+      });
+      const { sessionId } = await fake.host.createSession({ modelId: MODEL, cwd: fake.project });
+      const cwd = realpathSync(fake.project);
+      const hostAny = fake.host as unknown as {
+        running: { process: unknown; browserGuardHook: string | null } | null;
+        sessions: Map<string, { browserKey: string | null }>;
+        onNotification: (proc: unknown, method: string, params: unknown) => void;
+        onRequest: (proc: unknown, method: string, params: unknown) => Promise<{ result: unknown }>;
+      };
+      const running = hostAny.running!;
+      const key = hostAny.sessions.get(sessionId)!.browserKey!;
+      const target = { endpoint: service.endpoint, key };
+      const hook = running.browserGuardHook!;
+      const openCall: BrowserCall = { tool: 'browser_open', url: 'https://shop.example/' };
+
+      const askBrowser = (
+        toolCallId: string,
+        tool: 'browser_open' | 'browser_click',
+        toolInput: Record<string, unknown>,
+        requester: { sessionId: string; label: string; runId: string | null; cwd: string } | null,
+      ) =>
+        hostAny.onRequest(running.process, 'session/request_permission', {
+          sessionId,
+          toolCall: {
+            toolCallId,
+            title: `mlx_browser__${tool}`,
+            kind: 'other',
+            rawInput: {
+              variant: 'MCPTool',
+              tool_name: `mlx_browser__${tool}`,
+              tool_input: toolInput,
+            },
+            _meta: {
+              'x.ai/tool': { version: 1, name: `mlx_browser__${tool}`, kind: 'other', namespace: 'mcp' },
+            },
+          },
+          options: [
+            { optionId: 'allow-once', name: 'Allow once', kind: 'allow_once' },
+            { optionId: 'reject-once', name: 'Reject', kind: 'reject_once' },
+          ],
+          _meta: {
+            hookAsk: { hookName: hook },
+            'x.ai/hookAsks': [hook],
+            ...(requester === null ? {} : { 'x.ai/requester': requester }),
+          },
+        });
+
+      // Workflow run `r1` becomes active and opens the agent tab.
+      hostAny.onNotification(running.process, '_x.ai/session/update', {
+        sessionId,
+        update: { sessionUpdate: 'workflow_updated', run_id: 'r1', revision: 1, name: 'research', status: 'active' },
+      });
+      expect(
+        (
+          await askBrowser(
+            'call_run_open',
+            'browser_open',
+            { url: 'https://shop.example/' },
+            { sessionId: 'h-run-1', label: 'Run worker', runId: 'r1', cwd },
+          )
+        ).result,
+      ).toEqual(ALLOW);
+      expect(parseBrowserResultText((await askBroker(target, openCall, 'call_run_open')).text)?.kind).toBe('page');
+      expect(mainOps).toEqual([{ owner: 'run:r1', kind: 'open' }]);
+
+      // Foreground Work turn opens a browser click card in Ask mode while `run:r1` owns the tab.
+      mode = 'ask';
+      const turn1 = fake.host.startTurn(sessionId, 'fg-1', { modelId: MODEL, cwd: fake.project });
+      await until(() => fake.host.turnState(sessionId)?.phase === 'running');
+      const fgClick = askBrowser('call_fg1_click', 'browser_click', { ref: 'e1' }, null);
+      await cardCount(fake, 1);
+      const clickCard = browserCard(fake, 0);
+      expect(clickCard).toMatchObject({ ask: 'act', action: 'Click "Buy"' });
+
+      // User clicks Peek Stop (`kind: 'stop'`, `reason: null`) while `run:r1` owns the tab.
+      for (const listener of listeners) {
+        listener({ conv: sessionId, kind: 'stop', gen: 1, owners: ['run:r1'] });
+      }
+
+      // The overlapping foreground turn's browser card closes with BROWSER_STOPPED_NOTE.
+      expect((await fgClick).result).toEqual(denied(BROWSER_STOPPED_NOTE));
+      expect(fake.closed).toEqual([{ sessionId, id: clickCard.id, reason: 'cancelled' }]);
+      expect(fake.webDenied).toContain(BROWSER_STOPPED_NOTE);
+
+      // Even after switching to Bypass, the stopped foreground turn cannot reopen the tab.
+      mode = 'bypass';
+      expect(
+        (await askBrowser('call_fg1_reopen', 'browser_open', { url: 'https://shop.example/' }, null)).result,
+      ).toEqual(denied(BROWSER_STOPPED_NOTE));
+      expect(parseBrowserResultText((await askBroker(target, openCall, 'call_fg1_reopen')).text)?.kind).toBe('error');
+      expect(mainOps).toHaveLength(1);
+
+      // End `r1` and turn 1; turn 2 can browse cleanly again.
+      hostAny.onNotification(running.process, '_x.ai/session/update', {
+        sessionId,
+        update: { sessionUpdate: 'workflow_updated', run_id: 'r1', revision: 2, name: 'research', status: 'completed' },
+      });
+      writeFileSync(endTurn1, '');
+      await turn1.done;
+
+      const turn2 = fake.host.startTurn(sessionId, 'fg-2', { modelId: MODEL, cwd: fake.project });
+      await until(() => fake.host.turnState(sessionId)?.phase === 'running');
+      expect(
+        (await askBrowser('call_fg2_open', 'browser_open', { url: 'https://shop.example/' }, null)).result,
+      ).toEqual(ALLOW);
+      expect(parseBrowserResultText((await askBroker(target, openCall, 'call_fg2_open')).text)?.kind).toBe('page');
+      expect(mainOps).toHaveLength(2);
+      writeFileSync(endTurn2, '');
+      await turn2.done;
+    } finally {
+      await fake.close();
+      await service.close();
+    }
+  }, 30_000);
+
+  it('Peek Stop while a foreground Work turn owns the tab also stops an overlapping live workflow run in session.runs', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'mlx-br-pstop-fg-run-'));
+    roots.push(dir);
+    const brokerDir = join(dir, 'broker');
+    mkdirSync(brokerDir, { recursive: true, mode: 0o700 });
+    const endTurn1 = join(dir, 'end-turn-1');
+    const listeners = new Set<(event: AgentTabEvent) => void>();
+    const mainOps: Array<{ owner: string; kind: string }> = [];
+    const page: AgentTabReply = {
+      ok: true,
+      page: {
+        url: 'https://shop.example/',
+        title: 'Shop',
+        loading: false,
+        newDocument: true,
+        urlChanged: true,
+        titleChanged: true,
+        target: null,
+        picked: null,
+        pressed: null,
+        stayed: false,
+        events: [],
+      },
+      walk: {
+        doc: 'dddddddddddddddd',
+        vw: 1280,
+        vh: 800,
+        modal: null,
+        cut: false,
+        sections: [],
+        items: [],
+      },
+      read: null,
+      image: null,
+    };
+    const control: BrowserControl = {
+      call: (_id, req) => {
+        if (req.op.kind !== 'release' && req.op.kind !== 'end' && req.op.kind !== 'close') {
+          mainOps.push({ owner: req.owner, kind: req.op.kind });
+        }
+        return Promise.resolve({ reply: page, admitted: true, tab: 1 });
+      },
+      abort: () => {},
+      onEvent: (listener) => {
+        listeners.add(listener);
+        return () => listeners.delete(listener);
+      },
+    };
+    const service = new BrowserService({ dir: brokerDir, control });
+    const fake = await browserFake({
+      mode: 'work',
+      permission: { modeOf: () => 'bypass', watched: () => true },
+      browser: service,
+      scenario: () => scenario('work-always', [{ match: 'fg-1', steps: [{ holdOn: endTurn1 }, ...END] }]),
+    });
+    try {
+      service.attach({
+        session: (k) => {
+          const found = fake.host.browserSession(k);
+          return found === null ? null : { conv: found.conv, images: false };
+        },
+        allowsOpen: () => true,
+        ledgerAdd: () => {},
+        holdCap: (k, o, on) => fake.host.browserHoldCap(k, o, on),
+        stopped: (k, o, reason) => fake.host.browserStopped(k, o, reason),
+        tabClosed: (conv) => fake.host.browserTabClosed(conv),
+      });
+      const { sessionId } = await fake.host.createSession({ modelId: MODEL, cwd: fake.project });
+      const cwd = realpathSync(fake.project);
+      const hostAny = fake.host as unknown as {
+        running: { process: unknown; browserGuardHook: string | null } | null;
+        sessions: Map<string, { browserKey: string | null }>;
+        onNotification: (proc: unknown, method: string, params: unknown) => void;
+        onRequest: (proc: unknown, method: string, params: unknown) => Promise<{ result: unknown }>;
+      };
+      const running = hostAny.running!;
+      const key = hostAny.sessions.get(sessionId)!.browserKey!;
+      const target = { endpoint: service.endpoint, key };
+      const hook = running.browserGuardHook!;
+      const openCall: BrowserCall = { tool: 'browser_open', url: 'https://shop.example/' };
+
+      const askOpen = (
+        toolCallId: string,
+        requester: { sessionId: string; label: string; runId: string | null; cwd: string } | null,
+      ) =>
+        hostAny.onRequest(running.process, 'session/request_permission', {
+          sessionId,
+          toolCall: {
+            toolCallId,
+            title: 'mlx_browser__browser_open',
+            kind: 'other',
+            rawInput: {
+              variant: 'MCPTool',
+              tool_name: 'mlx_browser__browser_open',
+              tool_input: { url: 'https://shop.example/' },
+            },
+            _meta: {
+              'x.ai/tool': { version: 1, name: 'mlx_browser__browser_open', kind: 'other', namespace: 'mcp' },
+            },
+          },
+          options: [
+            { optionId: 'allow-once', name: 'Allow once', kind: 'allow_once' },
+            { optionId: 'reject-once', name: 'Reject', kind: 'reject_once' },
+          ],
+          _meta: {
+            hookAsk: { hookName: hook },
+            'x.ai/hookAsks': [hook],
+            ...(requester === null ? {} : { 'x.ai/requester': requester }),
+          },
+        });
+
+      // Workflow run `r1` is live in `session.runs` (has NOT browsed yet), while foreground turn `turn1` opens the tab.
+      hostAny.onNotification(running.process, '_x.ai/session/update', {
+        sessionId,
+        update: { sessionUpdate: 'workflow_updated', run_id: 'r1', revision: 1, name: 'research', status: 'active' },
+      });
+      const turn1 = fake.host.startTurn(sessionId, 'fg-1', { modelId: MODEL, cwd: fake.project });
+      await until(() => fake.host.turnState(sessionId)?.phase === 'running');
+      const turn1Id = fake.host.turnState(sessionId)!.turnId;
+      expect((await askOpen('call_fg1_open', null)).result).toEqual(ALLOW);
+      expect(parseBrowserResultText((await askBroker(target, openCall, 'call_fg1_open')).text)?.kind).toBe('page');
+      expect(mainOps).toEqual([{ owner: turn1Id, kind: 'open' }]);
+
+      // User clicks Peek Stop (`kind: 'stop'`, `reason: null`) while the foreground turn owns the tab.
+      for (const listener of listeners) {
+        listener({ conv: sessionId, kind: 'stop', gen: 1, owners: [turn1Id] });
+      }
+
+      // The overlapping live workflow run `r1` is also stopped and cannot open the tab at the broker.
+      expect(
+        (await askOpen('call_run1_open', { sessionId: 'h-run-1', label: 'Run worker', runId: 'r1', cwd })).result,
+      ).toEqual(ALLOW);
+      expect(parseBrowserResultText((await askBroker(target, openCall, 'call_run1_open')).text)).toMatchObject({
+        kind: 'error',
+        code: 'stopped',
+      });
+      expect(mainOps).toHaveLength(1);
+
+      // Finish `r1` and turn 1; a fresh run `r2` can browse cleanly.
+      hostAny.onNotification(running.process, '_x.ai/session/update', {
+        sessionId,
+        update: { sessionUpdate: 'workflow_updated', run_id: 'r1', revision: 2, name: 'research', status: 'completed' },
+      });
+      writeFileSync(endTurn1, '');
+      await turn1.done;
+
+      hostAny.onNotification(running.process, '_x.ai/session/update', {
+        sessionId,
+        update: { sessionUpdate: 'workflow_updated', run_id: 'r2', revision: 1, name: 'next', status: 'active' },
+      });
+      expect(
+        (await askOpen('call_run2_open', { sessionId: 'h-run-2', label: 'Run worker', runId: 'r2', cwd })).result,
+      ).toEqual(ALLOW);
+      expect(parseBrowserResultText((await askBroker(target, openCall, 'call_run2_open')).text)?.kind).toBe('page');
+      expect(mainOps).toHaveLength(2);
+    } finally {
+      await fake.close();
+      await service.close();
+    }
+  }, 30_000);
 });

@@ -307,6 +307,8 @@ function PromptRow({ entry }: { entry: Extract<TranscriptEntry, { kind: 'user' }
 }
 
 export interface AgentViewProps {
+  /** The parent conversation that owns Peek's agent tab; falls back to `attempt` when omitted. */
+  conversationId?: string | null;
   row: AgentRowData;
   /** The attempt shown, one of the row's attempts, and its list. */
   attempt: string;
@@ -510,6 +512,7 @@ export function AgentView(props: AgentViewProps): ReactElement {
                     <ChatThread
                       key={`copied:${props.attempt}`}
                       conversationId={props.attempt}
+                      tabConversationId={props.conversationId ?? props.attempt}
                       mode="work"
                       entries={copied}
                       turns={EMPTY_TURNS}
@@ -529,6 +532,7 @@ export function AgentView(props: AgentViewProps): ReactElement {
                 <ChatThread
                   key={props.attempt}
                   conversationId={props.attempt}
+                  tabConversationId={props.conversationId ?? props.attempt}
                   mode="work"
                   entries={rest}
                   turns={EMPTY_TURNS}

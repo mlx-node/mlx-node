@@ -13,7 +13,7 @@ import type { AutoAsk, AutoAskCause, CommandFlag, PermissionInteraction, TempAsk
 import { landingPath } from '../work-folder.js';
 import { autoScan, foldName, hasNonAscii, protectedPart, type AutoScan, type PathCheck } from './auto-scan.js';
 import { agentPath, commandFlags, isWinDriveRelative, landsOutside, type WorkPlace } from './command-flags.js';
-import { pdfLaunchRow, requestTarget, type PdfFacts } from './permissions.js';
+import { onlyGuardAsked, pdfLaunchRow, requestTarget, type PdfFacts } from './permissions.js';
 import { ALLOW_ONCE_OPTION_ID } from './profiles.js';
 import { below, isWinPath, rootOf, rootText, tempRoots, typedPath } from './roots.js';
 
@@ -60,6 +60,8 @@ export interface AutoInput {
   interaction: Omit<PermissionInteraction, 'openedAt'>;
   /** This start's guard hook name; null in Chat. */
   guardHook: string | null;
+  /** This start's browser guard hook name; null in Chat or when browser is off. */
+  browserGuardHook?: string | null;
   /** The request is a helper's whose folder is not the Work folder. */
   elsewhere: boolean;
   facts: AutoFacts;
@@ -165,7 +167,15 @@ function decide(input: AutoInput): AutoDecision {
   const hook = req.hookAsk ?? null;
   const guarded =
     hook !== null && input.guardHook !== null && hook.hookName === input.guardHook && hook.reason === null;
-  if ((access === 'bash' && !guarded) || (hook !== null && !guarded)) return ask('hook');
+  const browserHook = input.browserGuardHook ?? null;
+  const browserGuarded =
+    access === 'mcp' &&
+    hook !== null &&
+    hook.reason === null &&
+    browserHook !== null &&
+    hook.hookName === browserHook &&
+    onlyGuardAsked(req, browserHook);
+  if ((access === 'bash' && !guarded) || (hook !== null && !guarded && !browserGuarded)) return ask('hook');
   if (pdfLaunchRow(req, input.pdf ?? null) !== null) {
     if (input.pdfBusy === true) return ask('pdf-busy');
     return input.allowed >= AUTO_PER_TURN_MAX ? ask('many') : { allow: true, pdf: true };

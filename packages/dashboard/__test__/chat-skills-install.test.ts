@@ -25,6 +25,8 @@ import { afterEach, beforeEach, describe, expect, it } from 'vite-plus/test';
 import { CHAT_PROMPT_HEAD, chatPrompt, skillBody } from '../src/chat/agent/profiles.js';
 import { INSTALLED_FILE, SkillsInstaller } from '../src/chat/skills/install.js';
 import {
+  BROWSER_SKILL_BUNDLE,
+  BROWSER_SKILL_FILE,
   CHAT_HELP_FILE,
   CHAT_SKILL_BUNDLE,
   CHAT_SKILL_FILE,
@@ -98,10 +100,14 @@ describe('the shipped bundle', () => {
         ]);
       }
     }
-    expect(Object.keys(manifest.bundles).sort()).toEqual([CHAT_SKILL_BUNDLE, HELP_SKILL_BUNDLE]);
+    expect(Object.keys(manifest.bundles).sort()).toEqual(
+      [BROWSER_SKILL_BUNDLE, CHAT_SKILL_BUNDLE, HELP_SKILL_BUNDLE].sort(),
+    );
     expect(manifest.bundles[CHAT_SKILL_BUNDLE]!.files.map((f) => f.path)).toContain(CHAT_SKILL_FILE);
     expect(manifest.bundles[HELP_SKILL_BUNDLE]!.files.map((f) => f.path)).toContain(HELP_SKILL_FILE);
     expect(manifest.bundles[HELP_SKILL_BUNDLE]!.files.map((f) => f.path)).toContain(CHAT_HELP_FILE);
+    expect(manifest.bundles[BROWSER_SKILL_BUNDLE]!.files.map((f) => f.path)).toContain(BROWSER_SKILL_FILE);
+    expect(manifest.bundles[HELP_SKILL_BUNDLE]!.files.map((f) => f.path)).not.toContain(BROWSER_SKILL_FILE);
   });
 
   // Mutation: the help body dropped, or put after the web body, or about put after help/web → red.

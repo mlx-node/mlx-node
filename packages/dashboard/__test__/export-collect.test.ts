@@ -9,6 +9,8 @@ import { AgentSessionsReader } from '../src/agent-sessions/reader.js';
 import { modelSwitchNote } from '../src/chat/agent/about.js';
 import { promptParams } from '../src/chat/agent/profiles.js';
 import { MODEL_NOTE_MARKER } from '../src/chat/attachment-rule.js';
+import { writeBrowserShot } from '../src/chat/browser-shots.js';
+import { formatShotText } from '../src/chat/browser/result-text.js';
 import { openDashboardDb, type DashboardDb } from '../src/db/open.js';
 import { traces } from '../src/db/schema.js';
 import { collectSession, SnapshotTooLargeError, type SessionPick } from '../src/export/collect.js';
@@ -226,5 +228,51 @@ describe('collectSession traces', () => {
     expect(rows[2]).not.toHaveProperty('cold_root');
     expect(rows[2]).not.toHaveProperty('rogueFreeText');
     expect(rows[2]).not.toHaveProperty('fillMicros');
+  });
+
+  it('uses a separate deduplicated cap for sidecar screenshots so heavy screenshots never fail text-only export with 413', () => {
+    const shotsDir = join(dir, 'shots');
+    const shotA = Buffer.concat([Buffer.from([0xff, 0xd8, 0xff, 0xe0]), Buffer.alloc(1_000, 0xaa)]);
+    const shotB = Buffer.concat([Buffer.from([0xff, 0xd8, 0xff, 0xe0]), Buffer.alloc(1_000, 0xbb)]);
+    writeBrowserShot(shotsDir, P, 'call_dup_1', { mimeType: 'image/jpeg', data: shotA.toString('base64') });
+    writeBrowserShot(shotsDir, P, 'call_dup_2', { mimeType: 'image/jpeg', data: shotA.toString('base64') });
+    writeBrowserShot(shotsDir, P, 'call_over', { mimeType: 'image/jpeg', data: shotB.toString('base64') });
+
+    const header = formatShotText({ url: 'https://shop.example/', title: 'Shop', width: 800, height: 600 });
+    const shotLine = (id: string): string =>
+      JSON.stringify({
+        params: {
+          update: {
+            sessionUpdate: 'tool_call_update',
+            toolCallId: id,
+            status: 'completed',
+            rawOutput: {
+              type: 'MCP',
+              server_name: 'mlx_browser',
+              tool_name: 'browser_screenshot',
+              output: { OkayOutput: `${header}\n[image content will be provided separately]` },
+            },
+          },
+        },
+      });
+    const updatesPath = join(dir, 'home', 'sessions', PROJ, P, 'updates.jsonl');
+    appendFileSync(updatesPath, `\n${shotLine('call_dup_1')}\n${shotLine('call_dup_2')}\n${shotLine('call_over')}\n`);
+
+    const reader = new AgentSessionsReader({
+      agentHome: join(dir, 'home'),
+      defaultAgentHome: join(dir, 'home'),
+      browserShotsDir: shotsDir,
+    });
+    const index = reader.scan();
+    const ref = index.sessions.get(P)!;
+    // Sidecar cap allows only 1 distinct 1004-byte shot (not 2), while identical call_dup_2 deduplicates for free!
+    const collected = collectSession({ reader, index, ref }, db, 200 * 1024 * 1024, shotA.length + 10);
+    const updatesFile = collected.files.find((f) => f.path === 'conversation/updates.jsonl');
+    expect(updatesFile).toBeDefined();
+    expect(updatesFile!.browserShots?.has('call_dup_1')).toBe(true);
+    expect(updatesFile!.browserShots?.has('call_dup_2')).toBe(true);
+    expect(updatesFile!.browserShots?.get('call_dup_1')).toBe(updatesFile!.browserShots?.get('call_dup_2'));
+    // Second distinct shot exceeded the sidecar cap and was skipped WITHOUT throwing SnapshotTooLargeError!
+    expect(updatesFile!.browserShots?.has('call_over')).toBe(false);
   });
 });

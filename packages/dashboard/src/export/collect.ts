@@ -4,12 +4,15 @@
  * text) and the setup the host passes in. Taken once, when the sheet opens: what happens after is not in it.
  */
 
+import { createHash } from 'node:crypto';
 import { lstatSync, openSync, readdirSync, readSync, closeSync } from 'node:fs';
 import { join } from 'node:path';
 
 import type { AgentSessionsReader, SessionIndex, SessionRef } from '../agent-sessions/reader.js';
 import { subagentDescendants } from '../agent-sessions/reader.js';
 import type { TranscriptEntry, TurnMetric } from '../agent-sessions/types.js';
+import { readBrowserShot } from '../chat/browser-shots.js';
+import { parseBrowserResultText } from '../chat/browser/result-text.js';
 import type { DashboardDb } from '../db/open.js';
 import { parseResidencyDeltas } from '../ingest/traces.js';
 import type { FileFormat, SnapFile } from './process.js';
@@ -22,6 +25,8 @@ const FILE_MAX_BYTES = 64 * 1024 * 1024;
 export const LOG_KEEP_BYTES = 256 * 1024;
 /** Everything read for one snapshot. */
 export const SNAPSHOT_MAX_BYTES = 200 * 1024 * 1024;
+/** Separate, deduplicated memory cap for optional sidecar browser screenshots during export scan. */
+export const SIDECAR_SHOTS_MAX_BYTES = 64 * 1024 * 1024;
 const TRACE_ROWS_MAX = 20_000;
 
 /** The snapshot is past {@link SNAPSHOT_MAX_BYTES}. */
@@ -204,12 +209,85 @@ function take(budget: Budget, files: SnapFile[], file: SnapFile): void {
   files.push(file);
 }
 
+const SHOT_SEPARATE_LINE = '[image content will be provided separately]';
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === 'object' && value !== null && !Array.isArray(value);
+}
+
+/**
+ * Reads sidecar `use_tool` browser screenshots referenced by non-rewound lines of `updates.jsonl` into the snapshot,
+ * charging their decoded bytes against `budget` so scan and save see an immutable snapshot.
+ */
+interface ShotBudget {
+  left: number;
+  byHash: Map<string, Buffer>;
+}
+
+function collectBrowserShots(
+  browserShotsDir: string | undefined,
+  sessionId: string,
+  updatesRaw: string,
+  shotBudget: ShotBudget,
+): Map<string, Buffer> | undefined {
+  if (browserShotsDir === undefined || !updatesRaw.includes(SHOT_SEPARATE_LINE)) return undefined;
+  const shots = new Map<string, Buffer>();
+  for (const line of updatesRaw.split('\n')) {
+    if (!line.includes(SHOT_SEPARATE_LINE)) continue;
+    let parsed: unknown;
+    try {
+      parsed = JSON.parse(line);
+    } catch {
+      continue;
+    }
+    if (!isRecord(parsed)) continue;
+    const params = isRecord(parsed.params) ? parsed.params : parsed;
+    const update = isRecord(params.update) ? params.update : null;
+    if (update === null) continue;
+    if (update.sessionUpdate !== 'tool_call' && update.sessionUpdate !== 'tool_call_update') continue;
+    const callId = update.toolCallId;
+    if (typeof callId !== 'string' || callId === '' || shots.has(callId)) continue;
+    const rawOutput = update.rawOutput;
+    if (
+      !isRecord(rawOutput) ||
+      rawOutput.type !== 'MCP' ||
+      rawOutput.server_name !== 'mlx_browser' ||
+      rawOutput.tool_name !== 'browser_screenshot' ||
+      !isRecord(rawOutput.output) ||
+      typeof rawOutput.output.OkayOutput !== 'string'
+    ) {
+      continue;
+    }
+    const lines = rawOutput.output.OkayOutput.split('\n');
+    if (lines.length < 6) continue;
+    if (parseBrowserResultText(lines.slice(0, 5).join('\n'))?.kind !== 'shot') continue;
+    const rawLine = lines[5]!;
+    const stripped = rawLine.endsWith('\r') ? rawLine.slice(0, -1) : rawLine;
+    if (stripped !== SHOT_SEPARATE_LINE) continue;
+    const buf = readBrowserShot(browserShotsDir, sessionId, callId);
+    if (buf === null) continue;
+    const hash = createHash('sha256').update(buf).digest('hex');
+    const existing = shotBudget.byHash.get(hash);
+    if (existing !== undefined) {
+      shots.set(callId, existing);
+      continue;
+    }
+    // Optional screenshots use their own deduplicated cap and never abort a text-only export with 413.
+    if (buf.length > shotBudget.left) continue;
+    shotBudget.left -= buf.length;
+    shotBudget.byHash.set(hash, buf);
+    shots.set(callId, buf);
+  }
+  return shots.size > 0 ? shots : undefined;
+}
+
 function sessionFiles(
   source: SessionSource,
   prefix: string,
   child: boolean,
   label: string,
   budget: Budget,
+  shotBudget: ShotBudget,
 ): { files: SnapFile[]; cut: RewindCut | null } {
   const files: SnapFile[] = [];
   const groups = (group: ExportGroup): ExportGroup[] => (child ? ['subagents', group] : [group]);
@@ -223,6 +301,10 @@ function sessionFiles(
       if (spec.name === 'updates.jsonl') raw = cut.updates;
       else if (field !== undefined) raw = dropRewoundLines(raw, field, cut.spans);
     }
+    const browserShots =
+      spec.name === 'updates.jsonl'
+        ? collectBrowserShots(source.reader.browserShotsDir, source.ref.id, raw, shotBudget)
+        : undefined;
     take(budget, files, {
       path: `${prefix}${spec.to}`,
       groups: groups(spec.group),
@@ -230,6 +312,7 @@ function sessionFiles(
       raw,
       label: spec.format === 'updates' ? label : `${label === '' ? '' : `${label}, `}${spec.to}`,
       messages: spec.format === 'updates',
+      ...(browserShots === undefined ? {} : { browserShots }),
     });
   }
   const logs = terminalLogs(source.ref.dir).filter((name) => cut === null || !cut.calls.has(name.slice(0, -4)));
@@ -301,7 +384,12 @@ function shortId(id: string): string {
 }
 
 /** Every file of the session and of its subagents, the trace rows of all of them; over the cap it throws. */
-export function collectSession(pick: SessionPick, db: DashboardDb, maxBytes = SNAPSHOT_MAX_BYTES): CollectedSession {
+export function collectSession(
+  pick: SessionPick,
+  db: DashboardDb,
+  maxBytes = SNAPSHOT_MAX_BYTES,
+  maxShotBytes = SIDECAR_SHOTS_MAX_BYTES,
+): CollectedSession {
   const { reader, index, ref } = pick;
   const detailOf = (id: string): ReturnType<SessionSource['detail']> => {
     const detail = reader.detail(id);
@@ -309,7 +397,8 @@ export function collectSession(pick: SessionPick, db: DashboardDb, maxBytes = SN
   };
   const parentDetail = reader.detail(ref.id);
   const budget: Budget = { left: maxBytes };
-  const parent = sessionFiles({ reader, ref, detail: () => detailOf(ref.id) }, '', false, '', budget);
+  const shotBudget: ShotBudget = { left: maxShotBytes, byHash: new Map() };
+  const parent = sessionFiles({ reader, ref, detail: () => detailOf(ref.id) }, '', false, '', budget, shotBudget);
   const files = parent.files;
   const rewound = new Set<string>();
   rewoundChildren(index, ref.id, parent.cut, rewound);
@@ -338,7 +427,14 @@ export function collectSession(pick: SessionPick, db: DashboardDb, maxBytes = SN
     sessionIds.push(child.id);
     const prefix = `subagents/${child.id}/`;
     const label = `Subagent ${shortId(child.id)}`;
-    const own = sessionFiles({ reader, ref: child, detail: () => detailOf(child.id) }, prefix, true, label, budget);
+    const own = sessionFiles(
+      { reader, ref: child, detail: () => detailOf(child.id) },
+      prefix,
+      true,
+      label,
+      budget,
+      shotBudget,
+    );
     files.push(...own.files);
     rewoundChildren(index, child.id, own.cut, rewound);
     const rows = traces.get(child.id);

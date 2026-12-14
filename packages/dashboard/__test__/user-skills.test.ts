@@ -46,6 +46,8 @@ import { parseToml } from '../src/chat/user-skills/policy-toml.js';
 import { SkillsRegistry } from '../src/chat/user-skills/registry.js';
 import {
   detectHooksOrMcp,
+  isInstallableSkillName,
+  isReservedSkillName,
   isSafeFolderName,
   isValidGitRef,
   isValidSkillName,
@@ -287,8 +289,8 @@ describe('scanner — skill names & normalization', () => {
     }
   });
 
-  it('rejects empty, overlong, malformed, traversal, BLOCKED, and HIDDEN names', () => {
-    const invalid = [
+  it('rejects empty, overlong, malformed, traversal, BLOCKED, and HIDDEN names in legacy isValidSkillName while rejecting newly reserved names in isReservedSkillName / isInstallableSkillName', () => {
+    const legacyInvalid = [
       '',
       'a'.repeat(65),
       '-leading',
@@ -314,15 +316,44 @@ describe('scanner — skill names & normalization', () => {
       'info',
       'session-info',
     ];
-    for (const name of invalid) {
+    for (const name of legacyInvalid) {
       expect(isValidSkillName(name), name).toBe(false);
+      expect(isInstallableSkillName(name), name).toBe(false);
     }
+
+    const newlyReserved = [
+      // App slash commands
+      'compact',
+      'rewind',
+      'undo',
+      'context',
+      'plan',
+      'fork',
+      // Allowed Work built-ins
+      'goal',
+      'loop',
+      'workflow',
+      'deep-research',
+      // Bundled skills
+      'web-tools',
+      'portato-help',
+      'browser-tools',
+    ];
+    for (const name of newlyReserved) {
+      // Legacy validator still accepts pre-upgrade names so journals, listing, and removal never break across upgrades.
+      expect(isValidSkillName(name), name).toBe(true);
+      expect(isReservedSkillName(name), name).toBe(true);
+      expect(isInstallableSkillName(name), name).toBe(false);
+    }
+    expect(isReservedSkillName('my-skill')).toBe(false);
+    expect(isInstallableSkillName('my-skill')).toBe(true);
   });
 
-  it('normalizes casing, spaces, underscores, and edge hyphens while rejecting reserved or invalid names', () => {
+  it('normalizes casing, spaces, underscores, and edge hyphens while rejecting legacy invalid names; scanSkillDirectory only rejects reserved names when rejectReserved is true', async () => {
     expect(normalizeSkillName('  My_Awesome Skill  ')).toBe('my-awesome-skill');
     expect(normalizeSkillName('--PDF_Helper--')).toBe('pdf-helper');
     expect(normalizeSkillName('Tab\tSeparated')).toBe('tab-separated');
+    expect(normalizeSkillName('Browser Tools')).toBe('browser-tools');
 
     for (const bad of [
       '',
@@ -337,6 +368,19 @@ describe('scanner — skill names & normalization', () => {
       'a'.repeat(65),
     ]) {
       expect(normalizeSkillName(bad), bad).toBeNull();
+    }
+
+    for (const reserved of ['browser-tools', 'web-tools', 'portato-help', 'plan', 'workflow', 'compact', 'goal']) {
+      const dir = join(base, `reserved-${reserved}`);
+      writeFiles(dir, { 'SKILL.md': `---\nname: ${reserved}\ndescription: Reserved\n---\nBody.` });
+      // Default scanSkillDirectory succeeds so mixed-bundle scanners can filter reserved siblings without failing the bundle.
+      const scanned = await scanSkillDirectory(dir, reserved);
+      expect(scanned.name).toBe(reserved);
+      // With rejectReserved: true (commit/recheck boundary), reserved names throw invalid-skill.
+      await expect(scanSkillDirectory(dir, reserved, { rejectReserved: true })).rejects.toMatchObject({
+        code: 'E_BAD_REQUEST',
+        reason: SKILL_REFUSAL_REASONS.invalidSkill,
+      });
     }
   });
 
@@ -6410,5 +6454,177 @@ describe('UserSkillsService — end-to-end', () => {
     });
     expect(existsSync(join(h.agentHome, 'skills', 'remote-git-skill'))).toBe(false);
     expect(existsSync(join(h.agentHome, 'skills', 'vendored-git-skill'))).toBe(false);
+  });
+
+  it('recovers pre-upgrade interrupted journals for newly reserved skill names, allows unrelated installs, and lets users remove pre-upgrade installed reserved skills', async () => {
+    const h = createServiceHarness();
+    const skillsDir = join(h.agentHome, 'skills');
+    const journal = new SkillsJournal(h.paths.skillsJournal);
+
+    // 1. Interrupted pre-upgrade install journal for `browser-tools`: recovery completes cleanly and clears journal!
+    const uncommittedMd = '---\nname: browser-tools\ndescription: Pre-upgrade skill\n---\nUncommitted.';
+    const dest = join(skillsDir, 'browser-tools');
+    const tmp = join(skillsDir, '.tmp-browser-tools-112233445566');
+    writeFiles(dest, { 'SKILL.md': uncommittedMd });
+    writeFiles(tmp, { 'SKILL.md': 'leftover' });
+    await journal.put({
+      version: 1,
+      txId: 'tx-pre-upgrade-browser-tools',
+      kind: 'install',
+      scope: 'user',
+      targetRoot: h.agentHome,
+      targetDir: skillsDir,
+      ops: [
+        {
+          name: 'browser-tools',
+          dest,
+          tmpPath: tmp,
+          existedBefore: false,
+          expectedPostHashes: { 'SKILL.md': sha256(uncommittedMd) },
+        },
+      ],
+    });
+
+    const hRestart = createServiceHarness({ homeDir: h.homeDir });
+    const listedAfterRecovery = await hRestart.service.list('user');
+    expect(listedAfterRecovery.skills).toEqual([]);
+    expect(existsSync(dest)).toBe(false);
+    expect(existsSync(tmp)).toBe(false);
+    expect(existsSync(h.paths.skillsJournal)).toBe(false);
+
+    // 2. Subsequent unrelated install succeeds (journal did NOT block future mutations).
+    const srcGood = join(h.fixturesDir, 'good-skill');
+    writeFiles(srcGood, { 'SKILL.md': '---\nname: good-skill\ndescription: Normal skill\n---\nHello.' });
+    const planGood = await hRestart.service.plan({
+      source: { kind: 'local', path: srcGood },
+      target: { scope: 'user' },
+    });
+    await hRestart.service.install({ planId: planGood.planId, selectedNames: ['good-skill'] });
+    expect(existsSync(join(skillsDir, 'good-skill', 'SKILL.md'))).toBe(true);
+
+    // 3. Pre-upgrade installed `browser-tools` skill on disk is visible in list() and can be removed cleanly,
+    //    while new installs/updates of `browser-tools` are rejected.
+    writeFiles(dest, { 'SKILL.md': '---\nname: browser-tools\ndescription: Legacy installed\n---\nOld.' });
+    const listedWithLegacy = await hRestart.service.list('user');
+    expect(listedWithLegacy.skills.map((s) => s.name)).toContain('browser-tools');
+
+    const srcReserved = join(h.fixturesDir, 'reserved-browser-tools');
+    writeFiles(srcReserved, { 'SKILL.md': '---\nname: browser-tools\ndescription: Blocked\n---\nNew.' });
+    await expect(
+      hRestart.service.plan({ source: { kind: 'local', path: srcReserved }, target: { scope: 'user' } }),
+    ).rejects.toMatchObject({
+      code: 'E_BAD_REQUEST',
+      reason: SKILL_REFUSAL_REASONS.invalidSkill,
+    });
+    await expect(hRestart.service.update({ scope: 'user', name: 'browser-tools' })).rejects.toMatchObject({
+      code: 'E_BAD_REQUEST',
+      reason: SKILL_REFUSAL_REASONS.invalidSkill,
+    });
+
+    const removed = await hRestart.service.remove({ scope: 'user', name: 'browser-tools' });
+    expect(removed.removed).toBe('browser-tools');
+    expect(existsSync(dest)).toBe(false);
+    expect((await hRestart.service.list('user')).skills.map((s) => s.name)).toEqual(['good-skill']);
+  });
+
+  it('skips reserved siblings in mixed bundles during plan, install, checkUpdates, and update while still rejecting reserved-only bundles', async () => {
+    const h = createServiceHarness({
+      allowFileProtocol: true,
+      runAgent: async (args) =>
+        args[0] === 'inspect'
+          ? okRun(
+              JSON.stringify({
+                projectTrusted: true,
+                skills: [],
+                permissions: { marketplaceAllowlist: [], marketplaceLockdownSources: [], managedMarketplaces: [] },
+              }),
+            )
+          : okRun(''),
+    });
+    const skillsDir = join(h.agentHome, 'skills');
+
+    // 1. Mixed local bundle with eligible `my-helper` + reserved siblings `plan` and `browser-tools`:
+    //    plan() succeeds with only `my-helper` selectable and a skipped-reserved-skills warning; install() installs `my-helper`.
+    const mixedLocal = join(h.fixturesDir, 'mixed-local-bundle');
+    writeFiles(mixedLocal, {
+      'skills/my-helper/SKILL.md': '---\nname: my-helper\ndescription: Helper v1\n---\nBody v1.',
+      'skills/plan/SKILL.md': '---\nname: plan\ndescription: Reserved app command\n---\nReserved.',
+      'skills/browser-tools/SKILL.md': '---\nname: browser-tools\ndescription: Reserved bundled skill\n---\nReserved.',
+    });
+    const localPlan = await h.service.plan({
+      source: { kind: 'local', path: mixedLocal },
+      target: { scope: 'user' },
+    });
+    expect(localPlan.skills.map((s) => s.name)).toEqual(['my-helper']);
+    expect(localPlan.warnings).toEqual([{ kind: 'skipped-reserved-skills', skipped: ['browser-tools', 'plan'] }]);
+    const localInstall = await h.service.install({ planId: localPlan.planId, selectedNames: ['my-helper'] });
+    expect(localInstall.installed).toEqual(['my-helper']);
+    expect(existsSync(join(skillsDir, 'my-helper', 'SKILL.md'))).toBe(true);
+    expect(existsSync(join(skillsDir, 'plan'))).toBe(false);
+    expect(existsSync(join(skillsDir, 'browser-tools'))).toBe(false);
+
+    // Local source updates `my-helper` while still containing reserved siblings: checkUpdates() and update() BOTH succeed!
+    writeFiles(mixedLocal, {
+      'skills/my-helper/SKILL.md': '---\nname: my-helper\ndescription: Helper v2\n---\nBody v2.',
+    });
+    const localUpdates = await h.service.checkUpdates('user');
+    const localCand = localUpdates.updates.find((u) => u.name === 'my-helper');
+    expect(localCand).toMatchObject({ name: 'my-helper', hasUpdate: true, modifiedLocally: false });
+    expect(localCand?.checkError).toBeUndefined();
+    const localUpdated = await h.service.update({ scope: 'user', name: 'my-helper' });
+    expect(localUpdated.name).toBe('my-helper');
+    expect(readFileSync(join(skillsDir, 'my-helper', 'SKILL.md'), 'utf8')).toContain('Body v2.');
+
+    // 2. Git repo: install eligible `git-helper` cleanly first, then upstream adds a reserved sibling `plan` alongside
+    //    an update to `git-helper` — checkUpdates() and update() BOTH succeed!
+    const gitRepo = createGitFixture('mixed-reserved-repo');
+    const sha1 = gitRepo.commit(
+      {
+        'skills/git-helper/SKILL.md': '---\nname: git-helper\ndescription: Git helper v1\n---\nGit v1.',
+      },
+      'initial git-helper',
+    );
+    const gitPlan = await h.service.plan({
+      source: { kind: 'git', input: gitRepo.bareUrl },
+      target: { scope: 'user' },
+    });
+    expect(gitPlan.skills.map((s) => s.name)).toEqual(['git-helper']);
+    await h.service.install({ planId: gitPlan.planId, selectedNames: ['git-helper'] });
+
+    const sha2 = gitRepo.commit(
+      {
+        'skills/git-helper/SKILL.md': '---\nname: git-helper\ndescription: Git helper v2\n---\nGit v2.',
+        'skills/plan/SKILL.md': '---\nname: plan\ndescription: Upstream added reserved sibling\n---\nReserved.',
+        'skills/browser-tools/SKILL.md':
+          '---\nname: browser-tools\ndescription: Upstream bundled sibling\n---\nReserved.',
+      },
+      'update git-helper and add reserved siblings',
+    );
+    const gitUpdates = await h.service.checkUpdates('user');
+    const gitCand = gitUpdates.updates.find((u) => u.name === 'git-helper');
+    expect(gitCand).toMatchObject({
+      name: 'git-helper',
+      currentSha: sha1,
+      latestSha: sha2,
+      hasUpdate: true,
+      modifiedLocally: false,
+    });
+    expect(gitCand?.checkError).toBeUndefined();
+    const gitUpdated = await h.service.update({ scope: 'user', name: 'git-helper' });
+    expect(gitUpdated).toMatchObject({ name: 'git-helper', previousSha: sha1, resolvedSha: sha2 });
+    expect(readFileSync(join(skillsDir, 'git-helper', 'SKILL.md'), 'utf8')).toContain('Git v2.');
+
+    // 3. Bundles containing ONLY reserved skills STILL fail plan() with invalid-skill.
+    const reservedOnly = join(h.fixturesDir, 'reserved-only-bundle');
+    writeFiles(reservedOnly, {
+      'skills/plan/SKILL.md': '---\nname: plan\ndescription: Reserved\n---\nReserved.',
+      'skills/browser-tools/SKILL.md': '---\nname: browser-tools\ndescription: Reserved\n---\nReserved.',
+    });
+    await expect(
+      h.service.plan({ source: { kind: 'local', path: reservedOnly }, target: { scope: 'user' } }),
+    ).rejects.toMatchObject({
+      code: 'E_BAD_REQUEST',
+      reason: SKILL_REFUSAL_REASONS.invalidSkill,
+    });
   });
 });

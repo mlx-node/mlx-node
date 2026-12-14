@@ -17,8 +17,11 @@ export const CHAT_SKILL_FILE = 'skills/web-tools/SKILL.md';
 export const HELP_SKILL_BUNDLE = 'portato';
 export const HELP_SKILL_FILE = 'skills/portato-help/SKILL.md';
 export const CHAT_HELP_FILE = 'skills/portato-help/references/chat.md';
-/** In the Portato help bundle: Work's browser rules name its installed path while the session has `mlx_browser`. */
+/** The browser tools bundle: loaded as a Work plugin dir only while the session has `mlx_browser`. */
+export const BROWSER_SKILL_BUNDLE = 'portato-browser';
 export const BROWSER_SKILL_FILE = 'skills/browser-tools/SKILL.md';
+/** The skill names shipped in the app's own bundles: reserved against user skill shadowing. */
+export const BUNDLED_SKILL_NAMES = ['web-tools', 'portato-help', 'browser-tools'] as const;
 
 export interface BundleFile {
   path: string;

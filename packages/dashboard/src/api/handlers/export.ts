@@ -150,11 +150,17 @@ function stringOrNull(value: unknown): value is string | null {
 
 function readSetup(value: unknown): SetupFacts | null {
   if (!isRecord(value)) return null;
-  const { portato, platform, release, arch, chip, memoryBytes, agent, models } = value;
+  const { portato, platform, release, arch, chip, memoryBytes, agent, models, browser } = value;
   if (typeof portato !== 'string' || typeof platform !== 'string' || typeof release !== 'string') return null;
   if (typeof arch !== 'string' || !stringOrNull(chip) || !stringOrNull(agent)) return null;
   if (memoryBytes !== null && typeof memoryBytes !== 'number') return null;
   if (!Array.isArray(models)) return null;
+  if (
+    browser !== undefined &&
+    (!isRecord(browser) || !exactKeys(browser, ['available']) || typeof browser.available !== 'boolean')
+  ) {
+    return null;
+  }
   return value as unknown as SetupFacts;
 }
 

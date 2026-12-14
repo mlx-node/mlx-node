@@ -10,8 +10,8 @@
       "files": [
         {
           "path": "skills/web-tools/SKILL.md",
-          "sha256": "faf54484a81186548fe7740b406be53a0a892e78607b884ca513cf3a14a24f1f",
-          "bytes": 1717
+          "sha256": "1c984c4ca8e441e5026623443a8457bf2f1da948734a1453cd5f51b9f7b7a818",
+          "bytes": 1774
         }
       ]
     },
@@ -19,34 +19,28 @@
       "root": "own/portato",
       "upstream": null,
       "skills": [
-        "browser-tools",
         "portato-help"
       ],
       "files": [
         {
-          "path": "skills/browser-tools/SKILL.md",
-          "sha256": "85165fb693e8da85884194460b0c567eaf1e2c74cb039e34dd53252bbb8d10c2",
-          "bytes": 7847
-        },
-        {
           "path": "skills/portato-help/SKILL.md",
-          "sha256": "19ab49f8b3f567ca34f8ccf15b7ac409ac164840d875cf273f0b6713136c9d99",
-          "bytes": 9958
+          "sha256": "eadc1f687a120af948ac031a7a20457b8037efa5ef7c55b8db6c750b4c2eb11f",
+          "bytes": 11269
         },
         {
           "path": "skills/portato-help/references/about.md",
-          "sha256": "8ecaa44663c8ea8b033f7f095e3b50c572c23f62bd0bfddf833020ca8bb18409",
-          "bytes": 4551
+          "sha256": "1554e5c106bfefb269963c9ca780701339b27a74591cb9e8a981a9d43404b21a",
+          "bytes": 4782
         },
         {
           "path": "skills/portato-help/references/chat.md",
-          "sha256": "34373791d620d797095e2d1be2c560a457437c3d1e868ae7b88cd1d6c3180e27",
-          "bytes": 3720
+          "sha256": "25a1aa2191381c5722cdc899758f9e8e66c48864c1e206dd42fa8ead74c4aa55",
+          "bytes": 4852
         },
         {
           "path": "skills/portato-help/references/configure.md",
-          "sha256": "e2559be663b8fbe0f927318a23a7e28432b6898885f228159102c5e289eaa960",
-          "bytes": 10052
+          "sha256": "1f62061f0ef4ca789a89322a116d8ae6aca4750e382920b1a054208ebe910b8c",
+          "bytes": 11378
         },
         {
           "path": "skills/portato-help/references/debug-report.md",
@@ -55,8 +49,8 @@
         },
         {
           "path": "skills/portato-help/references/paths.md",
-          "sha256": "3958101c8b046208024e4d827e36afcdd5e947b2246c6a171639f7f504312f65",
-          "bytes": 7134
+          "sha256": "7eb67e3b8cb384305a63e3a35498e9503dc484ceace898b64ee72350ad0f5d3f",
+          "bytes": 7774
         },
         {
           "path": "skills/portato-help/references/report-issue.md",
@@ -67,6 +61,20 @@
           "path": "skills/portato-help/references/updates.md",
           "sha256": "a64722ce807fe57a91cdde1249bd0bb095a67bc24aa0ffeb8b53f1d9d77d43f9",
           "bytes": 2726
+        }
+      ]
+    },
+    "portato-browser": {
+      "root": "own/portato-browser",
+      "upstream": null,
+      "skills": [
+        "browser-tools"
+      ],
+      "files": [
+        {
+          "path": "skills/browser-tools/SKILL.md",
+          "sha256": "73acb9418867c10ef42aefb8416635fbf1b6fd5a7499138bbc66f9ed0dd29a76",
+          "bytes": 8787
         }
       ]
     }

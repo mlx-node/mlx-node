@@ -41,6 +41,7 @@ import {
   createRemoteScopedRuntime,
   REMOTE_CONNECT_CALL_MS,
   serveRuntimeOverPort,
+  type AgentTabEvent,
   type ApiResponse,
   type DashboardRuntime,
   type OnePasswordHelperReply,
@@ -125,6 +126,8 @@ const earlyAppUpdates: unknown[] = [];
 const earlyRemoteStates: unknown[] = [];
 /** MAIN's late Peek saves that came before the runtime existed. */
 const earlyPeekSaves: unknown[][] = [];
+/** MAIN's agent tab events that arrived before the runtime existed. */
+const earlyBrowserEvents: AgentTabEvent[] = [];
 
 /** MAIN's agent tabs in Peek: one call per op, answered by MAIN or by the call's own timer. */
 const browser = createPanelBrowser((message) => toMain.postMessage(message));
@@ -322,6 +325,15 @@ function applyPeekSaves(saves: unknown[]): void {
   void runtime.addPeekSaves(saves);
 }
 
+function applyBrowserEvent(event: AgentTabEvent): void {
+  if (shuttingDown) return;
+  if (runtime === null) {
+    earlyBrowserEvents.push(event);
+    return;
+  }
+  browser.event(event);
+}
+
 function attachPort(port: unknown): void {
   if (session === null) {
     earlyPorts.push(port);
@@ -422,7 +434,7 @@ toMain.on('message', (event) => {
     return;
   }
   if (browserEvent !== null) {
-    browser.event(browserEvent.event);
+    applyBrowserEvent(browserEvent.event);
     return;
   }
   const onePasswordReply = readOnePasswordReplyPost(event.data);
@@ -492,6 +504,7 @@ const closing = firstClosing();
 /** Close the runtime, then leave. Reached only from a signal. */
 function teardown(code: number): void {
   shuttingDown = true;
+  earlyBrowserEvents.splice(0);
   failAllPendingRemoteCalls('Control panel is shutting down.');
   browser.close();
   failAllPendingOnePasswordCalls('Control panel is shutting down.');
@@ -566,6 +579,7 @@ runtime = createDashboardRuntime({
 for (const state of earlyAppUpdates.splice(0)) applyAppUpdate(state);
 for (const state of earlyRemoteStates.splice(0)) applyRemoteState(state);
 for (const saves of earlyPeekSaves.splice(0)) applyPeekSaves(saves);
+for (const event of earlyBrowserEvents.splice(0)) applyBrowserEvent(event);
 
 session = createControlPanelSession({
   runtime,

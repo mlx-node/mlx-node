@@ -534,6 +534,43 @@ describe('ActivityRail: Needs you', () => {
       }),
     );
   });
+
+  it('web and browser ask rows render their own kind words and Globe / Bot icons', () => {
+    const webRow: AskRow = {
+      id: 'w1',
+      kind: 'web',
+      access: null,
+      title: 'Search release notes',
+      path: false,
+      from: { who: 'agent' },
+      since: ago(15_000),
+      front: true,
+      autoAsk: false,
+    };
+    const browserRow: AskRow = {
+      id: 'b1',
+      kind: 'browser',
+      access: null,
+      title: 'Act on example.com',
+      path: false,
+      from: { who: 'agent' },
+      since: ago(8_000),
+      front: false,
+      autoAsk: false,
+    };
+    const container = mount(
+      createElement(ActivityRail, {
+        activity: { ...SOME, needs: [webRow, browserRow] },
+        onJump: () => undefined,
+        onAsk: () => undefined,
+      }),
+    );
+    const rows = [...container.querySelectorAll<HTMLButtonElement>('section button')];
+    expect(rows[0]!.querySelector('[class*="detail"]')?.textContent).toBe(CHAT.needs.kinds.web);
+    expect(rows[0]!.querySelector('svg')?.getAttribute('class')).toContain('lucide-globe');
+    expect(rows[1]!.querySelector('[class*="detail"]')?.textContent).toBe(CHAT.needs.kinds.browser);
+    expect(rows[1]!.querySelector('svg')?.getAttribute('class')).toContain('lucide-bot');
+  });
 });
 
 describe('ActivityToggle', () => {

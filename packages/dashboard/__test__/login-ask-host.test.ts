@@ -744,4 +744,141 @@ describe('Stop after Fill once', () => {
       rmSync(brokerDir, { recursive: true, force: true });
     }
   }, 30_000);
+
+  it('returns agent_tab_not_supported when no eligible user Peek tab exists and the agent tab matches the login site, while still allowing Fill once on an eligible user Peek tab beside an idle same-site agent tab', async () => {
+    const brokerDir = mkdtempSync(join(tmpdir(), 'mlxl-agent-tab-'));
+    const login: BookLogin = {
+      id: 'pb_00000404',
+      account: 'Personal',
+      vaultId: 'v1',
+      itemId: 'github',
+      title: 'GitHub',
+      username: 'octo',
+      vault: 'Personal',
+      websites: [{ url: 'https://github.com/login', autofill: 'anywhere' }],
+      methods: { password: true, otp: true, passkey: false },
+      addedAt: 1,
+    };
+    const exactLogin: BookLogin = {
+      ...login,
+      id: 'pb_00000405',
+      websites: [{ url: 'https://login.github.com/signin', autofill: 'exact' }],
+    };
+    const userPage = (origin = 'https://github.com', host = 'github.com', title = 'GitHub — User Tab'): PeekTarget => ({
+      guest: 7,
+      title,
+      mainOrigin: origin,
+      focusedAt: 1,
+      forms: [{ frame: 'f1', origin, host, kind: 'login', top: true, getForm: false }],
+      grant: null,
+      httpLogin: false,
+    });
+    let targets: PeekTarget[] = [];
+    let agentOrigin: string | null = 'https://github.com';
+    const asked: Array<{ site: string; tab: string | null; title: string }> = [];
+    const fills: PeekFillInput[] = [];
+    const stop = new AbortController();
+    const logins = new AgentLogins({
+      book: {
+        state: () =>
+          Promise.resolve({
+            available: true,
+            connected: true,
+            settings: { peek: true, agents: true },
+            logins: [],
+            keys: [],
+          }),
+        loginsFor: () => Promise.resolve([]),
+        login: (id) => Promise.resolve(id === login.id ? login : id === exactLogin.id ? exactLogin : null),
+        onAgentsChange: () => {},
+      },
+      brokerDir,
+      peek: {
+        targets: () => Promise.resolve(targets.map((t) => structuredClone(t))),
+        fill: (input, owner, _signal, until) => {
+          fills.push(input);
+          if (input.step === 'code') return Promise.resolve({ ok: true, filled: ['one-time code'] });
+          const current = targets[0]!;
+          targets = [
+            {
+              ...current,
+              forms: [{ ...current.forms[0]!, frame: 'c1', kind: 'code' }],
+              grant: {
+                account: 'Personal',
+                vaultId: 'v1',
+                itemId: 'github',
+                title: 'GitHub',
+                site: 'github.com',
+                until: until ?? Date.now() + 60_000,
+                codeDone: false,
+                owner: owner ?? 'person',
+              },
+            },
+          ];
+          return Promise.resolve({ ok: true, filled: ['username', 'password'] });
+        },
+        dropGrant: () => Promise.resolve(),
+      },
+      ask: (_session, ask) => {
+        asked.push({ site: ask.site, tab: ask.tab, title: ask.title });
+        return Promise.resolve('fill');
+      },
+      peerLed: () => false,
+      stops: () => stop.signal,
+      agentTabOrigin: () => agentOrigin,
+    });
+    try {
+      const session = { mode: 'work' as const, sessionId: 'conv-1', key: 'k'.repeat(64) };
+      const call = (id = login.id): Promise<unknown> =>
+        logins.answer(session, { tool: 'fill_login', id, reason: null }, new AbortController().signal);
+
+      // 1. Same-site agent tab with NO eligible user Peek tab -> agent_tab_not_supported (no card, no fill).
+      targets = [];
+      expect(await call()).toEqual({ ok: false, reason: 'agent_tab_not_supported' });
+      expect(asked).toEqual([]);
+      expect(fills).toEqual([]);
+
+      // Unrelated user Peek tab with same-site agent tab -> still agent_tab_not_supported.
+      targets = [userPage('https://other.example', 'other.example', 'Other')];
+      expect(await call()).toEqual({ ok: false, reason: 'agent_tab_not_supported' });
+      expect(asked).toEqual([]);
+      expect(fills).toEqual([]);
+
+      // 2. Same-site idle agent tab WITH an eligible user Peek tab -> shows Fill once card naming that user tab and fills ONLY that user tab.
+      targets = [userPage('https://github.com', 'github.com', 'GitHub — User Sign In')];
+      agentOrigin = 'https://github.com';
+      expect(await call()).toMatchObject({ ok: true, filled: ['username', 'password'] });
+      expect(asked).toEqual([{ site: 'github.com', tab: 'GitHub — User Sign In', title: 'GitHub' }]);
+      expect(fills.at(-1)).toMatchObject({ guest: 7, frame: 'f1', origin: 'https://github.com', step: 'login' });
+
+      // Active-grant OTP code step also works on that user tab while the agent tab is on the same site.
+      expect(await call()).toMatchObject({ ok: true, filled: ['one-time code'] });
+      expect(asked).toHaveLength(1);
+      expect(fills.at(-1)).toMatchObject({ guest: 7, frame: 'c1', origin: 'https://github.com', step: 'code' });
+
+      // 3. Exact-rule login: with eligible user Peek tab -> allowed; with NO eligible user Peek tab and matching agent tab -> agent_tab_not_supported.
+      targets = [userPage('https://login.github.com', 'login.github.com', 'GitHub Enterprise Sign In')];
+      agentOrigin = 'https://docs.github.com';
+      expect(await call(exactLogin.id)).toMatchObject({ ok: true, filled: ['username', 'password'] });
+      expect(asked.at(-1)).toEqual({
+        site: 'login.github.com',
+        tab: 'GitHub Enterprise Sign In',
+        title: 'GitHub',
+      });
+      expect(fills.at(-1)).toMatchObject({ guest: 7, frame: 'f1', origin: 'https://login.github.com', step: 'login' });
+
+      targets = [];
+      agentOrigin = 'https://login.github.com';
+      expect(await call(exactLogin.id)).toEqual({ ok: false, reason: 'agent_tab_not_supported' });
+
+      // 4. Closed agent tab (null) -> allowed on a fresh login form.
+      targets = [userPage('https://github.com', 'github.com', 'GitHub — Fresh')];
+      agentOrigin = null;
+      expect(await call()).toMatchObject({ ok: true, filled: ['username', 'password'] });
+      expect(asked).toHaveLength(3);
+    } finally {
+      await logins.close();
+      rmSync(brokerDir, { recursive: true, force: true });
+    }
+  });
 });

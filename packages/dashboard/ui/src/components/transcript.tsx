@@ -337,12 +337,18 @@ function Anchor({ at, children }: { at: number; children: ReactNode }): ReactEle
  * A run's agents are drawn in its block, and a `workflow` entry whose block stands at its launch call is data only. A
  * run that only spawn lines name draws its block at the first of them.
  */
-function drawnHere(entry: TranscriptEntry, at: number, places: RunsAt): boolean {
+function drawnHere(entry: TranscriptEntry, at: number, places: RunsAt, formattedTools: boolean): boolean {
   if (entry.kind === 'subagent') return entry.run === undefined || places.blocks.get(at) === entry.run;
   if (entry.kind === 'workflow') return !places.dataOnly.has(at);
-  // The note of a web or browser call the user did not allow: the call's own row shows it was not run.
-  if (entry.kind === 'user' && entry.note === true && (isWebDeniedNote(entry.text) || isBrowserDeniedNote(entry.text)))
+  // The note of a web or browser call the user did not allow: formatted tool rows show it on the call's own row.
+  if (
+    formattedTools &&
+    entry.kind === 'user' &&
+    entry.note === true &&
+    (isWebDeniedNote(entry.text) || isBrowserDeniedNote(entry.text))
+  ) {
     return false;
+  }
   return true;
 }
 
@@ -354,7 +360,7 @@ function GroupBody(props: BodyProps): ReactElement {
     (entry) =>
       (show !== 'messages' || isMessage(entry)) &&
       !(props.formattedTools && entry.kind === 'tool' && props.logins?.merged.has(entry) === true) &&
-      drawnHere(entry, props.indexOf.get(entry) ?? -1, places),
+      drawnHere(entry, props.indexOf.get(entry) ?? -1, places, props.formattedTools),
   );
   const block = (at: number, runId: string): ReactElement | null => {
     const facts = places.runs.get(runId);

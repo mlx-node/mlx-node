@@ -286,3 +286,130 @@ export function redactPieces(
 function isPlaceholderOnly(text: string): boolean {
   return text.startsWith('[') && text.endsWith(']') && text.indexOf(']') === text.length - 1;
 }
+
+function recordSpans(
+  whole: string,
+  secondarySpans: (text: string) => Span[],
+  ctx: RedactContext,
+  place: FindingPlace,
+): void {
+  if (whole.length === 0) return;
+  const fresh: Finding[] = [];
+  const firstPass: { span: Span; put: string }[] = [];
+  for (const span of needleSpans(whole, ctx.needles)) {
+    const added = ctx.table.add('secret', span.value, place);
+    if (added.fresh) fresh.push(added.finding);
+    firstPass.push({ span, put: added.finding.placeholder });
+  }
+  const replaced = merge(firstPass);
+  if (replaced.length > 0) ctx.counts.set('secret', (ctx.counts.get('secret') ?? 0) + replaced.length);
+  const text = applyPieces([whole], replaced)[0]!;
+  const valueAt = new Map<number, string>();
+  for (const p of firstPass) if (!valueAt.has(p.span.start)) valueAt.set(p.span.start, p.span.value);
+  let delta = 0;
+  const secretSpans: Span[] = replaced.map((rep) => {
+    const start = rep.start + delta;
+    delta += rep.put.length - (rep.end - rep.start);
+    return { start, end: start + rep.put.length, kind: 'secret', value: valueAt.get(rep.start)! };
+  });
+  const spans = secondarySpans(text);
+  const chosen: { span: Span; put: string }[] = [];
+  let index: SpanIndex | null = null;
+  const preview = (span: Span): string => {
+    index ??= indexOf([...secretSpans, ...spans]);
+    return previewText(text, index, span);
+  };
+  for (const span of spans) {
+    const added = ctx.table.add(span.kind, span.value, place);
+    if (added.fresh && ctx.table.byKey.size <= FINDINGS_SHOWN_MAX) added.finding.preview = preview(span);
+    if (ctx.redacted !== null && ctx.redacted(added.finding)) chosen.push({ span, put: added.finding.placeholder });
+  }
+  const firstSpan = new Map<string, Span>();
+  for (const span of secretSpans) if (!firstSpan.has(span.value)) firstSpan.set(span.value, span);
+  for (const finding of fresh) {
+    const span = firstSpan.get(finding.value);
+    finding.preview = span === undefined ? `\u0001${maskValue('secret', finding.value)}\u0002` : preview(span);
+  }
+  if (ctx.redacted === null || chosen.length === 0) return;
+  for (const rep of merge(chosen)) ctx.counts.set(rep.kind, (ctx.counts.get(rep.kind) ?? 0) + 1);
+}
+
+function isNonAsciiLatin1(text: string): boolean {
+  let nonAscii = false;
+  for (let i = 0; i < text.length; i++) {
+    const code = text.charCodeAt(i);
+    if (code > 0xff) return false;
+    if (code >= 0x80) nonAscii = true;
+  }
+  return nonAscii;
+}
+
+function bufferHasUtf16(bytes: Buffer, text: string): boolean {
+  if (text.length === 0) return false;
+  const le = Buffer.from(text, 'utf16le');
+  if (bytes.includes(le)) return true;
+  const be = Buffer.from(le);
+  be.swap16();
+  return bytes.includes(be);
+}
+
+function bufferHasEncodedLiteral(bytes: Buffer, text: string): boolean {
+  if (text.length === 0) return false;
+  if (isNonAsciiLatin1(text) && bytes.includes(Buffer.from(text, 'latin1'))) return true;
+  return bufferHasUtf16(bytes, text);
+}
+
+/**
+ * True when a validated `BROWSER_SHOT` image data-URL line or its decoded raster bytes (UTF-8, Latin-1, or
+ * UTF-16LE/BE metadata) match a secret needle, selected redaction text, or credential span.
+ */
+export function hasSecretInPicture(rawLine: string, decoded: Buffer, ctx: RedactContext): boolean {
+  if (needleSpans(rawLine, ctx.needles).length > 0) return true;
+  if (extraSpans(rawLine, ctx.extras).length > 0) return true;
+  const utf8 = decoded.toString('utf8');
+  if (needleSpans(utf8, ctx.needles).length > 0) return true;
+  if (extraSpans(utf8, ctx.extras).length > 0) return true;
+  if (ruleSpans(utf8, ctx.names, { shapes: true }).some((span) => isCredentialSpan(span))) return true;
+  for (const needle of ctx.needles) if (bufferHasEncodedLiteral(decoded, needle)) return true;
+  for (const extra of ctx.extras) if (bufferHasEncodedLiteral(decoded, extra.text)) return true;
+  return false;
+}
+
+/**
+ * Records findings from a valid `BROWSER_SHOT` image data-URL withheld from export because its raw or decoded bytes
+ * matched a secret, extra, or decoded credential, without recording non-credential base64 or binary token false
+ * positives.
+ */
+export function recordPictureFindings(rawLine: string, decoded: Buffer, ctx: RedactContext, place: FindingPlace): void {
+  recordSpans(rawLine, (text) => extraSpans(text, ctx.extras), ctx, place);
+  const utf8 = decoded.toString('utf8');
+  recordSpans(
+    utf8,
+    (text) => [
+      ...ruleSpans(text, ctx.names, { shapes: true }).filter((span) => isCredentialSpan(span)),
+      ...extraSpans(text, ctx.extras),
+    ],
+    ctx,
+    place,
+  );
+  for (const needle of ctx.needles) {
+    if (needle.length === 0 || rawLine.includes(needle) || utf8.includes(needle)) continue;
+    if (!bufferHasEncodedLiteral(decoded, needle)) continue;
+    const added = ctx.table.add('secret', needle, place);
+    if (added.fresh && ctx.table.byKey.size <= FINDINGS_SHOWN_MAX) {
+      added.finding.preview = `\u0001${maskValue('secret', needle)}\u0002`;
+    }
+    ctx.counts.set('secret', (ctx.counts.get('secret') ?? 0) + 1);
+  }
+  for (const extra of ctx.extras) {
+    if (extra.text.length === 0 || rawLine.includes(extra.text) || utf8.includes(extra.text)) continue;
+    if (!bufferHasEncodedLiteral(decoded, extra.text)) continue;
+    const added = ctx.table.add(extra.kind, extra.text, place);
+    if (added.fresh && ctx.table.byKey.size <= FINDINGS_SHOWN_MAX) {
+      added.finding.preview = `\u0001${maskValue(extra.kind, extra.text)}\u0002`;
+    }
+    if (ctx.redacted !== null && ctx.redacted(added.finding)) {
+      ctx.counts.set(extra.kind, (ctx.counts.get(extra.kind) ?? 0) + 1);
+    }
+  }
+}

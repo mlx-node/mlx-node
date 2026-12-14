@@ -1058,3 +1058,122 @@ export function closeWindowAction(state: {
   if (state.isQuitting || state.disposed) return 'allow';
   return state.hideOnClose ? 'hide' : 'quit';
 }
+
+/**
+ * MAIN → renderer: "does the shown Peek pane currently hold focus?", with a request id.
+ * The preload answers on {@link CONTROL_PANEL_CLOSE_ANSWER_CHANNEL} with `(requestId, inPeek)`.
+ * Duplicated as literals in the preload, pinned by `window-policy.test.ts`.
+ */
+export const CONTROL_PANEL_CLOSE_QUERY_CHANNEL = 'mlx:close-query';
+export const CONTROL_PANEL_CLOSE_ANSWER_CHANNEL = 'mlx:close-answer';
+
+/** How long MAIN waits for the preload's close-query reply before closing the window anyway. */
+export const CLOSE_QUERY_TIMEOUT_MS = 150;
+
+/** What the close-query controller needs from Electron: the live window, how to close it, and a timer. */
+export interface CloseQueryDeps<Sender, Window> {
+  /** The Control Panel window and its `webContents`, or null while there is none. */
+  window(): { win: Window; contents: Sender } | null;
+  /** Close the window (fires Electron's `close` handler -> hide or quit). */
+  closeWindow(win: Window): void;
+  /** Schedule the fallback timer; returns a cancel function. */
+  schedule?: (fn: () => void, ms: number) => () => void;
+  /** Fallback delay in ms; defaults to {@link CLOSE_QUERY_TIMEOUT_MS}. */
+  timeoutMs?: number;
+}
+
+export interface CloseQueryController<Sender> {
+  /** Handle `File -> Close Window` or its `CmdOrCtrl+W` accelerator. */
+  closeOrHide: (triggeredByAccelerator: boolean) => void;
+  /** The `ipcMain` listener for {@link CONTROL_PANEL_CLOSE_ANSWER_CHANNEL}. */
+  onAnswer: (event: { sender: Sender }, requestId: unknown, tabId: unknown) => void;
+  /** Drop any in-flight query (navigation, window close/hide/destroy, or dispose). */
+  cancel: () => void;
+}
+
+function defaultSchedule(fn: () => void, ms: number): () => void {
+  const timer = setTimeout(fn, ms);
+  timer.unref?.();
+  return () => clearTimeout(timer);
+}
+
+/**
+ * Routes `File -> Close Window` (`CmdOrCtrl+W`) between Peek and the Control Panel window:
+ * - A menu click (`!triggeredByAccelerator`) closes/hides the window at once.
+ * - An accelerator press asks the preload whether focus sits inside a shown Peek pane.
+ *   If yes, MAIN sends `'close'` on {@link WEB_COMMAND_CHANNEL} to close only the active Peek tab;
+ *   if no, or if the preload does not reply within {@link CLOSE_QUERY_TIMEOUT_MS}, MAIN closes the window.
+ * - Any navigation, close, hide, or dispose cancels the pending query so a stale timer never double-closes.
+ */
+export function createCloseQuery<Sender extends { send(channel: string, ...args: unknown[]): void }, Window>(
+  deps: CloseQueryDeps<Sender, Window>,
+): CloseQueryController<Sender> {
+  const schedule = deps.schedule ?? defaultSchedule;
+  const timeoutMs = deps.timeoutMs ?? CLOSE_QUERY_TIMEOUT_MS;
+  let seq = 0;
+  let pending: { id: string; win: Window; contents: Sender; cancelTimer: () => void } | null = null;
+
+  function cancelPending(): void {
+    if (pending === null) return;
+    const active = pending;
+    pending = null;
+    active.cancelTimer();
+  }
+
+  return {
+    closeOrHide(triggeredByAccelerator: boolean): void {
+      cancelPending();
+      const current = deps.window();
+      if (current === null) return;
+      if (!triggeredByAccelerator) {
+        deps.closeWindow(current.win);
+        return;
+      }
+      seq += 1;
+      const id = `close-${seq}`;
+      const cancelTimer = schedule(() => {
+        if (pending === null || pending.id !== id) return;
+        const target = pending.win;
+        pending = null;
+        const live = deps.window();
+        if (live !== null && live.win === target) deps.closeWindow(live.win);
+      }, timeoutMs);
+      pending = { id, win: current.win, contents: current.contents, cancelTimer };
+      try {
+        current.contents.send(CONTROL_PANEL_CLOSE_QUERY_CHANNEL, id);
+      } catch {
+        if (pending?.id === id) {
+          cancelPending();
+          const live = deps.window();
+          if (live !== null && live.win === current.win) deps.closeWindow(live.win);
+        }
+      }
+    },
+    onAnswer(event: { sender: Sender }, requestId: unknown, tabId: unknown): void {
+      const validTab = typeof tabId === 'number' && Number.isInteger(tabId) && tabId >= 0;
+      if (pending === null || requestId !== pending.id || (tabId !== null && !validTab)) return;
+      const current = deps.window();
+      if (
+        current === null ||
+        event.sender !== current.contents ||
+        current.win !== pending.win ||
+        current.contents !== pending.contents
+      ) {
+        return;
+      }
+      cancelPending();
+      if (validTab) {
+        try {
+          current.contents.send(WEB_COMMAND_CHANNEL, 'close', tabId);
+        } catch {
+          // The window went away.
+        }
+        return;
+      }
+      deps.closeWindow(current.win);
+    },
+    cancel(): void {
+      cancelPending();
+    },
+  };
+}

@@ -70,6 +70,14 @@ export function callSignature(call: BrowserCall): string {
   return createHash('sha256').update(canonicalText(call), 'utf8').digest('hex');
 }
 
+/** Optional extra cleanup when cancelling calls of an owner (e.g. Stop on a standalone helper). */
+export interface CancelCallsOptions {
+  /** Drop unused grants minted for `owner` so pre-Stop grants cannot reserve or run later. */
+  dropGrants?: boolean;
+  /** Pause `owner` (blocking any reservation/booking while stopping) until {@link BrowserBroker.resumeOwner} or {@link BrowserBroker.endOwner}. */
+  pause?: boolean;
+}
+
 /** What one allow covers: the one call made under `toolCallId`, of `tool` with these exact values, for `owner`. */
 export interface BrowserGrant {
   /** The `toolCallId` of the ACP permission request the allow answered; the call's frame names it in `_meta`. */
@@ -88,13 +96,20 @@ export interface BrowserGrant {
    * any other call, or a ref no list showed. MAIN acts only while the control still has this role and name.
    */
   seen: RefSeen | null;
-  /** The turn id of a turn or wake, or `run:<runId>`. */
+  /** The turn id of a turn or wake, or `run:<runId>` or `helper:<childId>`. */
   owner: string;
+  /** Optional shared step-budget key (e.g. a foreground helper charges its active spawning turn's step counter). */
+  budget?: string;
   /**
    * Minted for a helper's request (`x.ai/requester`): the app does not know the helper's model, so a screenshot run
    * with it answers `no-vision`.
    */
   helper?: true;
+  /**
+   * Refusal-only grant (e.g. post-mail `browser_open` blocked at permission time): the broker immediately returns
+   * `BROWSER_ERROR blocked` with this reason without navigating, checking the live ledger, or burning a step.
+   */
+  blocked?: string;
 }
 
 /** One call the broker let through, as the service runs it. */
@@ -103,6 +118,8 @@ export interface BrowserJob {
   mode: ChatMode;
   conv: string;
   owner: string;
+  /** The `toolCallId` of the ACP permission request this job's grant answered (always set by {@link BrowserBroker}). */
+  toolCallId?: string;
   origin: string | null;
   /** The agent tab a click, type or press acts on (its grant's). */
   tab: number | null;
@@ -126,15 +143,17 @@ export interface BrowserBrokerOptions {
   allowsOpen(key: string, url: string): boolean;
   /** The conversation's stop generation as MAIN told it last; 0 before any Stop or close. */
   gen(conv: string): number;
-  /** Runs one job; `signal` aborts with a {@link JobEnd} reason. Never rejects. */
-  run(job: BrowserJob, signal: AbortSignal): Promise<BrokerReply>;
+  /** Runs one job; `signal` aborts with a {@link JobEnd} reason, `hard` on revoke, client disconnect, or quit. Never rejects. */
+  run(job: BrowserJob, signal: AbortSignal, hard?: AbortSignal): Promise<BrokerReply>;
 }
 
 /** A call booked when its frame reached `mlx_browser`: the grant it took, with that grant's stop generation. */
 interface Booking {
+  toolCallId: string;
   call: BrowserCall;
   conv: string;
   owner: string;
+  budget?: string;
   origin: string | null;
   tab: number | null;
   seen: RefSeen | null;
@@ -142,11 +161,14 @@ interface Booking {
   gen: number;
   /** Booked while its owner's run waited: it never runs, whatever comes after. */
   paused: boolean;
+  /** Refusal-only booking: always returns `BROWSER_ERROR blocked` with this reason. */
+  blocked?: string;
 }
 
 interface Queued {
   job: BrowserJob;
-  abort: AbortController;
+  stop: AbortController;
+  hard: AbortController;
   started: boolean;
   done: (reply: BrokerReply) => void;
 }
@@ -329,7 +351,9 @@ export class BrowserBroker {
       tab: grant.tab,
       seen: grant.seen,
       owner: grant.owner,
+      ...(grant.budget === undefined ? {} : { budget: grant.budget }),
       ...(grant.helper === true ? { helper: true as const } : {}),
+      ...(grant.blocked === undefined ? {} : { blocked: grant.blocked }),
       gen: this.opts.gen(facts.conv),
     });
     for (const id of session.grants.keys()) {
@@ -372,12 +396,17 @@ export class BrowserBroker {
   }
 
   /**
-   * A request to end `owner` (a run's Stop, which the agent may refuse): its bookings go and its calls waiting or
-   * running end `stopped`; its grants, step count and stop stay until it ends.
+   * A request to end `owner` (a run's or helper's Stop, which the agent may refuse): its bookings go and its calls
+   * waiting or running end `stopped`; its grants, step count and stop stay until it ends unless `opts` drops unused
+   * grants or pauses `owner` while stopping.
    */
-  cancelCalls(key: string, owner: string): void {
+  cancelCalls(key: string, owner: string, opts?: CancelCallsOptions): void {
     const session = this.keys.get(keyHash(key))?.session;
     if (session === undefined) return;
+    if (opts?.dropGrants) {
+      for (const [id, grant] of session.grants) if (grant.owner === owner) session.grants.delete(id);
+    }
+    if (opts?.pause) session.paused.add(owner);
     for (const [id, booking] of session.booked) if (booking.owner === owner) session.booked.delete(id);
     this.abortJobs(session, (job) => job.owner === owner, 'stopped');
   }
@@ -404,8 +433,14 @@ export class BrowserBroker {
   endOwner(key: string, owner: string): void {
     const session = this.keys.get(keyHash(key))?.session;
     if (session === undefined) return;
-    for (const [id, grant] of session.grants) if (grant.owner === owner) session.grants.delete(id);
-    for (const [id, booking] of session.booked) if (booking.owner === owner) session.booked.delete(id);
+    for (const [id, grant] of session.grants) {
+      if (grant.owner === owner) session.grants.delete(id);
+      else if (grant.budget === owner) delete grant.budget;
+    }
+    for (const [id, booking] of session.booked) {
+      if (booking.owner === owner) session.booked.delete(id);
+      else if (booking.budget === owner) delete booking.budget;
+    }
     session.steps.delete(owner);
     session.stopped.delete(owner);
     session.paused.delete(owner);
@@ -432,8 +467,16 @@ export class BrowserBroker {
     const waiting: Queued[] = [];
     for (const queued of session.queue) {
       if (!pick(queued.job)) continue;
-      if (queued.started) queued.abort.abort(end);
-      else waiting.push(queued);
+      if (queued.started) {
+        if (end === 'stopped') {
+          if (!queued.stop.signal.aborted) queued.stop.abort('stopped');
+        } else {
+          if (!queued.hard.signal.aborted) queued.hard.abort(end);
+          if (!queued.stop.signal.aborted) queued.stop.abort(end);
+        }
+      } else {
+        waiting.push(queued);
+      }
     }
     if (waiting.length === 0) return;
     session.queue = session.queue.filter((q) => !waiting.includes(q));
@@ -450,14 +493,15 @@ export class BrowserBroker {
     const head = session.queue[0];
     if (head === undefined || head.started) return;
     head.started = true;
-    const signal = head.abort.signal;
+    const signal = head.stop.signal;
+    const hard = head.hard.signal;
     const { stopped } = session;
     const owner = head.job.owner;
     const ran = stopped.has(owner)
       ? Promise.resolve(errorReply('stopped', stopped.get(owner) ?? null))
-      : this.opts.run(head.job, signal);
+      : this.opts.run(head.job, signal, hard);
     void ran
-      .catch(() => endedReply(signal.reason))
+      .catch(() => endedReply(hard.aborted ? hard.reason : signal.reason))
       .then((reply) => {
         session.seen = Date.now();
         const at = session.queue.indexOf(head);
@@ -469,7 +513,17 @@ export class BrowserBroker {
 
   private enqueue(session: KeySession, job: BrowserJob, gone: AbortSignal): Promise<BrokerReply> {
     return new Promise((resolve) => {
-      const queued: Queued = { job, abort: new AbortController(), started: false, done: resolve };
+      if (gone.aborted) {
+        resolve(endedReply('gone'));
+        return;
+      }
+      const queued: Queued = {
+        job,
+        stop: new AbortController(),
+        hard: new AbortController(),
+        started: false,
+        done: resolve,
+      };
       session.queue.push(queued);
       gone.addEventListener('abort', () => this.abortJobs(session, (j) => j === job, 'gone'), { once: true });
       this.pump(session);
@@ -504,12 +558,14 @@ export class BrowserBroker {
     const booking = session.booked.get(ask.run);
     if (booking === undefined) return errorReply('consent-needed');
     session.booked.delete(ask.run);
-    const { owner } = booking;
+    const { owner, budget } = booking;
     if (session.stopped.has(owner)) return errorReply('stopped', session.stopped.get(owner) ?? null);
     if (booking.paused) return errorReply('stopped', RUN_PAUSED_REASON);
-    const steps = (session.steps.get(owner) ?? 0) + 1;
-    session.steps.set(owner, steps);
-    if (steps > STEPS_MAX[session.mode]) return errorReply('step-limit');
+    const max = STEPS_MAX[session.mode];
+    const ownerSteps = session.steps.get(owner) ?? 0;
+    const budgetSteps = budget === undefined || budget === owner ? ownerSteps : (session.steps.get(budget) ?? 0);
+    if (ownerSteps >= max || budgetSteps >= max) return errorReply('step-limit');
+    if (booking.blocked !== undefined) return errorReply('blocked', booking.blocked);
     let { call } = booking;
     if (call.tool === 'browser_screenshot' && (booking.helper || !facts.images)) return errorReply('no-vision');
     if (call.tool === 'browser_open' && !isLocalUrl(call.url)) {
@@ -523,11 +579,14 @@ export class BrowserBroker {
     ) {
       return errorReply('browser-error', 'too many browser calls at once');
     }
+    session.steps.set(owner, ownerSteps + 1);
+    if (budget !== undefined && budget !== owner) session.steps.set(budget, budgetSteps + 1);
     const job: BrowserJob = {
       key: ask.key,
       mode: session.mode,
       conv: booking.conv,
       owner,
+      toolCallId: booking.toolCallId,
       origin: booking.origin,
       tab: booking.tab,
       seen: booking.seen,
@@ -554,15 +613,18 @@ export class BrowserBroker {
     session.grants.delete(toolCallId);
     if (grant.tool !== call.tool || grant.sig !== callSignature(call)) return;
     session.booked.set(id, {
+      toolCallId: grant.toolCallId,
       call,
       conv: facts.conv,
       owner: grant.owner,
+      ...(grant.budget === undefined ? {} : { budget: grant.budget }),
       origin: grant.origin,
       tab: grant.tab,
       seen: grant.seen,
       helper: grant.helper === true,
       gen: grant.gen,
       paused: session.paused.has(grant.owner),
+      ...(grant.blocked === undefined ? {} : { blocked: grant.blocked }),
     });
   }
 

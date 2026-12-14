@@ -306,6 +306,7 @@ describe('dashboard npm pack ships the SPA', () => {
     expect(packed).toContain('skills/manifest.json');
     expect(packed).toContain('skills/own/chat-web/skills/web-tools/SKILL.md');
     expect(packed).toContain('skills/own/portato/skills/portato-help/SKILL.md');
+    expect(packed).toContain('skills/own/portato-browser/skills/browser-tools/SKILL.md');
     expect(packed.some((p) => p.startsWith('skills/own/portato/skills/portato-help/references/'))).toBe(true);
     expect(packed).not.toContain('skills/own/deepseek/skills/deepseek-search/SKILL.md');
     expect(packed.some((p) => p.startsWith('skills/vendor/'))).toBe(false);

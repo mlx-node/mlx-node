@@ -29,17 +29,29 @@ const LEAVES: { to: string; when: string }[] = [
     when: 'It stays off until you pick a provider (DuckDuckGo needs no key; other providers use your own key).',
   },
   {
+    to: 'Peek and agent browser tabs',
+    when: 'Pages you or the agent open in Peek connect directly to those websites. Agent tabs run in an isolated in-memory session cleared when closed, with no access to your 1Password logins.',
+  },
+  {
     to: 'GitHub link previews',
     when: 'Only the repository and the issue, pull request, commit or advisory id, never message text.',
   },
   {
     to: 'Gmail',
-    when: 'If you connect it, the app gets your mail from Google directly, with no server of ours between, and the model reads it on your machine. After Chat or Work reads mail, each web search shows what it sends and waits for you, until you pick Always allow.',
+    when: 'If you connect it, the app gets your mail from Google directly, with no server of ours between, and the model reads it on your machine. After Chat or Work reads mail, each web search, page read, browser open and browser typing shows what it sends and waits for you (even in Bypass), until you pick Always allow.',
+  },
+  {
+    to: '1Password',
+    when: 'Optional. Portato talks only to the 1Password app on your computer. Passwords stay in 1Password and fill only your own Peek tabs after you approve.',
   },
   { to: 'Your local network', when: 'Portato looks for Macs that share on it with Bonjour.' },
   {
     to: 'A paired Mac',
     when: 'Prompts and replies go between the two Macs directly, with no server of ours between.',
+  },
+  {
+    to: 'Cloudflare',
+    when: 'Optional, only if you set up away-from-home Remote in Settings › Remote. The relay runs in your own Cloudflare account and carries the encrypted TLS 1.3 connection; Cloudflare sees IP addresses, timing and byte counts, never content.',
   },
   {
     to: 'An mlx serve server you add',

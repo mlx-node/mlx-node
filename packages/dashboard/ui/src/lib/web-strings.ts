@@ -252,6 +252,11 @@ export const WEB = {
     hide: 'Hide Peek',
     resize: 'Resize Peek',
   },
+  /** Command palette actions for Peek. */
+  commands: {
+    newTab: 'New Peek tab',
+    closeTab: 'Close Peek tab',
+  },
   /** A tab with no page yet: its address field has the focus. */
   empty: {
     tab: 'New tab',
@@ -287,6 +292,6 @@ export function withKeys(label: string, keys: { mac: string; other: string }, ma
 }
 
 /** The title bar's name for the pane's toggle, with its keys. */
-export function paneToggleTooltip(mac: boolean): string {
-  return withKeys(WEB.pane.region, WEB.keys.pane, mac);
+export function paneToggleTooltip(shown: boolean, mac: boolean): string {
+  return withKeys(shown ? WEB.pane.hide : WEB.pane.show, WEB.keys.pane, mac);
 }

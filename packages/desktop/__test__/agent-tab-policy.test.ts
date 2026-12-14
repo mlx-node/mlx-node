@@ -4191,12 +4191,19 @@ describe('agent tabs', () => {
     expect(opens()).toBe(2);
   });
 
-  it('opens no tab again in a session whose clear failed', async () => {
+  it('opens no tab again in a session whose clear failed, until a retry close recovers it', async () => {
+    let shouldFail = true;
     const h = harness(undefined, async () => {
-      throw new Error('clear failed');
+      if (shouldFail) throw new Error('clear failed');
     });
     await h.call('t1', open);
-    expect(await h.call('t1', { kind: 'close' })).toMatchObject({ ok: true });
+    expect(await h.call('t1', { kind: 'close' })).toEqual({
+      ok: false,
+      code: 'failed',
+      reason: null,
+      page: null,
+      walk: null,
+    });
     expect(await h.call('t2', open)).toEqual({
       ok: false,
       code: 'failed',
@@ -4205,6 +4212,231 @@ describe('agent tabs', () => {
       walk: null,
     });
     expect(h.sent.filter((m) => m.type === 'open')).toHaveLength(1);
+
+    // Retry close recovers the dirty partition once host.clear succeeds, allowing a fresh open.
+    shouldFail = false;
+    expect(await h.call('none', { kind: 'close' })).toMatchObject({ ok: true });
+    expect(await h.call('t2', open)).toMatchObject({ ok: true });
+    expect(h.sent.filter((m) => m.type === 'open')).toHaveLength(2);
+  });
+
+  it('close waits for delayed guestGone and delayed clear before answering ok, while emitting closed synchronously', async () => {
+    let clearResolve!: () => void;
+    let closeCalls = 0;
+    const sent: AgentTabMessage[] = [];
+    const bound: BoundTab[] = [];
+    const events: AgentTabEvent[] = [];
+    const cleared: string[] = [];
+    let tickets = 0;
+    const tabs = createAgentTabs({
+      window: () => 'ok',
+      send: (message) => {
+        sent.push(message);
+        if (message.type === 'open') {
+          queueMicrotask(() => {
+            const partition = tabs.takeTicket(message.ticket, CLAIM);
+            if (partition === null) return;
+            const tab = tabs.attach(
+              GUEST,
+              (p) => p === partition,
+              () => fakeDriver(async () => okReply()),
+            );
+            if (tab !== null) bound.push(tab);
+          });
+        }
+      },
+      emit: (event) => events.push(event),
+      ticket: () => (tickets++).toString(16).padStart(32, '0'),
+      clear: (partition) => {
+        cleared.push(partition);
+        return new Promise<void>((resolve) => {
+          clearResolve = resolve;
+        });
+      },
+    });
+    const call = (id: string, owner: string, op: AgentTabOp, gen = 0) =>
+      tabs.call(id, { conv: 'c1', mode: 'chat', owner, gen, op }).then((a) => a.reply);
+
+    expect(await call('o1', 't1', open)).toMatchObject({ ok: true });
+    const guest = bound.at(-1)!;
+
+    let closeSettled = false;
+    const closing = call('c1', 'none', { kind: 'close' }).then((reply) => {
+      closeSettled = true;
+      closeCalls += 1;
+      return reply;
+    });
+    // SPA close and closed event fire synchronously; clear has not started because guest is still alive.
+    expect(sent.filter((m) => m.type === 'close')).toEqual([{ type: 'close', ticket: guest.ticket }]);
+    expect(events.filter((e) => e.kind === 'closed')).toHaveLength(1);
+    await new Promise((resolve) => setTimeout(resolve, 15));
+    expect(cleared).toEqual([]);
+    expect(closeSettled).toBe(false);
+
+    // Once the guest is destroyed, host.clear runs, but close still waits for clear to resolve.
+    guest.gone();
+    await vi.waitFor(() => expect(cleared).toEqual([agentPartition('c1')]));
+    await new Promise((resolve) => setTimeout(resolve, 15));
+    expect(closeSettled).toBe(false);
+
+    clearResolve();
+    expect(await closing).toMatchObject({ ok: true });
+    expect(closeCalls).toBe(1);
+    expect(cleared).toHaveLength(1);
+  });
+
+  it('close times out after OP_BUDGET_MS.close while leaving clear running, and a retry close joins the in-flight clear', async () => {
+    vi.useFakeTimers();
+    let clearResolve!: () => void;
+    const cleared: string[] = [];
+    const bound: BoundTab[] = [];
+    let tickets = 0;
+    const tabs = createAgentTabs({
+      window: () => 'ok',
+      send: (message) => {
+        if (message.type === 'open') {
+          queueMicrotask(() => {
+            const partition = tabs.takeTicket(message.ticket, CLAIM);
+            if (partition === null) return;
+            const tab = tabs.attach(
+              GUEST,
+              (p) => p === partition,
+              () => fakeDriver(async () => okReply()),
+            );
+            if (tab !== null) bound.push(tab);
+          });
+        }
+      },
+      emit: () => undefined,
+      ticket: () => (tickets++).toString(16).padStart(32, '0'),
+      clear: (partition) => {
+        cleared.push(partition);
+        return new Promise<void>((resolve) => {
+          clearResolve = resolve;
+        });
+      },
+    });
+    const call = (id: string, owner: string, op: AgentTabOp, gen = 0) =>
+      tabs.call(id, { conv: 'c1', mode: 'chat', owner, gen, op }).then((a) => a.reply);
+
+    const opening = call('o1', 't1', open);
+    await vi.advanceTimersByTimeAsync(0);
+    expect(await opening).toMatchObject({ ok: true });
+
+    const firstClose = call('close-1', 'none', { kind: 'close' });
+    await vi.advanceTimersByTimeAsync(limits.OP_BUDGET_MS.close - 1);
+    let firstDone = false;
+    void firstClose.then(() => {
+      firstDone = true;
+    });
+    await vi.advanceTimersByTimeAsync(0);
+    expect(firstDone).toBe(false);
+    await vi.advanceTimersByTimeAsync(1);
+    expect(await firstClose).toMatchObject({ ok: false, code: 'timeout', reason: null });
+
+    // A second close joins the still-in-flight cleaning promise without scheduling a duplicate clear.
+    const secondClose = call('close-2', 'none', { kind: 'close' }, 1);
+    const thirdClose = call('close-3', 'none', { kind: 'close' }, 1);
+    // Aborting close-3 answers stopped immediately without cancelling background cleanup or close-2.
+    tabs.abort('close-3');
+    expect(await thirdClose).toMatchObject({ ok: false, code: 'stopped', reason: null });
+
+    bound[0]!.gone();
+    await vi.advanceTimersByTimeAsync(0);
+    expect(cleared).toEqual([agentPartition('c1')]);
+    clearResolve();
+    await vi.advanceTimersByTimeAsync(0);
+    expect(await secondClose).toMatchObject({ ok: true });
+    expect(cleared).toHaveLength(1);
+
+    // childGone also aborts a pending close immediately without cancelling background clearAfter.
+    const opening2 = call('o2', 't2', open, 1);
+    await vi.advanceTimersByTimeAsync(0);
+    expect(await opening2).toMatchObject({ ok: true });
+    const fourthClose = call('close-4', 'none', { kind: 'close' }, 1);
+    tabs.childGone();
+    expect(await fourthClose).toMatchObject({ ok: false, code: 'stopped', reason: null });
+    bound[1]!.gone();
+    await vi.advanceTimersByTimeAsync(0);
+    expect(cleared).toHaveLength(2);
+    clearResolve();
+    await vi.advanceTimersByTimeAsync(0);
+    expect(await call('close-5', 'none', { kind: 'close' }, 2)).toMatchObject({ ok: true });
+  });
+
+  it('aborted pre-attach open wakes immediately with stopped in every pre-attach stage', async () => {
+    vi.useFakeTimers();
+
+    // 1. Waiting on partition clearing
+    {
+      let clearResolve!: () => void;
+      const h = harness(undefined, () => new Promise<void>((resolve) => (clearResolve = resolve)));
+      const first = h.call('t1', open);
+      await vi.advanceTimersByTimeAsync(0);
+      expect(await first).toMatchObject({ ok: true });
+      h.tabs.userAction(h.ticketOf()!, 'close');
+      h.bound.at(-1)!.gone();
+      await vi.advanceTimersByTimeAsync(0);
+
+      const second = h.call('t2', open, 'c1', 1);
+      await vi.advanceTimersByTimeAsync(0);
+      h.tabs.abort('call-2');
+      expect(await second).toMatchObject({ ok: false, code: 'stopped' });
+      clearResolve();
+      await vi.advanceTimersByTimeAsync(0);
+    }
+
+    // 2. Waiting on attachSlot behind another conversation
+    {
+      const h = harness();
+      h.setAutoAttach(false);
+      const c1 = h.call('t1', open, 'c1');
+      await vi.advanceTimersByTimeAsync(0);
+      const c2 = h.call('t2', open, 'c2');
+      await vi.advanceTimersByTimeAsync(0);
+      h.tabs.abort('call-2');
+      expect(await c2).toMatchObject({ ok: false, code: 'stopped' });
+      expect(h.ticketOf('c2')).toBeNull();
+      // Abort c1 while waiting on tab.attached (stage 3)
+      const ticket1 = h.ticketOf('c1')!;
+      h.tabs.abort('call-1');
+      expect(await c1).toMatchObject({ ok: false, code: 'stopped' });
+      expect(h.sent).toContainEqual({ type: 'close', ticket: ticket1 });
+      expect(h.tabs.takeTicket(ticket1, CLAIM)).toBeNull();
+    }
+
+    // 4. Waiting on driver.start() in setUp, plus childGone waking pre-attach open
+    {
+      let finishStart!: () => void;
+      const h = harness();
+      h.setAutoAttach(false);
+      const opening = h.call('t1', open, 'c1');
+      await vi.advanceTimersByTimeAsync(0);
+      const ticket = h.ticketOf('c1')!;
+      const partition = h.tabs.takeTicket(ticket, CLAIM)!;
+      h.tabs.attach(
+        GUEST,
+        (p) => p === partition,
+        () => ({
+          ...fakeDriver(async () => okReply()),
+          start: () =>
+            new Promise<void>((resolve) => {
+              finishStart = resolve;
+            }),
+        }),
+      );
+      await vi.advanceTimersByTimeAsync(0);
+      h.tabs.abort('call-1');
+      expect(await opening).toMatchObject({ ok: false, code: 'stopped' });
+      finishStart();
+      await vi.advanceTimersByTimeAsync(0);
+
+      // childGone wakes an open waiting on tab.attached immediately.
+      const opening2 = h.call('t2', open, 'c2');
+      await vi.advanceTimersByTimeAsync(0);
+      h.tabs.childGone();
+      expect(await opening2).toMatchObject({ ok: false, code: 'stopped' });
+    }
   });
 
   it('clears an evicted tab only after the SPA removed its guest', async () => {
@@ -4460,6 +4692,239 @@ describe('agent tabs', () => {
     await vi.waitFor(() => expect(h.cleared).toEqual([agentPartition('c1')]));
     bound.blocked('http://10.0.0.2/', 'not-https');
     expect(seen).toHaveLength(1);
+  });
+
+  describe('leaveWindow (switching the local window to Remote Control)', () => {
+    it('closes live tabs, sends close to Peek, emits closed, clears partitions, and preserves stopped owners and raised gen', async () => {
+      const h = harness();
+      expect(await h.call('t1', open, 'c1')).toMatchObject({ ok: true });
+      expect(await h.call('t2', open, 'c2')).toMatchObject({ ok: true });
+      expect(await h.call('t2', { kind: 'release' }, 'c2')).toMatchObject({ ok: true });
+      const ticket1 = h.ticketOf('c1')!;
+      const ticket2 = h.ticketOf('c2')!;
+
+      h.setWindow('external');
+      h.tabs.leaveWindow();
+
+      expect(h.sent.filter((m) => m.type === 'close')).toEqual([
+        { type: 'close', ticket: ticket1 },
+        { type: 'close', ticket: ticket2 },
+      ]);
+      expect(h.events).toContainEqual({ conv: 'c1', kind: 'closed', gen: 1, owners: ['t1'] });
+      expect(h.events).toContainEqual({ conv: 'c2', kind: 'closed', gen: 1, owners: [] });
+      await vi.waitFor(() => expect(h.cleared.sort()).toEqual([agentPartition('c1'), agentPartition('c2')].sort()));
+
+      // Calling leaveWindow again with no live/pending tabs is idempotent and does not raise gen again.
+      const beforeEvents = h.events.length;
+      h.tabs.leaveWindow();
+      expect(h.events).toHaveLength(beforeEvents);
+
+      // While external, new calls fail with no-window (or stopped for stale gen).
+      expect(await h.call('t3', open, 'c1', 0)).toMatchObject({
+        ok: false,
+        code: 'stopped',
+        reason: TAB_CLOSED_REASON,
+      });
+      expect(await h.call('t3', open, 'c1', 1)).toMatchObject({
+        ok: false,
+        code: 'no-window',
+        reason: 'the window shows another computer',
+      });
+
+      // After returning to the local window, stopped owner t1 remains stopped with TAB_CLOSED_REASON,
+      // while a fresh owner opens a new tab in the cleared partition.
+      h.setWindow('ok');
+      expect(await h.call('t1', open, 'c1', 1)).toMatchObject({
+        ok: false,
+        code: 'stopped',
+        reason: TAB_CLOSED_REASON,
+      });
+      expect(await h.call('t3', open, 'c1', 1)).toMatchObject({ ok: true });
+      expect(h.ticketOf('c1')).not.toBe(ticket1);
+    });
+
+    it('cancels a pending attach and wakes other conversations waiting for the attach slot without hanging', async () => {
+      vi.useFakeTimers();
+      const h = harness();
+      h.setAutoAttach(false);
+
+      const pending1 = h.call('t1', open, 'c1');
+      await vi.advanceTimersByTimeAsync(0);
+      const ticket1 = h.ticketOf('c1');
+      expect(ticket1).not.toBeNull();
+
+      // c2 waits in attachWaiters behind c1's pending attach, and t2 queues behind t1 on c1.
+      const waitingAttach = h.call('u1', open, 'c2');
+      const queuedOnC1 = h.call('t2', open, 'c1');
+      await vi.advanceTimersByTimeAsync(0);
+
+      h.setWindow('external');
+      h.tabs.leaveWindow();
+      await vi.advanceTimersByTimeAsync(0);
+
+      expect(await pending1).toMatchObject({ ok: false, code: 'stopped', reason: TAB_CLOSED_REASON });
+      expect(await queuedOnC1).toMatchObject({ ok: false, code: 'stopped', reason: TAB_CLOSED_REASON });
+      expect(await waitingAttach).toMatchObject({ ok: false, code: 'stopped', reason: TAB_CLOSED_REASON });
+      expect(h.sent).toContainEqual({ type: 'close', ticket: ticket1! });
+      expect(h.tabs.takeTicket(ticket1!, CLAIM)).toBeNull();
+      expect(h.events).toContainEqual({ conv: 'c1', kind: 'closed', gen: 1, owners: ['t1', 't2'] });
+    });
+
+    it('stops both an in-flight op and queued waiters on a live tab', async () => {
+      let release: (() => void) | null = null;
+      const h = harness(async (op, control) => {
+        if (op.kind === 'snapshot' && release === null) {
+          await new Promise<void>((resolve) => {
+            release = resolve;
+          });
+        }
+        const gate = control.gate();
+        return gate === null ? okReply() : failed(gate);
+      });
+      expect(await h.call('t1', open, 'c1')).toMatchObject({ ok: true });
+      const active = h.call('t1', snapshot, 'c1');
+      await vi.waitFor(() => expect(release).not.toBeNull());
+      const queued = h.call('t2', snapshot, 'c1');
+
+      h.setWindow('external');
+      h.tabs.leaveWindow();
+      release!();
+
+      expect(await queued).toMatchObject({ ok: false, code: 'stopped', reason: TAB_CLOSED_REASON });
+      expect(await active).toMatchObject({ ok: false, code: 'stopped', reason: TAB_CLOSED_REASON });
+      expect(h.events).toContainEqual({ conv: 'c1', kind: 'closed', gen: 1, owners: ['t1', 't2'] });
+    });
+
+    it('resolves an in-flight focus wait immediately, sends key-done, and frees the key lock', async () => {
+      vi.useFakeTimers();
+      const h = harness(async (op, control) => {
+        if (op.kind !== 'press') return okReply();
+        const held = await control.focus();
+        if (held !== null) control.keyDone(held);
+        const gate = control.gate();
+        return gate === null ? okReply() : failed(gate);
+      });
+      const opening = h.call('t1', open, 'c1');
+      await vi.advanceTimersByTimeAsync(0);
+      expect(await opening).toMatchObject({ ok: true });
+      const ticket = h.ticketOf('c1')!;
+
+      const pressing = h.call('t1', { kind: 'press', key: 'Enter', origin: 'https://example.com', tab: 1 }, 'c1');
+      await vi.advanceTimersByTimeAsync(0);
+      const focusMsg = h.sent.find((m): m is Extract<AgentTabMessage, { type: 'focus' }> => m.type === 'focus');
+      expect(focusMsg).toBeDefined();
+
+      // Leave the window before FOCUS_ANSWER_MS elapses — focus wait resolves false immediately.
+      h.setWindow('external');
+      h.tabs.leaveWindow();
+      await vi.advanceTimersByTimeAsync(0);
+
+      expect(await pressing).toMatchObject({ ok: false, code: 'stopped', reason: TAB_CLOSED_REASON });
+      expect(h.sent).toContainEqual({ type: 'key-done', ticket, id: focusMsg!.id });
+      expect(h.sent).toContainEqual({ type: 'close', ticket });
+    });
+
+    it('emits closed with the raised gen when a ticketless tab has an in-flight open and a queued waiter', async () => {
+      for (const how of ['close', 'leaveWindow'] as const) {
+        const clears: Array<() => void> = [];
+        const h = harness(undefined, () => new Promise<void>((resolve) => clears.push(resolve)));
+        expect(await h.call('t1', open, 'c1')).toMatchObject({ ok: true });
+        const old = h.bound.at(-1)!;
+        h.tabs.userAction(old.ticket, 'close');
+        old.gone();
+        await vi.waitFor(() => expect(clears).toHaveLength(1));
+
+        // t2 acquires the turn and waits on the partition clear with ticket === null; t3 queues in tab.waiting.
+        const active = h.call('t2', open, 'c1', 1);
+        const queued = h.call('t3', open, 'c1', 1);
+        await new Promise((resolve) => setTimeout(resolve, 10));
+        expect(h.events.filter((e) => e.conv === 'c1' && e.kind === 'closed')).toHaveLength(1);
+
+        let closeDone = false;
+        let closing: Promise<AgentTabReply> | null = null;
+        if (how === 'close') {
+          closing = h.call('none', { kind: 'close' }, 'c1', 1).then((reply) => {
+            closeDone = true;
+            return reply;
+          });
+        } else {
+          h.setWindow('external');
+          h.tabs.leaveWindow();
+        }
+
+        const closedEvents = h.events.filter(
+          (e): e is Extract<AgentTabEvent, { kind: 'closed' }> => e.conv === 'c1' && e.kind === 'closed',
+        );
+        expect(closedEvents).toHaveLength(2);
+        const lastClosed = closedEvents.at(-1)!;
+        expect(lastClosed).toMatchObject({ conv: 'c1', kind: 'closed', gen: 2 });
+        expect(lastClosed.owners).toContain('t2');
+        expect(lastClosed.owners).toContain('t3');
+        expect(await queued).toMatchObject({ ok: false, code: 'stopped', reason: TAB_CLOSED_REASON });
+        if (how === 'close') {
+          await new Promise((resolve) => setTimeout(resolve, 10));
+          expect(closeDone).toBe(false);
+        }
+
+        clears[0]!();
+        if (closing !== null) expect(await closing).toMatchObject({ ok: true });
+        expect(clears).toHaveLength(1);
+        expect(await active).toMatchObject({ ok: false, code: 'stopped' });
+
+        h.setWindow('ok');
+        expect(await h.call('t4', open, 'c1', 2)).toMatchObject({ ok: true });
+      }
+    });
+  });
+
+  it('keeps MAIN and Control Panel stop generations in sync when Rewind closes a tab already closed from Peek', async () => {
+    // Subcase 1: owner paused (release) after Peek close leaves an idle, ticketless record holding stopped owner t1.
+    {
+      const h = harness();
+      expect(await h.call('t1', open, 'c1')).toMatchObject({ ok: true });
+      const old = h.bound.at(-1)!;
+      h.tabs.userAction(old.ticket, 'close');
+      old.gone();
+      await vi.waitFor(() => expect(h.cleared).toHaveLength(1));
+      expect(await h.call('t1', { kind: 'release' }, 'c1', 1)).toMatchObject({ ok: true });
+      const eventsBefore = h.events.length;
+
+      expect(await h.call('none', { kind: 'close' }, 'c1', 1)).toMatchObject({ ok: true });
+      expect(h.events).toHaveLength(eventsBefore);
+      expect(h.tabs.snapshot()).toEqual([{ conv: 'c1', kind: 'state', state: 'idle', gen: 1 }]);
+      expect(await h.call('t2', open, 'c1', 1)).toMatchObject({ ok: true });
+    }
+
+    // Subcase 2: owner ended before Peek close leaves a stopped, ownerless, ticketless record.
+    {
+      const h = harness();
+      expect(await h.call('t1', open, 'c1')).toMatchObject({ ok: true });
+      expect(await h.call('t1', { kind: 'end' }, 'c1', 0)).toMatchObject({ ok: true });
+      const old = h.bound.at(-1)!;
+      h.tabs.userAction(old.ticket, 'close');
+      old.gone();
+      await vi.waitFor(() => expect(h.cleared).toHaveLength(1));
+
+      expect(await h.call('none', { kind: 'close' }, 'c1', 1)).toMatchObject({ ok: true });
+      expect(h.tabs.snapshot()).toEqual([{ conv: 'c1', kind: 'state', state: 'idle', gen: 1 }]);
+      expect(h.events.findLast((e) => e.conv === 'c1')?.gen).toBe(1);
+      expect(await h.call('t2', open, 'c1', 1)).toMatchObject({ ok: true });
+    }
+
+    // Subcase 3: owner still active when Peek closed -> Rewind close raises gen and emits closed so Control Panel tracks it.
+    {
+      const h = harness();
+      expect(await h.call('t1', open, 'c1')).toMatchObject({ ok: true });
+      const old = h.bound.at(-1)!;
+      h.tabs.userAction(old.ticket, 'close');
+      old.gone();
+      await vi.waitFor(() => expect(h.cleared).toHaveLength(1));
+
+      expect(await h.call('none', { kind: 'close' }, 'c1', 1)).toMatchObject({ ok: true });
+      expect(h.events).toContainEqual({ conv: 'c1', kind: 'closed', gen: 2, owners: ['t1'] });
+      expect(h.events.findLast((e) => e.conv === 'c1')?.gen).toBe(2);
+      expect(await h.call('t2', open, 'c1')).toMatchObject({ ok: true });
+    }
   });
 });
 
@@ -5153,15 +5618,16 @@ describe('S3-2: Take over or Stop cuts a same-page quiet wait already in progres
 });
 
 describe("S3-3: the Control Panel's abort cuts a wait already in progress to a second", () => {
-  it('S3-3: a click in its load wait answers stopped about a second after its abort', async () => {
+  it('S3-3: a click in its load wait answers sent-stopped about a second after its abort', async () => {
     const tab = await clickInLoadWait();
     // The open that made the tab was call-1.
     tab.h.tabs.abort('call-2');
     await vi.advanceTimersByTimeAsync(limits.HURRIED_SETTLE_MS + 100);
-    expect(tab.reply()).toMatchObject({ ok: false, code: 'stopped' });
+    expect(tab.reply()).toMatchObject({ ok: false, code: 'sent-stopped', reason: null, walk: null });
+    expect(tab.reply()?.page?.url).toBe('https://example.com/');
   });
 
-  it('S3-3: a click in its quiet wait answers stopped about a second after its abort', async () => {
+  it('S3-3: a click in its quiet wait answers sent-stopped about a second after its abort', async () => {
     const tab = await slowTab();
     const isQuiet = (method: string, params: Record<string, unknown>): boolean =>
       method === 'Runtime.evaluate' && String(params.expression).startsWith('__mlx.quiet(');
@@ -5173,7 +5639,8 @@ describe("S3-3: the Control Panel's abort cuts a wait already in progress to a s
     expect(tab.reply()).toBeNull();
     tab.h.tabs.abort('call-2');
     await vi.advanceTimersByTimeAsync(limits.HURRIED_SETTLE_MS + 100);
-    expect(tab.reply()).toMatchObject({ ok: false, code: 'stopped' });
+    expect(tab.reply()).toMatchObject({ ok: false, code: 'sent-stopped', reason: null, walk: null });
+    expect(tab.reply()?.page?.url).toBe('https://example.com/');
   });
 });
 
@@ -6728,8 +7195,34 @@ describe("R12 P-4: MAIN's state message says how a step ended, never done for on
     );
     h.tabs.abort('call-2');
     finish();
-    expect(await clicking).toMatchObject({ ok: false, code: 'stopped' });
+    expect(await clicking).toMatchObject({ ok: false, code: 'sent-stopped', reason: null, walk: null });
     await vi.waitFor(() => expect(h.sent.at(-1)).toMatchObject({ type: 'state', busy: false, outcome: 'unconfirmed' }));
+  });
+
+  it('a click whose tab is closed after input went answers sent-stopped when the driver returns failed or timeout', async () => {
+    for (const driverCode of ['failed', 'timeout'] as const) {
+      let finish!: () => void;
+      const h = harness(async (op, control) => {
+        if (op.kind !== 'click') return okReply();
+        control.action('click', 'Pay');
+        control.acted();
+        await new Promise<void>((resolve) => (finish = resolve));
+        return { ok: false, code: driverCode, reason: null, page: null, walk: null };
+      });
+      await h.call('t1', open);
+      const ticket = h.ticketOf()!;
+      const clicking = h.call('t1', {
+        kind: 'click',
+        ref: 3,
+        origin: 'https://example.com',
+        tab: h.bound.at(-1)!.tab,
+        seen: GO,
+      });
+      await vi.waitFor(() => expect(finish).toBeDefined());
+      h.tabs.userAction(ticket, 'close');
+      finish();
+      expect(await clicking, driverCode).toMatchObject({ ok: false, code: 'sent-stopped', reason: null, walk: null });
+    }
   });
 
   it("R12 P-4: an op that ends before it names a step leaves the last step's outcome as it was", async () => {

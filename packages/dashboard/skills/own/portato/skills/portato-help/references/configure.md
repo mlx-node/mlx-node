@@ -6,7 +6,7 @@ Always give the place in the window first. Most settings have one, and the app k
 
 ## Settings in the window
 
-Pages are in the sidebar of the Control Panel: Overview, Chat, System One, Sessions, Metrics, Engine, Cache, Models, Web Search, Settings. Open the window from the menu bar icon (the tray icon on Linux and Windows) with Open Control Panel…. ⌘1 to ⌘9 jump to the first nine pages, ⌘K opens the command palette and ⌘, opens Settings. On Linux and Windows use Ctrl instead of ⌘. The Settings tabs are Appearance, Coding, Integrations, Remote, Data and Licenses.
+Pages are in the sidebar of the Control Panel: Overview, Chat, System One, Sessions, Metrics, Engine, Cache, Models, Web Search, Settings. Open the window from the menu bar icon (the tray icon on Linux and Windows) with Open Control Panel…. ⌘1 to ⌘9 jump to the first nine pages, ⌘K opens the command palette, ⌘, opens Settings, ⌥⌘B toggles Peek (the side pane) and ⌥⌘L opens the 1Password key menu in Peek. On Linux and Windows use Ctrl instead of ⌘ (Ctrl+Alt+B and Ctrl+Alt+L for Peek). The Settings tabs are Appearance, Coding, Integrations, Remote, Data and Licenses.
 
 | What the user wants                           | Where in the window                                                          | Kept in (do not edit)                                          |
 | --------------------------------------------- | ---------------------------------------------------------------------------- | -------------------------------------------------------------- |
@@ -23,13 +23,17 @@ Pages are in the sidebar of the Control Panel: Overview, Chat, System One, Sessi
 | Crawler, reads pages (Firecrawl, Off)         | Web Search page. Shared by Chat and Work: DuckDuckGo with the crawler off reads approved result pages directly; Firecrawl reads full pages in both. | `~/.mlx-node/chat/providers.json`                              |
 | Web search keys                               | Web Search page                                                              | The system keychain (used only by `mlx_web`, never in Work's shell). Never read them |
 | Theme, model colors, fonts                    | Settings > Appearance                                                        | The window's own storage                                       |
+| Open links in Peek or default browser         | Settings > Appearance > Links (desktop app; ⇧-click always peeks, ⌘-click/Ctrl-click opens default browser) | The window's own storage                                       |
+| Menu bar / system tray icon                   | Settings > Appearance > Status icon (desktop app)                            | The app's `settings.json`                                      |
 | GitHub sign-in for link titles                | Settings > Integrations > GitHub. Sign in with gh in a terminal, then Recheck | gh's own store. Portato saves nothing                          |
-| Gmail: connect up to 5 accounts, Use in Chat and Use in Work per account, Ask before web search (Chat and Work) | Settings > Integrations > Gmail, or Tools > Gmail in the composer | The sign-ins: the system keychain, one item per account. Never read them. Accounts and switches: `~/.mlx-node/chat/gmail.json` |
+| Gmail: connect up to 5 accounts, Use in Chat and Use in Work per account, Ask before web search (Chat and Work, covers web search, fetch, browser_open and browser_type even in Bypass) | Settings > Integrations > Gmail, or Tools > Gmail in the composer | The sign-ins: the system keychain, one item per account. Never read them. Accounts and switches: `~/.mlx-node/chat/gmail.json` |
+| 1Password, Password book, Sign in from Peek, Agents can ask to sign in | Settings > Integrations > 1Password (Password book is linked there; `fill_login` fills only user-opened Peek tabs, never an agent browser tab) | Accounts: `~/.mlx-node/chat/onepassword.json`. Password book metadata (no values): `~/.mlx-node/chat/password-book.json`. Passwords stay in 1Password |
 | Claude Code in Work (from the next answer)    | Settings > Coding > Work                                                     | `~/.mlx-node/chat/work-settings.json`                          |
+| Default permission mode for new Work chats    | Settings > Coding > Work > Default permission mode (Ask, Auto or Bypass; Ask by default) | `~/.mlx-node/chat/work-settings.json`                          |
 | See the folders the app uses                  | Settings > Data (Models, Traces, Runtime), read only                         |                                                                |
 | Export a conversation for a bug report        | `/export-for-debug` in it, or Export for debug… in its ⋯ menu on Sessions    |                                                                |
 | App updates                                   | Settings, the Updates row under the header. See `updates.md`                 |                                                                |
-| Permission mode (Ask, Auto, Bypass)           | Work: New Work screen, or the mode chip in a conversation                    | Not kept: a new conversation starts in Ask, and the mode goes back to Ask when the Control Panel restarts |
+| Permission mode (Ask, Auto, Bypass)           | Work: New Work screen, or the mode chip in a conversation                    | Per conversation: resets to the default mode (Settings > Coding > Work, Ask by default) when the Control Panel restarts |
 | Never allow some commands in a folder         | Work: a command card, Never allow. Remove a rule from the permission menu    | `~/.mlx-node/chat/never-allow.json`                            |
 | Plan before edits                             | Work: the Plan first chip                                                    |                                                                |
 | Work folder                                   | Work: New Work screen. No folder makes a new one under `~/Portato`           |                                                                |
@@ -44,7 +48,7 @@ The mode words, as the app shows them:
 
 - Ask: each command and edit asks first.
 - Auto: plain commands and edits in the folder run. The rest asks.
-- Bypass: commands, edits and tools run without asking. A plan still waits for the user.
+- Bypass: commands, edits and tools run without asking. A plan still waits for the user, and after a mail read with Ask before web search on, web search, page fetch, browser_open and browser_type still ask.
 
 Work is not a sandbox. A command the user allows runs as the user, with the user's files and keys.
 

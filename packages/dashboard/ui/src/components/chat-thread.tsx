@@ -192,6 +192,8 @@ export type TurnAction =
 export interface ChatThreadProps {
   /** The open conversation: outcomes this thread saw end belong to it alone. */
   conversationId?: string | null;
+  /** The conversation that owns Peek's agent tab (defaults to `conversationId`; a helper view passes its parent). */
+  tabConversationId?: string | null;
   mode: ChatMode;
   entries: readonly TranscriptEntry[];
   turns: readonly TurnMetric[];
@@ -2748,9 +2750,10 @@ export const ChatThread = memo(function ChatThread(props: ChatThreadProps): Reac
       </RunsContext.Provider>
     </TaskLiveContext.Provider>
   );
+  const tabConversationId = props.tabConversationId === undefined ? conversationId : props.tabConversationId;
   return (
     <PictureScope session={conversationId}>
-      <ThreadConversationContext.Provider value={conversationId}>
+      <ThreadConversationContext.Provider value={tabConversationId}>
         <RunsAtContext.Provider value={places}>
           <JumpContext.Provider value={threadJump}>
             <SubagentRowsContext.Provider value={subagentsById}>

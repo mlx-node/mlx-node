@@ -9,24 +9,36 @@
 
 import {
   chmodSync,
+  existsSync,
   mkdirSync,
   mkdtempSync,
   readdirSync,
   readFileSync,
   realpathSync,
   rmSync,
+  symlinkSync,
   writeFileSync,
 } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { dirname, join } from 'node:path';
 
 import { describe, expect, it } from 'vite-plus/test';
 
+import { AgentSessionsReader } from '../src/agent-sessions/reader.js';
 import type { TranscriptEntry } from '../src/agent-sessions/types.js';
+import { deleteSession } from '../src/agent-sessions/writes.js';
+import { BrowserService, type BrowserHooks } from '../src/chat/browser-host/service.js';
+import {
+  markBrowserShotsDeleting,
+  readBrowserShot,
+  statBrowserShot,
+  writeBrowserShot,
+} from '../src/chat/browser-shots.js';
+import type { BrowserControl } from '../src/chat/browser/main-wire.js';
 import { routeError } from '../src/chat/route-errors.js';
 import type { ConversationEvent, RewindPlan } from '../src/chat/types.js';
 import { applyConversationEvent, type ConversationState } from '../ui/src/lib/chat-store.js';
-import { fakeService, until, type FakeService, type Json } from './helpers/chat-fake.js';
+import { ageTree, fakeService, until, type FakeService, type Json } from './helpers/chat-fake.js';
 
 interface Watched {
   /** The page's state; read it after {@link idle}. */
@@ -1203,6 +1215,919 @@ describe('Fork through the service', () => {
       await until(() => c.state().conversation.forkOf?.title === 'Plan the trip to Kyoto');
       expect(c.state().conversation.forkOf).toEqual({ id, title: 'Plan the trip to Kyoto' });
       c.off();
+      w.off();
+    } finally {
+      await fake.close();
+    }
+  }, 30_000);
+
+  it('Chat: when browser.closeTab fails on rewind, transcript and ledger still rewind while queued messages hold', async () => {
+    const brokerDir = mkdtempSync(join(tmpdir(), 'mlxb-rewind-fail-'));
+    let closeCalls = 0;
+    let releaseFirstClose: (() => void) | null = null;
+    const failedReply = {
+      reply: { ok: false as const, code: 'failed' as const, reason: 'ipc down', page: null, walk: null },
+      admitted: false,
+      tab: null,
+    };
+    const control: BrowserControl = {
+      call: (_id, req) => {
+        if (req.op.kind === 'close') {
+          closeCalls += 1;
+          if (closeCalls === 1) {
+            return new Promise((resolve) => {
+              releaseFirstClose = () => resolve(failedReply);
+            });
+          }
+        }
+        return Promise.resolve(failedReply);
+      },
+      abort: () => {},
+      onEvent: () => () => {},
+    };
+    const browser = new BrowserService({ dir: brokerDir, control });
+    const fake = fakeService('chat-basic', {
+      browser,
+      mutate: (scenario) => {
+        (scenario.session as Json).mcpServers = 2;
+      },
+    });
+    try {
+      const { conversation } = await fake.service.create({ mode: 'chat', text: 'one' });
+      const id = conversation.id;
+      const w = watch(fake.service, id);
+      await idle(w, 1);
+      await fake.service.prompt(id, 'see https://example.com/page-two');
+      await idle(w, 2);
+      const entries = w.state().entries;
+      const at = userAt(entries, 'see https://example.com/page-two');
+      expect(at).toBeGreaterThan(0);
+      const plan = await fake.service.rewindPlan(id, at, entries[at]!.ts);
+      expect(await fake.service.rewind(id, { token: plan.token, mode: 'conversation' })).toEqual({});
+      await until(() => releaseFirstClose !== null, 5_000);
+      await fake.service.prompt(id, 'queued after rewind', [], undefined, 'queue');
+      releaseFirstClose!();
+      await until(() => w.state().rewindEnd !== null, 8_000);
+      expect(closeCalls).toBe(2);
+      expect(w.state().rewindEnd?.end).toEqual({
+        outcome: 'done',
+        mode: 'conversation',
+        restored: 0,
+        entry: at,
+        browserCloseFailed: true,
+      });
+      // Transcript and ledger were cut cleanly.
+      expect(
+        w
+          .state()
+          .entries.filter((e) => e.kind === 'user')
+          .map((e) => e.text),
+      ).toEqual(['one']);
+      const ledgerText = readdirSync(fake.paths.webLedger)
+        .map((name) => readFileSync(join(fake.paths.webLedger, name), 'utf8'))
+        .join('\n');
+      expect(ledgerText).not.toContain('page-two');
+      // Queued message MUST hold instead of auto-sending while browser cleanup failed.
+      await until(() => w.state().queue.held !== null, 3_000);
+      expect(w.state().queue.held).toEqual({ why: 'failed' });
+      expect(w.state().queue.items.map((r) => r.text)).toEqual(['queued after rewind']);
+      w.off();
+    } finally {
+      await fake.close();
+      await browser.close();
+      rmSync(brokerDir, { recursive: true, force: true });
+    }
+  }, 30_000);
+});
+
+describe('Browser screenshot sidecar lifecycle', () => {
+  const JPEG_1 = Buffer.from([0xff, 0xd8, 0xff, 0xe0, 0x00, 0x10, 0x4a, 0x46, 0x49, 0x46, 0x11, 0x11]);
+  const JPEG_2 = Buffer.from([0xff, 0xd8, 0xff, 0xe0, 0x00, 0x10, 0x4a, 0x46, 0x49, 0x46, 0x22, 0x22]);
+
+  it('Chat: screenshot hook writes sidecar, fork copies kept calls only, rewind prunes cut calls, and delete removes folder', async () => {
+    const brokerDir = mkdtempSync(join(tmpdir(), 'mlxb-shots-chat-'));
+    const noopControl: BrowserControl = {
+      call: async () => ({
+        reply: {
+          ok: true as const,
+          page: {
+            url: 'about:blank',
+            title: '',
+            loading: false,
+            newDocument: false,
+            urlChanged: false,
+            titleChanged: false,
+            target: null,
+            picked: null,
+            pressed: null,
+            stayed: false,
+            events: [],
+          },
+          walk: null,
+          read: null,
+          image: null,
+        },
+        admitted: false,
+        tab: null,
+      }),
+      abort: () => {},
+      onEvent: () => () => {},
+    };
+    const browser = new BrowserService({ dir: brokerDir, control: noopControl });
+    let attached: BrowserHooks | undefined;
+    const origAttach = browser.attach.bind(browser);
+    browser.attach = (hooks: BrowserHooks) => {
+      attached = hooks;
+      origAttach(hooks);
+    };
+    const fake = fakeService('chat-basic', {
+      browser,
+      mutate: (scenario) => {
+        (scenario.session as Json).mcpServers = 2;
+        scenario.prompts = [
+          {
+            match: 'shot-one',
+            steps: [
+              { tool: { id: 'call_shot_1', toolName: 'use_tool', output: 'shot 1' } },
+              { text: 'First shot.' },
+              { end: { stopReason: 'end_turn' } },
+            ],
+          },
+          {
+            match: 'shot-two',
+            steps: [
+              { tool: { id: 'call_shot_2', toolName: 'use_tool', output: 'shot 2' } },
+              { text: 'Second shot.' },
+              { end: { stopReason: 'end_turn' } },
+            ],
+          },
+        ];
+      },
+    });
+    try {
+      expect(typeof attached?.screenshot).toBe('function');
+      const { conversation } = await fake.service.create({ mode: 'chat', text: 'shot-one' });
+      const id = conversation.id;
+      const w = watch(fake.service, id);
+      await idle(w, 1);
+      await attached!.screenshot!(id, 'call_shot_1', { mimeType: 'image/jpeg', data: JPEG_1.toString('base64') });
+      await fake.service.prompt(id, 'shot-two');
+      await idle(w, 2);
+      await attached!.screenshot!(id, 'call_shot_2', { mimeType: 'image/jpeg', data: JPEG_2.toString('base64') });
+
+      expect(readBrowserShot(fake.paths.browserShots, id, 'call_shot_1')?.equals(JPEG_1)).toBe(true);
+      expect(readBrowserShot(fake.paths.browserShots, id, 'call_shot_2')?.equals(JPEG_2)).toBe(true);
+
+      // Full fork copies both screenshots; partial fork at turn 1 copies ONLY call_shot_1.
+      const wholeFork = await fake.service.fork(id);
+      expect(readBrowserShot(fake.paths.browserShots, wholeFork.id, 'call_shot_1')?.equals(JPEG_1)).toBe(true);
+      expect(readBrowserShot(fake.paths.browserShots, wholeFork.id, 'call_shot_2')?.equals(JPEG_2)).toBe(true);
+
+      const firstAt = userAt(w.state().entries, 'shot-one');
+      const partialFork = await fake.service.fork(id, entryAt(w.state().entries, firstAt));
+      expect(readBrowserShot(fake.paths.browserShots, partialFork.id, 'call_shot_1')?.equals(JPEG_1)).toBe(true);
+      expect(statBrowserShot(fake.paths.browserShots, partialFork.id, 'call_shot_2')).toBeNull();
+
+      // Rewind to turn 2 prunes call_shot_2 and keeps call_shot_1.
+      const secondAt = userAt(w.state().entries, 'shot-two');
+      const plan = await fake.service.rewindPlan(id, secondAt, tsAt(w, secondAt));
+      await fake.service.rewind(id, { token: plan.token, mode: 'conversation' });
+      await until(() => w.state().rewindEnd !== null, 8_000);
+      expect(statBrowserShot(fake.paths.browserShots, id, 'call_shot_1')).toBe(JPEG_1.length);
+      expect(statBrowserShot(fake.paths.browserShots, id, 'call_shot_2')).toBeNull();
+
+      // Deleting the original removes its sidecar folder while leaving forked copies untouched.
+      w.off();
+      await fake.service.delete(id);
+      expect(existsSync(join(fake.paths.browserShots, id))).toBe(false);
+      expect(readBrowserShot(fake.paths.browserShots, wholeFork.id, 'call_shot_1')?.equals(JPEG_1)).toBe(true);
+      expect(readBrowserShot(fake.paths.browserShots, partialFork.id, 'call_shot_1')?.equals(JPEG_1)).toBe(true);
+    } finally {
+      await fake.close();
+      await browser.close();
+      rmSync(brokerDir, { recursive: true, force: true });
+    }
+  }, 30_000);
+
+  it('Work: files-only rewind keeps sidecar shots, non-files rewind prunes cut calls, and Work delete removes folder', async () => {
+    const fake = fakeService('work-workflow-run', {
+      mutate: (scenario) => {
+        scenario.prompts = [
+          {
+            match: 'shot-one',
+            steps: [
+              { tool: { id: 'call_work_1', toolName: 'use_tool', output: 'shot 1' } },
+              { text: 'One.' },
+              { end: { stopReason: 'end_turn' } },
+            ],
+          },
+          {
+            match: 'edit-two',
+            steps: [
+              {
+                edit: {
+                  toolName: 'write',
+                  file_path: 'src/x.ts',
+                  before: null,
+                  content: 'export const x = 1;\n',
+                  ask: false,
+                },
+              },
+              { tool: { id: 'call_work_2', toolName: 'use_tool', output: 'shot 2' } },
+              { text: 'Two.' },
+              { end: { stopReason: 'end_turn' } },
+            ],
+          },
+        ];
+      },
+    });
+    try {
+      const project = join(fake.root, 'home', 'code', 'app');
+      mkdirSync(project, { recursive: true });
+      const { conversation } = await fake.service.create({ mode: 'work', text: 'shot-one', cwd: project });
+      const id = conversation.id;
+      const w = watch(fake.service, id);
+      await idle(w, 1);
+      await fake.service.prompt(id, 'edit-two');
+      await idle(w, 2);
+
+      expect(
+        writeBrowserShot(fake.paths.browserShots, id, 'call_work_1', {
+          mimeType: 'image/jpeg',
+          data: JPEG_1.toString('base64'),
+        }),
+      ).toBe(JPEG_1.length);
+      expect(
+        writeBrowserShot(fake.paths.browserShots, id, 'call_work_2', {
+          mimeType: 'image/jpeg',
+          data: JPEG_2.toString('base64'),
+        }),
+      ).toBe(JPEG_2.length);
+
+      // Files-only rewind MUST preserve all sidecar screenshots.
+      const at = userAt(w.state().entries, 'edit-two');
+      const filesPlan = await fake.service.rewindPlan(id, at, tsAt(w, at));
+      await fake.service.rewind(id, { token: filesPlan.token, mode: 'files' });
+      await until(() => w.state().rewindEnd?.n === 1, 8_000);
+      expect(statBrowserShot(fake.paths.browserShots, id, 'call_work_1')).toBe(JPEG_1.length);
+      expect(statBrowserShot(fake.paths.browserShots, id, 'call_work_2')).toBe(JPEG_2.length);
+
+      // Conversation rewind prunes call_work_2 while keeping call_work_1.
+      const convPlan = await fake.service.rewindPlan(id, at, tsAt(w, at));
+      await fake.service.rewind(id, { token: convPlan.token, mode: 'conversation' });
+      await until(() => w.state().rewindEnd?.n === 2, 8_000);
+      expect(statBrowserShot(fake.paths.browserShots, id, 'call_work_1')).toBe(JPEG_1.length);
+      expect(statBrowserShot(fake.paths.browserShots, id, 'call_work_2')).toBeNull();
+
+      // Work delete removes the conversation's sidecar folder.
+      w.off();
+      await fake.service.delete(id);
+      expect(existsSync(join(fake.paths.browserShots, id))).toBe(false);
+    } finally {
+      await fake.close();
+    }
+  }, 40_000);
+
+  it('Rewind delayed pruneShots never deletes a screenshot written by a subsequent overlapping turn', async () => {
+    const fake = fakeService('chat-basic', {
+      mutate: (scenario) => {
+        scenario.prompts = [
+          {
+            match: 'shot-one',
+            steps: [
+              { tool: { id: 'call_keep', toolName: 'use_tool', output: 'shot 1' } },
+              { text: 'One.' },
+              { end: { stopReason: 'end_turn' } },
+            ],
+          },
+          {
+            match: 'shot-two',
+            steps: [
+              { tool: { id: 'call_cut', toolName: 'use_tool', output: 'shot 2' } },
+              { text: 'Two.' },
+              { end: { stopReason: 'end_turn' } },
+            ],
+          },
+        ];
+      },
+    });
+    try {
+      const { conversation } = await fake.service.create({ mode: 'chat', text: 'shot-one' });
+      const id = conversation.id;
+      const w = watch(fake.service, id);
+      await idle(w, 1);
+      await fake.service.prompt(id, 'shot-two');
+      await idle(w, 2);
+
+      expect(
+        writeBrowserShot(fake.paths.browserShots, id, 'call_keep', {
+          mimeType: 'image/jpeg',
+          data: JPEG_1.toString('base64'),
+        }),
+      ).toBe(JPEG_1.length);
+      expect(
+        writeBrowserShot(fake.paths.browserShots, id, 'call_cut', {
+          mimeType: 'image/jpeg',
+          data: JPEG_2.toString('base64'),
+        }),
+      ).toBe(JPEG_2.length);
+
+      // Delay readKeptToolCalls so a next-turn screenshot lands before pruneShots deletes files.
+      let releaseRead!: () => void;
+      const readPaused = new Promise<void>((resolve) => {
+        releaseRead = resolve;
+      });
+      let readStarted!: () => void;
+      const waitReadStart = new Promise<void>((resolve) => {
+        readStarted = resolve;
+      });
+      const svcAny = fake.service as unknown as {
+        readKeptToolCalls: (mode: 'chat' | 'work', convId: string) => Promise<Set<string> | null>;
+      };
+      const origRead = svcAny.readKeptToolCalls.bind(fake.service);
+      svcAny.readKeptToolCalls = async (mode, convId) => {
+        const result = await origRead(mode, convId);
+        readStarted();
+        await readPaused;
+        return result;
+      };
+
+      const at = userAt(w.state().entries, 'shot-two');
+      const plan = await fake.service.rewindPlan(id, at, tsAt(w, at));
+      await fake.service.rewind(id, { token: plan.token, mode: 'conversation' });
+      await waitReadStart;
+
+      // Simulate the next turn writing a brand-new screenshot while pruneShots is awaiting readKeptToolCalls.
+      expect(
+        writeBrowserShot(fake.paths.browserShots, id, 'call_next_turn', {
+          mimeType: 'image/jpeg',
+          data: JPEG_1.toString('base64'),
+        }),
+      ).toBe(JPEG_1.length);
+
+      releaseRead();
+      await until(() => w.state().rewindEnd?.n === 1, 8_000);
+
+      // `call_cut` is pruned; BOTH `call_keep` AND the overlapping `call_next_turn` survive!
+      expect(statBrowserShot(fake.paths.browserShots, id, 'call_keep')).toBe(JPEG_1.length);
+      expect(statBrowserShot(fake.paths.browserShots, id, 'call_cut')).toBeNull();
+      expect(statBrowserShot(fake.paths.browserShots, id, 'call_next_turn')).toBe(JPEG_1.length);
+      w.off();
+    } finally {
+      await fake.close();
+    }
+  }, 30_000);
+
+  it('Fork fails closed and copies zero screenshots when the forked transcript cannot be read', async () => {
+    const fake = fakeService('chat-basic', {
+      mutate: (scenario) => {
+        scenario.prompts = [
+          {
+            match: 'shot-one',
+            steps: [
+              { tool: { id: 'call_early', toolName: 'use_tool', output: 'shot 1' } },
+              { text: 'One.' },
+              { end: { stopReason: 'end_turn' } },
+            ],
+          },
+          {
+            match: 'shot-two',
+            steps: [
+              { tool: { id: 'call_later', toolName: 'use_tool', output: 'shot 2' } },
+              { text: 'Two.' },
+              { end: { stopReason: 'end_turn' } },
+            ],
+          },
+        ];
+      },
+    });
+    try {
+      const { conversation } = await fake.service.create({ mode: 'chat', text: 'shot-one' });
+      const id = conversation.id;
+      const w = watch(fake.service, id);
+      await idle(w, 1);
+      await fake.service.prompt(id, 'shot-two');
+      await idle(w, 2);
+
+      writeBrowserShot(fake.paths.browserShots, id, 'call_early', {
+        mimeType: 'image/jpeg',
+        data: JPEG_1.toString('base64'),
+      });
+      writeBrowserShot(fake.paths.browserShots, id, 'call_later', {
+        mimeType: 'image/jpeg',
+        data: JPEG_2.toString('base64'),
+      });
+
+      const svcAny = fake.service as unknown as {
+        readKeptToolCalls: (mode: 'chat' | 'work', convId: string) => Promise<Set<string> | null>;
+      };
+      svcAny.readKeptToolCalls = async () => null;
+
+      const at = userAt(w.state().entries, 'shot-one');
+      const { id: copyId } = await fake.service.fork(id, { entry: at, ts: tsAt(w, at) });
+      // Must NOT copy unfiltered later-turn screenshots into the partial fork!
+      expect(existsSync(join(fake.paths.browserShots, copyId))).toBe(false);
+      w.off();
+    } finally {
+      await fake.close();
+    }
+  }, 30_000);
+
+  it('Chat: queue edit while rewindEnded awaits pruneShots after browserCloseFailed does not drain the queued prompt', async () => {
+    const brokerDir = mkdtempSync(join(tmpdir(), 'mlxb-rewind-race-'));
+    const failedReply = {
+      reply: { ok: false as const, code: 'failed' as const, reason: 'ipc down', page: null, walk: null },
+      admitted: false,
+      tab: null,
+    };
+    let closeCalls = 0;
+    let releaseFirstClose: (() => void) | null = null;
+    const control: BrowserControl = {
+      call: (_id, req) => {
+        if (req.op.kind === 'close') {
+          closeCalls += 1;
+          if (closeCalls === 1) {
+            return new Promise((resolve) => {
+              releaseFirstClose = () => resolve(failedReply);
+            });
+          }
+        }
+        return Promise.resolve(failedReply);
+      },
+      abort: () => {},
+      onEvent: () => () => {},
+    };
+    const browser = new BrowserService({ dir: brokerDir, control });
+    const fake = fakeService('chat-basic', {
+      browser,
+      mutate: (scenario) => {
+        (scenario.session as Json).mcpServers = 2;
+      },
+    });
+    try {
+      const { conversation } = await fake.service.create({ mode: 'chat', text: 'one' });
+      const id = conversation.id;
+      const w = watch(fake.service, id);
+      await idle(w, 1);
+      await fake.service.prompt(id, 'two');
+      await idle(w, 2);
+
+      // Write a sidecar shot so pruneShots actually awaits readKeptToolCalls.
+      writeBrowserShot(fake.paths.browserShots, id, 'call_cut', {
+        mimeType: 'image/jpeg',
+        data: JPEG_1.toString('base64'),
+      });
+
+      let releaseRead!: () => void;
+      const readPaused = new Promise<void>((resolve) => {
+        releaseRead = resolve;
+      });
+      let readStarted!: () => void;
+      const waitReadStart = new Promise<void>((resolve) => {
+        readStarted = resolve;
+      });
+      const svcAny = fake.service as unknown as {
+        readKeptToolCalls: (mode: 'chat' | 'work', convId: string) => Promise<Set<string> | null>;
+      };
+      const origRead = svcAny.readKeptToolCalls.bind(fake.service);
+      svcAny.readKeptToolCalls = async (mode, convId) => {
+        const result = await origRead(mode, convId);
+        readStarted();
+        await readPaused;
+        return result;
+      };
+
+      const entries = w.state().entries;
+      const at = userAt(entries, 'two');
+      const plan = await fake.service.rewindPlan(id, at, entries[at]!.ts);
+      await fake.service.rewind(id, { token: plan.token, mode: 'conversation' });
+      await until(() => releaseFirstClose !== null, 5_000);
+      const queued = await fake.service.prompt(id, 'queued after rewind', [], undefined, 'queue');
+      expect('queued' in queued).toBe(true);
+      const rowId = 'queued' in queued ? queued.queued : '';
+      const promptsBefore = fake.sent().filter((m) => m.method === 'session/prompt').length;
+
+      // Release close failure -> AgentHost clears session.op and rewindEnded pauses inside pruneShots.
+      releaseFirstClose!();
+      await waitReadStart;
+
+      // Trigger drainQueue while host.isBusy(id) is already false and rewindEnded is still awaiting pruneShots.
+      await fake.service.queueEdit(id, rowId, { text: 'edited queued after rewind' });
+      await new Promise((resolve) => setTimeout(resolve, 60));
+      expect(fake.sent().filter((m) => m.method === 'session/prompt').length).toBe(promptsBefore);
+
+      releaseRead();
+      await until(() => w.state().rewindEnd !== null, 8_000);
+      expect(w.state().rewindEnd?.end).toEqual({
+        outcome: 'done',
+        mode: 'conversation',
+        restored: 0,
+        entry: at,
+        browserCloseFailed: true,
+      });
+      expect(w.state().queue.held).toEqual({ why: 'failed' });
+      expect(w.state().queue.items.map((r) => r.text)).toEqual(['edited queued after rewind']);
+      expect(fake.sent().filter((m) => m.method === 'session/prompt').length).toBe(promptsBefore);
+      w.off();
+    } finally {
+      await fake.close();
+      await browser.close();
+      rmSync(brokerDir, { recursive: true, force: true });
+    }
+  }, 30_000);
+
+  it('Chat: startup sweeps orphaned .deleting screenshot markers while preserving live sessions', async () => {
+    const fake = fakeService('chat-basic');
+    try {
+      const { conversation: liveConv } = await fake.service.create({ mode: 'chat', text: 'live-one' });
+      const w1 = watch(fake.service, liveConv.id);
+      await idle(w1, 1);
+      w1.off();
+
+      const { conversation: deadConv } = await fake.service.create({ mode: 'chat', text: 'dead-one' });
+      const w2 = watch(fake.service, deadConv.id);
+      await idle(w2, 1);
+      w2.off();
+
+      writeBrowserShot(fake.paths.browserShots, liveConv.id, 'call_live', {
+        mimeType: 'image/jpeg',
+        data: JPEG_1.toString('base64'),
+      });
+      writeBrowserShot(fake.paths.browserShots, deadConv.id, 'call_dead', {
+        mimeType: 'image/jpeg',
+        data: JPEG_2.toString('base64'),
+      });
+
+      // Crash before deleteSession: session still exists on disk alongside its .deleting marker.
+      expect(markBrowserShotsDeleting(fake.paths.browserShots, liveConv.id)).toBe(true);
+      // Crash after deleteSession: session folder is gone from disk while screenshots + .deleting marker remain.
+      const deadDir = fake.reader.scan().sessions.get(deadConv.id)?.dir;
+      expect(deadDir).toBeDefined();
+      await fake.service.close();
+      rmSync(deadDir!, { recursive: true, force: true });
+      expect(markBrowserShotsDeleting(fake.paths.browserShots, deadConv.id)).toBe(true);
+
+      // Fresh ChatService startup sweeps the orphaned folder and unmarks the live one.
+      fake.restart();
+      expect(statBrowserShot(fake.paths.browserShots, liveConv.id, 'call_live')).toBe(JPEG_1.length);
+      expect(existsSync(join(fake.paths.browserShots, `.deleting-${liveConv.id}`))).toBe(false);
+      expect(existsSync(join(fake.paths.browserShots, deadConv.id))).toBe(false);
+      expect(existsSync(join(fake.paths.browserShots, `.deleting-${deadConv.id}`))).toBe(false);
+    } finally {
+      await fake.close();
+    }
+  }, 30_000);
+
+  it('Chat: startup sweep preserves shots when summary.json is corrupt or a project dir is unreadable, then retries once readable', async () => {
+    const fake = fakeService('chat-basic');
+    let blockedCwdDir: string | null = null;
+    try {
+      const { conversation: corruptConv } = await fake.service.create({ mode: 'chat', text: 'corrupt-summary' });
+      const w1 = watch(fake.service, corruptConv.id);
+      await idle(w1, 1);
+      w1.off();
+
+      const { conversation: deadConv } = await fake.service.create({ mode: 'chat', text: 'dead-one' });
+      const w2 = watch(fake.service, deadConv.id);
+      await idle(w2, 1);
+      w2.off();
+
+      writeBrowserShot(fake.paths.browserShots, corruptConv.id, 'call_corrupt', {
+        mimeType: 'image/jpeg',
+        data: JPEG_1.toString('base64'),
+      });
+      writeBrowserShot(fake.paths.browserShots, deadConv.id, 'call_dead', {
+        mimeType: 'image/jpeg',
+        data: JPEG_2.toString('base64'),
+      });
+
+      const corruptDir = fake.reader.scan().sessions.get(corruptConv.id)?.dir;
+      const deadDir = fake.reader.scan().sessions.get(deadConv.id)?.dir;
+      expect(corruptDir).toBeDefined();
+      expect(deadDir).toBeDefined();
+      await fake.service.close();
+
+      // Corrupt summary.json so reader.scan() omits corruptConv even though its folder still exists!
+      writeFileSync(join(corruptDir!, 'summary.json'), '{not-json');
+      // Remove deadConv's session folder, and introduce an unreadable project folder (or symlinked cwd on root)
+      // so the session-root scan is incomplete.
+      rmSync(deadDir!, { recursive: true, force: true });
+      const sessionsRoot = dirname(dirname(corruptDir!));
+      const blocked = join(sessionsRoot, 'unreadable-project');
+      if (process.getuid?.() !== 0) {
+        mkdirSync(blocked, { recursive: true });
+        chmodSync(blocked, 0o000);
+        blockedCwdDir = blocked;
+      } else {
+        symlinkSync(join(fake.root, 'outside'), blocked);
+      }
+
+      expect(markBrowserShotsDeleting(fake.paths.browserShots, corruptConv.id)).toBe(true);
+      expect(markBrowserShotsDeleting(fake.paths.browserShots, deadConv.id)).toBe(true);
+
+      // Restart under incomplete scan: corruptConv is still recognized as live; deadConv is 'unknown' -> kept + marker kept!
+      fake.restart();
+      expect(statBrowserShot(fake.paths.browserShots, corruptConv.id, 'call_corrupt')).toBe(JPEG_1.length);
+      expect(existsSync(join(fake.paths.browserShots, `.deleting-${corruptConv.id}`))).toBe(false);
+      expect(statBrowserShot(fake.paths.browserShots, deadConv.id, 'call_dead')).toBe(JPEG_2.length);
+      expect(existsSync(join(fake.paths.browserShots, `.deleting-${deadConv.id}`))).toBe(true);
+
+      // Restore readability and restart: deadConv is now confirmed absent -> screenshots and marker are removed.
+      await fake.service.close();
+      if (blockedCwdDir !== null) {
+        chmodSync(blockedCwdDir, 0o755);
+        blockedCwdDir = null;
+      }
+      rmSync(blocked, { recursive: true, force: true });
+      fake.restart();
+      expect(existsSync(join(fake.paths.browserShots, deadConv.id))).toBe(false);
+      expect(existsSync(join(fake.paths.browserShots, `.deleting-${deadConv.id}`))).toBe(false);
+      expect(statBrowserShot(fake.paths.browserShots, corruptConv.id, 'call_corrupt')).toBe(JPEG_1.length);
+    } finally {
+      if (blockedCwdDir !== null) {
+        try {
+          chmodSync(blockedCwdDir, 0o755);
+        } catch {
+          // Ignore cleanup failure.
+        }
+      }
+      await fake.close();
+    }
+  }, 30_000);
+
+  it('Fork copy paused before its first write does not recreate screenshots when Sessions deletes the fork concurrently', async () => {
+    const fake = fakeService('chat-basic', {
+      mutate: (scenario) => {
+        scenario.prompts = [
+          {
+            match: 'shot-one',
+            steps: [
+              { tool: { id: 'call_early', toolName: 'use_tool', output: 'shot 1' } },
+              { text: 'One.' },
+              { end: { stopReason: 'end_turn' } },
+            ],
+          },
+        ];
+      },
+    });
+    try {
+      const { conversation } = await fake.service.create({ mode: 'chat', text: 'shot-one' });
+      const id = conversation.id;
+      const w = watch(fake.service, id);
+      await idle(w, 1);
+
+      writeBrowserShot(fake.paths.browserShots, id, 'call_early', {
+        mimeType: 'image/jpeg',
+        data: JPEG_1.toString('base64'),
+      });
+
+      const svcAny = fake.service as unknown as {
+        copyForkShots: (
+          sourceId: string,
+          copy: string,
+          keepIds: ReadonlySet<string>,
+          copyAlive: () => Promise<boolean>,
+        ) => Promise<boolean>;
+      };
+      const origCopy = svcAny.copyForkShots.bind(fake.service);
+      let deletedBySessions = false;
+      svcAny.copyForkShots = async (sourceId, copy, keepIds, copyAlive) => {
+        // Pause right before copyBrowserShotsAsync creates the destination folder, and delete the fork through the
+        // independent Sessions worker deleteSession() route.
+        const reader = new AgentSessionsReader({
+          agentHome: fake.paths.chatAgent,
+          origin: 'chat',
+          browserShotsDir: fake.paths.browserShots,
+        });
+        const copyDir = reader.scan().sessions.get(copy)?.dir;
+        expect(copyDir).toBeDefined();
+        ageTree(copyDir!, Date.now() - 10 * 60_000);
+        expect(deleteSession(reader, copy)).toEqual({ deleted: [copy] });
+        deletedBySessions = true;
+        return origCopy(sourceId, copy, keepIds, copyAlive);
+      };
+
+      const { id: copyId } = await fake.service.fork(id);
+      expect(deletedBySessions).toBe(true);
+      expect(existsSync(join(fake.paths.browserShots, copyId))).toBe(false);
+      expect(existsSync(join(fake.paths.browserShots, `.deleting-${copyId}`))).toBe(false);
+      // Source conversation's screenshot remains untouched.
+      expect(statBrowserShot(fake.paths.browserShots, id, 'call_early')).toBe(JPEG_1.length);
+      w.off();
+    } finally {
+      await fake.close();
+    }
+  }, 30_000);
+
+  it('Chat: startup sweeps session tombstones and screenshots left by a failed Sessions delete', async () => {
+    const fake = fakeService('chat-basic');
+    let lockedDir: string | null = null;
+    try {
+      const { conversation } = await fake.service.create({ mode: 'chat', text: 'tombstone-target' });
+      const id = conversation.id;
+      const w = watch(fake.service, id);
+      await idle(w, 1);
+      w.off();
+
+      writeBrowserShot(fake.paths.browserShots, id, 'call_tomb', {
+        mimeType: 'image/jpeg',
+        data: JPEG_1.toString('base64'),
+      });
+      const sessDir = fake.reader.scan().sessions.get(id)?.dir;
+      expect(sessDir).toBeDefined();
+      const cwdDir = dirname(sessDir!);
+      await fake.service.close();
+      ageTree(sessDir!, Date.now() - 10 * 60_000);
+
+      const reader = new AgentSessionsReader({
+        agentHome: fake.paths.chatAgent,
+        origin: 'chat',
+        browserShotsDir: fake.paths.browserShots,
+      });
+      if (process.getuid?.() !== 0) {
+        // Make screenshot dir non-writable so deleteSession keeps the tombstone and screenshots.
+        const shotConvDir = join(fake.paths.browserShots, id);
+        chmodSync(shotConvDir, 0o555);
+        lockedDir = shotConvDir;
+        expect(deleteSession(reader, id)).toEqual({ deleted: [id] });
+        expect(existsSync(shotConvDir)).toBe(true);
+        expect(readdirSync(cwdDir).some((name) => name.startsWith(`.deleting-${id}.`))).toBe(true);
+        chmodSync(shotConvDir, 0o700);
+        lockedDir = null;
+      } else {
+        // Root ignores chmod 0o555: place a leftover tombstone + screenshots directly.
+        rmSync(sessDir!, { recursive: true, force: true });
+        mkdirSync(join(cwdDir, `.deleting-${id}.11111111-2222-3333-4444-555555555555`), { recursive: true });
+      }
+
+      // Restarting ChatService sweeps the session tombstone AND removes the screenshots automatically!
+      fake.restart();
+      expect(existsSync(join(fake.paths.browserShots, id))).toBe(false);
+      expect(readdirSync(cwdDir).some((name) => name.startsWith(`.deleting-${id}.`))).toBe(false);
+    } finally {
+      if (lockedDir !== null) {
+        try {
+          chmodSync(lockedDir, 0o700);
+        } catch {
+          // Ignore cleanup failure.
+        }
+      }
+      await fake.close();
+    }
+  }, 30_000);
+
+  it('Chat: concurrent rewind and delete on fork source are refused while fork copies sidecar screenshots', async () => {
+    const fake = fakeService('chat-basic', {
+      mutate: (scenario) => {
+        scenario.prompts = [
+          {
+            match: 'shot-one',
+            steps: [
+              { tool: { id: 'call_keep', toolName: 'use_tool', output: 'shot 1' } },
+              { text: 'One.' },
+              { end: { stopReason: 'end_turn' } },
+            ],
+          },
+          {
+            match: 'shot-two',
+            steps: [
+              { tool: { id: 'call_two', toolName: 'use_tool', output: 'shot 2' } },
+              { text: 'Two.' },
+              { end: { stopReason: 'end_turn' } },
+            ],
+          },
+        ];
+      },
+    });
+    try {
+      const { conversation } = await fake.service.create({ mode: 'chat', text: 'shot-one' });
+      const id = conversation.id;
+      const w = watch(fake.service, id);
+      await idle(w, 1);
+      await fake.service.prompt(id, 'shot-two');
+      await idle(w, 2);
+
+      writeBrowserShot(fake.paths.browserShots, id, 'call_keep', {
+        mimeType: 'image/jpeg',
+        data: JPEG_1.toString('base64'),
+      });
+      writeBrowserShot(fake.paths.browserShots, id, 'call_two', {
+        mimeType: 'image/jpeg',
+        data: JPEG_2.toString('base64'),
+      });
+
+      const at = userAt(w.state().entries, 'shot-two');
+      const plan = await fake.service.rewindPlan(id, at, tsAt(w, at));
+
+      let copyStarted!: () => void;
+      const waitCopyStart = new Promise<void>((resolve) => {
+        copyStarted = resolve;
+      });
+      let releaseCopy!: () => void;
+      const copyPaused = new Promise<void>((resolve) => {
+        releaseCopy = resolve;
+      });
+      const svcAny = fake.service as unknown as {
+        copyForkShots: (
+          sourceId: string,
+          copy: string,
+          keepIds: ReadonlySet<string>,
+          copyAlive: () => Promise<boolean>,
+        ) => Promise<boolean>;
+      };
+      const origCopy = svcAny.copyForkShots.bind(fake.service);
+      svcAny.copyForkShots = async (sourceId, copy, keepIds, copyAlive) => {
+        copyStarted();
+        await copyPaused;
+        return origCopy(sourceId, copy, keepIds, copyAlive);
+      };
+
+      const forkPromise = fake.service.fork(id);
+      await waitCopyStart;
+
+      // AgentHost has already cleared session.op, yet fork source is still protected while sidecar copy awaits!
+      expect(await refusal(fake.service.rewind(id, { token: plan.token, mode: 'conversation' }))).toMatchObject({
+        reason: 'fork-running',
+      });
+      expect(await refusal(fake.service.delete(id))).toMatchObject({ reason: 'conversation-busy' });
+
+      releaseCopy();
+      const { id: copyId } = await forkPromise;
+      expect(readBrowserShot(fake.paths.browserShots, copyId, 'call_keep')).toEqual(JPEG_1);
+      expect(readBrowserShot(fake.paths.browserShots, copyId, 'call_two')).toEqual(JPEG_2);
+      w.off();
+    } finally {
+      await fake.close();
+    }
+  }, 30_000);
+
+  it('Chat: directory lookup error during rewind pruneShots still emits rewind completion and preserves uncertain shots', async () => {
+    const fake = fakeService('chat-basic', {
+      mutate: (scenario) => {
+        scenario.prompts = [
+          {
+            match: 'shot-one',
+            steps: [
+              { tool: { id: 'call_keep', toolName: 'use_tool', output: 'shot 1' } },
+              { text: 'One.' },
+              { end: { stopReason: 'end_turn' } },
+            ],
+          },
+          {
+            match: 'shot-two',
+            steps: [
+              { tool: { id: 'call_cut', toolName: 'use_tool', output: 'shot 2' } },
+              { text: 'Two.' },
+              { end: { stopReason: 'end_turn' } },
+            ],
+          },
+        ];
+      },
+    });
+    try {
+      const { conversation } = await fake.service.create({ mode: 'chat', text: 'shot-one' });
+      const id = conversation.id;
+      const w = watch(fake.service, id);
+      await idle(w, 1);
+      await fake.service.prompt(id, 'shot-two');
+      await idle(w, 2);
+
+      writeBrowserShot(fake.paths.browserShots, id, 'call_keep', {
+        mimeType: 'image/jpeg',
+        data: JPEG_1.toString('base64'),
+      });
+      writeBrowserShot(fake.paths.browserShots, id, 'call_cut', {
+        mimeType: 'image/jpeg',
+        data: JPEG_2.toString('base64'),
+      });
+
+      const svcAny = fake.service as unknown as {
+        sessionDir: (mode: 'chat' | 'work', convId: string) => string | null;
+      };
+      const origSessionDir = svcAny.sessionDir.bind(fake.service);
+      let failLookup = false;
+      svcAny.sessionDir = (mode, convId) => {
+        if (failLookup && convId === id) throw new Error('EACCES: simulated directory scan failure');
+        return origSessionDir(mode, convId);
+      };
+
+      const at = userAt(w.state().entries, 'shot-two');
+      const plan = await fake.service.rewindPlan(id, at, tsAt(w, at));
+      failLookup = true;
+      await fake.service.rewind(id, { token: plan.token, mode: 'conversation' });
+      await until(() => w.state().rewindEnd?.n === 1, 8_000);
+      expect(w.state().rewindEnd?.end).toEqual({
+        outcome: 'done',
+        mode: 'conversation',
+        restored: 0,
+        entry: at,
+      });
+      // Screenshots are preserved when the retained call set could not be read from disk, and follow-up prompts work.
+      expect(statBrowserShot(fake.paths.browserShots, id, 'call_keep')).toBe(JPEG_1.length);
+      expect(statBrowserShot(fake.paths.browserShots, id, 'call_cut')).toBe(JPEG_2.length);
+      failLookup = false;
+      await fake.service.prompt(id, 'after-rewind');
+      await idle(w, 2);
       w.off();
     } finally {
       await fake.close();

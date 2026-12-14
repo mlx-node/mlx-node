@@ -10,8 +10,8 @@ import type { ProviderId } from './types.js';
 export interface ProviderSource {
   /** The `mlx_web` server env of a new or loaded session. */
   chatWeb(): ChatWebEnv;
-  /** Installed and verified skill folders for Work sessions: the Portato help bundle. */
-  workPluginDirs(): string[];
+  /** Installed and verified skill folders for Work sessions: Portato help, plus browser tools when `options?.browser` is true. */
+  workPluginDirs(options?: { browser?: boolean }): string[];
   /** Redaction needles: every current and retired provider key. */
   secretNeedles(): string[];
   /**

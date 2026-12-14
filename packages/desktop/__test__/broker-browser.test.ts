@@ -6,7 +6,7 @@
  */
 
 import { spawn } from 'node:child_process';
-import { mkdtempSync } from 'node:fs';
+import { mkdtempSync, readFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -1115,6 +1115,244 @@ describe('the whole hop: Control Panel, broker and agent tabs', () => {
     } finally {
       p.stop();
       await service.close();
+    }
+  });
+
+  it('buffers early mlx-browser-event messages before createDashboardRuntime and drains them before serving ports', () => {
+    const panel = readFileSync(fileURLToPath(new URL('../src/control-panel/index.ts', import.meta.url)), 'utf8');
+    expect(panel).toContain('const earlyBrowserEvents: AgentTabEvent[] = [];');
+    expect(panel).toContain('applyBrowserEvent(browserEvent.event);');
+    expect(panel).toContain('earlyBrowserEvents.splice(0);');
+    const runtimeAt = panel.indexOf('runtime = createDashboardRuntime(');
+    const drainAt = panel.indexOf('for (const event of earlyBrowserEvents.splice(0)) applyBrowserEvent(event);');
+    const sessionAt = panel.indexOf('session = createControlPanelSession(');
+    expect(runtimeAt).toBeGreaterThan(0);
+    expect(drainAt).toBeGreaterThan(runtimeAt);
+    expect(sessionAt).toBeGreaterThan(drainAt);
+  });
+
+  it('closes local agent tabs before swapping the renderer port on Remote Control switch', () => {
+    const main = readFileSync(fileURLToPath(new URL('../src/main/index.ts', import.meta.url)), 'utf8');
+    const start = main.indexOf('attachRemoteControlRenderer:');
+    const end = main.indexOf('restoreLocalRenderer:', start);
+    expect(start).toBeGreaterThan(0);
+    expect(end).toBeGreaterThan(start);
+    const block = main.slice(start, end);
+    const leaveAt = block.indexOf('controlPanel?.setExternalRenderer(true)');
+    const swapAt = block.indexOf('broker?.setExternalRenderer(connector)');
+    expect(leaveAt).toBeGreaterThan(0);
+    expect(swapAt).toBeGreaterThan(leaveAt);
+  });
+
+  it('end-to-end: delayed/failed rewind close keeps pendingClose armed despite closed event, then retry close recovers dirty partition', async () => {
+    let failClear = true;
+    const clearCalls: string[] = [];
+    const sent: AgentTabMessage[] = [];
+    const bound: BoundTab[] = [];
+    let broker: ControlPanelBroker<string> | null = null;
+    let tickets = 0;
+
+    const tabs = createAgentTabs({
+      window: () => 'ok',
+      send: (message) => {
+        sent.push(message);
+        if (message.type !== 'open') return;
+        queueMicrotask(() => {
+          const partition = tabs.takeTicket(message.ticket, { doc: 'd'.repeat(32), floor: 0 });
+          if (partition === null) return;
+          const tab = tabs.attach(
+            1,
+            (p) => p === partition,
+            () => driver(async () => ok()),
+          );
+          if (tab !== null) bound.push(tab);
+        });
+      },
+      emit: (event) => broker?.sendBrowserEvent(event),
+      ticket: () => (tickets++).toString(16).padStart(32, '0'),
+      clear: async (partition) => {
+        clearCalls.push(partition);
+        if (failClear) throw new Error('transient clear failure');
+      },
+    });
+
+    const h = harness({
+      call: (id, request) => tabs.call(id, request),
+      abort: (id) => tabs.abort(id),
+      childGone: () => tabs.childGone(),
+      snapshot: () => tabs.snapshot(),
+    });
+    broker = createControlPanelBroker(h.deps, { restart: { backoffBaseMs: 10 } });
+    broker.attach('win');
+
+    const spawn = h.spawns[0]!;
+    const browser = createPanelBrowser((message) => spawn.say(message));
+    const heard: AgentTabEvent[] = [];
+    browser.control.onEvent((event) => heard.push(event));
+    let replied = 0;
+    let told = 0;
+    const pump = setInterval(() => {
+      for (const { id, reply, admitted, tab } of spawn.replies.slice(replied)) browser.reply(id, reply, admitted, tab);
+      replied = spawn.replies.length;
+      for (const event of spawn.events.slice(told)) browser.event(event);
+      told = spawn.events.length;
+    }, 1);
+
+    const { service, ask } = await hostOver(browser.control);
+    try {
+      expect(await ask('t1', { tool: 'browser_open', url: 'https://example.com/' })).toBe('page');
+      expect(bound).toHaveLength(1);
+
+      let closeDone = false;
+      const closing = service.closeTab('c1').then((result) => {
+        closeDone = true;
+        return result;
+      });
+      // MAIN emits `closed` synchronously before guest.gone() resolves, yet closeTab must still wait and NOT confirm.
+      await vi.waitFor(() => expect(heard.some((e) => e.kind === 'closed')).toBe(true));
+      await new Promise((resolve) => setTimeout(resolve, 20));
+      expect(closeDone).toBe(false);
+      expect(clearCalls).toEqual([]);
+
+      // Guest destruction runs host.clear(), which fails transiently -> closeTab returns false & leaves pendingClose armed.
+      bound[0]!.gone();
+      expect(await closing).toBe(false);
+      expect(clearCalls).toHaveLength(1);
+
+      // While still failing, snapshot retries close via pendingClose barrier and returns browser-error (never opens or runs snapshot).
+      expect(await ask('t2', { tool: 'browser_snapshot', offset: 0, find: null })).toBe('browser-error');
+      expect(clearCalls).toHaveLength(2);
+
+      // Once clear succeeds, retry via pendingClose barrier recovers the dirty partition and returns no-tab for snapshot.
+      failClear = false;
+      expect(await ask('t2', { tool: 'browser_snapshot', offset: 0, find: null })).toBe('no-tab');
+      expect(clearCalls).toHaveLength(3);
+
+      // A fresh browser_open now opens a new tab in the recovered partition cleanly.
+      expect(await ask('t3', { tool: 'browser_open', url: 'https://example.com/fresh' })).toBe('page');
+      expect(bound).toHaveLength(2);
+    } finally {
+      clearInterval(pump);
+      await service.close();
+    }
+  });
+
+  it('end-to-end: cancelCalls and ownerEnded before vs after input dispatch return stopped vs sent-stopped (with start page)', async () => {
+    const pay = { t: 'c', ref: 3, role: 'button', name: 'Pay', hint: null, states: [], value: null, options: null };
+    const WALK = {
+      doc: '0123456789abcdef',
+      vw: 1000,
+      vh: 800,
+      modal: null,
+      cut: false,
+      sections: [],
+      items: [{ ...pay, more: 0, pos: 'v', sec: 0 }],
+    };
+    const point = { ok: true, x: 60, y: 20, target: { role: 'button', name: 'Pay' }, next: 9 };
+
+    async function runScenario(
+      holdStage: 'pre-act' | 'post-act',
+      cancelKind: 'cancelCalls' | 'ownerEnded',
+    ): Promise<{ text: string; pressed: string[]; ledger: LedgerAdd[] }> {
+      const pressed: string[] = [];
+      let stageGate: (() => void) | null = null;
+      const at = { url: 'https://example.com/', title: 'Example' };
+      const cdp: Cdp = {
+        async send(method, params = {}) {
+          if (method === 'Input.dispatchMouseEvent') pressed.push(String(params.type));
+          if (method === 'Page.getFrameTree') return { frameTree: { frame: { id: 'main' } } };
+          if (method === 'Page.createIsolatedWorld') return { executionContextId: 7 };
+          if (method === 'Page.getLayoutMetrics') {
+            if (holdStage === 'pre-act' && stageGate === null) {
+              await new Promise<void>((resolve) => {
+                stageGate = resolve;
+              });
+            }
+            return { cssLayoutViewport: { pageX: 0, pageY: 0 } };
+          }
+          if (method === 'DOM.getNodeForLocation') return { backendNodeId: 1, frameId: 'main' };
+          if (method === 'DOM.resolveNode') return { object: { type: 'object', objectId: 'hit-1' } };
+          if (method === 'Runtime.callFunctionOn' && String(params.functionDeclaration).includes('capturedAway')) {
+            return { result: { value: false } };
+          }
+          if (method === 'Runtime.callFunctionOn') return { result: { value: point } };
+          if (method !== 'Runtime.evaluate') return {};
+          const expression = String(params.expression);
+          if (expression.includes('globalThis.__mlx =')) return { result: { value: WALK.doc } };
+          if (expression === '__mlx.info()') return { result: { value: { visibility: 'visible', dpr: 1 } } };
+          if (expression === '__mlx.releasedAway()') return { result: { value: false } };
+          if (expression.startsWith('__mlx.walk(')) {
+            return { result: { value: { walk: WALK, next: 9, url: at.url, title: at.title } } };
+          }
+          if (expression.startsWith('__mlx.point(') || expression.startsWith('__mlx.hits(')) {
+            return { result: { value: point } };
+          }
+          if (expression.startsWith('__mlx.quiet(') && holdStage === 'post-act') {
+            await new Promise<void>((resolve) => {
+              stageGate = resolve;
+            });
+          }
+          return { result: { value: null } };
+        },
+        sendNow(method, params) {
+          return this.send(method, params);
+        },
+        ready: async () => undefined,
+      };
+      const page: GuestPage = {
+        url: () => at.url,
+        title: () => at.title,
+        loading: () => false,
+        load: async () => undefined,
+        canGoBack: () => false,
+        backUrl: () => null,
+        goBack: () => undefined,
+      };
+      const real = createDriver({ cdp, page, mode: () => 'chat', dark: () => false });
+      const w = world((op, control) => real.run(op, control));
+      const p = w.panel();
+      const { service, key, ask, say, ledger } = await hostOver(p.browser.control);
+      try {
+        expect(await ask('t1', { tool: 'browser_open', url: 'https://example.com/' })).toBe('page');
+        const clicking = say('t1', { tool: 'browser_click', ref: 'e3' });
+        await vi.waitFor(() => expect(stageGate).not.toBeNull(), { timeout: 5_000 });
+        if (holdStage === 'post-act') {
+          expect(pressed).toEqual(['mouseMoved', 'mousePressed', 'mouseReleased']);
+          at.url = 'https://example.com/paid';
+          at.title = 'Paid';
+        } else {
+          expect(pressed).toEqual([]);
+        }
+        if (cancelKind === 'cancelCalls') service.cancelCalls(key, 't1');
+        else service.ownerEnded(key, 't1');
+        // Release the held CDP call so driver checks control.gate() and finishes promptly.
+        stageGate!();
+        const text = await clicking;
+        return { text, pressed, ledger };
+      } finally {
+        p.stop();
+        await service.close();
+      }
+    }
+
+    // Pre-act cancelCalls: no mouse events sent -> confirmed stopped.
+    const pre = await runScenario('pre-act', 'cancelCalls');
+    expect(pre.pressed).toEqual([]);
+    expect(parseBrowserResultText(pre.text)).toMatchObject({ kind: 'error', code: 'stopped', reason: null });
+
+    // Post-act cancelCalls and ownerEnded: mouse events sent -> sent-stopped with start page, no post-stop URL leaked.
+    for (const cancelKind of ['cancelCalls', 'ownerEnded'] as const) {
+      const post = await runScenario('post-act', cancelKind);
+      expect(post.pressed, cancelKind).toEqual(['mouseMoved', 'mousePressed', 'mouseReleased']);
+      expect(parseBrowserResultText(post.text), cancelKind).toEqual({
+        kind: 'error',
+        code: 'sent-stopped',
+        sentence: BROWSER_ERROR_SENTENCES['sent-stopped'],
+        reason: null,
+        page: { url: 'https://example.com/', title: 'Example', part: 'no items', lines: [] },
+      });
+      expect(post.text, cancelKind).not.toContain('paid');
+      expect(post.ledger, cancelKind).toEqual([{ url: 'https://example.com/' }]);
     }
   });
 });

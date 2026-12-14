@@ -3,13 +3,36 @@ import { describe, expect, it } from 'vite-plus/test';
 import { fileMenuTemplate, viewMenuTemplate } from '../src/main/menu-policy.js';
 
 describe('fileMenuTemplate', () => {
-  it('exposes File -> Close Window without Electron fileMenu quit expansion', () => {
+  it('exposes File -> Close Window with CmdOrCtrl+W without Electron fileMenu quit or close role', () => {
     const menu = fileMenuTemplate();
     expect(menu).toEqual({
       label: 'File',
-      submenu: [{ role: 'close' }],
+      submenu: [{ label: 'Close Window', accelerator: 'CmdOrCtrl+W' }],
     });
     expect(menu.submenu.map((item) => item.role)).not.toContain('quit');
+    expect(menu.submenu.map((item) => item.role)).not.toContain('close');
+  });
+
+  it('wires the provided click handler onto the Close Window entry', () => {
+    const calls: Array<{ focusedWindow: unknown; triggeredByAccelerator?: boolean }> = [];
+    const onClose = (_item: unknown, focusedWindow: unknown, event: { triggeredByAccelerator?: boolean }): void => {
+      calls.push({ focusedWindow, triggeredByAccelerator: event.triggeredByAccelerator });
+    };
+    const menu = fileMenuTemplate(onClose);
+    expect(menu.submenu).toHaveLength(1);
+    const entry = menu.submenu[0]!;
+    expect(entry.label).toBe('Close Window');
+    expect(entry.accelerator).toBe('CmdOrCtrl+W');
+    expect(entry.role).toBeUndefined();
+    expect(entry.click).toBe(onClose);
+
+    const win = { id: 'cp' };
+    entry.click?.(entry, win, { triggeredByAccelerator: true });
+    entry.click?.(entry, win, { triggeredByAccelerator: false });
+    expect(calls).toEqual([
+      { focusedWindow: win, triggeredByAccelerator: true },
+      { focusedWindow: win, triggeredByAccelerator: false },
+    ]);
   });
 });
 

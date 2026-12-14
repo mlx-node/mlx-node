@@ -51,6 +51,7 @@ export type LoginReason =
   | 'timed_out'
   | 'too_many_asks'
   | 'passkey_not_supported'
+  | 'agent_tab_not_supported'
   | 'unavailable';
 
 export const LOGIN_REASONS: readonly LoginReason[] = [
@@ -69,6 +70,7 @@ export const LOGIN_REASONS: readonly LoginReason[] = [
   'timed_out',
   'too_many_asks',
   'passkey_not_supported',
+  'agent_tab_not_supported',
   'unavailable',
 ];
 

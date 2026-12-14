@@ -23,6 +23,7 @@ export type LoginReason =
   | 'agents_off'
   | 'not_in_book'
   | 'no_sign_in_page'
+  | 'agent_tab_not_supported'
   | 'onepassword_refused'
   | 'not_in_1password'
   | 'page_changed'

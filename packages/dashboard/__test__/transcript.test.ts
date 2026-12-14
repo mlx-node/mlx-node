@@ -11,8 +11,17 @@ import { parseUpdates } from '../src/agent-sessions/transcript.js';
 import { formatFillText, formatListText } from '../src/chat/logins/result-text.js';
 import { AgentView } from '../ui/src/components/agent-view.js';
 import { BRAND_PATHS } from '../ui/src/components/arc-x/brand-mark/brand-paths.js';
+import { BrowserRow } from '../ui/src/components/tool-rows.js';
 import { Transcript, TranscriptStream, type TranscriptProps } from '../ui/src/components/transcript.js';
 import type { AgentRow } from '../ui/src/lib/agents.js';
+import {
+  BROWSER_ERROR_CODES,
+  formatErrorText as formatBrowserErrorText,
+  formatPageText as formatBrowserPageText,
+  formatReadText as formatBrowserReadText,
+} from '../ui/src/lib/browser-result-text.js';
+import { BROWSER } from '../ui/src/lib/browser-strings.js';
+import { browserCallOf, browserDetail, browserErrorDetail, quietText } from '../ui/src/lib/browser-tools.js';
 import { CHAT, fill } from '../ui/src/lib/chat-strings.js';
 import {
   formatDraftText,
@@ -26,6 +35,7 @@ import { FILL_LOGIN_TOOL, LIST_LOGINS_TOOL } from '../ui/src/lib/login-tools.js'
 import { LIVE_FRESH_MS, useFreshness, WAKE_ENDED } from '../ui/src/lib/sessions.js';
 import type { TranscriptEntry, TurnMetric } from '../ui/src/lib/types.js';
 import { formatPageText, formatSearchText } from '../ui/src/lib/web-result-text.js';
+import { applyAgentTabMessage, dropAgentTabs, reportTab, webPaneSnapshot } from '../ui/src/lib/web-view.js';
 import { byRole, waitFor } from './render.js';
 
 let mounted: { root: Root; container: HTMLElement } | undefined;
@@ -1602,5 +1612,245 @@ describe('TranscriptStream & AgentView: formatted tool rows and icons', () => {
     expect(rawRows[2]!.querySelector('.lucide-key-round')).not.toBeNull();
     expect(streamContainer.textContent).toContain(LIST_LOGINS_TOOL);
     expect(streamContainer.textContent).toContain('use_tool');
+  });
+
+  it('keeps web and browser denial notes visible in Sessions Transcript (formattedTools=false) while hiding them in TranscriptStream', () => {
+    const browserDenied = fill(BROWSER.deniedNote.act, { host: 'shop.example' });
+    const entries: TranscriptEntry[] = [
+      { kind: 'user', ts: T0, text: 'Open the site', promptIndex: 1 },
+      {
+        kind: 'tool',
+        ts: T0 + 100,
+        id: 'b-deny',
+        name: 'use_tool',
+        title: 'mlx_browser__browser_click',
+        status: 'failed',
+        input: JSON.stringify({
+          variant: 'UseTool',
+          tool_name: 'mlx_browser__browser_click',
+          tool_input: { ref: 'e2' },
+        }),
+        endTs: T0 + 200,
+      },
+      { kind: 'user', ts: T0 + 210, text: browserDenied, promptIndex: null, note: true },
+      { kind: 'user', ts: T0 + 220, text: GMAIL.webDeniedNotes[0], promptIndex: null, note: true },
+      { kind: 'assistant', ts: T0 + 300, text: 'Stopped.', endTs: T0 + 400 },
+      { kind: 'turn-end', ts: T0 + 450, stopReason: 'end_turn', elapsedMs: 450 },
+    ];
+    // Transcript (Sessions Detail, formattedTools=false) must NOT swallow denial notes.
+    const container = mount(transcript({ entries, turns: [metric(T0)] }));
+    expect(container.textContent).toContain(browserDenied);
+    expect(container.textContent).toContain(GMAIL.webDeniedNotes[0]);
+
+    // TranscriptStream (formattedTools=true) hides denial notes because formatted rows show notAllowed.
+    rerender(
+      createElement(
+        MemoryRouter,
+        null,
+        createElement(TranscriptStream, { sessionId: 'child-deny', entries, live: false, model: null }),
+      ),
+    );
+    expect(container.textContent).toContain(CHAT.notAllowed);
+    expect(container.textContent).not.toContain(browserDenied);
+    expect(container.textContent).not.toContain(GMAIL.webDeniedNotes[0]);
+  });
+
+  it('threads parent conversationId through AgentView so AgentTabChip opens the parent agent tab in Peek', () => {
+    const TICKET = 'dddddddddddddddddddddddddddddddd';
+    try {
+      applyAgentTabMessage({ type: 'open', ticket: TICKET, conv: 'parent-conv', mode: 'work' });
+      const agentTab = webPaneSnapshot().tabs.find((t) => t.kind === 'agent')!;
+      reportTab(agentTab.id, { url: 'https://docs.example.com/guide', title: 'Guide', status: 'loaded' });
+      const row: AgentRow = {
+        childId: 'helper-1',
+        label: 'helper-1',
+        run: null,
+        phase: null,
+        attempts: ['helper-1'],
+        at: [0],
+        roster: null,
+        rosterTs: null,
+        continues: null,
+        tokens: null,
+        durationMs: 0,
+        earlier: { turns: 0, toolCalls: 0, durationMs: 0 },
+      };
+      const openOutput = formatBrowserPageText({
+        did: { kind: 'opened', url: 'https://docs.example.com/guide' },
+        changed: [{ kind: 'new-page' }],
+        url: 'https://docs.example.com/guide',
+        title: 'Guide',
+        loading: false,
+        part: { kind: 'none' },
+        lines: [],
+      });
+      const container = mount(
+        createElement(
+          MemoryRouter,
+          null,
+          createElement(AgentView, {
+            conversationId: 'parent-conv',
+            row,
+            attempt: 'helper-1',
+            feed: {
+              childId: 'helper-1',
+              request: 1,
+              status: 'ready',
+              live: false,
+              attempts: ['helper-1'],
+              entries: [
+                { kind: 'user', ts: T0, text: 'Check the page', promptIndex: 0 },
+                {
+                  kind: 'tool',
+                  ts: T0 + 100,
+                  endTs: T0 + 300,
+                  id: 'b-open',
+                  name: 'use_tool',
+                  title: 'mlx_browser__browser_open',
+                  status: 'completed',
+                  input: JSON.stringify({
+                    variant: 'UseTool',
+                    tool_name: 'mlx_browser__browser_open',
+                    tool_input: { url: 'https://docs.example.com/guide' },
+                  }),
+                  output: openOutput,
+                },
+                { kind: 'assistant', ts: T0 + 400, endTs: T0 + 500, text: 'Checked.' },
+                { kind: 'turn-end', ts: T0 + 500, stopReason: 'end_turn', elapsedMs: 500 },
+              ],
+            },
+            onRetry: () => undefined,
+            onAttempt: () => undefined,
+            place: 'drawer',
+            runName: null,
+            folder: '/work/mlx-node',
+            agentLive: false,
+            live: undefined,
+            asks: [],
+            needs: 0,
+            marks: { allowed: 0, denied: 0 },
+            opens: false,
+            handlers: { onStop: () => undefined, onReview: () => undefined },
+            messaging: {
+              drafts: new Map(),
+              pending: new Map(),
+              onSend: async () => ({ kind: 'close' as const, clear: true }),
+            },
+            fieldTick: 0,
+            titleTick: 0,
+            onBack: () => undefined,
+            onClose: () => undefined,
+            onShowInThread: null,
+            onShowMarks: null,
+            onStep: () => undefined,
+          }),
+        ),
+      );
+      const chip = byRole(container, 'button', fill(BROWSER.showInPeek, { host: 'docs.example.com' }));
+      expect(chip).not.toBeNull();
+      expect(webPaneSnapshot().shown).toBe(false);
+      act(() => chip!.click());
+      expect(webPaneSnapshot().shown).toBe(true);
+      expect(webPaneSnapshot().active).toBe(agentTab.id);
+    } finally {
+      act(() => dropAgentTabs());
+    }
+  });
+
+  it('BrowserRow shows quietRemote, snapshot/read find & offset, scroll direction, and non-quiet error fallbacks', () => {
+    const remoteErr = formatBrowserErrorText('no-window', 'the window shows another computer');
+    const closedErr = formatBrowserErrorText('no-window');
+    const makeTool = (toolName: string, toolInput: unknown, output: string, status = 'completed') => {
+      const entry: Extract<TranscriptEntry, { kind: 'tool' }> = {
+        kind: 'tool',
+        ts: T0,
+        endTs: T0 + 100,
+        id: toolName,
+        name: 'use_tool',
+        title: `mlx_browser__${toolName}`,
+        status,
+        input: JSON.stringify({ variant: 'UseTool', tool_name: `mlx_browser__${toolName}`, tool_input: toolInput }),
+        output,
+      };
+      return { entry, browser: browserCallOf(entry)! };
+    };
+
+    expect(
+      quietText(makeTool('browser_open', { url: 'https://example.com' }, remoteErr, 'failed').browser.result),
+    ).toBe(BROWSER.quietRemote);
+    expect(
+      quietText(makeTool('browser_open', { url: 'https://example.com' }, closedErr, 'failed').browser.result),
+    ).toBe(BROWSER.quiet['no-window']);
+
+    const snap = makeTool(
+      'browser_snapshot',
+      { find: 'pricing', offset: 20 },
+      formatBrowserPageText({
+        did: { kind: 'listed' },
+        changed: [],
+        url: 'https://example.com/',
+        title: 'Pricing',
+        loading: false,
+        part: { kind: 'find', words: 'pricing', matches: 1, shown: 1 },
+        lines: [],
+      }),
+    );
+    expect(browserDetail(snap.browser)).toBe('find "pricing" · offset 20');
+
+    const read = makeTool(
+      'browser_read',
+      { find: 'install', offset: 12000 },
+      formatBrowserReadText({
+        url: 'https://example.com/',
+        title: 'Docs',
+        part: { kind: 'chars', start: 12000, end: 12500, total: 12500, cut: false },
+        body: 'Run install.',
+      }),
+    );
+    expect(browserDetail(read.browser)).toBe('find "install" · offset 12,000');
+
+    const scroll = makeTool(
+      'browser_scroll',
+      { direction: 'up' },
+      formatBrowserPageText({
+        did: { kind: 'scrolled', direction: 'up' },
+        changed: [],
+        url: 'https://example.com/',
+        title: 'Docs',
+        loading: false,
+        part: { kind: 'none' },
+        lines: [],
+      }),
+    );
+    expect(browserDetail(scroll.browser)).toBe('up');
+
+    // Every non-quiet error code produces non-empty fallback text when reason is null.
+    for (const code of BROWSER_ERROR_CODES) {
+      const err = makeTool('browser_click', { ref: 'e1' }, formatBrowserErrorText(code), 'failed');
+      if (quietText(err.browser.result) !== null) continue;
+      const result = err.browser.result!;
+      expect(result.kind).toBe('error');
+      if (result.kind === 'error') expect(browserErrorDetail(result).length).toBeGreaterThan(0);
+    }
+
+    // Rendered BrowserRow displays non-quiet error fallback when reason is null.
+    const timeoutCall = makeTool('browser_click', { ref: 'e1' }, formatBrowserErrorText('timeout'), 'failed');
+    const container = mount(
+      createElement(
+        MemoryRouter,
+        null,
+        createElement(BrowserRow, {
+          entry: timeoutCall.entry,
+          browser: timeoutCall.browser,
+          live: false,
+          refusal: null,
+          notAllowed: false,
+          asking: false,
+          temp: null,
+          last: false,
+        }),
+      ),
+    );
+    expect(container.textContent).toContain(BROWSER.errors.timeout);
   });
 });

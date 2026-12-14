@@ -57,8 +57,11 @@ import {
   BROWSER_MESSAGE,
   BROWSER_REQUEST_MESSAGE,
   browserShortName,
+  CLOSE_QUERY_TIMEOUT_MS,
   CONTROL_PANEL_BROWSER_CHANNEL,
   CONTROL_PANEL_BROWSER_REQUEST_CHANNEL,
+  CONTROL_PANEL_CLOSE_ANSWER_CHANNEL,
+  CONTROL_PANEL_CLOSE_QUERY_CHANNEL,
   CONTROL_PANEL_FOLDER_CHANNEL,
   CONTROL_PANEL_PICK_FOLDER_CHANNEL,
   CONTROL_PANEL_PORT_CHANNEL,
@@ -89,6 +92,7 @@ import {
   classifyPreviewNavigation,
   closeWindowAction,
   createBrowserAnswer,
+  createCloseQuery,
   createFolderPicker,
   createPreviewAnswer,
   createPreviewOpener,
@@ -1098,12 +1102,29 @@ describe('the preload contract', () => {
     expect(UI_STATUS_ICON_MESSAGE).toBe(STATUS_ICON_MESSAGE);
   });
 
+  it('hard-codes the close-query channels and replies with the focused Peek tab id or null without closing early', () => {
+    expect(source).toContain(`const CONTROL_PANEL_CLOSE_QUERY_CHANNEL = '${CONTROL_PANEL_CLOSE_QUERY_CHANNEL}';`);
+    expect(source).toContain(`const CONTROL_PANEL_CLOSE_ANSWER_CHANNEL = '${CONTROL_PANEL_CLOSE_ANSWER_CHANNEL}';`);
+    expect(source).toContain(
+      'ipcRenderer.on(CONTROL_PANEL_CLOSE_QUERY_CHANNEL, (_event: IpcRendererEvent, requestId: unknown) => {',
+    );
+    expect(source).toContain('if (!isRequestId(requestId)) return;');
+    expect(source).toContain(`const pane = document.querySelector('[data-web-pane][data-shown]');`);
+    expect(source).toContain(
+      'const inPeek = pane !== null && document.activeElement !== null && pane.contains(document.activeElement);',
+    );
+    expect(source).toContain(`const rawTab = inPeek ? pane.getAttribute('data-active-tab') : null;`);
+    expect(source).toContain('const tabId = Number.isInteger(parsed) && parsed >= 0 ? parsed : null;');
+    expect(source).toContain('ipcRenderer.send(CONTROL_PANEL_CLOSE_ANSWER_CHANNEL, requestId, tabId);');
+    expect(source).toContain(`window.postMessage({ type: WEB_COMMAND_MESSAGE, command, tabId }, '*')`);
+  });
+
   /*
    * No page message can stop or restart the Control Panel: only MAIN's broker
    * judges whether it is alive. The preload forwards only the pinned page
    * requests below, and none carries that power.
    */
-  it('forwards only the port, folder, browser, two preview, four agent tab and two status icon messages to MAIN', () => {
+  it('forwards only the port, folder, browser, two preview, four agent tab, two status icon and close-query answer messages to MAIN', () => {
     const sends: string[] = [];
     let at = source.indexOf('ipcRenderer.send(');
     while (at >= 0) {
@@ -1125,6 +1146,7 @@ describe('the preload contract', () => {
       'AGENT_TAB_FOCUS_CHANNEL',
       'CONTROL_PANEL_STATUS_ICON_GET_CHANNEL',
       'CONTROL_PANEL_STATUS_ICON_SET_CHANNEL',
+      'CONTROL_PANEL_CLOSE_ANSWER_CHANNEL',
     ]);
   });
 });
@@ -1424,5 +1446,179 @@ describe('the folder dialog', () => {
     expect(t.calls).toEqual([]);
     expect(t.sent).toEqual([]);
     expect(otherSent).toEqual([]);
+  });
+});
+
+describe('close-query routing (Cmd+W with Peek focus)', () => {
+  interface Sent {
+    channel: string;
+    args: unknown[];
+  }
+  interface Scheduled {
+    fn: () => void;
+    ms: number;
+    cancelled: boolean;
+  }
+
+  function setup(options: { throwOnSend?: boolean } = {}) {
+    const sent: Sent[] = [];
+    const closed: Array<{ id: string }> = [];
+    const timers: Scheduled[] = [];
+    let current: { win: { id: string }; contents: { send(channel: string, ...args: unknown[]): void } } | null = {
+      win: { id: 'win-1' },
+      contents: {
+        send: (channel, ...args) => {
+          if (options.throwOnSend) throw new Error('webContents gone');
+          sent.push({ channel, args });
+        },
+      },
+    };
+    const controller = createCloseQuery({
+      window: () => current,
+      closeWindow: (win) => closed.push(win),
+      schedule: (fn, ms) => {
+        const entry: Scheduled = { fn, ms, cancelled: false };
+        timers.push(entry);
+        return () => {
+          entry.cancelled = true;
+        };
+      },
+    });
+    return {
+      controller,
+      sent,
+      closed,
+      timers,
+      current: () => current,
+      setCurrent: (next: typeof current) => {
+        current = next;
+      },
+      fireTimers: () => {
+        for (const timer of timers.splice(0)) {
+          if (!timer.cancelled) timer.fn();
+        }
+      },
+    };
+  }
+
+  it('closes immediately when triggered from the menu bar rather than the accelerator', () => {
+    const t = setup();
+    t.controller.closeOrHide(false);
+    expect(t.sent).toEqual([]);
+    expect(t.timers).toEqual([]);
+    expect(t.closed).toEqual([{ id: 'win-1' }]);
+  });
+
+  it('sends targeted WEB_COMMAND_CHANNEL close with tabId without closing the window when Peek holds focus', () => {
+    const t = setup();
+    const { contents } = t.current()!;
+    t.controller.closeOrHide(true);
+    expect(t.sent).toEqual([{ channel: CONTROL_PANEL_CLOSE_QUERY_CHANNEL, args: ['close-1'] }]);
+    expect(t.timers).toHaveLength(1);
+    expect(t.timers[0]!.ms).toBe(CLOSE_QUERY_TIMEOUT_MS);
+    expect(t.closed).toEqual([]);
+
+    t.controller.onAnswer({ sender: contents }, 'close-1', 7);
+    expect(t.timers[0]!.cancelled).toBe(true);
+    expect(t.sent).toEqual([
+      { channel: CONTROL_PANEL_CLOSE_QUERY_CHANNEL, args: ['close-1'] },
+      { channel: WEB_COMMAND_CHANNEL, args: ['close', 7] },
+    ]);
+    expect(t.closed).toEqual([]);
+    t.fireTimers();
+    expect(t.closed).toEqual([]);
+  });
+
+  it('closes the window when the preload answers null', () => {
+    const t = setup();
+    const { contents } = t.current()!;
+    t.controller.closeOrHide(true);
+    t.controller.onAnswer({ sender: contents }, 'close-1', null);
+    expect(t.timers[0]!.cancelled).toBe(true);
+    expect(t.closed).toEqual([{ id: 'win-1' }]);
+    expect(t.sent).toHaveLength(1);
+    // A duplicate or late answer never double-closes or sends a tab close.
+    t.controller.onAnswer({ sender: contents }, 'close-1', 7);
+    t.fireTimers();
+    expect(t.closed).toEqual([{ id: 'win-1' }]);
+    expect(t.sent).toHaveLength(1);
+  });
+
+  it('falls back to closing the window when the 150ms timer expires and ignores a late tabId reply', () => {
+    const t = setup();
+    const { contents } = t.current()!;
+    t.controller.closeOrHide(true);
+    expect(t.closed).toEqual([]);
+    t.fireTimers();
+    expect(t.closed).toEqual([{ id: 'win-1' }]);
+    // A late reply arriving after the fallback sends NO close tab command (single commit).
+    t.controller.onAnswer({ sender: contents }, 'close-1', 7);
+    expect(t.sent).toHaveLength(1);
+  });
+
+  it('ignores answers from another sender, stale request ids, or invalid tabId payloads', () => {
+    const t = setup();
+    const { contents } = t.current()!;
+    const other = { send: () => undefined };
+    t.controller.closeOrHide(true);
+    t.controller.onAnswer({ sender: other }, 'close-1', 3);
+    t.controller.onAnswer({ sender: contents }, 'close-99', 3);
+    t.controller.onAnswer({ sender: contents }, '', null);
+    t.controller.onAnswer({ sender: contents }, 'close-1', 'yes');
+    t.controller.onAnswer({ sender: contents }, 'close-1', true);
+    t.controller.onAnswer({ sender: contents }, 'close-1', -1);
+    t.controller.onAnswer({ sender: contents }, 'close-1', 1.5);
+    t.controller.onAnswer({ sender: contents }, 'close-1', Number.NaN);
+    expect(t.timers[0]!.cancelled).toBe(false);
+    expect(t.closed).toEqual([]);
+    expect(t.sent).toHaveLength(1);
+
+    t.controller.onAnswer({ sender: contents }, 'close-1', 3);
+    expect(t.timers[0]!.cancelled).toBe(true);
+    expect(t.closed).toEqual([]);
+    expect(t.sent).toEqual([
+      { channel: CONTROL_PANEL_CLOSE_QUERY_CHANNEL, args: ['close-1'] },
+      { channel: WEB_COMMAND_CHANNEL, args: ['close', 3] },
+    ]);
+  });
+
+  it('cancels pending timers on navigation, close, or dispose so no stale close fires', () => {
+    const t = setup();
+    const { contents } = t.current()!;
+    t.controller.closeOrHide(true);
+    t.controller.cancel();
+    expect(t.timers[0]!.cancelled).toBe(true);
+    t.fireTimers();
+    t.controller.onAnswer({ sender: contents }, 'close-1', null);
+    expect(t.closed).toEqual([]);
+  });
+
+  it('does not close a replacement window when the queried window goes away before timeout', () => {
+    const t = setup();
+    t.controller.closeOrHide(true);
+    t.setCurrent({ win: { id: 'win-2' }, contents: { send: () => undefined } });
+    t.fireTimers();
+    expect(t.closed).toEqual([]);
+  });
+
+  it('replaces an earlier pending query on repeated Cmd+W without double-closing', () => {
+    const t = setup();
+    const { contents } = t.current()!;
+    t.controller.closeOrHide(true);
+    t.controller.closeOrHide(true);
+    expect(t.timers[0]!.cancelled).toBe(true);
+    expect(t.timers[1]!.cancelled).toBe(false);
+    // Stale answer to query 1 is ignored.
+    t.controller.onAnswer({ sender: contents }, 'close-1', null);
+    expect(t.closed).toEqual([]);
+    t.controller.onAnswer({ sender: contents }, 'close-2', null);
+    expect(t.closed).toEqual([{ id: 'win-1' }]);
+  });
+
+  it('closes the window immediately if sending the close query throws', () => {
+    const t = setup({ throwOnSend: true });
+    t.controller.closeOrHide(true);
+    expect(t.timers[0]!.cancelled).toBe(true);
+    expect(t.closed).toEqual([{ id: 'win-1' }]);
   });
 });

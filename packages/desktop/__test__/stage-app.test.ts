@@ -518,6 +518,16 @@ describe('stageApp', () => {
     );
   });
 
+  it('refuses a chat/browser/server entry that reaches the native addon', async () => {
+    write(
+      join(root, 'packages', 'dashboard', 'dist', 'chat', 'browser', 'server.js'),
+      "import { getRuntimeCapabilities } from '@mlx-node/core';\nexport default getRuntimeCapabilities;\n",
+    );
+    await expect(stageApp({ repoRoot: root, stageDir: stage })).rejects.toThrow(
+      'dist/chat/browser/server.js reaches @mlx-node/core',
+    );
+  });
+
   it('refuses a bundled module that reads its own location without a rule for where it lands', async () => {
     write(
       join(root, 'packages', 'dashboard', 'dist', 'index.js'),

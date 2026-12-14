@@ -22,5 +22,14 @@ export function AgentPane(props: AgentPaneProps): ReactElement {
   const { conversationId, ...view } = props;
   const [attempt, setAttempt] = useAttempt(props.row);
   const { feed, retry } = useAgentFeed(conversationId, attempt);
-  return <AgentView {...view} attempt={attempt} feed={feed} onRetry={retry} onAttempt={setAttempt} />;
+  return (
+    <AgentView
+      {...view}
+      conversationId={conversationId}
+      attempt={attempt}
+      feed={feed}
+      onRetry={retry}
+      onAttempt={setAttempt}
+    />
+  );
 }

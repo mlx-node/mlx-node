@@ -37,9 +37,13 @@ The models folder can be moved: `modelsDir` in `settings.json` wins, then the va
 | `metrics/runtime/live-<pid>.json`      | Loaded models, context windows, engine version. No secret                  | Yes          |
 | `metrics/traces/*.jsonl`               | One row per answer: timings, token counts, outcome. No text                | Yes          |
 | `chat/providers.json`                  | The chosen web search provider and page reader. No keys                    | Yes          |
-| `chat/work-settings.json`              | Claude Code in Work on or off                                              | Yes          |
+| `chat/work-settings.json`              | Claude Code in Work and default Work permission mode                       | Yes          |
 | `chat/never-allow.json`                | Never allow rules per folder                                               | Yes          |
 | `chat/plugins/`                        | Skills the app installs, this one included. The app writes them again      | Yes          |
+| `chat/gmail.json`, `chat/gmail-drafts/`, `chat/gmail/` | Gmail account addresses/switches (no tokens), draft send records, local `mlx_gmail` socket | Never |
+| `chat/browser/`                        | Local socket `mlx_browser` uses in the desktop app                         | Never        |
+| `chat/onepassword.json`, `chat/password-book.json`, `chat/logins/` | Connected 1Password account metadata, Password book entries (no values), local `mlx_logins` socket | Never |
+| `chat/skills-registry.json`, `chat/skills-journal.json`, `chat/skills-stage/` | Installed user skills provenance, transaction journal, temporary staging | Never |
 | `chat/conversations.json`, `chat/composer/`, `chat/web-ledger/` | Conversation titles, drafts, web pages read in Chat and Work | Never        |
 | `chat/chat-agent/`, `chat/chat-home/`  | The Chat agent's home and its session transcripts                          | Never        |
 | Other folders in `chat/`               | Permission records, context, PDF pages, temporary files                    | Never        |

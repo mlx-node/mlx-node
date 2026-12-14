@@ -27,7 +27,7 @@ function StillStage() {
 
 /**
  * `#more`: what Chat and Work reach past the model, told by the app's own What's new tour (the `tour` island,
- * WhatsNewTour.tsx). Without JavaScript: one demo's poster frame and the five highlights as a list.
+ * WhatsNewTour.tsx). Without JavaScript: one demo's poster frame and the highlights as a list.
  */
 export default function WhatsNew({ tour: island }: { tour: ReactNode }) {
   return (
@@ -36,11 +36,12 @@ export default function WhatsNew({ tour: island }: { tour: ReactNode }) {
         <div className={styles.grid}>
           <div className={styles.copy}>
             <h2 id="more-title" className={l.heading}>
-              Open pages, search the web, read your mail
+              Browse pages, sign in, search the web, read mail
             </h2>
             <p className={l.lead}>
-              Chat and Work can open pages beside the chat, search the web and read Gmail. This is Portato&apos;s own
-              What&apos;s new window<span data-js-only="">, playing its demos</span> with example data.
+              Chat and Work can browse pages in Peek while you watch, sign in with 1Password, search the web and read
+              Gmail. This is Portato&apos;s own What&apos;s new window<span data-js-only="">, playing its demos</span>{' '}
+              with example data.
             </p>
             <p className={styles.more}>
               <a className={l.link} href="/changelog">

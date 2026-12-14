@@ -42,7 +42,7 @@ export const TOOL_DEFINITIONS = [
   {
     name: 'fill_login',
     description:
-      'Fill one login from list_logins into the sign-in form open in Peek. The user is asked first and reads your reason. Returns the parts filled, or ok false with a reason. You never see the password or the one-time code. When the page then asks for a one-time code, call it again with the same id.',
+      'Fill one login from list_logins into a sign-in form the user opened in their own Peek tab — never an mlx_browser agent tab. The user is asked first and reads your reason. Returns the parts filled, or ok false with a reason. You never see the password or the one-time code. When the page then asks for a one-time code, call it again with the same id.',
     inputSchema: {
       type: 'object',
       additionalProperties: false,

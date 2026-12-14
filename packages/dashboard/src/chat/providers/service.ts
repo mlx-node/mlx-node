@@ -17,6 +17,7 @@ import type { ChatWebEnv } from '../agent/profiles.js';
 import type { ChatPaths } from '../paths.js';
 import { SkillsInstaller, type SyncResult } from '../skills/install.js';
 import {
+  BROWSER_SKILL_BUNDLE,
   CHAT_SKILL_BUNDLE,
   defaultSkillsDir,
   HELP_SKILL_BUNDLE,
@@ -72,7 +73,7 @@ const PROVIDER_NAMES: Readonly<Record<ProviderId, string>> = {
 };
 
 /** The bundles every sync keeps installed, whatever the provider selection. */
-const APP_BUNDLES = [CHAT_SKILL_BUNDLE, HELP_SKILL_BUNDLE] as const;
+const APP_BUNDLES = [CHAT_SKILL_BUNDLE, HELP_SKILL_BUNDLE, BROWSER_SKILL_BUNDLE] as const;
 
 const KEYCHAIN_MESSAGE = 'The Keychain cannot be reached.';
 const SETTINGS_UNSAVED_MESSAGE = 'The key changed, but the settings could not be saved.';
@@ -199,8 +200,13 @@ export class ProvidersService implements ProviderSource {
     };
   }
 
-  workPluginDirs(): string[] {
-    return this.installed.get(HELP_SKILL_BUNDLE) === true ? [join(this.opts.paths.plugins, HELP_SKILL_BUNDLE)] : [];
+  workPluginDirs(options?: { browser?: boolean }): string[] {
+    const dirs: string[] = [];
+    if (this.installed.get(HELP_SKILL_BUNDLE) === true) dirs.push(join(this.opts.paths.plugins, HELP_SKILL_BUNDLE));
+    if (options?.browser === true && this.installed.get(BROWSER_SKILL_BUNDLE) === true) {
+      dirs.push(join(this.opts.paths.plugins, BROWSER_SKILL_BUNDLE));
+    }
+    return dirs;
   }
 
   keysKnown(): boolean {

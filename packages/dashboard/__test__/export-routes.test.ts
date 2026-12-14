@@ -17,6 +17,9 @@ import type { ApiRequest } from '../src/api/context.js';
 import { routeThreadFor } from '../src/api/dispatch.js';
 import { handleReveal, readExportSaveBody, readRevealBody } from '../src/api/handlers/export.js';
 import type { InferenceEndpoint } from '../src/chat/agent/endpoint.js';
+import { writeBrowserShot } from '../src/chat/browser-shots.js';
+import type { BrowserControl } from '../src/chat/browser/main-wire.js';
+import { formatShotText } from '../src/chat/browser/result-text.js';
 import { MemorySecretStore, type SecretStore } from '../src/chat/providers/secrets.js';
 import { exportName, saveFile } from '../src/export/export.js';
 import { EXPORT_GROUPS } from '../src/export/types.js';
@@ -197,7 +200,11 @@ class FlakyStore implements SecretStore {
 
 function start(
   reveal: boolean,
-  keys: { secrets?: SecretStore; readEndpoint?: () => Promise<InferenceEndpoint | null> } = {},
+  keys: {
+    secrets?: SecretStore;
+    readEndpoint?: () => Promise<InferenceEndpoint | null>;
+    browserControl?: BrowserControl;
+  } = {},
 ): DashboardRuntime {
   const { agentHome, chatRoot } = seed();
   const secrets = keys.secrets ?? new MemorySecretStore();
@@ -229,6 +236,7 @@ function start(
     whatsNew: { version: '0.0.29' },
     exportDir: downloads,
     exportNames: { home, user: USER, host: HOST },
+    ...(keys.browserControl !== undefined ? { browserControl: keys.browserControl } : {}),
     ...(reveal ? { revealControl: (path: string) => revealed.push(path) } : {}),
   });
   return runtime;
@@ -452,9 +460,28 @@ describe('export routes', () => {
     const setup = JSON.parse(files.get('setup.json')!.toString('utf8')) as {
       portato: string;
       session: { mode: string };
+      browser?: { available: boolean };
     };
     expect(setup.portato).toBe('0.0.29');
     expect(setup.session.mode).toBe('work');
+    expect(setup.browser).toEqual({ available: false });
+  });
+
+  it('records browser availability in setup.json when browserControl is wired', async () => {
+    const rt = start(false, {
+      browserControl: {
+        call: async () => null,
+        abort: () => {},
+        onEvent: () => () => {},
+      },
+    });
+    const body = await scan(rt);
+    const result = await save(rt, { snapshot: body.snapshot, contents: ['setup'], keep: [], extra: [], check: null });
+    if (!result.ok) throw new Error(result.code);
+    const setup = JSON.parse(zipOf(result.body.path).get('setup.json')!.toString('utf8')) as {
+      browser?: { available: boolean };
+    };
+    expect(setup.browser).toEqual({ available: true });
   });
 
   it('keeps what the user keeps, never a locked secret; adds the agent rows; pictures only when picked', async () => {
@@ -2462,6 +2489,119 @@ describe('export routes', () => {
     expect(handleReveal({ revealControl: (p) => seen.push(p) }, req({ path }))).toEqual({ requested: true });
     expect(seen).toEqual([path]);
     expect(() => handleReveal({ revealControl: (p) => seen.push(p) }, req({ path: '/etc/passwd' }))).toThrow();
+  });
+
+  it('exports sidecar use_tool BROWSER_SHOT screenshots when Pictures is on, withholds when off, excludes rewound calls, and blocks secrets in sidecar bytes', async () => {
+    const rt = start(false);
+    const chatRoot = join(home, '.mlx-node', 'chat');
+    const shotsDir = join(chatRoot, 'browser-shots');
+    const chatCwd = join(chatRoot, 'chat-workspace');
+    const chatDir = sessionDir(join(chatRoot, 'chat-agent'), chatCwd, CHAT_ID);
+    const header = formatShotText({
+      url: 'https://shop.example/item',
+      title: 'Item',
+      width: 1280,
+      height: 800,
+    });
+    const jpegHeader = Buffer.from([0xff, 0xd8, 0xff, 0xe0, 0x00, 0x10, 0x4a, 0x46, 0x49, 0x46]);
+    const cleanJpeg = Buffer.concat([
+      jpegHeader,
+      Buffer.from(Array.from({ length: 80 }, (_, i) => (i * 19 + 5) & 0xff)),
+    ]);
+    const secretJpeg = Buffer.concat([
+      jpegHeader,
+      Buffer.from(`EXIF ${EXA_KEY} `),
+      Buffer.from(Array.from({ length: 80 }, (_, i) => (i * 23 + 7) & 0xff)),
+    ]);
+    const rewoundJpeg = Buffer.concat([
+      jpegHeader,
+      Buffer.from(Array.from({ length: 80 }, (_, i) => (i * 29 + 11) & 0xff)),
+    ]);
+    const shotUpdate = (at: number, toolCallId: string): string =>
+      line(CHAT_ID, at, {
+        sessionUpdate: 'tool_call_update',
+        toolCallId,
+        status: 'completed',
+        rawOutput: {
+          type: 'MCP',
+          server_name: 'mlx_browser',
+          tool_name: 'browser_screenshot',
+          output: { OkayOutput: `${header}\n[image content will be provided separately]` },
+        },
+      });
+    const rewindLine = JSON.stringify({
+      timestamp: Math.floor((T0 + 50) / 1000),
+      method: '_x.ai/session/update',
+      params: {
+        sessionId: CHAT_ID,
+        update: { sessionUpdate: 'rewind_marker', target_prompt_index: 1 },
+        _meta: { agentTimestampMs: T0 + 50 },
+      },
+    });
+    write(
+      join(chatDir, 'updates.jsonl'),
+      [
+        line(CHAT_ID, T0, { ...chunk('user_message_chunk', 'take shots'), _meta: { promptIndex: 0 } }),
+        shotUpdate(T0 + 10, 'call_clean_shot'),
+        shotUpdate(T0 + 20, 'call_secret_shot'),
+        line(CHAT_ID, T0 + 30, { ...chunk('user_message_chunk', 'cut me'), _meta: { promptIndex: 1 } }),
+        shotUpdate(T0 + 40, 'call_rewound_shot'),
+        rewindLine,
+      ].join('\n') + '\n',
+    );
+    expect(
+      writeBrowserShot(shotsDir, CHAT_ID, 'call_clean_shot', {
+        mimeType: 'image/jpeg',
+        data: cleanJpeg.toString('base64'),
+      }),
+    ).toBe(cleanJpeg.length);
+    expect(
+      writeBrowserShot(shotsDir, CHAT_ID, 'call_secret_shot', {
+        mimeType: 'image/jpeg',
+        data: secretJpeg.toString('base64'),
+      }),
+    ).toBe(secretJpeg.length);
+    expect(
+      writeBrowserShot(shotsDir, CHAT_ID, 'call_rewound_shot', {
+        mimeType: 'image/jpeg',
+        data: rewoundJpeg.toString('base64'),
+      }),
+    ).toBe(rewoundJpeg.length);
+
+    const body = await scan(rt, CHAT_ID);
+    // Only the clean non-rewound sidecar shot counts as an exportable picture; the secret shot records a finding.
+    expect(body.pictures).toBe(1);
+    expect(body.findings.some((f) => f.kind === 'secret')).toBe(true);
+
+    // Pictures ON: clean shot exported to pictures/1.jpg; secret shot withheld; rewound shot absent.
+    const on = await save(
+      rt,
+      { snapshot: body.snapshot, contents: ['conversation', 'pictures'], keep: [], extra: [], check: null },
+      CHAT_ID,
+    );
+    if (!on.ok) throw new Error(on.code);
+    const filesOn = zipOf(on.body.path);
+    expect(filesOn.get('pictures/1.jpg')?.equals(cleanJpeg)).toBe(true);
+    expect(filesOn.has('pictures/2.jpg')).toBe(false);
+    const updatesOn = filesOn.get('conversation/updates.jsonl')!.toString('utf8');
+    expect(updatesOn).toContain('pictures/1.jpg');
+    expect(updatesOn).toContain('[picture not exported]');
+    expect(updatesOn).not.toContain('call_rewound_shot');
+    expect(updatesOn).not.toContain(EXA_KEY);
+
+    // Pictures OFF: zero pictures in zip; both non-rewound shots replaced with [picture not exported].
+    const off = await save(
+      rt,
+      { snapshot: body.snapshot, contents: ['conversation'], keep: [], extra: [], check: null },
+      CHAT_ID,
+    );
+    if (!off.ok) throw new Error(off.code);
+    const filesOff = zipOf(off.body.path);
+    expect([...filesOff.keys()].some((k) => k.startsWith('pictures/'))).toBe(false);
+    const updatesOff = filesOff.get('conversation/updates.jsonl')!.toString('utf8');
+    expect(updatesOff).not.toContain('pictures/1.jpg');
+    expect(updatesOff).toContain('[picture not exported]');
+    expect(updatesOff).not.toContain('[image content will be provided separately]');
   });
 });
 

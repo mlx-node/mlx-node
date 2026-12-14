@@ -188,7 +188,7 @@ describe('result text', () => {
   });
 
   it('writes every reason as ok false with that reason, from both tools', () => {
-    expect(LOGIN_REASONS).toHaveLength(16);
+    expect(LOGIN_REASONS).toHaveLength(17);
     expectTypeOf<(typeof LOGIN_REASONS)[number]>().toEqualTypeOf<LoginReason>();
     for (const reason of LOGIN_REASONS) {
       const text = `{"ok":false,"reason":"${reason}"}`;

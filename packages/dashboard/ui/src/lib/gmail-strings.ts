@@ -49,10 +49,11 @@ export const GMAIL = {
   useInChatNote: 'Chat can search, read and draft mail.',
   useInWork: 'Use in Work',
   useInWorkNote: 'The Work agent can search, read and draft mail.',
-  askBeforeWeb: 'Ask before web search',
-  askBeforeWebOn: 'After Chat or Work reads your mail, Portato shows each web search and page before it is sent.',
+  askBeforeWeb: 'Ask before web and browser',
+  askBeforeWebOn:
+    'After Chat or Work reads your mail, Portato asks before each web search, page read, and browser open or typing.',
   askBeforeWebOff:
-    'Off: Chat and Work search the web after reading mail with no check. A harmful email could make the model send your mail text.',
+    'Off: Chat and Work can search the web, open pages and type in the browser after reading mail with no check. A harmful email could make the model send your mail text.',
   switchFailed: 'The Gmail setting could not be saved. Try again.',
   disconnect: 'Disconnect',
   disconnectTitle: 'Disconnect {email}?',
@@ -196,9 +197,9 @@ export const GMAIL = {
     deny: "Don't allow",
     allowOnce: 'Allow once',
     more: 'More ways to allow',
-    alwaysMenu: 'Always allow web search after mail…',
+    alwaysMenu: 'Always allow web and browser after mail…',
     alwaysText:
-      'Always allow stops these checks in every conversation. A harmful email could then make the model put your mail text in a web search. You can turn the checks on again in Settings › Integrations › Gmail.',
+      'Always allow stops these checks in every conversation for web search, pages and browser actions. A harmful email could then make the model put your mail text in a web search, page address or form. You can turn the checks on again in Settings › Integrations › Gmail.',
     back: 'Back',
     always: 'Always allow',
     status: 'Portato asks before it searches the web. Check what it will send.',

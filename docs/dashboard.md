@@ -27,8 +27,9 @@ CONTROL PANEL  utilityProcess               no native addon
   createDashboardRuntime()
     main thread   DownloadManager + the RPC transport      async only
                   ChatService: one mlx-agent per mode (ACP over stdio)
-                    ├─ Chat agent ─ mlx_web (stdio MCP: web_search, web_fetch)
-                    └─ Work agent ─ mlx_web (when configured), shell, files, the user's MCP servers and hooks
+                    ├─ Chat agent ─ mlx_web (web_search, web_fetch), mlx_browser (desktop app), optional mlx_gmail and mlx_logins
+                    └─ Work agent ─ mlx_web (when configured), mlx_browser (desktop app), optional mlx_gmail and mlx_logins, shell, files, the user's MCP servers and hooks
+                  BrowserService / BrowserBroker (local socket for mlx_browser, backed by MAIN's agent tabs)
                   GithubService: gh (sign-in check, token), HTTPS to api.github.com (link lookups)
     worker thread DashboardDb + every synchronous FS walk
                   (both session homes: ~/.mlx-agent and ~/.mlx-node/chat/chat-agent)
@@ -55,7 +56,8 @@ a transport route. The list reads session files and stays on the worker. The age
 the bundled `mlx-agent`, started on demand, one process per mode (`chat`, `work`), and
 stopped with the runtime. Both agents share the `mlx_web` MCP server
 (`dist/chat/web/server.js`, run with the Control Panel's own Node; Work omits it when neither search nor fetch is
-configured), and the app's bundled skills from `skills/` (`chat-web` for Chat, `portato` for Chat and Work; checked
+configured), and the app's bundled skills from `skills/` (`chat-web` for Chat, `portato` for Chat and Work,
+`portato-browser` for Work in the desktop app; checked
 against `skills/manifest.json`, copied to `~/.mlx-node/chat/plugins`). The app writes only metadata there; prompt, tool
 and model text is never written, logged or rendered as HTML by the app.
 
@@ -64,7 +66,10 @@ What the Control Panel spawns, and nothing else:
 | Process    | Started                                                                                                                                                                                                                                                                                                                                                                                                         | cwd                                                            | `HOME` / `GROK_HOME`                                | Environment                                                                                                                                                                                                                                                                                                                                                                                                                                 |
 | ---------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | -------------------------------------------------------------- | --------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | Chat agent | first Chat send, on demand                                                                                                                                                                                                                                                                                                                                                                                      | an empty app folder                                            | an empty app folder / `~/.mlx-node/chat/chat-agent` | built from nothing: no inherited variable, no key; no shell tool                                                                                                                                                                                                                                                                                                                                                                            |
-| `mlx_web`  | by the Chat or Work agent, per session (Work omits it when search and fetch are off)                                                                                                                                                                                                                                                                                                                            | —                                                              | —                                                   | the selected search / fetch key in its MCP `env` only                                                                                                                                                                                                                                                                                                                                                                                       |
+| `mlx_web`     | by the Chat or Work agent, per session (Work omits it when search and fetch are off)                                                                                                                                                                                                                                                                                                                            | —                                                              | —                                                   | the selected search / fetch key in its MCP `env` only                                                                                                                                                                                                                                                                                                                                                                                       |
+| `mlx_browser` | by the Chat or Work agent, per session, in the desktop app                                                                                                                                                                                                                                                                                                                                                      | —                                                              | —                                                   | `MLX_BROWSER_ENDPOINT`, per-session `MLX_BROWSER_KEY` and `MLX_BROWSER_IMAGES` (`1`/`0`) only; drives no tab itself, talks to `BrowserBroker` over the local socket                                                                                                                                                                                                                                                                        |
+| `mlx_gmail`   | by the Chat or Work agent, per session, while at least one Gmail account is on for that mode                                                                                                                                                                                                                                                                                                                    | —                                                              | —                                                   | `MLX_GMAIL_ENDPOINT` and per-session `MLX_GMAIL_KEY` (plus `NODE_EXTRA_CA_CERTS` when set) only; no Google token                                                                                                                                                                                                                                                                                                                           |
+| `mlx_logins`  | by the Chat or Work agent, per session, while "Agents can ask to sign in" is on                                                                                                                                                                                                                                                                                                                                 | —                                                              | —                                                   | `MLX_LOGINS_ENDPOINT` and per-session `MLX_LOGINS_KEY` only; no 1Password secret or reference                                                                                                                                                                                                                                                                                                                                              |
 | Work agent | first Work send, on demand                                                                                                                                                                                                                                                                                                                                                                                      | an empty app folder; each session in the folder the user chose | the real `HOME` / `~/.mlx-agent` (always set)       | the Control Panel's own, minus the app's internals, grok-build's `GROK_AUTH_PATH` / `GROK_CONFIG_PATH`, and every provider API key variable (keys stay inside `mlx_web`); the login shell's `PATH` first                                                                                                                                                                                                                                    |
 | `gh`       | the sign-in check (`gh --version`, `gh auth status`, then `gh auth token` when signed in): Settings, Integrations, and a conversation's first link lookup when no sign-in state is kept; at most once per 30 minutes (1 minute after a failed check), and again when gh's `hosts.yml` changes, after a 401, or on Recheck. No `gh` runs per link: the lookups are HTTPS requests from the Control Panel (below) | the Control Panel's own; not read                              | the real `HOME` / none                              | built from nothing: `HOME`, `USER`, `LOGNAME`, `TMPDIR`, the login shell's `PATH` first, `XDG_CONFIG_HOME` / `GH_CONFIG_DIR` and the proxy and CA variables when the app's own environment has them, `LC_ALL=C`, `NO_COLOR`, `GH_PROMPT_DISABLED`, both `GH_NO_…UPDATE_NOTIFIER`, `GH_TELEMETRY=false`; no `GH_TOKEN` / `GITHUB_TOKEN`, no provider key; no shell, stdin closed, own process group, killed at its deadline (3 s, 10 s, 5 s) |
 | `op`       | `op account list --format json` (asks for no approval), when the 1Password row shows the account name field; at most once per 5 minutes, and again after Check again                                                                                                                                                                                                                                            | the Control Panel's own; not read                              | the real `HOME` / none                              | built from nothing: `HOME`, `USER`, `LOGNAME`, `TMPDIR`, `XDG_CONFIG_HOME` / `OP_CONFIG_DIR` when set, the login shell's `PATH` first, `LC_ALL=C`, `NO_COLOR`; no `OP_SERVICE_ACCOUNT_TOKEN` / `OP_CONNECT_*`; no shell, stdin closed, own process group, killed after 5 s. Only each account's sign-in address and account UUID are kept; the email and user UUID are dropped at the parse                                                 |
@@ -125,16 +130,21 @@ user asks (the agent gives both stops the same text), and that a finished subage
 not with a message. When a Work session has `mlx_web`, `workSessionParams` appends `webWorkRules` (use
 `mlx_web__web_search` / `mlx_web__web_fetch` rather than `curl`, `wget` or a web CLI, respect the address ledger, treat
 results as untrusted data, cite sources with `[1], [2]` and a Sources list, and follow the mail-read prompt when Gmail
-is connected). `chat-work-workflow-real-agent.test.ts` checks that a helper's system prompt holds the block.
+is connected). In the desktop app it appends `browserWorkRules` (pointing at the installed `portato-browser`
+`browser-tools` skill, the check-in-the-browser workflow, 1Password/agent-tab separation, and mail-read gating); when
+Gmail or sign-in tools are on, it appends `gmailWorkRules` and `loginsWorkRules` as well. `chat-work-workflow-real-agent.test.ts` checks that a helper's system prompt holds the block.
 
 Work asks before every shell command. On its own the agent runs a built-in safe list (`ls`, `cat`, `echo`, `grep`,
 `head`, read-only `git`, a bare `touch` or `mkdir`, …) with no permission request. So the app writes a guard plugin of
 its own (`~/.mlx-node/chat/work-guard/plugin.json`, before every Work agent start) and sends it first in each Work
 session's `pluginDirs`; its first `PreToolUse` hook answers "ask" for every `Bash` and `monitor` call (both run a shell
-command), and its second `PreToolUse` hook (`ask-web.sh` / `ask-web.cmd`, matching `mlx_web__web_search|mlx_web__web_fetch`)
+command), its second `PreToolUse` hook (`ask-web.sh` / `ask-web.cmd`, matching `mlx_web__web_search|mlx_web__web_fetch`)
 reads the hook JSON on stdin and prints "ask" only when the calling session (or one of its subagents) is listed in
 `<work-guard>/ask-web` so saved MCP grants cannot skip Gmail web consent after a mail read while unrelated sessions stay
-silent (leaving user `PreToolUse` hooks untouched). In addition, Work gives each session's `mlx_web` server a
+silent (leaving user `PreToolUse` hooks untouched), and its third `PreToolUse` hook (`BROWSER_GUARD_MATCHER`, matching
+all nine `mlx_browser__browser_*` tools) always prints "ask" so a saved allow rule or MCP grant in `~/.mlx-agent`
+cannot skip the host's per-call single-use grant minting (without a host grant, `BrowserBroker` refuses the call with
+`consent-needed`). In addition, Work gives each session's `mlx_web` server a
 per-session fail-closed consent gate file (`MLX_WEB_GATE`: `web-ledger/work-<uuid>.gate`, 0600, storing only opaque
 SHA-256 grant digests and revoked immediately on call completion, turn end, or server loss) so `mlx_web` itself
 blocks unapproved web calls after a mail read even if the hook is skipped or fails. Its name is `mlx-work-guard-<16 random hex>`, new at every start: a folder's `.mlx-agent/config.toml`
@@ -151,7 +161,7 @@ holds. Work also sets `GROK_ACTIVE_AGENT_MESSAGES=1`, over any inherited value: 
 `send_subagent_message` tool. Chat has no subagents and does not set it. Work sets `MCP_INIT_STRATEGY=blocking`, over
 any inherited value: a turn waits up to the agent's 2 s grace for MCP servers still in their handshake, so the model is
 told they connected rather than "MCP servers currently connecting" (each host also waits for its app-managed servers,
-`mlx_web` and `mlx_gmail`, itself). In the app Work's `PATH` starts with the
+`mlx_web`, `mlx_browser`, `mlx_gmail` and `mlx_logins`, itself). In the app Work's `PATH` starts with the
 login shell's entries (above); Chat keeps its fixed `/usr/bin:/bin:/usr/sbin:/sbin`.
 
 The engine also runs with the family thinking levels (`AGENT_HOST_THINKING.levels`, server option `thinkingLevels`,
@@ -1750,8 +1760,8 @@ Every wait has one name in the code.
   sheet. On Windows, 1Password lists its passkeys only for a signed `Portato.exe`, so an unsigned review build shows
   none. No passkeys from a phone by QR code.
 - An agent's passkey card. `fill_login` answers `passkey_not_supported` for a passkey-only login.
-- Agent browsing: an agent cannot open a page, click, read it or download. `fill_login` fills only a Peek tab the
-  person opened.
+- 1Password fill in an agent tab: `mlx_logins__fill_login` fills only a Peek tab the person opened, never an
+  `mlx_browser` agent tab (agent tabs run in isolated ephemeral partitions with no frame preload).
 - Update of a saved password: built but off (`PASSWORD_UPDATE_ENABLED`) until it is checked that 1Password keeps a
   passkey and the password history through `items.put`.
 - An item link: "Open in 1Password" opens the app only.
@@ -1962,8 +1972,11 @@ rich (stale while revalidate); `unasked` under any other sign-in state turns it 
 ## Chat and Work
 
 `/chat` is one page with two modes, switched by the segmented control in its bar (`⌘⇧M`). Chat runs the bundled
-`mlx-agent` with the app's `web_search` / `web_fetch` tools (`mlx_web`) and no shell; Work runs it in a folder the user
-chooses with the same `mlx_web` tools (when configured) plus shell, files, and the user's MCP servers and hooks.
+`mlx-agent` with `mlx_web` (`web_search` / `web_fetch`), `mlx_browser` (in the desktop app), optional `mlx_gmail` and
+`mlx_logins`, and no shell; Work runs it in a folder the user chooses with the same app-managed servers (`mlx_web` when
+configured, `mlx_browser` in the desktop app, optional `mlx_gmail` and `mlx_logins`) plus shell, files, and the user's
+MCP servers and hooks. Peek (`⌥⌘B` / `Ctrl+Alt+B`) sits beside the thread for links, localhost dev servers, HTML/SVG
+previews, and agent browser tabs.
 The page is `ui/src/pages/chat.tsx` plus `ui/src/pages/chat/`.
 
 - Workflows: Work only. The Chat agent starts with `GROK_WORKFLOWS=0` (the environment beats any config file), so a
@@ -4000,6 +4013,32 @@ The page is `ui/src/pages/chat.tsx` plus `ui/src/pages/chat/`.
 - An answer to a request that is no longer open closes the card with a toast; an answer the server refuses for its
   content keeps the card and shows the server's sentence.
 
+### Browser use (`mlx_browser`)
+
+In the desktop app, Chat and Work can drive an in-app browser tab in Peek while the user watches. Browser use is always
+available in the desktop app (there is no Settings toggle), and works for typed turns, idle scheduled tasks, and
+background subagents (even while the Control Panel window is hidden).
+
+```
+Chat / Work agent ─▶ mlx_browser (stdio MCP: src/chat/browser/)
+                       │ one local socket per Control Panel run (~/.mlx-node/chat/browser/b-<hex>.sock
+                       │ or \\.\pipe\mlx-browser-<hex> on Windows), 32-byte per-session key
+                       ▼
+                   BrowserService + BrowserBroker (src/chat/browser-host/)
+                       │ checks single-use grant (toolCallId + SHA-256 args + origin + tab + ref + owner + stop gen),
+                       │ step cap (25 Chat / 50 Work), and address ledger
+                       ▼
+                   MAIN AgentTabs + CDP Driver (packages/desktop/src/main/agent-tabs/)
+                       │ drives one <webview> per conversation (max 4 live tabs) in an ephemeral in-memory partition
+                       ▼
+                   Peek agent tab (Agent bar: Take over / Hand back / Stop)
+```
+
+- **Tools (9):** `browser_open`, `browser_click`, `browser_type` (fields and dropdown/listbox picks; optional `press: "Enter" | "Tab"`), `browser_press` (14 fixed keys), `browser_snapshot` (`offset` / `find`, where `find` ignores `offset`), `browser_read` (`offset` / `find`, Markdown 12,000 chars per call), `browser_scroll` (`down` / `up`), `browser_back`, and `browser_screenshot` (listed only when the session's model takes images; helper subagents always answer `no-vision`). Work also ships the `portato-browser` skill bundle (`skills/own/portato-browser/skills/browser-tools/SKILL.md`).
+- **Consent and grants:** `decideBrowserPermission` (`src/chat/agent/permissions.ts`) allows reads (`snapshot`, `read`, `scroll`, `screenshot`) and `back` without a card; the first act (`click`, `type`, `press`) on an origin per turn asks once (Work Bypass skips that first-act card and logs a history line). Once a conversation has read Gmail with **Ask before web and browser actions** on, every `browser_open` and `browser_type` asks per call — showing the exact URL or typed text — in both Chat and Work, for both main agents and helper subagents, and in every Work permission mode including Bypass. Every allowed call mints one single-use grant in `BrowserBroker` bound to `toolCallId`, canonical argument digest, origin, tab id, ref role/name, owner, and stop generation; in Work, the guard plugin's third `PreToolUse` hook forces every `mlx_browser` call through the host so saved allow rules in `~/.mlx-agent` cannot skip grant minting.
+- **Address ledger:** `browser_open` opens only HTTPS addresses the user wrote, search results listed, or `browser_read` returned (plus `http://localhost:<port>` dev servers in Work); anything else fails `blocked`. Links listed in a snapshot are followed by clicking their `[eN]` ref.
+- **Ephemeral partitions and Peek tabs:** each conversation's agent tab attaches to an in-memory Electron session `agent-<16 hex>` (no `persist:`, cleared when the tab closes or the conversation is deleted; at most 4 agent tabs at once). Agent tabs load no 1Password frame preload (`mlx_logins__fill_login` fills only user-opened Peek tabs, never an agent tab), block file downloads and file pickers, and auto-answer JavaScript `confirm()` / `prompt()` dialogs with Cancel (even while the user has control). The agent bar under the tab toolbar offers **Take over** (pauses agent steps for up to 10 minutes while the user interacts), **Hand back** (resumes from the current page), and **Stop** (ends agent browsing for the current turn).
+
 ## Data sources
 
 All state lives on disk; SQLite is only an index.
@@ -4284,7 +4323,7 @@ One design system: Arc (`uiarc.dev`) in a desktop density.
 | `ui/src/theme/fonts.ts`             | The font settings: reading text, code and the interface, a family and a size each, in `localStorage` (`mlx-node:fonts:v1`); the non-default ones are custom properties on `<html>`                                                                                                                                                                                                                                                                                                                                                                                                              |
 | `ui/pdfjs-assets.ts`                | The pdf.js files the page loads by URL at run time: the worker, the JS JBIG2 and OpenJPEG decoders, `cmaps/`, `standard_fonts/` and the licences, copied (not bundled; the library itself joins the one SPA chunk) to `web/assets/pdfjs-<version>/` after a build and served from the package in the dev server. Under `/assets/` a missing file is a 404, not `index.html` with 200, and the version in the folder name keeps the one-year cache of `/assets/` true. No `.wasm`, sandbox, viewer or `iccs/` ships. The desktop payload check fails without the worker, as without `index.html` |
 
-Rules the tests hold (`__test__/style-rules.test.ts`, `no-regex.test.ts`, `tokens.test.ts`):
+Rules the tests hold (`__test__/style-rules.test.ts`, `tokens.test.ts`):
 
 - colors, durations and blur radii in own stylesheets come from tokens;
 - springs are named once in `arc-x/motion/motion.ts` (`motionX`: `expand`, `glide`, `morph`, `travel`, `reshape`,
@@ -4296,9 +4335,7 @@ Rules the tests hold (`__test__/style-rules.test.ts`, `no-regex.test.ts`, `token
   while the page is visible, the canvas is in view and motion is allowed, draws at most `motionX.orb.rate` times per
   second, and under `useStaticMotion()` draws one still frame;
 - `useStaticMotion()` is true under the OS reduced-motion setting and in tests (`MotionGlobalConfig.skipAnimations`):
-  every own animation then renders its end state, so tests read final text;
-- no regex anywhere in the SPA, the dev scripts or the dashboard tests; hand-written scanners live in
-  `ui/src/lib/text-scan.ts`.
+  every own animation then renders its end state, so tests read final text.
 
 Motion follows measured data only: numbers count up once and roll on change (`NumberValue`), live labels shimmer,
 charts draw in once and morph between questions. `null` stays `—` and never moves. A number counts up only when it is
@@ -4723,6 +4760,12 @@ class of bug is deleted rather than mitigated. What remains:
 - **A login value never reaches the page or the Control Panel.** A login password, a one-time code and a password
   typed or made in Peek go between the helper, MAIN and one page frame only; the page sees titles, usernames and hosts
   (see [Where values go](#where-values-go)).
+- **Agent browser tabs are isolated and fail closed on consent.** Each conversation's `mlx_browser` tab runs in its own
+  in-memory Electron partition (`agent-<hash>`, no `persist:`, cleared on close) with no 1Password frame preload,
+  blocked downloads and file pickers, and auto-Cancel dialogs. `browser_open` enforces the session address ledger
+  (plus `http://localhost:<port>` in Work). Every `mlx_browser` call requires a single-use host grant minted under its
+  `toolCallId` (backed by the Work guard's third `PreToolUse` hook), and after reading Gmail with **Ask before web
+  search** on, every `browser_open` and `browser_type` waits for user approval even in Work Bypass mode.
 - **A paired device of either scope may run this device's engine, and no more of it.** While sharing is on, an
   "Engine only" device also starts and stops the engine, reads the models, catalog and downloads, starts a catalog
   download and cancels one. It deletes no model, replaces no folder and learns no path on this disk. The whole list is

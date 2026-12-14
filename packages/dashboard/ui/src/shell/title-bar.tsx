@@ -10,7 +10,8 @@ import { titleWhileCut } from '../lib/hover-title';
 import { truncateMiddle } from '../lib/labels';
 import { hasInsetTrafficLights, isMacPlatform } from '../lib/platform';
 import { paneToggleTooltip, WEB } from '../lib/web-strings';
-import { togglePane, useAgentDriving, useWebPaneHasTabs, useWebPaneShown } from '../lib/web-view';
+import { togglePane, useAgentDrivingConvs, useWebPaneHasTabs, useWebPaneShown } from '../lib/web-view';
+import { useChatHost } from '../pages/chat/use-chat-host';
 import { PEEK_TOGGLE_CLASS, PeekLiveDot } from './agent-bar';
 import styles from './app-shell.module.css';
 import type { Crumb } from './crumbs';
@@ -38,14 +39,21 @@ export function breadcrumbItems(crumbs: readonly Crumb[]): BreadcrumbItem[] {
   });
 }
 
+/** Mounted only while Peek is hidden and an agent tab drives, so TitleBar subscribes to chat host state only then. */
+function AgentPeekDot({ convs }: { convs: readonly string[] }): ReactElement {
+  const active = useChatHost().state?.active;
+  const asking = convs.some((conv) => active?.some((item) => item.conversationId === conv && item.waiting) === true);
+  return <PeekLiveDot view={asking ? 'asking' : 'driving'} />;
+}
+
 /**
  * Peek's show and hide, at the bar's far right while the pane has tabs. While the pane is hidden and the agent drives
- * one of its tabs, a pulsing dot sits on it.
+ * or waits on one of its tabs, a pulsing dot sits on it.
  */
 function PaneToggle(): ReactElement {
   const hasTabs = useWebPaneHasTabs();
   const shown = useWebPaneShown();
-  const driving = useAgentDriving();
+  const drivingConvs = useAgentDrivingConvs();
   const still = useStaticMotion();
   const fade = { duration: motionTokens.duration.fast, ease: motionTokens.ease.standard };
   return (
@@ -62,12 +70,12 @@ function PaneToggle(): ReactElement {
             <IconButton
               className={styles.noDrag}
               label={WEB.pane.region}
-              tooltip={paneToggleTooltip(isMacPlatform())}
+              tooltip={paneToggleTooltip(shown, isMacPlatform())}
               aria-pressed={shown}
               icon={<PanelRight size={16} strokeWidth={1.75} aria-hidden />}
               onClick={togglePane}
             />
-            {driving && !shown ? <PeekLiveDot /> : null}
+            {drivingConvs.length > 0 && !shown ? <AgentPeekDot convs={drivingConvs} /> : null}
           </span>
         </motion.span>
       ) : null}

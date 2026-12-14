@@ -1,4 +1,4 @@
-import { AppWindow, Bot, Globe, PanelRightClose, Plus, Server, X } from 'lucide-react';
+import { AppWindow, Bot, Globe, Hand, PanelRight, PanelRightClose, Plus, Server, Square, X } from 'lucide-react';
 import {
   animate,
   AnimatePresence,
@@ -33,6 +33,7 @@ import { Tooltip } from '../components/arc/tooltip/tooltip';
 import { BROWSER } from '../lib/browser-strings';
 import { fill } from '../lib/chat-strings';
 import { isMacPlatform } from '../lib/platform';
+import { useRemoteSnapshot } from '../lib/remote';
 import { hostLabel } from '../lib/web-address';
 import { keyCommand, type WebCommand } from '../lib/web-commands';
 import {
@@ -46,8 +47,11 @@ import {
 import { WEB, withKeys } from '../lib/web-strings';
 import {
   activateTab,
+  agentTabAction,
+  agentTabOf,
   applyAgentTabMessage,
   closeTab,
+  dropAgentTabs,
   onAgentTab,
   onWebCommand,
   onWebPeek,
@@ -55,14 +59,17 @@ import {
   openWebView,
   setPaneShown,
   setScreenConversation,
+  showAgentTab,
   type TabMeta,
   togglePane,
   useWebPane,
   type WebPaneState,
   type WebTab,
+  webViewAvailable,
 } from '../lib/web-view';
 import { useChatHost } from '../pages/chat/use-chat-host';
 import { agentDot, agentView, type AgentView } from './agent-bar';
+import { type AppCommand, useCommands } from './commands';
 import { tabButtonId, tabPanelId, TabPage, type TabRunner } from './web-page';
 import styles from './web-pane.module.css';
 
@@ -309,6 +316,98 @@ function TabStrip({
   );
 }
 
+/** Command palette actions for Peek and the active agent browser tab. */
+export function peekCommands(input: {
+  pane: WebPaneState;
+  waiting: ReadonlySet<string>;
+  screen: string | null;
+  mac: boolean;
+}): AppCommand[] {
+  const { pane, waiting, screen, mac } = input;
+  const commands: AppCommand[] = [
+    {
+      id: 'peek:toggle',
+      label: pane.shown ? WEB.pane.hide : WEB.pane.show,
+      group: WEB.pane.region,
+      keywords: ['peek', 'browser', 'pane', 'web'],
+      shortcut: mac ? '⌥ ⌘ B' : 'Ctrl Alt B',
+      icon: pane.shown ? <PanelRightClose size={16} strokeWidth={1.75} /> : <PanelRight size={16} strokeWidth={1.75} />,
+      run: () => togglePane(),
+    },
+    {
+      id: 'peek:new-tab',
+      label: WEB.commands.newTab,
+      group: WEB.pane.region,
+      keywords: ['peek', 'browser', 'tab', 'open', 'web'],
+      icon: <Plus size={16} strokeWidth={1.75} />,
+      run: () => openEmptyTab(),
+    },
+  ];
+  if (pane.shown && pane.active !== null) {
+    const activeId = pane.active;
+    commands.push({
+      id: 'peek:close-tab',
+      label: WEB.commands.closeTab,
+      group: WEB.pane.region,
+      keywords: ['peek', 'browser', 'tab', 'close'],
+      shortcut: mac ? '⌘ W' : 'Ctrl W',
+      icon: <X size={16} strokeWidth={1.75} />,
+      run: () => closeTab(activeId),
+    });
+  }
+  const activeTab = pane.active === null ? null : (pane.tabs.find((tab) => tab.id === pane.active) ?? null);
+  const screenAgentTab = screen === null ? null : agentTabOf(screen, pane);
+  if (screenAgentTab !== null && !(pane.shown && pane.active === screenAgentTab.id)) {
+    const conv = screenAgentTab.conv;
+    commands.push({
+      id: 'peek:agent-show',
+      label: BROWSER.commands.showTab,
+      group: WEB.pane.region,
+      keywords: ['peek', 'agent', 'browser', 'tab', 'show'],
+      icon: <Bot size={16} strokeWidth={1.75} />,
+      run: () => showAgentTab(conv),
+    });
+  }
+  const targetAgentTab =
+    pane.shown && activeTab?.kind === 'agent'
+      ? activeTab
+      : (screenAgentTab ?? (activeTab?.kind === 'agent' ? activeTab : null));
+  if (targetAgentTab !== null) {
+    const targetView = agentView(pane.agents[targetAgentTab.id], waiting.has(targetAgentTab.conv));
+    if (targetView === 'driving' || targetView === 'user') {
+      const id = targetAgentTab.id;
+      const isUser = targetView === 'user';
+      commands.push({
+        id: 'peek:agent-take',
+        label: isUser ? BROWSER.commands.handBack : BROWSER.commands.takeOver,
+        description: isUser ? BROWSER.bar.handBackTip : BROWSER.bar.takeOverTip,
+        group: WEB.pane.region,
+        keywords: isUser
+          ? ['peek', 'agent', 'browser', 'hand back', 'resume']
+          : ['peek', 'agent', 'browser', 'take over', 'control'],
+        icon: <Hand size={16} strokeWidth={1.75} />,
+        run: () => {
+          if (!isUser) activateTab(id);
+          agentTabAction(id, isUser ? 'hand-back' : 'take-over');
+        },
+      });
+    }
+    if (targetView === 'driving' || targetView === 'asking' || targetView === 'user') {
+      const id = targetAgentTab.id;
+      commands.push({
+        id: 'peek:agent-stop',
+        label: BROWSER.commands.stop,
+        description: BROWSER.bar.stopTip,
+        group: WEB.pane.region,
+        keywords: ['peek', 'agent', 'browser', 'stop'],
+        icon: <Square size={14} strokeWidth={1.75} />,
+        run: () => agentTabAction(id, 'stop'),
+      });
+    }
+  }
+  return commands;
+}
+
 /** Where the focus goes when the pane hides from under it: the composer, else the page. */
 function focusMain(): void {
   const composer = document.querySelector<HTMLElement>('main [data-composer-input]');
@@ -393,13 +492,17 @@ export function WebPane({ sidebar }: { sidebar: number }): ReactElement | null {
 
   const paneState = useRef(pane);
   paneState.current = pane;
-  const run = useCallback((command: WebCommand): void => {
+  const run = useCallback((command: WebCommand, tabId?: number): void => {
     if (command === 'toggle-pane') {
       togglePane();
       return;
     }
     const state = paneState.current;
     if (!state.shown || state.active === null) return;
+    if (command === 'close' && tabId !== undefined) {
+      closeTab(tabId);
+      return;
+    }
     runners.current.get(state.active)?.(command);
   }, []);
 
@@ -408,7 +511,27 @@ export function WebPane({ sidebar }: { sidebar: number }): ReactElement | null {
   const screen = useScreenConversation();
   useEffect(() => setScreenConversation(screen), [screen]);
   useEffect(() => onAgentTab(applyAgentTabMessage), []);
+  const isRemoteControl = useRemoteSnapshot()?.active?.mode === 'remote-control';
+  useEffect(() => {
+    if (isRemoteControl) dropAgentTabs();
+  }, [isRemoteControl]);
   const waiting = useWaitingConversations();
+  const [canPeekPane, setCanPeekPane] = useState(webViewAvailable);
+  useEffect(() => {
+    if (canPeekPane) return;
+    const check = (): void => {
+      if (webViewAvailable()) setCanPeekPane(true);
+    };
+    check();
+    if (document.readyState !== 'loading') return;
+    document.addEventListener('DOMContentLoaded', check, { once: true });
+    return () => document.removeEventListener('DOMContentLoaded', check);
+  }, [canPeekPane]);
+  const commands = useMemo<AppCommand[]>(
+    () => (canPeekPane ? peekCommands({ pane, waiting, screen, mac }) : []),
+    [canPeekPane, pane, waiting, screen, mac],
+  );
+  useCommands(commands);
   useEffect(() => {
     const onKey = (event: globalThis.KeyboardEvent): void => {
       if (event.defaultPrevented || keyCommand(event, mac) !== 'toggle-pane') return;
@@ -446,6 +569,8 @@ export function WebPane({ sidebar }: { sidebar: number }): ReactElement | null {
       ref={aside}
       id={id}
       data-web-pane=""
+      data-shown={shown ? '' : undefined}
+      data-active-tab={shown && pane.active !== null ? String(pane.active) : undefined}
       data-away={hidden ? '' : undefined}
       aria-label={WEB.pane.region}
       className={styles.pane}

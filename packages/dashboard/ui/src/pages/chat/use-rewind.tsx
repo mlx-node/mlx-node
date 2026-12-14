@@ -21,8 +21,9 @@ import { mutate } from '../../lib/api';
 import { CHAT, fill } from '../../lib/chat-strings';
 import type { ChatMode, RewindEnd, RewindEndMark, RewindMode } from '../../lib/chat-types';
 import { filesWord } from '../../lib/permission-text';
-import { toast } from '../../lib/toast';
+import { toast, type ToastInput } from '../../lib/toast';
 import type { TranscriptEntry } from '../../lib/types';
+import { agentTabOf, showAgentTab, webViewAvailable } from '../../lib/web-view';
 import { historyActions, onRewindLast, rewindEndText, rewindRefusal } from './history-actions';
 import { watchConversation } from './use-conversation';
 
@@ -89,8 +90,35 @@ export function rewindDoneWords(end: Extract<RewindEnd, { outcome: 'done' }>): {
   const files = filesWord(end.restored);
   if (end.mode === 'files')
     return { toast: fill(h.doneFilesOnly, { files }), status: fill(h.statusFilesOnly, { files }) };
+  if (end.browserCloseFailed === true) {
+    if (end.restored > 0) {
+      return {
+        toast: fill(h.browserTabOpenFiles, { files }),
+        status: fill(h.statusBrowserTabOpenFiles, { files }),
+      };
+    }
+    return { toast: h.browserTabOpen, status: h.statusBrowserTabOpen };
+  }
   if (end.restored > 0) return { toast: fill(h.doneFiles, { files }), status: fill(h.statusFiles, { files }) };
   return { toast: h.done, status: h.status };
+}
+
+function rewindPartialText(end: Extract<RewindEnd, { outcome: 'partial' }>): string {
+  const h = CHAT.history;
+  const files = filesWord(end.failed.length + end.failedMore);
+  if (end.mode === 'files') return fill(h.errPartialFiles, { files });
+  return fill(end.browserCloseFailed === true ? h.errPartialBrowserTab : h.errPartial, { files });
+}
+
+function peekTabAction(conversationId: string): ToastInput['action'] {
+  if (!webViewAvailable() || agentTabOf(conversationId) === null) return undefined;
+  return {
+    label: CHAT.history.showBrowserTab,
+    onClick: (toastId: string) => {
+      showAgentTab(conversationId);
+      toast.dismiss(toastId);
+    },
+  };
 }
 
 /** A message the user typed and the agent may have run: notes, steers and the automatic `continue` are not. */
@@ -146,7 +174,7 @@ export function useRewind(options: RewindOptions): RewindControls {
     const id = was.conversationId;
     const here = now.conversationId === id;
     const h = CHAT.history;
-    const where = {
+    const where: ToastInput = {
       description: now.titleOf(id),
       ...(here
         ? {}
@@ -166,21 +194,20 @@ export function useRewind(options: RewindOptions): RewindControls {
       return;
     }
     const partial = result.outcome === 'partial';
-    const words = partial
-      ? fill(result.mode === 'files' ? h.errPartialFiles : h.errPartial, {
-          files: filesWord(result.failed.length + result.failedMore),
-        })
-      : rewindDoneWords(result).toast;
-    const say = partial ? toast.error : toast.success;
+    const warn = !partial && result.browserCloseFailed === true;
+    const words = partial ? rewindPartialText(result) : rewindDoneWords(result).toast;
+    const say = partial ? toast.error : warn ? toast.warning : toast.success;
+    const tabAction = here && warn ? peekTabAction(id) : undefined;
+    const endWhere: ToastInput = tabAction === undefined ? where : { ...where, action: tabAction };
     if (result.mode === 'files') {
-      say(words, where);
+      say(words, endWhere);
       return;
     }
     if (here && result.entry === 0) setAtStart(id);
     if (now.readDraft(id).trim() === '') {
       if (here) now.putBack(id, was.text, false);
       else now.keepText(id, was.text);
-      say(words, where);
+      say(words, endWhere);
       return;
     }
     say(words, {
@@ -365,14 +392,19 @@ export function useRewind(options: RewindOptions): RewindControls {
    * The removed message back in its conversation's box when the draft is empty, else a toast with no timeout holds it
    * (`said`: the toast's words; null says only that it holds the message).
    */
-  const refill = (id: string, text: string, said: string | null): void => {
+  const refill = (id: string, text: string, said: string | null, warn = false): void => {
     const now = opts.current;
+    const say = warn ? toast.warning : toast.success;
     if (now.readDraft(id).trim() === '') {
       now.putBack(id, text, false);
-      if (said !== null) toast.success(said);
+      if (said !== null) {
+        const action = warn ? peekTabAction(id) : undefined;
+        if (action === undefined) say(said);
+        else say(said, { action });
+      }
       return;
     }
-    const input = {
+    const input: ToastInput = {
       duration: Number.POSITIVE_INFINITY,
       action: {
         label: CHAT.history.putBack,
@@ -384,7 +416,7 @@ export function useRewind(options: RewindOptions): RewindControls {
       },
     };
     if (said === null) toast.info(CHAT.history.keptMessage, input);
-    else toast.success(said, input);
+    else say(said, input);
   };
 
   // The end rides the stream, after the cut's `sync`; a page that synced again in between finds it in the `sync`.
@@ -404,9 +436,7 @@ export function useRewind(options: RewindOptions): RewindControls {
     }
     if (result.outcome === 'partial') {
       finished.current = true;
-      const h = CHAT.history;
-      const files = filesWord(result.failed.length + result.failedMore);
-      const text = fill(result.mode === 'files' ? h.errPartialFiles : h.errPartial, { files });
+      const text = rewindPartialText(result);
       setOpen({
         ...open,
         sent: false,
@@ -434,14 +464,21 @@ export function useRewind(options: RewindOptions): RewindControls {
     finished.current = true;
     setOpen(null);
     const words = rewindDoneWords(result);
+    const warn = result.browserCloseFailed === true;
     if (result.mode === 'files') {
-      toast.success(words.toast);
+      if (warn) {
+        const action = peekTabAction(open.conversationId);
+        if (action === undefined) toast.warning(words.toast);
+        else toast.warning(words.toast, { action });
+      } else {
+        toast.success(words.toast);
+      }
       now.focusComposer();
       now.announce(words.status);
       return;
     }
     if (result.entry === 0) setAtStart(open.conversationId);
-    refill(open.conversationId, open.text, words.toast);
+    refill(open.conversationId, open.text, words.toast, warn);
     now.focusComposer();
     now.announce(words.status);
   }, [end, open, conversationId]);
