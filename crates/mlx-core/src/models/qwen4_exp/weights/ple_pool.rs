@@ -20,36 +20,42 @@ use std::time::Instant;
 use crate::moe_stream::row_io::{RawSpan, coalesce_unaligned_spans};
 use crate::utils::gguf_read::ReadAt;
 
-/// Default row width (in BF16 `u16` elements = 256 B/row) served by [`PleRowCache`].
+/// Default row width (in BF16 `u16` elements) served by [`PleRowCache`].
 pub const PLE_ROW_CACHE_WIDTH: usize = 128;
 /// Maximum row width (in BF16 `u16` elements) supported by [`PleRowCache`]
 /// (covers both Qwen4-Plus/Flash `width = 128` and Flash-Next `width = 160`
 /// up to `width = 256`).
 pub const PLE_ROW_CACHE_MAX_WIDTH: usize = 256;
+/// Default raw quantized row size in bytes (`Q8_0` at `width = 128`: `4 × 34 = 136 B`).
+pub const PLE_ROW_CACHE_DEFAULT_RAW_BYTES: usize =
+    (PLE_ROW_CACHE_WIDTH / 32) * InlinePleFormat::Q8_0.block_bytes();
+/// Maximum raw quantized row size in bytes (`Q8_0` at `width = 256`: `8 × 34 = 272 B`).
+pub const PLE_ROW_CACHE_MAX_RAW_BYTES: usize =
+    (PLE_ROW_CACHE_MAX_WIDTH / 32) * InlinePleFormat::Q8_0.block_bytes();
 /// Number of independent `RwLock` shards in [`PleRowCache`] (64 shards -> near-zero
 /// contention across 16 concurrent worker threads).
 pub const PLE_ROW_CACHE_SHARDS: usize = 64;
 /// Set associativity per shard in [`PleRowCache`] (8-way CLOCK).
 pub const PLE_ROW_CACHE_WAYS: usize = 8;
-/// Default [`PleRowCache`] payload size on `>= 32 GiB` hosts (256 MiB).
+/// Default [`PleRowCache`] memory budget on `>= 32 GiB` hosts (256 MiB).
 pub const PLE_ROW_CACHE_DEFAULT_MB: usize = 256;
-/// Default [`PleRowCache`] payload size on `>= 64 GiB` hosts (512 MiB).
+/// Default [`PleRowCache`] memory budget on `>= 64 GiB` hosts (512 MiB).
 pub const PLE_ROW_CACHE_LARGE_HOST_MB: usize = 512;
-/// Maximum unique disk-missed rows in a [`PleDecodePriority::Prefill`] batch
-/// that still populate [`PleRowCache`]. Larger cold prefill batches still probe
-/// `AnchorCache` and `PleRowCache::get`, but bypass cache inserts so they do
-/// not evict warm decode rows.
+/// Row-count threshold separating hot (`Decode`) from cold (`Prefill`)
+/// CLOCK admission on the inline lookup path. Larger `Prefill` batches still
+/// probe `AnchorCache` and [`PleRowCache`] and insert misses into empty/cold
+/// ways without evicting hot `Decode` rows.
 pub const PLE_PREFILL_CACHE_INSERT_MAX_MISSES: usize = 512;
 
 /// Scheduling and cache-admission priority for [`PlePool`] decode batches.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum PleDecodePriority {
     /// Latency-critical decode/verify step: scheduled ahead of in-flight
-    /// prefill spans and always populates [`PleRowCache`].
+    /// prefill spans and inserts misses as hot (`ref_bit = 1`) in [`PleRowCache`].
     Decode,
-    /// Prefill chunk: yields cleanly between spans when a `Decode` batch
-    /// arrives and bypasses [`PleRowCache`] writes when unique misses exceed
-    /// [`PLE_PREFILL_CACHE_INSERT_MAX_MISSES`].
+    /// Prefill chunk: yields cleanly between probe chunks and I/O spans when a
+    /// `Decode` batch arrives, and inserts misses as cold (`ref_bit = 0`) via
+    /// CLOCK-safe admission so hot `Decode` rows are preserved.
     Prefill,
 }
 
@@ -809,14 +815,16 @@ struct CacheShard {
     set_mask: usize,
     /// Target set count for lazy allocation (`ensure_allocated`).
     target_sets: usize,
-    /// Row width in BF16 `u16` elements (`payload.len() == sets.len() * 8 * row_width`).
+    /// Row width in BF16 `u16` elements.
     row_width: usize,
-    /// Flat contiguous BF16 row slab (`sets.len() * 8 * row_width` `u16` elements).
-    payload: Vec<u16>,
+    /// Raw quantized row size in bytes (`payload.len() == sets.len() * 8 * row_bytes`).
+    row_bytes: usize,
+    /// Flat contiguous raw quantized row slab (`sets.len() * 8 * row_bytes` bytes).
+    payload: Vec<u8>,
 }
 
 impl CacheShard {
-    fn new(sets_per_shard: usize, row_width: usize) -> Self {
+    fn new(sets_per_shard: usize, row_width: usize, row_bytes: usize) -> Self {
         let mut sets = Vec::with_capacity(sets_per_shard);
         for _ in 0..sets_per_shard {
             sets.push(CacheSet::new());
@@ -826,22 +834,24 @@ impl CacheShard {
         } else {
             0
         };
-        let payload = vec![0u16; sets_per_shard * PLE_ROW_CACHE_WAYS * row_width];
+        let payload = vec![0u8; sets_per_shard * PLE_ROW_CACHE_WAYS * row_bytes];
         Self {
             sets,
             set_mask,
             target_sets: sets_per_shard,
             row_width,
+            row_bytes,
             payload,
         }
     }
 
-    fn new_unallocated(target_sets: usize, row_width: usize) -> Self {
+    fn new_unallocated(target_sets: usize, row_width: usize, row_bytes: usize) -> Self {
         Self {
             sets: Vec::new(),
             set_mask: 0,
             target_sets,
             row_width,
+            row_bytes,
             payload: Vec::new(),
         }
     }
@@ -854,23 +864,21 @@ impl CacheShard {
         }
     }
 
-    fn reconfigure(&mut self, new_sets: usize, new_width: usize) {
+    fn reconfigure(&mut self, new_sets: usize, new_width: usize, new_row_bytes: usize) {
         self.target_sets = new_sets;
         self.row_width = new_width;
+        self.row_bytes = new_row_bytes;
         if !self.sets.is_empty() {
-            *self = Self::new(new_sets, new_width);
+            *self = Self::new(new_sets, new_width, new_row_bytes);
         }
     }
 
     fn resident_bytes(&self) -> usize {
-        self.payload
-            .capacity()
-            .saturating_mul(std::mem::size_of::<u16>())
-            .saturating_add(
-                self.sets
-                    .capacity()
-                    .saturating_mul(std::mem::size_of::<CacheSet>()),
-            )
+        self.payload.capacity().saturating_add(
+            self.sets
+                .capacity()
+                .saturating_mul(std::mem::size_of::<CacheSet>()),
+        )
     }
 
     fn release_counted(&mut self) -> (usize, u64, u64) {
@@ -883,8 +891,7 @@ impl CacheShard {
                 }
             }
         }
-        let evicted_bytes = occupied_rows
-            .saturating_mul(self.row_width.saturating_mul(std::mem::size_of::<u16>()) as u64);
+        let evicted_bytes = occupied_rows.saturating_mul(self.row_bytes as u64);
         self.sets = Vec::new();
         self.set_mask = 0;
         self.payload = Vec::new();
@@ -893,30 +900,35 @@ impl CacheShard {
 
     fn ensure_allocated(&mut self) {
         if self.sets.is_empty() && self.target_sets > 0 {
-            *self = Self::new(self.target_sets, self.row_width);
+            *self = Self::new(self.target_sets, self.row_width, self.row_bytes);
         }
     }
 }
 
-/// 64-shard, 8-way set-associative CLOCK slab cache for decoded BF16 PLE rows
-/// (widths `1..=PLE_ROW_CACHE_MAX_WIDTH`, including `width = 128` for
-/// Qwen4-Plus/Flash and `width = 160` for Flash-Next), keyed by `(table_id, row_id)`.
+/// 64-shard, 8-way set-associative CLOCK slab cache storing raw quantized GGUF
+/// PLE rows (`Q8_0` or `IQ4_NL`, widths `32..=PLE_ROW_CACHE_MAX_WIDTH`,
+/// including `width = 128` for Qwen4-Plus/Flash and `width = 160` for
+/// Flash-Next), keyed by `(table_id, row_id)`.
 pub struct PleRowCache {
     shards: Vec<RwLock<CacheShard>>,
-    /// Configured payload byte budget (`0` for `disabled()` or fixed-set
-    /// `with_sets_per_shard`).
+    /// Configured total byte budget including `CacheSet` metadata (`0` for
+    /// `disabled()` or fixed-set `with_sets_per_shard`).
     budget_bytes: usize,
     /// Current 8-way sets per shard (`0` when disabled).
     sets_per_shard: AtomicUsize,
     /// Active row width in BF16 `u16` elements (defaults to
     /// [`PLE_ROW_CACHE_WIDTH`], reconfigured automatically on first registration
-    /// if a table of another supported width registers).
+    /// if a table of another supported geometry registers).
     row_width: AtomicUsize,
+    /// Active raw quantized row size in bytes (defaults to
+    /// [`PLE_ROW_CACHE_DEFAULT_RAW_BYTES`], reconfigured automatically on first
+    /// registration to match the active table's quantization format and width).
+    row_bytes: AtomicUsize,
     /// Registered table identities mapping `TableIdentity -> table_id` (`1..=N`).
     tables: RwLock<Vec<TableIdentity>>,
     /// Total occupied-way CLOCK replacements and pressure-evicted rows.
     evictions: AtomicU64,
-    /// Total decoded BF16 payload bytes evicted across CLOCK replacements and `evict_to`.
+    /// Total raw quantized payload bytes evicted across CLOCK replacements and `evict_to`.
     evicted_bytes: AtomicU64,
     /// Optional shared `Store::lookup` telemetry sink for `residencyInfo()`.
     lookup_stats: Option<Arc<super::LookupStats>>,
@@ -929,34 +941,52 @@ impl PleRowCache {
         width > 0 && width <= PLE_ROW_CACHE_MAX_WIDTH
     }
 
+    /// True when `(width, format, row_bytes)` is a valid raw quantized geometry
+    /// supported by [`PleRowCache`].
     #[inline]
-    fn sets_for_budget(budget_bytes: usize, row_width: usize) -> usize {
-        let row_bytes = row_width.saturating_mul(std::mem::size_of::<u16>()).max(1);
-        let total_rows = budget_bytes / row_bytes;
-        (total_rows / (PLE_ROW_CACHE_SHARDS * PLE_ROW_CACHE_WAYS)).max(1)
+    pub const fn supports_table(width: usize, format: InlinePleFormat, row_bytes: usize) -> bool {
+        if !Self::supports_width(width) || row_bytes == 0 || row_bytes > PLE_ROW_CACHE_MAX_RAW_BYTES
+        {
+            return false;
+        }
+        match format.row_bytes_for_width(width) {
+            Some(expected) => expected == row_bytes,
+            None => false,
+        }
     }
 
-    /// Create a [`PleRowCache`] with up to `cache_mb` MiB of BF16 row payload
-    /// (`0` disables the cache with zero slab allocation). Shards allocate
-    /// lazily on first insert so unused pools or width reconfigurations
-    /// (e.g. Flash-Next `width = 160`) incur zero throwaway allocations.
+    #[inline]
+    fn sets_for_budget(budget_bytes: usize, row_bytes: usize) -> usize {
+        let bytes_per_set = PLE_ROW_CACHE_WAYS
+            .saturating_mul(row_bytes)
+            .saturating_add(std::mem::size_of::<CacheSet>())
+            .max(1);
+        (budget_bytes / bytes_per_set.saturating_mul(PLE_ROW_CACHE_SHARDS)).max(1)
+    }
+
+    /// Create a [`PleRowCache`] with up to `cache_mb` MiB of total RAM budget
+    /// (raw quantized row payload + `CacheSet` metadata; `0` disables the cache
+    /// with zero slab allocation). Shards allocate lazily on first insert so
+    /// unused pools or geometry reconfigurations (e.g. `IQ4_NL` or Flash-Next
+    /// `width = 160`) incur zero throwaway allocations.
     pub fn new(cache_mb: usize) -> Self {
         Self::new_with_stats(cache_mb, None)
     }
 
-    /// Create a [`PleRowCache`] with up to `cache_mb` MiB of BF16 row payload
+    /// Create a [`PleRowCache`] with up to `cache_mb` MiB of total RAM budget
     /// and an optional [`super::LookupStats`] telemetry sink.
     pub fn new_with_stats(cache_mb: usize, lookup_stats: Option<Arc<super::LookupStats>>) -> Self {
         if cache_mb == 0 {
             return Self::disabled();
         }
         let budget_bytes = cache_mb.saturating_mul(1024 * 1024);
-        let sets_per_shard = Self::sets_for_budget(budget_bytes, PLE_ROW_CACHE_WIDTH);
+        let sets_per_shard = Self::sets_for_budget(budget_bytes, PLE_ROW_CACHE_DEFAULT_RAW_BYTES);
         let mut shards = Vec::with_capacity(PLE_ROW_CACHE_SHARDS);
         for _ in 0..PLE_ROW_CACHE_SHARDS {
             shards.push(RwLock::new(CacheShard::new_unallocated(
                 sets_per_shard,
                 PLE_ROW_CACHE_WIDTH,
+                PLE_ROW_CACHE_DEFAULT_RAW_BYTES,
             )));
         }
         Self {
@@ -964,6 +994,7 @@ impl PleRowCache {
             budget_bytes,
             sets_per_shard: AtomicUsize::new(sets_per_shard),
             row_width: AtomicUsize::new(PLE_ROW_CACHE_WIDTH),
+            row_bytes: AtomicUsize::new(PLE_ROW_CACHE_DEFAULT_RAW_BYTES),
             tables: RwLock::new(Vec::new()),
             evictions: AtomicU64::new(0),
             evicted_bytes: AtomicU64::new(0),
@@ -977,6 +1008,7 @@ impl PleRowCache {
             budget_bytes: 0,
             sets_per_shard: AtomicUsize::new(0),
             row_width: AtomicUsize::new(0),
+            row_bytes: AtomicUsize::new(0),
             tables: RwLock::new(Vec::new()),
             evictions: AtomicU64::new(0),
             evicted_bytes: AtomicU64::new(0),
@@ -1003,6 +1035,7 @@ impl PleRowCache {
             shards.push(RwLock::new(CacheShard::new(
                 sets_per_shard,
                 PLE_ROW_CACHE_WIDTH,
+                PLE_ROW_CACHE_DEFAULT_RAW_BYTES,
             )));
         }
         Self {
@@ -1010,6 +1043,7 @@ impl PleRowCache {
             budget_bytes: 0,
             sets_per_shard: AtomicUsize::new(sets_per_shard),
             row_width: AtomicUsize::new(PLE_ROW_CACHE_WIDTH),
+            row_bytes: AtomicUsize::new(PLE_ROW_CACHE_DEFAULT_RAW_BYTES),
             tables: RwLock::new(Vec::new()),
             evictions: AtomicU64::new(0),
             evicted_bytes: AtomicU64::new(0),
@@ -1048,6 +1082,11 @@ impl PleRowCache {
     #[inline]
     pub fn row_width(&self) -> usize {
         self.row_width.load(Ordering::Acquire)
+    }
+
+    #[inline]
+    pub fn row_bytes(&self) -> usize {
+        self.row_bytes.load(Ordering::Acquire)
     }
 
     #[inline]
@@ -1098,14 +1137,14 @@ impl PleRowCache {
 
     /// Resolve or assign a non-zero `table_id` for `table`.
     ///
-    /// Returns `0` when the cache is disabled, `table.width` exceeds
-    /// [`PLE_ROW_CACHE_MAX_WIDTH`], or another table with a different width is
-    /// already registered in this cache. When registering the first table of a
-    /// different supported width (e.g. Flash-Next `width = 160`), shards are
-    /// reconfigured cleanly to match `table.width` while respecting the byte
-    /// budget.
+    /// Returns `0` when the cache is disabled, `(width, format, row_bytes)` is
+    /// unsupported by [`Self::supports_table`], or another table with a
+    /// different `(width, row_bytes)` is already registered in this cache. When
+    /// registering the first table of a different supported geometry (e.g.
+    /// `IQ4_NL` or Flash-Next `width = 160`), shards are reconfigured cleanly
+    /// to match `table` while strictly respecting `budget_bytes`.
     pub fn register_table(&self, table: &TableIdentity) -> u32 {
-        if !self.is_enabled() || !Self::supports_width(table.width) {
+        if !self.is_enabled() || !Self::supports_table(table.width, table.format, table.row_bytes) {
             return 0;
         }
         {
@@ -1121,7 +1160,7 @@ impl PleRowCache {
                 }
             }
             if let Some(first) = tables.first()
-                && first.width != table.width
+                && (first.row_bytes != table.row_bytes || first.width != table.width)
             {
                 return 0;
             }
@@ -1138,14 +1177,18 @@ impl PleRowCache {
             }
         }
         if let Some(first) = tables.first()
-            && first.width != table.width
+            && (first.row_bytes != table.row_bytes || first.width != table.width)
         {
             return 0;
         }
-        if tables.is_empty() && table.width != self.row_width.load(Ordering::Acquire) {
+        if tables.is_empty()
+            && (table.row_bytes != self.row_bytes.load(Ordering::Acquire)
+                || table.width != self.row_width.load(Ordering::Acquire))
+        {
             let new_width = table.width;
+            let new_row_bytes = table.row_bytes;
             let new_sets = if self.budget_bytes > 0 {
-                Self::sets_for_budget(self.budget_bytes, new_width)
+                Self::sets_for_budget(self.budget_bytes, new_row_bytes)
             } else {
                 self.sets_per_shard.load(Ordering::Acquire)
             };
@@ -1153,10 +1196,11 @@ impl PleRowCache {
                 shard
                     .write()
                     .unwrap_or_else(|e| e.into_inner())
-                    .reconfigure(new_sets, new_width);
+                    .reconfigure(new_sets, new_width, new_row_bytes);
             }
             self.sets_per_shard.store(new_sets, Ordering::Release);
             self.row_width.store(new_width, Ordering::Release);
+            self.row_bytes.store(new_row_bytes, Ordering::Release);
         }
         if tables.len() >= (u32::MAX as usize) - 1 {
             for shard in &self.shards {
@@ -1169,10 +1213,10 @@ impl PleRowCache {
     }
 
     /// Look up `(table_id, row_id)` under a shared shard read lock, copying
-    /// `row_width` BF16 elements directly into `dst` and setting its CLOCK
-    /// reference bit atomically on hit.
+    /// `row_bytes` raw quantized bytes directly into `dst` and setting its
+    /// CLOCK reference bit atomically on hit.
     #[inline]
-    pub fn get(&self, table_id: u32, row_id: usize, dst: &mut [u16]) -> bool {
+    pub fn get_raw(&self, table_id: u32, row_id: usize, dst: &mut [u8]) -> bool {
         if table_id == 0 || !self.is_enabled() {
             return false;
         }
@@ -1183,7 +1227,7 @@ impl PleRowCache {
         let shard = self.shards[shard_idx]
             .read()
             .unwrap_or_else(|e| e.into_inner());
-        if shard.sets.is_empty() || dst.len() != shard.row_width {
+        if shard.sets.is_empty() || dst.len() != shard.row_bytes {
             return false;
         }
         let set_idx = Self::set_index(h, shard.sets.len(), shard.set_mask);
@@ -1195,8 +1239,55 @@ impl PleRowCache {
                 if (set.ref_bits.load(Ordering::Relaxed) & bit) == 0 {
                     set.ref_bits.fetch_or(bit, Ordering::Relaxed);
                 }
-                let slot_start = (set_idx * PLE_ROW_CACHE_WAYS + w) * shard.row_width;
-                dst.copy_from_slice(&shard.payload[slot_start..slot_start + shard.row_width]);
+                let slot_start = (set_idx * PLE_ROW_CACHE_WAYS + w) * shard.row_bytes;
+                dst.copy_from_slice(&shard.payload[slot_start..slot_start + shard.row_bytes]);
+                return true;
+            }
+        }
+        false
+    }
+
+    /// Look up `(table_id, row_id)` under a shared shard read lock, decoding
+    /// the cached raw quantized bytes straight into `dst` via `format.decode_row`
+    /// and setting its CLOCK reference bit atomically on hit.
+    #[inline]
+    pub fn get_decoded(
+        &self,
+        table_id: u32,
+        row_id: usize,
+        format: InlinePleFormat,
+        dst: &mut [u16],
+    ) -> bool {
+        if table_id == 0 || !self.is_enabled() {
+            return false;
+        }
+        let Ok(row_u32) = u32::try_from(row_id) else {
+            return false;
+        };
+        let (h, shard_idx) = Self::hash_and_shard(table_id, row_u32);
+        let shard = self.shards[shard_idx]
+            .read()
+            .unwrap_or_else(|e| e.into_inner());
+        if shard.sets.is_empty()
+            || dst.len() != shard.row_width
+            || format.row_bytes_for_width(dst.len()) != Some(shard.row_bytes)
+        {
+            return false;
+        }
+        let set_idx = Self::set_index(h, shard.sets.len(), shard.set_mask);
+        let set = &shard.sets[set_idx];
+        let target = (table_id, row_u32);
+        for w in 0..PLE_ROW_CACHE_WAYS {
+            if set.keys[w] == target {
+                let bit = 1u8 << w;
+                if (set.ref_bits.load(Ordering::Relaxed) & bit) == 0 {
+                    set.ref_bits.fetch_or(bit, Ordering::Relaxed);
+                }
+                let slot_start = (set_idx * PLE_ROW_CACHE_WAYS + w) * shard.row_bytes;
+                format.decode_row(
+                    &shard.payload[slot_start..slot_start + shard.row_bytes],
+                    dst,
+                );
                 return true;
             }
         }
@@ -1226,11 +1317,28 @@ impl PleRowCache {
         set.keys.contains(&target)
     }
 
-    /// Insert one decoded BF16 row into its shard/set using 8-way CLOCK eviction,
-    /// returning the evicted row's decoded BF16 byte size if an occupied way was
-    /// replaced (`0` on update-in-place, empty-way fill, or disabled/invalid input).
+    /// Insert one raw quantized row into its shard/set using CLOCK-safe
+    /// 8-way admission, returning the evicted row's raw byte size if an
+    /// occupied way was replaced (`0` on update-in-place, empty-way fill,
+    /// all-hot cold probation skip, or disabled/invalid input).
+    ///
+    /// - `hot == true` (`Decode`): sets `ref_bit = 1` on empty fill or CLOCK
+    ///   replacement (standard 8-way CLOCK sweep clearing referenced ways on
+    ///   pass 1).
+    /// - `hot == false` (`Prefill` / `Prefetch`): always fills empty ways with
+    ///   `ref_bit = 0`; into a full set, never clears hot (`ref_bit == 1`) bits
+    ///   while scanning for a cold way, and if all 8 ways are hot (`0xFF`),
+    ///   demotes ONLY the single way at `hand` and skips insertion so `>= 7/8`
+    ///   hot `Decode` ways survive arbitrarily large cold scans without
+    ///   freezing the set permanently.
     #[inline]
-    pub(super) fn insert_raw(&self, table_id: u32, row_id: usize, src: &[u16]) -> u64 {
+    pub(super) fn insert_raw_with_ref(
+        &self,
+        table_id: u32,
+        row_id: usize,
+        src: &[u8],
+        hot: bool,
+    ) -> u64 {
         if table_id == 0 || !self.is_enabled() {
             return 0;
         }
@@ -1241,14 +1349,14 @@ impl PleRowCache {
         let mut shard = self.shards[shard_idx]
             .write()
             .unwrap_or_else(|e| e.into_inner());
-        if src.len() != shard.row_width {
+        if src.len() != shard.row_bytes {
             return 0;
         }
         shard.ensure_allocated();
         if shard.sets.is_empty() {
             return 0;
         }
-        let width = shard.row_width;
+        let row_bytes = shard.row_bytes;
         let set_idx = Self::set_index(h, shard.sets.len(), shard.set_mask);
         let target = (table_id, row_u32);
         let base = set_idx * PLE_ROW_CACHE_WAYS;
@@ -1260,8 +1368,8 @@ impl PleRowCache {
                 if k == target {
                     let bit = 1u8 << w;
                     set.ref_bits.fetch_or(bit, Ordering::Relaxed);
-                    let slot_start = (base + w) * width;
-                    shard.payload[slot_start..slot_start + width].copy_from_slice(src);
+                    let slot_start = (base + w) * row_bytes;
+                    shard.payload[slot_start..slot_start + row_bytes].copy_from_slice(src);
                     return 0;
                 }
                 if k.0 == 0 && first_empty.is_none() {
@@ -1273,9 +1381,38 @@ impl PleRowCache {
             let set = &mut shard.sets[set_idx];
             set.keys[empty_w] = target;
             let cur = set.ref_bits.load(Ordering::Relaxed);
-            set.ref_bits
-                .store(cur & !(1u8 << empty_w), Ordering::Relaxed);
+            let bit = 1u8 << empty_w;
+            let next = if hot { cur | bit } else { cur & !bit };
+            set.ref_bits.store(next, Ordering::Relaxed);
             (empty_w, 0u64)
+        } else if !hot {
+            const ALL_REF_BITS: u8 = ((1u16 << PLE_ROW_CACHE_WAYS) - 1) as u8;
+            let set = &mut shard.sets[set_idx];
+            let ref_bits = set.ref_bits.load(Ordering::Relaxed);
+            let mut hand = set.hand as usize;
+            if ref_bits == ALL_REF_BITS {
+                set.ref_bits
+                    .store(ref_bits & !(1u8 << hand), Ordering::Relaxed);
+                set.hand = ((hand + 1) & (PLE_ROW_CACHE_WAYS - 1)) as u8;
+                return 0;
+            }
+            let mut chosen = None;
+            for _ in 0..PLE_ROW_CACHE_WAYS {
+                let w = hand;
+                hand = (hand + 1) & (PLE_ROW_CACHE_WAYS - 1);
+                if (ref_bits & (1u8 << w)) == 0 {
+                    chosen = Some(w);
+                    break;
+                }
+            }
+            let Some(chosen) = chosen else {
+                return 0;
+            };
+            set.keys[chosen] = target;
+            set.ref_bits
+                .store(ref_bits & !(1u8 << chosen), Ordering::Relaxed);
+            set.hand = hand as u8;
+            (chosen, row_bytes as u64)
         } else {
             let set = &mut shard.sets[set_idx];
             let mut ref_bits = set.ref_bits.load(Ordering::Relaxed);
@@ -1291,26 +1428,31 @@ impl PleRowCache {
                 }
             };
             set.keys[chosen] = target;
-            ref_bits &= !(1u8 << chosen);
+            ref_bits |= 1u8 << chosen;
             set.ref_bits.store(ref_bits, Ordering::Relaxed);
             set.hand = hand as u8;
-            (
-                chosen,
-                width.saturating_mul(std::mem::size_of::<u16>()) as u64,
-            )
+            (chosen, row_bytes as u64)
         };
-        let slot_start = (base + victim) * width;
-        shard.payload[slot_start..slot_start + width].copy_from_slice(src);
+        let slot_start = (base + victim) * row_bytes;
+        shard.payload[slot_start..slot_start + row_bytes].copy_from_slice(src);
         evicted_bytes
     }
 
-    /// Insert one decoded BF16 row into its shard/set using 8-way CLOCK eviction.
+    /// Insert one raw quantized row into its shard/set with explicit hot/cold
+    /// CLOCK admission (`hot = true` for `Decode`, `hot = false` for `Prefill`/`Prefetch`).
     #[inline]
-    pub fn insert(&self, table_id: u32, row_id: usize, src: &[u16]) {
-        let evicted_bytes = self.insert_raw(table_id, row_id, src);
+    pub fn insert_with_ref(&self, table_id: u32, row_id: usize, src: &[u8], hot: bool) {
+        let evicted_bytes = self.insert_raw_with_ref(table_id, row_id, src, hot);
         if evicted_bytes > 0 {
             self.record_evictions(1, evicted_bytes);
         }
+    }
+
+    /// Insert one raw quantized row into its shard/set with cold (`hot = false`)
+    /// CLOCK-safe admission.
+    #[inline]
+    pub fn insert(&self, table_id: u32, row_id: usize, src: &[u8]) {
+        self.insert_with_ref(table_id, row_id, src, false);
     }
 
     /// Clear all cached rows and table registrations.
@@ -1397,14 +1539,28 @@ pub(super) const MAX_ANCHOR_CACHE_BYTES: usize = 128 * 1024;
 /// allocations per worker.
 pub const STACK_RAW_ROW_BYTES: usize = 256;
 
-/// Number of rows a worker processes per `cache_decoded` prefetch slice before
-/// re-checking whether a higher-priority urgent decode job has arrived.
-const PREFETCH_CHUNK_ROWS: usize = 4;
+/// Maximum batch size whose sort/dedup/cache-probe runs inline on the calling
+/// thread (`submit_decode_with_priority`). Larger batches offload prep,
+/// parallel 256-row cache probing, coalesced I/O, and duplicate scatter to
+/// [`PlePool`] workers via `AsyncProbe`.
+const PLE_INLINE_PROBE_MAX_ROWS: usize = 512;
 
-/// Number of rows a worker processes per page-cache-only (`!cache_decoded`)
-/// prefetch slice before returning to the work loop (reducing `PoolState` mutex
-/// traffic by 16x while still preempting immediately on urgent arrivals).
-const PREFETCH_WARM_CHUNK_ROWS: usize = 64;
+/// Unique rows probed per parallel work unit during `AsyncProbe` `PHASE_PROBE`.
+const PLE_ASYNC_PROBE_CHUNK_ROWS: usize = 256;
+
+/// Maximum recycled `Vec<u16>` output buffers retained by [`PlePool`].
+const PLE_MAX_RECYCLED_BUFS: usize = 2;
+
+/// Maximum per-buffer element capacity retained in the recycle pool (64 MiB).
+const PLE_MAX_RECYCLED_ELEMS: usize = 32 * 1024 * 1024;
+
+/// Minimum per-buffer element capacity retained in the recycle pool (8 KiB).
+const PLE_MIN_RECYCLED_ELEMS: usize = 4 * 1024;
+
+/// Number of coalesced spans a worker processes per warm-only (`!cache_decoded`)
+/// prefetch slice before returning to the work loop (preempting immediately
+/// between spans whenever an urgent decode/prefill job arrives).
+const PREFETCH_WARM_CHUNK_SPANS: usize = 4;
 
 /// Default persistent worker count (`4..=16`, clamped from host parallelism).
 pub(super) fn default_worker_count() -> usize {
@@ -1426,6 +1582,17 @@ impl InlinePleFormat {
         match self {
             Self::Iq4Nl => 18,
             Self::Q8_0 => 34,
+        }
+    }
+
+    /// Raw quantized row length in bytes for a BF16 `width` (must be non-zero
+    /// and a multiple of 32).
+    #[inline]
+    pub const fn row_bytes_for_width(self, width: usize) -> Option<usize> {
+        if width == 0 || !width.is_multiple_of(32) {
+            None
+        } else {
+            Some((width / 32) * self.block_bytes())
         }
     }
 
@@ -2238,13 +2405,52 @@ struct DecodeTask {
     first_out_slot: usize,
 }
 
+const PHASE_PREP: u8 = 0;
+const PHASE_PROBE: u8 = 1;
+const PHASE_IO: u8 = 2;
+const PHASE_DONE: u8 = 3;
+
+struct AsyncPrepData {
+    unique_rows: Vec<DecodeTask>,
+    dups: Vec<(usize, usize)>,
+    miss_buckets: Vec<Mutex<Vec<DecodeTask>>>,
+}
+
+struct AsyncIoData {
+    tasks: Vec<DecodeTask>,
+    spans: Vec<RawSpan>,
+}
+
+struct AsyncProbeState {
+    file: Arc<File>,
+    table_offset: u64,
+    table_id: u32,
+    anchor: Option<Arc<AnchorCache>>,
+    row_cache: Arc<PleRowCache>,
+    insert_hot: bool,
+    pool_shared: Weak<PoolShared>,
+    raw_ids: Mutex<Option<Vec<usize>>>,
+    prep_claimed: AtomicBool,
+    prep_data: OnceLock<AsyncPrepData>,
+    probe_chunks: AtomicUsize,
+    probe_next: AtomicUsize,
+    probe_remaining: AtomicUsize,
+    probe_hits: AtomicUsize,
+    io_data: OnceLock<AsyncIoData>,
+    io_spans_len: AtomicUsize,
+    misses: AtomicUsize,
+    phase: AtomicU8,
+    phase_mu: Mutex<()>,
+    phase_cv: Condvar,
+}
+
 enum DecodeSource {
     File {
         file: Arc<File>,
         table_offset: u64,
         table_id: u32,
         row_cache: Arc<PleRowCache>,
-        cache_inserts: bool,
+        insert_hot: bool,
         spans: Vec<RawSpan>,
     },
     Pinned {
@@ -2252,6 +2458,13 @@ enum DecodeSource {
         chunk_rows: usize,
         num_chunks: usize,
     },
+    AsyncProbe(Box<AsyncProbeState>),
+}
+
+enum JobPoll {
+    Ready(Arc<DecodeJob>),
+    WaitTransition,
+    Exhausted,
 }
 
 /// Shared state for one urgent async PLE decode batch.
@@ -2288,8 +2501,9 @@ struct DecodeJob {
 }
 
 // SAFETY: `DecodeJob` coordinates disjoint per-task writes to `out_ptr` via
-// atomic task claiming (`next_task`), completion ordering (`remaining_tasks` +
-// `done`), and exclusive reclamation via `out_owned` / `Arc` reference count.
+// atomic task claiming (`next_unit` / `probe_next`), completion ordering
+// (`remaining_units` / `probe_remaining` + `done`), and exclusive reclamation
+// via `out_owned` / `Arc` reference count.
 unsafe impl Send for DecodeJob {}
 unsafe impl Sync for DecodeJob {}
 
@@ -2324,6 +2538,54 @@ impl<'a> ActiveWorkerGuard<'a> {
 }
 
 impl DecodeJob {
+    fn poll_state(self: &Arc<Self>) -> JobPoll {
+        if self.aborted.load(Ordering::Acquire) || self.done.load(Ordering::Acquire) {
+            return JobPoll::Exhausted;
+        }
+        match &self.source {
+            DecodeSource::File { .. } | DecodeSource::Pinned { .. } => {
+                if self.next_unit.load(Ordering::Relaxed) >= self.total_units {
+                    JobPoll::Exhausted
+                } else {
+                    JobPoll::Ready(Arc::clone(self))
+                }
+            }
+            DecodeSource::AsyncProbe(state) => match state.phase.load(Ordering::Acquire) {
+                PHASE_PREP => {
+                    if !state.prep_claimed.load(Ordering::Acquire) {
+                        JobPoll::Ready(Arc::clone(self))
+                    } else {
+                        JobPoll::WaitTransition
+                    }
+                }
+                PHASE_PROBE => {
+                    let chunks = state.probe_chunks.load(Ordering::Acquire);
+                    if state.probe_next.load(Ordering::Relaxed) < chunks {
+                        JobPoll::Ready(Arc::clone(self))
+                    } else {
+                        JobPoll::WaitTransition
+                    }
+                }
+                PHASE_IO => {
+                    let spans = state.io_spans_len.load(Ordering::Acquire);
+                    if self.next_unit.load(Ordering::Relaxed) < spans {
+                        JobPoll::Ready(Arc::clone(self))
+                    } else {
+                        JobPoll::Exhausted
+                    }
+                }
+                _ => JobPoll::Exhausted,
+            },
+        }
+    }
+
+    fn notify_phase_waiters(&self) {
+        if let DecodeSource::AsyncProbe(state) = &self.source {
+            let _lock = state.phase_mu.lock().unwrap_or_else(|e| e.into_inner());
+            state.phase_cv.notify_all();
+        }
+    }
+
     fn record_error_and_wake(&self, err: io::Error) {
         let mut err_slot = self.error.lock().unwrap_or_else(|e| e.into_inner());
         if err_slot.is_none() {
@@ -2335,9 +2597,17 @@ impl DecodeJob {
         // that may be stalled in `read_exact_at`. `join()` inspects `error`
         // before taking `out_owned`, so `DecodeJob::drop` keeps `out_ptr` alive
         // until every active worker drops its `Arc<DecodeJob>`.
-        let _lock = self.done_mu.lock().unwrap_or_else(|e| e.into_inner());
-        self.done.store(true, Ordering::Release);
-        self.done_cv.notify_all();
+        {
+            let _lock = self.done_mu.lock().unwrap_or_else(|e| e.into_inner());
+            self.done.store(true, Ordering::Release);
+            self.done_cv.notify_all();
+        }
+        self.notify_phase_waiters();
+        if let DecodeSource::AsyncProbe(state) = &self.source
+            && let Some(pool_shared) = state.pool_shared.upgrade()
+        {
+            pool_shared.notify_phase_done();
+        }
     }
 }
 
@@ -2349,9 +2619,12 @@ impl Drop for ActiveWorkerGuard<'_> {
         }
         let prev = self.job.active_workers.fetch_sub(1, Ordering::AcqRel);
         if prev == 1 && self.job.aborted.load(Ordering::Acquire) {
-            let _lock = self.job.done_mu.lock().unwrap_or_else(|e| e.into_inner());
-            self.job.done.store(true, Ordering::Release);
-            self.job.done_cv.notify_all();
+            {
+                let _lock = self.job.done_mu.lock().unwrap_or_else(|e| e.into_inner());
+                self.job.done.store(true, Ordering::Release);
+                self.job.done_cv.notify_all();
+            }
+            self.job.notify_phase_waiters();
         }
     }
 }
@@ -2385,15 +2658,23 @@ impl PleDecodeHandle {
 
     /// Number of unique cache-missed rows requiring disk `pread` in this batch
     /// (`0` for ready, pinned, or 100%-cache-hit handles; `<= ids.len()`).
+    /// For `AsyncProbe` batches (`> 512` rows), returns `0` until `PHASE_PROBE`
+    /// completes; use [`Self::join_with_stats`] to read exact post-join misses.
     #[inline]
     pub fn misses(&self) -> usize {
+        if let Some(job) = &self.job
+            && let DecodeSource::AsyncProbe(state) = &job.source
+        {
+            return state.misses.load(Ordering::Acquire);
+        }
         self.misses
     }
 
-    /// Join the async decode batch, helping steal any remaining tasks inline
-    /// if workers have not finished yet (which also services 0-worker mode),
-    /// scatter any duplicate row slots, and return the contiguous BF16 buffer.
-    pub fn join(mut self) -> io::Result<Vec<u16>> {
+    /// Join the async decode batch, helping steal any remaining phases/tasks
+    /// inline with `yield_on = None`, scatter any duplicate row slots, and
+    /// return `(bf16_output, unique_disk_misses)`.
+    pub fn join_with_stats(mut self) -> io::Result<(Vec<u16>, usize)> {
+        let mut misses = self.misses;
         let mut out = if let Some(ready) = self.ready_out.take() {
             ready
         } else {
@@ -2405,7 +2686,8 @@ impl PleDecodeHandle {
             // Lock-free fast path when workers already completed the batch
             // during Layer 0 GPU compute.
             if !job.done.load(Ordering::Acquire) {
-                run_decode_job(&job, None);
+                let mut span_buf = Vec::new();
+                run_decode_job(&job, None, true, &mut span_buf);
                 if !job.done.load(Ordering::Acquire) {
                     let mut guard = job.done_mu.lock().unwrap_or_else(|e| e.into_inner());
                     while !job.done.load(Ordering::Acquire) {
@@ -2420,15 +2702,20 @@ impl PleDecodeHandle {
                 return Err(err);
             }
 
+            if let DecodeSource::AsyncProbe(state) = &job.source {
+                misses = state.misses.load(Ordering::Acquire);
+            }
+
             if !job.out_owned.swap(false, Ordering::AcqRel) {
                 return Err(io::Error::other(
                     "PLE decode output buffer ownership already taken",
                 ));
             }
             // SAFETY: `job.done == true` with `error.is_none()` means every
-            // task completed (`remaining_tasks == 0` with `AcqRel` ordering
-            // before `done.store(true, Release)`), no worker can claim further
-            // tasks or touch `out_ptr`, and we atomically claimed `out_owned`.
+            // task (and for `AsyncProbe`, duplicate scatter) completed with
+            // `AcqRel` ordering before `done.store(true, Release)`, no worker
+            // can claim further work or touch `out_ptr`, and we atomically
+            // claimed `out_owned`.
             unsafe { Vec::from_raw_parts(job.out_ptr, job.out_len, job.out_cap) }
         };
 
@@ -2437,7 +2724,14 @@ impl PleDecodeHandle {
             let dst_start = dst_slot * self.width;
             out.copy_within(src_start..src_start + self.width, dst_start);
         }
-        Ok(out)
+        Ok((out, misses))
+    }
+
+    /// Join the async decode batch, helping steal any remaining tasks inline
+    /// if workers have not finished yet (which also services 0-worker mode),
+    /// scatter any duplicate row slots, and return the contiguous BF16 buffer.
+    pub fn join(self) -> io::Result<Vec<u16>> {
+        self.join_with_stats().map(|(out, _)| out)
     }
 
     #[inline]
@@ -2454,6 +2748,12 @@ impl Drop for PleDecodeHandle {
     fn drop(&mut self) {
         if let Some(job) = self.job.take() {
             job.aborted.store(true, Ordering::Release);
+            job.notify_phase_waiters();
+            if let DecodeSource::AsyncProbe(state) = &job.source
+                && let Some(pool_shared) = state.pool_shared.upgrade()
+            {
+                pool_shared.notify_phase_done();
+            }
         }
     }
 }
@@ -2466,21 +2766,25 @@ struct PrefetchJob {
     table_id: u32,
     /// Strictly ascending unique row IDs.
     row_ids: Vec<usize>,
+    /// Coalesced unaligned spans over `row_ids` (`span.lo..span.hi` indexes
+    /// directly into `row_ids` and `out_ptr`).
+    spans: Vec<RawSpan>,
     /// True when `row_ids.len() <= MAX_ANCHOR_CACHE_ROWS` and decoded bytes
-    /// `<= MAX_ANCHOR_CACHE_BYTES`; false warms the OS page cache only via
-    /// stack `pread` with zero decoded buffer allocation.
+    /// `<= MAX_ANCHOR_CACHE_BYTES`; false warms the OS page cache and inserts
+    /// missed raw rows into [`PleRowCache`] cold ways with zero `AnchorCache`
+    /// allocation.
     cache_decoded: bool,
     out_ptr: *mut u16,
     out_len: usize,
     out_cap: usize,
     out_owned: AtomicBool,
-    next_idx: AtomicUsize,
-    remaining: AtomicUsize,
+    next_span: AtomicUsize,
+    remaining_spans: AtomicUsize,
     cancelled: AtomicBool,
     failed: AtomicBool,
 }
 
-// SAFETY: Same disjoint-index write / atomic-completion protocol as `DecodeJob`.
+// SAFETY: Same disjoint-span write / atomic-completion protocol as `DecodeJob`.
 unsafe impl Send for PrefetchJob {}
 unsafe impl Sync for PrefetchJob {}
 
@@ -2521,7 +2825,7 @@ struct PoolState {
     /// in `read_exact_at`.
     high: VecDeque<Weak<DecodeJob>>,
     /// Weak handles to normal-priority (`PleDecodePriority::Prefill`) decode
-    /// jobs, which yield between spans whenever `has_high` is set.
+    /// jobs, which yield between probe chunks and I/O spans whenever `has_high` is set.
     normal: VecDeque<Weak<DecodeJob>>,
     prefetch: Option<Arc<PrefetchJob>>,
     prefetch_gen: u64,
@@ -2530,13 +2834,14 @@ struct PoolState {
 struct PoolShared {
     state: Mutex<PoolState>,
     cv: Condvar,
+    worker_count: usize,
     /// Mirrors `!state.high.is_empty()` under `state` so workers running
     /// `normal` prefill decode spans yield immediately when a high-priority
     /// `Decode` job arrives without polling the mutex per span.
     has_high: AtomicBool,
     /// Mirrors `!state.high.is_empty() || !state.normal.is_empty()` under
-    /// `state` so background page-cache-only prefetch chunks yield immediately
-    /// when any decode or prefill job arrives without polling the mutex per row.
+    /// `state` so background prefetch spans yield immediately when any decode
+    /// or prefill job arrives without polling the mutex per span.
     has_urgent: AtomicBool,
     /// Total unique rows served from `AnchorCache` or `PleRowCache` in
     /// `submit_decode*`.
@@ -2546,6 +2851,106 @@ struct PoolShared {
     misses: AtomicU64,
     anchor_cache: RwLock<Option<Arc<AnchorCache>>>,
     row_cache: Arc<PleRowCache>,
+    recycled: Mutex<Vec<Vec<u16>>>,
+}
+
+impl PoolShared {
+    #[inline]
+    fn wake_workers(&self, units: usize) {
+        if units == 0 || self.worker_count == 0 {
+            return;
+        }
+        if units >= self.worker_count {
+            self.cv.notify_all();
+        } else {
+            for _ in 0..units {
+                self.cv.notify_one();
+            }
+        }
+    }
+
+    fn notify_phase_transition(&self, units: usize) {
+        if self.worker_count == 0 {
+            return;
+        }
+        let _lock = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        drop(_lock);
+        self.wake_workers(units);
+    }
+
+    fn notify_phase_done(&self) {
+        if self.worker_count == 0 {
+            return;
+        }
+        let wake_all = {
+            let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            let high_live = !matches!(peek_live_decode_job(&mut state.high), JobPoll::Exhausted);
+            if !high_live {
+                self.has_high.store(false, Ordering::Release);
+            }
+            let normal_live =
+                !matches!(peek_live_decode_job(&mut state.normal), JobPoll::Exhausted);
+            if !high_live && !normal_live {
+                self.has_urgent.store(false, Ordering::Release);
+            }
+            let prefetch_live = state.prefetch.as_ref().is_some_and(|pf| {
+                !pf.cancelled.load(Ordering::Acquire)
+                    && pf.next_span.load(Ordering::Relaxed) < pf.spans.len()
+            });
+            high_live || normal_live || prefetch_live
+        };
+        if wake_all {
+            self.cv.notify_all();
+        }
+    }
+
+    fn take_buf(&self, total_elems: usize) -> Vec<u16> {
+        if !(PLE_MIN_RECYCLED_ELEMS..=PLE_MAX_RECYCLED_ELEMS).contains(&total_elems) {
+            return vec![0u16; total_elems];
+        }
+        let mut recycled = self.recycled.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(pos) = recycled
+            .iter()
+            .position(|b| b.len() >= total_elems)
+            .or_else(|| recycled.iter().position(|b| b.capacity() >= total_elems))
+        {
+            let mut buf = recycled.swap_remove(pos);
+            drop(recycled);
+            if buf.len() >= total_elems {
+                buf.truncate(total_elems);
+            } else {
+                buf.resize(total_elems, 0);
+            }
+            return buf;
+        }
+        drop(recycled);
+        vec![0u16; total_elems]
+    }
+
+    fn recycle_buf(&self, buf: Vec<u16>) {
+        let cap = buf.capacity();
+        if !(PLE_MIN_RECYCLED_ELEMS..=PLE_MAX_RECYCLED_ELEMS).contains(&cap) {
+            return;
+        }
+        let mut replaced = None;
+        {
+            let mut recycled = self.recycled.lock().unwrap_or_else(|e| e.into_inner());
+            if recycled.len() < PLE_MAX_RECYCLED_BUFS {
+                recycled.push(buf);
+            } else if let Some((min_idx, min_cap)) = recycled
+                .iter()
+                .enumerate()
+                .map(|(i, b)| (i, b.capacity()))
+                .min_by_key(|&(_, c)| c)
+                && cap > min_cap
+            {
+                replaced = Some(std::mem::replace(&mut recycled[min_idx], buf));
+            } else {
+                replaced = Some(buf);
+            }
+        }
+        drop(replaced);
+    }
 }
 
 /// Persistent worker pool serving urgent PLE row decodes ahead of replaceable
@@ -2585,13 +2990,13 @@ impl PlePool {
         Self::new_with_cache_mb(worker_count, default_ple_cache_mb())
     }
 
-    /// Start a persistent pool with an explicit [`PleRowCache`] payload size in
+    /// Start a persistent pool with an explicit [`PleRowCache`] memory budget in
     /// MiB (`0` disables the slab cache).
     pub fn new_with_cache_mb(worker_count: usize, cache_mb: usize) -> io::Result<Self> {
         Self::new_with_cache_mb_and_stats(worker_count, cache_mb, None)
     }
 
-    /// Start a persistent pool with an explicit [`PleRowCache`] payload size in
+    /// Start a persistent pool with an explicit [`PleRowCache`] memory budget in
     /// MiB (`0` disables the slab cache) and an optional [`super::LookupStats`]
     /// telemetry sink.
     pub fn new_with_cache_mb_and_stats(
@@ -2615,12 +3020,14 @@ impl PlePool {
                 prefetch_gen: 0,
             }),
             cv: Condvar::new(),
+            worker_count,
             has_high: AtomicBool::new(false),
             has_urgent: AtomicBool::new(false),
             hits: AtomicU64::new(0),
             misses: AtomicU64::new(0),
             anchor_cache: RwLock::new(None),
             row_cache: Arc::new(PleRowCache::new_with_stats(cache_mb, lookup_stats)),
+            recycled: Mutex::new(Vec::with_capacity(PLE_MAX_RECYCLED_BUFS)),
         });
         // Construct `Self` before spawning so a partial spawn failure joins
         // any already-started workers cleanly via `Drop`.
@@ -2638,7 +3045,7 @@ impl PlePool {
         Ok(pool)
     }
 
-    /// Capacity of this pool's [`PleRowCache`] in decoded BF16 rows (`0` when disabled).
+    /// Capacity of this pool's [`PleRowCache`] in raw quantized rows (`0` when disabled).
     #[inline]
     pub fn row_cache_capacity_rows(&self) -> usize {
         self.shared.row_cache.capacity_rows()
@@ -2651,7 +3058,7 @@ impl PlePool {
         self.shared.row_cache.evictions()
     }
 
-    /// Total decoded BF16 bytes evicted from this pool's [`PleRowCache`].
+    /// Total raw quantized bytes evicted from this pool's [`PleRowCache`].
     #[inline]
     pub fn row_cache_evicted_bytes(&self) -> u64 {
         self.shared.row_cache.evicted_bytes()
@@ -2671,7 +3078,19 @@ impl PlePool {
         self.shared.misses.load(Ordering::Relaxed)
     }
 
-    fn enqueue_decode_job(&self, job: &Arc<DecodeJob>, priority: PleDecodePriority) {
+    /// Return a BF16 output buffer (`Vec<u16>`) to the pool's bounded recycle
+    /// cache for reuse by future PLE decode batches.
+    #[inline]
+    pub fn recycle_buf(&self, buf: Vec<u16>) {
+        self.shared.recycle_buf(buf);
+    }
+
+    fn enqueue_decode_job(
+        &self,
+        job: &Arc<DecodeJob>,
+        priority: PleDecodePriority,
+        wake_units: usize,
+    ) {
         if self.workers.is_empty() {
             return;
         }
@@ -2693,41 +3112,80 @@ impl PlePool {
             }
         }
         drop(state);
-        self.shared.cv.notify_all();
+        self.shared.wake_workers(wake_units);
     }
 
     /// Register `table` in the pool's [`PleRowCache`] (`0` if disabled or
-    /// incompatible width).
+    /// incompatible geometry).
     #[inline]
     pub fn register_row_cache_table(&self, table: &TableIdentity) -> u32 {
         self.shared.row_cache.register_table(table)
     }
 
-    /// Look up one row in the pool's [`PleRowCache`].
+    /// Look up one raw quantized row in the pool's [`PleRowCache`].
     #[inline]
-    pub fn row_cache_get(&self, table_id: u32, row_id: usize, dst: &mut [u16]) -> bool {
-        self.shared.row_cache.get(table_id, row_id, dst)
+    pub fn row_cache_get_raw(&self, table_id: u32, row_id: usize, dst: &mut [u8]) -> bool {
+        self.shared.row_cache.get_raw(table_id, row_id, dst)
     }
 
-    /// Insert one decoded BF16 row into the pool's [`PleRowCache`].
+    /// Look up one row in the pool's [`PleRowCache`] and decode it into BF16 `dst`.
     #[inline]
-    pub fn row_cache_insert(&self, table_id: u32, row_id: usize, src: &[u16]) {
+    pub fn row_cache_get_decoded(
+        &self,
+        table_id: u32,
+        row_id: usize,
+        format: InlinePleFormat,
+        dst: &mut [u16],
+    ) -> bool {
+        self.shared
+            .row_cache
+            .get_decoded(table_id, row_id, format, dst)
+    }
+
+    /// Insert one raw quantized row into the pool's [`PleRowCache`] with explicit
+    /// hot/cold CLOCK admission.
+    #[inline]
+    pub fn row_cache_insert_with_ref(&self, table_id: u32, row_id: usize, src: &[u8], hot: bool) {
+        self.shared
+            .row_cache
+            .insert_with_ref(table_id, row_id, src, hot);
+    }
+
+    /// Insert one raw quantized row into the pool's [`PleRowCache`] with cold
+    /// (`hot = false`) CLOCK-safe admission.
+    #[inline]
+    pub fn row_cache_insert(&self, table_id: u32, row_id: usize, src: &[u8]) {
         self.shared.row_cache.insert(table_id, row_id, src);
     }
 
     /// Release cached PLE rows under memory pressure down to `target_bytes`
-    /// (`0` frees all [`PleRowCache`] slabs and drops the [`AnchorCache`]).
+    /// (`0` frees all [`PleRowCache`] slabs, drops [`AnchorCache`], and drains
+    /// recycled BF16 output buffers).
     pub fn evict_to(&self, target_bytes: usize) -> usize {
         let mut freed = self.shared.row_cache.evict_to(target_bytes);
-        if target_bytes == 0
-            && let Some(old) = self
+        if target_bytes == 0 {
+            if let Some(old) = self
                 .shared
                 .anchor_cache
                 .write()
                 .unwrap_or_else(|e| e.into_inner())
                 .take()
-        {
-            freed = freed.saturating_add(old.data.len().saturating_mul(std::mem::size_of::<u16>()));
+            {
+                freed =
+                    freed.saturating_add(old.data.len().saturating_mul(std::mem::size_of::<u16>()));
+            }
+            let drained: Vec<Vec<u16>> = {
+                let mut recycled = self
+                    .shared
+                    .recycled
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner());
+                std::mem::take(&mut *recycled)
+            };
+            for buf in drained {
+                freed =
+                    freed.saturating_add(buf.capacity().saturating_mul(std::mem::size_of::<u16>()));
+            }
         }
         freed
     }
@@ -2747,10 +3205,12 @@ impl PlePool {
     /// `generation`. Any older in-flight prefetch is cancelled immediately.
     ///
     /// - Unique rows `<= MAX_ANCHOR_CACHE_ROWS` (512) and decoded bytes
-    ///   `<= MAX_ANCHOR_CACHE_BYTES` (128 KiB): workers decode into a bounded
-    ///   [`AnchorCache`] published on completion.
-    /// - Larger batches: workers warm the OS page cache via stack `pread` only
-    ///   with zero `AnchorCache` allocation.
+    ///   `<= MAX_ANCHOR_CACHE_BYTES` (128 KiB): workers decode coalesced spans
+    ///   into a bounded [`AnchorCache`] published on completion and populate
+    ///   [`PleRowCache`] cold ways.
+    /// - Larger batches: workers issue coalesced span reads, warming the OS
+    ///   page cache and populating [`PleRowCache`] cold ways with zero
+    ///   `AnchorCache` allocation.
     pub fn submit_prefetch(
         &self,
         generation: u64,
@@ -2768,6 +3228,19 @@ impl PlePool {
             return;
         }
 
+        let ranges: Vec<(u64, u64)> = row_ids
+            .iter()
+            .map(|&row_id| {
+                let start = table.table_offset + (row_id as u64) * (table.row_bytes as u64);
+                (start, start + table.row_bytes as u64)
+            })
+            .collect();
+        let spans = coalesce_unaligned_spans(&ranges);
+        let n_spans = spans.len();
+        if n_spans == 0 {
+            return;
+        }
+
         let decoded_elems = row_ids.len().checked_mul(table.width);
         let decoded_bytes = decoded_elems.and_then(|n| n.checked_mul(2));
         let cache_decoded = row_ids.len() <= MAX_ANCHOR_CACHE_ROWS
@@ -2781,7 +3254,6 @@ impl PlePool {
             (std::ptr::null_mut(), 0, 0, false)
         };
 
-        let n_rows = row_ids.len();
         let table_id = self.shared.row_cache.register_table(&table);
         let job = Arc::new(PrefetchJob {
             generation,
@@ -2789,13 +3261,14 @@ impl PlePool {
             table,
             table_id,
             row_ids,
+            spans,
             cache_decoded,
             out_ptr,
             out_len,
             out_cap,
             out_owned: AtomicBool::new(out_owned),
-            next_idx: AtomicUsize::new(0),
-            remaining: AtomicUsize::new(n_rows),
+            next_span: AtomicUsize::new(0),
+            remaining_spans: AtomicUsize::new(n_spans),
             cancelled: AtomicBool::new(false),
             failed: AtomicBool::new(false),
         });
@@ -2810,15 +3283,15 @@ impl PlePool {
         state.prefetch_gen = generation;
         state.prefetch = Some(job);
         drop(state);
-        self.shared.cv.notify_all();
+        self.shared.wake_workers(n_spans);
     }
 
     /// Submit an urgent async decode batch for `ids` at [`PleDecodePriority::Decode`].
     ///
-    /// Deduplicates `ids`, sorts unique misses ascending by `row_id`, serves
-    /// any hits directly from a lock-free [`AnchorCache`] snapshot or
-    /// [`PleRowCache`], and wakes the worker pool to decode only the remaining
-    /// unique rows in parallel.
+    /// Small batches (`<= 512` rows or 0-worker mode) probe `AnchorCache` and
+    /// [`PleRowCache`] inline on the calling thread for zero-wakeup 100% cache
+    /// hits. Larger batches offload sort/dedup, parallel cache probing,
+    /// coalesced I/O, and duplicate scatter to worker threads via `AsyncProbe`.
     pub fn submit_decode(
         &self,
         file: Arc<File>,
@@ -2831,12 +3304,12 @@ impl PlePool {
     /// Submit an async decode batch for `ids` with explicit [`PleDecodePriority`].
     ///
     /// - [`PleDecodePriority::Decode`] schedules into the high-priority queue
-    ///   (preempting in-flight prefill spans) and always inserts decoded misses
-    ///   into [`PleRowCache`].
+    ///   (preempting in-flight prefill chunks/spans) and inserts decoded misses
+    ///   as hot (`ref_bit = 1`) in [`PleRowCache`].
     /// - [`PleDecodePriority::Prefill`] schedules into the normal queue (yielding
-    ///   between spans when a `Decode` batch arrives) and skips [`PleRowCache`]
-    ///   writes when unique misses exceed [`PLE_PREFILL_CACHE_INSERT_MAX_MISSES`],
-    ///   while still probing `AnchorCache` and `PleRowCache::get`.
+    ///   between probe chunks and I/O spans when a `Decode` batch arrives) and
+    ///   inserts misses as cold (`ref_bit = 0`) using CLOCK-safe admission so
+    ///   warm `Decode` rows survive large cold scans.
     pub fn submit_decode_with_priority(
         &self,
         file: Arc<File>,
@@ -2848,16 +3321,83 @@ impl PlePool {
             .len()
             .checked_mul(table.width)
             .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "PLE decode overflow"))?;
-        let mut out_vec = vec![0u16; total_elems];
+        let mut out_vec = self.shared.take_buf(total_elems);
 
         let cache = self
             .anchor_cache_snapshot()
             .filter(|c| c.matches_table(&table));
         let table_id = self.shared.row_cache.register_table(&table);
         let width = table.width;
+        let insert_hot = matches!(priority, PleDecodePriority::Decode);
 
-        // Sort `(row_id, out_slot)` ascending: deduplicates without a HashMap,
-        // orders SSD/page-cache reads sequentially, and assigns strictly unique
+        // Large batches (`> 512` rows) on multi-worker pools offload sort,
+        // dedup, parallel 256-row cache probing, span coalescing, I/O, and
+        // duplicate scatter onto the worker pool so the model thread returns
+        // immediately before Layer 0 GPU work.
+        if ids.len() > PLE_INLINE_PROBE_MAX_ROWS && !self.workers.is_empty() {
+            let mut out_md = ManuallyDrop::new(out_vec);
+            let out_ptr = out_md.as_mut_ptr();
+            let out_len = out_md.len();
+            let out_cap = out_md.capacity();
+
+            let probe_state = Box::new(AsyncProbeState {
+                file,
+                table_offset: table.table_offset,
+                table_id,
+                anchor: cache,
+                row_cache: Arc::clone(&self.shared.row_cache),
+                insert_hot,
+                pool_shared: Arc::downgrade(&self.shared),
+                raw_ids: Mutex::new(Some(ids.to_vec())),
+                prep_claimed: AtomicBool::new(false),
+                prep_data: OnceLock::new(),
+                probe_chunks: AtomicUsize::new(0),
+                probe_next: AtomicUsize::new(0),
+                probe_remaining: AtomicUsize::new(0),
+                probe_hits: AtomicUsize::new(0),
+                io_data: OnceLock::new(),
+                io_spans_len: AtomicUsize::new(0),
+                misses: AtomicUsize::new(0),
+                phase: AtomicU8::new(PHASE_PREP),
+                phase_mu: Mutex::new(()),
+                phase_cv: Condvar::new(),
+            });
+
+            let job = Arc::new(DecodeJob {
+                source: DecodeSource::AsyncProbe(probe_state),
+                format: table.format,
+                width,
+                row_bytes: table.row_bytes,
+                tasks: Vec::new(),
+                total_units: 0,
+                out_ptr,
+                out_len,
+                out_cap,
+                out_owned: AtomicBool::new(true),
+                next_unit: AtomicUsize::new(0),
+                remaining_units: AtomicUsize::new(0),
+                active_workers: AtomicUsize::new(0),
+                aborted: AtomicBool::new(false),
+                done: AtomicBool::new(false),
+                done_mu: Mutex::new(()),
+                done_cv: Condvar::new(),
+                error: Mutex::new(None),
+            });
+
+            self.enqueue_decode_job(&job, priority, 1);
+
+            return Ok(PleDecodeHandle {
+                job: Some(job),
+                ready_out: None,
+                dups: Vec::new(),
+                width,
+                misses: 0,
+            });
+        }
+
+        // Inline probe path (`<= 512` rows or 0-worker mode):
+        // Sort `(row_id, out_slot)` ascending to deduplicate without a HashMap,
+        // order SSD/page-cache reads sequentially, and assign strictly unique
         // `first_out_slot` targets.
         let mut order: Vec<(usize, usize)> = ids
             .iter()
@@ -2906,9 +3446,10 @@ impl PlePool {
                     cache_idx += 1;
                     cache_hits += 1;
                 } else if table_id != 0
-                    && self.shared.row_cache.get(
+                    && self.shared.row_cache.get_decoded(
                         table_id,
                         row_id,
+                        table.format,
                         &mut out_vec[dst_start..dst_start + width],
                     )
                 {
@@ -2932,9 +3473,10 @@ impl PlePool {
                 }
                 let dst_start = out_slot * width;
                 if table_id != 0
-                    && self.shared.row_cache.get(
+                    && self.shared.row_cache.get_decoded(
                         table_id,
                         row_id,
+                        table.format,
                         &mut out_vec[dst_start..dst_start + width],
                     )
                 {
@@ -2970,10 +3512,6 @@ impl PlePool {
         self.shared
             .misses
             .fetch_add(misses as u64, Ordering::Relaxed);
-        let cache_inserts = match priority {
-            PleDecodePriority::Decode => true,
-            PleDecodePriority::Prefill => misses <= PLE_PREFILL_CACHE_INSERT_MAX_MISSES,
-        };
 
         let ranges: Vec<(u64, u64)> = tasks
             .iter()
@@ -2995,7 +3533,7 @@ impl PlePool {
                 table_offset: table.table_offset,
                 table_id,
                 row_cache: Arc::clone(&self.shared.row_cache),
-                cache_inserts,
+                insert_hot,
                 spans,
             },
             format: table.format,
@@ -3017,7 +3555,7 @@ impl PlePool {
             error: Mutex::new(None),
         });
 
-        self.enqueue_decode_job(&job, priority);
+        self.enqueue_decode_job(&job, priority, n_spans);
 
         Ok(PleDecodeHandle {
             job: Some(job),
@@ -3098,7 +3636,7 @@ impl PlePool {
             prev = Some((row_id, out_slot));
         }
 
-        let mut out_vec = vec![0u16; total_elems];
+        let mut out_vec = self.shared.take_buf(total_elems);
         if tasks.len() <= PINNED_PLE_SYNC_MAX_ROWS {
             for task in &tasks {
                 let dst =
@@ -3146,7 +3684,7 @@ impl PlePool {
             error: Mutex::new(None),
         });
 
-        self.enqueue_decode_job(&job, priority);
+        self.enqueue_decode_job(&job, priority, num_chunks);
 
         Ok(PleDecodeHandle {
             job: Some(job),
@@ -3178,24 +3716,53 @@ impl Drop for PlePool {
     }
 }
 
-fn peek_live_decode_job(queue: &mut VecDeque<Weak<DecodeJob>>) -> Option<Arc<DecodeJob>> {
-    while let Some(front) = queue.front() {
-        let Some(job) = front.upgrade() else {
-            queue.pop_front();
+#[cfg(target_os = "macos")]
+fn set_worker_qos_user_initiated() {
+    const QOS_CLASS_USER_INITIATED: std::ffi::c_uint = 0x19;
+    unsafe extern "C" {
+        fn pthread_set_qos_class_self_np(
+            qos_class: std::ffi::c_uint,
+            relative_priority: std::ffi::c_int,
+        ) -> std::ffi::c_int;
+    }
+    // SAFETY: `pthread_set_qos_class_self_np` only adjusts the calling thread's
+    // Darwin QoS class and has no pointer/memory preconditions.
+    let _ = unsafe { pthread_set_qos_class_self_np(QOS_CLASS_USER_INITIATED, 0) };
+}
+
+fn peek_live_decode_job(queue: &mut VecDeque<Weak<DecodeJob>>) -> JobPoll {
+    let mut saw_transition = false;
+    let mut i = 0usize;
+    while i < queue.len() {
+        let Some(job) = queue[i].upgrade() else {
+            queue.remove(i);
             continue;
         };
-        if job.aborted.load(Ordering::Acquire)
-            || job.next_unit.load(Ordering::Relaxed) >= job.total_units
-        {
-            queue.pop_front();
-        } else {
-            return Some(job);
+        match job.poll_state() {
+            JobPoll::Exhausted => {
+                queue.remove(i);
+            }
+            JobPoll::Ready(job) => {
+                return JobPoll::Ready(job);
+            }
+            JobPoll::WaitTransition => {
+                saw_transition = true;
+                i += 1;
+            }
         }
     }
-    None
+    if saw_transition {
+        JobPoll::WaitTransition
+    } else {
+        JobPoll::Exhausted
+    }
 }
 
 fn worker_loop(shared: Arc<PoolShared>) {
+    #[cfg(target_os = "macos")]
+    set_worker_qos_user_initiated();
+
+    let mut span_buf: Vec<u8> = Vec::new();
     loop {
         enum Work {
             High(Arc<DecodeJob>),
@@ -3209,21 +3776,40 @@ fn worker_loop(shared: Arc<PoolShared>) {
                 if state.stop {
                     return;
                 }
-                if let Some(job) = peek_live_decode_job(&mut state.high) {
-                    shared.has_high.store(true, Ordering::Release);
-                    shared.has_urgent.store(true, Ordering::Release);
-                    break Work::High(job);
+                match peek_live_decode_job(&mut state.high) {
+                    JobPoll::Ready(job) => {
+                        shared.has_high.store(true, Ordering::Release);
+                        shared.has_urgent.store(true, Ordering::Release);
+                        break Work::High(job);
+                    }
+                    JobPoll::WaitTransition => {
+                        shared.has_high.store(true, Ordering::Release);
+                        shared.has_urgent.store(true, Ordering::Release);
+                        state = shared.cv.wait(state).unwrap_or_else(|e| e.into_inner());
+                        continue;
+                    }
+                    JobPoll::Exhausted => {
+                        shared.has_high.store(false, Ordering::Release);
+                    }
                 }
-                shared.has_high.store(false, Ordering::Release);
-                if let Some(job) = peek_live_decode_job(&mut state.normal) {
-                    shared.has_urgent.store(true, Ordering::Release);
-                    break Work::Normal(job);
+                match peek_live_decode_job(&mut state.normal) {
+                    JobPoll::Ready(job) => {
+                        shared.has_urgent.store(true, Ordering::Release);
+                        break Work::Normal(job);
+                    }
+                    JobPoll::WaitTransition => {
+                        shared.has_urgent.store(true, Ordering::Release);
+                        state = shared.cv.wait(state).unwrap_or_else(|e| e.into_inner());
+                        continue;
+                    }
+                    JobPoll::Exhausted => {
+                        shared.has_urgent.store(false, Ordering::Release);
+                    }
                 }
-                shared.has_urgent.store(false, Ordering::Release);
                 // Drop finished/cancelled prefetch jobs.
                 if let Some(pf) = state.prefetch.as_ref()
                     && (pf.cancelled.load(Ordering::Acquire)
-                        || pf.next_idx.load(Ordering::Relaxed) >= pf.row_ids.len())
+                        || pf.next_span.load(Ordering::Relaxed) >= pf.spans.len())
                 {
                     state.prefetch = None;
                 }
@@ -3235,19 +3821,467 @@ fn worker_loop(shared: Arc<PoolShared>) {
         };
 
         match work {
-            Work::High(job) => run_decode_job(&job, None),
-            Work::Normal(job) => run_decode_job(&job, Some(&shared.has_high)),
-            Work::Prefetch(pf) => run_prefetch_chunk(&pf, &shared),
+            Work::High(job) => run_decode_job(&job, None, false, &mut span_buf),
+            Work::Normal(job) => run_decode_job(&job, Some(&shared.has_high), false, &mut span_buf),
+            Work::Prefetch(pf) => run_prefetch_chunk(&pf, &shared, &mut span_buf),
         }
     }
 }
 
-/// Execute coalesced span reads (or pinned RAM chunks) from `job` until all
-/// work units are claimed, `job.aborted` is set, or `yield_on` signals higher
-/// priority work. Called both by worker threads and inline by
-/// [`PleDecodeHandle::join`] (which passes `yield_on = None` so joiners never
-/// starve).
-fn run_decode_job(job: &DecodeJob, yield_on: Option<&AtomicBool>) {
+#[inline]
+fn scatter_dups_into_raw(out_ptr: *mut u16, width: usize, dups: &[(usize, usize)]) {
+    for &(dst_slot, src_slot) in dups {
+        let src_start = src_slot * width;
+        let dst_start = dst_slot * width;
+        // SAFETY: Caller guarantees exclusive ownership of `out_ptr` for the
+        // duration of scatter, every `src_slot` is initialized, `src_slot != dst_slot`,
+        // and both `[start..start + width]` lie strictly within `out_len`.
+        unsafe {
+            std::ptr::copy_nonoverlapping(out_ptr.add(src_start), out_ptr.add(dst_start), width);
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn execute_file_spans(
+    job: &DecodeJob,
+    file: &File,
+    table_offset: u64,
+    table_id: u32,
+    row_cache: &PleRowCache,
+    insert_hot: bool,
+    tasks: &[DecodeTask],
+    spans: &[RawSpan],
+    yield_on: Option<&AtomicBool>,
+    span_buf: &mut Vec<u8>,
+    on_all_spans_done: impl FnOnce(),
+) {
+    let mut stack_buf = [0u8; STACK_RAW_ROW_BYTES];
+    let mut on_all_spans_done = Some(on_all_spans_done);
+
+    loop {
+        if job.aborted.load(Ordering::Acquire) {
+            break;
+        }
+        if yield_on.is_some_and(|flag| flag.load(Ordering::Acquire)) {
+            break;
+        }
+        let span_idx = job.next_unit.fetch_add(1, Ordering::Relaxed);
+        if span_idx >= spans.len() {
+            break;
+        }
+        let span = spans[span_idx];
+        let span_len = span.len();
+        let read_buf: &mut [u8] = if span_len <= stack_buf.len() {
+            &mut stack_buf[..span_len]
+        } else {
+            if span_buf.len() < span_len {
+                span_buf.resize(span_len, 0);
+            }
+            &mut span_buf[..span_len]
+        };
+
+        match file.read_exact_at(read_buf, span.start_off) {
+            Ok(()) => {
+                let mut span_evicted_rows = 0u64;
+                let mut span_evicted_bytes = 0u64;
+                for task in &tasks[span.lo..span.hi] {
+                    if job.aborted.load(Ordering::Acquire) {
+                        if span_evicted_rows > 0 {
+                            row_cache.record_evictions(span_evicted_rows, span_evicted_bytes);
+                        }
+                        return;
+                    }
+                    let off = table_offset + (task.row_id as u64) * (job.row_bytes as u64);
+                    let rel = (off - span.start_off) as usize;
+                    let raw = &read_buf[rel..rel + job.row_bytes];
+                    // SAFETY: Every `DecodeTask` has a strictly unique
+                    // `first_out_slot`, `first_out_slot * width + width <= out_len`,
+                    // and `out_ptr` stays live until `join()` observes `done`
+                    // (after `remaining_units` reaches 0) or `DecodeJob::drop`.
+                    let dst = unsafe {
+                        std::slice::from_raw_parts_mut(
+                            job.out_ptr.add(task.first_out_slot * job.width),
+                            job.width,
+                        )
+                    };
+                    job.format.decode_row(raw, dst);
+                    if table_id != 0 {
+                        let eb =
+                            row_cache.insert_raw_with_ref(table_id, task.row_id, raw, insert_hot);
+                        if eb > 0 {
+                            span_evicted_rows += 1;
+                            span_evicted_bytes += eb;
+                        }
+                    }
+                }
+                if span_evicted_rows > 0 {
+                    row_cache.record_evictions(span_evicted_rows, span_evicted_bytes);
+                }
+                let prev = job.remaining_units.fetch_sub(1, Ordering::AcqRel);
+                if prev == 1 {
+                    if let Some(finish) = on_all_spans_done.take() {
+                        finish();
+                    }
+                    break;
+                }
+            }
+            Err(io_err) => {
+                job.record_error_and_wake(io_err);
+                break;
+            }
+        }
+    }
+}
+
+fn run_async_probe_job(
+    job: &DecodeJob,
+    state: &AsyncProbeState,
+    yield_on: Option<&AtomicBool>,
+    is_joiner: bool,
+    span_buf: &mut Vec<u8>,
+) {
+    loop {
+        if job.aborted.load(Ordering::Acquire) || job.done.load(Ordering::Acquire) {
+            return;
+        }
+        match state.phase.load(Ordering::Acquire) {
+            PHASE_PREP => {
+                if state
+                    .prep_claimed
+                    .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+                    .is_ok()
+                {
+                    let Some(raw_ids) = state
+                        .raw_ids
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .take()
+                    else {
+                        job.record_error_and_wake(io::Error::other(
+                            "PLE async probe missing row ids",
+                        ));
+                        return;
+                    };
+                    if job.aborted.load(Ordering::Acquire) {
+                        return;
+                    }
+                    let mut order: Vec<(usize, usize)> = raw_ids
+                        .into_iter()
+                        .enumerate()
+                        .map(|(slot, row_id)| (row_id, slot))
+                        .collect();
+                    order.sort_unstable();
+                    if job.aborted.load(Ordering::Acquire) {
+                        return;
+                    }
+
+                    let mut unique_rows: Vec<DecodeTask> = Vec::with_capacity(order.len());
+                    let mut dups: Vec<(usize, usize)> = Vec::new();
+                    let mut prev: Option<(usize, usize)> = None;
+                    for (row_id, out_slot) in order {
+                        if let Some((prev_row, canonical_slot)) = prev
+                            && prev_row == row_id
+                        {
+                            dups.push((out_slot, canonical_slot));
+                            continue;
+                        }
+                        unique_rows.push(DecodeTask {
+                            row_id,
+                            first_out_slot: out_slot,
+                        });
+                        prev = Some((row_id, out_slot));
+                    }
+
+                    let probe_chunks = unique_rows.len().div_ceil(PLE_ASYNC_PROBE_CHUNK_ROWS);
+                    let mut miss_buckets = Vec::with_capacity(probe_chunks);
+                    for _ in 0..probe_chunks {
+                        miss_buckets.push(Mutex::new(Vec::new()));
+                    }
+                    let _ = state.prep_data.set(AsyncPrepData {
+                        unique_rows,
+                        dups,
+                        miss_buckets,
+                    });
+                    state.probe_chunks.store(probe_chunks, Ordering::Release);
+                    state.probe_remaining.store(probe_chunks, Ordering::Release);
+                    {
+                        let _lock = state.phase_mu.lock().unwrap_or_else(|e| e.into_inner());
+                        state.phase.store(PHASE_PROBE, Ordering::Release);
+                        state.phase_cv.notify_all();
+                    }
+                    if let Some(pool_shared) = state.pool_shared.upgrade() {
+                        pool_shared.notify_phase_transition(probe_chunks);
+                    }
+                } else if is_joiner {
+                    let mut guard = state.phase_mu.lock().unwrap_or_else(|e| e.into_inner());
+                    while state.phase.load(Ordering::Acquire) == PHASE_PREP
+                        && !job.aborted.load(Ordering::Acquire)
+                        && !job.done.load(Ordering::Acquire)
+                    {
+                        guard = state
+                            .phase_cv
+                            .wait(guard)
+                            .unwrap_or_else(|e| e.into_inner());
+                    }
+                } else {
+                    return;
+                }
+            }
+            PHASE_PROBE => {
+                let Some(prep_data) = state.prep_data.get() else {
+                    return;
+                };
+                let probe_chunks = state.probe_chunks.load(Ordering::Acquire);
+                let width = job.width;
+                let mut transitioned = false;
+
+                loop {
+                    if job.aborted.load(Ordering::Acquire) {
+                        return;
+                    }
+                    if yield_on.is_some_and(|flag| flag.load(Ordering::Acquire)) {
+                        return;
+                    }
+                    let chunk_idx = state.probe_next.fetch_add(1, Ordering::Relaxed);
+                    if chunk_idx >= probe_chunks {
+                        break;
+                    }
+                    let lo = chunk_idx * PLE_ASYNC_PROBE_CHUNK_ROWS;
+                    let hi = (lo + PLE_ASYNC_PROBE_CHUNK_ROWS).min(prep_data.unique_rows.len());
+                    let chunk = &prep_data.unique_rows[lo..hi];
+                    let mut local_misses: Vec<DecodeTask> = Vec::new();
+                    let mut local_hits = 0usize;
+
+                    let active_anchor = state.anchor.as_deref().filter(|c| {
+                        let (Some(&c_first), Some(&c_last)) = (c.row_ids.first(), c.row_ids.last())
+                        else {
+                            return false;
+                        };
+                        let (Some(o_first), Some(o_last)) = (chunk.first(), chunk.last()) else {
+                            return false;
+                        };
+                        o_first.row_id <= c_last && c_first <= o_last.row_id
+                    });
+
+                    if let Some(c) = active_anchor {
+                        let cache_ids = &c.row_ids;
+                        let cache_len = cache_ids.len();
+                        let mut cache_idx = cache_ids.partition_point(|&id| id < chunk[0].row_id);
+                        for &task in chunk {
+                            if job.aborted.load(Ordering::Acquire) {
+                                return;
+                            }
+                            while cache_idx < cache_len && cache_ids[cache_idx] < task.row_id {
+                                cache_idx += 1;
+                            }
+                            // SAFETY: Every `DecodeTask` in `unique_rows` has a strictly
+                            // unique `first_out_slot`, each chunk is claimed at most once,
+                            // and `out_ptr` remains live until `done` or `DecodeJob::drop`.
+                            let dst = unsafe {
+                                std::slice::from_raw_parts_mut(
+                                    job.out_ptr.add(task.first_out_slot * width),
+                                    width,
+                                )
+                            };
+                            if cache_idx < cache_len && cache_ids[cache_idx] == task.row_id {
+                                let src_start = cache_idx * width;
+                                dst.copy_from_slice(&c.data[src_start..src_start + width]);
+                                cache_idx += 1;
+                                local_hits += 1;
+                            } else if state.table_id != 0
+                                && state.row_cache.get_decoded(
+                                    state.table_id,
+                                    task.row_id,
+                                    job.format,
+                                    dst,
+                                )
+                            {
+                                local_hits += 1;
+                            } else {
+                                local_misses.push(task);
+                            }
+                        }
+                    } else {
+                        for &task in chunk {
+                            if job.aborted.load(Ordering::Acquire) {
+                                return;
+                            }
+                            // SAFETY: Same disjoint `first_out_slot` guarantee as above.
+                            let dst = unsafe {
+                                std::slice::from_raw_parts_mut(
+                                    job.out_ptr.add(task.first_out_slot * width),
+                                    width,
+                                )
+                            };
+                            if state.table_id != 0
+                                && state.row_cache.get_decoded(
+                                    state.table_id,
+                                    task.row_id,
+                                    job.format,
+                                    dst,
+                                )
+                            {
+                                local_hits += 1;
+                            } else {
+                                local_misses.push(task);
+                            }
+                        }
+                    }
+
+                    if !local_misses.is_empty() {
+                        *prep_data.miss_buckets[chunk_idx]
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner()) = local_misses;
+                    }
+                    if local_hits > 0 {
+                        state.probe_hits.fetch_add(local_hits, Ordering::Relaxed);
+                    }
+                    let prev = state.probe_remaining.fetch_sub(1, Ordering::AcqRel);
+                    if prev == 1 {
+                        if job.aborted.load(Ordering::Acquire) {
+                            return;
+                        }
+                        let mut miss_tasks: Vec<DecodeTask> = Vec::new();
+                        for bucket in &prep_data.miss_buckets {
+                            let mut guard = bucket.lock().unwrap_or_else(|e| e.into_inner());
+                            miss_tasks.append(&mut *guard);
+                        }
+                        let total_misses = miss_tasks.len();
+                        let total_hits = state.probe_hits.load(Ordering::Relaxed);
+                        state.misses.store(total_misses, Ordering::Release);
+                        if let Some(pool_shared) = state.pool_shared.upgrade() {
+                            if total_hits > 0 {
+                                pool_shared
+                                    .hits
+                                    .fetch_add(total_hits as u64, Ordering::Relaxed);
+                            }
+                            if total_misses > 0 {
+                                pool_shared
+                                    .misses
+                                    .fetch_add(total_misses as u64, Ordering::Relaxed);
+                            }
+                        }
+                        if miss_tasks.is_empty() {
+                            if !job.aborted.load(Ordering::Acquire) {
+                                scatter_dups_into_raw(job.out_ptr, width, &prep_data.dups);
+                            }
+                            {
+                                let _lock =
+                                    state.phase_mu.lock().unwrap_or_else(|e| e.into_inner());
+                                state.phase.store(PHASE_DONE, Ordering::Release);
+                                state.phase_cv.notify_all();
+                            }
+                            {
+                                let _lock = job.done_mu.lock().unwrap_or_else(|e| e.into_inner());
+                                job.done.store(true, Ordering::Release);
+                                job.done_cv.notify_all();
+                            }
+                            if let Some(pool_shared) = state.pool_shared.upgrade() {
+                                pool_shared.notify_phase_done();
+                            }
+                            return;
+                        }
+                        let ranges: Vec<(u64, u64)> = miss_tasks
+                            .iter()
+                            .map(|t| {
+                                let start =
+                                    state.table_offset + (t.row_id as u64) * (job.row_bytes as u64);
+                                (start, start + job.row_bytes as u64)
+                            })
+                            .collect();
+                        let spans = coalesce_unaligned_spans(&ranges);
+                        let n_spans = spans.len();
+                        let _ = state.io_data.set(AsyncIoData {
+                            tasks: miss_tasks,
+                            spans,
+                        });
+                        job.remaining_units.store(n_spans, Ordering::Release);
+                        state.io_spans_len.store(n_spans, Ordering::Release);
+                        {
+                            let _lock = state.phase_mu.lock().unwrap_or_else(|e| e.into_inner());
+                            state.phase.store(PHASE_IO, Ordering::Release);
+                            state.phase_cv.notify_all();
+                        }
+                        if let Some(pool_shared) = state.pool_shared.upgrade() {
+                            pool_shared.notify_phase_transition(n_spans);
+                        }
+                        transitioned = true;
+                        break;
+                    }
+                }
+
+                if !transitioned {
+                    if is_joiner {
+                        let mut guard = state.phase_mu.lock().unwrap_or_else(|e| e.into_inner());
+                        while state.phase.load(Ordering::Acquire) == PHASE_PROBE
+                            && !job.aborted.load(Ordering::Acquire)
+                            && !job.done.load(Ordering::Acquire)
+                        {
+                            guard = state
+                                .phase_cv
+                                .wait(guard)
+                                .unwrap_or_else(|e| e.into_inner());
+                        }
+                    } else {
+                        return;
+                    }
+                }
+            }
+            PHASE_IO => {
+                let (Some(prep_data), Some(io_data)) = (state.prep_data.get(), state.io_data.get())
+                else {
+                    return;
+                };
+                execute_file_spans(
+                    job,
+                    &state.file,
+                    state.table_offset,
+                    state.table_id,
+                    &state.row_cache,
+                    state.insert_hot,
+                    &io_data.tasks,
+                    &io_data.spans,
+                    yield_on,
+                    span_buf,
+                    || {
+                        if !job.aborted.load(Ordering::Acquire) {
+                            scatter_dups_into_raw(job.out_ptr, job.width, &prep_data.dups);
+                        }
+                        {
+                            let _lock = state.phase_mu.lock().unwrap_or_else(|e| e.into_inner());
+                            state.phase.store(PHASE_DONE, Ordering::Release);
+                            state.phase_cv.notify_all();
+                        }
+                        {
+                            let _lock = job.done_mu.lock().unwrap_or_else(|e| e.into_inner());
+                            job.done.store(true, Ordering::Release);
+                            job.done_cv.notify_all();
+                        }
+                        if let Some(pool_shared) = state.pool_shared.upgrade() {
+                            pool_shared.notify_phase_done();
+                        }
+                    },
+                );
+                return;
+            }
+            _ => return,
+        }
+    }
+}
+
+/// Execute coalesced span reads (or pinned RAM chunks / async-probe phases)
+/// from `job` until all work units are claimed, `job.aborted` is set, or
+/// `yield_on` signals higher priority work. Called both by worker threads and
+/// inline by [`PleDecodeHandle::join_with_stats`] (which passes
+/// `yield_on = None, is_joiner = true` so joiners steal all phases without
+/// starving).
+fn run_decode_job(
+    job: &DecodeJob,
+    yield_on: Option<&AtomicBool>,
+    is_joiner: bool,
+    span_buf: &mut Vec<u8>,
+) {
     let _guard = ActiveWorkerGuard::enter(job);
 
     match &job.source {
@@ -3301,196 +4335,228 @@ fn run_decode_job(job: &DecodeJob, yield_on: Option<&AtomicBool>) {
             table_offset,
             table_id,
             row_cache,
-            cache_inserts,
+            insert_hot,
             spans,
         } => {
-            let mut stack_buf = [0u8; STACK_RAW_ROW_BYTES];
-            let mut span_buf: Vec<u8> = Vec::new();
-
-            loop {
-                if job.aborted.load(Ordering::Acquire) {
-                    break;
-                }
-                if yield_on.is_some_and(|flag| flag.load(Ordering::Acquire)) {
-                    break;
-                }
-                let span_idx = job.next_unit.fetch_add(1, Ordering::Relaxed);
-                if span_idx >= spans.len() {
-                    break;
-                }
-                let span = spans[span_idx];
-                let span_len = span.len();
-                let read_buf: &mut [u8] = if span_len <= stack_buf.len() {
-                    &mut stack_buf[..span_len]
-                } else {
-                    if span_buf.len() < span_len {
-                        span_buf.resize(span_len, 0);
-                    }
-                    &mut span_buf[..span_len]
-                };
-
-                match file.read_exact_at(read_buf, span.start_off) {
-                    Ok(()) => {
-                        let mut span_evicted_rows = 0u64;
-                        let mut span_evicted_bytes = 0u64;
-                        for task in &job.tasks[span.lo..span.hi] {
-                            if job.aborted.load(Ordering::Acquire) {
-                                if span_evicted_rows > 0 {
-                                    row_cache
-                                        .record_evictions(span_evicted_rows, span_evicted_bytes);
-                                }
-                                return;
-                            }
-                            let off = *table_offset + (task.row_id as u64) * (job.row_bytes as u64);
-                            let rel = (off - span.start_off) as usize;
-                            let raw = &read_buf[rel..rel + job.row_bytes];
-                            // SAFETY: Every `DecodeTask` has a strictly unique
-                            // `first_out_slot`, `first_out_slot * width + width <= out_len`,
-                            // and `out_ptr` stays live until `join()` observes `done`
-                            // (after `remaining_units` reaches 0) or `DecodeJob::drop`.
-                            let dst = unsafe {
-                                std::slice::from_raw_parts_mut(
-                                    job.out_ptr.add(task.first_out_slot * job.width),
-                                    job.width,
-                                )
-                            };
-                            job.format.decode_row(raw, dst);
-                            if *cache_inserts && *table_id != 0 {
-                                let eb = row_cache.insert_raw(*table_id, task.row_id, dst);
-                                if eb > 0 {
-                                    span_evicted_rows += 1;
-                                    span_evicted_bytes += eb;
-                                }
-                            }
-                        }
-                        if span_evicted_rows > 0 {
-                            row_cache.record_evictions(span_evicted_rows, span_evicted_bytes);
-                        }
-                        let prev = job.remaining_units.fetch_sub(1, Ordering::AcqRel);
-                        if prev == 1 {
-                            let _lock = job.done_mu.lock().unwrap_or_else(|e| e.into_inner());
-                            job.done.store(true, Ordering::Release);
-                            job.done_cv.notify_all();
-                        }
-                    }
-                    Err(io_err) => {
-                        job.record_error_and_wake(io_err);
-                        break;
-                    }
-                }
-            }
+            execute_file_spans(
+                job,
+                file,
+                *table_offset,
+                *table_id,
+                row_cache,
+                *insert_hot,
+                &job.tasks,
+                spans,
+                yield_on,
+                span_buf,
+                || {
+                    let _lock = job.done_mu.lock().unwrap_or_else(|e| e.into_inner());
+                    job.done.store(true, Ordering::Release);
+                    job.done_cv.notify_all();
+                },
+            );
+        }
+        DecodeSource::AsyncProbe(state) => {
+            run_async_probe_job(job, state, yield_on, is_joiner, span_buf);
         }
     }
 }
 
-/// Process one bounded chunk of a background [`PrefetchJob`] so urgent decode
-/// requests can preempt prefetch work promptly.
-fn run_prefetch_chunk(job: &PrefetchJob, shared: &PoolShared) {
+/// Process one bounded coalesced span slice of a background [`PrefetchJob`] so
+/// urgent decode/prefill requests can preempt prefetch work promptly.
+fn run_prefetch_chunk(job: &PrefetchJob, shared: &PoolShared, span_buf: &mut Vec<u8>) {
     let _guard = PrefetchPanicGuard { job };
-    if job.cancelled.load(Ordering::Acquire) {
+    if job.cancelled.load(Ordering::Acquire) || shared.has_urgent.load(Ordering::Acquire) {
         return;
     }
     let row_bytes = job.table.row_bytes;
     let width = job.table.width;
-
     let mut stack_buf = [0u8; STACK_RAW_ROW_BYTES];
-    let mut heap_buf = if row_bytes > stack_buf.len() {
-        vec![0u8; row_bytes]
-    } else {
-        Vec::new()
-    };
-    let raw_buf: &mut [u8] = if row_bytes <= stack_buf.len() {
-        &mut stack_buf[..row_bytes]
-    } else {
-        &mut heap_buf[..row_bytes]
-    };
 
     if !job.cache_decoded {
-        // Warm-only page-cache prefetch: process up to `PREFETCH_WARM_CHUNK_ROWS`
-        // rows without re-locking `shared.state`, claiming one index at a time
-        // AFTER checking `has_urgent` so yielding to an urgent decode never skips
-        // any unread suffix of the prefetch queue.
-        for _ in 0..PREFETCH_WARM_CHUNK_ROWS {
+        // Warm-only prefetch: issue coalesced span reads, warming the OS page
+        // cache and populating `PleRowCache` cold ways (`hot = false`), checking
+        // `cancelled || has_urgent` before every span claim so urgent requests
+        // preempt immediately without skipping any unread suffix.
+        for _ in 0..PREFETCH_WARM_CHUNK_SPANS {
             if job.cancelled.load(Ordering::Acquire) || shared.has_urgent.load(Ordering::Acquire) {
                 return;
             }
-            let idx = job.next_idx.fetch_add(1, Ordering::Relaxed);
-            if idx >= job.row_ids.len() {
+            let span_idx = job.next_span.fetch_add(1, Ordering::Relaxed);
+            if span_idx >= job.spans.len() {
                 return;
             }
-            let row_id = job.row_ids[idx];
-            if job.table_id != 0 && shared.row_cache.contains(job.table_id, row_id) {
+            let span = job.spans[span_idx];
+            let span_rows = &job.row_ids[span.lo..span.hi];
+            if job.table_id != 0
+                && span_rows
+                    .iter()
+                    .all(|&row_id| shared.row_cache.contains(job.table_id, row_id))
+            {
                 continue;
             }
-            let off = job.table.table_offset + (row_id as u64) * (row_bytes as u64);
-            if job.file.read_exact_at(raw_buf, off).is_err() {
+            let span_len = span.len();
+            let read_buf: &mut [u8] = if span_len <= stack_buf.len() {
+                &mut stack_buf[..span_len]
+            } else {
+                if span_buf.len() < span_len {
+                    span_buf.resize(span_len, 0);
+                }
+                &mut span_buf[..span_len]
+            };
+            if job.file.read_exact_at(read_buf, span.start_off).is_err() {
                 job.failed.store(true, Ordering::Release);
                 job.cancelled.store(true, Ordering::Release);
                 return;
+            }
+            if job.table_id != 0 {
+                let mut span_evicted_rows = 0u64;
+                let mut span_evicted_bytes = 0u64;
+                for &row_id in span_rows {
+                    if job.cancelled.load(Ordering::Acquire)
+                        || shared.has_urgent.load(Ordering::Acquire)
+                    {
+                        if span_evicted_rows > 0 {
+                            shared
+                                .row_cache
+                                .record_evictions(span_evicted_rows, span_evicted_bytes);
+                        }
+                        return;
+                    }
+                    if shared.row_cache.contains(job.table_id, row_id) {
+                        continue;
+                    }
+                    let off = job.table.table_offset + (row_id as u64) * (row_bytes as u64);
+                    let rel = (off - span.start_off) as usize;
+                    let raw = &read_buf[rel..rel + row_bytes];
+                    let eb = shared
+                        .row_cache
+                        .insert_raw_with_ref(job.table_id, row_id, raw, false);
+                    if eb > 0 {
+                        span_evicted_rows += 1;
+                        span_evicted_bytes += eb;
+                    }
+                }
+                if span_evicted_rows > 0 {
+                    shared
+                        .row_cache
+                        .record_evictions(span_evicted_rows, span_evicted_bytes);
+                }
             }
         }
         return;
     }
 
-    let start = job
-        .next_idx
-        .fetch_add(PREFETCH_CHUNK_ROWS, Ordering::Relaxed);
-    if start >= job.row_ids.len() {
+    let span_idx = job.next_span.fetch_add(1, Ordering::Relaxed);
+    if span_idx >= job.spans.len() {
         return;
     }
-    let end = (start + PREFETCH_CHUNK_ROWS).min(job.row_ids.len());
+    let span = job.spans[span_idx];
+    const _: () = assert!(MAX_ANCHOR_CACHE_ROWS <= 512);
+    let mut miss_bits = [0u64; 8];
+    let mut min_miss_off = u64::MAX;
+    let mut max_miss_end = 0u64;
+    let mut any_miss = false;
 
-    let mut completed = 0usize;
-    for idx in start..end {
+    for (local_i, idx) in (span.lo..span.hi).enumerate() {
         if job.cancelled.load(Ordering::Acquire) {
             return;
         }
         let row_id = job.row_ids[idx];
-        // SAFETY: Each `idx` in `0..row_ids.len()` is claimed at most once
-        // via `next_idx.fetch_add`, giving strictly disjoint slices inside
-        // `[out_ptr .. out_ptr + out_len]`.
+        // SAFETY: Each `span` covers a strictly disjoint index range
+        // `span.lo..span.hi` claimed at most once via `next_span.fetch_add(1)`.
         let dst = unsafe { std::slice::from_raw_parts_mut(job.out_ptr.add(idx * width), width) };
-        if job.table_id == 0 || !shared.row_cache.get(job.table_id, row_id, dst) {
+        if job.table_id == 0
+            || !shared
+                .row_cache
+                .get_decoded(job.table_id, row_id, job.table.format, dst)
+        {
+            miss_bits[local_i / 64] |= 1u64 << (local_i % 64);
             let off = job.table.table_offset + (row_id as u64) * (row_bytes as u64);
-            if job.file.read_exact_at(raw_buf, off).is_err() {
-                job.failed.store(true, Ordering::Release);
-                job.cancelled.store(true, Ordering::Release);
-                return;
-            }
-            job.table.format.decode_row(raw_buf, dst);
-            if job.table_id != 0 {
-                shared.row_cache.insert(job.table_id, row_id, dst);
-            }
+            min_miss_off = min_miss_off.min(off);
+            max_miss_end = max_miss_end.max(off + row_bytes as u64);
+            any_miss = true;
         }
-        completed += 1;
     }
 
-    if job.cache_decoded && completed > 0 {
-        let prev = job.remaining.fetch_sub(completed, Ordering::AcqRel);
-        if prev == completed
-            && !job.cancelled.load(Ordering::Acquire)
-            && !job.failed.load(Ordering::Acquire)
-            && job.out_owned.swap(false, Ordering::AcqRel)
-        {
-            // SAFETY: Every `idx` completed (`remaining == 0` with `AcqRel`),
-            // no worker can touch `out_ptr` again, and we claimed `out_owned`.
-            let data = unsafe { Vec::from_raw_parts(job.out_ptr, job.out_len, job.out_cap) };
-            let cache = Arc::new(AnchorCache {
-                table: job.table.clone(),
-                row_ids: job.row_ids.clone(),
-                data,
-            });
-            // Hold `state` across the generation check and `anchor_cache`
-            // publication (strict lock order `state -> anchor_cache`, never
-            // reversed) so a superseded prefetch can never overwrite a newer
-            // decoded snapshot.
-            let state = shared.state.lock().unwrap_or_else(|e| e.into_inner());
-            if !state.stop && state.prefetch_gen == job.generation {
-                *shared
-                    .anchor_cache
-                    .write()
-                    .unwrap_or_else(|e| e.into_inner()) = Some(cache);
+    if any_miss {
+        let read_len = (max_miss_end - min_miss_off) as usize;
+        let read_buf: &mut [u8] = if read_len <= stack_buf.len() {
+            &mut stack_buf[..read_len]
+        } else {
+            if span_buf.len() < read_len {
+                span_buf.resize(read_len, 0);
             }
+            &mut span_buf[..read_len]
+        };
+        if job.file.read_exact_at(read_buf, min_miss_off).is_err() {
+            job.failed.store(true, Ordering::Release);
+            job.cancelled.store(true, Ordering::Release);
+            return;
+        }
+        let mut span_evicted_rows = 0u64;
+        let mut span_evicted_bytes = 0u64;
+        for (local_i, idx) in (span.lo..span.hi).enumerate() {
+            if (miss_bits[local_i / 64] & (1u64 << (local_i % 64))) == 0 {
+                continue;
+            }
+            if job.cancelled.load(Ordering::Acquire) {
+                if span_evicted_rows > 0 {
+                    shared
+                        .row_cache
+                        .record_evictions(span_evicted_rows, span_evicted_bytes);
+                }
+                return;
+            }
+            let row_id = job.row_ids[idx];
+            let off = job.table.table_offset + (row_id as u64) * (row_bytes as u64);
+            let rel = (off - min_miss_off) as usize;
+            let raw = &read_buf[rel..rel + row_bytes];
+            // SAFETY: Same disjoint `idx` guarantee as above.
+            let dst =
+                unsafe { std::slice::from_raw_parts_mut(job.out_ptr.add(idx * width), width) };
+            job.table.format.decode_row(raw, dst);
+            if job.table_id != 0 {
+                let eb = shared
+                    .row_cache
+                    .insert_raw_with_ref(job.table_id, row_id, raw, false);
+                if eb > 0 {
+                    span_evicted_rows += 1;
+                    span_evicted_bytes += eb;
+                }
+            }
+        }
+        if span_evicted_rows > 0 {
+            shared
+                .row_cache
+                .record_evictions(span_evicted_rows, span_evicted_bytes);
+        }
+    }
+
+    let prev = job.remaining_spans.fetch_sub(1, Ordering::AcqRel);
+    if prev == 1
+        && !job.cancelled.load(Ordering::Acquire)
+        && !job.failed.load(Ordering::Acquire)
+        && job.out_owned.swap(false, Ordering::AcqRel)
+    {
+        // SAFETY: Every span completed (`remaining_spans == 0` with `AcqRel`),
+        // no worker can touch `out_ptr` again, and we claimed `out_owned`.
+        let data = unsafe { Vec::from_raw_parts(job.out_ptr, job.out_len, job.out_cap) };
+        let cache = Arc::new(AnchorCache {
+            table: job.table.clone(),
+            row_ids: job.row_ids.clone(),
+            data,
+        });
+        // Hold `state` across the generation check and `anchor_cache`
+        // publication (strict lock order `state -> anchor_cache`, never
+        // reversed) so a superseded prefetch can never overwrite a newer
+        // decoded snapshot.
+        let state = shared.state.lock().unwrap_or_else(|e| e.into_inner());
+        if !state.stop && state.prefetch_gen == job.generation {
+            *shared
+                .anchor_cache
+                .write()
+                .unwrap_or_else(|e| e.into_inner()) = Some(cache);
         }
     }
 }

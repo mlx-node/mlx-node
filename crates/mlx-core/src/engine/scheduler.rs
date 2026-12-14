@@ -943,6 +943,10 @@ pub struct StepResult {
     /// Wall of the step's prefill rows, from before the first to after the
     /// last; 0 without one.
     pub prefill_wall_micros: u64,
+    /// Host I/O wait inside the step's prefill phase (e.g. offloaded PLE
+    /// `pread`/decode, in µs), excluded from `decode_debt_ms` while keeping
+    /// `prefill_wall_micros` as true wall time for histograms/metrics.
+    pub prefill_io_wait_micros: u64,
     /// Wall of the step's decode rows; 0 without one.
     pub decode_wall_micros: u64,
 }
@@ -2766,6 +2770,7 @@ impl<P, Exclusive, Barrier> Scheduler<P, Exclusive, Barrier> {
                 executed_greedy_epilogue_batch: 0,
                 rows_alloc_evicted: 0,
                 prefill_wall_micros: 0,
+                prefill_io_wait_micros: 0,
                 decode_wall_micros: 0,
             }
         } else {
@@ -2783,8 +2788,11 @@ impl<P, Exclusive, Barrier> Scheduler<P, Exclusive, Barrier> {
         let executed_decode_batch = result.executed_decode_batch;
         let executed_greedy_epilogue_batch = result.executed_greedy_epilogue_batch;
         let rows_alloc_evicted = result.rows_alloc_evicted;
-        let (prefill_wall_micros, decode_wall_micros) =
-            (result.prefill_wall_micros, result.decode_wall_micros);
+        let (prefill_wall_micros, prefill_io_wait_micros, decode_wall_micros) = (
+            result.prefill_wall_micros,
+            result.prefill_io_wait_micros,
+            result.decode_wall_micros,
+        );
         let mut ran = result.rows.into_iter();
         let rows: Vec<RowStepResult> = plan
             .rows
@@ -2812,6 +2820,7 @@ impl<P, Exclusive, Barrier> Scheduler<P, Exclusive, Barrier> {
             executed_greedy_epilogue_batch,
             rows_alloc_evicted,
             prefill_wall_micros,
+            prefill_io_wait_micros,
             decode_wall_micros,
         };
         let blocked_rows: HashSet<SeqId> = result
@@ -3264,7 +3273,9 @@ impl<P, Exclusive, Barrier> Scheduler<P, Exclusive, Barrier> {
             }
         }
         let prefill_ran = self.observe_prefill_unit(plan, &result);
-        let prefill_wall_micros = result.prefill_wall_micros;
+        let prefill_debt_micros = result
+            .prefill_wall_micros
+            .saturating_sub(result.prefill_io_wait_micros);
         for (planned, output) in plan.rows.iter().zip(result.rows) {
             let turn = self
                 .running
@@ -3320,7 +3331,7 @@ impl<P, Exclusive, Barrier> Scheduler<P, Exclusive, Barrier> {
                     .saturating_add(output.prefill_micros);
             }
         }
-        self.settle_prefill_unit(prefill_ran, prefill_wall_micros);
+        self.settle_prefill_unit(prefill_ran, prefill_debt_micros);
         Ok(())
     }
 }

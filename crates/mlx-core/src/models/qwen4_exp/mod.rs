@@ -643,6 +643,7 @@ impl Inner {
         if let Err(error) = self.promote_store(&mut memory::admit_direct) {
             tracing::warn!("qwen4 residency: the partial store stays: {error}");
         }
+        crate::array::trim_metal_cache_on_idle();
         if !cfg!(any(test, feature = "test-hooks"))
             && !crate::accelerator::host_has_metal()
             && cuda_qwen4_fast_enabled()
@@ -1098,6 +1099,7 @@ impl ChatBackend for Inner {
         self.preserve_warm_paged_on_abort = false;
         self.preserve_warm_ssd_on_abort = None;
         self.turn_explicit_max_new_tokens = None;
+        self.decoder.clear_scheduled_chunk_ple();
         if let Some(adapter) = &mut self.decoder.paged {
             paged::drain_paged_writes_before_release(adapter);
         } else {

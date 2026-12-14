@@ -1977,25 +1977,20 @@ impl Store {
             )
         };
 
-        self.lookup
-            .lookups
-            .fetch_add(ids.len() as u64, Ordering::Relaxed);
-        let misses = handle.misses() as u64;
-        if misses > 0 {
-            self.lookup.misses.fetch_add(misses, Ordering::Relaxed);
-        }
         // Pinned lookups decode purely from RAM (sequential file bytes were
         // already charged once when `PinnedPleTable::load_from_file` ran).
-        if !is_pinned {
-            self.count_bytes_read((ids.len() as u64).saturating_mul(row_bytes as u64));
-        }
+        let bytes_read = if is_pinned {
+            0
+        } else {
+            (ids.len() as u64).saturating_mul(row_bytes as u64)
+        };
 
         Ok(Some(AsyncPleLookup {
             inner: AsyncPleLookupInner::Gguf(handle),
             rows: ids.len(),
             width,
             out_is_f16: false,
-            bytes_read: 0,
+            bytes_read,
         }))
     }
 
@@ -2032,8 +2027,23 @@ impl Store {
         match pending.inner {
             #[cfg(any(unix, windows))]
             AsyncPleLookupInner::Gguf(handle) => {
-                let out = handle.join().map_err(err)?;
-                upload_ple_u16(&out, &shape, false)
+                let (out, misses) = handle.join_with_stats().map_err(err)?;
+                self.lookup
+                    .lookups
+                    .fetch_add(pending.rows as u64, Ordering::Relaxed);
+                if misses > 0 {
+                    self.lookup
+                        .misses
+                        .fetch_add(misses as u64, Ordering::Relaxed);
+                }
+                if pending.bytes_read > 0 {
+                    self.count_bytes_read(pending.bytes_read);
+                }
+                let res = upload_ple_u16(&out, &shape, false);
+                if let Some(pool) = &self.ple_pool {
+                    pool.recycle_buf(out);
+                }
+                res
             }
             #[cfg(any(unix, windows))]
             AsyncPleLookupInner::SafeMmap(handle) => {
@@ -2127,7 +2137,7 @@ impl Store {
         }
 
         let file = self.ple_file_for(&table.path)?;
-        if super::ple_pool::PleRowCache::supports_width(table.width)
+        if super::ple_pool::PleRowCache::supports_table(table.width, table.format, table.row_bytes)
             && (self.ple_pool.is_none() || (self.ple_pool_for_pinned && !self.has_pinned_ple()))
         {
             let _ = self.ple_pool();
@@ -2142,7 +2152,7 @@ impl Store {
             .map_or(0, |p| p.register_row_cache_table(&table));
         let row_bytes = table.row_bytes;
         let shape = [ids.len() as i64, width as i64];
-        let cache_inserts = ids.len() <= super::ple_pool::PLE_PREFILL_CACHE_INSERT_MAX_MISSES;
+        let insert_hot = ids.len() <= super::ple_pool::PLE_PREFILL_CACHE_INSERT_MAX_MISSES;
 
         self.lookup
             .lookups
@@ -2170,7 +2180,7 @@ impl Store {
                 }
                 if row_cache_tid != 0
                     && let Some(p) = pool.as_deref()
-                    && p.row_cache_get(row_cache_tid, row_id, dst_slice)
+                    && p.row_cache_get_decoded(row_cache_tid, row_id, table.format, dst_slice)
                 {
                     continue;
                 }
@@ -2178,11 +2188,10 @@ impl Store {
                 let off = table.table_offset + (row_id as u64) * (row_bytes as u64);
                 file.read_exact_at(raw_buf, off).map_err(err)?;
                 table.format.decode_row(raw_buf, dst_slice);
-                if cache_inserts
-                    && row_cache_tid != 0
+                if row_cache_tid != 0
                     && let Some(p) = pool.as_deref()
                 {
-                    p.row_cache_insert(row_cache_tid, row_id, dst_slice);
+                    p.row_cache_insert_with_ref(row_cache_tid, row_id, raw_buf, insert_hot);
                 }
             }
             Ok(inline_misses)

@@ -1703,14 +1703,27 @@ inline uint32_t choose_qsa_k_splits(uint32_t total_rows,
   return splits;
 }
 
+inline mlx::core::array zero_budget_alias(const mlx::core::array &arr) {
+  mlx::core::array view(mlx::core::Shape{0}, arr.dtype(), nullptr, {});
+  view.copy_shared_buffer(arr, mlx::core::Strides{1}, arr.flags(),
+                          /*data_size=*/0, /*offset=*/0);
+  return view;
+}
+
 inline void bind_paged_qsa_pool_plane(
     mlx::core::metal::CommandEncoder &enc,
-    const array &plane,
+    const array &bound,
+    const array &raw,
     int idx) {
-  // Zero-charge pool binding (matches mlx_paged_dispatch.cpp / mlx_qwen4_prefill_ops.cpp):
-  // the KV pool is persistent across steps and indexed via block_tables, so charging
-  // its buffer size against MLX's per-CB limit triggers premature CB splits.
-  enc.set_input_array_with_budget(plane, idx, 0);
+  // Zero-charge pool binding via zero-size alias when uncopied:
+  // the persistent KV/index pool is indexed via block_tables, so using
+  // `zero_budget_alias` prevents multi-tile / dual-pipe re-bindings from
+  // triggering MLX's `restore_input_budget` on the entire pool.
+  if (bound.buffer().ptr() == raw.buffer().ptr()) {
+    enc.set_input_array(zero_budget_alias(bound), idx);
+  } else {
+    enc.set_input_array(bound, idx);
+  }
 }
 
 class Qwen4PagedQsaAttentionBatch final : public mlx::core::UnaryPrimitive {
@@ -1858,11 +1871,11 @@ public:
           p32.head_groups = hg32;
           enc.set_compute_pipeline_state(e32.pipe);
           enc.set_input_array(*bound[0], 0);
-          bind_paged_qsa_pool_plane(enc, *bound[1], 1);
-          bind_paged_qsa_pool_plane(enc, *bound[2], 2);
+          bind_paged_qsa_pool_plane(enc, *bound[1], inputs[1], 1);
+          bind_paged_qsa_pool_plane(enc, *bound[2], inputs[2], 2);
           if (is_int8_) {
-            bind_paged_qsa_pool_plane(enc, *bound[3], 3);
-            bind_paged_qsa_pool_plane(enc, *bound[4], 4);
+            bind_paged_qsa_pool_plane(enc, *bound[3], inputs[3], 3);
+            bind_paged_qsa_pool_plane(enc, *bound[4], inputs[4], 4);
           } else {
             enc.set_input_array(*bound[3], 3);
             enc.set_input_array(*bound[4], 4);
@@ -1893,11 +1906,11 @@ public:
                   .pipe;
     enc.set_compute_pipeline_state(stage1_pipe);
     enc.set_input_array(*bound[0], 0);
-    bind_paged_qsa_pool_plane(enc, *bound[1], 1);
-    bind_paged_qsa_pool_plane(enc, *bound[2], 2);
+    bind_paged_qsa_pool_plane(enc, *bound[1], inputs[1], 1);
+    bind_paged_qsa_pool_plane(enc, *bound[2], inputs[2], 2);
     if (is_int8_) {
-      bind_paged_qsa_pool_plane(enc, *bound[3], 3);
-      bind_paged_qsa_pool_plane(enc, *bound[4], 4);
+      bind_paged_qsa_pool_plane(enc, *bound[3], inputs[3], 3);
+      bind_paged_qsa_pool_plane(enc, *bound[4], inputs[4], 4);
     } else {
       enc.set_input_array(*bound[3], 3);
       enc.set_input_array(*bound[4], 4);
@@ -2386,7 +2399,7 @@ public:
             : tile_rows;
         enc.set_compute_pipeline_state(use_nax ? score_nax_pipe : score_simd_pipe);
         enc.set_input_array(bound[0], 0);
-        enc.set_input_array_with_budget(bound[1], 1, 0); // zero-charge paged plane
+        bind_paged_qsa_pool_plane(enc, bound[1], inputs[1], 1); // zero-charge paged plane
         enc.set_input_array(bound[2], 2);
         enc.set_input_array(bound[3], 3);
         enc.set_input_array(bound[4], 4);

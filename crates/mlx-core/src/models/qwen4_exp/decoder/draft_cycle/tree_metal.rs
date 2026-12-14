@@ -137,6 +137,12 @@ pub fn take_mutated_tree_gpu_sync_count() -> usize {
     TEST_MUTATED_TREE_GPU_SYNC_COUNT.with(|c| c.replace(0))
 }
 
+#[inline]
+pub(super) fn bump_mutated_tree_gpu_sync_count() {
+    #[cfg(any(test, feature = "test-hooks"))]
+    TEST_MUTATED_TREE_GPU_SYNC_COUNT.with(|c| c.set(c.get() + 1));
+}
+
 impl MetalTreeVerifyTicket {
     #[cfg(any(test, feature = "test-hooks"))]
     pub fn gdn_in_place_mutated(&self) -> bool {
@@ -371,7 +377,7 @@ fn metal_tree_env_enabled() -> bool {
 }
 
 #[inline]
-fn metal_tree_lookup_enabled() -> bool {
+pub(super) fn metal_tree_lookup_enabled() -> bool {
     #[cfg(any(test, feature = "test-hooks"))]
     {
         env_flag_default("MLX_QWEN4_TREE_LOOKUP", true)
@@ -384,7 +390,7 @@ fn metal_tree_lookup_enabled() -> bool {
 }
 
 #[inline]
-fn metal_tree_fixed_max_nodes() -> Option<usize> {
+pub(super) fn metal_tree_fixed_max_nodes() -> Option<usize> {
     #[cfg(any(test, feature = "test-hooks"))]
     {
         env_qwen4_tree_fixed_max_nodes()
@@ -985,17 +991,12 @@ impl Decoder {
             if !self.config.linear(i) {
                 continue;
             }
-            let p = format!("layers.{i}.linear_attn");
-            let g = format!("blk.{i}");
             let norm_f32 = self
-                .dense(&format!("{p}.norm.weight"), &format!("{g}.ssm_norm.weight"))
+                .gdn_norm_weight(i)
                 .and_then(|w| w.dtype())
                 .is_ok_and(|dt| dt == DType::Float32);
             let conv_f32 = self
-                .dense(
-                    &format!("{p}.conv1d.weight"),
-                    &format!("{g}.ssm_conv1d.weight"),
-                )
+                .gdn_conv1d_weight(i)
                 .and_then(|w| w.dtype())
                 .is_ok_and(|dt| dt == DType::Float32);
             if !norm_f32 || !conv_f32 {
@@ -1340,11 +1341,9 @@ impl Decoder {
                 x.clone()
             };
 
-            let (mixed, gate) = self.hyper_rows(
+            let (mixed, gate) = self.hyper_rows_attn(
                 &layer_x,
-                &format!("layers.{i}.attn_hyper_connection"),
-                &format!("blk.{i}.hc_attn"),
-                true,
+                i,
                 if has_ple { None } else { next_normed.as_ref() },
             )?;
             if !tap_layers.is_empty()
@@ -1356,19 +1355,15 @@ impl Decoder {
             }
 
             let branch = if self.config.linear(i) {
-                let p = format!("layers.{i}.linear_attn");
-                let g = format!("blk.{i}");
-                let projections = self.gdn_projections(&mixed, &p, &g)?;
+                let projections = self.gdn_projections_for_layer(&mixed, i)?;
                 let (out, tape) =
                     self.gdn_verify_tree_metal_layer(&projections, views, &mut gdn_hoisted, i)?;
                 gdn_tapes[i] = Some(tape);
-                self.linear_rows(
-                    &out,
-                    &format!("{p}.out_proj.weight"),
-                    &format!("{g}.ssm_out.weight"),
-                )?
+                self.gdn_out_proj_rows(&out, i)?
             } else {
-                let projections = self.attention_projections(&mixed, i)?;
+                let need_indexer_q = qsa_hoisted.as_ref().is_none_or(|s| s.any_sparse);
+                let projections =
+                    self.attention_projections_with_indexer_q(&mixed, i, need_indexer_q)?;
                 let qsa_state = qsa_hoisted.as_mut().ok_or_else(|| {
                     Error::from_reason("Qwen4 Metal verify tree missing hoisted QSA state")
                 })?;
@@ -1391,24 +1386,14 @@ impl Decoder {
                     i,
                 )?;
                 qsa_tapes[i] = Some(tape);
-                self.linear_rows(
-                    &out,
-                    &format!("layers.{i}.self_attn.o_proj.weight"),
-                    &format!("blk.{i}.attn_output.weight"),
-                )?
+                self.qsa_out_proj_rows(&out, i)?
             };
 
             let gate = gate
                 .ok_or_else(|| Error::from_reason("Qwen4 tree attention missing injection gate"))?;
             let (after_attn, mlp_normed) =
                 self.inject_for_mlp(&layer_x, &branch, &gate, i, true)?;
-            let (mixed_mlp, mlp_gate) = self.hyper_rows(
-                &after_attn,
-                &format!("layers.{i}.mlp_hyper_connection"),
-                &format!("blk.{i}.hc_ffn"),
-                true,
-                mlp_normed.as_ref(),
-            )?;
+            let (mixed_mlp, mlp_gate) = self.hyper_rows_mlp(&after_attn, i, mlp_normed.as_ref())?;
             let mlp_branch = self.moe_rows(&mixed_mlp, i)?;
             let mlp_gate = mlp_gate
                 .ok_or_else(|| Error::from_reason("Qwen4 tree MLP missing injection gate"))?;
@@ -1441,24 +1426,17 @@ impl Decoder {
             next_normed = carried_normed;
         }
 
-        let (mixed, _) = self.hyper_rows(
-            &x,
-            "hyper_connection_mixer",
-            "output_hc",
-            false,
-            next_normed.as_ref(),
-        )?;
+        let (mixed, _) = self.hyper_rows_output(&x, next_normed.as_ref())?;
         let logits = if greedy_argmax {
             if let Some(ids) = self.lm_head_greedy(&mixed)? {
                 ids
             } else {
-                self.linear_rows(&mixed, "lm_head.weight", "output.weight")?
+                self.lm_head_linear_rows(&mixed)?
                     .reshape(&[t as i64, -1])?
                     .argmax(-1, Some(false))?
             }
         } else {
-            self.linear_rows(&mixed, "lm_head.weight", "output.weight")?
-                .reshape(&[t as i64, -1])?
+            self.lm_head_linear_rows(&mixed)?.reshape(&[t as i64, -1])?
         };
 
         let taps = if !tap_layers.is_empty() {
@@ -1565,14 +1543,9 @@ impl Decoder {
         let rms_norm_eps = self.config.rms_norm_eps;
         let sigmoid_gate = self.config.output_gate_type == "sigmoid";
         let width = 2 * kh * kd + nh * vd;
-        let p = format!("layers.{i}.linear_attn");
-        let g = format!("blk.{i}");
-        let conv_w = self.dense(
-            &format!("{p}.conv1d.weight"),
-            &format!("{g}.ssm_conv1d.weight"),
-        )?;
-        let (scale, dt) = self.gdn_scale_dt(i, &p, &g)?;
-        let norm_w = self.dense(&format!("{p}.norm.weight"), &format!("{g}.ssm_norm.weight"))?;
+        let conv_w = self.gdn_conv1d_weight(i)?;
+        let (scale, dt) = self.gdn_scale_dt_for_layer(i)?;
+        let norm_w = self.gdn_norm_weight(i)?;
 
         // Perform all fallible prep BEFORE taking `self.caches[i].recurrent`
         // so an active pending fold (`pend.path_mask != 0`) with unique
@@ -1728,8 +1701,6 @@ impl Decoder {
         let rope_dims = self.config.rope_dims();
         let rope_theta = self.config.rope_theta() as f32;
         let rms_norm_eps = self.config.rms_norm_eps as f32;
-        let p = format!("layers.{i}.self_attn");
-        let g = format!("blk.{i}");
         let ratio = hoisted.ratio;
         let topk = hoisted.topk;
         let t = tree_positions.len();
@@ -1762,20 +1733,8 @@ impl Decoder {
                 .reshape(&[1, t as i64, kh, hd])?
                 .transpose(Some(&[0, 2, 1, 3]))?;
 
-            let q_normed = self.norm(
-                &q_pre,
-                &format!("{p}.q_norm.weight"),
-                &format!("{g}.attn_q_norm.weight"),
-                head_dim,
-                true,
-            )?;
-            let k_normed = self.norm(
-                &k_pre,
-                &format!("{p}.k_norm.weight"),
-                &format!("{g}.attn_k_norm.weight"),
-                head_dim,
-                true,
-            )?;
+            let q_normed = self.qsa_norm_q(&q_pre, i)?;
+            let k_normed = self.qsa_norm_k(&k_pre, i)?;
             let q_all = self.apply_rotary_explicit(&q_normed, tree_positions.to_vec(), false)?;
             let k_all = self.apply_rotary_explicit(&k_normed, tree_positions.to_vec(), false)?;
 
@@ -1841,13 +1800,7 @@ impl Decoder {
                     .iq
                     .reshape(&[1, t as i64, ih, id])?
                     .transpose(Some(&[0, 2, 1, 3]))?;
-                let iq_norm = self.norm(
-                    &iq_4d,
-                    &format!("{p}.indexer.q_layernorm.weight"),
-                    &format!("{g}.indexer.q_norm.weight"),
-                    indexer_head_dim,
-                    true,
-                )?;
+                let iq_norm = self.qsa_norm_iq(&iq_4d, i)?;
                 self.apply_rotary_explicit(&iq_norm, tree_positions.to_vec(), false)?
                     .transpose(Some(&[0, 2, 1, 3]))?
                     .reshape(&[t as i64, ih, id])?
@@ -2017,10 +1970,16 @@ impl Decoder {
                 let mut ik_pool_opt: Option<MxArray> = None;
                 let fused_keys =
                     if metal_fast_ok && k_new > 0 && ik_rows.dtype()? == DType::BFloat16 {
-                        let k_norm_w = self.dense(
-                            &format!("{p}.indexer.k_layernorm.weight"),
-                            &format!("{g}.indexer.k_norm.weight"),
-                        )?;
+                        let k_norm_w = if let Some(key) =
+                            self.qsa_keys_for(i).map(|k| Arc::clone(&k.ik_norm))
+                        {
+                            self.dense_by_key(&key)?
+                        } else {
+                            self.dense(
+                                &format!("layers.{i}.self_attn.indexer.k_layernorm.weight"),
+                                &format!("blk.{i}.indexer.k_norm.weight"),
+                            )?
+                        };
                         let weight_offset = if self.gguf() { 0.0 } else { 1.0 };
                         let direct = if tail_len == 0 {
                             crate::kernels::qwen4::metal::block_indexer_k_pool_store(
@@ -2127,13 +2086,7 @@ impl Decoder {
                         .astype(DType::Float32)?
                         .mean(Some(&[1]), Some(false))?
                         .astype(dtype)?;
-                    let normed = self.norm(
-                        &pooled,
-                        &format!("{p}.indexer.k_layernorm.weight"),
-                        &format!("{g}.indexer.k_norm.weight"),
-                        indexer_head_dim,
-                        true,
-                    )?;
+                    let normed = self.qsa_norm_ik(&pooled, i)?;
                     self.apply_rotary_explicit(
                         &normed.reshape(&[1, 1, k_new as i64, id])?,
                         r3.block_positions.clone(),
@@ -2660,10 +2613,16 @@ impl Decoder {
                             .as_ref()
                             .and_then(|a| a.index_pool_array(layer).ok());
                         if let Some(plane) = plane_opt {
-                            let k_norm_w = self.dense(
-                                &format!("layers.{i}.self_attn.indexer.k_layernorm.weight"),
-                                &format!("blk.{i}.indexer.k_norm.weight"),
-                            )?;
+                            let k_norm_w = if let Some(key) =
+                                self.qsa_keys_for(i).map(|k| Arc::clone(&k.ik_norm))
+                            {
+                                self.dense_by_key(&key)?
+                            } else {
+                                self.dense(
+                                    &format!("layers.{i}.self_attn.indexer.k_layernorm.weight"),
+                                    &format!("blk.{i}.indexer.k_norm.weight"),
+                                )?
+                            };
                             let direct_res = if pre_tail_len == 0 {
                                 crate::kernels::qwen4::metal::block_indexer_k_pool_store(
                                     &qsa.ik_rows,
@@ -2803,8 +2762,6 @@ impl Decoder {
                             )? {
                             fused_keys
                         } else {
-                            let p = format!("layers.{i}.self_attn");
-                            let g = format!("blk.{i}");
                             let pooled = raw
                                 .slice_axis(0, 0, used as i64)?
                                 .reshape(&[
@@ -2815,13 +2772,7 @@ impl Decoder {
                                 .astype(DType::Float32)?
                                 .mean(Some(&[1]), Some(false))?
                                 .astype(dtype)?;
-                            let normed = self.norm(
-                                &pooled,
-                                &format!("{p}.indexer.k_layernorm.weight"),
-                                &format!("{g}.indexer.k_norm.weight"),
-                                indexer_head_dim,
-                                true,
-                            )?;
+                            let normed = self.qsa_norm_ik(&pooled, i)?;
                             let mut rot_blocks = Vec::with_capacity(new_blocks);
                             for b in 0..new_blocks {
                                 let row = normed.slice_axis(0, b as i64, b as i64 + 1)?;
@@ -3147,7 +3098,7 @@ impl Decoder {
     }
 }
 
-fn format_abort_gdn_failure_reason(
+pub(super) fn format_abort_gdn_failure_reason(
     verify_error: Option<&str>,
     sync_res: &Result<()>,
     gpu_sync_faulted: bool,
@@ -4280,10 +4231,11 @@ impl Inner {
             if req.params.mtp_depth < min_tree_depth || !slot.is_drafting(req.seq_id) {
                 return None;
             }
-            if slot
-                .lanes
-                .get(&req.seq_id)
-                .is_some_and(|l| l.open_tree.is_some())
+            if slot.pending_multi_lane_tree_metal.is_some()
+                || slot
+                    .lanes
+                    .get(&req.seq_id)
+                    .is_some_and(|l| l.open_tree.is_some())
             {
                 return None;
             }
@@ -4349,6 +4301,13 @@ impl Inner {
                     .flush_pending_tree_commit("qwen4::decoder::tree_commit_rollback")?;
                 return Ok(None);
             }
+            if lookup_enabled {
+                slot.adopt_matching_idle_lookup(req.seq_id, req.token_history);
+            }
+            let lane = slot
+                .lanes
+                .get_mut(&req.seq_id)
+                .ok_or_else(|| Error::from_reason("Qwen4 solo tree lost draft lane"))?;
             if lookup_enabled {
                 lane.lookup_index.sync_history(req.token_history);
             }
@@ -4427,7 +4386,7 @@ impl Inner {
                         primary_cap,
                         Some(lookup.eff_max_depth),
                         false,
-                        &lane.verify_budget,
+                        &slot.verify_budget,
                         &lane.lookup_acceptance,
                         cost,
                     )
@@ -4440,7 +4399,7 @@ impl Inner {
                         primary_cap,
                         Some(lookup.eff_max_depth),
                         false,
-                        &lane.verify_budget,
+                        &slot.verify_budget,
                         &lane.lookup_acceptance,
                     )
                 }
@@ -4469,7 +4428,7 @@ impl Inner {
                                     c_cap,
                                     Some(lookup.eff_max_depth),
                                     false,
-                                    &lane.verify_budget,
+                                    &slot.verify_budget,
                                     &lane.lookup_acceptance,
                                     cost,
                                 )
@@ -4482,7 +4441,7 @@ impl Inner {
                                     c_cap,
                                     Some(lookup.eff_max_depth),
                                     false,
-                                    &lane.verify_budget,
+                                    &slot.verify_budget,
                                     &lane.lookup_acceptance,
                                 )
                             }
@@ -4541,7 +4500,7 @@ impl Inner {
                 &target_argmax,
                 &lookup,
                 TreeLookupSource::Lattice(&lattice),
-                &mut lane.verify_budget,
+                &mut slot.verify_budget,
                 &mut lane.lookup_acceptance,
             );
             let draft_count = tree.depth.iter().copied().max().unwrap_or(0).max(0) as usize;
@@ -4597,7 +4556,7 @@ impl Inner {
                 &lookup,
                 primary_cap,
                 temp_f32,
-                &lane.verify_budget,
+                &slot.verify_budget,
                 &lane.lookup_acceptance,
                 primary_cost_opt,
                 &sampled_chain_rates,
@@ -4624,7 +4583,7 @@ impl Inner {
                         &lookup,
                         effective_cap.min(fallback_cap),
                         temp_f32,
-                        &lane.verify_budget,
+                        &slot.verify_budget,
                         &lane.lookup_acceptance,
                         cost_opt,
                         &sampled_chain_rates,
@@ -4660,7 +4619,7 @@ impl Inner {
                 &lookup,
                 planned_nodes,
                 temp_f32,
-                &lane.verify_budget,
+                &slot.verify_budget,
                 &lane.lookup_acceptance,
                 &sampled_chain_rates,
                 req.rng,
@@ -4705,7 +4664,7 @@ impl Inner {
                 req.stop_tokens,
                 &lookup,
                 &lattice,
-                &mut lane.verify_budget,
+                &mut slot.verify_budget,
                 &mut lane.lookup_acceptance,
             )
         })();
@@ -4796,6 +4755,9 @@ impl Inner {
         )?;
         if let Some(slot) = self.draft.as_mut() {
             let keep_window = ring_rows(&slot.model);
+            let model = Arc::clone(&slot.model);
+            let expected_taps = model.config.target_layers.len();
+            let history = self.decoder.history.as_slice();
             if let Some(lane) = slot.lanes.get_mut(&seq) {
                 lane.pre_propose_rollback = None;
                 lane.context.clear_pre_propose_handles();
@@ -4804,6 +4766,62 @@ impl Inner {
                 }
                 if !emitted_tokens.is_empty() && metal_tree_lookup_enabled() {
                     lane.lookup_index.append(emitted_tokens);
+                }
+                // Track D3-C Stage-A eager DFlash2 context append: enqueue
+                // `follow_history_lazy` + async flush of draft context arrays
+                // BEFORE returning so GPU overlaps CPU detokenization/emit
+                // while keeping `pending_tree_commit_flush` (target PLE/QSA/KV)
+                // deferred cleanly into CB #1. Keep rollback + `pending_taps`
+                // intact on any error so already-committed target turns never fail.
+                let ctx_len = usize::try_from(lane.context.logical_len()).ok();
+                if lane.active_turn
+                    && lane.pending_taps.len() == 1
+                    && let Some(base) = ctx_len
+                    && base < history.len()
+                    && lane.context.token_history() == &history[..base]
+                    && lane.pending_taps[0].first == base
+                    && lane.pending_taps[0].rows().ok() == Some(history.len() - base)
+                    && lane.pending_taps[0].hidden.len() == expected_taps
+                    && expected_taps > 0
+                    && model
+                        .validate_context_for_append(&lane.context, history.len() - base)
+                        .is_ok()
+                {
+                    let append_rows = history.len() - base;
+                    if let Ok(rb) = lane.context.snapshot_for_append_lazy(append_rows)
+                        && DFlash2ContextCache::materialize_append_rollbacks(
+                            &[&rb],
+                            "dflash2::snapshot_for_solo_commit_eager_append_metal",
+                        )
+                        .is_ok()
+                    {
+                        let eager_res = follow_history_lazy(
+                            &model,
+                            &mut lane.context,
+                            &lane.pending_taps,
+                            history,
+                        )
+                        .and_then(|()| {
+                            let mut draft_flush: Vec<&MxArray> = Vec::with_capacity(16);
+                            lane.context.collect_arrays(&mut draft_flush);
+                            super::tree_cuda::submit_eager_draft_flush_metal(&draft_flush)
+                        });
+                        match eager_res {
+                            Ok(()) => {
+                                lane.pending_taps.clear();
+                                lane.pre_propose_rollback = None;
+                                lane.context.clear_pre_propose_handles();
+                            }
+                            Err(err) => {
+                                tracing::warn!(
+                                    "Qwen4Exp draft: solo Metal eager commit append failed for seq {seq} ({err}); restoring rollback and keeping pending_taps"
+                                );
+                                if lane.context.restore_append_rollback(rb).is_err() {
+                                    lane.context.reset();
+                                }
+                            }
+                        }
+                    }
                 }
             }
         }

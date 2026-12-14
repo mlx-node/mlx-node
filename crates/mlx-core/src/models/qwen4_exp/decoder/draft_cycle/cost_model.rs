@@ -355,6 +355,166 @@ pub struct WaveLaneSpec<'a> {
     pub adaptive: bool,
 }
 
+/// Result of joint multi-lane survival-probability verify-tree allocation
+/// ([`WaveCostModel::choose_joint_tree_allocation`], Splash `StepCosts::poolOf`).
+#[derive(Clone, Debug, PartialEq)]
+pub struct JointTreeAllocation {
+    /// Chosen verify-tree node count per lane (`1..=MAX_TREE_NODES`; `1` = AR).
+    pub lane_nodes: Vec<usize>,
+    /// Total verified rows across all active lanes (`sum(lane_nodes) <= max_total_rows`).
+    pub total_rows: usize,
+    /// Expected accepted tokens across the wave under `lane_nodes`.
+    pub expected_accepted: f64,
+    /// Best speculative throughput rate `E[t] / (propose_ms + verify_row[t])`
+    /// across `t in (L + 1)..=max_t` (or `0.0` when no lane offered speculative
+    /// candidates).
+    pub spec_rate: f64,
+    /// Pure AR baseline throughput rate `L / verify_row[L]`.
+    pub ar_rate: f64,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum HysteresisMode {
+    Active,
+    InAr,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct HysteresisEntry {
+    mode: HysteresisMode,
+    below_streak: u32,
+    cooldown_period: u32,
+    cooldown_remaining: u32,
+}
+
+impl HysteresisEntry {
+    const fn new() -> Self {
+        Self {
+            mode: HysteresisMode::Active,
+            below_streak: 0,
+            cooldown_period: SpeculativeHysteresis::COOLDOWN_INIT,
+            cooldown_remaining: 0,
+        }
+    }
+}
+
+/// Per-`(lanes, ctx_bucket)` hysteresis gate preventing speculative vs AR
+/// thrashing on borderline waves:
+/// - Enters AR cooldown after [`Self::ENTER_STREAK`] (3) consecutive waves
+///   with `spec_rate / ar_rate < ENTER_AR_RATIO` (`1.00`).
+/// - Skips proposal for [`Self::COOLDOWN_INIT`] (`16`) waves, then runs ONE
+///   re-probe wave (`should_skip_propose` returns `false`).
+/// - Exits AR back to active speculation only when `ratio >= EXIT_AR_RATIO`
+///   (`1.10`, a 10% deadband over `1.00`), resetting cooldown to `16`.
+/// - On a failed re-probe (`ratio < 1.10`), stays in AR with exponential
+///   backoff `16 -> 32 -> 64` (capped at [`Self::COOLDOWN_MAX`]).
+#[derive(Clone, Debug)]
+pub struct SpeculativeHysteresis {
+    entries: [[HysteresisEntry; NUM_WAVE_CTX_BUCKETS]; MAX_LANES + 1],
+}
+
+impl Default for SpeculativeHysteresis {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl SpeculativeHysteresis {
+    pub const ENTER_AR_RATIO: f64 = 1.00;
+    pub const EXIT_AR_RATIO: f64 = 1.10;
+    pub const ENTER_STREAK: u32 = 3;
+    pub const COOLDOWN_INIT: u32 = 16;
+    pub const COOLDOWN_MAX: u32 = 64;
+
+    pub const fn new() -> Self {
+        Self {
+            entries: [[HysteresisEntry::new(); NUM_WAVE_CTX_BUCKETS]; MAX_LANES + 1],
+        }
+    }
+
+    /// Reset all `(lanes, ctx_bucket)` hysteresis entries back to active state.
+    pub fn reset(&mut self) {
+        self.entries = [[HysteresisEntry::new(); NUM_WAVE_CTX_BUCKETS]; MAX_LANES + 1];
+    }
+
+    /// Check whether this `(lanes, ctx_len)` wave should skip proposal and run
+    /// pure 1-row AR directly.
+    ///
+    /// - Returns `false` when active, or on the re-probe wave (`cooldown == 0`).
+    /// - When in AR cooldown (`cooldown > 0`), decrements the remaining skip
+    ///   counter and returns `true`.
+    pub fn should_skip_propose(&mut self, lanes: usize, ctx_len: usize) -> bool {
+        if !(1..=MAX_LANES).contains(&lanes) {
+            return false;
+        }
+        let entry = &mut self.entries[lanes][wave_ctx_bucket(ctx_len)];
+        match entry.mode {
+            HysteresisMode::Active => false,
+            HysteresisMode::InAr => {
+                if entry.cooldown_remaining > 0 {
+                    entry.cooldown_remaining -= 1;
+                    true
+                } else {
+                    false
+                }
+            }
+        }
+    }
+
+    /// Record an observed speculative-to-AR throughput ratio (`spec_rate / ar_rate`)
+    /// for `(lanes, ctx_len)` and update the entry streak / cooldown state.
+    pub fn observe_ratio(&mut self, lanes: usize, ctx_len: usize, ratio: f64) {
+        if !(1..=MAX_LANES).contains(&lanes) || !ratio.is_finite() {
+            return;
+        }
+        let entry = &mut self.entries[lanes][wave_ctx_bucket(ctx_len)];
+        match entry.mode {
+            HysteresisMode::Active => {
+                if ratio < Self::ENTER_AR_RATIO {
+                    entry.below_streak = entry.below_streak.saturating_add(1);
+                    if entry.below_streak >= Self::ENTER_STREAK {
+                        entry.mode = HysteresisMode::InAr;
+                        entry.below_streak = 0;
+                        entry.cooldown_period = Self::COOLDOWN_INIT;
+                        entry.cooldown_remaining = Self::COOLDOWN_INIT;
+                    }
+                } else {
+                    entry.below_streak = 0;
+                }
+            }
+            HysteresisMode::InAr => {
+                if ratio >= Self::EXIT_AR_RATIO {
+                    entry.mode = HysteresisMode::Active;
+                    entry.below_streak = 0;
+                    entry.cooldown_period = Self::COOLDOWN_INIT;
+                    entry.cooldown_remaining = 0;
+                } else {
+                    entry.cooldown_period =
+                        (entry.cooldown_period.saturating_mul(2)).min(Self::COOLDOWN_MAX);
+                    entry.cooldown_remaining = entry.cooldown_period;
+                }
+            }
+        }
+    }
+
+    /// Whether `(lanes, ctx_len)` is currently in the AR hysteresis state.
+    pub fn is_in_ar(&self, lanes: usize, ctx_len: usize) -> bool {
+        if !(1..=MAX_LANES).contains(&lanes) {
+            return false;
+        }
+        self.entries[lanes][wave_ctx_bucket(ctx_len)].mode == HysteresisMode::InAr
+    }
+
+    /// Remaining AR skip waves before the next re-probe wave (`0` when active
+    /// or when the next call to [`Self::should_skip_propose`] will re-probe).
+    pub fn cooldown_remaining(&self, lanes: usize, ctx_len: usize) -> u32 {
+        if !(1..=MAX_LANES).contains(&lanes) {
+            return 0;
+        }
+        self.entries[lanes][wave_ctx_bucket(ctx_len)].cooldown_remaining
+    }
+}
+
 #[derive(Clone, Copy, Debug)]
 struct PendingVerifyWave {
     lanes: usize,
@@ -2081,6 +2241,137 @@ impl WaveCostModel {
         };
 
         best.into_iter().map(|d| d + 1).collect()
+    }
+
+    /// Jointly allocate ragged verify-tree node counts `[T_0, ..., T_{L-1}]`
+    /// across `L` active lanes (`1..=MAX_TREE_NODES` each, `sum <= max_total_rows`)
+    /// following Splash `StepCosts::poolOf`:
+    ///
+    /// - Starts at `held = [1; L]`, `total_t = L`, `expected = L`.
+    /// - Greedily expands the lane `l*` with largest next marginal survival
+    ///   probability `lane_chances[l][held[l] - 1]` (tie-breaking smallest
+    ///   `held[l]`, then smallest `l`) up to `max_total_rows` (clamped to
+    ///   [`MAX_WAVE_ROWS`], per-lane cap `MAX_TREE_NODES = 16`). AR peer lanes
+    ///   pass `&[]` and remain pinned at `1` row.
+    /// - Evaluates `rate(t) = E[t] / (propose_ms + verify_row[t])` across all
+    ///   reachable `t in L..=max_t` against pure AR `ar_rate = L / verify_row[L]`,
+    ///   selecting the global throughput optimum (allowing `[1; L]` AR when no
+    ///   speculative allocation beats `ar_rate`).
+    pub fn choose_joint_tree_allocation(
+        &self,
+        lane_chances: &[&[f32]],
+        max_total_rows: usize,
+        max_ctx_len: usize,
+        propose_sunk: bool,
+    ) -> JointTreeAllocation {
+        let num_lanes = lane_chances.len();
+        if num_lanes == 0 {
+            return JointTreeAllocation {
+                lane_nodes: Vec::new(),
+                total_rows: 0,
+                expected_accepted: 0.0,
+                spec_rate: 0.0,
+                ar_rate: 0.0,
+            };
+        }
+
+        let max_per_lane = crate::models::qwen3_5::verify_tree::MAX_TREE_NODES;
+        let l_cost = num_lanes.clamp(1, MAX_LANES);
+        let storage_max = Self::storage_max_rows_for_lanes(l_cost);
+        let max_t = max_total_rows.min(storage_max);
+        let verify_row = self.effective_verify_row_for_ctx(l_cost, max_t.max(l_cost), max_ctx_len);
+        let ar_ms = verify_row[l_cost].max(MIN_SAMPLE_MS);
+        let ar_rate = (num_lanes as f64) / ar_ms;
+
+        if max_t <= num_lanes {
+            return JointTreeAllocation {
+                lane_nodes: vec![1; num_lanes],
+                total_rows: num_lanes,
+                expected_accepted: num_lanes as f64,
+                spec_rate: 0.0,
+                ar_rate,
+            };
+        }
+
+        let spec_lanes = lane_chances.iter().filter(|c| !c.is_empty()).count();
+        let propose_ms = if propose_sunk || spec_lanes == 0 {
+            0.0
+        } else {
+            self.propose_ms_for_tree(spec_lanes)
+        };
+
+        let mut held = vec![1usize; num_lanes];
+        let mut total_t = num_lanes;
+        let mut expected = num_lanes as f64;
+
+        let span = max_t - num_lanes + 1;
+        let mut alloc_at: Vec<Vec<usize>> = Vec::with_capacity(span);
+        let mut expected_at: Vec<f64> = Vec::with_capacity(span);
+        alloc_at.push(held.clone());
+        expected_at.push(expected);
+
+        while total_t < max_t {
+            let next = (0..num_lanes)
+                .filter_map(|l| {
+                    let h = held[l];
+                    if h >= max_per_lane {
+                        return None;
+                    }
+                    let &raw_p = lane_chances[l].get(h - 1)?;
+                    if !raw_p.is_finite() || raw_p <= 0.0 {
+                        return None;
+                    }
+                    let p = f64::from(raw_p.clamp(0.0, 1.0));
+                    Some((l, p, h))
+                })
+                .max_by(|(la, pa, ha), (lb, pb, hb)| {
+                    pa.total_cmp(pb)
+                        .then_with(|| hb.cmp(ha))
+                        .then_with(|| lb.cmp(la))
+                });
+            let Some((lane_idx, prob, _)) = next else {
+                break;
+            };
+            held[lane_idx] += 1;
+            total_t += 1;
+            expected += prob;
+            alloc_at.push(held.clone());
+            expected_at.push(expected);
+        }
+
+        let mut best_offset = 0usize;
+        let mut best_rate = ar_rate;
+        let mut best_spec_rate = 0.0f64;
+        let mut has_spec = false;
+
+        for (offset, &exp_t) in expected_at.iter().enumerate().skip(1) {
+            let t = num_lanes + offset;
+            let verify_ms = verify_row[t];
+            if !verify_ms.is_finite() || verify_ms <= 0.0 {
+                continue;
+            }
+            let denom = propose_ms + verify_ms;
+            if !denom.is_finite() || denom <= 0.0 {
+                continue;
+            }
+            let rate = exp_t / denom;
+            if !has_spec || rate > best_spec_rate {
+                best_spec_rate = rate;
+                has_spec = true;
+            }
+            if rate > best_rate {
+                best_rate = rate;
+                best_offset = offset;
+            }
+        }
+
+        JointTreeAllocation {
+            lane_nodes: alloc_at[best_offset].clone(),
+            total_rows: num_lanes + best_offset,
+            expected_accepted: expected_at[best_offset],
+            spec_rate: if has_spec { best_spec_rate } else { 0.0 },
+            ar_rate,
+        }
     }
 }
 

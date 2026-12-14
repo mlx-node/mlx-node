@@ -437,23 +437,17 @@ impl Decoder {
             x = next;
             next_normed = carried_normed;
         }
-        let (mixed, _) = self.hyper_rows(
-            &x,
-            "hyper_connection_mixer",
-            "output_hc",
-            false,
-            next_normed.as_ref(),
-        )?;
+        let (mixed, _) = self.hyper_rows_output(&x, next_normed.as_ref())?;
         let logits = if greedy_argmax {
             if let Some(ids) = self.lm_head_greedy(&mixed)? {
                 ids
             } else {
-                self.linear_rows(&mixed, "lm_head.weight", "output.weight")?
+                self.lm_head_linear_rows(&mixed)?
                     .reshape(&[rows as i64, -1])?
                     .argmax(-1, Some(false))?
             }
         } else {
-            self.linear_rows(&mixed, "lm_head.weight", "output.weight")?
+            self.lm_head_linear_rows(&mixed)?
                 .reshape(&[rows as i64, 1, -1])?
         };
         let lane_taps: Vec<Option<TappedRows>> = if tap_layers.is_empty() {
@@ -582,9 +576,11 @@ impl Decoder {
     /// async flush after layer `i`.
     ///
     /// - Direct CUDA: preserves `L0`, `L4` (when `layers > 8`), and mid-pass.
-    /// - Direct Metal: drops the mid-pass flush (matching `decode_should_submit`),
-    ///   and when PLE is host-pinned (`ple_pinned == true`, zero disk PLE I/O at
-    ///   L1), drops `L0` as well so only `L4` (when `layers > 8`) flushes mid-pass.
+    /// - Direct Metal: matches `verify_tree_direct_metal_should_submit`:
+    ///   when PLE is disk-backed (`!ple_pinned`), flushes at `L0`; mid-pass
+    ///   flushes sit on full-attention QSA boundaries (`3 | 15 | 27 | 39` for
+    ///   `layers >= 44`, `3 | 15 | 27` for `layers >= 32`, `3` and `layers / 2`
+    ///   for `9..32`, none for `<= 8`).
     /// - Non-direct: flushes every layer.
     #[inline]
     pub const fn verify_lanes_should_submit_for_ple(
@@ -598,7 +594,18 @@ impl Decoder {
             let mid_layer = if layers >= 8 { layers / 2 } else { 24 };
             i == 0 || (layers > 8 && i == 4) || i + 1 == mid_layer
         } else if direct_metal {
-            (!ple_pinned && i == 0) || (layers > 8 && i == 4)
+            if !ple_pinned && i == 0 {
+                return true;
+            }
+            if layers >= 44 {
+                matches!(i, 3 | 15 | 27 | 39)
+            } else if layers >= 32 {
+                matches!(i, 3 | 15 | 27)
+            } else if layers > 8 {
+                i == 3 || i == layers / 2
+            } else {
+                false
+            }
         } else {
             true
         }
@@ -992,23 +999,17 @@ impl Decoder {
             x = next;
             next_normed = carried_normed;
         }
-        let (mixed, _) = self.hyper_rows(
-            &x,
-            "hyper_connection_mixer",
-            "output_hc",
-            false,
-            next_normed.as_ref(),
-        )?;
+        let (mixed, _) = self.hyper_rows_output(&x, next_normed.as_ref())?;
         let logits = if greedy_argmax {
             if let Some(ids) = self.lm_head_greedy(&mixed)? {
                 ids
             } else {
-                self.linear_rows(&mixed, "lm_head.weight", "output.weight")?
+                self.lm_head_linear_rows(&mixed)?
                     .reshape(&[total_rows as i64, -1])?
                     .argmax(-1, Some(false))?
             }
         } else {
-            self.linear_rows(&mixed, "lm_head.weight", "output.weight")?
+            self.lm_head_linear_rows(&mixed)?
                 .reshape(&[total_rows as i64, -1])?
         };
         if !tap_layers.is_empty() {
@@ -1176,12 +1177,7 @@ impl Decoder {
                 return Ok(None);
             }
         }
-        let p = format!("layers.{i}.linear_attn");
-        let g = format!("blk.{i}");
-        let conv_w = self.dense(
-            &format!("{p}.conv1d.weight"),
-            &format!("{g}.ssm_conv1d.weight"),
-        )?;
+        let conv_w = self.gdn_conv1d_weight(i)?;
         let conv_w = if conv_w.dtype()? != DType::Float32 {
             conv_w.astype(DType::Float32)?
         } else {
@@ -1190,8 +1186,8 @@ impl Decoder {
         if conv_w.dtype()? != DType::Float32 {
             return Ok(None);
         }
-        let (scale, dt) = self.gdn_scale_dt(i, &p, &g)?;
-        let norm_w = self.dense(&format!("{p}.norm.weight"), &format!("{g}.ssm_norm.weight"))?;
+        let (scale, dt) = self.gdn_scale_dt_for_layer(i)?;
+        let norm_w = self.gdn_norm_weight(i)?;
         if !matches!(norm_w.dtype()?, DType::Float32 | DType::BFloat16) {
             return Ok(None);
         }
@@ -1483,18 +1479,11 @@ impl Decoder {
         } else {
             x.clone()
         };
-        let (mixed, gate) = self.hyper_rows(
-            &x,
-            &format!("layers.{i}.attn_hyper_connection"),
-            &format!("blk.{i}.hc_attn"),
-            true,
-            if has_ple { None } else { attn_normed },
-        )?;
+        let (mixed, gate) =
+            self.hyper_rows_attn(&x, i, if has_ple { None } else { attn_normed })?;
         let tapped_mix = want_mix.then(|| mixed.clone());
         let branch = if self.config.linear(i) {
-            let p = format!("layers.{i}.linear_attn");
-            let g = format!("blk.{i}");
-            let projections = self.gdn_projections(&mixed, &p, &g)?;
+            let projections = self.gdn_projections_for_layer(&mixed, i)?;
             let out = if let Some(batched) = self.cuda_verify_gdn_lanes_tree_batched(
                 &projections,
                 lanes,
@@ -1544,11 +1533,7 @@ impl Decoder {
                     MxArray::concatenate_many(outputs.iter().collect(), Some(1))?
                 }
             };
-            self.linear_rows(
-                &out,
-                &format!("{p}.out_proj.weight"),
-                &format!("{g}.ssm_out.weight"),
-            )?
+            self.gdn_out_proj_rows(&out, i)?
         } else {
             let projections = self.attention_projections(&mixed, i)?;
             let out = self.cuda_verify_attention_lanes_tree(
@@ -1558,22 +1543,12 @@ impl Decoder {
                 lanes,
                 paged_tree_plan,
             )?;
-            self.linear_rows(
-                &out,
-                &format!("layers.{i}.self_attn.o_proj.weight"),
-                &format!("blk.{i}.attn_output.weight"),
-            )?
+            self.qsa_out_proj_rows(&out, i)?
         };
         let gate =
             gate.ok_or_else(|| Error::from_reason("Qwen4 multi-lane tree attention missing gate"))?;
         let (x, normed) = self.inject_for_mlp(&x, &branch, &gate, i, true)?;
-        let (mixed, gate) = self.hyper_rows(
-            &x,
-            &format!("layers.{i}.mlp_hyper_connection"),
-            &format!("blk.{i}.hc_ffn"),
-            true,
-            normed.as_ref(),
-        )?;
+        let (mixed, gate) = self.hyper_rows_mlp(&x, i, normed.as_ref())?;
         let branch = self.moe_rows(&mixed, i)?;
         let gate =
             gate.ok_or_else(|| Error::from_reason("Qwen4 multi-lane tree MLP missing gate"))?;
@@ -1902,23 +1877,17 @@ impl Decoder {
             x = next;
             next_normed = carried_normed;
         }
-        let (mixed, _) = self.hyper_rows(
-            &x,
-            "hyper_connection_mixer",
-            "output_hc",
-            false,
-            next_normed.as_ref(),
-        )?;
+        let (mixed, _) = self.hyper_rows_output(&x, next_normed.as_ref())?;
         let logits = if greedy_argmax {
             if let Some(ids) = self.lm_head_greedy(&mixed)? {
                 ids
             } else {
-                self.linear_rows(&mixed, "lm_head.weight", "output.weight")?
+                self.lm_head_linear_rows(&mixed)?
                     .reshape(&[total_rows as i64, -1])?
                     .argmax(-1, Some(false))?
             }
         } else {
-            self.linear_rows(&mixed, "lm_head.weight", "output.weight")?
+            self.lm_head_linear_rows(&mixed)?
                 .reshape(&[total_rows as i64, 1, -1])?
         };
         let include_hidden_rows = tap_layers.is_empty();
@@ -2370,46 +2339,48 @@ impl Decoder {
         } else {
             x.clone()
         };
-        let (mixed, gate) = self.hyper_rows(
-            &x,
-            &format!("layers.{i}.attn_hyper_connection"),
-            &format!("blk.{i}.hc_attn"),
-            true,
-            if has_ple { None } else { attn_normed },
-        )?;
+        let (mixed, gate) =
+            self.hyper_rows_attn(&x, i, if has_ple { None } else { attn_normed })?;
         let tapped_mix = want_mix.then(|| mixed.clone());
         let branch = if self.config.linear(i) {
-            let p = format!("layers.{i}.linear_attn");
-            let g = format!("blk.{i}");
-            let projections = self.gdn_projections(&mixed, &p, &g)?;
+            let projections = self.gdn_projections_for_layer(&mixed, i)?;
             let dtype = mixed.dtype()?;
             let out =
                 self.gdn_verify_lanes_layer(dtype, &projections, lanes, i, wave_gdn_layout)?;
-            self.linear_rows(
-                &out,
-                &format!("{p}.out_proj.weight"),
-                &format!("{g}.ssm_out.weight"),
-            )?
+            self.gdn_out_proj_rows(&out, i)?
         } else {
-            let projections = self.attention_projections(&mixed, i)?;
+            let ratio = self.config.indexer_compress_ratio.max(1);
+            let topk = self.config.indexer_budget / ratio;
+            let cuda_paged_needs_indexer =
+                !crate::engine::persistence::compiled_forward_backend_available()
+                    && super::super::cuda_qwen4_fast_enabled()
+                    && wave_qsa_layout.map_or_else(
+                        || {
+                            self.paged.as_ref().is_some_and(|a| {
+                                let bs = a.block_size() as usize;
+                                bs > 0
+                                    && lanes.iter().any(|l| {
+                                        (l.state.history.len() + l.tokens.len()).div_ceil(bs)
+                                            * (bs / ratio)
+                                            > topk
+                                    })
+                            })
+                        },
+                        |l| l.max_pages * (l.page_size / ratio) > topk,
+                    );
+            let any_sparse = cuda_paged_needs_indexer
+                || lanes
+                    .iter()
+                    .any(|l| (l.state.history.len() + l.tokens.len()) / ratio > topk);
+            let projections = self.attention_projections_with_indexer_q(&mixed, i, any_sparse)?;
             let out =
                 self.qsa_verify_lanes_layer(&mixed, &projections, lanes, i, wave_qsa_layout)?;
-            self.linear_rows(
-                &out,
-                &format!("layers.{i}.self_attn.o_proj.weight"),
-                &format!("blk.{i}.attn_output.weight"),
-            )?
+            self.qsa_out_proj_rows(&out, i)?
         };
         let gate = gate
             .ok_or_else(|| Error::from_reason("Qwen4 attention is missing its injection gate"))?;
         let (x, normed) = self.inject_for_mlp(&x, &branch, &gate, i, true)?;
-        let (mixed, gate) = self.hyper_rows(
-            &x,
-            &format!("layers.{i}.mlp_hyper_connection"),
-            &format!("blk.{i}.hc_ffn"),
-            true,
-            normed.as_ref(),
-        )?;
+        let (mixed, gate) = self.hyper_rows_mlp(&x, i, normed.as_ref())?;
         let branch = self.moe_rows(&mixed, i)?;
         let gate =
             gate.ok_or_else(|| Error::from_reason("Qwen4 MLP is missing its injection gate"))?;
@@ -2432,26 +2403,10 @@ impl Decoder {
         let next_layer = i + 1;
         if fuse_fast && next_layer < self.config.num_hidden_layers {
             if !self.config.ple_layer_ids.contains(&(next_layer + 1)) {
-                return self.inject_for_hc_prologue(
-                    x,
-                    branch,
-                    gate,
-                    &format!("layers.{next_layer}.attn_hyper_connection"),
-                    &format!("blk.{next_layer}.hc_attn"),
-                    true,
-                    true,
-                );
+                return self.inject_for_attn_prologue(x, branch, gate, next_layer, true);
             }
         } else if fuse_fast && next_layer == self.config.num_hidden_layers && !self.in_mtp() {
-            return self.inject_for_hc_prologue(
-                x,
-                branch,
-                gate,
-                "hyper_connection_mixer",
-                "output_hc",
-                false,
-                true,
-            );
+            return self.inject_for_output_prologue(x, branch, gate, true);
         }
         Ok((Self::inject(x, branch, gate)?, None))
     }
@@ -2484,17 +2439,12 @@ impl Decoder {
         {
             return Ok(None);
         }
-        let p = format!("layers.{i}.linear_attn");
-        let g = format!("blk.{i}");
-        let conv_w = self.dense(
-            &format!("{p}.conv1d.weight"),
-            &format!("{g}.ssm_conv1d.weight"),
-        )?;
+        let conv_w = self.gdn_conv1d_weight(i)?;
         if conv_w.dtype()? != DType::Float32 {
             return Ok(None);
         }
-        let (scale, dt) = self.gdn_scale_dt(i, &p, &g)?;
-        let norm_raw = self.dense(&format!("{p}.norm.weight"), &format!("{g}.ssm_norm.weight"))?;
+        let (scale, dt) = self.gdn_scale_dt_for_layer(i)?;
+        let norm_raw = self.gdn_norm_weight(i)?;
         let norm_w = if norm_raw.dtype()? == DType::Float32 {
             norm_raw
         } else {
@@ -2655,18 +2605,11 @@ impl Decoder {
         } else {
             x.clone()
         };
-        let (mixed, gate) = self.hyper_rows(
-            &x,
-            &format!("layers.{i}.attn_hyper_connection"),
-            &format!("blk.{i}.hc_attn"),
-            true,
-            if has_ple { None } else { attn_normed },
-        )?;
+        let (mixed, gate) =
+            self.hyper_rows_attn(&x, i, if has_ple { None } else { attn_normed })?;
         let tapped_mix = want_mix.then(|| mixed.clone());
         let branch = if self.config.linear(i) {
-            let p = format!("layers.{i}.linear_attn");
-            let g = format!("blk.{i}");
-            let projections = self.gdn_projections(&mixed, &p, &g)?;
+            let projections = self.gdn_projections_for_layer(&mixed, i)?;
             let dtype = mixed.dtype()?;
             let out = if let Some(batched) =
                 self.gdn_lanes_step_layer_cuda(&projections, lanes, i, wave_gdn_layout)?
@@ -2689,13 +2632,31 @@ impl Decoder {
                 }
                 MxArray::concatenate_many(outputs.iter().collect(), Some(1))?
             };
-            self.linear_rows(
-                &out,
-                &format!("{p}.out_proj.weight"),
-                &format!("{g}.ssm_out.weight"),
-            )?
+            self.gdn_out_proj_rows(&out, i)?
         } else {
-            let projections = self.attention_projections(&mixed, i)?;
+            let ratio = self.config.indexer_compress_ratio.max(1);
+            let topk = self.config.indexer_budget / ratio;
+            let cuda_paged_needs_indexer =
+                !crate::engine::persistence::compiled_forward_backend_available()
+                    && super::super::cuda_qwen4_fast_enabled()
+                    && wave_qsa_layout.map_or_else(
+                        || {
+                            self.paged.as_ref().is_some_and(|a| {
+                                let bs = a.block_size() as usize;
+                                bs > 0
+                                    && lanes.iter().any(|l| {
+                                        (l.state.history.len() + 1).div_ceil(bs) * (bs / ratio)
+                                            > topk
+                                    })
+                            })
+                        },
+                        |l| l.max_pages * (l.page_size / ratio) > topk,
+                    );
+            let any_sparse = cuda_paged_needs_indexer
+                || lanes
+                    .iter()
+                    .any(|l| (l.state.history.len() + 1) / ratio > topk);
+            let projections = self.attention_projections_with_indexer_q(&mixed, i, any_sparse)?;
             let out = if let Some(batched) =
                 self.qsa_lanes_step_layer(&mixed, &projections, lanes, i, wave_qsa_layout)?
             {
@@ -2716,22 +2677,12 @@ impl Decoder {
                 }
                 MxArray::concatenate_many(outputs.iter().collect(), Some(1))?
             };
-            self.linear_rows(
-                &out,
-                &format!("layers.{i}.self_attn.o_proj.weight"),
-                &format!("blk.{i}.attn_output.weight"),
-            )?
+            self.qsa_out_proj_rows(&out, i)?
         };
         let gate = gate
             .ok_or_else(|| Error::from_reason("Qwen4 attention is missing its injection gate"))?;
         let (x, normed) = self.inject_for_mlp(&x, &branch, &gate, i, true)?;
-        let (mixed, gate) = self.hyper_rows(
-            &x,
-            &format!("layers.{i}.mlp_hyper_connection"),
-            &format!("blk.{i}.hc_ffn"),
-            true,
-            normed.as_ref(),
-        )?;
+        let (mixed, gate) = self.hyper_rows_mlp(&x, i, normed.as_ref())?;
         let branch = self.moe_rows(&mixed, i)?;
         let gate =
             gate.ok_or_else(|| Error::from_reason("Qwen4 MLP is missing its injection gate"))?;

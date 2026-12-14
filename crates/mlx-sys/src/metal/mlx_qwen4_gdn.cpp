@@ -361,6 +361,36 @@ struct GdnVerifyBatchLanesParams {
 static_assert(sizeof(GdnVerifyBatchLanesParams) == 144,
               "GdnVerifyBatchLanesParams ABI");
 
+struct GdnVerifyTreeLanesParams {
+  uint32_t num_lanes;
+  uint32_t total_rows;
+  uint32_t prev_total_rows;
+  uint32_t kc;
+  uint32_t tiled_heads;
+  float eps;
+  uint32_t v_splits;
+  uint32_t flags; // bit 0: prev_is_mask (1); bit 1: silu_gate (0=sigmoid, 1=silu)
+  uint32_t hk;
+  uint32_t hv;
+  uint32_t qkv_stride_t;
+  uint32_t z_stride_t;
+  uint32_t prev_qkv_stride_t;
+  uint32_t write_state_mask;
+  int32_t row_offsets[5];
+  int32_t prev_row_offsets[4];
+  uint32_t prev_masks[4];
+  uint32_t conv_in_lane_idx[4];
+  uint32_t a_stride_t;
+  uint32_t b_stride_t;
+  uint32_t conv_out_lane_offset;
+  uint32_t _pad1;
+  uint32_t _pad2;
+  uint16_t tree_ancestors[32];
+  int8_t conv_taps[32 * 8];
+};
+static_assert(sizeof(GdnVerifyTreeLanesParams) == 464,
+              "GdnVerifyTreeLanesParams ABI");
+
 struct GdnReplaySettleParams {
   uint32_t num_lanes;
   uint32_t prev_total_rows;
@@ -548,6 +578,13 @@ inline const array &ensure_gdn_aligned_ref(
   return *copy_slot;
 }
 
+inline mlx::core::array zero_budget_alias(const mlx::core::array &arr) {
+  mlx::core::array view(mlx::core::Shape{0}, arr.dtype(), nullptr, {});
+  view.copy_shared_buffer(arr, mlx::core::Strides{1}, arr.flags(),
+                          /*data_size=*/0, /*offset=*/0);
+  return view;
+}
+
 // Bind a persistent/resident GDN input (lane state or static weight) with 0 CB
 // budget charge when not freshly copied, avoiding premature CB commits.
 inline void bind_gdn_resident_input(mlx::core::metal::CommandEncoder &enc,
@@ -569,6 +606,8 @@ enum class GdnKernel : uint8_t {
   VerifyBatchDeferredLanesSplit,
   VerifyTreeDeferred,
   VerifyTreeDeferredSplit,
+  VerifyTreeDeferredLanes,
+  VerifyTreeDeferredLanesSplit,
   ReplaySettle,
   RmsGate,
   Count,
@@ -599,6 +638,10 @@ const char *gdn_kernel_symbol(GdnKernel k) {
       return "qwen4_gdn_verify_tree_deferred";
     case GdnKernel::VerifyTreeDeferredSplit:
       return "qwen4_gdn_verify_tree_deferred_split";
+    case GdnKernel::VerifyTreeDeferredLanes:
+      return "qwen4_gdn_verify_tree_deferred_lanes";
+    case GdnKernel::VerifyTreeDeferredLanesSplit:
+      return "qwen4_gdn_verify_tree_deferred_lanes_split";
     case GdnKernel::ReplaySettle:
       return "qwen4_gdn_replay_settle";
     case GdnKernel::RmsGate:
@@ -1145,6 +1188,7 @@ public:
 
     uint32_t write_state_mask = 0u;
     std::array<array *, kGdnDeferredLanesMaxLanes> state_out_bind{};
+    std::array<bool, kGdnDeferredLanesMaxLanes> donated{};
     for (uint32_t l = 0u; l < num_lanes_; ++l) {
       const auto &raw = inputs[14 + l];
       auto &dst = outputs[6 + l];
@@ -1173,6 +1217,7 @@ public:
                 mlx::core::allocator::max_reusable_size(dst.nbytes());
         if (donate) {
           dst.copy_shared_buffer(raw);
+          donated[l] = true;
         } else {
           dst.set_data(mlx::core::allocator::malloc(dst.nbytes()));
         }
@@ -1248,9 +1293,14 @@ public:
         for (uint32_t l = 0u; l < kGdnDeferredLanesChunk; ++l) {
           if (l < chunk_lanes) {
             const uint32_t gl = chunk_start + l;
-            bind_gdn_resident_input(
-                enc, *state_in_bound[gl], inputs[14 + gl],
-                8 + static_cast<int>(l));
+            if (donated[gl]) {
+              enc.set_input_array(zero_budget_alias(inputs[14 + gl]),
+                                  8 + static_cast<int>(l));
+            } else {
+              bind_gdn_resident_input(
+                  enc, *state_in_bound[gl], inputs[14 + gl],
+                  8 + static_cast<int>(l));
+            }
           } else {
             enc.set_input_array(*bound[5], 8 + static_cast<int>(l));
           }
@@ -1265,9 +1315,14 @@ public:
         }
         for (uint32_t l = 0u; l < kGdnDeferredLanesChunk; ++l) {
           const uint32_t gl = chunk_start + l;
-          enc.set_output_array(
-              *(l < chunk_lanes ? state_out_bind[gl] : &get_dummy_state_out()),
-              19 + static_cast<int>(l));
+          if (l < chunk_lanes && donated[gl]) {
+            array view = zero_budget_alias(inputs[14 + gl]);
+            enc.set_output_array(view, 19 + static_cast<int>(l));
+          } else {
+            enc.set_output_array(
+                *(l < chunk_lanes ? state_out_bind[gl] : &get_dummy_state_out()),
+                19 + static_cast<int>(l));
+          }
         }
         const auto chunk_params = make_chunk_params(chunk_start, chunk_lanes);
         enc.set_bytes(chunk_params, 28);
@@ -1311,9 +1366,14 @@ public:
         for (uint32_t l = 0u; l < kGdnDeferredLanesChunk; ++l) {
           if (l < chunk_lanes) {
             const uint32_t gl = chunk_start + l;
-            bind_gdn_resident_input(
-                enc, *state_in_bound[gl], inputs[14 + gl],
-                6 + static_cast<int>(l));
+            if (donated[gl]) {
+              enc.set_input_array(zero_budget_alias(inputs[14 + gl]),
+                                  6 + static_cast<int>(l));
+            } else {
+              bind_gdn_resident_input(
+                  enc, *state_in_bound[gl], inputs[14 + gl],
+                  6 + static_cast<int>(l));
+            }
           } else {
             enc.set_input_array(*bound[5], 6 + static_cast<int>(l));
           }
@@ -1328,9 +1388,14 @@ public:
         }
         for (uint32_t l = 0u; l < kGdnDeferredLanesChunk; ++l) {
           const uint32_t gl = chunk_start + l;
-          enc.set_output_array(
-              *(l < chunk_lanes ? state_out_bind[gl] : &get_dummy_state_out()),
-              17 + static_cast<int>(l));
+          if (l < chunk_lanes && donated[gl]) {
+            array view = zero_budget_alias(inputs[14 + gl]);
+            enc.set_output_array(view, 17 + static_cast<int>(l));
+          } else {
+            enc.set_output_array(
+                *(l < chunk_lanes ? state_out_bind[gl] : &get_dummy_state_out()),
+                17 + static_cast<int>(l));
+          }
         }
         const auto chunk_params = make_chunk_params(chunk_start, chunk_lanes);
         enc.set_bytes(chunk_params, 26);
@@ -1499,6 +1564,7 @@ public:
         }
       }
     }
+    bool donated = false;
     for (size_t i = 0; i < outputs.size(); ++i) {
       if (i == 1) {
         const auto &raw = inputs[8];
@@ -1521,6 +1587,7 @@ public:
                 mlx::core::allocator::max_reusable_size(dst.nbytes());
         if (donate) {
           dst.copy_shared_buffer(raw);
+          donated = true;
         } else {
           dst.set_data(mlx::core::allocator::malloc(dst.nbytes()));
         }
@@ -1556,14 +1623,21 @@ public:
       auto *pipe = get_cached_gdn_pipe(d, GdnKernel::VerifyTreeDeferred).pipe;
       enc.set_compute_pipeline_state(pipe);
       for (int i = 0; i < 18; ++i) {
-        if (i >= 4 && i <= 8) {
+        if (i == 8 && donated) {
+          enc.set_input_array(zero_budget_alias(inputs[8]), 8);
+        } else if (i >= 4 && i <= 8) {
           bind_gdn_resident_input(enc, *bound[i], inputs[i], i);
         } else {
           enc.set_input_array(*bound[i], i);
         }
       }
       for (int i = 0; i < 7; ++i) {
-        enc.set_output_array(outputs[i], 18 + i);
+        if (i == 1 && donated) {
+          array view = zero_budget_alias(inputs[8]);
+          enc.set_output_array(view, 18 + i);
+        } else {
+          enc.set_output_array(outputs[i], 18 + i);
+        }
       }
       enc.set_bytes(params, 25);
       enc.dispatch_threadgroups(MTL::Size(1u, 1u, hv_),
@@ -1583,13 +1657,22 @@ public:
       bind_gdn_resident_input(enc, *bound[4], inputs[4], 3);
       bind_gdn_resident_input(enc, *bound[5], inputs[5], 4);
       bind_gdn_resident_input(enc, *bound[6], inputs[6], 5);
-      bind_gdn_resident_input(enc, *bound[8], inputs[8], 6);
+      if (donated) {
+        enc.set_input_array(zero_budget_alias(inputs[8]), 6);
+      } else {
+        bind_gdn_resident_input(enc, *bound[8], inputs[8], 6);
+      }
       for (int i = 1; i < 10; ++i) {
         enc.set_input_array(*bound[8 + i], 6 + i);
       }
       enc.set_output_array(y_tmp, 16);
       for (int i = 1; i < 7; ++i) {
-        enc.set_output_array(outputs[i], 16 + i);
+        if (i == 1 && donated) {
+          array view = zero_budget_alias(inputs[8]);
+          enc.set_output_array(view, 16 + i);
+        } else {
+          enc.set_output_array(outputs[i], 16 + i);
+        }
       }
       enc.set_bytes(params, 23);
       enc.dispatch_threadgroups(MTL::Size(1u, v_splits_, hv_),
@@ -1615,6 +1698,436 @@ private:
   uint32_t hk_;
   uint32_t hv_;
   bool inplace_state_;
+};
+
+class Qwen4GdnVerifyTreeDeferredLanes final : public mlx::core::fast::Custom {
+public:
+  Qwen4GdnVerifyTreeDeferredLanes(
+      mlx::core::Stream s, float eps, bool tiled_heads, bool sigmoid_gate,
+      uint32_t v_splits, uint32_t hk, uint32_t hv, uint32_t num_lanes,
+      uint32_t inplace_state_mask, std::array<int32_t, 9> row_offsets,
+      std::array<int32_t, 8> prev_row_offsets,
+      std::array<uint32_t, 8> prev_masks,
+      std::array<uint32_t, 8> conv_in_lane_idx,
+      std::array<uint16_t, 32> tree_ancestors,
+      std::array<int8_t, 32 * 8> conv_taps)
+      : Custom(s,
+               [](std::vector<array>) -> std::vector<array> {
+                 throw std::runtime_error(
+                     "Qwen4GdnVerifyTreeDeferredLanes has no fallback");
+               }),
+        eps_(eps), tiled_heads_(tiled_heads), sigmoid_gate_(sigmoid_gate),
+        v_splits_(v_splits), hk_(hk), hv_(hv), num_lanes_(num_lanes),
+        inplace_state_mask_(inplace_state_mask), row_offsets_(row_offsets),
+        prev_row_offsets_(prev_row_offsets), prev_masks_(prev_masks),
+        conv_in_lane_idx_(conv_in_lane_idx), tree_ancestors_(tree_ancestors),
+        conv_taps_(conv_taps) {}
+
+  DEFINE_NAME(Qwen4GdnVerifyTreeDeferredLanes)
+
+  bool is_equivalent(const mlx::core::Primitive &other) const override {
+    if (typeid(*this) != typeid(other)) {
+      return false;
+    }
+    const auto &o =
+        static_cast<const Qwen4GdnVerifyTreeDeferredLanes &>(other);
+    return eps_ == o.eps_ && tiled_heads_ == o.tiled_heads_ &&
+           sigmoid_gate_ == o.sigmoid_gate_ && v_splits_ == o.v_splits_ &&
+           hk_ == o.hk_ && hv_ == o.hv_ && num_lanes_ == o.num_lanes_ &&
+           inplace_state_mask_ == o.inplace_state_mask_ &&
+           row_offsets_ == o.row_offsets_ &&
+           prev_row_offsets_ == o.prev_row_offsets_ &&
+           prev_masks_ == o.prev_masks_ &&
+           conv_in_lane_idx_ == o.conv_in_lane_idx_ &&
+           tree_ancestors_ == o.tree_ancestors_ &&
+           conv_taps_ == o.conv_taps_;
+  }
+
+  std::vector<Shape>
+  output_shapes(const std::vector<array> &inputs) override {
+    const int t_tot = inputs[0].shape(-2);
+    const int lanes = static_cast<int>(num_lanes_);
+    const int hist_len = inputs[8].shape(1);
+    const int hk = static_cast<int>(hk_);
+    const int hv = static_cast<int>(hv_);
+    const int width = static_cast<int>((2u * hk_ + hv_) * 128u);
+    std::vector<Shape> shapes{
+        Shape{1, t_tot, hv * 128}, Shape{lanes, hist_len, width},
+        Shape{t_tot, hk, 128},     Shape{t_tot, hv, 128},
+        Shape{t_tot, hv},          Shape{t_tot, hv},
+    };
+    shapes.reserve(6 + num_lanes_);
+    for (uint32_t l = 0u; l < num_lanes_; ++l) {
+      shapes.push_back(Shape{1, hv, 128, 128});
+    }
+    return shapes;
+  }
+
+  void eval_cpu(const std::vector<array> &, std::vector<array> &) override {
+    throw std::runtime_error("Qwen4GdnVerifyTreeDeferredLanes requires Metal");
+  }
+
+  std::vector<array> vjp(const std::vector<array> &, const std::vector<array> &,
+                         const std::vector<int> &,
+                         const std::vector<array> &) override {
+    throw std::runtime_error(
+        "Qwen4GdnVerifyTreeDeferredLanes is inference-only");
+  }
+
+  void eval_gpu(const std::vector<array> &inputs,
+                std::vector<array> &outputs) override {
+    auto &s = stream();
+    auto &d = mlx::core::metal::device(s.device);
+    auto &enc = mlx::core::metal::get_command_encoder(s);
+
+    uint32_t qkv_stride_t = 0u;
+    uint32_t z_stride_t = 0u;
+    uint32_t a_stride_t = 0u;
+    uint32_t b_stride_t = 0u;
+    uint32_t prev_qkv_stride_t = 0u;
+    std::array<std::optional<array>, 14> copies;
+    std::array<const array *, 14> bound{};
+    for (size_t i = 0; i < 14; ++i) {
+      if (i == 0) {
+        bound[i] = &ensure_gdn_strided_2d_ref(
+            inputs[i], copies[i], s, enc, qkv_stride_t, 8u);
+      } else if (i == 1) {
+        bound[i] = &ensure_gdn_strided_2d_ref(
+            inputs[i], copies[i], s, enc, z_stride_t, 8u);
+      } else if (i == 2) {
+        bound[i] = &ensure_gdn_strided_2d_ref(
+            inputs[i], copies[i], s, enc, a_stride_t, 4u);
+      } else if (i == 3) {
+        bound[i] = &ensure_gdn_strided_2d_ref(
+            inputs[i], copies[i], s, enc, b_stride_t, 4u);
+      } else if (i == 4) {
+        bound[i] = &ensure_gdn_aligned_ref(inputs[i], 16u, copies[i], s, enc);
+      } else if (i == 8 || i == 10 || i == 11) {
+        bound[i] = &ensure_gdn_aligned_ref(inputs[i], 8u, copies[i], s, enc);
+      } else if (i == 9) {
+        bound[i] = &ensure_gdn_strided_2d_ref(
+            inputs[i], copies[i], s, enc, prev_qkv_stride_t, 8u);
+      } else {
+        bound[i] = &ensure_gdn_contiguous_ref(inputs[i], copies[i], s, enc);
+      }
+    }
+
+    std::array<std::optional<array>, kGdnDeferredLanesMaxLanes> state_in_copies;
+    std::array<const array *, kGdnDeferredLanesMaxLanes> state_in_bound{};
+    for (uint32_t l = 0u; l < num_lanes_; ++l) {
+      state_in_bound[l] = &ensure_gdn_aligned_ref(
+          inputs[14 + l], 16u, state_in_copies[l], s, enc);
+    }
+
+    for (size_t i = 0; i < 6; ++i) {
+      outputs[i].set_data(mlx::core::allocator::malloc(outputs[i].nbytes()));
+    }
+
+    std::optional<array> dummy_state_out;
+    auto get_dummy_state_out = [&]() -> array & {
+      if (!dummy_state_out.has_value()) {
+        array dummy({4}, mlx::core::float32, nullptr, {});
+        dummy.set_data(mlx::core::allocator::malloc(dummy.nbytes()));
+        enc.add_temporary(dummy);
+        dummy_state_out.emplace(std::move(dummy));
+      }
+      return *dummy_state_out;
+    };
+
+    std::array<bool, kGdnDeferredLanesMaxLanes> distinct_buf{};
+    const size_t total_inputs = inputs.size();
+    for (uint32_t l = 0u; l < num_lanes_; ++l) {
+      const size_t self_idx = 14u + l;
+      const void *bp = inputs[self_idx].data_shared_ptr()
+                           ? inputs[self_idx].buffer().ptr()
+                           : nullptr;
+      if (bp == nullptr) {
+        distinct_buf[l] = false;
+        continue;
+      }
+      bool unique = true;
+      for (size_t j = 0u; j < total_inputs; ++j) {
+        if (j == self_idx) {
+          continue;
+        }
+        const void *other_bp =
+            inputs[j].data_shared_ptr() ? inputs[j].buffer().ptr() : nullptr;
+        if (other_bp == bp) {
+          unique = false;
+          break;
+        }
+      }
+      distinct_buf[l] = unique;
+    }
+
+    uint32_t write_state_mask = 0u;
+    std::array<array *, kGdnDeferredLanesMaxLanes> state_out_bind{};
+    std::array<bool, kGdnDeferredLanesMaxLanes> donated{};
+    for (uint32_t l = 0u; l < num_lanes_; ++l) {
+      const auto &raw = inputs[14 + l];
+      auto &dst = outputs[6 + l];
+      if (prev_masks_[l] == 0u && raw.flags().row_contiguous &&
+          (raw.offset() % 16u) == 0u) {
+        dst.copy_shared_buffer(raw);
+        state_out_bind[l] = &get_dummy_state_out();
+      } else {
+        const bool donate =
+            ((inplace_state_mask_ & (1u << l)) != 0u) && distinct_buf[l] &&
+            state_in_bound[l] == &raw && !raw.is_tracer() && !dst.is_tracer() &&
+            raw.dtype() == mlx::core::float32 && raw.shape() == dst.shape() &&
+            raw.flags().row_contiguous && raw.offset() == 0 &&
+            raw.data_shared_ptr() != nullptr &&
+            raw.data_shared_ptr().use_count() == 1 &&
+            raw.data_shared_ptr()->is_owned() &&
+            raw.buffer_size() >= dst.nbytes() &&
+            raw.buffer_size() <=
+                mlx::core::allocator::max_reusable_size(dst.nbytes());
+        if (donate) {
+          dst.copy_shared_buffer(raw);
+          donated[l] = true;
+        } else {
+          dst.set_data(mlx::core::allocator::malloc(dst.nbytes()));
+        }
+        state_out_bind[l] = &dst;
+        write_state_mask |= (1u << l);
+      }
+    }
+    for (uint32_t l = num_lanes_; l < kGdnDeferredLanesMaxLanes; ++l) {
+      state_out_bind[l] = &get_dummy_state_out();
+    }
+
+    const uint32_t total_rows = static_cast<uint32_t>(bound[0]->shape(-2));
+    const uint32_t prev_total_rows = static_cast<uint32_t>(bound[9]->shape(-2));
+    const uint32_t kc = static_cast<uint32_t>(bound[8]->shape(1) + 1);
+    const uint32_t gate_flags = 1u | (sigmoid_gate_ ? 0u : 2u);
+    auto make_chunk_params = [&](uint32_t chunk_start,
+                                 uint32_t chunk_lanes) -> GdnVerifyTreeLanesParams {
+      GdnVerifyTreeLanesParams params{};
+      params.num_lanes = chunk_lanes;
+      params.total_rows = total_rows;
+      params.prev_total_rows = prev_total_rows;
+      params.kc = kc;
+      params.tiled_heads = tiled_heads_ ? 1u : 0u;
+      params.eps = eps_;
+      params.v_splits = v_splits_;
+      params.flags = gate_flags;
+      params.hk = hk_;
+      params.hv = hv_;
+      params.qkv_stride_t = qkv_stride_t;
+      params.z_stride_t = z_stride_t;
+      params.prev_qkv_stride_t = prev_qkv_stride_t;
+      params.write_state_mask = (write_state_mask >> chunk_start) & 0xFu;
+      for (uint32_t i = 0u; i <= chunk_lanes; ++i) {
+        params.row_offsets[i] = row_offsets_[chunk_start + i];
+      }
+      for (uint32_t i = 0u; i < chunk_lanes; ++i) {
+        params.prev_row_offsets[i] = prev_row_offsets_[chunk_start + i];
+        params.prev_masks[i] = prev_masks_[chunk_start + i];
+        params.conv_in_lane_idx[i] = conv_in_lane_idx_[chunk_start + i];
+      }
+      params.a_stride_t = a_stride_t;
+      params.b_stride_t = b_stride_t;
+      params.conv_out_lane_offset = chunk_start;
+      params._pad1 = 0u;
+      params._pad2 = 0u;
+      for (uint32_t r = 0u; r < 32u; ++r) {
+        params.tree_ancestors[r] = tree_ancestors_[r];
+      }
+      for (uint32_t k = 0u; k < 32u * 8u; ++k) {
+        params.conv_taps[k] = conv_taps_[k];
+      }
+      return params;
+    };
+
+    if (v_splits_ == 1u) {
+      auto *pipe =
+          get_cached_gdn_pipe(d, GdnKernel::VerifyTreeDeferredLanes).pipe;
+      enc.set_compute_pipeline_state(pipe);
+      enc.set_input_array(*bound[0], 0);
+      enc.set_input_array(*bound[1], 1);
+      enc.set_input_array(*bound[2], 2);
+      enc.set_input_array(*bound[3], 3);
+      bind_gdn_resident_input(enc, *bound[4], inputs[4], 4);
+      enc.set_input_array(*bound[5], 5);
+      bind_gdn_resident_input(enc, *bound[6], inputs[6], 6);
+      bind_gdn_resident_input(enc, *bound[7], inputs[7], 7);
+      enc.set_input_array(*bound[8], 12);
+      for (int i = 0; i < 5; ++i) {
+        enc.set_input_array(*bound[9 + i], 13 + i);
+      }
+      auto dispatch_chunk = [&](uint32_t chunk_start, uint32_t chunk_lanes,
+                                bool bind_shared_outputs) {
+        for (uint32_t l = 0u; l < kGdnDeferredLanesChunk; ++l) {
+          if (l < chunk_lanes) {
+            const uint32_t gl = chunk_start + l;
+            if (donated[gl]) {
+              enc.set_input_array(zero_budget_alias(inputs[14 + gl]),
+                                  8 + static_cast<int>(l));
+            } else {
+              bind_gdn_resident_input(
+                  enc, *state_in_bound[gl], inputs[14 + gl],
+                  8 + static_cast<int>(l));
+            }
+          } else {
+            enc.set_input_array(*bound[5], 8 + static_cast<int>(l));
+          }
+        }
+        if (bind_shared_outputs) {
+          enc.set_output_array(outputs[0], 18);
+          enc.set_output_array(outputs[1], 23);
+          enc.set_output_array(outputs[2], 24);
+          enc.set_output_array(outputs[3], 25);
+          enc.set_output_array(outputs[4], 26);
+          enc.set_output_array(outputs[5], 27);
+        }
+        for (uint32_t l = 0u; l < kGdnDeferredLanesChunk; ++l) {
+          const uint32_t gl = chunk_start + l;
+          if (l < chunk_lanes && donated[gl]) {
+            array view = zero_budget_alias(inputs[14 + gl]);
+            enc.set_output_array(view, 19 + static_cast<int>(l));
+          } else {
+            enc.set_output_array(
+                *(l < chunk_lanes ? state_out_bind[gl] : &get_dummy_state_out()),
+                19 + static_cast<int>(l));
+          }
+        }
+        const auto chunk_params = make_chunk_params(chunk_start, chunk_lanes);
+        enc.set_bytes(chunk_params, 28);
+        enc.dispatch_threadgroups(
+            MTL::Size(1u, 1u, size_t(chunk_lanes) * hv_),
+            MTL::Size(32u, 32u, 1u));
+      };
+      if (num_lanes_ <= kGdnDeferredLanesChunk) {
+        dispatch_chunk(0u, num_lanes_, /*bind_shared_outputs=*/true);
+      } else {
+        auto concurrent = enc.start_concurrent();
+        for (uint32_t start = 0u; start < num_lanes_;
+             start += kGdnDeferredLanesChunk) {
+          const uint32_t chunk_lanes =
+              std::min<uint32_t>(kGdnDeferredLanesChunk, num_lanes_ - start);
+          dispatch_chunk(start, chunk_lanes, /*bind_shared_outputs=*/start == 0u);
+        }
+      }
+    } else {
+      array y_tmp({static_cast<int>(total_rows), static_cast<int>(hv_), 128},
+                  mlx::core::bfloat16, nullptr, {});
+      y_tmp.set_data(mlx::core::allocator::malloc(y_tmp.nbytes()));
+      enc.add_temporary(y_tmp);
+
+      auto *pipe_split =
+          get_cached_gdn_pipe(d, GdnKernel::VerifyTreeDeferredLanesSplit).pipe;
+      enc.set_compute_pipeline_state(pipe_split);
+      enc.set_input_array(*bound[0], 0);
+      enc.set_input_array(*bound[2], 1);
+      enc.set_input_array(*bound[3], 2);
+      bind_gdn_resident_input(enc, *bound[4], inputs[4], 3);
+      enc.set_input_array(*bound[5], 4);
+      bind_gdn_resident_input(enc, *bound[6], inputs[6], 5);
+      enc.set_input_array(*bound[8], 10);
+      for (int i = 0; i < 5; ++i) {
+        enc.set_input_array(*bound[9 + i], 11 + i);
+      }
+      auto dispatch_split_chunk = [&](uint32_t chunk_start,
+                                      uint32_t chunk_lanes,
+                                      bool bind_shared_outputs) {
+        for (uint32_t l = 0u; l < kGdnDeferredLanesChunk; ++l) {
+          if (l < chunk_lanes) {
+            const uint32_t gl = chunk_start + l;
+            if (donated[gl]) {
+              enc.set_input_array(zero_budget_alias(inputs[14 + gl]),
+                                  6 + static_cast<int>(l));
+            } else {
+              bind_gdn_resident_input(
+                  enc, *state_in_bound[gl], inputs[14 + gl],
+                  6 + static_cast<int>(l));
+            }
+          } else {
+            enc.set_input_array(*bound[5], 6 + static_cast<int>(l));
+          }
+        }
+        if (bind_shared_outputs) {
+          enc.set_output_array(y_tmp, 16);
+          enc.set_output_array(outputs[1], 21);
+          enc.set_output_array(outputs[2], 22);
+          enc.set_output_array(outputs[3], 23);
+          enc.set_output_array(outputs[4], 24);
+          enc.set_output_array(outputs[5], 25);
+        }
+        for (uint32_t l = 0u; l < kGdnDeferredLanesChunk; ++l) {
+          const uint32_t gl = chunk_start + l;
+          if (l < chunk_lanes && donated[gl]) {
+            array view = zero_budget_alias(inputs[14 + gl]);
+            enc.set_output_array(view, 17 + static_cast<int>(l));
+          } else {
+            enc.set_output_array(
+                *(l < chunk_lanes ? state_out_bind[gl] : &get_dummy_state_out()),
+                17 + static_cast<int>(l));
+          }
+        }
+        const auto chunk_params = make_chunk_params(chunk_start, chunk_lanes);
+        enc.set_bytes(chunk_params, 26);
+        enc.dispatch_threadgroups(
+            MTL::Size(1u, v_splits_, size_t(chunk_lanes) * hv_),
+            MTL::Size(32u, 32u / v_splits_, 1u));
+      };
+      if (num_lanes_ <= kGdnDeferredLanesChunk) {
+        dispatch_split_chunk(0u, num_lanes_, /*bind_shared_outputs=*/true);
+      } else {
+        auto concurrent = enc.start_concurrent();
+        for (uint32_t start = 0u; start < num_lanes_;
+             start += kGdnDeferredLanesChunk) {
+          const uint32_t chunk_lanes =
+              std::min<uint32_t>(kGdnDeferredLanesChunk, num_lanes_ - start);
+          dispatch_split_chunk(start, chunk_lanes,
+                               /*bind_shared_outputs=*/start == 0u);
+        }
+      }
+
+      const GdnVerifyBatchParams gate_params{
+          num_lanes_,
+          total_rows,
+          prev_total_rows,
+          kc,
+          tiled_heads_ ? 1u : 0u,
+          eps_,
+          v_splits_,
+          gate_flags,
+          hk_,
+          hv_,
+          qkv_stride_t,
+          z_stride_t,
+          prev_qkv_stride_t,
+          a_stride_t,
+          b_stride_t,
+          0u,
+      };
+      auto *pipe_norm = get_cached_gdn_pipe(d, GdnKernel::RmsGate).pipe;
+      enc.set_compute_pipeline_state(pipe_norm);
+      enc.set_input_array(y_tmp, 0);
+      enc.set_input_array(*bound[1], 1);
+      bind_gdn_resident_input(enc, *bound[7], inputs[7], 2);
+      enc.set_output_array(outputs[0], 3);
+      enc.set_bytes(gate_params, 4);
+      enc.dispatch_threadgroups(MTL::Size(1u, hv_, total_rows),
+                                MTL::Size(32u, 1u, 1u));
+    }
+  }
+
+private:
+  float eps_;
+  bool tiled_heads_;
+  bool sigmoid_gate_;
+  uint32_t v_splits_;
+  uint32_t hk_;
+  uint32_t hv_;
+  uint32_t num_lanes_;
+  uint32_t inplace_state_mask_;
+  std::array<int32_t, 9> row_offsets_;
+  std::array<int32_t, 8> prev_row_offsets_;
+  std::array<uint32_t, 8> prev_masks_;
+  std::array<uint32_t, 8> conv_in_lane_idx_;
+  std::array<uint16_t, 32> tree_ancestors_;
+  std::array<int8_t, 32 * 8> conv_taps_;
 };
 
 class Qwen4GdnReplaySettle final : public mlx::core::fast::Custom {
@@ -2658,6 +3171,332 @@ extern "C" bool mlx_qwen4_gdn_verify_tree_deferred(
   (void)tiled_heads;
   (void)sigmoid_gate;
   (void)inplace_state;
+  return false;
+#endif
+}
+
+extern "C" bool mlx_qwen4_gdn_verify_tree_deferred_lanes(
+    mlx_array *qkv, mlx_array *z, mlx_array *a, mlx_array *b,
+    mlx_array *conv_w, mlx_array *scale, mlx_array *dt, mlx_array *norm_w,
+    const mlx_array *const *state_ins, int num_lanes, mlx_array *conv_in,
+    mlx_array *prev_qkv, mlx_array *prev_k, mlx_array *prev_v,
+    mlx_array *prev_g, mlx_array *prev_beta, const int32_t *row_offsets,
+    const int32_t *prev_row_offsets, const uint32_t *prev_masks,
+    const uint32_t *conv_in_lane_idx, const uint16_t *tree_ancestors,
+    const int8_t *conv_taps, uint32_t inplace_state_mask, double eps,
+    bool tiled_heads, bool sigmoid_gate, mlx_array **outputs) {
+  if (!outputs || num_lanes < 1 || num_lanes > 8)
+    return false;
+  for (int i = 0; i < 6 + num_lanes; ++i)
+    outputs[i] = nullptr;
+#ifdef MLX_NODE_METAL_ENABLED
+  try {
+    if (!mlx::core::metal::is_available() ||
+        !(mlx::core::default_device() == mlx::core::Device::gpu) ||
+        !std::isfinite(eps) || eps <= 0.0) {
+      return false;
+    }
+    if (!qkv || !z || !a || !b || !conv_w || !scale || !dt || !norm_w ||
+        !state_ins || !conv_in || !prev_qkv || !prev_k || !prev_v || !prev_g ||
+        !prev_beta || !row_offsets || !prev_row_offsets || !prev_masks ||
+        !conv_in_lane_idx || !tree_ancestors || !conv_taps) {
+      return false;
+    }
+    for (int l = 0; l < num_lanes; ++l) {
+      if (!state_ins[l]) {
+        return false;
+      }
+    }
+
+    auto qkv_a = *reinterpret_cast<array *>(qkv);
+    auto z_a = *reinterpret_cast<array *>(z);
+    auto a_a = *reinterpret_cast<array *>(a);
+    auto b_a = *reinterpret_cast<array *>(b);
+    auto conv_a = *reinterpret_cast<array *>(conv_w);
+    auto scale_a = *reinterpret_cast<array *>(scale);
+    auto dt_a = *reinterpret_cast<array *>(dt);
+    auto norm_a = *reinterpret_cast<array *>(norm_w);
+    auto cin_a = *reinterpret_cast<array *>(conv_in);
+    auto pqkv_a = *reinterpret_cast<array *>(prev_qkv);
+    auto pk_a = *reinterpret_cast<array *>(prev_k);
+    auto pv_a = *reinterpret_cast<array *>(prev_v);
+    auto pg_a = *reinterpret_cast<array *>(prev_g);
+    auto pb_a = *reinterpret_cast<array *>(prev_beta);
+
+    if (qkv_a.dtype() != mlx::core::bfloat16 ||
+        z_a.dtype() != mlx::core::bfloat16 ||
+        (a_a.dtype() != mlx::core::float32 &&
+         a_a.dtype() != mlx::core::bfloat16) ||
+        (b_a.dtype() != mlx::core::float32 &&
+         b_a.dtype() != mlx::core::bfloat16) ||
+        conv_a.dtype() != mlx::core::float32 ||
+        scale_a.dtype() != mlx::core::float32 ||
+        dt_a.dtype() != mlx::core::float32 ||
+        norm_a.dtype() != mlx::core::float32 ||
+        cin_a.dtype() != mlx::core::bfloat16 ||
+        pqkv_a.dtype() != mlx::core::bfloat16 ||
+        pk_a.dtype() != mlx::core::bfloat16 ||
+        pv_a.dtype() != mlx::core::bfloat16 ||
+        pg_a.dtype() != mlx::core::float32 ||
+        pb_a.dtype() != mlx::core::float32) {
+      return false;
+    }
+
+    // Verify native MLX donatability per lane BEFORE copying any state handle
+    // into `states`, `inputs`, or `array::make_arrays`.
+    uint32_t verified_inplace_mask = 0u;
+    int hv = 0;
+    for (int l = 0; l < num_lanes; ++l) {
+      const auto &s_ref = *reinterpret_cast<const array *>(state_ins[l]);
+      if (s_ref.dtype() != mlx::core::float32 || s_ref.ndim() != 4 ||
+          s_ref.shape(0) != 1 || s_ref.shape(1) < 1 || s_ref.shape(2) != 128 ||
+          s_ref.shape(3) != 128) {
+        return false;
+      }
+      if (l == 0) {
+        hv = s_ref.shape(1);
+      } else if (s_ref.shape(1) != hv) {
+        return false;
+      }
+      if (((inplace_state_mask & (1u << l)) != 0u) && prev_masks[l] != 0u) {
+        bool dup_lane = false;
+        for (int j = 0; j < num_lanes; ++j) {
+          if (j != l &&
+              (state_ins[j] == state_ins[l] ||
+               (state_ins[j] != nullptr &&
+                reinterpret_cast<const array *>(state_ins[j])->id() ==
+                    s_ref.id()))) {
+            dup_lane = true;
+            break;
+          }
+        }
+        if (!dup_lane && gdn_state_is_donatable_ref(s_ref)) {
+          verified_inplace_mask |= (1u << l);
+        }
+      }
+    }
+
+    std::vector<array> states;
+    states.reserve(num_lanes);
+    for (int l = 0; l < num_lanes; ++l) {
+      states.push_back(*reinterpret_cast<const array *>(state_ins[l]));
+    }
+
+    if (cin_a.ndim() != 3 || cin_a.shape(0) < 1 || cin_a.shape(1) < 1 ||
+        cin_a.shape(1) > 7) {
+      return false;
+    }
+    const uint32_t conv_in_lanes = static_cast<uint32_t>(cin_a.shape(0));
+    const int hist_len = cin_a.shape(1);
+    const int kc = hist_len + 1;
+    const int width = cin_a.shape(2);
+    const int v_width = hv * 128;
+    if (width <= v_width || ((width - v_width) % 256) != 0) {
+      return false;
+    }
+    const int hk = (width - v_width) / 256;
+    if (hk < 1 || (hv % hk) != 0) {
+      return false;
+    }
+
+    int t_tot = 0;
+    if (qkv_a.ndim() == 3 && qkv_a.shape(0) == 1 && qkv_a.shape(2) == width) {
+      t_tot = qkv_a.shape(1);
+    } else if (qkv_a.ndim() == 2 && qkv_a.shape(1) == width) {
+      t_tot = qkv_a.shape(0);
+    } else {
+      return false;
+    }
+    if (t_tot < 1 || t_tot > 32 ||
+        z_a.size() != size_t(t_tot) * size_t(v_width) ||
+        a_a.size() != size_t(t_tot) * size_t(hv) ||
+        b_a.size() != size_t(t_tot) * size_t(hv)) {
+      return false;
+    }
+    if (conv_a.size() != size_t(width) * size_t(kc) ||
+        scale_a.size() != size_t(hv) || dt_a.size() != size_t(hv) ||
+        norm_a.size() != 128) {
+      return false;
+    }
+    if (pqkv_a.ndim() != 2 || pqkv_a.shape(0) < 1 || pqkv_a.shape(1) != width) {
+      return false;
+    }
+    const int p_tot = pqkv_a.shape(0);
+    if (pk_a.shape() != Shape{p_tot, hk, 128} ||
+        pv_a.shape() != Shape{p_tot, hv, 128} ||
+        pg_a.shape() != Shape{p_tot, hv} ||
+        pb_a.shape() != Shape{p_tot, hv}) {
+      return false;
+    }
+
+    std::array<int32_t, 9> roff_arr{};
+    std::array<int32_t, 8> proff_arr{};
+    std::array<uint32_t, 8> pmask_arr{};
+    std::array<uint32_t, 8> cin_idx_arr{};
+    std::array<uint16_t, 32> anc_arr{};
+    std::array<int8_t, 32 * 8> taps_arr{};
+    if (row_offsets[0] != 0 || row_offsets[num_lanes] != t_tot) {
+      return false;
+    }
+    roff_arr[0] = 0;
+    for (int l = 0; l < num_lanes; ++l) {
+      const int row_start = row_offsets[l];
+      const int row_end = row_offsets[l + 1];
+      const int t_l = row_end - row_start;
+      if (t_l < 1 || t_l > 16 || row_end > t_tot) {
+        return false;
+      }
+      roff_arr[l + 1] = row_end;
+      if (conv_in_lane_idx[l] >= conv_in_lanes) {
+        return false;
+      }
+      cin_idx_arr[l] = conv_in_lane_idx[l];
+      pmask_arr[l] = prev_masks[l];
+      if (prev_masks[l] != 0u) {
+        const int hi_bit = 31 - __builtin_clz(prev_masks[l]);
+        if (prev_row_offsets[l] < 0 || prev_row_offsets[l] + hi_bit >= p_tot) {
+          return false;
+        }
+        proff_arr[l] = prev_row_offsets[l];
+      }
+      for (int r = 0; r < t_l; ++r) {
+        const int grow = row_start + r;
+        const uint16_t anc = tree_ancestors[grow];
+        if (((anc >> r) & 1u) == 0u ||
+            (r + 1 < 16 && (anc >> (r + 1)) != 0u)) {
+          return false;
+        }
+        anc_arr[grow] = anc;
+        for (int j = 0; j < kc; ++j) {
+          const int8_t tap = conv_taps[grow * kc + j];
+          if (static_cast<int>(tap) >= t_l) {
+            return false;
+          }
+          taps_arr[grow * kc + j] = tap;
+        }
+      }
+    }
+
+    auto stream = mlx::core::default_stream(mlx::core::Device::gpu);
+    auto &dev = mlx::core::metal::device(stream.device);
+    uint32_t v_splits = 0u;
+    if (const auto &full_e =
+            get_cached_gdn_pipe(dev, GdnKernel::VerifyTreeDeferredLanes);
+        full_e.pipe && full_e.simd_width == 32u &&
+        choose_gdn_v_splits(full_e.max_tg_threads, true) == 1u) {
+      v_splits = 1u;
+    } else {
+      const auto &split_e =
+          get_cached_gdn_pipe(dev, GdnKernel::VerifyTreeDeferredLanesSplit);
+      const auto &norm_e = get_cached_gdn_pipe(dev, GdnKernel::RmsGate);
+      if (!split_e.pipe || split_e.simd_width != 32u || !norm_e.pipe ||
+          norm_e.simd_width != 32u || norm_e.max_tg_threads < 32u) {
+        return false;
+      }
+      v_splits = choose_gdn_v_splits(split_e.max_tg_threads, false);
+      if (v_splits < 2u) {
+        return false;
+      }
+    }
+
+    qkv_a = ensure_gdn_2d_or_b1(std::move(qkv_a), t_tot, width);
+    z_a = ensure_gdn_2d_or_b1(std::move(z_a), t_tot, v_width);
+    a_a = ensure_gdn_2d_or_b1(
+        a_a.dtype() == mlx::core::float32
+            ? std::move(a_a)
+            : mlx::core::astype(a_a, mlx::core::float32),
+        t_tot, hv);
+    b_a = ensure_gdn_2d_or_b1(
+        b_a.dtype() == mlx::core::float32
+            ? std::move(b_a)
+            : mlx::core::astype(b_a, mlx::core::float32),
+        t_tot, hv);
+    conv_a = ensure_gdn_shape(std::move(conv_a), {width, kc});
+    scale_a = ensure_gdn_shape(std::move(scale_a), {hv});
+    dt_a = ensure_gdn_shape(std::move(dt_a), {hv});
+    norm_a = ensure_gdn_shape(std::move(norm_a), {128});
+
+    std::vector<array> inputs;
+    inputs.reserve(14 + num_lanes);
+    inputs.push_back(std::move(qkv_a));
+    inputs.push_back(std::move(z_a));
+    inputs.push_back(std::move(a_a));
+    inputs.push_back(std::move(b_a));
+    inputs.push_back(std::move(conv_a));
+    inputs.push_back(std::move(scale_a));
+    inputs.push_back(std::move(dt_a));
+    inputs.push_back(std::move(norm_a));
+    inputs.push_back(std::move(cin_a));
+    inputs.push_back(std::move(pqkv_a));
+    inputs.push_back(std::move(pk_a));
+    inputs.push_back(std::move(pv_a));
+    inputs.push_back(std::move(pg_a));
+    inputs.push_back(std::move(pb_a));
+    for (auto &st : states) {
+      inputs.push_back(std::move(st));
+    }
+
+    std::vector<Shape> out_shapes{
+        Shape{1, t_tot, v_width}, Shape{num_lanes, hist_len, width},
+        Shape{t_tot, hk, 128},    Shape{t_tot, hv, 128},
+        Shape{t_tot, hv},         Shape{t_tot, hv},
+    };
+    std::vector<mlx::core::Dtype> out_dtypes{
+        mlx::core::bfloat16, mlx::core::bfloat16, mlx::core::bfloat16,
+        mlx::core::bfloat16, mlx::core::float32,  mlx::core::float32,
+    };
+    for (int l = 0; l < num_lanes; ++l) {
+      out_shapes.push_back(Shape{1, hv, 128, 128});
+      out_dtypes.push_back(mlx::core::float32);
+    }
+
+    auto prim = std::make_shared<Qwen4GdnVerifyTreeDeferredLanes>(
+        stream, static_cast<float>(eps), tiled_heads, sigmoid_gate, v_splits,
+        static_cast<uint32_t>(hk), static_cast<uint32_t>(hv),
+        static_cast<uint32_t>(num_lanes), verified_inplace_mask, roff_arr,
+        proff_arr, pmask_arr, cin_idx_arr, anc_arr, taps_arr);
+    auto res = array::make_arrays(std::move(out_shapes), std::move(out_dtypes),
+                                  prim, std::move(inputs));
+    std::vector<std::unique_ptr<array>> owned;
+    owned.reserve(6 + num_lanes);
+    for (auto &v : res) {
+      owned.push_back(std::make_unique<array>(std::move(v)));
+    }
+    for (int i = 0; i < 6 + num_lanes; ++i) {
+      outputs[i] = reinterpret_cast<mlx_array *>(owned[i].release());
+    }
+    return true;
+  } catch (const std::exception &e) {
+    std::cerr << "Qwen4 GDN verify tree deferred lanes: " << e.what()
+              << std::endl;
+    return false;
+  }
+#else
+  (void)qkv;
+  (void)z;
+  (void)a;
+  (void)b;
+  (void)conv_w;
+  (void)scale;
+  (void)dt;
+  (void)norm_w;
+  (void)state_ins;
+  (void)conv_in;
+  (void)prev_qkv;
+  (void)prev_k;
+  (void)prev_v;
+  (void)prev_g;
+  (void)prev_beta;
+  (void)row_offsets;
+  (void)prev_row_offsets;
+  (void)prev_masks;
+  (void)conv_in_lane_idx;
+  (void)tree_ancestors;
+  (void)conv_taps;
+  (void)inplace_state_mask;
+  (void)eps;
+  (void)tiled_heads;
+  (void)sigmoid_gate;
   return false;
 #endif
 }

@@ -484,6 +484,225 @@ impl SoloMetalQsaScalars {
     }
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) struct HcKeys {
+    pub(super) down: Arc<str>,
+    pub(super) up: Arc<str>,
+    pub(super) inject: Arc<str>,
+    pub(super) norm: Arc<str>,
+}
+
+impl HcKeys {
+    pub(super) fn for_prefix(gguf: bool, scope: &str, hf: &str, gg: &str) -> Self {
+        if gguf {
+            Self {
+                down: Arc::from(format!("{gg}_down.weight")),
+                up: Arc::from(format!("{gg}_up.weight")),
+                inject: Arc::from(format!("{gg}_inject.weight")),
+                norm: Arc::from(format!("{gg}_norm.weight")),
+            }
+        } else {
+            Self {
+                down: Arc::from(format!("{scope}{hf}.input_mix_weight_down.weight")),
+                up: Arc::from(format!("{scope}{hf}.input_mix_weight_up.weight")),
+                inject: Arc::from(format!("{scope}{hf}.block_inject_weight.weight")),
+                norm: Arc::from(format!("{scope}{hf}.hc_norm.weight")),
+            }
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) struct GdnKeys {
+    pub(super) fused_qkv_gate: Option<Arc<str>>,
+    pub(super) qkv: Arc<str>,
+    pub(super) z: Arc<str>,
+    pub(super) fused_ba: Option<Arc<str>>,
+    pub(super) a: Arc<str>,
+    pub(super) b: Arc<str>,
+    pub(super) a_log: Arc<str>,
+    pub(super) dt_bias: Arc<str>,
+    pub(super) conv1d: Arc<str>,
+    pub(super) norm: Arc<str>,
+    pub(super) out_proj: Arc<str>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) struct QsaKeys {
+    pub(super) q: Arc<str>,
+    pub(super) k: Arc<str>,
+    pub(super) v: Arc<str>,
+    pub(super) o: Arc<str>,
+    pub(super) q_norm: Arc<str>,
+    pub(super) k_norm: Arc<str>,
+    pub(super) iq: Arc<str>,
+    pub(super) ik: Arc<str>,
+    pub(super) iqk_hf: Arc<str>,
+    pub(super) iq_norm: Arc<str>,
+    pub(super) ik_norm: Arc<str>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) enum LayerAttnKeys {
+    Gdn(GdnKeys),
+    Qsa(QsaKeys),
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) struct MoeKeys {
+    pub(super) router_gate: Arc<str>,
+    pub(super) shared_gate: Arc<str>,
+    /// `[gate, up, down]` shared-expert weight keys (resolved for the active format).
+    pub(super) shared_shexp: [Arc<str>; 3],
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) struct LayerWeightKeys {
+    pub(super) attn_hc: HcKeys,
+    pub(super) mlp_hc: HcKeys,
+    pub(super) attn: LayerAttnKeys,
+    pub(super) moe: MoeKeys,
+}
+
+fn build_layer_weight_keys(
+    config: &Config,
+    gguf: bool,
+    has_tensor: impl Fn(&str) -> bool,
+) -> (Vec<LayerWeightKeys>, HcKeys, Arc<str>) {
+    let pick =
+        |hf: String, gg: String| -> Arc<str> { if gguf { Arc::from(gg) } else { Arc::from(hf) } };
+    let mut layers = Vec::with_capacity(config.num_hidden_layers);
+    for i in 0..config.num_hidden_layers {
+        let attn_hc = HcKeys::for_prefix(
+            gguf,
+            "",
+            &format!("layers.{i}.attn_hyper_connection"),
+            &format!("blk.{i}.hc_attn"),
+        );
+        let mlp_hc = HcKeys::for_prefix(
+            gguf,
+            "",
+            &format!("layers.{i}.mlp_hyper_connection"),
+            &format!("blk.{i}.hc_ffn"),
+        );
+        let g = format!("blk.{i}");
+        let attn = if config.linear(i) {
+            let p = format!("layers.{i}.linear_attn");
+            let fused_qkv_gate = if gguf {
+                let k = format!("{g}.attn_qkv_gate.weight");
+                has_tensor(&k).then(|| Arc::<str>::from(k))
+            } else {
+                None
+            };
+            let fused_ba = if gguf {
+                let k = format!("{g}.ssm_beta_alpha.weight");
+                has_tensor(&k).then(|| Arc::<str>::from(k))
+            } else {
+                None
+            };
+            LayerAttnKeys::Gdn(GdnKeys {
+                fused_qkv_gate,
+                qkv: pick(
+                    format!("{p}.in_proj_qkv.weight"),
+                    format!("{g}.attn_qkv.weight"),
+                ),
+                z: pick(
+                    format!("{p}.in_proj_z.weight"),
+                    format!("{g}.attn_gate.weight"),
+                ),
+                fused_ba,
+                a: pick(
+                    format!("{p}.in_proj_a.weight"),
+                    format!("{g}.ssm_alpha.weight"),
+                ),
+                b: pick(
+                    format!("{p}.in_proj_b.weight"),
+                    format!("{g}.ssm_beta.weight"),
+                ),
+                a_log: pick(format!("{p}.A_log"), format!("{g}.ssm_a")),
+                dt_bias: pick(format!("{p}.dt_bias"), format!("{g}.ssm_dt.bias")),
+                conv1d: pick(
+                    format!("{p}.conv1d.weight"),
+                    format!("{g}.ssm_conv1d.weight"),
+                ),
+                norm: pick(format!("{p}.norm.weight"), format!("{g}.ssm_norm.weight")),
+                out_proj: pick(
+                    format!("{p}.out_proj.weight"),
+                    format!("{g}.ssm_out.weight"),
+                ),
+            })
+        } else {
+            let p = format!("layers.{i}.self_attn");
+            LayerAttnKeys::Qsa(QsaKeys {
+                q: pick(format!("{p}.q_proj.weight"), format!("{g}.attn_q.weight")),
+                k: pick(format!("{p}.k_proj.weight"), format!("{g}.attn_k.weight")),
+                v: pick(format!("{p}.v_proj.weight"), format!("{g}.attn_v.weight")),
+                o: pick(
+                    format!("{p}.o_proj.weight"),
+                    format!("{g}.attn_output.weight"),
+                ),
+                q_norm: pick(
+                    format!("{p}.q_norm.weight"),
+                    format!("{g}.attn_q_norm.weight"),
+                ),
+                k_norm: pick(
+                    format!("{p}.k_norm.weight"),
+                    format!("{g}.attn_k_norm.weight"),
+                ),
+                iq: Arc::from(format!("{g}.indexer.q_proj.weight")),
+                ik: Arc::from(format!("{g}.indexer.k_proj.weight")),
+                iqk_hf: Arc::from(format!("{p}.indexer.index_qk_proj.weight")),
+                iq_norm: pick(
+                    format!("{p}.indexer.q_layernorm.weight"),
+                    format!("{g}.indexer.q_norm.weight"),
+                ),
+                ik_norm: pick(
+                    format!("{p}.indexer.k_layernorm.weight"),
+                    format!("{g}.indexer.k_norm.weight"),
+                ),
+            })
+        };
+        let p_mlp = format!("layers.{i}.mlp");
+        let moe = MoeKeys {
+            router_gate: pick(
+                format!("{p_mlp}.gate.weight"),
+                format!("{g}.ffn_gate_inp.weight"),
+            ),
+            shared_gate: pick(
+                format!("{p_mlp}.shared_expert_gate.weight"),
+                format!("{g}.ffn_gate_inp_shexp.weight"),
+            ),
+            shared_shexp: [
+                pick(
+                    format!("{p_mlp}.shared_expert.gate_proj.weight"),
+                    format!("{g}.ffn_gate_shexp.weight"),
+                ),
+                pick(
+                    format!("{p_mlp}.shared_expert.up_proj.weight"),
+                    format!("{g}.ffn_up_shexp.weight"),
+                ),
+                pick(
+                    format!("{p_mlp}.shared_expert.down_proj.weight"),
+                    format!("{g}.ffn_down_shexp.weight"),
+                ),
+            ],
+        };
+        layers.push(LayerWeightKeys {
+            attn_hc,
+            mlp_hc,
+            attn,
+            moe,
+        });
+    }
+    let output_hc = HcKeys::for_prefix(gguf, "", "hyper_connection_mixer", "output_hc");
+    let lm_head: Arc<str> = if gguf {
+        Arc::from("output.weight")
+    } else {
+        Arc::from("lm_head.weight")
+    };
+    (layers, output_hc, lm_head)
+}
+
 pub struct Decoder {
     pub prefill_chunk_size: usize,
     /// The tokens one sequence may hold: the memory plan's window once the
@@ -561,9 +780,26 @@ pub struct Decoder {
     /// Precomputed per-layer PLE constants, safetensors shard ranges, and
     /// formatted weight keys (populated once in `Decoder::new`).
     ple_meta: Vec<Option<ple::PleLayerMeta>>,
+    /// Pre-resolved immutable per-layer tensor keys (populated once in `Decoder::new`),
+    /// avoiding per-layer `format!` allocations across decode/verify/prefill hot paths.
+    layer_keys: Vec<LayerWeightKeys>,
+    /// Pre-resolved immutable output hyper-connection keys (populated once in `Decoder::new`).
+    output_hc_keys: HcKeys,
+    /// Pre-resolved immutable `lm_head` tensor key (`"output.weight"` or `"lm_head.weight"`).
+    lm_head_key: Arc<str>,
     /// Cross-chunk prefetched async PLE batch for Chunk `N+1` decoded on
-    /// `SafePlePool` while Chunk `N` executes its remaining GPU layers.
+    /// `PlePool` / `SafePlePool` while Chunk `N` executes its remaining GPU layers.
     next_chunk_ple: Option<ple::PrefetchedChunkPle>,
+    /// At most one speculatively pre-armed async PLE batch for a scheduled
+    /// prefill sequence (Chunk 0 pre-armed before a decode wave, or Chunk N+1
+    /// carried across budgeted pause/resume passes). Preserved across
+    /// `take_state()`/`restore_state()`/`reset_sequence_fields()` and peer
+    /// `reset()` so interleaved decode row switches never abort it; cleared
+    /// explicitly by `Inner::reset_caches` and per-sequence lifecycle cleanup.
+    scheduled_chunk_ple: Option<(
+        crate::transformer::paged_kv_cache_adapter::SeqId,
+        ple::PrefetchedChunkPle,
+    )>,
     /// Cached linear-chain parent index arrays `[-1, 0, ..., r - 2]` (`[r]` Int32)
     /// for `r in 1..=8`, reused by Metal fused PLE in `verify_lanes`.
     pub ple_chain_parents: [Option<MxArray>; 8],
@@ -620,6 +856,9 @@ pub struct Decoder {
     /// inside `StreamContext`, so `paged.rs::run_scheduled_prefill_pass` does not
     /// redundantly synchronize the same GPU streams a second time.
     pub(in super::super) last_resumable_prefill_synced_gpu_streams: bool,
+    /// Host PLE join/decode/upload wait (ns) accumulated during the latest
+    /// resumable prefill slice, excluded from GPU pacing and decode debt.
+    pub(in super::super) last_prefill_ple_wait_ns: u64,
     /// The target's YaRN; `None` within the native window.
     pub(super) yarn: Option<math::Yarn>,
     /// Precomputed `(inv_freq [rope_dims/2] F32, attention_mscale)` for fused
@@ -856,6 +1095,8 @@ impl Decoder {
             None
         };
         let prefill_chunk_size = super::prefill_chunk_for(&config);
+        let (layer_keys, output_hc_keys, lm_head_key) =
+            build_layer_weight_keys(&config, weights.gguf, |k| weights.tensors.contains_key(k));
         let mut d = Self {
             prefill_chunk_size,
             context_window,
@@ -873,7 +1114,11 @@ impl Decoder {
             prefill_ckpt: None,
             cuda_gdn_scale_dt: Default::default(),
             ple_meta: Vec::new(),
+            layer_keys,
+            output_hc_keys,
+            lm_head_key,
             next_chunk_ple: None,
+            scheduled_chunk_ple: None,
             ple_chain_parents: [const { None }; 8],
             metal_gdn_weights_f32: None,
             pending_tree_commit_flush: Vec::new(),
@@ -886,6 +1131,7 @@ impl Decoder {
             cuda_verify_final_normed: None,
             cuda_ar_lazy_logits: false,
             last_resumable_prefill_synced_gpu_streams: false,
+            last_prefill_ple_wait_ns: 0,
             config: Arc::new(config),
             precision: super::precision::Plan::current(),
             weights,
@@ -982,6 +1228,41 @@ impl Decoder {
         d.preflight()?;
         d.init_ple_meta()?;
         Ok(d)
+    }
+
+    pub(super) fn layer_keys_for(&self, i: usize) -> Option<&LayerWeightKeys> {
+        if self.in_mtp() {
+            return None;
+        }
+        self.layer_keys.get(i)
+    }
+
+    pub(super) fn gdn_keys_for(&self, i: usize) -> Option<&GdnKeys> {
+        match self.layer_keys_for(i)?.attn {
+            LayerAttnKeys::Gdn(ref k) => Some(k),
+            LayerAttnKeys::Qsa(_) => None,
+        }
+    }
+
+    pub(super) fn qsa_keys_for(&self, i: usize) -> Option<&QsaKeys> {
+        match self.layer_keys_for(i)?.attn {
+            LayerAttnKeys::Qsa(ref k) => Some(k),
+            LayerAttnKeys::Gdn(_) => None,
+        }
+    }
+
+    pub(super) fn output_hc_keys_for(&self) -> Option<&HcKeys> {
+        if self.in_mtp() {
+            return None;
+        }
+        Some(&self.output_hc_keys)
+    }
+
+    pub(super) fn lm_head_key_for(&self) -> Option<&Arc<str>> {
+        if self.in_mtp() {
+            return None;
+        }
+        Some(&self.lm_head_key)
     }
 
     pub(super) fn set_capture_chunk_hidden(
@@ -1081,6 +1362,70 @@ impl Decoder {
     #[cfg(any(test, feature = "test-hooks"))]
     pub fn has_next_chunk_ple(&self) -> bool {
         self.next_chunk_ple.is_some()
+    }
+    /// Owning sequence ID of any scheduled pre-armed async PLE batch currently
+    /// carried across decode waves.
+    #[cfg(any(test, feature = "test-hooks"))]
+    pub fn scheduled_chunk_ple_owner(
+        &self,
+    ) -> Option<crate::transformer::paged_kv_cache_adapter::SeqId> {
+        self.scheduled_chunk_ple.as_ref().map(|(seq, _)| *seq)
+    }
+    /// Install a speculatively pre-armed cross-chunk async PLE batch on this
+    /// decoder so the upcoming chunk's Layer 0 consumes it in O(1).
+    pub(super) fn install_next_chunk_ple(&mut self, prefetched: ple::PrefetchedChunkPle) {
+        self.next_chunk_ple = Some(prefetched);
+    }
+    /// Lift any armed cross-chunk async PLE batch off this decoder so
+    /// interleaved decode `park_row()`/`restore_state()` never aborts it.
+    pub(super) fn take_next_chunk_ple(&mut self) -> Option<ple::PrefetchedChunkPle> {
+        self.next_chunk_ple.take()
+    }
+    /// Inspect the currently armed scheduled prefill PLE batch (if any).
+    pub(super) fn scheduled_chunk_ple(
+        &self,
+    ) -> Option<(
+        crate::transformer::paged_kv_cache_adapter::SeqId,
+        &ple::PrefetchedChunkPle,
+    )> {
+        self.scheduled_chunk_ple
+            .as_ref()
+            .map(|(seq, pf)| (*seq, pf))
+    }
+    /// Store a speculatively pre-armed or paused scheduled prefill PLE batch
+    /// keyed by `seq`, replacing and dropping any previous batch first.
+    pub(super) fn set_scheduled_chunk_ple(
+        &mut self,
+        seq: crate::transformer::paged_kv_cache_adapter::SeqId,
+        prefetched: ple::PrefetchedChunkPle,
+    ) {
+        self.scheduled_chunk_ple = Some((seq, prefetched));
+    }
+    /// Take the currently armed scheduled prefill PLE batch (if any).
+    pub(super) fn take_scheduled_chunk_ple(
+        &mut self,
+    ) -> Option<(
+        crate::transformer::paged_kv_cache_adapter::SeqId,
+        ple::PrefetchedChunkPle,
+    )> {
+        self.scheduled_chunk_ple.take()
+    }
+    /// Unconditionally drop any armed scheduled prefill PLE batch.
+    pub(super) fn clear_scheduled_chunk_ple(&mut self) {
+        self.scheduled_chunk_ple = None;
+    }
+    /// Drop the armed scheduled prefill PLE batch iff it belongs to `seq`.
+    pub(super) fn clear_scheduled_chunk_ple_for(
+        &mut self,
+        seq: crate::transformer::paged_kv_cache_adapter::SeqId,
+    ) {
+        if self
+            .scheduled_chunk_ple
+            .as_ref()
+            .is_some_and(|(owner, _)| *owner == seq)
+        {
+            self.scheduled_chunk_ple = None;
+        }
     }
     /// Whether any layer currently holds an unsettled CUDA deferred GDN entry.
     #[cfg(any(test, feature = "test-hooks"))]
@@ -1840,15 +2185,9 @@ impl Decoder {
     }
 
     fn gdn(&mut self, x: &MxArray, i: usize, cache: &mut LayerCache) -> Result<MxArray> {
-        let p = format!("layers.{i}.linear_attn");
-        let g = format!("blk.{i}");
-        let projections = self.gdn_projections(x, &p, &g)?;
+        let projections = self.gdn_projections_for_layer(x, i)?;
         let out = self.gdn_mix(x.dtype()?, &projections, i, cache)?;
-        self.linear(
-            &out,
-            &format!("{p}.out_proj.weight"),
-            &format!("{g}.ssm_out.weight"),
-        )
+        self.gdn_out_proj(&out, i)
     }
 
     /// The stateful middle of one GDN row: the conv history and the recurrent
@@ -1861,18 +2200,21 @@ impl Decoder {
         cache: &mut LayerCache,
     ) -> Result<MxArray> {
         let c = self.config.clone();
-        let p = format!("layers.{i}.linear_attn");
-        let g = format!("blk.{i}");
         let nh = c.linear_num_value_heads as i64;
         let kh = c.linear_num_key_heads as i64;
         let kd = c.linear_key_head_dim as i64;
         let vd = c.linear_value_head_dim as i64;
         let keydim = kh * kd;
         let GdnProjections { qkv, z, a, b } = projections;
-        let conv = self.dense(
-            &format!("{p}.conv1d.weight"),
-            &format!("{g}.ssm_conv1d.weight"),
-        )?;
+        let gdn_keys = self.gdn_keys_for(i).cloned();
+        let conv = if let Some(ref keys) = gdn_keys {
+            self.dense_by_key(&keys.conv1d)?
+        } else {
+            self.dense(
+                &format!("layers.{i}.linear_attn.conv1d.weight"),
+                &format!("blk.{i}.ssm_conv1d.weight"),
+            )?
+        };
         if self.gguf()
             && c.gdn_metal_heads_supported()
             && (2..=8).contains(&c.linear_conv_kernel_dim)
@@ -1882,9 +2224,21 @@ impl Decoder {
             && qkv.dtype()? == DType::BFloat16
             && crate::engine::persistence::compiled_forward_backend_available()
         {
-            let scale = self.dense(&format!("{p}.A_log"), &format!("{g}.ssm_a"))?;
-            let dt = self.dense(&format!("{p}.dt_bias"), &format!("{g}.ssm_dt.bias"))?;
-            let w = self.dense(&format!("{p}.norm.weight"), &format!("{g}.ssm_norm.weight"))?;
+            let (scale, dt, w) = if let Some(ref keys) = gdn_keys {
+                (
+                    self.dense_by_key(&keys.a_log)?,
+                    self.dense_by_key(&keys.dt_bias)?,
+                    self.dense_by_key(&keys.norm)?,
+                )
+            } else {
+                let p = format!("layers.{i}.linear_attn");
+                let g = format!("blk.{i}");
+                (
+                    self.dense(&format!("{p}.A_log"), &format!("{g}.ssm_a"))?,
+                    self.dense(&format!("{p}.dt_bias"), &format!("{g}.ssm_dt.bias"))?,
+                    self.dense(&format!("{p}.norm.weight"), &format!("{g}.ssm_norm.weight"))?,
+                )
+            };
             let history = match &cache.conv {
                 Some(s) => s.clone(),
                 None => MxArray::zeros(
@@ -1931,8 +2285,15 @@ impl Decoder {
             } else {
                 conv.astype(DType::Float32)?
             };
-            let (scale, dt) = self.gdn_scale_dt(i, &p, &g)?;
-            let w = self.dense(&format!("{p}.norm.weight"), &format!("{g}.ssm_norm.weight"))?;
+            let (scale, dt) = self.gdn_scale_dt_for_layer(i)?;
+            let w = if let Some(ref keys) = gdn_keys {
+                self.dense_by_key(&keys.norm)?
+            } else {
+                self.dense(
+                    &format!("layers.{i}.linear_attn.norm.weight"),
+                    &format!("blk.{i}.ssm_norm.weight"),
+                )?
+            };
             let old_conv = cache.conv.clone();
             if let Some([q, k, v, decay, beta]) =
                 math::gdn_prepare(qkv, a, b, &conv_f32, &mut cache.conv, &scale, &dt)?
@@ -2021,17 +2382,29 @@ impl Decoder {
         };
         let q = q.astype(DType::Float32)?.reshape(&[1, -1, 1, kd])?;
         let k = k.astype(DType::Float32)?.reshape(&[1, -1, 1, kd])?;
-        let a_log = self
-            .dense(&format!("{p}.A_log"), &format!("{g}.ssm_a"))?
-            .astype(DType::Float32)?;
+        let a_log = if let Some(ref keys) = gdn_keys {
+            self.dense_by_key(&keys.a_log)?.astype(DType::Float32)?
+        } else {
+            self.dense(
+                &format!("layers.{i}.linear_attn.A_log"),
+                &format!("blk.{i}.ssm_a"),
+            )?
+            .astype(DType::Float32)?
+        };
         let a_scale = if self.gguf() {
             a_log
         } else {
             a_log.exp()?.negative()?
         };
-        let dt = self
-            .dense(&format!("{p}.dt_bias"), &format!("{g}.ssm_dt.bias"))?
-            .astype(DType::Float32)?;
+        let dt = if let Some(ref keys) = gdn_keys {
+            self.dense_by_key(&keys.dt_bias)?.astype(DType::Float32)?
+        } else {
+            self.dense(
+                &format!("layers.{i}.linear_attn.dt_bias"),
+                &format!("blk.{i}.ssm_dt.bias"),
+            )?
+            .astype(DType::Float32)?
+        };
         let (decay, beta) = math::gdn_gates(&a_f32, &b_f32, &a_scale, &dt)?;
         let decay = decay.reshape(&[1, nh, 1, 1])?;
         let state = match &cache.recurrent {
@@ -2043,7 +2416,14 @@ impl Decoder {
         let out = out.astype(dtype)?;
         self.submit_state(&[&state], "qwen4::decoder::state")?;
         cache.recurrent = Some(state);
-        let w = self.dense(&format!("{p}.norm.weight"), &format!("{g}.ssm_norm.weight"))?;
+        let w = if let Some(ref keys) = gdn_keys {
+            self.dense_by_key(&keys.norm)?
+        } else {
+            self.dense(
+                &format!("layers.{i}.linear_attn.norm.weight"),
+                &format!("blk.{i}.ssm_norm.weight"),
+            )?
+        };
         let out = math::norm(&out, &w, c.linear_value_head_dim, c.rms_norm_eps, false)?
             .astype(DType::Float32)?;
         let z = z.astype(DType::Float32)?;
@@ -2075,8 +2455,6 @@ impl Decoder {
         store: bool,
     ) -> Result<MxArray> {
         let c = self.config.clone();
-        let p = format!("layers.{i}.self_attn");
-        let g = format!("blk.{i}");
         let pos = self.position_override.unwrap_or(self.history.len());
         let hd = c.head_dim as i64;
         let nh = c.num_attention_heads as i64;
@@ -2141,13 +2519,7 @@ impl Decoder {
                         .astype(DType::Float32)?
                         .mean(Some(&[0]), Some(true))?
                         .astype(x.dtype()?)?;
-                    let raw = self.norm(
-                        &raw,
-                        &format!("{p}.indexer.k_layernorm.weight"),
-                        &format!("{g}.indexer.k_norm.weight"),
-                        c.indexer_head_dim,
-                        true,
-                    )?;
+                    let raw = self.qsa_norm_ik(&raw, i)?;
                     self.rope(&raw, start_pos)?
                 };
                 let keys = self.append_index_blocks(i, cache, block)?;
@@ -2197,11 +2569,7 @@ impl Decoder {
             };
             let out = math::attention_output(&out, &qg)?;
             return if project_output {
-                self.linear(
-                    &out,
-                    &format!("{p}.o_proj.weight"),
-                    &format!("{g}.attn_output.weight"),
-                )
+                self.qsa_out_proj(&out, i)
             } else {
                 Ok(out)
             };
@@ -2250,25 +2618,16 @@ impl Decoder {
             (q, true, None)
         } else {
             let q = qg.slice_axis(3, 0, hd)?;
-            let q = self.attention_norm_rotary(
-                &q.transpose(Some(&[0, 2, 1, 3]))?,
-                &format!("{p}.q_norm.weight"),
-                &format!("{g}.attn_q_norm.weight"),
-                pos,
-                1,
-                false,
-            )?;
-            let k = self.attention_norm_rotary(
+            let q = self.qsa_norm_q(&q.transpose(Some(&[0, 2, 1, 3]))?, i)?;
+            let q = self.rope(&q, pos)?;
+            let k = self.qsa_norm_k(
                 &projections
                     .k
                     .reshape(&[1, 1, kh, hd])?
                     .transpose(Some(&[0, 2, 1, 3]))?,
-                &format!("{p}.k_norm.weight"),
-                &format!("{g}.attn_k_norm.weight"),
-                pos,
-                1,
-                false,
+                i,
             )?;
+            let k = self.rope(&k, pos)?;
             let v = projections
                 .v
                 .reshape(&[1, 1, kh, hd])?
@@ -2337,13 +2696,7 @@ impl Decoder {
                 Some(indices)
             } else if let Some(index_keys) = self.index_blocks(i, cache)? {
                 let iq = iq.reshape(&[ih, id])?;
-                let iq = self.norm(
-                    &iq,
-                    &format!("{p}.indexer.q_layernorm.weight"),
-                    &format!("{g}.indexer.q_norm.weight"),
-                    c.indexer_head_dim,
-                    true,
-                )?;
+                let iq = self.qsa_norm_iq(&iq, i)?;
                 let iq = self.rope(&iq, pos)?.astype(DType::Float32)?;
                 let blocks = index_keys.astype(DType::Float32)?;
                 let scores = iq
@@ -2453,11 +2806,7 @@ impl Decoder {
             math::attention_output(&attn, &qg)?
         };
         if project_output {
-            self.linear(
-                &out,
-                &format!("{p}.o_proj.weight"),
-                &format!("{g}.attn_output.weight"),
-            )
+            self.qsa_out_proj(&out, i)
         } else {
             Ok(out)
         }
@@ -2476,8 +2825,6 @@ impl Decoder {
         project_output: bool,
     ) -> Result<MxArray> {
         let c = self.config.clone();
-        let p = format!("layers.{i}.self_attn");
-        let g = format!("blk.{i}");
         let layer_idx = layer as usize;
         let page_size = super::ssd_kv::SSD_KV_PAGE_TOKENS;
         let ratio = c.indexer_compress_ratio;
@@ -2524,13 +2871,7 @@ impl Decoder {
                 Some(indices)
             } else if let Some(index_keys) = self.index_blocks(i, cache)? {
                 let iq = iq.reshape(&[ih, id])?;
-                let iq = self.norm(
-                    &iq,
-                    &format!("{p}.indexer.q_layernorm.weight"),
-                    &format!("{g}.indexer.q_norm.weight"),
-                    c.indexer_head_dim,
-                    true,
-                )?;
+                let iq = self.qsa_norm_iq(&iq, i)?;
                 let iq = self.rope(&iq, pos)?.astype(DType::Float32)?;
                 let blocks = index_keys.astype(DType::Float32)?;
                 let scores = iq
@@ -2652,11 +2993,7 @@ impl Decoder {
             ssd_kv.unpin_layer(layer_idx);
         }
         if project_output {
-            self.linear(
-                &out,
-                &format!("{p}.o_proj.weight"),
-                &format!("{g}.attn_output.weight"),
-            )
+            self.qsa_out_proj(&out, i)
         } else {
             Ok(out)
         }
@@ -2699,19 +3036,11 @@ impl Decoder {
             )? {
                 fused
             } else {
-                let p = format!("layers.{i}.self_attn");
-                let g = format!("blk.{i}");
                 let raw = tail_cat
                     .astype(DType::Float32)?
                     .mean(Some(&[0]), Some(true))?
                     .astype(dtype)?;
-                let raw = self.norm(
-                    &raw,
-                    &format!("{p}.indexer.k_layernorm.weight"),
-                    &format!("{g}.indexer.k_norm.weight"),
-                    c.indexer_head_dim,
-                    true,
-                )?;
+                let raw = self.qsa_norm_ik(&raw, i)?;
                 self.rope(&raw, block_start_pos)?
             };
         let keys = self.append_index_blocks(i, cache, block)?;
@@ -2770,16 +3099,8 @@ impl Decoder {
         {
             q_prep
         } else {
-            let p = format!("layers.{i}.self_attn");
-            let g = format!("blk.{i}");
             let iq_2d = iq_row.reshape(&[4, 128])?;
-            let iq_norm = self.norm(
-                &iq_2d,
-                &format!("{p}.indexer.q_layernorm.weight"),
-                &format!("{g}.indexer.q_norm.weight"),
-                128,
-                true,
-            )?;
+            let iq_norm = self.qsa_norm_iq(&iq_2d, i)?;
             self.rope(&iq_norm, pos)?.reshape(&[1, 4, 128])?
         };
         let (r2l, nb_arr) = {
@@ -2817,8 +3138,18 @@ impl Decoder {
         if !(1..=32).contains(&rows) {
             return Ok(None);
         }
-        let gate_key = format!("blk.{i}.ffn_gate_inp.weight");
-        let shared_key = format!("blk.{i}.ffn_gate_inp_shexp.weight");
+        let (gate_key, shared_key): (std::borrow::Cow<'_, str>, std::borrow::Cow<'_, str>) =
+            if let Some(moe) = self.layer_keys_for(i).map(|k| &k.moe) {
+                (
+                    std::borrow::Cow::Borrowed(&moe.router_gate),
+                    std::borrow::Cow::Borrowed(&moe.shared_gate),
+                )
+            } else {
+                (
+                    std::borrow::Cow::Owned(format!("blk.{i}.ffn_gate_inp.weight")),
+                    std::borrow::Cow::Owned(format!("blk.{i}.ffn_gate_inp_shexp.weight")),
+                )
+            };
         let (Some(gate_w), Some(shared_w)) = (
             self.weights.bf16_weight_if_resident(&gate_key)?,
             self.weights.bf16_dense_if_resident(&shared_key)?,
@@ -2830,18 +3161,23 @@ impl Decoder {
 
     fn moe(&mut self, x: &MxArray, i: usize) -> Result<MxArray> {
         let c = self.config.clone();
-        let p = format!("layers.{i}.mlp");
-        let g = format!("blk.{i}");
         let (selected, scores, fused_shared_gate, router_logits) = if let Some((ids, sc, sg)) =
             self.metal_fused_router(x, i)?
         {
             (ids, sc, Some(sg), None)
         } else {
-            let logits = self.linear(
-                x,
-                &format!("{p}.gate.weight"),
-                &format!("{g}.ffn_gate_inp.weight"),
-            )?;
+            let logits = if let Some(key) = self
+                .layer_keys_for(i)
+                .map(|k| Arc::clone(&k.moe.router_gate))
+            {
+                self.linear_by_key(x, &key)?
+            } else {
+                self.linear(
+                    x,
+                    &format!("layers.{i}.mlp.gate.weight"),
+                    &format!("blk.{i}.ffn_gate_inp.weight"),
+                )?
+            };
             let (selected, scores) =
                 if let Some(routes) = math::singleton_routes(&logits, c.num_experts_per_tok)? {
                     routes
@@ -2876,6 +3212,8 @@ impl Decoder {
                 sum
             } else {
                 let ids = self.read_routes(&selected)?;
+                let p = format!("layers.{i}.mlp");
+                let g = format!("blk.{i}");
                 self.per_expert_moe_fallback(x, &ids, &scores, &p, &g)?
             };
             let (shared, gate) =
@@ -2915,6 +3253,8 @@ impl Decoder {
         } else if let Some(sum) = self.selected_experts(x, &ids, &scores, i)? {
             sum
         } else {
+            let p = format!("layers.{i}.mlp");
+            let g = format!("blk.{i}");
             self.per_expert_moe_fallback(x, &ids, &scores, &p, &g)?
         };
         let (shared, gate) =
@@ -2998,11 +3338,18 @@ impl Decoder {
             let routes_and_gate = if let Some((selected, scores, shared_gate)) = fused_routes {
                 Some((selected, scores, Some(shared_gate)))
             } else {
-                let logits = self.linear_rows(
-                    x,
-                    &format!("layers.{i}.mlp.gate.weight"),
-                    &format!("blk.{i}.ffn_gate_inp.weight"),
-                )?;
+                let logits = if let Some(key) = self
+                    .layer_keys_for(i)
+                    .map(|k| Arc::clone(&k.moe.router_gate))
+                {
+                    self.linear_rows_by_key(x, &key)?
+                } else {
+                    self.linear_rows(
+                        x,
+                        &format!("layers.{i}.mlp.gate.weight"),
+                        &format!("blk.{i}.ffn_gate_inp.weight"),
+                    )?
+                };
                 if super::cuda_qwen4_fast_enabled() && (2..=32).contains(&rows) {
                     let (selected, scores) =
                         if let Some(routes) =
@@ -3093,10 +3440,20 @@ impl Decoder {
         {
             return Ok(None);
         }
-        let shared = ["gate", "up", "down"].map(|part| {
-            self.weights
-                .resident_bank(&format!("blk.{i}.ffn_{part}_shexp.weight"))
-        });
+        let shared = if self.gguf()
+            && let Some(moe) = self.layer_keys_for(i).map(|k| &k.moe)
+        {
+            [
+                self.weights.resident_bank(&moe.shared_shexp[0]),
+                self.weights.resident_bank(&moe.shared_shexp[1]),
+                self.weights.resident_bank(&moe.shared_shexp[2]),
+            ]
+        } else {
+            ["gate", "up", "down"].map(|part| {
+                self.weights
+                    .resident_bank(&format!("blk.{i}.ffn_{part}_shexp.weight"))
+            })
+        };
         let [Some(gate), Some(up), Some(down)] = shared else {
             return Ok(None);
         };
@@ -3111,11 +3468,18 @@ impl Decoder {
         let shared_gate = match precomputed_shared_gate {
             Some(g) => g,
             None => {
-                shared_gate_owned = self.linear_rows(
-                    x,
-                    &format!("layers.{i}.mlp.shared_expert_gate.weight"),
-                    &format!("blk.{i}.ffn_gate_inp_shexp.weight"),
-                )?;
+                shared_gate_owned = if let Some(key) = self
+                    .layer_keys_for(i)
+                    .map(|k| Arc::clone(&k.moe.shared_gate))
+                {
+                    self.linear_rows_by_key(x, &key)?
+                } else {
+                    self.linear_rows(
+                        x,
+                        &format!("layers.{i}.mlp.shared_expert_gate.weight"),
+                        &format!("blk.{i}.ffn_gate_inp_shexp.weight"),
+                    )?
+                };
                 &shared_gate_owned
             }
         };
@@ -3182,8 +3546,6 @@ impl Decoder {
             return self.ssd_kv_verify_qsa_rows(mixed, tokens, i, cache, projections, saved);
         }
         let c = self.config.clone();
-        let p = format!("layers.{i}.self_attn");
-        let g = format!("blk.{i}");
         let hd = c.head_dim as i64;
         let nh = c.num_attention_heads as i64;
         let kh = c.num_key_value_heads as i64;
@@ -3242,27 +3604,21 @@ impl Decoder {
             (q_all, None)
         } else {
             let qg_all = projections.qg.reshape(&[1, rows as i64, nh, 2 * hd])?;
-            let q_all = self.attention_norm_rotary(
+            let q_all = self.qsa_norm_q(
                 &qg_all
                     .slice_axis(3, 0, hd)?
                     .transpose(Some(&[0, 2, 1, 3]))?,
-                &format!("{p}.q_norm.weight"),
-                &format!("{g}.attn_q_norm.weight"),
-                base,
-                rows,
-                true,
+                i,
             )?;
-            let k_all = self.attention_norm_rotary(
+            let q_all = self.rope_window(&q_all, base, rows)?;
+            let k_all = self.qsa_norm_k(
                 &projections
                     .k
                     .reshape(&[1, rows as i64, kh, hd])?
                     .transpose(Some(&[0, 2, 1, 3]))?,
-                &format!("{p}.k_norm.weight"),
-                &format!("{g}.attn_k_norm.weight"),
-                base,
-                rows,
-                true,
+                i,
             )?;
+            let k_all = self.rope_window(&k_all, base, rows)?;
             let v_all = projections
                 .v
                 .reshape(&[1, rows as i64, kh, hd])?
@@ -3328,13 +3684,7 @@ impl Decoder {
                             any_sparse = true;
                             dense_mode[j] = 0;
                             let iq = iq.reshape(&[ih, id])?;
-                            let iq = self.norm(
-                                &iq,
-                                &format!("{p}.indexer.q_layernorm.weight"),
-                                &format!("{g}.indexer.q_norm.weight"),
-                                c.indexer_head_dim,
-                                true,
-                            )?;
+                            let iq = self.qsa_norm_iq(&iq, i)?;
                             let iq = self.rope(&iq, pos)?.astype(DType::Float32)?;
                             let blocks = index_keys.astype(DType::Float32)?;
                             let scores = iq
@@ -3495,13 +3845,7 @@ impl Decoder {
                         Some(indices)
                     } else if let Some(index_keys) = self.index_blocks(i, cache)? {
                         let iq = iq.reshape(&[ih, id])?;
-                        let iq = self.norm(
-                            &iq,
-                            &format!("{p}.indexer.q_layernorm.weight"),
-                            &format!("{g}.indexer.q_norm.weight"),
-                            c.indexer_head_dim,
-                            true,
-                        )?;
+                        let iq = self.qsa_norm_iq(&iq, i)?;
                         let iq = self.rope(&iq, pos)?.astype(DType::Float32)?;
                         let blocks = index_keys.astype(DType::Float32)?;
                         let scores = iq
@@ -3591,8 +3935,6 @@ impl Decoder {
         let base = self.history.len();
         let rows = tokens.len();
         let c = self.config.clone();
-        let p = format!("layers.{i}.self_attn");
-        let g = format!("blk.{i}");
         let hd = c.head_dim as i64;
         let nh = c.num_attention_heads as i64;
         let ih = c.indexer_n_heads as i64;
@@ -3664,13 +4006,7 @@ impl Decoder {
                         any_sparse = true;
                         dense_mode[j] = 0;
                         let iq = iq.reshape(&[ih, id])?;
-                        let iq = self.norm(
-                            &iq,
-                            &format!("{p}.indexer.q_layernorm.weight"),
-                            &format!("{g}.indexer.q_norm.weight"),
-                            c.indexer_head_dim,
-                            true,
-                        )?;
+                        let iq = self.qsa_norm_iq(&iq, i)?;
                         let iq = self.rope(&iq, pos)?.astype(DType::Float32)?;
                         let blocks = index_keys.astype(DType::Float32)?;
                         let scores = iq
@@ -3981,18 +4317,11 @@ impl Decoder {
         } else {
             x.clone()
         };
-        let (mixed, gate) = self.hyper_rows(
-            &x,
-            &format!("layers.{i}.attn_hyper_connection"),
-            &format!("blk.{i}.hc_attn"),
-            true,
-            if has_ple { None } else { attn_normed },
-        )?;
+        let (mixed, gate) =
+            self.hyper_rows_attn(&x, i, if has_ple { None } else { attn_normed })?;
         self.tap_layer_mix(i, &mixed)?;
         let branch = if self.config.linear(i) {
-            let p = format!("layers.{i}.linear_attn");
-            let g = format!("blk.{i}");
-            let projections = self.gdn_projections(&mixed, &p, &g)?;
+            let projections = self.gdn_projections_for_layer(&mixed, i)?;
             let out = if self.cuda_verify_gdn_tape.is_some()
                 && let Some((out, tape)) = self.cuda_verify_gdn_deferred(&projections, i, cache)?
             {
@@ -4011,11 +4340,7 @@ impl Decoder {
                 }
                 MxArray::concatenate_many(outputs.iter().collect(), Some(1))?
             };
-            self.linear_rows(
-                &out,
-                &format!("{p}.out_proj.weight"),
-                &format!("{g}.ssm_out.weight"),
-            )?
+            self.gdn_out_proj_rows(&out, i)?
         } else {
             let projections = self.attention_projections(&mixed, i)?;
             let out = if let Some(out) =
@@ -4025,22 +4350,12 @@ impl Decoder {
             } else {
                 self.verify_qsa_rows(&mixed, tokens, i, cache, &projections, &mut saved, true)?
             };
-            self.linear_rows(
-                &out,
-                &format!("layers.{i}.self_attn.o_proj.weight"),
-                &format!("blk.{i}.attn_output.weight"),
-            )?
+            self.qsa_out_proj_rows(&out, i)?
         };
         let gate = gate
             .ok_or_else(|| Error::from_reason("Qwen4 attention is missing its injection gate"))?;
         let (x, normed) = self.inject_for_mlp(&x, &branch, &gate, i, true)?;
-        let (mixed, gate) = self.hyper_rows(
-            &x,
-            &format!("layers.{i}.mlp_hyper_connection"),
-            &format!("blk.{i}.hc_ffn"),
-            true,
-            normed.as_ref(),
-        )?;
+        let (mixed, gate) = self.hyper_rows_mlp(&x, i, normed.as_ref())?;
         let branch = self.moe_rows(&mixed, i)?;
         let gate =
             gate.ok_or_else(|| Error::from_reason("Qwen4 MLP is missing its injection gate"))?;
@@ -4049,28 +4364,12 @@ impl Decoder {
             || (self.gguf() && crate::engine::persistence::compiled_forward_backend_available());
         let (stream, next_normed) = if fuse_fast && next_layer < self.config.num_hidden_layers {
             if !self.config.ple_layer_ids.contains(&(next_layer + 1)) {
-                self.inject_for_hc_prologue(
-                    &x,
-                    &branch,
-                    &gate,
-                    &format!("layers.{next_layer}.attn_hyper_connection"),
-                    &format!("blk.{next_layer}.hc_attn"),
-                    true,
-                    true,
-                )?
+                self.inject_for_attn_prologue(&x, &branch, &gate, next_layer, true)?
             } else {
                 (Self::inject(&x, &branch, &gate)?, None)
             }
         } else if fuse_fast && next_layer == self.config.num_hidden_layers && !self.in_mtp() {
-            self.inject_for_hc_prologue(
-                &x,
-                &branch,
-                &gate,
-                "hyper_connection_mixer",
-                "output_hc",
-                false,
-                true,
-            )?
+            self.inject_for_output_prologue(&x, &branch, &gate, true)?
         } else {
             (Self::inject(&x, &branch, &gate)?, None)
         };
@@ -4082,7 +4381,10 @@ impl Decoder {
     ///  Metal: symmetric `Q8_0` or `q6k@t64`).
     pub(in super::super) fn supports_lm_head_greedy(&self) -> bool {
         if super::cuda_qwen4_fast_enabled() {
-            let key = self.key("lm_head.weight", "output.weight");
+            let key: std::borrow::Cow<'_, str> = match self.lm_head_key_for() {
+                Some(k) => std::borrow::Cow::Borrowed(k),
+                None => std::borrow::Cow::Owned(self.key("lm_head.weight", "output.weight")),
+            };
             let Some(bank) = self.weights.resident_bank(&key) else {
                 return false;
             };
@@ -4165,7 +4467,10 @@ impl Decoder {
             return Ok(None);
         }
         if super::cuda_qwen4_fast_enabled() {
-            let key = self.key("lm_head.weight", "output.weight");
+            let key: std::borrow::Cow<'_, str> = match self.lm_head_key_for() {
+                Some(k) => std::borrow::Cow::Borrowed(k),
+                None => std::borrow::Cow::Owned(self.key("lm_head.weight", "output.weight")),
+            };
             let Some(bank) = self.weights.resident_bank(&key) else {
                 return Ok(None);
             };
@@ -4295,13 +4600,7 @@ impl Decoder {
             attn_normed,
             pending_ple,
         )?;
-        let (mixed, gate) = self.hyper_with_norm(
-            &x,
-            &format!("layers.{i}.mlp_hyper_connection"),
-            &format!("blk.{i}.hc_ffn"),
-            true,
-            normed.as_ref(),
-        )?;
+        let (mixed, gate) = self.hyper_with_norm_mlp(&x, i, normed.as_ref())?;
         let branch = self.moe(&mixed, i)?;
         #[cfg(any(test, feature = "test-hooks"))]
         let branch = if self.poison_moe_at == Some(i) {
@@ -4316,26 +4615,10 @@ impl Decoder {
             let next_layer = i + 1;
             if next_layer < self.config.num_hidden_layers {
                 if !self.config.ple_layer_ids.contains(&(next_layer + 1)) {
-                    return self.inject_for_hc_prologue(
-                        &x,
-                        &branch,
-                        &gate,
-                        &format!("layers.{next_layer}.attn_hyper_connection"),
-                        &format!("blk.{next_layer}.hc_attn"),
-                        true,
-                        true,
-                    );
+                    return self.inject_for_attn_prologue(&x, &branch, &gate, next_layer, true);
                 }
             } else if !self.in_mtp() {
-                return self.inject_for_hc_prologue(
-                    &x,
-                    &branch,
-                    &gate,
-                    "hyper_connection_mixer",
-                    "output_hc",
-                    false,
-                    true,
-                );
+                return self.inject_for_output_prologue(&x, &branch, &gate, true);
             }
         }
         Ok((Self::inject(&x, &branch, &gate)?, None))
@@ -4377,13 +4660,8 @@ impl Decoder {
         if has_ple {
             x = self.ple_apply(&x, &[token], i, cache, pending_ple)?;
         }
-        let (mixed, gate) = self.hyper_with_norm(
-            &x,
-            &format!("layers.{i}.attn_hyper_connection"),
-            &format!("blk.{i}.hc_attn"),
-            true,
-            if has_ple { None } else { attn_normed },
-        )?;
+        let (mixed, gate) =
+            self.hyper_with_norm_attn(&x, i, if has_ple { None } else { attn_normed })?;
         self.tap_layer_mix(i, &mixed)?;
         let branch = if self.config.linear(i) {
             self.gdn(&mixed, i, cache)?
@@ -4495,23 +4773,17 @@ impl Decoder {
                 }
             };
             let normed = self.cuda_verify_final_normed.take();
-            let (mixed, _) = self.hyper_rows(
-                &window,
-                "hyper_connection_mixer",
-                "output_hc",
-                false,
-                normed.as_ref(),
-            )?;
+            let (mixed, _) = self.hyper_rows_output(&window, normed.as_ref())?;
             let logits = if greedy_argmax {
                 if let Some(ids) = self.lm_head_greedy(&mixed)? {
                     ids
                 } else {
-                    self.linear_rows(&mixed, "lm_head.weight", "output.weight")?
+                    self.lm_head_linear_rows(&mixed)?
                         .reshape(&[tokens.len() as i64, -1])?
                         .argmax(-1, Some(false))?
                 }
             } else {
-                self.linear_rows(&mixed, "lm_head.weight", "output.weight")?
+                self.lm_head_linear_rows(&mixed)?
                     .reshape(&[tokens.len() as i64, -1])?
             };
             let states = self.verification.take().ok_or_else(|| {
@@ -4941,21 +5213,15 @@ impl Decoder {
         }
         self.finish_taps(self.history.len())?;
         self.last_chunk_hidden = vec![x.clone()];
-        let (mixed, _) = self.hyper_with_norm(
-            &x,
-            "hyper_connection_mixer",
-            "output_hc",
-            false,
-            next_normed.as_ref(),
-        )?;
+        let (mixed, _) = self.hyper_with_norm_output(&x, next_normed.as_ref())?;
         let out = match head {
             DecodeHead::Hidden => mixed,
-            DecodeHead::Logits => self.linear(&mixed, "lm_head.weight", "output.weight")?,
+            DecodeHead::Logits => self.lm_head_linear(&mixed)?,
             DecodeHead::GreedyArgmax => {
                 if let Some(ids) = self.lm_head_greedy(&mixed)? {
                     ids
                 } else {
-                    self.linear(&mixed, "lm_head.weight", "output.weight")?
+                    self.lm_head_linear(&mixed)?
                         .reshape(&[1, -1])?
                         .argmax(-1, Some(false))?
                 }
@@ -5001,5 +5267,232 @@ impl Decoder {
         }
         self.history.push(token);
         Ok(LayerPass::Done(out))
+    }
+}
+
+#[cfg(test)]
+mod layer_weight_keys_tests {
+    use super::*;
+    use crate::models::qwen4_exp::{gguf, weights};
+
+    fn test_config() -> Config {
+        let path = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("tests/fixtures/qwen4-exp/config.json");
+        let raw: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        let mut c = Config::parse(&raw).unwrap();
+        c.num_hidden_layers = 4;
+        c.full_attention_interval = 4;
+        c.layer_types = vec![
+            "linear_attention".to_string(),
+            "linear_attention".to_string(),
+            "linear_attention".to_string(),
+            "full_attention".to_string(),
+        ];
+        c
+    }
+
+    #[test]
+    fn layer_weight_keys_match_dynamic_gguf_and_safetensors() {
+        let cfg = test_config();
+
+        // 1. GGUF without fused GDN tensors.
+        let (gg_layers, gg_out_hc, gg_lm) = build_layer_weight_keys(&cfg, true, |_| false);
+        assert_eq!(gg_layers.len(), 4);
+        assert_eq!(&*gg_lm, "output.weight");
+        assert_eq!(&*gg_out_hc.down, "output_hc_down.weight");
+        assert_eq!(&*gg_out_hc.up, "output_hc_up.weight");
+        assert_eq!(&*gg_out_hc.inject, "output_hc_inject.weight");
+        assert_eq!(&*gg_out_hc.norm, "output_hc_norm.weight");
+
+        assert_eq!(&*gg_layers[0].attn_hc.down, "blk.0.hc_attn_down.weight");
+        assert_eq!(&*gg_layers[0].attn_hc.up, "blk.0.hc_attn_up.weight");
+        assert_eq!(&*gg_layers[0].attn_hc.inject, "blk.0.hc_attn_inject.weight");
+        assert_eq!(&*gg_layers[0].attn_hc.norm, "blk.0.hc_attn_norm.weight");
+        assert_eq!(&*gg_layers[0].mlp_hc.down, "blk.0.hc_ffn_down.weight");
+        assert_eq!(&*gg_layers[0].mlp_hc.up, "blk.0.hc_ffn_up.weight");
+        assert_eq!(&*gg_layers[0].mlp_hc.inject, "blk.0.hc_ffn_inject.weight");
+        assert_eq!(&*gg_layers[0].mlp_hc.norm, "blk.0.hc_ffn_norm.weight");
+        assert_eq!(&*gg_layers[0].moe.router_gate, "blk.0.ffn_gate_inp.weight");
+        assert_eq!(
+            &*gg_layers[0].moe.shared_gate,
+            "blk.0.ffn_gate_inp_shexp.weight"
+        );
+        assert_eq!(
+            [
+                &*gg_layers[0].moe.shared_shexp[0],
+                &*gg_layers[0].moe.shared_shexp[1],
+                &*gg_layers[0].moe.shared_shexp[2],
+            ],
+            [
+                "blk.0.ffn_gate_shexp.weight",
+                "blk.0.ffn_up_shexp.weight",
+                "blk.0.ffn_down_shexp.weight",
+            ]
+        );
+        match &gg_layers[0].attn {
+            LayerAttnKeys::Gdn(g) => {
+                assert!(g.fused_qkv_gate.is_none());
+                assert!(g.fused_ba.is_none());
+                assert_eq!(&*g.qkv, "blk.0.attn_qkv.weight");
+                assert_eq!(&*g.z, "blk.0.attn_gate.weight");
+                assert_eq!(&*g.a, "blk.0.ssm_alpha.weight");
+                assert_eq!(&*g.b, "blk.0.ssm_beta.weight");
+                assert_eq!(&*g.a_log, "blk.0.ssm_a");
+                assert_eq!(&*g.dt_bias, "blk.0.ssm_dt.bias");
+                assert_eq!(&*g.conv1d, "blk.0.ssm_conv1d.weight");
+                assert_eq!(&*g.norm, "blk.0.ssm_norm.weight");
+                assert_eq!(&*g.out_proj, "blk.0.ssm_out.weight");
+            }
+            LayerAttnKeys::Qsa(_) => panic!("layer 0 must be GDN"),
+        }
+        match &gg_layers[3].attn {
+            LayerAttnKeys::Qsa(q) => {
+                assert_eq!(&*q.q, "blk.3.attn_q.weight");
+                assert_eq!(&*q.k, "blk.3.attn_k.weight");
+                assert_eq!(&*q.v, "blk.3.attn_v.weight");
+                assert_eq!(&*q.o, "blk.3.attn_output.weight");
+                assert_eq!(&*q.q_norm, "blk.3.attn_q_norm.weight");
+                assert_eq!(&*q.k_norm, "blk.3.attn_k_norm.weight");
+                assert_eq!(&*q.iq, "blk.3.indexer.q_proj.weight");
+                assert_eq!(&*q.ik, "blk.3.indexer.k_proj.weight");
+                assert_eq!(&*q.iq_norm, "blk.3.indexer.q_norm.weight");
+                assert_eq!(&*q.ik_norm, "blk.3.indexer.k_norm.weight");
+            }
+            LayerAttnKeys::Gdn(_) => panic!("layer 3 must be QSA"),
+        }
+
+        // 2. GGUF with fused GDN tensors present on layer 1 only.
+        let (gg_fused, _, _) = build_layer_weight_keys(&cfg, true, |k| {
+            k == "blk.1.attn_qkv_gate.weight" || k == "blk.1.ssm_beta_alpha.weight"
+        });
+        match &gg_fused[0].attn {
+            LayerAttnKeys::Gdn(g) => {
+                assert!(g.fused_qkv_gate.is_none());
+                assert!(g.fused_ba.is_none());
+            }
+            LayerAttnKeys::Qsa(_) => panic!("layer 0 must be GDN"),
+        }
+        match &gg_fused[1].attn {
+            LayerAttnKeys::Gdn(g) => {
+                assert_eq!(
+                    g.fused_qkv_gate.as_deref(),
+                    Some("blk.1.attn_qkv_gate.weight")
+                );
+                assert_eq!(g.fused_ba.as_deref(), Some("blk.1.ssm_beta_alpha.weight"));
+            }
+            LayerAttnKeys::Qsa(_) => panic!("layer 1 must be GDN"),
+        }
+
+        // 3. Safetensors / HF key layout.
+        let (hf_layers, hf_out_hc, hf_lm) = build_layer_weight_keys(&cfg, false, |_| true);
+        assert_eq!(&*hf_lm, "lm_head.weight");
+        assert_eq!(
+            &*hf_out_hc.down,
+            "hyper_connection_mixer.input_mix_weight_down.weight"
+        );
+        assert_eq!(
+            &*hf_out_hc.up,
+            "hyper_connection_mixer.input_mix_weight_up.weight"
+        );
+        assert_eq!(
+            &*hf_out_hc.inject,
+            "hyper_connection_mixer.block_inject_weight.weight"
+        );
+        assert_eq!(&*hf_out_hc.norm, "hyper_connection_mixer.hc_norm.weight");
+        assert_eq!(
+            &*hf_layers[0].attn_hc.down,
+            "layers.0.attn_hyper_connection.input_mix_weight_down.weight"
+        );
+        assert_eq!(
+            &*hf_layers[0].mlp_hc.norm,
+            "layers.0.mlp_hyper_connection.hc_norm.weight"
+        );
+        assert_eq!(&*hf_layers[0].moe.router_gate, "layers.0.mlp.gate.weight");
+        assert_eq!(
+            &*hf_layers[0].moe.shared_gate,
+            "layers.0.mlp.shared_expert_gate.weight"
+        );
+        assert_eq!(
+            [
+                &*hf_layers[0].moe.shared_shexp[0],
+                &*hf_layers[0].moe.shared_shexp[1],
+                &*hf_layers[0].moe.shared_shexp[2],
+            ],
+            [
+                "layers.0.mlp.shared_expert.gate_proj.weight",
+                "layers.0.mlp.shared_expert.up_proj.weight",
+                "layers.0.mlp.shared_expert.down_proj.weight",
+            ]
+        );
+        match &hf_layers[0].attn {
+            LayerAttnKeys::Gdn(g) => {
+                assert!(g.fused_qkv_gate.is_none());
+                assert!(g.fused_ba.is_none());
+                assert_eq!(&*g.qkv, "layers.0.linear_attn.in_proj_qkv.weight");
+                assert_eq!(&*g.z, "layers.0.linear_attn.in_proj_z.weight");
+                assert_eq!(&*g.a, "layers.0.linear_attn.in_proj_a.weight");
+                assert_eq!(&*g.b, "layers.0.linear_attn.in_proj_b.weight");
+                assert_eq!(&*g.a_log, "layers.0.linear_attn.A_log");
+                assert_eq!(&*g.dt_bias, "layers.0.linear_attn.dt_bias");
+                assert_eq!(&*g.conv1d, "layers.0.linear_attn.conv1d.weight");
+                assert_eq!(&*g.norm, "layers.0.linear_attn.norm.weight");
+                assert_eq!(&*g.out_proj, "layers.0.linear_attn.out_proj.weight");
+            }
+            LayerAttnKeys::Qsa(_) => panic!("layer 0 must be GDN"),
+        }
+        match &hf_layers[3].attn {
+            LayerAttnKeys::Qsa(q) => {
+                assert_eq!(&*q.q, "layers.3.self_attn.q_proj.weight");
+                assert_eq!(&*q.k, "layers.3.self_attn.k_proj.weight");
+                assert_eq!(&*q.v, "layers.3.self_attn.v_proj.weight");
+                assert_eq!(&*q.o, "layers.3.self_attn.o_proj.weight");
+                assert_eq!(&*q.q_norm, "layers.3.self_attn.q_norm.weight");
+                assert_eq!(&*q.k_norm, "layers.3.self_attn.k_norm.weight");
+                assert_eq!(
+                    &*q.iqk_hf,
+                    "layers.3.self_attn.indexer.index_qk_proj.weight"
+                );
+                assert_eq!(&*q.iq_norm, "layers.3.self_attn.indexer.q_layernorm.weight");
+                assert_eq!(&*q.ik_norm, "layers.3.self_attn.indexer.k_layernorm.weight");
+            }
+            LayerAttnKeys::Gdn(_) => panic!("layer 3 must be QSA"),
+        }
+    }
+
+    #[test]
+    fn layer_keys_for_returns_none_in_mtp() {
+        let path = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("tests/fixtures/qwen4-exp/model.gguf");
+        let store = weights::Store::open_fixture(&path, None).unwrap();
+        let config = gguf::config(&store).unwrap();
+        let mut dec = Decoder::new(config.clone(), store).unwrap();
+
+        assert!(dec.layer_keys_for(0).is_some());
+        assert!(dec.output_hc_keys_for().is_some());
+        assert_eq!(dec.lm_head_key_for().map(|k| &**k), Some("output.weight"));
+        for i in 0..config.num_hidden_layers {
+            if config.linear(i) {
+                assert!(dec.gdn_keys_for(i).is_some());
+                assert!(dec.qsa_keys_for(i).is_none());
+            } else {
+                assert!(dec.qsa_keys_for(i).is_some());
+                assert!(dec.gdn_keys_for(i).is_none());
+            }
+        }
+
+        // Scoped MTP (`scope = "mtp."`) must return None so dynamic scoped keys run.
+        dec.scope = "mtp.".to_string();
+        assert!(dec.layer_keys_for(0).is_none());
+        assert!(dec.gdn_keys_for(0).is_none());
+        assert!(dec.output_hc_keys_for().is_none());
+        assert!(dec.lm_head_key_for().is_none());
+
+        // Inline MTP (`inline_mtp_active = Some(0)`) must also return None.
+        dec.scope.clear();
+        dec.inline_mtp_active = Some(0);
+        assert!(dec.layer_keys_for(0).is_none());
+        assert!(dec.output_hc_keys_for().is_none());
+        assert!(dec.lm_head_key_for().is_none());
     }
 }

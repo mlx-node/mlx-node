@@ -15,7 +15,17 @@ pub(in super::super) struct GroupPass {
 /// Paused mid-layer state for a budgeted prefill pass so decoding lanes can
 /// interleave every `budget_ms` without fragmenting canonical KV/prefix cuts.
 pub struct ResumablePrefill {
+    /// Start row of the scheduler-planned slice `[slice_start, slice_end)` that
+    /// this paused run belongs to (may span multiple sub-chunks when
+    /// `slice_end - slice_start > max_resumable`).
+    pub(in super::super) slice_start: usize,
+    /// End row of the scheduler-planned slice `[slice_start, slice_end)`.
+    pub(in super::super) slice_end: usize,
+    /// Start row of the active sub-chunk (or the next sub-chunk when
+    /// [`Self::is_between_chunks`] is true).
     pub(in super::super) start: usize,
+    /// End row of the active sub-chunk (equal to `start` when
+    /// [`Self::is_between_chunks`] is true).
     pub(in super::super) end: usize,
     pub(in super::super) next_layer: usize,
     pub(in super::super) total_layers: usize,
@@ -35,10 +45,65 @@ pub struct ResumablePrefill {
 }
 
 impl ResumablePrefill {
-    /// Approximate rows completed so far (`(end - start) * next_layer / total_layers`),
+    /// Create a lightweight inter-subchunk checkpoint holding zero GPU tensors
+    /// after completing all rows in `[slice_start, next_start)` of a multi-chunk
+    /// scheduled slice `[slice_start, slice_end)`.
+    pub(in super::super) fn between_chunks(
+        slice_start: usize,
+        slice_end: usize,
+        next_start: usize,
+        total_layers: usize,
+    ) -> Self {
+        Self {
+            slice_start,
+            slice_end,
+            start: next_start,
+            end: next_start,
+            next_layer: 0,
+            total_layers,
+            tokens: Vec::new(),
+            next_tokens: Vec::new(),
+            streams: Vec::new(),
+            prefill_normed: None,
+            project_logits: false,
+            pass_cfg: GroupPass {
+                base: next_start,
+                async_window: false,
+                submit_span: 0,
+                defer_final: false,
+                metal_paced: false,
+            },
+            started: std::time::Instant::now(),
+            running_taps: None,
+            prefill_ckpt: None,
+            last_window_ms: None,
+        }
+    }
+
+    /// True when this paused run yielded cleanly between sub-chunks of a
+    /// multi-chunk scheduled slice (holding zero GPU tensors).
+    pub fn is_between_chunks(&self) -> bool {
+        self.start == self.end && self.tokens.is_empty() && self.streams.is_empty()
+    }
+
+    /// Scheduler-planned slice bounds `[slice_start, slice_end)` owning this run.
+    pub fn slice_range(&self) -> (usize, usize) {
+        (self.slice_start, self.slice_end)
+    }
+
+    /// Active sub-chunk bounds `[start, end)` (`start == end` between chunks).
+    pub fn chunk_range(&self) -> (usize, usize) {
+        (self.start, self.end)
+    }
+
+    /// Approximate rows completed so far across completed sub-chunks plus the
+    /// active sub-chunk (`(start - slice_start) + (end - start) * next_layer / total_layers`),
     /// feeding scheduler progress reporting and liveness checks.
     pub(in super::super) fn progress_rows(&self) -> u32 {
-        ((self.end.saturating_sub(self.start)) * self.next_layer / self.total_layers.max(1)) as u32
+        let completed_subchunks = self.start.saturating_sub(self.slice_start);
+        let in_chunk =
+            (self.end.saturating_sub(self.start)) * self.next_layer / self.total_layers.max(1);
+        (completed_subchunks + in_chunk) as u32
     }
 
     /// Next layer index to execute when this paused pass resumes.
@@ -1525,7 +1590,32 @@ impl Decoder {
         project_logits: bool,
         budget_ms: f64,
     ) -> Result<ResumablePrefillOutcome> {
+        let base = self.history.len();
+        self.begin_resumable_prefill_pass_for_slice(
+            tokens,
+            next,
+            project_logits,
+            budget_ms,
+            base,
+            base + tokens.len(),
+        )
+    }
+
+    /// Like [`Self::begin_resumable_prefill_pass`], recording the outer
+    /// scheduler-planned slice `[slice_start, slice_end)` so multi-chunk slices
+    /// (`slice_end - slice_start > max_resumable`) track slice identity and
+    /// monotonic progress across sub-chunks.
+    pub fn begin_resumable_prefill_pass_for_slice(
+        &mut self,
+        tokens: &[u32],
+        next: &[u32],
+        project_logits: bool,
+        budget_ms: f64,
+        slice_start: usize,
+        slice_end: usize,
+    ) -> Result<ResumablePrefillOutcome> {
         self.last_resumable_prefill_synced_gpu_streams = false;
+        self.last_prefill_ple_wait_ns = 0;
         if self.verification.is_some() {
             self.clear_prefill_ckpt();
             self.next_chunk_ple = None;
@@ -1607,6 +1697,8 @@ impl Decoder {
             metal_paced: false,
         };
         let run = ResumablePrefill {
+            slice_start,
+            slice_end,
             start: base,
             end: base + total,
             next_layer: 0,
@@ -1629,17 +1721,22 @@ impl Decoder {
     /// should pause and drain the current window instead of deferring it behind
     /// another overlapping window.
     ///
-    /// Pausing when `elapsed_ms >= threshold_ms`, or when the previous window's
-    /// measured duration `last_window_ms` predicts that finishing the current
-    /// window (`elapsed_ms + w >= budget_ms * 0.75`) or overlapping a second
-    /// window (`elapsed_ms + 2 * w >= budget_ms`) would overshoot `budget_ms`,
-    /// avoids double-blocking Window 1 + Window 2 stalls on long-context passes.
+    /// - When `has_in_flight_window` is `true` (Window >= 1, a previous window
+    ///   has already completed and `curr` is already in flight): pauses when
+    ///   `elapsed_ms + w >= budget_ms * 0.75` or `elapsed_ms + 2 * w >= budget_ms`.
+    /// - When `has_in_flight_window` is `false` (Window 0, `prev_barrier.is_none()`):
+    ///   allows overlapping Window 0 with Window 1 up to `budget_ms * 1.35`
+    ///   (and `DECODE_GAP_MS * 0.80` when `budget_ms <= DECODE_GAP_MS`) so
+    ///   borderline windows do not permanently lock out double-buffering while
+    ///   still guarding against heavy single-window (`elapsed + w >= 0.75 * budget`)
+    ///   or decode-gap overshoots.
     #[inline]
     pub fn gpu_window_should_pause(
         elapsed_ms: f64,
         last_window_ms: Option<f64>,
         budget_ms: f64,
         threshold_ms: f64,
+        has_in_flight_window: bool,
     ) -> bool {
         if !(budget_ms > 0.0 && budget_ms.is_finite()) {
             return false;
@@ -1650,7 +1747,15 @@ impl Decoder {
         let Some(last_w) = last_window_ms.filter(|w| w.is_finite() && *w > 0.0) else {
             return false;
         };
-        elapsed_ms + last_w >= budget_ms * 0.75 || elapsed_ms + 2.0 * last_w >= budget_ms
+        if has_in_flight_window {
+            elapsed_ms + last_w >= budget_ms * 0.75 || elapsed_ms + 2.0 * last_w >= budget_ms
+        } else {
+            let decode_gap_cap = crate::engine::scheduler::DECODE_GAP_MS * 0.80;
+            elapsed_ms + last_w >= budget_ms * 0.75
+                || elapsed_ms + 2.0 * last_w >= budget_ms * 1.35
+                || (budget_ms <= crate::engine::scheduler::DECODE_GAP_MS
+                    && elapsed_ms + 2.0 * last_w >= decode_gap_cap)
+        }
     }
 
     /// Pacing window size (in layers) for [`Self::step_resumable_prefill_pass`].
@@ -1660,8 +1765,9 @@ impl Decoder {
     /// aligned to full-attention QSA boundaries) to halve mid-pass GPU window
     /// flushes and waits; keeps 4 layers on CUDA, tight `< 80 ms` budgets,
     /// unbudgeted / >48-layer passes, and deep-context large chunks
-    /// (`chunk_len > 2048 && end_pos >= 32_768`) where an 8-layer window can
-    /// overshoot decode pacing budgets.
+    /// (`chunk_len > 2048 && end_pos >= deep_pos_cutoff`, where
+    /// `deep_pos_cutoff = 131_072` for `budget_ms >= 150.0` and `32_768`
+    /// otherwise) where an 8-layer window can overshoot decode pacing budgets.
     #[inline]
     pub fn resumable_prefill_window_layers(
         metal_paced: bool,
@@ -1670,10 +1776,11 @@ impl Decoder {
         chunk_len: usize,
         end_pos: usize,
     ) -> usize {
+        let deep_pos_cutoff = if budget_ms >= 150.0 { 131_072 } else { 32_768 };
         if metal_paced
             && budget_ms >= 80.0
             && layers <= 48
-            && !(chunk_len > 2048 && end_pos >= 32_768)
+            && !(chunk_len > 2048 && end_pos >= deep_pos_cutoff)
         {
             8
         } else {
@@ -1690,6 +1797,7 @@ impl Decoder {
         budget_ms: f64,
     ) -> Result<ResumablePrefillOutcome> {
         self.last_resumable_prefill_synced_gpu_streams = false;
+        self.last_prefill_ple_wait_ns = 0;
         if self.verification.is_some() {
             return Err(Error::from_reason(
                 "Qwen4 resumable prefill pass cannot run during verification",
@@ -1803,17 +1911,38 @@ impl Decoder {
             // across pause yields; drops cleanly with `aborted = true` if paused
             // or errored).
             enum PauseTiming {
-                SingleWindow(std::time::Instant),
+                SingleWindow {
+                    started: std::time::Instant,
+                    ple_start_ns: u64,
+                },
                 AfterPrev {
                     started: std::time::Instant,
                     prev_ms: f64,
                 },
-                CombinedTwoWindows(std::time::Instant),
+                CombinedTwoWindows {
+                    started: std::time::Instant,
+                    ple_start_ns: u64,
+                },
             }
+            // Exclude host PLE join/decode/upload wait from GPU elapsed pacing
+            // up to the `DECODE_GAP_MS` hard wall cap while keeping tiny
+            // synthetic test budgets (`< 10 ms`) 100% deterministic.
+            let max_ple_grace_ms = if budget_ms >= 10.0 {
+                (crate::engine::scheduler::DECODE_GAP_MS - budget_ms).max(0.0)
+            } else {
+                0.0
+            };
+            let gpu_elapsed_ms = |now: std::time::Instant, ple_wait_ns: u64| -> f64 {
+                let raw_ms = now.duration_since(pass_started).as_secs_f64() * 1000.0;
+                let ple_ms = ple_wait_ns as f64 / 1_000_000.0;
+                (raw_ms - ple_ms.min(max_ple_grace_ms)).max(0.0)
+            };
             let mut pending_ple: Option<ple::PendingPleBatch> = None;
             let mut prev_barrier: Option<Vec<MxArray>> = None;
             let mut prev_window_started: Option<std::time::Instant> = None;
+            let mut prev_window_ple_start_ns: Option<u64> = None;
             let mut window_build_started = pass_started;
+            let mut window_ple_start_ns = decoder.last_prefill_ple_wait_ns;
             let mut completed_windows: usize = 0;
             for i in run.next_layer..layers {
                 decoder.check_cancelled()?;
@@ -1823,7 +1952,8 @@ impl Decoder {
                 } else {
                     budget_ms
                 };
-                let pre_layer_elapsed_ms = pass_started.elapsed().as_secs_f64() * 1000.0;
+                let pre_layer_elapsed_ms =
+                    gpu_elapsed_ms(std::time::Instant::now(), decoder.last_prefill_ple_wait_ns);
                 let will_yield_immediately = at_yield_boundary
                     && budget_ms > 0.0
                     && if gpu_paced && prev_barrier.is_none() {
@@ -1832,6 +1962,7 @@ impl Decoder {
                             run.last_window_ms,
                             budget_ms,
                             pause_threshold,
+                            false,
                         )
                     } else {
                         pre_layer_elapsed_ms >= pause_threshold
@@ -1868,7 +1999,7 @@ impl Decoder {
                 decoder.caches[i] = cache;
                 if !run.next_tokens.is_empty() && i == prefetch_next_after {
                     let mut ple_armed = false;
-                    if can_async_ple && !budgeted {
+                    if can_async_ple && (!budgeted || decoder.gguf()) {
                         match decoder.arm_next_chunk_ple(&run.tokens, &run.next_tokens) {
                             Ok(armed) => ple_armed = armed,
                             Err(err) => {
@@ -1890,7 +2021,10 @@ impl Decoder {
                     let mut extra_pause_arrays: Vec<MxArray> = Vec::new();
                     let mut pause_timing: Option<PauseTiming> = None;
                     let should_pause = if gpu_paced {
-                        let elapsed_before = pass_started.elapsed().as_secs_f64() * 1000.0;
+                        let elapsed_before = gpu_elapsed_ms(
+                            std::time::Instant::now(),
+                            decoder.last_prefill_ple_wait_ns,
+                        );
                         let pre_threshold = if completed_windows >= 1 {
                             budget_ms * 0.75
                         } else {
@@ -1902,11 +2036,15 @@ impl Decoder {
                                 run.last_window_ms,
                                 budget_ms,
                                 pre_threshold,
+                                false,
                             )
                         {
                             // Predictive single-window pause: evaluate `curr` once
                             // in the pause flush without building Window K+1.
-                            pause_timing = Some(PauseTiming::SingleWindow(window_build_started));
+                            pause_timing = Some(PauseTiming::SingleWindow {
+                                started: window_build_started,
+                                ple_start_ns: window_ple_start_ns,
+                            });
                             true
                         } else if prev_barrier.is_some() && elapsed_before >= pre_threshold {
                             // Budget already expired before launching `curr`; drain
@@ -1914,9 +2052,15 @@ impl Decoder {
                             if let Some(prev) = prev_barrier.take() {
                                 extra_pause_arrays = prev;
                             }
-                            pause_timing = prev_window_started
-                                .take()
-                                .map(PauseTiming::CombinedTwoWindows);
+                            pause_timing = prev_window_started.take().map(|started| {
+                                let ple_start_ns = prev_window_ple_start_ns
+                                    .take()
+                                    .unwrap_or(window_ple_start_ns);
+                                PauseTiming::CombinedTwoWindows {
+                                    started,
+                                    ple_start_ns,
+                                }
+                            });
                             true
                         } else {
                             let window_start =
@@ -1975,10 +2119,24 @@ impl Decoder {
                                     )?;
                                 }
                                 let after_prev = std::time::Instant::now();
-                                let prev_ms = prev_window_started.take().map_or_else(
-                                    || window_build_started.elapsed().as_secs_f64() * 1000.0,
+                                let prev_ple_start_ns = prev_window_ple_start_ns
+                                    .take()
+                                    .unwrap_or(window_ple_start_ns);
+                                let prev_ple_ms = decoder
+                                    .last_prefill_ple_wait_ns
+                                    .saturating_sub(prev_ple_start_ns)
+                                    as f64
+                                    / 1_000_000.0;
+                                let raw_prev_ms = prev_window_started.take().map_or_else(
+                                    || {
+                                        after_prev
+                                            .duration_since(window_build_started)
+                                            .as_secs_f64()
+                                            * 1000.0
+                                    },
                                     |t0| after_prev.duration_since(t0).as_secs_f64() * 1000.0,
                                 );
+                                let prev_ms = (raw_prev_ms - prev_ple_ms).max(0.0);
                                 run.last_window_ms = Some(prev_ms);
                                 completed_windows += 1;
                                 // Apply the 0.75 early-pause threshold and predictive
@@ -1986,12 +2144,13 @@ impl Decoder {
                                 // in-flight `curr` window without launching another
                                 // overshooting window.
                                 let elapsed_after =
-                                    after_prev.duration_since(pass_started).as_secs_f64() * 1000.0;
+                                    gpu_elapsed_ms(after_prev, decoder.last_prefill_ple_wait_ns);
                                 if Self::gpu_window_should_pause(
                                     elapsed_after,
                                     run.last_window_ms,
                                     budget_ms,
                                     budget_ms * 0.75,
+                                    true,
                                 ) {
                                     extra_pause_arrays = curr;
                                     pause_timing = Some(PauseTiming::AfterPrev {
@@ -2002,7 +2161,10 @@ impl Decoder {
                                 } else {
                                     prev_barrier = Some(curr);
                                     prev_window_started = Some(after_prev);
+                                    prev_window_ple_start_ns =
+                                        Some(decoder.last_prefill_ple_wait_ns);
                                     window_build_started = after_prev;
+                                    window_ple_start_ns = decoder.last_prefill_ple_wait_ns;
                                     false
                                 }
                             } else {
@@ -2010,14 +2172,20 @@ impl Decoder {
                                 // behind Window 1 graph build.
                                 prev_barrier = Some(curr);
                                 prev_window_started = Some(submitted_at);
+                                prev_window_ple_start_ns = Some(decoder.last_prefill_ple_wait_ns);
                                 window_build_started = submitted_at;
+                                window_ple_start_ns = decoder.last_prefill_ple_wait_ns;
                                 false
                             }
                         }
                     } else {
-                        let pause = pass_started.elapsed().as_secs_f64() * 1000.0 >= budget_ms;
+                        let pause = gpu_elapsed_ms(
+                            std::time::Instant::now(),
+                            decoder.last_prefill_ple_wait_ns,
+                        ) >= budget_ms;
                         if !pause {
                             window_build_started = std::time::Instant::now();
+                            window_ple_start_ns = decoder.last_prefill_ple_wait_ns;
                         }
                         pause
                     };
@@ -2066,23 +2234,40 @@ impl Decoder {
                         if !flush.is_empty() {
                             MxArray::eval_arrays_with_context(&flush, "qwen4::prefill::pause")?;
                         }
-                        if metal_paced || direct_identity {
-                            crate::transformer::paged_kv_cache_adapter::synchronize_gpu_streams_checked(
+                        if metal_paced && !direct_identity {
+                            crate::array::memory::synchronize_checked(
                                 "qwen4::prefill::pause::sync",
                             )?;
                         }
                         match pause_timing {
-                            Some(PauseTiming::SingleWindow(started)) => {
-                                run.last_window_ms =
-                                    Some(started.elapsed().as_secs_f64() * 1000.0);
+                            Some(PauseTiming::SingleWindow {
+                                started,
+                                ple_start_ns,
+                            }) => {
+                                let raw_ms = started.elapsed().as_secs_f64() * 1000.0;
+                                let window_ple_wait_ms = decoder
+                                    .last_prefill_ple_wait_ns
+                                    .saturating_sub(ple_start_ns)
+                                    as f64
+                                    / 1_000_000.0;
+                                run.last_window_ms = Some((raw_ms - window_ple_wait_ms).max(0.0));
                             }
                             Some(PauseTiming::AfterPrev { started, prev_ms }) => {
                                 run.last_window_ms =
                                     Some(prev_ms.max(started.elapsed().as_secs_f64() * 1000.0));
                             }
-                            Some(PauseTiming::CombinedTwoWindows(started)) => {
+                            Some(PauseTiming::CombinedTwoWindows {
+                                started,
+                                ple_start_ns,
+                            }) => {
+                                let raw_ms = started.elapsed().as_secs_f64() * 1000.0;
+                                let window_ple_wait_ms = decoder
+                                    .last_prefill_ple_wait_ns
+                                    .saturating_sub(ple_start_ns)
+                                    as f64
+                                    / 1_000_000.0;
                                 run.last_window_ms =
-                                    Some(started.elapsed().as_secs_f64() * 1000.0 * 0.5);
+                                    Some((raw_ms - window_ple_wait_ms).max(0.0) * 0.5);
                             }
                             None => {}
                         }

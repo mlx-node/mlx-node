@@ -1804,12 +1804,7 @@ impl Decoder {
         let kh = c.linear_num_key_heads as i64;
         let kd = c.linear_key_head_dim as i64;
         let vd = c.linear_value_head_dim as i64;
-        let p = format!("layers.{i}.linear_attn");
-        let g = format!("blk.{i}");
-        let conv_w = self.dense(
-            &format!("{p}.conv1d.weight"),
-            &format!("{g}.ssm_conv1d.weight"),
-        )?;
+        let conv_w = self.gdn_conv1d_weight(i)?;
 
         let is_metal = crate::engine::persistence::compiled_forward_backend_available();
         let is_cuda = !is_metal && super::super::cuda_qwen4_fast_enabled();
@@ -1835,9 +1830,8 @@ impl Decoder {
             && conv_w.dtype()? == DType::Float32;
 
         if batch_eligible {
-            let (scale, dt) = self.gdn_scale_dt(i, &p, &g)?;
-            let norm_w =
-                self.dense(&format!("{p}.norm.weight"), &format!("{g}.ssm_norm.weight"))?;
+            let (scale, dt) = self.gdn_scale_dt_for_layer(i)?;
+            let norm_w = self.gdn_norm_weight(i)?;
             let norm_ok = if is_cuda {
                 matches!(norm_w.dtype()?, DType::Float32 | DType::BFloat16)
             } else {
@@ -2853,19 +2847,14 @@ impl Decoder {
         {
             return Ok(None);
         }
-        let p = format!("layers.{i}.linear_attn");
-        let g = format!("blk.{i}");
-        let conv_w = self.dense(
-            &format!("{p}.conv1d.weight"),
-            &format!("{g}.ssm_conv1d.weight"),
-        )?;
+        let conv_w = self.gdn_conv1d_weight(i)?;
         let conv_w = if conv_w.dtype()? != DType::Float32 {
             conv_w.astype(DType::Float32)?
         } else {
             conv_w
         };
-        let (scale, dt) = self.gdn_scale_dt(i, &p, &g)?;
-        let norm_w = self.dense(&format!("{p}.norm.weight"), &format!("{g}.ssm_norm.weight"))?;
+        let (scale, dt) = self.gdn_scale_dt_for_layer(i)?;
+        let norm_w = self.gdn_norm_weight(i)?;
         if !matches!(norm_w.dtype()?, DType::Float32 | DType::BFloat16) {
             return Ok(None);
         }
@@ -3228,10 +3217,14 @@ impl Decoder {
             return Ok(None);
         }
         let c = self.config.clone();
-        let k_norm_w = self.dense(
-            &format!("layers.{i}.self_attn.indexer.k_layernorm.weight"),
-            &format!("blk.{i}.indexer.k_norm.weight"),
-        )?;
+        let k_norm_w = if let Some(key) = self.qsa_keys_for(i).map(|k| Arc::clone(&k.ik_norm)) {
+            self.dense_by_key(&key)?
+        } else {
+            self.dense(
+                &format!("layers.{i}.self_attn.indexer.k_layernorm.weight"),
+                &format!("blk.{i}.indexer.k_norm.weight"),
+            )?
+        };
         let weight_offset = if self.gguf() { 0.0 } else { 1.0 };
         let rope_dims = c.rope_dims();
         let exact_f32_rope_theta = {
@@ -3559,8 +3552,6 @@ impl Decoder {
         }
 
         let c = self.config.clone();
-        let p = format!("layers.{i}.self_attn");
-        let g = format!("blk.{i}");
         let hd = c.head_dim as i64;
         let nh = c.num_attention_heads as i64;
         let kh = c.num_key_value_heads as i64;
@@ -3708,14 +3699,7 @@ impl Decoder {
                         .reshape(&[1, total_rows as i64, nh, 2 * hd])?;
                     let k_in = projections.k.reshape(&[1, total_rows as i64, kh, hd])?;
                     let v_in = projections.v.reshape(&[1, total_rows as i64, kh, hd])?;
-                    let qw = self.cuda_qk_norm_weight_bf16(
-                        &format!("{p}.q_norm.weight"),
-                        &format!("{g}.attn_q_norm.weight"),
-                    )?;
-                    let kw = self.cuda_qk_norm_weight_bf16(
-                        &format!("{p}.k_norm.weight"),
-                        &format!("{g}.attn_k_norm.weight"),
-                    )?;
+                    let (qw, kw) = self.qsa_cuda_qk_norm_weights_bf16(i)?;
                     let (inv_freq, mscale) = match self.cuda_yarn_params.clone() {
                         Some((inv, ms)) => (Some(inv), ms),
                         None => (None, 1.0f32),
@@ -3885,13 +3869,7 @@ impl Decoder {
                                                     .astype(DType::Float32)?
                                                     .mean(Some(&[0]), Some(true))?
                                                     .astype(dtype)?;
-                                                let raw = self.norm(
-                                                    &raw,
-                                                    &format!("{p}.indexer.k_layernorm.weight"),
-                                                    &format!("{g}.indexer.k_norm.weight"),
-                                                    c.indexer_head_dim,
-                                                    true,
-                                                )?;
+                                                let raw = self.qsa_norm_ik(&raw, i)?;
                                                 self.as_seq_state(
                                                     lane.seq,
                                                     &mut lane.state,
@@ -3924,13 +3902,7 @@ impl Decoder {
                                 .iq
                                 .reshape(&[1, total_rows as i64, ih, id])?
                                 .transpose(Some(&[0, 2, 1, 3]))?;
-                            let iq_norm = self.norm(
-                                &iq_4d,
-                                &format!("{p}.indexer.q_layernorm.weight"),
-                                &format!("{g}.indexer.q_norm.weight"),
-                                c.indexer_head_dim,
-                                true,
-                            )?;
+                            let iq_norm = self.qsa_norm_iq(&iq_4d, i)?;
                             Some(self.apply_rotary_explicit(
                                 &iq_norm,
                                 layout.all_positions.clone(),
@@ -4024,20 +3996,8 @@ impl Decoder {
                 .reshape(&[1, total_rows as i64, kh, hd])?
                 .transpose(Some(&[0, 2, 1, 3]))?;
 
-            let q_normed = self.norm(
-                &q_pre,
-                &format!("{p}.q_norm.weight"),
-                &format!("{g}.attn_q_norm.weight"),
-                c.head_dim,
-                true,
-            )?;
-            let k_normed = self.norm(
-                &k_pre,
-                &format!("{p}.k_norm.weight"),
-                &format!("{g}.attn_k_norm.weight"),
-                c.head_dim,
-                true,
-            )?;
+            let q_normed = self.qsa_norm_q(&q_pre, i)?;
+            let k_normed = self.qsa_norm_k(&k_pre, i)?;
             let q_all = self.apply_rotary_explicit(
                 &q_normed,
                 layout.all_positions.clone(),
@@ -4176,13 +4136,7 @@ impl Decoder {
                             .astype(DType::Float32)?
                             .mean(Some(&[1]), Some(false))?
                             .astype(dtype)?;
-                        let normed = self.norm(
-                            &means,
-                            &format!("{p}.indexer.k_layernorm.weight"),
-                            &format!("{g}.indexer.k_norm.weight"),
-                            c.indexer_head_dim,
-                            true,
-                        )?;
+                        let normed = self.qsa_norm_ik(&means, i)?;
                         self.apply_rotary_explicit(
                             &normed.reshape(&[1, 1, total_blocks_new as i64, id])?,
                             block_positions,
@@ -4298,13 +4252,7 @@ impl Decoder {
                 let iq_4d = iq_cat
                     .reshape(&[1, s_count as i64, ih, id])?
                     .transpose(Some(&[0, 2, 1, 3]))?;
-                let iq_norm = self.norm(
-                    &iq_4d,
-                    &format!("{p}.indexer.q_layernorm.weight"),
-                    &format!("{g}.indexer.q_norm.weight"),
-                    c.indexer_head_dim,
-                    true,
-                )?;
+                let iq_norm = self.qsa_norm_iq(&iq_4d, i)?;
                 self.apply_rotary_explicit(&iq_norm, sparse_pos, any_sparse_media)?
                     .transpose(Some(&[0, 2, 1, 3]))?
                     .reshape(&[s_count as i64, ih, id])?
@@ -4510,11 +4458,16 @@ impl Decoder {
             let lo = offset as i64;
             let hi = (offset + r_l) as i64;
             let lane_mixed = mixed.slice_axis(1, lo, hi)?;
+            let iq = if projections.iq.shape_at(2)? == 0 {
+                MxArray::zeros(&[1, r_l as i64, 0], Some(projections.iq.dtype()?))?
+            } else {
+                projections.iq.slice_axis(1, lo, hi)?
+            };
             let lane_projs = AttentionProjections {
                 qg: projections.qg.slice_axis(1, lo, hi)?,
                 k: projections.k.slice_axis(1, lo, hi)?,
                 v: projections.v.slice_axis(1, lo, hi)?,
-                iq: projections.iq.slice_axis(1, lo, hi)?,
+                iq,
                 ik: projections.ik.slice_axis(1, lo, hi)?,
             };
             let ik_rows = lane_projs.ik.reshape(&[r_l as i64, id])?;
@@ -4604,8 +4557,6 @@ impl Decoder {
             return Ok(None);
         }
         let c = self.config.clone();
-        let p = format!("layers.{i}.self_attn");
-        let g = format!("blk.{i}");
         let hd = c.head_dim as i64;
         let nh = c.num_attention_heads as i64;
         let kh = c.num_key_value_heads as i64;
@@ -4747,14 +4698,7 @@ impl Decoder {
             let qg_all = projections.qg.reshape(&[1, num_lanes as i64, nh, 2 * hd])?;
             let k_in = projections.k.reshape(&[1, num_lanes as i64, kh, hd])?;
             let v_in = projections.v.reshape(&[1, num_lanes as i64, kh, hd])?;
-            let qw = self.cuda_qk_norm_weight_bf16(
-                &format!("{p}.q_norm.weight"),
-                &format!("{g}.attn_q_norm.weight"),
-            )?;
-            let kw = self.cuda_qk_norm_weight_bf16(
-                &format!("{p}.k_norm.weight"),
-                &format!("{g}.attn_k_norm.weight"),
-            )?;
+            let (qw, kw) = self.qsa_cuda_qk_norm_weights_bf16(i)?;
             let (inv_freq, mscale) = match self.cuda_yarn_params.clone() {
                 Some((inv, ms)) => (Some(inv), ms),
                 None => (None, 1.0f32),
@@ -4889,13 +4833,7 @@ impl Decoder {
                                 .astype(DType::Float32)?
                                 .mean(Some(&[0]), Some(true))?
                                 .astype(dtype)?;
-                            let raw = self.norm(
-                                &raw,
-                                &format!("{p}.indexer.k_layernorm.weight"),
-                                &format!("{g}.indexer.k_norm.weight"),
-                                c.indexer_head_dim,
-                                true,
-                            )?;
+                            let raw = self.qsa_norm_ik(&raw, i)?;
                             self.as_seq_state(lane.seq, &mut lane.state, false, |d| {
                                 d.rope(&raw, start_pos)
                             })?
@@ -4919,13 +4857,7 @@ impl Decoder {
                     .iq
                     .reshape(&[1, num_lanes as i64, ih, id])?
                     .transpose(Some(&[0, 2, 1, 3]))?;
-                let iq_norm = self.norm(
-                    &iq_4d,
-                    &format!("{p}.indexer.q_layernorm.weight"),
-                    &format!("{g}.indexer.q_norm.weight"),
-                    c.indexer_head_dim,
-                    true,
-                )?;
+                let iq_norm = self.qsa_norm_iq(&iq_4d, i)?;
                 Some(self.apply_rotary_explicit(&iq_norm, layout.all_positions.clone(), false)?)
             } else {
                 None
@@ -5007,20 +4939,8 @@ impl Decoder {
                 .reshape(&[1, num_lanes as i64, kh, hd])?
                 .transpose(Some(&[0, 2, 1, 3]))?;
 
-            let q_normed = self.norm(
-                &q_pre,
-                &format!("{p}.q_norm.weight"),
-                &format!("{g}.attn_q_norm.weight"),
-                c.head_dim,
-                true,
-            )?;
-            let k_normed = self.norm(
-                &k_pre,
-                &format!("{p}.k_norm.weight"),
-                &format!("{g}.attn_k_norm.weight"),
-                c.head_dim,
-                true,
-            )?;
+            let q_normed = self.qsa_norm_q(&q_pre, i)?;
+            let k_normed = self.qsa_norm_k(&k_pre, i)?;
             let q_all = self.apply_rotary_explicit(
                 &q_normed,
                 layout.all_positions.clone(),
@@ -5124,13 +5044,7 @@ impl Decoder {
                             .astype(DType::Float32)?
                             .mean(Some(&[0]), Some(true))?
                             .astype(dtype)?;
-                        let raw = self.norm(
-                            &raw,
-                            &format!("{p}.indexer.k_layernorm.weight"),
-                            &format!("{g}.indexer.k_norm.weight"),
-                            c.indexer_head_dim,
-                            true,
-                        )?;
+                        let raw = self.qsa_norm_ik(&raw, i)?;
                         self.as_seq_state(lane.seq, &mut lane.state, false, |d| {
                             d.rope(&raw, block_pos)
                         })?
@@ -5220,13 +5134,7 @@ impl Decoder {
                 let iq_4d = iq_cat
                     .reshape(&[1, s_count as i64, ih, id])?
                     .transpose(Some(&[0, 2, 1, 3]))?;
-                let iq_norm = self.norm(
-                    &iq_4d,
-                    &format!("{p}.indexer.q_layernorm.weight"),
-                    &format!("{g}.indexer.q_norm.weight"),
-                    c.indexer_head_dim,
-                    true,
-                )?;
+                let iq_norm = self.qsa_norm_iq(&iq_4d, i)?;
                 self.apply_rotary_explicit(&iq_norm, sparse_pos, any_sparse_media)?
                     .transpose(Some(&[0, 2, 1, 3]))?
                     .reshape(&[s_count as i64, ih, id])?

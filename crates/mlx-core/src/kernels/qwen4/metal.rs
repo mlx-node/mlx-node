@@ -1209,6 +1209,252 @@ pub fn gdn_verify_batch_deferred_lanes_owned(
     }))
 }
 
+/// Zero-concat multi-lane (`1..=8` lanes, `T_tot <= 32`, per-lane `T_l <= 16`)
+/// AOT Metal deferred-fold GDN verify-tree kernel
+/// (`mlx_qwen4_gdn_verify_tree_deferred_lanes`).
+///
+/// Borrowed entrypoint: strictly non-mutating (`inplace_state_mask = 0`).
+#[inline]
+#[allow(clippy::too_many_arguments)]
+pub fn gdn_verify_tree_deferred_lanes(
+    qkv: &MxArray,
+    z: &MxArray,
+    a: &MxArray,
+    b: &MxArray,
+    conv_w: &MxArray,
+    scale: &MxArray,
+    dt: &MxArray,
+    norm_w: &MxArray,
+    state_ins: &[&MxArray],
+    conv_in: &MxArray,
+    prev_qkv: &MxArray,
+    prev_k: &MxArray,
+    prev_v: &MxArray,
+    prev_g: &MxArray,
+    prev_beta: &MxArray,
+    row_offsets: &[i32],
+    prev_row_offsets: &[i32],
+    prev_masks: &[u32],
+    conv_in_lane_idx: &[u32],
+    tree_ancestors: &[u16],
+    conv_taps: &[i8],
+    eps: f64,
+    tiled_heads: bool,
+    sigmoid_gate: bool,
+) -> Result<Option<GdnVerifyBatchLanesOutputs>> {
+    let num_lanes = state_ins.len();
+    if !(1..=8).contains(&num_lanes)
+        || row_offsets.len() != num_lanes + 1
+        || prev_row_offsets.len() != num_lanes
+        || prev_masks.len() != num_lanes
+        || conv_in_lane_idx.len() != num_lanes
+    {
+        return Ok(None);
+    }
+    let total_rows = *row_offsets.last().unwrap_or(&0);
+    if !(1..=32).contains(&total_rows) || tree_ancestors.len() != total_rows as usize {
+        return Ok(None);
+    }
+    let kc = conv_in.shape_at(1)? as usize + 1;
+    if !(2..=8).contains(&kc) || conv_taps.len() != (total_rows as usize) * kc {
+        return Ok(None);
+    }
+    let mut state_ptrs = [std::ptr::null::<sys::mlx_array>(); 8];
+    for (dst, s) in state_ptrs.iter_mut().zip(state_ins.iter()) {
+        *dst = s.as_raw_ptr() as *const sys::mlx_array;
+    }
+    let n_out = 6 + num_lanes;
+    let mut raw = [std::ptr::null_mut(); 14];
+    let ok = unsafe {
+        sys::mlx_qwen4_gdn_verify_tree_deferred_lanes(
+            qkv.as_raw_ptr(),
+            z.as_raw_ptr(),
+            a.as_raw_ptr(),
+            b.as_raw_ptr(),
+            conv_w.as_raw_ptr(),
+            scale.as_raw_ptr(),
+            dt.as_raw_ptr(),
+            norm_w.as_raw_ptr(),
+            state_ptrs.as_ptr(),
+            num_lanes as i32,
+            conv_in.as_raw_ptr(),
+            prev_qkv.as_raw_ptr(),
+            prev_k.as_raw_ptr(),
+            prev_v.as_raw_ptr(),
+            prev_g.as_raw_ptr(),
+            prev_beta.as_raw_ptr(),
+            row_offsets.as_ptr(),
+            prev_row_offsets.as_ptr(),
+            prev_masks.as_ptr(),
+            conv_in_lane_idx.as_ptr(),
+            tree_ancestors.as_ptr(),
+            conv_taps.as_ptr(),
+            0u32,
+            eps,
+            tiled_heads,
+            sigmoid_gate,
+            raw.as_mut_ptr(),
+        )
+    };
+    if !ok || raw[..n_out].iter().any(|p| p.is_null()) {
+        unsafe {
+            for &p in &raw[..n_out] {
+                if !p.is_null() {
+                    sys::mlx_array_delete(p);
+                }
+            }
+        }
+        return Ok(None);
+    }
+    let mut state_outs = Vec::with_capacity(num_lanes);
+    for &ptr in &raw[6..6 + num_lanes] {
+        state_outs.push(MxArray::from_handle(
+            ptr,
+            "Qwen4 GDN verify tree lanes state_out",
+        )?);
+    }
+    Ok(Some(GdnVerifyBatchLanesOutputs {
+        out: MxArray::from_handle(raw[0], "Qwen4 GDN verify tree lanes out")?,
+        state_outs,
+        conv_out: MxArray::from_handle(raw[1], "Qwen4 GDN verify tree lanes conv_out")?,
+        k_tape: MxArray::from_handle(raw[2], "Qwen4 GDN verify tree lanes k_tape")?,
+        v_tape: MxArray::from_handle(raw[3], "Qwen4 GDN verify tree lanes v_tape")?,
+        g_tape: MxArray::from_handle(raw[4], "Qwen4 GDN verify tree lanes g_tape")?,
+        beta_tape: MxArray::from_handle(raw[5], "Qwen4 GDN verify tree lanes beta_tape")?,
+    }))
+}
+
+/// Owned zero-concat multi-lane (`1..=8` lanes, `T_tot <= 32`, per-lane `T_l <= 16`)
+/// AOT Metal deferred-fold GDN verify-tree kernel
+/// (`mlx_qwen4_gdn_verify_tree_deferred_lanes`).
+///
+/// Consumes owned `state_ins`. Active lanes (`prev_masks[l] != 0`) whose input
+/// state satisfies [`can_donate_gdn_state`] fold `prev_masks[l]` in-place with
+/// zero allocation; inactive lanes alias read-only with zero writes; shared or
+/// unevaluated active lanes allocate a fresh output buffer. All `state_ins`
+/// handles are dropped BEFORE returning lazy outputs so no later lazy consumer
+/// can alias a donated buffer.
+#[inline]
+#[allow(clippy::too_many_arguments)]
+pub fn gdn_verify_tree_deferred_lanes_owned(
+    qkv: &MxArray,
+    z: &MxArray,
+    a: &MxArray,
+    b: &MxArray,
+    conv_w: &MxArray,
+    scale: &MxArray,
+    dt: &MxArray,
+    norm_w: &MxArray,
+    state_ins: Vec<MxArray>,
+    conv_in: &MxArray,
+    prev_qkv: &MxArray,
+    prev_k: &MxArray,
+    prev_v: &MxArray,
+    prev_g: &MxArray,
+    prev_beta: &MxArray,
+    row_offsets: &[i32],
+    prev_row_offsets: &[i32],
+    prev_masks: &[u32],
+    conv_in_lane_idx: &[u32],
+    tree_ancestors: &[u16],
+    conv_taps: &[i8],
+    eps: f64,
+    tiled_heads: bool,
+    sigmoid_gate: bool,
+) -> Result<GdnDeferredLanesOutcome> {
+    let num_lanes = state_ins.len();
+    if !(1..=8).contains(&num_lanes)
+        || row_offsets.len() != num_lanes + 1
+        || prev_row_offsets.len() != num_lanes
+        || prev_masks.len() != num_lanes
+        || conv_in_lane_idx.len() != num_lanes
+    {
+        return Ok(GdnDeferredLanesOutcome::Unsupported(state_ins));
+    }
+    let total_rows = *row_offsets.last().unwrap_or(&0);
+    if !(1..=32).contains(&total_rows) || tree_ancestors.len() != total_rows as usize {
+        return Ok(GdnDeferredLanesOutcome::Unsupported(state_ins));
+    }
+    let kc = conv_in.shape_at(1)? as usize + 1;
+    if !(2..=8).contains(&kc) || conv_taps.len() != (total_rows as usize) * kc {
+        return Ok(GdnDeferredLanesOutcome::Unsupported(state_ins));
+    }
+    let mut inplace_state_mask = 0u32;
+    let mut state_ptrs = [std::ptr::null::<sys::mlx_array>(); 8];
+    for (l, s) in state_ins.iter().enumerate() {
+        state_ptrs[l] = s.as_raw_ptr() as *const sys::mlx_array;
+        if prev_masks[l] != 0 && can_donate_gdn_state(s) {
+            inplace_state_mask |= 1u32 << l;
+        }
+    }
+    let n_out = 6 + num_lanes;
+    let mut raw = [std::ptr::null_mut(); 14];
+    let ok = unsafe {
+        sys::mlx_qwen4_gdn_verify_tree_deferred_lanes(
+            qkv.as_raw_ptr(),
+            z.as_raw_ptr(),
+            a.as_raw_ptr(),
+            b.as_raw_ptr(),
+            conv_w.as_raw_ptr(),
+            scale.as_raw_ptr(),
+            dt.as_raw_ptr(),
+            norm_w.as_raw_ptr(),
+            state_ptrs.as_ptr(),
+            num_lanes as i32,
+            conv_in.as_raw_ptr(),
+            prev_qkv.as_raw_ptr(),
+            prev_k.as_raw_ptr(),
+            prev_v.as_raw_ptr(),
+            prev_g.as_raw_ptr(),
+            prev_beta.as_raw_ptr(),
+            row_offsets.as_ptr(),
+            prev_row_offsets.as_ptr(),
+            prev_masks.as_ptr(),
+            conv_in_lane_idx.as_ptr(),
+            tree_ancestors.as_ptr(),
+            conv_taps.as_ptr(),
+            inplace_state_mask,
+            eps,
+            tiled_heads,
+            sigmoid_gate,
+            raw.as_mut_ptr(),
+        )
+    };
+    if !ok || raw[..n_out].iter().any(|p| p.is_null()) {
+        unsafe {
+            for &p in &raw[..n_out] {
+                if !p.is_null() {
+                    sys::mlx_array_delete(p);
+                }
+            }
+        }
+        return Ok(GdnDeferredLanesOutcome::Unsupported(state_ins));
+    }
+    let out = MxArray::from_handle(raw[0], "Qwen4 GDN verify tree lanes out")?;
+    let conv_out = MxArray::from_handle(raw[1], "Qwen4 GDN verify tree lanes conv_out")?;
+    let k_tape = MxArray::from_handle(raw[2], "Qwen4 GDN verify tree lanes k_tape")?;
+    let v_tape = MxArray::from_handle(raw[3], "Qwen4 GDN verify tree lanes v_tape")?;
+    let g_tape = MxArray::from_handle(raw[4], "Qwen4 GDN verify tree lanes g_tape")?;
+    let beta_tape = MxArray::from_handle(raw[5], "Qwen4 GDN verify tree lanes beta_tape")?;
+    let mut state_outs = Vec::with_capacity(num_lanes);
+    for &ptr in &raw[6..6 + num_lanes] {
+        state_outs.push(MxArray::from_handle(
+            ptr,
+            "Qwen4 GDN verify tree lanes state_out",
+        )?);
+    }
+    drop(state_ins);
+    Ok(GdnDeferredLanesOutcome::Ready(GdnVerifyBatchLanesOutputs {
+        out,
+        state_outs,
+        conv_out,
+        k_tape,
+        v_tape,
+        g_tape,
+        beta_tape,
+    }))
+}
+
 /// AOT deferred GDN settle kernel (`mlx_qwen4_gdn_replay_settle`): folds
 /// `0..prev_keep[l]` rows into `(state_in, conv_in)` and returns settled
 /// `(state_out, conv_out)` lazily on GPU (zero CPU<->GPU sync).

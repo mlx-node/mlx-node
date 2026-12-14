@@ -543,10 +543,20 @@ impl Decoder {
         if off && !self.weights.direct_layer_may_use_tiled64(layer) {
             return Ok(None);
         }
-        let shared = ["gate", "up", "down"].map(|part| {
-            self.weights
-                .resident_bank(&format!("blk.{layer}.ffn_{part}_shexp.weight"))
-        });
+        let shared = if self.gguf()
+            && let Some(moe) = self.layer_keys_for(layer).map(|k| &k.moe)
+        {
+            [
+                self.weights.resident_bank(&moe.shared_shexp[0]),
+                self.weights.resident_bank(&moe.shared_shexp[1]),
+                self.weights.resident_bank(&moe.shared_shexp[2]),
+            ]
+        } else {
+            ["gate", "up", "down"].map(|part| {
+                self.weights
+                    .resident_bank(&format!("blk.{layer}.ffn_{part}_shexp.weight"))
+            })
+        };
         let [Some(gate), Some(up), Some(down)] = shared else {
             return Ok(None);
         };
@@ -561,11 +571,18 @@ impl Decoder {
         let shared_gate = match precomputed_shared_gate {
             Some(g) => g,
             None => {
-                shared_gate_owned = self.linear(
-                    x,
-                    &format!("layers.{layer}.mlp.shared_expert_gate.weight"),
-                    &format!("blk.{layer}.ffn_gate_inp_shexp.weight"),
-                )?;
+                shared_gate_owned = if let Some(key) = self
+                    .layer_keys_for(layer)
+                    .map(|k| Arc::clone(&k.moe.shared_gate))
+                {
+                    self.linear_by_key(x, &key)?
+                } else {
+                    self.linear(
+                        x,
+                        &format!("layers.{layer}.mlp.shared_expert_gate.weight"),
+                        &format!("blk.{layer}.ffn_gate_inp_shexp.weight"),
+                    )?
+                };
                 &shared_gate_owned
             }
         };
@@ -622,10 +639,20 @@ impl Decoder {
         {
             return Ok(None);
         }
-        let shared = ["gate", "up", "down"].map(|part| {
-            self.weights
-                .resident_bank(&format!("blk.{layer}.ffn_{part}_shexp.weight"))
-        });
+        let shared = if self.gguf()
+            && let Some(moe) = self.layer_keys_for(layer).map(|k| &k.moe)
+        {
+            [
+                self.weights.resident_bank(&moe.shared_shexp[0]),
+                self.weights.resident_bank(&moe.shared_shexp[1]),
+                self.weights.resident_bank(&moe.shared_shexp[2]),
+            ]
+        } else {
+            ["gate", "up", "down"].map(|part| {
+                self.weights
+                    .resident_bank(&format!("blk.{layer}.ffn_{part}_shexp.weight"))
+            })
+        };
         let [Some(gate), Some(up), Some(down)] = shared else {
             return Ok(None);
         };
@@ -640,11 +667,18 @@ impl Decoder {
         let shared_gate = match precomputed_shared_gate {
             Some(g) => g,
             None => {
-                shared_gate_owned = self.linear_rows(
-                    x,
-                    &format!("layers.{layer}.mlp.shared_expert_gate.weight"),
-                    &format!("blk.{layer}.ffn_gate_inp_shexp.weight"),
-                )?;
+                shared_gate_owned = if let Some(key) = self
+                    .layer_keys_for(layer)
+                    .map(|k| Arc::clone(&k.moe.shared_gate))
+                {
+                    self.linear_rows_by_key(x, &key)?
+                } else {
+                    self.linear_rows(
+                        x,
+                        &format!("layers.{layer}.mlp.shared_expert_gate.weight"),
+                        &format!("blk.{layer}.ffn_gate_inp_shexp.weight"),
+                    )?
+                };
                 &shared_gate_owned
             }
         };

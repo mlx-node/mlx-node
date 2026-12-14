@@ -169,13 +169,65 @@ impl LookupIndex {
         &self.tokens
     }
 
+    #[inline]
+    fn matches_window(cached: &[u32], window: &[u32]) -> bool {
+        let len = cached.len();
+        if len == 0 || len != window.len() {
+            return false;
+        }
+        let tail_n = len.min(32);
+        if cached[len - tail_n..] != window[len - tail_n..] {
+            return false;
+        }
+        let head_n = len.min(16);
+        if cached[..head_n] != window[..head_n] {
+            return false;
+        }
+        let mid_n = len.min(16);
+        let mid_start = (len - mid_n) / 2;
+        cached[mid_start..mid_start + mid_n] == window[mid_start..mid_start + mid_n]
+    }
+
+    /// Return `true` when this index is non-empty, `self.total_len <= history.len()`,
+    /// and its cached trailing window matches `history[win_start..self.total_len]`
+    /// on the trailing `min(len, 32)`, leading `min(len, 16)`, and midpoint
+    /// `min(len, 16)` tokens.
+    pub fn matches_prefix(&self, history: &[u32]) -> bool {
+        let len = self.tokens.len();
+        if len == 0 || self.total_len > history.len() {
+            return false;
+        }
+        let Some(win_start) = self.total_len.checked_sub(len) else {
+            return false;
+        };
+        Self::matches_window(&self.tokens, &history[win_start..self.total_len])
+    }
+
+    /// Return `true` when this index already represents `history ++ [anchor]`
+    /// (same logical length, matching trailing `anchor`, and window agreement
+    /// across leading/midpoint/trailing spans of the cached `history` window).
+    pub fn matches_with_anchor(&self, history: &[u32], anchor: u32) -> bool {
+        let expected_len = history.len().saturating_add(1);
+        if self.total_len != expected_len || self.tokens.last().copied() != Some(anchor) {
+            return false;
+        }
+        if history.is_empty() {
+            return true;
+        }
+        let Some(start) = self.total_len.checked_sub(self.tokens.len()) else {
+            return false;
+        };
+        if self.tokens.len() < 2 || start > history.len() {
+            return false;
+        }
+        Self::matches_window(&self.tokens[..self.tokens.len() - 1], &history[start..])
+    }
+
     /// Synchronize this index with a request's full logical `history`,
-    /// resetting on divergence (truncation or different prefix tail) and
+    /// resetting on divergence (truncation or different prefix window) and
     /// appending only the unseen suffix (compacted to trailing `max_window`).
     pub fn sync_history(&mut self, history: &[u32]) {
-        let synced = self.total_len;
-        let diverged = synced > history.len()
-            || (synced > 0 && self.tokens.last().copied() != Some(history[synced - 1]));
+        let diverged = self.total_len > 0 && !self.matches_prefix(history);
         if diverged {
             self.reset();
         }
@@ -189,24 +241,11 @@ impl LookupIndex {
     /// steady-state behavior across sliding-window compactions past
     /// [`Self::MAX_WINDOW_TOKENS`].
     pub fn sync_history_with_anchor(&mut self, history: &[u32], anchor: u32) {
-        let expected_len = history.len().saturating_add(1);
-        let exact_match = self.total_len() == expected_len
-            && self.tokens.last().copied() == Some(anchor)
-            && (history.is_empty()
-                || (self.tokens.len() >= 2
-                    && self.tokens[self.tokens.len() - 2] == history[history.len() - 1]
-                    && self
-                        .total_len()
-                        .checked_sub(self.tokens.len())
-                        .and_then(|start| history.get(start))
-                        .copied()
-                        == self.tokens.first().copied()));
-        if exact_match {
+        if self.matches_with_anchor(history, anchor) {
             return;
         }
-        let synced = self.total_len;
-        let diverged = synced > history.len()
-            || (synced > 0 && self.tokens.last().copied() != Some(history[synced - 1]));
+        let expected_len = history.len().saturating_add(1);
+        let diverged = self.total_len > 0 && !self.matches_prefix(history);
         if diverged {
             self.reset();
         }

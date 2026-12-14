@@ -5125,6 +5125,42 @@ unsafe extern "C" {
         outputs: *mut *mut mlx_array,
     ) -> bool;
 
+    /// Zero-concat multi-lane (`1..=8` lanes, `T_tot <= 32`, per-lane `T_l <= 16`)
+    /// AOT Metal deferred-fold GDN verify-tree kernel taking separate per-lane
+    /// `state_ins[0..num_lanes]`, inline `tree_ancestors[0..T_tot]` (`u16` local
+    /// bitmasks) and `conv_taps[0..T_tot * kc]` (`i8` local tap indices), and
+    /// writing `6 + num_lanes` outputs (`out`, `conv_out`, `k_tape`, `v_tape`,
+    /// `g_tape`, `beta_tape`, `state_out_0..state_out_{N-1}`).
+    pub fn mlx_qwen4_gdn_verify_tree_deferred_lanes(
+        qkv: *mut mlx_array,
+        z: *mut mlx_array,
+        a: *mut mlx_array,
+        b: *mut mlx_array,
+        conv_w: *mut mlx_array,
+        scale: *mut mlx_array,
+        dt: *mut mlx_array,
+        norm_w: *mut mlx_array,
+        state_ins: *const *const mlx_array,
+        num_lanes: i32,
+        conv_in: *mut mlx_array,
+        prev_qkv: *mut mlx_array,
+        prev_k: *mut mlx_array,
+        prev_v: *mut mlx_array,
+        prev_g: *mut mlx_array,
+        prev_beta: *mut mlx_array,
+        row_offsets: *const i32,
+        prev_row_offsets: *const i32,
+        prev_masks: *const u32,
+        conv_in_lane_idx: *const u32,
+        tree_ancestors: *const u16,
+        conv_taps: *const i8,
+        inplace_state_mask: u32,
+        eps: f64,
+        tiled_heads: bool,
+        sigmoid_gate: bool,
+        outputs: *mut *mut mlx_array,
+    ) -> bool;
+
     /// AOT deferred GDN settle kernel: replays exact Phase-1 fold for
     /// `0..prev_keep[l]` rows and writes settled `(state_out, conv_out)`.
     pub fn mlx_qwen4_gdn_replay_settle(

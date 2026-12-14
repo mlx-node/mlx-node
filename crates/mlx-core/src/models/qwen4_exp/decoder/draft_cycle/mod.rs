@@ -17,7 +17,8 @@ use crate::models::qwen3_5::dflash2::{
     DFlash2Model, DRAFT_RING_GUARD_SLOTS, SelectorPath, load_dflash2, read_dflash2_config,
 };
 use crate::models::qwen3_5::verify_tree::{
-    LookupAcceptance, LookupAgreement, LookupIndex, TreeCostModel, VerifyBudget,
+    BudgetLabel, LookupAcceptance, LookupAgreement, LookupIndex, TreeCostModel, VerifyBudget,
+    logit_f64,
 };
 use crate::sampling::{SparseDistribution, is_greedy_temperature};
 use crate::transformer::paged_kv_cache_adapter::SeqId;
@@ -27,8 +28,9 @@ use std::time::Instant;
 pub mod cost_model;
 mod tree_cuda;
 pub mod tree_metal;
+pub mod tree_metal_lanes;
 
-use cost_model::{WaveCostModel, WaveLaneSpec};
+use cost_model::{SpeculativeHysteresis, WaveCostModel, WaveLaneSpec};
 
 /// Rows one verify takes: the anchor and up to seven proposals (`M = 8`).
 pub const DRAFT_VERIFY_ROWS: usize = 8;
@@ -1335,7 +1337,8 @@ pub struct DraftStepper<'a> {
     /// Use GPU `select_tree_cuda` when fixed width is pinned (`MLX_QWEN4_GPU_TREE=1`).
     gpu_tree_enabled: bool,
     tree_cost_model: TreeCostModel,
-    lookup_index: LookupIndex,
+    lookup_index: CalibSlot<'a, LookupIndex>,
+    lookup_prompt_synced: bool,
     lookup_acceptance: CalibSlot<'a, LookupAcceptance>,
     verify_budget: CalibSlot<'a, VerifyBudget>,
     wave_cost_model: CalibSlot<'a, WaveCostModel>,
@@ -1508,6 +1511,7 @@ impl<'a> DraftStepper<'a> {
             context,
             rows,
             seq,
+            CalibSlot::Owned(LookupIndex::new()),
             CalibSlot::Owned(LookupAcceptance::new()),
             CalibSlot::Owned(VerifyBudget::new()),
             CalibSlot::Owned(wave_cost_model),
@@ -1521,6 +1525,7 @@ impl<'a> DraftStepper<'a> {
         context: &'a mut DFlash2ContextCache,
         rows: usize,
         seq: SeqId,
+        lookup_index: &'a mut LookupIndex,
         lookup_acceptance: &'a mut LookupAcceptance,
         verify_budget: &'a mut VerifyBudget,
         wave_cost_model: &'a mut WaveCostModel,
@@ -1531,6 +1536,7 @@ impl<'a> DraftStepper<'a> {
             context,
             rows,
             seq,
+            CalibSlot::Borrowed(lookup_index),
             CalibSlot::Borrowed(lookup_acceptance),
             CalibSlot::Borrowed(verify_budget),
             CalibSlot::Borrowed(wave_cost_model),
@@ -1544,6 +1550,7 @@ impl<'a> DraftStepper<'a> {
         context: &'a mut DFlash2ContextCache,
         rows: usize,
         seq: SeqId,
+        lookup_index: CalibSlot<'a, LookupIndex>,
         lookup_acceptance: CalibSlot<'a, LookupAcceptance>,
         verify_budget: CalibSlot<'a, VerifyBudget>,
         wave_cost_model: CalibSlot<'a, WaveCostModel>,
@@ -1591,7 +1598,8 @@ impl<'a> DraftStepper<'a> {
             tree_fixed_max_nodes,
             gpu_tree_enabled,
             tree_cost_model,
-            lookup_index: LookupIndex::new(),
+            lookup_index,
+            lookup_prompt_synced: false,
             lookup_acceptance,
             verify_budget,
             wave_cost_model,
@@ -2186,7 +2194,16 @@ impl DsparkStepper for DraftStepper<'_> {
             && self.lookup_enabled
             && !tokens.is_empty()
         {
-            self.lookup_index.append(tokens);
+            if !self.lookup_prompt_synced
+                && self.tree_cycles == 0
+                && tokens == self.decoder.history.as_slice()
+            {
+                self.lookup_prompt_synced = true;
+                self.lookup_index.sync_history(tokens);
+            } else {
+                self.lookup_prompt_synced = true;
+                self.lookup_index.append(tokens);
+            }
         }
     }
 
@@ -2302,11 +2319,87 @@ pub(super) fn seq_history_ref<'a>(
     }
 }
 
+/// Previous 1D DFlash2 `q_max` confidence offer awaiting next-cycle outcome
+/// observation into pooled [`VerifyBudget`].
+struct LastQMaxOffer {
+    position: usize,
+    anchor: u32,
+    sampled: bool,
+    q_max: Vec<f32>,
+}
+
+fn observe_q_max_offer(budget: &mut VerifyBudget, offer: &LastQMaxOffer, history: &[u32]) {
+    if offer.q_max.is_empty()
+        || offer.position >= history.len()
+        || history[offer.position] != offer.anchor
+    {
+        return;
+    }
+    let accepted = history
+        .len()
+        .saturating_sub(offer.position + 1)
+        .min(offer.q_max.len());
+    let mut labels = Vec::with_capacity((accepted + 1).min(offer.q_max.len()));
+    for (pos, &q) in offer.q_max.iter().enumerate() {
+        if pos < accepted {
+            labels.push(BudgetLabel {
+                position: pos,
+                feature: logit_f64(f64::from(q)) as f32,
+                accepted: true,
+                cap: 1.0,
+            });
+        } else {
+            labels.push(BudgetLabel {
+                position: pos,
+                feature: logit_f64(f64::from(q)) as f32,
+                accepted: false,
+                cap: 1.0,
+            });
+            break;
+        }
+    }
+    if !labels.is_empty() {
+        budget.observe(offer.sampled, &labels);
+    }
+}
+
+/// Build cumulative 1D survival chances (`len <= cap`) from a [`WaveLaneSpec`]
+/// so [`WaveCostModel::choose_joint_tree_allocation`] can evaluate 1D
+/// `spec_rate / ar_rate` for [`SpeculativeHysteresis`].
+fn chain_survival_chances(spec: &WaveLaneSpec<'_>) -> Vec<f32> {
+    let cap = spec.cap.min(DRAFT_VERIFY_ROWS - 1);
+    let mut out = Vec::with_capacity(cap);
+    let mut surv = 1.0f64;
+    for pos in 0..cap {
+        let mut p = spec.kept[pos].clamp(0.0, 1.0);
+        if let Some(conf) = spec.confidence.and_then(|c| c.get(pos).copied())
+            && conf.is_finite()
+        {
+            let factor = (1.0 + CONFIDENCE_WEIGHT * (2.0 * f64::from(conf) - 1.0)).clamp(0.5, 1.5);
+            p = (p * factor).clamp(0.0, 1.0);
+        }
+        surv *= p;
+        if surv <= 0.0 {
+            break;
+        }
+        out.push(surv as f32);
+    }
+    out
+}
+
+/// Maximum number of inactive (`!active_turn`) draft lanes permitted to retain
+/// a warm `LookupIndex` (SAM) across turn boundaries so multi-turn conversations
+/// reuse the 128K SAM incrementally while bounding idle CPU memory.
+const MAX_WARM_IDLE_SAMS: usize = 2;
+
 /// Per-sequence DFlash2 speculative state (bounded by `max_lanes <= MAX_LANES = 8`).
 pub(in super::super) struct DraftLane {
     pub(in super::super) context: DFlash2ContextCache,
     /// True while this sequence's open turn is actively drafting.
     pub(in super::super) active_turn: bool,
+    /// Monotonic generation stamped on turn start/end and stepper activation
+    /// for LRU retention of warm idle SAM lookup indices.
+    pub(in super::super) last_used_gen: u64,
     /// Per-turn adaptive verify-length record.
     pub(in super::super) record: DraftRecord,
     /// Unread target hidden taps captured for this sequence (prefill slices or
@@ -2323,6 +2416,8 @@ pub(in super::super) struct DraftLane {
     pub(in super::super) lookup_acceptance: LookupAcceptance,
     /// Previous multi-lane SAM lookup offer awaiting next-cycle calibration.
     pub(in super::super) last_lookup_offer: Option<LastLookupOffer>,
+    /// Previous 1D DFlash2 `q_max` confidence offer awaiting pooled `VerifyBudget` observation.
+    last_q_max: Option<LastQMaxOffer>,
     /// Online per-depth verify tree acceptance calibration.
     pub(in super::super) verify_budget: VerifyBudget,
     /// Open uncommitted Metal solo verify-tree cycle for this sequence.
@@ -2330,22 +2425,25 @@ pub(in super::super) struct DraftLane {
 }
 
 impl DraftLane {
-    fn new(model: &DFlash2Model) -> Self {
+    fn new_for_config(config: &crate::models::qwen3_5::dflash2::DFlash2Config) -> Self {
         Self {
-            context: DFlash2ContextCache::new_with_guard_slots(
-                &model.config,
-                DRAFT_RING_GUARD_SLOTS,
-            ),
+            context: DFlash2ContextCache::new_with_guard_slots(config, DRAFT_RING_GUARD_SLOTS),
             active_turn: false,
+            last_used_gen: 0,
             record: DraftRecord::new(),
             pending_taps: Vec::new(),
             pre_propose_rollback: None,
             lookup_index: LookupIndex::new(),
             lookup_acceptance: LookupAcceptance::new(),
             last_lookup_offer: None,
+            last_q_max: None,
             verify_budget: VerifyBudget::new(),
             open_tree: None,
         }
+    }
+
+    fn new(model: &DFlash2Model) -> Self {
+        Self::new_for_config(&model.config)
     }
 
     fn restore_rollback(&mut self) -> Result<()> {
@@ -2533,7 +2631,11 @@ pub struct DraftSlot {
     last_seq: Option<SeqId>,
     /// Fallback context for non-scheduled / flat turns (`active_seq == None`).
     solo_context: DFlash2ContextCache,
+    /// Persistent SAM lookup index for non-scheduled / flat turns (`active_seq == None`).
+    solo_lookup_index: LookupIndex,
     solo_seq: Option<SeqId>,
+    /// Monotonic counter stamped onto `DraftLane::last_used_gen` for LRU idle SAM capping.
+    sam_use_gen: u64,
     /// Most recent `speculative` admission flag observed in
     /// `scheduled_state_candidate_bytes` per candidate `SeqId`, consumed when
     /// `scheduled_turn_opened(seq)` runs so pure autoregressive turns never
@@ -2547,6 +2649,13 @@ pub struct DraftSlot {
     /// Per-`L` (`L in 1..=MAX_LANES`) concurrency-aware MoE verify/propose cost
     /// model for joint ragged wave row selection.
     cost_model: WaveCostModel,
+    /// Per-`(lanes, ctx_bucket)` speculative-vs-AR hysteresis controller.
+    pub(in super::super) hysteresis: SpeculativeHysteresis,
+    /// One-shot passthrough set when multi-lane VerifyTree skipped proposal via
+    /// [`Self::hysteresis`] (or `[1; L]` AR decision) so the same scheduler
+    /// wave's fallback `propose_draft_batch` returns 0-draft AR directly without
+    /// double-decrementing cooldown or re-running DFlash2.
+    pub(in super::super) hysteresis_ar_passthrough: bool,
     /// Persistent online acceptance calibration for VerifyTree + SAM lookup
     /// across turns.
     lookup_acceptance: LookupAcceptance,
@@ -2555,6 +2664,9 @@ pub struct DraftSlot {
     pub(in super::super) pending_solo_tree: Option<tree_cuda::PendingScheduledSoloTree>,
     /// Open uncommitted scheduled multi-lane CUDA VerifyTree wave (if any).
     pub(in super::super) pending_multi_lane_tree: Option<tree_cuda::PendingScheduledMultiLaneTree>,
+    /// Open uncommitted scheduled multi-lane Metal VerifyTree wave (if any).
+    pub(in super::super) pending_multi_lane_tree_metal:
+        Option<tree_metal_lanes::PendingScheduledMultiLaneTreeMetal>,
     /// Per-turn scheduled solo CUDA VerifyTree phase timings & acceptance stats.
     pub(in super::super) solo_tree_stats: tree_cuda::SoloTreeStats,
     /// Per-lane-count scheduled multi-lane CUDA VerifyTree phase timings & acceptance stats.
@@ -2693,20 +2805,95 @@ impl DraftSlot {
         self.lookup_enabled = enabled;
     }
 
-    /// Bound `self.lanes` to `lane_cap` by evicting an inactive lane before
-    /// inserting `seq`.
+    fn next_sam_gen(&mut self) -> u64 {
+        self.sam_use_gen = self.sam_use_gen.saturating_add(1);
+        self.sam_use_gen
+    }
+
+    /// If `seq`'s lane does not already hold a SAM matching a prefix of `history`,
+    /// move (`std::mem::take`) the longest matching warm SAM from an inactive peer
+    /// lane into `seq` (0 clones, 0 extra RAM).
+    pub(super) fn adopt_matching_idle_lookup(&mut self, seq: SeqId, history: &[u32]) {
+        adopt_matching_idle_lookup_in_lanes(&mut self.lanes, seq, history);
+    }
+
+    /// Keep at most [`MAX_WARM_IDLE_SAMS`] inactive lanes with non-zero SAM heap,
+    /// releasing older inactive lanes via `LookupIndex::new()` (0 heap bytes).
+    fn trim_idle_lookup_indices(&mut self) {
+        trim_idle_lookup_indices_in_lanes(&mut self.lanes);
+    }
+
+    /// Bound `self.lanes` to `lane_cap` by evicting the oldest inactive lane
+    /// before inserting `seq`.
     fn evict_inactive_lane_if_full(&mut self, seq: SeqId, lane_cap: usize) {
         let cap = lane_cap.clamp(1, super::super::MAX_LANES);
         if !self.lanes.contains_key(&seq) && self.lanes.len() >= cap {
             let victim = self
                 .lanes
                 .iter()
-                .find(|(id, lane)| !lane.active_turn && self.last_seq != Some(**id))
-                .or_else(|| self.lanes.iter().find(|(_, lane)| !lane.active_turn))
+                .filter(|(id, lane)| !lane.active_turn && self.last_seq != Some(**id))
+                .min_by_key(|&(&id, lane)| (lane.last_used_gen, id))
+                .or_else(|| {
+                    self.lanes
+                        .iter()
+                        .filter(|(_, lane)| !lane.active_turn)
+                        .min_by_key(|&(&id, lane)| (lane.last_used_gen, id))
+                })
                 .map(|(id, _)| *id);
             if let Some(id) = victim {
                 self.lanes.remove(&id);
             }
+        }
+    }
+}
+
+fn adopt_matching_idle_lookup_in_lanes(
+    lanes: &mut std::collections::HashMap<SeqId, DraftLane>,
+    seq: SeqId,
+    history: &[u32],
+) {
+    if history.is_empty() {
+        return;
+    }
+    let Some(target) = lanes.get(&seq) else {
+        return;
+    };
+    if target.lookup_index.matches_prefix(history) {
+        return;
+    }
+    let donor = lanes
+        .iter()
+        .filter(|&(&peer, lane)| {
+            peer != seq && !lane.active_turn && lane.lookup_index.matches_prefix(history)
+        })
+        .max_by_key(|&(&peer, lane)| (lane.lookup_index.total_len(), lane.last_used_gen, peer))
+        .map(|(&peer, _)| peer);
+    if let Some(donor_seq) = donor {
+        let adopted = if let Some(donor_lane) = lanes.get_mut(&donor_seq) {
+            std::mem::take(&mut donor_lane.lookup_index)
+        } else {
+            return;
+        };
+        if let Some(target_lane) = lanes.get_mut(&seq) {
+            target_lane.lookup_index = adopted;
+        }
+    }
+}
+
+fn trim_idle_lookup_indices_in_lanes(lanes: &mut std::collections::HashMap<SeqId, DraftLane>) {
+    let mut idle_warm: Vec<(u64, SeqId)> = lanes
+        .iter()
+        .filter(|(_, lane)| !lane.active_turn && lane.lookup_index.heap_bytes() > 0)
+        .map(|(&seq, lane)| (lane.last_used_gen, seq))
+        .collect();
+    if idle_warm.len() <= MAX_WARM_IDLE_SAMS {
+        return;
+    }
+    idle_warm.sort_unstable();
+    let drop_count = idle_warm.len() - MAX_WARM_IDLE_SAMS;
+    for &(_, victim_seq) in &idle_warm[..drop_count] {
+        if let Some(lane) = lanes.get_mut(&victim_seq) {
+            lane.lookup_index = LookupIndex::new();
         }
     }
 }
@@ -2727,16 +2914,21 @@ impl super::super::Inner {
                 &model.config,
                 DRAFT_RING_GUARD_SLOTS,
             ),
+            solo_lookup_index: LookupIndex::new(),
             lanes: std::collections::HashMap::new(),
             last_seq: None,
             solo_seq: None,
+            sam_use_gen: 0,
             pending_candidate_speculative: std::sync::Mutex::new(std::collections::HashMap::new()),
             open_draft_turns: std::collections::HashSet::new(),
             cost_model,
+            hysteresis: SpeculativeHysteresis::new(),
+            hysteresis_ar_passthrough: false,
             lookup_acceptance: LookupAcceptance::new(),
             verify_budget: VerifyBudget::new(),
             pending_solo_tree: None,
             pending_multi_lane_tree: None,
+            pending_multi_lane_tree_metal: None,
             solo_tree_stats: tree_cuda::SoloTreeStats::default(),
             multi_tree_stats: tree_cuda::MultiTreeStats::default(),
             exclusive_decode_checkpoint: None,
@@ -2952,14 +3144,17 @@ impl super::super::Inner {
     pub(in super::super) fn reset_draft_lane_context(&mut self, seq: SeqId) {
         self.abort_scheduled_solo_verify_tree_impl(seq);
         self.abort_scheduled_solo_verify_tree_metal(seq);
+        self.abort_scheduled_multi_lane_verify_tree_impl(&[seq]);
+        self.abort_scheduled_multi_lane_verify_tree_metal(&[seq]);
         if let Some(slot) = self.draft.as_mut()
             && let Some(lane) = slot.lanes.get_mut(&seq)
         {
             lane.context.reset();
             lane.pending_taps.clear();
             lane.pre_propose_rollback = None;
-            lane.lookup_index.reset();
+            lane.lookup_index = LookupIndex::new();
             lane.last_lookup_offer = None;
+            lane.last_q_max = None;
         }
     }
 
@@ -2967,6 +3162,8 @@ impl super::super::Inner {
     pub(in super::super) fn reset_draft_lane(&mut self, seq: SeqId) {
         self.abort_scheduled_solo_verify_tree_impl(seq);
         self.abort_scheduled_solo_verify_tree_metal(seq);
+        self.abort_scheduled_multi_lane_verify_tree_impl(&[seq]);
+        self.abort_scheduled_multi_lane_verify_tree_metal(&[seq]);
         let turn_off = if let Some(slot) = self.draft.as_mut() {
             slot.lanes.remove(&seq);
             slot.open_draft_turns.remove(&seq);
@@ -3011,6 +3208,15 @@ impl super::super::Inner {
         if !open_multi_seqs.is_empty() {
             self.abort_scheduled_multi_lane_verify_tree_impl(&open_multi_seqs);
         }
+        let open_multi_metal_seqs: Vec<SeqId> = self
+            .draft
+            .as_ref()
+            .and_then(|s| s.pending_multi_lane_tree_metal.as_ref())
+            .map(|p| p.seq_ids())
+            .unwrap_or_default();
+        if !open_multi_metal_seqs.is_empty() {
+            self.abort_scheduled_multi_lane_verify_tree_metal(&open_multi_metal_seqs);
+        }
         let open_metal_seqs: Vec<SeqId> = self
             .draft
             .as_ref()
@@ -3034,9 +3240,12 @@ impl super::super::Inner {
                 .clear();
             slot.last_seq = None;
             slot.solo_context.reset();
+            slot.solo_lookup_index = LookupIndex::new();
             slot.solo_seq = None;
             slot.exclusive_decode_checkpoint = None;
             slot.cost_model.clear_pending_verify();
+            slot.hysteresis.reset();
+            slot.hysteresis_ar_passthrough = false;
         }
         self.decoder.draft_taps_off();
     }
@@ -3116,39 +3325,48 @@ impl super::super::Inner {
             return Ok(None);
         };
         slot.exclusive_decode_checkpoint = None;
-        let context: &mut DFlash2ContextCache = if let Some(seq) = active_seq {
-            slot.evict_inactive_lane_if_full(seq, lane_cap);
-            slot.last_seq = Some(seq);
-            let lane = slot
-                .lanes
-                .entry(seq)
-                .or_insert_with(|| DraftLane::new(&slot.model));
-            let passes = std::mem::take(&mut lane.pending_taps);
-            if !passes.is_empty()
-                || usize::try_from(lane.context.logical_len()).ok()
-                    != Some(self.decoder.history.len())
-            {
-                follow_history(
-                    &slot.model,
-                    &mut lane.context,
-                    &passes,
-                    &self.decoder.history,
-                )?;
-            }
-            &mut lane.context
-        } else {
-            if slot.solo_seq != active_seq {
-                slot.solo_context.reset();
-                slot.solo_seq = active_seq;
-            }
-            &mut slot.solo_context
-        };
+        let (context, lookup_index): (&mut DFlash2ContextCache, &mut LookupIndex) =
+            if let Some(seq) = active_seq {
+                slot.evict_inactive_lane_if_full(seq, lane_cap);
+                slot.last_seq = Some(seq);
+                let use_gen = slot.next_sam_gen();
+                if !slot.lanes.contains_key(&seq) {
+                    slot.lanes.insert(seq, DraftLane::new(&slot.model));
+                }
+                slot.adopt_matching_idle_lookup(seq, &self.decoder.history);
+                let lane = slot
+                    .lanes
+                    .entry(seq)
+                    .or_insert_with(|| DraftLane::new(&slot.model));
+                lane.last_used_gen = use_gen;
+                let passes = std::mem::take(&mut lane.pending_taps);
+                if !passes.is_empty()
+                    || usize::try_from(lane.context.logical_len()).ok()
+                        != Some(self.decoder.history.len())
+                {
+                    follow_history(
+                        &slot.model,
+                        &mut lane.context,
+                        &passes,
+                        &self.decoder.history,
+                    )?;
+                }
+                (&mut lane.context, &mut lane.lookup_index)
+            } else {
+                if slot.solo_seq != active_seq {
+                    slot.solo_context.reset();
+                    slot.solo_lookup_index = LookupIndex::new();
+                    slot.solo_seq = active_seq;
+                }
+                (&mut slot.solo_context, &mut slot.solo_lookup_index)
+            };
         let mut stepper = DraftStepper::new_with_calibration(
             &mut self.decoder,
             &slot.model,
             context,
             rows,
             active_seq.unwrap_or(0),
+            lookup_index,
             &mut slot.lookup_acceptance,
             &mut slot.verify_budget,
             &mut slot.cost_model,
@@ -3230,13 +3448,14 @@ impl super::super::Inner {
         slot.open_draft_turns.insert(seq);
         self.decoder.draft_taps_on(&slot.model)?;
         slot.evict_inactive_lane_if_full(seq, lane_cap);
+        let use_gen = slot.next_sam_gen();
         let lane = slot
             .lanes
             .entry(seq)
             .or_insert_with(|| DraftLane::new(&slot.model));
         lane.active_turn = true;
+        lane.last_used_gen = use_gen;
         lane.record = DraftRecord::new();
-        lane.lookup_index.reset();
         lane.lookup_acceptance = LookupAcceptance::new();
         lane.last_lookup_offer = None;
         lane.verify_budget = VerifyBudget::new();
@@ -3273,6 +3492,8 @@ impl super::super::Inner {
     pub(in super::super) fn end_draft_turn(&mut self, seq: SeqId) {
         self.abort_scheduled_solo_verify_tree_impl(seq);
         self.abort_scheduled_solo_verify_tree_metal(seq);
+        self.abort_scheduled_multi_lane_verify_tree_impl(&[seq]);
+        self.abort_scheduled_multi_lane_verify_tree_metal(&[seq]);
         if self.active_seq == Some(seq) {
             self.drain_active_taps_to_lane(seq);
         }
@@ -3287,12 +3508,14 @@ impl super::super::Inner {
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
                 .remove(&seq);
+            let use_gen = slot.next_sam_gen();
             if let Some(lane) = slot.lanes.get_mut(&seq) {
                 lane.active_turn = false;
+                lane.last_used_gen = use_gen;
                 lane.pre_propose_rollback = None;
                 lane.context.clear_pre_propose_handles();
-                lane.lookup_index.reset();
                 lane.last_lookup_offer = None;
+                lane.last_q_max = None;
                 if let Some(history) = history.as_deref() {
                     let passes = std::mem::take(&mut lane.pending_taps);
                     if (!passes.is_empty()
@@ -3303,6 +3526,7 @@ impl super::super::Inner {
                     }
                 }
             }
+            slot.trim_idle_lookup_indices();
             !slot.has_active_turn()
         } else {
             false
@@ -3460,6 +3684,9 @@ impl super::super::Inner {
         {
             lane.pre_propose_rollback = None;
             lane.record.observe(&self.decoder.history, anchor);
+            if let Some(q_offer) = lane.last_q_max.take() {
+                observe_q_max_offer(&mut slot.verify_budget, &q_offer, &self.decoder.history);
+            }
             if let Some(offer) = lane.last_lookup_offer.take() {
                 observe_lookup_offer(
                     &mut lane.lookup_acceptance,
@@ -3515,7 +3742,17 @@ impl super::super::Inner {
         if !use_static_rule {
             slot.cost_model.observe_propose(1, propose_elapsed_ms);
         }
+        let temp = params
+            .sampling_config
+            .unwrap_or_default()
+            .temperature
+            .unwrap_or(1.0);
+        let greedy = is_greedy_temperature(temp);
         let (rows, block, lane_kept) = {
+            #[cfg(any(test, feature = "test-hooks"))]
+            let has_override_conf = slot.confidence.is_some();
+            #[cfg(not(any(test, feature = "test-hooks")))]
+            let has_override_conf = false;
             #[cfg(any(test, feature = "test-hooks"))]
             let block = match slot.confidence.clone() {
                 Some(confidence) => Proposed {
@@ -3524,16 +3761,28 @@ impl super::super::Inner {
                 },
                 None => block,
             };
+            let calibrated_conf: Option<Vec<f32>> = if !use_static_rule && !has_override_conf {
+                block.confidence.as_ref().map(|raw| {
+                    let acc = slot.verify_budget.acceptance(!greedy);
+                    raw.iter()
+                        .enumerate()
+                        .map(|(pos, &q)| acc.estimate(q, pos))
+                        .collect()
+                })
+            } else {
+                None
+            };
+            let conf_for_rule = calibrated_conf.as_deref().or(block.confidence.as_deref());
             let lane = slot
                 .lanes
                 .get(&seq)
                 .ok_or_else(|| failed(Error::from_reason("the draft lane went away")))?;
             let rows = if rule {
                 if use_static_rule {
-                    next_verify_rows(block.confidence.as_deref(), &lane.record, cap + 1)
+                    next_verify_rows(conf_for_rule, &lane.record, cap + 1)
                 } else {
                     slot.cost_model.next_verify_rows_for_ctx(
-                        block.confidence.as_deref(),
+                        conf_for_rule,
                         &lane.record,
                         cap + 1,
                         row,
@@ -3561,20 +3810,24 @@ impl super::super::Inner {
             .lanes
             .get_mut(&seq)
             .ok_or_else(|| failed(Error::from_reason("the draft lane went away")))?;
-        let temp = params
-            .sampling_config
-            .unwrap_or_default()
-            .temperature
-            .unwrap_or(1.0);
-        let greedy = is_greedy_temperature(temp);
         if greedy {
             lane.record.offer(row, anchor, &block.ids);
         }
+        let raw_q_max = block.confidence.clone();
         let proposal = block.proposal(rows - 1);
+        let offered_len = proposal.draft_ids.len();
         if !greedy {
-            lane.record
-                .offer_count(row, anchor, proposal.draft_ids.len());
+            lane.record.offer_count(row, anchor, offered_len);
         }
+        lane.last_q_max = raw_q_max.filter(|_| offered_len > 0).map(|mut q| {
+            q.truncate(offered_len);
+            LastQMaxOffer {
+                position: row,
+                anchor,
+                sampled: !greedy,
+                q_max: q,
+            }
+        });
         if proposal.draft_ids.is_empty() {
             self.decoder
                 .weights
@@ -3957,10 +4210,20 @@ impl super::super::Inner {
                     }
                 }
                 lane.record.observe(history, anchor);
+                if let Some(q_offer) = lane.last_q_max.take() {
+                    observe_q_max_offer(&mut slot.verify_budget, &q_offer, history);
+                }
                 let sam_hit = if lookup_enabled {
                     if let Some(offer) = lane.last_lookup_offer.take() {
                         observe_lookup_offer(&mut lane.lookup_acceptance, &offer, history, anchor);
                     }
+                    if !lane.lookup_index.matches_with_anchor(history, anchor) {
+                        slot.adopt_matching_idle_lookup(seq, history);
+                    }
+                    let lane = slot
+                        .lanes
+                        .get_mut(&seq)
+                        .ok_or_else(|| Error::from_reason("Qwen4 draft lane missing"))?;
                     // `history` is the committed target history (excluding `anchor`).
                     lane.lookup_index.sync_history_with_anchor(history, anchor);
                     let info = lane.lookup_index.match_info();
@@ -4391,6 +4654,17 @@ impl super::super::Inner {
             // rescue (`propose_ms = 0.0`); if still `[1; n]`, skip
             // `propose_with_batched` completely and track AR skip recovery!
             let any_lane_adaptive = extracted.iter().any(|e| e.rule);
+            let max_ctx_len_wave = extracted.iter().map(|e| e.pos).max().unwrap_or(0);
+            let hysteresis_passthrough = self
+                .draft
+                .as_mut()
+                .is_some_and(|slot| std::mem::take(&mut slot.hysteresis_ar_passthrough));
+            let hysteresis_skip = !hysteresis_passthrough
+                && any_lane_adaptive
+                && self.draft.as_mut().is_some_and(|slot| {
+                    slot.hysteresis
+                        .should_skip_propose(extracted.len(), max_ctx_len_wave)
+                });
             let any_lane_uses_confidence = extracted.iter().any(|e| {
                 if !e.rule || !e.greedy {
                     return false;
@@ -4401,7 +4675,39 @@ impl super::super::Inner {
                     && p.frequency_penalty == 0.0
             });
             let (pre_rows, mut sunk_pre_rows): (Option<Vec<usize>>, Option<Vec<usize>>) =
-                if any_lane_adaptive && !any_lane_uses_confidence {
+                if hysteresis_passthrough {
+                    (Some(vec![1; extracted.len()]), None)
+                } else if hysteresis_skip {
+                    // In AR cooldown: check CPU-only SAM rescue (`propose_ms = 0.0`)
+                    // before skipping DFlash2 completely.
+                    let cpu_rescue = if lookup_enabled && let Some(slot) = self.draft.as_ref() {
+                        let cpu_plans: Vec<CpuSamLanePlan<'_>> = extracted
+                            .iter()
+                            .map(|e| CpuSamLanePlan {
+                                kept: e.lane.record.kept,
+                                sam_tokens: &e.sam_hit.tokens,
+                                match_len: e.sam_hit.match_len,
+                                cap: e.cap,
+                                adaptive: e.rule,
+                                greedy: e.greedy,
+                                acceptance: &e.lane.lookup_acceptance,
+                            })
+                            .collect();
+                        plan_cpu_only_sam_rows(
+                            &slot.cost_model,
+                            &cpu_plans,
+                            max_ctx_len_wave,
+                            vocab_size,
+                        )
+                    } else {
+                        None
+                    };
+                    if let Some(cpu_sam_rows) = cpu_rescue {
+                        (Some(cpu_sam_rows.clone()), Some(cpu_sam_rows))
+                    } else {
+                        (Some(vec![1; extracted.len()]), None)
+                    }
+                } else if any_lane_adaptive && !any_lane_uses_confidence {
                     let max_ctx_len = extracted.iter().map(|e| e.pos).max().unwrap_or(0);
                     let specs: Vec<WaveLaneSpec<'_>> = extracted
                         .iter()
@@ -4434,6 +4740,25 @@ impl super::super::Inner {
                         .as_ref()
                         .is_some_and(|rows| !rows.is_empty() && rows.iter().all(|&r| r <= 1))
                     {
+                        if let Some(slot) = self.draft.as_mut() {
+                            let chain_chances: Vec<Vec<f32>> =
+                                specs.iter().map(chain_survival_chances).collect();
+                            let chance_refs: Vec<&[f32]> =
+                                chain_chances.iter().map(Vec::as_slice).collect();
+                            let alloc = slot.cost_model.choose_joint_tree_allocation(
+                                &chance_refs,
+                                super::lanes::verify_lane_max_total_rows(),
+                                max_ctx_len,
+                                false,
+                            );
+                            let ratio = if alloc.ar_rate > 0.0 {
+                                alloc.spec_rate / alloc.ar_rate
+                            } else {
+                                1.0
+                            };
+                            slot.hysteresis
+                                .observe_ratio(extracted.len(), max_ctx_len, ratio);
+                        }
                         // GPU-charged planning chose `[1; n]`, but eligible SAM
                         // lanes can run purely on CPU (`propose_ms = 0.0`) with
                         // non-SAM peers pinned to 1-row AR (zero DFlash2 launch).
@@ -5863,20 +6188,64 @@ impl super::super::Inner {
 
                     let chosen_rows: Vec<usize> = {
                         let max_ctx_len = decoded_ok.iter().map(|item| item.pos).max().unwrap_or(0);
+                        let calibrated_confs: Vec<Option<Vec<f32>>> = decoded_ok
+                            .iter()
+                            .map(|item| {
+                                let raw_conf = match &item.payload {
+                                    DecodedPayload::Adaptive { confidence, .. } => {
+                                        confidence.as_deref()?
+                                    }
+                                    DecodedPayload::Fixed { .. } => return None,
+                                };
+                                let slot = self.draft.as_ref()?;
+                                let acc = slot.verify_budget.acceptance(!item.greedy);
+                                Some(
+                                    raw_conf
+                                        .iter()
+                                        .enumerate()
+                                        .map(|(pos, &q)| acc.estimate(q, pos))
+                                        .collect(),
+                                )
+                            })
+                            .collect();
                         let specs: Vec<WaveLaneSpec<'_>> = decoded_ok
                             .iter()
-                            .map(|item| WaveLaneSpec {
+                            .zip(calibrated_confs.iter())
+                            .map(|(item, cal_conf)| WaveLaneSpec {
                                 kept: item.kept_override,
-                                confidence: match &item.payload {
+                                confidence: cal_conf.as_deref().or(match &item.payload {
                                     DecodedPayload::Adaptive { confidence, .. } => {
                                         confidence.as_deref()
                                     }
                                     DecodedPayload::Fixed { .. } => None,
-                                },
+                                }),
                                 cap: item.effective_cap,
                                 adaptive: item.rule,
                             })
                             .collect();
+                        // Observe speculative-vs-AR throughput ratio into
+                        // `SpeculativeHysteresis` (only for adaptive waves).
+                        if decoded_ok.iter().any(|item| item.rule)
+                            && let Some(slot) = self.draft.as_mut()
+                        {
+                            let chain_chances: Vec<Vec<f32>> =
+                                specs.iter().map(chain_survival_chances).collect();
+                            let chance_refs: Vec<&[f32]> =
+                                chain_chances.iter().map(Vec::as_slice).collect();
+                            let alloc = slot.cost_model.choose_joint_tree_allocation(
+                                &chance_refs,
+                                super::lanes::verify_lane_max_total_rows(),
+                                max_ctx_len,
+                                false,
+                            );
+                            let ratio = if alloc.ar_rate > 0.0 {
+                                alloc.spec_rate / alloc.ar_rate
+                            } else {
+                                1.0
+                            };
+                            slot.hysteresis
+                                .observe_ratio(decoded_ok.len(), max_ctx_len, ratio);
+                        }
                         // `propose_with_batched` has already executed, so treat
                         // proposal time as sunk (`propose_ms = 0.0`) when
                         // comparing `rows > 1` against `[1; n]`.
@@ -5952,6 +6321,7 @@ impl super::super::Inner {
                                         item.original_dflash_ids.as_deref().unwrap_or(&ids);
                                     item.lane.record.offer(item.pos, item.anchor, record_ids);
                                 }
+                                let raw_q_max = confidence.clone();
                                 let block = Proposed {
                                     ids,
                                     sparse,
@@ -5963,6 +6333,20 @@ impl super::super::Inner {
                                 if !item.greedy {
                                     item.lane.record.offer_count(item.pos, item.anchor, len);
                                 }
+                                item.lane.last_q_max = if item.pending_lookup_offer.is_none()
+                                    && len > 0
+                                    && let Some(mut q) = raw_q_max
+                                {
+                                    q.truncate(len);
+                                    Some(LastQMaxOffer {
+                                        position: item.pos,
+                                        anchor: item.anchor,
+                                        sampled: !item.greedy,
+                                        q_max: q,
+                                    })
+                                } else {
+                                    None
+                                };
                                 (prop, len)
                             }
                             DecodedPayload::Fixed {
@@ -6081,9 +6465,13 @@ impl super::super::Inner {
                 .clear();
             slot.last_seq = None;
             slot.solo_context.reset();
+            slot.solo_lookup_index = LookupIndex::new();
             slot.solo_seq = None;
             slot.exclusive_decode_checkpoint = None;
             slot.cost_model.clear_pending_verify();
+            slot.hysteresis.reset();
+            slot.hysteresis_ar_passthrough = false;
+            slot.pending_multi_lane_tree_metal = None;
         }
         error
     }
@@ -6159,6 +6547,7 @@ impl crate::engine::dspark_turn::FlatDsparkBackend for super::super::Inner {
             self.clear_saved_history();
             if let Some(slot) = self.draft.as_mut() {
                 slot.solo_context.reset();
+                slot.solo_lookup_index = LookupIndex::new();
                 slot.solo_seq = self.active_seq;
                 slot.lanes.clear();
                 slot.open_draft_turns.clear();
@@ -6234,6 +6623,7 @@ impl crate::engine::dspark_turn::FlatDsparkBackend for super::super::Inner {
             self.clear_saved_history();
             if let Some(slot) = self.draft.as_mut() {
                 slot.solo_context.reset();
+                slot.solo_lookup_index = LookupIndex::new();
                 slot.solo_seq = None;
                 slot.lanes.clear();
                 slot.open_draft_turns.clear();
@@ -6430,5 +6820,165 @@ mod sam_batch_tests {
             chosen[0], 8,
             "SAM lane must receive full cap+1=8 rows via sam_kept_rates, got {chosen:?}"
         );
+    }
+
+    fn test_draft_config() -> crate::models::qwen3_5::dflash2::DFlash2Config {
+        crate::models::qwen3_5::dflash2::DFlash2Config::from_test_json(
+            r#"{
+                "architectures": ["DFlash2DraftModel"],
+                "hidden_size": 64,
+                "intermediate_size": 128,
+                "num_hidden_layers": 1,
+                "num_attention_heads": 2,
+                "num_key_value_heads": 2,
+                "head_dim": 32,
+                "vocab_size": 256,
+                "rms_norm_eps": 1e-6,
+                "max_position_embeddings": 128,
+                "sliding_window": 32,
+                "layer_types": ["sliding_attention"],
+                "dflash_config": {
+                    "block_size": 16,
+                    "conv_group_size": 64,
+                    "conv_kernel_size": 2,
+                    "mask_token_id": 0,
+                    "selector_rank": 16,
+                    "selector_top_k": 16,
+                    "target_layer_ids": [0]
+                }
+            }"#,
+        )
+        .expect("valid test DFlash2Config")
+    }
+
+    #[test]
+    fn persistent_sam_warm_retention_and_cross_seq_adoption() {
+        let cfg = test_draft_config();
+        let mut lanes: std::collections::HashMap<SeqId, DraftLane> =
+            std::collections::HashMap::new();
+
+        // Turn 1 on seq 1 builds a warm SAM over a 2,000-token history.
+        let mut history: Vec<u32> = (0..2_000u32)
+            .map(|i| (i.wrapping_mul(2654435761) >> 20) & 0x3FF)
+            .collect();
+        let motif = [700_001u32, 700_002, 700_003, 700_004, 700_005, 700_006];
+        history[500..506].copy_from_slice(&motif);
+
+        let mut lane1 = DraftLane::new_for_config(&cfg);
+        lane1.active_turn = true;
+        lane1.last_used_gen = 1;
+        lane1.lookup_index.sync_history(&history);
+        let warm_ptr = lane1.lookup_index.tokens().as_ptr();
+        assert_eq!(lane1.lookup_index.total_len(), 2_000);
+        assert!(lane1.lookup_index.heap_bytes() > 0);
+
+        // Turn 1 ends: `active_turn = false`, warm SAM retained (no reset!).
+        lane1.active_turn = false;
+        lane1.last_used_gen = 2;
+        lanes.insert(1, lane1);
+        trim_idle_lookup_indices_in_lanes(&mut lanes);
+        assert_eq!(lanes[&1].lookup_index.total_len(), 2_000);
+        assert_eq!(lanes[&1].lookup_index.tokens().as_ptr(), warm_ptr);
+
+        // Turn 2 continues the conversation on a NEW `SeqId` (seq 2) with 32 new tokens
+        // ending in the earlier motif prefix.
+        let mut turn2_history = history.clone();
+        turn2_history.extend(9_000u32..9_029u32);
+        turn2_history.extend_from_slice(&motif[..3]);
+
+        // Also insert an ACTIVE peer (seq 99) with a matching prefix to verify active
+        // peers are never stolen.
+        let mut active_peer = DraftLane::new_for_config(&cfg);
+        active_peer.active_turn = true;
+        active_peer.last_used_gen = 10;
+        active_peer.lookup_index.sync_history(&turn2_history);
+        let active_peer_ptr = active_peer.lookup_index.tokens().as_ptr();
+        lanes.insert(99, active_peer);
+
+        // Also insert a shorter inactive matching peer (seq 3, 1000 tokens) to verify
+        // the longest matching inactive peer (seq 1, 2000 tokens) wins.
+        let mut short_peer = DraftLane::new_for_config(&cfg);
+        short_peer.active_turn = false;
+        short_peer.last_used_gen = 9;
+        short_peer.lookup_index.sync_history(&history[..1_000]);
+        lanes.insert(3, short_peer);
+
+        let mut lane2 = DraftLane::new_for_config(&cfg);
+        lane2.active_turn = true;
+        lane2.last_used_gen = 11;
+        lanes.insert(2, lane2);
+
+        // Adopt moves seq 1's warm SAM into seq 2 with zero clones / zero extra RAM.
+        adopt_matching_idle_lookup_in_lanes(&mut lanes, 2, &turn2_history);
+        assert_eq!(
+            lanes[&2].lookup_index.tokens().as_ptr(),
+            warm_ptr,
+            "seq 2 must adopt seq 1's exact backing buffer via std::mem::take"
+        );
+        assert_eq!(lanes[&2].lookup_index.total_len(), 2_000);
+        assert_eq!(
+            lanes[&1].lookup_index.heap_bytes(),
+            0,
+            "donor seq 1 must hold 0 heap bytes after adoption"
+        );
+        assert_eq!(
+            lanes[&99].lookup_index.tokens().as_ptr(),
+            active_peer_ptr,
+            "active peer must never have its SAM stolen"
+        );
+        assert_eq!(lanes[&3].lookup_index.total_len(), 1_000);
+
+        // Incremental sync appends only the 32 new tokens and finds the motif from Turn 1.
+        lanes
+            .get_mut(&2)
+            .unwrap()
+            .lookup_index
+            .sync_history(&turn2_history);
+        assert_eq!(lanes[&2].lookup_index.total_len(), turn2_history.len());
+        assert_eq!(lanes[&2].lookup_index.match_info().match_len, 3);
+        assert_eq!(
+            lanes[&2].lookup_index.proposals(3),
+            vec![700_004, 700_005, 700_006]
+        );
+    }
+
+    #[test]
+    fn persistent_sam_max_warm_idle_cap_evicts_oldest_inactive_to_zero_bytes() {
+        let cfg = test_draft_config();
+        let mut lanes: std::collections::HashMap<SeqId, DraftLane> =
+            std::collections::HashMap::new();
+        let hist: Vec<u32> = (100u32..500u32).collect();
+
+        // 4 inactive warm lanes (gen 1..=4) + 1 active lane (gen 0).
+        for (seq, use_gen) in [(10u32, 1u64), (20, 2), (30, 3), (40, 4)] {
+            let mut lane = DraftLane::new_for_config(&cfg);
+            lane.active_turn = false;
+            lane.last_used_gen = use_gen;
+            lane.lookup_index.sync_history(&hist);
+            assert!(lane.lookup_index.heap_bytes() > 0);
+            lanes.insert(seq, lane);
+        }
+        let mut active_lane = DraftLane::new_for_config(&cfg);
+        active_lane.active_turn = true;
+        active_lane.last_used_gen = 0;
+        active_lane.lookup_index.sync_history(&hist);
+        lanes.insert(50, active_lane);
+
+        trim_idle_lookup_indices_in_lanes(&mut lanes);
+
+        assert_eq!(MAX_WARM_IDLE_SAMS, 2);
+        // Oldest 2 inactive lanes (seq 10, 20) are dropped to 0 heap bytes.
+        assert_eq!(lanes[&10].lookup_index.heap_bytes(), 0);
+        assert!(lanes[&10].lookup_index.is_empty());
+        assert_eq!(lanes[&20].lookup_index.heap_bytes(), 0);
+        assert!(lanes[&20].lookup_index.is_empty());
+        // Newest 2 inactive lanes (seq 30, 40) remain warm.
+        assert!(lanes[&30].lookup_index.heap_bytes() > 0);
+        assert_eq!(lanes[&30].lookup_index.total_len(), hist.len());
+        assert!(lanes[&40].lookup_index.heap_bytes() > 0);
+        assert_eq!(lanes[&40].lookup_index.total_len(), hist.len());
+        // Active lane (seq 50) is never trimmed regardless of its generation.
+        assert!(lanes[&50].lookup_index.heap_bytes() > 0);
+        assert_eq!(lanes[&50].lookup_index.total_len(), hist.len());
     }
 }
