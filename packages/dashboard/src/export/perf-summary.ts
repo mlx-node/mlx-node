@@ -1038,61 +1038,93 @@ export function buildPerfSummary(input: PerfSummaryInput): PerfSummary {
     });
   }
 
-  // Fallback to TurnMetric[] when no traces exist in SQLite for this session.
-  if (sortedTraces.length === 0) {
-    for (const summary of turnSummaries) {
-      summary.turns.forEach((t, idx) => {
-        if (t.copied === true) return;
-        promptTokens += t.inputTokens;
-        cachedTokens += t.cachedTokens;
-        outputTokens += t.outputTokens;
-        reasoningTokens += t.reasoningTokens;
-        if (t.ttftMs !== null && t.ttftMs >= 0) ttftValues.push(t.ttftMs);
-        if (t.prefillMs !== null && t.prefillMs > 0) {
-          prefillTotalMs += t.prefillMs;
-          if (t.prefillTokens !== null && t.prefillTokens > 0) {
-            prefillTpsValues.push(round((t.prefillTokens / t.prefillMs) * 1000, 1));
-          }
-        }
-        if (t.decodeTps !== null && t.decodeTps > 0) decodeTpsValues.push(t.decodeTps);
-        const hitPct = t.inputTokens > 0 ? round((t.cachedTokens / t.inputTokens) * 100, 1) : null;
-        if (idx > 0 && t.inputTokens >= 512 && hitPct !== null && hitPct < 50) {
-          lowCacheHitTurns.push(t.promptId || `turn-${idx + 1}`);
-          minLowCacheHitPct = minOrNull(minLowCacheHitPct, hitPct);
-        }
-        if (t.outputTokens >= 32 && t.decodeTps !== null && t.decodeTps > 0 && t.decodeTps < 10) {
-          slowDecodeTurns.push(t.promptId || `turn-${idx + 1}`);
-          minSlowDecodeTps = minOrNull(minSlowDecodeTps, t.decodeTps);
-        }
-        const pTps =
-          t.prefillMs !== null && t.prefillMs > 0 && t.prefillTokens !== null && t.prefillTokens > 0
-            ? round((t.prefillTokens / t.prefillMs) * 1000, 1)
-            : null;
-        turns.push({
-          sessionId: summary.sessionId,
-          isSubagent: summary.isSubagent,
-          traceId: t.promptId || `turn-${idx + 1}`,
-          ts: t.ts,
-          call: 'turn',
-          turn: idx,
-          model: t.model,
-          outcome: 'ok',
-          finishReason: null,
-          promptTokens: t.inputTokens,
-          cachedTokens: t.cachedTokens,
-          cacheHitPct: hitPct,
-          outputTokens: t.outputTokens,
-          reasoningTokens: t.reasoningTokens,
-          toolCalls: null,
-          ...(t.elapsedMs !== null ? { wallMs: round(t.elapsedMs) } : {}),
-          ...(t.ttftMs !== null ? { ttftMs: round(t.ttftMs) } : {}),
-          ...(t.prefillMs !== null ? { prefillMs: round(t.prefillMs) } : {}),
-          ...(t.prefillTokens !== null ? { prefillTokens: t.prefillTokens } : {}),
-          ...(pTps !== null ? { prefillTps: pTps } : {}),
-          ...(t.decodeTps !== null ? { decodeTps: round(t.decodeTps) } : {}),
-        });
-      });
+  // Fallback to TurnMetric[] per uncovered session (or uncovered turn index when all traces for
+  // that session carry `client_turn`), so mixed local/cloud sessions and partially retained trace
+  // histories never drop transcript metrics or double-count traced turns.
+  const tracedSessions = new Set<string>();
+  const tracedTurnIndicesBySession = new Map<string, Set<number>>();
+  const hasUnindexedTrace = new Set<string>();
+  for (const { sessionId: sid, row } of sortedTraces) {
+    tracedSessions.add(sid);
+    const call = str(row.client_call);
+    const turnIdx = num(row.client_turn);
+    if (turnIdx !== null && Number.isInteger(turnIdx) && turnIdx >= 0 && (call === null || call === 'turn')) {
+      let set = tracedTurnIndicesBySession.get(sid);
+      if (set === undefined) {
+        set = new Set<number>();
+        tracedTurnIndicesBySession.set(sid, set);
+      }
+      set.add(turnIdx);
+    } else if (call === null || call === 'turn') {
+      hasUnindexedTrace.add(sid);
     }
+  }
+
+  let addedFallbackTurns = false;
+  for (const summary of turnSummaries) {
+    const hasTraces = tracedSessions.has(summary.sessionId);
+    if (hasTraces && hasUnindexedTrace.has(summary.sessionId)) continue;
+    const tracedIndices = hasTraces ? tracedTurnIndicesBySession.get(summary.sessionId) : undefined;
+    if (hasTraces && (tracedIndices === undefined || tracedIndices.size === 0)) continue;
+    summary.turns.forEach((t, idx) => {
+      if (t.copied === true) return;
+      if (tracedIndices !== undefined && tracedIndices.has(idx)) return;
+      addedFallbackTurns = true;
+      if (t.ts > 0) {
+        recordTs(t.ts);
+        if (t.elapsedMs !== null && t.elapsedMs > 0) recordTs(Math.floor(t.ts - t.elapsedMs));
+      }
+      promptTokens += t.inputTokens;
+      cachedTokens += t.cachedTokens;
+      outputTokens += t.outputTokens;
+      reasoningTokens += t.reasoningTokens;
+      if (t.ttftMs !== null && t.ttftMs >= 0) ttftValues.push(t.ttftMs);
+      if (t.prefillMs !== null && t.prefillMs > 0) {
+        prefillTotalMs += t.prefillMs;
+        if (t.prefillTokens !== null && t.prefillTokens > 0) {
+          prefillTpsValues.push(round((t.prefillTokens / t.prefillMs) * 1000, 1));
+        }
+      }
+      if (t.decodeTps !== null && t.decodeTps > 0) decodeTpsValues.push(t.decodeTps);
+      const hitPct = t.inputTokens > 0 ? round((t.cachedTokens / t.inputTokens) * 100, 1) : null;
+      if (idx > 0 && t.inputTokens >= 512 && hitPct !== null && hitPct < 50) {
+        lowCacheHitTurns.push(t.promptId || `turn-${idx + 1}`);
+        minLowCacheHitPct = minOrNull(minLowCacheHitPct, hitPct);
+      }
+      if (t.outputTokens >= 32 && t.decodeTps !== null && t.decodeTps > 0 && t.decodeTps < 10) {
+        slowDecodeTurns.push(t.promptId || `turn-${idx + 1}`);
+        minSlowDecodeTps = minOrNull(minSlowDecodeTps, t.decodeTps);
+      }
+      const pTps =
+        t.prefillMs !== null && t.prefillMs > 0 && t.prefillTokens !== null && t.prefillTokens > 0
+          ? round((t.prefillTokens / t.prefillMs) * 1000, 1)
+          : null;
+      turns.push({
+        sessionId: summary.sessionId,
+        isSubagent: summary.isSubagent,
+        traceId: t.promptId || `turn-${idx + 1}`,
+        ts: t.ts,
+        call: 'turn',
+        turn: idx,
+        model: t.model,
+        outcome: 'ok',
+        finishReason: null,
+        promptTokens: t.inputTokens,
+        cachedTokens: t.cachedTokens,
+        cacheHitPct: hitPct,
+        outputTokens: t.outputTokens,
+        reasoningTokens: t.reasoningTokens,
+        toolCalls: null,
+        ...(t.elapsedMs !== null ? { wallMs: round(t.elapsedMs) } : {}),
+        ...(t.ttftMs !== null ? { ttftMs: round(t.ttftMs) } : {}),
+        ...(t.prefillMs !== null ? { prefillMs: round(t.prefillMs) } : {}),
+        ...(t.prefillTokens !== null ? { prefillTokens: t.prefillTokens } : {}),
+        ...(pTps !== null ? { prefillTps: pTps } : {}),
+        ...(t.decodeTps !== null ? { decodeTps: round(t.decodeTps) } : {}),
+      });
+    });
+  }
+  if (addedFallbackTurns) {
     turns.sort((a, b) => a.ts - b.ts);
   }
 

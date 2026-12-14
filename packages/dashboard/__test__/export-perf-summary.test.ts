@@ -1345,4 +1345,103 @@ describe('buildPerfSummary', () => {
     expect(summary.rollup.memory.diskReadBytesDelta).toBe(300);
     expect(summary.anomalies.some((a) => a.kind === 'turn_errors')).toBe(false);
   });
+
+  it('applies TurnMetric[] fallback to uncovered sessions and uncovered turns without double-counting traced turns', () => {
+    const summary = buildPerfSummary(
+      makeInput({
+        subagentCount: 1,
+        // Subagent has local engine trace (turn 1 only); root has no traces at all (e.g. cloud model).
+        traceRecords: [
+          {
+            sessionId: SUB_ID,
+            isSubagent: true,
+            row: {
+              trace_id: 'tr-sub-1',
+              ts: T0 + 3_000,
+              client_call: 'turn',
+              client_turn: 1,
+              model: 'qwen3.5-27b',
+              outcome: 'ok',
+              finish_reason: 'stop',
+              duration_ms: 800,
+              prompt_tokens: 400,
+              cached_tokens: 200,
+              output_tokens: 40,
+              decode_tps: 55,
+            },
+          },
+        ],
+        turnSummaries: [
+          {
+            sessionId: SESSION_ID,
+            isSubagent: false,
+            turns: [
+              {
+                promptId: 'root-p0',
+                ts: T0 + 1_000,
+                inputTokens: 1_000,
+                outputTokens: 100,
+                cachedTokens: 0,
+                reasoningTokens: 0,
+                elapsedMs: 1_000,
+                ttftMs: 200,
+                prefillMs: 150,
+                prefillTokens: 1_000,
+                prefillCalls: 1,
+                modelCalls: 1,
+                decodeTps: 60,
+                model: 'cloud-model',
+              },
+            ],
+            transcript: [],
+          },
+          {
+            sessionId: SUB_ID,
+            isSubagent: true,
+            turns: [
+              {
+                promptId: 'sub-p0',
+                ts: T0 + 2_000,
+                inputTokens: 300,
+                outputTokens: 30,
+                cachedTokens: 100,
+                reasoningTokens: 0,
+                elapsedMs: 600,
+                ttftMs: 100,
+                prefillMs: 80,
+                prefillTokens: 200,
+                prefillCalls: 1,
+                modelCalls: 1,
+                decodeTps: 50,
+                model: 'qwen3.5-27b',
+              },
+              {
+                promptId: 'sub-p1',
+                ts: T0 + 3_000,
+                inputTokens: 400,
+                outputTokens: 40,
+                cachedTokens: 200,
+                reasoningTokens: 0,
+                elapsedMs: 800,
+                ttftMs: 120,
+                prefillMs: 90,
+                prefillTokens: 200,
+                prefillCalls: 1,
+                modelCalls: 1,
+                decodeTps: 55,
+                model: 'qwen3.5-27b',
+              },
+            ],
+            transcript: [],
+          },
+        ],
+      }),
+    );
+
+    // Expect 3 total turns: root-p0 (fallback), sub-p0 (fallback for uncovered turn 0), tr-sub-1 (trace for turn 1)
+    expect(summary.turns.map((t) => t.traceId)).toEqual(['root-p0', 'sub-p0', 'tr-sub-1']);
+    expect(summary.rollup.tokens.promptTokens).toBe(1_700);
+    expect(summary.rollup.tokens.cachedTokens).toBe(300);
+    expect(summary.rollup.tokens.outputTokens).toBe(170);
+  });
 });
