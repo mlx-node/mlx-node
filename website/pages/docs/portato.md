@@ -68,11 +68,11 @@ A card shows the exact command, file or tool input and waits until you deny or a
 
 <!-- caption: What shows a card in each permission mode -->
 
-| Mode   | A card waits for you                                                                                                                            | Runs without a card                                                                                                                                                                                 |
-| ------ | ----------------------------------------------------------------------------------------------------------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| Ask    | Each shell command, plan, and first browser click/type/key on a site per turn. File edits, MCP tool calls and other requests unless covered     | Reading, listing and searching files; browser reads/scroll/back. Edits after **Allow all edits in this conversation**. Tools with **Always allow**. Calls an allow rule covers, yours or the folder's |
-| Auto   | Everything else, such as MCP tool calls, first browser click/type/key on a site per turn, edits outside the folder and `/tmp`, unchecked commands | Commands the app knows, written plainly, and edits that land inside the folder or in `/tmp`, up to 100 per answer; browser reads/scroll/back                                                        |
-| Bypass | A plan, and (after a Gmail read with **Ask before web search** on) every web search, page fetch, `browser_open` and `browser_type`              | Every other request, anywhere                                                                                                                                                                       |
+| Mode   | A card waits for you                                                                                                                              | Runs without a card                                                                                                                                                                                   |
+| ------ | ------------------------------------------------------------------------------------------------------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Ask    | Each shell command, plan, and first browser click/type/key on a site per turn. File edits, MCP tool calls and other requests unless covered       | Reading, listing and searching files; browser reads/scroll/back. Edits after **Allow all edits in this conversation**. Tools with **Always allow**. Calls an allow rule covers, yours or the folder's |
+| Auto   | Everything else, such as MCP tool calls, first browser click/type/key on a site per turn, edits outside the folder and `/tmp`, unchecked commands | Commands the app knows, written plainly, and edits that land inside the folder or in `/tmp`, up to 100 per answer; browser reads/scroll/back                                                          |
+| Bypass | A plan, and (after a Gmail read with **Ask before web search** on) every web search, page fetch, `browser_open` and `browser_type`                | Every other request, anywhere                                                                                                                                                                         |
 
 A new conversation starts in Ask by default, unless you choose another default in **Settings › Coding**. Moving up a mode asks you to confirm. Per-conversation changes return to your default when the Control Panel restarts. On a Mac, Auto also covers `/tmp`, and the confirm before Auto names it.
 
@@ -147,16 +147,16 @@ Sharing is off until you pick a mode. The title bar pill reads **This Mac · Sha
 
 ## Keyboard (macOS) {#keyboard}
 
-| Keys     | Action                                      |
-| -------- | ------------------------------------------- |
-| ⌘1 to ⌘9 | Jump to the first nine sidebar pages        |
-| ⌘K       | Open the command palette                    |
-| ⌘⇧O      | New conversation                            |
-| ⌘⇧M      | Switch between Chat and Work                |
-| ⌘U       | Attach files                                |
-| ⌥⌘B      | Show or hide Peek                           |
-| ⌥⌘L      | Open the 1Password key menu in Peek         |
-| ⌘,       | Settings                                    |
+| Keys     | Action                               |
+| -------- | ------------------------------------ |
+| ⌘1 to ⌘9 | Jump to the first nine sidebar pages |
+| ⌘K       | Open the command palette             |
+| ⌘⇧O      | New conversation                     |
+| ⌘⇧M      | Switch between Chat and Work         |
+| ⌘U       | Attach files                         |
+| ⌥⌘B      | Show or hide Peek                    |
+| ⌥⌘L      | Open the 1Password key menu in Peek  |
+| ⌘,       | Settings                             |
 
 ## Where things live
 
