@@ -87,6 +87,7 @@ pub fn turn_cfg(salt: &str, max_new_tokens: i32, enable_mtp: bool) -> ChatConfig
         thinking_end_text: None,
         include_reasoning: Some(false),
         report_performance: Some(true),
+        perf_metrics: None,
         reuse_cache: Some(true),
         enable_mtp: Some(enable_mtp),
         mtp_depth: Some(4),

@@ -25,6 +25,11 @@ import type { PublicModelEntry } from './handler.js';
 import { toMinimalHealth, type ServerHealth } from './health.js';
 import type { IdleSweeper } from './idle-sweeper.js';
 import type { ModelWorkCoordinator } from './model-work-coordinator.js';
+import {
+  PERF_METRICS_MAX_BODY_BYTES,
+  PERF_METRICS_MAX_SESSION_IDS,
+  type PerfMetricsRegistry,
+} from './perf-metrics-registry.js';
 import type { ModelRegistry } from './registry.js';
 import { ANTHROPIC_MAX_BODY_BYTES } from './request-validation.js';
 import type { RerankService } from './rerank-service.js';
@@ -203,6 +208,8 @@ export interface RouteExtras {
   unloadModels?: () => Promise<string[]>;
   /** Backs `POST /v1/models/refresh`; the route answers 404 without it. */
   refreshModels?: () => Promise<void>;
+  /** Backs `POST /v1/debug/perf-metrics`; defaults to `registry.perfMetrics`. */
+  perfMetrics?: PerfMetricsRegistry;
   /** See `ServerConfig.bindLoadedModel`. */
   bindLoadedModel?: (name: string) => boolean;
 }
@@ -352,6 +359,52 @@ export async function routeRequest(
       return;
     }
     await handleRefreshModels(res, extras.refreshModels, registry, listModels);
+    return;
+  }
+
+  if (path === '/v1/debug/perf-metrics') {
+    // Control-plane toggle: never moves the idle sweeper or takes a model slot.
+    if (req.method !== 'POST') {
+      sendMethodNotAllowed(res, 'POST');
+      return;
+    }
+    let parsed: unknown;
+    try {
+      const raw = await readBody(req, res, PERF_METRICS_MAX_BODY_BYTES);
+      parsed = JSON.parse(raw);
+    } catch (err) {
+      const msg =
+        err instanceof Error && err.message === 'Request body too large' ? err.message : 'Invalid JSON in request body';
+      sendBadRequest(res, msg);
+      return;
+    }
+    if (parsed === null || typeof parsed !== 'object' || Array.isArray(parsed)) {
+      sendBadRequest(res, 'Request body must be a JSON object');
+      return;
+    }
+    const body = parsed as Record<string, unknown>;
+    if (typeof body.enabled !== 'boolean') {
+      sendBadRequest(res, 'Field "enabled" must be a boolean');
+      return;
+    }
+    if (!Array.isArray(body.sessionIds)) {
+      sendBadRequest(res, 'Field "sessionIds" must be an array of strings');
+      return;
+    }
+    if (body.sessionIds.length > PERF_METRICS_MAX_SESSION_IDS) {
+      sendBadRequest(res, `Field "sessionIds" may contain at most ${PERF_METRICS_MAX_SESSION_IDS} entries`);
+      return;
+    }
+    for (const entry of body.sessionIds) {
+      if (typeof entry !== 'string') {
+        sendBadRequest(res, 'Every entry in "sessionIds" must be a string');
+        return;
+      }
+    }
+    const perfRegistry = extras?.perfMetrics ?? registry.perfMetrics;
+    const result = perfRegistry.setEnabled(body.sessionIds as string[], body.enabled);
+    res.writeHead(200, { 'Content-Type': 'application/json' });
+    res.end(stringifyStrictJson({ ok: true, enabled: result.enabled, accepted: result.accepted }));
     return;
   }
 

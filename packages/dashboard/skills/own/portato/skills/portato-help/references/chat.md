@@ -28,7 +28,7 @@ Sidebar in Control Panel (menu bar / tray icon > Open Control Panel…); `⌘K`/
 ## Report a problem
 
 1. Ask what happened, steps, expected vs actual, and exact error text.
-2. Tell the user, in these words: "Type /export-for-debug in the conversation that failed (or use Export for debug… in the ⋯ menu of the session on the Sessions page). I can help you check it for private data." You cannot open it; it saves a zip in Downloads. Engine errors show on Engine.
+2. Tell the user, in these words: "Type /export-for-debug in the conversation that failed (or use Export for debug… in the ⋯ menu of the session on the Sessions page). I can help you check it for private data." You cannot open it; it saves a zip in Downloads. Engine errors show on Engine. For slow turns or memory issues, they can also type `/perf-metrics on` before reproducing (and `/perf-metrics off` when done) to capture detailed per-turn profiling for the export.
 3. Draft a short title and body to copy (no keys, tokens, or private text).
 4. Give the New issue link below.
 

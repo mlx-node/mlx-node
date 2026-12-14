@@ -253,13 +253,14 @@ impl Qwen35Inner {
             |i| self.config.is_linear_layer(i),
         );
 
-        let mut profiler = crate::decode_profiler::DecodeProfiler::new(
+        let mut profiler = crate::decode_profiler::DecodeProfiler::new_for_request(
             if is_streaming {
                 "vlm_paged_stream"
             } else {
                 "vlm_paged"
             },
             self.family_name(),
+            p.perf_metrics,
         );
         profiler.set_prompt_tokens((expanded_tokens.len() - cached_prefix_len_us) as u32);
         profiler.snapshot_memory_before();
@@ -689,7 +690,7 @@ impl Qwen35Inner {
             ts.flush_residual(&full_text, include_reasoning, cb.0);
         }
 
-        let performance = if report_perf {
+        let performance = if report_perf || p.perf_metrics {
             let mut metrics = compute_performance_metrics(
                 generation_start,
                 first_token_instant,
@@ -698,6 +699,7 @@ impl Qwen35Inner {
             );
             if let Some(m) = metrics.as_mut() {
                 profiler.fill_mtp_acceptance(m);
+                profiler.fill_request_perf_metrics(m);
             }
             metrics
         } else {

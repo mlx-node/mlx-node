@@ -17,7 +17,9 @@
 )]
 
 pub mod accelerator;
-pub use accelerator::{RuntimeCapabilities, get_runtime_capabilities};
+pub use accelerator::{
+    RuntimeCapabilities, get_runtime_capabilities, query_free_device_memory_bytes,
+};
 pub mod array;
 pub mod audio;
 pub mod autograd;

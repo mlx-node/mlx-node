@@ -921,7 +921,9 @@ impl QwenStepExecutor<'_> {
                                     continue;
                                 }
                                 sampled.eval();
-                                if turn.payload.params.report_performance {
+                                if turn.payload.params.report_performance
+                                    || turn.payload.params.perf_metrics
+                                {
                                     turn.payload.first_token_instant = Some(Instant::now());
                                 }
                                 if turn.payload.params.max_new_tokens == 0 {

@@ -274,5 +274,238 @@ describe('collectSession traces', () => {
     expect(updatesFile!.browserShots?.get('call_dup_1')).toBe(updatesFile!.browserShots?.get('call_dup_2'));
     // Second distinct shot exceeded the sidecar cap and was skipped WITHOUT throwing SnapshotTooLargeError!
     expect(updatesFile!.browserShots?.has('call_over')).toBe(false);
+    expect(collected.omissions).toContainEqual(
+      expect.objectContaining({ reason: 'shot_budget_exceeded', bytes: shotB.length }),
+    );
+  });
+
+  it('unpacks new trace columns (turnConfig, perfDetail, slot_reason, error_code) and filters rewound traces', async () => {
+    const tracesDir = join(dir, 'traces');
+    mkdirSync(tracesDir, { recursive: true });
+    const tBase = 1791645100000;
+    const updatesPath = join(dir, 'home', 'sessions', PROJ, P, 'updates.jsonl');
+    // Fixture has 2 user prompts (promptIndex 0 and 1); our appended prompt is ordinal 2.
+    appendFileSync(
+      updatesPath,
+      `\n${[
+        JSON.stringify({
+          timestamp: Math.floor(tBase / 1000),
+          method: 'session/update',
+          params: {
+            sessionId: P,
+            update: {
+              sessionUpdate: 'user_message_chunk',
+              content: { type: 'text', text: 'rewound prompt' },
+              _meta: { promptIndex: 2 },
+            },
+            _meta: { agentTimestampMs: tBase },
+          },
+        }),
+        JSON.stringify({
+          method: '_x.ai/session/update',
+          params: {
+            sessionId: P,
+            update: {
+              sessionUpdate: 'rewind_marker',
+              target_prompt_index: 2,
+              created_at: new Date(tBase + 10_000).toISOString(),
+            },
+            _meta: { agentTimestampMs: tBase + 10_000 },
+          },
+        }),
+      ].join('\n')}\n`,
+    );
+
+    writeFileSync(
+      join(tracesDir, '2026-12-06-4242.jsonl'),
+      `${[
+        JSON.stringify({
+          v: 2,
+          traceId: 'trace-kept-perf',
+          ts: tBase - 20_000,
+          pid: 4242,
+          model: 'qwen3.5-27b',
+          outcome: 'ok',
+          endpoint: 'messages',
+          stream: true,
+          dispatch: 'start',
+          finishReason: 'stop',
+          durationMs: 1200,
+          slotReason: 'exclusive',
+          setupMs: 12.5,
+          decodeElapsedMs: 850,
+          memCacheBytes: 1_500_000,
+          promptTokens: 500,
+          outputTokens: 60,
+          clientSession: P,
+          clientCall: 'turn',
+          clientTurn: 0,
+          perfMetrics: true,
+          turnConfig: { kvFormat: 'int8', paged: true, modelVariant: '4bit', modelFormat: 'mlx' },
+          itlMs: { samples: 59, mean: 14.2, p50: 13.5, p95: 22.1, p99: 45, max: 60, stallsOver500Ms: 0 },
+          ttftPartsMs: { ownPrefill: 150, claimWait: 10, decode: 0, otherPrefill: 0 },
+        }),
+        JSON.stringify({
+          v: 2,
+          traceId: 'trace-rewound-dropped',
+          ts: tBase + 5_000,
+          pid: 4242,
+          model: 'qwen3.5-27b',
+          outcome: 'error',
+          errorCode: 'E_CANCELLED',
+          durationMs: 1000,
+          clientSession: P,
+          clientCall: 'turn',
+          clientTurn: 99,
+        }),
+      ].join('\n')}\n`,
+    );
+    await ingestTraces(db, tracesDir);
+
+    const collected = collectSession(pick(), db);
+    const traceFile = collected.files.find((f) => f.path === 'metrics/traces.jsonl');
+    expect(traceFile).toBeDefined();
+    expect(traceFile!.raw).not.toContain('trace-rewound-dropped');
+    expect(traceFile!.raw).not.toContain('turn_config_json');
+    expect(traceFile!.raw).not.toContain('perf_detail_json');
+    const parsed = traceFile!.raw
+      .trimEnd()
+      .split('\n')
+      .map((l) => JSON.parse(l) as Record<string, unknown>);
+    expect(parsed).toHaveLength(1);
+    expect(parsed[0]).toMatchObject({
+      trace_id: 'trace-kept-perf',
+      slot_reason: 'exclusive',
+      setup_ms: 12.5,
+      decode_elapsed_ms: 850,
+      mem_cache_bytes: 1_500_000,
+      perf_metrics: 1,
+      turnConfig: { kvFormat: 'int8', paged: true, modelVariant: '4bit', modelFormat: 'mlx' },
+      perfDetail: {
+        itlMs: { samples: 59, p50: 13.5, stallsOver500Ms: 0 },
+        ttftPartsMs: { ownPrefill: 150, claimWait: 10, decode: 0, otherPrefill: 0 },
+      },
+    });
+  });
+
+  it('collects tool_definitions.json, context_sizes.json, workflows state.json, grandchild meta.json, and backfills turns.json prefill', async () => {
+    const sessDir = join(dir, 'home', 'sessions', PROJ, P);
+    writeFileSync(join(sessDir, 'tool_definitions.json'), JSON.stringify([{ name: 'bash', description: 'Run shell' }]));
+    const ctxDir = join(dir, 'context-sizes');
+    mkdirSync(ctxDir, { recursive: true });
+    writeFileSync(join(ctxDir, `${P}.json`), JSON.stringify({ v: 1, promptTokens: 500, messages: [] }));
+    mkdirSync(join(sessDir, 'workflows', 'run-alpha'), { recursive: true });
+    writeFileSync(
+      join(sessDir, 'workflows', 'run-alpha', 'state.json'),
+      JSON.stringify({ version: 4, state: { run_id: 'run-alpha', revision: 2, status: 'complete' } }),
+    );
+
+    // Add a depth-1 child and a depth-2 grandchild with meta.json under the depth-1 child!
+    const childId = '01a20000-0000-7000-8000-0000000000c1';
+    const grandId = '01a20000-0000-7000-8000-0000000000c2';
+    const childDir = join(dir, 'home', 'sessions', PROJ, childId);
+    const grandDir = join(dir, 'home', 'sessions', PROJ, grandId);
+    mkdirSync(join(sessDir, 'subagents', childId), { recursive: true });
+    mkdirSync(join(childDir, 'subagents', grandId), { recursive: true });
+    mkdirSync(grandDir, { recursive: true });
+    writeFileSync(
+      join(childDir, 'summary.json'),
+      JSON.stringify({ info: { id: childId, cwd: '/Users/dev/proj' }, session_kind: 'subagent', parent_session_id: P }),
+    );
+    writeFileSync(join(childDir, 'updates.jsonl'), '\n');
+    writeFileSync(
+      join(sessDir, 'subagents', childId, 'meta.json'),
+      JSON.stringify({ parent_session_id: P, child_session_id: childId, subagent_type: 'explore' }),
+    );
+    writeFileSync(
+      join(grandDir, 'summary.json'),
+      JSON.stringify({
+        info: { id: grandId, cwd: '/Users/dev/proj' },
+        session_kind: 'subagent',
+        parent_session_id: childId,
+      }),
+    );
+    writeFileSync(join(grandDir, 'updates.jsonl'), '\n');
+    writeFileSync(
+      join(childDir, 'subagents', grandId, 'meta.json'),
+      JSON.stringify({ parent_session_id: childId, child_session_id: grandId, subagent_type: 'research' }),
+    );
+
+    // Add a turn_completed without prefill fields + matching trace with prefillMs/prefillTokens to test backfill!
+    const turnTs = 1791645500000;
+    appendFileSync(
+      join(sessDir, 'updates.jsonl'),
+      `\n${[
+        JSON.stringify({
+          timestamp: Math.floor((turnTs - 2000) / 1000),
+          method: 'session/update',
+          params: {
+            sessionId: P,
+            update: {
+              sessionUpdate: 'user_message_chunk',
+              content: { type: 'text', text: 'backfill me' },
+              _meta: { promptIndex: 50 },
+            },
+            _meta: { agentTimestampMs: turnTs - 2000 },
+          },
+        }),
+        JSON.stringify({
+          timestamp: Math.floor(turnTs / 1000),
+          method: '_x.ai/session/update',
+          params: {
+            sessionId: P,
+            update: {
+              sessionUpdate: 'turn_completed',
+              prompt_id: 'prompt-bf',
+              elapsed_ms: 2000,
+              stop_reason: 'end_turn',
+              usage: { inputTokens: 600, outputTokens: 40, cachedReadTokens: 100, reasoningTokens: 0, modelCalls: 1 },
+              perf: { ttft_ms: 400, decode_tokens_per_second: 40 },
+            },
+            _meta: { agentTimestampMs: turnTs },
+          },
+        }),
+      ].join('\n')}\n`,
+    );
+    db.db
+      .insert(traces)
+      .values({
+        traceId: 'trace-backfill-1',
+        ts: turnTs - 200,
+        model: 'qwen3.5-9b',
+        modelKey: 'qwen3.5-9b',
+        outcome: 'ok',
+        durationMs: 1200,
+        prefillMs: 320,
+        prefillTokens: 500,
+        clientSession: P,
+        clientCall: 'turn',
+        clientTurn: 51,
+      })
+      .run();
+
+    const collected = collectSession(pick(), db, undefined, undefined, { contextSizesDir: ctxDir });
+    const paths = new Set(collected.files.map((f) => f.path));
+    expect(paths.has('agent/tool_definitions.json')).toBe(true);
+    expect(paths.has('agent/context_sizes.json')).toBe(true);
+    expect(paths.has('agent/workflows/workflow-1.json')).toBe(true);
+    expect(paths.has('agent/workflows/run-alpha.json')).toBe(false);
+    expect(collected.files.find((f) => f.path === 'agent/workflows/workflow-1.json')!.raw).toContain('run-alpha');
+    expect(paths.has(`subagents/${childId}/meta.json`)).toBe(true);
+    expect(paths.has(`subagents/${grandId}/meta.json`)).toBe(true);
+
+    const turnsFile = collected.files.find((f) => f.path === 'metrics/turns.json');
+    expect(turnsFile).toBeDefined();
+    const parsedTurns = JSON.parse(turnsFile!.raw) as Array<{
+      promptId: string;
+      prefillMs: number | null;
+      prefillTokens: number | null;
+      prefillCalls: number | null;
+    }>;
+    const backfilled = parsedTurns.find((t) => t.promptId === 'prompt-bf');
+    expect(backfilled).toBeDefined();
+    expect(backfilled!.prefillMs).toBe(320);
+    expect(backfilled!.prefillTokens).toBe(500);
+    expect(backfilled!.prefillCalls).toBe(1);
   });
 });

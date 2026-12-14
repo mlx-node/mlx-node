@@ -9328,16 +9328,18 @@ impl ChatBackend for Inkling2Inner {
         .map_err(Error::from_reason)?;
         let prompt_len = expanded_tokens.len();
 
-        let mut profiler = crate::decode_profiler::DecodeProfiler::new(
+        let mut profiler = crate::decode_profiler::DecodeProfiler::new_for_request(
             if args.sink.is_some() {
                 "chat_vision_stream"
             } else {
                 "chat_vision"
             },
             "inkling2",
+            args.params.perf_metrics,
         );
         let generation_stream = Stream::generation();
-        let gen_start = if args.params.report_performance {
+        let report_perf = args.params.report_performance || args.params.perf_metrics;
+        let gen_start = if report_perf {
             Some(Instant::now())
         } else {
             None
@@ -9442,7 +9444,7 @@ impl ChatBackend for Inkling2Inner {
                         token_history: &mut token_history,
                         finish_reason: &mut finish_reason,
                         first_token_instant: &mut first_token_instant,
-                        report_perf: args.params.report_performance,
+                        report_perf,
                         generation_stream,
                         cancel_flag: args.cancelled,
                         turn_token_observer,
@@ -9477,7 +9479,7 @@ impl ChatBackend for Inkling2Inner {
                         token_history: &mut token_history,
                         finish_reason: &mut finish_reason,
                         first_token_instant: &mut first_token_instant,
-                        report_perf: args.params.report_performance,
+                        report_perf,
                         generation_stream,
                         cancel_flag: args.cancelled,
                         turn_token_observer,
@@ -9563,7 +9565,11 @@ impl ChatBackend for Inkling2Inner {
                 first_token_instant,
                 prompt_len,
                 generated_tokens.len(),
-            );
+            )
+            .map(|mut m| {
+                profiler.fill_request_perf_metrics(&mut m);
+                m
+            });
             let thinking_enabled = resolve_inkling2_thinking_enabled(args.config)?;
             let pre_finalize_finish_reason = finish_reason.clone();
             let result = self.finalize_turn(FinalizeArgs {

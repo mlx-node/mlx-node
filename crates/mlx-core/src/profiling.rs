@@ -38,8 +38,75 @@ pub(crate) static SESSION_START: LazyLock<Mutex<Instant>> =
 
 // ── Data structures ────────────────────────────────────────────────
 
+/// Single inter-token latency stall exceeding 500 ms.
+#[napi(object)]
+#[derive(Clone, Debug, PartialEq)]
+pub struct ItlStall {
+    /// 1-based token index after the first emitted token (token #2 is index 1).
+    pub token_index: u32,
+    /// Inter-token latency in milliseconds.
+    pub ms: f64,
+}
+
+/// Per-request inter-token latency (ITL) summary statistics (in milliseconds).
+#[napi(object)]
+#[derive(Clone, Debug, PartialEq)]
+pub struct ItlStats {
+    /// Number of inter-token intervals measured (`generated_tokens - 1`).
+    pub samples: u32,
+    /// Arithmetic mean ITL (ms).
+    pub mean: f64,
+    /// Median (50th percentile) ITL (ms).
+    pub p50: f64,
+    /// 95th percentile ITL (ms).
+    pub p95: f64,
+    /// 99th percentile ITL (ms).
+    pub p99: f64,
+    /// Maximum ITL (ms).
+    pub max: f64,
+    /// Count of inter-token intervals strictly exceeding 500 ms.
+    pub stalls_over_500ms: u32,
+    /// Up to 8 worst stalls exceeding 500 ms, sorted descending by `ms`.
+    pub top_stalls: Option<Vec<ItlStall>>,
+}
+
+/// Per-turn TTFT breakdown (in milliseconds) attributed by the scheduler.
+#[napi(object)]
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct TurnTtftPartsMs {
+    /// Time spent executing this turn's own prefill slices (ms).
+    pub own_prefill: f64,
+    /// Time spent waiting on a governor memory/concurrency claim (ms).
+    pub claim_wait: f64,
+    /// Time held behind other lanes' decode steps before first token (ms).
+    pub decode: f64,
+    /// Time held behind other lanes' prefill slices before first token (ms).
+    pub other_prefill: f64,
+}
+
+/// Per-turn decode-gap cause counters (intervals exceeding the decode-gap target)
+/// attributed by the scheduler.
+#[napi(object)]
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct TurnDecodeGapCauses {
+    /// Gaps caused by sibling prefill units running beside this decoding lane.
+    pub prefill_unit: u32,
+    /// Gaps caused by memory/concurrency claim waits.
+    pub claim_wait: u32,
+    /// Gaps caused by cold-tier SSD reads.
+    pub ssd_read: u32,
+    /// Gaps caused by KV pool releases.
+    pub pool_release: u32,
+    /// Gaps caused by scheduler replans.
+    pub replan: u32,
+    /// Gaps with no specific attributed scheduler cause.
+    pub other: u32,
+    /// Total time (ms) spent in sibling prefill units during `prefill_unit`-caused gaps.
+    pub prefill_ms: f64,
+}
+
 /// Lightweight performance metrics returned by chat/chatStream when
-/// `reportPerformance: true` is set in the config.
+/// `reportPerformance: true` or `perfMetrics: true` is set in the config.
 #[napi(object)]
 #[derive(Clone, Debug)]
 pub struct PerformanceMetrics {
@@ -84,8 +151,18 @@ pub struct PerformanceMetrics {
     /// `None` on plain autoregressive runs.
     pub mtp_mean_depth: Option<f64>,
     /// Optional decode phase breakdown. Present when decode profiling
-    /// is enabled via `MLX_PROFILE_DECODE=1` or `setProfilingEnabled(true)`.
+    /// is enabled via `MLX_PROFILE_DECODE=1`, `setProfilingEnabled(true)`,
+    /// or per-request `perfMetrics: true`.
     pub profile_phases: Option<Vec<PhaseProfile>>,
+    /// Optional per-request inter-token latency distribution and stall summary.
+    /// Present when per-request `perfMetrics: true` and at least 2 tokens were emitted.
+    pub itl_ms: Option<ItlStats>,
+    /// Optional per-turn scheduler TTFT attribution (ms). Present on ledger-scheduled
+    /// turns when per-request `perfMetrics: true`.
+    pub ttft_parts_ms: Option<TurnTtftPartsMs>,
+    /// Optional per-turn scheduler decode-gap cause counters. Present on ledger-scheduled
+    /// turns when per-request `perfMetrics: true`.
+    pub decode_gap_causes: Option<TurnDecodeGapCauses>,
 }
 
 #[napi(object)]

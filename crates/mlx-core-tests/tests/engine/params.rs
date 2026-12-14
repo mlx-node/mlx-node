@@ -45,6 +45,7 @@ mod mtp_params_tests {
             thinking_end_text: None,
             include_reasoning: None,
             report_performance: None,
+            perf_metrics: None,
             reuse_cache: None,
             enable_mtp: None,
             mtp_depth: None,
@@ -53,13 +54,32 @@ mod mtp_params_tests {
         }
     }
 
-    /// Defaults: MTP off, depth 1.
+    /// Defaults: MTP off, depth 1, perf_metrics off.
     #[test]
     fn defaults_disable_mtp() {
         let cfg = base_config();
         let p = extract_chat_params(&cfg);
         assert!(!p.enable_mtp, "enable_mtp must default to false");
         assert_eq!(p.mtp_depth, 1, "mtp_depth must default to 1");
+        assert!(!p.perf_metrics, "perf_metrics must default to false");
+        assert!(
+            !p.report_performance,
+            "report_performance must default to false"
+        );
+    }
+
+    #[test]
+    fn perf_metrics_implies_report_performance() {
+        let mut cfg = base_config();
+        cfg.perf_metrics = Some(true);
+        let p = extract_chat_params(&cfg);
+        assert!(p.perf_metrics);
+        assert!(p.report_performance);
+
+        cfg.report_performance = Some(false);
+        let p_override = extract_chat_params(&cfg);
+        assert!(p_override.perf_metrics);
+        assert!(p_override.report_performance);
     }
 
     #[test]

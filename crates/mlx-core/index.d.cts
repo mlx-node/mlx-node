@@ -3706,6 +3706,12 @@ export interface ChatConfig {
   /** When true, include performance metrics (TTFT, prefill tok/s, decode tok/s) in the result */
   reportPerformance?: boolean | undefined;
   /**
+   * Opt-in per-request detailed performance profiling (decode phase breakdown,
+   * per-token ITL distribution/stalls, and scheduler TTFT/decode-gap attribution).
+   * Zero overhead when omitted or false; implies `reportPerformance: true` when true.
+   */
+  perfMetrics?: boolean | undefined;
+  /**
    * Reuse KV cache across chat-session turns for incremental prefill. Default: true.
    * When true, the model preserves its KV cache after generation. On the next
    * `chatSessionStart` / `chatSessionContinue` call, it prefix-matches the new
@@ -4984,7 +4990,7 @@ export declare function getMemorySnapshot(): GpuMemorySnapshot;
 /** Retrieve all collected profiling data as a `ProfilingSession`. */
 export declare function getProfilingData(): ProfilingSession;
 
-/** Query static host backend and runtime feature capabilities. */
+/** Query static host backend and runtime feature capabilities (context-free). */
 export declare function getRuntimeCapabilities(): RuntimeCapabilities;
 
 /**
@@ -5566,6 +5572,34 @@ export interface InternVisionConfig {
 
 /** Check whether profiling is currently enabled. */
 export declare function isProfilingEnabled(): boolean;
+
+/** Single inter-token latency stall exceeding 500 ms. */
+export interface ItlStall {
+  /** 1-based token index after the first emitted token (token #2 is index 1). */
+  tokenIndex: number;
+  /** Inter-token latency in milliseconds. */
+  ms: number;
+}
+
+/** Per-request inter-token latency (ITL) summary statistics (in milliseconds). */
+export interface ItlStats {
+  /** Number of inter-token intervals measured (`generated_tokens - 1`). */
+  samples: number;
+  /** Arithmetic mean ITL (ms). */
+  mean: number;
+  /** Median (50th percentile) ITL (ms). */
+  p50: number;
+  /** 95th percentile ITL (ms). */
+  p95: number;
+  /** 99th percentile ITL (ms). */
+  p99: number;
+  /** Maximum ITL (ms). */
+  max: number;
+  /** Count of inter-token intervals strictly exceeding 500 ms. */
+  stallsOver500Ms: number;
+  /** Up to 8 worst stalls exceeding 500 ms, sorted descending by `ms`. */
+  topStalls?: Array<ItlStall>;
+}
 
 /**
  * K2-Horizon model configuration (`model_type: "k2_horizon"`).
@@ -6250,7 +6284,7 @@ export interface PcmPlaybackStats {
 
 /**
  * Lightweight performance metrics returned by chat/chatStream when
- * `reportPerformance: true` is set in the config.
+ * `reportPerformance: true` or `perfMetrics: true` is set in the config.
  */
 export interface PerformanceMetrics {
   /**
@@ -6309,9 +6343,25 @@ export interface PerformanceMetrics {
   mtpMeanDepth?: number;
   /**
    * Optional decode phase breakdown. Present when decode profiling
-   * is enabled via `MLX_PROFILE_DECODE=1` or `setProfilingEnabled(true)`.
+   * is enabled via `MLX_PROFILE_DECODE=1`, `setProfilingEnabled(true)`,
+   * or per-request `perfMetrics: true`.
    */
   profilePhases?: Array<PhaseProfile>;
+  /**
+   * Optional per-request inter-token latency distribution and stall summary.
+   * Present when per-request `perfMetrics: true` and at least 2 tokens were emitted.
+   */
+  itlMs?: ItlStats;
+  /**
+   * Optional per-turn scheduler TTFT attribution (ms). Present on ledger-scheduled
+   * turns when per-request `perfMetrics: true`.
+   */
+  ttftPartsMs?: TurnTtftPartsMs;
+  /**
+   * Optional per-turn scheduler decode-gap cause counters. Present on ledger-scheduled
+   * turns when per-request `perfMetrics: true`.
+   */
+  decodeGapCauses?: TurnDecodeGapCauses;
 }
 
 export interface PhaseProfile {
@@ -6556,6 +6606,9 @@ export interface QianfanOcrConfig {
   maxDynamicPatch: number;
   minDynamicPatch: number;
 }
+
+/** Query dynamic free GPU memory in bytes (NVML-first on discrete CUDA), if available. */
+export declare function queryFreeDeviceMemoryBytes(): number | null;
 
 /**
  * Qwen3.5 model configuration (dense variant).
@@ -7564,6 +7617,20 @@ export interface RuntimeCapabilities {
   supportsDenseDflash2: boolean;
   /** Whether MoE DFlash2 speculative decoding is supported. */
   supportsMoeDflash2: boolean;
+  /** Human-readable GPU device name (e.g. `"Apple M4 Max"`, `"NVIDIA GB10"`), if available. */
+  gpuName?: string;
+  /** GPU core count (Metal GPU cores on Apple Silicon; CUDA SM count on NVIDIA), if reported. */
+  gpuCoreCount?: number;
+  /** Apple GPU architecture generation (e.g. M1=13 .. M5=17), or absent off Metal. */
+  appleGpuGen?: number;
+  /** Whether Metal NAX kernels are available on this device, or absent off Metal. */
+  metalNax?: boolean;
+  /** CUDA compute capability major version, or absent off CUDA. */
+  cudaSmMajor?: number;
+  /** CUDA compute capability minor version, or absent off CUDA. */
+  cudaSmMinor?: number;
+  /** Linked MLX C++ library version string (e.g. `"0.33.0"`), if available. */
+  mlxVersion?: string;
 }
 
 /**
@@ -7625,6 +7692,9 @@ export interface SchedulerStats {
   preemptions: number;
   preemptionsRecompute: number;
   preemptionsSsd: number;
+  prefillTokens: number;
+  prefillMicros: number;
+  replans: number;
 }
 
 /**
@@ -7957,6 +8027,39 @@ export interface TtsNativeChunk {
   finishReason?: string;
   synthesisMs?: number;
   firstPcmMs?: number;
+}
+
+/**
+ * Per-turn decode-gap cause counters (intervals exceeding the decode-gap target)
+ * attributed by the scheduler.
+ */
+export interface TurnDecodeGapCauses {
+  /** Gaps caused by sibling prefill units running beside this decoding lane. */
+  prefillUnit: number;
+  /** Gaps caused by memory/concurrency claim waits. */
+  claimWait: number;
+  /** Gaps caused by cold-tier SSD reads. */
+  ssdRead: number;
+  /** Gaps caused by KV pool releases. */
+  poolRelease: number;
+  /** Gaps caused by scheduler replans. */
+  replan: number;
+  /** Gaps with no specific attributed scheduler cause. */
+  other: number;
+  /** Total time (ms) spent in sibling prefill units during `prefill_unit`-caused gaps. */
+  prefillMs: number;
+}
+
+/** Per-turn TTFT breakdown (in milliseconds) attributed by the scheduler. */
+export interface TurnTtftPartsMs {
+  /** Time spent executing this turn's own prefill slices (ms). */
+  ownPrefill: number;
+  /** Time spent waiting on a governor memory/concurrency claim (ms). */
+  claimWait: number;
+  /** Time held behind other lanes' decode steps before first token (ms). */
+  decode: number;
+  /** Time held behind other lanes' prefill slices before first token (ms). */
+  otherPrefill: number;
 }
 
 /**

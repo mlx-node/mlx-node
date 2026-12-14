@@ -219,6 +219,47 @@ describe('export files', () => {
     expect(lines[0]).toContain('hi from <user>');
   });
 
+  it('redacts paths, usernames, hostnames, and secrets inside runtime_governor.jsonl decisions[] and engine/native_errors.log', () => {
+    const govFile: SnapFile = {
+      path: 'metrics/runtime_governor.jsonl',
+      groups: ['metrics'],
+      format: 'jsonl',
+      raw: `${JSON.stringify({
+        proc_key: '1800000000000-42',
+        ts: 1800000005000,
+        pressure: 'warning',
+        decisions: [
+          `refused state publish at /Users/bob/.cache/state.bin and /Volumes/ClientX/model.gguf for bob on Bobs-Mac.local key ${KEY}`,
+        ],
+      })}\n`,
+      label: 'metrics/runtime_governor.jsonl',
+      messages: false,
+    };
+    const govOut = processFile(govFile, { ctx: ctx(ALL), pictures: new PictureBox(false) });
+    expect(govOut).not.toContain('/Users/bob');
+    expect(govOut).not.toContain('/Volumes/ClientX');
+    expect(govOut).not.toContain('Bobs-Mac');
+    expect(govOut).not.toContain(KEY);
+    const govParsed = JSON.parse(govOut.trimEnd()) as { decisions: string[] };
+    expect(govParsed.decisions[0]).toContain('~/.cache/state.bin');
+    expect(govParsed.decisions[0]).toContain('[secret_1]');
+
+    const errLogFile: SnapFile = {
+      path: 'engine/native_errors.log',
+      groups: ['setup'],
+      format: 'text',
+      raw: `2026-12-06 ERROR mmap /Users/bob/models/m.gguf failed for bob on Bobs-Mac.local key ${KEY}\n`,
+      label: 'engine/native_errors.log',
+      messages: false,
+    };
+    const errOut = processFile(errLogFile, { ctx: ctx(ALL), pictures: new PictureBox(false) });
+    expect(errOut).not.toContain('/Users/bob');
+    expect(errOut).not.toContain('Bobs-Mac');
+    expect(errOut).not.toContain(KEY);
+    expect(errOut).toContain('~/models/m.gguf');
+    expect(errOut).toContain('[secret_1]');
+  });
+
   it('names places by message number and puts pictures in their own files when picked', () => {
     const c = ctx(null);
     const pictures = new PictureBox(true);

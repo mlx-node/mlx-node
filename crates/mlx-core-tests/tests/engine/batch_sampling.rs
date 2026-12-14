@@ -30,6 +30,7 @@ mod tests {
                 min_p: Some(0.0),
             }),
             report_performance: false,
+            perf_metrics: false,
             reuse_cache: true,
             include_reasoning: true,
             extra_eos_ids: Vec::new(),

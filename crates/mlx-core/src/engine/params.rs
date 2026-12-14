@@ -174,6 +174,7 @@ pub struct ChatParams {
     pub ngram_size: i32,
     pub sampling_config: Option<SamplingConfig>,
     pub report_performance: bool,
+    pub perf_metrics: bool,
     pub reuse_cache: bool,
     pub include_reasoning: bool,
     /// Extra EOS ids unioned into every stop-check on the whole-turn
@@ -429,6 +430,7 @@ fn resolve_include_reasoning_inner(config: &ChatConfig) -> bool {
 
 /// Extract ChatConfig fields into flat variables with defaults.
 pub fn extract_chat_params(config: &ChatConfig) -> ChatParams {
+    let perf_metrics = config.perf_metrics.unwrap_or(false);
     ChatParams {
         cache_salt: cache_salt(config.cache_salt.as_deref()),
         cache_owner_id: config.cache_owner_id.clone().unwrap_or_default(),
@@ -460,7 +462,8 @@ pub fn extract_chat_params(config: &ChatConfig) -> ChatParams {
             top_p: config.top_p,
             min_p: config.min_p,
         }),
-        report_performance: config.report_performance.unwrap_or(false),
+        report_performance: config.report_performance.unwrap_or(false) || perf_metrics,
+        perf_metrics,
         reuse_cache: config.reuse_cache.unwrap_or(true),
         include_reasoning: resolve_include_reasoning(config),
         // Empty by default; whole-turn cores populate this from

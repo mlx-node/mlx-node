@@ -20,6 +20,8 @@ export const traces = sqliteTable('traces', {
   modelKey: text('model_key').notNull(),
   outcome: text('outcome').notNull(),
   errorKind: text('error_kind'),
+  /** Short sanitized error tag on failed turns (allowlisted identifier <= 64 chars). */
+  errorCode: text('error_code'),
   failPhase: text('fail_phase'),
   endpoint: text('endpoint'),
   stream: integer('stream'),
@@ -45,8 +47,14 @@ export const traces = sqliteTable('traces', {
   waitMs: real('wait_ms'),
   /** Native time with no lane or memory to start; inside `ttft_ms`. */
   slotMs: real('slot_ms'),
+  /** Native reason the turn waited in `slot` when reported. */
+  slotReason: text('slot_reason'),
   /** Native time preparing the prompt before its prefill; inside `ttft_ms`. */
   prepareMs: real('prepare_ms'),
+  /** Native setup time before prefill start when tracked separately. */
+  setupMs: real('setup_ms'),
+  /** Native elapsed decode time from first token to end of turn. */
+  decodeElapsedMs: real('decode_elapsed_ms'),
   finishReason: text('finish_reason'),
   promptTokens: integer('prompt_tokens'),
   /** The prompt by kind; the eight sum to `prompt_tokens`, all NULL when the engine did not count them. */
@@ -70,6 +78,8 @@ export const traces = sqliteTable('traces', {
   concurrencyPeak: integer('concurrency_peak'),
   memActiveBytes: integer('mem_active_bytes'),
   memPeakBytes: integer('mem_peak_bytes'),
+  /** MLX allocator cache bytes at turn end. */
+  memCacheBytes: integer('mem_cache_bytes'),
   /** GPU pipelines created while the turn ran (process-wide); NULL while the counter is off. */
   pipelinesCreated: integer('pipelines_created'),
   pipelineCreateMs: real('pipeline_create_ms'),
@@ -156,6 +166,12 @@ export const traces = sqliteTable('traces', {
   expertSlots: integer('expert_slots'),
   /** JSON object of present allowlisted residency & extra turn counters/enums/flags; NULL when none present. */
   residencyDeltas: text('residency_deltas'),
+  /** 1 when opt-in `/perf-metrics` profiling was active, 0 when false; NULL when absent. */
+  perfMetrics: integer('perf_metrics'),
+  /** Serialized allowlisted `turnConfig` object; NULL when absent. */
+  turnConfigJson: text('turn_config_json'),
+  /** Serialized opt-in perf detail (`itlMs`, `ttftPartsMs`, `decodeGapCauses`, `profilePhases`, `turnMem`, `turnGovDelta`). */
+  perfDetailJson: text('perf_detail_json'),
   sourceFile: text('source_file'),
 });
 
@@ -191,9 +207,19 @@ export const runtimeProcs = sqliteTable('runtime_procs', {
   chip: text('chip'),
   wiredLimitBytes: integer('wired_limit_bytes'),
   totalMemBytes: integer('total_mem_bytes'),
+  backend: text('backend'),
+  gpuName: text('gpu_name'),
+  gpuCoreCount: integer('gpu_core_count'),
+  appleGpuGen: integer('apple_gpu_gen'),
+  metalNax: integer('metal_nax'),
+  cudaSmMajor: integer('cuda_sm_major'),
+  cudaSmMinor: integer('cuda_sm_minor'),
+  isUnifiedMemory: integer('is_unified_memory'),
+  mlxVersion: text('mlx_version'),
   firstTs: integer('first_ts').notNull(),
   lastTs: integer('last_ts').notNull(),
   exitTs: integer('exit_ts'),
+  uptimeMs: integer('uptime_ms'),
 });
 
 export const runtimeSamples = sqliteTable('runtime_samples', {
@@ -208,6 +234,13 @@ export const runtimeSamples = sqliteTable('runtime_samples', {
   memPeak: integer('mem_peak'),
   memCache: integer('mem_cache'),
   rss: integer('rss'),
+  physFootprint: integer('phys_footprint'),
+  peakPhysFootprint: integer('peak_phys_footprint'),
+  swapUsed: integer('swap_used'),
+  swapTotal: integer('swap_total'),
+  diskReadBytes: integer('disk_read_bytes'),
+  memorystatusLevel: integer('memorystatus_level'),
+  freeVramBytes: integer('free_vram_bytes'),
   inFlight: integer('in_flight'),
   queued: integer('queued'),
   resident: integer('resident'),
@@ -216,6 +249,8 @@ export const runtimeSamples = sqliteTable('runtime_samples', {
   dCancelled: integer('d_cancelled'),
   dOutTokens: integer('d_out_tokens'),
   dRejected: integer('d_rejected'),
+  dropped: integer('dropped'),
+  pipelinesCreatedWhileServing: integer('pipelines_created_while_serving'),
   /** Lane-ms per engine state since the previous sample; NULL in a record that predates them. `loading_ms` is wall ms. */
   loadingMs: integer('loading_ms'),
   waitingMs: integer('waiting_ms'),
@@ -261,6 +296,9 @@ export const runtimeSched = sqliteTable('runtime_sched', {
   ssdRestoreWaiting: integer('ssd_restore_waiting'),
   ssdRestoreBytes: integer('ssd_restore_bytes'),
   ssdRestoreWaitMs: real('ssd_restore_wait_ms'),
+  prefillTokens: integer('prefill_tokens'),
+  prefillMicros: integer('prefill_micros'),
+  replans: integer('replans'),
   /** Turns sent to the model since its load, all lanes; null in a record of an engine that did not write it. */
   turns: integer('turns'),
   /** JSON `[[occupancy, steps], …]`. */
@@ -299,5 +337,38 @@ export const runtimeLoads = sqliteTable('runtime_loads', {
   sourceFile: text('source_file').notNull(),
 });
 
+/** Low-cadence persistent snapshots of the process-wide memory governor (`k: 'gov'`). */
+export const runtimeGov = sqliteTable('runtime_gov', {
+  id: integer('id').primaryKey({ autoIncrement: true }),
+  procKey: text('proc_key').notNull(),
+  ts: integer('ts').notNull(),
+  pressure: text('pressure').notNull(),
+  hostPressure: text('host_pressure').notNull(),
+  growthAllowed: integer('growth_allowed').notNull(),
+  limitBytes: integer('limit_bytes').notNull(),
+  chargedBytes: integer('charged_bytes').notNull(),
+  headroomBytes: integer('headroom_bytes').notNull(),
+  replans: integer('replans').notNull(),
+  resourceSuspensions: integer('resource_suspensions').notNull(),
+  resourceResumptions: integer('resource_resumptions').notNull(),
+  resourceTimeouts: integer('resource_timeouts').notNull(),
+  capacityExhausted: integer('capacity_exhausted').notNull(),
+  metalOutOfMemory: integer('metal_out_of_memory').notNull(),
+  publicationsRefused: integer('publications_refused').notNull(),
+  deniedReservations: integer('denied_reservations').notNull(),
+  /** Serialized JSON with optional `ttftPartsMs`, `decodeGapMs`, `decodeGapCauses`, `claims`, `resourceWaits`, `accounts`, `scheduler`, `dflash2States`, `decisions`. */
+  detailJson: text('detail_json'),
+  sourceFile: text('source_file').notNull(),
+});
+
 /** Every table of the index. The open-time drift check is built from this list, so a table cannot escape it. */
-export const ALL_TABLES = [traces, traceFiles, runtimeFiles, runtimeProcs, runtimeSamples, runtimeSched, runtimeLoads];
+export const ALL_TABLES = [
+  traces,
+  traceFiles,
+  runtimeFiles,
+  runtimeProcs,
+  runtimeSamples,
+  runtimeSched,
+  runtimeLoads,
+  runtimeGov,
+];

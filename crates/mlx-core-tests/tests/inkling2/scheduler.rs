@@ -10450,6 +10450,7 @@ mod tests {
                 ..SamplingConfig::default()
             }),
             report_performance: false,
+            perf_metrics: false,
             reuse_cache: true,
             include_reasoning: false,
             extra_eos_ids: Vec::new(),

@@ -130,8 +130,21 @@ export interface RuntimeLiveGovernor {
   metalOutOfMemory: number;
 }
 
+/** Backend and GPU hardware fingerprint carried on v3 heartbeats when reported. */
+export interface RuntimeHardwareFingerprint {
+  backend?: string;
+  gpuName?: string;
+  gpuCoreCount?: number;
+  appleGpuGen?: number;
+  metalNax?: boolean;
+  cudaSmMajor?: number;
+  cudaSmMinor?: number;
+  isUnifiedMemory?: boolean;
+  mlxVersion?: string;
+}
+
 /** The validated content of one `live-<pid>.json`. */
-export interface RuntimeLiveFile {
+export interface RuntimeLiveFile extends RuntimeHardwareFingerprint {
   pid: number;
   startedAt: number;
   ts: number;
@@ -155,9 +168,17 @@ export interface RuntimeLiveFile {
     physFootprint?: number;
     peakPhysFootprint?: number;
     swapUsed?: number;
+    swapTotal?: number;
+    diskReadBytes?: number;
+    memorystatusLevel?: number;
+    freeVramBytes?: number;
   };
   /** Memory governor pressure and publication counters; null while inactive or from an older engine. */
   governor: RuntimeLiveGovernor | null;
+  /** Resident models whose native model thread panicked or exited abnormally (omitted when healthy). */
+  unhealthyModels?: Array<{ name: string; reason: string }>;
+  /** Outcome of the most recent load bracket (omitted when no load has settled yet). */
+  lastLoad?: { label: string; startedAt: number; finishedAt?: number; ok?: boolean; error?: string };
   /** Lane-ms per state since the process started; cumulative, never decreasing. */
   work: { ms: WorkMs };
   /**
@@ -231,6 +252,7 @@ const LIVE_TURNS_MAX = 32;
 const LIVE_MODELS_MAX = 64;
 const LIVE_LOADS_MAX = 16;
 const CLIENT_SESSION_MAX = 128;
+const LIVE_ERROR_LEN_MAX = 300;
 /** The only heartbeat version this host reads; any other is skipped like a malformed file. */
 const LIVE_FILE_VERSION = 3;
 
@@ -324,6 +346,68 @@ function nonNegOrNull(value: unknown): number | null | undefined {
   if (value === null) return null;
   const n = nonNeg(value);
   return n === null ? undefined : n;
+}
+
+function nonNegInt(value: unknown): number | null {
+  return typeof value === 'number' && Number.isSafeInteger(value) && value >= 0 ? value : null;
+}
+
+function posInt(value: unknown): number | null {
+  return typeof value === 'number' && Number.isSafeInteger(value) && value > 0 ? value : null;
+}
+
+function shortLine(value: unknown, maxLen: number): string | null {
+  if (typeof value !== 'string') return null;
+  const cleaned = value.replace(/[\r\n]+/g, ' ').trim();
+  if (cleaned.length === 0 || cleaned.length > maxLen) return null;
+  return cleaned;
+}
+
+function parseHardwareFingerprint(value: Obj): RuntimeHardwareFingerprint {
+  const out: RuntimeHardwareFingerprint = {};
+  const backend = shortLine(value.backend, 64);
+  if (backend !== null) out.backend = backend;
+  const gpuName = shortLine(value.gpuName, 128);
+  if (gpuName !== null) out.gpuName = gpuName;
+  const gpuCoreCount = posInt(value.gpuCoreCount);
+  if (gpuCoreCount !== null) out.gpuCoreCount = gpuCoreCount;
+  const appleGpuGen = posInt(value.appleGpuGen);
+  if (appleGpuGen !== null) out.appleGpuGen = appleGpuGen;
+  if (typeof value.metalNax === 'boolean') out.metalNax = value.metalNax;
+  const cudaSmMajor = nonNegInt(value.cudaSmMajor);
+  if (cudaSmMajor !== null) out.cudaSmMajor = cudaSmMajor;
+  const cudaSmMinor = nonNegInt(value.cudaSmMinor);
+  if (cudaSmMinor !== null) out.cudaSmMinor = cudaSmMinor;
+  if (typeof value.isUnifiedMemory === 'boolean') out.isUnifiedMemory = value.isUnifiedMemory;
+  const mlxVersion = shortLine(value.mlxVersion, 64);
+  if (mlxVersion !== null) out.mlxVersion = mlxVersion;
+  return out;
+}
+
+function parseUnhealthyModels(value: unknown): RuntimeLiveFile['unhealthyModels'] {
+  if (!Array.isArray(value)) return undefined;
+  const out: Array<{ name: string; reason: string }> = [];
+  for (const raw of value.slice(0, LIVE_MODELS_MAX)) {
+    if (!isObj(raw)) continue;
+    const name = shortLine(raw.name, 128);
+    const reason = shortLine(raw.reason, LIVE_ERROR_LEN_MAX);
+    if (name !== null && reason !== null) out.push({ name, reason });
+  }
+  return out.length > 0 ? out : undefined;
+}
+
+function parseLastLoad(value: unknown): RuntimeLiveFile['lastLoad'] {
+  if (!isObj(value)) return undefined;
+  const label = shortLine(value.label, 128);
+  const startedAt = fin(value.startedAt);
+  if (label === null || startedAt === null) return undefined;
+  const out: NonNullable<RuntimeLiveFile['lastLoad']> = { label, startedAt };
+  const finishedAt = fin(value.finishedAt);
+  if (finishedAt !== null) out.finishedAt = finishedAt;
+  if (typeof value.ok === 'boolean') out.ok = value.ok;
+  const error = shortLine(value.error, LIVE_ERROR_LEN_MAX);
+  if (error !== null) out.error = error;
+  return out;
 }
 
 function parseGovernor(value: unknown): RuntimeLiveFile['governor'] {
@@ -539,7 +623,15 @@ export function parseLiveFile(value: unknown): RuntimeLiveFile | null {
     if (n === null) return null;
     mem[key] = n;
   }
-  const optionalMemKeys = ['physFootprint', 'peakPhysFootprint', 'swapUsed'] as const;
+  const optionalMemKeys = [
+    'physFootprint',
+    'peakPhysFootprint',
+    'swapUsed',
+    'swapTotal',
+    'diskReadBytes',
+    'memorystatusLevel',
+    'freeVramBytes',
+  ] as const;
   for (const key of optionalMemKeys) {
     const n = nonNeg(value.mem[key]);
     if (n !== null) mem[key] = n;
@@ -571,6 +663,9 @@ export function parseLiveFile(value: unknown): RuntimeLiveFile | null {
     if (turn === null) return null;
     turns.push(turn);
   }
+  const hardware = parseHardwareFingerprint(value);
+  const unhealthyModels = parseUnhealthyModels(value.unhealthyModels);
+  const lastLoad = parseLastLoad(value.lastLoad);
   return {
     pid,
     startedAt,
@@ -579,12 +674,15 @@ export function parseLiveFile(value: unknown): RuntimeLiveFile | null {
     host,
     version: value.version,
     port,
+    ...hardware,
     formFactor: oneOf(value.formFactor, FORM_FACTORS),
     persistPagedCache: typeof value.persistPagedCache === 'boolean' ? value.persistPagedCache : null,
     coldCapture: parseColdCapture(value.coldCapture),
     health,
     mem,
     governor: parseGovernor(value.governor),
+    ...(unhealthyModels !== undefined ? { unhealthyModels } : {}),
+    ...(lastLoad !== undefined ? { lastLoad } : {}),
     work,
     rates,
     loading,

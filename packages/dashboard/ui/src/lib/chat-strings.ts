@@ -1031,6 +1031,7 @@ export const CHAT = {
       context: 'Show context and usage',
       exportForDebug: 'Export this conversation for a bug report',
       fork: 'Copy this conversation',
+      perfMetrics: 'Toggle detailed perf metrics for debug export',
       plan: 'Plan first: the agent plans before it edits.',
       recap: 'Where things stand',
       rewind: 'Rewind to the last message…',
@@ -1040,6 +1041,7 @@ export const CHAT = {
       workflow: 'Start or manage a workflow',
     },
     hint: {
+      perfMetrics: 'on | off',
       goal: '<goal> [--budget <tokens>]',
       loop: '[every 5m] <prompt>',
       deepResearch: '<question>',
@@ -1067,6 +1069,16 @@ export const CHAT = {
     ask: 'Ask mode on',
     notice: 'This agent version has no plan mode.',
     status: { on: 'Plan mode on.', off: 'Plan mode off.', ask: 'Ask mode on.' },
+  },
+  /** Chat and Work: opt-in `/perf-metrics` indicator chip and inline notices. */
+  perfMetrics: {
+    chip: 'Perf metrics',
+    tip: 'Detailed per-turn perf metrics are on for /export-for-debug (slight overhead). Click to turn off.',
+    on: 'Perf metrics on for this session (slight overhead). Run /export-for-debug when done.',
+    off: 'Perf metrics off for this session.',
+    usage: 'Use /perf-metrics on or /perf-metrics off.',
+    empty: 'Send a message first to toggle perf metrics.',
+    failed: 'Could not update perf metrics.',
   },
   /** The Thinking row of the model menu and the chip's suffix. `none` is the level Off. */
   thinkingLevel: {

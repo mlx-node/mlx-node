@@ -131,6 +131,11 @@ pub struct ChatConfig {
     /// When true, include performance metrics (TTFT, prefill tok/s, decode tok/s) in the result
     #[napi(ts_type = "boolean | undefined")]
     pub report_performance: Option<bool>,
+    /// Opt-in per-request detailed performance profiling (decode phase breakdown,
+    /// per-token ITL distribution/stalls, and scheduler TTFT/decode-gap attribution).
+    /// Zero overhead when omitted or false; implies `reportPerformance: true` when true.
+    #[napi(ts_type = "boolean | undefined")]
+    pub perf_metrics: Option<bool>,
     /// Reuse KV cache across chat-session turns for incremental prefill. Default: true.
     /// When true, the model preserves its KV cache after generation. On the next
     /// `chatSessionStart` / `chatSessionContinue` call, it prefix-matches the new

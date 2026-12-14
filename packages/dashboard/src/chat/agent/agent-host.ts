@@ -300,7 +300,15 @@ import {
   type QuestionRequest,
 } from './questions.js';
 import { below, isWinPath, tempRoots, type AllowedRoot } from './roots.js';
-import { MODEL_SELECT_MAX_MS, selectModel, type SelectAnswer, type SelectTarget } from './select-model.js';
+import {
+  MODEL_SELECT_MAX_MS,
+  PERF_METRICS_MAX_MS,
+  selectModel,
+  setPerfMetrics,
+  type PerfMetricsAnswer,
+  type SelectAnswer,
+  type SelectTarget,
+} from './select-model.js';
 import { applyWebResult, readWebToolResult } from './web-results.js';
 
 export const AGENT_IDLE_STOP_MS = 600_000;
@@ -384,6 +392,10 @@ export const CONTEXT_INFO_MS = 5_000;
 export const COMMANDS_LIST_MS = 10_000;
 /** The soft deadline of the thinking level's `session/set_config_option`: a miss gives a notice, the turn goes on. */
 export const EFFORT_SET_MS = 10_000;
+/** Max session ids sent per `POST /v1/debug/perf-metrics` batch (matches `@mlx-node/server`). */
+const PERF_METRICS_BATCH_MAX = 128;
+/** Max session ids kept in `pendingPerfMetricsOff` for turn-start retry. */
+const PERF_METRICS_PENDING_OFF_MAX = 1_024;
 /** The soft deadline of `_x.ai/scheduler/delete`: a miss leaves the agent and the schedule alive. */
 export const SCHEDULE_DELETE_MS = 10_000;
 /**
@@ -577,6 +589,8 @@ export interface HostTimings {
   commandsListMs: number;
   /** The soft deadline of the thinking level's `session/set_config_option`. */
   effortSetMs: number;
+  /** The ceiling of a `POST /v1/debug/perf-metrics` sync call. */
+  perfMetricsMs: number;
   /** The soft deadline of `_x.ai/scheduler/delete`. */
   scheduleDeleteMs: number;
   /** The soft deadline of `_x.ai/session/fork`. */
@@ -616,6 +630,7 @@ const DEFAULT_TIMINGS: HostTimings = {
   contextInfoMs: CONTEXT_INFO_MS,
   commandsListMs: COMMANDS_LIST_MS,
   effortSetMs: EFFORT_SET_MS,
+  perfMetricsMs: PERF_METRICS_MAX_MS,
   scheduleDeleteMs: SCHEDULE_DELETE_MS,
   forkMs: FORK_MS,
   rewindPreviewMs: REWIND_PREVIEW_MS,
@@ -770,6 +785,8 @@ export interface AgentHostOptions {
   needles?: () => string[];
   /** Work: the permission mode of a session, read in the tick that acts. Without it every request is a card. */
   permission?: { modeOf(sessionId: string): PermissionMode; watched(): boolean };
+  /** Whether opt-in `/perf-metrics` profiling is currently active for `sessionId`. */
+  perfMetricsOf?: (sessionId: string) => boolean;
   /** Work: the temp roots Auto covers beside the Work folder; none by default. */
   tempRoots?: readonly AllowedRoot[];
   /** Work: the never-allow rules of the Work folders; without them no rule is checked and no card offers one. */
@@ -1170,6 +1187,8 @@ interface HostSession {
    */
   efforts: string[] | null;
   effort: string | null;
+  /** Last known opt-in `/perf-metrics` state for this session (fallback when `opts.perfMetricsOf` is not set). */
+  perfMetrics: boolean;
   /** What the model was told of its model ({@link PromptModels}); null: read from the disk before the next prompt. */
   models: PromptModels | null;
   /**
@@ -1370,6 +1389,14 @@ export class AgentHost {
   private idleTimer: ReturnType<typeof setTimeout> | null = null;
   private crashes: number[] = [];
   private mismatches = 0;
+  /** Monotonic counter for opt-in perf-metrics sync operations; bumped per target session on explicit toggles. */
+  private perfMetricsSeq = 0;
+  /** Latest explicit perf-metrics toggle generation per session id. */
+  private readonly perfMetricsGen = new Map<string, number>();
+  /** Per-session serialization tail for `/v1/debug/perf-metrics` requests. */
+  private readonly perfMetricsChains = new Map<string, Promise<void>>();
+  /** Session ids whose latest explicit Off toggle has not yet been acknowledged by the engine. */
+  private readonly pendingPerfMetricsOff = new Set<string>();
 
   constructor(options: AgentHostOptions) {
     this.mode = options.mode;
@@ -1430,6 +1457,191 @@ export class AgentHost {
 
   isHot(sessionId: string): boolean {
     return this.sessions.get(sessionId)?.hot === true;
+  }
+
+  /** Work: child session ids of currently running subagents/workflow agents spawned under `sessionId`. */
+  activeChildSessionIds(sessionId: string): string[] {
+    const session = this.sessions.get(sessionId);
+    if (session === undefined) return [];
+    const seen = new Set<string>();
+    const out: string[] = [];
+    for (const agent of session.tracker.live().agents) {
+      if (agent.childId !== sessionId && !seen.has(agent.childId)) {
+        seen.add(agent.childId);
+        out.push(agent.childId);
+      }
+    }
+    return out;
+  }
+
+  /** Updates the in-memory fallback perf-metrics flag on a loaded session and invalidates older best-effort resyncs. */
+  setSessionPerfMetrics(sessionId: string, enabled: boolean): void {
+    this.perfMetricsSeq += 1;
+    this.perfMetricsGen.set(sessionId, this.perfMetricsSeq);
+    if (enabled) this.pendingPerfMetricsOff.delete(sessionId);
+    else this.markPerfMetricsPendingOff(sessionId);
+    const session = this.sessions.get(sessionId);
+    if (session !== undefined) session.perfMetrics = enabled;
+  }
+
+  /**
+   * Best-effort sync of opt-in perf metrics to the local inference engine for explicit toggles.
+   * Serialized per session id with a monotonic generation counter so newer toggles always supersede or run after
+   * earlier ones. Never throws; skips quietly when no local endpoint is configured or reachable.
+   */
+  syncPerfMetrics(
+    sessionIds: readonly string[],
+    enabled: boolean,
+    signal?: AbortSignal,
+  ): Promise<PerfMetricsAnswer | 'no-endpoint'> {
+    const uniqueIds: string[] = [];
+    const seen = new Set<string>();
+    for (const id of sessionIds) {
+      if (!seen.has(id)) {
+        seen.add(id);
+        uniqueIds.push(id);
+      }
+    }
+    if (uniqueIds.length === 0) return Promise.resolve('ok');
+    this.perfMetricsSeq += 1;
+    const gen = this.perfMetricsSeq;
+    const prevSet = new Set<Promise<void>>();
+    for (const id of uniqueIds) {
+      this.perfMetricsGen.set(id, gen);
+      if (enabled) this.pendingPerfMetricsOff.delete(id);
+      else this.markPerfMetricsPendingOff(id);
+      const prev = this.perfMetricsChains.get(id);
+      if (prev !== undefined) prevSet.add(prev);
+    }
+    const prevs = [...prevSet];
+    const op = (async (): Promise<PerfMetricsAnswer | 'no-endpoint'> => {
+      if (prevs.length > 0) await Promise.all(prevs);
+      const activeIds = uniqueIds.filter((id) => this.perfMetricsGen.get(id) === gen);
+      if (activeIds.length === 0) return 'ok';
+      if (signal?.aborted) return 'aborted';
+      let endpoint: SelectTarget | null;
+      try {
+        endpoint = await this.opts.readEndpoint();
+      } catch {
+        return 'no-endpoint';
+      }
+      if (endpoint === null) return 'no-endpoint';
+      const stillActive = activeIds.filter((id) => this.perfMetricsGen.get(id) === gen);
+      if (stillActive.length === 0) return 'ok';
+      if (signal?.aborted) return 'aborted';
+      let last: PerfMetricsAnswer = 'ok';
+      for (let i = 0; i < stillActive.length; i += PERF_METRICS_BATCH_MAX) {
+        const batch = stillActive
+          .slice(i, i + PERF_METRICS_BATCH_MAX)
+          .filter((id) => this.perfMetricsGen.get(id) === gen);
+        if (batch.length === 0) continue;
+        last = await setPerfMetrics(endpoint, batch, enabled, {
+          maxMs: this.timings.perfMetricsMs,
+          ...(signal === undefined ? {} : { signal }),
+        });
+        if (!enabled && last === 'ok') {
+          for (const id of batch) {
+            if (this.perfMetricsGen.get(id) === gen) this.pendingPerfMetricsOff.delete(id);
+          }
+        } else if (!enabled && last === 'unsupported') {
+          for (const id of stillActive) {
+            if (this.perfMetricsGen.get(id) === gen) this.pendingPerfMetricsOff.delete(id);
+          }
+        }
+        if (last !== 'ok') break;
+      }
+      return last;
+    })();
+    const tail = op.then(
+      () => {},
+      () => {},
+    );
+    for (const id of uniqueIds) this.perfMetricsChains.set(id, tail);
+    void tail.finally(() => {
+      for (const id of uniqueIds) {
+        if (this.perfMetricsChains.get(id) === tail) this.perfMetricsChains.delete(id);
+      }
+    });
+    return op;
+  }
+
+  /**
+   * Best-effort turn-start or subagent-spawn resync (`enabled: true`), or retry of an unacknowledged explicit Off
+   * (`enabled: false`) when `pendingPerfMetricsOff` still holds `targetId`.
+   * Reads live perf-metrics state and captures the current generation before queuing on `targetId`'s chain,
+   * then re-checks both inside the chain and after reading the endpoint so a concurrent toggle can never be
+   * overwritten by a stale resync.
+   */
+  private resyncPerfMetrics(
+    session: HostSession,
+    targetId: string,
+    signal?: AbortSignal,
+  ): Promise<PerfMetricsAnswer | 'no-endpoint'> {
+    const enabled = this.isPerfMetricsEnabled(session);
+    if (!enabled && !this.pendingPerfMetricsOff.has(targetId)) return Promise.resolve('ok');
+    const ownerGen = this.perfMetricsGen.get(session.id) ?? 0;
+    const targetGen = this.perfMetricsGen.get(targetId) ?? 0;
+    const stillValid = (): boolean =>
+      this.isPerfMetricsEnabled(session) === enabled &&
+      (this.perfMetricsGen.get(session.id) ?? 0) === ownerGen &&
+      (this.perfMetricsGen.get(targetId) ?? 0) === targetGen &&
+      (enabled || this.pendingPerfMetricsOff.has(targetId));
+    const prev = this.perfMetricsChains.get(targetId);
+    const op = (async (): Promise<PerfMetricsAnswer | 'no-endpoint'> => {
+      if (prev !== undefined) await prev;
+      if (!stillValid()) return 'ok';
+      if (signal?.aborted) return 'aborted';
+      let endpoint: SelectTarget | null;
+      try {
+        endpoint = await this.opts.readEndpoint();
+      } catch {
+        return 'no-endpoint';
+      }
+      if (endpoint === null) return 'no-endpoint';
+      if (!stillValid()) return 'ok';
+      if (signal?.aborted) return 'aborted';
+      const answer = await setPerfMetrics(endpoint, [targetId], enabled, {
+        maxMs: this.timings.perfMetricsMs,
+        ...(signal === undefined ? {} : { signal }),
+      });
+      if (!enabled && (answer === 'ok' || answer === 'unsupported') && stillValid()) {
+        this.pendingPerfMetricsOff.delete(targetId);
+      }
+      return answer;
+    })();
+    const tail = op.then(
+      () => {},
+      () => {},
+    );
+    this.perfMetricsChains.set(targetId, tail);
+    void tail.finally(() => {
+      if (this.perfMetricsChains.get(targetId) === tail) this.perfMetricsChains.delete(targetId);
+    });
+    return op;
+  }
+
+  private isPerfMetricsEnabled(session: HostSession): boolean {
+    return this.opts.perfMetricsOf?.(session.id) ?? session.perfMetrics;
+  }
+
+  private markPerfMetricsPendingOff(sessionId: string): void {
+    this.pendingPerfMetricsOff.delete(sessionId);
+    this.pendingPerfMetricsOff.add(sessionId);
+    while (this.pendingPerfMetricsOff.size > PERF_METRICS_PENDING_OFF_MAX) {
+      const oldest = this.pendingPerfMetricsOff.values().next().value;
+      if (oldest === undefined) break;
+      this.pendingPerfMetricsOff.delete(oldest);
+    }
+  }
+
+  private forgetPerfMetrics(sessionId: string): void {
+    const session = this.sessions.get(sessionId);
+    if (session !== undefined) {
+      for (const [child, parent] of this.children) {
+        if (parent === session) this.pendingPerfMetricsOff.delete(child);
+      }
+    }
+    this.pendingPerfMetricsOff.delete(sessionId);
   }
 
   /** Resolves once a process being stopped has exited, so `isHot` answers for the process that will take the call. */
@@ -2894,6 +3106,7 @@ export class AgentHost {
     );
     if (!isSuccess(result)) throw new AgentHostError('agent-protocol-error');
     this.recapDeleted(sessionId);
+    this.forgetPerfMetrics(sessionId);
     this.drop(sessionId);
     void this.opts.browser?.closeTab(sessionId);
     this.scheduleIdle();
@@ -2902,6 +3115,7 @@ export class AgentHost {
   /** After a delete outside the agent (the session writer): the host forgets the session and its ledger file. */
   forgetSession(sessionId: string): void {
     this.recapDeleted(sessionId);
+    this.forgetPerfMetrics(sessionId);
     this.drop(sessionId);
     void this.opts.browser?.closeTab(sessionId);
   }
@@ -4147,6 +4361,7 @@ export class AgentHost {
       goal: null,
       efforts: null,
       effort: null,
+      perfMetrics: false,
       models: null,
       noted: null,
     };
@@ -4802,7 +5017,25 @@ export class AgentHost {
             const picked = await this.selectFor(running, session, turn, endpoint);
             if (turn.recorded !== null) return unsent({ outcome: causeOutcome(turn.recorded) });
             if (!running.process.running) return unsent({ failure: 'agent-crashed' });
-            if (picked === 'selected') return running;
+            if (picked === 'selected') {
+              const perfEnabled = this.isPerfMetricsEnabled(session);
+              const pendingChildOffs = perfEnabled
+                ? []
+                : this.activeChildSessionIds(session.id).filter((cid) => this.pendingPerfMetricsOff.has(cid));
+              if (perfEnabled || this.pendingPerfMetricsOff.has(session.id)) {
+                await this.resyncPerfMetrics(session, session.id, stopped.signal).catch(() => {});
+                if (turn.recorded !== null) return unsent({ outcome: causeOutcome(turn.recorded) });
+                if (!running.process.running) return unsent({ failure: 'agent-crashed' });
+              }
+              for (const childId of pendingChildOffs) {
+                if (this.isPerfMetricsEnabled(session)) break;
+                if (!this.pendingPerfMetricsOff.has(childId)) continue;
+                await this.resyncPerfMetrics(session, childId, stopped.signal).catch(() => {});
+                if (turn.recorded !== null) return unsent({ outcome: causeOutcome(turn.recorded) });
+                if (!running.process.running) return unsent({ failure: 'agent-crashed' });
+              }
+              return running;
+            }
             if (picked === 'unknown') return unsent({ failure: 'model-unavailable' });
             if (picked === 'socket') {
               const now = await this.opts.readEndpoint();
@@ -6003,6 +6236,9 @@ export class AgentHost {
       const child = this.mode === 'work' ? readSpawnedChild(line.update) : null;
       if (child !== null) {
         this.children.set(child, session);
+        if (this.isPerfMetricsEnabled(session)) {
+          void this.resyncPerfMetrics(session, child).catch(() => {});
+        }
         const helper = session.tracker.agent(child);
         if (helper !== null && helper.run === null && !session.helperOwners.has(child)) {
           if (session.tracker.isScheduledRun(child, helper.subagentId)) {

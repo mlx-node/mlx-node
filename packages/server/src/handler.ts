@@ -13,6 +13,7 @@ import { createHealthReporter, type ServerHealth } from './health.js';
 import type { ReasoningEffortRow } from './host/thinking-levels.js';
 import type { IdleSweeper } from './idle-sweeper.js';
 import { ModelWorkCoordinator } from './model-work-coordinator.js';
+import type { PerfMetricsRegistry } from './perf-metrics-registry.js';
 import type { ModelRegistry } from './registry.js';
 import { RerankService, type RerankServiceOptions } from './rerank-service.js';
 import { requestPathname, routeRequest } from './router.js';
@@ -170,6 +171,8 @@ export interface HandlerOptions {
   turnJournal?: TurnJournal;
   /** Serves `POST /v1/memory/release`; supplied by `createServer` when it can release the weights. */
   releaseMemory?: () => Promise<MemoryReleaseAnswer>;
+  /** Per-session perf-metrics toggle registry for `POST /v1/debug/perf-metrics`; defaults to `registry.perfMetrics`. */
+  perfMetrics?: PerfMetricsRegistry;
 }
 
 export function createHandler(
@@ -274,6 +277,7 @@ export function createHandler(
           ...(options?.thinkingLevels === true ? { thinkingLevels: true } : {}),
           ...(options?.turnJournal !== undefined ? { turnJournal: options.turnJournal } : {}),
           ...(options?.releaseMemory !== undefined ? { releaseMemory: options.releaseMemory } : {}),
+          perfMetrics: options?.perfMetrics ?? registry.perfMetrics,
         },
       );
     } catch (err: unknown) {

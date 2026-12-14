@@ -21,6 +21,8 @@ export interface ComposerRecord {
   queue: QueueRow[];
   /** Absent: the model's default level. */
   thinking?: ThinkingLevel;
+  /** Opt-in detailed per-turn perf metrics for `/export-for-debug`; absent means off. */
+  perfMetrics?: boolean;
 }
 
 function rowOf(value: unknown): QueueRow | null {
@@ -71,7 +73,12 @@ export function readComposerRecord(text: string): ComposerRecord {
     if (queue.length === QUEUE_MAX) break;
   }
   const thinking = (parsed as { thinking?: unknown }).thinking;
-  return isThinkingLevel(thinking) ? { queue, thinking } : { queue };
+  const perfMetrics = (parsed as { perfMetrics?: unknown }).perfMetrics === true;
+  return {
+    queue,
+    ...(isThinkingLevel(thinking) ? { thinking } : {}),
+    ...(perfMetrics ? { perfMetrics: true } : {}),
+  };
 }
 
 export class ComposerStore {
@@ -119,27 +126,47 @@ export class ComposerStore {
     }
   }
 
-  /** Writes the rows; the stored level stays. Rejects when it was not written. */
+  /** Writes the rows; the stored level and perf-metrics switch stay. Rejects when it was not written. */
   write(id: string, record: Pick<ComposerRecord, 'queue'>): Promise<void> {
     return this.serial(async () => {
-      const { thinking } = await this.readNow(id);
-      await this.writeNow(id, thinking === undefined ? { queue: record.queue } : { queue: record.queue, thinking });
+      const { thinking, perfMetrics } = await this.readNow(id);
+      await this.writeNow(id, {
+        queue: record.queue,
+        ...(thinking === undefined ? {} : { thinking }),
+        ...(perfMetrics === true ? { perfMetrics: true } : {}),
+      });
     });
   }
 
-  /** Writes the level (null: the model's default); the stored rows stay. Rejects when it was not written. */
+  /** Writes the level (null: the model's default); the stored rows and perf-metrics switch stay. Rejects when it was not written. */
   setThinking(id: string, level: ThinkingLevel | null): Promise<void> {
     return this.serial(async () => {
-      const { queue } = await this.readNow(id);
-      await this.writeNow(id, level === null ? { queue } : { queue, thinking: level });
+      const { queue, perfMetrics } = await this.readNow(id);
+      await this.writeNow(id, {
+        queue,
+        ...(level === null ? {} : { thinking: level }),
+        ...(perfMetrics === true ? { perfMetrics: true } : {}),
+      });
     });
   }
 
-  /** A record with no rows and no level removes the file. */
+  /** Writes the opt-in perf-metrics switch (false clears it); the stored rows and thinking level stay. Rejects when it was not written. */
+  setPerfMetrics(id: string, enabled: boolean): Promise<void> {
+    return this.serial(async () => {
+      const { queue, thinking } = await this.readNow(id);
+      await this.writeNow(id, {
+        queue,
+        ...(thinking === undefined ? {} : { thinking }),
+        ...(enabled ? { perfMetrics: true } : {}),
+      });
+    });
+  }
+
+  /** A record with no rows, no level and perf-metrics off removes the file. */
   private async writeNow(id: string, record: ComposerRecord): Promise<void> {
     const path = this.path(id);
     if (this.removed.has(id)) throw new Error('conversation deleted');
-    if (record.queue.length === 0 && record.thinking === undefined) {
+    if (record.queue.length === 0 && record.thinking === undefined && record.perfMetrics !== true) {
       await unlinkQuiet(path);
       return;
     }

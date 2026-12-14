@@ -625,14 +625,18 @@ export function interactionInput(body: unknown): InteractionAnswerInput {
   return answer;
 }
 
-export type PatchConversationInput = { title: unknown } | { modelId: string } | { thinking: ThinkingLevel };
+export type PatchConversationInput =
+  | { title: unknown }
+  | { modelId: string }
+  | { thinking: ThinkingLevel }
+  | { perfMetrics: boolean };
 
 function checkThinking(value: unknown): ThinkingLevel {
   if (!isThinkingLevel(value)) throw bad(`Field "thinking" must be one of ${THINKING_LEVELS.join(', ')}.`);
   return value;
 }
 
-/** Exactly one of `{title}`, `{modelId}` or `{thinking}`. The title is checked by the rename rule of the session writer. */
+/** Exactly one of `{title}`, `{modelId}`, `{thinking}` or `{perfMetrics}`. The title is checked by the rename rule of the session writer. */
 export function patchConversationInput(body: unknown): PatchConversationInput {
   if (typeof body === 'object' && body !== null && Object.hasOwn(body, 'modelId')) {
     const record = exactBody(body, { modelId: 'string' }, ['modelId']);
@@ -641,6 +645,10 @@ export function patchConversationInput(body: unknown): PatchConversationInput {
   if (typeof body === 'object' && body !== null && Object.hasOwn(body, 'thinking')) {
     const record = exactBody(body, { thinking: 'string' }, ['thinking']);
     return { thinking: checkThinking(record.thinking) };
+  }
+  if (typeof body === 'object' && body !== null && Object.hasOwn(body, 'perfMetrics')) {
+    const record = exactBody(body, { perfMetrics: 'boolean' }, ['perfMetrics']);
+    return { perfMetrics: record.perfMetrics as boolean };
   }
   const record = exactBody(body, { title: 'string' }, ['title']);
   return { title: record.title };

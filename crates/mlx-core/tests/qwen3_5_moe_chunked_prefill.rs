@@ -77,6 +77,7 @@ fn chat_config_default(max_new_tokens: i32) -> ChatConfig {
         thinking_end_text: None,
         include_reasoning: Some(false),
         report_performance: Some(true),
+        perf_metrics: None,
         // MUST be true (or None): the engine's session_start guard rejects an
         // explicit reuse_cache=false ("chat_session_start requires
         // reuse_cache=true"). Determinism still holds — sync results always

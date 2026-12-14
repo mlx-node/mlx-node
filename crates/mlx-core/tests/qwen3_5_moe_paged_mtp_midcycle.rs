@@ -103,6 +103,7 @@ fn turn_cfg(salt: &str, max_new_tokens: i32, depth: i32, mtp: bool) -> ChatConfi
         thinking_end_text: None,
         include_reasoning: None,
         report_performance: Some(true),
+        perf_metrics: None,
         reuse_cache: Some(true),
         enable_mtp: Some(mtp),
         mtp_depth: Some(depth),

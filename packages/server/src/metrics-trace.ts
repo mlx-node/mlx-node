@@ -21,7 +21,7 @@
 import { appendFileSync, mkdirSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 
-import type { Qwen4ExpResidencyInfo } from '@mlx-node/core';
+import type { DeepseekV41ResidencyInfo, HyV4FlashResidencyInfo, Qwen4ExpResidencyInfo } from '@mlx-node/core';
 
 import { resolveMlxNodeHome } from './host/paths.js';
 
@@ -135,7 +135,23 @@ export const RESIDENCY_DELTA_FIELDS = [
   'residencyPromotionRefusals',
   'draftOneRowCycles',
   'laneSteps',
-] as const satisfies readonly (keyof Qwen4ExpResidencyInfo)[];
+  'prefetchedRows',
+  'lateRows',
+  'decodedRowEvictions',
+  'decodedRowEvictedBytes',
+  'prefixDiskDurable',
+  'prefixDiskUnneeded',
+  'prefixDiskRefused',
+  'prefixDiskRestored',
+  'prefixDiskDroppedChain',
+  'prefixDiskStateBytesWritten',
+  'engramBytesRead',
+  'bankSwitches',
+] as const satisfies readonly (
+  | keyof Qwen4ExpResidencyInfo
+  | keyof HyV4FlashResidencyInfo
+  | keyof DeepseekV41ResidencyInfo
+)[];
 
 /** A key of {@link RESIDENCY_DELTA_FIELDS}; every one is an optional `number`. */
 export type ResidencyDeltaField = (typeof RESIDENCY_DELTA_FIELDS)[number];
@@ -155,6 +171,7 @@ export const EXPERT_RESIDENCIES = [
 export type TurnOutcome = 'ok' | 'error' | 'cancelled';
 export type TurnErrorKind = 'finish_error' | 'exception';
 export type TurnFailPhase = 'queued' | 'slot' | 'prepare' | 'prefill' | 'decode';
+export type TurnSlotReason = 'exclusive' | 'coalesce' | 'prefill_order' | 'memory' | 'lane';
 export type TurnEndpoint = 'messages' | 'responses' | 'systemone' | 'other';
 export type TurnDispatch = 'start' | 'continue' | 'continue_tool';
 /** Where a turn's thinking budget came from: the request, or the server's option. */
@@ -170,6 +187,13 @@ export const TURN_OUTCOMES: readonly TurnOutcome[] = ['ok', 'error', 'cancelled'
 export const TURN_ERROR_KINDS: readonly TurnErrorKind[] = ['finish_error', 'exception'];
 /** The phases of a running native turn, in order; `done` is left out. */
 export const TURN_FAIL_PHASES: readonly TurnFailPhase[] = ['queued', 'slot', 'prepare', 'prefill', 'decode'];
+export const TURN_SLOT_REASONS: readonly TurnSlotReason[] = [
+  'exclusive',
+  'coalesce',
+  'prefill_order',
+  'memory',
+  'lane',
+];
 export const TURN_ENDPOINTS: readonly TurnEndpoint[] = ['messages', 'responses', 'systemone', 'other'];
 export const TURN_DISPATCHES: readonly TurnDispatch[] = ['start', 'continue', 'continue_tool'];
 export const TURN_BUDGET_FROM: readonly TurnBudgetFrom[] = ['request', 'server'];
@@ -179,6 +203,88 @@ export const CLIENT_CALLS: readonly ClientCall[] = ['turn', 'compact', 'side'];
 
 /** Most MTP draft positions a record carries. */
 export const MTP_ACCEPT_BY_POS_MAX = 16;
+/** Most decode profile phases carried on a perf-metrics turn record. */
+export const PROFILE_PHASES_MAX = 64;
+/** Most ITL stalls (>500ms) carried on a perf-metrics turn record. */
+export const ITL_TOP_STALLS_MAX = 8;
+
+/** Compact allowlisted inference settings effective for a turn (never paths or secrets). */
+export interface TurnConfigRecord {
+  kvFormat?: 'int8' | 'bf16';
+  kvQuant?: 'symmetric_int8' | 'none';
+  paged?: boolean;
+  pagedPrefillChunk?: number;
+  pagedPrefillEvalInterval?: number;
+  pagedDecodeCacheClearInterval?: number;
+  maxConcurrent?: number;
+  modelVariant?: string;
+  modelFormat?: 'gguf' | 'mlx';
+  enableMtp?: boolean;
+  mtpDepth?: number;
+  mtpAdaptiveDepth?: boolean;
+  reuseCache?: boolean;
+  reasoningEffort?: string;
+  temperature?: number;
+  topP?: number;
+  topK?: number;
+}
+
+export interface ItlStallRecord {
+  tokenIndex: number;
+  ms: number;
+}
+
+export interface ItlStatsRecord {
+  samples: number;
+  mean: number;
+  p50: number;
+  p95: number;
+  p99: number;
+  max: number;
+  stallsOver500Ms: number;
+  topStalls?: ItlStallRecord[];
+}
+
+export interface TurnTtftPartsRecord {
+  ownPrefill: number;
+  claimWait: number;
+  decode: number;
+  otherPrefill: number;
+}
+
+export interface TurnDecodeGapCausesRecord {
+  prefillUnit: number;
+  claimWait: number;
+  ssdRead: number;
+  poolRelease: number;
+  replan: number;
+  other: number;
+  prefillMs: number;
+}
+
+export interface ProfilePhaseRecord {
+  name: string;
+  totalMs: number;
+  avgUsPerToken?: number;
+  count: number;
+}
+
+export interface TurnMemRecord {
+  physFootprint?: number;
+  peakPhysFootprint?: number;
+  swapUsed?: number;
+  diskReadBytesDelta?: number;
+  memorystatusLevel?: number;
+}
+
+export interface TurnGovDeltaRecord {
+  replans: number;
+  resourceSuspensions: number;
+  resourceTimeouts: number;
+  deniedReservations: number;
+  metalOutOfMemory: number;
+  publicationsRefused: number;
+}
 
 /** The kinds of a prompt's tokens, as native counts them at the render. */
 export const PROMPT_PART_KEYS = [
@@ -225,6 +331,8 @@ export interface MetricsTraceRecord
   outcome: TurnOutcome;
   /** Only when outcome is `error`. */
   errorKind?: TurnErrorKind;
+  /** Short sanitized error tag on failed turns (allowlisted identifier <= 64 chars, never raw message text). */
+  errorCode?: string;
   /** Only when outcome is not `ok` and a progress snapshot of the stream was readable. */
   failPhase?: TurnFailPhase;
   endpoint: TurnEndpoint;
@@ -247,8 +355,14 @@ export interface MetricsTraceRecord
   waitMs?: number;
   /** Native: time the scheduler could not start the turn (lanes or memory). Inside `ttftMs`. */
   slotMs?: number;
+  /** Native: why the turn waited in `slot` (when reported). */
+  slotReason?: TurnSlotReason;
   /** Native: render, prefix match, cache restore and GDN replay before the prefill. Inside `ttftMs`. */
   prepareMs?: number;
+  /** Native: setup time before prefill start when tracked separately from `prefillElapsedMs`. */
+  setupMs?: number;
+  /** Native: elapsed decode time from first token to end of turn. */
+  decodeElapsedMs?: number;
 
   /** Always present when outcome is `ok`. Best effort otherwise. */
   promptTokens?: number;
@@ -317,6 +431,10 @@ export interface MetricsTraceRecord
   memActiveBytes?: number;
   /** MLX process high-water mark at turn end. Not a per-turn peak. */
   memPeakBytes?: number;
+  /** MLX allocator cache bytes at turn end. */
+  memCacheBytes?: number;
+  /** Effective allowlisted inference settings for this turn. */
+  turnConfig?: TurnConfigRecord;
 
   /**
    * GPU pipelines the process created while serving, between this turn's begin and end. Process-wide, so
@@ -500,6 +618,21 @@ export interface MetricsTraceRecord
    */
   expertResidency?: ExpertResidency;
   expertSlots?: number;
+
+  /** Present (`true`) only when opt-in `/perf-metrics on` profiling was active for this turn. */
+  perfMetrics?: true;
+  /** Opt-in (`/perf-metrics on`): per-turn inter-token latency summary and stalls. */
+  itlMs?: ItlStatsRecord;
+  /** Opt-in (`/perf-metrics on`): per-turn scheduler TTFT attribution (ms). */
+  ttftPartsMs?: TurnTtftPartsRecord;
+  /** Opt-in (`/perf-metrics on`): per-turn scheduler decode-gap cause counters. */
+  decodeGapCauses?: TurnDecodeGapCausesRecord;
+  /** Opt-in (`/perf-metrics on`): native decode phase profile breakdown (capped at 64 entries). */
+  profilePhases?: ProfilePhaseRecord[];
+  /** Opt-in (`/perf-metrics on`): OS process memory snapshot and disk-read delta for this turn. */
+  turnMem?: TurnMemRecord;
+  /** Opt-in (`/perf-metrics on`): per-turn delta of key process memory-governor counters. */
+  turnGovDelta?: TurnGovDeltaRecord;
 }
 
 export type MetricsTraceInput = Omit<MetricsTraceRecord, 'v' | 'pid'>;
@@ -539,6 +672,8 @@ export function enumOf<T extends string>(value: unknown, allowed: readonly T[]):
 }
 
 const SAFE_REASON_MAX = 32;
+const SAFE_ERROR_CODE_MAX = 64;
+const SAFE_IDENT_MAX = 64;
 
 /** `value` when it is 1–32 chars of `a-z`, `0-9`, `_`; otherwise `'other'`. */
 export function safeReason(value: unknown): string {
@@ -550,6 +685,242 @@ export function safeReason(value: unknown): string {
     if (!lower && !digit && c !== 95) return 'other';
   }
   return value;
+}
+
+/** `value` when it is 1–64 chars of `[0-9A-Za-z_.-]`; otherwise `undefined`. */
+export function safeErrorCode(value: unknown): string | undefined {
+  if (typeof value !== 'string' || value.length === 0 || value.length > SAFE_ERROR_CODE_MAX) return undefined;
+  for (let i = 0; i < value.length; i++) {
+    const c = value.charCodeAt(i);
+    const digit = c >= 48 && c <= 57;
+    const upper = c >= 65 && c <= 90;
+    const lower = c >= 97 && c <= 122;
+    if (!digit && !upper && !lower && c !== 95 && c !== 46 && c !== 45) return undefined;
+  }
+  return value;
+}
+
+/** `value` when it is 1–64 chars of `[0-9A-Za-z_.:+-]` (no whitespace or path separators). */
+function safeIdentifier(value: unknown, maxLen = SAFE_IDENT_MAX): string | undefined {
+  if (typeof value !== 'string' || value.length === 0 || value.length > maxLen) return undefined;
+  for (let i = 0; i < value.length; i++) {
+    const c = value.charCodeAt(i);
+    const digit = c >= 48 && c <= 57;
+    const upper = c >= 65 && c <= 90;
+    const lower = c >= 97 && c <= 122;
+    if (!digit && !upper && !lower && c !== 95 && c !== 46 && c !== 58 && c !== 43 && c !== 45) return undefined;
+  }
+  return value;
+}
+
+const KV_FORMATS = ['int8', 'bf16'] as const;
+const KV_QUANTS = ['symmetric_int8', 'none'] as const;
+const MODEL_FORMATS = ['gguf', 'mlx'] as const;
+const REASONING_EFFORTS = ['none', 'off', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max'] as const;
+
+function turnConfigOf(value: unknown): TurnConfigRecord | undefined {
+  if (typeof value !== 'object' || value === null || Array.isArray(value)) return undefined;
+  const src = value as Record<string, unknown>;
+  const out: TurnConfigRecord = {};
+  let hasAny = false;
+  const kvFormat = enumOf(src.kvFormat, KV_FORMATS);
+  if (kvFormat !== undefined) {
+    out.kvFormat = kvFormat;
+    hasAny = true;
+  }
+  const kvQuant = enumOf(src.kvQuant, KV_QUANTS);
+  if (kvQuant !== undefined) {
+    out.kvQuant = kvQuant;
+    hasAny = true;
+  }
+  if (typeof src.paged === 'boolean') {
+    out.paged = src.paged;
+    hasAny = true;
+  }
+  for (const key of [
+    'pagedPrefillChunk',
+    'pagedPrefillEvalInterval',
+    'pagedDecodeCacheClearInterval',
+    'maxConcurrent',
+    'mtpDepth',
+    'topK',
+  ] as const) {
+    const n = nonNegInt(src[key]);
+    if (n !== undefined) {
+      out[key] = n;
+      hasAny = true;
+    }
+  }
+  const modelVariant = safeIdentifier(src.modelVariant);
+  if (modelVariant !== undefined) {
+    out.modelVariant = modelVariant;
+    hasAny = true;
+  }
+  const modelFormat = enumOf(src.modelFormat, MODEL_FORMATS);
+  if (modelFormat !== undefined) {
+    out.modelFormat = modelFormat;
+    hasAny = true;
+  }
+  for (const key of ['enableMtp', 'mtpAdaptiveDepth', 'reuseCache'] as const) {
+    if (typeof src[key] === 'boolean') {
+      out[key] = src[key];
+      hasAny = true;
+    }
+  }
+  const reasoningEffort = enumOf(src.reasoningEffort, REASONING_EFFORTS);
+  if (reasoningEffort !== undefined) {
+    out.reasoningEffort = reasoningEffort;
+    hasAny = true;
+  }
+  for (const key of ['temperature', 'topP'] as const) {
+    const n = nonNeg(src[key]);
+    if (n !== undefined) {
+      out[key] = n;
+      hasAny = true;
+    }
+  }
+  return hasAny ? out : undefined;
+}
+
+function itlStatsOf(value: unknown): ItlStatsRecord | undefined {
+  if (typeof value !== 'object' || value === null || Array.isArray(value)) return undefined;
+  const src = value as Record<string, unknown>;
+  const samples = nonNegInt(src.samples);
+  const mean = nonNeg(src.mean);
+  const p50 = nonNeg(src.p50);
+  const p95 = nonNeg(src.p95);
+  const p99 = nonNeg(src.p99);
+  const max = nonNeg(src.max);
+  const stallsOver500Ms = nonNegInt(src.stallsOver500Ms);
+  if (
+    samples === undefined ||
+    mean === undefined ||
+    p50 === undefined ||
+    p95 === undefined ||
+    p99 === undefined ||
+    max === undefined ||
+    stallsOver500Ms === undefined
+  ) {
+    return undefined;
+  }
+  const out: ItlStatsRecord = { samples, mean, p50, p95, p99, max, stallsOver500Ms };
+  if (Array.isArray(src.topStalls)) {
+    const stalls: ItlStallRecord[] = [];
+    for (const item of src.topStalls as unknown[]) {
+      if (stalls.length >= ITL_TOP_STALLS_MAX) break;
+      if (typeof item !== 'object' || item === null) continue;
+      const s = item as Record<string, unknown>;
+      const tokenIndex = nonNegInt(s.tokenIndex);
+      const ms = nonNeg(s.ms);
+      if (tokenIndex !== undefined && ms !== undefined) stalls.push({ tokenIndex, ms });
+    }
+    if (stalls.length > 0) out.topStalls = stalls;
+  }
+  return out;
+}
+
+function ttftPartsOf(value: unknown): TurnTtftPartsRecord | undefined {
+  if (typeof value !== 'object' || value === null || Array.isArray(value)) return undefined;
+  const src = value as Record<string, unknown>;
+  const ownPrefill = nonNeg(src.ownPrefill);
+  const claimWait = nonNeg(src.claimWait);
+  const decode = nonNeg(src.decode);
+  const otherPrefill = nonNeg(src.otherPrefill);
+  if (ownPrefill === undefined || claimWait === undefined || decode === undefined || otherPrefill === undefined) {
+    return undefined;
+  }
+  return { ownPrefill, claimWait, decode, otherPrefill };
+}
+
+function decodeGapCausesOf(value: unknown): TurnDecodeGapCausesRecord | undefined {
+  if (typeof value !== 'object' || value === null || Array.isArray(value)) return undefined;
+  const src = value as Record<string, unknown>;
+  const prefillUnit = nonNegInt(src.prefillUnit);
+  const claimWait = nonNegInt(src.claimWait);
+  const ssdRead = nonNegInt(src.ssdRead);
+  const poolRelease = nonNegInt(src.poolRelease);
+  const replan = nonNegInt(src.replan);
+  const other = nonNegInt(src.other);
+  const prefillMs = nonNeg(src.prefillMs);
+  if (
+    prefillUnit === undefined ||
+    claimWait === undefined ||
+    ssdRead === undefined ||
+    poolRelease === undefined ||
+    replan === undefined ||
+    other === undefined ||
+    prefillMs === undefined
+  ) {
+    return undefined;
+  }
+  return { prefillUnit, claimWait, ssdRead, poolRelease, replan, other, prefillMs };
+}
+
+function profilePhasesOf(value: unknown): ProfilePhaseRecord[] | undefined {
+  if (!Array.isArray(value)) return undefined;
+  const out: ProfilePhaseRecord[] = [];
+  for (const item of value as unknown[]) {
+    if (out.length >= PROFILE_PHASES_MAX) break;
+    if (typeof item !== 'object' || item === null) continue;
+    const src = item as Record<string, unknown>;
+    const name = safeIdentifier(src.name);
+    const totalMs = nonNeg(src.totalMs);
+    const count = nonNegInt(src.count);
+    if (name === undefined || totalMs === undefined || count === undefined) continue;
+    const avgUsPerToken = nonNeg(src.avgUsPerToken);
+    out.push(avgUsPerToken !== undefined ? { name, totalMs, avgUsPerToken, count } : { name, totalMs, count });
+  }
+  return out.length > 0 ? out : undefined;
+}
+
+function turnMemOf(value: unknown): TurnMemRecord | undefined {
+  if (typeof value !== 'object' || value === null || Array.isArray(value)) return undefined;
+  const src = value as Record<string, unknown>;
+  const out: TurnMemRecord = {};
+  let hasAny = false;
+  for (const key of [
+    'physFootprint',
+    'peakPhysFootprint',
+    'swapUsed',
+    'diskReadBytesDelta',
+    'memorystatusLevel',
+  ] as const) {
+    const n = nonNeg(src[key]);
+    if (n !== undefined) {
+      out[key] = n;
+      hasAny = true;
+    }
+  }
+  return hasAny ? out : undefined;
+}
+
+function turnGovDeltaOf(value: unknown): TurnGovDeltaRecord | undefined {
+  if (typeof value !== 'object' || value === null || Array.isArray(value)) return undefined;
+  const src = value as Record<string, unknown>;
+  const replans = nonNegInt(src.replans);
+  const resourceSuspensions = nonNegInt(src.resourceSuspensions);
+  const resourceTimeouts = nonNegInt(src.resourceTimeouts);
+  const deniedReservations = nonNegInt(src.deniedReservations);
+  const metalOutOfMemory = nonNegInt(src.metalOutOfMemory);
+  const publicationsRefused = nonNegInt(src.publicationsRefused);
+  if (
+    replans === undefined ||
+    resourceSuspensions === undefined ||
+    resourceTimeouts === undefined ||
+    deniedReservations === undefined ||
+    metalOutOfMemory === undefined ||
+    publicationsRefused === undefined
+  ) {
+    return undefined;
+  }
+  return {
+    replans,
+    resourceSuspensions,
+    resourceTimeouts,
+    deniedReservations,
+    metalOutOfMemory,
+    publicationsRefused,
+  };
 }
 
 const CLIENT_SESSION_MIN = 8;
@@ -670,6 +1041,8 @@ export class MetricsTrace {
       if (outcome === 'error') {
         const errorKind = enumOf(rec.errorKind, TURN_ERROR_KINDS);
         if (errorKind !== undefined) out.errorKind = errorKind;
+        const errorCode = safeErrorCode(rec.errorCode);
+        if (errorCode !== undefined) out.errorCode = errorCode;
       }
       if (outcome !== 'ok') {
         const failPhase = enumOf(rec.failPhase, TURN_FAIL_PHASES);
@@ -684,10 +1057,14 @@ export class MetricsTrace {
         'waitMs',
         'slotMs',
         'prepareMs',
+        'setupMs',
+        'decodeElapsedMs',
       ] as const) {
         const value = nonNeg(rec[key]);
         if (value !== undefined) out[key] = value;
       }
+      const slotReason = enumOf(rec.slotReason, TURN_SLOT_REASONS);
+      if (slotReason !== undefined) out.slotReason = slotReason;
       for (const key of [
         'promptTokens',
         'cachedTokens',
@@ -733,10 +1110,13 @@ export class MetricsTrace {
         'mtpVerifyRows',
         'memActiveBytes',
         'memPeakBytes',
+        'memCacheBytes',
       ] as const) {
         const value = nonNeg(rec[key]);
         if (value !== undefined) out[key] = value;
       }
+      const turnConfig = turnConfigOf(rec.turnConfig);
+      if (turnConfig !== undefined) out.turnConfig = turnConfig;
       const pipelinesCreated = nonNegInt(rec.pipelinesCreated);
       const pipelineCreateMs = nonNeg(rec.pipelineCreateMs);
       if (pipelinesCreated !== undefined && pipelineCreateMs !== undefined) {
@@ -780,6 +1160,22 @@ export class MetricsTrace {
       if (expertResidency !== undefined) out.expertResidency = expertResidency;
       const expertSlots = nonNegInt(rec.expertSlots);
       if (expertSlots !== undefined) out.expertSlots = expertSlots;
+
+      if (rec.perfMetrics === true) {
+        out.perfMetrics = true;
+        const itlMs = itlStatsOf(rec.itlMs);
+        if (itlMs !== undefined) out.itlMs = itlMs;
+        const ttftPartsMs = ttftPartsOf(rec.ttftPartsMs);
+        if (ttftPartsMs !== undefined) out.ttftPartsMs = ttftPartsMs;
+        const decodeGapCauses = decodeGapCausesOf(rec.decodeGapCauses);
+        if (decodeGapCauses !== undefined) out.decodeGapCauses = decodeGapCauses;
+        const profilePhases = profilePhasesOf(rec.profilePhases);
+        if (profilePhases !== undefined) out.profilePhases = profilePhases;
+        const turnMem = turnMemOf(rec.turnMem);
+        if (turnMem !== undefined) out.turnMem = turnMem;
+        const turnGovDelta = turnGovDeltaOf(rec.turnGovDelta);
+        if (turnGovDelta !== undefined) out.turnGovDelta = turnGovDelta;
+      }
 
       this.append(`${JSON.stringify(out)}\n`);
     } catch {

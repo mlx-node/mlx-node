@@ -310,4 +310,29 @@ describe('the composer store', () => {
     await store.remove(id);
     await expect(store.setThinking(id, 'high')).rejects.toThrow();
   });
+
+  it('perfMetrics shares the file with rows and thinking, defaults off, and removes the file when all are empty', async () => {
+    const pid = 'conv-perf-1';
+    const rows: QueueRow[] = [{ id: 'a1', text: 'first', attachments: [], queuedAt: 1 }];
+    const path = join(store.dir, `${pid}.json`);
+    expect(await store.read(pid)).toEqual({ queue: [] });
+    await store.setPerfMetrics(pid, true);
+    expect(await store.read(pid)).toEqual({ queue: [], perfMetrics: true });
+    await store.write(pid, { queue: rows });
+    await store.setThinking(pid, 'medium');
+    expect(await store.read(pid)).toEqual({ queue: rows, thinking: 'medium', perfMetrics: true });
+    await store.setPerfMetrics(pid, false);
+    expect(await store.read(pid)).toEqual({ queue: rows, thinking: 'medium' });
+    await store.write(pid, { queue: [] });
+    await store.setThinking(pid, null);
+    expect(existsSync(path)).toBe(false);
+    await store.setPerfMetrics(pid, true);
+    expect(existsSync(path)).toBe(true);
+    await store.setPerfMetrics(pid, false);
+    expect(existsSync(path)).toBe(false);
+    expect(readComposerRecord('{"queue":[],"perfMetrics":"yes"}')).toEqual({ queue: [] });
+    expect(readComposerRecord('{"queue":[],"perfMetrics":false}')).toEqual({ queue: [] });
+    await store.remove(pid);
+    await expect(store.setPerfMetrics(pid, true)).rejects.toThrow();
+  });
 });

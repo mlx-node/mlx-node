@@ -40,6 +40,9 @@ const MODELS_DIR = 'MLX_MODELS_DIR';
 /** Set to `'1'` in CONTROL PANEL when running inside a packaged Microsoft Store (MSIX) container. */
 export const WINDOWS_STORE_ENV = 'MLX_DESKTOP_WINDOWS_STORE';
 
+/** Supervisor trace/log folder passed to CONTROL PANEL so debug exports can locate `inference-<gen>.native-errors.log`. */
+export const TRACE_DIR_ENV = 'MLX_DESKTOP_TRACE_DIR';
+
 export interface ChildEnvInput {
   /** `AppPaths.nativeAddon` — the `.node` file, never its directory. */
   nativeAddon: string;
@@ -105,6 +108,8 @@ export function controlPanelEnvOverrides(
   input: Pick<ChildEnvInput, 'modelsDir'> & {
     /** MAIN's ledger folder: the panel reads the ends of earlier panel lives from it at start. */
     ledgerDir?: string;
+    /** MAIN's supervisor trace/log folder: debug exports read `inference-<gen>.native-errors.log` from it. */
+    traceDir?: string;
     /** True when running inside a Microsoft Store (MSIX) container; disables external binary downloads. */
     windowsStore?: boolean;
   },
@@ -112,6 +117,7 @@ export function controlPanelEnvOverrides(
   return {
     ...modelsDirEnv(input.modelsDir),
     ...(input.ledgerDir === undefined ? {} : { [LEDGER_DIR_ENV]: input.ledgerDir }),
+    ...(input.traceDir !== undefined && input.traceDir !== '' ? { [TRACE_DIR_ENV]: input.traceDir } : {}),
     ...(input.windowsStore === true ? { [WINDOWS_STORE_ENV]: '1' } : {}),
   };
 }
@@ -120,6 +126,7 @@ export interface ControlPanelEnvInput {
   baseEnv?: NodeJS.ProcessEnv;
   modelsDir: string | null;
   ledgerDir?: string;
+  traceDir?: string;
   windowsStore?: boolean;
   extraCaBundlePath?: string | null;
   desktopCli?: string;
@@ -158,6 +165,7 @@ export function buildControlPanelEnv(input: ControlPanelEnvInput): Record<string
   const overrides = controlPanelEnvOverrides({
     modelsDir: input.modelsDir,
     ledgerDir: input.ledgerDir,
+    traceDir: input.traceDir,
     windowsStore: input.windowsStore,
   });
   for (const [key, value] of Object.entries(overrides)) {

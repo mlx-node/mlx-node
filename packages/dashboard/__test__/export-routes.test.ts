@@ -6,13 +6,23 @@
 
 import { execFileSync } from 'node:child_process';
 import { createHash, randomBytes } from 'node:crypto';
-import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import {
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  readdirSync,
+  readFileSync,
+  rmSync,
+  truncateSync,
+  writeFileSync,
+} from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { inflateRawSync } from 'node:zlib';
 
 import { afterEach, beforeEach, describe, expect, it } from 'vite-plus/test';
 
+import { AgentSessionsReader } from '../src/agent-sessions/reader.js';
 import type { ApiRequest } from '../src/api/context.js';
 import { routeThreadFor } from '../src/api/dispatch.js';
 import { handleReveal, readExportSaveBody, readRevealBody } from '../src/api/handlers/export.js';
@@ -21,10 +31,12 @@ import { writeBrowserShot } from '../src/chat/browser-shots.js';
 import type { BrowserControl } from '../src/chat/browser/main-wire.js';
 import { formatShotText } from '../src/chat/browser/result-text.js';
 import { MemorySecretStore, type SecretStore } from '../src/chat/providers/secrets.js';
-import { exportName, saveFile } from '../src/export/export.js';
+import { openDashboardDb } from '../src/db/open.js';
+import { exportName, saveFile, takeSnapshot } from '../src/export/export.js';
 import { EXPORT_GROUPS } from '../src/export/types.js';
 import type { ExportSaveResponse, ExportScanResponse } from '../src/export/types.js';
 import { writeZip, ZipTooLargeError } from '../src/export/zip.js';
+import { ingestRuntime } from '../src/ingest/runtime.js';
 import { createDashboardRuntime, type DashboardRuntime } from '../src/runtime.js';
 import { fakeGh, TOKEN as GH_TOKEN } from './helpers/fake-gh.js';
 
@@ -204,6 +216,10 @@ function start(
     secrets?: SecretStore;
     readEndpoint?: () => Promise<InferenceEndpoint | null>;
     browserControl?: BrowserControl;
+    baseEnv?: NodeJS.ProcessEnv;
+    traceDir?: string;
+    nativeErrorFile?: () => string | null;
+    probeHostGpu?: () => Promise<{ backend: string; totalMemoryBytes: number; isUnifiedMemory?: boolean } | undefined>;
   } = {},
 ): DashboardRuntime {
   const { agentHome, chatRoot } = seed();
@@ -223,11 +239,14 @@ function start(
     modelsDir: join(base, 'models'),
     agentHome,
     supervisorPath: join(base, 'supervisor.json'),
+    ...(keys.traceDir !== undefined ? { traceDir: keys.traceDir } : {}),
+    ...(keys.nativeErrorFile !== undefined ? { nativeErrorFile: keys.nativeErrorFile } : {}),
+    probeHostGpu: keys.probeHostGpu ?? (async () => undefined),
     chat: {
       tempRoots: [],
       root: chatRoot,
       homeDir: home,
-      baseEnv: { HOME: home, PATH: '/usr/bin:/bin' },
+      baseEnv: keys.baseEnv ?? { HOME: home, PATH: '/usr/bin:/bin' },
       readEndpoint: keys.readEndpoint ?? (async () => endpoint),
       secrets,
     },
@@ -405,6 +424,7 @@ describe('export routes', () => {
         'terminal/cmd-1.log',
         'terminal/cmd-2.log',
         'metrics/turns.json',
+        'metrics/perf_summary.json',
         'metrics/traces.jsonl',
         `subagents/${CHILD_ID}/conversation/updates.jsonl`,
         `subagents/${CHILD_ID}/conversation/transcript.md`,
@@ -445,11 +465,19 @@ describe('export routes', () => {
     const manifest = JSON.parse(files.get('manifest.json')!.toString('utf8')) as {
       files: Array<{ path: string; bytes: number; sha256: string }>;
       redactions: Record<string, number>;
+      omissions: Array<{ path: string; reason: string; bytes?: number; limit?: number }>;
     };
     expect(manifest.files.map((f) => f.path)).not.toContain('README.md');
     expect(manifest.redactions.secret).toBeGreaterThanOrEqual(4);
+    expect(manifest.omissions).toContainEqual(
+      expect.objectContaining({ path: 'terminal/cmd-2.log', reason: 'truncated' }),
+    );
     const readme = files.get('README.md')!.toString('utf8');
     expect(readme).toContain('Read every file before you share this zip.');
+    expect(readme).toContain('## Perf snapshot');
+    expect(readme).toContain('## Omissions');
+    expect(readme).toContain('terminal/cmd-2.log');
+    expect(readme).toContain('metrics/perf_summary.json');
     expect(readme).toContain('keys and tokens the app holds');
     expect(readme).toContain('The checks below cannot find everything.');
     expect(readme).toContain(
@@ -670,10 +698,24 @@ describe('export routes', () => {
         at: new Date(T0 + 50).toISOString(),
         model: 'qwen3.5-27b',
         kind: 'exception',
+        errorCode: null,
         phase: 'prefill',
         endpoint: 'messages',
         dispatch: 'start',
         durationMs: 32,
+        finishReason: null,
+        promptTokens: null,
+        prefillDoneTokens: null,
+        memActiveBytes: null,
+        memPeakBytes: null,
+        concurrency: null,
+        ctxWindow: null,
+        queueMs: null,
+        loadWaitMs: null,
+        waitMs: null,
+        slotMs: null,
+        prepareMs: null,
+        inSession: false,
       },
     ]);
   });
@@ -1073,9 +1115,19 @@ describe('export routes', () => {
         chip: 'Apple M5 Max',
         wiredLimitBytes: 100_000_000_000,
         totalMemBytes: 128_000_000_000,
+        backend: null,
+        gpuName: null,
+        gpuCoreCount: null,
+        appleGpuGen: null,
+        metalNax: null,
+        cudaSmMajor: null,
+        cudaSmMinor: null,
+        isUnifiedMemory: null,
+        mlxVersion: null,
         firstTs: T0 - 4000,
         lastTs: T0 + 500,
         exitTs: null,
+        uptimeMs: null,
       },
     ]);
     expect(rtData.procs[0]).not.toHaveProperty('port');
@@ -2316,6 +2368,22 @@ describe('export routes', () => {
         started_at: iso(T0 + 113_000),
       }),
     );
+    // Also seed a trace inside the rewound span [T0 + 100_000, T0 + 120_000]: must be excluded from traces.jsonl & perf_summary.json!
+    write(
+      join(base, 'traces', '2027-01-15-rewound.jsonl'),
+      `${JSON.stringify({
+        v: 2,
+        traceId: 'trace-rewound-in-span',
+        ts: T0 + 115_000,
+        model: 'qwen3.5-27b',
+        outcome: 'error',
+        errorCode: 'E_REWOUND',
+        durationMs: 2000,
+        clientSession: WORK_ID,
+        clientCall: 'turn',
+        clientTurn: 2,
+      })}\n`,
+    );
     const body = await scan(rt);
     expect(body.subagents).toBe(1);
     expect(JSON.stringify(body.findings)).not.toContain(gone);
@@ -2330,6 +2398,7 @@ describe('export routes', () => {
     const files = zipOf(result.body.path);
     for (const [name, data] of files) {
       expect(data.toString('utf8'), name).not.toContain(gone);
+      expect(data.toString('utf8'), name).not.toContain('trace-rewound-in-span');
       expect(name).not.toContain(rewoundChild);
       expect(name).not.toContain(call);
     }
@@ -2602,6 +2671,1608 @@ describe('export routes', () => {
     expect(updatesOff).not.toContain('pictures/1.jpg');
     expect(updatesOff).toContain('[picture not exported]');
     expect(updatesOff).not.toContain('[image content will be provided separately]');
+  });
+
+  it('exports hardware fingerprint, live extended mem/work/loading/unhealthy/lastLoad, runtime series + deltas, governor redaction, native_errors.log, and perf_summary.json', async () => {
+    const nativeErrPath = join(base, 'native-errors.log');
+    // > 64 KiB native error log with a secret & private path in the tail.
+    const filler = `${'0'.repeat(120)}\n`.repeat(700);
+    write(nativeErrPath, `${filler}FATAL mmap ${home}/models/q/weights.gguf failed for ${USER} key ${EXA_KEY}\n`);
+
+    const rt = start(false, {
+      baseEnv: { HOME: home, PATH: '/usr/bin:/bin', MLX_NATIVE_ERROR_FILE: nativeErrPath },
+      probeHostGpu: async () => ({ backend: 'cuda', totalMemoryBytes: 24 * 1024 ** 3, isUnifiedMemory: false }),
+    });
+    const livePid = process.pid;
+    const procStartedAt = T0 - 30_000;
+    const now = Date.now();
+
+    // Mark /perf-metrics enabled in composer/<id>.json
+    write(
+      join(home, '.mlx-node', 'chat', 'composer', `${WORK_ID}.json`),
+      JSON.stringify({ queue: [], perfMetrics: true }),
+    );
+
+    // Seed session traces: 1 ok perf-metrics trace + 1 session error trace + 1 unrelated global error trace
+    write(
+      join(base, 'traces', '2027-01-15-1.jsonl'),
+      [
+        JSON.stringify({
+          v: 2,
+          traceId: 't-perf-1',
+          ts: T0 + 2_000,
+          pid: livePid,
+          model: 'qwen3.5-27b',
+          modelId: 'qwen3.5-27b',
+          outcome: 'ok',
+          endpoint: 'messages',
+          stream: true,
+          dispatch: 'start',
+          finishReason: 'stop',
+          durationMs: 2_000,
+          ttftMs: 420,
+          prefillMs: 300,
+          prefillTokens: 900,
+          decodeElapsedMs: 1580,
+          decodeTps: 50.6,
+          promptTokens: 900,
+          cachedTokens: 0,
+          outputTokens: 80,
+          memActiveBytes: 18_000_000_000,
+          memPeakBytes: 21_000_000_000,
+          memCacheBytes: 1_000_000_000,
+          pipelinesCreated: 2,
+          clientSession: WORK_ID,
+          clientCall: 'turn',
+          clientTurn: 0,
+          perfMetrics: true,
+          turnConfig: { kvFormat: 'int8', paged: true, modelVariant: '4bit', modelFormat: 'mlx' },
+          itlMs: { samples: 79, mean: 19.5, p50: 18.2, p95: 35.0, p99: 80.0, max: 620, stallsOver500Ms: 1 },
+          ttftPartsMs: { ownPrefill: 300, claimWait: 20, decode: 0, otherPrefill: 0 },
+          profilePhases: [{ name: 'decode_step', totalMs: 1400, avgUsPerToken: 17500, count: 80 }],
+          turnMem: { physFootprint: 22_000_000_000, swapUsed: 128_000_000, diskReadBytesDelta: 4_000_000 },
+          turnGovDelta: {
+            replans: 1,
+            resourceSuspensions: 0,
+            resourceTimeouts: 0,
+            deniedReservations: 0,
+            metalOutOfMemory: 0,
+            publicationsRefused: 0,
+          },
+        }),
+        JSON.stringify({
+          v: 2,
+          traceId: 't-sess-err',
+          ts: T0 + 3_000,
+          pid: livePid,
+          model: 'qwen3.5-27b',
+          outcome: 'error',
+          errorKind: 'exception',
+          errorCode: 'E_CTX_OVERFLOW',
+          failPhase: 'prefill',
+          endpoint: 'messages',
+          dispatch: 'continue',
+          durationMs: 125.4,
+          promptTokens: 4000,
+          prefillDoneTokens: 512,
+          ctxWindow: 131072,
+          concurrency: 2,
+          queueMs: 10.2,
+          slotMs: 15.6,
+          clientSession: WORK_ID,
+          clientCall: 'turn',
+          clientTurn: 1,
+        }),
+        JSON.stringify({
+          v: 2,
+          traceId: 't-global-err',
+          ts: T0 + 9_000,
+          pid: livePid,
+          model: 'other-model',
+          outcome: 'error',
+          errorKind: 'finish_error',
+          errorCode: 'E_OTHER',
+          failPhase: 'decode',
+          durationMs: 40,
+          clientSession: '01b30000-0000-7000-8000-000000009999',
+          clientCall: 'turn',
+          clientTurn: 0,
+        }),
+      ].join('\n') + '\n',
+    );
+
+    // Seed runtime JSONL: proc with hardware cols, load, samples, baseline + in-window sched, baseline + in-window gov with path/secret in decisions[]
+    write(
+      join(base, 'runtime', `2027-01-15-${livePid}.jsonl`),
+      [
+        JSON.stringify({
+          v: 1,
+          k: 'proc',
+          ts: procStartedAt,
+          pid: livePid,
+          startedAt: procStartedAt,
+          host: 'desktop',
+          version: '0.0.31',
+          port: 54321,
+          chip: 'RTX 4090',
+          wiredLimitBytes: 22_000_000_000,
+          totalMemBytes: 64_000_000_000,
+          backend: 'cuda',
+          gpuName: 'NVIDIA GeForce RTX 4090',
+          gpuCoreCount: 128,
+          cudaSmMajor: 8,
+          cudaSmMinor: 9,
+          isUnifiedMemory: false,
+          mlxVersion: '0.26.2',
+        }),
+        JSON.stringify({
+          v: 1,
+          k: 'load',
+          ts: T0 - 15_000,
+          pid: livePid,
+          startedAt: procStartedAt,
+          model: 'qwen3.5-27b',
+          modelType: 'qwen3_5',
+          capability: 'chat',
+          ms: 3500,
+          ok: true,
+        }),
+        // Pre-session baseline sched snapshot
+        JSON.stringify({
+          v: 1,
+          k: 'sched',
+          ts: T0 - 5_000,
+          pid: livePid,
+          startedAt: procStartedAt,
+          model: 'qwen3.5-27b',
+          globalSteps: 100,
+          admitted: 2,
+          completed: 2,
+          preemptions: 1,
+          preemptionsRecompute: 1,
+          preemptionsSsd: 0,
+          admissionDeferredBlocks: 0,
+          admissionDeferredState: 0,
+          rowsAllocEvicted: 0,
+          ssdRestoreBytes: 0,
+          ssdRestoreWaitMs: 0,
+          prefillTokens: 500,
+          prefillMicros: 100_000,
+          replans: 1,
+          turns: 2,
+          occHist: [[1, 100]],
+        }),
+        // In-window sched snapshot (deltas: steps +80, preemptions +2, prefillTokens +900, replans +1, occHist +[[1,60],[2,20]])
+        JSON.stringify({
+          v: 1,
+          k: 'sched',
+          ts: T0 + 3_500,
+          pid: livePid,
+          startedAt: procStartedAt,
+          model: 'qwen3.5-27b',
+          globalSteps: 180,
+          admitted: 4,
+          completed: 3,
+          preemptions: 3,
+          preemptionsRecompute: 2,
+          preemptionsSsd: 1,
+          admissionDeferredBlocks: 1,
+          admissionDeferredState: 0,
+          rowsAllocEvicted: 2,
+          ssdRestoreBytes: 16384,
+          ssdRestoreWaitMs: 120.5,
+          prefillTokens: 1400,
+          prefillMicros: 400_000,
+          replans: 2,
+          turns: 4,
+          occHist: [
+            [1, 160],
+            [2, 20],
+          ],
+        }),
+        // Runtime samples in window
+        JSON.stringify({
+          v: 1,
+          k: 'sample',
+          ts: T0 + 500,
+          pid: livePid,
+          startedAt: procStartedAt,
+          busy: true,
+          health: 'ok',
+          memActive: 17_000_000_000,
+          memPeak: 20_000_000_000,
+          memCache: 1_000_000_000,
+          rss: 21_000_000_000,
+          physFootprint: 20_500_000_000,
+          peakPhysFootprint: 21_500_000_000,
+          swapUsed: 100_000_000,
+          swapTotal: 4_000_000_000,
+          diskReadBytes: 10_000_000,
+          memorystatusLevel: 85,
+          freeVramBytes: 4_500_000_000,
+          dropped: 0,
+          pipelinesCreatedWhileServing: 2,
+        }),
+        JSON.stringify({
+          v: 1,
+          k: 'sample',
+          ts: T0 + 2_500,
+          pid: livePid,
+          startedAt: procStartedAt,
+          busy: true,
+          health: 'ok',
+          memActive: 19_000_000_000,
+          memPeak: 21_500_000_000,
+          memCache: 1_200_000_000,
+          rss: 23_000_000_000,
+          physFootprint: 22_000_000_000,
+          peakPhysFootprint: 22_500_000_000,
+          swapUsed: 200_000_000,
+          swapTotal: 4_000_000_000,
+          diskReadBytes: 25_000_000,
+          memorystatusLevel: 70,
+          freeVramBytes: 2_500_000_000,
+          dropped: 0,
+          pipelinesCreatedWhileServing: 4,
+        }),
+        // Baseline + in-window governor snapshots (with sensitive path & secret in decisions[])
+        JSON.stringify({
+          v: 1,
+          k: 'gov',
+          ts: T0 - 5_000,
+          pid: livePid,
+          startedAt: procStartedAt,
+          pressure: 'normal',
+          hostPressure: 'normal',
+          growthAllowed: true,
+          limitBytes: 22_000_000_000,
+          chargedBytes: 15_000_000_000,
+          headroomBytes: 7_000_000_000,
+          replans: 1,
+          resourceSuspensions: 0,
+          resourceResumptions: 0,
+          resourceTimeouts: 0,
+          capacityExhausted: 0,
+          metalOutOfMemory: 0,
+          publicationsRefused: 0,
+          deniedReservations: 0,
+          decisions: ['steady state'],
+        }),
+        JSON.stringify({
+          v: 1,
+          k: 'gov',
+          ts: T0 + 2_500,
+          pid: livePid,
+          startedAt: procStartedAt,
+          pressure: 'warning',
+          hostPressure: 'normal',
+          growthAllowed: false,
+          limitBytes: 22_000_000_000,
+          chargedBytes: 21_000_000_000,
+          headroomBytes: 1_000_000_000,
+          replans: 2,
+          resourceSuspensions: 1,
+          resourceResumptions: 1,
+          resourceTimeouts: 0,
+          capacityExhausted: 0,
+          metalOutOfMemory: 0,
+          publicationsRefused: 1,
+          deniedReservations: 2,
+          decodeGapMs: { p50: 18, p99: 80, max: 620 },
+          decisions: [`refused publish ${home}/state/file.bin /Volumes/ClientX/a key ${EXA_KEY}`],
+        }),
+      ].join('\n') + '\n',
+    );
+
+    // Seed live heartbeat with hardware fingerprint, extended mem, work.ms, loading, unhealthyModels, lastLoad
+    write(
+      join(base, 'runtime', `live-${livePid}.json`),
+      JSON.stringify({
+        v: 3,
+        pid: livePid,
+        startedAt: procStartedAt,
+        ts: now,
+        intervalMs: 1000,
+        host: 'desktop',
+        version: '0.0.31',
+        port: 54321,
+        backend: 'cuda',
+        gpuName: 'NVIDIA GeForce RTX 4090',
+        gpuCoreCount: 128,
+        cudaSmMajor: 8,
+        cudaSmMinor: 9,
+        isUnifiedMemory: false,
+        mlxVersion: '0.26.2',
+        formFactor: 'desktop',
+        persistPagedCache: true,
+        coldCapture: null,
+        health: 'degraded',
+        mem: {
+          active: 19_000_000_000,
+          peak: 21_500_000_000,
+          cache: 1_000_000_000,
+          wiredLimit: 22_000_000_000,
+          rss: 23_000_000_000,
+          physFootprint: 22_000_000_000,
+          peakPhysFootprint: 22_500_000_000,
+          swapUsed: 200_000_000,
+          swapTotal: 4_000_000_000,
+          diskReadBytes: 25_000_000,
+          memorystatusLevel: 70,
+          freeVramBytes: 2_500_000_000,
+        },
+        governor: null,
+        unhealthyModels: [{ name: 'bad-model', reason: `panic reading ${home}/weights.bin key ${EXA_KEY}` }],
+        lastLoad: {
+          label: 'bad-model',
+          startedAt: now - 2000,
+          finishedAt: now - 1000,
+          ok: false,
+          error: `open /Volumes/ClientX/bad.gguf failed for ${USER}`,
+        },
+        work: { ms: { loading: 3500, waiting: 20, prepare: 80, prefill: 300, decode: 1580, running: 0 } },
+        rates: { windowMs: 10_000, outputTps: 50.6, prefillTps: 3000 },
+        loading: [{ model: 'warming-model', startedAt: now - 500, phase: 'weights', stepsDone: 3, steps: 10 }],
+        counters: { ok: 1, error: 1, cancelled: 0, outputTokens: 80, loads: 1, rejected: 0 },
+        models: [],
+        turns: [
+          {
+            traceId: 'SECRET-LIVE-TURN',
+            model: 'qwen3.5-27b',
+            modelId: 'qwen3.5-27b',
+            ctxWindow: 131072,
+            startedAt: now - 100,
+            stream: true,
+            dispatch: 'start',
+            phase: 'decode',
+            waitMs: 1,
+            slotMs: 0,
+            slotReason: null,
+            prepareMs: 5,
+            prefillElapsedMs: 10,
+            decodeElapsedMs: 50,
+            promptTokens: 10,
+            cachedTokens: 0,
+            prefillTotal: 10,
+            prefillDone: 10,
+            generatedTokens: 5,
+            clientSession: 'other-session-id',
+          },
+        ],
+      }),
+    );
+
+    const body = await scan(rt);
+    const result = await save(rt, {
+      snapshot: body.snapshot,
+      contents: ['metrics', 'trace', 'setup', 'subagents'],
+      keep: [],
+      extra: [],
+      check: null,
+    });
+    if (!result.ok) throw new Error(result.code);
+    const files = zipOf(result.body.path);
+
+    // Zero secret/path leaks across EVERY exported file!
+    const allText = [...files.values()].map((b) => b.toString('utf8')).join('\n');
+    for (const secret of [EXA_KEY, home, USER, '/Volumes/ClientX', 'SECRET-LIVE-TURN', '54321', 'source_file']) {
+      expect(allText).not.toContain(secret);
+    }
+
+    // 1. setup.json hardware, perfMetrics, rich live process, prioritized recentErrors, sched delta
+    const setup = JSON.parse(files.get('setup.json')!.toString('utf8')) as Record<string, any>;
+    expect(setup.hardware).toMatchObject({
+      gpu: {
+        backend: 'cuda',
+        name: 'NVIDIA GeForce RTX 4090',
+        coreCount: 128,
+        cudaSm: '8.9',
+        totalMemoryBytes: 24 * 1024 ** 3,
+        freeMemoryBytes: 2_500_000_000,
+        isUnifiedMemory: false,
+        mlxVersion: '0.26.2',
+      },
+    });
+    expect(typeof setup.hardware.diskFreeBytes === 'number' || setup.hardware.diskFreeBytes === null).toBe(true);
+    expect(setup.session.perfMetrics).toEqual({ enabled: true, tracedPerfTurns: 1 });
+    expect(setup.engine.processes[0]).toMatchObject({
+      backend: 'cuda',
+      gpuName: 'NVIDIA GeForce RTX 4090',
+      cudaSmMajor: 8,
+      cudaSmMinor: 9,
+      mem: {
+        physFootprint: 22_000_000_000,
+        peakPhysFootprint: 22_500_000_000,
+        swapUsed: 200_000_000,
+        freeVramBytes: 2_500_000_000,
+      },
+      work: { ms: { loading: 3500, waiting: 20, prepare: 80, prefill: 300, decode: 1580, running: 0 } },
+      loading: [{ model: 'warming-model', phase: 'weights', stepsDone: 3, steps: 10 }],
+    });
+    expect(setup.engine.processes[0].unhealthyModels[0].reason).not.toContain(EXA_KEY);
+    expect(setup.engine.processes[0].lastLoad.error).not.toContain('ClientX');
+    expect(setup.engine.processes[0]).not.toHaveProperty('turns');
+    expect(setup.engine.processes[0]).not.toHaveProperty('port');
+
+    // Session error comes FIRST with inSession: true, then global error with inSession: false
+    expect(setup.engine.recentErrors[0]).toMatchObject({
+      model: 'qwen3.5-27b',
+      errorCode: 'E_CTX_OVERFLOW',
+      promptTokens: 4000,
+      prefillDoneTokens: 512,
+      concurrency: 2,
+      ctxWindow: 131072,
+      inSession: true,
+    });
+    expect(setup.engine.recentErrors[1]).toMatchObject({
+      model: 'other-model',
+      errorCode: 'E_OTHER',
+      inSession: false,
+    });
+
+    // Sched delta in setup.json
+    expect(setup.engine.runtime.sched[0]).toMatchObject({
+      prefillTokens: 1400,
+      prefillMicros: 400_000,
+      replans: 2,
+      delta: {
+        baselineTs: T0 - 5_000,
+        globalSteps: 80,
+        preemptions: 2,
+        preemptionsRecompute: 1,
+        preemptionsSsd: 1,
+        admissionDeferredBlocks: 1,
+        rowsAllocEvicted: 2,
+        ssdRestoreBytes: 16384,
+        ssdRestoreWaitMs: 120.5,
+        prefillTokens: 900,
+        prefillMicros: 300_000,
+        replans: 1,
+        turns: 2,
+        occHistDelta: [
+          [1, 60],
+          [2, 20],
+        ],
+      },
+    });
+
+    // 2. runtime_samples.jsonl, runtime_sched.jsonl, runtime_governor.jsonl
+    const sampleLines = files.get('metrics/runtime_samples.jsonl')!.toString('utf8').trimEnd().split('\n');
+    expect(sampleLines).toHaveLength(2);
+    expect(JSON.parse(sampleLines[0]!)).toMatchObject({
+      phys_footprint: 20_500_000_000,
+      free_vram_bytes: 4_500_000_000,
+      pipelines_created_while_serving: 2,
+    });
+
+    const schedLines = files.get('metrics/runtime_sched.jsonl')!.toString('utf8').trimEnd().split('\n');
+    expect(schedLines).toHaveLength(2);
+    expect(JSON.parse(schedLines[0]!).ts).toBe(T0 - 5_000);
+    expect(JSON.parse(schedLines[1]!).ts).toBe(T0 + 3_500);
+
+    const govLines = files.get('metrics/runtime_governor.jsonl')!.toString('utf8').trimEnd().split('\n');
+    expect(govLines).toHaveLength(2);
+    const govEnd = JSON.parse(govLines[1]!) as { pressure: string; decodeGapMs: { max: number }; decisions: string[] };
+    expect(govEnd.pressure).toBe('warning');
+    expect(govEnd.decodeGapMs.max).toBe(620);
+    expect(govEnd.decisions[0]).toContain('~/state/file.bin');
+    expect(govEnd.decisions[0]).toContain('[secret_');
+
+    // 3. engine/native_errors.log present, redacted, and recorded in manifest.omissions
+    const nativeErr = files.get('engine/native_errors.log')!.toString('utf8');
+    expect(nativeErr).toContain('FATAL mmap ~/models/q/weights.gguf failed');
+    expect(nativeErr).toContain('[secret_');
+    const manifest = JSON.parse(files.get('manifest.json')!.toString('utf8')) as {
+      omissions: Array<{ path: string; reason: string }>;
+    };
+    expect(manifest.omissions).toContainEqual(
+      expect.objectContaining({ path: 'engine/native_errors.log', reason: 'truncated' }),
+    );
+
+    // 4. metrics/perf_summary.json
+    const perfSummary = JSON.parse(files.get('metrics/perf_summary.json')!.toString('utf8')) as Record<string, any>;
+    expect(perfSummary.session.perfMetricsEnabled).toBe(true);
+    expect(perfSummary.session.tracedPerfTurns).toBe(1);
+    expect(perfSummary.rollup.memory.minFreeVramBytes).toBe(2_500_000_000);
+    expect(perfSummary.rollup.memory.swapDeltaBytes).toBe(100_000_000);
+    expect(perfSummary.rollup.schedulerAndGovernor.preemptions).toBe(2);
+    expect(perfSummary.rollup.schedulerAndGovernor.resourceSuspensions).toBe(1);
+    expect(perfSummary.rollup.schedulerAndGovernor.pipelinesCreated).toBe(2);
+    const anomalyKinds = new Set((perfSummary.anomalies as Array<{ kind: string }>).map((a) => a.kind));
+    expect(anomalyKinds.has('decode_stalls')).toBe(true);
+    expect(anomalyKinds.has('memory_pressure')).toBe(true);
+    expect(anomalyKinds.has('scheduler_contention')).toBe(true);
+    expect(anomalyKinds.has('pipeline_compile_while_serving')).toBe(true);
+    expect(anomalyKinds.has('turn_errors')).toBe(true);
+  });
+
+  it('emits engine: offline when live is null but SQLite has runtime history, and engine: null when both are empty', async () => {
+    const { agentHome, chatRoot } = seed();
+    const db = openDashboardDb(':memory:');
+    try {
+      const agentSessions = new AgentSessionsReader({ agentHome });
+      const chatSessions = new AgentSessionsReader({ agentHome: join(chatRoot, 'chat-agent'), origin: 'chat' });
+      const emptyHost = {
+        needles: [],
+        keysComplete: true,
+        names: { home, user: USER, host: HOST },
+        setup: {
+          portato: '0.0.31',
+          platform: 'darwin',
+          release: '25.0.0',
+          arch: 'arm64',
+          chip: 'Apple M4',
+          memoryBytes: 64 * 1024 ** 3,
+          agent: null,
+          models: [],
+        },
+        engine: null,
+      };
+      // Both live=null AND SQLite completely empty -> engine: null
+      const snapEmpty = takeSnapshot(
+        { agentSessions, chatSessions, dash: db, workIds: new Set([WORK_ID]) },
+        WORK_ID,
+        emptyHost,
+      )!;
+      const setupEmpty = JSON.parse(snapEmpty.files.find((f) => f.path === 'setup.json')!.raw) as { engine: unknown };
+      expect(setupEmpty.engine).toBeNull();
+
+      // Now ingest historical runtime records into SQLite while live is still null -> engine.status === 'offline'
+      const rtDir = join(base, 'offline-rt');
+      write(
+        join(rtDir, '2027-01-15-999.jsonl'),
+        `${JSON.stringify({ v: 1, k: 'proc', ts: T0, pid: 999, startedAt: T0 - 1000, host: 'serve', version: '0.0.31' })}\n${JSON.stringify({ v: 1, k: 'load', ts: T0 + 1, pid: 999, startedAt: T0 - 1000, model: 'qwen3.5-27b', capability: 'chat', ms: 1000, ok: true })}\n`,
+      );
+      await ingestRuntime(db, rtDir);
+      const snapOffline = takeSnapshot(
+        { agentSessions, chatSessions, dash: db, workIds: new Set([WORK_ID]) },
+        WORK_ID,
+        emptyHost,
+      )!;
+      const setupOffline = JSON.parse(snapOffline.files.find((f) => f.path === 'setup.json')!.raw) as {
+        engine: { status: string; processes: unknown[]; runtime: { procs: unknown[] } };
+      };
+      expect(setupOffline.engine.status).toBe('offline');
+      expect(setupOffline.engine.processes).toEqual([]);
+      expect(setupOffline.engine.runtime.procs).toHaveLength(1);
+    } finally {
+      db.close();
+    }
+  });
+
+  it('never reintroduces redacted model, chip, or GPU strings in README.md or any archive entry', async () => {
+    const rt = start(false);
+    const livePid = process.pid;
+    const procStartedAt = T0 - 20_000;
+    const extraCodename = 'ProjectFalconSecret';
+    const sensitiveModel = `/Volumes/ClientX/models/${extraCodename}-${EXA_KEY}`;
+    const sensitiveGpu = `RTX-Custom-${extraCodename}-for-${USER}`;
+    const sensitiveChip = `Apple M9 ${extraCodename}`;
+
+    // Overwrite root session summary with sensitive model label.
+    const agentHome = join(home, '.mlx-agent');
+    const cwd = join(home, 'work', 'proj');
+    const dir = sessionDir(agentHome, cwd, WORK_ID);
+    write(join(dir, 'summary.json'), summary(WORK_ID, cwd, { current_model_id: sensitiveModel }));
+
+    // Seed trace + runtime proc carrying sensitive model, chip, and GPU names.
+    write(
+      join(base, 'traces', '2027-01-15-1.jsonl'),
+      `${JSON.stringify({
+        v: 2,
+        traceId: 't-redacted-1',
+        ts: T0 + 1_000,
+        pid: livePid,
+        model: sensitiveModel,
+        modelId: sensitiveModel,
+        outcome: 'ok',
+        finishReason: 'stop',
+        durationMs: 1_000,
+        promptTokens: 500,
+        outputTokens: 50,
+        clientSession: WORK_ID,
+        clientCall: 'turn',
+        clientTurn: 0,
+      })}\n`,
+    );
+    write(
+      join(base, 'runtime', `2027-01-15-${livePid}.jsonl`),
+      `${JSON.stringify({
+        v: 1,
+        k: 'proc',
+        ts: procStartedAt,
+        pid: livePid,
+        startedAt: procStartedAt,
+        host: 'desktop',
+        version: '0.0.31',
+        chip: sensitiveChip,
+        backend: 'metal',
+        gpuName: sensitiveGpu,
+        gpuCoreCount: 40,
+      })}\n`,
+    );
+
+    const body = await scan(rt);
+    const result = await save(rt, {
+      snapshot: body.snapshot,
+      contents: ['metrics', 'setup'],
+      keep: [],
+      extra: [{ text: extraCodename, kind: 'codename' }],
+      check: null,
+    });
+    if (!result.ok) throw new Error(result.code);
+    const files = zipOf(result.body.path);
+    const readme = files.get('README.md')!.toString('utf8');
+    expect(readme).toContain('## Perf snapshot');
+    expect(readme).toContain('[codename_');
+
+    // Assert zero leaks across EVERY file in the archive, including README.md!
+    for (const [name, data] of files) {
+      const text = data.toString('utf8');
+      for (const secret of [extraCodename, EXA_KEY, '/Volumes/ClientX', USER, home, sensitiveModel, sensitiveGpu]) {
+        expect(text, `leak of ${secret} in ${name}`).not.toContain(secret);
+      }
+    }
+  });
+
+  it('excludes all subagent data from perf_summary.json, README.md, manifest.json, and setup.json when subagents is unchecked', async () => {
+    const rt = start(false);
+    const livePid = process.pid;
+    const procStartedAt = T0 - 20_000;
+    const childOnlyModel = 'child-exclusive-model-99b';
+    const childTraceId = 'trace-child-exclusive-777';
+    const childErrTraceId = 'trace-child-error-888';
+
+    // Give child its own distinct model in summary.json & updates.jsonl.
+    const agentHome = join(home, '.mlx-agent');
+    const childCwd = join(agentHome, 'worktrees', 'proj', `subagent-${CHILD_ID}`);
+    const childDir = sessionDir(agentHome, childCwd, CHILD_ID);
+    write(
+      join(childDir, 'summary.json'),
+      summary(CHILD_ID, childCwd, {
+        session_kind: 'subagent',
+        parent_session_id: WORK_ID,
+        current_model_id: childOnlyModel,
+      }),
+    );
+
+    // Seed root trace + child trace (with perf_metrics=1) + child error trace.
+    write(
+      join(base, 'traces', '2027-01-15-1.jsonl'),
+      [
+        JSON.stringify({
+          v: 2,
+          traceId: 'trace-root-only-1',
+          ts: T0 + 1_000,
+          pid: livePid,
+          model: 'qwen3.5-27b',
+          modelId: 'qwen3.5-27b',
+          outcome: 'ok',
+          finishReason: 'stop',
+          durationMs: 1_000,
+          promptTokens: 900,
+          outputTokens: 60,
+          clientSession: WORK_ID,
+          clientCall: 'turn',
+          clientTurn: 0,
+        }),
+        JSON.stringify({
+          v: 2,
+          traceId: childTraceId,
+          ts: T0 + 5_000,
+          pid: livePid,
+          model: childOnlyModel,
+          modelId: childOnlyModel,
+          outcome: 'ok',
+          finishReason: 'stop',
+          durationMs: 2_500,
+          promptTokens: 1500,
+          outputTokens: 120,
+          perfMetrics: true,
+          clientSession: CHILD_ID,
+          clientCall: 'turn',
+          clientTurn: 0,
+        }),
+        JSON.stringify({
+          v: 2,
+          traceId: childErrTraceId,
+          ts: T0 + 6_000,
+          pid: livePid,
+          model: childOnlyModel,
+          outcome: 'error',
+          errorKind: 'exception',
+          errorCode: 'E_CHILD_ONLY',
+          failPhase: 'decode',
+          durationMs: 50,
+          clientSession: CHILD_ID,
+          clientCall: 'turn',
+          clientTurn: 1,
+        }),
+      ].join('\n') + '\n',
+    );
+
+    // Seed runtime proc + loads + sched for both root model and child-only model.
+    write(
+      join(base, 'runtime', `2027-01-15-${livePid}.jsonl`),
+      [
+        JSON.stringify({
+          v: 1,
+          k: 'proc',
+          ts: procStartedAt,
+          pid: livePid,
+          startedAt: procStartedAt,
+          host: 'desktop',
+          version: '0.0.31',
+        }),
+        JSON.stringify({
+          v: 1,
+          k: 'load',
+          ts: T0 - 10_000,
+          pid: livePid,
+          startedAt: procStartedAt,
+          model: 'qwen3.5-27b',
+          capability: 'chat',
+          ms: 1000,
+          ok: true,
+        }),
+        JSON.stringify({
+          v: 1,
+          k: 'load',
+          ts: T0 - 9_000,
+          pid: livePid,
+          startedAt: procStartedAt,
+          model: childOnlyModel,
+          capability: 'chat',
+          ms: 1200,
+          ok: true,
+        }),
+        JSON.stringify({
+          v: 1,
+          k: 'sched',
+          ts: T0 + 1_200,
+          pid: livePid,
+          startedAt: procStartedAt,
+          model: 'qwen3.5-27b',
+          globalSteps: 50,
+          turns: 1,
+        }),
+        JSON.stringify({
+          v: 1,
+          k: 'sched',
+          ts: T0 + 5_500,
+          pid: livePid,
+          startedAt: procStartedAt,
+          model: childOnlyModel,
+          globalSteps: 99,
+          turns: 2,
+        }),
+      ].join('\n') + '\n',
+    );
+
+    const body = await scan(rt);
+    expect(body.subagents).toBe(1);
+
+    // Save WITHOUT 'subagents'.
+    const rootOnlySave = await save(rt, {
+      snapshot: body.snapshot,
+      contents: ['conversation', 'metrics', 'trace', 'setup'],
+      keep: [],
+      extra: [],
+      check: null,
+    });
+    if (!rootOnlySave.ok) throw new Error(rootOnlySave.code);
+    const rootFiles = zipOf(rootOnlySave.body.path);
+
+    // Zero child session IDs, child trace IDs, child model names, or child error codes anywhere in the zip!
+    for (const [name, data] of rootFiles) {
+      const text = data.toString('utf8');
+      for (const leak of [CHILD_ID, childTraceId, childErrTraceId, childOnlyModel, 'E_CHILD_ONLY']) {
+        expect(text, `subagent leak (${leak}) in ${name}`).not.toContain(leak);
+      }
+    }
+    const rootPerf = JSON.parse(rootFiles.get('metrics/perf_summary.json')!.toString('utf8')) as {
+      session: { subagentCount: number; tracedPerfTurns: number };
+      rollup: { tokens: { promptTokens: number; outputTokens: number } };
+      turns: Array<{ traceId: string; isSubagent: boolean }>;
+    };
+    expect(rootPerf.session.subagentCount).toBe(0);
+    expect(rootPerf.session.tracedPerfTurns).toBe(0);
+    expect(rootPerf.turns).toHaveLength(1);
+    expect(rootPerf.turns[0]!.traceId).toBe('trace-root-only-1');
+    expect(rootPerf.turns[0]!.isSubagent).toBe(false);
+    expect(rootPerf.rollup.tokens.promptTokens).toBe(900);
+    expect(rootPerf.rollup.tokens.outputTokens).toBe(60);
+
+    const rootReadme = rootFiles.get('README.md')!.toString('utf8');
+    expect(rootReadme).toContain('0 subagent(s)');
+
+    const rootSetup = JSON.parse(rootFiles.get('setup.json')!.toString('utf8')) as {
+      session: { perfMetrics: { tracedPerfTurns: number } };
+      engine: {
+        recentErrors: unknown[];
+        runtime: { loads: Array<{ model: string }>; sched: Array<{ model: string }> };
+      };
+    };
+    expect(rootSetup.session.perfMetrics.tracedPerfTurns).toBe(0);
+    expect(rootSetup.engine.recentErrors).toEqual([]);
+    expect(rootSetup.engine.runtime.loads.map((l) => l.model)).toEqual(['qwen3.5-27b']);
+    expect(rootSetup.engine.runtime.sched.map((s) => s.model)).toEqual(['qwen3.5-27b']);
+
+    // Saving the same snapshot WITH 'subagents' DOES include child data.
+    const withSubSave = await save(rt, {
+      snapshot: body.snapshot,
+      contents: ['metrics', 'subagents', 'setup'],
+      keep: [],
+      extra: [],
+      check: null,
+    });
+    if (!withSubSave.ok) throw new Error(withSubSave.code);
+    const withSubFiles = zipOf(withSubSave.body.path);
+    const fullPerf = JSON.parse(withSubFiles.get('metrics/perf_summary.json')!.toString('utf8')) as {
+      session: { subagentCount: number };
+      turns: Array<{ traceId: string; isSubagent: boolean }>;
+    };
+    expect(fullPerf.session.subagentCount).toBe(1);
+    expect(fullPerf.turns.some((t) => t.isSubagent && t.traceId === childTraceId)).toBe(true);
+  });
+
+  it('caps > 512 runtime_gov and runtime_sched rows via bounded SQL while preserving baseline-to-latest deltas and manifest omissions', async () => {
+    const rt = start(false);
+    const livePid = process.pid;
+    const procStartedAt = T0 - 60_000;
+
+    write(
+      join(base, 'traces', '2027-01-15-1.jsonl'),
+      `${JSON.stringify({
+        v: 2,
+        traceId: 't-long-session',
+        ts: T0 + 10_000,
+        pid: livePid,
+        model: 'qwen3.5-27b',
+        modelId: 'qwen3.5-27b',
+        outcome: 'ok',
+        finishReason: 'stop',
+        durationMs: 10_000, // [T0, T0 + 10_000]
+        promptTokens: 1000,
+        outputTokens: 100,
+        clientSession: WORK_ID,
+        clientCall: 'turn',
+        clientTurn: 0,
+      })}\n`,
+    );
+
+    const runtimeLines: string[] = [
+      JSON.stringify({
+        v: 1,
+        k: 'proc',
+        ts: procStartedAt,
+        pid: livePid,
+        startedAt: procStartedAt,
+        host: 'desktop',
+        version: '0.0.31',
+      }),
+      JSON.stringify({
+        v: 1,
+        k: 'load',
+        ts: T0 - 20_000,
+        pid: livePid,
+        startedAt: procStartedAt,
+        model: 'qwen3.5-27b',
+        capability: 'chat',
+        ms: 1500,
+        ok: true,
+      }),
+      // Baseline sched snapshot (ts <= T0)
+      JSON.stringify({
+        v: 1,
+        k: 'sched',
+        ts: T0 - 5_000,
+        pid: livePid,
+        startedAt: procStartedAt,
+        model: 'qwen3.5-27b',
+        globalSteps: 100,
+        admitted: 1,
+        completed: 1,
+        preemptions: 1,
+        preemptionsRecompute: 1,
+        preemptionsSsd: 0,
+        admissionDeferredBlocks: 0,
+        admissionDeferredState: 0,
+        rowsAllocEvicted: 0,
+        ssdRestoreBytes: 0,
+        ssdRestoreWaitMs: 0,
+        prefillTokens: 200,
+        prefillMicros: 50_000,
+        replans: 10,
+        turns: 1,
+        occHist: [[1, 100]],
+      }),
+      // Baseline gov snapshot (ts <= T0)
+      JSON.stringify({
+        v: 1,
+        k: 'gov',
+        ts: T0 - 5_000,
+        pid: livePid,
+        startedAt: procStartedAt,
+        pressure: 'normal',
+        hostPressure: 'normal',
+        growthAllowed: true,
+        limitBytes: 22_000_000_000,
+        chargedBytes: 10_000_000_000,
+        headroomBytes: 12_000_000_000,
+        replans: 10,
+        resourceSuspensions: 0,
+        resourceResumptions: 0,
+        resourceTimeouts: 0,
+        capacityExhausted: 0,
+        metalOutOfMemory: 0,
+        publicationsRefused: 0,
+        deniedReservations: 0,
+      }),
+    ];
+
+    // Emit 600 in-window sched rows and 600 in-window gov rows (OOM & final counters happen AFTER row 512!).
+    for (let i = 1; i <= 600; i++) {
+      const ts = T0 + i * 10;
+      const lateBump = i >= 590 ? 1 : 0;
+      const finalSteps = 100 + i;
+      const finalPreemptions = 1 + (i >= 590 ? 5 : 0);
+      runtimeLines.push(
+        JSON.stringify({
+          v: 1,
+          k: 'sched',
+          ts,
+          pid: livePid,
+          startedAt: procStartedAt,
+          model: 'qwen3.5-27b',
+          globalSteps: finalSteps,
+          admitted: 1 + (i === 600 ? 3 : 1),
+          completed: 1 + (i === 600 ? 3 : 1),
+          preemptions: finalPreemptions,
+          preemptionsRecompute: finalPreemptions,
+          preemptionsSsd: 0,
+          admissionDeferredBlocks: 0,
+          admissionDeferredState: 0,
+          rowsAllocEvicted: 0,
+          ssdRestoreBytes: 0,
+          ssdRestoreWaitMs: 0,
+          prefillTokens: 200 + i * 2,
+          prefillMicros: 50_000 + i * 100,
+          replans: 10 + (i === 600 ? 15 : Math.min(2, i)),
+          turns: 1 + (i === 600 ? 1 : 0),
+          occHist: [[1, finalSteps]],
+        }),
+      );
+      runtimeLines.push(
+        JSON.stringify({
+          v: 1,
+          k: 'gov',
+          ts,
+          pid: livePid,
+          startedAt: procStartedAt,
+          pressure: lateBump > 0 ? 'critical' : 'normal',
+          hostPressure: 'normal',
+          growthAllowed: lateBump === 0,
+          limitBytes: 22_000_000_000,
+          chargedBytes: 15_000_000_000,
+          headroomBytes: 7_000_000_000,
+          replans: 10 + (i === 600 ? 15 : Math.min(2, i)),
+          resourceSuspensions: lateBump ? 2 : 0,
+          resourceResumptions: lateBump ? 2 : 0,
+          resourceTimeouts: 0,
+          capacityExhausted: 0,
+          metalOutOfMemory: lateBump,
+          publicationsRefused: lateBump ? 3 : 0,
+          deniedReservations: lateBump ? 4 : 0,
+        }),
+      );
+    }
+
+    write(join(base, 'runtime', `2027-01-15-${livePid}.jsonl`), `${runtimeLines.join('\n')}\n`);
+
+    const body = await scan(rt);
+    const result = await save(rt, {
+      snapshot: body.snapshot,
+      contents: ['metrics', 'setup'],
+      keep: [],
+      extra: [],
+      check: null,
+    });
+    if (!result.ok) throw new Error(result.code);
+    const files = zipOf(result.body.path);
+
+    // 1. Both series are capped at exactly 512 rows, keeping baseline first and latest endpoint last!
+    const govLines = files.get('metrics/runtime_governor.jsonl')!.toString('utf8').trimEnd().split('\n');
+    expect(govLines).toHaveLength(512);
+    expect(JSON.parse(govLines[0]!).ts).toBe(T0 - 5_000);
+    expect(JSON.parse(govLines[511]!).ts).toBe(T0 + 6_000);
+
+    const schedLines = files.get('metrics/runtime_sched.jsonl')!.toString('utf8').trimEnd().split('\n');
+    expect(schedLines).toHaveLength(512);
+    expect(JSON.parse(schedLines[0]!).ts).toBe(T0 - 5_000);
+    expect(JSON.parse(schedLines[511]!).ts).toBe(T0 + 6_000);
+
+    // 2. Omissions recorded in manifest.json
+    const manifest = JSON.parse(files.get('manifest.json')!.toString('utf8')) as {
+      omissions: Array<{ path: string; reason: string; limit?: number }>;
+    };
+    expect(manifest.omissions).toContainEqual(
+      expect.objectContaining({ path: 'metrics/runtime_governor.jsonl', reason: 'row_limit', limit: 512 }),
+    );
+    expect(manifest.omissions).toContainEqual(
+      expect.objectContaining({ path: 'metrics/runtime_sched.jsonl', reason: 'row_limit', limit: 512 }),
+    );
+
+    // 3. Exact baseline-to-latest deltas computed despite middle-row truncation!
+    const setup = JSON.parse(files.get('setup.json')!.toString('utf8')) as {
+      engine: { runtime: { sched: Array<{ delta: { globalSteps: number; preemptions: number; replans: number } }> } };
+    };
+    expect(setup.engine.runtime.sched[0]!.delta).toMatchObject({
+      globalSteps: 600,
+      preemptions: 5,
+      replans: 15,
+    });
+
+    const perfSummary = JSON.parse(files.get('metrics/perf_summary.json')!.toString('utf8')) as {
+      rollup: {
+        schedulerAndGovernor: {
+          preemptions: number;
+          replans: number;
+          resourceSuspensions: number;
+          metalOutOfMemory: number;
+          publicationsRefused: number;
+          deniedReservations: number;
+        };
+      };
+    };
+    expect(perfSummary.rollup.schedulerAndGovernor).toMatchObject({
+      preemptions: 5,
+      replans: 15,
+      resourceSuspensions: 2,
+      metalOutOfMemory: 1,
+      publicationsRefused: 3,
+      deniedReservations: 4,
+    });
+  });
+
+  it('uses safe archive workflow filenames and redacts omission paths in both manifest.json and README.md', async () => {
+    const rt = start(false);
+    const agentHome = join(home, '.mlx-agent');
+    const cwd = join(home, 'work', 'proj');
+    const dir = sessionDir(agentHome, cwd, WORK_ID);
+    const extraNeedle = 'ProjectAurora';
+    const normalRunId = `run-1 ${extraNeedle} ${EXA_KEY}`;
+    const oversizedRunId = `run-2 ${extraNeedle} ${EXA_KEY}`;
+
+    write(
+      join(dir, 'workflows', normalRunId, 'state.json'),
+      JSON.stringify({ status: 'completed', note: `for ${extraNeedle}` }),
+    );
+    const oversizedPath = join(dir, 'workflows', oversizedRunId, 'state.json');
+    write(oversizedPath, '');
+    truncateSync(oversizedPath, 64 * 1024 * 1024 + 1);
+
+    const body = await scan(rt);
+    const result = await save(rt, {
+      snapshot: body.snapshot,
+      contents: ['agent'],
+      keep: [],
+      extra: [{ text: extraNeedle, kind: 'codename' }],
+      check: null,
+    });
+    if (!result.ok) throw new Error(result.code);
+    const files = zipOf(result.body.path);
+
+    // 1. Safe archive entry names only: normal workflow included as workflow-1.json, oversized omitted as workflow-2.json.
+    const entryNames = [...files.keys()];
+    expect(entryNames).toContain('agent/workflows/workflow-1.json');
+    expect(entryNames).not.toContain('agent/workflows/workflow-2.json');
+
+    // 2. Neither the secret nor the extra needle appears in ANY ZIP entry name, manifest.json, README.md, or file content!
+    for (const name of entryNames) {
+      expect(name, `entry name leaked needle`).not.toContain(extraNeedle);
+      expect(name, `entry name leaked EXA_KEY`).not.toContain(EXA_KEY);
+      const text = files.get(name)!.toString('utf8');
+      expect(text, `file content leaked needle in ${name}`).not.toContain(extraNeedle);
+      expect(text, `file content leaked EXA_KEY in ${name}`).not.toContain(EXA_KEY);
+    }
+
+    // 3. Normal workflow preserved runId inside JSON (and redacted it!).
+    const wf1 = JSON.parse(files.get('agent/workflows/workflow-1.json')!.toString('utf8')) as {
+      runId?: string;
+      status: string;
+      note?: string;
+    };
+    expect(wf1.status).toBe('completed');
+    expect(wf1.runId).toBeDefined();
+    expect(wf1.runId).toContain('[secret_');
+    expect(wf1.note).toContain('[codename_');
+
+    // 4. Oversized workflow recorded under its safe archive path in BOTH manifest.json and README.md.
+    const manifest = JSON.parse(files.get('manifest.json')!.toString('utf8')) as {
+      omissions: Array<{ path: string; reason: string }>;
+    };
+    expect(manifest.omissions).toContainEqual(
+      expect.objectContaining({ path: 'agent/workflows/workflow-2.json', reason: 'file_too_large' }),
+    );
+    const readmeText = files.get('README.md')!.toString('utf8');
+    expect(readmeText).toContain('agent/workflows/workflow-2.json');
+  });
+
+  it('excludes child-only live models, lastLoad, gov scheduler entries, and shared-proc gov decisions when subagents is unchecked', async () => {
+    const rt = start(false);
+    const livePid = process.pid;
+    const now = Date.now();
+    const procStartedAt = T0 - 20_000;
+    const childSecretModel = 'child-secret-model';
+    const childDecisionText = 'evicted child-secret-model kv cache for child turn';
+
+    const agentHome = join(home, '.mlx-agent');
+    const childCwd = join(agentHome, 'worktrees', 'proj', `subagent-${CHILD_ID}`);
+    const childDir = sessionDir(agentHome, childCwd, CHILD_ID);
+    write(
+      join(childDir, 'summary.json'),
+      summary(CHILD_ID, childCwd, {
+        session_kind: 'subagent',
+        parent_session_id: WORK_ID,
+        current_model_id: childSecretModel,
+      }),
+    );
+
+    write(
+      join(base, 'traces', '2027-01-15-1.jsonl'),
+      [
+        JSON.stringify({
+          v: 2,
+          traceId: 'trace-root-shared-proc',
+          ts: T0 + 1_000,
+          pid: livePid,
+          model: 'qwen3.5-27b',
+          modelId: 'qwen3.5-27b',
+          outcome: 'ok',
+          finishReason: 'stop',
+          durationMs: 1_000,
+          promptTokens: 800,
+          outputTokens: 40,
+          clientSession: WORK_ID,
+          clientCall: 'turn',
+          clientTurn: 0,
+        }),
+        JSON.stringify({
+          v: 2,
+          traceId: 'trace-child-shared-proc',
+          ts: T0 + 2_000,
+          pid: livePid,
+          model: childSecretModel,
+          modelId: childSecretModel,
+          outcome: 'ok',
+          finishReason: 'stop',
+          durationMs: 1_000,
+          promptTokens: 600,
+          outputTokens: 30,
+          clientSession: CHILD_ID,
+          clientCall: 'turn',
+          clientTurn: 0,
+        }),
+      ].join('\n') + '\n',
+    );
+
+    const govSchedEntry = (model: string, modelId: number) => ({
+      model,
+      modelId,
+      queued: 0,
+      waitingResources: 0,
+      waitingPrefix: 0,
+      prefilling: 0,
+      decoding: 1,
+      prefillBatches: 1,
+      prefillRows: 1,
+      decodeBatches: 10,
+      prefillUnits: 1,
+      boundCuts: 0,
+      replans: 0,
+      decodeGapTargetMs: 50,
+      decodeBatchesByWidth: { '1': 10 },
+      contendedPrefillMs: { p50: 0, p95: 0, p99: 0, max: 0, total: 0, samples: 0 },
+    });
+
+    write(
+      join(base, 'runtime', `2027-01-15-${livePid}.jsonl`),
+      [
+        JSON.stringify({
+          v: 1,
+          k: 'proc',
+          ts: procStartedAt,
+          pid: livePid,
+          startedAt: procStartedAt,
+          host: 'desktop',
+          version: '0.0.31',
+        }),
+        JSON.stringify({
+          v: 1,
+          k: 'gov',
+          ts: T0 - 2_000,
+          pid: livePid,
+          startedAt: procStartedAt,
+          pressure: 'normal',
+          hostPressure: 'normal',
+          growthAllowed: true,
+          limitBytes: 20_000_000_000,
+          chargedBytes: 10_000_000_000,
+          headroomBytes: 10_000_000_000,
+          replans: 0,
+          resourceSuspensions: 0,
+          resourceResumptions: 0,
+          resourceTimeouts: 0,
+          capacityExhausted: 0,
+          metalOutOfMemory: 0,
+          publicationsRefused: 0,
+          deniedReservations: 0,
+          scheduler: [govSchedEntry('qwen3.5-27b', 1), govSchedEntry(childSecretModel, 2)],
+          decisions: [childDecisionText],
+        }),
+        JSON.stringify({
+          v: 1,
+          k: 'gov',
+          ts: T0 + 2_500,
+          pid: livePid,
+          startedAt: procStartedAt,
+          pressure: 'normal',
+          hostPressure: 'normal',
+          growthAllowed: true,
+          limitBytes: 20_000_000_000,
+          chargedBytes: 12_000_000_000,
+          headroomBytes: 8_000_000_000,
+          replans: 0,
+          resourceSuspensions: 0,
+          resourceResumptions: 0,
+          resourceTimeouts: 0,
+          capacityExhausted: 0,
+          metalOutOfMemory: 0,
+          publicationsRefused: 0,
+          deniedReservations: 0,
+          scheduler: [govSchedEntry('qwen3.5-27b', 1), govSchedEntry(childSecretModel, 2)],
+          decisions: [childDecisionText],
+        }),
+      ].join('\n') + '\n',
+    );
+
+    write(
+      join(base, 'runtime', `live-${livePid}.json`),
+      JSON.stringify({
+        v: 3,
+        pid: livePid,
+        startedAt: procStartedAt,
+        ts: now,
+        intervalMs: 1000,
+        host: 'desktop',
+        version: '0.0.31',
+        port: 54321,
+        formFactor: 'desktop',
+        persistPagedCache: true,
+        coldCapture: null,
+        health: 'ok',
+        mem: { active: 10_000, peak: 12_000, cache: 1_000, wiredLimit: 100_000, rss: 15_000 },
+        governor: null,
+        work: { ms: { loading: 0, waiting: 0, prepare: 0, prefill: 0, decode: 0, running: 0 } },
+        loading: [{ model: childSecretModel, startedAt: now - 100, phase: 'weights', stepsDone: 1, steps: 2 }],
+        unhealthyModels: [{ name: childSecretModel, reason: 'child model failed' }],
+        lastLoad: { label: childSecretModel, startedAt: now - 500, finishedAt: now - 100, ok: true },
+        rates: { windowMs: 10_000, outputTps: 50, prefillTps: 1000 },
+        counters: { ok: 2, error: 0, cancelled: 0, outputTokens: 70, loads: 2, rejected: 0 },
+        models: [
+          {
+            name: 'qwen3.5-27b',
+            modelType: 'qwen3_5',
+            ctxWindow: 131072,
+            paged: true,
+            maxConcurrent: 4,
+            loadedAt: procStartedAt,
+            loadMs: 1000,
+            inFlight: 0,
+            queued: 0,
+            queueLimit: 8,
+            pool: null,
+            experts: null,
+            images: false,
+          },
+          {
+            name: childSecretModel,
+            modelType: 'qwen3_5',
+            ctxWindow: 32768,
+            paged: true,
+            maxConcurrent: 2,
+            loadedAt: procStartedAt + 1000,
+            loadMs: 800,
+            inFlight: 0,
+            queued: 0,
+            queueLimit: 4,
+            pool: null,
+            experts: null,
+            images: false,
+          },
+        ],
+        turns: [],
+      }),
+    );
+
+    const body = await scan(rt);
+    const rootOnlySave = await save(rt, {
+      snapshot: body.snapshot,
+      contents: ['metrics', 'setup'],
+      keep: [],
+      extra: [],
+      check: null,
+    });
+    if (!rootOnlySave.ok) throw new Error(rootOnlySave.code);
+    const rootFiles = zipOf(rootOnlySave.body.path);
+
+    // Neither childSecretModel nor childDecisionText may appear ANYWHERE in the root-only archive!
+    for (const [name, data] of rootFiles) {
+      const text = data.toString('utf8');
+      expect(text, `leaked ${childSecretModel} in ${name}`).not.toContain(childSecretModel);
+      expect(text, `leaked child decision text in ${name}`).not.toContain(childDecisionText);
+    }
+
+    const rootSetup = JSON.parse(rootFiles.get('setup.json')!.toString('utf8')) as {
+      engine: {
+        processes: Array<{
+          models: Array<{ name: string }>;
+          loading?: Array<{ model: string }>;
+          unhealthyModels?: Array<{ name: string }>;
+          lastLoad?: { label: string };
+        }>;
+      };
+    };
+    expect(rootSetup.engine.processes[0]!.models.map((m) => m.name)).toEqual(['qwen3.5-27b']);
+    expect(rootSetup.engine.processes[0]!.loading).toEqual([]);
+    expect(rootSetup.engine.processes[0]!.unhealthyModels).toBeUndefined();
+    expect(rootSetup.engine.processes[0]!.lastLoad).toBeUndefined();
+
+    const rootGovLines = rootFiles
+      .get('metrics/runtime_governor.jsonl')!
+      .toString('utf8')
+      .trimEnd()
+      .split('\n')
+      .map((l) => JSON.parse(l) as { scheduler?: Array<{ model?: string }>; decisions?: string[] });
+    expect(rootGovLines).toHaveLength(2);
+    for (const row of rootGovLines) {
+      expect(row.scheduler?.map((s) => s.model)).toEqual(['qwen3.5-27b']);
+      expect(row.decisions).toBeUndefined();
+    }
+
+    // Saving the same snapshot WITH subagents retains the child live model, lastLoad, gov scheduler, and decisions!
+    const withSubSave = await save(rt, {
+      snapshot: body.snapshot,
+      contents: ['metrics', 'setup', 'subagents'],
+      keep: [],
+      extra: [],
+      check: null,
+    });
+    if (!withSubSave.ok) throw new Error(withSubSave.code);
+    const withSubFiles = zipOf(withSubSave.body.path);
+    expect(withSubFiles.get('setup.json')!.toString('utf8')).toContain(childSecretModel);
+    expect(withSubFiles.get('metrics/runtime_governor.jsonl')!.toString('utf8')).toContain(childDecisionText);
+  });
+
+  it('caps runtime_samples at 4,000 while reserving baseline + latest endpoint for every attributed process', async () => {
+    const rt = start(false);
+    const pidA = 41001;
+    const pidB = 41002;
+    const startA = T0 - 10_000;
+    const startB = T0 + 10_000;
+
+    write(
+      join(base, 'traces', '2027-01-15-1.jsonl'),
+      [
+        JSON.stringify({
+          v: 2,
+          traceId: 'tr-proc-a',
+          ts: T0 + 5_000,
+          pid: pidA,
+          model: 'qwen3.5-27b',
+          outcome: 'ok',
+          finishReason: 'stop',
+          durationMs: 5_000, // [T0, T0 + 5_000]
+          promptTokens: 500,
+          outputTokens: 50,
+          clientSession: WORK_ID,
+          clientCall: 'turn',
+          clientTurn: 0,
+        }),
+        JSON.stringify({
+          v: 2,
+          traceId: 'tr-proc-b',
+          ts: T0 + 16_000,
+          pid: pidB,
+          model: 'qwen3.5-27b',
+          outcome: 'ok',
+          finishReason: 'stop',
+          durationMs: 5_000, // [T0 + 11_000, T0 + 16_000]
+          promptTokens: 500,
+          outputTokens: 50,
+          clientSession: WORK_ID,
+          clientCall: 'turn',
+          clientTurn: 1,
+        }),
+      ].join('\n') + '\n',
+    );
+
+    const linesA: string[] = [
+      JSON.stringify({ v: 1, k: 'proc', ts: startA, pid: pidA, startedAt: startA, host: 'desktop', version: '0.0.31' }),
+      // Baseline sample for proc A (ts <= T0)
+      JSON.stringify({
+        v: 1,
+        k: 'sample',
+        ts: T0 - 1_000,
+        pid: pidA,
+        startedAt: startA,
+        busy: true,
+        health: 'ok',
+        swapUsed: 100_000_000,
+        diskReadBytes: 1_000_000,
+      }),
+    ];
+    // 4,100 in-window samples for proc A, with a big late jump ONLY on the very last row!
+    for (let i = 1; i <= 4_100; i++) {
+      const isLast = i === 4_100;
+      linesA.push(
+        JSON.stringify({
+          v: 1,
+          k: 'sample',
+          ts: T0 + i,
+          pid: pidA,
+          startedAt: startA,
+          busy: true,
+          health: 'ok',
+          swapUsed: isLast ? 500_000_000 : 100_000_000,
+          diskReadBytes: isLast ? 99_000_000 : 1_000_000,
+        }),
+      );
+    }
+    linesA.push(JSON.stringify({ v: 1, k: 'exit', ts: T0 + 9_000, pid: pidA, startedAt: startA, uptimeMs: 19_000 }));
+    write(join(base, 'runtime', `2027-01-15-${pidA}.jsonl`), `${linesA.join('\n')}\n`);
+
+    const linesB: string[] = [
+      JSON.stringify({ v: 1, k: 'proc', ts: startB, pid: pidB, startedAt: startB, host: 'desktop', version: '0.0.31' }),
+      // Baseline + interior + final sample for proc B
+      JSON.stringify({
+        v: 1,
+        k: 'sample',
+        ts: T0 + 10_500,
+        pid: pidB,
+        startedAt: startB,
+        busy: true,
+        health: 'ok',
+        swapUsed: 200_000_000,
+        diskReadBytes: 2_000_000,
+      }),
+      JSON.stringify({
+        v: 1,
+        k: 'sample',
+        ts: T0 + 13_000,
+        pid: pidB,
+        startedAt: startB,
+        busy: true,
+        health: 'ok',
+        swapUsed: 210_000_000,
+        diskReadBytes: 3_000_000,
+      }),
+      JSON.stringify({
+        v: 1,
+        k: 'sample',
+        ts: T0 + 16_500,
+        pid: pidB,
+        startedAt: startB,
+        busy: true,
+        health: 'ok',
+        swapUsed: 300_000_000,
+        diskReadBytes: 12_000_000,
+      }),
+    ];
+    write(join(base, 'runtime', `2027-01-15-${pidB}.jsonl`), `${linesB.join('\n')}\n`);
+
+    const body = await scan(rt);
+    const result = await save(rt, {
+      snapshot: body.snapshot,
+      contents: ['metrics', 'setup'],
+      keep: [],
+      extra: [],
+      check: null,
+    });
+    if (!result.ok) throw new Error(result.code);
+    const files = zipOf(result.body.path);
+
+    const sampleRows = files
+      .get('metrics/runtime_samples.jsonl')!
+      .toString('utf8')
+      .trimEnd()
+      .split('\n')
+      .map((l) => JSON.parse(l) as { proc_key: string; ts: number; swap_used: number; disk_read_bytes: number });
+    expect(sampleRows.length).toBeLessThanOrEqual(4_000);
+
+    const procAKey = `${startA}-${pidA}`;
+    const procBKey = `${startB}-${pidB}`;
+    const rowsA = sampleRows.filter((r) => r.proc_key === procAKey);
+    const rowsB = sampleRows.filter((r) => r.proc_key === procBKey);
+
+    // Proc A retains baseline (T0 - 1_000) AND final jump (T0 + 4_100, swap 500M, disk 99M)!
+    expect(rowsA[0]!.ts).toBe(T0 - 1_000);
+    expect(rowsA[rowsA.length - 1]!).toMatchObject({
+      ts: T0 + 4_100,
+      swap_used: 500_000_000,
+      disk_read_bytes: 99_000_000,
+    });
+
+    // Proc B retains baseline (T0 + 10_500), interior, AND final (T0 + 16_500)!
+    expect(rowsB.map((r) => r.ts)).toEqual([T0 + 10_500, T0 + 13_000, T0 + 16_500]);
+
+    // Omission recorded in manifest.json.
+    const manifest = JSON.parse(files.get('manifest.json')!.toString('utf8')) as {
+      omissions: Array<{ path: string; reason: string; limit?: number }>;
+    };
+    expect(manifest.omissions).toContainEqual(
+      expect.objectContaining({ path: 'metrics/runtime_samples.jsonl', reason: 'row_limit', limit: 4_000 }),
+    );
+
+    // Perf summary sees BOTH proc A's late jump (+400M swap, +98M disk) AND proc B's delta (+100M swap, +10M disk)!
+    const perfSummary = JSON.parse(files.get('metrics/perf_summary.json')!.toString('utf8')) as {
+      rollup: { memory: { swapDeltaBytes: number; diskReadBytesDelta: number } };
+    };
+    expect(perfSummary.rollup.memory.swapDeltaBytes).toBe(500_000_000);
+    expect(perfSummary.rollup.memory.diskReadBytesDelta).toBe(108_000_000);
+  });
+
+  it('exports engine/native_errors.log from traceDir using live supervisor generation without MLX_NATIVE_ERROR_FILE', async () => {
+    const desktopTraceDir = join(base, 'desktop-traces');
+    const rt = start(false, {
+      traceDir: desktopTraceDir,
+      baseEnv: { HOME: home, PATH: '/usr/bin:/bin' },
+    });
+    const now = Date.now();
+    write(
+      join(base, 'supervisor.json'),
+      JSON.stringify({
+        version: 1,
+        mainPid: process.pid,
+        writtenAt: now,
+        state: 'running',
+        pid: process.pid,
+        generation: 3,
+        streak: 0,
+        shortLivedFailures: 0,
+        lastExit: null,
+        healthStatus: 'ok',
+        nativeErrorCount: 1,
+        nativeErrorsCapped: false,
+        lastNativeErrorContext: null,
+        lastNativeErrorAt: null,
+        failureReason: null,
+      }),
+    );
+    write(
+      join(desktopTraceDir, 'inference-3.native-errors.log'),
+      `gen-3 native error at ${home}/weights.bin key=${EXA_KEY}\n`,
+    );
+    // Also create a stale gen-2 log to verify generation 3 is picked!
+    write(join(desktopTraceDir, 'inference-2.native-errors.log'), 'stale gen-2 log\n');
+
+    const body = await scan(rt);
+    const result = await save(rt, {
+      snapshot: body.snapshot,
+      contents: ['setup'],
+      keep: [],
+      extra: [],
+      check: null,
+    });
+    if (!result.ok) throw new Error(result.code);
+    const files = zipOf(result.body.path);
+    const nativeLog = files.get('engine/native_errors.log')?.toString('utf8');
+    expect(nativeLog).toBeDefined();
+    expect(nativeLog).toContain('gen-3 native error at ~/weights.bin');
+    expect(nativeLog).toContain('[secret_');
+    expect(nativeLog).not.toContain(EXA_KEY);
+    expect(nativeLog).not.toContain('stale gen-2 log');
   });
 });
 

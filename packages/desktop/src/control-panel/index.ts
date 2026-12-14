@@ -74,6 +74,7 @@ import {
   readRemoteStatePost,
   REMOTE_CALL_MESSAGE,
   REMOTE_PORT_READY_MESSAGE,
+  TRACE_DIR_ENV,
   WINDOWS_STORE_ENV,
 } from './lifecycle.js';
 import { createControlPanelSession, type ControlPanelSession } from './session.js';
@@ -545,6 +546,7 @@ function agentInstaller(launcher: NonNullable<typeof cli>): () => Promise<void> 
 }
 runtime = createDashboardRuntime({
   prepareDelegation: cli ? () => cli.prepare() : undefined,
+  traceDir: process.env[TRACE_DIR_ENV],
   chat: {
     ...(cli ? { installAgent: agentInstaller(cli) } : {}),
     appEnds: readAppEnds(process.env[LEDGER_DIR_ENV]),

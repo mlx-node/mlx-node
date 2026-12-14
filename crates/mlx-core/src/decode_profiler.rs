@@ -49,7 +49,7 @@
 use std::time::Instant;
 
 use crate::profiling;
-use crate::profiling::{GenerationProfile, MemorySnapshot, PhaseProfile};
+use crate::profiling::{GenerationProfile, ItlStall, ItlStats, MemorySnapshot, PhaseProfile};
 
 /// `std::chrono::steady_clock` seconds, the clock of the
 /// `MLX_METAL_COMMAND_TRACE` command stamps, so host spans and GPU command
@@ -73,6 +73,7 @@ fn is_env_enabled() -> bool {
 /// methods are no-ops with ~1ns overhead (branch predictor eliminates).
 pub struct DecodeProfiler {
     enabled: bool,
+    request_enabled: bool,
     env_enabled: bool,
     record_spans: bool,
     inference_logging_enabled: bool,
@@ -103,6 +104,12 @@ pub struct DecodeProfiler {
     prefill_ms: f64,
     first_token_time: Option<Instant>,
     first_token_marked: bool,
+    /// Timestamp of the previous committed token (or first-token TTFT mark).
+    /// Only updated when `request_enabled == true`.
+    last_token_at: Option<Instant>,
+    /// Per-token inter-token latency deltas in microseconds.
+    /// Remains empty (`Vec::new()`, 0 heap allocation) when `request_enabled == false`.
+    itl_us: Vec<u32>,
     #[cfg(any(test, feature = "test-hooks"))]
     report_count: std::cell::Cell<u64>,
     memory_before: Option<MemorySnapshot>,
@@ -150,15 +157,33 @@ impl DecodeProfiler {
     /// (e.g. "chat_compiled", "chat_rust", "generate_compiled").
     /// `model_type` identifies the model (e.g. "qwen3_5", "qwen3_5_moe", "qwen3").
     pub fn new(label: &'static str, model_type: &'static str) -> Self {
+        Self::new_for_request(label, model_type, false)
+    }
+
+    /// Create a profiler with optional per-request perf profiling (`perfMetrics: true`).
+    ///
+    /// When `request_enabled == true`, timing instrumentation and per-token ITL
+    /// tracking are enabled for this turn without enabling C++ steady-clock span
+    /// recording, stderr dumps, or pushing to the global `PROFILING_STORE`
+    /// unless those global flags are independently active.
+    /// When `request_enabled == false`, ITL tracking allocates zero heap memory
+    /// and incurs zero runtime cost.
+    pub fn new_for_request(
+        label: &'static str,
+        model_type: &'static str,
+        request_enabled: bool,
+    ) -> Self {
         let env_enabled = is_env_enabled();
         let inference_logging_enabled =
             tracing::enabled!(target: "mlx_core::inference", tracing::Level::INFO);
-        let enabled = env_enabled || inference_logging_enabled || profiling::is_active();
-        if enabled {
+        let global_active = env_enabled || inference_logging_enabled || profiling::is_active();
+        let enabled = request_enabled || global_active;
+        if global_active {
             tracing::info!(target: "mlx_core::decode", label, "decode profiling enabled");
         }
         Self {
             enabled,
+            request_enabled,
             env_enabled,
             record_spans: env_enabled,
             inference_logging_enabled,
@@ -177,6 +202,8 @@ impl DecodeProfiler {
             prefill_ms: 0.0,
             first_token_time: None,
             first_token_marked: false,
+            last_token_at: None,
+            itl_us: Vec::new(),
             #[cfg(any(test, feature = "test-hooks"))]
             report_count: std::cell::Cell::new(0),
             memory_before: None,
@@ -248,7 +275,7 @@ impl DecodeProfiler {
     /// Take a memory snapshot before generation.
     #[inline]
     pub fn snapshot_memory_before(&mut self) {
-        if !self.enabled {
+        if !(self.enabled && profiling::is_active()) {
             return;
         }
         self.memory_before = Some(profiling::snapshot_memory());
@@ -257,7 +284,7 @@ impl DecodeProfiler {
     /// Take a memory snapshot after generation.
     #[inline]
     pub fn snapshot_memory_after(&mut self) {
-        if !self.enabled {
+        if !(self.enabled && profiling::is_active()) {
             return;
         }
         self.memory_after = Some(profiling::snapshot_memory());
@@ -270,8 +297,12 @@ impl DecodeProfiler {
         if !self.enabled || self.first_token_marked {
             return;
         }
+        let now = Instant::now();
         self.first_token_marked = true;
-        self.first_token_time = Some(Instant::now());
+        self.first_token_time = Some(now);
+        if self.request_enabled && self.num_tokens <= 1 {
+            self.last_token_at = Some(now);
+        }
     }
 
     /// Start timing a named phase. Pairs with `end()`.
@@ -375,6 +406,19 @@ impl DecodeProfiler {
     #[inline]
     pub fn step(&mut self) {
         self.num_tokens += 1;
+        if self.request_enabled {
+            let now = Instant::now();
+            if self.num_tokens > 1
+                && let Some(prev) = self.last_token_at
+            {
+                let us = now
+                    .saturating_duration_since(prev)
+                    .as_micros()
+                    .min(u128::from(u32::MAX)) as u32;
+                self.itl_us.push(us);
+            }
+            self.last_token_at = Some(now);
+        }
     }
 
     /// Record one MTP speculative draft+verify cycle: `depth` draft
@@ -542,6 +586,103 @@ impl DecodeProfiler {
                 count: stats.count as u32,
             })
             .collect()
+    }
+
+    /// Compute inter-token latency (ITL) summary statistics for this turn.
+    ///
+    /// Returns `None` when per-request profiling was disabled or fewer than
+    /// 2 generated tokens were recorded (no inter-token intervals).
+    /// `top_stalls` contains up to 8 intervals strictly exceeding 500 ms,
+    /// sorted descending by `ms`, with 1-based `token_index` after the first
+    /// emitted token (i.e. interval 1..2 has `token_index = 1`).
+    pub fn itl_stats(&self) -> Option<ItlStats> {
+        if !self.request_enabled || self.itl_us.is_empty() {
+            return None;
+        }
+        const STALL_THRESHOLD_US: u32 = 500_000;
+        const MAX_TOP_STALLS: usize = 8;
+
+        let n = self.itl_us.len();
+        let sum_us: u64 = self.itl_us.iter().map(|&us| u64::from(us)).sum();
+        let mean = (sum_us as f64) / (n as f64) / 1000.0;
+
+        let mut sorted = self.itl_us.clone();
+        sorted.sort_unstable();
+        let quantile = |q: f64| -> f64 {
+            let idx = ((q * (n as f64)).ceil() as usize)
+                .saturating_sub(1)
+                .min(n - 1);
+            sorted[idx] as f64 / 1000.0
+        };
+        let p50 = quantile(0.50);
+        let p95 = quantile(0.95);
+        let p99 = quantile(0.99);
+        let max = sorted[n - 1] as f64 / 1000.0;
+
+        let mut stalls_over_500ms: u32 = 0;
+        let mut stalls: Vec<ItlStall> = Vec::new();
+        for (idx, &us) in self.itl_us.iter().enumerate() {
+            if us > STALL_THRESHOLD_US {
+                stalls_over_500ms = stalls_over_500ms.saturating_add(1);
+                stalls.push(ItlStall {
+                    token_index: (idx + 1).min(u32::MAX as usize) as u32,
+                    ms: us as f64 / 1000.0,
+                });
+            }
+        }
+        stalls.sort_by(|a, b| {
+            b.ms.total_cmp(&a.ms)
+                .then_with(|| a.token_index.cmp(&b.token_index))
+        });
+        stalls.truncate(MAX_TOP_STALLS);
+
+        Some(ItlStats {
+            samples: n.min(u32::MAX as usize) as u32,
+            mean,
+            p50,
+            p95,
+            p99,
+            max,
+            stalls_over_500ms,
+            top_stalls: (!stalls.is_empty()).then_some(stalls),
+        })
+    }
+
+    /// Populate per-request perf metrics (`profile_phases` and `itl_ms`) when
+    /// per-request profiling (`perfMetrics: true`) is active.
+    ///
+    /// Called independently of `ChatBackend::augment_performance` so families
+    /// with no-op `augment_performance` overrides still populate both fields.
+    pub fn fill_request_perf_metrics(&self, m: &mut crate::profiling::PerformanceMetrics) {
+        if !self.request_enabled {
+            return;
+        }
+        if self.num_tokens > 0 {
+            let phases = self.phase_profiles();
+            if !phases.is_empty() {
+                m.profile_phases = Some(phases);
+            }
+        }
+        if let Some(itl) = self.itl_stats() {
+            m.itl_ms = Some(itl);
+        }
+    }
+
+    /// Test-only: append a synthetic ITL delta (microseconds) for deterministic
+    /// quantile and stall tests without wall-clock sleeps.
+    #[cfg(any(test, feature = "test-hooks"))]
+    #[doc(hidden)]
+    pub fn push_itl_us_for_test(&mut self, us: u32) {
+        if self.request_enabled {
+            self.itl_us.push(us);
+        }
+    }
+
+    /// Test-only: current allocated capacity of the ITL buffer (0 when disabled).
+    #[cfg(any(test, feature = "test-hooks"))]
+    #[doc(hidden)]
+    pub fn itl_capacity_for_test(&self) -> usize {
+        self.itl_us.capacity()
     }
 
     /// Copy the MTP acceptance summary into a `PerformanceMetrics`.
@@ -862,5 +1003,156 @@ impl DecodeProfiler {
     #[doc(hidden)]
     pub fn loop_start_for_test(&self) -> Option<Instant> {
         self.loop_start
+    }
+}
+
+#[cfg(test)]
+mod request_perf_tests {
+    use super::*;
+    use crate::profiling::PerformanceMetrics;
+    use std::time::Duration;
+
+    fn empty_metrics() -> PerformanceMetrics {
+        PerformanceMetrics {
+            ttft_ms: 10.0,
+            prefill_tokens_per_second: 1000.0,
+            decode_tokens_per_second: 50.0,
+            mtp_mean_accepted_tokens: None,
+            mtp_mean_accepted_tokens_total: None,
+            mtp_acceptance_by_position: None,
+            mtp_cycles: None,
+            mtp_mean_depth: None,
+            profile_phases: None,
+            itl_ms: None,
+            ttft_parts_ms: None,
+            decode_gap_causes: None,
+        }
+    }
+
+    #[test]
+    fn request_disabled_has_zero_itl_allocation_and_no_perf_fill() {
+        let mut profiler = DecodeProfiler::new_for_request("test_off", "qwen3_5", false);
+        profiler.begin("forward");
+        profiler.end();
+        profiler.mark_first_token();
+        profiler.step();
+        profiler.step();
+        profiler.step();
+
+        assert_eq!(profiler.itl_capacity_for_test(), 0);
+        assert!(profiler.itl_stats().is_none());
+
+        let mut metrics = empty_metrics();
+        profiler.fill_request_perf_metrics(&mut metrics);
+        assert!(metrics.profile_phases.is_none());
+        assert!(metrics.itl_ms.is_none());
+    }
+
+    #[test]
+    fn request_enabled_records_phases_itl_and_does_not_pollute_global_store() {
+        let store_len_before = profiling::PROFILING_STORE
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .len();
+
+        let mut profiler = DecodeProfiler::new_for_request("test_on", "qwen3_5", true);
+        assert!(profiler.is_enabled());
+        assert!(!profiler.record_spans || is_env_enabled());
+
+        profiler.record_duration("forward", Duration::from_micros(2500));
+        profiler.record_duration("sample", Duration::from_micros(300));
+        // Order A: step() before mark_first_token() (decode.rs / hybrid_scheduler.rs)
+        profiler.step();
+        profiler.mark_first_token();
+        profiler.step();
+        profiler.step();
+        profiler.report();
+
+        if !profiling::is_active() {
+            let store_len_after = profiling::PROFILING_STORE
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .len();
+            assert_eq!(
+                store_len_before, store_len_after,
+                "request-scoped perf_metrics must not push to global PROFILING_STORE"
+            );
+        }
+
+        let mut metrics = empty_metrics();
+        profiler.fill_request_perf_metrics(&mut metrics);
+        let phases = metrics
+            .profile_phases
+            .as_ref()
+            .expect("profile_phases populated");
+        assert_eq!(phases.len(), 2);
+        assert_eq!(phases[0].name, "forward");
+        assert_eq!(phases[1].name, "sample");
+
+        let itl = metrics.itl_ms.as_ref().expect("itl_ms populated");
+        assert_eq!(itl.samples, 2, "3 tokens must yield 2 ITL intervals");
+        assert!(itl.mean >= 0.0 && itl.max >= itl.mean);
+
+        // Order B: mark_first_token() before step() (mtp_turn.rs / dspark_turn.rs)
+        let mut profiler_b = DecodeProfiler::new_for_request("test_on_b", "qwen3_5", true);
+        profiler_b.mark_first_token();
+        profiler_b.step();
+        profiler_b.step();
+        profiler_b.step();
+        let itl_b = profiler_b.itl_stats().expect("itl_stats for order B");
+        assert_eq!(itl_b.samples, 2, "3 tokens must yield 2 ITL intervals");
+    }
+
+    #[test]
+    fn itl_quantiles_and_top_8_stalls_are_exact() {
+        let mut profiler = DecodeProfiler::new_for_request("test_quantiles", "qwen3_5", true);
+        // 100 samples: 90 normal (10ms..=99ms) + 10 stalls strictly over 500ms.
+        for i in 1..=90u32 {
+            profiler.push_itl_us_for_test(i * 1_000);
+        }
+        // Index 91..=100 (1-based token_index): 10 stalls with distinct durations.
+        let stall_ms = [600u32, 950, 501, 1200, 750, 800, 1500, 620, 510, 1100];
+        for &ms in &stall_ms {
+            profiler.push_itl_us_for_test(ms * 1_000);
+        }
+
+        let stats = profiler.itl_stats().expect("itl_stats");
+        assert_eq!(stats.samples, 100);
+        // Nearest-rank on 100 sorted samples:
+        // p50 -> 50th element = 50ms
+        // p95 -> 95th element = 5th stall in sorted order:
+        //   sorted stalls: 501, 510, 600, 620, 750, 800, 950, 1100, 1200, 1500
+        //   95th element = 750ms; 99th element = 1200ms; max = 1500ms.
+        assert!((stats.p50 - 50.0).abs() < 1e-6, "p50={}", stats.p50);
+        assert!((stats.p95 - 750.0).abs() < 1e-6, "p95={}", stats.p95);
+        assert!((stats.p99 - 1200.0).abs() < 1e-6, "p99={}", stats.p99);
+        assert!((stats.max - 1500.0).abs() < 1e-6, "max={}", stats.max);
+        assert_eq!(stats.stalls_over_500ms, 10);
+
+        let top = stats.top_stalls.expect("top_stalls");
+        assert_eq!(top.len(), 8, "top_stalls must cap at 8 entries");
+        let expected: &[(u32, f64)] = &[
+            (97, 1500.0),
+            (94, 1200.0),
+            (100, 1100.0),
+            (92, 950.0),
+            (96, 800.0),
+            (95, 750.0),
+            (98, 620.0),
+            (91, 600.0),
+        ];
+        for (got, &(exp_idx, exp_ms)) in top.iter().zip(expected.iter()) {
+            assert_eq!(got.token_index, exp_idx);
+            assert!((got.ms - exp_ms).abs() < 1e-6);
+        }
+    }
+
+    #[test]
+    fn itl_boundary_500ms_is_not_counted_as_stall() {
+        let mut profiler = DecodeProfiler::new_for_request("test_boundary", "qwen3_5", true);
+        profiler.push_itl_us_for_test(500_000); // exactly 500.0 ms -> not > 500ms
+        let stats = profiler.itl_stats().expect("itl_stats");
+        assert_eq!(stats.stalls_over_500ms, 0);
+        assert!(stats.top_stalls.is_none());
     }
 }

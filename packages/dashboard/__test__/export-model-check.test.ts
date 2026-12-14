@@ -71,6 +71,8 @@ function snapshot(transcript: string): Snapshot {
     personal: null,
     knownIds: new Set(),
     model: 'qwen3.5-27b',
+    omissions: [],
+    perfSummary: null,
   };
 }
 

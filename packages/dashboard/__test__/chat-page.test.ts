@@ -2131,7 +2131,15 @@ describe('Chat page: the / command list', () => {
     focusComposer();
     type('/');
     await waitFor(() => listNames().length > 0);
-    expect(listNames()).toEqual(['/compact', '/context', '/export-for-debug', '/fork', '/recap', '/rewind']);
+    expect(listNames()).toEqual([
+      '/compact',
+      '/context',
+      '/export-for-debug',
+      '/fork',
+      '/perf-metrics',
+      '/recap',
+      '/rewind',
+    ]);
     expect(composer().getAttribute('aria-expanded')).toBe('true');
     key(composer(), { key: 'Escape' });
     expect(listNames()).toEqual([]);
@@ -2226,7 +2234,15 @@ describe('Chat page: the / command list', () => {
     await waitFor(() => listNames().length > 0);
     expect(composer().value).toBe('/ fix it');
     expect(document.activeElement).toBe(composer());
-    expect(listNames()).toEqual(['/compact', '/context', '/export-for-debug', '/fork', '/recap', '/rewind']);
+    expect(listNames()).toEqual([
+      '/compact',
+      '/context',
+      '/export-for-debug',
+      '/fork',
+      '/perf-metrics',
+      '/recap',
+      '/rewind',
+    ]);
   });
 
   // Mutation: clear the whole draft when an app command runs → the words after the command are lost.
@@ -2258,6 +2274,92 @@ describe('Chat page: the / command list', () => {
     await waitFor(() => writes().length === 1);
     expect(writes()).toEqual([{ method: 'POST', path: '/chat/conversations/p-sk/compact', body: undefined }]);
     expect(composer().value).toBe('keep this');
+  });
+
+  it('/perf-metrics on, off, bare toggle, invalid args, busy mode, and chip click', async () => {
+    await open('/chat?c=p-pm', (text) => text.includes('Hi there'), {
+      routes: {
+        'PATCH /chat/conversations/p-pm': info('p-pm', { perfMetrics: true }),
+      },
+      conversations: { 'p-pm': sync('p-pm', { turns: [metric()] }) },
+    });
+
+    // Hidden when off.
+    expect(byRole(page!.container, 'button', CHAT.perfMetrics.chip)).toBeNull();
+
+    // /perf-metrics on clears the whole draft (no trailing "on"), PATCHes { perfMetrics: true }, shows notice.
+    focusComposer();
+    type('/perf-metrics on');
+    key(composer(), { key: 'Enter' });
+    await waitFor(() => writes().length === 1);
+    expect(writes()[0]).toEqual({ method: 'PATCH', path: '/chat/conversations/p-pm', body: { perfMetrics: true } });
+    expect(composer().value).toBe('');
+    await waitFor(() => shown().includes(CHAT.perfMetrics.on));
+
+    // SSE update turns chip on; clicking chip disables perfMetrics.
+    act(() =>
+      api!.emitChat('p-pm', {
+        type: 'conversation',
+        seq: 1,
+        conversation: info('p-pm', { perfMetrics: true }),
+      }),
+    );
+    await waitFor(() => byRole(page!.container, 'button', CHAT.perfMetrics.chip) !== null);
+
+    // Invalid arg shows usage notice, clears draft, does not PATCH.
+    focusComposer();
+    type('/perf-metrics banana');
+    key(composer(), { key: 'Enter' });
+    await waitFor(() => shown().includes(CHAT.perfMetrics.usage));
+    expect(composer().value).toBe('');
+    expect(writes()).toHaveLength(1);
+
+    // Bare /perf-metrics toggles current state (true -> false) even while busy!
+    act(() =>
+      api!.emitChat('p-pm', {
+        type: 'turn',
+        seq: 2,
+        turn: { turnId: 't-busy', phase: 'running', startedAt: NOW, wait: null },
+      }),
+    );
+    focusComposer();
+    type('/perf-metrics');
+    key(composer(), { key: 'Enter' });
+    await waitFor(() => writes().length === 2);
+    expect(writes()[1]).toEqual({ method: 'PATCH', path: '/chat/conversations/p-pm', body: { perfMetrics: false } });
+    expect(composer().value).toBe('');
+    await waitFor(() => shown().includes(CHAT.perfMetrics.off));
+
+    // Explicit /perf-metrics off (case-insensitive) clears whole draft and PATCHes false.
+    focusComposer();
+    type('/perf-metrics OFF');
+    key(composer(), { key: 'Enter' });
+    await waitFor(() => writes().length === 3);
+    expect(writes()[2]).toEqual({ method: 'PATCH', path: '/chat/conversations/p-pm', body: { perfMetrics: false } });
+    expect(composer().value).toBe('');
+
+    // Clicking chip turns perfMetrics off.
+    click(byRole(page!.container, 'button', CHAT.perfMetrics.chip)!);
+    await waitFor(() => writes().length === 4);
+    expect(writes()[3]).toEqual({ method: 'PATCH', path: '/chat/conversations/p-pm', body: { perfMetrics: false } });
+    act(() =>
+      api!.emitChat('p-pm', {
+        type: 'conversation',
+        seq: 3,
+        conversation: info('p-pm', { perfMetrics: false }),
+      }),
+    );
+    await waitFor(() => byRole(page!.container, 'button', CHAT.perfMetrics.chip) === null);
+  });
+
+  it('/perf-metrics is gated on existing conversations (blocked on New chat)', async () => {
+    await open('/chat?mode=chat', (text) => text.includes(CHAT.heroChatTitle));
+    type('/perf-metrics on');
+    expect(shown()).toContain(CHAT.perfMetrics.empty);
+    expect(sendFace().disabled).toBe(true);
+    key(composer(), { key: 'Enter' });
+    await flushTimers();
+    expect(writes()).toEqual([]);
   });
 });
 

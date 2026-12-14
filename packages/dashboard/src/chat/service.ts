@@ -806,6 +806,7 @@ export class ChatService {
       agentHome: workHome,
       resolveLaunch: () => this.opts.resolveAgent().launch,
       readEndpoint: this.readEndpoint,
+      perfMetricsOf: (id: string) => this.conversations.get(id)?.info.perfMetrics === true,
       providers: this.providers,
       clientVersion: options.clientVersion,
       homeDir: options.homeDir,
@@ -3364,6 +3365,7 @@ export class ChatService {
     const mode = conversation.info.mode;
     const host = this.hosts[mode];
     if ('thinking' in input) return this.setThinking(conversation, input.thinking);
+    if ('perfMetrics' in input) return this.setPerfMetrics(conversation, input.perfMetrics);
     await host.settled();
     if (host.isBusy(id) || this.deleting.has(id) || this.rewinding.has(id)) throw chatRouteError('conversation-busy');
     // A workflow run's helpers and a subagent use the conversation's model: a change waits for them. A command does not.
@@ -3413,6 +3415,23 @@ export class ChatService {
     if (this.conversations.get(id) !== conversation) throw ApiError.notFound('No such conversation.');
     conversation.setInfo({ thinking: level });
     conversation.clearNotice('thinking-not-set');
+    return conversation.publicInfo();
+  }
+
+  /**
+   * Opt-in detailed per-turn perf metrics for this conversation, stored in its composer file and synced to the local
+   * engine (including active Work subagents). Allowed while busy; never fails if the engine is unreachable or older.
+   */
+  private async setPerfMetrics(conversation: Conversation, enabled: boolean): Promise<ConversationInfo> {
+    const id = conversation.info.id;
+    if (this.deleting.has(id)) throw chatRouteError('conversation-busy');
+    await this.composerStore.setPerfMetrics(id, enabled);
+    if (this.conversations.get(id) !== conversation) throw ApiError.notFound('No such conversation.');
+    conversation.setInfo({ perfMetrics: enabled });
+    const host = this.hosts[conversation.info.mode];
+    host.setSessionPerfMetrics(id, enabled);
+    const ids = [id, ...host.activeChildSessionIds(id)];
+    await host.syncPerfMetrics(ids, enabled).catch(() => {});
     return conversation.publicInfo();
   }
 
@@ -3955,6 +3974,7 @@ export class ChatService {
       this.queues.set(id, new ConversationQueue(record.queue, { why: 'restart' }));
     }
     if (record.thinking !== undefined) conversation.info = { ...conversation.info, thinking: record.thinking };
+    if (record.perfMetrics === true) conversation.info = { ...conversation.info, perfMetrics: true };
     const queue = this.queues.get(id);
     if (queue !== undefined) conversation.queueChanged(queue.view());
   }

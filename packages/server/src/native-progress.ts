@@ -13,7 +13,7 @@ import type {
   WarmupReport,
 } from '@mlx-node/core';
 
-import { RESIDENCY_DELTA_FIELDS, type ExpertResidency, type ResidencyDeltaField } from './metrics-trace.js';
+import { type ExpertResidency, type ResidencyDeltaField } from './metrics-trace.js';
 
 export type { LoadProgress, PipelineStats, WarmupReport };
 
@@ -134,13 +134,75 @@ function nonNegative(value: unknown): number | null {
 }
 
 const QWEN4_EXP_RESIDENCIES = ['direct', 'host-gate', 'store-plan', 'rows'] as const;
+const QWEN4_EXP_CORE_DELTA_FIELDS = [
+  'slotHits',
+  'slotMisses',
+  'checkpointBytesRead',
+  'decodedRowLookups',
+  'decodedRowMisses',
+  'routeTries',
+  'routeMissTokens',
+  'routeReplays',
+  'replayedLayers',
+  'hostTailLayers',
+  'routeGuardTrips',
+  'fillCalls',
+  'fillMicros',
+  'fillReadBytes',
+  'groupPasses',
+  'groupWindows',
+  'prefillFillCalls',
+  'prefillFillMicros',
+  'prefillFillReadBytes',
+  'prefillSlotMisses',
+  'prefillCheckpointBytesRead',
+  'prefillRouteReplays',
+  'prefixPublished',
+  'prefixRestored',
+  'prefixRefusedRoom',
+  'prefixRefusedLive',
+  'prefixRefusedRegister',
+  'prefixRefusedOffGrid',
+  'prefixRefusedDraft',
+  'prefixSkippedReuseOff',
+  'prefixSkippedNoPoints',
+  'prefixMissedReplay',
+  'prefixDroppedKv',
+  'prefixDroppedMemory',
+  'residencyPromotions',
+  'residencyPromotionRefusals',
+  'draftOneRowCycles',
+  'laneSteps',
+] as const satisfies readonly ResidencyDeltaField[];
+const QWEN4_EXP_OPTIONAL_DELTA_FIELDS = [
+  'prefetchedRows',
+  'lateRows',
+  'decodedRowEvictions',
+  'decodedRowEvictedBytes',
+  'prefixDiskDurable',
+  'prefixDiskUnneeded',
+  'prefixDiskRefused',
+  'prefixDiskRestored',
+  'prefixDiskDroppedChain',
+  'prefixDiskStateBytesWritten',
+] as const satisfies readonly ResidencyDeltaField[];
 const HY4_FLASH_RESIDENCIES = ['mmap', 'direct', 'streamed'] as const;
-const HY4_FLASH_DELTA_FIELDS = [
+const HY4_FLASH_CORE_DELTA_FIELDS = [
   'slotHits',
   'slotMisses',
   'checkpointBytesRead',
   'prefixPublished',
   'prefixRestored',
+] as const satisfies readonly ResidencyDeltaField[];
+const HY4_FLASH_OPTIONAL_DELTA_FIELDS = [
+  'engramBytesRead',
+  'bankSwitches',
+  'prefixDiskDurable',
+  'prefixDiskUnneeded',
+  'prefixDiskRefused',
+  'prefixDiskRestored',
+  'prefixDiskDroppedChain',
+  'prefixDiskStateBytesWritten',
 ] as const satisfies readonly ResidencyDeltaField[];
 
 function matchResidency<T extends ExpertResidency>(value: unknown, allowed: readonly T[]): T | null {
@@ -149,14 +211,13 @@ function matchResidency<T extends ExpertResidency>(value: unknown, allowed: read
 }
 
 /**
- * A validated residency report, or null. Supports `Qwen4ExpResidencyInfo` and
- * `HyV4FlashResidencyInfo`; a model whose `residencyInfo()` has another shape
- * (DeepSeek V4.1's) gives null.
+ * A validated residency report, or null. Supports `Qwen4ExpResidencyInfo`,
+ * `HyV4FlashResidencyInfo`, and `DeepseekV41ResidencyInfo`.
  */
 export function residencySnapshotOf(value: unknown): ResidencySnapshot | null {
   if (!isObj(value)) return null;
 
-  // Qwen4Exp shape: every load and counter field must be present and valid.
+  // Qwen4Exp shape: every load and core counter field must be present and valid; newer optional counters validated when present.
   const partialSlots = count(value.partialExpertSlots);
   if (partialSlots !== null) {
     const residency = matchResidency(value.residency, QWEN4_EXP_RESIDENCIES);
@@ -169,7 +230,13 @@ export function residencySnapshotOf(value: unknown): ResidencySnapshot | null {
       load[key] = field;
     }
     const counters: Partial<Record<ResidencyDeltaField, number>> = {};
-    for (const key of RESIDENCY_DELTA_FIELDS) {
+    for (const key of QWEN4_EXP_CORE_DELTA_FIELDS) {
+      const field = nonNegative(value[key]);
+      if (field === null) return null;
+      counters[key] = field;
+    }
+    for (const key of QWEN4_EXP_OPTIONAL_DELTA_FIELDS) {
+      if (value[key] === undefined) continue;
       const field = nonNegative(value[key]);
       if (field === null) return null;
       counters[key] = field;
@@ -177,9 +244,9 @@ export function residencySnapshotOf(value: unknown): ResidencySnapshot | null {
     return { residency, expertSlots: partialSlots, expertCount, load, counters };
   }
 
-  // Hy4-flash shape: `residency`, `expertCacheSlots`, `totalExpertSlots`, and its shared counters.
+  // Hy4-flash shape: `residency`, `expertCacheSlots`, `totalExpertSlots`, and its shared + extended counters.
   const hy4Slots = count(value.expertCacheSlots);
-  if (hy4Slots !== null) {
+  if (hy4Slots !== null && value.totalExpertSlots !== undefined) {
     const residency = matchResidency(value.residency, HY4_FLASH_RESIDENCIES);
     const expertCount = count(value.totalExpertSlots);
     if (residency === null || expertCount === null || expertCount === 0) return null;
@@ -190,12 +257,48 @@ export function residencySnapshotOf(value: unknown): ResidencySnapshot | null {
       load.anonymousNeedBytes = fixed;
     }
     const counters: Partial<Record<ResidencyDeltaField, number>> = {};
-    for (const key of HY4_FLASH_DELTA_FIELDS) {
+    for (const key of HY4_FLASH_CORE_DELTA_FIELDS) {
+      const field = nonNegative(value[key]);
+      if (field === null) return null;
+      counters[key] = field;
+    }
+    for (const key of HY4_FLASH_OPTIONAL_DELTA_FIELDS) {
+      if (value[key] === undefined) continue;
       const field = nonNegative(value[key]);
       if (field === null) return null;
       counters[key] = field;
     }
     return { residency, expertSlots: hy4Slots, expertCount, load, counters };
+  }
+
+  // DeepSeek V4.1 shape: `denseBytes`, `bankResidentAfterTurnBytes`, `bankSwitches`, `inTurn`, and optional cache/fixed fields.
+  if (
+    value.bankResidentAfterTurnBytes !== undefined &&
+    typeof value.inTurn === 'boolean' &&
+    nonNegative(value.denseBytes) !== null &&
+    nonNegative(value.bankResidentAfterTurnBytes) !== null
+  ) {
+    const bankSwitches = count(value.bankSwitches);
+    if (bankSwitches === null) return null;
+    let expertSlots = 0;
+    if (value.expertCacheSlots !== undefined && value.expertCacheSlots !== null) {
+      const slots = count(value.expertCacheSlots);
+      if (slots === null) return null;
+      expertSlots = slots;
+    }
+    const load: Partial<Record<LoadResidencyField, number>> = {};
+    if (value.fixedBytes !== undefined && value.fixedBytes !== null) {
+      const fixed = nonNegative(value.fixedBytes);
+      if (fixed === null) return null;
+      load.anonymousNeedBytes = fixed;
+    }
+    return {
+      residency: 'streamed',
+      expertSlots,
+      expertCount: expertSlots,
+      load,
+      counters: { bankSwitches },
+    };
   }
 
   return null;

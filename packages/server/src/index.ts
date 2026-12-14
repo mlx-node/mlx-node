@@ -50,6 +50,15 @@ export type { HandlerOptions } from './handler.js';
 export { ModelRegistry } from './registry.js';
 export type { ServableModel, ModelEntry, ModelRegistryOptions, RegisterOptions } from './registry.js';
 
+export {
+  PerfMetricsRegistry,
+  PERF_METRICS_MAX_BODY_BYTES,
+  PERF_METRICS_MAX_ENTRIES,
+  PERF_METRICS_MAX_SESSION_IDS,
+  PERF_METRICS_TTL_MS,
+} from './perf-metrics-registry.js';
+export type { PerfMetricsRegistryOptions, PerfMetricsSetResult } from './perf-metrics-registry.js';
+
 export { QueueFullError, SessionRegistry } from './session-registry.js';
 export type { PreDispatchAdmission, SessionLookupResult, SessionRegistryOptions } from './session-registry.js';
 export { resolveServerTuningForUsage } from './timing.js';

@@ -3370,7 +3370,7 @@ fn run_paged_dspark_turn_inner<B: PagedDsparkBackend>(
     // separate argument instead).
     let mut p = args.params.clone();
     p.extra_eos_ids = backend.extra_eos_ids();
-    let report_perf = p.report_performance;
+    let report_perf = p.report_performance || p.perf_metrics;
     let max_new_tokens = match backend.context_token_limit() {
         Some(limit) => p
             .max_new_tokens
@@ -3416,9 +3416,10 @@ fn run_paged_dspark_turn_inner<B: PagedDsparkBackend>(
         .wired_limit_bytes()
         .map(|bytes| crate::stream::WiredLimitContext::new(bytes, vec![generation_stream]));
 
-    let mut profiler = DecodeProfiler::new(
+    let mut profiler = DecodeProfiler::new_for_request(
         backend.profiler_label(is_delta, is_streaming),
         backend.family_name(),
+        p.perf_metrics,
     );
     profiler.set_prompt_tokens(suffix_len as u32);
     profiler.snapshot_memory_before();
@@ -3575,6 +3576,8 @@ fn run_paged_dspark_turn_inner<B: PagedDsparkBackend>(
             sink: args.sink,
             emitter: turn_streaming.map(|ts| ts.emitter),
             turn_history_pin: crate::tokenizer::turn_history::TurnHistoryPin::Ambient,
+            ttft_parts_ms: None,
+            decode_gap_causes: None,
         },
     )
 }
@@ -3811,7 +3814,7 @@ fn run_flat_dspark_turn_impl<B: FlatDsparkBackend>(
     let mut params = backend.resolve_params(args.config);
     params.extra_eos_ids = backend.extra_eos_ids();
     let reuse_cache = params.reuse_cache;
-    let report_perf = params.report_performance;
+    let report_perf = params.report_performance || params.perf_metrics;
     let max_new_tokens = match backend.context_token_limit() {
         Some(limit) => params
             .max_new_tokens
@@ -3832,9 +3835,10 @@ fn run_flat_dspark_turn_impl<B: FlatDsparkBackend>(
 
     let generation_stream = Stream::generation();
 
-    let mut profiler = DecodeProfiler::new(
+    let mut profiler = DecodeProfiler::new_for_request(
         backend.profiler_label(is_delta, is_streaming),
         backend.family_name(),
+        params.perf_metrics,
     );
     profiler.set_prompt_tokens(prefix.prefill_tokens.len() as u32);
     profiler.snapshot_memory_before();
@@ -3941,6 +3945,7 @@ fn run_flat_dspark_turn_impl<B: FlatDsparkBackend>(
         )
         .map(|mut metrics| {
             backend.augment_performance(&profiler, &mut metrics);
+            profiler.fill_request_perf_metrics(&mut metrics);
             metrics
         })
     } else {

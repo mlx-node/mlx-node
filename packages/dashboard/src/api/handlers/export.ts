@@ -19,9 +19,12 @@ import {
   takeSnapshot,
   type EngineFacts,
   type EngineProcessFacts,
+  type EngineProcessLoadFacts,
   type EngineProcessModelFacts,
+  type ExportHostGpu,
   type ExportHostInput,
   type ExportKeys,
+  type NativeErrorLogCapture,
   type SetupFacts,
 } from '../../export/export.js';
 import {
@@ -148,12 +151,31 @@ function stringOrNull(value: unknown): value is string | null {
   return value === null || typeof value === 'string';
 }
 
+function allowedKeys(value: Record<string, unknown>, allowed: readonly string[]): boolean {
+  return Object.keys(value).every((key) => allowed.includes(key));
+}
+
+function readHostGpu(value: unknown): ExportHostGpu | null | 'bad' {
+  if (value === undefined || value === null) return null;
+  if (!isRecord(value) || !allowedKeys(value, ['backend', 'totalMemoryBytes', 'isUnifiedMemory'])) return 'bad';
+  if (typeof value.backend !== 'string' || value.backend.length === 0 || !isFin(value.totalMemoryBytes)) return 'bad';
+  if (value.isUnifiedMemory !== undefined && typeof value.isUnifiedMemory !== 'boolean') return 'bad';
+  return {
+    backend: value.backend,
+    totalMemoryBytes: value.totalMemoryBytes,
+    ...(value.isUnifiedMemory === undefined ? {} : { isUnifiedMemory: value.isUnifiedMemory }),
+  };
+}
+
 function readSetup(value: unknown): SetupFacts | null {
   if (!isRecord(value)) return null;
-  const { portato, platform, release, arch, chip, memoryBytes, agent, models, browser } = value;
+  const { portato, platform, release, arch, chip, memoryBytes, diskFreeBytes, gpu, agent, models, browser } = value;
   if (typeof portato !== 'string' || typeof platform !== 'string' || typeof release !== 'string') return null;
   if (typeof arch !== 'string' || !stringOrNull(chip) || !stringOrNull(agent)) return null;
   if (memoryBytes !== null && typeof memoryBytes !== 'number') return null;
+  if (diskFreeBytes !== undefined && !finOrNull(diskFreeBytes)) return null;
+  const parsedGpu = readHostGpu(gpu);
+  if (parsedGpu === 'bad') return null;
   if (!Array.isArray(models)) return null;
   if (
     browser !== undefined &&
@@ -201,7 +223,7 @@ const ENGINE_MODEL_KEYS = [
   'images',
 ] as const;
 
-const ENGINE_PROCESS_KEYS = [
+const ENGINE_PROCESS_REQUIRED_KEYS = [
   'status',
   'ageMs',
   'pid',
@@ -218,6 +240,37 @@ const ENGINE_PROCESS_KEYS = [
   'counters',
   'models',
 ] as const;
+
+const ENGINE_PROCESS_ALLOWED_KEYS = [
+  ...ENGINE_PROCESS_REQUIRED_KEYS,
+  'backend',
+  'gpuName',
+  'gpuCoreCount',
+  'appleGpuGen',
+  'metalNax',
+  'cudaSmMajor',
+  'cudaSmMinor',
+  'isUnifiedMemory',
+  'mlxVersion',
+  'work',
+  'loading',
+  'unhealthyModels',
+  'lastLoad',
+] as const;
+
+const ENGINE_MEM_REQUIRED_KEYS = ['active', 'peak', 'cache', 'wiredLimit', 'rss'] as const;
+const ENGINE_MEM_OPTIONAL_KEYS = [
+  'physFootprint',
+  'peakPhysFootprint',
+  'swapUsed',
+  'swapTotal',
+  'diskReadBytes',
+  'memorystatusLevel',
+  'freeVramBytes',
+] as const;
+const ENGINE_MEM_ALLOWED_KEYS = [...ENGINE_MEM_REQUIRED_KEYS, ...ENGINE_MEM_OPTIONAL_KEYS] as const;
+const WORK_MS_KEYS = ['loading', 'waiting', 'prepare', 'prefill', 'decode', 'running'] as const;
+const NATIVE_ERROR_LOG_TEXT_MAX = 128 * 1024;
 
 function readEngineProcessModel(value: unknown): EngineProcessModelFacts | null {
   if (!isRecord(value) || !exactKeys(value, ENGINE_MODEL_KEYS)) return null;
@@ -291,7 +344,10 @@ function readEngineProcessModel(value: unknown): EngineProcessModelFacts | null 
 }
 
 function readEngineProcess(value: unknown): EngineProcessFacts | null {
-  if (!isRecord(value) || !exactKeys(value, ENGINE_PROCESS_KEYS)) return null;
+  if (!isRecord(value) || !allowedKeys(value, ENGINE_PROCESS_ALLOWED_KEYS)) return null;
+  for (const reqKey of ENGINE_PROCESS_REQUIRED_KEYS) {
+    if (!(reqKey in value)) return null;
+  }
   const {
     status,
     ageMs,
@@ -299,12 +355,25 @@ function readEngineProcess(value: unknown): EngineProcessFacts | null {
     startedAt,
     host,
     version,
+    backend,
+    gpuName,
+    gpuCoreCount,
+    appleGpuGen,
+    metalNax,
+    cudaSmMajor,
+    cudaSmMinor,
+    isUnifiedMemory,
+    mlxVersion,
     formFactor,
     persistPagedCache,
     coldCapture,
     health,
     mem,
     governor,
+    work,
+    loading,
+    unhealthyModels,
+    lastLoad,
     rates,
     counters,
     models,
@@ -322,15 +391,39 @@ function readEngineProcess(value: unknown): EngineProcessFacts | null {
   ) {
     return null;
   }
+  if (backend !== undefined && typeof backend !== 'string') return null;
+  if (gpuName !== undefined && typeof gpuName !== 'string') return null;
+  if (gpuCoreCount !== undefined && !isFin(gpuCoreCount)) return null;
+  if (appleGpuGen !== undefined && !isFin(appleGpuGen)) return null;
+  if (metalNax !== undefined && typeof metalNax !== 'boolean') return null;
+  if (cudaSmMajor !== undefined && !isFin(cudaSmMajor)) return null;
+  if (cudaSmMinor !== undefined && !isFin(cudaSmMinor)) return null;
+  if (isUnifiedMemory !== undefined && typeof isUnifiedMemory !== 'boolean') return null;
+  if (mlxVersion !== undefined && typeof mlxVersion !== 'string') return null;
+
   let parsedColdCapture: EngineProcessFacts['coldCapture'] = null;
   if (coldCapture !== null) {
     if (!isRecord(coldCapture) || !exactKeys(coldCapture, ['blocks', 'ms'])) return null;
     if (!isFin(coldCapture.blocks) || !isFin(coldCapture.ms)) return null;
     parsedColdCapture = { blocks: coldCapture.blocks, ms: coldCapture.ms };
   }
-  if (!isRecord(mem) || !exactKeys(mem, ['active', 'peak', 'cache', 'wiredLimit', 'rss'])) return null;
+  if (!isRecord(mem) || !allowedKeys(mem, ENGINE_MEM_ALLOWED_KEYS)) return null;
   if (!isFin(mem.active) || !isFin(mem.peak) || !isFin(mem.cache) || !isFin(mem.wiredLimit) || !isFin(mem.rss)) {
     return null;
+  }
+  const parsedMem: EngineProcessFacts['mem'] = {
+    active: mem.active,
+    peak: mem.peak,
+    cache: mem.cache,
+    wiredLimit: mem.wiredLimit,
+    rss: mem.rss,
+  };
+  for (const key of ENGINE_MEM_OPTIONAL_KEYS) {
+    const v = mem[key];
+    if (v !== undefined) {
+      if (!isFin(v)) return null;
+      parsedMem[key] = v;
+    }
   }
   let parsedGovernor: EngineProcessFacts['governor'] = null;
   if (governor !== null) {
@@ -378,6 +471,81 @@ function readEngineProcess(value: unknown): EngineProcessFacts | null {
       metalOutOfMemory: governor.metalOutOfMemory,
     };
   }
+  let parsedWork: EngineProcessFacts['work'];
+  if (work !== undefined) {
+    if (!isRecord(work) || !exactKeys(work, ['ms']) || !isRecord(work.ms) || !exactKeys(work.ms, WORK_MS_KEYS)) {
+      return null;
+    }
+    if (
+      !isFin(work.ms.loading) ||
+      !isFin(work.ms.waiting) ||
+      !isFin(work.ms.prepare) ||
+      !isFin(work.ms.prefill) ||
+      !isFin(work.ms.decode) ||
+      !isFin(work.ms.running)
+    ) {
+      return null;
+    }
+    parsedWork = {
+      ms: {
+        loading: work.ms.loading,
+        waiting: work.ms.waiting,
+        prepare: work.ms.prepare,
+        prefill: work.ms.prefill,
+        decode: work.ms.decode,
+        running: work.ms.running,
+      },
+    };
+  }
+  let parsedLoading: EngineProcessLoadFacts[] | undefined;
+  if (loading !== undefined) {
+    if (!Array.isArray(loading)) return null;
+    parsedLoading = [];
+    for (const item of loading) {
+      if (!isRecord(item) || !exactKeys(item, ['model', 'startedAt', 'phase', 'stepsDone', 'steps'])) return null;
+      if (
+        typeof item.model !== 'string' ||
+        !isFin(item.startedAt) ||
+        typeof item.phase !== 'string' ||
+        !finOrNull(item.stepsDone) ||
+        !finOrNull(item.steps)
+      ) {
+        return null;
+      }
+      parsedLoading.push({
+        model: item.model,
+        startedAt: item.startedAt,
+        phase: item.phase,
+        stepsDone: item.stepsDone,
+        steps: item.steps,
+      });
+    }
+  }
+  let parsedUnhealthy: Array<{ name: string; reason: string }> | undefined;
+  if (unhealthyModels !== undefined) {
+    if (!Array.isArray(unhealthyModels)) return null;
+    parsedUnhealthy = [];
+    for (const item of unhealthyModels) {
+      if (!isRecord(item) || !exactKeys(item, ['name', 'reason'])) return null;
+      if (typeof item.name !== 'string' || typeof item.reason !== 'string') return null;
+      parsedUnhealthy.push({ name: item.name, reason: item.reason });
+    }
+  }
+  let parsedLastLoad: EngineProcessFacts['lastLoad'];
+  if (lastLoad !== undefined) {
+    if (!isRecord(lastLoad) || !allowedKeys(lastLoad, ['label', 'startedAt', 'finishedAt', 'ok', 'error'])) return null;
+    if (typeof lastLoad.label !== 'string' || !isFin(lastLoad.startedAt)) return null;
+    if (lastLoad.finishedAt !== undefined && !isFin(lastLoad.finishedAt)) return null;
+    if (lastLoad.ok !== undefined && typeof lastLoad.ok !== 'boolean') return null;
+    if (lastLoad.error !== undefined && typeof lastLoad.error !== 'string') return null;
+    parsedLastLoad = {
+      label: lastLoad.label,
+      startedAt: lastLoad.startedAt,
+      ...(lastLoad.finishedAt !== undefined ? { finishedAt: lastLoad.finishedAt } : {}),
+      ...(lastLoad.ok !== undefined ? { ok: lastLoad.ok } : {}),
+      ...(lastLoad.error !== undefined ? { error: lastLoad.error } : {}),
+    };
+  }
   if (!isRecord(rates) || !exactKeys(rates, ['windowMs', 'outputTps', 'prefillTps'])) return null;
   if (!isFin(rates.windowMs) || !finOrNull(rates.outputTps) || !finOrNull(rates.prefillTps)) return null;
   if (!isRecord(counters) || !exactKeys(counters, ['ok', 'error', 'cancelled', 'outputTokens', 'loads', 'rejected'])) {
@@ -407,12 +575,25 @@ function readEngineProcess(value: unknown): EngineProcessFacts | null {
     startedAt,
     host,
     version,
+    ...(backend !== undefined ? { backend } : {}),
+    ...(gpuName !== undefined ? { gpuName } : {}),
+    ...(gpuCoreCount !== undefined ? { gpuCoreCount } : {}),
+    ...(appleGpuGen !== undefined ? { appleGpuGen } : {}),
+    ...(metalNax !== undefined ? { metalNax } : {}),
+    ...(cudaSmMajor !== undefined ? { cudaSmMajor } : {}),
+    ...(cudaSmMinor !== undefined ? { cudaSmMinor } : {}),
+    ...(isUnifiedMemory !== undefined ? { isUnifiedMemory } : {}),
+    ...(mlxVersion !== undefined ? { mlxVersion } : {}),
     formFactor,
     persistPagedCache,
     coldCapture: parsedColdCapture,
     health,
-    mem: { active: mem.active, peak: mem.peak, cache: mem.cache, wiredLimit: mem.wiredLimit, rss: mem.rss },
+    mem: parsedMem,
     governor: parsedGovernor,
+    ...(parsedWork !== undefined ? { work: parsedWork } : {}),
+    ...(parsedLoading !== undefined ? { loading: parsedLoading } : {}),
+    ...(parsedUnhealthy !== undefined ? { unhealthyModels: parsedUnhealthy } : {}),
+    ...(parsedLastLoad !== undefined ? { lastLoad: parsedLastLoad } : {}),
     rates: { windowMs: rates.windowMs, outputTps: rates.outputTps, prefillTps: rates.prefillTps },
     counters: {
       ok: counters.ok,
@@ -445,6 +626,23 @@ function readEngine(value: unknown): EngineFacts | null | 'bad' {
   };
 }
 
+function readNativeErrorLog(value: unknown): NativeErrorLogCapture | null | 'bad' {
+  if (value === undefined || value === null) return null;
+  if (!isRecord(value) || !exactKeys(value, ['text', 'bytes', 'limit', 'truncated'])) return 'bad';
+  if (
+    typeof value.text !== 'string' ||
+    value.text.length > NATIVE_ERROR_LOG_TEXT_MAX ||
+    !isFin(value.bytes) ||
+    value.bytes < 0 ||
+    !isFin(value.limit) ||
+    value.limit <= 0 ||
+    typeof value.truncated !== 'boolean'
+  ) {
+    return 'bad';
+  }
+  return { text: value.text, bytes: value.bytes, limit: value.limit, truncated: value.truncated };
+}
+
 /** The transport thread's part of a scan call; a page never sends one (`runtime.ts` replaces the body). */
 function readHostInput(body: unknown): ExportHostInput | null {
   if (!isRecord(body) || !exactKeys(body, ['host']) || !isRecord(body.host)) return null;
@@ -453,6 +651,8 @@ function readHostInput(body: unknown): ExportHostInput | null {
   if (typeof keysComplete !== 'boolean') return null;
   const engine = readEngine(body.host.engine);
   if (engine === 'bad') return null;
+  const nativeErrorLog = readNativeErrorLog(body.host.nativeErrorLog);
+  if (nativeErrorLog === 'bad') return null;
   if (!isRecord(names) || typeof names.home !== 'string' || !stringOrNull(names.user) || !stringOrNull(names.host)) {
     return null;
   }
@@ -464,6 +664,7 @@ function readHostInput(body: unknown): ExportHostInput | null {
     names: { home: names.home, user: names.user as string | null, host: names.host as string | null },
     setup: facts,
     engine,
+    ...(nativeErrorLog !== null ? { nativeErrorLog } : {}),
   };
 }
 
@@ -485,6 +686,8 @@ export async function handleExportScan(
         chatSessions: ctx.chatSessions,
         dash: ctx.dash,
         workIds: workIds(ctx.chatIndex()),
+        contextSizesDir: ctx.contextSizesDir,
+        composerDir: ctx.composerDir,
       },
       id,
       host,

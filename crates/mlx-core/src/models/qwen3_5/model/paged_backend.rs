@@ -1600,7 +1600,8 @@ impl Qwen35Inner {
             .tokenizer
             .clone()
             .ok_or_else(|| Error::from_reason("Tokenizer not loaded"))?;
-        Ok((tokenizer, p, config.report_performance.unwrap_or(false)))
+        let report_perf = p.report_performance;
+        Ok((tokenizer, p, report_perf))
     }
 
     /// A DFlash2 turn on the pool: the pool window clamps a copy of the

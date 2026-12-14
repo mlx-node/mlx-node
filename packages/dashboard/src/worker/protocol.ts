@@ -35,6 +35,8 @@ export interface DbWorkerBootstrap {
   scratchFolders: string;
   /** Sidecar directory for `use_tool` browser screenshots (`~/.mlx-node/chat/browser-shots`). */
   browserShotsDir?: string;
+  /** Per-session prompt size files (`~/.mlx-node/metrics/context`). */
+  contextSizesDir?: string;
   /** Where Export for debug saves its zip. */
   exportDir?: string;
 }

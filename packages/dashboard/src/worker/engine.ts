@@ -10,6 +10,7 @@ import { openDashboardDb } from '../db/open.js';
 import { SnapshotStore } from '../export/export.js';
 import { ingestRuntime } from '../ingest/runtime.js';
 import { ingestTraces } from '../ingest/traces.js';
+import { metricsContextDir } from '../paths.js';
 import { closePrefixCacheWalks } from '../prefix-cache.js';
 import type { DbWorkerBootstrap } from './protocol.js';
 
@@ -46,6 +47,8 @@ export function createDbWorkerEngine(boot: DbWorkerBootstrap): DbWorkerEngine {
     exportDir,
   } = boot;
   const browserShotsDir = boot.browserShotsDir ?? join(dirname(chatIndexPath), 'browser-shots');
+  const contextSizesDir = boot.contextSizesDir ?? metricsContextDir();
+  const composerDir = join(dirname(chatIndexPath), 'composer');
 
   const dash = openDashboardDb(dbPath);
 
@@ -104,6 +107,8 @@ export function createDbWorkerEngine(boot: DbWorkerBootstrap): DbWorkerEngine {
     chatSessions: new AgentSessionsReader({ agentHome: chatAgentHome, origin: 'chat', browserShotsDir }),
     chatIndex: () => readWorkIndexSync(chatIndexPath),
     scratchFolders,
+    contextSizesDir,
+    composerDir,
     exportDir,
     exportSnapshots: new SnapshotStore(),
   };

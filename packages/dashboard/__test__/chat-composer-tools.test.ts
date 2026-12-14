@@ -15,6 +15,7 @@ import {
   ComposerMenu,
   lastModeLine,
   modelBases,
+  PerfMetricsChip,
   PlanChip,
   planChip,
   type PlanChipView,
@@ -568,5 +569,28 @@ describe('the "Plan first" chip', () => {
     expect(button.querySelector('[data-chip-label]')?.textContent).toBe(CHAT.planMode.chipOn);
     act(() => button.focus());
     await waitFor(() => document.querySelector('[role="tooltip"]')?.textContent?.includes(CHAT.planMode.tip) === true);
+  });
+});
+
+describe('PerfMetricsChip', () => {
+  it('is hidden when off, and renders an active pressed chip with tooltip that disables on click when on', async () => {
+    const off = mount(createElement(PerfMetricsChip, { active: false, onDisable: vi.fn() }));
+    expect(byRole(off, 'button', CHAT.perfMetrics.chip)).toBeNull();
+    unmountAll();
+
+    const onDisable = vi.fn();
+    const on = mount(createElement(PerfMetricsChip, { active: true, onDisable }));
+    const button = byRole(on, 'button', CHAT.perfMetrics.chip) as HTMLButtonElement;
+    expect(button).not.toBeNull();
+    expect(button.getAttribute('aria-pressed')).toBe('true');
+    expect(button.getAttribute('data-chip')).toBe('on');
+    expect(button.getAttribute('data-chip-tone')).toBe('active');
+    expect(button.querySelector('[data-chip-label]')?.textContent).toBe(CHAT.perfMetrics.chip);
+    act(() => button.focus());
+    await waitFor(
+      () => document.querySelector('[role="tooltip"]')?.textContent?.includes(CHAT.perfMetrics.tip) === true,
+    );
+    act(() => button.click());
+    expect(onDisable).toHaveBeenCalledTimes(1);
   });
 });

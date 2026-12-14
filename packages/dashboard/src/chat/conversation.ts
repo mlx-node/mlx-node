@@ -654,7 +654,7 @@ export class Conversation {
   }
 
   publicInfo(): ConversationInfo {
-    const info = { ...this.info };
+    const info: ConversationInfo = { ...this.info, perfMetrics: this.info.perfMetrics === true };
     const cwd = info.mode === 'work' ? info.cwd : null;
     if (cwd !== null && cwd !== '' && this.deps.noFolder?.(cwd) === true) info.noFolder = true;
     return redactDeep(info, this.needles());

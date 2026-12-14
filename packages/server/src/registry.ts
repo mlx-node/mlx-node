@@ -55,6 +55,7 @@ import { readModelChatTemplateSync } from '@mlx-node/lm/model-detection';
 import { AudioRegistry } from './audio-registry.js';
 import { DecisionRegistry, type ResidentDecisionBinding, type SystemOneModel } from './decision-registry.js';
 import type { ModelAdmissionLane } from './model-work-coordinator.js';
+import { PerfMetricsRegistry } from './perf-metrics-registry.js';
 import { RerankRegistry } from './rerank-registry.js';
 import { SessionRegistry } from './session-registry.js';
 import type { LiveTurn, ModelIdentity } from './turn-trace.js';
@@ -198,6 +199,8 @@ export interface ModelRegistryOptions {
    * (unbounded — current behaviour).
    */
   maxQueueDepth?: number;
+  /** Optional per-session perf-metrics toggle registry shared across every model binding. */
+  perfMetrics?: PerfMetricsRegistry;
 }
 
 /**
@@ -268,6 +271,8 @@ export class ModelRegistry {
   readonly decisions: DecisionRegistry;
   readonly audio: AudioRegistry;
   readonly rerank: RerankRegistry;
+  /** Per-session registry toggling opt-in `/perf-metrics on` profiling across every binding. */
+  readonly perfMetrics: PerfMetricsRegistry;
   getAny(name: string): ServableModel | SystemOneModel | undefined {
     return this.get(name) ?? this.decisions.get(name);
   }
@@ -344,6 +349,7 @@ export class ModelRegistry {
 
   constructor(opts?: ModelRegistryOptions) {
     this.maxQueueDepth = opts?.maxQueueDepth;
+    this.perfMetrics = opts?.perfMetrics ?? new PerfMetricsRegistry();
     this.decisions = new DecisionRegistry(opts?.maxQueueDepth);
     this.audio = new AudioRegistry(opts?.maxQueueDepth);
     this.rerank = new RerankRegistry(opts?.maxQueueDepth);
@@ -472,6 +478,8 @@ export class ModelRegistry {
           modelName: () => this.bindingDisplayName(model) ?? name,
           identity: opts?.identity,
           servedWindowTokens: limits !== undefined ? servedWindowOf(limits) : undefined,
+          kvFormat: limits !== undefined ? contextLane(limits).kvFormat : undefined,
+          perfMetrics: this.perfMetrics,
         }),
         refCount: 0,
         inFlight: 0,

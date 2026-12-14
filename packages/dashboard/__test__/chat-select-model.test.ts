@@ -10,10 +10,18 @@ import {
   refreshModels,
   selectModel,
   selectUrl,
+  setPerfMetrics,
   type SelectTarget,
 } from '../src/chat/agent/select-model.js';
 import { until } from './helpers/chat-fake.js';
-import { gate, REFRESH_PATH, SELECT_PATH, startFakeEngine, type FakeEngine } from './helpers/fake-engine.js';
+import {
+  gate,
+  PERF_METRICS_PATH,
+  REFRESH_PATH,
+  SELECT_PATH,
+  startFakeEngine,
+  type FakeEngine,
+} from './helpers/fake-engine.js';
 
 const TOKEN = 'tok-SELECT-0123456789';
 const MODEL = 'qwen3.5-4b';
@@ -135,5 +143,48 @@ describe('refreshModels', () => {
     expect(await refreshModels(target(), { maxMs: 5_000 })).toBe('socket');
     expect(await refreshModels(target('http://10.0.0.1:1'), { maxMs: 5_000 })).toBe('socket');
     expect(engine.requests).toHaveLength(1);
+  });
+});
+
+describe('setPerfMetrics', () => {
+  it('posts sessionIds and enabled to /v1/debug/perf-metrics with x-api-key header only', async () => {
+    expect(await setPerfMetrics(target(), ['s-1', 's-child'], true, { maxMs: 5_000 })).toBe('ok');
+    const [request] = engine.requests;
+    expect(request).toMatchObject({ method: 'POST', path: PERF_METRICS_PATH });
+    expect(request!.headers['x-api-key']).toBe(TOKEN);
+    expect(request!.headers['content-type']).toBe('application/json');
+    expect(JSON.parse(request!.body)).toEqual({ sessionIds: ['s-1', 's-child'], enabled: true });
+    expect(request!.body).not.toContain(TOKEN);
+  });
+
+  it.each([
+    [200, 'ok'],
+    [404, 'unsupported'],
+    [401, 'auth'],
+    [403, 'auth'],
+    [400, 'failed'],
+    [500, 'failed'],
+  ] as const)('engine status %i is %s', async (status, answer) => {
+    engine.script(() => ({ status, json: {} }));
+    expect(await setPerfMetrics(target(), ['s-1'], true, { maxMs: 5_000 })).toBe(answer);
+  });
+
+  it('rejects non-loopback urls, handles timeout, abort and dropped sockets without throwing', async () => {
+    expect(await setPerfMetrics(target('http://10.0.0.1:1'), ['s-1'], true, { maxMs: 5_000 })).toBe('socket');
+    expect(engine.requests).toHaveLength(0);
+
+    const hold = gate();
+    release.push(hold.open);
+    engine.script(() => ({ until: hold.promise, json: { ok: true } }));
+    expect(await setPerfMetrics(target(), ['s-1'], true, { maxMs: 150 })).toBe('failed');
+
+    const abort = new AbortController();
+    const pending = setPerfMetrics(target(), ['s-1'], true, { maxMs: 60_000, signal: abort.signal });
+    await until(() => engine.requests.length === 2);
+    abort.abort();
+    expect(await pending).toBe('aborted');
+
+    engine.script(() => ({ drop: true }));
+    expect(await setPerfMetrics(target(), ['s-1'], false, { maxMs: 5_000 })).toBe('socket');
   });
 });

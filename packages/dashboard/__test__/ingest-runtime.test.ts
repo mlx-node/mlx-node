@@ -16,13 +16,21 @@ import { afterEach, beforeEach, describe, expect, it } from 'vite-plus/test';
 
 import {
   RuntimeTrace,
+  type RuntimeGovernorRecord,
   type RuntimeLoadRecord,
   type RuntimeProcRecord,
   type RuntimeSampleRecord,
   type RuntimeSchedRecord,
 } from '../../server/src/runtime-trace.js';
 import { openDashboardDb, type DashboardDb } from '../src/db/open.js';
-import { runtimeFiles, runtimeLoads, runtimeProcs, runtimeSamples, runtimeSched } from '../src/db/schema.js';
+import {
+  runtimeFiles,
+  runtimeGov,
+  runtimeLoads,
+  runtimeProcs,
+  runtimeSamples,
+  runtimeSched,
+} from '../src/db/schema.js';
 import { ingestRuntime } from '../src/ingest/runtime.js';
 
 const DAY_MS = 86_400_000;
@@ -192,9 +200,19 @@ describe('ingestRuntime', () => {
         chip: 'Apple M5 Max',
         wiredLimitBytes: 100_000_000_000,
         totalMemBytes: 128_000_000_000,
+        backend: null,
+        gpuName: null,
+        gpuCoreCount: null,
+        appleGpuGen: null,
+        metalNax: null,
+        cudaSmMajor: null,
+        cudaSmMinor: null,
+        isUnifiedMemory: null,
+        mlxVersion: null,
         firstTs: T0,
         lastTs: T0 + 9000,
         exitTs: T0 + 9000,
+        uptimeMs: 10_000,
       },
     ]);
     const samples = dash.db.select().from(runtimeSamples).all();
@@ -508,5 +526,237 @@ describe('ingestRuntime', () => {
         warmupPeakBytes: null,
       });
     }
+  });
+
+  it('ingests proc hardware fingerprint, exit uptimeMs, extended sample/sched fields, and large gov records', async () => {
+    const hwProc: Omit<RuntimeProcRecord, 'ts'> = {
+      ...PROC,
+      backend: 'metal',
+      gpuName: 'Apple M5 Max',
+      gpuCoreCount: 40,
+      appleGpuGen: 16,
+      metalNax: true,
+      cudaSmMajor: 0,
+      cudaSmMinor: 0,
+      isUnifiedMemory: true,
+      mlxVersion: '0.30.1',
+    };
+    const saved = process.env.MLX_AGENT_METRICS;
+    process.env.MLX_AGENT_METRICS = '1';
+    let sink: RuntimeTrace;
+    try {
+      sink = new RuntimeTrace({ dir, proc: hwProc });
+    } finally {
+      if (saved === undefined) delete process.env.MLX_AGENT_METRICS;
+      else process.env.MLX_AGENT_METRICS = saved;
+    }
+
+    sink.append(
+      sample(T0, {
+        physFootprint: 24_000_000_000,
+        peakPhysFootprint: 28_000_000_000,
+        swapUsed: 512_000_000,
+        swapTotal: 4_000_000_000,
+        diskReadBytes: 1_024_000_000,
+        memorystatusLevel: 62,
+        freeVramBytes: 0,
+        dropped: 3,
+        pipelinesCreatedWhileServing: 19,
+      }),
+    );
+    sink.append({
+      ...sched(T0 + 1000),
+      prefillTokens: 4096,
+      prefillMicros: 125_000,
+      replans: 4,
+    });
+
+    // Build a large k:'gov' record (~10 KB, well past 4 KB standard LINE_MAX_BYTES, under 16 KB GOV_LINE_MAX_BYTES).
+    const decisions = Array.from({ length: 32 }, (_, i) => `decision_${i}: ${'x'.repeat(180)}`);
+    const govRec: RuntimeGovernorRecord = {
+      v: 1,
+      k: 'gov',
+      ts: T0 + 2000,
+      pid: PID,
+      startedAt: STARTED,
+      pressure: 'warning',
+      hostPressure: 'critical',
+      growthAllowed: false,
+      limitBytes: 96_000_000_000,
+      chargedBytes: 88_000_000_000,
+      headroomBytes: 8_000_000_000,
+      replans: 5,
+      resourceSuspensions: 2,
+      resourceResumptions: 1,
+      resourceTimeouts: 0,
+      capacityExhausted: 1,
+      metalOutOfMemory: 0,
+      publicationsRefused: 7,
+      deniedReservations: 4,
+      ttftPartsMs: { ownPrefill: 100.5, claimWait: 12.25, decode: 8.5, otherPrefill: 3.0 },
+      decodeGapMs: { p50: 14.5, p99: 88.0, max: 210.5 },
+      decodeGapCauses: {
+        prefillUnit: { gaps: 2, ms: 40.5 },
+        claimWait: { gaps: 1, ms: 15.0 },
+        ssdRead: { gaps: 3, ms: 90.0 },
+        poolRelease: { gaps: 0, ms: 0 },
+        replan: { gaps: 1, ms: 12.5 },
+        other: { gaps: 0, ms: 0 },
+        prefillMs: 55.25,
+      },
+      claims: { waiting: 1, bytes: 2_000_000_000, oldestMs: 120.5 },
+      resourceWaits: {
+        memory: 1,
+        concurrency: 0,
+        suspended: 1,
+        draining: true,
+        heldBehindRefusal: 2,
+        oldestMs: 450.0,
+      },
+      accounts: [
+        { name: 'kv_pool', current: 32_000_000_000 },
+        { name: 'experts', current: 48_000_000_000 },
+      ],
+      scheduler: [
+        {
+          model: 'Qwen4-35B-A3B',
+          modelId: 1,
+          queued: 1,
+          waitingResources: 1,
+          waitingPrefix: 0,
+          prefilling: 1,
+          decoding: 2,
+          prefillBatches: 12,
+          prefillRows: 24,
+          decodeBatches: 400,
+          decodeBatchesByWidth: { '1': 100, '2': 300 },
+          decodeGapTargetMs: 25.0,
+          contendedPrefillMs: { p50: 10, p95: 30, p99: 50, max: 75, total: 600, samples: 12 },
+          prefillUnits: 18,
+          boundCuts: 3,
+          replans: 2,
+        },
+      ],
+      dflash2States: {
+        entries: 12,
+        bytes: 4_000_000_000,
+        checkpointEntries: 8,
+        checkpointBytes: 2_000_000_000,
+        inUse: 2,
+        evictions: 3,
+        checkpointEvictions: 1,
+        diskEntries: 20,
+        diskBytes: 10_000_000_000,
+        offloads: 5,
+        offloadFailures: 0,
+        invalidations: 1,
+        diskPromotions: 4,
+        diskPromotionsSkipped: 0,
+        diskStatePublications: 6,
+        checkpointPublications: 9,
+        replayStatePublications: 2,
+        junctionMaterializations: 1,
+        checkpointPublicationFailures: 0,
+        replayStatePublicationFailures: 0,
+        junctionMaterializationFailures: 0,
+        deduplicatedStatePublications: 3,
+        recycledStatePublications: 2,
+        checkpointRetirements: 4,
+        lazyJunctions: 1,
+        disk: {
+          mode: 'persistent',
+          limitBytes: 64_000_000_000,
+          heldBytes: 10_000_000_000,
+          takenBack: 2,
+          writeBehind: { waiting: 0, durable: 10, unneeded: 2, refused: 1 },
+        },
+      },
+      decisions,
+    };
+    expect(Buffer.byteLength(JSON.stringify(govRec))).toBeGreaterThan(6000);
+    sink.append(govRec);
+    sink.append({ v: 1, k: 'exit', ts: T0 + 9000, pid: PID, startedAt: STARTED, uptimeMs: 123_456 });
+    await sink.close();
+
+    // Also append a malformed gov line that must be skipped without failing the file.
+    const [fileName] = readdirSync(dir);
+    appendFileSync(
+      join(dir, fileName),
+      `${JSON.stringify({ v: 1, k: 'gov', ts: T0 + 3000, pid: PID, startedAt: STARTED, pressure: 'invalid' })}\n`,
+    );
+
+    const res = await ingestRuntime(dash, dir);
+    expect(res).toMatchObject({ files: 1, records: 5, pruned: 0, warnings: [] });
+
+    expect(dash.db.select().from(runtimeProcs).all()[0]).toMatchObject({
+      backend: 'metal',
+      gpuName: 'Apple M5 Max',
+      gpuCoreCount: 40,
+      appleGpuGen: 16,
+      metalNax: 1,
+      cudaSmMajor: 0,
+      cudaSmMinor: 0,
+      isUnifiedMemory: 1,
+      mlxVersion: '0.30.1',
+      exitTs: T0 + 9000,
+      uptimeMs: 123_456,
+    });
+    expect(dash.db.select().from(runtimeSamples).all()[0]).toMatchObject({
+      physFootprint: 24_000_000_000,
+      peakPhysFootprint: 28_000_000_000,
+      swapUsed: 512_000_000,
+      swapTotal: 4_000_000_000,
+      diskReadBytes: 1_024_000_000,
+      memorystatusLevel: 62,
+      freeVramBytes: 0,
+      dropped: 3,
+      pipelinesCreatedWhileServing: 19,
+    });
+    expect(dash.db.select().from(runtimeSched).all()[0]).toMatchObject({
+      prefillTokens: 4096,
+      prefillMicros: 125_000,
+      replans: 4,
+    });
+    const govRows = dash.db.select().from(runtimeGov).all();
+    expect(govRows).toHaveLength(1);
+    expect(govRows[0]).toMatchObject({
+      procKey: `${STARTED}-${PID}`,
+      ts: T0 + 2000,
+      pressure: 'warning',
+      hostPressure: 'critical',
+      growthAllowed: 0,
+      limitBytes: 96_000_000_000,
+      chargedBytes: 88_000_000_000,
+      headroomBytes: 8_000_000_000,
+      replans: 5,
+      resourceSuspensions: 2,
+      resourceResumptions: 1,
+      resourceTimeouts: 0,
+      capacityExhausted: 1,
+      metalOutOfMemory: 0,
+      publicationsRefused: 7,
+      deniedReservations: 4,
+      sourceFile: fileName,
+    });
+    const detail = JSON.parse(govRows[0].detailJson!) as Record<string, unknown>;
+    expect(detail).toMatchObject({
+      ttftPartsMs: govRec.ttftPartsMs,
+      decodeGapMs: govRec.decodeGapMs,
+      decodeGapCauses: govRec.decodeGapCauses,
+      claims: govRec.claims,
+      resourceWaits: govRec.resourceWaits,
+      accounts: govRec.accounts,
+      scheduler: govRec.scheduler,
+      dflash2States: govRec.dflash2States,
+      decisions,
+    });
+
+    // Pruning the aged runtime file deletes runtime_gov rows and orphaned runtime_procs too.
+    const old = (Date.now() - 15 * DAY_MS) / 1000;
+    utimesSync(join(dir, fileName), old, old);
+    const pruned = await ingestRuntime(dash, dir);
+    expect(pruned.pruned).toBe(1);
+    expect(dash.db.select().from(runtimeGov).all()).toHaveLength(0);
+    expect(dash.db.select().from(runtimeProcs).all()).toHaveLength(0);
   });
 });

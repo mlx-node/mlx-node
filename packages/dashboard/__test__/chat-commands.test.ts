@@ -26,7 +26,7 @@ import {
 import { routeError } from '../src/chat/route-errors.js';
 import { checkText, promptInput } from '../src/chat/route-input.js';
 import { slashToken } from '../ui/src/lib/chat-input.js';
-import { slashDraft, slashRows } from '../ui/src/pages/chat/slash.js';
+import { slashDraft, slashHint, slashRows } from '../ui/src/pages/chat/slash.js';
 
 interface FixtureCommand {
   name: string;
@@ -119,9 +119,19 @@ describe('the classes of the agent’s built-ins', () => {
 
   it('app commands by name and by the other names they are typed as', () => {
     expect(
-      ['compact', 'context', 'usage', 'cost', 'export-for-debug', 'fork', 'plan', 'recap', 'rewind', 'undo'].map(
-        appCommandOf,
-      ),
+      [
+        'compact',
+        'context',
+        'usage',
+        'cost',
+        'export-for-debug',
+        'fork',
+        'perf-metrics',
+        'plan',
+        'recap',
+        'rewind',
+        'undo',
+      ].map(appCommandOf),
     ).toEqual([
       'compact',
       'context',
@@ -129,6 +139,7 @@ describe('the classes of the agent’s built-ins', () => {
       'context',
       'export-for-debug',
       'fork',
+      'perf-metrics',
       'plan',
       'recap',
       'rewind',
@@ -161,6 +172,8 @@ describe('the allow rule', () => {
         '/info',
         '/compact',
         '/undo',
+        '/perf-metrics',
+        '/perf-metrics on',
         '/plan',
         '/plan fix the build',
       ]) {
@@ -230,6 +243,7 @@ describe('the allow rule', () => {
       '﻿/plugins add x',
       '/compact',
       '/context',
+      '/perf-metrics on',
       '/a/b',
       '/',
     ]) {
@@ -327,5 +341,21 @@ describe('`/plan` on the page', () => {
     expect(slashDraft('/plan fix the build', 'work', null)).toEqual({ kind: 'app', op: 'plan', args: 'fix the build' });
     expect(slashDraft('/plan', 'chat', null)).toEqual({ kind: 'unknown' });
     expect(slashDraft('/goal x', 'chat', null)).toEqual({ kind: 'unknown' });
+  });
+});
+
+describe('`/perf-metrics` on the page', () => {
+  it('is offered in both Chat and Work with the on | off arg hint', () => {
+    for (const mode of ['chat', 'work'] as const) {
+      const row = slashRows(mode, null).rows.find((r) => r.name === 'perf-metrics');
+      expect(row).toBeDefined();
+      expect(row!.words).toBe('on | off');
+      const bare = slashDraft('/perf-metrics', mode, null);
+      expect(bare).toEqual({ kind: 'app', op: 'perf-metrics', args: '' });
+      expect(slashHint(bare)).toBe('on | off');
+      const withArg = slashDraft('/perf-metrics on', mode, null);
+      expect(withArg).toEqual({ kind: 'app', op: 'perf-metrics', args: 'on' });
+      expect(slashHint(withArg)).toBeUndefined();
+    }
   });
 });

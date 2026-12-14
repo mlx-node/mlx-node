@@ -80,6 +80,7 @@ import { createHash, createHmac, randomBytes } from 'node:crypto';
 import type { ChatConfig } from '@mlx-node/core';
 import { ChatSession, type SessionCapableModel } from '@mlx-node/lm/chat-session';
 
+import type { PerfMetricsRegistry } from './perf-metrics-registry.js';
 import { noteQueueRejection } from './queue-rejections.js';
 import { TurnTraceModel, type LiveTurn, type ModelIdentity, type TurnTraceDeps } from './turn-trace.js';
 
@@ -363,6 +364,10 @@ export interface SessionRegistryOptions {
   identity?: ModelIdentity;
   /** The served window the model registry read once for this binding; stamped on its traces. */
   servedWindowTokens?: number;
+  /** Served KV cache format from load-time context limits (`'int8'` | `'bf16'`). */
+  kvFormat?: 'int8' | 'bf16';
+  /** Per-session registry toggling opt-in `/perf-metrics on` profiling. */
+  perfMetrics?: PerfMetricsRegistry;
 }
 
 /**
@@ -578,6 +583,9 @@ export class SessionRegistry {
   private idleProbe: Promise<void> | null = null;
 
   constructor(opts: SessionRegistryOptions) {
+    const requestedConcurrency = opts.maxConcurrentDispatches ?? 1;
+    this.maxConcurrentDispatches =
+      Number.isSafeInteger(requestedConcurrency) && requestedConcurrency > 1 ? requestedConcurrency : 1;
     // Wrap the model ONCE so every `ChatSession` this registry allocates
     // (warm slot, tier-2 hit, `createFreshSession`) dispatches through the
     // per-turn trace recorder. This is the one funnel every serve-path turn
@@ -587,15 +595,15 @@ export class SessionRegistry {
       modelName: opts.modelName,
       identity: opts.identity,
       ctxWindow: opts.servedWindowTokens,
+      kvFormat: opts.kvFormat,
+      maxConcurrent: this.maxConcurrentDispatches,
+      perfMetrics: opts.perfMetrics,
     });
     this.model = this.traced;
     this.identity = opts.identity;
     this.servedWindowTokens = opts.servedWindowTokens;
     this.ttlSec = opts.ttlSec ?? 1800;
     this.maxQueueDepth = opts.maxQueueDepth;
-    const requestedConcurrency = opts.maxConcurrentDispatches ?? 1;
-    this.maxConcurrentDispatches =
-      Number.isSafeInteger(requestedConcurrency) && requestedConcurrency > 1 ? requestedConcurrency : 1;
     this.samplingDefaults = opts.samplingDefaults;
     this.nonThinkingSamplingDefaults = opts.nonThinkingSamplingDefaults;
     this.maxOutputTokens = opts.maxOutputTokens;

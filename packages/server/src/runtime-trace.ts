@@ -8,7 +8,7 @@
  * async and never throws: telemetry must never stall or break inference.
  */
 
-import { appendFile, mkdir, stat } from 'node:fs/promises';
+import { appendFile, mkdir, readFile, stat } from 'node:fs/promises';
 import { join } from 'node:path';
 
 import { resolveMlxNodeHome } from './host/paths.js';
@@ -26,12 +26,16 @@ export type RuntimeCapability = 'chat' | 'audio' | 'rerank' | 'decision';
 
 /** Per file; beyond it only `load` and `exit` records are appended. */
 export const RUNTIME_FILE_MAX_BYTES = 16 * 1024 * 1024;
+/** Per-file sub-quota for `gov` records so snapshots never crowd out `sample` / `sched` telemetry. */
+export const RUNTIME_GOV_FILE_MAX_BYTES = 4 * 1024 * 1024;
 /** Pending appends; the oldest `sample` is dropped first. */
 export const SINK_QUEUE_MAX = 256;
 /** Days a runtime series file is kept. */
 export const RUNTIME_RETENTION_DAYS = 14;
-/** One record is one line shorter than this. */
+/** One record is one line shorter than this (except `gov`, which has a larger cap). */
 const LINE_MAX_BYTES = 4096;
+/** One `gov` snapshot record (with up to 32 decision lines + scheduler + dflash2 state) stays under this. */
+const GOV_LINE_MAX_BYTES = 16 * 1024;
 /** `close()` waits at most this long for the queue to drain. */
 const CLOSE_DRAIN_MS = 1000;
 
@@ -48,8 +52,21 @@ interface RuntimeBase {
   startedAt: number;
 }
 
+/** Backend and GPU hardware fingerprint read once from `getRuntimeCapabilities()`. */
+export interface RuntimeHardwareFingerprint {
+  backend?: string;
+  gpuName?: string;
+  gpuCoreCount?: number;
+  appleGpuGen?: number;
+  metalNax?: boolean;
+  cudaSmMajor?: number;
+  cudaSmMinor?: number;
+  isUnifiedMemory?: boolean;
+  mlxVersion?: string;
+}
+
 /** First line of every file. */
-export interface RuntimeProcRecord extends RuntimeBase {
+export interface RuntimeProcRecord extends RuntimeBase, RuntimeHardwareFingerprint {
   k: 'proc';
   host: HostKind;
   /** `@mlx-node/server` package version. */
@@ -81,6 +98,14 @@ export interface RuntimeSampleRecord extends RuntimeBase {
   peakPhysFootprint?: number;
   /** Host `vm.swapusage` used bytes; absent off macOS or when unavailable. */
   swapUsed?: number;
+  /** Host `vm.swapusage` total bytes; absent off macOS or when unavailable. */
+  swapTotal?: number;
+  /** Darwin `ri_diskio_bytesread` cumulative bytes; absent off macOS or when unavailable. */
+  diskReadBytes?: number;
+  /** Host `kern.memorystatus_level` percentage; absent off macOS or when unavailable. */
+  memorystatusLevel?: number;
+  /** Free device VRAM in bytes (CUDA); absent on unified-memory hosts or when unavailable. */
+  freeVramBytes?: number;
   /** Turns in native flight, all models. */
   inFlight: number;
   /** Requests parked in admission lanes, all models. */
@@ -142,8 +167,113 @@ export interface RuntimeSchedRecord extends RuntimeBase {
   ssdRestoreWaiting: number;
   ssdRestoreBytes: number;
   ssdRestoreWaitMs: number;
+  prefillTokens?: number;
+  prefillMicros?: number;
+  replans?: number;
   /** `[occupancy, steps]` pairs. */
   occHist: Array<[number, number]>;
+}
+
+export interface RuntimeGovernorGapCause {
+  gaps: number;
+  ms: number;
+}
+
+export interface RuntimeGovernorSchedulerSnapshot {
+  model?: string;
+  modelId: number;
+  queued: number;
+  waitingResources: number;
+  waitingPrefix: number;
+  prefilling: number;
+  decoding: number;
+  prefillBatches: number;
+  prefillRows: number;
+  decodeBatches: number;
+  decodeBatchesByWidth: Record<string, number>;
+  decodeGapTargetMs: number;
+  contendedPrefillMs: { p50: number; p95: number; p99: number; max: number; total: number; samples: number };
+  prefillUnits: number;
+  boundCuts: number;
+  replans: number;
+}
+
+export interface RuntimeGovernorDFlash2Snapshot {
+  entries: number;
+  bytes: number;
+  checkpointEntries: number;
+  checkpointBytes: number;
+  inUse: number;
+  evictions: number;
+  checkpointEvictions: number;
+  diskEntries: number;
+  diskBytes: number;
+  offloads: number;
+  offloadFailures: number;
+  invalidations: number;
+  diskPromotions: number;
+  diskPromotionsSkipped: number;
+  diskStatePublications: number;
+  checkpointPublications: number;
+  replayStatePublications: number;
+  junctionMaterializations: number;
+  checkpointPublicationFailures: number;
+  replayStatePublicationFailures: number;
+  junctionMaterializationFailures: number;
+  deduplicatedStatePublications: number;
+  recycledStatePublications: number;
+  checkpointRetirements: number;
+  lazyJunctions: number;
+  disk: {
+    mode: string;
+    limitBytes: number;
+    heldBytes: number;
+    takenBack: number;
+    writeBehind: { waiting: number; durable: number; unneeded: number; refused: number };
+  };
+}
+
+/** Low-cadence persistent snapshot of the process-wide memory governor (`k: 'gov'`). */
+export interface RuntimeGovernorRecord extends RuntimeBase {
+  k: 'gov';
+  pressure: RuntimeGovernorPressure;
+  hostPressure: RuntimeGovernorPressure;
+  growthAllowed: boolean;
+  limitBytes: number;
+  chargedBytes: number;
+  headroomBytes: number;
+  replans: number;
+  resourceSuspensions: number;
+  resourceResumptions: number;
+  resourceTimeouts: number;
+  capacityExhausted: number;
+  metalOutOfMemory: number;
+  publicationsRefused: number;
+  deniedReservations: number;
+  ttftPartsMs?: { ownPrefill: number; claimWait: number; decode: number; otherPrefill: number };
+  decodeGapMs?: { p50: number; p99: number; max: number };
+  decodeGapCauses?: {
+    prefillUnit: RuntimeGovernorGapCause;
+    claimWait: RuntimeGovernorGapCause;
+    ssdRead: RuntimeGovernorGapCause;
+    poolRelease: RuntimeGovernorGapCause;
+    replan: RuntimeGovernorGapCause;
+    other: RuntimeGovernorGapCause;
+    prefillMs: number;
+  };
+  claims?: { waiting: number; bytes: number; oldestMs: number };
+  resourceWaits?: {
+    memory: number;
+    concurrency: number;
+    suspended: number;
+    draining: boolean;
+    heldBehindRefusal: number;
+    oldestMs: number;
+  };
+  accounts?: Array<{ name: string; current: number }>;
+  scheduler?: RuntimeGovernorSchedulerSnapshot[];
+  dflash2States?: RuntimeGovernorDFlash2Snapshot;
+  decisions?: string[];
 }
 
 export interface RuntimeLoadRecord extends RuntimeBase {
@@ -192,6 +322,7 @@ export type RuntimeTraceRecord =
   | RuntimeProcRecord
   | RuntimeSampleRecord
   | RuntimeSchedRecord
+  | RuntimeGovernorRecord
   | RuntimeLoadRecord
   | RuntimeExitRecord;
 
@@ -285,7 +416,7 @@ export interface RuntimeLiveGovernor {
 }
 
 /** `live-<pid>.json`: replaced atomically (tmp + rename). */
-export interface RuntimeLiveFile {
+export interface RuntimeLiveFile extends RuntimeHardwareFingerprint {
   v: 3;
   pid: number;
   startedAt: number;
@@ -313,9 +444,17 @@ export interface RuntimeLiveFile {
     physFootprint?: number;
     peakPhysFootprint?: number;
     swapUsed?: number;
+    swapTotal?: number;
+    diskReadBytes?: number;
+    memorystatusLevel?: number;
+    freeVramBytes?: number;
   };
   /** Memory governor pressure and publication counters from the last health poll; null while inactive. */
   governor: RuntimeLiveGovernor | null;
+  /** Resident models whose native model thread panicked or exited abnormally (omitted when healthy). */
+  unhealthyModels?: Array<{ name: string; reason: string }>;
+  /** Outcome of the most recent load bracket (omitted when no load has settled yet). */
+  lastLoad?: { label: string; startedAt: number; finishedAt?: number; ok?: boolean; error?: string };
   /** Lane-ms per state since the process started, rounded; `loading` is wall ms with a load in flight. */
   work: { ms: WorkMs };
   /**
@@ -343,6 +482,43 @@ function utcDay(ts: number): string {
   return new Date(ts).toISOString().slice(0, 10);
 }
 
+const GOV_NEEDLE = Buffer.from('"gov"');
+
+/**
+ * Sum UTF-8 byte lengths (including line terminators) of existing `k: 'gov'` records in a reopened
+ * daily file so the per-file governor sub-quota survives process/sink restarts.
+ */
+async function measureExistingGovBytes(file: string, existingSize: number): Promise<number> {
+  if (existingSize <= 0) return 0;
+  if (existingSize >= RUNTIME_FILE_MAX_BYTES) return RUNTIME_GOV_FILE_MAX_BYTES;
+  try {
+    const buf = await readFile(file);
+    let govBytes = 0;
+    let offset = 0;
+    while (offset < buf.length) {
+      const nl = buf.indexOf(0x0a, offset);
+      const lineEnd = nl === -1 ? buf.length : nl;
+      const nextOffset = nl === -1 ? buf.length : nl + 1;
+      if (lineEnd > offset) {
+        if (buf.subarray(offset, lineEnd).includes(GOV_NEEDLE)) {
+          try {
+            const parsed = JSON.parse(buf.toString('utf8', offset, lineEnd)) as { k?: unknown };
+            if (parsed !== null && typeof parsed === 'object' && parsed.k === 'gov') {
+              govBytes += nextOffset - offset;
+            }
+          } catch {
+            // Ignore torn or unparseable lines.
+          }
+        }
+      }
+      offset = nextOffset;
+    }
+    return govBytes;
+  } catch {
+    return Math.min(existingSize, RUNTIME_GOV_FILE_MAX_BYTES);
+  }
+}
+
 /**
  * Async append-only sink: one `appendFile` in flight, FIFO queue capped at
  * {@link SINK_QUEUE_MAX}, day rotation by the record's UTC date, never throws.
@@ -357,6 +533,8 @@ export class RuntimeTrace {
   private closed = false;
   private file: string | null = null;
   private fileBytes = 0;
+  private govFile: string | null = null;
+  private govBytesWritten = 0;
   private headerFile: string | null = null;
   private dirReady = false;
   /** The open file may end in a torn line: the next append starts with a line break. */
@@ -439,14 +617,44 @@ export class RuntimeTrace {
         await mkdir(this.dir, { recursive: true });
         this.dirReady = true;
       }
-      this.file = file;
-      this.fileBytes = await stat(file).then(
+      const fileBytes = await stat(file).then(
         (s) => s.size,
         () => 0,
       );
-      this.lead = this.fileBytes > 0;
+      if (file !== this.govFile) {
+        this.govFile = file;
+        this.govBytesWritten = await measureExistingGovBytes(file, fileBytes);
+      } else if (fileBytes === 0) {
+        this.govBytesWritten = 0;
+      }
+      this.file = file;
+      this.fileBytes = fileBytes;
+      this.lead = fileBytes > 0;
     }
-    if (this.fileBytes >= RUNTIME_FILE_MAX_BYTES && rec.k !== 'load' && rec.k !== 'exit') return;
+    let preSerialized: string | undefined;
+    if (rec.k === 'gov') {
+      if (this.govBytesWritten >= RUNTIME_GOV_FILE_MAX_BYTES || this.fileBytes >= RUNTIME_FILE_MAX_BYTES) {
+        this.dropped += 1;
+        return;
+      }
+      preSerialized = `${JSON.stringify(rec)}\n`;
+      const recBytes = Buffer.byteLength(preSerialized);
+      if (recBytes >= GOV_LINE_MAX_BYTES) {
+        this.dropped += 1;
+        return;
+      }
+      const leadBytes = this.headerFile === file && this.lead ? 1 : 0;
+      if (
+        this.govBytesWritten + recBytes + leadBytes > RUNTIME_GOV_FILE_MAX_BYTES ||
+        this.fileBytes + recBytes + leadBytes > RUNTIME_FILE_MAX_BYTES
+      ) {
+        this.dropped += 1;
+        return;
+      }
+    } else if (this.fileBytes >= RUNTIME_FILE_MAX_BYTES && rec.k !== 'load' && rec.k !== 'exit') {
+      if (rec.k === 'sample' || rec.k === 'sched') this.dropped += 1;
+      return;
+    }
     if (this.headerFile !== file && rec.k !== 'proc') {
       // An earlier process with the same pid may own this day file: every sink writes its own header.
       this.headerFile = file;
@@ -457,20 +665,34 @@ export class RuntimeTrace {
         throw err;
       }
     }
-    await this.appendLine(file, rec);
+    await this.appendLine(file, rec, preSerialized);
     if (rec.k === 'proc') this.headerFile = file;
   }
 
-  private async appendLine(file: string, rec: RuntimeTraceRecord): Promise<void> {
-    const json = `${JSON.stringify(rec)}\n`;
-    if (Buffer.byteLength(json) >= LINE_MAX_BYTES) return;
+  private async appendLine(file: string, rec: RuntimeTraceRecord, preSerialized?: string): Promise<void> {
+    const json = preSerialized ?? `${JSON.stringify(rec)}\n`;
+    const maxBytes = rec.k === 'gov' ? GOV_LINE_MAX_BYTES : LINE_MAX_BYTES;
+    if (Buffer.byteLength(json) >= maxBytes) {
+      if (rec.k !== 'proc') this.dropped += 1;
+      return;
+    }
+    const line = this.lead ? `\n${json}` : json;
+    const lineBytes = Buffer.byteLength(line);
+    if (
+      rec.k === 'gov' &&
+      (this.govBytesWritten + lineBytes > RUNTIME_GOV_FILE_MAX_BYTES ||
+        this.fileBytes + lineBytes > RUNTIME_FILE_MAX_BYTES)
+    ) {
+      this.dropped += 1;
+      return;
+    }
     if (!this.dirReady) {
       await mkdir(this.dir, { recursive: true });
       this.dirReady = true;
     }
-    const line = this.lead ? `\n${json}` : json;
     await appendFile(file, line);
     this.lead = false;
-    this.fileBytes += Buffer.byteLength(line);
+    this.fileBytes += lineBytes;
+    if (rec.k === 'gov') this.govBytesWritten += lineBytes;
   }
 }

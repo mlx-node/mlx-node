@@ -13,6 +13,8 @@ vi.mock('@mlx-node/core', () => ({
 
 import {
   EDGE_COALESCE_MS,
+  GOV_BUSY_MS,
+  GOV_COUNTER_DEBOUNCE_MS,
   LIVE_DEAD_AFTER_MS,
   SAMPLE_BUSY_MS,
   SAMPLE_IDLE_MS,
@@ -32,6 +34,7 @@ import {
 } from '../../../packages/server/src/native-progress.js';
 import type { ResidentModel } from '../../../packages/server/src/registry.js';
 import type {
+  RuntimeGovernorRecord,
   RuntimeLiveFile,
   RuntimeLoadRecord,
   RuntimeSampleRecord,
@@ -77,6 +80,9 @@ function schedStats(overrides: Partial<SchedulerStats> = {}): SchedulerStats {
     preemptions: 0,
     preemptionsRecompute: 0,
     preemptionsSsd: 0,
+    prefillTokens: 0,
+    prefillMicros: 0,
+    replans: 0,
     ...overrides,
   };
 }
@@ -1665,5 +1671,231 @@ describe('runtime sampler', () => {
     expect('physFootprint' in first).toBe(false);
     expect('peakPhysFootprint' in first).toBe(false);
     expect('swapUsed' in first).toBe(false);
+  });
+
+  it('stamps hardware fingerprint, extended memory + freeVramBytes, unhealthyModels, and lastLoad on live and sample records', async () => {
+    const longErr = `line1\nline2 ${'e'.repeat(350)}`;
+    const records = start([], {
+      runtimeCapabilities: () => ({
+        backend: 'cuda',
+        gpuName: 'NVIDIA RTX 5090',
+        gpuCoreCount: 170,
+        cudaSmMajor: 12,
+        cudaSmMinor: 0,
+        isUnifiedMemory: false,
+        mlxVersion: '0.33.0',
+      }),
+      freeDeviceMemory: () => 24_000_000_000,
+      processMemory: () => ({
+        physFootprint: 4_000_000_000,
+        peakPhysFootprint: 5_000_000_000,
+        swapUsed: 128_000_000,
+        swapTotal: 2_000_000_000,
+        diskReadBytes: 987_654_321,
+        memorystatusLevel: 72,
+      }),
+      health: () => ({
+        status: 'error',
+        unhealthyModels: [{ id: 'broken-model', reason: 'panic:\nthread died' }],
+        lastLoad: { label: 'broken-model', startedAt: T0 - 500, finishedAt: T0 - 100, ok: false, error: longErr },
+      }),
+    });
+    await landed();
+    const live = readLive();
+    expect(live).toMatchObject({
+      backend: 'cuda',
+      gpuName: 'NVIDIA RTX 5090',
+      gpuCoreCount: 170,
+      cudaSmMajor: 12,
+      cudaSmMinor: 0,
+      isUnifiedMemory: false,
+      mlxVersion: '0.33.0',
+      mem: {
+        diskReadBytes: 987_654_321,
+        swapTotal: 2_000_000_000,
+        memorystatusLevel: 72,
+        freeVramBytes: 24_000_000_000,
+      },
+      unhealthyModels: [{ name: 'broken-model', reason: 'panic: thread died' }],
+    });
+    expect(live.lastLoad?.label).toBe('broken-model');
+    expect(live.lastLoad?.ok).toBe(false);
+    expect(live.lastLoad?.error?.length).toBeLessThanOrEqual(300);
+    expect(live.lastLoad?.error).not.toContain('\n');
+
+    const first = samples(records)[0]!;
+    expect(first).toMatchObject({
+      diskReadBytes: 987_654_321,
+      swapTotal: 2_000_000_000,
+      memorystatusLevel: 72,
+      freeVramBytes: 24_000_000_000,
+    });
+  });
+
+  it('emits prefillTokens, prefillMicros, and replans on sched records and persists gov records on cadence and counter changes', async () => {
+    const binding = fakeBinding(async () => schedStats({ prefillTokens: 12_345, prefillMicros: 456_789, replans: 4 }));
+    let replans = 1;
+    let pressure = 'normal';
+    const decisions = Array.from({ length: 40 }, (_, i) => `d${i}\n${'a'.repeat(260)}`);
+    const records = start([binding.entry], {
+      health: () => ({
+        status: 'ok',
+        memory_governor: {
+          limit: 64_000_000_000,
+          charged: 40_000_000_000,
+          headroom: 24_000_000_000,
+          pressure,
+          denied_reservations: 1,
+          host: {
+            measured: true,
+            spare: 10_000_000_000,
+            spare_reserve: 4_000_000_000,
+            headroom: 6_000_000_000,
+            system_pressure: 'normal',
+            growth_allowed: true,
+          },
+          accounts: [{ name: 'kv', current: 20_000_000_000 }],
+          claims: { waiting: 0, bytes: 0, oldest_ms: 0 },
+          resource_waits: {
+            memory: 0,
+            concurrency: 0,
+            suspended: 0,
+            draining: false,
+            held_behind_refusal: 0,
+            oldest_ms: 0,
+          },
+          counters: {
+            replans,
+            resource_suspensions: 0,
+            resource_resumptions: 0,
+            resource_timeouts: 0,
+            capacity_exhausted: 0,
+            publications_refused: 2,
+            metal_out_of_memory: 0,
+          },
+          ttft_parts_ms: { own_prefill: 100, claim_wait: 5, decode: 2, other_prefill: 3 },
+          decode_gap_ms: { p50: 15, p99: 40, max: 120 },
+          decode_gap_causes: {
+            prefill_unit: { gaps: 1, ms: 550 },
+            claim_wait: { gaps: 0, ms: 0 },
+            ssd_read: { gaps: 0, ms: 0 },
+            pool_release: { gaps: 0, ms: 0 },
+            replan: { gaps: 0, ms: 0 },
+            other: { gaps: 0, ms: 0 },
+            prefill_ms: 550,
+          },
+          decisions,
+          dflash2_states: { disk_state_publications: 5, disk: { mode: 'persistent', limit_bytes: 1_000_000_000 } },
+        },
+      }),
+    });
+
+    await vi.advanceTimersByTimeAsync(0);
+    const sched = records.filter((r): r is RuntimeSchedRecord => r.k === 'sched');
+    expect(sched).toHaveLength(1);
+    expect(sched[0]).toMatchObject({ prefillTokens: 12_345, prefillMicros: 456_789, replans: 4 });
+
+    const govs = () => records.filter((r): r is RuntimeGovernorRecord => r.k === 'gov');
+    // Startup tick + idle sched flush emitted gov records with capped/sanitized decisions.
+    expect(govs().length).toBeGreaterThanOrEqual(1);
+    const firstGov = govs()[0]!;
+    expect(firstGov).toMatchObject({
+      k: 'gov',
+      pressure: 'normal',
+      hostPressure: 'normal',
+      growthAllowed: true,
+      limitBytes: 64_000_000_000,
+      chargedBytes: 40_000_000_000,
+      headroomBytes: 24_000_000_000,
+      replans: 1,
+      publicationsRefused: 2,
+      deniedReservations: 1,
+      accounts: [{ name: 'kv', current: 20_000_000_000 }],
+    });
+    expect(firstGov.decisions).toHaveLength(32);
+    expect(firstGov.decisions![0]).not.toContain('\n');
+    expect(firstGov.decisions![0]!.length).toBeLessThanOrEqual(240);
+
+    // Idle ticks without counter changes do NOT flood gov records.
+    const countAfterIdle = govs().length;
+    await vi.advanceTimersByTimeAsync(20_000);
+    expect(govs().length).toBe(countAfterIdle);
+
+    // Pressure/counter change emits a new gov record.
+    pressure = 'warning';
+    replans = 2;
+    await vi.advanceTimersByTimeAsync(5_000);
+    expect(govs().length).toBe(countAfterIdle + 1);
+    expect(govs().at(-1)).toMatchObject({ pressure: 'warning', replans: 2 });
+
+    // While busy, emits again after GOV_BUSY_MS (30 s) even if counters stay flat, not at 15 s.
+    expect(GOV_BUSY_MS).toBe(30_000);
+    expect(GOV_COUNTER_DEBOUNCE_MS).toBe(5_000);
+    binding.state.live = 1;
+    const beforeBusy = govs().length;
+    await vi.advanceTimersByTimeAsync(15_000);
+    expect(govs().length).toBe(beforeBusy);
+    await vi.advanceTimersByTimeAsync(GOV_BUSY_MS - 15_000);
+    expect(govs().length).toBe(beforeBusy + 1);
+
+    // Counter-only changes within GOV_COUNTER_DEBOUNCE_MS (5 s) are debounced, then emitted at 5 s.
+    const beforeDebounce = govs().length;
+    replans = 3;
+    await vi.advanceTimersByTimeAsync(2_000);
+    expect(govs().length).toBe(beforeDebounce);
+    replans = 4;
+    await vi.advanceTimersByTimeAsync(2_000);
+    expect(govs().length).toBe(beforeDebounce);
+    await vi.advanceTimersByTimeAsync(1_000);
+    expect(govs().length).toBe(beforeDebounce + 1);
+    expect(govs().at(-1)).toMatchObject({ replans: 4 });
+
+    // Pressure level changes emit immediately without waiting for the 5 s counter debounce.
+    const beforePressure = govs().length;
+    pressure = 'critical';
+    await vi.advanceTimersByTimeAsync(1_000);
+    expect(govs().length).toBe(beforePressure + 1);
+    expect(govs().at(-1)).toMatchObject({ pressure: 'critical' });
+  });
+
+  it('omits diskReadBytes for unsupported platform sentinel (0, 0, 0) but preserves genuine measured zero', async () => {
+    // 1. Windows/Linux sentinel: physFootprint === 0 -> omit physFootprint, peakPhysFootprint, diskReadBytes.
+    const sentinelRecords = start([], {
+      processMemory: () => ({
+        physFootprint: 0,
+        peakPhysFootprint: 0,
+        diskReadBytes: 0,
+      }),
+    });
+    await landed();
+    const sentinelLive = readLive();
+    expect('physFootprint' in sentinelLive.mem).toBe(false);
+    expect('peakPhysFootprint' in sentinelLive.mem).toBe(false);
+    expect('diskReadBytes' in sentinelLive.mem).toBe(false);
+    const sentinelSample = samples(sentinelRecords)[0]!;
+    expect('physFootprint' in sentinelSample).toBe(false);
+    expect('peakPhysFootprint' in sentinelSample).toBe(false);
+    expect('diskReadBytes' in sentinelSample).toBe(false);
+
+    await sampler!.stop();
+    sampler = null;
+
+    // 2. macOS genuine measured zero: physFootprint > 0 and diskReadBytes === 0 -> preserve diskReadBytes: 0.
+    const measuredRecords = start([], {
+      processMemory: () => ({
+        physFootprint: 128_000_000,
+        peakPhysFootprint: 128_000_000,
+        diskReadBytes: 0,
+      }),
+    });
+    await landed();
+    const measuredLive = readLive();
+    expect(measuredLive.mem.physFootprint).toBe(128_000_000);
+    expect(measuredLive.mem.peakPhysFootprint).toBe(128_000_000);
+    expect(measuredLive.mem.diskReadBytes).toBe(0);
+    const measuredSample = samples(measuredRecords)[0]!;
+    expect(measuredSample.physFootprint).toBe(128_000_000);
+    expect(measuredSample.peakPhysFootprint).toBe(128_000_000);
+    expect(measuredSample.diskReadBytes).toBe(0);
   });
 });

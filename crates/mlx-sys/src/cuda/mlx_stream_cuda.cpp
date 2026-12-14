@@ -59,6 +59,50 @@ int32_t cuda_device_static_memory_info(
   return 0;
 }
 
+int32_t cuda_gpu_device_name(char* out_buf, size_t buf_len) {
+#ifdef MLX_NODE_CUDA_ENABLED
+  try {
+    if (!mlx::core::cu::is_available()) {
+      return 0;
+    }
+    if (out_buf == nullptr || buf_len == 0) {
+      return -1;
+    }
+    int count = 0;
+    if (cudaGetDeviceCount(&count) != cudaSuccess || count <= 0) {
+      cudaGetLastError();
+      return 0;
+    }
+    int device = 0;
+    if (cudaGetDevice(&device) != cudaSuccess || device < 0 ||
+        device >= count) {
+      cudaGetLastError();
+      device = 0;
+    }
+    cudaDeviceProp prop{};
+    if (cudaGetDeviceProperties(&prop, device) == cudaSuccess &&
+        prop.name[0] != '\0') {
+      size_t len = 0;
+      while (len < sizeof(prop.name) && prop.name[len] != '\0') {
+        ++len;
+      }
+      size_t copy_len = std::min(len, buf_len - 1);
+      std::memcpy(out_buf, prop.name, copy_len);
+      out_buf[copy_len] = '\0';
+      return 1;
+    }
+    cudaGetLastError();
+    return -1;
+  } catch (...) {
+    return -1;
+  }
+#else
+  (void)out_buf;
+  (void)buf_len;
+#endif
+  return 0;
+}
+
 }  // namespace mlx_node
 
 #ifdef MLX_NODE_CUDA_INCLUDE_DIR

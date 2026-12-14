@@ -20,11 +20,12 @@ import type { ChatMode, CommandView } from '../../lib/chat-types';
 import { matchCommands } from '../../lib/command-match';
 
 /** The app commands the page runs, in list order, with their words. */
-const APP_ROWS: ReadonlyArray<{ op: AppCommand; about: string; workOnly?: true }> = [
+const APP_ROWS: ReadonlyArray<{ op: AppCommand; about: string; words?: string; workOnly?: true }> = [
   { op: 'compact', about: CHAT.slash.about.compact },
   { op: 'context', about: CHAT.slash.about.context },
   { op: 'export-for-debug', about: CHAT.slash.about.exportForDebug },
   { op: 'fork', about: CHAT.slash.about.fork },
+  { op: 'perf-metrics', about: CHAT.slash.about.perfMetrics, words: CHAT.slash.hint.perfMetrics },
   { op: 'plan', about: CHAT.slash.about.plan, workOnly: true },
   { op: 'recap', about: CHAT.slash.about.recap },
   { op: 'rewind', about: CHAT.slash.about.rewind },
@@ -60,7 +61,7 @@ export function slashRows(mode: ChatMode, list: readonly CommandView[] | null): 
     name: row.op,
     group: 'builtin',
     about: row.about,
-    words: null,
+    words: row.words ?? null,
     aliases: APP_COMMANDS[row.op],
   }));
   if (mode === 'chat') return { rows, later: false };
@@ -109,7 +110,11 @@ export function slashDraft(draft: string, mode: ChatMode, list: readonly Command
 
 /** The reason slot's hint for a command with no words typed yet: its words, else "Enter to run". */
 export function slashHint(slash: SlashDraft): string | undefined {
-  if (slash.kind === 'app') return slash.args === '' ? CHAT.slash.run : undefined;
+  if (slash.kind === 'app') {
+    if (slash.args !== '') return undefined;
+    const row = APP_ROWS.find((entry) => entry.op === slash.op);
+    return row?.words ?? CHAT.slash.run;
+  }
   if (slash.kind === 'agent') return slash.args === '' ? (slash.words ?? CHAT.slash.run) : undefined;
   return undefined;
 }

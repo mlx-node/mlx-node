@@ -51,6 +51,7 @@ fn cfg(max_new_tokens: i32) -> ChatConfig {
         thinking_end_text: None,
         include_reasoning: Some(true),
         report_performance: Some(true),
+        perf_metrics: None,
         reuse_cache: Some(true),
         enable_mtp: None,
         mtp_depth: None,

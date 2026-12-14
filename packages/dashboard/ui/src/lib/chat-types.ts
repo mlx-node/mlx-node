@@ -108,6 +108,8 @@ export interface ConversationInfo {
   neverRules?: number;
   /** The thinking level picked for the conversation (`composer/<id>.json`); absent: the model's default. */
   thinking?: ThinkingLevel;
+  /** Opt-in detailed per-turn perf metrics (`composer/<id>.json`); absent or false means off. */
+  perfMetrics?: boolean;
 }
 export type ConversationRow = ConversationInfo & { turns: number };
 
