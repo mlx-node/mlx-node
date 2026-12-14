@@ -19,7 +19,8 @@
 //    text file of dist/client.
 // 3. Colored code. Every code block a mock draws (figure[data-language] inside [data-portato-mock]) holds at least
 //    one role span, so a build never ships a block the highlighter did not color. Pictures: every <img> in a mock is
-//    one of MOCK_PICTURES (the made-up letter photo's tile, src/portato/picture-strip.site.ts), each of them is drawn
+//    an inline SVG a demo draws in its source, or one of MOCK_PICTURES (the made-up letter photo's tile,
+//    src/portato/picture-strip.site.ts), each of them is drawn
 //    and is in dist/client as public/ holds it. The whole photo (FULL_PICTURES, the hover card's and the viewer's) is
 //    in dist/client as public/ holds it, is named by a client script and by no HTML file, so no page loads it up front.
 // 4. What ships. No size limits: / draws mocks (its share of the page is printed) and panel-frame.html exists. No
@@ -555,6 +556,8 @@ const blocksPerPage = [];
 const htmlShare = new Map();
 /** The only pictures a mock may draw. */
 const MOCK_PICTURES = ['/letter-tile.webp'];
+/** A picture a demo draws in its own source (an inline SVG): nothing is fetched. */
+const DRAWN_PICTURE = 'data:image/svg+xml,';
 /** The whole photo behind that tile: the picture island loads it on demand. */
 const FULL_PICTURES = ['/letter.webp'];
 const picturesDrawn = new Set();
@@ -573,6 +576,7 @@ for (const { where, html } of pages) {
     }
     for (const img of all(mock, (element) => element.tag === 'img')) {
       if (MOCK_PICTURES.includes(img.attrs.src)) picturesDrawn.add(img.attrs.src);
+      else if ((img.attrs.src ?? '').startsWith(DRAWN_PICTURE)) continue;
       else fail('pictures', `${where}: a mock draws ${img.attrs.src}, which is not one of ${MOCK_PICTURES.join(', ')}`);
     }
   }

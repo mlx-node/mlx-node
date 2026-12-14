@@ -1,5 +1,13 @@
 import { Highlighter, Pencil } from 'lucide-react';
-import { type DragEvent, type KeyboardEvent, type ReactElement, type ReactNode, type Ref, useState } from 'react';
+import {
+  type DragEvent,
+  type KeyboardEvent,
+  type ReactElement,
+  type ReactNode,
+  type Ref,
+  useId,
+  useState,
+} from 'react';
 import { flushSync } from 'react-dom';
 
 import { MediaDropzone } from '../../components/arc-x/media-dropzone/media-dropzone';
@@ -83,6 +91,7 @@ function describeRead(read: SourceRead): string {
 
 /** The left pane: the input to edit, or the sheets a run reads (with the cited spans once its answers are in). */
 export function SourcePane(props: SourcePaneProps): ReactElement {
+  const titleId = useId();
   const [editingKey, setEditingKey] = useState<string | null>(null);
   const read = props.read;
   const showRead = read !== null && (props.scanning || editingKey !== read.key);
@@ -127,15 +136,15 @@ export function SourcePane(props: SourcePaneProps): ReactElement {
     : 'Type or paste text, or drop an image or PDF. Both are optional.';
 
   return (
-    <section className={styles.sourcePane} aria-labelledby="system-one-source-title">
+    <section className={styles.sourcePane} aria-labelledby={titleId}>
       <header className={styles.paneHead}>
         <div className={styles.paneTitleGroup}>
           {showRead ? (
-            <h2 id="system-one-source-title" className={styles.paneTitle}>
+            <h2 id={titleId} className={styles.paneTitle}>
               {decide ? 'Case' : 'Source'}
             </h2>
           ) : (
-            <label id="system-one-source-title" htmlFor={TEXT_ID} className={styles.paneTitle}>
+            <label id={titleId} htmlFor={TEXT_ID} className={styles.paneTitle}>
               {decide ? 'Case' : 'Source'}
             </label>
           )}

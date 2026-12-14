@@ -8,7 +8,7 @@ import { compareAppVersions } from '../../../src/app-version.js';
 export type ChangeType = 'new' | 'improved' | 'fixed';
 
 /** A highlight's mini demo in the app dialog, drawn from the app's own components with example data. */
-export type DemoKey = 'agent-browser' | 'onepassword-fill' | 'remote-engine';
+export type DemoKey = 'work-skills' | 'system-one-source' | 'clef-decide';
 
 /** `D`: the demo keys it may name; the website's history names the demos it keeps. */
 export interface ChangelogHighlight<D extends string = DemoKey> {
@@ -38,90 +38,115 @@ export const CHANGE_TYPE_LABEL: Record<ChangeType, string> = { new: 'New', impro
 /** One entry: the newest version. */
 export const CHANGELOG: readonly ChangelogEntry[] = [
   {
-    version: '0.0.33',
-    date: '2026-12-10',
+    version: '0.0.34',
+    date: null,
     highlights: [
       {
-        title: 'The agent can use a browser',
-        text: 'In Chat and Work, the agent opens a page in Peek and clicks, types, presses keys and reads while you watch. It asks before its first click, typing or key press on a site unless Work is set to Bypass, and after reading mail (Ask before web and browser) opening pages and typing still ask even in Bypass. You can take over or stop it at any time.',
-        demo: 'agent-browser',
+        title: 'Add skills to Work',
+        text: 'In Settings › Coding, install skills from a GitHub repository, a folder or a plugin marketplace, for all your projects or just one, and use them as slash commands in Work. Before anything is installed, you see each skill and its files, and whether it comes with scripts.',
+        demo: 'work-skills',
       },
       {
-        title: 'Sign in with 1Password',
-        text: 'Connect the 1Password app in Settings › Integrations, and Peek fills your logins and one-time codes after you approve. Your passwords stay in 1Password, and the model never sees them.',
-        demo: 'onepassword-fill',
+        title: 'System One shows what it reads',
+        text: 'While a run reads your text, images or PDF pages, System One shows them beside the answers, and in Extract you can select a field to see the words it came from. A run and its answers are still there when you leave the page and come back.',
+        demo: 'system-one-source',
       },
       {
-        title: "Start a paired device's engine",
-        text: 'When the engine of your other device is off, Portato says why and starts it with one click. You can also download models to that device from your Models page.',
-        demo: 'remote-engine',
+        title: 'Clef-2 decides with images',
+        text: 'Decide in System One can now use Clef-2, which reads up to four images along with your case. You can download it on the Models page or from Get models in System One.',
+        demo: 'clef-decide',
       },
     ],
     changes: [
       {
         type: 'new',
-        text: 'In Peek, 1Password can also save a new login, or make a strong password for you when you sign up.',
-        pr: 533,
+        text: 'Settings › Appearance has a Status icon switch that hides Portato from the menu bar on Mac, or from the system tray on Windows and Linux, where closing the window then quits it.',
+        pr: 541,
       },
       {
         type: 'new',
-        text: '"Agents can ask to sign in" in Settings › Integrations lets the agent ask for a saved login. It is off until you turn it on, and you approve each fill on this device.',
-        pr: 533,
+        text: 'Cmd+W (Ctrl+W on Windows and Linux) closes the window, or the Peek tab when Peek has focus.',
+        pr: 541,
       },
       {
         type: 'new',
-        text: "A web search API key or a remote server's token can come from 1Password. Portato reads it only when it needs it.",
-        pr: 533,
+        text: 'In Chat and Work, Tab moves to the message box when no button or field has focus.',
+        pr: 541,
       },
       {
         type: 'new',
-        text: 'On Mac and Linux, Portato stops a Work command that uses too much memory, so your conversation can go on.',
-        pr: 537,
+        text: 'Type /perf-metrics in a Chat or Work conversation to record its speed details, so Export for debug shows where the time went.',
+        pr: 558,
+      },
+      {
+        type: 'new',
+        text: "The Command Palette can open or close a Peek tab, show the agent's tab, take it over or hand it back, and stop the agent's browsing.",
+        pr: 557,
+      },
+      {
+        type: 'new',
+        text: 'On RTX Spark and DGX Spark, the Models page offers Clef-2 as an NVFP4-MXFP8 build, which loads in about 5 seconds on RTX Spark.',
+        pr: 555,
       },
       {
         type: 'improved',
-        text: 'Work now keeps the sign-ins of your MCP servers in an encrypted store locked by your keychain. Sign in to each server again after this update.',
-        pr: 535,
+        text: 'When you switch a Chat or Work conversation to a model of another family, the thread says it is compacted for the new model, and why.',
+        pr: 559,
       },
       {
         type: 'improved',
-        text: 'The engine now starts without a model, and a model you download answers without an engine restart.',
-        pr: 536,
+        text: 'In Peek, your matching 1Password logins and one-time codes show right under the field you click into, and picking one opens the approval sheet.',
+        pr: 551,
       },
       {
         type: 'improved',
-        text: 'In Settings › Remote, "Inference only" is now "Engine only". Devices you already paired this way can also download models to this device, and start or stop its engine.',
-        pr: 536,
+        text: "In Chat and Work, the agent's page screenshots are kept with the conversation, so they still show after you open it again.",
+        pr: 557,
       },
       {
         type: 'improved',
-        text: 'On RTX Spark, Qwen4 reads prompts about 48% faster in a long agent session.',
-        pr: 538,
+        text: 'Chat bubbles no longer show a time tooltip when you hover over them.',
+        pr: 541,
       },
       {
         type: 'improved',
-        text: 'On RTX Spark, Qwen4 writes 13 to 18% faster when 2 to 4 answers run at once.',
-        pr: 532,
+        text: 'On RTX Spark and DGX Spark, the recommended Qwen4-35B-A3B download on the Models page is now the NVFP4-MXFP8 build.',
+        pr: 544,
       },
       {
         type: 'improved',
-        text: 'On RTX Spark, the cache of a long Qwen4 chat takes less than a third of the memory it took before.',
-        pr: 534,
+        text: 'On RTX Spark, Clairic in System One reads images, PDFs and text 10 to 39% faster and uses up to 3.8 GB less memory.',
+        pr: 548,
       },
       {
         type: 'improved',
-        text: "In Work, a subagent's view shows its steps with the same icons and rows as the main thread.",
-        pr: 537,
+        text: 'On RTX Spark and DGX Spark, System One offers new NVFP4-MXFP8 builds of Clairic, which read long text about twice as fast as 0.0.33 did on RTX Spark.',
+        pr: 550,
+      },
+      {
+        type: 'improved',
+        text: "In Work, Node.js commands show their own icon, and on Windows a command run through its .exe or .cmd file shows its program's icon too.",
+        pr: 544,
       },
       {
         type: 'fixed',
-        text: 'On RTX Spark, unloading Qwen4 gives its memory back.',
-        pr: 532,
+        text: 'On Macs with 96 GB of memory or more, Qwen4-35B-A3B UD-Q6_K loads in 3 to 4 seconds again and takes over 20 GB less memory.',
+        pr: 552,
       },
       {
         type: 'fixed',
-        text: 'A new Work chat keeps its folder after you delete the last conversation of that project.',
-        pr: 537,
+        text: 'On Macs with 16 GB of memory or less, Qwen3 no longer slows down from swapping right after it loads.',
+        pr: 540,
+      },
+      {
+        type: 'fixed',
+        text: 'In System One on a Mac, Auto-detect with an image no longer fails with a grammar error.',
+        pr: 545,
+      },
+      {
+        type: 'fixed',
+        text: "In Work, Qwen4 no longer stops with an error when a file or tool output quotes the model's image markers.",
+        pr: 554,
       },
     ],
   },

@@ -99,6 +99,75 @@ function PlannedSkillFiles({ skill }: { skill: PlannedSkill }): ReactElement {
   );
 }
 
+/** The top of the review step: where the skills come from, the commit they were read at, and where they go. */
+export function PlanSummary({
+  plan,
+}: {
+  plan: Pick<SkillPlanResponse, 'sourceLabel' | 'resolvedSha' | 'targetDir'>;
+}): ReactElement {
+  return (
+    <div className={styles.planSummary}>
+      <div className={styles.planSourceRow}>
+        <span className={styles.planSource}>{plan.sourceLabel}</span>
+        {plan.resolvedSha !== undefined && plan.resolvedSha !== '' ? (
+          <Badge tone="neutral" size="sm">
+            {shortSha(plan.resolvedSha)}
+          </Badge>
+        ) : null}
+      </div>
+      <div className={styles.planDest}>
+        <PathText path={plan.targetDir} keepEnd />
+      </div>
+    </div>
+  );
+}
+
+/** One skill of a source with several: its box to pick it, what it is, and its files under a disclosure. */
+export function PlannedSkillCard(props: {
+  skill: PlannedSkill;
+  checked: boolean;
+  disabled: boolean;
+  onToggle: () => void;
+}): ReactElement {
+  const { skill } = props;
+  const filesLabel =
+    skill.files.length === 1
+      ? SKILLS.install.filesToggleOne
+      : fill(SKILLS.install.filesToggleMany, { n: skill.files.length });
+  return (
+    <div className={styles.previewCard}>
+      <label className={styles.checkLabel}>
+        <input
+          type="checkbox"
+          className={styles.checkbox}
+          checked={props.checked}
+          disabled={props.disabled}
+          onChange={props.onToggle}
+        />
+        <span className={styles.previewInfo}>
+          <span className={styles.skillHeader}>
+            <span className={styles.skillName}>/{skill.name}</span>
+            {skill.conflict ? (
+              <Badge tone="warning" size="sm">
+                {SKILLS.install.willOverwrite}
+              </Badge>
+            ) : null}
+            {skill.hasScripts ? (
+              <Badge tone="warning" size="sm">
+                {SKILLS.install.includesScripts}
+              </Badge>
+            ) : null}
+          </span>
+          {skill.description !== '' ? <span className={styles.previewDesc}>{skill.description}</span> : null}
+        </span>
+      </label>
+      <Disclosure title={filesLabel} meta={formatBytes(skill.totalBytes)}>
+        <PlannedSkillFiles skill={skill} />
+      </Disclosure>
+    </div>
+  );
+}
+
 /** Two-step skill installer: choose source & target (Step 1) → review staged files & commit (Step 2). */
 export function InstallSkillDialog(props: InstallSkillDialogProps): ReactElement {
   const { open, onOpenChange } = props;
@@ -677,19 +746,7 @@ export function InstallSkillDialog(props: InstallSkillDialogProps): ReactElement
           </div>
         ) : (
           <div className={styles.dialogBody}>
-            <div className={styles.planSummary}>
-              <div className={styles.planSourceRow}>
-                <span className={styles.planSource}>{plan.sourceLabel}</span>
-                {plan.resolvedSha !== undefined && plan.resolvedSha !== '' ? (
-                  <Badge tone="neutral" size="sm">
-                    {shortSha(plan.resolvedSha)}
-                  </Badge>
-                ) : null}
-              </div>
-              <div className={styles.planDest}>
-                <PathText path={plan.targetDir} keepEnd />
-              </div>
-            </div>
+            <PlanSummary plan={plan} />
 
             {skippedHooks.length > 0 ? (
               <Alert tone="warning" title={SKILLS.install.skippedHooksTitle}>
@@ -733,47 +790,15 @@ export function InstallSkillDialog(props: InstallSkillDialogProps): ReactElement
                   </Button>
                 </div>
                 <div className={styles.previewList}>
-                  {plan.skills.map((skill) => {
-                    const checked = selectedNames.has(skill.name);
-                    const filesLabel =
-                      skill.files.length === 1
-                        ? SKILLS.install.filesToggleOne
-                        : fill(SKILLS.install.filesToggleMany, { n: skill.files.length });
-                    return (
-                      <div key={skill.name} className={styles.previewCard}>
-                        <label className={styles.checkLabel}>
-                          <input
-                            type="checkbox"
-                            className={styles.checkbox}
-                            checked={checked}
-                            disabled={installing}
-                            onChange={() => toggleSkill(skill.name)}
-                          />
-                          <span className={styles.previewInfo}>
-                            <span className={styles.skillHeader}>
-                              <span className={styles.skillName}>/{skill.name}</span>
-                              {skill.conflict ? (
-                                <Badge tone="warning" size="sm">
-                                  {SKILLS.install.willOverwrite}
-                                </Badge>
-                              ) : null}
-                              {skill.hasScripts ? (
-                                <Badge tone="warning" size="sm">
-                                  {SKILLS.install.includesScripts}
-                                </Badge>
-                              ) : null}
-                            </span>
-                            {skill.description !== '' ? (
-                              <span className={styles.previewDesc}>{skill.description}</span>
-                            ) : null}
-                          </span>
-                        </label>
-                        <Disclosure title={filesLabel} meta={formatBytes(skill.totalBytes)}>
-                          <PlannedSkillFiles skill={skill} />
-                        </Disclosure>
-                      </div>
-                    );
-                  })}
+                  {plan.skills.map((skill) => (
+                    <PlannedSkillCard
+                      key={skill.name}
+                      skill={skill}
+                      checked={selectedNames.has(skill.name)}
+                      disabled={installing}
+                      onToggle={() => toggleSkill(skill.name)}
+                    />
+                  ))}
                 </div>
               </>
             ) : (
