@@ -1774,12 +1774,19 @@ describe('visibleSystemOneCatalog', () => {
       ['linux', LINUX_SPARK_GPU],
       ['win32', WIN_SPARK_GPU],
     ] as const) {
-      // RTX/DGX Spark (unified CUDA): ONLY NVFP4-MXFP8 is offered.
+      // RTX/DGX Spark (unified CUDA): ONLY NVFP4-MXFP8 is offered, with no redundant "Recommended on Spark" note.
       expect(sparkSystemOneBuilds(BIG_MAC, platform, sparkGpu), `${platform} Spark`).toEqual({
         flash: [['NVFP4-MXFP8', 'Brooooooklyn/Clairic-Flash-NVFP4-MXFP8']],
         full: [['NVFP4-MXFP8', 'Brooooooklyn/Clairic-NVFP4-MXFP8']],
         clef2: [['NVFP4-MXFP8', 'Brooooooklyn/Clef-2-NVFP4-MXFP8']],
       });
+      for (const label of ['Clairic Flash (9B)', 'Clairic (27B)', 'Clef-2 (35B-A3B)']) {
+        const entry = visibleSystemOneCatalog(BIG_MAC, platform, sparkGpu).find((e) => e.label === label);
+        expect(
+          entry?.builds.map((b) => b.note),
+          `${platform} ${label} note`,
+        ).toEqual([undefined]);
+      }
       // Discrete CUDA (non-unified): ONLY GGUF is offered.
       expect(sparkSystemOneBuilds(BIG_MAC, platform, DISCRETE_48G_GPU), `${platform} discrete CUDA`).toEqual({
         flash: [['UD-Q4_K_XL', 'Brooooooklyn/Clairic-Flash-GGUF']],
