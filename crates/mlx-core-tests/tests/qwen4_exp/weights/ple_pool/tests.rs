@@ -6018,3 +6018,294 @@ fn ple_pool_stale_admission_gen_blocks_anchor_cache_republication_and_races() {
         "PlePool::evict_to(target > 0) must perform a single serialized admission_gen advance"
     );
 }
+
+#[test]
+fn ple_pool_evict_to_holds_state_across_mid_sweep_races_for_full_and_partial_eviction() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::mpsc;
+
+    let total_rows = 2_048usize;
+    let width = PLE_ROW_CACHE_WIDTH;
+    let format = InlinePleFormat::Q8_0;
+    let offset = 64usize;
+    let (raw, row_bytes) = build_synthetic_table(format, total_rows, width, offset);
+    let tmp = TempBin::new(&raw);
+    let file = Arc::new(File::open(&tmp.path).unwrap());
+    let table = TableIdentity {
+        path: tmp.path.clone(),
+        table_offset: offset as u64,
+        format,
+        width,
+        row_bytes,
+    };
+
+    let pool = Arc::new(PlePool::new_with_cache_mb(4, 1).unwrap());
+    let tid = pool.register_row_cache_table(&table);
+    assert_ne!(tid, 0);
+
+    // Pick a deterministic row that hashes into shard 0 (freed on the very first
+    // iteration of `PleRowCache::evict_to`).
+    let shard0_row = (0..total_rows)
+        .find(|&r| pool.row_cache_locate_for_test(tid, r as u32).0 == 0)
+        .expect("must find a row hashing to shard 0");
+    let shard0_raw = make_raw_row(format, width, shard0_row + 7);
+    let anchor_rows: Vec<usize> = (0..256).collect();
+    let all_rows: Vec<usize> = (0..total_rows).collect();
+
+    // Helper: populate all 64 shards + AnchorCache.
+    let populate_all = |p: &PlePool, prefetch_gen: u64| {
+        let _ = p
+            .submit_decode(Arc::clone(&file), table.clone(), &all_rows)
+            .unwrap()
+            .join()
+            .unwrap();
+        p.submit_prefetch(prefetch_gen, Arc::clone(&file), table.clone(), &anchor_rows);
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while p.anchor_cache_snapshot().is_none() && Instant::now() < deadline {
+            thread::sleep(Duration::from_millis(2));
+        }
+        assert!(p.anchor_cache_snapshot().is_some());
+        assert!(p.row_cache_resident_bytes() > 0);
+    };
+
+    // 1. Mid-sweep `evict_to(0)` with NO trailing eviction:
+    //    - blocks mid-sweep inserts (`insert_with_ref_if_gen` + `insert`) on shard 0
+    //    - preserves pre-evict `admission_gen` until sweep ends so delayed inserts
+    //      that snapshotted `mid_gen` during the sweep STILL skip allocation after
+    //      `evict_to(0)` returns
+    //    - keeps pre-eviction AsyncProbe decode output bit-exact with 0 resident bytes
+    populate_all(&pool, 1);
+    let pre_evict_decode_ids: Vec<usize> = (0..1_024).collect();
+    let expected_decode = reference_decode(
+        format,
+        &raw,
+        offset,
+        row_bytes,
+        width,
+        &pre_evict_decode_ids,
+    );
+    let pre_evict_handle = pool
+        .submit_decode_with_priority(
+            Arc::clone(&file),
+            table.clone(),
+            &pre_evict_decode_ids,
+            PleDecodePriority::Prefill,
+        )
+        .unwrap();
+
+    let gen_before_full = pool.row_cache_admission_gen();
+    let (entered_tx, entered_rx) = mpsc::channel::<()>();
+    let (release_tx, release_rx) = mpsc::channel::<()>();
+    let release_rx = Arc::new(std::sync::Mutex::new(release_rx));
+    let pool_evict = Arc::clone(&pool);
+    let evictor = thread::spawn(move || {
+        let _hook = scoped_evict_shard_hook(move |shard_idx| {
+            if shard_idx == 0 {
+                let _ = entered_tx.send(());
+                let _ = release_rx.lock().unwrap().recv();
+            }
+        });
+        pool_evict.evict_to(0)
+    });
+
+    entered_rx
+        .recv_timeout(Duration::from_secs(5))
+        .expect("evict_to(0) must reach shard 0 pause point");
+
+    assert!(
+        pool.anchor_cache_snapshot().is_none(),
+        "AnchorCache must already be cleared mid-sweep"
+    );
+    let mid_gen_full = pool.row_cache_admission_gen();
+    let mid_bytes_before = pool.row_cache_resident_bytes();
+
+    // Attempt both generation-guarded and unconditional inserts into shard 0 mid-sweep.
+    pool.row_cache_insert_with_ref_if_gen(tid, shard0_row, &shard0_raw, true, mid_gen_full);
+    pool.row_cache_insert(tid, shard0_row, &shard0_raw);
+    assert_eq!(
+        pool.row_cache_resident_bytes(),
+        mid_bytes_before,
+        "mid-sweep inserts must not re-allocate freed shard 0"
+    );
+    let mut probe_buf = vec![0u8; row_bytes];
+    assert!(
+        !pool.row_cache_get_raw(tid, shard0_row, &mut probe_buf),
+        "shard 0 must stay empty mid-sweep"
+    );
+
+    release_tx.send(()).unwrap();
+    let freed_full = evictor.join().unwrap();
+    assert!(freed_full > 0);
+    assert_eq!(
+        pool.row_cache_admission_gen(),
+        gen_before_full + 1,
+        "full evict_to(0) must bump admission_gen once on sweep completion"
+    );
+    assert_ne!(
+        pool.row_cache_admission_gen(),
+        mid_gen_full,
+        "mid-sweep admission_gen must be stale once evict_to(0) returns"
+    );
+
+    // Delayed lookup (e.g. `Store` inline pread that snapshotted `mid_gen_full`
+    // mid-sweep and finished SSD I/O AFTER `evict_to(0)` returned) + pre-evict
+    // AsyncProbe decode join — with NO trailing `evict_to(0)`.
+    pool.row_cache_insert_with_ref_if_gen(tid, shard0_row, &shard0_raw, true, mid_gen_full);
+    assert_eq!(pre_evict_handle.join().unwrap(), expected_decode);
+    assert_eq!(
+        pool.row_cache_resident_bytes(),
+        0,
+        "no freed slabs may be re-allocated after evict_to(0) without any trailing eviction"
+    );
+    assert!(
+        pool.anchor_cache_snapshot().is_none(),
+        "AnchorCache must stay empty after evict_to(0) without any trailing eviction"
+    );
+
+    // 2. Mid-sweep `evict_to(0)` serializes racing `submit_prefetch` (`cache_decoded`
+    //    and warm-only) behind `PoolState` until the entire shard sweep finishes.
+    populate_all(&pool, 2);
+    let (entered_tx, entered_rx) = mpsc::channel::<()>();
+    let (release_tx, release_rx) = mpsc::channel::<()>();
+    let release_rx = Arc::new(std::sync::Mutex::new(release_rx));
+    let pool_evict = Arc::clone(&pool);
+    let evictor = thread::spawn(move || {
+        let _hook = scoped_evict_shard_hook(move |shard_idx| {
+            if shard_idx == 0 {
+                let _ = entered_tx.send(());
+                let _ = release_rx.lock().unwrap().recv();
+            }
+        });
+        pool_evict.evict_to(0)
+    });
+    entered_rx
+        .recv_timeout(Duration::from_secs(5))
+        .expect("evict_to(0) must pause at shard 0");
+
+    let prefetch_returned = Arc::new(AtomicBool::new(false));
+    let prefetch_returned_bg = Arc::clone(&prefetch_returned);
+    let pool_prefetch = Arc::clone(&pool);
+    let file_prefetch = Arc::clone(&file);
+    let table_prefetch = table.clone();
+    let rows_prefetch = anchor_rows.clone();
+    let racer = thread::spawn(move || {
+        pool_prefetch.submit_prefetch(50, file_prefetch, table_prefetch, &rows_prefetch);
+        prefetch_returned_bg.store(true, Ordering::Release);
+    });
+
+    thread::sleep(Duration::from_millis(30));
+    assert!(
+        !prefetch_returned.load(Ordering::Acquire),
+        "racing submit_prefetch must block on PoolState until evict_to(0) finishes sweeping shards"
+    );
+    assert!(
+        pool.anchor_cache_snapshot().is_none(),
+        "racing submit_prefetch must not publish AnchorCache mid-sweep"
+    );
+
+    release_tx.send(()).unwrap();
+    let _ = evictor.join().unwrap();
+    racer.join().unwrap();
+    assert!(
+        prefetch_returned.load(Ordering::Acquire),
+        "racing submit_prefetch must proceed once evict_to(0) completes"
+    );
+
+    // 3. Mid-sweep partial `evict_to(target > 0)` with NO trailing eviction:
+    //    - blocks mid-sweep inserts on freed shard 0
+    //    - blocks racing warm-only `submit_prefetch` behind `PoolState`
+    //    - leaves `resident_bytes <= target` and rejects delayed `mid_gen_partial`
+    //      inserts after return
+    populate_all(&pool, 3);
+    let full_bytes = pool.row_cache_resident_bytes();
+    let target_bytes = full_bytes / 2;
+    assert!(target_bytes > 0);
+    let gen_before_partial = pool.row_cache_admission_gen();
+
+    let (entered_tx, entered_rx) = mpsc::channel::<()>();
+    let (release_tx, release_rx) = mpsc::channel::<()>();
+    let release_rx = Arc::new(std::sync::Mutex::new(release_rx));
+    let pool_evict = Arc::clone(&pool);
+    let evictor = thread::spawn(move || {
+        let _hook = scoped_evict_shard_hook(move |shard_idx| {
+            if shard_idx == 0 {
+                let _ = entered_tx.send(());
+                let _ = release_rx.lock().unwrap().recv();
+            }
+        });
+        pool_evict.evict_to(target_bytes)
+    });
+    entered_rx
+        .recv_timeout(Duration::from_secs(5))
+        .expect("partial evict_to must pause at shard 0");
+
+    let mid_gen_partial = pool.row_cache_admission_gen();
+    let mid_bytes_partial = pool.row_cache_resident_bytes();
+    pool.row_cache_insert_with_ref_if_gen(tid, shard0_row, &shard0_raw, true, mid_gen_partial);
+    pool.row_cache_insert(tid, shard0_row, &shard0_raw);
+    assert_eq!(
+        pool.row_cache_resident_bytes(),
+        mid_bytes_partial,
+        "mid-sweep inserts must not re-allocate freed shard 0 during partial eviction"
+    );
+
+    let warm_returned = Arc::new(AtomicBool::new(false));
+    let warm_returned_bg = Arc::clone(&warm_returned);
+    let pool_warm = Arc::clone(&pool);
+    let file_warm = Arc::clone(&file);
+    let table_warm = table.clone();
+    let rows_warm = all_rows.clone();
+    let warm_racer = thread::spawn(move || {
+        pool_warm.submit_prefetch(60, file_warm, table_warm, &rows_warm);
+        warm_returned_bg.store(true, Ordering::Release);
+    });
+    thread::sleep(Duration::from_millis(30));
+    assert!(
+        !warm_returned.load(Ordering::Acquire),
+        "racing warm-only submit_prefetch must block on PoolState during partial evict_to"
+    );
+
+    release_tx.send(()).unwrap();
+    let freed_partial = evictor.join().unwrap();
+    assert!(freed_partial > 0);
+    assert_eq!(
+        pool.row_cache_admission_gen(),
+        gen_before_partial + 1,
+        "partial evict_to must bump admission_gen once on sweep completion"
+    );
+    assert_ne!(pool.row_cache_admission_gen(), mid_gen_partial);
+    warm_racer.join().unwrap();
+    // Clean up any post-eviction prefetch work started by `warm_racer`, then verify
+    // delayed `mid_gen_partial` insert still cannot allocate shard 0 on a fresh
+    // partial eviction without a racing post-eviction submitter.
+    let _ = pool.evict_to(0);
+    populate_all(&pool, 4);
+    let full_bytes2 = pool.row_cache_resident_bytes();
+    let target2 = full_bytes2 / 2;
+    let stale_before_partial = pool.row_cache_admission_gen();
+    let freed2 = pool.evict_to(target2);
+    assert!(freed2 > 0);
+    let after_partial = pool.row_cache_resident_bytes();
+    assert!(after_partial <= target2);
+    pool.row_cache_insert_with_ref_if_gen(tid, shard0_row, &shard0_raw, true, stale_before_partial);
+    assert_eq!(
+        pool.row_cache_resident_bytes(),
+        after_partial,
+        "stale pre-partial-evict generation must never re-allocate freed shard 0"
+    );
+
+    // 4. Disabled-row-cache pool (`cache_mb == 0`) still clears AnchorCache and
+    //    advances `admission_gen` by 1 on `evict_to(0)`.
+    let no_cache_pool = PlePool::new_with_cache_mb(2, 0).unwrap();
+    no_cache_pool.submit_prefetch(1, Arc::clone(&file), table.clone(), &anchor_rows);
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while no_cache_pool.anchor_cache_snapshot().is_none() && Instant::now() < deadline {
+        thread::sleep(Duration::from_millis(2));
+    }
+    assert!(no_cache_pool.anchor_cache_snapshot().is_some());
+    let g0 = no_cache_pool.row_cache_admission_gen();
+    let freed_anchor = no_cache_pool.evict_to(0);
+    assert!(freed_anchor > 0);
+    assert!(no_cache_pool.anchor_cache_snapshot().is_none());
+    assert_eq!(no_cache_pool.row_cache_admission_gen(), g0 + 1);
+}

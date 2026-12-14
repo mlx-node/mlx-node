@@ -930,12 +930,91 @@ pub struct PleRowCache {
     evictions: AtomicU64,
     /// Total raw quantized payload bytes evicted across CLOCK replacements and `evict_to`.
     evicted_bytes: AtomicU64,
-    /// Monotonic epoch bumped before every `evict_to` slab release so in-flight
-    /// background/inline lookups started prior to pressure eviction skip
-    /// re-allocating freed shard slabs.
+    /// Monotonic epoch bumped upon completing every `evict_to` slab release
+    /// (while `active_evictions > 0`) so in-flight background/inline lookups
+    /// started before or during pressure eviction skip re-allocating freed
+    /// shard slabs.
     admission_gen: AtomicU64,
+    /// Count of in-flight `evict_to` shard sweeps currently releasing slabs.
+    /// Incremented before sweeping shards and decremented only AFTER
+    /// `admission_gen` advances so no racing insert can re-allocate freed
+    /// shards mid-sweep or sneak past the epoch bump.
+    active_evictions: AtomicUsize,
     /// Optional shared `Store::lookup` telemetry sink for `residencyInfo()`.
     lookup_stats: Option<Arc<super::LookupStats>>,
+}
+
+struct EvictionSweepGuard<'a> {
+    cache: &'a PleRowCache,
+    bump_on_drop: bool,
+}
+
+impl<'a> EvictionSweepGuard<'a> {
+    #[inline]
+    fn enter(cache: &'a PleRowCache) -> Self {
+        cache.active_evictions.fetch_add(1, Ordering::AcqRel);
+        Self {
+            cache,
+            bump_on_drop: true,
+        }
+    }
+
+    #[inline]
+    fn skip_bump(&mut self) {
+        self.bump_on_drop = false;
+    }
+}
+
+impl Drop for EvictionSweepGuard<'_> {
+    fn drop(&mut self) {
+        if self.bump_on_drop {
+            let _ = self.cache.bump_admission_gen();
+        }
+        self.cache.active_evictions.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
+#[cfg(any(test, feature = "test-hooks"))]
+type EvictShardHook = Arc<dyn Fn(usize) + Send + Sync>;
+
+#[cfg(any(test, feature = "test-hooks"))]
+thread_local! {
+    static EVICT_SHARD_HOOK: std::cell::RefCell<Option<EvictShardHook>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+#[cfg(any(test, feature = "test-hooks"))]
+#[doc(hidden)]
+pub struct ScopedEvictShardHookGuard(Option<EvictShardHook>);
+
+#[cfg(any(test, feature = "test-hooks"))]
+impl Drop for ScopedEvictShardHookGuard {
+    fn drop(&mut self) {
+        EVICT_SHARD_HOOK.with(|slot| {
+            *slot.borrow_mut() = self.0.take();
+        });
+    }
+}
+
+/// Test-only hook invoked on the evicting thread immediately after each shard
+/// slab is released inside [`PleRowCache::evict_to`] (with no shard lock held).
+#[cfg(any(test, feature = "test-hooks"))]
+#[doc(hidden)]
+pub fn scoped_evict_shard_hook<F>(hook: F) -> ScopedEvictShardHookGuard
+where
+    F: Fn(usize) + Send + Sync + 'static,
+{
+    let prev = EVICT_SHARD_HOOK.with(|slot| slot.borrow_mut().replace(Arc::new(hook)));
+    ScopedEvictShardHookGuard(prev)
+}
+
+#[cfg(any(test, feature = "test-hooks"))]
+#[inline]
+fn invoke_evict_shard_hook(shard_idx: usize) {
+    let hook = EVICT_SHARD_HOOK.with(|slot| slot.borrow().clone());
+    if let Some(hook) = hook {
+        hook(shard_idx);
+    }
 }
 
 impl PleRowCache {
@@ -1003,6 +1082,7 @@ impl PleRowCache {
             evictions: AtomicU64::new(0),
             evicted_bytes: AtomicU64::new(0),
             admission_gen: AtomicU64::new(0),
+            active_evictions: AtomicUsize::new(0),
             lookup_stats,
         }
     }
@@ -1018,6 +1098,7 @@ impl PleRowCache {
             evictions: AtomicU64::new(0),
             evicted_bytes: AtomicU64::new(0),
             admission_gen: AtomicU64::new(0),
+            active_evictions: AtomicUsize::new(0),
             lookup_stats: None,
         }
     }
@@ -1054,13 +1135,14 @@ impl PleRowCache {
             evictions: AtomicU64::new(0),
             evicted_bytes: AtomicU64::new(0),
             admission_gen: AtomicU64::new(0),
+            active_evictions: AtomicUsize::new(0),
             lookup_stats,
         }
     }
 
-    /// Current cache admission epoch, bumped before every `evict_to` slab
-    /// release so in-flight lookups started before pressure eviction skip
-    /// re-allocating freed shard slabs.
+    /// Current cache admission epoch, bumped upon completing every `evict_to`
+    /// slab release so in-flight lookups started before or during pressure
+    /// eviction skip re-allocating freed shard slabs.
     #[inline]
     pub fn admission_gen(&self) -> u64 {
         self.admission_gen.load(Ordering::Acquire)
@@ -1068,10 +1150,25 @@ impl PleRowCache {
 
     /// Advance the cache admission epoch and return the new generation.
     #[inline]
-    pub(crate) fn bump_admission_gen(&self) -> u64 {
+    fn bump_admission_gen(&self) -> u64 {
         self.admission_gen
             .fetch_add(1, Ordering::AcqRel)
             .wrapping_add(1)
+    }
+
+    /// True while a pressure eviction sweep is active OR `admission_gen` has
+    /// advanced past `expected_gen`.
+    ///
+    /// Load order matches `EvictionSweepGuard::drop`'s reverse store order
+    /// (`admission_gen` bump -> `active_evictions` decrement with `AcqRel`),
+    /// guaranteeing an Acquire load of `active_evictions == 0` always observes
+    /// the post-eviction `admission_gen`.
+    #[inline]
+    fn admission_blocked(&self, expected_gen: Option<u64>) -> bool {
+        if self.active_evictions.load(Ordering::Acquire) != 0 {
+            return true;
+        }
+        expected_gen.is_some_and(|expected| self.admission_gen.load(Ordering::Acquire) != expected)
     }
 
     #[inline]
@@ -1366,8 +1463,8 @@ impl PleRowCache {
     }
 
     /// Like [`Self::insert_raw_with_ref`], skipping admission (before allocating
-    /// any shard slab) when `expected_gen` is `Some(g)` and `evict_to` has
-    /// advanced [`Self::admission_gen`] past `g`.
+    /// any shard slab) while an `evict_to` sweep is active or when `expected_gen`
+    /// is `Some(g)` and `evict_to` has advanced [`Self::admission_gen`] past `g`.
     #[inline]
     pub(crate) fn insert_raw_with_ref_if_gen(
         &self,
@@ -1377,12 +1474,7 @@ impl PleRowCache {
         hot: bool,
         expected_gen: Option<u64>,
     ) -> u64 {
-        if table_id == 0 || !self.is_enabled() {
-            return 0;
-        }
-        if let Some(expected) = expected_gen
-            && self.admission_gen.load(Ordering::Acquire) != expected
-        {
+        if table_id == 0 || !self.is_enabled() || self.admission_blocked(expected_gen) {
             return 0;
         }
         let Ok(row_u32) = u32::try_from(row_id) else {
@@ -1392,9 +1484,7 @@ impl PleRowCache {
         let mut shard = self.shards[shard_idx]
             .write()
             .unwrap_or_else(|e| e.into_inner());
-        if let Some(expected) = expected_gen
-            && self.admission_gen.load(Ordering::Acquire) != expected
-        {
+        if self.admission_blocked(expected_gen) {
             return 0;
         }
         if src.len() != shard.row_bytes {
@@ -1548,35 +1638,24 @@ impl PleRowCache {
     /// resident bytes are at or below `target_bytes`, returning bytes freed.
     ///
     /// Passing `0` drops every shard's `payload` and `sets` vectors back to the
-    /// allocator; subsequent inserts lazily re-allocate only touched shards.
+    /// allocator and always advances [`Self::admission_gen`] once after the
+    /// sweep completes (even when disabled or already empty); subsequent inserts
+    /// lazily re-allocate only touched shards.
+    ///
+    /// Holds [`EvictionSweepGuard`] across the shard sweep so concurrent inserts
+    /// skip slab allocation mid-sweep and any lookup that snapshotted
+    /// `admission_gen` before or during the sweep observes a stale epoch after
+    /// `evict_to` returns.
     pub fn evict_to(&self, target_bytes: usize) -> usize {
-        if !self.is_enabled() {
-            return 0;
-        }
         if target_bytes == 0 {
-            let _ = self.bump_admission_gen();
-            return self.evict_to_without_bump(0);
-        }
-        if self.resident_bytes() <= target_bytes {
-            return 0;
-        }
-        let _ = self.bump_admission_gen();
-        self.evict_to_without_bump(target_bytes)
-    }
-
-    /// Release shard backing slabs down to `target_bytes` WITHOUT bumping
-    /// `admission_gen` (used by [`PlePool::evict_to`] after it has already
-    /// advanced `admission_gen` ONCE under `PoolState` lock so no intermediate
-    /// epoch exists between cancellation/publication and slab release).
-    pub(crate) fn evict_to_without_bump(&self, target_bytes: usize) -> usize {
-        if !self.is_enabled() {
-            return 0;
-        }
-        if target_bytes == 0 {
+            let _sweep = EvictionSweepGuard::enter(self);
+            if !self.is_enabled() {
+                return 0;
+            }
             let mut freed = 0usize;
             let mut evicted_rows = 0u64;
             let mut evicted_bytes = 0u64;
-            for shard in &self.shards {
+            for (shard_idx, shard) in self.shards.iter().enumerate() {
                 let (drop_bytes, rows, bytes) = shard
                     .write()
                     .unwrap_or_else(|e| e.into_inner())
@@ -1584,18 +1663,31 @@ impl PleRowCache {
                 freed = freed.saturating_add(drop_bytes);
                 evicted_rows = evicted_rows.saturating_add(rows);
                 evicted_bytes = evicted_bytes.saturating_add(bytes);
+                #[cfg(any(test, feature = "test-hooks"))]
+                invoke_evict_shard_hook(shard_idx);
+                #[cfg(not(any(test, feature = "test-hooks")))]
+                let _ = shard_idx;
             }
             self.record_evictions(evicted_rows, evicted_bytes);
             return freed;
         }
+        if !self.is_enabled() || self.resident_bytes() <= target_bytes {
+            return 0;
+        }
+        let mut sweep = EvictionSweepGuard::enter(self);
+        // Re-measure AFTER incrementing `active_evictions`: acquiring every
+        // shard's read lock quiesces any writer that passed the pre-sweep
+        // check, so `current` is exact and no new shard slabs can be allocated
+        // until `sweep` drops.
         let mut current = self.resident_bytes();
+        if current <= target_bytes {
+            sweep.skip_bump();
+            return 0;
+        }
         let mut freed = 0usize;
         let mut evicted_rows = 0u64;
         let mut evicted_bytes = 0u64;
-        if current <= target_bytes {
-            return 0;
-        }
-        for shard in &self.shards {
+        for (shard_idx, shard) in self.shards.iter().enumerate() {
             if current <= target_bytes {
                 break;
             }
@@ -1607,6 +1699,10 @@ impl PleRowCache {
             freed = freed.saturating_add(drop_bytes);
             evicted_rows = evicted_rows.saturating_add(rows);
             evicted_bytes = evicted_bytes.saturating_add(bytes);
+            #[cfg(any(test, feature = "test-hooks"))]
+            invoke_evict_shard_hook(shard_idx);
+            #[cfg(not(any(test, feature = "test-hooks")))]
+            let _ = shard_idx;
         }
         self.record_evictions(evicted_rows, evicted_bytes);
         freed
@@ -3279,20 +3375,20 @@ impl PlePool {
     /// [`PleRowCache`] slabs, and drains recycled BF16 output buffers).
     pub fn evict_to(&self, target_bytes: usize) -> usize {
         if target_bytes == 0 {
-            // Hold `state` across prefetch cancellation, generation bumps
-            // (`prefetch_gen` + `row_cache.admission_gen`), and `anchor_cache`
-            // clear (strict lock order `state -> anchor_cache`) so neither an
-            // in-flight prefetch worker nor a racing `submit_prefetch` can keep
-            // reading disk, re-allocate freed slabs, or re-publish a stale
-            // `AnchorCache` snapshot after `evict_to(0)`.
+            // Hold `state` across prefetch cancellation, `anchor_cache` clear,
+            // shard slab release, and the trailing `admission_gen` advance
+            // (strict lock order `state -> {anchor_cache, row_cache.shards, recycled}`)
+            // so no racing `submit_prefetch`, `AnchorCache` publish, or in-flight
+            // worker can observe a post-eviction epoch early or re-allocate freed
+            // slabs mid-sweep.
             let mut freed = 0usize;
+            let drained: Vec<Vec<u16>>;
             {
                 let mut state = self.shared.state.lock().unwrap_or_else(|e| e.into_inner());
                 if let Some(old) = state.prefetch.take() {
                     old.cancelled.store(true, Ordering::Release);
                 }
                 state.prefetch_gen = state.prefetch_gen.wrapping_add(1);
-                let _ = self.shared.row_cache.bump_admission_gen();
                 if let Some(old) = self
                     .shared
                     .anchor_cache
@@ -3303,37 +3399,45 @@ impl PlePool {
                     freed = freed
                         .saturating_add(old.data.len().saturating_mul(std::mem::size_of::<u16>()));
                 }
-            }
-            freed = freed.saturating_add(self.shared.row_cache.evict_to_without_bump(0));
-            let drained: Vec<Vec<u16>> = {
+                freed = freed.saturating_add(self.shared.row_cache.evict_to(0));
                 let mut recycled = self
                     .shared
                     .recycled
                     .lock()
                     .unwrap_or_else(|e| e.into_inner());
-                std::mem::take(&mut *recycled)
-            };
+                drained = std::mem::take(&mut *recycled);
+            }
             for buf in drained {
                 freed =
                     freed.saturating_add(buf.capacity().saturating_mul(std::mem::size_of::<u16>()));
             }
             return freed;
         }
+        if !self.shared.row_cache.is_enabled()
+            || self.shared.row_cache.resident_bytes() <= target_bytes
+        {
+            return 0;
+        }
+        // Hold `state` across prefetch cancellation, shard slab release, and
+        // the trailing `admission_gen` advance so no racing `submit_prefetch`
+        // can capture a post-eviction epoch early or re-allocate freed slabs
+        // mid-sweep.
+        let mut state = self.shared.state.lock().unwrap_or_else(|e| e.into_inner());
         if self.shared.row_cache.resident_bytes() <= target_bytes {
             return 0;
         }
-        // Serialize the sole admission-epoch advance for partial eviction under
-        // `PoolState` so no racing `submit_prefetch` or `AnchorCache` publish
-        // can observe an intermediate epoch.
-        {
-            let mut state = self.shared.state.lock().unwrap_or_else(|e| e.into_inner());
-            if let Some(old) = state.prefetch.take() {
-                old.cancelled.store(true, Ordering::Release);
-            }
-            state.prefetch_gen = state.prefetch_gen.wrapping_add(1);
-            let _ = self.shared.row_cache.bump_admission_gen();
+        if let Some(old) = state.prefetch.take() {
+            old.cancelled.store(true, Ordering::Release);
         }
-        self.shared.row_cache.evict_to_without_bump(target_bytes)
+        state.prefetch_gen = state.prefetch_gen.wrapping_add(1);
+        self.shared.row_cache.evict_to(target_bytes)
+    }
+
+    #[cfg(feature = "test-hooks")]
+    #[doc(hidden)]
+    #[inline]
+    pub fn row_cache_locate_for_test(&self, table_id: u32, row_id: u32) -> (usize, usize) {
+        self.shared.row_cache.locate_for_test(table_id, row_id)
     }
 
     /// Snapshot the current [`AnchorCache`] (`Arc::clone` under read lock,
