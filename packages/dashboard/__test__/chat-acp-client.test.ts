@@ -10,6 +10,7 @@ import {
   type AcpClientHandlers,
 } from '../src/chat/acp/client.js';
 import {
+  COMPACT_MODEL_SWITCH_REASON,
   readCompaction,
   readEffortConfig,
   readInitialize,
@@ -560,7 +561,16 @@ describe('message readers', () => {
         percentage: 85,
         reason: 'Context window 85% full',
       }),
-    ).toEqual({ kind: 'started', tokensUsed: 222_822, contextWindow: 262_144 });
+    ).toEqual({ kind: 'started', tokensUsed: 222_822, contextWindow: 262_144, reason: null });
+    expect(
+      readCompaction({
+        sessionUpdate: 'auto_compact_started',
+        tokens_used: 2_600,
+        context_window: 262_144,
+        percentage: 1,
+        reason: COMPACT_MODEL_SWITCH_REASON,
+      }),
+    ).toEqual({ kind: 'started', tokensUsed: 2_600, contextWindow: 262_144, reason: 'model-switch' });
     expect(
       readCompaction({
         sessionUpdate: 'auto_compact_completed',
@@ -603,7 +613,10 @@ describe('message readers', () => {
     });
     expect(
       readCompaction({ sessionUpdate: 'auto_compact_started', tokens_used: -1, context_window: '262144' }),
-    ).toEqual({ kind: 'started', tokensUsed: null, contextWindow: null });
+    ).toEqual({ kind: 'started', tokensUsed: null, contextWindow: null, reason: null });
+    expect(
+      readCompaction({ sessionUpdate: 'auto_compact_started', tokens_used: 100, context_window: 1000, reason: 42 }),
+    ).toEqual({ kind: 'started', tokensUsed: 100, contextWindow: 1000, reason: null });
     expect(
       readCompaction({
         sessionUpdate: 'auto_compact_completed',

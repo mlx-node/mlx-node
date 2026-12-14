@@ -5,7 +5,7 @@
 
 import { useEffect, useRef, useState } from 'react';
 
-import type { ContextParts, PermissionMark } from '../../lib/chat-types';
+import type { CompactionReason, ContextParts, PermissionMark } from '../../lib/chat-types';
 import type { TranscriptEntry } from '../../lib/types';
 import { historyActions, onShowContext } from './history-actions';
 
@@ -41,7 +41,7 @@ export interface ContextFacts {
    */
   counted: boolean;
   /** The newest finished compaction; its counts and its summary's size are the agent's estimates. */
-  last: { ts: number; before?: number; after?: number; summary?: number } | null;
+  last: { ts: number; before?: number; after?: number; summary?: number; reason?: CompactionReason } | null;
 }
 
 /** What the thread tells of the panel's numbers while no answer and no compaction runs. */
@@ -56,7 +56,13 @@ export function contextFacts(entries: readonly TranscriptEntry[], marks: readonl
   const last =
     done === null
       ? null
-      : { ts: done.ts, before: done.tokensBefore, after: done.tokensAfter, summary: done.summaryTokens };
+      : {
+          ts: done.ts,
+          before: done.tokensBefore,
+          after: done.tokensAfter,
+          summary: done.summaryTokens,
+          ...(done.reason === undefined ? {} : { reason: done.reason }),
+        };
   if (end === null || end.stopReason !== 'end_turn' || (done !== null && done.ts > end.ts)) {
     return { counted: false, last };
   }

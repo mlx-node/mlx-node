@@ -73,6 +73,11 @@
   display: none;
 }
 
+.statusStack {
+  display: grid;
+  gap: var(--space-1);
+}
+
 .status {
   display: flex;
   min-width: 0;
@@ -82,6 +87,13 @@
   color: var(--text-muted);
   font-size: var(--text-sm);
   font-variant-numeric: tabular-nums;
+}
+
+.tip {
+  cursor: help;
+  text-decoration: underline dotted;
+  text-decoration-color: var(--text-muted);
+  text-underline-offset: 3px;
 }
 
 .status > svg {

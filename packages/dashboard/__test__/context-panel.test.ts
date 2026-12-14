@@ -7,9 +7,12 @@ import { afterEach, describe, expect, it } from 'vite-plus/test';
 
 import { Composer, type ComposerProps } from '../ui/src/components/arc-x/composer/composer.js';
 import { ContextWindow, type ContextWindowProps } from '../ui/src/components/arc-x/context-panel/context-window.js';
-import { CHAT } from '../ui/src/lib/chat-strings.js';
+import { CHAT, fill } from '../ui/src/lib/chat-strings.js';
 import type { ContextParts } from '../ui/src/lib/chat-types.js';
+import { formatClock } from '../ui/src/lib/format.js';
 import type { SessionUsage } from '../ui/src/lib/session-usage.js';
+import type { TranscriptEntry } from '../ui/src/lib/types.js';
+import { contextFacts } from '../ui/src/pages/chat/use-context-panel.js';
 import { mount, unmountAll } from './helpers/mount.js';
 import { byRole, waitFor } from './render.js';
 
@@ -126,5 +129,93 @@ describe('the Context panel from the composer', () => {
     });
     await waitFor(() => dialog() === null);
     await waitFor(() => document.activeElement === container.querySelector('textarea'));
+  });
+});
+
+describe('ContextWindow: model-switch compaction status and tip', () => {
+  it('shows the model-switch label and explanation while compacting for a model switch', () => {
+    const container = mount(
+      createElement(ContextWindow, {
+        ...props(),
+        used: 2_600,
+        compaction: { phase: 'running', detail: null, reason: 'model-switch' },
+      }),
+    );
+    expect(container.textContent).toContain(CHAT.compactingModelSwitch);
+    expect(container.textContent).toContain(CHAT.compactingModelSwitchHelp);
+    expect(container.textContent).not.toContain(CHAT.compacting);
+  });
+
+  it('keeps the plain label without the model-switch explanation during regular compaction', () => {
+    const container = mount(
+      createElement(ContextWindow, {
+        ...props(),
+        compaction: { phase: 'running', detail: null },
+      }),
+    );
+    expect(container.textContent).toContain(CHAT.compacting);
+    expect(container.textContent).not.toContain(CHAT.compactingModelSwitchHelp);
+  });
+
+  it('shows model switch before summary on lastCompaction and wraps with a focusable tooltip trigger', () => {
+    const ts = Date.now();
+    const container = mount(
+      createElement(ContextWindow, {
+        ...props(),
+        used: 2_600,
+        lastCompaction: { ts, before: 2_600, after: 1_200, summary: 600, reason: 'model-switch' },
+      }),
+    );
+    const time = formatClock(ts);
+    const base = fill(CHAT.history.contextLastAt, { time, before: '~2.5K', after: '~1.2K' });
+    const withReason = fill(CHAT.history.contextLastModelSwitch, { line: base });
+    const expected = fill(CHAT.history.contextLastSummary, { line: withReason, n: '~600' });
+    const trigger = container.querySelector<HTMLElement>('span[tabindex="0"]');
+    expect(trigger).not.toBeNull();
+    expect(trigger!.getAttribute('aria-hidden')).toBeNull();
+    expect(trigger!.querySelector('[aria-hidden="true"]')?.textContent).toBe(expected);
+  });
+
+  it('omits model switch and tooltip trigger on a regular lastCompaction', () => {
+    const ts = Date.now();
+    const container = mount(
+      createElement(ContextWindow, {
+        ...props(),
+        used: 2_600,
+        lastCompaction: { ts, before: 222_822, after: 31_204 },
+      }),
+    );
+    expect(container.textContent).not.toContain('model switch');
+    expect(container.querySelector('span[tabindex="0"]')).toBeNull();
+  });
+
+  it('contextFacts carries reason from the newest completed compaction', () => {
+    const switched: TranscriptEntry[] = [
+      {
+        kind: 'compaction',
+        ts: 1000,
+        outcome: 'done',
+        tokensBefore: 2_600,
+        tokensAfter: 1_200,
+        reason: 'model-switch',
+      },
+    ];
+    expect(contextFacts(switched, []).last).toEqual({
+      ts: 1000,
+      before: 2_600,
+      after: 1_200,
+      summary: undefined,
+      reason: 'model-switch',
+    });
+    const regular: TranscriptEntry[] = [
+      { kind: 'compaction', ts: 2000, outcome: 'done', tokensBefore: 222_822, tokensAfter: 31_204 },
+    ];
+    expect(contextFacts(regular, []).last).toEqual({
+      ts: 2000,
+      before: 222_822,
+      after: 31_204,
+      summary: undefined,
+    });
+    expect('reason' in contextFacts(regular, []).last!).toBe(false);
   });
 });

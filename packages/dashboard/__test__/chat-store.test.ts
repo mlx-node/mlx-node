@@ -610,6 +610,7 @@ describe('the page copies of the Chat types', () => {
     expectTypeOf<Page.RunView>().toEqualTypeOf<Server.RunView>();
     expectTypeOf<Page.HelperProgress>().toEqualTypeOf<Server.HelperProgress>();
     expectTypeOf<Page.LiveActivity>().toEqualTypeOf<Server.LiveActivity>();
+    expectTypeOf<Page.CompactionReason>().toEqualTypeOf<Server.CompactionReason>();
     expectTypeOf<Page.CompactionState>().toEqualTypeOf<Server.CompactionState>();
     expectTypeOf<Page.CompactOutcome>().toEqualTypeOf<Server.CompactOutcome>();
     expectTypeOf<Page.RecapState>().toEqualTypeOf<Server.RecapState>();

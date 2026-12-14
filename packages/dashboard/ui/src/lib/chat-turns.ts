@@ -698,8 +698,14 @@ export function compactionText(entry: Extract<TranscriptEntry, { kind: 'compacti
   if (entry.outcome === 'stopped') return CHAT.compactStopped;
   if (entry.outcome === 'failed') return entry.retry === true ? CHAT.compactFailedRetry : CHAT.compactFailed;
   const { tokensBefore: before, tokensAfter: after } = entry;
-  if (before === undefined || after === undefined || after * 100 > before * 99) return CHAT.compacted;
-  return fill(CHAT.compactedTokens, { before: formatTokenSize(before), after: formatTokenSize(after) });
+  const modelSwitch = entry.reason === 'model-switch';
+  if (before === undefined || after === undefined || after * 100 > before * 99) {
+    return modelSwitch ? CHAT.compactedModelSwitch : CHAT.compacted;
+  }
+  return fill(modelSwitch ? CHAT.compactedModelSwitchTokens : CHAT.compactedTokens, {
+    before: formatTokenSize(before),
+    after: formatTokenSize(after),
+  });
 }
 
 export type RetryNotice = Extract<TranscriptEntry, { kind: 'notice'; code: 'retry' }>;

@@ -4183,6 +4183,7 @@ export default function Chat(): ReactElement {
                                         session: conversationId,
                                         since: compaction.startedAt,
                                       })?.text ?? null,
+                                    ...(compaction.reason === undefined ? {} : { reason: compaction.reason }),
                                   }
                             }
                             lastCompaction={panelFacts.last}

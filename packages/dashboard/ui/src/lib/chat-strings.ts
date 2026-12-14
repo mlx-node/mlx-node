@@ -398,13 +398,20 @@ export const CHAT = {
   pendingReadMeter: 'Prompt read',
   pendingReadCount: '{done} of {total}',
   compacting: 'Compacting the conversation',
+  compactingModelSwitch: 'Compacting for the new model',
   compactingReading: 'Reading {done} of {total} tokens',
   compactingReadingTotal: 'Reading {total} tokens',
   compactingWriting: 'Writing the summary',
   compactingWritingOf: 'Writing the summary · {n} tokens',
   compactingHelp: 'Older messages are summarized to free space. This can take several minutes on a local model.',
+  compactingModelSwitchHelp:
+    'Switched to a different model family. Earlier messages are summarized so the new model can continue, even when context is low.',
+  compactedModelSwitchAttemptHelp:
+    'Switched to a different model family. The agent tried to summarize earlier messages so the new model could continue, even when context was low.',
   compacted: 'Conversation compacted',
   compactedTokens: 'Conversation compacted · {before} → {after} tokens',
+  compactedModelSwitch: 'Conversation compacted for model switch',
+  compactedModelSwitchTokens: 'Conversation compacted for model switch · {before} → {after} tokens',
   compactFailedRetry: 'Compaction failed. The agent tries again.',
   compactFailed: 'Compaction failed.',
   compactStopped: 'Compaction stopped.',
@@ -1830,6 +1837,7 @@ export const CHAT = {
     contextLastOn: 'Last compacted {day}, {time} · {before} → {after} tokens',
     contextLastAtBare: 'Last compacted at {time}',
     contextLastOnBare: 'Last compacted {day}, {time}',
+    contextLastModelSwitch: '{line} · model switch',
     /** The last compaction's line, then the size of the summary it stored. */
     contextLastSummary: '{line} · summary {n} tokens',
     contextFailed: 'Could not read the parts. Open the panel again to retry.',

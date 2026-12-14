@@ -7,7 +7,7 @@
  * raw lines first, exactly like grok's `filter_rewind_lines`.
  */
 
-import { readCompaction } from '../chat/acp/messages.js';
+import { readCompaction, type CompactionReason } from '../chat/acp/messages.js';
 import {
   base64Bytes,
   diskPicturesRef,
@@ -1395,6 +1395,7 @@ export class TranscriptReducer {
   private model: string | null = null;
   private contextUsed: number | null = null;
   private endUsed: number | null = null;
+  private compactReason: CompactionReason | null = null;
   private openTurn = false;
   private readonly helper: boolean;
   /** A user chunk with a `promptIndex` was seen: this agent build marks typed prompts, so a bare one can be a note. */
@@ -1765,6 +1766,7 @@ export class TranscriptReducer {
 
   /** A new prompt entry while a turn is open: what was held belongs to the turn before it, and so do its retries. */
   private promptStarts(wasOpen: boolean): void {
+    if (!this.typedStep) this.compactReason = null;
     if (!wasOpen) return;
     this.hookTurnEnds();
     this.flushHeld();
@@ -2431,6 +2433,7 @@ export class TranscriptReducer {
     }
     switch (tag) {
       case 'turn_completed': {
+        this.compactReason = null;
         this.hookTurnEnds();
         // A prompt a hook blocked stores no chunk, so its turn never opened: its notes still belong to it.
         this.flushHeld();
@@ -2707,10 +2710,16 @@ export class TranscriptReducer {
         this.goalLine(update, ts);
         break;
       case 'model_changed': {
+        this.compactReason = null;
         const modelId = str(update.model_id);
         if (modelId === null || modelId === '') break;
         this.model = modelId;
         this.add({ kind: 'model', ts, modelId });
+        break;
+      }
+      case 'auto_compact_started': {
+        const started = readCompaction(update);
+        this.compactReason = started?.kind === 'started' ? started.reason : null;
         break;
       }
       case 'auto_compact_completed':
@@ -2718,6 +2727,8 @@ export class TranscriptReducer {
       case 'auto_compact_cancelled': {
         const end = readCompaction(update);
         if (end === null || end.kind === 'started') break;
+        const reason = this.compactReason;
+        this.compactReason = null;
         if (end.kind === 'completed') {
           this.endUsed = null;
           // The lines after a compaction can keep the old count until the next answer: a lower count here wins now.
@@ -2725,6 +2736,9 @@ export class TranscriptReducer {
             this.contextUsed = end.tokensAfter;
             this.ops?.push({ op: 'context', used: end.tokensAfter });
           }
+          // Manual `/compact` writes `auto_compact_completed` alone with no `elapsed_ms`: never pair it with an
+          // orphaned `auto_compact_started` from an interrupted earlier run.
+          const completedReason = end.elapsedMs === null ? null : reason;
           this.add({
             kind: 'compaction',
             ts,
@@ -2732,11 +2746,18 @@ export class TranscriptReducer {
             ...(end.tokensBefore === null ? {} : { tokensBefore: end.tokensBefore }),
             ...(end.tokensAfter === null ? {} : { tokensAfter: end.tokensAfter }),
             ...(end.summaryTokens === null ? {} : { summaryTokens: end.summaryTokens }),
+            ...(completedReason === null ? {} : { reason: completedReason }),
           });
         } else if (end.kind === 'failed') {
-          this.add({ kind: 'compaction', ts, outcome: 'failed', ...(end.retry ? { retry: true as const } : {}) });
+          this.add({
+            kind: 'compaction',
+            ts,
+            outcome: 'failed',
+            ...(end.retry ? { retry: true as const } : {}),
+            ...(reason === null ? {} : { reason }),
+          });
         } else {
-          this.add({ kind: 'compaction', ts, outcome: 'stopped' });
+          this.add({ kind: 'compaction', ts, outcome: 'stopped', ...(reason === null ? {} : { reason }) });
         }
         break;
       }

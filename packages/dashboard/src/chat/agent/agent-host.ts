@@ -5295,15 +5295,29 @@ export class AgentHost {
         session.models = { start: session.models.start, heard: session.models.start };
       }
       if (turn !== null) this.resumeCap(session, turn);
+      if (session.op?.kind === 'compact') {
+        if (session.compaction !== null && session.compaction.reason !== undefined) {
+          const { phase, startedAt, tokensBefore } = session.compaction;
+          session.compaction = {
+            phase,
+            startedAt,
+            ...(tokensBefore === undefined ? {} : { tokensBefore }),
+          };
+          this.opts.listener?.onCompaction?.(session.id, { ...session.compaction });
+        }
+        return;
+      }
       this.endCompaction(session);
       return;
     }
     if (turn !== null) this.pauseCap(turn);
     this.endHookRun(session);
+    const manual = session.op?.kind === 'compact' ? session.compaction : null;
     session.compaction = {
-      phase: 'running',
-      startedAt: this.now(),
+      phase: manual === null ? 'running' : manual.phase,
+      startedAt: manual === null ? this.now() : manual.startedAt,
       ...(update.tokensUsed === null ? {} : { tokensBefore: update.tokensUsed }),
+      ...(update.reason === null ? {} : { reason: update.reason }),
     };
     this.opts.listener?.onCompaction?.(session.id, { ...session.compaction });
   }
