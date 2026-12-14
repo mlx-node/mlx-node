@@ -5825,3 +5825,169 @@ fn ple_pool_evict_to_zero_cancels_active_prefetch_without_rebuilding_cache_or_an
         "in-flight pre-evict DecodeJob must not re-allocate freed PleRowCache slabs"
     );
 }
+
+#[test]
+fn ple_pool_partial_evict_retires_stale_prefetch_without_worker_spin() {
+    let total_rows = 10_000usize;
+    let width = PLE_ROW_CACHE_WIDTH;
+    let format = InlinePleFormat::Q8_0;
+    let offset = 64usize;
+    let (raw, row_bytes) = build_synthetic_table(format, total_rows, width, offset);
+    let tmp = TempBin::new(&raw);
+    let file = Arc::new(File::open(&tmp.path).unwrap());
+    let table = TableIdentity {
+        path: tmp.path.clone(),
+        table_offset: offset as u64,
+        format,
+        width,
+        row_bytes,
+    };
+
+    let pool = PlePool::new_with_cache_mb(2, 1).unwrap();
+    // Populate some PleRowCache shards so partial `evict_to(target > 0)` frees
+    // shards and advances `admission_gen` without calling `evict_to(0)`.
+    let warm_ids: Vec<usize> = (0..256).collect();
+    let _ = pool
+        .submit_decode(Arc::clone(&file), table.clone(), &warm_ids)
+        .unwrap()
+        .join()
+        .unwrap();
+    let before_bytes = pool.row_cache_resident_bytes();
+    assert!(before_bytes > 0);
+
+    // Submit a large multi-span warm-only prefetch (`> MAX_ANCHOR_CACHE_ROWS`),
+    // then immediately trigger partial eviction (`target_bytes = 1 > 0`).
+    let prefetch_rows: Vec<usize> = (0..total_rows).collect();
+    let gen_before = pool.row_cache_admission_gen();
+    pool.submit_prefetch(1, Arc::clone(&file), table.clone(), &prefetch_rows);
+    let freed = pool.evict_to(1);
+    assert!(freed > 0);
+    assert!(
+        pool.row_cache_admission_gen() > gen_before,
+        "partial evict_to(1) must bump admission_gen"
+    );
+
+    // Workers must retire the stale prefetch job promptly instead of spinning
+    // forever in `worker_loop` / `run_prefetch_chunk`.
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+    while pool.has_active_prefetch_for_test() && std::time::Instant::now() < deadline {
+        std::thread::sleep(std::time::Duration::from_millis(2));
+    }
+    assert!(
+        !pool.has_active_prefetch_for_test(),
+        "stale warm-only prefetch must be retired promptly after partial evict_to"
+    );
+
+    // Verify workers remain healthy and serve fresh decodes cleanly.
+    let probe_ids = vec![7usize, 513, 2049, 9999];
+    let expected = reference_decode(format, &raw, offset, row_bytes, width, &probe_ids);
+    let got = pool
+        .submit_decode(Arc::clone(&file), table, &probe_ids)
+        .unwrap()
+        .join()
+        .unwrap();
+    assert_eq!(got, expected);
+}
+
+#[test]
+fn ple_pool_stale_admission_gen_blocks_anchor_cache_republication_and_races() {
+    let total_rows = 512usize;
+    let width = PLE_ROW_CACHE_WIDTH;
+    let format = InlinePleFormat::Q8_0;
+    let offset = 64usize;
+    let (raw, row_bytes) = build_synthetic_table(format, total_rows, width, offset);
+    let tmp = TempBin::new(&raw);
+    let file = Arc::new(File::open(&tmp.path).unwrap());
+    let table = TableIdentity {
+        path: tmp.path.clone(),
+        table_offset: offset as u64,
+        format,
+        width,
+        row_bytes,
+    };
+
+    let pool = PlePool::new_with_cache_mb(2, 1).unwrap();
+    let anchor_rows: Vec<usize> = (0..256).collect();
+
+    // 1. Deterministic check: snapshot `stale_gen`, advance via `evict_to(0)`,
+    //    then enqueue a `cache_decoded == true` prefetch with `stale_gen` (where
+    //    `state.prefetch_gen == job.generation` matches). Workers must retire it
+    //    without publishing `AnchorCache` or re-allocating `PleRowCache` slabs.
+    let stale_gen = pool.row_cache_admission_gen();
+    pool.evict_to(0);
+    assert!(pool.row_cache_admission_gen() > stale_gen);
+
+    pool.submit_prefetch_with_stale_admission_gen_for_test(
+        42,
+        Arc::clone(&file),
+        table.clone(),
+        &anchor_rows,
+        stale_gen,
+    );
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+    while pool.has_active_prefetch_for_test() && std::time::Instant::now() < deadline {
+        std::thread::sleep(std::time::Duration::from_millis(2));
+    }
+    assert!(
+        !pool.has_active_prefetch_for_test(),
+        "stale cache_decoded prefetch must retire promptly"
+    );
+    std::thread::sleep(std::time::Duration::from_millis(20));
+    assert!(
+        pool.anchor_cache_snapshot().is_none(),
+        "stale admission_gen must never publish AnchorCache even when prefetch_gen matches"
+    );
+    assert_eq!(
+        pool.row_cache_resident_bytes(),
+        0,
+        "stale admission_gen must never allocate PleRowCache slabs"
+    );
+
+    // 2. Concurrent race between `submit_prefetch` and `evict_to(0)` followed
+    //    by a final `evict_to(0)` must leave both `AnchorCache` and `PleRowCache` empty.
+    std::thread::scope(|s| {
+        let f1 = Arc::clone(&file);
+        let t1 = table.clone();
+        let rows1 = &anchor_rows;
+        let p = &pool;
+        s.spawn(move || {
+            for g in 100..160u64 {
+                p.submit_prefetch(g, Arc::clone(&f1), t1.clone(), rows1);
+            }
+        });
+        s.spawn(move || {
+            for _ in 0..60 {
+                p.evict_to(0);
+                std::thread::yield_now();
+            }
+        });
+    });
+    pool.evict_to(0);
+    let settle_deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+    while pool.has_active_prefetch_for_test() && std::time::Instant::now() < settle_deadline {
+        std::thread::sleep(std::time::Duration::from_millis(2));
+    }
+    std::thread::sleep(std::time::Duration::from_millis(20));
+    assert!(!pool.has_active_prefetch_for_test());
+    assert!(
+        pool.anchor_cache_snapshot().is_none(),
+        "AnchorCache must stay empty after concurrent submit_prefetch + final evict_to(0)"
+    );
+    assert_eq!(
+        pool.row_cache_resident_bytes(),
+        0,
+        "PleRowCache slabs must stay freed after concurrent submit_prefetch + final evict_to(0)"
+    );
+
+    // 3. A fresh post-eviction `submit_prefetch` still publishes AnchorCache normally.
+    pool.submit_prefetch(200, Arc::clone(&file), table, &anchor_rows);
+    let pub_deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    while pool.anchor_cache_snapshot().is_none() && std::time::Instant::now() < pub_deadline {
+        std::thread::sleep(std::time::Duration::from_millis(2));
+    }
+    assert!(
+        pool.anchor_cache_snapshot().is_some(),
+        "fresh post-eviction prefetch must publish AnchorCache"
+    );
+    assert!(pool.row_cache_resident_bytes() > 0);
+}

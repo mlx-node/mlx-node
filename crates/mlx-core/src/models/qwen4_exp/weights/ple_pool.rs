@@ -1066,6 +1066,14 @@ impl PleRowCache {
         self.admission_gen.load(Ordering::Acquire)
     }
 
+    /// Advance the cache admission epoch and return the new generation.
+    #[inline]
+    pub(crate) fn bump_admission_gen(&self) -> u64 {
+        self.admission_gen
+            .fetch_add(1, Ordering::AcqRel)
+            .wrapping_add(1)
+    }
+
     #[inline]
     pub fn evictions(&self) -> u64 {
         self.evictions.load(Ordering::Relaxed)
@@ -1546,7 +1554,7 @@ impl PleRowCache {
             return 0;
         }
         if target_bytes == 0 {
-            self.admission_gen.fetch_add(1, Ordering::AcqRel);
+            let _ = self.bump_admission_gen();
             let mut freed = 0usize;
             let mut evicted_rows = 0u64;
             let mut evicted_bytes = 0u64;
@@ -1569,7 +1577,7 @@ impl PleRowCache {
         if current <= target_bytes {
             return 0;
         }
-        self.admission_gen.fetch_add(1, Ordering::AcqRel);
+        let _ = self.bump_admission_gen();
         for shard in &self.shards {
             if current <= target_bytes {
                 break;
@@ -2958,6 +2966,7 @@ impl PoolShared {
             let prefetch_live = state.prefetch.as_ref().is_some_and(|pf| {
                 !pf.cancelled.load(Ordering::Acquire)
                     && pf.next_span.load(Ordering::Relaxed) < pf.spans.len()
+                    && self.row_cache.admission_gen() == pf.admission_gen
             });
             high_live || normal_live || prefetch_live
         };
@@ -3253,10 +3262,12 @@ impl PlePool {
     /// [`PleRowCache`] slabs, and drains recycled BF16 output buffers).
     pub fn evict_to(&self, target_bytes: usize) -> usize {
         if target_bytes == 0 {
-            // Hold `state` across prefetch cancellation, generation bump, and
-            // `anchor_cache` clear (strict lock order `state -> anchor_cache`)
-            // so a finishing prefetch worker can neither keep reading disk nor
-            // re-publish a stale `AnchorCache` snapshot after `evict_to(0)`.
+            // Hold `state` across prefetch cancellation, generation bumps
+            // (`prefetch_gen` + `row_cache.admission_gen`), and `anchor_cache`
+            // clear (strict lock order `state -> anchor_cache`) so neither an
+            // in-flight prefetch worker nor a racing `submit_prefetch` can keep
+            // reading disk, re-allocate freed slabs, or re-publish a stale
+            // `AnchorCache` snapshot after `evict_to(0)`.
             let mut freed = 0usize;
             {
                 let mut state = self.shared.state.lock().unwrap_or_else(|e| e.into_inner());
@@ -3264,6 +3275,7 @@ impl PlePool {
                     old.cancelled.store(true, Ordering::Release);
                 }
                 state.prefetch_gen = state.prefetch_gen.wrapping_add(1);
+                let _ = self.shared.row_cache.bump_admission_gen();
                 if let Some(old) = self
                     .shared
                     .anchor_cache
@@ -3304,6 +3316,32 @@ impl PlePool {
             .clone()
     }
 
+    /// Whether a background prefetch job is currently queued in `PoolState`.
+    #[cfg(any(test, feature = "test-hooks"))]
+    pub fn has_active_prefetch_for_test(&self) -> bool {
+        self.shared
+            .state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .prefetch
+            .is_some()
+    }
+
+    /// Test-only helper to enqueue a prefetch job pinned to an explicit
+    /// `stale_admission_gen` so tests can deterministically exercise stale
+    /// epoch retirement and `AnchorCache` publication guards.
+    #[cfg(any(test, feature = "test-hooks"))]
+    pub fn submit_prefetch_with_stale_admission_gen_for_test(
+        &self,
+        generation: u64,
+        file: Arc<File>,
+        table: TableIdentity,
+        rows: &[usize],
+        stale_admission_gen: u64,
+    ) {
+        self.submit_prefetch_inner(generation, file, table, rows, Some(stale_admission_gen));
+    }
+
     /// Enqueue a non-blocking replaceable background prefetch with generation
     /// `generation`. Any older in-flight prefetch is cancelled immediately.
     ///
@@ -3320,6 +3358,17 @@ impl PlePool {
         file: Arc<File>,
         table: TableIdentity,
         rows: &[usize],
+    ) {
+        self.submit_prefetch_inner(generation, file, table, rows, None);
+    }
+
+    fn submit_prefetch_inner(
+        &self,
+        generation: u64,
+        file: Arc<File>,
+        table: TableIdentity,
+        rows: &[usize],
+        forced_admission_gen: Option<u64>,
     ) {
         if rows.is_empty() || self.workers.is_empty() {
             return;
@@ -3348,17 +3397,21 @@ impl PlePool {
         let decoded_bytes = decoded_elems.and_then(|n| n.checked_mul(2));
         let cache_decoded = row_ids.len() <= MAX_ANCHOR_CACHE_ROWS
             && decoded_bytes.is_some_and(|b| b <= MAX_ANCHOR_CACHE_BYTES);
+        let out_buf = cache_decoded.then(|| vec![0u16; decoded_elems.unwrap_or(0)]);
+        let table_id = self.shared.row_cache.register_table(&table);
 
-        let (out_ptr, out_len, out_cap, out_owned) = if cache_decoded {
-            let total_elems = decoded_elems.unwrap_or(0);
-            let mut buf = ManuallyDrop::new(vec![0u16; total_elems]);
-            (buf.as_mut_ptr(), buf.len(), buf.capacity(), true)
+        let mut state = self.shared.state.lock().unwrap_or_else(|e| e.into_inner());
+        if state.stop {
+            return;
+        }
+        let admission_gen =
+            forced_admission_gen.unwrap_or_else(|| self.shared.row_cache.admission_gen());
+        let (out_ptr, out_len, out_cap, out_owned) = if let Some(buf) = out_buf {
+            let mut md = ManuallyDrop::new(buf);
+            (md.as_mut_ptr(), md.len(), md.capacity(), true)
         } else {
             (std::ptr::null_mut(), 0, 0, false)
         };
-
-        let table_id = self.shared.row_cache.register_table(&table);
-        let admission_gen = self.shared.row_cache.admission_gen();
         let job = Arc::new(PrefetchJob {
             generation,
             admission_gen,
@@ -3377,11 +3430,6 @@ impl PlePool {
             cancelled: AtomicBool::new(false),
             failed: AtomicBool::new(false),
         });
-
-        let mut state = self.shared.state.lock().unwrap_or_else(|e| e.into_inner());
-        if state.stop {
-            return;
-        }
         if let Some(old) = state.prefetch.take() {
             old.cancelled.store(true, Ordering::Release);
         }
@@ -3915,12 +3963,21 @@ fn worker_loop(shared: Arc<PoolShared>) {
                         shared.has_urgent.store(false, Ordering::Release);
                     }
                 }
-                // Drop finished/cancelled prefetch jobs.
-                if let Some(pf) = state.prefetch.as_ref()
-                    && (pf.cancelled.load(Ordering::Acquire)
-                        || pf.next_span.load(Ordering::Relaxed) >= pf.spans.len())
-                {
-                    state.prefetch = None;
+                // Drop finished, cancelled, or admission-epoch-stale prefetch jobs.
+                // Only set `cancelled = true` on stale `admission_gen` — when
+                // `next_span >= spans.len()`, peer workers may still be finishing
+                // the last claimed span and publishing `AnchorCache`!
+                if let Some(pf) = state.prefetch.as_ref() {
+                    let stale = shared.row_cache.admission_gen() != pf.admission_gen;
+                    if stale {
+                        pf.cancelled.store(true, Ordering::Release);
+                    }
+                    if stale
+                        || pf.cancelled.load(Ordering::Acquire)
+                        || pf.next_span.load(Ordering::Relaxed) >= pf.spans.len()
+                    {
+                        state.prefetch = None;
+                    }
                 }
                 if let Some(pf) = state.prefetch.as_ref() {
                     break Work::Prefetch(Arc::clone(pf));
@@ -4476,10 +4533,28 @@ fn run_decode_job(
     }
 }
 
+/// Mark a prefetch job retired once `row_cache.admission_gen` advances past
+/// its snapshot and remove it from `PoolState` so workers never spin picking it.
+fn retire_stale_prefetch(job: &PrefetchJob, shared: &PoolShared) {
+    job.cancelled.store(true, Ordering::Release);
+    let mut state = shared.state.lock().unwrap_or_else(|e| e.into_inner());
+    if state
+        .prefetch
+        .as_ref()
+        .is_some_and(|cur| std::ptr::eq(Arc::as_ptr(cur), job))
+    {
+        state.prefetch = None;
+    }
+}
+
 /// Process one bounded coalesced span slice of a background [`PrefetchJob`] so
 /// urgent decode/prefill requests can preempt prefetch work promptly.
 fn run_prefetch_chunk(job: &PrefetchJob, shared: &PoolShared, span_buf: &mut Vec<u8>) {
     let _guard = PrefetchPanicGuard { job };
+    if shared.row_cache.admission_gen() != job.admission_gen {
+        retire_stale_prefetch(job, shared);
+        return;
+    }
     if job.cancelled.load(Ordering::Acquire) || shared.has_urgent.load(Ordering::Acquire) {
         return;
     }
@@ -4490,13 +4565,15 @@ fn run_prefetch_chunk(job: &PrefetchJob, shared: &PoolShared, span_buf: &mut Vec
     if !job.cache_decoded {
         // Warm-only prefetch: issue coalesced span reads, warming the OS page
         // cache and populating `PleRowCache` cold ways (`hot = false`), checking
-        // `cancelled || has_urgent` before every span claim so urgent requests
-        // preempt immediately without skipping any unread suffix.
+        // `cancelled || has_urgent` and `admission_gen` before every span claim
+        // so urgent requests preempt immediately and pressure evictions retire
+        // stale background prefetches without worker spinning.
         for _ in 0..PREFETCH_WARM_CHUNK_SPANS {
-            if job.cancelled.load(Ordering::Acquire)
-                || shared.has_urgent.load(Ordering::Acquire)
-                || shared.row_cache.admission_gen() != job.admission_gen
-            {
+            if shared.row_cache.admission_gen() != job.admission_gen {
+                retire_stale_prefetch(job, shared);
+                return;
+            }
+            if job.cancelled.load(Ordering::Acquire) || shared.has_urgent.load(Ordering::Acquire) {
                 return;
             }
             let span_idx = job.next_span.fetch_add(1, Ordering::Relaxed);
@@ -4530,9 +4607,17 @@ fn run_prefetch_chunk(job: &PrefetchJob, shared: &PoolShared, span_buf: &mut Vec
                 let mut span_evicted_rows = 0u64;
                 let mut span_evicted_bytes = 0u64;
                 for &row_id in span_rows {
+                    if shared.row_cache.admission_gen() != job.admission_gen {
+                        if span_evicted_rows > 0 {
+                            shared
+                                .row_cache
+                                .record_evictions(span_evicted_rows, span_evicted_bytes);
+                        }
+                        retire_stale_prefetch(job, shared);
+                        return;
+                    }
                     if job.cancelled.load(Ordering::Acquire)
                         || shared.has_urgent.load(Ordering::Acquire)
-                        || shared.row_cache.admission_gen() != job.admission_gen
                     {
                         if span_evicted_rows > 0 {
                             shared
@@ -4581,6 +4666,10 @@ fn run_prefetch_chunk(job: &PrefetchJob, shared: &PoolShared, span_buf: &mut Vec
     let mut any_miss = false;
 
     for (local_i, idx) in (span.lo..span.hi).enumerate() {
+        if shared.row_cache.admission_gen() != job.admission_gen {
+            retire_stale_prefetch(job, shared);
+            return;
+        }
         if job.cancelled.load(Ordering::Acquire) {
             return;
         }
@@ -4621,6 +4710,15 @@ fn run_prefetch_chunk(job: &PrefetchJob, shared: &PoolShared, span_buf: &mut Vec
         for (local_i, idx) in (span.lo..span.hi).enumerate() {
             if (miss_bits[local_i / 64] & (1u64 << (local_i % 64))) == 0 {
                 continue;
+            }
+            if shared.row_cache.admission_gen() != job.admission_gen {
+                if span_evicted_rows > 0 {
+                    shared
+                        .row_cache
+                        .record_evictions(span_evicted_rows, span_evicted_bytes);
+                }
+                retire_stale_prefetch(job, shared);
+                return;
             }
             if job.cancelled.load(Ordering::Acquire) {
                 if span_evicted_rows > 0 {
@@ -4673,19 +4771,27 @@ fn run_prefetch_chunk(job: &PrefetchJob, shared: &PoolShared, span_buf: &mut Vec
             row_ids: job.row_ids.clone(),
             data,
         });
-        // Hold `state` across the generation check and `anchor_cache`
-        // publication (strict lock order `state -> anchor_cache`, never
-        // reversed) so a superseded prefetch can never overwrite a newer
-        // decoded snapshot.
-        let state = shared.state.lock().unwrap_or_else(|e| e.into_inner());
+        // Hold `state` across the generation + admission-epoch check and
+        // `anchor_cache` publication (strict lock order `state -> anchor_cache`,
+        // never reversed) so a superseded or pre-eviction prefetch can never
+        // overwrite or re-publish a stale decoded snapshot.
+        let mut state = shared.state.lock().unwrap_or_else(|e| e.into_inner());
         if !state.stop
             && !job.cancelled.load(Ordering::Acquire)
             && state.prefetch_gen == job.generation
+            && shared.row_cache.admission_gen() == job.admission_gen
         {
             *shared
                 .anchor_cache
                 .write()
                 .unwrap_or_else(|e| e.into_inner()) = Some(cache);
+        } else if state
+            .prefetch
+            .as_ref()
+            .is_some_and(|cur| std::ptr::eq(Arc::as_ptr(cur), job))
+        {
+            job.cancelled.store(true, Ordering::Release);
+            state.prefetch = None;
         }
     }
 }

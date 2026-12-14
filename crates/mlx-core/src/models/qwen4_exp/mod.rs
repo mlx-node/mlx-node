@@ -1100,6 +1100,8 @@ impl ChatBackend for Inner {
         self.preserve_warm_ssd_on_abort = None;
         self.turn_explicit_max_new_tokens = None;
         self.decoder.clear_scheduled_chunk_ple();
+        let _ = self
+            .confirm_pending_tree_commit_for_peer(self.active_seq, "qwen4::decoder::reset_caches");
         if let Some(adapter) = &mut self.decoder.paged {
             paged::drain_paged_writes_before_release(adapter);
         } else {
@@ -1133,6 +1135,7 @@ impl ChatBackend for Inner {
                 disk.reset();
             }
             self.telemetry.sync(&self.prefix_states);
+            self.decoder.clear_all_tree_commit_failed();
             self.decoder.reset();
             self.clear_saved_history();
             if self.decoder.ssd_kv.is_some() {
@@ -1167,7 +1170,10 @@ impl ChatBackend for Inner {
         if args.reuse_cache {
             self.sync_saved_history_from_decoder();
         } else {
-            self.decoder.reset();
+            self.reset_decoder_preserving_peer_commit_quarantine(
+                self.active_seq,
+                "qwen4::decoder::save_cache_state",
+            );
             self.clear_saved_history();
         }
     }

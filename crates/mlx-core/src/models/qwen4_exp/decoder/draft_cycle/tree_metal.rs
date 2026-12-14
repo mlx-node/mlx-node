@@ -2830,6 +2830,7 @@ impl Decoder {
         {
             self.pending_tree_commit_flush.extend(flush_arrays);
             self.has_deferred_tree_commit_pool_writes = true;
+            self.record_pending_tree_commit_pool_fault_epoch();
             self.record_pending_tree_commit_seqs(&[seq]);
         } else {
             // Flush PLE conv updates, index pool writes, and any KV compaction writes
@@ -2868,6 +2869,7 @@ impl Decoder {
             self.has_deferred_tree_commit_pool_writes = false;
             if had_pool_writes {
                 self.has_submitted_tree_commit_pool_writes = true;
+                self.record_pending_tree_commit_pool_fault_epoch();
             }
             if submitted_any || had_pool_writes {
                 self.record_pending_tree_commit_seqs(&[seq]);
@@ -3239,16 +3241,13 @@ fn propose_solo_tree_metal_fused(
     // already latched a GPU sync fault while this deferred commit had dirty
     // pool writes.
     let post_eval_err = if decoder.has_pending_tree_commit() {
-        if let Err(err) = crate::transformer::paged_kv_cache_adapter::synchronize_gpu_streams_checked(
-            "qwen4::solo_tree_propose_fused::sync",
-        ) {
-            Some(err)
-        } else if (decoder.has_deferred_tree_commit_pool_writes
-            || decoder.has_submitted_tree_commit_pool_writes)
-            && decoder.paged.as_ref().is_some_and(
-                crate::transformer::paged_kv_cache_adapter::PagedKVCacheAdapter::is_gpu_sync_faulted,
+        if let Err(err) =
+            crate::transformer::paged_kv_cache_adapter::synchronize_gpu_streams_checked(
+                "qwen4::solo_tree_propose_fused::sync",
             )
         {
+            Some(err)
+        } else if decoder.has_new_tree_commit_pool_fault() {
             Some(Error::from_reason(
                 "paged KV adapter hit a GPU sync fault before solo tree propose commit",
             ))

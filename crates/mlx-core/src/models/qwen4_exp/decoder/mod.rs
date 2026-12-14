@@ -817,6 +817,13 @@ pub struct Decoder {
     /// or multi-lane async commit) included KV compaction / index pool writes
     /// that have not yet been confirmed by checked GPU stream sync.
     pub has_submitted_tree_commit_pool_writes: bool,
+    /// Commit-scoped paged-pool GPU sync fault epoch captured when a pending
+    /// Metal tree commit registers deferred or submitted pool writes. Checking
+    /// `adapter.gpu_sync_fault_epoch() != base` isolates new post-commit pool
+    /// faults from stale pre-wave faults; `None` falls back to sticky
+    /// `adapter.is_gpu_sync_faulted()` for synthetic unit tests that arm pool
+    /// write flags directly.
+    pub pending_tree_commit_fault_epoch: Option<u64>,
     /// Owning sequence IDs of active unconfirmed Metal tree commits (both
     /// unsubmitted deferred solo writes and already-submitted async commits
     /// awaiting checked GPU completion). Used so peer teardown/eviction never
@@ -1129,6 +1136,7 @@ impl Decoder {
             pending_tree_commit_flush: Vec::new(),
             has_deferred_tree_commit_pool_writes: false,
             has_submitted_tree_commit_pool_writes: false,
+            pending_tree_commit_fault_epoch: None,
             pending_tree_commit_seqs: Vec::new(),
             failed_tree_commit_seqs: std::collections::HashMap::new(),
             verify_headroom_wave: 0,
@@ -1869,6 +1877,40 @@ impl Decoder {
         }
     }
 
+    /// Snapshot the paged KV adapter's current GPU sync fault epoch when this
+    /// pending Metal tree commit arms deferred or submitted pool writes so
+    /// stale pre-wave pool faults do not poison fresh healthy waves.
+    pub(in super::super) fn record_pending_tree_commit_pool_fault_epoch(&mut self) {
+        self.pending_tree_commit_fault_epoch.get_or_insert_with(|| {
+            self.paged.as_ref().map_or(
+                0,
+                crate::transformer::paged_kv_cache_adapter::PagedKVCacheAdapter::gpu_sync_fault_epoch,
+            )
+        });
+    }
+
+    /// True when this pending Metal tree commit armed deferred or submitted
+    /// pool writes AND the paged KV adapter hit a NEW GPU sync fault since
+    /// the commit's baseline epoch (or sticky `is_gpu_sync_faulted()` when no
+    /// baseline epoch was recorded).
+    #[inline]
+    pub(in super::super) fn has_new_tree_commit_pool_fault(&self) -> bool {
+        (self.has_deferred_tree_commit_pool_writes || self.has_submitted_tree_commit_pool_writes)
+            && self
+                .paged
+                .as_ref()
+                .is_some_and(|a| match self.pending_tree_commit_fault_epoch {
+                    Some(base) => a.gpu_sync_fault_epoch() != base,
+                    None => a.is_gpu_sync_faulted(),
+                })
+    }
+
+    /// Clear all quarantined deferred tree-commit errors (used on full command
+    /// cache reset once every live sequence has been released).
+    pub(in super::super) fn clear_all_tree_commit_failed(&mut self) {
+        self.failed_tree_commit_seqs.clear();
+    }
+
     /// Record a deferred Metal solo tree-commit failure for `seq` so `seq`
     /// fails closed and cannot retain warm cache while healthy peers continue.
     pub(in super::super) fn mark_tree_commit_failed(
@@ -1956,6 +1998,7 @@ impl Decoder {
         self.pending_tree_commit_flush.clear();
         self.pending_tree_commit_seqs.clear();
         self.has_submitted_tree_commit_pool_writes = false;
+        self.pending_tree_commit_fault_epoch = None;
         if self.has_deferred_tree_commit_pool_writes {
             self.has_deferred_tree_commit_pool_writes = false;
             if let Some(adapter) = self.paged.as_mut() {
@@ -1973,6 +2016,7 @@ impl Decoder {
         self.pending_tree_commit_flush.clear();
         self.pending_tree_commit_seqs.clear();
         self.has_submitted_tree_commit_pool_writes = false;
+        self.pending_tree_commit_fault_epoch = None;
         if self.has_deferred_tree_commit_pool_writes {
             self.has_deferred_tree_commit_pool_writes = false;
             if let Some(adapter) = self.paged.as_mut() {
@@ -2031,11 +2075,7 @@ impl Decoder {
             if !self.has_deferred_tree_commit_writes() {
                 return Ok(());
             }
-            if self.has_deferred_tree_commit_pool_writes
-                && self.paged.as_ref().is_some_and(
-                    crate::transformer::paged_kv_cache_adapter::PagedKVCacheAdapter::is_gpu_sync_faulted,
-                )
-            {
+            if self.has_new_tree_commit_pool_fault() {
                 return Err(Error::from_reason(format!(
                     "paged KV adapter already hit a GPU sync fault before deferred tree commit in {ctx}"
                 )));
@@ -2062,6 +2102,7 @@ impl Decoder {
             if self.has_deferred_tree_commit_pool_writes {
                 self.has_deferred_tree_commit_pool_writes = false;
                 self.has_submitted_tree_commit_pool_writes = true;
+                self.record_pending_tree_commit_pool_fault_epoch();
                 if let Some(adapter) = self.paged.as_mut() {
                     adapter.mark_pending_pool_writes_submitted();
                 }
@@ -2072,11 +2113,7 @@ impl Decoder {
         if !self.has_pending_tree_commit() {
             return Ok(());
         }
-        if (self.has_deferred_tree_commit_pool_writes || self.has_submitted_tree_commit_pool_writes)
-            && self.paged.as_ref().is_some_and(
-                crate::transformer::paged_kv_cache_adapter::PagedKVCacheAdapter::is_gpu_sync_faulted,
-            )
-        {
+        if self.has_new_tree_commit_pool_fault() {
             return Err(Error::from_reason(format!(
                 "paged KV adapter already hit a GPU sync fault before deferred tree commit in {ctx}"
             )));

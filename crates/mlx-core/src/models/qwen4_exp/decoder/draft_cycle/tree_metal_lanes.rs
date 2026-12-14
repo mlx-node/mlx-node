@@ -3092,9 +3092,9 @@ impl Inner {
     /// Scheduled multi-lane (`L in 2..=4`, `T_tot <= 32`) Metal paged DFlash2
     /// VerifyTree with joint survival ragged allocation, `SpeculativeHysteresis`
     /// AR cooldown (+ CPU-only SAM rescue), and single wave-level GPU sync.
-    pub(in super::super::super) fn try_verify_scheduled_multi_lane_tree_metal(
+    pub(in super::super::super) fn try_verify_scheduled_multi_lane_tree_metal<'a>(
         &mut self,
-        lanes: &mut [ScheduledMultiLaneTreeLaneRequest<'_>],
+        lanes: &mut [ScheduledMultiLaneTreeLaneRequest<'a>],
     ) -> Result<Option<Vec<Result<ScheduledSoloTreeVerifyResult>>>> {
         if let Some(slot) = self.draft.as_mut() {
             slot.hysteresis_ar_passthrough = false;
@@ -3102,9 +3102,118 @@ impl Inner {
         let Some(per_lane_greedy) = self.scheduled_multi_lane_tree_metal_eligible(lanes) else {
             return Ok(None);
         };
-        for req in lanes.iter() {
-            self.decoder.check_tree_commit_failed(req.seq_id)?;
+        // Confirm any prior pending Metal tree commit (solo deferred or prior
+        // multi-lane async commit) cleanly via checked GPU sync BEFORE checking
+        // per-lane quarantines so a failed prior commit quarantines ONLY its
+        // own committed owners without collaterally failing healthy peers.
+        if self.decoder.has_pending_tree_commit() {
+            let _ = self.decoder.eval_and_quarantine_pending_tree_commit(
+                lanes[0].seq_id,
+                "qwen4::decoder::multi_lane_tree_entry",
+            );
         }
+        let mut quarantined: Vec<(usize, Error)> = Vec::new();
+        let mut healthy_indices: Vec<usize> = Vec::with_capacity(lanes.len());
+        let mut is_healthy = vec![false; lanes.len()];
+        for (idx, req) in lanes.iter().enumerate() {
+            match self.decoder.check_tree_commit_failed(req.seq_id) {
+                Ok(()) => {
+                    is_healthy[idx] = true;
+                    healthy_indices.push(idx);
+                }
+                Err(err) => quarantined.push((idx, err)),
+            }
+        }
+        if quarantined.is_empty() {
+            return self.try_verify_scheduled_multi_lane_tree_metal_inner(
+                lanes,
+                &per_lane_greedy,
+                false,
+            );
+        }
+        if healthy_indices.is_empty() {
+            let mut out: Vec<Option<Result<ScheduledSoloTreeVerifyResult>>> =
+                (0..lanes.len()).map(|_| None).collect();
+            for (idx, err) in quarantined {
+                out[idx] = Some(Err(err));
+            }
+            return Ok(Some(
+                out.into_iter()
+                    .map(|slot| {
+                        slot.unwrap_or_else(|| {
+                            Err(Error::from_reason(
+                                "Qwen4 scheduled multi-lane Metal tree missing quarantine result",
+                            ))
+                        })
+                    })
+                    .collect(),
+            ));
+        }
+
+        // Partial quarantine: move only healthy lane requests (preserving exact
+        // `'a` RNG borrows via `Option::take`) into a healthy sub-wave so
+        // unaffected speculative OR AR peers continue uninterrupted while
+        // quarantined owners fail cleanly per-lane.
+        let mut healthy_lanes: Vec<ScheduledMultiLaneTreeLaneRequest<'a>> =
+            Vec::with_capacity(healthy_indices.len());
+        let mut healthy_greedy: Vec<bool> = Vec::with_capacity(healthy_indices.len());
+        for (idx, req) in lanes.iter_mut().enumerate() {
+            if is_healthy[idx] {
+                healthy_greedy.push(per_lane_greedy[idx]);
+                healthy_lanes.push(ScheduledMultiLaneTreeLaneRequest {
+                    seq_id: req.seq_id,
+                    anchor: req.anchor,
+                    first_position: req.first_position,
+                    max_nodes: req.max_nodes,
+                    max_depth: req.max_depth,
+                    speculative: req.speculative,
+                    token_history: req.token_history,
+                    params: req.params,
+                    suppressed_open_token: req.suppressed_open_token,
+                    stop_tokens: req.stop_tokens,
+                    rng: req.rng.take(),
+                });
+            }
+        }
+        let inner_res = self.try_verify_scheduled_multi_lane_tree_metal_inner(
+            &mut healthy_lanes,
+            &healthy_greedy,
+            true,
+        );
+        for (&orig_idx, h_req) in healthy_indices.iter().zip(healthy_lanes) {
+            lanes[orig_idx].rng = h_req.rng;
+        }
+        let Some(healthy_outs) = inner_res? else {
+            return Ok(None);
+        };
+        let mut merged: Vec<Option<Result<ScheduledSoloTreeVerifyResult>>> =
+            (0..lanes.len()).map(|_| None).collect();
+        for (idx, err) in quarantined {
+            merged[idx] = Some(Err(err));
+        }
+        for (orig_idx, res) in healthy_indices.into_iter().zip(healthy_outs) {
+            merged[orig_idx] = Some(res);
+        }
+        Ok(Some(
+            merged
+                .into_iter()
+                .map(|slot| {
+                    slot.unwrap_or_else(|| {
+                        Err(Error::from_reason(
+                            "Qwen4 scheduled multi-lane Metal tree missing merged lane result",
+                        ))
+                    })
+                })
+                .collect(),
+        ))
+    }
+
+    fn try_verify_scheduled_multi_lane_tree_metal_inner(
+        &mut self,
+        lanes: &mut [ScheduledMultiLaneTreeLaneRequest<'_>],
+        per_lane_greedy: &[bool],
+        allow_ar_only: bool,
+    ) -> Result<Option<Vec<Result<ScheduledSoloTreeVerifyResult>>>> {
         let num_lanes = lanes.len();
         let max_total_rows = super::super::lanes::verify_lane_max_total_rows()
             .min(METAL_MULTI_LANE_TREE_MAX_TOTAL_ROWS);
@@ -3115,9 +3224,8 @@ impl Inner {
             .unwrap_or(0);
 
         self.in_decode_pass(|inner| {
-            // Confirm any prior pending Metal tree commit (solo deferred or
-            // prior multi-lane async commit) cleanly via checked GPU sync
-            // before entering this multi-lane wave.
+            // Confirm any prior pending Metal tree commit if one somehow
+            // survived into the inner pass.
             if inner.decoder.has_pending_tree_commit()
                 && let Err(err) = inner.decoder.eval_and_quarantine_pending_tree_commit(
                     lanes[0].seq_id,
@@ -3129,6 +3237,8 @@ impl Inner {
                 }
                 let _ = err;
             }
+
+            let mut lane_speculative: Vec<bool> = lanes.iter().map(|req| req.speculative).collect();
 
             // 1. Drain active taps + batch-sync DFlash2 contexts + sync SAM lookup.
             for req in lanes.iter() {
@@ -3251,16 +3361,24 @@ impl Inner {
 
                 let lookup_on = slot.lookup_enabled && metal_tree_lookup_enabled();
                 for (idx, req) in lanes.iter().enumerate() {
-                    if !req.speculative {
+                    if !lane_speculative[idx] {
                         continue;
                     }
                     let pos = req.first_position as usize;
                     let Some(history) =
                         seq_history_ref(active_seq, decoder_history, rows_map, req.seq_id)
                     else {
+                        if allow_ar_only {
+                            lane_speculative[idx] = false;
+                            continue;
+                        }
                         return Ok(None);
                     };
                     let Some(lane) = slot.lanes.get_mut(&req.seq_id) else {
+                        if allow_ar_only {
+                            lane_speculative[idx] = false;
+                            continue;
+                        }
                         return Ok(None);
                     };
                     let passes = std::mem::take(&mut lane.pending_taps);
@@ -3269,9 +3387,17 @@ impl Inner {
                         && follow_history(&model, &mut lane.context, &passes, history).is_err()
                     {
                         lane.context.reset();
+                        if allow_ar_only {
+                            lane_speculative[idx] = false;
+                            continue;
+                        }
                         return Ok(None);
                     }
                     if usize::try_from(lane.context.logical_len()).ok() != Some(pos) {
+                        if allow_ar_only {
+                            lane_speculative[idx] = false;
+                            continue;
+                        }
                         return Ok(None);
                     }
                     if lookup_on {
@@ -3281,6 +3407,10 @@ impl Inner {
                             lane_salts[idx],
                         );
                         let Some(lane) = slot.lanes.get_mut(&req.seq_id) else {
+                            if allow_ar_only {
+                                lane_speculative[idx] = false;
+                                continue;
+                            }
                             return Ok(None);
                         };
                         lane.lookup_index.sync_history(req.token_history);
@@ -3293,12 +3423,11 @@ impl Inner {
                 )
             };
 
-            let spec_indices: Vec<usize> = lanes
+            let spec_indices: Vec<usize> = lane_speculative
                 .iter()
                 .enumerate()
-                .filter_map(|(idx, req)| req.speculative.then_some(idx))
+                .filter_map(|(idx, &spec)| spec.then_some(idx))
                 .collect();
-            let mut lane_speculative: Vec<bool> = lanes.iter().map(|req| req.speculative).collect();
 
             // Prepare CPU SAM lookups up front so hysteresis AR cooldown can
             // still take CPU-only SAM rescue (`propose_ms = 0.0`) without
@@ -3437,61 +3566,79 @@ impl Inner {
             let mut ran_dflash2 = false;
             let mut propose_ms = 0.0f64;
 
-            if skip_propose {
+            if spec_indices.is_empty() {
+                // Only healthy AR peer(s) remain after isolating quarantined
+                // lanes: skip DFlash2 propose completely and execute 1-node AR
+                // trees via `verify_lanes_tree_metal`.
+            } else if skip_propose {
                 let any_sam_hit = lookups.iter().any(|opt| {
                     opt.as_ref().is_some_and(|q| {
                         q.match_len >= LookupIndex::MIN_MATCH && !q.proposals.is_empty()
                     })
                 });
                 if !any_sam_hit {
-                    if let Some(slot) = inner.draft.as_mut() {
-                        slot.hysteresis_ar_passthrough = true;
-                        slot.cost_model.note_ar_skip_wave(num_lanes);
+                    if allow_ar_only {
+                        lane_speculative.fill(false);
+                    } else {
+                        if let Some(slot) = inner.draft.as_mut() {
+                            slot.hysteresis_ar_passthrough = true;
+                            slot.cost_model.note_ar_skip_wave(num_lanes);
+                        }
+                        return Ok(None);
                     }
-                    return Ok(None);
-                }
-                for idx in 0..num_lanes {
-                    if lane_speculative[idx] {
-                        lattices[idx] = Some(DraftLattice::empty());
+                } else {
+                    for idx in 0..num_lanes {
+                        if lane_speculative[idx] {
+                            lattices[idx] = Some(DraftLattice::empty());
+                        }
                     }
-                }
-                let caps = compute_caps(inner, lanes, &lane_speculative, None);
-                let sam_total_rows = {
-                    let slot = inner.draft.as_ref().ok_or_else(|| {
-                        Error::from_reason(
-                            "Qwen4 scheduled multi-lane Metal tree missing draft slot",
-                        )
-                    })?;
-                    let sam_plans = build_lane_plans(
-                        slot,
-                        lanes,
-                        &lane_speculative,
-                        &per_lane_greedy,
-                        &caps,
-                        &lattices,
-                        &lookups,
-                    )?;
-                    let chance_refs: Vec<&[f32]> =
-                        sam_plans.iter().map(LaneTreePlan::chances).collect();
-                    slot.cost_model
-                        .choose_joint_tree_allocation(&chance_refs, max_total_rows, max_ctx_len, true)
-                        .total_rows
-                };
-                if sam_total_rows <= num_lanes {
-                    if let Some(slot) = inner.draft.as_mut() {
-                        slot.hysteresis_ar_passthrough = true;
-                        slot.cost_model.note_ar_skip_wave(num_lanes);
+                    let caps = compute_caps(inner, lanes, &lane_speculative, None);
+                    let sam_total_rows = {
+                        let slot = inner.draft.as_ref().ok_or_else(|| {
+                            Error::from_reason(
+                                "Qwen4 scheduled multi-lane Metal tree missing draft slot",
+                            )
+                        })?;
+                        let sam_plans = build_lane_plans(
+                            slot,
+                            lanes,
+                            &lane_speculative,
+                            per_lane_greedy,
+                            &caps,
+                            &lattices,
+                            &lookups,
+                        )?;
+                        let chance_refs: Vec<&[f32]> =
+                            sam_plans.iter().map(LaneTreePlan::chances).collect();
+                        slot.cost_model
+                            .choose_joint_tree_allocation(
+                                &chance_refs,
+                                max_total_rows,
+                                max_ctx_len,
+                                true,
+                            )
+                            .total_rows
+                    };
+                    if sam_total_rows <= num_lanes {
+                        if allow_ar_only {
+                            lane_speculative.fill(false);
+                        } else {
+                            if let Some(slot) = inner.draft.as_mut() {
+                                slot.hysteresis_ar_passthrough = true;
+                                slot.cost_model.note_ar_skip_wave(num_lanes);
+                            }
+                            return Ok(None);
+                        }
                     }
-                    return Ok(None);
                 }
             } else {
                 // Run ONE batched DFlash2 lattice proposal across all speculative lanes!
-                ran_dflash2 = true;
                 let propose_started = Instant::now();
                 let draft_slots = draft_model.config.block_size;
                 let mut extracted: Vec<(usize, SeqId, super::DraftLane)> =
                     Vec::with_capacity(spec_indices.len());
                 let mut anchors: Vec<u32> = Vec::with_capacity(spec_indices.len());
+                let mut missing_lane = false;
                 {
                     let slot = inner.draft.as_mut().ok_or_else(|| {
                         Error::from_reason(
@@ -3504,50 +3651,64 @@ impl Inner {
                             extracted.push((idx, seq, lane));
                             anchors.push(lanes[idx].anchor);
                         } else {
-                            for (_, s, l) in extracted {
+                            for (_, s, l) in extracted.drain(..) {
                                 slot.lanes.insert(s, l);
                             }
+                            missing_lane = true;
+                            break;
+                        }
+                    }
+                }
+                if missing_lane {
+                    if allow_ar_only {
+                        lane_speculative.fill(false);
+                    } else {
+                        return Ok(None);
+                    }
+                } else {
+                    ran_dflash2 = true;
+                    let batch_lattices = {
+                        let mut ctx_refs: Vec<&mut DFlash2ContextCache> = extracted
+                            .iter_mut()
+                            .map(|(_, _, lane)| &mut lane.context)
+                            .collect();
+                        draft_model.propose_tree_lattice_batched(
+                            &mut inner.decoder.draft_view_with_limit(None),
+                            &mut ctx_refs,
+                            &anchors,
+                            draft_slots,
+                        )
+                    };
+                    if let Some(slot) = inner.draft.as_mut() {
+                        let mut res_iter = batch_lattices.into_iter();
+                        for (idx, seq, mut lane) in extracted {
+                            match res_iter.next() {
+                                Some(Ok(lattice)) => {
+                                    lane.context.clear_pre_propose_handles();
+                                    lattices[idx] = Some(lattice);
+                                }
+                                Some(Err(_)) | None => {
+                                    lane.context = DFlash2ContextCache::new_with_guard_slots(
+                                        &draft_model.config,
+                                        crate::models::qwen3_5::dflash2::DRAFT_RING_GUARD_SLOTS,
+                                    );
+                                    lane.pending_taps.clear();
+                                    lane.pre_propose_rollback = None;
+                                    lane_speculative[idx] = false;
+                                }
+                            }
+                            slot.lanes.insert(seq, lane);
+                        }
+                    }
+                    if !lane_speculative.iter().any(|&s| s) {
+                        if !allow_ar_only {
                             return Ok(None);
                         }
+                        ran_dflash2 = false;
+                    } else {
+                        propose_ms = propose_started.elapsed().as_secs_f64() * 1e3;
                     }
                 }
-                let batch_lattices = {
-                    let mut ctx_refs: Vec<&mut DFlash2ContextCache> = extracted
-                        .iter_mut()
-                        .map(|(_, _, lane)| &mut lane.context)
-                        .collect();
-                    draft_model.propose_tree_lattice_batched(
-                        &mut inner.decoder.draft_view_with_limit(None),
-                        &mut ctx_refs,
-                        &anchors,
-                        draft_slots,
-                    )
-                };
-                if let Some(slot) = inner.draft.as_mut() {
-                    let mut res_iter = batch_lattices.into_iter();
-                    for (idx, seq, mut lane) in extracted {
-                        match res_iter.next() {
-                            Some(Ok(lattice)) => {
-                                lane.context.clear_pre_propose_handles();
-                                lattices[idx] = Some(lattice);
-                            }
-                            Some(Err(_)) | None => {
-                                lane.context = DFlash2ContextCache::new_with_guard_slots(
-                                    &draft_model.config,
-                                    crate::models::qwen3_5::dflash2::DRAFT_RING_GUARD_SLOTS,
-                                );
-                                lane.pending_taps.clear();
-                                lane.pre_propose_rollback = None;
-                                lane_speculative[idx] = false;
-                            }
-                        }
-                        slot.lanes.insert(seq, lane);
-                    }
-                }
-                if !lane_speculative.iter().any(|&s| s) {
-                    return Ok(None);
-                }
-                propose_ms = propose_started.elapsed().as_secs_f64() * 1e3;
             }
 
             // 3. Joint survival-probability ragged allocation across all lanes
@@ -3562,14 +3723,16 @@ impl Inner {
                     slot,
                     lanes,
                     &lane_speculative,
-                    &per_lane_greedy,
+                    per_lane_greedy,
                     &effective_caps,
                     &lattices,
                     &lookups,
                 )?
             };
 
-            let mut planned_nodes: Vec<usize> = if tree_fixed_max_nodes.is_some() {
+            let mut planned_nodes: Vec<usize> = if !lane_speculative.iter().any(|&s| s) {
+                vec![1usize; num_lanes]
+            } else if tree_fixed_max_nodes.is_some() {
                 if ran_dflash2 && let Some(slot) = inner.draft.as_mut() {
                     slot.cost_model
                         .observe_propose(spec_indices.len(), propose_ms);
@@ -3638,14 +3801,14 @@ impl Inner {
                     );
                     if sunk.total_rows > num_lanes {
                         sunk.lane_nodes
-                    } else if any_adaptive {
+                    } else if any_adaptive && !allow_ar_only {
                         slot.hysteresis_ar_passthrough = true;
                         slot.cost_model.note_ar_skip_wave(num_lanes);
                         return Ok(None);
                     } else {
                         vec![1usize; num_lanes]
                     }
-                } else if any_adaptive {
+                } else if any_adaptive && !allow_ar_only {
                     slot.hysteresis_ar_passthrough = true;
                     slot.cost_model.note_ar_skip_wave(num_lanes);
                     return Ok(None);
@@ -3690,7 +3853,7 @@ impl Inner {
                     chosen[l_idx] += 1;
                     total_t += 1;
                 }
-                if total_t <= num_lanes {
+                if total_t <= num_lanes && !allow_ar_only {
                     slot.hysteresis_ar_passthrough = true;
                     slot.cost_model.note_ar_skip_wave(num_lanes);
                     return Ok(None);
@@ -4651,6 +4814,7 @@ impl Inner {
                                 .record_pending_tree_commit_seqs(&committed_seqs);
                             if had_pool_writes {
                                 inner.decoder.has_submitted_tree_commit_pool_writes = true;
+                                inner.decoder.record_pending_tree_commit_pool_fault_epoch();
                             }
                         }
                     }
@@ -4743,11 +4907,7 @@ impl Inner {
                                     ) {
                                         Ok(()) => {
                                             if !decoder.has_deferred_tree_commit_writes() {
-                                                if decoder.has_submitted_tree_commit_pool_writes
-                                                    && decoder.paged.as_ref().is_some_and(
-                                                        crate::transformer::paged_kv_cache_adapter::PagedKVCacheAdapter::is_gpu_sync_faulted,
-                                                    )
-                                                {
+                                                if decoder.has_new_tree_commit_pool_fault() {
                                                     let owners = decoder
                                                         .pending_tree_commit_owners()
                                                         .to_vec();
