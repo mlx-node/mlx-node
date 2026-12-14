@@ -41,10 +41,14 @@ function measure(root: HTMLElement, key: string): Geometry | null {
   const to = endBox(root, 'data-link-to', key);
   if (from === null || to === null) return null;
   const origin = root.getBoundingClientRect();
-  const x1 = Math.round(from.left - origin.left);
-  const y1 = Math.round(from.top + Math.min(from.height / 2, 18) - origin.top);
-  const x2 = Math.round(to.right - origin.left + 2);
-  const y2 = Math.round(to.top + to.height / 2 - origin.top);
+  // The rects are screen px, the overlay draws in the root's own px: a root in a scaled box (CSS zoom or a transform,
+  // as on a What's new stage) would scale the line a second time.
+  const sx = Math.abs(origin.width - root.offsetWidth) < 1 ? 1 : origin.width / root.offsetWidth;
+  const sy = Math.abs(origin.height - root.offsetHeight) < 1 ? 1 : origin.height / root.offsetHeight;
+  const x1 = Math.round((from.left - origin.left) / sx);
+  const y1 = Math.round((from.top + Math.min(from.height / 2, 18 * sy) - origin.top) / sy);
+  const x2 = Math.round((to.right - origin.left) / sx + 2);
+  const y2 = Math.round((to.top + to.height / 2 - origin.top) / sy);
   const bend = Math.max(24, Math.abs(x1 - x2) / 2);
   return { d: `M ${x1} ${y1} C ${x1 - bend} ${y1}, ${x2 + bend} ${y2}, ${x2} ${y2}`, x1, y1, x2, y2 };
 }
@@ -100,7 +104,23 @@ export function SourceLink({ root, link }: SourceLinkProps): ReactElement {
       }
     };
     frame = requestAnimationFrame(tick);
+    // The loop stops while the root is off screen (the website keeps a demo's last frame mounted after it scrolls
+    // away) and starts again when it comes back.
+    const seen =
+      typeof IntersectionObserver === 'undefined'
+        ? null
+        : new IntersectionObserver((entries) => {
+            const visible = entries[entries.length - 1]?.isIntersecting ?? true;
+            if (visible && frame === 0) {
+              frame = requestAnimationFrame(tick);
+            } else if (!visible && frame !== 0) {
+              cancelAnimationFrame(frame);
+              frame = 0;
+            }
+          });
+    seen?.observe(host);
     return () => {
+      seen?.disconnect();
       cancelAnimationFrame(frame);
       group.removeAttribute('data-on');
     };
