@@ -10320,3 +10320,243 @@ fn codex_r3_aggregate_pixel_budget_header_rejection_and_bounded_cold_splicer() {
         "pure-text chunk strictly after image run must return Ok(None) with zero embedding allocation"
     );
 }
+
+/// End-to-end regression for literal `<|image_pad|>` inside a text-only Qwen4
+/// coding-agent session (tool result quoting `paged.rs`'s cold-prefill guard,
+/// assistant `reasoning_content`, and `tool_calls[].arguments`), followed by a
+/// forced cold replay under a new `cache_salt` and a real VLM turn whose user
+/// text also contains a literal `<|image_pad|>`.
+#[test]
+fn literal_image_pad_in_coding_agent_turn_never_poisons_cold_replay_or_vlm_turn() {
+    use mlx_core::engine::hybrid_scheduler::HybridSchedulerBackend;
+    use mlx_core::tokenizer::ToolCall;
+
+    let _host = memory::scoped_fixture_host();
+    let (dir, _mmproj, _cfg, mut inner) =
+        build_multimodal_inner_with_context("literal-image-pad-coding-agent", false, 512);
+
+    // Tokenizer with Qwen vision added tokens (`<|vision_start|>`, `<|vision_end|>`,
+    // `<|image_pad|>` -> `IMAGE_TOKEN_ID`) and a template that renders `content`,
+    // `reasoning_content`, `tool_calls`, and real image parts.
+    let mut vocab = serde_json::Map::new();
+    for i in 0..64u32 {
+        let tok = match i {
+            0 => "<|im_start|>".to_string(),
+            1 => "<|im_end|>".to_string(),
+            2 => "<eos>".to_string(),
+            3 => "user".to_string(),
+            4 => "assistant".to_string(),
+            5 => "describe".to_string(),
+            6 => "followup".to_string(),
+            7 => "<unk>".to_string(),
+            62 => "<|vision_start|>".to_string(),
+            63 => "<|vision_end|>".to_string(),
+            _ => format!("t{i}"),
+        };
+        vocab.insert(tok, serde_json::json!(i));
+    }
+    vocab.insert("<|image_pad|>".to_string(), serde_json::json!(248056u32));
+    let added = serde_json::json!([
+        {"id": 0, "content": "<|im_start|>", "single_word": false, "lstrip": false, "rstrip": false, "normalized": false, "special": true},
+        {"id": 1, "content": "<|im_end|>", "single_word": false, "lstrip": false, "rstrip": false, "normalized": false, "special": true},
+        {"id": 62, "content": "<|vision_start|>", "single_word": false, "lstrip": false, "rstrip": false, "normalized": false, "special": true},
+        {"id": 63, "content": "<|vision_end|>", "single_word": false, "lstrip": false, "rstrip": false, "normalized": false, "special": true},
+        {"id": 248056, "content": "<|image_pad|>", "single_word": false, "lstrip": false, "rstrip": false, "normalized": false, "special": true}
+    ]);
+    let tokenizer_json = serde_json::json!({
+        "version": "1.0",
+        "truncation": null,
+        "padding": null,
+        "added_tokens": added,
+        "normalizer": null,
+        "pre_tokenizer": {"type": "WhitespaceSplit"},
+        "post_processor": null,
+        "decoder": {"type": "WordPiece", "prefix": "##", "cleanup": false},
+        "model": {
+            "type": "WordLevel",
+            "vocab": vocab,
+            "unk_token": "<unk>"
+        }
+    });
+    let template = concat!(
+        "{% for message in messages %}",
+        "<|im_start|> {{ message.role }} ",
+        "{% if message.reasoning_content is defined and message.reasoning_content %}{{ message.reasoning_content }} {% endif %}",
+        "{% if message.content is string %}{{ message.content }}",
+        "{% else %}{% for item in message.content %}",
+        "{% if item.type == 'image' %}<|vision_start|> <|image_pad|> <|vision_end|> ",
+        "{% else %}{{ item.text }} {% endif %}",
+        "{% endfor %}{% endif %}",
+        "{% for tc in message.tool_calls or [] %} {{ tc.function.name }} {{ tc.function.arguments | tojson }} {% endfor %}",
+        " <|im_end|> {% endfor %}",
+        "{% if add_generation_prompt %}<|im_start|> assistant {% endif %}",
+    );
+    fs::write(
+        dir.0.join("tokenizer_config.json"),
+        serde_json::to_vec(&serde_json::json!({"chat_template": template})).unwrap(),
+    )
+    .unwrap();
+    let tok_path = dir.0.join("tokenizer.json");
+    fs::write(&tok_path, serde_json::to_vec(&tokenizer_json).unwrap()).unwrap();
+    let tok = Arc::new(Qwen3Tokenizer::load_from_file_sync(tok_path.to_str().unwrap()).unwrap());
+
+    let guard_quote =
+        "// Hard safety guard: unconditionally refuse to cold-prefill `<|image_pad|>`";
+    // Non-vacuity: raw encoding of the source-code quote produces IMAGE_TOKEN_ID.
+    assert!(
+        tok.encode_sync(guard_quote, Some(false))
+            .unwrap()
+            .contains(&(IMAGE_TOKEN_ID as u32)),
+        "raw quote must encode to IMAGE_TOKEN_ID so sanitization is non-vacuous"
+    );
+    assert_eq!(
+        tok.control_markers(),
+        &["<|vision_start|>", "<|vision_end|>", "<|image_pad|>"]
+    );
+    inner.tokenizer = tok;
+
+    let mut driver = MultimodalDriver::new(inner);
+
+    let make_coding_msgs = || {
+        vec![
+            text_message("user", "describe".into()),
+            ChatMessage {
+                role: "assistant".into(),
+                content: String::new(),
+                tool_calls: Some(vec![ToolCall {
+                    id: Some("call_read_1".into()),
+                    name: "read_file".into(),
+                    arguments: r#"{"path":"paged.rs","needle":"<|image_pad|>"}"#.into(),
+                }]),
+                tool_call_id: None,
+                is_error: None,
+                reasoning_content: Some("inspecting <|image_pad|> cold-prefill guard".into()),
+                thinking_enabled: None,
+                images: None,
+                audio: None,
+            },
+            ChatMessage {
+                role: "tool".into(),
+                content: guard_quote.to_string(),
+                tool_calls: None,
+                tool_call_id: Some("call_read_1".into()),
+                is_error: None,
+                reasoning_content: None,
+                thinking_enabled: None,
+                images: None,
+                audio: None,
+            },
+        ]
+    };
+
+    // Turn 1: start text-only coding-agent session under `salt-a`.
+    let turn1 = driver
+        .session_start(
+            "coding-owner",
+            make_coding_msgs(),
+            ChatConfig {
+                max_new_tokens: Some(4),
+                temperature: Some(0.0),
+                reuse_cache: Some(true),
+                cache_salt: Some("salt-a".to_string()),
+                ..Default::default()
+            },
+        )
+        .expect("text-only coding-agent SessionStart with literal <|image_pad|> must succeed");
+    let seq = driver.state.owner_sequences["coding-owner"];
+    driver.state.inner.activate_paged_seq(seq).unwrap();
+    assert!(!driver.state.inner.decoder.history.is_empty());
+    assert!(
+        !driver
+            .state
+            .inner
+            .decoder
+            .history
+            .contains(&(IMAGE_TOKEN_ID as u32)),
+        "sanitized text-only coding-agent history must contain zero IMAGE_TOKEN_IDs"
+    );
+    assert_eq!(driver.state.inner.vision.encoder_forward_calls(), 0);
+
+    // Turn 2: continue the same session under `salt-b` (forcing cold replay).
+    // Before the fix this failed at `paged.rs:1209` with
+    // "Qwen4 image continuation lost its live prefix...".
+    let mut cont_msgs = make_coding_msgs();
+    cont_msgs.push(text_message("assistant", turn1.text));
+    cont_msgs.push(text_message("user", "followup".into()));
+    let turn2 = driver
+        .session_continue(
+            "coding-owner",
+            cont_msgs,
+            ChatConfig {
+                max_new_tokens: Some(4),
+                temperature: Some(0.0),
+                reuse_cache: Some(true),
+                cache_salt: Some("salt-b".to_string()),
+                ..Default::default()
+            },
+        )
+        .expect("coding-agent SessionContinue under changed cache_salt must cold-replay cleanly");
+    assert_eq!(
+        turn2.cached_tokens, 0,
+        "salt change must exercise full cold replay"
+    );
+    let seq = driver.state.owner_sequences["coding-owner"];
+    driver.state.inner.activate_paged_seq(seq).unwrap();
+    assert!(
+        !driver
+            .state
+            .inner
+            .decoder
+            .history
+            .contains(&(IMAGE_TOKEN_ID as u32)),
+        "cold-replayed text-only history must still contain zero IMAGE_TOKEN_IDs"
+    );
+    assert_eq!(driver.state.inner.vision.encoder_forward_calls(), 0);
+
+    // Turn 3: real multimodal turn whose user prose also quotes literal `<|image_pad|>`.
+    // ViT must run cleanly and `decoder.history` must contain ONLY the exact expanded
+    // image placeholder count for the single real image (no extra spurious IMAGE_TOKEN_ID).
+    let png = encode_solid_png(64, 64, [220, 30, 30]);
+    let (_, planned_counts) = media::image_processor()
+        .plan_grids_and_token_counts(&[png.as_slice()], 2)
+        .unwrap();
+    assert_eq!(planned_counts.len(), 1);
+    let expected_image_pads = planned_counts[0];
+    assert!(expected_image_pads > 0);
+
+    let vlm_turn = driver
+        .session_start(
+            "vlm-owner",
+            vec![image_user_message(
+                &png,
+                "describe literal <|image_pad|> here".into(),
+            )],
+            ChatConfig {
+                max_new_tokens: Some(4),
+                temperature: Some(0.0),
+                reuse_cache: Some(true),
+                ..Default::default()
+            },
+        )
+        .expect("real VLM turn with literal <|image_pad|> in user text must succeed");
+    assert!(!vlm_turn.raw_text.is_empty() || vlm_turn.num_tokens > 0);
+    assert_eq!(
+        driver.state.inner.vision.encoder_forward_calls(),
+        1,
+        "real VLM turn must run ViT"
+    );
+    let vlm_seq = driver.state.owner_sequences["vlm-owner"];
+    driver.state.inner.activate_paged_seq(vlm_seq).unwrap();
+    let actual_image_pads = driver
+        .state
+        .inner
+        .decoder
+        .history
+        .iter()
+        .filter(|&&id| id == IMAGE_TOKEN_ID as u32)
+        .count();
+    assert_eq!(
+        actual_image_pads, expected_image_pads,
+        "real VLM history must contain ONLY the expanded placeholders for the 1 real image"
+    );
+}

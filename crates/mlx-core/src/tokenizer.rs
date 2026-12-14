@@ -349,6 +349,44 @@ pub(crate) const K2_CONTROL_MARKERS: &[&str] = K2_CONTROL_MARKERS_INNER;
 #[doc(hidden)]
 pub const K2_CONTROL_MARKERS: &[&str] = K2_CONTROL_MARKERS_INNER;
 
+/// Qwen vision control markers that must never survive inside caller-supplied
+/// content, fed to [`Qwen3Tokenizer::sanitize_marker_content`].
+///
+/// The HF added-token matcher encodes every one of these to its real vision
+/// token id even with `add_special_tokens = false`. If a literal `<|image_pad|>`
+/// (for example, source code or tool output quoting the marker) survives into
+/// the rendered prompt, it encodes to `IMAGE_TOKEN_ID` and triggers Qwen4's
+/// cold-prefill safety guard on continuation replay (or injects spurious image
+/// placeholders into real VLM turns).
+///
+/// Template-generated `<|vision_start|><|image_pad|><|vision_end|>` wrappers
+/// for real `msg.images` are emitted AFTER sanitization in
+/// `serialize_messages_for_jinja`, so legitimate multimodal turns remain
+/// unaffected.
+///
+/// [`Qwen3Tokenizer::detect_control_markers`] hands out the matching subset
+/// (via `qwen_vision_control_markers`) whenever `<|image_pad|>` resolves in
+/// the vocabulary.
+const QWEN_VISION_CONTROL_MARKERS_INNER: &[&str] = &[
+    "<|vision_start|>",
+    "<|vision_end|>",
+    "<|vision_pad|>",
+    "<|image_pad|>",
+    "<|video_pad|>",
+];
+
+const QWEN_VISION_CORE_CONTROL_MARKERS: &[&str] =
+    &["<|vision_start|>", "<|vision_end|>", "<|image_pad|>"];
+
+const QWEN_IMAGE_PAD_CONTROL_MARKERS: &[&str] = &["<|image_pad|>"];
+
+#[cfg(not(feature = "test-hooks"))]
+pub(crate) const QWEN_VISION_CONTROL_MARKERS: &[&str] = QWEN_VISION_CONTROL_MARKERS_INNER;
+
+#[cfg(feature = "test-hooks")]
+#[doc(hidden)]
+pub const QWEN_VISION_CONTROL_MARKERS: &[&str] = QWEN_VISION_CONTROL_MARKERS_INNER;
+
 /// Tool call made by an assistant
 #[napi(object)]
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -1869,13 +1907,16 @@ impl Qwen3Tokenizer {
                         // carrying all 15 Muse markers, `K2_CONTROL_MARKERS`
                         // for one carrying the four `ifm` specials,
                         // `DEEPSEEK_V41_CONTROL_MARKERS` for the V4 fingerprint,
-                        // and `&[]` for everyone else. The gate is
+                        // Hy4's interned marker set for Hy4-flash,
+                        // `QWEN_VISION_CONTROL_MARKERS` (or its present subset)
+                        // for vocabularies carrying `<|image_pad|>`, and `&[]`
+                        // for everyone else. The gate is
                         // written out rather than left implicit in an empty loop
                         // because the rule below is ATEM's wire grammar, not a
                         // universal one — a name with a space is perfectly legal for
                         // the families that `tojson` it, and `!is_empty()` would hand
-                        // this grammar to K2 and the next family that registers a
-                        // marker set.
+                        // this grammar to K2, Hy4, Qwen, and the next family that
+                        // registers a marker set.
                         if control_markers == MUSE_GLIMMER_CONTROL_MARKERS {
                             Self::validate_muse_recipient_name(&tool.function.name)?;
                         }
@@ -4149,7 +4190,10 @@ impl Qwen3Tokenizer {
         {
             return DEEPSEEK_V41_CONTROL_MARKERS;
         }
-        hy4_control_markers(tokenizer).unwrap_or(&[])
+        if let Some(markers) = hy4_control_markers(tokenizer) {
+            return markers;
+        }
+        qwen_vision_control_markers(tokenizer).unwrap_or(&[])
     }
 
     /// Detect think-end token from tokenizer vocabulary.
@@ -4991,6 +5035,33 @@ fn hy4_control_markers(tokenizer: &Tokenizer) -> Option<&'static [&'static str]>
         .map(|&id| tokenizer.id_to_token(id))
         .collect::<Option<Vec<String>>>()?;
     Some(intern_marker_set(markers))
+}
+
+fn qwen_vision_control_markers(tokenizer: &Tokenizer) -> Option<&'static [&'static str]> {
+    tokenizer.token_to_id("<|image_pad|>")?;
+    let has_vision_start = tokenizer.token_to_id("<|vision_start|>").is_some();
+    let has_vision_end = tokenizer.token_to_id("<|vision_end|>").is_some();
+    let has_vision_pad = tokenizer.token_to_id("<|vision_pad|>").is_some();
+    let has_video_pad = tokenizer.token_to_id("<|video_pad|>").is_some();
+    match (
+        has_vision_start,
+        has_vision_end,
+        has_vision_pad,
+        has_video_pad,
+    ) {
+        (true, true, true, true) => Some(QWEN_VISION_CONTROL_MARKERS),
+        (true, true, false, false) => Some(QWEN_VISION_CORE_CONTROL_MARKERS),
+        (false, false, false, false) => Some(QWEN_IMAGE_PAD_CONTROL_MARKERS),
+        _ => {
+            let present: Vec<String> = QWEN_VISION_CONTROL_MARKERS
+                .iter()
+                .copied()
+                .filter(|marker| tokenizer.token_to_id(marker).is_some())
+                .map(str::to_string)
+                .collect();
+            Some(intern_marker_set(present))
+        }
+    }
 }
 
 /// A marker set read from a vocabulary, as `&'static` as the families'
