@@ -7269,6 +7269,71 @@ describe('incomplete checkpoint protection on updates', () => {
     }
   });
 
+  it.runIf(process.platform === 'win32' || process.platform === 'linux')(
+    'requires tiktoken.model, joint_head.safetensors, and sharded weights for Clef-2 NVFP4-MXFP8',
+    async () => {
+      const slug = 'clef-2-nvfp4-mxfp8';
+      const repo = 'Brooooooklyn/Clef-2-NVFP4-MXFP8';
+      const baseFiles: Record<string, string> = {
+        'config.json': JSON.stringify({ model_type: 'qwen4_moe', mxfp8_dense: { bits: 8, group_size: 32 } }),
+        'generation_config.json': '{}',
+        'model-00001-of-00001.safetensors': 'weights',
+        'model.safetensors.index.json': JSON.stringify({ weight_map: { w: 'model-00001-of-00001.safetensors' } }),
+        'joint_head.safetensors': 'head',
+        'joint_head_config.json': '{}',
+        'tokenizer_config.json': '{}',
+        'tiktoken.model': 'ranks',
+        'preprocessor_config.json': '{}',
+        'processor_config.json': '{}',
+        'video_preprocessor_config.json': '{}',
+      };
+      const manifestWithout = (omit: string) =>
+        Object.entries(baseFiles)
+          .filter(([path]) => path !== omit)
+          .map(([path, body]) => entryOf(path, Buffer.from(body)));
+
+      hub.shaByRepo[repo] = SHA_A;
+      const m = new DownloadManager({
+        modelsDir,
+        cacheDir,
+        fetchImpl: async (input) => {
+          const url = typeof input === 'string' ? input : input instanceof URL ? input.href : input.url;
+          const path = url.split('/').slice(3).join('/');
+          return new Response(baseFiles[path] ?? baseFiles[basename(path)]!);
+        },
+      });
+      try {
+        hub.manifests[repo] = manifestWithout('tiktoken.model');
+        expect((await runToTerminal(m, slug)).at(-1)).toMatchObject({
+          type: 'error',
+          message: expect.stringContaining('tiktoken.model'),
+        });
+
+        hub.manifests[repo] = manifestWithout('joint_head.safetensors');
+        expect((await runToTerminal(m, slug)).at(-1)).toMatchObject({
+          type: 'error',
+          message: expect.stringContaining('joint_head.safetensors'),
+        });
+
+        hub.manifests[repo] = manifestWithout('model-00001-of-00001.safetensors');
+        expect((await runToTerminal(m, slug)).at(-1)).toMatchObject({
+          type: 'error',
+          message: expect.stringContaining('not a complete model'),
+        });
+        expect(hub.downloaded).toEqual([]);
+
+        hub.manifests[repo] = Object.entries(baseFiles).map(([path, body]) => entryOf(path, Buffer.from(body)));
+        expect((await runToTerminal(m, slug)).at(-1)?.type).toBe('done');
+        const completion = readCompletion(join(modelsDir, slug));
+        expect(completion?.files).toContain('tiktoken.model');
+        expect(completion?.files).toContain('joint_head.safetensors');
+        expect(completion?.files).toContain('model-00001-of-00001.safetensors');
+      } finally {
+        await m.shutdown();
+      }
+    },
+  );
+
   it.skipIf(process.platform !== 'darwin')(
     'refuses a Qwen4-35B-A3B update when Hub omits or renames the Engram file and preserves the working install',
     async () => {

@@ -160,12 +160,37 @@ describe('GET /api/models', () => {
     writeFileSync(join(clairicNvfp4, 'clair_head_config.json'), '{}');
     writeFileSync(join(clairicNvfp4, 'clair_head.safetensors'), Buffer.alloc(32));
 
+    const clef2Nvfp4 = join(modelsDir, 'clef-2-nvfp4-mxfp8');
+    mkdirSync(clef2Nvfp4, { recursive: true });
+    writeFileSync(
+      join(clef2Nvfp4, 'config.json'),
+      JSON.stringify({
+        model_type: 'qwen4_moe',
+        text_config: { hidden_size: 2048, max_position_embeddings: 1048576 },
+        vision_config: { hidden_size: 1152 },
+        mxfp8_dense: { bits: 8, group_size: 32 },
+        quantization_config: {
+          quant_method: 'modelopt',
+          quant_algo: 'MIXED_PRECISION',
+          quantized_layers: {
+            'model.language_model.layers.0.mlp.experts': { quant_algo: 'NVFP4', group_size: 16 },
+          },
+        },
+      }),
+    );
+    writeFileSync(join(clef2Nvfp4, 'model.safetensors'), Buffer.alloc(64));
+    writeFileSync(join(clef2Nvfp4, 'joint_head_config.json'), '{}');
+    writeFileSync(join(clef2Nvfp4, 'joint_head.safetensors'), Buffer.alloc(32));
+
     const body = await handleModels(paths(modelsDir));
     const byName = Object.fromEntries(body.models.map((m) => [m.name, m]));
     expect(byName['clairic-flash-4bit']?.modelType).toBe('clairic');
     expect(byName['clairic-flash-4bit']?.servedIds).toEqual(['clairic-flash-4bit']);
     expect(byName['clairic-flash-nvfp4-mxfp8']?.modelType).toBe('clairic');
     expect(byName['clairic-flash-nvfp4-mxfp8']?.quant).toBe('nvfp4-mxfp8');
+    expect(byName['clef-2-nvfp4-mxfp8']?.modelType).toBe('clef');
+    expect(byName['clef-2-nvfp4-mxfp8']?.quant).toBe('nvfp4-mxfp8');
+    expect(byName['clef-2-nvfp4-mxfp8']?.contextWindow).toBe(1048576);
     expect(byName['clef-local']?.modelType).toBe('clef');
     expect(byName['clef-local']?.servedIds).toEqual(['clef-local']);
     expect(byName['clairic-gguf']?.modelType).toBe('clairic');

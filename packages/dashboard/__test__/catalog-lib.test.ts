@@ -742,6 +742,85 @@ describe('catalogWithState filters platform-specific builds to match catalogTarg
               `${platform} CPU ${label}`,
             ).toEqual(['UD-Q4_K_XL']);
           }
+
+          // Clef-2 (35B-A3B): Spark-exclusive NVFP4-MXFP8 on unified CUDA, GGUF on discrete CUDA,
+          // retains already-present GGUF builds on Spark for upgrade management, and retains
+          // already-present NVFP4-MXFP8 on failed GPU probe while failing closed for fresh installs.
+          const clef2Item = items.find((item) => item.label === 'Clef-2 (35B-A3B)')!;
+          expect(clef2Item, `${platform} has Clef-2 (35B-A3B)`).toBeDefined();
+          expect(
+            clef2Item.builds.map((b) => [b.id, b.slug, b.unifiedCudaOnly]),
+            `${platform} Clef-2 builds`,
+          ).toEqual([
+            ['UD-Q6_K', 'clef-2-gguf-ud-q6_k', undefined],
+            ['UD-Q4_K_XL', 'clef-2-gguf', undefined],
+            ['NVFP4-MXFP8', 'clef-2-nvfp4-mxfp8', true],
+          ]);
+          const sparkClef2 = catalogItemForHost(clef2Item, {
+            totalMemBytes: 128 * GIB,
+            diskFreeBytes: null,
+            platform,
+            gpu: { backend: 'cuda', totalMemoryBytes: 128 * GIB, isUnifiedMemory: true },
+          });
+          expect(
+            sparkClef2?.builds.map((b) => [b.id, b.hfRepo]),
+            `${platform} Spark Clef-2`,
+          ).toEqual([['NVFP4-MXFP8', 'Brooooooklyn/Clef-2-NVFP4-MXFP8']]);
+          // Existing Spark GGUF installs remain manageable alongside NVFP4-MXFP8.
+          for (const existingId of ['UD-Q4_K_XL', 'UD-Q6_K'] as const) {
+            const withExistingGguf = {
+              ...clef2Item,
+              builds: clef2Item.builds.map((b) => (b.id === existingId ? { ...b, present: true } : b)),
+            };
+            const sparkUpgrade = catalogItemForHost(withExistingGguf, {
+              totalMemBytes: 128 * GIB,
+              diskFreeBytes: null,
+              platform,
+              gpu: { backend: 'cuda', totalMemoryBytes: 128 * GIB, isUnifiedMemory: true },
+            });
+            expect(
+              sparkUpgrade?.builds.map((b) => b.id),
+              `${platform} Spark upgrade Clef-2 ${existingId}`,
+            ).toEqual(['NVFP4-MXFP8', existingId]);
+            expect(modelPresent(sparkUpgrade!), `${platform} Spark upgrade present Clef-2 ${existingId}`).toBe(true);
+          }
+          // Failed GPU probe retains already-present NVFP4-MXFP8 even though every Clef-2 build has minGpuMemoryGb.
+          const withInstalledClef2Spark = {
+            ...clef2Item,
+            builds: clef2Item.builds.map((b) => (b.id === 'NVFP4-MXFP8' ? { ...b, present: true } : b)),
+          };
+          expect(
+            catalogItemForHost(withInstalledClef2Spark, {
+              totalMemBytes: 128 * GIB,
+              diskFreeBytes: null,
+              platform,
+            })?.builds.map((b) => b.id),
+            `${platform} GPU probe failed keeps present Clef-2 NVFP4-MXFP8`,
+          ).toEqual(['NVFP4-MXFP8']);
+          // Fresh install still fails closed when GPU probe fails, on CPU-only, or on <32 GiB CUDA.
+          expect(
+            catalogItemForHost(clef2Item, { totalMemBytes: 128 * GIB, diskFreeBytes: null, platform }),
+            `${platform} GPU probe failed fresh Clef-2`,
+          ).toBeUndefined();
+          expect(
+            catalogItemForHost(withInstalledClef2Spark, {
+              totalMemBytes: 128 * GIB,
+              diskFreeBytes: null,
+              platform,
+              gpu: { backend: 'cpu', totalMemoryBytes: 128 * GIB },
+            }),
+            `${platform} CPU-only Clef-2`,
+          ).toBeUndefined();
+          // Discrete CUDA (>=32 GiB, non-unified): only GGUF builds are offered.
+          expect(
+            catalogItemForHost(clef2Item, {
+              totalMemBytes: 128 * GIB,
+              diskFreeBytes: null,
+              platform,
+              gpu: { backend: 'cuda', totalMemoryBytes: 48 * GIB, isUnifiedMemory: false },
+            })?.builds.map((b) => b.id),
+            `${platform} discrete Clef-2`,
+          ).toEqual(['UD-Q6_K', 'UD-Q4_K_XL']);
         }
         expect(offeredOnHost(hy4, supportedHost), `${platform} supported`).toBe(true);
         if (platform !== 'darwin') {

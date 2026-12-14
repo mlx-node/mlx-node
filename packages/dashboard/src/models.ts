@@ -1072,14 +1072,16 @@ function detectModelTypeLabel(modelDir: string, config: Record<string, unknown>)
 /**
  * Quantization label from `quantization` / `quantization_config`. Micro-scaling
  * and NVFP modes surface by name (`mxfp4`, `mxfp8`, `nvfp4`, `sym8`); a
- * modelopt checkpoint by its algorithm in lower case (`nvfp4`); affine
- * folds bits into the label (`affine-4bit`); a config with no quant block is
- * full-precision (`null`).
+ * modelopt checkpoint by its algorithm in lower case (`nvfp4`, or
+ * `nvfp4-mxfp8` when paired with `mxfp8_dense`); affine folds bits into the
+ * label (`affine-4bit`); a config with no quant block is full-precision
+ * (`null`).
  */
 function detectQuantLabel(config: Record<string, unknown>): string | null {
   const quant = asObject(config.quantization) ?? asObject(config.quantization_config);
   if (quant === undefined) return null;
   if (quant.quant_method === 'modelopt' && typeof quant.quant_algo === 'string' && quant.quant_algo !== '') {
+    if (asObject(config.mxfp8_dense) !== undefined) return 'nvfp4-mxfp8';
     return quant.quant_algo.toLowerCase();
   }
   const mode =
