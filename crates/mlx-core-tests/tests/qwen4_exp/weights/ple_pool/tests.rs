@@ -5980,7 +5980,7 @@ fn ple_pool_stale_admission_gen_blocks_anchor_cache_republication_and_races() {
     );
 
     // 3. A fresh post-eviction `submit_prefetch` still publishes AnchorCache normally.
-    pool.submit_prefetch(200, Arc::clone(&file), table, &anchor_rows);
+    pool.submit_prefetch(200, Arc::clone(&file), table.clone(), &anchor_rows);
     let pub_deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
     while pool.anchor_cache_snapshot().is_none() && std::time::Instant::now() < pub_deadline {
         std::thread::sleep(std::time::Duration::from_millis(2));
@@ -5990,4 +5990,31 @@ fn ple_pool_stale_admission_gen_blocks_anchor_cache_republication_and_races() {
         "fresh post-eviction prefetch must publish AnchorCache"
     );
     assert!(pool.row_cache_resident_bytes() > 0);
+
+    // 4. Each `PlePool::evict_to` (full and partial) advances `admission_gen`
+    //    EXACTLY ONCE (serialized under `PoolState`, no second unlocked bump
+    //    during slab release).
+    let gen_before_full = pool.row_cache_admission_gen();
+    let _ = pool.evict_to(0);
+    assert_eq!(
+        pool.row_cache_admission_gen(),
+        gen_before_full + 1,
+        "PlePool::evict_to(0) must perform a single serialized admission_gen advance"
+    );
+    assert!(pool.anchor_cache_snapshot().is_none());
+    // Refill slabs, then verify partial eviction also bumps admission_gen exactly once.
+    let refill_ids: Vec<usize> = (0..128).collect();
+    let _ = pool
+        .submit_decode(Arc::clone(&file), table.clone(), &refill_ids)
+        .unwrap()
+        .join()
+        .unwrap();
+    assert!(pool.row_cache_resident_bytes() > 1);
+    let gen_before_partial = pool.row_cache_admission_gen();
+    let _ = pool.evict_to(1);
+    assert_eq!(
+        pool.row_cache_admission_gen(),
+        gen_before_partial + 1,
+        "PlePool::evict_to(target > 0) must perform a single serialized admission_gen advance"
+    );
 }

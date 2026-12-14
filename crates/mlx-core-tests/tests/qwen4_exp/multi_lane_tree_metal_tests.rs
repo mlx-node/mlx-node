@@ -2643,3 +2643,279 @@ fn multi_lane_tree_metal_next_wave_isolates_quarantined_owner_from_healthy_peer(
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// Codex R3 Findings 1 & 2 regression:
+/// (A) Even a contiguous PLE-only commit (`has_submitted_tree_commit_pool_writes == false`)
+/// records `pending_tree_commit_fault_epoch`, so if `try_grow_pool` consumes the
+/// one-shot Metal error and bumps `gpu_sync_fault_epoch`, later confirmation
+/// still fails closed and quarantines ALL commit owners.
+/// (B) When prior multi-lane commit owners (`seq 1` & `seq 2`) are paused and
+/// an unrelated healthy solo turn (`seq 3`) runs `try_verify_scheduled_solo_tree`,
+/// a fault in `[seq 1, seq 2]`'s pending commit quarantines ONLY `[seq 1, seq 2]`
+/// while healthy solo `seq 3` succeeds cleanly and matches AR reference.
+#[test]
+fn multi_lane_tree_metal_ple_only_epoch_and_solo_peer_isolation() {
+    use mlx_core::engine::hybrid_scheduler::ScheduledSoloTreeVerifyRequest;
+
+    if !mlx_core::accelerator::host_has_metal()
+        || !mlx_core::engine::persistence::compiled_forward_backend_available()
+    {
+        return;
+    }
+    let _host = memory::scoped_fixture_host();
+    let dir = std::env::temp_dir().join(format!(
+        "mlx-qwen4-ml-tree-metal-r3-reg-{}",
+        uuid::Uuid::new_v4()
+    ));
+    std::fs::create_dir_all(&dir).unwrap();
+    let gguf_path = dir.join("metal-tree-r3-reg.gguf");
+    write_metal_tree_test_gguf(&gguf_path);
+
+    // Case A: PLE-only unconfirmed commit (no pool-write flags) detects a new
+    // adapter fault epoch raised before confirmation (e.g. by `try_grow_pool`).
+    {
+        let (mut inner, full_depth) = make_metal_tree_inner(&gguf_path, KvFormat::Bf16, true);
+        let vocab = inner.decoder.config.vocab_size;
+        let p1: Vec<u32> = (0..3).map(|i| ((i * 5 + 1) % vocab) as u32).collect();
+        let p2: Vec<u32> = (0..3).map(|i| ((i * 7 + 3) % vocab) as u32).collect();
+        inner.scheduled_turn_opened(1);
+        inner.scheduled_turn_opened(2);
+        assert!(inner.begin_scheduled_speculation(1, 0).unwrap());
+        assert!(inner.begin_scheduled_speculation(2, 0).unwrap());
+        let a1 = argmax_u32(&prefill_seq(&mut inner, 1, &p1));
+        let a2 = argmax_u32(&prefill_seq(&mut inner, 2, &p2));
+        let mut h1 = p1.clone();
+        h1.push(a1);
+        let mut h2 = p2.clone();
+        h2.push(a2);
+        let greedy = make_chat_params(0.0, full_depth, false);
+        let mut r1 = rand::rngs::StdRng::seed_from_u64(0xE101);
+        let mut r2 = rand::rngs::StdRng::seed_from_u64(0xE102);
+        let mut reqs = vec![
+            ScheduledMultiLaneTreeLaneRequest {
+                seq_id: 1,
+                anchor: a1,
+                first_position: p1.len() as u32,
+                max_nodes: 6,
+                max_depth: 5,
+                speculative: true,
+                token_history: &h1,
+                params: &greedy,
+                suppressed_open_token: None,
+                stop_tokens: &[],
+                rng: Some(&mut r1),
+            },
+            ScheduledMultiLaneTreeLaneRequest {
+                seq_id: 2,
+                anchor: a2,
+                first_position: p2.len() as u32,
+                max_nodes: 6,
+                max_depth: 5,
+                speculative: true,
+                token_history: &h2,
+                params: &greedy,
+                suppressed_open_token: None,
+                stop_tokens: &[],
+                rng: Some(&mut r2),
+            },
+        ];
+        let outs: Vec<_> = inner
+            .try_verify_scheduled_multi_lane_tree(&mut reqs)
+            .unwrap()
+            .expect("Wave 1 must admit")
+            .into_iter()
+            .map(Result::unwrap)
+            .collect();
+        let commits: Vec<ScheduledMultiLaneTreeCommit<'_>> = [1u32, 2]
+            .iter()
+            .enumerate()
+            .map(|(i, &seq_id)| ScheduledMultiLaneTreeCommit {
+                seq_id,
+                keep_nodes: &outs[i].tree.accepted_nodes,
+                is_contiguous_prefix: outs[i].tree.is_contiguous_prefix,
+                emitted_tokens: &outs[i].tree.emitted_tokens,
+            })
+            .collect();
+        let cres = inner
+            .commit_scheduled_multi_lane_verify_tree(&commits)
+            .unwrap();
+        assert!(cres.iter().all(Result::is_ok));
+        assert_eq!(inner.decoder.pending_tree_commit_owners(), &[1, 2]);
+        assert!(
+            inner.decoder.pending_tree_commit_fault_epoch.is_some(),
+            "every unconfirmed commit must snapshot pending_tree_commit_fault_epoch"
+        );
+        // Simulate a contiguous PLE-only commit (no pool-write flags set) whose
+        // GPU error was already consumed by `try_grow_pool` (advancing epoch).
+        inner.decoder.has_deferred_tree_commit_pool_writes = false;
+        inner.decoder.has_submitted_tree_commit_pool_writes = false;
+        inner
+            .decoder
+            .paged
+            .as_mut()
+            .unwrap()
+            .mark_gpu_sync_faulted();
+        // Turn-close on seq 1 MUST detect the advanced fault epoch and
+        // quarantine BOTH owners even without pool-write flags set.
+        inner.activate_paged_seq(1).unwrap();
+        inner.scheduled_turn_closed(1);
+        inner.finalize_paged_turn(true, 0);
+        assert!(
+            inner.decoder.check_tree_commit_failed(2).is_err(),
+            "PLE-only commit co-owner seq 2 must be quarantined when fault epoch advanced"
+        );
+        assert!(!inner.decoder.has_pending_tree_commit());
+    }
+
+    // Case B: Paused prior multi-lane owners [1, 2] with a faulted async commit
+    // MUST NOT fail an unrelated healthy solo turn (seq 3).
+    {
+        let (mut inner, full_depth) = make_metal_tree_inner(&gguf_path, KvFormat::Bf16, true);
+        let vocab = inner.decoder.config.vocab_size;
+        let p1: Vec<u32> = (0..3).map(|i| ((i * 5 + 2) % vocab) as u32).collect();
+        let p2: Vec<u32> = (0..3).map(|i| ((i * 7 + 4) % vocab) as u32).collect();
+        let p3: Vec<u32> = (0..3).map(|i| ((i * 3 + 5) % vocab) as u32).collect();
+        for seq in [1u32, 2, 3] {
+            inner.scheduled_turn_opened(seq);
+            assert!(inner.begin_scheduled_speculation(seq, 0).unwrap());
+        }
+        let a1 = argmax_u32(&prefill_seq(&mut inner, 1, &p1));
+        let a2 = argmax_u32(&prefill_seq(&mut inner, 2, &p2));
+        let a3 = argmax_u32(&prefill_seq(&mut inner, 3, &p3));
+        let mut h1 = p1.clone();
+        h1.push(a1);
+        let mut h2 = p2.clone();
+        h2.push(a2);
+        let mut h3 = p3.clone();
+        h3.push(a3);
+
+        let greedy = make_chat_params(0.0, full_depth, false);
+        let mut r1 = rand::rngs::StdRng::seed_from_u64(0xE201);
+        let mut r2 = rand::rngs::StdRng::seed_from_u64(0xE202);
+        let mut reqs = vec![
+            ScheduledMultiLaneTreeLaneRequest {
+                seq_id: 1,
+                anchor: a1,
+                first_position: p1.len() as u32,
+                max_nodes: 6,
+                max_depth: 5,
+                speculative: true,
+                token_history: &h1,
+                params: &greedy,
+                suppressed_open_token: None,
+                stop_tokens: &[],
+                rng: Some(&mut r1),
+            },
+            ScheduledMultiLaneTreeLaneRequest {
+                seq_id: 2,
+                anchor: a2,
+                first_position: p2.len() as u32,
+                max_nodes: 6,
+                max_depth: 5,
+                speculative: true,
+                token_history: &h2,
+                params: &greedy,
+                suppressed_open_token: None,
+                stop_tokens: &[],
+                rng: Some(&mut r2),
+            },
+        ];
+        let outs: Vec<_> = inner
+            .try_verify_scheduled_multi_lane_tree(&mut reqs)
+            .unwrap()
+            .expect("Wave 1 must admit")
+            .into_iter()
+            .map(Result::unwrap)
+            .collect();
+        let commits: Vec<ScheduledMultiLaneTreeCommit<'_>> = [1u32, 2]
+            .iter()
+            .enumerate()
+            .map(|(i, &seq_id)| ScheduledMultiLaneTreeCommit {
+                seq_id,
+                keep_nodes: &outs[i].tree.accepted_nodes,
+                is_contiguous_prefix: outs[i].tree.is_contiguous_prefix,
+                emitted_tokens: &outs[i].tree.emitted_tokens,
+            })
+            .collect();
+        let cres = inner
+            .commit_scheduled_multi_lane_verify_tree(&commits)
+            .unwrap();
+        assert!(cres.iter().all(Result::is_ok));
+        assert_eq!(inner.decoder.pending_tree_commit_owners(), &[1, 2]);
+
+        // Now seq 1 & seq 2 are paused; scheduler picks unrelated healthy solo seq 3!
+        let mut r3 = rand::rngs::StdRng::seed_from_u64(0xE203);
+        let solo_out = {
+            let _fail_sync = mlx_core::array::fail_native_call_at(
+                "qwen4::decoder::solo_tree_entry::sync",
+                "injected_solo_peer_commit_fault",
+            );
+            inner
+                .try_verify_scheduled_solo_tree(ScheduledSoloTreeVerifyRequest {
+                    seq_id: 3,
+                    anchor: a3,
+                    first_position: p3.len() as u32,
+                    max_nodes: 8,
+                    max_depth: 7,
+                    token_history: &h3,
+                    params: &greedy,
+                    suppressed_open_token: None,
+                    stop_tokens: &[],
+                    rng: &mut r3,
+                })
+                .expect("healthy solo seq 3 MUST NOT fail on paused peers' commit fault")
+                .expect("healthy solo seq 3 must run solo Metal tree")
+        };
+        assert!(
+            inner
+                .decoder
+                .check_tree_commit_failed(1)
+                .unwrap_err()
+                .reason
+                .contains("injected_solo_peer_commit_fault"),
+            "paused owner seq 1 must be quarantined"
+        );
+        assert!(
+            inner
+                .decoder
+                .check_tree_commit_failed(2)
+                .unwrap_err()
+                .reason
+                .contains("injected_solo_peer_commit_fault"),
+            "paused owner seq 2 must be quarantined"
+        );
+        assert!(inner.decoder.check_tree_commit_failed(3).is_ok());
+
+        inner
+            .commit_scheduled_solo_verify_tree(
+                3,
+                &solo_out.tree.accepted_nodes,
+                solo_out.tree.is_contiguous_prefix,
+                &solo_out.tree.emitted_tokens,
+            )
+            .unwrap();
+        let probe_tok = *solo_out.tree.emitted_tokens.last().unwrap();
+        let (want_emitted, want_probe) = run_greedy_ar_reference_with_probe(
+            &gguf_path,
+            KvFormat::Bf16,
+            &p3,
+            a3,
+            solo_out.tree.emitted_tokens.len(),
+            probe_tok,
+        );
+        assert_eq!(solo_out.tree.emitted_tokens, want_emitted);
+        inner.activate_paged_seq(3).unwrap();
+        let got_probe = f32_vec(&inner.decoder.step(probe_tok).unwrap());
+        let max_diff = got_probe
+            .iter()
+            .zip(want_probe.iter())
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0f32, f32::max);
+        assert!(
+            max_diff < 5e-2,
+            "healthy solo seq 3 AR parity max_diff={max_diff}"
+        );
+    }
+
+    let _ = std::fs::remove_dir_all(&dir);
+}

@@ -8917,6 +8917,14 @@ fn wave2_metal_stale_pool_gpu_sync_fault_does_not_quarantine_fresh_healthy_waves
             .remove(0)
             .unwrap();
         assert!(tested.decoder.check_tree_commit_failed(1).is_ok());
+        tested
+            .decoder
+            .confirm_pending_tree_commit("test::stale_fault_wave2")
+            .expect("stale pre-wave gpu_sync_faulted MUST NOT fail healthy Wave 2 confirmation");
+        reference
+            .decoder
+            .confirm_pending_tree_commit("test::stale_fault_wave2_ref")
+            .unwrap();
         mlx_core::array::synchronize();
 
         // Verify parity vs reference before testing an in-wave fault.
@@ -9005,6 +9013,10 @@ fn wave2_metal_stale_pool_gpu_sync_fault_does_not_quarantine_fresh_healthy_waves
                 .decoder
                 .commit_tree_metal(1, t1, &[0, 1], true)
                 .unwrap();
+            inner
+                .decoder
+                .confirm_pending_tree_commit("test::stale_fault_wave1")
+                .unwrap();
         }
         mlx_core::array::synchronize();
 
@@ -9038,6 +9050,14 @@ fn wave2_metal_stale_pool_gpu_sync_fault_does_not_quarantine_fresh_healthy_waves
             .commit_tree_metal(1, t2_r, &[0, 1], true)
             .unwrap();
         assert!(tested.decoder.check_tree_commit_failed(1).is_ok());
+        tested
+            .decoder
+            .confirm_pending_tree_commit("test::stale_fault_wave2")
+            .expect("stale pre-wave gpu_sync_faulted MUST NOT fail healthy Wave 2 confirmation");
+        reference
+            .decoder
+            .confirm_pending_tree_commit("test::stale_fault_wave2_ref")
+            .unwrap();
         mlx_core::array::synchronize();
 
         // Open Wave 3, then raise a NEW fault DURING the open Wave 3 -> MUST fail closed!

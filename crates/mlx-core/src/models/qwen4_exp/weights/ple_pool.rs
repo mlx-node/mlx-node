@@ -1555,6 +1555,24 @@ impl PleRowCache {
         }
         if target_bytes == 0 {
             let _ = self.bump_admission_gen();
+            return self.evict_to_without_bump(0);
+        }
+        if self.resident_bytes() <= target_bytes {
+            return 0;
+        }
+        let _ = self.bump_admission_gen();
+        self.evict_to_without_bump(target_bytes)
+    }
+
+    /// Release shard backing slabs down to `target_bytes` WITHOUT bumping
+    /// `admission_gen` (used by [`PlePool::evict_to`] after it has already
+    /// advanced `admission_gen` ONCE under `PoolState` lock so no intermediate
+    /// epoch exists between cancellation/publication and slab release).
+    pub(crate) fn evict_to_without_bump(&self, target_bytes: usize) -> usize {
+        if !self.is_enabled() {
+            return 0;
+        }
+        if target_bytes == 0 {
             let mut freed = 0usize;
             let mut evicted_rows = 0u64;
             let mut evicted_bytes = 0u64;
@@ -1577,7 +1595,6 @@ impl PleRowCache {
         if current <= target_bytes {
             return 0;
         }
-        let _ = self.bump_admission_gen();
         for shard in &self.shards {
             if current <= target_bytes {
                 break;
@@ -3287,7 +3304,7 @@ impl PlePool {
                         .saturating_add(old.data.len().saturating_mul(std::mem::size_of::<u16>()));
                 }
             }
-            freed = freed.saturating_add(self.shared.row_cache.evict_to(0));
+            freed = freed.saturating_add(self.shared.row_cache.evict_to_without_bump(0));
             let drained: Vec<Vec<u16>> = {
                 let mut recycled = self
                     .shared
@@ -3302,7 +3319,21 @@ impl PlePool {
             }
             return freed;
         }
-        self.shared.row_cache.evict_to(target_bytes)
+        if self.shared.row_cache.resident_bytes() <= target_bytes {
+            return 0;
+        }
+        // Serialize the sole admission-epoch advance for partial eviction under
+        // `PoolState` so no racing `submit_prefetch` or `AnchorCache` publish
+        // can observe an intermediate epoch.
+        {
+            let mut state = self.shared.state.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(old) = state.prefetch.take() {
+                old.cancelled.store(true, Ordering::Release);
+            }
+            state.prefetch_gen = state.prefetch_gen.wrapping_add(1);
+            let _ = self.shared.row_cache.bump_admission_gen();
+        }
+        self.shared.row_cache.evict_to_without_bump(target_bytes)
     }
 
     /// Snapshot the current [`AnchorCache`] (`Arc::clone` under read lock,

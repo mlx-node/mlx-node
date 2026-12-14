@@ -4260,12 +4260,34 @@ impl Inner {
             Some((Arc::clone(&slot.model), draft_slots))
         })();
         let Some((model, draft_slots)) = precondition else {
-            self.decoder
-                .flush_pending_tree_commit("qwen4::decoder::solo_tree_fallback")?;
+            if self.decoder.has_pending_tree_commit()
+                && !self.decoder.pending_tree_commit_only_owner(req.seq_id)
+            {
+                self.confirm_pending_tree_commit_for_peer(
+                    Some(req.seq_id),
+                    "qwen4::decoder::solo_tree_fallback",
+                )?;
+            } else {
+                self.decoder
+                    .flush_pending_tree_commit("qwen4::decoder::solo_tree_fallback")?;
+            }
             return Ok(None);
         };
 
         self.decoder.check_tree_commit_failed(req.seq_id)?;
+        // Confirm any peer-owned pending Metal tree commit (e.g. paused prior
+        // multi-lane owners) BEFORE constructing this solo proposal so a prior
+        // peer's GPU fault quarantines its owners without failing an innocent
+        // healthy solo turn; preserve the zero-sync fused CB #1 path whenever
+        // `req.seq_id` is the sole owner!
+        if self.decoder.has_pending_tree_commit()
+            && !self.decoder.pending_tree_commit_only_owner(req.seq_id)
+        {
+            self.confirm_pending_tree_commit_for_peer(
+                Some(req.seq_id),
+                "qwen4::decoder::solo_tree_entry",
+            )?;
+        }
         let fixed_max_nodes = metal_tree_fixed_max_nodes();
         let lookup_enabled = metal_tree_lookup_enabled();
 
