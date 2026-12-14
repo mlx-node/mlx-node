@@ -407,8 +407,8 @@ enum JsonWalkMode {
     /// data under `default` / `const` / `enum` / `examples`).
     Data,
     /// A JSON Schema node object where keywords like `"required"`,
-    /// `"properties"`, `"default"`, `"const"`, `"enum"`, and `"examples"`
-    /// carry schema semantics.
+    /// `"properties"`, `"dependencies"`, `"dependentRequired"`, `"default"`,
+    /// `"const"`, `"enum"`, and `"examples"` carry schema semantics.
     SchemaNode,
     /// A map whose keys are parameter/property names and whose values are
     /// JSON Schema nodes (e.g. top-level `FunctionParameters::properties`,
@@ -416,6 +416,15 @@ enum JsonWalkMode {
     /// `"definitions"`, `"dependentSchemas"`). Keys here are NOT schema
     /// keywords.
     SchemaMap,
+    /// A JSON Schema `"dependencies"` map whose keys are triggering property
+    /// names (NOT schema keywords) and whose values are either subschema nodes
+    /// (`Value::Object` -> `SchemaNode`) or draft-07 required property-name
+    /// lists (`Value::Array` of identifier strings).
+    DependencyMap,
+    /// A JSON Schema `"dependentRequired"` map whose keys are triggering
+    /// property names (NOT schema keywords) and whose values are arrays of
+    /// required property-name identifier strings.
+    RequiredMap,
 }
 
 type SanitizedRenderInputs = (
@@ -1962,10 +1971,13 @@ impl Qwen3Tokenizer {
     /// - `existing_image_placeholder` overlaps `control_markers`: any `user`,
     ///   `tool`, or `assistant` message with attached images that contains the
     ///   literal placeholder BEFORE ChatML stripping is split inline. On Qwen
-    ///   248K vision tokenizers with `"<|image_pad|>"` or the canonical
-    ///   `"<|vision_start|><|image_pad|><|vision_end|>"` wrapper,
-    ///   [`Self::split_qwen_inline_placeholders`] handles both forms (including
-    ///   mixed wrapped + bare placeholders) in a single left-to-right pass.
+    ///   248K vision tokenizers with the canonical
+    ///   `"<|vision_start|><|image_pad|><|vision_end|>"` wrapper, exact wrapper
+    ///   matches are preferred whenever their count already equals the attached
+    ///   image count (so quoted bare `<|image_pad|>` literals in surrounding
+    ///   prose are neutralized instead of rejected); otherwise — and for bare
+    ///   `"<|image_pad|>"` — [`Self::split_qwen_inline_placeholders`] handles
+    ///   both wrapped and bare forms in a single left-to-right pass.
     /// - `existing_image_placeholder` is absent on a Qwen 248K vision tokenizer:
     ///   any `assistant` message with attached images that contains literal
     ///   `<|image_pad|>` BEFORE ChatML stripping is split with
@@ -2011,17 +2023,40 @@ impl Qwen3Tokenizer {
         for msg in messages {
             let role = Self::validate_chatml_role(&msg.role);
             let image_count = msg.images.as_ref().map_or(0, Vec::len);
-            let use_qwen_inline_scanner = qwen_vision
+            if qwen_vision
+                && explicit_placeholder == Some(QWEN_IMAGE_WRAPPER)
+                && image_count > 0
+                && matches!(role, "user" | "tool" | "assistant")
+            {
+                let exact_wrappers = msg.content.matches(QWEN_IMAGE_WRAPPER).count();
+                if exact_wrappers == image_count {
+                    let raw_segments: Vec<&str> = msg.content.split(QWEN_IMAGE_WRAPPER).collect();
+                    inline_splits.push(Some(sanitize_segments(raw_segments)));
+                    expected_marker = Some("<|image_pad|>");
+                } else if msg.content.contains("<|image_pad|>") {
+                    let raw_segments = Self::split_qwen_inline_placeholders(&msg.content);
+                    let found = raw_segments.len() - 1;
+                    if found != image_count {
+                        return Err(format!(
+                            "invalid inline image placeholder count: message content contains \
+                             {found} occurrence(s) of \"<|image_pad|>\" / {QWEN_IMAGE_WRAPPER:?} \
+                             but attaches {image_count} image(s)"
+                        ));
+                    }
+                    inline_splits.push(Some(sanitize_segments(raw_segments)));
+                    expected_marker = Some("<|image_pad|>");
+                } else {
+                    inline_splits.push(None);
+                }
+            } else if qwen_vision
                 && image_count > 0
                 && msg.content.contains("<|image_pad|>")
                 && match explicit_placeholder {
-                    Some("<|image_pad|>" | QWEN_IMAGE_WRAPPER) => {
-                        matches!(role, "user" | "tool" | "assistant")
-                    }
+                    Some("<|image_pad|>") => matches!(role, "user" | "tool" | "assistant"),
                     None => role == "assistant",
                     Some(_) => false,
-                };
-            if use_qwen_inline_scanner {
+                }
+            {
                 let raw_segments = Self::split_qwen_inline_placeholders(&msg.content);
                 let found = raw_segments.len() - 1;
                 if found != image_count {
@@ -2489,7 +2524,10 @@ impl Qwen3Tokenizer {
                 // two-element list in `arguments_with` exists to catch exactly that.
                 let elem_mode = match mode {
                     JsonWalkMode::SchemaNode => JsonWalkMode::SchemaNode,
-                    JsonWalkMode::Data | JsonWalkMode::SchemaMap => JsonWalkMode::Data,
+                    JsonWalkMode::Data
+                    | JsonWalkMode::SchemaMap
+                    | JsonWalkMode::DependencyMap
+                    | JsonWalkMode::RequiredMap => JsonWalkMode::Data,
                 };
                 let mut changed = false;
                 for item in items {
@@ -2504,16 +2542,19 @@ impl Qwen3Tokenizer {
                     // unsanitized schema by exact name, and top-level keys also land
                     // in `<parameter=key>`. Refuse any marker or trailing `<|...|`
                     // stem in object keys at EVERY depth — and in schema-node
-                    // `"required"` string lists (while treating literal instance data
-                    // under `default`/`const`/`enum`/`examples` as data, not schema) —
-                    // instead of silently renaming them.
+                    // `"required"`, `"dependencies"` property-list, and
+                    // `"dependentRequired"` string lists (while treating literal
+                    // instance data under `default`/`const`/`enum`/`examples` as
+                    // data, not schema) — instead of silently renaming them.
                     let mut changed = false;
                     for (key, val) in map.iter_mut() {
                         Self::validate_identifier("tool parameter name", key, markers)?;
-                        if mode == JsonWalkMode::SchemaNode
-                            && key == "required"
-                            && let serde_json::Value::Array(items) = val
-                        {
+                        let is_required_name_list = match mode {
+                            JsonWalkMode::SchemaNode => key == "required",
+                            JsonWalkMode::DependencyMap | JsonWalkMode::RequiredMap => true,
+                            JsonWalkMode::Data | JsonWalkMode::SchemaMap => false,
+                        };
+                        if is_required_name_list && let serde_json::Value::Array(items) = val {
                             for item in items.iter_mut() {
                                 match item {
                                     serde_json::Value::String(req) => {
@@ -2536,12 +2577,16 @@ impl Qwen3Tokenizer {
                             continue;
                         }
                         let child_mode = match mode {
-                            JsonWalkMode::Data => JsonWalkMode::Data,
-                            JsonWalkMode::SchemaMap => JsonWalkMode::SchemaNode,
+                            JsonWalkMode::Data | JsonWalkMode::RequiredMap => JsonWalkMode::Data,
+                            JsonWalkMode::SchemaMap | JsonWalkMode::DependencyMap => {
+                                JsonWalkMode::SchemaNode
+                            }
                             JsonWalkMode::SchemaNode => match key.as_str() {
                                 "default" | "const" | "enum" | "examples" => JsonWalkMode::Data,
                                 "properties" | "patternProperties" | "$defs" | "definitions"
                                 | "dependentSchemas" => JsonWalkMode::SchemaMap,
+                                "dependencies" => JsonWalkMode::DependencyMap,
+                                "dependentRequired" => JsonWalkMode::RequiredMap,
                                 _ => JsonWalkMode::SchemaNode,
                             },
                         };
@@ -3074,13 +3119,9 @@ impl Qwen3Tokenizer {
         // Qwen3.8 templates accept low/medium/xhigh. Preserve legacy UI
         // high/max and minimal as explicit aliases only for that template.
         let qwen38 = rewritten.contains("resolved_reasoning_effort") && rewritten.contains("xhigh");
-        let has_image_pad = rewritten.contains("<|image_pad|>");
 
         env.add_template_owned("chat", rewritten)
             .map_err(|e| format!("Template parse error: {}", e))?;
-
-        let supports_structured_assistant_content =
-            has_image_pad && Self::probe_structured_assistant_content(&env, qwen4);
 
         let compiled = Arc::new(CompiledChatTemplate {
             env,
@@ -3088,7 +3129,6 @@ impl Qwen3Tokenizer {
             hy4,
             qwen4,
             qwen38,
-            supports_structured_assistant_content,
         });
         {
             let mut guard = cache.lock().unwrap_or_else(|e| e.into_inner());
@@ -3105,67 +3145,6 @@ impl Qwen3Tokenizer {
             guard.push_back((template_str.to_string(), Arc::clone(&compiled)));
         }
         Ok(compiled)
-    }
-
-    /// Probe once per compiled template whether an `assistant` message carrying
-    /// structured content parts `[{type:"text"}, {type:"image"}, {type:"text"}]`
-    /// renders the text parts and `<|image_pad|>` inline in order without
-    /// printing raw map reprs (`"type"` / `'type'`).
-    ///
-    /// Only invoked for templates that already reference `<|image_pad|>`, so
-    /// non-Qwen families pay zero probe cost.
-    fn probe_structured_assistant_content(env: &Environment<'_>, qwen4: bool) -> bool {
-        let Ok(tmpl) = env.get_template("chat") else {
-            return false;
-        };
-        let probe_messages = serde_json::json!([
-            { "role": "user", "content": "u" },
-            {
-                "role": "assistant",
-                "content": [
-                    { "type": "text", "text": "__a__" },
-                    { "type": "image" },
-                    { "type": "text", "text": "__b__" }
-                ]
-            }
-        ]);
-        let mut ctx_map = std::collections::BTreeMap::<String, minijinja::Value>::new();
-        ctx_map.insert(
-            "messages".to_string(),
-            minijinja::Value::from(JinjaSerde(&probe_messages)),
-        );
-        ctx_map.insert(
-            "add_generation_prompt".to_string(),
-            minijinja::Value::from(false),
-        );
-        ctx_map.insert("bos_token".to_string(), minijinja::Value::from(""));
-        ctx_map.insert("eos_token".to_string(), minijinja::Value::from(""));
-        ctx_map.insert("enable_thinking".to_string(), minijinja::Value::from(false));
-        ctx_map.insert(
-            "preserve_thinking".to_string(),
-            minijinja::Value::from(false),
-        );
-        ctx_map.insert("add_vision_id".to_string(), minijinja::Value::from(false));
-        if qwen4 {
-            ctx_map.insert(
-                "reasoning_effort".to_string(),
-                minijinja::Value::from("off"),
-            );
-        }
-        let Ok(out) = tmpl.render(minijinja::Value::from(JinjaSerde(&ctx_map))) else {
-            return false;
-        };
-        if out.contains("\"type\"") || out.contains("'type'") {
-            return false;
-        }
-        let Some(a) = out.find("__a__") else {
-            return false;
-        };
-        let after_a = a + "__a__".len();
-        let Some(rel_b) = out[after_a..].find("__b__") else {
-            return false;
-        };
-        out[after_a..after_a + rel_b].contains("<|image_pad|>")
     }
 
     #[cfg(any(test, feature = "test-hooks"))]
@@ -3212,17 +3191,6 @@ impl Qwen3Tokenizer {
         inline_image_splits: Option<&InlineImageSplits>,
     ) -> std::result::Result<String, String> {
         let compiled = Self::compiled_chat_template(template_str)?;
-        if let Some(inline) = inline_image_splits
-            && !compiled.supports_structured_assistant_content
-            && messages.iter().enumerate().any(|(idx, msg)| {
-                msg.role == "assistant" && inline.splits.get(idx).is_some_and(Option::is_some)
-            })
-        {
-            return Err(
-                "chat template does not support structured image parts in assistant messages"
-                    .to_string(),
-            );
-        }
         let ds41 = compiled.ds41;
         let hy4 = compiled.hy4;
         let qwen4 = compiled.qwen4;
@@ -3495,12 +3463,67 @@ impl Qwen3Tokenizer {
         Ok(rendered)
     }
 
+    /// Verify that `slot_text` (the exact rendered slice between adjacent
+    /// slot-shadow chunks) contains `expected_count` occurrences of
+    /// `expected_marker` and ONLY permitted image-wrapper markup + whitespace —
+    /// never turn delimiters (`<|im_start|>`, `<|im_end|>`) or unmatched text.
+    fn is_valid_inline_image_slot_text(
+        slot_text: &str,
+        expected_marker: &str,
+        expected_count: usize,
+    ) -> bool {
+        if expected_marker.is_empty() {
+            return false;
+        }
+        let mut rest = slot_text;
+        let mut found = 0usize;
+        let mut vision_starts = 0usize;
+        let mut vision_ends = 0usize;
+        while !rest.is_empty() {
+            rest = rest.trim_start();
+            if rest.is_empty() {
+                break;
+            }
+            if let Some(after) = rest.strip_prefix(expected_marker) {
+                found += 1;
+                rest = after;
+                continue;
+            }
+            if expected_marker == "<|image_pad|>" {
+                if let Some(after) = rest.strip_prefix("<|vision_start|>") {
+                    vision_starts += 1;
+                    rest = after;
+                    continue;
+                }
+                if let Some(after) = rest.strip_prefix("<|vision_end|>") {
+                    vision_ends += 1;
+                    if vision_ends > vision_starts {
+                        return false;
+                    }
+                    rest = after;
+                    continue;
+                }
+                if let Some(after_pic) = rest.strip_prefix("Picture ") {
+                    let digits = after_pic.bytes().take_while(u8::is_ascii_digit).count();
+                    if digits > 0
+                        && let Some(after_colon) = after_pic[digits..].strip_prefix(':')
+                    {
+                        rest = after_colon;
+                        continue;
+                    }
+                }
+            }
+            return false;
+        }
+        found == expected_count && vision_starts == vision_ends
+    }
+
     /// Verify that an actual render carrying `inline_image_splits` preserved
     /// every verified inline image in its exact count, source turn, and slot
-    /// order (neither dropped, duplicated, reordered, nor relocated across
-    /// turns — e.g. by Qwen3.6's `</think>` split, a text-echo template that
-    /// ignores `{type: "image"}`, or an input-dependent branch that the cached
-    /// static probe cannot see).
+    /// order (neither dropped, duplicated, reordered, relocated across turns,
+    /// nor wrapped in turn delimiters — e.g. by Qwen3.6's `</think>` split, a
+    /// flat/text-echo/user-only template that ignores `{type: "image"}`, or an
+    /// adversarial role-switching branch).
     ///
     /// In the shadow render, each inline `{ "type": "image" }` part at
     /// `(msg_idx, j)` is replaced in-place with `{ "type": "text", "text":
@@ -3508,8 +3531,9 @@ impl Qwen3Tokenizer {
     /// segment 100% identical to the actual render. The shadow output is then
     /// split across the exact ordered sentinels into `M + 1` literal chunks and
     /// matched in lockstep against `rendered`, requiring exact
-    /// `expected_marker` counts for every slot run and verbatim parity on every
-    /// surrounding chunk (including turn boundaries and non-split images).
+    /// `expected_marker` counts and permitted image-slot markup for every slot
+    /// run and verbatim parity on every surrounding chunk (including turn
+    /// boundaries and non-split images).
     #[allow(clippy::too_many_arguments)]
     fn verify_inline_image_render(
         tmpl: &minijinja::Template<'_, '_>,
@@ -3687,15 +3711,18 @@ impl Qwen3Tokenizer {
                     );
                 }
                 let tail_start = rendered.len() - next_chunk.len();
-                if rendered[after_run_pads..tail_start]
-                    .matches(expected_marker)
-                    .count()
-                    != 0
+                if tail_start < after_run_pads
+                    || !Self::is_valid_inline_image_slot_text(
+                        &rendered[r_pos..tail_start],
+                        expected_marker,
+                        run_len,
+                    )
                 {
                     return Err(format!(
-                        "rendered prompt dropped, duplicated, or reordered a verified inline \
-                         image placeholder (unexpected extra {expected_marker:?} before final \
-                         slot-shadow suffix)"
+                        "rendered prompt could not verify inline image placeholder positions: \
+                         final inline image slot contained invalid markup or diverged from \
+                         slot-shadow suffix (expected {run_len} occurrence(s) of \
+                         {expected_marker:?})"
                     ));
                 }
                 break;
@@ -3704,20 +3731,35 @@ impl Qwen3Tokenizer {
             let next_pad_limit = rendered[after_run_pads..]
                 .find(expected_marker)
                 .map_or(rendered.len(), |rel| after_run_pads + rel);
-            let Some(rel) = rendered[after_run_pads..].find(next_chunk) else {
+            let mut matched_pos = None;
+            let mut search = after_run_pads;
+            while search <= next_pad_limit {
+                let Some(rel) = rendered[search..].find(next_chunk) else {
+                    break;
+                };
+                let pos = search + rel;
+                if pos > next_pad_limit {
+                    break;
+                }
+                if Self::is_valid_inline_image_slot_text(
+                    &rendered[r_pos..pos],
+                    expected_marker,
+                    run_len,
+                ) {
+                    matched_pos = Some(pos);
+                    break;
+                }
+                let step = rendered[pos..].chars().next().map_or(1, char::len_utf8);
+                search = pos + step;
+            }
+            let Some(pos) = matched_pos else {
                 return Err(format!(
                     "rendered prompt could not verify inline image placeholder positions: \
-                     actual render diverged from slot-shadow chunk after inline slot {i}"
+                     inline image slot {i} contained invalid markup or diverged from \
+                     slot-shadow chunk (expected {run_len} occurrence(s) of \
+                     {expected_marker:?})"
                 ));
             };
-            let pos = after_run_pads + rel;
-            if pos > next_pad_limit {
-                return Err(format!(
-                    "rendered prompt dropped, duplicated, or reordered a verified inline image \
-                     placeholder (unexpected extra {expected_marker:?} before slot-shadow chunk \
-                     after inline slot {i})"
-                ));
-            }
             r_pos = pos + next_chunk.len();
             i += run_len;
         }
@@ -5248,7 +5290,6 @@ mod compiled_chat_template_vis {
         pub(super) hy4: bool,
         pub(super) qwen4: bool,
         pub(super) qwen38: bool,
-        pub(super) supports_structured_assistant_content: bool,
     }
 }
 

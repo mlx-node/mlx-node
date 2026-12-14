@@ -8277,7 +8277,9 @@ fn qwen38_assistant_inline_images_are_preserved_across_all_render_paths_and_fail
             ))
             .to_string();
         assert!(
-            err.contains("structured image parts in assistant messages"),
+            err.contains("inline image placeholder")
+                && err.contains("<|image_pad|>")
+                && err.contains("rendered 0"),
             "{label}: unexpected unsupported-template error: {err}",
         );
     }
@@ -8413,17 +8415,55 @@ fn qwen38_mixed_wrapped_and_bare_inline_placeholders_preserve_order_and_fail_clo
         "multi-byte UTF-8 mixed placeholders must preserve exact positions: {rendered_utf8}",
     );
 
-    // 4. Mismatched count (1 attached image with 1 wrapped + 1 bare) fails closed
-    //    for all three placeholder settings.
-    for (label, placeholder, is_assistant) in [
-        ("user mismatch with wrapper", Some(wrapper), false),
-        ("user mismatch with bare", Some("<|image_pad|>"), false),
-        ("assistant mismatch with None", None, true),
+    // 4. Mismatched count fails closed across placeholder settings:
+    //    - `Some("<|image_pad|>")` and `None` (assistant): 1 wrapped + 1 bare
+    //      with 1 attached image -> 2 != 1 fails closed.
+    //    - `Some(wrapper)`: 1 wrapped + 1 bare with 1 attached image prefers the
+    //      exact wrapper match (covered in its own regression test below);
+    //      genuinely mismatched counts (2 wrappers for 1 image, or 1 wrapped +
+    //      1 bare for 3 images) still fail closed!
+    let two_wrappers = format!("first {wrapper} middle {wrapper} end");
+    for (label, content, image_count, placeholder, is_assistant, expected_found) in [
+        (
+            "user mismatch with wrapper (2 wrappers vs 1 image)",
+            two_wrappers.as_str(),
+            1usize,
+            Some(wrapper),
+            false,
+            "2",
+        ),
+        (
+            "user mismatch with wrapper (mixed 2 vs 3 images)",
+            mixed.as_str(),
+            3usize,
+            Some(wrapper),
+            false,
+            "2",
+        ),
+        (
+            "user mismatch with bare",
+            mixed.as_str(),
+            1usize,
+            Some("<|image_pad|>"),
+            false,
+            "2",
+        ),
+        (
+            "assistant mismatch with None",
+            mixed.as_str(),
+            1usize,
+            None,
+            true,
+            "2",
+        ),
     ] {
         let msgs = if is_assistant {
-            vec![user_msg("show", 0), assistant_with_images(&mixed, 1)]
+            vec![
+                user_msg("show", 0),
+                assistant_with_images(content, image_count),
+            ]
         } else {
-            vec![user_msg(&mixed, 1)]
+            vec![user_msg(content, image_count)]
         };
         let err = tokenizer
             .render_chat_template_sync_with_content_order(
@@ -8436,11 +8476,12 @@ fn qwen38_mixed_wrapped_and_bare_inline_placeholders_preserve_order_and_fail_clo
                 RenderContextOptions::default(),
             )
             .expect_err(&format!(
-                "{label}: 2 mixed placeholders with 1 attached image must fail closed"
+                "{label}: mismatched inline placeholders must fail closed"
             ))
             .to_string();
+        let expected_images = image_count.to_string();
         assert!(
-            err.contains("2") && err.contains("1"),
+            err.contains(expected_found) && err.contains(&expected_images),
             "{label}: unexpected mismatch error: {err}",
         );
     }
@@ -9602,6 +9643,535 @@ fn qwen_vision_schema_literal_data_keywords_neutralize_required_arrays_while_sch
         assert!(
             err.contains("tool parameter name") && err.contains("<|image_pad|>"),
             "{label}: unexpected schema-required error: {err}",
+        );
+    }
+}
+
+#[test]
+fn inline_image_slot_scanner_refuses_role_switch_and_turn_delimiters_in_slot() {
+    let qwen_vocab = [
+        "<|im_start|>",
+        "<|im_end|>",
+        "<|vision_start|>",
+        "<|vision_end|>",
+        "<|vision_pad|>",
+        "<|image_pad|>",
+        "<|video_pad|>",
+    ];
+    let wrapper = "<|vision_start|><|image_pad|><|vision_end|>";
+    let assistant_with_images = |content: &str, num_images: usize| -> ChatMessage {
+        let mut msg = user_msg(content, num_images);
+        msg.role = "assistant".to_string();
+        msg
+    };
+
+    // 1. Adversarial template that wraps an image-only assistant `{type:"image"}`
+    //    slot in `<|im_end|>\n<|im_start|>user\n...<|im_end|>\n<|im_start|>assistant\n`,
+    //    preserving total `<|image_pad|>` count = 1 AND matching both the
+    //    slot-shadow prefix (`<|im_start|>assistant\n`) and suffix
+    //    (`<|im_end|>\n<|im_start|>user\nu2<|im_end|>\n`) verbatim!
+    let role_switch_final_tmpl = concat!(
+        "{%- for m in messages -%}<|im_start|>{{ m.role ~ '\n' }}",
+        "{%- if m.role == 'assistant' and m.content is iterable and m.content is not string and m.content | length == 1 and m.content[0].type == 'image' -%}",
+        "{{ '<|im_end|>\n<|im_start|>user\n<|vision_start|><|image_pad|><|vision_end|><|im_end|>\n<|im_start|>assistant\n' }}",
+        "{%- elif m.content is string -%}{{ m.content }}",
+        "{%- else -%}",
+        "{%- for item in m.content -%}",
+        "{%- if item.type == 'image' -%}<|vision_start|><|image_pad|><|vision_end|>",
+        "{%- else -%}{{ item.text }}{%- endif -%}",
+        "{%- endfor -%}",
+        "{%- endif -%}{{ '<|im_end|>\n' }}{%- endfor -%}",
+    );
+    let dir_final = TestModelDir::new("role-switch-final-slot");
+    let tok_final = load_qwen_vision_with_template(&dir_final, &qwen_vocab, role_switch_final_tmpl);
+
+    // Non-vacuity: 3-part assistant inline image does not trigger the role-switch branch.
+    let ok_three_part = tok_final
+        .render_chat_template_sync(
+            &[
+                user_msg("u1", 0),
+                assistant_with_images(&format!("before {wrapper} after"), 1),
+                user_msg("u2", 0),
+            ],
+            Some(false),
+            None,
+            Some(false),
+            false,
+        )
+        .expect("non-vacuity: 3-part turn without role-switch must pass");
+    assert!(
+        ok_three_part.contains(&format!("before {wrapper} after")),
+        "unexpected non-vacuity render: {ok_three_part}",
+    );
+
+    // Final-slot role-switch MUST be refused by `is_valid_inline_image_slot_text`!
+    for (label, content) in [("wrapped", wrapper), ("bare", "<|image_pad|>")] {
+        let err = tok_final
+            .render_chat_template_sync(
+                &[
+                    user_msg("u1", 0),
+                    assistant_with_images(content, 1),
+                    user_msg("u2", 0),
+                ],
+                Some(false),
+                None,
+                Some(false),
+                false,
+            )
+            .expect_err(&format!(
+                "{label}: role-switch / turn-delimiter inside final image slot must be refused"
+            ))
+            .to_string();
+        assert!(
+            err.contains("inline image placeholder")
+                && err.contains("invalid markup")
+                && err.contains("<|image_pad|>"),
+            "{label}: unexpected final-slot role-switch error: {err}",
+        );
+    }
+
+    // Non-final slot (`!is_final`): two assistant turns where the FIRST is an
+    // image-only role-switch and the SECOND is a normal inline image.
+    let err_non_final = tok_final
+        .render_chat_template_sync(
+            &[
+                user_msg("u1", 0),
+                assistant_with_images(wrapper, 1),
+                user_msg("u2", 0),
+                assistant_with_images(&format!("ok {wrapper} tail"), 1),
+            ],
+            Some(false),
+            None,
+            Some(false),
+            false,
+        )
+        .expect_err("role-switch inside non-final image slot must be refused")
+        .to_string();
+    assert!(
+        err_non_final.contains("inline image placeholder")
+            && err_non_final.contains("invalid markup")
+            && err_non_final.contains("<|image_pad|>"),
+        "unexpected non-final-slot role-switch error: {err_non_final}",
+    );
+
+    // 2. Legitimate `Picture N: ` + `<|vision_start|><|image_pad|><|vision_end|>`
+    //    markup (`add_vision_id = true`) on Qwen3.8 still passes slot validation!
+    let qwen38_template =
+        include_str!("../../../../mlx-core/src/tokenizer/fixtures/qwen3.8-27b/chat_template.jinja");
+    let qwen38_with_vision_id = format!("{{%- set add_vision_id = true -%}}{qwen38_template}");
+    let dir_pic = TestModelDir::new("qwen38-picture-prefix-slot");
+    let tok_pic = load_qwen_vision_with_template(&dir_pic, &qwen_vocab, &qwen38_with_vision_id);
+    let rendered_pic = tok_pic
+        .render_chat_template_sync_with_content_order(
+            &[user_msg(
+                &format!("first {wrapper} second {wrapper} end"),
+                2,
+            )],
+            Some(false),
+            None,
+            Some(false),
+            MultimodalContentOrder::TextThenMedia,
+            Some(wrapper),
+            RenderContextOptions::default(),
+        )
+        .expect("Qwen3.8 add_vision_id Picture N: slot markup must succeed");
+    assert!(
+        rendered_pic.contains(&format!(
+            "first Picture 1: {wrapper} second Picture 2: {wrapper} end"
+        )),
+        "expected Picture 1:/2: inline wrappers: {rendered_pic}",
+    );
+}
+
+#[test]
+fn qwen_vision_schema_dependencies_and_dependent_required_validate_property_names() {
+    let qwen38_template =
+        include_str!("../../../../mlx-core/src/tokenizer/fixtures/qwen3.8-27b/chat_template.jinja");
+    let qwen_vocab = [
+        "<|im_start|>",
+        "<|im_end|>",
+        "<|vision_start|>",
+        "<|vision_end|>",
+        "<|vision_pad|>",
+        "<|image_pad|>",
+        "<|video_pad|>",
+    ];
+    let dir = TestModelDir::new("qwen38-schema-dependencies-dependent-required");
+    let tok = load_qwen_vision_with_template(&dir, &qwen_vocab, qwen38_template);
+    let markers = mlx_core::tokenizer::QWEN_VISION_CONTROL_MARKERS;
+
+    let make_schema_tool = |props_json: &str| ToolDefinition {
+        r#type: "function".to_string(),
+        function: FunctionDefinition {
+            name: "configure".to_string(),
+            description: Some("Configure settings".to_string()),
+            parameters: Some(FunctionParameters {
+                r#type: "object".to_string(),
+                properties: Some(props_json.to_string()),
+                required: Some(vec!["cfg".to_string()]),
+            }),
+        },
+    };
+
+    // 1. All schema-level property-name lists under `dependencies` (both
+    //    subschema `dependencies.default.required` AND draft-07 array
+    //    `dependencies.default`) and `dependentRequired.default` MUST refuse
+    //    markers instead of rewriting them to `"end "`.
+    for (label, bad_props) in [
+        (
+            "dependencies.default subschema required",
+            r#"{"cfg": {"type": "object", "properties": {"default": {"type": "string"}, "end": {"type": "string"}}, "dependencies": {"default": {"required": ["end<|image_pad|>"]}}}}"#,
+        ),
+        (
+            "dependencies.default draft-07 property array",
+            r#"{"cfg": {"type": "object", "properties": {"default": {"type": "string"}, "end": {"type": "string"}}, "dependencies": {"default": ["end<|image_pad|>"]}}}"#,
+        ),
+        (
+            "dependentRequired.default property array",
+            r#"{"cfg": {"type": "object", "properties": {"default": {"type": "string"}, "end": {"type": "string"}}, "dependentRequired": {"default": ["end<|image_pad|>"]}}}"#,
+        ),
+        (
+            "dependencies triggering key with marker",
+            r#"{"cfg": {"type": "object", "dependencies": {"bad<|image_pad|>": ["end"]}}}"#,
+        ),
+        (
+            "dependentRequired triggering key with marker",
+            r#"{"cfg": {"type": "object", "dependentRequired": {"bad<|image_pad|>": ["end"]}}}"#,
+        ),
+    ] {
+        let bad_tool = make_schema_tool(bad_props);
+        let sanitize_err =
+            Qwen3Tokenizer::sanitize_tools(Some(std::slice::from_ref(&bad_tool)), markers)
+                .expect_err(&format!("{label}: sanitize_tools must refuse marker"));
+        assert!(
+            sanitize_err.contains("tool parameter name") && sanitize_err.contains("<|image_pad|>"),
+            "{label}: unexpected sanitize_tools error: {sanitize_err}",
+        );
+        let render_err = tok
+            .render_chat_template_sync(
+                &[user_msg("apply config", 0)],
+                Some(false),
+                Some(&[bad_tool]),
+                Some(false),
+                false,
+            )
+            .expect_err(&format!("{label}: render must refuse marker"))
+            .to_string();
+        assert!(
+            render_err.contains("tool parameter name") && render_err.contains("<|image_pad|>"),
+            "{label}: unexpected render error: {render_err}",
+        );
+    }
+
+    // 2. Clean `dependencies.default.required: ["end"]` AND clean
+    //    `dependentRequired.default: ["end"]` alongside a literal
+    //    `"default": { "required": ["quoted <|image_pad|>"] }` MUST succeed
+    //    cleanly — neutralizing ONLY the literal default data!
+    let clean_props = serde_json::json!({
+        "cfg": {
+            "type": "object",
+            "properties": {
+                "default": { "type": "string" },
+                "end": { "type": "string" }
+            },
+            "dependencies": {
+                "default": {
+                    "required": ["end"],
+                    "default": { "required": ["quoted <|image_pad|>"] }
+                }
+            },
+            "dependentRequired": {
+                "default": ["end"]
+            },
+            "default": { "required": ["top quoted <|image_pad|>"] }
+        }
+    })
+    .to_string();
+    let clean_tool = make_schema_tool(&clean_props);
+    let sanitized_tools =
+        Qwen3Tokenizer::sanitize_tools(Some(std::slice::from_ref(&clean_tool)), markers)
+            .expect("clean dependencies + literal default data must sanitize")
+            .expect("Some in, Some out");
+    let sanitized_props: serde_json::Value = serde_json::from_str(
+        sanitized_tools[0]
+            .function
+            .parameters
+            .as_ref()
+            .and_then(|p| p.properties.as_deref())
+            .expect("sanitized properties present"),
+    )
+    .expect("sanitized properties must remain valid JSON");
+    assert_eq!(
+        sanitized_props["cfg"]["dependencies"]["default"]["required"],
+        serde_json::json!(["end"]),
+    );
+    assert_eq!(
+        sanitized_props["cfg"]["dependencies"]["default"]["default"]["required"][0],
+        serde_json::json!("quoted  "),
+    );
+    assert_eq!(
+        sanitized_props["cfg"]["dependentRequired"]["default"],
+        serde_json::json!(["end"]),
+    );
+    assert_eq!(
+        sanitized_props["cfg"]["default"]["required"][0],
+        serde_json::json!("top quoted  "),
+    );
+
+    let rendered = tok
+        .render_chat_template_sync(
+            &[user_msg("apply config", 0)],
+            Some(false),
+            Some(&[clean_tool]),
+            Some(false),
+            false,
+        )
+        .expect("clean dependencies + literal default data must render");
+    assert_eq!(
+        encoded_qwen_vision_ids(&tok, &rendered),
+        std::collections::BTreeMap::new(),
+        "neutralized default data under dependencies must emit zero vision token IDs: {rendered}",
+    );
+    assert!(
+        rendered.contains("quoted  ") && rendered.contains("top quoted  "),
+        "rendered prompt must contain neutralized literal default data: {rendered}",
+    );
+}
+
+#[test]
+fn qwen38_explicit_wrapper_prefers_exact_matches_and_neutralizes_quoted_bare_pad() {
+    let qwen38_template =
+        include_str!("../../../../mlx-core/src/tokenizer/fixtures/qwen3.8-27b/chat_template.jinja");
+    let qwen_vocab = [
+        "<|im_start|>",
+        "<|im_end|>",
+        "<|vision_start|>",
+        "<|vision_end|>",
+        "<|vision_pad|>",
+        "<|image_pad|>",
+        "<|video_pad|>",
+    ];
+    let dir = TestModelDir::new("qwen38-explicit-wrapper-quoted-bare");
+    let tok = load_qwen_vision_with_template(&dir, &qwen_vocab, qwen38_template);
+    let wrapper = "<|vision_start|><|image_pad|><|vision_end|>";
+
+    let content_after = format!("see {wrapper} quoting paged.rs `<|image_pad|>`");
+    let expected_after = format!("see {wrapper} quoting paged.rs ` `");
+    let content_before = format!("quoting `<|image_pad|>` then {wrapper} end");
+    let expected_before = format!("quoting ` ` then {wrapper} end");
+
+    // 1. With `existing_image_placeholder = Some(wrapper)` and 1 attached image,
+    //    exact wrapper count (1 == 1) takes precedence for user, tool, and
+    //    assistant turns, preserving the real inline image and neutralizing the
+    //    quoted bare `<|image_pad|>` in surrounding prose to `" "`.
+    for (role, content, expected) in [
+        ("user", &content_after, &expected_after),
+        ("tool", &content_after, &expected_after),
+        ("assistant", &content_after, &expected_after),
+        ("user", &content_before, &expected_before),
+    ] {
+        let mut msg = user_msg(content, 1);
+        msg.role = role.to_string();
+        let msgs = if role == "user" {
+            vec![msg]
+        } else {
+            vec![user_msg("context", 0), msg]
+        };
+        let rendered = tok
+            .render_chat_template_sync_with_content_order(
+                &msgs,
+                Some(false),
+                None,
+                Some(false),
+                MultimodalContentOrder::TextThenMedia,
+                Some(wrapper),
+                RenderContextOptions::default(),
+            )
+            .unwrap_or_else(|e| {
+                panic!("{role}: explicit wrapper + quoted bare <|image_pad|> must succeed: {e}")
+            });
+        assert!(
+            rendered.contains(expected),
+            "{role}: expected neutralized bare pad and preserved inline wrapper ({expected:?}): {rendered}",
+        );
+        let counts = encoded_qwen_vision_ids(&tok, &rendered);
+        assert_eq!(
+            counts
+                .get(&(QWEN_IMAGE_TOKEN_ID, "<|image_pad|>"))
+                .copied()
+                .unwrap_or(0),
+            1,
+            "{role}: expected exactly 1 IMAGE_TOKEN_ID: {rendered}",
+        );
+        assert_eq!(
+            counts.values().copied().sum::<usize>(),
+            3,
+            "{role}: expected exactly 1 vision_start + 1 image_pad + 1 vision_end: {counts:?}",
+        );
+    }
+
+    // 2. Mixed 2-image turn (`1 wrapper + 1 bare`) with `Some(wrapper)` STILL
+    //    succeeds: exact wrapper count (1 != 2) falls back to the mixed scanner
+    //    (found 2 == 2)!
+    let mixed_two = format!("first {wrapper} middle <|image_pad|> end");
+    let rendered_mixed = tok
+        .render_chat_template_sync_with_content_order(
+            &[user_msg(&mixed_two, 2)],
+            Some(false),
+            None,
+            Some(false),
+            MultimodalContentOrder::TextThenMedia,
+            Some(wrapper),
+            RenderContextOptions::default(),
+        )
+        .expect("mixed 1 wrapper + 1 bare with 2 images must still succeed via fallback");
+    assert!(
+        rendered_mixed.contains(&format!("first {wrapper} middle {wrapper} end")),
+        "mixed fallback must preserve both inline images in order: {rendered_mixed}",
+    );
+    assert_eq!(
+        encoded_qwen_vision_ids(&tok, &rendered_mixed)
+            .get(&(QWEN_IMAGE_TOKEN_ID, "<|image_pad|>"))
+            .copied()
+            .unwrap_or(0),
+        2,
+        "mixed fallback must emit exactly 2 IMAGE_TOKEN_IDs: {rendered_mixed}",
+    );
+}
+
+#[test]
+fn concatenated_marker_template_renders_assistant_inline_image_while_flat_and_user_only_refuse() {
+    let qwen_vocab = [
+        "<|im_start|>",
+        "<|im_end|>",
+        "<|vision_start|>",
+        "<|vision_end|>",
+        "<|vision_pad|>",
+        "<|image_pad|>",
+        "<|video_pad|>",
+    ];
+    let wrapper = "<|vision_start|><|image_pad|><|vision_end|>";
+    let assistant_with_images = |content: &str, num_images: usize| -> ChatMessage {
+        let mut msg = user_msg(content, num_images);
+        msg.role = "assistant".to_string();
+        msg
+    };
+
+    // 1. Template constructs `<|vision_start|><|image_pad|><|vision_end|>` via
+    //    Jinja string concatenation — NO contiguous `"<|image_pad|>"` appears
+    //    anywhere in the template source!
+    let concat_marker_tmpl = concat!(
+        "{%- for m in messages -%}<|im_start|>{{ m.role ~ '\n' }}",
+        "{%- if m.content is string -%}{{ m.content }}",
+        "{%- else -%}",
+        "{%- for item in m.content -%}",
+        "{%- if item.type == 'image' -%}{{ '<|vision_start|>' ~ '<|image_' ~ 'pad|>' ~ '<|vision_end|>' }}",
+        "{%- else -%}{{ item.text }}{%- endif -%}",
+        "{%- endfor -%}",
+        "{%- endif -%}{{ '<|im_end|>\n' }}{%- endfor -%}",
+    );
+    assert!(
+        !concat_marker_tmpl.contains("<|image_pad|>"),
+        "non-vacuity: template source must not contain literal <|image_pad|>",
+    );
+    let dir_concat = TestModelDir::new("concat-marker-asst-inline");
+    let tok_concat = load_qwen_vision_with_template(&dir_concat, &qwen_vocab, concat_marker_tmpl);
+
+    for (label, content, placeholder) in [
+        ("native wrapped", format!("before {wrapper} after"), None),
+        (
+            "native bare",
+            "before <|image_pad|> after".to_string(),
+            None,
+        ),
+        (
+            "explicit wrapper",
+            format!("before {wrapper} after"),
+            Some(wrapper),
+        ),
+        ("image-only assistant", "<|image_pad|>".to_string(), None),
+    ] {
+        let rendered = tok_concat
+            .render_chat_template_sync_with_content_order(
+                &[
+                    user_msg("show", 0),
+                    assistant_with_images(&content, 1),
+                    user_msg("explain", 0),
+                ],
+                Some(false),
+                None,
+                Some(false),
+                MultimodalContentOrder::TextThenMedia,
+                placeholder,
+                RenderContextOptions::default(),
+            )
+            .unwrap_or_else(|e| {
+                panic!(
+                    "{label}: concatenated-marker template must render assistant inline image: {e}"
+                )
+            });
+        let expected_body = if content == "<|image_pad|>" {
+            format!("<|im_start|>assistant\n{wrapper}<|im_end|>")
+        } else {
+            format!("<|im_start|>assistant\nbefore {wrapper} after<|im_end|>")
+        };
+        assert!(
+            rendered.contains(&expected_body),
+            "{label}: unexpected concatenated-marker output ({expected_body:?}): {rendered}",
+        );
+        assert_eq!(
+            encoded_qwen_vision_ids(&tok_concat, &rendered)
+                .get(&(QWEN_IMAGE_TOKEN_ID, "<|image_pad|>"))
+                .copied()
+                .unwrap_or(0),
+            1,
+            "{label}: expected exactly 1 IMAGE_TOKEN_ID: {rendered}",
+        );
+    }
+
+    // 2. Flat and user-only templates still fail closed via
+    //    `verify_inline_image_render` without any static probe!
+    for (label, unsupported_tmpl) in [
+        (
+            "flat template",
+            "{% for m in messages %}[{{ m.role }}={{ m.content }}]{% endfor %}",
+        ),
+        (
+            "user-only template",
+            concat!(
+                "{%- for m in messages -%}",
+                "{%- if m.role == 'user' and m.content is iterable and m.content is not string -%}",
+                "{%- for item in m.content -%}",
+                "{%- if item.type == 'image' -%}{{ '<|vision_start|>' ~ '<|image_' ~ 'pad|>' ~ '<|vision_end|>' }}",
+                "{%- else -%}{{ item.text }}{%- endif -%}",
+                "{%- endfor -%}",
+                "{%- else -%}[{{ m.role }}={{ m.content }}]{%- endif -%}",
+                "{%- endfor -%}",
+            ),
+        ),
+    ] {
+        let dir_bad = TestModelDir::new(&format!("no-probe-refuse-{label}"));
+        let tok_bad = load_qwen_vision_with_template(&dir_bad, &qwen_vocab, unsupported_tmpl);
+        let err = tok_bad
+            .render_chat_template_sync(
+                &[
+                    user_msg("show", 0),
+                    assistant_with_images(&format!("before {wrapper} after"), 1),
+                ],
+                Some(false),
+                None,
+                Some(false),
+                false,
+            )
+            .expect_err(&format!(
+                "{label}: unsupported assistant structured template must still fail closed"
+            ))
+            .to_string();
+        assert!(
+            err.contains("inline image placeholder")
+                && err.contains("<|image_pad|>")
+                && err.contains("rendered 0"),
+            "{label}: unexpected refusal error: {err}",
         );
     }
 }
