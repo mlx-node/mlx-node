@@ -675,8 +675,8 @@ export function demoFor(key: DemoKey | undefined): ReactNode | ((time: number) =
 export function posterFor(key: DemoKey | undefined): number | undefined {
   switch (key) {
     case 'work-skills':
-      // The top of the review: the source, its commit, where the skills go, and the note on scripts.
-      return 3300;
+      // The list after the install: a frame in the review cuts the dialog's skill list at the stage edge.
+      return 5200;
     case 'system-one-source':
       return 5200;
     case 'clef-decide':
