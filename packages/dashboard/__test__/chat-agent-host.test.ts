@@ -21,6 +21,7 @@ import { fileURLToPath } from 'node:url';
 
 import { afterEach, describe, expect, it, vi } from 'vite-plus/test';
 
+import { COMPACT_MODEL_SWITCH_REASON } from '../src/chat/acp/messages.js';
 import { spawnAgent } from '../src/chat/acp/process.js';
 import { AgentHostError, launchFromProbe } from '../src/chat/agent/agent-host.js';
 import { LAUNCHD_PATH } from '../src/chat/agent/login-path.js';
@@ -1638,6 +1639,132 @@ describe('compaction state', () => {
       },
       { mutate: compacting({ outcome: 'none' }, [{ exit: 9 }]) },
     );
+  }, 20_000);
+
+  it('carries reason: model-switch when auto_compact_started uses the model-switch banner, and omits it otherwise', async () => {
+    await withFake(
+      'cancel',
+      async (fake) => {
+        const { id, result } = await turn(fake, 'go');
+        expect(result.outcome).toBe('completed');
+        const states = fake.events.compactions.filter((c) => c.sessionId === id).map((c) => c.compaction);
+        expect(states).toEqual([
+          { phase: 'running', startedAt: expect.any(Number), tokensBefore: 2_600, reason: 'model-switch' },
+          null,
+        ]);
+      },
+      {
+        mutate: compacting({
+          ms: 50,
+          tokensBefore: 2_600,
+          percentage: 1,
+          reason: COMPACT_MODEL_SWITCH_REASON,
+        }),
+      },
+    );
+  }, 20_000);
+
+  it('cold model-switch during manual compact clears stale reason on completion and preserves stopping phase', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'mlx-compact-switch-'));
+    const bothModels = ['qwen3.5-4b', 'qwen3.5-9b'].map((m) => endpointModel(m, `/models/${m}`));
+    try {
+      const switchDone = join(dir, 'switch-done');
+      const manualDone = join(dir, 'manual-done');
+      await withFake(
+        'chat-basic',
+        async (fake) => {
+          const { id } = await turn(fake, 'hi');
+          await fake.host.restart();
+          expect(fake.host.isHot(id)).toBe(false);
+          const run = fake.host.compact(id, { modelId: 'qwen3.5-9b' }, 5_000);
+          // Wait until cold switchModel emits auto_compact_started with reason: 'model-switch'.
+          await until(() => fake.host.compaction(id)?.reason === 'model-switch', 5_000);
+          expect(fake.host.compaction(id)).toEqual({
+            phase: 'running',
+            startedAt: expect.any(Number),
+            tokensBefore: 2_600,
+            reason: 'model-switch',
+          });
+          // Let model-switch compaction finish; manual compact continues without stale reason.
+          writeFileSync(switchDone, '');
+          await until(() => fake.sent().some((m) => m.method === '_x.ai/compact_conversation'), 5_000);
+          expect(fake.host.compaction(id)).toEqual({
+            phase: 'running',
+            startedAt: expect.any(Number),
+            tokensBefore: 2_600,
+          });
+          writeFileSync(manualDone, '');
+          expect(await run.done).toBe('compacted');
+          expect(fake.host.compaction(id)).toBeNull();
+          const states = fake.events.compactions.filter((c) => c.sessionId === id).map((c) => c.compaction);
+          expect(states).toEqual([
+            { phase: 'running', startedAt: expect.any(Number), tokensBefore: 5_000 },
+            { phase: 'running', startedAt: expect.any(Number), tokensBefore: 2_600, reason: 'model-switch' },
+            { phase: 'running', startedAt: expect.any(Number), tokensBefore: 2_600 },
+            null,
+          ]);
+        },
+        {
+          endpointModels: bothModels,
+          mutate: (scenario) => {
+            (scenario.session as Json).setModelCompact = {
+              tokensBefore: 2_600,
+              tokensAfter: 1_200,
+              holdOn: switchDone,
+            };
+            scenario.compactNow = { holdOn: manualDone };
+          },
+        },
+      );
+
+      // Stopping before auto_compact_started arrives preserves phase: 'stopping' through started & completed.
+      const startGate = join(dir, 'start-gate');
+      const endGate = join(dir, 'end-gate');
+      await withFake(
+        'chat-basic',
+        async (fake) => {
+          const { id } = await turn(fake, 'hi');
+          await fake.host.restart();
+          expect(fake.host.isHot(id)).toBe(false);
+          const run = fake.host.compact(id, { modelId: 'qwen3.5-9b' }, 5_000);
+          await until(() => fake.sent().some((m) => m.method === 'session/set_model'), 5_000);
+          expect(fake.host.cancel(id)).toBe(true);
+          expect(fake.host.compaction(id)?.phase).toBe('stopping');
+          writeFileSync(startGate, '');
+          await until(() => fake.host.compaction(id)?.reason === 'model-switch', 5_000);
+          expect(fake.host.compaction(id)).toEqual({
+            phase: 'stopping',
+            startedAt: expect.any(Number),
+            tokensBefore: 2_600,
+            reason: 'model-switch',
+          });
+          writeFileSync(endGate, '');
+          expect(await run.done).toBe('stopped');
+          expect(fake.host.compaction(id)).toBeNull();
+          const states = fake.events.compactions.filter((c) => c.sessionId === id).map((c) => c.compaction);
+          expect(states).toEqual([
+            { phase: 'running', startedAt: expect.any(Number), tokensBefore: 5_000 },
+            { phase: 'stopping', startedAt: expect.any(Number), tokensBefore: 5_000 },
+            { phase: 'stopping', startedAt: expect.any(Number), tokensBefore: 2_600, reason: 'model-switch' },
+            { phase: 'stopping', startedAt: expect.any(Number), tokensBefore: 2_600 },
+            null,
+          ]);
+        },
+        {
+          endpointModels: bothModels,
+          mutate: (scenario) => {
+            (scenario.session as Json).setModelCompact = {
+              tokensBefore: 2_600,
+              tokensAfter: 1_200,
+              startHoldOn: startGate,
+              holdOn: endGate,
+            };
+          },
+        },
+      );
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
   }, 20_000);
 });
 

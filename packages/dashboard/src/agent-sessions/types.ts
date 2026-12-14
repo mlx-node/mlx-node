@@ -277,6 +277,8 @@ export type TranscriptEntry = (
       summaryTokens?: number;
       /** A failure the agent tries again at its next step. */
       retry?: true;
+      /** Set when compaction ran for a cross-family model switch rather than context fullness. */
+      reason?: 'model-switch';
     }
   /**
    * The agent's "where things stand" (`session_recap`), written when the user asked for one. `text` is the model's,

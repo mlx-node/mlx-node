@@ -1910,15 +1910,18 @@ function CompactionRow(props: {
     since: props.compaction.startedAt,
   });
   const progress = detail?.progress;
+  const modelSwitch = props.compaction.reason === 'model-switch';
+  const label = modelSwitch ? CHAT.compactingModelSwitch : CHAT.compacting;
+  const help = modelSwitch ? CHAT.compactingModelSwitchHelp : props.first ? CHAT.compactingHelp : null;
   const onStatus = props.onStatus;
   useEffect(() => {
-    onStatus?.(CHAT.compacting);
-  }, [onStatus]);
+    onStatus?.(label);
+  }, [onStatus, label]);
   return (
     <div className="grid min-w-0 gap-1" data-compaction-line="">
       <WaitLine
         orb="fold"
-        text={CHAT.compacting}
+        text={label}
         enter
         trail={
           <>
@@ -1928,9 +1931,9 @@ function CompactionRow(props: {
           </>
         }
       />
-      {props.first ? (
+      {help !== null ? (
         <p className="text-caption text-muted" style={{ paddingInlineStart: 'calc(20px + var(--space-2))' }}>
-          {CHAT.compactingHelp}
+          {help}
         </p>
       ) : null}
     </div>

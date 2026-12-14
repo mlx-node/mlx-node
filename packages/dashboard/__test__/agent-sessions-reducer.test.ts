@@ -22,6 +22,7 @@ import {
   type UpdateLine,
 } from '../src/agent-sessions/transcript.js';
 import type { TranscriptEntry, TurnMetric } from '../src/agent-sessions/types.js';
+import { COMPACT_MODEL_SWITCH_REASON } from '../src/chat/acp/messages.js';
 import { liveFilter } from '../src/chat/agent/live-filter.js';
 import type { TranscriptOp } from '../src/chat/types.js';
 import { splitTurns } from '../ui/src/lib/chat-turns.js';
@@ -516,6 +517,196 @@ describe('compaction marker: auto_compact_* lines', () => {
     });
     expect(ops).toContainEqual({ op: 'context', used: 31_580 });
     expect(r.context()).toBe(31_580);
+  });
+
+  it('propagates model-switch reason from started to done, failed and stopped live and on disk replay', () => {
+    const SWITCH_STARTED = {
+      sessionUpdate: 'auto_compact_started',
+      tokens_used: 2_600,
+      context_window: 262_144,
+      percentage: 1,
+      reason: COMPACT_MODEL_SWITCH_REASON,
+    };
+    const r = new TranscriptReducer({ now: () => 5 });
+    expect(r.apply(xai(SWITCH_STARTED, 100))).toEqual([]);
+    expect(r.apply(xai(COMPLETED, 200))).toEqual([
+      {
+        op: 'push',
+        entry: {
+          kind: 'compaction',
+          ts: 200,
+          outcome: 'done',
+          tokensBefore: 222_822,
+          tokensAfter: 31_204,
+          reason: 'model-switch',
+        },
+      },
+    ]);
+    // Consumed: a following manual completion has no reason.
+    expect(r.apply(xai({ sessionUpdate: 'auto_compact_completed', tokens_after: 9_000 }, 250))).toEqual([
+      { op: 'push', entry: { kind: 'compaction', ts: 250, outcome: 'done', tokensAfter: 9_000 } },
+    ]);
+    // Failed & cancelled also receive the reason.
+    r.apply(xai(SWITCH_STARTED, 300));
+    expect(r.apply(xai(FAILED, 310))).toEqual([
+      { op: 'push', entry: { kind: 'compaction', ts: 310, outcome: 'failed', retry: true, reason: 'model-switch' } },
+    ]);
+    r.apply(xai(SWITCH_STARTED, 400));
+    expect(r.apply(xai(CANCELLED, 410))).toEqual([
+      { op: 'push', entry: { kind: 'compaction', ts: 410, outcome: 'stopped', reason: 'model-switch' } },
+    ]);
+
+    // Disk replay via parseUpdates preserves model-switch reason and omits it for context-window compactions.
+    const stored = (method: string, update: Json, at: number): string =>
+      JSON.stringify({
+        timestamp: Math.floor(at / 1000),
+        method,
+        params: { sessionId: 's', update, _meta: { eventId: `e${at}`, agentTimestampMs: at } },
+      });
+    const text = [
+      stored('session/update', { sessionUpdate: 'user_message_chunk', content: { type: 'text', text: 'hi' } }, 1_000),
+      stored('_x.ai/session/update', SWITCH_STARTED, 2_000),
+      stored('_x.ai/session/update', COMPLETED, 3_000),
+      stored('_x.ai/session/update', STARTED, 4_000),
+      stored('_x.ai/session/update', COMPLETED, 5_000),
+    ].join('\n');
+    const parsed = parseUpdates(`${text}\n`);
+    const marks = parsed.transcript.filter((e) => e.kind === 'compaction');
+    expect(marks).toEqual([
+      {
+        kind: 'compaction',
+        ts: 3_000,
+        outcome: 'done',
+        tokensBefore: 222_822,
+        tokensAfter: 31_204,
+        reason: 'model-switch',
+      },
+      {
+        kind: 'compaction',
+        ts: 5_000,
+        outcome: 'done',
+        tokensBefore: 222_822,
+        tokensAfter: 31_204,
+      },
+    ]);
+  });
+
+  it('clears unclosed model-switch reason on turn_completed, model_changed, or a new user prompt', () => {
+    const SWITCH_STARTED = {
+      sessionUpdate: 'auto_compact_started',
+      tokens_used: 2_600,
+      context_window: 262_144,
+      percentage: 1,
+      reason: COMPACT_MODEL_SWITCH_REASON,
+    };
+
+    // 1. turn_completed clears it.
+    const r1 = new TranscriptReducer({ now: () => 5 });
+    r1.apply(xai(SWITCH_STARTED, 100));
+    r1.apply(xai({ sessionUpdate: 'turn_completed', stop_reason: 'end_turn' }, 150));
+    expect(r1.apply(xai(COMPLETED, 200))).toEqual([
+      {
+        op: 'push',
+        entry: { kind: 'compaction', ts: 200, outcome: 'done', tokensBefore: 222_822, tokensAfter: 31_204 },
+      },
+    ]);
+
+    // 2. model_changed clears it.
+    const r2 = new TranscriptReducer({ now: () => 5 });
+    r2.apply(xai(SWITCH_STARTED, 100));
+    r2.apply(xai({ sessionUpdate: 'model_changed', model_id: 'gemma-4' }, 150));
+    expect(r2.apply(xai(COMPLETED, 200))).toEqual([
+      {
+        op: 'push',
+        entry: { kind: 'compaction', ts: 200, outcome: 'done', tokensBefore: 222_822, tokensAfter: 31_204 },
+      },
+    ]);
+
+    // 3. A new user prompt (even with no open turn, e.g. after an earlier crash) clears it.
+    const r3 = new TranscriptReducer({ now: () => 5 });
+    r3.apply(xai(SWITCH_STARTED, 100));
+    r3.apply({
+      xai: false,
+      update: {
+        sessionUpdate: 'user_message_chunk',
+        content: { type: 'text', text: 'next turn' },
+        _meta: { promptIndex: 1 },
+      },
+      meta: { eventId: 'e150', agentTimestampMs: 150 },
+    });
+    expect(r3.apply(xai(COMPLETED, 200))).toEqual([
+      {
+        op: 'push',
+        entry: { kind: 'compaction', ts: 200, outcome: 'done', tokensBefore: 222_822, tokensAfter: 31_204 },
+      },
+    ]);
+  });
+
+  it('an orphaned model-switch start never labels a following standalone manual completion, live or on disk replay', () => {
+    const SWITCH_STARTED = {
+      sessionUpdate: 'auto_compact_started',
+      tokens_used: 2_600,
+      context_window: 262_144,
+      percentage: 1,
+      reason: COMPACT_MODEL_SWITCH_REASON,
+    };
+    const manualDone = {
+      sessionUpdate: 'auto_compact_completed',
+      tokens_before: 2_600,
+      tokens_after: 900,
+      summary_preview: null,
+    };
+    const stored = (method: string, update: Json, at: number): string =>
+      JSON.stringify({
+        timestamp: Math.floor(at / 1000),
+        method,
+        params: { sessionId: 's', update, _meta: { eventId: `e${at}`, agentTimestampMs: at } },
+      });
+
+    // Before restart: model-switch compaction starts, then the agent exits before writing an outcome.
+    const beforeCrash = `${[
+      stored('session/update', { sessionUpdate: 'user_message_chunk', content: { type: 'text', text: 'hi' } }, 1_000),
+      stored('_x.ai/session/update', SWITCH_STARTED, 2_000),
+    ].join('\n')}\n`;
+    const seeded = parseUpdates(beforeCrash);
+
+    // Live after restart: seeded from disk, then manual Compact now appends a standalone completion (no elapsed_ms).
+    const live = new TranscriptReducer({ now: () => 5 });
+    live.seed(seeded.transcript, seeded.turns, seeded.contextUsed);
+    live.apply(xai(manualDone, 3_000));
+
+    // Full reload from disk of the same saved updates.jsonl agrees with the live view.
+    const reloaded = parseUpdates(`${beforeCrash}${stored('_x.ai/session/update', manualDone, 3_000)}\n`);
+    const expected = [{ kind: 'compaction', ts: 3_000, outcome: 'done', tokensBefore: 2_600, tokensAfter: 900 }];
+    expect(live.snapshot().entries.filter((e) => e.kind === 'compaction')).toEqual(expected);
+    expect(reloaded.transcript.filter((e) => e.kind === 'compaction')).toEqual(expected);
+  });
+
+  it('an optimistic userPrompt accepted while a model-switch compaction is still running keeps its reason live', () => {
+    const SWITCH_STARTED = {
+      sessionUpdate: 'auto_compact_started',
+      tokens_used: 2_600,
+      context_window: 262_144,
+      percentage: 1,
+      reason: COMPACT_MODEL_SWITCH_REASON,
+    };
+    const r = new TranscriptReducer({ now: () => 5 });
+    r.apply(xai(SWITCH_STARTED, 100));
+    // Optimistic host prompt arrives before the in-flight switch compaction finishes.
+    r.userPrompt('follow up', [], 150);
+    expect(r.apply(xai(COMPLETED, 200))).toEqual([
+      {
+        op: 'push',
+        entry: {
+          kind: 'compaction',
+          ts: 200,
+          outcome: 'done',
+          tokensBefore: 222_822,
+          tokensAfter: 31_204,
+          reason: 'model-switch',
+        },
+      },
+    ]);
   });
 });
 

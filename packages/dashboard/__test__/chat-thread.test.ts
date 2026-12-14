@@ -20,6 +20,7 @@ import {
   MOUNTED_TURNS,
   type ChatThreadProps,
 } from '../ui/src/components/chat-thread.js';
+import { compactionMarkTip } from '../ui/src/components/compaction-mark.js';
 import { CHAT, fill } from '../ui/src/lib/chat-strings.js';
 import type { HelperProgress, LiveActivity, PermissionMark, RetryLive } from '../ui/src/lib/chat-types.js';
 import { formatBytes, formatClock } from '../ui/src/lib/format.js';
@@ -2004,6 +2005,25 @@ describe('ChatThread: the compaction line and its marker', () => {
     expect(help(container)).toBe(false);
   });
 
+  it('a model-switch compaction shows its own label and explanation even after an earlier compaction', () => {
+    const before: TranscriptEntry = { kind: 'compaction', ts: NOW - 300_000, outcome: 'done' };
+    const sample = work([before, tool(NOW - 189_000, NOW - 65_000)]);
+    const statuses: string[] = [];
+    const container = mount(
+      threadOf(
+        sample,
+        props([], {
+          compaction: { ...compaction, reason: 'model-switch' },
+          onStatus: (sentence) => statuses.push(sentence),
+        }),
+      ),
+    );
+    expect(lines(container)).toHaveLength(1);
+    expect(waitText(lines(container)[0]!)).toBe(CHAT.compactingModelSwitch);
+    expect(container.querySelector('[data-compaction-line] > p')?.textContent).toBe(CHAT.compactingModelSwitchHelp);
+    expect(statuses).toContain(CHAT.compactingModelSwitch);
+  });
+
   it('a marker at the place of each compaction: counts and time when the agent gave them, failed, stopped', () => {
     const at = NOW - 100_000;
     const entries: TranscriptEntry[] = [
@@ -2018,7 +2038,8 @@ describe('ChatThread: the compaction line and its marker', () => {
       threadOf({ ...work([...entries, answer('Done.', NOW - 1_000)]), turn: null, lastEnd: null }),
     );
     const clockAt = formatClock(at);
-    expect([...container.querySelectorAll('[data-compaction-mark]')].map((m) => m.textContent)).toEqual([
+    const marks = [...container.querySelectorAll('[data-compaction-mark]')];
+    expect(marks.map((m) => m.textContent)).toEqual([
       `${fill(CHAT.compactedTokens, { before: '218K', after: '30.5K' })} · ${clockAt}`,
       `${CHAT.compacted} · ${clockAt}`,
       `${CHAT.compactFailedRetry} · ${clockAt}`,
@@ -2026,10 +2047,67 @@ describe('ChatThread: the compaction line and its marker', () => {
       `${CHAT.compactStopped} · ${clockAt}`,
       CHAT.compactStopped,
     ]);
+    for (const mark of marks) expect(mark.getAttribute('tabindex')).toBeNull();
     expect(fill(CHAT.compactedTokens, { before: '218K', after: '30.5K' })).toBe(
       'Conversation compacted · 218K → 30.5K tokens',
     );
     expect(lines(container)).toHaveLength(0);
+  });
+
+  it('a model-switch compaction marker names the model switch and carries a focusable tooltip trigger', () => {
+    const at = NOW - 100_000;
+    const entries: TranscriptEntry[] = [
+      { kind: 'compaction', ts: at, outcome: 'done', tokensBefore: 2_600, tokensAfter: 1_200, reason: 'model-switch' },
+      { kind: 'compaction', ts: at, outcome: 'done', tokensBefore: 2_600, tokensAfter: 2_600, reason: 'model-switch' },
+      { kind: 'compaction', ts: at, outcome: 'done', tokensAfter: 1_200, reason: 'model-switch' },
+      { kind: 'compaction', ts: at, outcome: 'done', tokensBefore: 222_822, tokensAfter: 31_204 },
+    ];
+    const container = mount(
+      threadOf({ ...work([...entries, answer('Done.', NOW - 1_000)]), turn: null, lastEnd: null }),
+    );
+    const clockAt = formatClock(at);
+    const marks = [...container.querySelectorAll('[data-compaction-mark]')];
+    expect(marks.map((m) => m.textContent)).toEqual([
+      `${fill(CHAT.compactedModelSwitchTokens, { before: '2.5K', after: '1.2K' })} · ${clockAt}`,
+      `${CHAT.compactedModelSwitch} · ${clockAt}`,
+      `${CHAT.compactedModelSwitch} · ${clockAt}`,
+      `${fill(CHAT.compactedTokens, { before: '218K', after: '30.5K' })} · ${clockAt}`,
+    ]);
+    expect(marks[0]!.getAttribute('tabindex')).toBe('0');
+    expect(marks[1]!.getAttribute('tabindex')).toBe('0');
+    expect(marks[2]!.getAttribute('tabindex')).toBe('0');
+    expect(marks[3]!.getAttribute('tabindex')).toBeNull();
+  });
+
+  it('model-switch tooltip wording distinguishes completed summaries from failed or stopped attempts', () => {
+    const at = NOW - 100_000;
+    const doneEntry: Extract<TranscriptEntry, { kind: 'compaction' }> = {
+      kind: 'compaction',
+      ts: at,
+      outcome: 'done',
+      reason: 'model-switch',
+    };
+    const failedEntry: Extract<TranscriptEntry, { kind: 'compaction' }> = {
+      kind: 'compaction',
+      ts: at,
+      outcome: 'failed',
+      reason: 'model-switch',
+    };
+    const stoppedEntry: Extract<TranscriptEntry, { kind: 'compaction' }> = {
+      kind: 'compaction',
+      ts: at,
+      outcome: 'stopped',
+      reason: 'model-switch',
+    };
+    const plainEntry: Extract<TranscriptEntry, { kind: 'compaction' }> = {
+      kind: 'compaction',
+      ts: at,
+      outcome: 'done',
+    };
+    expect(compactionMarkTip(doneEntry)).toBe(CHAT.compactingModelSwitchHelp);
+    expect(compactionMarkTip(failedEntry)).toBe(CHAT.compactedModelSwitchAttemptHelp);
+    expect(compactionMarkTip(stoppedEntry)).toBe(CHAT.compactedModelSwitchAttemptHelp);
+    expect(compactionMarkTip(plainEntry)).toBeNull();
   });
 
   // Mutation: drop the `after * 100 > before * 99` check in compactionText → "230K → 230K tokens" and the rest.

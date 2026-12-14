@@ -12,7 +12,7 @@ import {
 import { createPortal } from 'react-dom';
 
 import { CHAT, fill } from '../../../lib/chat-strings';
-import type { ContextParts } from '../../../lib/chat-types';
+import type { CompactionReason, ContextParts } from '../../../lib/chat-types';
 import { cn } from '../../../lib/cn';
 import {
   formatClock,
@@ -49,9 +49,9 @@ export interface ContextWindowProps {
   /** Tokens the draft's files would add: hatched cells after the messages when above 0. */
   draft?: number;
   /** A compaction runs now: its phase and the words of what its request does. */
-  compaction?: { phase: 'running' | 'stopping'; detail: string | null } | null;
+  compaction?: { phase: 'running' | 'stopping'; detail: string | null; reason?: CompactionReason } | null;
   /** The newest finished compaction; its counts and its summary's size are the agent's estimates. */
-  lastCompaction?: { ts: number; before?: number; after?: number; summary?: number } | null;
+  lastCompaction?: { ts: number; before?: number; after?: number; summary?: number; reason?: CompactionReason } | null;
   usage: SessionUsage;
   compact: {
     /** Why Compact now is off: its tooltip and description. Null when it may run. */
@@ -63,8 +63,8 @@ export interface ContextWindowProps {
 }
 
 type Status =
-  | { kind: 'compacting'; active: boolean; detail: string | null }
-  | { kind: 'warning' | 'plain'; shown: string; said: string };
+  | { kind: 'compacting'; active: boolean; detail: string | null; reason?: CompactionReason }
+  | { kind: 'warning' | 'plain'; shown: string; said: string; tip?: string };
 
 const COLORS = {
   system: 'var(--model-7)',
@@ -217,17 +217,27 @@ function sameDay(a: number, b: number): boolean {
 }
 
 /** The counts show only when `after` is at least 1% below `before`, the thread mark's rule; the summary's size when told. */
-function lastLine(last: { ts: number; before?: number; after?: number; summary?: number }): {
+function lastLine(last: { ts: number; before?: number; after?: number; summary?: number; reason?: CompactionReason }): {
   shown: string;
   said: string;
+  tip?: string;
 } {
-  const line = lastCounts(last);
-  if (last.summary === undefined) return line;
-  const n = formatTokenSize(last.summary);
-  return {
-    shown: fill(CHAT.history.contextLastSummary, { line: line.shown, n: approxShown(n, true) }),
-    said: fill(CHAT.history.contextLastSummary, { line: line.said, n: approxSaid(n, true) }),
-  };
+  let line = lastCounts(last);
+  const modelSwitch = last.reason === 'model-switch';
+  if (modelSwitch) {
+    line = {
+      shown: fill(CHAT.history.contextLastModelSwitch, { line: line.shown }),
+      said: fill(CHAT.history.contextLastModelSwitch, { line: line.said }),
+    };
+  }
+  if (last.summary !== undefined) {
+    const n = formatTokenSize(last.summary);
+    line = {
+      shown: fill(CHAT.history.contextLastSummary, { line: line.shown, n: approxShown(n, true) }),
+      said: fill(CHAT.history.contextLastSummary, { line: line.said, n: approxSaid(n, true) }),
+    };
+  }
+  return modelSwitch ? { ...line, tip: CHAT.compactingModelSwitchHelp } : line;
 }
 
 function lastCounts(last: { ts: number; before?: number; after?: number }): { shown: string; said: string } {
@@ -254,7 +264,12 @@ function lastCounts(last: { ts: number; before?: number; after?: number }): { sh
 function statusOf(props: ContextWindowProps, threshold: number | null): Status | null {
   const compaction = props.compaction ?? null;
   if (compaction !== null) {
-    return { kind: 'compacting', active: compaction.phase === 'running', detail: compaction.detail };
+    return {
+      kind: 'compacting',
+      active: compaction.phase === 'running',
+      detail: compaction.detail,
+      ...(compaction.reason === undefined ? {} : { reason: compaction.reason }),
+    };
   }
   const { used, window } = props;
   if (threshold !== null && threshold > 0 && used !== null && window !== null && window > 0) {
@@ -280,13 +295,14 @@ function statusOf(props: ContextWindowProps, threshold: number | null): Status |
 /** Not a live region: the page announces a compaction's start and end itself. */
 function StatusLine({ status, id }: { status: Status; id: string }): ReactElement {
   if (status.kind === 'compacting') {
+    const modelSwitch = status.reason === 'model-switch';
     const label = (
       <LiveLabel active={status.active} className={styles.busyLabel}>
-        {CHAT.compacting}
+        {modelSwitch ? CHAT.compactingModelSwitch : CHAT.compacting}
       </LiveLabel>
     );
-    return (
-      <p id={id} className={styles.status}>
+    const line = (
+      <p id={modelSwitch ? undefined : id} className={styles.status}>
         <span>
           {status.detail === null
             ? label
@@ -294,14 +310,34 @@ function StatusLine({ status, id }: { status: Status; id: string }): ReactElemen
         </span>
       </p>
     );
+    if (!modelSwitch) return line;
+    return (
+      <div id={id} className={styles.statusStack}>
+        {line}
+        <p className={styles.note}>{CHAT.compactingModelSwitchHelp}</p>
+      </div>
+    );
   }
-  return (
-    <p id={id} className={styles.status}>
-      {status.kind === 'warning' ? <TriangleAlert size={14} strokeWidth={1.75} aria-hidden="true" /> : null}
+  const text = (
+    <>
       <span aria-hidden="true">
         <SwapText text={status.shown} />
       </span>
       <span className={styles.srOnly}>{status.said}</span>
+    </>
+  );
+  return (
+    <p id={id} className={styles.status}>
+      {status.kind === 'warning' ? <TriangleAlert size={14} strokeWidth={1.75} aria-hidden="true" /> : null}
+      {status.kind === 'plain' && status.tip !== undefined ? (
+        <Tooltip content={status.tip}>
+          <span className={styles.tip} tabIndex={0}>
+            {text}
+          </span>
+        </Tooltip>
+      ) : (
+        text
+      )}
     </p>
   );
 }

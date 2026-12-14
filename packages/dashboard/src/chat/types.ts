@@ -187,6 +187,9 @@ export interface TurnState {
   origin?: 'wake';
 }
 
+/** Why a compaction ran when it was not triggered by context fullness. */
+export type CompactionReason = 'model-switch';
+
 /**
  * The agent summarizes older messages of this conversation now (from its `auto_compact_started` until the end update,
  * the turn's end or the agent's exit), or a manual run (Compact now) from its start to its reply. `startedAt` is the
@@ -196,6 +199,7 @@ export interface CompactionState {
   phase: 'running' | 'stopping';
   startedAt: number;
   tokensBefore?: number;
+  reason?: CompactionReason;
 }
 
 /**

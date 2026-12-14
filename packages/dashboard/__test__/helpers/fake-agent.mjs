@@ -1140,6 +1140,55 @@ async function handle(message) {
       }
       // `setModelLateMs`: the switch answers this late, as a family switch that compacts first (`model_switch.rs`).
       if (typeof sess.setModelLateMs === 'number') await sleep(sess.setModelLateMs);
+      // `setModelCompact`: the switch emits a model-switch compaction before answering (`model_switch.rs`).
+      if (sess.setModelCompact) {
+        const c = sess.setModelCompact === true ? {} : sess.setModelCompact;
+        if (c.startHoldOn) {
+          await new Promise((resolve) => {
+            const timer = setInterval(() => {
+              if (existsSync(c.startHoldOn)) {
+                clearInterval(timer);
+                resolve();
+              }
+            }, 10);
+          });
+        }
+        update(
+          session,
+          'auto_compact_started',
+          {
+            tokens_used: c.tokensBefore ?? 2_000,
+            context_window: c.window ?? 262_144,
+            percentage: c.percentage ?? 1,
+            reason: c.reason ?? 'Switching model. Compacting…',
+          },
+          true,
+        );
+        if (typeof c.ms === 'number' && c.ms > 0) await sleep(c.ms);
+        if (c.holdOn) {
+          await new Promise((resolve) => {
+            const timer = setInterval(() => {
+              if (existsSync(c.holdOn)) {
+                clearInterval(timer);
+                resolve();
+              }
+            }, 10);
+          });
+        }
+        update(
+          session,
+          'auto_compact_completed',
+          {
+            tokens_before: c.tokensBefore ?? 2_000,
+            tokens_after: c.tokensAfter ?? 1_200,
+            elapsed_ms: c.elapsedMs ?? 200,
+            summary_preview: null,
+            ...(typeof c.summaryTokens === 'number' ? { summary_tokens: c.summaryTokens } : {}),
+          },
+          true,
+          compactedCount(c.tokensAfter ?? 1_200),
+        );
+      }
       session.model = params.modelId;
       // `SwitchEffort::Preserve`: the level stays when the new model lists it, else the model's default.
       const kept = effortOptions(models.find((m) => m.modelId === session.model));
@@ -3180,7 +3229,7 @@ async function runPrompt(id, params) {
           tokens_used: c.tokensBefore ?? 222_822,
           context_window: c.window ?? 262_144,
           percentage,
-          reason: `Context window ${percentage}% full`,
+          reason: c.reason ?? `Context window ${percentage}% full`,
         },
         true,
       );

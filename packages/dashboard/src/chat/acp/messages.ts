@@ -366,12 +366,18 @@ export function endsOnAnswer(facts: PromptResultFacts): boolean {
   return (stop === 'end_turn' || stop === 'max_tokens' || stop === 'refusal') && facts.cancellationCategory === null;
 }
 
+/** Why the agent started compacting when it was not simply near the context limit. */
+export type CompactionReason = 'model-switch';
+
+/** The agent's exact `auto_compact_started.reason` when switching to another model family (`MODEL_FAMILY_SWITCH_COMPACT_BANNER`). */
+export const COMPACT_MODEL_SWITCH_REASON = 'Switching model. Compacting…';
+
 /**
  * The agent's compaction updates (xAI only): `started` before it summarizes older messages, then one of `completed`,
  * `failed` or `cancelled`. A manual `/compact` sends `completed` alone. A count the agent did not send is null.
  */
 export type CompactionUpdate =
-  | { kind: 'started'; tokensUsed: number | null; contextWindow: number | null }
+  | { kind: 'started'; tokensUsed: number | null; contextWindow: number | null; reason: CompactionReason | null }
   | {
       kind: 'completed';
       tokensBefore: number | null;
@@ -393,7 +399,12 @@ function count(value: unknown): number | null {
 export function readCompaction(update: Json): CompactionUpdate | null {
   switch (update.sessionUpdate) {
     case 'auto_compact_started':
-      return { kind: 'started', tokensUsed: count(update.tokens_used), contextWindow: count(update.context_window) };
+      return {
+        kind: 'started',
+        tokensUsed: count(update.tokens_used),
+        contextWindow: count(update.context_window),
+        reason: str(update.reason) === COMPACT_MODEL_SWITCH_REASON ? 'model-switch' : null,
+      };
     case 'auto_compact_completed':
       return {
         kind: 'completed',
