@@ -689,8 +689,8 @@ describe('a Stop after the read of a linked key began', () => {
     vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'Date'] });
     const first = new AbortController();
     const second = new AbortController();
-    void svc.resolveLinked({ signal: first.signal });
-    void svc.resolveLinked({ signal: second.signal });
+    const firstRead = svc.resolveLinked({ signal: first.signal });
+    const secondRead = svc.resolveLinked({ signal: second.signal });
     await flush();
     expect([links.asked, links.signals.map((one) => one.aborted)]).toEqual([['pb_00000001'], [false]]);
     first.abort();
@@ -699,12 +699,12 @@ describe('a Stop after the read of a linked key began', () => {
     expect(links.signals[0]!.aborted).toBe(true);
     // A stopped read is not joined: the next start begins its own while the stopped one has not answered.
     const third = new AbortController();
-    void svc.resolveLinked({ signal: third.signal });
+    const thirdRead = svc.resolveLinked({ signal: third.signal });
     await flush();
     expect(links.asked).toHaveLength(2);
     links.held[0]!.answer({ code: 'timed-out' });
     await flush();
-    void svc.validate('exa').catch(() => {});
+    const checking = svc.validate('exa');
     await flush();
     expect(links.asked).toHaveLength(2);
     third.abort();
@@ -713,6 +713,8 @@ describe('a Stop after the read of a linked key began', () => {
     await flush();
     expect(svc.chatWeb().searchKey).toBe(LINKED);
     await vi.advanceTimersByTimeAsync(KEY_RESOLVE_WAIT_MS);
+    await Promise.all([firstRead, secondRead, thirdRead, checking]);
+    await svc.settled();
   });
 });
 
