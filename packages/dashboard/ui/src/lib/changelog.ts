@@ -115,8 +115,8 @@ export const CHANGELOG: readonly ChangelogEntry[] = [
       },
       {
         type: 'improved',
-        text: 'On RTX Spark, Clairic in System One reads images, PDFs and text 10 to 39% faster and uses up to 3.8 GB less memory.',
-        pr: 548,
+        text: 'On a Mac, System One now offers Clairic Flash, Clairic and Clef-2 only as UD-Q6_K builds, and Clef-2 needs 64 GB of memory.',
+        pr: 561,
       },
       {
         type: 'improved',
