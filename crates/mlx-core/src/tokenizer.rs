@@ -1840,6 +1840,7 @@ impl Qwen3Tokenizer {
                                         arguments: Self::sanitize_json_string_field(
                                             &call.arguments,
                                             control_markers,
+                                            false,
                                         )?,
                                     })
                                 })
@@ -1893,6 +1894,37 @@ impl Qwen3Tokenizer {
             .then_some(placeholder)
     }
 
+    /// Split `text` in a single left-to-right pass over Qwen inline image
+    /// placeholders, consuming a complete
+    /// `<|vision_start|><|image_pad|><|vision_end|>` wrapper as one placeholder
+    /// when present and a bare `<|image_pad|>` otherwise. Returns `N + 1`
+    /// surrounding raw text segments for `N` placeholders found.
+    fn split_qwen_inline_placeholders(text: &str) -> Vec<&str> {
+        const VISION_START: &str = "<|vision_start|>";
+        const WRAPPER: &str = "<|vision_start|><|image_pad|><|vision_end|>";
+        const PAD: &str = "<|image_pad|>";
+        let mut segments = Vec::new();
+        let mut cursor = 0;
+        let mut seg_start = 0;
+        while let Some(rel) = text[cursor..].find(PAD) {
+            let pad_start = cursor + rel;
+            let pad_end = pad_start + PAD.len();
+            let wrapper_start = pad_start.checked_sub(VISION_START.len()).filter(|&ws| {
+                ws >= seg_start && text.is_char_boundary(ws) && text[ws..].starts_with(WRAPPER)
+            });
+            if let Some(ws) = wrapper_start {
+                segments.push(&text[seg_start..ws]);
+                seg_start = ws + WRAPPER.len();
+            } else {
+                segments.push(&text[seg_start..pad_start]);
+                seg_start = pad_end;
+            }
+            cursor = seg_start;
+        }
+        segments.push(&text[seg_start..]);
+        segments
+    }
+
     /// Neutralize hostile input in the messages AND the tool definitions, as ONE
     /// step that every render path shares, while preserving verified inline
     /// image placeholder positions.
@@ -1906,13 +1938,16 @@ impl Qwen3Tokenizer {
     /// Inline image preservation activates in two cases:
     /// - `existing_image_placeholder` overlaps `control_markers`: any `user`,
     ///   `tool`, or `assistant` message with attached images that contains the
-    ///   literal placeholder BEFORE ChatML stripping is split on `placeholder`.
+    ///   literal placeholder BEFORE ChatML stripping is split inline. On Qwen
+    ///   248K vision tokenizers with `"<|image_pad|>"` or the canonical
+    ///   `"<|vision_start|><|image_pad|><|vision_end|>"` wrapper,
+    ///   [`Self::split_qwen_inline_placeholders`] handles both forms (including
+    ///   mixed wrapped + bare placeholders) in a single left-to-right pass.
     /// - `existing_image_placeholder` is absent on a Qwen 248K vision tokenizer:
     ///   any `assistant` message with attached images that contains literal
-    ///   `<|image_pad|>` BEFORE ChatML stripping is split on
-    ///   `<|vision_start|><|image_pad|><|vision_end|>` (when every pad sits
-    ///   inside the canonical wrapper) or `<|image_pad|>` so native session
-    ///   renders preserve verified inline assistant images as typed parts.
+    ///   `<|image_pad|>` BEFORE ChatML stripping is split with
+    ///   [`Self::split_qwen_inline_placeholders`] so native session renders
+    ///   preserve verified inline assistant images as typed parts.
     ///
     /// In both cases, the placeholder count must match the attached image count
     /// (fail closed otherwise), and every surrounding text segment is sanitized
@@ -1937,68 +1972,65 @@ impl Qwen3Tokenizer {
         }
 
         const QWEN_IMAGE_WRAPPER: &str = "<|vision_start|><|image_pad|><|vision_end|>";
+        let sanitize_segments = |raw_segments: Vec<&str>| -> Vec<String> {
+            raw_segments
+                .into_iter()
+                .map(|seg| {
+                    Self::sanitize_marker_content(
+                        &Self::sanitize_chatml_content(seg),
+                        control_markers,
+                    )
+                })
+                .collect()
+        };
         let mut inline_splits: InlineImageSplits = Vec::with_capacity(messages.len());
         let mut has_any_inline_split = false;
         for msg in messages {
             let role = Self::validate_chatml_role(&msg.role);
             let image_count = msg.images.as_ref().map_or(0, Vec::len);
-            if let Some(placeholder) = explicit_placeholder {
-                if image_count > 0
-                    && matches!(role, "user" | "tool" | "assistant")
-                    && msg.content.contains(placeholder)
-                {
-                    let raw_segments: Vec<&str> = msg.content.split(placeholder).collect();
-                    let found = raw_segments.len() - 1;
-                    if found != image_count {
-                        return Err(format!(
-                            "invalid inline image placeholder count: message content contains \
-                             {found} occurrence(s) of {placeholder:?} but attaches {image_count} \
-                             image(s)"
-                        ));
-                    }
-                    let sanitized_segments = raw_segments
-                        .into_iter()
-                        .map(|seg| {
-                            Self::sanitize_marker_content(
-                                &Self::sanitize_chatml_content(seg),
-                                control_markers,
-                            )
-                        })
-                        .collect();
-                    inline_splits.push(Some(sanitized_segments));
-                    has_any_inline_split = true;
-                } else {
-                    inline_splits.push(None);
-                }
-            } else if qwen_vision
-                && role == "assistant"
+            let use_qwen_inline_scanner = qwen_vision
                 && image_count > 0
                 && msg.content.contains("<|image_pad|>")
-            {
-                let pad_count = msg.content.matches("<|image_pad|>").count();
-                if pad_count != image_count {
+                && match explicit_placeholder {
+                    Some("<|image_pad|>" | QWEN_IMAGE_WRAPPER) => {
+                        matches!(role, "user" | "tool" | "assistant")
+                    }
+                    None => role == "assistant",
+                    Some(_) => false,
+                };
+            if use_qwen_inline_scanner {
+                let raw_segments = Self::split_qwen_inline_placeholders(&msg.content);
+                let found = raw_segments.len() - 1;
+                if found != image_count {
+                    let subject = if explicit_placeholder.is_none() {
+                        "assistant message content"
+                    } else {
+                        "message content"
+                    };
                     return Err(format!(
-                        "invalid inline image placeholder count: assistant message content \
-                         contains {pad_count} occurrence(s) of \"<|image_pad|>\" but attaches \
+                        "invalid inline image placeholder count: {subject} contains {found} \
+                         occurrence(s) of \"<|image_pad|>\" / {QWEN_IMAGE_WRAPPER:?} but attaches \
                          {image_count} image(s)"
                     ));
                 }
-                let delimiter = if msg.content.matches(QWEN_IMAGE_WRAPPER).count() == pad_count {
-                    QWEN_IMAGE_WRAPPER
-                } else {
-                    "<|image_pad|>"
-                };
-                let raw_segments: Vec<&str> = msg.content.split(delimiter).collect();
-                let sanitized_segments = raw_segments
-                    .into_iter()
-                    .map(|seg| {
-                        Self::sanitize_marker_content(
-                            &Self::sanitize_chatml_content(seg),
-                            control_markers,
-                        )
-                    })
-                    .collect();
-                inline_splits.push(Some(sanitized_segments));
+                inline_splits.push(Some(sanitize_segments(raw_segments)));
+                has_any_inline_split = true;
+            } else if let Some(placeholder) = explicit_placeholder
+                && !(qwen_vision && matches!(placeholder, "<|image_pad|>" | QWEN_IMAGE_WRAPPER))
+                && image_count > 0
+                && matches!(role, "user" | "tool" | "assistant")
+                && msg.content.contains(placeholder)
+            {
+                let raw_segments: Vec<&str> = msg.content.split(placeholder).collect();
+                let found = raw_segments.len() - 1;
+                if found != image_count {
+                    return Err(format!(
+                        "invalid inline image placeholder count: message content contains \
+                         {found} occurrence(s) of {placeholder:?} but attaches {image_count} \
+                         image(s)"
+                    ));
+                }
+                inline_splits.push(Some(sanitize_segments(raw_segments)));
                 has_any_inline_split = true;
             } else {
                 inline_splits.push(None);
@@ -2088,13 +2120,14 @@ impl Qwen3Tokenizer {
                                                     Self::sanitize_json_string_field(
                                                         props,
                                                         control_markers,
+                                                        true,
                                                     )
                                                 })
                                                 .transpose()?,
                                             // Parameter NAMES, validated or neutralised with the
-                                            // identical policy `depth == 0` of `properties` gets,
-                                            // so `required`, `properties`, `chatml.rs`, and
-                                            // `coerce.rs` always agree.
+                                            // identical policy `properties` gets, so `required`,
+                                            // `properties`, `chatml.rs`, and `coerce.rs` always
+                                            // agree.
                                             required: params
                                                 .required
                                                 .as_ref()
@@ -2407,6 +2440,7 @@ impl Qwen3Tokenizer {
         value: &mut serde_json::Value,
         markers: &[&str],
         depth: usize,
+        is_schema: bool,
     ) -> std::result::Result<bool, String> {
         match value {
             serde_json::Value::String(text) => {
@@ -2425,11 +2459,51 @@ impl Qwen3Tokenizer {
                 // two-element list in `arguments_with` exists to catch exactly that.
                 let mut changed = false;
                 for item in items {
-                    changed |= Self::sanitize_json_markers(item, markers, depth + 1)?;
+                    changed |= Self::sanitize_json_markers(item, markers, depth + 1, is_schema)?;
                 }
                 Ok(changed)
             }
             serde_json::Value::Object(map) => {
+                if Self::is_qwen_vision_control_markers(markers) {
+                    // On Qwen 248K vision vocabularies, `coerce.rs` recursively looks
+                    // up top-level AND nested object properties against the original
+                    // unsanitized schema by exact name, and top-level keys also land
+                    // in `<parameter=key>`. Refuse any marker or trailing `<|...|`
+                    // stem in object keys at EVERY depth — and in nested schema
+                    // `"required"` string lists — instead of silently renaming them.
+                    let mut changed = false;
+                    for (key, val) in map.iter_mut() {
+                        Self::validate_identifier("tool parameter name", key, markers)?;
+                        if is_schema
+                            && key == "required"
+                            && let serde_json::Value::Array(items) = val
+                        {
+                            for item in items.iter_mut() {
+                                match item {
+                                    serde_json::Value::String(req) => {
+                                        Self::validate_identifier(
+                                            "tool parameter name",
+                                            req,
+                                            markers,
+                                        )?;
+                                    }
+                                    other => {
+                                        changed |= Self::sanitize_json_markers(
+                                            other,
+                                            markers,
+                                            depth + 1,
+                                            is_schema,
+                                        )?;
+                                    }
+                                }
+                            }
+                            continue;
+                        }
+                        changed |= Self::sanitize_json_markers(val, markers, depth + 1, is_schema)?;
+                    }
+                    return Ok(changed);
+                }
+
                 // Rebuilt rather than mutated: `Map` exposes no key rename. Order is
                 // preserved because `serde_json` is built with `preserve_order` and
                 // the rendered parameter order has to match the caller's.
@@ -2441,25 +2515,15 @@ impl Qwen3Tokenizer {
                 let mut origin: std::collections::HashMap<String, String> =
                     std::collections::HashMap::new();
                 for (key, mut val) in std::mem::take(map) {
-                    changed |= Self::sanitize_json_markers(&mut val, markers, depth + 1)?;
+                    changed |=
+                        Self::sanitize_json_markers(&mut val, markers, depth + 1, is_schema)?;
                     let clean = if depth == 0 {
-                        if Self::is_qwen_vision_control_markers(markers) {
-                            // Top-level keys of `ToolCall::arguments` and
-                            // `FunctionParameters::properties` are Qwen `<parameter=key>`
-                            // identifiers. Rewriting a marker or `<|...|` stem to a
-                            // trailing space would collide under `chatml.rs`'s `.trim()`
-                            // and miss `coerce.rs`'s original-schema lookup, so refuse
-                            // instead of rewriting.
-                            Self::validate_identifier("tool parameter name", &key, markers)?;
-                            key.clone()
-                        } else {
-                            Self::validate_no_trailing_marker_gt_stem(
-                                "tool parameter name",
-                                &key,
-                                markers,
-                            )?;
-                            Self::sanitize_marker_content(&key, markers)
-                        }
+                        Self::validate_no_trailing_marker_gt_stem(
+                            "tool parameter name",
+                            &key,
+                            markers,
+                        )?;
+                        Self::sanitize_marker_content(&key, markers)
                     } else {
                         Self::sanitize_marker_content(&key, markers)
                     };
@@ -2510,13 +2574,14 @@ impl Qwen3Tokenizer {
     fn sanitize_json_string_field(
         raw: &str,
         markers: &[&str],
+        is_schema: bool,
     ) -> std::result::Result<String, String> {
         if markers.is_empty() {
             return Ok(raw.to_string());
         }
         match serde_json::from_str::<serde_json::Value>(raw) {
             Ok(mut value) => {
-                if Self::sanitize_json_markers(&mut value, markers, 0)? {
+                if Self::sanitize_json_markers(&mut value, markers, 0, is_schema)? {
                     // A `Value` that came from `from_str` always re-serializes;
                     // fall back rather than unwrap if it somehow does not.
                     Ok(serde_json::to_string(&value)
@@ -2960,6 +3025,7 @@ impl Qwen3Tokenizer {
             hy4,
             qwen4,
             qwen38,
+            has_image_pad,
             supports_structured_assistant_content,
         });
         {
@@ -3346,8 +3412,185 @@ impl Qwen3Tokenizer {
         }
         let ctx = minijinja::Value::from(JinjaSerde(&ctx_map));
 
-        tmpl.render(ctx)
-            .map_err(|e| format!("Template render error: {}", e))
+        let rendered = tmpl
+            .render(ctx)
+            .map_err(|e| format!("Template render error: {}", e))?;
+
+        if let Some(splits) = inline_image_splits
+            && compiled.has_image_pad
+        {
+            Self::verify_inline_image_render(
+                &tmpl,
+                &mut ctx_map,
+                messages,
+                splits,
+                &rendered,
+                content_order,
+                existing_image_placeholder,
+            )?;
+        }
+
+        Ok(rendered)
+    }
+
+    /// Verify that an actual render carrying `inline_image_splits` preserved
+    /// every verified inline image in its exact count and slot order (neither
+    /// dropped, duplicated, nor reordered — e.g. by Qwen3.6's `</think>` split
+    /// or an input-dependent branch that the cached static probe cannot see).
+    #[allow(clippy::too_many_arguments)]
+    fn verify_inline_image_render(
+        tmpl: &minijinja::Template<'_, '_>,
+        ctx_map: &mut std::collections::BTreeMap<String, minijinja::Value>,
+        messages: &[ChatMessage],
+        splits: &[Option<Vec<String>>],
+        rendered: &str,
+        content_order: MultimodalContentOrder,
+        existing_image_placeholder: Option<&str>,
+    ) -> std::result::Result<(), String> {
+        let mut expected_total = 0usize;
+        let mut has_inline_image = false;
+        for (idx, msg) in messages.iter().enumerate() {
+            if let Some(segs) = splits.get(idx).and_then(Option::as_ref) {
+                let count = segs.len().saturating_sub(1);
+                expected_total += count;
+                if count > 0 {
+                    has_inline_image = true;
+                }
+            } else if matches!(msg.role.as_str(), "user" | "tool") {
+                let suppress_image_parts = existing_image_placeholder
+                    .filter(|placeholder| !placeholder.is_empty())
+                    .is_some_and(|placeholder| msg.content.contains(placeholder));
+                if !suppress_image_parts {
+                    expected_total += msg.images.as_ref().map_or(0, Vec::len);
+                }
+            }
+        }
+        if !has_inline_image {
+            return Ok(());
+        }
+
+        let actual_total = rendered.matches("<|image_pad|>").count();
+        if actual_total != expected_total {
+            return Err(format!(
+                "rendered prompt dropped, duplicated, or reordered a verified inline image \
+                 placeholder: expected {expected_total} occurrence(s) of \"<|image_pad|>\" \
+                 but rendered {actual_total}"
+            ));
+        }
+
+        let prefix = (0u32..1024)
+            .map(|salt| format!("__mlx_inline_img_{salt}_"))
+            .find(|candidate| {
+                !rendered.contains(candidate.as_str())
+                    && messages.iter().all(|msg| {
+                        !msg.content.contains(candidate.as_str())
+                            && msg
+                                .reasoning_content
+                                .as_deref()
+                                .is_none_or(|r| !r.contains(candidate.as_str()))
+                    })
+                    && splits
+                        .iter()
+                        .flatten()
+                        .flatten()
+                        .all(|seg| !seg.contains(candidate.as_str()))
+            })
+            .ok_or_else(|| {
+                "rendered prompt could not verify inline image placeholder positions: \
+                 unable to allocate collision-free boundary sentinel"
+                    .to_string()
+            })?;
+
+        let tagged_splits: InlineImageSplits = splits
+            .iter()
+            .enumerate()
+            .map(|(msg_idx, opt_segs)| {
+                opt_segs.as_ref().map(|segs| {
+                    let k = segs.len().saturating_sub(1);
+                    let mut tagged_segs = Vec::with_capacity(segs.len());
+                    for (j, seg) in segs.iter().enumerate() {
+                        let mut s = String::new();
+                        if j > 0 {
+                            use std::fmt::Write;
+                            let _ = write!(s, "{prefix}{msg_idx}_{}_r__", j - 1);
+                        }
+                        s.push_str(seg);
+                        if j < k {
+                            use std::fmt::Write;
+                            let _ = write!(s, "{prefix}{msg_idx}_{j}_l__");
+                        }
+                        tagged_segs.push(s);
+                    }
+                    tagged_segs
+                })
+            })
+            .collect();
+
+        let shadow_messages = serialize_messages_for_jinja_inner(
+            messages,
+            content_order,
+            existing_image_placeholder,
+            Some(&tagged_splits),
+        );
+        ctx_map.insert(
+            "messages".to_string(),
+            minijinja::Value::from(JinjaSerde(&shadow_messages)),
+        );
+        let shadow_ctx = minijinja::Value::from(JinjaSerde(&*ctx_map));
+        let shadow = tmpl.render(shadow_ctx).map_err(|e| {
+            format!(
+                "rendered prompt failed inline image placeholder verification shadow render: {e}"
+            )
+        })?;
+
+        let shadow_total = shadow.matches("<|image_pad|>").count();
+        if shadow_total != expected_total {
+            return Err(format!(
+                "rendered prompt dropped, duplicated, or reordered a verified inline image \
+                 placeholder: verification shadow render emitted {shadow_total} occurrence(s) \
+                 of \"<|image_pad|>\" instead of {expected_total}"
+            ));
+        }
+
+        let mut cursor = 0usize;
+        for (msg_idx, opt_segs) in splits.iter().enumerate() {
+            let Some(segs) = opt_segs else {
+                continue;
+            };
+            let k = segs.len().saturating_sub(1);
+            for j in 0..k {
+                let left = format!("{prefix}{msg_idx}_{j}_l__");
+                let right = format!("{prefix}{msg_idx}_{j}_r__");
+                let Some(rel_left) = shadow[cursor..].find(&left) else {
+                    return Err(format!(
+                        "rendered prompt dropped, duplicated, or reordered a verified inline \
+                         image placeholder (missing left boundary for message {msg_idx}, \
+                         image {j})"
+                    ));
+                };
+                let after_left = cursor + rel_left + left.len();
+                let Some(rel_right) = shadow[after_left..].find(&right) else {
+                    return Err(format!(
+                        "rendered prompt dropped, duplicated, or reordered a verified inline \
+                         image placeholder (missing right boundary for message {msg_idx}, \
+                         image {j})"
+                    ));
+                };
+                let right_start = after_left + rel_right;
+                let between = &shadow[after_left..right_start];
+                let slot_pads = between.matches("<|image_pad|>").count();
+                if slot_pads != 1 || between.contains(&prefix) {
+                    return Err(format!(
+                        "rendered prompt dropped, duplicated, or reordered a verified inline \
+                         image placeholder (message {msg_idx}, image {j} emitted {slot_pads} \
+                         occurrence(s) of \"<|image_pad|>\" in its slot, expected 1)"
+                    ));
+                }
+                cursor = right_start + right.len();
+            }
+        }
+
+        Ok(())
     }
 
     /// Get vocabulary size
@@ -4873,6 +5116,7 @@ mod compiled_chat_template_vis {
         pub(super) hy4: bool,
         pub(super) qwen4: bool,
         pub(super) qwen38: bool,
+        pub(super) has_image_pad: bool,
         pub(super) supports_structured_assistant_content: bool,
     }
 }

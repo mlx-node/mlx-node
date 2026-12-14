@@ -7586,42 +7586,183 @@ fn qwen38_checkpoint_template_blocks_gt_boundary_marker_completion() {
         "1-image VLM turn must contain exactly 1 IMAGE_TOKEN_ID: {rendered_val_vlm}",
     );
 
-    // 5. Nested JSON keys (`depth >= 1`) serialized inside `tojson` quotes are
-    //    still neutralized cleanly, and manufactured nested key collisions are
-    //    still refused.
+    // 5. On Qwen 248K, nested JSON object keys (`depth >= 1`) in BOTH
+    //    `tools[].function.parameters.properties` and `tool_calls[].arguments`,
+    //    as well as nested schema `"required"` lists, are ALL REFUSED (never
+    //    silently renamed to `"nested "` — `coerce.rs` recursively looks up
+    //    nested object properties against the original schema by exact name).
     let markers = mlx_core::tokenizer::QWEN_VISION_CONTROL_MARKERS;
-    let nested_once = Qwen3Tokenizer::sanitize_messages(
-        &[assistant_with_tool_call(
-            "read_file",
-            Some("call_1"),
+    for (label, bad_nested_args) in [
+        (
+            "nested argument key full marker",
             r#"{"outer": {"nested<|image_pad|>": "val"}}"#,
-        )],
-        markers,
-    )
-    .expect("nested JSON key with <|image_pad|> must neutralize cleanly");
-    let nested_args: serde_json::Value =
-        serde_json::from_str(&nested_once[0].tool_calls.as_ref().unwrap()[0].arguments).unwrap();
-    assert_eq!(
-        nested_args,
-        serde_json::json!({ "outer": { "nested ": "val" } }),
-        "nested JSON key must neutralize to space while keeping outer parameter intact",
-    );
-    let nested_twice = Qwen3Tokenizer::sanitize_messages(&nested_once, markers)
-        .expect("second pass on nested JSON key must succeed");
-    assert_eq!(format!("{nested_once:?}"), format!("{nested_twice:?}"));
+        ),
+        (
+            "nested argument key stem",
+            r#"{"outer": {"nested<|image_pad|": "val"}}"#,
+        ),
+        (
+            "nested argument key escaped",
+            r#"{"outer": {"nested\u003c|image_pad|\u003e": "val"}}"#,
+        ),
+        (
+            "deeply nested key inside array",
+            r#"{"items": [{"deep<|image_pad|>": 1}]}"#,
+        ),
+    ] {
+        let err = Qwen3Tokenizer::sanitize_messages(
+            &[assistant_with_tool_call(
+                "read_file",
+                Some("call_1"),
+                bad_nested_args,
+            )],
+            markers,
+        )
+        .expect_err(&format!("{label} must be refused on Qwen 248K"));
+        assert!(
+            err.contains("tool parameter name") && err.contains("<|image_pad|>"),
+            "{label}: unexpected nested argument key error: {err}",
+        );
+    }
 
-    let nested_collision_err = Qwen3Tokenizer::sanitize_messages(
+    for (label, bad_nested_props) in [
+        (
+            "nested schema property full marker",
+            r#"{"opts": {"type": "object", "properties": {"nested<|image_pad|>": {"type": "string"}}}}"#,
+        ),
+        (
+            "nested schema property stem",
+            r#"{"opts": {"type": "object", "properties": {"nested<|image_pad|": {"type": "string"}}}}"#,
+        ),
+        (
+            "nested schema required full marker",
+            r#"{"opts": {"type": "object", "properties": {"limit": {"type": "integer"}}, "required": ["nested<|image_pad|>"]}}"#,
+        ),
+        (
+            "nested schema required stem",
+            r#"{"opts": {"type": "object", "properties": {"limit": {"type": "integer"}}, "required": ["nested<|image_pad|"]}}"#,
+        ),
+        (
+            "nested schema required escaped",
+            r#"{"opts": {"type": "object", "properties": {"limit": {"type": "integer"}}, "required": ["nested\u003c|image_pad|\u003e"]}}"#,
+        ),
+    ] {
+        let tool = make_schema_tool(bad_nested_props, vec!["opts".to_string()]);
+        let err = tokenizer
+            .render_chat_template_sync(
+                &[user_msg("inspect", 0)],
+                Some(false),
+                Some(&[tool]),
+                Some(false),
+                false,
+            )
+            .expect_err(&format!("{label} must be refused on Qwen 248K"))
+            .to_string();
+        assert!(
+            err.contains("tool parameter name") && err.contains("<|image_pad|>"),
+            "{label}: unexpected nested schema error: {err}",
+        );
+    }
+
+    // Clean nested schema round-trip through Qwen3.8 template + `parse_tool_calls`
+    // + `ToolArgSchemas::coerce_calls`: nested `opts.limit` coerces from `"5"`
+    // to integer `5`.
+    let clean_nested_props = r#"{"opts": {"type": "object", "properties": {"limit": {"type": "integer"}, "tag": {"type": "string"}}, "required": ["limit"]}}"#;
+    let clean_nested_tool = make_schema_tool(clean_nested_props, vec!["opts".to_string()]);
+    let sanitized_clean_nested =
+        Qwen3Tokenizer::sanitize_tools(Some(std::slice::from_ref(&clean_nested_tool)), markers)
+            .expect("clean nested schema must sanitize")
+            .expect("Some in, Some out");
+    assert_eq!(
+        sanitized_clean_nested[0]
+            .function
+            .parameters
+            .as_ref()
+            .and_then(|p| p.properties.as_deref()),
+        Some(clean_nested_props),
+        "clean nested schema properties must pass through byte-identically",
+    );
+    let nested_call_msgs = [
+        user_msg("run nested tool", 0),
+        assistant_with_tool_call(
+            "read_file",
+            Some("call_nested"),
+            r#"{"opts": {"limit": "5", "tag": "fast"}}"#,
+        ),
+    ];
+    let rendered_nested_roundtrip = tokenizer
+        .render_chat_template_sync(
+            &nested_call_msgs,
+            Some(false),
+            Some(std::slice::from_ref(&clean_nested_tool)),
+            Some(false),
+            false,
+        )
+        .expect("clean nested Qwen3.8 schema + call must render");
+    let nested_assistant_turn = rendered_nested_roundtrip
+        .rsplit("<|im_start|>assistant\n")
+        .next()
+        .expect("rendered nested Qwen3.8 prompt must contain assistant turn");
+    let (_, mut nested_parsed_calls) = mlx_core::tools::parse_tool_calls(nested_assistant_turn);
+    assert_eq!(
+        nested_parsed_calls.len(),
+        1,
+        "must parse exactly 1 nested tool call"
+    );
+    assert_eq!(nested_parsed_calls[0].status, "ok");
+    let nested_coerce_cfg = mlx_core::engine::types::ChatConfig {
+        tools: Some(vec![clean_nested_tool]),
+        ..Default::default()
+    };
+    let nested_schemas = mlx_core::tools::ToolArgSchemas::from_config(&nested_coerce_cfg)
+        .expect("clean nested tool schema must build ToolArgSchemas");
+    nested_schemas.coerce_calls(&mut nested_parsed_calls);
+    assert_eq!(
+        nested_parsed_calls[0].arguments,
+        serde_json::json!({ "opts": { "limit": 5, "tag": "fast" } }),
+        "nested opts.limit must coerce from \"5\" to integer 5 against the original schema",
+    );
+
+    // An argument literally named `"required"` in `ToolCall::arguments`
+    // (`is_schema = false`) holds caller values, NOT schema required names, so
+    // markers inside its string array values are neutralized cleanly (NOT refused!).
+    let arg_named_required = Qwen3Tokenizer::sanitize_messages(
         &[assistant_with_tool_call(
             "read_file",
-            Some("call_1"),
-            r#"{"outer": {"k<|image_pad|>": 1, "k ": 2}}"#,
+            Some("call_req"),
+            r#"{"required": ["note <|image_pad|>"]}"#,
         )],
         markers,
     )
-    .expect_err("colliding nested JSON keys must be refused");
-    assert!(
-        nested_collision_err.contains("k<|image_pad|>") && nested_collision_err.contains("k "),
-        "nested collision error must name both keys: {nested_collision_err}",
+    .expect("ToolCall::arguments key literally named \"required\" must neutralize values cleanly");
+    let req_args: serde_json::Value =
+        serde_json::from_str(&arg_named_required[0].tool_calls.as_ref().unwrap()[0].arguments)
+            .unwrap();
+    assert_eq!(
+        req_args,
+        serde_json::json!({ "required": ["note  "] }),
+        "values under argument key \"required\" must neutralize to a space",
+    );
+    let rendered_arg_named_required = tokenizer
+        .render_chat_template_sync(
+            &[
+                user_msg("run", 0),
+                assistant_with_tool_call(
+                    "read_file",
+                    Some("call_req"),
+                    r#"{"required": ["note <|image_pad|>"]}"#,
+                ),
+            ],
+            Some(false),
+            None,
+            Some(false),
+            false,
+        )
+        .expect("rendering ToolCall::arguments with key \"required\" must succeed");
+    assert_eq!(
+        encoded_qwen_vision_ids(&tokenizer, &rendered_arg_named_required),
+        std::collections::BTreeMap::new(),
+        "argument named \"required\" must emit zero vision token IDs: {rendered_arg_named_required}",
     );
 
     // 6. Non-Qwen families (Muse) keep neutralizing full-marker parameter keys
@@ -8138,6 +8279,359 @@ fn qwen38_assistant_inline_images_are_preserved_across_all_render_paths_and_fail
         assert!(
             err.contains("structured image parts in assistant messages"),
             "{label}: unexpected unsupported-template error: {err}",
+        );
+    }
+}
+
+#[test]
+fn qwen38_mixed_wrapped_and_bare_inline_placeholders_preserve_order_and_fail_closed() {
+    let template =
+        include_str!("../../../../mlx-core/src/tokenizer/fixtures/qwen3.8-27b/chat_template.jinja");
+    let dir = TestModelDir::new("qwen38-mixed-inline-placeholders");
+    let tokenizer = load_qwen_vision_with_template(
+        &dir,
+        &[
+            "<|im_start|>",
+            "<|im_end|>",
+            "<|vision_start|>",
+            "<|vision_end|>",
+            "<|vision_pad|>",
+            "<|image_pad|>",
+            "<|video_pad|>",
+        ],
+        template,
+    );
+
+    let wrapper = "<|vision_start|><|image_pad|><|vision_end|>";
+    let mixed = format!("first {wrapper} middle <|image_pad|> end");
+    let expected = format!("first {wrapper} middle {wrapper} end");
+
+    let assistant_with_images = |content: &str, num_images: usize| -> ChatMessage {
+        let mut msg = user_msg(content, num_images);
+        msg.role = "assistant".to_string();
+        msg
+    };
+
+    // 1. User message with mixed wrapped + bare placeholders works cleanly with
+    //    BOTH `Some(wrapper)` AND `Some("<|image_pad|>")` — zero doubled spaces,
+    //    exact order, exact count = 2.
+    for (label, placeholder) in [
+        ("user with wrapper placeholder", wrapper),
+        ("user with bare placeholder", "<|image_pad|>"),
+    ] {
+        let rendered = tokenizer
+            .render_chat_template_sync_with_content_order(
+                &[user_msg(&mixed, 2)],
+                Some(false),
+                None,
+                Some(false),
+                MultimodalContentOrder::TextThenMedia,
+                Some(placeholder),
+                RenderContextOptions::default(),
+            )
+            .unwrap_or_else(|e| panic!("{label}: mixed inline placeholders must render: {e}"));
+        assert!(
+            rendered.contains(&expected),
+            "{label}: expected exact inline output without doubled spaces ({expected:?}): {rendered}",
+        );
+        let counts = encoded_qwen_vision_ids(&tokenizer, &rendered);
+        assert_eq!(
+            counts
+                .get(&(QWEN_IMAGE_TOKEN_ID, "<|image_pad|>"))
+                .copied()
+                .unwrap_or(0),
+            2,
+            "{label}: expected exactly 2 IMAGE_TOKEN_IDs: {rendered}",
+        );
+        assert_eq!(
+            counts.values().copied().sum::<usize>(),
+            6,
+            "{label}: expected exactly 2x (vision_start + image_pad + vision_end): {counts:?}",
+        );
+    }
+
+    // 2. Assistant message with mixed wrapped + bare placeholders works cleanly
+    //    with `Some(wrapper)`, `Some("<|image_pad|>")`, AND `None` (native render).
+    for (label, placeholder) in [
+        ("assistant with wrapper placeholder", Some(wrapper)),
+        ("assistant with bare placeholder", Some("<|image_pad|>")),
+        ("assistant with native None placeholder", None),
+    ] {
+        let msgs = [
+            user_msg("show two", 0),
+            assistant_with_images(&mixed, 2),
+            user_msg("compare", 0),
+        ];
+        let rendered = tokenizer
+            .render_chat_template_sync_with_content_order(
+                &msgs,
+                Some(false),
+                None,
+                Some(false),
+                MultimodalContentOrder::TextThenMedia,
+                placeholder,
+                RenderContextOptions::default(),
+            )
+            .unwrap_or_else(|e| panic!("{label}: mixed assistant inline images must render: {e}"));
+        assert!(
+            rendered.contains(&expected),
+            "{label}: expected exact assistant inline output ({expected:?}): {rendered}",
+        );
+        let counts = encoded_qwen_vision_ids(&tokenizer, &rendered);
+        assert_eq!(
+            counts
+                .get(&(QWEN_IMAGE_TOKEN_ID, "<|image_pad|>"))
+                .copied()
+                .unwrap_or(0),
+            2,
+            "{label}: expected exactly 2 IMAGE_TOKEN_IDs: {rendered}",
+        );
+        assert_eq!(
+            counts.values().copied().sum::<usize>(),
+            6,
+            "{label}: expected exactly 2x (vision_start + image_pad + vision_end): {counts:?}",
+        );
+    }
+
+    // 3. Multi-byte UTF-8 text right before bare `<|image_pad|>` (where
+    //    `pad_start - "<|vision_start|>".len()` lands inside a UTF-8 char) must
+    //    never panic and must render cleanly.
+    let utf8_mixed = format!("你好世界测试<|image_pad|>中间{wrapper}结束");
+    let rendered_utf8 = tokenizer
+        .render_chat_template_sync_with_content_order(
+            &[user_msg(&utf8_mixed, 2)],
+            Some(false),
+            None,
+            Some(false),
+            MultimodalContentOrder::TextThenMedia,
+            Some(wrapper),
+            RenderContextOptions::default(),
+        )
+        .expect("multi-byte UTF-8 before bare <|image_pad|> must not panic");
+    assert!(
+        rendered_utf8.contains(&format!("你好世界测试{wrapper}中间{wrapper}结束")),
+        "multi-byte UTF-8 mixed placeholders must preserve exact positions: {rendered_utf8}",
+    );
+
+    // 4. Mismatched count (1 attached image with 1 wrapped + 1 bare) fails closed
+    //    for all three placeholder settings.
+    for (label, placeholder, is_assistant) in [
+        ("user mismatch with wrapper", Some(wrapper), false),
+        ("user mismatch with bare", Some("<|image_pad|>"), false),
+        ("assistant mismatch with None", None, true),
+    ] {
+        let msgs = if is_assistant {
+            vec![user_msg("show", 0), assistant_with_images(&mixed, 1)]
+        } else {
+            vec![user_msg(&mixed, 1)]
+        };
+        let err = tokenizer
+            .render_chat_template_sync_with_content_order(
+                &msgs,
+                Some(false),
+                None,
+                Some(false),
+                MultimodalContentOrder::TextThenMedia,
+                placeholder,
+                RenderContextOptions::default(),
+            )
+            .expect_err(&format!(
+                "{label}: 2 mixed placeholders with 1 attached image must fail closed"
+            ))
+            .to_string();
+        assert!(
+            err.contains("2") && err.contains("1"),
+            "{label}: unexpected mismatch error: {err}",
+        );
+    }
+}
+
+#[test]
+fn qwen36_and_custom_templates_verify_actual_inline_image_render_count_and_order() {
+    let qwen36_template =
+        include_str!("../../../../mlx-core/src/tokenizer/fixtures/qwen3.6-27b/chat_template.jinja");
+    let qwen_vocab = [
+        "<|im_start|>",
+        "<|im_end|>",
+        "<|vision_start|>",
+        "<|vision_end|>",
+        "<|vision_pad|>",
+        "<|image_pad|>",
+        "<|video_pad|>",
+    ];
+    let dir = TestModelDir::new("qwen36-inline-verify");
+    let tokenizer = load_qwen_vision_with_template(&dir, &qwen_vocab, qwen36_template);
+
+    let wrapper = "<|vision_start|><|image_pad|><|vision_end|>";
+    let assistant_with_images =
+        |content: &str, reasoning: Option<&str>, num_images: usize| -> ChatMessage {
+            let mut msg = user_msg(content, num_images);
+            msg.role = "assistant".to_string();
+            msg.reasoning_content = reasoning.map(str::to_string);
+            msg
+        };
+
+    // 1. Ordinary assistant inline image on Qwen3.6 SUCCEEDS (probe passes AND
+    //    actual render preserves the image in exact position).
+    let ok_msgs = [
+        user_msg("show", 0),
+        assistant_with_images(&format!("before {wrapper} after"), None, 1),
+        user_msg("explain", 0),
+    ];
+    let rendered_ok = tokenizer
+        .render_chat_template_sync(&ok_msgs, Some(false), None, Some(false), false)
+        .expect("ordinary assistant inline image must succeed on Qwen3.6");
+    assert!(
+        rendered_ok.contains(&format!("before {wrapper} after")),
+        "Qwen3.6 ordinary assistant inline image must remain in place: {rendered_ok}",
+    );
+    assert_eq!(
+        encoded_qwen_vision_ids(&tokenizer, &rendered_ok)
+            .get(&(QWEN_IMAGE_TOKEN_ID, "<|image_pad|>"))
+            .copied()
+            .unwrap_or(0),
+        1,
+    );
+
+    // 2. Assistant turn with `reasoning_content: None` and TWO `</think>`
+    //    boundaries around the inline image: Qwen3.6's `content.split('</think>')[0]`
+    //    and `[-1]` drop the middle segment containing `<|image_pad|>`. Even
+    //    though the cached static probe passed, actual-render verification MUST
+    //    refuse it (both with `preserve_thinking = false` and `true`).
+    let dropped_think_content = format!("a </think> {wrapper} </think> b");
+    for preserve_thinking in [false, true] {
+        let msgs = [
+            user_msg("show", 0),
+            assistant_with_images(&dropped_think_content, None, 1),
+            user_msg("explain", 0),
+        ];
+        let err = tokenizer
+            .render_chat_template_sync(&msgs, Some(false), None, Some(false), preserve_thinking)
+            .expect_err(&format!(
+                "Qwen3.6 </think>-dropped assistant inline image must be refused \
+                 (preserve_thinking={preserve_thinking})"
+            ))
+            .to_string();
+        assert!(
+            err.contains("inline image placeholder") && err.contains("<|image_pad|>"),
+            "unexpected Qwen3.6 dropped-image error (preserve_thinking={preserve_thinking}): {err}",
+        );
+    }
+
+    // With explicit `reasoning_content: Some(...)`, Qwen3.6 skips the `</think>`
+    // split and preserves the inline image — verification passes cleanly.
+    let preserved_with_reasoning = tokenizer
+        .render_chat_template_sync(
+            &[
+                user_msg("show", 0),
+                assistant_with_images(&dropped_think_content, Some("prior thought"), 1),
+                user_msg("explain", 0),
+            ],
+            Some(false),
+            None,
+            Some(false),
+            true,
+        )
+        .expect("Qwen3.6 assistant with explicit reasoning_content preserves inline image");
+    assert!(
+        preserved_with_reasoning.contains(&dropped_think_content),
+        "expected preserved inline image when reasoning_content is Some: {preserved_with_reasoning}",
+    );
+
+    // 3. Custom templates that PASS the static `[user, assistant]` probe
+    //    (where assistant `content | length == 3`) yet break a real 2-image
+    //    turn (`content | length == 5 > 3`) by dropping, moving to the end, or
+    //    dropping image 0 while duplicating image 1 — ALL refused at render time!
+    let custom_cases = [
+        (
+            "drops images when content | length > 3",
+            concat!(
+                "{%- for m in messages -%}<|im_start|>{{ m.role }}\n",
+                "{%- if m.content is string -%}{{ m.content }}",
+                "{%- elif m.content | length > 3 -%}",
+                "{%- for item in m.content -%}",
+                "{%- if item.type != 'image' -%}{{ item.text }}{%- endif -%}",
+                "{%- endfor -%}",
+                "{%- else -%}",
+                "{%- for item in m.content -%}",
+                "{%- if item.type == 'image' -%}<|vision_start|><|image_pad|><|vision_end|>",
+                "{%- else -%}{{ item.text }}{%- endif -%}",
+                "{%- endfor -%}",
+                "{%- endif -%}<|im_end|>\n{%- endfor -%}",
+            ),
+        ),
+        (
+            "moves images to end when content | length > 3 (preserves total count)",
+            concat!(
+                "{%- for m in messages -%}<|im_start|>{{ m.role }}\n",
+                "{%- if m.content is string -%}{{ m.content }}",
+                "{%- elif m.content | length > 3 -%}",
+                "{%- for item in m.content -%}",
+                "{%- if item.type != 'image' -%}{{ item.text }}{%- endif -%}",
+                "{%- endfor -%}",
+                "{%- for item in m.content -%}",
+                "{%- if item.type == 'image' -%}<|vision_start|><|image_pad|><|vision_end|>",
+                "{%- endif -%}",
+                "{%- endfor -%}",
+                "{%- else -%}",
+                "{%- for item in m.content -%}",
+                "{%- if item.type == 'image' -%}<|vision_start|><|image_pad|><|vision_end|>",
+                "{%- else -%}{{ item.text }}{%- endif -%}",
+                "{%- endfor -%}",
+                "{%- endif -%}<|im_end|>\n{%- endfor -%}",
+            ),
+        ),
+        (
+            "drops image 0 and duplicates image 1 when content | length > 3 (preserves total count)",
+            concat!(
+                "{%- for m in messages -%}<|im_start|>{{ m.role }}\n",
+                "{%- if m.content is string -%}{{ m.content }}",
+                "{%- elif m.content | length > 3 -%}",
+                "{%- set ns = namespace(seen=0) -%}",
+                "{%- for item in m.content -%}",
+                "{%- if item.type == 'image' -%}",
+                "{%- set ns.seen = ns.seen + 1 -%}",
+                "{%- if ns.seen == 2 -%}<|vision_start|><|image_pad|><|vision_end|><|vision_start|><|image_pad|><|vision_end|>{%- endif -%}",
+                "{%- else -%}{{ item.text }}{%- endif -%}",
+                "{%- endfor -%}",
+                "{%- else -%}",
+                "{%- for item in m.content -%}",
+                "{%- if item.type == 'image' -%}<|vision_start|><|image_pad|><|vision_end|>",
+                "{%- else -%}{{ item.text }}{%- endif -%}",
+                "{%- endfor -%}",
+                "{%- endif -%}<|im_end|>\n{%- endfor -%}",
+            ),
+        ),
+    ];
+
+    for (label, tmpl) in custom_cases {
+        let custom_dir = TestModelDir::new("custom-inline-verify");
+        let custom_tok = load_qwen_vision_with_template(&custom_dir, &qwen_vocab, tmpl);
+
+        // Non-vacuity: the 1-image turn (3 parts) passes BOTH probe and render.
+        let one_img_msgs = [
+            user_msg("show", 0),
+            assistant_with_images(&format!("a {wrapper} b"), None, 1),
+        ];
+        custom_tok
+            .render_chat_template_sync(&one_img_msgs, Some(false), None, Some(false), false)
+            .unwrap_or_else(|e| {
+                panic!("{label}: non-vacuity 1-image turn must pass probe & render: {e}")
+            });
+
+        // Real 2-image turn (5 parts > 3) triggers the broken template branch and
+        // MUST be refused at render time!
+        let two_img_msgs = [
+            user_msg("show two", 0),
+            assistant_with_images(&format!("a {wrapper} b {wrapper} c"), None, 2),
+        ];
+        let err = custom_tok
+            .render_chat_template_sync(&two_img_msgs, Some(false), None, Some(false), false)
+            .expect_err(&format!("{label}: broken 2-image render must be refused"))
+            .to_string();
+        assert!(
+            err.contains("inline image placeholder"),
+            "{label}: unexpected render-verification error: {err}",
         );
     }
 }
