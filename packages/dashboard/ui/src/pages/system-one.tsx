@@ -1723,7 +1723,7 @@ export default function SystemOne(): ReactElement {
     selectedModelForMode?.path ??
     (mode === 'decide'
       ? '~/.mlx-node/models/clef-flash'
-      : '~/.mlx-node/models/clairic-flash-gguf/Clairic-Flash-UD-Q4_K_XL.gguf');
+      : '~/.mlx-node/models/clairic-flash-gguf-ud-q6_k/Clairic-Flash-UD-Q6_K.gguf');
   const needRequestSnippets = workspaceMode === 'single' && answerView === 'request';
   const needCodePanel = workspaceMode === 'single' && answerView === 'code';
   const needCurlSnippet = apiGuideOpen || needRequestSnippets || (needCodePanel && codeFormat === 'curl');

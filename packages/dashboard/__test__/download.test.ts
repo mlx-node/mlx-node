@@ -3908,7 +3908,7 @@ describe('Clean up & update: replace the entry in the way after a verified downl
   }
 
   function manager(fetchImpl: typeof fetch = makeFetchImpl({ 'config.json': 12, [WEIGHT]: 300 })): DownloadManager {
-    return new DownloadManager({ modelsDir, cacheDir, fetchImpl });
+    return new DownloadManager({ modelsDir, cacheDir, platform: 'darwin', fetchImpl });
   }
 
   async function settled(m: DownloadManager, id: string): Promise<DownloadEvent[]> {
@@ -5306,11 +5306,11 @@ describe('owned update of a folder that Update adopted', () => {
   });
 });
 
-const FLASH_BUILD = catalogBuild('Clairic Flash (9B)', 'UD-Q4_K_XL');
-const FLASH = catalogBuildRepo(FLASH_BUILD);
+const FLASH_BUILD = catalogBuild('Clairic Flash (9B)', 'UD-Q6_K');
+const FLASH = catalogBuildRepo(FLASH_BUILD, 'darwin');
 const FLASH_ASSETS = FLASH_BUILD.assetsRepo!;
-const FLASH_SLUG = catalogBuildSlug(FLASH_BUILD);
-const FLASH_WEIGHT = 'Clairic-Flash-UD-Q4_K_XL.gguf';
+const FLASH_SLUG = catalogBuildSlug(FLASH_BUILD, 'darwin');
+const FLASH_WEIGHT = 'Clairic-Flash-UD-Q6_K.gguf';
 const ASSETS_SHA = SHA_NEW;
 
 /** The files of the user's folder, the five the catalog wants from the GGUF repo. */
@@ -5372,7 +5372,7 @@ function flashFolder(): string {
 
 describe('Update: plan for a folder the app did not create', () => {
   function manager(opts: { fetchImpl?: typeof fetch; probeTimeoutMs?: number } = {}): DownloadManager {
-    return new DownloadManager({ modelsDir, cacheDir, ...opts });
+    return new DownloadManager({ modelsDir, cacheDir, platform: 'darwin', ...opts });
   }
 
   /**
@@ -5822,7 +5822,7 @@ describe('Update: adopt a folder the app did not create, in place', () => {
       if (held !== undefined) return held;
       return new Response(new Uint8Array(BYTES[path] ?? Buffer.alloc(0)), { status: 200 });
     };
-    return new DownloadManager({ modelsDir, cacheDir, fetchImpl });
+    return new DownloadManager({ modelsDir, cacheDir, platform: 'darwin', fetchImpl });
   }
 
   /** A download that only ends when the job's fetch is aborted. */
@@ -5914,7 +5914,7 @@ describe('Update: adopt a folder the app did not create, in place', () => {
     }
     expect(flashStagingDirs()).toEqual([]);
     expect(isModelInstalled(dir)).toBe(true);
-    expect(buildState(FLASH_SLUG)).toMatchObject({
+    expect(buildState(FLASH_SLUG, 'darwin')).toMatchObject({
       installed: true,
       blocker: null,
     });
@@ -6200,13 +6200,13 @@ describe('Update: adopt a folder the app did not create, in place', () => {
     // A config.json without its tokenizer would read as installed; with every added file beside it the folder is whole.
     expect(addedNames(before, dir)).toEqual([...DOWNLOADED].sort());
     for (const path of DOWNLOADED) expect(readFileSync(join(dir, path))).toEqual(ASSET_FILES[path]);
-    expect(buildState(FLASH_SLUG)).toMatchObject({
+    expect(buildState(FLASH_SLUG, 'darwin')).toMatchObject({
       present: true,
       installed: false,
       blocker: null,
     });
     rmSync(join(dir, 'config.json'));
-    expect(buildState(FLASH_SLUG)?.blocker).toMatchObject({
+    expect(buildState(FLASH_SLUG, 'darwin')?.blocker).toMatchObject({
       holdsModel: true,
       kind: 'directory',
     });
@@ -6667,7 +6667,7 @@ describe('two builds of one repository: one folder, one job, one marker each', (
   });
 
   function manager(fetchImpl: typeof fetch = makeFetchImpl(SIZES)): DownloadManager {
-    return new DownloadManager({ modelsDir, cacheDir, fetchImpl });
+    return new DownloadManager({ modelsDir, cacheDir, platform: 'darwin', fetchImpl });
   }
 
   /** An install of `files` in the folder `slug` with the shared marker, pinned to `revision`. */
@@ -7194,13 +7194,14 @@ describe('incomplete checkpoint protection on updates', () => {
     const m = new DownloadManager({
       modelsDir,
       cacheDir,
+      platform: 'darwin',
       fetchImpl: async (input) => {
         const url = typeof input === 'string' ? input : input instanceof URL ? input.href : input.url;
         const path = url.split('/').slice(3).join('/');
         return new Response(contents[path] ?? contents[basename(path)]!);
       },
     });
-    const build = buildState(slug)!;
+    const build = buildState(slug, 'darwin')!;
     expect(build.present).toBe(true);
     expect(hasUpdate(build, new Map([[repo, SHA_A]]))).toBe(true);
 
@@ -7214,7 +7215,7 @@ describe('incomplete checkpoint protection on updates', () => {
     expect((await runToTerminal(m, slug)).at(-1)?.type).toBe('done');
     expect(readCompletion(dir)?.files).toContain('tiktoken.model');
     expect(existsSync(join(dir, 'tiktoken.model'))).toBe(true);
-    expect(hasUpdate(buildState(slug)!, new Map([[repo, SHA_A]]))).toBe(false);
+    expect(hasUpdate(buildState(slug, 'darwin')!, new Map([[repo, SHA_A]]))).toBe(false);
     await m.shutdown();
   });
 
@@ -7248,22 +7249,49 @@ describe('incomplete checkpoint protection on updates', () => {
     const m = new DownloadManager({
       modelsDir,
       cacheDir,
+      platform: 'darwin',
       fetchImpl: makeFetchImpl({}),
     });
     try {
-      for (const slug of ['clef-2-gguf-ud-q6_k', 'clef-2-gguf']) {
-        const clefEvents = await runToTerminal(m, slug);
-        expect(clefEvents.at(-1), slug).toMatchObject({
-          type: 'error',
-          message: expect.stringContaining('not a complete model'),
-        });
-      }
-      const clairicEvents = await runToTerminal(m, 'clairic-flash-gguf');
+      const clefEvents = await runToTerminal(m, 'clef-2-gguf-ud-q6_k');
+      expect(clefEvents.at(-1), 'clef-2-gguf-ud-q6_k').toMatchObject({
+        type: 'error',
+        message: expect.stringContaining('not a complete model'),
+      });
+      const clairicEvents = await runToTerminal(m, 'clairic-flash-gguf-ud-q6_k');
       expect(clairicEvents.at(-1)).toMatchObject({
         type: 'error',
         message: expect.stringContaining('not a complete model'),
       });
       expect(hub.downloaded).toEqual([]);
+    } finally {
+      await m.shutdown();
+    }
+  });
+
+  it('refuses to overwrite a foreign checkpoint occupying clef-2-gguf-ud-q6_k even with a full download marker', async () => {
+    const slug = 'clef-2-gguf-ud-q6_k';
+    const foreignDir = join(modelsDir, slug);
+    mkdirSync(foreignDir, { recursive: true });
+    writeFileSync(join(foreignDir, 'config.json'), JSON.stringify({ model_type: 'qwen3' }));
+    writeFileSync(join(foreignDir, 'model.safetensors'), 'foreign-weights');
+    writeFileSync(
+      join(foreignDir, MARKER_FILE),
+      JSON.stringify({
+        repo: 'someone/other-model',
+        revision: SHA_A,
+        completedAt: '2026-12-13T00:00:00.000Z',
+        files: ['config.json', 'model.safetensors'],
+        scope: 'full',
+      }),
+    );
+
+    const m = new DownloadManager({ modelsDir, cacheDir, platform: 'darwin' });
+    try {
+      expect(() => m.start(slug)).toThrow(DownloadConflictError);
+      expect(() => m.start(slug)).toThrow(`"${slug}" holds another model.`);
+      await expect(m.planAdoption(slug)).rejects.toThrow(`"${slug}" holds another model.`);
+      expect(readFileSync(join(foreignDir, 'model.safetensors'), 'utf8')).toBe('foreign-weights');
     } finally {
       await m.shutdown();
     }

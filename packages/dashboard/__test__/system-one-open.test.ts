@@ -99,8 +99,8 @@ const clef2Shards = (variant: string): Record<string, string> => ({
 /** The System One models the core lists for the catalog folders: GGUF ids are file names. */
 function systemOneModels(): SystemOneModelInfo[] {
   return [
-    systemOneModel(join(modelsDir, 'clairic-flash-gguf'), 'Clairic-Flash-UD-Q4_K_XL.gguf', 'UD-Q4_K_XL', 'clairic'),
-    systemOneModel(join(modelsDir, 'clairic-gguf'), 'Clairic-UD-Q4_K_XL.gguf', 'UD-Q4_K_XL', 'clairic'),
+    systemOneModel(join(modelsDir, 'clairic-flash-gguf-ud-q6_k'), 'Clairic-Flash-UD-Q6_K.gguf', 'UD-Q6_K', 'clairic'),
+    systemOneModel(join(modelsDir, 'clairic-gguf-ud-q6_k'), 'Clairic-UD-Q6_K.gguf', 'UD-Q6_K', 'clairic'),
     clef2Split('clef-2-gguf-ud-q6_k', 'UD-Q6_K'),
     clef2Split('clef-2-gguf', 'UD-Q4_K_XL'),
     // A CLI folder with two builds of CLEF Flash.
@@ -135,7 +135,7 @@ function routes(): Record<string, unknown> {
     '/systemone/state': state,
     '/models': { ...discoverLocalModels(modelsDir), dir: modelsDir },
     '/host': { totalMemBytes: 128 * 1024 ** 3, diskFreeBytes: null, platform: 'darwin' },
-    '/catalog': { items: catalogWithState(modelsDir) },
+    '/catalog': { items: catalogWithState(modelsDir, 'darwin') },
     '/catalog/updates': { items: [] },
     '/downloads': { jobs: [] },
   };
@@ -299,23 +299,21 @@ async function renderBatchView(
 describe('Open on a System One card', () => {
   // With no match the page keeps the first Clairic model in Extract.
   it.each<[string, string, string, string, string, 'extract' | 'decide']>([
-    ['Clairic (27B)', 'clairic-gguf', 'clairic-gguf', 'UD-Q4_K_XL', 'Clairic-UD-Q4_K_XL', 'extract'],
+    ['Clairic (27B)', 'clairic-gguf-ud-q6_k', 'clairic-gguf-ud-q6_k', 'UD-Q6_K', 'Clairic-UD-Q6_K', 'extract'],
     // The folder holds two builds: the card's build picks its file.
     ['CLEF Flash (9B)', 'clef-flash-gguf', 'clef-flash-gguf', 'Q8_0', 'Clef-Flash-Q8_0', 'decide'],
     ['Clef-2 (35B-A3B) UD-Q6_K', 'clef-2-gguf-ud-q6_k', 'clef-2-gguf-ud-q6_k', 'UD-Q6_K', 'Clef-2-UD-Q6_K', 'decide'],
-    ['Clef-2 (35B-A3B) UD-Q4_K_XL', 'clef-2-gguf-ud-q6_k', 'clef-2-gguf', 'UD-Q4_K_XL', 'Clef-2-UD-Q4_K_XL', 'decide'],
     // The second build of a CLEF entry, in the folder with the suffix.
     ['CLEF (27B)', 'clef-gguf', 'clef-gguf-q4_k_m', 'Q4_K_M', 'Clef-Q4_K_M', 'decide'],
   ])('%s opens its model in its mode', async (_label, entrySlug, buildSlug, build, id, mode) => {
-    plant('clairic-flash-gguf', { 'config.json': '{}', 'Clairic-Flash-UD-Q4_K_XL.gguf': 'w' });
-    plant('clairic-gguf', { 'config.json': '{}', 'Clairic-UD-Q4_K_XL.gguf': 'w' });
+    plant('clairic-flash-gguf-ud-q6_k', { 'config.json': '{}', 'Clairic-Flash-UD-Q6_K.gguf': 'w' });
+    plant('clairic-gguf-ud-q6_k', { 'config.json': '{}', 'Clairic-UD-Q6_K.gguf': 'w' });
     plant('clef-flash-gguf', {
       'Clef-Flash-Q4_K_M.gguf': ggufHeader('clef'),
       'Clef-Flash-Q8_0.gguf': ggufHeader('clef'),
     });
     plant('clef-gguf-q4_k_m', { 'Clef-Q4_K_M.gguf': ggufHeader('clef') });
     plant('clef-2-gguf-ud-q6_k', { ...CLEF2_SIDECARS, ...clef2Shards('UD-Q6_K') });
-    plant('clef-2-gguf', { ...CLEF2_SIDECARS, ...clef2Shards('UD-Q4_K_XL') });
     const href = await openLink(entrySlug, buildSlug);
     expect(href).toBe(`/system-one?model=${buildSlug}&build=${build}`);
     expect(await openAt(href)).toEqual({ mode, model: id });
@@ -390,8 +388,8 @@ describe('the System One drawer while it loads', () => {
     held.release();
     await waitFor(() => document.querySelectorAll('[data-model]').length === 5);
     expect([...document.querySelectorAll('[data-model]')].map((card) => card.getAttribute('data-model'))).toEqual([
-      'clairic-flash-gguf',
-      'clairic-gguf',
+      'clairic-flash-gguf-ud-q6_k',
+      'clairic-gguf-ud-q6_k',
       'clef-flash-gguf',
       'clef-gguf',
       'clef-2-gguf-ud-q6_k',
@@ -399,7 +397,7 @@ describe('the System One drawer while it loads', () => {
   });
 
   it('shows two placeholders before the catalog answers', async () => {
-    const held = deferred({ items: catalogWithState(modelsDir) });
+    const held = deferred({ items: catalogWithState(modelsDir, 'darwin') });
     restoreApi = stubApi({ ...routes(), '/catalog': held.body });
     mounted = await renderPage(createElement(MemoryRouter, null, createElement(Drawer)), (text) =>
       text.includes('drawer harness'),
@@ -419,7 +417,7 @@ describe('systemOneModelBases catalog slug matching', () => {
       [...systemOneModels(), clef2Mlx()],
       'Clef-2-UD-Q6_K',
       false,
-      catalogWithState(modelsDir),
+      catalogWithState(modelsDir, 'darwin'),
     ).find((b) => b.base === 'Clef-2');
     expect(group?.variants.map((v) => v.label)).toEqual(['BF16', 'UD-Q4_K_XL', 'UD-Q6_K']);
     expect(group?.facts).toContain('Vision');
@@ -428,7 +426,7 @@ describe('systemOneModelBases catalog slug matching', () => {
   });
 
   it('matches System One catalog metadata via parent and grandparent GGUF directory slugs from model.path', () => {
-    const catalog = catalogWithState(modelsDir);
+    const catalog = catalogWithState(modelsDir, 'darwin');
     const models: SystemOneModelInfo[] = [
       // 1-level GGUF folder slug (id/name do not match catalog label or slug).
       {
@@ -448,11 +446,11 @@ describe('systemOneModelBases catalog slug matching', () => {
         name: 'AliasTwo',
         modelType: 'clairic',
         format: 'gguf',
-        variant: 'UD-Q4_K_XL',
+        variant: 'UD-Q6_K',
         supportsImages: true,
         contextWindow: 65536,
         resident: false,
-        path: 'C:\\models\\clairic-gguf\\UD-Q4_K_XL\\alias-00001-of-00002.gguf',
+        path: 'C:\\models\\clairic-gguf-ud-q6_k\\UD-Q6_K\\alias-00001-of-00002.gguf',
       },
       // Non-catalog local model should remain non-recommended.
       {

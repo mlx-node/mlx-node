@@ -530,6 +530,32 @@ const CLEF2_NVFP4_REPO_FILES: RepoFiles = [
   ['video_preprocessor_config.json', 471],
 ];
 
+/** `Brooooooklyn/Clairic-Flash-GGUF` files on Hugging Face (Clairic Flash UD-Q6_K + mmproj + Clair head). */
+const CLAIRIC_FLASH_GGUF_REPO_FILES: RepoFiles = [
+  ['.gitattributes', 1_704],
+  ['Clairic-Flash-UD-Q4_K_XL.gguf', 6_429_716_416],
+  ['Clairic-Flash-UD-Q6_K.gguf', 8_987_439_040],
+  ['Clairic-Flash-UD-Q8_K_XL.gguf', 11_124_961_216],
+  ['README.md', 2_464],
+  ['clair_head.safetensors', 261_485_564],
+  ['clair_head_config.json', 327],
+  ['mmproj-BF16.gguf', 921_704_864],
+  ['preprocessor_config.json', 390],
+];
+
+/** `Brooooooklyn/Clairic-GGUF` files on Hugging Face (Clairic 27B UD-Q6_K + mmproj + Clair head). */
+const CLAIRIC_GGUF_REPO_FILES: RepoFiles = [
+  ['.gitattributes', 1_692],
+  ['Clairic-UD-Q4_K_XL.gguf', 17_659_406_176],
+  ['Clairic-UD-Q6_K.gguf', 21_980_440_416],
+  ['Clairic-UD-Q8_K_XL.gguf', 31_457_990_496],
+  ['README.md', 2_412],
+  ['clair_head.safetensors', 290_407_428],
+  ['clair_head_config.json', 327],
+  ['mmproj-BF16.gguf', 931_146_272],
+  ['preprocessor_config.json', 390],
+];
+
 /** The real file list of each published build’s repository. */
 const REPO_FILES: ReadonlyMap<string, RepoFiles> = new Map([
   ['unsloth/Inkling-2-Mini-GGUF', INKLING_REPO_FILES],
@@ -539,6 +565,8 @@ const REPO_FILES: ReadonlyMap<string, RepoFiles> = new Map([
   ['Brooooooklyn/Qwen4-35B-A3B-NVFP4-MXFP8', QWEN4_35B_NVFP4_MXFP8_REPO_FILES],
   ['unsloth/Qwen3.8-Flash-Next-GGUF', FLASH_NEXT_REPO_FILES],
   ['AngelSlim/Hy4-flash-GGUF', HY4_REPO_FILES],
+  ['Brooooooklyn/Clairic-Flash-GGUF', CLAIRIC_FLASH_GGUF_REPO_FILES],
+  ['Brooooooklyn/Clairic-GGUF', CLAIRIC_GGUF_REPO_FILES],
   ['ggml-org/Clef-Flash-GGUF', CLEF_FLASH_REPO_FILES],
   ['ggml-org/Clef-GGUF', CLEF_REPO_FILES],
   ['Brooooooklyn/Clef-2-GGUF', CLEF2_GGUF_REPO_FILES],
@@ -568,16 +596,15 @@ describe('install folders', () => {
       ['Hy4-flash', 'SPARK-4Bit-Fast', 'hy4-flash-gguf-spark-4bit-fast'],
       ['Gemma-4-12B', 'MXFP', 'gemma-4-12b-it-mxfp-mlx'],
       ['Nemotron-3.5-Lightning-30B-A3B', 'NVFP4', 'nvidia-nemotron-3.5-lightning-30b-a3b-nvfp4-mlx'],
-      ['Clairic Flash (9B)', 'UD-Q4_K_XL', 'clairic-flash-gguf'],
+      ['Clairic Flash (9B)', 'UD-Q6_K', 'clairic-flash-gguf-ud-q6_k'],
       ['Clairic Flash (9B)', 'NVFP4-MXFP8', 'clairic-flash-nvfp4-mxfp8'],
-      ['Clairic (27B)', 'UD-Q4_K_XL', 'clairic-gguf'],
+      ['Clairic (27B)', 'UD-Q6_K', 'clairic-gguf-ud-q6_k'],
       ['Clairic (27B)', 'NVFP4-MXFP8', 'clairic-nvfp4-mxfp8'],
       ['CLEF Flash (9B)', 'Q8_0', 'clef-flash-gguf'],
       ['CLEF Flash (9B)', 'Q4_K_M', 'clef-flash-gguf-q4_k_m'],
       ['CLEF (27B)', 'Q8_0', 'clef-gguf'],
       ['CLEF (27B)', 'Q4_K_M', 'clef-gguf-q4_k_m'],
       ['Clef-2 (35B-A3B)', 'UD-Q6_K', 'clef-2-gguf-ud-q6_k'],
-      ['Clef-2 (35B-A3B)', 'UD-Q4_K_XL', 'clef-2-gguf'],
       ['Clef-2 (35B-A3B)', 'NVFP4-MXFP8', 'clef-2-nvfp4-mxfp8'],
       ['Qwen4-35B-A3B', 'Qwen4-35B-A3B DFlash2', 'qwen4-35b-a3b-dflash2'],
       ['Inkling-2-Mini', 'Inkling-2-Mini DFlash2', 'inkling-2-mini-dflash2'],
@@ -595,38 +622,39 @@ describe('install folders', () => {
       plain.set(build.hfRepo, (plain.get(build.hfRepo) ?? 0) + 1);
     }
     for (const [repo, count] of plain) expect(count, repo).toBe(1);
-    // A suffix is only for a build whose repository another build already installs (across all builds).
+    // A suffix is for a build whose repository another build installs, or historically installed via `retiredIds`
+    // (preserving existing install folders and avoiding collisions with retired build slugs).
     const repoBuildCounts = new Map<string, number>();
     for (const { build } of ALL_BUILDS) {
       repoBuildCounts.set(build.hfRepo, (repoBuildCounts.get(build.hfRepo) ?? 0) + 1);
     }
     for (const { build } of ALL_BUILDS) {
-      if (build.folderSuffix !== undefined) {
+      if (build.folderSuffix !== undefined && (build.retiredIds?.length ?? 0) === 0) {
         expect(repoBuildCounts.get(build.hfRepo), build.id).toBeGreaterThan(1);
       }
     }
   });
 
-  it('names the repositories two builds share on each platform, and only those', () => {
+  it('names the repositories shared by multiple builds (active or retired) on each platform, and only those', () => {
     const sharedOn = (platform: NodeJS.Platform) =>
       ALL_BUILDS.filter(
         ({ build }) => catalogSupportedOnPlatform(build, platform) && catalogSharesRepo(build, platform),
       ).map(({ entry, build }) => [entry.label, build.id]);
-    const common = [
+    expect(sharedOn('darwin')).toEqual([
       ['Qwen4-35B-A3B', 'UD-Q6_K'],
       ['Qwen4-35B-A3B', 'UD-Q4_K_XL'],
       ['Inkling-2-Mini', 'UD-Q4_K_XL'],
       ['Inkling-2-Mini', 'UD-Q4_K_M'],
       ['Qwen3.8-27B', 'UD-Q4_K_XL'],
       ['Qwen3.8-27B', 'UD-Q4_K_M'],
+      ['Clairic Flash (9B)', 'UD-Q6_K'],
+      ['Clairic (27B)', 'UD-Q6_K'],
       ['CLEF Flash (9B)', 'Q8_0'],
       ['CLEF Flash (9B)', 'Q4_K_M'],
       ['CLEF (27B)', 'Q8_0'],
       ['CLEF (27B)', 'Q4_K_M'],
       ['Clef-2 (35B-A3B)', 'UD-Q6_K'],
-      ['Clef-2 (35B-A3B)', 'UD-Q4_K_XL'],
-    ];
-    expect(sharedOn('darwin')).toEqual(common);
+    ]);
     for (const platform of ['win32', 'linux'] as const) {
       expect(sharedOn(platform), platform).toEqual([
         ['Qwen4-35B-A3B', 'UD-Q6_K'],
@@ -641,8 +669,6 @@ describe('install folders', () => {
         ['CLEF Flash (9B)', 'Q4_K_M'],
         ['CLEF (27B)', 'Q8_0'],
         ['CLEF (27B)', 'Q4_K_M'],
-        ['Clef-2 (35B-A3B)', 'UD-Q6_K'],
-        ['Clef-2 (35B-A3B)', 'UD-Q4_K_XL'],
       ]);
     }
   });
@@ -740,12 +766,13 @@ describe('builds', () => {
       [buildOf('Qwen3.8-27B', 'UD-Q4_K_M'), 'Qwen3.8-27B-UD-Q4_K_M.gguf', undefined],
       [buildOf('Qwen3.8-Flash-Next', 'UD-Q4_K_XL'), 'Qwen3.8-Flash-Next-UD-Q4_K_XL-00001-of-00004.gguf', 'UD-Q4_K_XL'],
       [buildOf('Hy4-flash', 'Q4_K_M'), 'Hy4-flash-Q4_K_M-00001-of-00002.gguf', undefined],
+      [buildOf('Clairic Flash (9B)', 'UD-Q6_K'), 'Clairic-Flash-UD-Q6_K.gguf', undefined],
+      [buildOf('Clairic (27B)', 'UD-Q6_K'), 'Clairic-UD-Q6_K.gguf', undefined],
       [buildOf('CLEF Flash (9B)', 'Q8_0'), 'Clef-Flash-Q8_0.gguf', undefined],
       [buildOf('CLEF Flash (9B)', 'Q4_K_M'), 'Clef-Flash-Q4_K_M.gguf', undefined],
       [buildOf('CLEF (27B)', 'Q8_0'), 'Clef-Q8_0.gguf', undefined],
       [buildOf('CLEF (27B)', 'Q4_K_M'), 'Clef-Q4_K_M.gguf', undefined],
       [buildOf('Clef-2 (35B-A3B)', 'UD-Q6_K'), 'Clef-2-UD-Q6_K-00001-of-00002.gguf', 'UD-Q6_K'],
-      [buildOf('Clef-2 (35B-A3B)', 'UD-Q4_K_XL'), 'Clef-2-UD-Q4_K_XL-00001-of-00002.gguf', 'UD-Q4_K_XL'],
     ];
     for (const [build, file, variantFolder] of weights) {
       const folder = catalogBuildSlug(build, 'darwin');
@@ -866,6 +893,30 @@ describe('the files each build installs', () => {
         ['Hy4-flash-SPARK-4Bit-Fast.gguf', 'mmproj-Hy4-flash-bf16.gguf'],
         160_655_951_584,
       ],
+      [
+        'Clairic Flash (9B)',
+        'UD-Q6_K',
+        [
+          'Clairic-Flash-UD-Q6_K.gguf',
+          'clair_head.safetensors',
+          'clair_head_config.json',
+          'mmproj-BF16.gguf',
+          'preprocessor_config.json',
+        ],
+        10_170_630_185,
+      ],
+      [
+        'Clairic (27B)',
+        'UD-Q6_K',
+        [
+          'Clairic-UD-Q6_K.gguf',
+          'clair_head.safetensors',
+          'clair_head_config.json',
+          'mmproj-BF16.gguf',
+          'preprocessor_config.json',
+        ],
+        23_201_994_833,
+      ],
       ['CLEF Flash (9B)', 'Q8_0', ['Clef-Flash-Q8_0.gguf'], 9_657_260_288],
       ['CLEF Flash (9B)', 'Q4_K_M', ['Clef-Flash-Q4_K_M.gguf'], 6_732_781_824],
       ['CLEF (27B)', 'Q8_0', ['Clef-Q8_0.gguf'], 28_732_215_456],
@@ -887,24 +938,6 @@ describe('the files each build installs', () => {
           'video_preprocessor_config.json',
         ],
         51_147_379_894,
-      ],
-      [
-        'Clef-2 (35B-A3B)',
-        'UD-Q4_K_XL',
-        [
-          'UD-Q4_K_XL/Clef-2-UD-Q4_K_XL-00001-of-00002.gguf',
-          'UD-Q4_K_XL/Clef-2-UD-Q4_K_XL-00002-of-00002.gguf',
-          'config.json',
-          'joint_head.safetensors',
-          'joint_head_config.json',
-          'mmproj-BF16.gguf',
-          'preprocessor_config.json',
-          'processor_config.json',
-          'tiktoken.model',
-          'tokenizer_config.json',
-          'video_preprocessor_config.json',
-        ],
-        36_760_556_726,
       ],
       [
         'Clef-2 (35B-A3B)',
@@ -986,19 +1019,15 @@ describe('the files each build installs', () => {
     expect(selected.some((path) => path.includes('UD-Q6_K_XL'))).toBe(false);
   });
 
-  it('each Clef-2 GGUF glob selects only its two shards and sidecars, excluding the sibling quant and repo docs', () => {
+  it('Clef-2 UD-Q6_K glob selects only its two shards and sidecars, excluding UD-Q4_K_XL and repo docs', () => {
     const q6 = selectedFiles(buildOf('Clef-2 (35B-A3B)', 'UD-Q6_K'), CLEF2_GGUF_REPO_FILES);
-    const q4 = selectedFiles(buildOf('Clef-2 (35B-A3B)', 'UD-Q4_K_XL'), CLEF2_GGUF_REPO_FILES);
     expect(q6.some((path) => path.includes('UD-Q4_K_XL'))).toBe(false);
-    expect(q4.some((path) => path.includes('UD-Q6_K'))).toBe(false);
-    for (const selected of [q6, q4]) {
-      expect(selected).toContain('mmproj-BF16.gguf');
-      expect(selected).toContain('joint_head.safetensors');
-      expect(selected).toContain('tiktoken.model');
-      expect(selected).not.toContain('README.md');
-      expect(selected).not.toContain('LICENSE');
-      expect(selected).not.toContain('generation_config.json');
-    }
+    expect(q6).toContain('mmproj-BF16.gguf');
+    expect(q6).toContain('joint_head.safetensors');
+    expect(q6).toContain('tiktoken.model');
+    expect(q6).not.toContain('README.md');
+    expect(q6).not.toContain('LICENSE');
+    expect(q6).not.toContain('generation_config.json');
   });
 
   it('the Inkling UD-Q4_K_M glob leaves Mainline_Support alone', () => {
@@ -1080,14 +1109,13 @@ describe('download targets', () => {
       ['build', 'qwen3.8-flash-next-gguf', 'unsloth/Qwen3.8-Flash-Next-GGUF'],
       ['build', 'hy4-flash-gguf', 'AngelSlim/Hy4-flash-GGUF'],
       ['draft', 'hy4-flash-dfly2-b6', 'AngelSlim/Hy4-flash-DFly2-B6'],
-      ['build', 'clairic-flash-gguf', 'Brooooooklyn/Clairic-Flash-GGUF'],
-      ['build', 'clairic-gguf', 'Brooooooklyn/Clairic-GGUF'],
+      ['build', 'clairic-flash-gguf-ud-q6_k', 'Brooooooklyn/Clairic-Flash-GGUF'],
+      ['build', 'clairic-gguf-ud-q6_k', 'Brooooooklyn/Clairic-GGUF'],
       ['build', 'clef-flash-gguf', 'ggml-org/Clef-Flash-GGUF'],
       ['build', 'clef-flash-gguf-q4_k_m', 'ggml-org/Clef-Flash-GGUF'],
       ['build', 'clef-gguf', 'ggml-org/Clef-GGUF'],
       ['build', 'clef-gguf-q4_k_m', 'ggml-org/Clef-GGUF'],
       ['build', 'clef-2-gguf-ud-q6_k', 'Brooooooklyn/Clef-2-GGUF'],
-      ['build', 'clef-2-gguf', 'Brooooooklyn/Clef-2-GGUF'],
     ]);
     for (const entry of MODEL_CATALOG.filter((item) => item.hidden)) {
       for (const build of entry.builds)
@@ -1462,7 +1490,7 @@ describe('visibleCatalog', () => {
         entry.label === 'Hy4-flash' && build.id.startsWith('SPARK-')
           ? 96
           : entry.label === 'Qwen4-35B-A3B' ||
-              entry.label === 'Clef-2 (35B-A3B)' ||
+              (entry.label === 'Clef-2 (35B-A3B)' && build.id === 'NVFP4-MXFP8') ||
               (entry.label === 'Clairic (27B)' && build.id === 'NVFP4-MXFP8')
             ? 32
             : entry.label === 'Clairic Flash (9B)' && build.id === 'NVFP4-MXFP8'
@@ -1643,10 +1671,10 @@ describe('visibleSystemOneCatalog', () => {
     ).toEqual([
       [
         'Clairic Flash (9B)',
-        [['UD-Q4_K_XL', 'Brooooooklyn/Clairic-Flash-GGUF', 'Cloudflare/clairic-flash', 7.6]],
+        [['UD-Q6_K', 'Brooooooklyn/Clairic-Flash-GGUF', 'Cloudflare/clairic-flash', 10.2]],
         'systemone',
       ],
-      ['Clairic (27B)', [['UD-Q4_K_XL', 'Brooooooklyn/Clairic-GGUF', 'Cloudflare/clairic', 18.9]], 'systemone'],
+      ['Clairic (27B)', [['UD-Q6_K', 'Brooooooklyn/Clairic-GGUF', 'Cloudflare/clairic', 23.2]], 'systemone'],
       [
         'CLEF Flash (9B)',
         [
@@ -1663,14 +1691,7 @@ describe('visibleSystemOneCatalog', () => {
         ],
         'systemone',
       ],
-      [
-        'Clef-2 (35B-A3B)',
-        [
-          ['UD-Q6_K', 'Brooooooklyn/Clef-2-GGUF', undefined, 51.1],
-          ['UD-Q4_K_XL', 'Brooooooklyn/Clef-2-GGUF', undefined, 36.8],
-        ],
-        'systemone',
-      ],
+      ['Clef-2 (35B-A3B)', [['UD-Q6_K', 'Brooooooklyn/Clef-2-GGUF', undefined, 51.1]], 'systemone'],
     ]);
     const chatRepos = new Set(
       visibleCatalog(BIG_MAC, 'darwin').flatMap((entry) => entry.builds.map((build) => build.hfRepo)),
@@ -1682,18 +1703,17 @@ describe('visibleSystemOneCatalog', () => {
     }
   });
 
-  it('gates Clef-2 (35B-A3B) on >=32 GiB RAM (UD-Q6_K >=64 GiB) on darwin and >=32 GiB CUDA on win32/linux', () => {
+  it('gates Clef-2 (35B-A3B) on >=64 GiB RAM (UD-Q6_K) on darwin and >=32 GiB unified CUDA (NVFP4-MXFP8) on Spark', () => {
     const clef2Builds = (mem: number, platform: NodeJS.Platform, gpu?: CatalogGpuInfo) =>
       visibleSystemOneCatalog(mem, platform, gpu)
         .find((entry) => entry.label === 'Clef-2 (35B-A3B)')
         ?.builds.map((build) => build.id);
 
     expect(clef2Builds(24 * GIB, 'darwin')).toBeUndefined();
-    expect(clef2Builds(32 * GIB - 1, 'darwin')).toBeUndefined();
-    expect(clef2Builds(32 * GIB, 'darwin')).toEqual(['UD-Q4_K_XL']);
-    expect(clef2Builds(64 * GIB - 1, 'darwin')).toEqual(['UD-Q4_K_XL']);
-    expect(clef2Builds(64 * GIB, 'darwin')).toEqual(['UD-Q6_K', 'UD-Q4_K_XL']);
-    expect(clef2Builds(BIG_MAC, 'darwin')).toEqual(['UD-Q6_K', 'UD-Q4_K_XL']);
+    expect(clef2Builds(32 * GIB, 'darwin')).toBeUndefined();
+    expect(clef2Builds(64 * GIB - 1, 'darwin')).toBeUndefined();
+    expect(clef2Builds(64 * GIB, 'darwin')).toEqual(['UD-Q6_K']);
+    expect(clef2Builds(BIG_MAC, 'darwin')).toEqual(['UD-Q6_K']);
 
     for (const [platform, sparkGpu] of [
       ['linux', LINUX_SPARK_GPU],
@@ -1706,19 +1726,16 @@ describe('visibleSystemOneCatalog', () => {
         `${platform} 32 GiB RAM + 32 GiB unified CUDA`,
       ).toEqual(['NVFP4-MXFP8']);
       expect(clef2Builds(BIG_MAC, platform, sparkGpu), `${platform} Spark`).toEqual(['NVFP4-MXFP8']);
-      // Discrete CUDA (non-unified or unknown unified flag): offers only GGUF builds.
+      // Non-Spark CUDA, CPU-only, and unknown GPU are unsupported for Clef-2.
       expect(
         clef2Builds(32 * GIB, platform, { backend: 'cuda', totalMemoryBytes: 32 * GIB }),
         `${platform} 32 GiB RAM + 32 GiB CUDA`,
-      ).toEqual(['UD-Q4_K_XL']);
+      ).toBeUndefined();
       expect(
         clef2Builds(64 * GIB, platform, { backend: 'cuda', totalMemoryBytes: 32 * GIB }),
         `${platform} 64 GiB RAM + 32 GiB CUDA`,
-      ).toEqual(['UD-Q6_K', 'UD-Q4_K_XL']);
-      expect(clef2Builds(BIG_MAC, platform, DISCRETE_48G_GPU), `${platform} 48 GiB discrete CUDA`).toEqual([
-        'UD-Q6_K',
-        'UD-Q4_K_XL',
-      ]);
+      ).toBeUndefined();
+      expect(clef2Builds(BIG_MAC, platform, DISCRETE_48G_GPU), `${platform} 48 GiB discrete CUDA`).toBeUndefined();
       expect(clef2Builds(BIG_MAC, platform, DISCRETE_24G_GPU), `${platform} 24 GiB discrete CUDA`).toBeUndefined();
       expect(clef2Builds(BIG_MAC, platform, CPU_ONLY_128G), `${platform} CPU-only`).toBeUndefined();
       expect(clef2Builds(BIG_MAC, platform, undefined), `${platform} unknown GPU`).toBeUndefined();
@@ -1741,12 +1758,19 @@ describe('visibleSystemOneCatalog', () => {
           expect(updates, `${platform} ${build.hfRepo}`).toContain(build.hfRepo);
         }
       }
-      expect(catalogTargetForSlug('clef-2-gguf-ud-q6_k', platform)?.repo, platform).toBe('Brooooooklyn/Clef-2-GGUF');
-      expect(catalogTargetForSlug('clef-2-gguf', platform)?.repo, platform).toBe('Brooooooklyn/Clef-2-GGUF');
+    }
+    expect(catalogTargetForSlug('clef-2-gguf-ud-q6_k', 'darwin')?.repo).toBe('Brooooooklyn/Clef-2-GGUF');
+    expect(catalogTargetForSlug('clef-2-gguf', 'darwin')).toBeUndefined();
+    expect(catalogTargetForSlug('clairic-flash-gguf', 'darwin')).toBeUndefined();
+    expect(catalogTargetForSlug('clairic-gguf', 'darwin')).toBeUndefined();
+    for (const platform of ['win32', 'linux'] as const) {
+      expect(catalogTargetForSlug('clef-2-gguf-ud-q6_k', platform), platform).toBeUndefined();
+      expect(catalogTargetForSlug('clairic-flash-gguf-ud-q6_k', platform), platform).toBeUndefined();
+      expect(catalogTargetForSlug('clairic-gguf-ud-q6_k', platform), platform).toBeUndefined();
     }
   });
 
-  it('offers exclusively NVFP4-MXFP8 for Clairic Flash, Clairic, and Clef-2 on Spark, and GGUF elsewhere', () => {
+  it('offers UD-Q6_K on macOS, NVFP4-MXFP8 on Spark, and omits Clairic/Clef-2 on non-Spark CUDA/CPU hosts', () => {
     const sparkSystemOneBuilds = (mem: number, platform: NodeJS.Platform, gpu?: CatalogGpuInfo) => {
       const sysOne = visibleSystemOneCatalog(mem, platform, gpu);
       return {
@@ -1756,15 +1780,19 @@ describe('visibleSystemOneCatalog', () => {
       };
     };
 
-    // macOS: only GGUF; NVFP4-MXFP8 is absent from targets and updates.
+    // macOS: only UD-Q6_K GGUF with no redundant note; NVFP4-MXFP8 is absent from targets and updates.
     expect(sparkSystemOneBuilds(BIG_MAC, 'darwin')).toEqual({
-      flash: [['UD-Q4_K_XL', 'Brooooooklyn/Clairic-Flash-GGUF']],
-      full: [['UD-Q4_K_XL', 'Brooooooklyn/Clairic-GGUF']],
-      clef2: [
-        ['UD-Q6_K', 'Brooooooklyn/Clef-2-GGUF'],
-        ['UD-Q4_K_XL', 'Brooooooklyn/Clef-2-GGUF'],
-      ],
+      flash: [['UD-Q6_K', 'Brooooooklyn/Clairic-Flash-GGUF']],
+      full: [['UD-Q6_K', 'Brooooooklyn/Clairic-GGUF']],
+      clef2: [['UD-Q6_K', 'Brooooooklyn/Clef-2-GGUF']],
     });
+    for (const label of ['Clairic Flash (9B)', 'Clairic (27B)', 'Clef-2 (35B-A3B)']) {
+      const entry = visibleSystemOneCatalog(BIG_MAC, 'darwin').find((e) => e.label === label);
+      expect(
+        entry?.builds.map((b) => b.note),
+        `darwin ${label} note`,
+      ).toEqual([undefined]);
+    }
     expect(catalogTargetForSlug('clairic-flash-nvfp4-mxfp8', 'darwin')).toBeUndefined();
     expect(catalogTargetForSlug('clairic-nvfp4-mxfp8', 'darwin')).toBeUndefined();
     expect(catalogTargetForSlug('clef-2-nvfp4-mxfp8', 'darwin')).toBeUndefined();
@@ -1787,24 +1815,20 @@ describe('visibleSystemOneCatalog', () => {
           `${platform} ${label} note`,
         ).toEqual([undefined]);
       }
-      // Discrete CUDA (non-unified): ONLY GGUF is offered.
+      // Non-Spark CUDA, CPU-only, and unknown GPU: Clairic Flash, Clairic, and Clef-2 are omitted.
       expect(sparkSystemOneBuilds(BIG_MAC, platform, DISCRETE_48G_GPU), `${platform} discrete CUDA`).toEqual({
-        flash: [['UD-Q4_K_XL', 'Brooooooklyn/Clairic-Flash-GGUF']],
-        full: [['UD-Q4_K_XL', 'Brooooooklyn/Clairic-GGUF']],
-        clef2: [
-          ['UD-Q6_K', 'Brooooooklyn/Clef-2-GGUF'],
-          ['UD-Q4_K_XL', 'Brooooooklyn/Clef-2-GGUF'],
-        ],
+        flash: undefined,
+        full: undefined,
+        clef2: undefined,
       });
-      // CPU-only / unknown GPU: Clairic keeps UD-Q4_K_XL; Clef-2 requires >=32 GiB CUDA so it is absent.
       expect(sparkSystemOneBuilds(BIG_MAC, platform, CPU_ONLY_128G), `${platform} CPU-only`).toEqual({
-        flash: [['UD-Q4_K_XL', 'Brooooooklyn/Clairic-Flash-GGUF']],
-        full: [['UD-Q4_K_XL', 'Brooooooklyn/Clairic-GGUF']],
+        flash: undefined,
+        full: undefined,
         clef2: undefined,
       });
       expect(sparkSystemOneBuilds(BIG_MAC, platform, undefined), `${platform} unknown GPU`).toEqual({
-        flash: [['UD-Q4_K_XL', 'Brooooooklyn/Clairic-Flash-GGUF']],
-        full: [['UD-Q4_K_XL', 'Brooooooklyn/Clairic-GGUF']],
+        flash: undefined,
+        full: undefined,
         clef2: undefined,
       });
       // Downloader allowlist on win32/linux includes the Spark NVFP4-MXFP8 repos.

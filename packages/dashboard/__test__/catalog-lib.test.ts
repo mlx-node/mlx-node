@@ -250,35 +250,13 @@ describe('offeredOnHost', () => {
 
       const clef2Item = darwinItems.find((item) => item.label === 'Clef-2 (35B-A3B)')!;
       expect(clef2Item.builds.map((b) => [b.id, b.slug, b.minMemoryGb, b.minGpuMemoryGb])).toEqual([
-        ['UD-Q6_K', 'clef-2-gguf-ud-q6_k', 64, 32],
-        ['UD-Q4_K_XL', 'clef-2-gguf', undefined, 32],
+        ['UD-Q6_K', 'clef-2-gguf-ud-q6_k', 64, undefined],
       ]);
       expect(catalogItemForHost(clef2Item, host(24, 'darwin'))).toBeUndefined();
-      expect(catalogItemForHost(clef2Item, host(32, 'darwin'))?.builds.map((b) => b.id)).toEqual(['UD-Q4_K_XL']);
-      expect(catalogItemForHost(clef2Item, host(63, 'darwin'))?.builds.map((b) => b.id)).toEqual(['UD-Q4_K_XL']);
-      expect(catalogItemForHost(clef2Item, host(64, 'darwin'))?.builds.map((b) => b.id)).toEqual([
-        'UD-Q6_K',
-        'UD-Q4_K_XL',
-      ]);
+      expect(catalogItemForHost(clef2Item, host(32, 'darwin'))).toBeUndefined();
+      expect(catalogItemForHost(clef2Item, host(63, 'darwin'))).toBeUndefined();
+      expect(catalogItemForHost(clef2Item, host(64, 'darwin'))?.builds.map((b) => b.id)).toEqual(['UD-Q6_K']);
       expect(catalogItemForHost(clef2Item, host(128, 'darwin'))).toBe(clef2Item);
-      expect(
-        catalogItemForHost(
-          clef2Item,
-          host(32, 'linux', { backend: 'cuda', totalMemoryBytes: 32 * GIB, isUnifiedMemory: false }),
-        )?.builds.map((b) => b.id),
-      ).toEqual(['UD-Q4_K_XL']);
-      expect(
-        catalogItemForHost(
-          clef2Item,
-          host(64, 'linux', { backend: 'cuda', totalMemoryBytes: 32 * GIB, isUnifiedMemory: false }),
-        )?.builds.map((b) => b.id),
-      ).toEqual(['UD-Q6_K', 'UD-Q4_K_XL']);
-      expect(
-        catalogItemForHost(clef2Item, host(128, 'linux', { backend: 'cuda', totalMemoryBytes: 24 * GIB })),
-      ).toBeUndefined();
-      expect(
-        catalogItemForHost(clef2Item, host(128, 'linux', { backend: 'cpu', totalMemoryBytes: 128 * GIB })),
-      ).toBeUndefined();
       expect(catalogItemForHost(clef2Item, undefined)).toBeUndefined();
     } finally {
       rmSync(modelsDir, { recursive: true, force: true });
@@ -674,13 +652,17 @@ describe('catalogWithState filters platform-specific builds to match catalogTarg
           expect(flashNext, `${platform} keeps Qwen3.8-Flash-Next`).toBeDefined();
           expect(offeredOnHost(flashNext!, supportedHost), `${platform} flashNext`).toBe(true);
           // Clairic Flash (9B) and Clairic (27B): Spark-exclusive NVFP4-MXFP8 on unified CUDA,
-          // UD-Q4_K_XL only on discrete CUDA and CPU-only hosts.
+          // omitted on non-Spark discrete CUDA and CPU-only hosts.
           for (const [label, expectedRepo] of [
             ['Clairic Flash (9B)', 'Brooooooklyn/Clairic-Flash-NVFP4-MXFP8'],
             ['Clairic (27B)', 'Brooooooklyn/Clairic-NVFP4-MXFP8'],
           ] as const) {
             const clairicItem = items.find((item) => item.label === label);
             expect(clairicItem, `${platform} has ${label}`).toBeDefined();
+            expect(
+              clairicItem!.builds.map((b) => [b.id, b.hfRepo, b.unifiedCudaOnly]),
+              `${platform} ${label} builds`,
+            ).toEqual([['NVFP4-MXFP8', expectedRepo, true]]);
             const sparkClairic = catalogItemForHost(clairicItem!, {
               totalMemBytes: 128 * GIB,
               diskFreeBytes: null,
@@ -691,22 +673,6 @@ describe('catalogWithState filters platform-specific builds to match catalogTarg
               sparkClairic?.builds.map((b) => [b.id, b.hfRepo]),
               `${platform} Spark ${label}`,
             ).toEqual([['NVFP4-MXFP8', expectedRepo]]);
-            // Existing Spark GGUF install remains manageable alongside the NVFP4-MXFP8 recommendation.
-            const withExistingGguf = {
-              ...clairicItem!,
-              builds: clairicItem!.builds.map((b) => (b.id === 'UD-Q4_K_XL' ? { ...b, present: true } : b)),
-            };
-            const sparkUpgrade = catalogItemForHost(withExistingGguf, {
-              totalMemBytes: 128 * GIB,
-              diskFreeBytes: null,
-              platform,
-              gpu: { backend: 'cuda', totalMemoryBytes: 128 * GIB, isUnifiedMemory: true },
-            });
-            expect(
-              sparkUpgrade?.builds.map((b) => b.id),
-              `${platform} Spark upgrade ${label}`,
-            ).toEqual(['NVFP4-MXFP8', 'UD-Q4_K_XL']);
-            expect(modelPresent(sparkUpgrade!), `${platform} Spark upgrade present ${label}`).toBe(true);
             // Failed GPU probe retains an already-installed Spark NVFP4-MXFP8 build for management.
             const withInstalledSpark = {
               ...clairicItem!,
@@ -720,42 +686,36 @@ describe('catalogWithState filters platform-specific builds to match catalogTarg
             expect(
               probeFailed?.builds.map((b) => b.id),
               `${platform} GPU probe failed keeps present NVFP4-MXFP8 ${label}`,
-            ).toContain('NVFP4-MXFP8');
-            const discreteClairic = catalogItemForHost(clairicItem!, {
-              totalMemBytes: 128 * GIB,
-              diskFreeBytes: null,
-              platform,
-              gpu: { backend: 'cuda', totalMemoryBytes: 48 * GIB, isUnifiedMemory: false },
-            });
+            ).toEqual(['NVFP4-MXFP8']);
             expect(
-              discreteClairic?.builds.map((b) => b.id),
+              catalogItemForHost(clairicItem!, {
+                totalMemBytes: 128 * GIB,
+                diskFreeBytes: null,
+                platform,
+                gpu: { backend: 'cuda', totalMemoryBytes: 48 * GIB, isUnifiedMemory: false },
+              }),
               `${platform} discrete ${label}`,
-            ).toEqual(['UD-Q4_K_XL']);
-            const cpuClairic = catalogItemForHost(clairicItem!, {
-              totalMemBytes: 128 * GIB,
-              diskFreeBytes: null,
-              platform,
-              gpu: { backend: 'cpu', totalMemoryBytes: 128 * GIB },
-            });
+            ).toBeUndefined();
             expect(
-              cpuClairic?.builds.map((b) => b.id),
+              catalogItemForHost(clairicItem!, {
+                totalMemBytes: 128 * GIB,
+                diskFreeBytes: null,
+                platform,
+                gpu: { backend: 'cpu', totalMemoryBytes: 128 * GIB },
+              }),
               `${platform} CPU ${label}`,
-            ).toEqual(['UD-Q4_K_XL']);
+            ).toBeUndefined();
           }
 
-          // Clef-2 (35B-A3B): Spark-exclusive NVFP4-MXFP8 on unified CUDA, GGUF on discrete CUDA,
-          // retains already-present GGUF builds on Spark for upgrade management, and retains
-          // already-present NVFP4-MXFP8 on failed GPU probe while failing closed for fresh installs.
+          // Clef-2 (35B-A3B): Spark-exclusive NVFP4-MXFP8 on unified CUDA, omitted on non-Spark
+          // discrete CUDA and CPU-only hosts, and retains already-present NVFP4-MXFP8 on failed
+          // GPU probe while failing closed for fresh installs.
           const clef2Item = items.find((item) => item.label === 'Clef-2 (35B-A3B)')!;
           expect(clef2Item, `${platform} has Clef-2 (35B-A3B)`).toBeDefined();
           expect(
             clef2Item.builds.map((b) => [b.id, b.slug, b.unifiedCudaOnly]),
             `${platform} Clef-2 builds`,
-          ).toEqual([
-            ['UD-Q6_K', 'clef-2-gguf-ud-q6_k', undefined],
-            ['UD-Q4_K_XL', 'clef-2-gguf', undefined],
-            ['NVFP4-MXFP8', 'clef-2-nvfp4-mxfp8', true],
-          ]);
+          ).toEqual([['NVFP4-MXFP8', 'clef-2-nvfp4-mxfp8', true]]);
           const sparkClef2 = catalogItemForHost(clef2Item, {
             totalMemBytes: 128 * GIB,
             diskFreeBytes: null,
@@ -766,25 +726,7 @@ describe('catalogWithState filters platform-specific builds to match catalogTarg
             sparkClef2?.builds.map((b) => [b.id, b.hfRepo]),
             `${platform} Spark Clef-2`,
           ).toEqual([['NVFP4-MXFP8', 'Brooooooklyn/Clef-2-NVFP4-MXFP8']]);
-          // Existing Spark GGUF installs remain manageable alongside NVFP4-MXFP8.
-          for (const existingId of ['UD-Q4_K_XL', 'UD-Q6_K'] as const) {
-            const withExistingGguf = {
-              ...clef2Item,
-              builds: clef2Item.builds.map((b) => (b.id === existingId ? { ...b, present: true } : b)),
-            };
-            const sparkUpgrade = catalogItemForHost(withExistingGguf, {
-              totalMemBytes: 128 * GIB,
-              diskFreeBytes: null,
-              platform,
-              gpu: { backend: 'cuda', totalMemoryBytes: 128 * GIB, isUnifiedMemory: true },
-            });
-            expect(
-              sparkUpgrade?.builds.map((b) => b.id),
-              `${platform} Spark upgrade Clef-2 ${existingId}`,
-            ).toEqual(['NVFP4-MXFP8', existingId]);
-            expect(modelPresent(sparkUpgrade!), `${platform} Spark upgrade present Clef-2 ${existingId}`).toBe(true);
-          }
-          // Failed GPU probe retains already-present NVFP4-MXFP8 even though every Clef-2 build has minGpuMemoryGb.
+          // Failed GPU probe retains already-present NVFP4-MXFP8 even though Clef-2 has minGpuMemoryGb.
           const withInstalledClef2Spark = {
             ...clef2Item,
             builds: clef2Item.builds.map((b) => (b.id === 'NVFP4-MXFP8' ? { ...b, present: true } : b)),
@@ -797,7 +739,7 @@ describe('catalogWithState filters platform-specific builds to match catalogTarg
             })?.builds.map((b) => b.id),
             `${platform} GPU probe failed keeps present Clef-2 NVFP4-MXFP8`,
           ).toEqual(['NVFP4-MXFP8']);
-          // Fresh install still fails closed when GPU probe fails, on CPU-only, or on <32 GiB CUDA.
+          // Fresh install still fails closed when GPU probe fails, on CPU-only, or on non-Spark discrete CUDA.
           expect(
             catalogItemForHost(clef2Item, { totalMemBytes: 128 * GIB, diskFreeBytes: null, platform }),
             `${platform} GPU probe failed fresh Clef-2`,
@@ -811,16 +753,15 @@ describe('catalogWithState filters platform-specific builds to match catalogTarg
             }),
             `${platform} CPU-only Clef-2`,
           ).toBeUndefined();
-          // Discrete CUDA (>=32 GiB, non-unified): only GGUF builds are offered.
           expect(
             catalogItemForHost(clef2Item, {
               totalMemBytes: 128 * GIB,
               diskFreeBytes: null,
               platform,
               gpu: { backend: 'cuda', totalMemoryBytes: 48 * GIB, isUnifiedMemory: false },
-            })?.builds.map((b) => b.id),
+            }),
             `${platform} discrete Clef-2`,
-          ).toEqual(['UD-Q6_K', 'UD-Q4_K_XL']);
+          ).toBeUndefined();
         }
         expect(offeredOnHost(hy4, supportedHost), `${platform} supported`).toBe(true);
         if (platform !== 'darwin') {
@@ -1082,6 +1023,129 @@ describe('catalogWithState filters platform-specific builds to match catalogTarg
         );
         expect(recommendedCatalogMeta(flashNextModel, platform)?.recommended, `${platform} flash rec`).toBe(true);
       }
+    } finally {
+      rmSync(modelsDir, { recursive: true, force: true });
+    }
+  });
+
+  it('prevents retired UD-Q4_K_XL installs from spoofing, blocking, or being silently replaced by UD-Q6_K', () => {
+    const modelsDir = mkdtempSync(join(tmpdir(), 'mlx-dashboard-retired-q4-'));
+    try {
+      const shaOld = 'a'.repeat(40);
+      const shaNew = 'b'.repeat(40);
+
+      // 1. Pre-change Clef-2 UD-Q4_K_XL install in `clef-2-gguf` while `clef-2-gguf-ud-q6_k` is absent.
+      const clef2Q4Dir = join(modelsDir, 'clef-2-gguf');
+      mkdirSync(join(clef2Q4Dir, 'UD-Q4_K_XL'), { recursive: true });
+      writeFileSync(join(clef2Q4Dir, 'config.json'), JSON.stringify({ model_type: 'qwen4_moe' }));
+      writeFileSync(join(clef2Q4Dir, 'UD-Q4_K_XL', 'Clef-2-UD-Q4_K_XL-00001-of-00002.gguf'), 'q4-1');
+      writeFileSync(join(clef2Q4Dir, 'UD-Q4_K_XL', 'Clef-2-UD-Q4_K_XL-00002-of-00002.gguf'), 'q4-2');
+      writeFileSync(
+        join(clef2Q4Dir, DOWNLOAD_COMPLETE_MARKER),
+        JSON.stringify({
+          repo: 'Brooooooklyn/Clef-2-GGUF',
+          revision: shaOld,
+          completedAt: '2026-12-13T00:00:00.000Z',
+          files: [
+            'config.json',
+            'UD-Q4_K_XL/Clef-2-UD-Q4_K_XL-00001-of-00002.gguf',
+            'UD-Q4_K_XL/Clef-2-UD-Q4_K_XL-00002-of-00002.gguf',
+          ],
+        }),
+      );
+
+      // 2. Pre-change Clairic & Clairic Flash UD-Q4_K_XL installs in `clairic-gguf` / `clairic-flash-gguf`.
+      for (const [folder, weight, repo, assetsRepo] of [
+        [
+          'clairic-flash-gguf',
+          'Clairic-Flash-UD-Q4_K_XL.gguf',
+          'Brooooooklyn/Clairic-Flash-GGUF',
+          'Cloudflare/clairic-flash',
+        ],
+        ['clairic-gguf', 'Clairic-UD-Q4_K_XL.gguf', 'Brooooooklyn/Clairic-GGUF', 'Cloudflare/clairic'],
+      ] as const) {
+        const dir = join(modelsDir, folder);
+        mkdirSync(dir, { recursive: true });
+        writeFileSync(join(dir, 'config.json'), JSON.stringify({ model_type: 'qwen3_5' }));
+        writeFileSync(join(dir, weight), 'q4-weights');
+        writeFileSync(join(dir, 'clair_head_config.json'), '{}');
+        writeFileSync(join(dir, 'clair_head.safetensors'), 'head');
+        writeFileSync(
+          join(dir, DOWNLOAD_COMPLETE_MARKER),
+          JSON.stringify({
+            repo,
+            revision: shaOld,
+            assetsRepo,
+            assetsRevision: shaOld,
+            completedAt: '2026-12-13T00:00:00.000Z',
+            files: ['config.json', weight, 'clair_head_config.json', 'clair_head.safetensors'],
+          }),
+        );
+      }
+
+      const darwinItems = catalogWithState(modelsDir, 'darwin');
+      const remotes = new Map<string, string | null>([
+        ['Brooooooklyn/Clef-2-GGUF', shaOld],
+        ['Brooooooklyn/Clairic-Flash-GGUF', shaOld],
+        ['Brooooooklyn/Clairic-GGUF', shaOld],
+        // Even if only the tokenizer assetsRepo advances, retired Q4 installs must never trigger a Q6 Update.
+        ['Cloudflare/clairic-flash', shaNew],
+        ['Cloudflare/clairic', shaNew],
+      ]);
+
+      for (const [label, expectedSlug] of [
+        ['Clef-2 (35B-A3B)', 'clef-2-gguf-ud-q6_k'],
+        ['Clairic Flash (9B)', 'clairic-flash-gguf-ud-q6_k'],
+        ['Clairic (27B)', 'clairic-gguf-ud-q6_k'],
+      ] as const) {
+        const build = darwinItems.find((item) => item.label === label)!.builds[0]!;
+        expect(build.id, label).toBe('UD-Q6_K');
+        expect(build.slug, label).toBe(expectedSlug);
+        expect(build.present, `${label} present`).toBe(false);
+        expect(build.installed, `${label} installed`).toBe(false);
+        expect(build.heldBy, `${label} heldBy`).toBeNull();
+        expect(build.blockedByForeignDir, `${label} blocked`).toBe(false);
+        expect(hasUpdate(build, remotes), `${label} hasUpdate`).toBe(false);
+      }
+
+      // 3. A retired UD-Q4_K_XL weight placed directly at the UD-Q6_K slug is flagged as heldBy and never spoofed.
+      const hijacked = join(modelsDir, 'clairic-gguf-ud-q6_k');
+      mkdirSync(hijacked, { recursive: true });
+      writeFileSync(join(hijacked, 'config.json'), JSON.stringify({ model_type: 'qwen3_5' }));
+      writeFileSync(join(hijacked, 'Clairic-UD-Q4_K_XL.gguf'), 'q4-weights');
+      writeFileSync(join(hijacked, 'clair_head_config.json'), '{}');
+      writeFileSync(join(hijacked, 'clair_head.safetensors'), 'head');
+      const hijackedBuild = catalogWithState(modelsDir, 'darwin').find((item) => item.label === 'Clairic (27B)')!
+        .builds[0]!;
+      expect(hijackedBuild.present).toBe(false);
+      expect(hijackedBuild.installed).toBe(false);
+      expect(hijackedBuild.heldBy).toBe('UD-Q4_K_XL');
+      expect(heldByOtherBuild(modelsDir, 'clairic-gguf-ud-q6_k', 'darwin')).toBe('UD-Q4_K_XL');
+
+      // 4. A different checkpoint (with a CLI download marker from another repo) at `clef-2-gguf-ud-q6_k`
+      // must keep strict multi-quant protection (`heldBy: 'another model'`), never appearing installed or updatable.
+      const foreignClef2 = join(modelsDir, 'clef-2-gguf-ud-q6_k');
+      mkdirSync(foreignClef2, { recursive: true });
+      writeFileSync(join(foreignClef2, 'config.json'), JSON.stringify({ model_type: 'qwen3' }));
+      writeFileSync(join(foreignClef2, 'model.safetensors'), 'other-weights');
+      writeFileSync(
+        join(foreignClef2, DOWNLOAD_COMPLETE_MARKER),
+        JSON.stringify({
+          repo: 'someone/other-model',
+          revision: shaOld,
+          completedAt: '2026-12-13T00:00:00.000Z',
+          files: ['config.json', 'model.safetensors'],
+          scope: 'full',
+        }),
+      );
+      const foreignClef2Build = catalogWithState(modelsDir, 'darwin').find((item) => item.label === 'Clef-2 (35B-A3B)')!
+        .builds[0]!;
+      expect(foreignClef2Build.present).toBe(false);
+      expect(foreignClef2Build.installed).toBe(false);
+      expect(foreignClef2Build.heldBy).toBe('another model');
+      expect(heldByOtherBuild(modelsDir, 'clef-2-gguf-ud-q6_k', 'darwin')).toBe('another model');
+      expect(catalogActionState(foreignClef2Build, { job: undefined, updateAvailable: true })).toBe('held');
+      expect(hasUpdate(foreignClef2Build, new Map([['Brooooooklyn/Clef-2-GGUF', shaNew]]))).toBe(false);
     } finally {
       rmSync(modelsDir, { recursive: true, force: true });
     }

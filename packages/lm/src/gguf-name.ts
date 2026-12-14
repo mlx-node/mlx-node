@@ -160,8 +160,8 @@ const QWEN35_IQ_TAGS: readonly string[] = [
   'IQ4_XS',
   'IQ4_NL',
 ];
-/** `Q<digits><suffix>` targets, upper case: `Q4_K_XL`, `Q2_K_M`. */
-const QWEN35_K_SUFFIXES: readonly string[] = ['_K_XL', '_K_M'];
+/** `Q<digits><suffix>` targets, upper case: `Q4_K_XL`, `Q2_K_M`, `Q6_K`. */
+const QWEN35_K_SUFFIXES: readonly string[] = ['_K_XL', '_K_M', '_K'];
 
 /** True when a tag may start at `start`: the name start, or a separator before it. */
 function tagStartsAt(base: string, start: number): boolean {
@@ -182,13 +182,13 @@ function kQuantTagLength(upper: string): number {
 
 /**
  * The Qwen3.5/Qwen3.8 discovery filter admits the Unsloth Dynamic target names
- * users download: `Q*_K_XL` / `Q*_K_M` (`UD-Q2_K_XL` included) and the `UD-IQ*`
- * mixes in {@link QWEN35_IQ_TAGS}. Every ggml tensor type those mixes draw on
- * is importable (Q2_K..Q6_K, IQ4_NL, IQ4_XS, IQ3_S, the IQ1 / IQ2 / IQ3_XXS grid
- * formats, Q8_0, F32); only the per-tensor selection differs. Other variants
- * (`Q4_0`, `Q*_K_S`), split names, and companion artifacts such as
- * imatrix/mmproj/draft stay excluded. Gemma4 and Muse accept all supported
- * tensor formats, including Q4_0 QAT checkpoints.
+ * users download: `Q*_K_XL` / `Q*_K_M` / `Q*_K` (`UD-Q2_K_XL`, `UD-Q6_K`
+ * included) and the `UD-IQ*` mixes in {@link QWEN35_IQ_TAGS}. Every ggml tensor
+ * type those mixes draw on is importable (Q2_K..Q6_K, IQ4_NL, IQ4_XS, IQ3_S,
+ * the IQ1 / IQ2 / IQ3_XXS grid formats, Q8_0, F32); only the per-tensor
+ * selection differs. Other variants (`Q4_0`, `Q*_K_S`), split names, and
+ * companion artifacts such as imatrix/mmproj/draft stay excluded. Gemma4 and
+ * Muse accept all supported tensor formats, including Q4_0 QAT checkpoints.
  */
 export function isQwen35XlGgufName(name: string): boolean {
   const base = withoutGgufExtension(name);

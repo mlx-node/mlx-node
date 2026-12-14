@@ -2902,8 +2902,8 @@ function writeCatalogLink(home: string): void {
  * the GGUF for its size; the fixture is for the idle card.
  */
 export const CATALOG_UPDATE = {
-  slug: 'clairic-flash-gguf',
-  weights: 'Clairic-Flash-UD-Q4_K_XL.gguf',
+  slug: 'clairic-flash-gguf-ud-q6_k',
+  weights: 'Clairic-Flash-UD-Q6_K.gguf',
   weightsBytes: 4 * MIB,
   head: 'clair_head.safetensors',
   headBytes: MIB,
@@ -2931,12 +2931,12 @@ function writeCatalogUpdate(home: string): void {
  */
 export const CATALOG_LOCATED = {
   repo: 'Brooooooklyn/Clairic-GGUF',
-  slug: 'clairic-gguf',
+  slug: 'clairic-gguf-ud-q6_k',
   /** Under the fixture home: the folder the harness's Locate dialog answers with. */
   picked: 'lmstudio/models',
   source: 'lmstudio/models/Brooooooklyn/Clairic-GGUF',
-  weights: ['Clairic-UD-Q4_K_XL.gguf', 'mmproj-BF16.gguf', 'clair_head.safetensors'],
-  weightsBytes: [18 * GIB, 876 * MIB, 24 * MIB],
+  weights: ['Clairic-UD-Q6_K.gguf', 'mmproj-BF16.gguf', 'clair_head.safetensors'],
+  weightsBytes: [22 * GIB, 876 * MIB, 24 * MIB],
   small: ['config.json', 'clair_head_config.json', 'preprocessor_config.json'],
   assetsRepo: 'Cloudflare/clairic',
 } as const;
