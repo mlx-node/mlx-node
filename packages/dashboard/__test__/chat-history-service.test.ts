@@ -2133,4 +2133,89 @@ describe('Browser screenshot sidecar lifecycle', () => {
       await fake.close();
     }
   }, 30_000);
+
+  it('Chat: timed-out fork (agent-slow) preserves screenshots even when source is deleted before late reply lands', async () => {
+    const gateDir = mkdtempSync(join(tmpdir(), 'mlx-fork-shot-gate-'));
+    const go = join(gateDir, 'go');
+    const fake = fakeService('chat-basic', {
+      timings: { forkMs: 300 },
+      mutate: (scenario) => {
+        scenario.prompts = [
+          {
+            match: 'shot-one',
+            steps: [
+              { tool: { id: 'call_early', toolName: 'use_tool', output: 'shot 1' } },
+              { text: 'One.' },
+              { end: { stopReason: 'end_turn' } },
+            ],
+          },
+        ];
+        scenario.fork = { holdReplyOn: go };
+      },
+    });
+    try {
+      const { conversation } = await fake.service.create({ mode: 'chat', text: 'shot-one' });
+      const id = conversation.id;
+      const w = watch(fake.service, id);
+      await idle(w, 1);
+
+      writeBrowserShot(fake.paths.browserShots, id, 'call_early', {
+        mimeType: 'image/jpeg',
+        data: JPEG_1.toString('base64'),
+      });
+
+      // Fork hits soft deadline (`agent-slow`) after agent copied session files on disk, snapshotting screenshots.
+      expect(await refusal(fake.service.fork(id))).toMatchObject({ reason: 'agent-slow' });
+      expect(readdirSync(fake.paths.browserShots).some((name) => name.startsWith('.fork-snap-'))).toBe(true);
+
+      // User deletes the original conversation BEFORE the late fork reply arrives!
+      w.off();
+      await fake.service.delete(id);
+      expect(existsSync(join(fake.paths.browserShots, id))).toBe(false);
+
+      // Late fork reply lands: screenshots are copied from the snapshot and the snapshot folder is cleaned up.
+      writeFileSync(go, '');
+      const copyId = [...fake.reader.scan().sessions.keys()].find((sid) => sid !== id)!;
+      expect(copyId).toBeDefined();
+      await until(() => statBrowserShot(fake.paths.browserShots, copyId, 'call_early') === JPEG_1.length, 8_000);
+      expect(readBrowserShot(fake.paths.browserShots, copyId, 'call_early')).toEqual(JPEG_1);
+      await until(() => !readdirSync(fake.paths.browserShots).some((name) => name.startsWith('.fork-snap-')), 5_000);
+    } finally {
+      await fake.close();
+      rmSync(gateDir, { recursive: true, force: true });
+    }
+  }, 30_000);
+
+  it('Chat: timed-out fork that later fails cleans up its screenshot snapshot via onForkFailed', async () => {
+    const gateDir = mkdtempSync(join(tmpdir(), 'mlx-fork-shot-fail-'));
+    const go = join(gateDir, 'go');
+    const fake = fakeService('chat-basic', {
+      timings: { forkMs: 300 },
+      mutate: (scenario) => {
+        scenario.fork = { holdOn: go, rpcError: true };
+      },
+    });
+    try {
+      const { conversation } = await fake.service.create({ mode: 'chat', text: 'shot-one' });
+      const id = conversation.id;
+      const w = watch(fake.service, id);
+      await idle(w, 1);
+
+      writeBrowserShot(fake.paths.browserShots, id, 'call_early', {
+        mimeType: 'image/jpeg',
+        data: JPEG_1.toString('base64'),
+      });
+
+      expect(await refusal(fake.service.fork(id))).toMatchObject({ reason: 'agent-slow' });
+      expect(readdirSync(fake.paths.browserShots).some((name) => name.startsWith('.fork-snap-'))).toBe(true);
+
+      writeFileSync(go, '');
+      await until(() => !readdirSync(fake.paths.browserShots).some((name) => name.startsWith('.fork-snap-')), 5_000);
+      expect(readBrowserShot(fake.paths.browserShots, id, 'call_early')).toEqual(JPEG_1);
+      w.off();
+    } finally {
+      await fake.close();
+      rmSync(gateDir, { recursive: true, force: true });
+    }
+  }, 30_000);
 });

@@ -1476,6 +1476,7 @@ async function fork(id, params) {
       }),
     );
   }
+  if (typeof f.holdReplyOn === 'string') while (!existsSync(f.holdReplyOn)) await sleep(10);
   reply(id, {
     newSessionId: newId,
     chatMessagesCopied: 0,

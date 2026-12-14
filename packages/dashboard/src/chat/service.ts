@@ -93,6 +93,8 @@ import {
   listBrowserShotFiles,
   markBrowserShotsDeleting,
   pruneBrowserShots,
+  removeBrowserShotSnapshot,
+  snapshotBrowserShots,
   statBrowserShot,
   sweepDeletingBrowserShots,
   unmarkBrowserShotsDeleting,
@@ -651,6 +653,8 @@ export class ChatService {
   private readonly opening = new Map<string, number>();
   /** The folders of forks past their soft deadline, by origin: held until the late copy landed. */
   private readonly lateForkFolders = new Map<string, string[]>();
+  /** Screenshot snapshot folder names for forks past their soft deadline, FIFO by origin (null when none existed). */
+  private readonly lateForkSnapshots = new Map<string, Array<string | null>>();
   /** Read once at start; a failed read is no ends. */
   private readonly appEnds: Promise<readonly AppEnd[]>;
   /** The app-wide Work settings: read once at start, then each save. */
@@ -2288,6 +2292,9 @@ export class ChatService {
       } catch (error) {
         if (!(error instanceof AgentHostError)) throw error;
         if (error.code === 'agent-slow') {
+          // Snapshot screenshots before releasing the source hold so a rewind/delete before late reply keeps them.
+          const snap = snapshotBrowserShots(this.opts.paths.browserShots, id);
+          this.lateForkSnapshots.set(id, [...(this.lateForkSnapshots.get(id) ?? []), snap]);
           // Held until the late copy lands (`lateFork`); a late reply that names no copy keeps it for the app run.
           if (cwd !== undefined) {
             this.lateForkFolders.set(id, [...(this.lateForkFolders.get(id) ?? []), cwd]);
@@ -2330,6 +2337,7 @@ export class ChatService {
     copy: string,
     cwd: string | undefined,
     thinking: ThinkingLevel | undefined,
+    shotSnapshot?: string,
   ): Promise<void> {
     this.forking.add(copy);
     this.holdForkSource(sourceId);
@@ -2354,7 +2362,7 @@ export class ChatService {
       };
       // Fail closed: never copy unfiltered screenshots when the forked transcript cannot be read.
       if (keepIds !== null && keepIds.size > 0) {
-        const copied = await this.copyForkShots(sourceId, copy, keepIds, copyAlive);
+        const copied = await this.copyForkShots(shotSnapshot ?? sourceId, copy, keepIds, copyAlive);
         if (!copied) {
           if (mode === 'work') this.workDirs.delete(copy);
           else this.chatDirs.delete(copy);
@@ -2382,6 +2390,7 @@ export class ChatService {
       if (thinking !== undefined) await this.composerStore.setThinking(copy, thinking).catch(() => {});
       this.emitHost({ type: 'conversations-changed' });
     } finally {
+      if (shotSnapshot !== undefined) removeBrowserShotSnapshot(this.opts.paths.browserShots, shotSnapshot);
       this.releaseForkSource(sourceId);
       this.forking.delete(copy);
     }
@@ -2396,6 +2405,14 @@ export class ChatService {
     return copyBrowserShotsAsync(this.opts.paths.browserShots, sourceId, copy, keepIds, copyAlive);
   }
 
+  private popLateForkSnapshot(from: string): string | null {
+    const snaps = this.lateForkSnapshots.get(from);
+    if (snaps === undefined) return null;
+    const snap = snaps.shift() ?? null;
+    if (snaps.length === 0) this.lateForkSnapshots.delete(from);
+    return snap;
+  }
+
   /**
    * A fork's reply that came after its soft deadline: the copy lands as an answered fork's does, in the folder the fork
    * held (the original may be gone), which it lets go once the copy is in the index.
@@ -2404,15 +2421,24 @@ export class ChatService {
     const held = this.lateForkFolders.get(from) ?? [];
     const folder = held.shift();
     if (held.length === 0) this.lateForkFolders.delete(from);
-    if (this.closed) return;
+    const snap = this.popLateForkSnapshot(from);
+    if (this.closed) {
+      if (snap !== null) removeBrowserShotSnapshot(this.opts.paths.browserShots, snap);
+      return;
+    }
     const original = this.conversations.get(from)?.info;
     const cwd = mode === 'work' ? (folder ?? original?.cwd ?? undefined) : undefined;
-    void this.forkLanded(mode, from, copy, cwd, original?.thinking)
+    void this.forkLanded(mode, from, copy, cwd, original?.thinking, snap ?? undefined)
       .catch(() => {})
       .then(() => {
         void this.drainQueue(from, false);
         if (folder !== undefined) this.release(folder);
       });
+  }
+
+  private lateForkFailed(from: string): void {
+    const snap = this.popLateForkSnapshot(from);
+    if (snap !== null) removeBrowserShotSnapshot(this.opts.paths.browserShots, snap);
   }
 
   /**
@@ -3694,6 +3720,12 @@ export class ChatService {
     for (const conversation of this.conversations.values()) conversation.flush();
     this.livePictures.clear();
     this.shotSizes.clear();
+    for (const snaps of this.lateForkSnapshots.values()) {
+      for (const snap of snaps) {
+        if (snap !== null) removeBrowserShotSnapshot(this.opts.paths.browserShots, snap);
+      }
+    }
+    this.lateForkSnapshots.clear();
     this.hostSinks.clear();
     await this.windowsWrite;
     await this.composerStore.settled();
@@ -4410,6 +4442,7 @@ export class ChatService {
       onSessionReady: (id) => void this.sessionReady(id),
       onCommands: (id, commands) => conv(id)?.commandsChanged(commands),
       onForkLanded: (from, copy) => this.lateFork(mode, from, copy),
+      onForkFailed: (from) => this.lateForkFailed(from),
       onModeAllowed: (id, mark) => this.modeAllowed(id, mark),
       onModeMarked: (id, mark) => this.modeMarked(id, mark),
       onModeWithdrawn: (id, mark) => this.modeWithdrawn(id, mark),

@@ -707,6 +707,8 @@ export interface AgentHostListener {
   onCommands?(sessionId: string, commands: CommandView[] | null): void;
   /** A fork whose reply came after its soft deadline made `copyId` of `sessionId`. */
   onForkLanded?(sessionId: string, copyId: string): void;
+  /** A fork whose reply missed its soft deadline later settled without producing a copy (error or exit). */
+  onForkFailed?(sessionId: string): void;
   /**
    * Work: Auto or Bypass allows this call. The history line is written before the agent gets the answer; false (not
    * written) asks the mode again, and the request is decided under it.
@@ -3231,8 +3233,11 @@ export class AgentHost {
             (late) => {
               const landed = readForkResult(late);
               if (landed !== null && !this.closed) this.opts.listener?.onForkLanded?.(sessionId, landed.sessionId);
+              else if (!this.closed) this.opts.listener?.onForkFailed?.(sessionId);
             },
-            () => {},
+            () => {
+              if (!this.closed) this.opts.listener?.onForkFailed?.(sessionId);
+            },
           );
           throw new AgentHostError('agent-slow');
         }

@@ -13,6 +13,7 @@ import {
   closeSync,
   constants,
   fstatSync,
+  linkSync,
   lstatSync,
   mkdirSync,
   openSync,
@@ -37,6 +38,7 @@ export type DeletingShotState = 'live' | 'deleted' | 'unknown';
 
 const ALLOWED_MIME_TYPES: ReadonlySet<string> = new Set(['image/jpeg', 'image/png', 'image/webp', 'image/gif']);
 const DELETING_PREFIX = '.deleting-';
+const FORK_SNAP_PREFIX = '.fork-snap-';
 const WIN_RENAME_RETRY_DELAYS_MS = [10, 25, 50, 100];
 
 /** Single safe path component matching `assertSessionIdShape` (non-empty, not dot-prefixed, no `/`, `\`, or NUL). */
@@ -44,6 +46,15 @@ function isSafeConvId(conv: string): boolean {
   if (conv === '' || conv.startsWith('.')) return false;
   for (let i = 0; i < conv.length; i++) {
     const code = conv.charCodeAt(i);
+    if (code === 0x2f || code === 0x5c || code === 0x00) return false;
+  }
+  return true;
+}
+
+function isForkSnapshotName(name: string): boolean {
+  if (!name.startsWith(FORK_SNAP_PREFIX) || name.length <= FORK_SNAP_PREFIX.length) return false;
+  for (let i = 0; i < name.length; i++) {
+    const code = name.charCodeAt(i);
     if (code === 0x2f || code === 0x5c || code === 0x00) return false;
   }
   return true;
@@ -367,6 +378,10 @@ export function sweepDeletingBrowserShots(dir: string, classify?: (conv: string)
     return;
   }
   for (const entry of entries) {
+    if (entry.name.startsWith(FORK_SNAP_PREFIX) && isForkSnapshotName(entry.name)) {
+      removeBrowserShotSnapshot(dir, entry.name);
+      continue;
+    }
     if (!entry.name.startsWith(DELETING_PREFIX)) continue;
     if (entry.isSymbolicLink() || !entry.isFile()) continue;
     const conv = entry.name.slice(DELETING_PREFIX.length);
@@ -374,6 +389,66 @@ export function sweepDeletingBrowserShots(dir: string, classify?: (conv: string)
     const state = classify?.(conv) ?? 'deleted';
     if (state === 'live') unmarkBrowserShotsDeleting(dir, conv);
     else if (state === 'deleted') finishBrowserShotsDelete(dir, conv);
+  }
+}
+
+/**
+ * Synchronously snapshots regular non-symlink `.jpg` sidecars of `sourceConv` into a private `.fork-snap-<uuid>`
+ * folder (using same-directory hard links with atomic-copy fallback) so a timed-out fork (`agent-slow`) keeps access
+ * to its source screenshots even if the user rewinds or deletes `sourceConv` before the late reply lands.
+ */
+export function snapshotBrowserShots(dir: string, sourceConv: string): string | null {
+  if (!isSafeConvId(sourceConv) || !isRealDir(dir)) return null;
+  const srcDir = join(dir, sourceConv);
+  if (!isRealDir(srcDir)) return null;
+  let entries;
+  try {
+    entries = readdirSync(srcDir, { withFileTypes: true });
+  } catch {
+    return null;
+  }
+  const snapName = `${FORK_SNAP_PREFIX}${randomUUID()}`;
+  const snapDir = join(dir, snapName);
+  let snapReady = false;
+  let count = 0;
+  for (const entry of entries) {
+    if (!entry.name.endsWith('.jpg')) continue;
+    const srcPath = join(srcDir, entry.name);
+    const st = lstatOrNull(srcPath);
+    if (st === null || !st.isFile() || st.isSymbolicLink() || st.size <= 0 || st.size > MAX_BROWSER_SHOT_BYTES) {
+      continue;
+    }
+    if (!snapReady) {
+      if (!ensurePrivateDir(snapDir)) return null;
+      snapReady = true;
+    }
+    const dstPath = join(snapDir, entry.name);
+    try {
+      linkSync(srcPath, dstPath);
+      count += 1;
+    } catch {
+      const read = readRegularBounded(srcPath);
+      if (read.ok && writeBufferAtomic(snapDir, entry.name, read.bytes)) count += 1;
+    }
+  }
+  if (count === 0) {
+    if (snapReady) removeBrowserShotSnapshot(dir, snapName);
+    return null;
+  }
+  return snapName;
+}
+
+/** Removes a `.fork-snap-<uuid>` directory created by {@link snapshotBrowserShots}. */
+export function removeBrowserShotSnapshot(dir: string, snapName: string): void {
+  if (!isForkSnapshotName(snapName) || !isRealDir(dir)) return;
+  const snapDir = join(dir, snapName);
+  const st = lstatOrNull(snapDir);
+  if (st === null) return;
+  try {
+    if (st.isSymbolicLink()) unlinkSync(snapDir);
+    else rmSync(snapDir, { recursive: true, force: true });
+  } catch {
+    // Best effort cleanup; next startup sweeps leftover `.fork-snap-*` folders.
   }
 }
 
@@ -575,7 +650,9 @@ export async function copyBrowserShotsAsync(
   keepCallIds?: ReadonlySet<string>,
   shouldContinue?: () => boolean | Promise<boolean>,
 ): Promise<boolean> {
-  if (!isSafeConvId(fromConv) || !isSafeConvId(toConv) || fromConv === toConv) return true;
+  if ((!isSafeConvId(fromConv) && !isForkSnapshotName(fromConv)) || !isSafeConvId(toConv) || fromConv === toConv) {
+    return true;
+  }
   if (!(await isRealDirAsync(dir))) return true;
   const srcDir = join(dir, fromConv);
   if (!(await isRealDirAsync(srcDir))) return true;
