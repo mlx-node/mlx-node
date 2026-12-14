@@ -90,7 +90,13 @@ describe('makeSwapController', () => {
 
     const calls = reg.registerAny.mock.calls as Array<[string, unknown, { identity?: unknown }]>;
     const target = calls.find(([name]) => name === 'b');
-    expect(target?.[2].identity).toEqual({ modelId: 'b', modelType: 'qwen3_5', contextWindow: 262144 });
+    expect(target?.[2].identity).toEqual({
+      modelId: 'b',
+      modelType: 'qwen3_5',
+      contextWindow: 262144,
+      variant: 'MLX',
+      format: 'mlx',
+    });
     const alias = calls.find(([name]) => name === 'claude-haiku-4-5');
     expect(alias).toBeDefined();
     expect(alias?.[2].identity).toBeUndefined();
