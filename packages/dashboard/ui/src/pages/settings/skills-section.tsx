@@ -72,7 +72,7 @@ function managedSkillKey(skill: SkillListItem): string | null {
   return skill.managed ? (skill.dirName ?? skill.name) : null;
 }
 
-function SkillRow(props: {
+export function SkillRow(props: {
   skill: SkillListItem;
   managedKey: string | null;
   scope: SkillScope;

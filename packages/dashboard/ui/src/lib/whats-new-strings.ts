@@ -52,44 +52,46 @@ export const WHATS_NEW = {
     remoteModel: 'Qwen4-35B-A3B',
     remoteAsk: 'Review this diff',
     remoteAnswer: 'The change moves the retry into one helper and keeps the old timeout.',
-    trailsHost: 'hike.example',
-    trailsSite: 'Town trails',
-    trailsTitle: 'Walks near town',
-    trailsLink: 'Trail status',
-    trailsField: 'Search',
-    /** What the agent types; the page shows the trails whose names start with it. */
-    trailsFind: 'lake',
-    trails: [
-      { name: 'Lake loop', open: true },
-      { name: 'Old mill walk', open: true },
-      { name: 'Ridge path', open: false },
-    ],
-    trailOpen: 'Open',
-    trailClosed: 'Closed',
-    trailsAsk: 'Is the Lake loop trail open today?',
-    trailsAnswer: 'Yes, the Lake loop is open today.',
-    harborHost: 'harbor.example',
-    harborTitle: 'Harbor',
-    harborUser: 'mia@example.com',
-    harborVault: 'Personal',
-    harborSignIn: 'Sign in to Harbor',
-    harborEmail: 'Email',
-    harborPassword: 'Password',
-    harborSubmit: 'Sign in',
-    harborWelcome: 'Welcome back, Mia',
-    engineState: 'Engine {state}',
-    connectedEngine: 'Connected · Engine',
-    installsTo: 'Install downloads to {host}.',
-    model: {
-      label: 'Inkling-2-Mini',
-      description: 'Looped MoE with vision and DFlash2 draft, 1M context',
-      build: {
-        id: 'UD-Q4_K_XL',
-        hfRepo: 'unsloth/Inkling-2-Mini-GGUF',
-        sizeGb: 18.7,
-        source: 'Unsloth GGUF',
-        slug: 'inkling-2-mini-gguf',
+    /** What the person types in the install dialog's GitHub / Git tab; the plan names its source by it. */
+    skillsRepo: 'acme/agent-skills',
+    skillsSha: '4f9c2e1a7b3d5c8e9f0a1b2c3d4e5f6a7b8c9d0e',
+    skillsTarget: '~/.mlx-agent/skills',
+    skillHave: { name: 'commit-message', description: 'Write a commit message.' },
+    /** The repository's skills: each file is [path, bytes, a helper script]. */
+    skillsNew: [
+      {
+        name: 'pdf-forms',
+        description: 'Fill in PDF forms.',
+        files: [
+          ['SKILL.md', 3400, false],
+          ['scripts/fill_form.py', 5200, true],
+          ['reference.md', 1900, false],
+        ],
       },
-    },
+      {
+        name: 'release-notes',
+        description: 'Draft release notes.',
+        files: [
+          ['SKILL.md', 2100, false],
+          ['templates/notes.md', 800, false],
+        ],
+      },
+    ],
+    invoiceText:
+      'Invoice INV-2041 from Northwind Supply\nTotal due: $1,284.50 by March 14, 2027\nPaid by bank transfer.',
+    /** Each field: its name, type, the value, the text it was read from, and the model's confidence. */
+    invoiceFields: [
+      { name: 'invoice_number', type: 'text', value: 'INV-2041', from: 'INV-2041', confidence: 0.98 },
+      { name: 'total', type: 'number', value: 1284.5, unit: 'USD', from: '$1,284.50', confidence: 0.96 },
+      { name: 'due_date', type: 'date', value: '2027-03-14', from: 'March 14, 2027', confidence: 0.93 },
+    ],
+    clefModel: 'Clef-2-UD-Q6_K',
+    clefVariant: 'UD-Q6_K',
+    claimImage: 'parcel.jpg',
+    /** Each question: its name, the question, and the model's chance of Yes. */
+    claimQuestions: [
+      { name: 'damaged', question: 'Is the package damaged?', yes: 0.94 },
+      { name: 'opened', question: 'Was it opened on the way?', yes: 0.07 },
+    ],
   },
 } as const;

@@ -205,7 +205,7 @@ describe('the What’s new routes', () => {
 });
 
 /** The app's demos: only the newest entry's. */
-const DEMOS: readonly DemoKey[] = ['agent-browser', 'onepassword-fill', 'remote-engine'];
+const DEMOS: readonly DemoKey[] = ['work-skills', 'system-one-source', 'clef-decide'];
 
 /** Every version, as the site's `/changelog` composes it (website/src/portato/changelog.ts). */
 const ALL: readonly ChangelogEntry<string>[] = [...CHANGELOG, ...CHANGELOG_HISTORY];
