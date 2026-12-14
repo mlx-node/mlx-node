@@ -187,23 +187,22 @@ bool nax_hw_enabled(metal::Device& d) {
   return metal::is_nax_available() && d.get_architecture_gen() >= 17;
 }
 
+inline array zero_budget_alias(const array& arr) {
+  array view(Shape{0}, arr.dtype(), nullptr, {});
+  view.copy_shared_buffer(arr, Strides{1}, arr.flags(), /*data_size=*/0, /*offset=*/0);
+  return view;
+}
+
 inline void bind_routed_weight(
     metal::CommandEncoder& enc,
-    const array& weight,
-    int idx,
-    uint32_t num_experts,
-    uint32_t expert_bound) {
-  const size_t active = std::min<size_t>(expert_bound, num_experts);
-  const size_t total_bytes = weight.nbytes();
-  const size_t touched_bytes =
-      (num_experts > 0u && active < num_experts)
-          ? (total_bytes / num_experts) * active
-          : total_bytes;
-  // Match mlx_inkling2_moe.cpp:206-237: normalize bytes by /32 so MLX's unit
-  // budget tracks real DRAM working set across M = 1..=32 (including when
-  // active == num_experts), avoiding premature mid-layer `size` CB splits.
-  const size_t budget_units = std::max<size_t>(1, touched_bytes / 32u);
-  enc.set_input_array_with_budget(weight, idx, budget_units);
+    const array& bound,
+    const array& raw,
+    int idx) {
+  if (bound.buffer().ptr() == raw.buffer().ptr()) {
+    enc.set_input_array(zero_budget_alias(bound), idx);
+  } else {
+    enc.set_input_array(bound, idx);
+  }
 }
 
 // Single persistent stream workspace (16 MiB cap) covering M = 1..=32:
@@ -397,12 +396,11 @@ void Qwen4GroupedMoe::eval_gpu(const std::vector<array>& inputs, array& out) {
   auto set_kernel = [&](MoeKernel k) {
     enc.set_compute_pipeline_state(get_cached_q4_moe_pipe(d, k));
   };
-  const uint32_t expert_bound = std::min(p.experts, total_routes);
-  auto bind_routed = [&](const array& weight, int idx) {
-    bind_routed_weight(enc, weight, idx, p.experts, expert_bound);
+  auto bind_routed = [&](size_t slot, int idx) {
+    bind_routed_weight(enc, a[slot], inputs[slot], idx);
   };
-  auto bind_shared_weight = [&](const array& weight, int idx) {
-    enc.set_input_array_with_budget(weight, idx, 0);
+  auto bind_shared_weight = [&](size_t slot, int idx) {
+    bind_routed_weight(enc, a[slot], inputs[slot], idx);
   };
   auto make_temp = [&](Shape shape, Dtype dtype) {
     array tmp(std::move(shape), dtype, nullptr, {});
@@ -442,21 +440,21 @@ void Qwen4GroupedMoe::eval_gpu(const std::vector<array>& inputs, array& out) {
     enc.set_input_array(a[22], 2);
     enc.set_input_array(a[1], 3); // unused in direct_m1
     enc.set_input_array(a[1], 4); // unused in direct_m1
-    bind_routed(a[3], 5);
-    bind_routed(a[4], 6);
-    bind_routed(a[5], 7);
-    bind_routed(a[6], 8);
-    bind_routed(a[7], 9);
-    bind_routed(a[8], 10);
+    bind_routed(3, 5);
+    bind_routed(4, 6);
+    bind_routed(5, 7);
+    bind_routed(6, 8);
+    bind_routed(7, 9);
+    bind_routed(8, 10);
     enc.set_input_array(a[1], 11); // unused in direct_m1
     enc.set_output_array(hidden, 12);
     enc.set_bytes(p, 13);
-    bind_shared_weight(a[12], 14);
-    bind_shared_weight(a[13], 15);
-    bind_shared_weight(a[14], 16);
-    bind_shared_weight(a[15], 17);
-    bind_shared_weight(a[16], 18);
-    bind_shared_weight(a[17], 19);
+    bind_shared_weight(12, 14);
+    bind_shared_weight(13, 15);
+    bind_shared_weight(14, 16);
+    bind_shared_weight(15, 17);
+    bind_shared_weight(16, 18);
+    bind_shared_weight(17, 19);
     const uint32_t gu_grid_x = gu_t64_
         ? ((p.intermediate + 31u) / 32u)
         : (gu_k16 ? ((p.intermediate + 7u) / 8u) : ((p.intermediate + 15u) / 16u));
@@ -486,14 +484,14 @@ void Qwen4GroupedMoe::eval_gpu(const std::vector<array>& inputs, array& out) {
     enc.set_input_array(a[1], 1); // unused in direct_m1
     enc.set_input_array(a[1], 2); // selected[0..top_k-1]
     enc.set_input_array(a[1], 3); // unused in direct_m1
-    bind_routed(a[9], 4);
-    bind_routed(a[10], 5);
-    bind_routed(a[11], 6);
+    bind_routed(9, 4);
+    bind_routed(10, 5);
+    bind_routed(11, 6);
     enc.set_output_array(projected, 7);
     enc.set_bytes(p, 8);
-    bind_shared_weight(a[18], 9);
-    bind_shared_weight(a[19], 10);
-    bind_shared_weight(a[20], 11);
+    bind_shared_weight(18, 9);
+    bind_shared_weight(19, 10);
+    bind_shared_weight(20, 11);
     enc.dispatch_threadgroups(
         MTL::Size((p.hidden + 31u) / 32u, m1_tiles, 1u),
         MTL::Size(128u, 1u, 1u));
@@ -562,21 +560,21 @@ void Qwen4GroupedMoe::eval_gpu(const std::vector<array>& inputs, array& out) {
     enc.set_input_array(a[22], 2);
     enc.set_input_array(tiles, 3);
     enc.set_input_array(tile_lists, 4);
-    bind_routed(a[3], 5);
-    bind_routed(a[4], 6);
-    bind_routed(a[5], 7);
-    bind_routed(a[6], 8);
-    bind_routed(a[7], 9);
-    bind_routed(a[8], 10);
+    bind_routed(3, 5);
+    bind_routed(4, 6);
+    bind_routed(5, 7);
+    bind_routed(6, 8);
+    bind_routed(7, 9);
+    bind_routed(8, 10);
     enc.set_input_array(count, 11);
     enc.set_output_array(hidden, 12);
     enc.set_bytes(p, 13);
-    bind_shared_weight(a[12], 14);
-    bind_shared_weight(a[13], 15);
-    bind_shared_weight(a[14], 16);
-    bind_shared_weight(a[15], 17);
-    bind_shared_weight(a[16], 18);
-    bind_shared_weight(a[17], 19);
+    bind_shared_weight(12, 14);
+    bind_shared_weight(13, 15);
+    bind_shared_weight(14, 16);
+    bind_shared_weight(15, 17);
+    bind_shared_weight(16, 18);
+    bind_shared_weight(17, 19);
     enc.dispatch_threadgroups_indirect(
         static_cast<const MTL::Buffer*>(count.buffer().ptr()),
         count.offset() + offsetof(Q4MoeTileCount, nax_gu_grid),
@@ -601,21 +599,21 @@ void Qwen4GroupedMoe::eval_gpu(const std::vector<array>& inputs, array& out) {
     enc.set_input_array(a[22], 2);
     enc.set_input_array(tiles, 3);
     enc.set_input_array(tile_lists, 4);
-    bind_routed(a[3], 5);
-    bind_routed(a[4], 6);
-    bind_routed(a[5], 7);
-    bind_routed(a[6], 8);
-    bind_routed(a[7], 9);
-    bind_routed(a[8], 10);
+    bind_routed(3, 5);
+    bind_routed(4, 6);
+    bind_routed(5, 7);
+    bind_routed(6, 8);
+    bind_routed(7, 9);
+    bind_routed(8, 10);
     enc.set_input_array(count, 11);
     enc.set_output_array(hidden, 12);
     enc.set_bytes(p, 13);
-    bind_shared_weight(a[12], 14);
-    bind_shared_weight(a[13], 15);
-    bind_shared_weight(a[14], 16);
-    bind_shared_weight(a[15], 17);
-    bind_shared_weight(a[16], 18);
-    bind_shared_weight(a[17], 19);
+    bind_shared_weight(12, 14);
+    bind_shared_weight(13, 15);
+    bind_shared_weight(14, 16);
+    bind_shared_weight(15, 17);
+    bind_shared_weight(16, 18);
+    bind_shared_weight(17, 19);
     enc.dispatch_threadgroups_indirect(
         static_cast<const MTL::Buffer*>(count.buffer().ptr()),
         count.offset() + gu_grid_off,
@@ -656,14 +654,14 @@ void Qwen4GroupedMoe::eval_gpu(const std::vector<array>& inputs, array& out) {
     enc.set_input_array(tiles, 1);
     enc.set_input_array(tile_lists, 2);
     enc.set_input_array(count, 3);
-    bind_routed(a[9], 4);
-    bind_routed(a[10], 5);
-    bind_routed(a[11], 6);
+    bind_routed(9, 4);
+    bind_routed(10, 5);
+    bind_routed(11, 6);
     enc.set_output_array(projected, 7);
     enc.set_bytes(p, 8);
-    bind_shared_weight(a[18], 9);
-    bind_shared_weight(a[19], 10);
-    bind_shared_weight(a[20], 11);
+    bind_shared_weight(18, 9);
+    bind_shared_weight(19, 10);
+    bind_shared_weight(20, 11);
     enc.dispatch_threadgroups_indirect(
         static_cast<const MTL::Buffer*>(count.buffer().ptr()),
         count.offset() + offsetof(Q4MoeTileCount, nax_dn_grid),
@@ -684,14 +682,14 @@ void Qwen4GroupedMoe::eval_gpu(const std::vector<array>& inputs, array& out) {
     enc.set_input_array(tiles, 1);
     enc.set_input_array(tile_lists, 2);
     enc.set_input_array(count, 3);
-    bind_routed(a[9], 4);
-    bind_routed(a[10], 5);
-    bind_routed(a[11], 6);
+    bind_routed(9, 4);
+    bind_routed(10, 5);
+    bind_routed(11, 6);
     enc.set_output_array(projected, 7);
     enc.set_bytes(p, 8);
-    bind_shared_weight(a[18], 9);
-    bind_shared_weight(a[19], 10);
-    bind_shared_weight(a[20], 11);
+    bind_shared_weight(18, 9);
+    bind_shared_weight(19, 10);
+    bind_shared_weight(20, 11);
     enc.dispatch_threadgroups_indirect(
         static_cast<const MTL::Buffer*>(count.buffer().ptr()),
         count.offset() + dn_grid_off,

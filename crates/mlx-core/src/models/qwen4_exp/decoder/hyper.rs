@@ -66,8 +66,8 @@ impl CarriedHc {
 /// extending GPU buffer lifetimes or risking pointer-reuse ABA collisions.
 struct CarriedHcPrologue {
     normed_weak: Weak<crate::array::MxHandle>,
-    down_key: String,
-    inj_key: Option<String>,
+    down_key: Arc<str>,
+    inj_key: Option<Arc<str>>,
     quant: Option<crate::kernels::qwen4::metal::QuantizedPrefillInput>,
     down_out: Option<MxArray>,
     inject_out: Option<MxArray>,
@@ -87,7 +87,7 @@ fn take_carried_hc_prologue(normed: &MxArray, down_key: &str) -> Option<CarriedH
     let mut guard = CARRIED_HC_PROLOGUE.lock().ok()?;
     guard.retain(|e| e.normed_weak.strong_count() > 0);
     let pos = guard.iter().position(|e| {
-        e.down_key == down_key
+        &*e.down_key == down_key
             && e.normed_weak
                 .upgrade()
                 .is_some_and(|arc| Arc::ptr_eq(&arc, &normed.handle))
@@ -147,14 +147,13 @@ impl Decoder {
             && bank.values.shape_at(1)? * 4 == k as i64)
     }
 
-    fn try_metal_hc_prefill_prologue(
+    fn try_metal_hc_prefill_prologue_by_keys(
         &mut self,
         x: &MxArray,
         branch_gate: Option<(&MxArray, &MxArray)>,
-        hc_hf: &str,
-        hc_gg: &str,
+        keys: &HcKeys,
         inject: bool,
-    ) -> Result<Option<(math::rows::HcPrefillPrologue, String, Option<String>)>> {
+    ) -> Result<Option<(math::rows::HcPrefillPrologue, Arc<str>, Option<Arc<str>>)>> {
         let c = self.config.clone();
         if crate::accelerator::cuda_ops_available()
             || !crate::engine::persistence::compiled_forward_backend_available()
@@ -174,23 +173,15 @@ impl Decoder {
         if !(33..=65535).contains(&rows) || x.shape_at(2)? != width as i64 {
             return Ok(None);
         }
-        let down_key = self.key(
-            &format!("{hc_hf}.input_mix_weight_down.weight"),
-            &format!("{hc_gg}_down.weight"),
-        );
-        let inj_key = self.key(
-            &format!("{hc_hf}.block_inject_weight.weight"),
-            &format!("{hc_gg}_inject.weight"),
-        );
         let want_quant = rows > 64
             && self.precision.allow_int8_prefill()
             && crate::kernels::qwen4::metal::prefill_int8_available()
             && self
                 .weights
-                .resident_bank(&down_key)
+                .resident_bank(&keys.down)
                 .is_some_and(|b| Self::down_bank_supports_prefill_int8(&b, width).unwrap_or(false));
         let inj_bank = if inject {
-            self.weights.resident_bank(&inj_key)
+            self.weights.resident_bank(&keys.inject)
         } else {
             None
         };
@@ -204,10 +195,7 @@ impl Decoder {
         if !want_quant && !has_bf16_inject {
             return Ok(None);
         }
-        let norm_w = self.dense(
-            &format!("{hc_hf}.hc_norm.weight"),
-            &format!("{hc_gg}_norm.weight"),
-        )?;
+        let norm_w = self.dense_by_key(&keys.norm)?;
         let w_inject = if has_bf16_inject {
             inj_bank
                 .as_deref()
@@ -228,25 +216,24 @@ impl Decoder {
         else {
             return Ok(None);
         };
-        let matched_inj_key = w_inject.map(|_| inj_key);
-        Ok(Some((prologue, down_key, matched_inj_key)))
+        let matched_inj_key = w_inject.map(|_| Arc::clone(&keys.inject));
+        Ok(Some((prologue, Arc::clone(&keys.down), matched_inj_key)))
     }
 
     /// Single-dispatch Metal decode/verify (`M = 1..=32`) fused `inject_norm`,
     /// `hc_down`, and optional BF16 `hc_inject` keeping `normed` in threadgroup
     /// SRAM (0-ULP).
-    fn try_metal_hc_decode_prologue(
+    fn try_metal_hc_decode_prologue_by_keys(
         &mut self,
         x: &MxArray,
         branch_gate: Option<(&MxArray, &MxArray)>,
-        hc_hf: &str,
-        hc_gg: &str,
+        keys: &HcKeys,
         inject: bool,
     ) -> Result<
         Option<(
             crate::kernels::qwen4::metal::FusedDecodeHcOutput,
-            String,
-            Option<String>,
+            Arc<str>,
+            Option<Arc<str>>,
         )>,
     > {
         let c = self.config.clone();
@@ -277,11 +264,7 @@ impl Decoder {
         {
             return Ok(None);
         }
-        let down_key = self.key(
-            &format!("{hc_hf}.input_mix_weight_down.weight"),
-            &format!("{hc_gg}_down.weight"),
-        );
-        let Some(down_bank) = self.weights.resident_bank(&down_key) else {
+        let Some(down_bank) = self.weights.resident_bank(&keys.down) else {
             return Ok(None);
         };
         let is_tiled64 = down_bank.tiled64_q8()?.is_some();
@@ -299,19 +282,12 @@ impl Decoder {
         if !is_tiled64 && !rowmajor_ok {
             return Ok(None);
         }
-        let norm_w = self.dense(
-            &format!("{hc_hf}.hc_norm.weight"),
-            &format!("{hc_gg}_norm.weight"),
-        )?;
+        let norm_w = self.dense_by_key(&keys.norm)?;
         if norm_w.dtype()? != DType::Float32 {
             return Ok(None);
         }
-        let inj_key = self.key(
-            &format!("{hc_hf}.block_inject_weight.weight"),
-            &format!("{hc_gg}_inject.weight"),
-        );
         let inj_bank = if inject {
-            self.weights.resident_bank(&inj_key)
+            self.weights.resident_bank(&keys.inject)
         } else {
             None
         };
@@ -361,8 +337,8 @@ impl Decoder {
         let Some(out) = fused else {
             return Ok(None);
         };
-        let matched_inj_key = w_inject.map(|_| inj_key);
-        Ok(Some((out, down_key, matched_inj_key)))
+        let matched_inj_key = w_inject.map(|_| Arc::clone(&keys.inject));
+        Ok(Some((out, Arc::clone(&keys.down), matched_inj_key)))
     }
     pub(super) fn hyper(
         &mut self,
@@ -505,12 +481,11 @@ impl Decoder {
     /// `inject_norm` (optional `branch_gate`) + BF16 `hc_down_act` + BF16
     /// `hc_up_mix` (and optional dense `hc_inject`) in a single primitive
     /// without materializing `[1, M, 4*H]` `normed` to DRAM.
-    fn try_cuda_fused_hc_prefill(
+    fn try_cuda_fused_hc_prefill_by_keys(
         &mut self,
         x: &MxArray,
         branch_gate: Option<(&MxArray, &MxArray)>,
-        hc_hf: &str,
-        hc_gg: &str,
+        keys: &HcKeys,
         next_inject: bool,
     ) -> Result<Option<(MxArray, MxArray, Option<MxArray>)>> {
         let c = self.config.clone();
@@ -533,17 +508,9 @@ impl Decoder {
         {
             return Ok(None);
         }
-        let down_key = self.key(
-            &format!("{hc_hf}.input_mix_weight_down.weight"),
-            &format!("{hc_gg}_down.weight"),
-        );
-        let up_key = self.key(
-            &format!("{hc_hf}.input_mix_weight_up.weight"),
-            &format!("{hc_gg}_up.weight"),
-        );
         let (Some(down_bank), Some(up_bank)) = (
-            self.weights.resident_bank(&down_key),
-            self.weights.resident_bank(&up_key),
+            self.weights.resident_bank(&keys.down),
+            self.weights.resident_bank(&keys.up),
         ) else {
             return Ok(None);
         };
@@ -553,11 +520,7 @@ impl Decoder {
             return Ok(None);
         };
         let inj_bank = if next_inject {
-            let inj_key = self.key(
-                &format!("{hc_hf}.block_inject_weight.weight"),
-                &format!("{hc_gg}_inject.weight"),
-            );
-            let Some(bank) = self.weights.resident_bank(&inj_key) else {
+            let Some(bank) = self.weights.resident_bank(&keys.inject) else {
                 return Ok(None);
             };
             Some(bank)
@@ -574,10 +537,7 @@ impl Decoder {
         } else {
             crate::kernels::qwen4::Qwen4HcInjectWeight::None
         };
-        let norm_w = self.dense(
-            &format!("{hc_hf}.hc_norm.weight"),
-            &format!("{hc_gg}_norm.weight"),
-        )?;
+        let norm_w = self.dense_by_key(&keys.norm)?;
         let weight_offset = if self.gguf() { 0.0 } else { 1.0 };
         crate::kernels::qwen4::fused_hc_prefill_cuda(
             x,
@@ -589,6 +549,63 @@ impl Decoder {
             c.rms_norm_eps as f32,
             weight_offset,
         )
+    }
+
+    pub(super) fn hyper_with_norm_by_keys(
+        &mut self,
+        x: &MxArray,
+        keys: &HcKeys,
+        inject: bool,
+        normed: Option<&MxArray>,
+    ) -> Result<(MxArray, Option<MxArray>)> {
+        self.hyper_with_carried_by_keys(x, keys, inject, normed.cloned().map(CarriedHc::Normed))
+    }
+
+    pub(super) fn hyper_with_norm_attn(
+        &mut self,
+        x: &MxArray,
+        i: usize,
+        normed: Option<&MxArray>,
+    ) -> Result<(MxArray, Option<MxArray>)> {
+        if let Some(hc) = self.layer_keys_for(i).map(|k| k.attn_hc.clone()) {
+            return self.hyper_with_norm_by_keys(x, &hc, true, normed);
+        }
+        self.hyper_with_norm(
+            x,
+            &format!("layers.{i}.attn_hyper_connection"),
+            &format!("blk.{i}.hc_attn"),
+            true,
+            normed,
+        )
+    }
+
+    pub(super) fn hyper_with_norm_mlp(
+        &mut self,
+        x: &MxArray,
+        i: usize,
+        normed: Option<&MxArray>,
+    ) -> Result<(MxArray, Option<MxArray>)> {
+        if let Some(hc) = self.layer_keys_for(i).map(|k| k.mlp_hc.clone()) {
+            return self.hyper_with_norm_by_keys(x, &hc, true, normed);
+        }
+        self.hyper_with_norm(
+            x,
+            &format!("layers.{i}.mlp_hyper_connection"),
+            &format!("blk.{i}.hc_ffn"),
+            true,
+            normed,
+        )
+    }
+
+    pub(super) fn hyper_with_norm_output(
+        &mut self,
+        x: &MxArray,
+        normed: Option<&MxArray>,
+    ) -> Result<(MxArray, Option<MxArray>)> {
+        if let Some(hc) = self.output_hc_keys_for().cloned() {
+            return self.hyper_with_norm_by_keys(x, &hc, false, normed);
+        }
+        self.hyper_with_norm(x, "hyper_connection_mixer", "output_hc", false, normed)
     }
 
     pub fn hyper_with_norm(
@@ -610,6 +627,25 @@ impl Decoder {
         inject: bool,
         carried: Option<CarriedHc>,
     ) -> Result<(MxArray, Option<MxArray>)> {
+        if let Some(CarriedHc::Fused { mixed, gate }) = carried {
+            if inject && gate.is_none() {
+                return Err(Error::from_reason(
+                    "Qwen4 fused carried hyper-connection is missing its injection gate",
+                ));
+            }
+            return Ok((mixed, if inject { gate } else { None }));
+        }
+        let keys = HcKeys::for_prefix(self.gguf(), &self.scope, hf, gg);
+        self.hyper_with_carried_by_keys(x, &keys, inject, carried)
+    }
+
+    pub(super) fn hyper_with_carried_by_keys(
+        &mut self,
+        x: &MxArray,
+        keys: &HcKeys,
+        inject: bool,
+        carried: Option<CarriedHc>,
+    ) -> Result<(MxArray, Option<MxArray>)> {
         let normed = match carried {
             Some(CarriedHc::Fused { mixed, gate }) => {
                 if inject && gate.is_none() {
@@ -622,7 +658,7 @@ impl Decoder {
             Some(CarriedHc::Normed(n)) => Some(n),
             None => {
                 if let Some((_, mixed, gate)) =
-                    self.try_cuda_fused_hc_prefill(x, None, hf, gg, inject)?
+                    self.try_cuda_fused_hc_prefill_by_keys(x, None, keys, inject)?
                 {
                     return Ok((mixed, gate));
                 }
@@ -631,14 +667,6 @@ impl Decoder {
         };
         let c = self.config.clone();
         let rows = x.shape_at(1)?;
-        let down_key = self.key(
-            &format!("{hf}.input_mix_weight_down.weight"),
-            &format!("{gg}_down.weight"),
-        );
-        let inj_key = self.key(
-            &format!("{hf}.block_inject_weight.weight"),
-            &format!("{gg}_inject.weight"),
-        );
         let mut pre_quant: Option<crate::kernels::qwen4::metal::QuantizedPrefillInput> = None;
         let mut pre_down: Option<MxArray> = None;
         let mut pre_inject: Option<MxArray> = None;
@@ -648,29 +676,29 @@ impl Decoder {
                 && c.hc_count == 4
                 && !crate::accelerator::cuda_ops_available()
                 && crate::engine::persistence::compiled_forward_backend_available()
-                && let Some(carried) = take_carried_hc_prologue(&normed, &down_key)
+                && let Some(carried) = take_carried_hc_prologue(&normed, &keys.down)
             {
                 pre_quant = carried.quant;
                 pre_down = carried.down_out;
-                if inject && carried.inj_key.as_deref() == Some(inj_key.as_str()) {
+                if inject && carried.inj_key.as_deref() == Some(&*keys.inject) {
                     pre_inject = carried.inject_out;
                 }
             }
             normed
         } else if (1..=32).contains(&rows)
             && let Some((fused, _, matched_inj_key)) =
-                self.try_metal_hc_decode_prologue(x, None, hf, gg, inject)?
+                self.try_metal_hc_decode_prologue_by_keys(x, None, keys, inject)?
         {
             pre_down = Some(fused.down);
-            if inject && matched_inj_key.as_deref() == Some(inj_key.as_str()) {
+            if inject && matched_inj_key.as_deref() == Some(&*keys.inject) {
                 pre_inject = fused.inject_out;
             }
             fused.normed
         } else if let Some((prologue, _, matched_inj_key)) =
-            self.try_metal_hc_prefill_prologue(x, None, hf, gg, inject)?
+            self.try_metal_hc_prefill_prologue_by_keys(x, None, keys, inject)?
         {
             pre_quant = prologue.quant;
-            if inject && matched_inj_key.as_deref() == Some(inj_key.as_str()) {
+            if inject && matched_inj_key.as_deref() == Some(&*keys.inject) {
                 pre_inject = prologue.inject_out;
             }
             prologue.normed
@@ -679,10 +707,7 @@ impl Decoder {
             && matches!(c.hidden_size, 2048 | 2560)
             && x.dtype()? == DType::BFloat16
         {
-            let w = self.dense(
-                &format!("{hf}.hc_norm.weight"),
-                &format!("{gg}_norm.weight"),
-            )?;
+            let w = self.dense_by_key(&keys.norm)?;
             let weight_offset = if self.gguf() { 0.0 } else { 1.0 };
             if let Some((_, normed)) = crate::kernels::qwen4::inject_norm_cuda(
                 x,
@@ -693,22 +718,10 @@ impl Decoder {
             )? {
                 normed
             } else {
-                self.norm(
-                    x,
-                    &format!("{hf}.hc_norm.weight"),
-                    &format!("{gg}_norm.weight"),
-                    c.hidden_size,
-                    true,
-                )?
+                self.norm_by_key(x, &keys.norm, c.hidden_size, true)?
             }
         } else {
-            self.norm(
-                x,
-                &format!("{hf}.hc_norm.weight"),
-                &format!("{gg}_norm.weight"),
-                c.hidden_size,
-                true,
-            )?
+            self.norm_by_key(x, &keys.norm, c.hidden_size, true)?
         };
         let mut gate_ready = false;
         let cuda_down = if super::super::cuda_qwen4_fast_enabled()
@@ -717,10 +730,10 @@ impl Decoder {
             && rows >= 1
             && n.dtype()? == DType::BFloat16
         {
-            if let Some(down_bank) = self.weights.resident_bank(&down_key) {
+            if let Some(down_bank) = self.weights.resident_bank(&keys.down) {
                 if let Some(w_down_bf16) = down_bank.bf16_matrix()? {
                     let inj_bank = if inject {
-                        self.weights.resident_bank(&inj_key)
+                        self.weights.resident_bank(&keys.inject)
                     } else {
                         None
                     };
@@ -740,11 +753,7 @@ impl Decoder {
                                 gate_ready = true;
                                 inj_out
                             } else {
-                                Some(self.linear_rows(
-                                    &n,
-                                    &format!("{hf}.block_inject_weight.weight"),
-                                    &format!("{gg}_inject.weight"),
-                                )?)
+                                Some(self.linear_rows_by_key(&n, &keys.inject)?)
                             }
                         } else {
                             None
@@ -760,7 +769,7 @@ impl Decoder {
                     && let (Some(s_down), Some(b_down)) = (&down_bank.scales, &down_bank.biases)
                 {
                     let inj_bank = if inject {
-                        self.weights.resident_bank(&inj_key)
+                        self.weights.resident_bank(&keys.inject)
                     } else {
                         None
                     };
@@ -783,11 +792,7 @@ impl Decoder {
                                 gate_ready = true;
                                 inj_out
                             } else {
-                                Some(self.linear_rows(
-                                    &n,
-                                    &format!("{hf}.block_inject_weight.weight"),
-                                    &format!("{gg}_inject.weight"),
-                                )?)
+                                Some(self.linear_rows_by_key(&n, &keys.inject)?)
                             }
                         } else {
                             None
@@ -812,34 +817,26 @@ impl Decoder {
                 gate_ready = true;
                 (true, down_act, Some(fused_gate))
             } else {
-                let gate = Some(self.linear_rows(
-                    &n,
-                    &format!("{hf}.block_inject_weight.weight"),
-                    &format!("{gg}_inject.weight"),
-                )?);
+                let gate = Some(self.linear_rows_by_key(&n, &keys.inject)?);
                 (true, down_act, gate)
             }
         } else if let Some((down_act, gate)) = cuda_down {
             (true, down_act, gate)
         } else if let Some((down_act, fused_gate, ready)) =
-            self.metal_hc_down_inject(&n, &down_key, &inj_key, inject, c.hc_count)?
+            self.metal_hc_down_inject(&n, &keys.down, &keys.inject, inject, c.hc_count)?
         {
             if ready {
                 gate_ready = true;
                 (true, down_act, fused_gate)
             } else if inject {
-                let gate = Some(self.linear_rows(
-                    &n,
-                    &format!("{hf}.block_inject_weight.weight"),
-                    &format!("{gg}_inject.weight"),
-                )?);
+                let gate = Some(self.linear_rows_by_key(&n, &keys.inject)?);
                 (true, down_act, gate)
             } else {
                 (true, down_act, None)
             }
         } else {
             let activated = if self.gguf() && c.hc_count == 4 && rows >= 1 {
-                if let Some(down_bank) = self.weights.resident_bank(&down_key) {
+                if let Some(down_bank) = self.weights.resident_bank(&keys.down) {
                     if let Some(ref q) = pre_quant
                         && let Some(out) = down_bank.linear_int8_quantized(
                             q,
@@ -862,46 +859,21 @@ impl Decoder {
                 gate_ready = true;
                 let down = match activated {
                     Some(activated) => activated,
-                    None => self.linear(
-                        &n,
-                        &format!("{hf}.input_mix_weight_down.weight"),
-                        &format!("{gg}_down.weight"),
-                    )?,
+                    None => self.linear_by_key(&n, &keys.down)?,
                 };
                 (down, Some(fused_gate))
             } else if let Some(activated) = activated {
                 let gate = if inject {
-                    Some(self.linear(
-                        &n,
-                        &format!("{hf}.block_inject_weight.weight"),
-                        &format!("{gg}_inject.weight"),
-                    )?)
+                    Some(self.linear_by_key(&n, &keys.inject)?)
                 } else {
                     None
                 };
                 (activated, gate)
             } else if inject {
-                let (down, gate) = self.linear_pair(
-                    &n,
-                    (
-                        &format!("{hf}.input_mix_weight_down.weight"),
-                        &format!("{gg}_down.weight"),
-                    ),
-                    (
-                        &format!("{hf}.block_inject_weight.weight"),
-                        &format!("{gg}_inject.weight"),
-                    ),
-                )?;
+                let (down, gate) = self.linear_pair_by_key(&n, &keys.down, &keys.inject)?;
                 (down, Some(gate))
             } else {
-                (
-                    self.linear(
-                        &n,
-                        &format!("{hf}.input_mix_weight_down.weight"),
-                        &format!("{gg}_down.weight"),
-                    )?,
-                    None,
-                )
+                (self.linear_by_key(&n, &keys.down)?, None)
             };
             (is_activated, down, inject_projection)
         };
@@ -910,17 +882,13 @@ impl Decoder {
         } else {
             Activations::silu(&down.div_scalar(c.hc_count as f64)?)?
         };
-        let key = self.key(
-            &format!("{hf}.input_mix_weight_up.weight"),
-            &format!("{gg}_up.weight"),
-        );
         let cuda_up = if super::super::cuda_qwen4_fast_enabled()
             && c.hc_count == 4
             && matches!((c.hidden_size, c.hc_lowrank), (2048, 256) | (2560, 320))
             && down.dtype()? == DType::BFloat16
             && n.dtype()? == DType::BFloat16
         {
-            if let Some(up_bank) = self.weights.resident_bank(&key) {
+            if let Some(up_bank) = self.weights.resident_bank(&keys.up) {
                 if let Some(w_up_bf16) = up_bank.bf16_matrix()? {
                     crate::kernels::qwen4::hc_up_mix_bf16_cuda(&down, &n, w_up_bf16)?
                 } else if up_bank.mode == "affine"
@@ -960,7 +928,7 @@ impl Decoder {
             cuda_up
         } else if self.gguf() && c.hc_count == 4 {
             self.weights
-                .resident_bank(&key)
+                .resident_bank(&keys.up)
                 .map(|w| w.hyper_up(&down, &n))
                 .transpose()?
                 .flatten()
@@ -970,7 +938,7 @@ impl Decoder {
         let mixed = if let Some(mixed) = fused {
             mixed
         } else {
-            let up = self.weights.linear(&key, &down)?;
+            let up = self.weights.linear(&keys.up, &down)?;
             if super::super::cuda_qwen4_fast_enabled()
                 && c.hc_count == 4
                 && matches!(c.hidden_size, 2048 | 2560)
@@ -1022,6 +990,9 @@ impl Decoder {
         layer: usize,
         normalize: bool,
     ) -> Result<(MxArray, Option<MxArray>)> {
+        if let Some(hc) = self.layer_keys_for(layer).map(|k| k.mlp_hc.clone()) {
+            return self.inject_for_hc_prologue_by_keys(x, branch, gate, &hc, true, normalize);
+        }
         self.inject_for_hc_prologue(
             x,
             branch,
@@ -1041,6 +1012,10 @@ impl Decoder {
         layer: usize,
         normalize: bool,
     ) -> Result<(MxArray, Option<CarriedHc>)> {
+        if let Some(hc) = self.layer_keys_for(layer).map(|k| k.mlp_hc.clone()) {
+            return self
+                .inject_for_hc_prologue_carried_by_keys(x, branch, gate, &hc, true, normalize);
+        }
         self.inject_for_hc_prologue_carried(
             x,
             branch,
@@ -1048,6 +1023,49 @@ impl Decoder {
             &format!("layers.{layer}.mlp_hyper_connection"),
             &format!("blk.{layer}.hc_ffn"),
             true,
+            normalize,
+        )
+    }
+
+    pub(super) fn inject_for_attn_prologue(
+        &mut self,
+        x: &MxArray,
+        branch: &MxArray,
+        gate: &MxArray,
+        next_layer: usize,
+        normalize: bool,
+    ) -> Result<(MxArray, Option<MxArray>)> {
+        if let Some(hc) = self.layer_keys_for(next_layer).map(|k| k.attn_hc.clone()) {
+            return self.inject_for_hc_prologue_by_keys(x, branch, gate, &hc, true, normalize);
+        }
+        self.inject_for_hc_prologue(
+            x,
+            branch,
+            gate,
+            &format!("layers.{next_layer}.attn_hyper_connection"),
+            &format!("blk.{next_layer}.hc_attn"),
+            true,
+            normalize,
+        )
+    }
+
+    pub(super) fn inject_for_output_prologue(
+        &mut self,
+        x: &MxArray,
+        branch: &MxArray,
+        gate: &MxArray,
+        normalize: bool,
+    ) -> Result<(MxArray, Option<MxArray>)> {
+        if let Some(hc) = self.output_hc_keys_for().cloned() {
+            return self.inject_for_hc_prologue_by_keys(x, branch, gate, &hc, false, normalize);
+        }
+        self.inject_for_hc_prologue(
+            x,
+            branch,
+            gate,
+            "hyper_connection_mixer",
+            "output_hc",
+            false,
             normalize,
         )
     }
@@ -1066,9 +1084,23 @@ impl Decoder {
         next_inject: bool,
         normalize: bool,
     ) -> Result<(MxArray, Option<CarriedHc>)> {
+        let keys = HcKeys::for_prefix(self.gguf(), &self.scope, hc_hf, hc_gg);
+        self.inject_for_hc_prologue_carried_by_keys(x, branch, gate, &keys, next_inject, normalize)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn inject_for_hc_prologue_carried_by_keys(
+        &mut self,
+        x: &MxArray,
+        branch: &MxArray,
+        gate: &MxArray,
+        keys: &HcKeys,
+        next_inject: bool,
+        normalize: bool,
+    ) -> Result<(MxArray, Option<CarriedHc>)> {
         if normalize
             && let Some((stream, mixed, next_gate)) =
-                self.try_cuda_fused_hc_prefill(x, Some((branch, gate)), hc_hf, hc_gg, next_inject)?
+                self.try_cuda_fused_hc_prefill_by_keys(x, Some((branch, gate)), keys, next_inject)?
         {
             return Ok((
                 stream,
@@ -1079,7 +1111,7 @@ impl Decoder {
             ));
         }
         let (stream, normed) =
-            self.inject_for_hc_prologue(x, branch, gate, hc_hf, hc_gg, next_inject, normalize)?;
+            self.inject_for_hc_prologue_by_keys(x, branch, gate, keys, next_inject, normalize)?;
         Ok((stream, normed.map(CarriedHc::Normed)))
     }
 
@@ -1099,12 +1131,25 @@ impl Decoder {
         next_inject: bool,
         normalize: bool,
     ) -> Result<(MxArray, Option<MxArray>)> {
+        let keys = HcKeys::for_prefix(self.gguf(), &self.scope, hc_hf, hc_gg);
+        self.inject_for_hc_prologue_by_keys(x, branch, gate, &keys, next_inject, normalize)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn inject_for_hc_prologue_by_keys(
+        &mut self,
+        x: &MxArray,
+        branch: &MxArray,
+        gate: &MxArray,
+        keys: &HcKeys,
+        next_inject: bool,
+        normalize: bool,
+    ) -> Result<(MxArray, Option<MxArray>)> {
         if normalize
-            && let Some((fused, down_key, inj_key)) = self.try_metal_hc_decode_prologue(
+            && let Some((fused, down_key, inj_key)) = self.try_metal_hc_decode_prologue_by_keys(
                 x,
                 Some((branch, gate)),
-                hc_hf,
-                hc_gg,
+                keys,
                 next_inject,
             )?
             && let Some(stream) = fused.stream
@@ -1121,13 +1166,8 @@ impl Decoder {
             return Ok((stream, Some(normed)));
         }
         if normalize
-            && let Some((prologue, down_key, inj_key)) = self.try_metal_hc_prefill_prologue(
-                x,
-                Some((branch, gate)),
-                hc_hf,
-                hc_gg,
-                next_inject,
-            )?
+            && let Some((prologue, down_key, inj_key)) = self
+                .try_metal_hc_prefill_prologue_by_keys(x, Some((branch, gate)), keys, next_inject)?
             && let Some(stream) = prologue.stream
         {
             let normed = prologue.normed;
@@ -1141,14 +1181,7 @@ impl Decoder {
             });
             return Ok((stream, Some(normed)));
         }
-        self.inject_for_hyper(
-            x,
-            branch,
-            gate,
-            &format!("{hc_hf}.hc_norm.weight"),
-            &format!("{hc_gg}_norm.weight"),
-            normalize,
-        )
+        self.inject_for_hyper_by_key(x, branch, gate, &keys.norm, normalize)
     }
 
     pub(super) fn inject_for_hyper(
@@ -1160,13 +1193,25 @@ impl Decoder {
         gg: &str,
         normalize: bool,
     ) -> Result<(MxArray, Option<MxArray>)> {
+        let norm_key = self.key(hf, gg);
+        self.inject_for_hyper_by_key(x, branch, gate, &norm_key, normalize)
+    }
+
+    pub(super) fn inject_for_hyper_by_key(
+        &mut self,
+        x: &MxArray,
+        branch: &MxArray,
+        gate: &MxArray,
+        norm_key: &str,
+        normalize: bool,
+    ) -> Result<(MxArray, Option<MxArray>)> {
         if normalize
             && super::super::cuda_qwen4_fast_enabled()
             && matches!(self.config.hidden_size, 2048 | 2560)
             && self.config.hc_count == 4
             && x.dtype()? == DType::BFloat16
         {
-            let w = self.dense(hf, gg)?;
+            let w = self.dense_by_key(norm_key)?;
             let weight_offset = if self.gguf() { 0.0 } else { 1.0 };
             if let Some((stream, normed)) = crate::kernels::qwen4::inject_norm_cuda(
                 x,
@@ -1186,7 +1231,7 @@ impl Decoder {
             && self.config.hc_count == 4
             && crate::engine::persistence::compiled_forward_backend_available()
         {
-            let w = self.dense(hf, gg)?;
+            let w = self.dense_by_key(norm_key)?;
             if let Some((stream, normed)) = crate::kernels::qwen4::metal::inject_norm(
                 x,
                 branch,
@@ -1221,6 +1266,53 @@ impl Decoder {
         )
     }
 
+    pub(super) fn hyper_rows_attn(
+        &mut self,
+        x: &MxArray,
+        i: usize,
+        normed: Option<&MxArray>,
+    ) -> Result<(MxArray, Option<MxArray>)> {
+        if let Some(hc) = self.layer_keys_for(i).map(|k| k.attn_hc.clone()) {
+            return self.hyper_rows_by_keys(x, &hc, true, normed);
+        }
+        self.hyper_rows(
+            x,
+            &format!("layers.{i}.attn_hyper_connection"),
+            &format!("blk.{i}.hc_attn"),
+            true,
+            normed,
+        )
+    }
+
+    pub(super) fn hyper_rows_mlp(
+        &mut self,
+        x: &MxArray,
+        i: usize,
+        normed: Option<&MxArray>,
+    ) -> Result<(MxArray, Option<MxArray>)> {
+        if let Some(hc) = self.layer_keys_for(i).map(|k| k.mlp_hc.clone()) {
+            return self.hyper_rows_by_keys(x, &hc, true, normed);
+        }
+        self.hyper_rows(
+            x,
+            &format!("layers.{i}.mlp_hyper_connection"),
+            &format!("blk.{i}.hc_ffn"),
+            true,
+            normed,
+        )
+    }
+
+    pub(super) fn hyper_rows_output(
+        &mut self,
+        x: &MxArray,
+        normed: Option<&MxArray>,
+    ) -> Result<(MxArray, Option<MxArray>)> {
+        if let Some(hc) = self.output_hc_keys_for().cloned() {
+            return self.hyper_rows_by_keys(x, &hc, false, normed);
+        }
+        self.hyper_rows(x, "hyper_connection_mixer", "output_hc", false, normed)
+    }
+
     /// `hyper_with_norm` over a `[1, R, 4H]` verify window. The admitted
     /// mixer banks stream once through the row-batched kernels; any other
     /// configuration runs the single-row mixer per row.
@@ -1232,9 +1324,20 @@ impl Decoder {
         inject: bool,
         normed: Option<&MxArray>,
     ) -> Result<(MxArray, Option<MxArray>)> {
+        let keys = HcKeys::for_prefix(self.gguf(), &self.scope, hf, gg);
+        self.hyper_rows_by_keys(x, &keys, inject, normed)
+    }
+
+    pub(super) fn hyper_rows_by_keys(
+        &mut self,
+        x: &MxArray,
+        keys: &HcKeys,
+        inject: bool,
+        normed: Option<&MxArray>,
+    ) -> Result<(MxArray, Option<MxArray>)> {
         let rows = x.shape_at(1)?;
         if rows == 1 {
-            return self.hyper_with_norm(x, hf, gg, inject, normed);
+            return self.hyper_with_norm_by_keys(x, keys, inject, normed);
         }
         let c = self.config.clone();
         if super::super::cuda_qwen4_fast_enabled()
@@ -1243,25 +1346,13 @@ impl Decoder {
             && matches!(c.hidden_size, 2048 | 2560)
             && x.dtype()? == DType::BFloat16
         {
-            return self.hyper_with_norm(x, hf, gg, inject, normed);
+            return self.hyper_with_norm_by_keys(x, keys, inject, normed);
         }
-        let down_key = self.key(
-            &format!("{hf}.input_mix_weight_down.weight"),
-            &format!("{gg}_down.weight"),
-        );
-        let inj_key = self.key(
-            &format!("{hf}.block_inject_weight.weight"),
-            &format!("{gg}_inject.weight"),
-        );
-        let up_key = self.key(
-            &format!("{hf}.input_mix_weight_up.weight"),
-            &format!("{gg}_up.weight"),
-        );
         if self.gguf()
             && c.hc_count == 4
             && let (Some(down_bank), Some(up_bank)) = (
-                self.weights.resident_bank(&down_key),
-                self.weights.resident_bank(&up_key),
+                self.weights.resident_bank(&keys.down),
+                self.weights.resident_bank(&keys.up),
             )
             && (c.hidden_size == 2560 || (down_bank.is_tiled64_q8() && up_bank.is_tiled64_q8()))
         {
@@ -1271,10 +1362,10 @@ impl Decoder {
                 Some(normed) => {
                     if !crate::accelerator::cuda_ops_available()
                         && crate::engine::persistence::compiled_forward_backend_available()
-                        && let Some(carried) = take_carried_hc_prologue(normed, &down_key)
+                        && let Some(carried) = take_carried_hc_prologue(normed, &keys.down)
                     {
                         pre_down = carried.down_out;
-                        if inject && carried.inj_key.as_deref() == Some(inj_key.as_str()) {
+                        if inject && carried.inj_key.as_deref() == Some(&*keys.inject) {
                             pre_inject = carried.inject_out;
                         }
                     }
@@ -1283,21 +1374,15 @@ impl Decoder {
                 None => {
                     if (1..=32).contains(&rows)
                         && let Some((fused, _, matched_inj_key)) =
-                            self.try_metal_hc_decode_prologue(x, None, hf, gg, inject)?
+                            self.try_metal_hc_decode_prologue_by_keys(x, None, keys, inject)?
                     {
                         pre_down = Some(fused.down);
-                        if inject && matched_inj_key.as_deref() == Some(inj_key.as_str()) {
+                        if inject && matched_inj_key.as_deref() == Some(&*keys.inject) {
                             pre_inject = fused.inject_out;
                         }
                         fused.normed
                     } else {
-                        self.norm(
-                            x,
-                            &format!("{hf}.hc_norm.weight"),
-                            &format!("{gg}_norm.weight"),
-                            c.hidden_size,
-                            true,
-                        )?
+                        self.norm_by_key(x, &keys.norm, c.hidden_size, true)?
                     }
                 }
             };
@@ -1308,7 +1393,7 @@ impl Decoder {
                     Some((down, None, false))
                 }
             } else if let Some((down, fused_gate, ready)) =
-                self.metal_hc_down_inject(&n, &down_key, &inj_key, inject, c.hc_count)?
+                self.metal_hc_down_inject(&n, &keys.down, &keys.inject, inject, c.hc_count)?
             {
                 Some((down, fused_gate, ready))
             } else {
@@ -1326,11 +1411,7 @@ impl Decoder {
                 } else if gate_ready {
                     fused_gate
                 } else {
-                    Some(self.linear_rows(
-                        &n,
-                        &format!("{hf}.block_inject_weight.weight"),
-                        &format!("{gg}_inject.weight"),
-                    )?)
+                    Some(self.linear_rows_by_key(&n, &keys.inject)?)
                 };
                 let mixed = if up_bank.is_tiled64_q8() {
                     if rows <= 2 {
@@ -1378,8 +1459,12 @@ impl Decoder {
         let mut gates = Vec::with_capacity(rows as usize);
         for j in 0..rows {
             let normed = normed.map(|n| n.slice_axis(1, j, j + 1)).transpose()?;
-            let (m, gate) =
-                self.hyper_with_norm(&x.slice_axis(1, j, j + 1)?, hf, gg, inject, normed.as_ref())?;
+            let (m, gate) = self.hyper_with_norm_by_keys(
+                &x.slice_axis(1, j, j + 1)?,
+                keys,
+                inject,
+                normed.as_ref(),
+            )?;
             mixed.push(m);
             gates.extend(gate);
         }

@@ -37,7 +37,45 @@ pub use cuda::*;
 pub use cuda::{prefill_hc_mix_cuda, stream_mean_cuda};
 
 #[allow(unused_imports)]
-pub(crate) use metal::GdnVerifyBatchOutputs;
+pub use metal::GdnVerifyBatchOutputs;
+
+/// Outputs of multi-lane deferred-fold GDN verify (`Metal` and `CUDA`),
+/// returning per-lane `[1, HV, 128, 128]` FP32 recurrent states with zero
+/// `state_batch` concat or multi-lane slab retention.
+#[allow(dead_code)]
+pub struct GdnVerifyBatchLanesOutputs {
+    pub out: MxArray,
+    pub state_outs: Vec<MxArray>,
+    pub conv_out: MxArray,
+    pub k_tape: MxArray,
+    pub v_tape: MxArray,
+    pub g_tape: MxArray,
+    pub beta_tape: MxArray,
+}
+
+/// Outcome of owned multi-lane deferred-fold GDN verify (`Metal` and `CUDA`).
+///
+/// Consuming owned `state_ins` lets the deferred-fold verify kernel donate
+/// uniquely owned active-lane state buffers in-place (`S_pre -> S_settled`) and
+/// drop all caller handles before returning lazy outputs. When unsupported,
+/// the untouched `state_ins` are returned.
+#[allow(dead_code)]
+pub enum GdnDeferredLanesOutcome {
+    Ready(GdnVerifyBatchLanesOutputs),
+    Unsupported(Vec<MxArray>),
+}
+
+/// Outcome of owned solo tree deferred-fold GDN verify on Metal.
+///
+/// Consuming owned `state_in` lets the tree verify kernel donate a uniquely
+/// owned active state buffer in-place (`S_pre -> S_settled`) and drop the
+/// caller handle before returning lazy outputs. When unsupported, the untouched
+/// `state_in` is returned.
+#[allow(dead_code)]
+pub enum GdnDeferredTreeOutcome {
+    Ready(GdnVerifyBatchOutputs),
+    Unsupported(MxArray),
+}
 
 use napi::bindgen_prelude::*;
 

@@ -736,6 +736,581 @@ fn clef2_gguf_cross_chunk_speculative_ple_parity_and_invalidation() {
     async_inner.decoder.reset();
 }
 
+/// Verify Track A scheduled prefill PLE pre-arming, cross-wave survival,
+/// budgeted GGUF Chunk `N+1` preservation, and lifecycle cleanup:
+/// 1. `prearm_scheduled_prefill_ple` pre-arms Chunk 0 before an interleaved
+///    decode wave, is idempotent across repeated calls (e.g. `decode_debt`),
+///    and survives `park_row`/`activate_row`/`restore_state` + batched decode
+///    on a sibling sequence.
+/// 2. Budgeted GGUF `run_scheduled_prefill_pass` consumes pre-armed Chunk 0,
+///    preserves remaining PLE layers across `Paused` -> interleaved decode ->
+///    resume, arms Chunk 1 PLE at the final PLE layer, carries Chunk 1 across
+///    interleaved decode into Slice 1, and matches reference logits.
+/// 3. Cleanup on `preempt_scheduled_cache`, `release_scheduled_cache`,
+///    `release_scheduled_recurrent_for`, `abort_paged_turn`, and
+///    `reset_caches(ResetScope::Command)` clears `scheduled_chunk_ple` without
+///    peer teardown (including peer `decoder.reset()`) clobbering another
+///    sequence's armed batch.
+#[cfg(any(unix, windows))]
+#[test]
+fn clef2_gguf_scheduled_prearm_budgeted_survival_and_cleanup() {
+    use mlx_core::engine::backend::{ChatBackend, PagedBackend, ResetScope};
+    use mlx_core::engine::hybrid_scheduler::{HybridSchedulerBackend, ScheduledPrefillPass};
+    use mlx_core::engine::scheduler::PreemptionMode;
+    use mlx_core::models::qwen4_exp::weights::{Encoding, MappedFile};
+    use mlx_core::stream::{DeviceType, Stream};
+    use mlx_core::utils::gguf::GgufTensorType;
+
+    let _host = memory::scoped_fixture_host();
+    let (dir, gguf_path) = build_metal_single_pass_fixture();
+    let stream = Stream::default(DeviceType::Gpu);
+
+    const PLE_KEY: &str = "per_layer_token_embd.weight";
+    const ROWS: usize = 32;
+    const ROW_BYTES: usize = 34; // 1 Q8_0 block (width = 32)
+    let mut raw_q8 = Vec::with_capacity(ROWS * ROW_BYTES);
+    for r in 0..ROWS {
+        let scale = half::f16::from_f32(((r * 5 + 3) % 17) as f32 * 0.02 + 0.05);
+        raw_q8.extend_from_slice(&scale.to_bits().to_le_bytes());
+        for j in 0..32usize {
+            let q = (((r * 13 + j * 7) % 21) as i8) - 10;
+            raw_q8.push(q as u8);
+        }
+    }
+    let ple_path = dir.path().join("ple_scheduled_q8_0.bin");
+    std::fs::write(&ple_path, &raw_q8).unwrap();
+
+    let attach_q8_ple = |inner: &mut mlx_core::models::qwen4_exp::Inner| {
+        let mapped = Arc::new(MappedFile::open(&ple_path).unwrap().unwrap());
+        inner
+            .decoder
+            .weights
+            .mapped_files
+            .insert(ple_path.clone(), mapped);
+        inner.decoder.weights.banks.remove(PLE_KEY);
+        let desc = inner
+            .decoder
+            .weights
+            .tensors
+            .get_mut(PLE_KEY)
+            .expect("fixture must contain PLE tensor");
+        desc.path = ple_path.clone();
+        desc.offset = 0;
+        desc.bytes = raw_q8.len() as u64;
+        desc.encoding = Encoding::Gguf(GgufTensorType::Q8_0);
+        assert!(
+            inner.decoder.weights.can_direct_inline(PLE_KEY),
+            "Q8_0 GGUF PLE table must enable direct inline PlePool"
+        );
+    };
+
+    let mut ref_inner = open_direct_metal_inner(&gguf_path, 16);
+    let mut async_inner = open_direct_metal_inner(&gguf_path, 16);
+    ref_inner.decoder.prefill_chunk_size = 16;
+    async_inner.decoder.prefill_chunk_size = 16;
+    attach_q8_ple(&mut ref_inner);
+    attach_q8_ple(&mut async_inner);
+
+    let all_tokens: Vec<u32> = (0..32).map(|k| (k * 7 + 5) % 61 + 1).collect();
+    let decode_prompt: Vec<u32> = vec![3, 9, 5, 11];
+    let per_tok = async_inner.decoder.config.ngram_size.saturating_sub(1)
+        * async_inner.decoder.config.heads_per_ngram;
+    assert!(
+        per_tok > 0,
+        "fixture must configure positive PLE rows/token"
+    );
+
+    // Ground-truth non-speculative reference logits over the same two 16-token chunks.
+    {
+        let adapter = ref_inner.decoder.paged.as_mut().unwrap();
+        adapter.reset_for_new_request(1).unwrap();
+    }
+    let _ = ref_inner
+        .decoder
+        .prefill_chunk(&all_tokens[..16], None, false)
+        .unwrap();
+    let ref_logits = ref_inner
+        .decoder
+        .prefill_chunk(&all_tokens[16..], None, true)
+        .unwrap();
+    let ref_vals = f32s(&ref_logits);
+    {
+        let adapter = ref_inner.decoder.paged.as_mut().unwrap();
+        paged::drain_paged_writes_before_release(adapter);
+        adapter.release_request().unwrap();
+    }
+    ref_inner.decoder.reset();
+
+    // Open live decoding peer `seq = 2` so decode waves genuinely park/activate rows.
+    async_inner.scheduled_turn_opened(2);
+    async_inner.activate_paged_seq(2).unwrap();
+    let prefix2 = async_inner
+        .prime_prefix_state(&decode_prompt, false, 32, &[], 0)
+        .unwrap();
+    let decode_init = async_inner
+        .run_scheduled_prefill_pass(
+            2,
+            &decode_prompt,
+            &prefix2,
+            0,
+            decode_prompt.len(),
+            stream,
+            true,
+            None,
+        )
+        .unwrap();
+    assert!(matches!(decode_init, ScheduledPrefillPass::Done(Some(_))));
+    assert_eq!(async_inner.decoder.scheduled_chunk_ple_owner(), None);
+
+    // Open prefill sequence `seq = 1` and switch active row back to decoding peer `seq = 2`.
+    async_inner.scheduled_turn_opened(1);
+    async_inner.activate_paged_seq(1).unwrap();
+    let prefix1 = async_inner
+        .prime_prefix_state(&all_tokens, false, 32, &[], 0)
+        .unwrap();
+    async_inner.activate_paged_seq(2).unwrap();
+
+    // 1. Single-token pre-arm is a no-op; multi-token pre-arm arms Chunk 0 on `seq = 1`.
+    async_inner.prearm_scheduled_prefill_ple(1, &all_tokens, 0, 1);
+    assert_eq!(
+        async_inner.decoder.scheduled_chunk_ple_owner(),
+        None,
+        "single-token slice must not arm scheduled_chunk_ple"
+    );
+
+    let lookups_prearm = async_inner.decoder.weights.lookup.lookups();
+    async_inner.prearm_scheduled_prefill_ple(1, &all_tokens, 0, 16);
+    assert_eq!(
+        async_inner.decoder.scheduled_chunk_ple_owner(),
+        Some(1),
+        "prearm_scheduled_prefill_ple must arm Chunk 0 for seq 1"
+    );
+    assert!(
+        !async_inner.decoder.has_next_chunk_ple(),
+        "pre-armed batch must live in scheduled_chunk_ple, not decoder.next_chunk_ple"
+    );
+    assert_eq!(
+        async_inner.decoder.weights.lookup.lookups(),
+        lookups_prearm,
+        "speculative pre-arm must not inflate finished lookup telemetry before consumption"
+    );
+
+    // Idempotency across repeated calls (simulating multi-step `decode_debt` waves).
+    async_inner.prearm_scheduled_prefill_ple(1, &all_tokens, 0, 16);
+    assert_eq!(async_inner.decoder.scheduled_chunk_ple_owner(), Some(1));
+    assert_eq!(async_inner.decoder.weights.lookup.lookups(), lookups_prearm);
+
+    // 2. Survival across `park_row` + `activate_row` + batched decode wave on `seq = 2`.
+    async_inner.park_active_scheduled_recurrent().unwrap();
+    let _ = async_inner
+        .run_paged_decode_step_batched(&[(2, 7)])
+        .unwrap();
+    assert_eq!(
+        async_inner.decoder.scheduled_chunk_ple_owner(),
+        Some(1),
+        "pre-armed Chunk 0 PLE must survive interleaved decode park/activate/restore_state"
+    );
+
+    // 3. Budgeted GGUF Slice 0 Pass 1 (Layers 0..3): consumes Layer 1 from pre-armed
+    //    Chunk 0, pauses at Layer 3, and preserves Layer 5 of Chunk 0 across the pause.
+    let lookups_before_p0_1 = async_inner.decoder.weights.lookup.lookups();
+    let pass0_1 = async_inner
+        .run_scheduled_prefill_pass(1, &all_tokens, &prefix1, 0, 16, stream, true, Some(0.0001))
+        .unwrap();
+    assert!(
+        matches!(pass0_1, ScheduledPrefillPass::Paused),
+        "tiny budget must pause Slice 0 at full-attention Layer 3"
+    );
+    assert!(async_inner.prefill_runs.contains_key(&1));
+    assert_eq!(
+        async_inner.decoder.weights.lookup.lookups() - lookups_before_p0_1,
+        (16 + 16 * per_tok) as u64,
+        "Slice 0 Pass 1 must finish exactly 16 token_embd + Layer 1 PLE rows"
+    );
+    assert_eq!(
+        async_inner.decoder.scheduled_chunk_ple_owner(),
+        Some(1),
+        "remaining PLE layer (Layer 5) of paused Chunk 0 must be preserved in scheduled_chunk_ple"
+    );
+    assert!(!async_inner.decoder.has_next_chunk_ple());
+
+    // Calling pre-arm while `seq = 1` has a paused `ResumablePrefill` must be a no-op.
+    async_inner.prearm_scheduled_prefill_ple(1, &all_tokens, 0, 16);
+    assert_eq!(async_inner.decoder.scheduled_chunk_ple_owner(), Some(1));
+
+    // Interleaved decode wave on `seq = 2` while `seq = 1` is paused mid-layer.
+    let _ = async_inner
+        .run_paged_decode_step_batched(&[(2, 11)])
+        .unwrap();
+    assert_eq!(
+        async_inner.decoder.scheduled_chunk_ple_owner(),
+        Some(1),
+        "paused Chunk 0 PLE must survive interleaved decode wave"
+    );
+
+    // 4. Budgeted GGUF Slice 0 Pass 2 (Layers 4..7): consumes preserved Layer 5,
+    //    arms Chunk 1 (`[16..32)`) on GGUF despite `budgeted == true`, and lifts
+    //    Chunk 1 into `scheduled_chunk_ple`.
+    let lookups_before_p0_2 = async_inner.decoder.weights.lookup.lookups();
+    let pass0_2 = async_inner
+        .run_scheduled_prefill_pass(1, &all_tokens, &prefix1, 0, 16, stream, false, Some(0.0001))
+        .unwrap();
+    assert!(matches!(pass0_2, ScheduledPrefillPass::Done(None)));
+    assert!(!async_inner.prefill_runs.contains_key(&1));
+    assert_eq!(
+        async_inner.decoder.weights.lookup.lookups() - lookups_before_p0_2,
+        (16 * per_tok) as u64,
+        "Slice 0 Pass 2 must finish exactly Layer 5 PLE rows"
+    );
+    assert_eq!(
+        async_inner.decoder.scheduled_chunk_ple_owner(),
+        Some(1),
+        "budgeted GGUF Slice 0 Done must lift armed Chunk 1 PLE into scheduled_chunk_ple"
+    );
+    assert!(!async_inner.decoder.has_next_chunk_ple());
+
+    // Interleaved decode wave between Slice 0 and Slice 1 must preserve Chunk 1 PLE.
+    let _ = async_inner
+        .run_paged_decode_step_batched(&[(2, 13)])
+        .unwrap();
+    assert_eq!(
+        async_inner.decoder.scheduled_chunk_ple_owner(),
+        Some(1),
+        "armed Chunk 1 PLE must survive interleaved decode between slices"
+    );
+
+    // 5. Budgeted GGUF Slice 1 (`[16..32)`): consumes Chunk 1, pauses, survives decode,
+    //    finishes with matching logits, and leaves `scheduled_chunk_ple` empty.
+    let lookups_before_p1_1 = async_inner.decoder.weights.lookup.lookups();
+    let pass1_1 = async_inner
+        .run_scheduled_prefill_pass(
+            1,
+            &all_tokens,
+            &prefix1,
+            16,
+            32,
+            stream,
+            false,
+            Some(0.0001),
+        )
+        .unwrap();
+    assert!(matches!(pass1_1, ScheduledPrefillPass::Paused));
+    assert_eq!(
+        async_inner.decoder.weights.lookup.lookups() - lookups_before_p1_1,
+        (16 + 16 * per_tok) as u64
+    );
+    assert_eq!(async_inner.decoder.scheduled_chunk_ple_owner(), Some(1));
+
+    let _ = async_inner
+        .run_paged_decode_step_batched(&[(2, 17)])
+        .unwrap();
+    assert_eq!(async_inner.decoder.scheduled_chunk_ple_owner(), Some(1));
+
+    let lookups_before_p1_2 = async_inner.decoder.weights.lookup.lookups();
+    let pass1_2 = async_inner
+        .run_scheduled_prefill_pass(
+            1,
+            &all_tokens,
+            &prefix1,
+            16,
+            32,
+            stream,
+            false,
+            Some(0.0001),
+        )
+        .unwrap();
+    let got_logits = match pass1_2 {
+        ScheduledPrefillPass::Done(Some(logits)) => logits,
+        ScheduledPrefillPass::Done(None) => panic!("final budgeted Slice 1 pass must yield logits"),
+        ScheduledPrefillPass::Paused => {
+            panic!("final budgeted Slice 1 pass must finish after Layer 3 pause")
+        }
+    };
+    assert_eq!(
+        async_inner.decoder.weights.lookup.lookups() - lookups_before_p1_2,
+        (16 * per_tok) as u64
+    );
+    assert_eq!(
+        async_inner.decoder.scheduled_chunk_ple_owner(),
+        None,
+        "final prefill slice must clear scheduled_chunk_ple"
+    );
+    assert!(!async_inner.decoder.has_next_chunk_ple());
+
+    let got_vals = f32s(&got_logits);
+    assert_eq!(got_vals.len(), ref_vals.len());
+    let max_err = got_vals
+        .iter()
+        .zip(&ref_vals)
+        .map(|(a, b)| (a - b).abs())
+        .fold(0.0f32, f32::max);
+    assert!(
+        max_err < 2e-2,
+        "pre-armed budgeted GGUF resumable prefill drifted vs reference: max_err={max_err}"
+    );
+
+    // 6. Lifecycle cleanup + peer-teardown isolation:
+    //    Releasing/preempting `seq = 2` (even while `active_seq == Some(2)`,
+    //    which invokes `decoder.reset()`) must NOT clobber `seq = 1`'s armed
+    //    `scheduled_chunk_ple`; tearing down `seq = 1` or resetting caches must clear it.
+    async_inner.activate_paged_seq(2).unwrap();
+    async_inner.prearm_scheduled_prefill_ple(1, &all_tokens, 0, 16);
+    assert_eq!(async_inner.decoder.scheduled_chunk_ple_owner(), Some(1));
+
+    async_inner
+        .preempt_scheduled_cache(2, 0, PreemptionMode::Recompute)
+        .unwrap();
+    assert_eq!(
+        async_inner.decoder.scheduled_chunk_ple_owner(),
+        Some(1),
+        "preempting peer seq 2 must not clear seq 1's scheduled_chunk_ple"
+    );
+    async_inner.scheduled_turn_closed(2);
+    async_inner.release_scheduled_recurrent_for(2);
+    assert_eq!(
+        async_inner.decoder.scheduled_chunk_ple_owner(),
+        Some(1),
+        "peer seq 2 recurrent release + decoder.reset() must preserve seq 1's scheduled_chunk_ple"
+    );
+
+    // Preempting owner `seq = 1` clears it.
+    async_inner
+        .preempt_scheduled_cache(1, 0, PreemptionMode::Recompute)
+        .unwrap();
+    assert_eq!(
+        async_inner.decoder.scheduled_chunk_ple_owner(),
+        None,
+        "preempt_scheduled_cache(1) must clear seq 1's scheduled_chunk_ple"
+    );
+
+    // `release_scheduled_cache(1)` clears it.
+    async_inner.prearm_scheduled_prefill_ple(1, &all_tokens, 0, 16);
+    assert_eq!(async_inner.decoder.scheduled_chunk_ple_owner(), Some(1));
+    async_inner.release_scheduled_cache(1).unwrap();
+    assert_eq!(
+        async_inner.decoder.scheduled_chunk_ple_owner(),
+        None,
+        "release_scheduled_cache(1) must clear seq 1's scheduled_chunk_ple"
+    );
+
+    // `release_scheduled_recurrent_for(1)` clears it.
+    async_inner.prearm_scheduled_prefill_ple(1, &all_tokens, 0, 16);
+    assert_eq!(async_inner.decoder.scheduled_chunk_ple_owner(), Some(1));
+    async_inner.release_scheduled_recurrent_for(1);
+    assert_eq!(
+        async_inner.decoder.scheduled_chunk_ple_owner(),
+        None,
+        "release_scheduled_recurrent_for(1) must clear seq 1's scheduled_chunk_ple"
+    );
+
+    // `abort_paged_turn()` clears the active sequence's armed batch.
+    async_inner.activate_paged_seq(1).unwrap();
+    async_inner.prearm_scheduled_prefill_ple(1, &all_tokens, 0, 16);
+    assert_eq!(async_inner.decoder.scheduled_chunk_ple_owner(), Some(1));
+    async_inner.abort_paged_turn();
+    assert_eq!(
+        async_inner.decoder.scheduled_chunk_ple_owner(),
+        None,
+        "abort_paged_turn() must clear active seq's scheduled_chunk_ple"
+    );
+
+    // `reset_caches(ResetScope::Command)` unconditionally clears it.
+    async_inner.scheduled_turn_closed(1);
+    async_inner.prearm_scheduled_prefill_ple(1, &all_tokens, 0, 16);
+    assert_eq!(async_inner.decoder.scheduled_chunk_ple_owner(), Some(1));
+    async_inner.reset_caches(ResetScope::Command).unwrap();
+    assert_eq!(
+        async_inner.decoder.scheduled_chunk_ple_owner(),
+        None,
+        "reset_caches(ResetScope::Command) must clear scheduled_chunk_ple"
+    );
+}
+
+/// Regression test for DirectIdentity resumable prefill pause checked completion:
+/// a post-eval GPU stream fault during `qwen4::prefill::pause::sync` on a
+/// Metal `DirectIdentity` pass must fail closed BEFORE marking paged pool
+/// writes submitted or saving a `Paused` `ResumablePrefill` checkpoint.
+#[test]
+fn clef2_direct_identity_resumable_prefill_pause_checks_gpu_sync() {
+    use super::support::TempDir;
+    use mlx_core::engine::backend::PagedBackend;
+    use mlx_core::engine::hybrid_scheduler::HybridSchedulerBackend;
+    use mlx_core::stream::{DeviceType, Stream};
+    use mlx_core::utils::gguf::{GgufMetaValue, GgufTensorType};
+    use mlx_core::utils::gguf_test_fixtures::build_minimal_gguf;
+
+    if !mlx_core::accelerator::host_has_metal()
+        || !mlx_core::engine::persistence::compiled_forward_backend_available()
+    {
+        return;
+    }
+
+    let _host = memory::scoped_fixture_host();
+    let (_base_dir, base_gguf) = build_metal_single_pass_fixture();
+    // Re-quantize `ffn_{gate,up}_exps.weight` (`H = 256`) to `Q4_K` so
+    // `fused_bank_modes` and `prefill_device_slots_ready` are genuinely true.
+    let parsed = mlx_core::utils::gguf::parse_gguf(&base_gguf).unwrap();
+    let raw_file = std::fs::read(&base_gguf).unwrap();
+    let mut seed: u64 = 0x4B00_D1CE_2026_0019;
+    let mut next_u64 = || -> u64 {
+        seed = seed.wrapping_add(0x9E37_79B9_7F4A_7C15);
+        let mut z = seed;
+        z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+        z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+        z ^ (z >> 31)
+    };
+    let mut q4_k_bytes = |rows: usize, cols: usize| -> Vec<u8> {
+        assert!(cols.is_multiple_of(256));
+        let blocks = rows * (cols / 256);
+        let mut out = Vec::with_capacity(blocks * 144);
+        for _ in 0..blocks {
+            let d = half::f16::from_f32(0.004 + ((next_u64() & 0xFF) as f32) * 1e-5);
+            let dmin = half::f16::from_f32(0.001 + ((next_u64() & 0xFF) as f32) * 5e-6);
+            out.extend_from_slice(&d.to_bits().to_le_bytes());
+            out.extend_from_slice(&dmin.to_bits().to_le_bytes());
+            for _ in 0..12 {
+                out.push(((next_u64() % 15) as u8) + 1);
+            }
+            for _ in 0..128 {
+                out.push((next_u64() & 0xFF) as u8);
+            }
+        }
+        out
+    };
+    let mut owned_tensors: Vec<(String, Vec<u64>, GgufTensorType, Vec<u8>)> = Vec::new();
+    for t in &parsed.tensors {
+        let start = (parsed.data_offset + t.offset) as usize;
+        let len = t.data_size().unwrap() as usize;
+        if t.name.ends_with(".ffn_gate_exps.weight") || t.name.ends_with(".ffn_up_exps.weight") {
+            let cols = t.dims[0] as usize;
+            let rows = t.dims[1..].iter().map(|&d| d as usize).product::<usize>();
+            owned_tensors.push((
+                t.name.clone(),
+                t.dims.clone(),
+                GgufTensorType::Q4K,
+                q4_k_bytes(rows, cols),
+            ));
+        } else {
+            owned_tensors.push((
+                t.name.clone(),
+                t.dims.clone(),
+                t.tensor_type,
+                raw_file[start..start + len].to_vec(),
+            ));
+        }
+    }
+    let meta_refs: Vec<(&str, GgufMetaValue)> = parsed
+        .metadata
+        .iter()
+        .map(|(k, v)| (k.as_str(), v.clone()))
+        .collect();
+    let tensor_refs: Vec<(&str, &[u64], GgufTensorType, &[u8])> = owned_tensors
+        .iter()
+        .map(|(n, d, ty, b)| (n.as_str(), d.as_slice(), *ty, b.as_slice()))
+        .collect();
+    let dir = TempDir::new("qwen4-clef2-direct-id-pause-sync");
+    let gguf_path = dir.path().join("model.gguf");
+    std::fs::write(&gguf_path, build_minimal_gguf(&meta_refs, &tensor_refs)).unwrap();
+
+    let mut inner = open_direct_metal_inner(&gguf_path, 16);
+    inner.decoder.prefill_chunk_size = 16;
+    let layers = inner.decoder.config.num_hidden_layers;
+    assert!(
+        inner.decoder.weights.direct_identity_ready(layers)
+            && !inner.decoder.weights.direct_fill_pending()
+            && inner.decoder.weights.prefill_device_slots_ready(layers),
+        "fixture must exercise DirectIdentity resumable prefill path"
+    );
+
+    let tokens: Vec<u32> = (0..16).map(|k| (k * 7 + 3) % 61 + 1).collect();
+
+    // 1. Direct `begin_resumable_prefill_pass` must catch the injected
+    //    `qwen4::prefill::pause::sync` error BEFORE `mark_pending_pool_writes_submitted`.
+    {
+        let adapter = inner.decoder.paged.as_mut().unwrap();
+        adapter.reset_for_new_request(1).unwrap();
+    }
+    let direct_err = {
+        let _fail_sync = mlx_core::array::fail_native_call_at(
+            "qwen4::prefill::pause::sync",
+            "injected_direct_identity_pause_sync_fault",
+        );
+        inner
+            .decoder
+            .begin_resumable_prefill_pass(&tokens, &[], true, 0.0001)
+            .err()
+            .expect("DirectIdentity pause must invoke checked GPU sync and fail closed")
+    };
+    assert!(
+        direct_err
+            .reason
+            .contains("injected_direct_identity_pause_sync_fault"),
+        "unexpected DirectIdentity pause error: {}",
+        direct_err.reason
+    );
+    // Error cleanup in `step_resumable_prefill_pass` drains and discards dirty
+    // pool writes and resets the decoder rather than returning `Paused`.
+    let has_pending_pool_writes = {
+        let adapter = inner.decoder.paged.as_ref().unwrap();
+        (0..layers as u32).any(|l| !adapter.pending_pool_write_arrays(l).is_empty())
+    };
+    assert!(
+        !has_pending_pool_writes,
+        "failed pause::sync error path must discard dirty paged pool writes"
+    );
+    assert!(inner.decoder.history.is_empty());
+    {
+        let adapter = inner.decoder.paged.as_mut().unwrap();
+        adapter.release_request().unwrap();
+    }
+
+    // 2. Scheduled `run_scheduled_prefill_pass` must propagate the fault,
+    //    never persist a paused checkpoint in `prefill_runs`, and clear any
+    //    speculative `scheduled_chunk_ple`.
+    let stream = Stream::default(DeviceType::Gpu);
+    inner.scheduled_turn_opened(1);
+    inner.activate_paged_seq(1).unwrap();
+    let prefix = inner
+        .prime_prefix_state(&tokens, false, 32, &[], 0)
+        .unwrap();
+    let sched_err = {
+        let _fail_sync = mlx_core::array::fail_native_call_at(
+            "qwen4::prefill::pause::sync",
+            "injected_direct_identity_pause_sync_fault",
+        );
+        inner
+            .run_scheduled_prefill_pass(
+                1,
+                &tokens,
+                &prefix,
+                0,
+                tokens.len(),
+                stream,
+                true,
+                Some(0.0001),
+            )
+            .err()
+            .expect("scheduled DirectIdentity pause must fail closed on pause::sync fault")
+    };
+    assert!(
+        sched_err
+            .reason
+            .contains("injected_direct_identity_pause_sync_fault"),
+        "unexpected scheduled pause error: {}",
+        sched_err.reason
+    );
+    assert!(
+        !inner.prefill_runs.contains_key(&1),
+        "failed pause::sync must never save a Paused ResumablePrefill checkpoint"
+    );
+    assert_eq!(inner.decoder.scheduled_chunk_ple_owner(), None);
+    assert!(!inner.decoder.has_next_chunk_ple());
+
+    inner.scheduled_turn_closed(1);
+    inner.release_scheduled_cache(1).unwrap();
+    inner.release_scheduled_recurrent_for(1);
+}
+
 #[test]
 fn clef2_plan_pool_initial_blocks_headroom_and_fallback() {
     use mlx_core::models::qwen4_exp::clef::plan_clef2_pool_initial_blocks;

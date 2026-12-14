@@ -312,6 +312,13 @@ impl DFlash2Config {
         Self::from_raw_inner(raw)
     }
 
+    #[cfg(test)]
+    pub(crate) fn from_test_json(json: &str) -> Result<Self> {
+        let raw: RawConfig = serde_json::from_str(json)
+            .map_err(|e| Error::from_reason(format!("invalid test DFlash2 config JSON: {e}")))?;
+        Self::from_raw_inner(raw)
+    }
+
     fn from_raw_inner(raw: RawConfig) -> Result<Self> {
         if !raw
             .architectures

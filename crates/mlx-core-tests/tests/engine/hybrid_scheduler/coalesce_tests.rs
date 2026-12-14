@@ -345,6 +345,7 @@ impl StepExecutor<ScheduledTurn<MockPrefix>> for CoalesceMockExecutor<'_> {
             executed_greedy_epilogue_batch: 0,
             rows_alloc_evicted: 0,
             prefill_wall_micros: 10,
+            prefill_io_wait_micros: 0,
             decode_wall_micros: 0,
         })
     }

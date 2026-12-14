@@ -1477,8 +1477,9 @@ impl Decoder {
         i: usize,
         carried: Option<hyper::CarriedHc>,
     ) -> Result<MxArray> {
+        let ple_ready = self.weights.pinned_ple_bytes() > 0;
         Ok(self
-            .mlp_matrix_for_attention_next(x, i, carried, false, false)?
+            .mlp_matrix_for_attention_next(x, i, carried, false, false, ple_ready)?
             .0)
     }
 
@@ -1615,6 +1616,7 @@ impl Decoder {
         carried: Option<hyper::CarriedHc>,
         fuse_next_attn: bool,
         metal_paced: bool,
+        ple_ready: bool,
     ) -> Result<(MxArray, Option<hyper::CarriedHc>)> {
         let (mixed, gate) = self.mlp_mix(x, i, carried)?;
         let branch = self.moe_batch(&mixed, i)?;
@@ -1640,7 +1642,7 @@ impl Decoder {
         } else {
             (Self::inject(x, &branch, &gate)?, None)
         };
-        if self.prefill_should_submit_mlp_with_pacing(i, metal_paced) {
+        if self.prefill_should_submit_mlp_with_options(i, metal_paced, ple_ready) {
             if let Some(ref next) = next_carried {
                 let extra = next.extra_eval_arrays();
                 let mut submit_refs: Vec<&MxArray> = Vec::with_capacity(3 + extra.len());
@@ -1679,6 +1681,7 @@ impl Decoder {
         branch: &MxArray,
         gate: Option<MxArray>,
         i: usize,
+        ple_ready: bool,
     ) -> Result<MxArray> {
         let gate = gate
             .ok_or_else(|| Error::from_reason("Qwen4 batched MLP is missing its injection gate"))?;
@@ -1687,7 +1690,7 @@ impl Decoder {
         // graph. Slot-bank readers remain retained until their own fence.
         // Submit Layer 0 immediately so GPU overlaps with Layer 1 PLE, then
         // groups of three.
-        if self.prefill_should_submit_mlp(i) {
+        if self.prefill_should_submit_mlp_with_options(i, false, ple_ready) {
             self.submit_mlp_with_cuda_pool_writes(&[&out])?;
         }
 

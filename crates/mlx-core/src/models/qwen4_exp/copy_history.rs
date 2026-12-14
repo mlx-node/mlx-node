@@ -147,17 +147,17 @@ impl CopyHistory {
         }
     }
 
-    /// Attempt to extend `[anchor, draft1]` with up to `max_extra` historical
-    /// continuation tokens when the trailing 6-gram `[hist[-5..], anchor]`
-    /// matches an earlier live occurrence in the ring AND the historical token
-    /// immediately following that occurrence equals `draft1`.
-    pub fn extend_from_mtp(&self, anchor: u32, draft1: u32, max_extra: usize) -> Vec<i32> {
+    /// Return the logical end position of a live 6-gram match for
+    /// `[hist[-5..], anchor]` that has at least 2 committed continuation tokens
+    /// (`match_end + 1` for `draft1` confirmation and `match_end + 2` for at
+    /// least one extra copy token), without inspecting `draft1`.
+    fn find_anchor_match_end(&self, anchor: u32, max_extra: usize) -> Option<u64> {
         if max_extra == 0 || self.table.is_empty() || self.logical_len < (NGRAM_LEN - 1) as u64 {
-            return Vec::new();
+            return None;
         }
         let tail_start = self.logical_len - (NGRAM_LEN as u64 - 1);
         if !self.valid_span(tail_start) {
-            return Vec::new();
+            return None;
         }
         let query = [
             self.at(tail_start),
@@ -169,7 +169,7 @@ impl CopyHistory {
         ];
         let entry = self.table[hash_six_gram(query)];
         if entry == 0 {
-            return Vec::new();
+            return None;
         }
         let match_end = u64::from(entry - 1);
         // Require the full 6-gram `[match_end - 5 ..= match_end]` AND at least
@@ -177,18 +177,37 @@ impl CopyHistory {
         // copy token at `match_end + 2`) to reside strictly inside committed
         // live ring bounds.
         if match_end < (NGRAM_LEN as u64 - 1) || match_end + 2 >= self.logical_len {
-            return Vec::new();
+            return None;
         }
         let match_start = match_end - (NGRAM_LEN as u64 - 1);
         if !self.valid_span(match_start) {
-            return Vec::new();
+            return None;
         }
         // Exact 6-gram verification eliminates hash-collision false positives.
         for (k, &want) in query.iter().enumerate() {
             if self.at(match_start + k as u64) != want {
-                return Vec::new();
+                return None;
             }
         }
+        Some(match_end)
+    }
+
+    /// O(1) pre-check before step 0: true iff `[hist[-5..], anchor]` has a live
+    /// historical 6-gram match with at least 2 committed continuation tokens so
+    /// [`Self::extend_from_mtp`] could possibly hit once `draft1` is known.
+    #[inline]
+    pub fn has_anchor_candidate(&self, anchor: u32, max_extra: usize) -> bool {
+        self.find_anchor_match_end(anchor, max_extra).is_some()
+    }
+
+    /// Attempt to extend `[anchor, draft1]` with up to `max_extra` historical
+    /// continuation tokens when the trailing 6-gram `[hist[-5..], anchor]`
+    /// matches an earlier live occurrence in the ring AND the historical token
+    /// immediately following that occurrence equals `draft1`.
+    pub fn extend_from_mtp(&self, anchor: u32, draft1: u32, max_extra: usize) -> Vec<i32> {
+        let Some(match_end) = self.find_anchor_match_end(anchor, max_extra) else {
+            return Vec::new();
+        };
         // MTP-1 anchor confirmation: historical follower must agree with neural `draft1`.
         if self.at(match_end + 1) != draft1 {
             return Vec::new();

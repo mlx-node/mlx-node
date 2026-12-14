@@ -94,10 +94,17 @@ pub struct PendingPleBatch {
 /// Cross-chunk prefetched async PLE batch armed during Chunk `N` (while Chunk `N`
 /// runs its remaining GPU layers) and consumed in O(1) at Chunk `N+1` when
 /// `(history_tail, tokens)` match.
-pub(super) struct PrefetchedChunkPle {
+pub(in super::super) struct PrefetchedChunkPle {
     history_tail: HistoryTail,
     tokens: Vec<u32>,
     batch: PendingPleBatch,
+}
+
+impl PrefetchedChunkPle {
+    #[inline]
+    pub(in super::super) fn matches(&self, history_tail: &[u32], tokens: &[u32]) -> bool {
+        self.history_tail.as_slice() == history_tail && self.tokens.as_slice() == tokens
+    }
 }
 
 impl PendingPleBatch {
@@ -964,12 +971,17 @@ impl Decoder {
         dtype: DType,
         pending_ple: Option<&mut PendingPleBatch>,
     ) -> Result<MxArray> {
-        if let Some(pending) = pending_ple
-            && let Some(emb) = self.finish_async_ple_entry(pending, i, 0, dtype)?
-        {
-            return Ok(emb);
-        }
-        self.ple_embeddings(tokens, i, dtype)
+        let ple_started = std::time::Instant::now();
+        let res = match pending_ple {
+            Some(pending) => match self.finish_async_ple_entry(pending, i, 0, dtype)? {
+                Some(emb) => Ok(emb),
+                None => self.ple_embeddings(tokens, i, dtype),
+            },
+            None => self.ple_embeddings(tokens, i, dtype),
+        };
+        let wait_ns = u64::try_from(ple_started.elapsed().as_nanos()).unwrap_or(u64::MAX);
+        self.last_prefill_ple_wait_ns = self.last_prefill_ple_wait_ns.saturating_add(wait_ns);
+        res
     }
 
     /// Compute PLE delta and add to `x` (`x + ple`), fusing the residual add into
@@ -1106,8 +1118,19 @@ impl Decoder {
                         len += 1;
                     })?;
                 }
-                self.weights
-                    .begin_async_ple_lookup(GGUF_PLE_KEY, &stack_rows[..len])?
+                #[cfg(any(unix, windows))]
+                {
+                    self.weights.begin_async_ple_lookup_with_priority(
+                        GGUF_PLE_KEY,
+                        &stack_rows[..len],
+                        super::super::weights::ple_pool::PleDecodePriority::Decode,
+                    )?
+                }
+                #[cfg(not(any(unix, windows)))]
+                {
+                    self.weights
+                        .begin_async_ple_lookup(GGUF_PLE_KEY, &stack_rows[..len])?
+                }
             } else {
                 let mut rows = Vec::with_capacity(total);
                 for &(history, tokens) in lanes {
@@ -1115,7 +1138,18 @@ impl Decoder {
                         rows.push(id as usize);
                     })?;
                 }
-                self.weights.begin_async_ple_lookup(GGUF_PLE_KEY, &rows)?
+                #[cfg(any(unix, windows))]
+                {
+                    self.weights.begin_async_ple_lookup_with_priority(
+                        GGUF_PLE_KEY,
+                        &rows,
+                        super::super::weights::ple_pool::PleDecodePriority::Decode,
+                    )?
+                }
+                #[cfg(not(any(unix, windows)))]
+                {
+                    self.weights.begin_async_ple_lookup(GGUF_PLE_KEY, &rows)?
+                }
             };
             if let Some(handle) = handle {
                 entries.push(PendingPleEntry {
@@ -1186,14 +1220,36 @@ impl Decoder {
                     stack_rows[len] = id as usize;
                     len += 1;
                 })?;
-                self.weights
-                    .begin_async_ple_lookup(GGUF_PLE_KEY, &stack_rows[..len])?
+                #[cfg(any(unix, windows))]
+                {
+                    self.weights.begin_async_ple_lookup_with_priority(
+                        GGUF_PLE_KEY,
+                        &stack_rows[..len],
+                        super::super::weights::ple_pool::PleDecodePriority::Prefill,
+                    )?
+                }
+                #[cfg(not(any(unix, windows)))]
+                {
+                    self.weights
+                        .begin_async_ple_lookup(GGUF_PLE_KEY, &stack_rows[..len])?
+                }
             } else {
                 let mut rows = Vec::with_capacity(total);
                 self.emit_ple_hash_ids_after(layer, history_tail, tokens, |id| {
                     rows.push(id as usize);
                 })?;
-                self.weights.begin_async_ple_lookup(GGUF_PLE_KEY, &rows)?
+                #[cfg(any(unix, windows))]
+                {
+                    self.weights.begin_async_ple_lookup_with_priority(
+                        GGUF_PLE_KEY,
+                        &rows,
+                        super::super::weights::ple_pool::PleDecodePriority::Prefill,
+                    )?
+                }
+                #[cfg(not(any(unix, windows)))]
+                {
+                    self.weights.begin_async_ple_lookup(GGUF_PLE_KEY, &rows)?
+                }
             };
             if let Some(handle) = handle {
                 entries.push(PendingPleEntry {
@@ -1222,8 +1278,7 @@ impl Decoder {
         let need = self.config.ngram_size.saturating_sub(1);
         let tail = HistoryTail::from_slice(&self.history, need);
         if let Some(prefetched) = self.next_chunk_ple.take() {
-            let matches_context = prefetched.history_tail.as_slice() == tail.as_slice()
-                && prefetched.tokens.as_slice() == tokens;
+            let matches_context = prefetched.matches(tail.as_slice(), tokens);
             let covers_all = matches_context
                 && ple_layers
                     .iter()
@@ -1244,27 +1299,31 @@ impl Decoder {
         self.begin_async_ple_prefill_after(ple_layers, tail.as_slice(), tokens)
     }
 
-    /// Arm cross-chunk background PLE decoding (`PlePool` for GGUF or
-    /// `SafePlePool` for safetensors) for `next` (following
-    /// `self.history ++ current_tokens`) so Chunk `N+1` decodes on CPU while
-    /// Chunk `N` executes its remaining GPU layers.
+    /// Build a cross-chunk background PLE decoding batch (`PlePool` for GGUF
+    /// or `SafePlePool` for safetensors) for `next` continuing `history_tail`.
     ///
-    /// Returns `Ok(true)` when every PLE layer for `next` was armed into
-    /// `self.next_chunk_ple` (allowing callers to skip redundant warm-only PLE
-    /// prefetching for the same chunk).
-    pub(super) fn arm_next_chunk_ple(
+    /// Uses only `self.config`, `self.ple_meta`, and `self.weights` (never
+    /// reads `self.history` or `self.active_seq`), so scheduled prefill can
+    /// pre-arm Chunk 0 before an interleaved decode wave with zero
+    /// `activate_row` / `park_row` overhead.
+    ///
+    /// Returns `Ok(Some((prefetched, armed_all)))` when at least one PLE layer
+    /// was armed, where `armed_all` is `true` iff every PLE layer for `next`
+    /// was armed into `prefetched`.
+    pub(in super::super) fn build_prefetched_chunk_ple(
         &mut self,
-        current_tokens: &[u32],
+        history_tail: &[u32],
         next: &[u32],
-    ) -> Result<bool> {
+        gguf_only: bool,
+    ) -> Result<Option<(PrefetchedChunkPle, bool)>> {
         // Single-token chunks route to `decode_token` and never consume `next_chunk_ple`.
         let eligible = if self.gguf() {
             self.weights.can_direct_inline(GGUF_PLE_KEY)
         } else {
-            self.can_async_safe_ple()
+            !gguf_only && self.can_async_safe_ple()
         };
-        if next.len() <= 1 || !eligible {
-            return Ok(false);
+        if next.len() <= 1 || self.in_mtp() || !eligible {
+            return Ok(None);
         }
         let layers = self.config.num_hidden_layers;
         let mut ple_layers: Vec<usize> = self
@@ -1275,7 +1334,7 @@ impl Decoder {
             .filter(|&l| l > 0 && l < layers && self.ple_meta_for(l).is_some())
             .collect();
         if ple_layers.is_empty() {
-            return Ok(false);
+            return Ok(None);
         }
         ple_layers.sort_unstable();
         ple_layers.dedup();
@@ -1293,21 +1352,47 @@ impl Decoder {
             .unwrap_or(0);
         ple_layers.truncate(max_layers);
         if ple_layers.is_empty() {
-            return Ok(false);
+            return Ok(None);
         }
         let need = self.config.ngram_size.saturating_sub(1);
-        let next_tail = HistoryTail::from_concat(&self.history, current_tokens, need);
-        self.next_chunk_ple = None;
+        let tail = HistoryTail::from_slice(history_tail, need);
         if let Some(batch) =
-            self.begin_async_ple_prefill_after(&ple_layers, next_tail.as_slice(), next)?
+            self.begin_async_ple_prefill_after(&ple_layers, tail.as_slice(), next)?
         {
             let armed_all = ple_layers.len() == total_ple_layers
                 && ple_layers.iter().all(|&l| batch.has_layer(l));
-            self.next_chunk_ple = Some(PrefetchedChunkPle {
-                history_tail: next_tail,
-                tokens: next.to_vec(),
-                batch,
-            });
+            return Ok(Some((
+                PrefetchedChunkPle {
+                    history_tail: tail,
+                    tokens: next.to_vec(),
+                    batch,
+                },
+                armed_all,
+            )));
+        }
+        Ok(None)
+    }
+
+    /// Arm cross-chunk background PLE decoding (`PlePool` for GGUF or
+    /// `SafePlePool` for safetensors) for `next` (following
+    /// `self.history ++ current_tokens`) so Chunk `N+1` decodes on CPU while
+    /// Chunk `N` executes its remaining GPU layers.
+    ///
+    /// Returns `Ok(true)` when every PLE layer for `next` was armed into
+    /// `self.next_chunk_ple` (allowing callers to skip redundant warm-only PLE
+    /// prefetching for the same chunk).
+    pub(super) fn arm_next_chunk_ple(
+        &mut self,
+        current_tokens: &[u32],
+        next: &[u32],
+    ) -> Result<bool> {
+        let need = self.config.ngram_size.saturating_sub(1);
+        let next_tail = HistoryTail::from_concat(&self.history, current_tokens, need);
+        self.next_chunk_ple = None;
+        if let Some((prefetched, armed_all)) =
+            self.build_prefetched_chunk_ple(next_tail.as_slice(), next, false)?
+        {
+            self.next_chunk_ple = Some(prefetched);
             return Ok(armed_all);
         }
         Ok(false)
@@ -1409,14 +1494,36 @@ impl Decoder {
                     stack_rows[len] = id as usize;
                     len += 1;
                 })?;
-                self.weights
-                    .begin_async_ple_lookup(GGUF_PLE_KEY, &stack_rows[..len])?
+                #[cfg(any(unix, windows))]
+                {
+                    self.weights.begin_async_ple_lookup_with_priority(
+                        GGUF_PLE_KEY,
+                        &stack_rows[..len],
+                        super::super::weights::ple_pool::PleDecodePriority::Decode,
+                    )?
+                }
+                #[cfg(not(any(unix, windows)))]
+                {
+                    self.weights
+                        .begin_async_ple_lookup(GGUF_PLE_KEY, &stack_rows[..len])?
+                }
             } else {
                 let mut rows = Vec::with_capacity(total);
                 self.emit_ple_hash_ids_tree(i, &self.history, tokens, parent, |id| {
                     rows.push(id as usize);
                 })?;
-                self.weights.begin_async_ple_lookup(GGUF_PLE_KEY, &rows)?
+                #[cfg(any(unix, windows))]
+                {
+                    self.weights.begin_async_ple_lookup_with_priority(
+                        GGUF_PLE_KEY,
+                        &rows,
+                        super::super::weights::ple_pool::PleDecodePriority::Decode,
+                    )?
+                }
+                #[cfg(not(any(unix, windows)))]
+                {
+                    self.weights.begin_async_ple_lookup(GGUF_PLE_KEY, &rows)?
+                }
             };
             if let Some(handle) = handle {
                 entries.push(PendingPleEntry {

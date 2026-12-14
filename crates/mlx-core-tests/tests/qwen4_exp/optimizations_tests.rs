@@ -4477,18 +4477,39 @@ fn wave2_forced_qsa_batch_decline_through_verify_mtp_across_compression_boundary
 /// vd=128, kc=4`) so `gdn_verify_lanes_layer` executes the real AOT Metal
 /// `qwen4_gdn_verify_batch_deferred` + `GdnVerifyTape::Deferred` path.
 fn write_metal_gdn_geometry_gguf(path: &std::path::Path) {
-    write_metal_gguf(path, 4, 128, false, false, 0x6D65_7461_4744_4E31, false);
+    write_metal_gguf(
+        path,
+        4,
+        128,
+        false,
+        false,
+        0x6D65_7461_4744_4E31,
+        false,
+        false,
+    );
 }
 
-/// Wave-2 Codex Review Round 3 Regression 1: On the real AOT Metal deferred-GDN
-/// path (`kh=16, nh=48, kd=128, vd=128`), `gdn_verify_lanes_layer` stages
-/// `(settled_state, settled_conv)` on `GdnVerifyTape::Deferred` instead of
-/// mutating `lane.state` before `verify_lanes_pass` finishes. A mid-wave
-/// failure (after layer 0 GDN OR after all GDN layers at layer 3 QSA) MUST
-/// leave the lane's original `(conv, recurrent)` and `metal_pending_gdn` 100%
-/// preserved so clearing the fault and retrying `verify_mtp` + `commit_mtp`
-/// (both `keep > 0` and `keep == 0`) matches an uninterrupted reference
-/// bit-for-bit.
+/// Wave-2 Metal Deferred-GDN In-Place Donation, `keep == 0` No-Double-Fold,
+/// Prefix-Snapshot Safety & Mid-Wave Quarantine Regression (mirroring `#544`):
+///
+/// On the real AOT Metal deferred-GDN path (`kh=16, nh=48, kd=128, vd=128`):
+/// 1. **In-place donation + `commit_mtp(keep == 0)`**:
+///    - Uniquely owned active lanes (`Arc::strong_count == 1`, `prev_masks != 0`)
+///      donate their exact GPU `recurrent` buffer in-place (`S_pre -> S_settled`)
+///      and clear `metal_pending_gdn[i]` immediately.
+///    - A shared `prefix_states`-style snapshot (`Arc::strong_count >= 2`) forces
+///      a fresh output allocation and stays bit-for-bit untouched.
+///    - Committing `keep == 0` after an in-place wave leaves `metal_pending_gdn`
+///      cleared so Wave 3 does NOT double-fold Wave 1 and matches an uninterrupted
+///      reference bit-for-bit across logits, follow-up AR step, and all caches.
+/// 2. **Multi-lane mid-wave failure quarantine**:
+///    - In a 2-lane wave (`seq 1` active with armed `metal_pending_gdn`, `seq 2`
+///      inactive with `prev_masks[1] == 0`), a mid-wave failure at layer 3 QSA
+///      quarantines ONLY mutated `seq 1` (clearing its `metal_pending_gdn`,
+///      dropping its GDN caches, and failing closed on subsequent `verify_mtp` /
+///      `step` via `check_tree_commit_failed`), while preserving any held
+///      `prefix_states` snapshot bit-for-bit AND leaving untouched peer `seq 2`
+///      100% intact and retryable with bit-for-bit parity vs reference.
 #[test]
 fn wave2_metal_deferred_gdn_verify_failure_preserves_state_and_pending_tape_for_clean_retry() {
     if !mlx_core::engine::persistence::compiled_forward_backend_available() {
@@ -4509,18 +4530,800 @@ fn wave2_metal_deferred_gdn_verify_failure_preserves_state_and_pending_tape_for_
         inner_over(decoder, vision, false)
     };
 
+    // -----------------------------------------------------------------------
+    // Part 1: In-place donation, shared `prefix_states` snapshot preservation,
+    //         and `commit_mtp(keep == 0)` with zero double-fold on Wave 3.
+    // -----------------------------------------------------------------------
+    {
+        let mut tested = make_inner();
+        let mut reference = make_inner();
+        let cfg = tested.decoder.config.clone();
+        assert_eq!(
+            (
+                cfg.linear_num_key_heads,
+                cfg.linear_num_value_heads,
+                cfg.linear_key_head_dim,
+                cfg.linear_value_head_dim,
+            ),
+            (16, 48, 128, 128)
+        );
+        let gdn_layers: Vec<usize> = (0..cfg.num_hidden_layers)
+            .filter(|&l| cfg.linear(l))
+            .collect();
+        assert_eq!(gdn_layers, vec![0, 1, 2]);
+        let vocab = cfg.vocab_size as u32;
+
+        let p = prompt(6, 3); // ratio = 4 -> (index_blocks=1, index_tail=2)
+        let p_t = prefill_seq(&mut tested, 1, &p);
+        let p_r = prefill_seq(&mut reference, 1, &p);
+        assert_eq!(
+            p_t.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+            p_r.iter().map(|v| v.to_bits()).collect::<Vec<_>>()
+        );
+
+        // Wave 1: `verify_mtp` + `commit_mtp(keep = 2)` arms `metal_pending_gdn` on all GDN layers.
+        let w1 = ScheduledVerifyRow {
+            seq_id: 1,
+            first_position: p.len() as u32,
+            tokens: vec![3 % vocab, 7 % vocab, 11 % vocab, 5 % vocab],
+            speculative: true,
+        };
+        let l1_t = tested.verify_mtp(std::slice::from_ref(&w1)).unwrap();
+        let l1_r = reference.verify_mtp(std::slice::from_ref(&w1)).unwrap();
+        assert_eq!(bits_f32(&l1_t), bits_f32(&l1_r));
+        tested
+            .commit_mtp(&[ScheduledVerifyCommit { seq_id: 1, keep: 2 }])
+            .unwrap()
+            .remove(0)
+            .unwrap();
+        reference
+            .commit_mtp(&[ScheduledVerifyCommit { seq_id: 1, keep: 2 }])
+            .unwrap()
+            .remove(0)
+            .unwrap();
+        for &l in &gdn_layers {
+            assert!(
+                tested.decoder.has_metal_pending_gdn(l),
+                "wave 1 keep=2 must arm AOT Metal deferred GDN pending tape on layer {l}"
+            );
+        }
+
+        // Drain Wave 1 CB completion handlers so uniquely owned recurrent buffers
+        // have `data_shared_ptr().use_count() == 1`, then hold a `prefix_states`-style
+        // clone on layer 0 (`Arc::strong_count == 2`) while layers 1 & 2 stay uniquely owned.
+        mlx_core::array::synchronize();
+        let pre_w2_ptrs: Vec<*const std::ffi::c_void> = gdn_layers
+            .iter()
+            .map(|&l| {
+                let (_, rec) = tested.decoder.caches[l].gdn_state();
+                rec.expect("GDN recurrent must exist").buffer_ptr()
+            })
+            .collect();
+        let prefix_snap_l0 = tested.decoder.caches[0]
+            .gdn_state()
+            .1
+            .expect("layer 0 recurrent")
+            .clone();
+        let prefix_snap_l0_bits = bits_f32(&prefix_snap_l0);
+        // `bits_f32` called `to_float32` on `prefix_snap_l0`; synchronize to release
+        // any transient completion-handler refs on layers 1 & 2.
+        mlx_core::array::synchronize();
+
+        // Wave 2: folds Wave 1's committed `keep = 2` in-place on layers 1 & 2,
+        // allocates fresh on shared layer 0, then commits `keep == 0`!
+        let pos2 = p.len() + 2;
+        let w2 = ScheduledVerifyRow {
+            seq_id: 1,
+            first_position: pos2 as u32,
+            tokens: vec![4 % vocab, 9 % vocab, 2 % vocab, 8 % vocab],
+            speculative: true,
+        };
+        let l2_t = tested.verify_mtp(std::slice::from_ref(&w2)).unwrap();
+        let l2_r = reference.verify_mtp(std::slice::from_ref(&w2)).unwrap();
+        assert_eq!(
+            bits_f32(&l2_t),
+            bits_f32(&l2_r),
+            "wave 2 logits must match reference bit-for-bit"
+        );
+        // Inspect seq 1's parked state before `commit_mtp(keep = 0)`:
+        // - Shared `prefix_states` layer 0 (`Arc::strong_count == 2`) CANNOT donate
+        //   in-place, so its live cache and `metal_pending_gdn[0]` stay untouched
+        //   during verify while the freshly allocated `settled_state` is staged on
+        //   the verify ticket for commit.
+        // - Uniquely owned active layers 1 & 2 donate their exact GPU buffers in-place.
+        {
+            let st1 = tested.rows.get(&1).expect("seq 1 parked after verify_mtp");
+            let ptr0 = st1.caches()[0]
+                .gdn_state()
+                .1
+                .expect("layer 0 pre-wave recurrent")
+                .buffer_ptr();
+            assert_eq!(
+                ptr0, pre_w2_ptrs[0],
+                "shared prefix_states layer 0 must leave live recurrent cache untouched until commit"
+            );
+            assert!(
+                tested.mtp.pending_gdn_in_place_mutated(1),
+                "layers 1 & 2 donated in-place so seq 1 must report gdn_in_place_mutated == true"
+            );
+            for (idx, &l) in gdn_layers.iter().enumerate().skip(1) {
+                let ptr_l = st1.caches()[l]
+                    .gdn_state()
+                    .1
+                    .expect("donated layer settled recurrent")
+                    .buffer_ptr();
+                assert_eq!(
+                    ptr_l, pre_w2_ptrs[idx],
+                    "uniquely owned active layer {l} MUST donate exact GPU buffer in-place"
+                );
+            }
+        }
+        assert_eq!(
+            bits_f32(&prefix_snap_l0),
+            prefix_snap_l0_bits,
+            "held prefix_states snapshot MUST remain bit-for-bit untouched during verify"
+        );
+
+        tested
+            .commit_mtp(&[ScheduledVerifyCommit { seq_id: 1, keep: 0 }])
+            .unwrap()
+            .remove(0)
+            .unwrap();
+        reference
+            .commit_mtp(&[ScheduledVerifyCommit { seq_id: 1, keep: 0 }])
+            .unwrap()
+            .remove(0)
+            .unwrap();
+        assert_ne!(
+            tested.decoder.caches[0]
+                .gdn_state()
+                .1
+                .expect("layer 0 settled recurrent after commit")
+                .buffer_ptr(),
+            pre_w2_ptrs[0],
+            "committing shared prefix_states layer 0 MUST install the freshly allocated settled buffer"
+        );
+        assert_eq!(
+            bits_f32(&prefix_snap_l0),
+            prefix_snap_l0_bits,
+            "held prefix_states snapshot MUST remain bit-for-bit untouched after commit"
+        );
+        drop(prefix_snap_l0);
+        for &l in &gdn_layers {
+            assert!(
+                !tested.decoder.has_metal_pending_gdn(l),
+                "keep=0 commit after in-place wave must leave metal_pending_gdn[{l}] cleared"
+            );
+        }
+        assert_eq!(tested.decoder.history.len(), pos2);
+
+        // Wave 3 after `keep == 0`: MUST NOT double-fold Wave 1 and must match reference bit-for-bit!
+        let w3 = ScheduledVerifyRow {
+            seq_id: 1,
+            first_position: pos2 as u32,
+            tokens: vec![6 % vocab, 1 % vocab, 10 % vocab, 12 % vocab],
+            speculative: true,
+        };
+        let l3_t = tested.verify_mtp(std::slice::from_ref(&w3)).unwrap();
+        let l3_r = reference.verify_mtp(std::slice::from_ref(&w3)).unwrap();
+        assert_eq!(
+            bits_f32(&l3_t),
+            bits_f32(&l3_r),
+            "wave 3 logits after keep=0 must match reference bit-for-bit (zero double-fold)"
+        );
+        tested
+            .commit_mtp(&[ScheduledVerifyCommit { seq_id: 1, keep: 2 }])
+            .unwrap()
+            .remove(0)
+            .unwrap();
+        reference
+            .commit_mtp(&[ScheduledVerifyCommit { seq_id: 1, keep: 2 }])
+            .unwrap()
+            .remove(0)
+            .unwrap();
+
+        let next_tok = 9 % vocab;
+        assert_eq!(
+            bits_f32(&tested.decoder.step(next_tok).unwrap()),
+            bits_f32(&reference.decoder.step(next_tok).unwrap()),
+            "follow-up AR step after keep=0 + Wave 3 must match reference bit-for-bit"
+        );
+        for (layer, (x, y)) in tested
+            .decoder
+            .caches
+            .iter()
+            .zip(&reference.decoder.caches)
+            .enumerate()
+        {
+            let (xa, ya): (Vec<_>, Vec<_>) = (x.arrays().collect(), y.arrays().collect());
+            assert_eq!(xa.len(), ya.len(), "layer {layer} cache array count");
+            for (k, (a, b)) in xa.iter().zip(&ya).enumerate() {
+                assert_same_bits(a, b, &format!("keep=0 wave3 layer {layer} array {k}"));
+            }
+        }
+    }
+
+    // -----------------------------------------------------------------------
+    // Part 2: Multi-lane mid-wave failure quarantines ONLY mutated active
+    //         `seq 1`, preserves shared `prefix_states` snapshot bit-for-bit,
+    //         and leaves untouched inactive peer `seq 2` intact & retryable!
+    // -----------------------------------------------------------------------
+    {
+        let mut tested = make_inner();
+        let mut reference = make_inner();
+        let cfg = tested.decoder.config.clone();
+        let gdn_layers: Vec<usize> = (0..cfg.num_hidden_layers)
+            .filter(|&l| cfg.linear(l))
+            .collect();
+        let vocab = cfg.vocab_size as u32;
+
+        let snapshot_gdn = |inner: &Inner| -> Vec<(Vec<u32>, Vec<u32>)> {
+            gdn_layers
+                .iter()
+                .map(|&l| {
+                    let (conv, rec) = inner.decoder.caches[l].gdn_state();
+                    (
+                        bits_f32(conv.expect("GDN conv must exist")),
+                        bits_f32(rec.expect("GDN recurrent must exist")),
+                    )
+                })
+                .collect()
+        };
+
+        let p1 = prompt(6, 3);
+        let p2 = prompt(7, 11);
+        let _ = prefill_seq(&mut tested, 1, &p1);
+        let _ = prefill_seq(&mut tested, 2, &p2);
+        let _ = prefill_seq(&mut reference, 2, &p2);
+
+        // Arm `metal_pending_gdn` on `seq 1` ONLY via Wave 1 + `commit_mtp(keep = 2)`.
+        let w1_seq1 = ScheduledVerifyRow {
+            seq_id: 1,
+            first_position: p1.len() as u32,
+            tokens: vec![3 % vocab, 7 % vocab, 11 % vocab, 5 % vocab],
+            speculative: true,
+        };
+        let _ = tested.verify_mtp(std::slice::from_ref(&w1_seq1)).unwrap();
+        tested
+            .commit_mtp(&[ScheduledVerifyCommit { seq_id: 1, keep: 2 }])
+            .unwrap()
+            .remove(0)
+            .unwrap();
+        for &l in &gdn_layers {
+            assert!(tested.decoder.has_metal_pending_gdn(l));
+        }
+
+        // Hold a `prefix_states`-style snapshot on `seq 1` layer 0 (`Arc::strong_count == 2`).
+        let seq1_prefix_snap = tested.decoder.caches[0]
+            .gdn_state()
+            .1
+            .expect("seq 1 layer 0 recurrent")
+            .clone();
+        let seq1_prefix_snap_bits = bits_f32(&seq1_prefix_snap);
+
+        // Snapshot untouched peer `seq 2`'s pre-wave GDN state.
+        tested.activate_paged_seq(2).unwrap();
+        for &l in &gdn_layers {
+            assert!(!tested.decoder.has_metal_pending_gdn(l));
+        }
+        let pre_w2_seq2_gdn = snapshot_gdn(&tested);
+
+        // 2-lane Wave 2 (`seq 1` active, `seq 2` inactive): fail at layer 3 QSA
+        // AFTER all 3 GDN layers mutated `seq 1` in-place while leaving `seq 2` untouched!
+        let pos1 = p1.len() + 2;
+        let pos2 = p2.len();
+        let make_w2_seq1 = || ScheduledVerifyRow {
+            seq_id: 1,
+            first_position: pos1 as u32,
+            tokens: vec![4 % vocab, 9 % vocab, 2 % vocab, 8 % vocab],
+            speculative: true,
+        };
+        let make_w2_seq2 = || ScheduledVerifyRow {
+            seq_id: 2,
+            first_position: pos2 as u32,
+            tokens: vec![5 % vocab, 10 % vocab, 1 % vocab, 6 % vocab],
+            speculative: true,
+        };
+        {
+            let _fail = mlx_core::array::fail_native_call_at(
+                "qwen4::decoder::block",
+                "injected_metal_gdn_layer3_qsa",
+            );
+            let err = match tested.verify_mtp(&[make_w2_seq1(), make_w2_seq2()]) {
+                Ok(_) => panic!("expected injected failure at layer 3 QSA block submit"),
+                Err(err) => err,
+            };
+            assert!(
+                err.reason.contains("injected_metal_gdn_layer3_qsa"),
+                "unexpected error: {}",
+                err.reason
+            );
+        }
+
+        // 1. Mutated active `seq 1` MUST be quarantined, with GDN caches dropped,
+        //    `metal_pending_gdn` cleared, and subsequent `verify_mtp` failing closed.
+        assert!(
+            tested.decoder.check_tree_commit_failed(1).is_err(),
+            "mutated active seq 1 MUST be quarantined after mid-wave failure"
+        );
+        tested.activate_paged_seq(1).unwrap();
+        assert!(!tested.mtp.has_pending(1));
+        assert_eq!(tested.decoder.history.len(), pos1);
+        assert_eq!(
+            tested
+                .decoder
+                .paged
+                .as_ref()
+                .unwrap()
+                .request_tokens()
+                .len(),
+            pos1
+        );
+        for &l in &gdn_layers {
+            assert!(
+                !tested.decoder.has_metal_pending_gdn(l),
+                "quarantined seq 1 must have metal_pending_gdn[{l}] cleared"
+            );
+            let (conv, rec) = tested.decoder.caches[l].gdn_state();
+            assert!(
+                conv.is_none() && rec.is_none(),
+                "quarantined seq 1 must have GDN cache[{l}] dropped"
+            );
+        }
+        assert!(
+            tested.verify_mtp(&[make_w2_seq1()]).is_err(),
+            "subsequent verify_mtp on quarantined seq 1 MUST fail closed"
+        );
+        assert!(
+            tested.decoder.step(1 % vocab).is_err(),
+            "subsequent step on quarantined seq 1 MUST fail closed"
+        );
+
+        // 2. Shared `prefix_states` snapshot of `seq 1` layer 0 MUST remain bit-for-bit intact!
+        assert_eq!(
+            bits_f32(&seq1_prefix_snap),
+            seq1_prefix_snap_bits,
+            "shared prefix_states snapshot MUST be preserved bit-for-bit despite seq 1 failure"
+        );
+
+        // 3. Untouched inactive peer `seq 2` MUST NOT be quarantined, preserves exact
+        //    pre-wave GDN caches, and retries cleanly with bit-for-bit parity vs reference!
+        assert!(
+            tested.decoder.check_tree_commit_failed(2).is_ok(),
+            "untouched inactive peer seq 2 MUST NOT be quarantined"
+        );
+        tested.activate_paged_seq(2).unwrap();
+        assert!(!tested.mtp.has_pending(2));
+        assert_eq!(tested.decoder.history.len(), pos2);
+        assert_eq!(
+            tested
+                .decoder
+                .paged
+                .as_ref()
+                .unwrap()
+                .request_tokens()
+                .len(),
+            pos2
+        );
+        assert_eq!(
+            snapshot_gdn(&tested),
+            pre_w2_seq2_gdn,
+            "untouched inactive peer seq 2 must preserve exact pre-wave GDN state"
+        );
+
+        let l2_seq2_t = tested.verify_mtp(&[make_w2_seq2()]).unwrap();
+        let l2_seq2_r = reference.verify_mtp(&[make_w2_seq2()]).unwrap();
+        assert_eq!(
+            bits_f32(&l2_seq2_t),
+            bits_f32(&l2_seq2_r),
+            "retried peer seq 2 logits must match uninterrupted reference bit-for-bit"
+        );
+        tested
+            .commit_mtp(&[ScheduledVerifyCommit { seq_id: 2, keep: 2 }])
+            .unwrap()
+            .remove(0)
+            .unwrap();
+        reference
+            .commit_mtp(&[ScheduledVerifyCommit { seq_id: 2, keep: 2 }])
+            .unwrap()
+            .remove(0)
+            .unwrap();
+        let next_tok = 9 % vocab;
+        assert_eq!(
+            bits_f32(&tested.decoder.step(next_tok).unwrap()),
+            bits_f32(&reference.decoder.step(next_tok).unwrap()),
+            "peer seq 2 follow-up AR step must match uninterrupted reference bit-for-bit"
+        );
+    }
+}
+
+fn make_direct_metal_gdn_inner(gguf_path: &std::path::Path) -> Inner {
+    let store = weights::Store::open_fixture(gguf_path, None).unwrap();
+    let mut c = gguf::config(&store).unwrap();
+    c.kv_format = mlx_core::transformer::KvFormat::Bf16;
+    c.ple_layer_ids.clear();
+    let vision = media::Vision::metadata(&serde_json::Value::Null, &store, &c).unwrap();
+    let mut decoder = decoder::Decoder::new(c.clone(), store).unwrap();
+    decoder.weights.plan_fixture_store().unwrap();
+    decoder.register_cache_limit();
+    decoder.weights.select_residency(0).unwrap();
+    decoder.weights.prepare_hot().unwrap();
+    decoder.weights.start_direct_fill().unwrap();
+    let probe = MxArray::from_uint32(&[0], &[1]).unwrap();
+    for layer in 0..decoder.config.num_hidden_layers {
+        decoder
+            .weights
+            .device_expert_slots(layer, &probe)
+            .unwrap()
+            .expect("direct layer slots must be filled");
+    }
+    decoder.weights.start_direct_fill().unwrap();
+    decoder.weights.publish_live();
+    decoder.residency_changed();
+    decoder.paged = Some(paged::create_fixture(&c).unwrap());
+    assert!(
+        decoder.weights.plan.direct,
+        "direct Metal plan must be active so multi-lane verify_mtp enters batched verify_lanes"
+    );
+    inner_over(decoder, vision, false)
+}
+
+/// Codex Round 3 Regression: `commit_mtp` MUST run checked GPU completion
+/// (`qwen4::mtp::commit_mutated_sync`) for ALL waves containing an in-place
+/// GDN-mutated lane — even when every lane commits positive `keep >= 1` AND
+/// output logits are already marked available (`mlx_array_is_available == true`,
+/// since Metal can signal output events after an earlier CB carrying the
+/// in-place GDN fold faulted).
+#[test]
+fn wave2_metal_commit_mtp_positive_keep_checked_gpu_sync_quarantines_mutated_lanes() {
+    if !mlx_core::engine::persistence::compiled_forward_backend_available() {
+        return;
+    }
+    let _host = memory::scoped_fixture_host();
+    let dir = Temp::new();
+    let gguf_path = dir.0.join("metal-gdn-positive-keep.gguf");
+    write_metal_gguf(
+        &gguf_path,
+        4,
+        128,
+        false,
+        false,
+        0x6D65_7461_4744_4E31,
+        true,
+        true,
+    );
+
+    let make_inner = || make_direct_metal_gdn_inner(&gguf_path);
+
+    // Part 1: 2-lane Wave 2 where BOTH lanes mutate GDN in-place, logits are
+    // already evaluated/available, and `qwen4::mtp::commit_mutated_sync` faults
+    // while committing positive `keep >= 1` for EVERY lane.
+    {
+        let mut tested = make_inner();
+        let cfg = tested.decoder.config.clone();
+        let gdn_layers: Vec<usize> = (0..cfg.num_hidden_layers)
+            .filter(|&l| cfg.linear(l))
+            .collect();
+        assert_eq!(gdn_layers, vec![0, 1, 2]);
+        let vocab = cfg.vocab_size as u32;
+
+        let p1 = prompt(6, 3);
+        let p2 = prompt(7, 11);
+        let _ = prefill_seq(&mut tested, 1, &p1);
+        let _ = prefill_seq(&mut tested, 2, &p2);
+
+        // Wave 1: arm `metal_pending_gdn` on BOTH seq 1 (keep=2) and seq 2 (keep=1).
+        let w1_rows = [
+            ScheduledVerifyRow {
+                seq_id: 1,
+                first_position: p1.len() as u32,
+                tokens: vec![3 % vocab, 7 % vocab, 11 % vocab, 5 % vocab],
+                speculative: true,
+            },
+            ScheduledVerifyRow {
+                seq_id: 2,
+                first_position: p2.len() as u32,
+                tokens: vec![2 % vocab, 8 % vocab, 4 % vocab, 9 % vocab],
+                speculative: true,
+            },
+        ];
+        let l1 = tested.verify_mtp(&w1_rows).unwrap();
+        l1.eval();
+        for res in tested
+            .commit_mtp(&[
+                ScheduledVerifyCommit { seq_id: 1, keep: 2 },
+                ScheduledVerifyCommit { seq_id: 2, keep: 1 },
+            ])
+            .unwrap()
+        {
+            res.unwrap();
+        }
+        for seq in [1u32, 2] {
+            tested.activate_paged_seq(seq).unwrap();
+            for &l in &gdn_layers {
+                assert!(
+                    tested.decoder.has_metal_pending_gdn(l),
+                    "Wave 1 must arm metal_pending_gdn[{l}] on seq {seq}"
+                );
+            }
+        }
+        mlx_core::array::synchronize();
+
+        // Wave 2: both lanes fold Wave 1's pending GDN in-place (`gdn_in_place_mutated == true`).
+        let pos1 = p1.len() + 2;
+        let pos2 = p2.len() + 1;
+        let make_w2_1 = || ScheduledVerifyRow {
+            seq_id: 1,
+            first_position: pos1 as u32,
+            tokens: vec![4 % vocab, 9 % vocab, 2 % vocab, 8 % vocab],
+            speculative: true,
+        };
+        let make_w2_2 = || ScheduledVerifyRow {
+            seq_id: 2,
+            first_position: pos2 as u32,
+            tokens: vec![5 % vocab, 10 % vocab, 1 % vocab, 6 % vocab],
+            speculative: true,
+        };
+        let l2 = tested.verify_mtp(&[make_w2_1(), make_w2_2()]).unwrap();
+        assert!(
+            tested.mtp.pending_gdn_in_place_mutated(1)
+                && tested.mtp.pending_gdn_in_place_mutated(2),
+            "Wave 2 must mark both active lanes as gdn_in_place_mutated == true"
+        );
+
+        // Explicitly evaluate Wave 2 logits BEFORE `commit_mtp` so every lane's
+        // pending logits are already available (`mlx_array_is_available == true`).
+        l2.eval();
+        assert!(
+            unsafe { mlx_sys::mlx_array_is_available(l2.as_raw_ptr()) },
+            "Wave 2 logits must be already available before commit_mtp"
+        );
+        assert!(
+            tested.mtp.pending_logits_available(1) && tested.mtp.pending_logits_available(2),
+            "both pending lanes must observe mlx_array_is_available == true"
+        );
+
+        // Fault `qwen4::mtp::commit_mutated_sync` while committing positive `keep >= 1`
+        // for EVERY lane.
+        let commit_results = {
+            let _fail = mlx_core::array::fail_native_call_at(
+                "qwen4::mtp::commit_mutated_sync",
+                "injected_positive_keep_mutated_sync_fault",
+            );
+            tested
+                .commit_mtp(&[
+                    ScheduledVerifyCommit { seq_id: 1, keep: 2 },
+                    ScheduledVerifyCommit { seq_id: 2, keep: 1 },
+                ])
+                .unwrap()
+        };
+        assert_eq!(commit_results.len(), 2);
+        for (idx, res) in commit_results.into_iter().enumerate() {
+            let err = res.expect_err("positive-keep mutated lane must fail closed on sync fault");
+            assert!(
+                err.reason.contains("qwen4::mtp::commit_mutated_sync")
+                    && err
+                        .reason
+                        .contains("injected_positive_keep_mutated_sync_fault"),
+                "lane {idx} unexpected error: {}",
+                err.reason
+            );
+        }
+
+        // Every mutated lane must have paged KV rolled back, history pinned at
+        // pre-Wave-2 length, pending dropped, active GDN caches cleared,
+        // quarantine armed, and subsequent `verify_mtp` / `step` failing closed.
+        for (seq, pre_pos, retry_row) in [(1u32, pos1, make_w2_1()), (2u32, pos2, make_w2_2())] {
+            let q_err = tested
+                .decoder
+                .check_tree_commit_failed(seq)
+                .expect_err("mutated lane MUST be quarantined after commit_mutated_sync fault");
+            assert!(
+                q_err
+                    .reason
+                    .contains("injected_positive_keep_mutated_sync_fault"),
+                "seq {seq} unexpected quarantine reason: {}",
+                q_err.reason
+            );
+            tested.activate_paged_seq(seq).unwrap();
+            assert!(!tested.mtp.has_pending(seq));
+            assert_eq!(
+                tested.decoder.history.len(),
+                pre_pos,
+                "seq {seq} history must stay at pre-Wave-2 length"
+            );
+            assert_eq!(
+                tested
+                    .decoder
+                    .paged
+                    .as_ref()
+                    .unwrap()
+                    .request_tokens()
+                    .len(),
+                pre_pos,
+                "seq {seq} paged KV tokens must roll back to pre-Wave-2 length"
+            );
+            for &l in &gdn_layers {
+                assert!(
+                    !tested.decoder.has_metal_pending_gdn(l),
+                    "quarantined seq {seq} must have metal_pending_gdn[{l}] cleared"
+                );
+                let (conv, rec) = tested.decoder.caches[l].gdn_state();
+                assert!(
+                    conv.is_none() && rec.is_none(),
+                    "quarantined seq {seq} must drop active GDN cache[{l}]"
+                );
+            }
+            assert!(
+                tested.verify_mtp(&[retry_row]).is_err(),
+                "subsequent verify_mtp on quarantined seq {seq} MUST fail closed"
+            );
+            assert!(
+                tested.decoder.step(1 % vocab).is_err(),
+                "subsequent step on quarantined seq {seq} MUST fail closed"
+            );
+        }
+    }
+
+    // Part 2: Mixed 2-lane Wave 2 (`seq 1` mutated, `seq 2` unmutated) with
+    // positive `keep >= 1` for both lanes and a `commit_mutated_sync` fault:
+    // neither lane commits from the faulted wave, `seq 1` is quarantined with
+    // GDN caches cleared, while untouched `seq 2` stays un-quarantined with
+    // pre-Wave-2 GDN caches intact and retries bit-for-bit vs reference!
+    {
+        let mut tested = make_inner();
+        let mut reference = make_inner();
+        let cfg = tested.decoder.config.clone();
+        let gdn_layers: Vec<usize> = (0..cfg.num_hidden_layers)
+            .filter(|&l| cfg.linear(l))
+            .collect();
+        let vocab = cfg.vocab_size as u32;
+
+        let snapshot_gdn = |inner: &Inner| -> Vec<(Vec<u32>, Vec<u32>)> {
+            gdn_layers
+                .iter()
+                .map(|&l| {
+                    let (conv, rec) = inner.decoder.caches[l].gdn_state();
+                    (
+                        bits_f32(conv.expect("GDN conv must exist")),
+                        bits_f32(rec.expect("GDN recurrent must exist")),
+                    )
+                })
+                .collect()
+        };
+
+        let p1 = prompt(6, 3);
+        let p2 = prompt(7, 11);
+        let _ = prefill_seq(&mut tested, 1, &p1);
+        let _ = prefill_seq(&mut tested, 2, &p2);
+        let _ = prefill_seq(&mut reference, 2, &p2);
+
+        // Arm `metal_pending_gdn` on `seq 1` ONLY.
+        let w1_seq1 = ScheduledVerifyRow {
+            seq_id: 1,
+            first_position: p1.len() as u32,
+            tokens: vec![3 % vocab, 7 % vocab, 11 % vocab, 5 % vocab],
+            speculative: true,
+        };
+        let _ = tested.verify_mtp(std::slice::from_ref(&w1_seq1)).unwrap();
+        tested
+            .commit_mtp(&[ScheduledVerifyCommit { seq_id: 1, keep: 2 }])
+            .unwrap()
+            .remove(0)
+            .unwrap();
+        tested.activate_paged_seq(2).unwrap();
+        let pre_w2_seq2_gdn = snapshot_gdn(&tested);
+        mlx_core::array::synchronize();
+
+        let pos1 = p1.len() + 2;
+        let pos2 = p2.len();
+        let w2_1 = ScheduledVerifyRow {
+            seq_id: 1,
+            first_position: pos1 as u32,
+            tokens: vec![4 % vocab, 9 % vocab, 2 % vocab, 8 % vocab],
+            speculative: true,
+        };
+        let make_w2_2 = || ScheduledVerifyRow {
+            seq_id: 2,
+            first_position: pos2 as u32,
+            tokens: vec![5 % vocab, 10 % vocab, 1 % vocab, 6 % vocab],
+            speculative: true,
+        };
+        let l2 = tested.verify_mtp(&[w2_1, make_w2_2()]).unwrap();
+        assert!(tested.mtp.pending_gdn_in_place_mutated(1));
+        assert!(!tested.mtp.pending_gdn_in_place_mutated(2));
+        l2.eval();
+        assert!(tested.mtp.pending_logits_available(1) && tested.mtp.pending_logits_available(2));
+
+        let commit_results = {
+            let _fail = mlx_core::array::fail_native_call_at(
+                "qwen4::mtp::commit_mutated_sync",
+                "injected_mixed_wave_mutated_sync_fault",
+            );
+            tested
+                .commit_mtp(&[
+                    ScheduledVerifyCommit { seq_id: 1, keep: 2 },
+                    ScheduledVerifyCommit { seq_id: 2, keep: 2 },
+                ])
+                .unwrap()
+        };
+        assert!(commit_results[0].is_err());
+        assert!(
+            commit_results[1].is_err(),
+            "unmutated peer lane with keep > 0 must not commit tokens from a GPU-faulted wave"
+        );
+        assert!(tested.decoder.check_tree_commit_failed(1).is_err());
+        assert!(
+            tested.decoder.check_tree_commit_failed(2).is_ok(),
+            "unmutated peer seq 2 must NOT be quarantined"
+        );
+        tested.activate_paged_seq(2).unwrap();
+        assert!(!tested.mtp.has_pending(2));
+        assert_eq!(tested.decoder.history.len(), pos2);
+        assert_eq!(
+            tested
+                .decoder
+                .paged
+                .as_ref()
+                .unwrap()
+                .request_tokens()
+                .len(),
+            pos2
+        );
+        assert_eq!(snapshot_gdn(&tested), pre_w2_seq2_gdn);
+
+        // Untouched peer `seq 2` retries cleanly with bit-exact parity vs reference!
+        let retry_t = tested.verify_mtp(&[make_w2_2()]).unwrap();
+        let retry_r = reference.verify_mtp(&[make_w2_2()]).unwrap();
+        assert_eq!(bits_f32(&retry_t), bits_f32(&retry_r));
+        tested
+            .commit_mtp(&[ScheduledVerifyCommit { seq_id: 2, keep: 2 }])
+            .unwrap()
+            .remove(0)
+            .unwrap();
+        reference
+            .commit_mtp(&[ScheduledVerifyCommit { seq_id: 2, keep: 2 }])
+            .unwrap()
+            .remove(0)
+            .unwrap();
+        let next_tok = 9 % vocab;
+        assert_eq!(
+            bits_f32(&tested.decoder.step(next_tok).unwrap()),
+            bits_f32(&reference.decoder.step(next_tok).unwrap()),
+        );
+    }
+}
+
+/// Codex Round 4 Regression (Fix 1): On a GPU-faulted mixed wave (`seq 1`
+/// mutated with `keep >= 1`, unmutated peer `seq 2` with `keep == 0`),
+/// `commit_mtp` MUST take the clean rollback branch for `seq 2` even when
+/// `keep == 0` — rolling back KV & dropping the pending ticket WITHOUT ever
+/// calling `prepare_commit` / overwriting `seq 2`'s pre-wave conv/recurrent
+/// caches and WITHOUT quarantining `seq 2`, so `seq 2` retries bit-for-bit!
+#[test]
+fn wave2_metal_commit_mtp_failed_wave_unmutated_peer_keep_zero_skips_prepare_commit() {
+    if !mlx_core::engine::persistence::compiled_forward_backend_available() {
+        return;
+    }
+    let _host = memory::scoped_fixture_host();
+    let dir = Temp::new();
+    let gguf_path = dir.0.join("metal-gdn-peer-keep0.gguf");
+    write_metal_gguf(
+        &gguf_path,
+        4,
+        128,
+        false,
+        false,
+        0x6D65_7461_4744_4E31,
+        true,
+        true,
+    );
+
+    let make_inner = || make_direct_metal_gdn_inner(&gguf_path);
+
     let mut tested = make_inner();
     let mut reference = make_inner();
     let cfg = tested.decoder.config.clone();
-    assert_eq!(
-        (
-            cfg.linear_num_key_heads,
-            cfg.linear_num_value_heads,
-            cfg.linear_key_head_dim,
-            cfg.linear_value_head_dim,
-        ),
-        (16, 48, 128, 128)
-    );
     let gdn_layers: Vec<usize> = (0..cfg.num_hidden_layers)
         .filter(|&l| cfg.linear(l))
         .collect();
@@ -4539,25 +5342,2484 @@ fn wave2_metal_deferred_gdn_verify_failure_preserves_state_and_pending_tape_for_
             })
             .collect()
     };
+    let snapshot_gdn_ptrs =
+        |inner: &Inner| -> Vec<(*const std::ffi::c_void, *const std::ffi::c_void)> {
+            gdn_layers
+                .iter()
+                .map(|&l| {
+                    let (conv, rec) = inner.decoder.caches[l].gdn_state();
+                    let conv_ptr = conv.expect("GDN conv must exist").buffer_ptr();
+                    let rec_ptr = rec.expect("GDN recurrent must exist").buffer_ptr();
+                    assert!(!conv_ptr.is_null() && !rec_ptr.is_null());
+                    (conv_ptr, rec_ptr)
+                })
+                .collect()
+        };
 
-    let p = prompt(6, 3); // ratio = 4 -> (index_blocks=1, index_tail=2)
-    let p_t = prefill_seq(&mut tested, 1, &p);
-    let p_r = prefill_seq(&mut reference, 1, &p);
-    assert_eq!(
-        p_t.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
-        p_r.iter().map(|v| v.to_bits()).collect::<Vec<_>>()
-    );
+    let p1 = prompt(6, 3);
+    let p2 = prompt(7, 11);
+    let _ = prefill_seq(&mut tested, 1, &p1);
+    let _ = prefill_seq(&mut tested, 2, &p2);
+    let _ = prefill_seq(&mut reference, 2, &p2);
 
-    // Wave 1: `verify_mtp` + `commit_mtp(keep = 2)` arms `metal_pending_gdn` on all GDN layers.
-    let w1 = ScheduledVerifyRow {
+    // Arm `metal_pending_gdn` on `seq 1` ONLY via Wave 1 + `commit_mtp(keep = 2)`.
+    let w1_seq1 = ScheduledVerifyRow {
         seq_id: 1,
-        first_position: p.len() as u32,
+        first_position: p1.len() as u32,
         tokens: vec![3 % vocab, 7 % vocab, 11 % vocab, 5 % vocab],
         speculative: true,
     };
-    let l1_t = tested.verify_mtp(std::slice::from_ref(&w1)).unwrap();
-    let l1_r = reference.verify_mtp(std::slice::from_ref(&w1)).unwrap();
-    assert_eq!(bits_f32(&l1_t), bits_f32(&l1_r));
+    let l1 = tested.verify_mtp(std::slice::from_ref(&w1_seq1)).unwrap();
+    l1.eval();
+    tested
+        .commit_mtp(&[ScheduledVerifyCommit { seq_id: 1, keep: 2 }])
+        .unwrap()
+        .remove(0)
+        .unwrap();
+
+    // Snapshot untouched peer `seq 2`'s exact pre-Wave-2 conv/recurrent bits + pointers
+    // (`snapshot_gdn` materializes the arrays so their `buffer_ptr()`s are non-null).
+    tested.activate_paged_seq(2).unwrap();
+    for &l in &gdn_layers {
+        assert!(!tested.decoder.has_metal_pending_gdn(l));
+    }
+    let pre_w2_seq2_gdn = snapshot_gdn(&tested);
+    mlx_core::array::synchronize();
+    let pre_w2_seq2_ptrs = snapshot_gdn_ptrs(&tested);
+
+    // Mixed Wave 2: `seq 1` mutates GDN in-place; `seq 2` is an unmutated peer.
+    let pos1 = p1.len() + 2;
+    let pos2 = p2.len();
+    let make_w2_1 = || ScheduledVerifyRow {
+        seq_id: 1,
+        first_position: pos1 as u32,
+        tokens: vec![4 % vocab, 9 % vocab, 2 % vocab, 8 % vocab],
+        speculative: true,
+    };
+    let make_w2_2 = || ScheduledVerifyRow {
+        seq_id: 2,
+        first_position: pos2 as u32,
+        tokens: vec![5 % vocab, 10 % vocab, 1 % vocab, 6 % vocab],
+        speculative: true,
+    };
+    let l2 = tested.verify_mtp(&[make_w2_1(), make_w2_2()]).unwrap();
+    assert!(tested.mtp.pending_gdn_in_place_mutated(1));
+    assert!(!tested.mtp.pending_gdn_in_place_mutated(2));
+    l2.eval();
+    assert!(tested.mtp.pending_logits_available(1) && tested.mtp.pending_logits_available(2));
+
+    // Fault `qwen4::mtp::commit_mutated_sync` while committing `seq 1` (`keep = 2`)
+    // and unmutated peer `seq 2` (`keep == 0`).
+    let commit_results = {
+        let _fail = mlx_core::array::fail_native_call_at(
+            "qwen4::mtp::commit_mutated_sync",
+            "injected_mixed_wave_peer_keep0_fault",
+        );
+        tested
+            .commit_mtp(&[
+                ScheduledVerifyCommit { seq_id: 1, keep: 2 },
+                ScheduledVerifyCommit { seq_id: 2, keep: 0 },
+            ])
+            .unwrap()
+    };
+    assert_eq!(commit_results.len(), 2);
+    let err1 = commit_results[0]
+        .as_ref()
+        .expect_err("mutated seq 1 must fail closed on GPU sync fault");
+    assert!(
+        err1.reason.contains("injected_mixed_wave_peer_keep0_fault"),
+        "seq 1 unexpected error: {}",
+        err1.reason
+    );
+    let err2 = commit_results[1]
+        .as_ref()
+        .expect_err("unmutated peer seq 2 with keep == 0 must also fail rollback cleanly");
+    assert!(
+        err2.reason.contains("injected_mixed_wave_peer_keep0_fault"),
+        "seq 2 unexpected error: {}",
+        err2.reason
+    );
+
+    // 1. Mutated `seq 1` is quarantined with active GDN caches cleared and fails closed.
+    assert!(
+        tested.decoder.check_tree_commit_failed(1).is_err(),
+        "mutated seq 1 must be quarantined"
+    );
+    tested.activate_paged_seq(1).unwrap();
+    assert!(!tested.mtp.has_pending(1));
+    assert_eq!(tested.decoder.history.len(), pos1);
+    assert_eq!(
+        tested
+            .decoder
+            .paged
+            .as_ref()
+            .unwrap()
+            .request_tokens()
+            .len(),
+        pos1
+    );
+    for &l in &gdn_layers {
+        assert!(!tested.decoder.has_metal_pending_gdn(l));
+        let (conv, rec) = tested.decoder.caches[l].gdn_state();
+        assert!(conv.is_none() && rec.is_none());
+    }
+    assert!(tested.verify_mtp(&[make_w2_1()]).is_err());
+
+    // 2. Unmutated peer `seq 2` is NOT quarantined, rolled back KV & dropped pending
+    //    WITHOUT calling `prepare_commit` (exact pre-wave conv/recurrent buffer pointers
+    //    AND bits preserved!), and retries cleanly with bit-for-bit parity vs reference.
+    assert!(
+        tested.decoder.check_tree_commit_failed(2).is_ok(),
+        "unmutated peer seq 2 must NOT be quarantined"
+    );
+    tested.activate_paged_seq(2).unwrap();
+    assert!(!tested.mtp.has_pending(2));
+    assert_eq!(tested.decoder.history.len(), pos2);
+    assert_eq!(tested.cached_token_history().len(), pos2);
+    assert_eq!(
+        tested
+            .decoder
+            .paged
+            .as_ref()
+            .unwrap()
+            .request_tokens()
+            .len(),
+        pos2
+    );
+    assert_eq!(
+        snapshot_gdn_ptrs(&tested),
+        pre_w2_seq2_ptrs,
+        "keep == 0 rollback on failed wave MUST NOT run prepare_commit or overwrite seq 2 conv/recurrent buffers"
+    );
+    assert_eq!(
+        snapshot_gdn(&tested),
+        pre_w2_seq2_gdn,
+        "seq 2 pre-wave GDN conv/recurrent bits must remain untouched"
+    );
+
+    let retry_t = tested.verify_mtp(&[make_w2_2()]).unwrap();
+    let retry_r = reference.verify_mtp(&[make_w2_2()]).unwrap();
+    assert_eq!(bits_f32(&retry_t), bits_f32(&retry_r));
+    tested
+        .commit_mtp(&[ScheduledVerifyCommit { seq_id: 2, keep: 2 }])
+        .unwrap()
+        .remove(0)
+        .unwrap();
+    reference
+        .commit_mtp(&[ScheduledVerifyCommit { seq_id: 2, keep: 2 }])
+        .unwrap()
+        .remove(0)
+        .unwrap();
+    let next_tok = 9 % vocab;
+    assert_eq!(
+        bits_f32(&tested.decoder.step(next_tok).unwrap()),
+        bits_f32(&reference.decoder.step(next_tok).unwrap()),
+    );
+}
+
+/// Codex Round 4 Regression (Fix 2): `commit_mtp` MUST latch a detected GPU
+/// completion fault onto pending tickets BEFORE per-row `row.keep` validation,
+/// so an out-of-range `keep > pending.tokens.len()` error cannot drop a
+/// one-shot GPU stream fault and allow a subsequent valid-`keep` retry to
+/// commit failed GPU state — while a healthy wave still retries cleanly after
+/// an invalid `keep`.
+#[test]
+fn wave2_metal_commit_mtp_latches_gpu_fault_across_invalid_keep_retry() {
+    if !mlx_core::engine::persistence::compiled_forward_backend_available() {
+        return;
+    }
+    let _host = memory::scoped_fixture_host();
+    let dir = Temp::new();
+    let gguf_path = dir.0.join("metal-gdn-latch-oob-keep.gguf");
+    write_metal_gdn_geometry_gguf(&gguf_path);
+
+    let make_inner = || {
+        let store = weights::Store::open_fixture(&gguf_path, None).unwrap();
+        let mut c = gguf::config(&store).unwrap();
+        c.kv_format = mlx_core::transformer::KvFormat::Bf16;
+        let vision = media::Vision::metadata(&serde_json::Value::Null, &store, &c).unwrap();
+        let mut decoder = decoder::Decoder::new(c.clone(), store).unwrap();
+        decoder.paged = Some(paged::create_fixture(&c).unwrap());
+        inner_over(decoder, vision, false)
+    };
+
+    // Part 1: Faulted mutated wave + out-of-range `keep` first, then valid `keep`
+    // retry AFTER the one-shot stream fault guard is dropped -> MUST still reject
+    // and quarantine `seq 1`!
+    {
+        let mut tested = make_inner();
+        let cfg = tested.decoder.config.clone();
+        let gdn_layers: Vec<usize> = (0..cfg.num_hidden_layers)
+            .filter(|&l| cfg.linear(l))
+            .collect();
+        let vocab = cfg.vocab_size as u32;
+
+        let p1 = prompt(6, 3);
+        let _ = prefill_seq(&mut tested, 1, &p1);
+
+        // Wave 1 arms `metal_pending_gdn` on `seq 1`.
+        let w1 = ScheduledVerifyRow {
+            seq_id: 1,
+            first_position: p1.len() as u32,
+            tokens: vec![3 % vocab, 7 % vocab, 11 % vocab, 5 % vocab],
+            speculative: true,
+        };
+        let l1 = tested.verify_mtp(std::slice::from_ref(&w1)).unwrap();
+        l1.eval();
+        tested
+            .commit_mtp(&[ScheduledVerifyCommit { seq_id: 1, keep: 2 }])
+            .unwrap()
+            .remove(0)
+            .unwrap();
+        mlx_core::array::synchronize();
+
+        // Wave 2 mutates `seq 1` GDN state in-place.
+        let pos1 = p1.len() + 2;
+        let w2 = ScheduledVerifyRow {
+            seq_id: 1,
+            first_position: pos1 as u32,
+            tokens: vec![4 % vocab, 9 % vocab, 2 % vocab, 8 % vocab],
+            speculative: true,
+        };
+        let l2 = tested.verify_mtp(std::slice::from_ref(&w2)).unwrap();
+        assert!(tested.mtp.pending_gdn_in_place_mutated(1));
+        l2.eval();
+        assert!(tested.mtp.pending_logits_available(1));
+
+        // First `commit_mtp`: out-of-range `keep = 9 > 4` hits the one-shot
+        // `commit_mutated_sync` fault BEFORE `row.keep` validation returns early.
+        {
+            let _fail = mlx_core::array::fail_native_call_at(
+                "qwen4::mtp::commit_mutated_sync",
+                "injected_oob_keep_latched_sync_fault",
+            );
+            let err = tested
+                .commit_mtp(&[ScheduledVerifyCommit { seq_id: 1, keep: 9 }])
+                .unwrap()
+                .remove(0)
+                .expect_err("invalid keep must fail");
+            assert!(
+                err.reason.contains("exceeds verified rows"),
+                "expected invalid-keep error, got: {}",
+                err.reason
+            );
+        }
+        assert!(
+            tested.mtp.has_pending(1),
+            "invalid keep leaves pending ticket intact for follow-up commit"
+        );
+
+        // Retry with valid `keep = 2` AFTER the fault guard has been dropped
+        // (matching MLX clearing the stream error after reporting it once):
+        // the latched fault MUST still reject and quarantine `seq 1`!
+        let retry_err = tested
+            .commit_mtp(&[ScheduledVerifyCommit { seq_id: 1, keep: 2 }])
+            .unwrap()
+            .remove(0)
+            .expect_err("latched GPU fault must reject valid-keep retry and never commit");
+        assert!(
+            retry_err
+                .reason
+                .contains("injected_oob_keep_latched_sync_fault"),
+            "retry error must surface the latched GPU fault, got: {}",
+            retry_err.reason
+        );
+        let q_err = tested
+            .decoder
+            .check_tree_commit_failed(1)
+            .expect_err("mutated seq 1 MUST be quarantined on valid-keep retry");
+        assert!(
+            q_err
+                .reason
+                .contains("injected_oob_keep_latched_sync_fault"),
+            "unexpected quarantine reason: {}",
+            q_err.reason
+        );
+        tested.activate_paged_seq(1).unwrap();
+        assert!(!tested.mtp.has_pending(1));
+        assert_eq!(tested.decoder.history.len(), pos1);
+        assert_eq!(
+            tested
+                .decoder
+                .paged
+                .as_ref()
+                .unwrap()
+                .request_tokens()
+                .len(),
+            pos1
+        );
+        for &l in &gdn_layers {
+            assert!(!tested.decoder.has_metal_pending_gdn(l));
+            let (conv, rec) = tested.decoder.caches[l].gdn_state();
+            assert!(conv.is_none() && rec.is_none());
+        }
+        assert!(tested.verify_mtp(&[w2]).is_err());
+        assert!(tested.decoder.step(1 % vocab).is_err());
+    }
+
+    // Part 2: Healthy mutated wave still preserves exact invalid-keep retry
+    // behavior (valid-keep retry commits bit-for-bit cleanly vs reference!).
+    {
+        let mut tested = make_inner();
+        let mut reference = make_inner();
+        let vocab = tested.decoder.config.vocab_size as u32;
+
+        let p1 = prompt(6, 3);
+        let _ = prefill_seq(&mut tested, 1, &p1);
+        let _ = prefill_seq(&mut reference, 1, &p1);
+
+        let w1 = ScheduledVerifyRow {
+            seq_id: 1,
+            first_position: p1.len() as u32,
+            tokens: vec![3 % vocab, 7 % vocab, 11 % vocab, 5 % vocab],
+            speculative: true,
+        };
+        let _ = tested.verify_mtp(std::slice::from_ref(&w1)).unwrap();
+        let _ = reference.verify_mtp(std::slice::from_ref(&w1)).unwrap();
+        tested
+            .commit_mtp(&[ScheduledVerifyCommit { seq_id: 1, keep: 2 }])
+            .unwrap()
+            .remove(0)
+            .unwrap();
+        reference
+            .commit_mtp(&[ScheduledVerifyCommit { seq_id: 1, keep: 2 }])
+            .unwrap()
+            .remove(0)
+            .unwrap();
+
+        let pos1 = p1.len() + 2;
+        let w2 = ScheduledVerifyRow {
+            seq_id: 1,
+            first_position: pos1 as u32,
+            tokens: vec![4 % vocab, 9 % vocab, 2 % vocab, 8 % vocab],
+            speculative: true,
+        };
+        let l2_t = tested.verify_mtp(std::slice::from_ref(&w2)).unwrap();
+        let l2_r = reference.verify_mtp(std::slice::from_ref(&w2)).unwrap();
+        assert_eq!(bits_f32(&l2_t), bits_f32(&l2_r));
+        assert!(tested.mtp.pending_gdn_in_place_mutated(1));
+
+        // Healthy wave invalid `keep = 9` -> fails cleanly without latching a fault.
+        let oob_err = tested
+            .commit_mtp(&[ScheduledVerifyCommit { seq_id: 1, keep: 9 }])
+            .unwrap()
+            .remove(0)
+            .expect_err("invalid keep must fail on healthy wave too");
+        assert!(oob_err.reason.contains("exceeds verified rows"));
+        assert!(tested.mtp.has_pending(1));
+
+        // Valid retry commits bit-for-bit cleanly without quarantine!
+        tested
+            .commit_mtp(&[ScheduledVerifyCommit { seq_id: 1, keep: 2 }])
+            .unwrap()
+            .remove(0)
+            .unwrap();
+        reference
+            .commit_mtp(&[ScheduledVerifyCommit { seq_id: 1, keep: 2 }])
+            .unwrap()
+            .remove(0)
+            .unwrap();
+        assert!(tested.decoder.check_tree_commit_failed(1).is_ok());
+        assert!(!tested.mtp.has_pending(1));
+        assert_eq!(tested.decoder.history.len(), pos1 + 2);
+
+        let next_tok = 9 % vocab;
+        assert_eq!(
+            bits_f32(&tested.decoder.step(next_tok).unwrap()),
+            bits_f32(&reference.decoder.step(next_tok).unwrap()),
+            "healthy mutated wave valid-keep retry must match reference bit-for-bit"
+        );
+    }
+}
+
+/// Codex Round 8 Finding 1 regression: partial `commit_mtp` of an untouched peer
+/// lane MUST STILL enforce checked GPU stream completion for the entire open
+/// Metal wave when ANY sibling in `self.mtp.pending` (or already released from
+/// the open wave) mutated GDN state in-place, and MUST latch any detected GPU
+/// completion fault onto all remaining pending tickets.
+///
+/// Covers:
+/// 1. Faulted mixed wave (`seq 1` mutated, `seq 2` untouched): committing ONLY
+///    untouched `seq 2` (`keep = 2`) first fails, rolls back KV without calling
+///    `prepare_commit` or quarantining `seq 2`, AND latches the fault so
+///    committing `seq 1` afterwards (after the one-shot stream fault clears)
+///    still fails and quarantines `seq 1` — while `seq 2` retries bit-for-bit.
+/// 2. Mutated `seq 1` released via `mtp.release(1)` BEFORE committing untouched
+///    `seq 2` on a faulted mixed wave: wave-level `pending_wave_needs_checked_sync`
+///    still forces checked sync, catches the fault, and rolls back `seq 2`
+///    without publishing corrupt state.
+/// 3. Healthy mixed wave partial commit (`seq 2` first, then `seq 1`): both
+///    lanes commit cleanly and match a full-wave reference bit-for-bit.
+#[test]
+fn wave2_metal_commit_mtp_partial_untouched_first_enforces_wave_sync_and_latches_fault() {
+    if !mlx_core::engine::persistence::compiled_forward_backend_available() {
+        return;
+    }
+    let _host = memory::scoped_fixture_host();
+    let dir = Temp::new();
+    let gguf_path = dir.0.join("metal-gdn-partial-untouched-first.gguf");
+    write_metal_gguf(
+        &gguf_path,
+        4,
+        128,
+        false,
+        false,
+        0x6D65_7461_4744_4E31,
+        true,
+        true,
+    );
+
+    let make_inner = || make_direct_metal_gdn_inner(&gguf_path);
+
+    let probe = make_inner();
+    let cfg = probe.decoder.config.clone();
+    let gdn_layers: Vec<usize> = (0..cfg.num_hidden_layers)
+        .filter(|&l| cfg.linear(l))
+        .collect();
+    assert_eq!(gdn_layers, vec![0, 1, 2]);
+    let vocab = cfg.vocab_size as u32;
+
+    let snapshot_gdn = |inner: &Inner| -> Vec<(Vec<u32>, Vec<u32>)> {
+        gdn_layers
+            .iter()
+            .map(|&l| {
+                let (conv, rec) = inner.decoder.caches[l].gdn_state();
+                (
+                    bits_f32(conv.expect("GDN conv must exist")),
+                    bits_f32(rec.expect("GDN recurrent must exist")),
+                )
+            })
+            .collect()
+    };
+    let snapshot_gdn_ptrs =
+        |inner: &Inner| -> Vec<(*const std::ffi::c_void, *const std::ffi::c_void)> {
+            gdn_layers
+                .iter()
+                .map(|&l| {
+                    let (conv, rec) = inner.decoder.caches[l].gdn_state();
+                    let conv_ptr = conv.expect("GDN conv must exist").buffer_ptr();
+                    let rec_ptr = rec.expect("GDN recurrent must exist").buffer_ptr();
+                    assert!(!conv_ptr.is_null() && !rec_ptr.is_null());
+                    (conv_ptr, rec_ptr)
+                })
+                .collect()
+        };
+
+    let p1 = prompt(6, 3);
+    let p2 = prompt(7, 11);
+    let pos1 = p1.len() + 2;
+    let pos2 = p2.len();
+    let make_w1_1 = || ScheduledVerifyRow {
+        seq_id: 1,
+        first_position: p1.len() as u32,
+        tokens: vec![3 % vocab, 7 % vocab, 11 % vocab, 5 % vocab],
+        speculative: true,
+    };
+    let make_w2_1 = || ScheduledVerifyRow {
+        seq_id: 1,
+        first_position: pos1 as u32,
+        tokens: vec![4 % vocab, 9 % vocab, 2 % vocab, 8 % vocab],
+        speculative: true,
+    };
+    let make_w2_2 = || ScheduledVerifyRow {
+        seq_id: 2,
+        first_position: pos2 as u32,
+        tokens: vec![5 % vocab, 10 % vocab, 1 % vocab, 6 % vocab],
+        speculative: true,
+    };
+
+    // Part 1: Faulted mixed wave -> commit ONLY untouched `seq 2` first (`keep = 2`),
+    // then commit mutated `seq 1` afterwards (after the one-shot stream fault clears).
+    {
+        let mut tested = make_inner();
+        let mut reference = make_inner();
+        let _ = prefill_seq(&mut tested, 1, &p1);
+        let _ = prefill_seq(&mut tested, 2, &p2);
+        let _ = prefill_seq(&mut reference, 2, &p2);
+
+        let l1 = tested.verify_mtp(&[make_w1_1()]).unwrap();
+        l1.eval();
+        tested
+            .commit_mtp(&[ScheduledVerifyCommit { seq_id: 1, keep: 2 }])
+            .unwrap()
+            .remove(0)
+            .unwrap();
+
+        tested.activate_paged_seq(2).unwrap();
+        let pre_w2_seq2_gdn = snapshot_gdn(&tested);
+        mlx_core::array::synchronize();
+        let pre_w2_seq2_ptrs = snapshot_gdn_ptrs(&tested);
+
+        let l2 = tested.verify_mtp(&[make_w2_1(), make_w2_2()]).unwrap();
+        assert!(tested.mtp.pending_gdn_in_place_mutated(1));
+        assert!(!tested.mtp.pending_gdn_in_place_mutated(2));
+        l2.eval();
+        assert!(tested.mtp.pending_logits_available(1) && tested.mtp.pending_logits_available(2));
+
+        // Partial commit #1: ONLY untouched `seq 2` with positive `keep = 2`!
+        let err2 = {
+            let _fail = mlx_core::array::fail_native_call_at(
+                "qwen4::mtp::commit_mutated_sync",
+                "injected_partial_untouched_first_fault",
+            );
+            tested
+                .commit_mtp(&[ScheduledVerifyCommit { seq_id: 2, keep: 2 }])
+                .unwrap()
+                .remove(0)
+                .expect_err("partial commit of untouched peer MUST enforce wave sync and fail")
+        };
+        assert!(
+            err2.reason
+                .contains("injected_partial_untouched_first_fault"),
+            "unexpected seq 2 error: {}",
+            err2.reason
+        );
+
+        // `seq 2` MUST NOT have published KV or mutated its GDN state, and MUST NOT be quarantined.
+        assert!(tested.decoder.check_tree_commit_failed(2).is_ok());
+        assert!(!tested.mtp.has_pending(2));
+        assert!(
+            tested.mtp.has_pending(1),
+            "mutated sibling seq 1 must remain pending after partial commit of seq 2"
+        );
+        tested.activate_paged_seq(2).unwrap();
+        assert_eq!(tested.decoder.history.len(), pos2);
+        assert_eq!(tested.cached_token_history().len(), pos2);
+        assert_eq!(
+            tested
+                .decoder
+                .paged
+                .as_ref()
+                .unwrap()
+                .request_tokens()
+                .len(),
+            pos2
+        );
+        assert_eq!(snapshot_gdn_ptrs(&tested), pre_w2_seq2_ptrs);
+        assert_eq!(snapshot_gdn(&tested), pre_w2_seq2_gdn);
+
+        // Partial commit #2: mutated `seq 1` AFTER one-shot fault guard is dropped ->
+        // MUST see the latched fault, fail, and quarantine `seq 1`!
+        let err1 = tested
+            .commit_mtp(&[ScheduledVerifyCommit { seq_id: 1, keep: 2 }])
+            .unwrap()
+            .remove(0)
+            .expect_err("mutated seq 1 must observe latched wave fault and fail closed");
+        assert!(
+            err1.reason
+                .contains("injected_partial_untouched_first_fault"),
+            "unexpected seq 1 error: {}",
+            err1.reason
+        );
+        assert!(
+            tested.decoder.check_tree_commit_failed(1).is_err(),
+            "mutated seq 1 must be quarantined"
+        );
+        tested.activate_paged_seq(1).unwrap();
+        assert!(!tested.mtp.has_pending(1));
+        assert_eq!(tested.decoder.history.len(), pos1);
+        assert_eq!(
+            tested
+                .decoder
+                .paged
+                .as_ref()
+                .unwrap()
+                .request_tokens()
+                .len(),
+            pos1
+        );
+        for &l in &gdn_layers {
+            assert!(!tested.decoder.has_metal_pending_gdn(l));
+            let (conv, rec) = tested.decoder.caches[l].gdn_state();
+            assert!(conv.is_none() && rec.is_none());
+        }
+
+        // Untouched `seq 2` retries cleanly with bit-for-bit parity vs reference.
+        let retry_t = tested.verify_mtp(&[make_w2_2()]).unwrap();
+        let retry_r = reference.verify_mtp(&[make_w2_2()]).unwrap();
+        assert_eq!(bits_f32(&retry_t), bits_f32(&retry_r));
+        tested
+            .commit_mtp(&[ScheduledVerifyCommit { seq_id: 2, keep: 2 }])
+            .unwrap()
+            .remove(0)
+            .unwrap();
+        reference
+            .commit_mtp(&[ScheduledVerifyCommit { seq_id: 2, keep: 2 }])
+            .unwrap()
+            .remove(0)
+            .unwrap();
+        let next_tok = 9 % vocab;
+        assert_eq!(
+            bits_f32(&tested.decoder.step(next_tok).unwrap()),
+            bits_f32(&reference.decoder.step(next_tok).unwrap()),
+        );
+    }
+
+    // Part 2: Mutated `seq 1` released BEFORE committing untouched `seq 2` on a
+    // faulted mixed wave -> wave-level `pending_wave_needs_checked_sync` MUST
+    // still enforce checked GPU sync and prevent `seq 2` from publishing!
+    {
+        let mut tested = make_inner();
+        let mut reference = make_inner();
+        let _ = prefill_seq(&mut tested, 1, &p1);
+        let _ = prefill_seq(&mut tested, 2, &p2);
+        let _ = prefill_seq(&mut reference, 2, &p2);
+
+        let l1 = tested.verify_mtp(&[make_w1_1()]).unwrap();
+        l1.eval();
+        tested
+            .commit_mtp(&[ScheduledVerifyCommit { seq_id: 1, keep: 2 }])
+            .unwrap()
+            .remove(0)
+            .unwrap();
+
+        tested.activate_paged_seq(2).unwrap();
+        let pre_w2_seq2_gdn = snapshot_gdn(&tested);
+        mlx_core::array::synchronize();
+        let pre_w2_seq2_ptrs = snapshot_gdn_ptrs(&tested);
+
+        let l2 = tested.verify_mtp(&[make_w2_1(), make_w2_2()]).unwrap();
+        assert!(tested.mtp.pending_gdn_in_place_mutated(1));
+        assert!(!tested.mtp.pending_gdn_in_place_mutated(2));
+        l2.eval();
+
+        // Release mutated `seq 1` before committing untouched `seq 2`.
+        tested.mtp.release(1);
+        assert!(!tested.mtp.has_pending(1));
+        assert!(tested.mtp.has_pending(2));
+
+        let err2 = {
+            let _fail = mlx_core::array::fail_native_call_at(
+                "qwen4::mtp::commit_mutated_sync",
+                "injected_post_release_wave_fault",
+            );
+            tested
+                .commit_mtp(&[ScheduledVerifyCommit { seq_id: 2, keep: 2 }])
+                .unwrap()
+                .remove(0)
+                .expect_err("releasing mutated sibling must not drop wave-level checked sync")
+        };
+        assert!(
+            err2.reason.contains("injected_post_release_wave_fault"),
+            "unexpected seq 2 error: {}",
+            err2.reason
+        );
+        assert!(tested.decoder.check_tree_commit_failed(2).is_ok());
+        assert!(!tested.mtp.has_pending(2));
+        tested.activate_paged_seq(2).unwrap();
+        assert_eq!(tested.decoder.history.len(), pos2);
+        assert_eq!(snapshot_gdn_ptrs(&tested), pre_w2_seq2_ptrs);
+        assert_eq!(snapshot_gdn(&tested), pre_w2_seq2_gdn);
+
+        // Once pending is empty, wave fault latch clears and `seq 2` retries bit-for-bit!
+        let retry_t = tested.verify_mtp(&[make_w2_2()]).unwrap();
+        let retry_r = reference.verify_mtp(&[make_w2_2()]).unwrap();
+        assert_eq!(bits_f32(&retry_t), bits_f32(&retry_r));
+    }
+
+    // Part 3: Healthy mixed wave partial commit (`seq 2` first, then `seq 1`)
+    // commits both lanes cleanly with bit-for-bit parity vs full-wave commit.
+    {
+        let mut partial = make_inner();
+        let mut full = make_inner();
+        let _ = prefill_seq(&mut partial, 1, &p1);
+        let _ = prefill_seq(&mut partial, 2, &p2);
+        let _ = prefill_seq(&mut full, 1, &p1);
+        let _ = prefill_seq(&mut full, 2, &p2);
+
+        for inner in [&mut partial, &mut full] {
+            let l1 = inner.verify_mtp(&[make_w1_1()]).unwrap();
+            l1.eval();
+            inner
+                .commit_mtp(&[ScheduledVerifyCommit { seq_id: 1, keep: 2 }])
+                .unwrap()
+                .remove(0)
+                .unwrap();
+        }
+
+        let lp = partial.verify_mtp(&[make_w2_1(), make_w2_2()]).unwrap();
+        let lf = full.verify_mtp(&[make_w2_1(), make_w2_2()]).unwrap();
+        assert_eq!(bits_f32(&lp), bits_f32(&lf));
+
+        partial
+            .commit_mtp(&[ScheduledVerifyCommit { seq_id: 2, keep: 2 }])
+            .unwrap()
+            .remove(0)
+            .unwrap();
+        partial
+            .commit_mtp(&[ScheduledVerifyCommit { seq_id: 1, keep: 2 }])
+            .unwrap()
+            .remove(0)
+            .unwrap();
+        for r in full
+            .commit_mtp(&[
+                ScheduledVerifyCommit { seq_id: 1, keep: 2 },
+                ScheduledVerifyCommit { seq_id: 2, keep: 2 },
+            ])
+            .unwrap()
+        {
+            r.unwrap();
+        }
+
+        let next_tok = 9 % vocab;
+        for seq in [1u32, 2] {
+            partial.activate_paged_seq(seq).unwrap();
+            full.activate_paged_seq(seq).unwrap();
+            assert_eq!(
+                bits_f32(&partial.decoder.step(next_tok).unwrap()),
+                bits_f32(&full.decoder.step(next_tok).unwrap()),
+                "healthy mixed wave partial commit seq {seq} must match full-wave commit bit-for-bit"
+            );
+        }
+    }
+}
+
+/// Codex Round 9 Finding 1 regression: `release_scheduled_cache` (and
+/// `release_scheduled_recurrent_for`) MUST run checked GPU stream completion on
+/// an open in-place-GDN MTP wave BEFORE `drain_paged_writes_before_release`
+/// runs unchecked `Stream::synchronize()` / `crate::array::synchronize()`.
+///
+/// Uses `fail_next_native_call` (a true one-shot native error that an unchecked
+/// synchronize would consume and swallow) while a mixed 2-lane MTP wave is open:
+/// 1. Releasing mutated `seq 1` via `release_scheduled_cache(1)` catches and
+///    latches the one-shot fault onto surviving untouched `seq 2`, still frees
+///    `seq 1`'s KV pages cleanly, and causes `commit_mtp(&[seq 2, keep = 2])`
+///    afterwards to fail closed without publishing `seq 2`'s KV/GDN state.
+/// 2. Releasing untouched `seq 2` via `release_scheduled_cache(2)` catches and
+///    latches the one-shot fault onto surviving mutated `seq 1`, so
+///    `commit_mtp(&[seq 1, keep = 2])` afterwards fails closed and quarantines
+///    `seq 1`.
+#[test]
+fn wave2_metal_release_scheduled_cache_preserves_open_mtp_wave_gpu_fault() {
+    use mlx_core::engine::hybrid_scheduler::HybridSchedulerBackend;
+    if !mlx_core::engine::persistence::compiled_forward_backend_available() {
+        return;
+    }
+    let _host = memory::scoped_fixture_host();
+    let dir = Temp::new();
+    let gguf_path = dir.0.join("metal-gdn-release-cache-wave-fault.gguf");
+    write_metal_gguf(
+        &gguf_path,
+        4,
+        128,
+        false,
+        false,
+        0x6D65_7461_4744_4E31,
+        true,
+        true,
+    );
+
+    let make_inner = || make_direct_metal_gdn_inner(&gguf_path);
+
+    let probe = make_inner();
+    let cfg = probe.decoder.config.clone();
+    let gdn_layers: Vec<usize> = (0..cfg.num_hidden_layers)
+        .filter(|&l| cfg.linear(l))
+        .collect();
+    assert_eq!(gdn_layers, vec![0, 1, 2]);
+    let vocab = cfg.vocab_size as u32;
+
+    let snapshot_gdn = |inner: &Inner| -> Vec<(Vec<u32>, Vec<u32>)> {
+        gdn_layers
+            .iter()
+            .map(|&l| {
+                let (conv, rec) = inner.decoder.caches[l].gdn_state();
+                (
+                    bits_f32(conv.expect("GDN conv must exist")),
+                    bits_f32(rec.expect("GDN recurrent must exist")),
+                )
+            })
+            .collect()
+    };
+    let snapshot_gdn_ptrs =
+        |inner: &Inner| -> Vec<(*const std::ffi::c_void, *const std::ffi::c_void)> {
+            gdn_layers
+                .iter()
+                .map(|&l| {
+                    let (conv, rec) = inner.decoder.caches[l].gdn_state();
+                    let conv_ptr = conv.expect("GDN conv must exist").buffer_ptr();
+                    let rec_ptr = rec.expect("GDN recurrent must exist").buffer_ptr();
+                    assert!(!conv_ptr.is_null() && !rec_ptr.is_null());
+                    (conv_ptr, rec_ptr)
+                })
+                .collect()
+        };
+
+    let p1 = prompt(6, 3);
+    let p2 = prompt(7, 11);
+    let pos1 = p1.len() + 2;
+    let pos2 = p2.len();
+    let make_w1_1 = || ScheduledVerifyRow {
+        seq_id: 1,
+        first_position: p1.len() as u32,
+        tokens: vec![3 % vocab, 7 % vocab, 11 % vocab, 5 % vocab],
+        speculative: true,
+    };
+    let make_w2_1 = || ScheduledVerifyRow {
+        seq_id: 1,
+        first_position: pos1 as u32,
+        tokens: vec![4 % vocab, 9 % vocab, 2 % vocab, 8 % vocab],
+        speculative: true,
+    };
+    let make_w2_2 = || ScheduledVerifyRow {
+        seq_id: 2,
+        first_position: pos2 as u32,
+        tokens: vec![5 % vocab, 10 % vocab, 1 % vocab, 6 % vocab],
+        speculative: true,
+    };
+
+    // Part 1: Release mutated `seq 1` via `release_scheduled_cache(1)` while a
+    // one-shot native fault is armed -> MUST NOT swallow the fault before
+    // untouched peer `seq 2` commits!
+    {
+        let mut tested = make_inner();
+        let mut reference = make_inner();
+        let _ = prefill_seq(&mut tested, 1, &p1);
+        let _ = prefill_seq(&mut tested, 2, &p2);
+        let _ = prefill_seq(&mut reference, 2, &p2);
+
+        let l1 = tested.verify_mtp(&[make_w1_1()]).unwrap();
+        l1.eval();
+        tested
+            .commit_mtp(&[ScheduledVerifyCommit { seq_id: 1, keep: 2 }])
+            .unwrap()
+            .remove(0)
+            .unwrap();
+
+        tested.activate_paged_seq(2).unwrap();
+        let pre_w2_seq2_gdn = snapshot_gdn(&tested);
+        mlx_core::array::synchronize();
+        let pre_w2_seq2_ptrs = snapshot_gdn_ptrs(&tested);
+
+        let l2 = tested.verify_mtp(&[make_w2_1(), make_w2_2()]).unwrap();
+        assert!(tested.mtp.pending_gdn_in_place_mutated(1));
+        assert!(!tested.mtp.pending_gdn_in_place_mutated(2));
+        l2.eval();
+        assert!(tested.mtp.pending_logits_available(1) && tested.mtp.pending_logits_available(2));
+
+        // Arm a TRUE one-shot native error before `release_scheduled_cache(1)`.
+        {
+            let _fail =
+                mlx_core::array::fail_next_native_call("injected_release_cache_one_shot_fault");
+            HybridSchedulerBackend::release_scheduled_cache(&mut tested, 1).unwrap();
+            HybridSchedulerBackend::release_scheduled_recurrent_for(&mut tested, 1);
+        }
+        assert!(
+            tested
+                .decoder
+                .paged
+                .as_ref()
+                .unwrap()
+                .block_table_for(1)
+                .is_none(),
+            "release_scheduled_cache(1) must still free seq 1's KV block table"
+        );
+        assert!(!tested.mtp.has_pending(1));
+        assert!(tested.mtp.has_pending(2));
+
+        // Now commit surviving untouched `seq 2` AFTER the one-shot fault guard
+        // has been dropped -> MUST fail closed with the latched fault!
+        let err2 = tested
+            .commit_mtp(&[ScheduledVerifyCommit { seq_id: 2, keep: 2 }])
+            .unwrap()
+            .remove(0)
+            .expect_err("surviving untouched peer MUST fail closed after release_scheduled_cache latched fault");
+        assert!(
+            err2.reason
+                .contains("injected_release_cache_one_shot_fault"),
+            "unexpected seq 2 error: {}",
+            err2.reason
+        );
+        assert!(tested.decoder.check_tree_commit_failed(2).is_ok());
+        assert!(!tested.mtp.has_pending(2));
+        tested.activate_paged_seq(2).unwrap();
+        assert_eq!(tested.decoder.history.len(), pos2);
+        assert_eq!(tested.cached_token_history().len(), pos2);
+        assert_eq!(
+            tested
+                .decoder
+                .paged
+                .as_ref()
+                .unwrap()
+                .request_tokens()
+                .len(),
+            pos2
+        );
+        assert_eq!(snapshot_gdn_ptrs(&tested), pre_w2_seq2_ptrs);
+        assert_eq!(snapshot_gdn(&tested), pre_w2_seq2_gdn);
+
+        // Clean retry on untouched `seq 2` matches reference bit-for-bit.
+        let retry_t = tested.verify_mtp(&[make_w2_2()]).unwrap();
+        let retry_r = reference.verify_mtp(&[make_w2_2()]).unwrap();
+        assert_eq!(bits_f32(&retry_t), bits_f32(&retry_r));
+        tested
+            .commit_mtp(&[ScheduledVerifyCommit { seq_id: 2, keep: 2 }])
+            .unwrap()
+            .remove(0)
+            .unwrap();
+        reference
+            .commit_mtp(&[ScheduledVerifyCommit { seq_id: 2, keep: 2 }])
+            .unwrap()
+            .remove(0)
+            .unwrap();
+        let next_tok = 9 % vocab;
+        assert_eq!(
+            bits_f32(&tested.decoder.step(next_tok).unwrap()),
+            bits_f32(&reference.decoder.step(next_tok).unwrap()),
+        );
+    }
+
+    // Part 2: Release untouched `seq 2` via `release_scheduled_cache(2)` while a
+    // one-shot native fault is armed -> MUST latch the fault so surviving mutated
+    // `seq 1` fails closed and quarantines on `commit_mtp`!
+    {
+        let mut tested = make_inner();
+        let _ = prefill_seq(&mut tested, 1, &p1);
+        let _ = prefill_seq(&mut tested, 2, &p2);
+
+        let l1 = tested.verify_mtp(&[make_w1_1()]).unwrap();
+        l1.eval();
+        tested
+            .commit_mtp(&[ScheduledVerifyCommit { seq_id: 1, keep: 2 }])
+            .unwrap()
+            .remove(0)
+            .unwrap();
+
+        let l2 = tested.verify_mtp(&[make_w2_1(), make_w2_2()]).unwrap();
+        assert!(tested.mtp.pending_gdn_in_place_mutated(1));
+        assert!(!tested.mtp.pending_gdn_in_place_mutated(2));
+        l2.eval();
+
+        {
+            let _fail =
+                mlx_core::array::fail_next_native_call("injected_release_untouched_peer_fault");
+            HybridSchedulerBackend::release_scheduled_cache(&mut tested, 2).unwrap();
+            HybridSchedulerBackend::release_scheduled_recurrent_for(&mut tested, 2);
+        }
+        assert!(tested.mtp.has_pending(1));
+        assert!(!tested.mtp.has_pending(2));
+
+        let err1 = tested
+            .commit_mtp(&[ScheduledVerifyCommit { seq_id: 1, keep: 2 }])
+            .unwrap()
+            .remove(0)
+            .expect_err(
+                "mutated seq 1 MUST fail closed and quarantine after peer release latched fault",
+            );
+        assert!(
+            err1.reason
+                .contains("injected_release_untouched_peer_fault"),
+            "unexpected seq 1 error: {}",
+            err1.reason
+        );
+        assert!(
+            tested.decoder.check_tree_commit_failed(1).is_err(),
+            "mutated seq 1 must be quarantined"
+        );
+        tested.activate_paged_seq(1).unwrap();
+        assert!(!tested.mtp.has_pending(1));
+        assert_eq!(tested.decoder.history.len(), pos1);
+        for &l in &gdn_layers {
+            assert!(!tested.decoder.has_metal_pending_gdn(l));
+            let (conv, rec) = tested.decoder.caches[l].gdn_state();
+            assert!(conv.is_none() && rec.is_none());
+        }
+    }
+}
+
+/// Solo Metal verify-tree (`verify_tree_metal`) in-place GDN state donation,
+/// `abort_tree_metal` no-double-fold parity, shared `prefix_states` snapshot
+/// preservation, and mid-wave failure quarantine.
+#[test]
+fn wave2_metal_tree_deferred_gdn_inplace_donation_abort_and_quarantine() {
+    use mlx_core::models::qwen3_5::verify_tree::VerifyTree;
+    if !mlx_core::engine::persistence::compiled_forward_backend_available() {
+        return;
+    }
+    let _host = memory::scoped_fixture_host();
+    let dir = Temp::new();
+    let gguf_path = dir.0.join("metal-tree-gdn.gguf");
+    write_metal_tree_sparse_gguf(&gguf_path);
+
+    let make_inner = || {
+        let store = weights::Store::open_fixture(&gguf_path, None).unwrap();
+        let mut c = gguf::config(&store).unwrap();
+        c.kv_format = mlx_core::transformer::KvFormat::Bf16;
+        let vision = media::Vision::metadata(&serde_json::Value::Null, &store, &c).unwrap();
+        let mut decoder = decoder::Decoder::new(c.clone(), store).unwrap();
+        decoder.paged = Some(paged::create_fixture(&c).unwrap());
+        inner_over(decoder, vision, false)
+    };
+    let make_chain_tree = |tokens: Vec<u32>| -> VerifyTree {
+        let n = tokens.len();
+        let parent: Vec<i32> = (0..n).map(|i| i as i32 - 1).collect();
+        let depth: Vec<i32> = (0..n).map(|i| i as i32).collect();
+        let mut mask = vec![0u32; n];
+        let mut conv_taps = Vec::with_capacity(n);
+        for i in 0..n {
+            mask[i] = if i == 0 {
+                1u32
+            } else {
+                mask[i - 1] | (1u32 << i)
+            };
+            let t3 = i as i32;
+            conv_taps.push([t3 - 3, t3 - 2, t3 - 1, t3]);
+        }
+        VerifyTree {
+            tokens,
+            parent,
+            depth,
+            ancestors_mask: mask,
+            conv_taps,
+            draft_probs: vec![1.0; n],
+            estimates: vec![1.0; n],
+            caps: vec![1.0; n],
+            on_chain: vec![true; n],
+        }
+    };
+
+    // Part A: In-place donation on Wave 2 + `abort_tree_metal` + `settle_metal_pending_gdn`
+    //         produces ZERO double-fold and bit-exact Wave 3 + follow-up AR step vs reference.
+    {
+        let mut tested = make_inner();
+        let mut reference = make_inner();
+        let cfg = tested.decoder.config.clone();
+        let gdn_layers: Vec<usize> = (0..cfg.num_hidden_layers)
+            .filter(|&l| cfg.linear(l))
+            .collect();
+        assert_eq!(gdn_layers, vec![0, 1, 2]);
+        let vocab = cfg.vocab_size as u32;
+
+        let p = prompt(6, 5);
+        let _ = prefill_seq(&mut tested, 1, &p);
+        let _ = prefill_seq(&mut reference, 1, &p);
+
+        // Wave 1: verify_tree_metal + commit_tree_metal(keep_nodes = &[0, 1]) arms `metal_pending_gdn`.
+        let tree1 = make_chain_tree(vec![3 % vocab, 7 % vocab, 11 % vocab, 5 % vocab]);
+        let views1 = tree1.to_device_views().unwrap();
+        let (l1_t, t1_t) = tested
+            .decoder
+            .verify_tree_metal(1, &tree1, &views1, false, false)
+            .unwrap();
+        assert!(
+            !t1_t.gdn_in_place_mutated(),
+            "Wave 1 without prior metal_pending_gdn must set gdn_in_place_mutated = false"
+        );
+        let (l1_r, t1_r) = reference
+            .decoder
+            .verify_tree_metal(1, &tree1, &views1, false, false)
+            .unwrap();
+        assert_eq!(bits_f32(&l1_t), bits_f32(&l1_r));
+        tested
+            .decoder
+            .commit_tree_metal(1, t1_t, &[0, 1], true)
+            .unwrap();
+        reference
+            .decoder
+            .commit_tree_metal(1, t1_r, &[0, 1], true)
+            .unwrap();
+        for &l in &gdn_layers {
+            assert!(
+                tested.decoder.has_metal_pending_gdn(l),
+                "tree wave 1 commit must arm metal_pending_gdn[{l}]"
+            );
+        }
+
+        // Drain Wave 1 CB, record pre-Wave-2 `buffer_ptr()`s, and hold a `prefix_states`
+        // clone on layer 0 (`Arc::strong_count == 2`) while layers 1 & 2 stay uniquely owned.
+        mlx_core::array::synchronize();
+        let pre_w2_ptrs: Vec<*const std::ffi::c_void> = gdn_layers
+            .iter()
+            .map(|&l| {
+                tested.decoder.caches[l]
+                    .gdn_state()
+                    .1
+                    .expect("GDN recurrent")
+                    .buffer_ptr()
+            })
+            .collect();
+        let prefix_snap_l0 = tested.decoder.caches[0]
+            .gdn_state()
+            .1
+            .expect("layer 0 recurrent")
+            .clone();
+        let prefix_snap_l0_bits = bits_f32(&prefix_snap_l0);
+        mlx_core::array::synchronize();
+
+        // Wave 2 on `tested` ONLY: folds Wave 1 in-place on layers 1 & 2, then ABORT!
+        let tree2 = make_chain_tree(vec![4 % vocab, 9 % vocab, 2 % vocab, 8 % vocab]);
+        let views2 = tree2.to_device_views().unwrap();
+        let (_l2_t, ticket2) = tested
+            .decoder
+            .verify_tree_metal(1, &tree2, &views2, false, false)
+            .unwrap();
+        assert_eq!(
+            tested.decoder.caches[0]
+                .gdn_state()
+                .1
+                .expect("layer 0 pre-wave recurrent")
+                .buffer_ptr(),
+            pre_w2_ptrs[0],
+            "shared layer 0 must leave live recurrent cache untouched until commit/settle"
+        );
+        assert!(
+            tested.decoder.has_metal_pending_gdn(0),
+            "shared layer 0 must preserve metal_pending_gdn[0] until commit/settle"
+        );
+        for (idx, &l) in gdn_layers.iter().enumerate().skip(1) {
+            assert_eq!(
+                tested.decoder.caches[l]
+                    .gdn_state()
+                    .1
+                    .expect("donated layer settled")
+                    .buffer_ptr(),
+                pre_w2_ptrs[idx],
+                "uniquely owned active layer {l} MUST donate exact GPU buffer in verify_tree_metal"
+            );
+            assert!(
+                !tested.decoder.has_metal_pending_gdn(l),
+                "donated layer {l} must clear metal_pending_gdn[{l}] immediately"
+            );
+        }
+        assert_eq!(
+            bits_f32(&prefix_snap_l0),
+            prefix_snap_l0_bits,
+            "held prefix_states snapshot MUST remain untouched after verify_tree_metal"
+        );
+
+        // Abort Wave 2 cleanly (`verify_error = None`, healthy GPU completion)
+        // and run `settle_metal_pending_gdn` just like `DraftStepper::drop`:
+        // layer 0 settles into a fresh buffer while already-donated layers 1 & 2
+        // are skipped with zero double-fold!
+        let w2_mutated = ticket2.gdn_in_place_mutated();
+        assert!(
+            w2_mutated,
+            "Wave 2 with donated layers 1 & 2 must set gdn_in_place_mutated = true"
+        );
+        drop(ticket2);
+        tested
+            .decoder
+            .abort_tree_metal_for_test(1, tree2.len(), w2_mutated, None);
+        assert!(
+            tested.decoder.check_tree_commit_failed(1).is_ok(),
+            "clean abort with healthy GPU completion must NOT quarantine seq 1"
+        );
+        tested.decoder.settle_metal_pending_gdn().unwrap();
+        assert_ne!(
+            tested.decoder.caches[0]
+                .gdn_state()
+                .1
+                .expect("layer 0 settled after settle_metal_pending_gdn")
+                .buffer_ptr(),
+            pre_w2_ptrs[0],
+            "settling shared layer 0 MUST allocate a fresh buffer"
+        );
+        assert_eq!(
+            bits_f32(&prefix_snap_l0),
+            prefix_snap_l0_bits,
+            "held prefix_states snapshot MUST remain untouched after settle_metal_pending_gdn"
+        );
+        let pos2 = p.len() + 2;
+        assert_eq!(tested.decoder.history.len(), pos2);
+        assert_eq!(
+            tested
+                .decoder
+                .paged
+                .as_ref()
+                .unwrap()
+                .request_tokens()
+                .len(),
+            pos2
+        );
+        for &l in &gdn_layers {
+            assert!(!tested.decoder.has_metal_pending_gdn(l));
+        }
+
+        // Wave 3 on BOTH `tested` (post-abort) and `reference` (skipped Wave 2 completely):
+        // MUST match bit-for-bit across logits, follow-up AR step, and all caches!
+        let tree3 = make_chain_tree(vec![6 % vocab, 1 % vocab, 10 % vocab, 12 % vocab]);
+        let views3 = tree3.to_device_views().unwrap();
+        let (l3_t, t3_t) = tested
+            .decoder
+            .verify_tree_metal(1, &tree3, &views3, false, false)
+            .unwrap();
+        let (l3_r, t3_r) = reference
+            .decoder
+            .verify_tree_metal(1, &tree3, &views3, false, false)
+            .unwrap();
+        assert_eq!(
+            bits_f32(&l3_t),
+            bits_f32(&l3_r),
+            "post-abort Wave 3 tree logits must match reference bit-for-bit (no double-fold)"
+        );
+        tested
+            .decoder
+            .commit_tree_metal(1, t3_t, &[0, 1, 2], true)
+            .unwrap();
+        reference
+            .decoder
+            .commit_tree_metal(1, t3_r, &[0, 1, 2], true)
+            .unwrap();
+        let next_tok = 9 % vocab;
+        assert_eq!(
+            bits_f32(&tested.decoder.step(next_tok).unwrap()),
+            bits_f32(&reference.decoder.step(next_tok).unwrap()),
+            "post-abort follow-up AR step must match reference bit-for-bit"
+        );
+        for (layer, (x, y)) in tested
+            .decoder
+            .caches
+            .iter()
+            .zip(&reference.decoder.caches)
+            .enumerate()
+        {
+            let (xa, ya): (Vec<_>, Vec<_>) = (x.arrays().collect(), y.arrays().collect());
+            assert_eq!(xa.len(), ya.len(), "layer {layer} cache array count");
+            for (k, (a, b)) in xa.iter().zip(&ya).enumerate() {
+                assert_same_bits(a, b, &format!("tree abort parity layer {layer} array {k}"));
+            }
+        }
+    }
+
+    // Part B: Solo tree mid-wave failure quarantine + `prefix_states` snapshot preservation.
+    {
+        let mut tested = make_inner();
+        let cfg = tested.decoder.config.clone();
+        let gdn_layers: Vec<usize> = (0..cfg.num_hidden_layers)
+            .filter(|&l| cfg.linear(l))
+            .collect();
+        let vocab = cfg.vocab_size as u32;
+
+        let p = prompt(6, 5);
+        let _ = prefill_seq(&mut tested, 1, &p);
+        let tree1 = make_chain_tree(vec![3 % vocab, 7 % vocab, 11 % vocab, 5 % vocab]);
+        let views1 = tree1.to_device_views().unwrap();
+        let (_, t1) = tested
+            .decoder
+            .verify_tree_metal(1, &tree1, &views1, false, false)
+            .unwrap();
+        tested
+            .decoder
+            .commit_tree_metal(1, t1, &[0, 1], true)
+            .unwrap();
+        let pos2 = p.len() + 2;
+
+        let prefix_snap_l0 = tested.decoder.caches[0]
+            .gdn_state()
+            .1
+            .expect("layer 0 recurrent")
+            .clone();
+        let prefix_snap_l0_bits = bits_f32(&prefix_snap_l0);
+
+        let tree2 = make_chain_tree(vec![4 % vocab, 9 % vocab, 2 % vocab, 8 % vocab]);
+        let views2 = tree2.to_device_views().unwrap();
+        {
+            let _fail = mlx_core::array::fail_native_call_at(
+                "qwen4::decoder::verify_tree",
+                "injected_metal_tree_midwave",
+            );
+            let err = match tested
+                .decoder
+                .verify_tree_metal(1, &tree2, &views2, false, false)
+            {
+                Ok(_) => panic!("expected injected failure at qwen4::decoder::verify_tree"),
+                Err(err) => err,
+            };
+            assert!(
+                err.reason.contains("injected_metal_tree_midwave"),
+                "unexpected error: {}",
+                err.reason
+            );
+        }
+
+        // Verify quarantine: GDN caches dropped, `metal_pending_gdn` cleared,
+        // `check_tree_commit_failed(1)` armed, paged tokens rolled back, and
+        // subsequent `verify_tree_metal` / `step` fail closed!
+        assert!(
+            tested.decoder.check_tree_commit_failed(1).is_err(),
+            "mid-wave failed solo tree verify MUST quarantine seq 1"
+        );
+        for &l in &gdn_layers {
+            assert!(!tested.decoder.has_metal_pending_gdn(l));
+            let (conv, rec) = tested.decoder.caches[l].gdn_state();
+            assert!(
+                conv.is_none() && rec.is_none(),
+                "quarantined solo tree seq 1 must drop GDN cache[{l}]"
+            );
+        }
+        assert_eq!(tested.decoder.history.len(), pos2);
+        assert_eq!(
+            tested
+                .decoder
+                .paged
+                .as_ref()
+                .unwrap()
+                .request_tokens()
+                .len(),
+            pos2
+        );
+        assert!(
+            tested
+                .decoder
+                .verify_tree_metal(1, &tree2, &views2, false, false)
+                .is_err(),
+            "subsequent verify_tree_metal on quarantined seq 1 MUST fail closed"
+        );
+        assert!(
+            tested.decoder.step(1 % vocab).is_err(),
+            "subsequent step on quarantined seq 1 MUST fail closed"
+        );
+        assert_eq!(
+            bits_f32(&prefix_snap_l0),
+            prefix_snap_l0_bits,
+            "held prefix_states snapshot MUST remain untouched after solo tree mid-wave failure"
+        );
+    }
+
+    // Part C: Post-verify eval/readback error on a Wave 2 in-place Metal tree
+    //         verify MUST clear GDN caches and quarantine `seq 1` (never keep
+    //         potentially failed in-place GDN state with no replay tape).
+    {
+        let mut tested = make_inner();
+        let cfg = tested.decoder.config.clone();
+        let gdn_layers: Vec<usize> = (0..cfg.num_hidden_layers)
+            .filter(|&l| cfg.linear(l))
+            .collect();
+        let vocab = cfg.vocab_size as u32;
+
+        let p = prompt(6, 5);
+        let _ = prefill_seq(&mut tested, 1, &p);
+        let tree1 = make_chain_tree(vec![3 % vocab, 7 % vocab, 11 % vocab, 5 % vocab]);
+        let views1 = tree1.to_device_views().unwrap();
+        let (_, t1) = tested
+            .decoder
+            .verify_tree_metal(1, &tree1, &views1, false, false)
+            .unwrap();
+        tested
+            .decoder
+            .commit_tree_metal(1, t1, &[0, 1], true)
+            .unwrap();
+        let pos2 = p.len() + 2;
+
+        let prefix_snap_l0 = tested.decoder.caches[0]
+            .gdn_state()
+            .1
+            .expect("layer 0 recurrent")
+            .clone();
+        let prefix_snap_l0_bits = bits_f32(&prefix_snap_l0);
+
+        let tree2 = make_chain_tree(vec![4 % vocab, 9 % vocab, 2 % vocab, 8 % vocab]);
+        let views2 = tree2.to_device_views().unwrap();
+        let (_l2, ticket2) = tested
+            .decoder
+            .verify_tree_metal(1, &tree2, &views2, false, false)
+            .unwrap();
+        assert!(ticket2.gdn_in_place_mutated());
+
+        // Abort due to a post-verify readback/acceptance error (even if GPU sync itself returns Ok).
+        tested.decoder.abort_tree_metal_for_test(
+            1,
+            tree2.len(),
+            ticket2.gdn_in_place_mutated(),
+            Some("injected_post_verify_readback_err"),
+        );
+        drop(ticket2);
+
+        let quarantine_err = tested
+            .decoder
+            .check_tree_commit_failed(1)
+            .expect_err("post-verify error after in-place GDN mutation MUST quarantine seq 1");
+        assert!(
+            quarantine_err
+                .reason
+                .contains("injected_post_verify_readback_err"),
+            "unexpected quarantine reason: {}",
+            quarantine_err.reason
+        );
+        for &l in &gdn_layers {
+            assert!(!tested.decoder.has_metal_pending_gdn(l));
+            let (conv, rec) = tested.decoder.caches[l].gdn_state();
+            assert!(
+                conv.is_none() && rec.is_none(),
+                "quarantined post-verify abort must drop GDN cache[{l}]"
+            );
+        }
+        assert_eq!(tested.decoder.history.len(), pos2);
+        assert_eq!(
+            tested
+                .decoder
+                .paged
+                .as_ref()
+                .unwrap()
+                .request_tokens()
+                .len(),
+            pos2
+        );
+        assert!(
+            tested
+                .decoder
+                .verify_tree_metal(1, &tree2, &views2, false, false)
+                .is_err(),
+            "subsequent verify_tree_metal on quarantined seq 1 MUST fail closed"
+        );
+        assert!(
+            tested.decoder.step(1 % vocab).is_err(),
+            "subsequent step on quarantined seq 1 MUST fail closed"
+        );
+        assert_eq!(
+            bits_f32(&prefix_snap_l0),
+            prefix_snap_l0_bits,
+            "held prefix_states snapshot MUST remain untouched after post-verify readback abort"
+        );
+    }
+
+    // Part D: `abort_tree_metal` GPU sync failure with `verify_error = None` on a
+    //         Wave 2 in-place Metal tree verify MUST clear GDN caches & quarantine.
+    {
+        let mut tested = make_inner();
+        let cfg = tested.decoder.config.clone();
+        let gdn_layers: Vec<usize> = (0..cfg.num_hidden_layers)
+            .filter(|&l| cfg.linear(l))
+            .collect();
+        let vocab = cfg.vocab_size as u32;
+
+        let p = prompt(6, 5);
+        let _ = prefill_seq(&mut tested, 1, &p);
+        let tree1 = make_chain_tree(vec![3 % vocab, 7 % vocab, 11 % vocab, 5 % vocab]);
+        let views1 = tree1.to_device_views().unwrap();
+        let (_, t1) = tested
+            .decoder
+            .verify_tree_metal(1, &tree1, &views1, false, false)
+            .unwrap();
+        tested
+            .decoder
+            .commit_tree_metal(1, t1, &[0, 1], true)
+            .unwrap();
+        let pos2 = p.len() + 2;
+
+        let tree2 = make_chain_tree(vec![4 % vocab, 9 % vocab, 2 % vocab, 8 % vocab]);
+        let views2 = tree2.to_device_views().unwrap();
+        let (_l2, ticket2) = tested
+            .decoder
+            .verify_tree_metal(1, &tree2, &views2, false, false)
+            .unwrap();
+        assert!(ticket2.gdn_in_place_mutated());
+
+        {
+            let _fail = mlx_core::array::fail_native_call_at(
+                "qwen4::decoder::abort_tree_metal",
+                "injected_abort_gpu_sync_fault",
+            );
+            tested.decoder.abort_tree_metal_for_test(
+                1,
+                tree2.len(),
+                ticket2.gdn_in_place_mutated(),
+                None,
+            );
+        }
+        drop(ticket2);
+
+        let quarantine_err = tested.decoder.check_tree_commit_failed(1).expect_err(
+            "abort_tree_metal GPU sync fault after in-place GDN mutation MUST quarantine seq 1",
+        );
+        assert!(
+            quarantine_err
+                .reason
+                .contains("injected_abort_gpu_sync_fault"),
+            "unexpected quarantine reason: {}",
+            quarantine_err.reason
+        );
+        for &l in &gdn_layers {
+            assert!(!tested.decoder.has_metal_pending_gdn(l));
+            let (conv, rec) = tested.decoder.caches[l].gdn_state();
+            assert!(
+                conv.is_none() && rec.is_none(),
+                "GPU-sync-faulted abort must drop GDN cache[{l}]"
+            );
+        }
+        assert_eq!(tested.decoder.history.len(), pos2);
+        assert_eq!(
+            tested
+                .decoder
+                .paged
+                .as_ref()
+                .unwrap()
+                .request_tokens()
+                .len(),
+            pos2
+        );
+        assert!(tested.decoder.step(1 % vocab).is_err());
+    }
+
+    // Part E: `commit_tree_metal_deferred` failure on a Wave 2 in-place Metal tree
+    //         verify MUST run checked sync, roll back tokens, clear GDN caches, and
+    //         quarantine `seq 1`.
+    {
+        let mut tested = make_inner();
+        let cfg = tested.decoder.config.clone();
+        let gdn_layers: Vec<usize> = (0..cfg.num_hidden_layers)
+            .filter(|&l| cfg.linear(l))
+            .collect();
+        let vocab = cfg.vocab_size as u32;
+
+        let p = prompt(6, 5);
+        let _ = prefill_seq(&mut tested, 1, &p);
+        let tree1 = make_chain_tree(vec![3 % vocab, 7 % vocab, 11 % vocab, 5 % vocab]);
+        let views1 = tree1.to_device_views().unwrap();
+        let (_, t1) = tested
+            .decoder
+            .verify_tree_metal(1, &tree1, &views1, false, false)
+            .unwrap();
+        tested
+            .decoder
+            .commit_tree_metal(1, t1, &[0, 1], true)
+            .unwrap();
+        let pos2 = p.len() + 2;
+
+        let tree2 = make_chain_tree(vec![4 % vocab, 9 % vocab, 2 % vocab, 8 % vocab]);
+        let views2 = tree2.to_device_views().unwrap();
+        let (_l2, ticket2) = tested
+            .decoder
+            .verify_tree_metal(1, &tree2, &views2, false, false)
+            .unwrap();
+        assert!(ticket2.gdn_in_place_mutated());
+
+        // Force `commit_tree_metal_deferred` to fail (out-of-range keep_nodes)
+        // after `verify_tree_metal` mutated GDN in-place.
+        let commit_err = match tested.decoder.commit_tree_metal_deferred_for_test(
+            1,
+            pos2,
+            tree2.len(),
+            ticket2,
+            &[0, 99],
+            true,
+        ) {
+            Ok(_) => panic!("invalid keep_nodes must fail commit_tree_metal_deferred"),
+            Err(err) => err,
+        };
+        assert!(
+            commit_err.reason.contains("invalid keep_nodes"),
+            "unexpected commit error: {}",
+            commit_err.reason
+        );
+        assert!(
+            tested.decoder.check_tree_commit_failed(1).is_err(),
+            "failed commit_tree_metal_deferred after in-place GDN mutation MUST quarantine seq 1"
+        );
+        for &l in &gdn_layers {
+            assert!(!tested.decoder.has_metal_pending_gdn(l));
+            let (conv, rec) = tested.decoder.caches[l].gdn_state();
+            assert!(
+                conv.is_none() && rec.is_none(),
+                "failed commit_tree_metal_deferred must drop GDN cache[{l}]"
+            );
+        }
+        assert_eq!(tested.decoder.history.len(), pos2);
+        assert_eq!(
+            tested
+                .decoder
+                .paged
+                .as_ref()
+                .unwrap()
+                .request_tokens()
+                .len(),
+            pos2
+        );
+        assert!(tested.decoder.step(1 % vocab).is_err());
+    }
+
+    // Part F: Checked GPU completion gate in `commit_tree_metal_with_flush`
+    //         when `ticket2.logits` is ALREADY available (`mlx_array_is_available == true`,
+    //         simulating an already-signaled Metal event on a faulted CB) and
+    //         `ticket2.gdn_in_place_mutated == true`. Must still run
+    //         `qwen4::tree_commit_wait::sync`, fail closed, roll back paged KV
+    //         without advancing history, clear active GDN caches, and quarantine `seq 1`.
+    {
+        let mut tested = make_inner();
+        let cfg = tested.decoder.config.clone();
+        let gdn_layers: Vec<usize> = (0..cfg.num_hidden_layers)
+            .filter(|&l| cfg.linear(l))
+            .collect();
+        let vocab = cfg.vocab_size as u32;
+
+        let p = prompt(6, 5);
+        let _ = prefill_seq(&mut tested, 1, &p);
+        let tree1 = make_chain_tree(vec![3 % vocab, 7 % vocab, 11 % vocab, 5 % vocab]);
+        let views1 = tree1.to_device_views().unwrap();
+        let (_, t1) = tested
+            .decoder
+            .verify_tree_metal(1, &tree1, &views1, false, false)
+            .unwrap();
+        tested
+            .decoder
+            .commit_tree_metal(1, t1, &[0, 1], true)
+            .unwrap();
+        let pos2 = p.len() + 2;
+
+        let tree2 = make_chain_tree(vec![4 % vocab, 9 % vocab, 2 % vocab, 8 % vocab]);
+        let views2 = tree2.to_device_views().unwrap();
+        let (l2, ticket2) = tested
+            .decoder
+            .verify_tree_metal(1, &tree2, &views2, false, false)
+            .unwrap();
+        assert!(ticket2.gdn_in_place_mutated());
+
+        // Explicitly evaluate `l2` (`ticket2.logits`) BEFORE commit so
+        // `mlx_array_is_available(ticket2.logits) == true`.
+        l2.eval();
+        assert!(
+            unsafe { mlx_sys::mlx_array_is_available(l2.as_raw_ptr()) },
+            "Part F requires ticket2.logits to be already available before commit"
+        );
+
+        let commit_err = {
+            let _fail = mlx_core::array::fail_native_call_at(
+                "qwen4::tree_commit_wait::sync",
+                "injected_already_available_commit_sync_fault",
+            );
+            match tested.decoder.commit_tree_metal_deferred_for_test(
+                1,
+                pos2,
+                tree2.len(),
+                ticket2,
+                &[0, 1],
+                true,
+            ) {
+                Ok(_) => panic!(
+                    "already-available logits with faulted qwen4::tree_commit_wait::sync must fail commit_tree_metal_deferred"
+                ),
+                Err(err) => err,
+            }
+        };
+        assert!(
+            commit_err.reason.contains("qwen4::tree_commit_wait::sync")
+                && commit_err
+                    .reason
+                    .contains("injected_already_available_commit_sync_fault"),
+            "unexpected commit error: {}",
+            commit_err.reason
+        );
+        let quarantine_err = tested.decoder.check_tree_commit_failed(1).expect_err(
+            "faulted tree_commit_wait::sync on already-available logits MUST quarantine seq 1",
+        );
+        assert!(
+            quarantine_err
+                .reason
+                .contains("injected_already_available_commit_sync_fault"),
+            "unexpected quarantine reason: {}",
+            quarantine_err.reason
+        );
+        for &l in &gdn_layers {
+            assert!(!tested.decoder.has_metal_pending_gdn(l));
+            let (conv, rec) = tested.decoder.caches[l].gdn_state();
+            assert!(
+                conv.is_none() && rec.is_none(),
+                "faulted tree_commit_wait::sync must drop GDN cache[{l}]"
+            );
+        }
+        assert_eq!(tested.decoder.history.len(), pos2);
+        assert_eq!(
+            tested
+                .decoder
+                .paged
+                .as_ref()
+                .unwrap()
+                .request_tokens()
+                .len(),
+            pos2
+        );
+        assert!(tested.decoder.step(1 % vocab).is_err());
+    }
+
+    // Part G: Checked GPU completion gate at readback (`qwen4::tree_verify_readback::sync`)
+    //         in BOTH `verify_metal_tree_greedy_exec` and `verify_metal_tree_sampled_exec`
+    //         when Wave 2 mutated GDN state in-place. Must abort the open tree,
+    //         roll back paged KV without trusting readback, clear active GDN caches,
+    //         and quarantine `seq 1`.
+    if mlx_core::accelerator::host_has_metal() {
+        use mlx_core::engine::hybrid_scheduler::ScheduledSoloTreeVerifyRequest;
+        let direct_gguf_path = dir.0.join("metal-tree-gdn-direct.gguf");
+        write_metal_gguf(
+            &direct_gguf_path,
+            4,
+            128,
+            false,
+            false,
+            0x7472_6565_5153_4132,
+            true,
+            true,
+        );
+        let make_direct_solo_tree_inner = || {
+            let store = weights::Store::open_fixture(&direct_gguf_path, None).unwrap();
+            let mut c = gguf::config(&store).unwrap();
+            c.kv_format = mlx_core::transformer::KvFormat::Bf16;
+            c.ple_layer_ids.clear();
+            let vision = media::Vision::metadata(&serde_json::Value::Null, &store, &c).unwrap();
+            let mut decoder = decoder::Decoder::new(c.clone(), store).unwrap();
+            decoder.weights.plan_fixture_store().unwrap();
+            decoder.register_cache_limit();
+            decoder.weights.select_residency(0).unwrap();
+            decoder.weights.prepare_hot().unwrap();
+            decoder.weights.start_direct_fill().unwrap();
+            let probe = MxArray::from_uint32(&[0], &[1]).unwrap();
+            for layer in 0..decoder.config.num_hidden_layers {
+                decoder
+                    .weights
+                    .device_expert_slots(layer, &probe)
+                    .unwrap()
+                    .expect("direct layer slots must be filled");
+            }
+            decoder.weights.start_direct_fill().unwrap();
+            decoder.weights.publish_live();
+            decoder.residency_changed();
+            decoder.paged = Some(paged::create_fixture(&c).unwrap());
+            inner_over(decoder, vision, false)
+        };
+
+        for (label, temperature, top_k) in [
+            ("greedy_readback", 0.0f64, None),
+            ("sampled_readback", 0.7f64, Some(32i32)),
+        ] {
+            if temperature > 0.0 && !unsafe { mlx_sys::mlx_dflash2_sampled_tree_supported() } {
+                // Paravirtualized macOS CI GPUs lack Apple7 family support required by
+                // `dflash2_rows_tree_select`, so sampled solo tree declines there.
+                continue;
+            }
+            let mut tested = make_direct_solo_tree_inner();
+            assert!(
+                tested.decoder.metal_tree_capable(),
+                "{label}: direct solo tree fixture must satisfy metal_tree_capable()"
+            );
+            let cfg = tested.decoder.config.clone();
+            let gdn_layers: Vec<usize> = (0..cfg.num_hidden_layers)
+                .filter(|&l| cfg.linear(l))
+                .collect();
+            let vocab = cfg.vocab_size as u32;
+            let draft_target = mlx_core::models::qwen3_5::config::Qwen3_5Config {
+                rope_scaling: None,
+                qwen35_gguf_gdn_layout: None,
+                kv_format: None,
+                vocab_size: cfg.vocab_size as i32,
+                hidden_size: cfg.hidden_size as i32,
+                num_layers: cfg.num_hidden_layers as i32,
+                num_heads: cfg.num_attention_heads as i32,
+                num_kv_heads: cfg.num_key_value_heads as i32,
+                intermediate_size: 64,
+                rms_norm_eps: cfg.rms_norm_eps,
+                head_dim: 8,
+                tie_word_embeddings: false,
+                attention_bias: false,
+                max_position_embeddings: cfg.max_position_embeddings as i32,
+                pad_token_id: 0,
+                eos_token_id: 2,
+                bos_token_id: 1,
+                linear_num_value_heads: 2,
+                linear_num_key_heads: 2,
+                linear_key_head_dim: 8,
+                linear_value_head_dim: 8,
+                linear_conv_kernel_dim: 4,
+                full_attention_interval: cfg.full_attention_interval as i32,
+                partial_rotary_factor: 0.25,
+                rope_theta: cfg.rope_theta(),
+                paged_cache_memory_mb: None,
+                paged_block_size: None,
+                n_mtp_layers: 0,
+            };
+            unsafe { mlx_sys::mlx_seed(0xD2B0_F1A5) };
+            let draft = Arc::new(
+                mlx_core::models::qwen3_5::dflash2::tiny_dflash2_model_with_block(
+                    &draft_target,
+                    DFLASH2_DRAFT_PROPOSALS,
+                )
+                .unwrap(),
+            );
+            let full_depth = (decoder::DRAFT_VERIFY_ROWS - 1).min(draft.config.block_size.max(1));
+            tested.set_draft(Some(draft)).unwrap();
+
+            let mut params = mlx_core::engine::params::extract_chat_params(&ChatConfig {
+                temperature: Some(temperature),
+                top_k,
+                enable_mtp: Some(true),
+                mtp_depth: Some(full_depth as i32),
+                mtp_adaptive_depth: Some(false),
+                ..Default::default()
+            });
+            params.mtp_depth = full_depth;
+            if let Some(sc) = params.sampling_config.as_mut() {
+                sc.temperature = Some(temperature);
+                sc.top_k = top_k;
+            }
+
+            let p = prompt(8, 13);
+            tested.scheduled_turn_opened(1);
+            assert!(tested.begin_scheduled_speculation(1, 0).unwrap());
+            let pre_logits = prefill_seq(&mut tested, 1, &p);
+            let anchor1 = argmax(&pre_logits);
+            let mut rng = rand::rngs::StdRng::seed_from_u64(0x900D_F00D);
+
+            // Wave 1: verifies without prior `metal_pending_gdn`, commits & arms `metal_pending_gdn`.
+            let res1 = tested
+                .try_verify_scheduled_solo_tree_metal(ScheduledSoloTreeVerifyRequest {
+                    seq_id: 1,
+                    anchor: anchor1,
+                    first_position: p.len() as u32,
+                    token_history: &p,
+                    max_nodes: 8,
+                    max_depth: 7,
+                    suppressed_open_token: None,
+                    stop_tokens: &[],
+                    params: &params,
+                    rng: &mut rng,
+                })
+                .unwrap()
+                .expect("Wave 1 must enter Metal solo verify tree");
+            tested
+                .commit_scheduled_solo_verify_tree(
+                    1,
+                    &res1.tree.accepted_nodes,
+                    res1.tree.is_contiguous_prefix,
+                    &res1.tree.emitted_tokens,
+                )
+                .unwrap();
+            for &l in &gdn_layers {
+                assert!(
+                    tested.decoder.has_metal_pending_gdn(l),
+                    "{label}: Wave 1 commit must arm metal_pending_gdn[{l}]"
+                );
+            }
+            let pos2 = tested.decoder.history.len();
+            let hist2 = tested.decoder.history.clone();
+            let anchor2 = *res1.tree.emitted_tokens.last().unwrap();
+
+            // Wave 2: mutates GDN in-place (`gdn_in_place_mutated == true`), then hits
+            // injected GPU sync fault at `qwen4::tree_verify_readback::sync` BEFORE trusting readback.
+            let verify_err = {
+                let _fail = mlx_core::array::fail_native_call_at(
+                    "qwen4::tree_verify_readback::sync",
+                    "injected_readback_gpu_sync_fault",
+                );
+                match tested.try_verify_scheduled_solo_tree_metal(ScheduledSoloTreeVerifyRequest {
+                    seq_id: 1,
+                    anchor: anchor2,
+                    first_position: pos2 as u32,
+                    token_history: &hist2,
+                    max_nodes: 8,
+                    max_depth: 7,
+                    suppressed_open_token: None,
+                    stop_tokens: &[],
+                    params: &params,
+                    rng: &mut rng,
+                }) {
+                    Ok(_) => {
+                        panic!("{label}: faulted qwen4::tree_verify_readback::sync must return Err")
+                    }
+                    Err(err) => err,
+                }
+            };
+            assert!(
+                verify_err
+                    .reason
+                    .contains("qwen4::tree_verify_readback::sync")
+                    && verify_err
+                        .reason
+                        .contains("injected_readback_gpu_sync_fault"),
+                "{label}: unexpected verify error: {}",
+                verify_err.reason
+            );
+            let quarantine_err = tested.decoder.check_tree_commit_failed(1).expect_err(
+                "faulted tree_verify_readback::sync after in-place GDN mutation MUST quarantine seq 1",
+            );
+            assert!(
+                quarantine_err
+                    .reason
+                    .contains("injected_readback_gpu_sync_fault"),
+                "{label}: unexpected quarantine reason: {}",
+                quarantine_err.reason
+            );
+            for &l in &gdn_layers {
+                assert!(!tested.decoder.has_metal_pending_gdn(l));
+                let (conv, rec) = tested.decoder.caches[l].gdn_state();
+                assert!(
+                    conv.is_none() && rec.is_none(),
+                    "{label}: faulted readback sync must drop GDN cache[{l}]"
+                );
+            }
+            assert_eq!(tested.decoder.history.len(), pos2);
+            assert_eq!(
+                tested
+                    .decoder
+                    .paged
+                    .as_ref()
+                    .unwrap()
+                    .request_tokens()
+                    .len(),
+                pos2
+            );
+            assert!(tested.decoder.step(1 % vocab).is_err());
+        }
+    }
+}
+
+/// Codex Round 9 Finding 2 regression: steady-state solo Metal verify-tree
+/// cycles (`try_verify_scheduled_solo_tree_metal` ->
+/// `commit_scheduled_solo_verify_tree`) MUST run checked GPU completion ONCE
+/// (during verify readback in `verify_metal_tree_*_exec`), NOT a second
+/// redundant blocking Metal `synchronize()` during `commit_tree_metal_with_flush`
+/// — while direct `verify_tree_metal` -> `commit_tree_metal` callers whose
+/// ticket has not yet been verified STILL run checked GPU completion at commit.
+#[test]
+fn wave2_metal_solo_tree_healthy_commit_runs_single_checked_gpu_sync() {
+    use mlx_core::engine::hybrid_scheduler::ScheduledSoloTreeVerifyRequest;
+    use mlx_core::models::qwen3_5::verify_tree::VerifyTree;
+    if !mlx_core::engine::persistence::compiled_forward_backend_available()
+        || !mlx_core::accelerator::host_has_metal()
+    {
+        return;
+    }
+    let _host = memory::scoped_fixture_host();
+    let dir = Temp::new();
+
+    // Part 1: Steady-state scheduled solo Metal tree verify + commit (BOTH
+    // greedy AND sampled): Wave 2 (`gdn_in_place_mutated == true`) runs
+    // exactly 1 checked GPU sync at verify readback and 0 at commit!
+    {
+        let direct_gguf_path = dir.0.join("metal-tree-single-sync-direct.gguf");
+        write_metal_gguf(
+            &direct_gguf_path,
+            4,
+            128,
+            false,
+            false,
+            0x7472_6565_5153_4132,
+            true,
+            true,
+        );
+        let make_direct_solo_tree_inner = || {
+            let store = weights::Store::open_fixture(&direct_gguf_path, None).unwrap();
+            let mut c = gguf::config(&store).unwrap();
+            c.kv_format = mlx_core::transformer::KvFormat::Bf16;
+            c.ple_layer_ids.clear();
+            let vision = media::Vision::metadata(&serde_json::Value::Null, &store, &c).unwrap();
+            let mut decoder = decoder::Decoder::new(c.clone(), store).unwrap();
+            decoder.weights.plan_fixture_store().unwrap();
+            decoder.register_cache_limit();
+            decoder.weights.select_residency(0).unwrap();
+            decoder.weights.prepare_hot().unwrap();
+            decoder.weights.start_direct_fill().unwrap();
+            let probe = MxArray::from_uint32(&[0], &[1]).unwrap();
+            for layer in 0..decoder.config.num_hidden_layers {
+                decoder
+                    .weights
+                    .device_expert_slots(layer, &probe)
+                    .unwrap()
+                    .expect("direct layer slots must be filled");
+            }
+            decoder.weights.start_direct_fill().unwrap();
+            decoder.weights.publish_live();
+            decoder.residency_changed();
+            decoder.paged = Some(paged::create_fixture(&c).unwrap());
+            inner_over(decoder, vision, false)
+        };
+
+        for (label, temperature, top_k) in [
+            ("greedy_solo_tree", 0.0f64, None),
+            ("sampled_solo_tree", 0.7f64, Some(32i32)),
+        ] {
+            if temperature > 0.0 && !unsafe { mlx_sys::mlx_dflash2_sampled_tree_supported() } {
+                // Paravirtualized macOS CI GPUs lack Apple7 family support required by
+                // `dflash2_rows_tree_select`, so sampled solo tree declines there.
+                continue;
+            }
+            let mut tested = make_direct_solo_tree_inner();
+            assert!(tested.decoder.metal_tree_capable());
+            let cfg = tested.decoder.config.clone();
+            let gdn_layers: Vec<usize> = (0..cfg.num_hidden_layers)
+                .filter(|&l| cfg.linear(l))
+                .collect();
+            let draft_target = mlx_core::models::qwen3_5::config::Qwen3_5Config {
+                rope_scaling: None,
+                qwen35_gguf_gdn_layout: None,
+                kv_format: None,
+                vocab_size: cfg.vocab_size as i32,
+                hidden_size: cfg.hidden_size as i32,
+                num_layers: cfg.num_hidden_layers as i32,
+                num_heads: cfg.num_attention_heads as i32,
+                num_kv_heads: cfg.num_key_value_heads as i32,
+                intermediate_size: 64,
+                rms_norm_eps: cfg.rms_norm_eps,
+                head_dim: 8,
+                tie_word_embeddings: false,
+                attention_bias: false,
+                max_position_embeddings: cfg.max_position_embeddings as i32,
+                pad_token_id: 0,
+                eos_token_id: 2,
+                bos_token_id: 1,
+                linear_num_value_heads: 2,
+                linear_num_key_heads: 2,
+                linear_key_head_dim: 8,
+                linear_value_head_dim: 8,
+                linear_conv_kernel_dim: 4,
+                full_attention_interval: cfg.full_attention_interval as i32,
+                partial_rotary_factor: 0.25,
+                rope_theta: cfg.rope_theta(),
+                paged_cache_memory_mb: None,
+                paged_block_size: None,
+                n_mtp_layers: 0,
+            };
+            unsafe { mlx_sys::mlx_seed(0xD2B0_F1A5) };
+            let draft = Arc::new(
+                mlx_core::models::qwen3_5::dflash2::tiny_dflash2_model_with_block(
+                    &draft_target,
+                    DFLASH2_DRAFT_PROPOSALS,
+                )
+                .unwrap(),
+            );
+            let full_depth = (decoder::DRAFT_VERIFY_ROWS - 1).min(draft.config.block_size.max(1));
+            tested.set_draft(Some(draft)).unwrap();
+
+            let mut params = mlx_core::engine::params::extract_chat_params(&ChatConfig {
+                temperature: Some(temperature),
+                top_k,
+                enable_mtp: Some(true),
+                mtp_depth: Some(full_depth as i32),
+                mtp_adaptive_depth: Some(false),
+                ..Default::default()
+            });
+            params.mtp_depth = full_depth;
+            if let Some(sc) = params.sampling_config.as_mut() {
+                sc.temperature = Some(temperature);
+                sc.top_k = top_k;
+            }
+
+            let p = prompt(8, 13);
+            tested.scheduled_turn_opened(1);
+            assert!(tested.begin_scheduled_speculation(1, 0).unwrap());
+            let pre_logits = prefill_seq(&mut tested, 1, &p);
+            let anchor1 = argmax(&pre_logits);
+            let mut rng = rand::rngs::StdRng::seed_from_u64(0x900D_F00D);
+
+            // Wave 1: not mutated (`gdn_in_place_mutated == false`) -> 0 checked syncs,
+            // arms `metal_pending_gdn`.
+            let _ = decoder::draft_cycle::tree_metal::take_mutated_tree_gpu_sync_count();
+            let res1 = tested
+                .try_verify_scheduled_solo_tree_metal(ScheduledSoloTreeVerifyRequest {
+                    seq_id: 1,
+                    anchor: anchor1,
+                    first_position: p.len() as u32,
+                    token_history: &p,
+                    max_nodes: 8,
+                    max_depth: 7,
+                    suppressed_open_token: None,
+                    stop_tokens: &[],
+                    params: &params,
+                    rng: &mut rng,
+                })
+                .unwrap()
+                .expect("Wave 1 must enter Metal solo verify tree");
+            tested
+                .commit_scheduled_solo_verify_tree(
+                    1,
+                    &res1.tree.accepted_nodes,
+                    res1.tree.is_contiguous_prefix,
+                    &res1.tree.emitted_tokens,
+                )
+                .unwrap();
+            assert_eq!(
+                decoder::draft_cycle::tree_metal::take_mutated_tree_gpu_sync_count(),
+                0,
+                "{label}: Wave 1 without prior metal_pending_gdn should run 0 mutated-tree syncs"
+            );
+            for &l in &gdn_layers {
+                assert!(tested.decoder.has_metal_pending_gdn(l));
+            }
+            let pos2 = tested.decoder.history.len();
+            let hist2 = tested.decoder.history.clone();
+            let anchor2 = *res1.tree.emitted_tokens.last().unwrap();
+
+            // Wave 2 (`gdn_in_place_mutated == true`): verify runs 1 checked GPU sync;
+            // commit MUST run 0 additional checked GPU syncs (total = 1, NOT 2)!
+            let res2 = tested
+                .try_verify_scheduled_solo_tree_metal(ScheduledSoloTreeVerifyRequest {
+                    seq_id: 1,
+                    anchor: anchor2,
+                    first_position: pos2 as u32,
+                    token_history: &hist2,
+                    max_nodes: 8,
+                    max_depth: 7,
+                    suppressed_open_token: None,
+                    stop_tokens: &[],
+                    params: &params,
+                    rng: &mut rng,
+                })
+                .unwrap()
+                .expect("Wave 2 must enter Metal solo verify tree");
+            assert_eq!(
+                decoder::draft_cycle::tree_metal::take_mutated_tree_gpu_sync_count(),
+                1,
+                "{label}: Wave 2 verify readback must run exactly 1 checked GPU sync"
+            );
+            tested
+                .commit_scheduled_solo_verify_tree(
+                    1,
+                    &res2.tree.accepted_nodes,
+                    res2.tree.is_contiguous_prefix,
+                    &res2.tree.emitted_tokens,
+                )
+                .unwrap();
+            assert_eq!(
+                decoder::draft_cycle::tree_metal::take_mutated_tree_gpu_sync_count(),
+                0,
+                "{label}: Wave 2 commit MUST NOT repeat a redundant blocking Metal synchronize()"
+            );
+            assert!(tested.decoder.check_tree_commit_failed(1).is_ok());
+            assert_eq!(
+                tested.decoder.history.len(),
+                pos2 + res2.tree.accepted_nodes.len()
+            );
+        }
+    }
+
+    // Part 2: Direct `verify_tree_metal` -> `commit_tree_metal` (bypassing
+    // `verify_metal_tree_*_exec`, so `ticket.gdn_gpu_completed == false`) MUST
+    // still run checked GPU completion once at commit!
+    {
+        let gguf_path = dir.0.join("metal-tree-direct-ticket-sync.gguf");
+        write_metal_tree_sparse_gguf(&gguf_path);
+        let store = weights::Store::open_fixture(&gguf_path, None).unwrap();
+        let mut c = gguf::config(&store).unwrap();
+        c.kv_format = mlx_core::transformer::KvFormat::Bf16;
+        let vision = media::Vision::metadata(&serde_json::Value::Null, &store, &c).unwrap();
+        let mut decoder = decoder::Decoder::new(c.clone(), store).unwrap();
+        decoder.paged = Some(paged::create_fixture(&c).unwrap());
+        let mut tested = inner_over(decoder, vision, false);
+        let vocab = tested.decoder.config.vocab_size as u32;
+        let make_chain_tree = |tokens: Vec<u32>| -> VerifyTree {
+            let n = tokens.len();
+            let parent: Vec<i32> = (0..n).map(|i| i as i32 - 1).collect();
+            let depth: Vec<i32> = (0..n).map(|i| i as i32).collect();
+            let mask: Vec<u32> = (0..n).map(|i| (1u32 << (i + 1)) - 1).collect();
+            let conv_taps: Vec<[i32; 4]> = (0..n)
+                .map(|i| {
+                    let mut taps = [-1i32; 4];
+                    for (j, slot) in taps.iter_mut().enumerate() {
+                        let back = 3 - j;
+                        if i >= back {
+                            *slot = (i - back) as i32;
+                        }
+                    }
+                    taps
+                })
+                .collect();
+            VerifyTree {
+                tokens,
+                parent,
+                depth,
+                ancestors_mask: mask,
+                conv_taps,
+                draft_probs: vec![1.0; n],
+                estimates: vec![1.0; n],
+                caps: vec![1.0; n],
+                on_chain: vec![true; n],
+            }
+        };
+
+        let p = prompt(6, 5);
+        let _ = prefill_seq(&mut tested, 1, &p);
+        let tree1 = make_chain_tree(vec![3 % vocab, 7 % vocab, 11 % vocab, 5 % vocab]);
+        let views1 = tree1.to_device_views().unwrap();
+        let (_, t1) = tested
+            .decoder
+            .verify_tree_metal(1, &tree1, &views1, false, false)
+            .unwrap();
+        tested
+            .decoder
+            .commit_tree_metal(1, t1, &[0, 1], true)
+            .unwrap();
+
+        let _ = decoder::draft_cycle::tree_metal::take_mutated_tree_gpu_sync_count();
+        let tree2 = make_chain_tree(vec![4 % vocab, 9 % vocab, 2 % vocab, 8 % vocab]);
+        let views2 = tree2.to_device_views().unwrap();
+        let (l2, t2) = tested
+            .decoder
+            .verify_tree_metal(1, &tree2, &views2, false, false)
+            .unwrap();
+        assert!(t2.gdn_in_place_mutated());
+        l2.eval();
+        assert_eq!(
+            decoder::draft_cycle::tree_metal::take_mutated_tree_gpu_sync_count(),
+            0,
+            "raw verify_tree_metal does not mark ticket checked yet"
+        );
+        tested
+            .decoder
+            .commit_tree_metal(1, t2, &[0, 1], true)
+            .unwrap();
+        assert_eq!(
+            decoder::draft_cycle::tree_metal::take_mutated_tree_gpu_sync_count(),
+            1,
+            "commit_tree_metal MUST still execute checked GPU sync for unchecked mutated tickets"
+        );
+    }
+}
+
+/// Codex Round 10 Finding 1 regression (batched `verify_lanes` / `verify_mtp`):
+/// when every GDN layer of an active Metal lane holds a shared recurrent buffer
+/// (`Arc::strong_count > 1`, e.g. from a live prefix snapshot), none of its GDN
+/// layers can donate in-place. A late-layer failure (layer 3 QSA) MUST leave
+/// that lane's `caches[i]` and `metal_pending_gdn[i]` completely untouched and
+/// NOT quarantine it (while still quarantining a uniquely owned donated sibling
+/// in the same wave), and retrying `verify_mtp` + `commit_mtp` + `step` MUST
+/// match an uninterrupted reference bit-for-bit.
+#[test]
+fn wave2_metal_batched_shared_recurrent_late_failure_stays_recoverable() {
+    if !mlx_core::engine::persistence::compiled_forward_backend_available() {
+        return;
+    }
+    let _host = memory::scoped_fixture_host();
+    let dir = Temp::new();
+    let gguf_path = dir.0.join("metal-gdn-batched-shared-retry.gguf");
+    write_metal_gguf(
+        &gguf_path,
+        4,
+        128,
+        false,
+        false,
+        0x6D65_7461_4744_4E32,
+        true,
+        true,
+    );
+
+    let make_inner = || {
+        let store = weights::Store::open_fixture(&gguf_path, None).unwrap();
+        let mut c = gguf::config(&store).unwrap();
+        c.kv_format = mlx_core::transformer::KvFormat::Bf16;
+        c.ple_layer_ids.clear();
+        let vision = media::Vision::metadata(&serde_json::Value::Null, &store, &c).unwrap();
+        let mut decoder = decoder::Decoder::new(c.clone(), store).unwrap();
+        decoder.weights.plan_fixture_store().unwrap();
+        decoder.register_cache_limit();
+        decoder.weights.select_residency(0).unwrap();
+        decoder.weights.prepare_hot().unwrap();
+        decoder.weights.start_direct_fill().unwrap();
+        let probe = MxArray::from_uint32(&[0], &[1]).unwrap();
+        for layer in 0..decoder.config.num_hidden_layers {
+            decoder
+                .weights
+                .device_expert_slots(layer, &probe)
+                .unwrap()
+                .expect("direct layer slots must be filled");
+        }
+        decoder.weights.start_direct_fill().unwrap();
+        decoder.weights.publish_live();
+        decoder.residency_changed();
+        decoder.paged = Some(paged::create_fixture(&c).unwrap());
+        inner_over(decoder, vision, false)
+    };
+
+    let mut tested = make_inner();
+    let mut reference = make_inner();
+    assert!(
+        tested.decoder.weights.plan.direct,
+        "direct plan must be active so 2-lane verify_mtp enters batched verify_lanes"
+    );
+    let cfg = tested.decoder.config.clone();
+    let gdn_layers: Vec<usize> = (0..cfg.num_hidden_layers)
+        .filter(|&l| cfg.linear(l))
+        .collect();
+    assert_eq!(gdn_layers, vec![0, 1, 2]);
+    let vocab = cfg.vocab_size as u32;
+
+    let snapshot_gdn = |inner: &Inner| -> Vec<(Vec<u32>, Vec<u32>)> {
+        gdn_layers
+            .iter()
+            .map(|&l| {
+                let (conv, rec) = inner.decoder.caches[l].gdn_state();
+                (
+                    bits_f32(conv.expect("GDN conv must exist")),
+                    bits_f32(rec.expect("GDN recurrent must exist")),
+                )
+            })
+            .collect()
+    };
+    let snapshot_rec_ptrs = |inner: &Inner| -> Vec<*const std::ffi::c_void> {
+        gdn_layers
+            .iter()
+            .map(|&l| {
+                inner.decoder.caches[l]
+                    .gdn_state()
+                    .1
+                    .expect("GDN recurrent must exist")
+                    .buffer_ptr()
+            })
+            .collect()
+    };
+
+    let p1 = prompt(6, 5);
+    let p2 = prompt(5, 13);
+    let _ = prefill_seq(&mut tested, 1, &p1);
+    let _ = prefill_seq(&mut tested, 2, &p2);
+    let _ = prefill_seq(&mut reference, 1, &p1);
+
+    // Wave 1: arm `metal_pending_gdn[0..=2]` on BOTH `seq 1` and `seq 2`.
+    let make_w1_seq1 = || ScheduledVerifyRow {
+        seq_id: 1,
+        first_position: p1.len() as u32,
+        tokens: vec![3 % vocab, 7 % vocab, 11 % vocab, 5 % vocab],
+        speculative: true,
+    };
+    let w1_seq2 = ScheduledVerifyRow {
+        seq_id: 2,
+        first_position: p2.len() as u32,
+        tokens: vec![6 % vocab, 2 % vocab, 9 % vocab, 4 % vocab],
+        speculative: true,
+    };
+    let l1 = tested.verify_mtp(&[make_w1_seq1(), w1_seq2]).unwrap();
+    l1.eval();
+    assert_eq!(
+        tested.decoder.verify_lane_waves, 1,
+        "2-lane Wave 1 must enter batched verify_lanes (L=2)"
+    );
+    for res in tested
+        .commit_mtp(&[
+            ScheduledVerifyCommit { seq_id: 1, keep: 2 },
+            ScheduledVerifyCommit { seq_id: 2, keep: 2 },
+        ])
+        .unwrap()
+    {
+        res.unwrap();
+    }
+    let _ = reference.verify_mtp(&[make_w1_seq1()]).unwrap();
+    reference
+        .commit_mtp(&[ScheduledVerifyCommit { seq_id: 1, keep: 2 }])
+        .unwrap()
+        .remove(0)
+        .unwrap();
+    mlx_core::array::synchronize();
+
+    // Hold prefix-snapshot clones of ALL 3 GDN layers' recurrent buffers on `seq 1`
+    // (`Arc::strong_count == 2` on every GDN layer) while `seq 2` stays uniquely owned.
+    tested.activate_paged_seq(1).unwrap();
+    for &l in &gdn_layers {
+        assert!(tested.decoder.has_metal_pending_gdn(l));
+    }
+    let pre_w2_seq1_gdn = snapshot_gdn(&tested);
+    let pre_w2_seq1_ptrs = snapshot_rec_ptrs(&tested);
+    let seq1_shared_snaps: Vec<MxArray> = gdn_layers
+        .iter()
+        .map(|&l| {
+            tested.decoder.caches[l]
+                .gdn_state()
+                .1
+                .expect("seq 1 recurrent")
+                .clone()
+        })
+        .collect();
+    let seq1_shared_snap_bits: Vec<Vec<u32>> = seq1_shared_snaps.iter().map(bits_f32).collect();
+    mlx_core::array::synchronize();
+
+    let pos1 = p1.len() + 2;
+    let pos2 = p2.len() + 2;
+    let make_w2_seq1 = || ScheduledVerifyRow {
+        seq_id: 1,
+        first_position: pos1 as u32,
+        tokens: vec![4 % vocab, 9 % vocab, 2 % vocab, 8 % vocab],
+        speculative: true,
+    };
+    let make_w2_seq2 = || ScheduledVerifyRow {
+        seq_id: 2,
+        first_position: pos2 as u32,
+        tokens: vec![5 % vocab, 10 % vocab, 1 % vocab, 6 % vocab],
+        speculative: true,
+    };
+
+    // Wave 2 runs BOTH lanes in ONE batched `verify_lanes` pass and fails at
+    // `qwen4::decoder::verify_lanes` AFTER all 3 GDN layers and QSA layer 3 ran.
+    {
+        let _fail = mlx_core::array::fail_native_call_at(
+            "qwen4::decoder::verify_lanes",
+            "injected_shared_gdn_verify_lanes",
+        );
+        let err = match tested.verify_mtp(&[make_w2_seq1(), make_w2_seq2()]) {
+            Ok(_) => panic!("expected injected failure at qwen4::decoder::verify_lanes"),
+            Err(err) => err,
+        };
+        assert!(
+            err.reason.contains("injected_shared_gdn_verify_lanes"),
+            "unexpected error: {}",
+            err.reason
+        );
+    }
+
+    // 1. Shared active `seq 1` MUST NOT be quarantined and MUST preserve every GDN
+    //    cache buffer, bit pattern, and `metal_pending_gdn` entry intact!
+    assert!(
+        tested.decoder.check_tree_commit_failed(1).is_ok(),
+        "shared active seq 1 did not donate in-place and MUST NOT be quarantined"
+    );
+    tested.activate_paged_seq(1).unwrap();
+    assert!(!tested.mtp.has_pending(1));
+    assert_eq!(tested.decoder.history.len(), pos1);
+    assert_eq!(
+        tested
+            .decoder
+            .paged
+            .as_ref()
+            .unwrap()
+            .request_tokens()
+            .len(),
+        pos1
+    );
+    for &l in &gdn_layers {
+        assert!(
+            tested.decoder.has_metal_pending_gdn(l),
+            "shared active seq 1 MUST retain metal_pending_gdn[{l}] after failed wave"
+        );
+    }
+    assert_eq!(
+        snapshot_rec_ptrs(&tested),
+        pre_w2_seq1_ptrs,
+        "shared active seq 1 MUST retain exact pre-wave recurrent pointers"
+    );
+    assert_eq!(
+        snapshot_gdn(&tested),
+        pre_w2_seq1_gdn,
+        "shared active seq 1 MUST preserve exact pre-wave GDN state bits"
+    );
+    for (idx, snap) in seq1_shared_snaps.iter().enumerate() {
+        assert_eq!(
+            bits_f32(snap),
+            seq1_shared_snap_bits[idx],
+            "held prefix snapshot on layer {idx} must stay bit-for-bit intact"
+        );
+    }
+
+    // 2. Uniquely owned active sibling `seq 2` DID donate in-place, so it MUST
+    //    still be quarantined with GDN caches cleared.
+    assert!(
+        tested.decoder.check_tree_commit_failed(2).is_err(),
+        "uniquely owned donated sibling seq 2 MUST still be quarantined"
+    );
+    tested.activate_paged_seq(2).unwrap();
+    for &l in &gdn_layers {
+        assert!(!tested.decoder.has_metal_pending_gdn(l));
+        let (conv, rec) = tested.decoder.caches[l].gdn_state();
+        assert!(conv.is_none() && rec.is_none());
+    }
+
+    // 3. Retry `seq 1` (still holding all 3 shared snapshots) -> succeeds cleanly,
+    //    marks `gdn_in_place_mutated == false`, installs fresh settled buffers on
+    //    commit, keeps snapshots untouched, and matches reference bit-for-bit!
+    let retry_t = tested.verify_mtp(&[make_w2_seq1()]).unwrap();
+    let retry_r = reference.verify_mtp(&[make_w2_seq1()]).unwrap();
+    assert!(
+        !tested.mtp.pending_gdn_in_place_mutated(1),
+        "all-shared active seq 1 must report gdn_in_place_mutated == false"
+    );
+    assert_eq!(
+        bits_f32(&retry_t),
+        bits_f32(&retry_r),
+        "retried shared seq 1 logits must match uninterrupted reference bit-for-bit"
+    );
     tested
         .commit_mtp(&[ScheduledVerifyCommit { seq_id: 1, keep: 2 }])
         .unwrap()
@@ -4568,41 +7830,187 @@ fn wave2_metal_deferred_gdn_verify_failure_preserves_state_and_pending_tape_for_
         .unwrap()
         .remove(0)
         .unwrap();
-    for &l in &gdn_layers {
-        assert!(
-            tested.decoder.has_metal_pending_gdn(l),
-            "wave 1 keep=2 must arm AOT Metal deferred GDN pending tape on layer {l}"
+    tested.activate_paged_seq(1).unwrap();
+    let post_commit_ptrs = snapshot_rec_ptrs(&tested);
+    for (idx, &l) in gdn_layers.iter().enumerate() {
+        assert_ne!(
+            post_commit_ptrs[idx], pre_w2_seq1_ptrs[idx],
+            "commit on shared layer {l} must install freshly allocated settled buffer"
+        );
+        assert_eq!(
+            bits_f32(&seq1_shared_snaps[idx]),
+            seq1_shared_snap_bits[idx],
+            "held prefix snapshot on layer {l} must remain bit-identical after commit"
         );
     }
-    let pre_w2_gdn = snapshot_gdn(&tested);
+    let next_tok = 9 % vocab;
+    assert_eq!(
+        bits_f32(&tested.decoder.step(next_tok).unwrap()),
+        bits_f32(&reference.decoder.step(next_tok).unwrap()),
+        "shared seq 1 follow-up AR step must match uninterrupted reference bit-for-bit"
+    );
+}
 
-    // --- Wave 2: fail right after layer 0 GDN (`qwen4::decoder::verify`),
-    //     assert original `(conv, recurrent)` + `metal_pending_gdn` are 100% preserved,
-    //     then clear fault and retry Wave 2 + `commit_mtp(keep = 3)`! ---
-    let pos2 = p.len() + 2; // 8 -> (blocks=2, tail=0)
-    let w2 = ScheduledVerifyRow {
-        seq_id: 1,
-        first_position: pos2 as u32,
-        tokens: vec![4 % vocab, 9 % vocab, 2 % vocab, 8 % vocab],
-        speculative: true,
+/// Codex Round 10 Finding 1 regression (solo Metal `verify_tree_metal`):
+/// when every GDN layer holds a shared recurrent buffer (`Arc::strong_count > 1`,
+/// e.g. a live prefix snapshot), `verify_tree_metal` cannot donate in-place. A
+/// late-layer failure MUST leave `caches[i]` and `metal_pending_gdn[i]` intact
+/// without quarantining the sequence, and retrying `verify_tree_metal` +
+/// `commit_tree_metal` + `step` MUST match an uninterrupted reference bit-for-bit.
+#[test]
+fn wave2_metal_solo_tree_shared_recurrent_late_failure_stays_recoverable() {
+    use mlx_core::models::qwen3_5::verify_tree::VerifyTree;
+    if !mlx_core::engine::persistence::compiled_forward_backend_available() {
+        return;
+    }
+    let _host = memory::scoped_fixture_host();
+    let dir = Temp::new();
+    let gguf_path = dir.0.join("metal-tree-gdn-shared-retry.gguf");
+    write_metal_tree_sparse_gguf(&gguf_path);
+
+    let make_inner = || {
+        let store = weights::Store::open_fixture(&gguf_path, None).unwrap();
+        let mut c = gguf::config(&store).unwrap();
+        c.kv_format = mlx_core::transformer::KvFormat::Bf16;
+        let vision = media::Vision::metadata(&serde_json::Value::Null, &store, &c).unwrap();
+        let mut decoder = decoder::Decoder::new(c.clone(), store).unwrap();
+        decoder.paged = Some(paged::create_fixture(&c).unwrap());
+        inner_over(decoder, vision, false)
     };
+    let make_chain_tree = |tokens: Vec<u32>| -> VerifyTree {
+        let n = tokens.len();
+        let parent: Vec<i32> = (0..n)
+            .map(|i| if i == 0 { -1 } else { i as i32 - 1 })
+            .collect();
+        let depth: Vec<i32> = (0..n).map(|i| i as i32).collect();
+        let mut mask = vec![0u32; n];
+        let mut conv_taps = Vec::with_capacity(n);
+        for i in 0..n {
+            mask[i] = if i == 0 {
+                1u32
+            } else {
+                mask[i - 1] | (1u32 << i)
+            };
+            let t3 = i as i32;
+            conv_taps.push([t3 - 3, t3 - 2, t3 - 1, t3]);
+        }
+        VerifyTree {
+            tokens,
+            parent,
+            depth,
+            ancestors_mask: mask,
+            conv_taps,
+            draft_probs: vec![1.0; n],
+            estimates: vec![1.0; n],
+            caps: vec![1.0; n],
+            on_chain: vec![true; n],
+        }
+    };
+
+    let mut tested = make_inner();
+    let mut reference = make_inner();
+    let cfg = tested.decoder.config.clone();
+    let gdn_layers: Vec<usize> = (0..cfg.num_hidden_layers)
+        .filter(|&l| cfg.linear(l))
+        .collect();
+    assert_eq!(gdn_layers, vec![0, 1, 2]);
+    let vocab = cfg.vocab_size as u32;
+
+    let snapshot_gdn = |inner: &Inner| -> Vec<(Vec<u32>, Vec<u32>)> {
+        gdn_layers
+            .iter()
+            .map(|&l| {
+                let (conv, rec) = inner.decoder.caches[l].gdn_state();
+                (
+                    bits_f32(conv.expect("GDN conv must exist")),
+                    bits_f32(rec.expect("GDN recurrent must exist")),
+                )
+            })
+            .collect()
+    };
+    let snapshot_rec_ptrs = |inner: &Inner| -> Vec<*const std::ffi::c_void> {
+        gdn_layers
+            .iter()
+            .map(|&l| {
+                inner.decoder.caches[l]
+                    .gdn_state()
+                    .1
+                    .expect("GDN recurrent must exist")
+                    .buffer_ptr()
+            })
+            .collect()
+    };
+
+    let p = prompt(6, 5);
+    let _ = prefill_seq(&mut tested, 1, &p);
+    let _ = prefill_seq(&mut reference, 1, &p);
+
+    // Wave 1: verify_tree_metal + commit_tree_metal arms `metal_pending_gdn[0..=2]`.
+    let tree1 = make_chain_tree(vec![3 % vocab, 7 % vocab, 11 % vocab, 5 % vocab]);
+    let views1 = tree1.to_device_views().unwrap();
+    let (_, t1_t) = tested
+        .decoder
+        .verify_tree_metal(1, &tree1, &views1, false, false)
+        .unwrap();
+    let (_, t1_r) = reference
+        .decoder
+        .verify_tree_metal(1, &tree1, &views1, false, false)
+        .unwrap();
+    tested
+        .decoder
+        .commit_tree_metal(1, t1_t, &[0, 1], true)
+        .unwrap();
+    reference
+        .decoder
+        .commit_tree_metal(1, t1_r, &[0, 1], true)
+        .unwrap();
+    mlx_core::array::synchronize();
+
+    let pos2 = p.len() + 2;
+    let pre_w2_gdn = snapshot_gdn(&tested);
+    let pre_w2_ptrs = snapshot_rec_ptrs(&tested);
+    let shared_snaps: Vec<MxArray> = gdn_layers
+        .iter()
+        .map(|&l| {
+            tested.decoder.caches[l]
+                .gdn_state()
+                .1
+                .expect("GDN recurrent")
+                .clone()
+        })
+        .collect();
+    let shared_snap_bits: Vec<Vec<u32>> = shared_snaps.iter().map(bits_f32).collect();
+    mlx_core::array::synchronize();
+
+    let tree2 = make_chain_tree(vec![4 % vocab, 9 % vocab, 2 % vocab, 8 % vocab]);
+    let views2 = tree2.to_device_views().unwrap();
+
+    // Wave 2 fails AFTER all 3 GDN layers and QSA layer 3 ran.
     {
         let _fail = mlx_core::array::fail_native_call_at(
-            "qwen4::decoder::verify",
-            "injected_metal_gdn_after_layer0",
+            "qwen4::decoder::verify_tree",
+            "injected_shared_solo_tree_late_err",
         );
-        let err = match tested.verify_mtp(std::slice::from_ref(&w2)) {
-            Ok(_) => panic!("expected injected failure at qwen4::decoder::verify after layer 0"),
+        let err = match tested
+            .decoder
+            .verify_tree_metal(1, &tree2, &views2, false, false)
+        {
+            Ok(_) => panic!("expected injected failure at qwen4::decoder::verify_tree"),
             Err(err) => err,
         };
         assert!(
-            err.reason.contains("injected_metal_gdn_after_layer0"),
+            err.reason.contains("injected_shared_solo_tree_late_err"),
             "unexpected error: {}",
             err.reason
         );
     }
-    tested.activate_paged_seq(1).unwrap();
-    assert!(!tested.mtp.has_pending(1));
+
+    // 1. Sequence MUST NOT be quarantined and MUST retain all pre-wave GDN caches
+    //    and `metal_pending_gdn` entries untouched!
+    assert!(
+        tested.decoder.check_tree_commit_failed(1).is_ok(),
+        "shared solo tree did not donate in-place and MUST NOT be quarantined"
+    );
     assert_eq!(tested.decoder.history.len(), pos2);
     assert_eq!(
         tested
@@ -4617,147 +8025,1075 @@ fn wave2_metal_deferred_gdn_verify_failure_preserves_state_and_pending_tape_for_
     for &l in &gdn_layers {
         assert!(
             tested.decoder.has_metal_pending_gdn(l),
-            "failed wave 2 must preserve armed metal_pending_gdn on GDN layer {l}"
+            "shared solo tree MUST preserve metal_pending_gdn[{l}] on late failure"
         );
     }
-    assert_eq!(
-        snapshot_gdn(&tested),
-        pre_w2_gdn,
-        "failed wave 2 must leave original evaluated (conv, recurrent) untouched on all GDN layers"
-    );
+    assert_eq!(snapshot_rec_ptrs(&tested), pre_w2_ptrs);
+    assert_eq!(snapshot_gdn(&tested), pre_w2_gdn);
+    for (idx, snap) in shared_snaps.iter().enumerate() {
+        assert_eq!(bits_f32(snap), shared_snap_bits[idx]);
+    }
 
-    // Clear fault and retry Wave 2 + commit `keep = 3` (keep > 0).
-    let l2_t = tested.verify_mtp(std::slice::from_ref(&w2)).unwrap();
-    let l2_r = reference.verify_mtp(std::slice::from_ref(&w2)).unwrap();
+    // 2. Retry Wave 2 (still holding all 3 shared snapshots) -> succeeds cleanly,
+    //    keeps `gdn_in_place_mutated == false`, installs fresh settled buffers on
+    //    commit, preserves snapshots, and matches reference bit-for-bit!
+    let (l2_t, t2_t) = tested
+        .decoder
+        .verify_tree_metal(1, &tree2, &views2, false, false)
+        .unwrap();
+    let (l2_r, t2_r) = reference
+        .decoder
+        .verify_tree_metal(1, &tree2, &views2, false, false)
+        .unwrap();
+    assert!(
+        !t2_t.gdn_in_place_mutated(),
+        "all-shared solo tree must report gdn_in_place_mutated == false"
+    );
+    for &l in &gdn_layers {
+        assert!(
+            tested.decoder.has_metal_pending_gdn(l),
+            "shared solo tree must keep metal_pending_gdn[{l}] untouched until commit"
+        );
+    }
+    assert_eq!(snapshot_rec_ptrs(&tested), pre_w2_ptrs);
     assert_eq!(
         bits_f32(&l2_t),
         bits_f32(&l2_r),
-        "retried wave 2 logits must match uninterrupted reference bit-for-bit"
+        "retried shared solo tree logits must match uninterrupted reference bit-for-bit"
     );
     tested
-        .commit_mtp(&[ScheduledVerifyCommit { seq_id: 1, keep: 3 }])
-        .unwrap()
-        .remove(0)
+        .decoder
+        .commit_tree_metal(1, t2_t, &[0, 1], true)
         .unwrap();
     reference
-        .commit_mtp(&[ScheduledVerifyCommit { seq_id: 1, keep: 3 }])
-        .unwrap()
-        .remove(0)
+        .decoder
+        .commit_tree_metal(1, t2_r, &[0, 1], true)
         .unwrap();
-    for &l in &gdn_layers {
-        assert!(
-            tested.decoder.has_metal_pending_gdn(l),
-            "wave 2 keep=3 must arm metal_pending_gdn on layer {l}"
+    let post_commit_ptrs = snapshot_rec_ptrs(&tested);
+    for (idx, &l) in gdn_layers.iter().enumerate() {
+        assert_ne!(
+            post_commit_ptrs[idx], pre_w2_ptrs[idx],
+            "solo tree commit on shared layer {l} must install fresh settled buffer"
+        );
+        assert_eq!(
+            bits_f32(&shared_snaps[idx]),
+            shared_snap_bits[idx],
+            "held prefix snapshot on layer {l} must remain bit-identical after commit"
         );
     }
-    let pre_w3_gdn = snapshot_gdn(&tested);
-
-    // --- Wave 3: fail at layer 3 QSA block submit (`qwen4::decoder::block`) AFTER
-    //     ALL THREE GDN layers (0, 1, 2) staged `GdnVerifyTape::Deferred`, assert
-    //     original `(conv, recurrent)` + `metal_pending_gdn` preserved on all 3 layers,
-    //     then retry Wave 3 + `commit_mtp(keep = 0)`! ---
-    let pos3 = pos2 + 3; // 11 -> (blocks=2, tail=3): row 0 compresses block #3!
-    let w3 = ScheduledVerifyRow {
-        seq_id: 1,
-        first_position: pos3 as u32,
-        tokens: vec![6 % vocab, 1 % vocab, 10 % vocab, 12 % vocab],
-        speculative: true,
-    };
-    {
-        let _fail = mlx_core::array::fail_native_call_at(
-            "qwen4::decoder::block",
-            "injected_metal_gdn_layer3_qsa",
-        );
-        let err = match tested.verify_mtp(std::slice::from_ref(&w3)) {
-            Ok(_) => panic!("expected injected failure at layer 3 QSA block submit"),
-            Err(err) => err,
-        };
-        assert!(
-            err.reason.contains("injected_metal_gdn_layer3_qsa"),
-            "unexpected error: {}",
-            err.reason
-        );
-    }
-    tested.activate_paged_seq(1).unwrap();
-    assert!(!tested.mtp.has_pending(1));
-    assert_eq!(tested.decoder.history.len(), pos3);
-    assert_eq!(
-        tested
-            .decoder
-            .paged
-            .as_ref()
-            .unwrap()
-            .request_tokens()
-            .len(),
-        pos3
-    );
-    for &l in &gdn_layers {
-        assert!(
-            tested.decoder.has_metal_pending_gdn(l),
-            "layer 3 QSA failure after all 3 GDN layers must preserve metal_pending_gdn[{l}]"
-        );
-    }
-    assert_eq!(
-        snapshot_gdn(&tested),
-        pre_w3_gdn,
-        "layer 3 QSA failure must leave original (conv, recurrent) untouched on all 3 GDN layers"
-    );
-
-    // Clear fault, retry Wave 3, and commit `keep == 0`!
-    let l3_t = tested.verify_mtp(std::slice::from_ref(&w3)).unwrap();
-    let l3_r = reference.verify_mtp(std::slice::from_ref(&w3)).unwrap();
-    assert_eq!(
-        bits_f32(&l3_t),
-        bits_f32(&l3_r),
-        "retried wave 3 logits must match uninterrupted reference bit-for-bit"
-    );
-    tested
-        .commit_mtp(&[ScheduledVerifyCommit { seq_id: 1, keep: 0 }])
-        .unwrap()
-        .remove(0)
-        .unwrap();
-    reference
-        .commit_mtp(&[ScheduledVerifyCommit { seq_id: 1, keep: 0 }])
-        .unwrap()
-        .remove(0)
-        .unwrap();
-    for &l in &gdn_layers {
-        assert!(
-            !tested.decoder.has_metal_pending_gdn(l),
-            "keep=0 commit must install settled pre-wave state and clear metal_pending_gdn[{l}]"
-        );
-    }
-    assert_eq!(tested.decoder.history.len(), pos3);
-    assert_eq!(
-        tested
-            .decoder
-            .paged
-            .as_ref()
-            .unwrap()
-            .request_tokens()
-            .len(),
-        pos3
-    );
-
-    // Follow-up AR step + full per-layer caches must match uninterrupted reference bit-for-bit!
     let next_tok = 9 % vocab;
     assert_eq!(
         bits_f32(&tested.decoder.step(next_tok).unwrap()),
         bits_f32(&reference.decoder.step(next_tok).unwrap()),
-        "post-recovery follow-up step must match uninterrupted reference bit-for-bit"
+        "shared solo tree follow-up AR step must match uninterrupted reference bit-for-bit"
     );
-    for (layer, (x, y)) in tested
-        .decoder
-        .caches
-        .iter()
-        .zip(&reference.decoder.caches)
-        .enumerate()
-    {
-        let (xa, ya): (Vec<_>, Vec<_>) = (x.arrays().collect(), y.arrays().collect());
-        assert_eq!(xa.len(), ya.len(), "layer {layer} cache array count");
-        for (k, (a, b)) in xa.iter().zip(&ya).enumerate() {
-            assert_same_bits(a, b, &format!("deferred-gdn retry layer {layer} array {k}"));
+}
+
+/// Codex Round 11 Finding 1 regression: `can_donate_gdn_state` MUST validate
+/// native MLX buffer/layout donatability (`mlx_qwen4_gdn_state_can_donate`) —
+/// not just Rust `Arc::strong_count == 1 && mlx_array_is_available`.
+///
+/// Covers evaluated slab views with distinct Rust `Arc::strong_count == 1`
+/// handles and `mlx_array_is_available == true`:
+/// - Layer 0: `offset == 0` shared-storage slab view (`[rec, zeros].slice(0..1)`
+///   with sibling slice `1..2` alive -> `data_shared_ptr().use_count() > 1`)
+/// - Layer 1: nonzero-offset sole-owner slab view (`[zeros, rec].slice(1..2)`
+///   with slab dropped -> `use_count() == 1`, `offset() != 0`)
+/// - Layer 2: oversized `offset == 0` sole-owner slab view (`[rec, z, z, z].slice(0..1)`
+///   with 4-lane slab dropped -> `use_count() == 1`, `offset() == 0`,
+///   `buffer_size() > max_reusable_size(nbytes)`)
+///
+/// Proves BOTH batched 2-lane `verify_lanes` (`verify_mtp`) and solo Metal
+/// `verify_tree_metal` leave such lanes untouched & un-quarantined on late
+/// failure and retry bit-for-bit against an uninterrupted reference.
+#[test]
+fn wave2_metal_slab_view_recurrent_late_failure_stays_recoverable() {
+    use mlx_core::kernels::qwen4::metal::can_donate_gdn_state;
+    use mlx_core::models::qwen3_5::verify_tree::VerifyTree;
+    if !mlx_core::engine::persistence::compiled_forward_backend_available() {
+        return;
+    }
+    let _host = memory::scoped_fixture_host();
+    let dir = Temp::new();
+    let gguf_path = dir.0.join("metal-gdn-slab-view-retry.gguf");
+    write_metal_gguf(
+        &gguf_path,
+        4,
+        128,
+        false,
+        false,
+        0x6D65_7461_4744_4E33,
+        true,
+        true,
+    );
+
+    let make_direct_inner = || {
+        let store = weights::Store::open_fixture(&gguf_path, None).unwrap();
+        let mut c = gguf::config(&store).unwrap();
+        c.kv_format = mlx_core::transformer::KvFormat::Bf16;
+        c.ple_layer_ids.clear();
+        let vision = media::Vision::metadata(&serde_json::Value::Null, &store, &c).unwrap();
+        let mut decoder = decoder::Decoder::new(c.clone(), store).unwrap();
+        decoder.weights.plan_fixture_store().unwrap();
+        decoder.register_cache_limit();
+        decoder.weights.select_residency(0).unwrap();
+        decoder.weights.prepare_hot().unwrap();
+        decoder.weights.start_direct_fill().unwrap();
+        let probe = MxArray::from_uint32(&[0], &[1]).unwrap();
+        for layer in 0..decoder.config.num_hidden_layers {
+            decoder
+                .weights
+                .device_expert_slots(layer, &probe)
+                .unwrap()
+                .expect("direct layer slots must be filled");
         }
+        decoder.weights.start_direct_fill().unwrap();
+        decoder.weights.publish_live();
+        decoder.residency_changed();
+        decoder.paged = Some(paged::create_fixture(&c).unwrap());
+        inner_over(decoder, vision, false)
+    };
+
+    // Helper: install the 3 distinct non-donatable evaluated slab views onto
+    // layers 0, 1, 2 (each with distinct Rust `Arc::strong_count == 1` and
+    // `mlx_array_is_available == true`), returning the kept sibling slice for
+    // layer 0 so layer 0's backing slab stays shared (`use_count == 2`).
+    let install_slab_views = |inner: &mut Inner| -> MxArray {
+        let zeros = MxArray::zeros(&[1, 48, 128, 128], Some(DType::Float32)).unwrap();
+        zeros.eval();
+
+        // Layer 0: `offset == 0`, `Arc::strong_count == 1`, `is_available == true`,
+        //          shared MLX storage via sibling slice `1..2`.
+        let (conv0, rec0) = {
+            let (c, r) = inner.decoder.caches[0].gdn_state();
+            (c.cloned(), r.expect("layer 0 recurrent").clone())
+        };
+        let slab0 = MxArray::concatenate(&rec0, &zeros, 0).unwrap();
+        slab0.eval();
+        let view0 = slab0.slice_axis(0, 0, 1).unwrap();
+        let sibling0 = slab0.slice_axis(0, 1, 2).unwrap();
+        view0.eval();
+        sibling0.eval();
+        drop(slab0);
+        drop(rec0);
+        mlx_core::array::synchronize();
+        assert!(unsafe { mlx_sys::mlx_array_is_available(view0.as_raw_ptr()) });
+        assert!(
+            !can_donate_gdn_state(&view0),
+            "evaluated offset=0 slab view sharing MLX storage MUST NOT be donatable"
+        );
+        inner.decoder.caches[0].set_gdn_state_for_test(conv0, Some(view0));
+
+        // Layer 1: nonzero `offset()`, `Arc::strong_count == 1`, `use_count() == 1`,
+        //          `is_available == true`.
+        let (conv1, rec1) = {
+            let (c, r) = inner.decoder.caches[1].gdn_state();
+            (c.cloned(), r.expect("layer 1 recurrent").clone())
+        };
+        let slab1 = MxArray::concatenate(&zeros, &rec1, 0).unwrap();
+        slab1.eval();
+        let view1 = slab1.slice_axis(0, 1, 2).unwrap();
+        view1.eval();
+        drop(slab1);
+        drop(rec1);
+        mlx_core::array::synchronize();
+        assert!(unsafe { mlx_sys::mlx_array_is_available(view1.as_raw_ptr()) });
+        assert!(
+            !can_donate_gdn_state(&view1),
+            "evaluated nonzero-offset sole-owner slab slice MUST NOT be donatable"
+        );
+        inner.decoder.caches[1].set_gdn_state_for_test(conv1, Some(view1));
+
+        // Layer 2: `offset == 0`, `Arc::strong_count == 1`, `use_count() == 1`,
+        //          `is_available == true`, `buffer_size() == 4 * nbytes > max_reusable_size`.
+        let (conv2, rec2) = {
+            let (c, r) = inner.decoder.caches[2].gdn_state();
+            (c.cloned(), r.expect("layer 2 recurrent").clone())
+        };
+        let slab2 =
+            MxArray::concatenate_many(vec![&rec2, &zeros, &zeros, &zeros], Some(0)).unwrap();
+        slab2.eval();
+        let view2 = slab2.slice_axis(0, 0, 1).unwrap();
+        view2.eval();
+        drop(slab2);
+        drop(rec2);
+        mlx_core::array::synchronize();
+        assert!(unsafe { mlx_sys::mlx_array_is_available(view2.as_raw_ptr()) });
+        assert!(
+            !can_donate_gdn_state(&view2),
+            "evaluated 4-lane oversized sole-owner slab view MUST NOT be donatable"
+        );
+        inner.decoder.caches[2].set_gdn_state_for_test(conv2, Some(view2));
+
+        // Sanity check: an owned evaluated `[1, 48, 128, 128]` f32 buffer IS
+        // donatable once its Metal command buffer completion handler has drained
+        // (`synchronize`), NOT when lazy or Rust-cloned.
+        let owned = MxArray::zeros(&[1, 48, 128, 128], Some(DType::Float32)).unwrap();
+        assert!(
+            !can_donate_gdn_state(&owned),
+            "unevaluated lazy state MUST NOT be donatable"
+        );
+        owned.eval();
+        mlx_core::array::synchronize();
+        assert!(
+            can_donate_gdn_state(&owned),
+            "uniquely owned evaluated contiguous [1, 48, 128, 128] f32 state MUST be donatable"
+        );
+        let cloned = owned.clone();
+        assert!(
+            !can_donate_gdn_state(&owned),
+            "Rust-cloned state (Arc::strong_count == 2) MUST NOT be donatable"
+        );
+        drop(cloned);
+        assert!(can_donate_gdn_state(&owned));
+
+        sibling0
+    };
+
+    // Part 1: Batched 2-lane `verify_lanes` (`verify_mtp`) late failure with
+    //         slab-view `seq 1` + uniquely owned donated `seq 2`.
+    {
+        let mut tested = make_direct_inner();
+        let mut reference = make_direct_inner();
+        assert!(tested.decoder.weights.plan.direct);
+        let cfg = tested.decoder.config.clone();
+        let gdn_layers: Vec<usize> = (0..cfg.num_hidden_layers)
+            .filter(|&l| cfg.linear(l))
+            .collect();
+        assert_eq!(gdn_layers, vec![0, 1, 2]);
+        let vocab = cfg.vocab_size as u32;
+
+        let snapshot_gdn = |inner: &Inner| -> Vec<(Vec<u32>, Vec<u32>)> {
+            gdn_layers
+                .iter()
+                .map(|&l| {
+                    let (conv, rec) = inner.decoder.caches[l].gdn_state();
+                    (
+                        bits_f32(conv.expect("GDN conv must exist")),
+                        bits_f32(rec.expect("GDN recurrent must exist")),
+                    )
+                })
+                .collect()
+        };
+
+        let p1 = prompt(6, 5);
+        let p2 = prompt(5, 13);
+        let _ = prefill_seq(&mut tested, 1, &p1);
+        let _ = prefill_seq(&mut tested, 2, &p2);
+        let _ = prefill_seq(&mut reference, 1, &p1);
+
+        let make_w1_seq1 = || ScheduledVerifyRow {
+            seq_id: 1,
+            first_position: p1.len() as u32,
+            tokens: vec![3 % vocab, 7 % vocab, 11 % vocab, 5 % vocab],
+            speculative: true,
+        };
+        let w1_seq2 = ScheduledVerifyRow {
+            seq_id: 2,
+            first_position: p2.len() as u32,
+            tokens: vec![6 % vocab, 2 % vocab, 9 % vocab, 4 % vocab],
+            speculative: true,
+        };
+        let l1 = tested.verify_mtp(&[make_w1_seq1(), w1_seq2]).unwrap();
+        l1.eval();
+        assert_eq!(tested.decoder.verify_lane_waves, 1);
+        for res in tested
+            .commit_mtp(&[
+                ScheduledVerifyCommit { seq_id: 1, keep: 2 },
+                ScheduledVerifyCommit { seq_id: 2, keep: 2 },
+            ])
+            .unwrap()
+        {
+            res.unwrap();
+        }
+        let _ = reference.verify_mtp(&[make_w1_seq1()]).unwrap();
+        reference
+            .commit_mtp(&[ScheduledVerifyCommit { seq_id: 1, keep: 2 }])
+            .unwrap()
+            .remove(0)
+            .unwrap();
+        mlx_core::array::synchronize();
+
+        tested.activate_paged_seq(1).unwrap();
+        let _kept_sibling0 = install_slab_views(&mut tested);
+        let pre_w2_seq1_gdn = snapshot_gdn(&tested);
+        let pre_w2_seq1_ptrs: Vec<*const std::ffi::c_void> = gdn_layers
+            .iter()
+            .map(|&l| {
+                tested.decoder.caches[l]
+                    .gdn_state()
+                    .1
+                    .expect("seq 1 slab recurrent")
+                    .buffer_ptr()
+            })
+            .collect();
+        mlx_core::array::synchronize();
+
+        let pos1 = p1.len() + 2;
+        let pos2 = p2.len() + 2;
+        let make_w2_seq1 = || ScheduledVerifyRow {
+            seq_id: 1,
+            first_position: pos1 as u32,
+            tokens: vec![4 % vocab, 9 % vocab, 2 % vocab, 8 % vocab],
+            speculative: true,
+        };
+        let make_w2_seq2 = || ScheduledVerifyRow {
+            seq_id: 2,
+            first_position: pos2 as u32,
+            tokens: vec![5 % vocab, 10 % vocab, 1 % vocab, 6 % vocab],
+            speculative: true,
+        };
+
+        {
+            let _fail = mlx_core::array::fail_native_call_at(
+                "qwen4::decoder::verify_lanes",
+                "injected_slab_view_verify_lanes",
+            );
+            let err = match tested.verify_mtp(&[make_w2_seq1(), make_w2_seq2()]) {
+                Ok(_) => panic!("expected injected failure at qwen4::decoder::verify_lanes"),
+                Err(err) => err,
+            };
+            assert!(err.reason.contains("injected_slab_view_verify_lanes"));
+        }
+
+        // Slab-view `seq 1` MUST stay un-quarantined with intact caches + `metal_pending_gdn`,
+        // while donated sibling `seq 2` IS quarantined.
+        assert!(
+            tested.decoder.check_tree_commit_failed(1).is_ok(),
+            "slab-view seq 1 did not donate in-place and MUST NOT be quarantined"
+        );
+        assert!(
+            tested.decoder.check_tree_commit_failed(2).is_err(),
+            "uniquely owned donated sibling seq 2 MUST still be quarantined"
+        );
+        tested.activate_paged_seq(1).unwrap();
+        for &l in &gdn_layers {
+            assert!(
+                tested.decoder.has_metal_pending_gdn(l),
+                "slab-view seq 1 MUST retain metal_pending_gdn[{l}] after failed wave"
+            );
+        }
+        assert_eq!(snapshot_gdn(&tested), pre_w2_seq1_gdn);
+        let cur_ptrs: Vec<*const std::ffi::c_void> = gdn_layers
+            .iter()
+            .map(|&l| {
+                tested.decoder.caches[l]
+                    .gdn_state()
+                    .1
+                    .expect("seq 1 slab recurrent")
+                    .buffer_ptr()
+            })
+            .collect();
+        assert_eq!(cur_ptrs, pre_w2_seq1_ptrs);
+
+        // Retry `seq 1` -> `gdn_in_place_mutated == false`, matches reference bit-for-bit!
+        let retry_t = tested.verify_mtp(&[make_w2_seq1()]).unwrap();
+        let retry_r = reference.verify_mtp(&[make_w2_seq1()]).unwrap();
+        assert!(
+            !tested.mtp.pending_gdn_in_place_mutated(1),
+            "slab-view seq 1 must report gdn_in_place_mutated == false"
+        );
+        assert_eq!(bits_f32(&retry_t), bits_f32(&retry_r));
+        tested
+            .commit_mtp(&[ScheduledVerifyCommit { seq_id: 1, keep: 2 }])
+            .unwrap()
+            .remove(0)
+            .unwrap();
+        reference
+            .commit_mtp(&[ScheduledVerifyCommit { seq_id: 1, keep: 2 }])
+            .unwrap()
+            .remove(0)
+            .unwrap();
+        let next_tok = 9 % vocab;
+        assert_eq!(
+            bits_f32(&tested.decoder.step(next_tok).unwrap()),
+            bits_f32(&reference.decoder.step(next_tok).unwrap()),
+            "slab-view seq 1 follow-up AR step must match reference bit-for-bit"
+        );
+    }
+
+    // Part 2: Solo Metal `verify_tree_metal` late failure with slab-view `seq 1`.
+    {
+        let make_chain_tree = |tokens: Vec<u32>| -> VerifyTree {
+            let n = tokens.len();
+            let parent: Vec<i32> = (0..n)
+                .map(|i| if i == 0 { -1 } else { i as i32 - 1 })
+                .collect();
+            let depth: Vec<i32> = (0..n).map(|i| i as i32).collect();
+            let mut mask = vec![0u32; n];
+            let mut conv_taps = Vec::with_capacity(n);
+            for i in 0..n {
+                mask[i] = if i == 0 {
+                    1u32
+                } else {
+                    mask[i - 1] | (1u32 << i)
+                };
+                let t3 = i as i32;
+                conv_taps.push([t3 - 3, t3 - 2, t3 - 1, t3]);
+            }
+            VerifyTree {
+                tokens,
+                parent,
+                depth,
+                ancestors_mask: mask,
+                conv_taps,
+                draft_probs: vec![1.0; n],
+                estimates: vec![1.0; n],
+                caps: vec![1.0; n],
+                on_chain: vec![true; n],
+            }
+        };
+
+        let mut tested = make_direct_inner();
+        let mut reference = make_direct_inner();
+        let cfg = tested.decoder.config.clone();
+        let gdn_layers: Vec<usize> = (0..cfg.num_hidden_layers)
+            .filter(|&l| cfg.linear(l))
+            .collect();
+        let vocab = cfg.vocab_size as u32;
+
+        let snapshot_gdn = |inner: &Inner| -> Vec<(Vec<u32>, Vec<u32>)> {
+            gdn_layers
+                .iter()
+                .map(|&l| {
+                    let (conv, rec) = inner.decoder.caches[l].gdn_state();
+                    (
+                        bits_f32(conv.expect("GDN conv must exist")),
+                        bits_f32(rec.expect("GDN recurrent must exist")),
+                    )
+                })
+                .collect()
+        };
+
+        let p = prompt(6, 5);
+        let _ = prefill_seq(&mut tested, 1, &p);
+        let _ = prefill_seq(&mut reference, 1, &p);
+
+        let tree1 = make_chain_tree(vec![3 % vocab, 7 % vocab, 11 % vocab, 5 % vocab]);
+        let views1 = tree1.to_device_views().unwrap();
+        let (_, t1_t) = tested
+            .decoder
+            .verify_tree_metal(1, &tree1, &views1, false, false)
+            .unwrap();
+        let (_, t1_r) = reference
+            .decoder
+            .verify_tree_metal(1, &tree1, &views1, false, false)
+            .unwrap();
+        tested
+            .decoder
+            .commit_tree_metal(1, t1_t, &[0, 1], true)
+            .unwrap();
+        reference
+            .decoder
+            .commit_tree_metal(1, t1_r, &[0, 1], true)
+            .unwrap();
+        mlx_core::array::synchronize();
+
+        let _kept_sibling0 = install_slab_views(&mut tested);
+        let pre_w2_gdn = snapshot_gdn(&tested);
+        let pre_w2_ptrs: Vec<*const std::ffi::c_void> = gdn_layers
+            .iter()
+            .map(|&l| {
+                tested.decoder.caches[l]
+                    .gdn_state()
+                    .1
+                    .expect("slab recurrent")
+                    .buffer_ptr()
+            })
+            .collect();
+        mlx_core::array::synchronize();
+
+        let tree2 = make_chain_tree(vec![4 % vocab, 9 % vocab, 2 % vocab, 8 % vocab]);
+        let views2 = tree2.to_device_views().unwrap();
+        {
+            let _fail = mlx_core::array::fail_native_call_at(
+                "qwen4::decoder::verify_tree",
+                "injected_slab_view_solo_tree",
+            );
+            let err = match tested
+                .decoder
+                .verify_tree_metal(1, &tree2, &views2, false, false)
+            {
+                Ok(_) => panic!("expected injected failure at qwen4::decoder::verify_tree"),
+                Err(err) => err,
+            };
+            assert!(err.reason.contains("injected_slab_view_solo_tree"));
+        }
+
+        assert!(
+            tested.decoder.check_tree_commit_failed(1).is_ok(),
+            "slab-view solo tree did not donate in-place and MUST NOT be quarantined"
+        );
+        for &l in &gdn_layers {
+            assert!(
+                tested.decoder.has_metal_pending_gdn(l),
+                "slab-view solo tree MUST preserve metal_pending_gdn[{l}] on late failure"
+            );
+        }
+        assert_eq!(snapshot_gdn(&tested), pre_w2_gdn);
+        let cur_ptrs: Vec<*const std::ffi::c_void> = gdn_layers
+            .iter()
+            .map(|&l| {
+                tested.decoder.caches[l]
+                    .gdn_state()
+                    .1
+                    .expect("slab recurrent")
+                    .buffer_ptr()
+            })
+            .collect();
+        assert_eq!(cur_ptrs, pre_w2_ptrs);
+
+        let (l2_t, t2_t) = tested
+            .decoder
+            .verify_tree_metal(1, &tree2, &views2, false, false)
+            .unwrap();
+        let (l2_r, t2_r) = reference
+            .decoder
+            .verify_tree_metal(1, &tree2, &views2, false, false)
+            .unwrap();
+        assert!(
+            !t2_t.gdn_in_place_mutated(),
+            "slab-view solo tree must report gdn_in_place_mutated == false"
+        );
+        assert_eq!(bits_f32(&l2_t), bits_f32(&l2_r));
+        tested
+            .decoder
+            .commit_tree_metal(1, t2_t, &[0, 1], true)
+            .unwrap();
+        reference
+            .decoder
+            .commit_tree_metal(1, t2_r, &[0, 1], true)
+            .unwrap();
+        let next_tok = 9 % vocab;
+        assert_eq!(
+            bits_f32(&tested.decoder.step(next_tok).unwrap()),
+            bits_f32(&reference.decoder.step(next_tok).unwrap()),
+            "slab-view solo tree follow-up AR step must match reference bit-for-bit"
+        );
+    }
+}
+
+/// Codex Round 12 Finding 1 regression: multi-row serial partial-store
+/// `verify_mtp_inner` (`!decoder.weights.plan.direct`) MUST:
+/// - Case A: run checked GPU completion (`qwen4::mtp::serial_verify_sync`) on
+///   an earlier in-place GDN-mutated row BEFORE entering a later row's
+///   `activate_paged_seq`/`verify_lanes`, and on fault immediately close,
+///   roll back KV, and quarantine the earlier row (leaving no leaked pending
+///   ticket and leaving untouched later rows un-quarantined).
+/// - Case B: when an earlier donated row passes checked GPU sync cleanly and a
+///   later row fails forward in `verify_lanes`, close and roll back the earlier
+///   row's pending ticket & speculative KV so it does not leak open, while
+///   keeping the healthy earlier row un-quarantined with bit-exact retry vs
+///   reference (zero double-fold).
+#[test]
+fn wave2_metal_serial_partial_store_verify_mtp_failure_closes_and_quarantines_opened_rows() {
+    if !mlx_core::engine::persistence::compiled_forward_backend_available() {
+        return;
+    }
+    let _host = memory::scoped_fixture_host();
+    let dir = Temp::new();
+    let gguf_path = dir.0.join("metal-gdn-serial-partial-fallback.gguf");
+    write_metal_gdn_geometry_gguf(&gguf_path);
+
+    let make_inner = || {
+        let store = weights::Store::open_fixture(&gguf_path, None).unwrap();
+        let mut c = gguf::config(&store).unwrap();
+        c.kv_format = mlx_core::transformer::KvFormat::Bf16;
+        let vision = media::Vision::metadata(&serde_json::Value::Null, &store, &c).unwrap();
+        let mut decoder = decoder::Decoder::new(c.clone(), store).unwrap();
+        decoder.paged = Some(paged::create_fixture(&c).unwrap());
+        inner_over(decoder, vision, false)
+    };
+
+    // Case A: GPU sync fault on row 0 (mutated in-place) caught BEFORE row 1 runs.
+    {
+        let mut tested = make_inner();
+        let mut reference = make_inner();
+        assert!(
+            !tested.decoder.weights.plan.direct,
+            "partial-store fixture must enter multi-row serial fallback"
+        );
+        let cfg = tested.decoder.config.clone();
+        let gdn_layers: Vec<usize> = (0..cfg.num_hidden_layers)
+            .filter(|&l| cfg.linear(l))
+            .collect();
+        let vocab = cfg.vocab_size as u32;
+
+        let p1 = prompt(5, 3);
+        let p2 = prompt(5, 11);
+        let _ = prefill_seq(&mut tested, 1, &p1);
+        let _ = prefill_seq(&mut tested, 2, &p2);
+        let _ = prefill_seq(&mut reference, 2, &p2);
+
+        // Arm `metal_pending_gdn` on `seq 1` ONLY via Wave 1 + commit(keep=2).
+        let w1_seq1 = ScheduledVerifyRow {
+            seq_id: 1,
+            first_position: p1.len() as u32,
+            tokens: vec![3 % vocab, 7 % vocab, 11 % vocab, 5 % vocab],
+            speculative: true,
+        };
+        let l1 = tested.verify_mtp(&[w1_seq1]).unwrap();
+        l1.eval();
+        tested
+            .commit_mtp(&[ScheduledVerifyCommit { seq_id: 1, keep: 2 }])
+            .unwrap()
+            .remove(0)
+            .unwrap();
+        mlx_core::array::synchronize();
+
+        let pos1 = p1.len() + 2;
+        let pos2 = p2.len();
+        let make_w2_1 = || ScheduledVerifyRow {
+            seq_id: 1,
+            first_position: pos1 as u32,
+            tokens: vec![4 % vocab, 9 % vocab, 2 % vocab, 8 % vocab],
+            speculative: true,
+        };
+        let make_w2_2 = || ScheduledVerifyRow {
+            seq_id: 2,
+            first_position: pos2 as u32,
+            tokens: vec![5 % vocab, 10 % vocab, 1 % vocab, 6 % vocab],
+            speculative: true,
+        };
+
+        {
+            let _fail_sync = mlx_core::array::fail_native_call_at(
+                "qwen4::mtp::serial_verify_sync",
+                "injected_serial_wave_sync_fault",
+            );
+            let _fail_lane2 = decoder::lanes::fail_lane_start_after_record(2);
+            let err = match tested.verify_mtp(&[make_w2_1(), make_w2_2()]) {
+                Ok(_) => panic!("expected checked GPU sync fault before row 1"),
+                Err(err) => err,
+            };
+            assert!(
+                err.reason.contains("injected_serial_wave_sync_fault"),
+                "checked sync MUST fire before row 1 runs, got: {}",
+                err.reason
+            );
+        }
+
+        // Row 0's ticket MUST be closed & quarantined (cannot be committed later!).
+        assert!(!tested.mtp.has_pending(1));
+        assert!(!tested.mtp.has_pending(2));
+        assert!(
+            tested
+                .commit_mtp(&[ScheduledVerifyCommit { seq_id: 1, keep: 2 }])
+                .unwrap()
+                .remove(0)
+                .is_err(),
+            "closed faulted row 0 ticket must not be committable"
+        );
+        assert!(
+            tested.decoder.check_tree_commit_failed(1).is_err(),
+            "faulted donated row 0 MUST be quarantined"
+        );
+        tested.activate_paged_seq(1).unwrap();
+        assert_eq!(tested.decoder.history.len(), pos1);
+        assert_eq!(
+            tested
+                .decoder
+                .paged
+                .as_ref()
+                .unwrap()
+                .request_tokens()
+                .len(),
+            pos1
+        );
+        for &l in &gdn_layers {
+            assert!(!tested.decoder.has_metal_pending_gdn(l));
+            let (conv, rec) = tested.decoder.caches[l].gdn_state();
+            assert!(conv.is_none() && rec.is_none());
+        }
+
+        // Untouched row 1 (`seq 2`) stays healthy and matches reference bit-for-bit!
+        assert!(tested.decoder.check_tree_commit_failed(2).is_ok());
+        let retry2_t = tested.verify_mtp(&[make_w2_2()]).unwrap();
+        let retry2_r = reference.verify_mtp(&[make_w2_2()]).unwrap();
+        assert_eq!(bits_f32(&retry2_t), bits_f32(&retry2_r));
+    }
+
+    // Case B: Row 0 donates & passes checked GPU sync cleanly, then row 1 fails
+    //         forward in `verify_lanes` -> row 0's ticket & KV roll back cleanly
+    //         (not left open) and row 0 retries bit-for-bit vs reference!
+    {
+        let mut tested = make_inner();
+        let mut reference = make_inner();
+        assert!(!tested.decoder.weights.plan.direct);
+        let cfg = tested.decoder.config.clone();
+        let vocab = cfg.vocab_size as u32;
+
+        let p1 = prompt(5, 3);
+        let p2 = prompt(5, 11);
+        let _ = prefill_seq(&mut tested, 1, &p1);
+        let _ = prefill_seq(&mut tested, 2, &p2);
+        let _ = prefill_seq(&mut reference, 1, &p1);
+
+        let make_w1_1 = || ScheduledVerifyRow {
+            seq_id: 1,
+            first_position: p1.len() as u32,
+            tokens: vec![3 % vocab, 7 % vocab, 11 % vocab, 5 % vocab],
+            speculative: true,
+        };
+        for inner in [&mut tested, &mut reference] {
+            let l1 = inner.verify_mtp(&[make_w1_1()]).unwrap();
+            l1.eval();
+            inner
+                .commit_mtp(&[ScheduledVerifyCommit { seq_id: 1, keep: 2 }])
+                .unwrap()
+                .remove(0)
+                .unwrap();
+        }
+        mlx_core::array::synchronize();
+
+        let pos1 = p1.len() + 2;
+        let pos2 = p2.len();
+        let make_w2_1 = || ScheduledVerifyRow {
+            seq_id: 1,
+            first_position: pos1 as u32,
+            tokens: vec![4 % vocab, 9 % vocab, 2 % vocab, 8 % vocab],
+            speculative: true,
+        };
+        let make_w2_2 = || ScheduledVerifyRow {
+            seq_id: 2,
+            first_position: pos2 as u32,
+            tokens: vec![5 % vocab, 10 % vocab, 1 % vocab, 6 % vocab],
+            speculative: true,
+        };
+
+        {
+            let _fail_lane2 = decoder::lanes::fail_lane_start_after_record(2);
+            let err = match tested.verify_mtp(&[make_w2_1(), make_w2_2()]) {
+                Ok(_) => panic!("expected injected failure on row 1"),
+                Err(err) => err,
+            };
+            assert!(
+                err.reason
+                    .contains("injected post-record lane_start failure"),
+                "unexpected error: {}",
+                err.reason
+            );
+        }
+
+        // Row 0's pending ticket MUST be closed (not leaked open), its speculative
+        // KV rolled back to `pos1`, NOT quarantined, and retry matches reference!
+        assert!(
+            !tested.mtp.has_pending(1),
+            "serial fallback failure MUST close earlier row 0's pending ticket"
+        );
+        assert!(!tested.mtp.has_pending(2));
+        assert!(
+            tested
+                .commit_mtp(&[ScheduledVerifyCommit { seq_id: 1, keep: 2 }])
+                .unwrap()
+                .remove(0)
+                .is_err(),
+            "closed row 0 ticket must reject stray commit_mtp"
+        );
+        assert!(
+            tested.decoder.check_tree_commit_failed(1).is_ok(),
+            "healthy row 0 that passed checked GPU sync MUST NOT be quarantined"
+        );
+        tested.activate_paged_seq(1).unwrap();
+        assert_eq!(tested.decoder.history.len(), pos1);
+        assert_eq!(
+            tested
+                .decoder
+                .paged
+                .as_ref()
+                .unwrap()
+                .request_tokens()
+                .len(),
+            pos1
+        );
+
+        let retry1_t = tested.verify_mtp(&[make_w2_1()]).unwrap();
+        let retry1_r = reference.verify_mtp(&[make_w2_1()]).unwrap();
+        assert_eq!(
+            bits_f32(&retry1_t),
+            bits_f32(&retry1_r),
+            "retried row 0 logits must match reference bit-for-bit (zero double-fold)"
+        );
+        tested
+            .commit_mtp(&[ScheduledVerifyCommit { seq_id: 1, keep: 2 }])
+            .unwrap()
+            .remove(0)
+            .unwrap();
+        reference
+            .commit_mtp(&[ScheduledVerifyCommit { seq_id: 1, keep: 2 }])
+            .unwrap()
+            .remove(0)
+            .unwrap();
+        let next_tok = 9 % vocab;
+        assert_eq!(
+            bits_f32(&tested.decoder.step(next_tok).unwrap()),
+            bits_f32(&reference.decoder.step(next_tok).unwrap()),
+            "retried row 0 follow-up AR step must match reference bit-for-bit"
+        );
+    }
+}
+
+/// Codex Round 12 Finding 2 regression: a stale sticky
+/// `PagedKVCacheAdapter::gpu_sync_faulted` left over from an earlier unrelated
+/// pool resize MUST NOT quarantine a fresh healthy Metal GDN in-place wave (both
+/// MTP `verify_mtp`/`commit_mtp` and solo `verify_tree_metal`/`commit_tree_metal`),
+/// while a NEW fault raised *during* an open wave MUST still fail closed and
+/// quarantine the donated sequence.
+#[test]
+fn wave2_metal_stale_pool_gpu_sync_fault_does_not_quarantine_fresh_healthy_waves() {
+    use mlx_core::models::qwen3_5::verify_tree::VerifyTree;
+    if !mlx_core::engine::persistence::compiled_forward_backend_available() {
+        return;
+    }
+    let _host = memory::scoped_fixture_host();
+    let dir = Temp::new();
+    let gguf_path = dir.0.join("metal-gdn-fault-epoch.gguf");
+    write_metal_tree_sparse_gguf(&gguf_path);
+
+    let make_inner = || {
+        let store = weights::Store::open_fixture(&gguf_path, None).unwrap();
+        let mut c = gguf::config(&store).unwrap();
+        c.kv_format = mlx_core::transformer::KvFormat::Bf16;
+        let vision = media::Vision::metadata(&serde_json::Value::Null, &store, &c).unwrap();
+        let mut decoder = decoder::Decoder::new(c.clone(), store).unwrap();
+        decoder.paged = Some(paged::create_fixture(&c).unwrap());
+        inner_over(decoder, vision, false)
+    };
+
+    // Part 1: MTP `verify_mtp` + `commit_mtp`.
+    {
+        let mut tested = make_inner();
+        let mut reference = make_inner();
+        let vocab = tested.decoder.config.vocab_size as u32;
+        let p = prompt(5, 7);
+        let _ = prefill_seq(&mut tested, 1, &p);
+        let _ = prefill_seq(&mut reference, 1, &p);
+
+        let make_w1 = || ScheduledVerifyRow {
+            seq_id: 1,
+            first_position: p.len() as u32,
+            tokens: vec![3 % vocab, 7 % vocab, 11 % vocab, 5 % vocab],
+            speculative: true,
+        };
+        for inner in [&mut tested, &mut reference] {
+            let l1 = inner.verify_mtp(&[make_w1()]).unwrap();
+            l1.eval();
+            inner
+                .commit_mtp(&[ScheduledVerifyCommit { seq_id: 1, keep: 2 }])
+                .unwrap()
+                .remove(0)
+                .unwrap();
+        }
+        mlx_core::array::synchronize();
+
+        // Arm a STALE prior pool fault BEFORE Wave 2 opens!
+        tested
+            .decoder
+            .paged
+            .as_mut()
+            .unwrap()
+            .mark_gpu_sync_faulted();
+
+        let pos2 = p.len() + 2;
+        let make_w2 = || ScheduledVerifyRow {
+            seq_id: 1,
+            first_position: pos2 as u32,
+            tokens: vec![4 % vocab, 9 % vocab, 2 % vocab, 8 % vocab],
+            speculative: true,
+        };
+        let l2_t = tested.verify_mtp(&[make_w2()]).unwrap();
+        let l2_r = reference.verify_mtp(&[make_w2()]).unwrap();
+        assert!(tested.mtp.pending_gdn_in_place_mutated(1));
+        assert_eq!(bits_f32(&l2_t), bits_f32(&l2_r));
+
+        tested
+            .commit_mtp(&[ScheduledVerifyCommit { seq_id: 1, keep: 2 }])
+            .unwrap()
+            .remove(0)
+            .expect("stale pre-wave gpu_sync_faulted MUST NOT fail healthy Wave 2 commit");
+        reference
+            .commit_mtp(&[ScheduledVerifyCommit { seq_id: 1, keep: 2 }])
+            .unwrap()
+            .remove(0)
+            .unwrap();
+        assert!(tested.decoder.check_tree_commit_failed(1).is_ok());
+        tested
+            .decoder
+            .confirm_pending_tree_commit("test::stale_fault_wave2")
+            .expect("stale pre-wave gpu_sync_faulted MUST NOT fail healthy Wave 2 confirmation");
+        reference
+            .decoder
+            .confirm_pending_tree_commit("test::stale_fault_wave2_ref")
+            .unwrap();
+        mlx_core::array::synchronize();
+
+        // Verify parity vs reference before testing an in-wave fault.
+        let pos3 = pos2 + 2;
+        let make_w3 = || ScheduledVerifyRow {
+            seq_id: 1,
+            first_position: pos3 as u32,
+            tokens: vec![6 % vocab, 1 % vocab, 10 % vocab, 12 % vocab],
+            speculative: true,
+        };
+        let l3_t = tested.verify_mtp(&[make_w3()]).unwrap();
+        let l3_r = reference.verify_mtp(&[make_w3()]).unwrap();
+        assert!(tested.mtp.pending_gdn_in_place_mutated(1));
+        assert_eq!(bits_f32(&l3_t), bits_f32(&l3_r));
+
+        // Now raise a NEW fault DURING the open Wave 3 -> MUST fail closed & quarantine!
+        tested
+            .decoder
+            .paged
+            .as_mut()
+            .unwrap()
+            .mark_gpu_sync_faulted();
+        let err = tested
+            .commit_mtp(&[ScheduledVerifyCommit { seq_id: 1, keep: 2 }])
+            .unwrap()
+            .remove(0)
+            .expect_err("new fault raised during open Wave 3 MUST fail closed");
+        assert!(
+            err.reason.contains("GPU sync fault"),
+            "unexpected error: {}",
+            err.reason
+        );
+        assert!(
+            tested.decoder.check_tree_commit_failed(1).is_err(),
+            "new fault raised during open donated Wave 3 MUST quarantine seq 1"
+        );
+    }
+
+    // Part 2: Solo Metal `verify_tree_metal` + `commit_tree_metal`.
+    {
+        let make_chain_tree = |tokens: Vec<u32>| -> VerifyTree {
+            let n = tokens.len();
+            let parent: Vec<i32> = (0..n)
+                .map(|i| if i == 0 { -1 } else { i as i32 - 1 })
+                .collect();
+            let depth: Vec<i32> = (0..n).map(|i| i as i32).collect();
+            let mut mask = vec![0u32; n];
+            let mut conv_taps = Vec::with_capacity(n);
+            for i in 0..n {
+                mask[i] = if i == 0 {
+                    1u32
+                } else {
+                    mask[i - 1] | (1u32 << i)
+                };
+                let t3 = i as i32;
+                conv_taps.push([t3 - 3, t3 - 2, t3 - 1, t3]);
+            }
+            VerifyTree {
+                tokens,
+                parent,
+                depth,
+                ancestors_mask: mask,
+                conv_taps,
+                draft_probs: vec![1.0; n],
+                estimates: vec![1.0; n],
+                caps: vec![1.0; n],
+                on_chain: vec![true; n],
+            }
+        };
+
+        let mut tested = make_inner();
+        let mut reference = make_inner();
+        let vocab = tested.decoder.config.vocab_size as u32;
+        let p = prompt(5, 7);
+        let _ = prefill_seq(&mut tested, 1, &p);
+        let _ = prefill_seq(&mut reference, 1, &p);
+
+        let tree1 = make_chain_tree(vec![3 % vocab, 7 % vocab, 11 % vocab, 5 % vocab]);
+        let views1 = tree1.to_device_views().unwrap();
+        for inner in [&mut tested, &mut reference] {
+            let (_, t1) = inner
+                .decoder
+                .verify_tree_metal(1, &tree1, &views1, false, false)
+                .unwrap();
+            inner
+                .decoder
+                .commit_tree_metal(1, t1, &[0, 1], true)
+                .unwrap();
+            inner
+                .decoder
+                .confirm_pending_tree_commit("test::stale_fault_wave1")
+                .unwrap();
+        }
+        mlx_core::array::synchronize();
+
+        // Arm a STALE prior pool fault BEFORE Wave 2 opens!
+        tested
+            .decoder
+            .paged
+            .as_mut()
+            .unwrap()
+            .mark_gpu_sync_faulted();
+
+        let tree2 = make_chain_tree(vec![4 % vocab, 9 % vocab, 2 % vocab, 8 % vocab]);
+        let views2 = tree2.to_device_views().unwrap();
+        let (l2_t, t2_t) = tested
+            .decoder
+            .verify_tree_metal(1, &tree2, &views2, false, false)
+            .unwrap();
+        let (l2_r, t2_r) = reference
+            .decoder
+            .verify_tree_metal(1, &tree2, &views2, false, false)
+            .unwrap();
+        assert!(t2_t.gdn_in_place_mutated());
+        assert_eq!(bits_f32(&l2_t), bits_f32(&l2_r));
+
+        tested
+            .decoder
+            .commit_tree_metal(1, t2_t, &[0, 1], true)
+            .expect("stale pre-wave gpu_sync_faulted MUST NOT fail healthy solo tree Wave 2");
+        reference
+            .decoder
+            .commit_tree_metal(1, t2_r, &[0, 1], true)
+            .unwrap();
+        assert!(tested.decoder.check_tree_commit_failed(1).is_ok());
+        tested
+            .decoder
+            .confirm_pending_tree_commit("test::stale_fault_wave2")
+            .expect("stale pre-wave gpu_sync_faulted MUST NOT fail healthy Wave 2 confirmation");
+        reference
+            .decoder
+            .confirm_pending_tree_commit("test::stale_fault_wave2_ref")
+            .unwrap();
+        mlx_core::array::synchronize();
+
+        // Open Wave 3, then raise a NEW fault DURING the open Wave 3 -> MUST fail closed!
+        let tree3 = make_chain_tree(vec![6 % vocab, 1 % vocab, 10 % vocab, 12 % vocab]);
+        let views3 = tree3.to_device_views().unwrap();
+        let (l3_t, t3_t) = tested
+            .decoder
+            .verify_tree_metal(1, &tree3, &views3, false, false)
+            .unwrap();
+        let (l3_r, _) = reference
+            .decoder
+            .verify_tree_metal(1, &tree3, &views3, false, false)
+            .unwrap();
+        assert!(t3_t.gdn_in_place_mutated());
+        assert_eq!(bits_f32(&l3_t), bits_f32(&l3_r));
+
+        tested
+            .decoder
+            .paged
+            .as_mut()
+            .unwrap()
+            .mark_gpu_sync_faulted();
+        let err = tested
+            .decoder
+            .commit_tree_metal(1, t3_t, &[0, 1], true)
+            .err()
+            .expect("new fault raised during open solo tree Wave 3 MUST fail closed");
+        assert!(
+            err.reason.contains("GPU sync fault"),
+            "unexpected error: {}",
+            err.reason
+        );
+        assert!(
+            tested.decoder.check_tree_commit_failed(1).is_err(),
+            "new fault raised during open donated solo tree Wave 3 MUST quarantine seq 1"
+        );
     }
 }
 
@@ -5331,11 +9667,13 @@ fn write_metal_tree_sparse_gguf_custom(
         zero_indexer_q,
         seed,
         true,
+        false,
     );
 }
 
 /// With `qsa` off the attention and indexer tensors and keys stay the
 /// source's and draw nothing from the generator.
+#[allow(clippy::too_many_arguments)]
 fn write_metal_gguf(
     path: &std::path::Path,
     idx_heads: usize,
@@ -5344,6 +9682,7 @@ fn write_metal_gguf(
     zero_indexer_q: bool,
     seed: u64,
     qsa: bool,
+    q5_1_direct_experts: bool,
 ) {
     use mlx_core::utils::gguf::{GgufMetaValue, GgufTensorType, parse_gguf};
     use mlx_core::utils::gguf_test_fixtures::build_minimal_gguf;
@@ -5378,6 +9717,9 @@ fn write_metal_gguf(
             ("attention.indexer.top_k", idx_budget as u32),
         ]);
     }
+    if q5_1_direct_experts {
+        overrides.push(("expert_feed_forward_length", 32u32));
+    }
     for (key, value) in overrides {
         let full = format!("qwen4exp.{key}");
         let (_, slot) = metadata
@@ -5397,6 +9739,7 @@ fn write_metal_gguf(
     let kc = meta("ssm.conv_kernel");
     let attn_nh = meta("attention.head_count");
     let attn_kh = meta("attention.head_count_kv");
+    let num_experts = meta("expert_count");
 
     struct Rng(u64);
     impl Rng {
@@ -5429,6 +9772,25 @@ fn write_metal_gguf(
 
     let mut tensors: Vec<(String, Vec<u64>, GgufTensorType, Vec<u8>)> = Vec::new();
     for tensor in &source.tensors {
+        if q5_1_direct_experts
+            && let Some((layer, part)) = weights::routed_expert_tensor(&tensor.name)
+        {
+            let mut data = Vec::new();
+            for block in 0..num_experts * 32 {
+                data.extend(half::f16::from_f32(0.015625).to_bits().to_le_bytes());
+                data.extend(half::f16::from_f32(-0.25).to_bits().to_le_bytes());
+                for byte in 0..20 {
+                    data.push((block * 29 + byte * 17 + layer * 31 + part * 43) as u8);
+                }
+            }
+            tensors.push((
+                tensor.name.clone(),
+                vec![32, 32, num_experts as u64],
+                GgufTensorType::Q5_1,
+                data,
+            ));
+            continue;
+        }
         let local = tensor
             .name
             .strip_prefix("blk.")

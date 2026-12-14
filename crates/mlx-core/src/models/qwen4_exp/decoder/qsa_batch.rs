@@ -1804,12 +1804,7 @@ impl Decoder {
         let kh = c.linear_num_key_heads as i64;
         let kd = c.linear_key_head_dim as i64;
         let vd = c.linear_value_head_dim as i64;
-        let p = format!("layers.{i}.linear_attn");
-        let g = format!("blk.{i}");
-        let conv_w = self.dense(
-            &format!("{p}.conv1d.weight"),
-            &format!("{g}.ssm_conv1d.weight"),
-        )?;
+        let conv_w = self.gdn_conv1d_weight(i)?;
 
         let is_metal = crate::engine::persistence::compiled_forward_backend_available();
         let is_cuda = !is_metal && super::super::cuda_qwen4_fast_enabled();
@@ -1835,9 +1830,8 @@ impl Decoder {
             && conv_w.dtype()? == DType::Float32;
 
         if batch_eligible {
-            let (scale, dt) = self.gdn_scale_dt(i, &p, &g)?;
-            let norm_w =
-                self.dense(&format!("{p}.norm.weight"), &format!("{g}.ssm_norm.weight"))?;
+            let (scale, dt) = self.gdn_scale_dt_for_layer(i)?;
+            let norm_w = self.gdn_norm_weight(i)?;
             let norm_ok = if is_cuda {
                 matches!(norm_w.dtype()?, DType::Float32 | DType::BFloat16)
             } else {
@@ -2346,77 +2340,188 @@ impl Decoder {
                             }
                         }
                     } else {
-                        let mut states_in = Vec::with_capacity(num_lanes);
+                        // Perform all fallible prep BEFORE taking active lanes'
+                        // `recurrent` so unique `Arc::strong_count == 1` states
+                        // can be donated in-place (`S_pre -> S_settled`, folding
+                        // already-committed `prev_masks[l]` with zero allocation)
+                        // while inactive or shared lanes stay untouched.
+                        let qkv_2d = projections.qkv.reshape(&[row_cursor as i64, width])?;
+                        let mut fallback_zeros: Vec<Option<MxArray>> =
+                            Vec::with_capacity(num_lanes);
                         for lane in lanes.iter() {
-                            let s_in = match &lane.state.caches[i].recurrent {
-                                Some(s) => s.clone(),
-                                None => MxArray::zeros(&[1, nh, vd, kd], Some(DType::Float32))?,
-                            };
-                            states_in.push(s_in);
-                        }
-                        let state_refs: Vec<&MxArray> = states_in.iter().collect();
-                        if let Some(r) =
-                            crate::kernels::qwen4::metal::gdn_verify_batch_deferred_lanes(
-                                &projections.qkv,
-                                &projections.z,
-                                &projections.a,
-                                &projections.b,
-                                &conv_w,
-                                &scale,
-                                &dt,
-                                &norm_w,
-                                &state_refs,
-                                &conv_in_for_lanes,
-                                &pqkv_b,
-                                &pk_b,
-                                &pv_b,
-                                &pg_b,
-                                &pb_b,
-                                &row_offsets,
-                                &lanes_proffs,
-                                &prev_masks,
-                                &conv_in_idx,
-                                c.rms_norm_eps,
-                                self.gguf(),
-                            )?
-                        {
-                            let qkv_2d = projections.qkv.reshape(&[row_cursor as i64, width])?;
-                            let conv_out_arc = std::sync::Arc::new(r.conv_out.clone());
-                            let shared_tape = std::sync::Arc::new(SharedGdnBatchTape {
-                                qkv: qkv_2d.clone(),
-                                k: r.k_tape.clone(),
-                                v: r.v_tape.clone(),
-                                g: r.g_tape.clone(),
-                                beta: r.beta_tape.clone(),
-                            });
-                            let mut updates = Vec::with_capacity(num_lanes);
-                            for (l, s_l) in r.state_outs.into_iter().enumerate() {
-                                let conv_origin =
-                                    Some((std::sync::Arc::clone(&conv_out_arc), l as u32));
-                                let shared_batch =
-                                    Some((std::sync::Arc::clone(&shared_tape), row_offsets[l]));
-                                updates.push(GdnVerifyTape::Deferred {
-                                    settled_state: s_l,
-                                    settled_conv: r.conv_out.clone(),
-                                    settled_conv_origin: conv_origin,
-                                    qkv: qkv_2d.clone(),
-                                    k: r.k_tape.clone(),
-                                    v: r.v_tape.clone(),
-                                    g: r.g_tape.clone(),
-                                    beta: r.beta_tape.clone(),
-                                    shared_batch,
-                                });
+                            if lane.state.caches[i].recurrent.is_some() {
+                                fallback_zeros.push(None);
+                            } else {
+                                fallback_zeros.push(Some(MxArray::zeros(
+                                    &[1, nh, vd, kd],
+                                    Some(DType::Float32),
+                                )?));
                             }
-                            // Stage on `lane.ticket` only; leave `lane.state.caches[i]`
-                            // and `lane.state.metal_pending_gdn[i]` untouched until
-                            // `commit_mtp` so a mid-wave failure preserves the exact
-                            // original evaluated state and replay tape for clean retry.
-                            for (lane, tape) in lanes.iter_mut().zip(updates) {
-                                if let Some(ticket) = lane.ticket.as_mut() {
-                                    ticket.gdn_tapes[i] = Some(tape);
+                        }
+                        let mut took_donated = Vec::with_capacity(num_lanes);
+                        let mut owned_states_in = Vec::with_capacity(num_lanes);
+                        for (l, (lane, zero)) in lanes.iter_mut().zip(fallback_zeros).enumerate() {
+                            let can_donate = prev_masks[l] != 0
+                                && lane.state.caches[i].recurrent.as_ref().is_some_and(
+                                    crate::kernels::qwen4::metal::can_donate_gdn_state,
+                                );
+                            if can_donate {
+                                match lane.state.caches[i].recurrent.take() {
+                                    Some(s) => {
+                                        took_donated.push(true);
+                                        owned_states_in.push(s);
+                                    }
+                                    None => {
+                                        took_donated.push(false);
+                                        let z = zero.ok_or_else(|| {
+                                            Error::from_reason(
+                                                "Qwen4 deferred GDN missing preallocated zero state",
+                                            )
+                                        })?;
+                                        owned_states_in.push(z);
+                                    }
+                                }
+                            } else {
+                                took_donated.push(false);
+                                match &lane.state.caches[i].recurrent {
+                                    Some(s) => owned_states_in.push(s.clone()),
+                                    None => {
+                                        let z = zero.ok_or_else(|| {
+                                            Error::from_reason(
+                                                "Qwen4 deferred GDN missing preallocated zero state",
+                                            )
+                                        })?;
+                                        owned_states_in.push(z);
+                                    }
                                 }
                             }
-                            return Ok(r.out);
+                        }
+                        match crate::kernels::qwen4::metal::gdn_verify_batch_deferred_lanes_owned(
+                            &projections.qkv,
+                            &projections.z,
+                            &projections.a,
+                            &projections.b,
+                            &conv_w,
+                            &scale,
+                            &dt,
+                            &norm_w,
+                            owned_states_in,
+                            &conv_in_for_lanes,
+                            &pqkv_b,
+                            &pk_b,
+                            &pv_b,
+                            &pg_b,
+                            &pb_b,
+                            &row_offsets,
+                            &lanes_proffs,
+                            &prev_masks,
+                            &conv_in_idx,
+                            c.rms_norm_eps,
+                            self.gguf(),
+                        )? {
+                            crate::kernels::qwen4::GdnDeferredLanesOutcome::Ready(r) => {
+                                let crate::kernels::qwen4::GdnVerifyBatchLanesOutputs {
+                                    out,
+                                    state_outs,
+                                    conv_out,
+                                    k_tape,
+                                    v_tape,
+                                    g_tape,
+                                    beta_tape,
+                                } = r;
+                                let conv_out_arc = std::sync::Arc::new(conv_out.clone());
+                                let shared_tape = std::sync::Arc::new(SharedGdnBatchTape {
+                                    qkv: qkv_2d.clone(),
+                                    k: k_tape.clone(),
+                                    v: v_tape.clone(),
+                                    g: g_tape.clone(),
+                                    beta: beta_tape.clone(),
+                                });
+                                // Immediately install settled `recurrent` and clear
+                                // `metal_pending_gdn[i]` ONLY on lanes that actually
+                                // donated in-place (`took_donated[l] == true`), so an
+                                // in-place donated lane can never double-fold
+                                // `prev_*` on retry or ticket drop while inactive,
+                                // shared (e.g. prefix-snapshot), and unevaluated lanes
+                                // keep their pre-wave caches and replay tapes intact
+                                // (staging `s_l` on `ticket.gdn_tapes[i]` for commit).
+                                let mut ticket_states: Vec<MxArray> = Vec::with_capacity(num_lanes);
+                                for (l, (lane, s_l)) in lanes.iter_mut().zip(state_outs).enumerate()
+                                {
+                                    if took_donated[l] {
+                                        lane.state.caches[i].recurrent = Some(s_l.clone());
+                                        if let Some(slot) = lane.state.metal_pending_gdn.get_mut(i)
+                                        {
+                                            *slot = None;
+                                        }
+                                        ticket_states.push(s_l);
+                                    } else if prev_masks[l] != 0 {
+                                        ticket_states.push(s_l);
+                                    } else if let Some(orig) = &lane.state.caches[i].recurrent {
+                                        ticket_states.push(orig.clone());
+                                    } else {
+                                        ticket_states.push(s_l);
+                                    }
+                                }
+                                // Keep donated lanes' `conv` + `conv_origin` in sync
+                                // with their settled `recurrent` (lazy views backed
+                                // by `conv_out_arc`; `push_pending_cache_arrays`
+                                // evaluates `conv_out_arc` once across all lanes).
+                                for (l, lane) in lanes.iter_mut().enumerate() {
+                                    if took_donated[l] {
+                                        let l_i64 = l as i64;
+                                        let c_l = if num_lanes == 1 {
+                                            conv_out_arc.reshape(&[hist_len, width])?
+                                        } else {
+                                            conv_out_arc
+                                                .slice_axis(0, l_i64, l_i64 + 1)?
+                                                .reshape(&[hist_len, width])?
+                                        };
+                                        let origin = (
+                                            std::sync::Arc::downgrade(&c_l.handle),
+                                            std::sync::Arc::clone(&conv_out_arc),
+                                            l as u32,
+                                        );
+                                        lane.state.caches[i].conv = Some(c_l);
+                                        lane.state.caches[i].conv_origin = Some(origin);
+                                    }
+                                }
+                                for (l, (lane, s_l)) in
+                                    lanes.iter_mut().zip(ticket_states).enumerate()
+                                {
+                                    if let Some(ticket) = lane.ticket.as_mut() {
+                                        ticket.gdn_tapes[i] = Some(GdnVerifyTape::Deferred {
+                                            settled_state: s_l,
+                                            settled_conv: conv_out.clone(),
+                                            settled_conv_origin: Some((
+                                                std::sync::Arc::clone(&conv_out_arc),
+                                                l as u32,
+                                            )),
+                                            qkv: qkv_2d.clone(),
+                                            k: k_tape.clone(),
+                                            v: v_tape.clone(),
+                                            g: g_tape.clone(),
+                                            beta: beta_tape.clone(),
+                                            shared_batch: Some((
+                                                std::sync::Arc::clone(&shared_tape),
+                                                row_offsets[l],
+                                            )),
+                                        });
+                                    }
+                                }
+                                return Ok(out);
+                            }
+                            crate::kernels::qwen4::GdnDeferredLanesOutcome::Unsupported(
+                                returned_states,
+                            ) => {
+                                for ((lane, &took), s) in
+                                    lanes.iter_mut().zip(&took_donated).zip(returned_states)
+                                {
+                                    if took {
+                                        lane.state.caches[i].recurrent = Some(s);
+                                    }
+                                }
+                            }
                         }
                     }
                 }
@@ -2742,19 +2847,14 @@ impl Decoder {
         {
             return Ok(None);
         }
-        let p = format!("layers.{i}.linear_attn");
-        let g = format!("blk.{i}");
-        let conv_w = self.dense(
-            &format!("{p}.conv1d.weight"),
-            &format!("{g}.ssm_conv1d.weight"),
-        )?;
+        let conv_w = self.gdn_conv1d_weight(i)?;
         let conv_w = if conv_w.dtype()? != DType::Float32 {
             conv_w.astype(DType::Float32)?
         } else {
             conv_w
         };
-        let (scale, dt) = self.gdn_scale_dt(i, &p, &g)?;
-        let norm_w = self.dense(&format!("{p}.norm.weight"), &format!("{g}.ssm_norm.weight"))?;
+        let (scale, dt) = self.gdn_scale_dt_for_layer(i)?;
+        let norm_w = self.gdn_norm_weight(i)?;
         if !matches!(norm_w.dtype()?, DType::Float32 | DType::BFloat16) {
             return Ok(None);
         }
@@ -3000,20 +3100,21 @@ impl Decoder {
             self.gather_block_cache
                 .borrow_mut()
                 .get_or_build_row(table, page_size, pos + 1)?;
-        let r2l = MxArray::from_int32(&[0], &[1])?;
-        let qends = MxArray::from_int32(&[(pos + 1) as i32], &[1])?;
-        let (sel, dense) = match selected_block_ids {
-            Some(ids) => {
-                let topk = ids.size()? as i64;
-                (
-                    ids.reshape(&[1, topk])?.astype(DType::Int32)?,
-                    MxArray::from_int32(&[0], &[1])?,
-                )
-            }
-            None => (
-                MxArray::zeros(&[1, 1], Some(DType::Int32))?,
-                MxArray::from_int32(&[1], &[1])?,
-            ),
+        let (r2l, qends, sel, dense) = {
+            let mut scalars = self.solo_metal_qsa_scalars.borrow_mut();
+            let r2l = scalars.zero_1d()?;
+            let qends = scalars.qends((pos + 1) as i32)?;
+            let (sel, dense) = match selected_block_ids {
+                Some(ids) => {
+                    let topk = ids.size()? as i64;
+                    (
+                        ids.reshape(&[1, topk])?.astype(DType::Int32)?,
+                        scalars.zero_1d()?,
+                    )
+                }
+                None => (scalars.zero_1x1()?, scalars.one_1d()?),
+            };
+            (r2l, qends, sel, dense)
         };
         let kp = adapter.key_pool_array(layer).map_err(Error::from_reason)?;
         let vp = adapter
@@ -3116,10 +3217,14 @@ impl Decoder {
             return Ok(None);
         }
         let c = self.config.clone();
-        let k_norm_w = self.dense(
-            &format!("layers.{i}.self_attn.indexer.k_layernorm.weight"),
-            &format!("blk.{i}.indexer.k_norm.weight"),
-        )?;
+        let k_norm_w = if let Some(key) = self.qsa_keys_for(i).map(|k| Arc::clone(&k.ik_norm)) {
+            self.dense_by_key(&key)?
+        } else {
+            self.dense(
+                &format!("layers.{i}.self_attn.indexer.k_layernorm.weight"),
+                &format!("blk.{i}.indexer.k_norm.weight"),
+            )?
+        };
         let weight_offset = if self.gguf() { 0.0 } else { 1.0 };
         let rope_dims = c.rope_dims();
         let exact_f32_rope_theta = {
@@ -3447,8 +3552,6 @@ impl Decoder {
         }
 
         let c = self.config.clone();
-        let p = format!("layers.{i}.self_attn");
-        let g = format!("blk.{i}");
         let hd = c.head_dim as i64;
         let nh = c.num_attention_heads as i64;
         let kh = c.num_key_value_heads as i64;
@@ -3596,14 +3699,7 @@ impl Decoder {
                         .reshape(&[1, total_rows as i64, nh, 2 * hd])?;
                     let k_in = projections.k.reshape(&[1, total_rows as i64, kh, hd])?;
                     let v_in = projections.v.reshape(&[1, total_rows as i64, kh, hd])?;
-                    let qw = self.cuda_qk_norm_weight_bf16(
-                        &format!("{p}.q_norm.weight"),
-                        &format!("{g}.attn_q_norm.weight"),
-                    )?;
-                    let kw = self.cuda_qk_norm_weight_bf16(
-                        &format!("{p}.k_norm.weight"),
-                        &format!("{g}.attn_k_norm.weight"),
-                    )?;
+                    let (qw, kw) = self.qsa_cuda_qk_norm_weights_bf16(i)?;
                     let (inv_freq, mscale) = match self.cuda_yarn_params.clone() {
                         Some((inv, ms)) => (Some(inv), ms),
                         None => (None, 1.0f32),
@@ -3773,13 +3869,7 @@ impl Decoder {
                                                     .astype(DType::Float32)?
                                                     .mean(Some(&[0]), Some(true))?
                                                     .astype(dtype)?;
-                                                let raw = self.norm(
-                                                    &raw,
-                                                    &format!("{p}.indexer.k_layernorm.weight"),
-                                                    &format!("{g}.indexer.k_norm.weight"),
-                                                    c.indexer_head_dim,
-                                                    true,
-                                                )?;
+                                                let raw = self.qsa_norm_ik(&raw, i)?;
                                                 self.as_seq_state(
                                                     lane.seq,
                                                     &mut lane.state,
@@ -3812,13 +3902,7 @@ impl Decoder {
                                 .iq
                                 .reshape(&[1, total_rows as i64, ih, id])?
                                 .transpose(Some(&[0, 2, 1, 3]))?;
-                            let iq_norm = self.norm(
-                                &iq_4d,
-                                &format!("{p}.indexer.q_layernorm.weight"),
-                                &format!("{g}.indexer.q_norm.weight"),
-                                c.indexer_head_dim,
-                                true,
-                            )?;
+                            let iq_norm = self.qsa_norm_iq(&iq_4d, i)?;
                             Some(self.apply_rotary_explicit(
                                 &iq_norm,
                                 layout.all_positions.clone(),
@@ -3912,20 +3996,8 @@ impl Decoder {
                 .reshape(&[1, total_rows as i64, kh, hd])?
                 .transpose(Some(&[0, 2, 1, 3]))?;
 
-            let q_normed = self.norm(
-                &q_pre,
-                &format!("{p}.q_norm.weight"),
-                &format!("{g}.attn_q_norm.weight"),
-                c.head_dim,
-                true,
-            )?;
-            let k_normed = self.norm(
-                &k_pre,
-                &format!("{p}.k_norm.weight"),
-                &format!("{g}.attn_k_norm.weight"),
-                c.head_dim,
-                true,
-            )?;
+            let q_normed = self.qsa_norm_q(&q_pre, i)?;
+            let k_normed = self.qsa_norm_k(&k_pre, i)?;
             let q_all = self.apply_rotary_explicit(
                 &q_normed,
                 layout.all_positions.clone(),
@@ -4064,13 +4136,7 @@ impl Decoder {
                             .astype(DType::Float32)?
                             .mean(Some(&[1]), Some(false))?
                             .astype(dtype)?;
-                        let normed = self.norm(
-                            &means,
-                            &format!("{p}.indexer.k_layernorm.weight"),
-                            &format!("{g}.indexer.k_norm.weight"),
-                            c.indexer_head_dim,
-                            true,
-                        )?;
+                        let normed = self.qsa_norm_ik(&means, i)?;
                         self.apply_rotary_explicit(
                             &normed.reshape(&[1, 1, total_blocks_new as i64, id])?,
                             block_positions,
@@ -4186,13 +4252,7 @@ impl Decoder {
                 let iq_4d = iq_cat
                     .reshape(&[1, s_count as i64, ih, id])?
                     .transpose(Some(&[0, 2, 1, 3]))?;
-                let iq_norm = self.norm(
-                    &iq_4d,
-                    &format!("{p}.indexer.q_layernorm.weight"),
-                    &format!("{g}.indexer.q_norm.weight"),
-                    c.indexer_head_dim,
-                    true,
-                )?;
+                let iq_norm = self.qsa_norm_iq(&iq_4d, i)?;
                 self.apply_rotary_explicit(&iq_norm, sparse_pos, any_sparse_media)?
                     .transpose(Some(&[0, 2, 1, 3]))?
                     .reshape(&[s_count as i64, ih, id])?
@@ -4398,11 +4458,16 @@ impl Decoder {
             let lo = offset as i64;
             let hi = (offset + r_l) as i64;
             let lane_mixed = mixed.slice_axis(1, lo, hi)?;
+            let iq = if projections.iq.shape_at(2)? == 0 {
+                MxArray::zeros(&[1, r_l as i64, 0], Some(projections.iq.dtype()?))?
+            } else {
+                projections.iq.slice_axis(1, lo, hi)?
+            };
             let lane_projs = AttentionProjections {
                 qg: projections.qg.slice_axis(1, lo, hi)?,
                 k: projections.k.slice_axis(1, lo, hi)?,
                 v: projections.v.slice_axis(1, lo, hi)?,
-                iq: projections.iq.slice_axis(1, lo, hi)?,
+                iq,
                 ik: projections.ik.slice_axis(1, lo, hi)?,
             };
             let ik_rows = lane_projs.ik.reshape(&[r_l as i64, id])?;
@@ -4492,8 +4557,6 @@ impl Decoder {
             return Ok(None);
         }
         let c = self.config.clone();
-        let p = format!("layers.{i}.self_attn");
-        let g = format!("blk.{i}");
         let hd = c.head_dim as i64;
         let nh = c.num_attention_heads as i64;
         let kh = c.num_key_value_heads as i64;
@@ -4635,14 +4698,7 @@ impl Decoder {
             let qg_all = projections.qg.reshape(&[1, num_lanes as i64, nh, 2 * hd])?;
             let k_in = projections.k.reshape(&[1, num_lanes as i64, kh, hd])?;
             let v_in = projections.v.reshape(&[1, num_lanes as i64, kh, hd])?;
-            let qw = self.cuda_qk_norm_weight_bf16(
-                &format!("{p}.q_norm.weight"),
-                &format!("{g}.attn_q_norm.weight"),
-            )?;
-            let kw = self.cuda_qk_norm_weight_bf16(
-                &format!("{p}.k_norm.weight"),
-                &format!("{g}.attn_k_norm.weight"),
-            )?;
+            let (qw, kw) = self.qsa_cuda_qk_norm_weights_bf16(i)?;
             let (inv_freq, mscale) = match self.cuda_yarn_params.clone() {
                 Some((inv, ms)) => (Some(inv), ms),
                 None => (None, 1.0f32),
@@ -4777,13 +4833,7 @@ impl Decoder {
                                 .astype(DType::Float32)?
                                 .mean(Some(&[0]), Some(true))?
                                 .astype(dtype)?;
-                            let raw = self.norm(
-                                &raw,
-                                &format!("{p}.indexer.k_layernorm.weight"),
-                                &format!("{g}.indexer.k_norm.weight"),
-                                c.indexer_head_dim,
-                                true,
-                            )?;
+                            let raw = self.qsa_norm_ik(&raw, i)?;
                             self.as_seq_state(lane.seq, &mut lane.state, false, |d| {
                                 d.rope(&raw, start_pos)
                             })?
@@ -4807,13 +4857,7 @@ impl Decoder {
                     .iq
                     .reshape(&[1, num_lanes as i64, ih, id])?
                     .transpose(Some(&[0, 2, 1, 3]))?;
-                let iq_norm = self.norm(
-                    &iq_4d,
-                    &format!("{p}.indexer.q_layernorm.weight"),
-                    &format!("{g}.indexer.q_norm.weight"),
-                    c.indexer_head_dim,
-                    true,
-                )?;
+                let iq_norm = self.qsa_norm_iq(&iq_4d, i)?;
                 Some(self.apply_rotary_explicit(&iq_norm, layout.all_positions.clone(), false)?)
             } else {
                 None
@@ -4895,20 +4939,8 @@ impl Decoder {
                 .reshape(&[1, num_lanes as i64, kh, hd])?
                 .transpose(Some(&[0, 2, 1, 3]))?;
 
-            let q_normed = self.norm(
-                &q_pre,
-                &format!("{p}.q_norm.weight"),
-                &format!("{g}.attn_q_norm.weight"),
-                c.head_dim,
-                true,
-            )?;
-            let k_normed = self.norm(
-                &k_pre,
-                &format!("{p}.k_norm.weight"),
-                &format!("{g}.attn_k_norm.weight"),
-                c.head_dim,
-                true,
-            )?;
+            let q_normed = self.qsa_norm_q(&q_pre, i)?;
+            let k_normed = self.qsa_norm_k(&k_pre, i)?;
             let q_all = self.apply_rotary_explicit(
                 &q_normed,
                 layout.all_positions.clone(),
@@ -5012,13 +5044,7 @@ impl Decoder {
                             .astype(DType::Float32)?
                             .mean(Some(&[0]), Some(true))?
                             .astype(dtype)?;
-                        let raw = self.norm(
-                            &raw,
-                            &format!("{p}.indexer.k_layernorm.weight"),
-                            &format!("{g}.indexer.k_norm.weight"),
-                            c.indexer_head_dim,
-                            true,
-                        )?;
+                        let raw = self.qsa_norm_ik(&raw, i)?;
                         self.as_seq_state(lane.seq, &mut lane.state, false, |d| {
                             d.rope(&raw, block_pos)
                         })?
@@ -5108,13 +5134,7 @@ impl Decoder {
                 let iq_4d = iq_cat
                     .reshape(&[1, s_count as i64, ih, id])?
                     .transpose(Some(&[0, 2, 1, 3]))?;
-                let iq_norm = self.norm(
-                    &iq_4d,
-                    &format!("{p}.indexer.q_layernorm.weight"),
-                    &format!("{g}.indexer.q_norm.weight"),
-                    c.indexer_head_dim,
-                    true,
-                )?;
+                let iq_norm = self.qsa_norm_iq(&iq_4d, i)?;
                 self.apply_rotary_explicit(&iq_norm, sparse_pos, any_sparse_media)?
                     .transpose(Some(&[0, 2, 1, 3]))?
                     .reshape(&[s_count as i64, ih, id])?

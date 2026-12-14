@@ -108,9 +108,47 @@ pub struct MetalTreeVerifyTicket {
     pub(super) qsa_tapes: Vec<Option<QsaVerifyTape>>,
     pub taps: Option<TappedRows>,
     pub(super) logits: MxArray,
+    /// `true` iff this verify pass folded prior `metal_pending_gdn` into
+    /// `caches[i].{recurrent,conv}` in-place (clearing the replay tape before
+    /// GPU completion), so any post-verify eval/readback/sync/commit error
+    /// must clear active GDN caches and quarantine the sequence.
+    pub(super) gdn_in_place_mutated: bool,
+    /// `true` once `ensure_mutated_tree_gpu_completed` has already verified
+    /// GPU stream completion for this ticket (e.g. during
+    /// `verify_metal_tree_*_exec` readback), so `commit_tree_metal_with_flush`
+    /// does not submit a second redundant blocking Metal `synchronize()`.
+    pub(super) gdn_gpu_completed: bool,
+    /// `PagedKVCacheAdapter::gpu_sync_fault_epoch()` snapshot captured at the
+    /// start of `verify_tree_metal_inner`, so an older sticky `gpu_sync_faulted`
+    /// from an earlier unrelated pool resize does not quarantine this wave.
+    pub(super) start_fault_epoch: u64,
+}
+
+#[cfg(any(test, feature = "test-hooks"))]
+thread_local! {
+    static TEST_MUTATED_TREE_GPU_SYNC_COUNT: std::cell::Cell<usize> =
+        const { std::cell::Cell::new(0) };
+}
+
+/// Test-only: return and reset the count of checked GPU stream synchronizations
+/// executed by `ensure_mutated_tree_gpu_completed` on this thread.
+#[cfg(any(test, feature = "test-hooks"))]
+pub fn take_mutated_tree_gpu_sync_count() -> usize {
+    TEST_MUTATED_TREE_GPU_SYNC_COUNT.with(|c| c.replace(0))
+}
+
+#[inline]
+pub(super) fn bump_mutated_tree_gpu_sync_count() {
+    #[cfg(any(test, feature = "test-hooks"))]
+    TEST_MUTATED_TREE_GPU_SYNC_COUNT.with(|c| c.set(c.get() + 1));
 }
 
 impl MetalTreeVerifyTicket {
+    #[cfg(any(test, feature = "test-hooks"))]
+    pub fn gdn_in_place_mutated(&self) -> bool {
+        self.gdn_in_place_mutated
+    }
+
     #[cfg(any(test, feature = "test-hooks"))]
     pub fn new_for_test(
         hidden_x: MxArray,
@@ -139,6 +177,9 @@ impl MetalTreeVerifyTicket {
                 .collect(),
             taps,
             logits,
+            gdn_in_place_mutated: false,
+            gdn_gpu_completed: false,
+            start_fault_epoch: 0,
         }
     }
 
@@ -336,7 +377,7 @@ fn metal_tree_env_enabled() -> bool {
 }
 
 #[inline]
-fn metal_tree_lookup_enabled() -> bool {
+pub(super) fn metal_tree_lookup_enabled() -> bool {
     #[cfg(any(test, feature = "test-hooks"))]
     {
         env_flag_default("MLX_QWEN4_TREE_LOOKUP", true)
@@ -349,7 +390,7 @@ fn metal_tree_lookup_enabled() -> bool {
 }
 
 #[inline]
-fn metal_tree_fixed_max_nodes() -> Option<usize> {
+pub(super) fn metal_tree_fixed_max_nodes() -> Option<usize> {
     #[cfg(any(test, feature = "test-hooks"))]
     {
         env_qwen4_tree_fixed_max_nodes()
@@ -950,17 +991,12 @@ impl Decoder {
             if !self.config.linear(i) {
                 continue;
             }
-            let p = format!("layers.{i}.linear_attn");
-            let g = format!("blk.{i}");
             let norm_f32 = self
-                .dense(&format!("{p}.norm.weight"), &format!("{g}.ssm_norm.weight"))
+                .gdn_norm_weight(i)
                 .and_then(|w| w.dtype())
                 .is_ok_and(|dt| dt == DType::Float32);
             let conv_f32 = self
-                .dense(
-                    &format!("{p}.conv1d.weight"),
-                    &format!("{g}.ssm_conv1d.weight"),
-                )
+                .gdn_conv1d_weight(i)
                 .and_then(|w| w.dtype())
                 .is_ok_and(|dt| dt == DType::Float32);
             if !norm_f32 || !conv_f32 {
@@ -970,6 +1006,14 @@ impl Decoder {
         }
         self.metal_gdn_weights_f32 = Some(all_f32);
         all_f32
+    }
+
+    #[inline]
+    fn metal_pending_gdn_count(&self) -> usize {
+        self.metal_pending_gdn
+            .iter()
+            .filter(|s| s.is_some())
+            .count()
     }
 
     /// Execute one single-sequence Metal verify-tree forward pass (`T in 1..=16`)
@@ -1038,6 +1082,7 @@ impl Decoder {
                 "Qwen4 Metal verify tree tokens exceed vocabulary",
             ));
         }
+        self.check_tree_commit_failed(seq)?;
         self.eval_and_quarantine_pending_tree_commit(seq, "qwen4::decoder::verify_tree_entry")?;
         self.settle_cuda_pending_gdn()?;
         self.rotary_tables.get_mut().clear();
@@ -1049,6 +1094,11 @@ impl Decoder {
         self.index_planes = Some(Vec::new());
         let prev_pass = std::mem::replace(&mut self.decode_pass, true);
         let mut recorded = false;
+        let init_pending_cnt = self.metal_pending_gdn_count();
+        let start_fault_epoch = self.paged.as_ref().map_or(
+            0,
+            crate::transformer::paged_kv_cache_adapter::PagedKVCacheAdapter::gpu_sync_fault_epoch,
+        );
         let result = (|| -> Result<(MxArray, MetalTreeVerifyTicket)> {
             self.check_verify_forward_headroom()?;
             self.paged_chunk_start = base;
@@ -1082,18 +1132,39 @@ impl Decoder {
         self.device_routes = DeviceRouteMode::Off;
         self.index_planes = None;
         self.rotary_tables.get_mut().clear();
-        if result.is_ok() {
-            self.observe_pass(t, started.elapsed());
-        } else {
-            crate::array::synchronize();
-            if let Some(adapter) = &mut self.paged {
-                adapter.discard_pending_pool_writes();
-                if recorded && adapter.activate_request(seq).is_ok() {
-                    let _ = adapter.rollback_last_tokens(t as u32);
+        match result {
+            Ok((out_arr, mut ticket)) => {
+                ticket.gdn_in_place_mutated = self.metal_pending_gdn_count() < init_pending_cnt;
+                ticket.start_fault_epoch = start_fault_epoch;
+                self.observe_pass(t, started.elapsed());
+                Ok((out_arr, ticket))
+            }
+            Err(err) => {
+                if self.metal_pending_gdn_count() < init_pending_cnt {
+                    // This failed tree verify wave mutated GDN state in-place
+                    // (clearing its replay tape before the wave completed). Drop
+                    // all GDN cache handles and quarantine `seq` BEFORE
+                    // synchronizing and rolling back paged KV writes so `seq`
+                    // cannot retry against partially mutated state.
+                    self.clear_active_gdn_caches();
+                    self.mark_tree_commit_failed(
+                        seq,
+                        format!(
+                            "verify_tree_metal failed after in-place GDN mutation: {}",
+                            err.reason
+                        ),
+                    );
                 }
+                crate::array::synchronize();
+                if let Some(adapter) = &mut self.paged {
+                    adapter.discard_pending_pool_writes();
+                    if recorded && adapter.activate_request(seq).is_ok() {
+                        let _ = adapter.rollback_last_tokens(t as u32);
+                    }
+                }
+                Err(err)
             }
         }
-        result
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1238,7 +1309,6 @@ impl Decoder {
 
         let direct_metal = self.weights.direct_identity_ready(layers)
             && crate::engine::persistence::compiled_forward_backend_available();
-        let ple_pinned = self.weights.pinned_ple_bytes() > 0;
         let mut next_normed: Option<MxArray> = None;
 
         for i in 0..layers {
@@ -1271,11 +1341,9 @@ impl Decoder {
                 x.clone()
             };
 
-            let (mixed, gate) = self.hyper_rows(
+            let (mixed, gate) = self.hyper_rows_attn(
                 &layer_x,
-                &format!("layers.{i}.attn_hyper_connection"),
-                &format!("blk.{i}.hc_attn"),
-                true,
+                i,
                 if has_ple { None } else { next_normed.as_ref() },
             )?;
             if !tap_layers.is_empty()
@@ -1287,19 +1355,15 @@ impl Decoder {
             }
 
             let branch = if self.config.linear(i) {
-                let p = format!("layers.{i}.linear_attn");
-                let g = format!("blk.{i}");
-                let projections = self.gdn_projections(&mixed, &p, &g)?;
+                let projections = self.gdn_projections_for_layer(&mixed, i)?;
                 let (out, tape) =
                     self.gdn_verify_tree_metal_layer(&projections, views, &mut gdn_hoisted, i)?;
                 gdn_tapes[i] = Some(tape);
-                self.linear_rows(
-                    &out,
-                    &format!("{p}.out_proj.weight"),
-                    &format!("{g}.ssm_out.weight"),
-                )?
+                self.gdn_out_proj_rows(&out, i)?
             } else {
-                let projections = self.attention_projections(&mixed, i)?;
+                let need_indexer_q = qsa_hoisted.as_ref().is_none_or(|s| s.any_sparse);
+                let projections =
+                    self.attention_projections_with_indexer_q(&mixed, i, need_indexer_q)?;
                 let qsa_state = qsa_hoisted.as_mut().ok_or_else(|| {
                     Error::from_reason("Qwen4 Metal verify tree missing hoisted QSA state")
                 })?;
@@ -1322,24 +1386,14 @@ impl Decoder {
                     i,
                 )?;
                 qsa_tapes[i] = Some(tape);
-                self.linear_rows(
-                    &out,
-                    &format!("layers.{i}.self_attn.o_proj.weight"),
-                    &format!("blk.{i}.attn_output.weight"),
-                )?
+                self.qsa_out_proj_rows(&out, i)?
             };
 
             let gate = gate
                 .ok_or_else(|| Error::from_reason("Qwen4 tree attention missing injection gate"))?;
             let (after_attn, mlp_normed) =
                 self.inject_for_mlp(&layer_x, &branch, &gate, i, true)?;
-            let (mixed_mlp, mlp_gate) = self.hyper_rows(
-                &after_attn,
-                &format!("layers.{i}.mlp_hyper_connection"),
-                &format!("blk.{i}.hc_ffn"),
-                true,
-                mlp_normed.as_ref(),
-            )?;
+            let (mixed_mlp, mlp_gate) = self.hyper_rows_mlp(&after_attn, i, mlp_normed.as_ref())?;
             let mlp_branch = self.moe_rows(&mixed_mlp, i)?;
             let mlp_gate = mlp_gate
                 .ok_or_else(|| Error::from_reason("Qwen4 tree MLP missing injection gate"))?;
@@ -1355,15 +1409,13 @@ impl Decoder {
             }
             // On direct Metal: overlap GPU execution with CPU Metal encoding by
             // flushing at early / mid-pass QSA wave boundaries (skipping L0
-            // only when PLE is host-pinned AND no Layer 1 PLE worker job is
-            // still running in the background).
-            let ple_ready_for_l0_skip = ple_pinned
-                && !pending_ple
-                    .as_ref()
-                    .is_some_and(|batch| batch.has_unfinished_for_layer(i + 1));
-            if !direct_metal
-                || verify_tree_direct_metal_should_submit(i, layers, ple_ready_for_l0_skip)
-            {
+            // when Layer 1's async PLE batch has already finished — e.g. warm
+            // PleRowCache / AnchorCache hit — or PLE is host-pinned).
+            let ple_ready = match pending_ple.as_ref() {
+                Some(batch) if batch.has_layer(i + 1) => !batch.has_unfinished_for_layer(i + 1),
+                _ => self.weights.pinned_ple_bytes() > 0,
+            };
+            if !direct_metal || verify_tree_direct_metal_should_submit(i, layers, ple_ready) {
                 if let Some(ref normed) = carried_normed {
                     self.submit(&[&next, normed], "qwen4::decoder::verify_tree_layer")?;
                 } else {
@@ -1374,24 +1426,17 @@ impl Decoder {
             next_normed = carried_normed;
         }
 
-        let (mixed, _) = self.hyper_rows(
-            &x,
-            "hyper_connection_mixer",
-            "output_hc",
-            false,
-            next_normed.as_ref(),
-        )?;
+        let (mixed, _) = self.hyper_rows_output(&x, next_normed.as_ref())?;
         let logits = if greedy_argmax {
             if let Some(ids) = self.lm_head_greedy(&mixed)? {
                 ids
             } else {
-                self.linear_rows(&mixed, "lm_head.weight", "output.weight")?
+                self.lm_head_linear_rows(&mixed)?
                     .reshape(&[t as i64, -1])?
                     .argmax(-1, Some(false))?
             }
         } else {
-            self.linear_rows(&mixed, "lm_head.weight", "output.weight")?
-                .reshape(&[t as i64, -1])?
+            self.lm_head_linear_rows(&mixed)?.reshape(&[t as i64, -1])?
         };
 
         let taps = if !tap_layers.is_empty() {
@@ -1432,6 +1477,9 @@ impl Decoder {
             qsa_tapes,
             taps,
             logits: out_arr.clone(),
+            gdn_in_place_mutated: false,
+            gdn_gpu_completed: false,
+            start_fault_epoch: 0,
         };
 
         let routes = self.device_routes.take_tentative();
@@ -1495,40 +1543,68 @@ impl Decoder {
         let rms_norm_eps = self.config.rms_norm_eps;
         let sigmoid_gate = self.config.output_gate_type == "sigmoid";
         let width = 2 * kh * kd + nh * vd;
-        let p = format!("layers.{i}.linear_attn");
-        let g = format!("blk.{i}");
-        let conv_w = self.dense(
-            &format!("{p}.conv1d.weight"),
-            &format!("{g}.ssm_conv1d.weight"),
-        )?;
-        let (scale, dt) = self.gdn_scale_dt(i, &p, &g)?;
-        let norm_w = self.dense(&format!("{p}.norm.weight"), &format!("{g}.ssm_norm.weight"))?;
+        let conv_w = self.gdn_conv1d_weight(i)?;
+        let (scale, dt) = self.gdn_scale_dt_for_layer(i)?;
+        let norm_w = self.gdn_norm_weight(i)?;
 
-        let state_in = match &self.caches[i].recurrent {
-            Some(s) => s.clone(),
-            None => hoisted.zero_state(nh, vd, kd)?,
-        };
+        // Perform all fallible prep BEFORE taking `self.caches[i].recurrent`
+        // so an active pending fold (`pend.path_mask != 0`) with unique
+        // `Arc::strong_count == 1` can donate `S_pre -> S_settled` in-place
+        // while inactive (`path_mask == 0`) or shared states stay untouched.
         let conv_in = match &self.caches[i].conv {
             Some(h) => h.reshape(&[1, hist_len, width])?,
             None => hoisted.zero_conv(hist_len, width)?,
         };
-
-        let (prev_qkv, prev_k, prev_v, prev_g, prev_beta, prev_mask_arr) = if let Some(pend) =
-            self.metal_pending_gdn.get(i).and_then(Option::as_ref)
-            && pend.path_mask != 0
-        {
-            let mask_arr = match &hoisted.shared_prev_mask {
-                Some((m, arr)) if *m == pend.path_mask => arr.clone(),
-                _ => MxArray::from_uint32(&[pend.path_mask], &[1])?,
-            };
-            let (pqkv, pk, pv, pg, pb) = pend.lane_slices()?;
-            (pqkv, pk, pv, pg, pb, mask_arr)
+        let t = views.tree_len as i64;
+        let qkv_2d = projections.qkv.reshape(&[t, width])?;
+        let fallback_zero = if self.caches[i].recurrent.is_none() {
+            Some(hoisted.zero_state(nh, vd, kd)?)
         } else {
-            let (zq, zk, zv, zg, zb) = hoisted.zero_prev(width, kh, kd, nh, vd)?;
-            let zm = hoisted.zero_mask()?;
-            (zq, zk, zv, zg, zb, zm)
+            None
         };
-        let res = crate::kernels::qwen4::metal::gdn_verify_tree_deferred(
+
+        let (has_active_prev, prev_qkv, prev_k, prev_v, prev_g, prev_beta, prev_mask_arr) =
+            if let Some(pend) = self.metal_pending_gdn.get(i).and_then(Option::as_ref)
+                && pend.path_mask != 0
+            {
+                let mask_arr = match &hoisted.shared_prev_mask {
+                    Some((m, arr)) if *m == pend.path_mask => arr.clone(),
+                    _ => MxArray::from_uint32(&[pend.path_mask], &[1])?,
+                };
+                let (pqkv, pk, pv, pg, pb) = pend.lane_slices()?;
+                (true, pqkv, pk, pv, pg, pb, mask_arr)
+            } else {
+                let (zq, zk, zv, zg, zb) = hoisted.zero_prev(width, kh, kd, nh, vd)?;
+                let zm = hoisted.zero_mask()?;
+                (false, zq, zk, zv, zg, zb, zm)
+            };
+
+        let can_donate = has_active_prev
+            && self.caches[i]
+                .recurrent
+                .as_ref()
+                .is_some_and(crate::kernels::qwen4::metal::can_donate_gdn_state);
+        let (state_in, took_donated) = if can_donate {
+            match self.caches[i].recurrent.take() {
+                Some(s) => (s, true),
+                None => (
+                    fallback_zero.ok_or_else(|| {
+                        Error::from_reason("Qwen4 tree GDN missing preallocated zero state")
+                    })?,
+                    false,
+                ),
+            }
+        } else {
+            let s = match &self.caches[i].recurrent {
+                Some(s) => s.clone(),
+                None => fallback_zero.ok_or_else(|| {
+                    Error::from_reason("Qwen4 tree GDN missing preallocated zero state")
+                })?,
+            };
+            (s, false)
+        };
+
+        let res = match crate::kernels::qwen4::metal::gdn_verify_tree_deferred_owned(
             &projections.qkv,
             &projections.z,
             &projections.a,
@@ -1537,7 +1613,7 @@ impl Decoder {
             &scale,
             &dt,
             &norm_w,
-            &state_in,
+            state_in,
             &conv_in,
             &prev_qkv,
             &prev_k,
@@ -1550,14 +1626,39 @@ impl Decoder {
             rms_norm_eps,
             self.gguf(),
             sigmoid_gate,
-        )?
-        .ok_or_else(|| Error::from_reason("Qwen4 Metal gdn_verify_tree_deferred declined"))?;
+            took_donated,
+        )? {
+            crate::kernels::qwen4::GdnDeferredTreeOutcome::Ready(r) => r,
+            crate::kernels::qwen4::GdnDeferredTreeOutcome::Unsupported(s) => {
+                if took_donated {
+                    self.caches[i].recurrent = Some(s);
+                }
+                return Err(Error::from_reason(
+                    "Qwen4 Metal gdn_verify_tree_deferred declined",
+                ));
+            }
+        };
 
-        let t = views.tree_len as i64;
-        let qkv_2d = projections.qkv.reshape(&[t, width])?;
+        if took_donated {
+            // Immediately install settled `recurrent` and clear
+            // `metal_pending_gdn[i]` ONLY when this layer actually donated
+            // in-place, so a donated state can never double-fold on retry/abort
+            // and `verify_tree_metal_inner` detects mutation on failure while
+            // shared (e.g. prefix-snapshot) or unevaluated states keep their
+            // pre-wave caches and replay tape intact.
+            self.caches[i].recurrent = Some(res.state_out.clone());
+            if let Some(slot) = self.metal_pending_gdn.get_mut(i) {
+                *slot = None;
+            }
+        }
+        let settled_conv = res.conv_out.reshape(&[hist_len, width])?;
+        if took_donated {
+            self.caches[i].conv = Some(settled_conv.clone());
+            self.caches[i].conv_origin = None;
+        }
         let tape = GdnVerifyTape::Deferred {
             settled_state: res.state_out,
-            settled_conv: res.conv_out.reshape(&[hist_len, width])?,
+            settled_conv,
             settled_conv_origin: None,
             qkv: qkv_2d,
             k: res.k_tape,
@@ -1600,8 +1701,6 @@ impl Decoder {
         let rope_dims = self.config.rope_dims();
         let rope_theta = self.config.rope_theta() as f32;
         let rms_norm_eps = self.config.rms_norm_eps as f32;
-        let p = format!("layers.{i}.self_attn");
-        let g = format!("blk.{i}");
         let ratio = hoisted.ratio;
         let topk = hoisted.topk;
         let t = tree_positions.len();
@@ -1634,20 +1733,8 @@ impl Decoder {
                 .reshape(&[1, t as i64, kh, hd])?
                 .transpose(Some(&[0, 2, 1, 3]))?;
 
-            let q_normed = self.norm(
-                &q_pre,
-                &format!("{p}.q_norm.weight"),
-                &format!("{g}.attn_q_norm.weight"),
-                head_dim,
-                true,
-            )?;
-            let k_normed = self.norm(
-                &k_pre,
-                &format!("{p}.k_norm.weight"),
-                &format!("{g}.attn_k_norm.weight"),
-                head_dim,
-                true,
-            )?;
+            let q_normed = self.qsa_norm_q(&q_pre, i)?;
+            let k_normed = self.qsa_norm_k(&k_pre, i)?;
             let q_all = self.apply_rotary_explicit(&q_normed, tree_positions.to_vec(), false)?;
             let k_all = self.apply_rotary_explicit(&k_normed, tree_positions.to_vec(), false)?;
 
@@ -1713,13 +1800,7 @@ impl Decoder {
                     .iq
                     .reshape(&[1, t as i64, ih, id])?
                     .transpose(Some(&[0, 2, 1, 3]))?;
-                let iq_norm = self.norm(
-                    &iq_4d,
-                    &format!("{p}.indexer.q_layernorm.weight"),
-                    &format!("{g}.indexer.q_norm.weight"),
-                    indexer_head_dim,
-                    true,
-                )?;
+                let iq_norm = self.qsa_norm_iq(&iq_4d, i)?;
                 self.apply_rotary_explicit(&iq_norm, tree_positions.to_vec(), false)?
                     .transpose(Some(&[0, 2, 1, 3]))?
                     .reshape(&[t as i64, ih, id])?
@@ -1889,10 +1970,16 @@ impl Decoder {
                 let mut ik_pool_opt: Option<MxArray> = None;
                 let fused_keys =
                     if metal_fast_ok && k_new > 0 && ik_rows.dtype()? == DType::BFloat16 {
-                        let k_norm_w = self.dense(
-                            &format!("{p}.indexer.k_layernorm.weight"),
-                            &format!("{g}.indexer.k_norm.weight"),
-                        )?;
+                        let k_norm_w = if let Some(key) =
+                            self.qsa_keys_for(i).map(|k| Arc::clone(&k.ik_norm))
+                        {
+                            self.dense_by_key(&key)?
+                        } else {
+                            self.dense(
+                                &format!("layers.{i}.self_attn.indexer.k_layernorm.weight"),
+                                &format!("blk.{i}.indexer.k_norm.weight"),
+                            )?
+                        };
                         let weight_offset = if self.gguf() { 0.0 } else { 1.0 };
                         let direct = if tail_len == 0 {
                             crate::kernels::qwen4::metal::block_indexer_k_pool_store(
@@ -1999,13 +2086,7 @@ impl Decoder {
                         .astype(DType::Float32)?
                         .mean(Some(&[1]), Some(false))?
                         .astype(dtype)?;
-                    let normed = self.norm(
-                        &pooled,
-                        &format!("{p}.indexer.k_layernorm.weight"),
-                        &format!("{g}.indexer.k_norm.weight"),
-                        indexer_head_dim,
-                        true,
-                    )?;
+                    let normed = self.qsa_norm_ik(&pooled, i)?;
                     self.apply_rotary_explicit(
                         &normed.reshape(&[1, 1, k_new as i64, id])?,
                         r3.block_positions.clone(),
@@ -2222,7 +2303,7 @@ impl Decoder {
     pub fn commit_tree_metal_with_flush(
         &mut self,
         seq: SeqId,
-        ticket: MetalTreeVerifyTicket,
+        mut ticket: MetalTreeVerifyTicket,
         keep_nodes: &[usize],
         is_contiguous_prefix: bool,
         defer_flush: bool,
@@ -2253,9 +2334,37 @@ impl Decoder {
         }
 
         // Wait for verify output if still async before mutating KV pool pages.
-        if !unsafe { mlx_sys::mlx_array_is_available(ticket.logits.as_raw_ptr()) } {
-            MxArray::eval_arrays_with_context(&[&ticket.logits], "qwen4::tree_commit_wait")?;
+        if !unsafe { mlx_sys::mlx_array_is_available(ticket.logits.as_raw_ptr()) }
+            && let Err(err) =
+                MxArray::eval_arrays_with_context(&[&ticket.logits], "qwen4::tree_commit_wait")
+        {
+            if ticket.gdn_in_place_mutated {
+                let sync_res =
+                    crate::transformer::paged_kv_cache_adapter::synchronize_gpu_streams_checked(
+                        "qwen4::tree_commit_wait::sync",
+                    );
+                if sync_res.is_err() {
+                    crate::transformer::paged_kv_cache_adapter::drain_gpu_streams_best_effort(
+                        "qwen4::tree_commit_wait::drain",
+                    );
+                }
+                self.clear_active_gdn_caches();
+                let reason = match sync_res {
+                    Err(sync_err) => format!(
+                        "commit_tree_metal failed GPU verify completion after in-place GDN mutation: {} (GPU sync: {})",
+                        err.reason, sync_err.reason
+                    ),
+                    Ok(()) => format!(
+                        "commit_tree_metal failed GPU verify completion after in-place GDN mutation: {}",
+                        err.reason
+                    ),
+                };
+                self.mark_tree_commit_failed(seq, reason);
+            }
+            return Err(err);
         }
+
+        self.ensure_mutated_tree_gpu_completed(seq, &mut ticket, "qwen4::tree_commit_wait::sync")?;
 
         // 1. Paged KV compaction (when branched) + rollback of rejected slots.
         {
@@ -2504,10 +2613,16 @@ impl Decoder {
                             .as_ref()
                             .and_then(|a| a.index_pool_array(layer).ok());
                         if let Some(plane) = plane_opt {
-                            let k_norm_w = self.dense(
-                                &format!("layers.{i}.self_attn.indexer.k_layernorm.weight"),
-                                &format!("blk.{i}.indexer.k_norm.weight"),
-                            )?;
+                            let k_norm_w = if let Some(key) =
+                                self.qsa_keys_for(i).map(|k| Arc::clone(&k.ik_norm))
+                            {
+                                self.dense_by_key(&key)?
+                            } else {
+                                self.dense(
+                                    &format!("layers.{i}.self_attn.indexer.k_layernorm.weight"),
+                                    &format!("blk.{i}.indexer.k_norm.weight"),
+                                )?
+                            };
                             let direct_res = if pre_tail_len == 0 {
                                 crate::kernels::qwen4::metal::block_indexer_k_pool_store(
                                     &qsa.ik_rows,
@@ -2647,8 +2762,6 @@ impl Decoder {
                             )? {
                             fused_keys
                         } else {
-                            let p = format!("layers.{i}.self_attn");
-                            let g = format!("blk.{i}");
                             let pooled = raw
                                 .slice_axis(0, 0, used as i64)?
                                 .reshape(&[
@@ -2659,13 +2772,7 @@ impl Decoder {
                                 .astype(DType::Float32)?
                                 .mean(Some(&[1]), Some(false))?
                                 .astype(dtype)?;
-                            let normed = self.norm(
-                                &pooled,
-                                &format!("{p}.indexer.k_layernorm.weight"),
-                                &format!("{g}.indexer.k_norm.weight"),
-                                indexer_head_dim,
-                                true,
-                            )?;
+                            let normed = self.qsa_norm_ik(&pooled, i)?;
                             let mut rot_blocks = Vec::with_capacity(new_blocks);
                             for b in 0..new_blocks {
                                 let row = normed.slice_axis(0, b as i64, b as i64 + 1)?;
@@ -2723,7 +2830,8 @@ impl Decoder {
         {
             self.pending_tree_commit_flush.extend(flush_arrays);
             self.has_deferred_tree_commit_pool_writes = true;
-            self.pending_tree_commit_seq = Some(seq);
+            self.record_pending_tree_commit_pool_fault_epoch();
+            self.record_pending_tree_commit_seqs(&[seq]);
         } else {
             // Flush PLE conv updates, index pool writes, and any KV compaction writes
             // in ONE barrier (no extra CPU sync or redundant pool-write barrier on Metal!).
@@ -2734,6 +2842,8 @@ impl Decoder {
                     crate::transformer::paged_kv_cache_adapter::PagedKVCacheAdapter::pending_pool_write_arrays_for_eval,
                 )
                 .unwrap_or_default();
+            let had_pool_writes =
+                self.has_deferred_tree_commit_pool_writes || !pool_writes.is_empty();
             let cap = self.pending_tree_commit_flush.len() + flush_arrays.len() + pool_writes.len();
             let mut all_refs: Vec<&MxArray> = Vec::with_capacity(cap);
             let mut seen: std::collections::HashSet<usize> =
@@ -2748,7 +2858,8 @@ impl Decoder {
                     all_refs.push(a);
                 }
             }
-            if !all_refs.is_empty() {
+            let submitted_any = !all_refs.is_empty();
+            if submitted_any {
                 MxArray::flush_graph_barrier_with_context(
                     &all_refs,
                     "qwen4::decoder::tree_commit",
@@ -2756,7 +2867,13 @@ impl Decoder {
             }
             self.pending_tree_commit_flush.clear();
             self.has_deferred_tree_commit_pool_writes = false;
-            self.pending_tree_commit_seq = None;
+            if had_pool_writes {
+                self.has_submitted_tree_commit_pool_writes = true;
+                self.record_pending_tree_commit_pool_fault_epoch();
+            }
+            if submitted_any || had_pool_writes {
+                self.record_pending_tree_commit_seqs(&[seq]);
+            }
             if let Some(adapter) = self.paged.as_mut() {
                 adapter.mark_pending_pool_writes_submitted();
             }
@@ -2799,11 +2916,33 @@ impl Decoder {
         keep_nodes: &[usize],
         is_contiguous_prefix: bool,
     ) -> Result<Option<TappedRows>> {
+        let gdn_in_place_mutated = ticket.gdn_in_place_mutated;
+        let was_quarantined = self.failed_tree_commit_seqs.contains_key(&seq);
         match self.commit_tree_metal_with_flush(seq, ticket, keep_nodes, is_contiguous_prefix, true)
         {
             Ok(taps) => Ok(taps),
             Err(err) => {
-                crate::array::synchronize();
+                // If `commit_tree_metal_with_flush` already checked/drained GPU
+                // streams, cleared active GDN caches, and quarantined `seq`
+                // (via `tree_commit_wait` or `ensure_mutated_tree_gpu_completed`),
+                // avoid double-synchronizing or overwriting the quarantine reason.
+                let newly_quarantined = gdn_in_place_mutated
+                    && !was_quarantined
+                    && self.failed_tree_commit_seqs.contains_key(&seq);
+                let sync_res = if newly_quarantined {
+                    Ok(())
+                } else {
+                    let res =
+                        crate::transformer::paged_kv_cache_adapter::synchronize_gpu_streams_checked(
+                            "qwen4::decoder::commit_tree_metal_rollback",
+                        );
+                    if res.is_err() {
+                        crate::transformer::paged_kv_cache_adapter::drain_gpu_streams_best_effort(
+                            "qwen4::decoder::commit_tree_metal_rollback_drain",
+                        );
+                    }
+                    res
+                };
                 self.discard_pending_tree_commit();
                 if let Some(adapter) = self.paged.as_mut() {
                     adapter.discard_pending_pool_writes();
@@ -2813,17 +2952,140 @@ impl Decoder {
                         let _ = adapter.rollback_last_tokens(tree_len as u32);
                     }
                 }
+                if gdn_in_place_mutated && !newly_quarantined {
+                    self.clear_active_gdn_caches();
+                    let reason = match sync_res {
+                        Err(sync_err) => format!(
+                            "commit_tree_metal_deferred failed after in-place GDN mutation: {} (GPU sync: {})",
+                            err.reason, sync_err.reason
+                        ),
+                        Ok(()) => format!(
+                            "commit_tree_metal_deferred failed after in-place GDN mutation: {}",
+                            err.reason
+                        ),
+                    };
+                    self.mark_tree_commit_failed(seq, reason);
+                }
                 Err(err)
             }
         }
     }
 
-    /// Abort an uncommitted Metal solo verify-tree pass for `seq`, syncing the
-    /// GPU, discarding any owned pending tree commit and dirty pool writes, and
-    /// rolling back `tree_len` recorded tokens.
-    pub(super) fn abort_tree_metal(&mut self, seq: SeqId, tree_len: usize) {
-        crate::array::synchronize();
-        if self.pending_tree_commit_owner() == Some(seq) {
+    #[cfg(any(test, feature = "test-hooks"))]
+    pub fn commit_tree_metal_deferred_for_test(
+        &mut self,
+        seq: SeqId,
+        anchor_pos: usize,
+        tree_len: usize,
+        ticket: MetalTreeVerifyTicket,
+        keep_nodes: &[usize],
+        is_contiguous_prefix: bool,
+    ) -> Result<Option<TappedRows>> {
+        self.commit_tree_metal_deferred(
+            seq,
+            anchor_pos,
+            tree_len,
+            ticket,
+            keep_nodes,
+            is_contiguous_prefix,
+        )
+    }
+
+    /// Verify checked GPU stream completion after a verify-tree wave that
+    /// mutated GDN state in-place (`ticket.gdn_in_place_mutated == true`).
+    ///
+    /// MLX's `array::wait()` skips `error_.check()` when Metal's completion
+    /// handler already signaled the output event, so an earlier command buffer
+    /// (carrying the in-place GDN fold) can fault without `eval` or readback
+    /// surfacing an error. Tracks completion on `ticket.gdn_gpu_completed` so
+    /// steady-state solo tree verify + commit runs checked completion ONCE
+    /// (during readback in `verify_metal_tree_*_exec`) instead of submitting a
+    /// redundant blocking Metal `synchronize()` during `commit_tree_metal_with_flush`,
+    /// while direct `verify_tree_metal` -> `commit_tree_metal` callers whose
+    /// ticket has not yet been checked still fail closed.
+    pub(super) fn ensure_mutated_tree_gpu_completed(
+        &mut self,
+        seq: SeqId,
+        ticket: &mut MetalTreeVerifyTicket,
+        context: &str,
+    ) -> Result<()> {
+        if !ticket.gdn_in_place_mutated || ticket.gdn_gpu_completed {
+            return Ok(());
+        }
+        #[cfg(any(test, feature = "test-hooks"))]
+        TEST_MUTATED_TREE_GPU_SYNC_COUNT.with(|c| c.set(c.get() + 1));
+        let sync_res =
+            crate::transformer::paged_kv_cache_adapter::synchronize_gpu_streams_checked(context);
+        let faulted = self
+            .paged
+            .as_ref()
+            .is_some_and(|adapter| adapter.gpu_sync_fault_epoch() != ticket.start_fault_epoch);
+        if sync_res.is_err() || faulted {
+            if sync_res.is_err() {
+                crate::transformer::paged_kv_cache_adapter::drain_gpu_streams_best_effort(
+                    "qwen4::tree_mutated_gpu_drain",
+                );
+            }
+            self.clear_active_gdn_caches();
+            let reason = match sync_res {
+                Err(sync_err) => format!(
+                    "{context}: GPU completion failed after in-place GDN mutation: {}",
+                    sync_err.reason
+                ),
+                Ok(()) => format!(
+                    "{context}: paged KV adapter hit a GPU sync fault after in-place GDN mutation"
+                ),
+            };
+            self.mark_tree_commit_failed(seq, reason.clone());
+            return Err(Error::from_reason(reason));
+        }
+        ticket.gdn_gpu_completed = true;
+        Ok(())
+    }
+
+    /// Abort an uncommitted Metal solo verify-tree pass for `seq`, verifying
+    /// GPU stream completion, discarding any owned pending tree commit and
+    /// dirty pool writes, and rolling back `tree_len` recorded tokens.
+    ///
+    /// When `gdn_in_place_mutated` is `true` and either `verify_error` is
+    /// `Some(_)` (post-verify eval/readback/walk error) or checked GPU stream
+    /// synchronization fails (or the paged adapter latched a GPU sync fault),
+    /// clears all active GDN caches / pending replay tapes and quarantines
+    /// `seq` via `mark_tree_commit_failed`.
+    ///
+    /// When `verify_error` is `None` and GPU completion succeeds (clean abort
+    /// after a healthy in-place fold), preserves the valid settled GDN state
+    /// with zero double-fold.
+    pub(super) fn abort_tree_metal_checked(
+        &mut self,
+        seq: SeqId,
+        tree_len: usize,
+        gdn_in_place_mutated: bool,
+        start_fault_epoch: Option<u64>,
+        verify_error: Option<&str>,
+    ) {
+        let sync_res = crate::transformer::paged_kv_cache_adapter::synchronize_gpu_streams_checked(
+            "qwen4::decoder::abort_tree_metal",
+        );
+        if sync_res.is_err() {
+            crate::transformer::paged_kv_cache_adapter::drain_gpu_streams_best_effort(
+                "qwen4::decoder::abort_tree_metal_drain",
+            );
+        }
+        let gpu_sync_faulted = self
+            .paged
+            .as_ref()
+            .is_some_and(|adapter| match start_fault_epoch {
+                Some(epoch) => adapter.gpu_sync_fault_epoch() != epoch,
+                None => adapter.is_gpu_sync_faulted(),
+            });
+        if gdn_in_place_mutated && (verify_error.is_some() || sync_res.is_err() || gpu_sync_faulted)
+        {
+            self.clear_active_gdn_caches();
+            let reason = format_abort_gdn_failure_reason(verify_error, &sync_res, gpu_sync_faulted);
+            self.mark_tree_commit_failed(seq, reason);
+        }
+        if self.pending_tree_commit_only_owner(seq) {
             self.discard_pending_tree_commit();
         }
         if let Some(adapter) = self.paged.as_mut() {
@@ -2832,6 +3094,42 @@ impl Decoder {
                 let _ = adapter.rollback_last_tokens(tree_len as u32);
             }
         }
+    }
+
+    #[cfg(any(test, feature = "test-hooks"))]
+    pub fn abort_tree_metal_for_test(
+        &mut self,
+        seq: SeqId,
+        tree_len: usize,
+        gdn_in_place_mutated: bool,
+        verify_error: Option<&str>,
+    ) {
+        self.abort_tree_metal_checked(seq, tree_len, gdn_in_place_mutated, None, verify_error);
+    }
+}
+
+pub(super) fn format_abort_gdn_failure_reason(
+    verify_error: Option<&str>,
+    sync_res: &Result<()>,
+    gpu_sync_faulted: bool,
+) -> String {
+    match (verify_error, sync_res) {
+        (Some(verr), Err(sync_err)) => format!(
+            "abort_tree_metal after in-place GDN mutation: {verr} (GPU sync: {})",
+            sync_err.reason
+        ),
+        (Some(verr), Ok(())) => {
+            format!("abort_tree_metal after failed verify with in-place GDN mutation: {verr}")
+        }
+        (None, Err(sync_err)) => format!(
+            "abort_tree_metal GPU sync failed after in-place GDN mutation: {}",
+            sync_err.reason
+        ),
+        (None, Ok(())) if gpu_sync_faulted => {
+            "abort_tree_metal observed paged KV GPU sync fault after in-place GDN mutation"
+                .to_string()
+        }
+        (None, Ok(())) => "abort_tree_metal failed after in-place GDN mutation".to_string(),
     }
 }
 
@@ -2943,15 +3241,13 @@ fn propose_solo_tree_metal_fused(
     // already latched a GPU sync fault while this deferred commit had dirty
     // pool writes.
     let post_eval_err = if decoder.has_pending_tree_commit() {
-        if let Err(err) = crate::transformer::paged_kv_cache_adapter::synchronize_gpu_streams_checked(
-            "qwen4::solo_tree_propose_fused::sync",
-        ) {
-            Some(err)
-        } else if decoder.has_deferred_tree_commit_pool_writes
-            && decoder.paged.as_ref().is_some_and(
-                crate::transformer::paged_kv_cache_adapter::PagedKVCacheAdapter::is_gpu_sync_faulted,
+        if let Err(err) =
+            crate::transformer::paged_kv_cache_adapter::synchronize_gpu_streams_checked(
+                "qwen4::solo_tree_propose_fused::sync",
             )
         {
+            Some(err)
+        } else if decoder.has_new_tree_commit_pool_fault() {
             Some(Error::from_reason(
                 "paged KV adapter hit a GPU sync fault before solo tree propose commit",
             ))
@@ -2962,19 +3258,25 @@ fn propose_solo_tree_metal_fused(
         None
     };
     if let Some(err) = post_eval_err {
-        let owner = decoder.pending_tree_commit_owner().unwrap_or(seq);
+        let owners = decoder.pending_tree_commit_owners().to_vec();
         context.restore_pre_propose_handles();
         crate::array::synchronize();
         if let Some(adapter) = decoder.paged.as_mut() {
             adapter.discard_pending_pool_writes();
         }
         decoder.discard_pending_tree_commit();
-        decoder.mark_tree_commit_failed(owner, err.reason.clone());
+        if owners.is_empty() {
+            decoder.mark_tree_commit_failed(seq, err.reason.clone());
+        } else {
+            for owner in owners {
+                decoder.mark_tree_commit_failed(owner, err.reason.clone());
+            }
+        }
         return Err(err);
     }
-    // Clear deferred tree-commit state and mark pool writes submitted ONLY
+    // Clear pending tree-commit state and mark pool writes submitted ONLY
     // after both the fused eval AND checked GPU stream sync returned `Ok(())`.
-    decoder.clear_pending_tree_commit_submitted();
+    decoder.clear_pending_tree_commit_confirmed();
     let lattice = match draft.lattice_from_arrays(&cands, &scores, draft_slots) {
         Ok(lattice) => {
             context.clear_pre_propose_handles();
@@ -3034,7 +3336,7 @@ fn verify_metal_tree_greedy_exec(
     let tree_len = tree.len();
     let use_fused_greedy = suppressed_open_token.is_none() && decoder.supports_lm_head_greedy();
     let t_verify = Instant::now();
-    let (argmax_arr, ticket) = if use_fused_greedy {
+    let (argmax_arr, mut ticket) = if use_fused_greedy {
         decoder.verify_tree_metal_inner(
             seq,
             tree,
@@ -3084,15 +3386,30 @@ fn verify_metal_tree_greedy_exec(
     })() {
         Ok(ids) => ids,
         Err(err) => {
-            crate::array::synchronize();
-            if let Some(adapter) = decoder.paged.as_mut()
-                && adapter.activate_request(seq).is_ok()
-            {
-                let _ = adapter.rollback_last_tokens(tree_len as u32);
-            }
+            decoder.abort_tree_metal_checked(
+                seq,
+                tree_len,
+                ticket.gdn_in_place_mutated,
+                Some(ticket.start_fault_epoch),
+                Some(&err.reason),
+            );
             return Err(err);
         }
     };
+    if let Err(err) = decoder.ensure_mutated_tree_gpu_completed(
+        seq,
+        &mut ticket,
+        "qwen4::tree_verify_readback::sync",
+    ) {
+        decoder.abort_tree_metal_checked(
+            seq,
+            tree_len,
+            true,
+            Some(ticket.start_fault_epoch),
+            Some(&err.reason),
+        );
+        return Err(err);
+    }
     Ok((target_argmax, ticket, t_verify.elapsed()))
 }
 
@@ -3112,7 +3429,7 @@ fn verify_metal_tree_sampled_exec(
     let views = metal_tree_device_views(&sampled_tree.tree)?;
     let tree_len = sampled_tree.tree.len();
     let t_verify = Instant::now();
-    let (drawn_arr, ticket) = decoder.verify_tree_metal_inner(
+    let (drawn_arr, mut ticket) = decoder.verify_tree_metal_inner(
         seq,
         &sampled_tree.tree,
         &views,
@@ -3142,15 +3459,30 @@ fn verify_metal_tree_sampled_exec(
     })() {
         Ok(ids) => ids,
         Err(err) => {
-            crate::array::synchronize();
-            if let Some(adapter) = decoder.paged.as_mut()
-                && adapter.activate_request(seq).is_ok()
-            {
-                let _ = adapter.rollback_last_tokens(tree_len as u32);
-            }
+            decoder.abort_tree_metal_checked(
+                seq,
+                tree_len,
+                ticket.gdn_in_place_mutated,
+                Some(ticket.start_fault_epoch),
+                Some(&err.reason),
+            );
             return Err(err);
         }
     };
+    if let Err(err) = decoder.ensure_mutated_tree_gpu_completed(
+        seq,
+        &mut ticket,
+        "qwen4::tree_verify_readback::sync",
+    ) {
+        decoder.abort_tree_metal_checked(
+            seq,
+            tree_len,
+            true,
+            Some(ticket.start_fault_epoch),
+            Some(&err.reason),
+        );
+        return Err(err);
+    }
     Ok((drawn_tokens, ticket, t_verify.elapsed()))
 }
 
@@ -3764,7 +4096,13 @@ impl DraftStepper<'_> {
         ) {
             Ok(pair) => pair,
             Err(err) => {
-                self.decoder.abort_tree_metal(self.seq, tree_len);
+                self.decoder.abort_tree_metal_checked(
+                    self.seq,
+                    tree_len,
+                    ticket.gdn_in_place_mutated,
+                    Some(ticket.start_fault_epoch),
+                    Some(&err.reason),
+                );
                 return Err(err);
             }
         };
@@ -3818,7 +4156,13 @@ impl DraftStepper<'_> {
             ));
         };
         if accepted_nodes.is_empty() {
-            self.decoder.abort_tree_metal(self.seq, tree_len);
+            self.decoder.abort_tree_metal_checked(
+                self.seq,
+                tree_len,
+                ticket.gdn_in_place_mutated,
+                Some(ticket.start_fault_epoch),
+                None,
+            );
             return Ok(());
         }
         if !is_contiguous_prefix {
@@ -3901,10 +4245,11 @@ impl Inner {
             if req.params.mtp_depth < min_tree_depth || !slot.is_drafting(req.seq_id) {
                 return None;
             }
-            if slot
-                .lanes
-                .get(&req.seq_id)
-                .is_some_and(|l| l.open_tree.is_some())
+            if slot.pending_multi_lane_tree_metal.is_some()
+                || slot
+                    .lanes
+                    .get(&req.seq_id)
+                    .is_some_and(|l| l.open_tree.is_some())
             {
                 return None;
             }
@@ -3915,12 +4260,34 @@ impl Inner {
             Some((Arc::clone(&slot.model), draft_slots))
         })();
         let Some((model, draft_slots)) = precondition else {
-            self.decoder
-                .flush_pending_tree_commit("qwen4::decoder::solo_tree_fallback")?;
+            if self.decoder.has_pending_tree_commit()
+                && !self.decoder.pending_tree_commit_only_owner(req.seq_id)
+            {
+                self.confirm_pending_tree_commit_for_peer(
+                    Some(req.seq_id),
+                    "qwen4::decoder::solo_tree_fallback",
+                )?;
+            } else {
+                self.decoder
+                    .flush_pending_tree_commit("qwen4::decoder::solo_tree_fallback")?;
+            }
             return Ok(None);
         };
 
         self.decoder.check_tree_commit_failed(req.seq_id)?;
+        // Confirm any peer-owned pending Metal tree commit (e.g. paused prior
+        // multi-lane owners) BEFORE constructing this solo proposal so a prior
+        // peer's GPU fault quarantines its owners without failing an innocent
+        // healthy solo turn; preserve the zero-sync fused CB #1 path whenever
+        // `req.seq_id` is the sole owner!
+        if self.decoder.has_pending_tree_commit()
+            && !self.decoder.pending_tree_commit_only_owner(req.seq_id)
+        {
+            self.confirm_pending_tree_commit_for_peer(
+                Some(req.seq_id),
+                "qwen4::decoder::solo_tree_entry",
+            )?;
+        }
         let fixed_max_nodes = metal_tree_fixed_max_nodes();
         let lookup_enabled = metal_tree_lookup_enabled();
 
@@ -3936,6 +4303,7 @@ impl Inner {
             return Ok(None);
         }
 
+        let seq_salt = self.resolved_seq_cache_salt(req.seq_id, Some(req.params.cache_salt));
         let mut follow_dirty = false;
         let lookup = {
             let slot = self
@@ -3970,6 +4338,13 @@ impl Inner {
                     .flush_pending_tree_commit("qwen4::decoder::tree_commit_rollback")?;
                 return Ok(None);
             }
+            if lookup_enabled {
+                slot.adopt_matching_idle_lookup(req.seq_id, req.token_history, seq_salt);
+            }
+            let lane = slot
+                .lanes
+                .get_mut(&req.seq_id)
+                .ok_or_else(|| Error::from_reason("Qwen4 solo tree lost draft lane"))?;
             if lookup_enabled {
                 lane.lookup_index.sync_history(req.token_history);
             }
@@ -4048,7 +4423,7 @@ impl Inner {
                         primary_cap,
                         Some(lookup.eff_max_depth),
                         false,
-                        &lane.verify_budget,
+                        &slot.verify_budget,
                         &lane.lookup_acceptance,
                         cost,
                     )
@@ -4061,7 +4436,7 @@ impl Inner {
                         primary_cap,
                         Some(lookup.eff_max_depth),
                         false,
-                        &lane.verify_budget,
+                        &slot.verify_budget,
                         &lane.lookup_acceptance,
                     )
                 }
@@ -4090,7 +4465,7 @@ impl Inner {
                                     c_cap,
                                     Some(lookup.eff_max_depth),
                                     false,
-                                    &lane.verify_budget,
+                                    &slot.verify_budget,
                                     &lane.lookup_acceptance,
                                     cost,
                                 )
@@ -4103,7 +4478,7 @@ impl Inner {
                                     c_cap,
                                     Some(lookup.eff_max_depth),
                                     false,
-                                    &lane.verify_budget,
+                                    &slot.verify_budget,
                                     &lane.lookup_acceptance,
                                 )
                             }
@@ -4133,24 +4508,36 @@ impl Inner {
             )?;
             let verify_ms = verify_elapsed.as_secs_f64() * 1e3;
 
-            let slot = self
-                .draft
-                .as_mut()
-                .ok_or_else(|| Error::from_reason("Qwen4 solo tree lost draft slot"))?;
+            let Some(slot) = self.draft.as_mut() else {
+                self.decoder.abort_tree_metal_checked(
+                    req.seq_id,
+                    tree_len,
+                    ticket.gdn_in_place_mutated,
+                    Some(ticket.start_fault_epoch),
+                    Some("Qwen4 solo tree lost draft slot"),
+                );
+                return Err(Error::from_reason("Qwen4 solo tree lost draft slot"));
+            };
             if tree_len <= super::cost_model::MAX_WAVE_ROWS {
                 slot.cost_model
                     .observe_verify_ctx(1, tree_len, verify_ms, anchor_pos);
             }
-            let lane = slot
-                .lanes
-                .get_mut(&req.seq_id)
-                .ok_or_else(|| Error::from_reason("Qwen4 solo tree lost draft lane"))?;
+            let Some(lane) = slot.lanes.get_mut(&req.seq_id) else {
+                self.decoder.abort_tree_metal_checked(
+                    req.seq_id,
+                    tree_len,
+                    ticket.gdn_in_place_mutated,
+                    Some(ticket.start_fault_epoch),
+                    Some("Qwen4 solo tree lost draft lane"),
+                );
+                return Err(Error::from_reason("Qwen4 solo tree lost draft lane"));
+            };
             let (walk, _lookup_accepted) = finalize_tree_greedy_walk(
                 &tree,
                 &target_argmax,
                 &lookup,
                 TreeLookupSource::Lattice(&lattice),
-                &mut lane.verify_budget,
+                &mut slot.verify_budget,
                 &mut lane.lookup_acceptance,
             );
             let draft_count = tree.depth.iter().copied().max().unwrap_or(0).max(0) as usize;
@@ -4206,7 +4593,7 @@ impl Inner {
                 &lookup,
                 primary_cap,
                 temp_f32,
-                &lane.verify_budget,
+                &slot.verify_budget,
                 &lane.lookup_acceptance,
                 primary_cost_opt,
                 &sampled_chain_rates,
@@ -4233,7 +4620,7 @@ impl Inner {
                         &lookup,
                         effective_cap.min(fallback_cap),
                         temp_f32,
-                        &lane.verify_budget,
+                        &slot.verify_budget,
                         &lane.lookup_acceptance,
                         cost_opt,
                         &sampled_chain_rates,
@@ -4269,7 +4656,7 @@ impl Inner {
                 &lookup,
                 planned_nodes,
                 temp_f32,
-                &lane.verify_budget,
+                &slot.verify_budget,
                 &lane.lookup_acceptance,
                 &sampled_chain_rates,
                 req.rng,
@@ -4295,7 +4682,7 @@ impl Inner {
         )?;
         let verify_ms = verify_elapsed.as_secs_f64() * 1e3;
 
-        let walk_res = {
+        let walk_res = (|| -> Result<_> {
             let slot = self
                 .draft
                 .as_mut()
@@ -4314,19 +4701,20 @@ impl Inner {
                 req.stop_tokens,
                 &lookup,
                 &lattice,
-                &mut lane.verify_budget,
+                &mut slot.verify_budget,
                 &mut lane.lookup_acceptance,
             )
-        };
+        })();
         let (walked, _lookup_accepted) = match walk_res {
             Ok(pair) => pair,
             Err(err) => {
-                crate::array::synchronize();
-                if let Some(adapter) = self.decoder.paged.as_mut()
-                    && adapter.activate_request(req.seq_id).is_ok()
-                {
-                    let _ = adapter.rollback_last_tokens(tree_len as u32);
-                }
+                self.decoder.abort_tree_metal_checked(
+                    req.seq_id,
+                    tree_len,
+                    ticket.gdn_in_place_mutated,
+                    Some(ticket.start_fault_epoch),
+                    Some(&err.reason),
+                );
                 return Err(err);
             }
         };
@@ -4349,11 +4737,13 @@ impl Inner {
                 ticket,
             });
         } else {
-            if let Some(adapter) = self.decoder.paged.as_mut()
-                && adapter.activate_request(req.seq_id).is_ok()
-            {
-                let _ = adapter.rollback_last_tokens(tree_len as u32);
-            }
+            self.decoder.abort_tree_metal_checked(
+                req.seq_id,
+                tree_len,
+                ticket.gdn_in_place_mutated,
+                Some(ticket.start_fault_epoch),
+                Some("Qwen4 solo tree lost draft lane"),
+            );
             return Err(Error::from_reason("Qwen4 solo tree lost draft lane"));
         }
 
@@ -4388,7 +4778,10 @@ impl Inner {
                     "Qwen4 scheduled solo tree commit without open verify tree for seq {seq}"
                 ))
             })?;
-        self.activate_paged_seq(seq)?;
+        if let Err(err) = self.activate_paged_seq(seq) {
+            self.abort_open_metal_solo_tree(seq, open, Some(&err.reason));
+            return Err(err);
+        }
         let accepted_taps = self.decoder.commit_tree_metal_deferred(
             seq,
             open.anchor_pos,
@@ -4399,6 +4792,9 @@ impl Inner {
         )?;
         if let Some(slot) = self.draft.as_mut() {
             let keep_window = ring_rows(&slot.model);
+            let model = Arc::clone(&slot.model);
+            let expected_taps = model.config.target_layers.len();
+            let history = self.decoder.history.as_slice();
             if let Some(lane) = slot.lanes.get_mut(&seq) {
                 lane.pre_propose_rollback = None;
                 lane.context.clear_pre_propose_handles();
@@ -4408,10 +4804,131 @@ impl Inner {
                 if !emitted_tokens.is_empty() && metal_tree_lookup_enabled() {
                     lane.lookup_index.append(emitted_tokens);
                 }
+                // Track D3-C Stage-A eager DFlash2 context append: enqueue
+                // `follow_history_lazy` + async flush of draft context arrays
+                // BEFORE returning so GPU overlaps CPU detokenization/emit
+                // while keeping `pending_tree_commit_flush` (target PLE/QSA/KV)
+                // deferred cleanly into CB #1. Keep rollback + `pending_taps`
+                // intact on any error so already-committed target turns never fail.
+                let ctx_len = usize::try_from(lane.context.logical_len()).ok();
+                if lane.active_turn
+                    && lane.pending_taps.len() == 1
+                    && let Some(base) = ctx_len
+                    && base < history.len()
+                    && lane.context.token_history() == &history[..base]
+                    && lane.pending_taps[0].first == base
+                    && lane.pending_taps[0].rows().ok() == Some(history.len() - base)
+                    && lane.pending_taps[0].hidden.len() == expected_taps
+                    && expected_taps > 0
+                    && model
+                        .validate_context_for_append(&lane.context, history.len() - base)
+                        .is_ok()
+                {
+                    let append_rows = history.len() - base;
+                    if let Ok(rb) = lane.context.snapshot_for_append_lazy(append_rows)
+                        && DFlash2ContextCache::materialize_append_rollbacks(
+                            &[&rb],
+                            "dflash2::snapshot_for_solo_commit_eager_append_metal",
+                        )
+                        .is_ok()
+                    {
+                        let eager_res = follow_history_lazy(
+                            &model,
+                            &mut lane.context,
+                            &lane.pending_taps,
+                            history,
+                        )
+                        .and_then(|()| {
+                            let mut draft_flush: Vec<&MxArray> = Vec::with_capacity(16);
+                            lane.context.collect_arrays(&mut draft_flush);
+                            super::tree_cuda::submit_eager_draft_flush_metal(&draft_flush)
+                        });
+                        match eager_res {
+                            Ok(()) => {
+                                lane.pending_taps.clear();
+                                lane.pre_propose_rollback = None;
+                                lane.context.clear_pre_propose_handles();
+                            }
+                            Err(err) => {
+                                tracing::warn!(
+                                    "Qwen4Exp draft: solo Metal eager commit append failed for seq {seq} ({err}); restoring rollback and keeping pending_taps"
+                                );
+                                if lane.context.restore_append_rollback(rb).is_err() {
+                                    lane.context.reset();
+                                }
+                            }
+                        }
+                    }
+                }
             }
         }
         let _ = open.anchor_pos;
         Ok(())
+    }
+
+    fn abort_open_metal_solo_tree(
+        &mut self,
+        seq: SeqId,
+        open: OpenMetalSoloTree,
+        verify_error: Option<&str>,
+    ) {
+        if self.active_seq == Some(seq) {
+            self.decoder.abort_tree_metal_checked(
+                seq,
+                open.tree_len,
+                open.ticket.gdn_in_place_mutated,
+                Some(open.ticket.start_fault_epoch),
+                verify_error,
+            );
+            return;
+        }
+        // `seq` is parked in `self.rows` (or already evicted): verify GPU
+        // completion and quarantine `seq`'s own parked GDN state without
+        // touching another active peer's caches on `self.decoder`.
+        let sync_res = crate::transformer::paged_kv_cache_adapter::synchronize_gpu_streams_checked(
+            "qwen4::decoder::abort_tree_metal",
+        );
+        if sync_res.is_err() {
+            crate::transformer::paged_kv_cache_adapter::drain_gpu_streams_best_effort(
+                "qwen4::decoder::abort_tree_metal_drain",
+            );
+        }
+        let gpu_sync_faulted =
+            self.decoder.paged.as_ref().is_some_and(|adapter| {
+                adapter.gpu_sync_fault_epoch() != open.ticket.start_fault_epoch
+            });
+        if open.ticket.gdn_in_place_mutated
+            && (verify_error.is_some() || sync_res.is_err() || gpu_sync_faulted)
+        {
+            if let Some(state) = self.rows.get_mut(&seq) {
+                for cache in &mut state.caches {
+                    cache.recurrent = None;
+                    cache.conv = None;
+                    cache.conv_origin = None;
+                }
+                state.metal_pending_gdn.fill(None);
+                state.cuda_pending_gdn.fill(None);
+            }
+            let reason = format_abort_gdn_failure_reason(verify_error, &sync_res, gpu_sync_faulted);
+            self.decoder.mark_tree_commit_failed(seq, reason);
+        }
+        if self.decoder.pending_tree_commit_only_owner(seq) {
+            self.decoder.discard_pending_tree_commit();
+        }
+        if let Some(adapter) = self.decoder.paged.as_mut() {
+            let prev_active = adapter.active_seq_id();
+            if self.active_seq.is_none() && prev_active == Some(seq) {
+                adapter.discard_pending_pool_writes();
+            }
+            if adapter.activate_request(seq).is_ok() {
+                let _ = adapter.rollback_last_tokens(open.tree_len as u32);
+            }
+            if let Some(prev) = prev_active
+                && prev != seq
+            {
+                let _ = adapter.activate_request(prev);
+            }
+        }
     }
 
     /// Abort and retract an **uncommitted** Metal solo verify-tree cycle for
@@ -4427,7 +4944,7 @@ impl Inner {
         else {
             return;
         };
-        self.decoder.abort_tree_metal(seq, open.tree_len);
+        self.abort_open_metal_solo_tree(seq, open, None);
     }
 }
 

@@ -554,10 +554,10 @@ fn store_async_ple_lookup_parity_and_stats_for_q8_0_and_iq4_nl() {
             ids.len() as u64,
             "{tag}: decodedRowLookups parity"
         );
-        assert_eq!(
-            store.lookup.misses(),
-            misses_before,
-            "{tag}: decodedRowMisses must remain untouched"
+        let cold_misses = store.lookup.misses() - misses_before;
+        assert!(
+            (5..=9).contains(&cold_misses),
+            "{tag}: expected 5..=9 cold decodedRowMisses for 9 unique rows (4 prefetched), got {cold_misses}"
         );
         assert_eq!(
             store.bytes_read - bytes_before,
@@ -569,7 +569,15 @@ fn store_async_ple_lookup_parity_and_stats_for_q8_0_and_iq4_nl() {
             "{tag}: async PLE lookup must not touch cache/window_banks/Fetcher"
         );
 
+        let misses_before_warm = store.lookup.misses();
         let sync_arr = store.lookup_rows(name, &ids).unwrap();
+        if store.ple_pool_row_cache_capacity_for_test().unwrap() > 0 {
+            assert_eq!(
+                store.lookup.misses(),
+                misses_before_warm,
+                "{tag}: warm PleRowCache hit must incur 0 additional decodedRowMisses"
+            );
+        }
         assert_eq!(
             async_arr.to_uint16_native().unwrap(),
             sync_arr.to_uint16_native().unwrap(),

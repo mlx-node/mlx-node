@@ -261,8 +261,8 @@ fn verify_lanes_should_submit_drops_mid_layer_and_pinned_ple_l0_on_metal() {
         .collect();
     assert_eq!(
         metal_unpinned,
-        vec![0, 4],
-        "direct Metal with unpinned disk PLE must flush only L0 and L4 (dropping mid-layer L23)"
+        vec![0, 3, 15, 27, 39],
+        "direct Metal 48-layer with unpinned disk PLE must flush at L0 and QSA boundaries 3/15/27/39"
     );
 
     let metal_pinned: Vec<usize> = (0..layers)
@@ -270,8 +270,28 @@ fn verify_lanes_should_submit_drops_mid_layer_and_pinned_ple_l0_on_metal() {
         .collect();
     assert_eq!(
         metal_pinned,
-        vec![4],
-        "direct Metal with host-pinned PLE must skip L0 and flush only L4 mid-pass"
+        vec![3, 15, 27, 39],
+        "direct Metal 48-layer with host-pinned PLE must skip L0 and flush at QSA boundaries 3/15/27/39"
+    );
+
+    // 40-layer Qwen4 (`32 <= layers < 44`): 4 overlapped waves ending at L3/L15/L27/final.
+    let layers_40 = 40usize;
+    let metal_40_unpinned: Vec<usize> = (0..layers_40)
+        .filter(|&i| Decoder::verify_lanes_should_submit_for_ple(layers_40, i, true, false, false))
+        .collect();
+    assert_eq!(
+        metal_40_unpinned,
+        vec![0, 3, 15, 27],
+        "direct Metal 40-layer with unpinned disk PLE must flush at L0 and QSA boundaries 3/15/27"
+    );
+
+    let metal_40_pinned: Vec<usize> = (0..layers_40)
+        .filter(|&i| Decoder::verify_lanes_should_submit_for_ple(layers_40, i, true, false, true))
+        .collect();
+    assert_eq!(
+        metal_40_pinned,
+        vec![3, 15, 27],
+        "direct Metal 40-layer with host-pinned PLE must skip L0 and flush at QSA boundaries 3/15/27"
     );
 
     let cuda: Vec<usize> = (0..layers)
@@ -289,7 +309,7 @@ fn verify_lanes_should_submit_drops_mid_layer_and_pinned_ple_l0_on_metal() {
         "non-direct verify_lanes must continue submitting every layer"
     );
 
-    // Small 4-layer fixture: no L4 flush; pinned PLE drops L0 too.
+    // Small 4-layer fixture: no mid-pass QSA flush; pinned PLE drops L0 too.
     let small_unpinned: Vec<usize> = (0..4)
         .filter(|&i| Decoder::verify_lanes_should_submit_for_ple(4, i, true, false, false))
         .collect();

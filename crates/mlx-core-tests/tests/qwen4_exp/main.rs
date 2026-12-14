@@ -76,6 +76,8 @@ mod memory {
 mod mtp {
     mod mtp_window_tests;
 }
+#[cfg(target_os = "macos")]
+mod multi_lane_tree_metal_tests;
 mod mxfp8_tests;
 #[cfg(unix)]
 mod packed_cache {

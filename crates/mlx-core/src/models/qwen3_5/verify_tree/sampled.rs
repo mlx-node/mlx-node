@@ -426,15 +426,11 @@ impl Ord for SampledHeapEntry {
     }
 }
 
-/// Step 1 (100% deterministic, zero RNG): compute the throughput-optimal node
-/// count `T* in min_nodes..=max_nodes` using temperature-scaled top-4 draft
-/// probabilities + SAM chain under `cost_model`.
-///
-/// Decoupling `T*` from the RNG draws in Step 2 guarantees zero selection bias:
-/// once a node is added in Step 2, it is never retroactively dropped based on
-/// the values of its own drawn children.
+/// Step 1 helper (100% deterministic, zero RNG): compute the best-first
+/// candidate survival estimates `[1.0, e_2, ..., e_n]` (`1 <= n <= most`) using
+/// temperature-scaled top-4 draft probabilities + SAM chain.
 #[allow(clippy::too_many_arguments)]
-fn choose_deterministic_sampled_tree_size(
+fn deterministic_sampled_tree_estimates(
     anchor: u32,
     lattice: &DraftLattice,
     lookup_proposals: &[u32],
@@ -444,11 +440,12 @@ fn choose_deterministic_sampled_tree_size(
     deepest: usize,
     temperature: f32,
     budget: &VerifyBudget,
-    cost_model: &TreeCostModel,
-) -> usize {
+) -> ([f32; MAX_TREE_NODES], usize) {
     let most = max_nodes.clamp(1, MAX_TREE_NODES);
+    let mut estimates = [0.0f32; MAX_TREE_NODES];
+    estimates[0] = 1.0;
     if most <= 1 || deepest == 0 {
-        return 1;
+        return (estimates, 1);
     }
     let acceptance = budget.acceptance(true);
     let cand_width = lattice.top_k.clamp(1, SAMPLED_TREE_MAX_CANDIDATES);
@@ -633,12 +630,49 @@ fn choose_deterministic_sampled_tree_size(
         }
     }
 
-    let mut estimates = [0.0f32; MAX_TREE_NODES];
     for (slot, node) in estimates.iter_mut().zip(grown.iter()) {
         *slot = node.estimate;
     }
+    (estimates, grown.len())
+}
+
+/// Step 1 (100% deterministic, zero RNG): compute the throughput-optimal node
+/// count `T* in min_nodes..=max_nodes` using temperature-scaled top-4 draft
+/// probabilities + SAM chain under `cost_model`.
+///
+/// Decoupling `T*` from the RNG draws in Step 2 guarantees zero selection bias:
+/// once a node is added in Step 2, it is never retroactively dropped based on
+/// the values of its own drawn children.
+#[allow(clippy::too_many_arguments)]
+fn choose_deterministic_sampled_tree_size(
+    anchor: u32,
+    lattice: &DraftLattice,
+    lookup_proposals: &[u32],
+    chained: usize,
+    chain_rates: &[f32; MAX_LOOKUP_CHAIN],
+    max_nodes: usize,
+    deepest: usize,
+    temperature: f32,
+    budget: &VerifyBudget,
+    cost_model: &TreeCostModel,
+) -> usize {
+    let most = max_nodes.clamp(1, MAX_TREE_NODES);
+    if most <= 1 || deepest == 0 {
+        return 1;
+    }
+    let (estimates, len) = deterministic_sampled_tree_estimates(
+        anchor,
+        lattice,
+        lookup_proposals,
+        chained,
+        chain_rates,
+        most,
+        deepest,
+        temperature,
+        budget,
+    );
     cost_model
-        .choose_tree_size(&estimates[..grown.len()])
+        .choose_tree_size(&estimates[..len])
         .clamp(1, most)
 }
 
@@ -791,6 +825,110 @@ pub fn plan_sampled_verify_tree_size_with_rates(
         temperature,
         budget,
         cost,
+    )
+}
+
+/// Step 1 (100% deterministic, ZERO RNG): compute descending marginal survival
+/// probabilities (`len <= max_nodes - 1`) for sampled verify tree candidate
+/// nodes `2..=max_nodes`, reusing precomputed [`SampledChainRates`].
+///
+/// Because this planner performs zero RNG draws, feeding its output into joint
+/// multi-lane ragged allocation (`WaveCostModel::choose_joint_tree_allocation`)
+/// determines each lane's tree size `T_l` with zero selection bias (100%
+/// lossless).
+#[allow(clippy::too_many_arguments)]
+pub fn plan_sampled_tree_chances_with_rates(
+    anchor: u32,
+    lattice: &DraftLattice,
+    lookup: &TreeLookupQuery,
+    max_nodes: usize,
+    temperature: f32,
+    budget: &VerifyBudget,
+    lookup_acc: &LookupAcceptance,
+    chain: &SampledChainRates,
+) -> Vec<f32> {
+    let hard_cap = max_nodes.clamp(1, MAX_TREE_NODES);
+    let deepest_cap = lookup
+        .eff_max_depth
+        .min(MAX_LOOKUP_CHAIN)
+        .min(hard_cap.saturating_sub(1));
+    if hard_cap <= 1 || deepest_cap == 0 {
+        return Vec::new();
+    }
+    let chained_cap = if lookup.match_len >= LookupIndex::MIN_MATCH {
+        lookup
+            .proposals
+            .len()
+            .min(MAX_LOOKUP_CHAIN)
+            .min(deepest_cap)
+    } else {
+        0
+    };
+    let recomputed;
+    let rates = if chained_cap <= chain.max_chained {
+        &chain.rates
+    } else {
+        recomputed = compute_chain_rates(
+            lattice,
+            &lookup.proposals,
+            lookup.match_len,
+            chained_cap,
+            lookup_acc,
+        );
+        &recomputed
+    };
+    let (estimates, len) = deterministic_sampled_tree_estimates(
+        anchor,
+        lattice,
+        &lookup.proposals,
+        chained_cap,
+        rates,
+        hard_cap,
+        deepest_cap,
+        temperature,
+        budget,
+    );
+    estimates[1..len]
+        .iter()
+        .map(|&e| {
+            if e.is_finite() {
+                e.clamp(0.0, 1.0)
+            } else {
+                0.0
+            }
+        })
+        .collect()
+}
+
+/// Step 1 (100% deterministic, ZERO RNG): compute descending marginal survival
+/// probabilities (`len <= max_nodes - 1`) for sampled verify tree candidate
+/// nodes `2..=max_nodes` matching [`choose_deterministic_sampled_tree_size`]'s
+/// exact top-ranked candidate expansion.
+#[cfg(any(test, feature = "test-hooks"))]
+#[allow(clippy::too_many_arguments)]
+pub fn plan_sampled_tree_chances(
+    anchor: u32,
+    lattice: &DraftLattice,
+    lookup: &TreeLookupQuery,
+    max_nodes: usize,
+    temperature: f32,
+    budget: &VerifyBudget,
+    lookup_acc: &LookupAcceptance,
+) -> Vec<f32> {
+    let hard_cap = max_nodes.clamp(1, MAX_TREE_NODES);
+    if hard_cap <= 1 {
+        return Vec::new();
+    }
+    let chain = precompute_sampled_chain_rates(lattice, lookup, hard_cap, lookup_acc);
+    plan_sampled_tree_chances_with_rates(
+        anchor,
+        lattice,
+        lookup,
+        hard_cap,
+        temperature,
+        budget,
+        lookup_acc,
+        &chain,
     )
 }
 

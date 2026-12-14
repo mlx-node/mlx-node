@@ -35,6 +35,28 @@ fn cuda_prefill_pass_ms_override() -> Option<f64> {
     })
 }
 
+/// Default contended prefill pass budget on compiled Metal (ms).
+///
+/// Raising the Metal default from `scheduler::PREFILL_PASS_MS = 100 ms` to
+/// `180 ms` lets double-buffered 8-layer pacing windows overlap cleanly on
+/// Metal while staying safely below `DECODE_GAP_MS = 500 ms`.
+const METAL_DEFAULT_PREFILL_PASS_MS: f64 = 180.0;
+
+/// Contended prefill pass budget on compiled Metal via
+/// `MLX_QWEN4_METAL_PREFILL_PASS_MS` (clamped within `[50, 450] ms`, staying
+/// safely below `DECODE_GAP_MS = 500 ms`), defaulting to
+/// [`METAL_DEFAULT_PREFILL_PASS_MS`] (`180 ms`).
+fn metal_prefill_pass_ms() -> f64 {
+    static BUDGET_MS: std::sync::OnceLock<f64> = std::sync::OnceLock::new();
+    *BUDGET_MS.get_or_init(|| {
+        std::env::var("MLX_QWEN4_METAL_PREFILL_PASS_MS")
+            .ok()
+            .and_then(|raw| raw.trim().parse::<f64>().ok())
+            .filter(|v| v.is_finite())
+            .map_or(METAL_DEFAULT_PREFILL_PASS_MS, |v| v.clamp(50.0, 450.0))
+    })
+}
+
 /// Turns within this headroom of the physical in-RAM `LayerKVPool` ceiling
 /// route to the exclusive `SsdKvPool` so generation has plenty of headroom
 /// without hitting the physical `LayerKVPool` limit.
@@ -569,33 +591,56 @@ impl PagedBackend for Inner {
         self.preserve_warm_ssd_on_abort = None;
         self.turn_explicit_max_new_tokens = None;
         let seq = self.active_seq.unwrap_or(0);
+        self.decoder.clear_scheduled_chunk_ple_for(seq);
         if self.exclusive_draft_armed {
             self.exclusive_draft_armed = false;
             self.end_draft_turn(seq);
         }
         let mut keep_reuse = reuse;
         let mut promote_reuse = reuse;
-        if let Err(err) = self.decoder.check_tree_commit_failed(seq).and_then(|()| {
-            self.decoder
-                .eval_pending_tree_commit("qwen4::decoder::finalize_paged_turn")
-        }) {
+        let mut invalidate_seq = false;
+        if let Err(err) = self.decoder.check_tree_commit_failed(seq) {
             tracing::warn!(
                 target: "mlx_core::qwen4_exp::prefix",
                 seq,
                 error = %err,
-                "failed to flush pending Metal tree commit on turn close; invalidating warm cache for seq"
+                "quarantined Metal tree commit failure on turn close; invalidating warm cache for seq"
             );
-            self.decoder.clear_tree_commit_failed(seq);
-            crate::array::synchronize();
-            if self.decoder.pending_tree_commit_owner() == Some(seq)
-                || self.decoder.pending_tree_commit_owner().is_none()
+            invalidate_seq = true;
+        }
+        if self.decoder.has_pending_tree_commit() {
+            let owners = self.decoder.pending_tree_commit_owners().to_vec();
+            if let Err(err) = self
+                .decoder
+                .eval_pending_tree_commit("qwen4::decoder::finalize_paged_turn")
             {
+                tracing::warn!(
+                    target: "mlx_core::qwen4_exp::prefix",
+                    seq,
+                    owners = ?owners,
+                    error = %err,
+                    "failed to confirm pending Metal tree commit on turn close; quarantining peers and invalidating failed owners"
+                );
+                crate::array::synchronize();
+                self.decoder.discard_pending_tree_commit();
+                for &owner in &owners {
+                    if owner != seq {
+                        self.decoder
+                            .mark_tree_commit_failed(owner, err.reason.clone());
+                    }
+                }
+                if owners.is_empty() || owners.contains(&seq) {
+                    invalidate_seq = true;
+                }
+            }
+        }
+        self.decoder.clear_tree_commit_failed(seq);
+        if invalidate_seq {
+            if self.decoder.pending_tree_commit_only_owner(seq) {
                 self.decoder.discard_pending_tree_commit();
             }
             keep_reuse = false;
             promote_reuse = false;
-        } else {
-            self.decoder.clear_tree_commit_failed(seq);
         }
         if keep_reuse {
             if let Err(err) = self.decoder.settle_cuda_pending_gdn() {
@@ -709,6 +754,7 @@ impl PagedBackend for Inner {
         set_last_prefill_slice_synchronized(self, false);
         self.turn_explicit_max_new_tokens = None;
         let seq = self.active_seq.unwrap_or(0);
+        self.decoder.clear_scheduled_chunk_ple_for(seq);
         let preserve_warm_paged = std::mem::take(&mut self.preserve_warm_paged_on_abort);
         let preserve_warm_ssd = self.preserve_warm_ssd_on_abort.take();
         if preserve_warm_paged && self.decoder.paged.is_some() {
@@ -755,21 +801,48 @@ impl PagedBackend for Inner {
         self.exclusive_draft_armed = false;
         self.media_specs.remove(&seq);
         self.prefill_runs.remove(&seq);
+        self.sync_open_mtp_wave_before_drain(
+            "qwen4::mtp::abort_turn_eval",
+            "qwen4::mtp::abort_turn_sync",
+        );
+        self.sync_open_metal_multi_lane_tree_before_drain(
+            "qwen4::multi_lane_tree_metal::abort_turn_sync",
+        );
         self.abort_scheduled_solo_verify_tree_impl(seq);
         self.abort_scheduled_solo_verify_tree_metal(seq);
-        if self.decoder.pending_tree_commit_owner() == Some(seq) {
+        self.abort_scheduled_multi_lane_verify_tree_impl(&[seq]);
+        self.abort_scheduled_multi_lane_verify_tree_metal(&[seq]);
+        if self.decoder.pending_tree_commit_only_owner(seq) {
             if self
                 .decoder
                 .flush_pending_tree_commit("qwen4::decoder::abort_paged_turn")
                 .is_err()
             {
                 crate::array::synchronize();
-                self.decoder.discard_pending_tree_commit();
             }
+            self.decoder.discard_pending_tree_commit();
         } else if self.decoder.has_pending_tree_commit() {
-            let _ = self
+            let owners = self.decoder.pending_tree_commit_owners().to_vec();
+            if let Err(err) = self
                 .decoder
-                .eval_pending_tree_commit("qwen4::decoder::abort_paged_turn");
+                .eval_pending_tree_commit("qwen4::decoder::abort_paged_turn")
+            {
+                tracing::warn!(
+                    target: "mlx_core::qwen4_exp::prefix",
+                    seq,
+                    owners = ?owners,
+                    error = %err,
+                    "live peer's pending Metal tree commit failed during abort_paged_turn; quarantining surviving peers"
+                );
+                crate::array::synchronize();
+                self.decoder.discard_pending_tree_commit();
+                for owner_seq in owners {
+                    if owner_seq != seq {
+                        self.decoder
+                            .mark_tree_commit_failed(owner_seq, err.reason.clone());
+                    }
+                }
+            }
         }
         self.decoder.clear_tree_commit_failed(seq);
         self.discard_bf16_decode_checkpoint(seq);
@@ -1227,7 +1300,10 @@ impl Inner {
                 }
                 self.close_prefix_turn(seq);
                 if !warm {
-                    self.decoder.reset();
+                    self.reset_decoder_preserving_peer_commit_quarantine(
+                        Some(seq),
+                        "qwen4::decoder::prime_prefix_reset",
+                    );
                     self.clear_saved_history();
                     self.reset_draft_lane_context(seq);
                 }
@@ -1278,7 +1354,10 @@ impl Inner {
                     return Err(err);
                 }
                 warm = false;
-                self.decoder.reset();
+                self.reset_decoder_preserving_peer_commit_quarantine(
+                    Some(seq),
+                    "qwen4::decoder::prime_prefix_reset",
+                );
                 self.clear_saved_history();
                 self.reset_draft_lane_context(seq);
             }
@@ -1326,7 +1405,10 @@ impl Inner {
             self.evict_excess_idle_rows(seq)?;
             self.close_prefix_turn(seq);
             if !warm {
-                self.decoder.reset();
+                self.reset_decoder_preserving_peer_commit_quarantine(
+                    Some(seq),
+                    "qwen4::decoder::prime_prefix_reset",
+                );
                 self.clear_saved_history();
                 self.reset_draft_lane_context(seq);
             }
@@ -1606,9 +1688,13 @@ impl Inner {
         self.evict_excess_idle_rows(seq)?;
         self.activate_paged_seq(seq)?;
         self.prefill_runs.remove(&seq);
+        self.decoder.clear_scheduled_chunk_ple_for(seq);
         self.close_prefix_turn(seq);
         if !warm {
-            self.decoder.reset();
+            self.reset_decoder_preserving_peer_commit_quarantine(
+                Some(seq),
+                "qwen4::decoder::prime_prefix_reset",
+            );
             self.clear_saved_history();
             self.reset_draft_lane_context(seq);
         }
@@ -1734,7 +1820,10 @@ impl Inner {
                     if let Some(adapter) = self.decoder.paged.as_mut() {
                         let _ = adapter.reset_for_new_request(seq);
                     }
-                    self.decoder.reset();
+                    self.reset_decoder_preserving_peer_commit_quarantine(
+                        Some(seq),
+                        "qwen4::decoder::prime_prefix_reset",
+                    );
                     self.reset_draft_lane_context(seq);
                 }
                 if allow_media_fallback {
@@ -1775,7 +1864,10 @@ impl Inner {
                     }
                 }
             }
-            self.decoder.reset();
+            self.reset_decoder_preserving_peer_commit_quarantine(
+                Some(seq),
+                "qwen4::decoder::prime_prefix_reset",
+            );
             self.clear_saved_history();
             self.reset_draft_lane_context(seq);
         } else if let Some(hit) = hit {
@@ -1803,7 +1895,10 @@ impl Inner {
                     if let Some(adapter) = self.decoder.paged.as_mut() {
                         let _ = adapter.reset_for_new_request(seq);
                     }
-                    self.decoder.reset();
+                    self.reset_decoder_preserving_peer_commit_quarantine(
+                        Some(seq),
+                        "qwen4::decoder::prime_prefix_reset",
+                    );
                     self.reset_draft_lane_context(seq);
                     if allow_media_fallback {
                         return Ok(PrimePrefixOutcome::FallbackExclusive);
@@ -1852,7 +1947,10 @@ impl Inner {
                 if let Some(adapter) = self.decoder.paged.as_mut() {
                     let _ = adapter.reset_for_new_request(seq);
                 }
-                self.decoder.reset();
+                self.reset_decoder_preserving_peer_commit_quarantine(
+                    Some(seq),
+                    "qwen4::decoder::prime_prefix_reset",
+                );
                 self.reset_draft_lane_context(seq);
                 if allow_media_fallback {
                     return Ok(PrimePrefixOutcome::FallbackExclusive);
@@ -2042,6 +2140,7 @@ impl Inner {
         self.row_last_used.retain(|&id, _| id == keep_seq);
         self.media_specs.clear();
         self.prefill_runs.clear();
+        self.decoder.clear_scheduled_chunk_ple();
         for peer in peers {
             self.invalidate_parked_saved_history(peer);
             self.mtp.release(peer);
@@ -2150,7 +2249,10 @@ impl Inner {
                         error = %err,
                         "warm SsdKvPool writer failed prior async write-behind; tearing down dead pool"
                     );
-                    self.decoder.reset();
+                    self.reset_decoder_preserving_peer_commit_quarantine(
+                        Some(seq),
+                        "qwen4::ssd_kv::health_reset",
+                    );
                     self.clear_saved_history();
                     let _ = self.deactivate_ssd_kv_and_restore_paged();
                     return Err((err, false));
@@ -2158,8 +2260,7 @@ impl Inner {
                 return Ok(());
             }
             if let Err(err) = self
-                .decoder
-                .flush_pending_tree_commit("qwen4::ssd_kv::reset")
+                .confirm_pending_tree_commit_for_peer(Some(seq), "qwen4::ssd_kv::reset")
                 .and_then(|()| self.decoder.settle_metal_pending_gdn())
                 .and_then(|()| self.decoder.settle_cuda_pending_gdn())
             {
@@ -2218,7 +2319,10 @@ impl Inner {
                                 self.evicted_barrier_seqs.push(owner_seq);
                             }
                         }
-                        self.decoder.reset();
+                        self.reset_decoder_preserving_peer_commit_quarantine(
+                            Some(seq),
+                            "qwen4::ssd_kv::teardown_reset",
+                        );
                         self.clear_saved_history();
                         if let Some(guard) = &self._pool_guard {
                             crate::cache_limit::coordinator().update_pool(guard.id(), 0);
@@ -2421,7 +2525,7 @@ impl Inner {
             && !self.open_turns.contains(&id)
             && !self.active_scheduled_seqs.contains(&id)
             && !self.prefill_runs.contains_key(&id)
-            && self.decoder.pending_tree_commit_owner() != Some(id)
+            && !self.decoder.pending_tree_commit_owns(id)
             && !self.ssd_kv_owner.is_some_and(|(s, _)| s == id)
     }
 
@@ -2462,22 +2566,33 @@ impl Inner {
             .as_ref()
             .is_some_and(|adapter| adapter.block_table_for(victim).is_some());
         if had_table {
+            // Confirm any open in-place-GDN MTP wave via checked GPU sync
+            // BEFORE `drain_paged_writes_before_release` runs unchecked
+            // `Stream::synchronize()` (which would consume Metal's one-shot
+            // error before a surviving peer commits).
+            self.sync_open_mtp_wave_before_drain(
+                "qwen4::mtp::evict_idle_row_eval",
+                "qwen4::mtp::evict_idle_row_sync",
+            );
+            self.sync_open_metal_multi_lane_tree_before_drain(
+                "qwen4::multi_lane_tree_metal::evict_idle_row_sync",
+            );
             // If a live peer owns a deferred Metal tree commit, synchronously
             // evaluate and check GPU errors BEFORE `drain_paged_writes_before_release`
             // runs unchecked `Stream::synchronize()` (which would swallow a Metal
             // execution error). Same eval-and-quarantine pattern as
             // `release_scheduled_cache`.
-            if self.decoder.pending_tree_commit_owner() == Some(victim) {
+            if self.decoder.pending_tree_commit_only_owner(victim) {
                 if self
                     .decoder
                     .flush_pending_tree_commit("qwen4::decoder::evict_idle_row")
                     .is_err()
                 {
                     crate::array::synchronize();
-                    self.decoder.discard_pending_tree_commit();
                 }
+                self.decoder.discard_pending_tree_commit();
             } else if self.decoder.has_pending_tree_commit() {
-                let owner = self.decoder.pending_tree_commit_owner();
+                let owners = self.decoder.pending_tree_commit_owners().to_vec();
                 if let Err(err) = self
                     .decoder
                     .eval_pending_tree_commit("qwen4::decoder::evict_idle_row")
@@ -2485,14 +2600,17 @@ impl Inner {
                     tracing::warn!(
                         target: "mlx_core::qwen4_exp::prefix",
                         victim,
-                        owner = ?owner,
+                        owners = ?owners,
                         error = %err,
-                        "live owner's deferred Metal tree commit failed during idle row eviction; quarantining owner and continuing eviction"
+                        "live owner's pending Metal tree commit failed during idle row eviction; quarantining surviving owners and continuing eviction"
                     );
                     crate::array::synchronize();
                     self.decoder.discard_pending_tree_commit();
-                    if let Some(owner_seq) = owner {
-                        self.decoder.mark_tree_commit_failed(owner_seq, err.reason);
+                    for owner_seq in owners {
+                        if owner_seq != victim {
+                            self.decoder
+                                .mark_tree_commit_failed(owner_seq, err.reason.clone());
+                        }
                     }
                 }
             }
@@ -3204,7 +3322,7 @@ impl Inner {
             // failed buffers/pool writes so dirty handles never leak, and allow
             // parking to proceed so switching to a healthy peer never blames
             // that peer for the outgoing owner's failure.
-            let owner = self.decoder.pending_tree_commit_owner().unwrap_or(seq);
+            let owners = self.decoder.pending_tree_commit_owners().to_vec();
             if let Err(err) = self
                 .decoder
                 .flush_pending_tree_commit("qwen4::decoder::park_row")
@@ -3212,13 +3330,20 @@ impl Inner {
                 tracing::warn!(
                     target: "mlx_core::qwen4_exp::prefix",
                     seq,
-                    owner,
+                    owners = ?owners,
                     error = %err,
-                    "deferred Metal tree commit flush failed while parking sequence; quarantining owner and discarding failed writes"
+                    "deferred Metal tree commit flush failed while parking sequence; quarantining owners and discarding failed writes"
                 );
                 crate::array::synchronize();
                 self.decoder.discard_pending_tree_commit();
-                self.decoder.mark_tree_commit_failed(owner, err.reason);
+                if owners.is_empty() {
+                    self.decoder.mark_tree_commit_failed(seq, err.reason);
+                } else {
+                    for owner in owners {
+                        self.decoder
+                            .mark_tree_commit_failed(owner, err.reason.clone());
+                    }
+                }
             }
             self.drain_active_taps_to_lane(seq);
             let state = self.take_active_state(seq);
@@ -3230,18 +3355,29 @@ impl Inner {
         let switched = self.active_seq != Some(seq);
         if switched {
             self.park_row()?;
-            let pending_owner = self.decoder.pending_tree_commit_owner();
+            let pending_owners = self.decoder.pending_tree_commit_owners().to_vec();
             if let Err(err) = self
                 .decoder
                 .flush_pending_tree_commit("qwen4::decoder::activate_row")
             {
-                if let Some(owner) = pending_owner
-                    && owner != seq
-                {
+                if !pending_owners.is_empty() && !pending_owners.contains(&seq) {
                     crate::array::synchronize();
                     self.decoder.discard_pending_tree_commit();
-                    self.decoder.mark_tree_commit_failed(owner, err.reason);
+                    for owner in pending_owners {
+                        self.decoder
+                            .mark_tree_commit_failed(owner, err.reason.clone());
+                    }
                 } else {
+                    if pending_owners.contains(&seq) {
+                        crate::array::synchronize();
+                        self.decoder.discard_pending_tree_commit();
+                        for owner in pending_owners {
+                            if owner != seq {
+                                self.decoder
+                                    .mark_tree_commit_failed(owner, err.reason.clone());
+                            }
+                        }
+                    }
                     return Err(err);
                 }
             }
@@ -3254,6 +3390,50 @@ impl Inner {
         self.row_last_used.insert(seq, self.row_access_seq);
         self.sync_saved_history_from_decoder();
         Ok(())
+    }
+
+    /// Synchronously confirm any unconfirmed Metal tree commit via checked GPU
+    /// stream sync before entering peer prefill, AR decode, or `decoder.reset()`.
+    ///
+    /// On failure, ALL owners of that commit are quarantined and pending commit
+    /// state is cleared. Propagates the error ONLY when `caller_seq` itself
+    /// owned the failed commit (or when ownership was unknown); unrelated
+    /// healthy peers continue unaffected.
+    pub(super) fn confirm_pending_tree_commit_for_peer(
+        &mut self,
+        caller_seq: Option<SeqId>,
+        ctx: &str,
+    ) -> Result<()> {
+        if !self.decoder.has_pending_tree_commit() {
+            return Ok(());
+        }
+        let owners = self.decoder.pending_tree_commit_owners().to_vec();
+        let fallback = caller_seq.or(self.active_seq).unwrap_or(0);
+        if let Err(err) = self
+            .decoder
+            .eval_and_quarantine_pending_tree_commit(fallback, ctx)
+        {
+            if let Some(seq) = caller_seq {
+                if owners.is_empty() || owners.contains(&seq) {
+                    return Err(err);
+                }
+            } else {
+                return Err(err);
+            }
+        }
+        Ok(())
+    }
+
+    /// Confirm any unconfirmed Metal tree commit (and quarantine affected
+    /// owners on failure) BEFORE `self.decoder.reset()` wipes
+    /// `pending_tree_commit_seqs`.
+    pub(super) fn reset_decoder_preserving_peer_commit_quarantine(
+        &mut self,
+        caller_seq: Option<SeqId>,
+        ctx: &str,
+    ) {
+        let _ = self.confirm_pending_tree_commit_for_peer(caller_seq, ctx);
+        self.decoder.reset();
     }
 }
 impl Inner {
@@ -4875,8 +5055,13 @@ impl Inner {
         stream: Stream,
     ) -> Result<Option<MxArray>> {
         record_base_gpu_stream(Stream::default(DeviceType::Gpu));
-        self.decoder
-            .flush_pending_tree_commit("qwen4::decoder::paged_prefill")?;
+        self.confirm_pending_tree_commit_for_peer(
+            self.active_seq,
+            "qwen4::decoder::paged_prefill",
+        )?;
+        if let Some(active) = self.active_seq {
+            self.decoder.check_tree_commit_failed(active)?;
+        }
         let base = self.decoder.history.len();
         if let Some(cache_salt) = self.media_prefill.as_ref().map(|media| media.cache_salt) {
             if let Err(err) = self.prepare_media_suffix_embeddings(base, tokens, cache_salt) {
@@ -5252,6 +5437,61 @@ impl Inner {
         }
     }
 
+    /// Pick the end row for the next sub-chunk `[sub_start, sub_end)` inside a
+    /// scheduled slice `[slice_start, slice_end)`.
+    ///
+    /// Single-chunk slices (`slice_end - slice_start <= max_resumable`) run
+    /// whole unchanged. Multi-chunk slices prefer the turn's next canonical
+    /// pass end `turn.next_end(sub_start)` when it fits within `max_resumable`,
+    /// falling back to `min(slice_end, sub_start + max_resumable)`.
+    fn next_resumable_subchunk_end(
+        &self,
+        seq: SeqId,
+        slice_start: usize,
+        sub_start: usize,
+        slice_end: usize,
+        max_resumable: usize,
+    ) -> usize {
+        if slice_end.saturating_sub(slice_start) <= max_resumable {
+            return slice_end;
+        }
+        let max_end = slice_end.min(sub_start.saturating_add(max_resumable.max(1)));
+        if let Some(canonical_end) = self
+            .prefix_states
+            .turns
+            .get(&seq)
+            .and_then(|turn| turn.next_end(sub_start))
+            && canonical_end > sub_start
+            && canonical_end <= max_end
+        {
+            canonical_end
+        } else {
+            max_end
+        }
+    }
+
+    /// Maximum single resumable sub-chunk length for budgeted scheduled prefill.
+    fn max_resumable_prefill_chunk(&self) -> usize {
+        self.decoder
+            .prefill_slice_size()
+            .max(super::memory::planned_prefill_chunk(&self.decoder.config))
+            .max(super::MAX_PREFILL_CHUNK)
+    }
+
+    /// Compute the exact end row of the next scheduled prefill slice following
+    /// `end` for `seq`, respecting canonical turn boundaries (`turn.ends`)
+    /// when registered and falling back to `end + prefill_slice_size()`.
+    fn next_scheduled_prefill_end(&self, seq: SeqId, source_len: usize, end: usize) -> usize {
+        self.prefix_states
+            .turns
+            .get(&seq)
+            .and_then(|turn| turn.ends.iter().copied().find(|&e| e > end))
+            .unwrap_or_else(|| {
+                source_len.min(end.saturating_add(self.decoder.prefill_slice_size()))
+            })
+            .min(source_len)
+    }
+
     /// The model's wired lease: the store's budget and the plan's dynamic
     /// budget, which holds the pool, the rows' state and the transient.
     pub fn wired_bytes(&self) -> usize {
@@ -5307,7 +5547,7 @@ impl HybridSchedulerBackend for Inner {
         self.draft.is_some()
     }
     fn scheduled_sampled_rows(&self) -> bool {
-        self.draft.is_some()
+        self.draft.is_some() || self.decoder.weights.inline_mtp_block.is_some()
     }
     fn measured_prefill_cut(&self) -> Option<MeasuredConfig> {
         Some(MeasuredConfig {
@@ -5479,7 +5719,7 @@ impl HybridSchedulerBackend for Inner {
         lanes: &mut [ScheduledMultiLaneTreeLaneRequest<'_>],
     ) -> Result<Option<Vec<Result<ScheduledSoloTreeVerifyResult>>>> {
         if crate::accelerator::host_has_metal() {
-            Ok(None)
+            self.try_verify_scheduled_multi_lane_tree_metal(lanes)
         } else {
             self.try_verify_scheduled_multi_lane_tree_impl(lanes)
         }
@@ -5489,15 +5729,14 @@ impl HybridSchedulerBackend for Inner {
         commits: &[ScheduledMultiLaneTreeCommit<'_>],
     ) -> Result<Vec<Result<()>>> {
         if crate::accelerator::host_has_metal() {
-            Err(Error::from_reason(
-                "scheduled multi-lane verify tree is unavailable on Metal",
-            ))
+            self.commit_scheduled_multi_lane_verify_tree_metal(commits)
         } else {
             self.commit_scheduled_multi_lane_verify_tree_impl(commits)
         }
     }
     fn abort_scheduled_multi_lane_verify_tree(&mut self, seq_ids: &[SeqId]) {
         self.abort_scheduled_multi_lane_verify_tree_impl(seq_ids);
+        self.abort_scheduled_multi_lane_verify_tree_metal(seq_ids);
     }
     fn release_scheduled_speculation(&mut self, seq: SeqId) {
         set_last_prefill_slice_synchronized(self, false);
@@ -5505,6 +5744,7 @@ impl HybridSchedulerBackend for Inner {
         self.abort_scheduled_solo_verify_tree_impl(seq);
         self.abort_scheduled_solo_verify_tree_metal(seq);
         self.abort_scheduled_multi_lane_verify_tree_impl(&[seq]);
+        self.abort_scheduled_multi_lane_verify_tree_metal(&[seq]);
         self.end_draft_turn(seq);
         self.mtp.finish(
             seq,
@@ -5524,6 +5764,7 @@ impl HybridSchedulerBackend for Inner {
         set_last_prefill_slice_synchronized(self, false);
         self.media_specs.remove(&seq);
         self.prefill_runs.remove(&seq);
+        self.decoder.clear_scheduled_chunk_ple_for(seq);
         if self.active_seq == Some(seq) {
             let _ = self.decoder.take_prefill_ckpt();
         }
@@ -5532,6 +5773,8 @@ impl HybridSchedulerBackend for Inner {
         }
         self.abort_scheduled_solo_verify_tree_impl(seq);
         self.abort_scheduled_solo_verify_tree_metal(seq);
+        self.abort_scheduled_multi_lane_verify_tree_impl(&[seq]);
+        self.abort_scheduled_multi_lane_verify_tree_metal(&[seq]);
         self.end_draft_turn(seq);
         self.open_turns.remove(&seq);
         self.active_scheduled_seqs.remove(&seq);
@@ -5543,7 +5786,7 @@ impl HybridSchedulerBackend for Inner {
         // `release_scheduled_cache`, `preempt_scheduled_cache`,
         // `release_scheduled_recurrent_for`, and `abort_paged_turn`.
         if !self.prefix_states.decode_tracks.contains_key(&seq)
-            && self.decoder.pending_tree_commit_owner() != Some(seq)
+            && !self.decoder.pending_tree_commit_owns(seq)
         {
             self.close_prefix_turn(seq);
         }
@@ -5958,7 +6201,7 @@ impl HybridSchedulerBackend for Inner {
     }
     fn run_scheduled_prefill_slice(
         &mut self,
-        _seq_id: SeqId,
+        seq_id: SeqId,
         source: &[u32],
         _base: &Self::PrefixState,
         start: usize,
@@ -5967,9 +6210,16 @@ impl HybridSchedulerBackend for Inner {
         _first_chunk: bool,
     ) -> Result<Option<MxArray>> {
         set_last_prefill_slice_synchronized(self, false);
-        let next_end = source
-            .len()
-            .min(end.saturating_add(self.decoder.prefill_slice_size()));
+        self.decoder.last_prefill_ple_wait_ns = 0;
+        if let Some((owner, pf)) = self.decoder.take_scheduled_chunk_ple()
+            && owner == seq_id
+            && end.saturating_sub(start) > 1
+        {
+            self.decoder.install_next_chunk_ple(pf);
+        }
+        let next_end = self
+            .next_scheduled_prefill_end(seq_id, source.len(), end)
+            .min(end.saturating_add(self.decoder.prefill_rows_at(end).max(1)));
         let next = &source[end..next_end];
         let project_final = end == source.len();
         let res = self.paged_prefill_with_options(
@@ -5979,6 +6229,22 @@ impl HybridSchedulerBackend for Inner {
             source.len(),
             generation_stream,
         );
+        match &res {
+            Ok(_) => {
+                if end < source.len() {
+                    if let Some(pf) = self.decoder.take_next_chunk_ple() {
+                        self.decoder.set_scheduled_chunk_ple(seq_id, pf);
+                    }
+                } else {
+                    let _ = self.decoder.take_next_chunk_ple();
+                    self.decoder.clear_scheduled_chunk_ple_for(seq_id);
+                }
+            }
+            Err(_) => {
+                let _ = self.decoder.take_next_chunk_ple();
+                self.decoder.clear_scheduled_chunk_ple_for(seq_id);
+            }
+        }
         if res.is_ok()
             && !crate::accelerator::host_has_metal()
             && !crate::engine::persistence::compiled_forward_backend_available()
@@ -5987,6 +6253,72 @@ impl HybridSchedulerBackend for Inner {
             set_last_prefill_slice_synchronized(self, true);
         }
         res
+    }
+    fn take_last_prefill_host_io_wait_micros(&mut self) -> u64 {
+        std::mem::take(&mut self.decoder.last_prefill_ple_wait_ns) / 1_000
+    }
+    fn prearm_scheduled_prefill_ple(
+        &mut self,
+        seq: SeqId,
+        source: &[u32],
+        start: usize,
+        end: usize,
+    ) {
+        if end <= start + 1
+            || end > source.len()
+            || self.prefill_runs.contains_key(&seq)
+            || self.media_prefill.is_some()
+            || self.decoder.is_verifying()
+            || !self.decoder.gguf()
+            || !self
+                .decoder
+                .weights
+                .can_direct_inline(super::decoder::ple::GGUF_PLE_KEY)
+            || self.seq_needs_spliced_media_embeddings(seq, start, end)
+        {
+            return;
+        }
+        if self.open_turns.len() <= 1
+            && !self.exclusive_turn
+            && self.decoder.group_limit(start, end - start).is_some()
+        {
+            return;
+        }
+        let max_resumable = self.max_resumable_prefill_chunk();
+        let chunk_end = self.next_resumable_subchunk_end(seq, start, start, end, max_resumable);
+        if chunk_end <= start + 1 || chunk_end > source.len() {
+            return;
+        }
+        let need = self.decoder.config.ngram_size.saturating_sub(1);
+        let history_tail = &source[start.saturating_sub(need)..start];
+        let chunk_tokens = &source[start..chunk_end];
+        if self
+            .decoder
+            .scheduled_chunk_ple()
+            .is_some_and(|(owner, pf)| owner == seq && pf.matches(history_tail, chunk_tokens))
+        {
+            return;
+        }
+        // Drop any previous speculative batch BEFORE building a new one so
+        // peak speculative PLE memory stays strictly bounded to 1 chunk.
+        self.decoder.clear_scheduled_chunk_ple();
+        match self
+            .decoder
+            .build_prefetched_chunk_ple(history_tail, chunk_tokens, true)
+        {
+            Ok(Some((pf, _))) => {
+                self.decoder.set_scheduled_chunk_ple(seq, pf);
+            }
+            Ok(None) => {}
+            Err(err) => {
+                tracing::warn!(
+                    target: "mlx_core::qwen4_exp",
+                    seq,
+                    error = %err,
+                    "Qwen4 speculative pre-arm PLE prefetch failed; continuing without pre-arm"
+                );
+            }
+        }
     }
     #[allow(clippy::too_many_arguments)]
     fn run_scheduled_prefill_pass(
@@ -6001,22 +6333,21 @@ impl HybridSchedulerBackend for Inner {
         budget_ms: Option<f64>,
     ) -> Result<ScheduledPrefillPass> {
         set_last_prefill_slice_synchronized(self, false);
-        self.decoder
-            .flush_pending_tree_commit("qwen4::decoder::scheduled_prefill")?;
+        self.decoder.last_prefill_ple_wait_ns = 0;
+        self.confirm_pending_tree_commit_for_peer(Some(seq), "qwen4::decoder::scheduled_prefill")?;
+        self.decoder.check_tree_commit_failed(seq)?;
         let has_paused = self.prefill_runs.contains_key(&seq);
         let slice_len = end.saturating_sub(start);
-        let max_resumable = self
-            .decoder
-            .prefill_slice_size()
-            .max(super::memory::planned_prefill_chunk(&self.decoder.config))
-            .max(super::MAX_PREFILL_CHUNK);
-        // Uncontended, multi-window group slices, or partial-image tail slices
-        // whose range overlaps an image run (needing spliced `cached_features`)
-        // run directly through the existing slice path
+        let max_resumable = self.max_resumable_prefill_chunk();
+        // Uncontended single-shot slices, single-token slices, or partial-image
+        // tail slices whose range overlaps an image run (needing spliced
+        // `cached_features`) run directly through the existing slice path
         // (`paged_prefill_with_options` -> `prefill_windows`) with zero
-        // resumable-pass overhead. Text-only spans between images stay resumable.
+        // resumable-pass overhead. Contended multi-chunk slices
+        // (`slice_len > max_resumable`) stay resumable by iterating sub-chunks
+        // cleanly so decoding peers are never blocked behind an entire prompt.
         if (budget_ms.is_none() && !has_paused)
-            || (!has_paused && (slice_len <= 1 || slice_len > max_resumable))
+            || (!has_paused && slice_len <= 1)
             || (!has_paused && self.seq_needs_spliced_media_embeddings(seq, start, end))
         {
             let res = self.run_scheduled_prefill_slice(
@@ -6049,9 +6380,19 @@ impl HybridSchedulerBackend for Inner {
             {
                 cuda_prefill_pass_ms_override().unwrap_or(ms)
             }
+            Some(ms)
+                if !super::cuda_qwen4_fast_enabled()
+                    && crate::accelerator::supports_async_overlap()
+                    && crate::engine::persistence::compiled_forward_backend_available()
+                    && (ms - f64::from(crate::engine::scheduler::PREFILL_PASS_MS)).abs() < 1e-6 =>
+            {
+                metal_prefill_pass_ms()
+            }
             Some(ms) => ms,
             None => 0.0,
         };
+        let mut pass_ple_wait_ns: u64 = 0;
+        let pass_started = std::time::Instant::now();
         let mut post_eval_async_work = false;
         let outcome = {
             let _cuda_graphs_guard = (end.saturating_sub(start) > 1
@@ -6059,93 +6400,214 @@ impl HybridSchedulerBackend for Inner {
             .then(crate::accelerator::CudaGraphsGuard::disable_for_prefill);
             let _context = crate::stream::StreamContext::new(stream);
             (|| -> Result<ScheduledPrefillPass> {
-                let run_outcome = if let Some(paused) = self.prefill_runs.remove(&seq) {
-                    if paused.start != start || paused.end != end {
+                let mut active_paused = if let Some(paused) = self.prefill_runs.remove(&seq) {
+                    if paused.slice_start != start || paused.slice_end != end {
                         return Err(Error::from_reason(format!(
                             "Qwen4 resumable prefill slice mismatch for seq {seq}: paused [{}..{}), got [{start}..{end})",
-                            paused.start, paused.end
+                            paused.slice_start, paused.slice_end
                         )));
                     }
-                    self.decoder.step_resumable_prefill_pass(paused, budget)?
+                    if paused.is_between_chunks() {
+                        if self.decoder.history.len() != paused.start {
+                            return Err(Error::from_reason(format!(
+                                "Qwen4 resumable prefill inter-chunk history mismatch for seq {seq}: expected {}, got {}",
+                                paused.start,
+                                self.decoder.history.len()
+                            )));
+                        }
+                        None
+                    } else {
+                        Some(paused)
+                    }
                 } else {
-                    let chunk = &source[start..end];
-                    let next_end = source
-                        .len()
-                        .min(end.saturating_add(self.decoder.prefill_slice_size()));
-                    let next = &source[end..next_end];
-                    let project_logits = end == source.len();
-                    if let Some(point) = self
-                        .prefix_states
-                        .turns
-                        .get(&seq)
-                        .and_then(|turn| turn.interior_point(start, end))
-                        && self.has_prefill_ckpt_headroom_for(seq)
-                    {
-                        self.decoder.arm_prefill_ckpt(point.row - start);
-                    }
-                    self.decoder.begin_resumable_prefill_pass(
-                        chunk,
-                        next,
-                        project_logits,
-                        budget,
-                    )?
+                    None
                 };
-                match run_outcome {
-                    super::decoder::ResumablePrefillOutcome::Paused(run) => {
-                        self.prefill_runs.insert(seq, *run);
-                        Ok(ScheduledPrefillPass::Paused)
-                    }
-                    super::decoder::ResumablePrefillOutcome::Done(logits) => {
-                        let ckpt_caches = self.decoder.take_prefill_ckpt();
-                        let interior = self
-                            .prefix_states
-                            .turns
-                            .get(&seq)
-                            .and_then(|turn| turn.interior_point(start, end));
-                        let chunk = &source[start..end];
-                        if self.mtp_tracking(seq) {
-                            let hidden = self.decoder.last_chunk_hidden.clone();
-                            self.observe_mtp_chunk(seq, chunk, &hidden)?;
-                            // `observe_mtp_chunk` -> `draft_prefill_window` may
-                            // submit `async_eval` GPU work on Metal after
-                            // `ResumablePrefill`'s blocking `eval`.
-                            post_eval_async_work = true;
-                        } else if self.mtp.has_owner(seq) {
-                            self.observe_mtp(seq, chunk, &[])?;
-                        }
-                        let cut_ok = self
-                            .prefix_states
-                            .turns
-                            .get(&seq)
-                            .is_some_and(|turn| turn.cold_pass(start, end));
-                        if let (Some(point), Some(ckpt_caches)) = (interior, ckpt_caches)
-                            && self.reach_interior_prefix_point(seq, point.row, cut_ok, ckpt_caches)
+
+                let mut subchunks_in_pass = 0usize;
+                loop {
+                    let (sub_start, sub_end, run_outcome) = if let Some(paused) =
+                        active_paused.take()
+                    {
+                        let s = paused.start;
+                        let e = paused.end;
+                        let need = self.decoder.config.ngram_size.saturating_sub(1);
+                        let history_tail = &source[s.saturating_sub(need)..s];
+                        if e <= source.len()
+                            && self
+                                .decoder
+                                .scheduled_chunk_ple()
+                                .is_some_and(|(owner, pf)| {
+                                    owner == seq && pf.matches(history_tail, &source[s..e])
+                                })
+                            && let Some((_, pf)) = self.decoder.take_scheduled_chunk_ple()
                         {
-                            // `publish_prefix_point_with_caches` -> `cell_from_caches`
-                            // submits `async_eval` quantization/copy work on Metal
-                            // after `ResumablePrefill`'s blocking `eval`.
-                            post_eval_async_work = true;
+                            self.decoder.install_next_chunk_ple(pf);
                         }
-                        if self.reach_prefix_point(seq, end, cut_ok) {
-                            post_eval_async_work = true;
+                        let outcome = self.decoder.step_resumable_prefill_pass(paused, budget)?;
+                        (s, e, outcome)
+                    } else {
+                        let s = self.decoder.history.len();
+                        if s < start || s >= end {
+                            return Err(Error::from_reason(format!(
+                                "Qwen4 resumable prefill history cursor {s} outside [{start}..{end})"
+                            )));
                         }
-                        self.close_prefill_owner(seq);
-                        if end == source.len() {
-                            Ok(ScheduledPrefillPass::Done(Some(
-                                logits.squeeze(Some(&[1]))?,
-                            )))
+                        let e = self.next_resumable_subchunk_end(seq, start, s, end, max_resumable);
+                        if let Some((owner, pf)) = self.decoder.take_scheduled_chunk_ple()
+                            && owner == seq
+                            && e.saturating_sub(s) > 1
+                        {
+                            self.decoder.install_next_chunk_ple(pf);
+                        }
+                        let sub_budget =
+                            if subchunks_in_pass == 0 || budget <= 0.0 || !budget.is_finite() {
+                                budget
+                            } else {
+                                let elapsed_ms = pass_started.elapsed().as_secs_f64() * 1000.0;
+                                (budget - elapsed_ms).max(0.0001)
+                            };
+                        let chunk = &source[s..e];
+                        let next_end = if e < end {
+                            self.next_resumable_subchunk_end(seq, start, e, end, max_resumable)
                         } else {
-                            Ok(ScheduledPrefillPass::Done(None))
+                            let next_slice_end =
+                                self.next_scheduled_prefill_end(seq, source.len(), end);
+                            if next_slice_end > end {
+                                self.next_resumable_subchunk_end(
+                                    seq,
+                                    end,
+                                    end,
+                                    next_slice_end,
+                                    max_resumable,
+                                )
+                            } else {
+                                end
+                            }
+                        };
+                        let next = &source[e..next_end];
+                        let project_logits = e == source.len();
+                        if let Some(point) = self
+                            .prefix_states
+                            .turns
+                            .get(&seq)
+                            .and_then(|turn| turn.interior_point(s, e))
+                            && self.has_prefill_ckpt_headroom_for(seq)
+                        {
+                            self.decoder.arm_prefill_ckpt(point.row - s);
+                        }
+                        let outcome = self.decoder.begin_resumable_prefill_pass_for_slice(
+                            chunk,
+                            next,
+                            project_logits,
+                            sub_budget,
+                            start,
+                            end,
+                        )?;
+                        (s, e, outcome)
+                    };
+
+                    pass_ple_wait_ns = pass_ple_wait_ns
+                        .saturating_add(std::mem::take(&mut self.decoder.last_prefill_ple_wait_ns));
+
+                    match run_outcome {
+                        super::decoder::ResumablePrefillOutcome::Paused(run) => {
+                            if let Some(pf) = self.decoder.take_next_chunk_ple() {
+                                self.decoder.set_scheduled_chunk_ple(seq, pf);
+                            }
+                            self.prefill_runs.insert(seq, *run);
+                            return Ok(ScheduledPrefillPass::Paused);
+                        }
+                        super::decoder::ResumablePrefillOutcome::Done(logits) => {
+                            let ckpt_caches = self.decoder.take_prefill_ckpt();
+                            let interior = self
+                                .prefix_states
+                                .turns
+                                .get(&seq)
+                                .and_then(|turn| turn.interior_point(sub_start, sub_end));
+                            let chunk = &source[sub_start..sub_end];
+                            if self.mtp_tracking(seq) {
+                                let hidden = self.decoder.last_chunk_hidden.clone();
+                                self.observe_mtp_chunk(seq, chunk, &hidden)?;
+                                // `observe_mtp_chunk` -> `draft_prefill_window` may
+                                // submit `async_eval` GPU work on Metal after
+                                // `ResumablePrefill`'s blocking `eval`.
+                                post_eval_async_work = true;
+                            } else if self.mtp.has_owner(seq) {
+                                self.observe_mtp(seq, chunk, &[])?;
+                            }
+                            let cut_ok = self
+                                .prefix_states
+                                .turns
+                                .get(&seq)
+                                .is_some_and(|turn| turn.cold_pass(sub_start, sub_end));
+                            if let (Some(point), Some(ckpt_caches)) = (interior, ckpt_caches)
+                                && self.reach_interior_prefix_point(
+                                    seq,
+                                    point.row,
+                                    cut_ok,
+                                    ckpt_caches,
+                                )
+                            {
+                                // `publish_prefix_point_with_caches` -> `cell_from_caches`
+                                // submits `async_eval` quantization/copy work on Metal
+                                // after `ResumablePrefill`'s blocking `eval`.
+                                post_eval_async_work = true;
+                            }
+                            if self.reach_prefix_point(seq, sub_end, cut_ok) {
+                                post_eval_async_work = true;
+                            }
+                            subchunks_in_pass += 1;
+                            if sub_end < end {
+                                let elapsed = pass_started.elapsed().as_secs_f64() * 1000.0;
+                                if budget > 0.0 && budget.is_finite() && elapsed >= budget * 0.5 {
+                                    if post_eval_async_work {
+                                        crate::transformer::paged_kv_cache_adapter::synchronize_stream_checked(
+                                            stream,
+                                            "qwen4::prefill::between_chunks::sync",
+                                        )?;
+                                    }
+                                    if let Some(pf) = self.decoder.take_next_chunk_ple() {
+                                        self.decoder.set_scheduled_chunk_ple(seq, pf);
+                                    }
+                                    self.prefill_runs.insert(
+                                        seq,
+                                        super::decoder::ResumablePrefill::between_chunks(
+                                            start,
+                                            end,
+                                            sub_end,
+                                            self.decoder.config.num_hidden_layers,
+                                        ),
+                                    );
+                                    return Ok(ScheduledPrefillPass::Paused);
+                                }
+                                continue;
+                            }
+                            self.close_prefill_owner(seq);
+                            if end == source.len() {
+                                let _ = self.decoder.take_next_chunk_ple();
+                                self.decoder.clear_scheduled_chunk_ple_for(seq);
+                                return Ok(ScheduledPrefillPass::Done(Some(
+                                    logits.squeeze(Some(&[1]))?,
+                                )));
+                            } else {
+                                if let Some(pf) = self.decoder.take_next_chunk_ple() {
+                                    self.decoder.set_scheduled_chunk_ple(seq, pf);
+                                }
+                                return Ok(ScheduledPrefillPass::Done(None));
+                            }
                         }
                     }
                 }
             })()
         };
+        self.decoder.last_prefill_ple_wait_ns = pass_ple_wait_ns;
         crate::transformer::paged_kv_cache_adapter::record_base_gpu_stream_if_default();
         self.decoder.set_capture_chunk_hidden(prev_capture);
         self.decoder.set_hidden_taps_skip_before_row(None);
         if outcome.is_err() {
             let _ = self.decoder.take_prefill_ckpt();
+            let _ = self.decoder.take_next_chunk_ple();
+            self.decoder.clear_scheduled_chunk_ple_for(seq);
             self.prefill_runs.remove(&seq);
             if let Some(turn) = self.prefix_states.turns.get_mut(&seq) {
                 turn.single_pass_ckpt = false;
@@ -6506,28 +6968,43 @@ impl HybridSchedulerBackend for Inner {
         set_last_prefill_slice_synchronized(self, false);
         self.active_scheduled_seqs.remove(&seq);
         self.prefill_runs.remove(&seq);
+        self.decoder.clear_scheduled_chunk_ple_for(seq);
         if self.active_seq == Some(seq) {
             let _ = self.decoder.take_prefill_ckpt();
         }
+        // Confirm any open in-place-GDN MTP wave via checked GPU sync BEFORE
+        // any unchecked stream drain (`synchronize`, `drain_paged_writes_before_release`)
+        // can consume Metal's one-shot command-buffer error while a sibling lane
+        // is still waiting to commit.
+        self.sync_open_mtp_wave_before_drain(
+            "qwen4::mtp::release_cache_eval",
+            "qwen4::mtp::release_cache_sync",
+        );
+        self.sync_open_metal_multi_lane_tree_before_drain(
+            "qwen4::multi_lane_tree_metal::release_cache_sync",
+        );
         self.abort_scheduled_solo_verify_tree_impl(seq);
         self.abort_scheduled_solo_verify_tree_metal(seq);
-        if self.decoder.pending_tree_commit_owner() == Some(seq) {
+        self.abort_scheduled_multi_lane_verify_tree_impl(&[seq]);
+        self.abort_scheduled_multi_lane_verify_tree_metal(&[seq]);
+        if self.decoder.pending_tree_commit_only_owner(seq) {
             if self
                 .decoder
                 .flush_pending_tree_commit("qwen4::decoder::release_cache")
                 .is_err()
             {
                 crate::array::synchronize();
-                self.decoder.discard_pending_tree_commit();
             }
+            self.decoder.discard_pending_tree_commit();
         } else if self.decoder.has_pending_tree_commit() {
-            // A live peer owns the deferred commit: synchronously evaluate and
-            // run checked GPU stream sync BEFORE `drain_paged_writes_before_release`
-            // runs unchecked `Stream::synchronize()` (which would swallow a Metal
-            // execution error). If the owner's commit fails, quarantine ONLY that
-            // owner by `SeqId`, drop its failed buffers after sync, and still
-            // release `seq`'s own block table so healthy peers continue unaffected.
-            let owner = self.decoder.pending_tree_commit_owner();
+            // A live peer owns (or shares) the pending commit: synchronously
+            // evaluate and run checked GPU stream sync BEFORE
+            // `drain_paged_writes_before_release` runs unchecked
+            // `Stream::synchronize()` (which would swallow a Metal execution
+            // error). If the commit fails, quarantine every surviving owner by
+            // `SeqId`, drop failed buffers after sync, and still release `seq`'s
+            // own block table so healthy peers continue unaffected.
+            let owners = self.decoder.pending_tree_commit_owners().to_vec();
             if let Err(err) = self
                 .decoder
                 .eval_pending_tree_commit("qwen4::decoder::release_cache")
@@ -6535,14 +7012,17 @@ impl HybridSchedulerBackend for Inner {
                 tracing::warn!(
                     target: "mlx_core::qwen4_exp::prefix",
                     seq,
-                    owner = ?owner,
+                    owners = ?owners,
                     error = %err,
-                    "live owner's deferred Metal tree commit failed during peer cache release; quarantining owner and releasing peer"
+                    "live owner's pending Metal tree commit failed during peer cache release; quarantining surviving owners and releasing peer"
                 );
                 crate::array::synchronize();
                 self.decoder.discard_pending_tree_commit();
-                if let Some(owner_seq) = owner {
-                    self.decoder.mark_tree_commit_failed(owner_seq, err.reason);
+                for owner_seq in owners {
+                    if owner_seq != seq {
+                        self.decoder
+                            .mark_tree_commit_failed(owner_seq, err.reason.clone());
+                    }
                 }
             }
         }
@@ -6585,27 +7065,38 @@ impl HybridSchedulerBackend for Inner {
         set_last_prefill_slice_synchronized(self, false);
         self.media_specs.remove(&seq);
         self.prefill_runs.remove(&seq);
+        self.decoder.clear_scheduled_chunk_ple_for(seq);
         if self.active_seq == Some(seq) {
             let _ = self.decoder.take_prefill_ckpt();
         }
+        self.sync_open_mtp_wave_before_drain(
+            "qwen4::mtp::preempt_cache_eval",
+            "qwen4::mtp::preempt_cache_sync",
+        );
+        self.sync_open_metal_multi_lane_tree_before_drain(
+            "qwen4::multi_lane_tree_metal::preempt_cache_sync",
+        );
         self.abort_scheduled_solo_verify_tree_impl(seq);
         self.abort_scheduled_solo_verify_tree_metal(seq);
-        if self.decoder.pending_tree_commit_owner() == Some(seq) {
+        self.abort_scheduled_multi_lane_verify_tree_impl(&[seq]);
+        self.abort_scheduled_multi_lane_verify_tree_metal(&[seq]);
+        if self.decoder.pending_tree_commit_only_owner(seq) {
             if self
                 .decoder
                 .flush_pending_tree_commit("qwen4::decoder::preempt_cache")
                 .is_err()
             {
                 crate::array::synchronize();
-                self.decoder.discard_pending_tree_commit();
             }
+            self.decoder.discard_pending_tree_commit();
         } else if self.decoder.has_pending_tree_commit() {
-            // Live peer owns the deferred commit: synchronously confirm completion
-            // BEFORE `drain_paged_writes_before_release` can swallow a Metal error.
-            // If the owner's commit fails, quarantine ONLY that owner by `SeqId`,
-            // drop its failed buffers after sync, and still release the preemption
-            // victim's block table so memory-pressure preemption never strands it.
-            let owner = self.decoder.pending_tree_commit_owner();
+            // Live peer owns (or shares) the pending commit: synchronously
+            // confirm completion BEFORE `drain_paged_writes_before_release` can
+            // swallow a Metal error. If the commit fails, quarantine every
+            // surviving owner by `SeqId`, drop failed buffers after sync, and
+            // still release the preemption victim's block table so memory-
+            // pressure preemption never strands it.
+            let owners = self.decoder.pending_tree_commit_owners().to_vec();
             if let Err(err) = self
                 .decoder
                 .eval_pending_tree_commit("qwen4::decoder::preempt_cache")
@@ -6613,14 +7104,17 @@ impl HybridSchedulerBackend for Inner {
                 tracing::warn!(
                     target: "mlx_core::qwen4_exp::prefix",
                     seq,
-                    owner = ?owner,
+                    owners = ?owners,
                     error = %err,
-                    "live owner's deferred Metal tree commit failed during peer preemption; quarantining owner and releasing victim"
+                    "live owner's pending Metal tree commit failed during peer preemption; quarantining surviving owners and releasing victim"
                 );
                 crate::array::synchronize();
                 self.decoder.discard_pending_tree_commit();
-                if let Some(owner_seq) = owner {
-                    self.decoder.mark_tree_commit_failed(owner_seq, err.reason);
+                for owner_seq in owners {
+                    if owner_seq != seq {
+                        self.decoder
+                            .mark_tree_commit_failed(owner_seq, err.reason.clone());
+                    }
                 }
             }
         }
@@ -6652,18 +7146,53 @@ impl HybridSchedulerBackend for Inner {
         set_last_prefill_slice_synchronized(self, false);
         self.media_specs.remove(&seq);
         self.prefill_runs.remove(&seq);
+        self.decoder.clear_scheduled_chunk_ple_for(seq);
+        self.sync_open_mtp_wave_before_drain(
+            "qwen4::mtp::release_recurrent_eval",
+            "qwen4::mtp::release_recurrent_sync",
+        );
+        self.sync_open_metal_multi_lane_tree_before_drain(
+            "qwen4::multi_lane_tree_metal::release_recurrent_sync",
+        );
         self.abort_scheduled_solo_verify_tree_impl(seq);
         self.abort_scheduled_solo_verify_tree_metal(seq);
-        // Only flush/discard a deferred Metal tree commit when `seq` itself owns
-        // it; evicting a parked peer must NEVER drop an active sequence's writes.
-        if self.decoder.pending_tree_commit_owner() == Some(seq)
-            && self
+        self.abort_scheduled_multi_lane_verify_tree_impl(&[seq]);
+        self.abort_scheduled_multi_lane_verify_tree_metal(&[seq]);
+        // Only flush/discard a pending Metal tree commit when `seq` is its SOLE
+        // owner; if `self.active_seq == Some(seq)` and a surviving peer owns or
+        // shares a pending commit, confirm and quarantine surviving peers BEFORE
+        // `self.decoder.reset()` discards `pending_tree_commit_seqs`.
+        if self.decoder.pending_tree_commit_only_owner(seq) {
+            if self
                 .decoder
                 .flush_pending_tree_commit("qwen4::decoder::release_recurrent")
                 .is_err()
-        {
-            crate::array::synchronize();
+            {
+                crate::array::synchronize();
+            }
             self.decoder.discard_pending_tree_commit();
+        } else if self.active_seq == Some(seq) && self.decoder.has_pending_tree_commit() {
+            let owners = self.decoder.pending_tree_commit_owners().to_vec();
+            if let Err(err) = self
+                .decoder
+                .eval_pending_tree_commit("qwen4::decoder::release_recurrent")
+            {
+                tracing::warn!(
+                    target: "mlx_core::qwen4_exp::prefix",
+                    seq,
+                    owners = ?owners,
+                    error = %err,
+                    "live peer's pending Metal tree commit failed during active recurrent release; quarantining surviving peers"
+                );
+                crate::array::synchronize();
+                self.decoder.discard_pending_tree_commit();
+                for owner_seq in owners {
+                    if owner_seq != seq {
+                        self.decoder
+                            .mark_tree_commit_failed(owner_seq, err.reason.clone());
+                    }
+                }
+            }
         }
         self.decoder.clear_tree_commit_failed(seq);
         self.discard_bf16_decode_checkpoint(seq);
@@ -7213,11 +7742,20 @@ fn migrate_paged_to_ssd_kv(
         }
         return Err((err, had_live_paged && !tore_down_broken_ssd_kv));
     }
-    let flush_res = ctx
-        .decoder
-        .flush_pending_tree_commit("qwen4::ssd_kv::activate")
-        .and_then(|()| ctx.decoder.settle_metal_pending_gdn())
-        .and_then(|()| ctx.decoder.settle_cuda_pending_gdn());
+    let flush_res = (|| -> Result<()> {
+        if ctx.decoder.has_pending_tree_commit() {
+            let owners = ctx.decoder.pending_tree_commit_owners().to_vec();
+            if let Err(err) = ctx
+                .decoder
+                .eval_and_quarantine_pending_tree_commit(seq, "qwen4::ssd_kv::activate")
+                && (owners.is_empty() || owners.contains(&seq))
+            {
+                return Err(err);
+            }
+        }
+        ctx.decoder.settle_metal_pending_gdn()?;
+        ctx.decoder.settle_cuda_pending_gdn()
+    })();
     if let Err(err) = flush_res {
         if tore_down_broken_ssd_kv
             && let Err(restore_err) = restore_paged_pool_parts(
@@ -7390,6 +7928,11 @@ fn migrate_paged_to_ssd_kv(
         }
 
         let mut released_live_seqs = Vec::new();
+        let _ = ctx.mtp.sync_open_wave_checked(
+            ctx.decoder.paged.as_mut(),
+            "qwen4::mtp::ssd_kv_activate_eval",
+            "qwen4::mtp::ssd_kv_activate_sync",
+        );
         if let Some(adapter) = &mut ctx.decoder.paged {
             drain_paged_writes_before_release(adapter);
             let live_seqs = adapter.live_seq_ids();
@@ -7423,6 +7966,7 @@ fn migrate_paged_to_ssd_kv(
         ctx.row_last_used.retain(|&id, _| id == seq);
         ctx.media_specs.clear();
         ctx.prefill_runs.clear();
+        ctx.decoder.clear_scheduled_chunk_ple();
         for peer in peers {
             invalidate_parked_saved_history_slot(ctx.saved_history, peer);
             ctx.mtp.release(peer);
@@ -7666,6 +8210,11 @@ impl BarrierKvReclaimer<'_> {
                         .as_ref()
                         .is_some_and(|adapter| adapter.block_table_for(victim).is_some());
                     if had_table {
+                        let _ = self.mtp.sync_open_wave_checked(
+                            decoder.paged.as_mut(),
+                            "qwen4::mtp::barrier_evict_eval",
+                            "qwen4::mtp::barrier_evict_sync",
+                        );
                         decoder.eval_and_quarantine_pending_tree_commit(
                             self.keep_seq,
                             "qwen4::decoder::barrier_evict",
@@ -7692,6 +8241,7 @@ impl BarrierKvReclaimer<'_> {
                     self.row_last_used.remove(&victim);
                     self.media_specs.remove(&victim);
                     self.prefill_runs.remove(&victim);
+                    decoder.clear_scheduled_chunk_ple_for(victim);
                     self.prefix_states.end_turn(victim);
                     if let Some(disk) = self.disk.as_mut() {
                         disk.close(victim);
@@ -8089,6 +8639,8 @@ impl Inner {
                 .astype(crate::array::DType::Int32);
         }
         let (seq, token) = rows[0];
+        self.confirm_pending_tree_commit_for_peer(Some(seq), "qwen4::decoder::decode_step_greedy")?;
+        self.decoder.check_tree_commit_failed(seq)?;
         self.activate_paged_seq(seq)?;
         let tok = self.decoder.step_greedy(token)?;
         if self.mtp.has_owner(seq) {
@@ -8098,6 +8650,15 @@ impl Inner {
         Ok(tok)
     }
     fn decode_lanes_greedy(&mut self, rows: &[(SeqId, u32)]) -> Result<MxArray> {
+        if self.decoder.has_pending_tree_commit() {
+            let _ = self.decoder.eval_and_quarantine_pending_tree_commit(
+                rows[0].0,
+                "qwen4::decoder::decode_lanes_greedy",
+            );
+        }
+        for &(seq, _) in rows {
+            self.decoder.check_tree_commit_failed(seq)?;
+        }
         let started = std::time::Instant::now();
         let capture_taps = self.draft.is_some() && self.decoder.hidden_tap_layers().is_some();
         let mut lanes = Vec::with_capacity(rows.len());
@@ -8188,6 +8749,7 @@ impl Inner {
             return self.decode_shared_layers(rows);
         }
         let &(seq, token) = &rows[0];
+        self.confirm_pending_tree_commit_for_peer(Some(seq), "qwen4::decoder::decode_step")?;
         self.decoder.check_tree_commit_failed(seq)?;
         self.activate_paged_seq(seq)?;
         // The shared scheduler slices [batch, 1, vocabulary] before sampling
@@ -8220,6 +8782,14 @@ impl Inner {
     /// `rows` through `Decoder::lanes_step`: each row's state leaves its
     /// parked slot for the step and returns to it advanced.
     fn decode_lanes(&mut self, rows: &[(SeqId, u32)]) -> Result<MxArray> {
+        if self.decoder.has_pending_tree_commit() {
+            let _ = self
+                .decoder
+                .eval_and_quarantine_pending_tree_commit(rows[0].0, "qwen4::decoder::decode_lanes");
+        }
+        for &(seq, _) in rows {
+            self.decoder.check_tree_commit_failed(seq)?;
+        }
         let started = std::time::Instant::now();
         let mut lanes = Vec::with_capacity(rows.len());
         let mut result = (|| {
@@ -8276,6 +8846,15 @@ impl Inner {
         result
     }
     fn decode_shared_layers(&mut self, rows: &[(SeqId, u32)]) -> Result<MxArray> {
+        if self.decoder.has_pending_tree_commit() {
+            let _ = self.decoder.eval_and_quarantine_pending_tree_commit(
+                rows[0].0,
+                "qwen4::decoder::decode_shared_layers",
+            );
+        }
+        for &(seq, _) in rows {
+            self.decoder.check_tree_commit_failed(seq)?;
+        }
         let started = std::time::Instant::now();
         let mut recorded = Vec::with_capacity(rows.len());
         let result = (|| {

@@ -9,6 +9,7 @@ use napi::bindgen_prelude::*;
 
 use super::common::{Qwen4HcInjectWeight, Qwen4MoeRoutedWeights, Qwen4MoeSharedWeights};
 use super::metal::GdnVerifyBatchOutputs;
+use super::{GdnDeferredLanesOutcome, GdnVerifyBatchLanesOutputs};
 use crate::accelerator::{ActiveBackend, active_backend};
 use crate::array::{DType, MxArray};
 
@@ -2103,19 +2104,6 @@ pub fn gdn_verify_batch_direct_cuda(
     )))
 }
 
-/// Outputs of [`gdn_verify_batch_deferred_lanes_cuda`] returning per-lane
-/// `[1, Hv, 128, 128]` FP32 recurrent states with zero concatenation copies.
-#[allow(dead_code)]
-pub struct GdnVerifyBatchLanesOutputs {
-    pub out: MxArray,
-    pub state_outs: Vec<MxArray>,
-    pub conv_out: MxArray,
-    pub k_tape: MxArray,
-    pub v_tape: MxArray,
-    pub g_tape: MxArray,
-    pub beta_tape: MxArray,
-}
-
 /// Zero-copy per-lane multi-pointer deferred-fold CUDA GDN verify kernel
 /// (`mlx_qwen4_gdn_verify_batch_lanes_cuda`, `1 <= state_ins.len() <= 4`).
 ///
@@ -2213,18 +2201,6 @@ pub fn gdn_verify_batch_deferred_lanes_cuda(
         g_tape,
         beta_tape,
     }))
-}
-
-/// Outcome of [`gdn_verify_batch_deferred_lanes_owned_cuda`].
-///
-/// Consuming owned `state_ins` lets the deferred-fold verify kernel donate
-/// uniquely owned active-lane state buffers in-place (`S_pre -> S_settled`) and
-/// drop all caller handles before returning lazy outputs. When unsupported,
-/// the untouched `state_ins` are returned.
-#[allow(dead_code)]
-pub enum GdnDeferredLanesOutcome {
-    Ready(GdnVerifyBatchLanesOutputs),
-    Unsupported(Vec<MxArray>),
 }
 
 /// Owned zero-copy per-lane multi-pointer deferred-fold CUDA GDN verify kernel

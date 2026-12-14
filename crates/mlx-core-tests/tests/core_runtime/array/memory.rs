@@ -2,12 +2,14 @@ use mlx_core::array::memory::{
     FreeReleasedSources, PAGED_PREFILL_CHUNK_SIZE_DEFAULT,
     PRIVACY_FILTER_CACHE_CLEAR_INTERVAL_DEFAULT, SoftTrimPhase, TEST_CLEAR_CACHE_CALLS,
     TEST_SOFT_TRIM_CALLS, TEST_TRIM_CACHE_CALLS, cuda_soft_trim_effective_cap, materialize_weights,
-    maybe_clear_cache_for_paged_step, paged_decode_cache_clear_interval, parse_chunk_size,
-    parse_privacy_filter_cache_clear_interval, should_clear_for_privacy_filter_call,
-    soft_trim_bounds, soft_trim_bounds_for_cuda, soft_trim_bounds_for_metal_cap, soft_trim_cache,
-    trim_cache, trim_cache_if_above,
+    maybe_clear_cache_for_paged_step, metal_soft_trim_target, paged_decode_cache_clear_interval,
+    parse_chunk_size, parse_privacy_filter_cache_clear_interval,
+    should_clear_for_privacy_filter_call, soft_trim_bounds, soft_trim_bounds_for_cuda,
+    soft_trim_bounds_for_metal_cap, soft_trim_cache, trim_cache, trim_cache_if_above,
+    trim_metal_cache_on_idle,
 };
 use mlx_core::array::{DType, MxArray};
+use mlx_core::engine::governor::host::Pressure;
 
 /// The empty pass still mints a witness — nothing was read off disk, so its
 /// counts must be zero. `cold_tier::build_model_fingerprint` keys its
@@ -508,5 +510,233 @@ fn soft_trim_bounds_and_soft_trim_cache_enforce_2x_hysteresis() {
         TEST_SOFT_TRIM_CALLS.with(std::cell::Cell::get),
         checks_before_step + 1,
         "paged decode step cadence must invoke soft_trim_cache"
+    );
+}
+
+#[test]
+fn metal_soft_trim_target_respects_pressure_cap_and_phase_matrix() {
+    const MIB: u64 = 1u64 << 20;
+    const GIB: u64 = 1u64 << 30;
+
+    // 1. Empty cache never trims regardless of cap, phase, or pressure.
+    for phase in [SoftTrimPhase::Prefill, SoftTrimPhase::Decode] {
+        for cap in [None, Some(0), Some(4 * GIB)] {
+            for pressure in [
+                None,
+                Some(Pressure::Normal),
+                Some(Pressure::Warning),
+                Some(Pressure::Critical),
+            ] {
+                assert_eq!(
+                    metal_soft_trim_target(phase, 0, cap, 128 * GIB, pressure),
+                    None,
+                    "cache_bytes=0 must always return None (phase={phase:?}, cap={cap:?}, pressure={pressure:?})"
+                );
+            }
+        }
+    }
+
+    // 2. Explicit zero cap drains immediately whenever cache > 0.
+    for phase in [SoftTrimPhase::Prefill, SoftTrimPhase::Decode] {
+        for pressure in [
+            None,
+            Some(Pressure::Normal),
+            Some(Pressure::Warning),
+            Some(Pressure::Critical),
+        ] {
+            assert_eq!(
+                metal_soft_trim_target(phase, 64 * MIB, Some(0), 128 * GIB, pressure),
+                Some(0)
+            );
+        }
+    }
+
+    // 3. Critical pressure always drains immediately to 0.
+    for phase in [SoftTrimPhase::Prefill, SoftTrimPhase::Decode] {
+        for cap in [None, Some(4 * GIB), Some(16 * GIB)] {
+            assert_eq!(
+                metal_soft_trim_target(phase, 128 * MIB, cap, 128 * GIB, Some(Pressure::Critical)),
+                Some(0)
+            );
+        }
+    }
+
+    // 4. Normal pressure with a positive coordinator cap keeps `<= cap` warm
+    //    (eliminating BufferCache / ResidencySets ping-pong thrash) and trims
+    //    excursions above `cap` incrementally by at most 512 MiB down to `cap`.
+    for phase in [SoftTrimPhase::Prefill, SoftTrimPhase::Decode] {
+        assert_eq!(
+            metal_soft_trim_target(
+                phase,
+                2 * GIB,
+                Some(4 * GIB),
+                128 * GIB,
+                Some(Pressure::Normal)
+            ),
+            None
+        );
+        assert_eq!(
+            metal_soft_trim_target(
+                phase,
+                4 * GIB,
+                Some(4 * GIB),
+                128 * GIB,
+                Some(Pressure::Normal)
+            ),
+            None
+        );
+        // Slightly over cap: clamps to `cap` (4 GiB).
+        assert_eq!(
+            metal_soft_trim_target(
+                phase,
+                4 * GIB + 256 * MIB,
+                Some(4 * GIB),
+                128 * GIB,
+                Some(Pressure::Normal)
+            ),
+            Some(4 * GIB)
+        );
+        // Far over cap: incremental 512 MiB step (`5 GiB -> 4.5 GiB`).
+        assert_eq!(
+            metal_soft_trim_target(
+                phase,
+                5 * GIB,
+                Some(4 * GIB),
+                128 * GIB,
+                Some(Pressure::Normal)
+            ),
+            Some(4 * GIB + 512 * MIB)
+        );
+    }
+
+    // 5. Normal pressure without an active coordinator cap falls back to
+    //    bounded host-RAM thresholds (`metal_cache_clear_threshold_for(None, total)`
+    //    for Prefill, `soft_trim_bounds_for_metal_cap(Decode, total)` for Decode).
+    assert_eq!(
+        metal_soft_trim_target(
+            SoftTrimPhase::Prefill,
+            2 * GIB,
+            None,
+            128 * GIB,
+            Some(Pressure::Normal)
+        ),
+        None
+    );
+    assert_eq!(
+        metal_soft_trim_target(
+            SoftTrimPhase::Prefill,
+            2 * GIB + 1,
+            None,
+            128 * GIB,
+            Some(Pressure::Normal)
+        ),
+        Some(GIB)
+    );
+    assert_eq!(
+        metal_soft_trim_target(
+            SoftTrimPhase::Prefill,
+            GIB + 1,
+            None,
+            32 * GIB,
+            Some(Pressure::Normal)
+        ),
+        Some(512 * MIB)
+    );
+    assert_eq!(
+        metal_soft_trim_target(
+            SoftTrimPhase::Prefill,
+            512 * MIB + 1,
+            None,
+            16 * GIB,
+            Some(Pressure::Normal)
+        ),
+        Some(256 * MIB)
+    );
+    assert_eq!(
+        metal_soft_trim_target(
+            SoftTrimPhase::Decode,
+            GIB,
+            None,
+            128 * GIB,
+            Some(Pressure::Normal)
+        ),
+        None
+    );
+    assert_eq!(
+        metal_soft_trim_target(
+            SoftTrimPhase::Decode,
+            GIB + 1,
+            None,
+            128 * GIB,
+            Some(Pressure::Normal)
+        ),
+        Some(512 * MIB)
+    );
+
+    // 6. Warning or unknown (`None`) pressure enforces conservative 2x trim
+    //    capped at 1 GiB (Prefill) / 512 MiB (Decode), respecting tight caps.
+    for pressure in [Some(Pressure::Warning), None] {
+        // 4 GiB cap -> Prefill high_water = 1 GiB -> target = 512 MiB.
+        assert_eq!(
+            metal_soft_trim_target(
+                SoftTrimPhase::Prefill,
+                GIB,
+                Some(4 * GIB),
+                128 * GIB,
+                pressure
+            ),
+            None
+        );
+        assert_eq!(
+            metal_soft_trim_target(
+                SoftTrimPhase::Prefill,
+                GIB + 1,
+                Some(4 * GIB),
+                128 * GIB,
+                pressure
+            ),
+            Some(512 * MIB)
+        );
+        // 4 GiB cap -> Decode high_water = 512 MiB -> target = 256 MiB.
+        assert_eq!(
+            metal_soft_trim_target(
+                SoftTrimPhase::Decode,
+                512 * MIB,
+                Some(4 * GIB),
+                128 * GIB,
+                pressure
+            ),
+            None
+        );
+        assert_eq!(
+            metal_soft_trim_target(
+                SoftTrimPhase::Decode,
+                512 * MIB + 1,
+                Some(4 * GIB),
+                128 * GIB,
+                pressure
+            ),
+            Some(256 * MIB)
+        );
+        // Tight 512 MiB cap -> eff_cap / 2 = 256 MiB -> target = 128 MiB for both phases.
+        for phase in [SoftTrimPhase::Prefill, SoftTrimPhase::Decode] {
+            assert_eq!(
+                metal_soft_trim_target(phase, 256 * MIB, Some(512 * MIB), 128 * GIB, pressure),
+                None
+            );
+            assert_eq!(
+                metal_soft_trim_target(phase, 256 * MIB + 1, Some(512 * MIB), 128 * GIB, pressure),
+                Some(128 * MIB)
+            );
+        }
+    }
+
+    // 7. `trim_metal_cache_on_idle` never invokes nuclear `clear_cache`.
+    let clears_before = TEST_CLEAR_CACHE_CALLS.with(std::cell::Cell::get);
+    let _ = trim_metal_cache_on_idle();
+    assert_eq!(
+        TEST_CLEAR_CACHE_CALLS.with(std::cell::Cell::get),
+        clears_before,
+        "trim_metal_cache_on_idle must never call nuclear clear_cache"
     );
 }

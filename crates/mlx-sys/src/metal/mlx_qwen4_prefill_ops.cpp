@@ -437,23 +437,30 @@ inline MTL::ComputePipelineState* clamp_pipe(
 // `set_input_array_with_budget` + `register_output_array` because
 // `register_output_array` calls `restore_input_budget` and would immediately
 // charge the full pool size back to `buffer_sizes_`.
+inline array zero_budget_alias(const array& arr) {
+  array view(Shape{0}, arr.dtype(), nullptr, {});
+  view.copy_shared_buffer(
+      arr, Strides{1}, arr.flags(), /*data_size=*/0, /*offset=*/0);
+  return view;
+}
+
 inline void bind_inplace_pool_output(
     metal::CommandEncoder& enc,
     const array& pool,
     int slot) {
-  array view(Shape{0}, pool.dtype(), nullptr, {});
-  view.copy_shared_buffer(
-      pool, Strides{1}, pool.flags(), /*data_size=*/0, /*offset=*/0);
+  array view = zero_budget_alias(pool);
   enc.set_output_array(view, slot);
 }
 
-// Bind a persistent KV pool or static weight input with 0 CB budget charge
-// while preserving full Metal residency, barriers, and cross-CB fences.
+// Bind a persistent KV pool input with 0 CB budget charge via a zero-size
+// shared-buffer alias while preserving full Metal residency, barriers, and
+// cross-CB fences, and preventing dual-pipe re-bindings (e.g. split + indep
+// fallback) from triggering `restore_input_budget` on the entire pool.
 inline void bind_pool_input_zero_budget(
     metal::CommandEncoder& enc,
     const array& pool,
     int slot) {
-  enc.set_input_array_with_budget(pool, slot, 0);
+  enc.set_input_array(zero_budget_alias(pool), slot);
 }
 
 inline void bind_large_weight_budget(
@@ -1787,6 +1794,14 @@ class Qwen4GdnPrefill final : public fast::Custom {
         MTL::Size((pro_total + pro_threads - 1) / pro_threads, 1, 1),
         MTL::Size(pro_threads, 1, 1));
 
+    auto bind_state_input = [&](int slot) {
+      if (has_state_ && bound_state.buffer().ptr() == inputs[8].buffer().ptr()) {
+        enc.set_input_array_with_budget(bound_state, slot, 0);
+      } else {
+        enc.set_input_array(bound_state, slot);
+      }
+    };
+
     // Stage 2: Single-kernel 4-SG Associative K-Split WY NAX (BT=16, v_slices=4
     // -> 128 TGs for Hv=32, 192 TGs for Hv=48, fused 32x32x32 / 32x32x16 NAX,
     // zero K_sh/W_sh/temp DRAM) on Apple10+ for T >= 64; sequential scan otherwise.
@@ -1804,7 +1819,7 @@ class Qwen4GdnPrefill final : public fast::Custom {
       enc.set_input_array(v_out, 2);
       enc.set_input_array(g, 3);
       enc.set_input_array(beta, 4);
-      enc.set_input_array(bound_state, 5);
+      bind_state_input(5);
       enc.set_output_array(outputs[0], 6);
       enc.set_output_array(outputs[1], 7);
       enc.set_bytes(p, 8);
@@ -1826,7 +1841,7 @@ class Qwen4GdnPrefill final : public fast::Custom {
       enc.set_input_array(v_out, 2);
       enc.set_input_array(g, 3);
       enc.set_input_array(beta, 4);
-      enc.set_input_array(bound_state, 5);
+      bind_state_input(5);
       enc.set_output_array(outputs[0], 6);
       enc.set_output_array(outputs[1], 7);
       enc.set_bytes(p, 8);

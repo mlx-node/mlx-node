@@ -50,14 +50,11 @@ mod tree;
 #[doc(hidden)]
 pub mod tree;
 
+#[cfg(feature = "test-hooks")]
+#[doc(hidden)]
+pub use budget::{BudgetAcceptance, BudgetLabel, VerifyBudget, logit_f64};
 #[cfg(not(feature = "test-hooks"))]
-pub(crate) use budget::VerifyBudget;
-#[cfg(feature = "test-hooks")]
-#[doc(hidden)]
-pub use budget::VerifyBudget;
-#[cfg(feature = "test-hooks")]
-#[doc(hidden)]
-pub use budget::{BudgetAcceptance, BudgetLabel};
+pub(crate) use budget::{BudgetLabel, VerifyBudget, logit_f64};
 #[cfg(not(feature = "test-hooks"))]
 pub(crate) use lattice::DraftLattice;
 #[cfg(feature = "test-hooks")]
@@ -74,12 +71,14 @@ pub use sam::{LookupAcceptance, LookupAgreement, LookupIndex};
 pub use tree::VerifyTree;
 #[cfg(not(feature = "test-hooks"))]
 pub(crate) use tree::{
-    TreeCostModel, TreeDeviceViews, TreeWalkResult, build_verify_tree, build_verify_tree_cost_aware,
+    GreedyTreePlan, TreeCostModel, TreeDeviceViews, TreeWalkResult, build_verify_tree,
+    build_verify_tree_cost_aware, plan_greedy_tree,
 };
 #[cfg(feature = "test-hooks")]
 #[doc(hidden)]
 pub use tree::{
-    TreeCostModel, TreeDeviceViews, TreeWalkResult, build_verify_tree, build_verify_tree_cost_aware,
+    GreedyTreePlan, TreeCostModel, TreeDeviceViews, TreeWalkResult, build_verify_tree,
+    build_verify_tree_cost_aware, plan_greedy_tree, plan_greedy_tree_chances,
 };
 
 mod consts {

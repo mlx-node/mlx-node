@@ -115,7 +115,7 @@ fn arm_synthetic_deferred_tree_commit_for(decoder: &mut Decoder, seq: SeqId) -> 
     let lazy = a.add(&b).unwrap();
     decoder.pending_tree_commit_flush.push(lazy.clone());
     decoder.has_deferred_tree_commit_pool_writes = true;
-    decoder.pending_tree_commit_seq = Some(seq);
+    decoder.pending_tree_commit_seqs = vec![seq];
     assert!(decoder.has_pending_tree_commit());
     assert_eq!(decoder.pending_tree_commit_owner(), Some(seq));
     lazy
@@ -133,8 +133,8 @@ fn deferred_tree_commit_drains_across_decoder_and_turn_switch_boundaries() {
     let lazy = arm_synthetic_deferred_tree_commit(&mut decoder);
     let state = decoder.take_state();
     assert!(
-        !decoder.has_pending_tree_commit(),
-        "take_state must drain deferred tree commit"
+        !decoder.has_deferred_tree_commit_writes(),
+        "take_state must flush deferred tree commit writes"
     );
     assert_eq!(
         lazy.astype(DType::Float32).unwrap().to_float32().unwrap()[0],
@@ -146,16 +146,16 @@ fn deferred_tree_commit_drains_across_decoder_and_turn_switch_boundaries() {
     let _ = arm_synthetic_deferred_tree_commit(&mut decoder);
     let _ = decoder.step(3).unwrap();
     assert!(
-        !decoder.has_pending_tree_commit(),
-        "step must drain deferred tree commit"
+        !decoder.has_deferred_tree_commit_writes(),
+        "step must flush deferred tree commit writes"
     );
 
     // `cell` drains deferred tree commit before taking snapshot.
     let _ = arm_synthetic_deferred_tree_commit(&mut decoder);
     let _ = decoder.cell(32).unwrap();
     assert!(
-        !decoder.has_pending_tree_commit(),
-        "cell must drain deferred tree commit"
+        !decoder.has_deferred_tree_commit_writes(),
+        "cell must flush deferred tree commit writes"
     );
 
     // `reset` discards cleanly.
@@ -183,8 +183,8 @@ fn deferred_tree_commit_drains_across_decoder_and_turn_switch_boundaries() {
     inner.scheduled_turn_opened(2);
     inner.activate_paged_seq(2).unwrap();
     assert!(
-        !inner.decoder.has_pending_tree_commit(),
-        "switching to peer sequence must drain deferred tree commit"
+        !inner.decoder.has_deferred_tree_commit_writes(),
+        "switching to peer sequence must flush deferred tree commit writes"
     );
     assert_eq!(
         lazy_switch
@@ -264,8 +264,8 @@ fn solo_tree_fallback_and_propose_failure_hook_drain_deferred_tree_commit() {
         .unwrap();
     assert!(out.is_none());
     assert!(
-        !inner.decoder.has_pending_tree_commit(),
-        "solo tree Ok(None) fallback must flush deferred tree commit"
+        !inner.decoder.has_deferred_tree_commit_writes(),
+        "solo tree Ok(None) fallback must flush deferred tree commit writes"
     );
     assert_eq!(
         lazy.astype(DType::Float32).unwrap().to_float32().unwrap()[0],
@@ -1796,8 +1796,8 @@ fn deferred_tree_commit_direct_index_write_survives_pool_growth() {
             .decoder
             .flush_pending_tree_commit("test::ref_flush")
             .unwrap();
-        assert!(!tested.decoder.has_pending_tree_commit());
-        assert!(!reference.decoder.has_pending_tree_commit());
+        assert!(!tested.decoder.has_deferred_tree_commit_writes());
+        assert!(!reference.decoder.has_deferred_tree_commit_writes());
 
         // 1. Assert exact bit-for-bit parity of committed `index_rows` across all
         //    full-attention layers (and non-zero mutation guard on newly committed blocks).

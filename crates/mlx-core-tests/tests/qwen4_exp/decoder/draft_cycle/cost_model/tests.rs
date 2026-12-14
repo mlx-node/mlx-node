@@ -2315,3 +2315,214 @@ fn cuda_verify_tree_mixed_wave_uses_propose_lanes_separately_from_verify_lanes()
         assert!((overridden.slope_ms - mixed.slope_ms).abs() < 1e-9);
     });
 }
+
+#[test]
+fn joint_tree_allocation_allocates_raggedly_for_high_conf_sam_plus_uncertain_peers() {
+    // 1 high-confidence 15-node SAM lane (14 candidate nodes after root) + 3 uncertain lanes.
+    let sam_hot = [0.95f32; 14];
+    let uncertain = [0.45f32, 0.25, 0.12, 0.05, 0.02, 0.01, 0.01];
+    let chances: [&[f32]; 4] = [&sam_hot, &uncertain, &uncertain, &uncertain];
+
+    // Compact CUDA MoE (256E/top-8): verify(4, T) = 36.5 + 1.7 * T, propose(4) = 8.4 ms.
+    // Ragged allocation assigns all 15 nodes to the SAM lane and 2 nodes to each
+    // uncertain peer (`[15, 2, 2, 2]`, 21 rows), strictly beating symmetric `[8, 8, 8, 8]`.
+    let cuda_model = WaveCostModel::with_moe_cuda(256, 8);
+    let cuda_alloc = cuda_model.choose_joint_tree_allocation(&chances, 32, 0, false);
+    assert_eq!(cuda_alloc.lane_nodes, vec![15, 2, 2, 2]);
+    assert_eq!(cuda_alloc.total_rows, 21);
+    assert!((cuda_alloc.expected_accepted - 18.65).abs() < 1e-4);
+    assert!(cuda_alloc.spec_rate > cuda_alloc.ar_rate);
+
+    let sym_expected =
+        (1.0 + 7.0 * 0.95) + 3.0 * (1.0 + 0.45 + 0.25 + 0.12 + 0.05 + 0.02 + 0.01 + 0.01);
+    let cuda_sym_rate =
+        sym_expected / (cuda_model.propose_cost(4) + cuda_model.effective_verify_cost(4, 32));
+    assert!(
+        cuda_alloc.spec_rate > cuda_sym_rate,
+        "CUDA ragged allocation ({:.5} tok/ms, {:?}) must strictly beat symmetric [8,8,8,8] ({:.5} tok/ms)",
+        cuda_alloc.spec_rate,
+        cuda_alloc.lane_nodes,
+        cuda_sym_rate
+    );
+
+    // Compact Metal MoE (256E/top-8): verify(4, T) = 23.2 + 0.55 * T, propose(4) = 6.689 ms.
+    // Lower marginal slope expands uncertain peers to 3 nodes (`[15, 3, 3, 3]`, 24 rows),
+    // still keeping all 15 SAM nodes and beating symmetric `[8, 8, 8, 8]`.
+    let metal_model = WaveCostModel::with_moe(256, 8);
+    let metal_alloc = metal_model.choose_joint_tree_allocation(&chances, 32, 0, false);
+    assert_eq!(metal_alloc.lane_nodes, vec![15, 3, 3, 3]);
+    assert_eq!(metal_alloc.total_rows, 24);
+    assert!((metal_alloc.expected_accepted - 19.40).abs() < 1e-4);
+    assert!(metal_alloc.spec_rate > metal_alloc.ar_rate);
+
+    let metal_sym_rate =
+        sym_expected / (metal_model.propose_cost(4) + metal_model.effective_verify_cost(4, 32));
+    assert!(
+        metal_alloc.spec_rate > metal_sym_rate,
+        "Metal ragged allocation ({:.5} tok/ms, {:?}) must strictly beat symmetric [8,8,8,8] ({:.5} tok/ms)",
+        metal_alloc.spec_rate,
+        metal_alloc.lane_nodes,
+        metal_sym_rate
+    );
+}
+
+#[test]
+fn joint_tree_allocation_pins_ar_peers_enforces_caps_and_handles_ar_fallback() {
+    let metal_model = WaveCostModel::with_moe(256, 8);
+
+    // 1. Mixed wave: 2 high-confidence speculative lanes (15 candidates each -> up to 16 nodes)
+    //    + 2 AR peer lanes (`&[]`): AR peers stay pinned at 1 while speculative peers absorb
+    //    the remaining 30 rows cleanly (`[15, 1, 15, 1]`, sum = 32 <= 32).
+    let hot_15 = [0.92f32; 15];
+    let empty: [f32; 0] = [];
+    let mixed =
+        metal_model.choose_joint_tree_allocation(&[&hot_15, &empty, &hot_15, &empty], 32, 0, false);
+    assert_eq!(mixed.lane_nodes, vec![15, 1, 15, 1]);
+    assert_eq!(mixed.total_rows, 32);
+    assert!(mixed.spec_rate > mixed.ar_rate);
+
+    // 2. Per-lane cap (`MAX_TREE_NODES = 16`): even when a speculative lane passes
+    //    20 high-confidence chances alongside 1 AR peer, it caps at 16 and AR stays at 1.
+    let over_cap = [0.95f32; 20];
+    let capped = metal_model.choose_joint_tree_allocation(&[&over_cap, &empty], 32, 0, false);
+    assert_eq!(capped.lane_nodes, vec![16, 1]);
+    assert_eq!(capped.total_rows, 17);
+
+    // 3. Tie-breaking: equal probabilities expand smallest `held[l]`, then smallest `l`.
+    let equal = [0.90f32; 4];
+    let tied =
+        metal_model.choose_joint_tree_allocation(&[&equal, &equal, &equal, &equal], 7, 0, false);
+    assert_eq!(tied.lane_nodes, vec![2, 2, 2, 1]);
+    assert_eq!(tied.total_rows, 7);
+
+    // 4. AR fallback vs sunk-cost rescue on borderline weak lanes (`with_moe_cuda(256, 8)`):
+    //    paying `propose(4) = 8.4 ms` loses to AR -> `[1, 1, 1, 1]` with `spec_rate < ar_rate`,
+    //    whereas sunk `propose_ms = 0.0` keeps profitable already-computed drafts (`[2, 2, 2, 2]`).
+    let cuda_model = WaveCostModel::with_moe_cuda(256, 8);
+    let weak = [0.22f32, 0.05];
+    let pre = cuda_model.choose_joint_tree_allocation(&[&weak, &weak, &weak, &weak], 32, 0, false);
+    assert_eq!(pre.lane_nodes, vec![1, 1, 1, 1]);
+    assert_eq!(pre.total_rows, 4);
+    assert!((pre.expected_accepted - 4.0).abs() < 1e-9);
+    assert!(
+        pre.spec_rate > 0.0 && pre.spec_rate < pre.ar_rate,
+        "AR fallback must still report best speculative rate ({:.5}) < ar_rate ({:.5})",
+        pre.spec_rate,
+        pre.ar_rate
+    );
+
+    let sunk = cuda_model.choose_joint_tree_allocation(&[&weak, &weak, &weak, &weak], 32, 0, true);
+    assert_eq!(sunk.lane_nodes, vec![2, 2, 2, 2]);
+    assert_eq!(sunk.total_rows, 8);
+    assert!(sunk.spec_rate > sunk.ar_rate);
+}
+
+#[test]
+fn speculative_hysteresis_entry_streak_deadband_backoff_and_reentry_reset() {
+    let mut hyst = SpeculativeHysteresis::new();
+    let lanes = 4usize;
+    let ctx = 1_024usize;
+
+    assert!((SpeculativeHysteresis::ENTER_AR_RATIO - 1.00).abs() < 1e-12);
+    assert!((SpeculativeHysteresis::EXIT_AR_RATIO - 1.10).abs() < 1e-12);
+    assert_eq!(SpeculativeHysteresis::ENTER_STREAK, 3);
+    assert_eq!(SpeculativeHysteresis::COOLDOWN_INIT, 16);
+    assert_eq!(SpeculativeHysteresis::COOLDOWN_MAX, 64);
+
+    // 1. Active state: requires 3 consecutive waves < 1.00; deadband [1.00, 1.10)
+    //    while active resets the entry streak cleanly.
+    assert!(!hyst.is_in_ar(lanes, ctx));
+    assert!(!hyst.should_skip_propose(lanes, ctx));
+
+    hyst.observe_ratio(lanes, ctx, 0.95);
+    hyst.observe_ratio(lanes, ctx, 0.90);
+    assert!(
+        !hyst.is_in_ar(lanes, ctx),
+        "2 waves < 1.00 must not enter AR"
+    );
+
+    hyst.observe_ratio(lanes, ctx, 1.02); // deadband resets streak
+    hyst.observe_ratio(lanes, ctx, 0.98);
+    hyst.observe_ratio(lanes, ctx, 0.85);
+    assert!(
+        !hyst.is_in_ar(lanes, ctx),
+        "streak reset by 1.02 must require 3 fresh consecutive < 1.00 waves"
+    );
+
+    // 3rd consecutive < 1.00 wave enters AR with COOLDOWN_INIT = 16.
+    hyst.observe_ratio(lanes, ctx, 0.99);
+    assert!(hyst.is_in_ar(lanes, ctx));
+    assert_eq!(hyst.cooldown_remaining(lanes, ctx), 16);
+
+    // Sibling (lanes, ctx_bucket) entries remain completely isolated.
+    assert!(!hyst.is_in_ar(lanes, 32_000));
+    assert!(!hyst.should_skip_propose(lanes, 32_000));
+    assert!(!hyst.is_in_ar(2, ctx));
+    assert!(!hyst.should_skip_propose(2, ctx));
+
+    // 2. First cooldown: 16 skip waves (`true`), then re-probe wave (`false`).
+    //    Deadband observation `1.05` (< EXIT_AR_RATIO 1.10) stays in AR and doubles to 32!
+    for step in 0..16 {
+        assert!(
+            hyst.should_skip_propose(lanes, ctx),
+            "first cooldown wave {step} must skip propose"
+        );
+    }
+    assert!(
+        !hyst.should_skip_propose(lanes, ctx),
+        "wave 17 must re-probe speculation"
+    );
+    hyst.observe_ratio(lanes, ctx, 1.05);
+    assert!(
+        hyst.is_in_ar(lanes, ctx),
+        "ratio 1.05 inside [1.00, 1.10) deadband must not exit AR"
+    );
+    assert_eq!(hyst.cooldown_remaining(lanes, ctx), 32);
+
+    // 3. Second cooldown: 32 skip waves (`true`), then re-probe fails at 1.099 -> doubles to 64.
+    for step in 0..32 {
+        assert!(
+            hyst.should_skip_propose(lanes, ctx),
+            "second cooldown wave {step} must skip propose"
+        );
+    }
+    assert!(!hyst.should_skip_propose(lanes, ctx));
+    hyst.observe_ratio(lanes, ctx, 1.099);
+    assert!(hyst.is_in_ar(lanes, ctx));
+    assert_eq!(hyst.cooldown_remaining(lanes, ctx), 64);
+
+    // 4. Third cooldown: 64 skip waves (`true`), failed re-probe stays capped at 64.
+    for step in 0..64 {
+        assert!(
+            hyst.should_skip_propose(lanes, ctx),
+            "third cooldown wave {step} must skip propose"
+        );
+    }
+    assert!(!hyst.should_skip_propose(lanes, ctx));
+    hyst.observe_ratio(lanes, ctx, 0.80);
+    assert!(hyst.is_in_ar(lanes, ctx));
+    assert_eq!(hyst.cooldown_remaining(lanes, ctx), 64);
+
+    // 5. Clean re-entry at `ratio >= 1.10` returns to active and resets cooldown back to 16.
+    for _ in 0..64 {
+        assert!(hyst.should_skip_propose(lanes, ctx));
+    }
+    assert!(!hyst.should_skip_propose(lanes, ctx));
+    hyst.observe_ratio(lanes, ctx, 1.10);
+    assert!(!hyst.is_in_ar(lanes, ctx));
+    assert_eq!(hyst.cooldown_remaining(lanes, ctx), 0);
+    assert!(!hyst.should_skip_propose(lanes, ctx));
+
+    // Re-entering AR later starts back at 16 (not 64), and non-finite ratios are ignored.
+    hyst.observe_ratio(lanes, ctx, f64::NAN);
+    hyst.observe_ratio(lanes, ctx, f64::INFINITY);
+    for _ in 0..3 {
+        hyst.observe_ratio(lanes, ctx, 0.90);
+    }
+    assert!(hyst.is_in_ar(lanes, ctx));
+    assert_eq!(
+        hyst.cooldown_remaining(lanes, ctx),
+        16,
+        "re-entry after clean exit must reset cooldown period back to 16"
+    );
+}

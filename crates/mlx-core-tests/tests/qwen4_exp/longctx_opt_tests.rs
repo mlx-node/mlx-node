@@ -3761,7 +3761,7 @@ fn solo_tree_propose_fused_checks_post_eval_stream_sync_and_quarantines_owner() 
             .unwrap();
         inner.decoder.pending_tree_commit_flush.push(lazy);
         inner.decoder.has_deferred_tree_commit_pool_writes = true;
-        inner.decoder.pending_tree_commit_seq = Some(1);
+        inner.decoder.pending_tree_commit_seqs = vec![1];
         inner
             .decoder
             .paged
@@ -4714,10 +4714,10 @@ fn resumable_prefill_predictive_pause_avoids_double_window_stall() {
     // 1. Pure decision matrix for `Decoder::gpu_window_should_pause`:
     //    - Unmeasured first window (`None`): pauses iff `elapsed >= threshold`.
     assert!(!decoder::Decoder::gpu_window_should_pause(
-        5.0, None, 100.0, 100.0
+        5.0, None, 100.0, 100.0, false
     ));
     assert!(decoder::Decoder::gpu_window_should_pause(
-        100.0, None, 100.0, 100.0
+        100.0, None, 100.0, 100.0, false
     ));
     //    - Heavy 200K window (`80 ms` vs `100 ms` budget): `5 + 80 >= 75` pauses
     //      immediately at Window 0 instead of deferring and building Window 1.
@@ -4725,15 +4725,64 @@ fn resumable_prefill_predictive_pause_avoids_double_window_stall() {
         5.0,
         Some(80.0),
         100.0,
-        100.0
+        100.0,
+        false
     ));
-    //    - Borderline `60 ms` window: `5 + 2*60 = 125 >= 100` avoids launching
-    //      a second overlapping window that would overshoot the 100 ms budget.
+    assert!(decoder::Decoder::gpu_window_should_pause(
+        5.0,
+        Some(80.0),
+        100.0,
+        100.0,
+        true
+    ));
+    //    - Borderline `60 ms` window vs `100 ms` budget:
+    //      * With a window already in flight (`has_in_flight_window = true`):
+    //        `5 + 2*60 = 125 >= 100` pauses before launching a third window.
+    //      * On Window 0 (`has_in_flight_window = false`): `5 + 60 = 65 < 75`
+    //        and `5 + 2*60 = 125 < 135` (and `< 400 ms` decode-gap cap), so
+    //        Window 0 still overlaps behind Window 1 instead of locking out
+    //        double-buffering.
     assert!(decoder::Decoder::gpu_window_should_pause(
         5.0,
         Some(60.0),
         100.0,
-        100.0
+        100.0,
+        true
+    ));
+    assert!(!decoder::Decoder::gpu_window_should_pause(
+        5.0,
+        Some(60.0),
+        100.0,
+        100.0,
+        false
+    ));
+    //    - Metal `180 ms` budget with `100 ms` window:
+    //      * Window 0 (`false`): `5 + 100 = 105 < 135`, `5 + 200 = 205 < 243`,
+    //        `< 400` -> overlaps W0+W1 without locking out double-buffering.
+    //      * Window >= 1 (`true`): `5 + 200 = 205 >= 180` -> pauses cleanly.
+    assert!(!decoder::Decoder::gpu_window_should_pause(
+        5.0,
+        Some(100.0),
+        180.0,
+        180.0,
+        false
+    ));
+    assert!(decoder::Decoder::gpu_window_should_pause(
+        5.0,
+        Some(100.0),
+        180.0,
+        180.0,
+        true
+    ));
+    //    - Hard `DECODE_GAP_MS * 0.80 = 400 ms` cap on Window 0 when
+    //      `budget_ms <= DECODE_GAP_MS`: `5 + 2*210 = 425 >= 400` pauses even
+    //      though `5 + 210 < 262.5` and `5 + 420 < 472.5`.
+    assert!(decoder::Decoder::gpu_window_should_pause(
+        5.0,
+        Some(210.0),
+        350.0,
+        350.0,
+        false
     ));
     //    - Fast `30 ms` window: `5 + 30 < 75` and `5 + 60 < 100` overlaps W0+W1,
     //      then at `35 ms` overlaps W2 (`35 + 30 < 75` and `35 + 60 < 100`),
@@ -4742,32 +4791,37 @@ fn resumable_prefill_predictive_pause_avoids_double_window_stall() {
         5.0,
         Some(30.0),
         100.0,
-        100.0
+        100.0,
+        false
     ));
     assert!(!decoder::Decoder::gpu_window_should_pause(
         35.0,
         Some(30.0),
         100.0,
-        75.0
+        75.0,
+        true
     ));
     assert!(decoder::Decoder::gpu_window_should_pause(
         65.0,
         Some(30.0),
         100.0,
-        75.0
+        75.0,
+        true
     ));
     //    - Unbudgeted / non-finite budgets never trigger predictive pause.
     assert!(!decoder::Decoder::gpu_window_should_pause(
         5.0,
         Some(80.0),
         0.0,
-        0.0
+        0.0,
+        false
     ));
     assert!(!decoder::Decoder::gpu_window_should_pause(
         5.0,
         Some(80.0),
         f64::INFINITY,
-        f64::INFINITY
+        f64::INFINITY,
+        true
     ));
 
     if !metal_ready() {
@@ -4924,6 +4978,213 @@ fn resumable_prefill_predictive_pause_avoids_double_window_stall() {
         "predictive-pause resumable prefill logits diverged from cold reference: rel={rel:.5e} max_abs={max_abs:.5e}"
     );
     assert_eq!(argmax(&logits), argmax(&ref_logits));
+
+    inner.scheduled_turn_closed(1);
+    inner.release_scheduled_cache(1).unwrap();
+    inner.release_scheduled_recurrent_for(1);
+}
+
+#[test]
+fn resumable_prefill_multi_chunk_slice_above_max_resumable_yields_and_matches_reference() {
+    if !metal_ready() {
+        return;
+    }
+    let _host = memory::scoped_fixture_host();
+    let (_dir, gguf_path) = build_metal_single_pass_fixture();
+    let stream = mlx_core::stream::Stream::default(mlx_core::stream::DeviceType::Gpu);
+
+    let open_2k = |path: &Path| {
+        let mut inner = open_direct_metal_inner(path, 512);
+        let mut upgraded = (*inner.decoder.config).clone();
+        upgraded.max_position_embeddings = 2048;
+        inner.decoder.config = Arc::new(upgraded);
+        inner.decoder.context_window = 2048;
+        inner.decoder.paged =
+            Some(paged::create_with_blocks(&inner.decoder.config, 96, 96).unwrap());
+        inner
+    };
+
+    // `slice_len = 1152 > MAX_PREFILL_CHUNK = 1024`: previously bypassed
+    // `ResumablePrefill` completely and blocked decoding peers for the entire
+    // prompt. Now it iterates sub-chunks while staying resumable.
+    let tokens = prompt_tokens(1152, 53);
+
+    // Cold unbudgeted reference (`budget_ms = None`).
+    let ref_logits = {
+        let mut ref_inner = open_2k(&gguf_path);
+        ref_inner.scheduled_turn_opened(1);
+        ref_inner.activate_paged_seq(1).unwrap();
+        let prefix = ref_inner
+            .prime_prefix_state(&tokens, false, 32, &[], 0)
+            .unwrap();
+        match ref_inner
+            .run_scheduled_prefill_pass(1, &tokens, &prefix, 0, tokens.len(), stream, true, None)
+            .unwrap()
+        {
+            ScheduledPrefillPass::Done(Some(logits)) => f32s(&logits),
+            _ => panic!("expected Done(Some(logits)) on unbudgeted reference"),
+        }
+    };
+
+    let mut inner = open_2k(&gguf_path);
+    inner.scheduled_turn_opened(1);
+    inner.activate_paged_seq(1).unwrap();
+    let prefix = inner
+        .prime_prefix_state(&tokens, false, 32, &[], 0)
+        .unwrap();
+
+    let mut pauses = 0usize;
+    let mut saw_between_chunks = false;
+    let mut prev_rows_done = 0u32;
+    let mut total_ple_io_us = 0u64;
+    let logits = loop {
+        inner.activate_paged_seq(1).unwrap();
+        let outcome = inner
+            .run_scheduled_prefill_pass(
+                1,
+                &tokens,
+                &prefix,
+                0,
+                tokens.len(),
+                stream,
+                pauses == 0,
+                Some(0.0001),
+            )
+            .unwrap();
+        let io_us = inner.take_last_prefill_host_io_wait_micros();
+        assert_eq!(
+            inner.take_last_prefill_host_io_wait_micros(),
+            0,
+            "take_last_prefill_host_io_wait_micros must drain to 0"
+        );
+        total_ple_io_us = total_ple_io_us.saturating_add(io_us);
+        match outcome {
+            ScheduledPrefillPass::Paused => {
+                pauses += 1;
+                let paused = inner
+                    .prefill_runs
+                    .get(&1)
+                    .expect("paused run must be stored on Paused");
+                assert_eq!(
+                    paused.slice_range(),
+                    (0, tokens.len()),
+                    "multi-chunk paused run must track outer slice bounds"
+                );
+                let rows_done = inner
+                    .prefill_rows_done(1)
+                    .expect("paused run must report progress rows");
+                assert!(
+                    rows_done >= prev_rows_done,
+                    "prefill_rows_done regressed: {rows_done} < {prev_rows_done}"
+                );
+                prev_rows_done = rows_done;
+                if paused.is_between_chunks() {
+                    saw_between_chunks = true;
+                    let (sub_s, sub_e) = paused.chunk_range();
+                    assert_eq!(sub_s, sub_e);
+                    assert!(
+                        sub_s > 0 && sub_s < tokens.len(),
+                        "between_chunks cursor {sub_s} must sit strictly inside (0, {})",
+                        tokens.len()
+                    );
+                    assert_eq!(
+                        rows_done as usize, sub_s,
+                        "between_chunks progress_rows must equal completed sub-chunk rows"
+                    );
+                }
+            }
+            ScheduledPrefillPass::Done(Some(logits)) => break f32s(&logits),
+            ScheduledPrefillPass::Done(None) => {
+                panic!("final multi-chunk resumable pass must yield logits")
+            }
+        }
+    };
+
+    assert!(
+        pauses >= 2,
+        "multi-chunk budgeted slice must pause across sub-chunks rather than bypassing ResumablePrefill (got {pauses} pauses)"
+    );
+    assert!(
+        saw_between_chunks,
+        "tiny-budget multi-chunk slice must yield cleanly via between_chunks between sub-chunks"
+    );
+    assert!(
+        prev_rows_done >= 512,
+        "progress_rows must advance across sub-chunks (max observed {prev_rows_done})"
+    );
+    let _ = total_ple_io_us;
+    assert!(
+        !inner.prefill_runs.contains_key(&1),
+        "completed multi-chunk slice must remove paused run entry"
+    );
+
+    let (rel, max_abs) = rel_l2(&logits, &ref_logits);
+    assert!(
+        rel < 1e-3,
+        "multi-chunk resumable prefill logits diverged from unbudgeted reference: rel={rel:.5e} max_abs={max_abs:.5e}"
+    );
+    assert_eq!(argmax(&logits), argmax(&ref_logits));
+
+    inner.scheduled_turn_closed(1);
+    inner.release_scheduled_cache(1).unwrap();
+    inner.release_scheduled_recurrent_for(1);
+}
+
+#[test]
+fn resumable_prefill_ple_wait_accounting_drains_cleanly_across_pauses() {
+    if !metal_ready() {
+        return;
+    }
+    let _host = memory::scoped_fixture_host();
+    let (_dir, gguf_path) = build_metal_single_pass_fixture();
+    let stream = mlx_core::stream::Stream::default(mlx_core::stream::DeviceType::Gpu);
+    let tokens = prompt_tokens(24, 67);
+
+    let mut inner = open_direct_metal_inner(&gguf_path, 256);
+    inner.scheduled_turn_opened(1);
+    inner.activate_paged_seq(1).unwrap();
+    let prefix = inner
+        .prime_prefix_state(&tokens, false, 32, &[], 0)
+        .unwrap();
+
+    // Slice 1 runs layers 0..4 (including PLE layer 1) and pauses at layer 4.
+    let s1 = inner
+        .run_scheduled_prefill_pass(
+            1,
+            &tokens,
+            &prefix,
+            0,
+            tokens.len(),
+            stream,
+            true,
+            Some(0.0001),
+        )
+        .unwrap();
+    assert!(matches!(s1, ScheduledPrefillPass::Paused));
+    let _io_s1 = inner.take_last_prefill_host_io_wait_micros();
+    assert_eq!(
+        inner.take_last_prefill_host_io_wait_micros(),
+        0,
+        "second drain before next pass must be 0"
+    );
+
+    // Slice 2 runs layers 4..8 (including PLE layer 5) and completes.
+    inner.activate_paged_seq(1).unwrap();
+    let s2 = inner
+        .run_scheduled_prefill_pass(
+            1,
+            &tokens,
+            &prefix,
+            0,
+            tokens.len(),
+            stream,
+            false,
+            Some(50.0),
+        )
+        .unwrap();
+    assert!(matches!(s2, ScheduledPrefillPass::Done(Some(_))));
+    let _io_s2 = inner.take_last_prefill_host_io_wait_micros();
+    assert_eq!(inner.take_last_prefill_host_io_wait_micros(), 0);
 
     inner.scheduled_turn_closed(1);
     inner.release_scheduled_cache(1).unwrap();

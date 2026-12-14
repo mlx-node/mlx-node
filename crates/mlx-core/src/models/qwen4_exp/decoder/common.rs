@@ -362,6 +362,42 @@ pub fn trip_cancel_after_checks(after: usize) -> CancelAfterChecksGuard {
 }
 
 impl Decoder {
+    /// Cached FP32 `(scale, dt)` for GDN layer `i` using pre-resolved weight
+    /// keys when outside MTP scope.
+    pub(super) fn gdn_scale_dt_for_layer(&mut self, i: usize) -> Result<(MxArray, MxArray)> {
+        if !self.in_mtp()
+            && let Some(pair) = self.cuda_gdn_scale_dt.get(&i)
+        {
+            return Ok(pair.clone());
+        }
+        if let Some(keys) = self.gdn_keys_for(i).cloned() {
+            return self.gdn_scale_dt_by_keys(i, &keys.a_log, &keys.dt_bias);
+        }
+        let p = format!("layers.{i}.linear_attn");
+        let g = format!("blk.{i}");
+        self.gdn_scale_dt(i, &p, &g)
+    }
+
+    fn gdn_scale_dt_by_keys(
+        &mut self,
+        i: usize,
+        a_log_key: &str,
+        dt_bias_key: &str,
+    ) -> Result<(MxArray, MxArray)> {
+        let a_log = self.dense_by_key(a_log_key)?.astype(DType::Float32)?;
+        let scale = if self.gguf() {
+            a_log
+        } else {
+            a_log.exp()?.negative()?
+        };
+        let dt = self.dense_by_key(dt_bias_key)?.astype(DType::Float32)?;
+        if !self.in_mtp() {
+            self.cuda_gdn_scale_dt
+                .insert(i, (scale.clone(), dt.clone()));
+        }
+        Ok((scale, dt))
+    }
+
     /// Cached FP32 `(scale, dt)` for GDN layer `i`.
     pub(in super::super) fn gdn_scale_dt(
         &mut self,
@@ -374,22 +410,9 @@ impl Decoder {
         {
             return Ok(pair.clone());
         }
-        let a_log = self
-            .dense(&format!("{p}.A_log"), &format!("{g}.ssm_a"))?
-            .astype(DType::Float32)?;
-        let scale = if self.gguf() {
-            a_log
-        } else {
-            a_log.exp()?.negative()?
-        };
-        let dt = self
-            .dense(&format!("{p}.dt_bias"), &format!("{g}.ssm_dt.bias"))?
-            .astype(DType::Float32)?;
-        if !self.in_mtp() {
-            self.cuda_gdn_scale_dt
-                .insert(i, (scale.clone(), dt.clone()));
-        }
-        Ok((scale, dt))
+        let a_log_key = self.key(&format!("{p}.A_log"), &format!("{g}.ssm_a"));
+        let dt_bias_key = self.key(&format!("{p}.dt_bias"), &format!("{g}.ssm_dt.bias"));
+        self.gdn_scale_dt_by_keys(i, &a_log_key, &dt_bias_key)
     }
 
     pub(super) fn rope(&self, x: &MxArray, pos: usize) -> Result<MxArray> {
@@ -438,20 +461,27 @@ impl Decoder {
             format!("{}{hf}", self.scope)
         }
     }
+    pub(super) fn dense_by_key(&mut self, key: &str) -> Result<MxArray> {
+        self.weights.dense(key)
+    }
     pub(super) fn dense(&mut self, hf: &str, gg: &str) -> Result<MxArray> {
-        self.weights.dense(&self.key(hf, gg))
+        let key = self.key(hf, gg);
+        self.dense_by_key(&key)
+    }
+    pub(super) fn linear_by_key(&mut self, x: &MxArray, key: &str) -> Result<MxArray> {
+        self.weights.linear(key, x)
     }
     pub(super) fn linear(&mut self, x: &MxArray, hf: &str, gg: &str) -> Result<MxArray> {
-        self.weights.linear(&self.key(hf, gg), x)
+        let key = self.key(hf, gg);
+        self.linear_by_key(x, &key)
     }
-    pub(super) fn linear_pair(
+    pub(super) fn linear_pair_by_key(
         &mut self,
         x: &MxArray,
-        a: (&str, &str),
-        b: (&str, &str),
+        a: &str,
+        b: &str,
     ) -> Result<(MxArray, MxArray)> {
-        self.weights
-            .linear_pair(x, &self.key(a.0, a.1), &self.key(b.0, b.1))
+        self.weights.linear_pair(x, a, b)
     }
     /// Row-exact projections of a verification window (`[1, R, K]`, `R <= 4`):
     /// row `j` carries the bits of the single-row projection. Outside a
@@ -459,61 +489,65 @@ impl Decoder {
     /// count, and takes the batched projection: the row kernels admit four
     /// rows, and every other row would run a single-row projection of its own
     /// (a 6k prompt dispatched 1.5 M of them).
-    pub(super) fn linear_rows(&mut self, x: &MxArray, hf: &str, gg: &str) -> Result<MxArray> {
+    pub(super) fn linear_rows_by_key(&mut self, x: &MxArray, key: &str) -> Result<MxArray> {
         if self.verification.is_none() {
-            return self.linear(x, hf, gg);
+            return self.linear_by_key(x, key);
         }
-        self.weights.linear_rows(&self.key(hf, gg), x)
+        self.weights.linear_rows(key, x)
     }
-    pub(super) fn linear_pair_rows(
+    pub(super) fn linear_rows(&mut self, x: &MxArray, hf: &str, gg: &str) -> Result<MxArray> {
+        let key = self.key(hf, gg);
+        self.linear_rows_by_key(x, &key)
+    }
+    pub(super) fn linear_pair_rows_by_key(
         &mut self,
         x: &MxArray,
-        a: (&str, &str),
-        b: (&str, &str),
+        a: &str,
+        b: &str,
     ) -> Result<(MxArray, MxArray)> {
         if self.verification.is_none() {
-            return self.linear_pair(x, a, b);
+            return self.linear_pair_by_key(x, a, b);
         }
-        self.weights
-            .linear_pair_rows(x, &self.key(a.0, a.1), &self.key(b.0, b.1))
+        self.weights.linear_pair_rows(x, a, b)
     }
-    pub(super) fn linear_triple_rows(
+    pub(super) fn linear_triple_rows_by_key(
         &mut self,
         x: &MxArray,
-        a: (&str, &str),
-        b: (&str, &str),
-        c: (&str, &str),
+        a: &str,
+        b: &str,
+        c: &str,
     ) -> Result<(MxArray, MxArray, MxArray)> {
         if self.verification.is_none() {
             if super::super::cuda_qwen4_fast_enabled()
-                && let Some(out) = self.weights.linear_triple_cuda(
-                    x,
-                    &self.key(a.0, a.1),
-                    &self.key(b.0, b.1),
-                    &self.key(c.0, c.1),
-                )?
+                && let Some(out) = self.weights.linear_triple_cuda(x, a, b, c)?
             {
                 return Ok(out);
             }
             if !crate::accelerator::cuda_ops_available()
-                && let Some(out) = self.weights.try_tiled64_triple(
-                    x,
-                    &self.key(a.0, a.1),
-                    &self.key(b.0, b.1),
-                    &self.key(c.0, c.1),
-                )?
+                && let Some(out) = self.weights.try_tiled64_triple(x, a, b, c)?
             {
                 return Ok(out);
             }
-            let q = self.linear(x, a.0, a.1)?;
-            let (k, v) = self.linear_pair(x, b, c)?;
+            let q = self.linear_by_key(x, a)?;
+            let (k, v) = self.linear_pair_by_key(x, b, c)?;
             return Ok((q, k, v));
         }
-        self.weights.linear_triple_rows(
+        self.weights.linear_triple_rows(x, a, b, c)
+    }
+    pub(super) fn norm_by_key(
+        &mut self,
+        x: &MxArray,
+        key: &str,
+        group: usize,
+        centered: bool,
+    ) -> Result<MxArray> {
+        let w = self.dense_by_key(key)?;
+        math::norm(
             x,
-            &self.key(a.0, a.1),
-            &self.key(b.0, b.1),
-            &self.key(c.0, c.1),
+            &w,
+            group,
+            self.config.rms_norm_eps,
+            centered && !self.gguf(),
         )
     }
     pub(super) fn norm(
@@ -524,14 +558,173 @@ impl Decoder {
         group: usize,
         centered: bool,
     ) -> Result<MxArray> {
-        let w = self.dense(hf, gg)?;
-        math::norm(
-            x,
-            &w,
-            group,
-            self.config.rms_norm_eps,
-            centered && !self.gguf(),
+        let key = self.key(hf, gg);
+        self.norm_by_key(x, &key, group, centered)
+    }
+    pub(super) fn cuda_qk_norm_weight_bf16_by_key(&mut self, key: &str) -> Result<MxArray> {
+        if let Some(w) = self.cuda_qk_norm_bf16.get(key) {
+            return Ok(w.clone());
+        }
+        let raw = self.dense_by_key(key)?;
+        let bf16 = if self.gguf() {
+            if raw.dtype()? == DType::BFloat16 {
+                raw
+            } else {
+                raw.astype(DType::BFloat16)?
+            }
+        } else {
+            raw.astype(DType::Float32)?
+                .add_scalar(1.0)?
+                .astype(DType::BFloat16)?
+        };
+        MxArray::eval_arrays_with_context(&[&bf16], "qwen4::cuda::qk_norm_bf16")?;
+        self.cuda_qk_norm_bf16.insert(key.to_owned(), bf16.clone());
+        Ok(bf16)
+    }
+    pub(super) fn gdn_conv1d_weight(&mut self, i: usize) -> Result<MxArray> {
+        if let Some(key) = self.gdn_keys_for(i).map(|k| Arc::clone(&k.conv1d)) {
+            return self.dense_by_key(&key);
+        }
+        self.dense(
+            &format!("layers.{i}.linear_attn.conv1d.weight"),
+            &format!("blk.{i}.ssm_conv1d.weight"),
         )
+    }
+    pub(super) fn gdn_norm_weight(&mut self, i: usize) -> Result<MxArray> {
+        if let Some(key) = self.gdn_keys_for(i).map(|k| Arc::clone(&k.norm)) {
+            return self.dense_by_key(&key);
+        }
+        self.dense(
+            &format!("layers.{i}.linear_attn.norm.weight"),
+            &format!("blk.{i}.ssm_norm.weight"),
+        )
+    }
+    pub(super) fn gdn_out_proj(&mut self, x: &MxArray, i: usize) -> Result<MxArray> {
+        if let Some(key) = self.gdn_keys_for(i).map(|k| Arc::clone(&k.out_proj)) {
+            return self.linear_by_key(x, &key);
+        }
+        self.linear(
+            x,
+            &format!("layers.{i}.linear_attn.out_proj.weight"),
+            &format!("blk.{i}.ssm_out.weight"),
+        )
+    }
+    pub(super) fn gdn_out_proj_rows(&mut self, x: &MxArray, i: usize) -> Result<MxArray> {
+        if let Some(key) = self.gdn_keys_for(i).map(|k| Arc::clone(&k.out_proj)) {
+            return self.linear_rows_by_key(x, &key);
+        }
+        self.linear_rows(
+            x,
+            &format!("layers.{i}.linear_attn.out_proj.weight"),
+            &format!("blk.{i}.ssm_out.weight"),
+        )
+    }
+    pub(super) fn qsa_out_proj(&mut self, x: &MxArray, i: usize) -> Result<MxArray> {
+        if let Some(key) = self.qsa_keys_for(i).map(|k| Arc::clone(&k.o)) {
+            return self.linear_by_key(x, &key);
+        }
+        self.linear(
+            x,
+            &format!("layers.{i}.self_attn.o_proj.weight"),
+            &format!("blk.{i}.attn_output.weight"),
+        )
+    }
+    pub(super) fn qsa_out_proj_rows(&mut self, x: &MxArray, i: usize) -> Result<MxArray> {
+        if let Some(key) = self.qsa_keys_for(i).map(|k| Arc::clone(&k.o)) {
+            return self.linear_rows_by_key(x, &key);
+        }
+        self.linear_rows(
+            x,
+            &format!("layers.{i}.self_attn.o_proj.weight"),
+            &format!("blk.{i}.attn_output.weight"),
+        )
+    }
+    pub(super) fn qsa_norm_q(&mut self, x: &MxArray, i: usize) -> Result<MxArray> {
+        let group = self.config.head_dim;
+        if let Some(key) = self.qsa_keys_for(i).map(|k| Arc::clone(&k.q_norm)) {
+            return self.norm_by_key(x, &key, group, true);
+        }
+        self.norm(
+            x,
+            &format!("layers.{i}.self_attn.q_norm.weight"),
+            &format!("blk.{i}.attn_q_norm.weight"),
+            group,
+            true,
+        )
+    }
+    pub(super) fn qsa_norm_k(&mut self, x: &MxArray, i: usize) -> Result<MxArray> {
+        let group = self.config.head_dim;
+        if let Some(key) = self.qsa_keys_for(i).map(|k| Arc::clone(&k.k_norm)) {
+            return self.norm_by_key(x, &key, group, true);
+        }
+        self.norm(
+            x,
+            &format!("layers.{i}.self_attn.k_norm.weight"),
+            &format!("blk.{i}.attn_k_norm.weight"),
+            group,
+            true,
+        )
+    }
+    pub(super) fn qsa_norm_iq(&mut self, x: &MxArray, i: usize) -> Result<MxArray> {
+        let group = self.config.indexer_head_dim;
+        if let Some(key) = self.qsa_keys_for(i).map(|k| Arc::clone(&k.iq_norm)) {
+            return self.norm_by_key(x, &key, group, true);
+        }
+        self.norm(
+            x,
+            &format!("layers.{i}.self_attn.indexer.q_layernorm.weight"),
+            &format!("blk.{i}.indexer.q_norm.weight"),
+            group,
+            true,
+        )
+    }
+    pub(super) fn qsa_norm_ik(&mut self, x: &MxArray, i: usize) -> Result<MxArray> {
+        let group = self.config.indexer_head_dim;
+        if let Some(key) = self.qsa_keys_for(i).map(|k| Arc::clone(&k.ik_norm)) {
+            return self.norm_by_key(x, &key, group, true);
+        }
+        self.norm(
+            x,
+            &format!("layers.{i}.self_attn.indexer.k_layernorm.weight"),
+            &format!("blk.{i}.indexer.k_norm.weight"),
+            group,
+            true,
+        )
+    }
+    pub(super) fn qsa_cuda_qk_norm_weights_bf16(&mut self, i: usize) -> Result<(MxArray, MxArray)> {
+        if let Some((qk, kk)) = self
+            .qsa_keys_for(i)
+            .map(|k| (Arc::clone(&k.q_norm), Arc::clone(&k.k_norm)))
+        {
+            return Ok((
+                self.cuda_qk_norm_weight_bf16_by_key(&qk)?,
+                self.cuda_qk_norm_weight_bf16_by_key(&kk)?,
+            ));
+        }
+        let p = format!("layers.{i}.self_attn");
+        let g = format!("blk.{i}");
+        Ok((
+            self.cuda_qk_norm_weight_bf16(
+                &format!("{p}.q_norm.weight"),
+                &format!("{g}.attn_q_norm.weight"),
+            )?,
+            self.cuda_qk_norm_weight_bf16(
+                &format!("{p}.k_norm.weight"),
+                &format!("{g}.attn_k_norm.weight"),
+            )?,
+        ))
+    }
+    pub(super) fn lm_head_linear(&mut self, x: &MxArray) -> Result<MxArray> {
+        if let Some(key) = self.lm_head_key_for().cloned() {
+            return self.linear_by_key(x, &key);
+        }
+        self.linear(x, "lm_head.weight", "output.weight")
+    }
+    pub(super) fn lm_head_linear_rows(&mut self, x: &MxArray) -> Result<MxArray> {
+        if let Some(key) = self.lm_head_key_for().cloned() {
+            return self.linear_rows_by_key(x, &key);
+        }
+        self.linear_rows(x, "lm_head.weight", "output.weight")
     }
     pub fn check_cancelled(&self) -> Result<()> {
         if self.decode_pass {
@@ -949,11 +1142,94 @@ impl Decoder {
         let _ = event;
     }
 
+    pub(super) fn gdn_projections_for_layer(
+        &mut self,
+        x: &MxArray,
+        i: usize,
+    ) -> Result<GdnProjections> {
+        if let Some(keys) = self.gdn_keys_for(i).cloned() {
+            return self.gdn_projections_by_keys(
+                x,
+                keys.fused_qkv_gate.as_deref(),
+                &keys.qkv,
+                &keys.z,
+                keys.fused_ba.as_deref(),
+                &keys.a,
+                &keys.b,
+            );
+        }
+        let p = format!("layers.{i}.linear_attn");
+        let g = format!("blk.{i}");
+        self.gdn_projections(x, &p, &g)
+    }
+
     pub(super) fn gdn_projections(
         &mut self,
         x: &MxArray,
         p: &str,
         g: &str,
+    ) -> Result<GdnProjections> {
+        let fused_qkv_gate_owned = if self.gguf() {
+            let k = format!("{g}.attn_qkv_gate.weight");
+            self.weights.tensors.contains_key(&k).then_some(k)
+        } else {
+            None
+        };
+        let (qkv_key, z_key) = if fused_qkv_gate_owned.is_none() {
+            (
+                self.key(
+                    &format!("{p}.in_proj_qkv.weight"),
+                    &format!("{g}.attn_qkv.weight"),
+                ),
+                self.key(
+                    &format!("{p}.in_proj_z.weight"),
+                    &format!("{g}.attn_gate.weight"),
+                ),
+            )
+        } else {
+            (String::new(), String::new())
+        };
+        let fused_ba_owned = if self.gguf() {
+            let k = format!("{g}.ssm_beta_alpha.weight");
+            self.weights.tensors.contains_key(&k).then_some(k)
+        } else {
+            None
+        };
+        let (a_key, b_key) = if fused_ba_owned.is_none() {
+            (
+                self.key(
+                    &format!("{p}.in_proj_a.weight"),
+                    &format!("{g}.ssm_alpha.weight"),
+                ),
+                self.key(
+                    &format!("{p}.in_proj_b.weight"),
+                    &format!("{g}.ssm_beta.weight"),
+                ),
+            )
+        } else {
+            (String::new(), String::new())
+        };
+        self.gdn_projections_by_keys(
+            x,
+            fused_qkv_gate_owned.as_deref(),
+            &qkv_key,
+            &z_key,
+            fused_ba_owned.as_deref(),
+            &a_key,
+            &b_key,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn gdn_projections_by_keys(
+        &mut self,
+        x: &MxArray,
+        fused_qkv_gate: Option<&str>,
+        qkv_key: &str,
+        z_key: &str,
+        fused_ba: Option<&str>,
+        a_key: &str,
+        b_key: &str,
     ) -> Result<GdnProjections> {
         let rows = x.shape_at(1)?;
         let q_in = if self.verification.is_none()
@@ -964,49 +1240,30 @@ impl Decoder {
         } else {
             None
         };
-        let fused_qkv_gate = format!("{g}.attn_qkv_gate.weight");
-        let (qkv, z) = if self.gguf() && self.weights.tensors.contains_key(&fused_qkv_gate) {
+        let (qkv, z) = if let Some(fused_qkv_gate) = fused_qkv_gate {
             let kd = (self.config.linear_num_key_heads * self.config.linear_key_head_dim) as i64;
             let vd =
                 (self.config.linear_num_value_heads * self.config.linear_value_head_dim) as i64;
             let qkv_dim = 2 * kd + vd;
             let both = if q_in.is_some() {
                 self.weights
-                    .linear_with_quantized(&fused_qkv_gate, x, q_in.as_ref())?
+                    .linear_with_quantized(fused_qkv_gate, x, q_in.as_ref())?
             } else {
-                self.linear_rows(x, "", &fused_qkv_gate)?
+                self.linear_rows_by_key(x, fused_qkv_gate)?
             };
             (
                 both.slice_axis(2, 0, qkv_dim)?,
                 both.slice_axis(2, qkv_dim, qkv_dim + vd)?,
             )
         } else if q_in.is_some() {
-            let qkv_key = self.key(
-                &format!("{p}.in_proj_qkv.weight"),
-                &format!("{g}.attn_qkv.weight"),
-            );
-            let z_key = self.key(
-                &format!("{p}.in_proj_z.weight"),
-                &format!("{g}.attn_gate.weight"),
-            );
             (
                 self.weights
-                    .linear_with_quantized(&qkv_key, x, q_in.as_ref())?,
+                    .linear_with_quantized(qkv_key, x, q_in.as_ref())?,
                 self.weights
-                    .linear_with_quantized(&z_key, x, q_in.as_ref())?,
+                    .linear_with_quantized(z_key, x, q_in.as_ref())?,
             )
         } else {
-            self.linear_pair_rows(
-                x,
-                (
-                    &format!("{p}.in_proj_qkv.weight"),
-                    &format!("{g}.attn_qkv.weight"),
-                ),
-                (
-                    &format!("{p}.in_proj_z.weight"),
-                    &format!("{g}.attn_gate.weight"),
-                ),
-            )?
+            self.linear_pair_rows_by_key(x, qkv_key, z_key)?
         };
         let z = z.reshape(&[
             1,
@@ -1014,7 +1271,6 @@ impl Decoder {
             self.config.linear_num_value_heads as i64,
             self.config.linear_value_head_dim as i64,
         ])?;
-        let fused_ba = format!("{g}.ssm_beta_alpha.weight");
         let metal_fast = !crate::accelerator::cuda_ops_available()
             && crate::engine::persistence::compiled_forward_backend_available()
             && x.dtype()? == DType::BFloat16;
@@ -1023,20 +1279,20 @@ impl Decoder {
             && self.verification.is_none()
             && self.config.linear_conv_kernel_dim == 4
             && self.config.gdn_metal_heads_supported();
-        let (a, b) = if self.gguf() && self.weights.tensors.contains_key(&fused_ba) {
+        let (a, b) = if let Some(fused_ba) = fused_ba {
             let hv = self.config.linear_num_value_heads as i64;
             let ba = if metal_fast
                 && (1..=32).contains(&rows)
-                && let Some(w_bf16) = self.weights.bf16_weight_if_resident(&fused_ba)?
+                && let Some(w_bf16) = self.weights.bf16_weight_if_resident(fused_ba)?
                 && let Some(out) = crate::kernels::qwen4::metal::small_dense_bf16(x, w_bf16, true)?
             {
                 out
             } else {
                 let ba = if q_in.is_some() {
                     self.weights
-                        .linear_with_quantized(&fused_ba, x, q_in.as_ref())?
+                        .linear_with_quantized(fused_ba, x, q_in.as_ref())?
                 } else {
-                    self.linear_rows(x, "", &fused_ba)?
+                    self.linear_rows_by_key(x, fused_ba)?
                 };
                 if (super::super::cuda_qwen4_fast_enabled() && x.dtype()? == DType::BFloat16)
                     || metal_prefill_bf16_ab
@@ -1051,65 +1307,23 @@ impl Decoder {
             let b = ba.slice_axis(2, 0, hv)?;
             let a = ba.slice_axis(2, hv, 2 * hv)?;
             (a, b)
+        } else if super::super::cuda_qwen4_fast_enabled() && x.dtype()? == DType::BFloat16 {
+            // Pair ssm_alpha + ssm_beta ([96, 2560] BF16) into one `bf16_matmul_few`
+            // launch and pass BF16 directly into `GdnPrepareCuda` (no F32 cast!).
+            self.linear_pair_rows_by_key(x, a_key, b_key)?
+        } else if metal_fast
+            && (1..=32).contains(&rows)
+            && let Some(pair) = self.weights.linear_pair_f32_few(x, a_key, b_key)?
+        {
+            pair
+        } else if metal_prefill_bf16_ab {
+            // Keep `a`/`b` in BF16 for Metal `gdn_prefill_fused` (`a_is_bf16 = 1`),
+            // eliminating 2× AsType(F32) dispatches per GDN layer.
+            self.linear_pair_rows_by_key(x, a_key, b_key)?
         } else {
-            let a_key = self.key(
-                &format!("{p}.in_proj_a.weight"),
-                &format!("{g}.ssm_alpha.weight"),
-            );
-            let b_key = self.key(
-                &format!("{p}.in_proj_b.weight"),
-                &format!("{g}.ssm_beta.weight"),
-            );
-            if super::super::cuda_qwen4_fast_enabled() && x.dtype()? == DType::BFloat16 {
-                // Pair ssm_alpha + ssm_beta ([96, 2560] BF16) into one `bf16_matmul_few`
-                // launch and pass BF16 directly into `GdnPrepareCuda` (no F32 cast!).
-                self.linear_pair_rows(
-                    x,
-                    (
-                        &format!("{p}.in_proj_a.weight"),
-                        &format!("{g}.ssm_alpha.weight"),
-                    ),
-                    (
-                        &format!("{p}.in_proj_b.weight"),
-                        &format!("{g}.ssm_beta.weight"),
-                    ),
-                )?
-            } else if metal_fast
-                && (1..=32).contains(&rows)
-                && let Some(pair) = self.weights.linear_pair_f32_few(x, &a_key, &b_key)?
-            {
-                pair
-            } else if metal_prefill_bf16_ab {
-                // Keep `a`/`b` in BF16 for Metal `gdn_prefill_fused` (`a_is_bf16 = 1`),
-                // eliminating 2× AsType(F32) dispatches per GDN layer.
-                self.linear_pair_rows(
-                    x,
-                    (
-                        &format!("{p}.in_proj_a.weight"),
-                        &format!("{g}.ssm_alpha.weight"),
-                    ),
-                    (
-                        &format!("{p}.in_proj_b.weight"),
-                        &format!("{g}.ssm_beta.weight"),
-                    ),
-                )?
-            } else {
-                let a = self
-                    .linear_rows(
-                        x,
-                        &format!("{p}.in_proj_a.weight"),
-                        &format!("{g}.ssm_alpha.weight"),
-                    )?
-                    .astype(DType::Float32)?;
-                let b = self
-                    .linear_rows(
-                        x,
-                        &format!("{p}.in_proj_b.weight"),
-                        &format!("{g}.ssm_beta.weight"),
-                    )?
-                    .astype(DType::Float32)?;
-                (a, b)
-            }
+            let a = self.linear_rows_by_key(x, a_key)?.astype(DType::Float32)?;
+            let b = self.linear_rows_by_key(x, b_key)?.astype(DType::Float32)?;
+            (a, b)
         };
         Ok(GdnProjections { qkv, z, a, b })
     }
@@ -1170,8 +1384,34 @@ impl Decoder {
         need_indexer_q: bool,
         need_indexer_k: bool,
     ) -> Result<AttentionProjections> {
-        let p = format!("layers.{i}.self_attn");
-        let g = format!("blk.{i}");
+        let (q_key, k_key, v_key, iq_key, ik_key, iqk_hf_key): (
+            Arc<str>,
+            Arc<str>,
+            Arc<str>,
+            Arc<str>,
+            Arc<str>,
+            Arc<str>,
+        ) = if let Some(keys) = self.qsa_keys_for(i) {
+            (
+                Arc::clone(&keys.q),
+                Arc::clone(&keys.k),
+                Arc::clone(&keys.v),
+                Arc::clone(&keys.iq),
+                Arc::clone(&keys.ik),
+                Arc::clone(&keys.iqk_hf),
+            )
+        } else {
+            let p = format!("layers.{i}.self_attn");
+            let g = format!("blk.{i}");
+            (
+                Arc::from(self.key(&format!("{p}.q_proj.weight"), &format!("{g}.attn_q.weight"))),
+                Arc::from(self.key(&format!("{p}.k_proj.weight"), &format!("{g}.attn_k.weight"))),
+                Arc::from(self.key(&format!("{p}.v_proj.weight"), &format!("{g}.attn_v.weight"))),
+                Arc::from(format!("{g}.indexer.q_proj.weight")),
+                Arc::from(format!("{g}.indexer.k_proj.weight")),
+                Arc::from(self.key(&format!("{p}.indexer.index_qk_proj.weight"), "")),
+            )
+        };
         let q_in = if self.verification.is_none()
             && self.precision.allow_int8_prefill()
             && super::super::precision::Plan::current().allow_int8_prefill()
@@ -1181,9 +1421,6 @@ impl Decoder {
             None
         };
         let (qg, k, v) = if q_in.is_some() {
-            let q_key = self.key(&format!("{p}.q_proj.weight"), &format!("{g}.attn_q.weight"));
-            let k_key = self.key(&format!("{p}.k_proj.weight"), &format!("{g}.attn_k.weight"));
-            let v_key = self.key(&format!("{p}.v_proj.weight"), &format!("{g}.attn_v.weight"));
             (
                 self.weights
                     .linear_with_quantized(&q_key, x, q_in.as_ref())?,
@@ -1193,12 +1430,7 @@ impl Decoder {
                     .linear_with_quantized(&v_key, x, q_in.as_ref())?,
             )
         } else {
-            self.linear_triple_rows(
-                x,
-                (&format!("{p}.q_proj.weight"), &format!("{g}.attn_q.weight")),
-                (&format!("{p}.k_proj.weight"), &format!("{g}.attn_k.weight")),
-                (&format!("{p}.v_proj.weight"), &format!("{g}.attn_v.weight")),
-            )?
+            self.linear_triple_rows_by_key(x, &q_key, &k_key, &v_key)?
         };
         let ih = self.config.indexer_n_heads as i64;
         let id = self.config.indexer_head_dim as i64;
@@ -1208,82 +1440,65 @@ impl Decoder {
         } else if self.gguf() {
             if !need_indexer_q {
                 let ik = if q_in.is_some() {
-                    self.weights.linear_with_quantized(
-                        &format!("{g}.indexer.k_proj.weight"),
-                        x,
-                        q_in.as_ref(),
-                    )?
+                    self.weights
+                        .linear_with_quantized(&ik_key, x, q_in.as_ref())?
                 } else {
-                    self.linear_rows(x, "", &format!("{g}.indexer.k_proj.weight"))?
+                    self.linear_rows_by_key(x, &ik_key)?
                 };
                 let iq = MxArray::zeros(&[1, x.shape_at(1)?, 0], Some(x.dtype()?))?;
                 (iq, ik)
             } else if q_in.is_some() {
                 (
-                    self.weights.linear_with_quantized(
-                        &format!("{g}.indexer.q_proj.weight"),
-                        x,
-                        q_in.as_ref(),
-                    )?,
-                    self.weights.linear_with_quantized(
-                        &format!("{g}.indexer.k_proj.weight"),
-                        x,
-                        q_in.as_ref(),
-                    )?,
+                    self.weights
+                        .linear_with_quantized(&iq_key, x, q_in.as_ref())?,
+                    self.weights
+                        .linear_with_quantized(&ik_key, x, q_in.as_ref())?,
                 )
             } else {
-                self.linear_pair_rows(
-                    x,
-                    ("", &format!("{g}.indexer.q_proj.weight")),
-                    ("", &format!("{g}.indexer.k_proj.weight")),
-                )?
+                self.linear_pair_rows_by_key(x, &iq_key, &ik_key)?
             }
-        } else {
-            let hf_key = format!("{p}.indexer.index_qk_proj.weight");
-            let full_key = self.key(&hf_key, "");
-            if !need_indexer_q
-                && let Some(k_bank) = self.weights.resident_dense_row_slice(
-                    &full_key,
-                    (ih * id) as usize,
-                    id as usize,
-                )?
-            {
-                let count = x.shape_at(1)?;
-                let ik = if self.verification.is_none() || count == 1 {
+        } else if !need_indexer_q
+            && let Some(k_bank) = self.weights.resident_dense_row_slice(
+                &iqk_hf_key,
+                (ih * id) as usize,
+                id as usize,
+            )?
+        {
+            let count = x.shape_at(1)?;
+            let ik = if self.verification.is_none() || count == 1 {
+                k_bank.linear(x)?
+            } else {
+                let width = x.shape()?.last().copied().unwrap_or(0);
+                let row_exact_batched = (crate::accelerator::cuda_ops_available()
+                    && (2..=32).contains(&count)
+                    && x.dtype()? == DType::BFloat16
+                    && width >= 256
+                    && width % 16 == 0
+                    && k_bank.bf16_matrix()?.is_some())
+                    || (!crate::accelerator::cuda_ops_available()
+                        && crate::engine::persistence::compiled_forward_backend_available()
+                        && (2..=32).contains(&count)
+                        && width >= 64
+                        && width % 64 == 0
+                        && x.dtype()? == DType::BFloat16
+                        && k_bank.bf16_matrix()?.is_some());
+                if row_exact_batched {
                     k_bank.linear(x)?
                 } else {
-                    let width = x.shape()?.last().copied().unwrap_or(0);
-                    let row_exact_batched = (crate::accelerator::cuda_ops_available()
-                        && (2..=32).contains(&count)
-                        && x.dtype()? == DType::BFloat16
-                        && width >= 256
-                        && width % 16 == 0
-                        && k_bank.bf16_matrix()?.is_some())
-                        || (!crate::accelerator::cuda_ops_available()
-                            && crate::engine::persistence::compiled_forward_backend_available()
-                            && (2..=32).contains(&count)
-                            && width >= 64
-                            && width % 64 == 0
-                            && x.dtype()? == DType::BFloat16
-                            && k_bank.bf16_matrix()?.is_some());
-                    if row_exact_batched {
-                        k_bank.linear(x)?
-                    } else {
-                        let parts = (0..count)
-                            .map(|j| k_bank.linear(&x.slice_axis(1, j, j + 1)?))
-                            .collect::<Result<Vec<_>>>()?;
-                        MxArray::concatenate_many(parts.iter().collect(), Some(1))?
-                    }
-                };
-                let iq = MxArray::zeros(&[1, count, 0], Some(x.dtype()?))?;
-                (iq, ik)
-            } else {
-                let qk = self.linear_rows(x, &hf_key, "")?;
-                (
-                    qk.slice_axis(2, 0, ih * id)?,
-                    qk.slice_axis(2, ih * id, (ih + 1) * id)?,
-                )
-            }
+                    let parts = (0..count)
+                        .map(|j| k_bank.linear(&x.slice_axis(1, j, j + 1)?))
+                        .collect::<Result<Vec<_>>>()?;
+                    MxArray::concatenate_many(parts.iter().collect(), Some(1))?
+                }
+            };
+            let iq = MxArray::zeros(&[1, count, 0], Some(x.dtype()?))?;
+            (iq, ik)
+        } else {
+            let qk = self.linear_rows_by_key(x, &iqk_hf_key)?;
+            (
+                qk.slice_axis(2, 0, ih * id)?,
+                qk.slice_axis(2, ih * id, (ih + 1) * id)?,
+            )
         };
         Ok(AttentionProjections { qg, k, v, iq, ik })
     }
@@ -1302,8 +1517,36 @@ impl Decoder {
         i: usize,
         precomputed_gate: Option<&MxArray>,
     ) -> Result<(MxArray, MxArray)> {
-        let p = format!("layers.{i}.mlp");
-        let g = format!("blk.{i}");
+        let (gate_key, up_key, down_key, shared_gate_key) =
+            if let Some(moe) = self.layer_keys_for(i).map(|k| &k.moe) {
+                (
+                    Arc::clone(&moe.shared_shexp[0]),
+                    Arc::clone(&moe.shared_shexp[1]),
+                    Arc::clone(&moe.shared_shexp[2]),
+                    Arc::clone(&moe.shared_gate),
+                )
+            } else {
+                let p = format!("layers.{i}.mlp");
+                let g = format!("blk.{i}");
+                (
+                    Arc::from(self.key(
+                        &format!("{p}.shared_expert.gate_proj.weight"),
+                        &format!("{g}.ffn_gate_shexp.weight"),
+                    )),
+                    Arc::from(self.key(
+                        &format!("{p}.shared_expert.up_proj.weight"),
+                        &format!("{g}.ffn_up_shexp.weight"),
+                    )),
+                    Arc::from(self.key(
+                        &format!("{p}.shared_expert.down_proj.weight"),
+                        &format!("{g}.ffn_down_shexp.weight"),
+                    )),
+                    Arc::from(self.key(
+                        &format!("{p}.shared_expert_gate.weight"),
+                        &format!("{g}.ffn_gate_inp_shexp.weight"),
+                    )),
+                )
+            };
         let q_in = if self.verification.is_none()
             && self.precision.allow_int8_prefill()
             && super::super::precision::Plan::current().allow_int8_prefill()
@@ -1313,14 +1556,6 @@ impl Decoder {
             None
         };
         let activation = if q_in.is_some() {
-            let gate_key = self.key(
-                &format!("{p}.shared_expert.gate_proj.weight"),
-                &format!("{g}.ffn_gate_shexp.weight"),
-            );
-            let up_key = self.key(
-                &format!("{p}.shared_expert.up_proj.weight"),
-                &format!("{g}.ffn_up_shexp.weight"),
-            );
             let gate = self
                 .weights
                 .linear_with_quantized(&gate_key, x, q_in.as_ref())?;
@@ -1339,32 +1574,14 @@ impl Decoder {
                 }
             }
         } else {
-            let (gate, up) = self.linear_pair_rows(
-                x,
-                (
-                    &format!("{p}.shared_expert.gate_proj.weight"),
-                    &format!("{g}.ffn_gate_shexp.weight"),
-                ),
-                (
-                    &format!("{p}.shared_expert.up_proj.weight"),
-                    &format!("{g}.ffn_up_shexp.weight"),
-                ),
-            )?;
+            let (gate, up) = self.linear_pair_rows_by_key(x, &gate_key, &up_key)?;
             math::swiglu(&gate, &up)?
         };
-        let shared = self.linear_rows(
-            &activation,
-            &format!("{p}.shared_expert.down_proj.weight"),
-            &format!("{g}.ffn_down_shexp.weight"),
-        )?;
+        let shared = self.linear_rows_by_key(&activation, &down_key)?;
         drop(activation);
         let gate = match precomputed_gate {
             Some(g) => g.clone(),
-            None => self.linear_rows(
-                x,
-                &format!("{p}.shared_expert_gate.weight"),
-                &format!("{g}.ffn_gate_inp_shexp.weight"),
-            )?,
+            None => self.linear_rows_by_key(x, &shared_gate_key)?,
         };
         Ok((shared, gate))
     }

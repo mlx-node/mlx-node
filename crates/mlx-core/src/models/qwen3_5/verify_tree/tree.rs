@@ -816,8 +816,44 @@ pub fn build_verify_tree_cost_aware(
     )
 }
 
+/// Pre-grown best-first candidate tree for zero-duplication joint multi-lane
+/// ragged allocation: inspect [`Self::chances`] across all active lanes via
+/// `WaveCostModel::choose_joint_tree_allocation`, then call [`Self::build`]
+/// with the chosen per-lane node count `target_nodes` without repeating heap
+/// expansion.
+pub struct GreedyTreePlan {
+    grown: Vec<GrownNode>,
+    chances: Vec<f32>,
+}
+
+impl GreedyTreePlan {
+    /// Descending marginal survival probabilities for candidate nodes
+    /// `2..=self.max_available_nodes()` (length `<= max_nodes - 1`).
+    #[inline]
+    pub fn chances(&self) -> &[f32] {
+        &self.chances
+    }
+
+    /// Total candidate nodes available in this plan, including root node `0` (`>= 1`).
+    #[inline]
+    pub fn max_available_nodes(&self) -> usize {
+        self.grown.len()
+    }
+
+    /// Truncate the pre-grown best-first candidate tree to `target_nodes`
+    /// (`1..=self.max_available_nodes()`) and renumber in DFS preorder.
+    pub fn build(&self, target_nodes: usize) -> VerifyTree {
+        let keep = target_nodes.clamp(1, self.grown.len());
+        finalize_grown_tree(&self.grown[..keep])
+    }
+}
+
+/// Run [`build_verify_tree`]'s exact best-first expansion up to `max_nodes` and
+/// return a [`GreedyTreePlan`] exposing both the descending marginal survival
+/// probabilities ([`GreedyTreePlan::chances`]) and zero-rework truncation into
+/// a DFS-preorder [`VerifyTree`] ([`GreedyTreePlan::build`]).
 #[allow(clippy::too_many_arguments)]
-fn build_verify_tree_inner(
+pub fn plan_greedy_tree(
     anchor: u32,
     lattice: &DraftLattice,
     lookup_proposals: &[u32],
@@ -827,8 +863,74 @@ fn build_verify_tree_inner(
     samples: bool,
     budget: &VerifyBudget,
     lookup_acc: &LookupAcceptance,
-    cost_model: Option<&TreeCostModel>,
-) -> VerifyTree {
+) -> GreedyTreePlan {
+    let grown = grow_best_first_nodes(
+        anchor,
+        lattice,
+        lookup_proposals,
+        lookup_match_len,
+        max_nodes,
+        max_depth,
+        samples,
+        budget,
+        lookup_acc,
+    );
+    let chances = grown
+        .iter()
+        .skip(1)
+        .map(|node| {
+            if node.estimate.is_finite() {
+                node.estimate.clamp(0.0, 1.0)
+            } else {
+                0.0
+            }
+        })
+        .collect();
+    GreedyTreePlan { grown, chances }
+}
+
+/// Compute the descending marginal survival probabilities (`len <= max_nodes - 1`)
+/// for candidate nodes `2..=max_nodes` grown by [`build_verify_tree`]'s exact
+/// best-first expansion (excluding the root anchor node `0`).
+#[cfg(any(test, feature = "test-hooks"))]
+#[allow(clippy::too_many_arguments)]
+pub fn plan_greedy_tree_chances(
+    anchor: u32,
+    lattice: &DraftLattice,
+    lookup_proposals: &[u32],
+    lookup_match_len: usize,
+    max_nodes: usize,
+    max_depth: Option<usize>,
+    samples: bool,
+    budget: &VerifyBudget,
+    lookup_acc: &LookupAcceptance,
+) -> Vec<f32> {
+    plan_greedy_tree(
+        anchor,
+        lattice,
+        lookup_proposals,
+        lookup_match_len,
+        max_nodes,
+        max_depth,
+        samples,
+        budget,
+        lookup_acc,
+    )
+    .chances
+}
+
+#[allow(clippy::too_many_arguments)]
+fn grow_best_first_nodes(
+    anchor: u32,
+    lattice: &DraftLattice,
+    lookup_proposals: &[u32],
+    lookup_match_len: usize,
+    max_nodes: usize,
+    max_depth: Option<usize>,
+    samples: bool,
+    budget: &VerifyBudget,
+    lookup_acc: &LookupAcceptance,
+) -> Vec<GrownNode> {
     let most = max_nodes.clamp(1, MAX_TREE_NODES);
     let deepest = max_depth
         .unwrap_or(most - 1)
@@ -1010,15 +1112,10 @@ fn build_verify_tree_inner(
         }
     }
 
-    // MoE-cost-aware truncation BEFORE DFS preorder renumbering: `grown` is in
-    // strictly best-first order and every node's parent appears earlier, so any
-    // prefix `grown[..best_t]` is a valid rooted subtree with highest `E[T]`.
-    if let Some(cost) = cost_model {
-        let best_estimates: Vec<f32> = grown.iter().map(|n| n.estimate).collect();
-        let best_t = cost.choose_tree_size(&best_estimates);
-        grown.truncate(best_t);
-    }
+    grown
+}
 
+fn finalize_grown_tree(grown: &[GrownNode]) -> VerifyTree {
     // DFS preorder renumbering with highest-probability child visited first.
     // This guarantees `0 <= parent[i] < i` and places the highest-probability
     // path from root at contiguous indices `[0, 1, 2, ...]`.
@@ -1098,4 +1195,41 @@ fn build_verify_tree_inner(
         caps,
         on_chain,
     }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_verify_tree_inner(
+    anchor: u32,
+    lattice: &DraftLattice,
+    lookup_proposals: &[u32],
+    lookup_match_len: usize,
+    max_nodes: usize,
+    max_depth: Option<usize>,
+    samples: bool,
+    budget: &VerifyBudget,
+    lookup_acc: &LookupAcceptance,
+    cost_model: Option<&TreeCostModel>,
+) -> VerifyTree {
+    let mut grown = grow_best_first_nodes(
+        anchor,
+        lattice,
+        lookup_proposals,
+        lookup_match_len,
+        max_nodes,
+        max_depth,
+        samples,
+        budget,
+        lookup_acc,
+    );
+
+    // MoE-cost-aware truncation BEFORE DFS preorder renumbering: `grown` is in
+    // strictly best-first order and every node's parent appears earlier, so any
+    // prefix `grown[..best_t]` is a valid rooted subtree with highest `E[T]`.
+    if let Some(cost) = cost_model {
+        let best_estimates: Vec<f32> = grown.iter().map(|n| n.estimate).collect();
+        let best_t = cost.choose_tree_size(&best_estimates);
+        grown.truncate(best_t);
+    }
+
+    finalize_grown_tree(&grown)
 }

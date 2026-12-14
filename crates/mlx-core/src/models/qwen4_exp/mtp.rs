@@ -7,7 +7,7 @@ use super::{
     decoder::{DecoderState, LayerCache},
 };
 use crate::array::{DType, MxArray};
-use crate::engine::backend::DsparkProposal;
+use crate::engine::backend::{DeviceSparseRows, DsparkProposal};
 use crate::engine::hybrid_scheduler::{
     HybridSchedulerBackend, ScheduledProposalRequest, ScheduledVerifyCommit, ScheduledVerifyRow,
 };
@@ -224,9 +224,9 @@ struct Pending {
     tokens: Vec<u32>,
     taps: Option<super::decoder::TappedRows>,
     logits: MxArray,
-    /// True when the CUDA deferred verify wave mutated this lane's GDN state
+    /// True when the deferred verify wave mutated this lane's GDN state
     /// in-place (`S_pre -> S_settled`) and cleared its prior replay tape.
-    cuda_gdn_in_place_mutated: bool,
+    gdn_in_place_mutated: bool,
     /// Populated by the scheduler if GPU readback / completion of this wave
     /// failed before `commit_mtp` runs so mutated lanes are quarantined even
     /// if CUDA's sticky error was cleared by the failed readback.
@@ -236,19 +236,137 @@ struct Pending {
 pub struct State {
     owners: HashMap<u32, Owner>,
     pending: HashMap<u32, Pending>,
+    /// True while the currently-open verify wave contains (or contained before
+    /// a single-lane release/forget/partial-commit) at least one lane whose GDN
+    /// state was mutated in-place and has not yet passed a checked GPU sync.
+    pending_wave_needs_checked_sync: bool,
+    /// Latched wave-level GPU completion/verify error for the currently-open
+    /// verify wave. Cleared only once `self.pending` becomes empty.
+    pending_wave_failed_reason: Option<String>,
+    /// `PagedKVCacheAdapter::gpu_sync_fault_epoch()` snapshot captured when the
+    /// currently-open verify wave began so stale sticky `gpu_sync_faulted` from
+    /// an earlier unrelated pool resize does not quarantine a fresh healthy wave.
+    pending_wave_start_fault_epoch: u64,
     pub budget: crate::engine::verification_budget::ScheduledVerificationBudget,
 }
 impl State {
+    fn remove_pending(&mut self, seq: u32) -> Option<Pending> {
+        let removed = self.pending.remove(&seq);
+        if self.pending.is_empty() {
+            self.pending_wave_needs_checked_sync = false;
+            self.pending_wave_failed_reason = None;
+        }
+        removed
+    }
+    /// Whether the currently-open MTP verify wave still requires checked GPU
+    /// stream completion before any unchecked stream drain or peer commit.
+    pub(super) fn needs_checked_wave_sync(&self) -> bool {
+        self.pending_wave_needs_checked_sync
+    }
+    /// Any already-latched failure reason on the currently-open MTP verify wave.
+    pub(super) fn latched_wave_failed_reason(&self) -> Option<String> {
+        self.pending_wave_failed_reason.clone().or_else(|| {
+            self.pending
+                .values()
+                .find_map(|p| p.verify_failed_reason.clone())
+        })
+    }
+    /// Latch `reason` onto the open wave and every remaining pending ticket.
+    pub(super) fn latch_wave_failed_reason(&mut self, reason: &str) {
+        if self.pending_wave_failed_reason.is_none() {
+            self.pending_wave_failed_reason = Some(reason.to_string());
+        }
+        for pending in self.pending.values_mut() {
+            if pending.verify_failed_reason.is_none() {
+                pending.verify_failed_reason = Some(reason.to_string());
+            }
+        }
+    }
+    /// Synchronously evaluate any unevaluated open-wave logits and run checked
+    /// GPU stream completion BEFORE any unchecked stream drain (e.g.
+    /// `release_scheduled_cache`, `preempt_scheduled_cache`, `evict_idle_row`,
+    /// `drain_paged_writes_before_release`) or peer commit could consume
+    /// Metal's one-shot command-buffer error.
+    pub(super) fn sync_open_wave_checked(
+        &mut self,
+        paged: Option<&mut crate::transformer::paged_kv_cache_adapter::PagedKVCacheAdapter>,
+        eval_context: &str,
+        sync_context: &str,
+    ) -> Option<String> {
+        if !self.needs_checked_wave_sync() {
+            return self.latched_wave_failed_reason();
+        }
+        if let Some(err) = self.latched_wave_failed_reason() {
+            self.latch_wave_failed_reason(&err);
+            crate::transformer::paged_kv_cache_adapter::drain_gpu_streams_best_effort(
+                "qwen4::mtp::commit_mutated_drain",
+            );
+            return Some(err);
+        }
+
+        let mut seen_ptrs = Vec::new();
+        let uneval_wave_logits: Vec<MxArray> = self
+            .pending
+            .values()
+            .filter_map(|pending| {
+                let ptr = pending.logits.as_raw_ptr();
+                if !seen_ptrs.contains(&ptr) && !unsafe { mlx_sys::mlx_array_is_available(ptr) } {
+                    seen_ptrs.push(ptr);
+                    Some(pending.logits.clone())
+                } else {
+                    None
+                }
+            })
+            .collect();
+        let eval_res = if !uneval_wave_logits.is_empty() {
+            let refs: Vec<&MxArray> = uneval_wave_logits.iter().collect();
+            MxArray::eval_arrays_with_context(&refs, eval_context)
+        } else {
+            Ok(())
+        };
+        let sync_res = crate::transformer::paged_kv_cache_adapter::synchronize_gpu_streams_checked(
+            sync_context,
+        );
+        if sync_res.is_err() {
+            crate::transformer::paged_kv_cache_adapter::drain_gpu_streams_best_effort(
+                "qwen4::mtp::commit_mutated_drain",
+            );
+        }
+        let gpu_sync_faulted = paged.as_ref().is_some_and(|adapter| {
+            adapter.gpu_sync_fault_epoch() != self.pending_wave_start_fault_epoch
+        });
+        let wave_gpu_err = if let Err(err) = eval_res {
+            Some(match sync_res {
+                Err(sync_err) => format!("{} (GPU sync: {})", err.reason, sync_err.reason),
+                Ok(()) => err.reason,
+            })
+        } else if let Err(sync_err) = sync_res {
+            Some(sync_err.reason)
+        } else if gpu_sync_faulted {
+            Some("paged KV adapter hit a GPU sync fault after in-place GDN mutation".to_string())
+        } else {
+            None
+        };
+        if let Some(ref gpu_err) = wave_gpu_err {
+            self.latch_wave_failed_reason(gpu_err);
+            if let Some(adapter) = paged {
+                adapter.discard_pending_pool_writes();
+            }
+        } else {
+            self.pending_wave_needs_checked_sync = false;
+        }
+        wave_gpu_err
+    }
     pub fn release(&mut self, seq: u32) {
         self.owners.remove(&seq);
-        self.pending.remove(&seq);
+        self.remove_pending(seq);
         self.budget.clear();
     }
     /// Drops `seq`'s owner: its draft cache holds a history the sequence no
     /// longer has.
     pub fn forget(&mut self, seq: u32) {
         self.owners.remove(&seq);
-        self.pending.remove(&seq);
+        self.remove_pending(seq);
     }
     /// (rows in the draft cache, trusted rows waiting for the next pass).
     #[cfg(any(test, feature = "test-hooks"))]
@@ -327,6 +445,20 @@ impl State {
     pub fn has_pending(&self, seq: u32) -> bool {
         self.pending.contains_key(&seq)
     }
+    /// Whether `seq`'s uncommitted verifier transaction mutated GDN state in-place.
+    #[cfg(any(test, feature = "test-hooks"))]
+    pub fn pending_gdn_in_place_mutated(&self, seq: u32) -> bool {
+        self.pending
+            .get(&seq)
+            .is_some_and(|p| p.gdn_in_place_mutated)
+    }
+    /// Whether `seq`'s uncommitted verifier transaction logits are already available.
+    #[cfg(any(test, feature = "test-hooks"))]
+    pub fn pending_logits_available(&self, seq: u32) -> bool {
+        self.pending
+            .get(&seq)
+            .is_some_and(|p| unsafe { mlx_sys::mlx_array_is_available(p.logits.as_raw_ptr()) })
+    }
     pub fn owner_frontier(&self, seq: u32) -> Option<usize> {
         self.owners.get(&seq).map(|owner| owner.frontier)
     }
@@ -346,7 +478,7 @@ impl State {
         {
             return;
         }
-        self.pending.remove(&seq);
+        self.remove_pending(seq);
         self.owners.insert(seq, Owner::fresh());
     }
     /// The draft history of a state at row `lineage.len()`: the owner a cold
@@ -377,7 +509,7 @@ impl State {
         {
             rows.push_chunk(hidden.clone(), &lineage[cached + 1..cached + 1 + waiting]);
         }
-        self.pending.remove(&seq);
+        self.remove_pending(seq);
         self.owners.insert(
             seq,
             Owner {
@@ -488,7 +620,7 @@ impl State {
             .map_or(0, |owner| Self::owner_bytes(c, owner))
     }
     pub fn finish(&mut self, seq: u32, frontier: Option<usize>) {
-        self.pending.remove(&seq);
+        self.remove_pending(seq);
         if !self
             .owners
             .get(&seq)
@@ -516,6 +648,320 @@ pub struct DraftBits {
     pub seed: Option<Vec<f32>>,
     pub frontier: usize,
 }
+fn empty_proposal(confidence: bool) -> DsparkProposal {
+    DsparkProposal {
+        draft_ids: Vec::new(),
+        device_draft_ids: None,
+        device_draft_sparse: None,
+        draft_dists: Vec::new(),
+        draft_sparse_dists: Vec::new(),
+        keep_probabilities: confidence.then_some(Vec::new()),
+    }
+}
+
+fn concat_axis0(parts: &[MxArray]) -> Result<MxArray> {
+    match parts.len() {
+        0 => Err(Error::from_reason("Qwen4 MTP empty axis-0 concat")),
+        1 => Ok(parts[0].clone()),
+        _ => MxArray::concatenate_many(parts.iter().collect(), Some(0)),
+    }
+}
+
+fn build_device_sparse_rows(
+    steps: Vec<(MxArray, MxArray)>,
+    vocab_size: usize,
+) -> Result<Option<DeviceSparseRows>> {
+    if steps.is_empty() {
+        return Ok(None);
+    }
+    if steps.len() == 1 {
+        let (ids, probs) = steps
+            .into_iter()
+            .next()
+            .ok_or_else(|| Error::from_reason("Qwen4 MTP empty sparse steps"))?;
+        return Ok(Some(DeviceSparseRows {
+            ids,
+            probs,
+            vocab_size,
+        }));
+    }
+    let id_refs: Vec<&MxArray> = steps.iter().map(|(i, _)| i).collect();
+    let prob_refs: Vec<&MxArray> = steps.iter().map(|(_, p)| p).collect();
+    let ids = MxArray::concatenate_many(id_refs, Some(0))?;
+    let probs = MxArray::concatenate_many(prob_refs, Some(0))?;
+    Ok(Some(DeviceSparseRows {
+        ids,
+        probs,
+        vocab_size,
+    }))
+}
+
+const INVALID_DRAFT_DIST_MSG: &str =
+    "Qwen4 inline MTP draft distribution had no finite positive probability mass";
+
+fn validate_draft_ids(ids: &[i32], vocab_size: usize) -> Result<()> {
+    if ids.iter().any(|&id| id < 0 || (id as usize) >= vocab_size) {
+        return Err(Error::from_reason(INVALID_DRAFT_DIST_MSG));
+    }
+    Ok(())
+}
+
+#[cfg(any(test, feature = "test-hooks"))]
+thread_local! {
+    static TEST_FAIL_BATCH_CHAIN_STEP: std::cell::Cell<Option<usize>> =
+        const { std::cell::Cell::new(None) };
+}
+
+#[cfg(any(test, feature = "test-hooks"))]
+pub struct FailBatchChainStepGuard(Option<usize>);
+
+#[cfg(any(test, feature = "test-hooks"))]
+impl Drop for FailBatchChainStepGuard {
+    fn drop(&mut self) {
+        TEST_FAIL_BATCH_CHAIN_STEP.with(|cell| cell.set(self.0));
+    }
+}
+
+/// Test-only guard: injects a build error on GPU-chained `propose_mtp_batch`
+/// continuation step `step` (1-based) so heterogeneous-depth step isolation can
+/// be verified deterministically without tripping decoder cancellation.
+#[cfg(any(test, feature = "test-hooks"))]
+pub fn fail_batch_chain_step(step: usize) -> FailBatchChainStepGuard {
+    let prev = TEST_FAIL_BATCH_CHAIN_STEP.with(|cell| {
+        let prev = cell.get();
+        cell.set(Some(step));
+        prev
+    });
+    FailBatchChainStepGuard(prev)
+}
+
+#[cfg(any(test, feature = "test-hooks"))]
+fn check_fail_batch_chain_step(step: usize) -> Result<()> {
+    if TEST_FAIL_BATCH_CHAIN_STEP.with(|cell| cell.get()) == Some(step) {
+        return Err(Error::from_reason(format!(
+            "injected GPU-chained batch step {step} build error"
+        )));
+    }
+    Ok(())
+}
+
+struct SparseSampleScalars {
+    zero_f32: MxArray,
+    one_f32: MxArray,
+    inf_f32: MxArray,
+    zero_i32: MxArray,
+    neg_one_i32: MxArray,
+    vocab_i32: MxArray,
+}
+
+impl SparseSampleScalars {
+    fn new(vocab_size: usize) -> Result<Self> {
+        let vocab_i32 = i32::try_from(vocab_size)
+            .map_err(|_| Error::from_reason("Qwen4 MTP vocabulary exceeds Int32 range"))?;
+        Ok(Self {
+            zero_f32: MxArray::scalar_float(0.0)?,
+            one_f32: MxArray::scalar_float(1.0)?,
+            inf_f32: MxArray::scalar_float(f64::INFINITY)?,
+            zero_i32: MxArray::scalar_int(0)?,
+            neg_one_i32: MxArray::scalar_int(-1)?,
+            vocab_i32: MxArray::scalar_int(vocab_i32)?,
+        })
+    }
+}
+
+struct InlineMtpLanePlan {
+    greedy: bool,
+    draft_cfg: crate::sampling::SamplingConfig,
+    draft_greedy: bool,
+    use_sparse: bool,
+}
+
+/// On-device sparse top-K (`K <= 16`) draft distribution & inverse-CDF draw for
+/// sampled inline `blk.40` MTP (`inline_mtp && !greedy && !confidence`).
+///
+/// Returns `(sampled_id [1] Int32, sparse_ids [1, K] Int32, sparse_probs [1, K] Float32)`
+/// with zero host syncs so multi-step proposals stay chained on GPU and feed
+/// directly into `mlx_dflash2_sampled_rows(_batched)` or `submit_dense_sampled_lane`.
+/// Emits `-1` in `sampled_id` when the draft distribution has no finite positive
+/// probability mass so readback sites can reject & roll back before committing.
+fn sparse_inline_mtp_sample(
+    logits_1d: &MxArray,
+    precomputed_topk16: Option<(&MxArray, &MxArray)>,
+    draft_cfg: crate::sampling::SamplingConfig,
+    rng: &mut dyn rand::Rng,
+    scalars: &SparseSampleScalars,
+) -> Result<(MxArray, MxArray, MxArray)> {
+    sparse_inline_mtp_sample_inner(logits_1d, precomputed_topk16, draft_cfg, rng, scalars, true)
+}
+
+fn sparse_inline_mtp_sample_inner(
+    logits_1d: &MxArray,
+    precomputed_topk16: Option<(&MxArray, &MxArray)>,
+    draft_cfg: crate::sampling::SamplingConfig,
+    rng: &mut dyn rand::Rng,
+    scalars: &SparseSampleScalars,
+    allow_fused_topk16: bool,
+) -> Result<(MxArray, MxArray, MxArray)> {
+    let vocab = logits_1d.shape_at(0)? as usize;
+    if vocab == 0 {
+        return Err(Error::from_reason("Qwen4 MTP logits have empty vocabulary"));
+    }
+    // Reject any logit row containing `NaN` identically across every backend
+    // (Metal/CUDA `dflash2::topk16` skips `NaN` and emits `-1` sentinels when
+    // < 16 non-`NaN` entries survive; CPU `argpartition` on floats containing
+    // `NaN` is backend-dependent; dense `sampling_distribution` rejects any
+    // `NaN`). Real `-inf` logits (e.g. constrained decoding) have
+    // `isnan == false` and remain valid on every backend.
+    let no_nan = logits_1d
+        .isnan()?
+        .astype(DType::Int32)?
+        .sum(None, Some(true))?
+        .equal(&scalars.zero_i32)?;
+    if crate::sampling::is_greedy_temperature(draft_cfg.temperature.unwrap_or(1.0)) {
+        let raw_id = logits_1d
+            .argmax(-1, None)?
+            .reshape(&[1])?
+            .astype(DType::Int32)?;
+        let chosen_finite = logits_1d
+            .take(&raw_id, 0)?
+            .isfinite()?
+            .logical_and(&no_nan)?;
+        let sampled_id = chosen_finite
+            .where_(&raw_id, &scalars.neg_one_i32)?
+            .reshape(&[1])?;
+        let ids = sampled_id.reshape(&[1, 1])?;
+        let probs = MxArray::ones(&[1, 1], Some(DType::Float32))?;
+        return Ok((sampled_id, ids, probs));
+    }
+    let draft_top_k = draft_cfg.top_k.unwrap_or(0).max(0) as usize;
+    let eff_k = if draft_top_k > 0 {
+        draft_top_k.min(16).min(vocab)
+    } else {
+        16.min(vocab)
+    };
+
+    let owned_topk = if allow_fused_topk16 && precomputed_topk16.is_none() && vocab >= 16 {
+        let logits_3d = logits_1d.reshape(&[1, 1, vocab as i64])?;
+        if let Some((ids, vals)) = crate::kernels::dflash2::topk16(&logits_3d) {
+            Some((ids.reshape(&[16])?, vals.reshape(&[16])?))
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+    let topk_pair = if allow_fused_topk16 {
+        precomputed_topk16.or_else(|| owned_topk.as_ref().map(|(i, v)| (i, v)))
+    } else {
+        None
+    };
+    let (top_ids, top_vals) = if let Some((ids_16, vals_16)) = topk_pair {
+        if eff_k == 16 {
+            (ids_16.clone(), vals_16.clone())
+        } else {
+            // `dflash2::topk16` emits ascending order (index 15 is largest),
+            // so the top `eff_k` entries occupy `(16 - eff_k)..16`.
+            let start = (16 - eff_k) as i64;
+            (
+                ids_16.slice(&[start], &[16])?,
+                vals_16.slice(&[start], &[16])?,
+            )
+        }
+    } else if eff_k < vocab {
+        let neg_logits = logits_1d.negative()?;
+        let sorted_idx = neg_logits.argpartition((eff_k - 1) as i32, Some(-1))?;
+        let top_ids = sorted_idx
+            .slice(&[0], &[eff_k as i64])?
+            .astype(DType::Int32)?;
+        let top_vals = logits_1d.take(&top_ids, 0)?;
+        (top_ids, top_vals)
+    } else {
+        let top_ids = MxArray::arange(0.0, vocab as f64, None, Some(DType::Int32))?;
+        (top_ids, logits_1d.clone())
+    };
+
+    let top_vals_f32 = if top_vals.dtype()? == DType::Float32 {
+        top_vals
+    } else {
+        top_vals.astype(DType::Float32)?
+    };
+    let mut cfg_no_topk = draft_cfg;
+    cfg_no_topk.top_k = None;
+    let top_p = crate::sampling::sampling_distribution(&top_vals_f32, Some(cfg_no_topk))?
+        .astype(DType::Float32)?;
+    let raw_sum = top_p.sum(None, Some(true))?;
+    let elem_valid = top_p
+        .greater_equal(&scalars.zero_f32)?
+        .logical_and(&top_p.less(&scalars.inf_f32)?)?;
+    let all_elems_valid = elem_valid
+        .logical_not()?
+        .astype(DType::Int32)?
+        .sum(None, Some(true))?
+        .equal(&scalars.zero_i32)?;
+    let sum_valid = raw_sum
+        .greater(&scalars.zero_f32)?
+        .logical_and(&raw_sum.less(&scalars.inf_f32)?)?;
+    let valid_top = sum_valid.logical_and(&all_elems_valid)?;
+    let safe_sum = valid_top.where_(&raw_sum, &scalars.one_f32)?;
+    let norm_p = top_p.div(&safe_sum)?;
+    let norm_sum = norm_p.sum(None, Some(true))?;
+    let norm_valid = norm_sum
+        .greater(&scalars.zero_f32)?
+        .logical_and(&norm_sum.less(&scalars.inf_f32)?)?;
+    // Defense-in-depth: also guarantee every published `top_ids` slot lies in
+    // `[0, vocab)` so `-1` never reaches `DeviceSparseRows` / `put_along_axis`.
+    let ids_in_range = top_ids
+        .greater_equal(&scalars.zero_i32)?
+        .logical_and(&top_ids.less(&scalars.vocab_i32)?)?;
+    let all_ids_valid = ids_in_range
+        .logical_not()?
+        .astype(DType::Int32)?
+        .sum(None, Some(true))?
+        .equal(&scalars.zero_i32)?;
+    let valid_row = valid_top
+        .logical_and(&norm_valid)?
+        .logical_and(&no_nan)?
+        .logical_and(&all_ids_valid)?;
+
+    use rand::RngExt;
+    let u = rng.random::<f32>();
+    let u_arr = MxArray::from_float32(&[u], &[1])?;
+    let cdf = norm_p.cumsum(-1)?;
+    let gt_i32 = cdf.greater(&u_arr)?.astype(DType::Int32)?;
+    let any_gt = gt_i32.sum(None, Some(false))?.greater(&scalars.zero_i32)?;
+    let raw_slot = gt_i32.argmax(0, Some(false))?;
+    let fallback_slot = norm_p.argmax(0, Some(false))?;
+    let slot = any_gt.where_(&raw_slot, &fallback_slot)?.reshape(&[1])?;
+    let chosen_raw = top_ids.take(&slot, 0)?.astype(DType::Int32)?;
+    let chosen = valid_row
+        .where_(&chosen_raw, &scalars.neg_one_i32)?
+        .reshape(&[1])?;
+    Ok((
+        chosen,
+        top_ids.reshape(&[1, eff_k as i64])?,
+        norm_p.reshape(&[1, eff_k as i64])?,
+    ))
+}
+
+#[cfg(any(test, feature = "test-hooks"))]
+pub fn test_sparse_inline_mtp_sample(
+    logits_1d: &MxArray,
+    draft_cfg: crate::sampling::SamplingConfig,
+    rng: &mut dyn rand::Rng,
+    allow_fused_topk16: bool,
+) -> Result<(MxArray, MxArray, MxArray)> {
+    let vocab = logits_1d.shape_at(0)? as usize;
+    let scalars = SparseSampleScalars::new(vocab)?;
+    sparse_inline_mtp_sample_inner(
+        logits_1d,
+        None,
+        draft_cfg,
+        rng,
+        &scalars,
+        allow_fused_topk16,
+    )
+}
+
 impl Inner {
     /// An owner at `position` (the one a prefill's prime left there, or one
     /// a finished MTP turn left at the row's frontier) begins speculation;
@@ -703,6 +1149,164 @@ impl Inner {
     }
 
     #[allow(clippy::too_many_arguments)]
+    fn run_inline_mtp_solo_step(
+        &mut self,
+        hidden: &MxArray,
+        host_tokens: Option<&[u32]>,
+        device_token: Option<&MxArray>,
+        position: usize,
+        cache: &mut LayerCache,
+        plan: &InlineMtpLanePlan,
+        rng: &mut dyn rand::Rng,
+        scalars: Option<&SparseSampleScalars>,
+    ) -> Result<(MxArray, MxArray, LayerCache, Option<(MxArray, MxArray)>)> {
+        // Only true greedy turns (`plan.greedy`) may use the fused `lm_head_greedy`
+        // argmax shortcut. Sampled turns with `MLX_MTP_DRAFT_TEMPERATURE=0`
+        // (`!plan.greedy && plan.draft_greedy`) MUST flow through full logits ->
+        // `sparse_inline_mtp_sample` so non-finite chosen scores emit `-1` and
+        // roll back before mutating `owner.cache` / `owner.rows`.
+        let use_greedy_head = plan.greedy && self.decoder.supports_lm_head_greedy();
+        if use_greedy_head {
+            let (next, id, draft) = if let Some(dev) = device_token {
+                self.decoder
+                    .draft_step_greedy_window_device(hidden, dev, position, cache)?
+            } else if let Some(host) = host_tokens {
+                self.decoder
+                    .draft_step_greedy_window(hidden, host, position, cache)?
+            } else {
+                return Err(Error::from_reason("Qwen4 MTP step missing token input"));
+            };
+            return Ok((next, id, draft, None));
+        }
+
+        let (next, logits, draft) = if let Some(dev) = device_token {
+            self.decoder
+                .draft_step_window_device(hidden, dev, position, cache)?
+        } else if let Some(host) = host_tokens {
+            self.decoder
+                .draft_step_window(hidden, host, position, cache)?
+        } else {
+            return Err(Error::from_reason("Qwen4 MTP step missing token input"));
+        };
+        let logits_row = logits.reshape(&[-1])?;
+        if plan.greedy {
+            let id = logits_row
+                .argmax(-1, None)?
+                .reshape(&[1])?
+                .astype(DType::Int32)?;
+            return Ok((next, id, draft, None));
+        }
+        let owned_sc;
+        let sc = match scalars {
+            Some(s) => s,
+            None => {
+                owned_sc = SparseSampleScalars::new(self.decoder.config.vocab_size)?;
+                &owned_sc
+            }
+        };
+        let (id, sp_ids, sp_probs) =
+            sparse_inline_mtp_sample(&logits_row, None, plan.draft_cfg, rng, sc)?;
+        Ok((next, id, draft, Some((sp_ids, sp_probs))))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn run_inline_mtp_batch_step(
+        &mut self,
+        lanes: &mut [super::decoder::InlineMtpBatchLane<'_>],
+        device_tokens: Option<&MxArray>,
+        step_active: &[usize],
+        plans: &[InlineMtpLanePlan],
+        requests: &mut [ScheduledProposalRequest<'_>],
+        active_req_indices: &[usize],
+        scalars: Option<&SparseSampleScalars>,
+        vocab_size: usize,
+        lane_step_sparse: &mut [Vec<(MxArray, MxArray)>],
+    ) -> Result<(MxArray, Vec<MxArray>, Vec<LayerCache>)> {
+        // Only waves where every active lane is truly greedy (`plans[k].greedy`)
+        // may use the fused `lm_head_greedy` argmax shortcut; sampled lanes with
+        // `MLX_MTP_DRAFT_TEMPERATURE=0` must go through logits ->
+        // `sparse_inline_mtp_sample` so non-finite logits emit `-1`.
+        let all_greedy_head =
+            step_active.iter().all(|&k| plans[k].greedy) && self.decoder.supports_lm_head_greedy();
+        if all_greedy_head {
+            let (next_cat, ids, drafts) = if let Some(dev) = device_tokens {
+                self.decoder
+                    .draft_step_greedy_window_batch_with_device(lanes, Some(dev))?
+            } else {
+                self.decoder.draft_step_greedy_window_batch(lanes)?
+            };
+            let mut id_parts = Vec::with_capacity(step_active.len());
+            for pos in 0..step_active.len() {
+                id_parts.push(ids.slice(&[pos as i64], &[pos as i64 + 1])?);
+            }
+            return Ok((next_cat, id_parts, drafts));
+        }
+
+        let (next_cat, logits, drafts) = self
+            .decoder
+            .draft_step_logits_window_batch(lanes, device_tokens)?;
+        let topk_step = if vocab_size >= 16
+            && step_active
+                .iter()
+                .any(|&k| plans[k].use_sparse && !plans[k].draft_greedy)
+        {
+            crate::kernels::dflash2::topk16(&logits)
+        } else {
+            None
+        };
+        let mut owned_sc: Option<SparseSampleScalars> = None;
+        let mut id_parts = Vec::with_capacity(step_active.len());
+        for (pos, &k) in step_active.iter().enumerate() {
+            let logits_row = logits
+                .slice_axis(1, pos as i64, pos as i64 + 1)?
+                .reshape(&[-1])?;
+            let id_k = if plans[k].greedy {
+                logits_row
+                    .argmax(-1, None)?
+                    .reshape(&[1])?
+                    .astype(DType::Int32)?
+            } else {
+                let row_topk = if !plans[k].draft_greedy
+                    && let Some((ref b_ids, ref b_vals)) = topk_step
+                {
+                    Some((
+                        b_ids
+                            .slice(&[pos as i64, 0], &[pos as i64 + 1, 16])?
+                            .reshape(&[16])?,
+                        b_vals
+                            .slice(&[pos as i64, 0], &[pos as i64 + 1, 16])?
+                            .reshape(&[16])?,
+                    ))
+                } else {
+                    None
+                };
+                let sc = match scalars {
+                    Some(s) => s,
+                    None => {
+                        if owned_sc.is_none() {
+                            owned_sc = Some(SparseSampleScalars::new(vocab_size)?);
+                        }
+                        owned_sc.as_ref().ok_or_else(|| {
+                            Error::from_reason("Qwen4 MTP missing sparse sample scalars")
+                        })?
+                    }
+                };
+                let (id_k, sp_ids, sp_probs) = sparse_inline_mtp_sample(
+                    &logits_row,
+                    row_topk.as_ref().map(|(i, v)| (i, v)),
+                    plans[k].draft_cfg,
+                    requests[active_req_indices[k]].rng,
+                    sc,
+                )?;
+                lane_step_sparse[k].push((sp_ids, sp_probs));
+                id_k
+            };
+            id_parts.push(id_k);
+        }
+        Ok((next_cat, id_parts, drafts))
+    }
+
+    #[allow(clippy::too_many_arguments)]
     fn propose_mtp_owner(
         &mut self,
         owner: &mut Owner,
@@ -721,18 +1325,11 @@ impl Inner {
             .frontier
             .checked_sub(1)
             .ok_or_else(|| Error::from_reason("Qwen4 MTP empty frontier"))?;
-        let had_waiting_rows = owner.rows.len() > 0;
-        let mut hidden = owner.rows.as_window_with_tail(&seed)?;
-        let mut tokens = Vec::with_capacity(owner.rows.len() + 1);
-        tokens.extend_from_slice(&owner.rows.tokens);
-        tokens.push(anchor);
-        let mut position = start + 1 - tokens.len();
-        let mut draft_ids = Vec::new();
-        let mut draft_dists = Vec::new();
-        let mut keep_probabilities = Vec::new();
-        let cfg = params.sampling_config.unwrap_or_default();
-        let greedy = crate::sampling::is_greedy_temperature(cfg.temperature.unwrap_or(1.0));
-        let cfg = crate::engine::mtp_decode::mtp_draft_sampling_config(cfg);
+        let target_cfg = params.sampling_config.unwrap_or_default();
+        let greedy = crate::sampling::is_greedy_temperature(target_cfg.temperature.unwrap_or(1.0));
+        let draft_cfg = crate::engine::mtp_decode::mtp_draft_sampling_config(target_cfg);
+        let draft_greedy =
+            crate::sampling::is_greedy_temperature(draft_cfg.temperature.unwrap_or(1.0));
         let inline_mtp = self.decoder.weights.inline_mtp_block.is_some();
         let neural_steps = if inline_mtp {
             cap.min(params.mtp_depth.max(1)).min(3)
@@ -740,6 +1337,43 @@ impl Inner {
             cap.min(3)
         };
         owner.last_copy_extra = 0;
+        if neural_steps == 0 {
+            return Ok(empty_proposal(confidence));
+        }
+
+        let use_sparse = inline_mtp && !greedy && !confidence;
+        let plan = InlineMtpLanePlan {
+            greedy,
+            draft_cfg,
+            draft_greedy,
+            use_sparse,
+        };
+        let copy_max_extra =
+            if inline_mtp && greedy && !confidence && !params.mtp_adaptive_depth && cap > 1 {
+                let lane_row_cap = super::decoder::DRAFT_VERIFY_ROWS
+                    .min(super::decoder::lanes::verify_lane_max_total_rows() / wave_lanes.max(1));
+                (cap - 1).min(lane_row_cap.saturating_sub(2))
+            } else {
+                0
+            };
+        let has_copy_candidate = copy_max_extra > 0
+            && owner
+                .copy_history
+                .has_anchor_candidate(anchor, copy_max_extra);
+        let can_chain = inline_mtp && !confidence && self.decoder.can_embed_tokens_device();
+        let vocab_size = self.decoder.config.vocab_size;
+
+        let had_waiting_rows = owner.rows.len() > 0;
+        let mut hidden = owner.rows.as_window_with_tail(&seed)?;
+        let mut tokens = Vec::with_capacity(owner.rows.len() + 1);
+        tokens.extend_from_slice(&owner.rows.tokens);
+        tokens.push(anchor);
+        let mut position = start + 1 - tokens.len();
+
+        let mut draft_ids = Vec::new();
+        let mut draft_dists = Vec::new();
+        let mut device_draft_sparse = None;
+        let mut keep_probabilities = Vec::new();
 
         // Snapshot pre-pass `owner.cache` for clean rollback on error/cancel.
         // On GPU (`store_kv_pair`), appends write strictly beyond `draft_rows`
@@ -749,46 +1383,242 @@ impl Inner {
         let saved_cache = owner.cache.clone();
         let mut active_cache = std::mem::take(&mut owner.cache);
         let mut step0_committed = false;
+
         let pass_result = (|| -> Result<()> {
+            let scalars = if use_sparse {
+                Some(SparseSampleScalars::new(vocab_size)?)
+            } else {
+                None
+            };
+
+            // Fast GPU-chained single-eval path: when `token_embd` is a resident
+            // row bank and no `CopyHistory` candidate exists, chain all
+            // `0..neural_steps` on GPU with ONE final eval and atomic commit.
+            if can_chain && !has_copy_candidate {
+                let mut step_ids: Vec<MxArray> = Vec::with_capacity(neural_steps);
+                let mut sparse_steps: Vec<(MxArray, MxArray)> = if use_sparse {
+                    Vec::with_capacity(neural_steps)
+                } else {
+                    Vec::new()
+                };
+                let mut step0_cache: Option<LayerCache> = None;
+                let mut prev_id: Option<MxArray> = None;
+
+                for i in 0..neural_steps {
+                    self.decoder.check_cancelled()?;
+                    let (next, id, draft, sp_opt) = if i == 0 {
+                        self.run_inline_mtp_solo_step(
+                            &hidden,
+                            Some(&tokens),
+                            None,
+                            position,
+                            &mut active_cache,
+                            &plan,
+                            rng,
+                            scalars.as_ref(),
+                        )?
+                    } else {
+                        let prev = prev_id.as_ref().ok_or_else(|| {
+                            Error::from_reason("Qwen4 MTP chained step missing device token")
+                        })?;
+                        self.run_inline_mtp_solo_step(
+                            &hidden,
+                            None,
+                            Some(prev),
+                            start + i,
+                            &mut active_cache,
+                            &plan,
+                            rng,
+                            scalars.as_ref(),
+                        )?
+                    };
+                    if let Some(sp) = sp_opt {
+                        sparse_steps.push(sp);
+                    }
+                    if i == 0 {
+                        step0_cache = Some(active_cache);
+                    }
+                    active_cache = draft;
+                    step_ids.push(id.clone());
+                    if i + 1 < neural_steps {
+                        hidden = next;
+                        prev_id = Some(id);
+                    }
+                }
+
+                let all_ids = concat_axis0(&step_ids)?;
+                let sparse = build_device_sparse_rows(sparse_steps, vocab_size)?;
+                let mut ready: Vec<&MxArray> = vec![&all_ids];
+                if had_waiting_rows && let Some(ref c0) = step0_cache {
+                    ready.extend(c0.arrays());
+                }
+                if let Some(ref sp) = sparse {
+                    ready.push(&sp.ids);
+                    ready.push(&sp.probs);
+                }
+                MxArray::eval_arrays_with_context(&ready, "qwen4::mtp::draft")?;
+                let ids_host = all_ids.to_int32()?.to_vec();
+                self.decoder.check_cancelled()?;
+                validate_draft_ids(&ids_host, vocab_size)?;
+                owner.cache = step0_cache.unwrap_or_default();
+                step0_committed = true;
+                owner.rows.clear();
+                owner.aligned = false;
+                owner.segments.clear();
+                draft_ids = ids_host;
+                device_draft_sparse = sparse;
+                return Ok(());
+            }
+
+            // Two-phase GPU-chained path when greedy + `CopyHistory` candidate:
+            // evaluate step 0 to test `CopyHistory`, short-circuit on hit, or
+            // GPU-chain remaining steps `1..neural_steps` in ONE eval on miss.
+            if can_chain && has_copy_candidate {
+                self.decoder.check_cancelled()?;
+                let (next0, id0, draft0, _) = self.run_inline_mtp_solo_step(
+                    &hidden,
+                    Some(&tokens),
+                    None,
+                    position,
+                    &mut active_cache,
+                    &plan,
+                    rng,
+                    scalars.as_ref(),
+                )?;
+                let mut ready0 = vec![&id0];
+                if neural_steps > 1 {
+                    ready0.push(&next0);
+                }
+                if had_waiting_rows {
+                    ready0.extend(active_cache.arrays());
+                }
+                MxArray::eval_arrays_with_context(&ready0, "qwen4::mtp::draft")?;
+                let token0_i32 = id0.item_at_int32(0)?;
+                self.decoder.check_cancelled()?;
+                validate_draft_ids(&[token0_i32], vocab_size)?;
+                let token0 = token0_i32 as u32;
+                let step0_cache = active_cache;
+                active_cache = draft0;
+
+                draft_ids.push(token0_i32);
+                let extra = owner
+                    .copy_history
+                    .extend_from_mtp(anchor, token0, copy_max_extra);
+                if !extra.is_empty() {
+                    owner.cache = step0_cache;
+                    step0_committed = true;
+                    owner.rows.clear();
+                    owner.aligned = false;
+                    owner.segments.clear();
+                    owner.last_copy_extra = extra.len();
+                    draft_ids.extend(extra);
+                    return Ok(());
+                }
+
+                if neural_steps > 1 {
+                    let mut rem_ids: Vec<MxArray> = Vec::with_capacity(neural_steps - 1);
+                    let mut cur_hidden = next0;
+                    let mut prev_id = id0;
+                    for i in 1..neural_steps {
+                        self.decoder.check_cancelled()?;
+                        let (next, id, draft, _) = self.run_inline_mtp_solo_step(
+                            &cur_hidden,
+                            None,
+                            Some(&prev_id),
+                            start + i,
+                            &mut active_cache,
+                            &plan,
+                            rng,
+                            scalars.as_ref(),
+                        )?;
+                        rem_ids.push(id.clone());
+                        if i + 1 < neural_steps {
+                            cur_hidden = next;
+                            prev_id = id;
+                            active_cache = draft;
+                        }
+                    }
+                    let all_rem = concat_axis0(&rem_ids)?;
+                    MxArray::eval_arrays_with_context(&[&all_rem], "qwen4::mtp::draft")?;
+                    let rem_host = all_rem.to_int32()?.to_vec();
+                    self.decoder.check_cancelled()?;
+                    validate_draft_ids(&rem_host, vocab_size)?;
+                    draft_ids.extend(rem_host);
+                }
+                owner.cache = step0_cache;
+                step0_committed = true;
+                owner.rows.clear();
+                owner.aligned = false;
+                owner.segments.clear();
+                return Ok(());
+            }
+
+            // Non-chained fallback: auxiliary MTP (`!inline_mtp`), confidence
+            // mode, or non-resident embedding tables.
+            let mut sparse_steps: Vec<(MxArray, MxArray)> = if use_sparse {
+                Vec::with_capacity(neural_steps)
+            } else {
+                Vec::new()
+            };
+            let mut step0_cache: Option<LayerCache> = None;
+            let mut copy_extra_len = 0usize;
             for i in 0..neural_steps {
                 self.decoder.check_cancelled()?;
                 let last_step = i + 1 == neural_steps;
-                let (next, id, draft, probabilities) =
-                    if greedy && !confidence && self.decoder.supports_lm_head_greedy() {
-                        let (next, id, draft) = self.decoder.draft_step_greedy_window(
-                            &hidden,
-                            &tokens,
-                            position,
-                            &mut active_cache,
-                        )?;
-                        (next, id, draft, None)
+                let (next, id, draft, probabilities) = if inline_mtp && !confidence {
+                    let (next, id, draft, sp_opt) = self.run_inline_mtp_solo_step(
+                        &hidden,
+                        Some(&tokens),
+                        None,
+                        position,
+                        &mut active_cache,
+                        &plan,
+                        rng,
+                        scalars.as_ref(),
+                    )?;
+                    if let Some(sp) = sp_opt {
+                        sparse_steps.push(sp);
+                    }
+                    (next, id, draft, None)
+                } else if greedy && !confidence && self.decoder.supports_lm_head_greedy() {
+                    let (next, id, draft) = self.decoder.draft_step_greedy_window(
+                        &hidden,
+                        &tokens,
+                        position,
+                        &mut active_cache,
+                    )?;
+                    (next, id, draft, None)
+                } else {
+                    let (next, logits, draft) = self.decoder.draft_step_window(
+                        &hidden,
+                        &tokens,
+                        position,
+                        &mut active_cache,
+                    )?;
+                    let logits = logits.reshape(&[-1])?;
+                    let id = if greedy {
+                        logits
+                            .argmax(-1, None)?
+                            .reshape(&[1])?
+                            .astype(DType::Int32)?
                     } else {
-                        let (next, logits, draft) = self.decoder.draft_step_window(
-                            &hidden,
-                            &tokens,
-                            position,
-                            &mut active_cache,
-                        )?;
-                        let logits = logits.reshape(&[-1])?;
-                        let id = if greedy {
-                            logits.argmax(-1, None)?.astype(DType::Int32)?
-                        } else {
-                            let dist = crate::sampling::sampling_distribution(&logits, Some(cfg))?
+                        let dist =
+                            crate::sampling::sampling_distribution(&logits, Some(draft_cfg))?
                                 .astype(DType::Float32)?;
-                            let id = crate::sampling::sample_dense_distribution_array(&dist, rng)?;
-                            draft_dists.push(dist);
-                            id
-                        };
-                        let probabilities = if confidence {
-                            Some(crate::nn::Activations::softmax_precise(
-                                &logits.astype(DType::Float32)?,
-                                Some(-1),
-                            )?)
-                        } else {
-                            None
-                        };
-                        (next, id, draft, probabilities)
+                        let id = crate::sampling::sample_dense_distribution_array(&dist, rng)?;
+                        draft_dists.push(dist);
+                        id
                     };
+                    let probabilities = if confidence {
+                        Some(crate::nn::Activations::softmax_precise(
+                            &logits.astype(DType::Float32)?,
+                            Some(-1),
+                        )?)
+                    } else {
+                        None
+                    };
+                    (next, id, draft, probabilities)
+                };
                 let mut ready = vec![&id];
                 if !last_step {
                     ready.push(&next);
@@ -797,48 +1627,36 @@ impl Inner {
                 if i == 0 && had_waiting_rows {
                     ready.extend(active_cache.arrays());
                 }
-                MxArray::eval_arrays_with_context(&ready, "qwen4::mtp::draft")?;
-                if i == 0 {
-                    // The first pass appended exactly the owner's trusted rows.
-                    owner.cache = active_cache;
-                    step0_committed = true;
-                    owner.rows.clear();
-                    // A proposal's first pass wrote rows no prefill writes: no
-                    // state is taken from this owner again.
-                    owner.aligned = false;
-                    owner.segments.clear();
-                    active_cache = draft;
-                } else {
-                    active_cache = draft;
+                if use_sparse
+                    && last_step
+                    && sparse_steps.len() == 1
+                    && let Some((sp_ids, sp_probs)) = sparse_steps.first()
+                {
+                    ready.push(sp_ids);
+                    ready.push(sp_probs);
                 }
-                let token = id.item_at_int32(0)? as u32;
+                MxArray::eval_arrays_with_context(&ready, "qwen4::mtp::draft")?;
+                let token_i32 = id.item_at_int32(0)?;
+                validate_draft_ids(&[token_i32], vocab_size)?;
+                let token = token_i32 as u32;
+                if i == 0 {
+                    // Retain the trusted step-0 cache and commit atomically once
+                    // every draft step validates cleanly.
+                    step0_cache = Some(active_cache);
+                }
+                active_cache = draft;
                 if let Some(probabilities) = &probabilities {
                     keep_probabilities.push(probabilities.item_at_float32(token as usize)?);
                 }
-                draft_ids.push(token as i32);
-                // Greedy non-adaptive inline MTP CopyHistory extension:
-                // after step 0 predicts `draft1`, if `[hist[-5..], anchor]` +
-                // `draft1` matches a live ring span, extend `[anchor, draft1]`
-                // up to 4/6/8 verify rows (capped by `VERIFY_LANE_MAX_TOTAL_ROWS
-                // / wave_lanes`) and skip redundant neural draft steps 1..depth.
-                if i == 0
-                    && inline_mtp
-                    && greedy
-                    && !confidence
-                    && !params.mtp_adaptive_depth
-                    && cap > 1
-                {
-                    let lane_row_cap = super::decoder::DRAFT_VERIFY_ROWS.min(
-                        super::decoder::lanes::verify_lane_max_total_rows() / wave_lanes.max(1),
-                    );
-                    let max_extra = (cap - 1).min(lane_row_cap.saturating_sub(2));
-                    if max_extra > 0 {
-                        let extra = owner.copy_history.extend_from_mtp(anchor, token, max_extra);
-                        if !extra.is_empty() {
-                            owner.last_copy_extra = extra.len();
-                            draft_ids.extend(extra);
-                            break;
-                        }
+                draft_ids.push(token_i32);
+                if i == 0 && copy_max_extra > 0 {
+                    let extra = owner
+                        .copy_history
+                        .extend_from_mtp(anchor, token, copy_max_extra);
+                    if !extra.is_empty() {
+                        copy_extra_len = extra.len();
+                        draft_ids.extend(extra);
+                        break;
                     }
                 }
                 if !last_step {
@@ -847,6 +1665,24 @@ impl Inner {
                     position = start + i + 1;
                 }
             }
+            if use_sparse {
+                let needs_concat_eval = sparse_steps.len() > 1;
+                device_draft_sparse = build_device_sparse_rows(sparse_steps, vocab_size)?;
+                if needs_concat_eval && let Some(ref sp) = device_draft_sparse {
+                    MxArray::eval_arrays_with_context(
+                        &[&sp.ids, &sp.probs],
+                        "qwen4::mtp::draft_sparse",
+                    )?;
+                }
+            }
+            owner.cache = step0_cache.unwrap_or_default();
+            step0_committed = true;
+            owner.rows.clear();
+            // A proposal's first pass wrote rows no prefill writes: no state is
+            // taken from this owner again.
+            owner.aligned = false;
+            owner.segments.clear();
+            owner.last_copy_extra = copy_extra_len;
             Ok(())
         })();
         if let Err(error) = pass_result {
@@ -859,7 +1695,7 @@ impl Inner {
         Ok(DsparkProposal {
             draft_ids,
             device_draft_ids: None,
-            device_draft_sparse: None,
+            device_draft_sparse,
             draft_dists,
             draft_sparse_dists: Vec::new(),
             keep_probabilities: confidence.then_some(keep_probabilities),
@@ -867,31 +1703,71 @@ impl Inner {
     }
 
     /// Batched inline MTP proposal for `W = 2..=8` concurrent lanes at
-    /// `depth = 1..=3`.
+    /// `depth = 1..=3`, supporting all-greedy, all-sampled (`DeviceSparseRows`),
+    /// and mixed greedy+sampled waves.
     ///
-    /// Runs step 0 batched across all `W` lanes (ONE `blk.40` + `lm_head_greedy`
-    /// pass + ONE GPU sync), applies per-lane `CopyHistory` short-circuiting
-    /// capped so total verify rows stay within `VERIFY_LANE_MAX_TOTAL_ROWS`
-    /// (`32`), and runs steps `1..max_neural_steps` batched across only the
-    /// subset of lanes that still need further neural drafts (or solo
-    /// `draft_step_greedy_window` when 1 lane remains). Falls back cleanly to
-    /// per-lane [`Self::propose_mtp_owner`] for mixed/sampled/confidence waves
-    /// or waves whose aggregate waiting rows exceed `prefill_chunk_size`.
+    /// Partitions `max_drafts == 0` lanes out up front into empty proposals so
+    /// they never force peer lanes onto serial fallback. When `token_embd` is a
+    /// resident row bank and no lane has a `CopyHistory` anchor candidate,
+    /// chains steps `0..max_neural_steps` on GPU with ONE single final eval and
+    /// atomic rollback across all lanes. Otherwise evaluates step 0 for
+    /// `CopyHistory` short-circuiting and chains (or runs) remaining steps
+    /// across only the still-active lanes.
     pub fn propose_mtp_batch(
         &mut self,
         requests: &mut [ScheduledProposalRequest<'_>],
     ) -> Vec<Result<DsparkProposal>> {
         let wave_lanes = requests.len();
+        let mut results: Vec<Option<Result<DsparkProposal>>> =
+            (0..wave_lanes).map(|_| None).collect();
+        let mut active_req_indices: Vec<usize> = Vec::with_capacity(wave_lanes);
+
+        // Partition `max_drafts == 0` lanes out up front so they return empty
+        // proposals without touching `owner.cache`/`owner.rows` or forcing peer
+        // lanes onto serial fallback.
+        for (orig_idx, req) in requests.iter().enumerate() {
+            if req.max_drafts == 0 {
+                let res = (|| -> Result<DsparkProposal> {
+                    self.decoder.check_tree_commit_failed(req.seq_id)?;
+                    let owner = self
+                        .mtp
+                        .owners
+                        .get_mut(&req.seq_id)
+                        .ok_or_else(|| Error::from_reason("Qwen4 MTP missing owner"))?;
+                    if owner.hidden.is_none() {
+                        return Err(Error::from_reason("Qwen4 MTP missing target HC seed"));
+                    }
+                    if owner.frontier == 0 {
+                        return Err(Error::from_reason("Qwen4 MTP empty frontier"));
+                    }
+                    owner.last_copy_extra = 0;
+                    Ok(empty_proposal(req.confidence))
+                })();
+                results[orig_idx] = Some(res);
+            } else {
+                active_req_indices.push(orig_idx);
+            }
+        }
+        let finalize_results = |res: Vec<Option<Result<DsparkProposal>>>| {
+            res.into_iter()
+                .map(|r| {
+                    r.unwrap_or_else(|| Err(Error::from_reason("Qwen4 MTP missing batch slot")))
+                })
+                .collect()
+        };
+        if active_req_indices.is_empty() {
+            return finalize_results(results);
+        }
+
+        let active_n = active_req_indices.len();
         let mut total_rows = 0usize;
-        let batch_eligible = wave_lanes >= 2
+        let batch_eligible = active_n >= 2
             && self.decoder.weights.inline_mtp_block.is_some()
             && self.decoder.weights.mtp_banks_ready()
             && {
-                let mut seen = std::collections::HashSet::with_capacity(wave_lanes);
-                requests.iter().all(|req| {
-                    let cfg = req.params.sampling_config.unwrap_or_default();
-                    let greedy =
-                        crate::sampling::is_greedy_temperature(cfg.temperature.unwrap_or(1.0));
+                let mut seen = std::collections::HashSet::with_capacity(active_n);
+                active_req_indices.iter().all(|&orig_idx| {
+                    let req = &requests[orig_idx];
                     let neural_steps = req.max_drafts.min(req.params.mtp_depth.max(1)).min(3);
                     let Some(owner) = self.mtp.owners.get(&req.seq_id) else {
                         return false;
@@ -899,19 +1775,18 @@ impl Inner {
                     let lane_rows = owner.rows.len().saturating_add(1);
                     total_rows = total_rows.saturating_add(lane_rows);
                     seen.insert(req.seq_id)
-                        && req.max_drafts >= 1
                         && (1..=3).contains(&neural_steps)
-                        && greedy
                         && !req.confidence
                         && owner.hidden.is_some()
                         && owner.frontier >= 1
                         && self.decoder.check_tree_commit_failed(req.seq_id).is_ok()
                 }) && total_rows <= self.decoder.prefill_chunk_size
             };
+
         if !batch_eligible {
-            return requests
-                .iter_mut()
-                .map(|req| {
+            for &orig_idx in &active_req_indices {
+                let req = &mut requests[orig_idx];
+                let res = (|| -> Result<DsparkProposal> {
                     self.decoder.check_tree_commit_failed(req.seq_id)?;
                     self.activate_paged_seq(req.seq_id)?;
                     let mut owner = self
@@ -919,7 +1794,7 @@ impl Inner {
                         .owners
                         .remove(&req.seq_id)
                         .ok_or_else(|| Error::from_reason("Qwen4 MTP missing owner"))?;
-                    let res = self.propose_mtp_owner(
+                    let outcome = self.propose_mtp_owner(
                         &mut owner,
                         req.anchor,
                         req.max_drafts,
@@ -929,45 +1804,473 @@ impl Inner {
                         wave_lanes,
                     );
                     self.mtp.owners.insert(req.seq_id, owner);
-                    res
-                })
-                .collect();
+                    outcome
+                })();
+                results[orig_idx] = Some(res);
+            }
+            return finalize_results(results);
         }
 
-        // Remove all participating owners and snapshot their caches for atomic
-        // rollback if step 0 forward or eval fails.
-        let seqs: Vec<u32> = requests.iter().map(|r| r.seq_id).collect();
-        let lane_neural_steps: Vec<usize> = requests
+        let seqs: Vec<u32> = active_req_indices
             .iter()
-            .map(|r| r.max_drafts.min(r.params.mtp_depth.max(1)).min(3))
+            .map(|&idx| requests[idx].seq_id)
+            .collect();
+        let lane_neural_steps: Vec<usize> = active_req_indices
+            .iter()
+            .map(|&idx| {
+                let r = &requests[idx];
+                r.max_drafts.min(r.params.mtp_depth.max(1)).min(3)
+            })
+            .collect();
+        let plans: Vec<InlineMtpLanePlan> = active_req_indices
+            .iter()
+            .map(|&idx| {
+                let target_cfg = requests[idx].params.sampling_config.unwrap_or_default();
+                let greedy =
+                    crate::sampling::is_greedy_temperature(target_cfg.temperature.unwrap_or(1.0));
+                let draft_cfg = crate::engine::mtp_decode::mtp_draft_sampling_config(target_cfg);
+                let draft_greedy =
+                    crate::sampling::is_greedy_temperature(draft_cfg.temperature.unwrap_or(1.0));
+                InlineMtpLanePlan {
+                    greedy,
+                    draft_cfg,
+                    draft_greedy,
+                    use_sparse: !greedy,
+                }
+            })
             .collect();
         let max_neural_steps = lane_neural_steps.iter().copied().max().unwrap_or(1);
         let lane_row_cap = super::decoder::DRAFT_VERIFY_ROWS
             .min(super::decoder::lanes::verify_lane_max_total_rows() / wave_lanes.max(1));
+        let lane_copy_max_extra: Vec<usize> = active_req_indices
+            .iter()
+            .enumerate()
+            .map(|(k, &idx)| {
+                let r = &requests[idx];
+                if plans[k].greedy && !r.params.mtp_adaptive_depth && r.max_drafts > 1 {
+                    (r.max_drafts - 1).min(lane_row_cap.saturating_sub(2))
+                } else {
+                    0
+                }
+            })
+            .collect();
 
-        let mut owners: Vec<Owner> = Vec::with_capacity(wave_lanes);
-        let mut saved_caches: Vec<LayerCache> = Vec::with_capacity(wave_lanes);
-        let mut had_waiting: Vec<bool> = Vec::with_capacity(wave_lanes);
+        // Remove all participating owners and snapshot their caches for atomic
+        // rollback if forward or eval fails before commit.
+        let mut owners: Vec<Owner> = Vec::with_capacity(active_n);
+        let mut saved_caches: Vec<LayerCache> = Vec::with_capacity(active_n);
+        let mut had_waiting: Vec<bool> = Vec::with_capacity(active_n);
         for &seq in &seqs {
             let Some(owner) = self.mtp.owners.remove(&seq) else {
                 for (s, o) in seqs.iter().zip(owners) {
                     self.mtp.owners.insert(*s, o);
                 }
-                return (0..wave_lanes)
-                    .map(|_| Err(Error::from_reason("Qwen4 MTP missing owner")))
-                    .collect();
+                for &orig_idx in &active_req_indices {
+                    results[orig_idx] = Some(Err(Error::from_reason("Qwen4 MTP missing owner")));
+                }
+                return finalize_results(results);
             };
             saved_caches.push(owner.cache.clone());
             had_waiting.push(owner.rows.len() > 0);
             owners.push(owner);
         }
 
-        let mut step0_committed = false;
+        let any_copy_candidate = owners.iter().enumerate().any(|(k, owner)| {
+            lane_copy_max_extra[k] > 0
+                && owner.copy_history.has_anchor_candidate(
+                    requests[active_req_indices[k]].anchor,
+                    lane_copy_max_extra[k],
+                )
+        });
+        let can_chain = self.decoder.can_embed_tokens_device();
+        let vocab_size = self.decoder.config.vocab_size;
+        let needs_sparse_scalars = plans.iter().any(|p| p.use_sparse);
+        let all_step0_indices: Vec<usize> = (0..active_n).collect();
+
+        // Path 1: Fully GPU-chained single-eval batch (`can_chain && !any_copy_candidate`).
+        if can_chain && !any_copy_candidate {
+            let step0_result = (|| -> Result<(
+                Option<SparseSampleScalars>,
+                Vec<LayerCache>,
+                Vec<usize>,
+                Vec<Vec<MxArray>>,
+                Vec<Vec<(MxArray, MxArray)>>,
+                Vec<Option<MxArray>>,
+                Vec<Option<MxArray>>,
+                Vec<Option<LayerCache>>,
+            )> {
+                self.decoder.check_cancelled()?;
+                let scalars = if needs_sparse_scalars {
+                    Some(SparseSampleScalars::new(vocab_size)?)
+                } else {
+                    None
+                };
+                let mut step0_caches: Vec<LayerCache> = owners
+                    .iter_mut()
+                    .map(|o| std::mem::take(&mut o.cache))
+                    .collect();
+                let mut starts = Vec::with_capacity(active_n);
+                let mut batch_inputs: Vec<(MxArray, Vec<u32>, usize)> =
+                    Vec::with_capacity(active_n);
+                for (k, owner) in owners.iter().enumerate() {
+                    let req = &requests[active_req_indices[k]];
+                    let seed = owner
+                        .hidden
+                        .clone()
+                        .ok_or_else(|| Error::from_reason("Qwen4 MTP missing target HC seed"))?;
+                    let start = owner
+                        .frontier
+                        .checked_sub(1)
+                        .ok_or_else(|| Error::from_reason("Qwen4 MTP empty frontier"))?;
+                    let hidden = owner.rows.as_window_with_tail(&seed)?;
+                    let mut tokens = Vec::with_capacity(owner.rows.len() + 1);
+                    tokens.extend_from_slice(&owner.rows.tokens);
+                    tokens.push(req.anchor);
+                    let position = start + 1 - tokens.len();
+                    starts.push(start);
+                    batch_inputs.push((hidden, tokens, position));
+                }
+
+                let mut lane_step_ids: Vec<Vec<MxArray>> = (0..active_n)
+                    .map(|k| Vec::with_capacity(lane_neural_steps[k]))
+                    .collect();
+                let mut lane_step_sparse: Vec<Vec<(MxArray, MxArray)>> = (0..active_n)
+                    .map(|k| {
+                        if plans[k].use_sparse {
+                            Vec::with_capacity(lane_neural_steps[k])
+                        } else {
+                            Vec::new()
+                        }
+                    })
+                    .collect();
+                let mut next_hiddens: Vec<Option<MxArray>> = (0..active_n).map(|_| None).collect();
+                let mut prev_device_ids: Vec<Option<MxArray>> =
+                    (0..active_n).map(|_| None).collect();
+                let mut step_caches: Vec<Option<LayerCache>> =
+                    (0..active_n).map(|_| None).collect();
+
+                // Step 0 across all `active_n` lanes.
+                {
+                    let mut lanes: Vec<super::decoder::InlineMtpBatchLane<'_>> = batch_inputs
+                        .into_iter()
+                        .zip(step0_caches.iter_mut())
+                        .map(|((hidden, tokens, position), cache)| {
+                            super::decoder::InlineMtpBatchLane {
+                                hidden,
+                                tokens,
+                                position,
+                                cache,
+                            }
+                        })
+                        .collect();
+                    let (next_cat0, id_parts0, draft_caches0) = self.run_inline_mtp_batch_step(
+                        &mut lanes,
+                        None,
+                        &all_step0_indices,
+                        &plans,
+                        requests,
+                        &active_req_indices,
+                        scalars.as_ref(),
+                        vocab_size,
+                        &mut lane_step_sparse,
+                    )?;
+                    for (k, (id_k, draft_cache)) in
+                        id_parts0.into_iter().zip(draft_caches0).enumerate()
+                    {
+                        lane_step_ids[k].push(id_k.clone());
+                        if 1 < lane_neural_steps[k] {
+                            next_hiddens[k] =
+                                Some(next_cat0.slice_axis(1, k as i64, k as i64 + 1)?);
+                            prev_device_ids[k] = Some(id_k);
+                            step_caches[k] = Some(draft_cache);
+                        }
+                    }
+                }
+
+                Ok((
+                    scalars,
+                    step0_caches,
+                    starts,
+                    lane_step_ids,
+                    lane_step_sparse,
+                    next_hiddens,
+                    prev_device_ids,
+                    step_caches,
+                ))
+            })();
+
+            let (
+                scalars,
+                step0_caches,
+                starts,
+                mut lane_step_ids,
+                mut lane_step_sparse,
+                mut next_hiddens,
+                mut prev_device_ids,
+                mut step_caches,
+            ) = match step0_result {
+                Ok(state) => state,
+                Err(error) => {
+                    for (((orig_idx, seq), mut owner), saved) in active_req_indices
+                        .into_iter()
+                        .zip(seqs)
+                        .zip(owners)
+                        .zip(saved_caches)
+                    {
+                        owner.cache = saved;
+                        owner.last_copy_extra = 0;
+                        self.mtp.owners.insert(seq, owner);
+                        results[orig_idx] = Some(Err(Error::from_reason(error.reason.clone())));
+                    }
+                    return finalize_results(results);
+                }
+            };
+
+            let mut lane_errors: Vec<Option<Error>> = (0..active_n).map(|_| None).collect();
+
+            // Steps `1..max_neural_steps`: chained on GPU with zero mid-chain
+            // syncs and per-step failure isolation so shorter lanes whose graphs
+            // are already complete survive a deeper step's build failure.
+            for step in 1..max_neural_steps {
+                let step_active: Vec<usize> = (0..active_n)
+                    .filter(|&k| lane_errors[k].is_none() && step < lane_neural_steps[k])
+                    .collect();
+                if step_active.is_empty() {
+                    break;
+                }
+                let step_build_res = (|| -> Result<()> {
+                    self.decoder.check_cancelled()?;
+                    #[cfg(any(test, feature = "test-hooks"))]
+                    check_fail_batch_chain_step(step)?;
+                    if step_active.len() == 1 {
+                        let k = step_active[0];
+                        let hidden_k = next_hiddens[k].take().ok_or_else(|| {
+                            Error::from_reason("Qwen4 MTP batched step missing lane hidden")
+                        })?;
+                        let prev_id_k = prev_device_ids[k].take().ok_or_else(|| {
+                            Error::from_reason("Qwen4 MTP batched step missing device token")
+                        })?;
+                        let mut cache_k = step_caches[k].take().ok_or_else(|| {
+                            Error::from_reason("Qwen4 MTP batched step missing lane cache")
+                        })?;
+                        let (next_k, id_k, draft_k, sp_opt) = self.run_inline_mtp_solo_step(
+                            &hidden_k,
+                            None,
+                            Some(&prev_id_k),
+                            starts[k] + step,
+                            &mut cache_k,
+                            &plans[k],
+                            requests[active_req_indices[k]].rng,
+                            scalars.as_ref(),
+                        )?;
+                        if let Some(sp) = sp_opt {
+                            lane_step_sparse[k].push(sp);
+                        }
+                        lane_step_ids[k].push(id_k.clone());
+                        if step + 1 < lane_neural_steps[k] {
+                            next_hiddens[k] = Some(next_k);
+                            prev_device_ids[k] = Some(id_k);
+                            step_caches[k] = Some(draft_k);
+                        }
+                    } else {
+                        let mut sub_caches = Vec::with_capacity(step_active.len());
+                        let mut sub_hiddens = Vec::with_capacity(step_active.len());
+                        let mut sub_prev_ids = Vec::with_capacity(step_active.len());
+                        for &k in &step_active {
+                            sub_hiddens.push(next_hiddens[k].take().ok_or_else(|| {
+                                Error::from_reason("Qwen4 MTP batched step missing lane hidden")
+                            })?);
+                            sub_prev_ids.push(prev_device_ids[k].take().ok_or_else(|| {
+                                Error::from_reason("Qwen4 MTP batched step missing device token")
+                            })?);
+                            sub_caches.push(step_caches[k].take().ok_or_else(|| {
+                                Error::from_reason("Qwen4 MTP batched step missing lane cache")
+                            })?);
+                        }
+                        let dev_ids = concat_axis0(&sub_prev_ids)?;
+                        let mut lanes: Vec<super::decoder::InlineMtpBatchLane<'_>> = sub_hiddens
+                            .into_iter()
+                            .zip(step_active.iter())
+                            .zip(sub_caches.iter_mut())
+                            .map(|((hidden, &k), cache)| super::decoder::InlineMtpBatchLane {
+                                hidden,
+                                tokens: vec![0],
+                                position: starts[k] + step,
+                                cache,
+                            })
+                            .collect();
+                        let (next_cat, id_parts, next_drafts) = self.run_inline_mtp_batch_step(
+                            &mut lanes,
+                            Some(&dev_ids),
+                            &step_active,
+                            &plans,
+                            requests,
+                            &active_req_indices,
+                            scalars.as_ref(),
+                            vocab_size,
+                            &mut lane_step_sparse,
+                        )?;
+                        for (pos, (&k, (id_k, next_draft))) in step_active
+                            .iter()
+                            .zip(id_parts.into_iter().zip(next_drafts))
+                            .enumerate()
+                        {
+                            lane_step_ids[k].push(id_k.clone());
+                            if step + 1 < lane_neural_steps[k] {
+                                next_hiddens[k] =
+                                    Some(next_cat.slice_axis(1, pos as i64, pos as i64 + 1)?);
+                                prev_device_ids[k] = Some(id_k);
+                                step_caches[k] = Some(next_draft);
+                            }
+                        }
+                    }
+                    Ok(())
+                })();
+                if let Err(error) = step_build_res {
+                    for &k in &step_active {
+                        lane_step_ids[k].clear();
+                        lane_step_sparse[k].clear();
+                        next_hiddens[k] = None;
+                        prev_device_ids[k] = None;
+                        step_caches[k] = None;
+                        lane_errors[k] = Some(Error::from_reason(error.reason.clone()));
+                    }
+                }
+            }
+
+            // Build per-lane sparse rows independently so one lane's sparse-row
+            // error never fails healthy siblings.
+            let mut lane_device_sparse: Vec<Option<DeviceSparseRows>> =
+                (0..active_n).map(|_| None).collect();
+            for k in 0..active_n {
+                if lane_errors[k].is_none() && plans[k].use_sparse {
+                    let steps = std::mem::take(&mut lane_step_sparse[k]);
+                    match build_device_sparse_rows(steps, vocab_size) {
+                        Ok(sp) => lane_device_sparse[k] = sp,
+                        Err(error) => {
+                            lane_step_ids[k].clear();
+                            lane_errors[k] = Some(error);
+                        }
+                    }
+                }
+            }
+
+            // Collapse surviving lanes' draft IDs and sparse rows, then run ONE
+            // single GPU eval covering only healthy lanes.
+            let eval_lanes: Vec<usize> = (0..active_n)
+                .filter(|&k| lane_errors[k].is_none() && !lane_step_ids[k].is_empty())
+                .collect();
+            let mut all_draft_ids: Vec<Vec<i32>> = (0..active_n).map(|_| Vec::new()).collect();
+            if !eval_lanes.is_empty() {
+                let eval_res = (|| -> Result<()> {
+                    let mut counts = Vec::with_capacity(eval_lanes.len());
+                    let mut flat_id_parts = Vec::new();
+                    for &k in &eval_lanes {
+                        counts.push((k, lane_step_ids[k].len()));
+                        flat_id_parts.extend(std::mem::take(&mut lane_step_ids[k]));
+                    }
+                    let all_ids = concat_axis0(&flat_id_parts)?;
+                    let mut ready: Vec<&MxArray> = vec![&all_ids];
+                    for &k in &eval_lanes {
+                        if had_waiting[k] {
+                            ready.extend(step0_caches[k].arrays());
+                        }
+                        if let Some(ref sp) = lane_device_sparse[k] {
+                            ready.push(&sp.ids);
+                            ready.push(&sp.probs);
+                        }
+                    }
+                    MxArray::eval_arrays_with_context(&ready, "qwen4::mtp::draft_batch")?;
+
+                    let flat_ids = all_ids.to_int32()?.to_vec();
+                    self.decoder.check_cancelled()?;
+                    let mut cursor = 0usize;
+                    for (k, count) in counts {
+                        all_draft_ids[k] = flat_ids[cursor..cursor + count].to_vec();
+                        cursor += count;
+                    }
+                    Ok(())
+                })();
+                if let Err(error) = eval_res {
+                    for &k in &eval_lanes {
+                        lane_device_sparse[k] = None;
+                        lane_errors[k] = Some(Error::from_reason(error.reason.clone()));
+                    }
+                }
+            }
+
+            for (
+                (((orig_idx, seq), mut owner), (saved, cache)),
+                ((draft_ids, device_draft_sparse), err),
+            ) in active_req_indices
+                .into_iter()
+                .zip(seqs)
+                .zip(owners)
+                .zip(saved_caches.into_iter().zip(step0_caches))
+                .zip(
+                    all_draft_ids
+                        .into_iter()
+                        .zip(lane_device_sparse)
+                        .zip(lane_errors),
+                )
+            {
+                let lane_err = err.or_else(|| validate_draft_ids(&draft_ids, vocab_size).err());
+                if let Some(error) = lane_err {
+                    owner.cache = saved;
+                    owner.last_copy_extra = 0;
+                    self.mtp.owners.insert(seq, owner);
+                    results[orig_idx] = Some(Err(error));
+                } else {
+                    owner.cache = cache;
+                    owner.rows.clear();
+                    owner.aligned = false;
+                    owner.segments.clear();
+                    owner.last_copy_extra = 0;
+                    self.mtp.owners.insert(seq, owner);
+                    results[orig_idx] = Some(Ok(DsparkProposal {
+                        draft_ids,
+                        device_draft_ids: None,
+                        device_draft_sparse,
+                        draft_dists: Vec::new(),
+                        draft_sparse_dists: Vec::new(),
+                        keep_probabilities: None,
+                    }));
+                }
+            }
+            return finalize_results(results);
+        }
+
+        // Path 2: Step-0 sync batch (`any_copy_candidate || !can_chain`).
+        let mut saved_caches: Vec<Option<LayerCache>> =
+            saved_caches.into_iter().map(Some).collect();
+        let mut staged_step0_caches: Vec<Option<LayerCache>> =
+            (0..active_n).map(|_| None).collect();
+        let mut lane_step0_committed = vec![false; active_n];
+        let scalars = if needs_sparse_scalars {
+            match SparseSampleScalars::new(vocab_size) {
+                Ok(sc) => Some(sc),
+                Err(error) => {
+                    for ((orig_idx, seq), owner) in
+                        active_req_indices.into_iter().zip(seqs).zip(owners)
+                    {
+                        self.mtp.owners.insert(seq, owner);
+                        results[orig_idx] = Some(Err(Error::from_reason(error.reason.clone())));
+                    }
+                    return finalize_results(results);
+                }
+            }
+        } else {
+            None
+        };
+
         let step0_result = (|| -> Result<(
             Vec<usize>,
             Vec<Vec<i32>>,
+            Vec<Vec<(MxArray, MxArray)>>,
             Vec<bool>,
+            Vec<Option<Error>>,
             Vec<u32>,
+            Vec<Option<MxArray>>,
             Vec<Option<MxArray>>,
             Vec<Option<LayerCache>>,
         )> {
@@ -976,9 +2279,10 @@ impl Inner {
                 .iter_mut()
                 .map(|o| std::mem::take(&mut o.cache))
                 .collect();
-            let mut starts = Vec::with_capacity(wave_lanes);
-            let mut batch_inputs: Vec<(MxArray, Vec<u32>, usize)> = Vec::with_capacity(wave_lanes);
-            for (owner, req) in owners.iter().zip(requests.iter()) {
+            let mut starts = Vec::with_capacity(active_n);
+            let mut batch_inputs: Vec<(MxArray, Vec<u32>, usize)> = Vec::with_capacity(active_n);
+            for (k, owner) in owners.iter().enumerate() {
+                let req = &requests[active_req_indices[k]];
                 let seed = owner
                     .hidden
                     .clone()
@@ -996,7 +2300,16 @@ impl Inner {
                 batch_inputs.push((hidden, tokens, position));
             }
 
-            // Step 0: batched across all `W` lanes.
+            let mut lane_step_sparse: Vec<Vec<(MxArray, MxArray)>> = (0..active_n)
+                .map(|k| {
+                    if plans[k].use_sparse {
+                        Vec::with_capacity(lane_neural_steps[k])
+                    } else {
+                        Vec::new()
+                    }
+                })
+                .collect();
+
             let (next_cat0, ids0, draft_caches0) = {
                 let mut lanes: Vec<super::decoder::InlineMtpBatchLane<'_>> = batch_inputs
                     .into_iter()
@@ -1010,7 +2323,18 @@ impl Inner {
                         },
                     )
                     .collect();
-                self.decoder.draft_step_greedy_window_batch(&mut lanes)?
+                let (next_cat0, id_parts0, draft_caches0) = self.run_inline_mtp_batch_step(
+                    &mut lanes,
+                    None,
+                    &all_step0_indices,
+                    &plans,
+                    requests,
+                    &active_req_indices,
+                    scalars.as_ref(),
+                    vocab_size,
+                    &mut lane_step_sparse,
+                )?;
+                (next_cat0, concat_axis0(&id_parts0)?, draft_caches0)
             };
             let mut ready0: Vec<&MxArray> = vec![&ids0];
             if max_neural_steps > 1 {
@@ -1021,69 +2345,105 @@ impl Inner {
                     ready0.extend(cache.arrays());
                 }
             }
-            MxArray::eval_arrays_with_context(&ready0, "qwen4::mtp::draft_batch")?;
-
-            // Step 0 eval succeeded: atomically commit every lane's updated
-            // draft cache and clear its consumed waiting rows BEFORE any
-            // fallible post-step-0 reads/slices so `step0_committed` holds for
-            // all lanes together or none.
-            for (owner, cache) in owners.iter_mut().zip(active_caches) {
-                owner.cache = cache;
-                owner.rows.clear();
-                owner.aligned = false;
-                owner.segments.clear();
-                owner.last_copy_extra = 0;
+            for k in 0..active_n {
+                if plans[k].use_sparse
+                    && lane_neural_steps[k] == 1
+                    && let Some((sp_ids, sp_probs)) = lane_step_sparse[k].first()
+                {
+                    ready0.push(sp_ids);
+                    ready0.push(sp_probs);
+                }
             }
-            step0_committed = true;
+            MxArray::eval_arrays_with_context(&ready0, "qwen4::mtp::draft_batch")?;
+            let ids0_host = ids0.to_int32()?.to_vec();
+            self.decoder.check_cancelled()?;
 
             let mut all_draft_ids: Vec<Vec<i32>> =
-                (0..wave_lanes).map(|_| Vec::with_capacity(7)).collect();
-            let mut lane_done = vec![false; wave_lanes];
-            let mut prev_tokens = vec![0u32; wave_lanes];
-            let mut next_hiddens: Vec<Option<MxArray>> = (0..wave_lanes).map(|_| None).collect();
-            let mut step_caches: Vec<Option<LayerCache>> = (0..wave_lanes).map(|_| None).collect();
+                (0..active_n).map(|_| Vec::with_capacity(7)).collect();
+            let mut lane_done = vec![false; active_n];
+            let mut lane_errors: Vec<Option<Error>> = (0..active_n).map(|_| None).collect();
+            let mut lane_copy_extras: Vec<Vec<i32>> = vec![Vec::new(); active_n];
+            let mut prev_tokens = vec![0u32; active_n];
+            let mut next_hiddens: Vec<Option<MxArray>> = (0..active_n).map(|_| None).collect();
+            let mut prev_device_ids: Vec<Option<MxArray>> = (0..active_n).map(|_| None).collect();
+            let mut step_caches: Vec<Option<LayerCache>> = (0..active_n).map(|_| None).collect();
 
-            for (idx, (owner, draft_cache)) in owners.iter_mut().zip(draft_caches0).enumerate() {
-                let draft1 = ids0.item_at_int32(idx)?;
+            // Validate every lane and prepare all fallible next-step slices
+            // BEFORE committing any lane's `owner.cache` / `owner.rows`.
+            for (idx, (owner, draft_cache)) in owners.iter().zip(draft_caches0).enumerate() {
+                let draft1 = ids0_host[idx];
+                if let Err(err) = validate_draft_ids(&[draft1], vocab_size) {
+                    lane_done[idx] = true;
+                    lane_errors[idx] = Some(err);
+                    continue;
+                }
                 all_draft_ids[idx].push(draft1);
                 prev_tokens[idx] = draft1 as u32;
 
-                // Per-lane step-0 `CopyHistory` short-circuit: on a verified
-                // 6-gram + draft1 match, extend `[anchor, draft1]` up to
-                // 4/6/8 rows (capped by `VERIFY_LANE_MAX_TOTAL_ROWS / W`) and
-                // skip neural draft steps `1..depth` for this lane.
-                let req = &requests[idx];
-                if !req.params.mtp_adaptive_depth && req.max_drafts > 1 {
-                    let max_extra = (req.max_drafts - 1).min(lane_row_cap.saturating_sub(2));
-                    if max_extra > 0 {
-                        let extra = owner.copy_history.extend_from_mtp(
-                            req.anchor,
-                            draft1 as u32,
-                            max_extra,
-                        );
-                        if !extra.is_empty() {
-                            owner.last_copy_extra = extra.len();
-                            all_draft_ids[idx].extend(extra);
-                            lane_done[idx] = true;
-                        }
+                if lane_copy_max_extra[idx] > 0 {
+                    let req = &requests[active_req_indices[idx]];
+                    let extra = owner.copy_history.extend_from_mtp(
+                        req.anchor,
+                        draft1 as u32,
+                        lane_copy_max_extra[idx],
+                    );
+                    if !extra.is_empty() {
+                        lane_copy_extras[idx] = extra;
+                        lane_done[idx] = true;
                     }
                 }
-                if all_draft_ids[idx].len() >= lane_neural_steps[idx] {
+                if all_draft_ids[idx].len() + lane_copy_extras[idx].len() >= lane_neural_steps[idx]
+                {
                     lane_done[idx] = true;
                 }
                 if !lane_done[idx] {
                     next_hiddens[idx] =
                         Some(next_cat0.slice_axis(1, idx as i64, idx as i64 + 1)?);
+                    if can_chain {
+                        prev_device_ids[idx] =
+                            Some(ids0.slice(&[idx as i64], &[idx as i64 + 1])?);
+                    }
                     step_caches[idx] = Some(draft_cache);
+                }
+            }
+
+            // Infallible per-lane step-0 commit / staging / rollback:
+            // - Invalid lanes restore `saved_caches` and keep `owner.rows` untouched.
+            // - Valid greedy lanes commit their trusted waiting rows immediately
+            //   (preserving step-0 commit across later step-1+ cancel/errors).
+            // - Valid sampled lanes (`!plans[idx].greedy`) stage their step-0
+            //   cache and keep `saved_caches` + `owner.rows`/`aligned`/`segments`
+            //   untouched until ALL draft steps `0..depth` validate cleanly.
+            for (idx, (owner, cache)) in owners.iter_mut().zip(active_caches).enumerate() {
+                if lane_errors[idx].is_some() {
+                    if let Some(saved) = saved_caches[idx].take() {
+                        owner.cache = saved;
+                    }
+                    owner.last_copy_extra = 0;
+                    lane_step_sparse[idx].clear();
+                } else if plans[idx].greedy {
+                    owner.cache = cache;
+                    owner.rows.clear();
+                    owner.aligned = false;
+                    owner.segments.clear();
+                    let extra = std::mem::take(&mut lane_copy_extras[idx]);
+                    owner.last_copy_extra = extra.len();
+                    all_draft_ids[idx].extend(extra);
+                    lane_step0_committed[idx] = true;
+                } else {
+                    staged_step0_caches[idx] = Some(cache);
                 }
             }
 
             Ok((
                 starts,
                 all_draft_ids,
+                lane_step_sparse,
                 lane_done,
+                lane_errors,
                 prev_tokens,
                 next_hiddens,
+                prev_device_ids,
                 step_caches,
             ))
         })();
@@ -1091,95 +2451,324 @@ impl Inner {
         let (
             starts,
             mut all_draft_ids,
+            mut lane_step_sparse,
             mut lane_done,
+            mut lane_errors,
             mut prev_tokens,
             mut next_hiddens,
+            mut prev_device_ids,
             mut step_caches,
         ) = match step0_result {
             Ok(state) => state,
             Err(error) => {
-                // If step 0 did not commit, restore every lane's pre-batch
-                // cache so the scheduler can solo-retry healthy peers.
-                for ((seq, mut owner), saved) in seqs.into_iter().zip(owners).zip(saved_caches) {
-                    if !step0_committed {
+                for ((((orig_idx, seq), mut owner), saved), committed) in active_req_indices
+                    .into_iter()
+                    .zip(seqs)
+                    .zip(owners)
+                    .zip(saved_caches)
+                    .zip(lane_step0_committed)
+                {
+                    if !committed && let Some(saved) = saved {
                         owner.cache = saved;
                     }
                     owner.last_copy_extra = 0;
                     self.mtp.owners.insert(seq, owner);
+                    results[orig_idx] = Some(Err(Error::from_reason(error.reason.clone())));
                 }
-                return (0..wave_lanes)
-                    .map(|_| Err(Error::from_reason(error.reason.clone())))
-                    .collect();
+                return finalize_results(results);
             }
         };
 
-        // Steps `1..max_neural_steps`: run batched across only the subset of
-        // lanes still needing further neural drafts (or solo when 1 lane
-        // remains). Errors on a later step fail ONLY the participating
-        // `active_indices` so lanes already completed at step 0 (e.g.
-        // `depth == 1` or `CopyHistory` short-circuit) keep their valid
-        // proposals and `last_copy_extra`.
-        let mut lane_errors: Vec<Option<Error>> = (0..wave_lanes).map(|_| None).collect();
-        for step in 1..max_neural_steps {
-            let active_indices: Vec<usize> = (0..wave_lanes)
+        let mut lane_device_sparse: Vec<Option<DeviceSparseRows>> =
+            (0..active_n).map(|_| None).collect();
+
+        if can_chain {
+            let rem_participants: Vec<usize> = (0..active_n)
                 .filter(|&j| {
                     !lane_done[j]
                         && lane_errors[j].is_none()
                         && all_draft_ids[j].len() < lane_neural_steps[j]
                 })
                 .collect();
-            if active_indices.is_empty() {
-                break;
-            }
-            let any_need_more = active_indices
-                .iter()
-                .any(|&j| all_draft_ids[j].len() + 1 < lane_neural_steps[j]);
+            if !rem_participants.is_empty() {
+                let mut rem_step_ids: Vec<Vec<MxArray>> = (0..active_n)
+                    .map(|_| Vec::with_capacity(max_neural_steps.saturating_sub(1)))
+                    .collect();
 
-            let step_res = (|| -> Result<()> {
-                self.decoder.check_cancelled()?;
-                if active_indices.len() == 1 {
-                    let j = active_indices[0];
-                    let hidden_j = next_hiddens[j].take().ok_or_else(|| {
-                        Error::from_reason("Qwen4 MTP batched step missing lane hidden")
-                    })?;
-                    let mut cache_j = step_caches[j].take().ok_or_else(|| {
-                        Error::from_reason("Qwen4 MTP batched step missing lane cache")
-                    })?;
-                    let (next_j, id_j, draft_j) = self.decoder.draft_step_greedy_window(
-                        &hidden_j,
-                        &[prev_tokens[j]],
-                        starts[j] + step,
-                        &mut cache_j,
-                    )?;
-                    let mut ready = vec![&id_j];
-                    if any_need_more {
-                        ready.push(&next_j);
+                // Build steps `1..max_neural_steps` with per-step failure
+                // isolation: if step `s` fails to build (e.g. only for deeper
+                // lanes in `active_indices`), shorter lanes whose graphs
+                // `1..lane_neural_steps[j]` are already complete survive and
+                // proceed to eval/validation/commit.
+                for step in 1..max_neural_steps {
+                    let active_indices: Vec<usize> = rem_participants
+                        .iter()
+                        .copied()
+                        .filter(|&j| lane_errors[j].is_none() && step < lane_neural_steps[j])
+                        .collect();
+                    if active_indices.is_empty() {
+                        break;
                     }
-                    MxArray::eval_arrays_with_context(&ready, "qwen4::mtp::draft")?;
-                    let tok = id_j.item_at_int32(0)?;
-                    all_draft_ids[j].push(tok);
-                    prev_tokens[j] = tok as u32;
-                    if all_draft_ids[j].len() >= lane_neural_steps[j] {
-                        lane_done[j] = true;
-                    } else {
-                        next_hiddens[j] = Some(next_j);
-                        step_caches[j] = Some(draft_j);
+                    let step_build_res = (|| -> Result<()> {
+                        self.decoder.check_cancelled()?;
+                        #[cfg(any(test, feature = "test-hooks"))]
+                        check_fail_batch_chain_step(step)?;
+                        if active_indices.len() == 1 {
+                            let j = active_indices[0];
+                            let hidden_j = next_hiddens[j].take().ok_or_else(|| {
+                                Error::from_reason("Qwen4 MTP batched step missing lane hidden")
+                            })?;
+                            let prev_id_j = prev_device_ids[j].take().ok_or_else(|| {
+                                Error::from_reason("Qwen4 MTP batched step missing device token")
+                            })?;
+                            let mut cache_j = step_caches[j].take().ok_or_else(|| {
+                                Error::from_reason("Qwen4 MTP batched step missing lane cache")
+                            })?;
+                            let (next_j, id_j, draft_j, sp_opt) = self.run_inline_mtp_solo_step(
+                                &hidden_j,
+                                None,
+                                Some(&prev_id_j),
+                                starts[j] + step,
+                                &mut cache_j,
+                                &plans[j],
+                                requests[active_req_indices[j]].rng,
+                                scalars.as_ref(),
+                            )?;
+                            if let Some(sp) = sp_opt {
+                                lane_step_sparse[j].push(sp);
+                            }
+                            rem_step_ids[j].push(id_j.clone());
+                            if step + 1 < lane_neural_steps[j] {
+                                next_hiddens[j] = Some(next_j);
+                                prev_device_ids[j] = Some(id_j);
+                                step_caches[j] = Some(draft_j);
+                            }
+                        } else {
+                            let mut sub_caches = Vec::with_capacity(active_indices.len());
+                            let mut sub_hiddens = Vec::with_capacity(active_indices.len());
+                            let mut sub_prev_ids = Vec::with_capacity(active_indices.len());
+                            for &j in &active_indices {
+                                sub_hiddens.push(next_hiddens[j].take().ok_or_else(|| {
+                                    Error::from_reason("Qwen4 MTP batched step missing lane hidden")
+                                })?);
+                                sub_prev_ids.push(prev_device_ids[j].take().ok_or_else(|| {
+                                    Error::from_reason(
+                                        "Qwen4 MTP batched step missing device token",
+                                    )
+                                })?);
+                                sub_caches.push(step_caches[j].take().ok_or_else(|| {
+                                    Error::from_reason("Qwen4 MTP batched step missing lane cache")
+                                })?);
+                            }
+                            let dev_ids = concat_axis0(&sub_prev_ids)?;
+                            let mut lanes: Vec<super::decoder::InlineMtpBatchLane<'_>> =
+                                sub_hiddens
+                                    .into_iter()
+                                    .zip(active_indices.iter())
+                                    .zip(sub_caches.iter_mut())
+                                    .map(|((hidden, &j), cache)| {
+                                        super::decoder::InlineMtpBatchLane {
+                                            hidden,
+                                            tokens: vec![0],
+                                            position: starts[j] + step,
+                                            cache,
+                                        }
+                                    })
+                                    .collect();
+                            let (next_cat, id_parts, next_drafts) = self
+                                .run_inline_mtp_batch_step(
+                                    &mut lanes,
+                                    Some(&dev_ids),
+                                    &active_indices,
+                                    &plans,
+                                    requests,
+                                    &active_req_indices,
+                                    scalars.as_ref(),
+                                    vocab_size,
+                                    &mut lane_step_sparse,
+                                )?;
+                            for (pos, (&j, (id_j, next_draft))) in active_indices
+                                .iter()
+                                .zip(id_parts.into_iter().zip(next_drafts))
+                                .enumerate()
+                            {
+                                rem_step_ids[j].push(id_j.clone());
+                                if step + 1 < lane_neural_steps[j] {
+                                    next_hiddens[j] =
+                                        Some(next_cat.slice_axis(1, pos as i64, pos as i64 + 1)?);
+                                    prev_device_ids[j] = Some(id_j);
+                                    step_caches[j] = Some(next_draft);
+                                }
+                            }
+                        }
+                        Ok(())
+                    })();
+                    if let Err(error) = step_build_res {
+                        for &j in &active_indices {
+                            owners[j].last_copy_extra = 0;
+                            rem_step_ids[j].clear();
+                            lane_step_sparse[j].clear();
+                            lane_device_sparse[j] = None;
+                            next_hiddens[j] = None;
+                            prev_device_ids[j] = None;
+                            step_caches[j] = None;
+                            lane_errors[j] = Some(Error::from_reason(error.reason.clone()));
+                        }
                     }
-                } else {
-                    let mut sub_caches: Vec<LayerCache> = Vec::with_capacity(active_indices.len());
-                    let mut sub_inputs: Vec<(MxArray, Vec<u32>, usize)> =
-                        Vec::with_capacity(active_indices.len());
-                    for &j in &active_indices {
+                }
+
+                // Build per-lane sparse rows independently so one lane's sparse-row
+                // error never fails healthy siblings.
+                for &j in &rem_participants {
+                    if lane_errors[j].is_none() && plans[j].use_sparse {
+                        let steps = std::mem::take(&mut lane_step_sparse[j]);
+                        match build_device_sparse_rows(steps, vocab_size) {
+                            Ok(sp) => lane_device_sparse[j] = sp,
+                            Err(error) => {
+                                owners[j].last_copy_extra = 0;
+                                rem_step_ids[j].clear();
+                                lane_device_sparse[j] = None;
+                                lane_errors[j] = Some(error);
+                            }
+                        }
+                    }
+                }
+
+                let eval_participants: Vec<usize> = rem_participants
+                    .iter()
+                    .copied()
+                    .filter(|&j| lane_errors[j].is_none() && !rem_step_ids[j].is_empty())
+                    .collect();
+                if !eval_participants.is_empty() {
+                    let eval_res = (|| -> Result<()> {
+                        let mut counts = Vec::with_capacity(eval_participants.len());
+                        let mut flat_parts = Vec::new();
+                        for &j in &eval_participants {
+                            counts.push((j, rem_step_ids[j].len()));
+                            flat_parts.extend(std::mem::take(&mut rem_step_ids[j]));
+                        }
+                        let all_rem = concat_axis0(&flat_parts)?;
+                        let mut ready: Vec<&MxArray> = vec![&all_rem];
+                        for &j in &eval_participants {
+                            if let Some(ref sp) = lane_device_sparse[j] {
+                                ready.push(&sp.ids);
+                                ready.push(&sp.probs);
+                            }
+                        }
+                        MxArray::eval_arrays_with_context(&ready, "qwen4::mtp::draft_batch")?;
+                        let flat_vals = all_rem.to_int32()?.to_vec();
+                        self.decoder.check_cancelled()?;
+                        let mut cursor = 0usize;
+                        for (j, count) in counts {
+                            let lane_rem = &flat_vals[cursor..cursor + count];
+                            cursor += count;
+                            if let Err(error) = validate_draft_ids(lane_rem, vocab_size) {
+                                owners[j].last_copy_extra = 0;
+                                lane_device_sparse[j] = None;
+                                lane_errors[j] = Some(error);
+                            } else {
+                                all_draft_ids[j].extend_from_slice(lane_rem);
+                            }
+                        }
+                        Ok(())
+                    })();
+                    if let Err(error) = eval_res {
+                        for &j in &eval_participants {
+                            owners[j].last_copy_extra = 0;
+                            lane_device_sparse[j] = None;
+                            lane_errors[j] = Some(Error::from_reason(error.reason.clone()));
+                        }
+                    }
+                }
+            }
+            for j in 0..active_n {
+                if lane_errors[j].is_none()
+                    && plans[j].use_sparse
+                    && lane_device_sparse[j].is_none()
+                {
+                    let steps = std::mem::take(&mut lane_step_sparse[j]);
+                    match build_device_sparse_rows(steps, vocab_size) {
+                        Ok(sp) => lane_device_sparse[j] = sp,
+                        Err(error) => lane_errors[j] = Some(error),
+                    }
+                }
+            }
+        } else {
+            for step in 1..max_neural_steps {
+                let active_indices: Vec<usize> = (0..active_n)
+                    .filter(|&j| {
+                        !lane_done[j]
+                            && lane_errors[j].is_none()
+                            && all_draft_ids[j].len() < lane_neural_steps[j]
+                    })
+                    .collect();
+                if active_indices.is_empty() {
+                    break;
+                }
+                let any_need_more = active_indices
+                    .iter()
+                    .any(|&j| all_draft_ids[j].len() + 1 < lane_neural_steps[j]);
+
+                let step_res = (|| -> Result<()> {
+                    self.decoder.check_cancelled()?;
+                    if active_indices.len() == 1 {
+                        let j = active_indices[0];
                         let hidden_j = next_hiddens[j].take().ok_or_else(|| {
                             Error::from_reason("Qwen4 MTP batched step missing lane hidden")
                         })?;
-                        let cache_j = step_caches[j].take().ok_or_else(|| {
+                        let mut cache_j = step_caches[j].take().ok_or_else(|| {
                             Error::from_reason("Qwen4 MTP batched step missing lane cache")
                         })?;
-                        sub_caches.push(cache_j);
-                        sub_inputs.push((hidden_j, vec![prev_tokens[j]], starts[j] + step));
-                    }
-                    let (next_cat, ids, next_drafts) = {
+                        let (next_j, id_j, draft_j, sp_opt) = self.run_inline_mtp_solo_step(
+                            &hidden_j,
+                            Some(&[prev_tokens[j]]),
+                            None,
+                            starts[j] + step,
+                            &mut cache_j,
+                            &plans[j],
+                            requests[active_req_indices[j]].rng,
+                            scalars.as_ref(),
+                        )?;
+                        if let Some(sp) = sp_opt {
+                            lane_step_sparse[j].push(sp);
+                        }
+                        let mut ready = vec![&id_j];
+                        if any_need_more {
+                            ready.push(&next_j);
+                        }
+                        MxArray::eval_arrays_with_context(&ready, "qwen4::mtp::draft")?;
+                        let tok = id_j.item_at_int32(0)?;
+                        self.decoder.check_cancelled()?;
+                        if let Err(error) = validate_draft_ids(&[tok], vocab_size) {
+                            owners[j].last_copy_extra = 0;
+                            lane_step_sparse[j].clear();
+                            lane_done[j] = true;
+                            lane_errors[j] = Some(error);
+                        } else {
+                            all_draft_ids[j].push(tok);
+                            prev_tokens[j] = tok as u32;
+                            if all_draft_ids[j].len() >= lane_neural_steps[j] {
+                                lane_done[j] = true;
+                            } else {
+                                next_hiddens[j] = Some(next_j);
+                                step_caches[j] = Some(draft_j);
+                            }
+                        }
+                    } else {
+                        let mut sub_caches: Vec<LayerCache> =
+                            Vec::with_capacity(active_indices.len());
+                        let mut sub_inputs: Vec<(MxArray, Vec<u32>, usize)> =
+                            Vec::with_capacity(active_indices.len());
+                        for &j in &active_indices {
+                            let hidden_j = next_hiddens[j].take().ok_or_else(|| {
+                                Error::from_reason("Qwen4 MTP batched step missing lane hidden")
+                            })?;
+                            let cache_j = step_caches[j].take().ok_or_else(|| {
+                                Error::from_reason("Qwen4 MTP batched step missing lane cache")
+                            })?;
+                            sub_caches.push(cache_j);
+                            sub_inputs.push((hidden_j, vec![prev_tokens[j]], starts[j] + step));
+                        }
                         let mut lanes: Vec<super::decoder::InlineMtpBatchLane<'_>> = sub_inputs
                             .into_iter()
                             .zip(sub_caches.iter_mut())
@@ -1192,60 +2781,150 @@ impl Inner {
                                 }
                             })
                             .collect();
-                        self.decoder.draft_step_greedy_window_batch(&mut lanes)?
-                    };
-                    let mut ready: Vec<&MxArray> = vec![&ids];
-                    if any_need_more {
-                        ready.push(&next_cat);
-                    }
-                    MxArray::eval_arrays_with_context(&ready, "qwen4::mtp::draft_batch")?;
-                    for (k, (&j, next_draft)) in active_indices.iter().zip(next_drafts).enumerate()
-                    {
-                        let tok = ids.item_at_int32(k)?;
-                        all_draft_ids[j].push(tok);
-                        prev_tokens[j] = tok as u32;
-                        if all_draft_ids[j].len() >= lane_neural_steps[j] {
-                            lane_done[j] = true;
-                        } else {
-                            next_hiddens[j] =
-                                Some(next_cat.slice_axis(1, k as i64, k as i64 + 1)?);
-                            step_caches[j] = Some(next_draft);
+                        let (next_cat, id_parts, next_drafts) = self.run_inline_mtp_batch_step(
+                            &mut lanes,
+                            None,
+                            &active_indices,
+                            &plans,
+                            requests,
+                            &active_req_indices,
+                            scalars.as_ref(),
+                            vocab_size,
+                            &mut lane_step_sparse,
+                        )?;
+                        let ids = concat_axis0(&id_parts)?;
+                        let mut ready: Vec<&MxArray> = vec![&ids];
+                        if any_need_more {
+                            ready.push(&next_cat);
+                        }
+                        MxArray::eval_arrays_with_context(&ready, "qwen4::mtp::draft_batch")?;
+                        let step_ids = ids.to_int32()?.to_vec();
+                        self.decoder.check_cancelled()?;
+                        for (pos, (&j, next_draft)) in
+                            active_indices.iter().zip(next_drafts).enumerate()
+                        {
+                            let tok = step_ids[pos];
+                            if let Err(error) = validate_draft_ids(&[tok], vocab_size) {
+                                owners[j].last_copy_extra = 0;
+                                lane_step_sparse[j].clear();
+                                lane_done[j] = true;
+                                lane_errors[j] = Some(error);
+                                continue;
+                            }
+                            all_draft_ids[j].push(tok);
+                            prev_tokens[j] = tok as u32;
+                            if all_draft_ids[j].len() >= lane_neural_steps[j] {
+                                lane_done[j] = true;
+                            } else {
+                                next_hiddens[j] =
+                                    Some(next_cat.slice_axis(1, pos as i64, pos as i64 + 1)?);
+                                step_caches[j] = Some(next_draft);
+                            }
                         }
                     }
-                }
-                Ok(())
-            })();
+                    Ok(())
+                })();
 
-            if let Err(error) = step_res {
-                for &j in &active_indices {
-                    owners[j].last_copy_extra = 0;
-                    lane_errors[j] = Some(Error::from_reason(error.reason.clone()));
+                if let Err(error) = step_res {
+                    for &j in &active_indices {
+                        if lane_errors[j].is_none() {
+                            owners[j].last_copy_extra = 0;
+                            lane_step_sparse[j].clear();
+                            lane_errors[j] = Some(Error::from_reason(error.reason.clone()));
+                        }
+                    }
+                    break;
                 }
-                break;
+            }
+
+            let mut sparse_to_eval_lanes = Vec::new();
+            for j in 0..active_n {
+                if lane_errors[j].is_none() && plans[j].use_sparse {
+                    let needs_eval = lane_step_sparse[j].len() > 1;
+                    let steps = std::mem::take(&mut lane_step_sparse[j]);
+                    match build_device_sparse_rows(steps, vocab_size) {
+                        Ok(sp) => {
+                            lane_device_sparse[j] = sp;
+                            if needs_eval {
+                                sparse_to_eval_lanes.push(j);
+                            }
+                        }
+                        Err(error) => lane_errors[j] = Some(error),
+                    }
+                }
+            }
+            if !sparse_to_eval_lanes.is_empty() {
+                let mut eval_refs: Vec<&MxArray> =
+                    Vec::with_capacity(sparse_to_eval_lanes.len() * 2);
+                for &j in &sparse_to_eval_lanes {
+                    if let Some(ref sp) = lane_device_sparse[j] {
+                        eval_refs.push(&sp.ids);
+                        eval_refs.push(&sp.probs);
+                    }
+                }
+                let sparse_eval_res =
+                    MxArray::eval_arrays_with_context(&eval_refs, "qwen4::mtp::draft_batch_sparse")
+                        .and_then(|()| self.decoder.check_cancelled());
+                if let Err(error) = sparse_eval_res {
+                    for &j in &sparse_to_eval_lanes {
+                        lane_device_sparse[j] = None;
+                        lane_errors[j] = Some(Error::from_reason(error.reason.clone()));
+                    }
+                }
             }
         }
 
-        let mut out = Vec::with_capacity(wave_lanes);
-        for (((seq, owner), draft_ids), err) in seqs
+        for (
+            (((orig_idx, seq), mut owner), (saved, (staged, committed))),
+            ((draft_ids, device_draft_sparse), err),
+        ) in active_req_indices
             .into_iter()
+            .zip(seqs)
             .zip(owners)
-            .zip(all_draft_ids)
-            .zip(lane_errors)
+            .zip(
+                saved_caches
+                    .into_iter()
+                    .zip(staged_step0_caches.into_iter().zip(lane_step0_committed)),
+            )
+            .zip(
+                all_draft_ids
+                    .into_iter()
+                    .zip(lane_device_sparse)
+                    .zip(lane_errors),
+            )
         {
+            let outcome = match err {
+                None => {
+                    if !committed && let Some(staged_cache) = staged {
+                        owner.cache = staged_cache;
+                        owner.rows.clear();
+                        owner.aligned = false;
+                        owner.segments.clear();
+                        owner.last_copy_extra = 0;
+                    }
+                    Ok(DsparkProposal {
+                        draft_ids,
+                        device_draft_ids: None,
+                        device_draft_sparse,
+                        draft_dists: Vec::new(),
+                        draft_sparse_dists: Vec::new(),
+                        keep_probabilities: None,
+                    })
+                }
+                Some(error) => {
+                    if !committed {
+                        if let Some(saved_cache) = saved {
+                            owner.cache = saved_cache;
+                        }
+                        owner.last_copy_extra = 0;
+                    }
+                    Err(error)
+                }
+            };
             self.mtp.owners.insert(seq, owner);
-            match err {
-                None => out.push(Ok(DsparkProposal {
-                    draft_ids,
-                    device_draft_ids: None,
-                    device_draft_sparse: None,
-                    draft_dists: Vec::new(),
-                    draft_sparse_dists: Vec::new(),
-                    keep_probabilities: None,
-                })),
-                Some(error) => out.push(Err(error)),
-            }
+            results[orig_idx] = Some(outcome);
         }
-        out
+        finalize_results(results)
     }
     pub fn validate_verify_row(&mut self, row: &ScheduledVerifyRow) -> Result<()> {
         self.decoder.check_tree_commit_failed(row.seq_id)?;
@@ -1296,6 +2975,10 @@ impl Inner {
                 "Qwen4 verifier transaction already open",
             ));
         }
+        self.mtp.pending_wave_start_fault_epoch = self.decoder.paged.as_ref().map_or(
+            0,
+            crate::transformer::paged_kv_cache_adapter::PagedKVCacheAdapter::gpu_sync_fault_epoch,
+        );
         let total_rows: usize = rows.iter().map(|r| r.tokens.len()).sum();
         let max_ctx_len: usize = rows
             .iter()
@@ -1376,7 +3059,7 @@ impl Inner {
                                 tokens: row.tokens.clone(),
                                 taps,
                                 logits: logits.clone(),
-                                cuda_gdn_in_place_mutated: false,
+                                gdn_in_place_mutated: false,
                                 verify_failed_reason: None,
                             },
                         );
@@ -1453,7 +3136,7 @@ impl Inner {
                         let mut ticket = lane.ticket.ok_or_else(|| {
                             Error::from_reason("Qwen4 verify_lanes did not produce a lane ticket")
                         })?;
-                        let cuda_gdn_in_place_mutated =
+                        let gdn_in_place_mutated =
                             lane.state.pending_gdn_count() < init_pending_cnt;
                         let base_pos = ticket.base_history_len;
                         let taps = ticket.taps.take();
@@ -1466,10 +3149,13 @@ impl Inner {
                                 tokens: row.tokens.clone(),
                                 taps,
                                 logits: logits.clone(),
-                                cuda_gdn_in_place_mutated,
+                                gdn_in_place_mutated,
                                 verify_failed_reason: None,
                             },
                         );
+                        if gdn_in_place_mutated {
+                            self.mtp.pending_wave_needs_checked_sync = true;
+                        }
                     }
                     return Ok(logits);
                 }
@@ -1486,19 +3172,45 @@ impl Inner {
 
         // Multi-row partial-store fallback: run each row through solo `verify_lanes`
         // (`L = 1`) so zero `DecoderState` clones are needed here either.
+        //
+        // Safety invariants across serial rows:
+        // 1. Before entering row `k > 0`, if any earlier row donated GDN in-place
+        //    (`needs_checked_wave_sync()`), run checked GPU stream completion
+        //    BEFORE `activate_paged_seq` / `verify_lanes` can execute any
+        //    unchecked stream drain that would swallow Metal's one-shot error.
+        // 2. If ANY step fails (checked sync, `activate_paged_seq`, `verify_lanes`,
+        //    missing ticket, or `concatenate_many`), close and roll back EVERY
+        //    earlier opened row so no pending ticket leaks open in `self.mtp.pending`.
         for row in rows {
             self.validate_verify_row(row)?;
         }
         self.note_verify_wave_start(rows.len(), total_rows, max_ctx_len);
         let mut logits = Vec::with_capacity(rows.len());
+        let mut opened_seqs: Vec<(u32, bool)> = Vec::with_capacity(rows.len());
         for row in rows {
+            if self.mtp.needs_checked_wave_sync() {
+                if let Some(gpu_err) = self.mtp.sync_open_wave_checked(
+                    self.decoder.paged.as_mut(),
+                    "qwen4::mtp::serial_verify_eval",
+                    "qwen4::mtp::serial_verify_sync",
+                ) {
+                    self.abort_opened_serial_verify_rows(&opened_seqs, Some(gpu_err.clone()));
+                    return Err(Error::from_reason(gpu_err));
+                }
+                for (_, gpu_verified_clean) in &mut opened_seqs {
+                    *gpu_verified_clean = true;
+                }
+            }
             if capture_taps {
                 let earlier = self.decoder.take_hidden_taps();
                 if !earlier.is_empty() {
                     self.record_earlier_draft_taps(row.seq_id, earlier);
                 }
             }
-            self.activate_paged_seq(row.seq_id)?;
+            if let Err(error) = self.activate_paged_seq(row.seq_id) {
+                self.abort_opened_serial_verify_rows(&opened_seqs, None);
+                return Err(error);
+            }
             let state = self.take_active_state(row.seq_id);
             let mut vlanes = vec![super::decoder::VerifyLane {
                 seq: row.seq_id,
@@ -1515,11 +3227,21 @@ impl Inner {
             match res {
                 Ok(batch_logits) => {
                     let lane = vlanes.remove(0);
-                    let mut ticket = lane.ticket.ok_or_else(|| {
-                        Error::from_reason("Qwen4 verify_lanes did not produce a lane ticket")
-                    })?;
-                    let cuda_gdn_in_place_mutated =
-                        lane.state.pending_gdn_count() < init_pending_cnt;
+                    let Some(mut ticket) = lane.ticket else {
+                        self.rows.insert(lane.seq, lane.state);
+                        if let Some(adapter) = self.decoder.paged.as_mut() {
+                            adapter.discard_pending_pool_writes();
+                            if adapter.activate_request(row.seq_id).is_ok() {
+                                let _ = adapter.rollback_last_tokens(row.tokens.len() as u32);
+                            }
+                        }
+                        self.mtp.release(row.seq_id);
+                        self.abort_opened_serial_verify_rows(&opened_seqs, None);
+                        return Err(Error::from_reason(
+                            "Qwen4 verify_lanes did not produce a lane ticket",
+                        ));
+                    };
+                    let gdn_in_place_mutated = lane.state.pending_gdn_count() < init_pending_cnt;
                     let base_pos = ticket.base_history_len;
                     let taps = ticket.taps.take();
                     self.rows.insert(lane.seq, lane.state);
@@ -1531,17 +3253,21 @@ impl Inner {
                             tokens: row.tokens.clone(),
                             taps,
                             logits: batch_logits.clone(),
-                            cuda_gdn_in_place_mutated,
+                            gdn_in_place_mutated,
                             verify_failed_reason: None,
                         },
                     );
+                    if gdn_in_place_mutated {
+                        self.mtp.pending_wave_needs_checked_sync = true;
+                    }
+                    opened_seqs.push((row.seq_id, !gdn_in_place_mutated));
                     logits.push(batch_logits);
                 }
                 Err(error) => {
-                    self.clear_pending_verify();
                     let lane = vlanes.remove(0);
                     self.rows.insert(lane.seq, lane.state);
                     self.mtp.release(row.seq_id);
+                    self.abort_opened_serial_verify_rows(&opened_seqs, None);
                     return Err(error);
                 }
             }
@@ -1549,15 +3275,107 @@ impl Inner {
         if logits.len() == 1 {
             Ok(logits.remove(0))
         } else {
-            MxArray::concatenate_many(logits.iter().collect(), Some(0))
+            match MxArray::concatenate_many(logits.iter().collect(), Some(0)) {
+                Ok(combined) => Ok(combined),
+                Err(error) => {
+                    self.abort_opened_serial_verify_rows(&opened_seqs, None);
+                    Err(error)
+                }
+            }
         }
     }
+
+    fn abort_opened_serial_verify_rows(
+        &mut self,
+        opened_seqs: &[(u32, bool)],
+        mut gpu_fault_reason: Option<String>,
+    ) {
+        if gpu_fault_reason.is_none() && self.mtp.needs_checked_wave_sync() {
+            gpu_fault_reason = self.mtp.sync_open_wave_checked(
+                self.decoder.paged.as_mut(),
+                "qwen4::mtp::serial_verify_abort_eval",
+                "qwen4::mtp::serial_verify_abort_sync",
+            );
+        }
+        if gpu_fault_reason.is_some() {
+            crate::transformer::paged_kv_cache_adapter::drain_gpu_streams_best_effort(
+                "qwen4::mtp::serial_verify_abort_drain",
+            );
+        } else if !opened_seqs.is_empty() {
+            crate::array::synchronize();
+        }
+        if let Some(adapter) = self.decoder.paged.as_mut() {
+            adapter.discard_pending_pool_writes();
+        }
+        for &(prev_seq, gpu_verified_clean) in opened_seqs {
+            let Some(pending) = self.mtp.remove_pending(prev_seq) else {
+                continue;
+            };
+            let tokens_len = pending.tokens.len();
+            let should_quarantine =
+                pending.gdn_in_place_mutated && !gpu_verified_clean && gpu_fault_reason.is_some();
+            drop(pending);
+            if self.activate_paged_seq(prev_seq).is_ok() {
+                if let Some(adapter) = self.decoder.paged.as_mut() {
+                    let _ = adapter.rollback_last_tokens(tokens_len as u32);
+                }
+                if should_quarantine {
+                    self.decoder.clear_active_gdn_caches();
+                    let reason = format!(
+                        "verify_mtp serial fallback rollback after failed GDN wave: {}",
+                        gpu_fault_reason.as_deref().unwrap_or("GPU sync fault")
+                    );
+                    self.decoder.mark_tree_commit_failed(prev_seq, reason);
+                }
+                self.sync_saved_history_from_decoder();
+            } else {
+                if let Some(adapter) = self.decoder.paged.as_mut()
+                    && adapter.activate_request(prev_seq).is_ok()
+                {
+                    let _ = adapter.rollback_last_tokens(tokens_len as u32);
+                }
+                if should_quarantine {
+                    if let Some(state) = self.rows.get_mut(&prev_seq) {
+                        state.clear_gdn_caches();
+                    }
+                    let reason = format!(
+                        "verify_mtp serial fallback rollback after failed GDN wave: {}",
+                        gpu_fault_reason.as_deref().unwrap_or("GPU sync fault")
+                    );
+                    self.decoder.mark_tree_commit_failed(prev_seq, reason);
+                }
+            }
+        }
+        self.clear_pending_verify();
+    }
     pub(super) fn note_mtp_verify_failed(&mut self, seq_ids: &[u32], reason: &str) {
+        let mut matched_any = false;
         for &seq_id in seq_ids {
-            if let Some(pending) = self.mtp.pending.get_mut(&seq_id)
-                && pending.verify_failed_reason.is_none()
-            {
-                pending.verify_failed_reason = Some(reason.to_string());
+            if let Some(pending) = self.mtp.pending.get_mut(&seq_id) {
+                matched_any = true;
+                if pending.verify_failed_reason.is_none() {
+                    pending.verify_failed_reason = Some(reason.to_string());
+                }
+            }
+        }
+        if matched_any && self.mtp.pending_wave_failed_reason.is_none() {
+            self.mtp.pending_wave_failed_reason = Some(reason.to_string());
+        }
+    }
+
+    pub(super) fn sync_open_mtp_wave_before_drain(
+        &mut self,
+        eval_context: &str,
+        sync_context: &str,
+    ) {
+        if self.mtp.needs_checked_wave_sync() {
+            let err = self.mtp.sync_open_wave_checked(
+                self.decoder.paged.as_mut(),
+                eval_context,
+                sync_context,
+            );
+            if err.is_some() {
+                self.clear_pending_verify();
             }
         }
     }
@@ -1586,56 +3404,57 @@ impl Inner {
                             }
                     })
             });
-        if any_valid_available {
-            self.note_verify_wave_complete();
-        } else if !any_valid_keep {
-            // Empty/invalid commit or all-zero rollback after eval error: drop
-            // pending timer without poisoning `verify_ms`.
-            self.clear_pending_verify();
+        // Check wave-wide in-place GDN mutation across the entire open wave
+        // (not just `rows`), so a partial commit of an untouched peer lane
+        // cannot bypass checked GPU stream completion for a faulted Metal wave.
+        let wave_needs_sync = self.mtp.needs_checked_wave_sync();
+        let existing_wave_err = self.mtp.latched_wave_failed_reason();
+        if !wave_needs_sync && existing_wave_err.is_none() {
+            if any_valid_available {
+                self.note_verify_wave_complete();
+            } else if !any_valid_keep {
+                // Empty/invalid commit or all-zero rollback after eval error: drop
+                // pending timer without poisoning `verify_ms`.
+                self.clear_pending_verify();
+            }
         }
         let mut results = Vec::with_capacity(rows.len());
         let mut committed_taps = Vec::new();
         let mut synced = false;
         let mut any_checkpoint_queued = false;
         // Retain the first GPU completion / readback failure observed for this
-        // wave BEFORE applying any row ticket: either reported by the scheduler
-        // via `note_mtp_verify_failed`, or detected up-front via checked
-        // completion whenever any in-place GDN-mutated row rolls back with
-        // `keep == 0` (regardless of row order in a mixed wave).
-        let mut wave_completion_err: Option<String> = rows.iter().find_map(|row| {
-            self.mtp
-                .pending
-                .get(&row.seq_id)
-                .and_then(|p| p.verify_failed_reason.clone())
-        });
-        if wave_completion_err.is_none()
-            && let Some(logits_arr) = rows.iter().find_map(|row| {
-                (row.keep == 0).then(|| {
-                    self.mtp
-                        .pending
-                        .get(&row.seq_id)
-                        .filter(|p| p.cuda_gdn_in_place_mutated)
-                        .map(|p| p.logits.clone())
-                })?
-            })
-        {
-            let check_res = if !unsafe { mlx_sys::mlx_array_is_available(logits_arr.as_raw_ptr()) }
-            {
-                MxArray::eval_arrays_with_context(
-                    &[&logits_arr],
-                    "qwen4::mtp::commit_zero_keep_eval",
-                )
-                .and_then(|()| {
-                    crate::array::memory::synchronize_checked("qwen4::mtp::commit_zero_keep_sync")
-                })
-            } else {
-                crate::array::memory::synchronize_checked("qwen4::mtp::commit_zero_keep_sync")
-            };
+        // wave BEFORE applying any row ticket: either latched on the open wave /
+        // reported by the scheduler via `note_mtp_verify_failed` or a peer's
+        // `release_scheduled_cache`, or detected up-front via checked GPU
+        // stream completion whenever ANY lane in the open wave mutated GDN
+        // state in-place (regardless of `row.keep`, partial-commit subset/order,
+        // or whether output logits are already marked available).
+        let wave_completion_err: Option<String> = if wave_needs_sync {
+            let err = self.mtp.sync_open_wave_checked(
+                self.decoder.paged.as_mut(),
+                "qwen4::mtp::commit_mutated_eval",
+                "qwen4::mtp::commit_mutated_sync",
+            );
             synced = true;
-            if let Err(err) = check_res {
-                wave_completion_err = Some(err.reason);
+            if err.is_some() {
+                self.clear_pending_verify();
+            } else if any_valid_keep {
+                self.note_verify_wave_complete();
+            } else {
+                self.clear_pending_verify();
             }
-        }
+            err
+        } else {
+            if let Some(ref err) = existing_wave_err {
+                self.mtp.latch_wave_failed_reason(err);
+                crate::transformer::paged_kv_cache_adapter::drain_gpu_streams_best_effort(
+                    "qwen4::mtp::commit_mutated_drain",
+                );
+                synced = true;
+                self.clear_pending_verify();
+            }
+            existing_wave_err
+        };
         let direct_identity_ready = self
             .decoder
             .weights
@@ -1658,7 +3477,7 @@ impl Inner {
                     (
                         pending.tokens.len(),
                         needs_sync,
-                        pending.cuda_gdn_in_place_mutated,
+                        pending.gdn_in_place_mutated,
                         pending.verify_failed_reason.clone(),
                     )
                 };
@@ -1670,25 +3489,55 @@ impl Inner {
                 // Rollback safety: if this wave failed GPU readback/completion
                 // (reported by scheduler or detected up-front above), quarantine
                 // every in-place GDN-mutated lane before applying any ticket.
-                if gdn_in_place_mutated
-                    && let Some(err_reason) =
+                if gdn_in_place_mutated {
+                    if let Some(err_reason) =
                         row_verify_failed.or_else(|| wave_completion_err.clone())
+                    {
+                        if !synced {
+                            crate::transformer::paged_kv_cache_adapter::drain_gpu_streams_best_effort(
+                                "qwen4::mtp::commit_mutated_drain",
+                            );
+                            synced = true;
+                        }
+                        let _ = self.activate_paged_seq(row.seq_id);
+                        if let Some(adapter) = self.decoder.paged.as_mut() {
+                            let _ = adapter.rollback_last_tokens(tokens_len as u32);
+                        }
+                        self.mtp.remove_pending(row.seq_id);
+                        self.decoder.clear_active_gdn_caches();
+                        self.sync_saved_history_from_decoder();
+                        let reason =
+                            format!("commit_mtp rollback after failed GDN wave: {err_reason}");
+                        self.decoder
+                            .mark_tree_commit_failed(row.seq_id, reason.clone());
+                        return Err(Error::from_reason(reason));
+                    }
+                } else if let Some(err_reason) =
+                    row_verify_failed.or_else(|| wave_completion_err.clone())
                 {
+                    // Non-mutated peer lane (for ANY `keep`, including `keep == 0`)
+                    // in a wave whose own verify failed or whose GPU stream
+                    // completion failed: never call `prepare_commit` or apply
+                    // tensors from a faulted wave, roll back KV tokens cleanly,
+                    // and preserve the untouched lane's pre-wave caches without
+                    // quarantining it.
                     if !synced {
-                        crate::array::synchronize();
+                        crate::transformer::paged_kv_cache_adapter::drain_gpu_streams_best_effort(
+                            "qwen4::mtp::commit_mutated_drain",
+                        );
                         synced = true;
                     }
                     let _ = self.activate_paged_seq(row.seq_id);
                     if let Some(adapter) = self.decoder.paged.as_mut() {
                         let _ = adapter.rollback_last_tokens(tokens_len as u32);
                     }
-                    self.mtp.pending.remove(&row.seq_id);
-                    self.decoder.clear_active_gdn_caches();
+                    if let Some(pending) = self.mtp.remove_pending(row.seq_id)
+                        && let PendingTarget::SingleStep { base, .. } = pending.target
+                    {
+                        self.decoder.restore_state(*base);
+                    }
                     self.sync_saved_history_from_decoder();
-                    let reason =
-                        format!("commit_mtp rollback after failed CUDA GDN wave: {err_reason}");
-                    self.decoder
-                        .mark_tree_commit_failed(row.seq_id, reason.clone());
+                    let reason = format!("commit_mtp rollback after failed GPU wave: {err_reason}");
                     return Err(Error::from_reason(reason));
                 }
                 if needs_sync {
@@ -1790,7 +3639,7 @@ impl Inner {
 
                 // Phase 4: infallible commit point — remove `pending`, apply
                 // state in-place, and update `saved_history`.
-                let pending = self.mtp.pending.remove(&row.seq_id).ok_or_else(|| {
+                let pending = self.mtp.remove_pending(row.seq_id).ok_or_else(|| {
                     Error::from_reason("Qwen4 verifier commit has no transaction")
                 })?;
                 let base_pos = pending.base_pos;

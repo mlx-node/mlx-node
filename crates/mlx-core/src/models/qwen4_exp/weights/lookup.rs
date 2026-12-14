@@ -1930,11 +1930,76 @@ impl Store {
     }
 
     /// Start an async parallel positional-read + decode PLE row lookup on
-    /// [`PlePool`], returning `Ok(None)` when `name` is ineligible (or on
-    /// non-Unix/Windows).
+    /// [`PlePool`] with explicit [`super::ple_pool::PleDecodePriority`],
+    /// returning `Ok(None)` when `name` is ineligible (or on non-Unix/Windows).
     ///
-    /// Preserves exact `decodedRowLookups` and `bytes_read` accounting
-    /// (`decodedRowMisses`, `self.cache`, `window_banks`, and `rows` untouched).
+    /// Preserves exact `decodedRowLookups`, `decodedRowMisses`, and `bytes_read`
+    /// accounting (`self.cache`, `window_banks`, and `rows` untouched).
+    #[cfg(any(unix, windows))]
+    pub fn begin_async_ple_lookup_with_priority(
+        &mut self,
+        name: &str,
+        ids: &[usize],
+        priority: super::ple_pool::PleDecodePriority,
+    ) -> Result<Option<AsyncPleLookup>> {
+        if ids.is_empty() {
+            return Ok(None);
+        }
+        let Some((table, total_rows)) = self.inline_ple_descriptor(name)? else {
+            return Ok(None);
+        };
+        if ids.iter().any(|&id| id >= total_rows) {
+            return Err(err("Lookup window exceeds tensor or staging bounds"));
+        }
+        let width = table.width;
+        let row_bytes = table.row_bytes;
+        let _ = ids
+            .len()
+            .checked_mul(width)
+            .ok_or_else(|| err("Inline PLE lookup output size overflow"))?;
+        let (handle, is_pinned) = if let Some(pinned) = self.matching_pinned_ple(&table) {
+            let handle = if ids.len() <= super::ple_pool::PINNED_PLE_SYNC_MAX_ROWS {
+                let out = pinned.decode_rows_sync(ids).map_err(err)?;
+                super::ple_pool::PleDecodeHandle::ready(out)
+            } else {
+                let pool = self.ple_pool()?;
+                pool.submit_decode_pinned_with_priority(pinned, ids, priority)
+                    .map_err(err)?
+            };
+            (handle, true)
+        } else {
+            let file = self.ple_file_for(&table.path)?;
+            let pool = self.ple_pool()?;
+            (
+                pool.submit_decode_with_priority(file, table, ids, priority)
+                    .map_err(err)?,
+                false,
+            )
+        };
+
+        // Pinned lookups decode purely from RAM (sequential file bytes were
+        // already charged once when `PinnedPleTable::load_from_file` ran).
+        let bytes_read = if is_pinned {
+            0
+        } else {
+            (ids.len() as u64).saturating_mul(row_bytes as u64)
+        };
+
+        Ok(Some(AsyncPleLookup {
+            inner: AsyncPleLookupInner::Gguf(handle),
+            rows: ids.len(),
+            width,
+            out_is_f16: false,
+            bytes_read,
+        }))
+    }
+
+    /// Start an async parallel `pread` + NEON PLE row lookup on [`PlePool`] at
+    /// [`super::ple_pool::PleDecodePriority::Decode`], returning `Ok(None)` when
+    /// `name` is ineligible (or on non-Unix).
+    ///
+    /// Preserves exact `decodedRowLookups`, `decodedRowMisses`, and `bytes_read`
+    /// accounting (`self.cache`, `window_banks`, and `rows` untouched).
     pub fn begin_async_ple_lookup(
         &mut self,
         name: &str,
@@ -1942,52 +2007,11 @@ impl Store {
     ) -> Result<Option<AsyncPleLookup>> {
         #[cfg(any(unix, windows))]
         {
-            if ids.is_empty() {
-                return Ok(None);
-            }
-            let Some((table, total_rows)) = self.inline_ple_descriptor(name)? else {
-                return Ok(None);
-            };
-            if ids.iter().any(|&id| id >= total_rows) {
-                return Err(err("Lookup window exceeds tensor or staging bounds"));
-            }
-            let width = table.width;
-            let row_bytes = table.row_bytes;
-            let _ = ids
-                .len()
-                .checked_mul(width)
-                .ok_or_else(|| err("Inline PLE lookup output size overflow"))?;
-            let (handle, is_pinned) = if let Some(pinned) = self.matching_pinned_ple(&table) {
-                let handle = if ids.len() <= super::ple_pool::PINNED_PLE_SYNC_MAX_ROWS {
-                    let out = pinned.decode_rows_sync(ids).map_err(err)?;
-                    super::ple_pool::PleDecodeHandle::ready(out)
-                } else {
-                    let pool = self.ple_pool()?;
-                    pool.submit_decode_pinned(pinned, ids).map_err(err)?
-                };
-                (handle, true)
-            } else {
-                let file = self.ple_file_for(&table.path)?;
-                let pool = self.ple_pool()?;
-                (pool.submit_decode(file, table, ids).map_err(err)?, false)
-            };
-
-            self.lookup
-                .lookups
-                .fetch_add(ids.len() as u64, Ordering::Relaxed);
-            // Pinned lookups decode purely from RAM (sequential file bytes were
-            // already charged once when `PinnedPleTable::load_from_file` ran).
-            if !is_pinned {
-                self.count_bytes_read((ids.len() as u64).saturating_mul(row_bytes as u64));
-            }
-
-            Ok(Some(AsyncPleLookup {
-                inner: AsyncPleLookupInner::Gguf(handle),
-                rows: ids.len(),
-                width,
-                out_is_f16: false,
-                bytes_read: 0,
-            }))
+            self.begin_async_ple_lookup_with_priority(
+                name,
+                ids,
+                super::ple_pool::PleDecodePriority::Decode,
+            )
         }
         #[cfg(not(any(unix, windows)))]
         {
@@ -2003,8 +2027,23 @@ impl Store {
         match pending.inner {
             #[cfg(any(unix, windows))]
             AsyncPleLookupInner::Gguf(handle) => {
-                let out = handle.join().map_err(err)?;
-                upload_ple_u16(&out, &shape, false)
+                let (out, misses) = handle.join_with_stats().map_err(err)?;
+                self.lookup
+                    .lookups
+                    .fetch_add(pending.rows as u64, Ordering::Relaxed);
+                if misses > 0 {
+                    self.lookup
+                        .misses
+                        .fetch_add(misses as u64, Ordering::Relaxed);
+                }
+                if pending.bytes_read > 0 {
+                    self.count_bytes_read(pending.bytes_read);
+                }
+                let res = upload_ple_u16(&out, &shape, false);
+                if let Some(pool) = &self.ple_pool {
+                    pool.recycle_buf(out);
+                }
+                res
             }
             #[cfg(any(unix, windows))]
             AsyncPleLookupInner::SafeMmap(handle) => {
@@ -2053,9 +2092,17 @@ impl Store {
         #[cfg(any(test, feature = "test-hooks"))]
         let allow_workers = self.row_readers;
 
+        let priority = if ids.len() > super::ple_pool::PLE_PREFILL_CACHE_INSERT_MAX_MISSES {
+            super::ple_pool::PleDecodePriority::Prefill
+        } else {
+            super::ple_pool::PleDecodePriority::Decode
+        };
+
         if let Some(pinned) = self.matching_pinned_ple(&table) {
             if ids.len() > super::ple_pool::PINNED_PLE_SYNC_MAX_ROWS && allow_workers {
-                let Some(pending) = self.begin_async_ple_lookup(name, ids)? else {
+                let Some(pending) =
+                    self.begin_async_ple_lookup_with_priority(name, ids, priority)?
+                else {
                     return Ok(None);
                 };
                 return self.finish_async_ple_lookup(pending).map(Some);
@@ -2082,14 +2129,15 @@ impl Store {
         }
 
         if ids.len() > 4 && allow_workers {
-            let Some(pending) = self.begin_async_ple_lookup(name, ids)? else {
+            let Some(pending) = self.begin_async_ple_lookup_with_priority(name, ids, priority)?
+            else {
                 return Ok(None);
             };
             return self.finish_async_ple_lookup(pending).map(Some);
         }
 
         let file = self.ple_file_for(&table.path)?;
-        if super::ple_pool::PleRowCache::supports_width(table.width)
+        if super::ple_pool::PleRowCache::supports_table(table.width, table.format, table.row_bytes)
             && (self.ple_pool.is_none() || (self.ple_pool_for_pinned && !self.has_pinned_ple()))
         {
             let _ = self.ple_pool();
@@ -2102,15 +2150,17 @@ impl Store {
         let row_cache_tid = pool
             .as_ref()
             .map_or(0, |p| p.register_row_cache_table(&table));
+        let row_cache_gen = pool.as_ref().map_or(0, |p| p.row_cache_admission_gen());
         let row_bytes = table.row_bytes;
         let shape = [ids.len() as i64, width as i64];
+        let insert_hot = ids.len() <= super::ple_pool::PLE_PREFILL_CACHE_INSERT_MAX_MISSES;
 
         self.lookup
             .lookups
             .fetch_add(ids.len() as u64, Ordering::Relaxed);
         self.count_bytes_read((ids.len() as u64).saturating_mul(row_bytes as u64));
 
-        let decode_inline_pread = |dst: &mut [u16]| -> Result<()> {
+        let decode_inline_pread = |dst: &mut [u16]| -> Result<u64> {
             let mut stack_raw = [0u8; 256];
             let mut heap_raw = if row_bytes > stack_raw.len() {
                 vec![0u8; row_bytes]
@@ -2122,6 +2172,7 @@ impl Store {
             } else {
                 &mut heap_raw[..row_bytes]
             };
+            let mut inline_misses = 0u64;
             for (slot, &row_id) in ids.iter().enumerate() {
                 let dst_slice = &mut dst[slot * width..(slot + 1) * width];
                 if let Some(cached) = cache.as_deref().and_then(|c| c.get_row(row_id)) {
@@ -2130,31 +2181,48 @@ impl Store {
                 }
                 if row_cache_tid != 0
                     && let Some(p) = pool.as_deref()
-                    && p.row_cache_get(row_cache_tid, row_id, dst_slice)
+                    && p.row_cache_get_decoded(row_cache_tid, row_id, table.format, dst_slice)
                 {
                     continue;
                 }
+                inline_misses += 1;
                 let off = table.table_offset + (row_id as u64) * (row_bytes as u64);
                 file.read_exact_at(raw_buf, off).map_err(err)?;
                 table.format.decode_row(raw_buf, dst_slice);
                 if row_cache_tid != 0
                     && let Some(p) = pool.as_deref()
                 {
-                    p.row_cache_insert(row_cache_tid, row_id, dst_slice);
+                    p.row_cache_insert_with_ref_if_gen(
+                        row_cache_tid,
+                        row_id,
+                        raw_buf,
+                        insert_hot,
+                        row_cache_gen,
+                    );
                 }
             }
-            Ok(())
+            Ok(inline_misses)
         };
 
         if total_elems <= 2048 {
             let mut stack_out = [0u16; 2048];
             let dst = &mut stack_out[..total_elems];
-            decode_inline_pread(dst)?;
+            let inline_misses = decode_inline_pread(dst)?;
+            if inline_misses > 0 {
+                self.lookup
+                    .misses
+                    .fetch_add(inline_misses, Ordering::Relaxed);
+            }
             return MxArray::from_bfloat16(dst, &shape).map(Some);
         }
 
         let mut out = vec![0u16; total_elems];
-        decode_inline_pread(&mut out)?;
+        let inline_misses = decode_inline_pread(&mut out)?;
+        if inline_misses > 0 {
+            self.lookup
+                .misses
+                .fetch_add(inline_misses, Ordering::Relaxed);
+        }
         upload_ple_u16(&out, &shape, false).map(Some)
     }
 
@@ -2208,6 +2276,141 @@ impl Store {
             return concatenate_bounded(parts);
         }
         self.lookup_rows_chunk(name, ids)
+    }
+
+    /// True when `name` is backed by a row-addressable resident bank that can
+    /// serve on-device `take` + optional dequantization without host readback.
+    pub fn has_row_bank(&self, name: &str) -> bool {
+        self.banks
+            .get(name)
+            .is_some_and(|bank| !bank.is_tiled64_q8() && !bank.mode.ends_with("@t64"))
+    }
+
+    /// On-device row gather from a resident row bank (`ids`: 1-D `[N]`),
+    /// avoiding host readback for chained GPU draft steps.
+    ///
+    /// Returns `Ok(None)` when `name` has no eligible row bank or `ids` is not
+    /// a non-empty 1-D array.
+    ///
+    /// # Dtype and bounds contract
+    /// - Accepts ONLY `DType::Int32` or `DType::Uint32` indices; any other
+    ///   dtype (`Float32`, `Float16`, `BFloat16`, `Uint8`, `Int8`, or MLX
+    ///   dtypes outside [`crate::array::DType`] such as `Int64`/`Bool`/`Uint64`)
+    ///   returns `Err(Status::InvalidArg)`.
+    /// - Validates that the resident bank has `1 <= row_count <= i32::MAX`
+    ///   (and matching `scales`/`biases` row counts when quantized).
+    /// - Computes `valid = (0 <= ids < row_count)` on-device in the original
+    ///   `ids` dtype **before** any narrowing cast to `Int32`, clamps invalid
+    ///   indices to row `0` prior to `take()`, and masks any invalid output
+    ///   rows to exact zero on-device with zero host synchronization.
+    pub fn lookup_rows_device(&self, name: &str, ids: &MxArray) -> Result<Option<MxArray>> {
+        if !self.has_row_bank(name) || ids.ndim()? != 1 {
+            return Ok(None);
+        }
+        let n = ids.shape_at(0)?;
+        if n <= 0 {
+            return Ok(None);
+        }
+        let Some(bank) = self.banks.get(name) else {
+            return Ok(None);
+        };
+        let dtype = ids.dtype().map_err(|e| {
+            napi::Error::new(
+                napi::Status::InvalidArg,
+                format!("lookup_rows_device({name}): expected Int32 or Uint32 ids ({e})"),
+            )
+        })?;
+        let row_count = bank.values.shape_at(0)?;
+        if row_count <= 0 || row_count > i64::from(i32::MAX) {
+            return Err(napi::Error::new(
+                napi::Status::InvalidArg,
+                format!("lookup_rows_device({name}): invalid resident bank row_count {row_count}"),
+            ));
+        }
+        if let Some(ref s) = bank.scales
+            && s.shape_at(0)? != row_count
+        {
+            return Err(napi::Error::new(
+                napi::Status::InvalidArg,
+                format!(
+                    "lookup_rows_device({name}): bank scales row_count {} != values row_count {row_count}",
+                    s.shape_at(0)?
+                ),
+            ));
+        }
+        if let Some(ref b) = bank.biases
+            && b.shape_at(0)? != row_count
+        {
+            return Err(napi::Error::new(
+                napi::Status::InvalidArg,
+                format!(
+                    "lookup_rows_device({name}): bank biases row_count {} != values row_count {row_count}",
+                    b.shape_at(0)?
+                ),
+            ));
+        }
+        let (valid, safe_idx) = match dtype {
+            crate::array::DType::Int32 => {
+                let zero = MxArray::from_int32(&[0], &[1])?;
+                let limit = MxArray::from_int32(&[row_count as i32], &[1])?;
+                let valid = ids.greater_equal(&zero)?.logical_and(&ids.less(&limit)?)?;
+                let safe_idx = valid.where_(ids, &zero)?;
+                (valid, safe_idx)
+            }
+            crate::array::DType::Uint32 => {
+                let zero = MxArray::from_uint32(&[0], &[1])?;
+                let limit = MxArray::from_uint32(&[row_count as u32], &[1])?;
+                let valid = ids.less(&limit)?;
+                let safe_idx = valid
+                    .where_(ids, &zero)?
+                    .astype(crate::array::DType::Int32)?;
+                (valid, safe_idx)
+            }
+            other => {
+                return Err(napi::Error::new(
+                    napi::Status::InvalidArg,
+                    format!(
+                        "lookup_rows_device({name}): expected Int32 or Uint32 ids, got {other:?}"
+                    ),
+                ));
+            }
+        };
+        let out = if bank.scales.is_none() {
+            bank.values.take(&safe_idx, 0)?
+        } else {
+            let gathered = Weight {
+                values: bank.values.take(&safe_idx, 0)?,
+                dense_bf16: None,
+                scales: bank
+                    .scales
+                    .as_ref()
+                    .map(|s| s.take(&safe_idx, 0))
+                    .transpose()?,
+                biases: bank
+                    .biases
+                    .as_ref()
+                    .map(|b| b.take(&safe_idx, 0))
+                    .transpose()?,
+                qlinear: None,
+                ..(**bank).clone()
+            };
+            gathered.dense_pending()?
+        };
+        let out_ndim = out.ndim()? as usize;
+        if out_ndim == 0 {
+            return Err(napi::Error::new(
+                napi::Status::InvalidArg,
+                format!("lookup_rows_device({name}): unexpected 0-D gather output"),
+            ));
+        }
+        let mut mask_shape = vec![1i64; out_ndim];
+        mask_shape[0] = n;
+        let zero_shape = vec![1i64; out_ndim];
+        let valid_mask = valid.reshape(&mask_shape)?;
+        let zero_row = MxArray::zeros(&zero_shape, Some(out.dtype()?))?;
+        let masked = valid_mask.where_(&out, &zero_row)?;
+        self.lookup.lookups.fetch_add(n as u64, Ordering::Relaxed);
+        Ok(Some(masked))
     }
 
     fn lookup_rows_chunk(&mut self, name: &str, ids: &[usize]) -> Result<MxArray> {

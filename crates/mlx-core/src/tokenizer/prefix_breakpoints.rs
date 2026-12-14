@@ -588,9 +588,14 @@ impl Qwen3Tokenizer {
         }
 
         let inputs = RenderInputs::from_config(config, preserve_thinking);
-        let (mut sanitized, sanitized_tools) =
-            Self::sanitize_for_render(messages, config.tools.as_deref(), self.control_markers)
-                .map_err(Error::from_reason)?;
+        let (mut sanitized, sanitized_tools, inline_splits) =
+            Self::sanitize_for_render_with_placeholder(
+                messages,
+                config.tools.as_deref(),
+                self.control_markers,
+                None,
+            )
+            .map_err(Error::from_reason)?;
 
         let bos_str = self
             .bos_token_id
@@ -606,7 +611,7 @@ impl Qwen3Tokenizer {
             .ok_or_else(|| Error::from_reason(MISSING_CHAT_TEMPLATE_ERROR))?;
 
         let render_sanitized = |msgs: &[ChatMessage]| -> std::result::Result<String, String> {
-            Self::render_chat_template_jinja2_with_content_order(
+            Self::render_chat_template_jinja2_with_content_order_with_inline_splits(
                 chat_template,
                 msgs,
                 sanitized_tools.as_deref(),
@@ -617,6 +622,7 @@ impl Qwen3Tokenizer {
                 MultimodalContentOrder::TextThenMedia,
                 None,
                 inputs.render_ctx.clone(),
+                inline_splits.as_ref(),
             )
         };
 

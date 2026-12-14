@@ -206,14 +206,28 @@ metal::CommandEncoder* find_stream_encoder(Stream stream) {
   return it == global.end() ? nullptr : &it->second;
 }
 
+inline array zero_budget_alias(const array& arr) {
+  array view(Shape{0}, arr.dtype(), nullptr, {});
+  view.copy_shared_buffer(arr, Strides{1}, arr.flags(), /*data_size=*/0, /*offset=*/0);
+  return view;
+}
+
+struct AcquiredScratchSlab {
+  array slab;
+  bool is_pooled;
+};
+
 // Dedicated single-slab Metal scratch pool (independent of decode's
 // `splash_moe::persistent_workspace` so prefill never evicts or collides with
 // decode `Qwen4GroupedMoe`'s workspace).
-array acquire_scratch_slab(Stream stream, metal::CommandEncoder& enc, size_t need_bytes) {
+AcquiredScratchSlab acquire_scratch_slab(
+    Stream stream,
+    metal::CommandEncoder& enc,
+    size_t need_bytes) {
   const size_t aligned_bytes = align_up(std::max<size_t>(need_bytes, kSlabAlign), kSlabAlign);
   auto alloc_slab = [](size_t bytes) -> array {
     // Store as uint64 (8B/elem) so MLX's element-based CB size budget stays 8x
-    // leaner than uint8 and never triggers mid-layer `reason="size"` splits.
+    // leaner than uint8 when using a non-pooled temporary slab (> 256 MiB).
     array slab({static_cast<int>(bytes / sizeof(uint64_t))}, uint64, nullptr, {});
     slab.set_data(allocator::malloc(slab.nbytes()));
     return slab;
@@ -222,7 +236,7 @@ array acquire_scratch_slab(Stream stream, metal::CommandEncoder& enc, size_t nee
   if (aligned_bytes > kPersistentSlabCapBytes) {
     array tmp = alloc_slab(aligned_bytes);
     enc.add_temporary(tmp);
-    return tmp;
+    return AcquiredScratchSlab{std::move(tmp), false};
   }
 
   struct PoolEntry {
@@ -248,7 +262,7 @@ array acquire_scratch_slab(Stream stream, metal::CommandEncoder& enc, size_t nee
   if (it != pool.end() && it->second.capacity_bytes >= aligned_bytes) {
     // Pin for the in-flight unretained CB while preserving cross-CB fences.
     enc.retain_inputs(it->second.owner);
-    return it->second.owner.inputs()[0];
+    return AcquiredScratchSlab{it->second.owner.inputs()[0], true};
   }
 
   array fresh = alloc_slab(aligned_bytes);
@@ -262,7 +276,7 @@ array acquire_scratch_slab(Stream stream, metal::CommandEncoder& enc, size_t nee
   } else {
     pool.emplace(stream, PoolEntry{aligned_bytes, std::move(owner)});
   }
-  return fresh;
+  return AcquiredScratchSlab{std::move(fresh), true};
 }
 
 // Tiny 16-byte dummy buffer for absent optional Metal slots (never read by shader,
@@ -700,7 +714,9 @@ void Qwen4PrefillMoe::eval_gpu(const std::vector<array>& inputs, array& out) {
   p.shared_tail_base = R + tile_bm;
 
   const ScratchLayout layout = compute_scratch_layout(p);
-  array slab = acquire_scratch_slab(s, enc, layout.total_bytes);
+  AcquiredScratchSlab acquired = acquire_scratch_slab(s, enc, layout.total_bytes);
+  const array& slab = acquired.slab;
+  array slab_bind = acquired.is_pooled ? zero_budget_alias(slab) : slab;
   const auto* slab_buf = static_cast<const MTL::Buffer*>(slab.buffer().ptr());
   const array& dummy = dummy_metal_buffer();
 
@@ -727,7 +743,7 @@ void Qwen4PrefillMoe::eval_gpu(const std::vector<array>& inputs, array& out) {
     enc.set_compute_pipeline_state(pipe);
     enc.set_input_array(a[slots_.route_indices], 0);
     bind_opt_input(slots_.slot_table, 1);
-    enc.set_output_array(slab, 2, static_cast<int64_t>(layout.off_tiles));
+    enc.set_output_array(slab_bind, 2, static_cast<int64_t>(layout.off_tiles));
     enc.set_buffer(slab_buf, 3, static_cast<int64_t>(slab.offset() + layout.off_count));
     enc.set_buffer(slab_buf, 4, static_cast<int64_t>(slab.offset() + layout.off_sorted_tok));
     enc.set_buffer(slab_buf, 5, static_cast<int64_t>(slab.offset() + layout.off_tok_to_sorted));
@@ -740,9 +756,9 @@ void Qwen4PrefillMoe::eval_gpu(const std::vector<array>& inputs, array& out) {
     auto* pipe = require_pipe(d, PrefillMoeKernel::Gather, 256u);
     enc.set_compute_pipeline_state(pipe);
     enc.set_input_array(a[slots_.x], 0);
-    enc.set_input_array(slab, 1, static_cast<int64_t>(layout.off_sorted_tok));
+    enc.set_input_array(slab_bind, 1, static_cast<int64_t>(layout.off_sorted_tok));
     enc.set_buffer(slab_buf, 2, static_cast<int64_t>(slab.offset() + layout.off_count));
-    enc.set_output_array(slab, 3, static_cast<int64_t>(layout.off_x_or_down));
+    enc.set_output_array(slab_bind, 3, static_cast<int64_t>(layout.off_x_or_down));
     enc.set_bytes(p, 4);
     enc.dispatch_threadgroups_indirect(
         slab_buf,
@@ -773,7 +789,7 @@ void Qwen4PrefillMoe::eval_gpu(const std::vector<array>& inputs, array& out) {
     auto* pipe = require_pipe(d, gu_k, expert_tg_threads);
     enc.set_compute_pipeline_state(pipe);
     enc.set_input_array(a[slots_.x], 0);
-    enc.set_input_array(slab, 1, static_cast<int64_t>(layout.off_x_or_down));
+    enc.set_input_array(slab_bind, 1, static_cast<int64_t>(layout.off_x_or_down));
     enc.set_input_array_with_budget(a[slots_.sigmoid_table], 2, 0);
     enc.set_buffer(slab_buf, 3, static_cast<int64_t>(slab.offset() + layout.off_tiles));
     enc.set_buffer(slab_buf, 4, static_cast<int64_t>(slab.offset() + layout.off_count));
@@ -789,7 +805,7 @@ void Qwen4PrefillMoe::eval_gpu(const std::vector<array>& inputs, array& out) {
     bind_opt_weight(slots_.su_w, 14);
     bind_opt_weight(slots_.su_s, 15);
     bind_opt_weight(slots_.su_b, 16);
-    enc.set_output_array(slab, 17, static_cast<int64_t>(layout.off_mid_routed));
+    enc.set_output_array(slab_bind, 17, static_cast<int64_t>(layout.off_mid_routed));
     enc.set_buffer(slab_buf, 18, static_cast<int64_t>(slab.offset() + layout.off_mid_shared));
     enc.set_bytes(p, 19);
     enc.dispatch_threadgroups_indirect(
@@ -818,7 +834,7 @@ void Qwen4PrefillMoe::eval_gpu(const std::vector<array>& inputs, array& out) {
     }
     auto* pipe = require_pipe(d, dn_k, expert_tg_threads);
     enc.set_compute_pipeline_state(pipe);
-    enc.set_input_array(slab, 0, static_cast<int64_t>(layout.off_mid_routed));
+    enc.set_input_array(slab_bind, 0, static_cast<int64_t>(layout.off_mid_routed));
     enc.set_buffer(slab_buf, 1, static_cast<int64_t>(slab.offset() + layout.off_mid_shared));
     enc.set_buffer(slab_buf, 2, static_cast<int64_t>(slab.offset() + layout.off_tiles));
     enc.set_buffer(slab_buf, 3, static_cast<int64_t>(slab.offset() + layout.off_count));
@@ -828,7 +844,7 @@ void Qwen4PrefillMoe::eval_gpu(const std::vector<array>& inputs, array& out) {
     bind_opt_weight(slots_.sd_w, 7);
     bind_opt_weight(slots_.sd_s, 8);
     bind_opt_weight(slots_.sd_b, 9);
-    enc.set_output_array(slab, 10, static_cast<int64_t>(layout.off_x_or_down));
+    enc.set_output_array(slab_bind, 10, static_cast<int64_t>(layout.off_x_or_down));
     enc.set_buffer(slab_buf, 11, static_cast<int64_t>(slab.offset() + layout.off_down_shared));
     enc.set_bytes(p, 12);
     enc.dispatch_threadgroups_indirect(
@@ -843,7 +859,7 @@ void Qwen4PrefillMoe::eval_gpu(const std::vector<array>& inputs, array& out) {
         scores_f32_ ? PrefillMoeKernel::CombineF32 : PrefillMoeKernel::CombineBf16;
     auto* pipe = require_pipe(d, comb_k, 256u);
     enc.set_compute_pipeline_state(pipe);
-    enc.set_input_array(slab, 0, static_cast<int64_t>(layout.off_x_or_down));
+    enc.set_input_array(slab_bind, 0, static_cast<int64_t>(layout.off_x_or_down));
     enc.set_buffer(slab_buf, 1, static_cast<int64_t>(slab.offset() + layout.off_down_shared));
     enc.set_buffer(slab_buf, 2, static_cast<int64_t>(slab.offset() + layout.off_tok_to_sorted));
     enc.set_input_array(a[slots_.route_weights], 3);

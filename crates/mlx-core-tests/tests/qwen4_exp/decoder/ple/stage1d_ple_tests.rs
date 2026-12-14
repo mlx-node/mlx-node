@@ -576,3 +576,97 @@ fn safe_ple_cross_chunk_prefetch_parity_and_invalidation() {
         .unwrap();
     assert_eq!(&*got_res1, &*want_res1, "resumable chunk 1 parity");
 }
+
+#[cfg(any(unix, windows))]
+#[test]
+fn resumable_prefill_budgeted_skips_next_chunk_ple_with_parity() {
+    let path = mlx_core_tests::fixture("qwen4-exp/bf16");
+    let raw: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(path.join("config.json")).unwrap()).unwrap();
+    let config = Config::parse(&raw).unwrap();
+    let vocab = config.vocab_size as u32;
+
+    let open = |readers: bool, clear_mmap: bool| -> Decoder {
+        let mut store = Store::open_fixture(&path, None).unwrap();
+        store.row_readers = readers;
+        if clear_mmap {
+            store.clear_mapped_files_for_test();
+        }
+        Decoder::new(config.clone(), store).unwrap()
+    };
+
+    let c0: Vec<u32> = (0..12).map(|k| (k * 7 + 3) % vocab).collect();
+    let c1: Vec<u32> = (0..10).map(|k| (k * 11 + 5) % vocab).collect();
+
+    let run_to_done = |dec: &mut Decoder,
+                       tokens: &[u32],
+                       next: &[u32],
+                       budget_ms: f64,
+                       expect_no_next_ple: bool| {
+        let mut outcome = dec
+            .begin_resumable_prefill_pass(tokens, next, true, budget_ms)
+            .unwrap();
+        loop {
+            if expect_no_next_ple {
+                assert!(
+                    !dec.has_next_chunk_ple(),
+                    "budgeted resumable prefill (budget_ms={budget_ms}) must never arm next_chunk_ple"
+                );
+            }
+            match outcome {
+                prefill::ResumablePrefillOutcome::Done(arr) => return arr.to_float32().unwrap(),
+                prefill::ResumablePrefillOutcome::Paused(run) => {
+                    outcome = dec.step_resumable_prefill_pass(*run, budget_ms).unwrap();
+                }
+            }
+        }
+    };
+
+    let mut ref_dec = open(false, true);
+    let want0 = ref_dec
+        .prefill_chunk(&c0, None, true)
+        .unwrap()
+        .to_float32()
+        .unwrap();
+    let want1 = ref_dec
+        .prefill_chunk(&c1, None, true)
+        .unwrap()
+        .to_float32()
+        .unwrap();
+
+    // Contended / budgeted resumable prefill (`budget_ms = 100.0`) must skip
+    // `arm_next_chunk_ple` (falling back to preemptible prefetch) with exact
+    // logits parity across consecutive chunks.
+    let mut budgeted_dec = open(true, false);
+    let got_budgeted_0 = run_to_done(&mut budgeted_dec, &c0, &c1, 100.0, true);
+    assert!(
+        !budgeted_dec.has_next_chunk_ple(),
+        "budgeted resumable chunk 0 must leave !has_next_chunk_ple()"
+    );
+    assert_eq!(
+        &*got_budgeted_0, &*want0,
+        "budgeted resumable chunk 0 parity"
+    );
+
+    let got_budgeted_1 = run_to_done(&mut budgeted_dec, &c1, &[], 100.0, true);
+    assert!(
+        !budgeted_dec.has_next_chunk_ple(),
+        "budgeted resumable chunk 1 must leave !has_next_chunk_ple()"
+    );
+    assert_eq!(
+        &*got_budgeted_1, &*want1,
+        "budgeted resumable chunk 1 parity"
+    );
+
+    // Unbudgeted resumable prefill (`budget_ms = 0.0`) still arms `next_chunk_ple`.
+    let mut unbudgeted_dec = open(true, false);
+    let got_unbudgeted_0 = run_to_done(&mut unbudgeted_dec, &c0, &c1, 0.0, false);
+    assert!(
+        unbudgeted_dec.has_next_chunk_ple(),
+        "unbudgeted resumable chunk 0 (budget_ms=0.0) must still arm next_chunk_ple"
+    );
+    assert_eq!(
+        &*got_unbudgeted_0, &*want0,
+        "unbudgeted resumable chunk 0 parity"
+    );
+}

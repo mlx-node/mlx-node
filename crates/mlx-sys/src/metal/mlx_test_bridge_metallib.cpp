@@ -194,7 +194,7 @@ extern "C" bool mlx_test_bridge_metallib_check(const char *family,
         names.insert(names.end(), prefill_moe.begin(), prefill_moe.end());
       }
       static const std::vector<std::string> qwen4_extra_names = {
-          // gdn_verify_batch.metal (10)
+          // gdn_verify_batch.metal (12)
           "qwen4_gdn_decode_batch",
           "qwen4_gdn_decode_batch_split",
           "qwen4_gdn_replay_settle",
@@ -205,6 +205,8 @@ extern "C" bool mlx_test_bridge_metallib_check(const char *family,
           "qwen4_gdn_verify_batch_deferred_lanes_split",
           "qwen4_gdn_verify_tree_deferred",
           "qwen4_gdn_verify_tree_deferred_split",
+          "qwen4_gdn_verify_tree_deferred_lanes",
+          "qwen4_gdn_verify_tree_deferred_lanes_split",
           // paged_indexer.metal (8)
           "qwen4_paged_indexer_score_nax",
           "qwen4_paged_indexer_score_nax_m16",

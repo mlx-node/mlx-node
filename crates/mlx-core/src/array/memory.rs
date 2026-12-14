@@ -385,8 +385,153 @@ pub fn win_wddm_prefill_soft_trim_target(
     Some(target)
 }
 
-/// Soft-trim MLX's caching allocator using backend-aware 2× hysteresis bounds
-/// for `phase`.
+/// Maximum bytes evicted in a single Metal `Pressure::Normal` soft-trim step
+/// when cache memory exceeds `active_cap_bytes`.
+const METAL_NORMAL_MAX_TRIM_STEP: u64 = 512 << 20;
+
+/// Lock-free 250 ms cached read of host memory pressure for Metal
+/// [`soft_trim_cache`], avoiding per-slice `sysctlbyname` overhead while still
+/// reacting rapidly to `Warning` / `Critical` transitions.
+fn cached_metal_pressure() -> Option<crate::engine::governor::host::Pressure> {
+    use crate::engine::governor::host::Pressure;
+    use std::sync::OnceLock;
+    use std::sync::atomic::{AtomicU64, Ordering};
+    use std::time::Instant;
+
+    const POLL_INTERVAL_MS: u64 = 250;
+    const STATE_UNINIT: u64 = 0;
+    const STATE_NONE: u64 = 1;
+    const STATE_NORMAL: u64 = 2;
+    const STATE_WARNING: u64 = 3;
+    const STATE_CRITICAL: u64 = 4;
+
+    static EPOCH: OnceLock<Instant> = OnceLock::new();
+    // Packed as `(elapsed_ms << 3) | state`.
+    static CACHED: AtomicU64 = AtomicU64::new(STATE_UNINIT);
+
+    let now_ms = EPOCH.get_or_init(Instant::now).elapsed().as_millis() as u64;
+    let packed = CACHED.load(Ordering::Relaxed);
+    let state = packed & 0b111;
+    let last_ms = packed >> 3;
+    if state != STATE_UNINIT && now_ms.saturating_sub(last_ms) < POLL_INTERVAL_MS {
+        return match state {
+            STATE_NORMAL => Some(Pressure::Normal),
+            STATE_WARNING => Some(Pressure::Warning),
+            STATE_CRITICAL => Some(Pressure::Critical),
+            _ => None,
+        };
+    }
+    let fresh = crate::engine::governor::host::query_pressure();
+    let fresh_state = match fresh {
+        Some(Pressure::Normal) => STATE_NORMAL,
+        Some(Pressure::Warning) => STATE_WARNING,
+        Some(Pressure::Critical) => STATE_CRITICAL,
+        None => STATE_NONE,
+    };
+    CACHED.store((now_ms << 3) | fresh_state, Ordering::Relaxed);
+    fresh
+}
+
+/// Pure Metal soft-trim target computation for [`soft_trim_cache`].
+///
+/// Returns `Some(target_bytes)` when MLX's Metal `BufferCache` should be
+/// trimmed down to `target_bytes`, or `None` when the cache should stay warm.
+///
+/// Under [`crate::engine::governor::host::Pressure::Normal`] with a positive
+/// `CacheLimitCoordinator` cap (`active_cap_bytes = Some(cap)`), MLX's own
+/// `BufferCache` already enforces `<= cap` incrementally on `free()` without
+/// wiping `ResidencySets`, so `soft_trim_cache` leaves cache untouched while
+/// `cache_bytes <= cap` and trims incrementally (at most 512 MiB per step down
+/// to `cap`) if deferred frees push `cache_bytes > cap`.
+///
+/// Under [`crate::engine::governor::host::Pressure::Warning`] or unknown
+/// pressure (`None`), applies a conservative 2× hysteresis trim capped at
+/// `1 GiB` (`Prefill`) or `512 MiB` (`Decode`). Under
+/// [`crate::engine::governor::host::Pressure::Critical`] or an explicit
+/// `Some(0)` cap, drains immediately to `0`.
+#[allow(private_interfaces)]
+pub fn metal_soft_trim_target(
+    phase: SoftTrimPhase,
+    cache_bytes: u64,
+    active_cap_bytes: Option<u64>,
+    total_device_bytes: u64,
+    pressure: Option<crate::engine::governor::host::Pressure>,
+) -> Option<u64> {
+    use crate::engine::governor::host::Pressure;
+    const MIB_512: u64 = 512 << 20;
+    const GIB_1: u64 = 1u64 << 30;
+
+    if cache_bytes == 0 {
+        return None;
+    }
+    if active_cap_bytes == Some(0) {
+        return Some(0);
+    }
+    match pressure {
+        Some(Pressure::Critical) => Some(0),
+        Some(Pressure::Warning) | None => {
+            let eff_cap = active_cap_bytes.unwrap_or(total_device_bytes);
+            let phase_cap = match phase {
+                SoftTrimPhase::Prefill => GIB_1,
+                SoftTrimPhase::Decode => MIB_512,
+            };
+            let high_water = (eff_cap / 2).min(phase_cap);
+            (cache_bytes > high_water).then_some(high_water / 2)
+        }
+        Some(Pressure::Normal) => match active_cap_bytes {
+            Some(cap) => {
+                if cache_bytes <= cap {
+                    None
+                } else {
+                    Some(
+                        cache_bytes
+                            .saturating_sub(METAL_NORMAL_MAX_TRIM_STEP)
+                            .max(cap),
+                    )
+                }
+            }
+            None => {
+                let (high_water, target) = match phase {
+                    SoftTrimPhase::Prefill => {
+                        let hi = crate::accelerator::metal_cache_clear_threshold_for(
+                            None,
+                            total_device_bytes,
+                        )
+                        .max(0.0) as u64;
+                        (hi, hi / 2)
+                    }
+                    SoftTrimPhase::Decode => {
+                        soft_trim_bounds_for_metal_cap(SoftTrimPhase::Decode, total_device_bytes)
+                    }
+                };
+                (cache_bytes > high_water).then_some(target)
+            }
+        },
+    }
+}
+
+/// Release excess warm Metal `BufferCache` memory once the engine transitions
+/// from active serving back to idle.
+///
+/// Uses [`SoftTrimPhase::Decode`] 2× hysteresis bounds (`<= 1 GiB` high-water
+/// → `<= 512 MiB` target, or tighter under small caps) so active serving keeps
+/// its full `<= active_cap` Metal working set warm without `ResidencySets`
+/// ping-pong while idle periods still return burst prefill buffers to macOS.
+/// No-op on non-Metal hosts.
+pub fn trim_metal_cache_on_idle() -> u64 {
+    if !crate::accelerator::metal_ops_available() {
+        return 0;
+    }
+    let cap = crate::cache_limit::coordinator()
+        .active_cap_bytes()
+        .map(|c| c as u64)
+        .unwrap_or_else(|| crate::accelerator::caps().total_device_bytes);
+    let (high_water, target) = soft_trim_bounds_for_metal_cap(SoftTrimPhase::Decode, cap);
+    trim_cache_if_above(high_water, target)
+}
+
+/// Soft-trim MLX's caching allocator using backend-aware hysteresis bounds for
+/// `phase`.
 ///
 /// Only trims when current cache memory exceeds `high_water`, evicting oldest
 /// LRU buffers down to `target` without synchronizing GPU streams, clearing
@@ -396,6 +541,11 @@ pub fn win_wddm_prefill_soft_trim_target(
 /// `<= 4 GiB` steady working band is left warm for `CudaAllocator::free()`'s
 /// incremental LRU eviction; only excursions above the ceiling are trimmed
 /// incrementally (at most 512 MiB per call).
+///
+/// On Metal, delegates to [`metal_soft_trim_target`] with a 250 ms cached host
+/// pressure sample so normal serving keeps the `<= active_cap` working set warm
+/// without `BufferCache`/`ResidencySets` ping-pong thrash while `Warning` /
+/// `Critical` pressure trims aggressively.
 #[inline]
 pub fn soft_trim_cache(phase: SoftTrimPhase) -> u64 {
     #[cfg(any(test, feature = "test-hooks"))]
@@ -410,6 +560,21 @@ pub fn soft_trim_cache(phase: SoftTrimPhase) -> u64 {
         let (high_water_fallback, _) = soft_trim_bounds(phase);
         let cache = cache_memory_bytes();
         return match win_wddm_prefill_soft_trim_target(cache, active_cap, high_water_fallback) {
+            Some(target) => trim_cache(target),
+            None => 0,
+        };
+    }
+    if crate::accelerator::metal_ops_available() {
+        let cache = cache_memory_bytes();
+        if cache == 0 {
+            return 0;
+        }
+        let active_cap = crate::cache_limit::coordinator()
+            .active_cap_bytes()
+            .map(|c| c as u64);
+        let total = crate::accelerator::caps().total_device_bytes;
+        let pressure = cached_metal_pressure();
+        return match metal_soft_trim_target(phase, cache, active_cap, total, pressure) {
             Some(target) => trim_cache(target),
             None => 0,
         };

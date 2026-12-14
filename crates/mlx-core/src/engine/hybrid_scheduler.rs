@@ -1272,6 +1272,24 @@ pub trait HybridSchedulerBackend: PagedBackend + Sized {
         )
         .map(ScheduledPrefillPass::Done)
     }
+    /// Host I/O wait (e.g. offloaded PLE `pread` + decode/upload, in µs)
+    /// incurred during the most recent prefill pass/slice, drained once per
+    /// executed prefill row so the scheduler can exclude non-GPU host wait
+    /// from `decode_debt_ms` while keeping true wall time for histograms.
+    fn take_last_prefill_host_io_wait_micros(&mut self) -> u64 {
+        0
+    }
+    /// Speculatively arm host async PLE decode for `source[start..end]` BEFORE
+    /// this step's decode wave executes so SSD I/O + NEON decode overlaps with
+    /// the ~15–40 ms GPU decode wave. Default no-op.
+    fn prearm_scheduled_prefill_ple(
+        &mut self,
+        _seq_id: SeqId,
+        _source: &[u32],
+        _start: usize,
+        _end: usize,
+    ) {
+    }
     /// Called after the sampled GPU values have materialized, before host
     /// result handling. Forced tokens and failed samples do not qualify.
     fn observe_scheduled_decode_batch(&mut self, _completed: bool) {}
@@ -4202,6 +4220,109 @@ impl<B: HybridSchedulerBackend> HybridStepExecutor<'_, B> {
             executed_greedy_epilogue_batch,
         ))
     }
+
+    /// Speculatively arm host async PLE decode for the leading unstarted
+    /// prefill slice BEFORE this step's decode wave executes so SSD I/O +
+    /// NEON decode overlaps with the ~15–40 ms GPU decode wave.
+    ///
+    /// - Priority 1: first non-cancelled `StepKind::Prefill` row in `plan.rows`.
+    ///   If its unit has NOT started yet (`turn.prefill_unit != Some((start, rows))`),
+    ///   pre-arm `[row.token_start .. row.token_start + row.num_tokens)`.
+    ///   Always returns immediately (even when `unit_started`) so a paused
+    ///   resumable pass's already-armed Chunk `N+1` PLE is never displaced.
+    /// - Priority 2: when `plan.rows` has no non-cancelled prefill row (e.g.
+    ///   deferred by `decode_debt_ms` or `prefix_owed`), bail if any active
+    ///   running prefill turn already holds an in-flight paused `prefill_unit`
+    ///   (preserving its Chunk `N+1` PLE); otherwise pick the leading ready
+    ///   prefill turn under `leads_before` ordering and pre-arm its next slice.
+    fn prearm_pending_prefill_ple(
+        &mut self,
+        plan: &StepPlan,
+        running: &[TurnState<ScheduledTurn<B::PrefixState>>],
+    ) {
+        if let Some(row) = plan
+            .rows
+            .iter()
+            .find(|row| row.kind == StepKind::Prefill && !row.cancel_snapshot)
+        {
+            if let Some(turn) = running.iter().find(|turn| turn.seq_id == row.seq_id) {
+                let unit_started = turn.prefill_unit == Some((row.token_start, row.num_tokens));
+                if !unit_started {
+                    let source = turn
+                        .payload
+                        .preemption_replay
+                        .as_ref()
+                        .map_or(turn.payload.prompt_tokens.as_slice(), |replay| {
+                            replay.tokens.as_slice()
+                        });
+                    let start = row.token_start as usize;
+                    let end = start.saturating_add(row.num_tokens as usize);
+                    if end <= source.len() && end > start + 1 {
+                        self.inner
+                            .prearm_scheduled_prefill_ple(row.seq_id, source, start, end);
+                    }
+                }
+            }
+            return;
+        }
+
+        let is_ready_prefill = |turn: &&TurnState<ScheduledTurn<B::PrefixState>>| -> bool {
+            turn.status == TurnStatus::Running
+                && turn.num_computed_tokens < turn.prompt_tokens
+                && turn.num_tokens > turn.num_computed_tokens
+                && !turn.cancel_snapshot
+                && !turn.stream_paused
+        };
+        if running
+            .iter()
+            .filter(is_ready_prefill)
+            .any(|turn| turn.prefill_unit.is_some())
+        {
+            return;
+        }
+        let Some(leader) = running.iter().filter(is_ready_prefill).min_by(|a, b| {
+            let a_overdue = a.overtaken >= engine::scheduler::MAX_OVERTAKES;
+            let b_overdue = b.overtaken >= engine::scheduler::MAX_OVERTAKES;
+            b_overdue
+                .cmp(&a_overdue)
+                .then_with(|| {
+                    if a_overdue {
+                        std::cmp::Ordering::Equal
+                    } else {
+                        let a_rem = a.prompt_tokens.saturating_sub(a.num_computed_tokens);
+                        let b_rem = b.prompt_tokens.saturating_sub(b.num_computed_tokens);
+                        a_rem.cmp(&b_rem)
+                    }
+                })
+                .then_with(|| a.arrival_order().cmp(&b.arrival_order()))
+        }) else {
+            return;
+        };
+        let source = leader
+            .payload
+            .preemption_replay
+            .as_ref()
+            .map_or(leader.payload.prompt_tokens.as_slice(), |replay| {
+                replay.tokens.as_slice()
+            });
+        let start = leader.num_computed_tokens as usize;
+        let end = if leader.exact_prefill_breaks || leader.whole_prompt_prefill {
+            leader
+                .pinned_prefill_breaks
+                .iter()
+                .copied()
+                .find(|&b| b > leader.num_computed_tokens)
+                .unwrap_or(leader.prompt_tokens) as usize
+        } else {
+            start
+                .saturating_add(PREFILL_CHUNK_ROWS as usize)
+                .min(leader.prompt_tokens as usize)
+        };
+        if end <= source.len() && end > start + 1 {
+            self.inner
+                .prearm_scheduled_prefill_ple(leader.seq_id, source, start, end);
+        }
+    }
 }
 
 impl<B: HybridSchedulerBackend> StepExecutor<ScheduledTurn<B::PrefixState>>
@@ -4217,11 +4338,19 @@ impl<B: HybridSchedulerBackend> StepExecutor<ScheduledTurn<B::PrefixState>>
         let mut rows = Vec::with_capacity(plan.rows.len());
         rows.resize_with(plan.rows.len(), || None);
         let has_decode = plan.rows.iter().any(|row| row.kind == StepKind::Decode);
+        if plan
+            .rows
+            .iter()
+            .any(|row| row.kind == StepKind::Decode && !row.cancel_snapshot)
+        {
+            self.prearm_pending_prefill_ple(plan, running);
+        }
         let decode_started = has_decode.then(Instant::now);
         let (decode_results, executed_decode_batch, executed_greedy_epilogue_batch) =
             self.execute_decode_rows(plan, running)?;
         let decode_wall_micros = decode_started.map_or(0, Self::elapsed_micros);
         let mut prefill_started = None;
+        let mut prefill_io_wait_micros = 0u64;
         let batched_decode_blocked = decode_results
             .iter()
             .any(|(_, result)| result.allocation_blocked);
@@ -4244,12 +4373,17 @@ impl<B: HybridSchedulerBackend> StepExecutor<ScheduledTurn<B::PrefixState>>
                 })?;
             let _request = Self::request_scope(turn);
             prefill_started.get_or_insert_with(Instant::now);
-            rows[index] = Some(
-                self.execute_prefill(planned, turn, plan.prefill_pass_ms)
-                    .unwrap_or_else(|error| Self::fail(turn, planned, error)),
-            );
+            let row_result = self
+                .execute_prefill(planned, turn, plan.prefill_pass_ms)
+                .unwrap_or_else(|error| Self::fail(turn, planned, error));
+            let row_io_wait = self.inner.take_last_prefill_host_io_wait_micros();
+            if !row_result.allocation_blocked && row_result.prefill_micros > 0 {
+                prefill_io_wait_micros = prefill_io_wait_micros.saturating_add(row_io_wait);
+            }
+            rows[index] = Some(row_result);
         }
         let prefill_wall_micros = prefill_started.map_or(0, Self::elapsed_micros);
+        let prefill_io_wait_micros = prefill_io_wait_micros.min(prefill_wall_micros);
         Ok(StepResult {
             rows: rows
                 .into_iter()
@@ -4278,6 +4412,7 @@ impl<B: HybridSchedulerBackend> StepExecutor<ScheduledTurn<B::PrefixState>>
                 .filter(|turn| turn.payload.allocation_failed)
                 .count() as u32,
             prefill_wall_micros,
+            prefill_io_wait_micros,
             decode_wall_micros,
         })
     }
@@ -7664,12 +7799,29 @@ impl<B: HybridSchedulerBackend> HybridSchedulerState<B> {
         if self.judge_policy() != JudgePolicy::Ledger {
             return;
         }
-        let tokens = |turn: &Turn<B>| -> Vec<u32> {
-            turn.payload.preemption_replay.as_ref().map_or_else(
-                || turn.payload.prompt_tokens.clone(),
-                |replay| replay.tokens.clone(),
+        fn tokens<B: PagedBackend>(turn: &Turn<B>) -> &[u32] {
+            turn.payload
+                .preemption_replay
+                .as_ref()
+                .map_or(turn.payload.prompt_tokens.as_slice(), |replay| {
+                    replay.tokens.as_slice()
+                })
+        }
+        let unchanged = self
+            .prepared_waiting
+            .iter()
+            .chain(&self.held)
+            .map(|prepared| (prepared.seq_id, prepared.admitted.tokens.len()))
+            .chain(
+                self.scheduler
+                    .turns()
+                    .filter(|turn| turn.status != TurnStatus::Running)
+                    .map(|turn| (turn.seq_id, tokens::<B>(turn).len())),
             )
-        };
+            .eq(self.wanted_signature.iter().copied());
+        if unchanged {
+            return;
+        }
         let signature: Vec<(SeqId, usize)> = self
             .prepared_waiting
             .iter()
@@ -7679,12 +7831,9 @@ impl<B: HybridSchedulerBackend> HybridSchedulerState<B> {
                 self.scheduler
                     .turns()
                     .filter(|turn| turn.status != TurnStatus::Running)
-                    .map(|turn| (turn.seq_id, tokens(turn).len())),
+                    .map(|turn| (turn.seq_id, tokens::<B>(turn).len())),
             )
             .collect();
-        if signature == self.wanted_signature {
-            return;
-        }
         let prompts = self
             .prepared_waiting
             .iter()
@@ -7694,7 +7843,7 @@ impl<B: HybridSchedulerBackend> HybridSchedulerState<B> {
                 self.scheduler
                     .turns()
                     .filter(|turn| turn.status != TurnStatus::Running)
-                    .map(tokens),
+                    .map(|turn| tokens::<B>(turn).to_vec()),
             )
             .collect();
         self.wanted_signature = signature;
@@ -11231,6 +11380,8 @@ impl<B: HybridSchedulerBackend> HybridSchedulerState<B> {
                 "{} failed to wake SSD restore {seq_id}: {error}",
                 B::SCHEDULER_NAME
             );
+        } else {
+            repin_whole_prefills(&self.inner, self.scheduler.turns_mut());
         }
     }
 
@@ -11829,6 +11980,7 @@ impl<B: HybridSchedulerBackend> HybridSchedulerState<B> {
         } else {
             self.scheduler.ready_preempted(turn, false);
         }
+        repin_whole_prefills(&self.inner, self.scheduler.turns_mut());
     }
 
     /// A step's refusals are its own: one left by a reservation outside the
@@ -12761,6 +12913,7 @@ impl<B: HybridSchedulerBackend> HybridSchedulerState<B> {
         self.scheduler.set_prefix_work_owed(
             self.scheduler.running_len() > 0 && self.prefix_spent_ms >= PREFIX_PASS_MS,
         );
+        let had_work_before_step = self.scheduler.has_work();
         self.begin_scheduled_step();
         let action = self.step();
         self.count_held_overtakes();
@@ -12808,9 +12961,13 @@ impl<B: HybridSchedulerBackend> HybridSchedulerState<B> {
             && self.pending.is_empty()
             && self.prepared_waiting.is_none()
             && self.held.is_empty()
-            && let Ok(Some(snapshot)) = self.inner.scheduler_cache_snapshot()
         {
-            self.live_pool.update(snapshot.blocks);
+            if let Ok(Some(snapshot)) = self.inner.scheduler_cache_snapshot() {
+                self.live_pool.update(snapshot.blocks);
+            }
+            if had_work_before_step && self.pending_restores.is_empty() {
+                crate::array::trim_metal_cache_on_idle();
+            }
         }
         if scheduler_idle
             && (self.scheduler.has_work()

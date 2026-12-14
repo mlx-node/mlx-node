@@ -651,6 +651,9 @@ impl<B: HybridSchedulerBackend> HybridStepExecutor<'_, B> {
             #[cfg(not(any(test, feature = "test-hooks")))]
             let has_test_hooks = false;
 
+            const MULTI_LANE_TREE_MAX_TOTAL_ROWS: usize = 32;
+            const MULTI_LANE_TREE_MAX_LANE_NODES: usize = 16;
+
             let is_spec_lane: Vec<bool> = work
                 .iter()
                 .map(|item| {
@@ -663,22 +666,20 @@ impl<B: HybridSchedulerBackend> HybridStepExecutor<'_, B> {
                 })
                 .collect();
             let spec_lanes = is_spec_lane.iter().filter(|&&s| s).count();
-            let ar_lanes = work.len() - spec_lanes;
-            let spec_budget = if spec_lanes >= 1 {
-                ((32usize.saturating_sub(ar_lanes)) / spec_lanes).min(16)
-            } else {
-                0
-            };
+            // Lift the flat symmetric `32 / spec_lanes` cap to per-lane upper bounds
+            // `min(16, item.remaining)` (`1` for AR peers) while enforcing the
+            // wave-level `sum(tree_nodes) <= 32` budget below so the backend's joint
+            // survival-probability allocator can assign ragged trees (e.g. `[15, 3, 2, 2]`).
             let lane_budgets: Vec<(usize, usize)> = work
                 .iter()
                 .zip(&is_spec_lane)
                 .map(|(item, &is_spec)| {
                     if is_spec {
-                        let max_nodes = spec_budget;
+                        let max_nodes = MULTI_LANE_TREE_MAX_LANE_NODES.min(item.remaining);
                         let max_depth = item
                             .remaining
                             .saturating_sub(1)
-                            .min(spec_budget.saturating_sub(1))
+                            .min(max_nodes.saturating_sub(1))
                             .min(15);
                         (max_nodes, max_depth)
                     } else {
@@ -688,7 +689,7 @@ impl<B: HybridSchedulerBackend> HybridStepExecutor<'_, B> {
                 .collect();
             let multi_tree_eligible = !has_test_hooks
                 && spec_lanes >= 1
-                && spec_budget >= 2
+                && work.len() < MULTI_LANE_TREE_MAX_TOTAL_ROWS
                 && work
                     .iter()
                     .zip(&lane_budgets)
@@ -787,6 +788,28 @@ impl<B: HybridSchedulerBackend> HybridStepExecutor<'_, B> {
                                 "scheduled multi-lane verify tree output count {} != work len {}",
                                 lane_outputs.len(),
                                 work.len()
+                            );
+                            for (idx, item) in work.iter().enumerate() {
+                                self.inner.release_scheduled_speculation(seq_ids[idx]);
+                                results.push((
+                                    item.plan_index,
+                                    Self::speculative_failure(
+                                        &mut running[item.turn_index],
+                                        &plan.rows[item.plan_index],
+                                        Error::from_reason(err_msg.clone()),
+                                    ),
+                                ));
+                            }
+                            return Ok((results, 0, 0));
+                        }
+                        let total_tree_nodes: usize = lane_outputs
+                            .iter()
+                            .filter_map(|res| res.as_ref().ok())
+                            .fold(0usize, |acc, out| acc.saturating_add(out.tree.tree_nodes));
+                        if total_tree_nodes > MULTI_LANE_TREE_MAX_TOTAL_ROWS {
+                            self.inner.abort_scheduled_multi_lane_verify_tree(&seq_ids);
+                            let err_msg = format!(
+                                "scheduled multi-lane verify tree wave contract violation: total tree_nodes {total_tree_nodes} > {MULTI_LANE_TREE_MAX_TOTAL_ROWS}"
                             );
                             for (idx, item) in work.iter().enumerate() {
                                 self.inner.release_scheduled_speculation(seq_ids[idx]);

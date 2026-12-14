@@ -109,6 +109,7 @@ mod tests {
                 executed_greedy_epilogue_batch: self.executed_greedy_epilogue_batch,
                 rows_alloc_evicted: 0,
                 prefill_wall_micros: 0,
+                prefill_io_wait_micros: 0,
                 decode_wall_micros: 0,
             })
         }
@@ -223,6 +224,7 @@ mod tests {
             executed_greedy_epilogue_batch: 3,
             rows_alloc_evicted: 0,
             prefill_wall_micros: 0,
+            prefill_io_wait_micros: 0,
             decode_wall_micros: 0,
         };
         scheduler.apply_result_for_test(&plan, result).unwrap();
@@ -256,6 +258,7 @@ mod tests {
             executed_greedy_epilogue_batch: 0,
             rows_alloc_evicted: 0,
             prefill_wall_micros: 0,
+            prefill_io_wait_micros: 0,
             decode_wall_micros: 0,
         };
         assert!(scheduler.apply_result_for_test(&plan, invalid).is_err());
@@ -1537,6 +1540,8 @@ mod tests {
         passes_per_unit: u32,
         pass_walls: VecDeque<u64>,
         passes_left: HashMap<SeqId, u32>,
+        /// Host I/O wait (µs) reported on `StepResult::prefill_io_wait_micros`.
+        prefill_io_wait_micros: u64,
     }
 
     impl StepExecutor<&'static str> for TimedStep {
@@ -1629,6 +1634,7 @@ mod tests {
                 executed_greedy_epilogue_batch: 0,
                 rows_alloc_evicted: 0,
                 prefill_wall_micros,
+                prefill_io_wait_micros: self.prefill_io_wait_micros.min(prefill_wall_micros),
                 decode_wall_micros: if decode_rows > 0 {
                     self.decode_micros
                 } else {
@@ -2408,6 +2414,7 @@ mod tests {
             executed_greedy_epilogue_batch: 0,
             rows_alloc_evicted: 0,
             prefill_wall_micros: 0,
+            prefill_io_wait_micros: 0,
             decode_wall_micros: 0,
         };
         assert!(
@@ -2435,6 +2442,7 @@ mod tests {
             executed_greedy_epilogue_batch: 0,
             rows_alloc_evicted: 0,
             prefill_wall_micros: 0,
+            prefill_io_wait_micros: 0,
             decode_wall_micros: 0,
         };
         assert!(
@@ -2465,6 +2473,7 @@ mod tests {
             executed_greedy_epilogue_batch: 0,
             rows_alloc_evicted: 0,
             prefill_wall_micros: 0,
+            prefill_io_wait_micros: 0,
             decode_wall_micros: 0,
         };
         scheduler
@@ -2804,5 +2813,79 @@ mod tests {
         push_prefill(&mut non_exact, 2, 5000, 0);
         let plan = non_exact.build_plan_for_test(None);
         assert_eq!(spans(&plan), vec![(1, 0, 2500), (2, 0, 904)]);
+    }
+
+    /// Host I/O wait (`StepResult::prefill_io_wait_micros`, e.g. offloaded PLE
+    /// `pread` + decode) is subtracted from `decode_debt_ms` so offloaded PLE
+    /// latency does not starve prefill behind phantom decode debt, while
+    /// `prefill_wall_micros` remains true wall time for `contended_prefill`
+    /// latency histograms and metrics.
+    #[test]
+    fn prefill_io_wait_micros_excluded_from_decode_debt_but_kept_in_wall_metrics() {
+        let mut scheduler = measured_scheduler(262_144, DEFAULT_DECODE_SHARE);
+        push_decoder(&mut scheduler, 2);
+        push_pass_prefill(&mut scheduler, 1, 4096, 0);
+
+        // Contended pass: 300 ms wall, of which 200 ms is host PLE I/O wait,
+        // leaving 100 ms of GPU prefill compute. With decode_share = 0.5,
+        // decode_debt_ms must increase by 0.5 * 100 ms = 50 ms (not 150 ms),
+        // while contended_prefill histogram records the full 300 ms wall time.
+        let mut exec = passes(2, &[300_000], 10_000);
+        exec.prefill_io_wait_micros = 200_000;
+        let _ = step(&mut scheduler, &mut exec);
+        assert!(
+            (decode_debt(&scheduler) - 50.0).abs() < 1e-6,
+            "decode_debt_ms should accrue 0.5 * (300 - 200) = 50.0 ms, got {}",
+            decode_debt(&scheduler)
+        );
+        let snap = scheduler.counters().snapshot();
+        assert_eq!(snap.contended_prefill.samples, 1);
+        assert!(
+            (snap.contended_prefill.max_ms - 300.0).abs() < 1e-6,
+            "contended_prefill histogram must keep true 300 ms wall time, got {}",
+            snap.contended_prefill.max_ms
+        );
+
+        // Oversized `prefill_io_wait_micros > prefill_wall_micros` saturates
+        // cleanly at 0 debt without underflow while keeping true wall metrics.
+        let mut sat_sched = measured_scheduler(262_144, DEFAULT_DECODE_SHARE);
+        push_decoder(&mut sat_sched, 2);
+        push_pass_prefill(&mut sat_sched, 1, 4096, 0);
+        let plan = sat_sched.build_plan_for_test(None);
+        let result = StepResult {
+            rows: plan
+                .rows
+                .iter()
+                .map(|row| RowStepResult {
+                    seq_id: row.seq_id,
+                    num_computed_tokens: if row.kind == StepKind::Prefill {
+                        0
+                    } else {
+                        row.num_tokens
+                    },
+                    generated_token: (row.kind == StepKind::Decode).then_some(9),
+                    speculative: None,
+                    finished: false,
+                    allocation_blocked: false,
+                    prefill_micros: if row.kind == StepKind::Prefill {
+                        120_000
+                    } else {
+                        0
+                    },
+                    prefill_in_flight: row.kind == StepKind::Prefill,
+                })
+                .collect(),
+            executed_decode_batch: 1,
+            executed_greedy_epilogue_batch: 0,
+            rows_alloc_evicted: 0,
+            prefill_wall_micros: 120_000,
+            prefill_io_wait_micros: 250_000,
+            decode_wall_micros: 10_000,
+        };
+        sat_sched.apply_result_for_test(&plan, result).unwrap();
+        assert_eq!(decode_debt(&sat_sched), 0.0);
+        let sat_snap = sat_sched.counters().snapshot();
+        assert_eq!(sat_snap.contended_prefill.samples, 1);
+        assert!((sat_snap.contended_prefill.max_ms - 120.0).abs() < 1e-6);
     }
 }
