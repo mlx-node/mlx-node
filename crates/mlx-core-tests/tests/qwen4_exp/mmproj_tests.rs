@@ -10433,9 +10433,7 @@ fn literal_image_pad_in_coding_agent_turn_never_poisons_cold_replay_or_vlm_turn(
                 tool_calls: Some(vec![ToolCall {
                     id: Some("call_read_1".into()),
                     name: "read_file".into(),
-                    arguments:
-                        r#"{"path":"paged.rs","needle":"<|image_pad|>","arg<|image_pad|":"val"}"#
-                            .into(),
+                    arguments: r#"{"path":"paged.rs","needle":"<|image_pad|>"}"#.into(),
                 }]),
                 tool_call_id: None,
                 is_error: None,
@@ -10457,6 +10455,50 @@ fn literal_image_pad_in_coding_agent_turn_never_poisons_cold_replay_or_vlm_turn(
             },
         ]
     };
+
+    // Parameter keys carrying `<|image_pad|` (stem) or `<|image_pad|>` must be
+    // refused cleanly rather than rewritten to trailing spaces.
+    for (label, bad_args) in [
+        ("stem key", r#"{"arg<|image_pad|":"val"}"#),
+        ("full marker key", r#"{"arg<|image_pad|>":"val"}"#),
+    ] {
+        let bad_err = driver
+            .session_start(
+                "bad-param-owner",
+                vec![
+                    text_message("user", "describe".into()),
+                    ChatMessage {
+                        role: "assistant".into(),
+                        content: String::new(),
+                        tool_calls: Some(vec![ToolCall {
+                            id: Some("call_bad_1".into()),
+                            name: "read_file".into(),
+                            arguments: bad_args.into(),
+                        }]),
+                        tool_call_id: None,
+                        is_error: None,
+                        reasoning_content: None,
+                        thinking_enabled: None,
+                        images: None,
+                        audio: None,
+                    },
+                ],
+                ChatConfig {
+                    max_new_tokens: Some(4),
+                    temperature: Some(0.0),
+                    reuse_cache: Some(true),
+                    ..Default::default()
+                },
+            )
+            .expect_err(&format!("{label} must be refused cleanly"));
+        assert!(
+            bad_err.reason.contains("tool parameter name")
+                && bad_err.reason.contains("<|image_pad|>"),
+            "{label}: unexpected refusal error: {}",
+            bad_err.reason
+        );
+    }
+    assert_eq!(driver.state.inner.vision.encoder_forward_calls(), 0);
 
     // Turn 1: start text-only coding-agent session under `salt-a`.
     let turn1 = driver
@@ -10522,9 +10564,10 @@ fn literal_image_pad_in_coding_agent_turn_never_poisons_cold_replay_or_vlm_turn(
     );
     assert_eq!(driver.state.inner.vision.encoder_forward_calls(), 0);
 
-    // Turn 3: real multimodal turn whose user prose also quotes literal `<|image_pad|>`.
-    // ViT must run cleanly and `decoder.history` must contain ONLY the exact expanded
-    // image placeholder count for the single real image (no extra spurious IMAGE_TOKEN_ID).
+    // Turn 3: real multimodal turn whose user prose AND tool argument value
+    // also quote literal `<|image_pad|>`. ViT must run cleanly and
+    // `decoder.history` must contain ONLY the exact expanded image placeholder
+    // count for the single real image (no extra spurious IMAGE_TOKEN_ID).
     let png = encode_solid_png(64, 64, [220, 30, 30]);
     let (_, planned_counts) = media::image_processor()
         .plan_grids_and_token_counts(&[png.as_slice()], 2)
@@ -10544,7 +10587,7 @@ fn literal_image_pad_in_coding_agent_turn_never_poisons_cold_replay_or_vlm_turn(
                     tool_calls: Some(vec![ToolCall {
                         id: Some("call_vlm_1".into()),
                         name: "inspect_crop".into(),
-                        arguments: r#"{"arg<|image_pad|":"val"}"#.into(),
+                        arguments: r#"{"needle":"<|image_pad|>"}"#.into(),
                     }]),
                     tool_call_id: None,
                     is_error: None,
@@ -10572,7 +10615,7 @@ fn literal_image_pad_in_coding_agent_turn_never_poisons_cold_replay_or_vlm_turn(
                 ..Default::default()
             },
         )
-        .expect("real VLM turn with literal <|image_pad|> and stem key must succeed");
+        .expect("real VLM turn with literal <|image_pad|> in prose and arg value must succeed");
     assert!(!vlm_turn.raw_text.is_empty() || vlm_turn.num_tokens > 0);
     assert_eq!(
         driver.state.inner.vision.encoder_forward_calls(),
@@ -10592,5 +10635,255 @@ fn literal_image_pad_in_coding_agent_turn_never_poisons_cold_replay_or_vlm_turn(
     assert_eq!(
         actual_image_pads, expected_image_pads,
         "real VLM history must contain ONLY the expanded placeholders for the 1 real image"
+    );
+}
+
+/// End-to-end regression for native `assistant` messages carrying attached
+/// images and inline Qwen `<|vision_start|><|image_pad|><|vision_end|>`
+/// wrappers across:
+/// - Turn 1 (`session_start` under `salt-a`): ViT runs once and `decoder.history`
+///   holds the exact planned expanded `IMAGE_TOKEN_ID` count;
+/// - Turn 2a (`session_continue` under `salt-a`): reuses live prefix
+///   (`cached_tokens > 0`, ViT stays at 1 call);
+/// - Turn 2b (`session_continue` under `salt-b`): forces cold multimodal replay
+///   (ViT runs a second time) and matches a completely cold `session_start`
+///   bit-for-bit.
+#[test]
+fn assistant_inline_image_session_live_reuse_and_cold_replay_parity() {
+    use mlx_core::engine::hybrid_scheduler::HybridSchedulerBackend;
+
+    let _host = memory::scoped_fixture_host();
+    let (dir, _mmproj, _cfg, mut inner) =
+        build_multimodal_inner_with_context("assistant-inline-image-replay", false, 512);
+
+    let mut vocab = serde_json::Map::new();
+    for i in 0..64u32 {
+        let tok = match i {
+            0 => "<|im_start|>".to_string(),
+            1 => "<|im_end|>".to_string(),
+            2 => "<eos>".to_string(),
+            3 => "user".to_string(),
+            4 => "assistant".to_string(),
+            5 => "describe".to_string(),
+            6 => "followup".to_string(),
+            7 => "<unk>".to_string(),
+            62 => "<|vision_start|>".to_string(),
+            63 => "<|vision_end|>".to_string(),
+            _ => format!("t{i}"),
+        };
+        vocab.insert(tok, serde_json::json!(i));
+    }
+    vocab.insert("<|image_pad|>".to_string(), serde_json::json!(248056u32));
+    let added = serde_json::json!([
+        {"id": 0, "content": "<|im_start|>", "single_word": false, "lstrip": false, "rstrip": false, "normalized": false, "special": true},
+        {"id": 1, "content": "<|im_end|>", "single_word": false, "lstrip": false, "rstrip": false, "normalized": false, "special": true},
+        {"id": 62, "content": "<|vision_start|>", "single_word": false, "lstrip": false, "rstrip": false, "normalized": false, "special": true},
+        {"id": 63, "content": "<|vision_end|>", "single_word": false, "lstrip": false, "rstrip": false, "normalized": false, "special": true},
+        {"id": 248056, "content": "<|image_pad|>", "single_word": false, "lstrip": false, "rstrip": false, "normalized": false, "special": true}
+    ]);
+    let tokenizer_json = serde_json::json!({
+        "version": "1.0",
+        "truncation": null,
+        "padding": null,
+        "added_tokens": added,
+        "normalizer": null,
+        "pre_tokenizer": {"type": "WhitespaceSplit"},
+        "post_processor": null,
+        "decoder": {"type": "WordPiece", "prefix": "##", "cleanup": false},
+        "model": {
+            "type": "WordLevel",
+            "vocab": vocab,
+            "unk_token": "<unk>"
+        }
+    });
+    let template = concat!(
+        "{% for message in messages %}",
+        "<|im_start|> {{ message.role }} ",
+        "{% if message.content is string %}{{ message.content }}",
+        "{% else %}{% for item in message.content %}",
+        "{% if item.type == 'image' %}<|vision_start|> <|image_pad|> <|vision_end|> ",
+        "{% else %}{{ item.text }} {% endif %}",
+        "{% endfor %}{% endif %}",
+        " <|im_end|> {% endfor %}",
+        "{% if add_generation_prompt %}<|im_start|> assistant {% endif %}",
+    );
+    fs::write(
+        dir.0.join("tokenizer_config.json"),
+        serde_json::to_vec(&serde_json::json!({"chat_template": template})).unwrap(),
+    )
+    .unwrap();
+    let tok_path = dir.0.join("tokenizer.json");
+    fs::write(&tok_path, serde_json::to_vec(&tokenizer_json).unwrap()).unwrap();
+    let tok = Arc::new(Qwen3Tokenizer::load_from_file_sync(tok_path.to_str().unwrap()).unwrap());
+    inner.tokenizer = tok;
+
+    let red_png = encode_solid_png(64, 64, [220, 30, 30]);
+    let (_, planned_counts) = media::image_processor()
+        .plan_grids_and_token_counts(&[red_png.as_slice()], 2)
+        .unwrap();
+    assert_eq!(planned_counts.len(), 1);
+    let expected_image_pads = planned_counts[0];
+    assert!(expected_image_pads > 0);
+
+    let make_turn1_msgs = || {
+        vec![
+            text_message("user", "describe".into()),
+            ChatMessage {
+                role: "assistant".into(),
+                content: "describe <|vision_start|><|image_pad|><|vision_end|> followup".into(),
+                tool_calls: None,
+                tool_call_id: None,
+                is_error: None,
+                reasoning_content: None,
+                thinking_enabled: None,
+                images: Some(vec![napi::bindgen_prelude::Uint8Array::new(
+                    red_png.clone(),
+                )]),
+                audio: None,
+            },
+            text_message("user", "followup".into()),
+        ]
+    };
+
+    let mut driver = MultimodalDriver::new(inner);
+
+    // Turn 1: `session_start` under `salt-a`.
+    let turn1 = driver
+        .session_start(
+            "asst-img-owner",
+            make_turn1_msgs(),
+            ChatConfig {
+                max_new_tokens: Some(4),
+                temperature: Some(0.0),
+                reuse_cache: Some(true),
+                cache_salt: Some("salt-a".to_string()),
+                ..Default::default()
+            },
+        )
+        .expect("Turn 1 with assistant inline image must succeed");
+    assert_eq!(
+        driver.state.inner.vision.encoder_forward_calls(),
+        1,
+        "Turn 1 must encode the assistant image through ViT exactly once"
+    );
+    let seq1 = driver.state.owner_sequences["asst-img-owner"];
+    driver.state.inner.activate_paged_seq(seq1).unwrap();
+    let turn1_image_pads = driver
+        .state
+        .inner
+        .decoder
+        .history
+        .iter()
+        .filter(|&&id| id == IMAGE_TOKEN_ID as u32)
+        .count();
+    assert_eq!(
+        turn1_image_pads, expected_image_pads,
+        "Turn 1 decoder.history must contain exact planned expanded image placeholder count"
+    );
+
+    let make_turn2_msgs = || {
+        let mut msgs = make_turn1_msgs();
+        msgs.push(text_message("assistant", turn1.text.clone()));
+        msgs.push(text_message("user", "followup".into()));
+        msgs
+    };
+
+    // Turn 2a: `session_continue` under `salt-a` reuses live prefix without re-running ViT.
+    let turn2a = driver
+        .session_continue(
+            "asst-img-owner",
+            make_turn2_msgs(),
+            ChatConfig {
+                max_new_tokens: Some(4),
+                temperature: Some(0.0),
+                reuse_cache: Some(true),
+                cache_salt: Some("salt-a".to_string()),
+                ..Default::default()
+            },
+        )
+        .expect("Turn 2a live continuation with assistant inline image must succeed");
+    assert!(
+        turn2a.cached_tokens > 0,
+        "Turn 2a under same salt must reuse live prefix (cached_tokens={})",
+        turn2a.cached_tokens
+    );
+    assert_eq!(
+        driver.state.inner.vision.encoder_forward_calls(),
+        1,
+        "Turn 2a live continuation must NOT re-run ViT"
+    );
+
+    // Turn 2b: `session_continue` under `salt-b` forces cold multimodal replay
+    // (re-runs ViT cleanly) and matches a completely cold `session_start` bit-for-bit.
+    let turn2b = driver
+        .session_continue(
+            "asst-img-owner",
+            make_turn2_msgs(),
+            ChatConfig {
+                max_new_tokens: Some(4),
+                temperature: Some(0.0),
+                reuse_cache: Some(true),
+                cache_salt: Some("salt-b".to_string()),
+                ..Default::default()
+            },
+        )
+        .expect("Turn 2b cold multimodal replay under salt-b must succeed");
+    assert_eq!(
+        turn2b.cached_tokens, 0,
+        "salt-b change must force a full cold multimodal replay"
+    );
+    assert_eq!(
+        driver.state.inner.vision.encoder_forward_calls(),
+        2,
+        "Turn 2b cold replay under salt-b must re-run ViT"
+    );
+    let seq2b = driver.state.owner_sequences["asst-img-owner"];
+    driver.state.inner.activate_paged_seq(seq2b).unwrap();
+    let turn2b_history = driver.state.inner.decoder.history.clone();
+    assert_eq!(
+        turn2b_history
+            .iter()
+            .filter(|&&id| id == IMAGE_TOKEN_ID as u32)
+            .count(),
+        expected_image_pads,
+        "Turn 2b cold replay history must keep exact planned image placeholder count"
+    );
+
+    let cold_ref = driver
+        .session_start(
+            "asst-img-cold-ref",
+            make_turn2_msgs(),
+            ChatConfig {
+                max_new_tokens: Some(4),
+                temperature: Some(0.0),
+                reuse_cache: Some(true),
+                cache_salt: Some("salt-c".to_string()),
+                ..Default::default()
+            },
+        )
+        .expect("completely cold reference session_start must succeed");
+    assert_eq!(
+        cold_ref.cached_tokens, 0,
+        "fresh owner + salt-c reference must be completely cold"
+    );
+    assert_eq!(
+        driver.state.inner.vision.encoder_forward_calls(),
+        3,
+        "completely cold reference must encode through ViT independently"
+    );
+    let seq_cold = driver.state.owner_sequences["asst-img-cold-ref"];
+    driver.state.inner.activate_paged_seq(seq_cold).unwrap();
+    let cold_history = driver.state.inner.decoder.history.clone();
+    assert_eq!(
+        turn2b.raw_text, cold_ref.raw_text,
+        "Turn 2b cold replay raw_text must match completely cold session_start bit-for-bit"
+    );
+    assert_eq!(
+        turn2b.text, cold_ref.text,
+        "Turn 2b cold replay text must match completely cold session_start bit-for-bit"
+    );
+    assert_eq!(
+        turn2b_history, cold_history,
+        "Turn 2b cold replay token history must match completely cold session_start bit-for-bit"
     );
 }
