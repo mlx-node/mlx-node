@@ -1,12 +1,12 @@
 /**
  * The application menu's custom File and View contents, as pure decisions.
  *
- * File: `{ label: 'File', submenu: [{ role: 'close' }] }` rather than Electron's
- * built-in `fileMenu` role, because `fileMenu` expands to `quit` on non-macOS
- * instead of `close`. On macOS `{ role: 'close' }` provides `File -> Close
- * Window` (`⌘W`), which fires the window's `close` handler (hiding it to the
- * tray or Dock) while Peek's `<webview>` `before-input-event` and `WebPane`
- * `onKeyDown` still consume `⌘W` first when Peek is focused.
+ * File: `{ label: 'File', submenu: [{ label: 'Close Window', accelerator: 'CmdOrCtrl+W', click }] }`
+ * rather than Electron's built-in `fileMenu` role (which expands to `quit` on non-macOS) or
+ * `{ role: 'close' }` (which ignores `click` and closes the whole window on `⌘W` whenever
+ * Peek's renderer chrome — such as `AgentBar`, `.agentShield`, or the tab strip — holds focus).
+ * Passing `onClose` lets MAIN inspect `event.triggeredByAccelerator` and ask the renderer
+ * whether Peek holds focus before closing the window.
  *
  * View: not the `viewMenu` role, because that role ALWAYS carries Reload and
  * Toggle Developer Tools, even in a signed production build, where a stray ⌘⌥I
@@ -19,9 +19,18 @@
  * gates: `Menu.buildFromTemplate` cannot resolve outside an Electron process.
  */
 
+export interface MenuClickEvent {
+  triggeredByAccelerator?: boolean;
+}
+
+export type MenuClick = (item: unknown, focusedWindow: unknown, event: MenuClickEvent) => void;
+
 export interface MenuEntry {
   role?: string;
   type?: string;
+  label?: string;
+  accelerator?: string;
+  click?: MenuClick;
 }
 
 export interface MenuTemplate {
@@ -32,10 +41,10 @@ export interface MenuTemplate {
 export type ViewMenuEntry = MenuEntry;
 export type ViewMenuTemplate = MenuTemplate;
 
-export function fileMenuTemplate(): MenuTemplate {
+export function fileMenuTemplate(onClose?: MenuClick): MenuTemplate {
   return {
     label: 'File',
-    submenu: [{ role: 'close' }],
+    submenu: [{ label: 'Close Window', accelerator: 'CmdOrCtrl+W', ...(onClose ? { click: onClose } : {}) }],
   };
 }
 

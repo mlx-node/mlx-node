@@ -8,7 +8,7 @@
 import { isAbsolute } from 'node:path';
 
 import { noBody } from '../../chat/route-input.js';
-import { isSafeFolderName, isValidSkillName, MAX_SKILLS_PER_PLAN } from '../../chat/user-skills/scanner.js';
+import { isInstallableSkillName, isSafeFolderName, MAX_SKILLS_PER_PLAN } from '../../chat/user-skills/scanner.js';
 import type { UserSkillsService } from '../../chat/user-skills/service.js';
 import {
   SKILL_REFUSAL_REASONS,
@@ -315,7 +315,7 @@ function parseInstallRequest(body: unknown): SkillInstallRequest {
         throw ApiError.badRequest('Field "overwriteNames" must contain only strings.');
       }
       const name = parseSkillName(item, 'Field');
-      if (!isValidSkillName(name)) {
+      if (!isInstallableSkillName(name)) {
         throw new ApiError('E_BAD_REQUEST', 'Invalid skill name.', SKILL_REFUSAL_REASONS.invalidSkill);
       }
       if (seen.has(name)) {

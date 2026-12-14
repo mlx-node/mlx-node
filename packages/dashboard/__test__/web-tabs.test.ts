@@ -4,19 +4,27 @@ import { readFileSync } from 'node:fs';
 
 import { afterEach, describe, expect, it } from 'vite-plus/test';
 
+import { BROWSER } from '../ui/src/lib/browser-strings.js';
+import { paneToggleTooltip, WEB } from '../ui/src/lib/web-strings.js';
 import {
   activateTab,
+  applyAgentTabMessage,
   closeTab,
+  dropAgentTabs,
   navigateTab,
+  onWebCommand,
   openEmptyTab,
   openLocalServer,
   openPreview,
   openWebView,
+  registerAgentFocus,
   reportTab,
   setPaneShown,
+  setScreenConversation,
   TAB_CAP,
   webPaneSnapshot,
 } from '../ui/src/lib/web-view.js';
+import { peekCommands } from '../ui/src/shell/web-pane.js';
 
 function closeAll(): void {
   for (const tab of webPaneSnapshot().tabs) closeTab(tab.id);
@@ -140,5 +148,192 @@ describe('web pane tabs', () => {
     navigateTab(id, 'https://github.com/');
     expect(kinds()).toEqual(['local', 'web']);
     expect(activeTab()?.id).not.toBe(id);
+  });
+
+  it('dropAgentTabs removes agent tabs, clears early state and active key guard, and preserves user tabs', () => {
+    const TICKET_A = 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa';
+    const TICKET_B = 'bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb';
+    const added: string[] = [];
+    const removed: string[] = [];
+    const prevWindow = globalThis.window;
+    const fakeWindow = {
+      postMessage: () => undefined,
+      addEventListener: (name: string) => added.push(name),
+      removeEventListener: (name: string) => removed.push(name),
+    };
+    (globalThis as unknown as { window: unknown }).window = fakeWindow;
+    try {
+      openWebView('https://github.com/');
+      const userId = webPaneSnapshot().active!;
+      applyAgentTabMessage({ type: 'open', ticket: TICKET_A, conv: 'conv-1', mode: 'work' });
+      // Stash an early message for a not-yet-opened ticket and arm keyGuard via focus.
+      applyAgentTabMessage({ type: 'front', ticket: TICKET_B, conv: 'conv-2' });
+      const unregister = registerAgentFocus(TICKET_A, { focus: () => true });
+      applyAgentTabMessage({ type: 'focus', ticket: TICKET_A, id: 'focus-1' });
+      expect(added).toEqual(['keydown', 'keypress', 'keyup', 'beforeinput']);
+
+      dropAgentTabs();
+      unregister();
+      expect(removed).toEqual(['keydown', 'keypress', 'keyup', 'beforeinput']);
+      expect(kinds()).toEqual(['web']);
+      expect(webPaneSnapshot().active).toBe(userId);
+      expect(webPaneSnapshot().agents).toEqual({});
+
+      // Because early messages were cleared, opening TICKET_B later does not auto-front even on its screen conversation.
+      setScreenConversation('conv-2');
+      setPaneShown(false);
+      applyAgentTabMessage({ type: 'open', ticket: TICKET_B, conv: 'conv-2', mode: 'chat' });
+      expect(webPaneSnapshot().shown).toBe(false);
+      dropAgentTabs();
+      setScreenConversation(null);
+      expect(kinds()).toEqual(['web']);
+    } finally {
+      (globalThis as unknown as { window: unknown }).window = prevWindow;
+    }
+  });
+
+  it('paneToggleTooltip reflects shown state and platform keys', () => {
+    expect(paneToggleTooltip(false, true)).toBe('Show Peek (⌥⌘B)');
+    expect(paneToggleTooltip(true, true)).toBe('Hide Peek (⌥⌘B)');
+    expect(paneToggleTooltip(false, false)).toBe('Show Peek (Ctrl+Alt+B)');
+    expect(paneToggleTooltip(true, false)).toBe('Hide Peek (Ctrl+Alt+B)');
+  });
+
+  it('peekCommands builds reactive Peek and agent browser commands', () => {
+    const TICKET = 'cccccccccccccccccccccccccccccccc';
+    // With empty pane, offers toggle (Show) + new-tab only.
+    const empty = peekCommands({ pane: webPaneSnapshot(), waiting: new Set(), screen: null, mac: true });
+    expect(empty.map((c) => c.id)).toEqual(['peek:toggle', 'peek:new-tab']);
+    expect(empty[0]!.label).toBe(WEB.pane.show);
+    expect(empty[0]!.shortcut).toBe('⌥ ⌘ B');
+
+    // Non-mac shortcuts and close-tab when shown with an active tab.
+    openWebView('https://example.com/');
+    const withWeb = peekCommands({ pane: webPaneSnapshot(), waiting: new Set(), screen: null, mac: false });
+    expect(withWeb.map((c) => c.id)).toEqual(['peek:toggle', 'peek:new-tab', 'peek:close-tab']);
+    expect(withWeb[0]!.label).toBe(WEB.pane.hide);
+    expect(withWeb[0]!.shortcut).toBe('Ctrl Alt B');
+    expect(withWeb[2]!.shortcut).toBe('Ctrl W');
+
+    // Screen conversation has a driving agent tab not currently active -> show + take-over + stop.
+    applyAgentTabMessage({ type: 'open', ticket: TICKET, conv: 'conv-a', mode: 'work' });
+    const driving = peekCommands({ pane: webPaneSnapshot(), waiting: new Set(), screen: 'conv-a', mac: true });
+    expect(driving.map((c) => c.id)).toEqual([
+      'peek:toggle',
+      'peek:new-tab',
+      'peek:close-tab',
+      'peek:agent-show',
+      'peek:agent-take',
+      'peek:agent-stop',
+    ]);
+    expect(driving.find((c) => c.id === 'peek:agent-take')?.label).toBe(BROWSER.commands.takeOver);
+
+    // Waiting conversation (`asking`): no take-over, still offers show + stop.
+    const asking = peekCommands({
+      pane: webPaneSnapshot(),
+      waiting: new Set(['conv-a']),
+      screen: 'conv-a',
+      mac: true,
+    });
+    expect(asking.map((c) => c.id)).toEqual([
+      'peek:toggle',
+      'peek:new-tab',
+      'peek:close-tab',
+      'peek:agent-show',
+      'peek:agent-stop',
+    ]);
+
+    // User took over and agent tab is active -> no agent-show, offers hand-back + stop.
+    const agentTab = webPaneSnapshot().tabs.find((t) => t.kind === 'agent')!;
+    activateTab(agentTab.id);
+    applyAgentTabMessage({
+      type: 'state',
+      ticket: TICKET,
+      state: 'user',
+      action: null,
+      busy: false,
+      outcome: null,
+    });
+    const taken = peekCommands({ pane: webPaneSnapshot(), waiting: new Set(), screen: 'conv-a', mac: true });
+    expect(taken.map((c) => c.id)).toEqual([
+      'peek:toggle',
+      'peek:new-tab',
+      'peek:close-tab',
+      'peek:agent-take',
+      'peek:agent-stop',
+    ]);
+    expect(taken.find((c) => c.id === 'peek:agent-take')?.label).toBe(BROWSER.commands.handBack);
+
+    // Stopped -> neither take-over nor stop.
+    applyAgentTabMessage({
+      type: 'state',
+      ticket: TICKET,
+      state: 'stopped',
+      action: null,
+      busy: false,
+      outcome: null,
+    });
+    const stopped = peekCommands({ pane: webPaneSnapshot(), waiting: new Set(), screen: 'conv-a', mac: true });
+    expect(stopped.map((c) => c.id)).toEqual(['peek:toggle', 'peek:new-tab', 'peek:close-tab']);
+    dropAgentTabs();
+  });
+
+  it('wires data-shown, data-active-tab, and remote-control agent tab cleanup in web-pane.tsx', () => {
+    const pane = readFileSync(new URL('../ui/src/shell/web-pane.tsx', import.meta.url), 'utf8');
+    expect(pane).toContain("data-shown={shown ? '' : undefined}");
+    expect(pane).toContain('data-active-tab={shown && pane.active !== null ? String(pane.active) : undefined}');
+    expect(pane).toContain("if (command === 'close' && tabId !== undefined)");
+    expect(pane).toContain("useRemoteSnapshot()?.active?.mode === 'remote-control'");
+    expect(pane).toContain('if (isRemoteControl) dropAgentTabs();');
+  });
+
+  it('onWebCommand forwards bound tabId so a close closes the queried user tab even if an agent tab comes to the front', () => {
+    const TICKET = 'cccccccccccccccccccccccccccccccc';
+    const listeners: Array<(event: MessageEvent) => void> = [];
+    const prevWindow = globalThis.window;
+    const fakeWindow = {
+      postMessage: () => undefined,
+      addEventListener: (name: string, fn: (event: MessageEvent) => void) => {
+        if (name === 'message') listeners.push(fn);
+      },
+      removeEventListener: (name: string, fn: (event: MessageEvent) => void) => {
+        if (name === 'message') {
+          const at = listeners.indexOf(fn);
+          if (at !== -1) listeners.splice(at, 1);
+        }
+      },
+    };
+    Object.defineProperty(globalThis, 'window', { value: fakeWindow, configurable: true, writable: true });
+    const received: Array<{ command: string; tabId?: number }> = [];
+    const off = onWebCommand((command, tabId) => {
+      received.push({ command, tabId });
+      if (command === 'close' && tabId !== undefined && webPaneSnapshot().shown) closeTab(tabId);
+    });
+    try {
+      setScreenConversation('conv-race');
+      openWebView('https://docs.example/');
+      const userTabId = webPaneSnapshot().active!;
+      // An agent tab surfaces to the front before the close message bound to `userTabId` runs.
+      applyAgentTabMessage({ type: 'open', ticket: TICKET, conv: 'conv-race', mode: 'work' });
+      const agentTab = webPaneSnapshot().tabs.find((t) => t.kind === 'agent')!;
+      activateTab(agentTab.id);
+      expect(webPaneSnapshot().active).toBe(agentTab.id);
+
+      for (const listener of listeners) {
+        listener({
+          source: fakeWindow,
+          data: { type: 'mlx:web-command', command: 'close', tabId: userTabId },
+        } as unknown as MessageEvent);
+      }
+
+      expect(received).toEqual([{ command: 'close', tabId: userTabId }]);
+      expect(webPaneSnapshot().tabs.map((t) => t.id)).toEqual([agentTab.id]);
+      expect(webPaneSnapshot().active).toBe(agentTab.id);
+    } finally {
+      dropAgentTabs();
+      setScreenConversation(null);
+      off();
+      Object.defineProperty(globalThis, 'window', { value: prevWindow, configurable: true, writable: true });
+    }
   });
 });

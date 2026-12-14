@@ -100,6 +100,12 @@ export interface AgentLoginsDeps {
    * page names the switch, while the model reads `onepassword_refused` as for any refusal.
    */
   ended?: (sessionId: string, end: LoginEnd) => void;
+  /**
+   * The origin of the conversation's active agent tab in Peek (`BrowserService.pageOrigin`), or null when none is open.
+   * When no eligible user Peek login form matches and the conversation's agent tab is on a matching site, `fill_login`
+   * refuses with `agent_tab_not_supported` instead of reporting `no_sign_in_page`.
+   */
+  agentTabOrigin?: (sessionId: string) => string | null;
   now?: () => number;
 }
 
@@ -222,6 +228,7 @@ export class AgentLogins implements LoginsSource {
   readonly #peerLed: AgentLoginsDeps['peerLed'];
   readonly #stops: AgentLoginsDeps['stops'];
   readonly #ended: AgentLoginsDeps['ended'];
+  readonly #agentTabOrigin: AgentLoginsDeps['agentTabOrigin'];
   readonly #now: () => number;
   #agents = false;
   #hooks: LoginsHooks = { servedChanged: () => {} };
@@ -237,6 +244,7 @@ export class AgentLogins implements LoginsSource {
     this.#peerLed = deps.peerLed;
     this.#stops = deps.stops;
     this.#ended = deps.ended;
+    this.#agentTabOrigin = deps.agentTabOrigin;
     this.#now = deps.now ?? Date.now;
     this.#broker = new LoginBroker({
       dir: deps.brokerDir,
@@ -340,7 +348,13 @@ export class AgentLogins implements LoginsSource {
         return this.#peekFill(peek, login, code, 'code', owner, call, code.until, sessionId);
       }
       const place = loginPlace(targets, login);
-      if (typeof place === 'string') return loginsFailure(place);
+      if (typeof place === 'string') {
+        const agentOrigin = this.#agentTabOrigin?.(sessionId) ?? null;
+        if (agentOrigin !== null && siteVerdict(login.websites, agentOrigin) === 'match') {
+          return loginsFailure('agent_tab_not_supported');
+        }
+        return loginsFailure(place);
+      }
       const answer = await ask(
         session,
         {

@@ -2,11 +2,20 @@
  * @vitest-environment happy-dom
  */
 
-import { createElement } from 'react';
+import { MotionGlobalConfig } from 'motion/react';
+import { act, createElement, useState } from 'react';
+import { MemoryRouter, useLocation } from 'react-router-dom';
 import { afterEach, describe, expect, it, vi } from 'vite-plus/test';
 
+MotionGlobalConfig.skipAnimations = true;
+
+import { BROWSER } from '../ui/src/lib/browser-strings.js';
 import { hasInsetTrafficLights, isMacPlatform, type PlatformNavigator } from '../ui/src/lib/platform.js';
+import { WEB } from '../ui/src/lib/web-strings.js';
+import type { AgentLive, AgentTab } from '../ui/src/lib/web-view.js';
+import { AgentBar, PeekLiveDot } from '../ui/src/shell/agent-bar.js';
 import { TitleBar } from '../ui/src/shell/title-bar.js';
+import { TabPage } from '../ui/src/shell/web-page.js';
 import { WindowDragStrip } from '../ui/src/shell/window-chrome.js';
 import { cssRules, cssValue } from './helpers/css-rules.js';
 import { mount, unmountAll } from './helpers/mount.js';
@@ -185,5 +194,178 @@ describe('app-shell titlebar and drag strip CSS rules', () => {
 
     expect(cssValue(rules, '.dragStrip[data-inset-lights]', 'padding-left')).toBe('78px');
     expect(cssValue(rules, '.dragStrip[data-inset-lights]', '-webkit-app-region')).toBe('drag');
+  });
+});
+
+describe('AgentBar and PeekLiveDot', () => {
+  const LIVE: AgentLive = {
+    state: 'driving',
+    action: { verb: 'open', target: 'example.com' },
+    busy: true,
+    outcome: null,
+    blocked: null,
+    nudge: 0,
+    crash: 0,
+  };
+
+  it('PeekLiveDot shows success dot for driving and warning dot for asking', () => {
+    const driving = mount(createElement(PeekLiveDot));
+    const drivingDot = driving.querySelector('[data-tone]')!;
+    expect(drivingDot.getAttribute('data-tone')).toBe('success');
+    expect(drivingDot.getAttribute('aria-label')).toBe(BROWSER.titleDot);
+
+    const asking = mount(createElement(PeekLiveDot, { view: 'asking' }));
+    const askingDot = asking.querySelector('[data-tone]')!;
+    expect(askingDot.getAttribute('data-tone')).toBe('warning');
+    expect(askingDot.getAttribute('aria-label')).toBe(BROWSER.titleDotAsking);
+  });
+
+  it('AgentBar renders Go to chat when onOpenChat is given and rescues focus when folding to idle', () => {
+    const onOpenChat = vi.fn();
+    const onFoldFocus = vi.fn();
+    const container = mount(
+      createElement(AgentBar, {
+        view: 'asking',
+        live: LIVE,
+        nudge: 0,
+        onTakeOver: () => undefined,
+        onHandBack: () => undefined,
+        onStop: () => undefined,
+        onOpenChat,
+        onFoldFocus,
+      }),
+    );
+    const chatButton = container.querySelector<HTMLButtonElement>('[data-agent-control="chat"]')!;
+    expect(chatButton).not.toBeNull();
+    expect(chatButton.textContent).toBe(BROWSER.bar.goToChat);
+    act(() => chatButton.click());
+    expect(onOpenChat).toHaveBeenCalledTimes(1);
+
+    // Without onOpenChat, Go to chat is omitted (WhatsNew demo compatibility).
+    const plain = mount(
+      createElement(AgentBar, {
+        view: 'asking',
+        live: LIVE,
+        nudge: 0,
+        onTakeOver: () => undefined,
+        onHandBack: () => undefined,
+        onStop: () => undefined,
+      }),
+    );
+    expect(plain.querySelector('[data-agent-control="chat"]')).toBeNull();
+
+    // Focus inside the bar moves via onFoldFocus when view flips to idle.
+    let setView: ((view: 'driving' | 'idle') => void) | undefined;
+    function Switchable() {
+      const [view, update] = useState<'driving' | 'idle'>('driving');
+      setView = update;
+      return createElement(AgentBar, {
+        view,
+        live: LIVE,
+        nudge: 0,
+        onTakeOver: () => undefined,
+        onHandBack: () => undefined,
+        onStop: () => undefined,
+        onFoldFocus,
+      });
+    }
+    const barHost = mount(createElement(Switchable));
+    const takeButton = barHost.querySelector<HTMLButtonElement>('[data-agent-control="take"]')!;
+    act(() => takeButton.focus());
+    expect(document.activeElement).toBe(takeButton);
+    act(() => setView!('idle'));
+    expect(onFoldFocus).toHaveBeenCalledTimes(1);
+
+    // Folding when focus is outside the bar must not call onFoldFocus.
+    act(() => setView!('driving'));
+    const outside = document.createElement('button');
+    document.body.appendChild(outside);
+    act(() => outside.focus());
+    act(() => setView!('idle'));
+    expect(onFoldFocus).toHaveBeenCalledTimes(1);
+    outside.remove();
+  });
+});
+
+describe('TabPage agent UX fixes', () => {
+  const AGENT_TAB: AgentTab = {
+    id: 42,
+    kind: 'agent',
+    src: 'about:blank',
+    mount: 0,
+    ticket: 'eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee',
+    conv: 'conv-agent-1',
+    mode: 'work',
+  };
+  const DRIVING: AgentLive = {
+    state: 'driving',
+    action: { verb: 'open', target: 'example.com' },
+    busy: true,
+    outcome: null,
+    blocked: null,
+    nudge: 0,
+    crash: 0,
+  };
+
+  it('disables Copy link and Open in Browser on about:blank, guards crashed Reload while locked, and jumps to chat on asking shield click', () => {
+    let currentPath = '';
+    function Spy() {
+      const loc = useLocation();
+      currentPath = `${loc.pathname}${loc.search}`;
+      return null;
+    }
+    const container = mount(
+      createElement(
+        MemoryRouter,
+        { initialEntries: ['/engine'] },
+        createElement(Spy),
+        createElement(TabPage, {
+          tab: AGENT_TAB,
+          active: true,
+          focusSerial: null,
+          register: () => undefined,
+          agent: { ...DRIVING, crash: 1 },
+          waiting: true,
+        }),
+      ),
+    );
+    // On about:blank, Copy link and Open in Browser are disabled.
+    const copy = container.querySelector<HTMLButtonElement>(`button[aria-label="${WEB.copyLink}"]`)!;
+    expect(copy.disabled).toBe(true);
+    const open = container.querySelector<HTMLButtonElement>('button[aria-label^="Open in "]')!;
+    expect(open.disabled).toBe(true);
+
+    // While locked (asking) on a crashed page, Reload button is hidden while Close tab remains.
+    expect(container.textContent).toContain(WEB.crashedTitle);
+    const reload = [...container.querySelectorAll('button')].find((b) => b.textContent === WEB.reloadPage);
+    expect(reload).toBeUndefined();
+    const closeBtn = [...container.querySelectorAll('button')].find((b) => b.textContent === WEB.pane.closeTab);
+    expect(closeBtn).not.toBeUndefined();
+
+    // Clicking the asking shield off the tab's conversation navigates to its chat.
+    const shield = container.querySelector<HTMLElement>('[class*="agentShield"]')!;
+    expect(shield).not.toBeNull();
+    act(() => {
+      shield.dispatchEvent(new PointerEvent('pointerdown', { bubbles: true, cancelable: true }));
+    });
+    expect(currentPath).toBe('/chat?c=conv-agent-1');
+
+    // When unlocked (stopped) on a crashed page, Reload button is shown.
+    const unlocked = mount(
+      createElement(
+        MemoryRouter,
+        { initialEntries: ['/chat?c=conv-agent-1'] },
+        createElement(TabPage, {
+          tab: AGENT_TAB,
+          active: true,
+          focusSerial: null,
+          register: () => undefined,
+          agent: { ...DRIVING, state: 'stopped', crash: 1 },
+          waiting: false,
+        }),
+      ),
+    );
+    const unlockedReload = [...unlocked.querySelectorAll('button')].find((b) => b.textContent === WEB.reloadPage);
+    expect(unlockedReload).not.toBeUndefined();
   });
 });

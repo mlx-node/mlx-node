@@ -80,11 +80,12 @@ import {
 } from '../acp/messages.js';
 import { AgentProcess, spawnAgent, type AgentExit, type SpawnAgent } from '../acp/process.js';
 import type { AttachmentInput } from '../attachment-rule.js';
-import { callSignature } from '../browser-host/broker.js';
+import { callSignature, type BrowserGrant } from '../browser-host/broker.js';
 import { ledgerAdds, type LedgerAdd } from '../browser-host/format.js';
 import type { BrowserSource } from '../browser-host/service.js';
 import type { BrowserCall } from '../browser/args.js';
 import type { RefSeen } from '../browser/main-wire.js';
+import { TAB_CLOSED_REASON } from '../browser/result-text.js';
 import {
   allowedCommands,
   checkCommand,
@@ -109,7 +110,7 @@ import {
 import type { ProviderSource } from '../providers/source.js';
 import type { ProviderId } from '../providers/types.js';
 import { needleList } from '../redact.js';
-import { BROWSER_SKILL_FILE, HELP_SKILL_BUNDLE, HELP_SKILL_FILE } from '../skills/manifest.js';
+import { BROWSER_SKILL_BUNDLE, BROWSER_SKILL_FILE, HELP_SKILL_BUNDLE, HELP_SKILL_FILE } from '../skills/manifest.js';
 import { stepLevel } from '../thinking-levels.js';
 import { EFFORT_CONFIG_ID, modelThinking } from '../thinking.js';
 import {
@@ -445,8 +446,8 @@ export interface RewindInput {
  * exited before its reply. `failed`: the agent could not be started or loaded (`failure`).
  */
 export type RewindHostEnd =
-  | { outcome: 'done'; restored: number }
-  | { outcome: 'partial'; restored: number; failed: string[] }
+  | { outcome: 'done'; restored: number; browserCloseFailed?: true }
+  | { outcome: 'partial'; restored: number; failed: string[]; browserCloseFailed?: true }
   | { outcome: 'changed' | 'tasks' | 'refused' | 'stopped' }
   | { outcome: 'failed'; failure: ChatFailureCode };
 
@@ -706,6 +707,8 @@ export interface AgentHostListener {
   onCommands?(sessionId: string, commands: CommandView[] | null): void;
   /** A fork whose reply came after its soft deadline made `copyId` of `sessionId`. */
   onForkLanded?(sessionId: string, copyId: string): void;
+  /** A fork whose reply missed its soft deadline later settled without producing a copy (error or exit). */
+  onForkFailed?(sessionId: string): void;
   /**
    * Work: Auto or Bypass allows this call. The history line is written before the agent gets the answer; false (not
    * written) asks the mode again, and the request is decided under it.
@@ -806,8 +809,12 @@ export interface McpClosed {
   outcome: Extract<PermissionMark, { kind: 'mcp' }>['outcome'];
 }
 
-/** Who a request is answered for: the typed turn, a live workflow run, or the wake turn. */
-type Owner = { kind: 'turn'; turn: TurnRecord } | { kind: 'run'; runId: string } | { kind: 'wake'; wake: WakeRecord };
+/** Who a request is answered for: the typed turn, a live workflow run, the wake turn, or a live standalone helper. */
+type Owner =
+  | { kind: 'turn'; turn: TurnRecord }
+  | { kind: 'run'; runId: string }
+  | { kind: 'wake'; wake: WakeRecord }
+  | { kind: 'helper'; childId: string };
 
 interface OpenInteraction {
   interaction: Interaction;
@@ -994,6 +1001,18 @@ interface BrowserOwnerState {
   origins: Map<string, 'allow' | 'deny'>;
   /** The agent-bar Stop or the tab's close hit the owner: its browser requests are refused, with no card. */
   stopped: boolean;
+  /** Optional broker stop reason (e.g. `TAB_CLOSED_REASON`), propagated to live and newly-spawned helpers. */
+  stopReason?: string | null;
+}
+
+/** Standalone (non-workflow) helper ownership record: its spawning turn/wake (null for scheduled runs) and stop state. */
+interface HelperOwnerRecord {
+  childId: string;
+  turn: TurnRecord | null;
+  wake: WakeRecord | null;
+  cancelled: boolean;
+  /** True only when `browserOwners`/broker stop came solely from inheriting a parent turn/wake stop, never an explicit agent-bar Stop. */
+  inheritedParentStop?: boolean;
 }
 
 /** A browser card: the call it covers, the owner id its grant names, and the site it covers. */
@@ -1073,10 +1092,25 @@ interface HostSession {
   mailRead: boolean;
   /** The session was started or loaded with `mlx_browser`. */
   browser: boolean;
+  /** Whether the session's `mlx_browser` was started with image capability (`MLX_BROWSER_IMAGES`). */
+  browserImages: boolean;
+  /**
+   * The session's current model differs in vision capability from `browserImages`: needs a soft idle restart once no
+   * workflow waits to resume and no schedule is active (never sets hard `this.stale`).
+   */
+  browserImagesStale: boolean;
   /** The key of this session's `mlx_browser`; revoked when the session goes, loads again, or the agent exits. */
   browserKey: string | null;
   /** Per owner id, until the owner ends: browser calls decided (Chat's cap) and the sites the user answered. */
   browserOwners: Map<string, BrowserOwnerState>;
+  /** Standalone (non-workflow) helpers tracked as owners, keyed by child session id, until they settle. */
+  helperOwners: Map<string, HelperOwnerRecord>;
+  /** Work: in-flight `stopSubagent` calls per helper attempt (`subagentId`), coalesced so overlapping Stops send one RPC. */
+  stoppingHelpers: Map<string, Promise<SubagentStop>>;
+  /** Count of in-flight `setModel` RPC sequences (`session/set_model` + `_x.ai/session/info`): holds off idle/soft-stale retirement. */
+  switchingModel: number;
+  /** Work: in-flight `rewindPreview` callers (`ensureLoaded` + dry run), holding the process without setting `session.op`. */
+  previews: Set<OpRecord>;
   turn: TurnRecord | null;
   interactions: Map<string, OpenInteraction>;
   /** Work: providers whose key was already reported printed in this session. */
@@ -1313,6 +1347,8 @@ export class AgentHost {
   private readonly browserActCards = new WeakMap<Interaction, number | null>();
   /** Work: the open helper permission cards of a browser `open` or `type`; after a mail read only the user answers them. */
   private readonly helperBrowserMailCards = new WeakSet<PermissionInteraction>();
+  /** Work: open permission cards of `mlx_gmail` search/read calls that fell back from `workGmailAnswer`. */
+  private readonly gmailReadCards = new WeakSet<Interaction>();
   /** Work: the words a never-allow answer to an open command card would keep, as the command holds them. */
   private readonly neverOffers = new WeakMap<Interaction, NeverOffer>();
   /** Work: never-allow rule hits of each typed turn, wake turn or run so far. */
@@ -1729,36 +1765,68 @@ export class AgentHost {
     const running = this.running;
     const helper = session?.tracker.agent(childId) ?? null;
     if (session === undefined || running === null || !session.hot || helper === null) return 'not-live';
-    if (session.tracker.setHelperStopping(helper.childId, true)) this.activityNow(session);
-    let outcome: ReturnType<typeof readSubagentCancel> = null;
-    try {
-      outcome = readSubagentCancel(
-        await running.process.client.requestSoft(
-          '_x.ai/subagent/cancel',
-          { subagentId: helper.subagentId },
-          this.timings.subagentCancelMs,
-        ),
-      );
-    } catch {
-      outcome = null;
-    }
-    if (outcome === 'cancelled') {
-      if (this.sessions.get(sessionId) === session && session.tracker.stopTaken(helper.childId)) {
-        this.activityNow(session);
+    const key = helper.subagentId;
+    const active = session.stoppingHelpers.get(key);
+    if (active !== undefined) return active;
+    let done = false;
+    let work!: Promise<SubagentStop>;
+    work = (async (): Promise<SubagentStop> => {
+      try {
+        const alreadyTaken = session.tracker.isHelperStopTaken(helper.childId, helper.subagentId);
+        if (session.tracker.setHelperStopping(helper.childId, true, helper.subagentId)) this.activityNow(session);
+        if (helper.run === null && !alreadyTaken) {
+          this.closeOwned(session, (o) => o.kind === 'helper' && o.childId === helper.childId, 'cancelled');
+          this.opts.browser?.cancelCalls(session.browserKey, helperOwnerId(helper.childId), {
+            dropGrants: true,
+            pause: true,
+          });
+        }
+        let outcome: ReturnType<typeof readSubagentCancel> = null;
+        try {
+          outcome = readSubagentCancel(
+            await running.process.client.requestSoft(
+              '_x.ai/subagent/cancel',
+              { subagentId: helper.subagentId },
+              this.timings.subagentCancelMs,
+            ),
+          );
+        } catch {
+          outcome = null;
+        }
+        if (outcome === 'cancelled') {
+          if (
+            this.sessions.get(sessionId) === session &&
+            session.tracker.stopTaken(helper.childId, helper.subagentId)
+          ) {
+            this.activityNow(session);
+          }
+          return 'stopped';
+        }
+        const same = this.running === running && this.sessions.get(sessionId) === session;
+        if (outcome === 'already_finished' || outcome === 'not_found') {
+          if (same && session.tracker.dropHelper(helper.childId, helper.subagentId)) {
+            this.agentsSettled(session);
+            this.activityNow(session);
+            this.workChanged(session);
+          }
+          return 'not-live';
+        }
+        if (
+          same &&
+          !session.tracker.isHelperStopTaken(helper.childId, helper.subagentId) &&
+          session.tracker.setHelperStopping(helper.childId, false, helper.subagentId)
+        ) {
+          this.activityNow(session);
+          if (helper.run === null) this.opts.browser?.ownerResumes(session.browserKey, helperOwnerId(helper.childId));
+        }
+        return 'failed';
+      } finally {
+        done = true;
+        if (session.stoppingHelpers.get(key) === work) session.stoppingHelpers.delete(key);
       }
-      return 'stopped';
-    }
-    const same = this.running === running && this.sessions.get(sessionId) === session;
-    if (outcome === 'already_finished' || outcome === 'not_found') {
-      if (same && session.tracker.dropHelper(helper.childId, helper.subagentId)) {
-        this.agentsSettled(session);
-        this.activityNow(session);
-        this.workChanged(session);
-      }
-      return 'not-live';
-    }
-    if (same && session.tracker.setHelperStopping(helper.childId, false)) this.activityNow(session);
-    return 'failed';
+    })();
+    if (!done) session.stoppingHelpers.set(key, work);
+    return work;
   }
 
   /**
@@ -2014,6 +2082,8 @@ export class AgentHost {
     session.gmail = gmail !== null;
     session.gmailKey = gmail?.key ?? null;
     session.browser = browser !== null;
+    session.browserImages = browser !== null && browserImages;
+    session.browserImagesStale = false;
     session.browserKey = browser?.key ?? null;
     session.logins = logins !== null;
     this.setLoginKey(session, logins?.key ?? null);
@@ -2123,6 +2193,7 @@ export class AgentHost {
     wake.phase = 'cancelling';
     this.closeOwned(session, (o) => o.kind === 'wake', 'cancelled');
     this.opts.browser?.ownerEnded(session.browserKey, wake.turnId);
+    this.cancelSpawnedHelpers(session, wake.turnId, (entry) => entry.wake === wake);
     this.emitTurn(session);
     const running = this.running;
     if (running !== null) {
@@ -2170,8 +2241,12 @@ export class AgentHost {
       this.settleInteraction(session, interactionId, withNote, 'answered');
       return facts;
     }
-    if (optionId === REJECT_ONCE_OPTION_ID) this.recordDenied(session, open.owner);
     if (optionId !== REJECT_ONCE_OPTION_ID) {
+      if (this.gmailReadCards.has(open.interaction) && !this.markMailRead(session)) {
+        this.settleInteraction(session, interactionId, open.withdrawn, 'answered');
+        this.recordDenied(session, open.owner);
+        return null;
+      }
       if (this.helperWebCalls.has(open.interaction)) {
         if (session.ledgerDirty) this.saveLedger(session);
         if (session.gateFile !== null) {
@@ -2186,7 +2261,6 @@ export class AgentHost {
               ].slice(-GATE_GRANTS_MAX);
               if (!this.writeGate(session)) {
                 session.gateGrants = prevGrants;
-                this.recordDenied(session, open.owner);
                 const deny = open.interaction.options.some(
                   (o) => o.optionId === REJECT_ONCE_OPTION_ID && o.kind === 'reject_once',
                 );
@@ -2196,6 +2270,7 @@ export class AgentHost {
                   deny ? { outcome: { outcome: 'selected', optionId: REJECT_ONCE_OPTION_ID } } : open.withdrawn,
                   'answered',
                 );
+                this.recordDenied(session, open.owner);
                 return null;
               }
             }
@@ -2214,6 +2289,7 @@ export class AgentHost {
       this.callStarted(session, open.callSession, open.interaction.toolCallId, { changes: true, wide: true });
     }
     this.settleInteraction(session, interactionId, { outcome: { outcome: 'selected', optionId } }, 'answered');
+    if (optionId === REJECT_ONCE_OPTION_ID) this.recordDenied(session, open.owner);
     return null;
   }
 
@@ -2281,6 +2357,10 @@ export class AgentHost {
       this.replacedBrowser(session, interactionId, open, 'cancelled');
       return false;
     }
+    if (this.gmailReadCards.has(open.interaction) && !this.markMailRead(session)) {
+      this.settleInteraction(session, interactionId, open.withdrawn, 'cancelled');
+      return false;
+    }
     if (this.helperWebCalls.has(open.interaction)) {
       if (session.ledgerDirty) this.saveLedger(session);
       if (session.gateFile !== null && !existsSync(session.gateFile)) this.writeGate(session);
@@ -2304,8 +2384,8 @@ export class AgentHost {
     ) {
       return false;
     }
-    this.recordDenied(session, open.owner);
     this.settleInteraction(session, interactionId, open.withdrawn, 'cancelled');
+    this.recordDenied(session, open.owner);
     return true;
   }
 
@@ -2463,7 +2543,13 @@ export class AgentHost {
     const owner = this.loginOwner(session);
     if (owner === null || !this.asks(running.process, session, owner)) return 'closed';
     const record =
-      owner.kind === 'turn' ? owner.turn : owner.kind === 'wake' ? owner.wake : session.runs.get(owner.runId)!;
+      owner.kind === 'turn'
+        ? owner.turn
+        : owner.kind === 'wake'
+          ? owner.wake
+          : owner.kind === 'run'
+            ? session.runs.get(owner.runId)!
+            : session.helperOwners.get(owner.childId)!;
     const calls = (this.loginCalls.get(record) ?? 0) + 1;
     this.loginCalls.set(record, calls);
     if (calls > LOGIN_ASKS_PER_TURN_MAX) return 'too_many';
@@ -2528,7 +2614,9 @@ export class AgentHost {
         ? owner.kind === 'turn' && owner.turn === other.turn
         : other.kind === 'wake'
           ? owner.kind === 'wake' && owner.wake === other.wake
-          : owner.kind === 'run' && owner.runId === other.runId;
+          : other.kind === 'run'
+            ? owner.kind === 'run' && owner.runId === other.runId
+            : owner.kind === 'helper' && owner.childId === other.childId;
     let kept = session.loginStops.find((entry) => same(entry.owner));
     if (kept === undefined) {
       kept = { owner, stop: new AbortController() };
@@ -2807,7 +2895,7 @@ export class AgentHost {
     if (!isSuccess(result)) throw new AgentHostError('agent-protocol-error');
     this.recapDeleted(sessionId);
     this.drop(sessionId);
-    this.opts.browser?.closeTab(sessionId);
+    void this.opts.browser?.closeTab(sessionId);
     this.scheduleIdle();
   }
 
@@ -2815,7 +2903,7 @@ export class AgentHost {
   forgetSession(sessionId: string): void {
     this.recapDeleted(sessionId);
     this.drop(sessionId);
-    this.opts.browser?.closeTab(sessionId);
+    void this.opts.browser?.closeTab(sessionId);
   }
 
   /**
@@ -2853,17 +2941,34 @@ export class AgentHost {
     // The agent keeps or drops the level by the new model's list; its `config_option_update` says which.
     session.efforts = null;
     session.effort = null;
+    session.switchingModel += 1;
+    this.clearIdle();
+    this.syncMemoryGuardActive();
+    let switched = false;
     try {
-      await this.call(running, 'session/set_model', { sessionId, modelId }, ACP_TIMEOUTS['session/set_model']);
-    } catch (error) {
-      if (error instanceof AcpRpcError) throw new AgentHostError('model-unavailable');
-      throw error;
+      try {
+        await this.call(running, 'session/set_model', { sessionId, modelId }, ACP_TIMEOUTS['session/set_model']);
+      } catch (error) {
+        if (error instanceof AcpRpcError) throw new AgentHostError('model-unavailable');
+        throw error;
+      }
+      const info = readSessionInfo(
+        await this.call(running, '_x.ai/session/info', { sessionId }, ACP_TIMEOUTS['_x.ai/session/info']),
+      );
+      if (info?.model !== modelId) throw new AgentHostError('model-unavailable');
+      session.modelId = modelId;
+      switched = true;
+    } finally {
+      if (this.running === running) {
+        session.switchingModel = Math.max(0, session.switchingModel - 1);
+        if (!switched && session.switchingModel === 0) {
+          void this.syncBrowserImages(running, session, session.modelId);
+          this.idleStep();
+        }
+      }
     }
-    const info = readSessionInfo(
-      await this.call(running, '_x.ai/session/info', { sessionId }, ACP_TIMEOUTS['_x.ai/session/info']),
-    );
-    if (info?.model !== modelId) throw new AgentHostError('model-unavailable');
-    session.modelId = modelId;
+    await this.syncBrowserImages(running, session, modelId);
+    if (this.running === running && session.switchingModel === 0) this.idleStep();
   }
 
   /**
@@ -3054,6 +3159,7 @@ export class AgentHost {
     if (this.lostTasks()) throw new AgentHostError('engine-lost');
     const session = existing ?? this.register(sessionId, load.cwd ?? '', load.modelId, false);
     const caller: OpRecord = { kind: 'rewind', sent: false, stopping: false };
+    session.previews.add(caller);
     this.clearIdle();
     try {
       await this.prepared(load);
@@ -3081,6 +3187,7 @@ export class AgentHost {
       if (preview.error && preview.files.every((file) => file.state === 'clean')) return { refused: true };
       return { files: preview.files };
     } finally {
+      session.previews.delete(caller);
       this.idleStep();
     }
   }
@@ -3126,8 +3233,11 @@ export class AgentHost {
             (late) => {
               const landed = readForkResult(late);
               if (landed !== null && !this.closed) this.opts.listener?.onForkLanded?.(sessionId, landed.sessionId);
+              else if (!this.closed) this.opts.listener?.onForkFailed?.(sessionId);
             },
-            () => {},
+            () => {
+              if (!this.closed) this.opts.listener?.onForkFailed?.(sessionId);
+            },
           );
           throw new AgentHostError('agent-slow');
         }
@@ -3221,21 +3331,52 @@ export class AgentHost {
    * The agent-bar Stop or the tab's close stopped `owner`: each of its open browser cards closes (in Work also the
    * ordinary cards of the session's own browser requests), its request refused with the stop note and no grant (the
    * turn goes on and its cap hold ends), and until the owner ends its browser requests are refused the same way, with
-   * no card. A helper's ordinary card stays: its call answers `stopped` at the broker.
+   * no card. Live standalone helpers in this session are also marked stopped in the host and broker; an explicit Peek
+   * Stop (`reason === null`) additionally stops every other live actor (`session.turn`, `session.wake`, and live
+   * `session.runs`), while a tab close (`reason !== null`) stops `session.turn` / `session.wake` only when `owner` is
+   * a helper so an unrelated turn can re-snapshot on a new tab. A helper's ordinary card stays: its call answers
+   * `stopped` at the broker.
    */
-  browserStopped(key: string, owner: string): void {
+  browserStopped(key: string, owner: string, reason: string | null = null): void {
     const session = this.browserKeySession(key);
     if (session === null) return;
-    this.browserOwner(session, owner).stopped = true;
-    for (const [id, open] of session.interactions) {
-      const card = open.interaction;
-      if ((this.browserAsks.get(card)?.owner ?? this.ownBrowserCards.get(card)) !== owner) continue;
-      const canReject =
-        card.kind !== 'permission' ||
-        card.options.some((o) => o.optionId === REJECT_ONCE_OPTION_ID && o.kind === 'reject_once');
-      const answer = canReject ? noteAnswer(REJECT_ONCE_OPTION_ID, BROWSER_STOPPED_NOTE) : null;
-      this.settleInteraction(session, id, answer ?? open.withdrawn, 'cancelled');
-      if (answer !== null) this.opts.listener?.onWebDenied?.(session.id, BROWSER_STOPPED_NOTE);
+    const stopOwner = (target: string, notifyBroker: boolean): void => {
+      const state = this.browserOwner(session, target);
+      state.stopped = true;
+      state.stopReason = reason;
+      if (notifyBroker) this.opts.browser?.stopOwner?.(session.browserKey, target, reason);
+      for (const [id, open] of session.interactions) {
+        const card = open.interaction;
+        if ((this.browserAsks.get(card)?.owner ?? this.ownBrowserCards.get(card)) !== target) continue;
+        const canReject =
+          card.kind !== 'permission' ||
+          card.options.some((o) => o.optionId === REJECT_ONCE_OPTION_ID && o.kind === 'reject_once');
+        const answer = canReject ? noteAnswer(REJECT_ONCE_OPTION_ID, BROWSER_STOPPED_NOTE) : null;
+        this.settleInteraction(session, id, answer ?? open.withdrawn, 'cancelled');
+        if (answer !== null) this.opts.listener?.onWebDenied?.(session.id, BROWSER_STOPPED_NOTE);
+      }
+    };
+    stopOwner(owner, false);
+    for (const [childId, entry] of session.helperOwners) {
+      delete entry.inheritedParentStop;
+      const helperOwner = helperOwnerId(childId);
+      if (helperOwner === owner) continue;
+      stopOwner(helperOwner, true);
+    }
+    const peekStop = reason === null;
+    if (peekStop || owner.startsWith('helper:')) {
+      if (session.turn !== null && session.turn.turnId !== owner) {
+        stopOwner(session.turn.turnId, true);
+      }
+      if (session.wake !== null && session.wake.turnId !== owner) {
+        stopOwner(session.wake.turnId, true);
+      }
+    }
+    if (peekStop) {
+      for (const runId of session.runs.keys()) {
+        const runOwner = runOwnerId(runId);
+        if (runOwner !== owner) stopOwner(runOwner, true);
+      }
     }
   }
 
@@ -3246,6 +3387,14 @@ export class AgentHost {
   browserTabClosed(conv: string): void {
     const session = this.sessions.get(conv);
     if (session === undefined) return;
+    for (const [childId, entry] of session.helperOwners) {
+      delete entry.inheritedParentStop;
+      const helperOwner = helperOwnerId(childId);
+      const state = this.browserOwner(session, helperOwner);
+      state.stopped = true;
+      state.stopReason = TAB_CLOSED_REASON;
+      this.opts.browser?.stopOwner?.(session.browserKey, helperOwner, TAB_CLOSED_REASON);
+    }
     for (const [id, open] of session.interactions) {
       const ask = this.browserAsks.get(open.interaction);
       if ((ask !== undefined && isBrowserAct(ask.call)) || this.browserActCards.has(open.interaction)) {
@@ -3360,7 +3509,8 @@ export class AgentHost {
 
   private revokeOwnedGrants(session: HostSession, match: (owner: Owner) => boolean): void {
     if (session.gateGrants.length === 0) return;
-    const idle = session.runs.size === 0 && session.turn === null && session.wake === null;
+    const idle =
+      session.runs.size === 0 && session.turn === null && session.wake === null && session.helperOwners.size === 0;
     const next = idle ? [] : session.gateGrants.filter((g) => !match(g.owner));
     if (next.length === session.gateGrants.length) return;
     session.gateGrants = next;
@@ -3430,10 +3580,12 @@ export class AgentHost {
         const newModel =
           modelId !== undefined && !listsModel(running, modelId) && (await this.servedSince(running, modelId));
         if (this.running !== running) continue;
-        if (!this.stale && !newModel) return running;
+        const softStale = !this.stale && this.hasBrowserImagesStale();
+        if (!this.stale && !softStale && !newModel) return running;
         const held = this.hasWork(caller, !(sends && this.engineLost));
         if (newModel && (held || this.wakeComes() || this.runWaits())) throw new AgentHostError('agent-busy');
         if (held) return running;
+        if (softStale && !newModel && (this.wakeComes() || this.runWaits() || this.hasSchedules())) return running;
         await this.stopProcess(caller);
         if (this.running !== null) continue;
       }
@@ -3663,6 +3815,9 @@ export class AgentHost {
       }
       if (s.hot) cold.push(s.id);
       s.hot = false;
+      s.browserImagesStale = false;
+      s.switchingModel = 0;
+      s.stoppingHelpers.clear();
       s.guarded = false;
       s.gateGrants = [];
       if (s.commands !== null) this.opts.listener?.onCommands?.(s.id, null);
@@ -3776,6 +3931,8 @@ export class AgentHost {
     for (const s of this.sessions.values()) {
       if ((s.turn !== null && s.turn !== except) || engineWork(s) || (s.op !== null && s.op !== except)) return true;
       if (s.recap !== null && s.recap !== except) return true;
+      if (s.switchingModel > 0) return true;
+      for (const record of s.previews) if (record !== except) return true;
       for (const record of s.deleting.values()) if (record !== except) return true;
       if (tasks && processWork(s)) return true;
     }
@@ -3791,7 +3948,7 @@ export class AgentHost {
     if (this.creates.size > 0) return true;
     for (const s of this.sessions.values()) {
       if (s.turn !== null || s.wake !== null || s.runs.size > 0 || s.op !== null || s.recap !== null) return true;
-      if (s.deleting.size > 0 || processWork(s)) return true;
+      if (s.switchingModel > 0 || s.previews.size > 0 || s.deleting.size > 0 || processWork(s)) return true;
       if (!this.stale && (s.tracker.scheduleCount() > 0 || runsWait(s))) return true;
     }
     return false;
@@ -3812,19 +3969,35 @@ export class AgentHost {
   /** After a turn, a wake, a run, a helper, a command or a schedule ended: the stale restart, else the idle timer. */
   private idleStep(): void {
     this.syncMemoryGuardActive();
-    if (this.stale) this.restartIfIdle();
+    if (this.stale || this.hasBrowserImagesStale()) this.restartIfIdle();
     else this.scheduleIdle();
   }
 
   private restartIfIdle(): void {
-    if (!this.stale || this.running === null) return;
+    const hard = this.stale;
+    const soft = !hard && this.hasBrowserImagesStale();
+    if ((!hard && !soft) || this.running === null) return;
     if (this.hasWork()) {
       // Only helpers hold it: the idle timer's guard drops the ones the agent no longer runs.
       this.scheduleIdle();
       return;
     }
+    if (soft && (this.runWaits() || this.hasSchedules())) {
+      this.scheduleIdle();
+      return;
+    }
     if (this.wakeComes()) this.scheduleIdle();
     else void this.stopIdle();
+  }
+
+  private hasBrowserImagesStale(): boolean {
+    for (const s of this.sessions.values()) if (s.hot && s.browser && s.browserImagesStale) return true;
+    return false;
+  }
+
+  private hasSchedules(): boolean {
+    for (const s of this.sessions.values()) if (s.tracker.scheduleCount() > 0) return true;
+    return false;
   }
 
   /** A command, a monitor, a helper or a run ended, and the turn the agent starts for it has not started yet. */
@@ -3939,8 +4112,14 @@ export class AgentHost {
       loginStops: [],
       mailRead: false,
       browser: false,
+      browserImages: false,
+      browserImagesStale: false,
       browserKey: null,
       browserOwners: new Map(),
+      helperOwners: new Map(),
+      stoppingHelpers: new Map(),
+      switchingModel: 0,
+      previews: new Set(),
       turn: null,
       interactions: new Map(),
       printed: new Set(),
@@ -3986,6 +4165,8 @@ export class AgentHost {
       clearRunStateTimers(session);
       this.setGmailKey(session, null);
       this.setBrowserKey(session, null);
+      session.helperOwners.clear();
+      session.stoppingHelpers.clear();
       this.setLoginKey(session, null);
     }
     for (const [child, parent] of this.children) if (parent === session) this.children.delete(child);
@@ -4165,6 +4346,25 @@ export class AgentHost {
     }
   }
 
+  /**
+   * After a hot model switch: if `mlx_browser` was spawned with the other vision capability (`MLX_BROWSER_IMAGES`),
+   * mark this session soft-stale so the process restarts once idle with no paused workflows or active schedules.
+   */
+  private async syncBrowserImages(running: Running, session: HostSession, modelId: string): Promise<void> {
+    if (!session.browser || this.opts.browser === undefined) return;
+    const nextImages = await this.modelImages(modelId);
+    if (
+      this.running !== running ||
+      this.sessions.get(session.id) !== session ||
+      !session.browser ||
+      session.modelId !== modelId
+    ) {
+      return;
+    }
+    session.browserImagesStale = nextImages !== session.browserImages;
+    if (session.browserImagesStale) this.idleStep();
+  }
+
   /** `mlx_browser` for a session that starts or loads now, with a new key, or null with no browser or endpoint. */
   private sessionBrowser(images: boolean): BrowserServerInput | null {
     const browser = this.opts.browser;
@@ -4179,6 +4379,7 @@ export class AgentHost {
     if (session.browserKey !== key) {
       this.opts.browser?.revokeKey(session.browserKey);
       session.browserOwners.clear();
+      session.helperOwners.clear();
     }
     session.browserKey = key;
   }
@@ -4227,7 +4428,9 @@ export class AgentHost {
       home: this.opts.homeDir ?? homedir(),
     });
     if (this.mode === 'work') {
-      const pluginDirs = this.opts.providers.workPluginDirs();
+      const browserBundle = join(this.opts.paths.plugins, BROWSER_SKILL_BUNDLE);
+      const rawPluginDirs = this.opts.providers.workPluginDirs({ browser: browser !== null });
+      const pluginDirs = browser === null ? rawPluginDirs.filter((dir) => dir !== browserBundle) : rawPluginDirs;
       const help = join(this.opts.paths.plugins, HELP_SKILL_BUNDLE);
       const server = this.opts.webServer;
       return workSessionParams({
@@ -4243,7 +4446,10 @@ export class AgentHost {
             : null,
         gmail,
         browser,
-        browserSkill: pluginDirs.includes(help) ? join(help, ...BROWSER_SKILL_FILE.split('/')) : null,
+        browserSkill:
+          browser !== null && pluginDirs.includes(browserBundle)
+            ? join(browserBundle, ...BROWSER_SKILL_FILE.split('/'))
+            : null,
         logins,
       });
     }
@@ -4371,7 +4577,7 @@ export class AgentHost {
     if (!listsModel(running, load.modelId)) throw new AgentHostError('model-unavailable');
     const web = this.sessionWeb();
     session.web = web;
-    if (!session.mailRead && load.entries !== undefined && entriesReadMail(load.entries)) session.mailRead = true;
+    this.seedLedger(session, load.entries);
     await this.seedSubagentHistory(session, load.entries);
     const browserImages = this.opts.browser === undefined ? false : await this.modelImages(load.modelId);
     const gmail = this.sessionGmail();
@@ -4379,6 +4585,8 @@ export class AgentHost {
     this.setGmailKey(session, gmail?.key ?? null);
     const browser = this.sessionBrowser(browserImages);
     session.browser = browser !== null;
+    session.browserImages = browser !== null && browserImages;
+    session.browserImagesStale = false;
     this.setBrowserKey(session, browser?.key ?? null);
     const logins = this.sessionLogins();
     session.logins = logins !== null;
@@ -4580,6 +4788,8 @@ export class AgentHost {
             if (turn.recorded !== null) return unsent({ outcome: causeOutcome(turn.recorded) });
             if (switched === 'slow') return unsent({ failure: 'agent-slow' });
             if (switched === 'refused') return unsent({ outcome: 'refused', failure: 'model-unavailable' });
+            await this.syncBrowserImages(running, session, load.modelId);
+            if (turn.recorded !== null) return unsent({ outcome: causeOutcome(turn.recorded) });
           }
           await this.applyEffort(running, session, load.thinking);
           if (turn.recorded !== null) return unsent({ outcome: causeOutcome(turn.recorded) });
@@ -4786,8 +4996,14 @@ export class AgentHost {
   }
 
   private finishTurn(session: HostSession, turn: TurnRecord, result: TurnResult): void {
-    if (result.outcome === 'cancelled' || result.outcome === 'interrupted' || result.outcome === 'agent-crashed') {
+    if (
+      result.outcome === 'cancelled' ||
+      result.outcome === 'interrupted' ||
+      result.outcome === 'agent-crashed' ||
+      result.outcome === 'denied'
+    ) {
       turn.cancelled = true;
+      this.cancelSpawnedHelpers(session, turn.turnId, (entry) => entry.turn === turn);
     }
     if (turn.capTimer !== null) clearTimeout(turn.capTimer);
     if (turn.graceTimer !== null) clearTimeout(turn.graceTimer);
@@ -4958,9 +5174,33 @@ export class AgentHost {
       if (input.mode !== 'files') session.models = null;
       const reply = await execute(true);
       if (reply === null || !reply.success) return { outcome: 'refused' };
+      let browserCloseFailed = false;
+      if (input.mode !== 'files' && this.opts.browser !== undefined) {
+        const closeOnce = async (): Promise<boolean> => {
+          try {
+            return (await this.opts.browser?.closeTab(session.id)) !== false;
+          } catch {
+            return false;
+          }
+        };
+        if (!(await closeOnce()) && !(await closeOnce())) {
+          browserCloseFailed = true;
+        }
+      }
       const failed = restores.filter((path) => !reply.reverted.includes(path));
-      if (failed.length > 0) return { outcome: 'partial', restored: reply.reverted.length, failed };
-      return { outcome: 'done', restored: reply.reverted.length };
+      if (failed.length > 0) {
+        return {
+          outcome: 'partial',
+          restored: reply.reverted.length,
+          failed,
+          ...(browserCloseFailed ? { browserCloseFailed: true as const } : {}),
+        };
+      }
+      return {
+        outcome: 'done',
+        restored: reply.reverted.length,
+        ...(browserCloseFailed ? { browserCloseFailed: true as const } : {}),
+      };
     } catch (error) {
       if (error instanceof AgentHostError) return { outcome: 'failed', failure: error.code };
       if (error instanceof AcpRpcError) return { outcome: 'refused' };
@@ -5076,6 +5316,26 @@ export class AgentHost {
     return true;
   }
 
+  /** Stops and revokes cards, grants and browser jobs of standalone helpers spawned by a cancelled turn or wake. */
+  private cancelSpawnedHelpers(
+    session: HostSession,
+    parentOwner: string,
+    match: (entry: HelperOwnerRecord) => boolean,
+  ): void {
+    this.browserOwner(session, parentOwner).stopped = true;
+    for (const [childId, entry] of session.helperOwners) {
+      if (!match(entry)) continue;
+      entry.cancelled = true;
+      const helperOwner = helperOwnerId(childId);
+      this.closeOwned(session, (o) => o.kind === 'helper' && o.childId === childId, 'cancelled');
+      this.opts.browser?.cancelCalls(session.browserKey, helperOwner, { dropGrants: true, pause: true });
+      const helperState = this.browserOwner(session, helperOwner);
+      if (!helperState.stopped) entry.inheritedParentStop = true;
+      helperState.stopped = true;
+      this.opts.browser?.stopOwner?.(session.browserKey, helperOwner, helperState.stopReason ?? null);
+    }
+  }
+
   private cancelTurn(session: HostSession, cause: TurnEndCause): void {
     const turn = session.turn;
     if (turn === null) return;
@@ -5083,6 +5343,7 @@ export class AgentHost {
     if (turn.recorded === null) turn.recorded = cause;
     this.closeOwned(session, (o) => o.kind === 'turn' && o.turn === turn, 'cancelled');
     this.opts.browser?.ownerEnded(session.browserKey, turn.turnId);
+    this.cancelSpawnedHelpers(session, turn.turnId, (entry) => entry.turn === turn);
     // No prompt is in flight: nothing goes to the agent, and the turn ends on its length reply.
     if (turn.between) {
       turn.gap?.();
@@ -5176,17 +5437,30 @@ export class AgentHost {
     this.revokeOwnedGrants(session, match);
   }
 
-  /** A typed turn that owns an answered or withdrawn card ends as `denied`; a run or the wake records nothing. */
+  /** A typed turn that owns an answered or withdrawn card (or spawned the denied helper) ends as `denied`; a run or wake records nothing. */
   private recordDenied(session: HostSession, owner: Owner, cause: TurnEndCause = 'denied'): void {
     if (owner.kind === 'turn' && session.turn === owner.turn && owner.turn.recorded === null) {
       owner.turn.recorded = cause;
+      this.cancelSpawnedHelpers(session, owner.turn.turnId, (entry) => entry.turn === owner.turn);
+    } else if (
+      owner.kind === 'helper' &&
+      session.turn !== null &&
+      session.turn.recorded === null &&
+      session.helperOwners.get(owner.childId)?.turn === session.turn
+    ) {
+      session.turn.recorded = cause;
+      this.cancelSpawnedHelpers(session, session.turn.turnId, (entry) => entry.turn === session.turn);
     }
   }
 
-  /** Auto's count of an owner: the typed turn's, or the session's for runs and the wake; null for a gone turn. */
+  /** Auto's count of an owner: the typed turn's (including helpers it spawned while active), or the session's for runs, wakes and background helpers; null for a gone turn. */
   private countOf(session: HostSession, owner: Owner): ApprovalCount | null {
-    if (owner.kind !== 'turn') return session.bg;
-    return session.turn === owner.turn ? owner.turn : null;
+    if (owner.kind === 'turn') return session.turn === owner.turn ? owner.turn : null;
+    if (owner.kind === 'helper') {
+      const turn = session.helperOwners.get(owner.childId)?.turn ?? null;
+      if (turn !== null && session.turn === turn) return turn;
+    }
+    return session.bg;
   }
 
   // ── workflow runs and the wake turn ──────────────────────────────────────────────────────────────────────────
@@ -5440,6 +5714,7 @@ export class AgentHost {
     if (wake === null) return;
     if (result.outcome === 'cancelled' || result.outcome === 'interrupted' || result.outcome === 'agent-crashed') {
       wake.cancelled = true;
+      this.cancelSpawnedHelpers(session, wake.turnId, (entry) => entry.wake === wake);
     }
     session.wake = null;
     this.endHookRun(session);
@@ -5507,6 +5782,12 @@ export class AgentHost {
   /** Work: the agents of the session the tracker no longer runs have ended, for their kept lines and views. */
   private agentsSettled(session: HostSession): void {
     this.watches?.settle(session.id, (child) => session.tracker.agent(child)?.childId === child);
+    for (const childId of session.helperOwners.keys()) {
+      if (session.tracker.agent(childId)?.childId === childId) continue;
+      session.helperOwners.delete(childId);
+      this.closeOwned(session, (o) => o.kind === 'helper' && o.childId === childId, 'cancelled');
+      this.endBrowserOwner(session, helperOwnerId(childId));
+    }
   }
 
   /** What runs in the session changed: the list dot, the mode state and the idle timer follow. */
@@ -5686,6 +5967,9 @@ export class AgentHost {
     if (line.xai && line.update.sessionUpdate === 'model_changed' && typeof line.update.model_id === 'string') {
       session.modelId = line.update.model_id;
       this.opts.listener?.onModel?.(session.id, session.modelId);
+      if (session.switchingModel === 0 && this.running !== null) {
+        void this.syncBrowserImages(this.running, session, session.modelId);
+      }
     }
     if (this.mode === 'work') {
       this.trackWork(session, line);
@@ -5719,7 +6003,63 @@ export class AgentHost {
       const child = this.mode === 'work' ? readSpawnedChild(line.update) : null;
       if (child !== null) {
         this.children.set(child, session);
+        const helper = session.tracker.agent(child);
+        if (helper !== null && helper.run === null && !session.helperOwners.has(child)) {
+          if (session.tracker.isScheduledRun(child, helper.subagentId)) {
+            session.helperOwners.set(child, { childId: child, turn: null, wake: null, cancelled: false });
+          } else {
+            const parentTurn = session.turn;
+            const parentWake = parentTurn === null ? session.wake : null;
+            const parentOwner = parentTurn?.turnId ?? parentWake?.turnId ?? null;
+            const parentState = parentOwner === null ? undefined : session.browserOwners.get(parentOwner);
+            const inheritedStop = parentState?.stopped === true;
+            session.helperOwners.set(child, {
+              childId: child,
+              turn: parentTurn,
+              wake: parentWake,
+              cancelled:
+                (parentTurn !== null && (parentTurn.cancelled || parentTurn.recorded !== null)) ||
+                parentWake?.cancelled === true,
+              ...(inheritedStop ? { inheritedParentStop: true } : {}),
+            });
+            if (inheritedStop) {
+              const helperOwner = helperOwnerId(child);
+              const helperState = this.browserOwner(session, helperOwner);
+              helperState.stopped = true;
+              helperState.stopReason = parentState.stopReason ?? null;
+              this.opts.browser?.stopOwner?.(session.browserKey, helperOwner, parentState.stopReason ?? null);
+            }
+          }
+        }
         if (session.mailRead) this.syncWebGuardFlag();
+      }
+      if (this.mode === 'work' && line.update.sessionUpdate === 'scheduled_task_fired') {
+        const subagentId =
+          typeof line.update.subagent_id === 'string' && line.update.subagent_id !== ''
+            ? line.update.subagent_id
+            : null;
+        if (subagentId !== null) {
+          const childId = session.tracker.findBySubagentId(subagentId);
+          if (childId !== null) {
+            const helper = session.tracker.agent(childId);
+            if (helper !== null && helper.run === null) {
+              const existing = session.helperOwners.get(childId);
+              if (existing !== undefined) {
+                existing.turn = null;
+                existing.wake = null;
+                existing.cancelled = false;
+                const undoInheritedStop =
+                  existing.inheritedParentStop === true &&
+                  !helper.stopping &&
+                  !session.tracker.isHelperStopTaken(childId, helper.subagentId);
+                delete existing.inheritedParentStop;
+                if (undoInheritedStop) this.endBrowserOwner(session, helperOwnerId(childId));
+              } else {
+                session.helperOwners.set(childId, { childId, turn: null, wake: null, cancelled: false });
+              }
+            }
+          }
+        }
       }
     }
     if (turn !== null && line.xai && line.update.sessionUpdate === 'turn_completed') {
@@ -5942,6 +6282,7 @@ export class AgentHost {
       mailAsk: this.requiresWebConsent(session),
       origin,
       originChoice: origin === null ? null : (session.browserOwners.get(owner)?.origins.get(origin) ?? null),
+      allowsOpen: (url) => session.ledger.allowsBrowserOpen(url),
     };
   }
 
@@ -5987,14 +6328,35 @@ export class AgentHost {
     tab: number | null,
     seen: RefSeen | null,
     helper = false,
+    blocked?: string,
   ): void {
     if (call === null || session.browserKey === null) return;
-    const grant = { toolCallId, tool: call.tool, sig: callSignature(call), origin, tab, seen, owner };
-    this.opts.browser?.grant(session.browserKey, helper ? { ...grant, helper: true } : grant);
+    let budget: string | undefined;
+    if (owner.startsWith('helper:')) {
+      const entry = session.helperOwners.get(owner.slice('helper:'.length));
+      if (entry !== undefined) {
+        if (entry.turn !== null && entry.turn === session.turn) budget = entry.turn.turnId;
+        else if (entry.wake !== null && entry.wake === session.wake) budget = entry.wake.turnId;
+      }
+    }
+    const grant: BrowserGrant = {
+      toolCallId,
+      tool: call.tool,
+      sig: callSignature(call),
+      origin,
+      tab,
+      seen,
+      owner,
+      ...(budget === undefined ? {} : { budget }),
+      ...(helper ? { helper: true as const } : {}),
+      ...(blocked === undefined ? {} : { blocked }),
+    };
+    this.opts.browser?.grant(session.browserKey, grant);
   }
 
   /**
-   * A browser decision carried out for `owner`: an allow mints the call's grant and answers `allow-once`; a card waits
+   * A browser decision carried out for `owner`: an allow mints the call's grant and answers `allow-once`; a block mints
+   * a refusal-only grant so the broker answers `BROWSER_ERROR blocked` without checking the live ledger; a card waits
    * for the user ({@link answerBrowser}); a site the user refused in this turn gets its note and no card. Bypass is
    * decided by {@link workBrowser}.
    */
@@ -6021,6 +6383,19 @@ export class AgentHost {
           decision.origin,
           this.actTab(session, call),
           this.actSeen(session, call),
+        );
+        return ALLOW_ONCE_ANSWER;
+      case 'block':
+        this.grantBrowser(
+          session,
+          browserOwnerId(owner),
+          req.toolCallId,
+          call,
+          null,
+          null,
+          null,
+          false,
+          decision.reason,
         );
         return ALLOW_ONCE_ANSWER;
       case 'deny': {
@@ -6322,7 +6697,13 @@ export class AgentHost {
       return null;
     }
     const record =
-      owner.kind === 'turn' ? owner.turn : owner.kind === 'wake' ? owner.wake : session.runs.get(owner.runId);
+      owner.kind === 'turn'
+        ? owner.turn
+        : owner.kind === 'wake'
+          ? owner.wake
+          : owner.kind === 'run'
+            ? session.runs.get(owner.runId)
+            : session.helperOwners.get(owner.childId);
     const hits = record === undefined ? 1 : (this.neverHits.get(record) ?? 0) + 1;
     if (record !== undefined) this.neverHits.set(record, hits);
     const words = ruleText(found.words);
@@ -6358,6 +6739,19 @@ export class AgentHost {
       }
       case 'wake':
         return session.wake === owner.wake && owner.wake.phase === 'running';
+      case 'helper': {
+        const helper = session.tracker.agent(owner.childId);
+        const entry = session.helperOwners.get(owner.childId);
+        return (
+          session.op === null &&
+          helper !== null &&
+          helper.childId === owner.childId &&
+          helper.run === null &&
+          !helper.stopping &&
+          entry?.cancelled !== true &&
+          (entry?.turn === null || entry?.turn === undefined || (!entry.turn.cancelled && entry.turn.recorded === null))
+        );
+      }
     }
   }
 
@@ -6427,9 +6821,13 @@ export class AgentHost {
       if (mailBound(ask)) this.helperBrowserMailCards.add(card);
       if (ask.browserTab !== undefined) this.browserActCards.set(card, ask.browserTab);
     }
-    // A sign-in call is never allowed for good: each fill is the person's Fill once on Portato's own card.
-    if (ask.helperWeb === true || loginsCall(req) !== null) {
+    // A sign-in or Gmail call is never allowed for good: each fill uses Portato's own card, and a helper's shadowed or
+    // hook-guarded Gmail call must not write a persistent MCP grant.
+    if (ask.helperWeb === true || loginsCall(req) !== null || (session.gmail && gmailCall(req) !== null)) {
       card.options = card.options.filter((o) => o.optionId !== ALWAYS_ALLOW_OPTION_ID);
+    }
+    if (session.gmail && mailReadCall(req)) {
+      this.gmailReadCards.add(card);
     }
     if (ask.helperWeb === true) {
       const call = webCall(req);
@@ -6515,6 +6913,10 @@ export class AgentHost {
     if (!written || this.modeOf(session.id) !== 'bypass' || (mailBound(ask) && this.requiresWebConsent(session))) {
       if (written) this.withdraw(session, mark);
       return MOVED;
+    }
+    if (session.gmail && mailReadCall(req) && !this.markMailRead(session)) {
+      if (written) this.withdraw(session, mark);
+      return PERMISSION_CANCELLED;
     }
     this.callStarted(session, ask.callSession, req.toolCallId, {
       changes: true,
@@ -6661,7 +7063,7 @@ export class AgentHost {
     interaction: PermissionInteraction,
   ): Promise<unknown> {
     const { proc, session, owner, req, place, callSession } = ask;
-    const count = this.countOf(session, owner);
+    let count = this.countOf(session, owner);
     if (count === null) return PERMISSION_CANCELLED;
     let decision: AutoDecision;
     let changes = true;
@@ -6688,6 +7090,9 @@ export class AgentHost {
         if (facts.reach.some((top) => !reach.includes(top))) stale = true;
         else if (gens(reach).some((gen, k) => gen !== again[k])) stale = true;
       }
+      const liveCount = this.countOf(session, owner);
+      if (liveCount === null) return PERMISSION_CANCELLED;
+      count = liveCount;
       changes = changesFolder(facts, interaction.access);
       decision = decideAuto({
         auto: this.modeOf(session.id) === 'auto',
@@ -6695,6 +7100,7 @@ export class AgentHost {
         request: req,
         interaction,
         guardHook: this.running?.guardHook ?? null,
+        browserGuardHook: this.running?.browserGuardHook ?? null,
         elsewhere: ask.elsewhere,
         facts,
         allowed: count.approvals,
@@ -7149,13 +7555,34 @@ function runViews(s: HostSession): RunView[] {
 
 /**
  * The owner of a Work request: a helper of a live, not stopping run asks for that run (a helper of a gone run has
- * none); else the typed turn; else the wake turn; else none.
+ * none); a live standalone helper asks for itself (an ended one has none); else the typed turn; else the wake turn;
+ * else none.
  */
 function ownerOf(s: HostSession, req: PermissionRequest): Owner | null {
   const runId = req.requester?.runId ?? null;
   if (runId !== null) {
     const run = s.runs.get(runId);
     return run === undefined || run.stopping ? null : { kind: 'run', runId };
+  }
+  const requester = req.requester;
+  if (requester !== null) {
+    const helper = s.tracker.agent(requester.sessionId);
+    if (helper !== null) {
+      if (helper.run !== null) {
+        const run = s.runs.get(helper.run);
+        return run === undefined || run.stopping ? null : { kind: 'run', runId: helper.run };
+      }
+      if (helper.stopping || s.op !== null) return null;
+      if (!s.helperOwners.has(helper.childId))
+        s.helperOwners.set(helper.childId, { childId: helper.childId, turn: null, wake: null, cancelled: false });
+      const entry = s.helperOwners.get(helper.childId);
+      if (entry?.cancelled === true) return null;
+      if (entry?.turn !== null && entry?.turn !== undefined && (entry.turn.cancelled || entry.turn.recorded !== null)) {
+        return null;
+      }
+      return { kind: 'helper', childId: helper.childId };
+    }
+    if (s.tracker.hasEndedHelper(requester.sessionId)) return null;
   }
   if (s.turn !== null) return { kind: 'turn', turn: s.turn };
   if (s.wake !== null) return { kind: 'wake', wake: s.wake };
@@ -7331,10 +7758,16 @@ function runOwnerId(runId: string): string {
   return `run:${runId}`;
 }
 
-/** The owner id a browser grant names: the turn id of a typed turn or wake, `run:<id>` for a run's helper. */
+/** The owner id of a standalone helper's browser calls. */
+function helperOwnerId(childId: string): string {
+  return `helper:${childId}`;
+}
+
+/** The owner id a browser grant names: the turn id of a typed turn or wake, `run:<id>` for a run's helper, `helper:<id>` for a standalone helper. */
 function browserOwnerId(owner: Owner): string {
   if (owner.kind === 'turn') return owner.turn.turnId;
   if (owner.kind === 'wake') return owner.wake.turnId;
+  if (owner.kind === 'helper') return helperOwnerId(owner.childId);
   return runOwnerId(owner.runId);
 }
 

@@ -1332,6 +1332,8 @@ interface ReducerOptions {
   helper?: boolean;
   /** The session's own id: a line whose `_meta.eventId` does not start with it and `-` makes `copied` entries. */
   sessionId?: string;
+  /** Byte size of a sidecar browser screenshot for `callId` (`use_tool` swaps the data URI for a stand-in). */
+  shotBytes?: (callId: string) => number | null;
 }
 
 /** The host's own line for a note: the agent stores a note but sends no live copy. */
@@ -1463,11 +1465,13 @@ export class TranscriptReducer {
   private readonly wakePromptIndices = new WeakMap<WakeEntry, number>();
   private readonly wakePromptConflicts = new WeakSet<WakeEntry>();
   private readonly rewoundRanges: RewoundRange[] = [];
+  private readonly shotBytes: ((callId: string) => number | null) | undefined;
 
   constructor(options: ReducerOptions = {}) {
     this.now = options.now ?? Date.now;
     this.helper = options.helper === true;
     this.ownEvents = options.sessionId === undefined ? null : `${options.sessionId}-`;
+    this.shotBytes = options.shotBytes;
   }
 
   /** Start from entries read earlier (a cold conversation's disk transcript); live ops index after them. */
@@ -2038,10 +2042,17 @@ export class TranscriptReducer {
       if (read.pdfPages === null) delete acc.entry.pdfPages;
       else acc.entry.pdfPages = read.pdfPages;
     }
-    const shot = browserShot(update.rawOutput)?.picture ?? null;
+    const shot = browserShot(update.rawOutput);
     if (shot !== null) {
-      const mediaType = truncateField(shot.mediaType, MEDIA_TYPE_CHARS).text;
-      acc.entry.pictures = [{ n: 0, mediaType, bytes: base64Bytes(shot.data) }];
+      if (shot.picture !== null) {
+        const mediaType = truncateField(shot.picture.mediaType, MEDIA_TYPE_CHARS).text;
+        acc.entry.pictures = [{ n: 0, mediaType, bytes: base64Bytes(shot.picture.data) }];
+      } else if (acc.entry.pictures === undefined) {
+        const bytes = this.shotBytes?.(id) ?? null;
+        if (bytes !== null && bytes > 0) {
+          acc.entry.pictures = [{ n: 0, mediaType: 'image/jpeg', bytes }];
+        }
+      }
     }
     if (update.rawOutput !== undefined) acc.rawOutput = slimRawOutput(update.rawOutput);
     if (content !== null) acc.content = toolContentText(content);
@@ -2923,6 +2934,39 @@ export function toolPictureBlocks(text: string, callId: string): Array<{ mediaTy
     if (blocks.length > 0) found = blocks;
   }
   return found;
+}
+
+/**
+ * Whether `callId` exists as a non-rewound `tool_call` or `tool_call_update` with a `BROWSER_SHOT` output in
+ * `updates.jsonl` (rewinds applied first). Used to gate sidecar screenshot reads on `/pictures/:call/0`.
+ */
+export function hasBrowserShotCall(text: string, callId: string): boolean {
+  if (callId === '') return false;
+  for (const line of filterRewindLines(splitCompleteLines(text))) {
+    if (!line.includes('browser_screenshot') && !line.includes('BROWSER_SHOT')) continue;
+    const n = parseLine(line);
+    if (n === null || n.xai) continue;
+    const update = n.update;
+    if (update.sessionUpdate !== 'tool_call' && update.sessionUpdate !== 'tool_call_update') continue;
+    if (update.toolCallId !== callId) continue;
+    if (browserShot(update.rawOutput) !== null) return true;
+  }
+  return false;
+}
+
+/** Tool call ids of every non-rewound `tool_call` or `tool_call_update` in `updates.jsonl` (rewinds applied first). */
+export function keptToolCallIds(text: string): Set<string> {
+  const ids = new Set<string>();
+  for (const line of filterRewindLines(splitCompleteLines(text))) {
+    if (!line.includes('toolCallId')) continue;
+    const n = parseLine(line);
+    if (n === null || n.xai) continue;
+    const tag = n.update.sessionUpdate;
+    if (tag !== 'tool_call' && tag !== 'tool_call_update') continue;
+    const id = str(n.update.toolCallId);
+    if (id !== null && id !== '') ids.add(id);
+  }
+  return ids;
 }
 
 /**

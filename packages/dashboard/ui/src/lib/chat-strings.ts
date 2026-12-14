@@ -556,6 +556,8 @@ export const CHAT = {
       plan: 'Plan',
       question: 'Question',
       mcpInput: 'MCP server',
+      web: 'Web',
+      browser: 'Browser',
       login: 'Sign-in',
     },
     plan: 'Approve the plan',
@@ -870,7 +872,7 @@ export const CHAT = {
       autoTemp:
         'Plain commands and edits in {folder} run. In {temp} too: commands read and change your files there with no card. The rest asks.',
       bypass:
-        'Commands, edits and tools run without asking. A plan, or a request that offers Deny but not "Allow once", still waits for you.',
+        'Commands, edits, tools and browser actions run without asking. A plan, or a request that offers Deny but not "Allow once", still waits for you.',
     },
     nameOf: 'Permission mode: {mode}. {note}',
     menuFoot: 'A new conversation starts in Ask.',
@@ -917,7 +919,7 @@ export const CHAT = {
       line1:
         'The model can run any command and change any file that your account can, inside and outside {folder}. No command, edit or tool asks. A plan, or a request that offers Deny but not "Allow once", still waits for you.',
       line2:
-        'This covers everything the agent asks for: shell commands, file edits, MCP tools and the agents it starts.',
+        'This covers everything the agent asks for: shell commands, file edits, MCP tools, browser actions and the agents it starts.',
       line3: 'Commands, your hooks and your MCP servers run as you.',
       hooks:
         'You have hooks that can ask before a tool runs. In Bypass the app answers them with Allow, and you do not see them.',
@@ -1281,6 +1283,7 @@ export const CHAT = {
       agents_off: '"Agents can ask to sign in" is off',
       not_in_book: 'the login is not in the Password book',
       no_sign_in_page: 'no sign-in page is open in Peek',
+      agent_tab_not_supported: 'the agent browser tab cannot use 1Password — take over the tab to sign in',
       onepassword_refused: '1Password did not give the password',
       not_in_1password: 'the login is gone from 1Password',
       page_changed: 'the page changed',
@@ -1880,6 +1883,10 @@ export const CHAT = {
     done: 'Rewound',
     doneFiles: 'Rewound · {files} restored',
     doneFilesOnly: '{files} restored',
+    browserTabOpen: 'Rewound, but its browser tab did not close. Close the tab in Peek before continuing.',
+    browserTabOpenFiles:
+      'Rewound and restored {files}, but its browser tab did not close. Close the tab in Peek before continuing.',
+    showBrowserTab: 'Show in Peek',
     putBack: 'Put message back',
     empty: 'Rewound to the start. Your message is in the box.',
     rule: 'Rewound to here',
@@ -1888,6 +1895,8 @@ export const CHAT = {
     errChanged: 'The conversation changed. Open Rewind again.',
     planChanged: 'A file changed after the last check. Look at the files again.',
     errPartial: 'Rewound, but {files} could not be put back.',
+    errPartialBrowserTab:
+      'Rewound, but {files} could not be put back and its browser tab did not close. Close the tab in Peek before continuing.',
     errPartialFiles: '{files} could not be put back.',
     failedLabel: 'Files not put back, {n}',
     keptMessage: 'Your draft stayed. The removed message is here.',
@@ -1905,6 +1914,10 @@ export const CHAT = {
     endOpen: 'Open',
     status: 'Rewound. The message is in the message box.',
     statusFiles: 'Rewound. {files} restored. The message is in the message box.',
+    statusBrowserTabOpen:
+      'Rewound. The message is in the message box. Its browser tab did not close. Close the tab in Peek before continuing.',
+    statusBrowserTabOpenFiles:
+      'Rewound. {files} restored. The message is in the message box. Its browser tab did not close. Close the tab in Peek before continuing.',
     statusFilesOnly: '{files} restored.',
     /** Fork: the thread bar's `⋯` row, the message's row, the toasts, the list tag and the copy's top line. */
     fork: 'Fork',

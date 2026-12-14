@@ -34,6 +34,8 @@ export interface ExportHostDeps {
   /** The engine's live state; it may fail. */
   live: () => Promise<RuntimeLive>;
   now?: () => number;
+  /** Whether the desktop app's browser control is available. */
+  browser?: () => { available: boolean };
   /** The Chat host's models and agent version; null when it does not answer. */
   chatState: () => Promise<{
     agent: { tag: string | null };
@@ -235,6 +237,7 @@ export async function exportHostInput(deps: ExportHostDeps): Promise<ExportHostI
       chip: machine.chip,
       memoryBytes: machine.memoryBytes,
       agent: state?.agent.tag ?? null,
+      ...(deps.browser === undefined ? {} : { browser: deps.browser() }),
       models: (state?.models ?? []).map((m) => ({
         id: m.id,
         format: m.format,

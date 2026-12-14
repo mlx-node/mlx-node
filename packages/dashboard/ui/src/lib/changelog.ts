@@ -43,7 +43,7 @@ export const CHANGELOG: readonly ChangelogEntry[] = [
     highlights: [
       {
         title: 'The agent can use a browser',
-        text: 'In Chat and Work, the agent opens a page in Peek and clicks, types and reads while you watch. It asks before its first click or typing on a site, unless Work is set to Bypass, and you can take over or stop it at any time.',
+        text: 'In Chat and Work, the agent opens a page in Peek and clicks, types, presses keys and reads while you watch. It asks before its first click, typing or key press on a site unless Work is set to Bypass, and after reading mail (Ask before web and browser) opening pages and typing still ask even in Bypass. You can take over or stop it at any time.',
         demo: 'agent-browser',
       },
       {

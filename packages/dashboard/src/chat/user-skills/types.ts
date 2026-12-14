@@ -96,6 +96,7 @@ export interface SkillFileInfo {
 
 export type SkillWarning =
   | { kind: 'skipped-hooks-or-mcp'; skipped: string[] }
+  | { kind: 'skipped-reserved-skills'; skipped: string[] }
   | { kind: 'includes-scripts'; skill: string; files: string[] };
 
 export interface SkillPolicyInfo {

@@ -399,7 +399,7 @@ describe('rules of the page', () => {
       'Permission mode: Auto. Plain commands and edits in proj run. The rest asks.',
     );
     expect(permissionModeName('bypass', FOLDER)).toBe(
-      'Permission mode: Bypass. Commands, edits and tools run without asking. A plan, or a request that offers Deny but not "Allow once", still waits for you.',
+      'Permission mode: Bypass. Commands, edits, tools and browser actions run without asking. A plan, or a request that offers Deny but not "Allow once", still waits for you.',
     );
   });
 

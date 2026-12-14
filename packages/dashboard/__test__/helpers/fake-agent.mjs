@@ -1476,6 +1476,7 @@ async function fork(id, params) {
       }),
     );
   }
+  if (typeof f.holdReplyOn === 'string') while (!existsSync(f.holdReplyOn)) await sleep(10);
   reply(id, {
     newSessionId: newId,
     chatMessagesCopied: 0,
@@ -3999,7 +4000,12 @@ function helperStep(session, h, toolCallId) {
     startedAt,
     address: h.address === false ? null : `addr-${child}`,
     own: null,
-    cancel: () => finish('cancelled', false),
+    cancel: () => {
+      if (h.cancelEndOn === undefined) return finish('cancelled', false);
+      void gateOpens(h.cancelEndOn).then((open) => {
+        if (open && helpers.has(child)) finish('cancelled', false);
+      });
+    },
   };
   helpers.set(child, held);
   session.lastHelper = child;

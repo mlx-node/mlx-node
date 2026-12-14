@@ -106,8 +106,9 @@ through Portato this way.
 
 More accounts change none of this: a key reaches the accounts on for its mode, and nothing more.
 
-Chat and Work (`mlx_web`): mail text leaves the computer through `mlx_web` only in a web call the person allowed on its
-card ([below](#web-calls-after-a-mail-read)), or after the person turned **Ask before web search** off. In Work, shell
+Chat and Work (`mlx_web` and `mlx_browser`): mail text leaves the computer through `mlx_web` or an `mlx_browser`
+`browser_open` / `browser_type` call only after the person allows that call on its card
+([below](#web-calls-after-a-mail-read)), or after the person turned **Ask before web search** off. In Work, shell
 commands and other tools still follow the Work permission mode.
 
 ## Platforms
@@ -306,5 +307,13 @@ session also scans referenced subagent transcripts (bounded BFS) so subagent-onl
 before `session/load`. Approving a Work web card writes one single-use SHA-256 digest grant (no plaintext query or URL on
 disk) into the session's gate file before settling `allow-once`, revokes it as soon as the call finishes, cancels, its
 turn/wake/run ends, or `mlx_web` is lost, and `mlx_web` itself rejects any unapproved, replayed, or unreadable-gate call
-with `WEB_ERROR blocked`. Work shell
-commands, user MCP servers, and other tools still follow the Work permission mode the person picked.
+with `WEB_ERROR blocked`.
+
+`mlx_browser` calls are gated the same way once a conversation has read mail while **Ask before web search** is on:
+every `mlx_browser__browser_open` and `mlx_browser__browser_type` call waits on a browser approval card showing the
+exact address or typed text (with hidden characters shown and secrets redacted) before the host mints its single-use
+broker grant. This holds in both Chat and Work, for both the main agent and helper subagents, and in every Work
+permission mode including Bypass (`decideBrowserPermission` evaluates `mailAsk` before Bypass, and the Work guard's
+third `PreToolUse` hook forces every `mlx_browser` call through the host so saved allow rules cannot skip consent).
+Denying returns `BROWSER_OPEN_DENIED_NOTE` / `BROWSER_TYPE_DENIED_NOTE` to the model. Work shell commands, user MCP
+servers, and other tools still follow the Work permission mode the person picked.

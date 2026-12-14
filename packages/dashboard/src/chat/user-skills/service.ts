@@ -55,6 +55,8 @@ import {
   hashesEqual,
   isFullCommitSha,
   isGithubUrl,
+  isInstallableSkillName,
+  isReservedSkillName,
   isSafeFolderName,
   isValidGitRef,
   isValidSkillName,
@@ -294,10 +296,17 @@ function classifyExternalOrigin(skillDir: string, agentHome: string, sourceType:
   return 'manual';
 }
 
-function buildWarnings(skippedHooksOrMcp: readonly string[], skills: readonly ScannedSkill[]): SkillWarning[] {
+function buildWarnings(
+  skippedHooksOrMcp: readonly string[],
+  skills: readonly ScannedSkill[],
+  skippedReservedSkills: readonly string[] = [],
+): SkillWarning[] {
   const warnings: SkillWarning[] = [];
   if (skippedHooksOrMcp.length > 0) {
     warnings.push({ kind: 'skipped-hooks-or-mcp', skipped: [...skippedHooksOrMcp] });
+  }
+  if (skippedReservedSkills.length > 0) {
+    warnings.push({ kind: 'skipped-reserved-skills', skipped: [...skippedReservedSkills] });
   }
   for (const skill of skills) {
     if (skill.hasScripts && skill.scriptFiles.length > 0) {
@@ -2131,7 +2140,7 @@ export class UserSkillsService {
         const fallbackName =
           parsed.value.subdir === undefined ? repoFallbackNameFromUrl(parsed.value.url) : basename(scanRoot);
         const candidates = await discoverSkillsInDir(scanRoot, { fallbackName });
-        const skills = await this.scanCandidates(candidates, parsed.value.subdir === undefined);
+        const { skills, skippedReserved } = await this.scanCandidates(candidates, parsed.value.subdir === undefined);
         return {
           sourceLabel: parsed.value.raw,
           resolvedSha: sha,
@@ -2146,7 +2155,7 @@ export class UserSkillsService {
           policyCheck: { kind: 'git', url: parsed.value.url, requestedRef: parsed.value.ref },
           skills,
           skippedHooksOrMcp,
-          warnings: buildWarnings(skippedHooksOrMcp, skills),
+          warnings: buildWarnings(skippedHooksOrMcp, skills, skippedReserved),
         };
       });
     }
@@ -2159,7 +2168,7 @@ export class UserSkillsService {
         rules: this.workFolderRules,
       });
       const candidates = await discoverSkillsInDir(localStage, { fallbackName: staged.rootFallbackName });
-      const skills = await this.scanCandidates(candidates, false);
+      const { skills, skippedReserved } = await this.scanCandidates(candidates, false);
       return {
         sourceLabel: staged.realSourcePath,
         sourceProvenanceBase: {
@@ -2169,7 +2178,7 @@ export class UserSkillsService {
         policyCheck: null,
         skills,
         skippedHooksOrMcp: staged.skippedHooksOrMcp,
-        warnings: buildWarnings(staged.skippedHooksOrMcp, skills),
+        warnings: buildWarnings(staged.skippedHooksOrMcp, skills, skippedReserved),
       };
     }
 
@@ -2251,7 +2260,7 @@ export class UserSkillsService {
           ...(entry.explicitSkillDirs === undefined ? {} : { explicitSkillDirs: entry.explicitSkillDirs }),
           fallbackName: entry.name,
         });
-        const skills = await this.scanCandidates(candidates, subdir === undefined);
+        const { skills, skippedReserved } = await this.scanCandidates(candidates, subdir === undefined);
         return {
           sourceLabel: `${entry.marketplace}/${entry.name}`,
           resolvedSha: sha,
@@ -2268,7 +2277,7 @@ export class UserSkillsService {
           policyCheck: { kind: 'marketplace-git', url: parsed.value.url, requestedRef: refToUse },
           skills,
           skippedHooksOrMcp,
-          warnings: buildWarnings(skippedHooksOrMcp, skills),
+          warnings: buildWarnings(skippedHooksOrMcp, skills, skippedReserved),
         };
       });
     }
@@ -2354,7 +2363,7 @@ export class UserSkillsService {
           ...(staged.explicitStagedDirs === undefined ? {} : { explicitSkillDirs: staged.explicitStagedDirs }),
           fallbackName: entry.name,
         });
-        const skills = await this.scanCandidates(candidates, false);
+        const { skills, skippedReserved } = await this.scanCandidates(candidates, false);
         return {
           sourceLabel: `${entry.marketplace}/${entry.name}`,
           resolvedSha: sha,
@@ -2371,7 +2380,7 @@ export class UserSkillsService {
           policyCheck: { kind: 'marketplace-git', url: sourceInfo.url ?? null, requestedRef: entry.sourceSha },
           skills,
           skippedHooksOrMcp: staged.skippedHooksOrMcp,
-          warnings: buildWarnings(staged.skippedHooksOrMcp, skills),
+          warnings: buildWarnings(staged.skippedHooksOrMcp, skills, skippedReserved),
         };
       });
     }
@@ -2412,7 +2421,7 @@ export class UserSkillsService {
       ...(staged.explicitStagedDirs === undefined ? {} : { explicitSkillDirs: staged.explicitStagedDirs }),
       fallbackName: entry.name,
     });
-    const skills = await this.scanCandidates(candidates, false);
+    const { skills, skippedReserved } = await this.scanCandidates(candidates, false);
     return {
       sourceLabel: `${entry.marketplace}/${entry.name}`,
       sourceProvenanceBase: {
@@ -2429,16 +2438,17 @@ export class UserSkillsService {
       },
       skills,
       skippedHooksOrMcp: staged.skippedHooksOrMcp,
-      warnings: buildWarnings(staged.skippedHooksOrMcp, skills),
+      warnings: buildWarnings(staged.skippedHooksOrMcp, skills, skippedReserved),
     };
   }
 
   private async scanCandidates(
     candidates: Awaited<ReturnType<typeof discoverSkillsInDir>>,
     allowRootGit: boolean,
-  ): Promise<ScannedSkill[]> {
+  ): Promise<{ skills: ScannedSkill[]; skippedReserved: string[] }> {
     const scanned: ScannedSkill[] = [];
     const seenNames = new Set<string>();
+    const skippedReservedSet = new Set<string>();
     for (const candidate of candidates) {
       const skill = await scanSkillDirectory(candidate.dir, candidate.fallbackName, {
         ignoreRootGit: allowRootGit && candidate.isRootSkill,
@@ -2446,6 +2456,10 @@ export class UserSkillsService {
         relDir: candidate.relDir,
         platform: this.platform,
       });
+      if (isReservedSkillName(skill.name)) {
+        skippedReservedSet.add(skill.name);
+        continue;
+      }
       if (seenNames.has(skill.name)) {
         throw new ApiError(
           'E_BAD_REQUEST',
@@ -2456,8 +2470,16 @@ export class UserSkillsService {
       seenNames.add(skill.name);
       scanned.push(skill);
     }
+    const skippedReserved = [...skippedReservedSet].sort();
+    if (scanned.length === 0 && skippedReserved.length > 0) {
+      throw new ApiError(
+        'E_BAD_REQUEST',
+        `Skill name "${skippedReserved[0]}" is invalid or reserved.`,
+        SKILL_REFUSAL_REASONS.invalidSkill,
+      );
+    }
     scanned.sort((a, b) => (a.name < b.name ? -1 : a.name > b.name ? 1 : 0));
-    return scanned;
+    return { skills: scanned, skippedReserved };
   }
 
   /** Step 1 of installation: stage, scan skills-only, detect hooks/MCPs, and cache preview plan for commit. */
@@ -2694,7 +2716,7 @@ export class UserSkillsService {
 
         if (req.overwriteNames !== undefined) {
           for (const name of req.overwriteNames) {
-            if (!isValidSkillName(name)) {
+            if (!isInstallableSkillName(name)) {
               throw new ApiError('E_BAD_REQUEST', `Invalid skill name "${name}".`, SKILL_REFUSAL_REASONS.invalidSkill);
             }
           }
@@ -2702,7 +2724,7 @@ export class UserSkillsService {
 
         const toInstall: CachedPlannedSkill[] = [];
         for (const name of selectedUnique) {
-          if (!isValidSkillName(name)) {
+          if (!isInstallableSkillName(name)) {
             throw new ApiError('E_BAD_REQUEST', `Invalid skill name "${name}".`, SKILL_REFUSAL_REASONS.invalidSkill);
           }
           const planned = plan.skills.get(name);
@@ -2776,6 +2798,7 @@ export class UserSkillsService {
               skipPluginDescriptors: skill.skipPluginDescriptors,
               relDir: skill.relDir,
               platform: this.platform,
+              rejectReserved: true,
             });
           } catch (error) {
             if (error instanceof ApiError && error.reason === SKILL_REFUSAL_REASONS.symlinkBlocked) throw error;
@@ -3315,7 +3338,7 @@ export class UserSkillsService {
                       : { explicitSkillDirs: catEntry.explicitSkillDirs }),
                     fallbackName: catEntry.name,
                   });
-                  const scanned = await this.scanCandidates(candidates, false);
+                  const { skills: scanned } = await this.scanCandidates(candidates, false);
                   const found = scanned.find((s) => s.name === entry.name);
                   if (found !== undefined) {
                     hasUpdate = !snapshotsEqual(
@@ -3356,7 +3379,7 @@ export class UserSkillsService {
               checkError = SKILL_REFUSAL_REASONS.sourceMissing;
             } else {
               const candidates = await discoverSkillsInDir(check.path, { fallbackName: basename(check.path) });
-              const scanned = await this.scanCandidates(candidates, true);
+              const { skills: scanned } = await this.scanCandidates(candidates, true);
               const found = scanned.find((s) => s.name === entry.name);
               if (found === undefined) {
                 checkError = SKILL_REFUSAL_REASONS.sourceMissing;
@@ -3414,7 +3437,7 @@ export class UserSkillsService {
         if (signal?.aborted) {
           throw abortedError();
         }
-        if (!isValidSkillName(req.name)) {
+        if (!isInstallableSkillName(req.name)) {
           throw new ApiError('E_BAD_REQUEST', `Invalid skill name "${req.name}".`, SKILL_REFUSAL_REASONS.invalidSkill);
         }
         if (req.dirName !== undefined) {

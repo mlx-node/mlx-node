@@ -28,6 +28,8 @@ import { parseUpdates } from '../src/agent-sessions/transcript.js';
 import { containedSessionDir, SessionWriteError, validateRenameTitle } from '../src/agent-sessions/writes.js';
 import { routeThreadFor } from '../src/api/dispatch.js';
 import { withTracePrefill } from '../src/api/handlers/session-prefill.js';
+import { browserShotHash, MAX_BROWSER_SHOT_BYTES, writeBrowserShot } from '../src/chat/browser-shots.js';
+import { formatShotText } from '../src/chat/browser/result-text.js';
 import { MemorySecretStore } from '../src/chat/providers/secrets.js';
 import { openDashboardDb } from '../src/db/open.js';
 import { createRpcClient } from '../src/rpc/client.js';
@@ -1569,6 +1571,96 @@ describe('GET /api/sessions/:id/pictures/:call/:n', () => {
       dispose();
     }
   });
+
+  it('serves sidecar use_tool BROWSER_SHOT screenshots for agent and Chat sessions, 404s when rewound, and 413s past 4 MiB', async () => {
+    const HEADER = formatShotText({ url: 'https://shop.example/cart', title: 'Cart', width: 1280, height: 800 });
+    const JPEG = Buffer.from([0xff, 0xd8, 0xff, 0xe0, 0x00, 0x10, 0x4a, 0x46, 0x49, 0x46, 0x11, 0x22, 0x33]);
+    const DIRECT = Buffer.from([0xff, 0xd8, 0xff, 0xe1, 0xaa, 0xbb, 0xcc, 0xdd]);
+    const shotsDir = join(base, 'chat', 'browser-shots');
+    const shotUpdate = (at: number, call: string, text: string) => ({
+      at,
+      update: {
+        sessionUpdate: 'tool_call_update',
+        toolCallId: call,
+        status: 'completed',
+        rawOutput: {
+          type: 'MCP',
+          server_name: 'mlx_browser',
+          tool_name: 'browser_screenshot',
+          output: { OkayOutput: text },
+        },
+      },
+    });
+    const CHAT_PIC = id(0x31);
+    writeSession(home, {
+      id: PIC,
+      cwd: '/Users/dev/proj',
+      lines: [
+        userLine(T0, 'take shots', 0),
+        shotUpdate(T0 + 1, ODD, `${HEADER}\n[image content will be provided separately]`),
+        shotUpdate(T0 + 2, 'call_direct', `${HEADER}\ndata:image/jpeg;base64,${DIRECT.toString('base64')}`),
+        shotUpdate(T0 + 3, 'call_big', `${HEADER}\n[image content will be provided separately]`),
+        userLine(T0 + 4, 'cut me', 1),
+        shotUpdate(T0 + 5, 'call_rewound', `${HEADER}\n[image content will be provided separately]`),
+        { at: T0 + 6, xai: true, update: { sessionUpdate: 'rewind_marker', target_prompt_index: 1 } },
+      ],
+    });
+    writeSession(join(base, 'chat', 'chat-agent'), {
+      id: CHAT_PIC,
+      cwd: join(base, 'chat', 'chat-workspace'),
+      lines: [
+        userLine(T0, 'chat shot', 0),
+        shotUpdate(T0 + 1, 'call_chat_shot', `${HEADER}\n[image content will be provided separately]`),
+      ],
+    });
+    expect(writeBrowserShot(shotsDir, PIC, ODD, { mimeType: 'image/jpeg', data: JPEG.toString('base64') })).toBe(
+      JPEG.length,
+    );
+    expect(
+      writeBrowserShot(shotsDir, PIC, 'call_direct', { mimeType: 'image/jpeg', data: JPEG.toString('base64') }),
+    ).toBe(JPEG.length);
+    expect(
+      writeBrowserShot(shotsDir, PIC, 'call_rewound', { mimeType: 'image/jpeg', data: JPEG.toString('base64') }),
+    ).toBe(JPEG.length);
+    writeFileSync(
+      join(shotsDir, PIC, `${browserShotHash('call_big')}.jpg`),
+      Buffer.alloc(MAX_BROWSER_SHOT_BYTES + 1, 0xff),
+    );
+    expect(
+      writeBrowserShot(shotsDir, CHAT_PIC, 'call_chat_shot', { mimeType: 'image/jpeg', data: JPEG.toString('base64') }),
+    ).toBe(JPEG.length);
+
+    const detail = await json<{ transcript: Array<{ kind: string; id?: string; pictures?: unknown[] }> }>(
+      `/api/sessions/${PIC}`,
+    );
+    expect(detail.status).toBe(200);
+    expect(detail.body.transcript.find((e) => e.kind === 'tool' && e.id === ODD)?.pictures).toEqual([
+      { n: 0, mediaType: 'image/jpeg', bytes: JPEG.length },
+    ]);
+    expect(await picture(PIC, ODD, 0)).toEqual({
+      status: 200,
+      body: { mediaType: 'image/jpeg', data: JPEG.toString('base64') },
+    });
+    expect((await picture(PIC, ODD, 1)).status).toBe(404);
+    expect((await picture(PIC, 'call_rewound', 0)).status).toBe(404);
+    expect((await picture(PIC, 'call_big', 0)).status).toBe(413);
+    expect((await picture(PIC, 'call_direct', 0)).body).toEqual({
+      mediaType: 'image/jpeg',
+      data: DIRECT.toString('base64'),
+    });
+
+    const chatDetail = await json<{ transcript: Array<{ kind: string; id?: string; pictures?: unknown[] }> }>(
+      `/api/sessions/${CHAT_PIC}`,
+    );
+    expect(chatDetail.status).toBe(200);
+    expect(chatDetail.body.transcript.find((e) => e.kind === 'tool' && e.id === 'call_chat_shot')?.pictures).toEqual([
+      { n: 0, mediaType: 'image/jpeg', bytes: JPEG.length },
+    ]);
+    expect(await picture(CHAT_PIC, 'call_chat_shot', 0)).toEqual({
+      status: 200,
+      body: { mediaType: 'image/jpeg', data: JPEG.toString('base64') },
+    });
+  });
 });
 
 describe('PATCH /api/sessions/:id', () => {
@@ -1697,6 +1789,20 @@ describe('DELETE /api/sessions/:id', () => {
     const fork = await json<{ session: { parent: unknown } }>(`/api/sessions/${F}`);
     expect(fork.body.session.parent).toEqual({ id: P, title: null });
     expect((await api.fetch(`/api/sessions/${P}`, { method: 'DELETE' })).status).toBe(404);
+  });
+
+  it('deletes sidecar browser screenshots for the session and its subagents without touching other sessions', async () => {
+    const shotsDir = join(base, 'chat', 'browser-shots');
+    const jpeg = Buffer.from([0xff, 0xd8, 0xff, 0xe0, 0x01, 0x02, 0x03]).toString('base64');
+    expect(writeBrowserShot(shotsDir, P, 'call_p', { mimeType: 'image/jpeg', data: jpeg })).not.toBeNull();
+    expect(writeBrowserShot(shotsDir, C1, 'call_c1', { mimeType: 'image/jpeg', data: jpeg })).not.toBeNull();
+    expect(writeBrowserShot(shotsDir, M, 'call_m', { mimeType: 'image/jpeg', data: jpeg })).not.toBeNull();
+
+    const res = await json<{ deleted: string[] }>(`/api/sessions/${P}`, { method: 'DELETE' });
+    expect(res.status).toBe(200);
+    expect(existsSync(join(shotsDir, P))).toBe(false);
+    expect(existsSync(join(shotsDir, C1))).toBe(false);
+    expect(existsSync(join(shotsDir, M))).toBe(true);
   });
 
   it('409s and removes nothing while the session or an ancestor is live', async () => {

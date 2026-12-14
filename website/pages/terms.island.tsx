@@ -20,7 +20,7 @@ export default function TermsPage() {
         <div className={`${c.column} ${s.column}`}>
           <header className={c.header}>
             <h1 className={c.heading}>Terms of service</h1>
-            <p className={c.lead}>Last updated: December 4, 2026</p>
+            <p className={c.lead}>Last updated: December 13, 2026</p>
           </header>
           <div className={s.body}>
             <section className={s.section}>
@@ -40,8 +40,8 @@ export default function TermsPage() {
               </h2>
               <p className={p.prose}>
                 Portato is a desktop app that runs AI models on your own computer. You can chat with a model, let an
-                agent work in a folder, and, if you connect Gmail, let the model search, read and draft your mail.
-                Portato is free. There is no Portato account.
+                agent work in a folder, browse web pages in Peek, and connect optional integrations such as Gmail and
+                1Password. Portato is free. There is no Portato account.
               </p>
             </section>
 
@@ -84,7 +84,7 @@ export default function TermsPage() {
                 <li>You are responsible for how you use Portato and for what you do with its output.</li>
                 <li>
                   You are responsible for the content that you send to other services through Portato, such as a web
-                  search, a page read or an email that you send.
+                  search, a page read, actions you allow in a Peek or agent browser tab, or an email that you send.
                 </li>
                 <li>
                   In Work, the agent can change files and run commands in the folder that you pick. Read each command
@@ -99,9 +99,11 @@ export default function TermsPage() {
                 Other services
               </h2>
               <p className={p.prose}>
-                Portato can connect to services that other companies run: Google (Gmail), Hugging Face, GitHub, and the
-                web search providers DuckDuckGo, Brave, Exa, DeepSeek and Firecrawl. Each one has its own terms and
-                privacy policy, and those apply when you use it. Your use of Gmail through Portato must follow the{' '}
+                Portato can connect to services that other companies run: Google (Gmail), Hugging Face, GitHub,
+                Cloudflare (if you set up away-from-home Remote), 1Password (through your local 1Password app), the web
+                search providers DuckDuckGo, Brave, Exa, DeepSeek and Firecrawl, and any websites you or the agent open
+                in Peek. Each one has its own terms and privacy policy, and those apply when you use it. Your use of
+                Gmail through Portato must follow the{' '}
                 <a className={c.link} href={GOOGLE_TERMS}>
                   Google Terms of Service
                 </a>

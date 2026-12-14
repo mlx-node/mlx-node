@@ -31,7 +31,7 @@ export const EXPORT = {
     terminal: { label: 'Command output', note: 'Terminal logs of Work' },
     subagents: { label: 'Subagents', note: '{n} child sessions' },
     setup: { label: 'Setup', note: 'Portato, OS, chip, memory, model and context window' },
-    pictures: { label: 'Pictures', note: '{n} attached images' },
+    pictures: { label: 'Pictures', note: '{n} images and browser screenshots (pixels not redacted)' },
   } satisfies Record<ExportGroup, { label: string; note: string }>,
   warning: 'This file holds your whole conversation. Read it before you share it.',
   notAll: 'These checks cannot find everything. Only you can tell what is private.',

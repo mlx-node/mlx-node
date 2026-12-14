@@ -27,7 +27,7 @@ import {
   SOCKET_PATH_MAX,
   STEPS_MAX,
 } from '../src/chat/browser-host/broker.js';
-import { BrowserService } from '../src/chat/browser-host/service.js';
+import { ABORT_SETTLE_WAIT_MS, BrowserService } from '../src/chat/browser-host/service.js';
 import type { BrowserCall } from '../src/chat/browser/args.js';
 import { askBroker, reserveCall, runCall } from '../src/chat/browser/broker-client.js';
 import {
@@ -52,7 +52,13 @@ import {
   type Walk,
   type WalkItem,
 } from '../src/chat/browser/main-wire.js';
-import { formatErrorText, parseBrowserResultText, TAB_REPLACED_REASON } from '../src/chat/browser/result-text.js';
+import {
+  BROWSER_ERROR_REASONS,
+  formatErrorText,
+  parseBrowserResultText,
+  TAB_CLOSED_REASON,
+  TAB_REPLACED_REASON,
+} from '../src/chat/browser/result-text.js';
 import type { ChatMode } from '../src/chat/types.js';
 
 function facts(over: Partial<PageFacts> = {}): PageFacts {
@@ -541,6 +547,34 @@ describe('browser broker: keys and grants', () => {
     expect(code(await s.ask(SNAP))).toBe('page');
   });
 
+  it('cancelCalls with { dropGrants: true, pause: true } drops pre-Stop grants and blocks reservation until ownerResumes, keeping stale grants dead after resume', async () => {
+    const s = await setup('work');
+    const target = { endpoint: s.endpoint, key: s.key };
+    const preStop = s.allow(SNAP, 'helper:h1');
+    s.service.cancelCalls(s.key, 'helper:h1', { dropGrants: true, pause: true });
+
+    // Pre-Stop unused grant cannot reserve or run while stopping (never reaches MAIN).
+    await reserveCall(target, '1'.repeat(32), preStop, SNAP);
+    expect(code(await runCall(target, '1'.repeat(32)))).toBe('consent-needed');
+    expect(s.control.ops()).toHaveLength(0);
+
+    // Even a grant minted while paused cannot run (booked paused -> stopped).
+    const whilePaused = s.allow(SNAP, 'helper:h1');
+    await reserveCall(target, '2'.repeat(32), whilePaused, SNAP);
+    expect(code(await runCall(target, '2'.repeat(32)))).toBe('stopped');
+    expect(s.control.ops()).toHaveLength(0);
+
+    // After ownerResumes (e.g. _x.ai/subagent/cancel failed), pre-Stop grant is still dead, while a fresh grant runs.
+    s.service.ownerResumes(s.key, 'helper:h1');
+    await reserveCall(target, '3'.repeat(32), preStop, SNAP);
+    expect(code(await runCall(target, '3'.repeat(32)))).toBe('consent-needed');
+    expect(s.control.ops()).toHaveLength(0);
+
+    const fresh = s.allow(SNAP, 'helper:h1');
+    expect(code(await s.ask(SNAP, s.key, fresh))).toBe('page');
+    expect(s.control.ops()).toHaveLength(1);
+  });
+
   it('R12 C-1: a run whose pause the host heard before the Stop event that names it stays stopped once it resumes; its real end clears it', async () => {
     const s = await setup('work');
     s.allow(SNAP, 'run:r1');
@@ -630,7 +664,7 @@ describe('browser broker: keys and grants', () => {
       s.service.ownerWaits(s.key, 'run:r1');
       await reserveCall(target, 'f'.repeat(32), later, SNAP);
       expect(code(await s.ask(SNAP, s.key, s.allow(SNAP, 't1')))).toBe('page');
-      if (end === 'closeTab') s.service.closeTab('c1');
+      if (end === 'closeTab') void s.service.closeTab('c1');
       else s.control.emit({ conv: 'c1', kind: end, gen: 1, owners: ['t1'] });
       expect(s.told).toEqual([{ key: s.key, owner: 't1' }]);
       expect(reason(await runCall(target, 'f'.repeat(32)))).toBe('the run is paused');
@@ -659,7 +693,7 @@ describe('browser broker: keys and grants', () => {
       s.told.length = 0;
       // Booked after that Stop with the generation of its allow: MAIN refuses it.
       await reserveCall(target, 'e'.repeat(32), early, SNAP);
-      if (end === 'closeTab') s.service.closeTab('c1');
+      if (end === 'closeTab') void s.service.closeTab('c1');
       else {
         s.control.emit({ conv: 'c1', kind: 'state', state: 'stopped', gen: 2 });
         s.control.emit({ conv: 'c1', kind: end, gen: 2, owners: [] });
@@ -842,7 +876,7 @@ describe('browser broker: keys and grants', () => {
     // t2's booking was allowed before the Stop, which ended it: the close counts only work allowed since.
     const since = s.allow(SNAP, 't3');
     await reserveCall({ endpoint: s.endpoint, key: s.key }, 'e'.repeat(32), since, SNAP);
-    s.service.closeTab('c1');
+    void s.service.closeTab('c1');
     expect(s.told).toEqual([
       { key: s.key, owner: 't1' },
       { key: s.key, owner: 't3' },
@@ -861,7 +895,7 @@ describe('browser broker: keys and grants', () => {
     s.control.emit({ conv: 'c1', kind: 'stop', gen: 1, owners: [] });
     expect(s.told).toEqual([{ key: s.key, owner: 'run:r1' }]);
     s.told.length = 0;
-    s.service.closeTab('c1');
+    void s.service.closeTab('c1');
     expect(s.told).toEqual([{ key: s.key, owner: 'run:r1' }]);
     s.control.answer = () => PAGE;
     s.allow(SNAP, 't1');
@@ -882,7 +916,7 @@ describe('browser broker: keys and grants', () => {
     s.control.emit({ conv: 'c1', kind: 'stop', gen: 1, owners: [] });
     expect(s.told).toEqual([{ key: s.key, owner: 't1' }]);
     s.told.length = 0;
-    s.service.closeTab('c1');
+    void s.service.closeTab('c1');
     expect(s.told).toEqual([{ key: s.key, owner: 't1' }]);
     s.control.answer = () => PAGE;
     s.allow(SNAP, 'run:h1');
@@ -1093,6 +1127,184 @@ describe('browser broker: keys and grants', () => {
     s.allow(local);
     expect(code(await s.ask(local))).toBe('page');
     expect(s.control.ops().map((r) => r.op.kind)).toEqual(['screenshot', 'open', 'open']);
+  });
+
+  it('pre-flight no-vision and ledger blocked refusals do not burn steps, while step-limit still precedes them once reached', async () => {
+    const s = await setup('chat');
+    const shot: BrowserCall = { tool: 'browser_screenshot' };
+    const unlisted: BrowserCall = { tool: 'browser_open', url: 'https://unlisted.example/' };
+    for (let i = 0; i < 10; i++) {
+      s.allow(shot, 't1');
+      expect(code(await s.ask(shot))).toBe('no-vision');
+      s.allow(unlisted, 't1');
+      expect(code(await s.ask(unlisted))).toBe('blocked');
+    }
+    // Still has the full Chat step budget available.
+    for (let i = 0; i < STEPS_MAX.chat; i++) {
+      s.allow(SNAP, 't1');
+      expect(code(await s.ask(SNAP))).toBe('page');
+    }
+    // Once the budget is exhausted, step-limit fires before no-vision and ledger blocked.
+    s.allow(shot, 't1');
+    expect(code(await s.ask(shot))).toBe('step-limit');
+    s.allow(unlisted, 't1');
+    expect(code(await s.ask(unlisted))).toBe('step-limit');
+  });
+
+  it('closeTab returns a Promise that awaits MAIN completing the close op', async () => {
+    const s = await setup();
+    let releaseClose!: () => void;
+    s.control.answer = (req) =>
+      req.op.kind === 'close'
+        ? new Promise((resolve) => {
+            releaseClose = () => resolve(PAGE);
+          })
+        : PAGE;
+    let settled = false;
+    const closing = s.service.closeTab('c1').then((ok) => {
+      settled = true;
+      return ok;
+    });
+    await until(() => s.control.calls.some((c) => c.request.op.kind === 'close'));
+    await Promise.resolve();
+    expect(settled).toBe(false);
+    releaseClose();
+    expect(await closing).toBe(true);
+    expect(settled).toBe(true);
+  });
+
+  it('closeTab returns false when MAIN fails and arms a pendingClose barrier before any subsequent op', async () => {
+    const s = await setup('work');
+    const OPEN: BrowserCall = { tool: 'browser_open', url: 'http://127.0.0.1:8080/' };
+    let closeSucceeds = false;
+    let mainGen = 0;
+    s.control.answer = (req) => {
+      if (req.op.kind === 'close') {
+        if (!closeSucceeds) {
+          return { ok: false, code: 'failed', reason: 'ipc down', page: null, walk: null };
+        }
+        mainGen += 1;
+        s.control.emit({ conv: req.conv, kind: 'closed', gen: mainGen, owners: [] });
+        return PAGE;
+      }
+      if (req.gen < mainGen) {
+        return { ok: false, code: 'stopped', reason: 'the tab was closed', page: null, walk: null };
+      }
+      return PAGE;
+    };
+
+    // Open a tab before rewind so MAIN has a pre-rewind tab.
+    s.allow(OPEN, 't1');
+    expect(code(await s.ask(OPEN))).toBe('page');
+    expect(s.control.ops()).toHaveLength(1);
+
+    // Rewind closeTab fails in MAIN -> returns false and leaves pendingClose armed.
+    expect(await s.service.closeTab('c1')).toBe(false);
+
+    // While MAIN still rejects close, browser_snapshot retries close, returns browser-error, and NEVER sends snapshot to MAIN.
+    s.allow(SNAP, 't2');
+    expect(code(await s.ask(SNAP))).toBe('browser-error');
+    expect(s.control.ops()).toHaveLength(1);
+
+    // Once MAIN accepts close, browser_snapshot closes the pre-rewind tab and returns no-tab (still never runs snapshot).
+    closeSucceeds = true;
+    s.allow(SNAP, 't2');
+    expect(code(await s.ask(SNAP))).toBe('no-tab');
+    expect(s.control.ops()).toHaveLength(1);
+
+    // Now test browser_open while pendingClose is armed and MAIN closes a live pre-rewind tab (raising mainGen):
+    // close runs FIRST, raises mainGen, and the pre-close gen browser_open is NOT revived with the post-close gen —
+    // it is rejected (`stopped`) without sending `open` to MAIN, and a fresh post-close grant succeeds!
+    s.allow(OPEN, 't3');
+    expect(code(await s.ask(OPEN))).toBe('page');
+    closeSucceeds = false;
+    expect(await s.service.closeTab('c1')).toBe(false);
+
+    closeSucceeds = true;
+    const beforeCalls = s.control.calls.length;
+    s.allow(OPEN, 't4');
+    expect(code(await s.ask(OPEN))).toBe('stopped');
+    expect(s.control.calls.slice(beforeCalls).map((c) => c.request.op.kind)).toEqual(['close']);
+    // A fresh post-close grant (minted at mainGen) succeeds cleanly.
+    const afterCloseCalls = s.control.calls.length;
+    s.allow(OPEN, 't5');
+    expect(code(await s.ask(OPEN))).toBe('page');
+    expect(s.control.calls.slice(afterCloseCalls).map((c) => [c.request.op.kind, c.request.gen])).toEqual([
+      ['open', mainGen],
+    ]);
+  });
+
+  it('deferred close recovery never revives a revoked browser_open on independent close/stop, and allows open when no live tab raised gen', async () => {
+    const OPEN: BrowserCall = { tool: 'browser_open', url: 'http://127.0.0.1:8080/' };
+
+    // 1. Independent `closed` or `stop` event raises gen while deferred close is in flight:
+    // the gen-0 browser_open must NOT be revived with gen 1 and must never send `open` to MAIN.
+    for (const eventKind of ['closed', 'stop'] as const) {
+      const s = await setup('work');
+      let closeSucceeds = false;
+      let releaseClose!: () => void;
+      let closeInFlight = false;
+      s.control.answer = (req) => {
+        if (req.op.kind === 'close') {
+          if (!closeSucceeds) {
+            return { ok: false, code: 'failed', reason: 'ipc down', page: null, walk: null };
+          }
+          closeInFlight = true;
+          return new Promise((resolve) => {
+            releaseClose = () => resolve(PAGE);
+          });
+        }
+        return PAGE;
+      };
+
+      expect(await s.service.closeTab('c1')).toBe(false);
+
+      // Grant minted at gen 0 before the user's independent close/stop.
+      closeSucceeds = true;
+      s.allow(OPEN, 't1');
+      const asking = s.ask(OPEN);
+      await until(() => closeInFlight);
+
+      // User independently clicks Close or Stop while cleanup close is in flight, raising gen to 1.
+      s.control.emit({ conv: 'c1', kind: eventKind, gen: 1, owners: [] });
+      releaseClose();
+
+      expect(code(await asking), eventKind).toBe('stopped');
+      expect(s.control.ops(), eventKind).toEqual([]);
+
+      // Fresh post-close/post-stop grant minted at gen 1 succeeds cleanly.
+      s.allow(OPEN, 't2');
+      expect(code(await s.ask(OPEN)), eventKind).toBe('page');
+      expect(
+        s.control.ops().map((r) => [r.op.kind, r.gen]),
+        eventKind,
+      ).toEqual([['open', 1]]);
+      await s.service.close();
+    }
+
+    // 2. Deferred close confirms with NO live tab in MAIN (gen unchanged) and no intervening close/stop:
+    // browser_open proceeds cleanly with its original gen.
+    const sNoTab = await setup('work');
+    let failFirstClose = true;
+    sNoTab.control.answer = (req) => {
+      if (req.op.kind === 'close') {
+        if (failFirstClose) {
+          failFirstClose = false;
+          return { ok: false, code: 'failed', reason: 'ipc down', page: null, walk: null };
+        }
+        // No live tab in MAIN: close replies ok without emitting `closed` or raising gen.
+        return PAGE;
+      }
+      return PAGE;
+    };
+    expect(await sNoTab.service.closeTab('c1')).toBe(false);
+    const beforeNoTab = sNoTab.control.calls.length;
+    sNoTab.allow(OPEN, 't1');
+    expect(code(await sNoTab.ask(OPEN))).toBe('page');
+    expect(sNoTab.control.calls.slice(beforeNoTab).map((c) => [c.request.op.kind, c.request.gen])).toEqual([
+      ['close', 0],
+      ['open', 0],
+    ]);
   });
 
   it('unchecked URL fragment: MAIN opens a fragment only when the ledger holds it, else the address without it', async () => {
@@ -1329,7 +1541,7 @@ describe('browser broker: queue and take over', () => {
     s.control.emit({ conv: 'c1', kind: 'stop', gen: 6, owners: [] });
     expect(code(await s.ask(SNAP))).toBe('page');
     s.service.ownerEnded(s.key, 't4');
-    s.service.closeTab('c1');
+    void s.service.closeTab('c1');
     await until(() => s.control.calls.some((c) => c.request.op.kind === 'close'));
     expect(sent('c1')).toEqual([0, 1, 2, 5, 5, 6, 6]);
     expect(sent('c2')).toEqual([0]);
@@ -1554,5 +1766,454 @@ describe('R9 C-1: a ref is good only on the agent tab its list came from', () =>
       });
     }
     expect(s.service.refTab('c1')).toBeNull();
+  });
+
+  it('refusal-only blocked grant returns BROWSER_ERROR blocked without calling MAIN, checking the live ledger, or burning a step', async () => {
+    const s = await setup('chat');
+    const url = 'https://race.example/secret';
+    const open: BrowserCall = { tool: 'browser_open', url };
+    const id = 'call_blocked_1';
+    expect(
+      s.service.grant(s.key, {
+        toolCallId: id,
+        tool: 'browser_open',
+        sig: callSignature(open),
+        origin: null,
+        tab: null,
+        seen: null,
+        owner: 't1',
+        blocked: 'not from this chat',
+      }),
+    ).toBe(true);
+    // Even if a concurrent tool adds the URL to the live ledger before `reserve` and `run`, the refusal-only grant still blocks.
+    const bookingId = 'a'.repeat(32);
+    await reserveCall({ endpoint: s.endpoint, key: s.key }, bookingId, id, open);
+    s.ledger.add(url);
+    const reply = await runCall({ endpoint: s.endpoint, key: s.key }, bookingId);
+    expect(parseBrowserResultText(reply.text)).toMatchObject({
+      kind: 'error',
+      code: 'blocked',
+      reason: 'not from this chat',
+    });
+    expect(s.control.ops()).toEqual([]);
+
+    // Refusal-only grant did NOT burn a step: the owner still has the full chat step budget.
+    for (let i = 0; i < STEPS_MAX.chat; i += 1) {
+      const snapId = s.allow(SNAP, 't1');
+      expect(code(await s.ask(SNAP, s.key, snapId))).toBe('page');
+    }
+    const overId = s.allow(SNAP, 't1');
+    expect(code(await s.ask(SNAP, s.key, overId))).toBe('step-limit');
+
+    // Chat loopback refusal-only grant returns `blocked` with `local address` without touching MAIN.
+    const localOpen: BrowserCall = { tool: 'browser_open', url: 'http://localhost:5173/' };
+    const localId = 'call_blocked_local';
+    expect(
+      s.service.grant(s.key, {
+        toolCallId: localId,
+        tool: 'browser_open',
+        sig: callSignature(localOpen),
+        origin: null,
+        tab: null,
+        seen: null,
+        owner: 't2',
+        blocked: 'local address',
+      }),
+    ).toBe(true);
+    const localReply = await s.ask(localOpen, s.key, localId);
+    expect(parseBrowserResultText(localReply.text)).toMatchObject({
+      kind: 'error',
+      code: 'blocked',
+      reason: 'local address',
+    });
+    expect(s.control.ops().filter((op) => op.owner === 't2')).toEqual([]);
+  });
+});
+
+describe('closeTab confirmation, acting-op abort settlement, and screenshot hook', () => {
+  it('closeTab returns false and keeps pendingClose armed when MAIN emits closed synchronously then fails or times out', async () => {
+    for (const failCode of ['failed', 'timeout'] as const) {
+      const s = await setup('work');
+      let shouldFail = true;
+      let mainGen = 0;
+      s.control.answer = (req) => {
+        if (req.op.kind === 'close') {
+          if (shouldFail) {
+            mainGen += 1;
+            // MAIN emits `closed` synchronously when detaching the tab, before clearAfter fails or times out.
+            s.control.emit({ conv: req.conv, kind: 'closed', gen: mainGen, owners: [] });
+            return { ok: false, code: failCode, reason: null, page: null, walk: null };
+          }
+          return PAGE;
+        }
+        return PAGE;
+      };
+
+      expect(await s.service.closeTab('c1'), failCode).toBe(false);
+
+      // pendingClose must STILL be armed despite the synchronous `closed` event: next op retries close and fails closed.
+      s.allow(SNAP, 't2');
+      expect(code(await s.ask(SNAP)), failCode).toBe('browser-error');
+      expect(s.control.ops(), failCode).toEqual([]);
+
+      // Once MAIN's retry close confirms ok, pendingClose clears and the barrier rejects non-open with no-tab.
+      shouldFail = false;
+      s.allow(SNAP, 't2');
+      expect(code(await s.ask(SNAP)), failCode).toBe('no-tab');
+      expect(s.control.ops(), failCode).toEqual([]);
+
+      // Subsequent post-recovery snapshot reaches MAIN cleanly.
+      s.allow(SNAP, 't3');
+      expect(code(await s.ask(SNAP)), failCode).toBe('page');
+      expect(s.control.ops(), failCode).toHaveLength(1);
+      await s.service.close();
+    }
+  });
+
+  it('pendingClose barrier returns stopped and preserves pendingClose when a newer closeTab starts while barrier close is in flight', async () => {
+    const s = await setup('work');
+    let firstCloseFail = true;
+    const closeResolvers: Array<(reply: AgentTabReply) => void> = [];
+    s.control.answer = (req) => {
+      if (req.op.kind === 'close') {
+        if (firstCloseFail) {
+          firstCloseFail = false;
+          return { ok: false, code: 'failed', reason: null, page: null, walk: null };
+        }
+        return new Promise((resolve) => {
+          closeResolvers.push(resolve);
+        });
+      }
+      return PAGE;
+    };
+
+    expect(await s.service.closeTab('c1')).toBe(false);
+
+    // Start a job that hits the pendingClose barrier (seq 1).
+    s.allow(SNAP, 't1');
+    const asking = s.ask(SNAP);
+    await until(() => closeResolvers.length === 1);
+
+    // A newer rewind closeTab starts (seq 2) while barrier close is in flight.
+    const newerClose = s.service.closeTab('c1');
+    await until(() => closeResolvers.length === 2);
+
+    // Resolve the barrier's close (seq 1) ok -> must NOT clear seq 2's pendingClose, and must return stopped.
+    closeResolvers[0]!(PAGE);
+    expect(code(await asking)).toBe('stopped');
+    expect(s.control.ops()).toEqual([]);
+
+    // Fail the newer close (seq 2) -> pendingClose stays armed!
+    closeResolvers[1]!({ ok: false, code: 'failed', reason: null, page: null, walk: null });
+    expect(await newerClose).toBe(false);
+
+    // Next call still sees the armed pendingClose barrier.
+    s.control.answer = (req) =>
+      req.op.kind === 'close' ? { ok: false, code: 'failed', reason: null, page: null, walk: null } : PAGE;
+    s.allow(SNAP, 't2');
+    expect(code(await s.ask(SNAP))).toBe('browser-error');
+    expect(s.control.ops()).toEqual([]);
+  });
+
+  it('cancelCalls, ownerEnded, and ownerWaits on an in-flight acting op preserve sent-stopped (with start page) and sent-taken-over', async () => {
+    const startPage = facts({ url: 'https://start.example/checkout', title: 'Checkout' });
+    const actions: Array<['cancelCalls' | 'ownerEnded' | 'ownerWaits', (s: Setup, owner: string) => void]> = [
+      ['cancelCalls', (s, owner) => s.service.cancelCalls(s.key, owner)],
+      ['ownerEnded', (s, owner) => s.service.ownerEnded(s.key, owner)],
+      ['ownerWaits', (s, owner) => s.service.ownerWaits(s.key, owner)],
+    ];
+
+    for (const [label, trigger] of actions) {
+      for (const replyCode of ['sent-stopped', 'sent-taken-over'] as const) {
+        const s = await setup('work');
+        const addedUrls: string[] = [];
+        s.service.attach({
+          session: (key) => (s.sessions.has(key) ? { conv: s.sessions.get(key)!, images: false } : null),
+          allowsOpen: () => true,
+          ledgerAdd: (_key, add) => {
+            if ('url' in add) addedUrls.push(add.url);
+          },
+          holdCap: () => {},
+        });
+        let answer!: (reply: AgentTabReply) => void;
+        s.control.answer = (req) =>
+          req.op.kind === 'click'
+            ? new Promise((resolve) => {
+                answer = resolve;
+              })
+            : PAGE;
+
+        s.allow(CLICK, 'run:r1');
+        const asking = s.ask(CLICK);
+        await until(() => s.control.ops().length === 1);
+        trigger(s, 'run:r1');
+        await until(() => s.control.aborted.length === 1);
+
+        answer({ ok: false, code: replyCode, reason: null, page: startPage, walk: null });
+        const reply = await asking;
+        const parsed = parseBrowserResultText(reply.text);
+        expect(parsed, `${label} ${replyCode}`).toMatchObject({
+          kind: 'error',
+          code: replyCode,
+          reason: null,
+          page: { url: 'https://start.example/checkout', title: 'Checkout', part: 'no items', lines: [] },
+        });
+        expect(addedUrls, `${label} ${replyCode}`).toEqual([]);
+        await s.service.close();
+      }
+    }
+  });
+
+  it('cancelCalls on an in-flight acting op returns stopped on confirmed pre-act replies, and sent-stopped on raced PAGE, sent-timeout, lost, or grace timeout', async () => {
+    // 1. Confirmed pre-act stopped (including reason preservation) and pre-act refusals
+    const preActCases: Array<{
+      name: string;
+      call: BrowserCall;
+      reply: AgentTabReply;
+      expectedReason: string | null;
+    }> = [
+      {
+        name: 'confirmed stopped with tab closed reason',
+        call: CLICK,
+        reply: { ok: false, code: 'stopped', reason: TAB_CLOSED_REASON, page: null, walk: null },
+        expectedReason: TAB_CLOSED_REASON,
+      },
+      {
+        name: 'confirmed stopped with null reason',
+        call: CLICK,
+        reply: { ok: false, code: 'stopped', reason: null, page: null, walk: null },
+        expectedReason: null,
+      },
+      {
+        name: 'pre-act user-control refusal',
+        call: CLICK,
+        reply: USER_CONTROL,
+        expectedReason: null,
+      },
+      {
+        name: 'pre-act not-clickable refusal',
+        call: CLICK,
+        reply: { ok: false, code: 'not-clickable', reason: 'disabled', page: null, walk: null },
+        expectedReason: null,
+      },
+      {
+        name: 'browser_back stayed (nothing sent)',
+        call: { tool: 'browser_back' },
+        reply: { ok: true, page: facts({ stayed: true }), walk: PAGE.walk, read: null, image: null },
+        expectedReason: null,
+      },
+      {
+        name: 'pre-act timeout (no sent reason)',
+        call: CLICK,
+        reply: { ok: false, code: 'timeout', reason: null, page: null, walk: null },
+        expectedReason: null,
+      },
+    ];
+
+    for (const tc of preActCases) {
+      const s = await setup('work');
+      let answer!: (reply: AgentTabReply) => void;
+      s.control.answer = () =>
+        new Promise((resolve) => {
+          answer = resolve;
+        });
+      s.allow(tc.call, 'run:r1');
+      const asking = s.ask(tc.call);
+      await until(() => s.control.ops().length === 1);
+      s.service.cancelCalls(s.key, 'run:r1');
+      await until(() => s.control.aborted.length === 1);
+      answer(tc.reply);
+      const parsed = parseBrowserResultText((await asking).text);
+      expect(parsed, tc.name).toMatchObject({ kind: 'error', code: 'stopped', reason: tc.expectedReason });
+      await s.service.close();
+    }
+
+    // 2. Raced ok PAGE (must fail closed to sent-stopped without leaking post-stop URL to ledger)
+    {
+      const s = await setup('work');
+      const addedUrls: string[] = [];
+      s.service.attach({
+        session: (key) => (s.sessions.has(key) ? { conv: s.sessions.get(key)!, images: false } : null),
+        allowsOpen: () => true,
+        ledgerAdd: (_key, add) => {
+          if ('url' in add) addedUrls.push(add.url);
+        },
+        holdCap: () => {},
+      });
+      let answer!: (reply: AgentTabReply) => void;
+      s.control.answer = () =>
+        new Promise((resolve) => {
+          answer = resolve;
+        });
+      s.allow(CLICK, 'run:r1');
+      const asking = s.ask(CLICK);
+      await until(() => s.control.ops().length === 1);
+      s.service.cancelCalls(s.key, 'run:r1');
+      await until(() => s.control.aborted.length === 1);
+      answer({
+        ok: true,
+        page: facts({ url: 'https://post-stop.example/secret', title: 'Secret' }),
+        walk: PAGE.walk,
+        read: null,
+        image: null,
+      });
+      const reply = await asking;
+      expect(parseBrowserResultText(reply.text)).toMatchObject({ kind: 'error', code: 'sent-stopped', page: null });
+      expect(reply.text).not.toContain('post-stop.example');
+      expect(addedUrls).toEqual([]);
+      await s.service.close();
+    }
+
+    // 3. Timeout with sent reasons + lost reply -> fail closed to sent-stopped
+    for (const timeoutReason of BROWSER_ERROR_REASONS.timeout ?? []) {
+      const s = await setup('work');
+      let answer!: (reply: AgentTabReply) => void;
+      s.control.answer = () =>
+        new Promise((resolve) => {
+          answer = resolve;
+        });
+      s.allow(CLICK, 'run:r1');
+      const asking = s.ask(CLICK);
+      await until(() => s.control.ops().length === 1);
+      s.service.cancelCalls(s.key, 'run:r1');
+      await until(() => s.control.aborted.length === 1);
+      answer({ ok: false, code: 'timeout', reason: timeoutReason, page: null, walk: null });
+      expect(code(await asking), timeoutReason).toBe('sent-stopped');
+      await s.service.close();
+    }
+    {
+      const s = await setup('work');
+      let rejectCall!: (error: Error) => void;
+      s.control.answer = () =>
+        new Promise((_resolve, reject) => {
+          rejectCall = reject;
+        });
+      s.allow(CLICK, 'run:r1');
+      const asking = s.ask(CLICK);
+      await until(() => s.control.ops().length === 1);
+      s.service.cancelCalls(s.key, 'run:r1');
+      await until(() => s.control.aborted.length === 1);
+      rejectCall(new Error('channel dropped'));
+      expect(code(await asking)).toBe('sent-stopped');
+      await s.service.close();
+    }
+
+    // 4. Grace timeout expires while MAIN never replies -> fail closed to sent-stopped
+    {
+      const s = await setup('work');
+      vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+      s.control.answer = () => new Promise(() => {});
+      s.allow(CLICK, 'run:r1');
+      const asking = s.ask(CLICK);
+      await until(() => s.control.ops().length === 1);
+      s.service.cancelCalls(s.key, 'run:r1');
+      await until(() => s.control.aborted.length === 1);
+      let settled = false;
+      void asking.then(() => {
+        settled = true;
+      });
+      await vi.advanceTimersByTimeAsync(ABORT_SETTLE_WAIT_MS - 1);
+      expect(settled).toBe(false);
+      await vi.advanceTimersByTimeAsync(1);
+      vi.useRealTimers();
+      expect(code(await asking)).toBe('sent-stopped');
+      await s.service.close();
+    }
+  });
+
+  it('revokeKey, client disconnect (gone), and service.close break out of an acting-op abort grace wait immediately', async () => {
+    for (const hardEnd of ['revoke', 'close', 'gone'] as const) {
+      const s = await setup('work');
+      vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+      s.control.answer = () => new Promise(() => {});
+      const callId = s.allow(CLICK, 'run:r1');
+      let asking: Promise<BrokerReply>;
+      let socket: ReturnType<typeof connect> | null = null;
+      if (hardEnd === 'gone') {
+        const bookingId = '9'.repeat(32);
+        await reserveCall({ endpoint: s.endpoint, key: s.key }, bookingId, callId, CLICK);
+        socket = connect(s.endpoint, () => socket!.write(askLine(s.key, bookingId)));
+        socket.on('error', () => {});
+        asking = Promise.resolve({ text: '', image: null });
+      } else {
+        asking = s.ask(CLICK, s.key, callId);
+      }
+      await until(() => s.control.ops().length === 1);
+
+      // Enter the 4s soft-abort grace wait first (do NOT advance timers!).
+      s.service.cancelCalls(s.key, 'run:r1');
+      await until(() => s.control.aborted.length === 1);
+
+      if (hardEnd === 'revoke') {
+        s.service.revokeKey(s.key);
+        expect(code(await asking)).toBe('off');
+      } else if (hardEnd === 'close') {
+        await s.service.close();
+        expect(code(await asking)).toBe('browser-error');
+      } else {
+        socket!.destroy();
+        // Second call on a different key or same key verifies queue drained immediately without advancing timers.
+        s.allow(SNAP, 't2');
+        s.control.answer = () => PAGE;
+        expect(code(await s.ask(SNAP))).toBe('page');
+      }
+      // Control.abort must only have been sent once for the aborted call.
+      expect(s.control.aborted, hardEnd).toHaveLength(1);
+      vi.useRealTimers();
+      await s.service.close();
+    }
+  });
+
+  it('BrowserHooks.screenshot receives (conv, toolCallId, image) and is awaited before askBroker resolves; hook failure does not break screenshot', async () => {
+    const s = await setup('chat');
+    const shot: BrowserCall = { tool: 'browser_screenshot' };
+    s.images.add(s.key);
+    s.control.answer = () => ({ ...PAGE, walk: null, image: { data: 'QUFB', width: 640, height: 480 } });
+
+    const calls: Array<{ conv: string; toolCallId: string; image: { mimeType: string; data: string } }> = [];
+    let releaseHook!: () => void;
+    let shouldThrow = false;
+    s.service.attach({
+      session: (key) => (s.sessions.has(key) ? { conv: s.sessions.get(key)!, images: s.images.has(key) } : null),
+      allowsOpen: () => true,
+      ledgerAdd: () => {},
+      holdCap: () => {},
+      screenshot: async (conv, toolCallId, image) => {
+        calls.push({ conv, toolCallId, image });
+        if (shouldThrow) throw new Error('ENOSPC');
+        await new Promise<void>((resolve) => {
+          releaseHook = resolve;
+        });
+      },
+    });
+
+    const id1 = s.allow(shot, 't1', null, s.key, 'toolu_shot_1');
+    let resolved = false;
+    const asking = s.ask(shot, s.key, id1).then((reply) => {
+      resolved = true;
+      return reply;
+    });
+    await until(() => calls.length === 1);
+    expect(calls[0]).toEqual({
+      conv: 'c1',
+      toolCallId: 'toolu_shot_1',
+      image: { mimeType: 'image/jpeg', data: 'QUFB' },
+    });
+    // askBroker must not resolve until hooks.screenshot settles.
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    expect(resolved).toBe(false);
+    releaseHook();
+    const reply1 = await asking;
+    expect(code(reply1)).toBe('shot');
+    expect(reply1.image).toEqual({ mimeType: 'image/jpeg', data: 'QUFB' });
+
+    // A failing hook (e.g. disk full) must NOT break the browser_screenshot tool call.
+    shouldThrow = true;
+    const id2 = s.allow(shot, 't1', null, s.key, 'toolu_shot_2');
+    const reply2 = await s.ask(shot, s.key, id2);
+    expect(code(reply2)).toBe('shot');
+    expect(reply2.image).toEqual({ mimeType: 'image/jpeg', data: 'QUFB' });
+    expect(calls).toHaveLength(2);
+    expect(calls[1]!.toolCallId).toBe('toolu_shot_2');
   });
 });

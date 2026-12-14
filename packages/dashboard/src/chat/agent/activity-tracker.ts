@@ -56,6 +56,8 @@ interface HelperLive {
   address: string | null;
   /** Stop was sent and no end came yet. */
   stopping: boolean;
+  /** The agent accepted this host's Stop of this attempt; waiting for `subagent_finished`. */
+  stopTaken: boolean;
 }
 
 /** A helper's own live lines, as far as what it does now needs them. */
@@ -233,6 +235,28 @@ export class ActivityTracker {
     };
   }
 
+  /** Whether `child` (child session id or subagent id) ended in this process. */
+  hasEndedHelper(child: string): boolean {
+    return this.helpersEnded.has(child);
+  }
+
+  /** The live helper's child session id whose `subagentId` matches `subagentId`, or `subagentId` if it is a live child id. */
+  findBySubagentId(subagentId: string): string | null {
+    for (const [child, helper] of this.helpers) {
+      if (helper.subagentId === subagentId) return child;
+    }
+    return this.helpers.has(subagentId) ? subagentId : null;
+  }
+
+  /** Whether any live schedule is currently firing `childId` (or `subagentId`). */
+  isScheduledRun(childId: string, subagentId?: string | null): boolean {
+    for (const schedule of this.schedules.values()) {
+      if (schedule.firing === null) continue;
+      if (schedule.firing === childId || (subagentId != null && schedule.firing === subagentId)) return true;
+    }
+    return false;
+  }
+
   /**
    * The child sessions of the attempts of the row that `child` (any attempt's id) is on, oldest first: of a running
    * helper, or of a workflow agent that ended in this process; `[child]` for any other.
@@ -246,18 +270,31 @@ export class ActivityTracker {
   }
 
   /** Stop was sent (`true`) or failed (`false`) for a helper, by any attempt's id; true when that changed it. */
-  setHelperStopping(child: string, stopping: boolean): boolean {
+  setHelperStopping(child: string, stopping: boolean, subagentId?: string): boolean {
     const at = this.resolve(child);
     const helper = at === null ? undefined : this.helpers.get(at);
-    if (helper === undefined || helper.stopping === stopping) return false;
+    if (helper === undefined || (subagentId !== undefined && helper.subagentId !== subagentId)) return false;
+    if (!stopping && helper.stopTaken) return false;
+    if (helper.stopping === stopping) return false;
     helper.stopping = stopping;
     this.agentChanges++;
     return true;
   }
 
+  /** Whether the agent already accepted this host's Stop of the live helper attempt (`child` + `subagentId`). */
+  isHelperStopTaken(child: string, subagentId: string): boolean {
+    const at = this.resolve(child);
+    const helper = at === null ? undefined : this.helpers.get(at);
+    return helper !== undefined && helper.subagentId === subagentId && helper.stopTaken;
+  }
+
   /** The agent took this host's Stop of the helper (any attempt's id): its row reads "Stopped by you". */
-  stopTaken(child: string): boolean {
+  stopTaken(child: string, subagentId?: string): boolean {
     const at = this.resolve(child) ?? child;
+    const helper = this.helpers.get(at);
+    if (helper !== undefined && (subagentId === undefined || helper.subagentId === subagentId)) {
+      helper.stopTaken = true;
+    }
     if (this.stoppedHere.has(at)) return false;
     this.stoppedHere.add(at);
     for (const old of this.stoppedHere) {
@@ -404,6 +441,7 @@ export class ActivityTracker {
           mark: this.spawns++,
           address: id(u.agentAddress),
           stopping: false,
+          stopTaken: false,
         });
         this.agentChanges++;
         return true;

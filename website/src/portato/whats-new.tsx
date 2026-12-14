@@ -11,6 +11,8 @@ import { pastDemoFor, pastPosterFor } from './past-demos';
 
 /** The What's new highlights of the `#more` section of /, in this order. */
 export const MORE_DEMOS: readonly SiteDemoKey[] = [
+  'agent-browser',
+  'onepassword-fill',
   'peek-links',
   'peek-dev-server',
   'code-preview',

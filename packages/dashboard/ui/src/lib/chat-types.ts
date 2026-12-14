@@ -271,15 +271,24 @@ export const REWIND_FILES_MAX = 200;
 /**
  * How a rewind ended, on the conversation's stream. `done`: the thread was cut before `entry` (`restored` files put
  * back). `partial`: as `done`, but the agent could not put `failed` back (redacted, at most {@link REWIND_FILES_MAX},
- * and `failedMore` past those) and keeps no copy of them. `changed`: a file changed outside the agent since the plan
- * showed it clean: nothing was rewound, and the page plans again. `refused`: the agent said no. `tasks`: a command or
- * schedule of the removed part could not be stopped, and nothing was rewound. `stopped`: the agent exited before its
- * reply. `failed`: the agent could not be started or loaded, or the engine is not running. `load-slow`: the agent did
- * not open the cold conversation in time; nothing was rewound.
+ * and `failedMore` past those) and keeps no copy of them. `browserCloseFailed`: the agent browser tab did not close
+ * when rewinding, so the person should close it in Peek before continuing. `changed`: a file changed outside the agent
+ * since the plan showed it clean: nothing was rewound, and the page plans again. `refused`: the agent said no. `tasks`:
+ * a command or schedule of the removed part could not be stopped, and nothing was rewound. `stopped`: the agent exited
+ * before its reply. `failed`: the agent could not be started or loaded, or the engine is not running. `load-slow`: the
+ * agent did not open the cold conversation in time; nothing was rewound.
  */
 export type RewindEnd =
-  | { outcome: 'done'; mode: RewindMode; restored: number; entry: number }
-  | { outcome: 'partial'; mode: RewindMode; restored: number; entry: number; failed: string[]; failedMore: number }
+  | { outcome: 'done'; mode: RewindMode; restored: number; entry: number; browserCloseFailed?: true }
+  | {
+      outcome: 'partial';
+      mode: RewindMode;
+      restored: number;
+      entry: number;
+      failed: string[];
+      failedMore: number;
+      browserCloseFailed?: true;
+    }
   | { outcome: 'changed' }
   | { outcome: 'refused' | 'tasks' | 'stopped' | 'failed' | 'load-slow' };
 

@@ -21,7 +21,8 @@ import { CHAT, fill } from '../ui/src/lib/chat-strings.js';
 import type { ChatMode, RewindEndMark, RewindMode, RewindPlan } from '../ui/src/lib/chat-types.js';
 import { toast } from '../ui/src/lib/toast.js';
 import type { TranscriptEntry } from '../ui/src/lib/types.js';
-import { useRewind } from '../ui/src/pages/chat/use-rewind.js';
+import { applyAgentTabMessage, dropAgentTabs, webPaneSnapshot } from '../ui/src/lib/web-view.js';
+import { rewindDoneWords, useRewind } from '../ui/src/pages/chat/use-rewind.js';
 import { mount, rerender, unmountAll } from './helpers/mount.js';
 import {
   accessibleName,
@@ -726,5 +727,86 @@ describe('useRewind: the marks of a slow rewind and an end with no rewind', () =
     expect(draft).toEqual({ value: 'Add a retry', id: 'c1' });
     expect(said).toEqual([words]);
     success.mockRestore();
+  });
+
+  it('surfaces browserCloseFailed as a warning toast (with Show in Peek when tab exists) and in partial rewind text', async () => {
+    expect(
+      rewindDoneWords({ outcome: 'done', mode: 'conversation', restored: 0, entry: 0, browserCloseFailed: true }),
+    ).toEqual({ toast: H.browserTabOpen, status: H.statusBrowserTabOpen });
+    expect(rewindDoneWords({ outcome: 'done', mode: 'all', restored: 2, entry: 0, browserCloseFailed: true })).toEqual({
+      toast: fill(H.browserTabOpenFiles, { files: fill(H.nFiles, { n: 2 }) }),
+      status: fill(H.statusBrowserTabOpenFiles, { files: fill(H.nFiles, { n: 2 }) }),
+    });
+
+    api = stubApi({ 'POST /chat/conversations/c1/rewind/plan': FILES, 'POST /chat/conversations/c1/rewind': {} });
+    const success = vi.spyOn(toast, 'success');
+    const warning = vi.spyOn(toast, 'warning');
+    const customGet = vi
+      .spyOn(customElements, 'get')
+      .mockImplementation((name) =>
+        name === 'webview' ? (HTMLElement as unknown as CustomElementConstructor) : undefined,
+      );
+    applyAgentTabMessage({ type: 'open', ticket: 'a'.repeat(32), conv: 'c1', mode: 'work' });
+    const draft: { value: string; id?: string } = { value: '' };
+    const said: string[] = [];
+    try {
+      mount(createElement(WorkHarness, { end: null, draft, said }));
+      act(() => document.querySelector<HTMLButtonElement>('button')!.click());
+      await waitFor(() => byRole(document.body, 'dialog', H.rewindTitle) !== null && buttons().includes(H.confirm));
+      act(() => button(H.confirm).click());
+      await waitFor(() => buttons().includes(H.working));
+      rerender(
+        createElement(WorkHarness, {
+          end: { n: 1, end: { outcome: 'done', mode: 'all', restored: 3, entry: 0, browserCloseFailed: true } },
+          draft,
+          said,
+        }),
+      );
+      await waitFor(() => byRole(document.body, 'dialog', H.rewindTitle) === null);
+      const expectedToast = fill(H.browserTabOpenFiles, { files: fill(H.nFiles, { n: 3 }) });
+      const expectedStatus = fill(H.statusBrowserTabOpenFiles, { files: fill(H.nFiles, { n: 3 }) });
+      expect(success).not.toHaveBeenCalled();
+      expect(warning).toHaveBeenCalledTimes(1);
+      expect(warning.mock.calls[0]![0]).toBe(expectedToast);
+      const action = warning.mock.calls[0]![1]?.action;
+      expect(action?.label).toBe(H.showBrowserTab);
+      expect(webPaneSnapshot().shown).toBe(false);
+      action!.onClick('toast-1');
+      expect(webPaneSnapshot().shown).toBe(true);
+      expect(said).toEqual([expectedStatus]);
+
+      // Partial rewind with browserCloseFailed also names the unclosed browser tab.
+      unmountAll();
+      mount(createElement(WorkHarness, { end: null, draft: { value: '' }, said: [] }));
+      act(() => document.querySelector<HTMLButtonElement>('button')!.click());
+      await waitFor(() => byRole(document.body, 'dialog', H.rewindTitle) !== null && buttons().includes(H.confirm));
+      act(() => button(H.confirm).click());
+      await waitFor(() => buttons().includes(H.working));
+      rerender(
+        createElement(WorkHarness, {
+          end: {
+            n: 1,
+            end: {
+              outcome: 'partial',
+              mode: 'all',
+              restored: 1,
+              entry: 0,
+              failed: ['src/upload.ts'],
+              failedMore: 0,
+              browserCloseFailed: true,
+            },
+          },
+          draft: { value: '' },
+          said: [],
+        }),
+      );
+      const partialWords = fill(H.errPartialBrowserTab, { files: H.oneFile });
+      await waitFor(() => text().includes(partialWords));
+    } finally {
+      dropAgentTabs();
+      customGet.mockRestore();
+      warning.mockRestore();
+      success.mockRestore();
+    }
   });
 });

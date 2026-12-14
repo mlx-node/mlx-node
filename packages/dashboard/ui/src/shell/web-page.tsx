@@ -12,7 +12,7 @@ import {
   useState,
   useSyncExternalStore,
 } from 'react';
-import { useNavigate } from 'react-router-dom';
+import { useLocation, useNavigate } from 'react-router-dom';
 
 import { CompactField } from '../components/arc-x/compact-field/compact-field';
 import { IconButton } from '../components/arc-x/icon-button/icon-button';
@@ -129,7 +129,7 @@ import {
   reportTab,
   type WebTab,
 } from '../lib/web-view';
-import { AgentBar, AgentBlocked, agentView, focusTakeOver } from './agent-bar';
+import { AgentBar, AgentBlocked, agentView, focusBarAction, focusTakeOver } from './agent-bar';
 import { PeekHint } from './peek-hint';
 import { PeekKey } from './peek-key';
 import { PeekNotice, PeekSaveNotice } from './peek-notice';
@@ -1166,6 +1166,7 @@ function PageTabPage({
   const barRef = useRef<HTMLDivElement | null>(null);
   const [pressNudge, setPressNudge] = useState(0);
   const mac = isMacPlatform();
+  const location = useLocation();
   const navigate = useNavigate();
   const browser = useBrowserInfo();
   const openIn = fill(WEB.openIn, { browser: browser.name });
@@ -1203,10 +1204,30 @@ function PageTabPage({
   const [googleDismissed, setGoogleDismissed] = useState(false);
   const [notice, setNotice] = useState(() => via === 'click' && !peekNoticeSeen());
   const [hadNotice] = useState(notice);
+  const hasPageUrl = tab.kind === 'preview' || !isAgent || tabKindOf(page.url) !== null;
   const openOutside = (): void => {
+    if (!hasPageUrl) return;
     if (tab.kind === 'preview') openPreviewInBrowser(tab.previewId);
-    else if (tab.kind !== 'agent' || tabKindOf(page.url) !== null) openInBrowser(page.url);
+    else openInBrowser(page.url);
   };
+  const onSameChat =
+    tab.kind === 'agent' && location.pathname === '/chat' && new URLSearchParams(location.search).get('c') === tab.conv;
+  const openChat =
+    tab.kind === 'agent' && (!onSameChat || control === 'asking')
+      ? (): void => {
+          if (!onSameChat) {
+            void navigate(`/chat?c=${encodeURIComponent(tab.conv)}`);
+            return;
+          }
+          const card = document.querySelector<HTMLElement>('[data-interaction-card]');
+          if (card !== null) {
+            card.scrollIntoView({ block: 'nearest' });
+            (card.querySelector<HTMLElement>('button:not([disabled])') ?? card).focus({ preventScroll: true });
+          } else {
+            focusBarAction(barRef.current);
+          }
+        }
+      : undefined;
   // MAIN reads sign-in forms of web and local guests only: an agent tab's session runs no frame preload.
   const pageGone = page.crashed || page.failure !== null;
   const signIn = usePeekSignin(tab.id, signsIn, editing, !active || pageGone, ref, {
@@ -1566,12 +1587,12 @@ function PageTabPage({
         ) : (
           <Tooltip content={WEB.copyLink}>
             <span>
-              <CopyButton value={page.url} label={WEB.copyLink} iconOnly variant="plain" />
+              <CopyButton value={page.url} label={WEB.copyLink} iconOnly variant="plain" disabled={!hasPageUrl} />
             </span>
           </Tooltip>
         )}
         <Tooltip content={openIn}>
-          <Button variant="ghost" size="sm" aria-label={openIn} onClick={openOutside}>
+          <Button variant="ghost" size="sm" aria-label={openIn} disabled={!hasPageUrl} onClick={openOutside}>
             {browser.icon === null ? (
               <Compass size={16} strokeWidth={1.75} aria-hidden="true" />
             ) : (
@@ -1603,6 +1624,8 @@ function PageTabPage({
             }}
             onHandBack={() => agentTabAction(tab.id, 'hand-back')}
             onStop={() => agentTabAction(tab.id, 'stop')}
+            onOpenChat={openChat}
+            onFoldFocus={() => ref.current?.focus({ preventScroll: true })}
           />
         ) : null}
         {tab.kind === 'agent' && blocked !== null ? (
@@ -1713,6 +1736,11 @@ function PageTabPage({
               aria-hidden="true"
               onPointerDown={(event) => {
                 event.preventDefault();
+                if (control === 'asking') {
+                  if (openChat !== undefined) openChat();
+                  else focusBarAction(barRef.current);
+                  return;
+                }
                 if (control !== 'driving') return;
                 focusTakeOver(barRef.current);
                 setPressNudge((n) => n + 1);
@@ -1727,9 +1755,11 @@ function PageTabPage({
                 description={pageText(WEB.crashed)}
                 action={
                   <div className={styles.actions}>
-                    <Button variant="secondary" size="sm" onClick={() => ref.current?.reload()}>
-                      {WEB.reloadPage}
-                    </Button>
+                    {locked ? null : (
+                      <Button variant="secondary" size="sm" onClick={() => run('reload')}>
+                        {WEB.reloadPage}
+                      </Button>
+                    )}
                     <Button variant="ghost" size="sm" onClick={() => closeTab(tab.id)}>
                       {WEB.pane.closeTab}
                     </Button>
@@ -1758,9 +1788,11 @@ function PageTabPage({
                         {WEB.retry}
                       </Button>
                     )}
-                    <Button variant="ghost" size="sm" onClick={openOutside}>
-                      {local ? openIn : WEB.openInBrowser}
-                    </Button>
+                    {hasPageUrl ? (
+                      <Button variant="ghost" size="sm" onClick={openOutside}>
+                        {local ? openIn : WEB.openInBrowser}
+                      </Button>
+                    ) : null}
                   </div>
                 }
               />

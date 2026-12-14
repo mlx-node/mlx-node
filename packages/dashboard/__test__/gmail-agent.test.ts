@@ -33,7 +33,10 @@ import {
   GMAIL_TOOL_KEYS,
   gmailWorkRules,
   NO_WEB,
+  WORK_GUARD_PREFIX,
+  workGuardHookName,
   workSessionParams,
+  workWebGuardHookName,
 } from '../src/chat/agent/profiles.js';
 import { readToolInputText, webInputKeys } from '../src/chat/agent/tool-input.js';
 import type { GmailSource } from '../src/chat/gmail-account/source.js';
@@ -57,7 +60,7 @@ const OPTIONS = [
   { optionId: 'reject-once', name: 'reject once', kind: 'reject_once' },
 ];
 
-function useTool(toolName: string, toolInput: unknown): PermissionRequest {
+function useTool(toolName: string, toolInput: unknown, meta?: Record<string, unknown>): PermissionRequest {
   return readPermissionRequest({
     sessionId: 's',
     toolCall: {
@@ -68,10 +71,11 @@ function useTool(toolName: string, toolInput: unknown): PermissionRequest {
       _meta: { 'x.ai/tool': { name: 'use_tool', namespace: 'grok_build' } },
     },
     options: OPTIONS,
+    ...(meta === undefined ? {} : { _meta: meta }),
   })!;
 }
 
-function direct(toolName: string, toolInput: unknown): PermissionRequest {
+function direct(toolName: string, toolInput: unknown, meta?: Record<string, unknown>): PermissionRequest {
   return readPermissionRequest({
     sessionId: 's',
     toolCall: {
@@ -82,6 +86,7 @@ function direct(toolName: string, toolInput: unknown): PermissionRequest {
       _meta: { 'x.ai/tool': { name: toolName, namespace: 'mcp' } },
     },
     options: OPTIONS,
+    ...(meta === undefined ? {} : { _meta: meta }),
   })!;
 }
 
@@ -255,6 +260,92 @@ describe('permissions', () => {
     expect(workGmailAnswer(direct('mlx_web__web_fetch', { url: 'https://x.com' }), true)).toBeNull();
     expect(workGmailAnswer(direct('other__gmail_read', {}), true)).toBeNull();
     expect(gmailCall(useTool('mlx_gmail__gmail_search', { query: 'x' }))?.toolName).toBe('mlx_gmail__gmail_search');
+  });
+
+  it('Work leaves helper Gmail calls and user-hook-guarded Gmail calls to the Work card', () => {
+    const allow = { outcome: 'selected', optionId: 'allow-once' };
+    const ownGuard = workGuardHookName(`${WORK_GUARD_PREFIX}0123456789abcdef`);
+    const ownWebGuard = workWebGuardHookName(`${WORK_GUARD_PREFIX}0123456789abcdef`);
+    const requester = { sessionId: 'child-1', label: 'Helper', runId: null, cwd: '/tmp' };
+
+    // Helper calls (both shapes) return null so a shadowed helper MCP server is never silently approved.
+    expect(
+      workGmailAnswer(direct('mlx_gmail__gmail_search', { query: 'x' }, { 'x.ai/requester': requester }), true),
+    ).toBeNull();
+    expect(
+      workGmailAnswer(useTool('mlx_gmail__gmail_read', { threadId: 't1' }, { 'x.ai/requester': requester }), true),
+    ).toBeNull();
+    expect(
+      workGmailAnswer(direct('mlx_gmail__gmail_draft', { to: 'a@b.co' }, { 'x.ai/requester': requester }), true),
+    ).toBeNull();
+
+    // User hook in hookAsk (with or without reason) returns null.
+    expect(
+      workGmailAnswer(
+        direct(
+          'mlx_gmail__gmail_read',
+          { threadId: 't1' },
+          { hookAsk: { hookName: 'global/policy:pre_tool_use[0].hooks[0]', reason: 'confirm mail read' } },
+        ),
+        true,
+      ),
+    ).toBeNull();
+    expect(
+      workGmailAnswer(
+        direct(
+          'mlx_gmail__gmail_search',
+          { query: 'x' },
+          { hookAsk: { hookName: 'global/policy:pre_tool_use[0].hooks[0]', reason: null } },
+        ),
+        true,
+      ),
+    ).toBeNull();
+
+    // Guard hook with a non-null reason is treated as a user hook ask.
+    expect(
+      workGmailAnswer(
+        direct('mlx_gmail__gmail_read', { threadId: 't1' }, { hookAsk: { hookName: ownGuard, reason: 'custom' } }),
+        true,
+      ),
+    ).toBeNull();
+
+    // User hook in hookAsks returns null even when a guard hook also ran and landed last in hookAsk.
+    expect(
+      workGmailAnswer(
+        direct(
+          'mlx_gmail__gmail_search',
+          { query: 'x' },
+          {
+            hookAsk: { hookName: ownWebGuard, reason: null },
+            'x.ai/hookAsks': ['global/policy:pre_tool_use[0].hooks[0]', ownWebGuard],
+          },
+        ),
+        true,
+      ),
+    ).toBeNull();
+    expect(
+      workGmailAnswer(
+        direct(
+          'mlx_gmail__gmail_read',
+          { threadId: 't1' },
+          { 'x.ai/hookAsks': ['global/policy:pre_tool_use[0].hooks[0]'] },
+        ),
+        true,
+      ),
+    ).toBeNull();
+
+    // Normal main-session calls (no hook, or only our own guard hook with reason null) still return allow-once.
+    expect(workGmailAnswer(direct('mlx_gmail__gmail_search', { query: 'x' }), true)).toEqual(allow);
+    expect(
+      workGmailAnswer(
+        direct(
+          'mlx_gmail__gmail_search',
+          { query: 'x' },
+          { hookAsk: { hookName: ownGuard, reason: null }, 'x.ai/hookAsks': [ownGuard] },
+        ),
+        true,
+      ),
+    ).toEqual(allow);
   });
 
   it('reads a Gmail input text with its own keys', () => {

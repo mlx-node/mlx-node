@@ -80,6 +80,8 @@ export interface ChatPaths {
   gmailDrafts: string;
   /** The 0700 folder of the local socket `mlx_browser` asks for its calls (`browser-host/broker.ts`). */
   browserBroker: string;
+  /** Sidecar JPEG screenshots for `use_tool` browser screenshot calls (`browser-shots.ts`), mode 0700/0600. */
+  browserShots: string;
   /** 1Password: the accounts Portato connects to (`onepassword/accounts.ts`): names, UUIDs, addresses; no secret. */
   onePassword: string;
   /** 1Password: the Password book (`onepassword/book.ts`): item references, titles, usernames, websites; no value. */
@@ -124,6 +126,7 @@ export function chatPaths(root: string = defaultChatRoot()): ChatPaths {
     gmailBroker: join(root, 'gmail'),
     gmailDrafts: join(root, 'gmail-drafts'),
     browserBroker: join(root, 'browser'),
+    browserShots: join(root, 'browser-shots'),
     onePassword: join(root, 'onepassword.json'),
     passwordBook: join(root, 'password-book.json'),
     loginsBroker: join(root, 'logins'),

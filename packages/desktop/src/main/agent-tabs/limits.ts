@@ -15,7 +15,7 @@ export const AGENT_TAB_ID_MAX_CHARS = 128;
  * page agent issues none past it.
  */
 export const REF_MAX = 999_999_999;
-export const OP_BUDGET_MS = { open: 30_000, act: 20_000, look: 10_000, release: 2_000 } as const;
+export const OP_BUDGET_MS = { open: 30_000, act: 20_000, look: 10_000, release: 2_000, close: 5_000 } as const;
 export const WALK_ITEMS_MAX = 3_000;
 export const WALK_SECTIONS_MAX = 500;
 export const READ_STEPS_MAX = 200_000;
@@ -55,8 +55,9 @@ export function opBudgetMs(op: AgentTabOp): number {
       return OP_BUDGET_MS.look;
     case 'release':
     case 'end':
-    case 'close':
       return OP_BUDGET_MS.release;
+    case 'close':
+      return OP_BUDGET_MS.close;
     default:
       return OP_BUDGET_MS.act;
   }

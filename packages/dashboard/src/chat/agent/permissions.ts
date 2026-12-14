@@ -16,7 +16,13 @@ import { mcpOutputText } from '../../agent-sessions/mcp-output.js';
 import type { TranscriptEntry } from '../../agent-sessions/types.js';
 import type { PermissionRequest, PromptResultFacts } from '../acp/messages.js';
 import { parsePages, PDF_READER_PAGES } from '../attachment-rule.js';
-import { BROWSER_TOOL_PREFIX, readBrowserArgs, type BrowserCall, type BrowserToolName } from '../browser/args.js';
+import {
+  BROWSER_TOOL_PREFIX,
+  isLoopbackHostname,
+  readBrowserArgs,
+  type BrowserCall,
+  type BrowserToolName,
+} from '../browser/args.js';
 import { BROWSER_ERROR_SENTENCES } from '../browser/result-text.js';
 import { redactText } from '../redact.js';
 import type {
@@ -44,7 +50,7 @@ import {
   WEB_TOOL_KEYS,
 } from './profiles.js';
 import { isWinPath } from './roots.js';
-import { readToolInputText, webInputKeys } from './tool-input.js';
+import { readToolInputText, webInputKeys, webInputOptions } from './tool-input.js';
 import { visibleText } from './visible-text.js';
 
 /** Approvals per Chat turn (web calls and wrong guesses together); the next request ends the turn as `tool-loop`. */
@@ -173,7 +179,7 @@ export interface WebCallShape {
 function toolInputOf(shape: WebCallShape['shape'], toolName: string, raw: unknown): WebToolInput {
   if (isPlainObject(raw)) return { kind: 'object', value: raw };
   if (shape === 'direct' || typeof raw !== 'string') return { kind: 'none' };
-  const read = readToolInputText(raw, webInputKeys(toolName));
+  const read = readToolInputText(raw, webInputKeys(toolName), undefined, webInputOptions(toolName));
   if (read.kind === 'object') return read;
   return read.kind === 'not-object' ? { kind: 'none' } : { kind: 'unreadable' };
 }
@@ -320,11 +326,15 @@ export interface BrowserPermissionContext {
   origin: string | null;
   /** The owner's answer for that origin in this turn. */
   originChoice: 'allow' | 'deny' | null;
+  /** Whether the session's address ledger allows `browser_open` to reach `url`. Default: true when omitted. */
+  allowsOpen?: (url: string) => boolean;
 }
 
 export type BrowserDecision =
   /** Allowed with no card. `origin`: the site the grant covers (an act), else null. */
   | { kind: 'allow'; origin: string | null }
+  /** Allowed only so the broker can answer `BROWSER_ERROR blocked` without navigating or burning a step. */
+  | { kind: 'block'; reason: string }
   /** A card waits for the user. */
   | { kind: 'card'; ask: BrowserInteraction['ask']; origin: string }
   /** Work Bypass: allowed after its history line. */
@@ -367,8 +377,35 @@ export function originHost(origin: string): string {
 }
 
 /**
+ * The canonical `BROWSER_ERROR blocked` reason if `browser_open` of `url` cannot pass the host's address checks, or
+ * null when it can: loopback is allowed only in Work (`'local address'` in Chat); non-loopback must be `https:` and
+ * accepted by `allowsOpen` (exact or hash-stripped) when provided.
+ */
+export function browserOpenBlockReason(
+  url: string,
+  mode: ChatMode,
+  allowsOpen?: (url: string) => boolean,
+): string | null {
+  let parsed: URL;
+  try {
+    parsed = new URL(url);
+  } catch {
+    return 'not a web address';
+  }
+  if (parsed.protocol !== 'https:' && parsed.protocol !== 'http:') return 'not a web address';
+  if (isLoopbackHostname(parsed.hostname)) return mode === 'work' ? null : 'local address';
+  if (parsed.protocol !== 'https:') return 'not https';
+  if (allowsOpen === undefined) return null;
+  if (allowsOpen(url)) return null;
+  parsed.hash = '';
+  return parsed.href !== url && allowsOpen(parsed.href) ? null : 'not from this chat';
+}
+
+/**
  * The policy of one browser call (SPEC 1.4). Reads (snapshot, read, scroll, screenshot) and `back` never ask. `open`
- * asks per call once the conversation read mail with "Ask before web" on; else the broker's address checks decide.
+ * asks per call once the conversation read mail with "Ask before web" on and the address is reachable; when post-mail
+ * and unreachable, it returns a refusal-only `block` decision so a concurrent ledger addition can never skip the
+ * consent card. Before mail, the broker's address checks decide.
  * Acts (click, type, press): a site the owner refused is refused again with no card; after a mail read every `type`
  * asks; Work Bypass allows after its history line; the owner's first act on a site asks once.
  * An act with no page gets no card: its server answers `no-tab`.
@@ -382,10 +419,13 @@ export function decideBrowserPermission(call: BrowserCall | null, ctx: BrowserPe
     case 'browser_screenshot':
     case 'browser_back':
       return { kind: 'allow', origin: null };
-    case 'browser_open':
-      return ctx.mailAsk
+    case 'browser_open': {
+      if (!ctx.mailAsk) return { kind: 'allow', origin: null };
+      const reason = browserOpenBlockReason(call.url, ctx.mode, ctx.allowsOpen);
+      return reason === null
         ? { kind: 'card', ask: 'open', origin: new URL(call.url).origin }
-        : { kind: 'allow', origin: null };
+        : { kind: 'block', reason };
+    }
     case 'browser_click':
     case 'browser_type':
     case 'browser_press':
@@ -455,10 +495,12 @@ export function browserInteraction(
 
 /**
  * Work: the answer to an `mlx_gmail` call of a session that has the server: `allow-once`, with no card, as Chat
- * answers it. Null when it is no such call, or `allow-once` is not offered (the mode then decides).
+ * answers it. Null when it is no such call, for a helper's call (a custom helper can shadow `mlx_gmail` with its own
+ * MCP server), for a user hook's ask, or when `allow-once` is not offered (the mode then decides).
  */
 export function workGmailAnswer(req: PermissionRequest, sessionHasGmail: boolean): PermissionAnswer | null {
-  if (!sessionHasGmail || gmailCall(req) === null) return null;
+  if (!sessionHasGmail || req.requester !== null || gmailCall(req) === null) return null;
+  if (hasUserHookAsk(req)) return null;
   const once = req.options.some((o) => o.optionId === ALLOW_ONCE_OPTION_ID && o.kind === 'allow_once');
   return once ? { outcome: 'selected', optionId: ALLOW_ONCE_OPTION_ID } : null;
 }
@@ -512,6 +554,11 @@ export function targetsWebTool(req: PermissionRequest): boolean {
 
 function isOwnWorkGuardAsk(req: PermissionRequest): boolean {
   return req.hookAsk !== undefined && isWorkGuardHook(req.hookAsk.hookName) && req.hookAsk.reason === null;
+}
+
+function hasUserHookAsk(req: PermissionRequest): boolean {
+  if (req.hookAsks !== undefined && req.hookAsks.some((name) => !isWorkGuardHook(name))) return true;
+  return req.hookAsk !== undefined && !isOwnWorkGuardAsk(req);
 }
 
 /**
@@ -597,6 +644,9 @@ export function decideChatPermission(req: PermissionRequest, ctx: ChatPermission
     const decision = decideBrowserPermission(browser.call, browserFacts);
     if (decision.kind === 'allow' || decision.kind === 'bypass') {
       return { kind: 'browser', decision: { kind: 'allow', origin: decision.origin }, call: browser.call, row: 10 };
+    }
+    if (decision.kind === 'block') {
+      return { kind: 'browser', decision, call: browser.call, row: 10 };
     }
     if (!canReject) return { kind: 'cancel', answer: CANCELLED, cause: 'tool-refused', cancelTurn: true, row: 2 };
     return { kind: 'browser', decision, call: browser.call, row: decision.kind === 'card' ? 11 : 12 };

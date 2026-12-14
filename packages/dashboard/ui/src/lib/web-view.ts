@@ -376,6 +376,25 @@ function getAnyDriving(): boolean {
   return false;
 }
 
+const NO_CONVS: readonly string[] = [];
+let drivingConvsCache: { state: WebPaneState; convs: readonly string[] } = { state: EMPTY, convs: NO_CONVS };
+
+function getDrivingConvs(): readonly string[] {
+  if (drivingConvsCache.state === state) return drivingConvsCache.convs;
+  const convs: string[] = [];
+  for (const tab of state.tabs) {
+    if (tab.kind === 'agent' && agentDrives(state.agents[tab.id])) convs.push(tab.conv);
+  }
+  const next = convs.length === 0 ? NO_CONVS : convs;
+  drivingConvsCache = { state, convs: next };
+  return next;
+}
+
+/** Conversations whose agent tab is driven now, shown or not. */
+export function useAgentDrivingConvs(): readonly string[] {
+  return useSyncExternalStore(subscribe, getDrivingConvs, () => NO_CONVS);
+}
+
 /** Some agent tab is driven now, shown or not. */
 export function useAgentDriving(): boolean {
   return useSyncExternalStore(subscribe, getAnyDriving, () => false);
@@ -741,17 +760,21 @@ function windowMessage(event: MessageEvent): Record<string, unknown> | null {
 }
 
 /** A Peek shortcut pressed while a page has the focus, as the desktop preload posts it. Returns the unsubscribe. */
-export function onWebCommand(listener: (command: WebCommand) => void): () => void {
+export function onWebCommand(listener: (command: WebCommand, tabId?: number) => void): () => void {
   const onMessage = (event: MessageEvent): void => {
     const message = windowMessage(event);
-    if (message?.type === WEB_COMMAND_MESSAGE && isWebCommand(message.command)) listener(message.command);
+    if (message?.type !== WEB_COMMAND_MESSAGE || !isWebCommand(message.command)) return;
+    const tabId = typeof message.tabId === 'number' && Number.isInteger(message.tabId) ? message.tabId : undefined;
+    listener(message.command, tabId);
   };
   window.addEventListener('message', onMessage);
   return () => window.removeEventListener('message', onMessage);
 }
 
-/** Every agent tab leaves the pane; the focus moves nowhere. */
-function dropAgentTabs(): void {
+/** Every agent tab leaves the pane; early messages and any active key guard are cleared, and focus moves nowhere. */
+export function dropAgentTabs(): void {
+  early.clear();
+  if (keyGuard !== null) keyGuardOff(keyGuard.id);
   const tabs = state.tabs.filter((tab) => tab.kind !== 'agent');
   if (tabs.length === state.tabs.length) return;
   if (tabs.length === 0) {

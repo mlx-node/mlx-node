@@ -22,7 +22,14 @@ import { formatBytes } from '../../lib/format';
 import { useHomeDir } from '../../lib/home-dir';
 import { tildePath } from '../../lib/paths';
 import { pickFolder } from '../../lib/pick-folder';
-import { folderLabel, refusalMessage, shortSha, SKILLS, skippedHooksFromWarnings } from '../../lib/skills-strings';
+import {
+  folderLabel,
+  refusalMessage,
+  shortSha,
+  SKILLS,
+  skippedHooksFromWarnings,
+  skippedReservedFromWarnings,
+} from '../../lib/skills-strings';
 import {
   SKILL_REFUSAL_REASONS,
   type MarketplaceCatalogEntry,
@@ -303,6 +310,7 @@ export function InstallSkillDialog(props: InstallSkillDialogProps): ReactElement
   );
   const hasConflict = selectedSkills.some((skill) => skill.conflict);
   const skippedHooks = useMemo(() => (plan === null ? [] : skippedHooksFromWarnings(plan.warnings)), [plan]);
+  const skippedReserved = useMemo(() => (plan === null ? [] : skippedReservedFromWarnings(plan.warnings)), [plan]);
   const anyScripts = useMemo(() => (plan === null ? false : plan.skills.some((skill) => skill.hasScripts)), [plan]);
 
   const toggleSkill = (name: string): void => {
@@ -686,6 +694,12 @@ export function InstallSkillDialog(props: InstallSkillDialogProps): ReactElement
             {skippedHooks.length > 0 ? (
               <Alert tone="warning" title={SKILLS.install.skippedHooksTitle}>
                 {fill(SKILLS.install.skippedHooksBody, { items: skippedHooks.join(', ') })}
+              </Alert>
+            ) : null}
+
+            {skippedReserved.length > 0 ? (
+              <Alert tone="warning" title={SKILLS.install.skippedReservedTitle}>
+                {fill(SKILLS.install.skippedReservedBody, { items: skippedReserved.join(', ') })}
               </Alert>
             ) : null}
 

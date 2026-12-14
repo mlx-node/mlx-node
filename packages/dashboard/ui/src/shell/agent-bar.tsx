@@ -1,5 +1,5 @@
-import { Hand, Square, TriangleAlert } from 'lucide-react';
-import { type ReactElement, type Ref, useEffect, useRef, useState } from 'react';
+import { Hand, MessageSquare, Square, TriangleAlert } from 'lucide-react';
+import { type ReactElement, type Ref, useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react';
 
 import { fetchAllowed } from '../../../src/chat/web/url-policy.js';
 import { IconButton } from '../components/arc-x/icon-button/icon-button';
@@ -103,13 +103,39 @@ export interface AgentBarProps {
   onTakeOver: () => void;
   onHandBack: () => void;
   onStop: () => void;
+  /** Jump to the tab's conversation (e.g. while asking or viewing another screen). */
+  onOpenChat?: () => void;
+  /** Where focus moves when the bar folds to `idle` while holding focus. */
+  onFoldFocus?: () => void;
 }
 
 /**
- * The fold line under an agent tab's toolbar: who has the tab and the agent's last step, Take over or Hand back (one
- * button, so the focus stays on it), and Stop. Folds away when no turn uses the tab.
+ * The fold line under an agent tab's toolbar: who has the tab and the agent's last step, Go to chat when relevant, Take
+ * over or Hand back (one button, so the focus stays on it), and Stop. Folds away when no turn uses the tab.
  */
-export function AgentBar({ view, live, nudge, rootRef, onTakeOver, onHandBack, onStop }: AgentBarProps): ReactElement {
+export function AgentBar({
+  view,
+  live,
+  nudge,
+  rootRef,
+  onTakeOver,
+  onHandBack,
+  onStop,
+  onOpenChat,
+  onFoldFocus,
+}: AgentBarProps): ReactElement {
+  const innerRef = useRef<HTMLDivElement | null>(null);
+  const setRoot = useCallback(
+    (node: HTMLDivElement | null): void => {
+      innerRef.current = node;
+      if (typeof rootRef === 'function') rootRef(node);
+      else if (rootRef !== undefined && rootRef !== null) {
+        (rootRef as { current: HTMLDivElement | null }).current = node;
+      }
+    },
+    [rootRef],
+  );
+
   const [nudging, setNudging] = useState(false);
   const seenNudge = useRef(nudge);
   useEffect(() => {
@@ -132,11 +158,29 @@ export function AgentBar({ view, live, nudge, rootRef, onTakeOver, onHandBack, o
   const [shownView, setShownView] = useState<Exclude<AgentView, 'idle'>>(view === 'idle' ? 'stopped' : view);
   if (view !== 'idle' && view !== shownView) setShownView(view);
   const open = view !== 'idle';
+  const openRef = useRef(open);
+  openRef.current = open;
+  const heldFocus = useRef(false);
+  const wasOpen = useRef(open);
+  useLayoutEffect(() => {
+    const closing = wasOpen.current && !open;
+    wasOpen.current = open;
+    if (!closing) return;
+    const active = document.activeElement;
+    const inside = active !== null && innerRef.current?.contains(active) === true;
+    if (inside || (heldFocus.current && (active === null || active === document.body))) {
+      heldFocus.current = false;
+      if (onFoldFocus !== undefined) onFoldFocus();
+      else if (inside && active instanceof HTMLElement) active.blur();
+    }
+  }, [open, onFoldFocus]);
+
   const nudged = nudging && shownView === 'driving';
   const caption = nudged ? BROWSER.bar.nudge : captionOf(shownView, live);
   const dot = agentDot(shownView);
   const user = shownView === 'user';
   const controls = shownView === 'driving' || shownView === 'user';
+  const showChat = open && onOpenChat !== undefined;
   const take = {
     label: user ? BROWSER.bar.handBack : BROWSER.bar.takeOver,
     name: user ? BROWSER.bar.handBackName : BROWSER.bar.takeOverName,
@@ -148,7 +192,20 @@ export function AgentBar({ view, live, nudge, rootRef, onTakeOver, onHandBack, o
   return (
     <div className={pane.foldWrap} data-open={open ? '' : undefined}>
       <div className={pane.foldInner} inert={!open}>
-        <div ref={rootRef} className={styles.bar} data-view={shownView}>
+        <div
+          ref={setRoot}
+          className={styles.bar}
+          data-view={shownView}
+          onFocus={() => {
+            heldFocus.current = true;
+          }}
+          onBlur={(event) => {
+            if (!openRef.current) return;
+            if (!(event.relatedTarget instanceof Node) || innerRef.current?.contains(event.relatedTarget) !== true) {
+              heldFocus.current = false;
+            }
+          }}
+        >
           <span className={styles.caption} title={caption}>
             {dot === null ? (
               <span className={styles.plain}>{caption}</span>
@@ -164,6 +221,21 @@ export function AgentBar({ view, live, nudge, rootRef, onTakeOver, onHandBack, o
               />
             )}
           </span>
+          {showChat ? (
+            <span className={styles.wide}>
+              <Tooltip content={BROWSER.bar.goToChatTip}>
+                <Button
+                  variant="ghost"
+                  size="sm"
+                  aria-label={BROWSER.bar.goToChatName}
+                  data-agent-control="chat"
+                  onClick={onOpenChat}
+                >
+                  {BROWSER.bar.goToChat}
+                </Button>
+              </Tooltip>
+            </span>
+          ) : null}
           {controls ? (
             <span className={styles.wide}>
               <Tooltip content={take.tip}>
@@ -181,6 +253,17 @@ export function AgentBar({ view, live, nudge, rootRef, onTakeOver, onHandBack, o
                   {BROWSER.bar.stop}
                 </Button>
               </Tooltip>
+            </span>
+          ) : null}
+          {showChat ? (
+            <span className={styles.narrow}>
+              <IconButton
+                label={BROWSER.bar.goToChatName}
+                tooltip={BROWSER.bar.goToChatTip}
+                icon={<MessageSquare size={16} strokeWidth={1.75} />}
+                data-agent-control="chat"
+                onClick={onOpenChat}
+              />
             </span>
           ) : null}
           {controls ? (
@@ -222,6 +305,21 @@ export function focusTakeOver(root: HTMLElement | null): void {
       return;
     }
   }
+}
+
+/** Focus goes to the primary visible action button in the bar (Go to chat, Take over, or Stop). */
+export function focusBarAction(root: HTMLElement | null): void {
+  if (root === null) return;
+  const selectors = ['[data-agent-control="chat"]', '[data-agent-control="take"]', 'button'];
+  for (const selector of selectors) {
+    for (const button of root.querySelectorAll<HTMLButtonElement>(selector)) {
+      if (!button.disabled && button.getClientRects().length > 0) {
+        button.focus({ preventScroll: true });
+        return;
+      }
+    }
+  }
+  root.querySelector<HTMLButtonElement>('button:not([disabled])')?.focus({ preventScroll: true });
 }
 
 /** The words of an address the agent tab did not open, by why MAIN refused it. */
@@ -285,11 +383,17 @@ export function AgentBlocked({
   );
 }
 
-/** The title bar's dot on Peek's toggle while the pane is hidden and the agent drives a tab. */
-export function PeekLiveDot(): ReactElement {
+/** The title bar's dot on Peek's toggle while the pane is hidden and the agent drives or waits on a tab. */
+export function PeekLiveDot({ view = 'driving' }: { view?: 'driving' | 'asking' }): ReactElement {
+  const asking = view === 'asking';
   return (
     <span className={styles.peekDot}>
-      <LiveDot tone="success" pulse size={6} label={BROWSER.titleDot} />
+      <LiveDot
+        tone={asking ? 'warning' : 'success'}
+        pulse
+        size={6}
+        label={asking ? BROWSER.titleDotAsking : BROWSER.titleDot}
+      />
     </span>
   );
 }

@@ -357,7 +357,7 @@ describe('the exclusive choice', () => {
 
     const ds = await svc.select({ search: 'deepseek' });
     expect([ds.search, selected(ds)]).toEqual(['deepseek', ['deepseek']]);
-    expect(pluginFolders()).toEqual(['chat-web', 'portato']);
+    expect(pluginFolders()).toEqual(['chat-web', 'portato', 'portato-browser']);
     expect(svc.workPluginDirs()).toEqual([join(paths.plugins, 'portato')]);
 
     await svc.putKey('firecrawl', 'fc-key-000001');
@@ -371,12 +371,12 @@ describe('the exclusive choice', () => {
 
     const brave = await svc.select({ search: 'brave' });
     expect([brave.search, brave.firecrawl, selected(brave)]).toEqual(['brave', true, ['brave', 'firecrawl']]);
-    expect(pluginFolders()).toEqual(['chat-web', 'portato']);
+    expect(pluginFolders()).toEqual(['chat-web', 'portato', 'portato-browser']);
     expect(svc.workPluginDirs()).toEqual([join(paths.plugins, 'portato')]);
 
     const off = await svc.select({ search: null, firecrawl: false });
     expect([off.search, off.firecrawl, off.fetch, selected(off)]).toEqual([null, false, null, []]);
-    expect(pluginFolders()).toEqual(['chat-web', 'portato']);
+    expect(pluginFolders()).toEqual(['chat-web', 'portato', 'portato-browser']);
     expect(JSON.parse(readFileSync(paths.providers, 'utf8'))).toMatchObject({
       version: 1,
       search: null,
@@ -451,7 +451,7 @@ describe('the exclusive choice', () => {
     });
   });
 
-  it('startup sync removes stale provider skill folders and keeps only chat-web and portato', async () => {
+  it('startup sync removes stale provider skill folders and keeps only chat-web, portato, and portato-browser', async () => {
     for (const stale of ['exa', 'deepseek', 'brave', 'firecrawl']) {
       mkdirSync(join(paths.plugins, stale), { recursive: true });
       writeFileSync(join(paths.plugins, stale, 'stale.txt'), 'old');
@@ -461,7 +461,7 @@ describe('the exclusive choice', () => {
     await store.set('firecrawl', 'fc-key-000001');
     const svc = service({ secrets: store });
     await svc.select({ search: 'exa', firecrawl: true });
-    expect(pluginFolders()).toEqual(['chat-web', 'portato']);
+    expect(pluginFolders()).toEqual(['chat-web', 'portato', 'portato-browser']);
     expect(svc.workPluginDirs()).toEqual([join(paths.plugins, 'portato')]);
   });
 
@@ -547,7 +547,7 @@ describe('keys', () => {
       false,
       null,
     ]);
-    expect(pluginFolders()).toEqual(['chat-web', 'portato']);
+    expect(pluginFolders()).toEqual(['chat-web', 'portato', 'portato-browser']);
     expect(svc.secretNeedles().sort()).toEqual(['brave-key-new', 'brave-key-old']);
     expect(svc.chatWeb()).toEqual({ searchProvider: 'none', searchKey: '', fetchProvider: 'none', fetchKey: '' });
   });
@@ -565,7 +565,7 @@ describe('keys', () => {
       null,
       false,
     ]);
-    expect(pluginFolders()).toEqual(['chat-web', 'portato']);
+    expect(pluginFolders()).toEqual(['chat-web', 'portato', 'portato-browser']);
   });
 
   it('a web result that says the key was rejected marks the check, in the file too', async () => {
@@ -598,7 +598,7 @@ describe('keys', () => {
     const first = await svc.putKey('exa', 'exa-key-0001');
     const exa = provider(first.providers, 'exa');
     expect([first.saved, first.providers.search, exa.configured, exa.selected]).toEqual([true, 'exa', true, true]);
-    expect(pluginFolders()).toEqual(['chat-web', 'portato']);
+    expect(pluginFolders()).toEqual(['chat-web', 'portato', 'portato-browser']);
     expect(svc.workPluginDirs()).toEqual([join(paths.plugins, 'portato')]);
 
     const fc = await svc.putKey('firecrawl', 'fc-key-000001');
@@ -608,7 +608,7 @@ describe('keys', () => {
       true,
       'firecrawl',
     ]);
-    expect(pluginFolders()).toEqual(['chat-web', 'portato']);
+    expect(pluginFolders()).toEqual(['chat-web', 'portato', 'portato-browser']);
     expect(svc.workPluginDirs()).toEqual([join(paths.plugins, 'portato')]);
   });
 
@@ -644,7 +644,7 @@ describe('keys', () => {
     expect(JSON.parse(readFileSync(paths.providers, 'utf8')).search).toBeNull();
     const listed = await svc.list();
     expect([listed.search, provider(listed, 'exa').configured]).toEqual([null, false]);
-    expect(pluginFolders()).toEqual(['chat-web', 'portato']);
+    expect(pluginFolders()).toEqual(['chat-web', 'portato', 'portato-browser']);
 
     const again = await svc.putKey('exa', 'exa-key-NEW2');
     expect([again.saved, again.providers.search]).toEqual([true, 'exa']);
@@ -863,16 +863,26 @@ describe('app skill bundles', () => {
     const initial = await svc.list();
     expect(initial.chatSkill).toEqual({ installed: true });
     expect(svc.workPluginDirs()).toEqual([join(paths.plugins, 'portato')]);
+    expect(svc.workPluginDirs({ browser: false })).toEqual([join(paths.plugins, 'portato')]);
+    expect(svc.workPluginDirs({ browser: true })).toEqual([
+      join(paths.plugins, 'portato'),
+      join(paths.plugins, 'portato-browser'),
+    ]);
 
     writeFileSync(join(paths.plugins, 'portato', 'skills', 'portato-help', 'SKILL.md'), 'changed');
     await svc.list();
     expect(svc.workPluginDirs()).toEqual([]);
+    expect(svc.workPluginDirs({ browser: true })).toEqual([join(paths.plugins, 'portato-browser')]);
 
     writeFileSync(join(paths.plugins, 'chat-web', 'skills', 'web-tools', 'SKILL.md'), 'changed');
     expect((await svc.list()).chatSkill).toEqual({ installed: false });
     expect(await svc.chatSkillReady()).toBe(true);
     expect((await svc.list()).chatSkill).toEqual({ installed: true });
     expect(svc.workPluginDirs()).toEqual([join(paths.plugins, 'portato')]);
+    expect(svc.workPluginDirs({ browser: true })).toEqual([
+      join(paths.plugins, 'portato'),
+      join(paths.plugins, 'portato-browser'),
+    ]);
   });
 
   it('selecting a provider succeeds even when plugins/ cannot be written; chatSkillReady recovers once writable', async () => {

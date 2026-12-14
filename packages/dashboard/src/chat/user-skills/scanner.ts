@@ -9,8 +9,8 @@ import { lstat, open, readdir, readFile } from 'node:fs/promises';
 import { basename, join } from 'node:path';
 
 import { ApiError } from '../../api/errors.js';
-import { BLOCKED, HIDDEN } from '../commands.js';
-import { sha256Hex } from '../skills/manifest.js';
+import { ALLOWED_BUILTINS, BLOCKED, HIDDEN, refusedName } from '../commands.js';
+import { BUNDLED_SKILL_NAMES, sha256Hex } from '../skills/manifest.js';
 import { SKILL_REFUSAL_REASONS, type SkillDirSnapshot, type SkillFileInfo } from './types.js';
 
 export type { SkillDirSnapshot };
@@ -97,7 +97,10 @@ function hasControlChars(text: string): boolean {
   return false;
 }
 
-/** Lowercase `a-z`, `0-9`, `-`, 1..64 chars, starts and ends with alphanumeric, not in `BLOCKED` or `HIDDEN`. */
+/**
+ * Lowercase `a-z`, `0-9`, `-`, 1..64 chars, starts and ends with alphanumeric, and not in legacy `BLOCKED`/`HIDDEN`.
+ * Preserved for journal recovery, listing already-installed skills on disk, and removal across upgrades.
+ */
 export function isValidSkillName(name: string): boolean {
   if (name.length < 1 || name.length > 64) return false;
   if (!isLowerAlphaNum(name.charCodeAt(0)) || !isLowerAlphaNum(name.charCodeAt(name.length - 1))) return false;
@@ -106,6 +109,23 @@ export function isValidSkillName(name: string): boolean {
     if (!isLowerAlphaNum(code) && code !== 0x2d) return false;
   }
   return !BLOCKED.has(name) && !HIDDEN.has(name);
+}
+
+/**
+ * Reserved names that new skill installs and updates must not claim: refused commands/app commands, allowed Work
+ * built-ins, and bundled app skills.
+ */
+export function isReservedSkillName(name: string): boolean {
+  return (
+    refusedName(name) ||
+    ALLOWED_BUILTINS.work.includes(name) ||
+    (BUNDLED_SKILL_NAMES as readonly string[]).includes(name)
+  );
+}
+
+/** Valid skill name that is also allowed for new installs and updates (not reserved). */
+export function isInstallableSkillName(name: string): boolean {
+  return isValidSkillName(name) && !isReservedSkillName(name);
 }
 
 /**
@@ -1135,6 +1155,8 @@ export interface ScanSkillOptions {
   ignoreRootGit?: boolean;
   /** Skip top-level plugin/hook/MCP descriptors (`hooks/`, `.mcp.json`, etc.) when skill is at source root. */
   skipPluginDescriptors?: boolean;
+  /** Throw `invalid-skill` when the resolved skill name is reserved (built-in or bundled). Default `false`. */
+  rejectReserved?: boolean;
   relDir?: string;
   platform?: NodeJS.Platform;
 }
@@ -1251,7 +1273,7 @@ export async function scanSkillDirectory(
 
   const fm = parseSkillFrontmatter(skillMdText);
   const resolvedName = normalizeSkillName(fm.name ?? fallbackName);
-  if (resolvedName === null) {
+  if (resolvedName === null || (opts.rejectReserved === true && isReservedSkillName(resolvedName))) {
     throw new ApiError(
       'E_BAD_REQUEST',
       `Skill name "${fm.name ?? fallbackName}" is invalid or reserved.`,

@@ -22,7 +22,7 @@ export default function PrivacyPage() {
         <div className={`${c.column} ${s.column}`}>
           <header className={c.header}>
             <h1 className={c.heading}>Privacy policy</h1>
-            <p className={c.lead}>Last updated: December 8, 2026</p>
+            <p className={c.lead}>Last updated: December 13, 2026</p>
           </header>
           <div className={s.body}>
             <section className={s.section}>
@@ -51,7 +51,8 @@ export default function PrivacyPage() {
                 <li>The app has no analytics and no crash reporting.</li>
                 <li>
                   Gmail is optional. If you connect it, your mail goes between your computer and Google. It goes to
-                  another service only in a web search or a command that you allow, as this policy tells below.
+                  another service only in a web search, page read, browser action or command that you allow, as this
+                  policy tells below.
                 </li>
                 <li>We do not sell your data, show you ads or use your data to train models.</li>
               </ul>
@@ -78,7 +79,16 @@ export default function PrivacyPage() {
                   Sharing with your other Macs is off until you turn it on in Settings › Remote. Then only Macs you pair
                   can connect, over TLS 1.3.
                 </li>
-                <li>On a Mac, the keys you enter for web search are stored in the Keychain.</li>
+                <li>
+                  On a Mac, the keys you enter for web search are stored in the Keychain. If you connect 1Password, your
+                  passwords stay in the 1Password app on your computer; Portato stores only the titles, usernames and
+                  websites in your Password book.
+                </li>
+                <li>
+                  Agent browser tabs run in an isolated in-memory session per conversation. Its cookies and site data
+                  are cleared when the tab closes or the conversation is deleted, and 1Password never fills an agent
+                  tab.
+                </li>
                 <li>
                   Export for debug makes a zip file in your Downloads folder. Portato does not send it anywhere. You
                   read it and decide if you share it.
@@ -103,6 +113,16 @@ export default function PrivacyPage() {
                   DuckDuckGo needs no key; the other providers use a key you enter. The search words and page addresses
                   go to that provider. With DuckDuckGo and Firecrawl off, the app connects directly to a result page's
                   website to read it. Web search is off until you pick one.
+                </li>
+                <li>
+                  Websites you or the agent open in Peek. Pages opened in Peek or in an agent browser tab connect
+                  directly to those websites from your computer. Agent tabs use an isolated in-memory session cleared
+                  when closed, cannot use 1Password fills, block file uploads and downloads, and wait for your approval
+                  before the first click, typing or key on a site (unless Work is in Bypass).
+                </li>
+                <li>
+                  1Password, if you connect it in Settings › Integrations. Portato talks only to the local 1Password app
+                  on your computer; passwords stay in 1Password and fill only Peek tabs you opened, after you approve.
                 </li>
                 <li>
                   GitHub, for link previews. A preview sends only the repository and the issue, pull request, commit or
@@ -202,12 +222,14 @@ export default function PrivacyPage() {
                   Portato server.
                 </li>
                 <li>
-                  Web search after a mail read, in Chat and Work. After a conversation has read mail, each web search or
-                  page read waits for you. A card shows exactly what will be sent and the provider it goes to. If you
-                  click Allow, it goes to the web provider that you picked. If you click Always allow, these checks stop
-                  for every conversation. You can turn them on again with Ask before web search in Settings ›
-                  Integrations › Gmail. With the checks off, a harmful email could make the model put mail text in a web
-                  search.
+                  Web search and browser tabs after a mail read, in Chat and Work. After a conversation has read mail,
+                  each web search, page read, browser page open (<code className={s.code}>browser_open</code>) and
+                  browser typing call (<code className={s.code}>browser_type</code>) waits for you — in Chat and in
+                  every Work permission mode, including Bypass. A card shows exactly what will be sent and the provider
+                  or site it goes to. If you click Allow, it goes to that provider or site. If you click Always allow,
+                  these checks stop for every conversation. You can turn them on again with Ask before web search in
+                  Settings › Integrations › Gmail. With the checks off, a harmful email could make the model put mail
+                  text in a web search, address or page form.
                 </li>
                 <li>
                   Work. If Use in Work is on, the Work agent can search and read mail. Its commands follow the

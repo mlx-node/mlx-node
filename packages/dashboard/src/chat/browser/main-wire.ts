@@ -8,7 +8,7 @@
 /** Same as the remote call id cap. */
 export const AGENT_TAB_ID_MAX_CHARS = 128;
 /** MAIN's budget for one op of each class. */
-export const OP_BUDGET_MS = { open: 30_000, act: 20_000, look: 10_000, release: 2_000 } as const;
+export const OP_BUDGET_MS = { open: 30_000, act: 20_000, look: 10_000, release: 2_000, close: 5_000 } as const;
 /** The Control Panel's pending timer is the op budget plus this. */
 export const PANEL_WAIT_EXTRA_MS = 5_000;
 /** The broker's timer is the op budget plus this. */

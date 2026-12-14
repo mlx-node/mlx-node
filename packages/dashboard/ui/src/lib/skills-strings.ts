@@ -177,6 +177,9 @@ export const SKILLS = {
     skippedHooksTitle: 'Hooks and MCP servers will be skipped',
     skippedHooksBody:
       'Portato skips hooks and MCP servers in skills-only mode ({items}). Skills that depend on them may not work fully.',
+    skippedReservedTitle: 'Reserved skill names will be skipped',
+    skippedReservedBody:
+      'Portato skipped reserved built-in or bundled skill names ({items}). You can still install the other skills below.',
     scriptsPreviewNote:
       'Helper scripts are included. They only run if the model invokes a shell command through Work permissions.',
     filesToggleOne: '1 file',
@@ -288,6 +291,19 @@ export function skippedHooksFromWarnings(warnings: readonly SkillWarning[]): str
   const out: string[] = [];
   for (const warning of warnings) {
     if (warning.kind === 'skipped-hooks-or-mcp') {
+      for (const item of warning.skipped) {
+        if (!out.includes(item)) out.push(item);
+      }
+    }
+  }
+  return out;
+}
+
+/** Extract skipped reserved skill names from a warnings array, or empty array. */
+export function skippedReservedFromWarnings(warnings: readonly SkillWarning[]): string[] {
+  const out: string[] = [];
+  for (const warning of warnings) {
+    if (warning.kind === 'skipped-reserved-skills') {
       for (const item of warning.skipped) {
         if (!out.includes(item)) out.push(item);
       }

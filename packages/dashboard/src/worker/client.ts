@@ -211,6 +211,7 @@ export function startDbWorker(opts: DbWorkerOptions): DbWorkerClient {
         chatIndexPath: opts.chatIndexPath,
         scratchFolders: opts.scratchFolders,
         exportDir: opts.exportDir,
+        ...(opts.browserShotsDir === undefined ? {} : { browserShotsDir: opts.browserShotsDir }),
         withdrawPort: withdrawals.port2,
       } satisfies DbWorkerBoot,
       transferList: [withdrawals.port2],

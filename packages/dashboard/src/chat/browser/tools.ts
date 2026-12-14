@@ -112,7 +112,7 @@ export const TEXT_TOOL_DEFINITIONS = [
   {
     name: 'browser_snapshot',
     description:
-      'List the items of the page again. Use offset to see more items ("next offset N" of the last result), or find to list only items with these words.',
+      'List the items of the page again. Use offset to see more items ("next offset N" of the last result), or find to list only items with these words (offset is ignored when find is set).',
     inputSchema: {
       type: 'object',
       additionalProperties: false,
@@ -121,7 +121,7 @@ export const TEXT_TOOL_DEFINITIONS = [
           type: 'integer',
           minimum: 0,
           maximum: 3000,
-          description: 'Item to start at, from "next offset". Default 0',
+          description: 'Item to start at, from "next offset". Default 0; ignored when find is set',
         },
         find: { type: 'string', maxLength: 100, description: 'Only items whose line has these words' },
       },

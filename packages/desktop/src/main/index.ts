@@ -28,6 +28,7 @@ import { resolveMlxNodeHome } from '@mlx-node/server/host/paths';
 import {
   app,
   autoUpdater,
+  BrowserWindow,
   clipboard,
   dialog,
   Menu,
@@ -640,7 +641,14 @@ async function bootstrap(): Promise<void> {
         label: app.name,
         submenu: appSubmenu,
       },
-      fileMenuTemplate(),
+      fileMenuTemplate((_item, focused, event) => {
+        const current = controlPanel?.current() ?? null;
+        if (current !== null && focused === current) {
+          controlPanel?.closeOrHide(Boolean(event?.triggeredByAccelerator));
+        } else if (focused instanceof BrowserWindow && !focused.isDestroyed()) {
+          focused.close();
+        }
+      }),
       { role: 'editMenu' },
       // Dev access is gated (menu-policy.ts): an unpackaged run or
       // `MLX_DEVTOOLS=1` adds Reload / Toggle Developer Tools to the View menu.
@@ -1013,8 +1021,8 @@ async function bootstrap(): Promise<void> {
       return bindMainPort(port);
     },
     attachRemoteControlRenderer: (connector) => {
-      broker?.setExternalRenderer(connector);
       controlPanel?.setExternalRenderer(true);
+      broker?.setExternalRenderer(connector);
     },
     restoreLocalRenderer: () => {
       broker?.setExternalRenderer(null);

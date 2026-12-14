@@ -133,6 +133,10 @@ const STATUS_ICON_GET_MESSAGE = 'mlx:status-icon-get';
 const STATUS_ICON_SET_MESSAGE = 'mlx:status-icon-set';
 const STATUS_ICON_MESSAGE = 'mlx:status-icon';
 
+/** MAIN's close-shortcut focus query and this preload's answer. Keep in sync with `src/main/window-policy.ts`. */
+const CONTROL_PANEL_CLOSE_QUERY_CHANNEL = 'mlx:close-query';
+const CONTROL_PANEL_CLOSE_ANSWER_CHANNEL = 'mlx:close-answer';
+
 /**
  * MAIN refuses code over 4 MiB of UTF-8. A string never has more UTF-16 units than UTF-8 bytes, so this drops no code
  * MAIN would keep.
@@ -625,8 +629,12 @@ ipcRenderer.on(CONTROL_PANEL_FOLDER_CHANNEL, (_event: IpcRendererEvent, requestI
   window.postMessage({ type: FOLDER_PICKED_MESSAGE, requestId, path: folder }, '*');
 });
 
-ipcRenderer.on(WEB_COMMAND_CHANNEL, (_event: IpcRendererEvent, command: unknown) => {
+ipcRenderer.on(WEB_COMMAND_CHANNEL, (_event: IpcRendererEvent, command: unknown, tabId: unknown) => {
   if (!isWebCommand(command)) return;
+  if (typeof tabId === 'number' && Number.isInteger(tabId) && tabId >= 0) {
+    window.postMessage({ type: WEB_COMMAND_MESSAGE, command, tabId }, '*');
+    return;
+  }
   window.postMessage({ type: WEB_COMMAND_MESSAGE, command }, '*');
 });
 
@@ -669,4 +677,14 @@ ipcRenderer.on(WEB_SIGNIN_FIELD_CHANNEL, (_event: IpcRendererEvent, field: unkno
 ipcRenderer.on(CONTROL_PANEL_STATUS_ICON_CHANNEL, (_event: IpcRendererEvent, requestId: unknown, show: unknown) => {
   if (!isRequestId(requestId) || typeof show !== 'boolean') return;
   window.postMessage({ type: STATUS_ICON_MESSAGE, requestId, show }, '*');
+});
+
+ipcRenderer.on(CONTROL_PANEL_CLOSE_QUERY_CHANNEL, (_event: IpcRendererEvent, requestId: unknown) => {
+  if (!isRequestId(requestId)) return;
+  const pane = document.querySelector('[data-web-pane][data-shown]');
+  const inPeek = pane !== null && document.activeElement !== null && pane.contains(document.activeElement);
+  const rawTab = inPeek ? pane.getAttribute('data-active-tab') : null;
+  const parsed = rawTab !== null && rawTab !== '' ? Number(rawTab) : Number.NaN;
+  const tabId = Number.isInteger(parsed) && parsed >= 0 ? parsed : null;
+  ipcRenderer.send(CONTROL_PANEL_CLOSE_ANSWER_CHANNEL, requestId, tabId);
 });

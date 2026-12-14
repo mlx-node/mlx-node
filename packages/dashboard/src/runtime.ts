@@ -510,6 +510,7 @@ export function createDashboardRuntime(opts: DashboardRuntimeOptions = {}): Dash
     chatAgentHome: paths.chatAgent,
     chatIndexPath: paths.conversations,
     scratchFolders: paths.scratchFolders,
+    browserShotsDir: paths.browserShots,
     exportDir: opts.exportDir ?? join(chatOpts.homeDir ?? homedir(), 'Downloads'),
   };
   const worker = opts.inProcessWorker
@@ -746,6 +747,7 @@ export function createDashboardRuntime(opts: DashboardRuntimeOptions = {}): Dash
     peerLed: (session) => chat.loginsPeerLed(session.mode, session.key),
     stops: (session) => chat.loginStop(session.mode, session.key),
     ended: (sessionId, end) => chat.loginEnded(sessionId, end),
+    ...(browser === undefined ? {} : { agentTabOrigin: (sessionId) => browser.pageOrigin(sessionId) }),
   });
   const readEndpoint = chatOpts.readEndpoint ?? (() => readDesktopEndpoint());
   const chat = new ChatService({
@@ -886,6 +888,7 @@ export function createDashboardRuntime(opts: DashboardRuntimeOptions = {}): Dash
       live: () => live.readLocalNow(),
       names: exportNames,
       version: appVersion,
+      browser: () => ({ available: browser !== undefined }),
       chatState: async () => {
         const state = await chat.state();
         return { agent: { tag: state.agent.tag }, models: state.models };

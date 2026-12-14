@@ -209,6 +209,7 @@ export interface SetupFacts {
   chip: string | null;
   memoryBytes: number | null;
   agent: string | null;
+  browser?: { available: boolean };
   models: Array<{
     id: string;
     format: string;
@@ -753,6 +754,7 @@ function setupFile(
     chip: s.chip,
     memoryBytes: s.memoryBytes,
     agent: s.agent,
+    ...(s.browser === undefined ? {} : { browser: s.browser }),
     session: { mode: origin, model },
     model:
       known === undefined
@@ -939,7 +941,9 @@ export async function scanSnapshot(
   const pictures = new PictureBox(false);
   const sizes = new Map<ExportGroup, ExportGroupInfo>(EXPORT_GROUPS.map((id) => [id, { id, bytes: 0, files: 0 }]));
   for (const file of snapshot.files) {
-    processFile(file, { ctx, pictures });
+    const readBrowserShot =
+      file.browserShots === undefined ? undefined : (callId: string) => file.browserShots!.get(callId) ?? null;
+    processFile(file, { ctx, pictures, ...(readBrowserShot === undefined ? {} : { readBrowserShot }) });
     for (const group of file.groups) {
       const info = sizes.get(group as ExportGroup);
       if (info === undefined) continue;
@@ -1123,7 +1127,15 @@ export async function saveExport(
   const entries: ZipEntry[] = [];
   for (const file of snapshot.files) {
     if (!picked(file, contents)) continue;
-    entries.push({ name: file.path, data: Buffer.from(processFile(file, { ctx, pictures }), 'utf8') });
+    const readBrowserShot =
+      file.browserShots === undefined ? undefined : (callId: string) => file.browserShots!.get(callId) ?? null;
+    entries.push({
+      name: file.path,
+      data: Buffer.from(
+        processFile(file, { ctx, pictures, ...(readBrowserShot === undefined ? {} : { readBrowserShot }) }),
+        'utf8',
+      ),
+    });
     await turn();
   }
   for (const picture of pictures.list()) entries.push({ name: picture.path, data: picture.bytes });

@@ -105,7 +105,7 @@ describe('words and limits shared with the Control Panel', () => {
       type: wire.OP_BUDGET_MS.act,
       press: wire.OP_BUDGET_MS.act,
       release: wire.OP_BUDGET_MS.release,
-      close: wire.OP_BUDGET_MS.release,
+      close: wire.OP_BUDGET_MS.close,
     });
   });
 });

@@ -13,8 +13,9 @@ export const BROWSER = {
   closeLive: 'Close tab and stop the agent',
   /** Back, Forward, Reload and the address while the agent drives. */
   busyTab: 'The agent is using this tab',
-  /** The title bar's Peek toggle while the pane is hidden and the agent drives a tab. */
+  /** The title bar's Peek toggle while the pane is hidden and the agent drives or waits on a tab. */
   titleDot: 'The agent is using a Peek tab',
+  titleDotAsking: 'The agent waits for your answer in a Peek tab',
 
   bar: {
     asking: 'Waiting for your answer in the chat',
@@ -22,6 +23,9 @@ export const BROWSER = {
     stopped: 'Stopped for this turn',
     /** A press on the page, or a key the page did not take, while the agent drives. */
     nudge: 'Take over to use this page yourself',
+    goToChat: 'Go to chat',
+    goToChatName: 'Go to this conversation',
+    goToChatTip: 'Open this conversation in Chat',
     takeOver: 'Take over',
     takeOverName: 'Take over this tab',
     takeOverTip: 'Use this page yourself. The agent waits.',
@@ -200,6 +204,12 @@ export const BROWSER = {
   },
   characters: '{n} characters',
   oneCharacter: '1 character',
+  /** Extra detail on snapshot/read and scroll rows. */
+  detail: {
+    find: 'find "{words}"',
+    offset: 'offset {n}',
+    scroll: { up: 'up', down: 'down' },
+  },
   /** Why a call did not act, or may not have, on a quiet row: never a failure. */
   quiet: {
     stopped: 'You stopped it',
@@ -211,8 +221,34 @@ export const BROWSER = {
     'consent-needed': 'Not asked, so not done',
     'step-limit': 'Step limit reached',
   },
+  /** `no-window` when the Portato window controls another computer. */
+  quietRemote: 'The window was showing another computer',
+  /** Non-quiet browser error fallback wording when a result has no explicit `reason`. */
+  errors: {
+    'bad-request': 'The tool input was wrong',
+    off: 'The browser is not available here',
+    'no-tab': 'No page is open',
+    'unknown-ref': 'No item has that ref',
+    'stale-ref': 'That item is from an older page',
+    'not-clickable': 'That item cannot be used now',
+    'not-editable': 'That item cannot take text',
+    'no-option': 'No option matched that text',
+    'load-failed': 'The page did not load',
+    timeout: 'The page took too long to answer',
+    'no-vision': 'This model cannot see images',
+    hidden: 'The browser tab is not on screen',
+    'page-changed': 'The page changed before this step',
+    'browser-error': 'The browser failed',
+  },
   /** The quiet row of a call the user's close of the agent tab stopped. */
   closedTab: 'You closed the tab',
   /** The chip on the last browser row of a turn. */
   showInPeek: 'Show {host} in Peek',
+  /** Command palette actions for the agent's browser tab. */
+  commands: {
+    showTab: 'Show agent tab in Peek',
+    takeOver: 'Take over agent tab',
+    handBack: 'Hand back agent tab',
+    stop: 'Stop agent browsing',
+  },
 } as const;

@@ -2227,6 +2227,543 @@ describe('Work web tools', () => {
       await svcFake.close();
     }
   }, 20_000);
+
+  it('helper Gmail search/read opens a Work card in Ask and Auto, strips always-allow, and marks mailRead before answering allow-once', async () => {
+    const config: ChatWebEnv = { searchProvider: 'exa', searchKey: KEY, fetchProvider: 'exa', fetchKey: KEY };
+    const dir = mkdtempSync(join(tmpdir(), 'mlx-gmail-helper-card-'));
+    const endFg = join(dir, 'end-fg');
+    let mode: 'ask' | 'auto' | 'bypass' = 'ask';
+    try {
+      await withWork(
+        'work-always',
+        async (fake) => {
+          const hostAny = fake.host as unknown as {
+            running: { process: unknown } | null;
+            sessions: Map<string, { mailRead: boolean; gateFile: string | null }>;
+            onNotification: (proc: unknown, method: string, params: unknown) => void;
+            onRequest: (proc: unknown, method: string, params: unknown) => Promise<{ result: unknown }>;
+          };
+          const cwd = realpathSync(fake.project);
+          const allOptions = [
+            { optionId: 'always-allow', name: 'Always allow', kind: 'allow_always' },
+            { optionId: 'allow-once', name: 'Allow once', kind: 'allow_once' },
+            { optionId: 'reject-once', name: 'Reject', kind: 'reject_once' },
+          ];
+          const askHelperGmail = (
+            sid: string,
+            toolCallId: string,
+            childId: string,
+            toolName: 'mlx_gmail__gmail_search' | 'mlx_gmail__gmail_read' | 'mlx_gmail__gmail_draft',
+            shape: 'direct' | 'use_tool',
+          ) => {
+            const toolInput =
+              toolName === 'mlx_gmail__gmail_search'
+                ? { query: 'from:sam' }
+                : toolName === 'mlx_gmail__gmail_read'
+                  ? { threadId: 't1' }
+                  : { to: 'a@b.co', subject: 'hi', body: 'hello' };
+            return hostAny.onRequest(hostAny.running!.process, 'session/request_permission', {
+              sessionId: sid,
+              toolCall: {
+                toolCallId,
+                kind: 'other',
+                title: toolName,
+                rawInput:
+                  shape === 'direct'
+                    ? { variant: 'MCPTool', tool_name: toolName, tool_input: toolInput }
+                    : { variant: 'UseTool', tool_name: toolName, tool_input: toolInput },
+                _meta: {
+                  'x.ai/tool':
+                    shape === 'direct'
+                      ? { name: toolName, namespace: 'mcp' }
+                      : { name: 'use_tool', namespace: 'grok_build' },
+                },
+              },
+              options: allOptions,
+              _meta: { 'x.ai/requester': { sessionId: childId, label: 'Helper', runId: null, cwd } },
+            });
+          };
+
+          // 1. Foreground helper: opens cards in Ask and Auto (never silently approved), strips always-allow, marks mailRead before allow-once.
+          const id1 = await session(fake);
+          const sess1 = hostAny.sessions.get(id1)!;
+          const turn = start(fake, id1, 'fg-helper-gmail');
+          await until(() => fake.host.turnState(id1)?.phase === 'running');
+          hostAny.onNotification(hostAny.running!.process, '_x.ai/session/update', {
+            sessionId: id1,
+            update: {
+              sessionUpdate: 'subagent_spawned',
+              subagent_id: 'sub-fg-gmail',
+              child_session_id: 'h-fg-gmail',
+              parent_session_id: id1,
+              description: 'Helper',
+            },
+          });
+
+          mode = 'ask';
+          const fgAskReq = askHelperGmail(id1, 'call_fg_ask', 'h-fg-gmail', 'mlx_gmail__gmail_search', 'direct');
+          const fgAskCard = await nth(fake, 1, 'permission');
+          expect(fgAskCard.toolName).toBe('mlx_gmail__gmail_search');
+          expect(fgAskCard.autoAsk).toBeUndefined();
+          expect(fgAskCard.options.map((o) => o.optionId)).toEqual(['allow-once', 'reject-once']);
+
+          mode = 'auto';
+          const fgAutoReq = askHelperGmail(id1, 'call_fg_auto', 'h-fg-gmail', 'mlx_gmail__gmail_read', 'use_tool');
+          const fgAutoCard = await nth(fake, 2, 'permission');
+          expect(fgAutoCard.autoAsk).toBe('not-covered');
+          expect(fgAutoCard.options.map((o) => o.optionId)).toEqual(['allow-once', 'reject-once']);
+
+          expect(sess1.mailRead).toBe(false);
+          expect(JSON.parse(readFileSync(sess1.gateFile!, 'utf8'))).toEqual({ mode: 'open' });
+
+          let mailReadAtResolve = false;
+          let gateAtResolve: unknown = null;
+          const observedFgAsk = fgAskReq.then((res) => {
+            mailReadAtResolve = sess1.mailRead;
+            gateAtResolve = JSON.parse(readFileSync(sess1.gateFile!, 'utf8'));
+            return res;
+          });
+          fake.host.answer(id1, fgAskCard.id, 'allow-once');
+          expect(sess1.mailRead).toBe(true);
+          expect(JSON.parse(readFileSync(sess1.gateFile!, 'utf8'))).toEqual({ mode: 'ask', grants: [] });
+          expect((await observedFgAsk).result).toEqual(ALLOW_ONCE);
+          expect(mailReadAtResolve).toBe(true);
+          expect(gateAtResolve).toEqual({ mode: 'ask', grants: [] });
+
+          fake.host.answer(id1, fgAutoCard.id, 'allow-once');
+          expect((await fgAutoReq).result).toEqual(ALLOW_ONCE);
+          hostAny.onNotification(hostAny.running!.process, '_x.ai/session/update', {
+            sessionId: id1,
+            update: {
+              sessionUpdate: 'subagent_finished',
+              subagent_id: 'sub-fg-gmail',
+              child_session_id: 'h-fg-gmail',
+            },
+          });
+          writeFileSync(endFg, '');
+          expect((await turn.done).outcome).toBe('completed');
+
+          // 2. Idle standalone (scheduled) helper: opens cards in Ask and Auto, strips always-allow, marks mailRead before allow-once.
+          const id2 = await session(fake);
+          const sess2 = hostAny.sessions.get(id2)!;
+          hostAny.onNotification(hostAny.running!.process, '_x.ai/scheduled_task_fired', {
+            sessionId: id2,
+            update: {
+              sessionUpdate: 'scheduled_task_fired',
+              task_id: 'sched-gmail-1',
+              prompt: 'Check inbox',
+              human_schedule: 'every 5m',
+              next_fire_at: '2026-12-01T10:00:00Z',
+              subagent_id: 'sub-idle-gmail',
+            },
+          });
+          hostAny.onNotification(hostAny.running!.process, '_x.ai/session/update', {
+            sessionId: id2,
+            update: {
+              sessionUpdate: 'subagent_spawned',
+              subagent_id: 'sub-idle-gmail',
+              child_session_id: 'h-idle-gmail',
+              parent_session_id: id2,
+              description: 'Helper',
+            },
+          });
+
+          mode = 'ask';
+          const idleAskReq = askHelperGmail(id2, 'call_idle_ask', 'h-idle-gmail', 'mlx_gmail__gmail_search', 'direct');
+          const idleAskCard = await nth(fake, 3, 'permission');
+          expect(idleAskCard.autoAsk).toBeUndefined();
+          expect(idleAskCard.options.map((o) => o.optionId)).toEqual(['allow-once', 'reject-once']);
+
+          mode = 'auto';
+          const idleAutoReq = askHelperGmail(id2, 'call_idle_auto', 'h-idle-gmail', 'mlx_gmail__gmail_read', 'direct');
+          const idleAutoCard = await nth(fake, 4, 'permission');
+          expect(idleAutoCard.autoAsk).toBe('not-covered');
+          expect(idleAutoCard.options.map((o) => o.optionId)).toEqual(['allow-once', 'reject-once']);
+
+          expect(sess2.mailRead).toBe(false);
+          fake.host.answer(id2, idleAskCard.id, 'allow-once');
+          expect(sess2.mailRead).toBe(true);
+          expect(JSON.parse(readFileSync(sess2.gateFile!, 'utf8'))).toEqual({ mode: 'ask', grants: [] });
+          expect((await idleAskReq).result).toEqual(ALLOW_ONCE);
+          fake.host.answer(id2, idleAutoCard.id, 'allow-once');
+          expect((await idleAutoReq).result).toEqual(ALLOW_ONCE);
+
+          // 3. Helper draft strips always-allow too and does not mark mailRead on approval.
+          const id3 = await session(fake);
+          const sess3 = hostAny.sessions.get(id3)!;
+          hostAny.onNotification(hostAny.running!.process, '_x.ai/scheduled_task_fired', {
+            sessionId: id3,
+            update: {
+              sessionUpdate: 'scheduled_task_fired',
+              task_id: 'sched-gmail-draft',
+              prompt: 'Draft note',
+              human_schedule: 'every 5m',
+              next_fire_at: '2026-12-01T10:00:00Z',
+              subagent_id: 'sub-idle-draft',
+            },
+          });
+          hostAny.onNotification(hostAny.running!.process, '_x.ai/session/update', {
+            sessionId: id3,
+            update: {
+              sessionUpdate: 'subagent_spawned',
+              subagent_id: 'sub-idle-draft',
+              child_session_id: 'h-idle-draft',
+              parent_session_id: id3,
+              description: 'Helper',
+            },
+          });
+          mode = 'ask';
+          const draftReq = askHelperGmail(id3, 'call_idle_draft', 'h-idle-draft', 'mlx_gmail__gmail_draft', 'direct');
+          const draftCard = await nth(fake, 5, 'permission');
+          expect(draftCard.options.map((o) => o.optionId)).toEqual(['allow-once', 'reject-once']);
+          fake.host.answer(id3, draftCard.id, 'allow-once');
+          expect((await draftReq).result).toEqual(ALLOW_ONCE);
+          expect(sess3.mailRead).toBe(false);
+        },
+        {
+          providers: noProviders({ chatWeb: () => config }),
+          gmail: workGmail(() => true),
+          permission: { modeOf: () => mode, watched: () => true },
+          mutate: (s) => {
+            s.prompts = [
+              {
+                match: '',
+                steps: [
+                  { holdOn: endFg },
+                  { text: 'Done.', chunk: 5 },
+                  { turnCompleted: { inputTokens: 100, outputTokens: 10 } },
+                  { end: { stopReason: 'end_turn' } },
+                ],
+              },
+            ];
+          },
+        },
+      );
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  }, 20_000);
+
+  it('fallback Gmail read/search enforces fail-closed markMailRead on answer(), allowOpen(), and Bypass allowAll()', async () => {
+    const config: ChatWebEnv = { searchProvider: 'exa', searchKey: KEY, fetchProvider: 'exa', fetchKey: KEY };
+    const dir = mkdtempSync(join(tmpdir(), 'mlx-gmail-fail-closed-'));
+    const endTurn1 = join(dir, 'end-turn-1');
+    let mode: 'ask' | 'auto' | 'bypass' = 'ask';
+    const markedCalls: string[] = [];
+    const withdrawnCalls: string[] = [];
+    const CANCELLED = { outcome: { outcome: 'cancelled' } };
+    try {
+      await withWork(
+        'work-always',
+        async (fake) => {
+          const hostAny = fake.host as unknown as {
+            running: { process: unknown } | null;
+            sessions: Map<string, { mailRead: boolean; gateFile: string | null }>;
+            onNotification: (proc: unknown, method: string, params: unknown) => void;
+            onRequest: (proc: unknown, method: string, params: unknown) => Promise<{ result: unknown }>;
+          };
+          const cwd = realpathSync(fake.project);
+          const askHelperMail = (
+            sid: string,
+            toolCallId: string,
+            childId: string,
+            toolName: 'mlx_gmail__gmail_search' | 'mlx_gmail__gmail_read',
+          ) =>
+            hostAny.onRequest(hostAny.running!.process, 'session/request_permission', {
+              sessionId: sid,
+              toolCall: {
+                toolCallId,
+                kind: 'other',
+                title: toolName,
+                rawInput: {
+                  variant: 'MCPTool',
+                  tool_name: toolName,
+                  tool_input: toolName === 'mlx_gmail__gmail_search' ? { query: 'secret' } : { threadId: 't1' },
+                },
+                _meta: { 'x.ai/tool': { name: toolName, namespace: 'mcp' } },
+              },
+              options: [
+                { optionId: 'always-allow', name: 'Always allow', kind: 'allow_always' },
+                { optionId: 'allow-once', name: 'Allow once', kind: 'allow_once' },
+                { optionId: 'reject-once', name: 'Reject', kind: 'reject_once' },
+              ],
+              _meta: { 'x.ai/requester': { sessionId: childId, label: 'Helper', runId: null, cwd } },
+            });
+          const spawnScheduled = (sid: string, taskId: string, subId: string, childId: string) => {
+            hostAny.onNotification(hostAny.running!.process, '_x.ai/scheduled_task_fired', {
+              sessionId: sid,
+              update: {
+                sessionUpdate: 'scheduled_task_fired',
+                task_id: taskId,
+                prompt: 'Check inbox',
+                human_schedule: 'every 5m',
+                next_fire_at: '2026-12-01T10:00:00Z',
+                subagent_id: subId,
+              },
+            });
+            hostAny.onNotification(hostAny.running!.process, '_x.ai/session/update', {
+              sessionId: sid,
+              update: {
+                sessionUpdate: 'subagent_spawned',
+                subagent_id: subId,
+                child_session_id: childId,
+                parent_session_id: sid,
+                description: 'Helper',
+              },
+            });
+          };
+
+          // 1. answer(): fail-closed settles PERMISSION_CANCELLED with 'answered' first, then recordDenied cancels sibling.
+          const id1 = await session(fake);
+          const turn1 = start(fake, id1, 'fail-answer');
+          await until(() => fake.host.turnState(id1)?.phase === 'running');
+          hostAny.onNotification(hostAny.running!.process, '_x.ai/session/update', {
+            sessionId: id1,
+            update: {
+              sessionUpdate: 'subagent_spawned',
+              subagent_id: 'sub-fail-ans',
+              child_session_id: 'h-fail-ans',
+              parent_session_id: id1,
+              description: 'Helper',
+            },
+          });
+          mode = 'ask';
+          const ansReq = askHelperMail(id1, 'call_fail_ans', 'h-fail-ans', 'mlx_gmail__gmail_search');
+          const sibReq = askHelperMail(id1, 'call_fail_sib', 'h-fail-ans', 'mlx_gmail__gmail_read');
+          const ansCard = await nth(fake, 1, 'permission');
+          const sibCard = await nth(fake, 2, 'permission');
+          chmodSync(fake.paths.webLedger, 0o500);
+          try {
+            expect(fake.host.answer(id1, ansCard.id, 'allow-once')).toBeNull();
+          } finally {
+            chmodSync(fake.paths.webLedger, 0o700);
+          }
+          expect((await ansReq).result).toEqual(CANCELLED);
+          expect((await sibReq).result).toEqual(CANCELLED);
+          expect(fake.events.closed.filter((c) => c.sessionId === id1)).toEqual([
+            { sessionId: id1, id: ansCard.id, reason: 'answered' },
+            { sessionId: id1, id: sibCard.id, reason: 'cancelled' },
+          ]);
+          writeFileSync(endTurn1, '');
+          expect((await turn1.done).outcome).toBe('denied');
+
+          // 2. allowOpen(): fail-closed settles PERMISSION_CANCELLED with 'cancelled' and returns false; writable marks mailRead and returns true.
+          const id2 = await session(fake);
+          spawnScheduled(id2, 'sched-fail-open', 'sub-fail-open', 'h-fail-open');
+          mode = 'ask';
+          const openFailReq = askHelperMail(id2, 'call_fail_open', 'h-fail-open', 'mlx_gmail__gmail_read');
+          const openFailCard = await nth(fake, 3, 'permission');
+          expect(fake.host.canAllowOpen(id2, openFailCard.id)).toBe(true);
+          chmodSync(fake.paths.webLedger, 0o500);
+          try {
+            expect(fake.host.allowOpen(id2, openFailCard.id)).toBe(false);
+          } finally {
+            chmodSync(fake.paths.webLedger, 0o700);
+          }
+          expect((await openFailReq).result).toEqual(CANCELLED);
+          expect(fake.events.closed.filter((c) => c.sessionId === id2)).toEqual([
+            { sessionId: id2, id: openFailCard.id, reason: 'cancelled' },
+          ]);
+
+          const id2Ok = await session(fake);
+          const sess2Ok = hostAny.sessions.get(id2Ok)!;
+          spawnScheduled(id2Ok, 'sched-ok-open', 'sub-ok-open', 'h-ok-open');
+          const openOkReq = askHelperMail(id2Ok, 'call_ok_open', 'h-ok-open', 'mlx_gmail__gmail_search');
+          const openOkCard = await nth(fake, 4, 'permission');
+          expect(sess2Ok.mailRead).toBe(false);
+          expect(fake.host.allowOpen(id2Ok, openOkCard.id)).toBe(true);
+          expect(sess2Ok.mailRead).toBe(true);
+          expect(JSON.parse(readFileSync(sess2Ok.gateFile!, 'utf8'))).toEqual({ mode: 'ask', grants: [] });
+          expect((await openOkReq).result).toEqual(ALLOW_ONCE);
+
+          // 3. Bypass allowAll(): fail-closed withdraws the mark and returns PERMISSION_CANCELLED; writable marks mailRead and returns allow-once.
+          const id3 = await session(fake);
+          spawnScheduled(id3, 'sched-fail-all', 'sub-fail-all', 'h-fail-all');
+          mode = 'bypass';
+          chmodSync(fake.paths.webLedger, 0o500);
+          let allFailRes: { result: unknown };
+          try {
+            allFailRes = await askHelperMail(id3, 'call_fail_all', 'h-fail-all', 'mlx_gmail__gmail_search');
+          } finally {
+            chmodSync(fake.paths.webLedger, 0o700);
+          }
+          expect(allFailRes.result).toEqual(CANCELLED);
+          expect(withdrawnCalls).toContain('call_fail_all');
+          expect(markedCalls).not.toContain('call_fail_all');
+
+          const id3Ok = await session(fake);
+          const sess3Ok = hostAny.sessions.get(id3Ok)!;
+          spawnScheduled(id3Ok, 'sched-ok-all', 'sub-ok-all', 'h-ok-all');
+          expect(sess3Ok.mailRead).toBe(false);
+          const allOkRes = await askHelperMail(id3Ok, 'call_ok_all', 'h-ok-all', 'mlx_gmail__gmail_read');
+          expect(allOkRes.result).toEqual(ALLOW_ONCE);
+          expect(markedCalls).toContain('call_ok_all');
+          expect(sess3Ok.mailRead).toBe(true);
+          expect(JSON.parse(readFileSync(sess3Ok.gateFile!, 'utf8'))).toEqual({ mode: 'ask', grants: [] });
+        },
+        {
+          providers: noProviders({ chatWeb: () => config }),
+          gmail: workGmail(() => true),
+          permission: { modeOf: () => mode, watched: () => true },
+          onModeAllowed: async () => true,
+          onModeMarked: (_id, mark) => {
+            if (mark.kind === 'allowed') markedCalls.push(mark.toolCallId);
+          },
+          onModeWithdrawn: (_id, mark) => {
+            withdrawnCalls.push(mark.toolCallId);
+          },
+          mutate: (s) => {
+            s.prompts = [
+              {
+                match: '',
+                steps: [
+                  { holdOn: endTurn1 },
+                  { text: 'Done.', chunk: 5 },
+                  { turnCompleted: { inputTokens: 100, outputTokens: 10 } },
+                  { end: { stopReason: 'cancelled' } },
+                ],
+              },
+            ];
+          },
+        },
+      );
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  }, 20_000);
+
+  it('main-session Gmail call with a user PreToolUse hook opens a card in Ask and Auto with no always-allow and enforces fail-closed markMailRead', async () => {
+    const config: ChatWebEnv = { searchProvider: 'exa', searchKey: KEY, fetchProvider: 'exa', fetchKey: KEY };
+    const dir = mkdtempSync(join(tmpdir(), 'mlx-gmail-user-hook-'));
+    const endTurn1 = join(dir, 'end-turn-1');
+    const endTurn2 = join(dir, 'end-turn-2');
+    let mode: 'ask' | 'auto' | 'bypass' = 'ask';
+    const CANCELLED = { outcome: { outcome: 'cancelled' } };
+    try {
+      await withWork(
+        'work-always',
+        async (fake) => {
+          const hostAny = fake.host as unknown as {
+            running: { process: unknown; guardHook: string | null } | null;
+            sessions: Map<string, { mailRead: boolean; gateFile: string | null }>;
+            onRequest: (proc: unknown, method: string, params: unknown) => Promise<{ result: unknown }>;
+          };
+          const askMainGmail = (
+            sid: string,
+            toolCallId: string,
+            toolName: 'mlx_gmail__gmail_search' | 'mlx_gmail__gmail_read',
+            meta: Record<string, unknown>,
+          ) =>
+            hostAny.onRequest(hostAny.running!.process, 'session/request_permission', {
+              sessionId: sid,
+              toolCall: {
+                toolCallId,
+                kind: 'other',
+                title: toolName,
+                rawInput: {
+                  variant: 'MCPTool',
+                  tool_name: toolName,
+                  tool_input: toolName === 'mlx_gmail__gmail_search' ? { query: 'from:sam' } : { threadId: 't1' },
+                },
+                _meta: { 'x.ai/tool': { name: toolName, namespace: 'mcp' } },
+              },
+              options: [
+                { optionId: 'always-allow', name: 'Always allow', kind: 'allow_always' },
+                { optionId: 'allow-once', name: 'Allow once', kind: 'allow_once' },
+                { optionId: 'reject-once', name: 'Reject', kind: 'reject_once' },
+              ],
+              _meta: meta,
+            });
+
+          // 1. Ask mode: user hook opens card with no always-allow; approving marks mailRead before settling allow-once.
+          const id1 = await session(fake);
+          const sess1 = hostAny.sessions.get(id1)!;
+          const turn1 = start(fake, id1, 'turn-1');
+          await until(() => fake.host.turnState(id1)?.phase === 'running');
+          mode = 'ask';
+          const askReq = askMainGmail(id1, 'call_hook_ask', 'mlx_gmail__gmail_search', {
+            hookAsk: { hookName: 'global/policy:pre_tool_use[0].hooks[0]', reason: 'confirm mail search' },
+          });
+          const askCard = await nth(fake, 1, 'permission');
+          expect(askCard.autoAsk).toBeUndefined();
+          expect(askCard.options.map((o) => o.optionId)).toEqual(['allow-once', 'reject-once']);
+          expect(sess1.mailRead).toBe(false);
+          fake.host.answer(id1, askCard.id, 'allow-once');
+          expect(sess1.mailRead).toBe(true);
+          expect(JSON.parse(readFileSync(sess1.gateFile!, 'utf8'))).toEqual({ mode: 'ask', grants: [] });
+          expect((await askReq).result).toEqual(ALLOW_ONCE);
+          writeFileSync(endTurn1, '');
+          expect((await turn1.done).outcome).toBe('completed');
+
+          // 2. Auto mode: both plain user hook and combined [userHook, guardHook] in hookAsks open cards with no always-allow,
+          //    and approval fails closed if markMailRead cannot lock MLX_WEB_GATE.
+          const id2 = await session(fake);
+          const turn2 = start(fake, id2, 'turn-2');
+          await until(() => fake.host.turnState(id2)?.phase === 'running');
+          mode = 'auto';
+          const ownGuard = hostAny.running!.guardHook!;
+          const autoReq1 = askMainGmail(id2, 'call_hook_auto_1', 'mlx_gmail__gmail_read', {
+            hookAsk: { hookName: 'global/policy:pre_tool_use[0].hooks[0]', reason: 'confirm mail read' },
+            'x.ai/hookAsks': ['global/policy:pre_tool_use[0].hooks[0]'],
+          });
+          const autoCard1 = await nth(fake, 2, 'permission');
+          expect(autoCard1.autoAsk).toBe('hook');
+          expect(autoCard1.options.map((o) => o.optionId)).toEqual(['allow-once', 'reject-once']);
+
+          const autoReq2 = askMainGmail(id2, 'call_hook_auto_2', 'mlx_gmail__gmail_search', {
+            hookAsk: { hookName: ownGuard, reason: null },
+            'x.ai/hookAsks': ['global/policy:pre_tool_use[0].hooks[0]', ownGuard],
+          });
+          const autoCard2 = await nth(fake, 3, 'permission');
+          expect(autoCard2.options.map((o) => o.optionId)).toEqual(['allow-once', 'reject-once']);
+
+          chmodSync(fake.paths.webLedger, 0o500);
+          try {
+            expect(fake.host.answer(id2, autoCard1.id, 'allow-once')).toBeNull();
+          } finally {
+            chmodSync(fake.paths.webLedger, 0o700);
+          }
+          expect((await autoReq1).result).toEqual(CANCELLED);
+          expect(
+            fake.events.closed.some((c) => c.sessionId === id2 && c.id === autoCard1.id && c.reason === 'answered'),
+          ).toBe(true);
+          fake.host.answer(id2, autoCard2.id, 'reject-once');
+          expect((await autoReq2).result).toEqual({ outcome: { outcome: 'selected', optionId: 'reject-once' } });
+          writeFileSync(endTurn2, '');
+          expect((await turn2.done).outcome).toBe('denied');
+        },
+        {
+          providers: noProviders({ chatWeb: () => config }),
+          gmail: workGmail(() => true),
+          permission: { modeOf: () => mode, watched: () => true },
+          mutate: (s) => {
+            s.prompts = [
+              {
+                match: 'turn-1',
+                steps: [
+                  { holdOn: endTurn1 },
+                  { text: 'Done 1.', chunk: 7 },
+                  { turnCompleted: { inputTokens: 100, outputTokens: 10 } },
+                  { end: { stopReason: 'end_turn' } },
+                ],
+              },
+              {
+                match: 'turn-2',
+                steps: [
+                  { holdOn: endTurn2 },
+                  { text: 'Done 2.', chunk: 7 },
+                  { turnCompleted: { inputTokens: 100, outputTokens: 10 } },
+                  { end: { stopReason: 'cancelled' } },
+                ],
+              },
+            ];
+          },
+        },
+      );
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  }, 20_000);
 });
 
 describe('the Work guard', () => {

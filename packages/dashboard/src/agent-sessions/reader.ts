@@ -11,6 +11,8 @@ import { homedir } from 'node:os';
 import { dirname, join, resolve, sep } from 'node:path';
 
 import { base64Bytes } from '../chat/attachment-rule.js';
+import { readBrowserShotChecked, statBrowserShot } from '../chat/browser-shots.js';
+import { parseBrowserResultText } from '../chat/browser/result-text.js';
 import { resolveTitle } from '../chat/titles.js';
 import { type ParsedEvents, parseEvents } from './events.js';
 import {
@@ -43,7 +45,13 @@ import {
   timelineChildReads,
   type TimelineInput,
 } from './timeline.js';
-import { type ParsedUpdates, parseUpdates, promptPictureBlocks, toolPictureBlocks } from './transcript.js';
+import {
+  hasBrowserShotCall,
+  type ParsedUpdates,
+  parseUpdates,
+  promptPictureBlocks,
+  toolPictureBlocks,
+} from './transcript.js';
 import type {
   SessionDetail,
   SessionDetailResponse,
@@ -204,11 +212,14 @@ export interface AgentSessionsReaderOptions {
   maxTimelineChildBytes?: number;
   /** The origin of every row: `chat` for the Chat agent home. Work rows are tagged by the caller from the Work index. */
   origin?: Exclude<SessionOrigin, 'work'>;
+  /** Sidecar JPEG directory for `use_tool` browser screenshot calls (`ChatPaths.browserShots`). */
+  browserShotsDir?: string;
 }
 
 export class AgentSessionsReader {
   readonly agentHome: string;
   readonly sessionsRoot: string;
+  readonly browserShotsDir: string | undefined;
   private readonly defaultAgentHome: string | undefined;
   private readonly now: () => number;
   private readonly alive: (pid: number) => boolean;
@@ -234,6 +245,7 @@ export class AgentSessionsReader {
     this.alive = options.isPidAlive ?? isPidAlive;
     this.maxTimelineChildBytes = options.maxTimelineChildBytes ?? MAX_TIMELINE_CHILD_BYTES;
     this.origin = options.origin ?? 'agent';
+    this.browserShotsDir = options.browserShotsDir;
   }
 
   /** Walk `<sessionsRoot>/<encodedCwd>/<id>/summary.json` like grok's `RelocationView`. */
@@ -405,7 +417,9 @@ export class AgentSessionsReader {
             ? { ...e, exists: index.sessions.has(e.childId) }
             : e.kind === 'workflow'
               ? this.withRunState(ref.dir, e)
-              : e,
+              : e.kind === 'tool'
+                ? this.withBrowserShot(id, e)
+                : e,
         )
       : [];
     return {
@@ -429,7 +443,15 @@ export class AgentSessionsReader {
     const ref = this.scan().sessions.get(id);
     if (ref === undefined) return { ok: false, error: 'no-session' };
     const text = readUpdatesText(ref);
-    return text === null ? { ok: false, error: 'not-found' } : served(toolPictureBlocks(text, callId)?.[n]);
+    if (text === null) return { ok: false, error: 'not-found' };
+    const block = toolPictureBlocks(text, callId)?.[n];
+    if (block !== undefined) return served(block);
+    if (this.browserShotsDir !== undefined && n === 0 && hasBrowserShotCall(text, callId)) {
+      const shot = readBrowserShotChecked(this.browserShotsDir, id, callId);
+      if (!shot.ok) return { ok: false, error: shot.error };
+      return { ok: true, mediaType: 'image/jpeg', data: shot.bytes.toString('base64') };
+    }
+    return { ok: false, error: 'not-found' };
   }
 
   /**
@@ -517,6 +539,21 @@ export class AgentSessionsReader {
       );
     }
     return buildTimeline(input, events);
+  }
+
+  /** A `use_tool` browser screenshot enriched with its sidecar JPEG size; the cached entry is never mutated. */
+  private withBrowserShot(sessionId: string, entry: Extract<TranscriptEntry, { kind: 'tool' }>): TranscriptEntry {
+    if (
+      this.browserShotsDir === undefined ||
+      entry.pictures !== undefined ||
+      entry.output === undefined ||
+      !entry.output.startsWith('BROWSER_SHOT\n') ||
+      parseBrowserResultText(entry.output)?.kind !== 'shot'
+    ) {
+      return entry;
+    }
+    const bytes = statBrowserShot(this.browserShotsDir, sessionId, entry.id);
+    return bytes === null ? entry : { ...entry, pictures: [{ n: 0, mediaType: 'image/jpeg', bytes }] };
   }
 
   /** A run's entry merged with its `state.json`, read again whenever the file's stamp moved; the entry is not changed. */

@@ -61,6 +61,7 @@ import {
   type BrowserInfo,
   browserShortName,
   CONTROL_PANEL_BROWSER_REQUEST_CHANNEL,
+  CONTROL_PANEL_CLOSE_ANSWER_CHANNEL,
   CONTROL_PANEL_PICK_FOLDER_CHANNEL,
   CONTROL_PANEL_PREVIEW_OPEN_CHANNEL,
   CONTROL_PANEL_PREVIEW_REQUEST_CHANNEL,
@@ -75,6 +76,7 @@ import {
   classifyPreviewNavigation,
   closeWindowAction,
   createBrowserAnswer,
+  createCloseQuery,
   createFolderPicker,
   createPreviewAnswer,
   createPreviewOpener,
@@ -612,6 +614,8 @@ export interface ControlPanelWindowManager {
   isHiddenByClose(): boolean;
   /** Release the IPC listener and destroy the window. Idempotent. */
   dispose(): void;
+  /** Handle `File -> Close Window` (`CmdOrCtrl+W`), closing only the active Peek tab if Peek holds focus. */
+  closeOrHide(triggeredByAccelerator: boolean): void;
   /** The agent tabs the Control Panel drives in this window's Peek. */
   agentTabs: AgentTabs;
   /** The window shows a paired computer: no agent tab opens while it does. */
@@ -687,6 +691,13 @@ export function createControlPanelWindowManager(options: ControlPanelWindowOptio
   };
   const onStatusIconGet = createStatusIconGet<WebContents>(statusIconDeps);
   const onStatusIconSet = createStatusIconSet<WebContents>(statusIconDeps);
+  const closeQuery = createCloseQuery<WebContents, BrowserWindow>({
+    window: () =>
+      win === null || win.isDestroyed() || win.webContents.isDestroyed() ? null : { win, contents: win.webContents },
+    closeWindow: (target) => {
+      if (!target.isDestroyed()) target.close();
+    },
+  });
   const onAgentTabAction = (event: IpcMainEvent, ticket: unknown, action: unknown): void => {
     if (win === null || win.isDestroyed() || event.sender !== win.webContents) return;
     if (isAgentTicket(ticket) && isUserAction(action)) agentTabs.userAction(ticket, action);
@@ -715,6 +726,7 @@ export function createControlPanelWindowManager(options: ControlPanelWindowOptio
   ipcMain.on(CONTROL_PANEL_PREVIEW_OPEN_CHANNEL, onPreviewOpen);
   ipcMain.on(CONTROL_PANEL_STATUS_ICON_GET_CHANNEL, onStatusIconGet);
   ipcMain.on(CONTROL_PANEL_STATUS_ICON_SET_CHANNEL, onStatusIconSet);
+  ipcMain.on(CONTROL_PANEL_CLOSE_ANSWER_CHANNEL, closeQuery.onAnswer);
   configureWebSession(options.framePreload);
   configureDevSession(options.framePreload);
   configurePreviewSession();
@@ -833,7 +845,10 @@ export function createControlPanelWindowManager(options: ControlPanelWindowOptio
     // Peek of each dashboard document says when it listens; an agent tab open waits for that (`peek-link.ts`).
     peek.reset();
     created.webContents.on('did-start-navigation', (details) => {
-      if (details.isMainFrame && !details.isSameDocument) peek.leaving();
+      if (details.isMainFrame && !details.isSameDocument) {
+        peek.leaving();
+        if (win === created) closeQuery.cancel();
+      }
     });
     created.webContents.on('did-navigate', () => peek.committed());
     created.webContents.on('did-stop-loading', () => peek.stopped());
@@ -853,8 +868,12 @@ export function createControlPanelWindowManager(options: ControlPanelWindowOptio
     created.on('restore', () => {
       if (win === created) hiddenByClose = false;
     });
+    created.on('hide', () => {
+      if (win === created) closeQuery.cancel();
+    });
 
     created.on('close', (event) => {
+      if (win === created) closeQuery.cancel();
       // A menubar app's window closes to the tray (or stays alive in the Dock
       // on macOS). Actually destroying it would throw away a loaded SPA and its
       // MessagePort for something the user meant as "get this off my screen".
@@ -877,6 +896,7 @@ export function createControlPanelWindowManager(options: ControlPanelWindowOptio
 
     created.on('closed', () => {
       if (win !== created) return;
+      closeQuery.cancel();
       win = null;
       hiddenByClose = false;
       // Its documents went with it, the one whose preload has not named itself too: an agent tab open waiting for its
@@ -899,6 +919,7 @@ export function createControlPanelWindowManager(options: ControlPanelWindowOptio
     });
 
     created.webContents.on('render-process-gone', (_event, details) => {
+      if (win === created) closeQuery.cancel();
       console.error(`[mlx] control panel renderer gone: ${details.reason}`);
       // Destroy rather than leave a blank frame: `show()` then rebuilds it, and
       // the reload also re-runs the port handshake.
@@ -944,6 +965,8 @@ export function createControlPanelWindowManager(options: ControlPanelWindowOptio
       ipcMain.removeListener(CONTROL_PANEL_PREVIEW_OPEN_CHANNEL, onPreviewOpen);
       ipcMain.removeListener(CONTROL_PANEL_STATUS_ICON_GET_CHANNEL, onStatusIconGet);
       ipcMain.removeListener(CONTROL_PANEL_STATUS_ICON_SET_CHANNEL, onStatusIconSet);
+      ipcMain.removeListener(CONTROL_PANEL_CLOSE_ANSWER_CHANNEL, closeQuery.onAnswer);
+      closeQuery.cancel();
       nativeTheme.removeListener('updated', onThemeUpdated);
       if (boundsTimer !== null) {
         clearTimeout(boundsTimer);
@@ -953,9 +976,15 @@ export function createControlPanelWindowManager(options: ControlPanelWindowOptio
       win = null;
       hiddenByClose = false;
     },
+    closeOrHide(triggeredByAccelerator: boolean): void {
+      if (disposed) return;
+      closeQuery.closeOrHide(triggeredByAccelerator);
+    },
     agentTabs,
     setExternalRenderer(on: boolean): void {
+      const was = external;
       external = on;
+      if (!was && on) agentTabs.leaveWindow();
     },
   };
 }

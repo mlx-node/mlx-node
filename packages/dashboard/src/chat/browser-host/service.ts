@@ -25,6 +25,7 @@ import {
   type Walk,
 } from '../browser/main-wire.js';
 import {
+  BROWSER_ERROR_REASONS,
   ERROR_PAGE_CODES,
   formatErrorText,
   SENT_CODES,
@@ -33,7 +34,7 @@ import {
   type BrowserErrorCode,
 } from '../browser/result-text.js';
 import type { ChatMode } from '../types.js';
-import { BrowserBroker, endedReply, type BrowserGrant, type BrowserJob } from './broker.js';
+import { BrowserBroker, endedReply, type BrowserGrant, type BrowserJob, type CancelCallsOptions } from './broker.js';
 import {
   didFor,
   errorText,
@@ -50,6 +51,8 @@ import { readAgentTabAnswer } from './reply.js';
 
 /** Ref names kept per conversation (the refs of one document); past it only the newest text's stay. */
 export const REFS_KEPT_MAX = 10_000;
+/** How long the service waits for MAIN to confirm whether an aborted acting op had already sent input. */
+export const ABORT_SETTLE_WAIT_MS = 4_000;
 
 /** What the service asks of the agent hosts, each by session key. */
 export interface BrowserHooks {
@@ -68,9 +71,11 @@ export interface BrowserHooks {
    * The agent-bar Stop or the tab's close stopped `owner` until it ends. A request still on its card has no booking
    * here: the host closes those cards with no grant and gives the owner's new requests none.
    */
-  stopped?(key: string, owner: string): void;
+  stopped?(key: string, owner: string, reason?: string | null): void;
   /** MAIN closed the conversation's tab: no ref of it is good any more, on a card or anywhere. */
   tabClosed?(conv: string): void;
+  /** A screenshot was captured for `toolCallId`; awaited before returning the reply to `mlx_browser`. */
+  screenshot?(conv: string, toolCallId: string, image: { mimeType: string; data: string }): void | Promise<void>;
 }
 
 /** What the agent hosts need from the browser. Every member but `fresh` and `close` reads or changes memory only. */
@@ -94,10 +99,16 @@ export interface BrowserSource {
    */
   ownerEnded(key: string | null, owner: string): void;
   /**
-   * A request to end the owner that may be refused (a run's Stop): its waiting and running calls end `stopped`; its
-   * grants, step count and stop stay, and MAIN keeps it, until {@link ownerEnded}.
+   * Marks `owner` stopped until it ends (e.g. propagating agent-bar Stop or tab close to live/newly-spawned helpers):
+   * every call it makes answers `stopped` with `reason` at the broker without reaching MAIN.
    */
-  cancelCalls(key: string | null, owner: string): void;
+  stopOwner?(key: string | null, owner: string, reason?: string | null): void;
+  /**
+   * A request to end the owner that may be refused (a run's or helper's Stop): its waiting and running calls end
+   * `stopped`; its grants, step count and stop stay, and MAIN keeps it, until {@link ownerEnded}, unless `opts` drops
+   * unused grants or pauses it while stopping.
+   */
+  cancelCalls(key: string | null, owner: string, opts?: CancelCallsOptions): void;
   /**
    * The owner stopped running but may run again (a paused, failed or cancelled run, which the agent can resume): its
    * waiting and running calls end `stopped` and MAIN drops it from the tab; its grants, step count and stop stay until
@@ -106,8 +117,11 @@ export interface BrowserSource {
   ownerWaits(key: string | null, owner: string): void;
   /** The owner that waited runs again (its run is active again): its new calls may run. Its stop stays. */
   ownerResumes(key: string | null, owner: string): void;
-  /** The conversation was deleted: its tab closes and its data is cleared. */
-  closeTab(conv: string): void;
+  /**
+   * The conversation was deleted or rewound: its tab closes and its data is cleared. Resolves `true` once MAIN
+   * confirms the close, or `false` if MAIN did not confirm (arming a barrier before any later browser op).
+   */
+  closeTab(conv: string): Promise<boolean> | Promise<void> | void;
   /** The origin of the page the conversation's tab showed last (a card's site), or null. */
   pageOrigin(conv: string): string | null;
   /**
@@ -154,7 +168,7 @@ interface Hold {
 type Sent =
   | { kind: 'reply'; reply: AgentTabReply; admitted: boolean; tab: number | null }
   | { kind: 'lost' }
-  | { kind: 'aborted' };
+  | { kind: 'aborted'; timedOut?: true };
 
 /** Where an owner sent ops: a conversation, and the mode of its key. */
 interface Target {
@@ -243,8 +257,29 @@ export function opBudget(op: AgentTabOp): number {
       return OP_BUDGET_MS.look;
     case 'release':
     case 'end':
-    case 'close':
       return OP_BUDGET_MS.release;
+    case 'close':
+      return OP_BUDGET_MS.close;
+  }
+}
+
+/** Whether `op` can send input or navigate a page, so an abort must confirm `stopped` vs `sent-stopped`. */
+function mayAct(op: AgentTabOp): boolean {
+  switch (op.kind) {
+    case 'open':
+    case 'click':
+    case 'type':
+    case 'press':
+    case 'scroll':
+    case 'back':
+      return true;
+    case 'snapshot':
+    case 'read':
+    case 'screenshot':
+    case 'release':
+    case 'end':
+    case 'close':
+      return false;
   }
 }
 
@@ -260,8 +295,12 @@ export class BrowserService implements BrowserSource {
   private readonly owners = new Map<string, Map<string, Target>>();
   /** By conversation: the stop generation MAIN's events told last. */
   private readonly gens = new Map<string, number>();
+  /** Conversations whose tab close was requested but not yet confirmed by MAIN. */
+  private readonly pendingClose = new Map<string, { mode: ChatMode; seq: number }>();
   private readonly unsubscribe: () => void;
+  private readonly closing = new AbortController();
   private seq = 0;
+  private closeSeq = 0;
   private closed = false;
 
   constructor(options: BrowserServiceOptions) {
@@ -272,7 +311,7 @@ export class BrowserService implements BrowserSource {
       session: (key) => this.hooks.session(key),
       allowsOpen: (key, url) => this.hooks.allowsOpen(key, url),
       gen: (conv) => this.genOf(conv),
-      run: (job, signal) => this.run(job, signal),
+      run: (job, signal, hard) => this.run(job, signal, hard),
     });
     this.unsubscribe = options.control.onEvent((event) => this.onEvent(event));
   }
@@ -320,8 +359,12 @@ export class BrowserService implements BrowserSource {
     this.end(at, owner);
   }
 
-  cancelCalls(key: string | null, owner: string): void {
-    if (key !== null) this.broker.cancelCalls(key, owner);
+  stopOwner(key: string | null, owner: string, reason: string | null = null): void {
+    if (key !== null) this.broker.stopOwner(key, owner, reason);
+  }
+
+  cancelCalls(key: string | null, owner: string, opts?: CancelCallsOptions): void {
+    if (key !== null) this.broker.cancelCalls(key, owner, opts);
   }
 
   ownerWaits(key: string | null, owner: string): void {
@@ -344,12 +387,23 @@ export class BrowserService implements BrowserSource {
     this.release(use.conv, use.mode, owner);
   }
 
-  closeTab(conv: string): void {
+  async closeTab(conv: string): Promise<boolean> {
+    const mode = this.tabs.get(conv)?.mode ?? this.pendingClose.get(conv)?.mode ?? 'chat';
+    const seq = ++this.closeSeq;
     this.endHolds(conv, 'closed');
     this.stopOwnersOf(conv, this.genOf(conv), TAB_CLOSED_REASON);
-    const mode = this.tabs.get(conv)?.mode ?? 'chat';
     this.tabs.delete(conv);
-    this.fireAndForget({ conv, mode, owner: 'none', gen: this.genOf(conv), op: { kind: 'close' } });
+    this.pendingClose.set(conv, { mode, seq });
+    if (this.closed) return false;
+    const sent = await this.send(
+      { conv, mode, owner: 'none', gen: this.genOf(conv), op: { kind: 'close' } },
+      new AbortController().signal,
+    );
+    if (sent.kind === 'reply' && sent.reply.ok) {
+      if (this.pendingClose.get(conv)?.seq === seq) this.pendingClose.delete(conv);
+      return true;
+    }
+    return false;
   }
 
   pageOrigin(conv: string): string | null {
@@ -380,12 +434,36 @@ export class BrowserService implements BrowserSource {
   async close(): Promise<void> {
     if (this.closed) return;
     this.closed = true;
+    this.closing.abort('quit');
     this.unsubscribe();
     await this.broker.close();
   }
 
   /** One call the broker let through: sent to MAIN, held while the user has the tab, then written as text. */
-  async run(job: BrowserJob, signal: AbortSignal): Promise<BrokerReply> {
+  async run(job: BrowserJob, signal: AbortSignal, hardSignal?: AbortSignal): Promise<BrokerReply> {
+    const pending = this.pendingClose.get(job.conv);
+    if (pending !== undefined) {
+      if (hardSignal?.aborted || this.closed) return endedReply(hardSignal?.aborted ? hardSignal.reason : 'quit');
+      if (signal.aborted) return endedReply(signal.reason);
+      const closeSent = await this.send(
+        { conv: job.conv, mode: pending.mode, owner: 'none', gen: this.genOf(job.conv), op: { kind: 'close' } },
+        signal,
+        undefined,
+        hardSignal,
+      );
+      if (hardSignal?.aborted || this.closed) return endedReply(hardSignal?.aborted ? hardSignal.reason : 'quit');
+      if (closeSent.kind === 'aborted') return endedReply(signal.reason);
+      if (this.pendingClose.get(job.conv)?.seq !== pending.seq) return endedReply('stopped');
+      if (closeSent.kind !== 'reply' || !closeSent.reply.ok) return lost();
+      this.pendingClose.delete(job.conv);
+      if (job.call.tool !== 'browser_open') {
+        this.tabs.delete(job.conv);
+        return textReply(formatErrorText('no-tab'));
+      }
+      if (this.genOf(job.conv) > job.gen) {
+        return textReply(formatErrorText('stopped', TAB_CLOSED_REASON));
+      }
+    }
     const op = opOf(job.call, job.origin, job.tab, job.seen);
     if (op === null) {
       return textReply(
@@ -394,26 +472,69 @@ export class BrowserService implements BrowserSource {
     }
     const tab = this.tab(job.conv, job.mode);
     for (;;) {
+      if (hardSignal?.aborted || this.closed) return endedReply(hardSignal?.aborted ? hardSignal.reason : 'quit');
       if (signal.aborted) return endedReply(signal.reason);
       const use = this.noteOwner(job);
       const sentAt = tab.stateSeq;
       use.sending.push(job.gen);
       const request: AgentTabRequest = { conv: job.conv, mode: job.mode, owner: job.owner, gen: job.gen, op };
-      const sent = await this.send(request, signal, (answer) => {
-        use.sending.splice(use.sending.indexOf(job.gen), 1);
-        if (answer.admitted) use.admitted = true;
-      });
+      const sent = await this.send(
+        request,
+        signal,
+        (answer) => {
+          use.sending.splice(use.sending.indexOf(job.gen), 1);
+          if (answer.admitted) use.admitted = true;
+        },
+        hardSignal,
+      );
+      if (hardSignal?.aborted || this.closed) return endedReply(hardSignal?.aborted ? hardSignal.reason : 'quit');
+      if (signal.aborted) {
+        if (!mayAct(op)) return endedReply(signal.reason);
+        if (sent.kind === 'reply') {
+          const reply = sent.reply;
+          if (!reply.ok && (reply.code === 'sent-stopped' || reply.code === 'sent-taken-over')) {
+            return this.learn(job.key, this.format(job, tab, reply, sent.tab));
+          }
+          if (!reply.ok && reply.code === 'stopped') {
+            return textReply(formatErrorText('stopped', reply.reason));
+          }
+          if (reply.ok && !reply.page.stayed) {
+            return textReply(formatErrorText('sent-stopped'));
+          }
+          if (
+            !reply.ok &&
+            reply.code === 'timeout' &&
+            reply.reason !== null &&
+            BROWSER_ERROR_REASONS.timeout?.includes(reply.reason) === true
+          ) {
+            return textReply(formatErrorText('sent-stopped'));
+          }
+          return endedReply('stopped');
+        }
+        return textReply(formatErrorText('sent-stopped'));
+      }
       if (sent.kind === 'aborted') return endedReply(signal.reason);
       if (sent.kind === 'lost') return lost();
       const reply = sent.reply;
       if (!reply.ok && reply.code === 'user-control') {
         const end = await this.hold(job, tab, sentAt, signal);
         if (end === 'resend') continue;
-        if (end === 'aborted') return endedReply(signal.reason);
+        if (end === 'aborted') return endedReply(hardSignal?.aborted ? hardSignal.reason : signal.reason);
         if (end === 'closed') return textReply(formatErrorText('stopped', TAB_CLOSED_REASON));
         return textReply(formatErrorText(end));
       }
-      return this.learn(job.key, this.format(job, tab, reply, sent.tab));
+      const formatted = this.learn(job.key, this.format(job, tab, reply, sent.tab));
+      if (formatted.image !== null && job.toolCallId !== undefined && job.toolCallId !== '') {
+        try {
+          await this.hooks.screenshot?.(job.conv, job.toolCallId, {
+            mimeType: formatted.image.mimeType,
+            data: formatted.image.data,
+          });
+        } catch {
+          // Sidecar persistence failure must not break the browser_screenshot tool call itself.
+        }
+      }
+      return formatted;
     }
   }
 
@@ -464,41 +585,75 @@ export class BrowserService implements BrowserSource {
 
   /**
    * One op to MAIN, with the broker's timer (budget + 10 s) and the job's abort. `answered` hears MAIN's answer
-   * whenever it comes, also after the abort or the timer ended the op here: MAIN may have refused it.
+   * whenever it comes, also after the abort or the timer ended the op here: MAIN may have refused it. For acting ops,
+   * a soft stop (`signal`) sends `control.abort(id)` and waits up to {@link ABORT_SETTLE_WAIT_MS} for MAIN to confirm
+   * whether input went out, while `hardSignal` (revoke/disconnect/quit) or service close breaks out immediately.
    */
   private send(
     request: AgentTabRequest,
     signal: AbortSignal,
     answered?: (answer: AgentTabAnswer) => void,
+    hardSignal?: AbortSignal,
   ): Promise<Sent> {
+    if (hardSignal?.aborted || this.closed || signal.aborted) return Promise.resolve({ kind: 'aborted' });
     const id = this.nextId();
     return new Promise((resolve) => {
       let done = false;
-      const finish = (sent: Sent, abortMain: boolean): void => {
+      let mainAborted = false;
+      let graceTimer: ReturnType<typeof setTimeout> | null = null;
+      const abortMain = (): void => {
+        if (mainAborted) return;
+        mainAborted = true;
+        this.control.abort(id);
+      };
+      const finish = (sent: Sent): void => {
         if (done) return;
         done = true;
         clearTimeout(timer);
+        if (graceTimer !== null) clearTimeout(graceTimer);
         signal.removeEventListener('abort', onAbort);
-        if (abortMain) this.control.abort(id);
+        hardSignal?.removeEventListener('abort', onHardAbort);
+        this.closing.signal.removeEventListener('abort', onHardAbort);
         resolve(sent);
       };
-      const onAbort = (): void => finish({ kind: 'aborted' }, true);
-      const timer = setTimeout(() => finish({ kind: 'lost' }, true), opBudget(request.op) + BROKER_WAIT_EXTRA_MS);
+      const onHardAbort = (): void => {
+        abortMain();
+        finish({ kind: 'aborted' });
+      };
+      const onAbort = (): void => {
+        abortMain();
+        if (!mayAct(request.op) || this.closed || hardSignal?.aborted) {
+          finish({ kind: 'aborted' });
+          return;
+        }
+        if (graceTimer === null) {
+          graceTimer = setTimeout(() => finish({ kind: 'aborted', timedOut: true }), ABORT_SETTLE_WAIT_MS);
+        }
+      };
+      const timer = setTimeout(
+        () => {
+          abortMain();
+          finish({ kind: 'lost' });
+        },
+        opBudget(request.op) + BROKER_WAIT_EXTRA_MS,
+      );
       signal.addEventListener('abort', onAbort, { once: true });
+      hardSignal?.addEventListener('abort', onHardAbort, { once: true });
+      this.closing.signal.addEventListener('abort', onHardAbort, { once: true });
       let pending: Promise<unknown>;
       try {
         pending = this.control.call(id, request);
       } catch {
-        finish({ kind: 'lost' }, false);
+        finish({ kind: 'lost' });
         return;
       }
       pending.then(
         (raw) => {
           const answer = readAgentTabAnswer(raw);
           if (answer !== null) answered?.(answer);
-          finish(answer === null ? { kind: 'lost' } : { kind: 'reply', ...answer }, false);
+          finish(answer === null ? { kind: 'lost' } : { kind: 'reply', ...answer });
         },
-        () => finish({ kind: 'lost' }, false),
+        () => finish({ kind: 'lost' }),
       );
     });
   }
@@ -580,7 +735,7 @@ export class BrowserService implements BrowserSource {
       }
     }
     hit.push(...this.broker.stopWaiting(conv, reason, gen));
-    for (const [key, owner] of hit) this.tell(() => this.hooks.stopped?.(key, owner));
+    for (const [key, owner] of hit) this.tell(() => this.hooks.stopped?.(key, owner, reason));
   }
 
   private onEvent(event: AgentTabEvent): void {

@@ -1,4 +1,7 @@
+import { dirname, join } from 'node:path';
+
 import { AgentSessionsReader } from '../agent-sessions/reader.js';
+import { sweepTombstones } from '../agent-sessions/writes.js';
 import type { IngestPassResult, IngestSummary, WorkerApiContext } from '../api/context.js';
 import { dispatchWorker } from '../api/dispatch.js';
 import { toFailure, type ApiResponse } from '../api/errors.js';
@@ -42,6 +45,7 @@ export function createDbWorkerEngine(boot: DbWorkerBootstrap): DbWorkerEngine {
     scratchFolders,
     exportDir,
   } = boot;
+  const browserShotsDir = boot.browserShotsDir ?? join(dirname(chatIndexPath), 'browser-shots');
 
   const dash = openDashboardDb(dbPath);
 
@@ -96,13 +100,16 @@ export function createDbWorkerEngine(boot: DbWorkerBootstrap): DbWorkerEngine {
     prefixCacheRoot,
     agentHome,
     runIngest,
-    agentSessions: new AgentSessionsReader({ agentHome }),
-    chatSessions: new AgentSessionsReader({ agentHome: chatAgentHome, origin: 'chat' }),
+    agentSessions: new AgentSessionsReader({ agentHome, browserShotsDir }),
+    chatSessions: new AgentSessionsReader({ agentHome: chatAgentHome, origin: 'chat', browserShotsDir }),
     chatIndex: () => readWorkIndexSync(chatIndexPath),
     scratchFolders,
     exportDir,
     exportSnapshots: new SnapshotStore(),
   };
+
+  sweepTombstones(ctx.agentSessions.sessionsRoot, browserShotsDir);
+  sweepTombstones(ctx.chatSessions.sessionsRoot, browserShotsDir);
 
   let closed = false;
 

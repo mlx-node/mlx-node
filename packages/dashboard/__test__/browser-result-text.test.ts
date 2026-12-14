@@ -707,7 +707,7 @@ describe('browser result text: what browser_type takes', () => {
       inputSchema: { properties: { ref: { description: string } } };
     };
     const skill = readFileSync(
-      fileURLToPath(new URL('../skills/own/portato/skills/browser-tools/SKILL.md', import.meta.url)),
+      fileURLToPath(new URL('../skills/own/portato-browser/skills/browser-tools/SKILL.md', import.meta.url)),
       'utf8',
     )
       .split('\n')
@@ -721,7 +721,7 @@ describe('browser result text: what browser_type takes', () => {
   it('R30 S-2: the not-editable sentence and the skill row hold for a text field that refuses this text: a reason line sends the model to change the text', () => {
     const sentence = BROWSER_ERROR_SENTENCES['not-editable'];
     const skill = readFileSync(
-      fileURLToPath(new URL('../skills/own/portato/skills/browser-tools/SKILL.md', import.meta.url)),
+      fileURLToPath(new URL('../skills/own/portato-browser/skills/browser-tools/SKILL.md', import.meta.url)),
       'utf8',
     )
       .split('\n')
@@ -743,7 +743,7 @@ describe('browser result text: what browser_type takes', () => {
       inputSchema: { properties: { ref: { description: string } } };
     };
     const skill = readFileSync(
-      fileURLToPath(new URL('../skills/own/portato/skills/browser-tools/SKILL.md', import.meta.url)),
+      fileURLToPath(new URL('../skills/own/portato-browser/skills/browser-tools/SKILL.md', import.meta.url)),
       'utf8',
     )
       .split('\n')

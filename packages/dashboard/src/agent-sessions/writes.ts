@@ -27,6 +27,7 @@ import {
 } from 'node:fs';
 import { basename, dirname, join } from 'node:path';
 
+import { finishBrowserShotsDelete } from '../chat/browser-shots.js';
 import { type LiveVerdict, OPEN_TURN_MS, RECENT_WRITE_MS } from './liveness.js';
 import { type AgentSessionsReader, type SessionIndex, type SessionRef, subagentDescendants } from './reader.js';
 import type { SessionDeleteResponse, SessionRenameResponse } from './types.js';
@@ -358,12 +359,24 @@ function removeTombstone(path: string): boolean {
   }
 }
 
+/** Extracts the deleted session id from a tombstone name `<TOMBSTONE_PREFIX><sessionId>.<uuid>`, if present. */
+function tombstoneSessionId(name: string): string | null {
+  if (!name.startsWith(TOMBSTONE_PREFIX)) return null;
+  const rest = name.slice(TOMBSTONE_PREFIX.length);
+  const dot = rest.lastIndexOf('.');
+  if (dot <= 0 || rest.length - dot - 1 !== 36) return null;
+  return rest.slice(0, dot);
+}
+
 /**
  * Remove every `<sessionsRoot>/<cwd>/.deleting-*` folder left by an earlier
  * delete that failed or crashed part way, with the same containment rules as a
- * session folder. Returns the tombstones that are still there.
+ * session folder. When `browserShotsDir` is given, sidecar screenshots for a
+ * tombstone naming its session id are removed first; if that fails, the
+ * tombstone stays so the next sweep retries both. Returns the tombstones that
+ * are still there.
  */
-export function sweepTombstones(sessionsRoot: string): string[] {
+export function sweepTombstones(sessionsRoot: string, browserShotsDir?: string): string[] {
   let realRoot: string;
   let cwdEntries: Dirent[];
   try {
@@ -396,6 +409,15 @@ export function sweepTombstones(sessionsRoot: string): string[] {
       if (cwdSt === null || cwdSt.isSymbolicLink() || !cwdSt.isDirectory()) continue;
       if (st === null || st.isSymbolicLink() || !st.isDirectory()) continue;
       if (real !== join(realRoot, cwdEntry.name, entry.name)) continue;
+      const deletedId = browserShotsDir === undefined ? null : tombstoneSessionId(entry.name);
+      if (
+        browserShotsDir !== undefined &&
+        deletedId !== null &&
+        !finishBrowserShotsDelete(browserShotsDir, deletedId)
+      ) {
+        left.push(path);
+        continue;
+      }
       if (!removeTombstone(path)) left.push(path);
     }
   }
@@ -415,9 +437,13 @@ export function sweepTombstones(sessionsRoot: string): string[] {
  * folder that no scan finds. Tombstones that cannot be removed now are retried
  * by every later delete.
  */
-export function deleteSession(reader: AgentSessionsReader, id: string): SessionDeleteResponse {
+export function deleteSession(
+  reader: AgentSessionsReader,
+  id: string,
+  browserShotsDir: string | undefined = reader.browserShotsDir,
+): SessionDeleteResponse {
   assertSessionIdShape(id);
-  sweepTombstones(reader.sessionsRoot);
+  sweepTombstones(reader.sessionsRoot, browserShotsDir);
   const index = reader.scan();
   const root = index.sessions.get(id);
   if (root === undefined) throw new SessionWriteError('not-found', `Session ${id} not found`);
@@ -428,29 +454,34 @@ export function deleteSession(reader: AgentSessionsReader, id: string): SessionD
   const dirs = targets.map((t) => containedSessionDir(reader.sessionsRoot, t));
   assertNotLive(reader, index, ids);
 
-  const tombstones: string[] = [];
+  const tombstones: Array<{ id: string; path: string }> = [];
   try {
     for (let i = dirs.length - 1; i >= 0; i--) {
       const dir = dirs[i]!;
-      const tombstone = join(dirname(dir), `${TOMBSTONE_PREFIX}${randomUUID()}`);
+      const targetId = ids[i]!;
+      const tombstone = join(dirname(dir), `${TOMBSTONE_PREFIX}${targetId}.${randomUUID()}`);
       try {
         renameSyncWithWinRetry(dir, tombstone);
       } catch (err) {
         const done = ids.slice(i + 1);
         throw new Error(
-          `Could not delete session ${ids[i]}: ${(err as Error).message}` +
+          `Could not delete session ${targetId}: ${(err as Error).message}` +
             (done.length > 0 ? ` (already deleted: ${done.join(', ')}); retry to finish` : ''),
           { cause: err },
         );
       } finally {
         reader.invalidate(dir);
       }
-      tombstones.push(tombstone);
+      tombstones.push({ id: targetId, path: tombstone });
       // The parent's rename must not reach disk before its children's.
       fsyncDir(dirname(dir));
     }
   } finally {
-    for (const tombstone of tombstones) removeTombstone(tombstone);
+    for (const item of tombstones) {
+      // Remove sidecar screenshots before dropping the tombstone so a partial failure or crash can always retry both.
+      if (browserShotsDir !== undefined && !finishBrowserShotsDelete(browserShotsDir, item.id)) continue;
+      removeTombstone(item.path);
+    }
   }
   return { deleted: ids };
 }

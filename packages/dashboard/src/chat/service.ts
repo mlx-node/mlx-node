@@ -4,8 +4,8 @@
  * its own home. Every failure a route returns is a typed code with fixed text.
  */
 
-import { existsSync } from 'node:fs';
-import { mkdir, readdir, readFile, rm, stat } from 'node:fs/promises';
+import { constants as fsConstants, existsSync, readdirSync } from 'node:fs';
+import { lstat, mkdir, open, readdir, readFile, rm, stat } from 'node:fs/promises';
 import { homedir, tmpdir } from 'node:os';
 import { basename, dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -23,10 +23,16 @@ import {
 import { levelsFor } from '@mlx-node/server/host/thinking-levels';
 
 import { ContextPartsReader, type DiskContextParts } from '../agent-sessions/context-parts.js';
-import { AgentSessionsReader } from '../agent-sessions/reader.js';
-import type { UpdateLine } from '../agent-sessions/transcript.js';
+import { AgentSessionsReader, MAX_UPDATES_BYTES } from '../agent-sessions/reader.js';
+import { keptToolCallIds, type UpdateLine } from '../agent-sessions/transcript.js';
 import type { SessionDetailResponse, TranscriptEntry } from '../agent-sessions/types.js';
-import { deleteSession, renameSession, SessionWriteError, validateRenameTitle } from '../agent-sessions/writes.js';
+import {
+  deleteSession,
+  renameSession,
+  SessionWriteError,
+  sweepTombstones,
+  validateRenameTitle,
+} from '../agent-sessions/writes.js';
 import { ApiError } from '../api/errors.js';
 import type { LiveEvent, RuntimeLive, RuntimeLiveModel } from '../live.js';
 import type { LoginsSource } from '../onepassword/agent-logins.js';
@@ -80,6 +86,20 @@ import {
   storedPictureChars,
 } from './attachment-rule.js';
 import type { BrowserService } from './browser-host/service.js';
+import {
+  copyBrowserShotsAsync,
+  type DeletingShotState,
+  finishBrowserShotsDelete,
+  listBrowserShotFiles,
+  markBrowserShotsDeleting,
+  pruneBrowserShots,
+  removeBrowserShotSnapshot,
+  snapshotBrowserShots,
+  statBrowserShot,
+  sweepDeletingBrowserShots,
+  unmarkBrowserShotsDeleting,
+  writeBrowserShot,
+} from './browser-shots.js';
 import { checkCommand } from './commands.js';
 import { ComposerStore } from './composer-store.js';
 import {
@@ -553,6 +573,12 @@ export class ChatService {
   private readonly resolving = new Map<string, Promise<Conversation | null>>();
   /** Conversations a delete holds: no prompt, rename or model change starts while the delete awaits. */
   private readonly deleting = new Set<string>();
+  /** Conversations running or finalizing a rewind: blocks queue drains and new turns until `rewindEnded` finishes. */
+  private readonly rewinding = new Set<string>();
+  /** Fork targets whose post-fork finalization (sidecar copy / index write) is in flight: blocks delete races. */
+  private readonly forking = new Set<string>();
+  /** Fork sources protected from concurrent rewind/delete/drain while `host.fork` + sidecar copy run (refcounted). */
+  private readonly forkSources = new Map<string, number>();
   /**
    * Work: the turn whose message asked for plan mode while the agent was not in it, and the mode moves the
    * conversation had then. A turn that reached the agent and ends with no move: the agent has no plan mode.
@@ -627,6 +653,8 @@ export class ChatService {
   private readonly opening = new Map<string, number>();
   /** The folders of forks past their soft deadline, by origin: held until the late copy landed. */
   private readonly lateForkFolders = new Map<string, string[]>();
+  /** Screenshot snapshot folder names for forks past their soft deadline, FIFO by origin (null when none existed). */
+  private readonly lateForkSnapshots = new Map<string, Array<string | null>>();
   /** Read once at start; a failed read is no ends. */
   private readonly appEnds: Promise<readonly AppEnd[]>;
   /** The app-wide Work settings: read once at start, then each save. */
@@ -661,6 +689,8 @@ export class ChatService {
   >();
   /** The pictures of the messages sent in this app run, while a view shows them. */
   private readonly livePictures: LivePictures;
+  /** Decoded byte sizes of sidecar browser screenshots written in this app run, by conversation then tool call id. */
+  private readonly shotSizes = new Map<string, Map<string, number>>();
 
   constructor(options: ChatServiceOptions) {
     this.opts = options;
@@ -727,7 +757,11 @@ export class ChatService {
       chatSkills = undefined;
     }
     this.chatSkillOk = chatSkills !== undefined;
-    this.chatReader = new AgentSessionsReader({ agentHome: options.paths.chatAgent, origin: 'chat' });
+    this.chatReader = new AgentSessionsReader({
+      agentHome: options.paths.chatAgent,
+      origin: 'chat',
+      browserShotsDir: options.paths.browserShots,
+    });
     const home = options.homeDir ?? homedir();
     const workHome = options.workAgentHome ?? agentConfigDir();
     this.home = home;
@@ -742,7 +776,21 @@ export class ChatService {
       (t): t is string => t !== undefined && t !== '',
     );
     this.tempRoots = options.tempRoots ?? resolveTempRoot('/tmp', home, appTemps);
-    this.workReader = new AgentSessionsReader({ agentHome: workHome });
+    this.workReader = new AgentSessionsReader({ agentHome: workHome, browserShotsDir: options.paths.browserShots });
+    sweepTombstones(this.chatReader.sessionsRoot, options.paths.browserShots);
+    sweepTombstones(this.workReader.sessionsRoot, options.paths.browserShots);
+    let diskSessions: { dirs: Set<string>; complete: boolean } | null = null;
+    sweepDeletingBrowserShots(options.paths.browserShots, (conv): DeletingShotState => {
+      if (diskSessions === null) {
+        const chat = scanSessionDirs(this.chatReader.sessionsRoot);
+        const work = scanSessionDirs(this.workReader.sessionsRoot);
+        const dirs = new Set<string>(chat.dirs);
+        for (const id of work.dirs) dirs.add(id);
+        diskSessions = { dirs, complete: chat.complete && work.complete };
+      }
+      if (diskSessions.dirs.has(conv)) return 'live';
+      return diskSessions.complete ? 'deleted' : 'unknown';
+    });
     this.folderRules = {
       home,
       refused: [
@@ -838,13 +886,23 @@ export class ChatService {
         this.hosts.work.browserLedgerAdd(key, add);
       },
       holdCap: (key, owner, on) => this.hosts.chat.browserHoldCap(key, owner, on),
-      stopped: (key, owner) => {
-        this.hosts.chat.browserStopped(key, owner);
-        this.hosts.work.browserStopped(key, owner);
+      stopped: (key, owner, reason) => {
+        this.hosts.chat.browserStopped(key, owner, reason);
+        this.hosts.work.browserStopped(key, owner, reason);
       },
       tabClosed: (conv) => {
         this.hosts.chat.browserTabClosed(conv);
         this.hosts.work.browserTabClosed(conv);
+      },
+      screenshot: (conv, toolCallId, image) => {
+        const bytes = writeBrowserShot(this.opts.paths.browserShots, conv, toolCallId, image);
+        if (bytes === null) return;
+        let byCall = this.shotSizes.get(conv);
+        if (byCall === undefined) {
+          byCall = new Map();
+          this.shotSizes.set(conv, byCall);
+        }
+        byCall.set(toolCallId, bytes);
       },
     });
   }
@@ -1531,7 +1589,7 @@ export class ChatService {
     if (whenBusy !== undefined && host.recapState(id) !== null) {
       return this.enqueue(conversation, text, attachments, plan, unlinkedOnly);
     }
-    if (host.isBusy(id) || (whenBusy === 'queue' && host.goalRuns(id))) {
+    if (host.isBusy(id) || this.rewinding.has(id) || (whenBusy === 'queue' && host.goalRuns(id))) {
       if (whenBusy === undefined) throw chatRouteError('conversation-busy');
       if (whenBusy === 'queue' || attachments.length > 0 || isSlashText(text)) {
         return this.enqueue(conversation, text, attachments, plan, unlinkedOnly);
@@ -1543,7 +1601,7 @@ export class ChatService {
       const by = unlinkedOnly ? 'peer' : 'local';
       return { turnId: this.startTurn(conversation, text, cwd, attachments, plan, undefined, by).turnId };
     } catch (error) {
-      if (whenBusy !== undefined && host.isBusy(id)) {
+      if (whenBusy !== undefined && (host.isBusy(id) || this.rewinding.has(id))) {
         return this.enqueue(conversation, text, attachments, plan, unlinkedOnly);
       }
       throw error;
@@ -1587,11 +1645,15 @@ export class ChatService {
       await this.assertChatReady();
     }
     const host = this.hosts[mode];
-    if (busyFails && host.isBusy(conversation.info.id)) throw chatRouteError('conversation-busy');
+    if (busyFails && (host.isBusy(conversation.info.id) || this.rewinding.has(conversation.info.id))) {
+      throw chatRouteError('conversation-busy');
+    }
     if (!conversation.hasBase()) await this.loadBase(conversation);
     const maxBase64 = this.opts.maxPicturesBase64 ?? CHAT_PICTURES_MAX_BASE64;
     checkPictureRoom(conversation, attachments, family, maxBase64);
-    if (busyFails && host.isBusy(conversation.info.id)) throw chatRouteError('conversation-busy');
+    if (busyFails && (host.isBusy(conversation.info.id) || this.rewinding.has(conversation.info.id))) {
+      throw chatRouteError('conversation-busy');
+    }
     await this.endpoint();
     if (cwd !== undefined) this.assertNotSwitching(cwd);
     const recheckModel = async (): Promise<void> => {
@@ -1985,10 +2047,10 @@ export class ChatService {
     }
     const host = this.hosts[mode];
     await host.settled();
-    if (host.isBusy(id) || this.deleting.has(id)) throw chatRouteError('conversation-busy');
+    if (host.isBusy(id) || this.deleting.has(id) || this.rewinding.has(id)) throw chatRouteError('conversation-busy');
     if (!conversation.hasBase()) await this.loadBase(conversation);
     if ((await this.endpoint()) === null) throw chatRouteError('inference-stopped');
-    if (host.isBusy(id) || this.deleting.has(id)) throw chatRouteError('conversation-busy');
+    if (host.isBusy(id) || this.deleting.has(id) || this.rewinding.has(id)) throw chatRouteError('conversation-busy');
     if (this.conversations.get(id) !== conversation) throw ApiError.notFound('No such conversation.');
     const entries = conversation.diskEntries();
     try {
@@ -2156,9 +2218,18 @@ export class ChatService {
       throw error;
     }
     this.rewindPlans.delete(id);
+    this.rewinding.add(id);
     this.updateLive();
     this.busyChanged();
-    void run.done.then((end) => this.rewindEnded(conversation, plan, input.mode, end));
+    const beforeShotFiles = input.mode === 'files' ? null : listBrowserShotFiles(this.opts.paths.browserShots, id);
+    const beforeShotCalls = input.mode === 'files' ? null : new Set(this.shotSizes.get(id)?.keys() ?? []);
+    void run.done.then(
+      (end) => this.rewindEnded(conversation, plan, input.mode, end, beforeShotFiles, beforeShotCalls),
+      () => {
+        this.rewinding.delete(id);
+        this.answerEnded(conversation, 'failed');
+      },
+    );
     return {};
   }
 
@@ -2204,6 +2275,7 @@ export class ChatService {
     }
     this.opWall(host, id);
     if (cwd !== undefined) this.hold(cwd);
+    this.holdForkSource(id);
     let late = false;
     try {
       let copy: string;
@@ -2220,6 +2292,9 @@ export class ChatService {
       } catch (error) {
         if (!(error instanceof AgentHostError)) throw error;
         if (error.code === 'agent-slow') {
+          // Snapshot screenshots before releasing the source hold so a rewind/delete before late reply keeps them.
+          const snap = snapshotBrowserShots(this.opts.paths.browserShots, id);
+          this.lateForkSnapshots.set(id, [...(this.lateForkSnapshots.get(id) ?? []), snap]);
           // Held until the late copy lands (`lateFork`); a late reply that names no copy keeps it for the app run.
           if (cwd !== undefined) {
             this.lateForkFolders.set(id, [...(this.lateForkFolders.get(id) ?? []), cwd]);
@@ -2228,14 +2303,28 @@ export class ChatService {
           this.emitHost({ type: 'conversations-changed' });
         }
         throw this.opRefusal(host, id, error);
-      } finally {
-        void this.drainQueue(id, false);
       }
-      await this.forkLanded(mode, copy, cwd, conversation.info.thinking);
+      await this.forkLanded(mode, id, copy, cwd, conversation.info.thinking);
       return { id: copy };
     } finally {
+      this.releaseForkSource(id);
+      void this.drainQueue(id, false);
       if (cwd !== undefined && !late) this.release(cwd);
     }
+  }
+
+  private holdForkSource(id: string): void {
+    this.forkSources.set(id, (this.forkSources.get(id) ?? 0) + 1);
+  }
+
+  private releaseForkSource(id: string): void {
+    const next = (this.forkSources.get(id) ?? 0) - 1;
+    if (next > 0) this.forkSources.set(id, next);
+    else this.forkSources.delete(id);
+  }
+
+  private isForkSourceHeld(id: string): boolean {
+    return (this.forkSources.get(id) ?? 0) > 0;
   }
 
   /**
@@ -2244,20 +2333,84 @@ export class ChatService {
    */
   private async forkLanded(
     mode: ChatMode,
+    sourceId: string,
     copy: string,
     cwd: string | undefined,
     thinking: ThinkingLevel | undefined,
+    shotSnapshot?: string,
   ): Promise<void> {
-    if (mode === 'work') {
+    this.forking.add(copy);
+    this.holdForkSource(sourceId);
+    try {
+      let keepIds = await this.readKeptToolCalls(mode, copy);
+      if (keepIds === null) keepIds = await this.readKeptToolCalls(mode, copy);
+      let copyDir: string | null = null;
       try {
-        await this.indexWrite((index) => index.work.push({ id: copy, createdAt: this.now() }), copy);
-      } catch (error) {
-        await this.hosts.work.deleteSession(copy, cwd ?? '').catch(() => {});
-        throw error;
+        copyDir = this.sessionDir(mode, copy);
+      } catch {
+        copyDir = null;
       }
+      const copyAlive = async (): Promise<boolean> => {
+        if (this.deleting.has(copy)) return false;
+        if (copyDir === null) return this.sessionPresence(mode, copy) === 'live';
+        try {
+          const st = await lstat(copyDir);
+          return st.isDirectory() && !st.isSymbolicLink();
+        } catch {
+          return false;
+        }
+      };
+      // Fail closed: never copy unfiltered screenshots when the forked transcript cannot be read.
+      if (keepIds !== null && keepIds.size > 0) {
+        const copied = await this.copyForkShots(shotSnapshot ?? sourceId, copy, keepIds, copyAlive);
+        if (!copied) {
+          if (mode === 'work') this.workDirs.delete(copy);
+          else this.chatDirs.delete(copy);
+          this.emitHost({ type: 'conversations-changed' });
+          return;
+        }
+      }
+      if (mode === 'work') {
+        if (copyDir !== null && !(await copyAlive())) {
+          this.workDirs.delete(copy);
+          this.emitHost({ type: 'conversations-changed' });
+          return;
+        }
+        try {
+          await this.indexWrite((index) => index.work.push({ id: copy, createdAt: this.now() }), copy);
+        } catch (error) {
+          markBrowserShotsDeleting(this.opts.paths.browserShots, copy);
+          await this.hosts.work.deleteSession(copy, cwd ?? '').catch(() => {});
+          const state = this.sessionPresence('work', copy);
+          if (state === 'deleted') finishBrowserShotsDelete(this.opts.paths.browserShots, copy);
+          else if (state === 'live') unmarkBrowserShotsDeleting(this.opts.paths.browserShots, copy);
+          throw error;
+        }
+      }
+      if (thinking !== undefined) await this.composerStore.setThinking(copy, thinking).catch(() => {});
+      this.emitHost({ type: 'conversations-changed' });
+    } finally {
+      if (shotSnapshot !== undefined) removeBrowserShotSnapshot(this.opts.paths.browserShots, shotSnapshot);
+      this.releaseForkSource(sourceId);
+      this.forking.delete(copy);
     }
-    if (thinking !== undefined) await this.composerStore.setThinking(copy, thinking).catch(() => {});
-    this.emitHost({ type: 'conversations-changed' });
+  }
+
+  private copyForkShots(
+    sourceId: string,
+    copy: string,
+    keepIds: ReadonlySet<string>,
+    copyAlive: () => Promise<boolean>,
+  ): Promise<boolean> {
+    return copyBrowserShotsAsync(this.opts.paths.browserShots, sourceId, copy, keepIds, copyAlive);
+  }
+
+  private popLateForkSnapshot(from: string): string | null {
+    const snaps = this.lateForkSnapshots.get(from);
+    if (snaps === undefined) return null;
+    const snap = snaps.shift() ?? null;
+    if (snaps.length === 0) this.lateForkSnapshots.delete(from);
+    return snap;
   }
 
   /**
@@ -2268,14 +2421,24 @@ export class ChatService {
     const held = this.lateForkFolders.get(from) ?? [];
     const folder = held.shift();
     if (held.length === 0) this.lateForkFolders.delete(from);
-    if (this.closed) return;
+    const snap = this.popLateForkSnapshot(from);
+    if (this.closed) {
+      if (snap !== null) removeBrowserShotSnapshot(this.opts.paths.browserShots, snap);
+      return;
+    }
     const original = this.conversations.get(from)?.info;
     const cwd = mode === 'work' ? (folder ?? original?.cwd ?? undefined) : undefined;
-    void this.forkLanded(mode, copy, cwd, original?.thinking)
+    void this.forkLanded(mode, from, copy, cwd, original?.thinking, snap ?? undefined)
       .catch(() => {})
       .then(() => {
+        void this.drainQueue(from, false);
         if (folder !== undefined) this.release(folder);
       });
+  }
+
+  private lateForkFailed(from: string): void {
+    const snap = this.popLateForkSnapshot(from);
+    if (snap !== null) removeBrowserShotSnapshot(this.opts.paths.browserShots, snap);
   }
 
   /**
@@ -2284,9 +2447,11 @@ export class ChatService {
    */
   private opWall(host: AgentHost, id: string): void {
     const op = host.opOf(id);
-    if (op === 'fork') throw ApiError.conflict(FORK_RUNNING, 'fork-running');
+    if (op === 'fork' || this.isForkSourceHeld(id)) throw ApiError.conflict(FORK_RUNNING, 'fork-running');
     if (op === 'recap') throw ApiError.conflict(RECAP_RUNNING, 'recap-running');
-    if (host.engineBusy(id) || this.deleting.has(id)) throw chatRouteError('conversation-busy');
+    if (host.engineBusy(id) || this.deleting.has(id) || this.rewinding.has(id)) {
+      throw chatRouteError('conversation-busy');
+    }
   }
 
   /** The route error of a host op that refused: a busy one says what holds the conversation. */
@@ -3200,7 +3365,7 @@ export class ChatService {
     const host = this.hosts[mode];
     if ('thinking' in input) return this.setThinking(conversation, input.thinking);
     await host.settled();
-    if (host.isBusy(id) || this.deleting.has(id)) throw chatRouteError('conversation-busy');
+    if (host.isBusy(id) || this.deleting.has(id) || this.rewinding.has(id)) throw chatRouteError('conversation-busy');
     // A workflow run's helpers and a subagent use the conversation's model: a change waits for them. A command does not.
     if (!('title' in input) && host.engineBusy(id)) throw chatRouteError('conversation-busy');
     if ('title' in input) {
@@ -3219,6 +3384,7 @@ export class ChatService {
       const offered = await host.offers(modelId);
       if (this.deleting.has(id)) throw chatRouteError('conversation-busy');
       if (!offered) throw chatRouteError('model-unavailable');
+      if (this.opts.browser !== undefined) void this.servedImages(modelId);
     }
     if (modelId !== conversation.info.modelId) {
       if (!conversation.hasBase()) await this.loadBase(conversation);
@@ -3264,14 +3430,26 @@ export class ChatService {
     if (conversation.info.mode === 'work') return this.deleteWork(conversation);
     const host = this.hosts.chat;
     await host.settled();
-    if (host.isWorking(id) || this.deleting.has(id)) throw chatRouteError('conversation-busy');
+    if (
+      host.isWorking(id) ||
+      this.deleting.has(id) ||
+      this.rewinding.has(id) ||
+      this.forking.has(id) ||
+      this.isForkSourceHeld(id)
+    ) {
+      throw chatRouteError('conversation-busy');
+    }
     this.deleting.add(id);
+    const markedShots = markBrowserShotsDeleting(this.opts.paths.browserShots, id);
+    let sessionDeleted = false;
+    let shotsDeleted = false;
     try {
       if (host.isHot(id) || (await this.agentCanStart(host))) await host.deleteSession(id, '');
       else {
         this.deleteCold(id);
         host.forgetSession(id);
       }
+      sessionDeleted = true;
       await removeChatPromptHistory(this.opts.paths);
       await this.forgetQueue(id);
       await this.contextStore.remove(id).catch(() => {});
@@ -3280,12 +3458,22 @@ export class ChatService {
       conversation.gone('deleted');
       this.conversations.delete(id);
       this.livePictures.keep(id);
+      this.shotSizes.delete(id);
+      shotsDeleted = finishBrowserShotsDelete(this.opts.paths.browserShots, id);
       this.unstored.delete(id);
       this.hostStarts.delete(id);
       this.originChanged(id, null);
       this.emitHost({ type: 'conversations-changed' });
       return {};
+    } catch (error) {
+      if (markedShots && !sessionDeleted) {
+        const state = this.sessionPresence('chat', id);
+        if (state === 'live') unmarkBrowserShotsDeleting(this.opts.paths.browserShots, id);
+        else if (state === 'deleted') finishBrowserShotsDelete(this.opts.paths.browserShots, id);
+      }
+      throw error;
     } finally {
+      if (sessionDeleted && !shotsDeleted) finishBrowserShotsDelete(this.opts.paths.browserShots, id);
       this.deleting.delete(id);
     }
   }
@@ -3344,10 +3532,22 @@ export class ChatService {
     const id = conversation.info.id;
     const host = this.hosts.work;
     await host.settled();
-    if (host.isWorking(id) || this.deleting.has(id)) throw chatRouteError('conversation-busy');
+    if (
+      host.isWorking(id) ||
+      this.deleting.has(id) ||
+      this.rewinding.has(id) ||
+      this.forking.has(id) ||
+      this.isForkSourceHeld(id)
+    ) {
+      throw chatRouteError('conversation-busy');
+    }
     this.deleting.add(id);
+    const markedShots = markBrowserShotsDeleting(this.opts.paths.browserShots, id);
+    let sessionDeleted = false;
+    let shotsDeleted = false;
     try {
       await host.deleteSession(id, conversation.info.cwd ?? '');
+      sessionDeleted = true;
       await this.indexWrite((index) => {
         index.work = index.work.filter((entry) => entry.id !== id);
       });
@@ -3365,6 +3565,8 @@ export class ChatService {
       conversation.gone('deleted');
       this.conversations.delete(id);
       this.livePictures.keep(id);
+      this.shotSizes.delete(id);
+      shotsDeleted = finishBrowserShotsDelete(this.opts.paths.browserShots, id);
       this.unstored.delete(id);
       this.hostStarts.delete(id);
       this.originChanged(id, null);
@@ -3372,7 +3574,15 @@ export class ChatService {
       if (cwd !== null && this.isScratchFolder(cwd) && !this.cwdInUse(cwd, id)) await this.removeScratch(cwd);
       this.emitHost({ type: 'conversations-changed' });
       return {};
+    } catch (error) {
+      if (markedShots && !sessionDeleted) {
+        const state = this.sessionPresence('work', id);
+        if (state === 'live') unmarkBrowserShotsDeleting(this.opts.paths.browserShots, id);
+        else if (state === 'deleted') finishBrowserShotsDelete(this.opts.paths.browserShots, id);
+      }
+      throw error;
     } finally {
+      if (sessionDeleted && !shotsDeleted) finishBrowserShotsDelete(this.opts.paths.browserShots, id);
       this.deleting.delete(id);
     }
   }
@@ -3491,6 +3701,7 @@ export class ChatService {
   /** The local engine serves a new list: pages get it at once, and a model replaced on disk its new size. */
   modelsChanged(): void {
     this.sizes.clear();
+    if (this.opts.browser !== undefined) void this.refreshImages();
     this.scheduleState();
   }
 
@@ -3508,6 +3719,13 @@ export class ChatService {
     await Promise.all([this.hosts.chat.close(), this.hosts.work.close()]);
     for (const conversation of this.conversations.values()) conversation.flush();
     this.livePictures.clear();
+    this.shotSizes.clear();
+    for (const snaps of this.lateForkSnapshots.values()) {
+      for (const snap of snaps) {
+        if (snap !== null) removeBrowserShotSnapshot(this.opts.paths.browserShots, snap);
+      }
+    }
+    this.lateForkSnapshots.clear();
     this.hostSinks.clear();
     await this.windowsWrite;
     await this.composerStore.settled();
@@ -3641,6 +3859,8 @@ export class ChatService {
       needles: () => this.needles(),
       flushMs: this.opts.flushMs,
       noFolder: (cwd) => this.isScratchFolder(cwd),
+      shotBytes: (callId) =>
+        this.shotSizes.get(info.id)?.get(callId) ?? statBrowserShot(this.opts.paths.browserShots, info.id, callId),
     });
   }
 
@@ -3761,7 +3981,9 @@ export class ChatService {
       attachments: [...attachments],
       ...(plan === undefined ? {} : { plan }),
       queuedAt: this.now(),
-      ...(this.hosts[conversation.info.mode].opOf(id) === null ? {} : { unheld: true as const }),
+      ...(this.hosts[conversation.info.mode].opOf(id) === null && !this.rewinding.has(id)
+        ? {}
+        : { unheld: true as const }),
       ...(unlinkedOnly ? { unlinkedOnly: true as const } : {}),
     });
     if (row === null) throw new ApiError('E_CONFLICT', QUEUE_FULL_MESSAGE, 'queue-full');
@@ -3809,7 +4031,7 @@ export class ChatService {
     unlinkedOnly: boolean,
   ): PromptReply | null {
     const id = conversation.info.id;
-    if (!this.hosts.work.isBusy(id)) return null;
+    if (!this.hosts.work.isBusy(id) && !this.rewinding.has(id)) return null;
     if (this.queues.get(id)?.full === true) throw ApiError.conflict(STEER_BUSY, 'steer-busy');
     return { ...this.enqueue(conversation, text, [], plan, unlinkedOnly), steer: 'refused' };
   }
@@ -3881,60 +4103,78 @@ export class ChatService {
   /**
    * A rewind ended. Done or partial: the thread is cut before the plan's entry (not for files only), Chat's address
    * ledger follows the kept entries, Work stores the rule; then the page hears the end (a partial one names the files
-   * not put back), and the context is read again. The queue sends its next row after a done rewind and holds after any
-   * other end.
+   * not put back), and the context is read again. The queue sends its next row after a done rewind whose browser close
+   * succeeded and holds after any other end.
    */
-  private async rewindEnded(conversation: Conversation, plan: RewindHeld, mode: RewindMode, end: RewindHostEnd) {
+  private async rewindEnded(
+    conversation: Conversation,
+    plan: RewindHeld,
+    mode: RewindMode,
+    end: RewindHostEnd,
+    beforeShotFiles: ReadonlySet<string> | null,
+    beforeShotCalls: ReadonlySet<string> | null,
+  ) {
     const id = conversation.info.id;
     const host = this.hosts[conversation.info.mode];
-    this.updateLive();
-    this.scheduleState();
-    this.busyChanged();
-    if (end.outcome !== 'done' && end.outcome !== 'partial') {
-      conversation.rewound({
-        outcome: end.outcome === 'failed' && end.failure === 'load-slow' ? 'load-slow' : end.outcome,
-      });
-      this.answerEnded(conversation, 'failed');
-      return;
+    const shouldHold = end.outcome !== 'done' || end.browserCloseFailed === true;
+    try {
+      this.updateLive();
+      this.scheduleState();
+      this.busyChanged();
+      if (shouldHold) this.answerEnded(conversation, 'failed');
+      if (end.outcome !== 'done' && end.outcome !== 'partial') {
+        conversation.rewound({
+          outcome: end.outcome === 'failed' && end.failure === 'load-slow' ? 'load-slow' : end.outcome,
+        });
+        return;
+      }
+      if (mode !== 'files') {
+        const kept = conversation.cut(plan.entry, hostView(host, id));
+        host.rebuildLedger(id, kept);
+        this.keepLivePictures(conversation);
+        await this.pruneShots(conversation.info.mode, id, beforeShotFiles, beforeShotCalls).catch(() => {});
+      }
+      if (conversation.info.mode === 'work') {
+        const line: PermissionLine = {
+          kind: 'rewind',
+          at: this.now(),
+          mode,
+          files: end.restored,
+          ...(mode === 'files' ? {} : { from: plan.from }),
+        };
+        conversation.permissionMark(markOf(line, this.settingsPlace(conversation)));
+        await this.permissionLog.append(id, line).catch(() => {});
+      }
+      // Hold any rows queued while cleanup awaited before announcing rewind end.
+      if (shouldHold) this.answerEnded(conversation, 'failed');
+      const browserClose = end.browserCloseFailed === true ? { browserCloseFailed: true as const } : {};
+      if (end.outcome === 'done') {
+        conversation.rewound({ outcome: 'done', mode, restored: end.restored, entry: plan.entry, ...browserClose });
+      } else {
+        const needles = needleList(this.needles());
+        const failed = planFiles(
+          end.failed.map((path) => ({ path, state: 'clean' as const })),
+          (path) => visibleText(redactText(path, needles)),
+        );
+        conversation.rewound({
+          outcome: 'partial',
+          mode,
+          restored: end.restored,
+          entry: plan.entry,
+          failed: failed.files.map((file) => file.path),
+          failedMore: failed.filesMore,
+          ...browserClose,
+        });
+      }
+      conversation.info = { ...conversation.info, updatedAt: this.now() };
+      this.emitHost({ type: 'conversations-changed' });
+    } finally {
+      this.rewinding.delete(id);
+      if (shouldHold) this.answerEnded(conversation, 'failed');
     }
-    if (mode !== 'files') {
-      const kept = conversation.cut(plan.entry, hostView(host, id));
-      host.rebuildLedger(id, kept);
-      this.keepLivePictures(conversation);
-    }
-    if (conversation.info.mode === 'work') {
-      const line: PermissionLine = {
-        kind: 'rewind',
-        at: this.now(),
-        mode,
-        files: end.restored,
-        ...(mode === 'files' ? {} : { from: plan.from }),
-      };
-      conversation.permissionMark(markOf(line, this.settingsPlace(conversation)));
-      await this.permissionLog.append(id, line).catch(() => {});
-    }
-    if (end.outcome === 'done') {
-      conversation.rewound({ outcome: 'done', mode, restored: end.restored, entry: plan.entry });
-    } else {
-      const needles = needleList(this.needles());
-      const failed = planFiles(
-        end.failed.map((path) => ({ path, state: 'clean' as const })),
-        (path) => visibleText(redactText(path, needles)),
-      );
-      conversation.rewound({
-        outcome: 'partial',
-        mode,
-        restored: end.restored,
-        entry: plan.entry,
-        failed: failed.files.map((file) => file.path),
-        failedMore: failed.filesMore,
-      });
-    }
-    conversation.info = { ...conversation.info, updatedAt: this.now() };
-    this.emitHost({ type: 'conversations-changed' });
     const info = await host.contextInfo(id);
     if (info?.used != null && !host.isBusy(id)) conversation.contextRead(info.used);
-    this.answerEnded(conversation, end.outcome === 'done' ? 'completed' : 'failed');
+    if (!shouldHold) this.answerEnded(conversation, 'completed');
   }
 
   /** An answer, a wake or a manual compaction ended: a completed one sends the next row, any other holds the list. */
@@ -3972,6 +4212,8 @@ export class ChatService {
     const free = (): boolean =>
       !this.closed &&
       !host.isBusy(id) &&
+      !this.rewinding.has(id) &&
+      !this.isForkSourceHeld(id) &&
       host.recapState(id) === null &&
       !this.deleting.has(id) &&
       (user || (!host.wakeDue(id) && !host.goalRuns(id)));
@@ -4033,7 +4275,7 @@ export class ChatService {
     const host = this.hosts[conversation.info.mode];
     // Read in the tick the turn starts: a peer's say during the follow-up's own checks counts.
     const unlinkedOnly = by === 'peer' || (by === 'follow' && host.peerLeads(id));
-    if (host.isBusy(id) || this.deleting.has(id)) throw chatRouteError('conversation-busy');
+    if (host.isBusy(id) || this.deleting.has(id) || this.rewinding.has(id)) throw chatRouteError('conversation-busy');
     // A delete that finished while the prompt read the disk: the agent would load the deleted session back.
     if (this.conversations.get(id) !== conversation) throw ApiError.notFound('No such conversation.');
     const entries = conversation.diskEntries();
@@ -4108,7 +4350,10 @@ export class ChatService {
         this.originChanged(id, named);
         this.emitHost({ type: 'conversations-changed' });
       },
-      onModel: (id, modelId) => conv(id)?.setInfo({ modelId }),
+      onModel: (id, modelId) => {
+        conv(id)?.setInfo({ modelId });
+        if (this.opts.browser !== undefined) void this.servedImages(modelId);
+      },
       onCompaction: (id, compaction, end) => conv(id)?.compactionChanged(compaction, end),
       onHookRun: (id, hookRun) => conv(id)?.hookRunChanged(hookRun),
       onRecap: (id, recap, end) => {
@@ -4197,6 +4442,7 @@ export class ChatService {
       onSessionReady: (id) => void this.sessionReady(id),
       onCommands: (id, commands) => conv(id)?.commandsChanged(commands),
       onForkLanded: (from, copy) => this.lateFork(mode, from, copy),
+      onForkFailed: (from) => this.lateForkFailed(from),
       onModeAllowed: (id, mark) => this.modeAllowed(id, mark),
       onModeMarked: (id, mark) => this.modeMarked(id, mark),
       onModeWithdrawn: (id, mark) => this.modeWithdrawn(id, mark),
@@ -4266,6 +4512,58 @@ export class ChatService {
       if (entry.kind === 'user' && entry.picturesRef !== undefined) refs.add(entry.picturesRef);
     }
     this.livePictures.keep(conversation.info.id, refs);
+  }
+
+  /** Confirmed on-disk presence for delete recovery: never treats an incomplete scan as proof of deletion. */
+  private sessionPresence(mode: ChatMode, id: string): DeletingShotState {
+    if (this.unstored.has(id)) return 'live';
+    const root = mode === 'chat' ? this.chatReader.sessionsRoot : this.workReader.sessionsRoot;
+    const scanned = scanSessionDirs(root);
+    if (scanned.dirs.has(id)) return 'live';
+    return scanned.complete ? 'deleted' : 'unknown';
+  }
+
+  /** Kept tool call ids from `updates.jsonl` (rewinds applied); null when unreadable, non-regular, or over cap. */
+  private async readKeptToolCalls(mode: ChatMode, id: string): Promise<Set<string> | null> {
+    let fh;
+    try {
+      const dir = this.sessionDir(mode, id);
+      if (dir === null) return null;
+      const path = join(dir, 'updates.jsonl');
+      const lst = await lstat(path);
+      if (!lst.isFile() || lst.isSymbolicLink() || lst.size > MAX_UPDATES_BYTES) return null;
+      fh = await open(path, fsConstants.O_RDONLY | (fsConstants.O_NOFOLLOW ?? 0));
+      const fst = await fh.stat();
+      if (!fst.isFile() || fst.size > MAX_UPDATES_BYTES) return null;
+      const buf = await fh.readFile();
+      if (buf.length > MAX_UPDATES_BYTES) return null;
+      return keptToolCallIds(buf.toString('utf8'));
+    } catch {
+      return null;
+    } finally {
+      await fh?.close().catch(() => {});
+    }
+  }
+
+  /** Drops sidecar browser screenshots from before the rewind whose tool call was cut by it. */
+  private async pruneShots(
+    mode: ChatMode,
+    id: string,
+    onlyFiles: ReadonlySet<string> | null,
+    onlyCalls: ReadonlySet<string> | null,
+  ): Promise<void> {
+    if (onlyFiles !== null && onlyFiles.size === 0 && onlyCalls !== null && onlyCalls.size === 0) return;
+    const keepIds = await this.readKeptToolCalls(mode, id);
+    // Preserve screenshots when the retained call set cannot be confirmed from disk.
+    if (keepIds === null) return;
+    const byCall = this.shotSizes.get(id);
+    if (byCall !== undefined) {
+      for (const callId of byCall.keys()) {
+        if ((onlyCalls === null || onlyCalls.has(callId)) && !keepIds.has(callId)) byCall.delete(callId);
+      }
+      if (byCall.size === 0) this.shotSizes.delete(id);
+    }
+    pruneBrowserShots(this.opts.paths.browserShots, id, keepIds, onlyFiles ?? undefined);
   }
 
   /**
@@ -4406,7 +4704,7 @@ export class ChatService {
     const live = await this.readLive();
     // Before the size reads: a sleeping drive must not hold the screenshot answers back.
     const images = this.imagesOf(endpoint, live);
-    this.keepImages(read, images, true);
+    if (endpoint !== null) this.keepImages(read, images, true);
     // Only the endpoint file's engine: the app never selects on a terminal `mlx serve` or `mlx launch` engine.
     const running = live?.processes.filter((p) => p.status === 'running' && p.pid === endpoint?.pid) ?? [];
     const loading = running.flatMap((p) => p.loading).sort((a, b) => a.startedAt - b.startedAt);
@@ -4547,6 +4845,7 @@ export class ChatService {
     const answer = async (): Promise<boolean> => {
       const read = ++this.imagesReads;
       const [endpoint, live] = await Promise.all([this.endpoint(), this.readLive()]);
+      if (endpoint === null) return this.modelImages.get(modelId)?.images === true;
       const images = this.imagesOf(endpoint, live).get(modelId);
       if (images !== undefined) this.keepImages(read, new Map([[modelId, images]]), false);
       // A read that began after this one and answered first wins.
@@ -4558,6 +4857,13 @@ export class ChatService {
     } finally {
       if (timer !== null) clearTimeout(timer);
     }
+  }
+
+  /** Refreshes `modelImages` from the endpoint and heartbeat, without waiting on model disk sizes. */
+  private async refreshImages(): Promise<void> {
+    const read = ++this.imagesReads;
+    const [endpoint, live] = await Promise.all([this.endpoint(), this.readLive()]);
+    if (endpoint !== null) this.keepImages(read, this.imagesOf(endpoint, live), true);
   }
 
   /**
@@ -4758,4 +5064,41 @@ function infoOf(detail: SessionDetailResponse, mode: ChatMode, hot: boolean): Co
       ? { forkOf: { id: s.parent.id, title: s.parent.title === null ? null : agentTitle(s.parent.title) } }
       : {}),
   };
+}
+
+/**
+ * Lists every non-dot session directory name under `<sessionsRoot>/<encodedCwd>/` so delete recovery distinguishes
+ * confirmed absence (`complete: true` and not in `dirs`) from an incomplete/unreadable scan (`complete: false`), and
+ * treats any existing session folder as live even when its `summary.json` is unreadable or its id is ambiguous.
+ */
+function scanSessionDirs(sessionsRoot: string): { dirs: Set<string>; complete: boolean } {
+  const dirs = new Set<string>();
+  let cwdEntries;
+  try {
+    cwdEntries = readdirSync(sessionsRoot, { withFileTypes: true });
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === 'ENOENT') return { dirs, complete: true };
+    return { dirs, complete: false };
+  }
+  let complete = true;
+  for (const cwdEntry of cwdEntries) {
+    if (cwdEntry.name.startsWith('.')) continue;
+    if (cwdEntry.isSymbolicLink()) {
+      complete = false;
+      continue;
+    }
+    if (!cwdEntry.isDirectory()) continue;
+    let sessionEntries;
+    try {
+      sessionEntries = readdirSync(join(sessionsRoot, cwdEntry.name), { withFileTypes: true });
+    } catch {
+      complete = false;
+      continue;
+    }
+    for (const entry of sessionEntries) {
+      if (entry.name.startsWith('.')) continue;
+      if (entry.isDirectory() || entry.isSymbolicLink()) dirs.add(entry.name);
+    }
+  }
+  return { dirs, complete };
 }

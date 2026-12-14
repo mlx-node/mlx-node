@@ -62,6 +62,8 @@ export interface ConversationDeps {
   flushMs?: number;
   /** Work: the folder is one the app made for a conversation started without a folder. */
   noFolder?: (cwd: string) => boolean;
+  /** Decoded byte length of a sidecar `use_tool` browser screenshot for `callId`, or null when absent. */
+  shotBytes?: (callId: string) => number | null;
 }
 
 /** The live state the host owns, read when a page attaches. */
@@ -260,7 +262,7 @@ export class Conversation {
     measured = false,
   ): void {
     this.version += 1;
-    const reducer = new TranscriptReducer();
+    const reducer = new TranscriptReducer(this.deps.shotBytes === undefined ? {} : { shotBytes: this.deps.shotBytes });
     reducer.seed(entries, turns, contextUsed);
     const needles = this.needles();
     this.open.clear();

@@ -13,6 +13,7 @@ import { describe, expect, it } from 'vite-plus/test';
 import { chatPrompt, skillBody } from '../src/chat/agent/profiles.js';
 import { SENT_CODES } from '../src/chat/browser/result-text.js';
 import {
+  BUNDLED_SKILL_NAMES,
   bundlePathSegments,
   defaultSkillsDir,
   loadManifest,
@@ -59,12 +60,17 @@ function fieldOf(lines: string[], name: string): string | null {
 }
 
 describe('skills bundle', () => {
-  it('ships the two app bundles: chat-web and portato', () => {
-    expect(Object.keys(manifest.bundles).sort()).toEqual(['chat-web', 'portato']);
+  it('ships the three app bundles: chat-web, portato and portato-browser', () => {
+    expect(Object.keys(manifest.bundles).sort()).toEqual(['chat-web', 'portato', 'portato-browser']);
     expect(manifest.bundles['chat-web']!.skills).toEqual(['web-tools']);
     expect(manifest.bundles['chat-web']!.upstream).toBeNull();
-    expect(manifest.bundles.portato!.skills).toEqual(['browser-tools', 'portato-help']);
+    expect(manifest.bundles.portato!.skills).toEqual(['portato-help']);
     expect(manifest.bundles.portato!.upstream).toBeNull();
+    expect(manifest.bundles['portato-browser']!.skills).toEqual(['browser-tools']);
+    expect(manifest.bundles['portato-browser']!.upstream).toBeNull();
+    const allSkills = Object.values(manifest.bundles).flatMap((b) => b.skills);
+    expect([...new Set(allSkills)].sort()).toEqual([...BUNDLED_SKILL_NAMES].sort());
+    expect(allSkills.length).toBe(BUNDLED_SKILL_NAMES.length);
   });
 
   for (const [id, bundle] of Object.entries(manifest.bundles)) {
@@ -113,7 +119,7 @@ describe('skills bundle', () => {
   }
 
   it('browser-tools: the Errors table has a row for each code of a step that may have gone through', () => {
-    const text = readFileSync(join(SKILLS, 'own/portato/skills/browser-tools/SKILL.md'), 'utf8');
+    const text = readFileSync(join(SKILLS, 'own/portato-browser/skills/browser-tools/SKILL.md'), 'utf8');
     const lines = text.split('\n');
     const codes = lines
       .slice(lines.indexOf('## Errors'))
@@ -123,14 +129,14 @@ describe('skills bundle', () => {
   });
 
   it('browser-tools: R8 page-changed wording: the row does not say another site, since a reload also answers it', () => {
-    const text = readFileSync(join(SKILLS, 'own/portato/skills/browser-tools/SKILL.md'), 'utf8');
+    const text = readFileSync(join(SKILLS, 'own/portato-browser/skills/browser-tools/SKILL.md'), 'utf8');
     const row = text.split('\n').find((line) => line.startsWith('| page-changed | '));
     expect(row).toBeDefined();
     expect(row).not.toContain('another site');
   });
 
   it('browser-tools: R18 H-2 "changed: nothing" is no change seen, not a failed step; a step that sends is checked before it is repeated', () => {
-    const text = readFileSync(join(SKILLS, 'own/portato/skills/browser-tools/SKILL.md'), 'utf8');
+    const text = readFileSync(join(SKILLS, 'own/portato-browser/skills/browser-tools/SKILL.md'), 'utf8');
     const flat = text
       .split('\n')
       .map((line) => line.trim())
@@ -142,7 +148,7 @@ describe('skills bundle', () => {
   });
 
   it('browser-tools: R19 B-3 a Tab goes only while the page has the focus; else a press answers not-clickable and a type leaves it out', () => {
-    const text = readFileSync(join(SKILLS, 'own/portato/skills/browser-tools/SKILL.md'), 'utf8');
+    const text = readFileSync(join(SKILLS, 'own/portato-browser/skills/browser-tools/SKILL.md'), 'utf8');
     const flat = text
       .split('\n')
       .map((line) => line.trim())
@@ -153,7 +159,7 @@ describe('skills bundle', () => {
   });
 
   it('browser-tools: R22 T-1 a Tab is declined whenever the app cannot give the tab the keyboard, not only while the user types', () => {
-    const text = readFileSync(join(SKILLS, 'own/portato/skills/browser-tools/SKILL.md'), 'utf8');
+    const text = readFileSync(join(SKILLS, 'own/portato-browser/skills/browser-tools/SKILL.md'), 'utf8');
     const flat = text
       .split('\n')
       .map((line) => line.trim())
@@ -165,7 +171,7 @@ describe('skills bundle', () => {
   });
 
   it('browser-tools: R22 A-1 a ref from an older page answers page-changed or stale-ref, and the item is picked again from the fresh list', () => {
-    const text = readFileSync(join(SKILLS, 'own/portato/skills/browser-tools/SKILL.md'), 'utf8');
+    const text = readFileSync(join(SKILLS, 'own/portato-browser/skills/browser-tools/SKILL.md'), 'utf8');
     const lines = text.split('\n');
     expect(lines).toContain(
       '- [eN] is a ref. Pass it as "ref": "eN". Refs from an older page fail with BROWSER_ERROR page-changed or stale-ref;',
@@ -175,22 +181,22 @@ describe('skills bundle', () => {
     expect(row).toBe('| page-changed | The page changed. Read the new list and pick the item again from it. |');
   });
 
-  it('portato-help: R28 H-1 the help names the browser tab in Peek, its first ask, Take over, Hand back and Stop', () => {
+  it('portato-help: R28 H-1 the help names the browser tab in Peek, its first ask, mail-read ask, Take over, Hand back and Stop', () => {
     const chat = readChatHelp(SKILLS).split('\n');
     expect(chat.some((line) => line.includes('sees only attachments'))).toBe(false);
     expect(chat).toContain(
-      "- Browser tab: Chat can open, click, type and read web pages in a tab the user watches in Peek, the side pane. The first click, typing or key on a site in a turn asks the user first. The bar under the tab's toolbar has Take over (the user uses the page and the agent waits), Hand back (the agent goes on from that page) and Stop (the agent stops browsing for this turn).",
+      "- Browser tab (Portato desktop app): Chat can open, click, type and read web pages in a tab the user watches in Peek, the side pane. The first click, typing or key on a site in a turn asks the user first; after a mail read with Ask before web search on, every browser_open and browser_type asks too. The bar under the tab's toolbar has Take over (the user uses the page and the agent waits), Hand back (the agent goes on from that page) and Stop (the agent stops browsing for this turn).",
     );
     const help = readHelpSkill(SKILLS).split('\n');
     expect(help.some((line) => line.includes('You see only what the user attaches'))).toBe(false);
     expect(help).toContain(
-      '- Chat: no shell, no file access. You see what the user attaches and the pages you open in a browser tab. You can search the web only when the user turned on a provider.',
+      '- Chat: no shell, no file access. You see what the user attaches and, in the Portato desktop app, the pages you open in a browser tab. You can search the web only when the user turned on a provider, and read mail only when Gmail is connected for Chat.',
     );
     expect(help).toContain(
-      '- Work: you run in a folder the user chose. You can read and edit files, run commands, use MCP servers and use a browser tab, as the permission mode allows.',
+      '- Work: you run in a folder the user chose. You can read and edit files, run commands, use MCP servers and, in the Portato desktop app, use a browser tab, as the permission mode allows.',
     );
     expect(help).toContain(
-      "- Browser tab, in Chat and Work: you open, click, type and read web pages in a tab the user watches in Peek, the side pane. The first click, typing or key on a site in a turn asks the user first; in Work's Bypass mode it does not ask. The bar under the tab's toolbar has Take over (the user uses the page and you wait), Hand back (you go on from that page) and Stop (you stop browsing for this turn).",
+      "- Browser tab, in Chat and Work (Portato desktop app): you open, click, type and read web pages in a tab the user watches in Peek, the side pane. The first click, typing or key on a site in a turn asks the user first; in Work's Bypass mode it does not ask, except after a mail read with Ask before web search on, when every browser_open and browser_type asks in every mode including Bypass. The bar under the tab's toolbar has Take over (the user uses the page and you wait), Hand back (you go on from that page) and Stop (you stop browsing for this turn).",
     );
   });
 
