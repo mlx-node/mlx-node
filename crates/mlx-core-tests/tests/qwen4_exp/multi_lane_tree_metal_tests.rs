@@ -6285,3 +6285,202 @@ fn metal_int8_decode_prefix_commit_mtp_ckpt_sync_fault_isolates_lane() {
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// Exact-boundary Metal INT8 decode checkpoint admission must charge transient
+/// FP32 GDN replay peak allocations (`row_state_bytes`) in addition to the
+/// compressed INT8 checkpoint cell + lineage bytes.
+///
+/// With live host headroom strictly between `cell_need` and
+/// `cell_need + replay_bytes`:
+/// 1. `commit_mtp` landing on exact boundary 32 with deferred `metal_pending_gdn`
+///    live refuses in preflight (`refused_live` grows), returns `Ok([Ok(())])`
+///    without quarantining seq 1, submits ZERO checkpoint GPU work, and
+///    publishes no depth-32 checkpoint or KV blocks.
+/// 2. Even after `cell_lazy` folds `metal_pending_gdn` into unevaluated lazy
+///    `caches[i].recurrent`, late admission in `store_bf16_decode_checkpoint_checked`
+///    still charges `replay_bytes`, refuses without submitting GPU work, and
+///    publishes nothing.
+#[test]
+fn metal_int8_decode_prefix_exact_boundary_replay_peak_refuses_without_submission() {
+    use mlx_core::engine::hybrid_scheduler::{ScheduledVerifyCommit, ScheduledVerifyRow};
+    use mlx_core::models::qwen3_5::dflash2_state::store::lineage_bytes;
+    use mlx_core::models::qwen3_5::gdn_checkpoint_store::compute_paged_prefix_block_hashes;
+
+    if !mlx_core::accelerator::host_has_metal()
+        || !mlx_core::engine::persistence::compiled_forward_backend_available()
+    {
+        return;
+    }
+    let _host = memory::scoped_fixture_host();
+    let dir = std::env::temp_dir().join(format!(
+        "mlx-qwen4-exact-boundary-replay-peak-{}",
+        uuid::Uuid::new_v4()
+    ));
+    std::fs::create_dir_all(&dir).unwrap();
+    let gguf_path = dir.join("exact-boundary-replay-peak.gguf");
+    write_metal_tree_test_gguf(&gguf_path);
+
+    let gpu_contexts = [
+        "qwen4::prefix_cell::quantize",
+        "qwen4::prefix::decode_checkpoint",
+        "qwen4::prefix::decode_checkpoint::sync",
+    ];
+
+    for ctx in gpu_contexts {
+        let (mut inner, _) = make_metal_tree_inner(&gguf_path, KvFormat::Int8, true);
+        assert!(inner.decoder.weights.plan.use_direct_turn_floor());
+        let vocab = inner.decoder.config.vocab_size;
+        let prompt: Vec<u32> = (0..30).map(|i| ((i * 7 + 5) % vocab) as u32).collect();
+        inner.scheduled_turn_opened(1);
+        inner.activate_paged_seq(1).unwrap();
+        let prefix = inner.prime_prefix_state(&prompt, true, 32, &[], 0).unwrap();
+        let logits = f32_vec(
+            &inner
+                .paged_prefill(&prompt, &prefix, Stream::default(DeviceType::Gpu))
+                .unwrap(),
+        );
+        let anchor = argmax_u32(&logits);
+        let verify_tokens = vec![
+            anchor,
+            (anchor + 1) % vocab as u32,
+            (anchor + 2) % vocab as u32,
+        ];
+        let verify_logits = inner
+            .verify_mtp(&[ScheduledVerifyRow {
+                seq_id: 1,
+                first_position: prompt.len() as u32,
+                tokens: verify_tokens.clone(),
+                speculative: true,
+            }])
+            .unwrap();
+        let _ = f32_vec(&verify_logits);
+
+        let grid = inner.decoder.prefill_slice_size();
+        let cell_bytes = memory::state_bytes(&inner.decoder.config, 32, grid as u64, false);
+        let cell_need = cell_bytes.saturating_add(lineage_bytes(32, 1));
+        let replay_bytes = memory::row_state_bytes(&inner.decoder.config);
+        assert!(replay_bytes > 0, "test config must have linear GDN layers");
+        let headroom = cell_need.saturating_add((replay_bytes / 2).max(1));
+        assert!(headroom > cell_need && headroom < cell_need.saturating_add(replay_bytes));
+        let tight_for_replay = memory::HostMemory {
+            physical: 16 << 30,
+            free: memory::DIRECT_TURN_FLOOR.saturating_add(headroom),
+            file: 0,
+            ..memory::HostMemory::default()
+        };
+        {
+            let _tight = memory::scoped_test_host(tight_for_replay);
+            assert!(
+                inner.state_fits_live_for_store(cell_need, cell_need, cell_bytes),
+                "ctx={ctx} headroom must fit compressed cell_need alone"
+            );
+            assert!(
+                !inner.state_fits_live_for_store(
+                    cell_need.saturating_add(replay_bytes),
+                    cell_need.saturating_add(replay_bytes),
+                    cell_bytes,
+                ),
+                "ctx={ctx} headroom must refuse cell_need + replay_bytes"
+            );
+        }
+
+        let expected_32 = [prompt.as_slice(), &verify_tokens[..2]].concat();
+        let expected_chain =
+            compute_paged_prefix_block_hashes(&expected_32, 32, 32, &[Vec::new()], 0).unwrap();
+        let linear_layer = (0..inner.decoder.config.num_hidden_layers)
+            .find(|&i| inner.decoder.config.linear(i))
+            .expect("test fixture must have a linear GDN layer");
+
+        let before_refused = inner.prefix_states.counters.refused_live;
+        let results = {
+            let _tight = memory::scoped_test_host(tight_for_replay);
+            let _no_gpu = mlx_core::array::fail_native_call_at(
+                ctx,
+                "exact_boundary_replay_peak_refusal_must_not_submit_gpu_work",
+            );
+            inner
+                .commit_mtp(&[ScheduledVerifyCommit { seq_id: 1, keep: 2 }])
+                .expect("replay-peak refusal during commit_mtp must not fail wave")
+        };
+        assert_eq!(results.len(), 1, "ctx={ctx}");
+        assert!(
+            results[0].is_ok(),
+            "ctx={ctx} commit_mtp must return Ok(()) on replay-peak refusal: {:?}",
+            results[0]
+        );
+        assert!(
+            inner.decoder.check_tree_commit_failed(1).is_ok(),
+            "ctx={ctx} replay-peak refusal must not quarantine healthy seq 1"
+        );
+        assert!(
+            inner.prefix_states.counters.refused_live > before_refused,
+            "ctx={ctx} replay-peak refusal must increment refused_live"
+        );
+        assert!(
+            inner.decoder.has_metal_pending_gdn(linear_layer),
+            "ctx={ctx} preflight refusal must leave deferred metal_pending_gdn untouched"
+        );
+        assert!(
+            inner.prefix_states.store.entries().all(|e| e.depth() != 32),
+            "ctx={ctx} replay-peak refusal must publish no depth-32 checkpoint"
+        );
+        assert_eq!(
+            inner
+                .decoder
+                .paged
+                .as_ref()
+                .unwrap()
+                .prefix_cached_len(&expected_chain),
+            0,
+            "ctx={ctx} replay-peak refusal must register zero KV blocks"
+        );
+
+        // Late admission path: even after `cell_lazy` folds `metal_pending_gdn`
+        // into unevaluated `caches[i].recurrent`, `store_bf16_decode_checkpoint_checked`
+        // must still charge `replay_bytes` and drop the lazy cell with zero GPU work.
+        let before_late_refused = inner.prefix_states.counters.refused_live;
+        {
+            let _tight = memory::scoped_test_host(tight_for_replay);
+            let _no_gpu = mlx_core::array::fail_native_call_at(
+                ctx,
+                "late_replay_peak_refusal_must_not_submit_gpu_work",
+            );
+            let cell = inner
+                .decoder
+                .cell_lazy_for_test(grid)
+                .unwrap()
+                .expect("lazy depth-32 cell must build without flushing");
+            assert!(
+                !inner.decoder.has_metal_pending_gdn(linear_layer),
+                "ctx={ctx} cell_lazy must fold metal_pending_gdn into lazy caches"
+            );
+            inner
+                .store_bf16_decode_checkpoint_checked_for_test(1, 32, cell)
+                .expect("late replay-peak refusal must drop lazy cell without submitting GPU work");
+        }
+        assert!(
+            inner.prefix_states.counters.refused_live > before_late_refused,
+            "ctx={ctx} late replay-peak refusal must increment refused_live"
+        );
+        assert!(
+            inner.prefix_states.store.entries().all(|e| e.depth() != 32),
+            "ctx={ctx} late replay-peak refusal must publish no depth-32 checkpoint"
+        );
+        assert_eq!(
+            inner
+                .decoder
+                .paged
+                .as_ref()
+                .unwrap()
+                .prefix_cached_len(&expected_chain),
+            0,
+            "ctx={ctx} late replay-peak refusal must register zero KV blocks"
+        );
+        assert!(
+            inner.decoder.check_tree_commit_failed(1).is_ok(),
+            "ctx={ctx} late replay-peak refusal must not quarantine healthy seq 1"
+        );
+    }
+
+    let _ = std::fs::remove_dir_all(&dir);
+}

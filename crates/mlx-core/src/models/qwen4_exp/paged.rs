@@ -4835,6 +4835,31 @@ impl Inner {
         Ok(())
     }
 
+    /// Transient FP32 GDN replay peak bytes allocated on Metal when confirming
+    /// a lazy INT8 decode checkpoint cell whose graph includes an unsettled
+    /// Metal deferred GDN replay (`metal_pending_gdn` armed, unevaluated lazy
+    /// `caches[i].recurrent` from `settle_metal_pending_gdn`, or a partial-
+    /// boundary `cell_from_prepared_commit_with_flush` replay).
+    ///
+    /// Returns `0` on CUDA Design B so CUDA admission stays untouched.
+    fn metal_checkpoint_replay_peak_bytes(&self, assume_replay: bool) -> u64 {
+        if !self.metal_int8_decode_prefix_enabled() {
+            return 0;
+        }
+        let has_replay = assume_replay
+            || self.decoder.has_any_metal_pending_gdn()
+            || self
+                .decoder
+                .caches
+                .iter()
+                .any(|c| c.recurrent().is_some_and(|r| !r.is_available()));
+        if has_replay {
+            super::memory::row_state_bytes(&self.decoder.config)
+        } else {
+            0
+        }
+    }
+
     /// Checked variant of [`Self::store_bf16_decode_checkpoint`]: confirms any
     /// Metal INT8 checkpoint `Cell` GPU work before registering committed KV
     /// blocks or inserting into `prefix_states.store`, returning `Err` so
@@ -4844,6 +4869,16 @@ impl Inner {
         seq: SeqId,
         depth: usize,
         cell: prefix_state::Cell,
+    ) -> Result<()> {
+        self.store_bf16_decode_checkpoint_checked_inner(seq, depth, cell, false)
+    }
+
+    pub(super) fn store_bf16_decode_checkpoint_checked_inner(
+        &mut self,
+        seq: SeqId,
+        depth: usize,
+        cell: prefix_state::Cell,
+        assume_replay: bool,
     ) -> Result<()> {
         use crate::models::qwen3_5::dflash2_state::store::{Lineage, StateClass, lineage_bytes};
         if !self.decode_checkpoint_enabled()
@@ -4949,17 +4984,20 @@ impl Inner {
                 .map_or(0, |(_, bytes)| bytes)
         };
         let metal_lazy_cell = self.metal_int8_decode_prefix_enabled();
+        let replay_peak = self.metal_checkpoint_replay_peak_bytes(assume_replay);
         let (idle_victims, victims) =
             match self.plan_state_room_with_live(seq, need, retiring_id, |victims, ram_freed| {
                 if metal_lazy_cell {
                     // On Metal, `cell` is lazy and has not allocated GPU memory
-                    // yet; price both peak active need and steady-state net
-                    // growth before confirming it so late refusal drops `cell`
-                    // without submitting any GPU work.
+                    // yet; price both peak active need (including unsettled FP32
+                    // GDN replay outputs kept live beside the quantized cell)
+                    // and steady-state net growth before confirming it so late
+                    // refusal drops `cell` without submitting any GPU work.
                     let total_freed = ram_freed.saturating_add(own_retired_for(victims));
-                    let host_net = need.saturating_sub(total_freed);
+                    let peak_need = need.saturating_add(replay_peak);
+                    let host_net = need.saturating_sub(total_freed).saturating_add(replay_peak);
                     let cell_net = cell_bytes.saturating_sub(total_freed);
-                    self.state_fits_live_for_store(need, host_net, cell_net)
+                    self.state_fits_live_for_store(peak_need, host_net, cell_net)
                 } else {
                     true
                 }
@@ -5072,15 +5110,25 @@ impl Inner {
         cell: prefix_state::Cell,
     ) {
         if let Err(err) = self.store_bf16_decode_checkpoint_checked(seq, depth, cell) {
-            tracing::warn!(
-                target: "mlx_core::qwen4_exp::prefix",
-                seq,
-                depth,
-                error = %err,
-                "failed to confirm decode checkpoint GPU work; skipping publication and quarantining seq"
-            );
-            crate::array::synchronize();
-            self.decoder.mark_tree_commit_failed(seq, err.reason);
+            if self.metal_int8_decode_prefix_enabled() {
+                tracing::warn!(
+                    target: "mlx_core::qwen4_exp::prefix",
+                    seq,
+                    depth,
+                    error = %err,
+                    "failed to confirm decode checkpoint GPU work; skipping publication and quarantining seq"
+                );
+                crate::array::synchronize();
+                self.decoder.mark_tree_commit_failed(seq, err.reason);
+            } else {
+                tracing::warn!(
+                    target: "mlx_core::qwen4_exp::prefix",
+                    seq,
+                    depth,
+                    error = %err,
+                    "failed to store Design B decode checkpoint; skipping optional checkpoint"
+                );
+            }
         }
     }
 
@@ -5104,6 +5152,15 @@ impl Inner {
     /// `cell_from_prepared_commit`). Accounts for any existing rolling
     /// checkpoint still held live while the new cell is allocated.
     pub fn preflight_bf16_decode_checkpoint(&mut self, seq: SeqId, depth: usize) -> bool {
+        self.preflight_bf16_decode_checkpoint_inner(seq, depth, false)
+    }
+
+    pub(super) fn preflight_bf16_decode_checkpoint_inner(
+        &mut self,
+        seq: SeqId,
+        depth: usize,
+        assume_replay: bool,
+    ) -> bool {
         use crate::models::qwen3_5::dflash2_state::store::lineage_bytes;
         if !self.decode_checkpoint_enabled()
             || depth == 0
@@ -5150,6 +5207,7 @@ impl Inner {
         let cell_bytes =
             super::memory::state_bytes(&self.decoder.config, depth as u64, grid as u64, false);
         let need = cell_bytes.saturating_add(lineage_bytes(depth, blocks));
+        let replay_peak = self.metal_checkpoint_replay_peak_bytes(assume_replay);
         let retirable = self.retirable_rolling_checkpoint(seq);
         let retiring_id = retirable.map(|(id, _)| id);
         let own_retired_for = |victims: &[EntryId]| -> u64 {
@@ -5157,14 +5215,16 @@ impl Inner {
                 .filter(|(old_id, _)| !victims.contains(old_id))
                 .map_or(0, |(_, bytes)| bytes)
         };
-        // Check transient MLX active peak (`need`) before allocating `Cell`,
-        // while pricing steady-state host and GPU cell growth net of planned
-        // RAM victims and same-turn rolling checkpoint retirement.
+        // Check transient MLX active peak (`need`, plus unsettled Metal FP32
+        // GDN replay outputs when a lazy replay is pending) before allocating
+        // `Cell`, while pricing steady-state host and GPU cell growth net of
+        // planned RAM victims and same-turn rolling checkpoint retirement.
         match self.plan_state_room_with_live(seq, need, retiring_id, |victims, ram_freed| {
             let total_freed = ram_freed.saturating_add(own_retired_for(victims));
-            let host_net = need.saturating_sub(total_freed);
+            let peak_need = need.saturating_add(replay_peak);
+            let host_net = need.saturating_sub(total_freed).saturating_add(replay_peak);
             let cell_net = cell_bytes.saturating_sub(total_freed);
-            self.state_fits_live_for_store(need, host_net, cell_net)
+            self.state_fits_live_for_store(peak_need, host_net, cell_net)
         }) {
             StateRoomPlan::Ready { .. } => true,
             StateRoomPlan::RefusedRoom => {
@@ -5211,7 +5271,8 @@ impl Inner {
         if depth == 0 || !depth.is_multiple_of(stride) {
             return Ok(());
         }
-        if !self.preflight_bf16_decode_checkpoint(seq, depth) {
+        let assume_replay = self.metal_checkpoint_replay_peak_bytes(false) > 0;
+        if !self.preflight_bf16_decode_checkpoint_inner(seq, depth, assume_replay) {
             return Ok(());
         }
         let grid = self.decoder.prefill_slice_size();
@@ -5222,7 +5283,7 @@ impl Inner {
         }) else {
             return Ok(());
         };
-        self.store_bf16_decode_checkpoint_checked(seq, depth, cell)
+        self.store_bf16_decode_checkpoint_checked_inner(seq, depth, cell, assume_replay)
     }
 
     pub(super) fn maybe_capture_bf16_decode_checkpoint_checked(
@@ -5238,14 +5299,23 @@ impl Inner {
     fn maybe_capture_bf16_decode_checkpoint_with_stride(&mut self, seq: SeqId, stride: usize) {
         if let Err(err) = self.maybe_capture_bf16_decode_checkpoint_with_stride_checked(seq, stride)
         {
-            tracing::warn!(
-                target: "mlx_core::qwen4_exp::prefix",
-                seq,
-                error = %err,
-                "failed to capture or confirm decode checkpoint; skipping publication and quarantining seq"
-            );
-            crate::array::synchronize();
-            self.decoder.mark_tree_commit_failed(seq, err.reason);
+            if self.metal_int8_decode_prefix_enabled() {
+                tracing::warn!(
+                    target: "mlx_core::qwen4_exp::prefix",
+                    seq,
+                    error = %err,
+                    "failed to capture or confirm decode checkpoint; skipping publication and quarantining seq"
+                );
+                crate::array::synchronize();
+                self.decoder.mark_tree_commit_failed(seq, err.reason);
+            } else {
+                tracing::warn!(
+                    target: "mlx_core::qwen4_exp::prefix",
+                    seq,
+                    error = %err,
+                    "failed to capture Design B decode checkpoint; skipping optional checkpoint"
+                );
+            }
         }
     }
 
@@ -5288,14 +5358,23 @@ impl Inner {
                 prefix_state::BLOCK_ROWS,
             )
         {
-            tracing::warn!(
-                target: "mlx_core::qwen4_exp::prefix",
-                seq,
-                error = %err,
-                "failed to capture or confirm exact decode checkpoint on turn close; retiring rolling checkpoint and invalidating live state"
-            );
-            crate::array::synchronize();
-            capture_failed = true;
+            if self.metal_int8_decode_prefix_enabled() {
+                tracing::warn!(
+                    target: "mlx_core::qwen4_exp::prefix",
+                    seq,
+                    error = %err,
+                    "failed to capture or confirm exact decode checkpoint on turn close; retiring rolling checkpoint and invalidating live state"
+                );
+                crate::array::synchronize();
+                capture_failed = true;
+            } else {
+                tracing::warn!(
+                    target: "mlx_core::qwen4_exp::prefix",
+                    seq,
+                    error = %err,
+                    "failed to capture exact Design B decode checkpoint on turn close; preserving live state and promoting any prior rolling checkpoint"
+                );
+            }
         }
         let Some(track) = self.prefix_states.decode_tracks.remove(&seq) else {
             return (None, capture_failed);

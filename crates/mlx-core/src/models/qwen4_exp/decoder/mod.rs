@@ -1365,6 +1365,10 @@ impl Decoder {
     pub fn gather_block_cache_len(&self) -> usize {
         self.gather_block_cache.borrow().len()
     }
+    /// Whether any layer currently holds an unsettled Metal deferred GDN entry.
+    pub(super) fn has_any_metal_pending_gdn(&self) -> bool {
+        self.metal_pending_gdn.iter().any(Option::is_some)
+    }
     /// Whether layer `layer` currently holds an unsettled Metal deferred GDN entry.
     #[cfg(any(test, feature = "test-hooks"))]
     pub fn has_metal_pending_gdn(&self, layer: usize) -> bool {

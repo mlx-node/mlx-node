@@ -3576,7 +3576,7 @@ impl Inner {
                         None
                     };
                 let boundary_allowed = boundary_plan.filter(|&(boundary, _)| {
-                    self.preflight_bf16_decode_checkpoint(row.seq_id, boundary)
+                    self.preflight_bf16_decode_checkpoint_inner(row.seq_id, boundary, true)
                 });
                 let mut phase2_boundary_err: Option<Error> = None;
                 let prepared_ticket = match &self
@@ -3709,9 +3709,9 @@ impl Inner {
                             .decode_tracks
                             .get(&row.seq_id)
                             .and_then(|t| t.checkpoint);
-                        if let Err(err) =
-                            self.store_bf16_decode_checkpoint_checked(row.seq_id, boundary, cell)
-                        {
+                        if let Err(err) = self.store_bf16_decode_checkpoint_checked_inner(
+                            row.seq_id, boundary, cell, true,
+                        ) {
                             crate::array::synchronize();
                             self.decoder
                                 .mark_tree_commit_failed(row.seq_id, err.reason.clone());

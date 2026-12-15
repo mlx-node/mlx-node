@@ -4828,7 +4828,7 @@ impl Inner {
                 let keep_b = boundary.saturating_sub(base_len);
                 if keep_b > 0
                     && keep_b <= keep_nodes.len()
-                    && self.preflight_bf16_decode_checkpoint(seq, boundary)
+                    && self.preflight_bf16_decode_checkpoint_inner(seq, boundary, true)
                 {
                     if let Err(err) = self.decoder.ensure_mutated_tree_gpu_completed(
                         seq,
@@ -4960,7 +4960,7 @@ impl Inner {
             }
             self.decoder.check_tree_commit_failed(seq)?;
             let ckpt_res = if let Some((boundary, cell)) = boundary_capture {
-                self.store_bf16_decode_checkpoint_checked(seq, boundary, cell)
+                self.store_bf16_decode_checkpoint_checked_inner(seq, boundary, cell, true)
             } else {
                 self.maybe_capture_bf16_decode_checkpoint_checked(seq)
             };

@@ -4718,7 +4718,9 @@ impl Inner {
                             let keep_b = boundary.saturating_sub(base_len);
                             if keep_b > 0
                                 && keep_b <= commit.keep_nodes.len()
-                                && inner.preflight_bf16_decode_checkpoint(seq_id, boundary)
+                                && inner.preflight_bf16_decode_checkpoint_inner(
+                                    seq_id, boundary, true,
+                                )
                             {
                                 let grid = inner.decoder.prefill_slice_size();
                                 match inner.decoder.cell_from_metal_tree_prefix(
@@ -4983,7 +4985,9 @@ impl Inner {
                         }
                         let ckpt_res = inner.activate_paged_seq(seq_id).and_then(|()| {
                             if let Some((boundary, cell)) = ckpt.capture {
-                                inner.store_bf16_decode_checkpoint_checked(seq_id, boundary, cell)
+                                inner.store_bf16_decode_checkpoint_checked_inner(
+                                    seq_id, boundary, cell, true,
+                                )
                             } else {
                                 inner.maybe_capture_bf16_decode_checkpoint_checked(seq_id)
                             }
