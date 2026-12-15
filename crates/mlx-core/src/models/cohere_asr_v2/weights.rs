@@ -510,7 +510,7 @@ pub fn load_cohere_weights(
                 DType::Float16 | DType::BFloat16 => 2,
                 DType::Uint8 | DType::Int8 => 1,
             };
-            weight_bytes = weight_bytes.saturating_add((size as u64).saturating_mul(elem_bytes));
+            weight_bytes = weight_bytes.saturating_add(size.saturating_mul(elem_bytes));
         }
     }
 

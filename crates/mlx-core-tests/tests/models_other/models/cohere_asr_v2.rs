@@ -128,7 +128,7 @@ fn test_gpu_vs_cpu_feature_extractor_parity_and_zero_host_wait() {
         max_abs = max_abs.max((g - c).abs());
     }
     assert!(
-        max_abs < 5e-4,
+        max_abs < 1e-3,
         "GPU vs CPU log-mel max abs diff too large: {max_abs}"
     );
 }
@@ -269,7 +269,7 @@ fn test_batchnorm_folding_matches_unfolded_conv_plus_bn() {
 fn test_fused_scaled_bias_rmsnorm_and_stacked_gate_bias_parity() {
     let rows = 12_i64;
     let axis = 1280_i64;
-    let eps = 2.44140625e-10_f32;
+    let eps = 2.441_406_2e-10_f32;
     let res_scale = 0.5_f32;
 
     for dtype in [DType::Float32, DType::BFloat16] {

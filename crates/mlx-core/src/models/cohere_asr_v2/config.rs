@@ -390,11 +390,9 @@ pub struct CohereAsrV2DecoderConfig {
 impl From<RawCohereAsrV2DecoderConfig> for CohereAsrV2DecoderConfig {
     fn from(raw: RawCohereAsrV2DecoderConfig) -> Self {
         let head_dim = raw.head_dim.unwrap_or_else(|| {
-            if raw.num_attention_heads > 0 {
-                raw.hidden_size / raw.num_attention_heads
-            } else {
-                128
-            }
+            raw.hidden_size
+                .checked_div(raw.num_attention_heads)
+                .unwrap_or(128)
         });
         Self {
             hidden_size: raw.hidden_size,

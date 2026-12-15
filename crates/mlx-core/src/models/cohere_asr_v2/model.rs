@@ -481,10 +481,8 @@ fn load_inner(model_dir: &Path) -> Result<(CohereAsrV2Inner, u64)> {
         }
     };
     let generation =
-        match CohereAsrV2GenerationConfig::from_file(&model_dir.join("generation_config.json")) {
-            Ok(g) => g,
-            Err(_) => CohereAsrV2GenerationConfig::default(),
-        };
+        CohereAsrV2GenerationConfig::from_file(&model_dir.join("generation_config.json"))
+            .unwrap_or_default();
 
     let tokenizer_path = model_dir.join("tokenizer.json");
     let tokenizer = Tokenizer::from_file(&tokenizer_path).map_err(|e| {

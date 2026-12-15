@@ -2088,6 +2088,7 @@ fn recipe_registry_reproduces_inline_flags() {
             "jina_reranker",
             "xlm_roberta_reranker",
             "qwen3_asr",
+            "cohere_asr_v2",
             "qwen3_tts",
             "qwen3_5",
             "qwen3_5_moe",
@@ -2122,7 +2123,8 @@ fn recipe_registry_reproduces_inline_flags() {
             r.owns_dtype_cast(),
             matches!(
                 mt,
-                "qwen3"
+                "cohere_asr_v2"
+                    | "qwen3"
                     | "qwen3_5_moe"
                     | "qwen3_5"
                     | "qwen3_moe"
@@ -2143,6 +2145,7 @@ fn recipe_registry_reproduces_inline_flags() {
                     | "xlm_roberta_reranker"
                     | "qwen3"
                     | "qwen3_asr"
+                    | "cohere_asr_v2"
                     | "lfm2"
                     | "lfm2_moe"
                     | "k2_horizon"

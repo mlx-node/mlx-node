@@ -1795,23 +1795,20 @@ mod recipe_impl {
             for key in keys {
                 let is_alignment = key.starts_with("word_timestamp_head.")
                     || key.starts_with("word_boundary_head.");
-                if key.ends_with(".conv.pointwise_conv1.weight")
-                    || key.ends_with(".conv.pointwise_conv2.weight")
+                if (key.ends_with(".conv.pointwise_conv1.weight")
+                    || key.ends_with(".conv.pointwise_conv2.weight"))
+                    && let Some(arr) = sanitized.get(&key)
                 {
-                    if let Some(arr) = sanitized.get(&key) {
-                        let squeezed = squeeze_k1_weight(arr, &key)?;
-                        sanitized.insert(key.clone(), squeezed);
-                    }
+                    let squeezed = squeeze_k1_weight(arr, &key)?;
+                    sanitized.insert(key.clone(), squeezed);
                 }
-                if !is_alignment {
-                    if let Some(arr) = sanitized.get(&key) {
-                        let dt = arr.dtype()?;
-                        if matches!(dt, DType::Float32 | DType::Float16 | DType::BFloat16)
-                            && dt != target_dtype
-                        {
-                            let cast = arr.astype(target_dtype)?;
-                            sanitized.insert(key, cast);
-                        }
+                if !is_alignment && let Some(arr) = sanitized.get(&key) {
+                    let dt = arr.dtype()?;
+                    if matches!(dt, DType::Float32 | DType::Float16 | DType::BFloat16)
+                        && dt != target_dtype
+                    {
+                        let cast = arr.astype(target_dtype)?;
+                        sanitized.insert(key, cast);
                     }
                 }
             }
@@ -11106,18 +11103,17 @@ const COHERE_ALIGNMENT_TOKENIZER_FILES: [&str; 3] = [
 fn is_link_or_reparse_point(path: &Path) -> Result<bool> {
     match fs::symlink_metadata(path) {
         Ok(meta) => {
-            if meta.file_type().is_symlink() {
-                return Ok(true);
-            }
             #[cfg(windows)]
             {
                 use std::os::windows::fs::MetadataExt;
                 const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
-                if (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0 {
-                    return Ok(true);
-                }
+                Ok(meta.file_type().is_symlink()
+                    || (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0)
             }
-            Ok(false)
+            #[cfg(not(windows))]
+            {
+                Ok(meta.file_type().is_symlink())
+            }
         }
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
         Err(e) => Err(Error::from_reason(format!(

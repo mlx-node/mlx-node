@@ -87,7 +87,7 @@ impl FusedCohereEncoder {
         let mut layer_q_scales = Vec::with_capacity(num_layers * 12);
         let mut layer_q_biases = Vec::with_capacity(num_layers * 12);
 
-        for i in 0..num_layers {
+        for (i, (dw_w, dw_b)) in loaded.folded_dw_conv.iter().enumerate().take(num_layers) {
             let p = format!("model.encoder.layers.{i}");
             // 0..5: norms
             layer_weights.push(req_ptr(params, &format!("{p}.norm_feed_forward1.weight"))?);
@@ -142,7 +142,6 @@ impl FusedCohereEncoder {
             ));
 
             // 27..28: BN-folded depthwise conv weight & bias
-            let (ref dw_w, ref dw_b) = loaded.folded_dw_conv[i];
             layer_weights.push(dw_w.handle.0);
             layer_weights.push(dw_b.handle.0);
         }
