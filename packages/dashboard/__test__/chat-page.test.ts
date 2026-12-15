@@ -1473,8 +1473,9 @@ describe('Chat page: Rewind to here', () => {
     const success = vi.spyOn(toast, 'success');
     const conversations: Record<string, ChatSync> = {
       'p-rx': sync('p-rx', { entries: THREAD, turns: [metric()] }),
-      'p-ry': sync('p-ry'),
+      'p-ry': sync('p-ry', { entries: [user('Elsewhere'), answer('Another place'), end()] }),
     };
+    const SYNCED = 'Hi there, as the host keeps it';
     await open('/chat?c=p-rx', (text) => text.includes('Second answer'), {
       routes: {
         'POST /chat/conversations/p-rx/rewind/plan': PLAN,
@@ -1493,20 +1494,23 @@ describe('Chat page: Rewind to here', () => {
     type('y draft');
     expect(api!.chatWatchers('p-rx')).toBe(1);
     ended('p-rx', THREAD.slice(0, 3), 3);
-    // The host keeps the shorter thread, so opening it again syncs that one.
-    conversations['p-rx'] = sync('p-rx', { seq: 1, entries: THREAD.slice(0, 3), turns: [] });
+    // The host keeps the shorter thread, so opening it again syncs that one; its answer marks the sync.
+    conversations['p-rx'] = sync('p-rx', { seq: 2, entries: [user('Hello'), answer(SYNCED), end()], turns: [] });
     await waitFor(() => success.mock.calls.some((c) => c[0] === H.done));
     const [, options] = success.mock.calls.find((c) => c[0] === H.done)!;
     expect(options).toMatchObject({ description: 'Title p-rx', action: { label: H.endOpen } });
     expect(composer().value).toBe('y draft');
     await waitFor(() => api!.chatWatchers('p-rx') === 0);
     act(() => (options as { action: { onClick: (id: string) => void } }).action.onClick('t'));
-    // Its first render, before any sync: the thread the rewind kept, not the answer it removed.
+    // Its first render is the thread the rewind kept, from the store: not the answer it removed, not the one it left.
     expect(where.search).toBe('?c=p-rx');
     expect(shown()).toContain('Hi there');
+    expect(shown()).not.toContain(SYNCED);
     expect(shown()).not.toContain('Second answer');
-    await waitFor(() => composer().value === 'Second question');
-    expect(shown()).toContain('Hi there');
+    expect(shown()).not.toContain('Another place');
+    // Then the host's sync lands, and the removed answer stays away.
+    await waitFor(() => shown().includes(SYNCED));
+    expect(composer().value).toBe('Second question');
     expect(shown()).not.toContain('Second answer');
   });
 
@@ -2828,17 +2832,20 @@ describe('Chat page: the live stream', () => {
   });
 
   it("polls nothing: its one interval is the wait line's 1 s clock, and a tick sends no request", async () => {
-    const opening = vi.spyOn(globalThis, 'setInterval');
-    await open('/chat?c=p-timer', (text) => text.includes('Hi there'), {
-      conversations: { 'p-timer': sync('p-timer') },
+    // Timeouts, intervals and the clock are fake from before the mount, so a timer the mount sets is on them too. They
+    // move with real time in 1 ms steps (the harness waits poll on a 0 ms timeout), and 1.1 s passes when the test
+    // says. The port is a MessageChannel and keeps real time.
+    vi.useFakeTimers({
+      toFake: ['setTimeout', 'clearTimeout', 'setInterval', 'clearInterval', 'Date'],
+      shouldAdvanceTime: true,
+      advanceTimeDelta: 1,
     });
-    expect(opening).not.toHaveBeenCalled();
-    opening.mockRestore();
-    // Timeouts, intervals and the clock are fake from the turn on, so 1.1 s passes when the test says. The port is a
-    // MessageChannel and keeps real time; `waitFor` waits on a timeout, so none runs until the real timers are back.
-    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'setInterval', 'clearInterval', 'Date'] });
     const spy = vi.spyOn(globalThis, 'setInterval');
     try {
+      await open('/chat?c=p-timer', (text) => text.includes('Hi there'), {
+        conversations: { 'p-timer': sync('p-timer') },
+      });
+      expect(spy).not.toHaveBeenCalled();
       act(() =>
         api!.emitChat('p-timer', {
           type: 'turn',
