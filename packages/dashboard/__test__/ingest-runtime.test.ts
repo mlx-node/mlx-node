@@ -209,6 +209,8 @@ describe('ingestRuntime', () => {
         cudaSmMinor: null,
         isUnifiedMemory: null,
         mlxVersion: null,
+        gitSha: null,
+        envFlagsJson: null,
         firstTs: T0,
         lastTs: T0 + 9000,
         exitTs: T0 + 9000,
@@ -758,5 +760,166 @@ describe('ingestRuntime', () => {
     expect(pruned.pruned).toBe(1);
     expect(dash.db.select().from(runtimeGov).all()).toHaveLength(0);
     expect(dash.db.select().from(runtimeProcs).all()).toHaveLength(0);
+  });
+
+  it('ingests v20 proc gitSha/envFlags and sample host memory, thermalState, and lowPowerMode with strict validation', async () => {
+    const validProc = {
+      v: 1,
+      k: 'proc',
+      ts: T0,
+      pid: 4001,
+      startedAt: STARTED,
+      host: 'desktop',
+      version: '0.0.35',
+      gitSha: 'a1b2c3d4e5f60718293a4b5c6d7e8f9012345678',
+      envFlags: {
+        MLX_Z_FLAG: 'host-gate_1.2',
+        MLX_A_FLAG: true,
+        MLX_B_NUM: 2048,
+        // Unsafe keys & values must be stripped cleanly:
+        HOME: '/Users/alice',
+        mlx_lower: 1,
+        MLX_: 'empty_suffix',
+        MLX_BAD_PATH: '/Users/alice/secret',
+        MLX_BAD_BACKSLASH: 'foo\\bar',
+        MLX_BAD_SPACE: 'hello world',
+        MLX_TOO_LONG: 'x'.repeat(33),
+        MLX_NAN: Number.NaN,
+        MLX_OBJ: { nested: true },
+      },
+    };
+    const validSample = {
+      v: 1,
+      k: 'sample',
+      ts: T0 + 1000,
+      pid: 4001,
+      startedAt: STARTED,
+      busy: true,
+      hostAvailableBytes: 42_000_000_000,
+      hostWiredBytes: 24_000_000_000,
+      hostCompressorBytes: 3_500_000_000,
+      thermalState: 'serious',
+      lowPowerMode: true,
+    };
+    const falseLowPowerSample = {
+      v: 1,
+      k: 'sample',
+      ts: T0 + 2000,
+      pid: 4001,
+      startedAt: STARTED,
+      busy: false,
+      hostAvailableBytes: 0,
+      hostWiredBytes: 0,
+      hostCompressorBytes: 0,
+      thermalState: 'nominal',
+      lowPowerMode: false,
+    };
+    const invalidSample = {
+      v: 1,
+      k: 'sample',
+      ts: T0 + 3000,
+      pid: 4001,
+      startedAt: STARTED,
+      busy: false,
+      hostAvailableBytes: -10,
+      hostWiredBytes: 12.5,
+      hostCompressorBytes: 'big',
+      thermalState: 'melting',
+      lowPowerMode: 'yes',
+    };
+    // Proc with invalid gitSha and oversized envFlags (> 1024 bytes serialized) -> both become null.
+    const oversizedFlags: Record<string, string> = {};
+    for (let i = 0; i < 32; i++) {
+      oversizedFlags[`MLX_LONG_KEY_NAME_${String(i).padStart(2, '0')}`] = 'v'.repeat(30);
+    }
+    const invalidProc = {
+      v: 1,
+      k: 'proc',
+      ts: T0,
+      pid: 4002,
+      startedAt: STARTED,
+      host: 'serve',
+      version: '0.0.35',
+      gitSha: 'ABCDEF1', // uppercase rejected
+      envFlags: oversizedFlags,
+    };
+    // Proc with short valid 7-char gitSha and >32 short valid keys -> capped at 32 sorted keys.
+    const manyFlags: Record<string, number> = {};
+    for (let i = 39; i >= 0; i--) {
+      manyFlags[`MLX_K${String(i).padStart(2, '0')}`] = i;
+    }
+    const cappedProc = {
+      v: 1,
+      k: 'proc',
+      ts: T0,
+      pid: 4003,
+      startedAt: STARTED,
+      host: 'serve',
+      version: '0.0.35',
+      gitSha: '0123456',
+      envFlags: manyFlags,
+    };
+
+    mkdirSync(dir, { recursive: true });
+    writeFileSync(
+      join(dir, '2026-11-10-4001.jsonl'),
+      `${[validProc, validSample, falseLowPowerSample, invalidSample, invalidProc, cappedProc]
+        .map((r) => JSON.stringify(r))
+        .join('\n')}\n`,
+    );
+
+    const res = await ingestRuntime(dash, dir);
+    expect(res).toMatchObject({ files: 1, records: 6, pruned: 0, warnings: [] });
+
+    const procsByPid = new Map(
+      dash.db
+        .select()
+        .from(runtimeProcs)
+        .all()
+        .map((p) => [p.pid, p]),
+    );
+    expect(procsByPid.get(4001)).toMatchObject({
+      gitSha: 'a1b2c3d4e5f60718293a4b5c6d7e8f9012345678',
+      // Sorted key order, unsafe entries stripped:
+      envFlagsJson: JSON.stringify({ MLX_A_FLAG: true, MLX_B_NUM: 2048, MLX_Z_FLAG: 'host-gate_1.2' }),
+    });
+    expect(procsByPid.get(4002)).toMatchObject({
+      gitSha: null,
+      envFlagsJson: null,
+    });
+    const cappedRow = procsByPid.get(4003)!;
+    expect(cappedRow.gitSha).toBe('0123456');
+    const parsedCapped = JSON.parse(cappedRow.envFlagsJson!) as Record<string, number>;
+    expect(Object.keys(parsedCapped)).toHaveLength(32);
+    expect(Object.keys(parsedCapped)[0]).toBe('MLX_K00');
+    expect(Object.keys(parsedCapped)[31]).toBe('MLX_K31');
+
+    const samples = dash.db
+      .select()
+      .from(runtimeSamples)
+      .all()
+      .sort((a, b) => a.ts - b.ts);
+    expect(samples).toHaveLength(3);
+    expect(samples[0]).toMatchObject({
+      hostAvailableBytes: 42_000_000_000,
+      hostWiredBytes: 24_000_000_000,
+      hostCompressorBytes: 3_500_000_000,
+      thermalState: 'serious',
+      lowPowerMode: 1,
+    });
+    expect(samples[1]).toMatchObject({
+      hostAvailableBytes: 0,
+      hostWiredBytes: 0,
+      hostCompressorBytes: 0,
+      thermalState: 'nominal',
+      lowPowerMode: 0,
+    });
+    expect(samples[2]).toMatchObject({
+      hostAvailableBytes: null,
+      hostWiredBytes: null,
+      hostCompressorBytes: null,
+      thermalState: null,
+      lowPowerMode: null,
+    });
   });
 });

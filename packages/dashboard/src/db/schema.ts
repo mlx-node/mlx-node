@@ -11,7 +11,13 @@ export const traces = sqliteTable('traces', {
   /** The agent's prompt index; `turn` rows only. */
   clientTurn: integer('client_turn'),
   ts: integer('ts').notNull(),
+  /** Handler entry timestamp in ms since epoch; NULL on records that predate it. */
+  startTs: integer('start_ts'),
+  /** First sampled token timestamp in ms since epoch; NULL when no token was sampled or on older records. */
+  firstTokenTs: integer('first_token_ts'),
   pid: integer('pid'),
+  /** Process key (`<startedAt>-<pid>`) matching `runtime_procs.proc_key`; NULL on older records. */
+  procKey: text('proc_key'),
   /** The name the client asked for; may be an alias of `model_key`. */
   model: text('model'),
   modelId: text('model_id'),
@@ -75,6 +81,12 @@ export const traces = sqliteTable('traces', {
   promptToolResults: integer('prompt_tool_results'),
   promptImages: integer('prompt_images'),
   cachedTokens: integer('cached_tokens'),
+  /** Where the matched prompt prefix came from (`warm_live`, `ram_state`, `ssd_state`, `cold_cache`, `none`); NULL when absent. */
+  prefixMatchSource: text('prefix_match_source'),
+  /** Prompt-prefix divergence category vs previous turn (`none`, `tools`, `message`); NULL when absent. */
+  prefixPromptDiverged: text('prefix_prompt_diverged'),
+  /** Message index where prompt prefix diverged; non-NULL only when `prefix_prompt_diverged = 'message'`. */
+  prefixDivergeMsgIndex: integer('prefix_diverge_msg_index'),
   outputTokens: integer('output_tokens'),
   reasoningTokens: integer('reasoning_tokens'),
   prefillDoneTokens: integer('prefill_done_tokens'),
@@ -178,7 +190,7 @@ export const traces = sqliteTable('traces', {
   perfMetrics: integer('perf_metrics'),
   /** Serialized allowlisted `turnConfig` object; NULL when absent. */
   turnConfigJson: text('turn_config_json'),
-  /** Serialized opt-in perf detail (`itlMs`, `ttftPartsMs`, `decodeGapCauses`, `poolGrow`, `profilePhases`, `turnMem`, `turnGovDelta`, `prevPromptTokens`, `prevCachedTokens`, `prevTurnGapMs`, `prefixReuseLostTokens`). */
+  /** Serialized per-turn diagnostics (always-on cheap metrics plus opt-in `profilePhases` when `/perf-metrics` is on). */
   perfDetailJson: text('perf_detail_json'),
   sourceFile: text('source_file'),
 });
@@ -224,6 +236,10 @@ export const runtimeProcs = sqliteTable('runtime_procs', {
   cudaSmMinor: integer('cuda_sm_minor'),
   isUnifiedMemory: integer('is_unified_memory'),
   mlxVersion: text('mlx_version'),
+  /** Server build commit hash (7..=40 lowercase hex chars); NULL when absent. */
+  gitSha: text('git_sha'),
+  /** Serialized allowlisted `MLX_*` perf-tuning env flags (sorted keys, <= 1024 bytes); NULL when absent. */
+  envFlagsJson: text('env_flags_json'),
   firstTs: integer('first_ts').notNull(),
   lastTs: integer('last_ts').notNull(),
   exitTs: integer('exit_ts'),
@@ -249,6 +265,13 @@ export const runtimeSamples = sqliteTable('runtime_samples', {
   diskReadBytes: integer('disk_read_bytes'),
   memorystatusLevel: integer('memorystatus_level'),
   freeVramBytes: integer('free_vram_bytes'),
+  hostAvailableBytes: integer('host_available_bytes'),
+  hostWiredBytes: integer('host_wired_bytes'),
+  hostCompressorBytes: integer('host_compressor_bytes'),
+  /** Host thermal state (`nominal`, `fair`, `serious`, `critical`); NULL when absent. */
+  thermalState: text('thermal_state'),
+  /** 1 when host low-power mode is active, 0 when off; NULL when absent. */
+  lowPowerMode: integer('low_power_mode'),
   inFlight: integer('in_flight'),
   queued: integer('queued'),
   resident: integer('resident'),

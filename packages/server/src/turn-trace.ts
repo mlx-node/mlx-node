@@ -41,6 +41,7 @@ import type {
   ChatStreamProgress,
   ColdCacheStats,
   ColdSidecarStats,
+  MemoryGovernorStatus,
   PerformanceMetrics,
   ProcessMemoryStats,
   PromptParts,
@@ -62,6 +63,8 @@ import {
   MetricsTrace,
   metricsEnvDisabled,
   nonNegInt,
+  PREFIX_MATCH_SOURCES,
+  procKeyOf,
   RESIDENCY_DELTA_FIELDS,
   safeErrorCode,
   STATE_TIER_MODES,
@@ -113,36 +116,17 @@ function safeSidecarStats(): ColdSidecarStats | undefined {
   }
 }
 
-/**
- * The Qwen3.5 SSD state tier's mode over the loaded models, from the governor's
- * DFlash2 states; the native addon may be absent (unit tests).
- */
-function safeStateTierMode(): string | undefined {
-  try {
-    return typeof core.memoryGovernorStatus === 'function'
-      ? core.memoryGovernorStatus()?.dflash2States.disk.mode
-      : undefined;
-  } catch {
-    return undefined;
-  }
-}
-
 /** Process-wide memory-governor state publication counters tracked per turn. */
 export interface GovernorTurnStats {
   publicationsRefused: number;
   diskStatePublications: number;
 }
 
-/** Read process-wide governor publication counters; null when absent (unit tests or inactive). */
-function safeGovernorStats(): GovernorTurnStats | null {
+/** Read the process-wide memory-governor status once; null when absent (unit tests or inactive). */
+function safeMemoryGovernorStatus(): MemoryGovernorStatus | null {
   try {
     if (typeof core.memoryGovernorStatus !== 'function') return null;
-    const status = core.memoryGovernorStatus();
-    if (status === null || status === undefined) return null;
-    return {
-      publicationsRefused: status.counters.publicationsRefused,
-      diskStatePublications: status.dflash2States.diskStatePublications,
-    };
+    return core.memoryGovernorStatus() ?? null;
   } catch {
     return null;
   }
@@ -169,7 +153,7 @@ function hasMeasuredRusage(stats: ProcessMemoryStats | null | undefined): boolea
   );
 }
 
-/** OS-level process memory reader (used only on opt-in `/perf-metrics on` turns). */
+/** OS-level process memory reader (always-on, best-effort). */
 function safeProcessMemory(): ProcessMemoryStats | null {
   try {
     const read = (core as { processMemoryStats?: () => ProcessMemoryStats }).processMemoryStats;
@@ -183,25 +167,6 @@ function safeProcessMemory(): ProcessMemoryStats | null {
         stats.memorystatusLevel >= 0);
     if (!hasMeasuredRusage(stats) && !hasHostPressure) return null;
     return stats;
-  } catch {
-    return null;
-  }
-}
-
-/** Process-wide governor counter snapshot for opt-in `/perf-metrics on` per-turn deltas. */
-function safeFullGovernorCounters(): TurnGovDeltaRecord | null {
-  try {
-    if (typeof core.memoryGovernorStatus !== 'function') return null;
-    const status = core.memoryGovernorStatus();
-    if (status === null || status === undefined) return null;
-    return {
-      replans: status.counters.replans,
-      resourceSuspensions: status.counters.resourceSuspensions,
-      resourceTimeouts: status.counters.resourceTimeouts,
-      deniedReservations: status.deniedReservations,
-      metalOutOfMemory: status.counters.metalOutOfMemory,
-      publicationsRefused: status.counters.publicationsRefused,
-    };
   } catch {
     return null;
   }
@@ -522,13 +487,15 @@ export interface TurnTraceDeps {
   contextDir?: string;
   /** Per-session registry toggling opt-in `/perf-metrics on` profiling. */
   perfMetrics?: Pick<PerfMetricsRegistry, 'isEnabled'>;
+  /** Process identity key (`<startedAt>-<pid>`) joining turn traces to runtime `proc` records. */
+  procKey?: string;
   /** Served KV cache format from load-time context limits (`'int8'` | `'bf16'`). */
   kvFormat?: 'int8' | 'bf16';
   /** Configured concurrent dispatch capacity for this model binding. */
   maxConcurrent?: number;
-  /** OS process memory reader (invoked only when `perfMetrics` is enabled for a turn). */
+  /** OS process memory reader (read at every turn begin and end). */
   processMemory?: () => ProcessMemoryStats | null;
-  /** Process-wide governor counter reader (invoked only when `perfMetrics` is enabled for a turn). */
+  /** Process-wide governor counter reader (read at every turn begin and end). */
   governorFullStats?: () => TurnGovDeltaRecord | null;
 }
 
@@ -590,11 +557,95 @@ const SHARED_WATERMARKS: TurnWatermarks = { cold: {}, sidecar: {}, governor: {} 
 export const MAX_PROMPT_REUSE_SESSIONS = 1024;
 /** Maximum age of a retained prompt-reuse baseline (24 hours). */
 export const PROMPT_REUSE_TTL_MS = 24 * 60 * 60 * 1000;
+/** Maximum messages hashed per turn for in-memory prompt-divergence detection (bounds RAM per session). */
+export const MAX_PROMPT_DIVERGE_MESSAGES = 512;
+
+interface PromptFingerprint {
+  toolsHash: string;
+  messageHashes: string[];
+  truncated: boolean;
+}
 
 interface PromptReuseEntry {
   promptTokens: number;
   cachedTokens: number;
   endMs: number;
+  toolsHash?: string;
+  messageHashes?: string[];
+  truncated?: boolean;
+}
+
+interface GovernorBundle {
+  stateTierMode: string | undefined;
+  stateStats: GovernorTurnStats | null;
+  fullCounters: TurnGovDeltaRecord | null;
+}
+
+function hashTools(tools: ChatConfig['tools']): string {
+  if (!Array.isArray(tools) || tools.length === 0) return '';
+  return createHash('sha256').update(JSON.stringify(tools)).digest('hex').slice(0, 16);
+}
+
+function hashMessage(msg: ChatMessage): string {
+  const h = createHash('sha256');
+  const feedStr = (tag: string, value: string | undefined): void => {
+    if (value === undefined) return;
+    h.update(tag);
+    h.update(String(value.length));
+    h.update(':');
+    h.update(value);
+    h.update('\u0000');
+  };
+  feedStr('r:', typeof msg.role === 'string' ? msg.role : '');
+  feedStr('c:', typeof msg.content === 'string' ? msg.content : '');
+  feedStr('id:', typeof msg.toolCallId === 'string' ? msg.toolCallId : undefined);
+  if (typeof msg.isError === 'boolean') h.update(msg.isError ? 'e:1\u0000' : 'e:0\u0000');
+  feedStr('rc:', typeof msg.reasoningContent === 'string' ? msg.reasoningContent : undefined);
+  if (typeof msg.thinkingEnabled === 'boolean') h.update(msg.thinkingEnabled ? 'te:1\u0000' : 'te:0\u0000');
+  if (Array.isArray(msg.toolCalls) && msg.toolCalls.length > 0) {
+    feedStr('tc:', JSON.stringify(msg.toolCalls));
+  }
+  if (Array.isArray(msg.images) && msg.images.length > 0) {
+    h.update(`img:${msg.images.length}:`);
+    for (const img of msg.images) {
+      if (img instanceof Uint8Array) {
+        h.update(`${img.byteLength}:`);
+        h.update(img);
+        h.update('\u0000');
+      }
+    }
+  }
+  if (Array.isArray(msg.audio) && msg.audio.length > 0) {
+    h.update(`aud:${msg.audio.length}:`);
+    for (const clip of msg.audio) {
+      if (clip instanceof Uint8Array) {
+        h.update(`${clip.byteLength}:`);
+        h.update(clip);
+        h.update('\u0000');
+      }
+    }
+  }
+  return h.digest('hex').slice(0, 16);
+}
+
+function computePromptFingerprint(
+  messages: readonly ChatMessage[] | null | undefined,
+  config: ChatConfig | null | undefined,
+): PromptFingerprint | undefined {
+  if (!Array.isArray(messages)) return undefined;
+  try {
+    const toolsHash = hashTools(config?.tools);
+    const truncated = messages.length > MAX_PROMPT_DIVERGE_MESSAGES;
+    const count = truncated ? MAX_PROMPT_DIVERGE_MESSAGES : messages.length;
+    const messageHashes: string[] = [];
+    for (let i = 0; i < count; i++) {
+      const msg = messages[i];
+      messageHashes.push(msg != null && typeof msg === 'object' ? hashMessage(msg) : '');
+    }
+    return { toolsHash, messageHashes, truncated };
+  } catch {
+    return undefined;
+  }
 }
 
 function promptReuseKey(clientSession: unknown, clientCall: unknown, cacheSalt?: unknown): string | undefined {
@@ -646,9 +697,9 @@ interface TurnContext {
   outputCap: number | undefined;
   /** Whether opt-in `/perf-metrics on` profiling is active for this turn. */
   perfMetrics: boolean;
-  /** Process memory baseline captured at turn begin when `perfMetrics` is active. */
+  /** Process memory baseline captured at turn begin. */
   beginProcMem: ProcessMemoryStats | null;
-  /** Governor counters baseline captured at turn begin when `perfMetrics` is active. */
+  /** Governor counters baseline captured at turn begin. */
   beginGovFull: TurnGovDeltaRecord | null;
   /** Allowlisted effective inference configuration captured at turn begin. */
   turnConfig: TurnConfigRecord | undefined;
@@ -656,6 +707,8 @@ interface TurnContext {
   promptReuseKey: string | undefined;
   /** Pre-turn prompt-reuse baseline snapshotted in `beginTurn()` so overlapping turns cannot corrupt it. */
   previousPrompt: PromptReuseEntry | undefined;
+  /** In-memory hashes of this turn's tools and messages (start turns only; never written to disk). */
+  promptFingerprint: PromptFingerprint | undefined;
 }
 
 /**
@@ -757,6 +810,7 @@ export class TurnTraceModel implements SessionCapableModel {
   private readonly inner: SessionCapableModel;
   private readonly deps: TurnTraceDeps;
   private readonly trace: Pick<MetricsTrace, 'record'>;
+  private readonly procKey: string | undefined;
   private readonly liveCtx = new Set<TurnContext>();
   private begun = 0;
   private lastSettleAt = 0;
@@ -774,11 +828,9 @@ export class TurnTraceModel implements SessionCapableModel {
    */
   private readonly modelColdWatermarks: TurnWatermarks = { cold: {}, sidecar: {}, governor: {} };
   /**
-   * Last successful prompt per `(clientSession, clientCall, cacheSalt)`, for the
-   * opt-in `/perf-metrics` prefix-reuse diagnostic. This lives on the wrapper
-   * (not the model) and is updated for every successful turn so a later
-   * perf-metrics turn can compare against it even if the prior turn had the
-   * switch off.
+   * Last successful prompt per `(clientSession, clientCall, cacheSalt)`, for
+   * always-on prefix-reuse and prompt-divergence diagnostics. This lives on
+   * the wrapper (not the model) and never writes message content to disk.
    */
   private readonly lastPromptBySession = new Map<string, PromptReuseEntry>();
 
@@ -806,6 +858,7 @@ export class TurnTraceModel implements SessionCapableModel {
     // construction-time env read for the NEXT registry, matching how the
     // retired producer constructed its sink at extension creation.
     this.trace = deps.trace ?? new MetricsTrace();
+    this.procKey = procKeyOf(deps.procKey);
     for (const name of OPTIONAL_MEMBER_NAMES) {
       const member = (inner as unknown as Record<string, unknown>)[name];
       if (typeof member === 'function') {
@@ -912,7 +965,12 @@ export class TurnTraceModel implements SessionCapableModel {
         if (typeof value === 'number') marks.sidecar[key] ??= value;
       }
     }
-    const governor = this.isStateFamily() ? this.readGovernorStats() : null;
+    const beginGov = this.readGovernorBundle({
+      needStateStats: this.isStateFamily(),
+      needFullCounters: true,
+      needStateTierMode: false,
+    });
+    const governor = beginGov.stateStats;
     if (governor !== null) {
       const govMarks = (marks.governor ??= {});
       // Seed the monotonic total from the current watermark before re-baselining
@@ -948,6 +1006,7 @@ export class TurnTraceModel implements SessionCapableModel {
       traced?.perfMetrics === true ||
       (traced?.clientSession !== undefined && this.deps.perfMetrics?.isEnabled(traced.clientSession) === true);
     const startMs = this.now();
+    const dispatch = dispatchOf(kind);
     let previousPrompt: PromptReuseEntry | undefined;
     const reuseKey = promptReuseKey(traced?.clientSession, traced?.clientCall, config?.cacheSalt);
     if (reuseKey !== undefined) {
@@ -960,6 +1019,8 @@ export class TurnTraceModel implements SessionCapableModel {
         }
       }
     }
+    const promptFingerprint =
+      reuseKey !== undefined && dispatch === 'start' ? computePromptFingerprint(messages, config) : undefined;
     const ctx: TurnContext = {
       traceId: randomUUID(),
       sessionId: typeof config?.cacheOwnerId === 'string' ? config.cacheOwnerId : undefined,
@@ -975,7 +1036,7 @@ export class TurnTraceModel implements SessionCapableModel {
       governor,
       done: false,
       stream,
-      dispatch: dispatchOf(kind),
+      dispatch,
       meta: traced?.turnMeta,
       toolCount: config?.tools?.length ?? 0,
       imageCount: imageCountOf(messages),
@@ -990,11 +1051,12 @@ export class TurnTraceModel implements SessionCapableModel {
       thinkingGuard: config?.thinkingCycleGuard === true,
       outputCap: config?.maxNewTokens ?? undefined,
       perfMetrics,
-      beginProcMem: perfMetrics ? this.readProcessMemory() : null,
-      beginGovFull: perfMetrics ? this.readFullGovernorCounters() : null,
+      beginProcMem: this.readProcessMemory(),
+      beginGovFull: beginGov.fullCounters,
       turnConfig: this.buildTurnConfig(config, residency),
       promptReuseKey: reuseKey,
       previousPrompt,
+      promptFingerprint,
     };
     (marks.live ??= new Set()).add(ctx);
     (coldMarks.liveCold ??= new Set()).add(ctx);
@@ -1044,33 +1106,108 @@ export class TurnTraceModel implements SessionCapableModel {
     return this.hasModelColdStats() ? this.modelColdWatermarks : (this.deps.watermarks ?? SHARED_WATERMARKS);
   }
 
-  /**
-   * The wrapped model's own state tier reader (`qwen4_exp`'s, `hy_v4_flash`'s, and `inkling2`'s
-   * `stateTierMode()`), else the governor's, which only Qwen3.5 publishes to.
-   */
-  private modelStateTierMode(): () => string | undefined {
-    const model = this.inner as { stateTierMode?: () => string };
-    if (typeof model.stateTierMode !== 'function') return safeStateTierMode;
-    return () => {
-      try {
-        return model.stateTierMode?.();
-      } catch {
-        return undefined;
-      }
-    };
-  }
-
   private isStateFamily(): boolean {
     const modelType = this.deps.identity?.modelType;
     return modelType !== undefined && COLD_TIER_STATE_FAMILIES.has(modelType);
   }
 
-  private readGovernorStats(): GovernorTurnStats | null {
-    try {
-      return (this.deps.governorStats ?? safeGovernorStats)();
-    } catch {
-      return null;
+  /**
+   * Read the memory-governor state-tier mode, state-publication counters, and
+   * full per-turn delta counters using AT MOST ONE native `memoryGovernorStatus()`
+   * call per turn boundary, while still respecting any injected test seams.
+   */
+  private readGovernorBundle(opts: {
+    needStateStats: boolean;
+    needFullCounters: boolean;
+    needStateTierMode: boolean;
+  }): GovernorBundle {
+    let rawRead = false;
+    let rawStatus: MemoryGovernorStatus | null = null;
+    const readRaw = (): MemoryGovernorStatus | null => {
+      if (!rawRead) {
+        rawRead = true;
+        rawStatus = safeMemoryGovernorStatus();
+      }
+      return rawStatus;
+    };
+
+    let stateStats: GovernorTurnStats | null = null;
+    if (opts.needStateStats) {
+      if (this.deps.governorStats !== undefined) {
+        try {
+          stateStats = this.deps.governorStats();
+        } catch {
+          stateStats = null;
+        }
+      } else {
+        const s = readRaw();
+        if (s !== null) {
+          try {
+            stateStats = {
+              publicationsRefused: s.counters.publicationsRefused,
+              diskStatePublications: s.dflash2States.diskStatePublications,
+            };
+          } catch {
+            stateStats = null;
+          }
+        }
+      }
     }
+
+    let fullCounters: TurnGovDeltaRecord | null = null;
+    if (opts.needFullCounters) {
+      if (this.deps.governorFullStats !== undefined) {
+        try {
+          fullCounters = this.deps.governorFullStats();
+        } catch {
+          fullCounters = null;
+        }
+      } else {
+        const s = readRaw();
+        if (s !== null) {
+          try {
+            fullCounters = {
+              replans: s.counters.replans,
+              resourceSuspensions: s.counters.resourceSuspensions,
+              resourceTimeouts: s.counters.resourceTimeouts,
+              deniedReservations: s.deniedReservations,
+              metalOutOfMemory: s.counters.metalOutOfMemory,
+              publicationsRefused: s.counters.publicationsRefused,
+            };
+          } catch {
+            fullCounters = null;
+          }
+        }
+      }
+    }
+
+    let stateTierMode: string | undefined;
+    if (opts.needStateTierMode) {
+      if (this.deps.stateTierMode !== undefined) {
+        try {
+          stateTierMode = this.deps.stateTierMode();
+        } catch {
+          stateTierMode = undefined;
+        }
+      } else {
+        const model = this.inner as { stateTierMode?: () => string };
+        if (typeof model.stateTierMode === 'function') {
+          try {
+            stateTierMode = model.stateTierMode();
+          } catch {
+            stateTierMode = undefined;
+          }
+        } else {
+          try {
+            stateTierMode = readRaw()?.dflash2States.disk.mode;
+          } catch {
+            stateTierMode = undefined;
+          }
+        }
+      }
+    }
+
+    return { stateTierMode, stateStats, fullCounters };
   }
 
   /** The residency counters' advance since this wrapper's previous record, with the same reset rule as cold. */
@@ -1100,14 +1237,6 @@ export class TurnTraceModel implements SessionCapableModel {
   private readProcessMemory(): ProcessMemoryStats | null {
     try {
       return (this.deps.processMemory ?? safeProcessMemory)();
-    } catch {
-      return null;
-    }
-  }
-
-  private readFullGovernorCounters(): TurnGovDeltaRecord | null {
-    try {
-      return (this.deps.governorFullStats ?? safeFullGovernorCounters)();
     } catch {
       return null;
     }
@@ -1213,15 +1342,19 @@ export class TurnTraceModel implements SessionCapableModel {
     return hasAny ? out : undefined;
   }
 
-  private attachPerfMetrics(ctx: TurnContext, rec: MetricsTraceInput, perf: PerformanceMetrics | undefined): void {
-    if (!ctx.perfMetrics) return;
-    rec.perfMetrics = true;
+  private attachTurnDiagnostics(
+    ctx: TurnContext,
+    rec: MetricsTraceInput,
+    perf: PerformanceMetrics | undefined,
+    endGovFull: TurnGovDeltaRecord | null,
+  ): void {
     if (perf !== undefined) {
       if (perf.itlMs !== undefined) rec.itlMs = perf.itlMs;
       if (perf.ttftPartsMs !== undefined) rec.ttftPartsMs = perf.ttftPartsMs;
       if (perf.decodeGapCauses !== undefined) rec.decodeGapCauses = perf.decodeGapCauses;
       if (perf.poolGrow !== undefined) rec.poolGrow = perf.poolGrow;
-      if (perf.profilePhases !== undefined) rec.profilePhases = perf.profilePhases;
+      const prefixMatchSource = enumOf(perf.prefixMatchSource, PREFIX_MATCH_SOURCES);
+      if (prefixMatchSource !== undefined) rec.prefixMatchSource = prefixMatchSource;
     }
     const endProcMem = this.readProcessMemory();
     if (endProcMem !== null) {
@@ -1261,27 +1394,28 @@ export class TurnTraceModel implements SessionCapableModel {
       }
       if (Object.keys(turnMem).length > 0) rec.turnMem = turnMem;
     }
-    if (ctx.beginGovFull !== null) {
-      const endGovFull = this.readFullGovernorCounters();
-      if (endGovFull !== null) {
-        const clamped = (end: number, begin: number): number =>
-          Number.isFinite(end) && Number.isFinite(begin) && end >= begin ? Math.floor(end - begin) : 0;
-        rec.turnGovDelta = {
-          replans: clamped(endGovFull.replans, ctx.beginGovFull.replans),
-          resourceSuspensions: clamped(endGovFull.resourceSuspensions, ctx.beginGovFull.resourceSuspensions),
-          resourceTimeouts: clamped(endGovFull.resourceTimeouts, ctx.beginGovFull.resourceTimeouts),
-          deniedReservations: clamped(endGovFull.deniedReservations, ctx.beginGovFull.deniedReservations),
-          metalOutOfMemory: clamped(endGovFull.metalOutOfMemory, ctx.beginGovFull.metalOutOfMemory),
-          publicationsRefused: clamped(endGovFull.publicationsRefused, ctx.beginGovFull.publicationsRefused),
-        };
-      }
+    if (ctx.beginGovFull !== null && endGovFull !== null) {
+      const clamped = (end: number, begin: number): number =>
+        Number.isFinite(end) && Number.isFinite(begin) && end >= begin ? Math.floor(end - begin) : 0;
+      rec.turnGovDelta = {
+        replans: clamped(endGovFull.replans, ctx.beginGovFull.replans),
+        resourceSuspensions: clamped(endGovFull.resourceSuspensions, ctx.beginGovFull.resourceSuspensions),
+        resourceTimeouts: clamped(endGovFull.resourceTimeouts, ctx.beginGovFull.resourceTimeouts),
+        deniedReservations: clamped(endGovFull.deniedReservations, ctx.beginGovFull.deniedReservations),
+        metalOutOfMemory: clamped(endGovFull.metalOutOfMemory, ctx.beginGovFull.metalOutOfMemory),
+        publicationsRefused: clamped(endGovFull.publicationsRefused, ctx.beginGovFull.publicationsRefused),
+      };
+    }
+    if (ctx.perfMetrics) {
+      rec.perfMetrics = true;
+      if (perf?.profilePhases !== undefined) rec.profilePhases = perf.profilePhases;
     }
   }
 
   /**
    * Compare this turn's prompt with the previous successful turn of the same
-   * client session, call kind, and cache salt domain. Updated for every
-   * success; emitted only on opt-in `/perf-metrics` turns.
+   * client session, call kind, and cache salt domain. Always updated and
+   * emitted on successful turns; message/tool hashes remain strictly in memory.
    */
   private attachPromptReuse(ctx: TurnContext, rec: MetricsTraceInput): void {
     const key = ctx.promptReuseKey;
@@ -1290,11 +1424,37 @@ export class TurnTraceModel implements SessionCapableModel {
     if (prompt === undefined) return;
     const cached = nonNegInt(rec.cachedTokens) ?? 0;
     const previous = ctx.previousPrompt;
-    if (ctx.perfMetrics && previous !== undefined) {
+    if (previous !== undefined) {
       rec.prevPromptTokens = previous.promptTokens;
       rec.prevCachedTokens = previous.cachedTokens;
       rec.prevTurnGapMs = Math.max(0, ctx.startMs - previous.endMs);
       rec.prefixReuseLostTokens = Math.max(0, Math.min(previous.promptTokens, prompt) - cached);
+      const curr = ctx.promptFingerprint;
+      if (previous.toolsHash !== undefined && previous.messageHashes !== undefined && curr !== undefined) {
+        if (previous.toolsHash !== curr.toolsHash) {
+          rec.prefixPromptDiverged = 'tools';
+        } else {
+          const prevMsgs = previous.messageHashes;
+          const currMsgs = curr.messageHashes;
+          const common = Math.min(prevMsgs.length, currMsgs.length);
+          let divergeIdx = -1;
+          for (let i = 0; i < common; i++) {
+            if (prevMsgs[i] !== currMsgs[i]) {
+              divergeIdx = i;
+              break;
+            }
+          }
+          if (divergeIdx !== -1) {
+            rec.prefixPromptDiverged = 'message';
+            rec.prefixDivergeMsgIndex = divergeIdx;
+          } else if (currMsgs.length < prevMsgs.length) {
+            rec.prefixPromptDiverged = 'message';
+            rec.prefixDivergeMsgIndex = currMsgs.length;
+          } else if (previous.truncated !== true && !curr.truncated) {
+            rec.prefixPromptDiverged = 'none';
+          }
+        }
+      }
     }
     for (const [entryKey, entry] of this.lastPromptBySession) {
       if (rec.ts - entry.endMs > PROMPT_REUSE_TTL_MS) {
@@ -1307,6 +1467,13 @@ export class TurnTraceModel implements SessionCapableModel {
       promptTokens: prompt,
       cachedTokens: cached,
       endMs: rec.ts,
+      ...(ctx.promptFingerprint !== undefined
+        ? {
+            toolsHash: ctx.promptFingerprint.toolsHash,
+            messageHashes: ctx.promptFingerprint.messageHashes,
+            truncated: ctx.promptFingerprint.truncated,
+          }
+        : {}),
     });
     while (this.lastPromptBySession.size > MAX_PROMPT_REUSE_SESSIONS) {
       const oldest = this.lastPromptBySession.keys().next().value;
@@ -1320,9 +1487,16 @@ export class TurnTraceModel implements SessionCapableModel {
     const now = this.now();
     const identity = this.deps.identity;
     const meta = ctx.meta;
+    const validHandlerStartedAt =
+      meta?.handlerStartedAt !== undefined && Number.isFinite(meta.handlerStartedAt) && meta.handlerStartedAt >= 0
+        ? meta.handlerStartedAt
+        : undefined;
+    const startTs = Math.round(validHandlerStartedAt ?? ctx.startMs);
     const rec: MetricsTraceInput = {
       traceId: ctx.traceId,
       ts: now,
+      ...(this.procKey !== undefined ? { procKey: this.procKey } : {}),
+      ...(Number.isFinite(startTs) && startTs >= 0 ? { startTs } : {}),
       sessionId: ctx.sessionId,
       clientSession: ctx.clientSession,
       clientCall: ctx.clientCall,
@@ -1352,7 +1526,7 @@ export class TurnTraceModel implements SessionCapableModel {
       concurrencyPeak: ctx.concurrencyPeak,
     };
     const sinceHandler =
-      meta?.handlerStartedAt !== undefined ? Math.max(0, ctx.startMs - meta.handlerStartedAt) : undefined;
+      validHandlerStartedAt !== undefined ? Math.max(0, ctx.startMs - validHandlerStartedAt) : undefined;
     if (sinceHandler !== undefined) {
       rec.serverPrepMs = Math.max(0, sinceHandler - (meta?.preDispatchMs ?? 0));
     }
@@ -1379,6 +1553,11 @@ export class TurnTraceModel implements SessionCapableModel {
         rec.nativeFirstTokenMs = snap.firstTokenMs;
         if (sinceHandler !== undefined) {
           rec.startToFirstTokenMs = sinceHandler + snap.firstTokenMs;
+          if (rec.startTs !== undefined) {
+            rec.firstTokenTs = Math.round(rec.startTs + rec.startToFirstTokenMs);
+          }
+        } else if (rec.startTs !== undefined) {
+          rec.firstTokenTs = Math.round(rec.startTs + snap.firstTokenMs);
         }
       }
     }
@@ -1476,7 +1655,13 @@ export class TurnTraceModel implements SessionCapableModel {
           rec.prefillTokens = prefillToks;
         }
       }
-      this.attachPerfMetrics(ctx, rec, perf);
+      const isState = this.isStateFamily();
+      const endGov = this.readGovernorBundle({
+        needStateStats: isState && ctx.governor !== null,
+        needFullCounters: ctx.beginGovFull !== null,
+        needStateTierMode: isState,
+      });
+      this.attachTurnDiagnostics(ctx, rec, perf, endGov.fullCounters);
       // One delta per counter field: current minus the LAST record's mark
       // (beginTurn seeds an unmarked field from that turn's own baseline, so
       // the first record reports a real per-turn delta too), then advance
@@ -1533,10 +1718,10 @@ export class TurnTraceModel implements SessionCapableModel {
           if (canonicalRoot.length > 0) rec.coldRoot = canonicalRoot;
         }
       }
-      if (this.isStateFamily()) {
-        const mode = enumOf((this.deps.stateTierMode ?? this.modelStateTierMode())(), STATE_TIER_MODES);
+      if (isState) {
+        const mode = enumOf(endGov.stateTierMode, STATE_TIER_MODES);
         if (mode !== undefined) rec.stateTier = mode;
-        const gov = ctx.governor === null ? null : this.readGovernorStats();
+        const gov = endGov.stateStats;
         if (gov !== null && ctx.governor !== null) {
           const govMarks = (marks.governor ??= {});
           const governorDelta = (
@@ -1618,7 +1803,12 @@ export class TurnTraceModel implements SessionCapableModel {
   ): void {
     if (ctx.done) return;
     const snap = this.readProgress(ctx);
-    this.discardTurn(ctx);
+    const endGov = this.readGovernorBundle({
+      needStateStats: ctx.governor !== null,
+      needFullCounters: ctx.beginGovFull !== null,
+      needStateTierMode: false,
+    });
+    this.discardTurn(ctx, endGov.stateStats);
     const total = final !== undefined ? final.numTokens : snap?.generatedTokens;
     this.settle(ctx, total, snap);
     COUNTERS[outcome] += 1;
@@ -1646,7 +1836,7 @@ export class TurnTraceModel implements SessionCapableModel {
         }
       }
       if (snap !== null) rec.prefillDoneTokens = snap.prefillDone;
-      this.attachPerfMetrics(ctx, rec, final?.performance);
+      this.attachTurnDiagnostics(ctx, rec, final?.performance, endGov.fullCounters);
       this.residencyDeltas(rec);
       this.trace.record(rec);
     } catch {
@@ -1687,7 +1877,7 @@ export class TurnTraceModel implements SessionCapableModel {
    * left for it. A dead-owner rule keyed on the counter's current value alone
    * would eat a concurrent success's own increments and undercount.
    */
-  private discardTurn(ctx: TurnContext): void {
+  private discardTurn(ctx: TurnContext, preReadGovernor?: GovernorTurnStats | null): void {
     if (ctx.done) return;
     ctx.done = true;
     try {
@@ -1726,7 +1916,14 @@ export class TurnTraceModel implements SessionCapableModel {
         for (const key of SIDECAR_DELTA_KEYS) advance(marks.live, marks.sidecar, key, 'sidecar', sidecar[key]);
       }
       if (ctx.governor !== null) {
-        const gov = this.readGovernorStats();
+        const gov =
+          preReadGovernor !== undefined
+            ? preReadGovernor
+            : this.readGovernorBundle({
+                needStateStats: true,
+                needFullCounters: false,
+                needStateTierMode: false,
+              }).stateStats;
         if (gov !== null) {
           const govMarks = (marks.governor ??= {});
           for (const key of GOVERNOR_DELTA_KEYS) {

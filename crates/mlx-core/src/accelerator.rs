@@ -51,6 +51,8 @@ pub struct RuntimeCapabilities {
     pub cuda_sm_minor: Option<u32>,
     /// Linked MLX C++ library version string (e.g. `"0.33.0"`), if available.
     pub mlx_version: Option<String>,
+    /// Short lowercase git commit SHA compiled into the native addon, if available.
+    pub git_sha: Option<String>,
 }
 
 /// Query static host backend and runtime feature capabilities (context-free).
@@ -79,6 +81,9 @@ pub fn get_runtime_capabilities() -> RuntimeCapabilities {
         cuda_sm_major: c.cuda_sm.map(|(major, _)| u32::from(major)),
         cuda_sm_minor: c.cuda_sm.map(|(_, minor)| u32::from(minor)),
         mlx_version: c.mlx_version.clone(),
+        git_sha: option_env!("MLX_BUILD_GIT_SHA")
+            .filter(|s| !s.is_empty())
+            .map(String::from),
     }
 }
 
@@ -803,6 +808,15 @@ mod tests {
         );
         if let Some(ref version) = caps.mlx_version {
             assert!(!version.is_empty());
+        }
+        if let Some(ref sha) = caps.git_sha {
+            assert!(
+                (7..=40).contains(&sha.len())
+                    && sha
+                        .bytes()
+                        .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)),
+                "unexpected git_sha: {sha:?}"
+            );
         }
         match caps.backend.as_str() {
             "metal" => {

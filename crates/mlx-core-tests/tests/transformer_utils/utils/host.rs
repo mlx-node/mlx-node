@@ -690,9 +690,49 @@ fn process_memory_stats_reports_darwin_footprint_and_swap() {
         if let Some(limit) = stats.iogpu_wired_limit {
             assert!(limit >= (1u64 << 20) as f64, "{stats:?}");
         }
+        assert!(
+            stats.host_available_bytes.is_some_and(|b| b > 0.0),
+            "expected positive host_available_bytes on macOS, got {stats:?}"
+        );
+        assert!(
+            stats.host_wired_bytes.is_some_and(|b| b > 0.0),
+            "expected positive host_wired_bytes on macOS, got {stats:?}"
+        );
+        assert!(
+            stats.host_compressor_bytes.is_some_and(|b| b >= 0.0),
+            "expected host_compressor_bytes on macOS, got {stats:?}"
+        );
+        assert!(
+            matches!(
+                stats.thermal_state.as_deref(),
+                Some("nominal" | "fair" | "serious" | "critical")
+            ),
+            "expected valid thermal_state on macOS, got {stats:?}"
+        );
+        assert!(
+            stats.low_power_mode.is_some(),
+            "expected low_power_mode on macOS, got {stats:?}"
+        );
     } else {
         assert_eq!(stats.phys_footprint, 0.0);
         assert_eq!(stats.swap_used, None);
         assert_eq!(stats.iogpu_wired_limit, None);
+        assert_eq!(stats.thermal_state, None);
+        assert_eq!(stats.low_power_mode, None);
+        #[cfg(any(target_os = "linux", target_os = "windows"))]
+        {
+            assert!(
+                stats.host_available_bytes.is_some(),
+                "expected host_available_bytes on supported OS, got {stats:?}"
+            );
+            assert!(
+                stats.host_wired_bytes.is_some(),
+                "expected host_wired_bytes on supported OS, got {stats:?}"
+            );
+            assert!(
+                stats.host_compressor_bytes.is_some(),
+                "expected host_compressor_bytes on supported OS, got {stats:?}"
+            );
+        }
     }
 }

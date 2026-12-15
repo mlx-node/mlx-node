@@ -993,10 +993,11 @@ impl Inner {
         let mut generated_tokens = Vec::with_capacity(generated_capacity_hint(max_new_tokens));
         let mut finish_reason = String::from("length");
         let generation_stream = Stream::generation();
-        let mut profiler = DecodeProfiler::new_for_request(
+        let mut profiler = DecodeProfiler::new_for_turn(
             self.profiler_label(false, args.sink.is_some()),
             self.family_name(),
             p.perf_metrics,
+            report_perf,
         );
         profiler.set_prompt_tokens(prefill_tokens.len() as u32);
         profiler.snapshot_memory_before();

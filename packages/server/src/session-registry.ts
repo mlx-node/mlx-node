@@ -368,6 +368,8 @@ export interface SessionRegistryOptions {
   kvFormat?: 'int8' | 'bf16';
   /** Per-session registry toggling opt-in `/perf-metrics on` profiling. */
   perfMetrics?: PerfMetricsRegistry;
+  /** Process identity key (`<startedAt>-<pid>`) stamped on turn traces. */
+  procKey?: string;
 }
 
 /**
@@ -598,6 +600,7 @@ export class SessionRegistry {
       kvFormat: opts.kvFormat,
       maxConcurrent: this.maxConcurrentDispatches,
       perfMetrics: opts.perfMetrics,
+      ...(opts.procKey !== undefined ? { procKey: opts.procKey } : {}),
     });
     this.model = this.traced;
     this.identity = opts.identity;

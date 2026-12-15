@@ -1780,10 +1780,11 @@ fn run_admitted_turn<B: ChatBackend>(
         .wired_limit_bytes()
         .map(|bytes| crate::stream::WiredLimitContext::new(bytes, vec![generation_stream]));
 
-    let mut profiler = DecodeProfiler::new_for_request(
+    let mut profiler = DecodeProfiler::new_for_turn(
         backend.profiler_label(is_delta, streaming.is_some()),
         backend.family_name(),
         p.perf_metrics,
+        report_perf,
     );
     profiler.set_prompt_tokens(prefill_tokens.len() as u32);
     profiler.snapshot_memory_before();

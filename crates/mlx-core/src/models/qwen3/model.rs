@@ -1088,7 +1088,7 @@ impl HybridSchedulerBackend for Qwen3Inner {
 
     fn build_scheduled_prefix(
         &self,
-        _base: &Self::PrefixState,
+        base: &Self::PrefixState,
         effective_cached_prefix_len: usize,
         suffix_len: usize,
         _full_tokens: Vec<u32>,
@@ -1097,6 +1097,7 @@ impl HybridSchedulerBackend for Qwen3Inner {
         Qwen3PrefixState {
             effective_cached_prefix_len,
             suffix_len,
+            match_source: base.match_source,
         }
     }
 
@@ -1126,18 +1127,14 @@ impl HybridSchedulerBackend for Qwen3Inner {
             )
             .map_err(Error::from_reason)?;
         Ok(match admission {
-            PagedTurnAdmission::Ready(plan) => ScheduledPrefixAdmission::Ready(Qwen3PrefixState {
-                effective_cached_prefix_len: plan.cached_prefix_len as usize,
-                suffix_len: plan.suffix_len as usize,
-            }),
+            PagedTurnAdmission::Ready(plan) => {
+                ScheduledPrefixAdmission::Ready(Qwen3PrefixState::from_plan(&plan))
+            }
             PagedTurnAdmission::Waiting {
                 provisional,
                 restore,
             } => ScheduledPrefixAdmission::Waiting {
-                provisional: Qwen3PrefixState {
-                    effective_cached_prefix_len: provisional.cached_prefix_len as usize,
-                    suffix_len: provisional.suffix_len as usize,
-                },
+                provisional: Qwen3PrefixState::from_plan(&provisional),
                 restore: *restore,
             },
         })
@@ -1165,10 +1162,7 @@ impl HybridSchedulerBackend for Qwen3Inner {
                 bytes_restored,
                 wait,
             } => Some(ScheduledRestoreResult {
-                prefix: Qwen3PrefixState {
-                    effective_cached_prefix_len: plan.cached_prefix_len as usize,
-                    suffix_len: plan.suffix_len as usize,
-                },
+                prefix: Qwen3PrefixState::from_plan(&plan),
                 bytes_restored,
                 wait,
                 materialized_blocks: self
@@ -5950,6 +5944,7 @@ impl Qwen3Inner {
             draft_lane: None,
             turn_history_pin: None,
             clock: Default::default(),
+            prefix_match_source: None,
             stream_stalled_since: None,
         };
         // Splitting the prefill also verifies that non-final slices leave the

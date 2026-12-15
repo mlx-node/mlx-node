@@ -29,6 +29,8 @@ const OUTCOMES = ['ok', 'error', 'cancelled'];
 const ERROR_KINDS = ['finish_error', 'exception'];
 const FAIL_PHASES = ['queued', 'slot', 'prepare', 'prefill', 'decode'];
 export const SLOT_REASONS = ['exclusive', 'coalesce', 'prefill_order', 'memory', 'lane'] as const;
+export const PREFIX_MATCH_SOURCES = ['warm_live', 'ram_state', 'ssd_state', 'cold_cache', 'none'] as const;
+export const PREFIX_PROMPT_DIVERGED = ['none', 'tools', 'message'] as const;
 const ENDPOINTS = ['messages', 'responses', 'systemone', 'other'];
 const DISPATCHES = ['start', 'continue', 'continue_tool'];
 const STATE_TIER_MODES = ['persistent', 'temp', 'off'];
@@ -147,6 +149,8 @@ const EXTRA_NONNEG_INT_FIELDS = [
 ] as const;
 const CLIENT_SESSION_MIN = 8;
 const CLIENT_SESSION_MAX = 64;
+const PROC_KEY_MIN = 3;
+const PROC_KEY_MAX = 48;
 const MTP_ACCEPT_BY_POS_MAX = 16;
 const SAFE_ERROR_CODE_MAX = 64;
 const SAFE_IDENT_MAX = 64;
@@ -161,6 +165,27 @@ function numOrNull(value: unknown): number | null {
 
 function nonNegOrNull(value: unknown): number | null {
   return typeof value === 'number' && Number.isFinite(value) && value >= 0 ? value : null;
+}
+
+function nonNegIntOrNull(value: unknown): number | null {
+  return typeof value === 'number' && Number.isSafeInteger(value) && value >= 0 ? value : null;
+}
+
+/** Validate a `<digits>-<digits>` process key (length 3..=48, non-empty ASCII digits on both sides). */
+export function procKeyOrNull(value: unknown): string | null {
+  if (typeof value !== 'string' || value.length < PROC_KEY_MIN || value.length > PROC_KEY_MAX) return null;
+  let dashIdx = -1;
+  for (let i = 0; i < value.length; i++) {
+    const c = value.charCodeAt(i);
+    if (c === 45) {
+      if (dashIdx !== -1) return null;
+      dashIdx = i;
+    } else if (c < 48 || c > 57) {
+      return null;
+    }
+  }
+  if (dashIdx <= 0 || dashIdx >= value.length - 1) return null;
+  return value;
 }
 
 function strOrNull(value: unknown): string | null {
@@ -412,13 +437,16 @@ function pickItlStats(value: unknown): Record<string, unknown> | undefined {
   }
   const out: Record<string, unknown> = { samples, mean, p50, p95, p99, max, stallsOver500Ms };
   if (Array.isArray(value.topStalls)) {
-    const stalls: Array<{ tokenIndex: number; ms: number }> = [];
+    const stalls: Array<{ tokenIndex: number; ms: number; offsetMs?: number }> = [];
     for (const item of value.topStalls as unknown[]) {
       if (stalls.length >= ITL_TOP_STALLS_MAX) break;
       if (!isPlainObject(item)) continue;
       const tokenIndex = countOrUndefined(item.tokenIndex);
       const ms = nonNegOrUndefined(item.ms);
-      if (tokenIndex !== undefined && ms !== undefined) stalls.push({ tokenIndex, ms });
+      if (tokenIndex !== undefined && ms !== undefined) {
+        const offsetMs = nonNegOrNull(item.offsetMs);
+        stalls.push(offsetMs !== null ? { tokenIndex, ms, offsetMs } : { tokenIndex, ms });
+      }
     }
     if (stalls.length > 0) out.topStalls = stalls;
   }
@@ -549,7 +577,7 @@ function pickTurnGovDelta(value: unknown): Record<string, number> | undefined {
   };
 }
 
-/** Extract allowlisted opt-in `/perf-metrics` detail fields from a trace record; returns null when none are valid. */
+/** Extract allowlisted per-turn perf diagnostics (always-on cheap fields + opt-in `profilePhases`); returns null when none are valid. */
 export function pickPerfDetail(raw: Record<string, unknown>): Record<string, unknown> | null {
   const out: Record<string, unknown> = {};
   let hasAny = false;
@@ -656,12 +684,18 @@ function traceRow(trace: ParsedTrace, sourceFile: string): typeof traces.$inferI
   const measured = measuredPrefill(trace);
   const modelId = nonEmptyOrNull(trace.modelId);
   const deltas = pickResidencyDeltas(trace);
+  const prefixPromptDiverged = enumOrNull(trace.prefixPromptDiverged, PREFIX_PROMPT_DIVERGED);
+  const prefixDivergeMsgIndex =
+    prefixPromptDiverged === 'message' ? nonNegIntOrNull(trace.prefixDivergeMsgIndex) : null;
   return {
     traceId: trace.traceId,
     sessionId: strOrNull(trace.sessionId),
     ...clientOf(trace),
     ts: numOrNull(trace.ts) ?? 0,
+    startTs: nonNegIntOrNull(trace.startTs),
+    firstTokenTs: nonNegIntOrNull(trace.firstTokenTs),
     pid: numOrNull(trace.pid),
+    procKey: procKeyOrNull(trace.procKey),
     model,
     modelId,
     modelType: nonEmptyOrNull(trace.modelType),
@@ -702,6 +736,9 @@ function traceRow(trace: ParsedTrace, sourceFile: string): typeof traces.$inferI
     promptTokens: numOrNull(trace.promptTokens),
     ...promptPartsOf(trace),
     cachedTokens: numOrNull(trace.cachedTokens),
+    prefixMatchSource: enumOrNull(trace.prefixMatchSource, PREFIX_MATCH_SOURCES),
+    prefixPromptDiverged,
+    prefixDivergeMsgIndex,
     outputTokens: numOrNull(trace.outputTokens),
     reasoningTokens: numOrNull(trace.reasoningTokens),
     prefillDoneTokens: numOrNull(trace.prefillDoneTokens),

@@ -20,7 +20,7 @@ import { MODEL_FAMILY_DATA } from '@mlx-node/lm/family-data';
 
 import pkgJson from '../../package.json' with { type: 'json' };
 import type { ServerHealthStatus } from '../health.js';
-import { metricsEnvDisabled, TURN_FAIL_PHASES } from '../metrics-trace.js';
+import { enumOf, metricsEnvDisabled, nonNegInt, TURN_FAIL_PHASES } from '../metrics-trace.js';
 import {
   expertsLiveOf,
   LOAD_RESIDENCY_FIELDS,
@@ -35,9 +35,12 @@ import {
 import { queueRejections } from '../queue-rejections.js';
 import type { ResidentModel } from '../registry.js';
 import {
+  collectAllowlistedEnvFlags,
+  gitShaOf,
   metricsRuntimeDir,
   RUNTIME_RETENTION_DAYS,
   RuntimeTrace,
+  THERMAL_STATES,
   type HostFormFactor,
   type HostKind,
   type RuntimeCapability,
@@ -230,6 +233,10 @@ export interface RuntimeSamplerDeps {
     cacheDir: string | null;
   };
   trace?: RuntimeTrace;
+  /** Process start timestamp (ms since epoch) shared with turn traces' `procKey`; defaults to `now()`. */
+  startedAt?: number;
+  /** Environment source for allowlisted `MLX_*` perf flags on the `proc` record; defaults to `process.env`. */
+  env?: Readonly<Record<string, string | undefined>>;
   now?: () => number;
   memory?: () => { activeBytes: number; peakBytes: number; cacheBytes: number };
   /** Process-level OS footprint (`ri_phys_footprint`) and host swap usage; defaults to the native addon. */
@@ -315,7 +322,7 @@ function safeWiredLimit(): number {
   }
 }
 
-/** Process-level OS footprint, disk reads, swap, and memorystatus sample. */
+/** Process-level OS footprint, disk reads, swap, host VM, memorystatus, and thermal/power sample. */
 export interface ProcessMemorySample {
   physFootprint: number;
   peakPhysFootprint: number;
@@ -323,6 +330,11 @@ export interface ProcessMemorySample {
   diskReadBytes?: number | null;
   swapTotal?: number | null;
   memorystatusLevel?: number | null;
+  hostAvailableBytes?: number | null;
+  hostWiredBytes?: number | null;
+  hostCompressorBytes?: number | null;
+  thermalState?: string | null;
+  lowPowerMode?: boolean | null;
 }
 
 /** True when `proc_pid_rusage()` actually measured the process (non-zero footprint vs unsupported `(0, 0, 0)` sentinel). */
@@ -338,6 +350,11 @@ interface CoreProcessMemoryModule {
     swapUsed?: number | null;
     swapTotal?: number | null;
     memorystatusLevel?: number | null;
+    hostAvailableBytes?: number | null;
+    hostWiredBytes?: number | null;
+    hostCompressorBytes?: number | null;
+    thermalState?: string | null;
+    lowPowerMode?: boolean | null;
   };
 }
 
@@ -346,26 +363,25 @@ function safeProcessMemory(): ProcessMemorySample | null {
     const read = (core as unknown as CoreProcessMemoryModule).processMemoryStats;
     if (typeof read !== 'function') return null;
     const stats = read();
-    if (
-      !stats ||
-      typeof stats.physFootprint !== 'number' ||
-      !Number.isFinite(stats.physFootprint) ||
-      stats.physFootprint <= 0
-    ) {
-      return null;
-    }
-    const peakPhysFootprint =
-      typeof stats.peakPhysFootprint === 'number' &&
-      Number.isFinite(stats.peakPhysFootprint) &&
-      stats.peakPhysFootprint >= 0
+    if (!stats || typeof stats !== 'object') return null;
+    const measuredRusage =
+      typeof stats.physFootprint === 'number' && Number.isFinite(stats.physFootprint) && stats.physFootprint > 0;
+    const peakPhysFootprint = measuredRusage
+      ? typeof stats.peakPhysFootprint === 'number' &&
+        Number.isFinite(stats.peakPhysFootprint) &&
+        stats.peakPhysFootprint >= 0
         ? stats.peakPhysFootprint
-        : stats.physFootprint;
+        : stats.physFootprint
+      : 0;
     const swapUsed =
       typeof stats.swapUsed === 'number' && Number.isFinite(stats.swapUsed) && stats.swapUsed >= 0
         ? stats.swapUsed
         : null;
     const diskReadBytes =
-      typeof stats.diskReadBytes === 'number' && Number.isFinite(stats.diskReadBytes) && stats.diskReadBytes >= 0
+      measuredRusage &&
+      typeof stats.diskReadBytes === 'number' &&
+      Number.isFinite(stats.diskReadBytes) &&
+      stats.diskReadBytes >= 0
         ? stats.diskReadBytes
         : null;
     const swapTotal =
@@ -378,13 +394,36 @@ function safeProcessMemory(): ProcessMemorySample | null {
       stats.memorystatusLevel >= 0
         ? stats.memorystatusLevel
         : null;
+    const hostAvailableBytes = nonNegInt(stats.hostAvailableBytes) ?? null;
+    const hostWiredBytes = nonNegInt(stats.hostWiredBytes) ?? null;
+    const hostCompressorBytes = nonNegInt(stats.hostCompressorBytes) ?? null;
+    const thermalState = enumOf(stats.thermalState, THERMAL_STATES) ?? null;
+    const lowPowerMode = typeof stats.lowPowerMode === 'boolean' ? stats.lowPowerMode : null;
+    if (
+      !measuredRusage &&
+      swapUsed === null &&
+      swapTotal === null &&
+      memorystatusLevel === null &&
+      hostAvailableBytes === null &&
+      hostWiredBytes === null &&
+      hostCompressorBytes === null &&
+      thermalState === null &&
+      lowPowerMode === null
+    ) {
+      return null;
+    }
     return {
-      physFootprint: stats.physFootprint,
+      physFootprint: measuredRusage ? stats.physFootprint : 0,
       peakPhysFootprint,
       swapUsed,
       ...(diskReadBytes !== null ? { diskReadBytes } : {}),
       ...(swapTotal !== null ? { swapTotal } : {}),
       ...(memorystatusLevel !== null ? { memorystatusLevel } : {}),
+      ...(hostAvailableBytes !== null ? { hostAvailableBytes } : {}),
+      ...(hostWiredBytes !== null ? { hostWiredBytes } : {}),
+      ...(hostCompressorBytes !== null ? { hostCompressorBytes } : {}),
+      ...(thermalState !== null ? { thermalState } : {}),
+      ...(lowPowerMode !== null ? { lowPowerMode } : {}),
     };
   } catch {
     return null;
@@ -1071,7 +1110,10 @@ class Sampler implements RuntimeSampler {
 
   constructor(private readonly deps: RuntimeSamplerDeps) {
     this.now = deps.now ?? Date.now;
-    this.startedAt = this.now();
+    this.startedAt =
+      typeof deps.startedAt === 'number' && Number.isFinite(deps.startedAt) && deps.startedAt >= 0
+        ? Math.round(deps.startedAt)
+        : this.now();
     this.dir = deps.dir ?? metricsRuntimeDir();
     this.memory = deps.memory ?? safeMemory;
     this.processMemory = deps.processMemory ?? safeProcessMemory;
@@ -1084,6 +1126,8 @@ class Sampler implements RuntimeSampler {
       caps = null;
     }
     this.hardware = hardwareFingerprintOf(caps);
+    const gitSha = gitShaOf(caps?.gitSha);
+    const envFlags = collectAllowlistedEnvFlags(deps.env ?? process.env);
     this.freeDeviceMemory = deps.freeDeviceMemory ?? (() => safeFreeDeviceMemory(this.hardware.backend));
     this.trace =
       deps.trace ??
@@ -1101,6 +1145,8 @@ class Sampler implements RuntimeSampler {
           totalMemBytes: totalmem(),
           chip: (cpus()[0]?.model ?? '').trim(),
           ...this.hardware,
+          ...(gitSha !== undefined ? { gitSha } : {}),
+          ...(envFlags !== undefined ? { envFlags } : {}),
         },
       });
     this.prevCounters = turnCounters();
@@ -1423,6 +1469,15 @@ class Sampler implements RuntimeSampler {
       ) {
         rec.memorystatusLevel = procMem.memorystatusLevel;
       }
+      const hostAvailableBytes = nonNegInt(procMem.hostAvailableBytes);
+      if (hostAvailableBytes !== undefined) rec.hostAvailableBytes = hostAvailableBytes;
+      const hostWiredBytes = nonNegInt(procMem.hostWiredBytes);
+      if (hostWiredBytes !== undefined) rec.hostWiredBytes = hostWiredBytes;
+      const hostCompressorBytes = nonNegInt(procMem.hostCompressorBytes);
+      if (hostCompressorBytes !== undefined) rec.hostCompressorBytes = hostCompressorBytes;
+      const thermalState = enumOf(procMem.thermalState, THERMAL_STATES);
+      if (thermalState !== undefined) rec.thermalState = thermalState;
+      if (typeof procMem.lowPowerMode === 'boolean') rec.lowPowerMode = procMem.lowPowerMode;
     }
     const freeVramBytes = this.freeVramOf(snap);
     if (freeVramBytes !== null) rec.freeVramBytes = freeVramBytes;

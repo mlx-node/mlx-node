@@ -20,6 +20,7 @@ import { join, sep } from 'node:path';
 
 import type { AgentSessionsReader, SessionRef } from '../agent-sessions/reader.js';
 import type { DashboardDb } from '../db/open.js';
+import { gitShaOrNull, parseEnvFlags } from '../ingest/runtime.js';
 import { collectSession, type ExportOmission, type ScopedOmission, type SessionPick } from './collect.js';
 import {
   AGENT_KINDS,
@@ -204,6 +205,8 @@ export interface EngineRuntimeProc {
   cudaSmMinor: number | null;
   isUnifiedMemory: boolean | null;
   mlxVersion: string | null;
+  gitSha: string | null;
+  envFlags: Record<string, string | number | boolean> | null;
   firstTs: number;
   lastTs: number;
   exitTs: number | null;
@@ -469,7 +472,7 @@ function parseOccHist(value: unknown): Array<[number, number]> | null {
 
 const PROC_COLUMNS = `proc_key, pid, started_at, host, version, chip, wired_limit_bytes, total_mem_bytes,
   backend, gpu_name, gpu_core_count, apple_gpu_gen, metal_nax,
-  cuda_sm_major, cuda_sm_minor, is_unified_memory, mlx_version,
+  cuda_sm_major, cuda_sm_minor, is_unified_memory, mlx_version, git_sha, env_flags_json,
   first_ts, last_ts, exit_ts, uptime_ms`;
 
 const LOAD_COLUMNS = `id, proc_key, ts, model, model_type, capability, ms, ok,
@@ -504,6 +507,7 @@ interface ProcTraceSpan extends TimeSpan {
 }
 
 interface SessionTrace {
+  procKey: string | null;
   pid: number | null;
   modelKey: string | null;
   startTs: number;
@@ -529,6 +533,8 @@ function mapRuntimeProc(row: Record<string, unknown>): EngineRuntimeProc {
     cudaSmMinor: rowNum(row.cuda_sm_minor),
     isUnifiedMemory: rowBool(row.is_unified_memory),
     mlxVersion: rowStr(row.mlx_version),
+    gitSha: gitShaOrNull(row.git_sha),
+    envFlags: parseEnvFlags(row.env_flags_json),
     firstTs: rowNum(row.first_ts) ?? 0,
     lastTs: rowNum(row.last_ts) ?? 0,
     exitTs: rowNum(row.exit_ts),
@@ -778,12 +784,15 @@ function collectEngineRuntime(
 ): CollectedRuntimeBundle {
   const { sqlite } = dash;
   const traces: SessionTrace[] = [];
+  const directProcKeys = new Set<string>();
   const pids = new Set<number>();
   const nullPidTraces: SessionTrace[] = [];
   let nullMinStartTs = Number.POSITIVE_INFINITY;
   let nullMaxTs = Number.NEGATIVE_INFINITY;
 
-  const traceStmt = sqlite.prepare(`SELECT pid, model_key, ts, duration_ms FROM traces WHERE client_session = ?`);
+  const traceStmt = sqlite.prepare(
+    `SELECT proc_key, pid, model_key, start_ts, ts, duration_ms FROM traces WHERE client_session = ?`,
+  );
   for (const id of sessionIds) {
     const cut = rewindCuts?.get(id) ?? null;
     for (const row of traceStmt.all(id) as Array<Record<string, unknown>>) {
@@ -791,12 +800,22 @@ function collectEngineRuntime(
       if (ts === null) continue;
       const durationMs = rowNum(row.duration_ms);
       if (isRewoundTrace(ts, durationMs, cut)) continue;
-      const startTs = durationMs !== null && durationMs > 0 ? ts - Math.trunc(durationMs) : ts;
+      const rawStartTs = rowNum(row.start_ts);
+      const startTs =
+        rawStartTs !== null && rawStartTs > 0 && rawStartTs <= ts
+          ? rawStartTs
+          : durationMs !== null && durationMs > 0
+            ? ts - Math.trunc(durationMs)
+            : ts;
+      const procKeyRaw = rowStr(row.proc_key);
+      const procKey = procKeyRaw !== null && procKeyRaw.length > 0 ? procKeyRaw : null;
       const pid = rowNum(row.pid);
       const modelKey = rowStr(row.model_key);
-      const trace: SessionTrace = { pid, modelKey, startTs, ts };
+      const trace: SessionTrace = { procKey, pid, modelKey, startTs, ts };
       traces.push(trace);
-      if (pid !== null) {
+      if (procKey !== null) {
+        directProcKeys.add(procKey);
+      } else if (pid !== null) {
         pids.add(pid);
       } else {
         nullPidTraces.push(trace);
@@ -852,6 +871,20 @@ function collectEngineRuntime(
       if (!fallbackProcs.has(proc.procKey)) fallbackProcs.set(proc.procKey, proc);
     }
   } else {
+    if (directProcKeys.size > 0) {
+      const procByKeyStmt = sqlite.prepare(`SELECT ${PROC_COLUMNS} FROM runtime_procs WHERE proc_key = ?`);
+      const procsByKey = new Map<string, EngineRuntimeProc>();
+      for (const pk of directProcKeys) {
+        const row = procByKeyStmt.get(pk) as Record<string, unknown> | undefined;
+        if (row !== undefined) procsByKey.set(pk, mapRuntimeProc(row));
+      }
+      for (const trace of traces) {
+        if (trace.procKey === null) continue;
+        const proc = procsByKey.get(trace.procKey);
+        if (proc !== undefined) recordProcTrace(proc, trace);
+      }
+    }
+
     if (pids.size > 0) {
       const procByPidStmt = sqlite.prepare(
         `SELECT ${PROC_COLUMNS} FROM runtime_procs WHERE pid = ? ORDER BY started_at DESC, proc_key ASC`,
@@ -862,7 +895,7 @@ function collectEngineRuntime(
         if (rows.length > 0) procsByPid.set(pid, rows.map(mapRuntimeProc));
       }
       for (const trace of traces) {
-        if (trace.pid === null) continue;
+        if (trace.procKey !== null || trace.pid === null) continue;
         const candidates = procsByPid.get(trace.pid);
         if (candidates === undefined) continue;
         const proc =

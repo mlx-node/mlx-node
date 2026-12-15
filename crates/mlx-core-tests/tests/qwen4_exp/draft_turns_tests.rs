@@ -1027,3 +1027,56 @@ fn scheduled_turn_reports_perf_metrics_pool_grow_delta() {
         "the adapter's cumulative count covers the turn's delta"
     );
 }
+
+/// Cheap telemetry (`itl_ms`, `ttft_parts_ms`, `decode_gap_causes`, `pool_grow`,
+/// `prefix_match_source`) is populated whenever `reportPerformance: true` even
+/// with `perfMetrics: false`, while expensive phase profiling (`profile_phases`)
+/// and counted Jinja shadow renders (`prompt_parts`) stay off.
+#[test]
+fn scheduled_turn_report_performance_populates_cheap_telemetry_without_phase_profiling() {
+    let _host = memory::scoped_fixture_host();
+    let mut state = HybridSchedulerState::new(chat_model(reuse_over(direct_inner()))).unwrap();
+    let (sender, mut receiver) = tokio::sync::mpsc::unbounded_channel();
+    let config = ChatConfig {
+        max_new_tokens: Some(8),
+        temperature: Some(0.0),
+        report_performance: Some(true),
+        perf_metrics: Some(false),
+        ..Default::default()
+    };
+    let p1 = prompt(24, 3);
+    let (command, rx) = start_with("cheap-telemetry", &p1, config.clone());
+    assert!(sender.send(command).is_ok());
+    let result = drive_all(&mut state, &mut receiver, &mut [rx])
+        .remove(0)
+        .unwrap();
+    assert!(
+        result.prompt_parts.is_none(),
+        "prompt_parts must stay off when perf_metrics=false"
+    );
+    let performance = result.performance.expect("performance metrics");
+    assert!(
+        performance.profile_phases.is_none(),
+        "profile_phases must stay off when perf_metrics=false"
+    );
+    let itl = performance
+        .itl_ms
+        .expect("itlMs populated on reportPerformance");
+    assert!(itl.samples > 0, "expected ITL samples, got {itl:?}");
+    let parts = performance
+        .ttft_parts_ms
+        .expect("ttftPartsMs populated on reportPerformance");
+    assert!(parts.own_prefill > 0.0, "own_prefill accounted: {parts:?}");
+    let _causes = performance
+        .decode_gap_causes
+        .expect("decodeGapCauses populated on reportPerformance");
+    let grow = performance
+        .pool_grow
+        .expect("poolGrow populated on reportPerformance");
+    assert_eq!(grow.count, 0, "fixed pool does not grow: {grow:?}");
+    assert_eq!(
+        performance.prefix_match_source.as_deref(),
+        Some("none"),
+        "fresh turn must report prefix_match_source=none"
+    );
+}

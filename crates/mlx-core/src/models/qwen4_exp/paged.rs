@@ -423,6 +423,7 @@ pub fn gather_selected(
 pub struct Prefix {
     pub cached: usize,
     pub suffix: usize,
+    pub match_source: &'static str,
 }
 
 enum PrimePrefixOutcome {
@@ -442,6 +443,9 @@ impl PagedPrefix for Prefix {
     }
     fn suffix_len(&self) -> usize {
         self.suffix
+    }
+    fn prefix_match_source(&self) -> Option<&'static str> {
+        Some(self.match_source)
     }
 }
 impl PagedBackend for Inner {
@@ -1328,9 +1332,11 @@ impl Inner {
                     self.reset_draft_lane_context(seq);
                 }
                 let cached = if warm { self.decoder.history.len() } else { 0 };
+                let match_source = if cached > 0 { "warm_live" } else { "none" };
                 return Ok(PrimePrefixOutcome::Ready(Prefix {
                     cached,
                     suffix: tokens.len() - cached,
+                    match_source,
                 }));
             } else if self.decoder.ssd_kv.is_some() {
                 if let Err(err) = self.decoder.check_cancelled() {
@@ -1433,9 +1439,11 @@ impl Inner {
                 self.reset_draft_lane_context(seq);
             }
             let cached = if warm { self.decoder.history.len() } else { 0 };
+            let match_source = if cached > 0 { "warm_live" } else { "none" };
             return Ok(PrimePrefixOutcome::Ready(Prefix {
                 cached,
                 suffix: tokens.len() - cached,
+                match_source,
             }));
         }
         // Unidentified image placeholder tokens (without `media_prefill` or
@@ -1779,9 +1787,11 @@ impl Inner {
         }
         if warm && self.decoder.ssd_kv.is_some() {
             let cached = self.decoder.history.len();
+            let match_source = if cached > 0 { "warm_live" } else { "none" };
             return Ok(PrimePrefixOutcome::Ready(Prefix {
                 cached,
                 suffix: tokens.len() - cached,
+                match_source,
             }));
         }
         // Without a stored state the lookup stays off: GDN, indexer and PLE
@@ -1829,6 +1839,7 @@ impl Inner {
         let expected = hit.map_or(self.decoder.history.len(), |hit| hit.depth);
         let mut resumed = None;
         let mut cached = 0;
+        let mut match_source = "none";
         if plan.cached_prefix_len as usize != expected {
             if self.media_prefill.is_none()
                 && (scheduled_media || tokens.contains(&(IMAGE_TOKEN_ID as u32)))
@@ -1929,6 +1940,15 @@ impl Inner {
                 }
             }
             cached = hit.depth;
+            if cached > 0 {
+                match_source = if from_disk.is_some() {
+                    "ssd_state"
+                } else if plan.cold_restored_blocks > 0 {
+                    "cold_cache"
+                } else {
+                    "ram_state"
+                };
+            }
             self.decoder
                 .restore_cell_shared(cell, &tokens[..hit.depth])?;
             if let Some((positions, delta, cached_features)) = scheduled_media_tail {
@@ -1980,6 +2000,9 @@ impl Inner {
                 ));
             }
             cached = expected;
+            if cached > 0 && plan.continued_live_prefix {
+                match_source = "warm_live";
+            }
         }
         if text && resumed.is_none() && self.has_mtp {
             // On a load with the MTP head every published state carries the
@@ -2073,6 +2096,7 @@ impl Inner {
         Ok(PrimePrefixOutcome::Ready(Prefix {
             cached,
             suffix: tokens.len() - cached,
+            match_source,
         }))
     }
 
@@ -7734,13 +7758,17 @@ impl HybridSchedulerBackend for Inner {
     }
     fn build_scheduled_prefix(
         &self,
-        _: &Prefix,
+        base: &Prefix,
         cached: usize,
         suffix: usize,
         _: Vec<u32>,
         _: bool,
     ) -> Prefix {
-        Prefix { cached, suffix }
+        Prefix {
+            cached,
+            suffix,
+            match_source: base.match_source,
+        }
     }
     /// A whole turn on its owner's row, landing in the owner tables as a
     /// scheduled turn does. Authorizes LRU eviction of idle parked owners on

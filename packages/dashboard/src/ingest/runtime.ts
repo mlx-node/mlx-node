@@ -39,11 +39,18 @@ const GOV_WIDTHS_MAX = 64;
 const GOV_DECISIONS_MAX = 32;
 const GOV_DECISION_LEN_MAX = 240;
 const GOV_DETAIL_MAX_BYTES = 32 * 1024;
+const GIT_SHA_MIN = 7;
+const GIT_SHA_MAX = 40;
+const ENV_FLAGS_MAX_KEYS = 32;
+const ENV_FLAGS_KEY_MAX = 64;
+const ENV_FLAGS_VAL_MAX = 32;
+const ENV_FLAGS_MAX_BYTES = 1024;
 
 const HEALTH = ['ok', 'loading', 'degraded', 'error'];
 const HOSTS = ['serve', 'launch', 'desktop', 'embedded'];
 const CAPABILITIES = ['chat', 'audio', 'rerank', 'decision'];
 const GOVERNOR_PRESSURES = ['normal', 'warning', 'critical'];
+export const THERMAL_STATES = ['nominal', 'fair', 'serious', 'critical'] as const;
 
 type Rec = Record<string, unknown>;
 type Bind = number | string | null;
@@ -78,6 +85,81 @@ function flag(value: unknown): number | null {
 
 function isObj(value: unknown): value is Rec {
   return typeof value === 'object' && value !== null && !Array.isArray(value);
+}
+
+/** Validate a 7..=40 char lowercase ASCII hex git commit hash. */
+export function gitShaOrNull(value: unknown): string | null {
+  if (typeof value !== 'string' || value.length < GIT_SHA_MIN || value.length > GIT_SHA_MAX) return null;
+  for (let i = 0; i < value.length; i++) {
+    const c = value.charCodeAt(i);
+    const digit = c >= 48 && c <= 57;
+    const lowerHex = c >= 97 && c <= 102;
+    if (!digit && !lowerHex) return null;
+  }
+  return value;
+}
+
+function isEnvFlagKey(key: string): boolean {
+  if (key.length <= 4 || key.length > ENV_FLAGS_KEY_MAX || !key.startsWith('MLX_')) return false;
+  for (let i = 4; i < key.length; i++) {
+    const c = key.charCodeAt(i);
+    const upper = c >= 65 && c <= 90;
+    const digit = c >= 48 && c <= 57;
+    if (!upper && !digit && c !== 95) return false;
+  }
+  return true;
+}
+
+function isEnvFlagString(value: string): boolean {
+  if (value.length === 0 || value.length > ENV_FLAGS_VAL_MAX) return false;
+  for (let i = 0; i < value.length; i++) {
+    const c = value.charCodeAt(i);
+    const digit = c >= 48 && c <= 57;
+    const upper = c >= 65 && c <= 90;
+    const lower = c >= 97 && c <= 122;
+    if (!digit && !upper && !lower && c !== 46 && c !== 95 && c !== 45) return false;
+  }
+  return true;
+}
+
+/** Extract allowlisted `MLX_*` perf-tuning env flags (at most 32 keys, sorted deterministically). */
+export function pickEnvFlags(value: unknown): Record<string, string | number | boolean> | null {
+  if (!isObj(value)) return null;
+  const out: Record<string, string | number | boolean> = {};
+  let count = 0;
+  for (const key of Object.keys(value).sort()) {
+    if (count >= ENV_FLAGS_MAX_KEYS) break;
+    if (!isEnvFlagKey(key)) continue;
+    const raw = value[key];
+    if (typeof raw === 'boolean' || (typeof raw === 'number' && Number.isFinite(raw))) {
+      out[key] = raw;
+      count++;
+    } else if (typeof raw === 'string' && isEnvFlagString(raw)) {
+      out[key] = raw;
+      count++;
+    }
+  }
+  return count > 0 ? out : null;
+}
+
+/** Validate and serialize `envFlags` in sorted key order, capped at <= 1024 bytes; returns null when empty/oversized. */
+export function envFlagsJsonOrNull(value: unknown): string | null {
+  const picked = pickEnvFlags(value);
+  if (picked === null) return null;
+  const json = JSON.stringify(picked);
+  return Buffer.byteLength(json) <= ENV_FLAGS_MAX_BYTES ? json : null;
+}
+
+/** Parse and re-validate a stored `env_flags_json` string; returns null when absent, oversized, or invalid. */
+export function parseEnvFlags(text: unknown): Record<string, string | number | boolean> | null {
+  if (typeof text !== 'string' || Buffer.byteLength(text) > ENV_FLAGS_MAX_BYTES) return null;
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(text);
+  } catch {
+    return null;
+  }
+  return pickEnvFlags(parsed);
 }
 
 function shortText(value: unknown, maxLen: number): string | null {
@@ -429,7 +511,8 @@ function prepare(dash: DashboardDb): Statements {
       `UPDATE runtime_procs
        SET host = ?, version = ?, port = ?, chip = ?, wired_limit_bytes = ?, total_mem_bytes = ?,
            backend = ?, gpu_name = ?, gpu_core_count = ?, apple_gpu_gen = ?, metal_nax = ?,
-           cuda_sm_major = ?, cuda_sm_minor = ?, is_unified_memory = ?, mlx_version = ?
+           cuda_sm_major = ?, cuda_sm_minor = ?, is_unified_memory = ?, mlx_version = ?,
+           git_sha = ?, env_flags_json = ?
        WHERE proc_key = ?`,
     ),
     procExit: sqlite.prepare(
@@ -441,10 +524,11 @@ function prepare(dash: DashboardDb): Statements {
     sample: sqlite.prepare(
       `INSERT INTO runtime_samples (proc_key, ts, dt_ms, busy, busy_ms, health, mem_active, mem_peak, mem_cache, rss,
          phys_footprint, peak_phys_footprint, swap_used, swap_total, disk_read_bytes, memorystatus_level,
-         free_vram_bytes, in_flight, queued, resident, d_ok, d_error, d_cancelled, d_out_tokens, d_rejected,
+         free_vram_bytes, host_available_bytes, host_wired_bytes, host_compressor_bytes, thermal_state,
+         low_power_mode, in_flight, queued, resident, d_ok, d_error, d_cancelled, d_out_tokens, d_rejected,
          dropped, pipelines_created_while_serving, loading_ms, waiting_ms, prepare_ms, prefill_ms, decode_ms,
          running_ms, rate_out_tokens, rate_out_ms, rate_prefill_tokens, rate_prefill_ms, source_file)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
     ),
     sched: sqlite.prepare(
       `INSERT INTO runtime_sched (proc_key, ts, model, block_capacity, allocated_blocks, free_blocks,
@@ -514,6 +598,8 @@ function ingestRecord(st: Statements, rec: Rec, sourceFile: string): string | nu
         nonNegInt(rec.cudaSmMinor),
         flag(rec.isUnifiedMemory),
         shortText(rec.mlxVersion, 64),
+        gitShaOrNull(rec.gitSha),
+        envFlagsJsonOrNull(rec.envFlags),
         procKey,
       );
       return procKey;
@@ -540,6 +626,11 @@ function ingestRecord(st: Statements, rec: Rec, sourceFile: string): string | nu
         nonNeg(rec.diskReadBytes),
         nonNeg(rec.memorystatusLevel),
         nonNeg(rec.freeVramBytes),
+        nonNegInt(rec.hostAvailableBytes),
+        nonNegInt(rec.hostWiredBytes),
+        nonNegInt(rec.hostCompressorBytes),
+        member(rec.thermalState, THERMAL_STATES),
+        flag(rec.lowPowerMode),
         num(rec.inFlight),
         num(rec.queued),
         num(rec.resident),

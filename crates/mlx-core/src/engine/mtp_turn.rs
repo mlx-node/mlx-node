@@ -2147,10 +2147,11 @@ pub(crate) fn run_flat_mtp_turn<B: FlatMtpBackend>(
     let mut wired = backend
         .wired_limit_bytes()
         .map(|b| WiredLimitContext::new(b, vec![stream]));
-    let mut profiler = DecodeProfiler::new_for_request(
+    let mut profiler = DecodeProfiler::new_for_turn(
         backend.profiler_label(args.plan.is_delta, args.sink.is_some()),
         backend.family_name(),
         p.perf_metrics,
+        report,
     );
     profiler.snapshot_memory_before();
 

@@ -186,7 +186,7 @@ describe('dashboard db', () => {
   // version ahead) is as unusable as an older one — an exact-match check must
   // reject it and rebuild, not open it blind.
   it('stores the measured prefill window and rebuilds an index stamped 9', () => {
-    expect(SCHEMA_VERSION).toBe(19);
+    expect(SCHEMA_VERSION).toBe(20);
     const d = mkdtempSync(join(tmpdir(), 'dash-prefill-'));
     const file = join(d, 'index.db');
     const seed = openDashboardDb(file);
@@ -572,7 +572,7 @@ describe('dashboard db', () => {
     // live schema via `fixtureTable`, so a new column lands in all of them at
     // once and each keeps exactly the one gap `expectFixtureGaps` pins.
     const uv = first.sqlite.prepare('PRAGMA user_version').get() as { user_version: number };
-    expect(uv.user_version).toBe(19);
+    expect(uv.user_version).toBe(20);
     first.close();
 
     // Reopening the rebuilt file validates in place: no second quarantine.
@@ -1154,6 +1154,99 @@ describe('dashboard db', () => {
       serverPrepMs: 34.25,
       nativeFirstTokenMs: 210.5,
       startToFirstTokenMs: 269.75,
+    });
+    dash.close();
+    rmSync(d, { recursive: true, force: true });
+  });
+
+  it('rebuilds a version 19 index with v20 always-on telemetry columns on traces, runtime_procs, and runtime_samples', () => {
+    const d = mkdtempSync(join(tmpdir(), 'dash-v19-'));
+    const file = join(d, 'index.db');
+    const raw = new DatabaseSync(file);
+    raw.exec(
+      fixtureSchema([], {
+        traces: [
+          'proc_key',
+          'start_ts',
+          'first_token_ts',
+          'prefix_match_source',
+          'prefix_prompt_diverged',
+          'prefix_diverge_msg_index',
+        ],
+        runtime_procs: ['git_sha', 'env_flags_json'],
+        runtime_samples: [
+          'host_available_bytes',
+          'host_wired_bytes',
+          'host_compressor_bytes',
+          'thermal_state',
+          'low_power_mode',
+        ],
+      }),
+    );
+    raw.exec('PRAGMA user_version = 19;');
+    raw.close();
+
+    const dash = openDashboardDb(file);
+    expect(readdirSync(d).filter((n) => n.startsWith('index.db.corrupt-'))).toHaveLength(1);
+
+    dash.db
+      .insert(traces)
+      .values(
+        traceRow('t-v20', {
+          procKey: '1700000000000-4242',
+          startTs: 1700000001000,
+          firstTokenTs: 1700000001320,
+          prefixMatchSource: 'ram_state',
+          prefixPromptDiverged: 'message',
+          prefixDivergeMsgIndex: 4,
+        }),
+      )
+      .run();
+    dash.db
+      .insert(runtimeProcs)
+      .values({
+        procKey: '1700000000000-4242',
+        pid: 4242,
+        startedAt: 1700000000000,
+        gitSha: 'abcdef0123456789',
+        envFlagsJson: JSON.stringify({ MLX_KV_FORMAT: 'int8', MLX_PAGED_PREFILL_CHUNK: 2048 }),
+        firstTs: 1700000000000,
+        lastTs: 1700000005000,
+      })
+      .run();
+    dash.db
+      .insert(runtimeSamples)
+      .values({
+        procKey: '1700000000000-4242',
+        ts: 1700000002000,
+        busy: 1,
+        hostAvailableBytes: 32_000_000_000,
+        hostWiredBytes: 18_000_000_000,
+        hostCompressorBytes: 4_000_000_000,
+        thermalState: 'fair',
+        lowPowerMode: 1,
+        sourceFile: 'f.jsonl',
+      })
+      .run();
+
+    expect(dash.db.select().from(traces).all()[0]).toMatchObject({
+      procKey: '1700000000000-4242',
+      startTs: 1700000001000,
+      firstTokenTs: 1700000001320,
+      prefixMatchSource: 'ram_state',
+      prefixPromptDiverged: 'message',
+      prefixDivergeMsgIndex: 4,
+    });
+    expect(dash.db.select().from(runtimeProcs).all()[0]).toMatchObject({
+      gitSha: 'abcdef0123456789',
+      envFlagsJson: JSON.stringify({ MLX_KV_FORMAT: 'int8', MLX_PAGED_PREFILL_CHUNK: 2048 }),
+    });
+    expect(dash.db.select().from(runtimeSamples).all()[0]).toMatchObject({
+      hostAvailableBytes: 32_000_000_000,
+      hostWiredBytes: 18_000_000_000,
+      hostCompressorBytes: 4_000_000_000,
+      thermalState: 'fair',
+      lowPowerMode: 1,
     });
     dash.close();
     rmSync(d, { recursive: true, force: true });

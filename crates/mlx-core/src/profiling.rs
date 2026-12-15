@@ -46,6 +46,8 @@ pub struct ItlStall {
     pub token_index: u32,
     /// Inter-token latency in milliseconds.
     pub ms: f64,
+    /// Milliseconds elapsed from the first emitted token to this stalled token's completion.
+    pub offset_ms: Option<f64>,
 }
 
 /// Per-request inter-token latency (ITL) summary statistics (in milliseconds).
@@ -233,17 +235,21 @@ pub struct PerformanceMetrics {
     /// or per-request `perfMetrics: true`.
     pub profile_phases: Option<Vec<PhaseProfile>>,
     /// Optional per-request inter-token latency distribution and stall summary.
-    /// Present when per-request `perfMetrics: true` and at least 2 tokens were emitted.
+    /// Present when `reportPerformance: true` or `perfMetrics: true` and at
+    /// least 2 tokens were emitted.
     pub itl_ms: Option<ItlStats>,
     /// Optional per-turn scheduler TTFT attribution (ms). Present on scheduled
-    /// turns when per-request `perfMetrics: true`.
+    /// turns when `reportPerformance: true` or `perfMetrics: true`.
     pub ttft_parts_ms: Option<TurnTtftPartsMs>,
     /// Optional per-turn scheduler decode-gap cause counters. Present on
-    /// scheduled turns when per-request `perfMetrics: true`.
+    /// scheduled turns when `reportPerformance: true` or `perfMetrics: true`.
     pub decode_gap_causes: Option<TurnDecodeGapCauses>,
     /// Optional per-turn paged-KV pool-grow timing. Present on scheduled
-    /// paged turns when per-request `perfMetrics: true`.
+    /// paged turns when `reportPerformance: true` or `perfMetrics: true`.
     pub pool_grow: Option<PoolGrowStats>,
+    /// Where the reused prompt prefix came from: "warm_live", "ram_state",
+    /// "ssd_state", "cold_cache", or "none".
+    pub prefix_match_source: Option<String>,
 }
 
 #[napi(object)]

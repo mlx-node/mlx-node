@@ -519,3 +519,17 @@ fn metal_cache_clear_threshold_scales_with_cap_and_host_memory() {
     );
     assert_eq!(metal_cache_clear_threshold_for(None, 0), (512 * MIB) as f64);
 }
+
+#[test]
+fn runtime_capabilities_git_sha_is_valid_lowercase_hex() {
+    let rt = get_runtime_capabilities();
+    if let Some(ref sha) = rt.git_sha {
+        assert!(
+            (7..=40).contains(&sha.len())
+                && sha
+                    .bytes()
+                    .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)),
+            "expected 7..=40 lowercase hex chars for git_sha, got {sha:?}"
+        );
+    }
+}

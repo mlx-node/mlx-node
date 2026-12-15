@@ -2893,10 +2893,11 @@ impl NemotronHInner {
         let _wired_ctx = ChatBackend::wired_limit_bytes(self)
             .map(|bytes| crate::stream::WiredLimitContext::new(bytes, vec![generation_stream]));
 
-        let mut profiler = crate::decode_profiler::DecodeProfiler::new_for_request(
+        let mut profiler = crate::decode_profiler::DecodeProfiler::new_for_turn(
             ChatBackend::profiler_label(self, is_delta, is_streaming),
             ChatBackend::family_name(self),
             p.perf_metrics,
+            report_perf,
         );
         profiler.set_prompt_tokens(prefill_tokens.len() as u32);
         profiler.snapshot_memory_before();

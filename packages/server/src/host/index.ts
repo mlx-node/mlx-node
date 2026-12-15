@@ -576,11 +576,14 @@ export async function createInferenceHost(opts: InferenceHostOptions = {}): Prom
     return operation;
   };
 
+  const procStartedAt = Date.now();
+  const procKey = `${procStartedAt}-${process.pid}`;
   const serverConfig = {
     audio: opts.audio,
     rerank: opts.rerank,
     port: requestedPort,
     host: bindHost,
+    procKey,
     resolveModel: resolveHttpModel,
     bindLoadedModel: (name: string): boolean =>
       acceptingHttpModelLoads && (ctrlRef.current?.bindLoadedAlias?.(name) ?? false),
@@ -885,6 +888,7 @@ export async function createInferenceHost(opts: InferenceHostOptions = {}): Prom
     registry: server.registry,
     health: () => server.health(),
     models: () => inventory.chat,
+    startedAt: procStartedAt,
     host: {
       kind: opts.hostKind ?? 'embedded',
       port: boundPort,

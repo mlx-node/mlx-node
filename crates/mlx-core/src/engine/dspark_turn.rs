@@ -3416,10 +3416,11 @@ fn run_paged_dspark_turn_inner<B: PagedDsparkBackend>(
         .wired_limit_bytes()
         .map(|bytes| crate::stream::WiredLimitContext::new(bytes, vec![generation_stream]));
 
-    let mut profiler = DecodeProfiler::new_for_request(
+    let mut profiler = DecodeProfiler::new_for_turn(
         backend.profiler_label(is_delta, is_streaming),
         backend.family_name(),
         p.perf_metrics,
+        report_perf,
     );
     profiler.set_prompt_tokens(suffix_len as u32);
     profiler.snapshot_memory_before();
@@ -3579,6 +3580,7 @@ fn run_paged_dspark_turn_inner<B: PagedDsparkBackend>(
             ttft_parts_ms: None,
             decode_gap_causes: None,
             pool_grow: None,
+            prefix_match_source: prefix.prefix_match_source(),
         },
     )
 }
@@ -3836,10 +3838,11 @@ fn run_flat_dspark_turn_impl<B: FlatDsparkBackend>(
 
     let generation_stream = Stream::generation();
 
-    let mut profiler = DecodeProfiler::new_for_request(
+    let mut profiler = DecodeProfiler::new_for_turn(
         backend.profiler_label(is_delta, is_streaming),
         backend.family_name(),
         params.perf_metrics,
+        report_perf,
     );
     profiler.set_prompt_tokens(prefix.prefill_tokens.len() as u32);
     profiler.snapshot_memory_before();

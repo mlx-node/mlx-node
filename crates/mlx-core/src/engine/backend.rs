@@ -731,6 +731,11 @@ pub trait PagedPrefix {
     /// Length of the fresh suffix prefilled this turn (the vLLM cap
     /// guarantees `>= 1`).
     fn suffix_len(&self) -> usize;
+    /// Where the reused prompt prefix came from (`"warm_live"`, `"ram_state"`,
+    /// `"ssd_state"`, `"cold_cache"`, or `"none"`).
+    fn prefix_match_source(&self) -> Option<&'static str> {
+        None
+    }
 }
 
 /// Outcome of a specialized whole-turn executor

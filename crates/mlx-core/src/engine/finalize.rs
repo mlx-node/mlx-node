@@ -84,6 +84,7 @@ pub fn compute_performance_metrics(
         ttft_parts_ms: None,
         decode_gap_causes: None,
         pool_grow: None,
+        prefix_match_source: None,
     })
 }
 

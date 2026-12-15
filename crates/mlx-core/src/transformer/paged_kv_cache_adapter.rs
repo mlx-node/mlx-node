@@ -915,6 +915,7 @@ struct AttachedCachedPrefix {
     blocks: Vec<Arc<PhysicalBlock>>,
     cached_blocks: usize,
     cached_token_count: u32,
+    cold_restored_blocks: u32,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -930,9 +931,26 @@ pub struct PagedTurnPlan {
     pub continued_live_prefix: bool,
     pub allocated_blocks: u32,
     pub cached_blocks: usize,
+    pub cold_restored_blocks: u32,
     pub total_budget: u32,
     pub suffix_len: u32,
     pub reason: PagedTurnPlanReason,
+}
+
+impl PagedTurnPlan {
+    /// Where the reused prompt prefix came from: `"warm_live"`, `"cold_cache"`,
+    /// `"ram_state"`, or `"none"`.
+    pub fn prefix_match_source(&self) -> &'static str {
+        if self.cached_prefix_len == 0 {
+            "none"
+        } else if self.continued_live_prefix {
+            "warm_live"
+        } else if self.cold_restored_blocks > 0 {
+            "cold_cache"
+        } else {
+            "ram_state"
+        }
+    }
 }
 
 mod turn_admission_types {
@@ -2693,6 +2711,7 @@ impl PagedKVCacheAdapter {
                     continued_live_prefix: false,
                     allocated_blocks,
                     cached_blocks,
+                    cold_restored_blocks: 0,
                     total_budget,
                     suffix_len,
                     reason,
@@ -2703,6 +2722,7 @@ impl PagedKVCacheAdapter {
                 continued_live_prefix: false,
                 allocated_blocks: pending.reserved.len() as u32,
                 cached_blocks,
+                cold_restored_blocks: 0,
                 total_budget,
                 suffix_len,
                 reason,
@@ -2846,6 +2866,7 @@ impl PagedKVCacheAdapter {
                 continued_live_prefix: false,
                 allocated_blocks,
                 cached_blocks: restore.hot_cached_blocks + restored_block_count,
+                cold_restored_blocks: u32::try_from(restored_block_count).unwrap_or(u32::MAX),
                 total_budget: restore.total_budget,
                 suffix_len,
                 reason: restore.reason,
@@ -3405,67 +3426,75 @@ impl PagedKVCacheAdapter {
             && prompt_tokens.starts_with(self.request_tokens())
             && self.request_tokens().len() <= max_live_continue_tokens;
 
-        let (cached_prefix_len, continued_live_prefix, allocated_blocks, cached_blocks, reason) =
-            if can_continue {
-                let booked = match booking {
-                    SuffixBooking::Prompt => total_budget,
-                    SuffixBooking::HitOnly => self.request_tokens().len() as u32,
-                };
-                match self.continue_turn(prompt_tokens, booked) {
-                    Ok((prior_token_count, newly_allocated)) => (
-                        prior_token_count,
-                        true,
-                        newly_allocated,
-                        self.num_allocated_blocks(),
-                        PagedTurnPlanReason::ContinuedLivePrefix,
-                    ),
-                    Err(_) => {
-                        let _ = self.release_request();
-                        self.reset_for_new_request(seq_id)?;
-                        let prefix = self.find_cached_prefix_for_prepare(
-                            prompt_tokens,
-                            prefix_keys,
-                            cache_salt,
-                            skip_lookup,
-                            max_cache_hit_tokens,
-                            precomputed_chain,
-                        )?;
-                        let allocated = self.allocate_suffix_blocks(
-                            booking.total(total_budget, prefix.cached_token_count),
-                        )?;
-                        (
-                            prefix.cached_token_count,
-                            false,
-                            allocated,
-                            prefix.cached_blocks,
-                            PagedTurnPlanReason::ContinueFailedReset,
-                        )
-                    }
-                }
-            } else {
-                if self.block_table().is_some() {
-                    let _ = self.release_request();
-                }
-                self.reset_for_new_request(seq_id)?;
-                let prefix = self.find_cached_prefix_for_prepare(
-                    prompt_tokens,
-                    prefix_keys,
-                    cache_salt,
-                    skip_lookup,
-                    max_cache_hit_tokens,
-                    precomputed_chain,
-                )?;
-                let allocated = self.allocate_suffix_blocks(
-                    booking.total(total_budget, prefix.cached_token_count),
-                )?;
-                (
-                    prefix.cached_token_count,
-                    false,
-                    allocated,
-                    prefix.cached_blocks,
-                    PagedTurnPlanReason::FreshReset,
-                )
+        let (
+            cached_prefix_len,
+            continued_live_prefix,
+            allocated_blocks,
+            cached_blocks,
+            cold_restored_blocks,
+            reason,
+        ) = if can_continue {
+            let booked = match booking {
+                SuffixBooking::Prompt => total_budget,
+                SuffixBooking::HitOnly => self.request_tokens().len() as u32,
             };
+            match self.continue_turn(prompt_tokens, booked) {
+                Ok((prior_token_count, newly_allocated)) => (
+                    prior_token_count,
+                    true,
+                    newly_allocated,
+                    self.num_allocated_blocks(),
+                    0,
+                    PagedTurnPlanReason::ContinuedLivePrefix,
+                ),
+                Err(_) => {
+                    let _ = self.release_request();
+                    self.reset_for_new_request(seq_id)?;
+                    let prefix = self.find_cached_prefix_for_prepare(
+                        prompt_tokens,
+                        prefix_keys,
+                        cache_salt,
+                        skip_lookup,
+                        max_cache_hit_tokens,
+                        precomputed_chain,
+                    )?;
+                    let allocated = self.allocate_suffix_blocks(
+                        booking.total(total_budget, prefix.cached_token_count),
+                    )?;
+                    (
+                        prefix.cached_token_count,
+                        false,
+                        allocated,
+                        prefix.cached_blocks,
+                        prefix.cold_restored_blocks,
+                        PagedTurnPlanReason::ContinueFailedReset,
+                    )
+                }
+            }
+        } else {
+            if self.block_table().is_some() {
+                let _ = self.release_request();
+            }
+            self.reset_for_new_request(seq_id)?;
+            let prefix = self.find_cached_prefix_for_prepare(
+                prompt_tokens,
+                prefix_keys,
+                cache_salt,
+                skip_lookup,
+                max_cache_hit_tokens,
+                precomputed_chain,
+            )?;
+            let allocated = self
+                .allocate_suffix_blocks(booking.total(total_budget, prefix.cached_token_count))?;
+            (
+                prefix.cached_token_count,
+                false,
+                allocated,
+                prefix.cached_blocks,
+                prefix.cold_restored_blocks,
+                PagedTurnPlanReason::FreshReset,
+            )
+        };
 
         let suffix_len = total_budget.checked_sub(cached_prefix_len).ok_or_else(|| {
             format!(
@@ -3479,6 +3508,7 @@ impl PagedKVCacheAdapter {
             continued_live_prefix,
             allocated_blocks,
             cached_blocks,
+            cold_restored_blocks,
             total_budget,
             suffix_len,
             reason,
@@ -3702,6 +3732,7 @@ impl PagedKVCacheAdapter {
                 blocks: Vec::new(),
                 cached_blocks: 0,
                 cached_token_count: 0,
+                cold_restored_blocks: 0,
             });
         }
 
@@ -3926,6 +3957,7 @@ impl PagedKVCacheAdapter {
             blocks: returned_blocks,
             cached_blocks,
             cached_token_count: self.cached_token_count,
+            cold_restored_blocks: u32::try_from(cold_restored_blocks).unwrap_or(u32::MAX),
         })
     }
 

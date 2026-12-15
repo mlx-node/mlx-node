@@ -2734,6 +2734,9 @@ pub struct ScheduledTurn<P> {
     /// turn finishes or is dropped.
     pub(crate) turn_history_pin: Option<crate::tokenizer::turn_history::PendingPromptPin>,
     pub(crate) clock: TurnClock,
+    /// Where this turn's initial reused prompt prefix came from
+    /// (`"warm_live"`, `"ram_state"`, `"ssd_state"`, `"cold_cache"`, or `"none"`).
+    pub(crate) prefix_match_source: Option<&'static str>,
     /// The admitted render's count; a sync reply settles it.
     pub(crate) prompt_parts: Option<engine::prompt_parts::PendingPromptParts>,
     /// When this streaming lane first paused on downstream backpressure;
@@ -2815,6 +2818,7 @@ impl<P> ScheduledTurn<P> {
             draft_lane: None,
             turn_history_pin: None,
             clock: TurnClock::default(),
+            prefix_match_source: None,
             prompt_parts: None,
             stream_stalled_since: None,
         }
@@ -2829,11 +2833,11 @@ pub(crate) struct TurnClock {
     gap: GapClock,
     token_events: u64,
     seen_events: u64,
-    /// Per-turn decode-gap cause accumulator, populated only when per-request
-    /// `perf_metrics` is enabled on the turn (`None` = zero overhead).
+    /// Per-turn decode-gap cause accumulator, populated whenever
+    /// `report_performance || perf_metrics` is enabled on the turn (`None` = zero overhead).
     turn_gaps: Option<crate::profiling::TurnDecodeGapCauses>,
     /// The adapter's cumulative pool-grow totals at this turn's admission
-    /// attempt, captured only when per-request `perf_metrics` is enabled.
+    /// attempt, captured whenever `report_performance || perf_metrics` is enabled.
     /// The delta at finish includes every grow through this adapter in that
     /// window, so a concurrent lane's grow through the same adapter is
     /// included too. A grow driven through another adapter that shares the
@@ -2842,15 +2846,20 @@ pub(crate) struct TurnClock {
 }
 
 impl TurnClock {
-    pub(crate) fn with_ttft(ttft: TtftClock, perf_metrics: bool) -> Self {
+    pub(crate) fn with_ttft(ttft: TtftClock, perf_enabled: bool) -> Self {
         Self {
             ttft,
             gap: GapClock::default(),
             token_events: 0,
             seen_events: 0,
-            turn_gaps: perf_metrics.then(crate::profiling::TurnDecodeGapCauses::default),
+            turn_gaps: perf_enabled.then(crate::profiling::TurnDecodeGapCauses::default),
             pool_grow_baseline: None,
         }
+    }
+
+    /// Whether per-turn TTFT/gap accounting is enabled on this clock.
+    pub(crate) fn is_perf_enabled(&self) -> bool {
+        self.turn_gaps.is_some()
     }
 
     /// Set the pool-grow baseline captured when the turn's admission attempt
@@ -8267,28 +8276,28 @@ impl<B: HybridSchedulerBackend> HybridSchedulerState<B> {
         None
     }
 
-    /// Whether this pass has a turn with per-request `perf_metrics`: one
-    /// queued, waiting, held, running, preempted or just finished. Legacy
-    /// turns only pay for `close_pass`'s TurnClock accounting while one does;
-    /// ledger turns always account for the governor's counters.
+    /// Whether this pass has a turn requesting performance telemetry
+    /// (`report_performance || perf_metrics`): one queued, waiting, held,
+    /// running, preempted or just finished. Legacy turns only pay for
+    /// `close_pass`'s TurnClock accounting while one does; ledger turns always
+    /// account for the governor's counters.
     fn has_perf_capture(&self, finished: &[Turn<B>], preempted: Option<&Turn<B>>) -> bool {
-        self.pending
-            .iter()
-            .any(|queued| queued.as_chat().is_some_and(ChatCmd::requests_perf_metrics))
-            || self
-                .prepared_waiting
-                .as_ref()
-                .is_some_and(|prepared| prepared.admitted.params.perf_metrics)
-            || self
-                .held
+        self.pending.iter().any(|queued| {
+            queued
+                .as_chat()
+                .is_some_and(ChatCmd::requests_perf_reporting)
+        }) || self.prepared_waiting.as_ref().is_some_and(|prepared| {
+            prepared.admitted.params.report_performance || prepared.admitted.params.perf_metrics
+        }) || self.held.iter().any(|prepared| {
+            prepared.admitted.params.report_performance || prepared.admitted.params.perf_metrics
+        }) || self
+            .scheduler
+            .turns()
+            .any(|turn| turn.payload.clock.is_perf_enabled())
+            || finished
                 .iter()
-                .any(|prepared| prepared.admitted.params.perf_metrics)
-            || self
-                .scheduler
-                .turns()
-                .any(|turn| turn.payload.params.perf_metrics)
-            || finished.iter().any(|turn| turn.payload.params.perf_metrics)
-            || preempted.is_some_and(|turn| turn.payload.params.perf_metrics)
+                .any(|turn| turn.payload.clock.is_perf_enabled())
+            || preempted.is_some_and(|turn| turn.payload.clock.is_perf_enabled())
     }
 
     /// Splash `Engine::holds` at the end of a drive pass: the pass's time
@@ -10648,12 +10657,14 @@ impl<B: HybridSchedulerBackend> HybridSchedulerState<B> {
         // counters once before this turn's first memory/prefix admission
         // attempt can grow the pool, and preserve that baseline on
         // `PreparedTurn` across deferred retries so growth triggered on an
-        // earlier attempt is never lost. With `perf_metrics` off this reads
-        // nothing. Every lane that grows through this adapter advances these
-        // counters, so a concurrent lane's grow through it while this turn is
-        // admitted and running is included in the turn's delta; a grow driven
-        // through a different adapter sharing the `LayerKVPool` is not.
-        if prepared.admitted.params.perf_metrics && prepared.pool_grow_baseline.is_none() {
+        // earlier attempt is never lost. With performance reporting off this
+        // reads nothing. Every lane that grows through this adapter advances
+        // these counters, so a concurrent lane's grow through it while this
+        // turn is admitted and running is included in the turn's delta; a grow
+        // driven through a different adapter sharing the `LayerKVPool` is not.
+        if (prepared.admitted.params.report_performance || prepared.admitted.params.perf_metrics)
+            && prepared.pool_grow_baseline.is_none()
+        {
             prepared.pool_grow_baseline = self
                 .inner
                 .paged_adapter()
@@ -11022,11 +11033,13 @@ impl<B: HybridSchedulerBackend> HybridSchedulerState<B> {
             .saturating_add(restore.as_ref().map_or(0, B::restore_reserved_blocks));
         let is_streaming = response.sink().is_some();
         let generation_stream = Stream::generation();
-        let mut profiler = DecodeProfiler::new_for_request(
+        let report_perf = admitted.params.report_performance || admitted.params.perf_metrics;
+        let mut profiler = DecodeProfiler::new_for_turn(
             self.inner
                 .profiler_label(admitted.plan.is_delta, is_streaming),
             self.inner.family_name(),
             admitted.params.perf_metrics,
+            report_perf,
         );
         profiler.set_prompt_tokens(
             self.inner
@@ -11036,15 +11049,15 @@ impl<B: HybridSchedulerBackend> HybridSchedulerState<B> {
         // On the ledger a request's TTFT runs from its arrival (Splash counts
         // from submission).
         let is_ledger = self.judge_policy() == JudgePolicy::Ledger;
-        let generation_start = (admitted.params.report_performance || admitted.params.perf_metrics)
-            .then(|| {
-                if is_ledger {
-                    enqueued_at
-                } else {
-                    Instant::now()
-                }
-            });
-        let clock_perf_metrics = admitted.params.perf_metrics;
+        let generation_start = report_perf.then(|| {
+            if is_ledger {
+                enqueued_at
+            } else {
+                Instant::now()
+            }
+        });
+        let clock_perf_metrics = report_perf;
+        let prefix_match_source = prefix.prefix_match_source();
         let reuse_cache = admitted.plan.is_delta || admitted.params.reuse_cache;
         let extra_eos_ids = admitted.params.extra_eos_ids.clone();
         #[cfg(any(test, feature = "test-hooks"))]
@@ -11124,6 +11137,7 @@ impl<B: HybridSchedulerBackend> HybridSchedulerState<B> {
             turn_history_pin: admitted.turn_history_pin,
             clock: TurnClock::with_ttft(ttft, clock_perf_metrics)
                 .with_pool_grow_baseline(pool_grow_baseline),
+            prefix_match_source,
             prompt_parts,
             stream_stalled_since: None,
         };
@@ -11488,6 +11502,8 @@ impl<B: HybridSchedulerBackend> HybridSchedulerState<B> {
         turn.block_materialized_blocks = restored.materialized_blocks;
         if let Some(replay) = turn.payload.preemption_replay.as_mut() {
             replay.cached_prefix = turn.num_computed_tokens;
+        } else {
+            turn.payload.prefix_match_source = restored.prefix.prefix_match_source();
         }
         turn.payload.prefix = restored.prefix;
         turn.payload
@@ -12204,8 +12220,10 @@ impl<B: HybridSchedulerBackend> HybridSchedulerState<B> {
                 return;
             }
         }
+        let report_perf =
+            turn.payload.params.report_performance || turn.payload.params.perf_metrics;
         let (ttft_parts_ms, decode_gap_causes) = turn.payload.clock.perf_snapshot();
-        let pool_grow = if turn.payload.params.perf_metrics {
+        let pool_grow = if report_perf {
             self.inner.paged_adapter().and_then(|adapter| {
                 turn.payload
                     .clock
@@ -12250,6 +12268,7 @@ impl<B: HybridSchedulerBackend> HybridSchedulerState<B> {
                 ttft_parts_ms,
                 decode_gap_causes,
                 pool_grow,
+                prefix_match_source: turn.payload.prefix_match_source,
             },
         );
         self.inner.release_scheduled_speculation(turn.seq_id);
@@ -14336,5 +14355,26 @@ mod turn_clock_perf_tests {
                 .expect("activate error reply")
                 .is_err()
         );
+    }
+
+    #[test]
+    fn report_performance_without_perf_metrics_enables_turn_clock_and_has_perf_capture() {
+        let (backend, _io) = PerfMockBackend::new();
+        let mut state = HybridSchedulerState::scratch(backend).expect("scheduler");
+        let (mut prepared, _rx) = make_prepared_turn(&state, 1, false);
+        prepared.admitted.params.report_performance = true;
+        prepared.admitted.params.perf_metrics = false;
+        let turn = match state.admit_prepared_inner(prepared) {
+            AdmitPreparedOutcome::Admitted(turn) => *turn,
+            _ => panic!("expected turn to admit"),
+        };
+        assert!(turn.payload.clock.is_perf_enabled());
+        if std::env::var("MLX_PROFILE_DECODE").is_err()
+            && !crate::profiling::is_active()
+            && !tracing::enabled!(target: "mlx_core::inference", tracing::Level::INFO)
+        {
+            assert!(!turn.payload.profiler.is_enabled());
+        }
+        assert!(state.has_perf_capture(&[], Some(&turn)));
     }
 }

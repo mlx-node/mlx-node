@@ -129,8 +129,9 @@ impl ChatCmd {
         }
     }
 
-    /// Whether this command's turn asks for per-request `perf_metrics`.
-    pub(crate) fn requests_perf_metrics(&self) -> bool {
+    /// Whether this command's turn asks for per-request performance telemetry
+    /// (`reportPerformance: true` or `perfMetrics: true`).
+    pub(crate) fn requests_perf_reporting(&self) -> bool {
         let config = match self {
             Self::SessionStart { config, .. }
             | Self::SessionContinue { config, .. }
@@ -140,7 +141,7 @@ impl ChatCmd {
             | Self::StreamSessionContinueTool { config, .. } => config,
             Self::ResetCaches { .. } | Self::ReleaseCacheOwner { .. } => return false,
         };
-        config.perf_metrics.unwrap_or(false)
+        config.report_performance.unwrap_or(false) || config.perf_metrics.unwrap_or(false)
     }
 }
 

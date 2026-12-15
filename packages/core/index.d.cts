@@ -5591,6 +5591,8 @@ export interface ItlStall {
   tokenIndex: number;
   /** Inter-token latency in milliseconds. */
   ms: number;
+  /** Milliseconds elapsed from the first emitted token to this stalled token's completion. */
+  offsetMs?: number;
 }
 
 /** Per-request inter-token latency (ITL) summary statistics (in milliseconds). */
@@ -6361,24 +6363,30 @@ export interface PerformanceMetrics {
   profilePhases?: Array<PhaseProfile>;
   /**
    * Optional per-request inter-token latency distribution and stall summary.
-   * Present when per-request `perfMetrics: true` and at least 2 tokens were emitted.
+   * Present when `reportPerformance: true` or `perfMetrics: true` and at
+   * least 2 tokens were emitted.
    */
   itlMs?: ItlStats;
   /**
    * Optional per-turn scheduler TTFT attribution (ms). Present on scheduled
-   * turns when per-request `perfMetrics: true`.
+   * turns when `reportPerformance: true` or `perfMetrics: true`.
    */
   ttftPartsMs?: TurnTtftPartsMs;
   /**
    * Optional per-turn scheduler decode-gap cause counters. Present on
-   * scheduled turns when per-request `perfMetrics: true`.
+   * scheduled turns when `reportPerformance: true` or `perfMetrics: true`.
    */
   decodeGapCauses?: TurnDecodeGapCauses;
   /**
    * Optional per-turn paged-KV pool-grow timing. Present on scheduled
-   * paged turns when per-request `perfMetrics: true`.
+   * paged turns when `reportPerformance: true` or `perfMetrics: true`.
    */
   poolGrow?: PoolGrowStats;
+  /**
+   * Where the reused prompt prefix came from: "warm_live", "ram_state",
+   * "ssd_state", "cold_cache", or "none".
+   */
+  prefixMatchSource?: string;
 }
 
 export interface PhaseProfile {
@@ -6550,7 +6558,8 @@ export interface PrivacyToken {
 
 /**
  * Read-only snapshot of OS-level process footprint (`proc_pid_rusage`),
- * host swap usage (`vm.swapusage`), memorystatus level, and `iogpu.wired_limit_mb`.
+ * host VM memory counters, swap usage (`vm.swapusage`), memorystatus level,
+ * `iogpu.wired_limit_mb`, and macOS thermal / low-power state.
  */
 export declare function processMemoryStats(): ProcessMemoryStats;
 
@@ -6574,6 +6583,16 @@ export interface ProcessMemoryStats {
   memorystatusLevel?: number;
   /** Host `iogpu.wired_limit_mb` in bytes when > 0 (`None` when unset/0/off macOS). */
   iogpuWiredLimit?: number;
+  /** Host available memory (free + clean file cache) in bytes (`None` if unreadable). */
+  hostAvailableBytes?: number;
+  /** Host wired memory in bytes (`None` if unreadable). */
+  hostWiredBytes?: number;
+  /** Host VM compressor pool physical bytes (`None` if unreadable). */
+  hostCompressorBytes?: number;
+  /** macOS `NSProcessInfo.thermalState` (`"nominal"`, `"fair"`, `"serious"`, `"critical"`), or `None` off macOS. */
+  thermalState?: string;
+  /** macOS `NSProcessInfo.isLowPowerModeEnabled`, or `None` off macOS. */
+  lowPowerMode?: boolean;
 }
 
 export interface ProfilingSession {
@@ -7763,6 +7782,8 @@ export interface RuntimeCapabilities {
   cudaSmMinor?: number;
   /** Linked MLX C++ library version string (e.g. `"0.33.0"`), if available. */
   mlxVersion?: string;
+  /** Short lowercase git commit SHA compiled into the native addon, if available. */
+  gitSha?: string;
 }
 
 /**

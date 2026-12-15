@@ -1531,3 +1531,62 @@ fn prune_skips_historical_rescan_until_removal_epoch_advances() {
     );
     assert!(inner.prefix_states.counters.dropped_kv > 0);
 }
+
+#[test]
+fn prefix_match_source_tracks_none_warm_live_ram_state_and_ssd_state() {
+    use super::prefix_disk_tests::{Root, on_disk, settle};
+
+    let _host = memory::scoped_fixture_host();
+    let root = Root::new();
+    let mut inner = on_disk(reuse_inner(), &root);
+
+    // 1. Fresh turn -> "none"
+    let a = prompt(100, 11);
+    inner.activate_paged_seq(1).unwrap();
+    let p_fresh = inner.prime_prefix_state(&a, true, GRID, &[], 0).unwrap();
+    assert_eq!(p_fresh.effective_cached_prefix_len(), 0);
+    assert_eq!(p_fresh.prefix_match_source(), Some("none"));
+    let _ = inner
+        .paged_prefill(&a[p_fresh.effective_cached_prefix_len()..], &p_fresh, gpu())
+        .unwrap();
+    finish(&mut inner);
+
+    // 2. Warm live continuation extending the same history -> "warm_live"
+    let mut a_cont = a.clone();
+    a_cont.extend(prompt(8, 12));
+    inner.activate_paged_seq(1).unwrap();
+    let p_warm = inner
+        .prime_prefix_state(&a_cont, true, GRID, &[], 0)
+        .unwrap();
+    assert_eq!(p_warm.effective_cached_prefix_len(), a.len());
+    assert_eq!(p_warm.prefix_match_source(), Some("warm_live"));
+    let _ = inner
+        .paged_prefill(
+            &a_cont[p_warm.effective_cached_prefix_len()..],
+            &p_warm,
+            gpu(),
+        )
+        .unwrap();
+    finish(&mut inner);
+
+    // 3. Forked follow-up hitting published RAM state -> "ram_state"
+    let b = fork(&a, 98, 110, 13);
+    inner.activate_paged_seq(1).unwrap();
+    let p_ram = inner.prime_prefix_state(&b, true, GRID, &[], 0).unwrap();
+    assert_eq!(p_ram.effective_cached_prefix_len(), 96);
+    assert_eq!(p_ram.prefix_match_source(), Some("ram_state"));
+    let _ = inner
+        .paged_prefill(&b[p_ram.effective_cached_prefix_len()..], &p_ram, gpu())
+        .unwrap();
+    finish(&mut inner);
+
+    // Flush states to SSD, drop model, reopen on the same persistent root -> "ssd_state"
+    settle(&mut inner);
+    drop(inner);
+
+    let mut reopened = on_disk(reuse_inner(), &root);
+    reopened.activate_paged_seq(1).unwrap();
+    let p_ssd = reopened.prime_prefix_state(&b, true, GRID, &[], 0).unwrap();
+    assert_eq!(p_ssd.effective_cached_prefix_len(), 96);
+    assert_eq!(p_ssd.prefix_match_source(), Some("ssd_state"));
+}

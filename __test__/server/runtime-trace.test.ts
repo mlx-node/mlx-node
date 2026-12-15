@@ -14,6 +14,10 @@ import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it } from 'vite-plus/test';
 
 import {
+  ALLOWLISTED_PERF_ENV_FLAGS,
+  collectAllowlistedEnvFlags,
+  ENV_FLAGS_MAX_BYTES,
+  gitShaOf,
   RUNTIME_FILE_MAX_BYTES,
   RUNTIME_GOV_FILE_MAX_BYTES,
   RuntimeTrace,
@@ -452,5 +456,112 @@ describe('RuntimeTrace', () => {
     expect(samples).toHaveLength(2);
     expect(samples.map((s) => s.startedAt)).toEqual([sink2StartedAt, sink3StartedAt]);
     expect(records.filter((r) => r.k === 'sched')).toHaveLength(2);
+  });
+
+  it('validates gitSha and allowlisted envFlags while rejecting secrets, paths, and oversize maps', async () => {
+    for (const good of ['abcdef1', '0123456789abcdef', 'a'.repeat(40)]) {
+      expect(gitShaOf(good)).toBe(good);
+    }
+    for (const bad of [
+      '',
+      'abc123',
+      'a'.repeat(41),
+      'ABCDEF1',
+      'abcdefg',
+      ' abcdef1',
+      'abcdef1\n',
+      '../abc1234',
+      1234567,
+      null,
+      undefined,
+    ]) {
+      expect(gitShaOf(bad)).toBeUndefined();
+    }
+
+    const parsed = collectAllowlistedEnvFlags({
+      MLX_SERVER_AUTH_TOKEN: 'super-secret-token',
+      MLX_LOG_DIR: '/Users/alice/private/logs',
+      HOME: '/Users/alice',
+      MLX_QWEN4_PAGED: '1',
+      MLX_SERVE_FORCE_SERIAL: '0',
+      MLX_ENABLE_TF32: 'true',
+      MLX_PROFILE_DECODE: 'off',
+      MLX_PIPELINE_COUNTER: 'ON',
+      MLX_QWEN4_PREFILL_CHUNK: '4096',
+      MLX_SCHED_WATERMARK_FRACTION: '0.75',
+      MLX_QWEN4_KV_FORMAT: 'int8',
+      MLX_MTP_ADAPTIVE_DEPTH_MODE: 'adaptive_v2.1-beta',
+      // Unsafe / malformed values on allowlisted keys must be dropped.
+      MLX_QWEN4_MAX_LANES: '/etc/passwd',
+      MLX_QWEN4_TREE: 'has spaces',
+      MLX_QWEN4_GPU_TREE: 'a'.repeat(33),
+      MLX_QWEN4_SSD_KV: '..',
+      MLX_QWEN4_CUDA_FAST: 'foo=bar',
+      MLX_SCHED_MAX_NUM_SEQS: '   ',
+    });
+    expect(parsed).toEqual({
+      MLX_ENABLE_TF32: true,
+      MLX_MTP_ADAPTIVE_DEPTH_MODE: 'adaptive_v2.1-beta',
+      MLX_PIPELINE_COUNTER: true,
+      MLX_PROFILE_DECODE: false,
+      MLX_QWEN4_KV_FORMAT: 'int8',
+      MLX_QWEN4_PAGED: true,
+      MLX_QWEN4_PREFILL_CHUNK: 4096,
+      MLX_SCHED_WATERMARK_FRACTION: 0.75,
+      MLX_SERVE_FORCE_SERIAL: false,
+    });
+    expect(Object.keys(parsed!)).toEqual(Object.keys(parsed!).sort());
+
+    // Size cap: filling every allowlisted env var with 32-char strings stays <= ENV_FLAGS_MAX_BYTES in sorted order.
+    const crowded: Record<string, string> = {};
+    for (const key of ALLOWLISTED_PERF_ENV_FLAGS) crowded[key] = 'v'.repeat(32);
+    const capped = collectAllowlistedEnvFlags(crowded)!;
+    const serializedBytes = Buffer.byteLength(JSON.stringify(capped), 'utf8');
+    expect(serializedBytes).toBeLessThanOrEqual(ENV_FLAGS_MAX_BYTES);
+    expect(Object.keys(capped).length).toBeGreaterThan(0);
+    expect(Object.keys(capped).length).toBeLessThan(ALLOWLISTED_PERF_ENV_FLAGS.length);
+    expect(Object.keys(capped)).toEqual([...ALLOWLISTED_PERF_ENV_FLAGS].sort().slice(0, Object.keys(capped).length));
+
+    // RuntimeTrace itself sanitizes proc.gitSha / proc.envFlags and persists host VM & thermal sample fields.
+    const trace = new RuntimeTrace({
+      dir,
+      proc: {
+        ...PROC,
+        gitSha: 'deadbeef01',
+        envFlags: {
+          MLX_QWEN4_KV_FORMAT: 'bf16',
+          MLX_SERVER_AUTH_TOKEN: 'must-not-land',
+          MLX_LOG_DIR: '/secret/logs',
+        } as Record<string, string | number | boolean>,
+      },
+    });
+    trace.append(
+      sample(DAY1, {
+        hostAvailableBytes: 24_000_000_000,
+        hostWiredBytes: 12_000_000_000,
+        hostCompressorBytes: 1_500_000_000,
+        thermalState: 'fair',
+        lowPowerMode: false,
+      }),
+    );
+    await trace.close();
+
+    const raw = readFileSync(trace.fileFor(DAY1), 'utf8');
+    expect(raw).not.toContain('must-not-land');
+    expect(raw).not.toContain('/secret/logs');
+    const [procRec, sampleRec] = readRecords(trace.fileFor(DAY1));
+    expect(procRec).toMatchObject({
+      k: 'proc',
+      gitSha: 'deadbeef01',
+      envFlags: { MLX_QWEN4_KV_FORMAT: 'bf16' },
+    });
+    expect(sampleRec).toMatchObject({
+      k: 'sample',
+      hostAvailableBytes: 24_000_000_000,
+      hostWiredBytes: 12_000_000_000,
+      hostCompressorBytes: 1_500_000_000,
+      thermalState: 'fair',
+      lowPowerMode: false,
+    });
   });
 });
