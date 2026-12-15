@@ -1793,21 +1793,23 @@ impl<C: PrefixCodec> PrefixDisk<C> {
         }
         slot.plan.wake_at = at;
         slot.idle_woke = None;
-        if at.is_some() {
-            slot.plan.epoch = slot.plan.epoch.wrapping_add(1);
-        }
         drop(slot);
         self.parker.wake.notify_all();
     }
 
-    /// Whether no disk work is queued, in flight or owed: no state point to
-    /// write, no state write in flight, no chain copy queued, and no cursor
-    /// still owing blocks or draft segments.
+    /// Whether no disk work is queued, in flight or owed: no state write in
+    /// flight, no chain copy queued, and (while the tier is copying) no state
+    /// point waiting to write and no cursor still owing blocks or draft
+    /// segments.
     pub(crate) fn quiescent(&self) -> bool {
         if !self.closer.tier.is_open() || self.has_read_waiters() {
             return false;
         }
-        if !self.points.is_empty() || self.lane.pending.is_some() || !self.owed.is_empty() {
+        let copying = self.copying();
+        if self.lane.pending.is_some()
+            || !self.owed.is_empty()
+            || (copying && self.lane.staging.is_some() && !self.points.is_empty())
+        {
             return false;
         }
         // Copies queued to the parker (or popped and being offered) are
@@ -1816,11 +1818,7 @@ impl<C: PrefixCodec> PrefixDisk<C> {
         if self.telemetry.owed.load(Ordering::Acquire) != 0 {
             return false;
         }
-        if self.cursors.values().any(|cursor| {
-            !cursor.broken
-                && (cursor.blocks < (cursor.registered / C::BLOCK_ROWS).min(cursor.cold.len())
-                    || cursor.segments < cursor.pending.len())
-        }) {
+        if copying && self.cursors.keys().any(|&seq| self.owes(seq)) {
             return false;
         }
         let slot = self.parker.lock();
@@ -3665,12 +3663,18 @@ mod tests {
         }
     }
 
-    fn open_unit_disk(dir: &std::path::Path, ns: &str) -> PrefixDisk<DummyCodec> {
+    fn open_unit_disk_with_persistence(
+        dir: &std::path::Path,
+        ns: &str,
+        persistent: bool,
+    ) -> PrefixDisk<DummyCodec> {
+        let temp_root = dir.join("tmp");
+        std::fs::create_dir_all(&temp_root).unwrap();
         let opts = DiskTierOptions {
             cache_disk: CacheDisk::Bytes(64 << 20),
-            persistent: true,
+            persistent,
             cache_dir: Some(dir.join("cache")),
-            temp_root: Some(dir.join("tmp")),
+            temp_root: Some(temp_root),
         };
         let fp = ColdCacheFingerprint::from_components([ns.as_bytes()]);
         let tier = open_disk_tier(
@@ -3692,6 +3696,10 @@ mod tests {
         disk
     }
 
+    fn open_unit_disk(dir: &std::path::Path, ns: &str) -> PrefixDisk<DummyCodec> {
+        open_unit_disk_with_persistence(dir, ns, true)
+    }
+
     #[test]
     fn try_alloc_zeroed_handles_impossible_and_small_sizes() {
         assert!(try_alloc_zeroed(usize::MAX).is_none());
@@ -3711,6 +3719,86 @@ mod tests {
         rx.recv_timeout(Duration::from_secs(2))
             .expect("the parker must wake the idle model thread at wake_at");
         disk.set_wake_at(None);
+    }
+
+    #[test]
+    fn set_wake_at_does_not_bump_plan_epoch() {
+        let dir = temp_dir("wake-at-epoch");
+        let disk = open_unit_disk(&dir, "0123456789abcdef0123456789abcdef");
+        let (tx, rx) = std::sync::mpsc::channel();
+        disk.closer().upgrade().unwrap().set_wake(Arc::new(move || {
+            let _ = tx.send(());
+        }));
+        let epoch_before = disk.plan_epoch();
+
+        disk.set_wake_at(Some(Instant::now() + Duration::from_millis(40)));
+        assert_eq!(
+            disk.plan_epoch(),
+            epoch_before,
+            "arming an idle wake_at must not bump plan.epoch"
+        );
+        rx.recv_timeout(Duration::from_secs(2))
+            .expect("the parker must still wake at wake_at without a plan.epoch bump");
+
+        disk.set_wake_at(None);
+        assert_eq!(
+            disk.plan_epoch(),
+            epoch_before,
+            "clearing wake_at must not bump plan.epoch"
+        );
+    }
+
+    #[test]
+    fn temporary_tier_with_parked_point_and_no_pressure_is_quiescent() {
+        let dir = temp_dir("temp-quiescent");
+        let mut disk =
+            open_unit_disk_with_persistence(&dir, "0123456789abcdef0123456789abcdef", false);
+        assert!(!disk.persistent);
+        assert!(!disk.copying());
+        assert!(disk.quiescent());
+
+        let mut store = HybridStateStore::new(DummyCodec::BLOCK_ROWS as u32);
+        let tokens = [1u32, 2, 3, 4];
+        let id = store
+            .insert(
+                Lineage {
+                    tokens: &tokens,
+                    extra_keys: &[],
+                    salt: 0,
+                },
+                DummyState(16),
+                StateClass::Ordinary,
+            )
+            .unwrap()
+            .id;
+
+        // Register a cursor with uncopied blocks and park a state point while
+        // the temporary tier has no memory pressure (`!copying()`).
+        disk.start_inner(1, &tokens, &[Vec::new()], &[1], 0, DummyCodec::BLOCK_ROWS);
+        disk.published_with_head_inner(&store, 1, tokens.len(), None, Some(id), false);
+        let mut blocks = FixedBlocks {
+            bytes_per_block: 32,
+        };
+        disk.step_now_inner(&mut store, &mut blocks);
+
+        assert!(
+            !disk.points.is_empty(),
+            "point stays parked while !copying()"
+        );
+        assert!(disk.owes(1), "cursor stays uncopied while !copying()");
+        assert!(
+            disk.quiescent(),
+            "temporary tier without memory pressure must report quiescent despite parked work"
+        );
+
+        // Once memory pressure opens a demand window (`copying() == true`),
+        // the parked point and owing cursor become active work.
+        disk.drops(1);
+        assert!(disk.copying());
+        assert!(
+            !disk.quiescent(),
+            "temporary tier under memory pressure must not report quiescent with parked work"
+        );
     }
 
     #[test]

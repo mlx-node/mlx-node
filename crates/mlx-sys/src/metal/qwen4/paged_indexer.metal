@@ -110,8 +110,8 @@ inline ulong index_block_row_off(
 }
 
 // ============================================================================
-// 1. Apple10+ NAX Score Kernels (`qwen4_paged_indexer_score_nax` [m8] and
-//    versioned `qwen4_paged_indexer_score_nax_m16` [m16])
+// 1. Apple10+ NAX Score Kernels (`qwen4_paged_indexer_score_nax[_qres]` [m8]
+//    and versioned `qwen4_paged_indexer_score_nax_m16[_qres]` [m16])
 //    Grid: (ceil(tile_rows / kMaxRows), grid_y, 1), TG: (256, 1, 1)
 //    Q-in-X / K-in-Y grid layout shares the same K block slice across adjacent
 //    X threadgroups in L2/SLC.
@@ -183,11 +183,12 @@ __attribute__((always_inline)) inline void qwen4_paged_indexer_score_nax_impl(
   if ((p.emit_scores == 0u && max_nb <= p.topk) || max_nb == 0u) {
     return;
   }
-  const uint grid_stride = max(1u, p.tile_stride);
   // Each threadgroup walks a contiguous range of 32-block tiles. Keeping the
   // ranges contiguous preserves score/K locality across adjacent tiles and
-  // keeps the per-TG prefetch next to the tile it just consumed.
+  // keeps the per-TG prefetch next to the tile it just consumed. When a legacy
+  // caller leaves `tile_stride == 0`, default to one tile per TG (`total_tiles`).
   const uint total_tiles = (max_nb + kIdxScoreBlocks - 1u) / kIdxScoreBlocks;
+  const uint grid_stride = (p.tile_stride == 0u) ? total_tiles : p.tile_stride;
   const uint tiles_per_tg = (total_tiles + grid_stride - 1u) / grid_stride;
   const uint tile_begin = group.y * tiles_per_tg;
   const uint tile_end = min(total_tiles, tile_begin + tiles_per_tg);
@@ -443,6 +444,42 @@ __attribute__((always_inline)) inline void qwen4_paged_indexer_score_nax_impl(
 }
 
 [[kernel, max_total_threads_per_threadgroup(256)]] void qwen4_paged_indexer_score_nax_m16(
+    const device bfloat* iq_rot [[buffer(0)]],       // [all_rows, 4, 128]
+    const device bfloat* plane [[buffer(1)]],        // [num_pages, index_rows_per_page, 128]
+    const device int* block_tables [[buffer(2)]],    // [num_lanes, max_pages_per_lane]
+    const device int* row_to_lane [[buffer(3)]],     // [all_rows]
+    const device int* nb_per_row [[buffer(4)]],      // [all_rows]
+    device float* scores [[buffer(5)]],              // [tile_rows, score_stride]
+    constant PagedIndexerParams& p [[buffer(6)]],
+    uint2 group [[threadgroup_position_in_grid]],
+    uint tid [[thread_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]],
+    uint sg [[simdgroup_index_in_threadgroup]]) {
+  threadgroup IndexerScoreTile tile;
+  qwen4_paged_indexer_score_nax_impl<16u>(
+      iq_rot, plane, block_tables, row_to_lane, nb_per_row, scores, p, tile,
+      group, tid, lane, sg);
+}
+
+[[kernel, max_total_threads_per_threadgroup(256)]] void qwen4_paged_indexer_score_nax_qres(
+    const device bfloat* iq_rot [[buffer(0)]],       // [all_rows, 4, 128]
+    const device bfloat* plane [[buffer(1)]],        // [num_pages, index_rows_per_page, 128]
+    const device int* block_tables [[buffer(2)]],    // [num_lanes, max_pages_per_lane]
+    const device int* row_to_lane [[buffer(3)]],     // [all_rows]
+    const device int* nb_per_row [[buffer(4)]],      // [all_rows]
+    device float* scores [[buffer(5)]],              // [tile_rows, score_stride]
+    constant PagedIndexerParams& p [[buffer(6)]],
+    uint2 group [[threadgroup_position_in_grid]],
+    uint tid [[thread_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]],
+    uint sg [[simdgroup_index_in_threadgroup]]) {
+  threadgroup IndexerScoreTile tile;
+  qwen4_paged_indexer_score_nax_impl<8u>(
+      iq_rot, plane, block_tables, row_to_lane, nb_per_row, scores, p, tile,
+      group, tid, lane, sg);
+}
+
+[[kernel, max_total_threads_per_threadgroup(256)]] void qwen4_paged_indexer_score_nax_m16_qres(
     const device bfloat* iq_rot [[buffer(0)]],       // [all_rows, 4, 128]
     const device bfloat* plane [[buffer(1)]],        // [num_pages, index_rows_per_page, 128]
     const device int* block_tables [[buffer(2)]],    // [num_lanes, max_pages_per_lane]

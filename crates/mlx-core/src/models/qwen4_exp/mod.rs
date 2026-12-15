@@ -1370,7 +1370,7 @@ pub struct Qwen4ExpResidencyInfo {
     /// proposed and the verify took the anchor alone. The speculative cycle
     /// counts (`mtpCycles`) leave these out.
     pub draft_one_row_cycles: f64,
-    /// Decode steps since load that ran the rows of 2-4 scheduled turns in
+    /// Decode steps since load that ran the rows of 2..=8 scheduled turns in
     /// one pass (the lane step); a turn decoding alone adds none.
     pub lane_steps: f64,
     /// Scheduled DFlash2 verify-tree cycles since load, by tree path, with
@@ -1392,6 +1392,7 @@ pub struct Qwen4ExpResidencyInfo {
     pub tree_multi_propose_micros: f64,
     pub tree_multi_verify_micros: f64,
     pub tree_multi_commit_micros: f64,
+    pub tree_multi_accepted: f64,
     /// Multi-lane tree entries that had to drain a previous deferred tree
     /// commit before proposing, and the wall time those waits took.
     pub tree_commit_wait_calls: f64,
@@ -1399,9 +1400,9 @@ pub struct Qwen4ExpResidencyInfo {
     /// Synchronous PLE layer calls inside the multi-lane tree pass.
     pub tree_ple_calls: f64,
     pub tree_ple_micros: f64,
-    /// Multi-lane verify split by wave lane count 2/3/4: cycles, verify rows,
-    /// verify wall time, and accepted draft tokens. These sum into the
-    /// aggregate multi-lane fields above.
+    /// Multi-lane verify split by wave lane count 2/3/4/5+ (wide): cycles,
+    /// verify rows, verify wall time, and accepted draft tokens. These sum into
+    /// the aggregate multi-lane fields above, including `treeMultiAccepted`.
     pub tree_multi2_cycles: f64,
     pub tree_multi2_nodes: f64,
     pub tree_multi2_verify_micros: f64,
@@ -1414,6 +1415,10 @@ pub struct Qwen4ExpResidencyInfo {
     pub tree_multi4_nodes: f64,
     pub tree_multi4_verify_micros: f64,
     pub tree_multi4_accepted: f64,
+    pub tree_multi_wide_cycles: f64,
+    pub tree_multi_wide_nodes: f64,
+    pub tree_multi_wide_verify_micros: f64,
+    pub tree_multi_wide_accepted: f64,
     /// Multi-lane tree verify split a second way: the verify forward call
     /// (graph build plus final eval) and the final eval alone. The remainder
     /// of `tree_multi_verify_micros` is outer readback/sync.
@@ -2832,6 +2837,7 @@ impl Qwen4ExpModel {
                 as f64,
             tree_multi_verify_micros: live.tree_multi_verify_micros.load(Ordering::Relaxed) as f64,
             tree_multi_commit_micros: live.tree_multi_commit_micros.load(Ordering::Relaxed) as f64,
+            tree_multi_accepted: live.tree_multi_accepted.load(Ordering::Relaxed) as f64,
             tree_commit_wait_calls: live.tree_commit_wait_calls.load(Ordering::Relaxed) as f64,
             tree_commit_wait_micros: live.tree_commit_wait_micros.load(Ordering::Relaxed) as f64,
             tree_ple_calls: live.tree_ple_calls.load(Ordering::Relaxed) as f64,
@@ -2851,6 +2857,12 @@ impl Qwen4ExpModel {
             tree_multi4_verify_micros: live.tree_multi4_verify_micros.load(Ordering::Relaxed)
                 as f64,
             tree_multi4_accepted: live.tree_multi4_accepted.load(Ordering::Relaxed) as f64,
+            tree_multi_wide_cycles: live.tree_multi_wide_cycles.load(Ordering::Relaxed) as f64,
+            tree_multi_wide_nodes: live.tree_multi_wide_nodes.load(Ordering::Relaxed) as f64,
+            tree_multi_wide_verify_micros: live
+                .tree_multi_wide_verify_micros
+                .load(Ordering::Relaxed) as f64,
+            tree_multi_wide_accepted: live.tree_multi_wide_accepted.load(Ordering::Relaxed) as f64,
             tree_multi_verify_forward_micros: live
                 .tree_multi_verify_forward_micros
                 .load(Ordering::Relaxed) as f64,

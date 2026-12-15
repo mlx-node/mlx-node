@@ -1201,7 +1201,7 @@ async function runSessionNonStreaming(
   await resetPreservingNativeCacheForWarmReuse(session);
   const preflightStartedAt = Date.now();
   const constrainedConfig = await session.preflightContextCapacity(messages, config);
-  const preflightMs = Date.now() - preflightStartedAt;
+  const preflightMs = Math.max(0, Date.now() - preflightStartedAt);
   const turnMeta = (config as TracedChatConfig).turnMeta;
   if (turnMeta !== undefined) turnMeta.preflightMs = preflightMs;
   if (resetNativeCache) {
@@ -1271,7 +1271,7 @@ async function runSessionStreaming(
   await resetPreservingNativeCacheForWarmReuse(session);
   const preflightStartedAt = Date.now();
   const constrainedConfig = await session.preflightContextCapacity(messages, config);
-  const preflightMs = Date.now() - preflightStartedAt;
+  const preflightMs = Math.max(0, Date.now() - preflightStartedAt);
   const turnMeta = (config as TracedChatConfig).turnMeta;
   if (turnMeta !== undefined) turnMeta.preflightMs = preflightMs;
   if (resetNativeCache) {

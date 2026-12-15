@@ -1463,6 +1463,87 @@ fn multi_lane_tree_metal_five_to_eight_lane_greedy_parity() {
             cres.iter().all(Result::is_ok),
             "L={num_lanes} commit results must all succeed"
         );
+        let expected_accepted: usize = outs.iter().map(|o| o.tree.accepted_nodes.len()).sum();
+        let live = &inner.decoder.weights.live;
+        assert_eq!(
+            live.tree_multi_cycles
+                .load(std::sync::atomic::Ordering::Relaxed),
+            1,
+            "L={num_lanes} tree_multi_cycles"
+        );
+        assert_eq!(
+            live.tree_multi_lanes
+                .load(std::sync::atomic::Ordering::Relaxed),
+            num_lanes as u64,
+            "L={num_lanes} tree_multi_lanes"
+        );
+        assert_eq!(
+            live.tree_multi_nodes
+                .load(std::sync::atomic::Ordering::Relaxed),
+            total_rows as u64,
+            "L={num_lanes} tree_multi_nodes"
+        );
+        assert_eq!(
+            live.tree_multi_accepted
+                .load(std::sync::atomic::Ordering::Relaxed),
+            expected_accepted as u64,
+            "L={num_lanes} tree_multi_accepted"
+        );
+        assert_eq!(
+            live.tree_multi_wide_cycles
+                .load(std::sync::atomic::Ordering::Relaxed),
+            1,
+            "L={num_lanes} tree_multi_wide_cycles"
+        );
+        assert_eq!(
+            live.tree_multi_wide_nodes
+                .load(std::sync::atomic::Ordering::Relaxed),
+            total_rows as u64,
+            "L={num_lanes} tree_multi_wide_nodes"
+        );
+        assert_eq!(
+            live.tree_multi_wide_accepted
+                .load(std::sync::atomic::Ordering::Relaxed),
+            expected_accepted as u64,
+            "L={num_lanes} tree_multi_wide_accepted"
+        );
+        assert_eq!(
+            live.tree_multi_wide_verify_micros
+                .load(std::sync::atomic::Ordering::Relaxed),
+            live.tree_multi_verify_micros
+                .load(std::sync::atomic::Ordering::Relaxed),
+            "L={num_lanes} wide verify micros must match aggregate for a single wide wave"
+        );
+        assert_eq!(
+            live.tree_multi2_cycles
+                .load(std::sync::atomic::Ordering::Relaxed),
+            0
+        );
+        assert_eq!(
+            live.tree_multi3_cycles
+                .load(std::sync::atomic::Ordering::Relaxed),
+            0
+        );
+        assert_eq!(
+            live.tree_multi4_cycles
+                .load(std::sync::atomic::Ordering::Relaxed),
+            0
+        );
+        assert_eq!(
+            live.tree_multi2_accepted
+                .load(std::sync::atomic::Ordering::Relaxed),
+            0
+        );
+        assert_eq!(
+            live.tree_multi3_accepted
+                .load(std::sync::atomic::Ordering::Relaxed),
+            0
+        );
+        assert_eq!(
+            live.tree_multi4_accepted
+                .load(std::sync::atomic::Ordering::Relaxed),
+            0
+        );
 
         for l in 0..num_lanes {
             let emitted = &outs[l].tree.emitted_tokens;
@@ -2462,9 +2543,7 @@ fn metal_int8_decode_prefix_promotes_to_ssd_survives_idle_and_restart() {
         .unwrap()
     };
     let identity = "decode-prefix-ssd";
-    let mut next_prompt: Option<Vec<u32>> = None;
-
-    {
+    let next_prompt: Vec<u32> = {
         let (mut inner, _) = make_metal_tree_inner(&gguf_path, KvFormat::Int8, true);
         inner.open_prefix_disk(&options, Some(identity), None);
         assert!(inner.disk.is_some());
@@ -2564,12 +2643,11 @@ fn metal_int8_decode_prefix_promotes_to_ssd_survives_idle_and_restart() {
         prompt_out.extend_from_slice(&tokens);
         prompt_out.push((anchor + 5) % vocab as u32);
         prompt_out.push((anchor + 6) % vocab as u32);
-        next_prompt = Some(prompt_out);
-    }
+        prompt_out
+    };
 
     // A fresh model over the same persistent namespace restores the promoted
     // generated-token state from SSD.
-    let next_prompt = next_prompt.unwrap();
     let mut restarted = make_metal_tree_inner(&gguf_path, KvFormat::Int8, true).0;
     let deadline = Instant::now() + Duration::from_secs(20);
     loop {
@@ -4159,6 +4237,353 @@ fn multi_lane_tree_metal_ple_only_epoch_and_solo_peer_isolation() {
             max_diff < 5e-2,
             "healthy solo seq 3 AR parity max_diff={max_diff}"
         );
+    }
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// `pass_invariant_text_keys_enabled()` is load-invariant: toggling
+/// `exclusive_turn` or activating a peer row with `media_digests` must not
+/// flip prefix key computation, so scheduled and exclusive text turns share
+/// the same pass-invariant prefix keys.
+#[test]
+fn pass_invariant_text_keys_stable_across_exclusive_and_media_rows() {
+    use mlx_core::engine::hybrid_scheduler::{ScheduledVerifyCommit, ScheduledVerifyRow};
+
+    if !mlx_core::accelerator::host_has_metal()
+        || !mlx_core::engine::persistence::compiled_forward_backend_available()
+    {
+        return;
+    }
+    let _host = memory::scoped_fixture_host();
+    let dir =
+        std::env::temp_dir().join(format!("mlx-qwen4-pass-inv-keys-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let gguf_path = dir.join("pass-inv-keys.gguf");
+    write_metal_tree_test_gguf(&gguf_path);
+
+    let (mut inner, _) = make_metal_tree_inner(&gguf_path, KvFormat::Int8, true);
+    assert!(
+        !inner.metal_single_pass_prefix_enabled(),
+        "tiny tree fixture exercises pass_invariant_text_keys via metal_int8_decode_prefix_capable"
+    );
+    assert!(inner.pass_invariant_text_keys_enabled());
+
+    inner.exclusive_turn = true;
+    assert!(
+        inner.pass_invariant_text_keys_enabled(),
+        "exclusive_turn must not flip pass_invariant_text_keys_enabled"
+    );
+    inner.exclusive_turn = false;
+
+    inner.decoder.media_digests.push([1, 2, 3, 4]);
+    assert!(
+        inner.pass_invariant_text_keys_enabled(),
+        "active-row media_digests must not flip pass_invariant_text_keys_enabled"
+    );
+    inner.decoder.media_digests.clear();
+
+    // Publish a promoted depth-32 prefix under a scheduled turn, then verify
+    // an exclusive turn restores it with matching pass-invariant keys while
+    // staying gated off from creating decode tracks.
+    let vocab = inner.decoder.config.vocab_size;
+    let prompt: Vec<u32> = (0..30).map(|i| ((i * 7 + 3) % vocab) as u32).collect();
+    inner.scheduled_turn_opened(1);
+    inner.activate_paged_seq(1).unwrap();
+    let prefix = inner.prime_prefix_state(&prompt, true, 32, &[], 0).unwrap();
+    let logits = f32_vec(
+        &inner
+            .paged_prefill(&prompt, &prefix, Stream::default(DeviceType::Gpu))
+            .unwrap(),
+    );
+    let anchor = argmax_u32(&logits);
+    let tokens = vec![
+        anchor,
+        (anchor + 1) % vocab as u32,
+        (anchor + 2) % vocab as u32,
+    ];
+    let first_position = inner.decoder.history.len() as u32;
+    inner
+        .verify_mtp(&[ScheduledVerifyRow {
+            seq_id: 1,
+            first_position,
+            tokens: tokens.clone(),
+            speculative: true,
+        }])
+        .unwrap();
+    inner
+        .commit_mtp(&[ScheduledVerifyCommit { seq_id: 1, keep: 3 }])
+        .unwrap()
+        .remove(0)
+        .unwrap();
+    inner.scheduled_turn_closed(1);
+    inner.finalize_paged_turn(true, 0);
+
+    let mut next_prompt = prompt.clone();
+    next_prompt.extend_from_slice(&tokens);
+    next_prompt.push((anchor + 5) % vocab as u32);
+    inner.exclusive_turn = true;
+    inner.activate_paged_seq(2).unwrap();
+    let excl_prefix = inner
+        .prime_prefix_state(&next_prompt, true, 32, &[], 0)
+        .unwrap();
+    assert_eq!(
+        excl_prefix.effective_cached_prefix_len(),
+        32,
+        "exclusive turn must restore the pass-invariant depth-32 prefix cached by a scheduled turn"
+    );
+    assert!(
+        !inner.prefix_states.decode_tracks.contains_key(&2),
+        "exclusive turn must remain gated off from decode tracks"
+    );
+    inner.exclusive_turn = false;
+    inner
+        .decoder
+        .weights
+        .live
+        .promotions
+        .fetch_add(1, std::sync::atomic::Ordering::Release);
+    assert!(
+        !inner.pass_invariant_text_keys_enabled(),
+        "promoted store must disable metal_int8_decode_prefix_capable"
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Fault injection on Metal verify-tree decode checkpoints: a GPU sync fault
+/// while confirming a boundary-crossing multi-lane or solo tree commit must
+/// return `Err`, quarantine owning sequences, and publish neither a checkpoint
+/// in `prefix_states.store` nor blocks in `BlockAllocator`.
+#[test]
+fn metal_int8_decode_prefix_tree_commit_fault_does_not_publish_checkpoint() {
+    use mlx_core::engine::hybrid_scheduler::ScheduledSoloTreeVerifyRequest;
+    use mlx_core::models::qwen3_5::gdn_checkpoint_store::compute_paged_prefix_block_hashes;
+
+    if !mlx_core::accelerator::host_has_metal()
+        || !mlx_core::engine::persistence::compiled_forward_backend_available()
+    {
+        return;
+    }
+    let _host = memory::scoped_fixture_host();
+    let dir = std::env::temp_dir().join(format!(
+        "mlx-qwen4-decode-ckpt-fault-{}",
+        uuid::Uuid::new_v4()
+    ));
+    std::fs::create_dir_all(&dir).unwrap();
+    let gguf_path = dir.join("decode-ckpt-fault.gguf");
+    write_metal_tree_test_gguf(&gguf_path);
+
+    // Case 1: Multi-lane Metal verify-tree boundary commit GPU sync fault.
+    {
+        let (mut inner, full_depth) = make_metal_tree_inner(&gguf_path, KvFormat::Int8, true);
+        let vocab = inner.decoder.config.vocab_size;
+        let prompts: [Vec<u32>; 2] = [
+            (0..31).map(|i| ((i * 5 + 1) % vocab) as u32).collect(),
+            (0..5).map(|i| ((i * 11 + 3) % vocab) as u32).collect(),
+        ];
+        let mut histories = prompts.to_vec();
+        let mut anchors = Vec::new();
+        for (idx, prompt) in prompts.iter().enumerate() {
+            let seq = (idx + 1) as u32;
+            inner.scheduled_turn_opened(seq);
+            assert!(inner.begin_scheduled_speculation(seq, 0).unwrap());
+            inner.activate_paged_seq(seq).unwrap();
+            let prefix = inner.prime_prefix_state(prompt, true, 32, &[], 0).unwrap();
+            let logits = f32_vec(
+                &inner
+                    .paged_prefill(prompt, &prefix, Stream::default(DeviceType::Gpu))
+                    .unwrap(),
+            );
+            let anchor = argmax_u32(&logits);
+            anchors.push(anchor);
+            histories[idx].push(anchor);
+        }
+        let params = make_chat_params(0.0, full_depth, false);
+        let mut rngs = [
+            rand::rngs::StdRng::seed_from_u64(0xFA17_0001),
+            rand::rngs::StdRng::seed_from_u64(0xFA17_0002),
+        ];
+        let [r0, r1] = &mut rngs;
+        let mut reqs = vec![
+            ScheduledMultiLaneTreeLaneRequest {
+                seq_id: 1,
+                anchor: anchors[0],
+                first_position: (histories[0].len() - 1) as u32,
+                max_nodes: 8,
+                max_depth: full_depth,
+                speculative: true,
+                token_history: &histories[0],
+                params: &params,
+                suppressed_open_token: None,
+                stop_tokens: &[],
+                rng: Some(r0),
+            },
+            ScheduledMultiLaneTreeLaneRequest {
+                seq_id: 2,
+                anchor: anchors[1],
+                first_position: (histories[1].len() - 1) as u32,
+                max_nodes: 8,
+                max_depth: full_depth,
+                speculative: true,
+                token_history: &histories[1],
+                params: &params,
+                suppressed_open_token: None,
+                stop_tokens: &[],
+                rng: Some(r1),
+            },
+        ];
+        let outs: Vec<_> = inner
+            .try_verify_scheduled_multi_lane_tree(&mut reqs)
+            .unwrap()
+            .expect("Int8 DFlash2 fixture must admit a two-lane Metal tree")
+            .into_iter()
+            .map(Result::unwrap)
+            .collect();
+        let tree_tokens = inner
+            .pending_multi_lane_tree_tokens_for_test(1)
+            .expect("multi-lane lane 1 tree is open");
+        assert!(tree_tokens.len() >= 2);
+        let keep_lane1 = [0usize, 1usize];
+        let emitted_lane1 = [tree_tokens[0], tree_tokens[1]];
+        let expected_32 = [prompts[0].as_slice(), &tree_tokens[..1]].concat();
+        let expected_chain =
+            compute_paged_prefix_block_hashes(&expected_32, 32, 32, &[Vec::new()], 0).unwrap();
+        let commits = [
+            ScheduledMultiLaneTreeCommit {
+                seq_id: 1,
+                keep_nodes: &keep_lane1,
+                is_contiguous_prefix: true,
+                emitted_tokens: &emitted_lane1,
+            },
+            ScheduledMultiLaneTreeCommit {
+                seq_id: 2,
+                keep_nodes: &outs[1].tree.accepted_nodes,
+                is_contiguous_prefix: outs[1].tree.is_contiguous_prefix,
+                emitted_tokens: &outs[1].tree.emitted_tokens,
+            },
+        ];
+        let err = {
+            let _fail_sync = mlx_core::array::fail_native_call_at(
+                "qwen4::prefix::multi_lane_tree_checkpoint::sync",
+                "injected_multi_lane_ckpt_sync_fault",
+            );
+            inner
+                .commit_scheduled_multi_lane_verify_tree(&commits)
+                .expect_err("multi-lane checkpoint GPU sync fault must fail commit")
+        };
+        assert!(
+            err.reason.contains("injected_multi_lane_ckpt_sync_fault"),
+            "unexpected error: {err}"
+        );
+        assert!(
+            inner.prefix_states.store.entries().all(|e| e.depth() != 32),
+            "faulted multi-lane commit must not publish depth-32 checkpoint"
+        );
+        assert_eq!(
+            inner.prefix_states.counters.refused_register, 0,
+            "GPU sync fault must not be swallowed into refused_register"
+        );
+        assert_eq!(
+            inner
+                .decoder
+                .paged
+                .as_ref()
+                .unwrap()
+                .prefix_cached_len(&expected_chain),
+            0,
+            "faulted multi-lane commit must not register blocks in BlockAllocator"
+        );
+        assert!(
+            inner.decoder.check_tree_commit_failed(1).is_err(),
+            "lane 1 must be quarantined"
+        );
+        assert!(
+            inner.decoder.check_tree_commit_failed(2).is_err(),
+            "lane 2 must be quarantined"
+        );
+        assert!(!inner.decoder.has_pending_tree_commit());
+    }
+
+    // Case 2: Solo Metal verify-tree boundary commit GPU sync fault.
+    {
+        let (mut inner, full_depth) = make_metal_tree_inner(&gguf_path, KvFormat::Int8, true);
+        inner.scheduled_turn_opened(1);
+        assert!(inner.begin_scheduled_speculation(1, 0).unwrap());
+        let vocab = inner.decoder.config.vocab_size;
+        let prompt: Vec<u32> = (0..31).map(|i| ((i * 7 + 2) % vocab) as u32).collect();
+        inner.activate_paged_seq(1).unwrap();
+        let prefix = inner.prime_prefix_state(&prompt, true, 32, &[], 0).unwrap();
+        let logits = f32_vec(
+            &inner
+                .paged_prefill(&prompt, &prefix, Stream::default(DeviceType::Gpu))
+                .unwrap(),
+        );
+        let anchor = argmax_u32(&logits);
+        let mut history = prompt.clone();
+        history.push(anchor);
+        let params = make_chat_params(0.0, full_depth, false);
+        let mut rng = rand::rngs::StdRng::seed_from_u64(0xFA17_0003);
+        let _ = inner
+            .try_verify_scheduled_solo_tree(ScheduledSoloTreeVerifyRequest {
+                seq_id: 1,
+                anchor,
+                first_position: prompt.len() as u32,
+                max_nodes: 8,
+                max_depth: full_depth,
+                token_history: &history,
+                params: &params,
+                suppressed_open_token: None,
+                stop_tokens: &[],
+                rng: &mut rng,
+            })
+            .unwrap()
+            .expect("Int8 DFlash2 fixture must admit a solo Metal tree");
+        let tree_tokens = inner
+            .open_solo_tree_tokens_for_test(1)
+            .expect("verified Metal solo tree is open");
+        assert!(tree_tokens.len() >= 2);
+        let keep_nodes = [0usize, 1usize];
+        let emitted = [tree_tokens[0], tree_tokens[1]];
+        let expected_32 = [prompt.as_slice(), &tree_tokens[..1]].concat();
+        let expected_chain =
+            compute_paged_prefix_block_hashes(&expected_32, 32, 32, &[Vec::new()], 0).unwrap();
+        let err = {
+            let _fail_sync = mlx_core::array::fail_native_call_at(
+                "qwen4::prefix::solo_tree_checkpoint::sync",
+                "injected_solo_ckpt_sync_fault",
+            );
+            inner
+                .commit_scheduled_solo_verify_tree(1, &keep_nodes, true, &emitted)
+                .expect_err("solo checkpoint GPU sync fault must fail commit")
+        };
+        assert!(
+            err.reason.contains("injected_solo_ckpt_sync_fault"),
+            "unexpected error: {err}"
+        );
+        assert!(
+            inner.prefix_states.store.entries().all(|e| e.depth() != 32),
+            "faulted solo commit must not publish depth-32 checkpoint"
+        );
+        assert_eq!(
+            inner.prefix_states.counters.refused_register, 0,
+            "GPU sync fault must not be swallowed into refused_register"
+        );
+        assert_eq!(
+            inner
+                .decoder
+                .paged
+                .as_ref()
+                .unwrap()
+                .prefix_cached_len(&expected_chain),
+            0,
+            "faulted solo commit must not register blocks in BlockAllocator"
+        );
+        assert!(
+            inner.decoder.check_tree_commit_failed(1).is_err(),
+            "solo seq 1 must be quarantined"
+        );
+        assert!(!inner.decoder.has_pending_tree_commit());
     }
 
     let _ = std::fs::remove_dir_all(&dir);

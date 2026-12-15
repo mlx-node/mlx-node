@@ -1550,7 +1550,7 @@ impl Decoder {
             if super::super::cuda_qwen4_fast_enabled() {
                 MxArray::async_eval_arrays_with_context(&refs, "qwen4::prefix::mtp_checkpoint")?;
             } else {
-                MxArray::eval_arrays_with_context(&refs, "qwen4::prefix::mtp_checkpoint")?;
+                MxArray::flush_graph_barrier_with_context(&refs, "qwen4::prefix::mtp_checkpoint")?;
             }
         }
         Ok(Some(cell))
@@ -1681,6 +1681,9 @@ impl Decoder {
                         }
                     }
                     GdnVerifyTape::Fallback { after, .. } => {
+                        if !contiguous {
+                            return Ok(None);
+                        }
                         let (conv, recurrent) = after.get(keep - 1).ok_or_else(|| {
                             Error::from_reason(
                                 "Qwen4 Metal tree checkpoint missing GDN fallback row",

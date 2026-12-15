@@ -18,7 +18,7 @@ export interface DashboardDb {
  * rather than migrated in place. The index is disposable and repopulated from
  * JSONL on boot, so a rebuild never loses source-of-truth data.
  */
-export const SCHEMA_VERSION = 18;
+export const SCHEMA_VERSION = 19;
 
 const DDL = `
 CREATE TABLE IF NOT EXISTS traces (
@@ -42,6 +42,8 @@ CREATE TABLE IF NOT EXISTS traces (
   stream INTEGER,
   dispatch TEXT,
   ttft_ms REAL,
+  native_first_token_ms REAL,
+  start_to_first_token_ms REAL,
   prefill_ms REAL,
   prefill_tokens INTEGER,
   decode_tps REAL,
@@ -55,6 +57,8 @@ CREATE TABLE IF NOT EXISTS traces (
   load_wait_ms REAL,
   resolve_ms REAL,
   pre_dispatch_ms REAL,
+  preflight_ms REAL,
+  server_prep_ms REAL,
   wait_ms REAL,
   slot_ms REAL,
   slot_reason TEXT,

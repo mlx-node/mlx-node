@@ -7413,6 +7413,7 @@ export interface Qwen4ExpResidencyInfo {
   treeMultiProposeMicros: number;
   treeMultiVerifyMicros: number;
   treeMultiCommitMicros: number;
+  treeMultiAccepted: number;
   /**
    * Multi-lane tree entries that had to drain a previous deferred tree
    * commit before proposing, and the wall time those waits took.
@@ -7423,9 +7424,9 @@ export interface Qwen4ExpResidencyInfo {
   treePleCalls: number;
   treePleMicros: number;
   /**
-   * Multi-lane verify split by wave lane count 2/3/4: cycles, verify rows,
-   * verify wall time, and accepted draft tokens. These sum into the
-   * aggregate multi-lane fields above.
+   * Multi-lane verify split by wave lane count 2/3/4/5+ (wide): cycles,
+   * verify rows, verify wall time, and accepted draft tokens. These sum into
+   * the aggregate multi-lane fields above, including `treeMultiAccepted`.
    */
   treeMulti2Cycles: number;
   treeMulti2Nodes: number;
@@ -7439,6 +7440,10 @@ export interface Qwen4ExpResidencyInfo {
   treeMulti4Nodes: number;
   treeMulti4VerifyMicros: number;
   treeMulti4Accepted: number;
+  treeMultiWideCycles: number;
+  treeMultiWideNodes: number;
+  treeMultiWideVerifyMicros: number;
+  treeMultiWideAccepted: number;
   /**
    * Multi-lane tree verify split a second way: the verify forward call
    * (graph build plus final eval) and the final eval alone. The remainder

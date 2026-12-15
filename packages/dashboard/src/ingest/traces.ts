@@ -110,6 +110,7 @@ export const RESIDENCY_DELTA_FIELDS = [
   'treeMultiProposeMicros',
   'treeMultiVerifyMicros',
   'treeMultiCommitMicros',
+  'treeMultiAccepted',
   'treeCommitWaitCalls',
   'treeCommitWaitMicros',
   'treePleCalls',
@@ -126,6 +127,10 @@ export const RESIDENCY_DELTA_FIELDS = [
   'treeMulti4Nodes',
   'treeMulti4VerifyMicros',
   'treeMulti4Accepted',
+  'treeMultiWideCycles',
+  'treeMultiWideNodes',
+  'treeMultiWideVerifyMicros',
+  'treeMultiWideAccepted',
   'treeMultiVerifyForwardMicros',
   'treeMultiVerifyEvalMicros',
 ] as const;
@@ -583,6 +588,18 @@ export function pickPerfDetail(raw: Record<string, unknown>): Record<string, unk
     out.turnGovDelta = turnGovDelta;
     hasAny = true;
   }
+  for (const key of ['prevPromptTokens', 'prevCachedTokens', 'prefixReuseLostTokens'] as const) {
+    const val = countOrUndefined(raw[key]);
+    if (val !== undefined) {
+      out[key] = val;
+      hasAny = true;
+    }
+  }
+  const prevTurnGapMs = nonNegOrUndefined(raw.prevTurnGapMs);
+  if (prevTurnGapMs !== undefined) {
+    out.prevTurnGapMs = prevTurnGapMs;
+    hasAny = true;
+  }
   return hasAny ? out : null;
 }
 
@@ -658,6 +675,8 @@ function traceRow(trace: ParsedTrace, sourceFile: string): typeof traces.$inferI
     stream: boolToInt(trace.stream),
     dispatch: enumOrNull(trace.dispatch, DISPATCHES),
     ttftMs: numOrNull(trace.ttftMs),
+    nativeFirstTokenMs: nonNegOrNull(trace.nativeFirstTokenMs),
+    startToFirstTokenMs: nonNegOrNull(trace.startToFirstTokenMs),
     prefillMs: measured?.ms ?? null,
     prefillTokens: measured?.tokens ?? null,
     decodeTps: numOrNull(trace.decodeTps),
@@ -671,6 +690,8 @@ function traceRow(trace: ParsedTrace, sourceFile: string): typeof traces.$inferI
     loadWaitMs: numOrNull(trace.loadWaitMs),
     resolveMs: numOrNull(trace.resolveMs),
     preDispatchMs: numOrNull(trace.preDispatchMs),
+    preflightMs: nonNegOrNull(trace.preflightMs),
+    serverPrepMs: nonNegOrNull(trace.serverPrepMs),
     waitMs: numOrNull(trace.waitMs),
     slotMs: numOrNull(trace.slotMs),
     slotReason: enumOrNull(trace.slotReason, SLOT_REASONS),

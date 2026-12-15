@@ -56,6 +56,7 @@ import { canonicalCacheRoot, COLD_TIER_STATE_FAMILIES } from '@mlx-node/lm/cold-
 
 import { contextSizesDir, writeContextSizes } from './context-sizes.js';
 import {
+  CLIENT_CALLS,
   clientSessionId,
   enumOf,
   MetricsTrace,
@@ -76,7 +77,13 @@ import {
   type TurnGovDeltaRecord,
   type TurnMemRecord,
 } from './metrics-trace.js';
-import { readPipelineStats, readResidency, type PipelineStats, type TurnProgressSnapshot } from './native-progress.js';
+import {
+  readPipelineStats,
+  readResidency,
+  type PipelineStats,
+  type ResidencySnapshot,
+  type TurnProgressSnapshot,
+} from './native-progress.js';
 import { reasoningOutcomeOf, type NativeReasoningOutcome } from './native-thinking.js';
 import type { PerfMetricsRegistry } from './perf-metrics-registry.js';
 import { resolveServerTuningForUsage, type MeasuredPrefill } from './timing.js';
@@ -579,6 +586,23 @@ export interface TurnWatermarks {
 /** Process-wide default: every `TurnTraceModel` in the serve process shares it. */
 const SHARED_WATERMARKS: TurnWatermarks = { cold: {}, sidecar: {}, governor: {} };
 
+/** Maximum distinct `(clientSession, clientCall)` prompt-reuse baselines retained in memory. */
+export const MAX_PROMPT_REUSE_SESSIONS = 1024;
+/** Maximum age of a retained prompt-reuse baseline (24 hours). */
+export const PROMPT_REUSE_TTL_MS = 24 * 60 * 60 * 1000;
+
+interface PromptReuseEntry {
+  promptTokens: number;
+  cachedTokens: number;
+  endMs: number;
+}
+
+function promptReuseKey(clientSession: unknown, clientCall: unknown): string | undefined {
+  const session = clientSessionId(clientSession);
+  const call = enumOf(clientCall, CLIENT_CALLS);
+  return session !== undefined && call !== undefined ? `${session}\u0000${call}` : undefined;
+}
+
 /**
  * Per-turn recording context. `null` when the trace sink is disabled — the
  * wrapper then costs one check per call, no snapshots at all.
@@ -623,6 +647,8 @@ interface TurnContext {
   beginGovFull: TurnGovDeltaRecord | null;
   /** Allowlisted effective inference configuration captured at turn begin. */
   turnConfig: TurnConfigRecord | undefined;
+  /** Pre-turn prompt-reuse baseline snapshotted in `beginTurn()` so overlapping turns cannot corrupt it. */
+  previousPrompt: PromptReuseEntry | undefined;
 }
 
 /**
@@ -747,10 +773,7 @@ export class TurnTraceModel implements SessionCapableModel {
    * perf-metrics turn can compare against it even if the prior turn had the
    * switch off.
    */
-  private readonly lastPromptBySession = new Map<
-    string,
-    { promptTokens: number; cachedTokens: number; endMs: number }
-  >();
+  private readonly lastPromptBySession = new Map<string, PromptReuseEntry>();
 
   // Optional members installed verbatim on this instance in the constructor
   // when — and only when — the inner model defines them. `declare` so the
@@ -918,6 +941,18 @@ export class TurnTraceModel implements SessionCapableModel {
       traced?.perfMetrics === true ||
       (traced?.clientSession !== undefined && this.deps.perfMetrics?.isEnabled(traced.clientSession) === true);
     const startMs = this.now();
+    let previousPrompt: PromptReuseEntry | undefined;
+    const reuseKey = promptReuseKey(traced?.clientSession, traced?.clientCall);
+    if (reuseKey !== undefined) {
+      const existing = this.lastPromptBySession.get(reuseKey);
+      if (existing !== undefined) {
+        if (startMs - existing.endMs > PROMPT_REUSE_TTL_MS) {
+          this.lastPromptBySession.delete(reuseKey);
+        } else {
+          previousPrompt = existing;
+        }
+      }
+    }
     const ctx: TurnContext = {
       traceId: randomUUID(),
       sessionId: typeof config?.cacheOwnerId === 'string' ? config.cacheOwnerId : undefined,
@@ -950,7 +985,8 @@ export class TurnTraceModel implements SessionCapableModel {
       perfMetrics,
       beginProcMem: perfMetrics ? this.readProcessMemory() : null,
       beginGovFull: perfMetrics ? this.readFullGovernorCounters() : null,
-      turnConfig: this.buildTurnConfig(config),
+      turnConfig: this.buildTurnConfig(config, residency),
+      previousPrompt,
     };
     (marks.live ??= new Set()).add(ctx);
     (coldMarks.liveCold ??= new Set()).add(ctx);
@@ -1069,7 +1105,10 @@ export class TurnTraceModel implements SessionCapableModel {
     }
   }
 
-  private buildTurnConfig(config: ChatConfig | null | undefined): TurnConfigRecord | undefined {
+  private buildTurnConfig(
+    config: ChatConfig | null | undefined,
+    residency: ResidencySnapshot | null,
+  ): TurnConfigRecord | undefined {
     const out: TurnConfigRecord = {};
     let hasAny = false;
     const kvFormat = this.deps.kvFormat;
@@ -1125,7 +1164,6 @@ export class TurnTraceModel implements SessionCapableModel {
       out.modelFormat = this.deps.identity.format;
       hasAny = true;
     }
-    const residency = readResidency(this.inner);
     if (residency?.prefillChunkTokens !== undefined) {
       out.nativePrefillChunk = residency.prefillChunkTokens;
       hasAny = true;
@@ -1238,23 +1276,35 @@ export class TurnTraceModel implements SessionCapableModel {
    * opt-in `/perf-metrics` turns.
    */
   private attachPromptReuse(ctx: TurnContext, rec: MetricsTraceInput): void {
-    if (ctx.clientSession === undefined) return;
+    const key = promptReuseKey(ctx.clientSession, ctx.clientCall);
+    if (key === undefined) return;
     const prompt = nonNegInt(rec.promptTokens);
     if (prompt === undefined) return;
     const cached = nonNegInt(rec.cachedTokens) ?? 0;
-    const key = `${ctx.clientSession}\u0000${ctx.clientCall ?? ''}`;
-    const previous = this.lastPromptBySession.get(key);
+    const previous = ctx.previousPrompt;
     if (ctx.perfMetrics && previous !== undefined) {
       rec.prevPromptTokens = previous.promptTokens;
       rec.prevCachedTokens = previous.cachedTokens;
       rec.prevTurnGapMs = Math.max(0, ctx.startMs - previous.endMs);
       rec.prefixReuseLostTokens = Math.max(0, Math.min(previous.promptTokens, prompt) - cached);
     }
+    for (const [entryKey, entry] of this.lastPromptBySession) {
+      if (rec.ts - entry.endMs > PROMPT_REUSE_TTL_MS) {
+        this.lastPromptBySession.delete(entryKey);
+      }
+    }
+    // Refresh insertion order so recently active sessions are evicted last.
+    this.lastPromptBySession.delete(key);
     this.lastPromptBySession.set(key, {
       promptTokens: prompt,
       cachedTokens: cached,
       endMs: rec.ts,
     });
+    while (this.lastPromptBySession.size > MAX_PROMPT_REUSE_SESSIONS) {
+      const oldest = this.lastPromptBySession.keys().next().value;
+      if (oldest === undefined) break;
+      this.lastPromptBySession.delete(oldest);
+    }
   }
 
   /** The fields every outcome shares: identity, timing, counts, overlap, memory, phase timers, pipelines. */
@@ -1317,7 +1367,7 @@ export class TurnTraceModel implements SessionCapableModel {
       rec.prepareMs = snap.prepareMs;
       rec.setupMs = snap.setupMs;
       rec.decodeElapsedMs = snap.decodeElapsedMs;
-      if (snap.firstTokenMs !== undefined) {
+      if (typeof snap.firstTokenMs === 'number' && Number.isFinite(snap.firstTokenMs) && snap.firstTokenMs >= 0) {
         rec.nativeFirstTokenMs = snap.firstTokenMs;
         if (sinceHandler !== undefined) {
           rec.startToFirstTokenMs = sinceHandler + snap.firstTokenMs;
@@ -1813,6 +1863,7 @@ export class TurnTraceModel implements SessionCapableModel {
   }
 
   resetCaches(): void | Promise<void> {
+    this.lastPromptBySession.clear();
     return this.inner.resetCaches();
   }
 }

@@ -737,6 +737,12 @@ impl PagedBackend for Inner {
             self.decoder.clear_gather_block_cache();
             self.reset_draft_lane(seq);
         }
+        if let Some(adapter) = self.decoder.paged.as_ref() {
+            self.decoder
+                .weights
+                .live
+                .sync_prefix_cache_evictions(adapter.prefix_cache_evictions());
+        }
     }
     fn save_paged_history(&mut self, _: &[u32], _: &[u32], _: bool, reuse: bool) -> Result<()> {
         // The scalar decoder consumes only forwarded tokens, including on a
@@ -3680,16 +3686,32 @@ impl Inner {
             disk.set_wake_at(None);
             return false;
         }
-        if !disk.quiescent()
-            || !disk.drain_writer(std::time::Duration::from_millis(50))
-            || self
-                .decoder
-                .paged
-                .as_ref()
-                .is_some_and(|adapter| !adapter.pending_pool_write_arrays_for_eval().is_empty())
-        {
+        if !disk.quiescent() || !disk.drain_writer(std::time::Duration::from_millis(50)) {
             disk.set_wake_at(Some(now + std::time::Duration::from_millis(250)));
             return false;
+        }
+        if self
+            .decoder
+            .paged
+            .as_ref()
+            .is_some_and(|adapter| !adapter.pending_pool_write_arrays_for_eval().is_empty())
+        {
+            let eval_ok = self
+                .decoder
+                .paged
+                .as_mut()
+                .is_none_or(|adapter| adapter.eval_pending_pool_writes().is_ok());
+            if !eval_ok
+                || self
+                    .decoder
+                    .paged
+                    .as_ref()
+                    .is_some_and(|adapter| !adapter.pending_pool_write_arrays_for_eval().is_empty())
+            {
+                self.prefix_states.clear_idle();
+                disk.set_wake_at(None);
+                return false;
+            }
         }
         let plan = self
             .prefix_states
@@ -4568,23 +4590,25 @@ impl Inner {
             && !self.has_mtp
     }
 
-    /// Whether the Metal INT8 decode-prefix checkpoints are active.
-    ///
-    /// This is the direct Metal counterpart of the Design B rolling decode
-    /// checkpoint path. It is intentionally text/DFlash2-only, requires an
-    /// intact paged direct store, uses pass-invariant token block keys (the
-    /// target block keys must match a future prompt that contains the
-    /// generated tokens). Ineligible loads keep the prompt-only reuse path.
-    fn metal_int8_decode_prefix_enabled(&self) -> bool {
+    /// Whether the loaded model is structurally eligible for Metal INT8
+    /// decode-prefix checkpoints (load-invariant: independent of per-turn
+    /// `exclusive_turn` and active-row media metadata so prefix block keys
+    /// stay consistent across concurrent, exclusive, and media turns).
+    fn metal_int8_decode_prefix_capable(&self) -> bool {
         crate::accelerator::host_has_metal()
             && self.decoder.paged.is_some()
             && self.decoder.weights.plan.direct
             && !self.decoder.weights.plan.partial_direct_gate
+            && self
+                .decoder
+                .weights
+                .live
+                .promotions
+                .load(std::sync::atomic::Ordering::Acquire)
+                == 0
+            && self.decoder.host_prefill_scratch.is_none()
             && !self.has_mtp
             && self.draft.is_some()
-            && !self.exclusive_turn
-            && self.decoder.media_digests.is_empty()
-            && !self.decoder.has_media_rope()
             && matches!(
                 self.decoder.config.kv_format,
                 crate::transformer::KvFormat::Int8
@@ -4596,6 +4620,20 @@ impl Inner {
                 .is_multiple_of(prefix_state::BLOCK_ROWS)
             && self.decoder.config.indexer_compress_ratio > 0
             && prefix_state::BLOCK_ROWS.is_multiple_of(self.decoder.config.indexer_compress_ratio)
+    }
+
+    /// Whether the Metal INT8 decode-prefix checkpoints are active.
+    ///
+    /// This is the direct Metal counterpart of the Design B rolling decode
+    /// checkpoint path. It is intentionally text/DFlash2-only, requires an
+    /// intact paged direct store, uses pass-invariant token block keys (the
+    /// target block keys must match a future prompt that contains the
+    /// generated tokens). Ineligible loads keep the prompt-only reuse path.
+    fn metal_int8_decode_prefix_enabled(&self) -> bool {
+        self.metal_int8_decode_prefix_capable()
+            && !self.exclusive_turn
+            && self.decoder.media_digests.is_empty()
+            && !self.decoder.has_media_rope()
     }
 
     /// Union of the CUDA Design B gate and the Metal INT8 decode-prefix gate.
@@ -4685,10 +4723,10 @@ impl Inner {
         self.metal_single_pass_prefix_enabled() || self.cuda_single_pass_prefix_enabled()
     }
 
-    fn pass_invariant_text_keys_enabled(&self) -> bool {
+    pub fn pass_invariant_text_keys_enabled(&self) -> bool {
         self.design_b_bf16_enabled()
             || self.metal_single_pass_prefix_enabled()
-            || self.metal_int8_decode_prefix_enabled()
+            || self.metal_int8_decode_prefix_capable()
     }
 
     fn rolling_checkpoint_referenced(
@@ -4739,12 +4777,21 @@ impl Inner {
         if self.rolling_checkpoint_referenced(id, publication, None) {
             return;
         }
+        let had_ram = self
+            .prefix_states
+            .store
+            .get(id)
+            .is_some_and(|entry| entry.ram().is_some());
         let should_remove = self.prefix_states.store.get(id).is_some_and(|entry| {
             entry.publication() == publication
                 && entry.checkpoint()
                 && !self.prefix_states.store.in_use(entry.mark())
         });
         if should_remove && self.prefix_states.store.remove(id) {
+            if had_ram {
+                self.prefix_states.counters.ram_dropped =
+                    self.prefix_states.counters.ram_dropped.saturating_add(1);
+            }
             self.prefix_states.counters.retired += 1;
             self.prefix_states.bump_probe_generation();
         }
@@ -4951,14 +4998,15 @@ impl Inner {
         self.telemetry.sync(&self.prefix_states);
     }
 
-    /// Mid-decode rolling Design B checkpoint stride: 512 tokens
-    /// (`16 * BLOCK_ROWS`, matching one prefill slice) on live CUDA to cut
-    /// mid-decode blocking state-copy syncs by 16x vs `BLOCK_ROWS = 32`
-    /// (4x vs 128) while bounding cold post-eviction tail replay to <512
-    /// tokens. Tests and turn-close exact captures keep `BLOCK_ROWS = 32`.
+    /// Mid-decode rolling decode-checkpoint stride: 512 tokens
+    /// (`16 * BLOCK_ROWS`, matching one prefill slice) on both live CUDA and
+    /// live Metal to cut mid-decode checkpoint captures and syncs by 16x vs
+    /// `BLOCK_ROWS = 32` (4x vs 128) while bounding cold post-eviction tail
+    /// replay to <512 tokens. Tests and turn-close exact captures keep
+    /// `BLOCK_ROWS = 32`.
     #[inline]
     pub(super) fn bf16_decode_checkpoint_stride() -> usize {
-        if !cfg!(any(test, feature = "test-hooks")) && !crate::accelerator::host_has_metal() {
+        if !cfg!(any(test, feature = "test-hooks")) {
             16 * prefix_state::BLOCK_ROWS
         } else {
             prefix_state::BLOCK_ROWS
@@ -7853,6 +7901,10 @@ fn restore_paged_pool_locked_parts(
     if let Some(guard) = pool_guard.as_ref() {
         crate::engine::persistence::attach_pool_growth_notifier(&mut adapter, guard);
     }
+    decoder
+        .weights
+        .live
+        .sync_prefix_cache_evictions(adapter.prefix_cache_evictions());
     decoder.paged = Some(adapter);
     *paged_restore_pending = false;
     Ok(())
@@ -8123,6 +8175,10 @@ fn migrate_paged_to_ssd_kv(
             }
             released_live_seqs = live_seqs;
             let _ = adapter.release_request_and_purge_prefix_cache();
+            ctx.decoder
+                .weights
+                .live
+                .sync_prefix_cache_evictions(adapter.prefix_cache_evictions());
         }
         *ctx.paged_restore_pending = true;
         ctx.decoder.paged = None;

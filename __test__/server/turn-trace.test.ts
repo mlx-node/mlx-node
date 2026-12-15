@@ -37,7 +37,9 @@ import {
 import { SessionRegistry } from '../../packages/server/src/session-registry.js';
 import {
   clientSessionOf,
+  MAX_PROMPT_REUSE_SESSIONS,
   measuredPrefillOf,
+  PROMPT_REUSE_TTL_MS,
   stampClient,
   TurnTraceModel,
   turnCounters,
@@ -3055,6 +3057,220 @@ describe('TurnTraceModel', () => {
       prevCachedTokens: 61_312,
       prefixReuseLostTokens: 4,
     });
+  });
+
+  it('bounds prompt-reuse history with an LRU cap of MAX_PROMPT_REUSE_SESSIONS', async () => {
+    const records: Array<Record<string, unknown>> = [];
+    let promptTokens = 1000;
+    const inner = makeInner({
+      chatSessionStart: vi.fn(async () => makeResult({ promptTokens, cachedTokens: 0 })),
+    });
+    const model = new TurnTraceModel(
+      inner,
+      deps({
+        trace: { record: (rec) => records.push({ ...rec }) },
+      }),
+    );
+    const sid = (i: number) => `sess-${String(i).padStart(6, '0')}`;
+
+    // Fill MAX_PROMPT_REUSE_SESSIONS + 1 distinct sessions: s0 is oldest and evicted when s1024 arrives.
+    promptTokens = 1000;
+    await model.chatSessionStart([], { clientSession: sid(0), clientCall: 'turn' } as TracedChatConfig);
+    promptTokens = 2000;
+    await model.chatSessionStart([], { clientSession: sid(1), clientCall: 'turn' } as TracedChatConfig);
+    promptTokens = 500;
+    for (let i = 2; i <= MAX_PROMPT_REUSE_SESSIONS; i++) {
+      await model.chatSessionStart([], { clientSession: sid(i), clientCall: 'turn' } as TracedChatConfig);
+    }
+
+    // s1 is still retained (cap is 1024); running it with perfMetrics reports its baseline and refreshes it to MRU.
+    promptTokens = 2100;
+    await model.chatSessionStart([], {
+      clientSession: sid(1),
+      clientCall: 'turn',
+      perfMetrics: true,
+    } as TracedChatConfig);
+    expect(records.at(-1)).toMatchObject({ prevPromptTokens: 2000, prevCachedTokens: 0 });
+
+    // s0 was evicted when the 1025th distinct session was recorded.
+    promptTokens = 1100;
+    await model.chatSessionStart([], {
+      clientSession: sid(0),
+      clientCall: 'turn',
+      perfMetrics: true,
+    } as TracedChatConfig);
+    expect(records.at(-1)?.prevPromptTokens).toBeUndefined();
+
+    // Refreshing an older key moves it to MRU so the next eviction drops the true LRU entry instead.
+    // Right now the oldest retained session is s2; refresh s2, then insert one new session -> s3 is evicted, s2 survives.
+    promptTokens = 600;
+    await model.chatSessionStart([], { clientSession: sid(2), clientCall: 'turn' } as TracedChatConfig);
+    await model.chatSessionStart([], {
+      clientSession: sid(MAX_PROMPT_REUSE_SESSIONS + 1),
+      clientCall: 'turn',
+    } as TracedChatConfig);
+
+    promptTokens = 650;
+    await model.chatSessionStart([], {
+      clientSession: sid(2),
+      clientCall: 'turn',
+      perfMetrics: true,
+    } as TracedChatConfig);
+    expect(records.at(-1)).toMatchObject({ prevPromptTokens: 600 });
+
+    promptTokens = 550;
+    await model.chatSessionStart([], {
+      clientSession: sid(3),
+      clientCall: 'turn',
+      perfMetrics: true,
+    } as TracedChatConfig);
+    expect(records.at(-1)?.prevPromptTokens).toBeUndefined();
+  });
+
+  it('expires prompt-reuse history after PROMPT_REUSE_TTL_MS and clears it on resetCaches()', async () => {
+    let clock = FIXED_NOW;
+    const inner = makeInner({
+      chatSessionStart: vi.fn(async () => makeResult({ promptTokens: 4000, cachedTokens: 1000 })),
+    });
+    const model = new TurnTraceModel(inner, deps({ now: () => clock }));
+    const cfg = (perfMetrics: boolean): TracedChatConfig => ({
+      clientSession: '01a274e0-6d45-731e-902a-5de76c76e72d',
+      clientCall: 'turn',
+      ...(perfMetrics ? { perfMetrics: true } : {}),
+    });
+
+    await model.chatSessionStart([], cfg(false));
+
+    // Within TTL (exactly 24h) -> baseline still applies.
+    clock += PROMPT_REUSE_TTL_MS;
+    await model.chatSessionStart([], cfg(true));
+
+    // Past TTL (24h + 1ms) -> stale entry ignored/evicted.
+    clock += PROMPT_REUSE_TTL_MS + 1;
+    await model.chatSessionStart([], cfg(true));
+
+    // Immediately after resetCaches() -> cleared, next turn has no previous baseline.
+    await model.resetCaches();
+    clock += 100;
+    await model.chatSessionStart([], cfg(true));
+
+    // Missing clientCall -> ignored even when clientSession is present.
+    await model.chatSessionStart([], {
+      clientSession: '01a274e0-6d45-731e-902a-5de76c76e72d',
+      perfMetrics: true,
+    } as TracedChatConfig);
+
+    const [, withinTtl, pastTtl, afterReset, missingCall] = readTraceLines(dir);
+    expect(withinTtl).toMatchObject({
+      prevPromptTokens: 4000,
+      prevCachedTokens: 1000,
+      prevTurnGapMs: PROMPT_REUSE_TTL_MS,
+      prefixReuseLostTokens: 3000,
+    });
+    expect('prevPromptTokens' in pastTtl!).toBe(false);
+    expect('prevPromptTokens' in afterReset!).toBe(false);
+    expect('prevPromptTokens' in missingCall!).toBe(false);
+  });
+
+  it('snapshots prompt-reuse baseline at beginTurn so overlapping same-session turns compare against the pre-turn state', async () => {
+    let clock = FIXED_NOW;
+    let releaseTurn2!: () => void;
+    const turn2Gate = new Promise<void>((resolve) => {
+      releaseTurn2 = resolve;
+    });
+    let call = 0;
+    const inner = makeInner({
+      chatSessionStart: vi.fn(async () => {
+        call += 1;
+        if (call === 1) {
+          clock += 50;
+          return makeResult({ promptTokens: 1000, cachedTokens: 0 });
+        }
+        if (call === 2) {
+          await turn2Gate;
+          clock += 50;
+          return makeResult({ promptTokens: 1200, cachedTokens: 996 });
+        }
+        clock += 20;
+        return makeResult({ promptTokens: 5000, cachedTokens: 1000 });
+      }),
+    });
+    const model = new TurnTraceModel(inner, deps({ now: () => clock }));
+    const cfg = (perfMetrics: boolean): TracedChatConfig => ({
+      clientSession: '01a274e0-6d45-731e-902a-5de76c76e72d',
+      clientCall: 'turn',
+      ...(perfMetrics ? { perfMetrics: true } : {}),
+    });
+
+    // Turn 1 finishes at FIXED_NOW + 50.
+    await model.chatSessionStart([], cfg(false));
+
+    // Turn 2 starts at FIXED_NOW + 150 (100ms after Turn 1).
+    clock = FIXED_NOW + 150;
+    const turn2 = model.chatSessionStart([], cfg(true));
+    await Promise.resolve();
+
+    // Overlapping Turn 3 starts at FIXED_NOW + 160 and finishes FIRST at FIXED_NOW + 180.
+    clock = FIXED_NOW + 160;
+    await model.chatSessionStart([], cfg(true));
+
+    // Turn 2 finishes AFTER Turn 3 at FIXED_NOW + 230.
+    releaseTurn2();
+    await turn2;
+
+    const [, turn3Line, turn2Line] = readTraceLines(dir);
+    expect(turn3Line).toMatchObject({
+      prevPromptTokens: 1000,
+      prevCachedTokens: 0,
+      prevTurnGapMs: 110,
+      prefixReuseLostTokens: 0,
+    });
+    // Turn 2 must compare against Turn 1 (its pre-turn baseline), not Turn 3 (5000 tokens).
+    expect(turn2Line).toMatchObject({
+      prevPromptTokens: 1000,
+      prevCachedTokens: 0,
+      prevTurnGapMs: 100,
+      prefixReuseLostTokens: 4,
+    });
+  });
+
+  it('guards invalid snap.firstTokenMs and reads residencyInfo only once during beginTurn', async () => {
+    const info: Record<string, unknown> = {
+      residency: 'direct',
+      partialExpertSlots: 512,
+      expertCount: 512,
+      prefillChunkTokens: 4096,
+    };
+    for (const key of LOAD_RESIDENCY_FIELDS) info[key] = 0;
+    for (const key of RESIDENCY_DELTA_FIELDS) info[key] = 0;
+    const residencyInfo = vi.fn(() => info);
+
+    const badStream = Object.assign(
+      streamWith(() =>
+        progress({
+          phase: 'done',
+          firstTokenMs: -50,
+          prefillTotal: 40,
+          prefillElapsedMs: 100,
+          decodeElapsedMs: 200,
+          generatedTokens: 5,
+        }),
+      ),
+      { residencyInfo },
+    );
+    const model = new TurnTraceModel(badStream, deps());
+    for await (const _ of model.chatStreamSessionStart([], {
+      turnMeta: { endpoint: 'messages', preDispatchMs: 10, handlerStartedAt: FIXED_NOW - 100 },
+    } as TracedChatConfig)) {
+      // drain
+    }
+
+    // One read in beginTurn (reused for buildTurnConfig) + one read in finishTurn (residencyDeltas) = 2 total.
+    expect(residencyInfo).toHaveBeenCalledTimes(2);
+    const [line] = readTraceLines(dir);
+    expect(line!.turnConfig).toMatchObject({ nativePrefillChunk: 4096 });
+    expect('nativeFirstTokenMs' in line!).toBe(false);
+    expect('startToFirstTokenMs' in line!).toBe(false);
   });
 
   it('omits diskReadBytesDelta for unsupported platform sentinel (0, 0, 0) but preserves genuine measured zero', async () => {

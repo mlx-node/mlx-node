@@ -1,8 +1,8 @@
-//! Metal scheduled multi-lane (`L in 2..=4`, `T_tot <= 32`, per-lane `T_l <= 16`)
+//! Metal scheduled multi-lane (`L in 2..=8`, `T_tot <= 32`, per-lane `T_l <= 16`)
 //! DFlash2 VerifyTree + SAM prompt lookup + joint survival ragged allocation +
 //! Track D3-C async commit & Stage-A eager DFlash2 context append.
 //!
-//! Runs a single concatenated 40/48-layer forward pass across `L in 2..=4`
+//! Runs a single concatenated 40/48-layer forward pass across `L in 2..=8`
 //! heterogeneous trees (greedy, 4-child sampled Plackett-Luce, dense/sparse QSA,
 //! and mixed 1-node AR peers):
 //! - Layer-1 PLE: `prefetch_tree_ple_rows_lanes` + `ple_embeddings_tree_lanes`
@@ -3100,7 +3100,7 @@ impl Inner {
         }
     }
 
-    /// Scheduled multi-lane (`L in 2..=4`, `T_tot <= 32`) Metal paged DFlash2
+    /// Scheduled multi-lane (`L in 2..=8`, `T_tot <= 32`) Metal paged DFlash2
     /// VerifyTree with joint survival ragged allocation, `SpeculativeHysteresis`
     /// AR cooldown (+ CPU-only SAM rescue), and single wave-level GPU sync.
     pub(in super::super::super) fn try_verify_scheduled_multi_lane_tree_metal<'a>(
@@ -4653,6 +4653,10 @@ impl Inner {
                 .as_ref()
                 .and_then(|s| s.pending_multi_lane_tree_metal.as_ref())
                 .map(|p| p.wave_lanes);
+            let mut pending_checkpoints: Vec<(
+                SeqId,
+                Option<(usize, super::super::super::prefix_state::Cell)>,
+            )> = Vec::new();
 
             for commit in commits {
                 let seq_id = commit.seq_id;
@@ -4759,9 +4763,23 @@ impl Inner {
                         }
                     }
                     if let Some((boundary, cell)) = boundary_capture {
-                        inner.store_bf16_decode_checkpoint(seq_id, boundary, cell);
+                        pending_checkpoints.push((seq_id, Some((boundary, cell))));
                     } else {
-                        inner.maybe_capture_bf16_decode_checkpoint(seq_id);
+                        let stride =
+                            super::super::super::Inner::bf16_decode_checkpoint_stride();
+                        let history_len = inner.decoder.history.len();
+                        if inner.decode_checkpoint_enabled()
+                            && history_len > 0
+                            && history_len.is_multiple_of(stride)
+                            && inner.prefix_states.decode_tracks.get(&seq_id).is_some_and(|t| {
+                                t.reuse
+                                    && !t.is_media
+                                    && t.checkpoint
+                                        .is_none_or(|(_, _, prev)| history_len > prev)
+                            })
+                        {
+                            pending_checkpoints.push((seq_id, None));
+                        }
                     }
                     committed_seqs.push(seq_id);
                     committed_keep_sum += keep;
@@ -4901,6 +4919,51 @@ impl Inner {
                                 .mark_tree_commit_failed(seq_id, err.reason.clone());
                         }
                         return Err(err);
+                    }
+                }
+
+                if !pending_checkpoints.is_empty() {
+                    if inner.decoder.has_pending_tree_commit() {
+                        let owners = inner.decoder.pending_tree_commit_owners().to_vec();
+                        if let Err(err) = inner
+                            .decoder
+                            .eval_pending_tree_commit("qwen4::prefix::multi_lane_tree_checkpoint")
+                        {
+                            crate::array::synchronize();
+                            if let Some(adapter) = inner.decoder.paged.as_mut() {
+                                adapter.discard_pending_pool_writes();
+                            }
+                            inner.decoder.discard_pending_tree_commit();
+                            for owner in owners {
+                                inner
+                                    .decoder
+                                    .mark_tree_commit_failed(owner, err.reason.clone());
+                            }
+                            for &seq_id in &committed_seqs {
+                                inner
+                                    .decoder
+                                    .mark_tree_commit_failed(seq_id, err.reason.clone());
+                            }
+                            return Err(err);
+                        }
+                    }
+                    let prev_active = inner.active_seq;
+                    for (seq_id, cap) in pending_checkpoints {
+                        if inner.decoder.check_tree_commit_failed(seq_id).is_err() {
+                            continue;
+                        }
+                        if inner.activate_paged_seq(seq_id).is_ok() {
+                            if let Some((boundary, cell)) = cap {
+                                inner.store_bf16_decode_checkpoint(seq_id, boundary, cell);
+                            } else {
+                                inner.maybe_capture_bf16_decode_checkpoint(seq_id);
+                            }
+                        }
+                    }
+                    if let Some(prev) = prev_active
+                        && inner.active_seq != Some(prev)
+                    {
+                        let _ = inner.activate_paged_seq(prev);
                     }
                 }
 

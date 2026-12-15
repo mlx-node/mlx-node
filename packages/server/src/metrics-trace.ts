@@ -165,6 +165,7 @@ export const RESIDENCY_DELTA_FIELDS = [
   'treeMultiProposeMicros',
   'treeMultiVerifyMicros',
   'treeMultiCommitMicros',
+  'treeMultiAccepted',
   'treeCommitWaitCalls',
   'treeCommitWaitMicros',
   'treePleCalls',
@@ -181,6 +182,10 @@ export const RESIDENCY_DELTA_FIELDS = [
   'treeMulti4Nodes',
   'treeMulti4VerifyMicros',
   'treeMulti4Accepted',
+  'treeMultiWideCycles',
+  'treeMultiWideNodes',
+  'treeMultiWideVerifyMicros',
+  'treeMultiWideAccepted',
   'treeMultiVerifyForwardMicros',
   'treeMultiVerifyEvalMicros',
 ] as const satisfies readonly (

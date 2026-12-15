@@ -186,7 +186,7 @@ describe('dashboard db', () => {
   // version ahead) is as unusable as an older one — an exact-match check must
   // reject it and rebuild, not open it blind.
   it('stores the measured prefill window and rebuilds an index stamped 9', () => {
-    expect(SCHEMA_VERSION).toBe(18);
+    expect(SCHEMA_VERSION).toBe(19);
     const d = mkdtempSync(join(tmpdir(), 'dash-prefill-'));
     const file = join(d, 'index.db');
     const seed = openDashboardDb(file);
@@ -572,7 +572,7 @@ describe('dashboard db', () => {
     // live schema via `fixtureTable`, so a new column lands in all of them at
     // once and each keeps exactly the one gap `expectFixtureGaps` pins.
     const uv = first.sqlite.prepare('PRAGMA user_version').get() as { user_version: number };
-    expect(uv.user_version).toBe(18);
+    expect(uv.user_version).toBe(19);
     first.close();
 
     // Reopening the rebuilt file validates in place: no second quarantine.
@@ -1119,6 +1119,43 @@ describe('dashboard db', () => {
     expect(second.db.select().from(runtimeGov).all()).toHaveLength(1);
     second.close();
     expect(readdirSync(d).filter((n) => n.startsWith('index.db.corrupt-'))).toHaveLength(1);
+    rmSync(d, { recursive: true, force: true });
+  });
+
+  it('rebuilds a version 18 index with v19 timing columns', () => {
+    const d = mkdtempSync(join(tmpdir(), 'dash-v18-'));
+    const file = join(d, 'index.db');
+    const raw = new DatabaseSync(file);
+    raw.exec(
+      fixtureSchema([], {
+        traces: ['preflight_ms', 'server_prep_ms', 'native_first_token_ms', 'start_to_first_token_ms'],
+      }),
+    );
+    raw.exec('PRAGMA user_version = 18;');
+    raw.close();
+
+    const dash = openDashboardDb(file);
+    expect(readdirSync(d).filter((n) => n.startsWith('index.db.corrupt-'))).toHaveLength(1);
+
+    dash.db
+      .insert(traces)
+      .values(
+        traceRow('t-v19', {
+          preflightMs: 12.5,
+          serverPrepMs: 34.25,
+          nativeFirstTokenMs: 210.5,
+          startToFirstTokenMs: 269.75,
+        }),
+      )
+      .run();
+
+    expect(dash.db.select().from(traces).all()[0]).toMatchObject({
+      preflightMs: 12.5,
+      serverPrepMs: 34.25,
+      nativeFirstTokenMs: 210.5,
+      startToFirstTokenMs: 269.75,
+    });
+    dash.close();
     rmSync(d, { recursive: true, force: true });
   });
 });

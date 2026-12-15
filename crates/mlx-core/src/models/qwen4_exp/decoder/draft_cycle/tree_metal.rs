@@ -4803,7 +4803,7 @@ impl Inner {
         is_contiguous_prefix: bool,
         emitted_tokens: &[u32],
     ) -> Result<()> {
-        let open = self
+        let mut open = self
             .draft
             .as_mut()
             .and_then(|slot| slot.lanes.get_mut(&seq))
@@ -4830,6 +4830,14 @@ impl Inner {
                     && keep_b <= keep_nodes.len()
                     && self.preflight_bf16_decode_checkpoint(seq, boundary)
                 {
+                    if let Err(err) = self.decoder.ensure_mutated_tree_gpu_completed(
+                        seq,
+                        &mut open.ticket,
+                        "qwen4::tree_commit_wait::sync",
+                    ) {
+                        self.abort_open_metal_solo_tree(seq, open, Some(&err.reason));
+                        return Err(err);
+                    }
                     let grid = self.decoder.prefill_slice_size();
                     if let Ok(Some(cell)) = self.decoder.cell_from_metal_tree_prefix(
                         base_len,
@@ -4928,10 +4936,29 @@ impl Inner {
             .weights
             .live
             .record_solo_tree_commit(commit_started.elapsed().as_secs_f64() * 1e3);
-        if let Some((boundary, cell)) = boundary_capture {
-            self.store_bf16_decode_checkpoint(seq, boundary, cell);
-        } else {
-            self.maybe_capture_bf16_decode_checkpoint(seq);
+        let stride = Self::bf16_decode_checkpoint_stride();
+        let history_len = self.decoder.history.len();
+        let exact_boundary_capture = boundary_capture.is_none()
+            && self.decode_checkpoint_enabled()
+            && self.active_seq == Some(seq)
+            && history_len > 0
+            && history_len.is_multiple_of(stride)
+            && self.prefix_states.decode_tracks.get(&seq).is_some_and(|t| {
+                t.reuse && !t.is_media && t.checkpoint.is_none_or(|(_, _, prev)| history_len > prev)
+            });
+        if boundary_capture.is_some() || exact_boundary_capture {
+            if self.decoder.has_pending_tree_commit() {
+                self.decoder.eval_and_quarantine_pending_tree_commit(
+                    seq,
+                    "qwen4::prefix::solo_tree_checkpoint",
+                )?;
+            }
+            self.decoder.check_tree_commit_failed(seq)?;
+            if let Some((boundary, cell)) = boundary_capture {
+                self.store_bf16_decode_checkpoint(seq, boundary, cell);
+            } else {
+                self.maybe_capture_bf16_decode_checkpoint(seq);
+            }
         }
         Ok(())
     }

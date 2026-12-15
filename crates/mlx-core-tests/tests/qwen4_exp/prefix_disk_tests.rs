@@ -5397,3 +5397,57 @@ fn cuda_cache_credit_does_not_authorize_host_only_overflow_staging() {
     finish(&mut inner);
     settle(&mut inner);
 }
+
+/// A temporary (`--no-persist-cache`, `persistent = false`) disk tier with no
+/// memory pressure writes nothing to SSD and must clear idle demotion on the
+/// first idle tick instead of re-arming `wake_at` every 250 ms forever.
+#[test]
+fn temporary_tier_without_demand_does_not_rearm_idle_wake() {
+    let _host = memory::scoped_fixture_host();
+    let root = Root::new();
+    let mut inner = reuse_inner();
+    open_tier_once(&mut inner, &root.switch_off(), Some("fixture"), (8, 0));
+    assert!(!disk(&inner).tier().persistent);
+    let (woke, wakes) = std::sync::mpsc::channel::<()>();
+    disk(&inner)
+        .closer()
+        .upgrade()
+        .unwrap()
+        .set_wake(Arc::new(move || {
+            let _ = woke.send(());
+        }));
+
+    let a = prompt(100, 1);
+    turn(&mut inner, 1, &a);
+    inner.finalize_paged_turn(false, 0);
+    inner.save_paged_history(&[], &[], false, true).unwrap();
+    assert!(entry_at(&inner, 96).ram().is_some());
+    assert!(entry_at(&inner, 96).disk().is_none());
+
+    inner.prefix_states.idle_demote_delay_override = Some(Duration::ZERO);
+    inner.set_turn_cancel_flag(None);
+    tick(&mut inner);
+
+    // Drain any initial wake armed by `set_turn_cancel_flag(None)` before
+    // checking that idle demotion cleared `wake_at` and does not re-arm it.
+    std::thread::sleep(Duration::from_millis(20));
+    while wakes.try_recv().is_ok() {}
+    let epoch_after = disk(&inner).plan_epoch();
+
+    std::thread::sleep(Duration::from_millis(10));
+    tick(&mut inner);
+    assert_eq!(
+        disk(&inner).plan_epoch(),
+        epoch_after,
+        "temporary tier without demand must not re-arm wake_at on subsequent idle ticks"
+    );
+    assert!(
+        wakes.recv_timeout(Duration::from_millis(350)).is_err(),
+        "temporary tier without demand must not keep firing 250ms idle wakes"
+    );
+    assert!(
+        entry_at(&inner, 96).ram().is_some(),
+        "temporary tier without SSD copy must keep the RAM state intact"
+    );
+    assert!(root.temp_objects(".safetensors").is_empty());
+}

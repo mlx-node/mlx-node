@@ -123,7 +123,7 @@ pub struct Live {
     /// Drafted cycles whose rows the rule set to one: the draft proposed,
     /// the verify took the anchor alone, and the engine saw no proposal.
     pub draft_one_row_cycles: AtomicU64,
-    /// Decode steps that ran the rows of 2-4 scheduled turns in one pass.
+    /// Decode steps that ran the rows of 2..=8 scheduled turns in one pass.
     pub lane_steps: AtomicU64,
     /// Scheduled DFlash2 verify-tree cycles since load, and the tree widths,
     /// proposal/verify/commit wall times they spent. Solo cycles are counted
@@ -146,6 +146,7 @@ pub struct Live {
     pub tree_multi_propose_micros: AtomicU64,
     pub tree_multi_verify_micros: AtomicU64,
     pub tree_multi_commit_micros: AtomicU64,
+    pub tree_multi_accepted: AtomicU64,
     /// Time the multi-lane tree entry spent draining a previous deferred
     /// tree commit before it could propose, and how many entries paid it.
     pub tree_commit_wait_micros: AtomicU64,
@@ -154,8 +155,9 @@ pub struct Live {
     /// multi-lane tree pass. The other PLE paths arm an async batch.
     pub tree_ple_micros: AtomicU64,
     pub tree_ple_calls: AtomicU64,
-    /// The same multi-lane verify counters split by wave lane count (2, 3,
-    /// 4). These sum into the aggregate fields above.
+    /// The same multi-lane verify counters split by wave lane count (2, 3, 4,
+    /// and 5+ wide). These sum into the aggregate fields above, including
+    /// `tree_multi_accepted`.
     pub tree_multi2_cycles: AtomicU64,
     pub tree_multi2_nodes: AtomicU64,
     pub tree_multi2_verify_micros: AtomicU64,
@@ -168,6 +170,10 @@ pub struct Live {
     pub tree_multi4_nodes: AtomicU64,
     pub tree_multi4_verify_micros: AtomicU64,
     pub tree_multi4_accepted: AtomicU64,
+    pub tree_multi_wide_cycles: AtomicU64,
+    pub tree_multi_wide_nodes: AtomicU64,
+    pub tree_multi_wide_verify_micros: AtomicU64,
+    pub tree_multi_wide_accepted: AtomicU64,
     /// Wall time of the verify forward call (graph build plus final eval) and
     /// of the inner final eval itself. `tree_multi_verify_micros` minus the
     /// forward time is the outer readback/sync; forward minus eval is graph
@@ -178,6 +184,10 @@ pub struct Live {
     /// adapter's block allocator. A cumulative counter, so per-turn trace rows
     /// diff it; a rising delta is the prefix cache losing hot KV.
     pub prefix_cache_evicted_blocks: AtomicU64,
+    /// Monotonic `(offset, last_raw)` tracker for `prefix_cache_evicted_blocks`
+    /// so SSD-KV pool rebuilds (whose fresh allocator restarts at 0) never
+    /// decrease the cumulative counter.
+    prefix_cache_eviction_state: Mutex<(u64, u64)>,
     pub fallback: Mutex<Option<Fallback>>,
     /// Tests hold the direct fill before its first layer until a pass waits
     /// for one.
@@ -269,6 +279,7 @@ impl Default for Live {
             tree_multi_propose_micros: AtomicU64::new(0),
             tree_multi_verify_micros: AtomicU64::new(0),
             tree_multi_commit_micros: AtomicU64::new(0),
+            tree_multi_accepted: AtomicU64::new(0),
             tree_commit_wait_micros: AtomicU64::new(0),
             tree_commit_wait_calls: AtomicU64::new(0),
             tree_ple_micros: AtomicU64::new(0),
@@ -285,9 +296,14 @@ impl Default for Live {
             tree_multi4_nodes: AtomicU64::new(0),
             tree_multi4_verify_micros: AtomicU64::new(0),
             tree_multi4_accepted: AtomicU64::new(0),
+            tree_multi_wide_cycles: AtomicU64::new(0),
+            tree_multi_wide_nodes: AtomicU64::new(0),
+            tree_multi_wide_verify_micros: AtomicU64::new(0),
+            tree_multi_wide_accepted: AtomicU64::new(0),
             tree_multi_verify_forward_micros: AtomicU64::new(0),
             tree_multi_verify_eval_micros: AtomicU64::new(0),
             prefix_cache_evicted_blocks: AtomicU64::new(0),
+            prefix_cache_eviction_state: Mutex::new((0, 0)),
             fallback: Mutex::new(None),
             #[cfg(any(test, feature = "test-hooks"))]
             fill_hold: FillHold::default(),
@@ -371,6 +387,13 @@ impl Live {
                 self.tree_multi4_verify_micros
                     .fetch_add(verify_us, Ordering::Relaxed);
             }
+            5.. => {
+                self.tree_multi_wide_cycles.fetch_add(1, Ordering::Relaxed);
+                self.tree_multi_wide_nodes
+                    .fetch_add(nodes as u64, Ordering::Relaxed);
+                self.tree_multi_wide_verify_micros
+                    .fetch_add(verify_us, Ordering::Relaxed);
+            }
             _ => {}
         }
     }
@@ -382,6 +405,8 @@ impl Live {
 
     pub fn record_multi_tree_accepted(&self, lanes: usize, accepted: usize) {
         let accepted = accepted as u64;
+        self.tree_multi_accepted
+            .fetch_add(accepted, Ordering::Relaxed);
         match lanes {
             2 => self
                 .tree_multi2_accepted
@@ -391,6 +416,9 @@ impl Live {
                 .fetch_add(accepted, Ordering::Relaxed),
             4 => self
                 .tree_multi4_accepted
+                .fetch_add(accepted, Ordering::Relaxed),
+            5.. => self
+                .tree_multi_wide_accepted
                 .fetch_add(accepted, Ordering::Relaxed),
             _ => 0,
         };
@@ -406,10 +434,20 @@ impl Live {
             .fetch_add(elapsed.as_micros() as u64, Ordering::Relaxed);
     }
 
-    /// Mirror the block allocator's cumulative prefix-cache eviction count.
+    /// Mirror the block allocator's cumulative prefix-cache eviction count,
+    /// staying monotonic across SSD-KV pool rebuilds where a fresh allocator
+    /// resets its raw eviction counter to 0.
     pub fn sync_prefix_cache_evictions(&self, blocks: u64) {
+        let mut state = self
+            .prefix_cache_eviction_state
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        if blocks < state.1 {
+            state.0 = state.0.saturating_add(state.1);
+        }
+        state.1 = blocks;
         self.prefix_cache_evicted_blocks
-            .store(blocks, Ordering::Relaxed);
+            .store(state.0.saturating_add(blocks), Ordering::Relaxed);
     }
 
     pub fn record_tree_commit_wait(&self, elapsed: std::time::Duration) {

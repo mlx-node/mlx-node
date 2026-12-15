@@ -768,8 +768,8 @@ impl BlockAllocator {
     /// Release the cache's ref on a cache-only `hash` and return its id,
     /// which leaves `allocated`.
     fn take_cached(&mut self, hash: u64) -> Option<u32> {
-        self.cached_evictions = self.cached_evictions.wrapping_add(1);
         let block = self.forget(hash)?;
+        self.cached_evictions = self.cached_evictions.wrapping_add(1);
         let block_id = block.block_id;
         let _ = block.decref();
         self.allocated.remove(&block_id);
@@ -849,13 +849,12 @@ impl BlockAllocator {
     /// administrative counterpart of allocation pressure (`purge_prefix_cache`
     /// narrowed to one set): it does not count in `cached_evictions`.
     pub fn evict_cached_outside(&mut self, keep: &HashSet<u64>) -> u32 {
+        let marked = self.marked_closure();
         let victims: Vec<u64> = self
             .prefix_cache
             .iter()
             .filter(|(hash, entry)| {
-                entry.block.get_ref_count() == 1
-                    && !keep.contains(*hash)
-                    && !self.state_marks.contains(*hash)
+                entry.block.get_ref_count() == 1 && !keep.contains(*hash) && !marked.contains(*hash)
             })
             .map(|(&hash, _)| hash)
             .collect();
@@ -2695,6 +2694,30 @@ mod tests {
     }
 
     #[test]
+    fn evict_cached_outside_keeps_ancestors_of_marked_chain() {
+        let mut allocator = BlockAllocator::new(4, 4, 4);
+        let ab_tokens: Vec<u32> = (0..8).collect();
+        let c_tokens: Vec<u32> = (100..104).collect();
+        let (ab_blocks, ab_hashes) = cache_chain(&mut allocator, &ab_tokens);
+        let (c_blocks, c_hashes) = cache_chain(&mut allocator, &c_tokens);
+        for block in ab_blocks.into_iter().chain(c_blocks) {
+            allocator.free(block);
+        }
+
+        // Only the leaf of the two-block chain is marked; its unmarked
+        // ancestor must also stay cached when evicting outside `keep`.
+        allocator.set_state_marks([ab_hashes[1]]);
+        assert_eq!(allocator.num_free_blocks(), 1);
+
+        assert_eq!(allocator.evict_cached_outside(&HashSet::new()), 1);
+        assert!(!allocator.is_cached(c_hashes[0]));
+        assert!(allocator.is_cached(ab_hashes[0]));
+        assert!(allocator.is_cached(ab_hashes[1]));
+        assert_eq!(allocator.num_free_blocks(), 2);
+        assert_eq!(hit_len(&mut allocator, &ab_tokens), 2);
+    }
+
+    #[test]
     fn test_prefix_cache_eviction_cleanup() {
         let mut allocator = BlockAllocator::new(2, 2, 32);
 
@@ -3580,6 +3603,9 @@ mod tests {
         let hash = 0x5555_5555_5555_5555;
         allocator.register_prefix(Arc::clone(&block), hash);
         allocator.free(block);
+        assert_eq!(allocator.cached_evictions(), 0);
+        // Taking a missing hash must not increment `cached_evictions`.
+        assert_eq!(allocator.take_cached(0xdead_beef), None);
         assert_eq!(allocator.cached_evictions(), 0);
 
         assert_eq!(allocator.evict_oldest_dead_leaf(), Some(0));

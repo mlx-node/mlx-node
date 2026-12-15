@@ -27,6 +27,10 @@ export const traces = sqliteTable('traces', {
   stream: integer('stream'),
   dispatch: text('dispatch'),
   ttftMs: real('ttft_ms'),
+  /** Native creation → first sampled token (native wait, slot, prepare and prefill); NULL when absent. */
+  nativeFirstTokenMs: real('native_first_token_ms'),
+  /** Handler entry → first sampled token (server pre-dispatch/prep plus native wait/slot/prepare/prefill); NULL when absent. */
+  startToFirstTokenMs: real('start_to_first_token_ms'),
   /** Measured prefill window (`begin_prefill` → first token sampled); null when not measured. */
   prefillMs: real('prefill_ms'),
   /** Tokens that window processed; set with `prefillMs`, never alone. */
@@ -43,6 +47,10 @@ export const traces = sqliteTable('traces', {
   loadWaitMs: real('load_wait_ms'),
   resolveMs: real('resolve_ms'),
   preDispatchMs: real('pre_dispatch_ms'),
+  /** Endpoint full-history context preflight (ms), outside `duration_ms`; NULL when absent. */
+  preflightMs: real('preflight_ms'),
+  /** Handler entry → native dispatch minus `pre_dispatch_ms` (preflight, priming, session capacity render); NULL when absent. */
+  serverPrepMs: real('server_prep_ms'),
   /** Native creation → pickup; outside `ttft_ms`. NULL from a record that predates it. */
   waitMs: real('wait_ms'),
   /** Native time with no lane or memory to start; inside `ttft_ms`. */
@@ -170,7 +178,7 @@ export const traces = sqliteTable('traces', {
   perfMetrics: integer('perf_metrics'),
   /** Serialized allowlisted `turnConfig` object; NULL when absent. */
   turnConfigJson: text('turn_config_json'),
-  /** Serialized opt-in perf detail (`itlMs`, `ttftPartsMs`, `decodeGapCauses`, `poolGrow`, `profilePhases`, `turnMem`, `turnGovDelta`). */
+  /** Serialized opt-in perf detail (`itlMs`, `ttftPartsMs`, `decodeGapCauses`, `poolGrow`, `profilePhases`, `turnMem`, `turnGovDelta`, `prevPromptTokens`, `prevCachedTokens`, `prevTurnGapMs`, `prefixReuseLostTokens`). */
   perfDetailJson: text('perf_detail_json'),
   sourceFile: text('source_file'),
 });

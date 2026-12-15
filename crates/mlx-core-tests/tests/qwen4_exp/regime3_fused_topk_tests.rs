@@ -1329,7 +1329,7 @@ fn paged_indexer_verify_microbench() {
         .unwrap_or_else(|| vec![2048, 8192, 32768, 131_072]);
     let max_nb = *nbs.iter().max().unwrap();
     assert!(
-        max_nb % rows_per_page == 0,
+        max_nb.is_multiple_of(rows_per_page),
         "INDEXER_BENCH_NBS entries must be multiples of {rows_per_page}"
     );
 
