@@ -116,41 +116,59 @@ function partText(part: Record<string, unknown>): string | null {
 
 /**
  * The plain part with its character references decoded, when it is the HTML part with the tags cut: QQ Mail writes
- * `Time &nbsp; Tuesday` so. Null keeps the plain part as written: it holds no reference, the HTML source lacks one of
- * its references, the HTML shows a reference as text (written on purpose, as in a code sample), or a decoded `>` would
- * start a line and read as a quote.
+ * `Time &nbsp; Tuesday` so. Only a reference that ends in `;` counts (`?id=37&copy=1` stays a URL). Null keeps the plain
+ * part as written: it holds no such reference, the HTML source lacks one of them, the HTML shows a reference as text
+ * (written on purpose, as in a code sample), or decoding would make {@link trimQuoted} cut another line.
  */
 function decodedPlain(plain: Record<string, unknown>, html: Record<string, unknown>): string | null {
   const value = partText(plain);
   if (value === null) return null;
   const written = new Set<string>();
-  for (let amp = value.indexOf('&'); amp !== -1; amp = value.indexOf('&', amp + 1)) {
-    const entity = entityAt(value, amp);
-    if (entity === null) continue;
-    if (entity.text.startsWith('>') && startsLine(value, amp)) return null;
-    written.add(value.slice(amp, entity.end));
-    if (written.size > REFERENCES_MAX) return null;
-  }
-  if (written.size === 0) return null;
+  const lines = value.split('\n');
+  const decoded = lines.map((line) => decodeTerminated(line, written));
+  if (written.size === 0 || written.size > REFERENCES_MAX) return null;
   const markup = partText(html);
   if (markup === null || showsReference(markup)) return null;
   for (const reference of written) if (!markup.includes(reference)) return null;
-  return decodeEntities(value);
+  for (let i = 0; i < lines.length; i++) {
+    const was = lines[i]!;
+    const now = decoded[i]!;
+    if (now.trimStart().startsWith('>') !== was.trimStart().startsWith('>')) return null;
+    if (isQuoteHead(now, decoded[i + 1]) !== isQuoteHead(was, lines[i + 1])) return null;
+  }
+  return decoded.join('\n');
 }
 
-/** Whether only spaces or tabs stand between the start of the line and `at`. */
-function startsLine(value: string, at: number): boolean {
-  let i = at - 1;
-  while (i >= 0 && (value[i] === ' ' || value[i] === '\t')) i -= 1;
-  return i < 0 || value[i] === '\n' || value[i] === '\r';
+/**
+ * The text with each reference that ends in `;` decoded, and added to `written` as written. A reference with no `;`,
+ * or one that decodes to a line break, stays as written.
+ */
+function decodeTerminated(value: string, written: Set<string>): string {
+  let out = '';
+  let from = 0;
+  let amp = value.indexOf('&');
+  while (amp !== -1) {
+    const entity = entityAt(value, amp);
+    if (entity !== null && value[entity.end - 1] === ';' && !/[\r\n]/.test(entity.text)) {
+      written.add(value.slice(amp, entity.end));
+      out += value.slice(from, amp) + entity.text;
+      from = entity.end;
+      amp = value.indexOf('&', from);
+    } else {
+      amp = value.indexOf('&', amp + 1);
+    }
+  }
+  return out + value.slice(from);
 }
 
-/** Whether the HTML source shows a character reference as text: an escaped ampersand that starts one (`&amp;nbsp;`). */
+/** Whether the HTML source shows a reference as text: an escaped ampersand that starts one (`&amp;nbsp;`). */
 function showsReference(markup: string): boolean {
   for (let amp = markup.indexOf('&'); amp !== -1; amp = markup.indexOf('&', amp + 1)) {
     const entity = entityAt(markup, amp);
     if (entity?.text !== '&') continue;
-    if (entityAt(`&${markup.slice(entity.end, entity.end + 12)}`, 0) !== null) return true;
+    const probe = `&${markup.slice(entity.end, entity.end + 12)}`;
+    const shown = entityAt(probe, 0);
+    if (shown !== null && probe[shown.end - 1] === ';') return true;
   }
   return false;
 }

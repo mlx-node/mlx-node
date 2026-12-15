@@ -104,6 +104,17 @@ describe('a Gmail payload', () => {
     const goal = 'Goal:\n&gt; 90% coverage &nbsp; by Friday';
     const goalHtml = '<p>Goal:<br>&gt; 90% coverage &nbsp; by Friday</p>';
     expect(messageText(alternative(plainPart(goal), htmlPart(goalHtml))).text).toContain('&gt; 90% coverage');
+    // Also when a decoded space stands before it.
+    const indented = 'Goal:\n&nbsp;&gt; 90% coverage';
+    const indentedHtml = '<p>Goal:<br>&nbsp;&gt; 90% coverage</p>';
+    expect(messageText(alternative(plainPart(indented), htmlPart(indentedHtml))).text).toContain('90% coverage');
+    // Only a reference that ends in `;` is decoded: a URL with `&copy=1` stays a URL, also when the link has it raw.
+    const url = 'https://files.example.com/d?id=37&copy=1';
+    const link = messageText(
+      alternative(plainPart(`Get it &nbsp; ${url}`), htmlPart(`<p>Get it &nbsp; <a href="${url}">${url}</a></p>`)),
+    ).text;
+    expect(link).toContain(url);
+    expect(link).not.toContain('&nbsp;');
     // A list footer after the alternative stays, after the decoded body.
     const mixed = {
       mimeType: 'multipart/mixed',
