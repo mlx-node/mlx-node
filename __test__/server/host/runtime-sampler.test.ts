@@ -2116,7 +2116,7 @@ describe('runtime sampler', () => {
       pipelineStats: () => null,
       work: ledger,
     });
-    await flushIo();
+    await liveLanded(sampler, join(dir, `live-${process.pid}.json`), T0);
     // Startup tick wrote one sample -> 1 hostRuntimeStats() call.
     expect(hostStatsSpy).toHaveBeenCalledTimes(1);
     const live = readLive();
