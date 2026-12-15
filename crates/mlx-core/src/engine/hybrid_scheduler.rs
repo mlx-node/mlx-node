@@ -3821,6 +3821,7 @@ impl<B: HybridSchedulerBackend> HybridStepExecutor<'_, B> {
             .and_then(|sink| sink.progress())
         {
             progress.first_token();
+            turn.payload.profiler.note_progress_first_token();
         }
         if turn.payload.params.max_new_tokens == 0 {
             turn.payload.clock.token_event();

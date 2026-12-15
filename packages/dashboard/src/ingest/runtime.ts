@@ -41,10 +41,43 @@ const GOV_DECISION_LEN_MAX = 240;
 const GOV_DETAIL_MAX_BYTES = 32 * 1024;
 const GIT_SHA_MIN = 7;
 const GIT_SHA_MAX = 40;
-const ENV_FLAGS_MAX_KEYS = 32;
-const ENV_FLAGS_KEY_MAX = 64;
-const ENV_FLAGS_VAL_MAX = 32;
 const ENV_FLAGS_MAX_BYTES = 1024;
+
+export type EnvFlagSpec = 'boolean' | 'number' | readonly string[];
+
+export const ALLOWLISTED_PERF_ENV_SCHEMA: Readonly<Record<string, EnvFlagSpec>> = {
+  MLX_QWEN4_METAL_PREFILL_PASS_MS: 'number',
+  MLX_QWEN4_CUDA_PREFILL_PASS_MS: 'number',
+  MLX_QWEN4_KV_FORMAT: ['bf16', 'int8', 'nvfp4', 'auto'],
+  MLX_QWEN4_MAX_LANES: 'number',
+  MLX_QWEN4_PAGED: 'boolean',
+  MLX_QWEN4_CUDA_FAST: 'boolean',
+  MLX_QWEN4_SSD_KV: 'boolean',
+  MLX_QWEN4_PREFILL_CHUNK: 'number',
+  MLX_QWEN4_PREFIX_STATE_FP32: 'boolean',
+  MLX_QWEN4_TREE: 'boolean',
+  MLX_QWEN4_GPU_TREE: 'boolean',
+  MLX_QWEN4_MULTI_LANE_TREE: 'boolean',
+  MLX_QWEN4_TREE_MAX_NODES: 'number',
+  MLX_QWEN4_TREE_MIN_NODES: 'number',
+  MLX_QWEN4_PREFILL_MOE_LEGACY: 'boolean',
+  MLX_DFLASH2_DRAFT_LM_HEAD_Q4: 'boolean',
+  MLX_SCHED_MAX_NUM_SEQS: 'number',
+  MLX_SCHED_WATERMARK_FRACTION: 'number',
+  MLX_SCHED_LONG_PREFILL_TOKENS: 'number',
+  MLX_SERVE_FORCE_SERIAL: 'boolean',
+  MLX_PAGED_PER_SEQ_CTX: 'boolean',
+  MLX_PERSIST_PAGED_CACHE: 'boolean',
+  MLX_ENABLE_TF32: 'boolean',
+  MLX_MTP_ADAPTIVE_DEPTH_MODE: ['throughput', 'expected-value', 'expected_value', 'ev'],
+  MLX_MTP_CHAINED_CYCLES: 'boolean',
+  MLX_GOVERNOR_PHYS_FOOTPRINT_GATE: 'boolean',
+  MLX_PROFILE_DECODE: 'boolean',
+  MLX_AGENT_METRICS: 'boolean',
+  MLX_PIPELINE_COUNTER: 'boolean',
+};
+
+const SORTED_PERF_ENV_KEYS: readonly string[] = Object.keys(ALLOWLISTED_PERF_ENV_SCHEMA).sort();
 
 const HEALTH = ['ok', 'loading', 'degraded', 'error'];
 const HOSTS = ['serve', 'launch', 'desktop', 'embedded'];
@@ -99,44 +132,33 @@ export function gitShaOrNull(value: unknown): string | null {
   return value;
 }
 
-function isEnvFlagKey(key: string): boolean {
-  if (key.length <= 4 || key.length > ENV_FLAGS_KEY_MAX || !key.startsWith('MLX_')) return false;
-  for (let i = 4; i < key.length; i++) {
-    const c = key.charCodeAt(i);
-    const upper = c >= 65 && c <= 90;
-    const digit = c >= 48 && c <= 57;
-    if (!upper && !digit && c !== 95) return false;
-  }
-  return true;
-}
-
-function isEnvFlagString(value: string): boolean {
-  if (value.length === 0 || value.length > ENV_FLAGS_VAL_MAX) return false;
-  for (let i = 0; i < value.length; i++) {
-    const c = value.charCodeAt(i);
-    const digit = c >= 48 && c <= 57;
-    const upper = c >= 65 && c <= 90;
-    const lower = c >= 97 && c <= 122;
-    if (!digit && !upper && !lower && c !== 46 && c !== 95 && c !== 45) return false;
-  }
-  return true;
-}
-
-/** Extract allowlisted `MLX_*` perf-tuning env flags (at most 32 keys, sorted deterministically). */
+/** Extract allowlisted `MLX_*` perf-tuning env flags strictly validated per key, sorted deterministically. */
 export function pickEnvFlags(value: unknown): Record<string, string | number | boolean> | null {
   if (!isObj(value)) return null;
   const out: Record<string, string | number | boolean> = {};
   let count = 0;
-  for (const key of Object.keys(value).sort()) {
-    if (count >= ENV_FLAGS_MAX_KEYS) break;
-    if (!isEnvFlagKey(key)) continue;
+  for (const key of SORTED_PERF_ENV_KEYS) {
+    if (!Object.hasOwn(ALLOWLISTED_PERF_ENV_SCHEMA, key) || !Object.hasOwn(value, key)) continue;
+    const spec = ALLOWLISTED_PERF_ENV_SCHEMA[key];
     const raw = value[key];
-    if (typeof raw === 'boolean' || (typeof raw === 'number' && Number.isFinite(raw))) {
-      out[key] = raw;
-      count++;
-    } else if (typeof raw === 'string' && isEnvFlagString(raw)) {
-      out[key] = raw;
-      count++;
+    if (spec === 'boolean') {
+      if (typeof raw === 'boolean') {
+        out[key] = raw;
+        count++;
+      }
+    } else if (spec === 'number') {
+      if (typeof raw === 'number' && Number.isFinite(raw)) {
+        out[key] = raw === 0 ? 0 : raw;
+        count++;
+      }
+    } else if (Array.isArray(spec)) {
+      if (typeof raw === 'string') {
+        const normalized = raw.trim().toLowerCase();
+        if (spec.includes(normalized)) {
+          out[key] = normalized;
+          count++;
+        }
+      }
     }
   }
   return count > 0 ? out : null;
@@ -159,7 +181,9 @@ export function parseEnvFlags(text: unknown): Record<string, string | number | b
   } catch {
     return null;
   }
-  return pickEnvFlags(parsed);
+  const picked = pickEnvFlags(parsed);
+  if (picked === null) return null;
+  return Buffer.byteLength(JSON.stringify(picked)) <= ENV_FLAGS_MAX_BYTES ? picked : null;
 }
 
 function shortText(value: unknown, maxLen: number): string | null {

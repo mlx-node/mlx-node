@@ -51,6 +51,9 @@ use std::time::Instant;
 use crate::profiling;
 use crate::profiling::{GenerationProfile, ItlStall, ItlStats, MemorySnapshot, PhaseProfile};
 
+/// Inter-token latency stall threshold in microseconds (strictly > 500 ms).
+const STALL_THRESHOLD_US: u32 = 500_000;
+
 /// `std::chrono::steady_clock` seconds, the clock of the
 /// `MLX_METAL_COMMAND_TRACE` command stamps, so host spans and GPU command
 /// intervals land on one timeline.
@@ -108,9 +111,18 @@ pub struct DecodeProfiler {
     /// Timestamp of the previous committed token (or first-token TTFT mark).
     /// Only updated when `itl_enabled == true`.
     last_token_at: Option<Instant>,
+    /// Wall-clock origin for `ItlStall.offset_ms`, anchored to the same instant
+    /// `TurnProgress::first_token()` is stamped (falling back to the first
+    /// committed token when `note_progress_first_token()` was not called).
+    /// Only populated when `itl_enabled == true`.
+    stall_origin: Option<Instant>,
     /// Per-token inter-token latency deltas in microseconds.
     /// Remains empty (`Vec::new()`, 0 heap allocation) when `itl_enabled == false`.
     itl_us: Vec<u32>,
+    /// Stalls strictly exceeding [`STALL_THRESHOLD_US`] recorded during `step()`
+    /// as `(token_index, dt_us, offset_ms)`. Remains empty (`Vec::new()`, 0 heap
+    /// allocation) on stall-free turns.
+    stall_records: Vec<(u32, u32, f64)>,
     #[cfg(any(test, feature = "test-hooks"))]
     report_count: std::cell::Cell<u64>,
     memory_before: Option<MemorySnapshot>,
@@ -210,7 +222,9 @@ impl DecodeProfiler {
             first_token_time: None,
             first_token_marked: false,
             last_token_at: None,
+            stall_origin: None,
             itl_us: Vec::new(),
+            stall_records: Vec::new(),
             #[cfg(any(test, feature = "test-hooks"))]
             report_count: std::cell::Cell::new(0),
             memory_before: None,
@@ -309,6 +323,19 @@ impl DecodeProfiler {
         self.memory_after = Some(profiling::snapshot_memory());
     }
 
+    /// Anchor `ItlStall.offset_ms` to the same instant `TurnProgress::first_token()`
+    /// is stamped (idempotent).
+    ///
+    /// Keeps `firstTokenTs + stall.offsetMs` aligned with wall-clock time even
+    /// when an intervening decode forward separates prefill sampling from first
+    /// token commit, without inflating committed inter-token latency (`itl_us`).
+    #[inline]
+    pub fn note_progress_first_token(&mut self) {
+        if self.itl_enabled && self.stall_origin.is_none() {
+            self.stall_origin = Some(Instant::now());
+        }
+    }
+
     /// Mark that the first token has been extracted (for TTFT).
     /// Only records the first call; subsequent calls are no-ops.
     #[inline]
@@ -321,8 +348,13 @@ impl DecodeProfiler {
         if self.enabled {
             self.first_token_time = Some(now);
         }
-        if self.itl_enabled && self.num_tokens <= 1 {
-            self.last_token_at = Some(now);
+        if self.itl_enabled {
+            if self.stall_origin.is_none() {
+                self.stall_origin = Some(now);
+            }
+            if self.num_tokens <= 1 {
+                self.last_token_at = Some(now);
+            }
         }
     }
 
@@ -429,14 +461,24 @@ impl DecodeProfiler {
         self.num_tokens += 1;
         if self.itl_enabled {
             let now = Instant::now();
+            if self.stall_origin.is_none() {
+                self.stall_origin = Some(now);
+            }
             if self.num_tokens > 1
                 && let Some(prev) = self.last_token_at
             {
-                let us = now
+                let dt_us = now
                     .saturating_duration_since(prev)
                     .as_micros()
                     .min(u128::from(u32::MAX)) as u32;
-                self.itl_us.push(us);
+                self.itl_us.push(dt_us);
+                if dt_us > STALL_THRESHOLD_US {
+                    let token_index = self.itl_us.len().min(u32::MAX as usize) as u32;
+                    let offset_ms = self.stall_origin.map_or(0.0, |origin| {
+                        now.saturating_duration_since(origin).as_secs_f64() * 1000.0
+                    });
+                    self.stall_records.push((token_index, dt_us, offset_ms));
+                }
             }
             self.last_token_at = Some(now);
         }
@@ -616,13 +658,13 @@ impl DecodeProfiler {
     /// `top_stalls` contains up to 8 intervals strictly exceeding 500 ms,
     /// sorted descending by `ms`, with 1-based `token_index` after the first
     /// emitted token (i.e. interval 1..2 has `token_index = 1`) and
-    /// `offset_ms` recording milliseconds elapsed from the first emitted token
-    /// to the stalled token's completion.
+    /// `offset_ms` recording milliseconds elapsed from `stall_origin`
+    /// (`progress.first_token()`, or the first committed token if unset) to
+    /// the stalled token's completion.
     pub fn itl_stats(&self) -> Option<ItlStats> {
         if !self.itl_enabled || self.itl_us.is_empty() {
             return None;
         }
-        const STALL_THRESHOLD_US: u32 = 500_000;
         const MAX_TOP_STALLS: usize = 8;
 
         let n = self.itl_us.len();
@@ -645,14 +687,30 @@ impl DecodeProfiler {
         let mut stalls_over_500ms: u32 = 0;
         let mut stalls: Vec<ItlStall> = Vec::new();
         let mut cumulative_us: u64 = 0;
+        let mut record_cursor = 0usize;
         for (idx, &us) in self.itl_us.iter().enumerate() {
             cumulative_us = cumulative_us.saturating_add(u64::from(us));
             if us > STALL_THRESHOLD_US {
                 stalls_over_500ms = stalls_over_500ms.saturating_add(1);
+                let token_index = (idx + 1).min(u32::MAX as usize) as u32;
+                while record_cursor < self.stall_records.len()
+                    && self.stall_records[record_cursor].0 < token_index
+                {
+                    record_cursor += 1;
+                }
+                let offset_ms = if record_cursor < self.stall_records.len()
+                    && self.stall_records[record_cursor].0 == token_index
+                {
+                    let recorded = self.stall_records[record_cursor].2;
+                    record_cursor += 1;
+                    recorded
+                } else {
+                    (cumulative_us as f64) / 1000.0
+                };
                 stalls.push(ItlStall {
-                    token_index: (idx + 1).min(u32::MAX as usize) as u32,
+                    token_index,
                     ms: us as f64 / 1000.0,
-                    offset_ms: Some((cumulative_us as f64) / 1000.0),
+                    offset_ms: Some(offset_ms),
                 });
             }
         }
@@ -709,6 +767,14 @@ impl DecodeProfiler {
     #[doc(hidden)]
     pub fn itl_capacity_for_test(&self) -> usize {
         self.itl_us.capacity()
+    }
+
+    /// Test-only: current allocated capacity of the stall-records buffer
+    /// (0 when disabled or stall-free).
+    #[cfg(any(test, feature = "test-hooks"))]
+    #[doc(hidden)]
+    pub fn stall_records_capacity_for_test(&self) -> usize {
+        self.stall_records.capacity()
     }
 
     /// Copy the MTP acceptance summary into a `PerformanceMetrics`.

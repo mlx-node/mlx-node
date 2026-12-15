@@ -1031,6 +1031,7 @@ impl Inner {
             y.eval();
             if let Some(progress) = progress {
                 progress.first_token();
+                profiler.note_progress_first_token();
             }
             self.eval_caches()?;
             if report_perf {

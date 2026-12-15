@@ -847,4 +847,53 @@ mod tests {
             assert!(free > 0.0);
         }
     }
+
+    mod build_git_sha {
+        include!("../build_git_sha.rs");
+
+        #[test]
+        fn resolve_git_sha_prefers_explicit_then_checkout_head_then_github_sha() {
+            let explicit = "ABCDEF1234567890";
+            let head = "112233445566";
+            let github = "99887766554433221100aabbccddeeff00112233";
+
+            // 1. Explicit MLX_BUILD_GIT_SHA wins over both checkout_head and GITHUB_SHA.
+            assert_eq!(
+                resolve_git_sha(Some(explicit), Some(head), Some(github)),
+                Some("abcdef1234567890".to_string())
+            );
+            // Explicit full 40-char override is preserved verbatim (lowercased).
+            assert_eq!(
+                resolve_git_sha(Some(github), Some(head), None),
+                Some(github.to_string())
+            );
+
+            // 2. Checked-out git HEAD wins over GITHUB_SHA (e.g. tag-checkout release CI).
+            assert_eq!(
+                resolve_git_sha(None, Some(head), Some(github)),
+                Some("112233445566".to_string())
+            );
+            // Invalid explicit env falls through to checkout_head.
+            assert_eq!(
+                resolve_git_sha(Some("not-a-sha!"), Some(head), Some(github)),
+                Some("112233445566".to_string())
+            );
+
+            // 3. GITHUB_SHA is used only when both explicit and checkout_head are absent/invalid,
+            //    and full 40-char SHAs truncate to 12 lowercase hex chars.
+            assert_eq!(
+                resolve_git_sha(None, None, Some(github)),
+                Some("998877665544".to_string())
+            );
+            assert_eq!(
+                resolve_git_sha(Some("short"), Some(""), Some("  AABBCCDDEEFF  ")),
+                Some("aabbccddeeff".to_string())
+            );
+            assert_eq!(resolve_git_sha(None, None, None), None);
+            assert_eq!(
+                resolve_git_sha(Some("zzzzzzz"), Some("123456"), Some("invalid")),
+                None
+            );
+        }
+    }
 }

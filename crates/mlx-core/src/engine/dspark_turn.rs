@@ -3889,6 +3889,7 @@ fn run_flat_dspark_turn_impl<B: FlatDsparkBackend>(
     }
     if let Some(progress) = progress {
         progress.first_token();
+        profiler.note_progress_first_token();
     }
     if report_perf {
         first_token_instant = Some(Instant::now());

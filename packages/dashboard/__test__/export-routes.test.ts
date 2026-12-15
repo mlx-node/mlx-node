@@ -4304,9 +4304,15 @@ describe('export routes', () => {
           chip: 'Apple M4 Max',
           gitSha,
           envFlags: {
-            MLX_KV_FORMAT: 'int8',
-            MLX_PAGED_PREFILL_CHUNK: 2048,
-            MLX_REUSE_CACHE: true,
+            MLX_QWEN4_KV_FORMAT: 'INT8',
+            MLX_QWEN4_MAX_LANES: 8,
+            MLX_QWEN4_PAGED: true,
+            MLX_MTP_ADAPTIVE_DEPTH_MODE: 'ev',
+            // Unlisted keys & opaque filenames must be dropped at ingest and export:
+            MLX_UNLISTED_SECRET: 'foo',
+            MLX_CUSTOM_FLAG: true,
+            MLX_QWEN4_PREFILL_CHUNK: 'review-marker.txt',
+            MLX_QWEN4_TREE: 'review-marker.txt',
             HOME: '/Users/should-not-leak',
           },
         }),
@@ -4346,7 +4352,7 @@ describe('export routes', () => {
           version: '0.0.36',
           chip: 'Apple M4 Max',
           gitSha: 'deadbeef01234567',
-          envFlags: { MLX_WRONG_PROC: true },
+          envFlags: { MLX_QWEN4_SSD_KV: true },
         }),
         JSON.stringify({
           v: 1,
@@ -4395,7 +4401,12 @@ describe('export routes', () => {
     });
     if (!result.ok) throw new Error(result.code);
     const files = zipOf(result.body.path);
-    const setup = JSON.parse(files.get('setup.json')!.toString('utf8')) as {
+    const setupRaw = files.get('setup.json')!.toString('utf8');
+    expect(setupRaw).not.toContain('review-marker.txt');
+    expect(setupRaw).not.toContain('MLX_UNLISTED_SECRET');
+    expect(setupRaw).not.toContain('MLX_CUSTOM_FLAG');
+    expect(setupRaw).not.toContain('should-not-leak');
+    const setup = JSON.parse(setupRaw) as {
       engine: {
         runtime: {
           procs: Array<{
@@ -4412,9 +4423,10 @@ describe('export routes', () => {
       procKey: oldKey,
       gitSha,
       envFlags: {
-        MLX_KV_FORMAT: 'int8',
-        MLX_PAGED_PREFILL_CHUNK: 2048,
-        MLX_REUSE_CACHE: true,
+        MLX_MTP_ADAPTIVE_DEPTH_MODE: 'ev',
+        MLX_QWEN4_KV_FORMAT: 'int8',
+        MLX_QWEN4_MAX_LANES: 8,
+        MLX_QWEN4_PAGED: true,
       },
     });
     expect(setup.engine.runtime.procs[0]?.procKey).not.toBe(newKey);
@@ -4439,6 +4451,113 @@ describe('export routes', () => {
       thermal_state: 'nominal',
       low_power_mode: 0,
     });
+  });
+
+  it('strips unlisted keys and opaque strings from tampered SQLite env_flags_json rows during export', () => {
+    const { agentHome, chatRoot } = seed();
+    const db = openDashboardDb(':memory:');
+    try {
+      const insertProc = db.sqlite.prepare(
+        `INSERT INTO runtime_procs (proc_key, pid, started_at, host, version, env_flags_json, first_ts, last_ts)
+         VALUES (?, ?, ?, 'desktop', '0.0.35', ?, ?, ?)`,
+      );
+      const mixedKey = `${T0 - 3000}-7001`;
+      const badOnlyKey = `${T0 - 2000}-7002`;
+      const validKey = `${T0 - 1000}-7003`;
+      insertProc.run(
+        mixedKey,
+        7001,
+        T0 - 3000,
+        JSON.stringify({
+          MLX_UNLISTED_SECRET: 'foo',
+          MLX_CUSTOM_FLAG: true,
+          MLX_QWEN4_MAX_LANES: 'review-marker.txt',
+          MLX_QWEN4_PAGED: 'review-marker.txt',
+          MLX_QWEN4_KV_FORMAT: 'review-marker.txt',
+          MLX_QWEN4_PREFILL_CHUNK: 2048,
+          MLX_QWEN4_TREE: true,
+          MLX_MTP_ADAPTIVE_DEPTH_MODE: 'EV',
+        }),
+        T0 - 3000,
+        T0,
+      );
+      insertProc.run(
+        badOnlyKey,
+        7002,
+        T0 - 2000,
+        JSON.stringify({
+          MLX_UNLISTED_SECRET: 'foo',
+          MLX_CUSTOM_FLAG: true,
+          MLX_QWEN4_MAX_LANES: 'review-marker.txt',
+          MLX_QWEN4_PAGED: 'review-marker.txt',
+          MLX_QWEN4_KV_FORMAT: 'review-marker.txt',
+        }),
+        T0 - 2000,
+        T0,
+      );
+      insertProc.run(
+        validKey,
+        7003,
+        T0 - 1000,
+        JSON.stringify({
+          MLX_QWEN4_MAX_LANES: 8,
+          MLX_QWEN4_PAGED: true,
+          MLX_QWEN4_KV_FORMAT: 'INT8',
+          MLX_MTP_ADAPTIVE_DEPTH_MODE: 'ev',
+        }),
+        T0 - 1000,
+        T0,
+      );
+
+      const agentSessions = new AgentSessionsReader({ agentHome });
+      const chatSessions = new AgentSessionsReader({ agentHome: join(chatRoot, 'chat-agent'), origin: 'chat' });
+      const snap = takeSnapshot({ agentSessions, chatSessions, dash: db, workIds: new Set([WORK_ID]) }, WORK_ID, {
+        needles: [],
+        keysComplete: true,
+        names: { home, user: USER, host: HOST },
+        setup: {
+          portato: '0.0.35',
+          platform: 'darwin',
+          release: '25.0.0',
+          arch: 'arm64',
+          chip: 'Apple M4 Max',
+          memoryBytes: 64 * 1024 ** 3,
+          agent: null,
+          models: [],
+        },
+        engine: null,
+      })!;
+      const setupRaw = snap.files.find((f) => f.path === 'setup.json')!.raw;
+      expect(setupRaw).not.toContain('review-marker.txt');
+      expect(setupRaw).not.toContain('MLX_UNLISTED_SECRET');
+      expect(setupRaw).not.toContain('MLX_CUSTOM_FLAG');
+
+      const setup = JSON.parse(setupRaw) as {
+        engine: {
+          runtime: {
+            procs: Array<{
+              procKey: string;
+              envFlags: Record<string, string | number | boolean> | null;
+            }>;
+          };
+        };
+      };
+      const byKey = new Map(setup.engine.runtime.procs.map((p) => [p.procKey, p.envFlags]));
+      expect(byKey.get(mixedKey)).toEqual({
+        MLX_MTP_ADAPTIVE_DEPTH_MODE: 'ev',
+        MLX_QWEN4_PREFILL_CHUNK: 2048,
+        MLX_QWEN4_TREE: true,
+      });
+      expect(byKey.get(badOnlyKey)).toBeNull();
+      expect(byKey.get(validKey)).toEqual({
+        MLX_MTP_ADAPTIVE_DEPTH_MODE: 'ev',
+        MLX_QWEN4_KV_FORMAT: 'int8',
+        MLX_QWEN4_MAX_LANES: 8,
+        MLX_QWEN4_PAGED: true,
+      });
+    } finally {
+      db.close();
+    }
   });
 });
 

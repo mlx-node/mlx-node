@@ -11,19 +11,7 @@ fn main() {
     build_ggml_kquant_reference();
 }
 
-/// Validate and normalize a git commit SHA using a plain ASCII hex scanner
-/// (lowercase, 7..=40 hex chars; optionally truncate full 40-char SHAs to 12).
-fn sanitize_git_sha(raw: &str, truncate_full: bool) -> Option<String> {
-    let trimmed = raw.trim();
-    if !(7..=40).contains(&trimmed.len()) || !trimmed.bytes().all(|b| b.is_ascii_hexdigit()) {
-        return None;
-    }
-    let mut lower = trimmed.to_ascii_lowercase();
-    if truncate_full && lower.len() == 40 {
-        lower.truncate(12);
-    }
-    Some(lower)
-}
+include!("build_git_sha.rs");
 
 fn run_git_stdout(manifest_dir: &std::path::Path, args: &[&str]) -> Option<String> {
     let output = std::process::Command::new("git")
@@ -44,17 +32,15 @@ fn emit_build_git_sha() {
     println!("cargo:rerun-if-env-changed=MLX_BUILD_GIT_SHA");
     println!("cargo:rerun-if-env-changed=GITHUB_SHA");
 
-    let env_sha = std::env::var("MLX_BUILD_GIT_SHA")
-        .ok()
-        .and_then(|v| sanitize_git_sha(&v, false))
-        .or_else(|| {
-            std::env::var("GITHUB_SHA")
-                .ok()
-                .and_then(|v| sanitize_git_sha(&v, true))
-        });
+    let explicit_env = std::env::var("MLX_BUILD_GIT_SHA").ok();
+    let github_sha = std::env::var("GITHUB_SHA").ok();
 
-    let sha = if let Some(sha) = env_sha {
-        sha
+    let checkout_head = if explicit_env
+        .as_deref()
+        .and_then(|v| sanitize_git_sha(v, false))
+        .is_some()
+    {
+        None
     } else {
         let manifest_dir = std::env::var_os("CARGO_MANIFEST_DIR")
             .map(std::path::PathBuf::from)
@@ -100,9 +86,14 @@ fn emit_build_git_sha() {
         }
 
         run_git_stdout(&manifest_dir, &["rev-parse", "--short=12", "HEAD"])
-            .and_then(|v| sanitize_git_sha(&v, false))
-            .unwrap_or_default()
     };
+
+    let sha = resolve_git_sha(
+        explicit_env.as_deref(),
+        checkout_head.as_deref(),
+        github_sha.as_deref(),
+    )
+    .unwrap_or_default();
 
     println!("cargo:rustc-env=MLX_BUILD_GIT_SHA={sha}");
 }

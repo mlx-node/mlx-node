@@ -2060,20 +2060,33 @@ describe('runtime sampler', () => {
     expect(measuredSample.diskReadBytes).toBe(0);
   });
 
-  it('stamps gitSha, allowlisted envFlags (dropping secrets/paths), startedAt override, and host VM + thermal sample fields', async () => {
+  it('stamps gitSha, allowlisted envFlags (dropping secrets/paths/filenames), startedAt override, and host VM + thermal sample fields from hostRuntimeStats', async () => {
     const customStartedAt = T0 - 12_345;
+    const hostStatsSpy = vi.fn(() => ({
+      hostAvailableBytes: 28_000_000_000,
+      hostWiredBytes: 16_000_000_000,
+      hostCompressorBytes: 2_000_000_000,
+      thermalState: 'serious',
+      lowPowerMode: true,
+    }));
+    const binding = fakeBinding();
+    binding.state.live = 1;
     sampler = startRuntimeSampler({
-      registry: { listResidentModels: () => [] },
+      registry: { listResidentModels: () => [binding.entry] },
       health: () => ({ status: 'ok' }),
       models: () => [],
       startedAt: customStartedAt,
       env: {
-        MLX_QWEN4_KV_FORMAT: 'int8',
+        MLX_QWEN4_KV_FORMAT: 'INT8',
         MLX_QWEN4_PREFILL_CHUNK: '4096',
-        MLX_QWEN4_PAGED: '1',
+        MLX_QWEN4_MAX_LANES: '8',
+        MLX_QWEN4_PAGED: 'true',
+        MLX_MTP_ADAPTIVE_DEPTH_MODE: 'ev',
+        MLX_UNLISTED_KEY: '1',
         MLX_SERVER_AUTH_TOKEN: 'secret-api-token-xyz',
         MLX_LOG_DIR: '/Users/alice/private-logs',
-        MLX_QWEN4_MAX_LANES: '/etc/shadow',
+        MLX_QWEN4_TREE: 'review-marker.txt',
+        MLX_SCHED_MAX_NUM_SEQS: 'review-marker.txt',
       },
       host: {
         kind: 'serve',
@@ -2092,12 +2105,8 @@ describe('runtime sampler', () => {
       processMemory: () => ({
         physFootprint: 4_000_000_000,
         peakPhysFootprint: 5_000_000_000,
-        hostAvailableBytes: 28_000_000_000,
-        hostWiredBytes: 16_000_000_000,
-        hostCompressorBytes: 2_000_000_000,
-        thermalState: 'serious',
-        lowPowerMode: true,
       }),
+      hostRuntimeStats: hostStatsSpy,
       wiredLimit: () => 1000,
       isAlive: () => true,
       loadProgress: () => null,
@@ -2105,17 +2114,30 @@ describe('runtime sampler', () => {
       work: ledger,
     });
     await flushIo();
+    // Startup tick wrote one sample -> 1 hostRuntimeStats() call.
+    expect(hostStatsSpy).toHaveBeenCalledTimes(1);
     const live = readLive();
     expect(live.startedAt).toBe(customStartedAt);
 
+    // 1s busy heartbeat ticks between 5s samples must NOT call hostRuntimeStats().
+    await vi.advanceTimersByTimeAsync(3_000);
+    expect(hostStatsSpy).toHaveBeenCalledTimes(1);
+
+    // At the 5s busy sample boundary, writeSample() reads hostRuntimeStats() once more.
+    await vi.advanceTimersByTimeAsync(2_000);
+    expect(hostStatsSpy).toHaveBeenCalledTimes(2);
+
     await sampler.stop();
     sampler = null;
+    // Final sample on stop -> 3 calls total.
+    expect(hostStatsSpy).toHaveBeenCalledTimes(3);
 
     const seriesFile = join(dir, `2026-07-21-${process.pid}.jsonl`);
     const raw = readFileSync(seriesFile, 'utf8');
     expect(raw).not.toContain('secret-api-token-xyz');
     expect(raw).not.toContain('/Users/alice/private-logs');
-    expect(raw).not.toContain('/etc/shadow');
+    expect(raw).not.toContain('review-marker.txt');
+    expect(raw).not.toContain('MLX_UNLISTED_KEY');
 
     const persisted = raw
       .trim()
@@ -2127,7 +2149,9 @@ describe('runtime sampler', () => {
       startedAt: customStartedAt,
       gitSha: 'a1b2c3d4e5f6',
       envFlags: {
+        MLX_MTP_ADAPTIVE_DEPTH_MODE: 'ev',
         MLX_QWEN4_KV_FORMAT: 'int8',
+        MLX_QWEN4_MAX_LANES: 8,
         MLX_QWEN4_PAGED: true,
         MLX_QWEN4_PREFILL_CHUNK: 4096,
       },
@@ -2146,12 +2170,14 @@ describe('runtime sampler', () => {
     expect(exitRec).toMatchObject({ k: 'exit', startedAt: customStartedAt });
   });
 
-  it('drops invalid thermalState / host VM counts on sample records and keeps host VM counts when physFootprint is 0', async () => {
+  it('drops invalid thermalState / host VM counts on sample records, handles hostRuntimeStats errors, and keeps host VM counts when physFootprint is 0', async () => {
     const records = start([], {
       processMemory: () => ({
         physFootprint: 0,
         peakPhysFootprint: 0,
         diskReadBytes: 0,
+      }),
+      hostRuntimeStats: () => ({
         hostAvailableBytes: 10_000_000_000,
         hostWiredBytes: -5,
         hostCompressorBytes: 12.5,
@@ -2168,5 +2194,21 @@ describe('runtime sampler', () => {
     expect('hostCompressorBytes' in first).toBe(false);
     expect('thermalState' in first).toBe(false);
     expect(first.lowPowerMode).toBe(false);
+
+    await sampler!.stop();
+    sampler = null;
+
+    // A throwing hostRuntimeStats reader is caught cleanly without dropping the sample.
+    const errRecords = start([], {
+      processMemory: () => null,
+      hostRuntimeStats: () => {
+        throw new Error('host stats unavailable');
+      },
+    });
+    await landed();
+    const fallbackSample = samples(errRecords)[0]!;
+    expect(fallbackSample.k).toBe('sample');
+    expect('hostAvailableBytes' in fallbackSample).toBe(false);
+    expect('thermalState' in fallbackSample).toBe(false);
   });
 });

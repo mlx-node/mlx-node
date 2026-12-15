@@ -31,7 +31,7 @@
  * counter's real advance — the dashboard SUMs these columns.
  */
 
-import { createHash, randomUUID } from 'node:crypto';
+import { createHash, randomUUID, type Hash } from 'node:crypto';
 
 import * as core from '@mlx-node/core';
 import type {
@@ -45,6 +45,7 @@ import type {
   PerformanceMetrics,
   ProcessMemoryStats,
   PromptParts,
+  TurnGovernorCounters,
 } from '@mlx-node/core';
 import {
   isMediaHeldRestartError,
@@ -122,7 +123,26 @@ export interface GovernorTurnStats {
   diskStatePublications: number;
 }
 
-/** Read the process-wide memory-governor status once; null when absent (unit tests or inactive). */
+/** True when the native addon exports `memoryGovernorCounters()` (guarded for partial test mocks). */
+function hasCoreMemoryGovernorCounters(): boolean {
+  try {
+    return typeof core.memoryGovernorCounters === 'function';
+  } catch {
+    return false;
+  }
+}
+
+/** Read narrow, zero-syscall memory-governor counters once; null when absent or inactive. */
+function safeMemoryGovernorCounters(): TurnGovernorCounters | null {
+  try {
+    if (typeof core.memoryGovernorCounters !== 'function') return null;
+    return core.memoryGovernorCounters() ?? null;
+  } catch {
+    return null;
+  }
+}
+
+/** Read the full process-wide memory-governor status once (fallback when `memoryGovernorCounters` is unavailable). */
 function safeMemoryGovernorStatus(): MemoryGovernorStatus | null {
   try {
     if (typeof core.memoryGovernorStatus !== 'function') return null;
@@ -495,6 +515,10 @@ export interface TurnTraceDeps {
   maxConcurrent?: number;
   /** OS process memory reader (read at every turn begin and end). */
   processMemory?: () => ProcessMemoryStats | null;
+  /** Narrow, zero-syscall memory-governor counters reader (preferred at turn boundaries); defaults to `core.memoryGovernorCounters`. */
+  memoryGovernorCounters?: () => TurnGovernorCounters | null;
+  /** Full memory-governor status reader (fallback when `memoryGovernorCounters` is not provided). */
+  memoryGovernorStatus?: () => MemoryGovernorStatus | null;
   /** Process-wide governor counter reader (read at every turn begin and end). */
   governorFullStats?: () => TurnGovDeltaRecord | null;
 }
@@ -559,11 +583,20 @@ export const MAX_PROMPT_REUSE_SESSIONS = 1024;
 export const PROMPT_REUSE_TTL_MS = 24 * 60 * 60 * 1000;
 /** Maximum messages hashed per turn for in-memory prompt-divergence detection (bounds RAM per session). */
 export const MAX_PROMPT_DIVERGE_MESSAGES = 512;
+/** Total byte budget hashed per turn across tools and messages so huge prompts never stall the event loop. */
+export const MAX_PROMPT_FINGERPRINT_BYTES = 256 * 1024;
+/** Fixed head/middle/tail sample window per binary media buffer (`images` / `audio`). */
+export const MEDIA_SAMPLE_BYTES = 4096;
+const MAX_JSON_FINGERPRINT_DEPTH = 64;
 
 interface PromptFingerprint {
-  toolsHash: string;
-  messageHashes: string[];
+  toolsHash: string | undefined;
+  messageHashes: string[] | undefined;
   truncated: boolean;
+}
+
+interface FingerprintBudget {
+  remaining: number;
 }
 
 interface PromptReuseEntry {
@@ -581,47 +614,152 @@ interface GovernorBundle {
   fullCounters: TurnGovDeltaRecord | null;
 }
 
-function hashTools(tools: ChatConfig['tools']): string {
-  if (!Array.isArray(tools) || tools.length === 0) return '';
-  return createHash('sha256').update(JSON.stringify(tools)).digest('hex').slice(0, 16);
+function consumeFingerprintBytes(budget: FingerprintBudget, bytes: number): boolean {
+  if (bytes > budget.remaining) {
+    budget.remaining = 0;
+    return false;
+  }
+  budget.remaining -= bytes;
+  return true;
 }
 
-function hashMessage(msg: ChatMessage): string {
+function feedFingerprintString(h: Hash, value: string, budget: FingerprintBudget): boolean {
+  // UTF-8 byte length is always >= UTF-16 code unit length, so this is an O(1) reject for huge strings.
+  if (value.length > budget.remaining) {
+    budget.remaining = 0;
+    return false;
+  }
+  const bytes = Buffer.byteLength(value, 'utf8');
+  if (!consumeFingerprintBytes(budget, bytes)) return false;
+  h.update(value);
+  return true;
+}
+
+function feedTaggedString(h: Hash, tag: string, value: string | undefined, budget: FingerprintBudget): boolean {
+  if (value === undefined) return true;
+  if (value.length > budget.remaining) {
+    budget.remaining = 0;
+    return false;
+  }
+  if (!feedFingerprintString(h, `${tag}${value.length}:`, budget)) return false;
+  if (!feedFingerprintString(h, value, budget)) return false;
+  return feedFingerprintString(h, '\u0000', budget);
+}
+
+function feedMediaBuffer(h: Hash, buf: Uint8Array, budget: FingerprintBudget): boolean {
+  const len = buf.byteLength;
+  if (!feedFingerprintString(h, `${len}:`, budget)) return false;
+  if (len <= MEDIA_SAMPLE_BYTES * 3) {
+    if (!consumeFingerprintBytes(budget, len)) return false;
+    h.update(buf);
+  } else {
+    const sampled = MEDIA_SAMPLE_BYTES * 3;
+    if (!consumeFingerprintBytes(budget, sampled)) return false;
+    const mid = Math.floor((len - MEDIA_SAMPLE_BYTES) / 2);
+    h.update(buf.subarray(0, MEDIA_SAMPLE_BYTES));
+    h.update(buf.subarray(mid, mid + MEDIA_SAMPLE_BYTES));
+    h.update(buf.subarray(len - MEDIA_SAMPLE_BYTES, len));
+  }
+  return feedFingerprintString(h, '\u0000', budget);
+}
+
+function feedJsonValue(h: Hash, value: unknown, budget: FingerprintBudget, depth: number): boolean {
+  if (depth > MAX_JSON_FINGERPRINT_DEPTH) return false;
+  if (value === null) return feedFingerprintString(h, 'n;', budget);
+  if (typeof value === 'string') return feedTaggedString(h, 's:', value, budget);
+  if (typeof value === 'boolean') return feedFingerprintString(h, value ? 'b:1;' : 'b:0;', budget);
+  if (typeof value === 'number') {
+    const repr = Number.isFinite(value) ? String(value) : 'null';
+    return feedFingerprintString(h, `d:${repr};`, budget);
+  }
+  if (typeof value === 'undefined' || typeof value === 'function' || typeof value === 'symbol') {
+    return feedFingerprintString(h, 'n;', budget);
+  }
+  if (typeof value !== 'object') return false;
+  const toJson = (value as { toJSON?: unknown }).toJSON;
+  if (typeof toJson === 'function') {
+    return feedJsonValue(h, (toJson as () => unknown).call(value), budget, depth + 1);
+  }
+  if (Array.isArray(value)) {
+    if (value.length > budget.remaining) {
+      budget.remaining = 0;
+      return false;
+    }
+    if (!feedFingerprintString(h, `[${value.length}:`, budget)) return false;
+    for (let i = 0; i < value.length; i++) {
+      if (!feedJsonValue(h, value[i], budget, depth + 1)) return false;
+    }
+    return feedFingerprintString(h, ']', budget);
+  }
+  const keys = Object.keys(value);
+  if (keys.length > budget.remaining) {
+    budget.remaining = 0;
+    return false;
+  }
+  if (!feedFingerprintString(h, '{', budget)) return false;
+  const record = value as Record<string, unknown>;
+  for (let i = 0; i < keys.length; i++) {
+    const key = keys[i]!;
+    const prop = record[key];
+    const propKind = typeof prop;
+    if (propKind === 'undefined' || propKind === 'function' || propKind === 'symbol') continue;
+    if (!feedTaggedString(h, 'k:', key, budget)) return false;
+    if (!feedJsonValue(h, prop, budget, depth + 1)) return false;
+  }
+  return feedFingerprintString(h, '}', budget);
+}
+
+function hashTools(tools: ChatConfig['tools'], budget: FingerprintBudget): string | undefined {
+  if (!Array.isArray(tools) || tools.length === 0) return '';
   const h = createHash('sha256');
-  const feedStr = (tag: string, value: string | undefined): void => {
-    if (value === undefined) return;
-    h.update(tag);
-    h.update(String(value.length));
-    h.update(':');
-    h.update(value);
-    h.update('\u0000');
-  };
-  feedStr('r:', typeof msg.role === 'string' ? msg.role : '');
-  feedStr('c:', typeof msg.content === 'string' ? msg.content : '');
-  feedStr('id:', typeof msg.toolCallId === 'string' ? msg.toolCallId : undefined);
-  if (typeof msg.isError === 'boolean') h.update(msg.isError ? 'e:1\u0000' : 'e:0\u0000');
-  feedStr('rc:', typeof msg.reasoningContent === 'string' ? msg.reasoningContent : undefined);
-  if (typeof msg.thinkingEnabled === 'boolean') h.update(msg.thinkingEnabled ? 'te:1\u0000' : 'te:0\u0000');
+  if (!feedJsonValue(h, tools, budget, 0)) return undefined;
+  return h.digest('hex').slice(0, 16);
+}
+
+function hashMessage(msg: ChatMessage, budget: FingerprintBudget): string | undefined {
+  const h = createHash('sha256');
+  if (!feedTaggedString(h, 'r:', typeof msg.role === 'string' ? msg.role : '', budget)) return undefined;
+  if (!feedTaggedString(h, 'c:', typeof msg.content === 'string' ? msg.content : '', budget)) return undefined;
+  if (!feedTaggedString(h, 'id:', typeof msg.toolCallId === 'string' ? msg.toolCallId : undefined, budget)) {
+    return undefined;
+  }
+  if (typeof msg.isError === 'boolean') {
+    if (!feedFingerprintString(h, msg.isError ? 'e:1\u0000' : 'e:0\u0000', budget)) return undefined;
+  }
+  if (
+    !feedTaggedString(h, 'rc:', typeof msg.reasoningContent === 'string' ? msg.reasoningContent : undefined, budget)
+  ) {
+    return undefined;
+  }
+  if (typeof msg.thinkingEnabled === 'boolean') {
+    if (!feedFingerprintString(h, msg.thinkingEnabled ? 'te:1\u0000' : 'te:0\u0000', budget)) return undefined;
+  }
   if (Array.isArray(msg.toolCalls) && msg.toolCalls.length > 0) {
-    feedStr('tc:', JSON.stringify(msg.toolCalls));
+    if (!feedFingerprintString(h, 'tc:', budget)) return undefined;
+    if (!feedJsonValue(h, msg.toolCalls, budget, 0)) return undefined;
+    if (!feedFingerprintString(h, '\u0000', budget)) return undefined;
   }
   if (Array.isArray(msg.images) && msg.images.length > 0) {
-    h.update(`img:${msg.images.length}:`);
+    if (msg.images.length > budget.remaining) {
+      budget.remaining = 0;
+      return undefined;
+    }
+    if (!feedFingerprintString(h, `img:${msg.images.length}:`, budget)) return undefined;
     for (const img of msg.images) {
       if (img instanceof Uint8Array) {
-        h.update(`${img.byteLength}:`);
-        h.update(img);
-        h.update('\u0000');
+        if (!feedMediaBuffer(h, img, budget)) return undefined;
       }
     }
   }
   if (Array.isArray(msg.audio) && msg.audio.length > 0) {
-    h.update(`aud:${msg.audio.length}:`);
+    if (msg.audio.length > budget.remaining) {
+      budget.remaining = 0;
+      return undefined;
+    }
+    if (!feedFingerprintString(h, `aud:${msg.audio.length}:`, budget)) return undefined;
     for (const clip of msg.audio) {
       if (clip instanceof Uint8Array) {
-        h.update(`${clip.byteLength}:`);
-        h.update(clip);
-        h.update('\u0000');
+        if (!feedMediaBuffer(h, clip, budget)) return undefined;
       }
     }
   }
@@ -634,13 +772,25 @@ function computePromptFingerprint(
 ): PromptFingerprint | undefined {
   if (!Array.isArray(messages)) return undefined;
   try {
-    const toolsHash = hashTools(config?.tools);
+    const budget: FingerprintBudget = { remaining: MAX_PROMPT_FINGERPRINT_BYTES };
+    const toolsHash = hashTools(config?.tools, budget);
+    if (toolsHash === undefined) {
+      return { toolsHash: undefined, messageHashes: undefined, truncated: true };
+    }
     const truncated = messages.length > MAX_PROMPT_DIVERGE_MESSAGES;
     const count = truncated ? MAX_PROMPT_DIVERGE_MESSAGES : messages.length;
     const messageHashes: string[] = [];
     for (let i = 0; i < count; i++) {
       const msg = messages[i];
-      messageHashes.push(msg != null && typeof msg === 'object' ? hashMessage(msg) : '');
+      if (msg != null && typeof msg === 'object') {
+        const digest = hashMessage(msg, budget);
+        if (digest === undefined) {
+          return { toolsHash: undefined, messageHashes: undefined, truncated: true };
+        }
+        messageHashes.push(digest);
+      } else {
+        messageHashes.push('');
+      }
     }
     return { toolsHash, messageHashes, truncated };
   } catch {
@@ -1113,20 +1263,52 @@ export class TurnTraceModel implements SessionCapableModel {
 
   /**
    * Read the memory-governor state-tier mode, state-publication counters, and
-   * full per-turn delta counters using AT MOST ONE native `memoryGovernorStatus()`
-   * call per turn boundary, while still respecting any injected test seams.
+   * full per-turn delta counters using AT MOST ONE native call per turn boundary.
+   * Prefers narrow, zero-syscall `memoryGovernorCounters()` by default, falling
+   * back to `memoryGovernorStatus()` only when explicitly injected without
+   * `memoryGovernorCounters` or when an older addon omits `memoryGovernorCounters`.
    */
   private readGovernorBundle(opts: {
     needStateStats: boolean;
     needFullCounters: boolean;
     needStateTierMode: boolean;
   }): GovernorBundle {
-    let rawRead = false;
+    const useCounters =
+      this.deps.memoryGovernorCounters !== undefined ||
+      (this.deps.memoryGovernorStatus === undefined && hasCoreMemoryGovernorCounters());
+
+    let countersRead = false;
+    let rawCounters: TurnGovernorCounters | null = null;
+    const readCounters = (): TurnGovernorCounters | null => {
+      if (!countersRead) {
+        countersRead = true;
+        if (this.deps.memoryGovernorCounters !== undefined) {
+          try {
+            rawCounters = this.deps.memoryGovernorCounters() ?? null;
+          } catch {
+            rawCounters = null;
+          }
+        } else {
+          rawCounters = safeMemoryGovernorCounters();
+        }
+      }
+      return rawCounters;
+    };
+
+    let statusRead = false;
     let rawStatus: MemoryGovernorStatus | null = null;
-    const readRaw = (): MemoryGovernorStatus | null => {
-      if (!rawRead) {
-        rawRead = true;
-        rawStatus = safeMemoryGovernorStatus();
+    const readStatus = (): MemoryGovernorStatus | null => {
+      if (!statusRead) {
+        statusRead = true;
+        if (this.deps.memoryGovernorStatus !== undefined) {
+          try {
+            rawStatus = this.deps.memoryGovernorStatus() ?? null;
+          } catch {
+            rawStatus = null;
+          }
+        } else {
+          rawStatus = safeMemoryGovernorStatus();
+        }
       }
       return rawStatus;
     };
@@ -1139,8 +1321,16 @@ export class TurnTraceModel implements SessionCapableModel {
         } catch {
           stateStats = null;
         }
+      } else if (useCounters) {
+        const c = readCounters();
+        if (c !== null) {
+          stateStats = {
+            publicationsRefused: c.publicationsRefused,
+            diskStatePublications: c.dflash2DiskPublications,
+          };
+        }
       } else {
-        const s = readRaw();
+        const s = readStatus();
         if (s !== null) {
           try {
             stateStats = {
@@ -1162,8 +1352,20 @@ export class TurnTraceModel implements SessionCapableModel {
         } catch {
           fullCounters = null;
         }
+      } else if (useCounters) {
+        const c = readCounters();
+        if (c !== null) {
+          fullCounters = {
+            replans: c.replans,
+            resourceSuspensions: c.resourceSuspensions,
+            resourceTimeouts: c.resourceTimeouts,
+            deniedReservations: c.deniedReservations,
+            metalOutOfMemory: c.metalOutOfMemory,
+            publicationsRefused: c.publicationsRefused,
+          };
+        }
       } else {
-        const s = readRaw();
+        const s = readStatus();
         if (s !== null) {
           try {
             fullCounters = {
@@ -1197,9 +1399,11 @@ export class TurnTraceModel implements SessionCapableModel {
           } catch {
             stateTierMode = undefined;
           }
+        } else if (useCounters) {
+          stateTierMode = readCounters()?.dflash2Disk;
         } else {
           try {
-            stateTierMode = readRaw()?.dflash2States.disk.mode;
+            stateTierMode = readStatus()?.dflash2States.disk.mode;
           } catch {
             stateTierMode = undefined;
           }
@@ -1430,7 +1634,13 @@ export class TurnTraceModel implements SessionCapableModel {
       rec.prevTurnGapMs = Math.max(0, ctx.startMs - previous.endMs);
       rec.prefixReuseLostTokens = Math.max(0, Math.min(previous.promptTokens, prompt) - cached);
       const curr = ctx.promptFingerprint;
-      if (previous.toolsHash !== undefined && previous.messageHashes !== undefined && curr !== undefined) {
+      if (
+        previous.toolsHash !== undefined &&
+        previous.messageHashes !== undefined &&
+        curr !== undefined &&
+        curr.toolsHash !== undefined &&
+        curr.messageHashes !== undefined
+      ) {
         if (previous.toolsHash !== curr.toolsHash) {
           rec.prefixPromptDiverged = 'tools';
         } else {
@@ -1467,7 +1677,9 @@ export class TurnTraceModel implements SessionCapableModel {
       promptTokens: prompt,
       cachedTokens: cached,
       endMs: rec.ts,
-      ...(ctx.promptFingerprint !== undefined
+      ...(ctx.promptFingerprint !== undefined &&
+      ctx.promptFingerprint.toolsHash !== undefined &&
+      ctx.promptFingerprint.messageHashes !== undefined
         ? {
             toolsHash: ctx.promptFingerprint.toolsHash,
             messageHashes: ctx.promptFingerprint.messageHashes,

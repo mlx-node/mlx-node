@@ -745,6 +745,37 @@ pub struct ProcessMemoryStats {
     pub memorystatus_level: Option<f64>,
     /// Host `iogpu.wired_limit_mb` in bytes when > 0 (`None` when unset/0/off macOS).
     pub iogpu_wired_limit: Option<f64>,
+}
+
+/// Read-only snapshot of OS-level process footprint (`proc_pid_rusage`),
+/// swap usage (`vm.swapusage`), memorystatus level, and `iogpu.wired_limit_mb`.
+///
+/// Deliberately excludes `host_memory()` (`/proc/meminfo`, cgroup,
+/// `host_statistics64`) and `NSProcessInfo` reads so per-turn boundaries stay
+/// cheap; see [`host_runtime_stats`] for periodic host VM and thermal sampling.
+#[napi_derive::napi]
+pub fn process_memory_stats() -> ProcessMemoryStats {
+    let (phys_footprint, peak_phys_footprint, disk_read_bytes) = rusage();
+    let swap = swap_usage_bytes();
+    ProcessMemoryStats {
+        phys_footprint: phys_footprint as f64,
+        peak_phys_footprint: peak_phys_footprint as f64,
+        disk_read_bytes: disk_read_bytes as f64,
+        swap_used: swap.map(|(used, _)| used as f64),
+        swap_total: swap.map(|(_, total)| total as f64),
+        memorystatus_level: memorystatus_level().map(|level| level as f64),
+        iogpu_wired_limit: iogpu_wired_limit_bytes().map(|bytes| bytes as f64),
+    }
+}
+
+/// Snapshot of host VM memory counters and macOS thermal / low-power state.
+///
+/// Separated from [`ProcessMemoryStats`] so per-turn boundaries never incur
+/// `host_memory()` (`/proc/meminfo`, cgroup, `host_statistics64`) or
+/// `NSProcessInfo` overhead; intended for periodic background runtime sampling.
+#[napi_derive::napi(object, js_name = "HostRuntimeStats")]
+#[derive(Clone, Debug, PartialEq)]
+pub struct HostRuntimeStats {
     /// Host available memory (free + clean file cache) in bytes (`None` if unreadable).
     pub host_available_bytes: Option<f64>,
     /// Host wired memory in bytes (`None` if unreadable).
@@ -757,23 +788,14 @@ pub struct ProcessMemoryStats {
     pub low_power_mode: Option<bool>,
 }
 
-/// Read-only snapshot of OS-level process footprint (`proc_pid_rusage`),
-/// host VM memory counters, swap usage (`vm.swapusage`), memorystatus level,
-/// `iogpu.wired_limit_mb`, and macOS thermal / low-power state.
+/// Read-only snapshot of host VM memory counters (`host_memory()`) and macOS
+/// thermal / low-power state (`NSProcessInfo`). Intended for periodic
+/// background sampling rather than per-turn dispatch.
 #[napi_derive::napi]
-pub fn process_memory_stats() -> ProcessMemoryStats {
-    let (phys_footprint, peak_phys_footprint, disk_read_bytes) = rusage();
-    let swap = swap_usage_bytes();
+pub fn host_runtime_stats() -> HostRuntimeStats {
     let host = host_memory();
     let (thermal_state, low_power_mode) = thermal_and_power_state();
-    ProcessMemoryStats {
-        phys_footprint: phys_footprint as f64,
-        peak_phys_footprint: peak_phys_footprint as f64,
-        disk_read_bytes: disk_read_bytes as f64,
-        swap_used: swap.map(|(used, _)| used as f64),
-        swap_total: swap.map(|(_, total)| total as f64),
-        memorystatus_level: memorystatus_level().map(|level| level as f64),
-        iogpu_wired_limit: iogpu_wired_limit_bytes().map(|bytes| bytes as f64),
+    HostRuntimeStats {
         host_available_bytes: host.map(|h| h.available() as f64),
         host_wired_bytes: host.map(|h| h.wired as f64),
         host_compressor_bytes: host.map(|h| h.compressor as f64),
@@ -841,11 +863,37 @@ pub mod test_hooks {
 
 #[cfg(test)]
 mod tests {
-    use super::process_memory_stats;
+    use super::{host_runtime_stats, process_memory_stats};
 
     #[test]
-    fn process_memory_stats_populates_host_vm_and_thermal_fields() {
+    fn process_memory_stats_reports_process_only_fields() {
         let stats = process_memory_stats();
+        #[cfg(target_os = "macos")]
+        {
+            assert!(
+                stats.phys_footprint > 0.0,
+                "expected positive phys_footprint on macOS, got {stats:?}"
+            );
+            assert!(
+                stats.peak_phys_footprint >= stats.phys_footprint,
+                "expected peak >= current phys_footprint, got {stats:?}"
+            );
+            assert!(
+                stats.swap_used.is_some() && stats.swap_total.is_some(),
+                "expected vm.swapusage on macOS, got {stats:?}"
+            );
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            assert_eq!(stats.phys_footprint, 0.0);
+            assert_eq!(stats.swap_used, None);
+            assert_eq!(stats.iogpu_wired_limit, None);
+        }
+    }
+
+    #[test]
+    fn host_runtime_stats_populates_host_vm_and_thermal_fields() {
+        let stats = host_runtime_stats();
         #[cfg(target_os = "macos")]
         {
             assert!(

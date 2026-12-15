@@ -26,42 +26,51 @@ export type RuntimeCapability = 'chat' | 'audio' | 'rerank' | 'decision';
 export type ThermalState = 'nominal' | 'fair' | 'serious' | 'critical';
 export const THERMAL_STATES: readonly ThermalState[] = ['nominal', 'fair', 'serious', 'critical'];
 
+export type EnvFlagSpec = 'boolean' | 'number' | readonly string[];
+
+/**
+ * Strict per-key typed schema of performance-tuning `MLX_*` env vars persisted on
+ * {@link RuntimeProcRecord.envFlags}. Never includes paths, auth tokens, URLs, or
+ * arbitrary user text.
+ */
+export const ALLOWLISTED_PERF_ENV_SCHEMA: Readonly<Record<string, EnvFlagSpec>> = {
+  MLX_QWEN4_METAL_PREFILL_PASS_MS: 'number',
+  MLX_QWEN4_CUDA_PREFILL_PASS_MS: 'number',
+  MLX_QWEN4_KV_FORMAT: ['bf16', 'int8', 'nvfp4', 'auto'],
+  MLX_QWEN4_MAX_LANES: 'number',
+  MLX_QWEN4_PAGED: 'boolean',
+  MLX_QWEN4_CUDA_FAST: 'boolean',
+  MLX_QWEN4_SSD_KV: 'boolean',
+  MLX_QWEN4_PREFILL_CHUNK: 'number',
+  MLX_QWEN4_PREFIX_STATE_FP32: 'boolean',
+  MLX_QWEN4_TREE: 'boolean',
+  MLX_QWEN4_GPU_TREE: 'boolean',
+  MLX_QWEN4_MULTI_LANE_TREE: 'boolean',
+  MLX_QWEN4_TREE_MAX_NODES: 'number',
+  MLX_QWEN4_TREE_MIN_NODES: 'number',
+  MLX_QWEN4_PREFILL_MOE_LEGACY: 'boolean',
+  MLX_DFLASH2_DRAFT_LM_HEAD_Q4: 'boolean',
+  MLX_SCHED_MAX_NUM_SEQS: 'number',
+  MLX_SCHED_WATERMARK_FRACTION: 'number',
+  MLX_SCHED_LONG_PREFILL_TOKENS: 'number',
+  MLX_SERVE_FORCE_SERIAL: 'boolean',
+  MLX_PAGED_PER_SEQ_CTX: 'boolean',
+  MLX_PERSIST_PAGED_CACHE: 'boolean',
+  MLX_ENABLE_TF32: 'boolean',
+  MLX_MTP_ADAPTIVE_DEPTH_MODE: ['throughput', 'expected-value', 'expected_value', 'ev'],
+  MLX_MTP_CHAINED_CYCLES: 'boolean',
+  MLX_GOVERNOR_PHYS_FOOTPRINT_GATE: 'boolean',
+  MLX_PROFILE_DECODE: 'boolean',
+  MLX_AGENT_METRICS: 'boolean',
+  MLX_PIPELINE_COUNTER: 'boolean',
+};
+
 /**
  * Explicit allowlist of numeric / boolean / enum performance-tuning `MLX_*` env
  * vars persisted on {@link RuntimeProcRecord.envFlags}. Never includes paths,
  * auth tokens, URLs, or arbitrary user text.
  */
-export const ALLOWLISTED_PERF_ENV_FLAGS = [
-  'MLX_QWEN4_METAL_PREFILL_PASS_MS',
-  'MLX_QWEN4_CUDA_PREFILL_PASS_MS',
-  'MLX_QWEN4_KV_FORMAT',
-  'MLX_QWEN4_MAX_LANES',
-  'MLX_QWEN4_PAGED',
-  'MLX_QWEN4_CUDA_FAST',
-  'MLX_QWEN4_SSD_KV',
-  'MLX_QWEN4_PREFILL_CHUNK',
-  'MLX_QWEN4_PREFIX_STATE_FP32',
-  'MLX_QWEN4_TREE',
-  'MLX_QWEN4_GPU_TREE',
-  'MLX_QWEN4_MULTI_LANE_TREE',
-  'MLX_QWEN4_TREE_MAX_NODES',
-  'MLX_QWEN4_TREE_MIN_NODES',
-  'MLX_QWEN4_PREFILL_MOE_LEGACY',
-  'MLX_DFLASH2_DRAFT_LM_HEAD_Q4',
-  'MLX_SCHED_MAX_NUM_SEQS',
-  'MLX_SCHED_WATERMARK_FRACTION',
-  'MLX_SCHED_LONG_PREFILL_TOKENS',
-  'MLX_SERVE_FORCE_SERIAL',
-  'MLX_PAGED_PER_SEQ_CTX',
-  'MLX_PERSIST_PAGED_CACHE',
-  'MLX_ENABLE_TF32',
-  'MLX_MTP_ADAPTIVE_DEPTH_MODE',
-  'MLX_MTP_CHAINED_CYCLES',
-  'MLX_GOVERNOR_PHYS_FOOTPRINT_GATE',
-  'MLX_PROFILE_DECODE',
-  'MLX_AGENT_METRICS',
-  'MLX_PIPELINE_COUNTER',
-] as const;
+export const ALLOWLISTED_PERF_ENV_FLAGS: readonly string[] = Object.keys(ALLOWLISTED_PERF_ENV_SCHEMA);
 
 export type AllowlistedPerfEnvFlag = (typeof ALLOWLISTED_PERF_ENV_FLAGS)[number];
 
@@ -88,61 +97,86 @@ export function gitShaOf(value: unknown): string | undefined {
 function parseDecimalNumber(value: string): number | undefined {
   if (value.length === 0 || value.length > ENV_FLAG_VALUE_MAX) return undefined;
   let i = 0;
-  const first = value.charCodeAt(0);
-  if (first === 45 || first === 43) {
+  if (value.charCodeAt(0) === 45) {
     i = 1;
-    if (value.length === 1) return undefined;
   }
-  let sawDigit = false;
-  let sawDot = false;
-  for (; i < value.length; i++) {
+  const intStart = i;
+  while (i < value.length) {
     const c = value.charCodeAt(i);
-    if (c >= 48 && c <= 57) {
-      sawDigit = true;
-    } else if (c === 46 && !sawDot) {
-      sawDot = true;
-    } else {
-      return undefined;
-    }
+    if (c < 48 || c > 57) break;
+    i++;
   }
-  if (!sawDigit) return undefined;
+  if (i === intStart) return undefined;
+  if (i < value.length) {
+    if (value.charCodeAt(i) !== 46) return undefined;
+    i++;
+    const fracStart = i;
+    while (i < value.length) {
+      const c = value.charCodeAt(i);
+      if (c < 48 || c > 57) break;
+      i++;
+    }
+    if (i === fracStart) return undefined;
+  }
   const num = Number(value);
   if (!Number.isFinite(num)) return undefined;
   return num === 0 ? 0 : num;
 }
 
-function safeEnvEnumIdent(value: string): string | undefined {
-  if (value.length === 0 || value.length > ENV_FLAG_VALUE_MAX) return undefined;
-  let sawAlnum = false;
-  for (let i = 0; i < value.length; i++) {
-    const c = value.charCodeAt(i);
-    const digit = c >= 48 && c <= 57;
-    const upper = c >= 65 && c <= 90;
-    const lower = c >= 97 && c <= 122;
-    if (digit || upper || lower) {
-      sawAlnum = true;
-    } else if (c !== 46 && c !== 95 && c !== 45) {
-      return undefined;
-    }
+/**
+ * Parse and validate one allowlisted env flag value according to its strict
+ * per-key {@link EnvFlagSpec}. Rejects any value outside the key's exact type
+ * or closed enum set.
+ */
+export function parseAllowlistedEnvFlagValue(spec: EnvFlagSpec, raw: unknown): string | number | boolean | undefined {
+  if (spec === 'boolean') {
+    if (typeof raw === 'boolean') return raw;
+    if (typeof raw !== 'string') return undefined;
+    const trimmed = raw.trim();
+    if (trimmed.length === 0 || trimmed.length > ENV_FLAG_VALUE_MAX) return undefined;
+    const lower = trimmed.toLowerCase();
+    if (lower === '1' || lower === 'true' || lower === 'on') return true;
+    if (lower === '0' || lower === 'false' || lower === 'off') return false;
+    return undefined;
   }
-  return sawAlnum ? value : undefined;
-}
-
-function parseEnvFlagValue(raw: unknown): string | number | boolean | undefined {
-  if (typeof raw === 'boolean') return raw;
-  if (typeof raw === 'number') {
-    if (!Number.isFinite(raw)) return undefined;
-    return raw === 0 ? 0 : raw;
+  if (spec === 'number') {
+    if (typeof raw === 'number') {
+      if (!Number.isFinite(raw)) return undefined;
+      return raw === 0 ? 0 : raw;
+    }
+    if (typeof raw !== 'string') return undefined;
+    return parseDecimalNumber(raw.trim());
   }
   if (typeof raw !== 'string') return undefined;
   const trimmed = raw.trim();
   if (trimmed.length === 0 || trimmed.length > ENV_FLAG_VALUE_MAX) return undefined;
   const lower = trimmed.toLowerCase();
-  if (lower === '1' || lower === 'true' || lower === 'on') return true;
-  if (lower === '0' || lower === 'false' || lower === 'off') return false;
-  const num = parseDecimalNumber(trimmed);
-  if (num !== undefined) return num;
-  return safeEnvEnumIdent(trimmed);
+  return spec.includes(lower) ? lower : undefined;
+}
+
+/**
+ * Sanitize an untrusted `envFlags` map against {@link ALLOWLISTED_PERF_ENV_SCHEMA},
+ * preserving deterministic sorted key order and the {@link ENV_FLAGS_MAX_BYTES} cap.
+ * Returns `undefined` when no valid allowlisted flags remain.
+ */
+export function sanitizeEnvFlags(raw: unknown): Record<string, string | number | boolean> | undefined {
+  if (typeof raw !== 'object' || raw === null || Array.isArray(raw)) return undefined;
+  const source = raw as Record<string, unknown>;
+  const out: Record<string, string | number | boolean> = {};
+  let count = 0;
+  for (const key of SORTED_PERF_ENV_FLAGS) {
+    const spec = ALLOWLISTED_PERF_ENV_SCHEMA[key];
+    if (spec === undefined) continue;
+    const parsed = parseAllowlistedEnvFlagValue(spec, source[key]);
+    if (parsed === undefined) continue;
+    out[key] = parsed;
+    if (Buffer.byteLength(JSON.stringify(out), 'utf8') > ENV_FLAGS_MAX_BYTES) {
+      delete out[key];
+      break;
+    }
+    count += 1;
+  }
+  return count > 0 ? out : undefined;
 }
 
 /**
@@ -153,20 +187,7 @@ function parseEnvFlagValue(raw: unknown): string | number | boolean | undefined 
 export function collectAllowlistedEnvFlags(
   env: Readonly<Record<string, string | number | boolean | undefined>>,
 ): Record<string, string | number | boolean> | undefined {
-  if (typeof env !== 'object' || env === null) return undefined;
-  const out: Record<string, string | number | boolean> = {};
-  let count = 0;
-  for (const key of SORTED_PERF_ENV_FLAGS) {
-    const parsed = parseEnvFlagValue(env[key]);
-    if (parsed === undefined) continue;
-    out[key] = parsed;
-    if (Buffer.byteLength(JSON.stringify(out), 'utf8') > ENV_FLAGS_MAX_BYTES) {
-      delete out[key];
-      break;
-    }
-    count += 1;
-  }
-  return count > 0 ? out : undefined;
+  return sanitizeEnvFlags(env);
 }
 
 /** Per file; beyond it only `load` and `exit` records are appended. */
@@ -704,7 +725,7 @@ export class RuntimeTrace {
     this.dir = opts.dir ?? metricsRuntimeDir();
     const { gitSha: rawGitSha, envFlags: rawEnvFlags, ...restProc } = opts.proc;
     const gitSha = gitShaOf(rawGitSha);
-    const envFlags = rawEnvFlags !== undefined ? collectAllowlistedEnvFlags(rawEnvFlags) : undefined;
+    const envFlags = rawEnvFlags !== undefined ? sanitizeEnvFlags(rawEnvFlags) : undefined;
     this.proc = {
       ...restProc,
       ...(gitSha !== undefined ? { gitSha } : {}),

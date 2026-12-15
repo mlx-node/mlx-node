@@ -15,7 +15,13 @@ import { cpus, totalmem } from 'node:os';
 import { join, resolve } from 'node:path';
 
 import * as core from '@mlx-node/core';
-import { hostFormFactor, memoryStats, type RuntimeCapabilities, type SchedulerStats } from '@mlx-node/core';
+import {
+  hostFormFactor,
+  memoryStats,
+  type HostRuntimeStats,
+  type RuntimeCapabilities,
+  type SchedulerStats,
+} from '@mlx-node/core';
 import { MODEL_FAMILY_DATA } from '@mlx-node/lm/family-data';
 
 import pkgJson from '../../package.json' with { type: 'json' };
@@ -241,6 +247,8 @@ export interface RuntimeSamplerDeps {
   memory?: () => { activeBytes: number; peakBytes: number; cacheBytes: number };
   /** Process-level OS footprint (`ri_phys_footprint`) and host swap usage; defaults to the native addon. */
   processMemory?: () => ProcessMemorySample | null;
+  /** Host VM memory and macOS thermal / low-power snapshot (periodic sample only); defaults to the native addon. */
+  hostRuntimeStats?: () => HostRuntimeStats | null | undefined;
   wiredLimit?: () => number;
   /** Laptop or desktop; defaults to the native addon, read once per sampler. */
   formFactor?: () => HostFormFactor | null;
@@ -322,7 +330,7 @@ function safeWiredLimit(): number {
   }
 }
 
-/** Process-level OS footprint, disk reads, swap, host VM, memorystatus, and thermal/power sample. */
+/** Process-level OS footprint, disk reads, swap, and memorystatus sample. */
 export interface ProcessMemorySample {
   physFootprint: number;
   peakPhysFootprint: number;
@@ -330,11 +338,6 @@ export interface ProcessMemorySample {
   diskReadBytes?: number | null;
   swapTotal?: number | null;
   memorystatusLevel?: number | null;
-  hostAvailableBytes?: number | null;
-  hostWiredBytes?: number | null;
-  hostCompressorBytes?: number | null;
-  thermalState?: string | null;
-  lowPowerMode?: boolean | null;
 }
 
 /** True when `proc_pid_rusage()` actually measured the process (non-zero footprint vs unsupported `(0, 0, 0)` sentinel). */
@@ -350,12 +353,19 @@ interface CoreProcessMemoryModule {
     swapUsed?: number | null;
     swapTotal?: number | null;
     memorystatusLevel?: number | null;
-    hostAvailableBytes?: number | null;
-    hostWiredBytes?: number | null;
-    hostCompressorBytes?: number | null;
-    thermalState?: string | null;
-    lowPowerMode?: boolean | null;
   };
+  hostRuntimeStats?: () => HostRuntimeStats;
+}
+
+function safeHostRuntimeStats(): HostRuntimeStats | undefined {
+  try {
+    const read = (core as unknown as CoreProcessMemoryModule).hostRuntimeStats;
+    if (typeof read !== 'function') return undefined;
+    const stats = read();
+    return stats && typeof stats === 'object' ? stats : undefined;
+  } catch {
+    return undefined;
+  }
 }
 
 function safeProcessMemory(): ProcessMemorySample | null {
@@ -394,22 +404,7 @@ function safeProcessMemory(): ProcessMemorySample | null {
       stats.memorystatusLevel >= 0
         ? stats.memorystatusLevel
         : null;
-    const hostAvailableBytes = nonNegInt(stats.hostAvailableBytes) ?? null;
-    const hostWiredBytes = nonNegInt(stats.hostWiredBytes) ?? null;
-    const hostCompressorBytes = nonNegInt(stats.hostCompressorBytes) ?? null;
-    const thermalState = enumOf(stats.thermalState, THERMAL_STATES) ?? null;
-    const lowPowerMode = typeof stats.lowPowerMode === 'boolean' ? stats.lowPowerMode : null;
-    if (
-      !measuredRusage &&
-      swapUsed === null &&
-      swapTotal === null &&
-      memorystatusLevel === null &&
-      hostAvailableBytes === null &&
-      hostWiredBytes === null &&
-      hostCompressorBytes === null &&
-      thermalState === null &&
-      lowPowerMode === null
-    ) {
+    if (!measuredRusage && swapUsed === null && swapTotal === null && memorystatusLevel === null) {
       return null;
     }
     return {
@@ -419,11 +414,6 @@ function safeProcessMemory(): ProcessMemorySample | null {
       ...(diskReadBytes !== null ? { diskReadBytes } : {}),
       ...(swapTotal !== null ? { swapTotal } : {}),
       ...(memorystatusLevel !== null ? { memorystatusLevel } : {}),
-      ...(hostAvailableBytes !== null ? { hostAvailableBytes } : {}),
-      ...(hostWiredBytes !== null ? { hostWiredBytes } : {}),
-      ...(hostCompressorBytes !== null ? { hostCompressorBytes } : {}),
-      ...(thermalState !== null ? { thermalState } : {}),
-      ...(lowPowerMode !== null ? { lowPowerMode } : {}),
     };
   } catch {
     return null;
@@ -1066,6 +1056,7 @@ class Sampler implements RuntimeSampler {
   private readonly startedAt: number;
   private readonly memory: () => { activeBytes: number; peakBytes: number; cacheBytes: number };
   private readonly processMemory: () => ProcessMemorySample | null;
+  private readonly hostRuntimeStats: () => HostRuntimeStats | null | undefined;
   private readonly freeDeviceMemory: () => number | null;
   private readonly wiredLimit: number;
   private readonly formFactor: HostFormFactor | null;
@@ -1117,6 +1108,7 @@ class Sampler implements RuntimeSampler {
     this.dir = deps.dir ?? metricsRuntimeDir();
     this.memory = deps.memory ?? safeMemory;
     this.processMemory = deps.processMemory ?? safeProcessMemory;
+    this.hostRuntimeStats = deps.hostRuntimeStats ?? safeHostRuntimeStats;
     this.wiredLimit = finiteOr0((deps.wiredLimit ?? safeWiredLimit)());
     this.formFactor = (deps.formFactor ?? safeFormFactor)();
     let caps: Partial<RuntimeCapabilities> | null = null;
@@ -1325,6 +1317,15 @@ class Sampler implements RuntimeSampler {
     return snap.procMem;
   }
 
+  private readHostRuntimeStats(): HostRuntimeStats | undefined {
+    try {
+      const stats = this.hostRuntimeStats();
+      return stats && typeof stats === 'object' ? stats : undefined;
+    } catch {
+      return undefined;
+    }
+  }
+
   private freeVramOf(snap: TickSnapshot): number | null {
     if (snap.freeVramBytes === undefined) {
       try {
@@ -1469,15 +1470,18 @@ class Sampler implements RuntimeSampler {
       ) {
         rec.memorystatusLevel = procMem.memorystatusLevel;
       }
-      const hostAvailableBytes = nonNegInt(procMem.hostAvailableBytes);
+    }
+    const hostStats = this.readHostRuntimeStats();
+    if (hostStats !== undefined) {
+      const hostAvailableBytes = nonNegInt(hostStats.hostAvailableBytes);
       if (hostAvailableBytes !== undefined) rec.hostAvailableBytes = hostAvailableBytes;
-      const hostWiredBytes = nonNegInt(procMem.hostWiredBytes);
+      const hostWiredBytes = nonNegInt(hostStats.hostWiredBytes);
       if (hostWiredBytes !== undefined) rec.hostWiredBytes = hostWiredBytes;
-      const hostCompressorBytes = nonNegInt(procMem.hostCompressorBytes);
+      const hostCompressorBytes = nonNegInt(hostStats.hostCompressorBytes);
       if (hostCompressorBytes !== undefined) rec.hostCompressorBytes = hostCompressorBytes;
-      const thermalState = enumOf(procMem.thermalState, THERMAL_STATES);
+      const thermalState = enumOf(hostStats.thermalState, THERMAL_STATES);
       if (thermalState !== undefined) rec.thermalState = thermalState;
-      if (typeof procMem.lowPowerMode === 'boolean') rec.lowPowerMode = procMem.lowPowerMode;
+      if (typeof hostStats.lowPowerMode === 'boolean') rec.lowPowerMode = hostStats.lowPowerMode;
     }
     const freeVramBytes = this.freeVramOf(snap);
     if (freeVramBytes !== null) rec.freeVramBytes = freeVramBytes;

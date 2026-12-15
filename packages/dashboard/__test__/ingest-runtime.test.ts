@@ -15,6 +15,7 @@ import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it } from 'vite-plus/test';
 
 import {
+  ALLOWLISTED_PERF_ENV_FLAGS,
   RuntimeTrace,
   type RuntimeGovernorRecord,
   type RuntimeLoadRecord,
@@ -31,7 +32,13 @@ import {
   runtimeSamples,
   runtimeSched,
 } from '../src/db/schema.js';
-import { ingestRuntime } from '../src/ingest/runtime.js';
+import {
+  ALLOWLISTED_PERF_ENV_SCHEMA,
+  envFlagsJsonOrNull,
+  ingestRuntime,
+  parseEnvFlags,
+  pickEnvFlags,
+} from '../src/ingest/runtime.js';
 
 const DAY_MS = 86_400_000;
 const T0 = Date.UTC(2026, 10, 10, 9, 0, 0);
@@ -773,19 +780,26 @@ describe('ingestRuntime', () => {
       version: '0.0.35',
       gitSha: 'a1b2c3d4e5f60718293a4b5c6d7e8f9012345678',
       envFlags: {
+        // Valid allowlisted keys in unsorted order:
+        MLX_SCHED_WATERMARK_FRACTION: 0.85,
+        MLX_QWEN4_PAGED: true,
+        MLX_QWEN4_MAX_LANES: 8,
+        MLX_QWEN4_KV_FORMAT: 'INT8',
+        MLX_MTP_ADAPTIVE_DEPTH_MODE: 'ev',
+        // Unlisted MLX_* and non-MLX keys must be dropped:
+        MLX_UNLISTED_SECRET: 'foo',
+        MLX_CUSTOM_FLAG: true,
         MLX_Z_FLAG: 'host-gate_1.2',
-        MLX_A_FLAG: true,
-        MLX_B_NUM: 2048,
-        // Unsafe keys & values must be stripped cleanly:
         HOME: '/Users/alice',
         mlx_lower: 1,
         MLX_: 'empty_suffix',
-        MLX_BAD_PATH: '/Users/alice/secret',
-        MLX_BAD_BACKSLASH: 'foo\\bar',
-        MLX_BAD_SPACE: 'hello world',
-        MLX_TOO_LONG: 'x'.repeat(33),
-        MLX_NAN: Number.NaN,
-        MLX_OBJ: { nested: true },
+        // Wrong-type values and opaque filenames on allowlisted keys must be dropped:
+        MLX_QWEN4_PREFILL_CHUNK: 'review-marker.txt',
+        MLX_QWEN4_TREE_MAX_NODES: true,
+        MLX_QWEN4_TREE_MIN_NODES: Number.NaN,
+        MLX_QWEN4_TREE: 'review-marker.txt',
+        MLX_QWEN4_CUDA_FAST: 1,
+        MLX_QWEN4_SSD_KV: 'true',
       },
     };
     const validSample = {
@@ -827,11 +841,14 @@ describe('ingestRuntime', () => {
       thermalState: 'melting',
       lowPowerMode: 'yes',
     };
-    // Proc with invalid gitSha and oversized envFlags (> 1024 bytes serialized) -> both become null.
-    const oversizedFlags: Record<string, string> = {};
-    for (let i = 0; i < 32; i++) {
-      oversizedFlags[`MLX_LONG_KEY_NAME_${String(i).padStart(2, '0')}`] = 'v'.repeat(30);
+    // Proc with invalid gitSha and oversized valid envFlags (> 1024 bytes serialized) -> both become null.
+    const oversizedFlags: Record<string, string | number | boolean> = {};
+    for (const [key, spec] of Object.entries(ALLOWLISTED_PERF_ENV_SCHEMA)) {
+      if (spec === 'boolean') oversizedFlags[key] = false;
+      else if (spec === 'number') oversizedFlags[key] = 1.234567890123456e100;
+      else oversizedFlags[key] = spec[1] ?? spec[0]!;
     }
+    expect(Buffer.byteLength(JSON.stringify(oversizedFlags))).toBeGreaterThan(1024);
     const invalidProc = {
       v: 1,
       k: 'proc',
@@ -843,12 +860,8 @@ describe('ingestRuntime', () => {
       gitSha: 'ABCDEF1', // uppercase rejected
       envFlags: oversizedFlags,
     };
-    // Proc with short valid 7-char gitSha and >32 short valid keys -> capped at 32 sorted keys.
-    const manyFlags: Record<string, number> = {};
-    for (let i = 39; i >= 0; i--) {
-      manyFlags[`MLX_K${String(i).padStart(2, '0')}`] = i;
-    }
-    const cappedProc = {
+    // Proc with valid 7-char gitSha and ONLY unlisted keys / opaque filenames on allowlisted keys -> envFlagsJson becomes null.
+    const onlyInvalidFlagsProc = {
       v: 1,
       k: 'proc',
       ts: T0,
@@ -857,13 +870,20 @@ describe('ingestRuntime', () => {
       host: 'serve',
       version: '0.0.35',
       gitSha: '0123456',
-      envFlags: manyFlags,
+      envFlags: {
+        MLX_UNLISTED_SECRET: 'foo',
+        MLX_CUSTOM_FLAG: true,
+        MLX_QWEN4_MAX_LANES: 'review-marker.txt',
+        MLX_QWEN4_PAGED: 'review-marker.txt',
+        MLX_QWEN4_KV_FORMAT: 'review-marker.txt',
+        MLX_MTP_ADAPTIVE_DEPTH_MODE: 'review-marker.txt',
+      },
     };
 
     mkdirSync(dir, { recursive: true });
     writeFileSync(
       join(dir, '2026-11-10-4001.jsonl'),
-      `${[validProc, validSample, falseLowPowerSample, invalidSample, invalidProc, cappedProc]
+      `${[validProc, validSample, falseLowPowerSample, invalidSample, invalidProc, onlyInvalidFlagsProc]
         .map((r) => JSON.stringify(r))
         .join('\n')}\n`,
     );
@@ -880,19 +900,24 @@ describe('ingestRuntime', () => {
     );
     expect(procsByPid.get(4001)).toMatchObject({
       gitSha: 'a1b2c3d4e5f60718293a4b5c6d7e8f9012345678',
-      // Sorted key order, unsafe entries stripped:
-      envFlagsJson: JSON.stringify({ MLX_A_FLAG: true, MLX_B_NUM: 2048, MLX_Z_FLAG: 'host-gate_1.2' }),
+      // Sorted key order, enum normalized lowercase, unlisted keys & invalid types stripped:
+      envFlagsJson: JSON.stringify({
+        MLX_MTP_ADAPTIVE_DEPTH_MODE: 'ev',
+        MLX_QWEN4_KV_FORMAT: 'int8',
+        MLX_QWEN4_MAX_LANES: 8,
+        MLX_QWEN4_PAGED: true,
+        MLX_SCHED_WATERMARK_FRACTION: 0.85,
+      }),
     });
+    expect(procsByPid.get(4001)?.envFlagsJson).not.toContain('review-marker.txt');
     expect(procsByPid.get(4002)).toMatchObject({
       gitSha: null,
       envFlagsJson: null,
     });
-    const cappedRow = procsByPid.get(4003)!;
-    expect(cappedRow.gitSha).toBe('0123456');
-    const parsedCapped = JSON.parse(cappedRow.envFlagsJson!) as Record<string, number>;
-    expect(Object.keys(parsedCapped)).toHaveLength(32);
-    expect(Object.keys(parsedCapped)[0]).toBe('MLX_K00');
-    expect(Object.keys(parsedCapped)[31]).toBe('MLX_K31');
+    expect(procsByPid.get(4003)).toMatchObject({
+      gitSha: '0123456',
+      envFlagsJson: null,
+    });
 
     const samples = dash.db
       .select()
@@ -920,6 +945,65 @@ describe('ingestRuntime', () => {
       hostCompressorBytes: null,
       thermalState: null,
       lowPowerMode: null,
+    });
+  });
+
+  it('enforces the exact @mlx-node/server allowlist schema in pickEnvFlags, envFlagsJsonOrNull, and parseEnvFlags', () => {
+    expect(Object.keys(ALLOWLISTED_PERF_ENV_SCHEMA).sort()).toEqual([...ALLOWLISTED_PERF_ENV_FLAGS].sort());
+
+    const inherited = Object.assign(Object.create({ MLX_QWEN4_PAGED: true }), {
+      MLX_QWEN4_MAX_LANES: 8,
+      MLX_QWEN4_KV_FORMAT: '  INT8  ',
+      MLX_MTP_ADAPTIVE_DEPTH_MODE: ' EV ',
+      MLX_QWEN4_PREFILL_CHUNK: -0,
+      MLX_UNLISTED_SECRET: 'foo',
+      MLX_CUSTOM_FLAG: true,
+      toString: 'bad',
+    });
+    const picked = pickEnvFlags(inherited);
+    expect(picked).toEqual({
+      MLX_MTP_ADAPTIVE_DEPTH_MODE: 'ev',
+      MLX_QWEN4_KV_FORMAT: 'int8',
+      MLX_QWEN4_MAX_LANES: 8,
+      MLX_QWEN4_PREFILL_CHUNK: 0,
+    });
+    expect(Object.keys(picked!)).toEqual([
+      'MLX_MTP_ADAPTIVE_DEPTH_MODE',
+      'MLX_QWEN4_KV_FORMAT',
+      'MLX_QWEN4_MAX_LANES',
+      'MLX_QWEN4_PREFILL_CHUNK',
+    ]);
+    expect(Object.is(picked!.MLX_QWEN4_PREFILL_CHUNK, 0)).toBe(true);
+
+    // Reject opaque filenames and wrong types on numeric, boolean, and enum allowlisted keys:
+    const badOnly = {
+      MLX_UNLISTED_SECRET: 'foo',
+      MLX_CUSTOM_FLAG: true,
+      MLX_QWEN4_MAX_LANES: 'review-marker.txt',
+      MLX_QWEN4_PAGED: 'review-marker.txt',
+      MLX_QWEN4_KV_FORMAT: 'review-marker.txt',
+      MLX_MTP_ADAPTIVE_DEPTH_MODE: 'review-marker.txt',
+      MLX_QWEN4_PREFILL_CHUNK: true,
+      MLX_QWEN4_TREE: 1,
+      MLX_SCHED_MAX_NUM_SEQS: Number.POSITIVE_INFINITY,
+    };
+    expect(pickEnvFlags(badOnly)).toBeNull();
+    expect(envFlagsJsonOrNull(badOnly)).toBeNull();
+    expect(parseEnvFlags(JSON.stringify(badOnly))).toBeNull();
+
+    // Tampered SQLite JSON containing a mix of valid and invalid/unlisted entries drops the invalid ones:
+    const mixedJson = JSON.stringify({
+      MLX_UNLISTED_SECRET: 'foo',
+      MLX_CUSTOM_FLAG: true,
+      MLX_QWEN4_MAX_LANES: 'review-marker.txt',
+      MLX_QWEN4_PAGED: true,
+      MLX_QWEN4_KV_FORMAT: 'NVFP4',
+      MLX_QWEN4_PREFILL_CHUNK: 2048,
+    });
+    expect(parseEnvFlags(mixedJson)).toEqual({
+      MLX_QWEN4_KV_FORMAT: 'nvfp4',
+      MLX_QWEN4_PAGED: true,
+      MLX_QWEN4_PREFILL_CHUNK: 2048,
     });
   });
 });

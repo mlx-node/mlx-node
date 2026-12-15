@@ -406,6 +406,7 @@ pub fn run_paged_turn<B: PagedBackend>(
     y.eval();
     if let Some(progress) = progress {
         progress.first_token();
+        profiler.note_progress_first_token();
     }
 
     // The decode loop stamps TTFT when it emits this token, after the first

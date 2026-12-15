@@ -2062,6 +2062,7 @@ pub(crate) trait FlatMtpBackend: MtpBackend {
         y.eval();
         if let Some(pr) = progress {
             pr.first_token();
+            profiler.note_progress_first_token();
         }
         self.eval_caches()?;
         let first_token_instant = params.report_performance.then(Instant::now);

@@ -15,12 +15,15 @@ import { afterEach, beforeEach, describe, expect, it } from 'vite-plus/test';
 
 import {
   ALLOWLISTED_PERF_ENV_FLAGS,
+  ALLOWLISTED_PERF_ENV_SCHEMA,
   collectAllowlistedEnvFlags,
   ENV_FLAGS_MAX_BYTES,
   gitShaOf,
+  parseAllowlistedEnvFlagValue,
   RUNTIME_FILE_MAX_BYTES,
   RUNTIME_GOV_FILE_MAX_BYTES,
   RuntimeTrace,
+  sanitizeEnvFlags,
   SINK_QUEUE_MAX,
   type RuntimeGovernorRecord,
   type RuntimeProcRecord,
@@ -478,21 +481,29 @@ describe('RuntimeTrace', () => {
       expect(gitShaOf(bad)).toBeUndefined();
     }
 
+    expect(ALLOWLISTED_PERF_ENV_FLAGS).toEqual(Object.keys(ALLOWLISTED_PERF_ENV_SCHEMA));
+
     const parsed = collectAllowlistedEnvFlags({
       MLX_SERVER_AUTH_TOKEN: 'super-secret-token',
       MLX_LOG_DIR: '/Users/alice/private/logs',
       HOME: '/Users/alice',
-      MLX_QWEN4_PAGED: '1',
+      MLX_UNLISTED_KEY: '1',
+      MLX_QWEN4_PAGED: 'true',
       MLX_SERVE_FORCE_SERIAL: '0',
-      MLX_ENABLE_TF32: 'true',
+      MLX_ENABLE_TF32: '1',
       MLX_PROFILE_DECODE: 'off',
       MLX_PIPELINE_COUNTER: 'ON',
+      MLX_QWEN4_MAX_LANES: '8',
       MLX_QWEN4_PREFILL_CHUNK: '4096',
       MLX_SCHED_WATERMARK_FRACTION: '0.75',
-      MLX_QWEN4_KV_FORMAT: 'int8',
-      MLX_MTP_ADAPTIVE_DEPTH_MODE: 'adaptive_v2.1-beta',
-      // Unsafe / malformed values on allowlisted keys must be dropped.
-      MLX_QWEN4_MAX_LANES: '/etc/passwd',
+      MLX_QWEN4_TREE_MIN_NODES: '-0',
+      MLX_QWEN4_KV_FORMAT: '  INT8  ',
+      MLX_MTP_ADAPTIVE_DEPTH_MODE: 'EV',
+      // Unsafe / malformed / wrong-type values on allowlisted keys must be dropped.
+      MLX_QWEN4_METAL_PREFILL_PASS_MS: '.5',
+      MLX_QWEN4_CUDA_PREFILL_PASS_MS: '5.',
+      MLX_QWEN4_TREE_MAX_NODES: '+8',
+      MLX_SCHED_LONG_PREFILL_TOKENS: '1e4',
       MLX_QWEN4_TREE: 'has spaces',
       MLX_QWEN4_GPU_TREE: 'a'.repeat(33),
       MLX_QWEN4_SSD_KV: '..',
@@ -501,20 +512,62 @@ describe('RuntimeTrace', () => {
     });
     expect(parsed).toEqual({
       MLX_ENABLE_TF32: true,
-      MLX_MTP_ADAPTIVE_DEPTH_MODE: 'adaptive_v2.1-beta',
+      MLX_MTP_ADAPTIVE_DEPTH_MODE: 'ev',
       MLX_PIPELINE_COUNTER: true,
       MLX_PROFILE_DECODE: false,
       MLX_QWEN4_KV_FORMAT: 'int8',
+      MLX_QWEN4_MAX_LANES: 8,
       MLX_QWEN4_PAGED: true,
       MLX_QWEN4_PREFILL_CHUNK: 4096,
+      MLX_QWEN4_TREE_MIN_NODES: 0,
       MLX_SCHED_WATERMARK_FRACTION: 0.75,
       MLX_SERVE_FORCE_SERIAL: false,
     });
     expect(Object.keys(parsed!)).toEqual(Object.keys(parsed!).sort());
 
-    // Size cap: filling every allowlisted env var with 32-char strings stays <= ENV_FLAGS_MAX_BYTES in sorted order.
-    const crowded: Record<string, string> = {};
-    for (const key of ALLOWLISTED_PERF_ENV_FLAGS) crowded[key] = 'v'.repeat(32);
+    // Relative filenames and out-of-schema values on boolean, number, and enum keys are all dropped.
+    expect(
+      collectAllowlistedEnvFlags({
+        MLX_UNLISTED_KEY: '1',
+        MLX_QWEN4_MAX_LANES: 'review-marker.txt',
+        MLX_QWEN4_PAGED: 'review-marker.txt',
+        MLX_QWEN4_KV_FORMAT: 'review-marker.txt',
+        MLX_MTP_ADAPTIVE_DEPTH_MODE: 'adaptive_v2.1-beta',
+        MLX_QWEN4_TREE: '2',
+        MLX_QWEN4_PREFILL_CHUNK: 'true',
+      }),
+    ).toBeUndefined();
+
+    // Wrong JS primitive types are rejected by parseAllowlistedEnvFlagValue / sanitizeEnvFlags.
+    expect(parseAllowlistedEnvFlagValue('boolean', 1)).toBeUndefined();
+    expect(parseAllowlistedEnvFlagValue('boolean', 0)).toBeUndefined();
+    expect(parseAllowlistedEnvFlagValue('boolean', 'review-marker.txt')).toBeUndefined();
+    expect(parseAllowlistedEnvFlagValue('number', true)).toBeUndefined();
+    expect(parseAllowlistedEnvFlagValue('number', false)).toBeUndefined();
+    expect(parseAllowlistedEnvFlagValue('number', Number.NaN)).toBeUndefined();
+    expect(parseAllowlistedEnvFlagValue('number', Number.POSITIVE_INFINITY)).toBeUndefined();
+    expect(parseAllowlistedEnvFlagValue('number', 'review-marker.txt')).toBeUndefined();
+    expect(parseAllowlistedEnvFlagValue(['bf16', 'int8', 'nvfp4', 'auto'], 8)).toBeUndefined();
+    expect(parseAllowlistedEnvFlagValue(['bf16', 'int8', 'nvfp4', 'auto'], true)).toBeUndefined();
+    expect(parseAllowlistedEnvFlagValue(['bf16', 'int8', 'nvfp4', 'auto'], 'review-marker.txt')).toBeUndefined();
+    expect(parseAllowlistedEnvFlagValue(['bf16', 'int8', 'nvfp4', 'auto'], 'INT8')).toBe('int8');
+    expect(
+      sanitizeEnvFlags({
+        MLX_QWEN4_PAGED: 1,
+        MLX_QWEN4_MAX_LANES: true,
+        MLX_QWEN4_KV_FORMAT: 42,
+        MLX_UNLISTED_KEY: 1,
+      }),
+    ).toBeUndefined();
+    expect(sanitizeEnvFlags(['MLX_QWEN4_PAGED'])).toBeUndefined();
+
+    // Size cap: filling every allowlisted env var with valid typed values stays <= ENV_FLAGS_MAX_BYTES in sorted order.
+    const crowded: Record<string, string | number | boolean> = {};
+    for (const [key, spec] of Object.entries(ALLOWLISTED_PERF_ENV_SCHEMA)) {
+      if (spec === 'boolean') crowded[key] = false;
+      else if (spec === 'number') crowded[key] = '123456789012345678901234';
+      else crowded[key] = spec[1] ?? spec[0]!;
+    }
     const capped = collectAllowlistedEnvFlags(crowded)!;
     const serializedBytes = Buffer.byteLength(JSON.stringify(capped), 'utf8');
     expect(serializedBytes).toBeLessThanOrEqual(ENV_FLAGS_MAX_BYTES);
@@ -522,14 +575,20 @@ describe('RuntimeTrace', () => {
     expect(Object.keys(capped).length).toBeLessThan(ALLOWLISTED_PERF_ENV_FLAGS.length);
     expect(Object.keys(capped)).toEqual([...ALLOWLISTED_PERF_ENV_FLAGS].sort().slice(0, Object.keys(capped).length));
 
-    // RuntimeTrace itself sanitizes proc.gitSha / proc.envFlags and persists host VM & thermal sample fields.
+    // RuntimeTrace constructor sanitizes proc.gitSha / proc.envFlags against the strict schema.
     const trace = new RuntimeTrace({
       dir,
       proc: {
         ...PROC,
         gitSha: 'deadbeef01',
         envFlags: {
-          MLX_QWEN4_KV_FORMAT: 'bf16',
+          MLX_QWEN4_KV_FORMAT: 'INT8',
+          MLX_QWEN4_MAX_LANES: '8',
+          MLX_QWEN4_PAGED: 'true',
+          MLX_MTP_ADAPTIVE_DEPTH_MODE: 'EV',
+          MLX_QWEN4_PREFILL_CHUNK: 'review-marker.txt',
+          MLX_QWEN4_TREE: 'review-marker.txt',
+          MLX_UNLISTED_KEY: '1',
           MLX_SERVER_AUTH_TOKEN: 'must-not-land',
           MLX_LOG_DIR: '/secret/logs',
         } as Record<string, string | number | boolean>,
@@ -549,11 +608,18 @@ describe('RuntimeTrace', () => {
     const raw = readFileSync(trace.fileFor(DAY1), 'utf8');
     expect(raw).not.toContain('must-not-land');
     expect(raw).not.toContain('/secret/logs');
+    expect(raw).not.toContain('review-marker.txt');
+    expect(raw).not.toContain('MLX_UNLISTED_KEY');
     const [procRec, sampleRec] = readRecords(trace.fileFor(DAY1));
     expect(procRec).toMatchObject({
       k: 'proc',
       gitSha: 'deadbeef01',
-      envFlags: { MLX_QWEN4_KV_FORMAT: 'bf16' },
+      envFlags: {
+        MLX_MTP_ADAPTIVE_DEPTH_MODE: 'ev',
+        MLX_QWEN4_KV_FORMAT: 'int8',
+        MLX_QWEN4_MAX_LANES: 8,
+        MLX_QWEN4_PAGED: true,
+      },
     });
     expect(sampleRec).toMatchObject({
       k: 'sample',

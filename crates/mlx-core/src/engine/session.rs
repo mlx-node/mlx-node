@@ -1851,6 +1851,7 @@ fn run_admitted_turn<B: ChatBackend>(
         };
         if let Some(progress) = progress {
             progress.first_token();
+            profiler.note_progress_first_token();
         }
 
         // --- eval caches post-prefill ---

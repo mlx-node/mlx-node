@@ -1005,3 +1005,61 @@ fn test_new_for_turn_with_phases_populates_both_phases_and_itl_offset_ms() {
     assert!((stalls[0].ms - 750.0).abs() < 1e-6);
     assert!((stalls[0].offset_ms.expect("offset_ms") - 950.0).abs() < 1e-6);
 }
+
+#[test]
+fn test_stall_offset_ms_anchors_to_progress_first_token_without_inflating_itl() {
+    let mut profiler = DecodeProfiler::new_for_turn("test_stall_origin", "qwen4_exp", false, true);
+
+    // Stamp stall origin at prefill completion (`progress.first_token()`).
+    profiler.note_progress_first_token();
+    // Simulate an intervening decode forward before the first token commits.
+    thread::sleep(Duration::from_millis(120));
+
+    // Commit token #1 (`step()` + `mark_first_token()` as in hybrid_scheduler / decode).
+    profiler.step();
+    profiler.mark_first_token();
+    assert_eq!(
+        profiler.stall_records_capacity_for_test(),
+        0,
+        "stall_records must stay zero-allocated before any >500ms stall"
+    );
+
+    // Simulate a >500ms stall before token #2 commits.
+    thread::sleep(Duration::from_millis(530));
+    profiler.step();
+
+    let itl = profiler.itl_stats().expect("itl_stats after 2 tokens");
+    assert_eq!(itl.samples, 1);
+    assert_eq!(itl.stalls_over_500ms, 1);
+    let stalls = itl.top_stalls.expect("top_stalls populated");
+    assert_eq!(stalls.len(), 1);
+    assert_eq!(stalls[0].token_index, 1);
+
+    let offset_ms = stalls[0].offset_ms.expect("offset_ms populated");
+    // ITL measures only the committed inter-token latency (~530ms), NOT the
+    // 120ms pre-commit delay, whereas offset_ms is anchored to
+    // note_progress_first_token() (~650ms) so firstTokenTs + offsetMs lands on
+    // the exact wall-clock stall timestamp.
+    assert!(
+        itl.max > 500.0,
+        "committed inter-token latency should exceed 500ms stall threshold, got {}",
+        itl.max
+    );
+    assert!(
+        (stalls[0].ms - itl.max).abs() < 1e-6,
+        "single-sample stall ms {} should equal itl.max {}",
+        stalls[0].ms,
+        itl.max
+    );
+    let pre_commit_delta = offset_ms - itl.max;
+    assert!(
+        pre_commit_delta >= 80.0,
+        "offset_ms ({offset_ms:.1}ms) must include the ~120ms pre-commit delay above itl.max ({:.1}ms); delta={pre_commit_delta:.1}ms",
+        itl.max
+    );
+    assert!(
+        itl.max < offset_ms - 80.0,
+        "itl.max ({:.1}ms) must not be inflated by the pre-commit delay (offset_ms={offset_ms:.1}ms)",
+        itl.max
+    );
+}

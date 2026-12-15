@@ -5334,6 +5334,33 @@ export interface HarrierConfig {
  */
 export declare function hostFormFactor(): 'laptop' | 'desktop' | null;
 
+/**
+ * Read-only snapshot of host VM memory counters (`host_memory()`) and macOS
+ * thermal / low-power state (`NSProcessInfo`). Intended for periodic
+ * background sampling rather than per-turn dispatch.
+ */
+export declare function hostRuntimeStats(): HostRuntimeStats;
+
+/**
+ * Snapshot of host VM memory counters and macOS thermal / low-power state.
+ *
+ * Separated from [`ProcessMemoryStats`] so per-turn boundaries never incur
+ * `host_memory()` (`/proc/meminfo`, cgroup, `host_statistics64`) or
+ * `NSProcessInfo` overhead; intended for periodic background runtime sampling.
+ */
+export interface HostRuntimeStats {
+  /** Host available memory (free + clean file cache) in bytes (`None` if unreadable). */
+  hostAvailableBytes?: number;
+  /** Host wired memory in bytes (`None` if unreadable). */
+  hostWiredBytes?: number;
+  /** Host VM compressor pool physical bytes (`None` if unreadable). */
+  hostCompressorBytes?: number;
+  /** macOS `NSProcessInfo.thermalState` (`"nominal"`, `"fair"`, `"serious"`, `"critical"`), or `None` off macOS. */
+  thermalState?: string;
+  /** macOS `NSProcessInfo.isLowPowerModeEnabled`, or `None` off macOS. */
+  lowPowerMode?: boolean;
+}
+
 export interface HyV4FlashContextLimits {
   /** The context the load's admission budgets for. */
   effectiveWindowTokens: number;
@@ -5863,6 +5890,12 @@ export interface MemoryGovernorClaims {
   bytes: number;
   oldestMs: number;
 }
+
+/**
+ * Narrow, zero-syscall counter snapshot of the process memory governor for
+ * per-turn delta accounting, or `null` while no model is registered with it.
+ */
+export declare function memoryGovernorCounters(): TurnGovernorCounters | null;
 
 export interface MemoryGovernorCounters {
   replans: number;
@@ -6558,8 +6591,11 @@ export interface PrivacyToken {
 
 /**
  * Read-only snapshot of OS-level process footprint (`proc_pid_rusage`),
- * host VM memory counters, swap usage (`vm.swapusage`), memorystatus level,
- * `iogpu.wired_limit_mb`, and macOS thermal / low-power state.
+ * swap usage (`vm.swapusage`), memorystatus level, and `iogpu.wired_limit_mb`.
+ *
+ * Deliberately excludes `host_memory()` (`/proc/meminfo`, cgroup,
+ * `host_statistics64`) and `NSProcessInfo` reads so per-turn boundaries stay
+ * cheap; see [`host_runtime_stats`] for periodic host VM and thermal sampling.
  */
 export declare function processMemoryStats(): ProcessMemoryStats;
 
@@ -6583,16 +6619,6 @@ export interface ProcessMemoryStats {
   memorystatusLevel?: number;
   /** Host `iogpu.wired_limit_mb` in bytes when > 0 (`None` when unset/0/off macOS). */
   iogpuWiredLimit?: number;
-  /** Host available memory (free + clean file cache) in bytes (`None` if unreadable). */
-  hostAvailableBytes?: number;
-  /** Host wired memory in bytes (`None` if unreadable). */
-  hostWiredBytes?: number;
-  /** Host VM compressor pool physical bytes (`None` if unreadable). */
-  hostCompressorBytes?: number;
-  /** macOS `NSProcessInfo.thermalState` (`"nominal"`, `"fair"`, `"serious"`, `"critical"`), or `None` off macOS. */
-  thermalState?: string;
-  /** macOS `NSProcessInfo.isLowPowerModeEnabled`, or `None` off macOS. */
-  lowPowerMode?: boolean;
 }
 
 export interface ProfilingSession {
@@ -8201,6 +8227,23 @@ export interface TurnDecodeGapCauses {
   other: number;
   /** Total time (ms) spent in sibling prefill units during `prefill_unit`-caused gaps. */
   prefillMs: number;
+}
+
+/**
+ * Narrow counter-only snapshot of the process memory governor for
+ * per-turn delta accounting. Reads only governor counters and the
+ * state-tier summary without host/process syscalls or cloning decision logs.
+ */
+export interface TurnGovernorCounters {
+  replans: number;
+  resourceSuspensions: number;
+  resourceTimeouts: number;
+  deniedReservations: number;
+  metalOutOfMemory: number;
+  publicationsRefused: number;
+  /** `'persistent' | 'temp' | 'off'` (same string encoding as `MemoryGovernorDFlash2Disk.mode`). */
+  dflash2Disk: string;
+  dflash2DiskPublications: number;
 }
 
 /** Per-turn TTFT breakdown (in milliseconds) attributed by the scheduler. */

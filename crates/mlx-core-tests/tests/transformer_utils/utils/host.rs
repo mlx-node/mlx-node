@@ -4,7 +4,9 @@ use mlx_core::utils::host::test_hooks::{
     parse_linux_meminfo, read_cgroup_v2_hierarchy, read_cgroup_v2_mounts, resolve_cgroup_v2_mounts,
     unescape_mountinfo_field,
 };
-use mlx_core::utils::host::{HostMemory, host_memory, physical_memory, process_memory_stats};
+use mlx_core::utils::host::{
+    HostMemory, host_memory, host_runtime_stats, physical_memory, process_memory_stats,
+};
 
 #[test]
 fn physical_memory_is_known_on_supported_hosts() {
@@ -690,6 +692,17 @@ fn process_memory_stats_reports_darwin_footprint_and_swap() {
         if let Some(limit) = stats.iogpu_wired_limit {
             assert!(limit >= (1u64 << 20) as f64, "{stats:?}");
         }
+    } else {
+        assert_eq!(stats.phys_footprint, 0.0);
+        assert_eq!(stats.swap_used, None);
+        assert_eq!(stats.iogpu_wired_limit, None);
+    }
+}
+
+#[test]
+fn host_runtime_stats_reports_host_vm_and_thermal_state() {
+    let stats = host_runtime_stats();
+    if cfg!(target_os = "macos") {
         assert!(
             stats.host_available_bytes.is_some_and(|b| b > 0.0),
             "expected positive host_available_bytes on macOS, got {stats:?}"
@@ -714,9 +727,6 @@ fn process_memory_stats_reports_darwin_footprint_and_swap() {
             "expected low_power_mode on macOS, got {stats:?}"
         );
     } else {
-        assert_eq!(stats.phys_footprint, 0.0);
-        assert_eq!(stats.swap_used, None);
-        assert_eq!(stats.iogpu_wired_limit, None);
         assert_eq!(stats.thermal_state, None);
         assert_eq!(stats.low_power_mode, None);
         #[cfg(any(target_os = "linux", target_os = "windows"))]

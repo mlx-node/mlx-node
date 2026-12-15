@@ -20,6 +20,7 @@ import type {
   ColdSidecarStats,
   MemoryGovernorStatus,
   PromptParts,
+  TurnGovernorCounters,
 } from '@mlx-node/core';
 import {
   ChatSession,
@@ -30,12 +31,14 @@ import {
 import { canonicalCacheRoot } from '@mlx-node/lm/cold-tier';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vite-plus/test';
 
-const { mockMemoryGovernorStatus } = vi.hoisted(() => ({
+const { mockMemoryGovernorCounters, mockMemoryGovernorStatus } = vi.hoisted(() => ({
+  mockMemoryGovernorCounters: vi.fn<() => TurnGovernorCounters | null>(() => null),
   mockMemoryGovernorStatus: vi.fn<() => MemoryGovernorStatus | null>(() => null),
 }));
 
 vi.mock('@mlx-node/core', () => ({
   __internal__: { clearCache: () => {} },
+  memoryGovernorCounters: () => mockMemoryGovernorCounters(),
   memoryGovernorStatus: () => mockMemoryGovernorStatus(),
 }));
 
@@ -53,6 +56,7 @@ import { SessionRegistry } from '../../packages/server/src/session-registry.js';
 import {
   clientSessionOf,
   MAX_PROMPT_DIVERGE_MESSAGES,
+  MAX_PROMPT_FINGERPRINT_BYTES,
   MAX_PROMPT_REUSE_SESSIONS,
   measuredPrefillOf,
   PROMPT_REUSE_TTL_MS,
@@ -197,6 +201,8 @@ describe('TurnTraceModel', () => {
   beforeEach(() => {
     dir = mkdtempSync(join(tmpdir(), 'mlx-turn-trace-'));
     delete process.env.MLX_AGENT_METRICS;
+    mockMemoryGovernorCounters.mockReset();
+    mockMemoryGovernorCounters.mockReturnValue(null);
     mockMemoryGovernorStatus.mockReset();
     mockMemoryGovernorStatus.mockReturnValue(null);
   });
@@ -205,6 +211,8 @@ describe('TurnTraceModel', () => {
     rmSync(dir, { recursive: true, force: true });
     if (savedEnv === undefined) delete process.env.MLX_AGENT_METRICS;
     else process.env.MLX_AGENT_METRICS = savedEnv;
+    mockMemoryGovernorCounters.mockReset();
+    mockMemoryGovernorCounters.mockReturnValue(null);
     mockMemoryGovernorStatus.mockReset();
     mockMemoryGovernorStatus.mockReturnValue(null);
   });
@@ -3477,7 +3485,127 @@ describe('TurnTraceModel', () => {
     });
   });
 
-  it('deduplicates memoryGovernorStatus() to one read per turn boundary for state-tier and turnGovDelta combined', async () => {
+  it('prefers narrow memoryGovernorCounters() on turn boundaries without calling memoryGovernorStatus()', async () => {
+    let phase = 0;
+    const makeCounters = (n: number): TurnGovernorCounters => ({
+      replans: 2 + n,
+      resourceSuspensions: 1 + n,
+      resourceTimeouts: 0,
+      deniedReservations: 10 + n,
+      metalOutOfMemory: n,
+      publicationsRefused: 5 + n * 2,
+      dflash2Disk: 'persistent',
+      dflash2DiskPublications: 3 + n,
+    });
+
+    mockMemoryGovernorCounters.mockImplementation(() => makeCounters(phase));
+    mockMemoryGovernorStatus.mockImplementation(() => {
+      throw new Error('memoryGovernorStatus() must not be called when memoryGovernorCounters() is available');
+    });
+
+    // 1. Default production path: reads core.memoryGovernorCounters() once at begin + once at end, never touches status.
+    const okModel = new TurnTraceModel(
+      makeInner({
+        chatSessionStart: vi.fn(async () => {
+          phase = 1;
+          return makeResult();
+        }),
+      }),
+      deps({
+        identity: { modelId: 'Qwen3.5-27B', modelType: 'qwen3_5', contextWindow: 131072 },
+        stateTierMode: undefined,
+      }),
+    );
+    await okModel.chatSessionStart([]);
+    expect(mockMemoryGovernorCounters).toHaveBeenCalledTimes(2);
+    expect(mockMemoryGovernorStatus).not.toHaveBeenCalled();
+
+    // 2. Failing turn: exactly 2 counter calls (begin + recordFailure shared by discardTurn and turnGovDelta).
+    mockMemoryGovernorCounters.mockClear();
+    phase = 1;
+    const errModel = new TurnTraceModel(
+      makeInner({
+        chatSessionStart: vi.fn(async () => {
+          phase = 2;
+          throw new Error('CapacityExhausted');
+        }),
+      }),
+      deps({
+        identity: { modelId: 'Qwen3.5-27B', modelType: 'qwen3_5', contextWindow: 131072 },
+        stateTierMode: undefined,
+      }),
+    );
+    await expect(errModel.chatSessionStart([])).rejects.toThrow('CapacityExhausted');
+    expect(mockMemoryGovernorCounters).toHaveBeenCalledTimes(2);
+    expect(mockMemoryGovernorStatus).not.toHaveBeenCalled();
+
+    // 3. Explicit deps.memoryGovernorCounters stub overrides core defaults and never calls status.
+    mockMemoryGovernorCounters.mockClear();
+    let customPhase = 10;
+    const customCounters = vi.fn(() => makeCounters(customPhase));
+    const customModel = new TurnTraceModel(
+      makeInner({
+        chatSessionStart: vi.fn(async () => {
+          customPhase = 11;
+          return makeResult();
+        }),
+      }),
+      deps({
+        identity: { modelId: 'Qwen3.5-27B', modelType: 'qwen3_5', contextWindow: 131072 },
+        stateTierMode: undefined,
+        memoryGovernorCounters: customCounters,
+      }),
+    );
+    await customModel.chatSessionStart([]);
+    expect(customCounters).toHaveBeenCalledTimes(2);
+    expect(mockMemoryGovernorCounters).not.toHaveBeenCalled();
+    expect(mockMemoryGovernorStatus).not.toHaveBeenCalled();
+
+    const [okLine, errLine, customLine] = readTraceLines(dir);
+    expect(okLine).toMatchObject({
+      outcome: 'ok',
+      stateTier: 'persistent',
+      statePublicationsRefused: 2,
+      stateDiskPublications: 1,
+      statePublicationsRefusedTotal: 7,
+      turnGovDelta: {
+        replans: 1,
+        resourceSuspensions: 1,
+        resourceTimeouts: 0,
+        deniedReservations: 1,
+        metalOutOfMemory: 1,
+        publicationsRefused: 2,
+      },
+    });
+    expect(errLine).toMatchObject({
+      outcome: 'error',
+      errorCode: 'CapacityExhausted',
+      turnGovDelta: {
+        replans: 1,
+        resourceSuspensions: 1,
+        resourceTimeouts: 0,
+        deniedReservations: 1,
+        metalOutOfMemory: 1,
+        publicationsRefused: 2,
+      },
+    });
+    expect(customLine).toMatchObject({
+      outcome: 'ok',
+      stateTier: 'persistent',
+      statePublicationsRefused: 2,
+      stateDiskPublications: 1,
+      turnGovDelta: {
+        replans: 1,
+        resourceSuspensions: 1,
+        resourceTimeouts: 0,
+        deniedReservations: 1,
+        metalOutOfMemory: 1,
+        publicationsRefused: 2,
+      },
+    });
+  });
+
+  it('falls back to injected memoryGovernorStatus() and deduplicates it to one read per turn boundary', async () => {
     let phase = 0;
     const makeStatus = (n: number): MemoryGovernorStatus =>
       ({
@@ -3495,7 +3623,7 @@ describe('TurnTraceModel', () => {
         },
       }) as unknown as MemoryGovernorStatus;
 
-    mockMemoryGovernorStatus.mockImplementation(() => makeStatus(phase));
+    const injectedStatus = vi.fn(() => makeStatus(phase));
 
     // 1. Successful qwen3_5 turn: exactly 2 calls total (1 begin + 1 finish) populate stateTier, state deltas, and turnGovDelta.
     const okModel = new TurnTraceModel(
@@ -3508,13 +3636,15 @@ describe('TurnTraceModel', () => {
       deps({
         identity: { modelId: 'Qwen3.5-27B', modelType: 'qwen3_5', contextWindow: 131072 },
         stateTierMode: undefined,
+        memoryGovernorStatus: injectedStatus,
       }),
     );
     await okModel.chatSessionStart([]);
-    expect(mockMemoryGovernorStatus).toHaveBeenCalledTimes(2);
+    expect(injectedStatus).toHaveBeenCalledTimes(2);
+    expect(mockMemoryGovernorCounters).not.toHaveBeenCalled();
 
     // 2. Failing qwen3_5 turn: exactly 2 calls total (1 begin + 1 recordFailure shared by discardTurn and turnGovDelta).
-    mockMemoryGovernorStatus.mockClear();
+    injectedStatus.mockClear();
     phase = 1;
     const errModel = new TurnTraceModel(
       makeInner({
@@ -3526,10 +3656,12 @@ describe('TurnTraceModel', () => {
       deps({
         identity: { modelId: 'Qwen3.5-27B', modelType: 'qwen3_5', contextWindow: 131072 },
         stateTierMode: undefined,
+        memoryGovernorStatus: injectedStatus,
       }),
     );
     await expect(errModel.chatSessionStart([])).rejects.toThrow('CapacityExhausted');
-    expect(mockMemoryGovernorStatus).toHaveBeenCalledTimes(2);
+    expect(injectedStatus).toHaveBeenCalledTimes(2);
+    expect(mockMemoryGovernorCounters).not.toHaveBeenCalled();
 
     const [okLine, errLine] = readTraceLines(dir);
     expect(okLine).toMatchObject({
@@ -3633,6 +3765,105 @@ describe('TurnTraceModel', () => {
     expect(raw).not.toContain('Read a secret file');
     expect(raw).not.toContain('toolsHash');
     expect(raw).not.toContain('messageHashes');
+  });
+
+  it('samples 10 MiB binary media buffers in O(1) (head/middle/tail) without tripping the 256 KiB fingerprint budget', async () => {
+    const model = new TurnTraceModel(makeInner(), deps());
+    const cfg: TracedChatConfig = {
+      clientSession: '01c474e0-6d45-731e-902a-5de76c76e72d',
+      clientCall: 'turn',
+    };
+    const tenMiB = 10 * 1024 * 1024;
+    const baseImg = new Uint8Array(tenMiB);
+    baseImg[0] = 0x11;
+    baseImg[Math.floor(tenMiB / 2)] = 0x22;
+    baseImg[tenMiB - 1] = 0x33;
+
+    const headMut = baseImg.slice();
+    headMut[100] = 0xaa;
+    const midMut = baseImg.slice();
+    midMut[Math.floor(tenMiB / 2)] = 0xbb;
+    const tailMut = baseImg.slice();
+    tailMut[tenMiB - 100] = 0xcc;
+
+    const sys: ChatMessage = { role: 'system', content: 'sys' };
+    const msgOf = (img: Uint8Array): ChatMessage => ({ role: 'user', content: 'image', images: [img] });
+
+    // Turn 1: baseline with 10 MiB image.
+    await model.chatSessionStart([sys, msgOf(baseImg)], cfg);
+    // Turn 2: same 10 MiB image + appended assistant/user -> 'none' (only 12 KiB sampled, well under 256 KiB budget).
+    await model.chatSessionStart(
+      [sys, msgOf(baseImg), { role: 'assistant', content: 'ok' }, { role: 'user', content: 'next' }],
+      cfg,
+    );
+    // Turn 3: head mutation -> 'message' at index 1.
+    await model.chatSessionStart([sys, msgOf(headMut), { role: 'assistant', content: 'ok' }], cfg);
+    // Turn 4: middle mutation -> 'message' at index 1.
+    await model.chatSessionStart([sys, msgOf(midMut), { role: 'assistant', content: 'ok' }], cfg);
+    // Turn 5: tail mutation -> 'message' at index 1.
+    await model.chatSessionStart([sys, msgOf(tailMut), { role: 'assistant', content: 'ok' }], cfg);
+
+    const lines = readTraceLines(dir);
+    expect('prefixPromptDiverged' in lines[0]!).toBe(false);
+    expect(lines[1]!.prefixPromptDiverged).toBe('none');
+    expect(lines[2]).toMatchObject({ prefixPromptDiverged: 'message', prefixDivergeMsgIndex: 1 });
+    expect(lines[3]).toMatchObject({ prefixPromptDiverged: 'message', prefixDivergeMsgIndex: 1 });
+    expect(lines[4]).toMatchObject({ prefixPromptDiverged: 'message', prefixDivergeMsgIndex: 1 });
+  });
+
+  it('aborts fingerprinting and omits prefixPromptDiverged when text or tools exceed MAX_PROMPT_FINGERPRINT_BYTES', async () => {
+    const model = new TurnTraceModel(makeInner(), deps());
+    const textSession: TracedChatConfig = {
+      clientSession: '01d574e0-6d45-731e-902a-5de76c76e72d',
+      clientCall: 'turn',
+    };
+    const hugeText = 'x'.repeat(MAX_PROMPT_FINGERPRINT_BYTES + 1024);
+
+    // Text exceeding 256 KiB: baseline -> huge -> huge + append must omit prefixPromptDiverged (never falsely 'none').
+    await model.chatSessionStart([{ role: 'user', content: 'small' }], textSession);
+    await model.chatSessionStart([{ role: 'user', content: hugeText }], textSession);
+    await model.chatSessionStart(
+      [
+        { role: 'user', content: hugeText },
+        { role: 'assistant', content: 'reply' },
+      ],
+      textSession,
+    );
+
+    // Tools exceeding 256 KiB: aborts early without walking/serializing entries past the budget and omits prefixPromptDiverged.
+    let tailGetterTouched = false;
+    const hugeTool = {
+      type: 'function',
+      function: { name: 'giant_tool', description: 'd'.repeat(MAX_PROMPT_FINGERPRINT_BYTES + 1024) },
+    };
+    const sentinelTool = {
+      type: 'function',
+      get function() {
+        tailGetterTouched = true;
+        return { name: 'never_reached' };
+      },
+    };
+    const toolSession: TracedChatConfig = {
+      clientSession: '01e674e0-6d45-731e-902a-5de76c76e72d',
+      clientCall: 'turn',
+      tools: [hugeTool, sentinelTool] as unknown as TracedChatConfig['tools'],
+    };
+    await model.chatSessionStart([{ role: 'user', content: 'hi' }], toolSession);
+    await model.chatSessionStart(
+      [
+        { role: 'user', content: 'hi' },
+        { role: 'assistant', content: 'ok' },
+      ],
+      toolSession,
+    );
+
+    expect(tailGetterTouched).toBe(false);
+    const lines = readTraceLines(dir);
+    expect(lines).toHaveLength(5);
+    for (const line of lines) {
+      expect('prefixPromptDiverged' in line).toBe(false);
+      expect('prefixDivergeMsgIndex' in line).toBe(false);
+    }
   });
 });
 
