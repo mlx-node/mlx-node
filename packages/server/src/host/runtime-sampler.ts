@@ -312,6 +312,18 @@ const INERT: RuntimeSampler = {
 };
 
 let running = false;
+let activeStartedAt: number | null = null;
+
+/** `startedAt` timestamp (ms since epoch) of the process-wide active runtime sampler, if one is running. */
+export function getActiveRuntimeStartedAt(): number | undefined {
+  return running && activeStartedAt !== null ? activeStartedAt : undefined;
+}
+
+/** Process identity key (`<startedAt>-<pid>`) of the active runtime sampler, if one is running. */
+export function getActiveRuntimeProcKey(): string | undefined {
+  const startedAt = getActiveRuntimeStartedAt();
+  return startedAt !== undefined ? `${startedAt}-${process.pid}` : undefined;
+}
 
 function safeMemory(): { activeBytes: number; peakBytes: number; cacheBytes: number } {
   try {
@@ -1053,7 +1065,7 @@ class Sampler implements RuntimeSampler {
   private readonly now: () => number;
   private readonly trace: RuntimeTrace;
   private readonly dir: string;
-  private readonly startedAt: number;
+  readonly startedAt: number;
   private readonly memory: () => { activeBytes: number; peakBytes: number; cacheBytes: number };
   private readonly processMemory: () => ProcessMemorySample | null;
   private readonly hostRuntimeStats: () => HostRuntimeStats | null | undefined;
@@ -1989,6 +2001,7 @@ class Sampler implements RuntimeSampler {
       await unlink(`${this.livePath()}.tmp`).catch(() => undefined);
     } finally {
       running = false;
+      activeStartedAt = null;
     }
   }
 }
@@ -2000,7 +2013,14 @@ class Sampler implements RuntimeSampler {
 export function startRuntimeSampler(deps: RuntimeSamplerDeps): RuntimeSampler {
   if (metricsEnvDisabled() || running) return INERT;
   running = true;
-  const sampler = new Sampler(deps);
-  sampler.start();
-  return sampler;
+  try {
+    const sampler = new Sampler(deps);
+    activeStartedAt = sampler.startedAt;
+    sampler.start();
+    return sampler;
+  } catch (err) {
+    running = false;
+    activeStartedAt = null;
+    throw err;
+  }
 }

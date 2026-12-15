@@ -103,7 +103,12 @@ import {
   type PersistPagedCache,
 } from './persist-cache.js';
 import { loadRerankModel, rerankCapability } from './rerank-models.js';
-import { startRuntimeSampler, type RuntimeSampler, type TimedLoadInfo } from './runtime-sampler.js';
+import {
+  getActiveRuntimeStartedAt,
+  startRuntimeSampler,
+  type RuntimeSampler,
+  type TimedLoadInfo,
+} from './runtime-sampler.js';
 import { makeSwapController, type ChatSwapController, type SwapController } from './swap.js';
 import { hostTempDirPrefix, sweepOrphanHostTempRoots } from './temp-root.js';
 
@@ -576,7 +581,7 @@ export async function createInferenceHost(opts: InferenceHostOptions = {}): Prom
     return operation;
   };
 
-  const procStartedAt = Date.now();
+  const procStartedAt = getActiveRuntimeStartedAt() ?? Date.now();
   const procKey = `${procStartedAt}-${process.pid}`;
   const serverConfig = {
     audio: opts.audio,

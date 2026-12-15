@@ -4559,6 +4559,104 @@ describe('export routes', () => {
       db.close();
     }
   });
+
+  it('falls back to pid + lifetime correlation when a trace proc_key misses in runtime_procs', async () => {
+    const rt = start(false);
+    const sharedPid = 53_210;
+    const realStart = T0 - 120_000;
+    const realExit = T0 + 5_000;
+    const recycledStart = T0 + 20_000;
+    const realKey = `${realStart}-${sharedPid}`;
+    const unresolvedKey = `${T0 - 10_000}-${sharedPid}`;
+    const recycledKey = `${recycledStart}-${sharedPid}`;
+
+    write(
+      join(base, 'runtime', `2027-01-15-${sharedPid}.jsonl`),
+      [
+        JSON.stringify({
+          v: 1,
+          k: 'proc',
+          ts: realStart,
+          pid: sharedPid,
+          startedAt: realStart,
+          host: 'embedded',
+          version: '0.0.35',
+          chip: 'Apple M4 Max',
+        }),
+        JSON.stringify({
+          v: 1,
+          k: 'sample',
+          ts: T0 - 1_000,
+          pid: sharedPid,
+          startedAt: realStart,
+          busy: true,
+          thermalState: 'nominal',
+        }),
+        JSON.stringify({ v: 1, k: 'exit', ts: realExit, pid: sharedPid, startedAt: realStart }),
+        // Recycled PID started after the trace ended: must NOT match.
+        JSON.stringify({
+          v: 1,
+          k: 'proc',
+          ts: recycledStart,
+          pid: sharedPid,
+          startedAt: recycledStart,
+          host: 'embedded',
+          version: '0.0.35',
+          chip: 'Apple M4 Max',
+        }),
+      ].join('\n') + '\n',
+    );
+    write(
+      join(base, 'traces', `2027-01-15-${sharedPid}.jsonl`),
+      `${JSON.stringify({
+        v: 2,
+        traceId: 'trace-unresolved-proc-key',
+        procKey: unresolvedKey,
+        pid: sharedPid,
+        startTs: T0 - 2_000,
+        ts: T0,
+        durationMs: 2_000,
+        model: 'qwen3.5-27b',
+        modelId: 'qwen3.5-27b',
+        outcome: 'ok',
+        finishReason: 'stop',
+        promptTokens: 400,
+        outputTokens: 40,
+        clientSession: WORK_ID,
+        clientCall: 'turn',
+        clientTurn: 0,
+      })}\n`,
+    );
+
+    const body = await scan(rt);
+    const result = await save(rt, {
+      snapshot: body.snapshot,
+      contents: ['setup', 'metrics'],
+      keep: [],
+      extra: [],
+      check: null,
+    });
+    if (!result.ok) throw new Error(result.code);
+    const files = zipOf(result.body.path);
+    const setup = JSON.parse(files.get('setup.json')!.toString('utf8')) as {
+      engine: {
+        runtime: {
+          procs: Array<{ procKey: string }>;
+        };
+      };
+    };
+    expect(setup.engine.runtime.procs.map((p) => p.procKey)).toEqual([realKey]);
+    expect(setup.engine.runtime.procs.map((p) => p.procKey)).not.toContain(recycledKey);
+
+    const sampleRows = files
+      .get('metrics/runtime_samples.jsonl')!
+      .toString('utf8')
+      .trimEnd()
+      .split('\n')
+      .map((l) => JSON.parse(l) as Record<string, unknown>);
+    expect(sampleRows).toHaveLength(1);
+    expect(sampleRows[0]).toMatchObject({ proc_key: realKey, ts: T0 - 1_000 });
+  });
 });
 
 describe('export zip writer', () => {

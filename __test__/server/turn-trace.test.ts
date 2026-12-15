@@ -55,10 +55,12 @@ import {
 import { SessionRegistry } from '../../packages/server/src/session-registry.js';
 import {
   clientSessionOf,
+  MAX_JSON_OBJECT_KEYS,
   MAX_PROMPT_DIVERGE_MESSAGES,
   MAX_PROMPT_FINGERPRINT_BYTES,
   MAX_PROMPT_REUSE_SESSIONS,
   measuredPrefillOf,
+  MEDIA_SAMPLE_BYTES,
   PROMPT_REUSE_TTL_MS,
   stampClient,
   TurnTraceModel,
@@ -2878,6 +2880,7 @@ describe('TurnTraceModel', () => {
     };
 
     // 1. Default turn (perfMetrics OFF): emits cheap diagnostics + turnMem + turnGovDelta, keeps perfMetrics & profilePhases OFF.
+    let offClock = FIXED_NOW;
     const innerOff = Object.assign(
       streamWith(() => progress, makeFinalEvent({ performance: perfWithOptIn })),
       { hasBlockPagedCache: () => true, maxConcurrentSequences: () => 4 },
@@ -2885,6 +2888,7 @@ describe('TurnTraceModel', () => {
     const modelOff = new TurnTraceModel(
       innerOff,
       deps({
+        now: () => offClock,
         procKey: '1700000000000-4242',
         identity: {
           modelId: 'Qwen3.5-27B',
@@ -2900,7 +2904,7 @@ describe('TurnTraceModel', () => {
         governorFullStats: govFullSpy,
       }),
     );
-    for await (const _ of modelOff.chatStreamSessionStart([], {
+    for await (const event of modelOff.chatStreamSessionStart([], {
       enableMtp: true,
       mtpDepth: 3,
       mtpAdaptiveDepth: false,
@@ -2911,12 +2915,13 @@ describe('TurnTraceModel', () => {
       topK: 40,
       turnMeta: { endpoint: 'messages', handlerStartedAt: FIXED_NOW - 100, preDispatchMs: 25 },
     } as TracedChatConfig)) {
-      // drain
+      if (!event.done) offClock = FIXED_NOW + 605;
     }
     expect(procMemSpy).toHaveBeenCalledTimes(2);
     expect(govFullSpy).toHaveBeenCalledTimes(2);
 
     // 2. Opt-in turn (perfMetrics ON via header/config): also emits perfMetrics: true and sanitized profilePhases.
+    let onClock = FIXED_NOW;
     let procCall = 0;
     let govCall = 0;
     const innerOn = Object.assign(
@@ -2926,6 +2931,7 @@ describe('TurnTraceModel', () => {
     const modelOn = new TurnTraceModel(
       innerOn,
       deps({
+        now: () => onClock,
         identity: {
           modelId: 'Qwen3.5-27B',
           modelType: 'qwen3_5',
@@ -2974,8 +2980,8 @@ describe('TurnTraceModel', () => {
     );
     const optInCfg: TracedChatConfig = {};
     stampClient(optInCfg, { 'x-mlx-perf-metrics': 'true' });
-    for await (const _ of modelOn.chatStreamSessionStart([], optInCfg)) {
-      // drain
+    for await (const event of modelOn.chatStreamSessionStart([], optInCfg)) {
+      if (!event.done) onClock = FIXED_NOW + 605;
     }
 
     // 3. Thrown error carries sanitized errorCode and turnMem even without perfMetrics, without leaking prompt/user text.
@@ -3090,6 +3096,97 @@ describe('TurnTraceModel', () => {
       turnMem: { physFootprint: 5_000_000_000, peakPhysFootprint: 5_000_000_000, diskReadBytesDelta: 0 },
     });
     expect(JSON.stringify(errLine)).not.toContain('password123');
+  });
+
+  it('anchors firstTokenTs to terminal clock minus decodeElapsedMs and sinceDoneMs when native prerender delays TurnProgress creation', async () => {
+    // 1. 3,800 ms spent in native prerender before TurnProgress was created:
+    //    startTs = 1000, ts = 6000, firstTokenMs = 200 (excludes prerender!), decodeElapsedMs = 1000, sinceDoneMs = 0.
+    //    True first-token wall clock is 6000 - 1000 = 5000 (NOT 1000 + 200 = 1200).
+    let clock = 1000;
+    const delayedSnap: ChatStreamProgress = {
+      phase: 'done',
+      waitMs: 5,
+      firstTokenMs: 200,
+      decodeElapsedMs: 1000,
+      sinceDoneMs: 0,
+      generatedTokens: 20,
+    };
+    const delayedPerf = {
+      ttftMs: 200,
+      prefillTokensPerSecond: 1000,
+      decodeTokensPerSecond: 20,
+      itlMs: {
+        samples: 19,
+        mean: 50,
+        p50: 20,
+        p95: 80,
+        p99: 550,
+        max: 550,
+        stallsOver500Ms: 1,
+        topStalls: [{ tokenIndex: 8, ms: 550, offsetMs: 420 }],
+      },
+    };
+    const delayedModel = new TurnTraceModel(
+      streamWith(() => delayedSnap, makeFinalEvent({ performance: delayedPerf })),
+      deps({ now: () => clock }),
+    );
+    for await (const event of delayedModel.chatStreamSessionStart([])) {
+      if (!event.done) clock = 6000;
+    }
+
+    // 2. Non-zero sinceDoneMs shifts firstTokenTs back from ts by decodeElapsedMs + sinceDoneMs.
+    clock = 1000;
+    const laggedSnap: ChatStreamProgress = {
+      phase: 'done',
+      waitMs: 5,
+      firstTokenMs: 200,
+      decodeElapsedMs: 1000,
+      sinceDoneMs: 35,
+      generatedTokens: 20,
+    };
+    const laggedModel = new TurnTraceModel(
+      streamWith(() => laggedSnap, makeFinalEvent()),
+      deps({ now: () => clock }),
+    );
+    for await (const event of laggedModel.chatStreamSessionStart([])) {
+      if (!event.done) clock = 6000;
+    }
+
+    // 3. Fallback when decodeElapsedMs is absent: derives firstTokenTs from startTs + firstTokenMs.
+    clock = 1000;
+    const noDecodeSnap: TurnProgressSnapshot = {
+      phase: 'done',
+      waitMs: 5,
+      firstTokenMs: 200,
+      generatedTokens: 1,
+    };
+    const fallbackModel = new TurnTraceModel(
+      streamWith(() => noDecodeSnap, makeFinalEvent()),
+      deps({ now: () => clock }),
+    );
+    for await (const event of fallbackModel.chatStreamSessionStart([])) {
+      if (!event.done) clock = 6000;
+    }
+
+    const [delayedLine, laggedLine, fallbackLine] = readTraceLines(dir);
+    expect(delayedLine).toMatchObject({
+      startTs: 1000,
+      ts: 6000,
+      nativeFirstTokenMs: 200,
+      decodeElapsedMs: 1000,
+      firstTokenTs: 5000,
+    });
+    expect(delayedLine!.firstTokenTs! + delayedLine!.itlMs!.topStalls![0]!.offsetMs!).toBe(5420);
+    expect(laggedLine).toMatchObject({
+      startTs: 1000,
+      ts: 6000,
+      firstTokenTs: 4965,
+    });
+    expect(fallbackLine).toMatchObject({
+      startTs: 1000,
+      ts: 6000,
+      firstTokenTs: 1200,
+    });
   });
 
   it('reports prefix reuse against the previous successful prompt even when /perf-metrics is off', async () => {
@@ -3767,7 +3864,7 @@ describe('TurnTraceModel', () => {
     expect(raw).not.toContain('messageHashes');
   });
 
-  it('samples 10 MiB binary media buffers in O(1) (head/middle/tail) without tripping the 256 KiB fingerprint budget', async () => {
+  it('samples 10 MiB binary media buffers in O(1), detects head/middle/tail divergence, and omits prefixPromptDiverged rather than falsely claiming none', async () => {
     const model = new TurnTraceModel(makeInner(), deps());
     const cfg: TracedChatConfig = {
       clientSession: '01c474e0-6d45-731e-902a-5de76c76e72d',
@@ -3779,6 +3876,8 @@ describe('TurnTraceModel', () => {
     baseImg[Math.floor(tenMiB / 2)] = 0x22;
     baseImg[tenMiB - 1] = 0x33;
 
+    const unsampledGapMut = baseImg.slice();
+    unsampledGapMut[MEDIA_SAMPLE_BYTES + 100] = 0x99;
     const headMut = baseImg.slice();
     headMut[100] = 0xaa;
     const midMut = baseImg.slice();
@@ -3791,27 +3890,52 @@ describe('TurnTraceModel', () => {
 
     // Turn 1: baseline with 10 MiB image.
     await model.chatSessionStart([sys, msgOf(baseImg)], cfg);
-    // Turn 2: same 10 MiB image + appended assistant/user -> 'none' (only 12 KiB sampled, well under 256 KiB budget).
+    // Turn 2: unchanged 10 MiB image + appended messages -> omits prefixPromptDiverged (sampled, inconclusive).
     await model.chatSessionStart(
       [sys, msgOf(baseImg), { role: 'assistant', content: 'ok' }, { role: 'user', content: 'next' }],
       cfg,
     );
-    // Turn 3: head mutation -> 'message' at index 1.
+    // Turn 3: mutation only in unsampled gap -> still omits prefixPromptDiverged (never falsely 'none').
+    await model.chatSessionStart(
+      [
+        sys,
+        msgOf(unsampledGapMut),
+        { role: 'assistant', content: 'ok' },
+        { role: 'user', content: 'next' },
+        { role: 'assistant', content: 'ok2' },
+      ],
+      cfg,
+    );
+    // Turn 4: head mutation -> 'message' at index 1.
     await model.chatSessionStart([sys, msgOf(headMut), { role: 'assistant', content: 'ok' }], cfg);
-    // Turn 4: middle mutation -> 'message' at index 1.
+    // Turn 5: middle mutation -> 'message' at index 1.
     await model.chatSessionStart([sys, msgOf(midMut), { role: 'assistant', content: 'ok' }], cfg);
-    // Turn 5: tail mutation -> 'message' at index 1.
+    // Turn 6: tail mutation -> 'message' at index 1.
     await model.chatSessionStart([sys, msgOf(tailMut), { role: 'assistant', content: 'ok' }], cfg);
+
+    // Small media (<= 3 * MEDIA_SAMPLE_BYTES = 12 KiB) is hashed in full and still reports 'none' when identical.
+    const smallCfg: TracedChatConfig = {
+      clientSession: '01c574e0-6d45-731e-902a-5de76c76e72d',
+      clientCall: 'turn',
+    };
+    const smallImg = new Uint8Array(MEDIA_SAMPLE_BYTES * 3);
+    smallImg[0] = 0x01;
+    smallImg[smallImg.byteLength - 1] = 0x02;
+    await model.chatSessionStart([sys, msgOf(smallImg)], smallCfg);
+    await model.chatSessionStart([sys, msgOf(smallImg), { role: 'assistant', content: 'ok' }], smallCfg);
 
     const lines = readTraceLines(dir);
     expect('prefixPromptDiverged' in lines[0]!).toBe(false);
-    expect(lines[1]!.prefixPromptDiverged).toBe('none');
-    expect(lines[2]).toMatchObject({ prefixPromptDiverged: 'message', prefixDivergeMsgIndex: 1 });
+    expect('prefixPromptDiverged' in lines[1]!).toBe(false);
+    expect('prefixPromptDiverged' in lines[2]!).toBe(false);
     expect(lines[3]).toMatchObject({ prefixPromptDiverged: 'message', prefixDivergeMsgIndex: 1 });
     expect(lines[4]).toMatchObject({ prefixPromptDiverged: 'message', prefixDivergeMsgIndex: 1 });
+    expect(lines[5]).toMatchObject({ prefixPromptDiverged: 'message', prefixDivergeMsgIndex: 1 });
+    expect('prefixPromptDiverged' in lines[6]!).toBe(false);
+    expect(lines[7]!.prefixPromptDiverged).toBe('none');
   });
 
-  it('aborts fingerprinting and omits prefixPromptDiverged when text or tools exceed MAX_PROMPT_FINGERPRINT_BYTES', async () => {
+  it('aborts fingerprinting and omits prefixPromptDiverged when text, tools, or wide JSON objects exceed bounds', async () => {
     const model = new TurnTraceModel(makeInner(), deps());
     const textSession: TracedChatConfig = {
       clientSession: '01d574e0-6d45-731e-902a-5de76c76e72d',
@@ -3857,9 +3981,45 @@ describe('TurnTraceModel', () => {
       toolSession,
     );
 
+    // Wide malformed object (> MAX_JSON_OBJECT_KEYS) inside tool.function.parameters.required aborts early and omits prefixPromptDiverged.
+    const wideRequired: Record<string, unknown> = {};
+    for (let i = 0; i < Math.max(1000, MAX_JSON_OBJECT_KEYS + 100); i++) {
+      wideRequired[`k${i}`] = i;
+    }
+    let wideTailKeyTouched = false;
+    Object.defineProperty(wideRequired, 'k_tail', {
+      enumerable: true,
+      get() {
+        wideTailKeyTouched = true;
+        return 'never_reached';
+      },
+    });
+    const wideToolSession: TracedChatConfig = {
+      clientSession: '01f774e0-6d45-731e-902a-5de76c76e72d',
+      clientCall: 'turn',
+      tools: [
+        {
+          type: 'function',
+          function: {
+            name: 'wide_tool',
+            parameters: { type: 'object', required: wideRequired },
+          },
+        },
+      ] as unknown as TracedChatConfig['tools'],
+    };
+    await model.chatSessionStart([{ role: 'user', content: 'hi' }], wideToolSession);
+    await model.chatSessionStart(
+      [
+        { role: 'user', content: 'hi' },
+        { role: 'assistant', content: 'ok' },
+      ],
+      wideToolSession,
+    );
+
     expect(tailGetterTouched).toBe(false);
+    expect(wideTailKeyTouched).toBe(false);
     const lines = readTraceLines(dir);
-    expect(lines).toHaveLength(5);
+    expect(lines).toHaveLength(7);
     for (const line of lines) {
       expect('prefixPromptDiverged' in line).toBe(false);
       expect('prefixDivergeMsgIndex' in line).toBe(false);

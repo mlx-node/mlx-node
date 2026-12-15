@@ -26,7 +26,7 @@ export type RuntimeCapability = 'chat' | 'audio' | 'rerank' | 'decision';
 export type ThermalState = 'nominal' | 'fair' | 'serious' | 'critical';
 export const THERMAL_STATES: readonly ThermalState[] = ['nominal', 'fair', 'serious', 'critical'];
 
-export type EnvFlagSpec = 'boolean' | 'number' | readonly string[];
+export type EnvFlagSpec = 'boolean' | 'number' | 'presence' | readonly string[];
 
 /**
  * Strict per-key typed schema of performance-tuning `MLX_*` env vars persisted on
@@ -60,7 +60,7 @@ export const ALLOWLISTED_PERF_ENV_SCHEMA: Readonly<Record<string, EnvFlagSpec>> 
   MLX_MTP_ADAPTIVE_DEPTH_MODE: ['throughput', 'expected-value', 'expected_value', 'ev'],
   MLX_MTP_CHAINED_CYCLES: 'boolean',
   MLX_GOVERNOR_PHYS_FOOTPRINT_GATE: 'boolean',
-  MLX_PROFILE_DECODE: 'boolean',
+  MLX_PROFILE_DECODE: 'presence',
   MLX_AGENT_METRICS: 'boolean',
   MLX_PIPELINE_COUNTER: 'boolean',
 };
@@ -129,6 +129,9 @@ function parseDecimalNumber(value: string): number | undefined {
  * or closed enum set.
  */
 export function parseAllowlistedEnvFlagValue(spec: EnvFlagSpec, raw: unknown): string | number | boolean | undefined {
+  if (spec === 'presence') {
+    return raw === true ? true : undefined;
+  }
   if (spec === 'boolean') {
     if (typeof raw === 'boolean') return raw;
     if (typeof raw !== 'string') return undefined;
@@ -154,20 +157,25 @@ export function parseAllowlistedEnvFlagValue(spec: EnvFlagSpec, raw: unknown): s
   return spec.includes(lower) ? lower : undefined;
 }
 
-/**
- * Sanitize an untrusted `envFlags` map against {@link ALLOWLISTED_PERF_ENV_SCHEMA},
- * preserving deterministic sorted key order and the {@link ENV_FLAGS_MAX_BYTES} cap.
- * Returns `undefined` when no valid allowlisted flags remain.
- */
-export function sanitizeEnvFlags(raw: unknown): Record<string, string | number | boolean> | undefined {
+function sanitizeEnvFlagsInner(
+  raw: unknown,
+  fromProcessEnv: boolean,
+): Record<string, string | number | boolean> | undefined {
   if (typeof raw !== 'object' || raw === null || Array.isArray(raw)) return undefined;
   const source = raw as Record<string, unknown>;
   const out: Record<string, string | number | boolean> = {};
   let count = 0;
   for (const key of SORTED_PERF_ENV_FLAGS) {
+    if (!Object.hasOwn(source, key)) continue;
     const spec = ALLOWLISTED_PERF_ENV_SCHEMA[key];
     if (spec === undefined) continue;
-    const parsed = parseAllowlistedEnvFlagValue(spec, source[key]);
+    const value = source[key];
+    const parsed =
+      fromProcessEnv && spec === 'presence'
+        ? value !== undefined
+          ? true
+          : undefined
+        : parseAllowlistedEnvFlagValue(spec, value);
     if (parsed === undefined) continue;
     out[key] = parsed;
     if (Buffer.byteLength(JSON.stringify(out), 'utf8') > ENV_FLAGS_MAX_BYTES) {
@@ -180,14 +188,25 @@ export function sanitizeEnvFlags(raw: unknown): Record<string, string | number |
 }
 
 /**
+ * Sanitize an untrusted `envFlags` map against {@link ALLOWLISTED_PERF_ENV_SCHEMA},
+ * preserving deterministic sorted key order and the {@link ENV_FLAGS_MAX_BYTES} cap.
+ * Returns `undefined` when no valid allowlisted flags remain.
+ */
+export function sanitizeEnvFlags(raw: unknown): Record<string, string | number | boolean> | undefined {
+  return sanitizeEnvFlagsInner(raw, false);
+}
+
+/**
  * Extract, validate, and size-cap the allowlisted `MLX_*` performance-tuning
  * env vars into a deterministic sorted map (`<= ENV_FLAGS_MAX_BYTES` serialized).
+ * Presence-only flags (such as `MLX_PROFILE_DECODE`) emit `true` whenever the
+ * env var is defined (even as `""`, `"0"`, or `"off"`).
  * Returns `undefined` when no valid allowlisted flags are set.
  */
 export function collectAllowlistedEnvFlags(
   env: Readonly<Record<string, string | number | boolean | undefined>>,
 ): Record<string, string | number | boolean> | undefined {
-  return sanitizeEnvFlags(env);
+  return sanitizeEnvFlagsInner(env, true);
 }
 
 /** Per file; beyond it only `load` and `exit` records are appended. */

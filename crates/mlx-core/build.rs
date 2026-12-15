@@ -68,17 +68,32 @@ fn emit_build_git_sha() {
                     };
                     if ref_path.exists() {
                         println!("cargo:rerun-if-changed={}", ref_path.display());
-                    } else if let Some(packed_rel_or_abs) =
-                        run_git_stdout(&manifest_dir, &["rev-parse", "--git-path", "packed-refs"])
-                    {
-                        let packed_path = if std::path::Path::new(&packed_rel_or_abs).is_absolute()
-                        {
-                            std::path::PathBuf::from(&packed_rel_or_abs)
-                        } else {
-                            manifest_dir.join(&packed_rel_or_abs)
-                        };
-                        if packed_path.exists() {
-                            println!("cargo:rerun-if-changed={}", packed_path.display());
+                    } else {
+                        // Packed branch: watch the deepest existing ancestor directory
+                        // of the loose ref so creating the loose ref (or a parent
+                        // namespace dir like `refs/heads/perf`) invalidates the build
+                        // script, alongside `packed-refs`.
+                        let mut ancestor = ref_path.parent();
+                        while let Some(dir) = ancestor {
+                            if dir.exists() {
+                                println!("cargo:rerun-if-changed={}", dir.display());
+                                break;
+                            }
+                            ancestor = dir.parent();
+                        }
+                        if let Some(packed_rel_or_abs) = run_git_stdout(
+                            &manifest_dir,
+                            &["rev-parse", "--git-path", "packed-refs"],
+                        ) {
+                            let packed_path =
+                                if std::path::Path::new(&packed_rel_or_abs).is_absolute() {
+                                    std::path::PathBuf::from(&packed_rel_or_abs)
+                                } else {
+                                    manifest_dir.join(&packed_rel_or_abs)
+                                };
+                            if packed_path.exists() {
+                                println!("cargo:rerun-if-changed={}", packed_path.display());
+                            }
                         }
                     }
                 }

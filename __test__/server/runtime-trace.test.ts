@@ -514,7 +514,7 @@ describe('RuntimeTrace', () => {
       MLX_ENABLE_TF32: true,
       MLX_MTP_ADAPTIVE_DEPTH_MODE: 'ev',
       MLX_PIPELINE_COUNTER: true,
-      MLX_PROFILE_DECODE: false,
+      MLX_PROFILE_DECODE: true,
       MLX_QWEN4_KV_FORMAT: 'int8',
       MLX_QWEN4_MAX_LANES: 8,
       MLX_QWEN4_PAGED: true,
@@ -524,6 +524,18 @@ describe('RuntimeTrace', () => {
       MLX_SERVE_FORCE_SERIAL: false,
     });
     expect(Object.keys(parsed!)).toEqual(Object.keys(parsed!).sort());
+
+    // Presence-only semantics for MLX_PROFILE_DECODE match native `std::env::var().is_ok()`.
+    expect(collectAllowlistedEnvFlags({ MLX_PROFILE_DECODE: '0' })).toEqual({ MLX_PROFILE_DECODE: true });
+    expect(collectAllowlistedEnvFlags({ MLX_PROFILE_DECODE: '' })).toEqual({ MLX_PROFILE_DECODE: true });
+    expect(collectAllowlistedEnvFlags({ MLX_PROFILE_DECODE: undefined })).toBeUndefined();
+    expect(collectAllowlistedEnvFlags({})).toBeUndefined();
+    expect(parseAllowlistedEnvFlagValue('presence', true)).toBe(true);
+    expect(parseAllowlistedEnvFlagValue('presence', false)).toBeUndefined();
+    expect(parseAllowlistedEnvFlagValue('presence', '0')).toBeUndefined();
+    expect(sanitizeEnvFlags({ MLX_PROFILE_DECODE: false })).toBeUndefined();
+    expect(sanitizeEnvFlags({ MLX_PROFILE_DECODE: '0' })).toBeUndefined();
+    expect(sanitizeEnvFlags({ MLX_PROFILE_DECODE: true })).toEqual({ MLX_PROFILE_DECODE: true });
 
     // Relative filenames and out-of-schema values on boolean, number, and enum keys are all dropped.
     expect(
@@ -565,6 +577,7 @@ describe('RuntimeTrace', () => {
     const crowded: Record<string, string | number | boolean> = {};
     for (const [key, spec] of Object.entries(ALLOWLISTED_PERF_ENV_SCHEMA)) {
       if (spec === 'boolean') crowded[key] = false;
+      else if (spec === 'presence') crowded[key] = '1';
       else if (spec === 'number') crowded[key] = '123456789012345678901234';
       else crowded[key] = spec[1] ?? spec[0]!;
     }

@@ -587,16 +587,24 @@ export const MAX_PROMPT_DIVERGE_MESSAGES = 512;
 export const MAX_PROMPT_FINGERPRINT_BYTES = 256 * 1024;
 /** Fixed head/middle/tail sample window per binary media buffer (`images` / `audio`). */
 export const MEDIA_SAMPLE_BYTES = 4096;
+/** Maximum own enumerable keys inspected per JSON object during prompt fingerprinting. */
+export const MAX_JSON_OBJECT_KEYS = 256;
 const MAX_JSON_FINGERPRINT_DEPTH = 64;
+
+function nonNeg(value: unknown): number | undefined {
+  return typeof value === 'number' && Number.isFinite(value) && value >= 0 ? value : undefined;
+}
 
 interface PromptFingerprint {
   toolsHash: string | undefined;
   messageHashes: string[] | undefined;
   truncated: boolean;
+  sampledMedia: boolean;
 }
 
 interface FingerprintBudget {
   remaining: number;
+  sampledMedia: boolean;
 }
 
 interface PromptReuseEntry {
@@ -606,6 +614,7 @@ interface PromptReuseEntry {
   toolsHash?: string;
   messageHashes?: string[];
   truncated?: boolean;
+  sampledMedia?: boolean;
 }
 
 interface GovernorBundle {
@@ -653,6 +662,7 @@ function feedMediaBuffer(h: Hash, buf: Uint8Array, budget: FingerprintBudget): b
     if (!consumeFingerprintBytes(budget, len)) return false;
     h.update(buf);
   } else {
+    budget.sampledMedia = true;
     const sampled = MEDIA_SAMPLE_BYTES * 3;
     if (!consumeFingerprintBytes(budget, sampled)) return false;
     const mid = Math.floor((len - MEDIA_SAMPLE_BYTES) / 2);
@@ -687,22 +697,27 @@ function feedJsonValue(h: Hash, value: unknown, budget: FingerprintBudget, depth
     }
     if (!feedFingerprintString(h, `[${value.length}:`, budget)) return false;
     for (let i = 0; i < value.length; i++) {
+      if (budget.remaining <= 0) return false;
       if (!feedJsonValue(h, value[i], budget, depth + 1)) return false;
     }
     return feedFingerprintString(h, ']', budget);
   }
-  const keys = Object.keys(value);
-  if (keys.length > budget.remaining) {
-    budget.remaining = 0;
-    return false;
-  }
   if (!feedFingerprintString(h, '{', budget)) return false;
   const record = value as Record<string, unknown>;
-  for (let i = 0; i < keys.length; i++) {
-    const key = keys[i]!;
+  let ownKeys = 0;
+  for (const key in record) {
+    if (!Object.hasOwn(record, key)) continue;
+    ownKeys += 1;
+    if (ownKeys > MAX_JSON_OBJECT_KEYS || key.length > budget.remaining) {
+      budget.remaining = 0;
+      return false;
+    }
     const prop = record[key];
     const propKind = typeof prop;
-    if (propKind === 'undefined' || propKind === 'function' || propKind === 'symbol') continue;
+    if (propKind === 'undefined' || propKind === 'function' || propKind === 'symbol') {
+      if (!consumeFingerprintBytes(budget, 1)) return false;
+      continue;
+    }
     if (!feedTaggedString(h, 'k:', key, budget)) return false;
     if (!feedJsonValue(h, prop, budget, depth + 1)) return false;
   }
@@ -711,8 +726,17 @@ function feedJsonValue(h: Hash, value: unknown, budget: FingerprintBudget, depth
 
 function hashTools(tools: ChatConfig['tools'], budget: FingerprintBudget): string | undefined {
   if (!Array.isArray(tools) || tools.length === 0) return '';
+  if (tools.length > budget.remaining) {
+    budget.remaining = 0;
+    return undefined;
+  }
   const h = createHash('sha256');
-  if (!feedJsonValue(h, tools, budget, 0)) return undefined;
+  if (!feedFingerprintString(h, `[${tools.length}:`, budget)) return undefined;
+  for (let i = 0; i < tools.length; i++) {
+    if (budget.remaining <= 0) return undefined;
+    if (!feedJsonValue(h, tools[i], budget, 1)) return undefined;
+  }
+  if (!feedFingerprintString(h, ']', budget)) return undefined;
   return h.digest('hex').slice(0, 16);
 }
 
@@ -772,10 +796,10 @@ function computePromptFingerprint(
 ): PromptFingerprint | undefined {
   if (!Array.isArray(messages)) return undefined;
   try {
-    const budget: FingerprintBudget = { remaining: MAX_PROMPT_FINGERPRINT_BYTES };
+    const budget: FingerprintBudget = { remaining: MAX_PROMPT_FINGERPRINT_BYTES, sampledMedia: false };
     const toolsHash = hashTools(config?.tools, budget);
     if (toolsHash === undefined) {
-      return { toolsHash: undefined, messageHashes: undefined, truncated: true };
+      return { toolsHash: undefined, messageHashes: undefined, truncated: true, sampledMedia: budget.sampledMedia };
     }
     const truncated = messages.length > MAX_PROMPT_DIVERGE_MESSAGES;
     const count = truncated ? MAX_PROMPT_DIVERGE_MESSAGES : messages.length;
@@ -785,14 +809,19 @@ function computePromptFingerprint(
       if (msg != null && typeof msg === 'object') {
         const digest = hashMessage(msg, budget);
         if (digest === undefined) {
-          return { toolsHash: undefined, messageHashes: undefined, truncated: true };
+          return {
+            toolsHash: undefined,
+            messageHashes: undefined,
+            truncated: true,
+            sampledMedia: budget.sampledMedia,
+          };
         }
         messageHashes.push(digest);
       } else {
         messageHashes.push('');
       }
     }
-    return { toolsHash, messageHashes, truncated };
+    return { toolsHash, messageHashes, truncated, sampledMedia: budget.sampledMedia };
   } catch {
     return undefined;
   }
@@ -1660,7 +1689,12 @@ export class TurnTraceModel implements SessionCapableModel {
           } else if (currMsgs.length < prevMsgs.length) {
             rec.prefixPromptDiverged = 'message';
             rec.prefixDivergeMsgIndex = currMsgs.length;
-          } else if (previous.truncated !== true && !curr.truncated) {
+          } else if (
+            previous.truncated !== true &&
+            !curr.truncated &&
+            previous.sampledMedia !== true &&
+            !curr.sampledMedia
+          ) {
             rec.prefixPromptDiverged = 'none';
           }
         }
@@ -1684,6 +1718,7 @@ export class TurnTraceModel implements SessionCapableModel {
             toolsHash: ctx.promptFingerprint.toolsHash,
             messageHashes: ctx.promptFingerprint.messageHashes,
             truncated: ctx.promptFingerprint.truncated,
+            sampledMedia: ctx.promptFingerprint.sampledMedia,
           }
         : {}),
     });
@@ -1695,8 +1730,7 @@ export class TurnTraceModel implements SessionCapableModel {
   }
 
   /** The fields every outcome shares: identity, timing, counts, overlap, memory, phase timers, pipelines. */
-  private baseRecord(ctx: TurnContext, snap: TurnProgressSnapshot | null): MetricsTraceInput {
-    const now = this.now();
+  private baseRecord(ctx: TurnContext, snap: TurnProgressSnapshot | null, now = this.now()): MetricsTraceInput {
     const identity = this.deps.identity;
     const meta = ctx.meta;
     const validHandlerStartedAt =
@@ -1761,15 +1795,23 @@ export class TurnTraceModel implements SessionCapableModel {
       rec.prepareMs = snap.prepareMs;
       rec.setupMs = snap.setupMs;
       rec.decodeElapsedMs = snap.decodeElapsedMs;
-      if (typeof snap.firstTokenMs === 'number' && Number.isFinite(snap.firstTokenMs) && snap.firstTokenMs >= 0) {
-        rec.nativeFirstTokenMs = snap.firstTokenMs;
+      const firstTokenMs = nonNeg(snap.firstTokenMs);
+      if (firstTokenMs !== undefined) {
+        rec.nativeFirstTokenMs = firstTokenMs;
         if (sinceHandler !== undefined) {
-          rec.startToFirstTokenMs = sinceHandler + snap.firstTokenMs;
-          if (rec.startTs !== undefined) {
-            rec.firstTokenTs = Math.round(rec.startTs + rec.startToFirstTokenMs);
-          }
-        } else if (rec.startTs !== undefined) {
-          rec.firstTokenTs = Math.round(rec.startTs + snap.firstTokenMs);
+          rec.startToFirstTokenMs = sinceHandler + firstTokenMs;
+        }
+      }
+      if (rec.startTs !== undefined) {
+        const decodeElapsed = nonNeg(snap.decodeElapsedMs);
+        if (decodeElapsed !== undefined) {
+          const sinceDone = nonNeg(snap.sinceDoneMs) ?? 0;
+          const rawFirstTokenTs = Math.round(rec.ts - decodeElapsed - sinceDone);
+          rec.firstTokenTs = Math.max(rec.startTs, Math.min(rec.ts, rawFirstTokenTs));
+        } else if (rec.startToFirstTokenMs !== undefined) {
+          rec.firstTokenTs = Math.round(rec.startTs + rec.startToFirstTokenMs);
+        } else if (rec.nativeFirstTokenMs !== undefined) {
+          rec.firstTokenTs = Math.round(rec.startTs + rec.nativeFirstTokenMs);
         }
       }
     }
@@ -1783,13 +1825,17 @@ export class TurnTraceModel implements SessionCapableModel {
   }
 
   /** Remove a turn from the live set, credit its last tokens, and close its lane with the final snapshot. */
-  private settle(ctx: TurnContext, totalTokens: number | undefined, snap: TurnProgressSnapshot | null): void {
+  private settle(
+    ctx: TurnContext,
+    totalTokens: number | undefined,
+    snap: TurnProgressSnapshot | null,
+    now = this.now(),
+  ): void {
     this.liveCtx.delete(ctx);
     if (typeof totalTokens === 'number' && totalTokens > ctx.creditedTokens) {
       COUNTERS.outputTokens += totalTokens - ctx.creditedTokens;
       ctx.creditedTokens = totalTokens;
     }
-    const now = this.now();
     this.ledger.close(ctx.work, snap, now, totalTokens, ctx.stream);
     this.lastSettleAt = now;
   }
@@ -1812,12 +1858,13 @@ export class TurnTraceModel implements SessionCapableModel {
     sharedMarks.live?.delete(ctx);
     coldMarks.liveCold?.delete(ctx);
     const snap = this.readProgress(ctx);
-    this.settle(ctx, final.numTokens, snap);
+    const endNow = this.now();
+    this.settle(ctx, final.numTokens, snap, endNow);
     COUNTERS.ok += 1;
     try {
       const coldStats = this.deps.coldStats ?? this.modelColdStats();
       const sidecarStats = this.deps.sidecarStats ?? safeSidecarStats;
-      const rec = this.baseRecord(ctx, snap);
+      const rec = this.baseRecord(ctx, snap, endNow);
       rec.outcome = 'ok';
       rec.finishReason = final.finishReason;
       rec.promptTokens = final.promptTokens;
@@ -2015,6 +2062,7 @@ export class TurnTraceModel implements SessionCapableModel {
   ): void {
     if (ctx.done) return;
     const snap = this.readProgress(ctx);
+    const endNow = this.now();
     const endGov = this.readGovernorBundle({
       needStateStats: ctx.governor !== null,
       needFullCounters: ctx.beginGovFull !== null,
@@ -2022,10 +2070,10 @@ export class TurnTraceModel implements SessionCapableModel {
     });
     this.discardTurn(ctx, endGov.stateStats);
     const total = final !== undefined ? final.numTokens : snap?.generatedTokens;
-    this.settle(ctx, total, snap);
+    this.settle(ctx, total, snap, endNow);
     COUNTERS[outcome] += 1;
     try {
-      const rec = this.baseRecord(ctx, snap);
+      const rec = this.baseRecord(ctx, snap, endNow);
       rec.outcome = outcome;
       rec.finishReason = outcome === 'cancelled' ? 'cancelled' : 'error';
       if (outcome === 'error') {

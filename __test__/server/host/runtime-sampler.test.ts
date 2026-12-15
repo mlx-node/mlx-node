@@ -13,6 +13,8 @@ vi.mock('@mlx-node/core', () => ({
 
 import {
   EDGE_COALESCE_MS,
+  getActiveRuntimeProcKey,
+  getActiveRuntimeStartedAt,
   GOV_BUSY_MS,
   GOV_COUNTER_DEBOUNCE_MS,
   LIVE_DEAD_AFTER_MS,
@@ -2210,5 +2212,45 @@ describe('runtime sampler', () => {
     expect(fallbackSample.k).toBe('sample');
     expect('hostAvailableBytes' in fallbackSample).toBe(false);
     expect('thermalState' in fallbackSample).toBe(false);
+  });
+
+  it('shares the active singleton sampler startedAt and procKey across concurrent hosts until stop', async () => {
+    expect(getActiveRuntimeStartedAt()).toBeUndefined();
+    expect(getActiveRuntimeProcKey()).toBeUndefined();
+
+    const firstStartedAt = T0 - 5_000;
+    start([], { startedAt: firstStartedAt });
+    await landed();
+    expect(getActiveRuntimeStartedAt()).toBe(firstStartedAt);
+    expect(getActiveRuntimeProcKey()).toBe(`${firstStartedAt}-${process.pid}`);
+
+    // A second host starting in the same process gets an inert sampler and must observe the first sampler's startedAt/procKey.
+    const second = startRuntimeSampler({
+      registry: { listResidentModels: () => [] },
+      health: () => ({ status: 'ok' }),
+      models: () => [],
+      startedAt: T0 + 9_000,
+      host: {
+        kind: 'embedded',
+        port: 9090,
+        persistPagedCache: false,
+        coldCapture: null,
+        cacheDir: null,
+      },
+      dir,
+    });
+    expect(getActiveRuntimeStartedAt()).toBe(firstStartedAt);
+    expect(getActiveRuntimeProcKey()).toBe(`${firstStartedAt}-${process.pid}`);
+
+    // Stopping the inert second handle leaves the active sampler and its procKey intact.
+    await second.stop();
+    expect(getActiveRuntimeStartedAt()).toBe(firstStartedAt);
+    expect(getActiveRuntimeProcKey()).toBe(`${firstStartedAt}-${process.pid}`);
+
+    // Stopping the active sampler clears the shared active startedAt / procKey.
+    await sampler!.stop();
+    sampler = null;
+    expect(getActiveRuntimeStartedAt()).toBeUndefined();
+    expect(getActiveRuntimeProcKey()).toBeUndefined();
   });
 });

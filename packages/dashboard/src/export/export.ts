@@ -786,6 +786,7 @@ function collectEngineRuntime(
   const traces: SessionTrace[] = [];
   const directProcKeys = new Set<string>();
   const pids = new Set<number>();
+  const pidTraces: SessionTrace[] = [];
   const nullPidTraces: SessionTrace[] = [];
   let nullMinStartTs = Number.POSITIVE_INFINITY;
   let nullMaxTs = Number.NEGATIVE_INFINITY;
@@ -817,6 +818,7 @@ function collectEngineRuntime(
         directProcKeys.add(procKey);
       } else if (pid !== null) {
         pids.add(pid);
+        pidTraces.push(trace);
       } else {
         nullPidTraces.push(trace);
         if (startTs < nullMinStartTs) nullMinStartTs = startTs;
@@ -881,7 +883,12 @@ function collectEngineRuntime(
       for (const trace of traces) {
         if (trace.procKey === null) continue;
         const proc = procsByKey.get(trace.procKey);
-        if (proc !== undefined) recordProcTrace(proc, trace);
+        if (proc !== undefined) {
+          recordProcTrace(proc, trace);
+        } else if (trace.pid !== null) {
+          pids.add(trace.pid);
+          pidTraces.push(trace);
+        }
       }
     }
 
@@ -894,8 +901,8 @@ function collectEngineRuntime(
         const rows = procByPidStmt.all(pid) as Array<Record<string, unknown>>;
         if (rows.length > 0) procsByPid.set(pid, rows.map(mapRuntimeProc));
       }
-      for (const trace of traces) {
-        if (trace.procKey !== null || trace.pid === null) continue;
+      for (const trace of pidTraces) {
+        if (trace.pid === null) continue;
         const candidates = procsByPid.get(trace.pid);
         if (candidates === undefined) continue;
         const proc =
