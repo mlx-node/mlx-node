@@ -2430,6 +2430,7 @@ export function createRemoteManager(opts: RemoteManagerOptions): RemoteManager {
         clearPairingTimer();
         mdnsAdvertiser?.update({ pairingOpen: false });
       }
+      store!.denyControlPairRequests();
       gateway?.disconnectControlSessions();
     };
 

@@ -1,0 +1,69 @@
+import Foundation
+import Testing
+
+@testable import PortatoKit
+
+@MainActor @Suite struct HostVaultTests {
+  private let defaults = MemoryDefaults()
+  private let secrets = MemorySecretStore()
+  private let route = RelayRoute(url: "https://portato-relay.example.workers.dev", accessKey: "relay-access-key")
+
+  private func vault() -> HostVault { HostVault(defaults: defaults, secrets: secrets) }
+  private func host(_ id: String = "h1") -> SavedHost {
+    SavedHost(
+      id: id, name: "Mac", addresses: ["10.0.0.2"], port: 8443, fingerprint: "AB",
+      identityPublicKeyPem: "pem", deviceKind: nil, hasRelay: false, pairedAt: .distantPast)
+  }
+  private func ping(_ relay: HostPing.Relay, name: String = "Mac") -> HostNews {
+    var json: JSON = ["ok": true, "hostId": "h1", "name": .string(name), "scope": "control", "deviceKind": "mac"]
+    if relay == .none { json = .object((json.object ?? [:]).merging(["relay": nil]) { $1 }) }
+    guard var ping = HostPing(json) else { preconditionFailure("not a ping") }
+    ping.relay = relay
+    return .ping(ping)
+  }
+
+  @Test func keepsHostsAndForgetsSecrets() {
+    let first = vault()
+    #expect(first.save(host(), secrets: HostSecrets(token: "t", relay: nil)))
+    #expect(first.save(host("h2"), secrets: HostSecrets(token: "t2", relay: nil)))
+    var again = host()
+    again.name = "Mac 2"
+    #expect(first.save(again, secrets: HostSecrets(token: "t3", relay: nil)))
+    let second = vault()
+    #expect(second.hosts.map(\.name) == ["Mac 2", "Mac"])
+    #expect(second.deviceId == first.deviceId && HostProof.isHostId(second.deviceId))
+    #expect(secrets.read("h1")?.token == "t3")
+    second.forget("h1")
+    #expect(second.hosts.map(\.id) == ["h2"] && secrets.read("h1") == nil && vault().hosts.count == 1)
+  }
+
+  @Test func tokensAreNotInTheDefaults() {
+    #expect(vault().save(host(), secrets: HostSecrets(token: "secret-token", relay: route)))
+    let text = defaults.all.values.map { value in
+      (value as? String) ?? (value as? Data).map { String(decoding: $0, as: UTF8.self) } ?? ""
+    }.joined()
+    #expect(text.contains("10.0.0.2") && !text.contains("secret-token") && !text.contains(route.accessKey))
+  }
+
+  @Test func newInstallDropsOldSecrets() {
+    _ = secrets.write(HostSecrets(token: "old", relay: nil), for: "h9")
+    _ = vault()
+    #expect(secrets.read("h9") == nil)
+  }
+
+  @Test func newsFromTheHost() {
+    let vault = vault()
+    _ = vault.save(host(), secrets: HostSecrets(token: "t", relay: nil))
+    vault.learned(.reached(addresses: ["10.0.0.9", "10.0.0.2"], port: 9443), about: "h1")
+    vault.learned(ping(.route(route), name: "Desk"), about: "h1")
+    #expect(vault.hosts[0].addresses == ["10.0.0.9", "10.0.0.2"] && vault.hosts[0].port == 9443)
+    #expect(vault.hosts[0].name == "Desk" && vault.hosts[0].deviceKind == "mac" && vault.hosts[0].hasRelay)
+    #expect(secrets.read("h1") == HostSecrets(token: "t", relay: route))
+    vault.learned(ping(.keep), about: "h1")
+    #expect(secrets.read("h1")?.relay == route)
+    vault.learned(ping(.none), about: "h1")
+    #expect(secrets.read("h1") == HostSecrets(token: "t", relay: nil) && !vault.hosts[0].hasRelay)
+    vault.learned(ping(.route(route)), about: "gone")
+    #expect(vault.hosts.count == 1 && secrets.read("gone") == nil)
+  }
+}

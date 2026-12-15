@@ -1,0 +1,102 @@
+# iOS app
+
+`apps/ios` is the Portato app for iPhone and iPad. It is a client of the desktop app's Remote access feature: it pairs
+with a computer, and then shows that computer's Chat, Work and engine. No model runs on the phone.
+
+```
+Portato (SwiftUI)          apps/ios/Portato
+   │  views only
+PortatoKit (Swift package) apps/ios/PortatoKit
+   ├─ Session    HostSession, ThreadStore, the event reducer
+   ├─ Model      wire types, read from loose JSON
+   ├─ Pairing    Bonjour list, request to pair, codes
+   └─ Remote     pinned TLS, HTTP, RPC, relay, Keychain
+        │
+        │  TLS 1.3, X25519MLKEM768, pinned certificate
+        ▼
+packages/desktop/src/remote/gateway.ts  on the host
+```
+
+Both parts need iOS 26. CryptoKit has ML-DSA-65 from that version, and the system's TLS then offers X25519MLKEM768 by
+itself. The host refuses any other key exchange. No public API reads the group that a connection used.
+
+## How it connects
+
+| Step           | Path                                                                                                |
+| -------------- | --------------------------------------------------------------------------------------------------- |
+| Find a host    | Bonjour `_portato._tcp`, an address, or a pairing code                                              |
+| Check it       | `GET /remote/info`: the pin, the host id and the ML-DSA signature must agree                        |
+| Pair           | `POST /remote/pair/request`, Approve on the host, then the verification code and the PIN            |
+| Use it         | `WS /remote/rpc`: the dashboard's own routes and streams (`packages/dashboard/src/rpc/protocol.ts`) |
+| Away from home | The Cloudflare relay. The same pinned TLS runs inside the relay stream                              |
+
+The app always asks for Full control (`scope: "control"` in both pairing requests). Engine only lends a computer's
+models to the agent on another computer, and a phone has no agent. So the host's dialog offers no choice of access for
+such a request, and a host that shares its engine only refuses it. An older host ignores the field and shows the
+choice. If its owner picks Engine only, the app stops and says what to change.
+
+The person types the host's verification code. The app compares it with the code it computed, and sends nothing made
+from the PIN before they agree. The app never shows its own computed code.
+
+The app uses Network.framework and not URLSession, because App Transport Security refuses a pinned self-signed
+certificate on a host outside the local network.
+
+The token and the relay key are in the Keychain, for this device only.
+
+## Rules
+
+- The host can be newer than the app. Read each field from `JSON` with a default, and draw nothing for an unknown kind.
+- `ThreadState.apply` is the same reducer as `applyConversationEvent` in
+  `packages/dashboard/ui/src/lib/chat-store.ts`. Change both together.
+- The host checks request bodies for exact fields. A new field in `InteractionAnswer.body` or `NewConversation` must
+  exist in `packages/dashboard/src/chat/route-input.ts` first.
+- A new Work conversation sends a `draft` id and the permission mode that the screen showed. Without them the host
+  starts it in Ask, whatever the default in its Settings is.
+- A login card can be answered on the host only. The password never leaves it.
+
+## Build and try it
+
+Open `apps/ios/Portato.xcodeproj` in Xcode 27, or use the command line:
+
+```bash
+xcodebuild -project apps/ios/Portato.xcodeproj -scheme Portato \
+  -destination 'generic/platform=iOS Simulator' -derivedDataPath apps/ios/build build
+```
+
+The folder `apps/ios/Portato` is synchronized with the project, so a new file needs no project change. Set your own
+signing team in Xcode for a real device; the repository has none.
+
+```bash
+swift test --package-path apps/ios/PortatoKit
+```
+
+Run the package tests in the simulator too after a change in `Remote/`. Network.framework differs there: the simulator
+does not keep `requiredLocalEndpoint`, and a listener with `acceptLocalOnly` refuses every connection.
+
+```bash
+(cd apps/ios/PortatoKit && xcodebuild test -scheme PortatoKit \
+  -destination 'platform=iOS Simulator,name=iPhone 18 Pro' -derivedDataPath ../build)
+```
+
+### A host to try it with
+
+`dev:remote-host` puts the real gateway in front of the dashboard's fixture data and its scripted agent. It uses a
+temporary home folder, so it never reads or changes the real Portato data.
+
+```bash
+yarn workspace @mlx-node/desktop dev:remote-host --auto-approve
+```
+
+It listens on port 18443, shows itself over Bonjour as "Dev host", and prints the PIN and the verification code. The
+iOS Simulator reaches it at `127.0.0.1`. Useful flags: `--scope inference` (the app must refuse to pair), `--pin` (prints a whole pairing code),
+`--relay` and `--relay-only`. While it runs, it takes commands such as `off`, `control`, `forget` and `drop` to try a lost link.
+
+Some words in a prompt start a scripted scene: `run`, `edit`, `plan`, `question`, `mcp`, `slow`, `long`, `diff`.
+
+The live tests pair with such a host by themselves:
+
+```bash
+PORTATO_LIVE=1 swift test --package-path apps/ios/PortatoKit --filter LiveHostTests
+```
+
+The app also has a demo without any host, in debug builds only: start it with the launch argument `-demo`.

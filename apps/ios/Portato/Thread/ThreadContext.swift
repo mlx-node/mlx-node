@@ -1,0 +1,86 @@
+import PortatoKit
+import SwiftUI
+
+/// What the rows of one open conversation share. It is not observed, so a token redraws only its own row.
+final class ThreadContext {
+  let store: ThreadStore
+  let markdown = MarkdownCache()
+  var openTool: (Int) -> Void = { _ in }
+  var selectText: (String) -> Void = { _ in }
+  /// Rows at or after this entry came while the conversation was on screen.
+  private var firstNew: Int?
+
+  init(store: ThreadStore) { self.store = store }
+
+  func loaded(_ count: Int) { if firstNew == nil { firstNew = count } }
+
+  /// True once for a row that came while the person looked.
+  func arrives(_ key: TranscriptRow.Key) -> Bool {
+    guard let firstNew, key.index >= firstNew else { return false }
+    self.firstNew = key.index + 1
+    return true
+  }
+}
+
+private struct Arrival: ViewModifier {
+  @Environment(\.accessibilityReduceMotion) private var reduce
+  @State private var offset: CGFloat = 0
+  @State private var opacity = 1.0
+  let key: TranscriptRow.Key
+  let context: ThreadContext
+
+  func body(content: Content) -> some View {
+    content.offset(y: offset).opacity(opacity).onAppear {
+      guard context.arrives(key) else { return }
+      offset = reduce ? 0 : 8
+      opacity = 0
+      withAnimation(Motion.pick(Motion.smooth, reduce: reduce)) {
+        offset = 0
+        opacity = 1
+      }
+    }
+  }
+}
+
+/// One row. It is equal while its data is equal, so an unchanged row does not draw again.
+struct TranscriptRowView: View, Equatable {
+  let row: TranscriptRow
+  let folder: String?
+  let context: ThreadContext
+
+  static func == (a: TranscriptRowView, b: TranscriptRowView) -> Bool {
+    a.row == b.row && a.folder == b.folder && a.context === b.context
+  }
+
+  var body: some View {
+    content
+      .frame(maxWidth: .infinity, alignment: .leading)
+      .padding(.top, topSpace)
+      .modifier(Arrival(key: row.id, context: context))
+  }
+
+  private var topSpace: CGFloat {
+    switch row.kind {
+    case .user: 24
+    case .assistant: 14
+    default: 12
+    }
+  }
+
+  @ViewBuilder private var content: some View {
+    switch row.kind {
+    case .user(let message): UserRow(message: message, context: context)
+    case .assistant(let text):
+      AssistantRow(text: text, blocks: context.markdown.blocks(row.id.index, text, isStreaming: row.isLive)) {
+        context.selectText($0)
+      }
+    case .thinking(let text, let seconds): ThinkingRow(text: text, seconds: seconds, isLive: row.isLive)
+    case .tools(let tools): ToolCard(tools: tools, isOver: row.isOver, folder: folder, open: context.openTool)
+    case .plan(let steps, let isNewest): PlanStepsCard(steps: steps, isNewest: isNewest, isOver: row.isOver)
+    case .subagent(let agent): SubagentCard(agent: agent, isOver: row.isOver)
+    case .workflow(let run): WorkflowCard(run: run, context: context, index: row.id.index)
+    case .quiet(let text): QuietRow(text: text)
+    case .outcome(let outcome): OutcomeRow(outcome: outcome)
+    }
+  }
+}

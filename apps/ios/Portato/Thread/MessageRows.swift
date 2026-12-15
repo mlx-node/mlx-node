@@ -1,0 +1,265 @@
+import PortatoKit
+import SwiftUI
+
+struct UserRow: View {
+  let message: UserMessage
+  let context: ThreadContext
+
+  var body: some View {
+    VStack(alignment: .trailing, spacing: 6) {
+      if !pictures.isEmpty {
+        FlowLayout(spacing: 6) {
+          ForEach(pictures, id: \.self) { block in
+            PromptPicture(store: context.store, ref: message.picturesRef ?? "", block: block)
+          }
+        }
+      }
+      ForEach(Array(files.enumerated()), id: \.offset) { _, file in
+        Chip { Label(file.text, systemImage: file.icon) }
+      }
+      if !message.text.isEmpty {
+        Text(message.text)
+          .padding(.horizontal, 16)
+          .padding(.vertical, 10)
+          .background(Theme.muted, in: .rect(cornerRadius: 20, style: .continuous))
+          .contentShape(.contextMenuPreview, .rect(cornerRadius: 20, style: .continuous))
+          .contextMenu {
+            Button("Copy", systemImage: "square.on.square") { UIPasteboard.general.string = message.text }
+            Button("Select text", systemImage: "character.cursor.ibeam") { context.selectText(message.text) }
+          }
+      }
+      if let caption {
+        Text(caption).font(.caption).foregroundStyle(Theme.tertiary)
+      }
+    }
+    .containerRelativeFrame(.horizontal, alignment: .trailing) { width, _ in
+      min(width, Theme.readableWidth) * 0.85 - 32
+    }
+    .frame(maxWidth: .infinity, alignment: .trailing)
+    .accessibilityElement(children: .combine)
+    .accessibilityLabel("You: \(message.text)")
+  }
+
+  private var caption: String? {
+    message.isNote ? "Your note" : message.isInterjection ? "Sent into the answer" : nil
+  }
+
+  private var pictures: [Int] {
+    guard message.picturesRef != nil else { return [] }
+    return message.attachments.compactMap { if case .image(_, let block?) = $0 { block } else { nil } }
+  }
+
+  private var files: [(icon: String, text: String)] {
+    message.attachments.compactMap { file in
+      switch file {
+      case .file(let name, let bytes): ("doc", "\(PlainText.oneLine(name)) · \(Formats.bytes(Double(bytes)))")
+      case .pdf(let name, let pages):
+        ("doc.richtext", "\(PlainText.oneLine(name)) · \(Formats.counted(pages, "page", "pages"))")
+      case .folder(let name, _): ("folder", PlainText.oneLine(name))
+      case .image(_, let block): block == nil || message.picturesRef == nil ? ("photo", "Picture") : nil
+      }
+    }
+  }
+}
+
+/// A picture of a message, read from the host when its row comes on screen.
+struct PromptPicture: View {
+  let store: ThreadStore
+  let ref: String
+  let block: Int
+  @State private var image: UIImage?
+  @State private var isGone = false
+  @State private var isOpen = false
+
+  var body: some View {
+    Button {
+      isOpen = image != nil
+    } label: {
+      ZStack {
+        Theme.muted
+        if let image {
+          Image(uiImage: image).resizable().scaledToFill().transition(.opacity)
+        } else if isGone {
+          Image(systemName: "photo").foregroundStyle(Theme.tertiary)
+        } else {
+          ProgressView()
+        }
+      }
+      .frame(width: 112, height: 112)
+      .clipShape(.rect(cornerRadius: 14, style: .continuous))
+      .overlay { RoundedRectangle(cornerRadius: 14, style: .continuous).strokeBorder(Theme.border, lineWidth: 1) }
+    }
+    .buttonStyle(.plain)
+    .motion(Motion.exit, value: image == nil)
+    .accessibilityLabel(isGone ? "Picture, not on the computer any more" : "Picture")
+    .task {
+      guard image == nil else { return }
+      let data = await store.picture(ref: ref, block: block)
+      image = await data.flatMap { UIImage(data: $0) }?.byPreparingForDisplay()
+      isGone = image == nil
+    }
+    .sheet(isPresented: $isOpen) {
+      if let image { PictureView(image: image) }
+    }
+  }
+}
+
+private struct PictureView: View {
+  let image: UIImage
+  @Environment(\.dismiss) private var dismiss
+  @State private var scale: CGFloat = 1
+
+  var body: some View {
+    NavigationStack {
+      ScrollView([.horizontal, .vertical]) {
+        Image(uiImage: image).resizable().scaledToFit()
+          .containerRelativeFrame([.horizontal, .vertical]) { length, _ in length * scale }
+      }
+      .scrollIndicators(.hidden)
+      .gesture(MagnifyGesture().onChanged { scale = min(4, max(1, $0.magnification)) })
+      .background(Theme.background)
+      .toolbar {
+        ToolbarItem(placement: .topBarTrailing) { Button("Close", systemImage: "xmark") { dismiss() } }
+      }
+    }
+  }
+}
+
+struct AssistantRow: View {
+  let text: String
+  let blocks: [MarkdownBlock]
+  let select: (String) -> Void
+
+  var body: some View {
+    MarkdownView(blocks: blocks)
+      .frame(maxWidth: .infinity, alignment: .leading)
+      .contentShape(.rect)
+      .contextMenu {
+        Button("Copy", systemImage: "square.on.square") { UIPasteboard.general.string = text }
+        Button("Select text", systemImage: "character.cursor.ibeam") { select(text) }
+        ShareLink(item: text)
+      }
+  }
+}
+
+struct ThinkingRow: View {
+  let text: String
+  let seconds: Double?
+  let isLive: Bool
+  @State private var isOpen = false
+
+  var body: some View {
+    VStack(alignment: .leading, spacing: 8) {
+      Button {
+        isOpen.toggle()
+      } label: {
+        HStack(spacing: 6) {
+          Text(title).shimmer(isLive)
+          Image(systemName: "chevron.right").font(.caption2.weight(.semibold))
+            .rotationEffect(.degrees(isOpen ? 90 : 0))
+        }
+        .font(.subheadline)
+        .foregroundStyle(Theme.secondary)
+        .frame(minHeight: 32)
+        .contentShape(.rect)
+      }
+      .buttonStyle(.plain)
+      .accessibilityValue(isOpen ? "Open" : "Closed")
+      if isOpen {
+        body(text).textSelection(.enabled).transition(.opacity)
+      } else if isLive, !text.isEmpty {
+        body(tail).lineLimit(3, reservesSpace: false).transaction { $0.animation = nil }
+      }
+    }
+    .motion(Motion.smooth, value: isOpen)
+  }
+
+  private func body(_ text: String) -> some View {
+    Text(text.trimmingCharacters(in: .whitespacesAndNewlines))
+      .font(.footnote).lineSpacing(3).foregroundStyle(Theme.tertiary)
+      .frame(maxWidth: .infinity, alignment: .leading)
+      .padding(.leading, 12)
+      .overlay(alignment: .leading) { Theme.border.frame(width: 2) }
+  }
+
+  /// The last words, about three lines of them.
+  private var tail: String {
+    let lines = text.suffix(600).split(separator: "\n", omittingEmptySubsequences: true).suffix(3)
+    let text = lines.joined(separator: "\n")
+    guard text.count > 130 else { return text }
+    let end = text.suffix(130)
+    return end.firstIndex(of: " ").map { String(end[end.index(after: $0)...]) } ?? String(end)
+  }
+
+  private var title: String {
+    if isLive { return "Thinking" }
+    guard let seconds, seconds > 0 else { return "Thought" }
+    return "Thought for \(Formats.duration(ms: seconds * 1_000))"
+  }
+}
+
+struct QuietRow: View {
+  let text: QuietText
+  @State private var isOpen = false
+
+  var body: some View {
+    VStack(spacing: 6) {
+      if text.isRule {
+        HStack(spacing: 12) {
+          Theme.border.frame(height: 1)
+          label.layoutPriority(1)
+          Theme.border.frame(height: 1)
+        }
+      } else if text.detail != nil {
+        Button {
+          isOpen.toggle()
+        } label: {
+          label.frame(minHeight: 32).contentShape(.rect)
+        }
+        .buttonStyle(.plain)
+        .accessibilityHint("Shows more")
+      } else {
+        label
+      }
+      if isOpen, let detail = text.detail {
+        Text(detail).font(.footnote).foregroundStyle(Theme.secondary).multilineTextAlignment(.center)
+          .transition(.opacity)
+      }
+    }
+    .frame(maxWidth: .infinity)
+    .motion(Motion.smooth, value: isOpen)
+  }
+
+  private var label: some View {
+    HStack(alignment: .firstTextBaseline, spacing: 6) {
+      if let icon = text.icon { Image(systemName: icon).accessibilityHidden(true) }
+      Text(text.text).multilineTextAlignment(.center)
+      if text.detail != nil {
+        Image(systemName: "chevron.down").font(.caption2).rotationEffect(.degrees(isOpen ? 180 : 0))
+          .accessibilityHidden(true)
+      }
+    }
+    .font(.footnote)
+    .foregroundStyle(text.tone == .neutral ? Theme.tertiary : text.tone.color)
+  }
+}
+
+struct OutcomeRow: View {
+  let outcome: Outcome
+
+  var body: some View {
+    VStack(alignment: .leading, spacing: 4) {
+      HStack(alignment: .firstTextBaseline, spacing: 8) {
+        Image(systemName: outcome.tone == .neutral ? "stop.circle" : "exclamationmark.triangle")
+          .foregroundStyle(outcome.tone == .neutral ? Theme.tertiary : outcome.tone.color)
+          .accessibilityHidden(true)
+        Text(outcome.text).foregroundStyle(outcome.tone == .neutral ? Theme.tertiary : outcome.tone.color)
+      }
+      if let detail = outcome.detail, detail != outcome.text {
+        Text(detail).foregroundStyle(Theme.secondary).padding(.leading, 26)
+      }
+    }
+    .font(.footnote)
+    .accessibilityElement(children: .combine)
+  }
+}

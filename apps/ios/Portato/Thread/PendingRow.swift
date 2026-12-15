@@ -1,0 +1,74 @@
+import PortatoKit
+import SwiftUI
+
+/// What the turn does while it has no new text.
+struct PendingText: Equatable {
+  var text: String
+  var progress: Double?
+
+  init?(_ state: ThreadState, host: HostState?) {
+    guard let turn = state.turn, state.interactions.isEmpty else { return nil }
+    if turn.phase == .cancelling {
+      self.init(text: "Stopping…")
+      return
+    }
+    if state.isCompacting {
+      self.init(text: "Compacting the conversation")
+      return
+    }
+    if let retry = state.retry, retry.isOpen {
+      self.init(text: retry.liveWords)
+      return
+    }
+    let model = host.modelName(state.conversation?.modelId)
+    if turn.waitsForModel {
+      let load = host?.loading.first { $0.modelId == state.conversation?.modelId }
+      self.init(text: "Waiting for \(model) to load", progress: load?.progress)
+      return
+    }
+    switch state.entries.last {
+    case .some(let entry) where entry.endAt == nil:
+      switch entry.body {
+      case .assistant(let text) where !text.isEmpty: return nil
+      case .thinking: return nil
+      case .tool(let call) where call.isRunning: return nil
+      case .subagent(let agent) where agent.status == nil: return nil
+      case .workflow(let run) where run.status == "active": return nil
+      default: break
+      }
+    default: break
+    }
+    let request = host?.requests.first { $0.session == state.conversation?.id }
+    if request?.phase == "prefill", let done = request?.prefillDone, let total = request?.prefillTotal, total > 0 {
+      self.init(
+        text: "Reading \(Formats.count(done)) of \(Formats.count(total)) tokens",
+        progress: min(1, Double(done) / Double(total)))
+    } else if request?.phase == "queued" || request?.phase == "slot" {
+      self.init(text: "Waiting for the model. Another answer runs first.")
+    } else {
+      self.init(text: turn.phase == .starting ? "Starting…" : "Thinking")
+    }
+  }
+
+  private init(text: String, progress: Double? = nil) {
+    self.text = text
+    self.progress = progress
+  }
+}
+
+struct PendingRow: View {
+  let pending: PendingText
+
+  var body: some View {
+    VStack(alignment: .leading, spacing: 8) {
+      Text(pending.text).font(.subheadline).foregroundStyle(Theme.secondary).monospacedDigit().shimmer()
+      if let progress = pending.progress {
+        ProgressView(value: progress).tint(Theme.info).frame(maxWidth: 220)
+          .motion(Motion.smooth, value: progress)
+      }
+    }
+    .padding(.top, 14)
+    .frame(maxWidth: .infinity, alignment: .leading)
+    .accessibilityElement(children: .combine)
+  }
+}

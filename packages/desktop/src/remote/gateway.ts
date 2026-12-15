@@ -884,15 +884,24 @@ export function createRemoteGateway(opts: RemoteGatewayOptions): RemoteGateway {
       sendJson(res, 400, { error: { type: 'invalid_request', message: 'Request body must be a JSON object.' } });
       return;
     }
-    const { requestSecret, deviceName, deviceHostId } = bodyResult.data;
+    const { requestSecret, deviceName, deviceHostId, scope } = bodyResult.data;
     if (typeof requestSecret !== 'string' || typeof deviceName !== 'string') {
       sendJson(res, 400, {
         error: { type: 'invalid_request', message: 'Fields "requestSecret" and "deviceName" are required.' },
       });
       return;
     }
-    if (getMode() === 'off') {
+    if (scope !== undefined && !isRemoteScopeValue(scope)) {
+      sendJson(res, 400, { error: { type: 'invalid_request', message: 'Invalid "scope" value.' } });
+      return;
+    }
+    const mode = getMode();
+    if (mode === 'off') {
       sendJson(res, 403, { error: { type: 'sharing_disabled', message: 'Remote access is disabled on this host.' } });
+      return;
+    }
+    if (scope === 'control' && mode !== 'control') {
+      sendJson(res, 403, { error: { type: 'control_disabled', message: 'This host shares its engine only.' } });
       return;
     }
 
@@ -900,6 +909,7 @@ export function createRemoteGateway(opts: RemoteGatewayOptions): RemoteGateway {
       requestSecret,
       deviceName,
       deviceHostId,
+      ...(scope !== undefined ? { requestedScope: scope } : {}),
       address: peerLabels.get(req.socket) ?? formatPeerAddress(req.socket.remoteAddress),
     });
     if (!created.ok) {

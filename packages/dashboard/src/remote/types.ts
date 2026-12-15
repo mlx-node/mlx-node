@@ -74,6 +74,8 @@ export interface IncomingPairRequest {
   /** When a pending request expires; once approved, when its PIN expires. */
   expiresAt: number;
   status: PairRequestStatus;
+  /** The only access that is of use to the device: a phone runs no agent, so it asks for `control`. */
+  requestedScope?: RemoteScope;
   /** Set once approved. */
   scope?: RemoteScope;
   /** Set once paired. */
@@ -618,6 +620,7 @@ function isIncomingPairRequest(value: unknown): value is IncomingPairRequest {
     isFiniteNumber(value.createdAt) &&
     isFiniteNumber(value.expiresAt) &&
     isPairRequestStatus(value.status) &&
+    (value.requestedScope === undefined || isRemoteScope(value.requestedScope)) &&
     (value.scope === undefined || isRemoteScope(value.scope)) &&
     isOptionalString(value.pairedDeviceId)
   );

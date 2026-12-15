@@ -4066,6 +4066,30 @@ describe('RemoteManager: request to pair', () => {
     expect(studio.manager.getState().host.pairRequests).toEqual([]);
   });
 
+  it('ends a request for Full control when sharing goes down to Engine only', async () => {
+    const studio = await createPeerHarness('Mac Studio', createMockMdnsBus());
+    const host = await startHostSharing(studio, 'control');
+    const info = await fetchRemoteHostInfo({ host: '127.0.0.1', port: host.boundPort });
+    const asked = await requestOverPqTls({
+      host: '127.0.0.1',
+      port: host.boundPort,
+      method: 'POST',
+      path: '/remote/pair/request',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ requestSecret: 'a'.repeat(32), deviceName: 'iPhone', scope: 'control' }),
+      expectedFingerprint256: info.certFingerprint256,
+    });
+    expect(asked.statusCode).toBe(202);
+    const state = studio.manager.getState();
+    expect(isRemoteState(state)).toBe(true);
+    expect(state.host.pairRequests[0]).toMatchObject({ status: 'pending', requestedScope: 'control' });
+
+    expect((await studio.manager.handleAction({ action: 'update-host', payload: { mode: 'inference' } })).ok).toBe(
+      true,
+    );
+    expect(studio.manager.getState().host.pairRequests[0]?.status).toBe('denied');
+  });
+
   it('closes the host request when the client cancels, before or after approval, and expires an unanswered one', async () => {
     vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'Date'] });
     const bus = createMockMdnsBus();

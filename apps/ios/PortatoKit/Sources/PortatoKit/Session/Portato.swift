@@ -1,0 +1,54 @@
+import Foundation
+import Observation
+
+/// The app's state: the paired hosts and the one that is open.
+@MainActor @Observable
+public final class Portato {
+  public let vault: HostVault
+  public private(set) var session: HostSession?
+
+  @ObservationIgnored private let defaults: UserDefaults
+  private static let openKey = "openHost"
+
+  public init(vault: HostVault = HostVault(), defaults: UserDefaults = .standard) {
+    self.vault = vault
+    self.defaults = defaults
+    let last = defaults.string(forKey: Self.openKey)
+    if let host = vault.hosts.first(where: { $0.id == last }) ?? vault.hosts.first { open(host) }
+  }
+
+  #if DEBUG
+    /// Opens a session that is not in the vault: the app's demo.
+    public init(demo session: HostSession, defaults: UserDefaults = .standard) {
+      vault = HostVault()
+      self.defaults = defaults
+      self.session = session
+      session.start()
+    }
+  #endif
+
+  public func open(_ host: SavedHost) {
+    if session?.isPaired(as: host) == true { return }
+    close()
+    guard let channel = vault.channel(for: host) else { return }
+    defaults.set(host.id, forKey: Self.openKey)
+    let session = HostSession(host: host, channel: channel, vault: vault)
+    self.session = session
+    session.start()
+  }
+
+  public func forget(_ host: SavedHost) {
+    if session?.id == host.id { close() }
+    vault.forget(host.id)
+    if session == nil, let next = vault.hosts.first { open(next) }
+  }
+
+  public func enterBackground() async { await session?.pause() }
+  public func enterForeground() async { await session?.resume() }
+
+  private func close() {
+    let old = session
+    session = nil
+    Task { await old?.stop() }
+  }
+}

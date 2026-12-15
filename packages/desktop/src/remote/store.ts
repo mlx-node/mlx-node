@@ -267,6 +267,7 @@ export interface CreatePairRequestOptions {
   requestSecret: unknown;
   deviceName: unknown;
   deviceHostId?: unknown;
+  requestedScope?: RemoteScope;
   address: string;
 }
 
@@ -343,6 +344,7 @@ interface PairRequestRecord {
   createdAt: number;
   expiresAt: number;
   status: PairRequestStatus;
+  requestedScope?: RemoteScope;
   scope?: RemoteScope;
   pairedDeviceId?: string;
   endedAt: number | null;
@@ -1354,6 +1356,7 @@ export class RemoteStore {
         createdAt: now,
         expiresAt: now + this._pairRequestTtlMs,
         status: 'pending',
+        ...(opts.requestedScope !== undefined ? { requestedScope: opts.requestedScope } : {}),
         endedAt: null,
         clientRead: false,
       };
@@ -1433,6 +1436,9 @@ export class RemoteStore {
       if (record.status !== 'pending') {
         return { ok: false, status: 409, error: 'This pair request is no longer waiting for an answer.' };
       }
+      if (record.requestedScope === 'control' && opts.scope !== 'control') {
+        return { ok: false, status: 409, error: 'This device pairs with Full control only.' };
+      }
       return { ok: true, session: this._startPairing(opts, record) };
     } finally {
       this._flushPairRequestChanges();
@@ -1458,6 +1464,16 @@ export class RemoteStore {
     } finally {
       this._flushPairRequestChanges();
     }
+  }
+
+  /** Sharing went down to Engine only: nobody can approve a request for Full control now. */
+  denyControlPairRequests(): void {
+    for (const record of this._pairRequests.values()) {
+      if (record.status === 'pending' && record.requestedScope === 'control') {
+        this._finishPairRequest(record, 'denied');
+      }
+    }
+    this._flushPairRequestChanges();
   }
 
   listPairRequests(): IncomingPairRequest[] {
@@ -1585,6 +1601,7 @@ export class RemoteStore {
       createdAt: record.createdAt,
       expiresAt: record.expiresAt,
       status: record.status,
+      ...(record.requestedScope !== undefined ? { requestedScope: record.requestedScope } : {}),
       ...(record.scope !== undefined ? { scope: record.scope } : {}),
       ...(record.pairedDeviceId !== undefined ? { pairedDeviceId: record.pairedDeviceId } : {}),
     };

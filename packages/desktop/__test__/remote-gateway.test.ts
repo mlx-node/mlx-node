@@ -2582,6 +2582,39 @@ describe('request to pair', () => {
     expect(host.store.listPairRequests()[0]?.status).toBe('paired');
   });
 
+  it('takes a request for Full control only while it shares it, and approves it with nothing less', async () => {
+    const host = await createHostFixture({ initialMode: 'control' });
+    const ask = async (scope: unknown): Promise<{ statusCode: number; type: unknown }> => {
+      const res = await requestOverPqTls({
+        host: '127.0.0.1',
+        port: host.port,
+        method: 'POST',
+        path: '/remote/pair/request',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ requestSecret: newRequestSecret(), deviceName: 'iPhone', scope }),
+        expectedFingerprint256: host.identity.certFingerprint256,
+      });
+      const body = JSON.parse(res.body.toString('utf8')) as { error?: { type?: unknown } };
+      return { statusCode: res.statusCode, type: body.error?.type };
+    };
+
+    expect(await ask('admin')).toEqual({ statusCode: 400, type: 'invalid_request' });
+    host.setMode('inference');
+    expect(await ask('control')).toEqual({ statusCode: 403, type: 'control_disabled' });
+    expect(host.store.listPairRequests()).toEqual([]);
+
+    host.setMode('control');
+    expect((await ask('control')).statusCode).toBe(202);
+    const incoming = host.store.listPairRequests()[0]!;
+    expect(incoming).toMatchObject({ deviceName: 'iPhone', status: 'pending', requestedScope: 'control' });
+    expect(host.store.approvePairRequest(incoming.id, pairingStartOptions(host, 'inference'))).toMatchObject({
+      ok: false,
+      status: 409,
+    });
+    expect(host.store.getActivePairing()).toBeNull();
+    expect(host.store.approvePairRequest(incoming.id, pairingStartOptions(host, 'control')).ok).toBe(true);
+  });
+
   it('rate limits: one open request per address, three open in total, and a 30 s cooldown after Deny', async () => {
     let clock = 1_700_000_000_000;
     const host = await createHostFixture({ initialMode: 'control', now: () => clock });

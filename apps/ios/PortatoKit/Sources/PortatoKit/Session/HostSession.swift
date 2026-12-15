@@ -1,0 +1,232 @@
+import Foundation
+import Observation
+
+public struct NewConversation: Sendable {
+  public enum Place: Sendable, Equatable {
+    case chat
+    case folder(String)
+    /// Work without a folder: the host makes one for the conversation.
+    case noFolder
+  }
+  public var place: Place
+  public var text: String
+  public var modelId: String?
+  public var thinking: ThinkingLevel?
+  public var plan: Bool
+  /// Work: the mode that the person saw at Send. The conversation never starts above it.
+  public var permissionMode: PermissionMode
+  /// The temp folder that the confirm for Auto named.
+  public var temp: String?
+  public var images: [PreparedImage]
+
+  public init(
+    place: Place, text: String, modelId: String? = nil, thinking: ThinkingLevel? = nil, plan: Bool = false,
+    permissionMode: PermissionMode = .ask, temp: String? = nil, images: [PreparedImage] = []
+  ) {
+    self.place = place
+    self.text = text
+    self.modelId = modelId
+    self.thinking = thinking
+    self.plan = plan
+    self.permissionMode = permissionMode
+    self.temp = temp
+    self.images = images
+  }
+}
+
+/// One open host: its link, its lists and its engine.
+@MainActor @Observable
+public final class HostSession: Identifiable {
+  public nonisolated let id: String
+  /// The vault's entry: the host can change its name and its addresses while the link is open.
+  public var host: SavedHost { vault?.hosts.first { $0.id == id } ?? paired }
+  public private(set) var link: LinkState = .connecting
+  /// Nil until the first state comes; kept while the link is down.
+  public private(set) var state: HostState?
+  public private(set) var engine: EngineLive?
+  /// The output speed of the last two minutes, oldest first, one value per reading.
+  public private(set) var outputHistory: [Double] = []
+  public private(set) var listError: RemoteError?
+
+  private var lists: [ChatMode: [Conversation]] = [:]
+  @ObservationIgnored private var threads: [String: ThreadStore] = [:]
+  @ObservationIgnored private let paired: SavedHost
+  @ObservationIgnored private let vault: HostVault?
+  @ObservationIgnored private let channel: any HostChannel
+  @ObservationIgnored private var tasks: [Task<Void, Never>] = []
+
+  public init(host: SavedHost, channel: any HostChannel, vault: HostVault? = nil) {
+    id = host.id
+    paired = host
+    self.vault = vault
+    self.channel = channel
+  }
+
+  /// Whether this session was opened with the pairing of `host`. A new pairing has a new token.
+  func isPaired(as host: SavedHost) -> Bool {
+    paired.id == host.id && paired.pairedAt == host.pairedAt && paired.fingerprint == host.fingerprint
+  }
+
+  // MARK: Life
+
+  public func start() {
+    guard tasks.isEmpty else { return }
+    tasks.append(
+      Task { [weak self, channel] in
+        for await state in await channel.states() {
+          guard let self else { return }
+          let wasOnline = self.link.isOnline
+          self.link = state
+          if state.isOnline, !wasOnline { await self.refreshLists() }
+        }
+      })
+    tasks.append(
+      Task { [weak self, channel] in
+        for await event in await channel.stream(.host) { await self?.receive(host: event) }
+      })
+    Task { [channel] in await channel.start() }
+  }
+
+  public func pause() async { await channel.pause() }
+  public func resume() async {
+    await channel.start()
+    await channel.wake()
+  }
+  public func retry() async { await channel.wake() }
+
+  public func stop() async {
+    tasks.forEach { $0.cancel() }
+    tasks = []
+    await channel.stop()
+  }
+
+  private func receive(host event: JSON) async {
+    switch event.type.string {
+    case "state":
+      let next = HostState(event.state)
+      if next != state { state = next }
+    case "conversations-changed": await refreshLists()
+    default: break
+    }
+  }
+
+  // MARK: Conversations
+
+  /// Newest first; nil until the first answer.
+  public func conversations(_ mode: ChatMode) -> [Conversation]? {
+    guard let list = lists[mode] else { return nil }
+    let known = Set(list.map(\.id))
+    let fresh = (state?.unlisted ?? []).filter { $0.mode == mode && !known.contains($0.id) }
+    return (fresh + list).sorted { $0.updatedAt > $1.updatedAt }
+  }
+
+  public func waitingCount(_ mode: ChatMode) -> Int { state?.waitingCount(mode) ?? 0 }
+
+  public func refreshLists() async {
+    for mode in ChatMode.allCases {
+      do {
+        let body = try await channel.call("GET", "/api/chat/conversations?mode=\(mode.rawValue)", nil)
+        lists[mode] = body.conversations.array.compactMap(Conversation.init)
+        listError = nil
+      } catch {
+        listError = error
+      }
+    }
+  }
+
+  public func thread(_ id: String) -> ThreadStore {
+    if let thread = threads[id] { return thread }
+    let thread = ThreadStore(id: id, channel: channel)
+    threads[id] = thread
+    return thread
+  }
+
+  public func create(_ new: NewConversation) async throws(RemoteError) -> Conversation {
+    var body: [String: JSON] = [:]
+    switch new.place {
+    case .chat: break
+    case .folder(let path): body["cwd"] = .string(path)
+    case .noFolder: body["noFolder"] = true
+    }
+    if new.place != .chat {
+      let draft = UUID().uuidString.lowercased()
+      try await pickMode(new.permissionMode, draft: draft, place: body, temp: new.temp)
+      body["draft"] = .string(draft)
+      body["shownMode"] = .string(new.permissionMode.rawValue)
+    }
+    body["mode"] = new.place == .chat ? "chat" : "work"
+    body["text"] = .string(new.text)
+    if let model = new.modelId { body["modelId"] = .string(model) }
+    if let thinking = new.thinking { body["thinking"] = .string(thinking.rawValue) }
+    if new.plan, new.place != .chat { body["plan"] = true }
+    if !new.images.isEmpty { body["attachments"] = .array(new.images.map(\.json)) }
+    let answer = try await channel.call("POST", "/api/chat/conversations", .object(body))
+    guard let conversation = Conversation(answer.conversation) else { throw .unknownOutcome }
+    return conversation
+  }
+
+  /// The host starts a draft without a pick in the default of its Settings.
+  private func pickMode(
+    _ mode: PermissionMode, draft: String, place: [String: JSON], temp: String?
+  ) async throws(RemoteError) {
+    let start = state?.permissionDefault ?? .ask
+    guard mode != start else { return }
+    let isUp = mode > start
+    var body: [String: JSON] = isUp ? place : [:]
+    body["mode"] = .string(mode.rawValue)
+    body["up"] = .bool(isUp)
+    if isUp, mode == .auto, let temp { body["temp"] = .string(temp) }
+    _ = try await channel.call("POST", "/api/chat/drafts/\(draft)/permission-mode", .object(body))
+  }
+
+  /// Whether the person has hooks on the host that can ask before a tool runs in `folder`; nil for no folder. True
+  /// when the host does not say.
+  public func hasToolHooks(in folder: String?) async -> Bool {
+    var components = URLComponents()
+    components.path = "/api/chat/work/hooks"
+    components.queryItems = [folder.map { URLQueryItem(name: "cwd", value: $0) } ?? .init(name: "noFolder", value: "1")]
+    return (try? await channel.call("GET", components.portatoPath, nil))?.userHooks.bool ?? true
+  }
+
+  public func rename(_ id: String, to title: String) async throws(RemoteError) {
+    _ = try await channel.call("PATCH", "/api/chat/conversations/\(id)", ["title": .string(title)])
+    await refreshLists()
+  }
+
+  public func delete(_ id: String) async throws(RemoteError) {
+    _ = try await channel.call("DELETE", "/api/chat/conversations/\(id)", nil)
+    threads[id] = nil
+    for mode in ChatMode.allCases { lists[mode]?.removeAll { $0.id == id } }
+  }
+
+  /// The folders inside `path` on the host; nil for the home folder.
+  public func folders(in path: String?) async throws(RemoteError) -> FolderListing {
+    var components = URLComponents()
+    components.path = "/api/remote/fs"
+    if let path { components.queryItems = [URLQueryItem(name: "path", value: path)] }
+    return FolderListing(try await channel.call("GET", components.portatoPath, nil))
+  }
+
+  // MARK: Engine
+
+  /// Reads the engine until the calling task ends.
+  public func watchEngine() async {
+    for await event in await channel.stream(.live) where event.type.string == "runtime" {
+      let next = EngineLive(event.snapshot)
+      engine = next
+      outputHistory.append(next.outputTps ?? 0)
+      if outputHistory.count > 120 { outputHistory.removeFirst(outputHistory.count - 120) }
+    }
+  }
+
+  public func startEngine() async throws(RemoteError) { _ = try await channel.call("POST", "/api/engine/start", nil) }
+  public func stopEngine() async throws(RemoteError) { _ = try await channel.call("POST", "/api/engine/stop", nil) }
+}
+
+extension URLComponents {
+  /// The path with its query. A `+` is written as `%2B`, because the host reads a plain one as a space.
+  var portatoPath: String {
+    guard let query = percentEncodedQuery else { return percentEncodedPath }
+    return percentEncodedPath + "?" + query.replacing("+", with: "%2B")
+  }
+}
