@@ -76,26 +76,38 @@ describe('a Gmail payload', () => {
     });
   });
 
-  it('reads the HTML part when the plain part still holds character references', () => {
-    const alternative = (plain: string, html: string): unknown => ({
-      mimeType: 'multipart/alternative',
-      parts: [
-        { mimeType: 'text/plain', headers: [], body: { data: b64(plain) } },
-        { mimeType: 'text/html', headers: [], body: { data: b64(html) } },
-      ],
-    });
+  it('decodes the references of a plain part only when its HTML part shows them as references', () => {
+    const plainPart = (value: string): unknown => ({ mimeType: 'text/plain', headers: [], body: { data: b64(value) } });
+    const htmlPart = (value: string): unknown => ({ mimeType: 'text/html', headers: [], body: { data: b64(value) } });
+    const alternative = (...parts: unknown[]): unknown => ({ mimeType: 'multipart/alternative', parts });
     // QQ Mail cuts the tags out of its HTML for the plain part and leaves the references as written.
-    const qq = alternative(
-      'Time &nbsp; Tuesday at 3 pm\r\nRoom &#160; Orchid 7',
-      '<p><b>Time</b> &nbsp; Tuesday at 3 pm<br><b>Room</b> &#160; Orchid 7</p>',
+    const qqPlain = 'Time &nbsp; Tuesday at 3 pm\r\nRoom &#160; Orchid 7';
+    const qqHtml = '<p><b>Time</b> &nbsp; Tuesday at 3 pm<br><b>Room</b> &#160; Orchid 7</p>';
+    const qq = messageText(alternative(plainPart(qqPlain), htmlPart(qqHtml))).text;
+    expect(qq).not.toContain('&');
+    expect(qq).toMatch(/^Time[ \u00a0]+Tuesday at 3 pm\nRoom[ \u00a0]+Orchid 7$/);
+    // A bare ampersand is no reference.
+    expect(messageText(alternative(plainPart('AT&T & R&D'), htmlPart('<p>AT&amp;T</p>'))).text).toBe('AT&T & R&D');
+    // No readable HTML part (kept as an attachment, or no data): the plain part as written.
+    const stored = { mimeType: 'text/html', headers: [], body: { attachmentId: 'h1', size: 9_000_000 } };
+    expect(messageText(alternative(plainPart(qqPlain), stored)).text).toBe(
+      'Time &nbsp; Tuesday at 3 pm\nRoom &#160; Orchid 7',
     );
-    expect(messageText(qq).text).not.toContain('&');
-    expect(messageText(qq).text).toContain('Orchid 7');
-    // A bare ampersand is no reference: the plain part stays.
-    expect(messageText(alternative('Plain AT&T & R&D', '<p>HTML</p>')).text).toBe('Plain AT&T & R&D');
+    // A reference the HTML part shows too was written on purpose: lines and indentation stay.
+    const yaml = 'Use this:\n  key: "&nbsp;"\n  other: 1';
+    const pre = '<pre>Use this:\n  key: "&amp;nbsp;"\n  other: 1</pre>';
+    expect(messageText(alternative(plainPart(yaml), htmlPart(pre))).text).toBe(yaml);
+    // A list footer after the alternative stays, after the decoded body.
+    const mixed = {
+      mimeType: 'multipart/mixed',
+      parts: [alternative(plainPart(qqPlain), htmlPart(qqHtml)), plainPart('-- list footer')],
+    };
+    const both = messageText(mixed).text;
+    expect(both).toContain('Orchid 7');
+    expect(both).not.toContain('&');
+    expect(both.indexOf('Orchid 7')).toBeLessThan(both.indexOf('-- list footer'));
     // With no HTML part, the plain part is read as written.
-    const plainOnly = { mimeType: 'text/plain', headers: [], body: { data: b64('Time &nbsp; Tuesday') } };
-    expect(messageText(plainOnly).text).toBe('Time &nbsp; Tuesday');
+    expect(messageText(plainPart('Time &nbsp; Tuesday')).text).toBe('Time &nbsp; Tuesday');
   });
 
   it('falls back to HTML and reads the charset', () => {

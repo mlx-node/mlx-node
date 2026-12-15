@@ -80,12 +80,16 @@ function walk(part: Record<string, unknown>, out: Walked, depth: number, seen: {
     if (mime === 'multipart/alternative') {
       const plain = children.find((c) => text(c.mimeType).toLowerCase() === 'text/plain');
       const html = children.find((c) => text(c.mimeType).toLowerCase() === 'text/html');
-      // A plain part that still holds character references (`Time &nbsp; Tuesday`, as QQ Mail writes it) is the
-      // HTML part with its tags cut: the HTML part says the same, decoded.
-      const usePlain = plain !== undefined && (html === undefined || !holdsReference(partText(plain) ?? ''));
-      const chosen = usePlain ? plain : (html ?? children.at(-1));
+      const chosen = plain ?? html ?? children.at(-1);
+      const fixed =
+        plain !== undefined && html !== undefined && text(plain.filename) === '' ? decodedPlain(plain, html) : null;
       for (const c of children) {
-        if (c === chosen || text(c.filename) !== '') walk(c, out, depth + 1, seen);
+        if (c === chosen && fixed !== null) {
+          if (depth + 1 <= DEPTH_MAX && seen.parts < PARTS_MAX) {
+            seen.parts += 1;
+            out.plain.push(fixed);
+          }
+        } else if (c === chosen || text(c.filename) !== '') walk(c, out, depth + 1, seen);
       }
       return;
     }
@@ -106,6 +110,22 @@ function partText(part: Record<string, unknown>): string | null {
   const bytes = base64UrlBytes(data);
   if (bytes === null) return null;
   return decodeBytes(bytes, charsetOf(header(part, 'Content-Type')));
+}
+
+/**
+ * The plain part with its character references decoded, when the HTML part shows they are references: QQ Mail cuts the
+ * tags out of its HTML for the plain part and leaves `Time &nbsp; Tuesday` as written. Null keeps the plain part as
+ * written: it holds no reference, the HTML part has no readable text, or the HTML part shows a reference too (written
+ * on purpose, as in a code sample).
+ */
+function decodedPlain(plain: Record<string, unknown>, html: Record<string, unknown>): string | null {
+  const value = partText(plain);
+  if (value === null || !holdsReference(value)) return null;
+  const markup = partText(html);
+  if (markup === null) return null;
+  const rendered = htmlToText(markup);
+  if (rendered === '' || holdsReference(rendered)) return null;
+  return decodeEntities(value);
 }
 
 /** Whether the text holds an HTML character reference that {@link decodeEntities} would decode. */
