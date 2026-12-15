@@ -163,17 +163,18 @@ struct NewConversationView: View {
   }
 
   private func send(_ kind: SendKind) async {
-    let draft = draft
+    let draft = draft, sent = draft.take()
     let new = NewConversation(
       place: mode == .chat ? .chat : place.path.map { .folder($0) } ?? .noFolder,
-      text: draft.text, modelId: pickedId, thinking: thinking, plan: draft.plan ?? false, permissionMode: shownMode,
-      temp: confirmedTemp, images: draft.images)
+      text: sent.text, modelId: pickedId, thinking: thinking, plan: sent.plan ?? false, permissionMode: shownMode,
+      temp: confirmedTemp, images: sent.images)
     problem = nil
     do throws(RemoteError) {
       let conversation = try await session.create(new)
-      draft.clear()
+      navigator.draft(conversation.id).giveBack(draft.take())
       navigator.open(.conversation(conversation.id), in: mode)
     } catch {
+      draft.giveBack(sent)
       problem = error.message
       failures += 1
     }

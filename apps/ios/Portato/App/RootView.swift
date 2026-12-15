@@ -15,7 +15,7 @@ struct RootView: View {
     .font(.ui(.body))
     .foregroundStyle(Theme.foreground)
     .tint(Theme.foreground)
-    .motion(Motion.smooth, value: portato.session?.id)
+    .motion(Motion.smooth, value: portato.session.map(ObjectIdentifier.init))
     .onChange(of: phase) { _, phase in
       switch phase {
       case .background:
@@ -43,7 +43,8 @@ struct RootView: View {
 
   @ViewBuilder private var host: some View {
     if let session = portato.session {
-      MainView(session: session).id(session.id).transition(.opacity)
+      // A new pairing with the same computer is a new session with the same id.
+      MainView(session: session).id(ObjectIdentifier(session)).transition(.opacity)
     } else {
       PairView(vault: portato.vault, isFirstRun: true) { portato.open($0) }.transition(.opacity)
     }

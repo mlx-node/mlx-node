@@ -9,12 +9,15 @@ struct McpFieldValue: Equatable {
   var date: Date?
   private var kind: McpAsk.Field.Kind
 
+  /// A day has no time zone. Reading and writing it in the zone of the date picker keeps it the same day.
+  private static var day: Date.ISO8601FormatStyle { .init(timeZone: .current).year().month().day() }
+
   init(_ field: McpAsk.Field) {
     kind = field.kind
     switch field.kind {
     case .text(let format, let initial):
       text = initial
-      if format == "date" { date = try? Date(initial, strategy: .iso8601.year().month().day()) }
+      if format == "date" { date = try? Date(initial, strategy: Self.day) }
       if format == "date-time" { date = try? Date(initial, strategy: .iso8601) }
     case .number(_, let initial): text = initial
     case .toggle(let initial): isOn = initial
@@ -37,8 +40,7 @@ struct McpFieldValue: Equatable {
     switch field.kind {
     case .text(let format, _):
       guard let date, format == "date" || format == "date-time" else { return .text(text) }
-      let day = Date.ISO8601FormatStyle(timeZone: .current).year().month().day()
-      let style = format == "date" ? day : day.time(includingFractionalSeconds: false).timeZone(separator: .colon)
+      let style = format == "date" ? Self.day : Self.day.time(includingFractionalSeconds: false).timeZone(separator: .colon)
       return .text(date.formatted(style))
     case .number: return .text(text.trimmingCharacters(in: .whitespaces))
     case .toggle: return .toggle(isOn)

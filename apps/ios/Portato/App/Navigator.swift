@@ -15,10 +15,23 @@ final class Draft {
   var plan: Bool?
   var isEmpty: Bool { text.allSatisfy(\.isWhitespace) && images.isEmpty }
 
-  func clear() {
-    text = ""
-    images = []
-    plan = nil
+  /// A message that is on its way. What the person writes meanwhile is the next draft.
+  struct Sent {
+    let text: String
+    let images: [PreparedImage]
+    let plan: Bool?
+  }
+
+  func take() -> Sent {
+    defer { (text, images, plan) = ("", [], nil) }
+    return Sent(text: text, images: images, plan: plan)
+  }
+
+  /// Puts back a message that did not go, before the text that came after it.
+  func giveBack(_ sent: Sent) {
+    text = text.isEmpty ? sent.text : sent.text + "\n" + text
+    images = Array((sent.images + images).prefix(PreparedImage.maxPerMessage))
+    if plan == nil { plan = sent.plan }
   }
 }
 

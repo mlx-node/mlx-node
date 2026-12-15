@@ -116,18 +116,15 @@ struct ConversationBar: View {
   }
 
   private func send(_ kind: SendKind) async {
-    let (text, images, plan) = (draft.text, draft.images, draft.plan)
-    draft.clear()
+    let sent = draft.take()
     problem = await result { () throws(RemoteError) in
       try await store.send(
-        text, images: images, whenBusy: kind == .now ? .now : kind == .queue ? .queue : nil,
+        sent.text, images: sent.images, whenBusy: kind == .now ? .now : kind == .queue ? .queue : nil,
         // The host reads a message without the flag as "plan mode off".
-        plan: mode == .work ? plan ?? isPlanning : nil)
+        plan: mode == .work ? sent.plan ?? isPlanning : nil)
     }
     guard problem != nil else { return }
     failures += 1
-    draft.text = draft.text.isEmpty ? text : text + "\n" + draft.text
-    draft.images = Array((images + draft.images).prefix(PreparedImage.maxPerMessage))
-    if draft.plan == nil { draft.plan = plan }
+    draft.giveBack(sent)
   }
 }
