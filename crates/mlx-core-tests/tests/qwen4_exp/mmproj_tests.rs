@@ -4370,6 +4370,7 @@ fn cached_image_followup_runs_concurrently_with_text_lane_and_publishes_deeper_p
         max_new_tokens: Some(8),
         temperature: Some(0.0),
         reuse_cache: Some(true),
+        perf_metrics: Some(true),
         ..Default::default()
     };
 
@@ -5123,6 +5124,7 @@ fn partial_image_prefix_bridge_runs_concurrently_without_vit_and_publishes_full_
         max_new_tokens: Some(8),
         temperature: Some(0.0),
         reuse_cache: Some(true),
+        perf_metrics: Some(true),
         ..Default::default()
     };
     // Single-turn Turn 1 with TextThenMedia:
@@ -9006,6 +9008,7 @@ fn l3_ram_prefix_64_images_concurrent_scheduled_admission_zero_vit() {
         max_new_tokens: Some(8),
         temperature: Some(0.0),
         reuse_cache: Some(true),
+        perf_metrics: Some(true),
         ..Default::default()
     };
     let make_turn1 = || {
@@ -9164,6 +9167,7 @@ fn l3_l1_partial_image_ram_prefix_bridge_64_images_32_tail_concurrent() {
         max_new_tokens: Some(8),
         temperature: Some(0.0),
         reuse_cache: Some(true),
+        perf_metrics: Some(true),
         ..Default::default()
     };
     let make_turn1 = || {

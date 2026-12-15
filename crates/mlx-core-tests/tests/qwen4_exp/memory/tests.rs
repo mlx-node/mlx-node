@@ -1,6 +1,9 @@
 use mlx_core::models::qwen4_exp::memory::*;
 use mlx_core::utils::host::HostMemory;
+use std::cell::{Cell, RefCell};
+use std::collections::VecDeque;
 use std::sync::Arc;
+use std::time::Duration;
 
 #[test]
 fn workspace_reuse_scales_down_and_stays_within_working_reserve() {
@@ -155,41 +158,123 @@ pub(super) fn plan_without_snapshot() -> Plan {
 }
 
 #[test]
-fn active_budget_reclaims_repolls_and_refuses() {
-    use std::sync::{Arc, Mutex};
-    {
-        let readings = Arc::new(Mutex::new(
-            vec![40.0 * (1 << 30) as f64, 10.0 * (1 << 30) as f64].into_iter(),
-        ));
-        let mut reclaims = 0;
-        let mut sleeps = 0;
-        mlx_core::models::qwen4_exp::memory::check_active_memory_budget(
-            32 << 30,
-            {
-                let readings = Arc::clone(&readings);
-                move || readings.lock().unwrap().next().unwrap_or(0.0)
-            },
-            || reclaims += 1,
-            |_| sleeps += 1,
-        )
-        .unwrap();
-        assert_eq!(reclaims, 1);
-        assert_eq!(sleeps, 1);
-    }
-    {
-        let mut reclaims = 0;
-        let mut sleeps = 0;
-        let err = mlx_core::models::qwen4_exp::memory::check_active_memory_budget(
-            8 << 30,
-            || 40.0 * (1 << 30) as f64,
-            || reclaims += 1,
-            |_| sleeps += 1,
-        )
-        .unwrap_err();
-        assert_eq!(reclaims, 1);
-        assert_eq!(sleeps, 3);
-        assert!(err.reason.contains("SSD safety limit"));
-    }
+fn active_budget_passes_at_the_ceiling_without_touching_the_cache() {
+    let touched = Cell::new(0);
+    mlx_core::models::qwen4_exp::memory::check_active_memory_budget(
+        32 << 30,
+        || 32.0 * (1 << 30) as f64,
+        || {
+            touched.set(touched.get() + 1);
+            1 << 30
+        },
+        |_| {
+            touched.set(touched.get() + 1);
+            0
+        },
+        |_| touched.set(touched.get() + 1),
+    )
+    .unwrap();
+    assert_eq!(touched.get(), 0);
+}
+
+#[test]
+fn active_budget_trims_only_the_shortfall_and_bounds_it_to_the_cache() {
+    // 1,600 B active over a 1,000 B ceiling against a 900 B freelist: trim
+    // only the 600 B shortfall and leave 300 B of the warm cache.
+    let readings = RefCell::new(VecDeque::from([1_600.0, 900.0]));
+    let target = Cell::new(u64::MAX);
+    mlx_core::models::qwen4_exp::memory::check_active_memory_budget(
+        1_000,
+        || readings.borrow_mut().pop_front().unwrap(),
+        || 900,
+        |bytes| {
+            target.set(bytes);
+            0
+        },
+        |_| panic!("the reading is under the ceiling after the trim"),
+    )
+    .unwrap();
+    assert_eq!(target.get(), 300);
+
+    // A shortfall larger than the freelist evicts the whole 900 B, never below 0.
+    let readings = RefCell::new(VecDeque::from([3_000.0, 500.0]));
+    let target = Cell::new(u64::MAX);
+    mlx_core::models::qwen4_exp::memory::check_active_memory_budget(
+        1_000,
+        || readings.borrow_mut().pop_front().unwrap(),
+        || 900,
+        |bytes| {
+            target.set(bytes);
+            0
+        },
+        |_| panic!("the reading is under the ceiling after the trim"),
+    )
+    .unwrap();
+    assert_eq!(target.get(), 0);
+}
+
+#[test]
+fn active_budget_polls_a_falling_reading_at_30ms_until_success() {
+    // The cache trim cannot lower MLX active memory; these readings model
+    // another thread releasing live arrays while still over the ceiling.
+    let readings = RefCell::new(VecDeque::from([1_600.0, 1_500.0, 1_400.0, 900.0]));
+    let sleeps = RefCell::new(Vec::new());
+    mlx_core::models::qwen4_exp::memory::check_active_memory_budget(
+        1_000,
+        || readings.borrow_mut().pop_front().unwrap(),
+        || 900,
+        |_| 0,
+        |duration| sleeps.borrow_mut().push(duration),
+    )
+    .unwrap();
+    assert_eq!(
+        *sleeps.borrow(),
+        vec![Duration::from_millis(30), Duration::from_millis(30)]
+    );
+}
+
+#[test]
+fn active_budget_bounds_falling_polls_at_three_and_refuses() {
+    let readings = RefCell::new(VecDeque::from([
+        1_600.0, 1_500.0, 1_400.0, 1_300.0, 1_200.0,
+    ]));
+    let sleeps = RefCell::new(Vec::new());
+    let err = mlx_core::models::qwen4_exp::memory::check_active_memory_budget(
+        1_000,
+        || readings.borrow_mut().pop_front().unwrap(),
+        || 900,
+        |_| 0,
+        |duration| sleeps.borrow_mut().push(duration),
+    )
+    .unwrap_err();
+    assert_eq!(sleeps.borrow().len(), 3);
+    assert!(
+        sleeps
+            .borrow()
+            .iter()
+            .all(|duration| *duration == Duration::from_millis(30))
+    );
+    assert!(err.reason.contains("SSD safety limit"));
+}
+
+#[test]
+fn active_budget_refuses_a_flat_reading_without_sleeping() {
+    let trims = Cell::new(0);
+    let sleeps = Cell::new(0);
+    let err = mlx_core::models::qwen4_exp::memory::check_active_memory_budget(
+        8 << 30,
+        || 40.0 * (1 << 30) as f64,
+        || 4 << 30,
+        |_| {
+            trims.set(trims.get() + 1);
+            0
+        },
+        |_| sleeps.set(sleeps.get() + 1),
+    )
+    .unwrap_err();
+    assert_eq!(trims.get(), 1);
+    assert_eq!(sleeps.get(), 0);
+    assert!(err.reason.contains("SSD safety limit"));
 }
 
 /// Without a refused gate every pass is the whole chunk. With one, a pass

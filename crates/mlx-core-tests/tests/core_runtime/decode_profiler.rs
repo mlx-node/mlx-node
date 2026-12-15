@@ -551,6 +551,8 @@ fn test_record_mtp_cycle() {
         itl_ms: None,
         ttft_parts_ms: None,
         decode_gap_causes: None,
+        pool_grow: None,
+        prefix_match_source: None,
     };
     profiler.fill_mtp_acceptance(&mut m);
     assert_eq!(m.mtp_cycles, Some(3));
@@ -592,6 +594,8 @@ fn test_fill_mtp_acceptance_copies_phase_profiles_when_enabled() {
             itl_ms: None,
             ttft_parts_ms: None,
             decode_gap_causes: None,
+            pool_grow: None,
+            prefix_match_source: None,
         };
         profiler.fill_mtp_acceptance(&mut m);
 
@@ -871,4 +875,191 @@ fn test_post_first_token_replay_prefill_does_not_overwrite_prefill_or_ttft() {
             last.decode_ms
         );
     });
+}
+
+fn empty_perf_metrics() -> profiling::PerformanceMetrics {
+    profiling::PerformanceMetrics {
+        ttft_ms: 10.0,
+        prefill_tokens_per_second: 1000.0,
+        decode_tokens_per_second: 50.0,
+        mtp_mean_accepted_tokens: None,
+        mtp_mean_accepted_tokens_total: None,
+        mtp_acceptance_by_position: None,
+        mtp_cycles: None,
+        mtp_mean_depth: None,
+        profile_phases: None,
+        itl_ms: None,
+        ttft_parts_ms: None,
+        decode_gap_causes: None,
+        pool_grow: None,
+        prefix_match_source: None,
+    }
+}
+
+#[test]
+fn test_new_for_turn_itl_only_keeps_phase_profiling_off_and_records_offset_ms() {
+    profiling::PROFILING_ENABLED.store(false, Ordering::Relaxed);
+    let mut profiler = DecodeProfiler::new_for_turn("test_itl_only", "qwen4_exp", false, true);
+    if std::env::var("MLX_PROFILE_DECODE").is_err()
+        && !tracing::enabled!(target: "mlx_core::inference", tracing::Level::INFO)
+    {
+        assert!(
+            !profiler.is_enabled(),
+            "ITL-only turn must keep phase profiling disabled"
+        );
+    }
+
+    // Phase timing calls stay no-ops while ITL records accurately.
+    profiler.begin("forward");
+    profiler.end();
+    profiler.record_duration("sample", Duration::from_micros(500));
+
+    // Order A: step() before mark_first_token() (decode.rs / hybrid_scheduler.rs)
+    profiler.step();
+    profiler.mark_first_token();
+    profiler.step();
+    profiler.step();
+    assert_eq!(
+        profiler.itl_stats().expect("live itl_stats").samples,
+        2,
+        "3 emitted tokens must yield 2 ITL intervals"
+    );
+
+    // Deterministic synthetic stalls for exact offset_ms verification:
+    // interval 1: 100ms -> cumulative 100ms
+    // interval 2: 600ms (stall) -> cumulative 700ms
+    // interval 3: 50ms  -> cumulative 750ms
+    // interval 4: 900ms (stall) -> cumulative 1650ms
+    let mut synth = DecodeProfiler::new_for_turn("test_itl_synth", "qwen4_exp", false, true);
+    synth.step();
+    synth.push_itl_us_for_test(100_000);
+    synth.push_itl_us_for_test(600_000);
+    synth.push_itl_us_for_test(50_000);
+    synth.push_itl_us_for_test(900_000);
+
+    let mut metrics = empty_perf_metrics();
+    synth.fill_request_perf_metrics(&mut metrics);
+    assert!(
+        metrics.profile_phases.is_none(),
+        "ITL-only turn must not populate profile_phases"
+    );
+    let itl = metrics.itl_ms.expect("itl_ms must be populated");
+    assert_eq!(itl.samples, 4);
+    assert_eq!(itl.stalls_over_500ms, 2);
+    let stalls = itl.top_stalls.expect("top_stalls");
+    assert_eq!(stalls.len(), 2);
+    // Sorted descending by ms: 900ms (idx 4, offset 1650ms), then 600ms (idx 2, offset 700ms).
+    assert_eq!(stalls[0].token_index, 4);
+    assert!((stalls[0].ms - 900.0).abs() < 1e-6);
+    assert!(
+        (stalls[0].offset_ms.expect("offset_ms") - 1650.0).abs() < 1e-6,
+        "got {:?}",
+        stalls[0].offset_ms
+    );
+    assert_eq!(stalls[1].token_index, 2);
+    assert!((stalls[1].ms - 600.0).abs() < 1e-6);
+    assert!(
+        (stalls[1].offset_ms.expect("offset_ms") - 700.0).abs() < 1e-6,
+        "got {:?}",
+        stalls[1].offset_ms
+    );
+
+    // Order B: mark_first_token() before step() (mtp_turn.rs / dspark_turn.rs)
+    let mut order_b = DecodeProfiler::new_for_turn("test_itl_order_b", "qwen4_exp", false, true);
+    order_b.mark_first_token();
+    order_b.step();
+    order_b.step();
+    order_b.step();
+    assert_eq!(
+        order_b.itl_stats().expect("order B itl_stats").samples,
+        2,
+        "3 tokens must yield 2 ITL intervals in order B"
+    );
+}
+
+#[test]
+fn test_new_for_turn_with_phases_populates_both_phases_and_itl_offset_ms() {
+    let mut profiler = DecodeProfiler::new_for_turn("test_both", "qwen4_exp", true, true);
+    assert!(profiler.is_enabled());
+    profiler.record_duration("forward", Duration::from_micros(2500));
+    profiler.record_duration("sample", Duration::from_micros(300));
+    profiler.step();
+    profiler.push_itl_us_for_test(200_000);
+    profiler.push_itl_us_for_test(750_000);
+
+    let mut metrics = empty_perf_metrics();
+    profiler.fill_request_perf_metrics(&mut metrics);
+    let phases = metrics
+        .profile_phases
+        .expect("profile_phases populated when profile_phases=true");
+    assert_eq!(phases.len(), 2);
+    assert_eq!(phases[0].name, "forward");
+    assert_eq!(phases[1].name, "sample");
+
+    let itl = metrics.itl_ms.expect("itl_ms populated");
+    assert_eq!(itl.samples, 2);
+    assert_eq!(itl.stalls_over_500ms, 1);
+    let stalls = itl.top_stalls.expect("top_stalls");
+    assert_eq!(stalls.len(), 1);
+    assert_eq!(stalls[0].token_index, 2);
+    assert!((stalls[0].ms - 750.0).abs() < 1e-6);
+    assert!((stalls[0].offset_ms.expect("offset_ms") - 950.0).abs() < 1e-6);
+}
+
+#[test]
+fn test_stall_offset_ms_anchors_to_progress_first_token_without_inflating_itl() {
+    let mut profiler = DecodeProfiler::new_for_turn("test_stall_origin", "qwen4_exp", false, true);
+
+    // Stamp stall origin at prefill completion (`progress.first_token()`).
+    profiler.note_progress_first_token();
+    // Simulate an intervening decode forward before the first token commits.
+    thread::sleep(Duration::from_millis(120));
+
+    // Commit token #1 (`step()` + `mark_first_token()` as in hybrid_scheduler / decode).
+    profiler.step();
+    profiler.mark_first_token();
+    assert_eq!(
+        profiler.stall_records_capacity_for_test(),
+        0,
+        "stall_records must stay zero-allocated before any >500ms stall"
+    );
+
+    // Simulate a >500ms stall before token #2 commits.
+    thread::sleep(Duration::from_millis(530));
+    profiler.step();
+
+    let itl = profiler.itl_stats().expect("itl_stats after 2 tokens");
+    assert_eq!(itl.samples, 1);
+    assert_eq!(itl.stalls_over_500ms, 1);
+    let stalls = itl.top_stalls.expect("top_stalls populated");
+    assert_eq!(stalls.len(), 1);
+    assert_eq!(stalls[0].token_index, 1);
+
+    let offset_ms = stalls[0].offset_ms.expect("offset_ms populated");
+    // ITL measures only the committed inter-token latency (~530ms), NOT the
+    // 120ms pre-commit delay, whereas offset_ms is anchored to
+    // note_progress_first_token() (~650ms) so firstTokenTs + offsetMs lands on
+    // the exact wall-clock stall timestamp.
+    assert!(
+        itl.max > 500.0,
+        "committed inter-token latency should exceed 500ms stall threshold, got {}",
+        itl.max
+    );
+    assert!(
+        (stalls[0].ms - itl.max).abs() < 1e-6,
+        "single-sample stall ms {} should equal itl.max {}",
+        stalls[0].ms,
+        itl.max
+    );
+    let pre_commit_delta = offset_ms - itl.max;
+    assert!(
+        pre_commit_delta >= 80.0,
+        "offset_ms ({offset_ms:.1}ms) must include the ~120ms pre-commit delay above itl.max ({:.1}ms); delta={pre_commit_delta:.1}ms",
+        itl.max
+    );
+    assert!(
+        itl.max < offset_ms - 80.0,
+        "itl.max ({:.1}ms) must not be inflated by the pre-commit delay (offset_ms={offset_ms:.1}ms)",
+        itl.max
+    );
 }

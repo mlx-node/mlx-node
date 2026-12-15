@@ -518,25 +518,54 @@ pub fn fits_with_headroom(bytes: u64, available: u64, reserve: u64) -> bool {
         .is_some_and(|need| need <= available)
 }
 
-/// Re-check the SSD read safety limit after freeing the allocator freelist:
-/// MLX's active bytes within `ceiling`, the memory plan's ceiling less the
-/// registered KV pools (MLX's active counter does not see them). A freelist
-/// spike is transient; real pressure still refuses after a bounded re-poll.
+/// How often the bounded active-memory re-poll waits while a reading is
+/// still falling, and how many waits it will make.
+///
+/// MLX's active counter excludes the allocator freelist (see
+/// [`check_active_memory_budget`]), so the cache trim cannot lower a flat
+/// reading; waiting only helps while another thread is releasing live arrays.
+const ACTIVE_MEMORY_POLL_INTERVAL: std::time::Duration = std::time::Duration::from_millis(30);
+const ACTIVE_MEMORY_POLL_ATTEMPTS: usize = 3;
+
+/// Re-check the SSD read safety limit: MLX's active bytes within `ceiling`,
+/// the memory plan's ceiling less the registered KV pools (MLX's active
+/// counter does not see them).
+///
+/// `active` is live MLX memory. It excludes the allocator freelist on Metal
+/// and CUDA, where only freeing array buffers lowers it; `trim_cache` (like
+/// `clear_cache` before it) only evicts already-freed buffers and therefore
+/// cannot lower the reading. Trim just the shortfall's worth of cache
+/// (`cache_bytes - excess`) so the rest of the warm working set survives,
+/// then re-check. A reading that is still falling (another thread releasing
+/// arrays) is polled at 30 ms for at most 3 attempts; a flat reading is
+/// refused immediately instead of paying sleeps the trim cannot help.
 pub fn check_active_memory_budget(
     ceiling: u64,
     mut active: impl FnMut() -> f64,
-    mut reclaim: impl FnMut(),
+    mut cache_bytes: impl FnMut() -> u64,
+    mut trim: impl FnMut(u64) -> u64,
     mut sleep: impl FnMut(std::time::Duration),
 ) -> Result<()> {
-    if active() <= ceiling as f64 {
+    let limit = ceiling as f64;
+    let mut last = active();
+    if last <= limit {
         return Ok(());
     }
-    reclaim();
-    for _ in 0..3 {
-        sleep(std::time::Duration::from_millis(100));
-        if active() <= ceiling as f64 {
+    let shortfall = (last - limit).ceil().max(1.0) as u64;
+    let cache = cache_bytes();
+    if cache > 0 {
+        let _ = trim(cache.saturating_sub(shortfall));
+    }
+    for attempt in 0..=ACTIVE_MEMORY_POLL_ATTEMPTS {
+        let now = active();
+        if now <= limit {
             return Ok(());
         }
+        if attempt == ACTIVE_MEMORY_POLL_ATTEMPTS || now >= last {
+            break;
+        }
+        last = now;
+        sleep(ACTIVE_MEMORY_POLL_INTERVAL);
     }
     Err(Error::from_reason(
         "qwen4_exp SSD safety limit: active MLX memory exceeds the memory plan's ceiling less the KV pools",

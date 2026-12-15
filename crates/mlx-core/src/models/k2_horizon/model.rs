@@ -1412,7 +1412,7 @@ impl HybridSchedulerBackend for K2Inner {
 
     fn build_scheduled_prefix(
         &self,
-        _base: &Self::PrefixState,
+        base: &Self::PrefixState,
         effective_cached_prefix_len: usize,
         suffix_len: usize,
         _full_tokens: Vec<u32>,
@@ -1421,6 +1421,7 @@ impl HybridSchedulerBackend for K2Inner {
         K2PrefixState {
             effective_cached_prefix_len,
             suffix_len,
+            match_source: base.match_source,
         }
     }
 
@@ -1450,18 +1451,14 @@ impl HybridSchedulerBackend for K2Inner {
             )
             .map_err(Error::from_reason)?;
         Ok(match admission {
-            PagedTurnAdmission::Ready(plan) => ScheduledPrefixAdmission::Ready(K2PrefixState {
-                effective_cached_prefix_len: plan.cached_prefix_len as usize,
-                suffix_len: plan.suffix_len as usize,
-            }),
+            PagedTurnAdmission::Ready(plan) => {
+                ScheduledPrefixAdmission::Ready(K2PrefixState::from_plan(&plan))
+            }
             PagedTurnAdmission::Waiting {
                 provisional,
                 restore,
             } => ScheduledPrefixAdmission::Waiting {
-                provisional: K2PrefixState {
-                    effective_cached_prefix_len: provisional.cached_prefix_len as usize,
-                    suffix_len: provisional.suffix_len as usize,
-                },
+                provisional: K2PrefixState::from_plan(&provisional),
                 restore: *restore,
             },
         })
@@ -1489,10 +1486,7 @@ impl HybridSchedulerBackend for K2Inner {
                 bytes_restored,
                 wait,
             } => Some(ScheduledRestoreResult {
-                prefix: K2PrefixState {
-                    effective_cached_prefix_len: plan.cached_prefix_len as usize,
-                    suffix_len: plan.suffix_len as usize,
-                },
+                prefix: K2PrefixState::from_plan(&plan),
                 bytes_restored,
                 wait,
                 materialized_blocks: self

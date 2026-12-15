@@ -33,6 +33,7 @@ mod image_cache_identity_tests {
             continued_live_prefix: false,
             allocated_blocks: 1,
             cached_blocks: 1,
+            cold_restored_blocks: 0,
             total_budget: 32,
             suffix_len: 16,
             reason: PagedTurnPlanReason::FreshReset,
@@ -42,6 +43,7 @@ mod image_cache_identity_tests {
             continued_live_prefix: false,
             allocated_blocks: 2,
             cached_blocks: 0,
+            cold_restored_blocks: 0,
             total_budget: 32,
             suffix_len: 32,
             reason: PagedTurnPlanReason::FreshReset,
@@ -57,6 +59,18 @@ mod image_cache_identity_tests {
         assert_eq!(resolution.candidate_cached_prefix_len, 16);
         assert_eq!(resolution.effective_plan, cold);
         assert!(!resolution.gdn_prefix_already_primed);
+        assert_eq!(candidate.prefix_match_source(), "ram_state");
+        assert_eq!(cold.prefix_match_source(), "none");
+        let warm = PagedTurnPlan {
+            continued_live_prefix: true,
+            ..candidate
+        };
+        assert_eq!(warm.prefix_match_source(), "warm_live");
+        let cold_restored = PagedTurnPlan {
+            cold_restored_blocks: 1,
+            ..candidate
+        };
+        assert_eq!(cold_restored.prefix_match_source(), "cold_cache");
 
         let mut restarted_exact = false;
         let exact = resolve_vlm_paged_prefix(candidate, true, || {

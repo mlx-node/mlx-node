@@ -7,6 +7,9 @@ import { afterEach, beforeEach, describe, expect, it } from 'vite-plus/test';
 import {
   clientSessionId,
   MetricsTrace,
+  PREFIX_MATCH_SOURCES,
+  PREFIX_PROMPT_DIVERGED,
+  procKeyOf,
   RESIDENCY_DELTA_FIELDS,
   type MetricsTraceRecord,
 } from '../../packages/server/src/metrics-trace.js';
@@ -112,6 +115,8 @@ describe('MetricsTrace', () => {
         prefillDoneTokens: 40,
         ctxWindow: 262144,
         ttftMs: 125,
+        nativeFirstTokenMs: 5350,
+        startToFirstTokenMs: 5450,
         prefillMs: 90,
         prefillTokens: 40,
         decodeTps: 47.25,
@@ -161,6 +166,8 @@ describe('MetricsTrace', () => {
       prefillDoneTokens: 40,
       ctxWindow: 262144,
       ttftMs: 125,
+      nativeFirstTokenMs: 5350,
+      startToFirstTokenMs: 5450,
       decodeTps: 47.25,
       mtpCycles: 3,
       mtpMeanAccepted: 1.6,
@@ -528,6 +535,224 @@ describe('MetricsTrace', () => {
     const [line] = readLines(trace.currentFile()) as Record<string, unknown>[];
     expect('coldRoot' in line).toBe(false);
     expect(line.coldEnabled).toBe(false);
+  });
+
+  it('records poolGrow regardless of perfMetrics and drops invalid values', () => {
+    const trace = new MetricsTrace({ dir, now: () => FIXED_NOW });
+    const poolGrow = {
+      count: 2,
+      totalMs: 3.5,
+      drainMs: 1.25,
+      growMs: 2.0,
+      allocMs: 1.0,
+      copyMs: 0.5,
+      syncMs: 0.25,
+      oomRetries: 1,
+    };
+    trace.record(baseRecord({ traceId: 'grow-on', perfMetrics: true, poolGrow }));
+    trace.record(baseRecord({ traceId: 'grow-off', poolGrow }));
+    trace.record(
+      baseRecord({
+        traceId: 'grow-invalid',
+        poolGrow: { ...poolGrow, count: -1 },
+      }),
+    );
+    trace.record(
+      baseRecord({
+        traceId: 'grow-non-int',
+        poolGrow: { ...poolGrow, oomRetries: 1.5 },
+      }),
+    );
+    const [on, off, invalid, nonInt] = readLines(trace.currentFile()) as MetricsTraceRecord[];
+    expect(on!.poolGrow).toEqual(poolGrow);
+    expect(off!.poolGrow).toEqual(poolGrow);
+    expect('perfMetrics' in off!).toBe(false);
+    expect('poolGrow' in invalid!).toBe(false);
+    expect('poolGrow' in nonInt!).toBe(false);
+  });
+
+  it('writes cheap diagnostics always-on while gating perfMetrics and profilePhases', () => {
+    const trace = new MetricsTrace({ dir, now: () => FIXED_NOW });
+    const commonDiag: Partial<RecordInput> = {
+      procKey: '1700000000000-4242',
+      startTs: FIXED_NOW - 100,
+      firstTokenTs: FIXED_NOW - 20,
+      prefixMatchSource: 'ram_state',
+      prefixPromptDiverged: 'message',
+      prefixDivergeMsgIndex: 3,
+      prevPromptTokens: 200,
+      prevCachedTokens: 150,
+      prevTurnGapMs: 450,
+      prefixReuseLostTokens: 40,
+      itlMs: {
+        samples: 5,
+        mean: 20,
+        p50: 18,
+        p95: 35,
+        p99: 600,
+        max: 600,
+        stallsOver500Ms: 1,
+        topStalls: [
+          { tokenIndex: 2, ms: 600, offsetMs: 120.5 },
+          { tokenIndex: 4, ms: 510 },
+          { tokenIndex: 5, ms: 520, offsetMs: -1 },
+        ],
+      },
+      ttftPartsMs: { ownPrefill: 50, claimWait: 5, decode: 2, otherPrefill: 3 },
+      decodeGapCauses: {
+        prefillUnit: 1,
+        claimWait: 0,
+        ssdRead: 0,
+        poolRelease: 0,
+        replan: 0,
+        other: 0,
+        prefillMs: 600,
+      },
+      turnMem: { physFootprint: 4_000_000_000, peakPhysFootprint: 4_500_000_000, diskReadBytesDelta: 1024 },
+      turnGovDelta: {
+        replans: 1,
+        resourceSuspensions: 0,
+        resourceTimeouts: 0,
+        deniedReservations: 0,
+        metalOutOfMemory: 0,
+        publicationsRefused: 2,
+      },
+      profilePhases: [{ name: 'forward', totalMs: 100, avgUsPerToken: 20_000, count: 5 }],
+    };
+
+    trace.record(baseRecord({ traceId: 'always-on', ...commonDiag }));
+    trace.record(baseRecord({ traceId: 'perf-on', perfMetrics: true, ...commonDiag }));
+
+    const [off, on] = readLines(trace.currentFile()) as MetricsTraceRecord[];
+    expect('perfMetrics' in off!).toBe(false);
+    expect('profilePhases' in off!).toBe(false);
+    expect(off).toMatchObject({
+      procKey: '1700000000000-4242',
+      startTs: FIXED_NOW - 100,
+      firstTokenTs: FIXED_NOW - 20,
+      prefixMatchSource: 'ram_state',
+      prefixPromptDiverged: 'message',
+      prefixDivergeMsgIndex: 3,
+      prevPromptTokens: 200,
+      prevCachedTokens: 150,
+      prevTurnGapMs: 450,
+      prefixReuseLostTokens: 40,
+      itlMs: {
+        samples: 5,
+        mean: 20,
+        p50: 18,
+        p95: 35,
+        p99: 600,
+        max: 600,
+        stallsOver500Ms: 1,
+        topStalls: [
+          { tokenIndex: 2, ms: 600, offsetMs: 120.5 },
+          { tokenIndex: 4, ms: 510 },
+          { tokenIndex: 5, ms: 520 },
+        ],
+      },
+      ttftPartsMs: commonDiag.ttftPartsMs,
+      decodeGapCauses: commonDiag.decodeGapCauses,
+      turnMem: commonDiag.turnMem,
+      turnGovDelta: commonDiag.turnGovDelta,
+    });
+    expect('offsetMs' in off!.itlMs!.topStalls![1]!).toBe(false);
+    expect('offsetMs' in off!.itlMs!.topStalls![2]!).toBe(false);
+
+    expect(on!.perfMetrics).toBe(true);
+    expect(on!.profilePhases).toEqual(commonDiag.profilePhases);
+  });
+
+  it('validates procKey, startTs, firstTokenTs, prefixMatchSource, and prefixPromptDiverged/prefixDivergeMsgIndex', () => {
+    for (const good of ['1-2', '1700000000000-12345', `${'1'.repeat(24)}-${'9'.repeat(23)}`]) {
+      expect(procKeyOf(good)).toBe(good);
+    }
+    for (const bad of [
+      '',
+      '-',
+      '1-',
+      '-1',
+      '12345',
+      '1-2-3',
+      '1a-2',
+      '1-2b',
+      '123-456 ',
+      '../1-2',
+      `${'1'.repeat(24)}-${'9'.repeat(24)}`,
+      12345,
+      null,
+      undefined,
+    ]) {
+      expect(procKeyOf(bad)).toBeUndefined();
+    }
+
+    const trace = new MetricsTrace({ dir, now: () => FIXED_NOW });
+    for (const source of PREFIX_MATCH_SOURCES) {
+      trace.record(baseRecord({ traceId: `src-${source}`, prefixMatchSource: source }));
+    }
+    for (const diverged of PREFIX_PROMPT_DIVERGED) {
+      trace.record(
+        baseRecord({
+          traceId: `div-${diverged}`,
+          prefixPromptDiverged: diverged,
+          prefixDivergeMsgIndex: 2,
+        }),
+      );
+    }
+    trace.record(
+      baseRecord({
+        traceId: 'invalid-fields',
+        procKey: 'not-a-key',
+        startTs: -1,
+        firstTokenTs: 12.5,
+        prefixMatchSource: 'disk' as never,
+        prefixPromptDiverged: 'system' as never,
+        prefixDivergeMsgIndex: 0,
+      }),
+    );
+    trace.record(
+      baseRecord({
+        traceId: 'bad-diverge-index',
+        prefixPromptDiverged: 'message',
+        prefixDivergeMsgIndex: -3,
+      }),
+    );
+    trace.record(
+      baseRecord({
+        traceId: 'orphan-diverge-index',
+        prefixDivergeMsgIndex: 1,
+      }),
+    );
+
+    const lines = readLines(trace.currentFile()) as MetricsTraceRecord[];
+    expect(lines.slice(0, PREFIX_MATCH_SOURCES.length).map((l) => l.prefixMatchSource)).toEqual([
+      ...PREFIX_MATCH_SOURCES,
+    ]);
+    const divLines = lines.slice(PREFIX_MATCH_SOURCES.length, PREFIX_MATCH_SOURCES.length + 3);
+    expect(divLines[0]).toMatchObject({ traceId: 'div-none', prefixPromptDiverged: 'none' });
+    expect('prefixDivergeMsgIndex' in divLines[0]!).toBe(false);
+    expect(divLines[1]).toMatchObject({ traceId: 'div-tools', prefixPromptDiverged: 'tools' });
+    expect('prefixDivergeMsgIndex' in divLines[1]!).toBe(false);
+    expect(divLines[2]).toMatchObject({
+      traceId: 'div-message',
+      prefixPromptDiverged: 'message',
+      prefixDivergeMsgIndex: 2,
+    });
+
+    const [invalid, badIdx, orphan] = lines.slice(-3);
+    for (const key of [
+      'procKey',
+      'startTs',
+      'firstTokenTs',
+      'prefixMatchSource',
+      'prefixPromptDiverged',
+      'prefixDivergeMsgIndex',
+    ]) {
+      expect(key in invalid!).toBe(false);
+    }
+    expect(badIdx!.prefixPromptDiverged).toBe('message');
+    expect('prefixDivergeMsgIndex' in badIdx!).toBe(false);
+    expect('prefixDivergeMsgIndex' in orphan!).toBe(false);
   });
 
   it('writes state publication governor counters and drops invalid values', () => {

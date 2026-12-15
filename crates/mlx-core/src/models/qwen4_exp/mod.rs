@@ -628,6 +628,10 @@ impl Inner {
     /// `direct_fill_pass` and the prefill window so an overlapping turn opened
     /// after direct fill finishes never inherits a sticky `direct_fill_pass`.
     fn open_turn(&mut self) {
+        self.prefix_states.note_turn_open();
+        if let Some(disk) = self.disk.as_ref() {
+            disk.set_wake_at(None);
+        }
         let _ = weights::maybe_release_pinned_ple_on_critical_pressure();
         if let Err(error) = self.decoder.weights.begin_turn() {
             tracing::warn!("qwen4 residency: direct fill not resumed: {error}");
@@ -649,6 +653,12 @@ impl Inner {
             && cuda_qwen4_fast_enabled()
         {
             self.flush_disk_when_idle();
+        }
+        if let Some(disk) = self.disk.as_ref() {
+            let due = self
+                .prefix_states
+                .note_turns_closed(std::time::Instant::now());
+            disk.set_wake_at(Some(due));
         }
     }
     /// The bytes of this model the host holds that its ledgers count: the
@@ -810,6 +820,38 @@ impl PagedStepModel for Step<'_> {
 impl ChatBackend for Inner {
     fn tokenizer(&self) -> Result<Arc<Qwen3Tokenizer>> {
         Ok(Arc::clone(&self.tokenizer))
+    }
+    fn render_prompt_counted(
+        &self,
+        tok: &Qwen3Tokenizer,
+        messages: &[ChatMessage],
+        config: &crate::engine::types::ChatConfig,
+        preserve_thinking: bool,
+    ) -> Result<(
+        Vec<u32>,
+        Vec<u32>,
+        Option<crate::engine::prompt_parts::PendingPromptParts>,
+    )> {
+        // Qwen4's prompt parts are telemetry only. Counting them re-renders the
+        // template several times (shadow renders for tokens, tool calls and
+        // images), so opt in through the existing `/perf-metrics on` switch
+        // instead of making every normal turn pay for it.
+        if config.perf_metrics.unwrap_or(false) {
+            crate::engine::backend::render_jinja_counted(tok, messages, config, preserve_thinking)
+        } else {
+            let tokens =
+                tok.apply_chat_template_with_config(messages, true, config, preserve_thinking)?;
+            Ok((tokens, Vec::new(), None))
+        }
+    }
+    fn prompt_prerenderer(&self) -> Option<crate::engine::prerender::PromptPrerenderer> {
+        let tok = self.tokenizer().ok()?;
+        Some(crate::engine::prerender::PromptPrerenderer::new(
+            tok,
+            crate::engine::prerender::PromptDialect::JinjaCountedOnPerfMetrics,
+            self.uses_jinja_continuation(),
+            Self::REASONING_CLOSE_TAG,
+        ))
     }
     fn execution_plan(&self) -> crate::engine::plan::ExecutionPlan {
         use crate::engine::plan::*;
@@ -1099,6 +1141,10 @@ impl ChatBackend for Inner {
         self.preserve_warm_paged_on_abort = false;
         self.preserve_warm_ssd_on_abort = None;
         self.turn_explicit_max_new_tokens = None;
+        self.prefix_states.clear_idle();
+        if let Some(disk) = self.disk.as_ref() {
+            disk.set_wake_at(None);
+        }
         self.decoder.clear_scheduled_chunk_ple();
         let _ = self
             .confirm_pending_tree_commit_for_peer(self.active_seq, "qwen4::decoder::reset_caches");
@@ -1324,9 +1370,64 @@ pub struct Qwen4ExpResidencyInfo {
     /// proposed and the verify took the anchor alone. The speculative cycle
     /// counts (`mtpCycles`) leave these out.
     pub draft_one_row_cycles: f64,
-    /// Decode steps since load that ran the rows of 2-4 scheduled turns in
+    /// Decode steps since load that ran the rows of 2..=8 scheduled turns in
     /// one pass (the lane step); a turn decoding alone adds none.
     pub lane_steps: f64,
+    /// Scheduled DFlash2 verify-tree cycles since load, by tree path, with
+    /// the tree widths and phase wall times they spent. Solo cycles count per
+    /// turn; multi-lane cycles count per wave and carry separate lane and
+    /// total-node sums. Microsecond fields are cumulative wall time.
+    pub tree_solo_cycles: f64,
+    pub tree_solo_nodes: f64,
+    pub tree_solo_propose_micros: f64,
+    pub tree_solo_verify_micros: f64,
+    /// Solo verify split: the forward call (graph build plus final eval) and
+    /// the final eval alone. The outer readback/sync is `verify - forward`.
+    pub tree_solo_verify_forward_micros: f64,
+    pub tree_solo_verify_eval_micros: f64,
+    pub tree_solo_commit_micros: f64,
+    pub tree_multi_cycles: f64,
+    pub tree_multi_lanes: f64,
+    pub tree_multi_nodes: f64,
+    pub tree_multi_propose_micros: f64,
+    pub tree_multi_verify_micros: f64,
+    pub tree_multi_commit_micros: f64,
+    pub tree_multi_accepted: f64,
+    /// Multi-lane tree entries that had to drain a previous deferred tree
+    /// commit before proposing, and the wall time those waits took.
+    pub tree_commit_wait_calls: f64,
+    pub tree_commit_wait_micros: f64,
+    /// Synchronous PLE layer calls inside the multi-lane tree pass.
+    pub tree_ple_calls: f64,
+    pub tree_ple_micros: f64,
+    /// Multi-lane verify split by wave lane count 2/3/4/5+ (wide): cycles,
+    /// verify rows, verify wall time, and accepted draft tokens. These sum into
+    /// the aggregate multi-lane fields above, including `treeMultiAccepted`.
+    pub tree_multi2_cycles: f64,
+    pub tree_multi2_nodes: f64,
+    pub tree_multi2_verify_micros: f64,
+    pub tree_multi2_accepted: f64,
+    pub tree_multi3_cycles: f64,
+    pub tree_multi3_nodes: f64,
+    pub tree_multi3_verify_micros: f64,
+    pub tree_multi3_accepted: f64,
+    pub tree_multi4_cycles: f64,
+    pub tree_multi4_nodes: f64,
+    pub tree_multi4_verify_micros: f64,
+    pub tree_multi4_accepted: f64,
+    pub tree_multi_wide_cycles: f64,
+    pub tree_multi_wide_nodes: f64,
+    pub tree_multi_wide_verify_micros: f64,
+    pub tree_multi_wide_accepted: f64,
+    /// Multi-lane tree verify split a second way: the verify forward call
+    /// (graph build plus final eval) and the final eval alone. The remainder
+    /// of `tree_multi_verify_micros` is outer readback/sync.
+    pub tree_multi_verify_forward_micros: f64,
+    pub tree_multi_verify_eval_micros: f64,
+    /// Cached-only paged-KV prefix blocks allocated away or evicted by the
+    /// prefix cache since load. A rising delta means the hot KV prefix was
+    /// lost under pool pressure, separate from administrative removals.
+    pub prefix_cache_evicted_blocks: f64,
     /// Where the routed experts live: every one in a direct bank, partial
     /// slots because the host refused the whole bank set or because the
     /// store plan streams them, or per-row imports.
@@ -1423,6 +1524,16 @@ pub struct Qwen4ExpResidencyInfo {
     /// prefix cache, and because memory gave up their RAM copy.
     pub prefix_dropped_kv: f64,
     pub prefix_dropped_memory: f64,
+    /// States a prune found stale (missing cached KV chain, or a changed
+    /// grid), and RAM copies of stored states released or removed for any
+    /// reason including durable RAM drops and command resets.
+    pub prefix_stale_kv_states: f64,
+    pub prefix_states_ram_dropped: f64,
+    /// Durable-state disk reads that hit the wait window (state stays on disk;
+    /// the lookup falls back to an older RAM prefix) or failed and dropped the
+    /// entry.
+    pub prefix_disk_read_busy: f64,
+    pub prefix_disk_read_failed: f64,
     /// The stored states' disk tier is open and takes writes.
     pub prefix_disk_enabled: bool,
     /// States waiting for their disk write, the one in flight included.
@@ -1464,6 +1575,10 @@ impl Qwen4ExpResidencyInfo {
             prefix_missed_replay: c.missed_replay as f64,
             prefix_dropped_kv: c.dropped_kv as f64,
             prefix_dropped_memory: c.dropped_memory as f64,
+            prefix_stale_kv_states: c.stale_kv as f64,
+            prefix_states_ram_dropped: c.ram_dropped as f64,
+            prefix_disk_read_busy: c.disk_read_busy as f64,
+            prefix_disk_read_failed: c.disk_read_failed as f64,
             ..self
         }
     }
@@ -2705,6 +2820,57 @@ impl Qwen4ExpModel {
             residency_promotion_refusals: live.promotion_refusals.load(Ordering::Acquire) as f64,
             draft_one_row_cycles: live.draft_one_row_cycles.load(Ordering::Acquire) as f64,
             lane_steps: live.lane_steps.load(Ordering::Acquire) as f64,
+            tree_solo_cycles: live.tree_solo_cycles.load(Ordering::Relaxed) as f64,
+            tree_solo_nodes: live.tree_solo_nodes.load(Ordering::Relaxed) as f64,
+            tree_solo_propose_micros: live.tree_solo_propose_micros.load(Ordering::Relaxed) as f64,
+            tree_solo_verify_micros: live.tree_solo_verify_micros.load(Ordering::Relaxed) as f64,
+            tree_solo_verify_forward_micros: live
+                .tree_solo_verify_forward_micros
+                .load(Ordering::Relaxed) as f64,
+            tree_solo_verify_eval_micros: live.tree_solo_verify_eval_micros.load(Ordering::Relaxed)
+                as f64,
+            tree_solo_commit_micros: live.tree_solo_commit_micros.load(Ordering::Relaxed) as f64,
+            tree_multi_cycles: live.tree_multi_cycles.load(Ordering::Relaxed) as f64,
+            tree_multi_lanes: live.tree_multi_lanes.load(Ordering::Relaxed) as f64,
+            tree_multi_nodes: live.tree_multi_nodes.load(Ordering::Relaxed) as f64,
+            tree_multi_propose_micros: live.tree_multi_propose_micros.load(Ordering::Relaxed)
+                as f64,
+            tree_multi_verify_micros: live.tree_multi_verify_micros.load(Ordering::Relaxed) as f64,
+            tree_multi_commit_micros: live.tree_multi_commit_micros.load(Ordering::Relaxed) as f64,
+            tree_multi_accepted: live.tree_multi_accepted.load(Ordering::Relaxed) as f64,
+            tree_commit_wait_calls: live.tree_commit_wait_calls.load(Ordering::Relaxed) as f64,
+            tree_commit_wait_micros: live.tree_commit_wait_micros.load(Ordering::Relaxed) as f64,
+            tree_ple_calls: live.tree_ple_calls.load(Ordering::Relaxed) as f64,
+            tree_ple_micros: live.tree_ple_micros.load(Ordering::Relaxed) as f64,
+            tree_multi2_cycles: live.tree_multi2_cycles.load(Ordering::Relaxed) as f64,
+            tree_multi2_nodes: live.tree_multi2_nodes.load(Ordering::Relaxed) as f64,
+            tree_multi2_verify_micros: live.tree_multi2_verify_micros.load(Ordering::Relaxed)
+                as f64,
+            tree_multi2_accepted: live.tree_multi2_accepted.load(Ordering::Relaxed) as f64,
+            tree_multi3_cycles: live.tree_multi3_cycles.load(Ordering::Relaxed) as f64,
+            tree_multi3_nodes: live.tree_multi3_nodes.load(Ordering::Relaxed) as f64,
+            tree_multi3_verify_micros: live.tree_multi3_verify_micros.load(Ordering::Relaxed)
+                as f64,
+            tree_multi3_accepted: live.tree_multi3_accepted.load(Ordering::Relaxed) as f64,
+            tree_multi4_cycles: live.tree_multi4_cycles.load(Ordering::Relaxed) as f64,
+            tree_multi4_nodes: live.tree_multi4_nodes.load(Ordering::Relaxed) as f64,
+            tree_multi4_verify_micros: live.tree_multi4_verify_micros.load(Ordering::Relaxed)
+                as f64,
+            tree_multi4_accepted: live.tree_multi4_accepted.load(Ordering::Relaxed) as f64,
+            tree_multi_wide_cycles: live.tree_multi_wide_cycles.load(Ordering::Relaxed) as f64,
+            tree_multi_wide_nodes: live.tree_multi_wide_nodes.load(Ordering::Relaxed) as f64,
+            tree_multi_wide_verify_micros: live
+                .tree_multi_wide_verify_micros
+                .load(Ordering::Relaxed) as f64,
+            tree_multi_wide_accepted: live.tree_multi_wide_accepted.load(Ordering::Relaxed) as f64,
+            tree_multi_verify_forward_micros: live
+                .tree_multi_verify_forward_micros
+                .load(Ordering::Relaxed) as f64,
+            tree_multi_verify_eval_micros: live
+                .tree_multi_verify_eval_micros
+                .load(Ordering::Relaxed) as f64,
+            prefix_cache_evicted_blocks: live.prefix_cache_evicted_blocks.load(Ordering::Relaxed)
+                as f64,
             residency: live.residency().as_str().to_owned(),
             expert_count: self.config.num_experts as u32,
             fallback_reason: fallback.as_ref().map(ToString::to_string),

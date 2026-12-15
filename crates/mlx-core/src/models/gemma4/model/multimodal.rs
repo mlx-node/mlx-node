@@ -846,6 +846,8 @@ impl Gemma4Inner {
             itl_ms: None,
             ttft_parts_ms: None,
             decode_gap_causes: None,
+            pool_grow: None,
+            prefix_match_source: None,
         });
 
         let starts_in_prompted_channel = self.output_starts_in_reasoning_channel();
@@ -1117,6 +1119,8 @@ impl Gemma4Inner {
             itl_ms: None,
             ttft_parts_ms: None,
             decode_gap_causes: None,
+            pool_grow: None,
+            prefix_match_source: None,
         });
 
         let parsed_tool_calls = stream_parser.tool_calls();
@@ -1229,6 +1233,7 @@ impl Gemma4Inner {
                 continued_live_prefix,
                 allocated_blocks: 0,
                 cached_blocks: 0,
+                cold_restored_blocks: 0,
                 total_budget,
                 suffix_len: total_budget.saturating_sub(cached_prefix_len),
                 reason: if continued_live_prefix {

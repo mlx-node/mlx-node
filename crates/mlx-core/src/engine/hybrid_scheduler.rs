@@ -41,7 +41,7 @@ use crate::engine::governor::ledger::{
     WantedChains,
 };
 use crate::engine::governor::metrics::{
-    Gap, GapCause, GapClock, PassWork, Timeline, TtftClock, TtftPart, WholeTurnScope,
+    Gap, GapCause, GapClock, PassWork, Timeline, TtftClock, TtftPart, TtftParts, WholeTurnScope,
 };
 use crate::engine::governor::wait::{
     LaneWork, ResourceWait, WaitReason, Waiter, defer_resource_retry, defer_wait, note_refusal,
@@ -1156,9 +1156,12 @@ pub trait HybridSchedulerBackend: PagedBackend + Sized {
     /// Abort and retract an uncommitted solo verify-tree cycle opened by
     /// [`Self::try_verify_scheduled_solo_tree`].
     fn abort_scheduled_solo_verify_tree(&mut self, _seq_id: SeqId) {}
-    /// Attempt a multi-lane (`L in 2..=4`, `total_rows <= 32`) verify-tree step
-    /// across concurrent speculative and/or AR lanes in ONE batched forward pass
-    /// and ONE GPU acceptance sync.
+    /// Attempt a multi-lane verify-tree step across concurrent speculative
+    /// and/or AR lanes in ONE batched forward pass and ONE GPU acceptance sync.
+    /// The scheduler gathers `L` in `2..=cap` (see
+    /// [`Self::multi_lane_tree_max_lanes`]) with `total_rows <= 32`; a backend
+    /// may still reject a wave it cannot serve and the coordinator falls back
+    /// to the 1D wave.
     ///
     /// Returning `Ok(None)` falls back seamlessly to the existing 1D speculative
     /// wave without consuming any lane's RNG or mutating KV/GDN state.
@@ -1170,6 +1173,15 @@ pub trait HybridSchedulerBackend: PagedBackend + Sized {
         _lanes: &mut [ScheduledMultiLaneTreeLaneRequest<'_>],
     ) -> Result<Option<Vec<Result<ScheduledSoloTreeVerifyResult>>>> {
         Ok(None)
+    }
+    /// Most lanes one multi-lane verify-tree wave may gather for this backend.
+    ///
+    /// Defaults to `4`; a family whose kernels are validated for wider waves
+    /// overrides it (Qwen4 Metal serves `8`). The scheduler still enforces
+    /// `total_rows <= 32` and falls back to the 1D wave when the backend
+    /// declines a specific lane set.
+    fn multi_lane_tree_max_lanes(&self) -> usize {
+        4
     }
     /// Commit the clamped accepted paths from
     /// [`Self::try_verify_scheduled_multi_lane_tree`].
@@ -2722,6 +2734,9 @@ pub struct ScheduledTurn<P> {
     /// turn finishes or is dropped.
     pub(crate) turn_history_pin: Option<crate::tokenizer::turn_history::PendingPromptPin>,
     pub(crate) clock: TurnClock,
+    /// Where this turn's initial reused prompt prefix came from
+    /// (`"warm_live"`, `"ram_state"`, `"ssd_state"`, `"cold_cache"`, or `"none"`).
+    pub(crate) prefix_match_source: Option<&'static str>,
     /// The admitted render's count; a sync reply settles it.
     pub(crate) prompt_parts: Option<engine::prompt_parts::PendingPromptParts>,
     /// When this streaming lane first paused on downstream backpressure;
@@ -2803,6 +2818,7 @@ impl<P> ScheduledTurn<P> {
             draft_lane: None,
             turn_history_pin: None,
             clock: TurnClock::default(),
+            prefix_match_source: None,
             prompt_parts: None,
             stream_stalled_since: None,
         }
@@ -2817,20 +2833,53 @@ pub(crate) struct TurnClock {
     gap: GapClock,
     token_events: u64,
     seen_events: u64,
-    /// Per-turn decode-gap cause accumulator, populated only when per-request
-    /// `perf_metrics` is enabled on a ledger-governed turn (`None` = zero overhead).
+    /// Per-turn decode-gap cause accumulator, populated whenever
+    /// `report_performance || perf_metrics` is enabled on the turn (`None` = zero overhead).
     turn_gaps: Option<crate::profiling::TurnDecodeGapCauses>,
+    /// The adapter's cumulative pool-grow totals at this turn's admission
+    /// attempt, captured whenever `report_performance || perf_metrics` is enabled.
+    /// The delta at finish includes every grow through this adapter in that
+    /// window, so a concurrent lane's grow through the same adapter is
+    /// included too. A grow driven through another adapter that shares the
+    /// `LayerKVPool` is not counted here.
+    pool_grow_baseline: Option<crate::profiling::PoolGrowStats>,
 }
 
 impl TurnClock {
-    pub(crate) fn with_ttft(ttft: TtftClock, perf_metrics: bool) -> Self {
+    pub(crate) fn with_ttft(ttft: TtftClock, perf_enabled: bool) -> Self {
         Self {
             ttft,
             gap: GapClock::default(),
             token_events: 0,
             seen_events: 0,
-            turn_gaps: perf_metrics.then(crate::profiling::TurnDecodeGapCauses::default),
+            turn_gaps: perf_enabled.then(crate::profiling::TurnDecodeGapCauses::default),
+            pool_grow_baseline: None,
         }
+    }
+
+    /// Whether per-turn TTFT/gap accounting is enabled on this clock.
+    pub(crate) fn is_perf_enabled(&self) -> bool {
+        self.turn_gaps.is_some()
+    }
+
+    /// Set the pool-grow baseline captured when the turn's admission attempt
+    /// starts. Pass `None` when per-request `perf_metrics` is off.
+    pub(crate) fn with_pool_grow_baseline(
+        mut self,
+        baseline: Option<crate::profiling::PoolGrowStats>,
+    ) -> Self {
+        self.pool_grow_baseline = baseline;
+        self
+    }
+
+    /// Per-turn pool-grow delta since the admission baseline; `None` when
+    /// per-request `perf_metrics` did not capture one.
+    pub(crate) fn pool_grow_delta(
+        &self,
+        current: crate::profiling::PoolGrowStats,
+    ) -> Option<crate::profiling::PoolGrowStats> {
+        self.pool_grow_baseline
+            .map(|baseline| current.delta_since(&baseline))
     }
 
     /// Tokens went out to the client.
@@ -2867,6 +2916,39 @@ impl TurnClock {
                 }
             }
         }
+    }
+
+    /// One drive pass for this turn: what held it before its first tokens
+    /// (`part`, and `claim_waits` when the turn has a ledger claim) and what
+    /// its gap clock learned this pass (prefill time beside it, and the
+    /// ledger's release/replan counters). A token event since the last pass
+    /// closes the gap. Returns the TTFT parts going out for the first time
+    /// and the completed gap, when any, for the caller to publish. This
+    /// accounting runs for both ledger and legacy turns; only publication to
+    /// the governor is ledger-only.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn account_pass(
+        &mut self,
+        now: f64,
+        seconds: f64,
+        part: Option<TtftPart>,
+        prefill_beside: f64,
+        claim_waits: bool,
+        releases: u64,
+        replans: u64,
+    ) -> (Option<TtftParts>, Option<Gap>) {
+        self.ttft.hold(seconds, part);
+        self.gap.worked(prefill_beside, claim_waits);
+        if self.token_events <= self.seen_events {
+            return (None, None);
+        }
+        self.seen_events = self.token_events;
+        let parts = self.ttft.first_tokens();
+        let gap = self.gap.token(now, releases, replans);
+        if let Some(gap) = gap {
+            self.record_gap(&gap);
+        }
+        (parts, gap)
     }
 
     /// Snapshot per-turn TTFT breakdown (ms) and decode-gap cause counters.
@@ -3213,6 +3295,10 @@ mod prepared_turn_vis {
         /// Reconstructible original `ChatCmd` kept only for cached-media turns
         /// until committed into `self.scheduler` (dropped immediately on commit).
         pub(super) fallback_cmd: Option<super::FallbackChatCmd>,
+        /// Adapter cumulative pool-grow totals captured before this turn's
+        /// first memory/prefix admission attempt when `perf_metrics` is on,
+        /// preserved across deferred admission retries.
+        pub(super) pool_grow_baseline: Option<crate::profiling::PoolGrowStats>,
     }
 
     /// [`HybridSchedulerBackend::scheduled_prefix_probe`]'s answer at one
@@ -3290,6 +3376,7 @@ impl PreparedTurn {
             coalesce: None,
             coalesce_exhausted: false,
             fallback_cmd: None,
+            pool_grow_baseline: None,
         }
     }
 }
@@ -3734,6 +3821,7 @@ impl<B: HybridSchedulerBackend> HybridStepExecutor<'_, B> {
             .and_then(|sink| sink.progress())
         {
             progress.first_token();
+            turn.payload.profiler.note_progress_first_token();
         }
         if turn.payload.params.max_new_tokens == 0 {
             turn.payload.clock.token_event();
@@ -6320,6 +6408,7 @@ impl<B: HybridSchedulerBackend> HybridSchedulerState<B> {
             coalesce: None,
             coalesce_exhausted: false,
             fallback_cmd: None,
+            pool_grow_baseline: None,
         }))
     }
 
@@ -8106,7 +8195,7 @@ impl<B: HybridSchedulerBackend> HybridSchedulerState<B> {
         let command = match command.into_scheduler_stats() {
             Ok(reply) => {
                 let _ = reply.send(Ok(self.scheduler.stats().to_js()));
-                self.close_pass(&mut []);
+                self.close_pass(&mut [], None);
                 return Some(LoopControl::Continue);
             }
             Err(command) => command,
@@ -8118,7 +8207,8 @@ impl<B: HybridSchedulerBackend> HybridSchedulerState<B> {
         // A whole turn is its request's one claim, alone on the
         // model, and a wait for memory ends at its cancel.
         let cancel = command.as_chat().and_then(ChatCmd::cancel_flag);
-        let whole_turn = model != 0 && cancel.is_some();
+        let exclusive_chat = cancel.is_some();
+        let whole_turn = model != 0 && exclusive_chat;
         let turn = whole_turn.then(|| {
             let governor = crate::engine::governor::governor();
             governor.open(
@@ -8132,9 +8222,11 @@ impl<B: HybridSchedulerBackend> HybridSchedulerState<B> {
             .as_ref()
             .map(|claim| crate::engine::governor::governor::Scope::enter(claim.claim()));
         let _cancel_scope = cancel.map(crate::engine::governor::governor::CancelScope::enter);
-        // The turn holds the model as a command does: what waits behind it
-        // is held by its decode. Its own TTFT runs from its arrival.
-        self.pass_work.decode |= whole_turn;
+        // An exclusive chat turn holds the model even on legacy backends
+        // (`model == 0`) that have no governor claim, so queued perf-enabled
+        // turns waiting behind it attribute that wait to `decode`. Governor
+        // claims and `WholeTurnScope` still require a registered `model != 0`.
+        self.pass_work.decode |= exclusive_chat;
         let timed = arrival.filter(|_| whole_turn).map(|arrival| {
             (
                 self.timeline.since(&arrival.mark),
@@ -8181,17 +8273,43 @@ impl<B: HybridSchedulerBackend> HybridSchedulerState<B> {
                 }
             }
         }
-        self.close_pass(&mut []);
+        self.close_pass(&mut [], None);
         None
     }
 
-    /// Splash `Engine::holds` at the end of a drive pass, on the ledger: the
-    /// pass's time goes to what held each request without its first tokens
-    /// (`holderOf` over the pass's work); a lane's token events are timed
-    /// for decode gaps (`decodeGap`); the model's waits, replans and
-    /// accounts are published for the governor's status.
-    fn close_pass(&mut self, finished: &mut [Turn<B>]) {
-        if self.judge_policy() != JudgePolicy::Ledger {
+    /// Whether this pass has a turn requesting performance telemetry
+    /// (`report_performance || perf_metrics`): one queued, waiting, held,
+    /// running, preempted or just finished. Legacy turns only pay for
+    /// `close_pass`'s TurnClock accounting while one does; ledger turns always
+    /// account for the governor's counters.
+    fn has_perf_capture(&self, finished: &[Turn<B>], preempted: Option<&Turn<B>>) -> bool {
+        self.pending.iter().any(|queued| {
+            queued
+                .as_chat()
+                .is_some_and(ChatCmd::requests_perf_reporting)
+        }) || self.prepared_waiting.as_ref().is_some_and(|prepared| {
+            prepared.admitted.params.report_performance || prepared.admitted.params.perf_metrics
+        }) || self.held.iter().any(|prepared| {
+            prepared.admitted.params.report_performance || prepared.admitted.params.perf_metrics
+        }) || self
+            .scheduler
+            .turns()
+            .any(|turn| turn.payload.clock.is_perf_enabled())
+            || finished
+                .iter()
+                .any(|turn| turn.payload.clock.is_perf_enabled())
+            || preempted.is_some_and(|turn| turn.payload.clock.is_perf_enabled())
+    }
+
+    /// Splash `Engine::holds` at the end of a drive pass: the pass's time
+    /// goes to what held each request without its first tokens (`holderOf`
+    /// over the pass's work); a lane's token events are timed for decode
+    /// gaps (`decodeGap`). The TurnClock accounting runs for ledger and
+    /// legacy turns; ledger turns also publish the governor's process-wide
+    /// counters and the model's waits, replans and accounts for its status.
+    fn close_pass(&mut self, finished: &mut [Turn<B>], preempted: Option<&mut Turn<B>>) {
+        let ledger = self.judge_policy() == JudgePolicy::Ledger;
+        if !ledger && !self.has_perf_capture(finished, preempted.as_deref()) {
             return;
         }
         let governor = self.memory_governor();
@@ -8199,49 +8317,55 @@ impl<B: HybridSchedulerBackend> HybridSchedulerState<B> {
         let now = governor.now();
         let seconds = (now - self.pass_start).max(0.0);
         let work = std::mem::take(&mut self.pass_work);
-        let releases = governor.pool_releases();
         let replans = self.scheduler.stats().replans;
         let scratch = self.scratch;
+        // Ledger-only inputs: a legacy turn has no claim, and the ledger's
+        // pool and replan books move only for ledger turns. Leave them
+        // unavailable so a legacy gap falls to `Other` instead of reading
+        // another model's ledger.
+        let releases = if ledger { governor.pool_releases() } else { 0 };
         let waits = |claim: Option<&ClaimHandle<'static>>| {
-            claim.is_some_and(|claim| {
-                governor.ledger(|ledger| {
-                    ledger
-                        .claim(claim.id())
-                        .is_some_and(|state| state.waiting || state.host_refused_waiting)
+            ledger
+                && claim.is_some_and(|claim| {
+                    governor.ledger(|books| {
+                        books
+                            .claim(claim.id())
+                            .is_some_and(|state| state.waiting || state.host_refused_waiting)
+                    })
                 })
-            })
         };
         self.timeline.hold(seconds, work.holder_of(None, false));
         for prepared in self.prepared_waiting.iter_mut().chain(&mut self.held) {
             let part = work.holder_of(Some(prepared.seq_id), waits(prepared.claim.as_ref()));
             prepared.ttft.hold(seconds, part);
         }
-        for turn in self.scheduler.turns_mut().chain(finished.iter_mut()) {
+        for turn in self
+            .scheduler
+            .turns_mut()
+            .chain(finished.iter_mut())
+            .chain(preempted)
+        {
             let claim_waits = waits(turn.payload.claim.as_ref());
             let part = work.holder_of(Some(turn.seq_id), claim_waits);
-            let clock = &mut turn.payload.clock;
-            clock.ttft.hold(seconds, part);
-            clock
-                .gap
-                .worked(work.prefill_beside(turn.seq_id), claim_waits);
-            if clock.token_events > clock.seen_events {
-                clock.seen_events = clock.token_events;
-                let parts = clock.ttft.first_tokens();
-                let gap = clock.gap.token(now, releases, replans);
-                if let Some(gap) = gap {
-                    clock.record_gap(&gap);
+            let (parts, gap) = turn.payload.clock.account_pass(
+                now,
+                seconds,
+                part,
+                work.prefill_beside(turn.seq_id),
+                claim_waits,
+                releases,
+                replans,
+            );
+            if ledger && !scratch {
+                if let Some(parts) = parts {
+                    governor.first_tokens(&parts);
                 }
-                if !scratch {
-                    if let Some(parts) = parts {
-                        governor.first_tokens(&parts);
-                    }
-                    if let Some(gap) = gap {
-                        governor.decode_gap(&gap);
-                    }
+                if let Some(gap) = gap {
+                    governor.decode_gap(&gap);
                 }
             }
         }
-        if model == 0 {
+        if !ledger || model == 0 {
             return;
         }
         let draining = governor.draining_for_recovery(model, now, self.scheduler.has_resident());
@@ -10530,6 +10654,23 @@ impl<B: HybridSchedulerBackend> HybridSchedulerState<B> {
             self.defer_admission(&mut prepared);
             return AdmitPreparedOutcome::Deferred(prepared, Waiting::SlotLane);
         }
+        // Per-turn pool-grow attribution: snapshot the adapter's cumulative
+        // counters once before this turn's first memory/prefix admission
+        // attempt can grow the pool, and preserve that baseline on
+        // `PreparedTurn` across deferred retries so growth triggered on an
+        // earlier attempt is never lost. With performance reporting off this
+        // reads nothing. Every lane that grows through this adapter advances
+        // these counters, so a concurrent lane's grow through it while this
+        // turn is admitted and running is included in the turn's delta; a grow
+        // driven through a different adapter sharing the `LayerKVPool` is not.
+        if (prepared.admitted.params.report_performance || prepared.admitted.params.perf_metrics)
+            && prepared.pool_grow_baseline.is_none()
+        {
+            prepared.pool_grow_baseline = self
+                .inner
+                .paged_adapter()
+                .map(PagedKVCacheAdapter::pool_grow_totals);
+        }
         let mut cell = None;
         if ledger {
             match self.admit_claimed(&mut prepared) {
@@ -10856,6 +10997,7 @@ impl<B: HybridSchedulerBackend> HybridSchedulerState<B> {
             order,
             overtaken,
             fallback_cmd,
+            pool_grow_baseline,
             ..
         } = *prepared;
         // Committed into `self.scheduler`: drop any retained raw-image fallback
@@ -10892,11 +11034,13 @@ impl<B: HybridSchedulerBackend> HybridSchedulerState<B> {
             .saturating_add(restore.as_ref().map_or(0, B::restore_reserved_blocks));
         let is_streaming = response.sink().is_some();
         let generation_stream = Stream::generation();
-        let mut profiler = DecodeProfiler::new_for_request(
+        let report_perf = admitted.params.report_performance || admitted.params.perf_metrics;
+        let mut profiler = DecodeProfiler::new_for_turn(
             self.inner
                 .profiler_label(admitted.plan.is_delta, is_streaming),
             self.inner.family_name(),
             admitted.params.perf_metrics,
+            report_perf,
         );
         profiler.set_prompt_tokens(
             self.inner
@@ -10906,15 +11050,15 @@ impl<B: HybridSchedulerBackend> HybridSchedulerState<B> {
         // On the ledger a request's TTFT runs from its arrival (Splash counts
         // from submission).
         let is_ledger = self.judge_policy() == JudgePolicy::Ledger;
-        let generation_start = (admitted.params.report_performance || admitted.params.perf_metrics)
-            .then(|| {
-                if is_ledger {
-                    enqueued_at
-                } else {
-                    Instant::now()
-                }
-            });
-        let clock_perf_metrics = admitted.params.perf_metrics && is_ledger;
+        let generation_start = report_perf.then(|| {
+            if is_ledger {
+                enqueued_at
+            } else {
+                Instant::now()
+            }
+        });
+        let clock_perf_metrics = report_perf;
+        let prefix_match_source = prefix.prefix_match_source();
         let reuse_cache = admitted.plan.is_delta || admitted.params.reuse_cache;
         let extra_eos_ids = admitted.params.extra_eos_ids.clone();
         #[cfg(any(test, feature = "test-hooks"))]
@@ -10992,7 +11136,9 @@ impl<B: HybridSchedulerBackend> HybridSchedulerState<B> {
             cell,
             draft_lane: None,
             turn_history_pin: admitted.turn_history_pin,
-            clock: TurnClock::with_ttft(ttft, clock_perf_metrics),
+            clock: TurnClock::with_ttft(ttft, clock_perf_metrics)
+                .with_pool_grow_baseline(pool_grow_baseline),
+            prefix_match_source,
             prompt_parts,
             stream_stalled_since: None,
         };
@@ -11357,6 +11503,8 @@ impl<B: HybridSchedulerBackend> HybridSchedulerState<B> {
         turn.block_materialized_blocks = restored.materialized_blocks;
         if let Some(replay) = turn.payload.preemption_replay.as_mut() {
             replay.cached_prefix = turn.num_computed_tokens;
+        } else {
+            turn.payload.prefix_match_source = restored.prefix.prefix_match_source();
         }
         turn.payload.prefix = restored.prefix;
         turn.payload
@@ -12045,6 +12193,7 @@ impl<B: HybridSchedulerBackend> HybridSchedulerState<B> {
             // turn; `abort_paged_turn` would tear down the active peer.
             let _ = self.inner.release_scheduled_cache(turn.seq_id);
             if let Some(error) = turn.payload.failure.take() {
+                self.inner.set_turn_cancel_flag(None);
                 turn.payload.response.send_error(error, cancelled.as_ref());
                 return;
             }
@@ -12055,6 +12204,7 @@ impl<B: HybridSchedulerBackend> HybridSchedulerState<B> {
             if let Err(error) = self.inner.activate_paged_seq(turn.seq_id) {
                 self.inner.release_scheduled_recurrent_for(turn.seq_id);
                 self.inner.release_scheduled_speculation(turn.seq_id);
+                self.inner.set_turn_cancel_flag(None);
                 self.owner_states.remove(&turn.payload.owner_id);
                 self.owner_sequences.remove(&turn.payload.owner_id);
                 turn.payload.response.send_error(error, cancelled.as_ref());
@@ -12071,7 +12221,18 @@ impl<B: HybridSchedulerBackend> HybridSchedulerState<B> {
                 return;
             }
         }
+        let report_perf =
+            turn.payload.params.report_performance || turn.payload.params.perf_metrics;
         let (ttft_parts_ms, decode_gap_causes) = turn.payload.clock.perf_snapshot();
+        let pool_grow = if report_perf {
+            self.inner.paged_adapter().and_then(|adapter| {
+                turn.payload
+                    .clock
+                    .pool_grow_delta(adapter.pool_grow_totals())
+            })
+        } else {
+            None
+        };
         let sink = turn.payload.response.sink();
         let finish = if vacated {
             engine::paged_turn::emit_paged_turn_result::<B>
@@ -12107,6 +12268,8 @@ impl<B: HybridSchedulerBackend> HybridSchedulerState<B> {
                 ),
                 ttft_parts_ms,
                 decode_gap_causes,
+                pool_grow,
+                prefix_match_source: turn.payload.prefix_match_source,
             },
         );
         self.inner.release_scheduled_speculation(turn.seq_id);
@@ -12920,7 +13083,7 @@ impl<B: HybridSchedulerBackend> HybridSchedulerState<B> {
         let scheduler_idle = matches!(&action, Ok(SchedulerAction::Idle));
         let mut may_resume_preempted = true;
         match action {
-            Ok(SchedulerAction::Idle) => self.close_pass(&mut []),
+            Ok(SchedulerAction::Idle) => self.close_pass(&mut [], None),
             Ok(SchedulerAction::Exclusive(Queued {
                 command, arrival, ..
             })) => {
@@ -12995,12 +13158,13 @@ impl<B: HybridSchedulerBackend> HybridSchedulerState<B> {
     fn close_step_pass_impl(&mut self, step: &mut Action<B>) {
         if let SchedulerAction::Stepped {
             completed,
+            preempted,
             prefill_wall_micros,
             ..
         } = step
         {
             self.pass_work.prefill_seconds = *prefill_wall_micros as f64 / 1e6;
-            self.close_pass(completed);
+            self.close_pass(completed, preempted.as_deref_mut().map(|p| &mut p.turn));
         }
     }
 
@@ -13499,12 +13663,66 @@ mod turn_clock_perf_tests {
         let mut ttft = TtftClock::default();
         ttft.hold(0.25, Some(TtftPart::OwnPrefill));
         let mut clock = TurnClock::with_ttft(ttft, false);
+        clock.token_event();
+        let (_parts, _gap) =
+            clock.account_pass(1.0, 0.25, Some(TtftPart::OwnPrefill), 0.8, false, 0, 0);
         clock.record_gap(&Gap {
             seconds: 0.8,
             cause: Some(GapCause::PrefillUnit),
             prefill_seconds: 0.75,
         });
         assert_eq!(clock.perf_snapshot(), (None, None));
+    }
+
+    /// A legacy (non-ledger) turn has no claim and receives no ledger
+    /// release/replan counts, but its perf-enabled clock still accounts TTFT
+    /// parts and attributes a gap to a sibling prefill beside its decode.
+    #[test]
+    fn turn_clock_perf_enabled_legacy_accounts_ttft_parts_and_peer_prefill_gap() {
+        let mut clock = TurnClock::with_ttft(TtftClock::default(), true);
+        clock.token_event();
+        let (parts, gap) =
+            clock.account_pass(1.0, 0.125, Some(TtftPart::OwnPrefill), 0.0, false, 0, 0);
+        let parts = parts.expect("first token TTFT parts");
+        assert!((parts[TtftPart::OwnPrefill as usize] - 0.125).abs() < 1e-9);
+        assert_eq!(gap.and_then(|gap| gap.cause), None);
+
+        // A sibling prefill runs beside this lane; the next token event closes
+        // a gap attributed to it even though this turn has no ledger claim.
+        let (parts, gap) = clock.account_pass(1.5, 0.4, Some(TtftPart::Decode), 0.75, false, 0, 0);
+        assert!(parts.is_none());
+        assert!(gap.is_none());
+        clock.token_event();
+        let (parts, gap) = clock.account_pass(2.0, 0.1, Some(TtftPart::Decode), 0.0, false, 0, 0);
+        assert!(parts.is_none());
+        let gap = gap.expect("completed gap");
+        assert_eq!(gap.cause, Some(GapCause::PrefillUnit));
+        assert!((gap.prefill_seconds - 0.75).abs() < 1e-9);
+
+        let (ttft_parts, gap_causes) = clock.perf_snapshot();
+        let parts = ttft_parts.expect("ttft_parts_ms");
+        assert!((parts.own_prefill - 125.0).abs() < 1e-6);
+        assert!((parts.decode - 0.0).abs() < 1e-6);
+        let causes = gap_causes.expect("decode_gap_causes");
+        assert_eq!(causes.prefill_unit, 1);
+        assert_eq!(causes.claim_wait, 0);
+        assert!((causes.prefill_ms - 750.0).abs() < 1e-6);
+    }
+
+    /// A legacy turn whose gap has no sibling prefill and no ledger claim wait
+    /// is `other`, not a guessed claim wait.
+    #[test]
+    fn turn_clock_perf_legacy_unattributed_gap_is_other() {
+        let mut clock = TurnClock::with_ttft(TtftClock::default(), true);
+        clock.token_event();
+        let _ = clock.account_pass(1.0, 0.0, None, 0.0, false, 0, 0);
+        clock.token_event();
+        let (_, gap) = clock.account_pass(2.0, 0.0, None, 0.0, false, 0, 0);
+        assert_eq!(gap.expect("completed gap").cause, Some(GapCause::Other));
+        let (_, gap_causes) = clock.perf_snapshot();
+        let causes = gap_causes.expect("decode_gap_causes");
+        assert_eq!(causes.other, 1);
+        assert_eq!(causes.claim_wait, 0);
     }
 
     #[test]
@@ -13574,5 +13792,590 @@ mod turn_clock_perf_tests {
         assert_eq!(causes.replan, 1);
         assert_eq!(causes.other, 1);
         assert!((causes.prefill_ms - 1500.0).abs() < 1e-6);
+    }
+
+    /// A perf-enabled turn captures the adapter's pool-grow totals at its
+    /// admission baseline and reports the delta at finish; off, nothing is
+    /// read or reported.
+    #[test]
+    fn turn_clock_pool_grow_delta_is_the_admission_baseline_difference() {
+        let baseline = crate::profiling::PoolGrowStats {
+            count: 1,
+            total_ms: 2.0,
+            drain_ms: 0.5,
+            grow_ms: 1.0,
+            alloc_ms: 0.5,
+            copy_ms: 0.25,
+            sync_ms: 0.25,
+            oom_retries: 1,
+        };
+        let current = crate::profiling::PoolGrowStats {
+            count: 3,
+            total_ms: 7.5,
+            drain_ms: 1.5,
+            grow_ms: 4.0,
+            alloc_ms: 1.5,
+            copy_ms: 0.75,
+            sync_ms: 0.25,
+            oom_retries: 2,
+        };
+        let clock = TurnClock::with_ttft(TtftClock::default(), true)
+            .with_pool_grow_baseline(Some(baseline));
+        let delta = clock
+            .pool_grow_delta(current)
+            .expect("pool grow delta with perf metrics on");
+        assert_eq!(delta.count, 2);
+        for (got, want) in [
+            (delta.total_ms, 5.5),
+            (delta.drain_ms, 1.0),
+            (delta.grow_ms, 3.0),
+            (delta.alloc_ms, 1.0),
+            (delta.copy_ms, 0.5),
+            (delta.sync_ms, 0.0),
+        ] {
+            assert!((got - want).abs() < 1e-9, "{got} != {want}: {delta:?}");
+        }
+        assert_eq!(delta.oom_retries, 1);
+        assert_eq!(
+            clock.pool_grow_delta(baseline).expect("empty delta"),
+            crate::profiling::PoolGrowStats::default()
+        );
+
+        let off = TurnClock::with_ttft(TtftClock::default(), false);
+        assert!(off.pool_grow_delta(current).is_none());
+    }
+
+    struct DummyDecode;
+    impl crate::engine::backend::DecodeStep for DummyDecode {
+        fn forward(&mut self, _input_ids: &MxArray) -> Result<(MxArray, bool)> {
+            unreachable!("DummyDecode is unused in perf unit tests")
+        }
+    }
+
+    #[derive(Clone, Debug)]
+    struct MockPrefix {
+        cached: usize,
+        suffix: usize,
+    }
+
+    impl PagedPrefix for MockPrefix {
+        fn effective_cached_prefix_len(&self) -> usize {
+            self.cached
+        }
+        fn suffix_len(&self) -> usize {
+            self.suffix
+        }
+    }
+
+    struct PerfMockBackend {
+        tokenizer: Arc<crate::tokenizer::Qwen3Tokenizer>,
+        io: Arc<crate::engine::governor::governor::harness::FakeIo>,
+        governor: &'static Governor,
+        can_activate_recurrent: bool,
+        fail_activate_paged_seq: bool,
+        cancel_cleared_count: usize,
+        barrier_advance_secs: f64,
+    }
+
+    impl PerfMockBackend {
+        fn new() -> (
+            Self,
+            Arc<crate::engine::governor::governor::harness::FakeIo>,
+        ) {
+            use crate::engine::governor::governor::harness::{FakeIo, G, host, stats};
+            use crate::engine::governor::host::Pressure;
+            let io = FakeIo::new(stats(0), host(32 * G, Pressure::Normal));
+            let governor: &'static Governor = Box::leak(Box::new(Governor::new(
+                Arc::clone(&io) as Arc<dyn crate::engine::governor::governor::GovernorIo>
+            )));
+            let backend = Self {
+                tokenizer: crate::models::gemma4::dspark_decode::tests::tiny_qwen_tokenizer(),
+                io: Arc::clone(&io),
+                governor,
+                can_activate_recurrent: true,
+                fail_activate_paged_seq: false,
+                cancel_cleared_count: 0,
+                barrier_advance_secs: 0.0,
+            };
+            (backend, io)
+        }
+    }
+
+    impl crate::engine::backend::ChatBackend for PerfMockBackend {
+        type Decode<'a> = DummyDecode;
+
+        fn tokenizer(&self) -> Result<Arc<crate::tokenizer::Qwen3Tokenizer>> {
+            Ok(Arc::clone(&self.tokenizer))
+        }
+        fn family_name(&self) -> &'static str {
+            "perf_mock"
+        }
+        fn session_eos_id(&self, _tok: &crate::tokenizer::Qwen3Tokenizer) -> Result<u32> {
+            Ok(1)
+        }
+        fn cached_token_history(&self) -> &[u32] {
+            &[]
+        }
+        fn reset_caches(&mut self, _scope: ResetScope) -> Result<()> {
+            Ok(())
+        }
+        fn verify_cache_prefix(&self, _tokens: &[u32], _reuse_cache: bool) -> usize {
+            0
+        }
+        fn save_cache_state(&mut self, _args: crate::engine::backend::SaveStateArgs<'_>) {}
+        fn eval_caches(&self) -> Result<()> {
+            Ok(())
+        }
+        fn set_turn_cancel_flag(&mut self, flag: Option<Arc<AtomicBool>>) {
+            if flag.is_none() {
+                self.cancel_cleared_count += 1;
+            }
+        }
+        fn prefill(&mut self, _prompt_tokens: &[u32], _stream: Stream) -> Result<MxArray> {
+            unreachable!("prefill is unused in perf unit tests")
+        }
+        fn begin_decode(
+            &mut self,
+            _turn: &crate::engine::backend::TurnSetup<'_>,
+        ) -> Result<Self::Decode<'_>> {
+            Ok(DummyDecode)
+        }
+    }
+
+    impl PagedBackend for PerfMockBackend {
+        type PagedDecode<'a> = DummyDecode;
+        type PrefixState = MockPrefix;
+
+        fn prime_prefix_state(
+            &mut self,
+            plan: &[u32],
+            _reuse_cache: bool,
+            _block_size: usize,
+            _extra_keys: &[u64],
+            _cache_salt: u64,
+        ) -> Result<Self::PrefixState> {
+            Ok(MockPrefix {
+                cached: 0,
+                suffix: plan.len(),
+            })
+        }
+        fn paged_prefill(
+            &mut self,
+            _suffix_tokens: &[u32],
+            _prefix: &Self::PrefixState,
+            _stream: Stream,
+        ) -> Result<MxArray> {
+            unreachable!("paged_prefill is unused in perf unit tests")
+        }
+        fn begin_paged_decode(&mut self) -> Result<Self::PagedDecode<'_>> {
+            Ok(DummyDecode)
+        }
+        fn finalize_paged_turn(&mut self, _reuse_cache: bool, _cache_salt: u64) {}
+        fn save_paged_history(
+            &mut self,
+            _save_tokens: &[u32],
+            _generated: &[u32],
+            _keep_all: bool,
+            _reuse_cache: bool,
+        ) -> Result<()> {
+            Ok(())
+        }
+        fn abort_paged_turn(&mut self) {}
+    }
+
+    impl HybridSchedulerBackend for PerfMockBackend {
+        type FamilyCommand = std::convert::Infallible;
+        type RestoreTicket = ();
+        type OwnerState = Vec<u32>;
+        type StepExecutor<'a> = HybridStepExecutor<'a, Self>;
+
+        const SCHEDULER_NAME: &'static str = "PerfMock";
+
+        fn paged_adapter(&self) -> Option<&PagedKVCacheAdapter> {
+            None
+        }
+        fn paged_adapter_mut(&mut self) -> Option<&mut PagedKVCacheAdapter> {
+            None
+        }
+        fn memory_governor(&self) -> Option<&'static Governor> {
+            Some(self.governor)
+        }
+        fn scheduler_cache_available(&self) -> bool {
+            true
+        }
+        fn scheduler_block_size(&self) -> Result<u32> {
+            Ok(16)
+        }
+        fn max_position_embeddings(&self) -> i32 {
+            2048
+        }
+        fn can_activate_scheduled_recurrent(&self, _seq_id: SeqId) -> bool {
+            self.can_activate_recurrent
+        }
+        fn activate_paged_seq(&mut self, _seq_id: SeqId) -> Result<()> {
+            if self.fail_activate_paged_seq {
+                Err(Error::from_reason("activate failed"))
+            } else {
+                Ok(())
+            }
+        }
+        fn run_paged_decode_step_batched(&mut self, _rows: &[(SeqId, u32)]) -> Result<MxArray> {
+            unreachable!("run_paged_decode_step_batched is unused in perf unit tests")
+        }
+        fn replace_cached_token_history(&mut self, _history: Vec<u32>) {}
+        fn owner_tokens(state: &Self::OwnerState) -> &[u32] {
+            state
+        }
+        fn capture_owner_state(&mut self, _seq_id: SeqId) -> Self::OwnerState {
+            Vec::new()
+        }
+        fn build_scheduled_prefix(
+            &self,
+            _base: &Self::PrefixState,
+            effective_cached_prefix_len: usize,
+            suffix_len: usize,
+            _full_tokens: Vec<u32>,
+            _first_chunk: bool,
+        ) -> Self::PrefixState {
+            MockPrefix {
+                cached: effective_cached_prefix_len,
+                suffix: suffix_len,
+            }
+        }
+        fn step_executor(&mut self) -> Self::StepExecutor<'_> {
+            HybridStepExecutor::new(self)
+        }
+        fn execute_chat_barrier(
+            &mut self,
+            _command: ChatCmd,
+            _owners: SchedulerOwnerContext<'_, Self::OwnerState>,
+        ) {
+            if self.barrier_advance_secs > 0.0 {
+                self.io.with(|state| state.now += self.barrier_advance_secs);
+            }
+        }
+    }
+
+    fn make_prepared_turn(
+        state: &HybridSchedulerState<PerfMockBackend>,
+        seq_id: SeqId,
+        perf_metrics: bool,
+    ) -> (
+        Box<PreparedTurn>,
+        tokio::sync::oneshot::Receiver<Result<ChatResult>>,
+    ) {
+        use crate::engine::backend::{ChatBackend, ThinkEndResolution};
+        use crate::engine::plan::{DecoderPlan, MediaCapabilities, TurnPlan};
+
+        let config = ChatConfig {
+            max_new_tokens: Some(8),
+            perf_metrics: Some(perf_metrics),
+            ..ChatConfig::default()
+        };
+        let params = state.inner.resolve_params(&config);
+        let thinking = state.inner.thinking_setup(&config);
+        let (reply, rx) = tokio::sync::oneshot::channel();
+        let admitted = engine::session::AdmittedPagedTurn {
+            tokenizer: Arc::clone(&state.inner.tokenizer),
+            eos_id: 1,
+            close: ThinkEndResolution {
+                think_end_id: None,
+                think_end_str: None,
+                thinking_end: Arc::from(Vec::new()),
+                think_end_extra_ids: Vec::new(),
+                think_open_id: None,
+            },
+            config,
+            params,
+            thinking,
+            template_thinking_enabled: false,
+            tokens: vec![2, 3, 4, 5],
+            tokens_identity: None,
+            prefix_breakpoints: Vec::new(),
+            images: Vec::new(),
+            audio: Vec::new(),
+            plan: TurnPlan {
+                is_delta: false,
+                input_media: MediaCapabilities::NONE,
+                context_media: MediaCapabilities::NONE,
+                use_paged_attention: true,
+                decoder: DecoderPlan::Autoregressive,
+            },
+            prompt_parts: None,
+            turn_history_pin: None,
+        };
+        let prepared = Box::new(PreparedTurn {
+            admitted,
+            extra_breaks: Vec::new(),
+            response: ScheduledReply::Sync(reply),
+            cancelled: Arc::new(AtomicBool::new(false)),
+            owner_id: format!("owner-{seq_id}"),
+            seq_id,
+            newly_assigned: true,
+            reservation_blocks: 1,
+            block_size: 16,
+            reservation_state_bytes: 0,
+            requested_tokens: 12,
+            claim: None,
+            resource_wait: ResourceWait::default(),
+            enqueued_at: Instant::now(),
+            ttft: TtftClock::default(),
+            held: false,
+            order: None,
+            overtaken: 0,
+            stored_prefix: std::cell::Cell::new(None),
+            coalesce: None,
+            coalesce_exhausted: false,
+            fallback_cmd: None,
+            pool_grow_baseline: None,
+        });
+        (prepared, rx)
+    }
+
+    fn admit_turn(
+        state: &mut HybridSchedulerState<PerfMockBackend>,
+        seq_id: SeqId,
+        perf_metrics: bool,
+    ) -> (
+        Turn<PerfMockBackend>,
+        tokio::sync::oneshot::Receiver<Result<ChatResult>>,
+    ) {
+        let (prepared, rx) = make_prepared_turn(state, seq_id, perf_metrics);
+        match state.admit_prepared_inner(prepared) {
+            AdmitPreparedOutcome::Admitted(turn) => (*turn, rx),
+            _ => panic!("expected turn to admit"),
+        }
+    }
+
+    #[test]
+    fn close_step_pass_accounts_legacy_preempted_turn_perf_metrics() {
+        let (backend, io) = PerfMockBackend::new();
+        let mut state = HybridSchedulerState::scratch(backend).expect("scheduler");
+        assert_eq!(state.judge_policy(), JudgePolicy::Legacy);
+
+        let (mut turn, _rx) = admit_turn(&mut state, 1, true);
+        let (turn_off, _rx_off) = admit_turn(&mut state, 2, false);
+
+        assert!(!state.has_perf_capture(&[], None));
+        assert!(!state.has_perf_capture(&[], Some(&turn_off)));
+        assert!(state.has_perf_capture(&[], Some(&turn)));
+
+        // Step 1: preempted victim emitted its first token while a sibling
+        // prefilled beside it. `close_step_pass_impl` must account TTFT parts
+        // and close the token event even though the turn left `scheduler`.
+        state.pass_start = 0.0;
+        io.with(|s| s.now = 0.2);
+        state.pass_work.prefill.push(99);
+        turn.payload.clock.token_event();
+        let mut step = SchedulerAction::Stepped {
+            plan: StepPlan {
+                global_step: 1,
+                rows: Vec::new(),
+                contended: false,
+                leader_cut: None,
+                prefill_pass_ms: None,
+            },
+            completed: Vec::new(),
+            preempted: Some(Box::new(PreemptedTurn {
+                turn,
+                blocked: true,
+            })),
+            blocked_alone: None,
+            blocked: Vec::new(),
+            progressed: true,
+            planned: vec![1, 99],
+            prefill_wall_micros: 200_000,
+        };
+        state.close_step_pass_impl(&mut step);
+        let mut turn = match step {
+            SchedulerAction::Stepped {
+                preempted: Some(p), ..
+            } => p.turn,
+            _ => unreachable!(),
+        };
+
+        let (ttft_parts, _) = turn.payload.clock.perf_snapshot();
+        let parts = ttft_parts.expect("ttft_parts_ms");
+        assert!((parts.other_prefill - 200.0).abs() < 1e-6);
+
+        // Step 2: a subsequent pass with a sibling prefill closes a decode gap
+        // starting from step 1's closed token event.
+        state.pass_start = 0.2;
+        io.with(|s| s.now = 1.0);
+        state.pass_work.prefill.push(99);
+        turn.payload.clock.token_event();
+        let mut step2 = SchedulerAction::Stepped {
+            plan: StepPlan {
+                global_step: 2,
+                rows: Vec::new(),
+                contended: false,
+                leader_cut: None,
+                prefill_pass_ms: None,
+            },
+            completed: Vec::new(),
+            preempted: Some(Box::new(PreemptedTurn {
+                turn,
+                blocked: true,
+            })),
+            blocked_alone: None,
+            blocked: Vec::new(),
+            progressed: true,
+            planned: vec![1, 99],
+            prefill_wall_micros: 750_000,
+        };
+        state.close_step_pass_impl(&mut step2);
+        let turn = match step2 {
+            SchedulerAction::Stepped {
+                preempted: Some(p), ..
+            } => p.turn,
+            _ => unreachable!(),
+        };
+
+        let (_, gap_causes) = turn.payload.clock.perf_snapshot();
+        let causes = gap_causes.expect("decode_gap_causes");
+        assert_eq!(causes.prefill_unit, 1);
+        assert!((causes.prefill_ms - 750.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn prepared_turn_preserves_pool_grow_baseline_across_deferred_admission() {
+        let (backend, _io) = PerfMockBackend::new();
+        let mut state = HybridSchedulerState::scratch(backend).expect("scheduler");
+
+        let baseline = crate::profiling::PoolGrowStats {
+            count: 2,
+            total_ms: 4.0,
+            drain_ms: 1.0,
+            grow_ms: 2.0,
+            alloc_ms: 1.0,
+            copy_ms: 0.5,
+            sync_ms: 0.5,
+            oom_retries: 1,
+        };
+        let current = crate::profiling::PoolGrowStats {
+            count: 5,
+            total_ms: 11.5,
+            drain_ms: 2.5,
+            grow_ms: 6.0,
+            alloc_ms: 3.0,
+            copy_ms: 1.5,
+            sync_ms: 1.0,
+            oom_retries: 2,
+        };
+
+        let (mut prepared, _rx) = make_prepared_turn(&state, 1, true);
+        prepared.pool_grow_baseline = Some(baseline);
+
+        // Attempt 1 defers on recurrent-slot pressure: the baseline must stay
+        // attached to `PreparedTurn` instead of being dropped or overwritten.
+        state.inner.can_activate_recurrent = false;
+        let deferred = match state.admit_prepared_inner(prepared) {
+            AdmitPreparedOutcome::Deferred(prepared, Waiting::SlotMemory) => prepared,
+            _ => panic!("expected deferred admission on recurrent-slot wait"),
+        };
+        assert_eq!(deferred.pool_grow_baseline, Some(baseline));
+
+        // Attempt 2 admits the turn and moves the preserved baseline into its
+        // `TurnClock`.
+        state.inner.can_activate_recurrent = true;
+        let turn = match state.admit_prepared_inner(deferred) {
+            AdmitPreparedOutcome::Admitted(turn) => turn,
+            _ => panic!("expected retry admission to succeed"),
+        };
+        let delta = turn
+            .payload
+            .clock
+            .pool_grow_delta(current)
+            .expect("preserved pool grow baseline");
+        assert_eq!(delta.count, 3);
+        assert!((delta.total_ms - 7.5).abs() < 1e-9);
+        assert_eq!(delta.oom_retries, 1);
+    }
+
+    #[test]
+    fn legacy_exclusive_chat_marks_pass_work_decode_for_waiting_perf_turn() {
+        let (mut backend, _io) = PerfMockBackend::new();
+        backend.barrier_advance_secs = 0.25;
+        let mut state = HybridSchedulerState::scratch(backend).expect("scheduler");
+        assert_eq!(state.inner.memory_model(), 0);
+
+        let (waiting, _waiting_rx) = make_prepared_turn(&state, 1, true);
+        state.prepared_waiting = Some(waiting);
+        state.pass_start = 0.0;
+
+        let (reply, _reply_rx) = tokio::sync::oneshot::channel();
+        let cmd = ModelCommand::from_chat(ChatCmd::SessionStart {
+            messages: Vec::new(),
+            config: ChatConfig::default(),
+            reply,
+            cancelled: Arc::new(AtomicBool::new(false)),
+        });
+        assert!(state.run_command(cmd, None, None).is_none());
+
+        let held = state
+            .prepared_waiting
+            .as_ref()
+            .expect("waiting prepared turn")
+            .ttft
+            .held;
+        assert!(
+            (held[TtftPart::Decode as usize] - 0.25).abs() < 1e-9,
+            "legacy exclusive chat must attribute waiting time to Decode: {held:?}"
+        );
+    }
+
+    #[test]
+    fn finish_completed_clears_turn_cancel_flag_on_early_error_returns() {
+        let (backend, _io) = PerfMockBackend::new();
+        let mut state = HybridSchedulerState::scratch(backend).expect("scheduler");
+
+        // Early return 1: vacated turn with recorded failure.
+        let (mut vacated_turn, mut vacated_rx) = admit_turn(&mut state, 1, false);
+        vacated_turn.payload.vacated_stop = true;
+        vacated_turn.payload.failure = Some(Error::from_reason("vacated failure"));
+        state.inner.cancel_cleared_count = 0;
+        state.finish_completed_impl(vacated_turn);
+        assert_eq!(
+            state.inner.cancel_cleared_count, 1,
+            "vacated failure early return must clear turn cancel flag"
+        );
+        assert!(vacated_rx.try_recv().expect("vacated error reply").is_err());
+
+        // Early return 2: `activate_paged_seq` returns `Err`.
+        let (activate_turn, mut activate_rx) = admit_turn(&mut state, 2, false);
+        state.inner.fail_activate_paged_seq = true;
+        state.inner.cancel_cleared_count = 0;
+        state.finish_completed_impl(activate_turn);
+        assert_eq!(
+            state.inner.cancel_cleared_count, 1,
+            "activate_paged_seq error early return must clear turn cancel flag"
+        );
+        assert!(
+            activate_rx
+                .try_recv()
+                .expect("activate error reply")
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn report_performance_without_perf_metrics_enables_turn_clock_and_has_perf_capture() {
+        let (backend, _io) = PerfMockBackend::new();
+        let mut state = HybridSchedulerState::scratch(backend).expect("scheduler");
+        let (mut prepared, _rx) = make_prepared_turn(&state, 1, false);
+        prepared.admitted.params.report_performance = true;
+        prepared.admitted.params.perf_metrics = false;
+        let turn = match state.admit_prepared_inner(prepared) {
+            AdmitPreparedOutcome::Admitted(turn) => *turn,
+            _ => panic!("expected turn to admit"),
+        };
+        assert!(turn.payload.clock.is_perf_enabled());
+        if std::env::var("MLX_PROFILE_DECODE").is_err()
+            && !crate::profiling::is_active()
+            && !tracing::enabled!(target: "mlx_core::inference", tracing::Level::INFO)
+        {
+            assert!(!turn.payload.profiler.is_enabled());
+        }
+        assert!(state.has_perf_capture(&[], Some(&turn)));
     }
 }

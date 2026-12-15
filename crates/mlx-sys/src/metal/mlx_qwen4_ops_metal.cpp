@@ -280,6 +280,8 @@ enum class Qwen4AotKernel : uint8_t {
   // Paged indexer
   PagedIndexerScoreNax,
   PagedIndexerScoreNaxM16,
+  PagedIndexerScoreNaxQres,
+  PagedIndexerScoreNaxM16Qres,
   PagedIndexerScoreSimd,
   PagedIndexerSelectRadix11,
   PagedIndexerSelectRadix11Scores,
@@ -349,6 +351,8 @@ constexpr const char *qwen4_aot_kernel_symbol(Qwen4AotKernel k) {
     case Qwen4AotKernel::LmHeadArgmaxStage2: return "qwen4_lm_head_argmax_stage2";
     case Qwen4AotKernel::PagedIndexerScoreNax: return "qwen4_paged_indexer_score_nax";
     case Qwen4AotKernel::PagedIndexerScoreNaxM16: return "qwen4_paged_indexer_score_nax_m16";
+    case Qwen4AotKernel::PagedIndexerScoreNaxQres: return "qwen4_paged_indexer_score_nax_qres";
+    case Qwen4AotKernel::PagedIndexerScoreNaxM16Qres: return "qwen4_paged_indexer_score_nax_m16_qres";
     case Qwen4AotKernel::PagedIndexerScoreSimd: return "qwen4_paged_indexer_score_simd";
     case Qwen4AotKernel::PagedIndexerSelectRadix11: return "qwen4_paged_indexer_select_radix11";
     case Qwen4AotKernel::PagedIndexerSelectRadix11Scores: return "qwen4_paged_indexer_select_radix11_scores";
@@ -2147,7 +2151,7 @@ struct PagedIndexerParams {
   uint32_t num_inline_tiles;
   uint32_t emit_scores;
   uint32_t num_parts;
-  uint32_t _pad2;
+  uint32_t tile_stride;
   uint32_t tile_spans[16];
 };
 static_assert(sizeof(PagedIndexerParams) == 128, "PagedIndexerParams ABI");
@@ -2243,7 +2247,7 @@ public:
       const PagedIndexerParams params{
           total_rows, num_heads, head_dim, topk, max_blocks,
           max_pages_per_lane, index_rows_per_page, 1u, 0u,
-          scale, num_pages, tg_threads, 0u, emit_flag, 0u, 0u, {}};
+          scale, num_pages, tg_threads, 0u, emit_flag, 0u, 1u, {}};
       enc.set_compute_pipeline_state(select_entry.pipe);
       enc.set_input_array(dummy_scores, 0);
       enc.set_input_array(bound[4], 1);
@@ -2258,20 +2262,38 @@ public:
     }
 
     const bool nax_avail = allow_nax_ && qwen4_nax_hw_enabled(d);
-    const auto &nax_m16_e = nax_avail
-        ? try_get_qwen4_aot_pipe_entry(d, Qwen4AotKernel::PagedIndexerScoreNaxM16)
-        : Qwen4AotPipeEntry{};
-    MTL::ComputePipelineState *score_nax_m16_pipe =
-        (nax_m16_e.pipe && nax_m16_e.max_tg_threads >= 256u) ? nax_m16_e.pipe : nullptr;
-    MTL::ComputePipelineState *score_nax_pipe = score_nax_m16_pipe;
-    if (!score_nax_pipe && nax_avail) {
-      const auto &nax_m8_e =
-          try_get_qwen4_aot_pipe_entry(d, Qwen4AotKernel::PagedIndexerScoreNax);
-      if (nax_m8_e.pipe && nax_m8_e.max_tg_threads >= 256u) {
-        score_nax_pipe = nax_m8_e.pipe;
+    MTL::ComputePipelineState *score_nax_pipe = nullptr;
+    uint32_t nax_chunk_rows = 8u;
+    bool score_nax_has_qres = false;
+    if (nax_avail) {
+      const auto &nax_m16_qres_e =
+          try_get_qwen4_aot_pipe_entry(d, Qwen4AotKernel::PagedIndexerScoreNaxM16Qres);
+      if (nax_m16_qres_e.pipe && nax_m16_qres_e.max_tg_threads >= 256u) {
+        score_nax_pipe = nax_m16_qres_e.pipe;
+        nax_chunk_rows = 16u;
+        score_nax_has_qres = true;
+      } else {
+        const auto &nax_m16_e =
+            try_get_qwen4_aot_pipe_entry(d, Qwen4AotKernel::PagedIndexerScoreNaxM16);
+        if (nax_m16_e.pipe && nax_m16_e.max_tg_threads >= 256u) {
+          score_nax_pipe = nax_m16_e.pipe;
+          nax_chunk_rows = 16u;
+        } else {
+          const auto &nax_m8_qres_e =
+              try_get_qwen4_aot_pipe_entry(d, Qwen4AotKernel::PagedIndexerScoreNaxQres);
+          if (nax_m8_qres_e.pipe && nax_m8_qres_e.max_tg_threads >= 256u) {
+            score_nax_pipe = nax_m8_qres_e.pipe;
+            score_nax_has_qres = true;
+          } else {
+            const auto &nax_m8_e =
+                try_get_qwen4_aot_pipe_entry(d, Qwen4AotKernel::PagedIndexerScoreNax);
+            if (nax_m8_e.pipe && nax_m8_e.max_tg_threads >= 256u) {
+              score_nax_pipe = nax_m8_e.pipe;
+            }
+          }
+        }
       }
     }
-    const uint32_t nax_chunk_rows = (score_nax_m16_pipe != nullptr) ? 16u : 8u;
     auto *score_simd_pipe =
         get_qwen4_aot_pipe_entry(d, Qwen4AotKernel::PagedIndexerScoreSimd).pipe;
 
@@ -2384,7 +2406,7 @@ public:
           max_pages_per_lane, index_rows_per_page, tile_score_stride, r0,
           scale, num_pages, tg_threads,
           (use_nax && use_inline) ? static_cast<uint32_t>(inline_tiles_.size()) : 0u,
-          emit_flag, 0u, 0u, {}};
+          emit_flag, 0u, 1u, {}};
       if (use_nax && use_inline) {
         for (size_t i = 0; i < inline_tiles_.size(); ++i) {
           params.tile_spans[i] = inline_tiles_[i];
@@ -2397,6 +2419,28 @@ public:
             ? (use_inline ? static_cast<uint32_t>(inline_tiles_.size())
                           : ((tile_rows + nax_chunk_rows - 1u) / nax_chunk_rows))
             : tile_rows;
+        // Persistent q-resident score path: spans of <= 8 rows keep Q
+        // resident in the threadgroup and walk a contiguous range of
+        // 32-block K tiles. Four tiles per TG amortizes the one-time Q load
+        // and K prefetch without starving the scheduler (at least 2 TGs per
+        // core); smaller contexts stay one tile per TG, and >8-row spans keep
+        // the one-tile-per-TG grid.
+        uint32_t score_grid_y = tile_block_groups;
+        if (use_nax) {
+          if (score_nax_has_qres) {
+            const bool q_resident_rows =
+                use_inline ? (max_span_len_ <= 8u) : (tile_rows <= 8u);
+            if (q_resident_rows && tile_block_groups > 1u) {
+              const uint32_t min_y = std::max<uint32_t>(
+                  1u, (2u * cores + grid_q - 1u) / grid_q);
+              const uint32_t quarter = (tile_block_groups + 3u) / 4u;
+              if (quarter >= min_y) {
+                score_grid_y = quarter;
+              }
+            }
+          }
+          params.tile_stride = score_grid_y;
+        }
         enc.set_compute_pipeline_state(use_nax ? score_nax_pipe : score_simd_pipe);
         enc.set_input_array(bound[0], 0);
         bind_paged_qsa_pool_plane(enc, bound[1], inputs[1], 1); // zero-charge paged plane
@@ -2406,7 +2450,7 @@ public:
         enc.set_output_array(scores, 5);
         enc.set_bytes(params, 6);
         // Q-in-X / K-in-Y grid shares the same K block slice across adjacent X TGs.
-        enc.dispatch_threadgroups(MTL::Size(grid_q, tile_block_groups, 1u),
+        enc.dispatch_threadgroups(MTL::Size(grid_q, score_grid_y, 1u),
                                   MTL::Size(256u, 1u, 1u));
       }
 
@@ -4134,13 +4178,20 @@ static bool build_paged_indexer_select(
   }
 
   const bool allow_nax = !mlx::core::qwen4_precision::nax_disabled();
-  const auto &score_nax_m16_entry = (allow_nax && qwen4_nax_hw_enabled(dev))
-      ? try_get_qwen4_aot_pipe_entry(dev, Qwen4AotKernel::PagedIndexerScoreNaxM16)
-      : Qwen4AotPipeEntry{};
-  const int chunk_rows =
-      (score_nax_m16_entry.pipe && score_nax_m16_entry.max_tg_threads >= 256u)
-          ? 16
-          : 8;
+  const bool nax_hw = allow_nax && qwen4_nax_hw_enabled(dev);
+  bool has_nax_m16 = false;
+  if (nax_hw) {
+    const auto &qres_e =
+        try_get_qwen4_aot_pipe_entry(dev, Qwen4AotKernel::PagedIndexerScoreNaxM16Qres);
+    if (qres_e.pipe && qres_e.max_tg_threads >= 256u) {
+      has_nax_m16 = true;
+    } else {
+      const auto &legacy_e =
+          try_get_qwen4_aot_pipe_entry(dev, Qwen4AotKernel::PagedIndexerScoreNaxM16);
+      has_nax_m16 = (legacy_e.pipe && legacy_e.max_tg_threads >= 256u);
+    }
+  }
+  const int chunk_rows = has_nax_m16 ? 16 : 8;
 
   std::vector<uint32_t> inline_tiles;
   uint32_t max_span_len = 0u;

@@ -17,6 +17,7 @@
 //! is an end of the new prompt.
 
 use std::collections::{HashMap, HashSet};
+use std::time::{Duration, Instant};
 
 use super::decoder::GroupLimit;
 use crate::array::MxArray;
@@ -31,6 +32,10 @@ pub const CHECKPOINT_INTERVAL: usize = 4096;
 
 /// Rows of one KV page: a state sits on a whole block.
 pub const BLOCK_ROWS: usize = 32;
+
+/// Seconds after the last open turn closes before inactive prefix data is
+/// demoted to the model's SSD tier.
+const IDLE_DEMOTE_DELAY: Duration = Duration::from_secs(30);
 
 /// Cached GDN recurrent matrix for one linear layer: per-32 symmetric INT8
 /// codes + BF16 scales (Splash StateCodec, 3.765x smaller), or FP32 fallback
@@ -523,6 +528,17 @@ pub(super) struct PassPlan {
     pub(super) single_pass_ckpt: bool,
 }
 
+/// The states an idle sweep releases and the hot KV chain hashes that must
+/// stay because a state with a RAM copy (or any media prefix) still needs
+/// them. `durable` entries lose only their RAM copy; `checkpoints` are
+/// disposable states whose prefix an intact durable state already covers, so
+/// they are retired outright.
+pub(super) struct IdleDemotionPlan {
+    pub(super) durable: Vec<EntryId>,
+    pub(super) checkpoints: Vec<EntryId>,
+    pub(super) keep: HashSet<u64>,
+}
+
 /// What the store published, refused and dropped since load. A refusal
 /// counts one point (or one read-back from disk for room and live); a skip
 /// counts one turn.
@@ -552,6 +568,20 @@ pub struct Counters {
     pub missed_replay: u64,
     pub dropped_kv: u64,
     pub dropped_memory: u64,
+    /// States `prune` found stale: their grid no longer matched or a block of
+    /// their cached KV chain was gone. Counted whether the state was dropped
+    /// or kept disk-only.
+    pub stale_kv: u64,
+    /// RAM copies of stored states dropped or removed for any reason,
+    /// including memory-pressure releases and command resets. Nondurable
+    /// removals also count in `dropped_kv`/`dropped_memory`.
+    pub ram_dropped: u64,
+    /// Attempts to stage a durable state back from disk that did not finish
+    /// in the caller's wait window (the state stays on disk and the lookup
+    /// falls back to an older RAM prefix), and attempts that failed and
+    /// removed the state from the store.
+    pub disk_read_busy: u64,
+    pub disk_read_failed: u64,
 }
 
 /// The running turn's pass ends and points (Splash `Request::stateBoundaries`,
@@ -915,12 +945,17 @@ pub struct States {
     /// - When `removal_epoch`, allocator, or `grid` changes, re-verify every
     ///   RAM entry.
     last_pruned: Option<(usize, u64, u64, usize)>,
+    /// When all open turns closed and none opened since. The idle demotion
+    /// delay starts here and a new turn clears it.
+    idle_since: Option<Instant>,
     #[cfg(any(test, feature = "test-hooks"))]
     pub min_anchor_tokens: usize,
     #[cfg(any(test, feature = "test-hooks"))]
     pub room_override: Option<u64>,
     #[cfg(any(test, feature = "test-hooks"))]
     pub prune_checked_entries: u64,
+    #[cfg(any(test, feature = "test-hooks"))]
+    pub idle_demote_delay_override: Option<Duration>,
 }
 
 impl States {
@@ -941,12 +976,15 @@ impl States {
             probe_generation: 0,
             probed_text_chains: std::cell::RefCell::new(Vec::new()),
             last_pruned: None,
+            idle_since: None,
             #[cfg(any(test, feature = "test-hooks"))]
             min_anchor_tokens: crate::tools::inkling::MIN_STRUCTURAL_PREFIX_BREAKPOINT_TOKENS,
             #[cfg(any(test, feature = "test-hooks"))]
             room_override: None,
             #[cfg(any(test, feature = "test-hooks"))]
             prune_checked_entries: 0,
+            #[cfg(any(test, feature = "test-hooks"))]
+            idle_demote_delay_override: None,
         }
     }
 
@@ -986,10 +1024,126 @@ impl States {
         self.store.bytes().state_bytes
     }
 
+    /// A turn opened (or is opening): the all-turns-closed idle window ends.
+    pub(super) fn note_turn_open(&mut self) {
+        self.idle_since = None;
+    }
+
+    /// All open turns closed: start (or keep) the idle window and return the
+    /// instant the inactive prefix demotion is due.
+    pub(super) fn note_turns_closed(&mut self, now: Instant) -> Instant {
+        let delay = self.idle_demote_delay();
+        let since = *self.idle_since.get_or_insert(now);
+        since.checked_add(delay).unwrap_or(now)
+    }
+
+    pub(super) fn idle_since(&self) -> Option<Instant> {
+        self.idle_since
+    }
+
+    /// Cancel the idle window after a demotion sweep or a reset.
+    pub(super) fn clear_idle(&mut self) {
+        self.idle_since = None;
+    }
+
+    /// Delay from all-turns-closed to the idle prefix demotion. Tests may
+    /// override it to sweep immediately.
+    pub(super) fn idle_demote_delay(&self) -> Duration {
+        #[cfg(any(test, feature = "test-hooks"))]
+        if let Some(delay) = self.idle_demote_delay_override {
+            return delay;
+        }
+        IDLE_DEMOTE_DELAY
+    }
+
+    /// Choose the inactive text states an idle sweep may release. A state is
+    /// demoted only when it is not in use and its whole KV chain (and, with
+    /// the MTP head, its draft segments) is already intact on the SSD tier.
+    /// Disposable checkpoints are retired only when a deeper intact text
+    /// state covers their prefix, so the conversation itself stays
+    /// restorable. Media states and every state that keeps a RAM copy keep
+    /// their hot KV chain blocks.
+    pub(super) fn plan_idle_demotion(
+        &self,
+        ssd_intact: &impl Fn(&Entry<Cell>) -> bool,
+    ) -> IdleDemotionPlan {
+        let is_media = |entry: &Entry<Cell>| {
+            entry.ram().is_some_and(Cell::is_media) || is_media_extra_keys(entry.extra_keys())
+        };
+        let intact_entries: Vec<(EntryId, usize, u64, Vec<u64>)> = self
+            .store
+            .entries()
+            .filter(|entry| !is_media(entry) && ssd_intact(entry))
+            .map(|entry| {
+                (
+                    entry.id(),
+                    entry.depth(),
+                    entry.salt(),
+                    entry.chain().to_vec(),
+                )
+            })
+            .collect();
+        let intact: HashSet<EntryId> = intact_entries.iter().map(|entry| entry.0).collect();
+        let mut durable = Vec::new();
+        let mut checkpoints = Vec::new();
+        for entry in self.store.entries() {
+            if entry.ram().is_none() || self.store.in_use(entry.mark()) || is_media(entry) {
+                continue;
+            }
+            let id = entry.id();
+            if intact.contains(&id) {
+                durable.push(id);
+            } else if entry.checkpoint()
+                && entry.disk().is_none()
+                && intact_entries.iter().any(|(_, depth, salt, chain)| {
+                    *depth > entry.depth()
+                        && *salt == entry.salt()
+                        && chain.len() >= entry.chain().len()
+                        && chain[..entry.chain().len()] == entry.chain()[..]
+                })
+            {
+                checkpoints.push(id);
+            }
+        }
+        let demoted: HashSet<EntryId> = durable.iter().chain(checkpoints.iter()).copied().collect();
+        let mut keep = HashSet::new();
+        for entry in self.store.entries() {
+            let media = is_media(entry);
+            if (entry.ram().is_some() && !demoted.contains(&entry.id())) || media {
+                keep.extend(entry.chain().iter().copied());
+            }
+        }
+        IdleDemotionPlan {
+            durable,
+            checkpoints,
+            keep,
+        }
+    }
+
+    /// Retire a disposable checkpoint whose prefix a deeper intact state
+    /// covers. Only the RAM copy goes; such a checkpoint is never persisted.
+    pub(super) fn retire_checkpoint(&mut self, id: EntryId) -> bool {
+        let Some(entry) = self.store.get(id) else {
+            return false;
+        };
+        if !entry.checkpoint() || entry.ram().is_none() || entry.disk().is_some() {
+            return false;
+        }
+        if !self.store.remove(id) {
+            return false;
+        }
+        self.counters.retired = self.counters.retired.saturating_add(1);
+        self.counters.dropped_memory = self.counters.dropped_memory.saturating_add(1);
+        self.counters.ram_dropped = self.counters.ram_dropped.saturating_add(1);
+        self.bump_probe_generation();
+        true
+    }
+
     /// A command reset: every turn ends; a state whose whole chain is on
     /// disk keeps its disk copy alone when `keep_durable`, every other one
     /// goes.
     pub fn reset(&mut self, keep_durable: bool) {
+        self.idle_since = None;
         self.last_pruned = None;
         self.probed_text_chains.borrow_mut().clear();
         self.decode_tracks.clear();
@@ -998,7 +1152,13 @@ impl States {
             self.end_turn(seq);
         }
         if !keep_durable {
+            let had_ram = self
+                .store
+                .entries()
+                .filter(|entry| entry.ram().is_some())
+                .count();
             self.store.clear();
+            self.counters.ram_dropped = self.counters.ram_dropped.saturating_add(had_ram as u64);
             self.bump_probe_generation();
             return;
         }
@@ -1009,12 +1169,17 @@ impl States {
             .collect();
         let mut changed = false;
         for (id, kept) in entries {
+            let had_ram = self.store.get(id).is_some_and(|e| e.ram().is_some());
             if kept {
-                if self.store.get(id).is_some_and(|e| e.ram().is_some()) {
+                if had_ram {
                     self.store.drop_ram(id);
+                    self.counters.ram_dropped = self.counters.ram_dropped.saturating_add(1);
                     changed = true;
                 }
             } else if self.store.remove(id) {
+                if had_ram {
+                    self.counters.ram_dropped = self.counters.ram_dropped.saturating_add(1);
+                }
                 changed = true;
             }
         }
@@ -1075,11 +1240,14 @@ impl States {
         };
         let mut changed = false;
         for (id, kept) in stale {
+            self.counters.stale_kv = self.counters.stale_kv.saturating_add(1);
             if kept {
                 self.store.drop_ram(id);
+                self.counters.ram_dropped = self.counters.ram_dropped.saturating_add(1);
                 changed = true;
             } else if self.store.remove(id) {
                 self.counters.dropped_kv += 1;
+                self.counters.ram_dropped = self.counters.ram_dropped.saturating_add(1);
                 changed = true;
             }
         }
@@ -1863,9 +2031,13 @@ pub(super) fn release(
     if store.get(id).is_some_and(durable) {
         let had_ram = store.get(id).is_some_and(|entry| entry.ram().is_some());
         store.drop_ram(id);
+        if had_ram {
+            counters.ram_dropped = counters.ram_dropped.saturating_add(1);
+        }
         had_ram
     } else if store.remove(id) {
         counters.dropped_memory += 1;
+        counters.ram_dropped = counters.ram_dropped.saturating_add(1);
         true
     } else {
         false
@@ -2096,5 +2268,75 @@ mod tests {
         assert_eq!(v_durable_media, Some(media_oldest));
         assert_eq!(calls.get(), 1);
         assert_ne!(media_newest, media_oldest);
+    }
+
+    #[test]
+    fn idle_demotion_retires_only_covered_checkpoints_and_keeps_media() {
+        use crate::disk_tier::store::StateClass;
+
+        let mut states = States::with_user_open(Vec::new(), Vec::new());
+        let shallow: Vec<u32> = (0..BLOCK_ROWS as u32).map(|i| 100 + i).collect();
+        let deep: Vec<u32> = (0..2 * BLOCK_ROWS as u32).map(|i| 100 + i).collect();
+        let checkpoint = states
+            .store
+            .insert(
+                Lineage::text(&shallow, 0),
+                dummy_cell(false),
+                StateClass::Checkpoint,
+            )
+            .unwrap()
+            .id;
+        let replay = states
+            .store
+            .insert(
+                Lineage::text(&deep, 0),
+                dummy_cell(false),
+                StateClass::Ordinary,
+            )
+            .unwrap()
+            .id;
+        let other: Vec<u32> = (0..BLOCK_ROWS as u32).map(|i| 700 + i).collect();
+        let uncovered = states
+            .store
+            .insert(
+                Lineage::text(&other, 0),
+                dummy_cell(false),
+                StateClass::Checkpoint,
+            )
+            .unwrap()
+            .id;
+        let media = insert_dummy(&mut states, 9, StateClass::Ordinary, true);
+
+        // The SSD check is true for the replay state and deliberately true
+        // for the media state too: media stays regardless of durability.
+        let intacts = |entry: &Entry<Cell>| entry.id() == replay || entry.id() == media;
+        let plan = states.plan_idle_demotion(&intacts);
+        assert_eq!(plan.durable, vec![replay]);
+        assert_eq!(plan.checkpoints, vec![checkpoint]);
+        let media_chain = states.store.get(media).unwrap().chain().to_vec();
+        let replay_chain = states.store.get(replay).unwrap().chain().to_vec();
+        let checkpoint_chain = states.store.get(checkpoint).unwrap().chain().to_vec();
+        let uncovered_chain = states.store.get(uncovered).unwrap().chain().to_vec();
+        assert!(media_chain.iter().all(|hash| plan.keep.contains(hash)));
+        assert!(
+            uncovered_chain.iter().all(|hash| plan.keep.contains(hash)),
+            "an uncovered checkpoint stays RAM-resident with its chain"
+        );
+        assert!(replay_chain.iter().all(|hash| !plan.keep.contains(hash)));
+        assert!(
+            checkpoint_chain
+                .iter()
+                .all(|hash| !plan.keep.contains(hash))
+        );
+
+        // A state used by a live turn is never demoted; the checkpoint is
+        // still covered by that deeper intact SSD state.
+        let mark = states.store.get(replay).unwrap().mark();
+        states.store.use_state(mark);
+        let plan = states.plan_idle_demotion(&intacts);
+        assert!(plan.durable.is_empty());
+        assert_eq!(plan.checkpoints, vec![checkpoint]);
+        let kept: Vec<u64> = states.store.get(replay).unwrap().chain().to_vec();
+        assert!(kept.iter().all(|hash| plan.keep.contains(hash)));
     }
 }

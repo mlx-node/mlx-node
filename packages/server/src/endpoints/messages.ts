@@ -1199,7 +1199,11 @@ async function runSessionNonStreaming(
   // session still holds the previous turn's); the native reset waits for
   // the preflight so a context-overflow 400 leaves the native cache alone.
   await resetPreservingNativeCacheForWarmReuse(session);
+  const preflightStartedAt = Date.now();
   const constrainedConfig = await session.preflightContextCapacity(messages, config);
+  const preflightMs = Math.max(0, Date.now() - preflightStartedAt);
+  const turnMeta = (config as TracedChatConfig).turnMeta;
+  if (turnMeta !== undefined) turnMeta.preflightMs = preflightMs;
   if (resetNativeCache) {
     await session.reset();
   }
@@ -1265,7 +1269,11 @@ async function runSessionStreaming(
   // `runSessionNonStreaming`. The preflight runs before any SSE byte, so a
   // context overflow is a clean HTTP 400 that leaves the native cache alone.
   await resetPreservingNativeCacheForWarmReuse(session);
+  const preflightStartedAt = Date.now();
   const constrainedConfig = await session.preflightContextCapacity(messages, config);
+  const preflightMs = Math.max(0, Date.now() - preflightStartedAt);
+  const turnMeta = (config as TracedChatConfig).turnMeta;
+  if (turnMeta !== undefined) turnMeta.preflightMs = preflightMs;
   if (resetNativeCache) {
     await session.reset();
   }
@@ -1747,6 +1755,7 @@ export async function handleCreateMessage(
             loadWaitMs: serverLoadWaitMs,
             resolveMs: serverModelResolveMs,
             preDispatchMs: serverTiming.server_pre_inference_ms,
+            handlerStartedAt,
             ...(thinking.from === undefined ? {} : { thinkingBudgetFrom: thinking.from }),
           };
           // Hot-swap race guard. `ModelRegistry.register()` is not coordinated with

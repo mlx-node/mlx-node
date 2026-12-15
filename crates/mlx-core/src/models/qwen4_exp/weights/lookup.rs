@@ -2568,7 +2568,8 @@ impl Store {
                 super::super::memory::check_active_memory_budget(
                     limit,
                     crate::array::memory::anonymous_active_memory,
-                    crate::array::memory::clear_cache,
+                    crate::array::memory::cache_memory_bytes,
+                    crate::array::memory::trim_cache,
                     std::thread::sleep,
                 )?;
             }

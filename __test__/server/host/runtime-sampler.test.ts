@@ -13,9 +13,12 @@ vi.mock('@mlx-node/core', () => ({
 
 import {
   EDGE_COALESCE_MS,
+  getActiveRuntimeProcKey,
+  getActiveRuntimeStartedAt,
   GOV_BUSY_MS,
   GOV_COUNTER_DEBOUNCE_MS,
   LIVE_DEAD_AFTER_MS,
+  reserveRuntimeStartedAt,
   SAMPLE_BUSY_MS,
   SAMPLE_IDLE_MS,
   shouldSnapshotScheduler,
@@ -2058,5 +2061,225 @@ describe('runtime sampler', () => {
     expect(measuredSample.physFootprint).toBe(128_000_000);
     expect(measuredSample.peakPhysFootprint).toBe(128_000_000);
     expect(measuredSample.diskReadBytes).toBe(0);
+  });
+
+  it('stamps gitSha, allowlisted envFlags (dropping secrets/paths/filenames), startedAt override, and host VM + thermal sample fields from hostRuntimeStats', async () => {
+    const customStartedAt = T0 - 12_345;
+    const hostStatsSpy = vi.fn(() => ({
+      hostAvailableBytes: 28_000_000_000,
+      hostWiredBytes: 16_000_000_000,
+      hostCompressorBytes: 2_000_000_000,
+      thermalState: 'serious',
+      lowPowerMode: true,
+    }));
+    const binding = fakeBinding();
+    binding.state.live = 1;
+    sampler = startRuntimeSampler({
+      registry: { listResidentModels: () => [binding.entry] },
+      health: () => ({ status: 'ok' }),
+      models: () => [],
+      startedAt: customStartedAt,
+      env: {
+        MLX_QWEN4_KV_FORMAT: 'INT8',
+        MLX_QWEN4_PREFILL_CHUNK: '4096',
+        MLX_QWEN4_MAX_LANES: '8',
+        MLX_QWEN4_PAGED: 'true',
+        MLX_MTP_ADAPTIVE_DEPTH_MODE: 'ev',
+        MLX_UNLISTED_KEY: '1',
+        MLX_SERVER_AUTH_TOKEN: 'secret-api-token-xyz',
+        MLX_LOG_DIR: '/Users/alice/private-logs',
+        MLX_QWEN4_TREE: 'review-marker.txt',
+        MLX_SCHED_MAX_NUM_SEQS: 'review-marker.txt',
+      },
+      host: {
+        kind: 'serve',
+        port: 8080,
+        persistPagedCache: true,
+        coldCapture: null,
+        cacheDir: null,
+      },
+      dir,
+      memory: () => ({ activeBytes: 100, peakBytes: 200, cacheBytes: 50 }),
+      runtimeCapabilities: () => ({
+        backend: 'metal',
+        gpuName: 'Apple M4 Max',
+        gitSha: 'a1b2c3d4e5f6',
+      }),
+      processMemory: () => ({
+        physFootprint: 4_000_000_000,
+        peakPhysFootprint: 5_000_000_000,
+      }),
+      hostRuntimeStats: hostStatsSpy,
+      wiredLimit: () => 1000,
+      isAlive: () => true,
+      loadProgress: () => null,
+      pipelineStats: () => null,
+      work: ledger,
+    });
+    await flushIo();
+    // Startup tick wrote one sample -> 1 hostRuntimeStats() call.
+    expect(hostStatsSpy).toHaveBeenCalledTimes(1);
+    const live = readLive();
+    expect(live.startedAt).toBe(customStartedAt);
+
+    // 1s busy heartbeat ticks between 5s samples must NOT call hostRuntimeStats().
+    await vi.advanceTimersByTimeAsync(3_000);
+    expect(hostStatsSpy).toHaveBeenCalledTimes(1);
+
+    // At the 5s busy sample boundary, writeSample() reads hostRuntimeStats() once more.
+    await vi.advanceTimersByTimeAsync(2_000);
+    expect(hostStatsSpy).toHaveBeenCalledTimes(2);
+
+    await sampler.stop();
+    sampler = null;
+    // Final sample on stop -> 3 calls total.
+    expect(hostStatsSpy).toHaveBeenCalledTimes(3);
+
+    const seriesFile = join(dir, `2026-07-21-${process.pid}.jsonl`);
+    const raw = readFileSync(seriesFile, 'utf8');
+    expect(raw).not.toContain('secret-api-token-xyz');
+    expect(raw).not.toContain('/Users/alice/private-logs');
+    expect(raw).not.toContain('review-marker.txt');
+    expect(raw).not.toContain('MLX_UNLISTED_KEY');
+
+    const persisted = raw
+      .trim()
+      .split('\n')
+      .map((line) => JSON.parse(line) as RuntimeTraceRecord);
+    const procRec = persisted.find((r) => r.k === 'proc');
+    expect(procRec).toMatchObject({
+      k: 'proc',
+      startedAt: customStartedAt,
+      gitSha: 'a1b2c3d4e5f6',
+      envFlags: {
+        MLX_MTP_ADAPTIVE_DEPTH_MODE: 'ev',
+        MLX_QWEN4_KV_FORMAT: 'int8',
+        MLX_QWEN4_MAX_LANES: 8,
+        MLX_QWEN4_PAGED: true,
+        MLX_QWEN4_PREFILL_CHUNK: 4096,
+      },
+    });
+    const sampleRec = persisted.find((r): r is RuntimeSampleRecord => r.k === 'sample');
+    expect(sampleRec).toMatchObject({
+      k: 'sample',
+      startedAt: customStartedAt,
+      hostAvailableBytes: 28_000_000_000,
+      hostWiredBytes: 16_000_000_000,
+      hostCompressorBytes: 2_000_000_000,
+      thermalState: 'serious',
+      lowPowerMode: true,
+    });
+    const exitRec = persisted.find((r) => r.k === 'exit');
+    expect(exitRec).toMatchObject({ k: 'exit', startedAt: customStartedAt });
+  });
+
+  it('drops invalid thermalState / host VM counts on sample records, handles hostRuntimeStats errors, and keeps host VM counts when physFootprint is 0', async () => {
+    const records = start([], {
+      processMemory: () => ({
+        physFootprint: 0,
+        peakPhysFootprint: 0,
+        diskReadBytes: 0,
+      }),
+      hostRuntimeStats: () => ({
+        hostAvailableBytes: 10_000_000_000,
+        hostWiredBytes: -5,
+        hostCompressorBytes: 12.5,
+        thermalState: 'overheating',
+        lowPowerMode: false,
+      }),
+    });
+    await landed();
+    const first = samples(records)[0]!;
+    expect('physFootprint' in first).toBe(false);
+    expect('diskReadBytes' in first).toBe(false);
+    expect(first.hostAvailableBytes).toBe(10_000_000_000);
+    expect('hostWiredBytes' in first).toBe(false);
+    expect('hostCompressorBytes' in first).toBe(false);
+    expect('thermalState' in first).toBe(false);
+    expect(first.lowPowerMode).toBe(false);
+
+    await sampler!.stop();
+    sampler = null;
+
+    // A throwing hostRuntimeStats reader is caught cleanly without dropping the sample.
+    const errRecords = start([], {
+      processMemory: () => null,
+      hostRuntimeStats: () => {
+        throw new Error('host stats unavailable');
+      },
+    });
+    await landed();
+    const fallbackSample = samples(errRecords)[0]!;
+    expect(fallbackSample.k).toBe('sample');
+    expect('hostAvailableBytes' in fallbackSample).toBe(false);
+    expect('thermalState' in fallbackSample).toBe(false);
+  });
+
+  it('shares the active singleton sampler startedAt and procKey across concurrent hosts until stop', async () => {
+    expect(getActiveRuntimeStartedAt()).toBeUndefined();
+    expect(getActiveRuntimeProcKey()).toBeUndefined();
+
+    const firstStartedAt = T0 - 5_000;
+    start([], { startedAt: firstStartedAt });
+    await landed();
+    expect(getActiveRuntimeStartedAt()).toBe(firstStartedAt);
+    expect(getActiveRuntimeProcKey()).toBe(`${firstStartedAt}-${process.pid}`);
+
+    // A second host starting in the same process gets an inert sampler and must observe the first sampler's startedAt/procKey.
+    const second = startRuntimeSampler({
+      registry: { listResidentModels: () => [] },
+      health: () => ({ status: 'ok' }),
+      models: () => [],
+      startedAt: T0 + 9_000,
+      host: {
+        kind: 'embedded',
+        port: 9090,
+        persistPagedCache: false,
+        coldCapture: null,
+        cacheDir: null,
+      },
+      dir,
+    });
+    expect(getActiveRuntimeStartedAt()).toBe(firstStartedAt);
+    expect(getActiveRuntimeProcKey()).toBe(`${firstStartedAt}-${process.pid}`);
+
+    // Stopping the inert second handle leaves the active sampler and its procKey intact.
+    await second.stop();
+    expect(getActiveRuntimeStartedAt()).toBe(firstStartedAt);
+    expect(getActiveRuntimeProcKey()).toBe(`${firstStartedAt}-${process.pid}`);
+
+    // Stopping the active sampler clears the shared active startedAt / procKey.
+    await sampler!.stop();
+    sampler = null;
+    expect(getActiveRuntimeStartedAt()).toBeUndefined();
+    expect(getActiveRuntimeProcKey()).toBeUndefined();
+  });
+
+  it('synchronously shares a reserved startedAt and procKey across overlapping callers before startRuntimeSampler', async () => {
+    expect(getActiveRuntimeStartedAt()).toBeUndefined();
+    const firstReserved = reserveRuntimeStartedAt(() => T0 + 1_111);
+    const secondReserved = reserveRuntimeStartedAt(() => T0 + 9_999);
+    expect(firstReserved).toBe(T0 + 1_111);
+    expect(secondReserved).toBe(firstReserved);
+    expect(`${firstReserved}-${process.pid}`).toBe(`${secondReserved}-${process.pid}`);
+
+    // Starting the sampler without an explicit startedAt adopts the reserved timestamp.
+    const records = start([], {});
+    await landed();
+    expect(getActiveRuntimeStartedAt()).toBe(firstReserved);
+    expect(getActiveRuntimeProcKey()).toBe(`${firstReserved}-${process.pid}`);
+    expect(reserveRuntimeStartedAt(() => T0 + 50_000)).toBe(firstReserved);
+    expect(samples(records)[0]?.startedAt).toBe(firstReserved);
+
+    // Stopping the active sampler clears the process reservation so the next lifecycle reserves fresh.
+    await sampler!.stop();
+    sampler = null;
+    const nextReserved = reserveRuntimeStartedAt(() => T0 + 60_000);
+    expect(nextReserved).toBe(T0 + 60_000);
+    start([], {});
+    await landed();
+    expect(getActiveRuntimeStartedAt()).toBe(T0 + 60_000);
+    await sampler!.stop();
+    sampler = null;
   });
 });

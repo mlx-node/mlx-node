@@ -158,7 +158,9 @@ pub use cache::{
     map_expanded_image_token_positions,
 };
 pub(crate) use finalize::*;
-pub use governor::status::{MemoryGovernorStatus, memory_governor_status};
+pub use governor::status::{
+    MemoryGovernorStatus, TurnGovernorCounters, memory_governor_counters, memory_governor_status,
+};
 pub(crate) use params::*;
 #[cfg(feature = "test-hooks")]
 #[doc(hidden)]

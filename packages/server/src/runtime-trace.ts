@@ -23,6 +23,206 @@ export const HOST_KINDS: readonly HostKind[] = ['serve', 'launch', 'desktop', 'e
 export type RuntimeHealth = 'ok' | 'loading' | 'degraded' | 'error';
 export type HostFormFactor = 'laptop' | 'desktop';
 export type RuntimeCapability = 'chat' | 'audio' | 'rerank' | 'decision';
+export type ThermalState = 'nominal' | 'fair' | 'serious' | 'critical';
+export const THERMAL_STATES: readonly ThermalState[] = ['nominal', 'fair', 'serious', 'critical'];
+
+export type EnvFlagSpec = 'boolean' | 'number' | 'presence' | 'zero_off' | readonly string[];
+
+/**
+ * Strict per-key typed schema of performance-tuning `MLX_*` env vars persisted on
+ * {@link RuntimeProcRecord.envFlags}. Never includes paths, auth tokens, URLs, or
+ * arbitrary user text.
+ */
+export const ALLOWLISTED_PERF_ENV_SCHEMA: Readonly<Record<string, EnvFlagSpec>> = {
+  MLX_QWEN4_METAL_PREFILL_PASS_MS: 'number',
+  MLX_QWEN4_CUDA_PREFILL_PASS_MS: 'number',
+  MLX_QWEN4_KV_FORMAT: ['bf16', 'int8', 'nvfp4', 'auto'],
+  MLX_QWEN4_MAX_LANES: 'number',
+  MLX_QWEN4_PAGED: 'boolean',
+  MLX_QWEN4_CUDA_FAST: 'zero_off',
+  MLX_QWEN4_SSD_KV: 'boolean',
+  MLX_QWEN4_PREFILL_CHUNK: 'number',
+  MLX_QWEN4_PREFIX_STATE_FP32: 'boolean',
+  MLX_QWEN4_TREE: 'boolean',
+  MLX_QWEN4_GPU_TREE: 'boolean',
+  MLX_QWEN4_MULTI_LANE_TREE: 'boolean',
+  MLX_QWEN4_TREE_MAX_NODES: 'number',
+  MLX_QWEN4_TREE_MIN_NODES: 'number',
+  MLX_QWEN4_PREFILL_MOE_LEGACY: 'boolean',
+  MLX_DFLASH2_DRAFT_LM_HEAD_Q4: 'boolean',
+  MLX_SCHED_MAX_NUM_SEQS: 'number',
+  MLX_SCHED_WATERMARK_FRACTION: 'number',
+  MLX_SCHED_LONG_PREFILL_TOKENS: 'number',
+  MLX_SERVE_FORCE_SERIAL: 'boolean',
+  MLX_PAGED_PER_SEQ_CTX: 'boolean',
+  MLX_PERSIST_PAGED_CACHE: 'boolean',
+  MLX_ENABLE_TF32: 'zero_off',
+  MLX_MTP_ADAPTIVE_DEPTH_MODE: ['throughput', 'expected-value', 'expected_value', 'ev'],
+  MLX_MTP_CHAINED_CYCLES: 'boolean',
+  MLX_GOVERNOR_PHYS_FOOTPRINT_GATE: 'boolean',
+  MLX_PROFILE_DECODE: 'presence',
+  MLX_AGENT_METRICS: 'boolean',
+  MLX_PIPELINE_COUNTER: 'boolean',
+};
+
+/**
+ * Explicit allowlist of numeric / boolean / enum performance-tuning `MLX_*` env
+ * vars persisted on {@link RuntimeProcRecord.envFlags}. Never includes paths,
+ * auth tokens, URLs, or arbitrary user text.
+ */
+export const ALLOWLISTED_PERF_ENV_FLAGS: readonly string[] = Object.keys(ALLOWLISTED_PERF_ENV_SCHEMA);
+
+export type AllowlistedPerfEnvFlag = (typeof ALLOWLISTED_PERF_ENV_FLAGS)[number];
+
+/** Maximum serialized UTF-8 byte length of {@link RuntimeProcRecord.envFlags}. */
+export const ENV_FLAGS_MAX_BYTES = 1024;
+
+const SORTED_PERF_ENV_FLAGS: readonly AllowlistedPerfEnvFlag[] = [...ALLOWLISTED_PERF_ENV_FLAGS].sort();
+const GIT_SHA_MIN = 7;
+const GIT_SHA_MAX = 40;
+const ENV_FLAG_VALUE_MAX = 32;
+
+/** `value` when it is 7–40 lowercase hex chars (`0-9`, `a-f`); otherwise `undefined`. */
+export function gitShaOf(value: unknown): string | undefined {
+  if (typeof value !== 'string' || value.length < GIT_SHA_MIN || value.length > GIT_SHA_MAX) return undefined;
+  for (let i = 0; i < value.length; i++) {
+    const c = value.charCodeAt(i);
+    const digit = c >= 48 && c <= 57;
+    const hexLower = c >= 97 && c <= 102;
+    if (!digit && !hexLower) return undefined;
+  }
+  return value;
+}
+
+function parseDecimalNumber(value: string): number | undefined {
+  if (value.length === 0 || value.length > ENV_FLAG_VALUE_MAX) return undefined;
+  let i = 0;
+  if (value.charCodeAt(0) === 45) {
+    i = 1;
+  }
+  const intStart = i;
+  while (i < value.length) {
+    const c = value.charCodeAt(i);
+    if (c < 48 || c > 57) break;
+    i++;
+  }
+  if (i === intStart) return undefined;
+  if (i < value.length) {
+    if (value.charCodeAt(i) !== 46) return undefined;
+    i++;
+    const fracStart = i;
+    while (i < value.length) {
+      const c = value.charCodeAt(i);
+      if (c < 48 || c > 57) break;
+      i++;
+    }
+    if (i === fracStart) return undefined;
+  }
+  const num = Number(value);
+  if (!Number.isFinite(num)) return undefined;
+  return num === 0 ? 0 : num;
+}
+
+/**
+ * Parse and validate one allowlisted env flag value according to its strict
+ * per-key {@link EnvFlagSpec}. Rejects any value outside the key's exact type
+ * or closed enum set.
+ */
+export function parseAllowlistedEnvFlagValue(spec: EnvFlagSpec, raw: unknown): string | number | boolean | undefined {
+  if (spec === 'presence') {
+    return raw === true ? true : undefined;
+  }
+  if (spec === 'zero_off') {
+    return typeof raw === 'boolean' ? raw : undefined;
+  }
+  if (spec === 'boolean') {
+    if (typeof raw === 'boolean') return raw;
+    if (typeof raw !== 'string') return undefined;
+    const trimmed = raw.trim();
+    if (trimmed.length === 0 || trimmed.length > ENV_FLAG_VALUE_MAX) return undefined;
+    const lower = trimmed.toLowerCase();
+    if (lower === '1' || lower === 'true' || lower === 'on') return true;
+    if (lower === '0' || lower === 'false' || lower === 'off') return false;
+    return undefined;
+  }
+  if (spec === 'number') {
+    if (typeof raw === 'number') {
+      if (!Number.isFinite(raw)) return undefined;
+      return raw === 0 ? 0 : raw;
+    }
+    if (typeof raw !== 'string') return undefined;
+    return parseDecimalNumber(raw.trim());
+  }
+  if (typeof raw !== 'string') return undefined;
+  const trimmed = raw.trim();
+  if (trimmed.length === 0 || trimmed.length > ENV_FLAG_VALUE_MAX) return undefined;
+  const lower = trimmed.toLowerCase();
+  return spec.includes(lower) ? lower : undefined;
+}
+
+function sanitizeEnvFlagsInner(
+  raw: unknown,
+  fromProcessEnv: boolean,
+): Record<string, string | number | boolean> | undefined {
+  if (typeof raw !== 'object' || raw === null || Array.isArray(raw)) return undefined;
+  const source = raw as Record<string, unknown>;
+  const out: Record<string, string | number | boolean> = {};
+  let count = 0;
+  for (const key of SORTED_PERF_ENV_FLAGS) {
+    if (!Object.hasOwn(source, key)) continue;
+    const spec = ALLOWLISTED_PERF_ENV_SCHEMA[key];
+    if (spec === undefined) continue;
+    const value = source[key];
+    let parsed: string | number | boolean | undefined;
+    if (fromProcessEnv && spec === 'presence') {
+      parsed = value !== undefined ? true : undefined;
+    } else if (fromProcessEnv && spec === 'zero_off') {
+      if (typeof value === 'boolean') {
+        parsed = value;
+      } else if (typeof value === 'string') {
+        const trimmed = value.trim();
+        if (trimmed.length > 0) {
+          parsed = trimmed !== '0';
+        }
+      }
+    } else {
+      parsed = parseAllowlistedEnvFlagValue(spec, value);
+    }
+    if (parsed === undefined) continue;
+    out[key] = parsed;
+    if (Buffer.byteLength(JSON.stringify(out), 'utf8') > ENV_FLAGS_MAX_BYTES) {
+      delete out[key];
+      break;
+    }
+    count += 1;
+  }
+  return count > 0 ? out : undefined;
+}
+
+/**
+ * Sanitize an untrusted `envFlags` map against {@link ALLOWLISTED_PERF_ENV_SCHEMA},
+ * preserving deterministic sorted key order and the {@link ENV_FLAGS_MAX_BYTES} cap.
+ * Returns `undefined` when no valid allowlisted flags remain.
+ */
+export function sanitizeEnvFlags(raw: unknown): Record<string, string | number | boolean> | undefined {
+  return sanitizeEnvFlagsInner(raw, false);
+}
+
+/**
+ * Extract, validate, and size-cap the allowlisted `MLX_*` performance-tuning
+ * env vars into a deterministic sorted map (`<= ENV_FLAGS_MAX_BYTES` serialized).
+ * Presence-only flags (such as `MLX_PROFILE_DECODE`) emit `true` whenever the
+ * env var is defined (even as `""`, `"0"`, or `"off"`). Zero-off flags (such as
+ * `MLX_QWEN4_CUDA_FAST` and `MLX_ENABLE_TF32`, matching native `is_explicit_zero`)
+ * emit `false` only when trimmed to `"0"`, `true` for any other non-empty string,
+ * and are omitted when empty.
+ * Returns `undefined` when no valid allowlisted flags are set.
+ */
+export function collectAllowlistedEnvFlags(
+  env: Readonly<Record<string, string | number | boolean | undefined>>,
+): Record<string, string | number | boolean> | undefined {
+  return sanitizeEnvFlagsInner(env, true);
+}
 
 /** Per file; beyond it only `load` and `exit` records are appended. */
 export const RUNTIME_FILE_MAX_BYTES = 16 * 1024 * 1024;
@@ -76,6 +276,10 @@ export interface RuntimeProcRecord extends RuntimeBase, RuntimeHardwareFingerpri
   totalMemBytes: number;
   /** `os.cpus()[0].model`, e.g. `Apple M5 Max`. */
   chip: string;
+  /** Short lowercase git commit SHA compiled into the native addon (7–40 hex chars). */
+  gitSha?: string;
+  /** Allowlisted numeric/boolean/enum `MLX_*` performance-tuning flags effective in this process. */
+  envFlags?: Record<string, string | number | boolean>;
 }
 
 export interface RuntimeSampleRecord extends RuntimeBase {
@@ -104,6 +308,16 @@ export interface RuntimeSampleRecord extends RuntimeBase {
   diskReadBytes?: number;
   /** Host `kern.memorystatus_level` percentage; absent off macOS or when unavailable. */
   memorystatusLevel?: number;
+  /** Host available memory (free + clean file cache) in bytes; absent when unavailable. */
+  hostAvailableBytes?: number;
+  /** Host wired memory in bytes; absent when unavailable. */
+  hostWiredBytes?: number;
+  /** Host VM compressor pool physical bytes; absent when unavailable. */
+  hostCompressorBytes?: number;
+  /** macOS `NSProcessInfo.thermalState`; absent off macOS or when unavailable. */
+  thermalState?: ThermalState;
+  /** macOS `NSProcessInfo.isLowPowerModeEnabled`; absent off macOS or when unavailable. */
+  lowPowerMode?: boolean;
   /** Free device VRAM in bytes (CUDA); absent on unified-memory hosts or when unavailable. */
   freeVramBytes?: number;
   /** Turns in native flight, all models. */
@@ -543,7 +757,14 @@ export class RuntimeTrace {
   constructor(opts: RuntimeTraceOptions) {
     this.enabled = !metricsEnvDisabled();
     this.dir = opts.dir ?? metricsRuntimeDir();
-    this.proc = opts.proc;
+    const { gitSha: rawGitSha, envFlags: rawEnvFlags, ...restProc } = opts.proc;
+    const gitSha = gitShaOf(rawGitSha);
+    const envFlags = rawEnvFlags !== undefined ? sanitizeEnvFlags(rawEnvFlags) : undefined;
+    this.proc = {
+      ...restProc,
+      ...(gitSha !== undefined ? { gitSha } : {}),
+      ...(envFlags !== undefined ? { envFlags } : {}),
+    };
   }
 
   fileFor(ts: number): string {

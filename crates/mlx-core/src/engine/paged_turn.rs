@@ -54,6 +54,8 @@ pub struct FinishPagedTurnArgs<'a> {
     pub turn_history_pin: crate::tokenizer::turn_history::TurnHistoryPin<'a>,
     pub ttft_parts_ms: Option<crate::profiling::TurnTtftPartsMs>,
     pub decode_gap_causes: Option<crate::profiling::TurnDecodeGapCauses>,
+    pub pool_grow: Option<crate::profiling::PoolGrowStats>,
+    pub prefix_match_source: Option<&'static str>,
 }
 
 pub fn finish_paged_turn<B: PagedBackend>(
@@ -136,10 +138,10 @@ fn emit_paged_turn_result_at<B: PagedBackend>(
             }
             backend.augment_performance(args.profiler, &mut metrics);
             args.profiler.fill_request_perf_metrics(&mut metrics);
-            if args.params.perf_metrics {
-                metrics.ttft_parts_ms = args.ttft_parts_ms;
-                metrics.decode_gap_causes = args.decode_gap_causes;
-            }
+            metrics.ttft_parts_ms = args.ttft_parts_ms;
+            metrics.decode_gap_causes = args.decode_gap_causes;
+            metrics.pool_grow = args.pool_grow;
+            metrics.prefix_match_source = args.prefix_match_source.map(str::to_string);
             metrics
         })
     } else {
@@ -338,10 +340,11 @@ pub fn run_paged_turn<B: PagedBackend>(
         .wired_limit_bytes()
         .map(|bytes| crate::stream::WiredLimitContext::new(bytes, vec![generation_stream]));
 
-    let mut profiler = crate::decode_profiler::DecodeProfiler::new_for_request(
+    let mut profiler = crate::decode_profiler::DecodeProfiler::new_for_turn(
         backend.profiler_label(is_delta, is_streaming),
         backend.family_name(),
         p.perf_metrics,
+        report_perf,
     );
     profiler.set_prompt_tokens(suffix_len as u32);
     profiler.snapshot_memory_before();
@@ -403,6 +406,7 @@ pub fn run_paged_turn<B: PagedBackend>(
     y.eval();
     if let Some(progress) = progress {
         progress.first_token();
+        profiler.note_progress_first_token();
     }
 
     // The decode loop stamps TTFT when it emits this token, after the first
@@ -593,6 +597,8 @@ pub fn run_paged_turn<B: PagedBackend>(
             turn_history_pin: crate::tokenizer::turn_history::TurnHistoryPin::Ambient,
             ttft_parts_ms: None,
             decode_gap_causes: None,
+            pool_grow: None,
+            prefix_match_source: prefix.prefix_match_source(),
         },
         generation_finished_at,
     )

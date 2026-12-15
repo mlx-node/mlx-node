@@ -18,7 +18,7 @@ export interface DashboardDb {
  * rather than migrated in place. The index is disposable and repopulated from
  * JSONL on boot, so a rebuild never loses source-of-truth data.
  */
-export const SCHEMA_VERSION = 18;
+export const SCHEMA_VERSION = 20;
 
 const DDL = `
 CREATE TABLE IF NOT EXISTS traces (
@@ -29,7 +29,10 @@ CREATE TABLE IF NOT EXISTS traces (
   client_call TEXT,
   client_turn INTEGER,
   ts INTEGER NOT NULL,
+  start_ts INTEGER,
+  first_token_ts INTEGER,
   pid INTEGER,
+  proc_key TEXT,
   model TEXT,
   model_id TEXT,
   model_type TEXT,
@@ -42,6 +45,8 @@ CREATE TABLE IF NOT EXISTS traces (
   stream INTEGER,
   dispatch TEXT,
   ttft_ms REAL,
+  native_first_token_ms REAL,
+  start_to_first_token_ms REAL,
   prefill_ms REAL,
   prefill_tokens INTEGER,
   decode_tps REAL,
@@ -55,6 +60,8 @@ CREATE TABLE IF NOT EXISTS traces (
   load_wait_ms REAL,
   resolve_ms REAL,
   pre_dispatch_ms REAL,
+  preflight_ms REAL,
+  server_prep_ms REAL,
   wait_ms REAL,
   slot_ms REAL,
   slot_reason TEXT,
@@ -72,6 +79,9 @@ CREATE TABLE IF NOT EXISTS traces (
   prompt_tool_results INTEGER,
   prompt_images INTEGER,
   cached_tokens INTEGER,
+  prefix_match_source TEXT,
+  prefix_prompt_diverged TEXT,
+  prefix_diverge_msg_index INTEGER,
   output_tokens INTEGER,
   reasoning_tokens INTEGER,
   prefill_done_tokens INTEGER,
@@ -153,6 +163,8 @@ CREATE TABLE IF NOT EXISTS runtime_procs (
   cuda_sm_minor INTEGER,
   is_unified_memory INTEGER,
   mlx_version TEXT,
+  git_sha TEXT,
+  env_flags_json TEXT,
   first_ts INTEGER NOT NULL,
   last_ts INTEGER NOT NULL,
   exit_ts INTEGER,
@@ -178,6 +190,11 @@ CREATE TABLE IF NOT EXISTS runtime_samples (
   disk_read_bytes INTEGER,
   memorystatus_level INTEGER,
   free_vram_bytes INTEGER,
+  host_available_bytes INTEGER,
+  host_wired_bytes INTEGER,
+  host_compressor_bytes INTEGER,
+  thermal_state TEXT,
+  low_power_mode INTEGER,
   in_flight INTEGER,
   queued INTEGER,
   resident INTEGER,

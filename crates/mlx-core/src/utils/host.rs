@@ -704,6 +704,27 @@ pub fn host_pressure() -> (Option<u64>, Option<u64>) {
     )
 }
 
+#[cfg(target_os = "macos")]
+fn thermal_and_power_state() -> (Option<String>, Option<bool>) {
+    use objc2_foundation::{NSProcessInfo, NSProcessInfoThermalState};
+
+    let info = NSProcessInfo::processInfo();
+    let thermal = match info.thermalState() {
+        NSProcessInfoThermalState::Nominal => Some("nominal".to_string()),
+        NSProcessInfoThermalState::Fair => Some("fair".to_string()),
+        NSProcessInfoThermalState::Serious => Some("serious".to_string()),
+        NSProcessInfoThermalState::Critical => Some("critical".to_string()),
+        _ => None,
+    };
+    let low_power = Some(info.isLowPowerModeEnabled());
+    (thermal, low_power)
+}
+
+#[cfg(not(target_os = "macos"))]
+fn thermal_and_power_state() -> (Option<String>, Option<bool>) {
+    (None, None)
+}
+
 /// Snapshot of the process's OS-reported memory footprint and host swap/wired
 /// limits. All byte values are returned as `f64` to avoid BigInt round-trips
 /// in JS (matching `MemoryStats`).
@@ -727,7 +748,11 @@ pub struct ProcessMemoryStats {
 }
 
 /// Read-only snapshot of OS-level process footprint (`proc_pid_rusage`),
-/// host swap usage (`vm.swapusage`), memorystatus level, and `iogpu.wired_limit_mb`.
+/// swap usage (`vm.swapusage`), memorystatus level, and `iogpu.wired_limit_mb`.
+///
+/// Deliberately excludes `host_memory()` (`/proc/meminfo`, cgroup,
+/// `host_statistics64`) and `NSProcessInfo` reads so per-turn boundaries stay
+/// cheap; see [`host_runtime_stats`] for periodic host VM and thermal sampling.
 #[napi_derive::napi]
 pub fn process_memory_stats() -> ProcessMemoryStats {
     let (phys_footprint, peak_phys_footprint, disk_read_bytes) = rusage();
@@ -740,6 +765,42 @@ pub fn process_memory_stats() -> ProcessMemoryStats {
         swap_total: swap.map(|(_, total)| total as f64),
         memorystatus_level: memorystatus_level().map(|level| level as f64),
         iogpu_wired_limit: iogpu_wired_limit_bytes().map(|bytes| bytes as f64),
+    }
+}
+
+/// Snapshot of host VM memory counters and macOS thermal / low-power state.
+///
+/// Separated from [`ProcessMemoryStats`] so per-turn boundaries never incur
+/// `host_memory()` (`/proc/meminfo`, cgroup, `host_statistics64`) or
+/// `NSProcessInfo` overhead; intended for periodic background runtime sampling.
+#[napi_derive::napi(object, js_name = "HostRuntimeStats")]
+#[derive(Clone, Debug, PartialEq)]
+pub struct HostRuntimeStats {
+    /// Host available memory (free + clean file cache) in bytes (`None` if unreadable).
+    pub host_available_bytes: Option<f64>,
+    /// Host wired memory in bytes (`None` if unreadable).
+    pub host_wired_bytes: Option<f64>,
+    /// Host VM compressor pool physical bytes (`None` if unreadable).
+    pub host_compressor_bytes: Option<f64>,
+    /// macOS `NSProcessInfo.thermalState` (`"nominal"`, `"fair"`, `"serious"`, `"critical"`), or `None` off macOS.
+    pub thermal_state: Option<String>,
+    /// macOS `NSProcessInfo.isLowPowerModeEnabled`, or `None` off macOS.
+    pub low_power_mode: Option<bool>,
+}
+
+/// Read-only snapshot of host VM memory counters (`host_memory()`) and macOS
+/// thermal / low-power state (`NSProcessInfo`). Intended for periodic
+/// background sampling rather than per-turn dispatch.
+#[napi_derive::napi]
+pub fn host_runtime_stats() -> HostRuntimeStats {
+    let host = host_memory();
+    let (thermal_state, low_power_mode) = thermal_and_power_state();
+    HostRuntimeStats {
+        host_available_bytes: host.map(|h| h.available() as f64),
+        host_wired_bytes: host.map(|h| h.wired as f64),
+        host_compressor_bytes: host.map(|h| h.compressor as f64),
+        thermal_state,
+        low_power_mode,
     }
 }
 
@@ -797,5 +858,78 @@ pub mod test_hooks {
 
     pub fn read_cgroup_v2_mounts(mounts: &[(PathBuf, PathBuf)]) -> Option<LinuxCgroupMemory> {
         super::read_cgroup_v2_mounts(mounts)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{host_runtime_stats, process_memory_stats};
+
+    #[test]
+    fn process_memory_stats_reports_process_only_fields() {
+        let stats = process_memory_stats();
+        #[cfg(target_os = "macos")]
+        {
+            assert!(
+                stats.phys_footprint > 0.0,
+                "expected positive phys_footprint on macOS, got {stats:?}"
+            );
+            assert!(
+                stats.peak_phys_footprint >= stats.phys_footprint,
+                "expected peak >= current phys_footprint, got {stats:?}"
+            );
+            assert!(
+                stats.swap_used.is_some() && stats.swap_total.is_some(),
+                "expected vm.swapusage on macOS, got {stats:?}"
+            );
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            assert_eq!(stats.phys_footprint, 0.0);
+            assert_eq!(stats.swap_used, None);
+            assert_eq!(stats.iogpu_wired_limit, None);
+        }
+    }
+
+    #[test]
+    fn host_runtime_stats_populates_host_vm_and_thermal_fields() {
+        let stats = host_runtime_stats();
+        #[cfg(target_os = "macos")]
+        {
+            assert!(
+                stats.host_available_bytes.is_some_and(|b| b > 0.0),
+                "expected positive host_available_bytes on macOS, got {stats:?}"
+            );
+            assert!(
+                stats.host_wired_bytes.is_some_and(|b| b > 0.0),
+                "expected positive host_wired_bytes on macOS, got {stats:?}"
+            );
+            assert!(
+                stats.host_compressor_bytes.is_some_and(|b| b >= 0.0),
+                "expected host_compressor_bytes on macOS, got {stats:?}"
+            );
+            assert!(
+                matches!(
+                    stats.thermal_state.as_deref(),
+                    Some("nominal" | "fair" | "serious" | "critical")
+                ),
+                "expected valid thermal_state on macOS, got {stats:?}"
+            );
+            assert!(
+                stats.low_power_mode.is_some(),
+                "expected low_power_mode on macOS, got {stats:?}"
+            );
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            assert_eq!(stats.thermal_state, None);
+            assert_eq!(stats.low_power_mode, None);
+            #[cfg(any(target_os = "linux", target_os = "windows"))]
+            {
+                assert!(stats.host_available_bytes.is_some());
+                assert!(stats.host_wired_bytes.is_some());
+                assert!(stats.host_compressor_bytes.is_some());
+            }
+        }
     }
 }

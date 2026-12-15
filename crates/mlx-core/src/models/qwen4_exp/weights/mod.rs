@@ -4730,15 +4730,17 @@ impl Store {
         };
         let cache_limit = self.cache_limit;
         // Refuse before allocation, also accounting for other models in this
-        // process. A freelist spike is transient, so reclaim it and re-poll
-        // briefly under the same safety limit before refusing.
+        // process. Trim only the freelist shortfall: MLX's active count does
+        // not include the freelist, so the trim cannot lower the budget
+        // reading; the safety limit is decided by the live arrays.
         if let Some(limit) =
             self.active_limit(crate::cache_limit::coordinator().registered_pool_bytes())
         {
             super::memory::check_active_memory_budget(
                 limit,
                 crate::array::memory::anonymous_active_memory,
-                crate::array::memory::clear_cache,
+                crate::array::memory::cache_memory_bytes,
+                crate::array::memory::trim_cache,
                 std::thread::sleep,
             )?;
         }

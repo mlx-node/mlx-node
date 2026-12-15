@@ -2062,6 +2062,7 @@ pub(crate) trait FlatMtpBackend: MtpBackend {
         y.eval();
         if let Some(pr) = progress {
             pr.first_token();
+            profiler.note_progress_first_token();
         }
         self.eval_caches()?;
         let first_token_instant = params.report_performance.then(Instant::now);
@@ -2147,10 +2148,11 @@ pub(crate) fn run_flat_mtp_turn<B: FlatMtpBackend>(
     let mut wired = backend
         .wired_limit_bytes()
         .map(|b| WiredLimitContext::new(b, vec![stream]));
-    let mut profiler = DecodeProfiler::new_for_request(
+    let mut profiler = DecodeProfiler::new_for_turn(
         backend.profiler_label(args.plan.is_delta, args.sink.is_some()),
         backend.family_name(),
         p.perf_metrics,
+        report,
     );
     profiler.snapshot_memory_before();
 

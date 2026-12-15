@@ -378,8 +378,13 @@ end of the new prompt. A prompt that leaves the conversation inside the block
 of an assistant opening resumes at an earlier state. The cost: a cold prompt
 runs up to one more pass per assistant message (60K tokens with 100 assistant
 messages: up to 159 passes instead of 59), and a warm tool-loop turn one more
-small pass. The live continuation of the row's own history (prompt +
-generated tokens) still applies first and publishes nothing. A state is not
+small pass. On eligible Metal INT8 loads with a DFlash2 draft (direct store,
+text only, no exclusive turn, no native MTP) and on direct BF16 paged CUDA loads
+without native MTP (Design B), the live continuation of the row's own history
+(prompt + generated tokens) publishes rolling decode checkpoints of the
+generated tokens; the newest is promoted at turn close, so a later prompt
+containing that assistant output restores past the previous prompt. Other
+configurations still publish nothing for the live continuation. A state is not
 published after a pass a cold prefill does not run (a scheduler budget cut of
 the slice), for an image prompt or with `reuseCache: false`; the scheduled
 lane slices a text prompt at its pass ends. A publication the memory checks

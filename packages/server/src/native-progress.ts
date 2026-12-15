@@ -39,6 +39,8 @@ export interface ResidencySnapshot {
   expertCount: number;
   load: Partial<Record<LoadResidencyField, number>>;
   counters: Partial<Record<ResidencyDeltaField, number>>;
+  /** Rows of one native prefill chunk, when the model reports it (Qwen4Exp); not the server's paged tuning. */
+  prefillChunkTokens?: number;
 }
 
 /** What the heartbeat says about a model's experts. */
@@ -179,12 +181,53 @@ const QWEN4_EXP_OPTIONAL_DELTA_FIELDS = [
   'lateRows',
   'decodedRowEvictions',
   'decodedRowEvictedBytes',
+  'prefixStaleKvStates',
+  'prefixStatesRamDropped',
+  'prefixCacheEvictedBlocks',
+  'prefixDiskReadBusy',
+  'prefixDiskReadFailed',
   'prefixDiskDurable',
   'prefixDiskUnneeded',
   'prefixDiskRefused',
   'prefixDiskRestored',
   'prefixDiskDroppedChain',
   'prefixDiskStateBytesWritten',
+  'treeSoloCycles',
+  'treeSoloNodes',
+  'treeSoloProposeMicros',
+  'treeSoloVerifyMicros',
+  'treeSoloVerifyForwardMicros',
+  'treeSoloVerifyEvalMicros',
+  'treeSoloCommitMicros',
+  'treeMultiCycles',
+  'treeMultiLanes',
+  'treeMultiNodes',
+  'treeMultiProposeMicros',
+  'treeMultiVerifyMicros',
+  'treeMultiCommitMicros',
+  'treeMultiAccepted',
+  'treeCommitWaitCalls',
+  'treeCommitWaitMicros',
+  'treePleCalls',
+  'treePleMicros',
+  'treeMulti2Cycles',
+  'treeMulti2Nodes',
+  'treeMulti2VerifyMicros',
+  'treeMulti2Accepted',
+  'treeMulti3Cycles',
+  'treeMulti3Nodes',
+  'treeMulti3VerifyMicros',
+  'treeMulti3Accepted',
+  'treeMulti4Cycles',
+  'treeMulti4Nodes',
+  'treeMulti4VerifyMicros',
+  'treeMulti4Accepted',
+  'treeMultiWideCycles',
+  'treeMultiWideNodes',
+  'treeMultiWideVerifyMicros',
+  'treeMultiWideAccepted',
+  'treeMultiVerifyForwardMicros',
+  'treeMultiVerifyEvalMicros',
 ] as const satisfies readonly ResidencyDeltaField[];
 const HY4_FLASH_RESIDENCIES = ['mmap', 'direct', 'streamed'] as const;
 const HY4_FLASH_CORE_DELTA_FIELDS = [
@@ -241,7 +284,16 @@ export function residencySnapshotOf(value: unknown): ResidencySnapshot | null {
       if (field === null) return null;
       counters[key] = field;
     }
-    return { residency, expertSlots: partialSlots, expertCount, load, counters };
+    const prefillChunkTokens =
+      value.prefillChunkTokens === undefined ? undefined : (count(value.prefillChunkTokens) ?? undefined);
+    return {
+      residency,
+      expertSlots: partialSlots,
+      expertCount,
+      load,
+      counters,
+      ...(prefillChunkTokens === undefined ? {} : { prefillChunkTokens }),
+    };
   }
 
   // Hy4-flash shape: `residency`, `expertCacheSlots`, `totalExpertSlots`, and its shared + extended counters.

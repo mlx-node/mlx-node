@@ -1048,15 +1048,24 @@ describe('ingestTraces', () => {
       errorCode: 'E_METAL_OOM-1.2',
       failPhase: 'decode',
       slotReason: 'prefill_order',
+      preflightMs: 11.25,
+      serverPrepMs: 27.5,
+      nativeFirstTokenMs: 320.5,
+      startToFirstTokenMs: 365.25,
       setupMs: 14.25,
       decodeElapsedMs: 1850.5,
       memCacheBytes: 2_500_000_000,
       perfMetrics: true,
+      prevPromptTokens: 139_715,
+      prevCachedTokens: 126_240,
+      prevTurnGapMs: 4_512.5,
+      prefixReuseLostTokens: 78_403,
       turnConfig: {
         kvFormat: 'int8',
         kvQuant: 'symmetric_int8',
         paged: true,
         pagedPrefillChunk: 2048,
+        nativePrefillChunk: 4096,
         pagedPrefillEvalInterval: 4,
         pagedDecodeCacheClearInterval: 16,
         maxConcurrent: 4,
@@ -1092,6 +1101,16 @@ describe('ingestTraces', () => {
         other: 0,
         prefillMs: 44.5,
       },
+      poolGrow: {
+        count: 2,
+        totalMs: 6.5,
+        drainMs: 1.5,
+        growMs: 4.0,
+        allocMs: 2.25,
+        copyMs: 1.0,
+        syncMs: 0.5,
+        oomRetries: 1,
+      },
       profilePhases: [
         { name: 'attn_qkv', totalMs: 88.2, avgUsPerToken: 2756.25, count: 32 },
         { name: 'bad path/name', totalMs: 10, count: 1 },
@@ -1121,14 +1140,23 @@ describe('ingestTraces', () => {
       outcome: 'error',
       errorCode: 'bad error with spaces / slash',
       slotReason: 'unknown_reason',
+      preflightMs: -2,
+      serverPrepMs: 'fast',
+      nativeFirstTokenMs: Number.NaN,
+      startToFirstTokenMs: -0.1,
       setupMs: -5,
       decodeElapsedMs: Number.NaN,
       memCacheBytes: -100,
       perfMetrics: 'yes',
+      prevPromptTokens: 12.5,
+      prevCachedTokens: -1,
+      prevTurnGapMs: -5,
+      prefixReuseLostTokens: 'lots',
       turnConfig: { kvFormat: 'fp4', modelVariant: '../etc/passwd', temperature: -1 },
       itlMs: { samples: -1 },
       ttftPartsMs: { ownPrefill: 1 },
       decodeGapCauses: { prefillUnit: 1.5 },
+      poolGrow: { count: 1.5, totalMs: -1 },
       profilePhases: [{ name: 'has spaces', totalMs: 1, count: 1 }],
       turnMem: { physFootprint: -10 },
       turnGovDelta: { replans: 'one' },
@@ -1152,6 +1180,10 @@ describe('ingestTraces', () => {
     expect(good).toMatchObject({
       errorCode: 'E_METAL_OOM-1.2',
       slotReason: 'prefill_order',
+      preflightMs: 11.25,
+      serverPrepMs: 27.5,
+      nativeFirstTokenMs: 320.5,
+      startToFirstTokenMs: 365.25,
       setupMs: 14.25,
       decodeElapsedMs: 1850.5,
       memCacheBytes: 2_500_000_000,
@@ -1162,6 +1194,7 @@ describe('ingestTraces', () => {
       kvQuant: 'symmetric_int8',
       paged: true,
       pagedPrefillChunk: 2048,
+      nativePrefillChunk: 4096,
       pagedPrefillEvalInterval: 4,
       pagedDecodeCacheClearInterval: 16,
       maxConcurrent: 4,
@@ -1180,9 +1213,14 @@ describe('ingestTraces', () => {
       itlMs: full.itlMs,
       ttftPartsMs: full.ttftPartsMs,
       decodeGapCauses: full.decodeGapCauses,
+      poolGrow: full.poolGrow,
       profilePhases: [{ name: 'attn_qkv', totalMs: 88.2, avgUsPerToken: 2756.25, count: 32 }],
       turnMem: full.turnMem,
       turnGovDelta: full.turnGovDelta,
+      prevPromptTokens: 139_715,
+      prevCachedTokens: 126_240,
+      prevTurnGapMs: 4_512.5,
+      prefixReuseLostTokens: 78_403,
     });
 
     for (const id of ['trace-perf-bad', 'trace-perf-legacy']) {
@@ -1190,6 +1228,10 @@ describe('ingestTraces', () => {
       expect(row).toMatchObject({
         errorCode: null,
         slotReason: null,
+        preflightMs: null,
+        serverPrepMs: null,
+        nativeFirstTokenMs: null,
+        startToFirstTokenMs: null,
         setupMs: null,
         decodeElapsedMs: null,
         memCacheBytes: null,
@@ -1198,6 +1240,200 @@ describe('ingestTraces', () => {
         perfDetailJson: null,
       });
     }
+  });
+
+  it('ingests always-on v20 trace columns, topStalls offsetMs, and cheap perfDetail when perfMetrics is absent/false', async () => {
+    mkdirSync(dir, { recursive: true });
+    const alwaysOn = {
+      v: 2,
+      traceId: 'trace-v20-always-on',
+      ts: 1782036605000,
+      startTs: 1782036601000,
+      firstTokenTs: 1782036601420,
+      pid: 4242,
+      procKey: '1782036500000-4242',
+      model: 'Qwen4-35B-A3B',
+      outcome: 'ok',
+      prefixMatchSource: 'ssd_state',
+      prefixPromptDiverged: 'message',
+      prefixDivergeMsgIndex: 3,
+      prevPromptTokens: 20_000,
+      prevCachedTokens: 18_500,
+      prevTurnGapMs: 1_250.5,
+      prefixReuseLostTokens: 1_500,
+      // No `perfMetrics` field (always-on cheap telemetry without `/perf-metrics on`).
+      itlMs: {
+        samples: 24,
+        mean: 22.4,
+        p50: 19.0,
+        p95: 48.0,
+        p99: 610.0,
+        max: 610.0,
+        stallsOver500Ms: 1,
+        topStalls: [
+          { tokenIndex: 10, ms: 610.0, offsetMs: 1245.5 },
+          { tokenIndex: 18, ms: 120.0, offsetMs: -5 }, // negative offsetMs stripped, stall kept
+          { tokenIndex: 20, ms: 90.0 }, // omitted offsetMs stays absent
+        ],
+      },
+      ttftPartsMs: { ownPrefill: 380, claimWait: 20, decode: 10, otherPrefill: 10 },
+      decodeGapCauses: { prefillUnit: 1, claimWait: 0, ssdRead: 2, poolRelease: 0, replan: 0, other: 0, prefillMs: 15 },
+      poolGrow: { count: 1, totalMs: 4, drainMs: 1, growMs: 2, allocMs: 1, copyMs: 0.5, syncMs: 0.5, oomRetries: 0 },
+      turnMem: { physFootprint: 16_000_000_000, swapUsed: 0 },
+      turnGovDelta: {
+        replans: 1,
+        resourceSuspensions: 0,
+        resourceTimeouts: 0,
+        deniedReservations: 0,
+        metalOutOfMemory: 0,
+        publicationsRefused: 0,
+      },
+    };
+    const toolsDiverged = {
+      v: 2,
+      traceId: 'trace-v20-tools-diverge',
+      ts: 1782036610000,
+      startTs: 1782036609000,
+      firstTokenTs: 1782036609200,
+      pid: 4242,
+      procKey: '1-2',
+      model: 'Qwen4-35B-A3B',
+      outcome: 'ok',
+      perfMetrics: false,
+      prefixMatchSource: 'warm_live',
+      prefixPromptDiverged: 'tools',
+      // Must be ignored when `prefixPromptDiverged !== 'message'`.
+      prefixDivergeMsgIndex: 2,
+      itlMs: {
+        samples: 8,
+        mean: 15,
+        p50: 14,
+        p95: 20,
+        p99: 21,
+        max: 21,
+        stallsOver500Ms: 0,
+        topStalls: [{ tokenIndex: 0, ms: 21, offsetMs: 0 }],
+      },
+    };
+    const invalidFields = {
+      v: 2,
+      traceId: 'trace-v20-invalid',
+      ts: 1782036620000,
+      startTs: -1,
+      firstTokenTs: 1234.5,
+      procKey: '1782036500000-abc',
+      model: 'Qwen4-35B-A3B',
+      outcome: 'ok',
+      prefixMatchSource: 'magic_cache',
+      prefixPromptDiverged: 'system',
+      prefixDivergeMsgIndex: 1,
+    };
+    const badProcKeys = [
+      { v: 2, traceId: 'trace-pk-short', ts: 1782036621000, procKey: '1-', model: 'm', outcome: 'ok' },
+      { v: 2, traceId: 'trace-pk-nodash', ts: 1782036622000, procKey: '12345', model: 'm', outcome: 'ok' },
+      { v: 2, traceId: 'trace-pk-twodash', ts: 1782036623000, procKey: '1-2-3', model: 'm', outcome: 'ok' },
+      {
+        v: 2,
+        traceId: 'trace-pk-long',
+        ts: 1782036624000,
+        procKey: `${'1'.repeat(25)}-${'2'.repeat(25)}`,
+        model: 'm',
+        outcome: 'ok',
+      },
+      {
+        v: 2,
+        traceId: 'trace-diverge-bad-idx',
+        ts: 1782036625000,
+        model: 'm',
+        outcome: 'ok',
+        prefixPromptDiverged: 'message',
+        prefixDivergeMsgIndex: -3,
+      },
+    ];
+    writeFileSync(
+      join(dir, '2026-12-15-4242.jsonl'),
+      `${[alwaysOn, toolsDiverged, invalidFields, ...badProcKeys].map((r) => JSON.stringify(r)).join('\n')}\n`,
+    );
+
+    await ingestTraces(dash, dir);
+
+    const rowAlways = dash.db.select().from(traces).where(eq(traces.traceId, 'trace-v20-always-on')).all()[0];
+    expect(rowAlways).toMatchObject({
+      procKey: '1782036500000-4242',
+      startTs: 1782036601000,
+      firstTokenTs: 1782036601420,
+      prefixMatchSource: 'ssd_state',
+      prefixPromptDiverged: 'message',
+      prefixDivergeMsgIndex: 3,
+      perfMetrics: null,
+    });
+    expect(JSON.parse(rowAlways.perfDetailJson!)).toEqual({
+      itlMs: {
+        samples: 24,
+        mean: 22.4,
+        p50: 19.0,
+        p95: 48.0,
+        p99: 610.0,
+        max: 610.0,
+        stallsOver500Ms: 1,
+        topStalls: [
+          { tokenIndex: 10, ms: 610.0, offsetMs: 1245.5 },
+          { tokenIndex: 18, ms: 120.0 },
+          { tokenIndex: 20, ms: 90.0 },
+        ],
+      },
+      ttftPartsMs: alwaysOn.ttftPartsMs,
+      decodeGapCauses: alwaysOn.decodeGapCauses,
+      poolGrow: alwaysOn.poolGrow,
+      turnMem: alwaysOn.turnMem,
+      turnGovDelta: alwaysOn.turnGovDelta,
+      prevPromptTokens: 20_000,
+      prevCachedTokens: 18_500,
+      prevTurnGapMs: 1_250.5,
+      prefixReuseLostTokens: 1_500,
+    });
+
+    const rowTools = dash.db.select().from(traces).where(eq(traces.traceId, 'trace-v20-tools-diverge')).all()[0];
+    expect(rowTools).toMatchObject({
+      procKey: '1-2',
+      startTs: 1782036609000,
+      firstTokenTs: 1782036609200,
+      prefixMatchSource: 'warm_live',
+      prefixPromptDiverged: 'tools',
+      prefixDivergeMsgIndex: null,
+      perfMetrics: 0,
+    });
+    expect(JSON.parse(rowTools.perfDetailJson!)).toEqual({
+      itlMs: {
+        samples: 8,
+        mean: 15,
+        p50: 14,
+        p95: 20,
+        p99: 21,
+        max: 21,
+        stallsOver500Ms: 0,
+        topStalls: [{ tokenIndex: 0, ms: 21, offsetMs: 0 }],
+      },
+    });
+
+    const rowBad = dash.db.select().from(traces).where(eq(traces.traceId, 'trace-v20-invalid')).all()[0];
+    expect(rowBad).toMatchObject({
+      procKey: null,
+      startTs: null,
+      firstTokenTs: null,
+      prefixMatchSource: null,
+      prefixPromptDiverged: null,
+      prefixDivergeMsgIndex: null,
+    });
+
+    for (const id of ['trace-pk-short', 'trace-pk-nodash', 'trace-pk-twodash', 'trace-pk-long']) {
+      expect(dash.db.select().from(traces).where(eq(traces.traceId, id)).all()[0]?.procKey).toBeNull();
+    }
+    const rowBadIdx = dash.db.select().from(traces).where(eq(traces.traceId, 'trace-diverge-bad-idx')).all()[0];
+    expect(rowBadIdx).toMatchObject({
+      prefixPromptDiverged: 'message',
+      prefixDivergeMsgIndex: null,
+    });
   });
 
   // A stat FAILURE is not a deletion. A trace root that is readable but not

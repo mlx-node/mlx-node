@@ -51,6 +51,8 @@ pub struct RuntimeCapabilities {
     pub cuda_sm_minor: Option<u32>,
     /// Linked MLX C++ library version string (e.g. `"0.33.0"`), if available.
     pub mlx_version: Option<String>,
+    /// Short lowercase git commit SHA compiled into the native addon, if available.
+    pub git_sha: Option<String>,
 }
 
 /// Query static host backend and runtime feature capabilities (context-free).
@@ -79,6 +81,9 @@ pub fn get_runtime_capabilities() -> RuntimeCapabilities {
         cuda_sm_major: c.cuda_sm.map(|(major, _)| u32::from(major)),
         cuda_sm_minor: c.cuda_sm.map(|(_, minor)| u32::from(minor)),
         mlx_version: c.mlx_version.clone(),
+        git_sha: option_env!("MLX_BUILD_GIT_SHA")
+            .filter(|s| !s.is_empty())
+            .map(String::from),
     }
 }
 
@@ -804,6 +809,15 @@ mod tests {
         if let Some(ref version) = caps.mlx_version {
             assert!(!version.is_empty());
         }
+        if let Some(ref sha) = caps.git_sha {
+            assert!(
+                (7..=40).contains(&sha.len())
+                    && sha
+                        .bytes()
+                        .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)),
+                "unexpected git_sha: {sha:?}"
+            );
+        }
         match caps.backend.as_str() {
             "metal" => {
                 assert!(caps.metal_nax.is_some());
@@ -831,6 +845,55 @@ mod tests {
         // query_free_device_memory_bytes must not panic and, when Some, is positive.
         if let Some(free) = super::query_free_device_memory_bytes() {
             assert!(free > 0.0);
+        }
+    }
+
+    mod build_git_sha {
+        include!("../build_git_sha.rs");
+
+        #[test]
+        fn resolve_git_sha_prefers_explicit_then_checkout_head_then_github_sha() {
+            let explicit = "ABCDEF1234567890";
+            let head = "112233445566";
+            let github = "99887766554433221100aabbccddeeff00112233";
+
+            // 1. Explicit MLX_BUILD_GIT_SHA wins over both checkout_head and GITHUB_SHA.
+            assert_eq!(
+                resolve_git_sha(Some(explicit), Some(head), Some(github)),
+                Some("abcdef1234567890".to_string())
+            );
+            // Explicit full 40-char override is preserved verbatim (lowercased).
+            assert_eq!(
+                resolve_git_sha(Some(github), Some(head), None),
+                Some(github.to_string())
+            );
+
+            // 2. Checked-out git HEAD wins over GITHUB_SHA (e.g. tag-checkout release CI).
+            assert_eq!(
+                resolve_git_sha(None, Some(head), Some(github)),
+                Some("112233445566".to_string())
+            );
+            // Invalid explicit env falls through to checkout_head.
+            assert_eq!(
+                resolve_git_sha(Some("not-a-sha!"), Some(head), Some(github)),
+                Some("112233445566".to_string())
+            );
+
+            // 3. GITHUB_SHA is used only when both explicit and checkout_head are absent/invalid,
+            //    and full 40-char SHAs truncate to 12 lowercase hex chars.
+            assert_eq!(
+                resolve_git_sha(None, None, Some(github)),
+                Some("998877665544".to_string())
+            );
+            assert_eq!(
+                resolve_git_sha(Some("short"), Some(""), Some("  AABBCCDDEEFF  ")),
+                Some("aabbccddeeff".to_string())
+            );
+            assert_eq!(resolve_git_sha(None, None, None), None);
+            assert_eq!(
+                resolve_git_sha(Some("zzzzzzz"), Some("123456"), Some("invalid")),
+                None
+            );
         }
     }
 }

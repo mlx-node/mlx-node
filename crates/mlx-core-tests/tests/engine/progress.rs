@@ -441,6 +441,7 @@ mod tests {
         let regular_slot = p.snapshot();
         assert_eq!(regular_slot.phase, "slot");
         assert_eq!(regular_slot.slot_reason, None);
+        assert_eq!(regular_slot.last_slot_reason.as_deref(), Some("exclusive"));
         let mid_ms = regular_slot.slot_ms.expect("picked up");
         assert!(
             mid_ms >= drain_ms + 15.0,
@@ -463,6 +464,7 @@ mod tests {
         let prep = p.snapshot();
         assert_eq!(prep.phase, "prepare");
         assert_eq!(prep.slot_reason, None);
+        assert_eq!(prep.last_slot_reason.as_deref(), Some("exclusive"));
         let frozen_slot_ms = prep.slot_ms.expect("picked up");
         assert!(frozen_slot_ms >= total_slot_ms);
 
@@ -473,6 +475,7 @@ mod tests {
         let prefill = p.snapshot();
         assert_eq!(prefill.phase, "prefill");
         assert_eq!(prefill.slot_reason, None);
+        assert_eq!(prefill.last_slot_reason.as_deref(), Some("exclusive"));
 
         // Post-prefill Waiting::Drain is a no-op.
         p.enter(Waiting::Drain);
@@ -483,6 +486,7 @@ mod tests {
         let done = p.snapshot();
         assert_eq!(done.phase, "done");
         assert_eq!(done.slot_reason, None);
+        assert_eq!(done.last_slot_reason.as_deref(), Some("exclusive"));
 
         // Direct Drain -> finish also clears slot_reason.
         let cancelled = TurnProgress::new();
@@ -495,6 +499,64 @@ mod tests {
         let done = cancelled.snapshot();
         assert_eq!(done.phase, "done");
         assert_eq!(done.slot_reason, None);
+        assert_eq!(done.last_slot_reason.as_deref(), Some("exclusive"));
+    }
+
+    #[test]
+    fn last_slot_reason_keeps_the_latest_specific_reason_after_slot_exits() {
+        let p = TurnProgress::new();
+        assert_eq!(p.snapshot().last_slot_reason, None);
+
+        p.enter(Waiting::SlotPrefillOrder);
+        let waiting = p.snapshot();
+        assert_eq!(waiting.slot_reason.as_deref(), Some("prefill_order"));
+        assert_eq!(waiting.last_slot_reason.as_deref(), Some("prefill_order"));
+
+        p.enter(Waiting::SlotLane);
+        let latest = p.snapshot();
+        assert_eq!(latest.slot_reason.as_deref(), Some("lane"));
+        assert_eq!(latest.last_slot_reason.as_deref(), Some("lane"));
+
+        // A later generic slot wait does not erase the last specific reason.
+        p.enter(Waiting::Slot);
+        let generic = p.snapshot();
+        assert_eq!(generic.slot_reason, None);
+        assert_eq!(generic.last_slot_reason.as_deref(), Some("lane"));
+
+        p.enter(Waiting::Prepare);
+        let prep = p.snapshot();
+        assert_eq!(prep.slot_reason, None);
+        assert_eq!(prep.last_slot_reason.as_deref(), Some("lane"));
+
+        p.begin_prefill(8, 0);
+        assert_eq!(p.snapshot().last_slot_reason.as_deref(), Some("lane"));
+        p.finish();
+        assert_eq!(p.snapshot().last_slot_reason.as_deref(), Some("lane"));
+    }
+
+    #[test]
+    fn first_token_ms_runs_from_creation_and_is_retained() {
+        let p = TurnProgress::new();
+        assert_eq!(p.snapshot().first_token_ms, None);
+        sleep_ms(5);
+        p.enter(Waiting::SlotMemory);
+        sleep_ms(5);
+        p.enter(Waiting::Prepare);
+        p.begin_prefill(8, 0);
+        sleep_ms(5);
+        p.first_token();
+
+        let first = p.snapshot();
+        assert_eq!(first.phase, "decode");
+        let first_ms = first.first_token_ms.expect("first token measured");
+        assert!(
+            first_ms >= 10.0,
+            "first_token_ms must include wait/slot/prepare: {first:?}"
+        );
+        assert_eq!(first.slot_reason, None);
+
+        p.finish();
+        assert_eq!(p.snapshot().first_token_ms, Some(first_ms));
     }
 
     #[test]

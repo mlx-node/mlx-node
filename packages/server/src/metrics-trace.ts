@@ -131,6 +131,11 @@ export const RESIDENCY_DELTA_FIELDS = [
   'prefixMissedReplay',
   'prefixDroppedKv',
   'prefixDroppedMemory',
+  'prefixStaleKvStates',
+  'prefixStatesRamDropped',
+  'prefixCacheEvictedBlocks',
+  'prefixDiskReadBusy',
+  'prefixDiskReadFailed',
   'residencyPromotions',
   'residencyPromotionRefusals',
   'draftOneRowCycles',
@@ -147,6 +152,42 @@ export const RESIDENCY_DELTA_FIELDS = [
   'prefixDiskStateBytesWritten',
   'engramBytesRead',
   'bankSwitches',
+  'treeSoloCycles',
+  'treeSoloNodes',
+  'treeSoloProposeMicros',
+  'treeSoloVerifyMicros',
+  'treeSoloVerifyForwardMicros',
+  'treeSoloVerifyEvalMicros',
+  'treeSoloCommitMicros',
+  'treeMultiCycles',
+  'treeMultiLanes',
+  'treeMultiNodes',
+  'treeMultiProposeMicros',
+  'treeMultiVerifyMicros',
+  'treeMultiCommitMicros',
+  'treeMultiAccepted',
+  'treeCommitWaitCalls',
+  'treeCommitWaitMicros',
+  'treePleCalls',
+  'treePleMicros',
+  'treeMulti2Cycles',
+  'treeMulti2Nodes',
+  'treeMulti2VerifyMicros',
+  'treeMulti2Accepted',
+  'treeMulti3Cycles',
+  'treeMulti3Nodes',
+  'treeMulti3VerifyMicros',
+  'treeMulti3Accepted',
+  'treeMulti4Cycles',
+  'treeMulti4Nodes',
+  'treeMulti4VerifyMicros',
+  'treeMulti4Accepted',
+  'treeMultiWideCycles',
+  'treeMultiWideNodes',
+  'treeMultiWideVerifyMicros',
+  'treeMultiWideAccepted',
+  'treeMultiVerifyForwardMicros',
+  'treeMultiVerifyEvalMicros',
 ] as const satisfies readonly (
   | keyof Qwen4ExpResidencyInfo
   | keyof HyV4FlashResidencyInfo
@@ -182,6 +223,10 @@ export type TurnReasoningClose = 'model' | 'budget' | 'cycle' | 'open';
 export type StateTierMode = 'persistent' | 'temp' | 'off';
 /** What an agent call was: a main turn, a compaction, or any other call of the session. */
 export type ClientCall = 'turn' | 'compact' | 'side';
+/** Where a reused prompt prefix came from. */
+export type PrefixMatchSource = 'warm_live' | 'ram_state' | 'ssd_state' | 'cold_cache' | 'none';
+/** Whether this turn's prompt diverged from the previous turn of the same session. */
+export type PrefixPromptDiverged = 'none' | 'tools' | 'message';
 
 export const TURN_OUTCOMES: readonly TurnOutcome[] = ['ok', 'error', 'cancelled'];
 export const TURN_ERROR_KINDS: readonly TurnErrorKind[] = ['finish_error', 'exception'];
@@ -200,6 +245,14 @@ export const TURN_BUDGET_FROM: readonly TurnBudgetFrom[] = ['request', 'server']
 export const TURN_REASONING_CLOSES: readonly TurnReasoningClose[] = ['model', 'budget', 'cycle', 'open'];
 export const STATE_TIER_MODES: readonly StateTierMode[] = ['persistent', 'temp', 'off'];
 export const CLIENT_CALLS: readonly ClientCall[] = ['turn', 'compact', 'side'];
+export const PREFIX_MATCH_SOURCES: readonly PrefixMatchSource[] = [
+  'warm_live',
+  'ram_state',
+  'ssd_state',
+  'cold_cache',
+  'none',
+];
+export const PREFIX_PROMPT_DIVERGED: readonly PrefixPromptDiverged[] = ['none', 'tools', 'message'];
 
 /** Most MTP draft positions a record carries. */
 export const MTP_ACCEPT_BY_POS_MAX = 16;
@@ -216,6 +269,8 @@ export interface TurnConfigRecord {
   pagedPrefillChunk?: number;
   pagedPrefillEvalInterval?: number;
   pagedDecodeCacheClearInterval?: number;
+  /** Qwen4Exp's native prefill chunk rows; separate from the server's paged tuning above. */
+  nativePrefillChunk?: number;
   maxConcurrent?: number;
   modelVariant?: string;
   modelFormat?: 'gguf' | 'mlx';
@@ -232,6 +287,7 @@ export interface TurnConfigRecord {
 export interface ItlStallRecord {
   tokenIndex: number;
   ms: number;
+  offsetMs?: number;
 }
 
 export interface ItlStatsRecord {
@@ -260,6 +316,18 @@ export interface TurnDecodeGapCausesRecord {
   replan: number;
   other: number;
   prefillMs: number;
+}
+
+/** Paged-KV pool-grow timing attributed to a turn. */
+export interface TurnPoolGrowRecord {
+  count: number;
+  totalMs: number;
+  drainMs: number;
+  growMs: number;
+  allocMs: number;
+  copyMs: number;
+  syncMs: number;
+  oomRetries: number;
 }
 
 export interface ProfilePhaseRecord {
@@ -312,6 +380,12 @@ export interface MetricsTraceRecord
   /** Write time = end of the dispatch (ms since epoch). */
   ts: number;
   pid: number;
+  /** Process key (`<startedAt>-<pid>`) joining this turn to its runtime `proc` record. */
+  procKey?: string;
+  /** Turn start timestamp (ms since epoch): handler entry time when available, else dispatch start. */
+  startTs?: number;
+  /** First sampled token timestamp (ms since epoch), when first-token latency was measured. */
+  firstTokenTs?: number;
   /** The turn's `ChatSession` cache-owner id (`ChatConfig.cacheOwnerId`). */
   sessionId?: string;
   /** The agent session the request named ({@link clientSessionId}); the Control Panel finds a conversation's rows by it. */
@@ -351,13 +425,17 @@ export interface MetricsTraceRecord
   resolveMs?: number;
   /** Handler start → dispatch. Includes `queueMs`, `loadWaitMs` and `resolveMs`. */
   preDispatchMs?: number;
-  /** Native: creation → the model thread picked the turn up. Outside `ttftMs`. Streamed turns of a native that reports it. */
+  /** The endpoint's full-history context preflight, outside `durationMs`. */
+  preflightMs?: number;
+  /** Handler entry → native dispatch, after subtracting `preDispatchMs`: preflight, priming and the session's own capacity render. */
+  serverPrepMs?: number;
+  /** Native: creation → model thread pickup. Part of `startToFirstTokenMs`; native `ttftMs` may or may not include it. Streamed turns of a native that reports it. */
   waitMs?: number;
-  /** Native: time the scheduler could not start the turn (lanes or memory). Inside `ttftMs`. */
+  /** Native: scheduler wait for lanes or memory. Part of `startToFirstTokenMs`; not necessarily inside native `ttftMs`. */
   slotMs?: number;
   /** Native: why the turn waited in `slot` (when reported). */
   slotReason?: TurnSlotReason;
-  /** Native: render, prefix match, cache restore and GDN replay before the prefill. Inside `ttftMs`. */
+  /** Native: render, prefix match, cache restore and GDN replay before the prefill. Part of `startToFirstTokenMs`; native `ttftMs` starts at the native generation start. */
   prepareMs?: number;
   /** Native: setup time before prefill start when tracked separately from `prefillElapsedMs`. */
   setupMs?: number;
@@ -391,7 +469,16 @@ export interface MetricsTraceRecord
   /** Usable context of the loaded model, in tokens. */
   ctxWindow?: number;
 
+  /**
+   * Native's own generation-start → first token. Its origin depends on the
+   * native path (a scheduled lane starts after admission); it is not request
+   * start latency. Use `startToFirstTokenMs` for the request-visible value.
+   */
   ttftMs?: number;
+  /** Native: creation → first sampled token (native wait, slot, prepare and prefill). Streamed turns only. */
+  nativeFirstTokenMs?: number;
+  /** Handler entry → first sampled token: server pre-dispatch/prep plus native wait/slot/prepare/prefill. Streamed turns only; includes the admission wait that native `ttftMs` can omit. */
+  startToFirstTokenMs?: number;
   /** Prefill window: `begin_prefill` to the first token sampled. Ok streamed turns that native measured only. */
   prefillMs?: number;
   /** Tokens that prefill window processed (cached prefix excluded); written with `prefillMs`, never alone. */
@@ -621,18 +708,48 @@ export interface MetricsTraceRecord
 
   /** Present (`true`) only when opt-in `/perf-metrics on` profiling was active for this turn. */
   perfMetrics?: true;
-  /** Opt-in (`/perf-metrics on`): per-turn inter-token latency summary and stalls. */
+  /** Per-turn inter-token latency summary and stalls. */
   itlMs?: ItlStatsRecord;
-  /** Opt-in (`/perf-metrics on`): per-turn scheduler TTFT attribution (ms). */
+  /** Per-turn scheduler TTFT attribution (ms). */
   ttftPartsMs?: TurnTtftPartsRecord;
-  /** Opt-in (`/perf-metrics on`): per-turn scheduler decode-gap cause counters. */
+  /** Per-turn scheduler decode-gap cause counters. */
   decodeGapCauses?: TurnDecodeGapCausesRecord;
+  /**
+   * Per-turn paged-KV pool-grow timing. Counts the successful grows recorded
+   * between this turn's admission baseline and its finish. Counters are per
+   * adapter: a concurrent lane that grows through the same adapter is included;
+   * a grow through another adapter sharing the pool is not.
+   */
+  poolGrow?: TurnPoolGrowRecord;
   /** Opt-in (`/perf-metrics on`): native decode phase profile breakdown (capped at 64 entries). */
   profilePhases?: ProfilePhaseRecord[];
-  /** Opt-in (`/perf-metrics on`): OS process memory snapshot and disk-read delta for this turn. */
+  /** OS process memory snapshot and disk-read delta for this turn. */
   turnMem?: TurnMemRecord;
-  /** Opt-in (`/perf-metrics on`): per-turn delta of key process memory-governor counters. */
+  /** Per-turn delta of key process memory-governor counters. */
   turnGovDelta?: TurnGovDeltaRecord;
+  /** Where the reused prompt prefix came from (`warm_live`, `ram_state`, `ssd_state`, `cold_cache`, `none`). */
+  prefixMatchSource?: PrefixMatchSource;
+  /** Whether the start prompt diverged from the prior turn of the same session (`none`, `tools`, `message`). */
+  prefixPromptDiverged?: PrefixPromptDiverged;
+  /** First diverging message index (written only when `prefixPromptDiverged === 'message'`). */
+  prefixDivergeMsgIndex?: number;
+  /**
+   * Prefix-reuse diagnostics for the same client session and call kind. They
+   * compare this turn's prompt with the previous successful turn's prompt,
+   * which is the window where an idle session's cached prefix can disappear
+   * under pressure from other turns.
+   */
+  prevPromptTokens?: number;
+  prevCachedTokens?: number;
+  /** Milliseconds from the previous successful turn's end to this turn's start. */
+  prevTurnGapMs?: number;
+  /**
+   * `min(prevPromptTokens, promptTokens) - cachedTokens` (clamped at 0), the
+   * part of the previous prompt this turn could not reuse. Small residuals can
+   * be the template's generation opener; a large value is a prefix-cache miss
+   * or a rewritten conversation.
+   */
+  prefixReuseLostTokens?: number;
 }
 
 export type MetricsTraceInput = Omit<MetricsTraceRecord, 'v' | 'pid'>;
@@ -741,6 +858,7 @@ function turnConfigOf(value: unknown): TurnConfigRecord | undefined {
     'pagedPrefillChunk',
     'pagedPrefillEvalInterval',
     'pagedDecodeCacheClearInterval',
+    'nativePrefillChunk',
     'maxConcurrent',
     'mtpDepth',
     'topK',
@@ -812,7 +930,10 @@ function itlStatsOf(value: unknown): ItlStatsRecord | undefined {
       const s = item as Record<string, unknown>;
       const tokenIndex = nonNegInt(s.tokenIndex);
       const ms = nonNeg(s.ms);
-      if (tokenIndex !== undefined && ms !== undefined) stalls.push({ tokenIndex, ms });
+      if (tokenIndex !== undefined && ms !== undefined) {
+        const offsetMs = nonNeg(s.offsetMs);
+        stalls.push(offsetMs !== undefined ? { tokenIndex, ms, offsetMs } : { tokenIndex, ms });
+      }
     }
     if (stalls.length > 0) out.topStalls = stalls;
   }
@@ -854,6 +975,32 @@ function decodeGapCausesOf(value: unknown): TurnDecodeGapCausesRecord | undefine
     return undefined;
   }
   return { prefillUnit, claimWait, ssdRead, poolRelease, replan, other, prefillMs };
+}
+
+function poolGrowOf(value: unknown): TurnPoolGrowRecord | undefined {
+  if (typeof value !== 'object' || value === null || Array.isArray(value)) return undefined;
+  const src = value as Record<string, unknown>;
+  const count = nonNegInt(src.count);
+  const totalMs = nonNeg(src.totalMs);
+  const drainMs = nonNeg(src.drainMs);
+  const growMs = nonNeg(src.growMs);
+  const allocMs = nonNeg(src.allocMs);
+  const copyMs = nonNeg(src.copyMs);
+  const syncMs = nonNeg(src.syncMs);
+  const oomRetries = nonNegInt(src.oomRetries);
+  if (
+    count === undefined ||
+    totalMs === undefined ||
+    drainMs === undefined ||
+    growMs === undefined ||
+    allocMs === undefined ||
+    copyMs === undefined ||
+    syncMs === undefined ||
+    oomRetries === undefined
+  ) {
+    return undefined;
+  }
+  return { count, totalMs, drainMs, growMs, allocMs, copyMs, syncMs, oomRetries };
 }
 
 function profilePhasesOf(value: unknown): ProfilePhaseRecord[] | undefined {
@@ -925,6 +1072,27 @@ function turnGovDeltaOf(value: unknown): TurnGovDeltaRecord | undefined {
 
 const CLIENT_SESSION_MIN = 8;
 const CLIENT_SESSION_MAX = 64;
+const PROC_KEY_MIN = 3;
+const PROC_KEY_MAX = 48;
+
+/** `value` when it is `<digits>-<digits>` (3–48 chars, both halves nonempty ASCII digits); else `undefined`. */
+export function procKeyOf(value: unknown): string | undefined {
+  if (typeof value !== 'string' || value.length < PROC_KEY_MIN || value.length > PROC_KEY_MAX) {
+    return undefined;
+  }
+  let dashIndex = -1;
+  for (let i = 0; i < value.length; i++) {
+    const c = value.charCodeAt(i);
+    if (c === 45) {
+      if (dashIndex !== -1) return undefined;
+      dashIndex = i;
+    } else if (c < 48 || c > 57) {
+      return undefined;
+    }
+  }
+  if (dashIndex <= 0 || dashIndex >= value.length - 1) return undefined;
+  return value;
+}
 
 /** `value` when it has the id shape, else undefined: it lands on disk and may name a file, so never free text. */
 export function clientSessionId(value: unknown): string | undefined {
@@ -1024,6 +1192,12 @@ export class MetricsTrace {
         concurrency: nonNegInt(rec.concurrency) ?? 0,
         concurrencyPeak: nonNegInt(rec.concurrencyPeak) ?? 0,
       };
+      const procKey = procKeyOf(rec.procKey);
+      if (procKey !== undefined) out.procKey = procKey;
+      const startTs = nonNegInt(rec.startTs);
+      if (startTs !== undefined) out.startTs = startTs;
+      const firstTokenTs = nonNegInt(rec.firstTokenTs);
+      if (firstTokenTs !== undefined) out.firstTokenTs = firstTokenTs;
       const sessionId = nonEmptyString(rec.sessionId);
       if (sessionId !== undefined) out.sessionId = sessionId;
       const clientSession = clientSessionId(rec.clientSession);
@@ -1053,7 +1227,11 @@ export class MetricsTrace {
         'loadWaitMs',
         'resolveMs',
         'preDispatchMs',
+        'preflightMs',
+        'serverPrepMs',
         'ttftMs',
+        'nativeFirstTokenMs',
+        'startToFirstTokenMs',
         'waitMs',
         'slotMs',
         'prepareMs',
@@ -1161,20 +1339,39 @@ export class MetricsTrace {
       const expertSlots = nonNegInt(rec.expertSlots);
       if (expertSlots !== undefined) out.expertSlots = expertSlots;
 
+      const prefixMatchSource = enumOf(rec.prefixMatchSource, PREFIX_MATCH_SOURCES);
+      if (prefixMatchSource !== undefined) out.prefixMatchSource = prefixMatchSource;
+      const prefixPromptDiverged = enumOf(rec.prefixPromptDiverged, PREFIX_PROMPT_DIVERGED);
+      if (prefixPromptDiverged !== undefined) {
+        out.prefixPromptDiverged = prefixPromptDiverged;
+        if (prefixPromptDiverged === 'message') {
+          const prefixDivergeMsgIndex = nonNegInt(rec.prefixDivergeMsgIndex);
+          if (prefixDivergeMsgIndex !== undefined) out.prefixDivergeMsgIndex = prefixDivergeMsgIndex;
+        }
+      }
+      for (const key of ['prevPromptTokens', 'prevCachedTokens', 'prefixReuseLostTokens'] as const) {
+        const value = nonNegInt(rec[key]);
+        if (value !== undefined) out[key] = value;
+      }
+      const prevTurnGapMs = nonNeg(rec.prevTurnGapMs);
+      if (prevTurnGapMs !== undefined) out.prevTurnGapMs = prevTurnGapMs;
+      const itlMs = itlStatsOf(rec.itlMs);
+      if (itlMs !== undefined) out.itlMs = itlMs;
+      const ttftPartsMs = ttftPartsOf(rec.ttftPartsMs);
+      if (ttftPartsMs !== undefined) out.ttftPartsMs = ttftPartsMs;
+      const decodeGapCauses = decodeGapCausesOf(rec.decodeGapCauses);
+      if (decodeGapCauses !== undefined) out.decodeGapCauses = decodeGapCauses;
+      const poolGrow = poolGrowOf(rec.poolGrow);
+      if (poolGrow !== undefined) out.poolGrow = poolGrow;
+      const turnMem = turnMemOf(rec.turnMem);
+      if (turnMem !== undefined) out.turnMem = turnMem;
+      const turnGovDelta = turnGovDeltaOf(rec.turnGovDelta);
+      if (turnGovDelta !== undefined) out.turnGovDelta = turnGovDelta;
+
       if (rec.perfMetrics === true) {
         out.perfMetrics = true;
-        const itlMs = itlStatsOf(rec.itlMs);
-        if (itlMs !== undefined) out.itlMs = itlMs;
-        const ttftPartsMs = ttftPartsOf(rec.ttftPartsMs);
-        if (ttftPartsMs !== undefined) out.ttftPartsMs = ttftPartsMs;
-        const decodeGapCauses = decodeGapCausesOf(rec.decodeGapCauses);
-        if (decodeGapCauses !== undefined) out.decodeGapCauses = decodeGapCauses;
         const profilePhases = profilePhasesOf(rec.profilePhases);
         if (profilePhases !== undefined) out.profilePhases = profilePhases;
-        const turnMem = turnMemOf(rec.turnMem);
-        if (turnMem !== undefined) out.turnMem = turnMem;
-        const turnGovDelta = turnGovDeltaOf(rec.turnGovDelta);
-        if (turnGovDelta !== undefined) out.turnGovDelta = turnGovDelta;
       }
 
       this.append(`${JSON.stringify(out)}\n`);

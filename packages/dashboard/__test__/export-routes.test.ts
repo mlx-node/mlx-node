@@ -1124,6 +1124,8 @@ describe('export routes', () => {
         cudaSmMinor: null,
         isUnifiedMemory: null,
         mlxVersion: null,
+        gitSha: null,
+        envFlags: null,
         firstTs: T0 - 4000,
         lastTs: T0 + 500,
         exitTs: null,
@@ -4273,6 +4275,387 @@ describe('export routes', () => {
     expect(nativeLog).toContain('[secret_');
     expect(nativeLog).not.toContain(EXA_KEY);
     expect(nativeLog).not.toContain('stale gen-2 log');
+  });
+
+  it('exports proc gitSha/envFlags, sample host/thermal fields, and joins runtime procs directly via proc_key and start_ts', async () => {
+    const rt = start(false);
+    const sharedPid = 55_555;
+    // Two processes share the SAME PID (PID reuse). Both have NULL exit_ts and overlapping
+    // crash slack so a pure PID+timestamp heuristic would pick the newer process (startedAt DESC).
+    // The trace carries `procKey` pointing explicitly at the OLDER process (`oldKey`) plus a
+    // `startTs` earlier than `ts - durationMs` (preflight outside durationMs).
+    const oldStart = T0 - 300_000;
+    const newStart = T0 - 150_000;
+    const oldKey = `${oldStart}-${sharedPid}`;
+    const newKey = `${newStart}-${sharedPid}`;
+    const gitSha = 'a1b2c3d4e5f60718293a4b5c6d7e8f9012345678';
+
+    write(
+      join(base, 'runtime', `2027-01-15-${sharedPid}.jsonl`),
+      [
+        JSON.stringify({
+          v: 1,
+          k: 'proc',
+          ts: oldStart,
+          pid: sharedPid,
+          startedAt: oldStart,
+          host: 'desktop',
+          version: '0.0.35',
+          chip: 'Apple M4 Max',
+          gitSha,
+          envFlags: {
+            MLX_QWEN4_KV_FORMAT: 'INT8',
+            MLX_QWEN4_MAX_LANES: 8,
+            MLX_QWEN4_PAGED: true,
+            MLX_MTP_ADAPTIVE_DEPTH_MODE: 'ev',
+            // Unlisted keys & opaque filenames must be dropped at ingest and export:
+            MLX_UNLISTED_SECRET: 'foo',
+            MLX_CUSTOM_FLAG: true,
+            MLX_QWEN4_PREFILL_CHUNK: 'review-marker.txt',
+            MLX_QWEN4_TREE: 'review-marker.txt',
+            HOME: '/Users/should-not-leak',
+          },
+        }),
+        JSON.stringify({
+          v: 1,
+          k: 'sample',
+          ts: T0 - 70_000,
+          pid: sharedPid,
+          startedAt: oldStart,
+          busy: true,
+          hostAvailableBytes: 50_000_000_000,
+          hostWiredBytes: 20_000_000_000,
+          hostCompressorBytes: 2_000_000_000,
+          thermalState: 'fair',
+          lowPowerMode: true,
+        }),
+        JSON.stringify({
+          v: 1,
+          k: 'sample',
+          ts: T0 + 1_000,
+          pid: sharedPid,
+          startedAt: oldStart,
+          busy: false,
+          hostAvailableBytes: 48_000_000_000,
+          hostWiredBytes: 22_000_000_000,
+          hostCompressorBytes: 2_500_000_000,
+          thermalState: 'nominal',
+          lowPowerMode: false,
+        }),
+        JSON.stringify({
+          v: 1,
+          k: 'proc',
+          ts: newStart,
+          pid: sharedPid,
+          startedAt: newStart,
+          host: 'desktop',
+          version: '0.0.36',
+          chip: 'Apple M4 Max',
+          gitSha: 'deadbeef01234567',
+          envFlags: { MLX_QWEN4_SSD_KV: true },
+        }),
+        JSON.stringify({
+          v: 1,
+          k: 'sample',
+          ts: T0 + 2_000,
+          pid: sharedPid,
+          startedAt: newStart,
+          busy: false,
+        }),
+      ].join('\n') + '\n',
+    );
+    write(
+      join(base, 'traces', `2027-01-15-${sharedPid}.jsonl`),
+      `${JSON.stringify({
+        v: 2,
+        traceId: 'trace-direct-proc-key',
+        procKey: oldKey,
+        pid: sharedPid,
+        // `startTs` is 15s before `ts`, while `durationMs` is only 1s: widens window to pull T0 - 70_000 sample!
+        startTs: T0 - 15_000,
+        firstTokenTs: T0 - 14_500,
+        ts: T0,
+        durationMs: 1_000,
+        model: 'qwen3.5-27b',
+        modelId: 'qwen3.5-27b',
+        outcome: 'ok',
+        finishReason: 'stop',
+        promptTokens: 800,
+        cachedTokens: 600,
+        outputTokens: 50,
+        prefixMatchSource: 'warm_live',
+        prefixPromptDiverged: 'none',
+        clientSession: WORK_ID,
+        clientCall: 'turn',
+        clientTurn: 0,
+      })}\n`,
+    );
+
+    const body = await scan(rt);
+    const result = await save(rt, {
+      snapshot: body.snapshot,
+      contents: ['setup', 'metrics', 'trace'],
+      keep: [],
+      extra: [],
+      check: null,
+    });
+    if (!result.ok) throw new Error(result.code);
+    const files = zipOf(result.body.path);
+    const setupRaw = files.get('setup.json')!.toString('utf8');
+    expect(setupRaw).not.toContain('review-marker.txt');
+    expect(setupRaw).not.toContain('MLX_UNLISTED_SECRET');
+    expect(setupRaw).not.toContain('MLX_CUSTOM_FLAG');
+    expect(setupRaw).not.toContain('should-not-leak');
+    const setup = JSON.parse(setupRaw) as {
+      engine: {
+        runtime: {
+          procs: Array<{
+            procKey: string;
+            gitSha: string | null;
+            envFlags: Record<string, string | number | boolean> | null;
+          }>;
+        };
+      };
+    };
+    // Direct `proc_key` lookup selects ONLY `oldKey`, never `newKey` despite newer startedAt and same PID!
+    expect(setup.engine.runtime.procs.map((p) => p.procKey)).toEqual([oldKey]);
+    expect(setup.engine.runtime.procs[0]).toMatchObject({
+      procKey: oldKey,
+      gitSha,
+      envFlags: {
+        MLX_MTP_ADAPTIVE_DEPTH_MODE: 'ev',
+        MLX_QWEN4_KV_FORMAT: 'int8',
+        MLX_QWEN4_MAX_LANES: 8,
+        MLX_QWEN4_PAGED: true,
+      },
+    });
+    expect(setup.engine.runtime.procs[0]?.procKey).not.toBe(newKey);
+
+    const sampleRows = files
+      .get('metrics/runtime_samples.jsonl')!
+      .toString('utf8')
+      .trimEnd()
+      .split('\n')
+      .map((l) => JSON.parse(l) as Record<string, unknown>);
+    expect(sampleRows.map((r) => r.ts)).toEqual([T0 - 70_000, T0 + 1_000]);
+    expect(sampleRows[0]).toMatchObject({
+      proc_key: oldKey,
+      host_available_bytes: 50_000_000_000,
+      host_wired_bytes: 20_000_000_000,
+      host_compressor_bytes: 2_000_000_000,
+      thermal_state: 'fair',
+      low_power_mode: 1,
+    });
+    expect(sampleRows[1]).toMatchObject({
+      proc_key: oldKey,
+      thermal_state: 'nominal',
+      low_power_mode: 0,
+    });
+  });
+
+  it('strips unlisted keys and opaque strings from tampered SQLite env_flags_json rows during export', () => {
+    const { agentHome, chatRoot } = seed();
+    const db = openDashboardDb(':memory:');
+    try {
+      const insertProc = db.sqlite.prepare(
+        `INSERT INTO runtime_procs (proc_key, pid, started_at, host, version, env_flags_json, first_ts, last_ts)
+         VALUES (?, ?, ?, 'desktop', '0.0.35', ?, ?, ?)`,
+      );
+      const mixedKey = `${T0 - 3000}-7001`;
+      const badOnlyKey = `${T0 - 2000}-7002`;
+      const validKey = `${T0 - 1000}-7003`;
+      insertProc.run(
+        mixedKey,
+        7001,
+        T0 - 3000,
+        JSON.stringify({
+          MLX_UNLISTED_SECRET: 'foo',
+          MLX_CUSTOM_FLAG: true,
+          MLX_QWEN4_MAX_LANES: 'review-marker.txt',
+          MLX_QWEN4_PAGED: 'review-marker.txt',
+          MLX_QWEN4_KV_FORMAT: 'review-marker.txt',
+          MLX_QWEN4_PREFILL_CHUNK: 2048,
+          MLX_QWEN4_TREE: true,
+          MLX_MTP_ADAPTIVE_DEPTH_MODE: 'EV',
+        }),
+        T0 - 3000,
+        T0,
+      );
+      insertProc.run(
+        badOnlyKey,
+        7002,
+        T0 - 2000,
+        JSON.stringify({
+          MLX_UNLISTED_SECRET: 'foo',
+          MLX_CUSTOM_FLAG: true,
+          MLX_QWEN4_MAX_LANES: 'review-marker.txt',
+          MLX_QWEN4_PAGED: 'review-marker.txt',
+          MLX_QWEN4_KV_FORMAT: 'review-marker.txt',
+        }),
+        T0 - 2000,
+        T0,
+      );
+      insertProc.run(
+        validKey,
+        7003,
+        T0 - 1000,
+        JSON.stringify({
+          MLX_QWEN4_MAX_LANES: 8,
+          MLX_QWEN4_PAGED: true,
+          MLX_QWEN4_KV_FORMAT: 'INT8',
+          MLX_MTP_ADAPTIVE_DEPTH_MODE: 'ev',
+        }),
+        T0 - 1000,
+        T0,
+      );
+
+      const agentSessions = new AgentSessionsReader({ agentHome });
+      const chatSessions = new AgentSessionsReader({ agentHome: join(chatRoot, 'chat-agent'), origin: 'chat' });
+      const snap = takeSnapshot({ agentSessions, chatSessions, dash: db, workIds: new Set([WORK_ID]) }, WORK_ID, {
+        needles: [],
+        keysComplete: true,
+        names: { home, user: USER, host: HOST },
+        setup: {
+          portato: '0.0.35',
+          platform: 'darwin',
+          release: '25.0.0',
+          arch: 'arm64',
+          chip: 'Apple M4 Max',
+          memoryBytes: 64 * 1024 ** 3,
+          agent: null,
+          models: [],
+        },
+        engine: null,
+      })!;
+      const setupRaw = snap.files.find((f) => f.path === 'setup.json')!.raw;
+      expect(setupRaw).not.toContain('review-marker.txt');
+      expect(setupRaw).not.toContain('MLX_UNLISTED_SECRET');
+      expect(setupRaw).not.toContain('MLX_CUSTOM_FLAG');
+
+      const setup = JSON.parse(setupRaw) as {
+        engine: {
+          runtime: {
+            procs: Array<{
+              procKey: string;
+              envFlags: Record<string, string | number | boolean> | null;
+            }>;
+          };
+        };
+      };
+      const byKey = new Map(setup.engine.runtime.procs.map((p) => [p.procKey, p.envFlags]));
+      expect(byKey.get(mixedKey)).toEqual({
+        MLX_MTP_ADAPTIVE_DEPTH_MODE: 'ev',
+        MLX_QWEN4_PREFILL_CHUNK: 2048,
+        MLX_QWEN4_TREE: true,
+      });
+      expect(byKey.get(badOnlyKey)).toBeNull();
+      expect(byKey.get(validKey)).toEqual({
+        MLX_MTP_ADAPTIVE_DEPTH_MODE: 'ev',
+        MLX_QWEN4_KV_FORMAT: 'int8',
+        MLX_QWEN4_MAX_LANES: 8,
+        MLX_QWEN4_PAGED: true,
+      });
+    } finally {
+      db.close();
+    }
+  });
+
+  it('falls back to pid + lifetime correlation when a trace proc_key misses in runtime_procs', async () => {
+    const rt = start(false);
+    const sharedPid = 53_210;
+    const realStart = T0 - 120_000;
+    const realExit = T0 + 5_000;
+    const recycledStart = T0 + 20_000;
+    const realKey = `${realStart}-${sharedPid}`;
+    const unresolvedKey = `${T0 - 10_000}-${sharedPid}`;
+    const recycledKey = `${recycledStart}-${sharedPid}`;
+
+    write(
+      join(base, 'runtime', `2027-01-15-${sharedPid}.jsonl`),
+      [
+        JSON.stringify({
+          v: 1,
+          k: 'proc',
+          ts: realStart,
+          pid: sharedPid,
+          startedAt: realStart,
+          host: 'embedded',
+          version: '0.0.35',
+          chip: 'Apple M4 Max',
+        }),
+        JSON.stringify({
+          v: 1,
+          k: 'sample',
+          ts: T0 - 1_000,
+          pid: sharedPid,
+          startedAt: realStart,
+          busy: true,
+          thermalState: 'nominal',
+        }),
+        JSON.stringify({ v: 1, k: 'exit', ts: realExit, pid: sharedPid, startedAt: realStart }),
+        // Recycled PID started after the trace ended: must NOT match.
+        JSON.stringify({
+          v: 1,
+          k: 'proc',
+          ts: recycledStart,
+          pid: sharedPid,
+          startedAt: recycledStart,
+          host: 'embedded',
+          version: '0.0.35',
+          chip: 'Apple M4 Max',
+        }),
+      ].join('\n') + '\n',
+    );
+    write(
+      join(base, 'traces', `2027-01-15-${sharedPid}.jsonl`),
+      `${JSON.stringify({
+        v: 2,
+        traceId: 'trace-unresolved-proc-key',
+        procKey: unresolvedKey,
+        pid: sharedPid,
+        startTs: T0 - 2_000,
+        ts: T0,
+        durationMs: 2_000,
+        model: 'qwen3.5-27b',
+        modelId: 'qwen3.5-27b',
+        outcome: 'ok',
+        finishReason: 'stop',
+        promptTokens: 400,
+        outputTokens: 40,
+        clientSession: WORK_ID,
+        clientCall: 'turn',
+        clientTurn: 0,
+      })}\n`,
+    );
+
+    const body = await scan(rt);
+    const result = await save(rt, {
+      snapshot: body.snapshot,
+      contents: ['setup', 'metrics'],
+      keep: [],
+      extra: [],
+      check: null,
+    });
+    if (!result.ok) throw new Error(result.code);
+    const files = zipOf(result.body.path);
+    const setup = JSON.parse(files.get('setup.json')!.toString('utf8')) as {
+      engine: {
+        runtime: {
+          procs: Array<{ procKey: string }>;
+        };
+      };
+    };
+    expect(setup.engine.runtime.procs.map((p) => p.procKey)).toEqual([realKey]);
+    expect(setup.engine.runtime.procs.map((p) => p.procKey)).not.toContain(recycledKey);
+
+    const sampleRows = files
+      .get('metrics/runtime_samples.jsonl')!
+      .toString('utf8')
+      .trimEnd()
+      .split('\n')
+      .map((l) => JSON.parse(l) as Record<string, unknown>);
+    expect(sampleRows).toHaveLength(1);
+    expect(sampleRows[0]).toMatchObject({ proc_key: realKey, ts: T0 - 1_000 });
   });
 });
 

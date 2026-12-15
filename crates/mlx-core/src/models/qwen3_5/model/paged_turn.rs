@@ -87,6 +87,7 @@ impl Qwen35Inner {
         let close_tokens = tokenizer.think_end(config);
         let mut reasoning_tracker = engine::ReasoningTracker::from_setup(&thinking, &close_tokens);
 
+        let report_perf = report_perf || p.perf_metrics;
         let generation_start = if report_perf {
             Some(std::time::Instant::now())
         } else {
@@ -253,7 +254,7 @@ impl Qwen35Inner {
             |i| self.config.is_linear_layer(i),
         );
 
-        let mut profiler = crate::decode_profiler::DecodeProfiler::new_for_request(
+        let mut profiler = crate::decode_profiler::DecodeProfiler::new_for_turn(
             if is_streaming {
                 "vlm_paged_stream"
             } else {
@@ -261,6 +262,7 @@ impl Qwen35Inner {
             },
             self.family_name(),
             p.perf_metrics,
+            report_perf,
         );
         profiler.set_prompt_tokens((expanded_tokens.len() - cached_prefix_len_us) as u32);
         profiler.snapshot_memory_before();
@@ -690,7 +692,7 @@ impl Qwen35Inner {
             ts.flush_residual(&full_text, include_reasoning, cb.0);
         }
 
-        let performance = if report_perf || p.perf_metrics {
+        let performance = if report_perf {
             let mut metrics = compute_performance_metrics(
                 generation_start,
                 first_token_instant,
@@ -700,6 +702,7 @@ impl Qwen35Inner {
             if let Some(m) = metrics.as_mut() {
                 profiler.fill_mtp_acceptance(m);
                 profiler.fill_request_perf_metrics(m);
+                m.prefix_match_source = Some(plan.prefix_match_source().to_string());
             }
             metrics
         } else {

@@ -103,7 +103,12 @@ import {
   type PersistPagedCache,
 } from './persist-cache.js';
 import { loadRerankModel, rerankCapability } from './rerank-models.js';
-import { startRuntimeSampler, type RuntimeSampler, type TimedLoadInfo } from './runtime-sampler.js';
+import {
+  reserveRuntimeStartedAt,
+  startRuntimeSampler,
+  type RuntimeSampler,
+  type TimedLoadInfo,
+} from './runtime-sampler.js';
 import { makeSwapController, type ChatSwapController, type SwapController } from './swap.js';
 import { hostTempDirPrefix, sweepOrphanHostTempRoots } from './temp-root.js';
 
@@ -576,11 +581,14 @@ export async function createInferenceHost(opts: InferenceHostOptions = {}): Prom
     return operation;
   };
 
+  const procStartedAt = reserveRuntimeStartedAt();
+  const procKey = `${procStartedAt}-${process.pid}`;
   const serverConfig = {
     audio: opts.audio,
     rerank: opts.rerank,
     port: requestedPort,
     host: bindHost,
+    procKey,
     resolveModel: resolveHttpModel,
     bindLoadedModel: (name: string): boolean =>
       acceptingHttpModelLoads && (ctrlRef.current?.bindLoadedAlias?.(name) ?? false),
@@ -885,6 +893,7 @@ export async function createInferenceHost(opts: InferenceHostOptions = {}): Prom
     registry: server.registry,
     health: () => server.health(),
     models: () => inventory.chat,
+    startedAt: procStartedAt,
     host: {
       kind: opts.hostKind ?? 'embedded',
       port: boundPort,

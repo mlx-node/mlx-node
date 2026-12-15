@@ -53,7 +53,8 @@ fn cpu_block_score(
 /// - `nb == 12000` (48K ctx inside bumped `kPass1CacheElems = 16`)
 /// - `nb == 16384` (64K ctx upper boundary of `kPass1CacheElems = 16`)
 /// - `nb == 20000` (80K ctx uncached fallback path)
-///   in both narrow SIMD (`T = 1`) and NAX (`T = 8`) scoring modes.
+///   in narrow SIMD (`T = 1`), NAX (`T = 8`), and the NAX q-resident path
+///   with a zero-padded 8th row (`T = 7`).
 #[test]
 fn paged_indexer_select_with_scores_matches_reference_across_context_regimes() {
     if !mlx_core::accelerator::host_has_metal()
@@ -88,15 +89,18 @@ fn paged_indexer_select_with_scores_matches_reference_across_context_regimes() {
     for &(t, nb) in &[
         (1usize, 0usize),
         (1, 200),
+        (7, 200),
         (8, 200),
         (8, 512),
         (1, 4096),
+        (7, 4096),
         (8, 4096),
         (8, 8192),
         (1, 12000),
         (8, 12000),
         (8, 16384),
         (1, 20000),
+        (7, 20000),
         (8, 20000),
     ] {
         let iq = MxArray::from_float32(
@@ -1267,5 +1271,185 @@ fn legacy_paged_indexer_select_fallback_preserves_earliest_wins_on_relu_tie() {
             ref_anc.to_uint32().unwrap().as_ref(),
             "{case_name}: latest-wins merge should wrongly admit tied new blocks"
         );
+    }
+}
+
+/// Ignored microbenchmark for the QSA block-indexer score + radix-select path
+/// at tree-verify / speculative-verify shapes (`T = 7`, `topk = 512`).
+///
+/// Run one case set with:
+/// ```text
+/// cargo test -p mlx-core-tests --test qwen4_exp --release \
+///   paged_indexer_verify_microbench -- --ignored --nocapture --test-threads=1
+/// ```
+/// Environment:
+/// - `INDEXER_BENCH_T`: row count (default 7)
+/// - `INDEXER_BENCH_LAYERS`: QSA layers evaluated in one graph (default 10;
+///   each layer reads its own copied key plane, like the real 10-layer verify)
+/// - `INDEXER_BENCH_ITERS`: timed samples per case (default 7)
+/// - `INDEXER_BENCH_NBS`: comma-separated block counts
+///   (default `2048,8192,32768,131072`)
+/// - `INDEXER_BENCH_SERIAL`: if set, chain each layer's `nb_per_row` through a
+///   zero-valued slice of the previous layer's selected IDs, serializing the
+///   QSA indexer calls like the decoder's layer dependencies do.
+///
+/// Prints the median per-layer eval time (`eval_arrays` of all layer outputs)
+/// for `emit_scores=0/1` and the implied key-plane read bandwidth per layer.
+#[test]
+#[ignore = "indexer GPU microbenchmark; run manually with --ignored --nocapture"]
+fn paged_indexer_verify_microbench() {
+    if !mlx_core::accelerator::host_has_metal()
+        || !mlx_core::engine::persistence::compiled_forward_backend_available()
+    {
+        return;
+    }
+
+    let heads = 4usize;
+    let dim = 128usize;
+    let topk = 512usize;
+    let rows_per_page = 8usize;
+
+    let rows: usize = std::env::var("INDEXER_BENCH_T")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(7);
+    let layers: usize = std::env::var("INDEXER_BENCH_LAYERS")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(10);
+    let iters: usize = std::env::var("INDEXER_BENCH_ITERS")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(7);
+    let serial = std::env::var("INDEXER_BENCH_SERIAL").is_ok();
+    let nbs: Vec<usize> = std::env::var("INDEXER_BENCH_NBS")
+        .ok()
+        .map(|v| v.split(',').filter_map(|s| s.trim().parse().ok()).collect())
+        .filter(|v: &Vec<usize>| !v.is_empty())
+        .unwrap_or_else(|| vec![2048, 8192, 32768, 131_072]);
+    let max_nb = *nbs.iter().max().unwrap();
+    assert!(
+        max_nb.is_multiple_of(rows_per_page),
+        "INDEXER_BENCH_NBS entries must be multiples of {rows_per_page}"
+    );
+
+    let num_pages = max_nb / rows_per_page;
+    let plane_base = MxArray::from_float32(
+        &det_f32(num_pages * rows_per_page * dim, 0x5A5A_2026, 0.5),
+        &[num_pages as i64, rows_per_page as i64, dim as i64],
+    )
+    .unwrap()
+    .astype(DType::BFloat16)
+    .unwrap();
+    let planes: Vec<MxArray> = (0..layers).map(|_| plane_base.copy().unwrap()).collect();
+    // Coprime (odd) page permutation: all pages are read, but not in order.
+    let bt_vals: Vec<i32> = (0..num_pages)
+        .map(|p| ((p * 173 + 29) % num_pages) as i32)
+        .collect();
+    let bt = MxArray::from_int32(&bt_vals, &[1, num_pages as i64]).unwrap();
+    let iq_base = MxArray::from_float32(
+        &det_f32(rows * heads * dim, 0xC0FF_EE42, 0.5),
+        &[rows as i64, heads as i64, dim as i64],
+    )
+    .unwrap()
+    .astype(DType::BFloat16)
+    .unwrap();
+    let iqs: Vec<MxArray> = (0..layers).map(|_| iq_base.copy().unwrap()).collect();
+    let r2l = MxArray::zeros(&[rows as i64], Some(DType::Int32)).unwrap();
+
+    let median = |mut v: Vec<f64>| -> f64 {
+        v.sort_by(|a, b| a.partial_cmp(b).unwrap());
+        v[v.len() / 2]
+    };
+
+    for &nb in &nbs {
+        let nb_base = MxArray::from_int32(&vec![nb as i32; rows], &[rows as i64]).unwrap();
+        let nb_base_f32 = nb_base.astype(DType::Float32).unwrap();
+        for emit in [false, true] {
+            let timed = || -> (f64, f64) {
+                let t0 = std::time::Instant::now();
+                let mut outputs: Vec<MxArray> = Vec::with_capacity(layers * 2);
+                let mut prev_sel: Option<MxArray> = None;
+                for layer in 0..layers {
+                    let nb_arr = if serial {
+                        if let Some(prev) = prev_sel.as_ref() {
+                            let dep = prev
+                                .slice_axis(1, 0, 1)
+                                .unwrap()
+                                .reshape(&[rows as i64])
+                                .unwrap()
+                                .astype(DType::Float32)
+                                .unwrap()
+                                .mul_scalar(0.0)
+                                .unwrap();
+                            nb_base_f32.add(&dep).unwrap().astype(DType::Int32).unwrap()
+                        } else {
+                            nb_base_f32.astype(DType::Int32).unwrap()
+                        }
+                    } else {
+                        nb_base.clone()
+                    };
+                    if emit {
+                        let (sel, scores) = km::paged_indexer_select_with_scores(
+                            &iqs[layer],
+                            &planes[layer],
+                            &bt,
+                            &r2l,
+                            &nb_arr,
+                            topk,
+                            nb,
+                        )
+                        .unwrap()
+                        .expect("paged_indexer_select_with_scores");
+                        prev_sel = Some(sel.clone());
+                        outputs.push(sel);
+                        outputs.push(scores);
+                    } else {
+                        let sel = km::paged_indexer_select(
+                            &iqs[layer],
+                            &planes[layer],
+                            &bt,
+                            &r2l,
+                            &nb_arr,
+                            topk,
+                            nb,
+                        )
+                        .unwrap()
+                        .expect("paged_indexer_select");
+                        prev_sel = Some(sel.clone());
+                        outputs.push(sel);
+                    }
+                }
+                let build = t0.elapsed().as_secs_f64();
+                let refs: Vec<&MxArray> = outputs.iter().collect();
+                let t1 = std::time::Instant::now();
+                MxArray::eval_arrays(&refs).unwrap();
+                mlx_core::array::synchronize();
+                (build, t1.elapsed().as_secs_f64())
+            };
+            // Warmup (also fills the allocator cache for the scratch buffers).
+            for _ in 0..2 {
+                let _ = timed();
+            }
+            mlx_core::array::synchronize();
+            let samples: Vec<(f64, f64)> = (0..iters).map(|_| timed()).collect();
+            let builds: Vec<f64> = samples.iter().map(|s| s.0 / layers as f64).collect();
+            let evals: Vec<f64> = samples.iter().map(|s| s.1 / layers as f64).collect();
+            let med_build = median(builds.clone());
+            let med_eval = median(evals.clone());
+            let min_eval = evals.iter().cloned().fold(f64::INFINITY, f64::min);
+            let key_bytes = nb as f64 * dim as f64 * 2.0; // BF16 key plane read once
+            println!(
+                "indexer T={rows} layers={layers} nb={nb} emit_scores={} iters={iters} \
+                 eval_med={:.3}ms/layer eval_min={:.3}ms/layer build_med={:.3}ms/layer \
+                 key_plane={:.2}MB throughput={:.1}GB/s",
+                emit as u8,
+                med_eval * 1e3,
+                min_eval * 1e3,
+                med_build * 1e3,
+                key_bytes / 1e6,
+                key_bytes / med_eval / 1e9
+            );
+        }
     }
 }

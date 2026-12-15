@@ -1230,6 +1230,16 @@ async function runSessionNonStreaming(
   return { result, committed: session.turns > initialTurns };
 }
 
+async function timedPreflight(config: ChatConfig, run: () => Promise<ChatConfig>): Promise<ChatConfig> {
+  const preflightStartedAt = Date.now();
+  const constrainedConfig = await run();
+  const turnMeta = (config as TracedChatConfig).turnMeta;
+  if (turnMeta !== undefined) {
+    turnMeta.preflightMs = Math.max(0, Date.now() - preflightStartedAt);
+  }
+  return constrainedConfig;
+}
+
 /** Streaming counterpart to {@link runSessionNonStreaming}. */
 async function runSessionStreaming(
   session: ChatSession<SessionCapableModel>,
@@ -1250,7 +1260,7 @@ async function runSessionStreaming(
     // Fresh/replay requests carry their complete canonical history in
     // `messages`. Validate it before reset so context overflow cannot mutate
     // native state and still receives a JSON 400 before SSE begins.
-    const constrainedConfig = await session.preflightContextCapacity(messages, config);
+    const constrainedConfig = await timedPreflight(config, () => session.preflightContextCapacity(messages, config));
     // See `runSessionNonStreaming` for the full rationale. A fresh
     // JS session inherits the shared native model's KV cache from
     // prior requests; without an explicit `reset()` here the native
@@ -1282,7 +1292,9 @@ async function runSessionStreaming(
       // Tier-2 prompt-cache hits may carry only this new message in the HTTP
       // request while the leased ChatSession owns the prior conversation.
       // Preflight against that authoritative private history, not `messages`.
-      const constrainedConfig = await session.preflightPendingContextCapacity(last, config);
+      const constrainedConfig = await timedPreflight(config, () =>
+        session.preflightPendingContextCapacity(last, config),
+      );
       const initialTurns = session.turns;
       const images = last.images ?? undefined;
       return {
@@ -1297,7 +1309,9 @@ async function runSessionStreaming(
       if (!last.toolCallId) {
         throw new Error('tool message missing toolCallId');
       }
-      const constrainedConfig = await session.preflightPendingContextCapacity(last, config);
+      const constrainedConfig = await timedPreflight(config, () =>
+        session.preflightPendingContextCapacity(last, config),
+      );
       const initialTurns = session.turns;
       const images = last.images && last.images.length > 0 ? last.images : undefined;
       return {
@@ -1327,7 +1341,7 @@ async function runSessionStreaming(
   // reuse it on the replayed `chat_session_start_sync`. Block-paged models
   // likewise preserve content-verified native state; non-paged misses wipe
   // to block cross-request cache-affinity leakage.
-  const constrainedConfig = await session.preflightContextCapacity(messages, config);
+  const constrainedConfig = await timedPreflight(config, () => session.preflightContextCapacity(messages, config));
   if (resetNativeCache) {
     await session.reset();
   } else {
@@ -2425,6 +2439,7 @@ export async function handleCreateResponse(
             loadWaitMs: serverLoadWaitMs,
             resolveMs: serverModelResolveMs,
             preDispatchMs: serverTiming.server_pre_inference_ms,
+            handlerStartedAt,
           };
 
           // Hot-swap race guard inside the mutex.

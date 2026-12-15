@@ -1415,7 +1415,7 @@ impl HybridSchedulerBackend for Qwen3MoeInner {
 
     fn build_scheduled_prefix(
         &self,
-        _base: &Self::PrefixState,
+        base: &Self::PrefixState,
         effective_cached_prefix_len: usize,
         suffix_len: usize,
         _full_tokens: Vec<u32>,
@@ -1424,6 +1424,7 @@ impl HybridSchedulerBackend for Qwen3MoeInner {
         Qwen3MoePrefixState {
             effective_cached_prefix_len,
             suffix_len,
+            match_source: base.match_source,
         }
     }
 
@@ -1454,19 +1455,13 @@ impl HybridSchedulerBackend for Qwen3MoeInner {
             .map_err(Error::from_reason)?;
         Ok(match admission {
             PagedTurnAdmission::Ready(plan) => {
-                ScheduledPrefixAdmission::Ready(Qwen3MoePrefixState {
-                    effective_cached_prefix_len: plan.cached_prefix_len as usize,
-                    suffix_len: plan.suffix_len as usize,
-                })
+                ScheduledPrefixAdmission::Ready(Qwen3MoePrefixState::from_plan(&plan))
             }
             PagedTurnAdmission::Waiting {
                 provisional,
                 restore,
             } => ScheduledPrefixAdmission::Waiting {
-                provisional: Qwen3MoePrefixState {
-                    effective_cached_prefix_len: provisional.cached_prefix_len as usize,
-                    suffix_len: provisional.suffix_len as usize,
-                },
+                provisional: Qwen3MoePrefixState::from_plan(&provisional),
                 restore: *restore,
             },
         })
@@ -1494,10 +1489,7 @@ impl HybridSchedulerBackend for Qwen3MoeInner {
                 bytes_restored,
                 wait,
             } => Some(ScheduledRestoreResult {
-                prefix: Qwen3MoePrefixState {
-                    effective_cached_prefix_len: plan.cached_prefix_len as usize,
-                    suffix_len: plan.suffix_len as usize,
-                },
+                prefix: Qwen3MoePrefixState::from_plan(&plan),
                 bytes_restored,
                 wait,
                 materialized_blocks: self

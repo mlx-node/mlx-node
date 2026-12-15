@@ -114,6 +114,7 @@ pub use mlx_paged_attn::RestoreUploadBudget;
 use crate::array::{DType, MxArray};
 use crate::inference_trace::elapsed_ms;
 use crate::inference_trace::{enabled as inference_trace_enabled, write as write_inference_trace};
+use crate::profiling::PoolGrowStats;
 
 thread_local! {
     static BASE_GPU_STREAM: std::cell::Cell<Option<crate::stream::Stream>> =
@@ -914,6 +915,7 @@ struct AttachedCachedPrefix {
     blocks: Vec<Arc<PhysicalBlock>>,
     cached_blocks: usize,
     cached_token_count: u32,
+    cold_restored_blocks: u32,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -929,9 +931,26 @@ pub struct PagedTurnPlan {
     pub continued_live_prefix: bool,
     pub allocated_blocks: u32,
     pub cached_blocks: usize,
+    pub cold_restored_blocks: u32,
     pub total_budget: u32,
     pub suffix_len: u32,
     pub reason: PagedTurnPlanReason,
+}
+
+impl PagedTurnPlan {
+    /// Where the reused prompt prefix came from: `"warm_live"`, `"cold_cache"`,
+    /// `"ram_state"`, or `"none"`.
+    pub fn prefix_match_source(&self) -> &'static str {
+        if self.cached_prefix_len == 0 {
+            "none"
+        } else if self.continued_live_prefix {
+            "warm_live"
+        } else if self.cold_restored_blocks > 0 {
+            "cold_cache"
+        } else {
+            "ram_state"
+        }
+    }
 }
 
 mod turn_admission_types {
@@ -1379,6 +1398,10 @@ pub struct PagedKVCacheAdapter {
     /// a cleared one-shot MLX stream error cannot let a subsequent retry copy
     /// or publish incomplete KV pages before a full cache purge/reset.
     gpu_sync_faulted: bool,
+    /// Cumulative successful pool-grow timings, recorded exactly where
+    /// [`Self::grow_pool_to`] emits the `[MLX_TRACE] paged pool_grow` line.
+    /// Failed/partial grow attempts have no trace line stats and stay out.
+    pool_grow_totals: PoolGrowStats,
     /// Monotonic counter incremented every time `record_gpu_sync_fault()` is
     /// called (never reset), so per-wave completion checks distinguish a NEW
     /// fault raised during an open wave from an older sticky `gpu_sync_faulted`
@@ -1655,6 +1678,7 @@ impl PagedKVCacheAdapter {
             refusals: Mutex::new(BTreeMap::new()),
             growth_hold: false,
             gpu_sync_faulted: false,
+            pool_grow_totals: PoolGrowStats::default(),
             gpu_sync_fault_epoch: 0,
             memory_ceiling: None,
             admission: None,
@@ -2687,6 +2711,7 @@ impl PagedKVCacheAdapter {
                     continued_live_prefix: false,
                     allocated_blocks,
                     cached_blocks,
+                    cold_restored_blocks: 0,
                     total_budget,
                     suffix_len,
                     reason,
@@ -2697,6 +2722,7 @@ impl PagedKVCacheAdapter {
                 continued_live_prefix: false,
                 allocated_blocks: pending.reserved.len() as u32,
                 cached_blocks,
+                cold_restored_blocks: 0,
                 total_budget,
                 suffix_len,
                 reason,
@@ -2840,6 +2866,7 @@ impl PagedKVCacheAdapter {
                 continued_live_prefix: false,
                 allocated_blocks,
                 cached_blocks: restore.hot_cached_blocks + restored_block_count,
+                cold_restored_blocks: u32::try_from(restored_block_count).unwrap_or(u32::MAX),
                 total_budget: restore.total_budget,
                 suffix_len,
                 reason: restore.reason,
@@ -3399,67 +3426,75 @@ impl PagedKVCacheAdapter {
             && prompt_tokens.starts_with(self.request_tokens())
             && self.request_tokens().len() <= max_live_continue_tokens;
 
-        let (cached_prefix_len, continued_live_prefix, allocated_blocks, cached_blocks, reason) =
-            if can_continue {
-                let booked = match booking {
-                    SuffixBooking::Prompt => total_budget,
-                    SuffixBooking::HitOnly => self.request_tokens().len() as u32,
-                };
-                match self.continue_turn(prompt_tokens, booked) {
-                    Ok((prior_token_count, newly_allocated)) => (
-                        prior_token_count,
-                        true,
-                        newly_allocated,
-                        self.num_allocated_blocks(),
-                        PagedTurnPlanReason::ContinuedLivePrefix,
-                    ),
-                    Err(_) => {
-                        let _ = self.release_request();
-                        self.reset_for_new_request(seq_id)?;
-                        let prefix = self.find_cached_prefix_for_prepare(
-                            prompt_tokens,
-                            prefix_keys,
-                            cache_salt,
-                            skip_lookup,
-                            max_cache_hit_tokens,
-                            precomputed_chain,
-                        )?;
-                        let allocated = self.allocate_suffix_blocks(
-                            booking.total(total_budget, prefix.cached_token_count),
-                        )?;
-                        (
-                            prefix.cached_token_count,
-                            false,
-                            allocated,
-                            prefix.cached_blocks,
-                            PagedTurnPlanReason::ContinueFailedReset,
-                        )
-                    }
-                }
-            } else {
-                if self.block_table().is_some() {
-                    let _ = self.release_request();
-                }
-                self.reset_for_new_request(seq_id)?;
-                let prefix = self.find_cached_prefix_for_prepare(
-                    prompt_tokens,
-                    prefix_keys,
-                    cache_salt,
-                    skip_lookup,
-                    max_cache_hit_tokens,
-                    precomputed_chain,
-                )?;
-                let allocated = self.allocate_suffix_blocks(
-                    booking.total(total_budget, prefix.cached_token_count),
-                )?;
-                (
-                    prefix.cached_token_count,
-                    false,
-                    allocated,
-                    prefix.cached_blocks,
-                    PagedTurnPlanReason::FreshReset,
-                )
+        let (
+            cached_prefix_len,
+            continued_live_prefix,
+            allocated_blocks,
+            cached_blocks,
+            cold_restored_blocks,
+            reason,
+        ) = if can_continue {
+            let booked = match booking {
+                SuffixBooking::Prompt => total_budget,
+                SuffixBooking::HitOnly => self.request_tokens().len() as u32,
             };
+            match self.continue_turn(prompt_tokens, booked) {
+                Ok((prior_token_count, newly_allocated)) => (
+                    prior_token_count,
+                    true,
+                    newly_allocated,
+                    self.num_allocated_blocks(),
+                    0,
+                    PagedTurnPlanReason::ContinuedLivePrefix,
+                ),
+                Err(_) => {
+                    let _ = self.release_request();
+                    self.reset_for_new_request(seq_id)?;
+                    let prefix = self.find_cached_prefix_for_prepare(
+                        prompt_tokens,
+                        prefix_keys,
+                        cache_salt,
+                        skip_lookup,
+                        max_cache_hit_tokens,
+                        precomputed_chain,
+                    )?;
+                    let allocated = self.allocate_suffix_blocks(
+                        booking.total(total_budget, prefix.cached_token_count),
+                    )?;
+                    (
+                        prefix.cached_token_count,
+                        false,
+                        allocated,
+                        prefix.cached_blocks,
+                        prefix.cold_restored_blocks,
+                        PagedTurnPlanReason::ContinueFailedReset,
+                    )
+                }
+            }
+        } else {
+            if self.block_table().is_some() {
+                let _ = self.release_request();
+            }
+            self.reset_for_new_request(seq_id)?;
+            let prefix = self.find_cached_prefix_for_prepare(
+                prompt_tokens,
+                prefix_keys,
+                cache_salt,
+                skip_lookup,
+                max_cache_hit_tokens,
+                precomputed_chain,
+            )?;
+            let allocated = self
+                .allocate_suffix_blocks(booking.total(total_budget, prefix.cached_token_count))?;
+            (
+                prefix.cached_token_count,
+                false,
+                allocated,
+                prefix.cached_blocks,
+                prefix.cold_restored_blocks,
+                PagedTurnPlanReason::FreshReset,
+            )
+        };
 
         let suffix_len = total_budget.checked_sub(cached_prefix_len).ok_or_else(|| {
             format!(
@@ -3473,6 +3508,7 @@ impl PagedKVCacheAdapter {
             continued_live_prefix,
             allocated_blocks,
             cached_blocks,
+            cold_restored_blocks,
             total_budget,
             suffix_len,
             reason,
@@ -3696,6 +3732,7 @@ impl PagedKVCacheAdapter {
                 blocks: Vec::new(),
                 cached_blocks: 0,
                 cached_token_count: 0,
+                cold_restored_blocks: 0,
             });
         }
 
@@ -3920,6 +3957,7 @@ impl PagedKVCacheAdapter {
             blocks: returned_blocks,
             cached_blocks,
             cached_token_count: self.cached_token_count,
+            cold_restored_blocks: u32::try_from(cold_restored_blocks).unwrap_or(u32::MAX),
         })
     }
 
@@ -4628,6 +4666,18 @@ impl PagedKVCacheAdapter {
         }
     }
 
+    /// Cumulative successful paged-KV pool-grow timings since load. A cheap
+    /// copy of plain counters, no lock and no GPU work.
+    pub fn pool_grow_totals(&self) -> PoolGrowStats {
+        self.pool_grow_totals
+    }
+
+    /// This adapter's pool-grow counters minus an earlier snapshot. Saturating,
+    /// so a stale baseline yields zero; useful for a per-turn delta.
+    pub fn pool_grow_delta_since(&self, baseline: PoolGrowStats) -> PoolGrowStats {
+        self.pool_grow_totals.delta_since(&baseline)
+    }
+
     /// Bytes a grow to `new_num_blocks` asks the governor for: the pool's
     /// new bytes beyond its own, and the grow's transient beside them.
     #[cfg(not(feature = "test-hooks"))]
@@ -4722,9 +4772,26 @@ impl PagedKVCacheAdapter {
             old_total_bytes as f64 / (1024.0 * 1024.0),
             new_total_bytes as f64 / (1024.0 * 1024.0),
         );
+        // Record cumulative telemetry at the same successful-grow point that
+        // emits the existing `[MLX_TRACE] paged pool_grow` line, whether or
+        // not tracing is enabled. Failed/partial grow attempts log warnings
+        // without grow stats and are deliberately not counted.
+        let (batches, alloc_ms, copy_ms, sync_ms, oom_retries) =
+            self.layer_kv_pool.last_grow_stats();
+        let drain_ms = grow_started.duration_since(started).as_secs_f64() * 1000.0;
+        let grow_ms = grow_started.elapsed().as_secs_f64() * 1000.0;
+        let total_ms = started.elapsed().as_secs_f64() * 1000.0;
+        self.pool_grow_totals.add_grow(
+            drain_ms,
+            grow_ms,
+            total_ms,
+            batches,
+            alloc_ms,
+            copy_ms,
+            sync_ms,
+            oom_retries,
+        );
         if inference_trace_enabled() {
-            let (batches, alloc_ms, copy_ms, sync_ms, oom_retries) =
-                self.layer_kv_pool.last_grow_stats();
             if batches > 0 {
                 write_inference_trace(format_args!(
                     "[MLX_TRACE] paged pool_grow blocks_before={} blocks_after={} old_mib={:.2} new_mib={:.2} drain_ms={:.3} grow_ms={:.3} ms={:.3} batches={} alloc_ms={:.3} copy_ms={:.3} sync_ms={:.3} oom_retries={}",
@@ -4732,9 +4799,9 @@ impl PagedKVCacheAdapter {
                     new_num_blocks,
                     old_total_bytes as f64 / (1024.0 * 1024.0),
                     new_total_bytes as f64 / (1024.0 * 1024.0),
-                    grow_started.duration_since(started).as_secs_f64() * 1000.0,
-                    grow_started.elapsed().as_secs_f64() * 1000.0,
-                    started.elapsed().as_secs_f64() * 1000.0,
+                    drain_ms,
+                    grow_ms,
+                    total_ms,
                     batches,
                     alloc_ms,
                     copy_ms,
@@ -4748,9 +4815,9 @@ impl PagedKVCacheAdapter {
                     new_num_blocks,
                     old_total_bytes as f64 / (1024.0 * 1024.0),
                     new_total_bytes as f64 / (1024.0 * 1024.0),
-                    grow_started.duration_since(started).as_secs_f64() * 1000.0,
-                    grow_started.elapsed().as_secs_f64() * 1000.0,
-                    started.elapsed().as_secs_f64() * 1000.0,
+                    drain_ms,
+                    grow_ms,
+                    total_ms,
                 ));
             }
         }
@@ -11411,6 +11478,26 @@ impl PagedKVCacheAdapter {
     /// removed, replaced, or moved (normal insertions do not bump it).
     pub fn prefix_cache_removal_epoch(&self) -> u64 {
         self.allocator_guard().prefix_cache_removal_epoch()
+    }
+
+    /// Prefix-cache blocks allocated away or explicitly evicted since load.
+    /// This is the pressure loss of the prefix cache, separate from
+    /// administrative removals (owner release, purge, shrink moves).
+    pub fn prefix_cache_evictions(&self) -> u64 {
+        self.allocator_guard().cached_evictions()
+    }
+
+    /// Drop the cache's logical reference on every cache-only prefix block
+    /// outside `keep` (the chains of states that remain RAM-resident and of
+    /// media entries). Blocks held by a request or marked as a live state
+    /// chain stay. This is an administrative, restorable-by-design eviction
+    /// of inactive prefix data, not a pressure eviction: it does not bump
+    /// `prefix_cache_evictions`. Returns the number of blocks freed.
+    pub(crate) fn evict_cached_prefix_blocks_outside(
+        &mut self,
+        keep: &std::collections::HashSet<u64>,
+    ) -> u32 {
+        self.allocator_guard().evict_cached_outside(keep)
     }
 
     /// Stable pointer identity of the underlying `BlockAllocator` for cache keys.

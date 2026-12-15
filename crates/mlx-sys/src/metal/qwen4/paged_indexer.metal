@@ -30,7 +30,7 @@ struct PagedIndexerParams {
   uint32_t num_inline_tiles;     // >0: tile_spans[group.x] encodes (r_local0 | (n_rows << 16))
   uint32_t emit_scores;          // >0: score dense rows too & write out_scores [all_rows, topk]
   uint32_t num_parts;            // >0: 2-stage chunked radix11 partition count (0 for 1-stage)
-  uint32_t _pad2;
+  uint32_t tile_stride;          // score kernel grid stride in 32-block tiles (grid_y)
   uint32_t tile_spans[16];
 };
 static_assert(sizeof(PagedIndexerParams) == 128, "PagedIndexerParams ABI");
@@ -44,11 +44,14 @@ constant constexpr uint kIdxChunks = (kIdxDim * sizeof(bfloat)) / sizeof(uint4);
 
 struct IndexerScoreTile {
   union {
-    alignas(16) bfloat q[kIdxScoreRows * kIdxHeads * kIdxDim];                // 8 KB
-    alignas(16) float products[kIdxScoreRows * kIdxHeads * kIdxScoreBlocks];  // 4 KB
-    alignas(16) ulong k_row_off[kIdxScoreBlocks];                             // 256 B
+    alignas(16) bfloat q[kIdxScoreRows * kIdxHeads * kIdxDim];                 // 8 KB
+    alignas(16) float products_q[kIdxScoreRows * kIdxHeads * kIdxScoreBlocks]; // 4 KB
+    alignas(16) ulong k_row_off[kIdxScoreBlocks];                              // 256 B
   };
-  alignas(16) bfloat k[kIdxScoreBlocks * kIdxDim];                            // 8 KB
+  union {
+    alignas(16) bfloat k[kIdxScoreBlocks * kIdxDim];                           // 8 KB
+    alignas(16) float products_k[kIdxScoreRows * kIdxHeads * kIdxScoreBlocks]; // 4 KB
+  };
 };
 static_assert(sizeof(IndexerScoreTile) == 16384, "IndexerScoreTile 16KB ABI");
 
@@ -78,18 +81,54 @@ inline bool load_paged_index_key_ptr(
   return true;
 }
 
+// Resolve one logical index block to its BF16 row offset in the paged plane,
+// or `~0ul` when the block is past `max_nb`, its row has no lane, or its page
+// table entry is invalid. Shared by the per-thread K gather (which computes the
+// two block offsets it owns in registers) and the multi-sub-tile page lookup.
+inline ulong index_block_row_off(
+    uint blk,
+    uint max_nb,
+    int lane_id,
+    const device int* block_tables,
+    constant PagedIndexerParams& p) {
+  if (lane_id < 0 || blk >= max_nb) {
+    return ~0ul;
+  }
+  const uint rpp = p.index_rows_per_page;
+  const bool pow2 = (rpp != 0u) && ((rpp & (rpp - 1u)) == 0u);
+  const uint page_idx = pow2 ? (blk >> metal::ctz(rpp)) : (blk / rpp);
+  if (page_idx >= p.max_pages_per_lane) {
+    return ~0ul;
+  }
+  const int phys_page =
+      block_tables[ulong(lane_id) * ulong(p.max_pages_per_lane) + ulong(page_idx)];
+  if (phys_page < 0 || uint(phys_page) >= p.num_pages) {
+    return ~0ul;
+  }
+  const uint slot = pow2 ? (blk & (rpp - 1u)) : (blk - page_idx * rpp);
+  return (ulong(uint(phys_page)) * ulong(rpp) + ulong(slot)) * ulong(kIdxDim);
+}
+
 // ============================================================================
-// 1. Apple10+ NAX Score Kernels (`qwen4_paged_indexer_score_nax` [m8] and
-//    versioned `qwen4_paged_indexer_score_nax_m16` [m16])
-//    Grid: (ceil(tile_rows / kMaxRows), ceil(max_blocks / 32), 1), TG: (256, 1, 1)
+// 1. Apple10+ NAX Score Kernels (`qwen4_paged_indexer_score_nax[_qres]` [m8]
+//    and versioned `qwen4_paged_indexer_score_nax_m16[_qres]` [m16])
+//    Grid: (ceil(tile_rows / kMaxRows), grid_y, 1), TG: (256, 1, 1)
 //    Q-in-X / K-in-Y grid layout shares the same K block slice across adjacent
 //    X threadgroups in L2/SLC.
-//    16 KB TG SRAM (`tile.products` & `tile.k_row_off` aliased onto `tile.q`
-//    -> 2 TGs fit in 32 KB!).
+//    16 KB TG SRAM: the Q-resident path keeps `tile.q` alongside a union of
+//    `tile.k` / `tile.products_k`; >8-row spans alias `tile.products_q` and
+//    `tile.k_row_off` onto `tile.q`. Two TGs fit in 32 KB either way.
 //    Lifts page-table lookup to 32 threads ONCE before the 512-chunk K gather,
 //    then loops in 8-row MPP matmul2d(32, 32, 128) sub-tiles when all active
 //    rows share a lane; falls back seamlessly to coalesced SIMD inside the TG
 //    when a tile spans multiple lanes or < 4 rows.
+//
+//    Decode/verify spans of <= 8 rows use the persistent q-resident path:
+//    each threadgroup loads `tile.q` ONCE, then walks its contiguous range of
+//    32-block K tiles with software-pipelined K prefetch into registers and
+//    products stored over the consumed K buffer. The score tile stays 16 KB,
+//    so both TGs per core stay resident. Pages/tie semantics are unchanged:
+//    the same MPP matmul2d(32, 32, 128) produces every score.
 // ============================================================================
 template <uint kMaxRows>
 __attribute__((always_inline)) inline void qwen4_paged_indexer_score_nax_impl(
@@ -105,10 +144,6 @@ __attribute__((always_inline)) inline void qwen4_paged_indexer_score_nax_impl(
     uint tid,
     uint lane,
     uint sg) {
-  const uint block0 = group.y * kIdxScoreBlocks;
-  if (block0 >= p.max_blocks) {
-    return;
-  }
   uint r_local0;
   uint n_rows;
   if (p.num_inline_tiles > 0u) {
@@ -145,31 +180,135 @@ __attribute__((always_inline)) inline void qwen4_paged_indexer_score_nax_impl(
   }
   // If every row in this tile is dense (nb <= topk, unless emit_scores is set)
   // or past its blocks, skip.
-  if ((p.emit_scores == 0u && max_nb <= p.topk) || max_nb == 0u || block0 >= max_nb) {
+  if ((p.emit_scores == 0u && max_nb <= p.topk) || max_nb == 0u) {
+    return;
+  }
+  // Each threadgroup walks a contiguous range of 32-block tiles. Keeping the
+  // ranges contiguous preserves score/K locality across adjacent tiles and
+  // keeps the per-TG prefetch next to the tile it just consumed. When a legacy
+  // caller leaves `tile_stride == 0`, default to one tile per TG (`total_tiles`).
+  const uint total_tiles = (max_nb + kIdxScoreBlocks - 1u) / kIdxScoreBlocks;
+  const uint grid_stride = (p.tile_stride == 0u) ? total_tiles : p.tile_stride;
+  const uint tiles_per_tg = (total_tiles + grid_stride - 1u) / grid_stride;
+  const uint tile_begin = group.y * tiles_per_tg;
+  const uint tile_end = min(total_tiles, tile_begin + tiles_per_tg);
+  if (tile_begin >= tile_end) {
     return;
   }
 
   if (same_lane && n_rows >= 4u) {
+    if (n_rows <= kIdxScoreRows) {
+      // Persistent q-resident path: one 8-row Q load per threadgroup, then a
+      // walk over the contiguous 32-block K tiles assigned to this TG. The
+      // consumed K buffer is reused for the MPP products, and the next tile's
+      // K is prefetched into registers before the current matmul.
+      const device uint4* q_src = reinterpret_cast<const device uint4*>(
+          iq_rot + ulong(row0) * ulong(kIdxHeads * kIdxDim));
+      for (uint chunk = tid; chunk < kIdxScoreRows * kIdxHeads * kIdxChunks;
+           chunk += kIdxScoreThreads) {
+        const uint r = chunk / (kIdxHeads * kIdxChunks);
+        reinterpret_cast<threadgroup uint4*>(tile.q)[chunk] =
+            (r < n_rows) ? q_src[chunk] : uint4(0u);
+      }
+
+      constexpr ushort M = kIdxScoreRows * kIdxHeads;
+      constexpr ushort N = kIdxScoreBlocks;
+      constexpr ushort D = kIdxDim;
+      auto qt = tensor(tile.q, dextents<int, 2>{D, M}, array<int, 2>{1, D});
+      auto kt = tensor(tile.k, dextents<int, 2>{D, N}, array<int, 2>{1, D});
+      auto pt = tensor(tile.products_k, dextents<int, 2>{N, M}, array<int, 2>{1, N});
+      auto q0 = qt.template slice<D, M>(0, 0);
+      auto k0 = kt.template slice<D, N>(0, 0);
+      constexpr auto desc = matmul2d_descriptor(
+          M, N, D, false, true, false, matmul2d_descriptor::mode::multiply);
+      matmul2d<desc, execution_simdgroups<kIdxScoreThreads / 32u>> product;
+
+      // Each thread owns chunks `tid` and `tid + 256`: blocks `tid >> 4` and
+      // `16 + (tid >> 4)`, both at chunk column `tid & 15`.
+      const uint b_lo = tid >> 4u;
+      const uint b_hi = b_lo + 16u;
+      const uint chunk_col = tid & 15u;
+      auto fetch_k_chunk = [&](uint block0, uint b) -> uint4 {
+        const uint blk = block0 + b;
+        if (lane0 < 0 || blk >= max_nb) {
+          return uint4(0u);
+        }
+        const ulong row_off =
+            index_block_row_off(blk, max_nb, lane0, block_tables, p);
+        if (row_off == ~0ul) {
+          return uint4(0u);
+        }
+        return reinterpret_cast<const device uint4*>(plane + row_off)[chunk_col];
+      };
+
+      uint4 cur0 = fetch_k_chunk(tile_begin * kIdxScoreBlocks, b_lo);
+      uint4 cur1 = fetch_k_chunk(tile_begin * kIdxScoreBlocks, b_hi);
+      reinterpret_cast<threadgroup uint4*>(tile.k)[tid] = cur0;
+      reinterpret_cast<threadgroup uint4*>(tile.k)[tid + kIdxScoreThreads] = cur1;
+      // Also publishes the one-time Q load above.
+      threadgroup_barrier(mem_flags::mem_threadgroup);
+
+      for (uint tile_idx = tile_begin; tile_idx < tile_end; ++tile_idx) {
+        const uint block0 = tile_idx * kIdxScoreBlocks;
+        const bool has_next = tile_idx + 1u < tile_end;
+        uint4 pref0 = uint4(0u);
+        uint4 pref1 = uint4(0u);
+        if (has_next) {
+          const uint next_block0 = block0 + kIdxScoreBlocks;
+          pref0 = fetch_k_chunk(next_block0, b_lo);
+          pref1 = fetch_k_chunk(next_block0, b_hi);
+        }
+
+        auto dots = product.template get_destination_cooperative_tensor<
+            decltype(q0), decltype(k0), float>();
+        product.run(q0, k0, dots);
+        // Every thread must finish reading `tile.k` before products alias it.
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        dots.store(pt.template slice<N, M>(0, 0));
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        for (uint idx = tid; idx < kIdxScoreRows * kIdxScoreBlocks;
+             idx += kIdxScoreThreads) {
+          const uint r = idx / kIdxScoreBlocks;
+          const uint b = idx % kIdxScoreBlocks;
+          if (r >= n_rows) continue;
+          const uint blk = block0 + b;
+          const int nb_r = nb_per_row[row0 + r];
+          if ((p.emit_scores == 0u && nb_r <= int(p.topk)) || nb_r <= 0) continue;
+          const uint nb_u = min(uint(nb_r), p.max_blocks);
+          if (blk >= nb_u) continue;
+          float s = 0.0f;
+#pragma unroll
+          for (uint h = 0u; h < kIdxHeads; ++h) {
+            s += max(tile.products_k[(r * kIdxHeads + h) * kIdxScoreBlocks + b], 0.0f);
+          }
+          scores[ulong(r_local0 + r) * ulong(p.score_stride) + ulong(blk)] =
+              s * p.scale;
+        }
+
+        if (has_next) {
+          // Join before overwriting products/K, then stage the prefetched K.
+          threadgroup_barrier(mem_flags::mem_threadgroup);
+          reinterpret_cast<threadgroup uint4*>(tile.k)[tid] = pref0;
+          reinterpret_cast<threadgroup uint4*>(tile.k)[tid + kIdxScoreThreads] =
+              pref1;
+          threadgroup_barrier(mem_flags::mem_threadgroup);
+        }
+      }
+      return;
+    }
+
+    // 9..16-row spans (> 8 rows, m16 only): keep Q sub-tiled (two 8-row
+    // matmuls) and product-aliased Q as before. The host keeps these spans on
+    // one tile per threadgroup (`tile_stride == tile_block_groups`).
+    const uint block0 = tile_begin * kIdxScoreBlocks;
     // Lift page-table lookup out of the 512-chunk loop: 32 threads resolve the
     // 32 block row offsets ONCE into aliased `tile.k_row_off[0..31]`.
     constexpr ulong kInvalidRow = ~0ul;
     if (tid < kIdxScoreBlocks) {
       const uint blk = block0 + tid;
-      ulong row_off = kInvalidRow;
-      if (blk < max_nb && lane0 >= 0) {
-        const uint rpp = p.index_rows_per_page;
-        const bool pow2 = (rpp != 0u) && ((rpp & (rpp - 1u)) == 0u);
-        const uint page_idx = pow2 ? (blk >> metal::ctz(rpp)) : (blk / rpp);
-        if (page_idx < p.max_pages_per_lane) {
-          const int phys_page = block_tables[
-              ulong(lane0) * ulong(p.max_pages_per_lane) + ulong(page_idx)];
-          if (phys_page >= 0 && uint(phys_page) < p.num_pages) {
-            const uint slot = pow2 ? (blk & (rpp - 1u)) : (blk - page_idx * rpp);
-            row_off = (ulong(phys_page) * ulong(rpp) + ulong(slot)) * ulong(kIdxDim);
-          }
-        }
-      }
-      tile.k_row_off[tid] = row_off;
+      tile.k_row_off[tid] =
+          index_block_row_off(blk, max_nb, lane0, block_tables, p);
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
 
@@ -192,7 +331,7 @@ __attribute__((always_inline)) inline void qwen4_paged_indexer_score_nax_impl(
     constexpr ushort D = kIdxDim;
     auto qt = tensor(tile.q, dextents<int, 2>{D, M}, array<int, 2>{1, D});
     auto kt = tensor(tile.k, dextents<int, 2>{D, N}, array<int, 2>{1, D});
-    auto pt = tensor(tile.products, dextents<int, 2>{N, M}, array<int, 2>{1, N});
+    auto pt = tensor(tile.products_q, dextents<int, 2>{N, M}, array<int, 2>{1, N});
     auto q0 = qt.template slice<D, M>(0, 0);
     auto k0 = kt.template slice<D, N>(0, 0);
     constexpr auto desc = matmul2d_descriptor(
@@ -237,7 +376,7 @@ __attribute__((always_inline)) inline void qwen4_paged_indexer_score_nax_impl(
         float s = 0.0f;
 #pragma unroll
         for (uint h = 0u; h < kIdxHeads; ++h) {
-          s += max(tile.products[(r * kIdxHeads + h) * kIdxScoreBlocks + b], 0.0f);
+          s += max(tile.products_q[(r * kIdxHeads + h) * kIdxScoreBlocks + b], 0.0f);
         }
         scores[ulong(r_local0 + r_off) * ulong(p.score_stride) + ulong(blk)] = s * p.scale;
       }
@@ -246,38 +385,41 @@ __attribute__((always_inline)) inline void qwen4_paged_indexer_score_nax_impl(
   }
 
   // Coalesced SIMD path for mixed-lane or narrow (<4 rows) tiles.
-  for (uint r = 0u; r < n_rows; ++r) {
-    const uint row = row0 + r;
-    const int nb_i = nb_per_row[row];
-    if ((p.emit_scores == 0u && nb_i <= int(p.topk)) || nb_i <= 0) {
-      continue;
-    }
-    const uint nb = min(uint(nb_i), p.max_blocks);
-    if (block0 >= nb) {
-      continue;
-    }
-    const int row_lane = row_to_lane[row];
-    const device bfloat* qbase = iq_rot + ulong(row) * ulong(kIdxHeads * kIdxDim);
-    const float4 q0 = float4(*reinterpret_cast<const device bfloat4*>(qbase + 0u * kIdxDim + lane * 4u));
-    const float4 q1 = float4(*reinterpret_cast<const device bfloat4*>(qbase + 1u * kIdxDim + lane * 4u));
-    const float4 q2 = float4(*reinterpret_cast<const device bfloat4*>(qbase + 2u * kIdxDim + lane * 4u));
-    const float4 q3 = float4(*reinterpret_cast<const device bfloat4*>(qbase + 3u * kIdxDim + lane * 4u));
-    for (uint bi = 0u; bi < 4u; ++bi) {
-      const uint blk = block0 + sg * 4u + bi;
-      if (blk >= nb) continue;
-      const device bfloat* kptr = nullptr;
-      float score = 0.0f;
-      if (load_paged_index_key_ptr(blk, row_lane, plane, block_tables, p, kptr)) {
-        const float4 kf =
-            float4(*reinterpret_cast<const device bfloat4*>(kptr + lane * 4u));
-        const float d0 = simd_sum(dot(q0, kf));
-        const float d1 = simd_sum(dot(q1, kf));
-        const float d2 = simd_sum(dot(q2, kf));
-        const float d3 = simd_sum(dot(q3, kf));
-        score = (max(d0, 0.0f) + max(d1, 0.0f) + max(d2, 0.0f) + max(d3, 0.0f)) * p.scale;
+  for (uint tile_idx = tile_begin; tile_idx < tile_end; ++tile_idx) {
+    const uint block0 = tile_idx * kIdxScoreBlocks;
+    for (uint r = 0u; r < n_rows; ++r) {
+      const uint row = row0 + r;
+      const int nb_i = nb_per_row[row];
+      if ((p.emit_scores == 0u && nb_i <= int(p.topk)) || nb_i <= 0) {
+        continue;
       }
-      if (lane == 0u) {
-        scores[ulong(r_local0 + r) * ulong(p.score_stride) + ulong(blk)] = score;
+      const uint nb = min(uint(nb_i), p.max_blocks);
+      if (block0 >= nb) {
+        continue;
+      }
+      const int row_lane = row_to_lane[row];
+      const device bfloat* qbase = iq_rot + ulong(row) * ulong(kIdxHeads * kIdxDim);
+      const float4 q0 = float4(*reinterpret_cast<const device bfloat4*>(qbase + 0u * kIdxDim + lane * 4u));
+      const float4 q1 = float4(*reinterpret_cast<const device bfloat4*>(qbase + 1u * kIdxDim + lane * 4u));
+      const float4 q2 = float4(*reinterpret_cast<const device bfloat4*>(qbase + 2u * kIdxDim + lane * 4u));
+      const float4 q3 = float4(*reinterpret_cast<const device bfloat4*>(qbase + 3u * kIdxDim + lane * 4u));
+      for (uint bi = 0u; bi < 4u; ++bi) {
+        const uint blk = block0 + sg * 4u + bi;
+        if (blk >= nb) continue;
+        const device bfloat* kptr = nullptr;
+        float score = 0.0f;
+        if (load_paged_index_key_ptr(blk, row_lane, plane, block_tables, p, kptr)) {
+          const float4 kf =
+              float4(*reinterpret_cast<const device bfloat4*>(kptr + lane * 4u));
+          const float d0 = simd_sum(dot(q0, kf));
+          const float d1 = simd_sum(dot(q1, kf));
+          const float d2 = simd_sum(dot(q2, kf));
+          const float d3 = simd_sum(dot(q3, kf));
+          score = (max(d0, 0.0f) + max(d1, 0.0f) + max(d2, 0.0f) + max(d3, 0.0f)) * p.scale;
+        }
+        if (lane == 0u) {
+          scores[ulong(r_local0 + r) * ulong(p.score_stride) + ulong(blk)] = score;
+        }
       }
     }
   }
@@ -302,6 +444,42 @@ __attribute__((always_inline)) inline void qwen4_paged_indexer_score_nax_impl(
 }
 
 [[kernel, max_total_threads_per_threadgroup(256)]] void qwen4_paged_indexer_score_nax_m16(
+    const device bfloat* iq_rot [[buffer(0)]],       // [all_rows, 4, 128]
+    const device bfloat* plane [[buffer(1)]],        // [num_pages, index_rows_per_page, 128]
+    const device int* block_tables [[buffer(2)]],    // [num_lanes, max_pages_per_lane]
+    const device int* row_to_lane [[buffer(3)]],     // [all_rows]
+    const device int* nb_per_row [[buffer(4)]],      // [all_rows]
+    device float* scores [[buffer(5)]],              // [tile_rows, score_stride]
+    constant PagedIndexerParams& p [[buffer(6)]],
+    uint2 group [[threadgroup_position_in_grid]],
+    uint tid [[thread_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]],
+    uint sg [[simdgroup_index_in_threadgroup]]) {
+  threadgroup IndexerScoreTile tile;
+  qwen4_paged_indexer_score_nax_impl<16u>(
+      iq_rot, plane, block_tables, row_to_lane, nb_per_row, scores, p, tile,
+      group, tid, lane, sg);
+}
+
+[[kernel, max_total_threads_per_threadgroup(256)]] void qwen4_paged_indexer_score_nax_qres(
+    const device bfloat* iq_rot [[buffer(0)]],       // [all_rows, 4, 128]
+    const device bfloat* plane [[buffer(1)]],        // [num_pages, index_rows_per_page, 128]
+    const device int* block_tables [[buffer(2)]],    // [num_lanes, max_pages_per_lane]
+    const device int* row_to_lane [[buffer(3)]],     // [all_rows]
+    const device int* nb_per_row [[buffer(4)]],      // [all_rows]
+    device float* scores [[buffer(5)]],              // [tile_rows, score_stride]
+    constant PagedIndexerParams& p [[buffer(6)]],
+    uint2 group [[threadgroup_position_in_grid]],
+    uint tid [[thread_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]],
+    uint sg [[simdgroup_index_in_threadgroup]]) {
+  threadgroup IndexerScoreTile tile;
+  qwen4_paged_indexer_score_nax_impl<8u>(
+      iq_rot, plane, block_tables, row_to_lane, nb_per_row, scores, p, tile,
+      group, tid, lane, sg);
+}
+
+[[kernel, max_total_threads_per_threadgroup(256)]] void qwen4_paged_indexer_score_nax_m16_qres(
     const device bfloat* iq_rot [[buffer(0)]],       // [all_rows, 4, 128]
     const device bfloat* plane [[buffer(1)]],        // [num_pages, index_rows_per_page, 128]
     const device int* block_tables [[buffer(2)]],    // [num_lanes, max_pages_per_lane]

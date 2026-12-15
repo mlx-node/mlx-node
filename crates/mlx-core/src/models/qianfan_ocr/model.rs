@@ -1061,6 +1061,8 @@ impl QianfanOCRInner {
                     itl_ms: None,
                     ttft_parts_ms: None,
                     decode_gap_causes: None,
+                    pool_grow: None,
+                    prefix_match_source: None,
                 })
             } else {
                 None
@@ -1448,6 +1450,8 @@ impl QianfanOCRInner {
                     itl_ms: None,
                     ttft_parts_ms: None,
                     decode_gap_causes: None,
+                    pool_grow: None,
+                    prefix_match_source: None,
                 })
             } else {
                 None
