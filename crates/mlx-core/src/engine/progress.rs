@@ -45,6 +45,17 @@ const UNKNOWN: u32 = u32::MAX;
 /// A microsecond stamp before it is set.
 const UNSET: u64 = 0;
 
+fn slot_reason_name(reason: u8) -> Option<&'static str> {
+    match reason {
+        SLOT_REASON_EXCLUSIVE => Some("exclusive"),
+        SLOT_REASON_COALESCE => Some("coalesce"),
+        SLOT_REASON_PREFILL_ORDER => Some("prefill_order"),
+        SLOT_REASON_MEMORY => Some("memory"),
+        SLOT_REASON_LANE => Some("lane"),
+        _ => None,
+    }
+}
+
 mod waiting_vis {
     /// What a turn waits on before its prefill.
     #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -142,6 +153,9 @@ pub struct TurnProgress {
     created: Instant,
     phase: AtomicU8,
     slot_reason: AtomicU8,
+    /// The last non-`none` slot reason observed; retained after the turn
+    /// leaves `slot` so completion records can still report why it waited.
+    last_slot_reason: AtomicU8,
     prefill_total: AtomicU32,
     prefill_done: AtomicU32,
     cached_tokens: AtomicU32,
@@ -176,6 +190,7 @@ impl TurnProgress {
             created: Instant::now(),
             phase: AtomicU8::new(PHASE_QUEUED),
             slot_reason: AtomicU8::new(SLOT_REASON_NONE),
+            last_slot_reason: AtomicU8::new(SLOT_REASON_NONE),
             prefill_total: AtomicU32::new(UNKNOWN),
             prefill_done: AtomicU32::new(UNKNOWN),
             cached_tokens: AtomicU32::new(UNKNOWN),
@@ -263,6 +278,7 @@ impl TurnProgress {
         }
         self.picked_up();
         let next_phase = next.phase();
+        let next_slot_reason = next.slot_reason();
         // `Slot` and `Drain` share `PHASE_SLOT` and `self.slot`: moving between
         // them flips only `slot_reason` so `slot_ms` ticks continuously without
         // close/reopen churn.
@@ -273,8 +289,11 @@ impl TurnProgress {
                 time.open(now);
             }
         }
-        self.slot_reason
-            .store(next.slot_reason(), Ordering::Release);
+        if next_slot_reason != SLOT_REASON_NONE {
+            self.last_slot_reason
+                .store(next_slot_reason, Ordering::Release);
+        }
+        self.slot_reason.store(next_slot_reason, Ordering::Release);
         self.phase.store(next_phase, Ordering::Release);
     }
 
@@ -486,18 +505,12 @@ impl TurnProgress {
     pub fn snapshot(&self) -> ChatStreamProgress {
         let phase = self.phase.load(Ordering::Acquire);
         let slot_reason = if phase == PHASE_SLOT {
-            match self.slot_reason.load(Ordering::Acquire) {
-                SLOT_REASON_EXCLUSIVE => Some("exclusive"),
-                SLOT_REASON_COALESCE => Some("coalesce"),
-                SLOT_REASON_PREFILL_ORDER => Some("prefill_order"),
-                SLOT_REASON_MEMORY => Some("memory"),
-                SLOT_REASON_LANE => Some("lane"),
-                _ => None,
-            }
-            .map(str::to_owned)
+            slot_reason_name(self.slot_reason.load(Ordering::Acquire)).map(str::to_owned)
         } else {
             None
         };
+        let last_slot_reason =
+            slot_reason_name(self.last_slot_reason.load(Ordering::Acquire)).map(str::to_owned);
         let now_us = self.now_us();
         let known = |v: u32| (v != UNKNOWN).then_some(v);
         // Acquire before the turn start: a set prefill start comes with it.
@@ -531,6 +544,7 @@ impl TurnProgress {
             .then(|| ms(prefill_start.saturating_sub(turn_start)));
         let decode_elapsed_ms =
             (first_token != UNSET).then(|| ms(clock_us.saturating_sub(first_token)));
+        let first_token_ms = (first_token != UNSET).then(|| ms(first_token));
         let since_done_ms = (end != UNSET).then(|| ms(now_us.saturating_sub(end)));
         let prefill_total = known(self.prefill_total.load(Ordering::Relaxed));
         // Relaxed loads can pair a new (smaller) total with an older done.
@@ -547,6 +561,7 @@ impl TurnProgress {
             }
             .to_string(),
             slot_reason,
+            last_slot_reason,
             wait_ms,
             slot_ms: waited(&self.slot),
             prepare_ms: waited(&self.prepare),
@@ -557,6 +572,7 @@ impl TurnProgress {
                 .then(|| self.generated.load(Ordering::Relaxed)),
             prefill_elapsed_ms,
             decode_elapsed_ms,
+            first_token_ms,
             setup_ms,
             since_done_ms,
         }

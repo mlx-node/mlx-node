@@ -2,9 +2,11 @@ import { describe, expect, it, vi } from 'vite-plus/test';
 
 vi.mock('@mlx-node/core', () => ({ __internal__: { clearCache: () => {} } }));
 
+import { RESIDENCY_DELTA_FIELDS } from '../../packages/server/src/metrics-trace.js';
 import {
   expertsLiveOf,
   loadProgressOf,
+  LOAD_RESIDENCY_FIELDS,
   pipelineStatsOf,
   readLoadProgress,
   readPipelineStats,
@@ -186,5 +188,75 @@ describe('residency snapshot', () => {
       counters: { bankSwitches: 5 },
     });
     expect(expertsLiveOf(deepseek!)).toEqual({ inMemory: 128, total: 128, streaming: true });
+  });
+
+  it("keeps Qwen4Exp's native prefill chunk separate from the residency counters", () => {
+    const qwen4: Record<string, unknown> = {
+      residency: 'direct',
+      partialExpertSlots: 256,
+      expertCount: 256,
+      prefillChunkTokens: 4096,
+    };
+    for (const key of LOAD_RESIDENCY_FIELDS) qwen4[key] = 0;
+    for (const key of RESIDENCY_DELTA_FIELDS) qwen4[key] = 0;
+
+    const snapshot = residencySnapshotOf(qwen4);
+    expect(snapshot?.prefillChunkTokens).toBe(4096);
+    expect(snapshot?.counters).not.toHaveProperty('prefillChunkTokens');
+
+    const withoutChunk: Record<string, unknown> = { ...qwen4 };
+    delete withoutChunk.prefillChunkTokens;
+    expect(residencySnapshotOf(withoutChunk)?.prefillChunkTokens).toBeUndefined();
+    expect(residencySnapshotOf({ ...qwen4, prefillChunkTokens: -1 })?.prefillChunkTokens).toBeUndefined();
+  });
+
+  it('treats the newer prefix* and wide multi-lane tree counters as optional for older native binaries', () => {
+    const olderOptionalKeys = [
+      'prefixStaleKvStates',
+      'prefixStatesRamDropped',
+      'prefixCacheEvictedBlocks',
+      'prefixDiskReadBusy',
+      'prefixDiskReadFailed',
+      'treeMultiAccepted',
+      'treeMultiWideCycles',
+      'treeMultiWideNodes',
+      'treeMultiWideVerifyMicros',
+      'treeMultiWideAccepted',
+    ] as const;
+
+    const base: Record<string, unknown> = {
+      residency: 'direct',
+      partialExpertSlots: 256,
+      expertCount: 256,
+    };
+    for (const key of LOAD_RESIDENCY_FIELDS) base[key] = 0;
+    for (const key of RESIDENCY_DELTA_FIELDS) base[key] = 0;
+
+    // Older native binary omits all 10 newer optional counters -> still succeeds.
+    const older: Record<string, unknown> = { ...base };
+    for (const key of olderOptionalKeys) delete older[key];
+    const olderSnap = residencySnapshotOf(older);
+    expect(olderSnap).not.toBeNull();
+    expect(olderSnap?.residency).toBe('direct');
+    for (const key of olderOptionalKeys) {
+      expect(olderSnap?.counters).not.toHaveProperty(key);
+    }
+
+    // Newer native binary provides them -> validated and preserved.
+    const newer: Record<string, unknown> = { ...older };
+    olderOptionalKeys.forEach((key, i) => {
+      newer[key] = i + 1;
+    });
+    const newerSnap = residencySnapshotOf(newer);
+    expect(newerSnap).not.toBeNull();
+    olderOptionalKeys.forEach((key, i) => {
+      expect(newerSnap?.counters[key]).toBe(i + 1);
+    });
+
+    // Invalid value on any present optional key rejects the snapshot.
+    for (const key of olderOptionalKeys) {
+      expect(residencySnapshotOf({ ...newer, [key]: -1 })).toBeNull();
+      expect(residencySnapshotOf({ ...newer, [key]: 'bad' })).toBeNull();
+    }
   });
 });

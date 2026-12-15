@@ -1474,6 +1474,8 @@ mod tests {
                 turn_history_pin: mlx_core::tokenizer::turn_history::TurnHistoryPin::Ambient,
                 ttft_parts_ms: None,
                 decode_gap_causes: None,
+                pool_grow: None,
+                prefix_match_source: None,
             },
         )
         .expect("scheduled finish");
@@ -1989,6 +1991,8 @@ mod tests {
                     turn_history_pin: mlx_core::tokenizer::turn_history::TurnHistoryPin::Ambient,
                     ttft_parts_ms: None,
                     decode_gap_causes: None,
+                    pool_grow: None,
+                    prefix_match_source: None,
                 },
             )
             .expect("sync finish_paged_turn");
@@ -2032,6 +2036,8 @@ mod tests {
                     turn_history_pin: mlx_core::tokenizer::turn_history::TurnHistoryPin::Ambient,
                     ttft_parts_ms: None,
                     decode_gap_causes: None,
+                    pool_grow: None,
+                    prefix_match_source: None,
                 },
             )
             .expect("stream finish_paged_turn");
@@ -2214,6 +2220,8 @@ mod tests {
                 turn_history_pin: mlx_core::tokenizer::turn_history::TurnHistoryPin::Ambient,
                 ttft_parts_ms: None,
                 decode_gap_causes: None,
+                pool_grow: None,
+                prefix_match_source: None,
                 profiler: &profiler,
                 stream_skip_special: false,
                 streamed_text_len: 0,

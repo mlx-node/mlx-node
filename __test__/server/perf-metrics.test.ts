@@ -324,8 +324,17 @@ describe('POST /v1/debug/perf-metrics', () => {
       profilePhases: [{ name: 'forward', totalMs: 42.5, avgUsPerToken: 8500, count: 5 }],
     });
     expect('perfMetrics' in lines[1]!).toBe(false);
-    expect('itlMs' in lines[1]!).toBe(false);
     expect('profilePhases' in lines[1]!).toBe(false);
+    expect(lines[1]!.itlMs).toEqual({
+      samples: 4,
+      mean: 16.5,
+      p50: 15,
+      p95: 22,
+      p99: 24,
+      max: 25,
+      stallsOver500Ms: 0,
+    });
     expect(lines[2]!.perfMetrics).toBe(true);
+    expect(lines[2]!.profilePhases).toEqual([{ name: 'forward', totalMs: 42.5, avgUsPerToken: 8500, count: 5 }]);
   });
 });

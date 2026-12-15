@@ -4009,6 +4009,12 @@ export interface ChatStreamProgress {
    */
   slotReason?: 'exclusive' | 'coalesce' | 'prefill_order' | 'memory' | 'lane' | undefined;
   /**
+   * The last non-`none` slot reason observed for this turn; retained after
+   * the turn leaves `slot`. `slot_reason` remains the live reason while
+   * `phase == 'slot'`.
+   */
+  lastSlotReason?: 'exclusive' | 'coalesce' | 'prefill_order' | 'memory' | 'lane' | undefined;
+  /**
    * Milliseconds from the request's creation to the model thread taking
    * it off its channel; runs until then, then frozen.
    */
@@ -4038,6 +4044,12 @@ export interface ChatStreamProgress {
   prefillElapsedMs?: number;
   /** Milliseconds from the first token to now, or to the end of the turn. */
   decodeElapsedMs?: number;
+  /**
+   * Milliseconds from native request creation to the first sampled token,
+   * including native wait, slot and prepare time; absent until the first
+   * token. Streaming turns only.
+   */
+  firstTokenMs?: number;
   /**
    * Milliseconds from the start of a whole turn to its prefill start,
    * when the prefill start moved there: `prefill_elapsed_ms` counted
@@ -5400,6 +5412,33 @@ export interface HarrierConfig {
  */
 export declare function hostFormFactor(): 'laptop' | 'desktop' | null;
 
+/**
+ * Read-only snapshot of host VM memory counters (`host_memory()`) and macOS
+ * thermal / low-power state (`NSProcessInfo`). Intended for periodic
+ * background sampling rather than per-turn dispatch.
+ */
+export declare function hostRuntimeStats(): HostRuntimeStats;
+
+/**
+ * Snapshot of host VM memory counters and macOS thermal / low-power state.
+ *
+ * Separated from [`ProcessMemoryStats`] so per-turn boundaries never incur
+ * `host_memory()` (`/proc/meminfo`, cgroup, `host_statistics64`) or
+ * `NSProcessInfo` overhead; intended for periodic background runtime sampling.
+ */
+export interface HostRuntimeStats {
+  /** Host available memory (free + clean file cache) in bytes (`None` if unreadable). */
+  hostAvailableBytes?: number;
+  /** Host wired memory in bytes (`None` if unreadable). */
+  hostWiredBytes?: number;
+  /** Host VM compressor pool physical bytes (`None` if unreadable). */
+  hostCompressorBytes?: number;
+  /** macOS `NSProcessInfo.thermalState` (`"nominal"`, `"fair"`, `"serious"`, `"critical"`), or `None` off macOS. */
+  thermalState?: string;
+  /** macOS `NSProcessInfo.isLowPowerModeEnabled`, or `None` off macOS. */
+  lowPowerMode?: boolean;
+}
+
 export interface HyV4FlashContextLimits {
   /** The context the load's admission budgets for. */
   effectiveWindowTokens: number;
@@ -5657,6 +5696,8 @@ export interface ItlStall {
   tokenIndex: number;
   /** Inter-token latency in milliseconds. */
   ms: number;
+  /** Milliseconds elapsed from the first emitted token to this stalled token's completion. */
+  offsetMs?: number;
 }
 
 /** Per-request inter-token latency (ITL) summary statistics (in milliseconds). */
@@ -5927,6 +5968,12 @@ export interface MemoryGovernorClaims {
   bytes: number;
   oldestMs: number;
 }
+
+/**
+ * Narrow, zero-syscall counter snapshot of the process memory governor for
+ * per-turn delta accounting, or `null` while no model is registered with it.
+ */
+export declare function memoryGovernorCounters(): TurnGovernorCounters | null;
 
 export interface MemoryGovernorCounters {
   replans: number;
@@ -6427,19 +6474,30 @@ export interface PerformanceMetrics {
   profilePhases?: Array<PhaseProfile>;
   /**
    * Optional per-request inter-token latency distribution and stall summary.
-   * Present when per-request `perfMetrics: true` and at least 2 tokens were emitted.
+   * Present when `reportPerformance: true` or `perfMetrics: true` and at
+   * least 2 tokens were emitted.
    */
   itlMs?: ItlStats;
   /**
-   * Optional per-turn scheduler TTFT attribution (ms). Present on ledger-scheduled
-   * turns when per-request `perfMetrics: true`.
+   * Optional per-turn scheduler TTFT attribution (ms). Present on scheduled
+   * turns when `reportPerformance: true` or `perfMetrics: true`.
    */
   ttftPartsMs?: TurnTtftPartsMs;
   /**
-   * Optional per-turn scheduler decode-gap cause counters. Present on ledger-scheduled
-   * turns when per-request `perfMetrics: true`.
+   * Optional per-turn scheduler decode-gap cause counters. Present on
+   * scheduled turns when `reportPerformance: true` or `perfMetrics: true`.
    */
   decodeGapCauses?: TurnDecodeGapCauses;
+  /**
+   * Optional per-turn paged-KV pool-grow timing. Present on scheduled
+   * paged turns when `reportPerformance: true` or `perfMetrics: true`.
+   */
+  poolGrow?: PoolGrowStats;
+  /**
+   * Where the reused prompt prefix came from: "warm_live", "ram_state",
+   * "ssd_state", "cold_cache", or "none".
+   */
+  prefixMatchSource?: string;
 }
 
 export interface PhaseProfile {
@@ -6469,6 +6527,40 @@ export interface PipelineStats {
   loadingMs: number;
   /** Milliseconds spent in the serving creations. */
   servingMs: number;
+}
+
+/**
+ * Paged-KV pool-grow timings from the `[MLX_TRACE] paged pool_grow` line.
+ *
+ * The adapter keeps these counters cumulative since load; the scheduler
+ * takes a snapshot at a turn's admission baseline and reports the delta at
+ * finish. Only successful grows that reach the trace line are counted. A
+ * grow that fails (including one that swapped some layers before failing)
+ * logs a warning without grow stats and is not represented here.
+ *
+ * `alloc_ms` / `copy_ms` / `sync_ms` / `oom_retries` are only accumulated
+ * when the grow reports batches > 0, mirroring the trace line's stats.
+ */
+export interface PoolGrowStats {
+  /** Successful pool grows recorded. */
+  count: number;
+  /** Wall time from `try_grow_pool` start to the trace point (ms). */
+  totalMs: number;
+  /**
+   * `try_grow_pool` start to `grow_to` start: GPU stream drains, pending
+   * pool-write flush and admission/headroom waits (ms).
+   */
+  drainMs: number;
+  /** `grow_to`, allocator growth and notification time (ms). */
+  growMs: number;
+  /** Per-layer allocation time inside `grow_to` (ms). */
+  allocMs: number;
+  /** Per-layer old-buffer copy time inside `grow_to` (ms). */
+  copyMs: number;
+  /** Per-layer allocation/copy synchronization inside `grow_to` (ms). */
+  syncMs: number;
+  /** OOM retries inside `grow_to`. */
+  oomRetries: number;
 }
 
 /**
@@ -6577,7 +6669,11 @@ export interface PrivacyToken {
 
 /**
  * Read-only snapshot of OS-level process footprint (`proc_pid_rusage`),
- * host swap usage (`vm.swapusage`), memorystatus level, and `iogpu.wired_limit_mb`.
+ * swap usage (`vm.swapusage`), memorystatus level, and `iogpu.wired_limit_mb`.
+ *
+ * Deliberately excludes `host_memory()` (`/proc/meminfo`, cgroup,
+ * `host_statistics64`) and `NSProcessInfo` reads so per-turn boundaries stay
+ * cheap; see [`host_runtime_stats`] for periodic host VM and thermal sampling.
  */
 export declare function processMemoryStats(): ProcessMemoryStats;
 
@@ -7413,10 +7509,77 @@ export interface Qwen4ExpResidencyInfo {
    */
   draftOneRowCycles: number;
   /**
-   * Decode steps since load that ran the rows of 2-4 scheduled turns in
+   * Decode steps since load that ran the rows of 2..=8 scheduled turns in
    * one pass (the lane step); a turn decoding alone adds none.
    */
   laneSteps: number;
+  /**
+   * Scheduled DFlash2 verify-tree cycles since load, by tree path, with
+   * the tree widths and phase wall times they spent. Solo cycles count per
+   * turn; multi-lane cycles count per wave and carry separate lane and
+   * total-node sums. Microsecond fields are cumulative wall time.
+   */
+  treeSoloCycles: number;
+  treeSoloNodes: number;
+  treeSoloProposeMicros: number;
+  treeSoloVerifyMicros: number;
+  /**
+   * Solo verify split: the forward call (graph build plus final eval) and
+   * the final eval alone. The outer readback/sync is `verify - forward`.
+   */
+  treeSoloVerifyForwardMicros: number;
+  treeSoloVerifyEvalMicros: number;
+  treeSoloCommitMicros: number;
+  treeMultiCycles: number;
+  treeMultiLanes: number;
+  treeMultiNodes: number;
+  treeMultiProposeMicros: number;
+  treeMultiVerifyMicros: number;
+  treeMultiCommitMicros: number;
+  treeMultiAccepted: number;
+  /**
+   * Multi-lane tree entries that had to drain a previous deferred tree
+   * commit before proposing, and the wall time those waits took.
+   */
+  treeCommitWaitCalls: number;
+  treeCommitWaitMicros: number;
+  /** Synchronous PLE layer calls inside the multi-lane tree pass. */
+  treePleCalls: number;
+  treePleMicros: number;
+  /**
+   * Multi-lane verify split by wave lane count 2/3/4/5+ (wide): cycles,
+   * verify rows, verify wall time, and accepted draft tokens. These sum into
+   * the aggregate multi-lane fields above, including `treeMultiAccepted`.
+   */
+  treeMulti2Cycles: number;
+  treeMulti2Nodes: number;
+  treeMulti2VerifyMicros: number;
+  treeMulti2Accepted: number;
+  treeMulti3Cycles: number;
+  treeMulti3Nodes: number;
+  treeMulti3VerifyMicros: number;
+  treeMulti3Accepted: number;
+  treeMulti4Cycles: number;
+  treeMulti4Nodes: number;
+  treeMulti4VerifyMicros: number;
+  treeMulti4Accepted: number;
+  treeMultiWideCycles: number;
+  treeMultiWideNodes: number;
+  treeMultiWideVerifyMicros: number;
+  treeMultiWideAccepted: number;
+  /**
+   * Multi-lane tree verify split a second way: the verify forward call
+   * (graph build plus final eval) and the final eval alone. The remainder
+   * of `tree_multi_verify_micros` is outer readback/sync.
+   */
+  treeMultiVerifyForwardMicros: number;
+  treeMultiVerifyEvalMicros: number;
+  /**
+   * Cached-only paged-KV prefix blocks allocated away or evicted by the
+   * prefix cache since load. A rising delta means the hot KV prefix was
+   * lost under pool pressure, separate from administrative removals.
+   */
+  prefixCacheEvictedBlocks: number;
   /**
    * Where the routed experts live: every one in a direct bank, partial
    * slots because the host refused the whole bank set or because the
@@ -7546,6 +7709,20 @@ export interface Qwen4ExpResidencyInfo {
    */
   prefixDroppedKv: number;
   prefixDroppedMemory: number;
+  /**
+   * States a prune found stale (missing cached KV chain, or a changed
+   * grid), and RAM copies of stored states released or removed for any
+   * reason including durable RAM drops and command resets.
+   */
+  prefixStaleKvStates: number;
+  prefixStatesRamDropped: number;
+  /**
+   * Durable-state disk reads that hit the wait window (state stays on disk;
+   * the lookup falls back to an older RAM prefix) or failed and dropped the
+   * entry.
+   */
+  prefixDiskReadBusy: number;
+  prefixDiskReadFailed: number;
   /** The stored states' disk tier is open and takes writes. */
   prefixDiskEnabled: boolean;
   /** States waiting for their disk write, the one in flight included. */
@@ -7709,6 +7886,8 @@ export interface RuntimeCapabilities {
   cudaSmMinor?: number;
   /** Linked MLX C++ library version string (e.g. `"0.33.0"`), if available. */
   mlxVersion?: string;
+  /** Short lowercase git commit SHA compiled into the native addon, if available. */
+  gitSha?: string;
 }
 
 /**
@@ -8126,6 +8305,23 @@ export interface TurnDecodeGapCauses {
   other: number;
   /** Total time (ms) spent in sibling prefill units during `prefill_unit`-caused gaps. */
   prefillMs: number;
+}
+
+/**
+ * Narrow counter-only snapshot of the process memory governor for
+ * per-turn delta accounting. Reads only governor counters and the
+ * state-tier summary without host/process syscalls or cloning decision logs.
+ */
+export interface TurnGovernorCounters {
+  replans: number;
+  resourceSuspensions: number;
+  resourceTimeouts: number;
+  deniedReservations: number;
+  metalOutOfMemory: number;
+  publicationsRefused: number;
+  /** `'persistent' | 'temp' | 'off'` (same string encoding as `MemoryGovernorDFlash2Disk.mode`). */
+  dflash2Disk: string;
+  dflash2DiskPublications: number;
 }
 
 /** Per-turn TTFT breakdown (in milliseconds) attributed by the scheduler. */

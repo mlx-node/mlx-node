@@ -12016,6 +12016,83 @@ mod tests {
         assert_eq!(adapter.block_capacity(), 6);
     }
 
+    /// Successful pool grows accumulate timings where the trace line logs
+    /// them; a failed grow attempt adds nothing and delta snapshots saturate.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn pool_grow_telemetry_accumulates_successes_only() {
+        let cfg = mlx_paged_attn::PagedAttentionConfig {
+            block_size: 8,
+            num_kv_heads: 1,
+            head_size: 64,
+            num_layers: 1,
+            ..mlx_paged_attn::PagedAttentionConfig::default()
+        };
+        let Ok(pool) = mlx_paged_attn::LayerKVPool::new(
+            cfg,
+            4,
+            12,
+            mlx_paged_attn::metal::MetalDtype::Float16,
+        ) else {
+            return;
+        };
+        let allocator = Arc::new(Mutex::new(BlockAllocator::new(4, 12, 8)));
+        let mut adapter = PagedKVCacheAdapter::new(allocator, Arc::new(pool), 8).expect("adapter");
+        adapter.set_extent_growth(2);
+        adapter.set_grow_headroom_probe_override(Some(Arc::new(Ok)));
+
+        let baseline = adapter.pool_grow_totals();
+        assert_eq!(baseline, mlx_core::profiling::PoolGrowStats::default());
+
+        assert!(adapter.try_grow_pool(2));
+        let after_first = adapter.pool_grow_totals();
+        assert_eq!(after_first.count, 1);
+        assert!(
+            after_first.total_ms >= after_first.grow_ms
+                && after_first.total_ms >= after_first.drain_ms,
+            "total must cover the drain and grow phases: {after_first:?}"
+        );
+        assert_eq!(
+            adapter.pool_grow_delta_since(baseline),
+            after_first,
+            "delta since load equals the cumulative total"
+        );
+
+        {
+            let _armed = mlx_core::array::fail_native_call_at(
+                "paged_kv_pool_grow",
+                "synthetic gpu write failure",
+            );
+            assert!(
+                !adapter.try_grow_pool(2),
+                "a failed grow must still return false"
+            );
+        }
+        assert_eq!(
+            adapter.pool_grow_totals(),
+            after_first,
+            "a failed grow attempt must not count"
+        );
+        adapter
+            .release_request_and_purge_prefix_cache()
+            .expect("purge clears fault latch");
+
+        assert!(adapter.try_grow_pool(2));
+        let after_second = adapter.pool_grow_totals();
+        assert_eq!(after_second.count, 2);
+        let delta = adapter.pool_grow_delta_since(after_first);
+        assert_eq!(delta.count, 1);
+        assert!(
+            (delta.total_ms - (after_second.total_ms - after_first.total_ms)).abs() < 1e-9,
+            "second delta is the difference of the counters: {delta:?}"
+        );
+        assert_eq!(
+            adapter.pool_grow_delta_since(after_second),
+            mlx_core::profiling::PoolGrowStats::default(),
+            "a fresh baseline yields an empty delta"
+        );
+    }
+
     /// A grouped sliding sidecar is decoded as `[B, H, T, D]`, while the
     /// Metal cache writer consumes contiguous `[T, H, D]`. Exercise more than
     /// one head with non-uniform BF16 bits so dropping the final materializing

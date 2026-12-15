@@ -31,7 +31,7 @@
  * counter's real advance — the dashboard SUMs these columns.
  */
 
-import { randomUUID } from 'node:crypto';
+import { createHash, randomUUID, type Hash } from 'node:crypto';
 
 import * as core from '@mlx-node/core';
 import type {
@@ -41,9 +41,11 @@ import type {
   ChatStreamProgress,
   ColdCacheStats,
   ColdSidecarStats,
+  MemoryGovernorStatus,
   PerformanceMetrics,
   ProcessMemoryStats,
   PromptParts,
+  TurnGovernorCounters,
 } from '@mlx-node/core';
 import {
   isMediaHeldRestartError,
@@ -56,10 +58,14 @@ import { canonicalCacheRoot, COLD_TIER_STATE_FAMILIES } from '@mlx-node/lm/cold-
 
 import { contextSizesDir, writeContextSizes } from './context-sizes.js';
 import {
+  CLIENT_CALLS,
   clientSessionId,
   enumOf,
   MetricsTrace,
   metricsEnvDisabled,
+  nonNegInt,
+  PREFIX_MATCH_SOURCES,
+  procKeyOf,
   RESIDENCY_DELTA_FIELDS,
   safeErrorCode,
   STATE_TIER_MODES,
@@ -75,7 +81,13 @@ import {
   type TurnGovDeltaRecord,
   type TurnMemRecord,
 } from './metrics-trace.js';
-import { readPipelineStats, readResidency, type PipelineStats, type TurnProgressSnapshot } from './native-progress.js';
+import {
+  readPipelineStats,
+  readResidency,
+  type PipelineStats,
+  type ResidencySnapshot,
+  type TurnProgressSnapshot,
+} from './native-progress.js';
 import { reasoningOutcomeOf, type NativeReasoningOutcome } from './native-thinking.js';
 import type { PerfMetricsRegistry } from './perf-metrics-registry.js';
 import { resolveServerTuningForUsage, type MeasuredPrefill } from './timing.js';
@@ -105,36 +117,36 @@ function safeSidecarStats(): ColdSidecarStats | undefined {
   }
 }
 
-/**
- * The Qwen3.5 SSD state tier's mode over the loaded models, from the governor's
- * DFlash2 states; the native addon may be absent (unit tests).
- */
-function safeStateTierMode(): string | undefined {
-  try {
-    return typeof core.memoryGovernorStatus === 'function'
-      ? core.memoryGovernorStatus()?.dflash2States.disk.mode
-      : undefined;
-  } catch {
-    return undefined;
-  }
-}
-
 /** Process-wide memory-governor state publication counters tracked per turn. */
 export interface GovernorTurnStats {
   publicationsRefused: number;
   diskStatePublications: number;
 }
 
-/** Read process-wide governor publication counters; null when absent (unit tests or inactive). */
-function safeGovernorStats(): GovernorTurnStats | null {
+/** True when the native addon exports `memoryGovernorCounters()` (guarded for partial test mocks). */
+function hasCoreMemoryGovernorCounters(): boolean {
+  try {
+    return typeof core.memoryGovernorCounters === 'function';
+  } catch {
+    return false;
+  }
+}
+
+/** Read narrow, zero-syscall memory-governor counters once; null when absent or inactive. */
+function safeMemoryGovernorCounters(): TurnGovernorCounters | null {
+  try {
+    if (typeof core.memoryGovernorCounters !== 'function') return null;
+    return core.memoryGovernorCounters() ?? null;
+  } catch {
+    return null;
+  }
+}
+
+/** Read the full process-wide memory-governor status once (fallback when `memoryGovernorCounters` is unavailable). */
+function safeMemoryGovernorStatus(): MemoryGovernorStatus | null {
   try {
     if (typeof core.memoryGovernorStatus !== 'function') return null;
-    const status = core.memoryGovernorStatus();
-    if (status === null || status === undefined) return null;
-    return {
-      publicationsRefused: status.counters.publicationsRefused,
-      diskStatePublications: status.dflash2States.diskStatePublications,
-    };
+    return core.memoryGovernorStatus() ?? null;
   } catch {
     return null;
   }
@@ -161,7 +173,7 @@ function hasMeasuredRusage(stats: ProcessMemoryStats | null | undefined): boolea
   );
 }
 
-/** OS-level process memory reader (used only on opt-in `/perf-metrics on` turns). */
+/** OS-level process memory reader (always-on, best-effort). */
 function safeProcessMemory(): ProcessMemoryStats | null {
   try {
     const read = (core as { processMemoryStats?: () => ProcessMemoryStats }).processMemoryStats;
@@ -175,25 +187,6 @@ function safeProcessMemory(): ProcessMemoryStats | null {
         stats.memorystatusLevel >= 0);
     if (!hasMeasuredRusage(stats) && !hasHostPressure) return null;
     return stats;
-  } catch {
-    return null;
-  }
-}
-
-/** Process-wide governor counter snapshot for opt-in `/perf-metrics on` per-turn deltas. */
-function safeFullGovernorCounters(): TurnGovDeltaRecord | null {
-  try {
-    if (typeof core.memoryGovernorStatus !== 'function') return null;
-    const status = core.memoryGovernorStatus();
-    if (status === null || status === undefined) return null;
-    return {
-      replans: status.counters.replans,
-      resourceSuspensions: status.counters.resourceSuspensions,
-      resourceTimeouts: status.counters.resourceTimeouts,
-      deniedReservations: status.deniedReservations,
-      metalOutOfMemory: status.counters.metalOutOfMemory,
-      publicationsRefused: status.counters.publicationsRefused,
-    };
   } catch {
     return null;
   }
@@ -232,6 +225,10 @@ export interface TurnRequestMeta {
   loadWaitMs?: number;
   resolveMs?: number;
   preDispatchMs?: number;
+  /** The handler's own full-history context preflight, outside `durationMs`. */
+  preflightMs?: number;
+  /** Handler entry time (ms since epoch), for the post-pre-dispatch host handoff. */
+  handlerStartedAt?: number;
   /** Set when the turn has a thinking budget: the request's own, or the server's option. */
   thinkingBudgetFrom?: TurnBudgetFrom;
 }
@@ -510,13 +507,19 @@ export interface TurnTraceDeps {
   contextDir?: string;
   /** Per-session registry toggling opt-in `/perf-metrics on` profiling. */
   perfMetrics?: Pick<PerfMetricsRegistry, 'isEnabled'>;
+  /** Process identity key (`<startedAt>-<pid>`) joining turn traces to runtime `proc` records. */
+  procKey?: string;
   /** Served KV cache format from load-time context limits (`'int8'` | `'bf16'`). */
   kvFormat?: 'int8' | 'bf16';
   /** Configured concurrent dispatch capacity for this model binding. */
   maxConcurrent?: number;
-  /** OS process memory reader (invoked only when `perfMetrics` is enabled for a turn). */
+  /** OS process memory reader (read at every turn begin and end). */
   processMemory?: () => ProcessMemoryStats | null;
-  /** Process-wide governor counter reader (invoked only when `perfMetrics` is enabled for a turn). */
+  /** Narrow, zero-syscall memory-governor counters reader (preferred at turn boundaries); defaults to `core.memoryGovernorCounters`. */
+  memoryGovernorCounters?: () => TurnGovernorCounters | null;
+  /** Full memory-governor status reader (fallback when `memoryGovernorCounters` is not provided). */
+  memoryGovernorStatus?: () => MemoryGovernorStatus | null;
+  /** Process-wide governor counter reader (read at every turn begin and end). */
   governorFullStats?: () => TurnGovDeltaRecord | null;
 }
 
@@ -574,6 +577,321 @@ export interface TurnWatermarks {
 /** Process-wide default: every `TurnTraceModel` in the serve process shares it. */
 const SHARED_WATERMARKS: TurnWatermarks = { cold: {}, sidecar: {}, governor: {} };
 
+/** Maximum distinct `(clientSession, clientCall, cacheSalt)` prompt-reuse baselines retained in memory. */
+export const MAX_PROMPT_REUSE_SESSIONS = 1024;
+/** Maximum age of a retained prompt-reuse baseline (24 hours). */
+export const PROMPT_REUSE_TTL_MS = 24 * 60 * 60 * 1000;
+/** Maximum messages hashed per turn for in-memory prompt-divergence detection (bounds RAM per session). */
+export const MAX_PROMPT_DIVERGE_MESSAGES = 512;
+/** Total byte budget hashed per turn across tools and messages so huge prompts never stall the event loop. */
+export const MAX_PROMPT_FINGERPRINT_BYTES = 256 * 1024;
+/** Fixed head/middle/tail sample window per binary media buffer (`images` / `audio`). */
+export const MEDIA_SAMPLE_BYTES = 4096;
+/** Maximum own enumerable keys inspected per JSON object during prompt fingerprinting. */
+export const MAX_JSON_OBJECT_KEYS = 256;
+const MAX_JSON_FINGERPRINT_DEPTH = 64;
+
+function nonNeg(value: unknown): number | undefined {
+  return typeof value === 'number' && Number.isFinite(value) && value >= 0 ? value : undefined;
+}
+
+interface PromptFingerprint {
+  toolsHash: string | undefined;
+  messageHashes: string[] | undefined;
+  truncated: boolean;
+  sampledMedia: boolean;
+}
+
+interface FingerprintBudget {
+  remaining: number;
+  sampledMedia: boolean;
+}
+
+interface PromptReuseEntry {
+  promptTokens: number;
+  cachedTokens: number;
+  endMs: number;
+  toolsHash?: string;
+  messageHashes?: string[];
+  truncated?: boolean;
+  sampledMedia?: boolean;
+}
+
+interface GovernorBundle {
+  stateTierMode: string | undefined;
+  stateStats: GovernorTurnStats | null;
+  fullCounters: TurnGovDeltaRecord | null;
+}
+
+function consumeFingerprintBytes(budget: FingerprintBudget, bytes: number): boolean {
+  if (bytes > budget.remaining) {
+    budget.remaining = 0;
+    return false;
+  }
+  budget.remaining -= bytes;
+  return true;
+}
+
+function feedFingerprintString(h: Hash, value: string, budget: FingerprintBudget): boolean {
+  // UTF-8 byte length is always >= UTF-16 code unit length, so this is an O(1) reject for huge strings.
+  if (value.length > budget.remaining) {
+    budget.remaining = 0;
+    return false;
+  }
+  const bytes = Buffer.byteLength(value, 'utf8');
+  if (!consumeFingerprintBytes(budget, bytes)) return false;
+  h.update(value);
+  return true;
+}
+
+function feedTaggedString(h: Hash, tag: string, value: string | undefined, budget: FingerprintBudget): boolean {
+  if (value === undefined) return true;
+  if (value.length > budget.remaining) {
+    budget.remaining = 0;
+    return false;
+  }
+  if (!feedFingerprintString(h, `${tag}${value.length}:`, budget)) return false;
+  if (!feedFingerprintString(h, value, budget)) return false;
+  return feedFingerprintString(h, '\u0000', budget);
+}
+
+function feedMediaBuffer(h: Hash, buf: Uint8Array, budget: FingerprintBudget): boolean {
+  const len = buf.byteLength;
+  if (!feedFingerprintString(h, `${len}:`, budget)) return false;
+  if (len <= MEDIA_SAMPLE_BYTES * 3) {
+    if (!consumeFingerprintBytes(budget, len)) return false;
+    h.update(buf);
+  } else {
+    budget.sampledMedia = true;
+    const sampled = MEDIA_SAMPLE_BYTES * 3;
+    if (!consumeFingerprintBytes(budget, sampled)) return false;
+    const mid = Math.floor((len - MEDIA_SAMPLE_BYTES) / 2);
+    h.update(buf.subarray(0, MEDIA_SAMPLE_BYTES));
+    h.update(buf.subarray(mid, mid + MEDIA_SAMPLE_BYTES));
+    h.update(buf.subarray(len - MEDIA_SAMPLE_BYTES, len));
+  }
+  return feedFingerprintString(h, '\u0000', budget);
+}
+
+function feedJsonValue(h: Hash, value: unknown, budget: FingerprintBudget, depth: number): boolean {
+  if (depth > MAX_JSON_FINGERPRINT_DEPTH) return false;
+  if (value === null) return feedFingerprintString(h, 'n;', budget);
+  if (typeof value === 'string') return feedTaggedString(h, 's:', value, budget);
+  if (typeof value === 'boolean') return feedFingerprintString(h, value ? 'b:1;' : 'b:0;', budget);
+  if (typeof value === 'number') {
+    const repr = Number.isFinite(value) ? String(value) : 'null';
+    return feedFingerprintString(h, `d:${repr};`, budget);
+  }
+  if (typeof value === 'undefined' || typeof value === 'function' || typeof value === 'symbol') {
+    return feedFingerprintString(h, 'n;', budget);
+  }
+  if (typeof value !== 'object') return false;
+  const toJson = (value as { toJSON?: unknown }).toJSON;
+  if (typeof toJson === 'function') {
+    return feedJsonValue(h, (toJson as () => unknown).call(value), budget, depth + 1);
+  }
+  if (Array.isArray(value)) {
+    if (value.length > budget.remaining) {
+      budget.remaining = 0;
+      return false;
+    }
+    if (!feedFingerprintString(h, `[${value.length}:`, budget)) return false;
+    for (let i = 0; i < value.length; i++) {
+      if (budget.remaining <= 0) return false;
+      if (!feedJsonValue(h, value[i], budget, depth + 1)) return false;
+    }
+    return feedFingerprintString(h, ']', budget);
+  }
+  if (!feedFingerprintString(h, '{', budget)) return false;
+  const record = value as Record<string, unknown>;
+  let ownKeys = 0;
+  for (const key in record) {
+    if (!Object.hasOwn(record, key)) continue;
+    ownKeys += 1;
+    if (ownKeys > MAX_JSON_OBJECT_KEYS || key.length > budget.remaining) {
+      budget.remaining = 0;
+      return false;
+    }
+    const prop = record[key];
+    const propKind = typeof prop;
+    if (propKind === 'undefined' || propKind === 'function' || propKind === 'symbol') {
+      if (!consumeFingerprintBytes(budget, 1)) return false;
+      continue;
+    }
+    if (!feedTaggedString(h, 'k:', key, budget)) return false;
+    if (!feedJsonValue(h, prop, budget, depth + 1)) return false;
+  }
+  return feedFingerprintString(h, '}', budget);
+}
+
+function feedToolDefinition(h: Hash, tool: unknown, budget: FingerprintBudget): boolean {
+  if (typeof tool !== 'object' || tool === null || Array.isArray(tool)) return false;
+  const rawTool = tool as Record<string, unknown>;
+  const type = rawTool.type;
+  if (typeof type !== 'string') return false;
+  if (!feedTaggedString(h, 't:', type, budget)) return false;
+
+  const fn = rawTool.function;
+  if (typeof fn !== 'object' || fn === null || Array.isArray(fn)) return false;
+  const rawFn = fn as Record<string, unknown>;
+  const name = rawFn.name;
+  if (typeof name !== 'string') return false;
+  if (!feedTaggedString(h, 'n:', name, budget)) return false;
+
+  const desc = rawFn.description;
+  if (desc !== undefined) {
+    if (typeof desc !== 'string') return false;
+    if (!feedTaggedString(h, 'd:', desc, budget)) return false;
+  }
+
+  const params = rawFn.parameters;
+  if (params !== undefined) {
+    if (typeof params !== 'object' || params === null || Array.isArray(params)) return false;
+    const rawParams = params as Record<string, unknown>;
+    const pType = rawParams.type;
+    if (pType !== undefined) {
+      if (typeof pType !== 'string') return false;
+      if (!feedTaggedString(h, 'pt:', pType, budget)) return false;
+    }
+    const req = rawParams.required;
+    if (req !== undefined) {
+      if (!Array.isArray(req)) return false;
+      if (req.length > budget.remaining) {
+        budget.remaining = 0;
+        return false;
+      }
+      if (!feedFingerprintString(h, `pr:${req.length}:`, budget)) return false;
+      for (let i = 0; i < req.length; i++) {
+        if (budget.remaining <= 0) return false;
+        const entry = req[i];
+        if (typeof entry !== 'string') return false;
+        if (!feedTaggedString(h, 'r:', entry, budget)) return false;
+      }
+    }
+    const props = rawParams.properties;
+    if (props !== undefined) {
+      if (!feedFingerprintString(h, 'pp:', budget)) return false;
+      if (!feedJsonValue(h, props, budget, 1)) return false;
+      if (!feedFingerprintString(h, '\u0000', budget)) return false;
+    }
+  }
+  return feedFingerprintString(h, ';', budget);
+}
+
+function hashTools(tools: ChatConfig['tools'], budget: FingerprintBudget): string | undefined {
+  if (!Array.isArray(tools) || tools.length === 0) return '';
+  if (tools.length > budget.remaining) {
+    budget.remaining = 0;
+    return undefined;
+  }
+  const h = createHash('sha256');
+  if (!feedFingerprintString(h, `[${tools.length}:`, budget)) return undefined;
+  for (let i = 0; i < tools.length; i++) {
+    if (budget.remaining <= 0) return undefined;
+    if (!feedToolDefinition(h, tools[i], budget)) return undefined;
+  }
+  if (!feedFingerprintString(h, ']', budget)) return undefined;
+  return h.digest('hex').slice(0, 16);
+}
+
+function hashMessage(msg: ChatMessage, budget: FingerprintBudget): string | undefined {
+  const h = createHash('sha256');
+  if (!feedTaggedString(h, 'r:', typeof msg.role === 'string' ? msg.role : '', budget)) return undefined;
+  if (!feedTaggedString(h, 'c:', typeof msg.content === 'string' ? msg.content : '', budget)) return undefined;
+  if (!feedTaggedString(h, 'id:', typeof msg.toolCallId === 'string' ? msg.toolCallId : undefined, budget)) {
+    return undefined;
+  }
+  if (typeof msg.isError === 'boolean') {
+    if (!feedFingerprintString(h, msg.isError ? 'e:1\u0000' : 'e:0\u0000', budget)) return undefined;
+  }
+  if (
+    !feedTaggedString(h, 'rc:', typeof msg.reasoningContent === 'string' ? msg.reasoningContent : undefined, budget)
+  ) {
+    return undefined;
+  }
+  if (typeof msg.thinkingEnabled === 'boolean') {
+    if (!feedFingerprintString(h, msg.thinkingEnabled ? 'te:1\u0000' : 'te:0\u0000', budget)) return undefined;
+  }
+  if (Array.isArray(msg.toolCalls) && msg.toolCalls.length > 0) {
+    if (!feedFingerprintString(h, 'tc:', budget)) return undefined;
+    if (!feedJsonValue(h, msg.toolCalls, budget, 0)) return undefined;
+    if (!feedFingerprintString(h, '\u0000', budget)) return undefined;
+  }
+  if (Array.isArray(msg.images) && msg.images.length > 0) {
+    if (msg.images.length > budget.remaining) {
+      budget.remaining = 0;
+      return undefined;
+    }
+    if (!feedFingerprintString(h, `img:${msg.images.length}:`, budget)) return undefined;
+    for (const img of msg.images) {
+      if (img instanceof Uint8Array) {
+        if (!feedMediaBuffer(h, img, budget)) return undefined;
+      }
+    }
+  }
+  if (Array.isArray(msg.audio) && msg.audio.length > 0) {
+    if (msg.audio.length > budget.remaining) {
+      budget.remaining = 0;
+      return undefined;
+    }
+    if (!feedFingerprintString(h, `aud:${msg.audio.length}:`, budget)) return undefined;
+    for (const clip of msg.audio) {
+      if (clip instanceof Uint8Array) {
+        if (!feedMediaBuffer(h, clip, budget)) return undefined;
+      }
+    }
+  }
+  return h.digest('hex').slice(0, 16);
+}
+
+function computePromptFingerprint(
+  messages: readonly ChatMessage[] | null | undefined,
+  config: ChatConfig | null | undefined,
+): PromptFingerprint | undefined {
+  if (!Array.isArray(messages)) return undefined;
+  try {
+    const budget: FingerprintBudget = { remaining: MAX_PROMPT_FINGERPRINT_BYTES, sampledMedia: false };
+    const toolsHash = hashTools(config?.tools, budget);
+    if (toolsHash === undefined) {
+      return { toolsHash: undefined, messageHashes: undefined, truncated: true, sampledMedia: budget.sampledMedia };
+    }
+    const truncated = messages.length > MAX_PROMPT_DIVERGE_MESSAGES;
+    const count = truncated ? MAX_PROMPT_DIVERGE_MESSAGES : messages.length;
+    const messageHashes: string[] = [];
+    for (let i = 0; i < count; i++) {
+      const msg = messages[i];
+      if (msg != null && typeof msg === 'object') {
+        const digest = hashMessage(msg, budget);
+        if (digest === undefined) {
+          return {
+            toolsHash: undefined,
+            messageHashes: undefined,
+            truncated: true,
+            sampledMedia: budget.sampledMedia,
+          };
+        }
+        messageHashes.push(digest);
+      } else {
+        messageHashes.push('');
+      }
+    }
+    return { toolsHash, messageHashes, truncated, sampledMedia: budget.sampledMedia };
+  } catch {
+    return undefined;
+  }
+}
+
+function promptReuseKey(clientSession: unknown, clientCall: unknown, cacheSalt?: unknown): string | undefined {
+  const session = clientSessionId(clientSession);
+  const call = enumOf(clientCall, CLIENT_CALLS);
+  if (session === undefined || call === undefined) return undefined;
+  const saltTag =
+    typeof cacheSalt === 'string' && cacheSalt.length > 0
+      ? createHash('sha256').update(cacheSalt).digest('hex').slice(0, 16)
+      : '';
+  return `${session}\u0000${call}\u0000${saltTag}`;
+}
+
 /**
  * Per-turn recording context. `null` when the trace sink is disabled — the
  * wrapper then costs one check per call, no snapshots at all.
@@ -612,12 +930,18 @@ interface TurnContext {
   outputCap: number | undefined;
   /** Whether opt-in `/perf-metrics on` profiling is active for this turn. */
   perfMetrics: boolean;
-  /** Process memory baseline captured at turn begin when `perfMetrics` is active. */
+  /** Process memory baseline captured at turn begin. */
   beginProcMem: ProcessMemoryStats | null;
-  /** Governor counters baseline captured at turn begin when `perfMetrics` is active. */
+  /** Governor counters baseline captured at turn begin. */
   beginGovFull: TurnGovDeltaRecord | null;
   /** Allowlisted effective inference configuration captured at turn begin. */
   turnConfig: TurnConfigRecord | undefined;
+  /** Precomputed `(clientSession, clientCall, cacheSalt)` namespace key for prompt-reuse tracking. */
+  promptReuseKey: string | undefined;
+  /** Pre-turn prompt-reuse baseline snapshotted in `beginTurn()` so overlapping turns cannot corrupt it. */
+  previousPrompt: PromptReuseEntry | undefined;
+  /** In-memory hashes of this turn's tools and messages (start turns only; never written to disk). */
+  promptFingerprint: PromptFingerprint | undefined;
 }
 
 /**
@@ -719,6 +1043,7 @@ export class TurnTraceModel implements SessionCapableModel {
   private readonly inner: SessionCapableModel;
   private readonly deps: TurnTraceDeps;
   private readonly trace: Pick<MetricsTrace, 'record'>;
+  private readonly procKey: string | undefined;
   private readonly liveCtx = new Set<TurnContext>();
   private begun = 0;
   private lastSettleAt = 0;
@@ -735,6 +1060,12 @@ export class TurnTraceModel implements SessionCapableModel {
    * their cumulative counters isolated from `SHARED_WATERMARKS`.
    */
   private readonly modelColdWatermarks: TurnWatermarks = { cold: {}, sidecar: {}, governor: {} };
+  /**
+   * Last successful prompt per `(clientSession, clientCall, cacheSalt)`, for
+   * always-on prefix-reuse and prompt-divergence diagnostics. This lives on
+   * the wrapper (not the model) and never writes message content to disk.
+   */
+  private readonly lastPromptBySession = new Map<string, PromptReuseEntry>();
 
   // Optional members installed verbatim on this instance in the constructor
   // when — and only when — the inner model defines them. `declare` so the
@@ -760,6 +1091,7 @@ export class TurnTraceModel implements SessionCapableModel {
     // construction-time env read for the NEXT registry, matching how the
     // retired producer constructed its sink at extension creation.
     this.trace = deps.trace ?? new MetricsTrace();
+    this.procKey = procKeyOf(deps.procKey);
     for (const name of OPTIONAL_MEMBER_NAMES) {
       const member = (inner as unknown as Record<string, unknown>)[name];
       if (typeof member === 'function') {
@@ -866,7 +1198,12 @@ export class TurnTraceModel implements SessionCapableModel {
         if (typeof value === 'number') marks.sidecar[key] ??= value;
       }
     }
-    const governor = this.isStateFamily() ? this.readGovernorStats() : null;
+    const beginGov = this.readGovernorBundle({
+      needStateStats: this.isStateFamily(),
+      needFullCounters: true,
+      needStateTierMode: false,
+    });
+    const governor = beginGov.stateStats;
     if (governor !== null) {
       const govMarks = (marks.governor ??= {});
       // Seed the monotonic total from the current watermark before re-baselining
@@ -902,6 +1239,21 @@ export class TurnTraceModel implements SessionCapableModel {
       traced?.perfMetrics === true ||
       (traced?.clientSession !== undefined && this.deps.perfMetrics?.isEnabled(traced.clientSession) === true);
     const startMs = this.now();
+    const dispatch = dispatchOf(kind);
+    let previousPrompt: PromptReuseEntry | undefined;
+    const reuseKey = promptReuseKey(traced?.clientSession, traced?.clientCall, config?.cacheSalt);
+    if (reuseKey !== undefined) {
+      const existing = this.lastPromptBySession.get(reuseKey);
+      if (existing !== undefined) {
+        if (startMs - existing.endMs > PROMPT_REUSE_TTL_MS) {
+          this.lastPromptBySession.delete(reuseKey);
+        } else {
+          previousPrompt = existing;
+        }
+      }
+    }
+    const promptFingerprint =
+      reuseKey !== undefined && dispatch === 'start' ? computePromptFingerprint(messages, config) : undefined;
     const ctx: TurnContext = {
       traceId: randomUUID(),
       sessionId: typeof config?.cacheOwnerId === 'string' ? config.cacheOwnerId : undefined,
@@ -917,7 +1269,7 @@ export class TurnTraceModel implements SessionCapableModel {
       governor,
       done: false,
       stream,
-      dispatch: dispatchOf(kind),
+      dispatch,
       meta: traced?.turnMeta,
       toolCount: config?.tools?.length ?? 0,
       imageCount: imageCountOf(messages),
@@ -932,9 +1284,12 @@ export class TurnTraceModel implements SessionCapableModel {
       thinkingGuard: config?.thinkingCycleGuard === true,
       outputCap: config?.maxNewTokens ?? undefined,
       perfMetrics,
-      beginProcMem: perfMetrics ? this.readProcessMemory() : null,
-      beginGovFull: perfMetrics ? this.readFullGovernorCounters() : null,
-      turnConfig: this.buildTurnConfig(config),
+      beginProcMem: this.readProcessMemory(),
+      beginGovFull: beginGov.fullCounters,
+      turnConfig: this.buildTurnConfig(config, residency),
+      promptReuseKey: reuseKey,
+      previousPrompt,
+      promptFingerprint,
     };
     (marks.live ??= new Set()).add(ctx);
     (coldMarks.liveCold ??= new Set()).add(ctx);
@@ -984,33 +1339,162 @@ export class TurnTraceModel implements SessionCapableModel {
     return this.hasModelColdStats() ? this.modelColdWatermarks : (this.deps.watermarks ?? SHARED_WATERMARKS);
   }
 
-  /**
-   * The wrapped model's own state tier reader (`qwen4_exp`'s, `hy_v4_flash`'s, and `inkling2`'s
-   * `stateTierMode()`), else the governor's, which only Qwen3.5 publishes to.
-   */
-  private modelStateTierMode(): () => string | undefined {
-    const model = this.inner as { stateTierMode?: () => string };
-    if (typeof model.stateTierMode !== 'function') return safeStateTierMode;
-    return () => {
-      try {
-        return model.stateTierMode?.();
-      } catch {
-        return undefined;
-      }
-    };
-  }
-
   private isStateFamily(): boolean {
     const modelType = this.deps.identity?.modelType;
     return modelType !== undefined && COLD_TIER_STATE_FAMILIES.has(modelType);
   }
 
-  private readGovernorStats(): GovernorTurnStats | null {
-    try {
-      return (this.deps.governorStats ?? safeGovernorStats)();
-    } catch {
-      return null;
+  /**
+   * Read the memory-governor state-tier mode, state-publication counters, and
+   * full per-turn delta counters using AT MOST ONE native call per turn boundary.
+   * Prefers narrow, zero-syscall `memoryGovernorCounters()` by default, falling
+   * back to `memoryGovernorStatus()` only when explicitly injected without
+   * `memoryGovernorCounters` or when an older addon omits `memoryGovernorCounters`.
+   */
+  private readGovernorBundle(opts: {
+    needStateStats: boolean;
+    needFullCounters: boolean;
+    needStateTierMode: boolean;
+  }): GovernorBundle {
+    const useCounters =
+      this.deps.memoryGovernorCounters !== undefined ||
+      (this.deps.memoryGovernorStatus === undefined && hasCoreMemoryGovernorCounters());
+
+    let countersRead = false;
+    let rawCounters: TurnGovernorCounters | null = null;
+    const readCounters = (): TurnGovernorCounters | null => {
+      if (!countersRead) {
+        countersRead = true;
+        if (this.deps.memoryGovernorCounters !== undefined) {
+          try {
+            rawCounters = this.deps.memoryGovernorCounters() ?? null;
+          } catch {
+            rawCounters = null;
+          }
+        } else {
+          rawCounters = safeMemoryGovernorCounters();
+        }
+      }
+      return rawCounters;
+    };
+
+    let statusRead = false;
+    let rawStatus: MemoryGovernorStatus | null = null;
+    const readStatus = (): MemoryGovernorStatus | null => {
+      if (!statusRead) {
+        statusRead = true;
+        if (this.deps.memoryGovernorStatus !== undefined) {
+          try {
+            rawStatus = this.deps.memoryGovernorStatus() ?? null;
+          } catch {
+            rawStatus = null;
+          }
+        } else {
+          rawStatus = safeMemoryGovernorStatus();
+        }
+      }
+      return rawStatus;
+    };
+
+    let stateStats: GovernorTurnStats | null = null;
+    if (opts.needStateStats) {
+      if (this.deps.governorStats !== undefined) {
+        try {
+          stateStats = this.deps.governorStats();
+        } catch {
+          stateStats = null;
+        }
+      } else if (useCounters) {
+        const c = readCounters();
+        if (c !== null) {
+          stateStats = {
+            publicationsRefused: c.publicationsRefused,
+            diskStatePublications: c.dflash2DiskPublications,
+          };
+        }
+      } else {
+        const s = readStatus();
+        if (s !== null) {
+          try {
+            stateStats = {
+              publicationsRefused: s.counters.publicationsRefused,
+              diskStatePublications: s.dflash2States.diskStatePublications,
+            };
+          } catch {
+            stateStats = null;
+          }
+        }
+      }
     }
+
+    let fullCounters: TurnGovDeltaRecord | null = null;
+    if (opts.needFullCounters) {
+      if (this.deps.governorFullStats !== undefined) {
+        try {
+          fullCounters = this.deps.governorFullStats();
+        } catch {
+          fullCounters = null;
+        }
+      } else if (useCounters) {
+        const c = readCounters();
+        if (c !== null) {
+          fullCounters = {
+            replans: c.replans,
+            resourceSuspensions: c.resourceSuspensions,
+            resourceTimeouts: c.resourceTimeouts,
+            deniedReservations: c.deniedReservations,
+            metalOutOfMemory: c.metalOutOfMemory,
+            publicationsRefused: c.publicationsRefused,
+          };
+        }
+      } else {
+        const s = readStatus();
+        if (s !== null) {
+          try {
+            fullCounters = {
+              replans: s.counters.replans,
+              resourceSuspensions: s.counters.resourceSuspensions,
+              resourceTimeouts: s.counters.resourceTimeouts,
+              deniedReservations: s.deniedReservations,
+              metalOutOfMemory: s.counters.metalOutOfMemory,
+              publicationsRefused: s.counters.publicationsRefused,
+            };
+          } catch {
+            fullCounters = null;
+          }
+        }
+      }
+    }
+
+    let stateTierMode: string | undefined;
+    if (opts.needStateTierMode) {
+      if (this.deps.stateTierMode !== undefined) {
+        try {
+          stateTierMode = this.deps.stateTierMode();
+        } catch {
+          stateTierMode = undefined;
+        }
+      } else {
+        const model = this.inner as { stateTierMode?: () => string };
+        if (typeof model.stateTierMode === 'function') {
+          try {
+            stateTierMode = model.stateTierMode();
+          } catch {
+            stateTierMode = undefined;
+          }
+        } else if (useCounters) {
+          stateTierMode = readCounters()?.dflash2Disk;
+        } else {
+          try {
+            stateTierMode = readStatus()?.dflash2States.disk.mode;
+          } catch {
+            stateTierMode = undefined;
+          }
+        }
+      }
+    }
+
+    return { stateTierMode, stateStats, fullCounters };
   }
 
   /** The residency counters' advance since this wrapper's previous record, with the same reset rule as cold. */
@@ -1045,15 +1529,10 @@ export class TurnTraceModel implements SessionCapableModel {
     }
   }
 
-  private readFullGovernorCounters(): TurnGovDeltaRecord | null {
-    try {
-      return (this.deps.governorFullStats ?? safeFullGovernorCounters)();
-    } catch {
-      return null;
-    }
-  }
-
-  private buildTurnConfig(config: ChatConfig | null | undefined): TurnConfigRecord | undefined {
+  private buildTurnConfig(
+    config: ChatConfig | null | undefined,
+    residency: ResidencySnapshot | null,
+  ): TurnConfigRecord | undefined {
     const out: TurnConfigRecord = {};
     let hasAny = false;
     const kvFormat = this.deps.kvFormat;
@@ -1109,6 +1588,10 @@ export class TurnTraceModel implements SessionCapableModel {
       out.modelFormat = this.deps.identity.format;
       hasAny = true;
     }
+    if (residency?.prefillChunkTokens !== undefined) {
+      out.nativePrefillChunk = residency.prefillChunkTokens;
+      hasAny = true;
+    }
     if (config != null) {
       if (typeof config.enableMtp === 'boolean') {
         out.enableMtp = config.enableMtp;
@@ -1146,14 +1629,19 @@ export class TurnTraceModel implements SessionCapableModel {
     return hasAny ? out : undefined;
   }
 
-  private attachPerfMetrics(ctx: TurnContext, rec: MetricsTraceInput, perf: PerformanceMetrics | undefined): void {
-    if (!ctx.perfMetrics) return;
-    rec.perfMetrics = true;
+  private attachTurnDiagnostics(
+    ctx: TurnContext,
+    rec: MetricsTraceInput,
+    perf: PerformanceMetrics | undefined,
+    endGovFull: TurnGovDeltaRecord | null,
+  ): void {
     if (perf !== undefined) {
       if (perf.itlMs !== undefined) rec.itlMs = perf.itlMs;
       if (perf.ttftPartsMs !== undefined) rec.ttftPartsMs = perf.ttftPartsMs;
       if (perf.decodeGapCauses !== undefined) rec.decodeGapCauses = perf.decodeGapCauses;
-      if (perf.profilePhases !== undefined) rec.profilePhases = perf.profilePhases;
+      if (perf.poolGrow !== undefined) rec.poolGrow = perf.poolGrow;
+      const prefixMatchSource = enumOf(perf.prefixMatchSource, PREFIX_MATCH_SOURCES);
+      if (prefixMatchSource !== undefined) rec.prefixMatchSource = prefixMatchSource;
     }
     const endProcMem = this.readProcessMemory();
     if (endProcMem !== null) {
@@ -1193,31 +1681,122 @@ export class TurnTraceModel implements SessionCapableModel {
       }
       if (Object.keys(turnMem).length > 0) rec.turnMem = turnMem;
     }
-    if (ctx.beginGovFull !== null) {
-      const endGovFull = this.readFullGovernorCounters();
-      if (endGovFull !== null) {
-        const clamped = (end: number, begin: number): number =>
-          Number.isFinite(end) && Number.isFinite(begin) && end >= begin ? Math.floor(end - begin) : 0;
-        rec.turnGovDelta = {
-          replans: clamped(endGovFull.replans, ctx.beginGovFull.replans),
-          resourceSuspensions: clamped(endGovFull.resourceSuspensions, ctx.beginGovFull.resourceSuspensions),
-          resourceTimeouts: clamped(endGovFull.resourceTimeouts, ctx.beginGovFull.resourceTimeouts),
-          deniedReservations: clamped(endGovFull.deniedReservations, ctx.beginGovFull.deniedReservations),
-          metalOutOfMemory: clamped(endGovFull.metalOutOfMemory, ctx.beginGovFull.metalOutOfMemory),
-          publicationsRefused: clamped(endGovFull.publicationsRefused, ctx.beginGovFull.publicationsRefused),
-        };
+    if (ctx.beginGovFull !== null && endGovFull !== null) {
+      const clamped = (end: number, begin: number): number =>
+        Number.isFinite(end) && Number.isFinite(begin) && end >= begin ? Math.floor(end - begin) : 0;
+      rec.turnGovDelta = {
+        replans: clamped(endGovFull.replans, ctx.beginGovFull.replans),
+        resourceSuspensions: clamped(endGovFull.resourceSuspensions, ctx.beginGovFull.resourceSuspensions),
+        resourceTimeouts: clamped(endGovFull.resourceTimeouts, ctx.beginGovFull.resourceTimeouts),
+        deniedReservations: clamped(endGovFull.deniedReservations, ctx.beginGovFull.deniedReservations),
+        metalOutOfMemory: clamped(endGovFull.metalOutOfMemory, ctx.beginGovFull.metalOutOfMemory),
+        publicationsRefused: clamped(endGovFull.publicationsRefused, ctx.beginGovFull.publicationsRefused),
+      };
+    }
+    if (ctx.perfMetrics) {
+      rec.perfMetrics = true;
+      if (perf?.profilePhases !== undefined) rec.profilePhases = perf.profilePhases;
+    }
+  }
+
+  /**
+   * Compare this turn's prompt with the previous successful turn of the same
+   * client session, call kind, and cache salt domain. Always updated and
+   * emitted on successful turns; message/tool hashes remain strictly in memory.
+   */
+  private attachPromptReuse(ctx: TurnContext, rec: MetricsTraceInput): void {
+    const key = ctx.promptReuseKey;
+    if (key === undefined) return;
+    const prompt = nonNegInt(rec.promptTokens);
+    if (prompt === undefined) return;
+    const cached = nonNegInt(rec.cachedTokens) ?? 0;
+    const previous = ctx.previousPrompt;
+    if (previous !== undefined) {
+      rec.prevPromptTokens = previous.promptTokens;
+      rec.prevCachedTokens = previous.cachedTokens;
+      rec.prevTurnGapMs = Math.max(0, ctx.startMs - previous.endMs);
+      rec.prefixReuseLostTokens = Math.max(0, Math.min(previous.promptTokens, prompt) - cached);
+      const curr = ctx.promptFingerprint;
+      if (
+        previous.toolsHash !== undefined &&
+        previous.messageHashes !== undefined &&
+        curr !== undefined &&
+        curr.toolsHash !== undefined &&
+        curr.messageHashes !== undefined
+      ) {
+        if (previous.toolsHash !== curr.toolsHash) {
+          rec.prefixPromptDiverged = 'tools';
+        } else {
+          const prevMsgs = previous.messageHashes;
+          const currMsgs = curr.messageHashes;
+          const common = Math.min(prevMsgs.length, currMsgs.length);
+          let divergeIdx = -1;
+          for (let i = 0; i < common; i++) {
+            if (prevMsgs[i] !== currMsgs[i]) {
+              divergeIdx = i;
+              break;
+            }
+          }
+          if (divergeIdx !== -1) {
+            rec.prefixPromptDiverged = 'message';
+            rec.prefixDivergeMsgIndex = divergeIdx;
+          } else if (currMsgs.length < prevMsgs.length) {
+            rec.prefixPromptDiverged = 'message';
+            rec.prefixDivergeMsgIndex = currMsgs.length;
+          } else if (
+            previous.truncated !== true &&
+            !curr.truncated &&
+            previous.sampledMedia !== true &&
+            !curr.sampledMedia
+          ) {
+            rec.prefixPromptDiverged = 'none';
+          }
+        }
       }
+    }
+    for (const [entryKey, entry] of this.lastPromptBySession) {
+      if (rec.ts - entry.endMs > PROMPT_REUSE_TTL_MS) {
+        this.lastPromptBySession.delete(entryKey);
+      }
+    }
+    // Refresh insertion order so recently active sessions are evicted last.
+    this.lastPromptBySession.delete(key);
+    this.lastPromptBySession.set(key, {
+      promptTokens: prompt,
+      cachedTokens: cached,
+      endMs: rec.ts,
+      ...(ctx.promptFingerprint !== undefined &&
+      ctx.promptFingerprint.toolsHash !== undefined &&
+      ctx.promptFingerprint.messageHashes !== undefined
+        ? {
+            toolsHash: ctx.promptFingerprint.toolsHash,
+            messageHashes: ctx.promptFingerprint.messageHashes,
+            truncated: ctx.promptFingerprint.truncated,
+            sampledMedia: ctx.promptFingerprint.sampledMedia,
+          }
+        : {}),
+    });
+    while (this.lastPromptBySession.size > MAX_PROMPT_REUSE_SESSIONS) {
+      const oldest = this.lastPromptBySession.keys().next().value;
+      if (oldest === undefined) break;
+      this.lastPromptBySession.delete(oldest);
     }
   }
 
   /** The fields every outcome shares: identity, timing, counts, overlap, memory, phase timers, pipelines. */
-  private baseRecord(ctx: TurnContext, snap: TurnProgressSnapshot | null): MetricsTraceInput {
-    const now = this.now();
+  private baseRecord(ctx: TurnContext, snap: TurnProgressSnapshot | null, now = this.now()): MetricsTraceInput {
     const identity = this.deps.identity;
     const meta = ctx.meta;
+    const validHandlerStartedAt =
+      meta?.handlerStartedAt !== undefined && Number.isFinite(meta.handlerStartedAt) && meta.handlerStartedAt >= 0
+        ? meta.handlerStartedAt
+        : undefined;
+    const startTs = Math.round(validHandlerStartedAt ?? ctx.startMs);
     const rec: MetricsTraceInput = {
       traceId: ctx.traceId,
       ts: now,
+      ...(this.procKey !== undefined ? { procKey: this.procKey } : {}),
+      ...(Number.isFinite(startTs) && startTs >= 0 ? { startTs } : {}),
       sessionId: ctx.sessionId,
       clientSession: ctx.clientSession,
       clientCall: ctx.clientCall,
@@ -1235,6 +1814,7 @@ export class TurnTraceModel implements SessionCapableModel {
       loadWaitMs: meta?.loadWaitMs,
       resolveMs: meta?.resolveMs,
       preDispatchMs: meta?.preDispatchMs,
+      preflightMs: meta?.preflightMs,
       thinkingBudget: ctx.thinkingBudget,
       thinkingBudgetFrom: meta?.thinkingBudgetFrom,
       ...(ctx.thinkingGuard ? { thinkingGuard: true as const } : {}),
@@ -1245,6 +1825,11 @@ export class TurnTraceModel implements SessionCapableModel {
       concurrency: ctx.concurrency,
       concurrencyPeak: ctx.concurrencyPeak,
     };
+    const sinceHandler =
+      validHandlerStartedAt !== undefined ? Math.max(0, ctx.startMs - validHandlerStartedAt) : undefined;
+    if (sinceHandler !== undefined) {
+      rec.serverPrepMs = Math.max(0, sinceHandler - (meta?.preDispatchMs ?? 0));
+    }
     let memory: { activeBytes: number; peakBytes: number; cacheBytes?: number } | undefined;
     try {
       memory = (this.deps.memory ?? safeMemory)();
@@ -1260,10 +1845,32 @@ export class TurnTraceModel implements SessionCapableModel {
     if (snap !== null) {
       rec.waitMs = snap.waitMs;
       rec.slotMs = snap.slotMs;
-      rec.slotReason = snap.slotReason;
+      rec.slotReason = snap.slotReason ?? snap.lastSlotReason;
       rec.prepareMs = snap.prepareMs;
       rec.setupMs = snap.setupMs;
       rec.decodeElapsedMs = snap.decodeElapsedMs;
+      const firstTokenMs = nonNeg(snap.firstTokenMs);
+      if (firstTokenMs !== undefined) {
+        rec.nativeFirstTokenMs = firstTokenMs;
+        if (sinceHandler !== undefined) {
+          rec.startToFirstTokenMs = sinceHandler + firstTokenMs;
+        }
+      }
+      if (rec.startTs !== undefined) {
+        const decodeElapsed = nonNeg(snap.decodeElapsedMs);
+        if (decodeElapsed !== undefined) {
+          const sinceDone = nonNeg(snap.sinceDoneMs) ?? 0;
+          const rawFirstTokenTs = Math.round(rec.ts - decodeElapsed - sinceDone);
+          rec.firstTokenTs = Math.max(rec.startTs, Math.min(rec.ts, rawFirstTokenTs));
+          if (rec.startToFirstTokenMs !== undefined) {
+            rec.startToFirstTokenMs = Math.max(rec.startToFirstTokenMs, rec.firstTokenTs - rec.startTs);
+          }
+        } else if (rec.startToFirstTokenMs !== undefined) {
+          rec.firstTokenTs = Math.round(rec.startTs + rec.startToFirstTokenMs);
+        } else if (rec.nativeFirstTokenMs !== undefined) {
+          rec.firstTokenTs = Math.round(rec.startTs + rec.nativeFirstTokenMs);
+        }
+      }
     }
     const begin = ctx.pipelines;
     const end = begin === null ? null : this.pipelineStats();
@@ -1275,13 +1882,17 @@ export class TurnTraceModel implements SessionCapableModel {
   }
 
   /** Remove a turn from the live set, credit its last tokens, and close its lane with the final snapshot. */
-  private settle(ctx: TurnContext, totalTokens: number | undefined, snap: TurnProgressSnapshot | null): void {
+  private settle(
+    ctx: TurnContext,
+    totalTokens: number | undefined,
+    snap: TurnProgressSnapshot | null,
+    now = this.now(),
+  ): void {
     this.liveCtx.delete(ctx);
     if (typeof totalTokens === 'number' && totalTokens > ctx.creditedTokens) {
       COUNTERS.outputTokens += totalTokens - ctx.creditedTokens;
       ctx.creditedTokens = totalTokens;
     }
-    const now = this.now();
     this.ledger.close(ctx.work, snap, now, totalTokens, ctx.stream);
     this.lastSettleAt = now;
   }
@@ -1304,17 +1915,19 @@ export class TurnTraceModel implements SessionCapableModel {
     sharedMarks.live?.delete(ctx);
     coldMarks.liveCold?.delete(ctx);
     const snap = this.readProgress(ctx);
-    this.settle(ctx, final.numTokens, snap);
+    const endNow = this.now();
+    this.settle(ctx, final.numTokens, snap, endNow);
     COUNTERS.ok += 1;
     try {
       const coldStats = this.deps.coldStats ?? this.modelColdStats();
       const sidecarStats = this.deps.sidecarStats ?? safeSidecarStats;
-      const rec = this.baseRecord(ctx, snap);
+      const rec = this.baseRecord(ctx, snap, endNow);
       rec.outcome = 'ok';
       rec.finishReason = final.finishReason;
       rec.promptTokens = final.promptTokens;
       rec.promptParts = final.promptParts;
       rec.cachedTokens = final.cachedTokens ?? 0;
+      this.attachPromptReuse(ctx, rec);
       rec.outputTokens = final.numTokens;
       rec.reasoningTokens = final.reasoningTokens;
       Object.assign(rec, reasoningOutcomeOf(final));
@@ -1358,7 +1971,13 @@ export class TurnTraceModel implements SessionCapableModel {
           rec.prefillTokens = prefillToks;
         }
       }
-      this.attachPerfMetrics(ctx, rec, perf);
+      const isState = this.isStateFamily();
+      const endGov = this.readGovernorBundle({
+        needStateStats: isState && ctx.governor !== null,
+        needFullCounters: ctx.beginGovFull !== null,
+        needStateTierMode: isState,
+      });
+      this.attachTurnDiagnostics(ctx, rec, perf, endGov.fullCounters);
       // One delta per counter field: current minus the LAST record's mark
       // (beginTurn seeds an unmarked field from that turn's own baseline, so
       // the first record reports a real per-turn delta too), then advance
@@ -1415,10 +2034,10 @@ export class TurnTraceModel implements SessionCapableModel {
           if (canonicalRoot.length > 0) rec.coldRoot = canonicalRoot;
         }
       }
-      if (this.isStateFamily()) {
-        const mode = enumOf((this.deps.stateTierMode ?? this.modelStateTierMode())(), STATE_TIER_MODES);
+      if (isState) {
+        const mode = enumOf(endGov.stateTierMode, STATE_TIER_MODES);
         if (mode !== undefined) rec.stateTier = mode;
-        const gov = ctx.governor === null ? null : this.readGovernorStats();
+        const gov = endGov.stateStats;
         if (gov !== null && ctx.governor !== null) {
           const govMarks = (marks.governor ??= {});
           const governorDelta = (
@@ -1500,12 +2119,18 @@ export class TurnTraceModel implements SessionCapableModel {
   ): void {
     if (ctx.done) return;
     const snap = this.readProgress(ctx);
-    this.discardTurn(ctx);
+    const endNow = this.now();
+    const endGov = this.readGovernorBundle({
+      needStateStats: ctx.governor !== null,
+      needFullCounters: ctx.beginGovFull !== null,
+      needStateTierMode: false,
+    });
+    this.discardTurn(ctx, endGov.stateStats);
     const total = final !== undefined ? final.numTokens : snap?.generatedTokens;
-    this.settle(ctx, total, snap);
+    this.settle(ctx, total, snap, endNow);
     COUNTERS[outcome] += 1;
     try {
-      const rec = this.baseRecord(ctx, snap);
+      const rec = this.baseRecord(ctx, snap, endNow);
       rec.outcome = outcome;
       rec.finishReason = outcome === 'cancelled' ? 'cancelled' : 'error';
       if (outcome === 'error') {
@@ -1528,7 +2153,7 @@ export class TurnTraceModel implements SessionCapableModel {
         }
       }
       if (snap !== null) rec.prefillDoneTokens = snap.prefillDone;
-      this.attachPerfMetrics(ctx, rec, final?.performance);
+      this.attachTurnDiagnostics(ctx, rec, final?.performance, endGov.fullCounters);
       this.residencyDeltas(rec);
       this.trace.record(rec);
     } catch {
@@ -1569,7 +2194,7 @@ export class TurnTraceModel implements SessionCapableModel {
    * left for it. A dead-owner rule keyed on the counter's current value alone
    * would eat a concurrent success's own increments and undercount.
    */
-  private discardTurn(ctx: TurnContext): void {
+  private discardTurn(ctx: TurnContext, preReadGovernor?: GovernorTurnStats | null): void {
     if (ctx.done) return;
     ctx.done = true;
     try {
@@ -1608,7 +2233,14 @@ export class TurnTraceModel implements SessionCapableModel {
         for (const key of SIDECAR_DELTA_KEYS) advance(marks.live, marks.sidecar, key, 'sidecar', sidecar[key]);
       }
       if (ctx.governor !== null) {
-        const gov = this.readGovernorStats();
+        const gov =
+          preReadGovernor !== undefined
+            ? preReadGovernor
+            : this.readGovernorBundle({
+                needStateStats: true,
+                needFullCounters: false,
+                needStateTierMode: false,
+              }).stateStats;
         if (gov !== null) {
           const govMarks = (marks.governor ??= {});
           for (const key of GOVERNOR_DELTA_KEYS) {
@@ -1753,6 +2385,7 @@ export class TurnTraceModel implements SessionCapableModel {
   }
 
   resetCaches(): void | Promise<void> {
+    this.lastPromptBySession.clear();
     return this.inner.resetCaches();
   }
 }

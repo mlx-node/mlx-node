@@ -9328,7 +9328,8 @@ impl ChatBackend for Inkling2Inner {
         .map_err(Error::from_reason)?;
         let prompt_len = expanded_tokens.len();
 
-        let mut profiler = crate::decode_profiler::DecodeProfiler::new_for_request(
+        let report_perf = args.params.report_performance || args.params.perf_metrics;
+        let mut profiler = crate::decode_profiler::DecodeProfiler::new_for_turn(
             if args.sink.is_some() {
                 "chat_vision_stream"
             } else {
@@ -9336,9 +9337,9 @@ impl ChatBackend for Inkling2Inner {
             },
             "inkling2",
             args.params.perf_metrics,
+            report_perf,
         );
         let generation_stream = Stream::generation();
-        let report_perf = args.params.report_performance || args.params.perf_metrics;
         let gen_start = if report_perf {
             Some(Instant::now())
         } else {

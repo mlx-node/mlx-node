@@ -28,6 +28,8 @@ export interface PerfSummaryTurn {
   isSubagent: boolean;
   traceId: string;
   ts: number;
+  startTs?: number;
+  firstTokenTs?: number;
   call: string | null;
   turn: number | null;
   model: string | null;
@@ -37,6 +39,9 @@ export interface PerfSummaryTurn {
   promptTokens: number | null;
   cachedTokens: number | null;
   cacheHitPct: number | null;
+  prefixMatchSource?: string;
+  prefixPromptDiverged?: string;
+  prefixDivergeMsgIndex?: number;
   outputTokens: number | null;
   reasoningTokens: number | null;
   toolCalls: number | null;
@@ -643,7 +648,8 @@ export function buildPerfSummary(input: PerfSummaryInput): PerfSummary {
 
   const resolveTraceProcKey = (row: Record<string, unknown>, turnStartTs: number, ts: number): string => {
     const direct = str(row.proc_key);
-    if (direct !== null && direct.length > 0) return direct;
+    const explicitKey = direct !== null && direct.length > 0 ? direct : null;
+    if (explicitKey !== null && knownSeriesProcKeys.has(explicitKey)) return explicitKey;
     const pidNum = num(row.pid);
     if (pidNum !== null) {
       const candidates = procsByPid.get(pidNum);
@@ -664,7 +670,7 @@ export function buildPerfSummary(input: PerfSummaryInput): PerfSummary {
           if (m === null || Number(m[1]) === pidNum) return onlyPk;
         }
       }
-      return `pid:${pidNum}`;
+      return explicitKey ?? `pid:${pidNum}`;
     }
     if (runtime.procs.length > 0) {
       const match =
@@ -674,7 +680,7 @@ export function buildPerfSummary(input: PerfSummaryInput): PerfSummary {
     } else if (knownSeriesProcKeys.size === 1) {
       return [...knownSeriesProcKeys][0]!;
     }
-    return 'unknown';
+    return explicitKey ?? 'unknown';
   };
 
   const turnByProc = new Map<string, ProcTurnData>();
@@ -740,9 +746,15 @@ export function buildPerfSummary(input: PerfSummaryInput): PerfSummary {
     const traceId = str(row.trace_id) ?? '';
     const ts = num(row.ts) ?? 0;
     const durationMs = num(row.duration_ms);
+    const rawStartTs = num(row.start_ts);
+    const startTsCol = rawStartTs !== null && rawStartTs > 0 && (ts === 0 || rawStartTs <= ts) ? rawStartTs : null;
+    const rawFirstTokenTs = num(row.first_token_ts);
+    const firstTokenTsCol = rawFirstTokenTs !== null && rawFirstTokenTs > 0 ? rawFirstTokenTs : null;
+    const turnStartTs =
+      startTsCol !== null ? startTsCol : durationMs !== null && durationMs > 0 ? Math.floor(ts - durationMs) : ts;
     if (ts > 0) {
       recordTs(ts);
-      if (durationMs !== null && durationMs > 0) recordTs(Math.floor(ts - durationMs));
+      if (turnStartTs > 0 && turnStartTs < ts) recordTs(turnStartTs);
     }
     const call = str(row.client_call);
     const turn = num(row.client_turn);
@@ -753,6 +765,16 @@ export function buildPerfSummary(input: PerfSummaryInput): PerfSummary {
 
     const pTok = num(row.prompt_tokens);
     const cTok = num(row.cached_tokens);
+    const prefixMatchSource = str(row.prefix_match_source);
+    const prefixPromptDiverged = str(row.prefix_prompt_diverged);
+    const rawDivergeIdx = num(row.prefix_diverge_msg_index);
+    const prefixDivergeMsgIndex =
+      prefixPromptDiverged === 'message' &&
+      rawDivergeIdx !== null &&
+      Number.isSafeInteger(rawDivergeIdx) &&
+      rawDivergeIdx >= 0
+        ? rawDivergeIdx
+        : null;
     const oTok = num(row.output_tokens);
     const rTok = num(row.reasoning_tokens);
     const tcCount = num(row.tool_call_count);
@@ -814,7 +836,6 @@ export function buildPerfSummary(input: PerfSummaryInput): PerfSummary {
     peakActiveBytes = maxOrNull(peakActiveBytes, memActive);
     peakMlxBytes = maxOrNull(peakMlxBytes, memPeak);
 
-    const turnStartTs = durationMs !== null && durationMs > 0 ? Math.floor(ts - durationMs) : ts;
     const procKey = resolveTraceProcKey(row, turnStartTs, ts);
     const procTurnData = getProcTurnData(procKey);
     if (turnStartTs > 0 && (procTurnData.firstTs === null || turnStartTs < procTurnData.firstTs)) {
@@ -897,7 +918,7 @@ export function buildPerfSummary(input: PerfSummaryInput): PerfSummary {
       routeReplaysTotal += (rr ?? 0) + (prr ?? 0);
     }
 
-    // Perf detail (opt-in `/perf-metrics`)
+    // Perf detail (always-on cheap diagnostics; `profilePhases` opt-in via `/perf-metrics`)
     const perfDetail = isRecord(row.perfDetail) ? row.perfDetail : null;
     let itlMsObj: Record<string, unknown> | undefined;
     let ttftPartsObj: Record<string, number> | undefined;
@@ -998,6 +1019,8 @@ export function buildPerfSummary(input: PerfSummaryInput): PerfSummary {
       isSubagent,
       traceId,
       ts,
+      ...(startTsCol !== null ? { startTs: startTsCol } : {}),
+      ...(firstTokenTsCol !== null ? { firstTokenTs: firstTokenTsCol } : {}),
       call,
       turn,
       model: traceModel,
@@ -1007,6 +1030,9 @@ export function buildPerfSummary(input: PerfSummaryInput): PerfSummary {
       promptTokens: pTok,
       cachedTokens: cTok,
       cacheHitPct,
+      ...(prefixMatchSource !== null ? { prefixMatchSource } : {}),
+      ...(prefixPromptDiverged !== null ? { prefixPromptDiverged } : {}),
+      ...(prefixDivergeMsgIndex !== null ? { prefixDivergeMsgIndex } : {}),
       outputTokens: oTok,
       reasoningTokens: rTok,
       toolCalls: tcCount,

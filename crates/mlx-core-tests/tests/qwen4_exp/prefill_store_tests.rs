@@ -1666,6 +1666,7 @@ fn a_partial_prompt_runs_groups_of_at_most_four_windows() {
                 let prefix = paged::Prefix {
                     cached: 0,
                     suffix: prompt.len(),
+                    match_source: "none",
                 };
                 inner
                     .paged_prefill(&prompt, &prefix, super::prefix_reuse::gpu())

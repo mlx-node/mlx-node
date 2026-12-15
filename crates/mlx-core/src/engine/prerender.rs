@@ -38,6 +38,11 @@ mod dialect_vis {
         JinjaBasic,
         /// Jinja counted render (`render_jinja_counted`, no breakpoints).
         JinjaCounted,
+        /// Jinja counted render only for `/perf-metrics on` turns; otherwise the
+        /// plain Jinja render. Families whose prompt parts are telemetry-only
+        /// use this so normal turns pay for one render, not the counted
+        /// alignment render and its shadow renders.
+        JinjaCountedOnPerfMetrics,
         /// Jinja counted render with prefix breakpoints (`apply_chat_template_with_breakpoints_counted`).
         JinjaBreakpointsCounted,
         /// Gemma4 (`apply_chat_template_sync_with_salt`; model thread still runs
@@ -175,6 +180,11 @@ impl PrerenderedPrompt {
             )
     }
 
+    #[doc(hidden)]
+    pub fn has_prompt_parts_for_test(&self) -> bool {
+        self.prompt_parts.is_some()
+    }
+
     /// `(full_text, completed_comparison_text, full_comparison_text)` when continuation prework ran.
     #[doc(hidden)]
     pub fn continuation_texts_for_test(&self) -> Option<(&str, &str, &str)> {
@@ -263,6 +273,14 @@ fn prerender_sync_inner(
         }
         PromptDialect::JinjaCounted => {
             crate::engine::backend::render_jinja_counted(tok, messages, config, preserve_thinking)?
+        }
+        PromptDialect::JinjaCountedOnPerfMetrics if config.perf_metrics.unwrap_or(false) => {
+            crate::engine::backend::render_jinja_counted(tok, messages, config, preserve_thinking)?
+        }
+        PromptDialect::JinjaCountedOnPerfMetrics => {
+            let tokens =
+                tok.apply_chat_template_with_config(messages, true, config, preserve_thinking)?;
+            (tokens, Vec::new(), None)
         }
         PromptDialect::JinjaBreakpointsCounted => {
             tok.apply_chat_template_with_breakpoints_counted(messages, config, preserve_thinking)?

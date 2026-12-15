@@ -5,8 +5,7 @@
 use std::ops::{Deref, DerefMut};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, Weak};
-#[cfg(any(test, feature = "test-hooks"))]
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use mlx_paged_attn::{ColdCacheFingerprint, ColdCacheKey, ColdGroup};
 use napi::Result;
@@ -691,6 +690,26 @@ impl Disk {
     /// purged prefix is prefilled again.
     pub(super) fn reset(&mut self) {
         self.0.reset();
+    }
+
+    /// Arm or clear the model-thread wake for idle prefix demotion.
+    pub(super) fn set_wake_at(&self, at: Option<Instant>) {
+        self.0.set_wake_at(at);
+    }
+
+    /// No state point, state write, chain copy or cursor block is pending.
+    pub(super) fn quiescent(&self) -> bool {
+        self.0.quiescent()
+    }
+
+    /// Whether the tier still takes writes.
+    pub(super) fn is_open(&self) -> bool {
+        self.0.is_open()
+    }
+
+    /// Commit every block write the tier accepted, bounded by `timeout`.
+    pub(super) fn drain_writer(&self, timeout: Duration) -> bool {
+        self.0.drain_writer(timeout)
     }
 
     pub(super) fn take_skip(&mut self) -> bool {

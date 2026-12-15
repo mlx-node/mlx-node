@@ -223,6 +223,9 @@ pub struct Plan {
     pub owing: bool,
     /// The model thread's next pass that may copy.
     pub next_step: Option<Instant>,
+    /// The model thread asked to be woken at this instant even with no disk
+    /// work (Qwen4's idle prefix demotion). None when no such wake is armed.
+    pub wake_at: Option<Instant>,
 }
 
 /// RAII logical pin (`incref`) on one [`PhysicalBlock`] handed to the parker
@@ -495,6 +498,9 @@ pub struct Slot {
     pub measured: u64,
     /// The plan epoch whose wake went out.
     woke: u64,
+    /// The idle-wakeup instant that has already woken the model thread, so a
+    /// long-lived plan epoch cannot fire it twice.
+    idle_woke: Option<Instant>,
     /// The plan epoch for which the writer was drained.
     drained_epoch: u64,
     /// Monotonic count of objects accepted by `ColdCacheManager` (`offer` or
@@ -779,13 +785,26 @@ pub(crate) fn run(
             continue;
         }
         let mut wait = Duration::from_secs(3600);
-        let want = if plan.owing { Some(now) } else { plan.next_due };
-        if let Some(want) = want
-            && slot.woke != plan.epoch
-        {
-            let at = plan.next_step.map_or(want, |step| step.max(want));
+        let disk_at = (if plan.owing { Some(now) } else { plan.next_due })
+            .map(|want| plan.next_step.map_or(want, |step| step.max(want)));
+        let disk_at = disk_at.filter(|_| slot.woke != plan.epoch);
+        let idle_at = plan.wake_at.filter(|at| slot.idle_woke != Some(*at));
+        let at = match (disk_at, idle_at) {
+            (Some(disk), Some(idle)) => Some(disk.min(idle)),
+            (Some(disk), None) => Some(disk),
+            (None, Some(idle)) => Some(idle),
+            (None, None) => None,
+        };
+        if let Some(at) = at {
             if now >= at {
-                slot.woke = plan.epoch;
+                if disk_at.is_some_and(|disk| disk <= at) {
+                    slot.woke = plan.epoch;
+                }
+                if let Some(idle) = idle_at
+                    && idle <= at
+                {
+                    slot.idle_woke = Some(idle);
+                }
                 drop(slot);
                 wake.fire();
                 slot = parker.lock();
@@ -1764,6 +1783,60 @@ impl<C: PrefixCodec> PrefixDisk<C> {
         self.skip_once = true;
     }
 
+    /// Arm or clear a model-thread wake at `at` even when the disk has no
+    /// pending work. Qwen4 uses it to demote inactive prefixes after its idle
+    /// delay; the wake is cancelled when a new turn opens.
+    pub(crate) fn set_wake_at(&self, at: Option<Instant>) {
+        let mut slot = self.parker.lock();
+        if slot.plan.wake_at == at {
+            return;
+        }
+        slot.plan.wake_at = at;
+        slot.idle_woke = None;
+        drop(slot);
+        self.parker.wake.notify_all();
+    }
+
+    /// Whether no disk work is queued, in flight or owed: no state write in
+    /// flight, no chain copy queued, and (while the tier is copying) no state
+    /// point waiting to write and no cursor still owing blocks or draft
+    /// segments.
+    pub(crate) fn quiescent(&self) -> bool {
+        if !self.closer.tier.is_open() || self.has_read_waiters() {
+            return false;
+        }
+        let copying = self.copying();
+        if self.lane.pending.is_some()
+            || !self.owed.is_empty()
+            || (copying && self.lane.staging.is_some() && !self.points.is_empty())
+        {
+            return false;
+        }
+        // Copies queued to the parker (or popped and being offered) are
+        // counted here until the manager accepts them; no state chain may be
+        // left half-copied.
+        if self.telemetry.owed.load(Ordering::Acquire) != 0 {
+            return false;
+        }
+        if copying && self.cursors.keys().any(|&seq| self.owes(seq)) {
+            return false;
+        }
+        let slot = self.parker.lock();
+        slot.items.is_empty() && slot.pinned_blocks == 0
+    }
+
+    /// Whether the tier still takes writes and leases objects.
+    pub(crate) fn is_open(&self) -> bool {
+        self.closer.tier.is_open()
+    }
+
+    /// Commit every block write the manager accepted before this call, bounded
+    /// by `timeout`. An idle chain demotion checks this before releasing RAM:
+    /// a state counts as restorable only once its whole chain reached disk.
+    pub(crate) fn drain_writer(&self, timeout: Duration) -> bool {
+        self.manager.drain(timeout)
+    }
+
     pub(crate) fn take_skip(&mut self) -> bool {
         std::mem::take(&mut self.skip_once)
     }
@@ -2464,12 +2537,14 @@ impl<C: PrefixCodec> PrefixDisk<C> {
                 next_due,
                 owing,
                 next_step,
+                wake_at: prev.wake_at,
             };
             self.parker.wake.notify_all();
         } else {
             slot.plan.next_due = next_due;
             slot.plan.owing = owing;
             slot.plan.next_step = next_step;
+            slot.plan.wake_at = prev.wake_at;
         }
         drop(slot);
         self.sync_waiting();
@@ -3588,12 +3663,18 @@ mod tests {
         }
     }
 
-    fn open_unit_disk(dir: &std::path::Path, ns: &str) -> PrefixDisk<DummyCodec> {
+    fn open_unit_disk_with_persistence(
+        dir: &std::path::Path,
+        ns: &str,
+        persistent: bool,
+    ) -> PrefixDisk<DummyCodec> {
+        let temp_root = dir.join("tmp");
+        std::fs::create_dir_all(&temp_root).unwrap();
         let opts = DiskTierOptions {
             cache_disk: CacheDisk::Bytes(64 << 20),
-            persistent: true,
+            persistent,
             cache_dir: Some(dir.join("cache")),
-            temp_root: Some(dir.join("tmp")),
+            temp_root: Some(temp_root),
         };
         let fp = ColdCacheFingerprint::from_components([ns.as_bytes()]);
         let tier = open_disk_tier(
@@ -3615,10 +3696,109 @@ mod tests {
         disk
     }
 
+    fn open_unit_disk(dir: &std::path::Path, ns: &str) -> PrefixDisk<DummyCodec> {
+        open_unit_disk_with_persistence(dir, ns, true)
+    }
+
     #[test]
     fn try_alloc_zeroed_handles_impossible_and_small_sizes() {
         assert!(try_alloc_zeroed(usize::MAX).is_none());
         assert_eq!(try_alloc_zeroed(16), Some(vec![0u8; 16]));
+    }
+
+    #[test]
+    fn wake_at_wakes_an_idle_model_thread_with_no_disk_work() {
+        let dir = temp_dir("wake-at");
+        let disk = open_unit_disk(&dir, "0123456789abcdef0123456789abcdef");
+        assert!(disk.quiescent());
+        let (tx, rx) = std::sync::mpsc::channel();
+        disk.closer().upgrade().unwrap().set_wake(Arc::new(move || {
+            let _ = tx.send(());
+        }));
+        disk.set_wake_at(Some(Instant::now() + Duration::from_millis(40)));
+        rx.recv_timeout(Duration::from_secs(2))
+            .expect("the parker must wake the idle model thread at wake_at");
+        disk.set_wake_at(None);
+    }
+
+    #[test]
+    fn set_wake_at_does_not_bump_plan_epoch() {
+        let dir = temp_dir("wake-at-epoch");
+        let disk = open_unit_disk(&dir, "0123456789abcdef0123456789abcdef");
+        let (tx, rx) = std::sync::mpsc::channel();
+        disk.closer().upgrade().unwrap().set_wake(Arc::new(move || {
+            let _ = tx.send(());
+        }));
+        let epoch_before = disk.plan_epoch();
+
+        disk.set_wake_at(Some(Instant::now() + Duration::from_millis(40)));
+        assert_eq!(
+            disk.plan_epoch(),
+            epoch_before,
+            "arming an idle wake_at must not bump plan.epoch"
+        );
+        rx.recv_timeout(Duration::from_secs(2))
+            .expect("the parker must still wake at wake_at without a plan.epoch bump");
+
+        disk.set_wake_at(None);
+        assert_eq!(
+            disk.plan_epoch(),
+            epoch_before,
+            "clearing wake_at must not bump plan.epoch"
+        );
+    }
+
+    #[test]
+    fn temporary_tier_with_parked_point_and_no_pressure_is_quiescent() {
+        let dir = temp_dir("temp-quiescent");
+        let mut disk =
+            open_unit_disk_with_persistence(&dir, "0123456789abcdef0123456789abcdef", false);
+        assert!(!disk.persistent);
+        assert!(!disk.copying());
+        assert!(disk.quiescent());
+
+        let mut store = HybridStateStore::new(DummyCodec::BLOCK_ROWS as u32);
+        let tokens = [1u32, 2, 3, 4];
+        let id = store
+            .insert(
+                Lineage {
+                    tokens: &tokens,
+                    extra_keys: &[],
+                    salt: 0,
+                },
+                DummyState(16),
+                StateClass::Ordinary,
+            )
+            .unwrap()
+            .id;
+
+        // Register a cursor with uncopied blocks and park a state point while
+        // the temporary tier has no memory pressure (`!copying()`).
+        disk.start_inner(1, &tokens, &[Vec::new()], &[1], 0, DummyCodec::BLOCK_ROWS);
+        disk.published_with_head_inner(&store, 1, tokens.len(), None, Some(id), false);
+        let mut blocks = FixedBlocks {
+            bytes_per_block: 32,
+        };
+        disk.step_now_inner(&mut store, &mut blocks);
+
+        assert!(
+            !disk.points.is_empty(),
+            "point stays parked while !copying()"
+        );
+        assert!(disk.owes(1), "cursor stays uncopied while !copying()");
+        assert!(
+            disk.quiescent(),
+            "temporary tier without memory pressure must report quiescent despite parked work"
+        );
+
+        // Once memory pressure opens a demand window (`copying() == true`),
+        // the parked point and owing cursor become active work.
+        disk.drops(1);
+        assert!(disk.copying());
+        assert!(
+            !disk.quiescent(),
+            "temporary tier under memory pressure must not report quiescent with parked work"
+        );
     }
 
     #[test]

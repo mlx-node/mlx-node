@@ -56,11 +56,30 @@ mod tests {
         assert_eq!(js.dflash2_states.checkpoint_publications, 5.0);
         assert_eq!(js.dflash2_states.lazy_junctions, 1.0);
         assert_eq!(js.pressure, "normal");
+        let narrow = turn_counters(&governor).expect("registered");
+        assert_eq!(narrow.replans, js.counters.replans);
+        assert_eq!(
+            narrow.resource_suspensions,
+            js.counters.resource_suspensions
+        );
+        assert_eq!(narrow.resource_timeouts, js.counters.resource_timeouts);
+        assert_eq!(narrow.denied_reservations, js.denied_reservations);
+        assert_eq!(narrow.metal_out_of_memory, js.counters.metal_out_of_memory);
+        assert_eq!(
+            narrow.publications_refused,
+            js.counters.publications_refused
+        );
+        assert_eq!(narrow.dflash2_disk, js.dflash2_states.disk.mode);
+        assert_eq!(
+            narrow.dflash2_disk_publications,
+            js.dflash2_states.disk_state_publications
+        );
         if let Some(process) = memory_governor_status() {
             assert_eq!(
                 process.accounts.iter().map(|row| row.current).sum::<f64>(),
                 process.charged
             );
+            assert!(memory_governor_counters().is_some());
         }
     }
 

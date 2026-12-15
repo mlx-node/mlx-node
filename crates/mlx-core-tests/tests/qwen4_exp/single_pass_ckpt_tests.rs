@@ -1498,6 +1498,172 @@ fn end_to_end_metal_single_pass_ckpt_ram_and_ssd_restart() {
     }
 }
 
+/// Metal INT8 decode-prefix capture on the full-geometry fixture, which keeps
+/// its PLE layer (hc_count=4). This exercises the Qwen4 PLE tape rebuild that
+/// the real DFlash2 trace depends on, plus tree boundary capture and restore.
+#[test]
+fn metal_int8_decode_prefix_ple_tree_captures_and_restores() {
+    use mlx_core::engine::hybrid_scheduler::ScheduledSoloTreeVerifyRequest;
+    use mlx_core::engine::params::extract_chat_params;
+    use mlx_core::engine::types::ChatConfig;
+    use mlx_core::models::qwen3_5::config::Qwen3_5Config;
+    use mlx_core::models::qwen3_5::dflash2::{
+        DFLASH2_DRAFT_PROPOSALS, tiny_dflash2_model_with_block,
+    };
+    use mlx_core::models::qwen4_exp::decoder::DRAFT_VERIFY_ROWS;
+    use rand::SeedableRng;
+
+    if !mlx_core::accelerator::host_has_metal()
+        || !mlx_core::engine::persistence::compiled_forward_backend_available()
+    {
+        return;
+    }
+    let _host = memory::scoped_fixture_host();
+    let (_fixture_dir, gguf_path) = build_metal_single_pass_fixture();
+
+    let mut inner =
+        open_direct_metal_inner_with_kv(&gguf_path, 256, mlx_core::transformer::KvFormat::Int8);
+    assert!(
+        inner.decoder.metal_tree_capable(),
+        "full-geometry PLE fixture must be Metal tree capable"
+    );
+    let cfg = inner.decoder.config.clone();
+    let draft_target = Qwen3_5Config {
+        rope_scaling: None,
+        qwen35_gguf_gdn_layout: None,
+        kv_format: None,
+        vocab_size: cfg.vocab_size as i32,
+        hidden_size: cfg.hidden_size as i32,
+        num_layers: cfg.num_hidden_layers as i32,
+        num_heads: cfg.num_attention_heads as i32,
+        num_kv_heads: cfg.num_key_value_heads as i32,
+        intermediate_size: 64,
+        rms_norm_eps: cfg.rms_norm_eps,
+        head_dim: 8,
+        tie_word_embeddings: false,
+        attention_bias: false,
+        max_position_embeddings: cfg.max_position_embeddings as i32,
+        pad_token_id: 0,
+        eos_token_id: 2,
+        bos_token_id: 1,
+        linear_num_value_heads: 2,
+        linear_num_key_heads: 2,
+        linear_key_head_dim: 8,
+        linear_value_head_dim: 8,
+        linear_conv_kernel_dim: 4,
+        full_attention_interval: cfg.full_attention_interval as i32,
+        partial_rotary_factor: 0.25,
+        rope_theta: cfg.rope_theta(),
+        paged_cache_memory_mb: None,
+        paged_block_size: None,
+        n_mtp_layers: 0,
+    };
+    let draft = tiny_dflash2_model_with_block(&draft_target, DFLASH2_DRAFT_PROPOSALS).unwrap();
+    let full_depth = (DRAFT_VERIFY_ROWS - 1).min(draft.config.block_size.max(1));
+    inner.set_draft(Some(Arc::new(draft))).unwrap();
+
+    inner.scheduled_turn_opened(1);
+    assert!(inner.begin_scheduled_speculation(1, 0).unwrap());
+    let vocab = inner.decoder.config.vocab_size;
+    let prompt: Vec<u32> = (0..31).map(|i| ((i * 7 + 2) % vocab) as u32).collect();
+    let (_, logits) = run_turn(&mut inner, 1, &prompt, true);
+    let anchor = argmax(&logits);
+    let mut history = prompt.clone();
+    history.push(anchor);
+    let mut params = extract_chat_params(&ChatConfig {
+        temperature: Some(0.0),
+        enable_mtp: Some(true),
+        mtp_depth: Some(full_depth as i32),
+        mtp_adaptive_depth: Some(false),
+        ..Default::default()
+    });
+    params.mtp_depth = full_depth;
+    let mut rng = rand::rngs::StdRng::seed_from_u64(0x91E1_A11D);
+    let _ = inner
+        .try_verify_scheduled_solo_tree(ScheduledSoloTreeVerifyRequest {
+            seq_id: 1,
+            anchor,
+            first_position: prompt.len() as u32,
+            max_nodes: 8,
+            max_depth: full_depth,
+            token_history: &history,
+            params: &params,
+            suppressed_open_token: None,
+            stop_tokens: &[],
+            rng: &mut rng,
+        })
+        .unwrap()
+        .expect("PLE Metal tree must admit");
+    let tree_tokens = inner
+        .open_solo_tree_tokens_for_test(1)
+        .expect("PLE Metal solo tree is open");
+    assert!(tree_tokens.len() >= 2);
+    assert_eq!(tree_tokens[0], anchor);
+    let keep_nodes = [0usize, 1usize];
+    let emitted = [tree_tokens[0], tree_tokens[1]];
+    inner
+        .commit_scheduled_solo_verify_tree(1, &keep_nodes, true, &emitted)
+        .unwrap();
+    assert_eq!(inner.decoder.history.len(), 33);
+    let cp = inner
+        .prefix_states
+        .store
+        .entries()
+        .find(|e| e.depth() == 32 && e.checkpoint());
+    assert!(
+        cp.is_some(),
+        "PLE tree wave crossing depth 32 must publish a rolling checkpoint"
+    );
+
+    let probe = (anchor + 4) % vocab as u32;
+    let _ = inner.decoder.step(probe).unwrap();
+    inner.scheduled_turn_closed(1);
+    inner.finalize_paged_turn(true, 0);
+
+    let mut next_prompt = prompt.clone();
+    next_prompt.extend_from_slice(&tree_tokens[..2]);
+    next_prompt.push(probe);
+    next_prompt.push((anchor + 9) % vocab as u32);
+    inner.scheduled_turn_opened(2);
+    inner.activate_paged_seq(2).unwrap();
+    let next_prefix = inner
+        .prime_prefix_state(&next_prompt, true, 32, &[], 0)
+        .unwrap();
+    assert_eq!(
+        next_prefix.effective_cached_prefix_len(),
+        32,
+        "next turn must restore the tree-generated prefix"
+    );
+    let restored = f32s(
+        &inner
+            .paged_prefill(
+                &next_prompt[32..],
+                &next_prefix,
+                Stream::default(DeviceType::Gpu),
+            )
+            .unwrap(),
+    );
+
+    let mut cold =
+        open_direct_metal_inner_with_kv(&gguf_path, 256, mlx_core::transformer::KvFormat::Int8);
+    let (cold_cached, cold_logits) = run_turn(&mut cold, 2, &next_prompt, true);
+    assert_eq!(cold_cached, 0);
+    assert_eq!(
+        argmax(&restored),
+        argmax(&cold_logits),
+        "PLE tree decode-prefix argmax must match cold prefill"
+    );
+    let max_diff = restored
+        .iter()
+        .zip(cold_logits.iter())
+        .map(|(a, b)| (a - b).abs())
+        .fold(0.0f32, f32::max);
+    assert!(
+        max_diff < 5e-2,
+        "PLE tree decode-prefix logits vs cold max_diff={max_diff}"
+    );
+}
+
 #[test]
 fn resumable_prefill_budgeted_yield_single_pass_ckpt_parity() {
     if !mlx_core::accelerator::host_has_metal()

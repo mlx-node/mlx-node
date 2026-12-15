@@ -436,3 +436,238 @@ impl From<GovernorStatus> for MemoryGovernorStatus {
 pub fn memory_governor_status() -> Option<MemoryGovernorStatus> {
     status(super::governor()).map(MemoryGovernorStatus::from)
 }
+
+/// Narrow counter-only snapshot of the process memory governor for
+/// per-turn delta accounting. Reads only governor counters and the
+/// state-tier summary without host/process syscalls or cloning decision logs.
+#[napi(object)]
+#[derive(Clone, Debug, PartialEq)]
+pub struct TurnGovernorCounters {
+    pub replans: f64,
+    pub resource_suspensions: f64,
+    pub resource_timeouts: f64,
+    pub denied_reservations: f64,
+    pub metal_out_of_memory: f64,
+    pub publications_refused: f64,
+    /// `'persistent' | 'temp' | 'off'` (same string encoding as `MemoryGovernorDFlash2Disk.mode`).
+    pub dflash2_disk: String,
+    pub dflash2_disk_publications: f64,
+}
+
+/// `None` while no model is registered.
+pub fn turn_counters(governor: &Governor) -> Option<TurnGovernorCounters> {
+    if governor.registered_models() == 0 {
+        return None;
+    }
+    let (counters, denied_reservations, dflash2_states) = governor.turn_counters_snapshot();
+    Some(TurnGovernorCounters {
+        replans: counters.replans as f64,
+        resource_suspensions: counters.resource_suspensions as f64,
+        resource_timeouts: counters.resource_timeouts as f64,
+        denied_reservations: denied_reservations as f64,
+        metal_out_of_memory: counters.metal_out_of_memory as f64,
+        publications_refused: counters.publications_refused as f64,
+        dflash2_disk: dflash2_states.disk.mode.name().to_string(),
+        dflash2_disk_publications: dflash2_states.disk_state_publications as f64,
+    })
+}
+
+/// Narrow, zero-syscall counter snapshot of the process memory governor for
+/// per-turn delta accounting, or `null` while no model is registered with it.
+#[napi]
+pub fn memory_governor_counters() -> Option<TurnGovernorCounters> {
+    turn_counters(super::governor())
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    use super::*;
+    use crate::engine::governor::governor::harness::{FakeIo, G, host, lane, model, stats};
+    use crate::engine::governor::governor::{
+        DiskMode, GovernorIo, HostSample, MemoryStats, ModelRegistration, Scope,
+    };
+    use crate::engine::governor::host::Pressure;
+    use crate::engine::governor::ledger::ClaimClass;
+
+    struct CountingIo {
+        inner: Arc<FakeIo>,
+        calls: Arc<AtomicUsize>,
+    }
+
+    impl CountingIo {
+        fn new(inner: Arc<FakeIo>) -> (Arc<Self>, Arc<AtomicUsize>) {
+            let calls = Arc::new(AtomicUsize::new(0));
+            (
+                Arc::new(Self {
+                    inner,
+                    calls: Arc::clone(&calls),
+                }),
+                calls,
+            )
+        }
+    }
+
+    impl GovernorIo for CountingIo {
+        fn stats(&self) -> MemoryStats {
+            self.calls.fetch_add(1, Ordering::Relaxed);
+            self.inner.stats()
+        }
+
+        fn host(&self) -> HostSample {
+            self.calls.fetch_add(1, Ordering::Relaxed);
+            self.inner.host()
+        }
+
+        fn now(&self) -> f64 {
+            self.calls.fetch_add(1, Ordering::Relaxed);
+            self.inner.now()
+        }
+
+        fn sleep(&self, seconds: f64) {
+            self.calls.fetch_add(1, Ordering::Relaxed);
+            self.inner.sleep(seconds);
+        }
+
+        fn clear_cache(&self) {
+            self.calls.fetch_add(1, Ordering::Relaxed);
+            self.inner.clear_cache();
+        }
+
+        fn set_memory_limit(&self, bytes: u64) -> u64 {
+            self.calls.fetch_add(1, Ordering::Relaxed);
+            self.inner.set_memory_limit(bytes)
+        }
+
+        fn physical_memory(&self) -> u64 {
+            self.calls.fetch_add(1, Ordering::Relaxed);
+            self.inner.physical_memory()
+        }
+
+        fn phys_footprint(&self) -> Option<u64> {
+            self.calls.fetch_add(1, Ordering::Relaxed);
+            self.inner.phys_footprint()
+        }
+
+        fn iogpu_wired_limit(&self) -> Option<u64> {
+            self.calls.fetch_add(1, Ordering::Relaxed);
+            self.inner.iogpu_wired_limit()
+        }
+    }
+
+    #[test]
+    fn turn_counters_is_none_without_models_and_matches_status_with_zero_io() {
+        let fake = FakeIo::new(stats(6 * G), host(32 * G, Pressure::Normal));
+        let (io, io_calls) = CountingIo::new(fake);
+        let governor = Governor::new(io);
+
+        // No registered models -> None, zero IO calls.
+        io_calls.store(0, Ordering::Relaxed);
+        assert!(turn_counters(&governor).is_none());
+        assert_eq!(io_calls.load(Ordering::Relaxed), 0);
+        if crate::engine::governor::governor().registered_models() == 0 {
+            assert!(memory_governor_counters().is_none());
+        }
+
+        // Register two models and populate every tracked counter.
+        let _reg_a = governor
+            .register_model(ModelRegistration {
+                model_id: 7,
+                ..model(16 * G, 0)
+            })
+            .expect("register model 7");
+        let _reg_b = governor
+            .register_model(ModelRegistration {
+                model_id: 8,
+                ..model(16 * G, 0)
+            })
+            .expect("register model 8");
+
+        governor.publish_waits(7, ResourceWaitStatus::default(), 3);
+        governor.publish_waits(8, ResourceWaitStatus::default(), 4);
+        governor.lane_suspended(7, 1.0, None);
+        governor.lane_suspended(8, 2.0, None);
+        governor.resource_timed_out();
+        governor.resource_timed_out();
+        governor.resource_timed_out();
+        governor.publication_refused(7);
+        governor.publication_refused(7);
+        governor.publication_refused(8);
+        governor.note_gpu_oom(7);
+        assert!(governor.take_gpu_oom(7));
+        {
+            let claim = governor.open(lane(ClaimClass::Growth, 1, 0), 7);
+            let _scope = Scope::enter(claim.claim());
+            assert!(governor.try_reserve(100 * G).is_err());
+        }
+        governor.publish_dflash2_states(
+            7,
+            DFlash2StateStatus {
+                disk_state_publications: 5,
+                disk: DFlash2DiskStatus {
+                    mode: DiskMode::Temp,
+                    ..DFlash2DiskStatus::default()
+                },
+                ..DFlash2StateStatus::default()
+            },
+        );
+        governor.publish_dflash2_states(
+            8,
+            DFlash2StateStatus {
+                disk_state_publications: 9,
+                disk: DFlash2DiskStatus {
+                    mode: DiskMode::Persistent,
+                    ..DFlash2DiskStatus::default()
+                },
+                ..DFlash2StateStatus::default()
+            },
+        );
+
+        // `turn_counters` must perform ZERO GovernorIo calls (no host/process syscalls).
+        io_calls.store(0, Ordering::Relaxed);
+        let narrow = turn_counters(&governor).expect("registered models produce counters");
+        assert_eq!(
+            io_calls.load(Ordering::Relaxed),
+            0,
+            "turn_counters must not invoke any GovernorIo methods"
+        );
+
+        // Compare every field against the full `MemoryGovernorStatus` (which DOES call IO).
+        let full = MemoryGovernorStatus::from(status(&governor).expect("full status"));
+        assert!(
+            io_calls.load(Ordering::Relaxed) > 0,
+            "sanity check: full status should invoke GovernorIo"
+        );
+
+        assert_eq!(narrow.replans, full.counters.replans);
+        assert_eq!(narrow.replans, 7.0);
+        assert_eq!(
+            narrow.resource_suspensions,
+            full.counters.resource_suspensions
+        );
+        assert_eq!(narrow.resource_suspensions, 2.0);
+        assert_eq!(narrow.resource_timeouts, full.counters.resource_timeouts);
+        assert_eq!(narrow.resource_timeouts, 3.0);
+        assert_eq!(narrow.denied_reservations, full.denied_reservations);
+        assert_eq!(narrow.denied_reservations, 1.0);
+        assert_eq!(
+            narrow.metal_out_of_memory,
+            full.counters.metal_out_of_memory
+        );
+        assert_eq!(narrow.metal_out_of_memory, 1.0);
+        assert_eq!(
+            narrow.publications_refused,
+            full.counters.publications_refused
+        );
+        assert_eq!(narrow.publications_refused, 3.0);
+        assert_eq!(narrow.dflash2_disk, full.dflash2_states.disk.mode);
+        assert_eq!(narrow.dflash2_disk, "persistent");
+        assert_eq!(
+            narrow.dflash2_disk_publications,
+            full.dflash2_states.disk_state_publications
+        );
+        assert_eq!(narrow.dflash2_disk_publications, 14.0);
+    }
+}

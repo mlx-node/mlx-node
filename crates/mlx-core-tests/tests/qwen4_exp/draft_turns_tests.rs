@@ -4,7 +4,8 @@
 //! disk after a restart) rebuilds the context from the rows its own prefill
 //! tapped: nothing of the draft is stored. A regenerate and an edit of the
 //! last message do the same. Every drafted turn gives the plain turn's text
-//! and tokens, and drafted turns leave the plain turns' files on disk.
+//! and tokens, and on a decode-prefix-eligible load drafted turns leave the
+//! files of the same turns run without speculation on disk.
 use super::draft_cycle::{drafted_turn, moe_draft, nothing, tapped};
 use super::draft_switch::{
     ROWS, Reply, Turn, assert_forced_accepts, assert_same_rows, chat_model, drive_all, forced,
@@ -336,12 +337,15 @@ fn persistent_cache_baseline() -> &'static PersistentCacheBaseline {
         let model = || chat_model(reuse_over(direct_inner()));
         let c = super::route_step::moe_shape_config();
         let draft = Arc::new(moe_draft(c.hidden_size, c.vocab_size, c.num_hidden_layers));
+        // The plain reference turns attach the draft but never speculate, so
+        // the baseline store uses the same decode-prefix pass-invariant key
+        // policy as the drafted run.
         let (first, plain_root, mut plain, a1) = {
             let mut found = None;
             for k in 0..16 {
                 let tokens = prompt(66, 3 + 17 * k);
                 let root = Root::new();
-                let mut driver = Driver::new(on_disk(model(), &root));
+                let mut driver = Driver::new(with_draft(on_disk(model(), &root), &draft));
                 let said = driver.turn("a", &tokens, 4, false);
                 if said.turn.finish == "length" {
                     found = Some((tokens, root, driver, said));
@@ -391,7 +395,7 @@ fn persistent_cache_baseline() -> &'static PersistentCacheBaseline {
         let plain_segments = segments(&plain_root);
 
         let third = concat(&[&h1, &prompt(5, 29)]);
-        let mut reference = Driver::new(on_disk(model(), &plain_root));
+        let mut reference = Driver::new(with_draft(on_disk(model(), &plain_root), &draft));
         let plain3 = reference.turn("a", &third, 6, false);
         let restored = reference
             .state
@@ -402,7 +406,7 @@ fn persistent_cache_baseline() -> &'static PersistentCacheBaseline {
         assert_eq!(
             (plain3.cached as usize, restored),
             (RESTORED, 1),
-            "plain store, plain model: restored from disk"
+            "plain store, reference model: restored from disk"
         );
         drop(reference);
 
@@ -538,15 +542,17 @@ fn rows_from_the_rule_leave_the_plain_state() {
 /// the state turn a1 published (in memory), and owner a's next turn on its
 /// live row. Each drafted turn's row reads the persistent tier, b's context
 /// at its first proposal is the one rebuilt from its own prefill's taps,
-/// and the store after the turns holds the files of the same turns with no
-/// draft: the state records' headers but their recency stamp and its
+/// and the store after the turns holds the files of the same turns run
+/// without speculation on a load with the same decode-prefix key policy:
+/// the state records' headers but their recency stamp and its
 /// checksum, and their payloads byte for byte; every block object's header
 /// and data (a block header's keys come in no fixed order, run to run). After a
 /// restart (a new model over the same
 /// directory) a turn of the conversation restores from disk: a drafted
 /// model over either store rebuilds its context from its prefill's taps,
-/// drafts and gives the plain text; a model with no draft restores the
-/// drafted turns' store and gives the plain text.
+/// drafts and gives the plain text. A model with no draft is not eligible for
+/// the decode-prefix key policy: it keeps pass-specific text keys and
+/// cold-prefills the plain text instead of restoring the drafted store.
 /// MUTATION: a new sequence keeps the context of the older turn → red (b's
 /// context at its first proposal).
 /// MUTATION: a drafted model's turn does not resume its live row (it
@@ -774,11 +780,23 @@ fn keeps_the_persistent_cache(rule: bool, early: bool) {
             .telemetry
             .disk_restored
             .load(Ordering::Relaxed);
-        assert_eq!(
-            (got.cached as usize, restored),
-            (RESTORED, 1),
-            "{name}: restored from disk"
-        );
+        let feature_ineligible_no_draft = !attach
+            && mlx_core::accelerator::host_has_metal()
+            && run.state.inner.decoder.config.kv_format == mlx_core::transformer::KvFormat::Int8
+            && !run.state.inner.single_pass_prefix_enabled();
+        if feature_ineligible_no_draft {
+            assert_eq!(
+                (got.cached as usize, restored),
+                (0, 0),
+                "{name}: a no-draft load is not eligible for the decode-prefix key policy and keeps its own pass-specific store"
+            );
+        } else {
+            assert_eq!(
+                (got.cached as usize, restored),
+                (RESTORED, 1),
+                "{name}: restored from disk"
+            );
+        }
         assert_eq!(
             run.state.inner.telemetry.mode(&handle),
             1,
@@ -919,4 +937,146 @@ fn a_regenerate_and_an_edit_draft_on_a_rebuilt_context() {
         assert_eq!(run.state.inner.decoder.hidden_tap_layers(), None);
     }
     assert_eq!(run.slot().starts, [(seq, true); 4]);
+}
+
+/// Per-request `perfMetrics` makes a Qwen4 scheduled turn carry the
+/// scheduler's TTFT parts and decode-gap counters: its Legacy judge policy no
+/// longer suppresses the TurnClock accounting.
+#[test]
+fn scheduled_turn_reports_perf_metrics_ttft_parts_and_gap_causes() {
+    let _host = memory::scoped_fixture_host();
+    let mut state = HybridSchedulerState::new(chat_model(reuse_over(direct_inner()))).unwrap();
+    let (sender, mut receiver) = tokio::sync::mpsc::unbounded_channel();
+    let config = ChatConfig {
+        max_new_tokens: Some(8),
+        temperature: Some(0.0),
+        perf_metrics: Some(true),
+        ..Default::default()
+    };
+    let (command, rx) = start_with("perf", &prompt(24, 1), config);
+    assert!(sender.send(command).is_ok());
+    let result = drive_all(&mut state, &mut receiver, &mut [rx])
+        .remove(0)
+        .unwrap();
+    let performance = result.performance.expect("performance metrics");
+    let parts = performance.ttft_parts_ms.expect("ttftPartsMs");
+    assert!(
+        parts.own_prefill > 0.0,
+        "the legacy turn's own prefill was accounted: {parts:?}"
+    );
+    let causes = performance.decode_gap_causes.expect("decodeGapCauses");
+    assert_eq!(causes.claim_wait, 0, "no ledger claim wait: {causes:?}");
+    assert_eq!(
+        causes.pool_release, 0,
+        "no ledger pool releases: {causes:?}"
+    );
+    assert_eq!(causes.replan, 0, "no ledger replans: {causes:?}");
+    let grow = performance.pool_grow.expect("poolGrow");
+    assert_eq!(
+        grow.count, 0,
+        "the fixed fixture pool does not grow: {grow:?}"
+    );
+}
+
+/// The turn's admission baseline is taken before its prefix/page allocation,
+/// so a Qwen4 turn that grows the paged pool carries the grow timings in
+/// `PerformanceMetrics::poolGrow`; a turn on a fixed pool reports present
+/// zero counters rather than omitting the field.
+#[test]
+fn scheduled_turn_reports_perf_metrics_pool_grow_delta() {
+    let _host = memory::scoped_fixture_host();
+    let mut inner = chat_model(reuse_over(direct_inner()));
+    let c = inner.decoder.config.clone();
+    let mut pool = paged::create_with_blocks(&c, 1, 8).unwrap();
+    pool.set_extent_growth(1);
+    pool.set_grow_headroom_probe_override(Some(Arc::new(Ok)));
+    inner.decoder.paged = Some(pool);
+    let mut state = HybridSchedulerState::new(inner).unwrap();
+    let (sender, mut receiver) = tokio::sync::mpsc::unbounded_channel();
+    let config = ChatConfig {
+        max_new_tokens: Some(8),
+        temperature: Some(0.0),
+        perf_metrics: Some(true),
+        ..Default::default()
+    };
+    let (command, rx) = start_with("pool-grow", &prompt(40, 1), config);
+    assert!(sender.send(command).is_ok());
+    let result = drive_all(&mut state, &mut receiver, &mut [rx])
+        .remove(0)
+        .unwrap();
+    let performance = result.performance.expect("performance metrics");
+    let grow = performance.pool_grow.expect("poolGrow");
+    assert!(
+        grow.count > 0,
+        "the 1-block pool must grow for a 40-token turn: {grow:?}"
+    );
+    assert!(
+        grow.total_ms >= grow.drain_ms && grow.total_ms >= grow.grow_ms,
+        "total must cover drain and grow: {grow:?}"
+    );
+    assert!(
+        state
+            .inner
+            .decoder
+            .paged
+            .as_ref()
+            .unwrap()
+            .pool_grow_totals()
+            .count
+            >= grow.count,
+        "the adapter's cumulative count covers the turn's delta"
+    );
+}
+
+/// Cheap telemetry (`itl_ms`, `ttft_parts_ms`, `decode_gap_causes`, `pool_grow`,
+/// `prefix_match_source`) is populated whenever `reportPerformance: true` even
+/// with `perfMetrics: false`, while expensive phase profiling (`profile_phases`)
+/// and counted Jinja shadow renders (`prompt_parts`) stay off.
+#[test]
+fn scheduled_turn_report_performance_populates_cheap_telemetry_without_phase_profiling() {
+    let _host = memory::scoped_fixture_host();
+    let mut state = HybridSchedulerState::new(chat_model(reuse_over(direct_inner()))).unwrap();
+    let (sender, mut receiver) = tokio::sync::mpsc::unbounded_channel();
+    let config = ChatConfig {
+        max_new_tokens: Some(8),
+        temperature: Some(0.0),
+        report_performance: Some(true),
+        perf_metrics: Some(false),
+        ..Default::default()
+    };
+    let p1 = prompt(24, 3);
+    let (command, rx) = start_with("cheap-telemetry", &p1, config.clone());
+    assert!(sender.send(command).is_ok());
+    let result = drive_all(&mut state, &mut receiver, &mut [rx])
+        .remove(0)
+        .unwrap();
+    assert!(
+        result.prompt_parts.is_none(),
+        "prompt_parts must stay off when perf_metrics=false"
+    );
+    let performance = result.performance.expect("performance metrics");
+    assert!(
+        performance.profile_phases.is_none(),
+        "profile_phases must stay off when perf_metrics=false"
+    );
+    let itl = performance
+        .itl_ms
+        .expect("itlMs populated on reportPerformance");
+    assert!(itl.samples > 0, "expected ITL samples, got {itl:?}");
+    let parts = performance
+        .ttft_parts_ms
+        .expect("ttftPartsMs populated on reportPerformance");
+    assert!(parts.own_prefill > 0.0, "own_prefill accounted: {parts:?}");
+    let _causes = performance
+        .decode_gap_causes
+        .expect("decodeGapCauses populated on reportPerformance");
+    let grow = performance
+        .pool_grow
+        .expect("poolGrow populated on reportPerformance");
+    assert_eq!(grow.count, 0, "fixed pool does not grow: {grow:?}");
+    assert_eq!(
+        performance.prefix_match_source.as_deref(),
+        Some("none"),
+        "fresh turn must report prefix_match_source=none"
+    );
 }

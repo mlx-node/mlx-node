@@ -8318,6 +8318,8 @@ describe('handleCreateMessage trace metadata', () => {
       loadWaitMs: expect.any(Number),
       resolveMs: expect.any(Number),
       preDispatchMs: expect.any(Number),
+      preflightMs: expect.any(Number),
+      handlerStartedAt: expect.any(Number),
     });
     const meta = config.turnMeta as { queueMs: number; preDispatchMs: number };
     expect(meta.preDispatchMs).toBeGreaterThanOrEqual(meta.queueMs);

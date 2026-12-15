@@ -14526,7 +14526,37 @@ describe('POST /v1/responses trace metadata', () => {
       loadWaitMs: expect.any(Number),
       resolveMs: expect.any(Number),
       preDispatchMs: expect.any(Number),
+      handlerStartedAt: expect.any(Number),
     });
+  });
+
+  it('stamps handlerStartedAt and preflightMs on streaming /v1/responses turns', async () => {
+    const registry = new ModelRegistry();
+    const mockModel = createMockModel();
+    registry.register('test-model', mockModel);
+    const handler = createHandler(registry);
+    const { res, getStatus, waitForEnd } = createMockRes();
+
+    await handler(createMockReq('POST', '/v1/responses', { model: 'test-model', input: 'Hello', stream: true }), res);
+    await waitForEnd();
+
+    expect(getStatus()).toBe(200);
+    // oxlint-disable-next-line @typescript-eslint/unbound-method
+    const streamSpy = mockModel.chatStreamSessionStart as unknown as ReturnType<typeof vi.fn>;
+    expect(streamSpy).toHaveBeenCalledTimes(1);
+    const [, config] = streamSpy.mock.calls[0] as [
+      unknown,
+      { modelAlias?: string; turnMeta?: Record<string, unknown> },
+    ];
+    expect(config.modelAlias).toBe('test-model');
+    expect(config.turnMeta).toEqual({
+      endpoint: 'responses',
+      queueMs: expect.any(Number),
+      preDispatchMs: expect.any(Number),
+      handlerStartedAt: expect.any(Number),
+      preflightMs: expect.any(Number),
+    });
+    expect((config.turnMeta as { preflightMs: number }).preflightMs).toBeGreaterThanOrEqual(0);
   });
 
   it('stamps the agent session, its call kind and turn index; nothing for a header that is not an id', async () => {

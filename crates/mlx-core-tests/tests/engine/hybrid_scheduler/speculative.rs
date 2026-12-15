@@ -3221,4 +3221,11 @@ pub(super) mod tests {
             assert!(wrapped.solo_tree_open.is_none());
         }
     }
+
+    #[test]
+    fn default_multi_lane_tree_cap_remains_four() {
+        let wrapped =
+            DeviceVerifyTestBackend::new(seeded_tiny_paged_inner_with_draft(1729).unwrap(), true);
+        assert_eq!(wrapped.multi_lane_tree_max_lanes(), 4);
+    }
 }

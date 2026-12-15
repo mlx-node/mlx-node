@@ -201,6 +201,8 @@ export interface ModelRegistryOptions {
   maxQueueDepth?: number;
   /** Optional per-session perf-metrics toggle registry shared across every model binding. */
   perfMetrics?: PerfMetricsRegistry;
+  /** Optional process identity key (`<startedAt>-<pid>`) stamped on turn traces. */
+  procKey?: string;
 }
 
 /**
@@ -294,6 +296,7 @@ export class ModelRegistry {
     else this.register(name, model as ServableModel, opts);
   }
   private readonly maxQueueDepth: number | undefined;
+  private readonly procKey: string | undefined;
   private readonly models = new Map<string, ModelEntry>();
   /**
    * Identity-keyed (WeakMap semantics, but strong refs because the
@@ -349,6 +352,7 @@ export class ModelRegistry {
 
   constructor(opts?: ModelRegistryOptions) {
     this.maxQueueDepth = opts?.maxQueueDepth;
+    this.procKey = opts?.procKey;
     this.perfMetrics = opts?.perfMetrics ?? new PerfMetricsRegistry();
     this.decisions = new DecisionRegistry(opts?.maxQueueDepth);
     this.audio = new AudioRegistry(opts?.maxQueueDepth);
@@ -480,6 +484,7 @@ export class ModelRegistry {
           servedWindowTokens: limits !== undefined ? servedWindowOf(limits) : undefined,
           kvFormat: limits !== undefined ? contextLane(limits).kvFormat : undefined,
           perfMetrics: this.perfMetrics,
+          ...(this.procKey !== undefined ? { procKey: this.procKey } : {}),
         }),
         refCount: 0,
         inFlight: 0,

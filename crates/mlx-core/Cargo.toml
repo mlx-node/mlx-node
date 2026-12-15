@@ -74,6 +74,7 @@ napi-build = { workspace = true }
 
 [target.'cfg(target_os = "macos")'.dependencies]
 mlx-metal = { workspace = true }
+objc2-foundation = { workspace = true, features = ["NSProcessInfo"] }
 
 [target.'cfg(not(windows))'.dependencies]
 tokenizers = { workspace = true, features = ["esaxx_fast"] }

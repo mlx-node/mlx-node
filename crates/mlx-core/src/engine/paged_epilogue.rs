@@ -22,7 +22,7 @@
 //! closure/length parameters.
 
 use crate::engine::backend::PagedPrefix;
-use crate::transformer::paged_kv_cache_adapter::{PagedKVCacheAdapter, SeqId};
+use crate::transformer::paged_kv_cache_adapter::{PagedKVCacheAdapter, PagedTurnPlan, SeqId};
 
 /// Two-length prefix state shared by every single-adapter paged family.
 ///
@@ -36,6 +36,19 @@ pub struct SimplePagedPrefix {
     pub effective_cached_prefix_len: usize,
     /// Length of the fresh suffix prefilled this turn.
     pub suffix_len: usize,
+    /// Where the reused prompt prefix came from (`"warm_live"`, `"cold_cache"`,
+    /// `"ram_state"`, or `"none"`).
+    pub match_source: &'static str,
+}
+
+impl SimplePagedPrefix {
+    pub(crate) fn from_plan(plan: &PagedTurnPlan) -> Self {
+        Self {
+            effective_cached_prefix_len: plan.cached_prefix_len as usize,
+            suffix_len: plan.suffix_len as usize,
+            match_source: plan.prefix_match_source(),
+        }
+    }
 }
 
 impl PagedPrefix for SimplePagedPrefix {
@@ -44,6 +57,9 @@ impl PagedPrefix for SimplePagedPrefix {
     }
     fn suffix_len(&self) -> usize {
         self.suffix_len
+    }
+    fn prefix_match_source(&self) -> Option<&'static str> {
+        Some(self.match_source)
     }
 }
 
@@ -78,10 +94,7 @@ pub(crate) fn prime_single_adapter_prefix(
         false,
         max_cache_hit_tokens,
     )?;
-    Ok(SimplePagedPrefix {
-        effective_cached_prefix_len: turn_plan.cached_prefix_len as usize,
-        suffix_len: turn_plan.suffix_len as usize,
-    })
+    Ok(SimplePagedPrefix::from_plan(&turn_plan))
 }
 
 /// Success-path terminal lifecycle for a single-adapter paged turn:

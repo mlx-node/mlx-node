@@ -207,9 +207,11 @@ extern "C" bool mlx_test_bridge_metallib_check(const char *family,
           "qwen4_gdn_verify_tree_deferred_split",
           "qwen4_gdn_verify_tree_deferred_lanes",
           "qwen4_gdn_verify_tree_deferred_lanes_split",
-          // paged_indexer.metal (8)
+          // paged_indexer.metal (10)
           "qwen4_paged_indexer_score_nax",
           "qwen4_paged_indexer_score_nax_m16",
+          "qwen4_paged_indexer_score_nax_qres",
+          "qwen4_paged_indexer_score_nax_m16_qres",
           "qwen4_paged_indexer_score_simd",
           "qwen4_paged_indexer_select_radix11",
           "qwen4_paged_indexer_select_radix11_scores",

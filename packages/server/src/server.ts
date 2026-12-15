@@ -326,6 +326,8 @@ export interface ServerConfig {
   unloadModels?: () => Promise<string[]>;
   /** Backs `POST /v1/models/refresh`. See `HandlerOptions.refreshModels`. */
   refreshModels?: () => Promise<void>;
+  /** Optional process identity key (`<startedAt>-<pid>`) joining turn traces to runtime `proc` records. */
+  procKey?: string;
 }
 
 /** Options for {@link ServerInstance.close}. */
@@ -507,7 +509,10 @@ export async function createServer(config?: ServerConfig): Promise<ServerInstanc
   // cold-start drain: a process that loads models but never receives a
   // request will not fire `clearCache()`. See the `idle-sweeper.ts`
   // module doc (section "Drain is post-request only") for rationale.
-  const registry = new ModelRegistry({ maxQueueDepth: maxQueueDepthPerModel });
+  const registry = new ModelRegistry({
+    maxQueueDepth: maxQueueDepthPerModel,
+    ...(config?.procKey !== undefined ? { procKey: config.procKey } : {}),
+  });
   const modelWorkCoordinator = new ModelWorkCoordinator(maxQueueDepthPerModel);
   const idleReleaseMs = config?.idleReleaseMs ?? 600_000;
   if (!(idleReleaseMs > 0)) {

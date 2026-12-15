@@ -112,6 +112,7 @@ mod tests {
         for dialect in [
             PromptDialect::JinjaBasic,
             PromptDialect::JinjaCounted,
+            PromptDialect::JinjaCountedOnPerfMetrics,
             PromptDialect::JinjaBreakpointsCounted,
             PromptDialect::Gemma4,
             PromptDialect::K2Horizon,
@@ -152,6 +153,41 @@ mod tests {
         let gen_before = turn_history_generation_for_test(&tok);
         tok.clear_turn_token_history();
         assert_ne!(turn_history_generation_for_test(&tok), gen_before);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn counted_prompt_parts_are_opt_in_for_the_qwen4_dialect() {
+        let (tok, dir) = test_tokenizer_with_template(SIMPLE_TEMPLATE);
+        let messages = vec![msg("user", "hello world")];
+        let prerenderer = PromptPrerenderer::new(
+            Arc::clone(&tok),
+            PromptDialect::JinjaCountedOnPerfMetrics,
+            true,
+            REASONING_CLOSE_TAG_DEFAULT,
+        );
+        let off = prerender_sync(
+            &prerenderer,
+            &messages,
+            &ChatConfig::default(),
+            TurnKind::Start,
+        )
+        .expect("prerender with perf metrics off");
+        assert!(
+            !off.has_prompt_parts_for_test(),
+            "the Qwen4 dialect must not pay for prompt parts without /perf-metrics"
+        );
+        let on_config = ChatConfig {
+            perf_metrics: Some(true),
+            ..ChatConfig::default()
+        };
+        let on = prerender_sync(&prerenderer, &messages, &on_config, TurnKind::Start)
+            .expect("prerender with perf metrics on");
+        assert!(
+            on.has_prompt_parts_for_test(),
+            "the Qwen4 dialect must count prompt parts when /perf-metrics is on"
+        );
+        assert_eq!(off.full_tokens_for_test(), on.full_tokens_for_test());
         let _ = std::fs::remove_dir_all(&dir);
     }
 

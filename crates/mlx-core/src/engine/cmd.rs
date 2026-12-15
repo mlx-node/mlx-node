@@ -128,6 +128,21 @@ impl ChatCmd {
             _ => None,
         }
     }
+
+    /// Whether this command's turn asks for per-request performance telemetry
+    /// (`reportPerformance: true` or `perfMetrics: true`).
+    pub(crate) fn requests_perf_reporting(&self) -> bool {
+        let config = match self {
+            Self::SessionStart { config, .. }
+            | Self::SessionContinue { config, .. }
+            | Self::SessionContinueTool { config, .. }
+            | Self::StreamSessionStart { config, .. }
+            | Self::StreamSessionContinue { config, .. }
+            | Self::StreamSessionContinueTool { config, .. } => config,
+            Self::ResetCaches { .. } | Self::ReleaseCacheOwner { .. } => return false,
+        };
+        config.report_performance.unwrap_or(false) || config.perf_metrics.unwrap_or(false)
+    }
 }
 
 /// Training commands dispatched from the GRPO / SFT engines to a

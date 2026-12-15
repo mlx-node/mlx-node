@@ -164,6 +164,8 @@ describe('buildPerfSummary', () => {
               cudaSmMinor: null,
               isUnifiedMemory: true,
               mlxVersion: '0.26.1',
+              gitSha: null,
+              envFlags: null,
               firstTs: T0 - 5000,
               lastTs: T0 + 5500,
               exitTs: null,
@@ -853,6 +855,8 @@ describe('buildPerfSummary', () => {
               cudaSmMinor: null,
               isUnifiedMemory: true,
               mlxVersion: '0.26.1',
+              gitSha: null,
+              envFlags: null,
               firstTs: T0 - 10_000,
               lastTs: T0 + 4_000,
               exitTs: null,
@@ -1032,6 +1036,8 @@ describe('buildPerfSummary', () => {
               cudaSmMinor: null,
               isUnifiedMemory: true,
               mlxVersion: '0.26.1',
+              gitSha: null,
+              envFlags: null,
               firstTs: T0 - 20_000,
               lastTs: T0 + 4_000,
               exitTs: T0 + 4_000,
@@ -1055,6 +1061,8 @@ describe('buildPerfSummary', () => {
               cudaSmMinor: null,
               isUnifiedMemory: true,
               mlxVersion: '0.26.1',
+              gitSha: null,
+              envFlags: null,
               firstTs: T0 + 5_000,
               lastTs: T0 + 8_000,
               exitTs: null,
@@ -1179,6 +1187,8 @@ describe('buildPerfSummary', () => {
               cudaSmMinor: null,
               isUnifiedMemory: true,
               mlxVersion: '0.33.0',
+              gitSha: null,
+              envFlags: null,
               firstTs: T0 - 5_000,
               lastTs: T0 + 15_000,
               exitTs: null,
@@ -1275,6 +1285,8 @@ describe('buildPerfSummary', () => {
               cudaSmMinor: null,
               isUnifiedMemory: true,
               mlxVersion: '0.33.0',
+              gitSha: null,
+              envFlags: null,
               firstTs: T0 - 5_000,
               lastTs: T0 + 10_000,
               exitTs: null,
@@ -1443,5 +1455,204 @@ describe('buildPerfSummary', () => {
     expect(summary.rollup.tokens.promptTokens).toBe(1_700);
     expect(summary.rollup.tokens.cachedTokens).toBe(300);
     expect(summary.rollup.tokens.outputTokens).toBe(170);
+  });
+
+  it('rolls up always-on perfDetail and v20 trace fields even when perf_metrics is 0/absent', () => {
+    const pk = `${T0 - 5000}-777`;
+    const summary = buildPerfSummary(
+      makeInput({
+        perfMetricsEnabled: false,
+        traceRecords: [
+          {
+            sessionId: SESSION_ID,
+            isSubagent: false,
+            row: {
+              trace_id: 'tr-always-on',
+              proc_key: pk,
+              pid: 777,
+              start_ts: T0 + 500,
+              first_token_ts: T0 + 900,
+              ts: T0 + 2_000,
+              duration_ms: 1_200,
+              client_call: 'turn',
+              client_turn: 0,
+              model: 'qwen3.5-27b',
+              outcome: 'ok',
+              finish_reason: 'stop',
+              prompt_tokens: 1_000,
+              cached_tokens: 600,
+              prefix_match_source: 'ram_state',
+              prefix_prompt_diverged: 'message',
+              prefix_diverge_msg_index: 5,
+              output_tokens: 40,
+              decode_tps: 40,
+              perf_metrics: 0,
+              perfDetail: {
+                itlMs: {
+                  samples: 39,
+                  mean: 30,
+                  p50: 20,
+                  p95: 80,
+                  p99: 650,
+                  max: 650,
+                  stallsOver500Ms: 1,
+                  topStalls: [{ tokenIndex: 15, ms: 650, offsetMs: 750 }],
+                },
+                ttftPartsMs: { ownPrefill: 350, claimWait: 50, decode: 0, otherPrefill: 0 },
+                decodeGapCauses: {
+                  prefillUnit: 1,
+                  claimWait: 0,
+                  ssdRead: 0,
+                  poolRelease: 0,
+                  replan: 0,
+                  other: 0,
+                  prefillMs: 30,
+                },
+                turnMem: { physFootprint: 20_000_000_000, diskReadBytesDelta: 4_096 },
+                turnGovDelta: {
+                  replans: 1,
+                  resourceSuspensions: 0,
+                  resourceTimeouts: 0,
+                  deniedReservations: 0,
+                  metalOutOfMemory: 0,
+                  publicationsRefused: 0,
+                },
+              },
+            },
+          },
+        ],
+      }),
+    );
+
+    expect(summary.session.perfMetricsEnabled).toBe(false);
+    expect(summary.session.tracedPerfTurns).toBe(0);
+    expect(summary.session.firstTs).toBe(T0 + 500);
+    expect(summary.session.lastTs).toBe(T0 + 2_000);
+    expect(summary.rollup.latency.itlMs).toMatchObject({
+      samples: 39,
+      maxMs: 650,
+      totalStallsOver500Ms: 1,
+    });
+    expect(summary.rollup.memory.diskReadBytesDelta).toBe(4_096);
+    expect(summary.rollup.schedulerAndGovernor.replans).toBe(1);
+    expect(summary.turns[0]).toMatchObject({
+      traceId: 'tr-always-on',
+      startTs: T0 + 500,
+      firstTokenTs: T0 + 900,
+      prefixMatchSource: 'ram_state',
+      prefixPromptDiverged: 'message',
+      prefixDivergeMsgIndex: 5,
+      itlMs: {
+        samples: 39,
+        max: 650,
+        topStalls: [{ tokenIndex: 15, ms: 650, offsetMs: 750 }],
+      },
+      ttftPartsMs: { ownPrefill: 350, claimWait: 50, decode: 0, otherPrefill: 0 },
+    });
+    expect(summary.anomalies.some((a) => a.kind === 'decode_stalls')).toBe(true);
+  });
+
+  it('falls back to pid + lifetime matching when trace proc_key is absent from runtime.procs so disk reads are not double-counted', () => {
+    const sharedPid = 53_210;
+    const realKey = `${T0 - 120_000}-${sharedPid}`;
+    const unresolvedKey = `${T0 - 10_000}-${sharedPid}`;
+    const recycledKey = `${T0 + 20_000}-${sharedPid}`;
+
+    const summary = buildPerfSummary(
+      makeInput({
+        runtime: {
+          procs: [
+            {
+              procKey: realKey,
+              pid: sharedPid,
+              startedAt: T0 - 120_000,
+              host: 'embedded',
+              version: '0.0.35',
+              chip: 'Apple M4 Max',
+              wiredLimitBytes: 100 * 1024 ** 3,
+              totalMemBytes: 128 * 1024 ** 3,
+              backend: 'metal',
+              gpuName: 'Apple M4 Max',
+              gpuCoreCount: 40,
+              appleGpuGen: 16,
+              metalNax: true,
+              cudaSmMajor: null,
+              cudaSmMinor: null,
+              isUnifiedMemory: true,
+              mlxVersion: '0.26.1',
+              gitSha: null,
+              envFlags: null,
+              firstTs: T0 - 120_000,
+              lastTs: T0 + 5_000,
+              exitTs: T0 + 5_000,
+              uptimeMs: 125_000,
+            },
+            {
+              procKey: recycledKey,
+              pid: sharedPid,
+              startedAt: T0 + 20_000,
+              host: 'embedded',
+              version: '0.0.35',
+              chip: 'Apple M4 Max',
+              wiredLimitBytes: 100 * 1024 ** 3,
+              totalMemBytes: 128 * 1024 ** 3,
+              backend: 'metal',
+              gpuName: 'Apple M4 Max',
+              gpuCoreCount: 40,
+              appleGpuGen: 16,
+              metalNax: true,
+              cudaSmMajor: null,
+              cudaSmMinor: null,
+              isUnifiedMemory: true,
+              mlxVersion: '0.26.1',
+              gitSha: null,
+              envFlags: null,
+              firstTs: T0 + 20_000,
+              lastTs: T0 + 30_000,
+              exitTs: null,
+              uptimeMs: null,
+            },
+          ],
+          loads: [],
+          sched: [],
+        },
+        samples: [
+          { proc_key: realKey, ts: T0 - 3_000, disk_read_bytes: 5_000_000 },
+          { proc_key: realKey, ts: T0 + 1_000, disk_read_bytes: 15_000_000 },
+          { proc_key: recycledKey, ts: T0 + 21_000, disk_read_bytes: 0 },
+          { proc_key: recycledKey, ts: T0 + 25_000, disk_read_bytes: 0 },
+        ],
+        traceRecords: [
+          {
+            sessionId: SESSION_ID,
+            isSubagent: false,
+            row: {
+              trace_id: 'tr-unresolved-proc-key',
+              proc_key: unresolvedKey,
+              pid: sharedPid,
+              start_ts: T0 - 2_000,
+              ts: T0,
+              duration_ms: 2_000,
+              client_call: 'turn',
+              client_turn: 0,
+              model: 'qwen3.5-27b',
+              outcome: 'ok',
+              finish_reason: 'stop',
+              prompt_tokens: 400,
+              cached_tokens: 0,
+              output_tokens: 40,
+              perf_metrics: 1,
+              perfDetail: {
+                turnMem: { diskReadBytesDelta: 10_000_000 },
+              },
+            },
+          },
+        ],
+      }),
+    );
+
+    // Must resolve the unresolved proc_key to `realKey` via PID + lifetime and prefer its
+    // authoritative sample delta (10_000_000), never double-counting turn + sample (20_000_000).
+    expect(summary.rollup.memory.diskReadBytesDelta).toBe(10_000_000);
   });
 });

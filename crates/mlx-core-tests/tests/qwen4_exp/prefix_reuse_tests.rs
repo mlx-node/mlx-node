@@ -1242,6 +1242,10 @@ fn the_getter_names_every_prefix_counter() {
         missed_replay: 11,
         dropped_kv: 12,
         dropped_memory: 13,
+        stale_kv: 14,
+        ram_dropped: 15,
+        disk_read_busy: 16,
+        disk_read_failed: 17,
     };
     let info = Qwen4ExpResidencyInfo::default().with_prefix_counters(&c);
     assert_eq!(
@@ -1258,9 +1262,13 @@ fn the_getter_names_every_prefix_counter() {
             info.prefix_missed_replay,
             info.prefix_dropped_kv,
             info.prefix_dropped_memory,
+            info.prefix_stale_kv_states,
+            info.prefix_states_ram_dropped,
+            info.prefix_disk_read_busy,
+            info.prefix_disk_read_failed,
         ],
         [
-            1.0, 2.0, 4.0, 5.0, 6.0, 7.0, 8.0, 9.0, 10.0, 11.0, 12.0, 13.0
+            1.0, 2.0, 4.0, 5.0, 6.0, 7.0, 8.0, 9.0, 10.0, 11.0, 12.0, 13.0, 14.0, 15.0, 16.0, 17.0
         ]
     );
 }
@@ -1522,4 +1530,63 @@ fn prune_skips_historical_rescan_until_removal_epoch_advances() {
         "evicted conversation's states must still be pruned when removal_epoch advances"
     );
     assert!(inner.prefix_states.counters.dropped_kv > 0);
+}
+
+#[test]
+fn prefix_match_source_tracks_none_warm_live_ram_state_and_ssd_state() {
+    use super::prefix_disk_tests::{Root, on_disk, settle};
+
+    let _host = memory::scoped_fixture_host();
+    let root = Root::new();
+    let mut inner = on_disk(reuse_inner(), &root);
+
+    // 1. Fresh turn -> "none"
+    let a = prompt(100, 11);
+    inner.activate_paged_seq(1).unwrap();
+    let p_fresh = inner.prime_prefix_state(&a, true, GRID, &[], 0).unwrap();
+    assert_eq!(p_fresh.effective_cached_prefix_len(), 0);
+    assert_eq!(p_fresh.prefix_match_source(), Some("none"));
+    let _ = inner
+        .paged_prefill(&a[p_fresh.effective_cached_prefix_len()..], &p_fresh, gpu())
+        .unwrap();
+    finish(&mut inner);
+
+    // 2. Warm live continuation extending the same history -> "warm_live"
+    let mut a_cont = a.clone();
+    a_cont.extend(prompt(8, 12));
+    inner.activate_paged_seq(1).unwrap();
+    let p_warm = inner
+        .prime_prefix_state(&a_cont, true, GRID, &[], 0)
+        .unwrap();
+    assert_eq!(p_warm.effective_cached_prefix_len(), a.len());
+    assert_eq!(p_warm.prefix_match_source(), Some("warm_live"));
+    let _ = inner
+        .paged_prefill(
+            &a_cont[p_warm.effective_cached_prefix_len()..],
+            &p_warm,
+            gpu(),
+        )
+        .unwrap();
+    finish(&mut inner);
+
+    // 3. Forked follow-up hitting published RAM state -> "ram_state"
+    let b = fork(&a, 98, 110, 13);
+    inner.activate_paged_seq(1).unwrap();
+    let p_ram = inner.prime_prefix_state(&b, true, GRID, &[], 0).unwrap();
+    assert_eq!(p_ram.effective_cached_prefix_len(), 96);
+    assert_eq!(p_ram.prefix_match_source(), Some("ram_state"));
+    let _ = inner
+        .paged_prefill(&b[p_ram.effective_cached_prefix_len()..], &p_ram, gpu())
+        .unwrap();
+    finish(&mut inner);
+
+    // Flush states to SSD, drop model, reopen on the same persistent root -> "ssd_state"
+    settle(&mut inner);
+    drop(inner);
+
+    let mut reopened = on_disk(reuse_inner(), &root);
+    reopened.activate_paged_seq(1).unwrap();
+    let p_ssd = reopened.prime_prefix_state(&b, true, GRID, &[], 0).unwrap();
+    assert_eq!(p_ssd.effective_cached_prefix_len(), 96);
+    assert_eq!(p_ssd.prefix_match_source(), Some("ssd_state"));
 }

@@ -15,12 +15,18 @@ import { cpus, totalmem } from 'node:os';
 import { join, resolve } from 'node:path';
 
 import * as core from '@mlx-node/core';
-import { hostFormFactor, memoryStats, type RuntimeCapabilities, type SchedulerStats } from '@mlx-node/core';
+import {
+  hostFormFactor,
+  memoryStats,
+  type HostRuntimeStats,
+  type RuntimeCapabilities,
+  type SchedulerStats,
+} from '@mlx-node/core';
 import { MODEL_FAMILY_DATA } from '@mlx-node/lm/family-data';
 
 import pkgJson from '../../package.json' with { type: 'json' };
 import type { ServerHealthStatus } from '../health.js';
-import { metricsEnvDisabled, TURN_FAIL_PHASES } from '../metrics-trace.js';
+import { enumOf, metricsEnvDisabled, nonNegInt, TURN_FAIL_PHASES } from '../metrics-trace.js';
 import {
   expertsLiveOf,
   LOAD_RESIDENCY_FIELDS,
@@ -35,9 +41,12 @@ import {
 import { queueRejections } from '../queue-rejections.js';
 import type { ResidentModel } from '../registry.js';
 import {
+  collectAllowlistedEnvFlags,
+  gitShaOf,
   metricsRuntimeDir,
   RUNTIME_RETENTION_DAYS,
   RuntimeTrace,
+  THERMAL_STATES,
   type HostFormFactor,
   type HostKind,
   type RuntimeCapability,
@@ -230,10 +239,16 @@ export interface RuntimeSamplerDeps {
     cacheDir: string | null;
   };
   trace?: RuntimeTrace;
+  /** Process start timestamp (ms since epoch) shared with turn traces' `procKey`; defaults to `now()`. */
+  startedAt?: number;
+  /** Environment source for allowlisted `MLX_*` perf flags on the `proc` record; defaults to `process.env`. */
+  env?: Readonly<Record<string, string | undefined>>;
   now?: () => number;
   memory?: () => { activeBytes: number; peakBytes: number; cacheBytes: number };
   /** Process-level OS footprint (`ri_phys_footprint`) and host swap usage; defaults to the native addon. */
   processMemory?: () => ProcessMemorySample | null;
+  /** Host VM memory and macOS thermal / low-power snapshot (periodic sample only); defaults to the native addon. */
+  hostRuntimeStats?: () => HostRuntimeStats | null | undefined;
   wiredLimit?: () => number;
   /** Laptop or desktop; defaults to the native addon, read once per sampler. */
   formFactor?: () => HostFormFactor | null;
@@ -297,6 +312,29 @@ const INERT: RuntimeSampler = {
 };
 
 let running = false;
+let activeStartedAt: number | null = null;
+let processRuntimeStartedAt: number | undefined;
+
+/**
+ * Synchronously reserve and return the process-wide runtime `startedAt`
+ * timestamp before any async server bootstrap, so overlapping
+ * `createInferenceHost` calls share the same `procKey` before the singleton
+ * sampler starts.
+ */
+export function reserveRuntimeStartedAt(nowFn: () => number = Date.now): number {
+  return activeStartedAt ?? (processRuntimeStartedAt ??= Math.round(nowFn()));
+}
+
+/** `startedAt` timestamp (ms since epoch) of the process-wide active runtime sampler, if one is running. */
+export function getActiveRuntimeStartedAt(): number | undefined {
+  return running && activeStartedAt !== null ? activeStartedAt : undefined;
+}
+
+/** Process identity key (`<startedAt>-<pid>`) of the active runtime sampler, if one is running. */
+export function getActiveRuntimeProcKey(): string | undefined {
+  const startedAt = getActiveRuntimeStartedAt();
+  return startedAt !== undefined ? `${startedAt}-${process.pid}` : undefined;
+}
 
 function safeMemory(): { activeBytes: number; peakBytes: number; cacheBytes: number } {
   try {
@@ -339,6 +377,18 @@ interface CoreProcessMemoryModule {
     swapTotal?: number | null;
     memorystatusLevel?: number | null;
   };
+  hostRuntimeStats?: () => HostRuntimeStats;
+}
+
+function safeHostRuntimeStats(): HostRuntimeStats | undefined {
+  try {
+    const read = (core as unknown as CoreProcessMemoryModule).hostRuntimeStats;
+    if (typeof read !== 'function') return undefined;
+    const stats = read();
+    return stats && typeof stats === 'object' ? stats : undefined;
+  } catch {
+    return undefined;
+  }
 }
 
 function safeProcessMemory(): ProcessMemorySample | null {
@@ -346,26 +396,25 @@ function safeProcessMemory(): ProcessMemorySample | null {
     const read = (core as unknown as CoreProcessMemoryModule).processMemoryStats;
     if (typeof read !== 'function') return null;
     const stats = read();
-    if (
-      !stats ||
-      typeof stats.physFootprint !== 'number' ||
-      !Number.isFinite(stats.physFootprint) ||
-      stats.physFootprint <= 0
-    ) {
-      return null;
-    }
-    const peakPhysFootprint =
-      typeof stats.peakPhysFootprint === 'number' &&
-      Number.isFinite(stats.peakPhysFootprint) &&
-      stats.peakPhysFootprint >= 0
+    if (!stats || typeof stats !== 'object') return null;
+    const measuredRusage =
+      typeof stats.physFootprint === 'number' && Number.isFinite(stats.physFootprint) && stats.physFootprint > 0;
+    const peakPhysFootprint = measuredRusage
+      ? typeof stats.peakPhysFootprint === 'number' &&
+        Number.isFinite(stats.peakPhysFootprint) &&
+        stats.peakPhysFootprint >= 0
         ? stats.peakPhysFootprint
-        : stats.physFootprint;
+        : stats.physFootprint
+      : 0;
     const swapUsed =
       typeof stats.swapUsed === 'number' && Number.isFinite(stats.swapUsed) && stats.swapUsed >= 0
         ? stats.swapUsed
         : null;
     const diskReadBytes =
-      typeof stats.diskReadBytes === 'number' && Number.isFinite(stats.diskReadBytes) && stats.diskReadBytes >= 0
+      measuredRusage &&
+      typeof stats.diskReadBytes === 'number' &&
+      Number.isFinite(stats.diskReadBytes) &&
+      stats.diskReadBytes >= 0
         ? stats.diskReadBytes
         : null;
     const swapTotal =
@@ -378,8 +427,11 @@ function safeProcessMemory(): ProcessMemorySample | null {
       stats.memorystatusLevel >= 0
         ? stats.memorystatusLevel
         : null;
+    if (!measuredRusage && swapUsed === null && swapTotal === null && memorystatusLevel === null) {
+      return null;
+    }
     return {
-      physFootprint: stats.physFootprint,
+      physFootprint: measuredRusage ? stats.physFootprint : 0,
       peakPhysFootprint,
       swapUsed,
       ...(diskReadBytes !== null ? { diskReadBytes } : {}),
@@ -1024,9 +1076,10 @@ class Sampler implements RuntimeSampler {
   private readonly now: () => number;
   private readonly trace: RuntimeTrace;
   private readonly dir: string;
-  private readonly startedAt: number;
+  readonly startedAt: number;
   private readonly memory: () => { activeBytes: number; peakBytes: number; cacheBytes: number };
   private readonly processMemory: () => ProcessMemorySample | null;
+  private readonly hostRuntimeStats: () => HostRuntimeStats | null | undefined;
   private readonly freeDeviceMemory: () => number | null;
   private readonly wiredLimit: number;
   private readonly formFactor: HostFormFactor | null;
@@ -1071,10 +1124,14 @@ class Sampler implements RuntimeSampler {
 
   constructor(private readonly deps: RuntimeSamplerDeps) {
     this.now = deps.now ?? Date.now;
-    this.startedAt = this.now();
+    this.startedAt =
+      typeof deps.startedAt === 'number' && Number.isFinite(deps.startedAt) && deps.startedAt >= 0
+        ? Math.round(deps.startedAt)
+        : (processRuntimeStartedAt ?? this.now());
     this.dir = deps.dir ?? metricsRuntimeDir();
     this.memory = deps.memory ?? safeMemory;
     this.processMemory = deps.processMemory ?? safeProcessMemory;
+    this.hostRuntimeStats = deps.hostRuntimeStats ?? safeHostRuntimeStats;
     this.wiredLimit = finiteOr0((deps.wiredLimit ?? safeWiredLimit)());
     this.formFactor = (deps.formFactor ?? safeFormFactor)();
     let caps: Partial<RuntimeCapabilities> | null = null;
@@ -1084,6 +1141,8 @@ class Sampler implements RuntimeSampler {
       caps = null;
     }
     this.hardware = hardwareFingerprintOf(caps);
+    const gitSha = gitShaOf(caps?.gitSha);
+    const envFlags = collectAllowlistedEnvFlags(deps.env ?? process.env);
     this.freeDeviceMemory = deps.freeDeviceMemory ?? (() => safeFreeDeviceMemory(this.hardware.backend));
     this.trace =
       deps.trace ??
@@ -1101,6 +1160,8 @@ class Sampler implements RuntimeSampler {
           totalMemBytes: totalmem(),
           chip: (cpus()[0]?.model ?? '').trim(),
           ...this.hardware,
+          ...(gitSha !== undefined ? { gitSha } : {}),
+          ...(envFlags !== undefined ? { envFlags } : {}),
         },
       });
     this.prevCounters = turnCounters();
@@ -1279,6 +1340,15 @@ class Sampler implements RuntimeSampler {
     return snap.procMem;
   }
 
+  private readHostRuntimeStats(): HostRuntimeStats | undefined {
+    try {
+      const stats = this.hostRuntimeStats();
+      return stats && typeof stats === 'object' ? stats : undefined;
+    } catch {
+      return undefined;
+    }
+  }
+
   private freeVramOf(snap: TickSnapshot): number | null {
     if (snap.freeVramBytes === undefined) {
       try {
@@ -1423,6 +1493,18 @@ class Sampler implements RuntimeSampler {
       ) {
         rec.memorystatusLevel = procMem.memorystatusLevel;
       }
+    }
+    const hostStats = this.readHostRuntimeStats();
+    if (hostStats !== undefined) {
+      const hostAvailableBytes = nonNegInt(hostStats.hostAvailableBytes);
+      if (hostAvailableBytes !== undefined) rec.hostAvailableBytes = hostAvailableBytes;
+      const hostWiredBytes = nonNegInt(hostStats.hostWiredBytes);
+      if (hostWiredBytes !== undefined) rec.hostWiredBytes = hostWiredBytes;
+      const hostCompressorBytes = nonNegInt(hostStats.hostCompressorBytes);
+      if (hostCompressorBytes !== undefined) rec.hostCompressorBytes = hostCompressorBytes;
+      const thermalState = enumOf(hostStats.thermalState, THERMAL_STATES);
+      if (thermalState !== undefined) rec.thermalState = thermalState;
+      if (typeof hostStats.lowPowerMode === 'boolean') rec.lowPowerMode = hostStats.lowPowerMode;
     }
     const freeVramBytes = this.freeVramOf(snap);
     if (freeVramBytes !== null) rec.freeVramBytes = freeVramBytes;
@@ -1930,6 +2012,8 @@ class Sampler implements RuntimeSampler {
       await unlink(`${this.livePath()}.tmp`).catch(() => undefined);
     } finally {
       running = false;
+      activeStartedAt = null;
+      processRuntimeStartedAt = undefined;
     }
   }
 }
@@ -1941,7 +2025,17 @@ class Sampler implements RuntimeSampler {
 export function startRuntimeSampler(deps: RuntimeSamplerDeps): RuntimeSampler {
   if (metricsEnvDisabled() || running) return INERT;
   running = true;
-  const sampler = new Sampler(deps);
-  sampler.start();
-  return sampler;
+  const prevReserved = processRuntimeStartedAt;
+  try {
+    const sampler = new Sampler(deps);
+    activeStartedAt = sampler.startedAt;
+    processRuntimeStartedAt = sampler.startedAt;
+    sampler.start();
+    return sampler;
+  } catch (err) {
+    running = false;
+    activeStartedAt = null;
+    processRuntimeStartedAt = prevReserved;
+    throw err;
+  }
 }

@@ -1718,6 +1718,33 @@ impl Governor {
         counters
     }
 
+    /// Narrow, zero-syscall snapshot of the governor's per-turn delta counters:
+    /// `(Counters, denied_reservations, DFlash2StateStatus)`.
+    ///
+    /// Locks `books` once and `metrics` once without invoking any `GovernorIo`
+    /// methods (`stats`, `host`, `phys_footprint`, `iogpu_wired_limit`) or
+    /// cloning decision logs / scheduler vectors.
+    pub fn turn_counters_snapshot(&self) -> (Counters, u64, DFlash2StateStatus) {
+        let (mut counters, denied_reservations, dflash2_states) = {
+            let books = self.lock();
+            let mut counters = Counters::default();
+            let mut dflash2_states = DFlash2StateStatus::default();
+            for entry in &books.models {
+                counters.replans += entry.replans;
+                counters.resource_suspensions += entry.suspensions;
+                counters.resource_resumptions += entry.resumptions;
+                counters.metal_out_of_memory += entry.metal_out_of_memory;
+                counters.publications_refused += entry.publications_refused;
+                dflash2_states.merge(&entry.dflash2_states);
+            }
+            (counters, books.denied, dflash2_states)
+        };
+        let metrics = self.metrics_lock();
+        counters.resource_timeouts = metrics.resource_timeouts;
+        counters.capacity_exhausted = metrics.capacity_exhausted;
+        (counters, denied_reservations, dflash2_states)
+    }
+
     /// The model's scheduler counters, read by the status until the model
     /// unregisters.
     pub fn register_scheduler(&self, model: u64, counters: Arc<SchedulerCounters>) {

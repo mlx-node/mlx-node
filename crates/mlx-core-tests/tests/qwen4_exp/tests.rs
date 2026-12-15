@@ -9702,7 +9702,7 @@ fn active_budget_follows_the_plan_ceiling() {
     let limit = store.active_limit(pools).unwrap();
     assert_eq!(limit, ceiling - pools);
     let active = (20u64 << 30) + 5_746_196_480 + (3 << 30);
-    memory::check_active_memory_budget(limit, || active as f64, || {}, |_| {}).unwrap();
+    memory::check_active_memory_budget(limit, || active as f64, || 0, |_| 0, |_| {}).unwrap();
 }
 
 /// Both qwen4 page gathers read the Flash Next page (K and V token-major,
@@ -12283,6 +12283,143 @@ fn cuda_shared_rolling_bf16_checkpoint_survives_peer_abort_and_advance_until_las
             "cp_32 must be removed from store once no turn references it"
         );
     }
+}
+
+/// On CUDA Design B, rolling decode checkpoints are best-effort: a checkpoint
+/// quantization submission failure (`"qwen4::prefix_cell::quantize"`) on a
+/// mid-decode boundary or at turn close must log and skip the optional
+/// checkpoint without quarantining the sequence, allowing decoding to continue
+/// cleanly and preserving both promotion of any prior rolling checkpoint and
+/// the warm live row on turn close.
+#[test]
+fn design_b_bf16_checkpoint_quantize_fault_preserves_decode_and_warm_reuse() {
+    use mlx_core::engine::backend::PagedBackend;
+    use mlx_core::engine::hybrid_scheduler::HybridSchedulerBackend;
+    if mlx_core::accelerator::host_has_metal() || !mlx_core::accelerator::cuda_ops_available() {
+        return;
+    }
+    let _host = memory::scoped_fixture_host();
+    let mut inner = lanes::direct_inner();
+    assert!(inner.design_b_bf16_enabled());
+    inner.activate_paged_seq(1).unwrap();
+    let prompt: Vec<u32> = (0..32).map(|i| ((i * 5 + 1) % 64) as u32).collect();
+    let prefix = inner.prime_prefix_state(&prompt, true, 32, &[], 0).unwrap();
+    let _ = inner
+        .paged_prefill(
+            &prompt,
+            &prefix,
+            mlx_core::stream::Stream::default(mlx_core::stream::DeviceType::Gpu),
+        )
+        .unwrap();
+    assert_eq!(inner.decoder.history.len(), 32);
+
+    // Capture a healthy initial rolling checkpoint at depth 32.
+    inner.maybe_capture_bf16_decode_checkpoint(1);
+    let (cp_32_id, _, cp_32_depth) = inner
+        .prefix_states
+        .decode_tracks
+        .get(&1)
+        .and_then(|t| t.checkpoint)
+        .expect("seq 1 must hold initial depth-32 rolling checkpoint");
+    assert_eq!(cp_32_depth, 32);
+    assert_eq!(inner.prefix_states.counters.published, 1);
+    assert!(
+        inner
+            .prefix_states
+            .store
+            .get(cp_32_id)
+            .is_some_and(|e| e.checkpoint())
+    );
+
+    // Advance 32 tokens to mid-decode boundary 64 and inject a quantize fault.
+    for step in 0..32u32 {
+        let tok = (step * 3 + 7) % 64;
+        let _ = inner.decoder.step(tok).unwrap();
+    }
+    assert_eq!(inner.decoder.history.len(), 64);
+    {
+        let _fail = mlx_core::array::fail_native_call_at(
+            "qwen4::prefix_cell::quantize",
+            "injected_design_b_mid_decode_quantize_fault",
+        );
+        inner.maybe_capture_bf16_decode_checkpoint(1);
+    }
+    assert!(
+        inner.decoder.check_tree_commit_failed(1).is_ok(),
+        "Design B mid-decode checkpoint quantize fault must not quarantine seq 1"
+    );
+    assert_eq!(
+        inner.prefix_states.counters.published, 1,
+        "faulted mid-decode boundary must skip optional checkpoint publication"
+    );
+    assert_eq!(
+        inner
+            .prefix_states
+            .decode_tracks
+            .get(&1)
+            .and_then(|t| t.checkpoint)
+            .map(|(id, _, depth)| (id, depth)),
+        Some((cp_32_id, 32)),
+        "prior depth-32 rolling checkpoint must stay tracked after mid-decode fault"
+    );
+
+    // Continue decoding 32 more tokens to depth 96, verifying logits stay finite.
+    for step in 0..32u32 {
+        let tok = (step * 7 + 13) % 64;
+        let logits = inner.decoder.step(tok).unwrap();
+        if step == 0 {
+            assert!(
+                logits.to_float32().unwrap().iter().all(|v| v.is_finite()),
+                "decoding must continue cleanly after mid-decode checkpoint quantize fault"
+            );
+        }
+    }
+    assert_eq!(inner.decoder.history.len(), 96);
+
+    // Inject a quantize fault on turn close at exact boundary 96.
+    {
+        let _fail = mlx_core::array::fail_native_call_at(
+            "qwen4::prefix_cell::quantize",
+            "injected_design_b_turn_close_quantize_fault",
+        );
+        inner.finalize_paged_turn(true, 0);
+    }
+    assert!(
+        inner.decoder.check_tree_commit_failed(1).is_ok(),
+        "Design B turn-close checkpoint quantize fault must not quarantine seq 1"
+    );
+    assert_eq!(
+        inner.prefix_states.counters.published, 1,
+        "faulted turn-close boundary must skip depth-96 checkpoint publication"
+    );
+    assert!(
+        inner.prefix_states.store.entries().all(|e| e.depth() != 96),
+        "faulted turn-close boundary must not publish a depth-96 entry"
+    );
+    let promoted = inner
+        .prefix_states
+        .store
+        .get(cp_32_id)
+        .expect("prior depth-32 rolling checkpoint must survive turn-close quantize fault");
+    assert!(
+        !promoted.checkpoint(),
+        "prior depth-32 rolling checkpoint must still be promoted to durable Ordinary on close"
+    );
+    let adapter = inner.decoder.paged.as_ref().unwrap();
+    assert!(
+        adapter.block_table_for(1).is_some() && adapter.is_live_for_continue_for(1),
+        "Design B turn-close quantize fault must preserve the healthy warm live row"
+    );
+    assert_eq!(inner.decoder.history.len(), 96);
+    let follow_up_logits = inner.decoder.step(17).unwrap();
+    assert!(
+        follow_up_logits
+            .to_float32()
+            .unwrap()
+            .iter()
+            .all(|v| v.is_finite()),
+        "preserved warm live row must continue decoding cleanly after turn-close fault"
+    );
 }
 
 // === Qwen4-35B-A3B: qwen4_moe config, native 1M context, fused GGUF weights, inline MTP ===

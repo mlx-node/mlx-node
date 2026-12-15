@@ -46,6 +46,8 @@ pub struct ItlStall {
     pub token_index: u32,
     /// Inter-token latency in milliseconds.
     pub ms: f64,
+    /// Milliseconds elapsed from the first emitted token to this stalled token's completion.
+    pub offset_ms: Option<f64>,
 }
 
 /// Per-request inter-token latency (ITL) summary statistics (in milliseconds).
@@ -105,6 +107,84 @@ pub struct TurnDecodeGapCauses {
     pub prefill_ms: f64,
 }
 
+/// Paged-KV pool-grow timings from the `[MLX_TRACE] paged pool_grow` line.
+///
+/// The adapter keeps these counters cumulative since load; the scheduler
+/// takes a snapshot at a turn's admission baseline and reports the delta at
+/// finish. Only successful grows that reach the trace line are counted. A
+/// grow that fails (including one that swapped some layers before failing)
+/// logs a warning without grow stats and is not represented here.
+///
+/// `alloc_ms` / `copy_ms` / `sync_ms` / `oom_retries` are only accumulated
+/// when the grow reports batches > 0, mirroring the trace line's stats.
+#[napi(object)]
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct PoolGrowStats {
+    /// Successful pool grows recorded.
+    pub count: u32,
+    /// Wall time from `try_grow_pool` start to the trace point (ms).
+    pub total_ms: f64,
+    /// `try_grow_pool` start to `grow_to` start: GPU stream drains, pending
+    /// pool-write flush and admission/headroom waits (ms).
+    pub drain_ms: f64,
+    /// `grow_to`, allocator growth and notification time (ms).
+    pub grow_ms: f64,
+    /// Per-layer allocation time inside `grow_to` (ms).
+    pub alloc_ms: f64,
+    /// Per-layer old-buffer copy time inside `grow_to` (ms).
+    pub copy_ms: f64,
+    /// Per-layer allocation/copy synchronization inside `grow_to` (ms).
+    pub sync_ms: f64,
+    /// OOM retries inside `grow_to`.
+    pub oom_retries: u32,
+}
+
+impl PoolGrowStats {
+    /// Add one successful grow's measured timings. `batches` is the layer
+    /// batch count from `LayerKVPool::last_grow_stats`; the per-layer
+    /// breakdown is ignored when it is zero, exactly like the trace line.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn add_grow(
+        &mut self,
+        drain_ms: f64,
+        grow_ms: f64,
+        total_ms: f64,
+        batches: u32,
+        alloc_ms: f64,
+        copy_ms: f64,
+        sync_ms: f64,
+        oom_retries: u64,
+    ) {
+        self.count = self.count.saturating_add(1);
+        self.drain_ms += drain_ms.max(0.0);
+        self.grow_ms += grow_ms.max(0.0);
+        self.total_ms += total_ms.max(0.0);
+        if batches > 0 {
+            self.alloc_ms += alloc_ms.max(0.0);
+            self.copy_ms += copy_ms.max(0.0);
+            self.sync_ms += sync_ms.max(0.0);
+            self.oom_retries = self
+                .oom_retries
+                .saturating_add(u32::try_from(oom_retries).unwrap_or(u32::MAX));
+        }
+    }
+
+    /// This total minus an earlier snapshot, saturating so an out-of-order
+    /// baseline yields zero rather than negative values.
+    pub fn delta_since(&self, earlier: &Self) -> Self {
+        Self {
+            count: self.count.saturating_sub(earlier.count),
+            total_ms: (self.total_ms - earlier.total_ms).max(0.0),
+            drain_ms: (self.drain_ms - earlier.drain_ms).max(0.0),
+            grow_ms: (self.grow_ms - earlier.grow_ms).max(0.0),
+            alloc_ms: (self.alloc_ms - earlier.alloc_ms).max(0.0),
+            copy_ms: (self.copy_ms - earlier.copy_ms).max(0.0),
+            sync_ms: (self.sync_ms - earlier.sync_ms).max(0.0),
+            oom_retries: self.oom_retries.saturating_sub(earlier.oom_retries),
+        }
+    }
+}
+
 /// Lightweight performance metrics returned by chat/chatStream when
 /// `reportPerformance: true` or `perfMetrics: true` is set in the config.
 #[napi(object)]
@@ -155,14 +235,21 @@ pub struct PerformanceMetrics {
     /// or per-request `perfMetrics: true`.
     pub profile_phases: Option<Vec<PhaseProfile>>,
     /// Optional per-request inter-token latency distribution and stall summary.
-    /// Present when per-request `perfMetrics: true` and at least 2 tokens were emitted.
+    /// Present when `reportPerformance: true` or `perfMetrics: true` and at
+    /// least 2 tokens were emitted.
     pub itl_ms: Option<ItlStats>,
-    /// Optional per-turn scheduler TTFT attribution (ms). Present on ledger-scheduled
-    /// turns when per-request `perfMetrics: true`.
+    /// Optional per-turn scheduler TTFT attribution (ms). Present on scheduled
+    /// turns when `reportPerformance: true` or `perfMetrics: true`.
     pub ttft_parts_ms: Option<TurnTtftPartsMs>,
-    /// Optional per-turn scheduler decode-gap cause counters. Present on ledger-scheduled
-    /// turns when per-request `perfMetrics: true`.
+    /// Optional per-turn scheduler decode-gap cause counters. Present on
+    /// scheduled turns when `reportPerformance: true` or `perfMetrics: true`.
     pub decode_gap_causes: Option<TurnDecodeGapCauses>,
+    /// Optional per-turn paged-KV pool-grow timing. Present on scheduled
+    /// paged turns when `reportPerformance: true` or `perfMetrics: true`.
+    pub pool_grow: Option<PoolGrowStats>,
+    /// Where the reused prompt prefix came from: "warm_live", "ram_state",
+    /// "ssd_state", "cold_cache", or "none".
+    pub prefix_match_source: Option<String>,
 }
 
 #[napi(object)]
