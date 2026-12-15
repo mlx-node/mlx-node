@@ -76,6 +76,28 @@ describe('a Gmail payload', () => {
     });
   });
 
+  it('reads the HTML part when the plain part still holds character references', () => {
+    const alternative = (plain: string, html: string): unknown => ({
+      mimeType: 'multipart/alternative',
+      parts: [
+        { mimeType: 'text/plain', headers: [], body: { data: b64(plain) } },
+        { mimeType: 'text/html', headers: [], body: { data: b64(html) } },
+      ],
+    });
+    // QQ Mail cuts the tags out of its HTML for the plain part and leaves the references as written.
+    const qq = alternative(
+      'Time &nbsp; Tuesday at 3 pm\r\nRoom &#160; Orchid 7',
+      '<p><b>Time</b> &nbsp; Tuesday at 3 pm<br><b>Room</b> &#160; Orchid 7</p>',
+    );
+    expect(messageText(qq).text).not.toContain('&');
+    expect(messageText(qq).text).toContain('Orchid 7');
+    // A bare ampersand is no reference: the plain part stays.
+    expect(messageText(alternative('Plain AT&T & R&D', '<p>HTML</p>')).text).toBe('Plain AT&T & R&D');
+    // With no HTML part, the plain part is read as written.
+    const plainOnly = { mimeType: 'text/plain', headers: [], body: { data: b64('Time &nbsp; Tuesday') } };
+    expect(messageText(plainOnly).text).toBe('Time &nbsp; Tuesday');
+  });
+
   it('falls back to HTML and reads the charset', () => {
     const latin = Buffer.from('<p>Caf\xe9</p>', 'latin1').toString('base64url');
     const payload = {

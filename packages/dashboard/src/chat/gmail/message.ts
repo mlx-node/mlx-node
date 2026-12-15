@@ -79,7 +79,11 @@ function walk(part: Record<string, unknown>, out: Walked, depth: number, seen: {
       .filter((p): p is Record<string, unknown> => p !== null);
     if (mime === 'multipart/alternative') {
       const plain = children.find((c) => text(c.mimeType).toLowerCase() === 'text/plain');
-      const chosen = plain ?? children.find((c) => text(c.mimeType).toLowerCase() === 'text/html') ?? children.at(-1);
+      const html = children.find((c) => text(c.mimeType).toLowerCase() === 'text/html');
+      // A plain part that still holds character references (`Time &nbsp; Tuesday`, as QQ Mail writes it) is the
+      // HTML part with its tags cut: the HTML part says the same, decoded.
+      const usePlain = plain !== undefined && (html === undefined || !holdsReference(partText(plain) ?? ''));
+      const chosen = usePlain ? plain : (html ?? children.at(-1));
       for (const c of children) {
         if (c === chosen || text(c.filename) !== '') walk(c, out, depth + 1, seen);
       }
@@ -89,13 +93,29 @@ function walk(part: Record<string, unknown>, out: Walked, depth: number, seen: {
     return;
   }
   if (mime !== 'text/plain' && mime !== 'text/html') return;
-  const data = text(body?.data);
-  if (data === '' || data.length > (PART_MAX_BYTES * 4) / 3 + 4) return;
-  const bytes = base64UrlBytes(data);
-  if (bytes === null) return;
-  const decoded = decodeBytes(bytes, charsetOf(header(part, 'Content-Type')));
+  const decoded = partText(part);
+  if (decoded === null) return;
   if (mime === 'text/plain') out.plain.push(decoded);
   else out.html.push(decoded);
+}
+
+/** The decoded body of one leaf part in its charset; null when it has none or it is too large. */
+function partText(part: Record<string, unknown>): string | null {
+  const data = text(record(part.body)?.data);
+  if (data === '' || data.length > (PART_MAX_BYTES * 4) / 3 + 4) return null;
+  const bytes = base64UrlBytes(data);
+  if (bytes === null) return null;
+  return decodeBytes(bytes, charsetOf(header(part, 'Content-Type')));
+}
+
+/** Whether the text holds an HTML character reference that {@link decodeEntities} would decode. */
+function holdsReference(value: string): boolean {
+  let amp = value.indexOf('&');
+  while (amp !== -1) {
+    if (entityAt(value, amp) !== null) return true;
+    amp = value.indexOf('&', amp + 1);
+  }
+  return false;
 }
 
 export interface MessageText {
