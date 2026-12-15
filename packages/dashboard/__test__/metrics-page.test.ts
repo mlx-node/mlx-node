@@ -527,6 +527,9 @@ describe('Metrics page', () => {
     act(() => {
       tab?.dispatchEvent(new MouseEvent('mousedown', { bubbles: true, cancelable: true, button: 0 }));
     });
+    // The same render drops the panel, not a later one.
+    expect(search(page)).toContain('tab=usage');
+    expect(search(page)).not.toContain('detail=');
     await waitFor(() => search(page).includes('tab=usage'));
     expect(search(page)).not.toContain('detail=');
   });

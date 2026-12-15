@@ -69,6 +69,8 @@ import {
 } from './render.js';
 
 const NOW = Date.now();
+/** The real timer globals: a test that fakes them must leave these behind. */
+const REAL_TIMERS = { setTimeout, setInterval, Date };
 
 let where = { pathname: '', search: '' };
 let page: RenderedPage | undefined;
@@ -321,6 +323,11 @@ afterEach(async () => {
   Object.defineProperty(document, 'visibilityState', { value: 'visible', configurable: true });
   vi.restoreAllMocks();
   toast.dismiss();
+  // A spy made on a fake timer puts the fake back at `restoreAllMocks`, and every later test's timers never fire.
+  expect(vi.isFakeTimers()).toBe(false);
+  expect(globalThis.setTimeout).toBe(REAL_TIMERS.setTimeout);
+  expect(globalThis.setInterval).toBe(REAL_TIMERS.setInterval);
+  expect(globalThis.Date).toBe(REAL_TIMERS.Date);
 });
 
 describe('Chat page: places and modes', () => {
@@ -1494,8 +1501,12 @@ describe('Chat page: Rewind to here', () => {
     expect(composer().value).toBe('y draft');
     await waitFor(() => api!.chatWatchers('p-rx') === 0);
     act(() => (options as { action: { onClick: (id: string) => void } }).action.onClick('t'));
-    await waitFor(() => where.search === '?c=p-rx');
+    // Its first render, before any sync: the thread the rewind kept, not the answer it removed.
+    expect(where.search).toBe('?c=p-rx');
+    expect(shown()).toContain('Hi there');
+    expect(shown()).not.toContain('Second answer');
     await waitFor(() => composer().value === 'Second question');
+    expect(shown()).toContain('Hi there');
     expect(shown()).not.toContain('Second answer');
   });
 
@@ -2817,14 +2828,17 @@ describe('Chat page: the live stream', () => {
   });
 
   it("polls nothing: its one interval is the wait line's 1 s clock, and a tick sends no request", async () => {
-    // Only the interval is fake: the clock ticks when the test says, while the port and `waitFor` keep real time.
-    vi.useFakeTimers({ toFake: ['setInterval', 'clearInterval'] });
+    const opening = vi.spyOn(globalThis, 'setInterval');
+    await open('/chat?c=p-timer', (text) => text.includes('Hi there'), {
+      conversations: { 'p-timer': sync('p-timer') },
+    });
+    expect(opening).not.toHaveBeenCalled();
+    opening.mockRestore();
+    // Timeouts, intervals and the clock are fake from the turn on, so 1.1 s passes when the test says. The port is a
+    // MessageChannel and keeps real time; `waitFor` waits on a timeout, so none runs until the real timers are back.
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'setInterval', 'clearInterval', 'Date'] });
+    const spy = vi.spyOn(globalThis, 'setInterval');
     try {
-      const spy = vi.spyOn(globalThis, 'setInterval');
-      await open('/chat?c=p-timer', (text) => text.includes('Hi there'), {
-        conversations: { 'p-timer': sync('p-timer') },
-      });
-      expect(spy).not.toHaveBeenCalled();
       act(() =>
         api!.emitChat('p-timer', {
           type: 'turn',
@@ -2832,7 +2846,9 @@ describe('Chat page: the live stream', () => {
           turn: { turnId: 't', phase: 'running', startedAt: NOW, wait: null },
         }),
       );
-      await waitFor(() => accessibleName(sendFace()) === CHAT.stop);
+      // The page shows the turn on a 0 ms timeout: run it, with no time passing.
+      await act(() => vi.advanceTimersByTimeAsync(0));
+      expect(accessibleName(sendFace())).toBe(CHAT.stop);
       expect(page!.container.querySelector('[data-wait-clock]')).not.toBeNull();
       expect(spy.mock.calls.map(([, ms]) => ms)).toEqual([1000]);
       const sent = calls.length;
@@ -2841,6 +2857,9 @@ describe('Chat page: the live stream', () => {
       await act(() => getJson('/after-tick').catch(() => undefined));
       expect(calls.slice(sent).map((call) => call.path)).toEqual(['/api/after-tick']);
     } finally {
+      // The spy holds the fake as its original, and `mockRestore` leaves it on Vitest's list: a later
+      // `restoreAllMocks` would put the fake back. Restore all while the fakes are in, then take them out.
+      vi.restoreAllMocks();
       vi.useRealTimers();
     }
   });
