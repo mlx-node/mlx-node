@@ -63,6 +63,7 @@ import {
   workflowRun,
   type ThreadSample,
 } from './helpers/chat-thread-fixtures.js';
+import { flush } from './helpers/mount.js';
 import { runView } from './helpers/run-views.js';
 import { allByRole, byRole, skipAnimations, waitFor } from './render.js';
 
@@ -2687,7 +2688,7 @@ describe('ChatThread: pictures in tool results', () => {
       (b.getAttribute('aria-label') ?? '').startsWith(CHAT.workRead[1]),
     ) as HTMLButtonElement[];
 
-  it('the read row says "1 picture · 412 KB" or "3 of 12 pages · 1.4 MB" and has no Output', () => {
+  it('the read row says "1 picture · 412 KB" or "3 of 12 pages · 1.4 MB" and has no Output', async () => {
     const container = mount(
       threadOf(
         { mode: 'work', entries: [user('Look', T0), shot, pdf, end()], turns: [], turn: null, lastEnd: null },
@@ -2708,6 +2709,8 @@ describe('ChatThread: pictures in tool results', () => {
     );
     expect(list.querySelectorAll('[data-state="loading"]')).toHaveLength(3);
     expect(byRole(container, 'figure', CHAT.output)).toBeNull();
+    // The reads end (no API: gone) inside an `act`, not after the test.
+    await flush();
   });
 
   it('a read row with no pictures keeps its plain detail and its Output', () => {

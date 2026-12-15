@@ -462,7 +462,8 @@ describe('Metrics page', () => {
       '/metrics/turns': held.body,
     });
     const busy = (): string | null => page.container.querySelector('[data-page]')?.getAttribute('aria-busy') ?? null;
-    await new Promise((resolve) => setTimeout(resolve, 150));
+    // The other queries of the page answer in this time, so it waits inside `act`.
+    await act(() => new Promise<void>((resolve) => setTimeout(resolve, 150)));
     expect(busy()).toBe('true');
     act(() => held.release());
     await waitFor(() => page.text().includes('Showing 1 of 1 turn'));

@@ -6,6 +6,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vite-plus/test'
 
 import { CHAT_PICTURES_MAX_BASE64, numberedBytes, type UserAttachment } from '../src/chat/attachment-rule.js';
 import type { ApiCall } from '../src/runtime.js';
+import { getJson } from '../ui/src/lib/api.js';
 import type { DraftAttachment } from '../ui/src/lib/chat-attachments.js';
 import { CHAT, fill } from '../ui/src/lib/chat-strings.js';
 import type { ChatHostState, ChatMode, ConversationInfo, ConversationRow } from '../ui/src/lib/chat-types.js';
@@ -1463,16 +1464,17 @@ describe('Chat page: Rewind to here', () => {
   // Mutation: let the switch close the rewind with no watch → the end never comes and the text is lost.
   it('a rewind that ends after a switch: its text goes to its own box, and a toast names it and opens it', async () => {
     const success = vi.spyOn(toast, 'success');
+    const conversations: Record<string, ChatSync> = {
+      'p-rx': sync('p-rx', { entries: THREAD, turns: [metric()] }),
+      'p-ry': sync('p-ry'),
+    };
     await open('/chat?c=p-rx', (text) => text.includes('Second answer'), {
       routes: {
         'POST /chat/conversations/p-rx/rewind/plan': PLAN,
         'POST /chat/conversations/p-rx/rewind': {},
       },
       rows: [row('p-rx'), row('p-ry')],
-      conversations: {
-        'p-rx': sync('p-rx', { entries: THREAD, turns: [metric()] }),
-        'p-ry': sync('p-ry'),
-      },
+      conversations,
     });
     await rewindAt(1);
     click(button(H.confirm, dialog()!));
@@ -1484,6 +1486,8 @@ describe('Chat page: Rewind to here', () => {
     type('y draft');
     expect(api!.chatWatchers('p-rx')).toBe(1);
     ended('p-rx', THREAD.slice(0, 3), 3);
+    // The host keeps the shorter thread, so opening it again syncs that one.
+    conversations['p-rx'] = sync('p-rx', { seq: 1, entries: THREAD.slice(0, 3), turns: [] });
     await waitFor(() => success.mock.calls.some((c) => c[0] === H.done));
     const [, options] = success.mock.calls.find((c) => c[0] === H.done)!;
     expect(options).toMatchObject({ description: 'Title p-rx', action: { label: H.endOpen } });
@@ -2813,24 +2817,32 @@ describe('Chat page: the live stream', () => {
   });
 
   it("polls nothing: its one interval is the wait line's 1 s clock, and a tick sends no request", async () => {
-    const spy = vi.spyOn(globalThis, 'setInterval');
-    await open('/chat?c=p-timer', (text) => text.includes('Hi there'), {
-      conversations: { 'p-timer': sync('p-timer') },
-    });
-    expect(spy).not.toHaveBeenCalled();
-    act(() =>
-      api!.emitChat('p-timer', {
-        type: 'turn',
-        seq: 1,
-        turn: { turnId: 't', phase: 'running', startedAt: NOW, wait: null },
-      }),
-    );
-    await waitFor(() => accessibleName(sendFace()) === CHAT.stop);
-    expect(page!.container.querySelector('[data-wait-clock]')).not.toBeNull();
-    expect(spy.mock.calls.map(([, ms]) => ms)).toEqual([1000]);
-    const sent = calls.length;
-    await new Promise((resolve) => setTimeout(resolve, 1_100));
-    expect(calls.length).toBe(sent);
+    // Only the interval is fake: the clock ticks when the test says, while the port and `waitFor` keep real time.
+    vi.useFakeTimers({ toFake: ['setInterval', 'clearInterval'] });
+    try {
+      const spy = vi.spyOn(globalThis, 'setInterval');
+      await open('/chat?c=p-timer', (text) => text.includes('Hi there'), {
+        conversations: { 'p-timer': sync('p-timer') },
+      });
+      expect(spy).not.toHaveBeenCalled();
+      act(() =>
+        api!.emitChat('p-timer', {
+          type: 'turn',
+          seq: 1,
+          turn: { turnId: 't', phase: 'running', startedAt: NOW, wait: null },
+        }),
+      );
+      await waitFor(() => accessibleName(sendFace()) === CHAT.stop);
+      expect(page!.container.querySelector('[data-wait-clock]')).not.toBeNull();
+      expect(spy.mock.calls.map(([, ms]) => ms)).toEqual([1000]);
+      const sent = calls.length;
+      await act(() => vi.advanceTimersByTimeAsync(1_100));
+      // The port keeps order: once a call sent after the tick is answered, any call the tick sent has been seen.
+      await act(() => getJson('/after-tick').catch(() => undefined));
+      expect(calls.slice(sent).map((call) => call.path)).toEqual(['/api/after-tick']);
+    } finally {
+      vi.useRealTimers();
+    }
   });
 });
 
@@ -3965,7 +3977,7 @@ describe('Chat page: files and pictures', () => {
     expect(readFailed('p-att-del')).not.toBeNull();
     const slow = slowFile('late.txt', 'late text');
     pick(slow.file);
-    forgetPlace('p-att-del');
+    act(() => forgetPlace('p-att-del'));
     expect(readFailed('p-att-del')).toBeNull();
     await act(async () => slow.release());
     await waitFor(() => !shown(form()).includes(CHAT.attach.reading));

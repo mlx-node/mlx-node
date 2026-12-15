@@ -71,6 +71,7 @@ import {
   stubError,
   type StubbedApi,
   observeWidth,
+  press,
   sequence,
   waitFor,
 } from './render.js';
@@ -1377,7 +1378,7 @@ describe('Work folder: pinned across deleting the last conversation in that fold
     // Also verify pinOpenWorkFolder (used by Cmd+Shift+O and Command Palette) pins keyring-node.
     act(() => pinOpenWorkFolder());
     expect(chosenFolder()).toEqual({ kind: 'folder', path: KEYRING });
-    chooseFolder(null);
+    act(() => chooseFolder(null));
 
     click(button(CHAT.newWork, page!.container));
     await waitFor(() => where.search === '?mode=work');
@@ -3200,7 +3201,7 @@ describe('Work: Stop a command or monitor (T1)', () => {
     click(stopButton()!);
     await waitFor(() => dialog() !== null);
     expect(writes()).toEqual([]);
-    click(button(CHAT.activity.stopConfirm, dialog()!));
+    await press(button(CHAT.activity.stopConfirm, dialog()!));
   }
 
   // Mutation: send the stop to the run route → the agent kills nothing.
@@ -3339,7 +3340,7 @@ describe('Work: Delete a schedule (T3)', () => {
     click(deleteButton()!);
     await waitFor(() => dialog() !== null);
     expect(writes()).toEqual([]);
-    click(button(CHAT.activity.deleteConfirm, dialog()!));
+    await press(button(CHAT.activity.deleteConfirm, dialog()!));
   }
 
   // Mutation: send the delete to the task stop route → the agent deletes nothing.

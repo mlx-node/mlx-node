@@ -6,6 +6,7 @@ import { afterEach, expect, it, vi } from 'vite-plus/test';
 
 import { SecretField, type SecretFieldProps } from '../ui/src/components/arc-x/secret-field/secret-field.js';
 import { cssRules, cssValue } from './helpers/css-rules.js';
+import { flush } from './helpers/mount.js';
 import { accessibleName, byRole } from './render.js';
 
 let root: Root | null = null;
@@ -48,7 +49,7 @@ it('is a labelled password field that never offers autofill, spelling or capital
   expect(field.placeholder).toBe('Paste your Exa API key');
 });
 
-it('the Show button reveals the text in the code font and is a pressed toggle', () => {
+it('the Show button reveals the text in the code font and is a pressed toggle', async () => {
   const scope = mount(createElement(Harness));
   const show = byRole(scope, 'button', 'Show key')!;
   expect(show.getAttribute('aria-pressed')).toBe('false');
@@ -59,6 +60,8 @@ it('the Show button reveals the text in the code font and is a pressed toggle', 
   expect(hide.getAttribute('aria-pressed')).toBe('true');
   act(() => hide.click());
   expect(input(scope).type).toBe('password');
+  // The Hide label's exit ends inside an `act`, not after the test.
+  await flush();
   expect(
     cssValue(cssRules('components/arc-x/secret-field/secret-field.module.css'), '.input[data-shown]', 'font-family'),
   ).toBe('var(--font-code)');

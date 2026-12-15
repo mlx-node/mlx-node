@@ -328,7 +328,8 @@ function action(target: 'auto' | 'bypass'): HTMLButtonElement {
   return buttonIn(confirmView()!, P[target].confirm);
 }
 
-const settle = (): Promise<void> => new Promise((resolve) => setTimeout(resolve, 20));
+/** Let a stray reply land, inside `act`: it updates the page. */
+const settle = (): Promise<void> => act(() => new Promise<void>((resolve) => setTimeout(resolve, 20)));
 
 function permissionCommands(): string[] {
   return commands.filter((c) => c.id.startsWith('chat:permission-')).map((c) => c.label);

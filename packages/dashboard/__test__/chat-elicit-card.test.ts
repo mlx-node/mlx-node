@@ -480,6 +480,8 @@ describe('McpCard, a page to open', () => {
     await settle();
     expect(disabled(button(root, CHAT.mcp.decline)!)).toBe(false);
     click(button(root, CHAT.mcp.decline)!);
+    // The decline's failed send lands inside an `act`, not after the test.
+    await settle();
     expect(sent).toEqual([{ mcp: 'accept' }, { mcp: 'decline' }]);
   });
 

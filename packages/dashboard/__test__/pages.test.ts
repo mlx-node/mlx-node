@@ -3713,7 +3713,7 @@ describe('Models page — the Install affordance', () => {
       await mountModels();
       const before = card().getBoundingClientRect().height;
       const locate = buttonNamed(card(), 'Locate…');
-      locate.focus();
+      act(() => locate.focus());
       await act(async () => locate.click());
       await waitFor(() => (card().querySelector('[data-row="build"]')?.textContent ?? '').includes(refusal));
       expect(error).not.toHaveBeenCalled();
@@ -5254,8 +5254,10 @@ describe('Models page — local models and the drawer', () => {
     const heading = drawer.querySelector('h2') ?? drawer;
     await waitFor(() => {
       // Radix defers a primary-button outside press to its click.
-      heading.dispatchEvent(new PointerEvent('pointerdown', { bubbles: true }));
-      heading.dispatchEvent(new MouseEvent('click', { bubbles: true }));
+      act(() => {
+        heading.dispatchEvent(new PointerEvent('pointerdown', { bubbles: true }));
+        heading.dispatchEvent(new MouseEvent('click', { bubbles: true }));
+      });
       return ![...document.querySelectorAll('[role="dialog"]')].some((el) => el.textContent?.includes('Delete model?'));
     });
     expect(byRole(document, 'dialog', NAME)).toBeTruthy();
