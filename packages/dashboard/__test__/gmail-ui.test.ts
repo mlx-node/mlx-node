@@ -22,6 +22,8 @@ import {
   draftOf,
   draftStep,
   gmailCallOf,
+  gmailMessageUrl,
+  gmailSentUrl,
   parseGmailCall,
   secondsLeft,
   sendBody,
@@ -341,6 +343,15 @@ describe('the draft card: Send, 5 s Undo, then the route', () => {
     expect(draftBlock(state({ status: 'keychain-error' }, { status: 'keychain-error' }), DANA)).toEqual({
       kind: 'keychain',
     });
+  });
+
+  it('opens Gmail in the draft account by authuser, never by an address in the path', () => {
+    expect(gmailMessageUrl('1a27974e307678dd', 'pat+work@example.com')).toBe(
+      'https://mail.google.com/mail/?authuser=pat%2Bwork%40example.com#all/1a27974e307678dd',
+    );
+    expect(gmailSentUrl('pat@example.com')).toBe('https://mail.google.com/mail/?authuser=pat%40example.com#sent');
+    expect(gmailMessageUrl('abc', null)).toBe('https://mail.google.com/mail/u/0/#all/abc');
+    expect(gmailSentUrl(null)).toBe('https://mail.google.com/mail/u/0/#sent');
   });
 });
 

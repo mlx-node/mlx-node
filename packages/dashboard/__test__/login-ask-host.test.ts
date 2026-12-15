@@ -10,7 +10,7 @@ import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 
-import { describe, expect, it } from 'vite-plus/test';
+import { describe, expect, it, vi } from 'vite-plus/test';
 
 import {
   InteractionError,
@@ -24,7 +24,15 @@ import { AgentLogins, type LoginsHooks, type LoginsSource } from '../src/onepass
 import type { PeekFillInput, PeekTarget } from '../src/onepassword/peek-types.js';
 import type { BookLogin } from '../src/onepassword/types.js';
 import { applyConversationEvent, type ConversationState } from '../ui/src/lib/chat-store.js';
-import { fakeHost, fakeService, noProviders, until, type FakeHost, type Json } from './helpers/chat-fake.js';
+import { AcpPeer } from './helpers/acp-peer.js';
+import { fakeHost, fakeService, noProviders, page, until, type FakeHost, type Json } from './helpers/chat-fake.js';
+
+// A `ChatService` takes no `spawn`: an `AcpPeer` launch starts its agent in this process, any other the real one.
+vi.mock('node:child_process', async (importOriginal) => {
+  const real = await importOriginal<typeof import('node:child_process')>();
+  const { peerSpawn } = await import('./helpers/acp-peer.js');
+  return { ...real, spawn: peerSpawn(real.spawn) };
+});
 
 const MODEL = 'qwen3.5-4b';
 const NEEDLE = 'sk-NEEDLE-0123456789abcdef';
@@ -281,18 +289,19 @@ function heldReading(scenario: Json, gates: string[]): void {
   }
 }
 
+// The agent of these tests runs in this process (`AcpPeer`): each turn ends when the test ends it, after it saw what
+// the turn took. A page attaches after its own disk reads, so a test waits for its `sync` before it ends a turn: an end
+// before then reaches the page only inside that `sync`.
 describe("a paired peer's last say", () => {
   // Mutations: `startTurn` leaves `peerLed` as it was, or `steer` drops its `peer` → the matching line below fails.
   it("a peer's turn or Send now leaves the session peer-led until a turn from this device starts", async () => {
     const s = source();
-    const gates: string[] = [];
+    const agent = new AcpPeer();
     const fake = await fakeHost('work-always', {
       mode: 'work',
       logins: s.source,
       providers: noProviders(),
-      // Caps the start's wait for the app servers' ready report.
-      timings: { mcpReadyMs: 50 },
-      mutate: (scenario) => heldReading(scenario, gates),
+      spawn: agent.spawn,
     });
     try {
       const load = { modelId: MODEL, cwd: fake.project };
@@ -306,20 +315,24 @@ describe("a paired peer's last say", () => {
       expect(fake.host.peerLed(key)).toBe(true);
       // Its `fill_login` calls still running end.
       expect(s.took).toEqual([key]);
-      writeFileSync(gates[0]!, '');
+      const opened = await agent.prompt();
+      expect(opened.text).toBe('first');
+      opened.end();
       await first.done;
       expect(fake.host.peerLed(key)).toBe(true);
 
       const second = fake.host.startTurn(sessionId, 'second', load);
       expect(fake.host.peerLed(key)).toBe(false);
-      await until(() => fake.sent().filter((m) => m.method === 'session/prompt').length === 2);
+      const open = await agent.prompt();
+      expect(open.text).toBe('second');
       expect(await fake.host.steer(sessionId, 'and the invoice')).toBe('sent');
       expect(fake.host.peerLed(key)).toBe(false);
       expect(s.took).toEqual([key]);
       expect(await fake.host.steer(sessionId, 'and the receipt', true)).toBe('sent');
       expect(fake.host.peerLed(key)).toBe(true);
       expect(s.took).toEqual([key, key]);
-      writeFileSync(gates[1]!, '');
+      expect(open.steers).toEqual(['and the invoice', 'and the receipt']);
+      open.end();
       await second.done;
     } finally {
       await fake.close();
@@ -329,41 +342,39 @@ describe("a paired peer's last say", () => {
   // Mutations: the service's ⌘Enter steer, or a row's Send now, does not pass the peer's mark → a line below fails.
   it('the service marks a Send now of a peer row and a peer ⌘Enter, and a typed turn here clears it', async () => {
     const s = source();
-    const gates: string[] = [];
-    const fake = fakeService('work-always', {
-      logins: s.source,
-      timings: { mcpReadyMs: 50 },
-      mutate: (scenario) => heldReading(scenario, gates),
-    });
+    const agent = new AcpPeer();
+    const fake = fakeService('work-always', { logins: s.source, launch: agent.launch });
     const project = join(fake.root, 'home', 'code', 'app');
     mkdirSync(project, { recursive: true });
     try {
       const svc = fake.service;
       const { conversation } = await svc.create({ mode: 'work', text: 'first', cwd: project });
       const id = conversation.id;
-      await until(() => s.issued.length === 1, 10_000);
+      const first = await agent.prompt();
+      expect(first.text).toBe('first');
+      expect(s.issued).toHaveLength(1);
       const key = s.issued[0]!;
-      await until(() => fake.sent().some((m) => m.method === 'session/prompt'), 10_000);
-      let ends = 0;
-      const off = svc.watchConversation(id, (event) => {
-        if (event.type === 'turn' && event.turn === null) ends += 1;
-      });
+      const watched = page(svc, id);
+      await watched.synced;
       const queued = await svc.prompt(id, 'later', [], undefined, 'queue', true);
       expect(svc.loginsPeerLed('work', key)).toBe(false);
       // This device's Send now of the row the peer typed sends the peer's words.
       expect(await svc.queueSend(id, (queued as { queued: string }).queued)).toEqual({ steered: true });
       expect(svc.loginsPeerLed('work', key)).toBe(true);
-      writeFileSync(gates[0]!, '');
-      await until(() => ends === 1, 10_000);
+      expect(first.steers).toEqual(['later']);
+      first.end();
+      await watched.ended(1);
 
       await svc.prompt(id, 'second');
       expect(svc.loginsPeerLed('work', key)).toBe(false);
-      await until(() => fake.sent().filter((m) => m.method === 'session/prompt').length === 2, 10_000);
+      const second = await agent.prompt();
+      expect(second.text).toBe('second');
       expect(await svc.prompt(id, 'and the receipt', [], undefined, 'now', true)).toEqual({ steered: true });
       expect(svc.loginsPeerLed('work', key)).toBe(true);
-      writeFileSync(gates[1]!, '');
-      await until(() => ends === 2, 10_000);
-      off();
+      expect(second.steers).toEqual(['and the receipt']);
+      second.end();
+      await watched.ended(2);
+      watched.off();
     } finally {
       await fake.close();
     }
@@ -373,26 +384,23 @@ describe("a paired peer's last say", () => {
   it("a paired peer's message to a running subagent leaves the session peer-led", async () => {
     const s = source();
     const child = 'helper-1';
-    const fake = fakeService('work-workflow-run', {
-      logins: s.source,
-      timings: { mcpReadyMs: 50 },
-      mutate: (scenario) => {
-        const steps = [{ helper: { child, wake: false } }, { text: 'Started.' }, { end: { stopReason: 'end_turn' } }];
-        scenario.prompts = [{ match: '', steps }];
-      },
-    });
+    const agent = new AcpPeer();
+    const fake = fakeService('work-always', { logins: s.source, launch: agent.launch });
     const project = join(fake.root, 'home', 'code', 'app');
     mkdirSync(project, { recursive: true });
     try {
       const svc = fake.service;
       const { conversation } = await svc.create({ mode: 'work', text: 'go', cwd: project });
       const id = conversation.id;
-      let ended = false;
-      const off = svc.watchConversation(id, (event) => {
-        if ((event.type === 'turn' || event.type === 'sync') && event.turn === null) ended = true;
-      });
-      await until(() => ended, 10_000);
-      off();
+      const go = await agent.prompt();
+      expect(go.text).toBe('go');
+      const watched = page(svc, id);
+      await watched.synced;
+      go.helper(child);
+      go.say('Started.');
+      go.end();
+      await watched.ended(1);
+      watched.off();
       const key = s.issued[0]!;
       expect(await svc.messageSubagent(id, child, 'Skip the tests folder.')).toEqual({ result: 'sent' });
       expect(svc.loginsPeerLed('work', key)).toBe(false);
@@ -400,6 +408,11 @@ describe("a paired peer's last say", () => {
       expect(await svc.messageSubagent(id, child, 'Sign in for me.', true)).toEqual({ result: 'sent' });
       expect(svc.loginsPeerLed('work', key)).toBe(true);
       expect(s.took).toEqual([key]);
+      const to = { sessionId: id, agentAddress: `addr-${child}` };
+      expect(agent.sent('_x.ai/subagent/message').map((m) => m.params)).toEqual([
+        { ...to, content: [{ type: 'text', text: 'Skip the tests folder.' }] },
+        { ...to, content: [{ type: 'text', text: 'Sign in for me.' }] },
+      ]);
     } finally {
       await fake.close();
     }
@@ -408,13 +421,14 @@ describe("a paired peer's last say", () => {
   // Mutation: `ensureLoaded` leaves the lead as it was for a peer's load → the second `peerLeads` line fails.
   it("a peer's Recap that loads a cold session leaves it peer-led before session/load goes out", async () => {
     const s = source();
+    const agent = new AcpPeer();
     const fake = await fakeHost('work-always', {
       mode: 'work',
       logins: s.source,
       providers: noProviders(),
-      timings: { mcpReadyMs: 50 },
+      spawn: agent.spawn,
     });
-    const loads = (): number => fake.sent().filter((m) => m.method === 'session/load').length;
+    const loads = (): number => agent.sent('session/load').length;
     try {
       const load = { modelId: MODEL, cwd: fake.project };
       const { sessionId } = await fake.host.createSession(load);
@@ -426,9 +440,12 @@ describe("a paired peer's last say", () => {
 
       await fake.host.restart();
       // The agent fires an overdue schedule as the session loads: its wake is the peer's.
+      const loading = agent.hold('session/load');
       const recap = fake.host.recap(sessionId, { ...load, unlinkedOnly: true });
-      await until(() => loads() === 2);
+      const held = await loading;
+      expect(loads()).toBe(2);
       expect(fake.host.peerLeads(sessionId)).toBe(true);
+      held.answer();
       await recap.done;
       expect(fake.host.peerLed(s.issued.at(-1)!)).toBe(true);
     } finally {
@@ -438,7 +455,6 @@ describe("a paired peer's last say", () => {
 
   // Mutation: `steer` marks the session without telling `mlx_logins` → the card stays open and Fill once fills.
   it("a peer's Send now while a fill_login card waits closes the card, and MAIN is asked for no fill", async () => {
-    const gates: string[] = [];
     const brokerDir = mkdtempSync(join(tmpdir(), 'mlxl-peer-'));
     const login: BookLogin = {
       id: 'pb_00000301',
@@ -452,7 +468,7 @@ describe("a paired peer's last say", () => {
       methods: { password: true, otp: false, passkey: false },
       addedAt: 1,
     };
-    const page: PeekTarget = {
+    const target: PeekTarget = {
       guest: 7,
       title: 'GitHub',
       mainOrigin: 'https://github.com',
@@ -465,6 +481,10 @@ describe("a paired peer's last say", () => {
     };
     const fills: PeekFillInput[] = [];
     let host: AgentHost | null = null;
+    let asked = (): void => {};
+    const cardOpen = new Promise<void>((resolve) => {
+      asked = resolve;
+    });
     const logins = new AgentLogins({
       book: {
         state: () =>
@@ -481,23 +501,28 @@ describe("a paired peer's last say", () => {
       },
       brokerDir,
       peek: {
-        targets: () => Promise.resolve([page]),
+        targets: () => Promise.resolve([target]),
         fill: (input) => {
           fills.push(input);
           return Promise.resolve({ ok: true, filled: ['username', 'password'] });
         },
         dropGrant: () => Promise.resolve(),
       },
-      ask: (session, ask, signal) => host!.askLogin(session.key, ask, signal),
+      // `askLogin` opens its card before its first await.
+      ask: (session, ask, signal) => {
+        const answer = host!.askLogin(session.key, ask, signal);
+        asked();
+        return answer;
+      },
       peerLed: (session) => host!.peerLed(session.key),
       stops: (session) => host!.loginStop(session.key),
     });
+    const agent = new AcpPeer();
     const fake = await fakeHost('work-always', {
       mode: 'work',
       logins,
       providers: noProviders(),
-      timings: { mcpReadyMs: 50 },
-      mutate: (scenario) => heldReading(scenario, gates),
+      spawn: agent.spawn,
     });
     host = fake.host;
     try {
@@ -505,19 +530,22 @@ describe("a paired peer's last say", () => {
       const { sessionId } = await fake.host.createSession(load);
       const key = logins.secretNeedles()[0]!;
       const turn = fake.host.startTurn(sessionId, 'first', load);
-      await until(() => fake.sent().some((m) => m.method === 'session/prompt'));
+      const open = await agent.prompt();
+      expect(open.text).toBe('first');
       const answered = logins.answer(
         { mode: 'work', sessionId, key },
         { tool: 'fill_login', id: login.id, reason: null },
         new AbortController().signal,
       );
-      const card = await nextCard(fake, 1);
+      await cardOpen;
+      expect(cards(fake)).toHaveLength(1);
+      const card = cards(fake)[0]!;
       expect(await fake.host.steer(sessionId, 'and the receipt', true)).toBe('sent');
       expect(closedReason(fake, card.id)).toBe('cancelled');
       expect(await answered).toEqual({ ok: false, reason: 'unavailable' });
       expect(() => fake.host.answerLogin(sessionId, card.id, 'fill')).toThrow(InteractionError);
       expect(fills).toEqual([]);
-      writeFileSync(gates[0]!, '');
+      open.end();
       await turn.done;
     } finally {
       await fake.close();

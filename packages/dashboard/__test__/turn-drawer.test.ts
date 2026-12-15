@@ -270,6 +270,8 @@ describe('TurnDrawer', () => {
     act(() => {
       target.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true, cancelable: true }));
     });
+    // The close's own render drops ?turn=, not a later one.
+    expect(search()).toBe('?tab=turns');
     await waitFor(() => !search().includes('turn='));
     expect(search()).toBe('?tab=turns');
   });

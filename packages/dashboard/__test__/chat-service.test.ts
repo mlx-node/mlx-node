@@ -3791,10 +3791,21 @@ describe('Chat service — Work without a folder', () => {
     it('lands its copy in the folder, then lets the folder go', async () => {
       await gated(async (fake, go) => {
         const origin = await made(fake);
+        const indexed = (): string[] => readWorkIndexSync(fake.paths.conversations).work.map((e) => e.id);
+        // The copy's index line is on disk before the fork lets the origin go: wait for the page's news of the copy.
+        let attach!: () => void;
+        let land!: () => void;
+        const attached = new Promise<void>((resolve) => (attach = resolve));
+        const landed = new Promise<void>((resolve) => (land = resolve));
+        const off = fake.service.watchHost((event) => {
+          if (event.type === 'state') attach();
+          else if (event.type === 'conversations-changed' && indexed().length === 2) land();
+        });
+        await attached;
         expect((await apiError(fake.service.fork(origin.id))).reason).toBe('agent-slow');
         writeFileSync(go, '');
-        const indexed = (): string[] => readWorkIndexSync(fake.paths.conversations).work.map((e) => e.id);
-        await until(() => indexed().length === 2, 8_000);
+        await landed;
+        off();
         const copy = indexed().find((id) => id !== origin.id)!;
         await fake.service.delete(origin.id);
         expect(existsSync(origin.cwd)).toBe(true);

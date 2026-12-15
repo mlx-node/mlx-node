@@ -351,9 +351,14 @@ export function draftBlock(gmail: GmailState | null, account: string | null): Dr
   }
 }
 
-/** Gmail's web pages open in the draft's account: Google takes the address in place of the account number. */
+/**
+ * Gmail's web pages open in the draft's account. Google picks the account from `authuser`; an address in the path
+ * (`/mail/u/<address>/`) gets Gmail's "Temporary Error (404)".
+ */
 function gmailWeb(account: string | null): string {
-  return `https://mail.google.com/mail/u/${account === null ? '0' : encodeURIComponent(account)}/`;
+  return account === null
+    ? 'https://mail.google.com/mail/u/0/'
+    : `https://mail.google.com/mail/?authuser=${encodeURIComponent(account)}`;
 }
 
 /** Gmail's Sent mail: where the person checks a draft whose delivery is unknown. */

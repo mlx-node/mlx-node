@@ -327,12 +327,18 @@ export function stubApi(routes: ApiStub, options: ApiStubOptions = {}): StubbedA
     },
     bindEventTargetPort(port2),
   );
-  connectDashboardApi(bindEventTargetPort(port1));
+  // Connecting and disconnecting notify every mounted connection subscriber at once, so both run inside `act`.
+  globalThis.IS_REACT_ACT_ENVIRONMENT = true;
+  act(() => {
+    connectDashboardApi(bindEventTargetPort(port1));
+  });
   const stop = (): void => {
     liveListeners.clear();
     hostWatchers.clear();
     conversationWatchers.clear();
-    disconnectDashboardApi();
+    act(() => {
+      disconnectDashboardApi();
+    });
     dispose();
     port1.close();
     port2.close();
@@ -379,6 +385,9 @@ export function observeWidth(width: number): () => void {
 /** How long {@link renderPage} waits for `until` before failing the test. */
 const SETTLE_TIMEOUT_MS = 2_000;
 
+/** The unmount of the page {@link renderPage} mounted last, while it is still mounted. */
+let mountedPage: (() => void) | undefined;
+
 export interface ShellProviderOptions {
   /** Default true. False when the element renders the shell itself, which owns the one scroll root. */
   scrollRoot?: boolean;
@@ -399,6 +408,10 @@ export interface ShellProviderOptions {
  * must state a POSITIVE string that proves the page reached its loaded state,
  * and a page that never gets there throws with the text it did render, so the
  * failure is loud and diagnosable instead of a green run.
+ *
+ * One page at a time: a page still mounted from an earlier call is unmounted
+ * first. A page a test forgot stays subscribed to the module stores, and every
+ * later reconnect, stream event or store reset re-renders it outside `act`.
  */
 export async function renderPage(
   element: ReactElement,
@@ -406,9 +419,21 @@ export async function renderPage(
   options: ShellProviderOptions = {},
 ): Promise<RenderedPage> {
   globalThis.IS_REACT_ACT_ENVIRONMENT = true;
+  mountedPage?.();
   const container = document.createElement('div');
   document.body.appendChild(container);
   const root = createRoot(container);
+  let mounted = true;
+  const unmount = (): void => {
+    if (!mounted) return;
+    mounted = false;
+    if (mountedPage === unmount) mountedPage = undefined;
+    act(() => {
+      root.unmount();
+    });
+    container.remove();
+  };
+  mountedPage = unmount;
   const readText = (): string => collapse(container.textContent ?? '');
   await act(async () => {
     root.render(withShellProviders(element, options));
@@ -420,8 +445,7 @@ export async function renderPage(
       // timeout report "(empty)" and throws away the one diagnostic that says
       // whether the page rendered the wrong thing or never rendered at all.
       const rendered = readText() || '(empty)';
-      root.unmount();
-      container.remove();
+      unmount();
       throw new Error(
         `renderPage: page did not settle within ${SETTLE_TIMEOUT_MS}ms.\nLast rendered text: ${rendered}`,
       );
@@ -435,17 +459,7 @@ export async function renderPage(
       });
     });
   }
-  return {
-    container,
-    root,
-    text: readText,
-    unmount: () => {
-      act(() => {
-        root.unmount();
-      });
-      container.remove();
-    },
-  };
+  return { container, root, text: readText, unmount };
 }
 
 /** Whitespace runs collapsed to one space, trimmed. */
@@ -474,17 +488,32 @@ export function withShellProviders(element: ReactElement, options: ShellProvider
 /**
  * Wait until `predicate()` holds, flushing React between checks. Every "it is gone" assertion uses it: Arc
  * removes a leaving layer a tick after its exit, even with animations skipped.
+ *
+ * The first check comes after one tick inside `act`, even when the predicate already holds: a sync `act` ends
+ * before the promise work it started (an `await` in a handler, a popper's position, an exit's end), and that work
+ * must land inside an `act`, not in the gap after this returns.
  */
 export async function waitFor(predicate: () => boolean, timeoutMs = 1000): Promise<void> {
   const deadline = Date.now() + timeoutMs;
-  while (!predicate()) {
-    if (Date.now() > deadline) throw new Error(`waitFor: condition not met within ${timeoutMs}ms`);
+  for (;;) {
     await act(async () => {
       await new Promise((resolve) => {
         setTimeout(resolve, 0);
       });
     });
+    if (predicate()) return;
+    if (Date.now() > deadline) throw new Error(`waitFor: condition not met within ${timeoutMs}ms`);
   }
+}
+
+/**
+ * Click inside an async `act`. A handler that goes on after an `await` (an `onConfirm` that settles at once, a frame a
+ * mock queued as a microtask) then updates inside this scope, not in the gap before the test's next `act`.
+ */
+export async function press(element: HTMLElement): Promise<void> {
+  await act(async () => {
+    element.click();
+  });
 }
 
 type Scope = ParentNode;
