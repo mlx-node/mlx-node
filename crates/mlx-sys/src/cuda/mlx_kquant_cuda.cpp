@@ -693,6 +693,16 @@ KQuantPrefillDispatch resolve_kquant_prefill_dispatch(
       "mlx_node_kquant_prefill_t64_bf16<2>",
       "mlx_node_kquant_prefill_t64_bf16<3>",
   };
+  // Q6_K (mode == 2) is intentionally nullptr here and always routes to
+  // `mlx_node_kquant_prefill_t64_bf16<2>`: Q6_K uses 16-element sub-groups
+  // (`sc[16]` per 256-elem superblock), so a single `mma.m16n8k32.s8` (which
+  // reduces k=0..31 into one int32) cannot apply distinct sub-scales
+  // `sc[2*s]` (k=0..15) and `sc[2*s+1]` (k=16..31) without losing precision.
+  // Splitting to `mma.m16n8k16.s8` halves MACs/inst to BF16 parity (2048
+  // MACs/inst) while doubling per-MMA I2F+FFMA rescaling overhead and adding
+  // INT8 activation quantization error/launch cost, whereas `t64_bf16<2>`
+  // applies exact per-16-elem scales in BF16 SMEM unpack at 2 CTAs/SM with 0
+  // spills and full BF16 activation precision.
   static constexpr const char* kPrefillInt8_256Entries[4] = {
       "mlx_node_kquant_prefill_t64_int8_256<0>",
       "mlx_node_kquant_prefill_t64_int8_256<1>",

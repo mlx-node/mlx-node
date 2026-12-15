@@ -1,0 +1,1579 @@
+//! End-to-end Qwen-Image inference pipelines:
+//! - Text-to-Image (`Qwen-Image-2512`, 50-step base or 4-step LightX2V Lightning)
+//! - Multi-image Editing (`Qwen-Image-Edit-2511`, `zero_cond_t = true`, 40-step base or 4-step Lightning)
+//! - Optional sequential CPU/VRAM offload (`offload = true`) that loads each stage
+//!   (VAE encode -> Qwen2.5-VL encoder -> MMDiT transformer -> VAE decode) on demand,
+//!   materializes outputs, drops the stage weights, and drains MLX's caching allocator.
+
+use std::io::Cursor;
+use std::path::{Path, PathBuf};
+use std::time::Instant;
+
+use image::imageops::FilterType;
+use image::{DynamicImage, GenericImageView, ImageFormat, RgbImage};
+use napi::bindgen_prelude::*;
+use rand::RngExt;
+use tokenizers::Tokenizer;
+use tracing::info;
+
+use crate::array::{DType, MxArray, clear_cache, synchronize_and_clear_cache};
+use crate::models::qwen2_5_vl::{Qwen2_5VlEncoder, Qwen2_5VlVisionConfig, smart_resize};
+use crate::tokenizer::load_hf_tokenizer_from_dir;
+use crate::utils::gguf::parse_gguf;
+use crate::vision::validate::{MAX_IMAGE_BYTES, validate_and_decode_image_bytes_slice};
+
+use super::config::{FlowMatchSchedulerConfig, QwenImageTransformerConfig, QwenImageVaeConfig};
+use super::lora::LoraCollection;
+use super::scheduler::FlowMatchEulerDiscreteScheduler;
+use super::transformer::{
+    QwenImageTransformer, infer_num_layers_from_gguf, known_lora_target_dims,
+};
+use super::vae::{AutoencoderKLQwenImage, pack_latents_nhwc, unpack_latents_nhwc};
+
+/// Official `diffusers` prompt template for `Qwen-Image-2512` text-to-image generation.
+pub const T2I_PROMPT_TEMPLATE: &str = "<|im_start|>system\nDescribe the image by detailing the color, shape, size, texture, quantity, text, spatial relationships of the objects and background:<|im_end|>\n<|im_start|>user\n{}<|im_end|>\n<|im_start|>assistant\n";
+
+/// Number of leading template tokens dropped from `Qwen2.5-VL` hidden states for T2I.
+pub const T2I_DROP_PREFIX: usize = 34;
+
+/// Official `diffusers` prompt template for `Qwen-Image-Edit-2511` multimodal editing.
+pub const EDIT_PROMPT_TEMPLATE: &str = "<|im_start|>system\nDescribe the key features of the input image (color, shape, size, texture, objects, background), then explain how the user's text instruction should alter or modify the image. Generate a new image that meets the user's requirements while maintaining consistency with the original input where appropriate.<|im_end|>\n<|im_start|>user\n{}<|im_end|>\n<|im_start|>assistant\n";
+
+/// Number of leading template tokens dropped from `Qwen2.5-VL` hidden states for Edit-2511.
+pub const EDIT_DROP_PREFIX: usize = 64;
+
+/// Target pixel area for condition images fed to the `Qwen2.5-VL` vision tower (`384 * 384`).
+pub const CONDITION_IMAGE_AREA: f64 = (384 * 384) as f64;
+
+/// Target pixel area for condition images fed to the VAE and default Edit output resolution (`1024 * 1024`).
+pub const VAE_IMAGE_AREA: f64 = (1024 * 1024) as f64;
+
+/// Maximum prompt tokens retained after dropping the T2I template prefix (`diffusers` default).
+pub const MAX_PROMPT_TOKENS: usize = 1024;
+
+/// Maximum allowed UTF-8 byte length for a prompt or negative prompt (64 KiB).
+pub const MAX_PROMPT_BYTES: usize = 64 * 1024;
+
+/// Maximum allowed expanded sequence length (text + merged vision tokens) in `edit()`.
+pub const MAX_EDIT_TOTAL_TOKENS: usize = 8192;
+
+/// Maximum allowed denoising inference steps for `generate()` and `edit()`.
+pub const MAX_INFERENCE_STEPS: u32 = 200;
+
+/// Minimum allowed output image dimension (width or height) in pixels.
+pub const MIN_IMAGE_DIM: u32 = 16;
+
+/// Maximum allowed output image dimension (width or height) in pixels.
+pub const MAX_IMAGE_DIM: u32 = 4096;
+
+/// Maximum allowed total output pixels (`width * height`).
+pub const MAX_OUTPUT_PIXELS: u64 = 4096 * 4096;
+
+/// Maximum allowed reference images in a single `edit()` request.
+pub const MAX_EDIT_IMAGES: usize = 16;
+
+/// Maximum allowed encoded byte size per input image buffer (32 MiB, aligned with vision preflight).
+pub const MAX_INPUT_IMAGE_BYTES: usize = MAX_IMAGE_BYTES;
+
+/// Maximum allowed total encoded byte size across all input image buffers (256 MiB).
+pub const MAX_TOTAL_INPUT_IMAGE_BYTES: usize = 256 * 1024 * 1024;
+
+/// Maximum allowed cumulative decoded pixel area across all reference images in `edit()` (128 MP).
+pub const MAX_TOTAL_DECODED_PIXELS: u64 = 128_000_000;
+
+/// Minimum allowed target pixel area for VAE reference image encoding in `edit()` (`32 * 32`).
+pub const MIN_REF_IMAGE_AREA: u32 = 32 * 32;
+
+/// Maximum allowed target pixel area for VAE reference image encoding in `edit()` (`1024 * 1024`,
+/// matching diffusers `VAE_IMAGE_AREA` so VAE mid-block attention stays bounded at `128x128`).
+pub const MAX_REF_IMAGE_AREA: u32 = 1024 * 1024;
+
+/// Maximum allowed total packed image tokens (target + all reference images) fed to the MMDiT
+/// denoiser in `edit()`.
+pub const MAX_DENOISER_IMAGE_TOKENS: usize = 32_768;
+
+/// Sentinel tensor present in `Qwen-Image-Edit-2511` GGUFs indicating `zero_cond_t = true`.
+const ZERO_COND_T_SENTINEL: &str = "__index_timestep_zero__";
+
+/// Mask keeping randomly generated seeds within JavaScript's exact 53-bit safe integer range.
+const JS_SAFE_SEED_MASK: u64 = 0x001F_FFFF_FFFF_FFFF;
+
+/// Validate that denoising `steps` is within `1..=MAX_INFERENCE_STEPS`.
+pub fn validate_inference_steps(steps: u32) -> Result<()> {
+    if steps == 0 || steps > MAX_INFERENCE_STEPS {
+        return Err(Error::new(
+            Status::InvalidArg,
+            format!("QwenImagePipeline: steps must be in 1..={MAX_INFERENCE_STEPS}, got {steps}"),
+        ));
+    }
+    Ok(())
+}
+
+/// Validate that `true_cfg_scale` is finite and non-negative.
+pub fn validate_true_cfg_scale(true_cfg_scale: f32) -> Result<()> {
+    if !true_cfg_scale.is_finite() || true_cfg_scale < 0.0 {
+        return Err(Error::new(
+            Status::InvalidArg,
+            format!(
+                "QwenImagePipeline: true_cfg_scale must be finite and >= 0, got {true_cfg_scale}"
+            ),
+        ));
+    }
+    Ok(())
+}
+
+/// Validate output image `(width, height)` against dimension and pixel-budget bounds.
+pub fn validate_output_dimensions(
+    width: u32,
+    height: u32,
+    require_multiple_of_16: bool,
+) -> Result<()> {
+    if !(MIN_IMAGE_DIM..=MAX_IMAGE_DIM).contains(&width)
+        || !(MIN_IMAGE_DIM..=MAX_IMAGE_DIM).contains(&height)
+    {
+        return Err(Error::new(
+            Status::InvalidArg,
+            format!(
+                "QwenImagePipeline: width ({width}) and height ({height}) must be in {MIN_IMAGE_DIM}..={MAX_IMAGE_DIM}"
+            ),
+        ));
+    }
+    if require_multiple_of_16 && (!width.is_multiple_of(16) || !height.is_multiple_of(16)) {
+        return Err(Error::new(
+            Status::InvalidArg,
+            format!(
+                "QwenImagePipeline: width ({width}) and height ({height}) must be multiples of 16"
+            ),
+        ));
+    }
+    let pixels = u64::from(width)
+        .checked_mul(u64::from(height))
+        .ok_or_else(|| {
+            Error::new(
+                Status::InvalidArg,
+                format!("QwenImagePipeline: pixel count overflow for {width}x{height}"),
+            )
+        })?;
+    if pixels > MAX_OUTPUT_PIXELS {
+        return Err(Error::new(
+            Status::InvalidArg,
+            format!(
+                "QwenImagePipeline: output area {width}x{height} ({pixels} px) exceeds max {MAX_OUTPUT_PIXELS} px"
+            ),
+        ));
+    }
+    Ok(())
+}
+
+/// Validate encoded reference image buffers for `edit()` (count, non-empty, per-image & total byte limits).
+pub fn validate_edit_image_buffers(images: &[Vec<u8>]) -> Result<()> {
+    if images.is_empty() {
+        return Err(Error::new(
+            Status::InvalidArg,
+            "QwenImagePipeline::edit requires at least one input image",
+        ));
+    }
+    if images.len() > MAX_EDIT_IMAGES {
+        return Err(Error::new(
+            Status::InvalidArg,
+            format!(
+                "QwenImagePipeline::edit accepts at most {MAX_EDIT_IMAGES} input images, got {}",
+                images.len()
+            ),
+        ));
+    }
+    let mut total_bytes: usize = 0;
+    for (idx, bytes) in images.iter().enumerate() {
+        if bytes.is_empty() {
+            return Err(Error::new(
+                Status::InvalidArg,
+                format!("QwenImagePipeline::edit: input image {idx} is empty"),
+            ));
+        }
+        if bytes.len() > MAX_INPUT_IMAGE_BYTES {
+            return Err(Error::new(
+                Status::InvalidArg,
+                format!(
+                    "QwenImagePipeline::edit: input image {idx} size {} bytes exceeds max {MAX_INPUT_IMAGE_BYTES} bytes",
+                    bytes.len()
+                ),
+            ));
+        }
+        total_bytes = total_bytes
+            .checked_add(bytes.len())
+            .filter(|&sum| sum <= MAX_TOTAL_INPUT_IMAGE_BYTES)
+            .ok_or_else(|| {
+                Error::new(
+                    Status::InvalidArg,
+                    format!(
+                        "QwenImagePipeline::edit: total input image bytes exceed max {MAX_TOTAL_INPUT_IMAGE_BYTES} bytes"
+                    ),
+                )
+            })?;
+    }
+    Ok(())
+}
+
+/// Validate UTF-8 byte lengths of `prompt` and optional `negative_prompt` before formatting or tokenizing.
+pub fn validate_prompt_bytes(prompt: &str, negative_prompt: Option<&str>) -> Result<()> {
+    if prompt.len() > MAX_PROMPT_BYTES {
+        return Err(Error::new(
+            Status::InvalidArg,
+            format!(
+                "QwenImagePipeline: prompt length {} bytes exceeds max {MAX_PROMPT_BYTES} bytes",
+                prompt.len()
+            ),
+        ));
+    }
+    if let Some(neg) = negative_prompt
+        && neg.len() > MAX_PROMPT_BYTES
+    {
+        return Err(Error::new(
+            Status::InvalidArg,
+            format!(
+                "QwenImagePipeline: negative_prompt length {} bytes exceeds max {MAX_PROMPT_BYTES} bytes",
+                neg.len()
+            ),
+        ));
+    }
+    Ok(())
+}
+
+/// Validate all parameters for [`QwenImagePipeline::generate`] prior to allocating tensors or running models.
+pub fn validate_generate_params(params: &QwenImageGenerateParams) -> Result<()> {
+    validate_prompt_bytes(&params.prompt, params.negative_prompt.as_deref())?;
+    validate_inference_steps(params.steps)?;
+    validate_true_cfg_scale(params.true_cfg_scale)?;
+    validate_output_dimensions(params.width, params.height, true)?;
+    Ok(())
+}
+
+/// Validate that `ref_image_area` is within `MIN_REF_IMAGE_AREA..=MAX_REF_IMAGE_AREA`.
+pub fn validate_ref_image_area(ref_image_area: u32) -> Result<()> {
+    if !(MIN_REF_IMAGE_AREA..=MAX_REF_IMAGE_AREA).contains(&ref_image_area) {
+        return Err(Error::new(
+            Status::InvalidArg,
+            format!(
+                "QwenImagePipeline::edit: ref_image_area ({ref_image_area}) must be in {MIN_REF_IMAGE_AREA}..={MAX_REF_IMAGE_AREA}"
+            ),
+        ));
+    }
+    Ok(())
+}
+
+/// Validate all parameters for [`QwenImagePipeline::edit`] prior to decoding images or running models.
+pub fn validate_edit_params(params: &QwenImageEditParams) -> Result<()> {
+    validate_prompt_bytes(&params.prompt, params.negative_prompt.as_deref())?;
+    validate_edit_image_buffers(&params.images)?;
+    validate_inference_steps(params.steps)?;
+    validate_true_cfg_scale(params.true_cfg_scale)?;
+    if let Some(area) = params.ref_image_area {
+        validate_ref_image_area(area)?;
+    }
+    match (params.width, params.height) {
+        (Some(w), Some(h)) => validate_output_dimensions(w, h, false)?,
+        (Some(w), None) => {
+            if !(MIN_IMAGE_DIM..=MAX_IMAGE_DIM).contains(&w) {
+                return Err(Error::new(
+                    Status::InvalidArg,
+                    format!(
+                        "QwenImagePipeline::edit: width ({w}) must be in {MIN_IMAGE_DIM}..={MAX_IMAGE_DIM}"
+                    ),
+                ));
+            }
+        }
+        (None, Some(h)) => {
+            if !(MIN_IMAGE_DIM..=MAX_IMAGE_DIM).contains(&h) {
+                return Err(Error::new(
+                    Status::InvalidArg,
+                    format!(
+                        "QwenImagePipeline::edit: height ({h}) must be in {MIN_IMAGE_DIM}..={MAX_IMAGE_DIM}"
+                    ),
+                ));
+            }
+        }
+        (None, None) => {}
+    }
+    Ok(())
+}
+
+/// Compute aspect-ratio-preserving `(width, height)` with approximate area `target_area`,
+/// rounding both dimensions to the nearest multiple of 32 (clamped `>= 32`).
+///
+/// Matches `diffusers` `QwenImageEditPlusPipeline` `calculate_dimensions(target_area, ratio)`.
+pub fn calculate_dimensions(target_area: f64, ratio: f64) -> (u32, u32) {
+    let safe_area = if target_area.is_finite() && target_area > 0.0 {
+        target_area
+    } else {
+        VAE_IMAGE_AREA
+    };
+    let safe_ratio = if ratio.is_finite() && ratio > 0.0 {
+        ratio
+    } else {
+        1.0
+    };
+
+    let width = (safe_area * safe_ratio).sqrt();
+    let height = width / safe_ratio;
+
+    let w = ((width / 32.0).round() as u32).saturating_mul(32).max(32);
+    let h = ((height / 32.0).round() as u32).saturating_mul(32).max(32);
+    (w, h)
+}
+
+/// Convert a `DynamicImage` into an FP32 NHWC tensor `[1, H, W, 3]` scaled to `[-1.0, 1.0]`
+/// for [`AutoencoderKLQwenImage::encode`].
+pub fn image_to_vae_nhwc(img: &DynamicImage) -> Result<MxArray> {
+    let owned_rgb;
+    let rgb: &RgbImage = match img {
+        DynamicImage::ImageRgb8(buf) => buf,
+        other => {
+            owned_rgb = other.to_rgb8();
+            &owned_rgb
+        }
+    };
+    let (w, h) = rgb.dimensions();
+    if w == 0 || h == 0 {
+        return Err(Error::new(
+            Status::InvalidArg,
+            format!("image_to_vae_nhwc: image has zero dimension ({w}x{h})"),
+        ));
+    }
+
+    let raw = rgb.as_raw();
+    let mut data = Vec::with_capacity(raw.len());
+    for &byte in raw {
+        data.push((byte as f32) / 127.5 - 1.0);
+    }
+    MxArray::from_float32(&data, &[1, h as i64, w as i64, 3])
+}
+
+/// Convert a decoded NHWC image `[1, H, W, 3]` in `[-1.0, 1.0]` into PNG-encoded bytes.
+pub fn vae_nhwc_to_png(img_nhwc: &MxArray) -> Result<Vec<u8>> {
+    let shape = img_nhwc.shape()?;
+    if shape.len() != 4 || shape[0] != 1 || shape[3] != 3 {
+        return Err(Error::new(
+            Status::InvalidArg,
+            format!(
+                "vae_nhwc_to_png: expected shape [1, H, W, 3], got {:?}",
+                shape.as_ref()
+            ),
+        ));
+    }
+    let h = u32::try_from(shape[1]).map_err(|_| {
+        Error::new(
+            Status::InvalidArg,
+            format!("vae_nhwc_to_png: invalid height {}", shape[1]),
+        )
+    })?;
+    let w = u32::try_from(shape[2]).map_err(|_| {
+        Error::new(
+            Status::InvalidArg,
+            format!("vae_nhwc_to_png: invalid width {}", shape[2]),
+        )
+    })?;
+    if h == 0 || w == 0 {
+        return Err(Error::new(
+            Status::InvalidArg,
+            format!("vae_nhwc_to_png: image has zero dimension ({w}x{h})"),
+        ));
+    }
+
+    let f32_img = if img_nhwc.dtype()? == DType::Float32 {
+        img_nhwc.clone()
+    } else {
+        img_nhwc.astype(DType::Float32)?
+    };
+    // Convert [-1, 1] -> [0, 255] uint8 on GPU (replacing any non-finite values with 0.0)
+    // so the GPU->CPU copy is 4x smaller than copying Float32 pixels.
+    let zero = MxArray::scalar_float(0.0)?;
+    let finite_img = f32_img.isfinite()?.where_(&f32_img, &zero)?;
+    let u8_img = finite_img
+        .clip(Some(-1.0), Some(1.0))?
+        .add_scalar(1.0)?
+        .mul_scalar(127.5)?
+        .round()?
+        .clip(Some(0.0), Some(255.0))?
+        .astype(DType::Uint8)?;
+    let rgb_bytes = u8_img.to_uint8()?;
+
+    let rgb = RgbImage::from_raw(w, h, rgb_bytes).ok_or_else(|| {
+        Error::from_reason(format!(
+            "vae_nhwc_to_png: pixel buffer size mismatch for {w}x{h} RGB image"
+        ))
+    })?;
+
+    let mut png_bytes = Vec::new();
+    rgb.write_to(&mut Cursor::new(&mut png_bytes), ImageFormat::Png)
+        .map_err(|e| Error::from_reason(format!("Failed to encode PNG image: {e}")))?;
+    Ok(png_bytes)
+}
+
+/// Apply Qwen-Image True CFG combination with per-token channel L2 norm rescaling in FP32:
+/// `comb = neg + scale * (cond - neg)`
+/// `out  = comb * (norm(cond, dim=-1) / (norm(comb, dim=-1) + 1e-12))`
+pub fn apply_cfg_norm_rescale(
+    cond_pred: &MxArray,
+    neg_pred: &MxArray,
+    true_cfg_scale: f32,
+) -> Result<MxArray> {
+    let cond_f32 = if cond_pred.dtype()? == DType::Float32 {
+        cond_pred.clone()
+    } else {
+        cond_pred.astype(DType::Float32)?
+    };
+    let neg_f32 = if neg_pred.dtype()? == DType::Float32 {
+        neg_pred.clone()
+    } else {
+        neg_pred.astype(DType::Float32)?
+    };
+
+    let diff = cond_f32.sub(&neg_f32)?;
+    let comb = neg_f32.add(&diff.mul_scalar(f64::from(true_cfg_scale))?)?;
+
+    let cond_norm = cond_f32.square()?.sum(Some(&[-1]), Some(true))?.sqrt()?;
+    let comb_norm = comb
+        .square()?
+        .sum(Some(&[-1]), Some(true))?
+        .sqrt()?
+        .add_scalar(1e-12)?;
+    comb.mul(&cond_norm.div(&comb_norm)?)
+}
+
+/// Configuration for loading [`QwenImagePipeline`].
+#[derive(Debug, Clone)]
+pub struct QwenImagePipelineConfig {
+    /// Path to the Qwen-Image MMDiT transformer `.gguf` file (`2512` or `Edit-2511`).
+    pub transformer_path: PathBuf,
+    /// Path to the `Qwen2.5-VL-7B` text encoder `.gguf` file.
+    pub text_encoder_path: PathBuf,
+    /// Optional path to the `Qwen2.5-VL` vision projector (`mmproj`) `.gguf` file (required for `edit`).
+    pub mmproj_path: Option<PathBuf>,
+    /// Path to the `AutoencoderKLQwenImage` `.safetensors` file (Diffusers or ComfyUI layout).
+    pub vae_path: PathBuf,
+    /// Path to the HuggingFace tokenizer directory (`tokenizer.json` or `vocab.json` + `merges.txt`).
+    pub tokenizer_dir: PathBuf,
+    /// Optional path to a LoRA `.safetensors` file (e.g. LightX2V Lightning 4-step LoRA).
+    pub lora_path: Option<PathBuf>,
+    /// LoRA scaling multiplier (typically `1.0`).
+    pub lora_strength: f32,
+    /// Enable LightX2V Lightning scheduler preset (`mu = ln(3)`, `shift_terminal = None`).
+    pub lightning: bool,
+    /// Sequential CPU/VRAM offload: load each stage on demand, drop it, and clear MLX cache.
+    pub offload: bool,
+    /// Optional explicit path to `transformer/config.json` (auto-discovered if `None`).
+    pub transformer_config_path: Option<PathBuf>,
+    /// Optional explicit path to `vae/config.json` (auto-discovered if `None`).
+    pub vae_config_path: Option<PathBuf>,
+    /// Optional explicit path to `scheduler/scheduler_config.json` (auto-discovered if `None`).
+    pub scheduler_config_path: Option<PathBuf>,
+}
+
+/// Pure-Rust parameters for text-to-image generation (`Qwen-Image-2512`).
+#[derive(Debug, Clone)]
+pub struct QwenImageGenerateParams {
+    pub prompt: String,
+    pub negative_prompt: Option<String>,
+    pub width: u32,
+    pub height: u32,
+    pub steps: u32,
+    pub true_cfg_scale: f32,
+    pub seed: Option<u64>,
+}
+
+/// Pure-Rust parameters for multi-image editing (`Qwen-Image-Edit-2511`).
+#[derive(Debug, Clone)]
+pub struct QwenImageEditParams {
+    pub images: Vec<Vec<u8>>,
+    pub prompt: String,
+    pub negative_prompt: Option<String>,
+    pub width: Option<u32>,
+    pub height: Option<u32>,
+    pub ref_image_area: Option<u32>,
+    pub steps: u32,
+    pub true_cfg_scale: f32,
+    pub seed: Option<u64>,
+}
+
+/// Pure-Rust output from [`QwenImagePipeline::generate`] or [`QwenImagePipeline::edit`].
+#[derive(Debug, Clone)]
+pub struct QwenImageOutput {
+    pub png: Vec<u8>,
+    pub width: u32,
+    pub height: u32,
+    pub seed: u64,
+    pub steps: u32,
+    pub encode_ms: f64,
+    pub denoise_ms: f64,
+    pub decode_ms: f64,
+}
+
+/// End-to-end Qwen-Image inference pipeline supporting both `Qwen-Image-2512` T2I and
+/// `Qwen-Image-Edit-2511` multi-image editing with optional sequential offload.
+pub struct QwenImagePipeline {
+    config: QwenImagePipelineConfig,
+    vae_config: QwenImageVaeConfig,
+    scheduler_config: FlowMatchSchedulerConfig,
+    transformer_config: Option<QwenImageTransformerConfig>,
+    effective_transformer_config: QwenImageTransformerConfig,
+    is_edit_model: bool,
+    tokenizer: Tokenizer,
+    text_encoder: Option<Qwen2_5VlEncoder>,
+    vae: Option<AutoencoderKLQwenImage>,
+    transformer: Option<QwenImageTransformer>,
+    lora: Option<LoraCollection>,
+}
+
+fn ensure_file_exists(path: &Path, label: &str) -> Result<()> {
+    if !path.is_file() {
+        return Err(Error::new(
+            Status::InvalidArg,
+            format!("{label} file not found: {}", path.display()),
+        ));
+    }
+    Ok(())
+}
+
+fn ensure_dir_exists(path: &Path, label: &str) -> Result<()> {
+    if !path.is_dir() {
+        return Err(Error::new(
+            Status::InvalidArg,
+            format!("{label} directory not found: {}", path.display()),
+        ));
+    }
+    Ok(())
+}
+
+fn resolve_optional_config<T, F>(
+    explicit: Option<&Path>,
+    candidates: &[PathBuf],
+    loader: F,
+    label: &str,
+) -> Result<Option<T>>
+where
+    F: Fn(&Path) -> Result<T>,
+{
+    if let Some(path) = explicit {
+        ensure_file_exists(path, label)?;
+        return Ok(Some(loader(path)?));
+    }
+    for candidate in candidates {
+        if candidate.is_file() {
+            return Ok(Some(loader(candidate)?));
+        }
+    }
+    Ok(None)
+}
+
+fn tokenize_formatted(
+    tokenizer: &Tokenizer,
+    formatted: &str,
+    max_len: Option<usize>,
+) -> Result<Vec<u32>> {
+    // `add_special_tokens = false`: HuggingFace `AddedVocabulary` still matches special tokens
+    // such as `<|im_start|>`, `<|im_end|>`, `<|vision_start|>`, `<|image_pad|>`, `<|vision_end|>`
+    // to their exact token IDs while preventing any post-processor from injecting extra BOS/EOS.
+    let encoding = tokenizer
+        .encode(formatted, false)
+        .map_err(|e| Error::from_reason(format!("Failed to tokenize Qwen-Image prompt: {e}")))?;
+    let mut ids = encoding.get_ids().to_vec();
+    if let Some(limit) = max_len
+        && ids.len() > limit
+    {
+        ids.truncate(limit);
+    }
+    Ok(ids)
+}
+
+fn encode_t2i_prompts(
+    encoder: &Qwen2_5VlEncoder,
+    tokenizer: &Tokenizer,
+    prompt: &str,
+    negative_prompt: Option<&str>,
+) -> Result<(MxArray, Option<MxArray>)> {
+    let formatted = T2I_PROMPT_TEMPLATE.replacen("{}", prompt, 1);
+    let max_len = MAX_PROMPT_TOKENS + T2I_DROP_PREFIX;
+    let ids = tokenize_formatted(tokenizer, &formatted, Some(max_len))?;
+    let prompt_embeds = encoder.encode_text(&ids, T2I_DROP_PREFIX)?;
+
+    let neg_embeds = match negative_prompt {
+        Some(neg) => {
+            let neg_formatted = T2I_PROMPT_TEMPLATE.replacen("{}", neg, 1);
+            let neg_ids = tokenize_formatted(tokenizer, &neg_formatted, Some(max_len))?;
+            Some(encoder.encode_text(&neg_ids, T2I_DROP_PREFIX)?)
+        }
+        None => None,
+    };
+
+    if let Some(ref neg) = neg_embeds {
+        MxArray::eval_arrays_with_context(&[&prompt_embeds, neg], "qwen_image_t2i_encode")?;
+    } else {
+        MxArray::eval_arrays_with_context(&[&prompt_embeds], "qwen_image_t2i_encode")?;
+    }
+    Ok((prompt_embeds, neg_embeds))
+}
+
+fn count_merged_vision_tokens(
+    vlm_images: &[DynamicImage],
+    vision_cfg: &Qwen2_5VlVisionConfig,
+) -> Result<usize> {
+    let factor = vision_cfg.resize_factor();
+    if factor == 0 {
+        return Err(Error::new(
+            Status::InvalidArg,
+            "QwenImagePipeline::edit: invalid vision resize_factor 0",
+        ));
+    }
+    let mut total: usize = 0;
+    for img in vlm_images {
+        let (orig_w, orig_h) = img.dimensions();
+        let (h_bar, w_bar) = smart_resize(
+            orig_h,
+            orig_w,
+            factor,
+            vision_cfg.min_pixels,
+            vision_cfg.max_pixels,
+        )?;
+        let merged = ((h_bar / factor) as usize)
+            .checked_mul((w_bar / factor) as usize)
+            .ok_or_else(|| {
+                Error::from_reason("QwenImagePipeline::edit: vision token count overflow")
+            })?;
+        total = total.checked_add(merged).ok_or_else(|| {
+            Error::from_reason("QwenImagePipeline::edit: total vision token count overflow")
+        })?;
+    }
+    Ok(total)
+}
+
+fn validate_edit_expanded_tokens(
+    ids: &[u32],
+    num_images: usize,
+    total_vision_tokens: usize,
+    label: &str,
+) -> Result<()> {
+    let text_tokens = ids.len().saturating_sub(num_images);
+    let expanded_tokens = text_tokens
+        .checked_add(total_vision_tokens)
+        .ok_or_else(|| {
+            Error::new(
+                Status::InvalidArg,
+                format!("QwenImagePipeline::edit: {label} expanded token count overflow"),
+            )
+        })?;
+    if expanded_tokens > MAX_EDIT_TOTAL_TOKENS {
+        return Err(Error::new(
+            Status::InvalidArg,
+            format!(
+                "QwenImagePipeline::edit: {label} expanded sequence length ({expanded_tokens} tokens = {text_tokens} text + {total_vision_tokens} vision) exceeds max {MAX_EDIT_TOTAL_TOKENS} tokens"
+            ),
+        ));
+    }
+    Ok(())
+}
+
+fn encode_edit_prompts(
+    encoder: &Qwen2_5VlEncoder,
+    tokenizer: &Tokenizer,
+    vlm_images: &[DynamicImage],
+    base_img_prompt: &str,
+    prompt: &str,
+    negative_prompt: Option<&str>,
+) -> Result<(MxArray, Option<MxArray>)> {
+    let user_content = format!("{base_img_prompt}{prompt}");
+    let formatted = EDIT_PROMPT_TEMPLATE.replacen("{}", &user_content, 1);
+    let ids = tokenize_formatted(tokenizer, &formatted, None)?;
+
+    let neg_ids = match negative_prompt {
+        Some(neg) => {
+            let neg_user_content = format!("{base_img_prompt}{neg}");
+            let neg_formatted = EDIT_PROMPT_TEMPLATE.replacen("{}", &neg_user_content, 1);
+            Some(tokenize_formatted(tokenizer, &neg_formatted, None)?)
+        }
+        None => None,
+    };
+
+    // Enforce the expanded (text + merged vision) token budget for both positive and negative
+    // prompts before running any multimodal forward pass.
+    let total_vision_tokens =
+        count_merged_vision_tokens(vlm_images, &encoder.config().vision_config)?;
+    validate_edit_expanded_tokens(&ids, vlm_images.len(), total_vision_tokens, "prompt")?;
+    if let Some(ref neg_ids) = neg_ids {
+        validate_edit_expanded_tokens(
+            neg_ids,
+            vlm_images.len(),
+            total_vision_tokens,
+            "negative_prompt",
+        )?;
+    }
+
+    let vision = encoder.encode_vision_images(vlm_images)?;
+    let prompt_embeds = encoder.encode_multimodal_with_vision(&ids, &vision, EDIT_DROP_PREFIX)?;
+
+    let neg_embeds = match neg_ids {
+        Some(ref neg_ids) => {
+            Some(encoder.encode_multimodal_with_vision(neg_ids, &vision, EDIT_DROP_PREFIX)?)
+        }
+        None => None,
+    };
+
+    if let Some(ref neg) = neg_embeds {
+        MxArray::eval_arrays_with_context(&[&prompt_embeds, neg], "qwen_image_edit_encode")?;
+    } else {
+        MxArray::eval_arrays_with_context(&[&prompt_embeds], "qwen_image_edit_encode")?;
+    }
+    Ok((prompt_embeds, neg_embeds))
+}
+
+fn encode_reference_vae_latents(
+    vae: &AutoencoderKLQwenImage,
+    vae_images: &[DynamicImage],
+) -> Result<MxArray> {
+    let mut packed_refs = Vec::with_capacity(vae_images.len());
+    for img in vae_images {
+        let nhwc = image_to_vae_nhwc(img)?;
+        let latents = vae.encode(&nhwc)?;
+        let packed = pack_latents_nhwc(&latents)?;
+        MxArray::eval_arrays_with_context(&[&packed], "qwen_image_ref_vae_encode")?;
+        packed_refs.push(packed);
+    }
+
+    let image_latents = if packed_refs.len() == 1 {
+        packed_refs.remove(0)
+    } else {
+        let refs: Vec<&MxArray> = packed_refs.iter().collect();
+        MxArray::concatenate_many(refs, Some(1))?
+    };
+
+    MxArray::eval_arrays_with_context(&[&image_latents], "qwen_image_edit_vae_encode")?;
+    Ok(image_latents)
+}
+
+fn denoise_latents(
+    transformer: &QwenImageTransformer,
+    mut latents: MxArray,
+    image_latents: Option<&MxArray>,
+    prompt_embeds: &MxArray,
+    neg_prompt_embeds: Option<&MxArray>,
+    img_shapes: &[(usize, usize, usize)],
+    target_seq_len: usize,
+    scheduler: &FlowMatchEulerDiscreteScheduler,
+    true_cfg_scale: f32,
+) -> Result<MxArray> {
+    let timesteps = scheduler.timesteps();
+    let num_train_timesteps = scheduler.config().num_train_timesteps as f64;
+    let image_latents_bf16 = match image_latents {
+        Some(ref_lat) => {
+            if ref_lat.dtype()? == DType::BFloat16 {
+                Some(ref_lat.clone())
+            } else {
+                Some(ref_lat.astype(DType::BFloat16)?)
+            }
+        }
+        None => None,
+    };
+
+    // Hoist step-invariant text projections (`txt_norm` + `txt_in`) and 3D RoPE tables
+    // out of the denoising loop so they run once instead of per-step / per-CFG pass.
+    let pos_embeds_bf16;
+    let pos_embeds_in = if prompt_embeds.dtype()? == DType::BFloat16 {
+        prompt_embeds
+    } else {
+        pos_embeds_bf16 = prompt_embeds.astype(DType::BFloat16)?;
+        &pos_embeds_bf16
+    };
+    let pos_seq_len = usize::try_from(pos_embeds_in.shape_at(1)?).map_err(|_| {
+        Error::from_reason("QwenImagePipeline: prompt_embeds has invalid sequence length")
+    })?;
+    let pos_txt_proj = transformer.prepare_text(pos_embeds_in)?;
+    let pos_rope = transformer.compute_rope(img_shapes, pos_seq_len)?;
+
+    let neg_prepared = match neg_prompt_embeds {
+        Some(neg_embeds) => {
+            let neg_embeds_bf16;
+            let neg_embeds_in = if neg_embeds.dtype()? == DType::BFloat16 {
+                neg_embeds
+            } else {
+                neg_embeds_bf16 = neg_embeds.astype(DType::BFloat16)?;
+                &neg_embeds_bf16
+            };
+            let neg_seq_len = usize::try_from(neg_embeds_in.shape_at(1)?).map_err(|_| {
+                Error::from_reason(
+                    "QwenImagePipeline: neg_prompt_embeds has invalid sequence length",
+                )
+            })?;
+            let neg_txt_proj = transformer.prepare_text(neg_embeds_in)?;
+            let neg_rope = transformer.compute_rope(img_shapes, neg_seq_len)?;
+            Some((neg_txt_proj, neg_rope))
+        }
+        None => None,
+    };
+
+    if let Some((ref neg_txt_proj, _)) = neg_prepared {
+        MxArray::eval_arrays_with_context(
+            &[&pos_txt_proj, neg_txt_proj],
+            "qwen_image_prepare_text",
+        )?;
+    } else {
+        MxArray::eval_arrays_with_context(&[&pos_txt_proj], "qwen_image_prepare_text")?;
+    }
+
+    for (step_idx, &timestep) in timesteps.iter().enumerate() {
+        let t_sigma = (timestep / num_train_timesteps) as f32;
+        let latents_bf16 = if latents.dtype()? == DType::BFloat16 {
+            latents.clone()
+        } else {
+            latents.astype(DType::BFloat16)?
+        };
+
+        let model_input = match image_latents_bf16 {
+            Some(ref ref_bf16) => MxArray::concatenate(&latents_bf16, ref_bf16, 1)?,
+            None => latents_bf16,
+        };
+
+        // Precompute `img_in`, timestep embedding, all 60 blocks' AdaLN modulations, and
+        // `norm_out` scale/shift ONCE per step (shared across both conditional and CFG passes).
+        let step_ctx = transformer.prepare_step_context(&model_input, t_sigma)?;
+
+        let raw_cond =
+            transformer.forward_prepared(&step_ctx, &pos_txt_proj, &pos_rope, target_seq_len)?;
+        let cond_pred = if image_latents_bf16.is_some() {
+            raw_cond.slice_axis(1, 0, target_seq_len as i64)?
+        } else {
+            raw_cond
+        };
+
+        let noise_pred = if let Some((ref neg_txt_proj, ref neg_rope)) = neg_prepared {
+            let raw_neg =
+                transformer.forward_prepared(&step_ctx, neg_txt_proj, neg_rope, target_seq_len)?;
+            let neg_pred = if image_latents_bf16.is_some() {
+                raw_neg.slice_axis(1, 0, target_seq_len as i64)?
+            } else {
+                raw_neg
+            };
+            apply_cfg_norm_rescale(&cond_pred, &neg_pred, true_cfg_scale)?
+        } else {
+            cond_pred
+        };
+
+        latents = scheduler.step(&noise_pred, step_idx, &latents)?;
+        MxArray::eval_arrays_with_context(&[&latents], "qwen_image_denoise_step")?;
+    }
+
+    Ok(latents)
+}
+
+fn decode_latents_to_png(
+    vae: &AutoencoderKLQwenImage,
+    latents: &MxArray,
+    height: u32,
+    width: u32,
+) -> Result<Vec<u8>> {
+    let unpacked = unpack_latents_nhwc(latents, height as usize, width as usize)?;
+    let decoded = vae.decode(&unpacked)?;
+    vae_nhwc_to_png(&decoded)
+}
+
+impl QwenImagePipeline {
+    /// Load and validate a `QwenImagePipeline`.
+    ///
+    /// Even when `config.offload == true`, validates all checkpoint paths, loads the
+    /// tokenizer and JSON configs, and inspects GGUF headers (detecting Edit-2511's
+    /// `__index_timestep_zero__` sentinel) immediately at load time.
+    pub fn load(config: QwenImagePipelineConfig) -> Result<Self> {
+        ensure_file_exists(&config.transformer_path, "Transformer GGUF")?;
+        ensure_file_exists(&config.text_encoder_path, "Text encoder GGUF")?;
+        ensure_file_exists(&config.vae_path, "VAE safetensors")?;
+        ensure_dir_exists(&config.tokenizer_dir, "Tokenizer")?;
+        if let Some(ref mmproj) = config.mmproj_path {
+            ensure_file_exists(mmproj, "Vision projector (mmproj) GGUF")?;
+        }
+        if let Some(ref lora) = config.lora_path {
+            ensure_file_exists(lora, "LoRA safetensors")?;
+        }
+        if !config.lora_strength.is_finite() {
+            return Err(Error::new(
+                Status::InvalidArg,
+                format!(
+                    "QwenImagePipeline: lora_strength must be finite, got {}",
+                    config.lora_strength
+                ),
+            ));
+        }
+        if config.lora_path.is_some() && config.lora_strength <= 0.0 {
+            return Err(Error::new(
+                Status::InvalidArg,
+                format!(
+                    "QwenImagePipeline: lora_strength must be finite and > 0 when lora_path is set, got {}",
+                    config.lora_strength
+                ),
+            ));
+        }
+
+        let tokenizer = load_hf_tokenizer_from_dir(&config.tokenizer_dir)?;
+
+        let transformer_parent = config
+            .transformer_path
+            .parent()
+            .unwrap_or_else(|| Path::new("."));
+        let vae_parent = config.vae_path.parent().unwrap_or_else(|| Path::new("."));
+
+        let mut transformer_config = resolve_optional_config(
+            config.transformer_config_path.as_deref(),
+            &[
+                transformer_parent.join("transformer").join("config.json"),
+                transformer_parent.join("config.json"),
+            ],
+            |p| QwenImageTransformerConfig::from_json_file(p),
+            "Transformer config",
+        )?;
+
+        let vae_config = resolve_optional_config(
+            config.vae_config_path.as_deref(),
+            &[vae_parent.join("config.json")],
+            |p| QwenImageVaeConfig::from_json_file(p),
+            "VAE config",
+        )?
+        .unwrap_or_default();
+
+        let scheduler_config = resolve_optional_config(
+            config.scheduler_config_path.as_deref(),
+            &[
+                transformer_parent
+                    .join("scheduler")
+                    .join("scheduler_config.json"),
+                transformer_parent.join("scheduler_config.json"),
+            ],
+            |p| FlowMatchSchedulerConfig::from_json_file(p),
+            "Scheduler config",
+        )?
+        .unwrap_or_default();
+
+        // Validate GGUF headers immediately and detect `zero_cond_t` (`Edit-2511`).
+        let transformer_gguf = parse_gguf(&config.transformer_path)?;
+        let has_zero_cond_t = transformer_gguf
+            .tensors
+            .iter()
+            .any(|t| t.name == ZERO_COND_T_SENTINEL);
+        if let Some(ref mut cfg) = transformer_config
+            && has_zero_cond_t
+        {
+            cfg.zero_cond_t = true;
+        }
+        let is_edit_model =
+            has_zero_cond_t || transformer_config.as_ref().is_some_and(|c| c.zero_cond_t);
+
+        let _ = parse_gguf(&config.text_encoder_path)?;
+        if let Some(ref mmproj) = config.mmproj_path {
+            let _ = parse_gguf(mmproj)?;
+        }
+
+        let effective_transformer_config = transformer_config.clone().unwrap_or_else(|| {
+            let mut default_cfg = QwenImageTransformerConfig::default();
+            if let Some(inferred_layers) = infer_num_layers_from_gguf(&transformer_gguf) {
+                default_cfg.num_layers = inferred_layers;
+            }
+            if has_zero_cond_t {
+                default_cfg.zero_cond_t = true;
+            }
+            default_cfg
+        });
+
+        let (text_encoder, vae, transformer, lora) = if config.offload {
+            if let Some(ref lora_path) = config.lora_path {
+                let known_targets = known_lora_target_dims(&effective_transformer_config);
+                let matched = LoraCollection::validate_safetensors_metadata(
+                    lora_path,
+                    config.lora_strength,
+                    Some(&known_targets),
+                )?;
+                if matched == 0 {
+                    return Err(Error::new(
+                        Status::InvalidArg,
+                        "QwenImagePipeline: LoRA matched 0 transformer projections",
+                    ));
+                }
+                info!(
+                    "Validated LoRA metadata {} ({matched} matching projections) for offload mode",
+                    lora_path.display()
+                );
+            }
+            info!(
+                "Initialized QwenImagePipeline in sequential offload mode (edit={}, lora={}, lightning={})",
+                is_edit_model,
+                config.lora_path.is_some(),
+                config.lightning
+            );
+            (None, None, None, None)
+        } else {
+            info!(
+                "Loading QwenImagePipeline resident models (edit={}, lora={}, lightning={})",
+                is_edit_model,
+                config.lora_path.is_some(),
+                config.lightning
+            );
+            let encoder = Qwen2_5VlEncoder::from_gguf(
+                &config.text_encoder_path,
+                config.mmproj_path.as_deref(),
+            )?;
+            let vae =
+                AutoencoderKLQwenImage::from_safetensors(&config.vae_path, vae_config.clone())?;
+            let lora = if let Some(ref lora_path) = config.lora_path {
+                let known_targets = known_lora_target_dims(&effective_transformer_config);
+                let collection = LoraCollection::from_safetensors_validated(
+                    lora_path,
+                    config.lora_strength,
+                    DType::BFloat16,
+                    Some(&known_targets),
+                )?;
+                Some(collection)
+            } else {
+                None
+            };
+            let transformer = QwenImageTransformer::from_gguf_with_lora(
+                &config.transformer_path,
+                transformer_config.clone(),
+                lora.as_ref(),
+            )?;
+            (Some(encoder), Some(vae), Some(transformer), lora)
+        };
+
+        Ok(Self {
+            config,
+            vae_config,
+            scheduler_config,
+            transformer_config,
+            effective_transformer_config,
+            is_edit_model,
+            tokenizer,
+            text_encoder,
+            vae,
+            transformer,
+            lora,
+        })
+    }
+
+    /// Whether the loaded transformer checkpoint is an Edit-2511 model (`zero_cond_t = true`).
+    pub fn is_edit_model(&self) -> bool {
+        self.is_edit_model
+    }
+
+    /// Whether a LoRA adapter is configured for this pipeline.
+    pub fn has_lora(&self) -> bool {
+        self.config.lora_path.is_some() || self.lora.is_some()
+    }
+
+    /// Whether Lightning scheduler mode is enabled.
+    pub fn is_lightning(&self) -> bool {
+        self.config.lightning
+    }
+
+    /// Borrow the pipeline configuration.
+    pub fn config(&self) -> &QwenImagePipelineConfig {
+        &self.config
+    }
+
+    fn build_scheduler(
+        &self,
+        steps: u32,
+        target_seq_len: usize,
+    ) -> FlowMatchEulerDiscreteScheduler {
+        let cfg = if self.config.lightning {
+            FlowMatchSchedulerConfig::lightning()
+        } else {
+            self.scheduler_config.clone()
+        };
+        let mut scheduler = FlowMatchEulerDiscreteScheduler::new(cfg);
+        scheduler.set_timesteps(steps as usize, target_seq_len);
+        scheduler
+    }
+
+    fn sample_initial_latents(&self, height: u32, width: u32, seed: u64) -> Result<MxArray> {
+        let h_lat = (2 * (height / 16)) as i64;
+        let w_lat = (2 * (width / 16)) as i64;
+        let z_dim = i64::from(self.vae_config.z_dim);
+        MxArray::seed(seed);
+        let noise_nhwc =
+            MxArray::random_normal(&[1, h_lat, w_lat, z_dim], 0.0, 1.0, Some(DType::Float32))?;
+        pack_latents_nhwc(&noise_nhwc)
+    }
+
+    /// Lazily load `AutoencoderKLQwenImage` on first use and keep it resident (~242 MB)
+    /// even in `offload` mode to eliminate repeated VAE reloads across encode/decode stages.
+    fn ensure_vae(&mut self) -> Result<&AutoencoderKLQwenImage> {
+        if self.vae.is_none() {
+            let vae = AutoencoderKLQwenImage::from_safetensors(
+                &self.config.vae_path,
+                self.vae_config.clone(),
+            )?;
+            self.vae = Some(vae);
+        }
+        self.vae
+            .as_ref()
+            .ok_or_else(|| Error::from_reason("QwenImagePipeline: VAE is not loaded"))
+    }
+
+    fn load_offloaded_transformer(&self) -> Result<QwenImageTransformer> {
+        let lora = if let Some(ref lora_path) = self.config.lora_path {
+            let known_targets = known_lora_target_dims(&self.effective_transformer_config);
+            let collection = LoraCollection::from_safetensors_validated(
+                lora_path,
+                self.config.lora_strength,
+                DType::BFloat16,
+                Some(&known_targets),
+            )?;
+            Some(collection)
+        } else {
+            None
+        };
+        QwenImageTransformer::from_gguf_with_lora(
+            &self.config.transformer_path,
+            self.transformer_config.clone(),
+            lora.as_ref(),
+        )
+    }
+
+    /// Run text-to-image generation (`Qwen-Image-2512`).
+    pub fn generate(&mut self, params: QwenImageGenerateParams) -> Result<QwenImageOutput> {
+        validate_generate_params(&params)?;
+
+        let seed = params
+            .seed
+            .unwrap_or_else(|| rand::rng().random::<u64>() & JS_SAFE_SEED_MASK);
+        let do_true_cfg = params.true_cfg_scale > 1.0 && params.negative_prompt.is_some();
+        let neg_prompt = if do_true_cfg {
+            params.negative_prompt.as_deref()
+        } else {
+            None
+        };
+
+        // Stage 1: Qwen2.5-VL text encoding
+        let encode_start = Instant::now();
+        let (prompt_embeds, neg_prompt_embeds) = if self.config.offload {
+            let encoder = Qwen2_5VlEncoder::from_gguf(&self.config.text_encoder_path, None)?;
+            let encoded =
+                encode_t2i_prompts(&encoder, &self.tokenizer, &params.prompt, neg_prompt)?;
+            drop(encoder);
+            synchronize_and_clear_cache();
+            encoded
+        } else {
+            let encoder = self.text_encoder.as_ref().ok_or_else(|| {
+                Error::from_reason("QwenImagePipeline: text encoder is not loaded")
+            })?;
+            encode_t2i_prompts(encoder, &self.tokenizer, &params.prompt, neg_prompt)?
+        };
+        let encode_ms = encode_start.elapsed().as_secs_f64() * 1000.0;
+
+        // Stage 2: Flow-matching MMDiT denoising
+        let denoise_start = Instant::now();
+        let target_h_patches = (params.height / 16) as usize;
+        let target_w_patches = (params.width / 16) as usize;
+        let target_seq_len = target_h_patches * target_w_patches;
+        let img_shapes = [(1usize, target_h_patches, target_w_patches)];
+
+        let init_latents = self.sample_initial_latents(params.height, params.width, seed)?;
+        let scheduler = self.build_scheduler(params.steps, target_seq_len);
+
+        let latents = if self.config.offload {
+            let transformer = self.load_offloaded_transformer()?;
+            let out = denoise_latents(
+                &transformer,
+                init_latents,
+                None,
+                &prompt_embeds,
+                neg_prompt_embeds.as_ref(),
+                &img_shapes,
+                target_seq_len,
+                &scheduler,
+                params.true_cfg_scale,
+            )?;
+            drop(transformer);
+            drop(prompt_embeds);
+            drop(neg_prompt_embeds);
+            synchronize_and_clear_cache();
+            out
+        } else {
+            let transformer = self.transformer.as_ref().ok_or_else(|| {
+                Error::from_reason("QwenImagePipeline: transformer is not loaded")
+            })?;
+            let out = denoise_latents(
+                transformer,
+                init_latents,
+                None,
+                &prompt_embeds,
+                neg_prompt_embeds.as_ref(),
+                &img_shapes,
+                target_seq_len,
+                &scheduler,
+                params.true_cfg_scale,
+            )?;
+            drop(prompt_embeds);
+            drop(neg_prompt_embeds);
+            out
+        };
+        let denoise_ms = denoise_start.elapsed().as_secs_f64() * 1000.0;
+
+        // Stage 3: VAE decode + PNG encode (keep 242 MB VAE resident even in offload mode)
+        let decode_start = Instant::now();
+        let vae = self.ensure_vae()?;
+        let png = decode_latents_to_png(vae, &latents, params.height, params.width)?;
+        drop(latents);
+        if self.config.offload {
+            synchronize_and_clear_cache();
+        } else {
+            clear_cache();
+        }
+        let decode_ms = decode_start.elapsed().as_secs_f64() * 1000.0;
+
+        Ok(QwenImageOutput {
+            png,
+            width: params.width,
+            height: params.height,
+            seed,
+            steps: params.steps,
+            encode_ms,
+            denoise_ms,
+            decode_ms,
+        })
+    }
+
+    /// Run multi-image editing (`Qwen-Image-Edit-2511`).
+    pub fn edit(&mut self, params: QwenImageEditParams) -> Result<QwenImageOutput> {
+        validate_edit_params(&params)?;
+
+        let mmproj_path = self.config.mmproj_path.clone().ok_or_else(|| {
+            Error::new(
+                Status::InvalidArg,
+                "QwenImagePipeline::edit requires mmproj_path (Qwen2.5-VL vision projector GGUF)",
+            )
+        })?;
+
+        let encode_start = Instant::now();
+        let ref_image_area = f64::from(params.ref_image_area.unwrap_or(1024 * 1024));
+
+        // Stream-decode and resize each input image one at a time under strict vision limits
+        // ({JPEG, PNG, GIF, WebP}, <= 32 MiB, <= 32 MP per image, <= 128 MP cumulative) so
+        // full-resolution DynamicImages are never held concurrently in memory.
+        let mut vlm_images = Vec::with_capacity(params.images.len());
+        let mut vae_images = Vec::with_capacity(params.images.len());
+        let mut ref_img_shapes = Vec::with_capacity(params.images.len());
+        let mut base_img_prompt = String::new();
+        let mut total_decoded_pixels: u64 = 0;
+        let mut last_dims: Option<(u32, u32)> = None;
+
+        for (idx, bytes) in params.images.iter().enumerate() {
+            let img = validate_and_decode_image_bytes_slice(bytes).map_err(|e| {
+                Error::new(
+                    Status::InvalidArg,
+                    format!("{} (QwenImagePipeline::edit: input image {idx})", e.reason),
+                )
+            })?;
+            let (w, h) = img.dimensions();
+            if w == 0 || h == 0 {
+                return Err(Error::new(
+                    Status::InvalidArg,
+                    format!(
+                        "QwenImagePipeline::edit: input image {idx} has zero dimension ({w}x{h})"
+                    ),
+                ));
+            }
+            let img_pixels = u64::from(w).checked_mul(u64::from(h)).ok_or_else(|| {
+                Error::new(
+                    Status::InvalidArg,
+                    format!(
+                        "QwenImagePipeline::edit: input image {idx} pixel count overflow ({w}x{h})"
+                    ),
+                )
+            })?;
+            total_decoded_pixels = total_decoded_pixels
+                .checked_add(img_pixels)
+                .filter(|&sum| sum <= MAX_TOTAL_DECODED_PIXELS)
+                .ok_or_else(|| {
+                    Error::new(
+                        Status::InvalidArg,
+                        format!(
+                            "QwenImagePipeline::edit: cumulative decoded pixels exceed max {MAX_TOTAL_DECODED_PIXELS} px"
+                        ),
+                    )
+                })?;
+
+            // Cap per-axis dimensions and aspect ratio before resizing so
+            // extreme strips (e.g. 16_000_000 x 1) cannot blow up separable
+            // filter intermediates or violate Qwen2.5-VL's 200:1 aspect cap.
+            const MAX_SOURCE_IMAGE_DIM: u32 = 16_384;
+            let (max_dim, min_dim) = if w >= h { (w, h) } else { (h, w) };
+            if max_dim > MAX_SOURCE_IMAGE_DIM || u64::from(max_dim) > u64::from(min_dim) * 200 {
+                return Err(Error::new(
+                    Status::InvalidArg,
+                    format!(
+                        "QwenImagePipeline::edit: input image {idx} dimensions ({w}x{h}) exceed max axis {MAX_SOURCE_IMAGE_DIM} or 200:1 aspect ratio"
+                    ),
+                ));
+            }
+            last_dims = Some((w, h));
+            let ratio = (w as f64) / (h as f64);
+
+            let (cond_w, cond_h) = calculate_dimensions(CONDITION_IMAGE_AREA, ratio);
+            vlm_images.push(img.resize_exact(cond_w, cond_h, FilterType::CatmullRom));
+
+            let (vae_w, vae_h) = calculate_dimensions(ref_image_area, ratio);
+            vae_images.push(img.resize_exact(vae_w, vae_h, FilterType::CatmullRom));
+            ref_img_shapes.push((1usize, (vae_h / 16) as usize, (vae_w / 16) as usize));
+
+            base_img_prompt.push_str(&format!(
+                "Picture {}: <|vision_start|><|image_pad|><|vision_end|>",
+                idx + 1
+            ));
+
+            drop(img);
+        }
+
+        // Compute output dimensions from explicit params or last input image's aspect ratio,
+        // rounded down to a multiple of 16 (>= 16), then validate against bounds before running models.
+        let (last_w, last_h) =
+            last_dims.ok_or_else(|| Error::from_reason("Decoded image list unexpectedly empty"))?;
+        let (calc_w, calc_h) =
+            calculate_dimensions(VAE_IMAGE_AREA, (last_w as f64) / (last_h as f64));
+        let width = (params.width.unwrap_or(calc_w) / 16 * 16).max(MIN_IMAGE_DIM);
+        let height = (params.height.unwrap_or(calc_h) / 16 * 16).max(MIN_IMAGE_DIM);
+        validate_output_dimensions(width, height, true)?;
+
+        let target_h_patches = (height / 16) as usize;
+        let target_w_patches = (width / 16) as usize;
+        let target_seq_len = target_h_patches
+            .checked_mul(target_w_patches)
+            .ok_or_else(|| {
+                Error::new(
+                    Status::InvalidArg,
+                    "QwenImagePipeline::edit: target image token count overflow",
+                )
+            })?;
+
+        let total_img_tokens = ref_img_shapes
+            .iter()
+            .try_fold(target_seq_len, |acc, &(_, ref_h_patches, ref_w_patches)| {
+                ref_h_patches
+                    .checked_mul(ref_w_patches)
+                    .and_then(|n| acc.checked_add(n))
+            })
+            .ok_or_else(|| {
+                Error::new(
+                    Status::InvalidArg,
+                    "QwenImagePipeline::edit: total denoiser image token count overflow",
+                )
+            })?;
+        if total_img_tokens > MAX_DENOISER_IMAGE_TOKENS {
+            return Err(Error::new(
+                Status::InvalidArg,
+                format!(
+                    "QwenImagePipeline::edit: total denoiser image tokens ({total_img_tokens}) exceeds max {MAX_DENOISER_IMAGE_TOKENS}"
+                ),
+            ));
+        }
+
+        let mut img_shapes = Vec::with_capacity(ref_img_shapes.len() + 1);
+        img_shapes.push((1usize, target_h_patches, target_w_patches));
+        img_shapes.extend(ref_img_shapes);
+
+        let seed = params
+            .seed
+            .unwrap_or_else(|| rand::rng().random::<u64>() & JS_SAFE_SEED_MASK);
+        let do_true_cfg = params.true_cfg_scale > 1.0 && params.negative_prompt.is_some();
+        let neg_prompt = if do_true_cfg {
+            params.negative_prompt.as_deref()
+        } else {
+            None
+        };
+
+        // Stage 1a: VAE encode reference images -> packed `image_latents`
+        // (keep 242 MB VAE resident even in offload mode)
+        let image_latents = {
+            let vae = self.ensure_vae()?;
+            encode_reference_vae_latents(vae, &vae_images)?
+        };
+        drop(vae_images);
+        if self.config.offload {
+            synchronize_and_clear_cache();
+        }
+
+        // Stage 1b: Qwen2.5-VL multimodal prompt encoding
+        let (prompt_embeds, neg_prompt_embeds) = if self.config.offload {
+            let encoder = Qwen2_5VlEncoder::from_gguf(
+                &self.config.text_encoder_path,
+                Some(mmproj_path.as_path()),
+            )?;
+            let encoded = encode_edit_prompts(
+                &encoder,
+                &self.tokenizer,
+                &vlm_images,
+                &base_img_prompt,
+                &params.prompt,
+                neg_prompt,
+            )?;
+            drop(encoder);
+            synchronize_and_clear_cache();
+            encoded
+        } else {
+            let encoder = self.text_encoder.as_ref().ok_or_else(|| {
+                Error::from_reason("QwenImagePipeline: text encoder is not loaded")
+            })?;
+            encode_edit_prompts(
+                encoder,
+                &self.tokenizer,
+                &vlm_images,
+                &base_img_prompt,
+                &params.prompt,
+                neg_prompt,
+            )?
+        };
+        drop(vlm_images);
+        let encode_ms = encode_start.elapsed().as_secs_f64() * 1000.0;
+
+        // Stage 2: Flow-matching MMDiT denoising over [target_latents, image_latents]
+        let denoise_start = Instant::now();
+        let init_latents = self.sample_initial_latents(height, width, seed)?;
+        let scheduler = self.build_scheduler(params.steps, target_seq_len);
+
+        let latents = if self.config.offload {
+            let transformer = self.load_offloaded_transformer()?;
+            let out = denoise_latents(
+                &transformer,
+                init_latents,
+                Some(&image_latents),
+                &prompt_embeds,
+                neg_prompt_embeds.as_ref(),
+                &img_shapes,
+                target_seq_len,
+                &scheduler,
+                params.true_cfg_scale,
+            )?;
+            drop(transformer);
+            drop(image_latents);
+            drop(prompt_embeds);
+            drop(neg_prompt_embeds);
+            synchronize_and_clear_cache();
+            out
+        } else {
+            let transformer = self.transformer.as_ref().ok_or_else(|| {
+                Error::from_reason("QwenImagePipeline: transformer is not loaded")
+            })?;
+            let out = denoise_latents(
+                transformer,
+                init_latents,
+                Some(&image_latents),
+                &prompt_embeds,
+                neg_prompt_embeds.as_ref(),
+                &img_shapes,
+                target_seq_len,
+                &scheduler,
+                params.true_cfg_scale,
+            )?;
+            drop(image_latents);
+            drop(prompt_embeds);
+            drop(neg_prompt_embeds);
+            out
+        };
+        let denoise_ms = denoise_start.elapsed().as_secs_f64() * 1000.0;
+
+        // Stage 3: VAE decode target latents + PNG encode (keep 242 MB VAE resident even in offload mode)
+        let decode_start = Instant::now();
+        let vae = self.ensure_vae()?;
+        let png = decode_latents_to_png(vae, &latents, height, width)?;
+        drop(latents);
+        if self.config.offload {
+            synchronize_and_clear_cache();
+        } else {
+            clear_cache();
+        }
+        let decode_ms = decode_start.elapsed().as_secs_f64() * 1000.0;
+
+        Ok(QwenImageOutput {
+            png,
+            width,
+            height,
+            seed,
+            steps: params.steps,
+            encode_ms,
+            denoise_ms,
+            decode_ms,
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use image::Rgb;
+
+    #[test]
+    fn test_calculate_dimensions() {
+        assert_eq!(calculate_dimensions(VAE_IMAGE_AREA, 1.0), (1024, 1024));
+        assert_eq!(calculate_dimensions(CONDITION_IMAGE_AREA, 1.0), (384, 384));
+        assert_eq!(
+            calculate_dimensions(VAE_IMAGE_AREA, 16.0 / 9.0),
+            (1376, 768)
+        );
+        // Very extreme aspect ratio still clamps each axis to >= 32 and multiple of 32.
+        let (w, h) = calculate_dimensions(CONDITION_IMAGE_AREA, 1000.0);
+        assert!(w >= 32 && w % 32 == 0);
+        assert_eq!(h, 32);
+    }
+
+    #[test]
+    fn test_image_vae_png_roundtrip() {
+        let mut src = RgbImage::new(32, 16);
+        for (x, y, px) in src.enumerate_pixels_mut() {
+            *px = Rgb([(x * 8) as u8, (y * 16) as u8, ((x + y) * 5) as u8]);
+        }
+        let dyn_img = DynamicImage::ImageRgb8(src.clone());
+        let nhwc = image_to_vae_nhwc(&dyn_img).unwrap();
+        assert_eq!(nhwc.shape().unwrap().as_ref(), &[1, 16, 32, 3]);
+
+        let png = vae_nhwc_to_png(&nhwc).unwrap();
+        let decoded = image::load_from_memory(&png).unwrap().to_rgb8();
+        assert_eq!(decoded.dimensions(), (32, 16));
+        for (a, b) in src.as_raw().iter().zip(decoded.as_raw().iter()) {
+            assert!(
+                a.abs_diff(*b) <= 1,
+                "RGB roundtrip drift > 1: orig={a}, got={b}"
+            );
+        }
+    }
+
+    #[test]
+    fn test_cfg_norm_rescale_preserves_cond_l2_norm() {
+        let cond =
+            MxArray::from_float32(&[3.0, 4.0, 0.0, 0.0, 0.0, 5.0, 12.0, 0.0], &[1, 2, 4]).unwrap();
+        let neg =
+            MxArray::from_float32(&[1.0, 1.0, 1.0, 1.0, -1.0, 2.0, 3.0, 4.0], &[1, 2, 4]).unwrap();
+
+        let rescaled = apply_cfg_norm_rescale(&cond, &neg, 4.0).unwrap();
+        assert_eq!(rescaled.shape().unwrap().as_ref(), &[1, 2, 4]);
+        let vals = rescaled.to_float32_vec().unwrap();
+
+        // Token 0 cond norm = 5.0; token 1 cond norm = 13.0.
+        let n0: f32 = vals[0..4].iter().map(|v| v * v).sum::<f32>().sqrt();
+        let n1: f32 = vals[4..8].iter().map(|v| v * v).sum::<f32>().sqrt();
+        assert!((n0 - 5.0).abs() < 1e-4, "token 0 norm mismatch: {n0}");
+        assert!((n1 - 13.0).abs() < 1e-4, "token 1 norm mismatch: {n1}");
+    }
+
+    #[test]
+    fn test_template_prefix_drop_counts_if_tokenizer_present() {
+        let tok_dir = Path::new(r"D:\mlx-node\models\qwen-image-shared\processor");
+        if !tok_dir.is_dir() {
+            return;
+        }
+        let tokenizer = load_hf_tokenizer_from_dir(tok_dir).unwrap();
+
+        let t2i_prefix = T2I_PROMPT_TEMPLATE.split("{}").next().unwrap();
+        let t2i_ids = tokenize_formatted(&tokenizer, t2i_prefix, None).unwrap();
+        assert_eq!(t2i_ids.len(), T2I_DROP_PREFIX);
+        assert_eq!(t2i_ids[0], 151_644); // <|im_start|>
+
+        let edit_prefix = EDIT_PROMPT_TEMPLATE.split("{}").next().unwrap();
+        let edit_ids = tokenize_formatted(&tokenizer, edit_prefix, None).unwrap();
+        assert_eq!(edit_ids.len(), EDIT_DROP_PREFIX);
+        assert_eq!(edit_ids[0], 151_644); // <|im_start|>
+    }
+}

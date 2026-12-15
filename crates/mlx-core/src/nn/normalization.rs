@@ -28,6 +28,17 @@ pub fn rms_norm_scaled(x: &MxArray, weight: &MxArray, eps: f32) -> Result<MxArra
     MxArray::from_handle(handle, "rms_norm_scaled")
 }
 
+/// Layer normalization without learnable affine parameters (`weight=None`, `bias=None`).
+///
+/// Uses the fused `mlx_fast_layer_norm` kernel with nullptr weight and bias
+/// (the C++ side maps nullptr → `std::nullopt`), avoiding weight/bias allocations.
+pub fn layer_norm_no_affine(x: &MxArray, eps: f32) -> Result<MxArray> {
+    let handle = unsafe {
+        sys::mlx_fast_layer_norm(x.handle.0, std::ptr::null_mut(), std::ptr::null_mut(), eps)
+    };
+    MxArray::from_handle(handle, "layer_norm_no_affine")
+}
+
 #[derive(Clone, Copy, Default)]
 enum RmsNormOutputPolicy {
     #[default]
@@ -571,5 +582,59 @@ impl GroupedRMSNorm {
         }
         self.weight = weight.astype(crate::array::DType::Float32)?;
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_layer_norm_no_affine_matches_formula() {
+        let eps = 1e-6_f32;
+        let shape = [2i64, 3, 5];
+        let last_dim = shape[2] as usize;
+        let data: Vec<f32> = (0..(2 * 3 * 5))
+            .map(|i| {
+                let x = i as f32;
+                (x * 0.37 - 4.2) + (x * 0.73).sin() * 2.5
+            })
+            .collect();
+
+        let x = MxArray::from_float32(&data, &shape).unwrap();
+        let out = layer_norm_no_affine(&x, eps).unwrap();
+        assert_eq!(out.shape().unwrap().as_ref(), &shape);
+
+        let actual = out.to_float32_vec().unwrap();
+        assert_eq!(actual.len(), data.len());
+
+        for (row_idx, (in_row, out_row)) in data
+            .chunks_exact(last_dim)
+            .zip(actual.chunks_exact(last_dim))
+            .enumerate()
+        {
+            let mean = in_row.iter().map(|&v| f64::from(v)).sum::<f64>() / (last_dim as f64);
+            let var = in_row
+                .iter()
+                .map(|&v| {
+                    let d = f64::from(v) - mean;
+                    d * d
+                })
+                .sum::<f64>()
+                / (last_dim as f64);
+            let inv_std = 1.0 / (var + f64::from(eps)).sqrt();
+
+            for (col_idx, (&v, &got)) in in_row.iter().zip(out_row.iter()).enumerate() {
+                let expected = ((f64::from(v) - mean) * inv_std) as f32;
+                assert!(
+                    (got - expected).abs() < 1e-5,
+                    "row {} col {}: got {} vs expected {}",
+                    row_idx,
+                    col_idx,
+                    got,
+                    expected
+                );
+            }
+        }
     }
 }

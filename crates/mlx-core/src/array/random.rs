@@ -55,3 +55,12 @@ impl MxArray {
         MxArray::from_handle(handle, "categorical")
     }
 }
+
+impl MxArray {
+    /// Seed MLX's global PRNG.
+    pub fn seed(seed: u64) {
+        unsafe {
+            sys::mlx_seed(seed);
+        }
+    }
+}

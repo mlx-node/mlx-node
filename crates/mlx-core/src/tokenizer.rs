@@ -113,6 +113,272 @@ fn encode_literal_text_inner(tokenizer: &Tokenizer, text: &str) -> Result<Vec<u3
         .to_vec())
 }
 
+/// Qwen2 / Qwen2.5-VL GPT-2 regex pre-tokenization pattern (matches HuggingFace
+/// `Qwen2Tokenizer` `tokenizer.json` verbatim).
+const QWEN2_PRETOKENIZE_REGEX: &str = r"(?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\r\n\p{L}\p{N}]?\p{L}+|\p{N}| ?[^\s\p{L}\p{N}]+[\r\n]*|\s*[\r\n]+|\s+(?!\S)|\s+";
+
+fn extract_hf_token_content(val: &serde_json::Value) -> Option<String> {
+    match val {
+        serde_json::Value::String(s) if !s.is_empty() => Some(s.clone()),
+        serde_json::Value::Object(map) => map
+            .get("content")
+            .and_then(serde_json::Value::as_str)
+            .filter(|s| !s.is_empty())
+            .map(ToString::to_string),
+        _ => None,
+    }
+}
+
+fn collect_hf_special_token_contents(
+    cfg: &serde_json::Value,
+    special_contents: &mut std::collections::HashSet<String>,
+) {
+    if let Some(arr) = cfg
+        .get("additional_special_tokens")
+        .and_then(serde_json::Value::as_array)
+    {
+        for item in arr {
+            if let Some(content) = extract_hf_token_content(item) {
+                special_contents.insert(content);
+            }
+        }
+    }
+    for key in ["eos_token", "bos_token", "pad_token", "unk_token"] {
+        if let Some(val) = cfg.get(key)
+            && let Some(content) = extract_hf_token_content(val)
+        {
+            special_contents.insert(content);
+        }
+    }
+}
+
+/// Load a HuggingFace tokenizer from `dir`.
+///
+/// Prefers `tokenizer.json` when present. Otherwise falls back to assembling a
+/// Qwen2-compatible byte-level BPE tokenizer from `vocab.json` + `merges.txt`
+/// plus optional `tokenizer_config.json`, `special_tokens_map.json`, and
+/// `added_tokens.json`, matching `Qwen2Tokenizer` (`NFC` normalizer, Qwen2
+/// regex `Split` + `ByteLevel(false, false, false)` pre-tokenizer, `ByteLevel`
+/// post-processor/decoder, and registered added/special tokens).
+pub fn load_hf_tokenizer_from_dir(dir: &Path) -> Result<Tokenizer> {
+    let tokenizer_json = dir.join("tokenizer.json");
+    if tokenizer_json.is_file() {
+        return Tokenizer::from_file(&tokenizer_json).map_err(|e| {
+            Error::from_reason(format!(
+                "Failed to load tokenizer from {}: {e}",
+                tokenizer_json.display()
+            ))
+        });
+    }
+    load_hf_bpe_tokenizer_from_vocab_merges_inner(dir)
+}
+
+#[cfg(feature = "test-hooks")]
+#[doc(hidden)]
+pub fn load_hf_bpe_tokenizer_from_vocab_merges(dir: &Path) -> Result<Tokenizer> {
+    load_hf_bpe_tokenizer_from_vocab_merges_inner(dir)
+}
+
+fn load_hf_bpe_tokenizer_from_vocab_merges_inner(dir: &Path) -> Result<Tokenizer> {
+    use std::collections::{BTreeMap, HashSet};
+    use tokenizers::models::bpe::BPE;
+    use tokenizers::normalizers::unicode::NFC;
+    use tokenizers::pre_tokenizers::{
+        PreTokenizerWrapper,
+        byte_level::ByteLevel,
+        sequence::Sequence,
+        split::{Split, SplitPattern},
+    };
+    use tokenizers::{AddedToken, NormalizerWrapper, PostProcessorWrapper, SplitDelimiterBehavior};
+
+    let vocab_path = dir.join("vocab.json");
+    let merges_path = dir.join("merges.txt");
+    if !vocab_path.is_file() || !merges_path.is_file() {
+        return Err(Error::from_reason(format!(
+            "Tokenizer directory {} is missing tokenizer.json and does not contain both vocab.json and merges.txt",
+            dir.display()
+        )));
+    }
+
+    let mut add_prefix_space = false;
+    let mut unk_token: Option<String> = None;
+    let mut special_contents: HashSet<String> = HashSet::new();
+    let mut added_by_id: BTreeMap<u32, AddedToken> = BTreeMap::new();
+
+    let special_map_path = dir.join("special_tokens_map.json");
+    if special_map_path.is_file() {
+        let raw = std::fs::read_to_string(&special_map_path).map_err(|e| {
+            Error::from_reason(format!(
+                "Failed to read {}: {e}",
+                special_map_path.display()
+            ))
+        })?;
+        let map_json: serde_json::Value = serde_json::from_str(&raw).map_err(|e| {
+            Error::from_reason(format!(
+                "Failed to parse {}: {e}",
+                special_map_path.display()
+            ))
+        })?;
+        collect_hf_special_token_contents(&map_json, &mut special_contents);
+    }
+
+    let config_path = dir.join("tokenizer_config.json");
+    if config_path.is_file() {
+        let raw = std::fs::read_to_string(&config_path).map_err(|e| {
+            Error::from_reason(format!("Failed to read {}: {e}", config_path.display()))
+        })?;
+        let cfg: serde_json::Value = serde_json::from_str(&raw).map_err(|e| {
+            Error::from_reason(format!("Failed to parse {}: {e}", config_path.display()))
+        })?;
+        if let Some(v) = cfg
+            .get("add_prefix_space")
+            .and_then(serde_json::Value::as_bool)
+        {
+            add_prefix_space = v;
+        }
+        unk_token = cfg.get("unk_token").and_then(extract_hf_token_content);
+        collect_hf_special_token_contents(&cfg, &mut special_contents);
+
+        if let Some(decoder_map) = cfg
+            .get("added_tokens_decoder")
+            .and_then(serde_json::Value::as_object)
+        {
+            for (id_str, entry) in decoder_map {
+                let id: u32 = id_str.parse().map_err(|e| {
+                    Error::from_reason(format!(
+                        "Invalid added_tokens_decoder key '{id_str}' in {}: {e}",
+                        config_path.display()
+                    ))
+                })?;
+                let Some(content) = entry.get("content").and_then(serde_json::Value::as_str) else {
+                    continue;
+                };
+                let special = entry
+                    .get("special")
+                    .and_then(serde_json::Value::as_bool)
+                    .unwrap_or_else(|| special_contents.contains(content));
+                let single_word = entry
+                    .get("single_word")
+                    .and_then(serde_json::Value::as_bool)
+                    .unwrap_or(false);
+                let lstrip = entry
+                    .get("lstrip")
+                    .and_then(serde_json::Value::as_bool)
+                    .unwrap_or(false);
+                let rstrip = entry
+                    .get("rstrip")
+                    .and_then(serde_json::Value::as_bool)
+                    .unwrap_or(false);
+                let normalized = entry
+                    .get("normalized")
+                    .and_then(serde_json::Value::as_bool)
+                    .unwrap_or(false);
+                added_by_id.insert(
+                    id,
+                    AddedToken::from(content, special)
+                        .single_word(single_word)
+                        .lstrip(lstrip)
+                        .rstrip(rstrip)
+                        .normalized(normalized),
+                );
+            }
+        }
+    }
+
+    let added_tokens_path = dir.join("added_tokens.json");
+    if added_tokens_path.is_file() {
+        let raw = std::fs::read_to_string(&added_tokens_path).map_err(|e| {
+            Error::from_reason(format!(
+                "Failed to read {}: {e}",
+                added_tokens_path.display()
+            ))
+        })?;
+        let added_map: serde_json::Map<String, serde_json::Value> = serde_json::from_str(&raw)
+            .map_err(|e| {
+                Error::from_reason(format!(
+                    "Failed to parse {}: {e}",
+                    added_tokens_path.display()
+                ))
+            })?;
+        for (content, id_val) in added_map {
+            let Some(id) = id_val.as_u64().and_then(|v| u32::try_from(v).ok()) else {
+                continue;
+            };
+            added_by_id.entry(id).or_insert_with(|| {
+                let special = special_contents.contains(&content);
+                AddedToken::from(content, special).normalized(false)
+            });
+        }
+    }
+
+    let vocab_str = vocab_path.to_str().ok_or_else(|| {
+        Error::from_reason(format!("Non-UTF-8 vocab path: {}", vocab_path.display()))
+    })?;
+    let merges_str = merges_path.to_str().ok_or_else(|| {
+        Error::from_reason(format!("Non-UTF-8 merges path: {}", merges_path.display()))
+    })?;
+    let mut bpe_builder = BPE::from_file(vocab_str, merges_str)
+        .continuing_subword_prefix(String::new())
+        .end_of_word_suffix(String::new())
+        .fuse_unk(false)
+        .byte_fallback(false)
+        .ignore_merges(false);
+    if let Some(unk) = unk_token {
+        bpe_builder = bpe_builder.unk_token(unk);
+    }
+    let bpe = bpe_builder.build().map_err(|e| {
+        Error::from_reason(format!(
+            "Failed to build BPE model from {} and {}: {e}",
+            vocab_path.display(),
+            merges_path.display()
+        ))
+    })?;
+
+    let mut tokenizer = Tokenizer::new(bpe);
+    tokenizer
+        .with_normalizer(Some(NormalizerWrapper::NFC(NFC)))
+        .map_err(|e| Error::from_reason(format!("Failed to set NFC normalizer: {e}")))?;
+
+    let split = Split::new(
+        SplitPattern::Regex(QWEN2_PRETOKENIZE_REGEX.to_string()),
+        SplitDelimiterBehavior::Isolated,
+        false,
+    )
+    .map_err(|e| {
+        Error::from_reason(format!(
+            "Failed to compile Qwen2 split pre-tokenizer regex: {e}"
+        ))
+    })?;
+    let byte_level = ByteLevel::new(add_prefix_space, false, false);
+    tokenizer.with_pre_tokenizer(Some(PreTokenizerWrapper::Sequence(Sequence::new(vec![
+        PreTokenizerWrapper::Split(split),
+        PreTokenizerWrapper::ByteLevel(byte_level),
+    ]))));
+    tokenizer.with_post_processor(Some(PostProcessorWrapper::ByteLevel(byte_level)));
+    tokenizer.with_decoder(Some(byte_level));
+
+    if !added_by_id.is_empty() {
+        let expected: Vec<(u32, String)> = added_by_id
+            .iter()
+            .map(|(&id, tok)| (id, tok.content.clone()))
+            .collect();
+        tokenizer
+            .add_tokens(added_by_id.into_values())
+            .map_err(|e| Error::from_reason(format!("Failed to add tokens: {e}")))?;
+        for (expected_id, content) in expected {
+            let actual_id = tokenizer.token_to_id(&content);
+            if actual_id != Some(expected_id) {
+                return Err(Error::from_reason(format!(
+                    "Added token '{content}' in {} resolved to id {actual_id:?}, expected {expected_id}",
+                    dir.display()
+                )));
+            }
+        }
+    }
+
+    Ok(tokenizer)
+}
+
 /// Special token IDs for Qwen3 models
 const ENDOFTEXT_TOKEN_ID: u32 = 151643;
 const IM_END_TOKEN_ID: u32 = 151645;

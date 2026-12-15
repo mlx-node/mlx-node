@@ -3074,7 +3074,7 @@ pub struct QuantizedLinear {
     // Pre-promotion native Float16 scales retained for symmetric Q8_0
     // (`q8_symmetric_128`) on Metal when `scales`/`biases` are promoted to
     // Float32 for M=1..=8 decode/verify (`mixed_projection_forward` /
-    // `affine_bf16_matmul_few`), so NAX prefill (`M >= 9 && M <= 2048`) runs
+    // `affine_bf16_matmul_few`), so NAX prefill (`M >= 9 && M <= 16384`) runs
     // `mlx_inkling2_q8_sym_matmul_bf16` directly on BF16 I/O with exact Float16
     // scales and zero `AsType(BF16->F32->BF16)` casts.
     q8_scales_f16: Option<MxArray>,
@@ -5023,7 +5023,7 @@ impl QuantizedLinear {
     /// `mlx_inkling2_q8_sym_matmul_bf16` (`inkling2_q8_sym_matmul_nax_bf16`,
     /// M-major `matmul2d(32, 32, 32)` on BF16 input × exact BF16 int8 codes with
     /// native FP16 scales in FP32 accumulation) directly on BF16 input/output
-    /// for `9 <= M <= 2048`. Eliminates `AsType(BF16->F32->BF16)` and the
+    /// for `9 <= M <= 16384`. Eliminates `AsType(BF16->F32->BF16)` and the
     /// non-NAX `split_k=2` fallback on narrow projections like `in_proj_ba`
     /// (`N=96`) while leaving `M=1` decode and `M=2..=8` verify
     /// (`mixed_projection_forward` / `affine_bf16_matmul_few`) untouched.
@@ -5035,7 +5035,6 @@ impl QuantizedLinear {
             || self.bits != 8
             || self.group_size != 32
             || !(self.q8_symmetric_128 || self.symmetric_q8)
-            || self.bias.is_some()
             || self.outer_scale.is_some()
             || self.hadamard.is_some()
             || self.decode_sidecars.is_some()
@@ -5064,7 +5063,7 @@ impl QuantizedLinear {
             return Ok(None);
         }
         let rows = x.size()? as i64 / k;
-        if !(9..=2048).contains(&rows) {
+        if !(9..=16384).contains(&rows) {
             return Ok(None);
         }
         if !unsafe { sys::mlx_metal_is_available() && sys::mlx_metal_is_nax_available() } {
@@ -5080,7 +5079,7 @@ impl QuantizedLinear {
                 x_2d.handle.0,
                 self.weight.handle.0,
                 scales_f16.handle.0,
-                false,
+                self.bias.is_some(),
             )
         };
         if raw.is_null() {
@@ -5089,12 +5088,23 @@ impl QuantizedLinear {
         #[cfg(any(test, feature = "test-hooks"))]
         METAL_SYM_Q8_PREFILL_CALLS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let out_2d = MxArray::from_handle(raw, "metal_sym_q8_bf16_prefill")?;
-        if shape.len() == 2 {
-            Ok(Some(out_2d))
+        let mut out = if shape.len() == 2 {
+            out_2d
         } else {
             let out_n = self.weight.shape_at(0)?;
-            Ok(Some(out_2d.reshape(&with_last(&shape, out_n))?))
+            out_2d.reshape(&with_last(&shape, out_n))?
+        };
+        if let Some(ref b) = self.bias {
+            let b_f32;
+            let bias = if b.dtype()? == DType::Float32 {
+                b
+            } else {
+                b_f32 = b.astype(DType::Float32)?;
+                &b_f32
+            };
+            out = out.add(bias)?.astype(DType::BFloat16)?;
         }
+        Ok(Some(out))
     }
 
     /// Forward pass using quantized_matmul (sym8 routes to the int8 W8A8
@@ -5343,7 +5353,11 @@ impl QuantizedLinear {
                         x,
                         &self.weight,
                         &self.scales,
-                        self.biases.as_ref(),
+                        if self.q8_symmetric_128 || self.symmetric_q8 {
+                            None
+                        } else {
+                            self.biases.as_ref()
+                        },
                         32,
                         8,
                     )?
@@ -5457,6 +5471,15 @@ impl QuantizedLinear {
                 "q2k" | "q3k" | "q4k" | "q5k" | "q6k" | "iq4nl" | "iq4xs"
             )
         {
+            let apply_bf16_bias = |mut out: MxArray| -> Result<MxArray> {
+                if let Some(ref b) = self.bias {
+                    out = out.add(b)?;
+                    if out.dtype()? != crate::array::DType::BFloat16 {
+                        out = out.astype(crate::array::DType::BFloat16)?;
+                    }
+                }
+                Ok(out)
+            };
             let k = x.shape_at(x.ndim()?.saturating_sub(1))?;
             let rows = if k > 0 { x.size()? as i64 / k } else { 0 };
             if (1..=16).contains(&rows)
@@ -5466,7 +5489,6 @@ impl QuantizedLinear {
                     crate::models::quant_dispatch::split_kquant_layout(&self.mode).0,
                     "q3k" | "q4k" | "q5k" | "q6k" | "iq4nl" | "iq4xs"
                 )
-                && self.bias.is_none()
                 && x.dtype()? == crate::array::DType::BFloat16
                 && let Some(biases) = self.biases.as_ref()
                 && let Some(out) = crate::kernels::linear::kquant_matmul_few(
@@ -5480,7 +5502,7 @@ impl QuantizedLinear {
                 if rows == 1 {
                     self.clear_cuda_dense_prefill();
                 }
-                return Ok(out);
+                return apply_bf16_bias(out);
             }
             if rows >= 17
                 && k >= 512
@@ -5488,7 +5510,6 @@ impl QuantizedLinear {
                     crate::models::quant_dispatch::split_kquant_layout(&self.mode).0,
                     "q3k" | "q4k" | "q5k" | "q6k" | "iq4nl" | "iq4xs"
                 )
-                && self.bias.is_none()
                 && x.dtype()? == crate::array::DType::BFloat16
                 && let Some(biases) = self.biases.as_ref()
                 && let Some(out) = crate::kernels::linear::kquant_matmul_prefill(
@@ -5499,7 +5520,7 @@ impl QuantizedLinear {
                     &self.mode,
                 )?
             {
-                return Ok(out);
+                return apply_bf16_bias(out);
             }
             if rows >= 2 {
                 let mut dense = self

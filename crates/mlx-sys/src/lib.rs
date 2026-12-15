@@ -3158,6 +3158,22 @@ unsafe extern "C-unwind" {
         groups: i32,
     ) -> *mut mlx_array;
 
+    // 3D Convolution using MLX native conv3d
+    pub fn mlx_conv3d(
+        input: *mut mlx_array,
+        weight: *mut mlx_array,
+        stride_d: i32,
+        stride_h: i32,
+        stride_w: i32,
+        padding_d: i32,
+        padding_h: i32,
+        padding_w: i32,
+        dilation_d: i32,
+        dilation_h: i32,
+        dilation_w: i32,
+        groups: i32,
+    ) -> *mut mlx_array;
+
     // 2D Transposed Convolution using MLX native conv_transpose2d
     pub fn mlx_conv_transpose2d(
         input: *mut mlx_array,

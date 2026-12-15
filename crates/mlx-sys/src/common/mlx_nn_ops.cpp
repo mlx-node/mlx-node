@@ -1202,7 +1202,8 @@ mlx_array* mlx_array_pad(mlx_array* handle,
   for (size_t i = 0; i < ndim; ++i) {
     pad_pairs.push_back({pad_width[i * 2], pad_width[i * 2 + 1]});
   }
-  array result = mlx::core::pad(*arr, pad_pairs, array(constant_value));
+  array result =
+      mlx::core::pad(*arr, pad_pairs, array(constant_value, arr->dtype()));
   return reinterpret_cast<mlx_array*>(new array(std::move(result)));
 }
 

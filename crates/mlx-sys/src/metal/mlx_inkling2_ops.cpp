@@ -7742,7 +7742,7 @@ mlx_array* mlx_inkling2_q8_sym_matmul_bf16(
     const auto& x = *reinterpret_cast<array*>(x_ptr);
     const auto& w = *reinterpret_cast<array*>(w_q8_ptr);
     const auto& sc = *reinterpret_cast<array*>(scales_f16_ptr);
-    const int max_rows = metal::is_nax_available() ? 2048 : 32;
+    const int max_rows = metal::is_nax_available() ? 16384 : 32;
     if (x.ndim() != 2 || w.ndim() != 2 || sc.ndim() != 2 ||
         x.dtype() != bfloat16 || w.dtype() != uint32 || sc.dtype() != float16 ||
         x.shape(0) <= 0 || x.shape(0) > max_rows ||
@@ -7798,7 +7798,7 @@ bool mlx_inkling2_q8_sym_matmul_bf16_with_aux(
     const auto& w = *reinterpret_cast<array*>(w_q8_ptr);
     const auto& sc = *reinterpret_cast<array*>(scales_f16_ptr);
     const auto& w_aux = *reinterpret_cast<array*>(w_aux_bf16_ptr);
-    const int max_rows = metal::is_nax_available() ? 2048 : 32;
+    const int max_rows = metal::is_nax_available() ? 16384 : 32;
     if (x.ndim() != 2 || w.ndim() != 2 || sc.ndim() != 2 || w_aux.ndim() != 2 ||
         x.dtype() != bfloat16 || w.dtype() != uint32 || sc.dtype() != float16 ||
         w_aux.dtype() != bfloat16 ||

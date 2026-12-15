@@ -9,6 +9,7 @@
     { "path": "./packages/agent" },
     { "path": "./packages/trl" },
     { "path": "./packages/vlm" },
+    { "path": "./packages/image" },
     { "path": "./packages/cli" },
     { "path": "./packages/privacy" },
     { "path": "./packages/server" },

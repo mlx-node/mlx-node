@@ -47,6 +47,7 @@ pub mod privacy_filter;
 pub mod qianfan_ocr;
 pub mod quant_dispatch;
 pub mod quantized_linear;
+pub mod qwen2_5_vl;
 pub mod qwen3;
 pub mod qwen3_5;
 pub mod qwen3_5_moe;
@@ -54,6 +55,7 @@ pub mod qwen3_asr;
 pub mod qwen3_moe;
 pub mod qwen3_tts;
 pub mod qwen4_exp;
+pub mod qwen_image;
 #[cfg(not(feature = "test-hooks"))]
 pub(crate) mod rerank_checkpoint;
 #[cfg(feature = "test-hooks")]
