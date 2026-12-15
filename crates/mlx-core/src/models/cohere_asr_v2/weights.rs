@@ -490,11 +490,17 @@ pub fn load_cohere_weights(
         (None, None)
     };
 
-    // Materialize folded DW convs and transposed/cast params in chunks.
+    // Materialize folded DW convs, alignment head weights, and transposed/cast params in chunks.
     let mut to_eval: Vec<&MxArray> = Vec::with_capacity(params.len() + folded_dw_conv.len() * 2);
     for (w, b) in &folded_dw_conv {
         to_eval.push(w);
         to_eval.push(b);
+    }
+    if let Some(ref ts_head) = word_timestamp_head {
+        ts_head.collect_eval_arrays(&mut to_eval);
+    }
+    if let Some(ref bnd_head) = word_boundary_head {
+        bnd_head.collect_eval_arrays(&mut to_eval);
     }
     for arr in params.values() {
         to_eval.push(arr);

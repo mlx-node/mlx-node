@@ -353,6 +353,30 @@ fn compile_paged_attn_metallib(
             min_os.clone(),
         ],
     });
+    // Cohere Transcribe 2.0 bidirectional Steel & Steel-NAX FlashAttention (head_dim = 160).
+    for (file, air_name) in [
+        (
+            "cohere_asr/cohere_asr_sdpa_d160.metal",
+            "cohere_asr_sdpa_d160.air",
+        ),
+        (
+            "cohere_asr/cohere_asr_sdpa_d160_nax.metal",
+            "cohere_asr_sdpa_d160_nax.air",
+        ),
+    ] {
+        jobs.push(AirJob {
+            src: bridge_dir.join(file),
+            air: out_dir.join(air_name),
+            args: vec![
+                "-x".to_string(),
+                "metal".to_string(),
+                "-fno-fast-math".to_string(),
+                "-I".to_string(),
+                mlx_dir.display().to_string(),
+                min_os.clone(),
+            ],
+        });
+    }
     // bfloat16-only M = 8 tensor-op kernels: one compile, no KQUANT_DTYPE.
     jobs.push(AirJob {
         src: bridge_dir.join("kquant").join("kquant_m8_nax.metal"),
@@ -458,6 +482,8 @@ fn compile_paged_attn_metallib(
         "qwen4/qwen4_lm_head.metal",
         "qwen4/qwen4_ple.metal",
         "qwen4/qwen4_gdn_prefill.metal",
+        "cohere_asr/cohere_asr_ops.metal",
+        "cohere_asr/cohere_asr_decode.metal",
     ] {
         let args = vec![
             "-x".to_string(),

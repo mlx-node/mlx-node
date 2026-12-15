@@ -564,9 +564,238 @@ fn round_centiseconds(seconds: f64) -> f64 {
     (seconds * 100.0).round() / 100.0
 }
 
+/// Pre-tokenized word-to-CTC mapping with compact unique-column indices for
+/// GPU-side column gather (`logits.take(unique_ids, 1) - logsumexp(logits)`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PreparedChunkCtcAlignment {
+    /// `(word, label_count)` pairs used to reconstruct word anchors after Viterbi.
+    pub word_label_counts: Vec<(String, usize)>,
+    /// Original CTC vocab IDs to gather on GPU: `[blank_id, ...sorted unique non-blank IDs]`.
+    pub unique_ids: Vec<u32>,
+    /// Flattened CTC target labels remapped to compact column indices `1..unique_ids.len()`.
+    /// Compact column `0` always corresponds to `blank_id`.
+    pub compact_labels: Vec<u32>,
+}
+
+/// Pre-flight result of tokenizing a decoded chunk for CTC alignment.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PreparedChunkCtc {
+    /// No alignable words (empty or punctuation-only chunk) — skip GPU alignment heads.
+    Empty,
+    /// Pre-flight validation failed (out-of-range label ID or too few encoder frames).
+    Error(String),
+    /// Ready for GPU column gather + compact Viterbi alignment.
+    Ready(PreparedChunkCtcAlignment),
+}
+
+/// Split decoded chunk text, map words to CTC label IDs, validate bounds against
+/// `(num_enc_frames, ctc_vocab_size)`, and build the compact unique-column lookup table.
+pub fn prepare_chunk_ctc_alignment(
+    tokenizer: &Tokenizer,
+    alignment_tokenizer: &Tokenizer,
+    text: &str,
+    lang: Option<&str>,
+    num_enc_frames: usize,
+    ctc_vocab_size: usize,
+) -> Result<PreparedChunkCtc> {
+    let raw_words = split_words_for_alignment(tokenizer, text, lang)?;
+    let (mapped_words, blank_id) = map_words_to_ctc_labels(alignment_tokenizer, &raw_words)?;
+    if mapped_words.is_empty() {
+        return Ok(PreparedChunkCtc::Empty);
+    }
+    if ctc_vocab_size == 0 {
+        return Ok(PreparedChunkCtc::Error(
+            "ctc_forced_align: vocab_size and subsampling_factor must be non-zero".to_owned(),
+        ));
+    }
+    if (blank_id as usize) >= ctc_vocab_size {
+        return Ok(PreparedChunkCtc::Error(format!(
+            "ctc_forced_align: blank_id ({blank_id}) out of range for vocab_size ({ctc_vocab_size})"
+        )));
+    }
+
+    let mut word_label_counts = Vec::with_capacity(mapped_words.len());
+    let mut flat_labels = Vec::new();
+    for (word, labels) in mapped_words {
+        for &label in &labels {
+            if (label as usize) >= ctc_vocab_size {
+                return Ok(PreparedChunkCtc::Error(format!(
+                    "ctc_forced_align: label ({label}) out of range for vocab_size ({ctc_vocab_size})"
+                )));
+            }
+        }
+        word_label_counts.push((word, labels.len()));
+        flat_labels.extend_from_slice(&labels);
+    }
+
+    // Build `[blank_id, ...sorted unique non-blank IDs]`. `map_words_to_ctc_labels`
+    // already filtered out `blank_id`, so `uniq` is strictly disjoint from `blank_id`.
+    let mut uniq = flat_labels.clone();
+    uniq.sort_unstable();
+    uniq.dedup();
+    let mut unique_ids = Vec::with_capacity(1 + uniq.len());
+    unique_ids.push(blank_id);
+    unique_ids.extend_from_slice(&uniq);
+
+    let compact_labels: Vec<u32> = flat_labels
+        .iter()
+        .map(|&id| {
+            uniq.binary_search(&id)
+                .map(|idx| (idx + 1) as u32)
+                .map_err(|_| {
+                    Error::from_reason(format!(
+                        "prepare_chunk_ctc_alignment: label {id} missing from unique ID table"
+                    ))
+                })
+        })
+        .collect::<Result<Vec<u32>>>()?;
+
+    let repeats = compact_labels.windows(2).filter(|w| w[0] == w[1]).count();
+    let min_frames_needed = compact_labels.len() + repeats;
+    if num_enc_frames.saturating_mul(2) < min_frames_needed {
+        return Ok(PreparedChunkCtc::Error(format!(
+            "{num_enc_frames} frames are too few for {} CTC labels with {repeats} adjacent repeats, even with each frame split in two.",
+            compact_labels.len()
+        )));
+    }
+
+    Ok(PreparedChunkCtc::Ready(PreparedChunkCtcAlignment {
+        word_label_counts,
+        unique_ids,
+        compact_labels,
+    }))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn finalize_chunk_word_alignment(
+    word_label_counts: &[(String, usize)],
+    label_spans: &[(usize, usize)],
+    boundary_log_sigmoid: Option<&[f32]>,
+    mel_len: usize,
+    hop_duration_s: f64,
+    time_offset_s: f64,
+    boundary_window: usize,
+    boundary_penalty: f64,
+    boundary_min_duration: usize,
+) -> ChunkAlignmentOutput {
+    let mut word_anchors = Vec::with_capacity(word_label_counts.len());
+    let mut cursor = 0usize;
+    for (_, count) in word_label_counts {
+        let start = label_spans[cursor].0;
+        let end = label_spans[cursor + *count - 1].1;
+        word_anchors.push((start, end));
+        cursor += *count;
+    }
+
+    let ctc_fallback = || -> Vec<WordTimestamp> {
+        word_label_counts
+            .iter()
+            .zip(&word_anchors)
+            .map(|((word, _), &(start, end))| WordTimestamp {
+                word: word.clone(),
+                start: round_centiseconds(
+                    time_offset_s + (start.min(mel_len) as f64) * hop_duration_s,
+                ),
+                end: round_centiseconds(time_offset_s + (end.min(mel_len) as f64) * hop_duration_s),
+            })
+            .collect()
+    };
+
+    let Some(boundary_scores) = boundary_log_sigmoid else {
+        return ChunkAlignmentOutput {
+            words: ctc_fallback(),
+            alignment_error: None,
+        };
+    };
+
+    match place_word_boundaries(
+        boundary_scores,
+        mel_len,
+        &word_anchors,
+        boundary_window,
+        boundary_penalty,
+        boundary_min_duration,
+    ) {
+        Some(refined) => {
+            let words = word_label_counts
+                .iter()
+                .zip(refined)
+                .map(|((word, _), (start, end))| WordTimestamp {
+                    word: word.clone(),
+                    start: round_centiseconds(time_offset_s + (start as f64) * hop_duration_s),
+                    end: round_centiseconds(time_offset_s + (end as f64) * hop_duration_s),
+                })
+                .collect();
+            ChunkAlignmentOutput {
+                words,
+                alignment_error: None,
+            }
+        }
+        None => ChunkAlignmentOutput {
+            words: ctc_fallback(),
+            alignment_error: Some(format!(
+                "Infeasible word boundary placement: {} words in {} spectrogram frames with min_duration={} and window={}; falling back to CTC timestamps.",
+                word_anchors.len(),
+                mel_len,
+                boundary_min_duration,
+                boundary_window,
+            )),
+        },
+    }
+}
+
+/// Run Viterbi + optional word-boundary DP using compact GPU-gathered CTC
+/// `log_probs` (`[num_enc_frames, prepared.unique_ids.len()]`) where column `0`
+/// is the CTC blank class. Bit-identical to [`align_chunk_words`] while copying
+/// ~100x less data over D2H.
+#[allow(clippy::too_many_arguments)]
+pub fn align_prepared_chunk_words(
+    prepared: &PreparedChunkCtcAlignment,
+    compact_ctc_log_probs: &[f32],
+    num_enc_frames: usize,
+    boundary_log_sigmoid: Option<&[f32]>,
+    mel_len: usize,
+    subsampling_factor: usize,
+    hop_duration_s: f64,
+    time_offset_s: f64,
+    boundary_window: usize,
+    boundary_penalty: f64,
+    boundary_min_duration: usize,
+) -> Result<ChunkAlignmentOutput> {
+    let label_spans = match ctc_forced_align(
+        compact_ctc_log_probs,
+        num_enc_frames,
+        prepared.unique_ids.len(),
+        &prepared.compact_labels,
+        0,
+        subsampling_factor,
+    ) {
+        Ok(spans) => spans,
+        Err(err) => {
+            return Ok(ChunkAlignmentOutput {
+                words: Vec::new(),
+                alignment_error: Some(err.reason),
+            });
+        }
+    };
+
+    Ok(finalize_chunk_word_alignment(
+        &prepared.word_label_counts,
+        &label_spans,
+        boundary_log_sigmoid,
+        mel_len,
+        hop_duration_s,
+        time_offset_s,
+        boundary_window,
+        boundary_penalty,
+        boundary_min_duration,
+    ))
+}
+
 /// Run end-to-end word alignment for a single chunk given materialized FP32
 /// CTC `log_probs` (`[num_enc_frames, vocab_size]`) and optional FP32
 /// `boundary_log_sigmoid` (`[mel_len, 2]`).
+#[allow(clippy::too_many_arguments)]
 pub fn align_chunk_words(
     tokenizer: &Tokenizer,
     alignment_tokenizer: &Tokenizer,
@@ -593,10 +822,12 @@ pub fn align_chunk_words(
         });
     }
 
-    let flat_labels: Vec<u32> = mapped_words
-        .iter()
-        .flat_map(|(_, labels)| labels.iter().copied())
-        .collect();
+    let mut word_label_counts = Vec::with_capacity(mapped_words.len());
+    let mut flat_labels = Vec::new();
+    for (word, labels) in mapped_words {
+        word_label_counts.push((word, labels.len()));
+        flat_labels.extend_from_slice(&labels);
+    }
 
     let label_spans = match ctc_forced_align(
         ctc_log_probs,
@@ -615,71 +846,17 @@ pub fn align_chunk_words(
         }
     };
 
-    let mut word_anchors = Vec::with_capacity(mapped_words.len());
-    let mut cursor = 0usize;
-    for (_, labels) in &mapped_words {
-        let count = labels.len();
-        let start = label_spans[cursor].0;
-        let end = label_spans[cursor + count - 1].1;
-        word_anchors.push((start, end));
-        cursor += count;
-    }
-
-    let ctc_fallback = || -> Vec<WordTimestamp> {
-        mapped_words
-            .iter()
-            .zip(&word_anchors)
-            .map(|((word, _), &(start, end))| WordTimestamp {
-                word: word.clone(),
-                start: round_centiseconds(
-                    time_offset_s + (start.min(mel_len) as f64) * hop_duration_s,
-                ),
-                end: round_centiseconds(time_offset_s + (end.min(mel_len) as f64) * hop_duration_s),
-            })
-            .collect()
-    };
-
-    let Some(boundary_scores) = boundary_log_sigmoid else {
-        return Ok(ChunkAlignmentOutput {
-            words: ctc_fallback(),
-            alignment_error: None,
-        });
-    };
-
-    match place_word_boundaries(
-        boundary_scores,
+    Ok(finalize_chunk_word_alignment(
+        &word_label_counts,
+        &label_spans,
+        boundary_log_sigmoid,
         mel_len,
-        &word_anchors,
+        hop_duration_s,
+        time_offset_s,
         boundary_window,
         boundary_penalty,
         boundary_min_duration,
-    ) {
-        Some(refined) => {
-            let words = mapped_words
-                .iter()
-                .zip(refined)
-                .map(|((word, _), (start, end))| WordTimestamp {
-                    word: word.clone(),
-                    start: round_centiseconds(time_offset_s + (start as f64) * hop_duration_s),
-                    end: round_centiseconds(time_offset_s + (end as f64) * hop_duration_s),
-                })
-                .collect();
-            Ok(ChunkAlignmentOutput {
-                words,
-                alignment_error: None,
-            })
-        }
-        None => Ok(ChunkAlignmentOutput {
-            words: ctc_fallback(),
-            alignment_error: Some(format!(
-                "Infeasible word boundary placement: {} words in {} spectrogram frames with min_duration={} and window={}; falling back to CTC timestamps.",
-                word_anchors.len(),
-                mel_len,
-                boundary_min_duration,
-                boundary_window,
-            )),
-        }),
-    }
+    ))
 }
 
 // ============================================================================
@@ -785,9 +962,13 @@ impl WordTimestampHead {
         self.encoder_hidden_size
     }
 
-    /// Lazy forward pass: `tap_hidden` (`[1, T_enc, d_enc]` or `[T_enc, d_enc]`)
-    /// -> `[T_enc, vocab]` FP32 log-probabilities (`log_softmax(-1)`).
-    pub fn forward(&self, tap_hidden: &MxArray) -> Result<MxArray> {
+    /// Collect all internal arrays for load-time materialization.
+    pub(crate) fn collect_eval_arrays<'a>(&'a self, out: &mut Vec<&'a MxArray>) {
+        out.push(&self.weight_t);
+        out.push(&self.bias);
+    }
+
+    fn forward_logits(&self, tap_hidden: &MxArray) -> Result<MxArray> {
         let x = ensure_f32(tap_hidden)?;
         let shape = x.shape()?;
         let x2d = match shape.as_ref() {
@@ -816,8 +997,23 @@ impl WordTimestampHead {
             }
         };
 
-        let logits = x2d.addmm(&self.bias, &self.weight_t, None, None)?;
-        logits.log_softmax(-1)
+        x2d.addmm(&self.bias, &self.weight_t, None, None)
+    }
+
+    /// Lazy forward pass: `tap_hidden` (`[1, T_enc, d_enc]` or `[T_enc, d_enc]`)
+    /// -> `[T_enc, vocab]` FP32 log-probabilities (`log_softmax(-1)`).
+    pub fn forward(&self, tap_hidden: &MxArray) -> Result<MxArray> {
+        self.forward_logits(tap_hidden)?.log_softmax(-1)
+    }
+
+    /// Lazy forward pass returning only the selected columns `unique_ids` (`[K_uniq]`):
+    /// `[T_enc, K_uniq]` FP32 log-probabilities, bit-identical to `forward(tap).take(unique_ids, 1)`
+    /// while skipping the full `[T_enc, vocab]` `log_softmax` DRAM materialization.
+    pub fn forward_selected(&self, tap_hidden: &MxArray, unique_ids: &MxArray) -> Result<MxArray> {
+        let logits = self.forward_logits(tap_hidden)?;
+        let lse = logits.logsumexp(Some(&[-1]), Some(true))?;
+        let selected = logits.take(unique_ids, 1)?;
+        selected.sub(&lse)
     }
 }
 
@@ -860,18 +1056,27 @@ impl GroupNorm1 {
         let normed = centered.div(&denom)?;
         normed.mul(&self.weight)?.add(&self.bias)
     }
+
+    fn collect_eval_arrays<'a>(&'a self, out: &mut Vec<&'a MxArray>) {
+        out.push(&self.weight);
+        out.push(&self.bias);
+    }
 }
 
-/// Exact FP32 dilated 1D convolution implemented as im2col-slice + GEMM:
-/// `[B, T, K * C_in] @ [K * C_in, C_out] + bias`.
+/// Exact FP32 dilated 1D convolution.
 ///
-/// Works identically across Metal and CUDA Blackwell (avoiding cuDNN 9's missing
-/// execution plans for FP32 dilated 1D convs when TF32 is disabled) and avoids
-/// per-shape cuDNN graph build overhead.
+/// On macOS/Metal, uses native MLX `conv1d` (implicit GEMM, avoiding the ~60-80 MB
+/// explicit im2col `pad + 5x slice + concat` scratch buffers). On non-macOS (e.g.
+/// CUDA Blackwell where cuDNN 9 lacks FP32 dilated 1D plans when TF32 is off),
+/// uses exact im2col-slice + GEMM: `[B, T, K * C_in] @ [K * C_in, C_out] + bias`.
 struct DilatedConv1dGemm {
+    #[cfg(target_os = "macos")]
+    weight: MxArray,
+    #[cfg(not(target_os = "macos"))]
     /// Pre-transposed `[K * C_in, C_out]` FP32 weight matrix.
     weight_t: MxArray,
     bias: MxArray,
+    #[cfg(not(target_os = "macos"))]
     kernel_size: usize,
     dilation: usize,
     padding: usize,
@@ -885,40 +1090,78 @@ impl DilatedConv1dGemm {
         padding: usize,
     ) -> Result<Self> {
         let shape = weight.shape()?;
-        let [out_c, k, in_c] = shape.as_ref() else {
+        let [_out_c, _k, _in_c] = shape.as_ref() else {
             return Err(Error::from_reason(format!(
                 "DilatedConv1dGemm: expected 3D [out, k, in] weight, got {:?}",
                 shape.as_ref()
             )));
         };
-        let w2d = weight.reshape(&[*out_c, (*k) * (*in_c)])?;
-        let weight_t = w2d.transpose(Some(&[1, 0]))?;
-        Ok(Self {
-            weight_t,
-            bias: bias.clone(),
-            kernel_size: *k as usize,
-            dilation,
-            padding,
-        })
+        #[cfg(target_os = "macos")]
+        {
+            Ok(Self {
+                weight: weight.clone(),
+                bias: bias.clone(),
+                dilation,
+                padding,
+            })
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            let [out_c, k, in_c] = shape.as_ref() else {
+                unreachable!()
+            };
+            let w2d = weight.reshape(&[*out_c, (*k) * (*in_c)])?;
+            let weight_t = w2d.transpose(Some(&[1, 0]))?;
+            Ok(Self {
+                weight_t,
+                bias: bias.clone(),
+                kernel_size: *k as usize,
+                dilation,
+                padding,
+            })
+        }
     }
 
     fn forward(&self, x: &MxArray) -> Result<MxArray> {
-        let t = x.shape_at(1)?;
-        let padded = if self.padding > 0 {
-            let p = i32::try_from(self.padding)
+        #[cfg(target_os = "macos")]
+        {
+            let padding = i32::try_from(self.padding)
                 .map_err(|_| Error::from_reason("DilatedConv1dGemm: padding overflow"))?;
-            x.pad(&[0, 0, p, p, 0, 0], 0.0)?
-        } else {
-            x.clone()
-        };
-        let mut taps = Vec::with_capacity(self.kernel_size);
-        for k in 0..self.kernel_size {
-            let start = (k * self.dilation) as i64;
-            taps.push(padded.slice_axis(1, start, start + t)?);
+            let dilation = i32::try_from(self.dilation)
+                .map_err(|_| Error::from_reason("DilatedConv1dGemm: dilation overflow"))?;
+            let handle = unsafe {
+                mlx_sys::mlx_conv1d(x.handle.0, self.weight.handle.0, 1, padding, dilation, 1)
+            };
+            let out = MxArray::from_handle(handle, "word_boundary_conv1d")?;
+            out.add(&self.bias)
         }
-        let tap_refs: Vec<&MxArray> = taps.iter().collect();
-        let cols = MxArray::concatenate_many(tap_refs, Some(2))?;
-        cols.matmul(&self.weight_t)?.add(&self.bias)
+        #[cfg(not(target_os = "macos"))]
+        {
+            let t = x.shape_at(1)?;
+            let padded = if self.padding > 0 {
+                let p = i32::try_from(self.padding)
+                    .map_err(|_| Error::from_reason("DilatedConv1dGemm: padding overflow"))?;
+                x.pad(&[0, 0, p, p, 0, 0], 0.0)?
+            } else {
+                x.clone()
+            };
+            let mut taps = Vec::with_capacity(self.kernel_size);
+            for k in 0..self.kernel_size {
+                let start = (k * self.dilation) as i64;
+                taps.push(padded.slice_axis(1, start, start + t)?);
+            }
+            let tap_refs: Vec<&MxArray> = taps.iter().collect();
+            let cols = MxArray::concatenate_many(tap_refs, Some(2))?;
+            cols.matmul(&self.weight_t)?.add(&self.bias)
+        }
+    }
+
+    fn collect_eval_arrays<'a>(&'a self, out: &mut Vec<&'a MxArray>) {
+        #[cfg(target_os = "macos")]
+        out.push(&self.weight);
+        #[cfg(not(target_os = "macos"))]
+        out.push(&self.weight_t);
+        out.push(&self.bias);
     }
 }
 
@@ -971,6 +1214,16 @@ impl WordBoundaryBlock {
         let h = Activations::gelu_exact(&h)?;
         let h = self.pointwise_conv.forward(&h)?;
         x.add(&h)
+    }
+
+    fn collect_eval_arrays<'a>(&'a self, out: &mut Vec<&'a MxArray>) {
+        self.norm.collect_eval_arrays(out);
+        self.conv.collect_eval_arrays(out);
+        out.push(self.pointwise_conv.weight_ref());
+        out.push(self.pointwise_conv.weight_t_ref());
+        if let Some(bias) = self.pointwise_conv.bias_ref() {
+            out.push(bias);
+        }
     }
 }
 
@@ -1068,6 +1321,25 @@ impl WordBoundaryHead {
             subsampling_factor,
             hidden_size,
         })
+    }
+
+    /// Collect all internal arrays for load-time materialization.
+    pub(crate) fn collect_eval_arrays<'a>(&'a self, out: &mut Vec<&'a MxArray>) {
+        out.push(self.encoder_projection.weight_ref());
+        out.push(self.encoder_projection.weight_t_ref());
+        if let Some(bias) = self.encoder_projection.bias_ref() {
+            out.push(bias);
+        }
+        out.push(&self.subframe_embeddings);
+        self.mel_projection.collect_eval_arrays(out);
+        for block in &self.blocks {
+            block.collect_eval_arrays(out);
+        }
+        out.push(self.classifier.weight_ref());
+        out.push(self.classifier.weight_t_ref());
+        if let Some(bias) = self.classifier.bias_ref() {
+            out.push(bias);
+        }
     }
 
     /// Lazy FP32 forward pass returning `[mel_len, 2]` `logsigmoid` boundary scores.

@@ -83,11 +83,18 @@ impl FusedCohereEncoder {
         let sub_lin_biases = opt_ptr(params, "model.encoder.subsampler.linear.biases");
 
         let num_layers = enc.num_hidden_layers;
+        if loaded.folded_dw_conv.len() != num_layers {
+            return Err(Error::from_reason(format!(
+                "Cohere-ASR v2 encoder expected {} folded depthwise conv layers, got {}",
+                num_layers,
+                loaded.folded_dw_conv.len()
+            )));
+        }
         let mut layer_weights = Vec::with_capacity(num_layers * 29);
         let mut layer_q_scales = Vec::with_capacity(num_layers * 12);
         let mut layer_q_biases = Vec::with_capacity(num_layers * 12);
 
-        for (i, (dw_w, dw_b)) in loaded.folded_dw_conv.iter().enumerate().take(num_layers) {
+        for (i, (dw_w, dw_b)) in loaded.folded_dw_conv.iter().enumerate() {
             let p = format!("model.encoder.layers.{i}");
             // 0..5: norms
             layer_weights.push(req_ptr(params, &format!("{p}.norm_feed_forward1.weight"))?);

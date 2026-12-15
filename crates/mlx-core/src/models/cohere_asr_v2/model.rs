@@ -13,8 +13,9 @@ use crate::array::MxArray;
 use crate::model_thread::ModelThread;
 
 use super::alignment::{
-    WordBoundaryHead, WordTimestamp, WordTimestampHead, align_chunk_words, is_cjk_script,
-    load_alignment_tokenizer,
+    PreparedChunkCtc, WordBoundaryHead, WordTimestamp, WordTimestampHead,
+    align_prepared_chunk_words, is_cjk_script, load_alignment_tokenizer,
+    prepare_chunk_ctc_alignment,
 };
 use super::audio::{CohereFeatureExtractor, resample_mono_cow, split_audio_chunks_energy};
 use super::config::{
@@ -247,35 +248,14 @@ impl CohereAsrV2Inner {
             feature_ms += fe_started.elapsed().as_secs_f64() * 1000.0;
 
             // 2. Single-FFI fused 48L/24L FastConformer encoder + bridge + cross-KV precompute.
+            // Keep alignment heads completely deferred until after decode so `ts=word`/`ts=ctc`
+            // adds zero TTFT (`prefill_ms`) overhead and skips silent/empty chunks entirely.
             let prefill_started = Instant::now();
             let enc_out = self
                 .encoder
                 .forward(&features.mel_f32, want_ctc, want_boundary)?;
 
-            // 3. Queue lazy FP32 alignment heads (overlap with decode on Metal).
-            let lazy_ctc_lp = if want_ctc {
-                match (&self.word_timestamp_head, &enc_out.tap_timestamp) {
-                    (Some(head), Some(tap)) => Some(head.forward(tap)?),
-                    _ => None,
-                }
-            } else {
-                None
-            };
-            let lazy_bnd_scores = if want_boundary {
-                match (&self.word_boundary_head, &enc_out.tap_boundary) {
-                    (Some(head), Some(tap)) => Some(head.forward(tap, &features.mel_f32)?),
-                    _ => None,
-                }
-            } else {
-                None
-            };
-            if let (Some(ctc), Some(bnd)) = (&lazy_ctc_lp, &lazy_bnd_scores) {
-                MxArray::schedule_overlap(&[ctc, bnd]);
-            } else if let Some(ctc) = &lazy_ctc_lp {
-                MxArray::schedule_overlap(&[ctc]);
-            }
-
-            // 4. Zero-bubble autoregressive decode (prefill 6 tokens + greedy decode).
+            // 3. Zero-bubble autoregressive decode (prefill 6 tokens + greedy decode).
             let (gen_ids, hit_eos, first_token_at) = self.decoder.greedy_decode(
                 &prompt_ids,
                 eos_token_id,
@@ -307,61 +287,76 @@ impl CohereAsrV2Inner {
                 .map_err(|e| Error::from_reason(format!("Cohere-ASR v2 decode failed: {e}")))?;
             all_token_ids.extend_from_slice(&gen_ids);
 
-            // 5. Single batched D2H transfer + pure-Rust f64 Viterbi & DP alignment.
-            if let Some(ctc_arr) = lazy_ctc_lp {
-                let ctc_vocab = self
-                    .word_timestamp_head
-                    .as_ref()
-                    .map(|h| h.vocab_size())
-                    .unwrap_or(14_965);
-                let num_enc_frames = ctc_arr.shape_at(0)? as usize;
-
-                if let Some(bnd_arr) = lazy_bnd_scores {
-                    MxArray::eval_arrays_with_context(
-                        &[&ctc_arr, &bnd_arr],
-                        "cohere_asr_v2_alignment_heads",
-                    )?;
-                    let ctc_vec = ctc_arr.to_float32()?;
-                    let bnd_vec = bnd_arr.to_float32()?;
-                    if let Some(align_tok) = self.alignment_tokenizer.as_ref() {
-                        let out = align_chunk_words(
-                            &self.tokenizer,
-                            align_tok,
-                            &chunk_text,
-                            resolved_lang,
-                            &ctc_vec,
-                            num_enc_frames,
-                            ctc_vocab,
-                            Some(&bnd_vec),
-                            features.mel_len,
-                            subsampling_factor,
-                            hop_duration_s,
-                            time_offset_s,
-                            self.processor.word_boundary_window,
-                            self.processor.word_boundary_penalty,
-                            self.processor.word_boundary_min_duration,
-                        )?;
-                        if first_alignment_error.is_none() {
-                            first_alignment_error = out.alignment_error;
-                        }
-                        all_words.extend(out.words.into_iter().map(Into::into));
+            // 4. GPU CTC column gather (~150 KB vs 18-26 MB) + single batched eval + pure-Rust f64 Viterbi & DP.
+            if want_ctc
+                && let (Some(ctc_head), Some(tap_ts), Some(align_tok)) = (
+                    &self.word_timestamp_head,
+                    &enc_out.tap_timestamp,
+                    &self.alignment_tokenizer,
+                )
+            {
+                let num_enc_frames = match tap_ts.shape()?.as_ref() {
+                    [t_enc, _] => *t_enc as usize,
+                    [1, t_enc, _] => *t_enc as usize,
+                    other => {
+                        return Err(Error::from_reason(format!(
+                            "WordTimestampHead: expected [1, T, D] or [T, D] tap, got {other:?}"
+                        )));
                     }
-                } else {
-                    MxArray::eval_arrays_with_context(
-                        &[&ctc_arr],
-                        "cohere_asr_v2_ctc_alignment_head",
-                    )?;
-                    let ctc_vec = ctc_arr.to_float32()?;
-                    if let Some(align_tok) = self.alignment_tokenizer.as_ref() {
-                        let out = align_chunk_words(
-                            &self.tokenizer,
-                            align_tok,
-                            &chunk_text,
-                            resolved_lang,
+                };
+                match prepare_chunk_ctc_alignment(
+                    &self.tokenizer,
+                    align_tok,
+                    &chunk_text,
+                    resolved_lang,
+                    num_enc_frames,
+                    ctc_head.vocab_size(),
+                )? {
+                    PreparedChunkCtc::Empty => {
+                        // Silent or punctuation-only chunk: skip alignment heads completely.
+                    }
+                    PreparedChunkCtc::Error(err_msg) => {
+                        if first_alignment_error.is_none() {
+                            first_alignment_error = Some(err_msg);
+                        }
+                    }
+                    PreparedChunkCtc::Ready(prepared) => {
+                        let unique_ids_i32: Vec<i32> =
+                            prepared.unique_ids.iter().map(|&id| id as i32).collect();
+                        let unique_ids_mx =
+                            MxArray::from_int32(&unique_ids_i32, &[unique_ids_i32.len() as i64])?;
+                        let ctc_sub = ctc_head.forward_selected(tap_ts, &unique_ids_mx)?;
+
+                        let bnd_opt = if want_boundary {
+                            match (&self.word_boundary_head, &enc_out.tap_boundary) {
+                                (Some(bnd_head), Some(tap_bnd)) => {
+                                    Some(bnd_head.forward(tap_bnd, &features.mel_f32)?)
+                                }
+                                _ => None,
+                            }
+                        } else {
+                            None
+                        };
+
+                        let (ctc_vec, bnd_vec) = if let Some(bnd_arr) = bnd_opt {
+                            MxArray::eval_arrays_with_context(
+                                &[&ctc_sub, &bnd_arr],
+                                "cohere_asr_v2_alignment_heads",
+                            )?;
+                            (ctc_sub.to_float32_vec()?, Some(bnd_arr.to_float32_vec()?))
+                        } else {
+                            MxArray::eval_arrays_with_context(
+                                &[&ctc_sub],
+                                "cohere_asr_v2_ctc_alignment_head",
+                            )?;
+                            (ctc_sub.to_float32_vec()?, None)
+                        };
+
+                        let out = align_prepared_chunk_words(
+                            &prepared,
                             &ctc_vec,
                             num_enc_frames,
-                            ctc_vocab,
-                            None,
+                            bnd_vec.as_deref(),
                             features.mel_len,
                             subsampling_factor,
                             hop_duration_s,

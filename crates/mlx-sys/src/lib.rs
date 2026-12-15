@@ -1295,6 +1295,157 @@ unsafe extern "C-unwind" {
         is_swiglu: bool,
     ) -> *mut mlx_array;
 
+    /// AOT Metal bidirectional Steel / Steel-NAX FlashAttention for head_dim=160.
+    pub fn mlx_cohere_asr_sdpa_d160_metal(
+        q: *mut mlx_array,
+        k: *mut mlx_array,
+        v: *mut mlx_array,
+        scale: f32,
+        emit_btd_output: bool,
+        force_non_nax: bool,
+    ) -> *mut mlx_array;
+
+    /// AOT Metal 0-barrier per-head QK RMSNorm + non-traditional RoPE.
+    pub fn mlx_cohere_asr_qk_norm_rope_metal(
+        q: *mut mlx_array,
+        k: *mut mlx_array,
+        wq: *mut mlx_array,
+        wk: *mut mlx_array,
+        offsets: *mut mlx_array,
+        eps: f32,
+        base: f32,
+        scale: f32,
+        rope_dims: i32,
+        out_q: *mut *mut mlx_array,
+        out_k: *mut *mut mlx_array,
+    ) -> bool;
+
+    /// AOT Metal fused GLU + K=9 pad=4 depthwise Conv1d + dw_bias + SiLU.
+    pub fn mlx_cohere_asr_glu_dwconv1d_bias_silu_metal(
+        pw1_out: *mut mlx_array,
+        pw1_bias_opt: *mut mlx_array,
+        dw_weight_kc: *mut mlx_array,
+        dw_bias: *mut mlx_array,
+    ) -> *mut mlx_array;
+
+    /// AOT Metal standalone K=9 pad=4 depthwise Conv1d + dw_bias + SiLU.
+    pub fn mlx_cohere_asr_dwconv1d_bias_silu_metal(
+        x: *mut mlx_array,
+        dw_weight_kc: *mut mlx_array,
+        dw_bias: *mut mlx_array,
+    ) -> *mut mlx_array;
+
+    /// AOT Metal vectorized T4 silu(x + bias).
+    pub fn mlx_cohere_asr_bias_silu_metal(
+        x: *mut mlx_array,
+        bias: *mut mlx_array,
+    ) -> *mut mlx_array;
+
+    /// AOT Metal fused conv6 silu(x + bias) + NHWC->NCHW flatten.
+    pub fn mlx_cohere_asr_bias_silu_nchw_flat_metal(
+        x: *mut mlx_array,
+        bias: *mut mlx_array,
+    ) -> *mut mlx_array;
+
+    /// AOT Metal 0-barrier fused QK RMSNorm + non-traditional RoPE + in-place KV cache store.
+    pub fn mlx_cohere_asr_qk_norm_rope_kv_store_metal(
+        q: *mut mlx_array,
+        k: *mut mlx_array,
+        v: *mut mlx_array,
+        wq: *mut mlx_array,
+        wk: *mut mlx_array,
+        k_cache_in: *mut mlx_array,
+        v_cache_in: *mut mlx_array,
+        offsets: *mut mlx_array,
+        cache_offset: i32,
+        eps: f32,
+        base: f32,
+        scale: f32,
+        rope_dims: i32,
+        out_q: *mut *mut mlx_array,
+        out_k_cache: *mut *mut mlx_array,
+        out_v_cache: *mut *mut mlx_array,
+    ) -> bool;
+
+    /// AOT Metal 0-barrier fused per-head RMSNorm + [B,T,H*D] -> contiguous [B,H,T,D].
+    pub fn mlx_cohere_asr_head_rmsnorm_bhtd_metal(
+        x: *mut mlx_array,
+        w: *mut mlx_array,
+        num_heads: i32,
+        head_dim: i32,
+        eps: f32,
+    ) -> *mut mlx_array;
+
+    /// AOT Metal pure-SIMD BF16 M=1 GEMV (0-budget weight).
+    pub fn mlx_cohere_asr_bf16_linear_m1_metal(
+        x: *mut mlx_array,
+        w_nk: *mut mlx_array,
+    ) -> *mut mlx_array;
+
+    /// AOT Metal SRAM producer-consumer fused residual add + RMSNorm + BF16 M=1 GEMV.
+    pub fn mlx_cohere_asr_bf16_add_rmsnorm_linear_m1_metal(
+        h_in: *mut mlx_array,
+        delta: *mut mlx_array,
+        norm_w: *mut mlx_array,
+        w_nk: *mut mlx_array,
+        eps: f32,
+        out_h: *mut *mut mlx_array,
+        out_y: *mut *mut mlx_array,
+    ) -> bool;
+
+    /// AOT Metal SRAM producer-consumer fused Layer-0 embed + RMSNorm + BF16 M=1 GEMV.
+    pub fn mlx_cohere_asr_bf16_embed_rmsnorm_linear_m1_metal(
+        tok_id: *mut mlx_array,
+        emb_w: *mut mlx_array,
+        norm_w: *mut mlx_array,
+        w_nk: *mut mlx_array,
+        eps: f32,
+        out_h0: *mut *mut mlx_array,
+        out_y: *mut *mut mlx_array,
+    ) -> bool;
+
+    /// AOT Metal triple-fused residual add + RMSNorm + stacked gate/up BF16 M=1 GEMV + SwiGLU.
+    pub fn mlx_cohere_asr_bf16_add_rmsnorm_gate_up_swiglu_m1_metal(
+        h_in: *mut mlx_array,
+        delta: *mut mlx_array,
+        norm_w: *mut mlx_array,
+        w_gate_up_nk: *mut mlx_array,
+        eps: f32,
+        out_h: *mut *mut mlx_array,
+        out_act: *mut *mut mlx_array,
+    ) -> bool;
+
+    /// AOT Metal fused final add_rmsnorm + tied lm_head + 2-stage deterministic argmax (M=1).
+    pub fn mlx_cohere_asr_bf16_add_rmsnorm_lm_head_argmax_m1_metal(
+        h_in: *mut mlx_array,
+        delta: *mut mlx_array,
+        norm_w: *mut mlx_array,
+        emb_w: *mut mlx_array,
+        eps: f32,
+    ) -> *mut mlx_array;
+
+    /// AOT Metal standalone 2-stage parallel deterministic argmax along last axis.
+    pub fn mlx_cohere_asr_argmax_2stage_metal(x: *mut mlx_array) -> *mut mlx_array;
+
+    /// AOT Metal fused M=1 D=128 BF16 SDPA (+ optional per-head Q RMSNorm, 0-budget KV).
+    pub fn mlx_cohere_asr_sdpa_m1_bf16_metal(
+        q: *mut mlx_array,
+        k: *mut mlx_array,
+        v: *mut mlx_array,
+        k_len: i32,
+        scale: f32,
+        q_norm_w_opt: *mut mlx_array,
+        norm_eps: f32,
+    ) -> *mut mlx_array;
+
+    /// AOT Metal fused deterministic SplitMix64 Box-Muller dither + pre-emphasis + symmetric zero-pad.
+    pub fn mlx_cohere_asr_dither_preemph_pad_f32(
+        pcm: *mut mlx_array,
+        pad: i32,
+        dither: f32,
+        preemph: f32,
+    ) -> *mut mlx_array;
+
     /// Create an opaque fused Cohere-ASR v2 FastConformer encoder + cross-KV plan.
     pub fn mlx_cohere_asr_encoder_plan_create(
         subsampler_weights: *const *mut mlx_array,
@@ -1385,6 +1536,24 @@ unsafe extern "C-unwind" {
         min_kv_capacity: i32,
         return_argmax: bool,
         out_result: *mut *mut mlx_array,
+        out_kv_keys: *mut *mut mlx_array,
+        out_kv_values: *mut *mut mlx_array,
+        out_cache_idx: *mut i32,
+    ) -> bool;
+
+    /// Execute `num_steps` fused Cohere-ASR v2 greedy decode steps in 1 FFI call.
+    pub fn mlx_cohere_asr_decoder_plan_decode_steps(
+        plan: *const mlx_cohere_asr_decoder_plan,
+        start_token: *mut mlx_array,
+        num_steps: i32,
+        self_kv_keys_in: *const *mut mlx_array,
+        self_kv_values_in: *const *mut mlx_array,
+        cross_k_in: *const *mut mlx_array,
+        cross_v_in: *const *mut mlx_array,
+        cache_idx_in: i32,
+        kv_buffers_exclusive: bool,
+        min_kv_capacity: i32,
+        out_tokens: *mut *mut mlx_array,
         out_kv_keys: *mut *mut mlx_array,
         out_kv_values: *mut *mut mlx_array,
         out_cache_idx: *mut i32,

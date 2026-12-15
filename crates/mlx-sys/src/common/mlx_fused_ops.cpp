@@ -1,4 +1,5 @@
 #include "mlx_common.h"
+#include "mlx_cohere_asr_metal.h"
 #include "mlx_qwen35_common.h"
 
 namespace mlx_node_internal {
@@ -828,7 +829,8 @@ extern "C" bool mlx_fused_add_scaled_bias_rmsnorm(
     const array* bias_opt =
         bias_opt_handle ? reinterpret_cast<const array*>(bias_opt_handle) : nullptr;
     const auto& w = *reinterpret_cast<array*>(w_handle);
-    if (x.ndim() < 1 || delta.shape() != x.shape() || w.size() != x.shape(-1)) {
+    if (x.ndim() < 1 || delta.shape() != x.shape() || w.size() != x.shape(-1) ||
+        !std::isfinite(eps_f32) || eps_f32 < 0.0f || !std::isfinite(res_scale)) {
       return false;
     }
     const auto dt = x.dtype();
@@ -853,33 +855,48 @@ extern "C" bool mlx_fused_add_scaled_bias_rmsnorm(
       return false;
     }
     const size_t rows64 = total / static_cast<size_t>(axis64);
-    if (rows64 < 1 || rows64 > static_cast<size_t>(INT32_MAX)) {
+    if (rows64 < 1) {
       return false;
     }
+    static const bool disable_fused_add_rmsnorm =
+        (std::getenv("MLX_DISABLE_FUSED_ADD_RMSNORM") != nullptr);
+    if (!disable_fused_add_rmsnorm) {
 #ifdef MLX_NODE_CUDA_ENABLED
-    if (auto outs = mlx_node_internal::fused_add_scaled_bias_rmsnorm_cuda(
-            x, delta, bias_opt, w, eps_f32, res_scale)) {
-      *out_h = reinterpret_cast<mlx_array*>(new array(std::move(outs->first)));
-      *out_normed = reinterpret_cast<mlx_array*>(new array(std::move(outs->second)));
-      return true;
-    }
-    return false;
+      if (rows64 <= static_cast<size_t>(INT32_MAX)) {
+        if (auto outs = mlx_node_internal::fused_add_scaled_bias_rmsnorm_cuda(
+                x, delta, bias_opt, w, eps_f32, res_scale)) {
+          *out_h = reinterpret_cast<mlx_array*>(new array(std::move(outs->first)));
+          *out_normed = reinterpret_cast<mlx_array*>(new array(std::move(outs->second)));
+          return true;
+        }
+      }
 #elif defined(MLX_NODE_METAL_ENABLED)
-    if (rows64 <= 4096) {
-      if (auto outs = mlx_node_internal::fused_add_scaled_bias_rmsnorm_metal(
-              x, delta, bias_opt, w, eps_f32, res_scale,
-              static_cast<int>(rows64), static_cast<int>(axis64))) {
+      if (auto outs = cohere_asr_add_scaled_bias_rmsnorm_metal(
+              x, delta, bias_opt, w, eps_f32, res_scale)) {
         *out_h = reinterpret_cast<mlx_array*>(new array(std::move(outs->first)));
         *out_normed = reinterpret_cast<mlx_array*>(new array(std::move(outs->second)));
         return true;
       }
-    }
-    return false;
-#else
-    (void)eps_f32;
-    (void)res_scale;
-    return false;
+      if (rows64 <= 4096) {
+        if (auto outs = mlx_node_internal::fused_add_scaled_bias_rmsnorm_metal(
+                x, delta, bias_opt, w, eps_f32, res_scale,
+                static_cast<int>(rows64), static_cast<int>(axis64))) {
+          *out_h = reinterpret_cast<mlx_array*>(new array(std::move(outs->first)));
+          *out_normed = reinterpret_cast<mlx_array*>(new array(std::move(outs->second)));
+          return true;
+        }
+      }
 #endif
+    }
+    array d = bias_opt ? add(delta, *bias_opt) : delta;
+    if (res_scale != 1.0f) {
+      d = multiply(d, array(res_scale, d.dtype()));
+    }
+    array h = add(x, d);
+    array normed = fast::rms_norm(h, std::optional<array>(w), eps_f32, {});
+    *out_h = reinterpret_cast<mlx_array*>(new array(std::move(h)));
+    *out_normed = reinterpret_cast<mlx_array*>(new array(std::move(normed)));
+    return true;
   } catch (const std::exception& e) {
     std::cerr << "mlx_fused_add_scaled_bias_rmsnorm error: " << e.what() << std::endl;
     return false;
@@ -920,6 +937,10 @@ extern "C" mlx_array* mlx_stacked_gate_bias(
       return reinterpret_cast<mlx_array*>(new array(std::move(*out)));
     }
 #elif defined(MLX_NODE_METAL_ENABLED)
+    if (auto out = cohere_asr_stacked_gate_bias_metal(
+            stacked, bias_opt, is_swiglu)) {
+      return reinterpret_cast<mlx_array*>(new array(std::move(*out)));
+    }
     if (auto out = mlx_node_internal::stacked_gate_bias_metal(
             stacked, bias_opt, is_swiglu)) {
       return reinterpret_cast<mlx_array*>(new array(std::move(*out)));

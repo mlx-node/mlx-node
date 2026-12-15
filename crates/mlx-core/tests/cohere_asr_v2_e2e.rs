@@ -225,3 +225,92 @@ fn test_cohere_transcribe_2_0_nano_golden_suite() {
 fn test_cohere_transcribe_2_0_full_golden_suite() {
     run_golden_suite("cohere-transcribe-2.0", None);
 }
+
+#[test]
+#[ignore]
+fn bench_cohere_transcribe_2_0_profile() {
+    let models = ["cohere-transcribe-2.0", "cohere-transcribe-2.0-nano"];
+    let trace_only = std::env::var("COHERE_TRACE_ONE").is_ok();
+    for model_name in models {
+        let model_dir = workspace_model_dir(model_name);
+        if !model_dir.join("model.safetensors").is_file() {
+            continue;
+        }
+        let samples_path = model_dir.join("tests/samples.json");
+        let samples_file: SamplesFile =
+            serde_json::from_str(&fs::read_to_string(&samples_path).unwrap()).unwrap();
+        let mut model = CohereAsrV2SyncHarness::load(&model_dir).unwrap();
+
+        let pick_ids = ["fr_fr-1765__row_000184", "it_it-1842__row_000443"];
+        for target_id in pick_ids {
+            let sample = samples_file
+                .samples
+                .iter()
+                .find(|s| s.sample_id == target_id)
+                .unwrap();
+            let wav_bytes = fs::read(model_dir.join("tests").join(&sample.audio)).unwrap();
+            let (pcm, sr) = mlx_audio::wav::decode_wav_mono_f32(&wav_bytes).unwrap();
+
+            for ts_mode in ["none", "word"] {
+                let opts = CohereAsrV2TranscribeOptions {
+                    sample_rate: Some(sr),
+                    language: Some(sample.language.clone()),
+                    mode: Some("verbatim".to_owned()),
+                    punctuation: Some(true),
+                    timestamps: Some(ts_mode.to_owned()),
+                    max_tokens: Some(512),
+                    dither: Some(1e-5),
+                };
+                // Warmup
+                let _ = model.transcribe(&pcm, &opts).unwrap();
+                if trace_only {
+                    if model_name == "cohere-transcribe-2.0"
+                        && target_id == "fr_fr-1765__row_000184"
+                    {
+                        eprintln!("=== TRACE START: {model_name} {target_id} ts={ts_mode} ===");
+                        let res = model.transcribe(&pcm, &opts).unwrap();
+                        eprintln!(
+                            "=== TRACE END: total={:.2}ms prefill={:.2}ms decode={:.2}ms toks={} ===",
+                            res.total_ms,
+                            res.prefill_ms,
+                            res.decode_ms,
+                            res.token_ids.len()
+                        );
+                    }
+                    continue;
+                }
+                let iters = 5usize;
+                let mut f_ms = 0.0;
+                let mut p_ms = 0.0;
+                let mut d_ms = 0.0;
+                let mut t_ms = 0.0;
+                let mut toks = 0usize;
+                let mut audio_s = 0.0;
+                for _ in 0..iters {
+                    let res = model.transcribe(&pcm, &opts).unwrap();
+                    f_ms += res.feature_ms;
+                    p_ms += res.prefill_ms;
+                    d_ms += res.decode_ms;
+                    t_ms += res.total_ms;
+                    toks = res.token_ids.len();
+                    audio_s = res.audio_seconds;
+                }
+                let n = iters as f64;
+                f_ms /= n;
+                p_ms /= n;
+                d_ms /= n;
+                t_ms /= n;
+                let rest_ms = (t_ms - f_ms - p_ms - d_ms).max(0.0);
+                let tok_s = if d_ms > 0.0 {
+                    (toks.saturating_sub(1)) as f64 / (d_ms / 1000.0)
+                } else {
+                    0.0
+                };
+                let rtf = audio_s / (t_ms / 1000.0);
+                println!(
+                    "[{model_name}] {target_id} ({audio_s:.2}s) ts={ts_mode:4} | total={t_ms:6.2}ms ({rtf:5.1}x RT) | fe={f_ms:4.2}ms prefill={p_ms:6.2}ms decode={d_ms:6.2}ms ({toks:3} tok, {tok_s:6.1} tok/s) post={rest_ms:5.2}ms"
+                );
+            }
+        }
+    }
+}

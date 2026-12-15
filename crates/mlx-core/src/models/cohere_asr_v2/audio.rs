@@ -412,22 +412,37 @@ impl CohereFeatureExtractor {
             ));
         }
 
-        let samples = apply_deterministic_dither(audio, dither);
-        let len_i64 = i64::try_from(samples.len())
+        let len_i64 = i64::try_from(audio.len())
             .map_err(|_| Error::from_reason("audio length overflows i64"))?;
-        let mut x = MxArray::from_float32(samples.as_ref(), &[len_i64])?;
-
-        if self.config.preemphasis > 0.0 && samples.len() > 1 {
-            let first = x.slice_axis(0, 0, 1)?;
-            let tail = x.slice_axis(0, 1, len_i64)?;
-            let prev = x.slice_axis(0, 0, len_i64 - 1)?;
-            let diff = tail.sub(&prev.mul(&self.gpu_preemph)?)?;
-            x = MxArray::concatenate(&first, &diff, 0)?;
-        }
-
         let pad = i32::try_from(self.config.n_fft / 2)
             .map_err(|_| Error::from_reason("n_fft / 2 overflows i32"))?;
-        let padded = x.pad(&[pad, pad], 0.0)?;
+        let preemph = self.config.preemphasis as f32;
+
+        // Upload raw PCM directly and run fused AOT Metal dither + pre-emphasis + pad
+        // in 1 lazy kernel (zero CPU Box-Muller loop, zero host waits).
+        // Non-Metal platforms (CUDA/CPU) return null and fall back transparently.
+        let raw_x = MxArray::from_float32(audio, &[len_i64])?;
+        let fused_ptr = unsafe {
+            mlx_sys::mlx_cohere_asr_dither_preemph_pad_f32(raw_x.handle.0, pad, dither, preemph)
+        };
+        let padded = if !fused_ptr.is_null() {
+            MxArray::from_handle(fused_ptr, "cohere_dither_preemph_pad")?
+        } else {
+            let mut x = if dither > 0.0 {
+                let samples = apply_deterministic_dither(audio, dither);
+                MxArray::from_float32(samples.as_ref(), &[len_i64])?
+            } else {
+                raw_x
+            };
+            if self.config.preemphasis > 0.0 && audio.len() > 1 {
+                let first = x.slice_axis(0, 0, 1)?;
+                let tail = x.slice_axis(0, 1, len_i64)?;
+                let prev = x.slice_axis(0, 0, len_i64 - 1)?;
+                let diff = tail.sub(&prev.mul(&self.gpu_preemph)?)?;
+                x = MxArray::concatenate(&first, &diff, 0)?;
+            }
+            x.pad(&[pad, pad], 0.0)?
+        };
 
         // Frame ONLY the `valid_frames = audio.len() / hop_length` frames,
         // automatically dropping the trailing invalid centered STFT frame.

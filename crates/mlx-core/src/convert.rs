@@ -1745,7 +1745,7 @@ mod recipe_impl {
     /// Cohere Transcribe 2.0 (`cohere_asr_v2`): remaps NeMo/Transformers keys to
     /// canonical MLX layout, transposes Conv2d/Conv1d weights, squeezes encoder
     /// k=1 pointwise convs to 2D GEMMs, keeps alignment heads in Float32 & dense,
-    /// and supports affine/sym8 quantization of encoder/decoder/embedding linears.
+    /// and supports affine/mxfp4/mxfp8 quantization of encoder/decoder/embedding linears.
     pub struct CohereAsrV2Recipe;
 
     impl ConversionRecipe for CohereAsrV2Recipe {
