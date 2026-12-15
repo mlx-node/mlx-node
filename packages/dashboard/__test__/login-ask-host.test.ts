@@ -408,9 +408,10 @@ describe("a paired peer's last say", () => {
       expect(await svc.messageSubagent(id, child, 'Sign in for me.', true)).toEqual({ result: 'sent' });
       expect(svc.loginsPeerLed('work', key)).toBe(true);
       expect(s.took).toEqual([key]);
-      expect(agent.sent('_x.ai/subagent/message').map((m) => (m.params as Json).content)).toEqual([
-        [{ type: 'text', text: 'Skip the tests folder.' }],
-        [{ type: 'text', text: 'Sign in for me.' }],
+      const to = { sessionId: id, agentAddress: `addr-${child}` };
+      expect(agent.sent('_x.ai/subagent/message').map((m) => m.params)).toEqual([
+        { ...to, content: [{ type: 'text', text: 'Skip the tests folder.' }] },
+        { ...to, content: [{ type: 'text', text: 'Sign in for me.' }] },
       ]);
     } finally {
       await fake.close();

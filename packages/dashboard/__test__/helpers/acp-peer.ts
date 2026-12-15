@@ -2,7 +2,10 @@
  * A Work or Chat agent in the test process, behind the host's `spawn`: the same replies as `fake-agent.mjs` for the
  * calls of a start, a session, a steer, a subagent message and a recap, each answered at once, and each
  * `session/prompt` held until the test ends it. No child process, no gate file, no timer: the test drives every step.
- * It stores no session on disk, so a Control Panel restart cannot find its conversations.
+ * Each process knows only the sessions it started or loaded; a session's model and prompt count outlive it, as the
+ * agent's store, but no transcript is written, so a Control Panel restart cannot find its conversations.
+ * It does not model a cold load's timing or a session's folder on reload: a test of the host's load order or folder
+ * check must use `fake-agent.mjs` (as chat-harness-scenario and chat-agent-guard do), or a host bug there passes here.
  *
  * A `ChatService` has no `spawn` option: its test routes `node:child_process` `spawn` through {@link peerSpawn} and
  * gives the service {@link AcpPeer.launch}.
@@ -40,17 +43,23 @@ const BUILTINS = (
   }
 ).commands;
 
+/** What a session keeps across processes: a later process reads it at `session/load`. */
+interface StoredSession {
+  model: string;
+  /** Prompts that ended. */
+  prompts: number;
+}
+
+/** A session in one process. */
 interface PeerSession {
   id: string;
   cwd: string;
-  model: string;
+  stored: StoredSession;
   /** Started with no `agentProfile`, as `fake-agent.mjs` tells Work from Chat. */
   work: boolean;
   /** The app servers it was given, ready once the reply went. */
   servers: number;
   mcpReady: boolean;
-  /** Prompts that ended. */
-  prompts: number;
   /** The address of each subagent still running → its id. */
   helpers: Map<string, string>;
   open: PeerPrompt | null;
@@ -121,7 +130,7 @@ export class PeerPrompt {
         subagent_type: 'general-purpose',
         description,
         effective_context_source: 'new',
-        model: this.session.model,
+        model: this.session.stored.model,
         agentAddress: address,
       },
       true,
@@ -134,14 +143,10 @@ export class PeerPrompt {
     });
   }
 
-  sentOn(proc: PeerProcess): boolean {
-    return this.proc === proc;
-  }
-
   end(stopReason = 'end_turn'): void {
     if (this.session.open !== this) throw new Error('prompt already ended');
     this.session.open = null;
-    this.session.prompts += 1;
+    this.session.stored.prompts += 1;
     this.proc.send({ id: this.id, result: { stopReason, _meta: { sessionId: this.session.id } } });
   }
 }
@@ -153,6 +158,8 @@ class PeerProcess extends EventEmitter {
   readonly stderr = new PassThrough();
   // No pid: the host starts no memory guard for it.
   readonly pid = undefined;
+  /** The sessions it started or loaded. */
+  readonly sessions = new Map<string, PeerSession>();
   private exited = false;
 
   constructor(
@@ -200,7 +207,8 @@ class PeerProcess extends EventEmitter {
   private exit(code: number | null, signal: NodeJS.Signals | null): void {
     if (this.exited) return;
     this.exited = true;
-    this.peer.exited(this);
+    for (const session of this.sessions.values()) session.open = null;
+    this.sessions.clear();
     this.stdout.end();
     this.stderr.end();
     setImmediate(() => this.emit('close', code, signal));
@@ -212,7 +220,7 @@ export class AcpPeer {
   readonly launch: AgentLaunch;
   readonly spawn: SpawnAgent = (command) => new PeerProcess(this, command) as unknown as ChildProcess;
   private readonly received: Json[] = [];
-  private readonly sessions = new Map<string, PeerSession>();
+  private readonly stored = new Map<string, StoredSession>();
   private readonly prompts: PeerPrompt[] = [];
   private readonly promptWaiters: Array<(prompt: PeerPrompt) => void> = [];
   private readonly holds = new Map<string, Array<(held: Held) => void>>();
@@ -256,18 +264,13 @@ export class AcpPeer {
     this.answer(proc, method, message);
   }
 
-  exited(proc: PeerProcess): void {
-    for (const session of this.sessions.values()) {
-      if (session.open?.sentOn(proc) === true) session.open = null;
-      session.helpers.clear();
-    }
-  }
-
   private answer(proc: PeerProcess, method: string, message: Json): void {
     const id = message.id;
     const params = (message.params ?? {}) as Json;
     const reply = (result: unknown): void => proc.send({ id, result });
-    const session = this.sessions.get(String(params.sessionId));
+    // As `fake-agent.mjs`, whose map lookups match only a string: an id of another type names no session.
+    const sessionId = typeof params.sessionId === 'string' ? params.sessionId : null;
+    const session = sessionId === null ? undefined : proc.sessions.get(sessionId);
     switch (method) {
       case 'initialize':
         return reply({
@@ -289,43 +292,54 @@ export class AcpPeer {
       case 'session/new':
       case 'session/load': {
         const loaded = method === 'session/load';
-        const sessionId = loaded ? String(params.sessionId) : randomUUID();
+        const created = loaded ? sessionId : randomUUID();
+        if (created === null || typeof params.cwd !== 'string') {
+          return proc.send({ id, error: { code: -32602, message: 'Invalid params' } });
+        }
         const servers = Array.isArray(params.mcpServers) ? (params.mcpServers as Json[]) : [];
-        const ready = servers.map((server) => String(server.name)).filter((n) => APP_SERVERS.includes(n));
-        const s = this.sessions.get(sessionId) ?? {
-          id: sessionId,
-          cwd: realCwd(String(params.cwd)),
-          model: requestedModel(params),
+        const ready = servers
+          .map((server) => server.name)
+          .filter((n): n is string => typeof n === 'string' && APP_SERVERS.includes(n));
+        const stored = (loaded ? this.stored.get(created) : undefined) ?? { model: requestedModel(params), prompts: 0 };
+        this.stored.set(created, stored);
+        const s = proc.sessions.get(created) ?? {
+          id: created,
+          cwd: '',
+          stored,
           work: true,
           servers: 0,
           mcpReady: false,
-          prompts: 0,
           helpers: new Map<string, string>(),
           open: null,
         };
         const meta = params._meta as Json | undefined;
+        s.cwd = realCwd(params.cwd);
         s.work = !(typeof meta?.agentProfile === 'object' && meta.agentProfile !== null);
         s.servers = ready.length;
         s.mcpReady = false;
-        this.sessions.set(sessionId, s);
+        proc.sessions.set(created, s);
         proc.update(s, 'available_commands_update', { availableCommands: commandRows(s), _meta: { tools: [] } });
         proc.send({
           method: '_x.ai/session_notification',
-          params: { sessionId, update: { sessionUpdate: 'model_changed', model_id: s.model } },
+          params: { sessionId: created, update: { sessionUpdate: 'model_changed', model_id: stored.model } },
         });
-        const detail = { sessionId, kind: 'build', cwd: s.cwd, currentModelId: s.model };
-        const replied = { models: modelsBlock(s.model), configOptions: configOptions(s.model) };
+        const detail = { sessionId: created, kind: 'build', cwd: s.cwd, currentModelId: stored.model };
+        const replied = { models: modelsBlock(stored.model), configOptions: configOptions(stored.model) };
         reply(
           loaded
-            ? { ...replied, _meta: { sessionId, 'x.ai/sessionDetail': detail } }
-            : { sessionId, ...replied, _meta: { currentWorkingDirectory: s.cwd, 'x.ai/sessionDetail': detail } },
+            ? { ...replied, _meta: { sessionId: created, 'x.ai/sessionDetail': detail } }
+            : {
+                sessionId: created,
+                ...replied,
+                _meta: { currentWorkingDirectory: s.cwd, 'x.ai/sessionDetail': detail },
+              },
         );
         // The app servers it was given report ready at once: the host's start waits on no timer.
         s.mcpReady = true;
         for (const name of ready) {
           proc.send({
             method: '_x.ai/mcp/server_status',
-            params: { sessionId, name, source: 'local', status: 'ready', reason: 'initialized', tools: null },
+            params: { sessionId: created, name, source: 'local', status: 'ready', reason: 'initialized', tools: null },
           });
         }
         return;
@@ -342,8 +356,8 @@ export class AcpPeer {
         if (session === undefined || !MODELS.some((m) => m.modelId === params.modelId)) {
           return proc.send({ id, error: { code: -32602, message: 'Invalid params' } });
         }
-        session.model = String(params.modelId);
-        return reply({ _meta: { model: { Ok: session.model } } });
+        session.stored.model = params.modelId as string;
+        return reply({ _meta: { model: { Ok: session.stored.model } } });
       case 'session/prompt': {
         if (session === undefined) return proc.send({ id, error: { code: -32602, message: 'Invalid params' } });
         const blocks = Array.isArray(params.prompt) ? (params.prompt as Json[]) : [];
@@ -365,7 +379,11 @@ export class AcpPeer {
         reply({ result: { status: 'queued' } });
         proc.send({
           method: '_x.ai/session/interjection',
-          params: { sessionId: session.id, text, interjectionId: params.interjectionId },
+          params: {
+            sessionId: session.id,
+            text,
+            ...(typeof params.interjectionId === 'string' ? { interjectionId: params.interjectionId } : {}),
+          },
         });
         session.open.steers.push(text);
         return;
@@ -382,13 +400,14 @@ export class AcpPeer {
         if (bytes === 0 || bytes > 32 * 1024) {
           return reply({ result: { kind: 'limit', maxBytes: 32 * 1024, observedBytes: bytes } });
         }
-        const running = session?.helpers.has(String(params.agentAddress)) === true;
+        const address = typeof params.agentAddress === 'string' ? params.agentAddress : null;
+        const running = address !== null && session?.helpers.has(address) === true;
         return reply({ result: running ? { kind: 'accepted', messageId: randomUUID() } : { kind: 'rejected' } });
       }
       case '_x.ai/recap': {
         if (session === undefined) return proc.send({ id, error: { code: -32602, message: 'Invalid params' } });
         reply({ result: { ok: true } });
-        if (session.prompts > 0) {
+        if (session.stored.prompts > 0) {
           proc.update(session, 'session_recap', { summary: 'The fix is in.', auto: params.auto === true }, true);
         } else if (params.auto !== true) {
           proc.update(session, 'session_recap_unavailable', {}, true);
@@ -396,7 +415,10 @@ export class AcpPeer {
         return;
       }
       case '_x.ai/session/delete':
-        this.sessions.delete(String(params.sessionId));
+        if (sessionId !== null) {
+          this.stored.delete(sessionId);
+          proc.sessions.delete(sessionId);
+        }
         return reply({ success: true });
       default:
         if (id !== undefined) proc.send({ id, error: { code: -32601, message: 'Method not found' } });
@@ -452,14 +474,14 @@ function commandRows(session: PeerSession): Json[] {
 }
 
 function infoResult(session: PeerSession): Json {
-  const total = MODELS.find((m) => m.modelId === session.model)?.totalContextTokens ?? 32768;
+  const total = MODELS.find((m) => m.modelId === session.stored.model)?.totalContextTokens ?? 32768;
   const used = 432;
-  const turns = session.prompts;
+  const turns = session.stored.prompts;
   return {
     sessionId: session.id,
     cwd: session.cwd,
     agentName: session.work ? 'grok-build-plan' : 'mlx-chat',
-    model: session.model,
+    model: session.stored.model,
     apiBackend: 'Messages',
     turns,
     turnIndex: Math.max(0, turns - 1),
