@@ -9,6 +9,8 @@ import type { GmailAttachment } from './result-text.js';
 
 /** Bytes of one part body that are decoded at most. */
 const PART_MAX_BYTES = 2 * 1024 * 1024;
+/** Distinct character references a plain part may hold and still be decoded; more keeps it as written. */
+const REFERENCES_MAX = 64;
 const PARTS_MAX = 200;
 const DEPTH_MAX = 12;
 const LINK_MAX_CHARS = 120;
@@ -113,27 +115,42 @@ function partText(part: Record<string, unknown>): string | null {
 }
 
 /**
- * The plain part with its character references decoded, when the HTML part shows they are references: QQ Mail cuts the
- * tags out of its HTML for the plain part and leaves `Time &nbsp; Tuesday` as written. Null keeps the plain part as
- * written: it holds no reference, the HTML part has no readable text, or the HTML part shows a reference too (written
- * on purpose, as in a code sample).
+ * The plain part with its character references decoded, when it is the HTML part with the tags cut: QQ Mail writes
+ * `Time &nbsp; Tuesday` so. Null keeps the plain part as written: it holds no reference, the HTML source lacks one of
+ * its references, the HTML shows a reference as text (written on purpose, as in a code sample), or a decoded `>` would
+ * start a line and read as a quote.
  */
 function decodedPlain(plain: Record<string, unknown>, html: Record<string, unknown>): string | null {
   const value = partText(plain);
-  if (value === null || !holdsReference(value)) return null;
+  if (value === null) return null;
+  const written = new Set<string>();
+  for (let amp = value.indexOf('&'); amp !== -1; amp = value.indexOf('&', amp + 1)) {
+    const entity = entityAt(value, amp);
+    if (entity === null) continue;
+    if (entity.text.startsWith('>') && startsLine(value, amp)) return null;
+    written.add(value.slice(amp, entity.end));
+    if (written.size > REFERENCES_MAX) return null;
+  }
+  if (written.size === 0) return null;
   const markup = partText(html);
-  if (markup === null) return null;
-  const rendered = htmlToText(markup);
-  if (rendered === '' || holdsReference(rendered)) return null;
+  if (markup === null || showsReference(markup)) return null;
+  for (const reference of written) if (!markup.includes(reference)) return null;
   return decodeEntities(value);
 }
 
-/** Whether the text holds an HTML character reference that {@link decodeEntities} would decode. */
-function holdsReference(value: string): boolean {
-  let amp = value.indexOf('&');
-  while (amp !== -1) {
-    if (entityAt(value, amp) !== null) return true;
-    amp = value.indexOf('&', amp + 1);
+/** Whether only spaces or tabs stand between the start of the line and `at`. */
+function startsLine(value: string, at: number): boolean {
+  let i = at - 1;
+  while (i >= 0 && (value[i] === ' ' || value[i] === '\t')) i -= 1;
+  return i < 0 || value[i] === '\n' || value[i] === '\r';
+}
+
+/** Whether the HTML source shows a character reference as text: an escaped ampersand that starts one (`&amp;nbsp;`). */
+function showsReference(markup: string): boolean {
+  for (let amp = markup.indexOf('&'); amp !== -1; amp = markup.indexOf('&', amp + 1)) {
+    const entity = entityAt(markup, amp);
+    if (entity?.text !== '&') continue;
+    if (entityAt(`&${markup.slice(entity.end, entity.end + 12)}`, 0) !== null) return true;
   }
   return false;
 }

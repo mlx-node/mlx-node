@@ -97,6 +97,13 @@ describe('a Gmail payload', () => {
     const yaml = 'Use this:\n  key: "&nbsp;"\n  other: 1';
     const pre = '<pre>Use this:\n  key: "&amp;nbsp;"\n  other: 1</pre>';
     expect(messageText(alternative(plainPart(yaml), htmlPart(pre))).text).toBe(yaml);
+    // An HTML part that does not hold the same references is no source of the plain part: the plain part as written.
+    const summary = htmlPart('<p>The settings are in the plain version of this mail.</p>');
+    expect(messageText(alternative(plainPart('key: "&nbsp;"'), summary)).text).toBe('key: "&nbsp;"');
+    // A decoded `>` at the start of a line would read as a quote and be cut: the plain part as written.
+    const goal = 'Goal:\n&gt; 90% coverage &nbsp; by Friday';
+    const goalHtml = '<p>Goal:<br>&gt; 90% coverage &nbsp; by Friday</p>';
+    expect(messageText(alternative(plainPart(goal), htmlPart(goalHtml))).text).toContain('&gt; 90% coverage');
     // A list footer after the alternative stays, after the decoded body.
     const mixed = {
       mimeType: 'multipart/mixed',
