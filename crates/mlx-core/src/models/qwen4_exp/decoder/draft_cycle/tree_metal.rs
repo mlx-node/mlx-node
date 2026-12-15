@@ -4839,14 +4839,19 @@ impl Inner {
                         return Err(err);
                     }
                     let grid = self.decoder.prefill_slice_size();
-                    if let Ok(Some(cell)) = self.decoder.cell_from_metal_tree_prefix(
+                    match self.decoder.cell_from_metal_tree_prefix(
                         base_len,
                         &open.ticket.ple_tapes,
                         &open.ticket.gdn_tapes,
                         &keep_nodes[..keep_b],
                         grid,
                     ) {
-                        boundary_capture = Some((boundary, cell));
+                        Ok(Some(cell)) => boundary_capture = Some((boundary, cell)),
+                        Ok(None) => {}
+                        Err(err) => {
+                            self.abort_open_metal_solo_tree(seq, open, Some(&err.reason));
+                            return Err(err);
+                        }
                     }
                 }
             }

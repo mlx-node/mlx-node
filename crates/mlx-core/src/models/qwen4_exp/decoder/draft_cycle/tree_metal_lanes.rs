@@ -4654,12 +4654,16 @@ impl Inner {
                 .as_ref()
                 .and_then(|s| s.pending_multi_lane_tree_metal.as_ref())
                 .map(|p| p.wave_lanes);
-            let mut pending_checkpoints: Vec<(
-                SeqId,
-                Option<(usize, super::super::super::prefix_state::Cell)>,
-            )> = Vec::new();
+            struct PendingLaneCheckpoint {
+                seq_id: SeqId,
+                commit_idx: usize,
+                keep: usize,
+                is_noncontig: bool,
+                capture: Option<(usize, super::super::super::prefix_state::Cell)>,
+            }
+            let mut pending_checkpoints: Vec<PendingLaneCheckpoint> = Vec::new();
 
-            for commit in commits {
+            for (commit_idx, commit) in commits.iter().enumerate() {
                 let seq_id = commit.seq_id;
                 let pool_snapshot = inner
                     .decoder
@@ -4717,14 +4721,23 @@ impl Inner {
                                 && inner.preflight_bf16_decode_checkpoint(seq_id, boundary)
                             {
                                 let grid = inner.decoder.prefill_slice_size();
-                                if let Ok(Some(cell)) = inner.decoder.cell_from_metal_tree_prefix(
+                                match inner.decoder.cell_from_metal_tree_prefix(
                                     base_len,
                                     &pending.ticket.ple_tapes,
                                     &pending.ticket.gdn_tapes,
                                     &commit.keep_nodes[..keep_b],
                                     grid,
                                 ) {
-                                    boundary_capture = Some((boundary, cell));
+                                    Ok(Some(cell)) => boundary_capture = Some((boundary, cell)),
+                                    Ok(None) => {}
+                                    Err(err) => {
+                                        crate::array::synchronize();
+                                        inner.rollback_aborted_metal_tree_lane_kv(seq_id, total);
+                                        inner
+                                            .decoder
+                                            .mark_tree_commit_failed(seq_id, err.reason.clone());
+                                        return Err(err);
+                                    }
                                 }
                             }
                         }
@@ -4764,7 +4777,13 @@ impl Inner {
                         }
                     }
                     if let Some((boundary, cell)) = boundary_capture {
-                        pending_checkpoints.push((seq_id, Some((boundary, cell))));
+                        pending_checkpoints.push(PendingLaneCheckpoint {
+                            seq_id,
+                            commit_idx,
+                            keep,
+                            is_noncontig: !commit.is_contiguous_prefix,
+                            capture: Some((boundary, cell)),
+                        });
                     } else {
                         let stride =
                             super::super::super::Inner::bf16_decode_checkpoint_stride();
@@ -4779,7 +4798,13 @@ impl Inner {
                                         .is_none_or(|(_, _, prev)| history_len > prev)
                             })
                         {
-                            pending_checkpoints.push((seq_id, None));
+                            pending_checkpoints.push(PendingLaneCheckpoint {
+                                seq_id,
+                                commit_idx,
+                                keep,
+                                is_noncontig: !commit.is_contiguous_prefix,
+                                capture: None,
+                            });
                         }
                     }
                     committed_seqs.push(seq_id);
@@ -4949,35 +4974,44 @@ impl Inner {
                             return Err(err);
                         }
                     }
+                    let mut failed_ckpt_seqs: Vec<SeqId> = Vec::new();
                     let prev_active = inner.active_seq;
-                    for (seq_id, cap) in pending_checkpoints {
+                    for ckpt in pending_checkpoints {
+                        let seq_id = ckpt.seq_id;
                         if inner.decoder.check_tree_commit_failed(seq_id).is_err() {
                             continue;
                         }
-                        if inner.activate_paged_seq(seq_id).is_ok() {
-                            let ckpt_res = if let Some((boundary, cell)) = cap {
+                        let ckpt_res = inner.activate_paged_seq(seq_id).and_then(|()| {
+                            if let Some((boundary, cell)) = ckpt.capture {
                                 inner.store_bf16_decode_checkpoint_checked(seq_id, boundary, cell)
                             } else {
                                 inner.maybe_capture_bf16_decode_checkpoint_checked(seq_id)
-                            };
-                            if let Err(err) = ckpt_res {
-                                crate::array::synchronize();
-                                inner
-                                    .decoder
-                                    .mark_tree_commit_failed(seq_id, err.reason.clone());
-                                if let Some(prev) = prev_active
-                                    && inner.active_seq != Some(prev)
-                                {
-                                    let _ = inner.activate_paged_seq(prev);
-                                }
-                                return Err(err);
                             }
+                        });
+                        if let Err(err) = ckpt_res {
+                            crate::array::synchronize();
+                            inner
+                                .decoder
+                                .mark_tree_commit_failed(seq_id, err.reason.clone());
+                            results[ckpt.commit_idx] = Err(err);
+                            committed_seqs.retain(|&s| s != seq_id);
+                            committed_keep_sum = committed_keep_sum.saturating_sub(ckpt.keep);
+                            committed_draft_accepted_sum = committed_draft_accepted_sum
+                                .saturating_sub(ckpt.keep.saturating_sub(1));
+                            committed_lane_count = committed_lane_count.saturating_sub(1);
+                            if ckpt.is_noncontig {
+                                noncontig_count = noncontig_count.saturating_sub(1);
+                            }
+                            failed_ckpt_seqs.push(seq_id);
                         }
                     }
                     if let Some(prev) = prev_active
                         && inner.active_seq != Some(prev)
                     {
                         let _ = inner.activate_paged_seq(prev);
+                    }
+                    if !failed_ckpt_seqs.is_empty() {
+                        eager_ready.retain(|(seq_id, _)| !failed_ckpt_seqs.contains(seq_id));
                     }
                 }
 

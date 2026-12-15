@@ -4749,9 +4749,10 @@ fn metal_int8_decode_prefix_tree_commit_fault_does_not_publish_checkpoint() {
 /// Fault injection on Metal checkpoint `Cell` GPU confirmation: when an exact
 /// 32-token boundary verify-tree commit succeeds on the tree commit itself, a
 /// GPU sync fault while confirming the freshly captured `Cell` at
-/// `"qwen4::prefix::decode_checkpoint::sync"` must fail the commit, quarantine
-/// the sequence, publish no depth-32 entry in `prefix_states.store`, and
-/// register zero blocks in `BlockAllocator`.
+/// `"qwen4::prefix::decode_checkpoint::sync"` must fail the faulted lane,
+/// quarantine it, publish no depth-32 entry in `prefix_states.store`, register
+/// zero blocks in `BlockAllocator`, and in multi-lane waves keep healthy peers
+/// isolated so they commit `Ok(())` and continue decoding cleanly.
 #[test]
 fn metal_int8_decode_prefix_exact_boundary_cell_sync_fault_does_not_publish() {
     use mlx_core::engine::hybrid_scheduler::ScheduledSoloTreeVerifyRequest;
@@ -4940,23 +4941,38 @@ fn metal_int8_decode_prefix_exact_boundary_cell_sync_fault_does_not_publish() {
                 emitted_tokens: &outs[1].tree.emitted_tokens,
             },
         ];
-        let err = {
+        let results = {
             let _fail_sync = mlx_core::array::fail_native_call_at(
                 "qwen4::prefix::decode_checkpoint::sync",
                 "injected_multi_lane_exact_cell_sync_fault",
             );
             inner
                 .commit_scheduled_multi_lane_verify_tree(&commits)
-                .expect_err("multi-lane exact-boundary cell GPU sync fault must fail commit")
+                .expect(
+                    "multi-lane exact-boundary cell GPU sync fault must isolate to the faulted lane",
+                )
         };
+        assert_eq!(results.len(), 2);
+        let err = results[0]
+            .as_ref()
+            .expect_err("faulted lane 1 must return Err on exact-boundary checkpoint sync fault");
         assert!(
             err.reason
                 .contains("injected_multi_lane_exact_cell_sync_fault"),
             "unexpected error: {err}"
         );
         assert!(
+            results[1].is_ok(),
+            "healthy peer lane 2 must commit Ok(()) despite lane 1 checkpoint fault: {:?}",
+            results[1]
+        );
+        assert!(
             inner.decoder.check_tree_commit_failed(1).is_err(),
             "lane 1 must be quarantined after checkpoint cell GPU sync fault"
+        );
+        assert!(
+            inner.decoder.check_tree_commit_failed(2).is_ok(),
+            "healthy peer lane 2 must not be quarantined after lane 1 checkpoint fault"
         );
         assert!(
             inner.prefix_states.store.entries().all(|e| e.depth() != 32),
@@ -4975,6 +4991,37 @@ fn metal_int8_decode_prefix_exact_boundary_cell_sync_fault_does_not_publish() {
                 .prefix_cached_len(&expected_chain),
             0,
             "faulted multi-lane exact-boundary commit must register zero blocks in BlockAllocator"
+        );
+
+        // Healthy peer lane 2 continues decoding cleanly and matches an
+        // independent sequential AR reference on its next probe step.
+        let probe2 = *outs[1]
+            .tree
+            .emitted_tokens
+            .last()
+            .expect("lane 2 emitted at least one token");
+        let (want2, want_probe2) = run_greedy_ar_reference_with_probe(
+            &gguf_path,
+            KvFormat::Int8,
+            &prompts[1],
+            anchors[1],
+            outs[1].tree.emitted_tokens.len(),
+            probe2,
+        );
+        assert_eq!(
+            outs[1].tree.emitted_tokens, want2,
+            "healthy peer lane 2 emitted tokens must match sequential AR"
+        );
+        inner.activate_paged_seq(2).unwrap();
+        let got_probe2 = f32_vec(&inner.decoder.step(probe2).unwrap());
+        let diff2 = got_probe2
+            .iter()
+            .zip(want_probe2.iter())
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0f32, f32::max);
+        assert!(
+            diff2 < 5e-2,
+            "healthy peer lane 2 post-commit AR probe parity diff={diff2}"
         );
     }
 
@@ -5219,6 +5266,572 @@ fn metal_int8_decode_prefix_greedy_ar_solo_and_lanes_capture_and_restore() {
                 l + 1
             );
         }
+    }
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Fault injection on partial-boundary Metal tree checkpoint extraction
+/// (`cell_from_metal_tree_prefix` -> `"qwen4::prefix::mtp_checkpoint"`):
+/// - Solo partial-boundary commit returns `Err`, aborts the open tree cleanly
+///   back to pre-wave length, and publishes no depth-32 checkpoint or blocks.
+/// - Multi-lane partial-boundary commit fails ONLY the faulted lane
+///   (`results[0].is_err()`), rolls back and quarantines it, and lets healthy
+///   peer lane 2 commit `Ok(())` and continue decoding with AR parity.
+#[test]
+fn metal_int8_decode_prefix_partial_boundary_cell_fault_aborts_and_isolates() {
+    use mlx_core::engine::hybrid_scheduler::ScheduledSoloTreeVerifyRequest;
+    use mlx_core::models::qwen3_5::gdn_checkpoint_store::compute_paged_prefix_block_hashes;
+
+    if !mlx_core::accelerator::host_has_metal()
+        || !mlx_core::engine::persistence::compiled_forward_backend_available()
+    {
+        return;
+    }
+    let _host = memory::scoped_fixture_host();
+    let dir = std::env::temp_dir().join(format!(
+        "mlx-qwen4-partial-boundary-fault-{}",
+        uuid::Uuid::new_v4()
+    ));
+    std::fs::create_dir_all(&dir).unwrap();
+    let gguf_path = dir.join("partial-boundary-fault.gguf");
+    write_metal_tree_test_gguf(&gguf_path);
+
+    // Case 1: Solo partial-boundary commit (31 -> 33 crossing boundary 32).
+    {
+        let (mut inner, full_depth) = make_metal_tree_inner(&gguf_path, KvFormat::Int8, true);
+        inner.scheduled_turn_opened(1);
+        assert!(inner.begin_scheduled_speculation(1, 0).unwrap());
+        let vocab = inner.decoder.config.vocab_size;
+        let prompt: Vec<u32> = (0..31).map(|i| ((i * 7 + 2) % vocab) as u32).collect();
+        inner.activate_paged_seq(1).unwrap();
+        let prefix = inner.prime_prefix_state(&prompt, true, 32, &[], 0).unwrap();
+        let logits = f32_vec(
+            &inner
+                .paged_prefill(&prompt, &prefix, Stream::default(DeviceType::Gpu))
+                .unwrap(),
+        );
+        let anchor = argmax_u32(&logits);
+        let mut history = prompt.clone();
+        history.push(anchor);
+        let params = make_chat_params(0.0, full_depth, false);
+        let mut rng = rand::rngs::StdRng::seed_from_u64(0xFA17_0301);
+        let _ = inner
+            .try_verify_scheduled_solo_tree(ScheduledSoloTreeVerifyRequest {
+                seq_id: 1,
+                anchor,
+                first_position: prompt.len() as u32,
+                max_nodes: 8,
+                max_depth: full_depth,
+                token_history: &history,
+                params: &params,
+                suppressed_open_token: None,
+                stop_tokens: &[],
+                rng: &mut rng,
+            })
+            .unwrap()
+            .expect("Int8 DFlash2 fixture must admit a solo Metal tree");
+        let tree_tokens = inner
+            .open_solo_tree_tokens_for_test(1)
+            .expect("verified Metal solo tree is open");
+        assert!(tree_tokens.len() >= 2);
+        let keep_nodes = [0usize, 1usize];
+        let emitted = [tree_tokens[0], tree_tokens[1]];
+        let expected_32 = [prompt.as_slice(), &tree_tokens[..1]].concat();
+        let expected_chain =
+            compute_paged_prefix_block_hashes(&expected_32, 32, 32, &[Vec::new()], 0).unwrap();
+        let err = {
+            let _fail_cell = mlx_core::array::fail_native_call_at(
+                "qwen4::prefix::mtp_checkpoint",
+                "injected_solo_partial_boundary_ckpt_fault",
+            );
+            inner
+                .commit_scheduled_solo_verify_tree(1, &keep_nodes, true, &emitted)
+                .expect_err("solo partial-boundary cell capture fault must fail commit")
+        };
+        assert!(
+            err.reason
+                .contains("injected_solo_partial_boundary_ckpt_fault"),
+            "unexpected error: {err}"
+        );
+        assert!(
+            inner.open_solo_tree_tokens_for_test(1).is_none(),
+            "faulted solo commit must consume and abort the open tree"
+        );
+        assert_eq!(
+            inner.decoder.history.len(),
+            31,
+            "aborted solo partial-boundary commit must not advance history"
+        );
+        assert_eq!(
+            inner.decoder.paged.as_ref().unwrap().request_tokens().len(),
+            31,
+            "aborted solo partial-boundary commit must roll back tree KV tokens"
+        );
+        assert!(
+            inner.prefix_states.store.entries().all(|e| e.depth() != 32),
+            "faulted solo partial-boundary commit must not publish depth-32 checkpoint"
+        );
+        assert_eq!(
+            inner
+                .decoder
+                .paged
+                .as_ref()
+                .unwrap()
+                .prefix_cached_len(&expected_chain),
+            0,
+            "faulted solo partial-boundary commit must register zero blocks"
+        );
+    }
+
+    // Case 2: Multi-lane partial-boundary commit (lane 1: 31 -> 33, lane 2: healthy peer).
+    {
+        let (mut inner, full_depth) = make_metal_tree_inner(&gguf_path, KvFormat::Int8, true);
+        let vocab = inner.decoder.config.vocab_size;
+        let prompts: [Vec<u32>; 2] = [
+            (0..31).map(|i| ((i * 5 + 1) % vocab) as u32).collect(),
+            (0..5).map(|i| ((i * 11 + 3) % vocab) as u32).collect(),
+        ];
+        let mut histories = prompts.to_vec();
+        let mut anchors = Vec::new();
+        for (idx, prompt) in prompts.iter().enumerate() {
+            let seq = (idx + 1) as u32;
+            inner.scheduled_turn_opened(seq);
+            assert!(inner.begin_scheduled_speculation(seq, 0).unwrap());
+            inner.activate_paged_seq(seq).unwrap();
+            let prefix = inner.prime_prefix_state(prompt, true, 32, &[], 0).unwrap();
+            let logits = f32_vec(
+                &inner
+                    .paged_prefill(prompt, &prefix, Stream::default(DeviceType::Gpu))
+                    .unwrap(),
+            );
+            let anchor = argmax_u32(&logits);
+            anchors.push(anchor);
+            histories[idx].push(anchor);
+        }
+        let params = make_chat_params(0.0, full_depth, false);
+        let mut rngs = [
+            rand::rngs::StdRng::seed_from_u64(0xFA17_0302),
+            rand::rngs::StdRng::seed_from_u64(0xFA17_0303),
+        ];
+        let [r0, r1] = &mut rngs;
+        let mut reqs = vec![
+            ScheduledMultiLaneTreeLaneRequest {
+                seq_id: 1,
+                anchor: anchors[0],
+                first_position: (histories[0].len() - 1) as u32,
+                max_nodes: 8,
+                max_depth: full_depth,
+                speculative: true,
+                token_history: &histories[0],
+                params: &params,
+                suppressed_open_token: None,
+                stop_tokens: &[],
+                rng: Some(r0),
+            },
+            ScheduledMultiLaneTreeLaneRequest {
+                seq_id: 2,
+                anchor: anchors[1],
+                first_position: (histories[1].len() - 1) as u32,
+                max_nodes: 8,
+                max_depth: full_depth,
+                speculative: true,
+                token_history: &histories[1],
+                params: &params,
+                suppressed_open_token: None,
+                stop_tokens: &[],
+                rng: Some(r1),
+            },
+        ];
+        let outs: Vec<_> = inner
+            .try_verify_scheduled_multi_lane_tree(&mut reqs)
+            .unwrap()
+            .expect("Int8 DFlash2 fixture must admit a two-lane Metal tree")
+            .into_iter()
+            .map(Result::unwrap)
+            .collect();
+        let tree_tokens = inner
+            .pending_multi_lane_tree_tokens_for_test(1)
+            .expect("multi-lane lane 1 tree is open");
+        assert!(tree_tokens.len() >= 2);
+        let keep_lane1 = [0usize, 1usize];
+        let emitted_lane1 = [tree_tokens[0], tree_tokens[1]];
+        let expected_32 = [prompts[0].as_slice(), &tree_tokens[..1]].concat();
+        let expected_chain =
+            compute_paged_prefix_block_hashes(&expected_32, 32, 32, &[Vec::new()], 0).unwrap();
+        let commits = [
+            ScheduledMultiLaneTreeCommit {
+                seq_id: 1,
+                keep_nodes: &keep_lane1,
+                is_contiguous_prefix: true,
+                emitted_tokens: &emitted_lane1,
+            },
+            ScheduledMultiLaneTreeCommit {
+                seq_id: 2,
+                keep_nodes: &outs[1].tree.accepted_nodes,
+                is_contiguous_prefix: outs[1].tree.is_contiguous_prefix,
+                emitted_tokens: &outs[1].tree.emitted_tokens,
+            },
+        ];
+        let results = {
+            let _fail_cell = mlx_core::array::fail_native_call_at(
+                "qwen4::prefix::mtp_checkpoint",
+                "injected_multi_lane_partial_boundary_ckpt_fault",
+            );
+            inner
+                .commit_scheduled_multi_lane_verify_tree(&commits)
+                .expect("multi-lane partial-boundary cell fault must isolate to lane 1")
+        };
+        assert_eq!(results.len(), 2);
+        let err = results[0]
+            .as_ref()
+            .expect_err("faulted lane 1 must return Err on partial-boundary checkpoint fault");
+        assert!(
+            err.reason
+                .contains("injected_multi_lane_partial_boundary_ckpt_fault"),
+            "unexpected error: {err}"
+        );
+        assert!(
+            results[1].is_ok(),
+            "healthy peer lane 2 must commit Ok(()) despite lane 1 partial-boundary fault: {:?}",
+            results[1]
+        );
+        assert!(
+            inner.decoder.check_tree_commit_failed(1).is_err(),
+            "faulted lane 1 must be quarantined"
+        );
+        assert!(
+            inner.decoder.check_tree_commit_failed(2).is_ok(),
+            "healthy peer lane 2 must not be quarantined"
+        );
+        assert!(
+            inner.prefix_states.store.entries().all(|e| e.depth() != 32),
+            "faulted multi-lane partial-boundary commit must not publish depth-32 checkpoint"
+        );
+        assert_eq!(
+            inner
+                .decoder
+                .paged
+                .as_ref()
+                .unwrap()
+                .prefix_cached_len(&expected_chain),
+            0,
+            "faulted multi-lane partial-boundary commit must register zero blocks"
+        );
+
+        // Healthy peer lane 2 continues decoding cleanly with AR parity.
+        let probe2 = *outs[1]
+            .tree
+            .emitted_tokens
+            .last()
+            .expect("lane 2 emitted at least one token");
+        let (want2, want_probe2) = run_greedy_ar_reference_with_probe(
+            &gguf_path,
+            KvFormat::Int8,
+            &prompts[1],
+            anchors[1],
+            outs[1].tree.emitted_tokens.len(),
+            probe2,
+        );
+        assert_eq!(
+            outs[1].tree.emitted_tokens, want2,
+            "healthy peer lane 2 emitted tokens must match sequential AR"
+        );
+        inner.activate_paged_seq(2).unwrap();
+        let got_probe2 = f32_vec(&inner.decoder.step(probe2).unwrap());
+        let diff2 = got_probe2
+            .iter()
+            .zip(want_probe2.iter())
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0f32, f32::max);
+        assert!(
+            diff2 < 5e-2,
+            "healthy peer lane 2 post-commit AR probe parity diff={diff2}"
+        );
+
+        // Faulted lane 1 was rolled back to its pre-wave KV/history length.
+        inner.activate_paged_seq(1).unwrap();
+        assert_eq!(inner.decoder.history.len(), 31);
+        assert_eq!(
+            inner.decoder.paged.as_ref().unwrap().request_tokens().len(),
+            31
+        );
+    }
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Fault injection on turn-close exact-boundary checkpoint capture: when
+/// `finalize_paged_turn(true, 0)` hits a GPU sync fault at
+/// `"qwen4::prefix::decode_checkpoint::sync"`, it must invalidate and release
+/// live paged state (not park a quarantined owner warm), publish no depth-32
+/// checkpoint or KV blocks, and clear the quarantine marker so reusing `seq`
+/// on a later turn succeeds cleanly.
+#[test]
+fn metal_int8_decode_prefix_turn_close_checkpoint_fault_invalidates_live_state() {
+    use mlx_core::models::qwen3_5::gdn_checkpoint_store::compute_paged_prefix_block_hashes;
+
+    if !mlx_core::accelerator::host_has_metal()
+        || !mlx_core::engine::persistence::compiled_forward_backend_available()
+    {
+        return;
+    }
+    let _host = memory::scoped_fixture_host();
+    let dir = std::env::temp_dir().join(format!(
+        "mlx-qwen4-turn-close-ckpt-fault-{}",
+        uuid::Uuid::new_v4()
+    ));
+    std::fs::create_dir_all(&dir).unwrap();
+    let gguf_path = dir.join("turn-close-ckpt-fault.gguf");
+    write_metal_tree_test_gguf(&gguf_path);
+
+    let (mut inner, _) = make_metal_tree_inner(&gguf_path, KvFormat::Int8, true);
+    let vocab = inner.decoder.config.vocab_size;
+    let prompt: Vec<u32> = (0..31).map(|i| ((i * 5 + 7) % vocab) as u32).collect();
+    inner.scheduled_turn_opened(1);
+    inner.activate_paged_seq(1).unwrap();
+    let prefix = inner.prime_prefix_state(&prompt, true, 32, &[], 0).unwrap();
+    let logits = f32_vec(
+        &inner
+            .paged_prefill(&prompt, &prefix, Stream::default(DeviceType::Gpu))
+            .unwrap(),
+    );
+    let anchor = argmax_u32(&logits);
+
+    // Step directly to exact depth 32 without capturing a rolling checkpoint,
+    // matching a production turn (512-token rolling stride) closing on a
+    // 32-token boundary.
+    let _ = f32_vec(&inner.decoder.step(anchor).unwrap());
+    assert_eq!(inner.decoder.history.len(), 32);
+    assert!(
+        inner
+            .prefix_states
+            .decode_tracks
+            .get(&1)
+            .is_some_and(|t| t.checkpoint.is_none()),
+        "seq 1 must reach turn close with no prior rolling checkpoint"
+    );
+    assert!(
+        inner
+            .decoder
+            .paged
+            .as_ref()
+            .unwrap()
+            .block_table_for(1)
+            .is_some()
+    );
+
+    let expected_32 = [prompt.as_slice(), &[anchor]].concat();
+    let expected_chain =
+        compute_paged_prefix_block_hashes(&expected_32, 32, 32, &[Vec::new()], 0).unwrap();
+    {
+        let _fail_sync = mlx_core::array::fail_native_call_at(
+            "qwen4::prefix::decode_checkpoint::sync",
+            "injected_turn_close_ckpt_sync_fault",
+        );
+        inner.scheduled_turn_closed(1);
+        inner.finalize_paged_turn(true, 0);
+    }
+
+    assert!(
+        inner.prefix_states.store.entries().all(|e| e.depth() != 32),
+        "turn-close checkpoint sync fault must not publish depth-32 checkpoint"
+    );
+    let adapter = inner.decoder.paged.as_ref().unwrap();
+    assert_eq!(
+        adapter.prefix_cached_len(&expected_chain),
+        0,
+        "turn-close checkpoint sync fault must register zero blocks in BlockAllocator"
+    );
+    assert!(
+        adapter.block_table_for(1).is_none(),
+        "turn-close checkpoint sync fault must release live paged request instead of keeping it warm"
+    );
+    assert!(
+        !adapter.is_live_for_continue_for(1),
+        "turn-close checkpoint sync fault must not park seq 1 warm for continuation"
+    );
+    assert!(
+        inner.decoder.history.is_empty(),
+        "turn-close checkpoint sync fault must reset decoder history"
+    );
+    assert!(
+        inner.decoder.check_tree_commit_failed(1).is_ok(),
+        "turn-close teardown must clear quarantine marker on seq 1"
+    );
+    assert!(
+        !inner.prefix_states.decode_tracks.contains_key(&1),
+        "turn-close teardown must remove decode track for seq 1"
+    );
+
+    // Reusing seq 1 on a fresh turn must succeed cleanly (no stale quarantine).
+    let fresh_prompt: Vec<u32> = (0..6).map(|i| ((i * 3 + 1) % vocab) as u32).collect();
+    inner.scheduled_turn_opened(1);
+    inner.activate_paged_seq(1).unwrap();
+    let fresh_prefix = inner
+        .prime_prefix_state(&fresh_prompt, true, 32, &[], 0)
+        .unwrap();
+    let fresh_logits = f32_vec(
+        &inner
+            .paged_prefill(
+                &fresh_prompt,
+                &fresh_prefix,
+                Stream::default(DeviceType::Gpu),
+            )
+            .unwrap(),
+    );
+    let fresh_tok = argmax_u32(&fresh_logits);
+    let _ = inner
+        .run_scheduled_decode_greedy(&[(1, fresh_tok)])
+        .expect("fresh turn reusing seq 1 after turn-close fault teardown must succeed");
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Fault injection on Metal greedy AR rolling checkpoint capture:
+/// - Confirming the shared forward before solo/batched greedy AR rolling
+///   checkpoint capture fails the step cleanly and publishes no checkpoint.
+/// - A checkpoint cell GPU sync fault during solo greedy AR returns `Err`
+///   instead of returning `Ok(tok)`, quarantines `seq`, and publishes nothing.
+#[test]
+fn metal_int8_decode_prefix_greedy_ar_ckpt_fault_fails_step() {
+    if !mlx_core::accelerator::host_has_metal()
+        || !mlx_core::engine::persistence::compiled_forward_backend_available()
+    {
+        return;
+    }
+    let _host = memory::scoped_fixture_host();
+    let dir = std::env::temp_dir().join(format!(
+        "mlx-qwen4-greedy-ar-ckpt-fault-{}",
+        uuid::Uuid::new_v4()
+    ));
+    std::fs::create_dir_all(&dir).unwrap();
+    let gguf_path = dir.join("greedy-ar-ckpt-fault.gguf");
+    write_metal_tree_test_gguf(&gguf_path);
+
+    // Case 1: Solo greedy AR shared forward confirmation sync fault at boundary 32.
+    {
+        let (mut inner, _) = make_metal_tree_inner(&gguf_path, KvFormat::Int8, true);
+        let vocab = inner.decoder.config.vocab_size;
+        let prompt: Vec<u32> = (0..31).map(|i| ((i * 5 + 3) % vocab) as u32).collect();
+        inner.scheduled_turn_opened(1);
+        inner.activate_paged_seq(1).unwrap();
+        let prefix = inner.prime_prefix_state(&prompt, true, 32, &[], 0).unwrap();
+        let logits = f32_vec(
+            &inner
+                .paged_prefill(&prompt, &prefix, Stream::default(DeviceType::Gpu))
+                .unwrap(),
+        );
+        let tok0 = argmax_u32(&logits);
+
+        let err = {
+            let _fail_sync = mlx_core::array::fail_native_call_at(
+                "qwen4::decoder::decode_step_greedy_ckpt::sync",
+                "injected_solo_greedy_fwd_sync_fault",
+            );
+            inner
+                .run_scheduled_decode_greedy(&[(1, tok0)])
+                .err()
+                .expect("solo greedy AR forward confirmation fault must fail step")
+        };
+        assert!(
+            err.reason.contains("injected_solo_greedy_fwd_sync_fault"),
+            "unexpected error: {err}"
+        );
+        assert!(
+            inner.decoder.history.is_empty(),
+            "solo greedy AR forward confirmation fault must reset decoder"
+        );
+        assert!(
+            inner.prefix_states.store.entries().all(|e| e.depth() != 32),
+            "solo greedy AR forward confirmation fault must not publish depth-32 checkpoint"
+        );
+    }
+
+    // Case 2: Solo greedy AR checkpoint cell sync fault at boundary 32.
+    {
+        let (mut inner, _) = make_metal_tree_inner(&gguf_path, KvFormat::Int8, true);
+        let vocab = inner.decoder.config.vocab_size;
+        let prompt: Vec<u32> = (0..31).map(|i| ((i * 5 + 3) % vocab) as u32).collect();
+        inner.scheduled_turn_opened(1);
+        inner.activate_paged_seq(1).unwrap();
+        let prefix = inner.prime_prefix_state(&prompt, true, 32, &[], 0).unwrap();
+        let logits = f32_vec(
+            &inner
+                .paged_prefill(&prompt, &prefix, Stream::default(DeviceType::Gpu))
+                .unwrap(),
+        );
+        let tok0 = argmax_u32(&logits);
+
+        let err = {
+            let _fail_sync = mlx_core::array::fail_native_call_at(
+                "qwen4::prefix::decode_checkpoint::sync",
+                "injected_solo_greedy_cell_sync_fault",
+            );
+            inner
+                .run_scheduled_decode_greedy(&[(1, tok0)])
+                .err()
+                .expect("solo greedy AR checkpoint cell sync fault must fail step")
+        };
+        assert!(
+            err.reason.contains("injected_solo_greedy_cell_sync_fault"),
+            "unexpected error: {err}"
+        );
+        assert!(
+            inner.decoder.check_tree_commit_failed(1).is_err(),
+            "solo greedy AR checkpoint cell fault must quarantine seq 1"
+        );
+        assert!(
+            inner.prefix_states.store.entries().all(|e| e.depth() != 32),
+            "solo greedy AR checkpoint cell fault must not publish depth-32 checkpoint"
+        );
+    }
+
+    // Case 3: 2-lane greedy AR shared batch forward confirmation sync fault.
+    {
+        let (mut inner, _) = make_metal_tree_inner(&gguf_path, KvFormat::Int8, true);
+        let vocab = inner.decoder.config.vocab_size;
+        let prompts: [Vec<u32>; 2] = [
+            (0..31).map(|i| ((i * 7 + 1) % vocab) as u32).collect(),
+            (0..5).map(|i| ((i * 11 + 5) % vocab) as u32).collect(),
+        ];
+        let mut anchors = Vec::with_capacity(2);
+        for (idx, prompt) in prompts.iter().enumerate() {
+            let seq = (idx + 1) as u32;
+            inner.scheduled_turn_opened(seq);
+            inner.activate_paged_seq(seq).unwrap();
+            let prefix = inner.prime_prefix_state(prompt, true, 32, &[], 0).unwrap();
+            let logits = f32_vec(
+                &inner
+                    .paged_prefill(prompt, &prefix, Stream::default(DeviceType::Gpu))
+                    .unwrap(),
+            );
+            anchors.push(argmax_u32(&logits));
+        }
+
+        let err = {
+            let _fail_sync = mlx_core::array::fail_native_call_at(
+                "qwen4::decoder::decode_lanes_greedy_ckpt::sync",
+                "injected_lanes_greedy_fwd_sync_fault",
+            );
+            inner
+                .run_scheduled_decode_greedy(&[(1, anchors[0]), (2, anchors[1])])
+                .err()
+                .expect("2-lane greedy AR batch forward confirmation fault must fail batch")
+        };
+        assert!(
+            err.reason.contains("injected_lanes_greedy_fwd_sync_fault"),
+            "unexpected error: {err}"
+        );
+        assert!(
+            inner.prefix_states.store.entries().all(|e| e.depth() != 32),
+            "2-lane greedy AR batch forward fault must not publish depth-32 checkpoint"
+        );
+        let adapter = inner.decoder.paged.as_ref().unwrap();
+        assert!(
+            adapter.block_table_for(1).is_none() && adapter.block_table_for(2).is_none(),
+            "2-lane greedy AR batch forward fault must release both lanes cleanly"
+        );
     }
 
     let _ = std::fs::remove_dir_all(&dir);

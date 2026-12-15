@@ -664,7 +664,13 @@ impl PagedBackend for Inner {
                 promote_reuse = false;
             }
         }
-        let promoted = self.promote_bf16_decode_checkpoint_on_close(seq, promote_reuse);
+        let (promoted, capture_failed) =
+            self.promote_bf16_decode_checkpoint_on_close(seq, promote_reuse);
+        if capture_failed || self.decoder.check_tree_commit_failed(seq).is_err() {
+            keep_reuse = false;
+            promote_reuse = false;
+            self.decoder.clear_tree_commit_failed(seq);
+        }
         let final_id = promote_reuse
             .then(|| {
                 promoted.or_else(|| {
@@ -4905,6 +4911,11 @@ impl Inner {
             if !is_cp {
                 return Ok(());
             }
+            if self.metal_int8_decode_prefix_enabled() {
+                crate::transformer::paged_kv_cache_adapter::synchronize_gpu_streams_checked(
+                    "qwen4::prefix::decode_checkpoint::sync",
+                )?;
+            }
             let registered = self.decoder.paged.as_mut().is_some_and(|adapter| {
                 register_committed_blocks_incremental(adapter, depth, &keys, track.salt, &chain)
             });
@@ -5139,6 +5150,25 @@ impl Inner {
         }
     }
 
+    fn seq_needs_rolling_decode_checkpoint(&self, seq: SeqId) -> bool {
+        if !self.decode_checkpoint_enabled() {
+            return false;
+        }
+        let depth = if self.active_seq == Some(seq) {
+            self.decoder.history.len()
+        } else if let Some(state) = self.rows.get(&seq) {
+            state.history().len()
+        } else {
+            return false;
+        };
+        if depth == 0 || !depth.is_multiple_of(Self::bf16_decode_checkpoint_stride()) {
+            return false;
+        }
+        self.prefix_states.decode_tracks.get(&seq).is_some_and(|t| {
+            t.reuse && !t.is_media && t.checkpoint.is_none_or(|(_, _, prev)| depth > prev)
+        })
+    }
+
     fn maybe_capture_bf16_decode_checkpoint_with_stride_checked(
         &mut self,
         seq: SeqId,
@@ -5208,21 +5238,46 @@ impl Inner {
     /// (`disk.start` + `disk.published` + `disk.top_up`). Retires unpromoted
     /// checkpoints on `reuse == false` or stale mismatch.
     ///
-    /// Returns the promoted `EntryId` when promotion succeeded.
+    /// Returns `(promoted_id, capture_failed)` where `capture_failed` is `true`
+    /// when the turn-close exact-boundary capture/GPU confirmation failed and
+    /// live state must be invalidated rather than parked warm.
     fn promote_bf16_decode_checkpoint_on_close(
         &mut self,
         seq: SeqId,
         reuse: bool,
-    ) -> Option<EntryId> {
-        if reuse && self.decode_checkpoint_enabled() {
-            self.maybe_capture_bf16_decode_checkpoint_exact(seq);
+    ) -> (Option<EntryId>, bool) {
+        let mut capture_failed = false;
+        if reuse
+            && self.decode_checkpoint_enabled()
+            && let Err(err) = self.maybe_capture_bf16_decode_checkpoint_with_stride_checked(
+                seq,
+                prefix_state::BLOCK_ROWS,
+            )
+        {
+            tracing::warn!(
+                target: "mlx_core::qwen4_exp::prefix",
+                seq,
+                error = %err,
+                "failed to capture or confirm exact decode checkpoint on turn close; retiring rolling checkpoint and invalidating live state"
+            );
+            crate::array::synchronize();
+            capture_failed = true;
         }
-        let track = self.prefix_states.decode_tracks.remove(&seq)?;
-        let (cp_id, cp_pub, depth) = track.checkpoint?;
-        if !reuse || !track.reuse || track.is_media || !self.decode_checkpoint_enabled() {
+        let Some(track) = self.prefix_states.decode_tracks.remove(&seq) else {
+            return (None, capture_failed);
+        };
+        let Some((cp_id, cp_pub, depth)) = track.checkpoint else {
+            return (None, capture_failed);
+        };
+        if capture_failed
+            || !reuse
+            || !track.reuse
+            || track.is_media
+            || !self.decode_checkpoint_enabled()
+        {
             self.retire_rolling_decode_checkpoint(cp_id, cp_pub);
             self.telemetry.sync(&self.prefix_states);
-            return None;
+            return (None, capture_failed);
         }
         let valid_meta = (|| {
             let entry = self.prefix_states.store.get(cp_id)?;
@@ -5261,7 +5316,7 @@ impl Inner {
         let Some((tokens, extra_keys, chain, salt)) = valid_meta else {
             self.retire_rolling_decode_checkpoint(cp_id, cp_pub);
             self.telemetry.sync(&self.prefix_states);
-            return None;
+            return (None, false);
         };
         let registered = self.decoder.paged.as_mut().is_some_and(|adapter| {
             register_committed_blocks_incremental(adapter, depth, &extra_keys, salt, &chain)
@@ -5269,7 +5324,7 @@ impl Inner {
         if !registered {
             self.retire_rolling_decode_checkpoint(cp_id, cp_pub);
             self.telemetry.sync(&self.prefix_states);
-            return None;
+            return (None, false);
         }
         // Promote disposable Checkpoint -> durable Ordinary RAM state.
         self.prefix_states.store.reuse(cp_id, false);
@@ -5295,7 +5350,7 @@ impl Inner {
             depth,
             "promoted rolling decode checkpoint on turn close"
         );
-        Some(cp_id)
+        (Some(cp_id), false)
     }
 
     /// The groups the scheduler pins a prompt's prefill to as whole slices
@@ -8948,7 +9003,38 @@ impl Inner {
             let hidden = self.decoder.last_chunk_hidden.clone();
             self.observe_mtp(seq, &[token], &hidden)?;
         }
-        self.maybe_capture_bf16_decode_checkpoint(seq);
+        if self.metal_int8_decode_prefix_enabled() {
+            if self.seq_needs_rolling_decode_checkpoint(seq) {
+                if let Err(err) = MxArray::eval_arrays_with_context(
+                    &[&tok],
+                    "qwen4::decoder::decode_step_greedy_ckpt",
+                )
+                .and_then(|()| {
+                    crate::transformer::paged_kv_cache_adapter::synchronize_gpu_streams_checked(
+                        "qwen4::decoder::decode_step_greedy_ckpt::sync",
+                    )
+                }) {
+                    if let Some(adapter) = &mut self.decoder.paged {
+                        drain_paged_writes_before_release(adapter);
+                    } else {
+                        synchronize_gpu_streams();
+                    }
+                    self.decoder.reset();
+                    self.clear_saved_history();
+                    self.decoder
+                        .mark_tree_commit_failed(seq, err.reason.clone());
+                    return Err(err);
+                }
+                if let Err(err) = self.maybe_capture_bf16_decode_checkpoint_checked(seq) {
+                    crate::array::synchronize();
+                    self.decoder
+                        .mark_tree_commit_failed(seq, err.reason.clone());
+                    return Err(err);
+                }
+            }
+        } else {
+            self.maybe_capture_bf16_decode_checkpoint(seq);
+        }
         Ok(tok)
     }
     fn decode_lanes_greedy(&mut self, rows: &[(SeqId, u32)]) -> Result<MxArray> {
@@ -8981,21 +9067,48 @@ impl Inner {
             hidden.push(lane.state.last_chunk_hidden().to_vec());
             self.rows.insert(lane.seq, lane.state);
         }
-        if let Ok((_, ref mut lane_taps)) = result {
+        if let Ok((ref tokens, ref mut lane_taps)) = result {
             let mut post_err = None;
-            for ((&(seq, token), hidden), tap) in rows.iter().zip(&hidden).zip(lane_taps.iter_mut())
+            let metal_int8_ckpt = self.metal_int8_decode_prefix_enabled();
+            if metal_int8_ckpt
+                && rows
+                    .iter()
+                    .any(|&(seq, _)| self.seq_needs_rolling_decode_checkpoint(seq))
+                && let Err(err) = MxArray::eval_arrays_with_context(
+                    &[tokens],
+                    "qwen4::decoder::decode_lanes_greedy_ckpt",
+                )
+                .and_then(|()| {
+                    crate::transformer::paged_kv_cache_adapter::synchronize_gpu_streams_checked(
+                        "qwen4::decoder::decode_lanes_greedy_ckpt::sync",
+                    )
+                })
             {
-                if let Some(t) = tap.take() {
-                    self.record_earlier_draft_taps(seq, vec![t]);
-                }
-                if let Err(err) = self
-                    .activate_paged_seq(seq)
-                    .and_then(|()| self.observe_mtp(seq, &[token], hidden))
+                post_err = Some(err);
+            }
+            if post_err.is_none() {
+                for ((&(seq, token), hidden), tap) in
+                    rows.iter().zip(&hidden).zip(lane_taps.iter_mut())
                 {
-                    post_err = Some(err);
-                    break;
+                    if let Some(t) = tap.take() {
+                        self.record_earlier_draft_taps(seq, vec![t]);
+                    }
+                    if let Err(err) = self
+                        .activate_paged_seq(seq)
+                        .and_then(|()| self.observe_mtp(seq, &[token], hidden))
+                    {
+                        post_err = Some(err);
+                        break;
+                    }
+                    if metal_int8_ckpt {
+                        if let Err(err) = self.maybe_capture_bf16_decode_checkpoint_checked(seq) {
+                            post_err = Some(err);
+                            break;
+                        }
+                    } else {
+                        self.maybe_capture_bf16_decode_checkpoint(seq);
+                    }
                 }
-                self.maybe_capture_bf16_decode_checkpoint(seq);
             }
             if let Some(err) = post_err {
                 result = Err(err);
@@ -9079,7 +9192,38 @@ impl Inner {
             let hidden = self.decoder.last_chunk_hidden.clone();
             self.observe_mtp(seq, &[token], &hidden)?;
         }
-        self.maybe_capture_bf16_decode_checkpoint(seq);
+        if self.metal_int8_decode_prefix_enabled() {
+            if self.seq_needs_rolling_decode_checkpoint(seq) {
+                if let Err(err) = MxArray::eval_arrays_with_context(
+                    &[&logits],
+                    "qwen4::decoder::decode_step_ckpt",
+                )
+                .and_then(|()| {
+                    crate::transformer::paged_kv_cache_adapter::synchronize_gpu_streams_checked(
+                        "qwen4::decoder::decode_step_ckpt::sync",
+                    )
+                }) {
+                    if let Some(adapter) = &mut self.decoder.paged {
+                        drain_paged_writes_before_release(adapter);
+                    } else {
+                        synchronize_gpu_streams();
+                    }
+                    self.decoder.reset();
+                    self.clear_saved_history();
+                    self.decoder
+                        .mark_tree_commit_failed(seq, err.reason.clone());
+                    return Err(err);
+                }
+                if let Err(err) = self.maybe_capture_bf16_decode_checkpoint_checked(seq) {
+                    crate::array::synchronize();
+                    self.decoder
+                        .mark_tree_commit_failed(seq, err.reason.clone());
+                    return Err(err);
+                }
+            }
+        } else {
+            self.maybe_capture_bf16_decode_checkpoint(seq);
+        }
         Ok(logits)
     }
     /// `rows` through `Decoder::lanes_step`: each row's state leaves its
@@ -9111,16 +9255,47 @@ impl Inner {
             hidden.push(lane.state.last_chunk_hidden().to_vec());
             self.rows.insert(lane.seq, lane.state);
         }
-        if result.is_ok() {
-            result = (|| -> Result<()> {
+        if let Ok(ref logits) = result {
+            let mut post_err = None;
+            let metal_int8_ckpt = self.metal_int8_decode_prefix_enabled();
+            if metal_int8_ckpt
+                && rows
+                    .iter()
+                    .any(|&(seq, _)| self.seq_needs_rolling_decode_checkpoint(seq))
+                && let Err(err) = MxArray::eval_arrays_with_context(
+                    &[logits],
+                    "qwen4::decoder::decode_lanes_ckpt",
+                )
+                .and_then(|()| {
+                    crate::transformer::paged_kv_cache_adapter::synchronize_gpu_streams_checked(
+                        "qwen4::decoder::decode_lanes_ckpt::sync",
+                    )
+                })
+            {
+                post_err = Some(err);
+            }
+            if post_err.is_none() {
                 for (&(seq, token), hidden) in rows.iter().zip(&hidden) {
-                    self.activate_paged_seq(seq)?;
-                    self.observe_mtp(seq, &[token], hidden)?;
-                    self.maybe_capture_bf16_decode_checkpoint(seq);
+                    if let Err(err) = self
+                        .activate_paged_seq(seq)
+                        .and_then(|()| self.observe_mtp(seq, &[token], hidden))
+                    {
+                        post_err = Some(err);
+                        break;
+                    }
+                    if metal_int8_ckpt {
+                        if let Err(err) = self.maybe_capture_bf16_decode_checkpoint_checked(seq) {
+                            post_err = Some(err);
+                            break;
+                        }
+                    } else {
+                        self.maybe_capture_bf16_decode_checkpoint(seq);
+                    }
                 }
-                Ok(())
-            })()
-            .and(result);
+            }
+            if let Some(err) = post_err {
+                result = Err(err);
+            }
         }
         if let Err(ref err) = result {
             // `is_paged_allocation_blocked` fails atomically in `lane_start`
