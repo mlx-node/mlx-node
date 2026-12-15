@@ -2469,14 +2469,55 @@ export const ChatThread = memo(function ChatThread(props: ChatThreadProps): Reac
   const endsSeen = useRef({
     owner: props.conversationId ?? null,
     ends: new Map<number, NonNullable<ConversationState['lastEnd']>>(),
+    byTurnId: new Map<string, number>(),
   }).current;
   if (endsSeen.owner !== (props.conversationId ?? null)) {
     endsSeen.owner = props.conversationId ?? null;
     endsSeen.ends.clear();
+    endsSeen.byTurnId.clear();
   }
   const seenEnds = endsSeen.ends;
-  if (endTurn !== undefined && !endLive && props.lastEnd != null && props.lastEnd.outcome !== undefined)
+  const seenByTurnId = endsSeen.byTurnId;
+  if (endTurn !== undefined && !endLive && props.lastEnd != null && props.lastEnd.outcome !== undefined) {
     seenEnds.set(endTurn.start, props.lastEnd);
+    if (props.lastEnd.turnId !== undefined) seenByTurnId.set(props.lastEnd.turnId, endTurn.start);
+  } else if (
+    endLive &&
+    endTurn !== undefined &&
+    endTurn.entries.some((entry) => entry.kind === 'wake') &&
+    props.turn?.origin === 'wake' &&
+    props.lastEnd != null &&
+    props.lastEnd.outcome !== undefined &&
+    props.lastEnd.blocked === undefined &&
+    props.lastEnd.unsent !== true
+  ) {
+    // A wake turn starts without clearing `lastEnd`, so on a same-frame wake, intermediate wake render, or remount
+    // during the wake `props.lastEnd` still belongs to the immediately preceding cancelled turn.
+    let prev: ThreadTurn | undefined;
+    for (let i = endIndex - 1; i >= 0; i -= 1) {
+      const candidate = list[i]!;
+      if (candidate.end !== null || turnStartedAt(candidate) !== null) {
+        prev = candidate;
+        break;
+      }
+    }
+    const owner = props.lastEnd.turnId === undefined ? undefined : seenByTurnId.get(props.lastEnd.turnId);
+    if (
+      prev !== undefined &&
+      prev.end !== null &&
+      prev.end.stopReason === 'cancelled' &&
+      (owner === undefined || owner === prev.start || (endTurn !== undefined && owner === endTurn.start))
+    ) {
+      if (endTurn !== undefined && owner === endTurn.start) {
+        const stale = seenEnds.get(endTurn.start);
+        if (stale === props.lastEnd || (stale !== undefined && stale.turnId === props.lastEnd.turnId)) {
+          seenEnds.delete(endTurn.start);
+        }
+      }
+      seenEnds.set(prev.start, props.lastEnd);
+      if (props.lastEnd.turnId !== undefined) seenByTurnId.set(props.lastEnd.turnId, prev.start);
+    }
+  }
   const answered = liveLast && last.entries.some((entry) => entry.kind === 'assistant');
 
   const announce = useRef<{ started: number | null; end: ConversationState['lastEnd'] }>({

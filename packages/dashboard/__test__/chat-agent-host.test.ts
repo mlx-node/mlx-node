@@ -756,6 +756,97 @@ describe('Chat host', () => {
     });
   });
 
+  it('overlapping checkEndpoint calls collapse into one trailing follow-up probe so a stop event is never dropped', async () => {
+    let calls = 0;
+    let holdNext = false;
+    let releaseFirst: (() => void) | null = null;
+    await withFake(
+      'cancel',
+      async (fake) => {
+        const { sessionId } = await fake.host.createSession({ modelId: MODEL });
+        const started = fake.host.startTurn(sessionId, 'long', { modelId: MODEL });
+        await until(() => texts(fake).includes('Thinking'));
+        const callsBefore = calls;
+        holdNext = true;
+
+        // First probe is held on the old endpoint.
+        const first = fake.host.checkEndpoint();
+        expect(calls - callsBefore).toBe(1);
+        expect(releaseFirst).not.toBeNull();
+
+        // While the first probe is still in flight, the endpoint disappears and multiple overlapping
+        // checkEndpoint() calls arrive (e.g. a burst of runtime events ending with the engine-stop event).
+        // They must collapse into a single trailing follow-up probe without stacking concurrent reads.
+        fake.endpoint.current = null;
+        const followA = fake.host.checkEndpoint();
+        const followB = fake.host.checkEndpoint();
+        const followC = fake.host.checkEndpoint();
+        expect(calls - callsBefore).toBe(1);
+
+        // Once the first probe resolves with the stale endpoint, the single trailing follow-up runs with no
+        // further caller and cancels the turn as inference-lost.
+        releaseFirst!();
+        await Promise.all([first, followA, followB, followC]);
+        expect(calls - callsBefore).toBe(2);
+        expect((await started.done).outcome).toBe('inference-lost');
+      },
+      {
+        readEndpoint: async (holder) => {
+          calls += 1;
+          const snapshot = holder.current;
+          if (holdNext) {
+            holdNext = false;
+            await new Promise<void>((resolve) => {
+              releaseFirst = resolve;
+            });
+          }
+          return snapshot;
+        },
+      },
+    );
+  });
+
+  it('a replaced endpoint observed by a trailing checkEndpoint probe still cancels the active turn as inference-lost', async () => {
+    let holdNext = false;
+    let releaseFirst: (() => void) | null = null;
+    await withFake(
+      'cancel',
+      async (fake) => {
+        const { sessionId } = await fake.host.createSession({ modelId: MODEL });
+        const started = fake.host.startTurn(sessionId, 'long', { modelId: MODEL });
+        await until(() => texts(fake).includes('Thinking'));
+        const original = fake.endpoint.current!;
+        holdNext = true;
+
+        // First probe is held on the original endpoint.
+        const first = fake.host.checkEndpoint();
+        expect(releaseFirst).not.toBeNull();
+
+        // Engine stops and is quickly republished with a new URL/PID while the first probe is still in flight.
+        fake.endpoint.current = null;
+        const stopEvent = fake.host.checkEndpoint();
+        fake.endpoint.current = { ...original, url: 'http://127.0.0.1:9', pid: original.pid + 1 };
+        const restartEvent = fake.host.checkEndpoint();
+
+        releaseFirst!();
+        await Promise.all([first, stopEvent, restartEvent]);
+        expect((await started.done).outcome).toBe('inference-lost');
+      },
+      {
+        readEndpoint: async (holder) => {
+          const snapshot = holder.current;
+          if (holdNext) {
+            holdNext = false;
+            await new Promise<void>((resolve) => {
+              releaseFirst = resolve;
+            });
+          }
+          return snapshot;
+        },
+      },
+    );
+  });
+
   it('no endpoint file: the start fails as inference-stopped and nothing is spawned', async () => {
     await withFake('chat-basic', async (fake) => {
       fake.endpoint.current = null;
