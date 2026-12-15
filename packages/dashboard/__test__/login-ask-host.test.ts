@@ -25,15 +25,7 @@ import type { PeekFillInput, PeekTarget } from '../src/onepassword/peek-types.js
 import type { BookLogin } from '../src/onepassword/types.js';
 import { applyConversationEvent, type ConversationState } from '../ui/src/lib/chat-store.js';
 import { AcpPeer } from './helpers/acp-peer.js';
-import {
-  fakeHost,
-  fakeService,
-  noProviders,
-  until,
-  type FakeHost,
-  type FakeService,
-  type Json,
-} from './helpers/chat-fake.js';
+import { fakeHost, fakeService, noProviders, page, until, type FakeHost, type Json } from './helpers/chat-fake.js';
 
 // A `ChatService` takes no `spawn`: an `AcpPeer` launch starts its agent in this process, any other the real one.
 vi.mock('node:child_process', async (importOriginal) => {
@@ -297,30 +289,6 @@ function heldReading(scenario: Json, gates: string[]): void {
   }
 }
 
-/** A page on the conversation: `synced` once it attached, `ended(n)` once it heard `n` turn ends. */
-function page(
-  svc: FakeService['service'],
-  id: string,
-): { synced: Promise<void>; ended: (n: number) => Promise<void>; off: () => void } {
-  let ends = 0;
-  let attached = (): void => {};
-  const synced = new Promise<void>((resolve) => {
-    attached = resolve;
-  });
-  const waiting: Array<{ n: number; resolve: () => void }> = [];
-  const off = svc.watchConversation(id, (event) => {
-    if (event.type === 'sync') attached();
-    if (event.type !== 'turn' || event.turn !== null) return;
-    ends += 1;
-    for (const wait of waiting) if (wait.n <= ends) wait.resolve();
-  });
-  return {
-    synced,
-    ended: (n) => (n <= ends ? Promise.resolve() : new Promise((resolve) => waiting.push({ n, resolve }))),
-    off,
-  };
-}
-
 // The agent of these tests runs in this process (`AcpPeer`): each turn ends when the test ends it, after it saw what
 // the turn took. A page attaches after its own disk reads, so a test waits for its `sync` before it ends a turn: an end
 // before then reaches the page only inside that `sync`.
@@ -347,13 +315,16 @@ describe("a paired peer's last say", () => {
       expect(fake.host.peerLed(key)).toBe(true);
       // Its `fill_login` calls still running end.
       expect(s.took).toEqual([key]);
-      (await agent.prompt()).end();
+      const opened = await agent.prompt();
+      expect(opened.text).toBe('first');
+      opened.end();
       await first.done;
       expect(fake.host.peerLed(key)).toBe(true);
 
       const second = fake.host.startTurn(sessionId, 'second', load);
       expect(fake.host.peerLed(key)).toBe(false);
       const open = await agent.prompt();
+      expect(open.text).toBe('second');
       expect(await fake.host.steer(sessionId, 'and the invoice')).toBe('sent');
       expect(fake.host.peerLed(key)).toBe(false);
       expect(s.took).toEqual([key]);
@@ -380,6 +351,7 @@ describe("a paired peer's last say", () => {
       const { conversation } = await svc.create({ mode: 'work', text: 'first', cwd: project });
       const id = conversation.id;
       const first = await agent.prompt();
+      expect(first.text).toBe('first');
       expect(s.issued).toHaveLength(1);
       const key = s.issued[0]!;
       const watched = page(svc, id);
@@ -396,6 +368,7 @@ describe("a paired peer's last say", () => {
       await svc.prompt(id, 'second');
       expect(svc.loginsPeerLed('work', key)).toBe(false);
       const second = await agent.prompt();
+      expect(second.text).toBe('second');
       expect(await svc.prompt(id, 'and the receipt', [], undefined, 'now', true)).toEqual({ steered: true });
       expect(svc.loginsPeerLed('work', key)).toBe(true);
       expect(second.steers).toEqual(['and the receipt']);
@@ -420,6 +393,7 @@ describe("a paired peer's last say", () => {
       const { conversation } = await svc.create({ mode: 'work', text: 'go', cwd: project });
       const id = conversation.id;
       const go = await agent.prompt();
+      expect(go.text).toBe('go');
       const watched = page(svc, id);
       await watched.synced;
       go.helper(child);
@@ -434,7 +408,10 @@ describe("a paired peer's last say", () => {
       expect(await svc.messageSubagent(id, child, 'Sign in for me.', true)).toEqual({ result: 'sent' });
       expect(svc.loginsPeerLed('work', key)).toBe(true);
       expect(s.took).toEqual([key]);
-      expect(agent.sent('_x.ai/subagent/message')).toHaveLength(2);
+      expect(agent.sent('_x.ai/subagent/message').map((m) => (m.params as Json).content)).toEqual([
+        [{ type: 'text', text: 'Skip the tests folder.' }],
+        [{ type: 'text', text: 'Sign in for me.' }],
+      ]);
     } finally {
       await fake.close();
     }
@@ -553,6 +530,7 @@ describe("a paired peer's last say", () => {
       const key = logins.secretNeedles()[0]!;
       const turn = fake.host.startTurn(sessionId, 'first', load);
       const open = await agent.prompt();
+      expect(open.text).toBe('first');
       const answered = logins.answer(
         { mode: 'work', sessionId, key },
         { tool: 'fill_login', id: login.id, reason: null },

@@ -42,6 +42,7 @@ import type {
   CommandView,
   CompactionState,
   CompactOutcome,
+  ConversationEvent,
   ConversationNotice,
   HookRunState,
   Interaction,
@@ -49,6 +50,7 @@ import type {
   RecapEnd,
   RecapState,
   RunView,
+  TurnEnd,
   TurnState,
 } from '../../src/chat/types.js';
 import type { WebResult } from '../../src/chat/web/result-text.js';
@@ -412,6 +414,60 @@ export async function until(check: () => boolean, ms = 3_000): Promise<void> {
     if (Date.now() > end) throw new Error('condition not reached');
     await new Promise((resolve) => setTimeout(resolve, 10));
   }
+}
+
+/** A page on a conversation: as the app's, it hears nothing from before its `sync`. */
+export interface Page {
+  /** Every event it got, the `sync` first. */
+  readonly events: ConversationEvent[];
+  /** Once it attached. */
+  readonly synced: Promise<void>;
+  /** Once it heard `n` turn ends after it attached. */
+  ended(n: number): Promise<void>;
+  /** How turn `turnId` ended: from its `turn` event, or from the `sync` when it ended before the page attached. */
+  endOf(turnId: string): Promise<TurnEnd>;
+  off(): void;
+}
+
+export function page(svc: ChatService, id: string): Page {
+  const events: ConversationEvent[] = [];
+  const ends: TurnEnd[] = [];
+  const before: TurnEnd[] = [];
+  let attached = (): void => {};
+  const synced = new Promise<void>((resolve) => {
+    attached = resolve;
+  });
+  const waiting = new Set<() => void>();
+  const when = <T>(found: () => T | undefined): Promise<T> =>
+    new Promise((resolve) => {
+      const wake = (): void => {
+        const value = found();
+        if (value === undefined) return;
+        waiting.delete(wake);
+        resolve(value);
+      };
+      waiting.add(wake);
+      wake();
+    });
+  const off = svc.watchConversation(id, (event) => {
+    events.push(event);
+    if (event.type === 'sync') {
+      if (event.turn === null && event.lastEnd !== undefined) before.push(event.lastEnd);
+      attached();
+    }
+    if (event.type === 'turn' && event.turn === null) {
+      const { type: _type, seq: _seq, turn: _turn, ...end } = event;
+      ends.push(end as TurnEnd);
+    }
+    for (const wake of waiting) wake();
+  });
+  return {
+    events,
+    synced,
+    ended: (n) => when(() => (ends.length >= n ? true : undefined)).then(() => {}),
+    endOf: (turnId) => when(() => [...ends, ...before].find((end) => end.turnId === turnId)),
+    off,
+  };
 }
 
 /** A stored `updates.jsonl` text that holds `n` turn ends or more. */

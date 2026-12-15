@@ -11,7 +11,7 @@ import { join } from 'node:path';
 import { describe, expect, it } from 'vite-plus/test';
 
 import { AgentHostError } from '../src/chat/agent/agent-host.js';
-import { fakeHost, fakeService, until, type FakeHost, type Json } from './helpers/chat-fake.js';
+import { fakeHost, fakeService, page, until, type FakeHost, type Json } from './helpers/chat-fake.js';
 
 const MODEL = 'qwen3.5-4b';
 
@@ -336,14 +336,12 @@ describe('an agent line the Control Panel cannot handle', () => {
   it('stops the agent as a protocol error and leaves the Control Panel running', async () => {
     const fake = fakeService('deep-raw-input');
     try {
-      const { conversation } = await fake.service.create({ mode: 'chat', text: 'hi' });
-      const ends: string[] = [];
-      const off = fake.service.watchConversation(conversation.id, (event) => {
-        if (event.type === 'turn' && event.turn === null) ends.push(event.outcome ?? '');
-      });
-      await until(() => ends.length === 1, 10_000);
-      off();
-      expect(ends).toEqual(['agent-crashed']);
+      const { conversation, turnId } = await fake.service.create({ mode: 'chat', text: 'hi' });
+      // The real agent, as the host stops its process: the turn may end before the page attaches.
+      const watch = page(fake.service, conversation.id);
+      const end = await watch.endOf(turnId);
+      watch.off();
+      expect(end.outcome).toBe('agent-crashed');
       const state = await fake.service.state();
       expect(state.modes.chat.failure?.code).toBe('agent-protocol-error');
     } finally {

@@ -1,7 +1,8 @@
 /**
- * A Work agent in the test process, behind the host's `spawn`: the same replies as `fake-agent.mjs` for the calls of a
- * start, a session, a steer, a subagent message and a recap, each answered at once, and each `session/prompt` held
- * until the test ends it. No child process, no gate file, no timer: the test drives every step.
+ * A Work or Chat agent in the test process, behind the host's `spawn`: the same replies as `fake-agent.mjs` for the
+ * calls of a start, a session, a steer, a subagent message and a recap, each answered at once, and each
+ * `session/prompt` held until the test ends it. No child process, no gate file, no timer: the test drives every step.
+ * It stores no session on disk, so a Control Panel restart cannot find its conversations.
  *
  * A `ChatService` has no `spawn` option: its test routes `node:child_process` `spawn` through {@link peerSpawn} and
  * gives the service {@link AcpPeer.launch}.
@@ -43,6 +44,11 @@ interface PeerSession {
   id: string;
   cwd: string;
   model: string;
+  /** Started with no `agentProfile`, as `fake-agent.mjs` tells Work from Chat. */
+  work: boolean;
+  /** The app servers it was given, ready once the reply went. */
+  servers: number;
+  mcpReady: boolean;
   /** Prompts that ended. */
   prompts: number;
   /** The address of each subagent still running → its id. */
@@ -84,6 +90,8 @@ export class PeerPrompt {
     private readonly proc: PeerProcess,
     private readonly session: PeerSession,
     private readonly id: unknown,
+    /** The text of its first block, which `fake-agent.mjs` matches its scripts against. */
+    readonly text: string,
   ) {}
 
   say(text: string): void {
@@ -282,16 +290,25 @@ export class AcpPeer {
       case 'session/load': {
         const loaded = method === 'session/load';
         const sessionId = loaded ? String(params.sessionId) : randomUUID();
+        const servers = Array.isArray(params.mcpServers) ? (params.mcpServers as Json[]) : [];
+        const ready = servers.map((server) => String(server.name)).filter((n) => APP_SERVERS.includes(n));
         const s = this.sessions.get(sessionId) ?? {
           id: sessionId,
           cwd: realCwd(String(params.cwd)),
           model: requestedModel(params),
+          work: true,
+          servers: 0,
+          mcpReady: false,
           prompts: 0,
           helpers: new Map<string, string>(),
           open: null,
         };
+        const meta = params._meta as Json | undefined;
+        s.work = !(typeof meta?.agentProfile === 'object' && meta.agentProfile !== null);
+        s.servers = ready.length;
+        s.mcpReady = false;
         this.sessions.set(sessionId, s);
-        proc.update(s, 'available_commands_update', { availableCommands: commandRows(), _meta: { tools: [] } });
+        proc.update(s, 'available_commands_update', { availableCommands: commandRows(s), _meta: { tools: [] } });
         proc.send({
           method: '_x.ai/session_notification',
           params: { sessionId, update: { sessionUpdate: 'model_changed', model_id: s.model } },
@@ -304,8 +321,8 @@ export class AcpPeer {
             : { sessionId, ...replied, _meta: { currentWorkingDirectory: s.cwd, 'x.ai/sessionDetail': detail } },
         );
         // The app servers it was given report ready at once: the host's start waits on no timer.
-        const servers = Array.isArray(params.mcpServers) ? (params.mcpServers as Json[]) : [];
-        for (const name of servers.map((server) => String(server.name)).filter((n) => APP_SERVERS.includes(n))) {
+        s.mcpReady = true;
+        for (const name of ready) {
           proc.send({
             method: '_x.ai/mcp/server_status',
             params: { sessionId, name, source: 'local', status: 'ready', reason: 'initialized', tools: null },
@@ -317,7 +334,10 @@ export class AcpPeer {
         if (session === undefined) return proc.send({ id, error: { code: -32601, message: 'Method not found' } });
         return reply({ result: infoResult(session) });
       case '_x.ai/commands/list':
-        return reply({ commands: commandRows(), tools: [] });
+        if (session === undefined) {
+          return proc.send({ id, error: { code: -32600, message: 'Invalid request', data: 'unknown session id' } });
+        }
+        return reply({ commands: commandRows(session), tools: [] });
       case 'session/set_model':
         if (session === undefined || !MODELS.some((m) => m.modelId === params.modelId)) {
           return proc.send({ id, error: { code: -32602, message: 'Invalid params' } });
@@ -326,7 +346,8 @@ export class AcpPeer {
         return reply({ _meta: { model: { Ok: session.model } } });
       case 'session/prompt': {
         if (session === undefined) return proc.send({ id, error: { code: -32602, message: 'Invalid params' } });
-        const prompt = new PeerPrompt(proc, session, id);
+        const blocks = Array.isArray(params.prompt) ? (params.prompt as Json[]) : [];
+        const prompt = new PeerPrompt(proc, session, id, typeof blocks[0]?.text === 'string' ? blocks[0].text : '');
         session.open = prompt;
         const waiter = this.promptWaiters.shift();
         if (waiter !== undefined) waiter(prompt);
@@ -339,18 +360,27 @@ export class AcpPeer {
       case '_x.ai/interject': {
         if (session === undefined) return proc.send({ id, error: { code: -32602, message: 'Invalid params' } });
         // The agent runs a steer that finds no open prompt as a turn of its own; this peer runs none.
-        if (session.open === null) throw new Error(`steer with no open prompt: ${String(params.text)}`);
+        const text = typeof params.text === 'string' ? params.text : '';
+        if (session.open === null) throw new Error(`steer with no open prompt: ${text}`);
         reply({ result: { status: 'queued' } });
         proc.send({
           method: '_x.ai/session/interjection',
-          params: { sessionId: session.id, text: params.text, interjectionId: params.interjectionId },
+          params: { sessionId: session.id, text, interjectionId: params.interjectionId },
         });
-        session.open.steers.push(String(params.text));
+        session.open.steers.push(text);
         return;
       }
       case '_x.ai/subagent/message': {
         if (proc.command.env.GROK_ACTIVE_AGENT_MESSAGES !== '1') {
           return proc.send({ id, error: { code: -32601, message: 'Method not found' } });
+        }
+        // As `fake-agent.mjs`: one text block, 1 byte to 32 KiB, to a running subagent of the session.
+        const content = Array.isArray(params.content) ? (params.content as Json[]) : [];
+        const text = content.length === 1 && content[0]?.type === 'text' ? content[0].text : null;
+        if (typeof text !== 'string') return reply({ result: { kind: 'unsupported_content' } });
+        const bytes = Buffer.byteLength(text, 'utf8');
+        if (bytes === 0 || bytes > 32 * 1024) {
+          return reply({ result: { kind: 'limit', maxBytes: 32 * 1024, observedBytes: bytes } });
         }
         const running = session?.helpers.has(String(params.agentAddress)) === true;
         return reply({ result: running ? { kind: 'accepted', messageId: randomUUID() } : { kind: 'rejected' } });
@@ -411,8 +441,9 @@ function configOptions(model: string): Json[] {
   ];
 }
 
-function commandRows(): Json[] {
-  return BUILTINS.filter((b) => WORK_GATES.includes(b.gate)).map((b) => ({
+function commandRows(session: PeerSession): Json[] {
+  const gates = session.work ? WORK_GATES : ['AlwaysOn'];
+  return BUILTINS.filter((b) => gates.includes(b.gate)).map((b) => ({
     name: b.name,
     description: b.description,
     ...(b.hint === null ? {} : { input: { hint: b.hint } }),
@@ -427,7 +458,7 @@ function infoResult(session: PeerSession): Json {
   return {
     sessionId: session.id,
     cwd: session.cwd,
-    agentName: 'grok-build-plan',
+    agentName: session.work ? 'grok-build-plan' : 'mlx-chat',
     model: session.model,
     apiBackend: 'Messages',
     turns,
@@ -436,7 +467,7 @@ function infoResult(session: PeerSession): Json {
       used,
       total,
       systemPromptTokens: 432,
-      toolDefinitionsCount: 20,
+      toolDefinitionsCount: session.work ? 20 : 2,
       toolDefinitionsTokens: 261,
       compactionCount: 0,
       turnCount: turns,
@@ -449,6 +480,9 @@ function infoResult(session: PeerSession): Json {
       usageCategories: [
         { label: 'Skills', tokens: 94, detail: '1 skill' },
         { label: 'Workflows', tokens: 119, detail: '1 workflow' },
+        ...(session.mcpReady && session.servers > 0
+          ? [{ label: 'MCP servers', tokens: 61, detail: `${session.servers} server` }]
+          : []),
       ],
     },
   };
