@@ -4954,10 +4954,16 @@ impl Inner {
                 )?;
             }
             self.decoder.check_tree_commit_failed(seq)?;
-            if let Some((boundary, cell)) = boundary_capture {
-                self.store_bf16_decode_checkpoint(seq, boundary, cell);
+            let ckpt_res = if let Some((boundary, cell)) = boundary_capture {
+                self.store_bf16_decode_checkpoint_checked(seq, boundary, cell)
             } else {
-                self.maybe_capture_bf16_decode_checkpoint(seq);
+                self.maybe_capture_bf16_decode_checkpoint_checked(seq)
+            };
+            if let Err(err) = ckpt_res {
+                crate::array::synchronize();
+                self.decoder
+                    .mark_tree_commit_failed(seq, err.reason.clone());
+                return Err(err);
             }
         }
         Ok(())

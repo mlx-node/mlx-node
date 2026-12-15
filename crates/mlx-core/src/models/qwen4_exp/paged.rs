@@ -4809,26 +4809,45 @@ impl Inner {
         }
     }
 
-    /// Store a pre-captured rolling decode `Cell` (Design B BF16 CUDA or the
-    /// Metal INT8 decode-prefix feature) at `depth` (must be a positive
-    /// multiple of `BLOCK_ROWS = 32`) as a disposable
-    /// `StateClass::Checkpoint`, registering blocks `0..depth/32` and retiring
-    /// only this turn's previous rolling decode checkpoint.
-    pub(super) fn store_bf16_decode_checkpoint(
+    /// Confirm that every GPU operation backing a Metal INT8 rolling decode
+    /// checkpoint `Cell` (quantization, deep copies, or GDN replay-settle) has
+    /// executed and completed cleanly before registering its KV blocks in
+    /// `BlockAllocator` or publishing it into `prefix_states.store`.
+    ///
+    /// Leaves CUDA Design B untouched.
+    fn confirm_metal_decode_checkpoint_cell(&self, cell: &prefix_state::Cell) -> Result<()> {
+        if !self.metal_int8_decode_prefix_enabled() {
+            return Ok(());
+        }
+        let refs: Vec<&MxArray> = cell.arrays().collect();
+        if !refs.is_empty() {
+            MxArray::eval_arrays_with_context(&refs, "qwen4::prefix::decode_checkpoint")?;
+        }
+        crate::transformer::paged_kv_cache_adapter::synchronize_gpu_streams_checked(
+            "qwen4::prefix::decode_checkpoint::sync",
+        )?;
+        Ok(())
+    }
+
+    /// Checked variant of [`Self::store_bf16_decode_checkpoint`]: confirms any
+    /// Metal INT8 checkpoint `Cell` GPU work before registering committed KV
+    /// blocks or inserting into `prefix_states.store`, returning `Err` so
+    /// callers can quarantine the sequence without publishing unconfirmed state.
+    pub(super) fn store_bf16_decode_checkpoint_checked(
         &mut self,
         seq: SeqId,
         depth: usize,
         cell: prefix_state::Cell,
-    ) {
+    ) -> Result<()> {
         use crate::models::qwen3_5::dflash2_state::store::{Lineage, StateClass, lineage_bytes};
         if !self.decode_checkpoint_enabled()
             || depth == 0
             || !depth.is_multiple_of(prefix_state::BLOCK_ROWS)
         {
-            return;
+            return Ok(());
         }
         let Some(track) = self.prefix_states.decode_tracks.get(&seq).copied() else {
-            return;
+            return Ok(());
         };
         if !track.reuse
             || track.is_media
@@ -4836,12 +4855,12 @@ impl Inner {
                 .checkpoint
                 .is_some_and(|(_, _, prev_depth)| depth <= prev_depth)
         {
-            return;
+            return Ok(());
         }
         let blocks = depth / prefix_state::BLOCK_ROWS;
         let grid = self.decoder.prefill_slice_size();
         if self.decoder.history.len() < depth {
-            return;
+            return Ok(());
         }
         let keys = vec![Vec::new(); blocks];
         let chain =
@@ -4853,16 +4872,16 @@ impl Inner {
                 track.salt,
             ) {
                 Some(c) if c.len() == blocks => c,
-                _ => return,
+                _ => return Ok(()),
             };
         {
             let Some(adapter) = self.decoder.paged.as_ref() else {
-                return;
+                return Ok(());
             };
             if adapter.request_tokens().len() < depth
                 || adapter.request_tokens()[..depth] != self.decoder.history[..depth]
             {
-                return;
+                return Ok(());
             }
             self.prefix_states.prune(adapter, grid);
         }
@@ -4884,14 +4903,14 @@ impl Inner {
                 .map(|e| (e.publication(), e.checkpoint()))
         {
             if !is_cp {
-                return;
+                return Ok(());
             }
             let registered = self.decoder.paged.as_mut().is_some_and(|adapter| {
                 register_committed_blocks_incremental(adapter, depth, &keys, track.salt, &chain)
             });
             if !registered {
                 self.prefix_states.counters.refused_register += 1;
-                return;
+                return Ok(());
             }
             drop(cell);
             self.prefix_states.store.reuse(existing_id, true);
@@ -4906,7 +4925,7 @@ impl Inner {
                 self.retire_rolling_decode_checkpoint(old_id, old_pub);
             }
             self.telemetry.sync(&self.prefix_states);
-            return;
+            return Ok(());
         }
         let need =
             super::memory::state_bytes(&self.decoder.config, depth as u64, grid as u64, false)
@@ -4921,11 +4940,11 @@ impl Inner {
                 } => (idle_victims, victims),
                 StateRoomPlan::RefusedRoom => {
                     self.prefix_states.counters.refused_room += 1;
-                    return;
+                    return Ok(());
                 }
                 StateRoomPlan::RefusedLive => {
                     self.prefix_states.counters.refused_live += 1;
-                    return;
+                    return Ok(());
                 }
             };
         // `cell` is already allocated in `anonymous_active_memory()` (and
@@ -4933,17 +4952,18 @@ impl Inner {
         // double-charging `need`.
         if !self.state_fits_live_for_store(0, 0, 0) {
             self.prefix_states.counters.refused_live += 1;
-            return;
+            return Ok(());
         }
+        self.confirm_metal_decode_checkpoint_cell(&cell)?;
         {
             let Some(adapter) = self.decoder.paged.as_mut() else {
-                return;
+                return Ok(());
             };
             let registered =
                 register_committed_blocks_incremental(adapter, depth, &keys, track.salt, &chain);
             if !registered {
                 self.prefix_states.counters.refused_register += 1;
-                return;
+                return Ok(());
             }
         }
         self.evict_planned_idle_rows(seq, &idle_victims);
@@ -4968,7 +4988,7 @@ impl Inner {
                 Ok(inserted) => (inserted.id, inserted.new),
                 Err(_) => {
                     states.counters.refused_register += 1;
-                    return;
+                    return Ok(());
                 }
             }
         };
@@ -4977,7 +4997,7 @@ impl Inner {
             .get(id)
             .map(|e| (e.publication(), e.checkpoint()))
         else {
-            return;
+            return Ok(());
         };
         if is_new {
             states.counters.published += 1;
@@ -4996,6 +5016,31 @@ impl Inner {
             self.retire_rolling_decode_checkpoint(old_id, old_pub);
         }
         self.telemetry.sync(&self.prefix_states);
+        Ok(())
+    }
+
+    /// Store a pre-captured rolling decode `Cell` (Design B BF16 CUDA or the
+    /// Metal INT8 decode-prefix feature) at `depth` (must be a positive
+    /// multiple of `BLOCK_ROWS = 32`) as a disposable
+    /// `StateClass::Checkpoint`, registering blocks `0..depth/32` and retiring
+    /// only this turn's previous rolling decode checkpoint.
+    pub(super) fn store_bf16_decode_checkpoint(
+        &mut self,
+        seq: SeqId,
+        depth: usize,
+        cell: prefix_state::Cell,
+    ) {
+        if let Err(err) = self.store_bf16_decode_checkpoint_checked(seq, depth, cell) {
+            tracing::warn!(
+                target: "mlx_core::qwen4_exp::prefix",
+                seq,
+                depth,
+                error = %err,
+                "failed to confirm decode checkpoint GPU work; skipping publication and quarantining seq"
+            );
+            crate::array::synchronize();
+            self.decoder.mark_tree_commit_failed(seq, err.reason);
+        }
     }
 
     /// Mid-decode rolling decode-checkpoint stride: 512 tokens
@@ -5094,22 +5139,50 @@ impl Inner {
         }
     }
 
-    fn maybe_capture_bf16_decode_checkpoint_with_stride(&mut self, seq: SeqId, stride: usize) {
+    fn maybe_capture_bf16_decode_checkpoint_with_stride_checked(
+        &mut self,
+        seq: SeqId,
+        stride: usize,
+    ) -> Result<()> {
         if !self.decode_checkpoint_enabled() || self.active_seq != Some(seq) {
-            return;
+            return Ok(());
         }
         let depth = self.decoder.history.len();
         if depth == 0 || !depth.is_multiple_of(stride) {
-            return;
+            return Ok(());
         }
         if !self.preflight_bf16_decode_checkpoint(seq, depth) {
-            return;
+            return Ok(());
         }
         let grid = self.decoder.prefill_slice_size();
-        let Ok(Some(cell)) = self.decoder.cell(grid) else {
-            return;
+        let Some(cell) = self.decoder.cell(grid)? else {
+            return Ok(());
         };
-        self.store_bf16_decode_checkpoint(seq, depth, cell);
+        self.store_bf16_decode_checkpoint_checked(seq, depth, cell)
+    }
+
+    pub(super) fn maybe_capture_bf16_decode_checkpoint_checked(
+        &mut self,
+        seq: SeqId,
+    ) -> Result<()> {
+        self.maybe_capture_bf16_decode_checkpoint_with_stride_checked(
+            seq,
+            Self::bf16_decode_checkpoint_stride(),
+        )
+    }
+
+    fn maybe_capture_bf16_decode_checkpoint_with_stride(&mut self, seq: SeqId, stride: usize) {
+        if let Err(err) = self.maybe_capture_bf16_decode_checkpoint_with_stride_checked(seq, stride)
+        {
+            tracing::warn!(
+                target: "mlx_core::qwen4_exp::prefix",
+                seq,
+                error = %err,
+                "failed to capture or confirm decode checkpoint; skipping publication and quarantining seq"
+            );
+            crate::array::synchronize();
+            self.decoder.mark_tree_commit_failed(seq, err.reason);
+        }
     }
 
     /// Fast O(1) decode-step hook: if `seq` is currently right on a rolling
@@ -8875,6 +8948,7 @@ impl Inner {
             let hidden = self.decoder.last_chunk_hidden.clone();
             self.observe_mtp(seq, &[token], &hidden)?;
         }
+        self.maybe_capture_bf16_decode_checkpoint(seq);
         Ok(tok)
     }
     fn decode_lanes_greedy(&mut self, rows: &[(SeqId, u32)]) -> Result<MxArray> {
@@ -8921,6 +8995,7 @@ impl Inner {
                     post_err = Some(err);
                     break;
                 }
+                self.maybe_capture_bf16_decode_checkpoint(seq);
             }
             if let Some(err) = post_err {
                 result = Err(err);

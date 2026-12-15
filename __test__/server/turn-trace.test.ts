@@ -3234,6 +3234,98 @@ describe('TurnTraceModel', () => {
     });
   });
 
+  it('isolates prompt-reuse baselines by cacheSalt without leaking raw salt strings to traces', async () => {
+    let clock = FIXED_NOW;
+    const results = [
+      makeResult({ promptTokens: 20_000, cachedTokens: 15_000 }),
+      makeResult({ promptTokens: 25_000, cachedTokens: 2_000 }),
+      makeResult({ promptTokens: 22_000, cachedTokens: 18_000 }),
+      makeResult({ promptTokens: 30_000, cachedTokens: 24_000 }),
+      makeResult({ promptTokens: 10_000, cachedTokens: 0 }),
+      makeResult({ promptTokens: 12_000, cachedTokens: 9_000 }),
+    ];
+    let next = 0;
+    const inner = makeInner({
+      chatSessionStart: vi.fn(async () => results[next++]!),
+    });
+    const model = new TurnTraceModel(inner, deps({ now: () => clock }));
+    const headers = {
+      'x-grok-session-id': '01a274e0-6d45-731e-902a-5de76c76e72d',
+      'x-grok-turn-idx': '1',
+      'x-mlx-perf-metrics': 'true',
+    };
+    const saltA = 'tenant-alpha-secret-salt-001';
+    const saltB = 'tenant-beta-secret-salt-002';
+
+    const makeCfg = (cacheSalt?: string): TracedChatConfig => {
+      const cfg: TracedChatConfig = cacheSalt === undefined ? {} : { cacheSalt };
+      stampClient(cfg, headers);
+      return cfg;
+    };
+
+    // Turn 1: saltA establishes its own baseline at FIXED_NOW + 10.
+    clock = FIXED_NOW + 10;
+    await model.chatSessionStart([], makeCfg(saltA));
+
+    // Turn 2: same session + clientCall, different cacheSalt (saltB) -> independent baseline.
+    clock = FIXED_NOW + 20;
+    await model.chatSessionStart([], makeCfg(saltB));
+
+    // Turn 3: back to saltA -> compares against Turn 1 (20_000), not Turn 2 (25_000).
+    clock = FIXED_NOW + 60;
+    await model.chatSessionStart([], makeCfg(saltA));
+
+    // Turn 4: back to saltB -> compares against Turn 2 (25_000).
+    clock = FIXED_NOW + 100;
+    await model.chatSessionStart([], makeCfg(saltB));
+
+    // Turn 5: unsalted (undefined) -> independent of saltA and saltB.
+    clock = FIXED_NOW + 150;
+    await model.chatSessionStart([], makeCfg(undefined));
+
+    // Turn 6: empty string salt -> same unsalted namespace as undefined (compares against Turn 5).
+    clock = FIXED_NOW + 200;
+    await model.chatSessionStart([], makeCfg(''));
+
+    const [turn1, turn2, turn3, turn4, turn5, turn6] = readTraceLines(dir);
+    expect('prevPromptTokens' in turn1!).toBe(false);
+    expect('prefixReuseLostTokens' in turn1!).toBe(false);
+
+    expect('prevPromptTokens' in turn2!).toBe(false);
+    expect('prevCachedTokens' in turn2!).toBe(false);
+    expect('prevTurnGapMs' in turn2!).toBe(false);
+    expect('prefixReuseLostTokens' in turn2!).toBe(false);
+
+    expect(turn3).toMatchObject({
+      perfMetrics: true,
+      prevPromptTokens: 20_000,
+      prevCachedTokens: 15_000,
+      prevTurnGapMs: 50,
+      prefixReuseLostTokens: 2_000,
+    });
+    expect(turn4).toMatchObject({
+      perfMetrics: true,
+      prevPromptTokens: 25_000,
+      prevCachedTokens: 2_000,
+      prevTurnGapMs: 80,
+      prefixReuseLostTokens: 1_000,
+    });
+
+    expect('prevPromptTokens' in turn5!).toBe(false);
+    expect('prefixReuseLostTokens' in turn5!).toBe(false);
+    expect(turn6).toMatchObject({
+      perfMetrics: true,
+      prevPromptTokens: 10_000,
+      prevCachedTokens: 0,
+      prevTurnGapMs: 50,
+      prefixReuseLostTokens: 1_000,
+    });
+
+    const rawTrace = readFileSync(traceFile(dir), 'utf8');
+    expect(rawTrace).not.toContain(saltA);
+    expect(rawTrace).not.toContain(saltB);
+  });
+
   it('guards invalid snap.firstTokenMs and reads residencyInfo only once during beginTurn', async () => {
     const info: Record<string, unknown> = {
       residency: 'direct',

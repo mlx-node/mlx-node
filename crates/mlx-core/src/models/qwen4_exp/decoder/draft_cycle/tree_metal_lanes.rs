@@ -4587,6 +4587,7 @@ impl Inner {
         let mut target_flush_arrays: Vec<MxArray> = Vec::new();
         let mut tap_flush_by_seq: Vec<(SeqId, Vec<MxArray>)> = Vec::with_capacity(commits.len());
         let mut committed_keep_sum = 0usize;
+        let mut committed_draft_accepted_sum = 0usize;
         let mut committed_lane_count = 0usize;
         let mut noncontig_count = 0usize;
 
@@ -4783,6 +4784,7 @@ impl Inner {
                     }
                     committed_seqs.push(seq_id);
                     committed_keep_sum += keep;
+                    committed_draft_accepted_sum += keep.saturating_sub(1);
                     committed_lane_count += 1;
                     if !commit.is_contiguous_prefix {
                         noncontig_count += 1;
@@ -4953,10 +4955,22 @@ impl Inner {
                             continue;
                         }
                         if inner.activate_paged_seq(seq_id).is_ok() {
-                            if let Some((boundary, cell)) = cap {
-                                inner.store_bf16_decode_checkpoint(seq_id, boundary, cell);
+                            let ckpt_res = if let Some((boundary, cell)) = cap {
+                                inner.store_bf16_decode_checkpoint_checked(seq_id, boundary, cell)
                             } else {
-                                inner.maybe_capture_bf16_decode_checkpoint(seq_id);
+                                inner.maybe_capture_bf16_decode_checkpoint_checked(seq_id)
+                            };
+                            if let Err(err) = ckpt_res {
+                                crate::array::synchronize();
+                                inner
+                                    .decoder
+                                    .mark_tree_commit_failed(seq_id, err.reason.clone());
+                                if let Some(prev) = prev_active
+                                    && inner.active_seq != Some(prev)
+                                {
+                                    let _ = inner.activate_paged_seq(prev);
+                                }
+                                return Err(err);
                             }
                         }
                     }
@@ -5145,7 +5159,7 @@ impl Inner {
                         .decoder
                         .weights
                         .live
-                        .record_multi_tree_accepted(lanes_cnt, committed_keep_sum);
+                        .record_multi_tree_accepted(lanes_cnt, committed_draft_accepted_sum);
                 }
             }
             Ok(results)

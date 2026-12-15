@@ -31,7 +31,7 @@
  * counter's real advance — the dashboard SUMs these columns.
  */
 
-import { randomUUID } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 
 import * as core from '@mlx-node/core';
 import type {
@@ -586,7 +586,7 @@ export interface TurnWatermarks {
 /** Process-wide default: every `TurnTraceModel` in the serve process shares it. */
 const SHARED_WATERMARKS: TurnWatermarks = { cold: {}, sidecar: {}, governor: {} };
 
-/** Maximum distinct `(clientSession, clientCall)` prompt-reuse baselines retained in memory. */
+/** Maximum distinct `(clientSession, clientCall, cacheSalt)` prompt-reuse baselines retained in memory. */
 export const MAX_PROMPT_REUSE_SESSIONS = 1024;
 /** Maximum age of a retained prompt-reuse baseline (24 hours). */
 export const PROMPT_REUSE_TTL_MS = 24 * 60 * 60 * 1000;
@@ -597,10 +597,15 @@ interface PromptReuseEntry {
   endMs: number;
 }
 
-function promptReuseKey(clientSession: unknown, clientCall: unknown): string | undefined {
+function promptReuseKey(clientSession: unknown, clientCall: unknown, cacheSalt?: unknown): string | undefined {
   const session = clientSessionId(clientSession);
   const call = enumOf(clientCall, CLIENT_CALLS);
-  return session !== undefined && call !== undefined ? `${session}\u0000${call}` : undefined;
+  if (session === undefined || call === undefined) return undefined;
+  const saltTag =
+    typeof cacheSalt === 'string' && cacheSalt.length > 0
+      ? createHash('sha256').update(cacheSalt).digest('hex').slice(0, 16)
+      : '';
+  return `${session}\u0000${call}\u0000${saltTag}`;
 }
 
 /**
@@ -647,6 +652,8 @@ interface TurnContext {
   beginGovFull: TurnGovDeltaRecord | null;
   /** Allowlisted effective inference configuration captured at turn begin. */
   turnConfig: TurnConfigRecord | undefined;
+  /** Precomputed `(clientSession, clientCall, cacheSalt)` namespace key for prompt-reuse tracking. */
+  promptReuseKey: string | undefined;
   /** Pre-turn prompt-reuse baseline snapshotted in `beginTurn()` so overlapping turns cannot corrupt it. */
   previousPrompt: PromptReuseEntry | undefined;
 }
@@ -767,7 +774,7 @@ export class TurnTraceModel implements SessionCapableModel {
    */
   private readonly modelColdWatermarks: TurnWatermarks = { cold: {}, sidecar: {}, governor: {} };
   /**
-   * Last successful prompt per client session + call kind, for the
+   * Last successful prompt per `(clientSession, clientCall, cacheSalt)`, for the
    * opt-in `/perf-metrics` prefix-reuse diagnostic. This lives on the wrapper
    * (not the model) and is updated for every successful turn so a later
    * perf-metrics turn can compare against it even if the prior turn had the
@@ -942,7 +949,7 @@ export class TurnTraceModel implements SessionCapableModel {
       (traced?.clientSession !== undefined && this.deps.perfMetrics?.isEnabled(traced.clientSession) === true);
     const startMs = this.now();
     let previousPrompt: PromptReuseEntry | undefined;
-    const reuseKey = promptReuseKey(traced?.clientSession, traced?.clientCall);
+    const reuseKey = promptReuseKey(traced?.clientSession, traced?.clientCall, config?.cacheSalt);
     if (reuseKey !== undefined) {
       const existing = this.lastPromptBySession.get(reuseKey);
       if (existing !== undefined) {
@@ -986,6 +993,7 @@ export class TurnTraceModel implements SessionCapableModel {
       beginProcMem: perfMetrics ? this.readProcessMemory() : null,
       beginGovFull: perfMetrics ? this.readFullGovernorCounters() : null,
       turnConfig: this.buildTurnConfig(config, residency),
+      promptReuseKey: reuseKey,
       previousPrompt,
     };
     (marks.live ??= new Set()).add(ctx);
@@ -1272,11 +1280,11 @@ export class TurnTraceModel implements SessionCapableModel {
 
   /**
    * Compare this turn's prompt with the previous successful turn of the same
-   * client session and call kind. Updated for every success; emitted only on
-   * opt-in `/perf-metrics` turns.
+   * client session, call kind, and cache salt domain. Updated for every
+   * success; emitted only on opt-in `/perf-metrics` turns.
    */
   private attachPromptReuse(ctx: TurnContext, rec: MetricsTraceInput): void {
-    const key = promptReuseKey(ctx.clientSession, ctx.clientCall);
+    const key = ctx.promptReuseKey;
     if (key === undefined) return;
     const prompt = nonNegInt(rec.promptTokens);
     if (prompt === undefined) return;
