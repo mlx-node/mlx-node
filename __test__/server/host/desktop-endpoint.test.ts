@@ -6,9 +6,13 @@ import { dirname, join } from 'node:path';
 import { afterEach, describe, expect, it } from 'vite-plus/test';
 
 import {
+  failActiveWindowsAclWorkerForTest,
+  getWindowsAclWorkerSpawnCount,
   isPrivateWindowsSddl,
   publishDesktopEndpoint,
   readDesktopEndpoint,
+  resetWindowsAclWorkerForTest,
+  setWindowsAclTimeoutForTest,
   WINDOWS_ACL_INSPECT_SCRIPTS,
   type DesktopEndpoint,
 } from '../../../packages/server/src/host/desktop-endpoint.js';
@@ -125,7 +129,13 @@ it('reads a model with valid reasoningEfforts and refuses malformed entries', as
   await publishDesktopEndpoint(valid, path);
   expect(await readDesktopEndpoint(path)).toEqual(valid);
 
-  for (const bad of ['high', [null], [{ value: '' }], [{ value: 'high', default: false }], [{ value: 'high', label: 1 }]]) {
+  for (const bad of [
+    'high',
+    [null],
+    [{ value: '' }],
+    [{ value: 'high', default: false }],
+    [{ value: 'high', label: 1 }],
+  ]) {
     await writeRaw(path, JSON.stringify({ ...endpoint, models: [{ ...model, reasoningEfforts: bad }] }));
     expect(await readDesktopEndpoint(path)).toBeNull();
   }
@@ -234,7 +244,7 @@ describe('isPrivateWindowsSddl', () => {
 });
 
 describe.runIf(windows)('Windows NTFS ACL hardening and verification', () => {
-  function runConstrainedPowerShell(script: string, extraEnv: Record<string, string>) {
+  function runConstrainedPowerShell(script: string, extraEnv: Record<string, string>, input?: string) {
     const sysRoot = process.env.SystemRoot ?? 'C:\\Windows';
     const ps = join(sysRoot, 'System32', 'WindowsPowerShell', 'v1.0', 'powershell.exe');
     const guarded = `$ExecutionContext.SessionState.LanguageMode = 'ConstrainedLanguage'\n${script}`;
@@ -244,8 +254,12 @@ describe.runIf(windows)('Windows NTFS ACL hardening and verification', () => {
       if (key.toUpperCase() === 'PSMODULEPATH') delete env[key];
     }
     env.PSModulePath = join(sysRoot, 'System32', 'WindowsPowerShell', 'v1.0', 'Modules');
-    return spawnSync(ps, ['-NoProfile', '-NonInteractive', '-EncodedCommand', encoded], {
+    const args = ['-NoProfile', '-NonInteractive'];
+    if (input !== undefined) args.push('-InputFormat', 'Text');
+    args.push('-EncodedCommand', encoded);
+    return spawnSync(ps, args, {
       env,
+      input,
       windowsHide: true,
       encoding: 'utf8',
     });
@@ -291,10 +305,113 @@ describe.runIf(windows)('Windows NTFS ACL hardening and verification', () => {
     expect(await readDesktopEndpoint(path)).toBeNull();
   });
 
-  it('runs Windows ACL inspection under PowerShell Constrained Language mode and rejects junctions', async () => {
+  it('reuses a warm persistent ACL worker across concurrent and sequential reads, verifies ACLs live, and never inherits an earlier in-flight read after unlink', async () => {
     const path = await location();
     const dir = dirname(path);
     await publishDesktopEndpoint(endpoint, path);
+    resetWindowsAclWorkerForTest();
+
+    const beforeConcurrent = getWindowsAclWorkerSpawnCount();
+    const concurrent = await Promise.all([
+      readDesktopEndpoint(path),
+      readDesktopEndpoint(path),
+      readDesktopEndpoint(path),
+      readDesktopEndpoint(path),
+    ]);
+    expect(concurrent).toEqual([endpoint, endpoint, endpoint, endpoint]);
+    expect(getWindowsAclWorkerSpawnCount() - beforeConcurrent).toBe(1);
+
+    // Subsequent sequential reads reuse the warm persistent worker (zero extra PowerShell spawns).
+    const beforeSequential = getWindowsAclWorkerSpawnCount();
+    for (let i = 0; i < 5; i += 1) {
+      expect(await readDesktopEndpoint(path)).toEqual(endpoint);
+    }
+    expect(getWindowsAclWorkerSpawnCount() - beforeSequential).toBe(0);
+
+    // Every read still checks live ACLs: relaxing file ACL fails closed immediately on the same warm worker.
+    icacls([path, '/grant', '*S-1-5-32-545:(R)', '/q']);
+    expect(await readDesktopEndpoint(path)).toBeNull();
+    expect(getWindowsAclWorkerSpawnCount() - beforeSequential).toBe(0);
+
+    // Re-publishing re-hardens and succeeds on the same warm worker.
+    await publishDesktopEndpoint(endpoint, path);
+    expect(await readDesktopEndpoint(path)).toEqual(endpoint);
+    expect(getWindowsAclWorkerSpawnCount() - beforeSequential).toBe(0);
+
+    // Relaxing the containing directory ACL also fails closed immediately on the same warm worker.
+    icacls([dir, '/grant', '*S-1-5-32-545:(W)', '/q']);
+    expect(await readDesktopEndpoint(path)).toBeNull();
+    expect(getWindowsAclWorkerSpawnCount() - beforeSequential).toBe(0);
+
+    // A read started after an external unlink never inherits an earlier in-flight read.
+    await publishDesktopEndpoint(endpoint, path);
+    resetWindowsAclWorkerForTest();
+    const earlier = readDesktopEndpoint(path);
+    await rm(path);
+    expect(await readDesktopEndpoint(path)).toBeNull();
+    await earlier;
+  });
+
+  it('recovers queued reads on a fresh worker when the active worker times out or crashes mid-flight', async () => {
+    const path = await location();
+    await publishDesktopEndpoint(endpoint, path);
+
+    // Non-retryable active worker failure (e.g. timeout): active request fails closed (null), while the
+    // undispatched queued request is pumped onto a fresh worker and still succeeds.
+    resetWindowsAclWorkerForTest();
+    const beforeTimeout = getWindowsAclWorkerSpawnCount();
+    const t1 = readDesktopEndpoint(path);
+    const t2 = readDesktopEndpoint(path);
+    while (getWindowsAclWorkerSpawnCount() === beforeTimeout) {
+      await new Promise((r) => setTimeout(r, 5));
+    }
+    await new Promise((r) => setTimeout(r, 20));
+    failActiveWindowsAclWorkerForTest(false);
+    const timeoutResults = await Promise.all([t1, t2]);
+    expect(timeoutResults.filter((r) => r === null)).toHaveLength(1);
+    expect(timeoutResults.filter((r) => r !== null)).toEqual([endpoint]);
+    expect(getWindowsAclWorkerSpawnCount() - beforeTimeout).toBe(2);
+
+    // Retryable active worker crash (unexpected exit before timeout): active request retries once on a
+    // fresh worker and the queued request also succeeds.
+    resetWindowsAclWorkerForTest();
+    const beforeCrash = getWindowsAclWorkerSpawnCount();
+    const c1 = readDesktopEndpoint(path);
+    const c2 = readDesktopEndpoint(path);
+    while (getWindowsAclWorkerSpawnCount() === beforeCrash) {
+      await new Promise((r) => setTimeout(r, 5));
+    }
+    await new Promise((r) => setTimeout(r, 20));
+    failActiveWindowsAclWorkerForTest(true);
+    expect(await Promise.all([c1, c2])).toEqual([endpoint, endpoint]);
+    expect(getWindowsAclWorkerSpawnCount() - beforeCrash).toBe(2);
+
+    // Enqueue-time deadline: queued requests expire at their original enqueue deadline without waiting for a
+    // second full timeout or spawning another worker.
+    resetWindowsAclWorkerForTest();
+    setWindowsAclTimeoutForTest(250);
+    try {
+      const beforeDeadline = getWindowsAclWorkerSpawnCount();
+      const startedAt = Date.now();
+      const [d1, d2] = await Promise.all([readDesktopEndpoint(path), readDesktopEndpoint(path)]);
+      expect([d1, d2]).toEqual([null, null]);
+      expect(Date.now() - startedAt).toBeLessThan(1_000);
+      expect(getWindowsAclWorkerSpawnCount() - beforeDeadline).toBe(1);
+    } finally {
+      setWindowsAclTimeoutForTest();
+    }
+    expect(await readDesktopEndpoint(path)).toEqual(endpoint);
+  });
+
+  it('runs Windows ACL inspection (including persistent pairWorker with Unicode paths) under Constrained Language mode and rejects junctions', async () => {
+    const path = await location();
+    const dir = dirname(path);
+    await publishDesktopEndpoint(endpoint, path);
+
+    const unicodeDir = join(dirname(dir), '日本語-é-desktop');
+    const unicodePath = join(unicodeDir, 'inference.json');
+    await publishDesktopEndpoint(endpoint, unicodePath);
+    expect(await readDesktopEndpoint(unicodePath)).toEqual(endpoint);
 
     const pathRun = runConstrainedPowerShell(WINDOWS_ACL_INSPECT_SCRIPTS.path, {
       MLX_ENDPOINT_ACL_PATH: dir,
@@ -309,6 +426,18 @@ describe.runIf(windows)('Windows NTFS ACL hardening and verification', () => {
     expect(pairRun.status, pairRun.stderr).toBe(0);
     expect(pairRun.stdout.trim().split(/\r?\n/).filter(Boolean)).toHaveLength(2);
 
+    const encodeAsciiJson = (obj: unknown) =>
+      JSON.stringify(obj).replace(/[^\x20-\x7e]/g, (ch) => `\\u${ch.charCodeAt(0).toString(16).padStart(4, '0')}`);
+    const workerInput = `${encodeAsciiJson({ id: '1', f: path, d: dir })}\n${encodeAsciiJson({ id: '2', f: unicodePath, d: unicodeDir })}\n`;
+    const workerRun = runConstrainedPowerShell(WINDOWS_ACL_INSPECT_SCRIPTS.pairWorker, {}, workerInput);
+    expect(workerRun.status, workerRun.stderr).toBe(0);
+    const workerLines = workerRun.stdout.trim().split(/\r?\n/).filter(Boolean);
+    expect(workerLines).toHaveLength(2);
+    expect(workerLines[0]!.split('\t')).toHaveLength(4);
+    expect(workerLines[0]).toMatch(/^1\tOK\tO:.+D:P.+\tO:.+D:P/);
+    expect(workerLines[1]!.split('\t')).toHaveLength(4);
+    expect(workerLines[1]).toMatch(/^2\tOK\tO:.+D:P.+\tO:.+D:P/);
+
     const junction = join(dirname(dir), 'junction-desktop');
     const cmd = join(process.env.SystemRoot ?? 'C:\\Windows', 'System32', 'cmd.exe');
     const mk = spawnSync(cmd, ['/c', 'mklink', '/J', junction, dir], { windowsHide: true });
@@ -318,6 +447,13 @@ describe.runIf(windows)('Windows NTFS ACL hardening and verification', () => {
         MLX_ENDPOINT_ACL_PATH: junction,
       });
       expect(juncRun.status).not.toBe(0);
+      const juncWorkerRun = runConstrainedPowerShell(
+        WINDOWS_ACL_INSPECT_SCRIPTS.pairWorker,
+        {},
+        `${encodeAsciiJson({ id: '3', f: join(junction, 'inference.json'), d: junction })}\n`,
+      );
+      expect(juncWorkerRun.status, juncWorkerRun.stderr).toBe(0);
+      expect(juncWorkerRun.stdout.trim()).toBe('3\tERR');
       expect(await readDesktopEndpoint(join(junction, 'inference.json'))).toBeNull();
       const junctionEndpoint: DesktopEndpoint = { ...endpoint, token: 'never-written-through-junction' };
       await expect(publishDesktopEndpoint(junctionEndpoint, join(junction, 'inference.json'))).rejects.toThrow();
@@ -366,6 +502,7 @@ describe.runIf(windows)('Windows NTFS ACL hardening and verification', () => {
     })();
 
     try {
+      resetWindowsAclWorkerForTest();
       await publishDesktopEndpoint(endpoint, path);
       expect(await readDesktopEndpoint(path)).toEqual(endpoint);
     } finally {

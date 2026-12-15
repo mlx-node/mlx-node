@@ -1,5 +1,5 @@
 /** Native-free discovery of the desktop's existing inference host. */
-import { execFile } from 'node:child_process';
+import { execFile, spawn, type ChildProcessWithoutNullStreams } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
 import { chmod, lstat, mkdir, open, readFile, rename, unlink, writeFile } from 'node:fs/promises';
 import { dirname, isAbsolute, join, resolve } from 'node:path';
@@ -11,9 +11,17 @@ const execFileAsync = promisify(execFile);
 
 const WINDOWS_SYSTEM_SID = 'S-1-5-18';
 const WINDOWS_ADMINS_SID = 'S-1-5-32-544';
-const WINDOWS_ACL_TIMEOUT_MS = 10_000;
+const WINDOWS_ACL_TIMEOUT_MS = 20_000;
+const WINDOWS_ACL_WORKER_IDLE_MS = 60_000;
+const WINDOWS_ACL_MAX_WORKER_ATTEMPTS = 2;
 const NUMERIC_SID_RE = /^S-1-\d+(?:-\d+)*$/;
 const DOMAIN_SID_PREFIX_RE = /^(S-1-5-21-\d+-\d+-\d+)-\d+$/;
+
+function unrefStream(stream: unknown): void {
+  if (typeof stream === 'object' && stream !== null && 'unref' in stream && typeof stream.unref === 'function') {
+    stream.unref();
+  }
+}
 
 /** Standard well-known SDDL 2-letter trustee aliases (`[MS-DTYP] 2.5.1.1`) mapped to numeric SIDs. */
 const SDDL_TRUSTEE_ALIASES: Readonly<Record<string, string>> = {
@@ -391,7 +399,368 @@ $dirAcl = Get-Acl -LiteralPath $dirPath
 Write-Output $fileAcl.Sddl
 Write-Output $dirAcl.Sddl
 `.trim(),
+  pairWorker: `
+$ErrorActionPreference = 'Stop'
+$ProgressPreference = 'SilentlyContinue'
+$input | ForEach-Object {
+  $line = $_
+  if ($null -eq $line -or $line -eq '') { return }
+  $id = ''
+  try {
+    $req = ConvertFrom-Json -InputObject $line
+    $id = "$($req.id)"
+    $f = Get-Item -LiteralPath $req.f -Force
+    $d = Get-Item -LiteralPath $req.d -Force
+    if ($f.LinkType -or ($f.Attributes -like '*ReparsePoint*') -or $d.LinkType -or ($d.Attributes -like '*ReparsePoint*')) {
+      Write-Output ($id + "\`tERR")
+    } else {
+      $fa = Get-Acl -LiteralPath $req.f
+      $da = Get-Acl -LiteralPath $req.d
+      Write-Output ($id + "\`tOK\`t" + $fa.Sddl + "\`t" + $da.Sddl)
+    }
+  } catch {
+    if ($id -ne '') { Write-Output ($id + "\`tERR") }
+    else { Write-Output 'ERR' }
+  }
+}
+`.trim(),
 });
+
+interface WindowsAclPairResult {
+  fileSddl: string;
+  dirSddl: string;
+}
+
+interface WindowsAclQueueItem {
+  resolvedFile: string;
+  resolvedDir: string;
+  attempts: number;
+  deadlineMs: number;
+  waitTimer: ReturnType<typeof setTimeout> | null;
+  resolve: (result: WindowsAclPairResult | null) => void;
+  reject: (error: Error) => void;
+}
+
+interface ActiveWindowsAclCall {
+  id: number;
+  onDone: (result: WindowsAclPairResult | null) => void;
+  onFail: (error: Error, retryable: boolean) => void;
+}
+
+const windowsAclQueue: WindowsAclQueueItem[] = [];
+let windowsAclWorker: WindowsAclWorker | null = null;
+let windowsAclWorkerNextRequestId = 0;
+let windowsAclWorkerSpawnCount = 0;
+let windowsAclExitHookRegistered = false;
+let windowsAclTimeoutMs = WINDOWS_ACL_TIMEOUT_MS;
+
+/** @internal Count of persistent Windows ACL worker spawns, for regression tests. */
+export function getWindowsAclWorkerSpawnCount(): number {
+  return windowsAclWorkerSpawnCount;
+}
+
+/** @internal Override the Windows ACL inspection deadline in tests; pass `undefined` to restore the default. */
+export function setWindowsAclTimeoutForTest(ms?: number): void {
+  windowsAclTimeoutMs = ms ?? WINDOWS_ACL_TIMEOUT_MS;
+}
+
+function clearQueueWaitTimer(item: WindowsAclQueueItem): void {
+  if (item.waitTimer !== null) {
+    clearTimeout(item.waitTimer);
+    item.waitTimer = null;
+  }
+}
+
+function armQueueWaitTimer(item: WindowsAclQueueItem): void {
+  clearQueueWaitTimer(item);
+  const remainingMs = Math.max(0, item.deadlineMs - Date.now());
+  item.waitTimer = setTimeout(() => {
+    item.waitTimer = null;
+    const idx = windowsAclQueue.indexOf(item);
+    if (idx !== -1) {
+      windowsAclQueue.splice(idx, 1);
+      item.reject(new Error('Windows ACL inspection timed out while queued.'));
+    }
+  }, remainingMs);
+}
+
+/** @internal Close any live persistent Windows ACL worker and clear queued requests, for regression tests. */
+export function resetWindowsAclWorkerForTest(): void {
+  const err = new Error('Windows ACL inspection worker reset.');
+  const queued = windowsAclQueue.splice(0);
+  windowsAclWorker?.close();
+  for (const item of queued) {
+    clearQueueWaitTimer(item);
+    item.reject(err);
+  }
+}
+
+/** @internal Simulate a failure of the active Windows ACL worker, for regression tests. */
+export function failActiveWindowsAclWorkerForTest(retryable = false): void {
+  windowsAclWorker?.simulateFailureForTest(retryable);
+}
+
+/**
+ * Lazy, idle-expiring persistent Windows PowerShell 5.1 ACL inspection worker.
+ *
+ * Keeps every endpoint read 100% live (no timestamp/stat ACL caching) while avoiding the ~1.2 s
+ * cold-start overhead of spawning a new `powershell.exe` + CLR per check under CPU load.
+ * Queuing is managed outside the worker so a worker timeout or crash never aborts undispatched requests.
+ */
+class WindowsAclWorker {
+  private readonly child: ChildProcessWithoutNullStreams;
+  private active: ActiveWindowsAclCall | null = null;
+  private activeTimer: ReturnType<typeof setTimeout> | null = null;
+  private idleTimer: ReturnType<typeof setTimeout> | null = null;
+  private stdoutBuffer = '';
+  private closed = false;
+  private readonly onDispose: () => void;
+
+  constructor(onDispose: () => void) {
+    this.onDispose = onDispose;
+    const encoded = Buffer.from(WINDOWS_ACL_INSPECT_SCRIPTS.pairWorker, 'utf16le').toString('base64');
+    const systemModules = join(windowsSystemRoot(), 'System32', 'WindowsPowerShell', 'v1.0', 'Modules');
+    this.child = spawn(
+      windowsPowerShellPath(),
+      ['-NoProfile', '-NonInteractive', '-InputFormat', 'Text', '-EncodedCommand', encoded],
+      {
+        env: buildWindowsToolEnv({ PSModulePath: systemModules }),
+        windowsHide: true,
+        stdio: ['pipe', 'pipe', 'pipe'],
+      },
+    );
+    this.child.unref();
+    unrefStream(this.child.stdin);
+    unrefStream(this.child.stdout);
+    unrefStream(this.child.stderr);
+
+    this.child.stdout.setEncoding('utf8');
+    this.child.stdout.on('data', (chunk: string) => {
+      this.onStdout(chunk);
+    });
+    // Drain stderr so a filled pipe buffer can never block the worker.
+    this.child.stderr.resume();
+    this.child.stdin.on('error', (error: Error) => {
+      this.failAndClose(error, true);
+    });
+    this.child.on('error', (error: Error) => {
+      this.failAndClose(error, true);
+    });
+    this.child.on('exit', () => {
+      this.failAndClose(new Error('Windows ACL inspection worker exited unexpectedly.'), true);
+    });
+  }
+
+  get busy(): boolean {
+    return this.active !== null;
+  }
+
+  dispatch(
+    id: number,
+    resolvedFile: string,
+    resolvedDir: string,
+    timeoutMs: number,
+    onDone: (result: WindowsAclPairResult | null) => void,
+    onFail: (error: Error, retryable: boolean) => void,
+  ): void {
+    if (this.closed) {
+      onFail(new Error('Windows ACL inspection worker is closed.'), true);
+      return;
+    }
+    this.clearIdleTimer();
+    this.active = { id, onDone, onFail };
+    this.activeTimer = setTimeout(
+      () => {
+        this.failAndClose(new Error('Windows ACL inspection timed out.'), false);
+      },
+      Math.max(1, timeoutMs),
+    );
+    const payload =
+      JSON.stringify({ id: String(id), f: resolvedFile, d: resolvedDir }).replace(
+        /[^\x20-\x7e]/g,
+        (ch) => `\\u${ch.charCodeAt(0).toString(16).padStart(4, '0')}`,
+      ) + '\n';
+    try {
+      this.child.stdin.write(payload, 'ascii', (error) => {
+        if (error) this.failAndClose(error, true);
+      });
+    } catch (error) {
+      this.failAndClose(error instanceof Error ? error : new Error(String(error)), true);
+    }
+  }
+
+  close(): void {
+    this.failAndClose(new Error('Windows ACL inspection worker closed.'), false);
+  }
+
+  simulateFailureForTest(retryable: boolean): void {
+    this.failAndClose(new Error(retryable ? 'Simulated worker crash.' : 'Simulated worker timeout.'), retryable);
+  }
+
+  armIdleTimer(): void {
+    this.clearIdleTimer();
+    if (this.closed || this.active !== null) return;
+    this.idleTimer = setTimeout(() => {
+      this.idleTimer = null;
+      if (this.active === null && windowsAclQueue.length === 0) {
+        this.close();
+      }
+    }, WINDOWS_ACL_WORKER_IDLE_MS);
+    this.idleTimer.unref();
+  }
+
+  private onStdout(chunk: string): void {
+    if (this.closed) return;
+    this.stdoutBuffer += chunk;
+    if (this.stdoutBuffer.length > 1024 * 1024) {
+      this.failAndClose(new Error('Windows ACL inspection worker output exceeded limit.'), false);
+      return;
+    }
+    let newlineIndex: number;
+    while ((newlineIndex = this.stdoutBuffer.indexOf('\n')) !== -1) {
+      const line = this.stdoutBuffer.slice(0, newlineIndex).replace(/\r$/, '');
+      this.stdoutBuffer = this.stdoutBuffer.slice(newlineIndex + 1);
+      if (line === '') continue;
+      const current = this.active;
+      if (current === null) {
+        this.failAndClose(new Error('Unexpected output from Windows ACL inspection worker.'), false);
+        return;
+      }
+      const parts = line.split('\t');
+      if (parts[0] !== String(current.id)) {
+        this.failAndClose(new Error('Windows ACL inspection worker response ID mismatch.'), false);
+        return;
+      }
+      if (parts[1] === 'OK' && parts.length === 4 && parts[2] && parts[3]) {
+        this.clearActiveTimer();
+        this.active = null;
+        current.onDone({ fileSddl: parts[2], dirSddl: parts[3] });
+      } else if (parts[1] === 'ERR') {
+        this.clearActiveTimer();
+        this.active = null;
+        current.onDone(null);
+      } else {
+        this.failAndClose(new Error('Malformed response from Windows ACL inspection worker.'), false);
+        return;
+      }
+      if (this.closed) return;
+    }
+  }
+
+  private clearActiveTimer(): void {
+    if (this.activeTimer !== null) {
+      clearTimeout(this.activeTimer);
+      this.activeTimer = null;
+    }
+  }
+
+  private clearIdleTimer(): void {
+    if (this.idleTimer !== null) {
+      clearTimeout(this.idleTimer);
+      this.idleTimer = null;
+    }
+  }
+
+  private failAndClose(error: Error, retryable: boolean): void {
+    if (this.closed) return;
+    this.closed = true;
+    this.clearActiveTimer();
+    this.clearIdleTimer();
+    this.onDispose();
+    const active = this.active;
+    this.active = null;
+    try {
+      this.child.stdin.end();
+    } catch {
+      // Ignore write/end errors on an already closed pipe.
+    }
+    try {
+      this.child.kill();
+    } catch {
+      // Ignore kill errors if process already exited.
+    }
+    active?.onFail(error, retryable);
+  }
+}
+
+function getOrCreateWindowsAclWorker(): WindowsAclWorker {
+  if (windowsAclWorker !== null) return windowsAclWorker;
+  if (!windowsAclExitHookRegistered) {
+    windowsAclExitHookRegistered = true;
+    process.once('exit', () => {
+      windowsAclWorker?.close();
+    });
+  }
+  windowsAclWorkerSpawnCount += 1;
+  const worker = new WindowsAclWorker(() => {
+    if (windowsAclWorker === worker) {
+      windowsAclWorker = null;
+    }
+  });
+  windowsAclWorker = worker;
+  return worker;
+}
+
+function pumpWindowsAclQueue(): void {
+  if (windowsAclWorker !== null && windowsAclWorker.busy) return;
+  while (windowsAclQueue.length > 0) {
+    const next = windowsAclQueue.shift()!;
+    clearQueueWaitTimer(next);
+    const remainingMs = next.deadlineMs - Date.now();
+    if (remainingMs <= 0) {
+      next.reject(new Error('Windows ACL inspection timed out.'));
+      continue;
+    }
+    let worker: WindowsAclWorker;
+    try {
+      worker = getOrCreateWindowsAclWorker();
+    } catch (error) {
+      next.reject(error instanceof Error ? error : new Error(String(error)));
+      if (windowsAclQueue.length > 0) queueMicrotask(pumpWindowsAclQueue);
+      return;
+    }
+    next.attempts += 1;
+    const id = ++windowsAclWorkerNextRequestId;
+    worker.dispatch(
+      id,
+      next.resolvedFile,
+      next.resolvedDir,
+      remainingMs,
+      (result) => {
+        next.resolve(result);
+        pumpWindowsAclQueue();
+      },
+      (error, retryable) => {
+        if (retryable && next.attempts < WINDOWS_ACL_MAX_WORKER_ATTEMPTS && next.deadlineMs - Date.now() > 0) {
+          armQueueWaitTimer(next);
+          windowsAclQueue.unshift(next);
+        } else {
+          next.reject(error);
+        }
+        pumpWindowsAclQueue();
+      },
+    );
+    return;
+  }
+  windowsAclWorker?.armIdleTimer();
+}
+
+function inspectWindowsPairQueued(resolvedFile: string, resolvedDir: string): Promise<WindowsAclPairResult | null> {
+  return new Promise((resolve, reject) => {
+    const item: WindowsAclQueueItem = {
+      resolvedFile,
+      resolvedDir,
+      attempts: 0,
+      deadlineMs: Date.now() + windowsAclTimeoutMs,
+      waitTimer: null,
+      resolve,
+      reject,
+    };
+    armQueueWaitTimer(item);
+    windowsAclQueue.push(item);
+    pumpWindowsAclQueue();
+  });
+}
 
 async function inspectWindowsPathSddl(resolvedPath: string): Promise<string> {
   const stdout = await runWindowsPowerShell(WINDOWS_ACL_INSPECT_SCRIPTS.path, {
@@ -449,22 +818,11 @@ async function inspectWindowsPrivatePair(
   resolvedFile: string,
   resolvedDir: string,
 ): Promise<{ fileCheck: WindowsSddlCheck; dirCheck: WindowsSddlCheck } | null> {
-  const [userSid, stdout] = await Promise.all([
-    getWindowsUserSid(),
-    runWindowsPowerShell(WINDOWS_ACL_INSPECT_SCRIPTS.pair, {
-      MLX_ENDPOINT_ACL_FILE: resolvedFile,
-      MLX_ENDPOINT_ACL_DIR: resolvedDir,
-    }),
-  ]);
-  const lines = stdout
-    .split(/\r?\n/)
-    .map((line) => line.trim())
-    .filter(Boolean);
-  if (lines.length < 2) return null;
-  const [fileSddl, dirSddl] = lines as [string, string];
+  const [userSid, pair] = await Promise.all([getWindowsUserSid(), inspectWindowsPairQueued(resolvedFile, resolvedDir)]);
+  if (pair === null) return null;
   return {
-    fileCheck: isPrivateWindowsSddl(fileSddl, userSid),
-    dirCheck: isPrivateWindowsSddl(dirSddl, userSid),
+    fileCheck: isPrivateWindowsSddl(pair.fileSddl, userSid),
+    dirCheck: isPrivateWindowsSddl(pair.dirSddl, userSid),
   };
 }
 
@@ -551,7 +909,8 @@ function validModel(model: unknown): boolean {
     (modelType === undefined || (typeof modelType === 'string' && modelType !== '')) &&
     (kind === undefined || kind === 'chat' || kind === 'decision') &&
     (images === undefined || typeof images === 'boolean') &&
-    (reasoningEfforts === undefined || (Array.isArray(reasoningEfforts) && reasoningEfforts.every(validReasoningEffort)))
+    (reasoningEfforts === undefined ||
+      (Array.isArray(reasoningEfforts) && reasoningEfforts.every(validReasoningEffort)))
   );
 }
 
@@ -683,6 +1042,72 @@ function pidAlive(pid: number): boolean {
   }
 }
 
+async function readDesktopEndpointWindows(resolvedPath: string): Promise<string | null> {
+  const resolvedDir = dirname(resolvedPath);
+  for (let attempt = 0; attempt < 2; attempt += 1) {
+    const [fileBefore, dirBefore] = await Promise.all([
+      lstat(resolvedPath, { bigint: true }),
+      lstat(resolvedDir, { bigint: true }),
+    ]);
+    if (!fileBefore.isFile() || !dirBefore.isDirectory()) return null;
+    let handle;
+    try {
+      handle = await open(resolvedPath, 'r');
+    } catch (error) {
+      const code = (error as NodeJS.ErrnoException).code;
+      if (attempt === 0 && (code === 'ENOENT' || code === 'EPERM' || code === 'EACCES' || code === 'EBUSY')) {
+        continue;
+      }
+      throw error;
+    }
+    try {
+      const [opened, dirPinned] = await Promise.all([
+        handle.stat({ bigint: true }),
+        lstat(resolvedDir, { bigint: true }),
+      ]);
+      if (!dirPinned.isDirectory()) return null;
+      if (
+        opened.dev !== fileBefore.dev ||
+        opened.ino !== fileBefore.ino ||
+        opened.ctimeNs !== fileBefore.ctimeNs ||
+        opened.mtimeNs !== fileBefore.mtimeNs ||
+        opened.size !== fileBefore.size ||
+        dirPinned.dev !== dirBefore.dev ||
+        dirPinned.ino !== dirBefore.ino
+      ) {
+        continue;
+      }
+      if (!(await verifyWindowsEndpointAcl(resolvedPath, resolvedDir))) return null;
+      const [fileAfter, dirAfter, handleAfter] = await Promise.all([
+        lstat(resolvedPath, { bigint: true }),
+        lstat(resolvedDir, { bigint: true }),
+        handle.stat({ bigint: true }),
+      ]);
+      if (!fileAfter.isFile() || !dirAfter.isDirectory()) return null;
+      if (
+        fileAfter.dev !== opened.dev ||
+        fileAfter.ino !== opened.ino ||
+        fileAfter.ctimeNs !== opened.ctimeNs ||
+        fileAfter.mtimeNs !== opened.mtimeNs ||
+        fileAfter.size !== opened.size ||
+        dirAfter.dev !== dirPinned.dev ||
+        dirAfter.ino !== dirPinned.ino ||
+        handleAfter.dev !== opened.dev ||
+        handleAfter.ino !== opened.ino ||
+        handleAfter.ctimeNs !== opened.ctimeNs ||
+        handleAfter.mtimeNs !== opened.mtimeNs ||
+        handleAfter.size !== opened.size
+      ) {
+        continue;
+      }
+      return await handle.readFile('utf8');
+    } finally {
+      await handle.close();
+    }
+  }
+  return null;
+}
+
 /**
  * The published endpoint, or null unless the file is a regular file owned by this user with private permissions
  * (POSIX `0o600` on Unix; verified per-user NTFS owner + DACL on file and containing directory on Windows), holds a
@@ -690,59 +1115,16 @@ function pidAlive(pid: number): boolean {
  */
 export async function readDesktopEndpoint(path = desktopEndpointPath()): Promise<DesktopEndpoint | null> {
   try {
-    let raw: string;
+    const resolvedPath = resolve(path);
+    let raw: string | null;
     if (process.platform === 'win32') {
-      const dir = dirname(path);
-      const [fileBefore, dirBefore] = await Promise.all([lstat(path, { bigint: true }), lstat(dir, { bigint: true })]);
-      if (!fileBefore.isFile() || !dirBefore.isDirectory()) return null;
-      const handle = await open(path, 'r');
-      try {
-        const [opened, dirPinned] = await Promise.all([handle.stat({ bigint: true }), lstat(dir, { bigint: true })]);
-        if (
-          opened.dev !== fileBefore.dev ||
-          opened.ino !== fileBefore.ino ||
-          opened.ctimeNs !== fileBefore.ctimeNs ||
-          opened.mtimeNs !== fileBefore.mtimeNs ||
-          opened.size !== fileBefore.size ||
-          !dirPinned.isDirectory() ||
-          dirPinned.dev !== dirBefore.dev ||
-          dirPinned.ino !== dirBefore.ino
-        ) {
-          return null;
-        }
-        if (!(await verifyWindowsEndpointAcl(path, dir))) return null;
-        const [fileAfter, dirAfter, handleAfter] = await Promise.all([
-          lstat(path, { bigint: true }),
-          lstat(dir, { bigint: true }),
-          handle.stat({ bigint: true }),
-        ]);
-        if (
-          !fileAfter.isFile() ||
-          fileAfter.dev !== opened.dev ||
-          fileAfter.ino !== opened.ino ||
-          fileAfter.ctimeNs !== opened.ctimeNs ||
-          fileAfter.mtimeNs !== opened.mtimeNs ||
-          fileAfter.size !== opened.size ||
-          !dirAfter.isDirectory() ||
-          dirAfter.dev !== dirPinned.dev ||
-          dirAfter.ino !== dirPinned.ino ||
-          handleAfter.dev !== opened.dev ||
-          handleAfter.ino !== opened.ino ||
-          handleAfter.ctimeNs !== opened.ctimeNs ||
-          handleAfter.mtimeNs !== opened.mtimeNs ||
-          handleAfter.size !== opened.size
-        ) {
-          return null;
-        }
-        raw = await handle.readFile('utf8');
-      } finally {
-        await handle.close();
-      }
+      raw = await readDesktopEndpointWindows(resolvedPath);
+      if (raw === null) return null;
     } else {
-      const info = await lstat(path);
+      const info = await lstat(resolvedPath);
       if (!info.isFile() || (info.mode & 0o077) !== 0) return null;
       if (typeof process.getuid === 'function' && info.uid !== process.getuid()) return null;
-      raw = await readFile(path, 'utf8');
+      raw = await readFile(resolvedPath, 'utf8');
     }
     const value = JSON.parse(raw) as DesktopEndpoint;
     if (typeof value !== 'object' || value === null) return null;
