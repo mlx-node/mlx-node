@@ -132,8 +132,6 @@ function cachePage(): ReactElement {
 
 const CACHE_TILES = ['Usage', 'Objects', 'Hit rate', 'Bytes restored', 'Oldest object'];
 
-const MODEL_CACHE_TILES = ['Size on disk', 'Caches', 'Files', 'Free on volume'];
-
 const CACHE_ROUTES = {
   '/cache': cacheResponse(),
   '/cache/prefix': prefixCacheResponse({
@@ -154,16 +152,16 @@ const HEALTH_TILES = [
   'Sidecar captures',
   'Sidecar installs',
   'Evictions',
-  'Turns with the tier off',
+  'Turns with disk cache off',
 ];
 
 function cacheLoaded(page: RenderedPage): boolean {
-  return page.text().includes('mlx-paged-v1') && page.text().includes('/tmp/prefix-cache') && noChartLoading(page);
+  return page.text().includes('Shared paged cache') && page.text().includes('6.0 GB') && noChartLoading(page);
 }
 
 describe('Cache page — the placeholders take the boxes they will hold', () => {
   it('gives every tile the same slots loading and loaded', async () => {
-    const labels = [...CACHE_TILES, ...MODEL_CACHE_TILES, ...HEALTH_TILES];
+    const labels = [...CACHE_TILES, ...HEALTH_TILES];
     const loading = await whileLoading(cachePage(), 'Corruptions', (page) => tileSlots(page, labels));
     const loaded = await whenLoaded(cachePage(), CACHE_ROUTES, cacheLoaded, (page) => tileSlots(page, labels));
     for (const label of labels) expect(loading[label], label).toEqual(loaded[label]);

@@ -89,6 +89,8 @@ let base: string;
 let tracesDir: string;
 let modelsDir: string;
 let cacheRoot: string;
+let prefixCacheRoot: string;
+let inferenceSettingsPath: string;
 let runtime: DashboardRuntime;
 let api: TestClient;
 
@@ -119,6 +121,8 @@ beforeEach(() => {
   mkdirSync(cacheRoot, { recursive: true });
   writeFileSync(join(cacheRoot, hexBlock(1)), Buffer.alloc(100));
   writeFileSync(join(cacheRoot, hexBlock(2)), Buffer.alloc(200));
+  prefixCacheRoot = join(base, 'prefix-cache');
+  inferenceSettingsPath = join(base, 'desktop', 'inference-settings.json');
 
   runtime = createDashboardRuntime({
     inProcessWorker: true,
@@ -134,6 +138,8 @@ beforeEach(() => {
     tracesDir,
     modelsDir,
     cacheRoot,
+    prefixCacheRoot,
+    inferenceSettingsPath,
     moveToTrash: async () => {
       throw new Error('an API test reached the Trash');
     },
@@ -1475,6 +1481,71 @@ describe('dashboard api — cache', () => {
     const after = (await (await api.fetch('/api/cache')).json()) as { disk: { entryCount: number } };
     expect(after.disk.entryCount).toBe(1);
   });
+
+  it('serves the saved model state cache limit as auto by default, and saves a validated value for the sidecar', async () => {
+    expect(await get('/api/cache/disk-limit')).toEqual({ cacheDisk: 'auto', problem: null });
+    expect(existsSync(inferenceSettingsPath)).toBe(false);
+
+    const put = await api.fetch('/api/cache/disk-limit', {
+      method: 'PUT',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ cacheDisk: '100G' }),
+    });
+    expect(put.status).toBe(200);
+    expect(await put.json()).toEqual({ cacheDisk: '100G', problem: null });
+    expect(readFileSync(inferenceSettingsPath, 'utf8')).toBe('{"version":1,"cacheDisk":"100G"}\n');
+    expect(readdirSync(dirname(inferenceSettingsPath))).toEqual(['inference-settings.json']);
+    expect(await get('/api/cache/disk-limit')).toEqual({ cacheDisk: '100G', problem: null });
+
+    const off = await api.fetch('/api/cache/disk-limit', {
+      method: 'PUT',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ cacheDisk: '0' }),
+    });
+    expect(off.status).toBe(200);
+    expect(await off.json()).toEqual({ cacheDisk: '0', problem: null });
+    expect(readFileSync(inferenceSettingsPath, 'utf8')).toBe('{"version":1,"cacheDisk":"0"}\n');
+  });
+
+  it('rejects an invalid cache limit with a 400 and does not touch the saved file', async () => {
+    const saved = await api.fetch('/api/cache/disk-limit', {
+      method: 'PUT',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ cacheDisk: '100G' }),
+    });
+    expect(saved.status).toBe(200);
+    const invalid: unknown[] = [{ cacheDisk: 'lots' }, { cacheDisk: 100 }, { cacheDisk: null }, {}, null, []];
+    for (const body of invalid) {
+      const res = await api.fetch('/api/cache/disk-limit', {
+        method: 'PUT',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(body),
+      });
+      expect(res.status, JSON.stringify(body)).toBe(400);
+      const error = (await res.json()) as { error: string };
+      expect(error.error).toContain('Cache disk limit must be auto');
+    }
+    expect(readFileSync(inferenceSettingsPath, 'utf8')).toBe('{"version":1,"cacheDisk":"100G"}\n');
+  });
+
+  it('reports an unusable saved limit as auto, keeps the file, and lets a save repair it', async () => {
+    mkdirSync(dirname(inferenceSettingsPath), { recursive: true });
+    writeFileSync(inferenceSettingsPath, '{"version":1,"cacheDisk":"lots"}');
+    const before = await get<{ cacheDisk: string; problem: string | null }>('/api/cache/disk-limit');
+    expect(before.cacheDisk).toBe('auto');
+    expect(before.problem).toContain(inferenceSettingsPath);
+    expect(before.problem).toContain('Cache disk limit must be auto');
+    expect(readFileSync(inferenceSettingsPath, 'utf8')).toBe('{"version":1,"cacheDisk":"lots"}');
+
+    const repaired = await api.fetch('/api/cache/disk-limit', {
+      method: 'PUT',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ cacheDisk: ' 100g ' }),
+    });
+    expect(repaired.status).toBe(200);
+    expect(await repaired.json()).toEqual({ cacheDisk: '100G', problem: null });
+    expect(readFileSync(inferenceSettingsPath, 'utf8')).toBe('{"version":1,"cacheDisk":"100G"}\n');
+  });
 });
 
 /**
@@ -2050,6 +2121,7 @@ describe('dashboard api — production cache root (no explicit cacheRoot)', () =
       modelsDir,
       // Exactly what the app's Control Panel entry passes.
       cacheRoot: undefined,
+      prefixCacheRoot,
     });
     defaultedApi = createTestClient(defaulted);
     expect((await defaultedApi.fetch('/api/ingest', { method: 'POST' })).status).toBe(200);
@@ -2096,6 +2168,780 @@ describe('dashboard api — production cache root (no explicit cacheRoot)', () =
     expect(body.scope.root.startsWith(realpathSync(realColdDir))).toBe(true);
     expect(body.scope.root).not.toBe(body.disk.root);
     expect(body.trend.length).toBe(1);
+  });
+});
+
+/**
+ * A Qwen4 (Flash Next) state tier is one namespace folder under `prefix-cache/`.
+ * Its turns record that folder as `cold_root`, neither the process cold tier's
+ * root nor "another cache directory". The Cache page's cold cards are scoped to
+ * the process tier, so these rows used to appear only in `otherRoots` and the
+ * real lookups rendered as zero cards. They must now be a scoped `stateTiers`
+ * entry with its own `disk`, `trend`, and `health`, while idle on-disk locked
+ * namespace folders also surface even with no traces in the last 30 days.
+ */
+describe('dashboard api — model state cache metrics', () => {
+  const NS = '62132159fd8db5abdc14b7c0c211955d';
+  const IDLE_NS_KNOWN = '11111111111111111111111111111111';
+  const IDLE_NS_UNKNOWN = '22222222222222222222222222222222';
+  const NO_LOCK_NS = '33333333333333333333333333333333';
+  const GIB = 1024 ** 3;
+
+  interface HealthShape {
+    enqueued: number;
+    queueDrops: number;
+    evictions: number;
+    corruptions: number;
+    corruptionsTotal: number;
+    queueDropsTotal: number;
+    writeErrors: number;
+    writeErrorsTotal: number;
+    restoreDeclines: number;
+    sidecarCaptureReached: number;
+    sidecarChainEmpty: number;
+    sidecarBoundarySkips: number;
+    sidecarAlreadyPersisted: number;
+    sidecarEnqueued: number;
+    sidecarQueueDrops: number;
+    sidecarInstalled: number;
+  }
+
+  interface StateCacheBody {
+    disk: { root: string; entryCount: number };
+    trend: Array<{ hits: number; misses: number; bytesWritten: number; bytesRestored: number }>;
+    scope: {
+      root: string;
+      legacy: { turns: number; hits: number; misses: number };
+      otherRoots: { turns: number; hits: number; misses: number };
+      stateTiers: { turns: number; hits: number; misses: number };
+      unattributed: { turns: number; hits: number; misses: number };
+      unrootedFaults: {
+        writeErrors: number;
+        writeErrorsTotal: number;
+        corruptions: number;
+        corruptionsTotal: number;
+        queueDrops: number;
+        queueDropsTotal: number;
+      };
+    };
+    health: HealthShape;
+    stateTiers: Array<{
+      namespace: string;
+      root: string;
+      model: string | null;
+      live: boolean;
+      trendWindowDays: number;
+      disk: {
+        exists: boolean;
+        stateCount: number;
+        stateBytes: number;
+        segmentCount: number;
+        segmentBytes: number;
+        blockCount: number;
+        totalBytes: number;
+        quotaBytes: number;
+        quotaSource: 'engine' | 'none';
+        oldestMtime: number | null;
+        ageHistogram: Array<{ label: string; count: number; bytes: number }>;
+      };
+      trend: Array<{ t: number; hits: number; misses: number; bytesWritten: number; bytesRestored: number }>;
+      health: HealthShape;
+    }>;
+  }
+
+  let prefixRoot: string;
+  let stateRuntimeDir: string;
+  let stateNsRoot: string;
+  let stateRuntime: DashboardRuntime;
+  let stateApi: TestClient;
+
+  function stateRow(overrides: Record<string, unknown>): Record<string, unknown> {
+    return {
+      traceId: 'state-1',
+      ts: localDayAt(-8, 10),
+      model: 'mlx-local',
+      modelId: 'Qwen4-35B-A3B-UD-Q6_K',
+      coldHits: 1000,
+      coldMisses: 5,
+      coldBytesWritten: 5000,
+      coldBytesRestored: 700,
+      coldRoot: stateNsRoot,
+      coldEnabled: true,
+      stateTier: 'persistent',
+      coldEnqueued: 10,
+      coldQueueDrops: 1,
+      coldEvictions: 2,
+      coldCorruptions: 1,
+      coldCorruptionsTotal: 3,
+      coldQueueDropsTotal: 4,
+      coldWriteErrors: 2,
+      coldWriteErrorsTotal: 5,
+      coldRestoreDeclines: 6,
+      coldSidecarCaptureReached: 7,
+      coldSidecarChainEmpty: 1,
+      coldSidecarBoundarySkips: 2,
+      coldSidecarAlreadyPersisted: 3,
+      coldSidecarEnqueued: 4,
+      coldSidecarQueueDrops: 1,
+      coldSidecarInstalled: 5,
+      ...overrides,
+    };
+  }
+
+  function writeHeartbeat(stateCache: { dir: string | null; limitBytes: number | null }): void {
+    const ts = Date.now();
+    const model = {
+      name: 'Qwen4-35B-A3B-UD-Q6_K',
+      modelType: 'qwen4_exp',
+      ctxWindow: 1,
+      paged: true,
+      maxConcurrent: 1,
+      loadedAt: null,
+      loadMs: null,
+      inFlight: 0,
+      queued: 0,
+      queueLimit: null,
+      pool: null,
+      stateNamespace: NS,
+      experts: null,
+      images: null,
+    };
+    mkdirSync(stateRuntimeDir, { recursive: true });
+    writeFileSync(
+      join(stateRuntimeDir, `live-${String(process.pid)}.json`),
+      JSON.stringify({
+        v: 3,
+        pid: process.pid,
+        startedAt: ts - 60_000,
+        ts,
+        intervalMs: 5000,
+        host: 'desktop',
+        version: '0.0.34',
+        port: 8080,
+        formFactor: null,
+        persistPagedCache: true,
+        coldCapture: null,
+        stateCache,
+        health: 'ok',
+        mem: { active: 1, peak: 2, cache: 3, wiredLimit: 4, rss: 5 },
+        governor: null,
+        work: { ms: { loading: 0, waiting: 0, prepare: 0, prefill: 0, decode: 0, running: 0 } },
+        rates: { windowMs: 10_000, outputTps: null, prefillTps: null },
+        loading: [],
+        counters: { ok: 0, error: 0, cancelled: 0, outputTokens: 0, loads: 0, rejected: 0 },
+        models: [model],
+        turns: [],
+      }),
+    );
+  }
+
+  async function stateCacheBody(): Promise<StateCacheBody> {
+    const response = await stateApi.fetch('/api/cache');
+    expect(response.status).toBe(200);
+    return (await response.json()) as StateCacheBody;
+  }
+
+  beforeEach(async () => {
+    prefixRoot = join(base, 'state-prefix-cache');
+    stateRuntimeDir = join(base, 'state-runtime');
+    const nsDir = join(prefixRoot, NS);
+    mkdirSync(nsDir, { recursive: true });
+    writeFileSync(join(nsDir, 'lock'), '');
+    writeFileSync(join(nsDir, `${'a'.repeat(64)}.dflash2_state.safetensors`), Buffer.alloc(512));
+    writeFileSync(join(nsDir, `seg-${'1'.repeat(16)}.coldseg`), Buffer.alloc(1024));
+    stateNsRoot = realpathSync(nsDir);
+
+    for (const name of readdirSync(tracesDir)) if (name.endsWith('.jsonl')) unlinkSync(join(tracesDir, name));
+    writeFileSync(
+      join(tracesDir, '2026-07-22-state.jsonl'),
+      [
+        stateRow({}),
+        stateRow({
+          traceId: 'state-2',
+          ts: localDayAt(-7, 10),
+          model: 'Qwen4-35B-A3B-UD-Q6_K',
+          coldHits: 4,
+          coldMisses: 0,
+          coldBytesWritten: 5,
+          coldBytesRestored: 6,
+          coldEnqueued: 20,
+          coldQueueDrops: 2,
+          coldEvictions: 3,
+          coldCorruptions: 4,
+          // Distinct cumulative totals so MAX (7, 8, 9) differs from SUM (10, 12, 14).
+          coldCorruptionsTotal: 7,
+          coldQueueDropsTotal: 8,
+          coldWriteErrors: 3,
+          coldWriteErrorsTotal: 9,
+          coldRestoreDeclines: 4,
+          coldSidecarCaptureReached: 8,
+          coldSidecarChainEmpty: 2,
+          coldSidecarBoundarySkips: 3,
+          coldSidecarAlreadyPersisted: 4,
+          coldSidecarEnqueued: 5,
+          coldSidecarQueueDrops: 2,
+          coldSidecarInstalled: 6,
+        }),
+        // The process cold tier the Cache page's cold cards are scoped to.
+        {
+          traceId: 'cold-1',
+          ts: localDayAt(-8, 11),
+          model: 'm',
+          coldHits: 11,
+          coldMisses: 3,
+          coldBytesWritten: 100,
+          coldBytesRestored: 200,
+          coldRoot: canonicalCacheRoot(cacheRoot),
+          coldEnabled: true,
+          coldEnqueued: 99,
+          coldWriteErrors: 12,
+          coldWriteErrorsTotal: 12,
+        },
+        {
+          traceId: 'other-root',
+          ts: localDayAt(-8, 12),
+          model: 'm',
+          coldHits: 9999,
+          coldMisses: 7,
+          coldRoot: '/some/other/cache/mlx-paged-v1',
+          coldEnabled: true,
+        },
+        { traceId: 'legacy', ts: localDayAt(-8, 13), model: 'm', coldHits: 5000, coldMisses: 11 },
+        {
+          traceId: 'unattributed',
+          ts: localDayAt(-8, 14),
+          model: 'm',
+          coldHits: 13,
+          coldMisses: 2,
+          coldEnabled: true,
+        },
+      ]
+        .map((row) => `${JSON.stringify({ v: 1, model: 'm', durationMs: 1, finishReason: 'stop', ...row })}\n`)
+        .join(''),
+    );
+
+    writeHeartbeat({ dir: null, limitBytes: 100 * GIB });
+    stateRuntime = createDashboardRuntime({
+      inProcessWorker: true,
+      chat: { tempRoots: [], root: join(base, 'chat'), homeDir: join(base, 'home') },
+      agentHome: join(base, 'agent-home'),
+      dbPath: ':memory:',
+      tracesDir,
+      modelsDir,
+      cacheRoot,
+      prefixCacheRoot: prefixRoot,
+      runtimeDir: stateRuntimeDir,
+    });
+    stateApi = createTestClient(stateRuntime);
+    expect((await stateApi.fetch('/api/ingest', { method: 'POST' })).status).toBe(200);
+  });
+
+  afterEach(async () => {
+    await stateRuntime.close();
+  });
+
+  it('shows the live state tier with its own disk, engine limit, trace-scoped trend and health beside the cold tier', async () => {
+    const body = await stateCacheBody();
+
+    // The process cold tier is still scoped to its own root and nothing else.
+    expect(body.disk.root).toBe(cacheRoot);
+    expect(body.scope.root).toBe(canonicalCacheRoot(cacheRoot));
+    expect(
+      body.trend.reduce((a, r) => ({ hits: a.hits + r.hits, misses: a.misses + r.misses }), { hits: 0, misses: 0 }),
+    ).toEqual({
+      hits: 11,
+      misses: 3,
+    });
+    expect(body.health.enqueued).toBe(99);
+    expect(body.health.writeErrors).toBe(12);
+    expect(body.scope.otherRoots).toEqual({ turns: 1, hits: 9999, misses: 7 });
+    expect(body.scope.legacy).toEqual({ turns: 1, hits: 5000, misses: 11 });
+    expect(body.scope.stateTiers).toEqual({ turns: 2, hits: 1004, misses: 5 });
+    expect(body.scope.unattributed).toEqual({ turns: 1, hits: 13, misses: 2 });
+
+    expect(body.stateTiers).toHaveLength(1);
+    const tier = body.stateTiers[0]!;
+    expect(tier).toMatchObject({
+      namespace: NS,
+      root: stateNsRoot,
+      model: 'Qwen4-35B-A3B-UD-Q6_K',
+      live: true,
+      trendWindowDays: CACHE_TREND_WINDOW_DAYS,
+      disk: {
+        exists: true,
+        stateCount: 1,
+        stateBytes: 512,
+        segmentCount: 1,
+        segmentBytes: 1024,
+        blockCount: 0,
+        totalBytes: 1536,
+        quotaBytes: 100 * GIB,
+        quotaSource: 'engine',
+      },
+      health: {
+        enqueued: 30,
+        queueDrops: 3,
+        evictions: 5,
+        corruptions: 5,
+        corruptionsTotal: 7,
+        queueDropsTotal: 8,
+        writeErrors: 5,
+        writeErrorsTotal: 9,
+        restoreDeclines: 10,
+        sidecarCaptureReached: 15,
+        sidecarChainEmpty: 3,
+        sidecarBoundarySkips: 5,
+        sidecarAlreadyPersisted: 7,
+        sidecarEnqueued: 9,
+        sidecarQueueDrops: 3,
+        sidecarInstalled: 11,
+      },
+    });
+    expect(tier.disk.oldestMtime).not.toBeNull();
+    expect(
+      tier.trend.reduce((a, r) => ({ hits: a.hits + r.hits, misses: a.misses + r.misses }), { hits: 0, misses: 0 }),
+    ).toEqual({
+      hits: 1004,
+      misses: 5,
+    });
+    expect(
+      tier.trend.reduce((a, r) => ({ written: a.written + r.bytesWritten, restored: a.restored + r.bytesRestored }), {
+        written: 0,
+        restored: 0,
+      }),
+    ).toEqual({ written: 5005, restored: 706 });
+
+    // The five disjoint buckets partition every cold lookup in the table:
+    // trend + legacy + stateTiers + otherRoots + unattributed === SUM(cold_hits/cold_misses).
+    const shown = body.trend.reduce((a, r) => ({ hits: a.hits + r.hits, misses: a.misses + r.misses }), {
+      hits: 0,
+      misses: 0,
+    });
+    expect({
+      hits:
+        shown.hits +
+        body.scope.legacy.hits +
+        body.scope.otherRoots.hits +
+        body.scope.stateTiers.hits +
+        body.scope.unattributed.hits,
+      misses:
+        shown.misses +
+        body.scope.legacy.misses +
+        body.scope.otherRoots.misses +
+        body.scope.stateTiers.misses +
+        body.scope.unattributed.misses,
+    }).toEqual({ hits: 11 + 5000 + 9999 + 1004 + 13, misses: 3 + 11 + 7 + 5 + 2 });
+  });
+
+  it('keeps showing a stopped model state tier from its trace folder, with health and no quota claimed', async () => {
+    unlinkSync(join(stateRuntimeDir, `live-${String(process.pid)}.json`));
+    const body = await stateCacheBody();
+    expect(body.stateTiers).toHaveLength(1);
+    const tier = body.stateTiers[0]!;
+    expect(tier).toMatchObject({
+      namespace: NS,
+      root: stateNsRoot,
+      model: 'Qwen4-35B-A3B-UD-Q6_K',
+      live: false,
+      disk: { exists: true, totalBytes: 1536, quotaBytes: 0, quotaSource: 'none' },
+      health: { enqueued: 30, corruptionsTotal: 7, writeErrorsTotal: 9 },
+    });
+    expect(body.scope.stateTiers).toEqual({ turns: 2, hits: 1004, misses: 5 });
+  });
+
+  it('discovers idle locked on-disk namespace folders with no recent traces and recovers older model names', async () => {
+    // 1. An idle locked folder with a trace older than 30 days: model name still resolved from SQLite.
+    const idleKnownDir = join(prefixRoot, IDLE_NS_KNOWN);
+    mkdirSync(idleKnownDir, { recursive: true });
+    writeFileSync(join(idleKnownDir, 'lock'), '');
+    const oldState = join(idleKnownDir, `${'b'.repeat(64)}.dflash2_state.safetensors`);
+    writeFileSync(oldState, Buffer.alloc(777));
+    const oldMtime = new Date(Date.now() - 40 * 86_400_000);
+    utimesSync(oldState, oldMtime, oldMtime);
+
+    // 2. An idle locked folder with no traces at all: appears with model: null and its disk stats.
+    const idleUnknownDir = join(prefixRoot, IDLE_NS_UNKNOWN);
+    mkdirSync(idleUnknownDir, { recursive: true });
+    writeFileSync(join(idleUnknownDir, 'lock'), '');
+    writeFileSync(join(idleUnknownDir, `seg-${'2'.repeat(16)}.coldseg`), Buffer.alloc(333));
+
+    // 3. Invalid entries that must NOT appear: folder without lock, foreign name, symlinked namespace.
+    mkdirSync(join(prefixRoot, NO_LOCK_NS), { recursive: true });
+    writeFileSync(join(prefixRoot, NO_LOCK_NS, `seg-${'3'.repeat(16)}.coldseg`), Buffer.alloc(999));
+    mkdirSync(join(prefixRoot, 'not-a-namespace'), { recursive: true });
+    writeFileSync(join(prefixRoot, 'not-a-namespace', 'lock'), '');
+    symlinkSync(idleUnknownDir, join(prefixRoot, '44444444444444444444444444444444'));
+
+    // Add a trace >30 days old naming IDLE_NS_KNOWN so SQLite knows its model name outside the 30d window.
+    writeFileSync(
+      join(tracesDir, '2026-01-01-old-idle.jsonl'),
+      `${JSON.stringify({
+        v: 1,
+        traceId: 'idle-old-1',
+        ts: localDayAt(-45, 10),
+        model: 'mlx-local',
+        modelId: 'Qwen3.6-27B-Idle',
+        durationMs: 1,
+        finishReason: 'stop',
+        coldHits: 50,
+        coldMisses: 1,
+        coldRoot: realpathSync(idleKnownDir),
+        coldEnabled: true,
+        stateTier: 'persistent',
+      })}\n`,
+    );
+    expect((await stateApi.fetch('/api/ingest', { method: 'POST' })).status).toBe(200);
+
+    const body = await stateCacheBody();
+    expect(body.stateTiers.map((t) => t.namespace)).toEqual([NS, IDLE_NS_KNOWN, IDLE_NS_UNKNOWN]);
+
+    const idleKnown = body.stateTiers.find((t) => t.namespace === IDLE_NS_KNOWN)!;
+    expect(idleKnown).toMatchObject({
+      namespace: IDLE_NS_KNOWN,
+      root: realpathSync(idleKnownDir),
+      model: 'Qwen3.6-27B-Idle',
+      live: false,
+      disk: {
+        exists: true,
+        stateCount: 1,
+        stateBytes: 777,
+        segmentCount: 0,
+        blockCount: 0,
+        totalBytes: 777,
+        quotaBytes: 0,
+        quotaSource: 'none',
+      },
+      trend: [],
+      health: {
+        enqueued: 0,
+        queueDrops: 0,
+        evictions: 0,
+        corruptions: 0,
+        corruptionsTotal: 0,
+        queueDropsTotal: 0,
+        writeErrors: 0,
+        writeErrorsTotal: 0,
+        restoreDeclines: 0,
+        sidecarCaptureReached: 0,
+        sidecarChainEmpty: 0,
+        sidecarBoundarySkips: 0,
+        sidecarAlreadyPersisted: 0,
+        sidecarEnqueued: 0,
+        sidecarQueueDrops: 0,
+        sidecarInstalled: 0,
+      },
+    });
+    expect(idleKnown.disk.oldestMtime).not.toBeNull();
+    expect(idleKnown.disk.ageHistogram[3]).toEqual({ label: '>30d', count: 1, bytes: 777 });
+
+    const idleUnknown = body.stateTiers.find((t) => t.namespace === IDLE_NS_UNKNOWN)!;
+    expect(idleUnknown).toMatchObject({
+      namespace: IDLE_NS_UNKNOWN,
+      root: realpathSync(idleUnknownDir),
+      model: null,
+      live: false,
+      disk: {
+        exists: true,
+        stateCount: 0,
+        segmentCount: 1,
+        segmentBytes: 333,
+        totalBytes: 333,
+        quotaBytes: 0,
+        quotaSource: 'none',
+      },
+      trend: [],
+    });
+
+    // Scope partition stays untouched by the >30d trace and idle folders.
+    expect(body.scope.stateTiers).toEqual({ turns: 2, hits: 1004, misses: 5 });
+  });
+
+  it('attributes state-tier traces when prefixCacheRoot is symlinked or case-aliased on case-insensitive volumes', async () => {
+    const aliasBase = join(base, 'alias-check');
+    const mixedDir = join(aliasBase, 'MixedCasePrefix');
+    const nsDir = join(mixedDir, NS);
+    mkdirSync(nsDir, { recursive: true });
+    writeFileSync(join(nsDir, 'lock'), '');
+    writeFileSync(join(nsDir, `seg-${'a'.repeat(16)}.coldseg`), Buffer.alloc(256));
+
+    const symlinkAlias = join(aliasBase, 'symlink-prefix');
+    symlinkSync(mixedDir, symlinkAlias);
+
+    const caseInsensitive = existsSync(join(aliasBase, 'mixedcaseprefix'));
+    const configuredRoot = caseInsensitive ? join(aliasBase, 'mixedcaseprefix') : symlinkAlias;
+    const canonicalNsRoot = canonicalCacheRoot(nsDir);
+    const aliasTraces = join(aliasBase, 'traces');
+    mkdirSync(aliasTraces, { recursive: true });
+    writeFileSync(
+      join(aliasTraces, '2026-07-23-alias.jsonl'),
+      `${JSON.stringify({
+        v: 2,
+        traceId: 'alias-state-1',
+        ts: localDayAt(-1, 10),
+        model: 'Qwen4-35B-A3B-UD-Q6_K',
+        modelId: 'Qwen4-35B-A3B-UD-Q6_K',
+        durationMs: 10,
+        finishReason: 'stop',
+        coldHits: 42,
+        coldMisses: 3,
+        coldBytesWritten: 1024,
+        coldBytesRestored: 512,
+        coldRoot: canonicalNsRoot,
+        coldEnabled: true,
+        stateTier: 'persistent',
+      })}\n`,
+    );
+
+    const aliasRuntime = createDashboardRuntime({
+      inProcessWorker: true,
+      chat: { tempRoots: [], root: join(aliasBase, 'chat'), homeDir: join(aliasBase, 'home') },
+      agentHome: join(aliasBase, 'agent-home'),
+      dbPath: ':memory:',
+      tracesDir: aliasTraces,
+      modelsDir,
+      cacheRoot,
+      prefixCacheRoot: configuredRoot,
+      runtimeDir: join(aliasBase, 'runtime'),
+    });
+    const aliasApi = createTestClient(aliasRuntime);
+    try {
+      expect((await aliasApi.fetch('/api/ingest', { method: 'POST' })).status).toBe(200);
+      const cacheRes = await aliasApi.fetch('/api/cache');
+      expect(cacheRes.status).toBe(200);
+      const body = (await cacheRes.json()) as StateCacheBody;
+      expect(body.scope.otherRoots).toEqual({ turns: 0, hits: 0, misses: 0 });
+      expect(body.scope.stateTiers).toEqual({ turns: 1, hits: 42, misses: 3 });
+      expect(body.stateTiers).toHaveLength(1);
+      expect(body.stateTiers[0]!.root).toBe(canonicalNsRoot);
+      expect(body.stateTiers[0]!.trend.reduce((sum, row) => sum + row.hits, 0)).toBe(42);
+
+      const prefixRes = await aliasApi.fetch('/api/cache/prefix');
+      expect(prefixRes.status).toBe(200);
+      const prefixBody = (await prefixRes.json()) as {
+        roots: Array<{
+          root: string;
+          canonicalRoot?: string;
+          namespaces: Array<{ namespace: string; openedMs: number }>;
+        }>;
+      };
+      expect(prefixBody.roots[0]!.canonicalRoot).toBe(canonicalCacheRoot(mixedDir));
+      expect(prefixBody.roots[0]!.namespaces).toHaveLength(1);
+
+      if (process.platform === 'darwin') {
+        const openedMs = prefixBody.roots[0]!.namespaces[0]!.openedMs;
+        const deleteRoot = caseInsensitive ? join(aliasBase, 'MIXEDCASEPREFIX') : symlinkAlias;
+        const delRes = await aliasApi.fetch(`/api/cache/prefix/${NS}`, {
+          method: 'DELETE',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ root: deleteRoot, openedMs }),
+        });
+        expect(delRes.status).toBe(200);
+      }
+    } finally {
+      await aliasRuntime.close();
+    }
+  });
+
+  it('reports rootless cold-tier faults in scope.unrootedFaults without leaking them into rooted tier health', async () => {
+    const faultBase = join(base, 'unrooted-faults');
+    const faultPrefix = join(faultBase, 'prefix-cache');
+    const nsDir = join(faultPrefix, NS);
+    mkdirSync(nsDir, { recursive: true });
+    writeFileSync(join(nsDir, 'lock'), '');
+    writeFileSync(join(nsDir, `seg-${'b'.repeat(16)}.coldseg`), Buffer.alloc(128));
+    const faultTraces = join(faultBase, 'traces');
+    mkdirSync(faultTraces, { recursive: true });
+
+    writeFileSync(
+      join(faultTraces, '2026-07-23-fault.jsonl'),
+      [
+        // Prior healthy state-tier turn with root.
+        {
+          v: 2,
+          traceId: 'fault-healthy-1',
+          ts: localDayAt(-2, 10),
+          model: 'Qwen4-35B-A3B-UD-Q6_K',
+          modelId: 'Qwen4-35B-A3B-UD-Q6_K',
+          durationMs: 10,
+          finishReason: 'stop',
+          coldHits: 80,
+          coldMisses: 2,
+          coldRoot: canonicalCacheRoot(nsDir),
+          coldEnabled: true,
+          stateTier: 'persistent',
+        },
+        // Subsequent turn after a write error disabled persistence (coldRoot omitted -> NULL, coldEnabled: false).
+        {
+          v: 2,
+          traceId: 'fault-rootless-1',
+          ts: localDayAt(-1, 10),
+          model: 'Qwen4-35B-A3B-UD-Q6_K',
+          modelId: 'Qwen4-35B-A3B-UD-Q6_K',
+          durationMs: 10,
+          finishReason: 'stop',
+          coldEnabled: false,
+          stateTier: 'off',
+          coldWriteErrors: 1,
+          coldWriteErrorsTotal: 1,
+          coldQueueDrops: 2,
+          coldQueueDropsTotal: 3,
+        },
+        // Old rootless fault outside the 30-day window must age out.
+        {
+          v: 2,
+          traceId: 'fault-rootless-old',
+          ts: localDayAt(-45, 10),
+          model: 'Qwen4-35B-A3B-UD-Q6_K',
+          durationMs: 10,
+          finishReason: 'stop',
+          coldEnabled: false,
+          coldCorruptions: 9,
+          coldCorruptionsTotal: 9,
+        },
+      ]
+        .map((row) => `${JSON.stringify(row)}\n`)
+        .join(''),
+    );
+
+    const faultRuntime = createDashboardRuntime({
+      inProcessWorker: true,
+      chat: { tempRoots: [], root: join(faultBase, 'chat'), homeDir: join(faultBase, 'home') },
+      agentHome: join(faultBase, 'agent-home'),
+      dbPath: ':memory:',
+      tracesDir: faultTraces,
+      modelsDir,
+      cacheRoot,
+      prefixCacheRoot: faultPrefix,
+      runtimeDir: join(faultBase, 'runtime'),
+    });
+    const faultApi = createTestClient(faultRuntime);
+    try {
+      expect((await faultApi.fetch('/api/ingest', { method: 'POST' })).status).toBe(200);
+      const res = await faultApi.fetch('/api/cache');
+      expect(res.status).toBe(200);
+      const body = (await res.json()) as StateCacheBody;
+      expect(body.scope.unrootedFaults).toEqual({
+        writeErrors: 1,
+        writeErrorsTotal: 1,
+        corruptions: 0,
+        corruptionsTotal: 0,
+        queueDrops: 2,
+        queueDropsTotal: 3,
+      });
+      // Rooted paged and state tier health remain strictly scoped to their own rooted rows.
+      expect(body.health.writeErrors).toBe(0);
+      expect(body.health.writeErrorsTotal).toBe(0);
+      expect(body.stateTiers[0]!.health.writeErrors).toBe(0);
+      expect(body.stateTiers[0]!.health.writeErrorsTotal).toBe(0);
+    } finally {
+      await faultRuntime.close();
+    }
+  });
+
+  it('counts rootless disabled turns that recorded hits or misses as unattributed and preserves the exhaustive sum invariant', async () => {
+    const faultBase = join(base, 'unrooted-disabled-lookups');
+    const faultPrefix = join(faultBase, 'prefix-cache');
+    const nsDir = join(faultPrefix, NS);
+    mkdirSync(nsDir, { recursive: true });
+    writeFileSync(join(nsDir, 'lock'), '');
+    writeFileSync(join(nsDir, `seg-${'c'.repeat(16)}.coldseg`), Buffer.alloc(128));
+    const faultTraces = join(faultBase, 'traces');
+    mkdirSync(faultTraces, { recursive: true });
+
+    writeFileSync(
+      join(faultTraces, '2026-07-23-midturn-disable.jsonl'),
+      [
+        // Normal rooted state-tier turn.
+        {
+          v: 2,
+          traceId: 'midturn-rooted-1',
+          ts: localDayAt(-2, 10),
+          model: 'Qwen4-35B-A3B-UD-Q6_K',
+          modelId: 'Qwen4-35B-A3B-UD-Q6_K',
+          durationMs: 10,
+          finishReason: 'stop',
+          coldHits: 40,
+          coldMisses: 2,
+          coldRoot: canonicalCacheRoot(nsDir),
+          coldEnabled: true,
+          stateTier: 'persistent',
+        },
+        // Turn that hit a non-space write failure mid-turn after recording hits and misses:
+        // cold_root is NULL and cold_enabled is 0, yet cold_hits = 8 and cold_misses = 3.
+        {
+          v: 2,
+          traceId: 'midturn-disabled-with-lookups',
+          ts: localDayAt(-1, 10),
+          model: 'Qwen4-35B-A3B-UD-Q6_K',
+          modelId: 'Qwen4-35B-A3B-UD-Q6_K',
+          durationMs: 10,
+          finishReason: 'stop',
+          coldHits: 8,
+          coldMisses: 3,
+          coldEnabled: false,
+          stateTier: 'off',
+          coldWriteErrors: 1,
+          coldWriteErrorsTotal: 1,
+        },
+        // Clean disabled turn with zero lookups must NOT be counted as unattributed.
+        {
+          v: 2,
+          traceId: 'midturn-clean-disabled',
+          ts: localDayAt(-1, 11),
+          model: 'Qwen4-35B-A3B-UD-Q6_K',
+          modelId: 'Qwen4-35B-A3B-UD-Q6_K',
+          durationMs: 10,
+          finishReason: 'stop',
+          coldHits: 0,
+          coldMisses: 0,
+          coldEnabled: false,
+          stateTier: 'off',
+        },
+      ]
+        .map((row) => `${JSON.stringify(row)}\n`)
+        .join(''),
+    );
+
+    const faultRuntime = createDashboardRuntime({
+      inProcessWorker: true,
+      chat: { tempRoots: [], root: join(faultBase, 'chat'), homeDir: join(faultBase, 'home') },
+      agentHome: join(faultBase, 'agent-home'),
+      dbPath: ':memory:',
+      tracesDir: faultTraces,
+      modelsDir,
+      cacheRoot,
+      prefixCacheRoot: faultPrefix,
+      runtimeDir: join(faultBase, 'runtime'),
+    });
+    const faultApi = createTestClient(faultRuntime);
+    try {
+      expect((await faultApi.fetch('/api/ingest', { method: 'POST' })).status).toBe(200);
+      const res = await faultApi.fetch('/api/cache');
+      expect(res.status).toBe(200);
+      const body = (await res.json()) as StateCacheBody;
+      expect(body.scope.unattributed).toEqual({ turns: 1, hits: 8, misses: 3 });
+      expect(body.scope.unrootedFaults.writeErrors).toBe(1);
+      expect(body.scope.unrootedFaults.writeErrorsTotal).toBe(1);
+
+      const trendHits = body.trend.reduce((sum, row) => sum + row.hits, 0);
+      const trendMisses = body.trend.reduce((sum, row) => sum + row.misses, 0);
+      const partitionedHits =
+        trendHits +
+        body.scope.legacy.hits +
+        body.scope.stateTiers.hits +
+        body.scope.otherRoots.hits +
+        body.scope.unattributed.hits;
+      const partitionedMisses =
+        trendMisses +
+        body.scope.legacy.misses +
+        body.scope.stateTiers.misses +
+        body.scope.otherRoots.misses +
+        body.scope.unattributed.misses;
+      expect(partitionedHits).toBe(48);
+      expect(partitionedMisses).toBe(5);
+    } finally {
+      await faultRuntime.close();
+    }
   });
 });
 

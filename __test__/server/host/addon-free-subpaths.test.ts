@@ -31,6 +31,7 @@ const ADDON_FREE_SUBPATHS = [
   'host/desktop-endpoint.ts',
   'host/env-policy.ts',
   'host/idle-release.ts',
+  'host/inference-settings.ts',
   'host/max-context.ts',
   'host/max-memory.ts',
   'host/paths.ts',

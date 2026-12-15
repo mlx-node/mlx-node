@@ -23,9 +23,9 @@ import { Alert } from '../components/arc/alert/alert';
 import { Badge } from '../components/arc/badge/badge';
 import { Tooltip } from '../components/arc/tooltip/tooltip';
 import { useTurnDrawer } from '../components/turn-drawer';
+import { combinedCacheSummary } from '../lib/cache-view';
 import { fill } from '../lib/chat-strings';
 import { cn } from '../lib/cn';
-import { coldWindowTotals } from '../lib/cold-tier';
 import { ENGINE } from '../lib/engine-strings';
 import { engineState, engineSummary, HOST_WORD, pickProcess, rateText, stackPoints } from '../lib/engine-view';
 import {
@@ -561,12 +561,11 @@ export default function Overview(): ReactElement {
     (total, model) => total + model.sizeBytes,
     0,
   );
-  const disk = cache.data?.disk;
-  const quota = disk?.quotaBytes ?? 0;
-  const coldBytes = disk === undefined ? null : formatBytesParts(disk.totalBytes);
+  const cacheSummary = combinedCacheSummary(cache.data, coldRange.starts);
+  const quota = cacheSummary?.quotaBytes ?? 0;
+  const coldBytes = cacheSummary === null ? null : formatBytesParts(cacheSummary.totalBytes);
   const coldParts = coldBytes === null || coldBytes.value === '—' ? null : coldBytes;
-  const coldWindow = coldWindowTotals(cache.data?.trend ?? [], coldRange.starts);
-  const lookups = { hits: coldWindow.hits, all: coldWindow.hits + coldWindow.misses };
+  const lookups = { hits: cacheSummary?.hits ?? 0, all: cacheSummary?.lookups ?? 0 };
   const jobs = downloads.data?.jobs ?? [];
   const running = jobs.filter((job) => job.state === 'running').length;
   const done = jobs.filter((job) => job.state === 'done').length;
@@ -841,21 +840,21 @@ export default function Overview(): ReactElement {
               error={models.error === undefined ? undefined : 'Failed to load models'}
             />
             <StatTile
-              label="Cold cache"
+              label="Disk cache"
               value={coldParts === null ? null : coldParts.value}
               unit={coldParts === null || coldParts.unit === '' ? undefined : coldParts.unit}
               hint={
-                disk === undefined
+                cacheSummary === null
                   ? ''
-                  : `${quota > 0 ? `${formatPercent(Math.min(1, disk.totalBytes / quota))} of ${formatBytes(quota)}` : 'no quota'}${lookups.all > 0 ? ` · hit rate ${formatRate(lookups.hits, lookups.all)}` : ''}`
+                  : `${quota > 0 ? `${formatPercent(Math.min(1, cacheSummary.totalBytes / quota))} of ${formatBytes(quota)}` : 'no quota'}${lookups.all > 0 ? ` · hit rate ${formatRate(lookups.hits, lookups.all)}` : ''}`
               }
               footer={
-                <Placeholder loading={disk === undefined} height={6} radius="pill">
-                  {disk === undefined ? null : (
+                <Placeholder loading={cacheSummary === null} height={6} radius="pill">
+                  {cacheSummary === null ? null : (
                     <Meter
                       size="thin"
-                      label="Cold cache quota"
-                      value={disk.totalBytes}
+                      label="Disk cache quota"
+                      value={cacheSummary.totalBytes}
                       max={quota > 0 ? quota : null}
                       unknownLabel="no quota"
                       formatValue={formatBytes}

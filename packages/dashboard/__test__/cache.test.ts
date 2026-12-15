@@ -1,11 +1,36 @@
-import { existsSync, mkdtempSync, readdirSync, rmSync, symlinkSync, utimesSync, writeFileSync } from 'node:fs';
+import {
+  chmodSync,
+  type Dir,
+  type Dirent,
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  readdirSync,
+  rmSync,
+  symlinkSync,
+  utimesSync,
+  writeFileSync,
+} from 'node:fs';
 import { homedir, tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { MessageChannel } from 'node:worker_threads';
 
 import { afterEach, beforeEach, describe, expect, it } from 'vite-plus/test';
 
-import { clearColdCache, evictOlderThan, scanColdCache } from '../src/cache.js';
+import {
+  clearColdCache,
+  clearStateTierScanCache,
+  createStateTierScanBudget,
+  evictOlderThan,
+  OPEN_STATE_WALKS_MAX,
+  pruneStateTierWalks,
+  scanColdCache,
+  scanStateTier,
+  scanStateTierCached,
+  scanStateTiersBatch,
+  STATE_TIER_SCAN_CACHE_MAX,
+  STATE_TIER_SCAN_TTL_MS,
+} from '../src/cache.js';
 import { serveRuntimeOverPort } from '../src/rpc/host.js';
 import { bindEventTargetPort } from '../src/rpc/port.js';
 import type { ApiCall } from '../src/runtime.js';
@@ -79,6 +104,7 @@ beforeEach(() => {
 });
 
 afterEach(() => {
+  clearStateTierScanCache();
   rmSync(root, { recursive: true, force: true });
 });
 
@@ -205,6 +231,513 @@ describe('scanColdCache', () => {
       if (prev === undefined) delete process.env.MLX_COLD_CACHE_DIR;
       else process.env.MLX_COLD_CACHE_DIR = prev;
     }
+  });
+});
+
+describe('scanStateTier', () => {
+  it('counts state files, coalesced coldseg segments, and legacy blocks while ignoring non-canonical names', () => {
+    const tier = join(root, 'tier');
+    mkdirSync(tier);
+    const now = Date.now();
+    const state = join(tier, sidecarName(1, 'dflash2_state'));
+    writeFileSync(state, Buffer.alloc(100));
+    const stateWhen = new Date(now - 2 * DAY_MS);
+    utimesSync(state, stateWhen, stateWhen);
+
+    const segment = join(tier, `seg-${'0'.repeat(15)}1.coldseg`);
+    writeFileSync(segment, Buffer.alloc(250));
+    const segmentWhen = new Date(now - 10 * DAY_MS);
+    utimesSync(segment, segmentWhen, segmentWhen);
+
+    const legacy = join(tier, hexName(2));
+    writeFileSync(legacy, Buffer.alloc(50));
+    const legacyWhen = new Date(now - 0.5 * DAY_MS);
+    utimesSync(legacy, legacyWhen, legacyWhen);
+
+    // Not the tier's objects: lock, writer temp, quarantine, invalid segment names
+    // (wrong length, uppercase hex, bad prefix/suffix), and foreign names.
+    writeFileSync(join(tier, 'lock'), '');
+    writeFileSync(join(tier, '.seg-0123456789abcdef.123.456.tmp'), Buffer.alloc(999));
+    writeFileSync(join(tier, `.blocked.${sidecarName(3, 'dflash2_state')}.1.2`), Buffer.alloc(999));
+    writeFileSync(join(tier, 'seg-XYZ.coldseg'), Buffer.alloc(999));
+    writeFileSync(join(tier, 'seg-0123456789ABCDEF.coldseg'), Buffer.alloc(999));
+    writeFileSync(join(tier, 'seg-0123456789abcde.coldseg'), Buffer.alloc(999));
+    writeFileSync(join(tier, 'seg-0123456789abcdef0.coldseg'), Buffer.alloc(999));
+    writeFileSync(join(tier, 'notes.txt'), 'foreign');
+
+    const info = scanStateTier(tier, 1_000);
+    expect(info).toMatchObject({
+      root: tier,
+      exists: true,
+      stateCount: 1,
+      stateBytes: 100,
+      segmentCount: 1,
+      segmentBytes: 250,
+      blockCount: 1,
+      blockBytes: 50,
+      totalBytes: 400,
+      quotaBytes: 1_000,
+      quotaSource: 'engine',
+    });
+    expect(info.ageHistogram).toEqual([
+      { label: '<1d', count: 1, bytes: 50 },
+      { label: '1-7d', count: 1, bytes: 100 },
+      { label: '7-30d', count: 1, bytes: 250 },
+      { label: '>30d', count: 0, bytes: 0 },
+    ]);
+    expect(Math.abs((info.oldestMtime as number) - (now - 10 * DAY_MS))).toBeLessThan(2000);
+    expect(Math.abs((info.newestMtime as number) - (now - 0.5 * DAY_MS))).toBeLessThan(2000);
+  });
+
+  it('reports the quota only when an engine reported one, and a missing folder as empty', () => {
+    const tier = join(root, 'tier');
+    mkdirSync(tier);
+    writeFileSync(join(tier, sidecarName(1, 'dflash2_state')), Buffer.alloc(10));
+    const withoutEngine = scanStateTier(tier);
+    expect(withoutEngine.quotaBytes).toBe(0);
+    expect(withoutEngine.quotaSource).toBe('none');
+    expect(withoutEngine.totalBytes).toBe(10);
+
+    const missing = scanStateTier(join(root, 'missing'), 2_000);
+    expect(missing).toMatchObject({
+      exists: false,
+      stateCount: 0,
+      segmentCount: 0,
+      blockCount: 0,
+      totalBytes: 0,
+      quotaBytes: 2_000,
+      quotaSource: 'engine',
+      oldestMtime: null,
+      newestMtime: null,
+    });
+    expect(missing.ageHistogram).toEqual([
+      { label: '<1d', count: 0, bytes: 0 },
+      { label: '1-7d', count: 0, bytes: 0 },
+      { label: '7-30d', count: 0, bytes: 0 },
+      { label: '>30d', count: 0, bytes: 0 },
+    ]);
+  });
+
+  it('refuses a symlinked root and skips symlinked segment entries', () => {
+    const real = join(root, 'real');
+    mkdirSync(real);
+    const realSeg = join(real, `seg-${'a'.repeat(16)}.coldseg`);
+    writeFileSync(realSeg, Buffer.alloc(128));
+
+    const linkedRoot = join(root, 'linked');
+    symlinkSync(real, linkedRoot);
+    expect(scanStateTier(linkedRoot).totalBytes).toBe(0);
+
+    const tier = join(root, 'tier-with-link');
+    mkdirSync(tier);
+    symlinkSync(realSeg, join(tier, `seg-${'b'.repeat(16)}.coldseg`));
+    expect(scanStateTier(tier).segmentCount).toBe(0);
+    expect(scanStateTier(tier).totalBytes).toBe(0);
+  });
+
+  it('reuses cached scan snapshots for unchanged folders and invalidates immediately on dir or lock mutations or TTL expiry', () => {
+    const tier = join(root, 'cached-tier');
+    mkdirSync(tier);
+    const lockPath = join(tier, 'lock');
+    writeFileSync(lockPath, '');
+    writeFileSync(join(tier, `seg-${'0'.repeat(15)}1.coldseg`), Buffer.alloc(100));
+
+    let now = 1_750_000_000_000;
+    const baseDirTime = new Date(now - 600_000);
+    utimesSync(lockPath, baseDirTime, baseDirTime);
+    utimesSync(tier, baseDirTime, baseDirTime);
+
+    let walks = 0;
+    const opts = {
+      now: () => now,
+      onWalk: () => {
+        walks += 1;
+      },
+    };
+
+    const first = scanStateTierCached(tier, 10_000, opts);
+    expect(walks).toBe(1);
+    expect(first).toMatchObject({ exists: true, segmentCount: 1, totalBytes: 100, quotaBytes: 10_000 });
+
+    // Unchanged folder within TTL reuses cached snapshot with zero re-walks, while still reflecting updated limitBytes.
+    now += 1_500;
+    const second = scanStateTierCached(tier, null, opts);
+    expect(walks).toBe(1);
+    expect(second).toMatchObject({
+      exists: true,
+      segmentCount: 1,
+      totalBytes: 100,
+      quotaBytes: 0,
+      quotaSource: 'none',
+    });
+
+    // Directory mutation (new file changing dir mtime) immediately invalidates and picks up the new object.
+    writeFileSync(join(tier, sidecarName(3, 'dflash2_state')), Buffer.alloc(50));
+    const mutatedDirTime = new Date(now);
+    utimesSync(tier, mutatedDirTime, mutatedDirTime);
+    const third = scanStateTierCached(tier, 20_000, opts);
+    expect(walks).toBe(2);
+    expect(third).toMatchObject({
+      exists: true,
+      segmentCount: 1,
+      stateCount: 1,
+      totalBytes: 150,
+      quotaBytes: 20_000,
+      quotaSource: 'engine',
+    });
+
+    // Lock mtime change invalidates even when dir mtime is unchanged.
+    const touchedLock = new Date(now + 10_000);
+    utimesSync(lockPath, touchedLock, touchedLock);
+    scanStateTierCached(tier, 20_000, opts);
+    expect(walks).toBe(3);
+
+    // TTL expiry re-walks so age histogram buckets stay fresh across day boundaries.
+    now += STATE_TIER_SCAN_TTL_MS;
+    scanStateTierCached(tier, 20_000, opts);
+    expect(walks).toBe(4);
+  });
+
+  it('bounds state-tier directory walks cleanly at maxEntries and resumes cached walks to completion', () => {
+    const tier = join(root, 'bounded-tier');
+    mkdirSync(tier);
+    for (let i = 1; i <= 4; i += 1) {
+      writeFileSync(join(tier, `seg-${i.toString(16).padStart(16, '0')}.coldseg`), Buffer.alloc(10));
+    }
+
+    // Non-cached bounded scan reports complete: false when truncated.
+    const capped = scanStateTier(tier, null, { maxEntries: 2 });
+    expect(capped).toMatchObject({ exists: true, segmentCount: 2, totalBytes: 20, complete: false });
+
+    // Cached resumable walk: call 1 returns partial (complete: false), call 2 resumes to EOF
+    // (complete: true with all 4 files), and call 3 hits the completed cache without re-walking.
+    let now = 1_750_000_000_000;
+    const baseTime = new Date(now - 600_000);
+    utimesSync(tier, baseTime, baseTime);
+    let walks = 0;
+    const opts = {
+      maxEntries: 2,
+      now: () => now,
+      onWalk: () => {
+        walks += 1;
+      },
+    };
+
+    const call1 = scanStateTierCached(tier, null, opts);
+    expect(call1).toMatchObject({ exists: true, segmentCount: 2, totalBytes: 20, complete: false });
+    expect(walks).toBe(1);
+
+    const call2 = scanStateTierCached(tier, null, opts);
+    expect(call2).toMatchObject({ exists: true, segmentCount: 4, totalBytes: 40, complete: true });
+    expect(walks).toBe(2);
+
+    now += 1_000;
+    const call3 = scanStateTierCached(tier, null, opts);
+    expect(call3).toMatchObject({ exists: true, segmentCount: 4, totalBytes: 40, complete: true });
+    expect(walks).toBe(2);
+  });
+
+  it('resets an in-progress state-tier walk cleanly when the directory mutates mid-walk', () => {
+    const tier = join(root, 'mutating-tier');
+    mkdirSync(tier);
+    for (let i = 1; i <= 4; i += 1) {
+      writeFileSync(join(tier, `seg-${i.toString(16).padStart(16, '0')}.coldseg`), Buffer.alloc(10));
+    }
+    let now = 1_750_000_000_000;
+    const initialTime = new Date(now - 600_000);
+    utimesSync(tier, initialTime, initialTime);
+
+    const first = scanStateTierCached(tier, null, { maxEntries: 2, now: () => now });
+    expect(first).toMatchObject({ segmentCount: 2, totalBytes: 20, complete: false });
+
+    // Add a 5th file and advance dir mtime mid-walk: cursor must reset and converge to 5 files.
+    writeFileSync(join(tier, `seg-${(5).toString(16).padStart(16, '0')}.coldseg`), Buffer.alloc(25));
+    const mutatedTime = new Date(now);
+    utimesSync(tier, mutatedTime, mutatedTime);
+
+    const afterMutation1 = scanStateTierCached(tier, null, { maxEntries: 2, now: () => now });
+    expect(afterMutation1.complete).toBe(false);
+    expect(afterMutation1.segmentCount).toBe(2);
+
+    const afterMutation2 = scanStateTierCached(tier, null, { maxEntries: 2, now: () => now });
+    expect(afterMutation2.complete).toBe(false);
+    expect(afterMutation2.segmentCount).toBe(4);
+
+    const afterMutation3 = scanStateTierCached(tier, null, { maxEntries: 2, now: () => now });
+    expect(afterMutation3).toMatchObject({ segmentCount: 5, totalBytes: 65, complete: true });
+  });
+
+  it('shares a single request budget across multiple folders and caps concurrent open walks', () => {
+    const dirs: string[] = [];
+    for (let d = 0; d < OPEN_STATE_WALKS_MAX + 2; d += 1) {
+      const dir = join(root, `shared-${String(d)}`);
+      mkdirSync(dir);
+      for (let f = 1; f <= 3; f += 1) {
+        writeFileSync(join(dir, `seg-${f.toString(16).padStart(16, '0')}.coldseg`), Buffer.alloc(10));
+      }
+      dirs.push(dir);
+    }
+
+    // Request 1 with shared budget of 2 entries: folder 0 steps 2 entries, folder 1 gets 0 budget.
+    const req1 = createStateTierScanBudget({ maxEntries: 2 });
+    const d0r1 = scanStateTierCached(dirs[0]!, null, { budget: req1 });
+    const d1r1 = scanStateTierCached(dirs[1]!, null, { budget: req1 });
+    expect(d0r1).toMatchObject({ segmentCount: 2, complete: false });
+    expect(d1r1).toMatchObject({ segmentCount: 0, complete: false });
+    expect(req1.remainingEntries).toBe(0);
+
+    // Open up to OPEN_STATE_WALKS_MAX walks (1 entry each); the (OPEN_STATE_WALKS_MAX + 1)th defers without throwing.
+    for (let d = 1; d < OPEN_STATE_WALKS_MAX; d += 1) {
+      expect(scanStateTierCached(dirs[d]!, null, { maxEntries: 1 }).complete).toBe(false);
+    }
+    const deferred = scanStateTierCached(dirs[OPEN_STATE_WALKS_MAX]!, null, { maxEntries: 10 });
+    expect(deferred).toMatchObject({ segmentCount: 0, complete: false });
+
+    // Pruning unlisted walks frees slots so the deferred folder can complete cleanly.
+    pruneStateTierWalks(new Set([dirs[OPEN_STATE_WALKS_MAX]!]));
+    const completed = scanStateTierCached(dirs[OPEN_STATE_WALKS_MAX]!, null, { maxEntries: 10 });
+    expect(completed).toMatchObject({ segmentCount: 3, totalBytes: 30, complete: true });
+  });
+
+  it('does not report opendirSync or readSync errors as complete and preserves prior completed snapshots', () => {
+    const tier = join(root, 'errored-tier');
+    mkdirSync(tier);
+    const seg1 = `seg-${(1).toString(16).padStart(16, '0')}.coldseg`;
+    const seg2 = `seg-${(2).toString(16).padStart(16, '0')}.coldseg`;
+    const seg3 = `seg-${(3).toString(16).padStart(16, '0')}.coldseg`;
+    writeFileSync(join(tier, seg1), Buffer.alloc(10));
+    writeFileSync(join(tier, seg2), Buffer.alloc(10));
+    writeFileSync(join(tier, seg3), Buffer.alloc(10));
+
+    let now = 1_750_000_000_000;
+    const baseTime = new Date(now - 600_000);
+    utimesSync(tier, baseTime, baseTime);
+
+    const makeErrno = (code: string): NodeJS.ErrnoException => {
+      const err = new Error(code) as NodeJS.ErrnoException;
+      err.code = code;
+      return err;
+    };
+
+    // Uncached scanStateTier also reports complete: false + readError on opendir failure.
+    const uncachedErr = scanStateTier(tier, null, {
+      openDir: () => {
+        throw makeErrno('EACCES');
+      },
+    });
+    expect(uncachedErr).toMatchObject({ exists: true, totalBytes: 0, complete: false, readError: 'EACCES' });
+
+    // Cached scan with opendirSync error on a never-scanned folder returns complete: false and does not cache done.
+    const firstErr = scanStateTierCached(tier, null, {
+      now: () => now,
+      openDir: () => {
+        throw makeErrno('EIO');
+      },
+    });
+    expect(firstErr).toMatchObject({ exists: true, segmentCount: 0, totalBytes: 0, complete: false, readError: 'EIO' });
+
+    // A healthy scan immediately succeeds (the earlier EIO was not stored as a completed snapshot).
+    const clean = scanStateTierCached(tier, null, { now: () => now });
+    expect(clean).toMatchObject({ exists: true, segmentCount: 3, totalBytes: 30, complete: true });
+    expect(clean.readError).toBeUndefined();
+
+    // Mid-walk readSync error after TTL expiry closes the broken cursor and preserves the prior complete snapshot.
+    now += STATE_TIER_SCAN_TTL_MS;
+    let closed = false;
+    let reads = 0;
+    const failingDir = {
+      readSync: () => {
+        reads += 1;
+        if (reads === 1) return { name: seg1 } as Dirent;
+        throw makeErrno('EIO');
+      },
+      closeSync: () => {
+        closed = true;
+      },
+    } as unknown as Dir;
+    const midWalkErr = scanStateTierCached(tier, null, {
+      now: () => now,
+      openDir: () => failingDir,
+    });
+    expect(closed).toBe(true);
+    expect(midWalkErr).toMatchObject({
+      exists: true,
+      segmentCount: 3,
+      totalBytes: 30,
+      complete: false,
+      readError: 'EIO',
+    });
+
+    // Mid-walk readSync error on a never-scanned folder returns partial count with complete: false + readError.
+    const freshTier = join(root, 'fresh-errored-tier');
+    mkdirSync(freshTier);
+    writeFileSync(join(freshTier, seg1), Buffer.alloc(10));
+    writeFileSync(join(freshTier, seg2), Buffer.alloc(10));
+    let freshClosed = false;
+    let freshReads = 0;
+    const freshFailingDir = {
+      readSync: () => {
+        freshReads += 1;
+        if (freshReads === 1) return { name: seg1 } as Dirent;
+        throw makeErrno('EIO');
+      },
+      closeSync: () => {
+        freshClosed = true;
+      },
+    } as unknown as Dir;
+    const freshPartialErr = scanStateTierCached(freshTier, null, {
+      now: () => now,
+      openDir: () => freshFailingDir,
+    });
+    expect(freshClosed).toBe(true);
+    expect(freshPartialErr).toMatchObject({
+      exists: true,
+      segmentCount: 1,
+      totalBytes: 10,
+      complete: false,
+      readError: 'EIO',
+    });
+
+    // Real filesystem chmod 0o000 check on non-root POSIX hosts.
+    if (process.platform !== 'win32' && process.geteuid?.() !== 0) {
+      const permTier = join(root, 'chmod-tier');
+      mkdirSync(permTier);
+      writeFileSync(join(permTier, seg1), Buffer.alloc(40));
+      const initial = scanStateTierCached(permTier, null, { now: () => now });
+      expect(initial).toMatchObject({ exists: true, segmentCount: 1, totalBytes: 40, complete: true });
+      try {
+        chmodSync(permTier, 0o000);
+        const denied = scanStateTierCached(permTier, null, { now: () => now });
+        expect(denied).toMatchObject({
+          exists: true,
+          segmentCount: 1,
+          totalBytes: 40,
+          complete: false,
+          readError: 'EACCES',
+        });
+      } finally {
+        chmodSync(permTier, 0o755);
+      }
+      const recovered = scanStateTierCached(permTier, null, { now: () => now });
+      expect(recovered).toMatchObject({ exists: true, segmentCount: 1, totalBytes: 40, complete: true });
+      expect(recovered.readError).toBeUndefined();
+    }
+  });
+
+  it('converges all >256 folders in scanStateTiersBatch without LRU eviction or starvation', () => {
+    const count = STATE_TIER_SCAN_CACHE_MAX + 14; // 270 folders (> 256 LRU base cap)
+    const items: Array<{ root: string; limitBytes: number | null }> = [];
+    for (let i = 0; i < count; i += 1) {
+      const dir = join(root, `batch-${String(i).padStart(3, '0')}`);
+      mkdirSync(dir);
+      writeFileSync(join(dir, `seg-${(1).toString(16).padStart(16, '0')}.coldseg`), Buffer.alloc(10));
+      writeFileSync(join(dir, `seg-${(2).toString(16).padStart(16, '0')}.coldseg`), Buffer.alloc(15));
+      items.push({ root: dir, limitBytes: (i + 1) * 100 });
+    }
+
+    const now = 1_750_000_000_000;
+    let walks = 0;
+    let results = scanStateTiersBatch(items, {
+      maxEntries: 20,
+      now: () => now,
+      onWalk: () => {
+        walks += 1;
+      },
+    });
+    let calls = 1;
+    while (results.some((disk) => disk.complete !== true) && calls < 100) {
+      results = scanStateTiersBatch(items, {
+        maxEntries: 20,
+        now: () => now,
+        onWalk: () => {
+          walks += 1;
+        },
+      });
+      calls += 1;
+    }
+
+    expect(results).toHaveLength(count);
+    expect(calls).toBeLessThan(100);
+    for (let i = 0; i < count; i += 1) {
+      expect(results[i]).toMatchObject({
+        root: items[i]!.root,
+        exists: true,
+        segmentCount: 2,
+        totalBytes: 25,
+        quotaBytes: (i + 1) * 100,
+        complete: true,
+      });
+      expect(results[i]!.readError).toBeUndefined();
+    }
+
+    // Subsequent call reuses all 270 cached snapshots with zero filesystem walks (no LRU thrash).
+    const walksBeforeReuse = walks;
+    const reused = scanStateTiersBatch(items, {
+      maxEntries: 20,
+      now: () => now,
+      onWalk: () => {
+        walks += 1;
+      },
+    });
+    expect(walks).toBe(walksBeforeReuse);
+    expect(reused.every((disk) => disk.complete === true)).toBe(true);
+  });
+
+  it('prevents starvation of later folders behind a continuously mutating earlier folder', () => {
+    const busyDir = join(root, 'tier-0-busy');
+    const laterDirs = [join(root, 'tier-1'), join(root, 'tier-2'), join(root, 'tier-3')];
+    mkdirSync(busyDir);
+    for (let f = 1; f <= 6; f += 1) {
+      writeFileSync(join(busyDir, `seg-${f.toString(16).padStart(16, '0')}.coldseg`), Buffer.alloc(10));
+    }
+    for (const dir of laterDirs) {
+      mkdirSync(dir);
+      writeFileSync(join(dir, `seg-${(1).toString(16).padStart(16, '0')}.coldseg`), Buffer.alloc(10));
+      writeFileSync(join(dir, `seg-${(2).toString(16).padStart(16, '0')}.coldseg`), Buffer.alloc(10));
+    }
+    const items = [busyDir, ...laterDirs].map((dir) => ({ root: dir, limitBytes: null }));
+
+    let now = 1_750_000_000_000;
+    const touchBusy = (): void => {
+      now += 100;
+      const when = new Date(now);
+      utimesSync(busyDir, when, when);
+    };
+
+    // Group 1 (initial scans): later folders complete even while tier-0 mutates before every call.
+    let results = scanStateTiersBatch(items, { maxEntries: 3, now: () => now });
+    for (let step = 0; step < 10 && results.slice(1).some((d) => d.complete !== true); step += 1) {
+      touchBusy();
+      results = scanStateTiersBatch(items, { maxEntries: 3, now: () => now });
+    }
+    for (const disk of results.slice(1)) {
+      expect(disk).toMatchObject({ exists: true, segmentCount: 2, totalBytes: 20, complete: true });
+    }
+
+    // Group 2 (refresh scans): once tier-0 also has a completed snapshot, mutating tier-0 on every call
+    // still allows mutated later folders to refresh to completion.
+    scanStateTiersBatch(items, { maxEntries: 20, now: () => now });
+    for (const dir of laterDirs.slice(0, 2)) {
+      writeFileSync(join(dir, `seg-${(3).toString(16).padStart(16, '0')}.coldseg`), Buffer.alloc(15));
+      const mutated = new Date(now + 50);
+      utimesSync(dir, mutated, mutated);
+    }
+
+    let refreshed = results;
+    for (let step = 0; step < 10; step += 1) {
+      touchBusy();
+      refreshed = scanStateTiersBatch(items, { maxEntries: 3, now: () => now });
+      if (
+        refreshed[1]!.complete &&
+        refreshed[1]!.totalBytes === 35 &&
+        refreshed[2]!.complete &&
+        refreshed[2]!.totalBytes === 35
+      ) {
+        break;
+      }
+    }
+    expect(refreshed[1]).toMatchObject({ segmentCount: 3, totalBytes: 35, complete: true });
+    expect(refreshed[2]).toMatchObject({ segmentCount: 3, totalBytes: 35, complete: true });
   });
 });
 

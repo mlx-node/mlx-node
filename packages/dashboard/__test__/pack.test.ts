@@ -459,8 +459,8 @@ describe('the served bundle carries the Cache-page fixes', () => {
     expect(bundle).toContain('blocks and state sidecars');
     expect(bundle).toContain('state sidecar');
     expect(bundle).toContain(' sidecars');
-    // The cold counters the API serves.
-    expect(bundle).toContain('Cold-tier health');
+    // The cache health counters the API serves.
+    expect(bundle).toContain('Cache health');
     expect(bundle).toContain('acceptance bar: 0');
   });
 

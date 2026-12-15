@@ -15,6 +15,7 @@
 
 import type { Handler, MainApiContext, WorkerApiContext } from './context.js';
 import { handleAppUpdate, handleAppUpdateAction, handleWhatsNew, handleWhatsNewSeen } from './handlers/app.js';
+import { handleCacheDiskLimitGet, handleCacheDiskLimitPut } from './handlers/cache-disk-limit.js';
 import { handleCacheDelete, handleCacheGet } from './handlers/cache.js';
 import {
   handleChatAgent,
@@ -324,6 +325,10 @@ export const ROUTES: Route[] = [
   mainRoute('POST', '/api/engine/stop', handleEngineStop),
   workerRoute('GET', '/api/cache', handleCacheGet),
   workerRoute('DELETE', '/api/cache', handleCacheDelete),
+  // The saved limit for the NEXT engine start: async fs on the transport thread, no database or scan involved, and
+  // deliberately not part of the engine-reported quota on `/api/cache`.
+  mainRoute('GET', '/api/cache/disk-limit', handleCacheDiskLimitGet),
+  mainRoute('PUT', '/api/cache/disk-limit', handleCacheDiskLimitPut),
   workerRoute('GET', '/api/cache/prefix', handlePrefixCacheGet),
   workerRoute('DELETE', '/api/cache/prefix/:namespace', handlePrefixCacheDelete),
   workerRoute('POST', '/api/ingest', handleIngest),

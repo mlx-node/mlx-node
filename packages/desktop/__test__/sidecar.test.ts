@@ -12,12 +12,16 @@
  */
 
 import { randomUUID } from 'node:crypto';
+import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { createServer, type Server } from 'node:http';
 import { AddressInfo } from 'node:net';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 
 import { AGENT_HOST_THINKING } from '@mlx-node/server/host/agent-thinking';
 import { afterEach, describe, expect, it } from 'vite-plus/test';
 
+import { writeCacheDiskSetting } from '../../server/src/host/inference-settings.js';
 import { ModelsDirUnavailableError } from '../../server/src/host/paths.js';
 import { STARTUP_FAILURE_PREFIX } from '../src/inference/exit-codes.js';
 import {
@@ -30,6 +34,7 @@ import {
   runSidecar,
   SIDECAR_HOST_OPTIONS,
   SIDECAR_HOST_CLOSE_TIMEOUT_MS,
+  sidecarCacheDiskSetting,
   sidecarHostOptions,
   turnJournalFromEnv,
   type ParentChannel,
@@ -40,11 +45,19 @@ import {
 const TEST_AUTH_TOKEN = 'test-sidecar-token';
 
 const servers: Server[] = [];
+const tempDirs: string[] = [];
+
+function tempSettingsPath(): string {
+  const dir = mkdtempSync(join(tmpdir(), 'sidecar-cache-disk-'));
+  tempDirs.push(dir);
+  return join(dir, 'inference-settings.json');
+}
 
 afterEach(async () => {
   for (const server of servers.splice(0)) {
     await new Promise<void>((resolve) => server.close(() => resolve()));
   }
+  for (const dir of tempDirs.splice(0)) rmSync(dir, { recursive: true, force: true });
 });
 
 /**
@@ -213,6 +226,31 @@ describe('the readiness handshake', () => {
 
   it('asks for the whole-prompt capture of the cold tier families', () => {
     expect(sidecarHostOptions().persistWholePrompt).toBe(true);
+  });
+
+  it('reads the app-saved SSD state cache limit into the host option, and leaves it auto when unsaved', async () => {
+    const path = tempSettingsPath();
+    // No file is the host default; never a leftover env value, and never a fixed budget.
+    expect(sidecarHostOptions({}).cacheDisk).toBe('auto');
+    expect(sidecarCacheDiskSetting(path)).toEqual({ cacheDisk: 'auto', problem: null });
+
+    // The app's shared settings file holds the native text; the host takes the decimal byte count.
+    await writeCacheDiskSetting(path, '100G');
+    expect(sidecarCacheDiskSetting(path)).toEqual({ cacheDisk: String(100 * 1024 ** 3), problem: null });
+    expect(sidecarHostOptions({}, sidecarCacheDiskSetting(path).cacheDisk).cacheDisk).toBe(String(100 * 1024 ** 3));
+    await writeCacheDiskSetting(path, '0');
+    expect(sidecarCacheDiskSetting(path)).toEqual({ cacheDisk: '0', problem: null });
+  });
+
+  it('falls back to auto and reports a shared settings file it cannot use', async () => {
+    const path = tempSettingsPath();
+    await writeCacheDiskSetting(path, 'auto');
+    writeFileSync(path, '{ not json');
+    const setting = sidecarCacheDiskSetting(path);
+    expect(setting.cacheDisk).toBe('auto');
+    expect(setting.problem).toContain('is not valid JSON');
+    expect(setting.problem).toContain(path);
+    expect(sidecarHostOptions({}, setting.cacheDisk).cacheDisk).toBe('auto');
   });
 
   it('keeps the bind that the token protects', () => {

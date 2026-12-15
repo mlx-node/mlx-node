@@ -24,6 +24,8 @@ import { basename, dirname, isAbsolute, join, relative, resolve, sep } from 'nod
 import { pathToFileURL } from 'node:url';
 import { crc32, deflateSync } from 'node:zlib';
 
+import { canonicalCacheRoot } from '@mlx-node/agent/catalog';
+
 import type { SupervisorStateFile } from '../../desktop/src/main/supervisor-state-file.js';
 import type { MetricsTraceRecord } from '../../server/src/metrics-trace.js';
 import type {
@@ -60,23 +62,27 @@ export interface FixtureOptions {
   engineStates?: boolean;
 }
 
-/** The home layout the runtime options point at. */
-export function fixturePaths(home: string): {
+export interface FixturePaths {
   dbPath: string;
   modelsDir: string;
   tracesDir: string;
   runtimeDir: string;
   supervisorPath: string;
+  inferenceSettingsPath: string;
   cacheRoot: string;
   prefixCacheRoot: string;
   agentHome: string;
-} {
+}
+
+/** The home layout the runtime options point at. */
+export function fixturePaths(home: string): FixturePaths {
   return {
     dbPath: join(home, 'dashboard.db'),
     modelsDir: join(home, 'models'),
     tracesDir: join(home, 'metrics', 'traces'),
     runtimeDir: join(home, 'metrics', 'runtime'),
     supervisorPath: join(home, 'desktop', 'supervisor.json'),
+    inferenceSettingsPath: join(home, 'desktop', 'inference-settings.json'),
     cacheRoot: join(home, 'cold'),
     prefixCacheRoot: join(home, 'prefix-cache'),
     agentHome: join(home, '.mlx-agent'),
@@ -329,6 +335,7 @@ function traceFor(
   pid: number,
   index: number,
   coldRoot: string,
+  stateTier: boolean,
   trouble: boolean,
   coldTotals: { corruptions: number; drops: number },
   legacy: boolean,
@@ -410,11 +417,13 @@ function traceFor(
     if (random() < 0.8) {
       record.coldRoot = coldRoot;
       record.coldEnabled = true;
+      if (stateTier) record.stateTier = 'persistent';
       record.coldHits = int(random, 0, 24);
       record.coldMisses = int(random, 0, 6);
       record.coldBytesRestored = (record.coldHits ?? 0) * 2 * MIB;
       record.coldBytesWritten = int(random, 0, 8) * 2 * MIB;
       record.coldEnqueued = int(random, 0, 8);
+      if (stateTier && index % 17 === 0) record.coldEvictions = 1;
       if (trouble && random() < 0.3) {
         coldTotals.corruptions += 1;
         coldTotals.drops += int(random, 2, 5);
@@ -425,6 +434,7 @@ function traceFor(
       record.coldQueueDropsTotal = coldTotals.drops;
     } else {
       record.coldEnabled = false;
+      if (stateTier) record.stateTier = 'off';
     }
   } else {
     if (outcome === 'error') record.errorKind = random() < 0.7 ? 'finish_error' : 'exception';
@@ -439,8 +449,10 @@ function traceFor(
 
 const TRACE_PIDS = [41001, 41002] as const;
 
-function writeTraces(home: string, random: Random, now: number): number {
-  const { tracesDir, cacheRoot } = fixturePaths(home);
+function writeTraces(home: string, random: Random, now: number, seed: number): number {
+  const { tracesDir, cacheRoot, prefixCacheRoot } = fixturePaths(home);
+  const canonicalColdRoot = canonicalCacheRoot(cacheRoot);
+  const liveStateRoot = canonicalCacheRoot(join(prefixCacheRoot, fixturePrefixNamespaces(seed)[0]!));
   mkdirSync(tracesDir, { recursive: true });
   const weighted = FIXTURE_MODELS.filter((model) => model.weight > 0);
   const totalWeight = weighted.reduce((sum, model) => sum + model.weight, 0);
@@ -473,13 +485,15 @@ function writeTraces(home: string, random: Random, now: number): number {
     stamps.sort((a, b) => a.ts - b.ts);
     for (const stamp of stamps) {
       index += 1;
+      const isLiveState = stamp.model.name === LIVE_MODELS[0];
       const record = traceFor(
         random,
         stamp.model,
         stamp.ts,
         pid,
         index,
-        cacheRoot,
+        isLiveState ? liveStateRoot : canonicalColdRoot,
+        isLiveState,
         day === TROUBLE_DAY,
         coldTotals,
         day >= 15,
@@ -1339,8 +1353,8 @@ function writePrefixCache(home: string, seed: number, now: number): void {
     mkdirSync(dir, { recursive: true });
     const at = new Date(now - cache.ageMs);
     for (let i = 0; i < cache.files; i += 1) {
-      const key = hex(random, 64);
-      const path = join(dir, i % 4 === 3 ? `${key}.dflash2_state.safetensors` : `${key}.safetensors`);
+      const name = i % 4 === 3 ? `${hex(random, 64)}.dflash2_state.safetensors` : `seg-${hex(random, 16)}.coldseg`;
+      const path = join(dir, name);
       assertInsideHome(home, path);
       writeFileSync(path, '');
       truncateSync(path, cache.bytes);
@@ -2989,13 +3003,14 @@ export function writeFixtureHome(home: string, options: FixtureOptions = {}): Fi
   mkdirSync(home, { recursive: true });
   writeFileSync(join(home, FIXTURE_MARKER), 'mlx-node dev fixture\n');
   const live: LiveProcess = { pid: process.pid, startedAt: now - 6 * HOUR_MS, engineStates: options.engineStates };
+  const seed = options.seed ?? DEFAULT_SEED;
   writeModels(home, random);
-  const traces = writeTraces(home, random, now);
+  const traces = writeTraces(home, random, now, seed);
   writeRuntime(home, random, now, live);
   writeLiveFile(home, live, now);
   writeSupervisorFile(home, process.pid, process.pid, now);
   writeColdCache(home, random, now);
-  writePrefixCache(home, options.seed ?? DEFAULT_SEED, now);
+  writePrefixCache(home, seed, now);
   const sessions = writeSessions(home, random, now);
   writeAgentWork(home, random, now, process.pid);
   writeCatalogInstall(home, now);

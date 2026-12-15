@@ -25,7 +25,7 @@ import {
   unlinkSync,
 } from 'node:fs';
 import { homedir } from 'node:os';
-import { join } from 'node:path';
+import { basename, dirname, join, resolve } from 'node:path';
 
 import type { HostKind } from './live.js';
 
@@ -34,6 +34,8 @@ export type PrefixLockState = 'held' | 'free' | 'unknown';
 export interface PrefixCacheNamespace {
   /** The directory's name: 32 lowercase hex digits. */
   namespace: string;
+  /** Exact canonical on-disk folder path (`join(canonicalRoot, namespace)`), matching trace `cold_root`. */
+  canonicalFolder?: string;
   /** The model a running engine reports for this cache; null when no running engine reports it. */
   model: string | null;
   /** Regular files but `lock`, by size. A lower bound while `complete` is false. */
@@ -63,6 +65,8 @@ export interface PrefixCacheEngine {
 export interface PrefixCacheRoot {
   /** As configured: the default, the runtime's option, or an engine's `--cache-dir`. */
   root: string;
+  /** Canonical on-disk folder path (native realpath with missing tail preserved), matching trace `cold_root`. */
+  canonicalRoot?: string;
   exists: boolean;
   /** Why the folder could not be read (an error code, or `ENOTDIR` for a path that is not a folder); null otherwise. */
   readError: string | null;
@@ -159,6 +163,30 @@ export function canProbeLocks(): boolean {
 /** `cache_root` of disk_tier.rs with no `--cache-dir`. */
 export function defaultPrefixCacheRoot(): string {
   return join(homedir(), '.cache', 'mlx-node', 'prefix-cache');
+}
+
+/**
+ * Canonical on-disk path for a filesystem root without trimming whitespace or expanding `~`.
+ * Resolves `root` lexically and calls `realpathSync.native` on the deepest existing ancestor so
+ * symlinks, APFS case aliases, and missing child segments resolve consistently while preserving
+ * valid filename bytes such as trailing spaces.
+ */
+export function canonicalFsRoot(root: string): string {
+  if (root.length === 0) return '';
+  const absolute = resolve(root);
+  const missing: string[] = [];
+  let cursor = absolute;
+  for (;;) {
+    try {
+      const resolved = realpathSync.native(cursor);
+      return missing.length === 0 ? resolved : join(resolved, ...missing);
+    } catch {
+      const parent = dirname(cursor);
+      if (parent === cursor) return absolute;
+      missing.unshift(basename(cursor));
+      cursor = parent;
+    }
+  }
 }
 
 /** `namespace_name` of disk_tier.rs: 32 lowercase hex digits. */
@@ -453,8 +481,10 @@ export function scanPrefixCaches(
   const work: Pending[] = [];
 
   for (const root of roots) {
+    const canonical = canonicalFsRoot(root.root);
     const out: PrefixCacheRoot = {
       root: root.root,
+      canonicalRoot: canonical,
       exists: false,
       readError: null,
       isDefault: root.isDefault,
@@ -476,7 +506,8 @@ export function scanPrefixCaches(
         continue;
       }
       out.volume = volumeOf(root.root);
-      real = realpathSync(root.root);
+      real = canonicalFsRoot(root.root);
+      out.canonicalRoot = real;
       const read = rootNames(real, rootEntriesMax);
       names = read.names;
       out.truncated = read.more;
@@ -560,6 +591,7 @@ export function scanPrefixCaches(
       if (!complete) counting = true;
       out.namespaces.push({
         namespace: name,
+        canonicalFolder: pending.path,
         model: root.models?.get(name) ?? null,
         bytes: usage.bytes,
         files: usage.files,
@@ -618,9 +650,10 @@ export function removePrefixNamespaceStep(
   if (!(opts.canLock ?? canLockNamespaces())) {
     throw new PrefixCacheError('no-lock-check', 'The lock cannot be checked on this system.');
   }
+  if (root.length === 0) throw new PrefixCacheError('not-found', GONE);
   let dir: string;
   try {
-    dir = join(realpathSync(root), namespace);
+    dir = join(realpathSync.native(resolve(root)), namespace);
   } catch {
     throw new PrefixCacheError('not-found', GONE);
   }

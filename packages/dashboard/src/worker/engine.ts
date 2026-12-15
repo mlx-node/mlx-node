@@ -5,6 +5,7 @@ import { sweepTombstones } from '../agent-sessions/writes.js';
 import type { IngestPassResult, IngestSummary, WorkerApiContext } from '../api/context.js';
 import { dispatchWorker } from '../api/dispatch.js';
 import { toFailure, type ApiResponse } from '../api/errors.js';
+import { clearStateTierScanCache } from '../cache.js';
 import { readWorkIndexSync } from '../chat/index-file.js';
 import { openDashboardDb } from '../db/open.js';
 import { SnapshotStore } from '../export/export.js';
@@ -142,6 +143,7 @@ export function createDbWorkerEngine(boot: DbWorkerBootstrap): DbWorkerEngine {
       await drainIngest();
       dash.close();
       closePrefixCacheWalks();
+      clearStateTierScanCache();
     },
   };
 }

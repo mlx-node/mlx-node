@@ -22,9 +22,9 @@ function engineNote(live: RuntimeLive | undefined, process: RuntimeProcessLive |
 }
 
 function turnsText(scope: Pick<CacheScope, 'enabledTurns' | 'disabledTurns' | 'trendWindowDays'>): string {
-  const days = `Last ${String(scope.trendWindowDays)} days, all cache folders`;
-  const on = scope.enabledTurns;
-  const off = scope.disabledTurns;
+  const days = `Last ${String(scope.trendWindowDays ?? 30)} days, all cache folders`;
+  const on = scope.enabledTurns ?? 0;
+  const off = scope.disabledTurns ?? 0;
   if (on + off === 0) return `${days}: no turn recorded the cache state`;
   return `${days}: ${formatNumber(on)} ${on === 1 ? 'turn' : 'turns'} with it on, ${formatNumber(off)} off`;
 }

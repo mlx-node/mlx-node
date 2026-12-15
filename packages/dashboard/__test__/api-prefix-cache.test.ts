@@ -9,7 +9,7 @@ import type { RuntimeLiveFile as WriterLiveFile } from '../../server/src/runtime
 import type { ApiResponse } from '../src/api/errors.js';
 import { prefixCacheRoots } from '../src/api/handlers/prefix-cache.js';
 import { LIVE_DEAD_AFTER_MS } from '../src/live.js';
-import { takeNamespaceLock, type PrefixCacheResponse } from '../src/prefix-cache.js';
+import { canonicalFsRoot, takeNamespaceLock, type PrefixCacheResponse } from '../src/prefix-cache.js';
 import { createDashboardRuntime, type DashboardRuntime } from '../src/runtime.js';
 
 const NS_A = '0123456789abcdef0123456789abcdef';
@@ -284,5 +284,58 @@ describe('DELETE /api/cache/prefix/:namespace', () => {
     }
     expect(await remove('not-a-namespace', { root, openedMs: 1 })).toMatchObject({ ok: false, status: 400 });
     expect(readdirSync(dir).sort()).toEqual(['a', 'lock']);
+  });
+
+  it.runIf(DARWIN)('preserves trailing spaces in prefix roots and never deletes a sibling folder', async () => {
+    const plainRoot = join(base, 'Cache');
+    const spacedRoot = join(base, 'Cache ');
+    const plainDir = namespace(plainRoot, NS_A, { keep: 11 });
+    const spacedDir = namespace(spacedRoot, NS_A, { drop: 22 });
+
+    const spacedRuntime = createDashboardRuntime({
+      chat: { tempRoots: [], root: join(base, 'chat-spaced'), homeDir: join(base, 'home-spaced') },
+      agentHome: join(base, 'agent-home-spaced'),
+      dbPath: ':memory:',
+      tracesDir: join(base, 'metrics-spaced', 'traces'),
+      modelsDir: join(base, 'models-spaced'),
+      prefixCacheRoot: spacedRoot,
+    });
+    try {
+      const listedRes = await spacedRuntime.call({ method: 'GET', path: '/api/cache/prefix' });
+      if (!listedRes.ok) throw new Error(listedRes.message);
+      const listed = listedRes.body as PrefixCacheResponse;
+      expect(listed.roots).toHaveLength(1);
+      expect(listed.roots[0]!.root).toBe(spacedRoot);
+      expect(listed.roots[0]!.canonicalRoot).toBe(canonicalFsRoot(spacedRoot));
+      expect(listed.roots[0]!.canonicalRoot?.endsWith('Cache ')).toBe(true);
+      expect(listed.roots[0]!.namespaces).toHaveLength(1);
+      expect(listed.roots[0]!.namespaces[0]!.bytes).toBe(22);
+      expect(listed.roots[0]!.namespaces[0]!.canonicalFolder).toBe(join(canonicalFsRoot(spacedRoot), NS_A));
+
+      // Requesting the sibling trimmed folder must be rejected (403) and leave it untouched.
+      const wrongRoot = await spacedRuntime.call({
+        method: 'DELETE',
+        path: `/api/cache/prefix/${NS_A}`,
+        body: { root: plainRoot, openedMs: openedOf(plainDir) },
+      });
+      expect(wrongRoot).toMatchObject({ ok: false, status: 403 });
+      expect(readdirSync(plainDir).sort()).toEqual(['keep', 'lock']);
+
+      // Deleting under the spaced root removes ONLY the spaced folder and leaves the sibling intact.
+      const deleted = await spacedRuntime.call({
+        method: 'DELETE',
+        path: `/api/cache/prefix/${NS_A}`,
+        body: { root: spacedRoot, openedMs: openedOf(spacedDir) },
+      });
+      expect(deleted).toMatchObject({
+        ok: true,
+        body: { removed: 1, freedBytes: 22, done: true, directoryRemoved: true },
+      });
+      expect(existsSync(spacedDir)).toBe(false);
+      expect(existsSync(plainDir)).toBe(true);
+      expect(readdirSync(plainDir).sort()).toEqual(['keep', 'lock']);
+    } finally {
+      await spacedRuntime.close();
+    }
   });
 });

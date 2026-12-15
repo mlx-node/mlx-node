@@ -213,6 +213,12 @@ export interface DashboardRuntimeOptions {
   cacheRoot?: string;
   /** The model caches root. Default `~/.cache/mlx-node/prefix-cache`. */
   prefixCacheRoot?: string;
+  /**
+   * The shared desktop inference settings file read and written by
+   * `/api/cache/disk-limit`. Default `~/.mlx-node/desktop/inference-settings.json`
+   * (the same file the desktop sidecar reads at startup).
+   */
+  inferenceSettingsPath?: string;
   /** mlx-agent (`mlx agent`) config home: the Sessions API and `GROK_HOME` of the Work agent. Default `agentConfigDir()`. */
   agentHome?: string;
   /**
@@ -477,6 +483,7 @@ export function createDashboardRuntime(opts: DashboardRuntimeOptions = {}): Dash
     opts.runtimeDir ?? (opts.tracesDir !== undefined ? join(dirname(tracesDir), 'runtime') : metricsRuntimeDir());
   const cacheRoot = opts.cacheRoot;
   const prefixCacheRoot = opts.prefixCacheRoot;
+  const inferenceSettingsPath = opts.inferenceSettingsPath;
   // Absolute: the resume command `cd`s into the session cwd before setting
   // MLX_AGENT_HOME, and the Work agent runs in its own folder, so a relative home would point elsewhere.
   const agentHome = resolve(opts.agentHome ?? agentConfigDir());
@@ -846,6 +853,7 @@ export function createDashboardRuntime(opts: DashboardRuntimeOptions = {}): Dash
     runtimeDir,
     cacheRoot,
     prefixCacheRoot,
+    inferenceSettingsPath,
     downloads,
     codingAgents,
     live,

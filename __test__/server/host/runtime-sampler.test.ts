@@ -895,6 +895,131 @@ describe('runtime sampler', () => {
     expect(readLive().stateCache).toEqual({ dir: resolve('/x'), limitBytes: null });
   });
 
+  it('the heartbeat carries the state cache limit for a qwen4_exp resident from coldCacheStats().quotaBytes', async () => {
+    const qwen4 = fakeBinding(undefined, {
+      modelId: 'Qwen4-35B-A3B',
+      modelType: 'qwen4_exp',
+      contextWindow: 262144,
+    });
+    const m = qwen4.entry.model as {
+      stateTierNamespace?: () => string | null;
+      stateTierMode?: () => 'persistent' | 'temp' | 'off';
+      coldCacheStats?: () => { enabled: boolean; quotaBytes: number };
+    };
+    m.stateTierNamespace = () => '62132159fd8db5abdc14b7c0c211955d';
+    m.stateTierMode = () => 'persistent';
+    m.coldCacheStats = () => ({ enabled: true, quotaBytes: 100 * 1024 ** 3 });
+
+    start([qwen4.entry], {
+      models: () => [{ name: 'Qwen4-35B-A3B', modelType: 'qwen4_exp', contextWindow: 262144 }],
+      health: () => ({
+        status: 'ok',
+        memory_governor: { dflash2_states: { disk: { mode: 'off', limit_bytes: 0 } } },
+      }),
+      host: {
+        kind: 'serve',
+        port: 8080,
+        get persistPagedCache() {
+          liveBuiltAt = Date.now();
+          return true;
+        },
+        coldCapture: null,
+        cacheDir: '/x',
+      },
+    });
+    await landed();
+    const live = readLive();
+    expect(live.stateCache).toEqual({ dir: resolve('/x'), limitBytes: 100 * 1024 ** 3 });
+    expect(live.models[0]?.stateNamespace).toBe('62132159fd8db5abdc14b7c0c211955d');
+    expect('stateLimitBytes' in (live.models[0] ?? {})).toBe(false);
+  });
+
+  it('the heartbeat suppresses the state cache limit when qwen4_exp and qwen3_5 are both resident', async () => {
+    const qwen4 = fakeBinding(undefined, {
+      modelId: 'Qwen4-35B-A3B',
+      modelType: 'qwen4_exp',
+      contextWindow: 262144,
+    });
+    const m = qwen4.entry.model as {
+      stateTierNamespace?: () => string | null;
+      stateTierMode?: () => 'persistent' | 'temp' | 'off';
+      coldCacheStats?: () => { enabled: boolean; quotaBytes: number };
+    };
+    m.stateTierNamespace = () => '62132159fd8db5abdc14b7c0c211955d';
+    m.stateTierMode = () => 'persistent';
+    m.coldCacheStats = () => ({ enabled: true, quotaBytes: 100 * 1024 ** 3 });
+
+    const qwen35 = fakeBinding();
+    start([qwen4.entry, qwen35.entry], {
+      models: () => [
+        { name: 'Qwen4-35B-A3B', modelType: 'qwen4_exp', contextWindow: 262144 },
+        { name: 'Qwen3.6-27B', modelType: 'qwen3_5', contextWindow: 262144 },
+      ],
+      health: () => ({
+        status: 'ok',
+        memory_governor: { dflash2_states: { disk: { mode: 'persistent', limit_bytes: 456 } } },
+      }),
+      host: {
+        kind: 'serve',
+        port: 8080,
+        get persistPagedCache() {
+          liveBuiltAt = Date.now();
+          return true;
+        },
+        coldCapture: null,
+        cacheDir: '/x',
+      },
+    });
+    await landed();
+    expect(readLive().stateCache).toEqual({ dir: resolve('/x'), limitBytes: null });
+  });
+
+  it('the heartbeat reports null limit for qwen4_exp when its tier is temp or coldCacheStats is disabled', async () => {
+    const qwen4 = fakeBinding(undefined, {
+      modelId: 'Qwen4-35B-A3B',
+      modelType: 'qwen4_exp',
+      contextWindow: 262144,
+    });
+    let mode: 'persistent' | 'temp' | 'off' = 'temp';
+    let enabled = true;
+    const m = qwen4.entry.model as {
+      stateTierNamespace?: () => string | null;
+      stateTierMode?: () => 'persistent' | 'temp' | 'off';
+      coldCacheStats?: () => { enabled: boolean; quotaBytes: number };
+    };
+    m.stateTierNamespace = () => '62132159fd8db5abdc14b7c0c211955d';
+    m.stateTierMode = () => mode;
+    m.coldCacheStats = () => ({ enabled, quotaBytes: 100 * 1024 ** 3 });
+
+    start([qwen4.entry], {
+      models: () => [{ name: 'Qwen4-35B-A3B', modelType: 'qwen4_exp', contextWindow: 262144 }],
+      health: () => ({ status: 'ok' }),
+      host: {
+        kind: 'serve',
+        port: 8080,
+        get persistPagedCache() {
+          liveBuiltAt = Date.now();
+          return true;
+        },
+        coldCapture: null,
+        cacheDir: null,
+      },
+    });
+    await landed();
+    expect(readLive().stateCache.limitBytes).toBeNull();
+
+    mode = 'persistent';
+    enabled = false;
+    await vi.advanceTimersByTimeAsync(SAMPLE_BUSY_MS);
+    await landed();
+    expect(readLive().stateCache.limitBytes).toBeNull();
+
+    enabled = true;
+    await vi.advanceTimersByTimeAsync(SAMPLE_BUSY_MS);
+    await landed();
+    expect(readLive().stateCache.limitBytes).toBe(100 * 1024 ** 3);
+  });
+
   it('the heartbeat serializes memory governor pressure and publication counters when present', async () => {
     const { entry } = fakeBinding();
     let measured = true;
@@ -1052,6 +1177,42 @@ describe('runtime sampler', () => {
     expect(stateRootLimit(disk, ['qwen4_exp'])).toBeNull();
     expect(stateRootLimit(disk, ['hy_v4_flash'])).toBeNull();
     expect(stateRootLimit(undefined, ['qwen3_5'])).toBeNull();
+
+    // Non-governor per-model disk tier (e.g. qwen4_exp).
+    const qwen4 = {
+      modelType: 'qwen4_exp',
+      stateNamespace: '62132159fd8db5abdc14b7c0c211955d',
+      stateLimitBytes: 500,
+    };
+    expect(stateRootLimit(undefined, [qwen4])).toBe(500);
+    expect(stateRootLimit({ mode: 'off', limit_bytes: 0 }, [qwen4])).toBe(500);
+    expect(stateRootLimit(disk, [qwen4, { modelType: 'qwen3' }])).toBe(500);
+    expect(stateRootLimit(disk, [qwen4, { modelType: 'qwen3_5' }])).toBeNull();
+    expect(
+      stateRootLimit(disk, [
+        qwen4,
+        { modelType: 'hy_v4_flash', stateNamespace: 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa', stateLimitBytes: null },
+      ]),
+    ).toBeNull();
+    expect(
+      stateRootLimit(disk, [
+        { modelType: 'qwen3_5' },
+        { modelType: 'hy_v4_flash', stateNamespace: 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa', stateLimitBytes: null },
+      ]),
+    ).toBeNull();
+    expect(
+      stateRootLimit(undefined, [{ modelType: 'qwen4_exp', stateNamespace: null, stateLimitBytes: 500 }]),
+    ).toBeNull();
+    expect(
+      stateRootLimit(undefined, [
+        { modelType: 'qwen4_exp', stateNamespace: '62132159fd8db5abdc14b7c0c211955d', stateLimitBytes: null },
+      ]),
+    ).toBeNull();
+    expect(
+      stateRootLimit(undefined, [
+        { modelType: 'qwen4_exp', stateNamespace: '62132159fd8db5abdc14b7c0c211955d', stateLimitBytes: 0 },
+      ]),
+    ).toBeNull();
   });
 
   it('no limit from a temporary tier', () => {

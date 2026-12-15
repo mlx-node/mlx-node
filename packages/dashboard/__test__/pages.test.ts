@@ -82,6 +82,7 @@ import { reloadMountedQueries, useJson } from '../ui/src/lib/use-api.js';
 import { FLASH_NEXT, HY4 } from './helpers/configless-gguf-fixtures.js';
 import {
   byModelRow,
+  cacheDiskLimitResponse,
   dayStart,
   distributions,
   emptySummary,
@@ -154,6 +155,7 @@ function cacheFixture(overrides: CacheFixtureOverrides = {}): CacheResponse {
       trendWindowDays: 30,
       legacy: { turns: 7, hits: 11, misses: 13 },
       otherRoots: { turns: 3, hits: 17, misses: 19 },
+      stateTiers: { turns: 0, hits: 0, misses: 0 },
       unattributed: { turns: 0, hits: 0, misses: 0 },
       disabledTurns: 2,
       enabledTurns: 30,
@@ -185,6 +187,7 @@ function cacheFixture(overrides: CacheFixtureOverrides = {}): CacheResponse {
       ...overrides.health,
     },
     restoreFamilies: overrides.restoreFamilies ?? ['gemma4', 'qwen3', 'qwen3_5', 'qwen3_5_moe'],
+    stateTiers: overrides.stateTiers ?? [],
   };
 }
 
@@ -231,8 +234,10 @@ async function mount(
   routes: Record<string, unknown>,
   settledWhen: string,
 ): Promise<string> {
-  const prefix = '/cache' in routes && !('/cache/prefix' in routes) ? { '/cache/prefix': prefixCacheResponse() } : {};
-  restoreApi = stubApi({ ...prefix, ...routes });
+  const defaults: Record<string, unknown> = {};
+  if ('/cache' in routes && !('/cache/prefix' in routes)) defaults['/cache/prefix'] = prefixCacheResponse();
+  if ('/cache' in routes && !('/cache/disk-limit' in routes)) defaults['/cache/disk-limit'] = cacheDiskLimitResponse();
+  restoreApi = stubApi({ ...defaults, ...routes });
   mounted = await renderPage(element, (text) => text.includes(settledWhen));
   return mounted.text();
 }
@@ -242,7 +247,7 @@ describe('Cache page', () => {
     const text = await mount(
       createElement(MemoryRouter, null, createElement(Cache)),
       { '/cache': cacheFixture() },
-      'mlx-paged-v1',
+      'Shared paged cache',
     );
     // F2: the tile total must be blocks + sidecars (138), the same number the
     // age histogram charts, and the sub-line must name both units. Reverting
@@ -256,7 +261,7 @@ describe('Cache page', () => {
 
   it('shows the cache root under the home folder as ~/…, the canonical root on hover', async () => {
     await mount(
-      createElement(MemoryRouter, null, createElement(Cache)),
+      createElement(MemoryRouter, { initialEntries: ['/cache?cache=paged'] }, createElement(Cache)),
       {
         '/cache': cacheFixture(),
         '/health': { status: 'ok', modelsDir: '', tracesDir: '', runtimeDir: '', homeDir: '/tmp' },
@@ -273,12 +278,12 @@ describe('Cache page', () => {
     const text = await mount(
       createElement(MemoryRouter, null, createElement(Cache)),
       { '/cache': cacheFixture() },
-      'mlx-paged-v1',
+      'Shared paged cache',
     );
     expect(text).toContain('200 MB blocks + 100 MB sidecars');
   });
 
-  it('renders the cold-tier health counters the API now serves', async () => {
+  it('renders the cache health counters the API now serves', async () => {
     // F3: `corruptionsTotal` / `queueDropsTotal` / `enqueued` / `evictions` are
     // plumbed agent → traces → API for exactly one reason: the stated
     // acceptance bar is "corruptions must be 0" and nothing shipped could show
@@ -286,9 +291,9 @@ describe('Cache page', () => {
     const text = await mount(
       createElement(MemoryRouter, null, createElement(Cache)),
       { '/cache': cacheFixture() },
-      'mlx-paged-v1',
+      'Shared paged cache',
     );
-    expect(text).toContain('Cold-tier health');
+    expect(text).toContain('Cache health');
     expect(text).toContain('Corruptions');
     expect(text).toContain('none seen (acceptance bar: 0)');
     expect(text).toContain('Queue drops');
@@ -327,9 +332,9 @@ describe('Cache page', () => {
           },
         }),
       },
-      'mlx-paged-v1',
+      'Shared paged cache',
     );
-    expect(text).toContain('cumulative max 42 — the cache root is refusing writes');
+    expect(text).toContain('cumulative max 42: the cache folder is refusing writes');
     expect(text).not.toContain('none seen (writes are landing)');
     // The pre-existing counters really are all clean, which is the point.
     expect(text).toContain('none seen (acceptance bar: 0)');
@@ -362,10 +367,10 @@ describe('Cache page', () => {
           },
         }),
       },
-      'mlx-paged-v1',
+      'Shared paged cache',
     );
     expect(text).toContain('3 restores refused · no lookup was performed');
-    expect(text).not.toContain('no lookups recorded for this cache');
+    expect(text).not.toContain('no lookups recorded');
     expect(text).toContain('refused before lookup · not counted as a lookup');
   });
 
@@ -387,9 +392,9 @@ describe('Cache page', () => {
           },
         }),
       },
-      'mlx-paged-v1',
+      'Shared paged cache',
     );
-    expect(text).toContain('cumulative max 3 — investigate');
+    expect(text).toContain('cumulative max 3: investigate');
     expect(text).not.toContain('none seen (acceptance bar: 0)');
   });
 
@@ -406,7 +411,7 @@ describe('Cache page', () => {
     const text = await mount(
       createElement(MemoryRouter, null, createElement(Cache)),
       { '/cache': cacheFixture() },
-      'mlx-paged-v1',
+      'Shared paged cache',
     );
     expect(text).toContain('Sidecar installs');
     expect(text).toContain('restored prefixes that reused family state instead of replaying it');
@@ -429,9 +434,9 @@ describe('Cache page', () => {
     const text = await mount(
       createElement(MemoryRouter, null, createElement(Cache)),
       { '/cache': cacheFixture({ health: { sidecarInstalled: 0, sidecarAlreadyPersisted: 12 } }) },
-      'mlx-paged-v1',
+      'Shared paged cache',
     );
-    expect(text).toContain('state was on disk and prefixes restored — every one re-derived by a full replay');
+    expect(text).toContain('state was on disk and prefixes restored: every one re-derived by a full replay');
     expect(text).not.toContain('restored prefixes that reused family state instead of replaying it');
     // The counters that CAN be read off the rest of the page are untouched:
     // this is a clean cache by every pre-existing measure.
@@ -460,9 +465,9 @@ describe('Cache page', () => {
           },
         }),
       },
-      'mlx-paged-v1',
+      'Shared paged cache',
     );
-    expect(text).toContain('nothing written and nothing on disk — no prefix can restore state');
+    expect(text).toContain('nothing written and nothing on disk: no prefix can restore state');
     expect(text).not.toContain('already on disk');
   });
 
@@ -484,9 +489,9 @@ describe('Cache page', () => {
           },
         }),
       },
-      'mlx-paged-v1',
+      'Shared paged cache',
     );
-    expect(text).toContain('not reached — dense families keep no state outside the pool');
+    expect(text).toContain('not reached (dense families keep no state outside the pool)');
     expect(text).not.toContain('nothing written and nothing on disk');
     // No install, but nothing restored state either — not the replay alarm.
     expect(text).not.toContain('every one re-derived by a full replay');
@@ -518,10 +523,10 @@ describe('Cache page', () => {
           },
         }),
       },
-      'mlx-paged-v1',
+      'Shared paged cache',
     );
     expect(text).toContain('34 ran with no cache attached');
-    expect(text).not.toContain('not reached — dense families keep no state outside the pool');
+    expect(text).not.toContain('not reached (dense families keep no state outside the pool)');
   });
 
   // The sidecar queue counters are the sidecar SHARE of the object-scoped
@@ -531,7 +536,7 @@ describe('Cache page', () => {
     const text = await mount(
       createElement(MemoryRouter, null, createElement(Cache)),
       { '/cache': cacheFixture({ health: { sidecarEnqueued: 12, sidecarQueueDrops: 3 } }) },
-      'mlx-paged-v1',
+      'Shared paged cache',
     );
     expect(text).toContain('500 objects enqueued · 12 sidecars among them, 3 of the drops');
   });
@@ -542,24 +547,24 @@ describe('Cache page', () => {
     const text = await mount(
       createElement(MemoryRouter, null, createElement(Cache)),
       { '/cache': cacheFixture() },
-      'mlx-paged-v1',
+      'Shared paged cache',
     );
     expect(text).toContain('>99%');
     expect(text).not.toContain('100%');
-    expect(text).toContain('16.2K hits · 49 misses · this cache only');
+    expect(text).toContain('16.2K hits · 49 misses · all caches');
   });
 
   it('names the rows the root scope excluded instead of folding or dropping them', async () => {
-    // F1: the trend is filtered to one cache root. Rows outside it are reported.
+    // F1: rows outside every recognized cache root are reported.
     const text = await mount(
       createElement(MemoryRouter, null, createElement(Cache)),
       { '/cache': cacheFixture() },
-      'mlx-paged-v1',
+      'Shared paged cache',
     );
     expect(text).toContain('7 turns recorded before cache attribution existed (11 hits · 13 misses)');
     expect(text).toContain('they age out within 30 days');
     expect(text).toContain('3 turns ran against a different cache directory (17 hits · 19 misses)');
-    expect(text).toContain('Lookups against this cache root, per day · last 30 days');
+    expect(text).toContain('Lookups across all disk caches, per day · last 30 days');
   });
 
   it('names the tier-on-but-unattributed bucket instead of letting its lookups vanish', async () => {
@@ -580,9 +585,9 @@ describe('Cache page', () => {
           },
         }),
       },
-      'mlx-paged-v1',
+      'Shared paged cache',
     );
-    expect(text).toContain('4 turns ran with the cold tier on but recorded no cache directory (777 hits · 5 misses)');
+    expect(text).toContain('4 turns ran with the disk cache on but recorded no cache directory (777 hits · 5 misses)');
   });
 
   it('lists the served restore families in the empty state rather than "(qwen3 dense)"', async () => {
@@ -591,11 +596,11 @@ describe('Cache page', () => {
     const text = await mount(
       createElement(MemoryRouter, null, createElement(Cache)),
       { '/cache': emptyCacheFixture() },
-      'mlx-paged-v1',
+      'Shared paged cache',
     );
     expect(text).toContain('gemma4, qwen3, qwen3_5, qwen3_5_moe');
     expect(text).not.toContain('(qwen3 dense)');
-    expect(text).toContain('No cold-tier objects persisted yet.');
+    expect(text).toContain('No cached objects persisted yet.');
     expect(text).toContain('Objects appear when a persistent paged cache is used');
   });
 
@@ -603,10 +608,10 @@ describe('Cache page', () => {
     const text = await mount(
       createElement(MemoryRouter, null, createElement(Cache)),
       { '/cache': emptyCacheFixture() },
-      'mlx-paged-v1',
+      'Shared paged cache',
     );
-    expect(text).toContain('No hits or misses recorded for this cache.');
-    expect(text).toContain('60 lookups were recorded against a different (or unattributed) cache root');
+    expect(text).toContain('No hits or misses recorded yet.');
+    expect(text).toContain('60 lookups were recorded against a different or unattributed cache root');
   });
 
   it('reports an unmeasured hit rate as unknown, not as a confident 0%', async () => {
@@ -619,20 +624,24 @@ describe('Cache page', () => {
     const text = await mount(
       createElement(MemoryRouter, null, createElement(Cache)),
       { '/cache': emptyCacheFixture() },
-      'mlx-paged-v1',
+      'Shared paged cache',
     );
     // Scoped to the Hit rate tile: '0%' legitimately appears elsewhere on an
     // empty page (quota usage really is 0% of the quota).
     expect(statValue(mounted!.container, 'Hit rate')).toBe('—');
-    expect(text).toContain('no lookups recorded for this cache');
+    expect(text).toContain('no lookups recorded');
   });
 
   it('labels the evict confirmation in objects, matching the count it shows', async () => {
     // 9a: the dialog counted OBJECTS while its title said "blocks". The
     // confirmation is a portalled dialog, so read it from the document.
-    restoreApi = stubApi({ '/cache': cacheFixture() });
+    restoreApi = stubApi({
+      '/cache': cacheFixture(),
+      '/cache/prefix': prefixCacheResponse(),
+      '/cache/disk-limit': cacheDiskLimitResponse(),
+    });
     mounted = await renderPage(createElement(MemoryRouter, null, createElement(Cache)), (text) =>
-      text.includes('mlx-paged-v1'),
+      text.includes('Shared paged cache'),
     );
     const evict = [...mounted.container.querySelectorAll('button')].find((b) => b.textContent?.includes('Evict older'));
     expect(evict).toBeDefined();
@@ -703,7 +712,7 @@ describe('Overview page', () => {
     mounted = await renderPage(createElement(MemoryRouter, null, createElement(Overview)), (text) =>
       text.includes('of 9.5 MB'),
     );
-    const meter = byRole(mounted.container, 'meter', 'Cold cache quota');
+    const meter = byRole(mounted.container, 'meter', 'Disk cache quota');
     expect(meter?.getAttribute('aria-valuenow')).toBe('99');
     expect(meter?.getAttribute('aria-valuetext')).toContain('>99%');
     expect(mounted.text()).toContain('>99% of 9.5 MB');
