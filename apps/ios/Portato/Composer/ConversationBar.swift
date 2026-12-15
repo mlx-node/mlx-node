@@ -82,18 +82,15 @@ struct ConversationBar: View {
       isPlanning: isPlanning, isBusy: state.isBusy, isStopping: state.turn?.phase == .cancelling, isDimmed: isWaiting,
       blocked: blocked, send: send, stop: stop
     ) {
-      PillButton(text: session.state.modelName(state.conversation?.modelId)) { isModelOpen = true }
-        .accessibilityLabel("Model: \(session.state.modelName(state.conversation?.modelId))")
+      ModelPill(
+        name: session.state.modelName(state.conversation?.modelId), modelId: state.conversation?.modelId,
+        level: model?.level(state.conversation?.thinking)
+      ) { isModelOpen = true }
       if mode == .work, let permission = state.conversation?.permissionMode {
         PillButton(text: permission.name, icon: permission.icon, tone: permission.tone, chevron: false) {
           isModeOpen = true
         }
         .accessibilityLabel("Permission mode: \(permission.name)")
-      }
-      // The row has no place for both, and the model sheet has the level too.
-      if !(draft.plan ?? isPlanning), let level = model?.level(state.conversation?.thinking) {
-        PillButton(text: level.name, icon: "brain", chevron: false) { isModelOpen = true }
-          .accessibilityLabel("Thinking: \(level.name)")
       }
     }
   }

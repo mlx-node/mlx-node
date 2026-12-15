@@ -40,9 +40,9 @@ struct HostMenu: View {
     } label: {
       HStack(alignment: .firstTextBaseline, spacing: 7) {
         StatusDot(color: session.link.color, isPulsing: session.link == .connecting)
-        Text(session.host.name).font(.subheadline.weight(.medium)).lineLimit(1).frame(maxWidth: 170)
+        Text(session.host.name).font(.ui(.subheadline, .medium)).lineLimit(1).frame(maxWidth: 170)
           .fixedSize()
-        Image(systemName: "chevron.down").font(.caption2.weight(.semibold)).foregroundStyle(Theme.tertiary)
+        Image(systemName: "chevron.down").font(.ui(.caption2, .medium)).foregroundStyle(Theme.tertiary)
       }
       .foregroundStyle(Theme.foreground)
       .padding(.horizontal, 6)

@@ -4,6 +4,20 @@ import Foundation
 enum Formats {
   static func count(_ value: Int) -> String { value.formatted(.number.locale(Locale(identifier: "en_US"))) }
 
+  /// `1,284`, then `12.9K`, `4.2M`: steps of 1,000.
+  static func short(_ value: Int) -> String {
+    value < 10_000 ? count(value) : value < 1_000_000 ? trimmed(Double(value) / 1_000) + "K"
+      : trimmed(Double(value) / 1_000_000) + "M"
+  }
+
+  /// `<1%` is not zero, and `>99%` is not all.
+  static func percent(_ share: Double) -> String {
+    let value = share * 100
+    if value <= 0 { return "0%" }
+    if value >= 100 { return "100%" }
+    return value < 0.5 ? "<1%" : value >= 99.5 ? ">99%" : "\(Int(value.rounded()))%"
+  }
+
   static func counted(_ value: Int, _ one: String, _ many: String) -> String {
     "\(count(value)) \(value == 1 ? one : many)"
   }

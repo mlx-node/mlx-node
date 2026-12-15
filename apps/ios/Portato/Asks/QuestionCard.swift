@@ -38,7 +38,7 @@ struct QuestionCard: View {
       title: count == 1 ? "The agent has a question" : "The agent has \(count) questions", ask: ask, showsMeta: false
     ) {
       if count > 1 {
-        Text("Question \(page + 1) of \(count)").font(.footnote).monospacedDigit().foregroundStyle(Theme.secondary)
+        Text("Question \(page + 1) of \(count)").font(.ui(.footnote)).monospacedDigit().foregroundStyle(Theme.secondary)
       }
       if request.questions.indices.contains(page) { question(request.questions[page]).id(page) }
       notes
@@ -81,7 +81,7 @@ struct QuestionCard: View {
   }
 
   @ViewBuilder private func question(_ question: QuestionAsk.Question) -> some View {
-    Text(PlainText.visible(question.text)).font(.subheadline.weight(.medium))
+    Text(PlainText.visible(question.text)).font(.ui(.subheadline, .medium))
       .fixedSize(horizontal: false, vertical: true)
     if question.multi { AskNote("Pick any that apply.") }
     VStack(spacing: 0) {

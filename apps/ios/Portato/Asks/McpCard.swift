@@ -30,8 +30,8 @@ struct McpCard: View {
       AskNote("MCP server · \(server)\(request.run.map { " · \(PlainText.oneLine($0))" } ?? "")")
       if !request.message.isEmpty {
         VStack(alignment: .leading, spacing: 4) {
-          Text("Message from the server").font(.footnote).foregroundStyle(Theme.secondary)
-          Text(PlainText.visible(request.message)).font(.subheadline).fixedSize(horizontal: false, vertical: true)
+          Text("Message from the server").font(.ui(.footnote)).foregroundStyle(Theme.secondary)
+          Text(PlainText.visible(request.message)).font(.ui(.subheadline)).fixedSize(horizontal: false, vertical: true)
         }
       }
       switch request.content {
@@ -45,7 +45,7 @@ struct McpCard: View {
       }
       AskButtons {
         AsyncButton("Decline") { _ = await ask.send(.mcpDecline, "Declined", .neutral) }
-          .buttonStyle(.portato(.danger))
+          .buttonStyle(.portato(.secondary))
         switch request.content {
         case .form(let fields, _):
           AsyncButton("Send") { await send(fields) }.buttonStyle(.portato())
@@ -88,7 +88,7 @@ struct McpCard: View {
   }
 
   @ViewBuilder private func link(_ url: String, _ host: String, _ isSecure: Bool, _ isLookalike: Bool) -> some View {
-    Text("Site: \(PlainText.oneLine(host))").font(.subheadline.weight(.medium))
+    Text("Site: \(PlainText.oneLine(host))").font(.ui(.subheadline, .medium))
     AskWell(title: "Address", text: url)
     if !isSecure { ProblemLine(text: "This address is not encrypted (http).", tone: .warning) }
     if isLookalike {

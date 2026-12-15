@@ -12,6 +12,7 @@ struct RootView: View {
       Theme.background.ignoresSafeArea()
       content
     }
+    .font(.ui(.body))
     .foregroundStyle(Theme.foreground)
     .tint(Theme.foreground)
     .motion(Motion.smooth, value: portato.session?.id)

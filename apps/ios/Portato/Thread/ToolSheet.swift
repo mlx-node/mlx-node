@@ -43,15 +43,15 @@ struct ToolSheet: View {
 
   @ViewBuilder private func sections(_ call: ToolCall, _ label: ToolLabel) -> some View {
     if let fact = call.fact(isOver: !store.state.isBusy) {
-      Chip(tone: fact.tone) { Text(fact.text) }
+      Badge(tone: fact.tone) { Text(fact.text) }
     }
     if let blocked = call.blocked, !blocked.isEmpty {
       ProblemLine(text: PlainText.visible(blocked), tone: .warning)
     }
     ForEach(Array(call.questions.enumerated()), id: \.offset) { _, question in
       VStack(alignment: .leading, spacing: 4) {
-        Text(PlainText.visible(question.text)).font(.subheadline.weight(.medium))
-        Text(question.answer.map(PlainText.visible) ?? "No answer").font(.subheadline).foregroundStyle(Theme.secondary)
+        Text(PlainText.visible(question.text)).font(.ui(.subheadline, .medium))
+        Text(question.answer.map(PlainText.visible) ?? "No answer").font(.ui(.subheadline)).foregroundStyle(Theme.secondary)
       }
     }
     if let whole = label.whole {
@@ -70,9 +70,9 @@ struct ToolSheet: View {
   @ViewBuilder private func output(_ call: ToolCall) -> some View {
     if let output = call.output, !output.isEmpty {
       ExactWell(title: "Output", text: PlainText.visible(output), wraps: false)
-      if call.truncated { Text("The output is cut.").font(.footnote).foregroundStyle(Theme.tertiary) }
+      if call.truncated { Text("The output is cut.").font(.ui(.footnote)).foregroundStyle(Theme.tertiary) }
     } else if !call.isRunning {
-      Text("No output.").font(.footnote).foregroundStyle(Theme.tertiary)
+      Text("No output.").font(.ui(.footnote)).foregroundStyle(Theme.tertiary)
     }
   }
 
@@ -95,7 +95,7 @@ struct ExactWell: View {
   var body: some View {
     VStack(alignment: .leading, spacing: 8) {
       HStack {
-        CardHeading(title: title)
+        GroupLabel(title: title)
         Spacer()
         CopyButton(text: text, label: "Copy \(title.lowercased())").padding(.vertical, -12)
       }
@@ -111,6 +111,6 @@ struct ExactWell: View {
   }
 
   private var content: some View {
-    Text(text).font(.footnote.monospaced()).lineSpacing(3).textSelection(.enabled).padding(12)
+    Text(text).font(.code(.footnote)).lineSpacing(3).textSelection(.enabled).padding(12)
   }
 }

@@ -61,10 +61,9 @@ struct PendingRow: View {
 
   var body: some View {
     VStack(alignment: .leading, spacing: 8) {
-      Text(pending.text).font(.subheadline).foregroundStyle(Theme.secondary).monospacedDigit().shimmer()
+      Text(pending.text).font(.ui(.subheadline)).foregroundStyle(Theme.secondary).monospacedDigit().shimmer()
       if let progress = pending.progress {
-        ProgressView(value: progress).tint(Theme.info).frame(maxWidth: 220)
-          .motion(Motion.smooth, value: progress)
+        Meter(value: progress).frame(maxWidth: 220)
       }
     }
     .padding(.top, 14)

@@ -24,7 +24,7 @@ struct NearbySection: View {
   var body: some View {
     VStack(alignment: .leading, spacing: 8) {
       HStack(spacing: 8) {
-        CardHeading(title: "On this network")
+        GroupLabel(title: "On this network")
         if !isDenied { Spinner(tone: .neutral).accessibilityLabel("Looking for computers") }
       }
       if isDenied {
@@ -53,7 +53,7 @@ struct NearbySection: View {
     VStack(alignment: .leading, spacing: 12) {
       ProblemLine(text: "Portato cannot look for computers on this network", tone: .warning)
       Text("Allow Local Network for Portato in Settings. You can also enter an address below.")
-        .font(.footnote).foregroundStyle(Theme.secondary)
+        .font(.ui(.footnote)).foregroundStyle(Theme.secondary)
       Button("Open Settings") {
         if let url = URL(string: UIApplication.openSettingsURLString) { openURL(url) }
       }
@@ -65,7 +65,7 @@ struct NearbySection: View {
 
   private var empty: some View {
     VStack(alignment: .leading, spacing: 12) {
-      Text(isLate ? "No computer found yet" : "Looking for computers").font(.body.weight(.medium))
+      Text(isLate ? "No computer found yet" : "Looking for computers").font(.ui(.body, .medium))
       if isLate {
         step(1, "Open Portato on your computer.")
         step(2, "Go to Settings, then Remote.")
@@ -79,8 +79,8 @@ struct NearbySection: View {
 
   private func step(_ number: Int, _ text: String) -> some View {
     HStack(alignment: .firstTextBaseline, spacing: 10) {
-      Text("\(number)").font(.footnote.weight(.medium)).monospacedDigit().foregroundStyle(Theme.tertiary)
-      Text(text).font(.subheadline).foregroundStyle(Theme.secondary)
+      Text("\(number)").font(.ui(.footnote, .medium)).monospacedDigit().foregroundStyle(Theme.tertiary)
+      Text(text).font(.ui(.subheadline)).foregroundStyle(Theme.secondary)
     }
     .accessibilityElement(children: .combine)
   }
@@ -98,9 +98,9 @@ private struct NearbyRow: View {
       HStack(spacing: 12) {
         IconTile(systemImage: DeviceKind.icon(host.deviceKind))
         VStack(alignment: .leading, spacing: 2) {
-          Text(host.name).font(.body.weight(.medium))
+          Text(host.name).font(.ui(.body, .medium))
           Text(host.canPair ? DeviceKind.name(host.deviceKind) : "Remote access is off")
-            .font(.footnote).foregroundStyle(Theme.secondary)
+            .font(.ui(.footnote)).foregroundStyle(Theme.secondary)
         }
         .accessibilityElement(children: .combine)
         Spacer(minLength: 0)

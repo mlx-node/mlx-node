@@ -46,8 +46,8 @@ struct SettingsView: View {
                 HStack {
                   Text("Portato")
                   Spacer()
-                  Text("portato.si").foregroundStyle(Theme.info)
-                  Image(systemName: "arrow.up.right").font(.footnote).foregroundStyle(Theme.tertiary)
+                  Text("portato.si").underline().foregroundStyle(Theme.accentStrong)
+                  Image(systemName: "arrow.up.right").font(.ui(.footnote)).foregroundStyle(Theme.tertiary)
                 }
                 .settingsRow()
               }
@@ -82,9 +82,9 @@ struct SettingsView: View {
     _ title: String, @ViewBuilder rows: () -> some View, @ViewBuilder note: () -> some View = { EmptyView() }
   ) -> some View {
     VStack(alignment: .leading, spacing: 8) {
-      CardHeading(title: title)
+      GroupLabel(title: title)
       VStack(alignment: .leading, spacing: 0, content: rows).card()
-      note().font(.footnote).foregroundStyle(Theme.secondary)
+      note().font(.ui(.footnote)).foregroundStyle(Theme.secondary)
     }
   }
 
@@ -109,19 +109,19 @@ private struct HostCard: View {
     VStack(alignment: .leading, spacing: 10) {
       HStack(spacing: 8) {
         Image(systemName: DeviceKind.icon(host.deviceKind)).foregroundStyle(Theme.secondary)
-        Text(host.name).font(.body.weight(.medium))
+        Text(host.name).font(.ui(.body, .medium))
       }
       if let link {
         HStack(alignment: .firstTextBaseline, spacing: 7) {
           StatusDot(color: link.color, isPulsing: link == .connecting)
           Text(path(link))
         }
-        .font(.subheadline).foregroundStyle(Theme.secondary)
+        .font(.ui(.subheadline)).foregroundStyle(Theme.secondary)
       }
       Text("\(host.addresses.first.map { "\($0):\(String(host.port)) · " } ?? "")id \(host.id.prefix(8))")
-        .font(.footnote).monospaced().foregroundStyle(Theme.tertiary)
+        .font(.code(.footnote)).foregroundStyle(Theme.tertiary)
       Button("Forget", role: .destructive, action: forget)
-        .font(.subheadline.weight(.medium)).foregroundStyle(Theme.danger).buttonStyle(.borderless)
+        .font(.ui(.subheadline, .medium)).foregroundStyle(Theme.danger).buttonStyle(.borderless)
         .frame(minWidth: 44, minHeight: 44, alignment: .leading)
         .contentShape(.rect)
         .accessibilityLabel("Forget \(host.name)")

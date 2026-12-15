@@ -70,8 +70,13 @@ struct Composer<Pills: View>: View {
       }
     }
     .padding(10)
-    .glassEffect(.regular, in: .rect(cornerRadius: 26, style: .continuous))
-    .contentShape(.rect(cornerRadius: 26, style: .continuous))
+    .glassEffect(.regular, in: .rect(cornerRadius: 24, style: .continuous))
+    .overlay {
+      RoundedRectangle(cornerRadius: 24, style: .continuous)
+        .strokeBorder(isFocused ? Theme.foreground : Theme.borderStrong, lineWidth: 1).allowsHitTesting(false)
+    }
+    .contentShape(.rect(cornerRadius: 24, style: .continuous))
+    .motion(Motion.exit, value: isFocused)
     .motion(Motion.smooth, value: draft.images)
     .motion(Motion.snappy, value: plans)
     .motion(Motion.smooth, value: isDimmed)
@@ -143,9 +148,11 @@ struct Composer<Pills: View>: View {
         }
       }
     } label: {
-      Image(systemName: "plus").font(.body.weight(.medium)).frame(width: 36, height: 36).contentShape(.circle)
+      Image(systemName: "plus").font(.ui(.body, .medium)).frame(width: 34, height: 34)
+        .overlay { Circle().strokeBorder(Theme.border, lineWidth: 1) }
+        .contentShape(.circle)
     }
-    .foregroundStyle(Theme.secondary)
+    .foregroundStyle(Theme.foreground)
     .frame(minWidth: 36, minHeight: 44)
     .accessibilityLabel("Add")
   }
@@ -183,12 +190,12 @@ struct Composer<Pills: View>: View {
   private var sendLabel: some View {
     let isOn = showsStop || canSend
     return ZStack {
-      Circle().fill(isOn ? Theme.foreground : Theme.border)
+      Circle().fill(isOn ? Theme.accentStrong : Theme.border)
       if isSending || (showsStop && isStopping) {
         ProgressView().controlSize(.small).tint(isOn ? Theme.background : Theme.tertiary)
       } else {
         Image(systemName: showsStop ? "stop.fill" : "arrow.up")
-          .font(showsStop ? .footnote : .body.weight(.semibold))
+          .font(showsStop ? .ui(.footnote) : .ui(.body, .medium))
           .foregroundStyle(isOn ? Theme.background : Theme.tertiary)
           .contentTransition(.symbolEffect(.replace))
       }
@@ -237,10 +244,10 @@ private struct Thumbnail: View {
       if let picture { Image(uiImage: picture).resizable().scaledToFill() }
     }
     .frame(width: 64, height: 64)
-    .clipShape(.rect(cornerRadius: 12, style: .continuous))
+    .clipShape(.rect(cornerRadius: Theme.wellRadius, style: .continuous))
     .overlay(alignment: .topTrailing) {
       Button(action: remove) {
-        Image(systemName: "xmark.circle.fill").font(.body)
+        Image(systemName: "xmark.circle.fill").font(.ui(.body))
           .symbolRenderingMode(.palette).foregroundStyle(Theme.background, Theme.foreground)
           .frame(width: 44, height: 44).contentShape(.rect)
       }
@@ -264,19 +271,48 @@ struct PillButton: View {
   var body: some View {
     Button(action: action) {
       HStack(spacing: 4) {
-        if let icon { Image(systemName: icon).font(.caption) }
+        if let icon { Image(systemName: icon).font(.ui(.caption)) }
         Text(text).lineLimit(1)
-        if chevron { Image(systemName: "chevron.down").font(.caption2).opacity(0.6) }
+        if chevron { Image(systemName: "chevron.down").font(.ui(.caption2)).foregroundStyle(Theme.tertiary) }
       }
-      .font(.footnote.weight(.medium))
-      .foregroundStyle(tone == .neutral ? Theme.secondary : tone.color)
-      .padding(.horizontal, 10)
-      .frame(minHeight: 32)
+      .font(.ui(.footnote, .medium))
+      .foregroundStyle(tone == .neutral ? Theme.foreground : tone.ink)
+      .padding(.horizontal, 11)
+      .frame(minHeight: 34)
       .background(tone == .neutral ? AnyShapeStyle(.clear) : AnyShapeStyle(tone.fill), in: .capsule)
-      .overlay { if tone == .neutral { Capsule().strokeBorder(Theme.foreground.opacity(0.12), lineWidth: 1) } }
+      .overlay { if tone == .neutral { Capsule().strokeBorder(Theme.border, lineWidth: 1) } }
       .frame(minHeight: 44)
       .contentShape(.rect)
     }
     .buttonStyle(.plain)
+  }
+}
+
+/// The model's mark, its name and the thinking level. It opens the model sheet.
+struct ModelPill: View {
+  let name: String
+  let modelId: String?
+  let level: ThinkingLevel?
+  let action: () -> Void
+
+  var body: some View {
+    Button(action: action) {
+      HStack(spacing: 6) {
+        if let modelId { ModelMark(modelId, side: 15) }
+        Text(name).lineLimit(1)
+        if let level { Text(level.name).font(.ui(.caption)).foregroundStyle(Theme.secondary) }
+        Image(systemName: "chevron.down").font(.ui(.caption2)).foregroundStyle(Theme.tertiary)
+      }
+      .font(.ui(.footnote, .medium))
+      .foregroundStyle(Theme.foreground)
+      .padding(.horizontal, 11)
+      .frame(minHeight: 34)
+      .overlay { Capsule().strokeBorder(Theme.border, lineWidth: 1) }
+      .frame(minHeight: 44)
+      .contentShape(.rect)
+    }
+    .buttonStyle(.plain)
+    .accessibilityLabel("Model: \(name)")
+    .accessibilityValue(level.map { "Thinking: \($0.name)" } ?? "")
   }
 }

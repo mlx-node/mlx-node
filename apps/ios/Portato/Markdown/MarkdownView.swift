@@ -2,14 +2,14 @@ import SwiftUI
 
 struct MarkdownView: View {
   let blocks: [MarkdownBlock]
-  var font: Font = .body
+  var font: Font = .ui(.body)
   var spacing: CGFloat = 12
 
   var body: some View {
     VStack(alignment: .leading, spacing: spacing) {
       ForEach(blocks) { MarkdownBlockView(block: $0, font: font).equatable() }
     }
-    .tint(Theme.info)
+    .tint(Theme.accentStrong)
   }
 }
 
@@ -38,9 +38,9 @@ struct MarkdownBlockView: View, Equatable {
 
   private func heading(_ level: Int) -> Font {
     switch level {
-    case 1: .title3.weight(.semibold)
-    case 2: .headline
-    default: .subheadline.weight(.semibold)
+    case 1: .display(.title3)
+    case 2: .display(.headline)
+    default: .ui(.subheadline, .medium)
     }
   }
 }
@@ -67,7 +67,7 @@ private struct MarkdownList: View {
     case .bullet: Text("•").font(font).accessibilityHidden(true)
     case .number(let number): Text("\(number).").font(font).monospacedDigit()
     case .task(let done):
-      Image(systemName: done ? "checkmark.square.fill" : "square").font(.footnote)
+      Image(systemName: done ? "checkmark.square.fill" : "square").font(.ui(.footnote))
         .accessibilityLabel(done ? "Done" : "Not done")
     }
   }
@@ -80,14 +80,14 @@ struct CodeBlock: View {
   var body: some View {
     VStack(alignment: .leading, spacing: 0) {
       HStack {
-        Text(language.isEmpty ? "Code" : language).font(.caption).foregroundStyle(Theme.tertiary)
+        Text(language.isEmpty ? "Code" : language).font(.ui(.caption)).foregroundStyle(Theme.tertiary)
         Spacer()
         CopyButton(text: text, label: "Copy code")
       }
       .padding(.leading, 12)
       .frame(height: 36)
       ScrollView(.horizontal) {
-        Text(text).font(.footnote.monospaced()).lineSpacing(3).fixedSize()
+        Text(text).font(.code(.footnote)).lineSpacing(3).fixedSize()
           .padding([.horizontal, .bottom], 12)
       }
       .scrollIndicators(.hidden)
@@ -105,13 +105,10 @@ private struct MarkdownTable: View {
       Grid(alignment: .topLeading, horizontalSpacing: 20, verticalSpacing: 0) {
         row(table.header, isHeader: true)
         ForEach(Array(table.rows.enumerated()), id: \.offset) { _, cells in
-          Theme.border.frame(height: 1).gridCellUnsizedAxes(.horizontal).gridCellColumns(max(1, table.columns.count))
+          Theme.borderSubtle.frame(height: 1).gridCellUnsizedAxes(.horizontal).gridCellColumns(max(1, table.columns.count))
           row(cells, isHeader: false)
         }
       }
-      .padding(.horizontal, 14)
-      .padding(.vertical, 4)
-      .card(radius: Theme.wellRadius)
     }
     .scrollIndicators(.hidden)
     .scrollClipDisabled()
@@ -121,7 +118,7 @@ private struct MarkdownTable: View {
     GridRow {
       ForEach(Array(cells.enumerated()), id: \.offset) { index, cell in
         CappedWidth(limit: 240) {
-          Text(cell).font(.subheadline.weight(isHeader ? .medium : .regular)).monospacedDigit()
+          Text(cell).font(.ui(.subheadline, isHeader ? .medium : .regular)).monospacedDigit()
             .foregroundStyle(isHeader ? Theme.secondary : Theme.foreground)
             .multilineTextAlignment(
               index < table.columns.count && table.columns[index] == .trailing ? .trailing : .leading)

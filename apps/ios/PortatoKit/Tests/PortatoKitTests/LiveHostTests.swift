@@ -292,9 +292,10 @@
       let session = try await open(saved)
       try await link(session, "online") { $0 == .online(.direct) }
       let watching = Task { await session.watchEngine() }
-      _ = try await wait("5 readings") { await MainActor.run { session.outputHistory.count >= 5 ? true : nil } }
-      say("engine: \(session.engine?.status.rawValue ?? "-"), tok/s \(session.outputHistory)")
-      #expect(Set(session.outputHistory).count > 1)
+      _ = try await wait("5 readings") { await MainActor.run { session.engineHistory.steps.count >= 4 ? true : nil } }
+      say("engine: \(session.engine?.status.rawValue ?? "-"), tok/s \(session.engineHistory.points.map(\.output))")
+      #expect(Set(session.engineHistory.points.map(\.output)).count > 1)
+      #expect(session.engineHistory.steps.allSatisfy { $0.total >= 0 && $0.total < 64 })
       try await session.stopEngine()
       _ = try await wait("the engine's stop") {
         await MainActor.run { session.engine?.status == .stopped ? true : nil }

@@ -95,23 +95,23 @@ struct AskCard<Content: View, Buttons: View, Extra: View>: View {
         .onGeometryChange(for: CGFloat.self) { $0.size.height } action: { buttonHeight = $0 }
     }
     .disabled(ask.isSending)
-    .card(radius: 20, border: Theme.warning.opacity(0.4))
+    .proposal()
     .accessibilityElement(children: .contain)
     .accessibilityLabel(title)
   }
 
   private var header: some View {
     HStack(alignment: .firstTextBaseline, spacing: 10) {
-      Image(systemName: icon).foregroundStyle(Theme.warning).accessibilityHidden(true)
+      Image(systemName: icon).foregroundStyle(Theme.secondary).accessibilityHidden(true)
       VStack(alignment: .leading, spacing: 2) {
-        Text(title).font(.body.weight(.semibold)).accessibilityAddTraits(.isHeader)
+        Text(title).font(.ui(.body, .medium)).accessibilityAddTraits(.isHeader)
         if showsMeta, let meta = ask.meta {
-          Text(meta).font(.footnote).foregroundStyle(Theme.secondary)
+          Text(meta).font(.ui(.footnote)).foregroundStyle(Theme.secondary)
         }
       }
       Spacer(minLength: 0)
       if ask.count > 1 {
-        Text("1 of \(ask.count)").font(.footnote).monospacedDigit().foregroundStyle(Theme.tertiary)
+        Text("1 of \(ask.count)").font(.ui(.footnote)).monospacedDigit().foregroundStyle(Theme.tertiary)
           .contentTransition(.numericText())
       }
       extra
@@ -182,16 +182,16 @@ struct AskWell: View {
   var body: some View {
     VStack(alignment: .leading, spacing: 6) {
       HStack(alignment: .firstTextBaseline) {
-        Text(title).font(.footnote).foregroundStyle(Theme.secondary)
+        Text(title).font(.ui(.footnote)).foregroundStyle(Theme.secondary)
         Spacer()
         if isLong {
-          Button("Show all") { isOpen = true }.font(.footnote.weight(.medium)).buttonStyle(.plain)
-            .foregroundStyle(Theme.info)
+          Button("Show all") { isOpen = true }.font(.ui(.footnote, .medium)).buttonStyle(.plain)
+            .foregroundStyle(Theme.accentStrong)
             .accessibilityLabel("Show all of the \(title.lowercased())")
         }
       }
       ScrollView {
-        Text(shown).font(.footnote.monospaced()).lineSpacing(2)
+        Text(shown).font(.code(.footnote)).lineSpacing(2)
           .frame(maxWidth: .infinity, alignment: .leading)
           .padding(12)
           .onGeometryChange(for: CGFloat.self) { $0.size.height } action: { height = $0 }
@@ -200,7 +200,7 @@ struct AskWell: View {
       .scrollBounceBehavior(.basedOnSize)
       .well()
       if isLong {
-        Text("Scroll to see all of it.").font(.caption).foregroundStyle(Theme.tertiary)
+        Text("Scroll to see all of it.").font(.ui(.caption)).foregroundStyle(Theme.tertiary)
       }
     }
     .sheet(isPresented: $isOpen) { ExactSheet(title: title, text: shown) }
@@ -215,7 +215,7 @@ struct ExactSheet: View {
   var body: some View {
     NavigationStack {
       ScrollView {
-        Text(text).font(.footnote.monospaced()).lineSpacing(3).textSelection(.enabled)
+        Text(text).font(.code(.footnote)).lineSpacing(3).textSelection(.enabled)
           .frame(maxWidth: .infinity, alignment: .leading)
           .padding(20)
       }
@@ -234,6 +234,6 @@ struct AskNote: View {
   let text: String
   init(_ text: String) { self.text = text }
   var body: some View {
-    Text(text).font(.footnote).foregroundStyle(Theme.secondary).fixedSize(horizontal: false, vertical: true)
+    Text(text).font(.ui(.footnote)).foregroundStyle(Theme.secondary).fixedSize(horizontal: false, vertical: true)
   }
 }

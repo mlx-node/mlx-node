@@ -152,6 +152,19 @@
 
     // MARK: Engine
 
+    private static let engineStart = Date.now
+
+    private static func lanes(_ second: Int) -> (decode: Double, prefill: Double, waiting: Double) {
+      switch second % 60 {
+      case ..<9: (0, 0, 0)
+      case ..<15: (0, 1, 0)
+      case ..<30: (2, 0, 0)
+      case ..<36: (1, 1, 0)
+      case ..<52: (1, 1, 1)
+      default: (2, 0, 0)
+      }
+    }
+
     static func engine(second: Int, isOn: Bool) -> JSON {
       guard isOn else {
         return ["type": "runtime", "snapshot": ["now": time(0), "status": "stopped", "processes": []]]
@@ -159,15 +172,30 @@
       let wave = sin(Double(second) / 7) * 14 + sin(Double(second) / 2.3) * 5
       let isIdle = second % 60 < 9
       let output: JSON = isIdle ? nil : .number(72 + wave)
+      // The first 100 readings lie before the start of the app.
+      let now = JSON.number((engineStart.timeIntervalSince1970 - 100 + Double(second)) * 1_000)
+      let work = (0..<second).map(lanes).reduce(into: (decode: 0.0, prefill: 0.0, waiting: 0.0)) { sum, lanes in
+        sum.decode += lanes.decode
+        sum.prefill += lanes.prefill
+        sum.waiting += lanes.waiting
+      }
       let process: JSON = [
+        "pid": 4_021, "ts": now,
+        "work": [
+          "ms": [
+            "decode": .number(work.decode * 1_000), "prefill": .number(work.prefill * 1_000),
+            "waiting": .number(work.waiting * 1_000), "prepare": .number(work.prefill * 150), "running": 0,
+            "loading": 0,
+          ],
+        ],
         "status": "running", "startedAt": time(9_300), "version": "0.0.34", "gpuName": "Apple M5 Max",
         "mem": [
-          "active": .number(38.2e9 + wave * 1e7), "peak": 52.9e9, "cache": 6.1e9, "wiredLimit": 103.1e9,
+          "active": .number(38.2e9 + wave * 1e7), "peak": 52.9e9, "cache": 6.1e9, "wiredLimit": 103.1e9, "rss": 47.6e9,
         ],
         "rates": ["outputTps": output, "prefillTps": isIdle ? nil : 1_840.0], "loading": [],
-        "counters": ["ok": 214, "outputTokens": .number(186_402 + Double(second) * 70)],
+        "counters": ["ok": 214, "error": 2, "outputTokens": .number(186_402 + Double(second) * 70)],
         "models": [
-          ["name": "Qwen3.8-27B-Q8", "ctxWindow": 262_144, "inFlight": 2, "queued": 1, "maxConcurrent": 4],
+          ["name": "Qwen3.8-27B-Q8", "ctxWindow": 262_144, "inFlight": 3, "queued": 1, "maxConcurrent": 4],
           ["name": "LFM2.5-8B-Q8", "ctxWindow": 131_072, "inFlight": 0, "queued": 0, "maxConcurrent": 4],
         ],
         "turns": [
@@ -181,9 +209,10 @@
             "promptTokens": 48_000, "prefillDone": .number(Double(min(48_000, 2_000 + second * 400))),
             "prefillTotal": 48_000,
           ],
+          ["traceId": "c", "modelId": "Qwen3.8-27B-Q8", "phase": "queued", "startedAt": time(2), "promptTokens": 912],
         ],
       ]
-      return ["type": "runtime", "snapshot": ["now": time(0), "status": "running", "processes": [process]]]
+      return ["type": "runtime", "snapshot": ["now": now, "status": "running", "processes": [process]]]
     }
   }
 #endif

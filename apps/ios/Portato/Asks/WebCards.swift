@@ -29,7 +29,7 @@ struct WebCard: View {
           checks on again in Settings › Integrations › Gmail on \(ask.hostName).
           """
         )
-        .font(.subheadline)
+        .font(.ui(.subheadline))
       } else {
         ProblemLine(
           text:
@@ -55,7 +55,7 @@ struct WebCard: View {
       } else {
         AskButtons {
           AsyncButton("Don’t allow") { _ = await ask.send(.web(.deny), "Not allowed", .neutral) }
-            .buttonStyle(.portato(.danger))
+            .buttonStyle(.portato(.secondary))
           AsyncButton("Allow once") { await allow(.allow, "Allowed once") }.buttonStyle(.portato())
         }
         Button("Always allow web and browser after mail…") {
@@ -134,7 +134,7 @@ struct BrowserCard: View {
     } buttons: {
       AskButtons {
         AsyncButton("Don’t allow") { _ = await ask.send(.browser(allow: false), "Not allowed", .neutral) }
-          .buttonStyle(.portato(.danger))
+          .buttonStyle(.portato(.secondary))
         AsyncButton(words.allow) {
           guard arm.isReady else { return }
           _ = await ask.send(.browser(allow: true), "Allowed", .success)
@@ -157,7 +157,7 @@ struct LoginCard: View {
 
   var body: some View {
     AskCard(icon: "key", title: "Sign-in waits on your computer", ask: ask, showsMeta: false) {
-      Text("Sign in to \(PlainText.oneLine(request.site))?").font(.subheadline.weight(.medium))
+      Text("Sign in to \(PlainText.oneLine(request.site))?").font(.ui(.subheadline, .medium))
       AskWell(
         title: "Login",
         text: [request.title, request.username].compactMap { $0 }.filter { !$0.isEmpty }.joined(separator: "\n"))

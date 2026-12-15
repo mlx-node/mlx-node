@@ -34,7 +34,7 @@ struct FolderBrowser: View {
           .disabled(listing == nil || loading != nil || listing?.path == listing?.home)
           if listing?.path == listing?.home, listing != nil {
             Text("Your home folder cannot be a work folder. Choose a folder inside it.")
-              .font(.footnote).foregroundStyle(Theme.secondary)
+              .font(.ui(.footnote)).foregroundStyle(Theme.secondary)
           }
         }
         .padding(.horizontal, 20)
@@ -57,7 +57,7 @@ struct FolderBrowser: View {
         }
         ForEach(listing.entries) { row(PlainText.oneLine($0.name), icon: "folder", path: $0.path, isGit: $0.isGitRepo) }
         if listing.entries.isEmpty {
-          Text("No folders here").font(.subheadline).foregroundStyle(Theme.tertiary)
+          Text("No folders here").font(.ui(.subheadline)).foregroundStyle(Theme.tertiary)
             .listRowBackground(Theme.background)
         }
       }
@@ -80,14 +80,14 @@ struct FolderBrowser: View {
         Image(systemName: icon).iconColumn(24).foregroundStyle(Theme.secondary)
         Text(name).lineLimit(1)
         if isGit {
-          Image(systemName: "arrow.triangle.branch").font(.footnote).foregroundStyle(Theme.tertiary)
+          Image(systemName: "arrow.triangle.branch").font(.ui(.footnote)).foregroundStyle(Theme.tertiary)
             .accessibilityLabel("Git repository")
         }
         Spacer(minLength: 0)
         if loading == path {
           ProgressView().controlSize(.small)
         } else {
-          Image(systemName: "chevron.right").font(.footnote).foregroundStyle(Theme.tertiary)
+          Image(systemName: "chevron.right").font(.ui(.footnote)).foregroundStyle(Theme.tertiary)
         }
       }
       .frame(minHeight: 32)
@@ -105,11 +105,11 @@ struct FolderBrowser: View {
       HStack(spacing: 2) {
         ForEach(Array(parts.enumerated()), id: \.offset) { index, part in
           if index > 0 {
-            Image(systemName: "chevron.right").font(.caption2).foregroundStyle(Theme.tertiary)
+            Image(systemName: "chevron.right").font(.ui(.caption2)).foregroundStyle(Theme.tertiary)
               .accessibilityHidden(true)
           }
           Button(part.name) { Task { await open(part.path) } }
-            .font(.footnote.weight(index == parts.count - 1 ? .medium : .regular))
+            .font(.ui(.footnote, index == parts.count - 1 ? .medium : .regular))
             .foregroundStyle(index == parts.count - 1 ? Theme.foreground : Theme.secondary)
             .buttonStyle(.plain)
             .padding(.horizontal, 4)

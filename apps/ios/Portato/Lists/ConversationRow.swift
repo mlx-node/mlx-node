@@ -20,7 +20,7 @@ struct ConversationRow: View {
         } else if activity?.busy == true {
           Spinner()
         }
-        Text(title).font(.body.weight(.medium)).lineLimit(size.isAccessibilitySize ? 2 : 1)
+        Text(title).font(.ui(.body, .medium)).lineLimit(size.isAccessibilitySize ? 2 : 1)
         Spacer(minLength: 8)
         if !size.isAccessibilitySize { time }
       }
@@ -28,19 +28,16 @@ struct ConversationRow: View {
         ? AnyLayout(VStackLayout(alignment: .leading, spacing: 4))
         : AnyLayout(HStackLayout(alignment: .firstTextBaseline, spacing: 8))
       layout {
-        if activity?.waiting == true {
-          Text("Needs you").fontWeight(.medium).foregroundStyle(Theme.warning)
-        }
         if conversation.mode == .work {
           HStack(alignment: .firstTextBaseline, spacing: 4) {
-            Image(systemName: "folder").font(.caption)
+            Image(systemName: "folder").font(.ui(.caption))
             Text(conversation.folderName.map(PlainText.oneLine) ?? "No folder")
           }
         }
         Text(model)
         if size.isAccessibilitySize { time }
       }
-      .font(.footnote)
+      .font(.ui(.footnote))
       .foregroundStyle(Theme.secondary)
       .lineLimit(1)
     }
@@ -51,7 +48,7 @@ struct ConversationRow: View {
   }
 
   private var time: some View {
-    Text(Formats.ago(conversation.updatedAt)).font(.footnote).monospacedDigit().foregroundStyle(Theme.tertiary)
+    Text(Formats.ago(conversation.updatedAt)).font(.ui(.footnote)).monospacedDigit().foregroundStyle(Theme.tertiary)
   }
 
   private var spoken: String {
@@ -71,8 +68,8 @@ struct ConversationRow: View {
 struct LoadingRow: View {
   var body: some View {
     VStack(alignment: .leading, spacing: 4) {
-      Text("A conversation with a title").font(.body.weight(.medium))
-      Text("folder and model name").font(.footnote)
+      Text("A conversation with a title").font(.ui(.body, .medium))
+      Text("folder and model name").font(.ui(.footnote))
     }
     .redacted(reason: .placeholder)
     .shimmer()

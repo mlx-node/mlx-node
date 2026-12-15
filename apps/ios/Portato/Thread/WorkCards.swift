@@ -18,10 +18,10 @@ struct PlanStepsCard: View {
       } label: {
         HStack(spacing: 10) {
           Image(systemName: "checklist").iconColumn(20).foregroundStyle(Theme.secondary)
-          Text("\(done) of \(steps.count) done").fontWeight(.medium).monospacedDigit()
+          Text("\(done) of \(steps.count) done").font(.ui(.subheadline, .medium)).monospacedDigit()
             .contentTransition(.numericText())
           Spacer()
-          Image(systemName: "chevron.down").font(.footnote).foregroundStyle(Theme.tertiary)
+          Image(systemName: "chevron.down").font(.ui(.footnote)).foregroundStyle(Theme.tertiary)
             .rotationEffect(.degrees(isOpen ? 180 : 0))
         }
         .padding(.horizontal, 12)
@@ -45,8 +45,8 @@ struct PlanStepsCard: View {
         .transition(.opacity)
       }
     }
-    .font(.subheadline)
-    .card()
+    .font(.ui(.subheadline))
+    .card(radius: Theme.panelRadius)
     .motion(Motion.smooth, value: isOpen)
     .motion(Motion.snappy, value: done)
   }
@@ -55,7 +55,7 @@ struct PlanStepsCard: View {
     switch status {
     case .done: Image(systemName: "checkmark.circle.fill").foregroundStyle(Theme.success).accessibilityLabel("Done")
     case .running:
-      Image(systemName: "circle.dotted").foregroundStyle(isOver ? Theme.tertiary : Theme.info)
+      Image(systemName: "circle.dotted").foregroundStyle(isOver ? Theme.tertiary : Theme.accent)
         .accessibilityLabel(isOver ? "Not finished" : "Running")
     case .pending: Image(systemName: "circle").foregroundStyle(Theme.tertiary).accessibilityLabel("Waiting")
     }
@@ -79,16 +79,16 @@ struct SubagentCard: View {
     VStack(alignment: .leading, spacing: 6) {
       HStack(alignment: .firstTextBaseline, spacing: 10) {
         Image(systemName: "person.crop.circle").iconColumn(20).foregroundStyle(Theme.secondary)
-        Text(PlainText.oneLine(agent.description)).fontWeight(.medium)
+        Text(PlainText.oneLine(agent.description)).font(.ui(.subheadline, .medium))
         Spacer(minLength: 8)
-        Text(state.text).foregroundStyle(state.tone.color).shimmer(agent.status == nil && !isOver)
+        StateBadge(text: state.text, tone: state.tone, isLive: agent.status == nil && !isOver)
       }
-      Text(facts).font(.footnote).foregroundStyle(Theme.tertiary).padding(.leading, 30)
+      Text(facts).font(.ui(.footnote)).foregroundStyle(Theme.tertiary).padding(.leading, 30)
       if let error = agent.error { ProblemLine(text: PlainText.visible(error)).padding(.leading, 30) }
     }
-    .font(.subheadline)
+    .font(.ui(.subheadline))
     .padding(12)
-    .card()
+    .card(radius: Theme.panelRadius)
     .accessibilityElement(children: .combine)
   }
 
@@ -122,12 +122,12 @@ struct WorkflowCard: View {
     VStack(alignment: .leading, spacing: 10) {
       HStack(alignment: .firstTextBaseline, spacing: 10) {
         Image(systemName: "point.3.connected.trianglepath.dotted").iconColumn(20).foregroundStyle(Theme.secondary)
-        Text(PlainText.oneLine(run.name)).fontWeight(.medium)
+        Text(PlainText.oneLine(run.name)).font(.ui(.subheadline, .medium))
         Spacer(minLength: 8)
-        Text(state.text).foregroundStyle(state.tone.color).shimmer(run.status == "active")
+        StateBadge(text: state.text, tone: state.tone, isLive: run.status == "active")
       }
       if let objective = run.objective, !objective.isEmpty {
-        Text(PlainText.visible(objective)).font(.footnote).foregroundStyle(Theme.secondary).lineLimit(3)
+        Text(PlainText.visible(objective)).font(.ui(.footnote)).foregroundStyle(Theme.secondary).lineLimit(3)
       }
       if !run.phases.isEmpty {
         VStack(alignment: .leading, spacing: 6) {
@@ -142,17 +142,17 @@ struct WorkflowCard: View {
             .accessibilityValue(phase.state)
           }
         }
-        .font(.footnote)
+        .font(.ui(.footnote))
       }
       if let message = run.pauseMessage, !message.isEmpty {
-        Text(PlainText.visible(message)).font(.footnote).foregroundStyle(state.tone.color)
+        Text(PlainText.visible(message)).font(.ui(.footnote)).foregroundStyle(state.tone.color)
       }
-      Text(facts).font(.footnote).foregroundStyle(Theme.tertiary)
+      Text(facts).font(.ui(.footnote)).foregroundStyle(Theme.tertiary)
       if let report = run.report, !report.isEmpty { reportFold(report) }
     }
-    .font(.subheadline)
+    .font(.ui(.subheadline))
     .padding(12)
-    .card()
+    .card(radius: Theme.panelRadius)
     .motion(Motion.smooth, value: isReportOpen)
   }
 
@@ -164,7 +164,7 @@ struct WorkflowCard: View {
       HStack {
         Text("Report")
         Spacer()
-        Image(systemName: "chevron.down").font(.footnote).foregroundStyle(Theme.tertiary)
+        Image(systemName: "chevron.down").font(.ui(.footnote)).foregroundStyle(Theme.tertiary)
           .rotationEffect(.degrees(isReportOpen ? 180 : 0))
       }
       .frame(minHeight: 32)
@@ -173,7 +173,7 @@ struct WorkflowCard: View {
     .buttonStyle(.plain)
     .accessibilityValue(isReportOpen ? "Open" : "Closed")
     if isReportOpen {
-      MarkdownView(blocks: context.markdown.blocks(index, report), font: .subheadline).transition(.opacity)
+      MarkdownView(blocks: context.markdown.blocks(index, report), font: .ui(.subheadline)).transition(.opacity)
     }
   }
 
@@ -185,6 +185,6 @@ struct WorkflowCard: View {
     state == "done" ? "checkmark.circle.fill" : state == "active" ? "circle.dotted" : "circle"
   }
   private func color(_ state: String) -> Color {
-    state == "done" ? Theme.success : state == "active" ? Theme.info : Theme.tertiary
+    state == "done" ? Theme.success : state == "active" ? Theme.accent : Theme.tertiary
   }
 }

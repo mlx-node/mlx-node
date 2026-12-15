@@ -44,7 +44,10 @@ struct ModelSheet: View {
           if let problem { ProblemLine(text: problem) }
           ForEach(groups, id: \.base) { group in
             VStack(alignment: .leading, spacing: 8) {
-              CardHeading(title: PlainText.oneLine(group.base))
+              HStack(spacing: 8) {
+                ModelMark(group.models.first?.id ?? group.base)
+                GroupLabel(title: PlainText.oneLine(group.base))
+              }
               VStack(spacing: 0) {
                 ForEach(group.models) { model in
                   if model.id != group.models.first?.id { Divider().overlay(Theme.border) }
@@ -59,7 +62,7 @@ struct ModelSheet: View {
               query.isEmpty
                 ? "No models yet. Download one on your computer to start." : "No model matches “\(query)”."
             )
-            .font(.subheadline).foregroundStyle(Theme.secondary)
+            .font(.ui(.subheadline)).foregroundStyle(Theme.secondary)
           }
         }
         .padding(20)
@@ -82,7 +85,7 @@ struct ModelSheet: View {
 
   private func level(_ model: ChatModel) -> some View {
     VStack(alignment: .leading, spacing: 8) {
-      CardHeading(title: "Thinking")
+      GroupLabel(title: "Thinking")
       Picker(
         "Thinking",
         selection: Binding(
@@ -95,7 +98,7 @@ struct ModelSheet: View {
       Text(
         model.thinkingLevels.contains(.none)
           ? "Less thinking is faster. Off answers at once." : "Less thinking is faster.")
-        .font(.footnote).foregroundStyle(Theme.secondary)
+        .font(.ui(.footnote)).foregroundStyle(Theme.secondary)
     }
   }
 
@@ -113,21 +116,17 @@ struct ModelSheet: View {
           TaggedTitle(
             title: model.variant.isEmpty ? model.base : model.variant, tag: model.isRecommended ? "Recommended" : nil
           )
-          .font(.body)
-          Text(facts(model)).font(.footnote).foregroundStyle(Theme.secondary)
+          .font(.ui(.body))
+          Text(facts(model)).font(.ui(.footnote)).foregroundStyle(Theme.secondary)
           if state?.resident.contains(model.id) == true {
-            HStack(alignment: .firstTextBaseline, spacing: 5) {
-              StatusDot(color: Theme.success, size: 6)
-              Text("In memory")
-            }
-            .font(.footnote).foregroundStyle(Theme.success)
+            StateBadge(text: "In memory", tone: .success)
           }
         }
         Spacer(minLength: 0)
         if waiting == model.id {
           ProgressView().controlSize(.small)
         } else if model.id == modelId {
-          Image(systemName: "checkmark").font(.body.weight(.medium))
+          Image(systemName: "checkmark").font(.ui(.body, .medium))
         }
       }
       .padding(.horizontal, 16)

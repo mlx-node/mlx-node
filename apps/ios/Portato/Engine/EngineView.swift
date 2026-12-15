@@ -12,9 +12,9 @@ struct EngineView: View {
           if let engine = session.engine {
             EngineStatusCard(session: session, engine: engine)
             if engine.status == .running || engine.status == .loading {
-              SpeedCard(engine: engine, history: session.outputHistory)
+              SpeedCard(engine: engine, history: session.engineHistory)
               if engine.memoryActive > 0 || engine.memoryCache > 0 { MemoryCard(engine: engine) }
-              if !engine.turns.isEmpty { NowCard(turns: engine.turns) }
+              if !engine.turns.isEmpty { TurnsCard(engine: engine) }
               if !engine.models.isEmpty { ModelsCard(models: engine.models) }
               CountersCard(engine: engine)
             }
@@ -39,8 +39,8 @@ struct EngineView: View {
   private var placeholder: some View {
     ForEach(0..<3, id: \.self) { _ in
       VStack(alignment: .leading, spacing: 8) {
-        Text("Engine reading").font(.body.weight(.medium))
-        Text("The numbers of the engine come here").font(.footnote)
+        Text("Engine reading").font(.ui(.body, .medium))
+        Text("The numbers of the engine come here").font(.ui(.footnote))
       }
       .frame(maxWidth: .infinity, alignment: .leading)
       .padding(16)
@@ -86,13 +86,10 @@ struct EngineStatusCard: View {
       let layout = size.isAccessibilitySize
         ? AnyLayout(VStackLayout(alignment: .leading, spacing: 12)) : AnyLayout(HStackLayout(spacing: 12))
       layout {
-        VStack(alignment: .leading, spacing: 4) {
-          HStack(alignment: .firstTextBaseline, spacing: 8) {
-            StatusDot(color: state.tone == .neutral ? Theme.tertiary : state.tone.color, isPulsing: state.isPulsing)
-            Text(state.text).font(.body.weight(.semibold))
-          }
+        VStack(alignment: .leading, spacing: 8) {
+          StateBadge(text: state.text, tone: state.tone, isLive: state.isPulsing)
           if !facts.isEmpty {
-            Text(facts).font(.footnote).foregroundStyle(Theme.secondary).monospacedDigit()
+            Text(facts).font(.ui(.footnote)).foregroundStyle(Theme.secondary).monospacedDigit()
           }
         }
         .accessibilityElement(children: .combine)
@@ -100,10 +97,10 @@ struct EngineStatusCard: View {
         button
       }
       if let load {
-        ProgressView(value: load.progress).tint(Theme.info).accessibilityLabel("Load progress")
-        if load.progress != nil {
+        if let progress = load.progress {
+          Meter(value: progress)
           Text("The first load after an update prepares the GPU. It can take a couple of minutes.")
-            .font(.footnote).foregroundStyle(Theme.tertiary)
+            .font(.ui(.footnote)).foregroundStyle(Theme.tertiary)
         }
       }
       if let failure = engine.failure, engine.status == .failed { ProblemLine(text: PlainText.visible(failure)) }

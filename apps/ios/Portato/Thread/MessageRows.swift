@@ -15,25 +15,25 @@ struct UserRow: View {
         }
       }
       ForEach(Array(files.enumerated()), id: \.offset) { _, file in
-        Chip { Label(file.text, systemImage: file.icon) }
+        Badge { Label(file.text, systemImage: file.icon) }
       }
       if !message.text.isEmpty {
         Text(message.text)
-          .padding(.horizontal, 16)
+          .padding(.horizontal, 14)
           .padding(.vertical, 10)
-          .background(Theme.muted, in: .rect(cornerRadius: 20, style: .continuous))
-          .contentShape(.contextMenuPreview, .rect(cornerRadius: 20, style: .continuous))
+          .background(Theme.muted, in: .rect(cornerRadius: Theme.panelRadius, style: .continuous))
+          .contentShape(.contextMenuPreview, .rect(cornerRadius: Theme.panelRadius, style: .continuous))
           .contextMenu {
             Button("Copy", systemImage: "square.on.square") { UIPasteboard.general.string = message.text }
             Button("Select text", systemImage: "character.cursor.ibeam") { context.selectText(message.text) }
           }
       }
       if let caption {
-        Text(caption).font(.caption).foregroundStyle(Theme.tertiary)
+        Text(caption).font(.ui(.caption)).foregroundStyle(Theme.tertiary)
       }
     }
     .containerRelativeFrame(.horizontal, alignment: .trailing) { width, _ in
-      min(width, Theme.readableWidth) * 0.85 - 32
+      min(width, Theme.readableWidth) * 0.8 - 24
     }
     .frame(maxWidth: .infinity, alignment: .trailing)
     .accessibilityElement(children: .combine)
@@ -86,8 +86,8 @@ struct PromptPicture: View {
         }
       }
       .frame(width: 112, height: 112)
-      .clipShape(.rect(cornerRadius: 14, style: .continuous))
-      .overlay { RoundedRectangle(cornerRadius: 14, style: .continuous).strokeBorder(Theme.border, lineWidth: 1) }
+      .clipShape(.rect(cornerRadius: Theme.panelRadius, style: .continuous))
+      .overlay { RoundedRectangle(cornerRadius: Theme.panelRadius, style: .continuous).strokeBorder(Theme.border, lineWidth: 1) }
     }
     .buttonStyle(.plain)
     .motion(Motion.exit, value: image == nil)
@@ -155,10 +155,10 @@ struct ThinkingRow: View {
       } label: {
         HStack(spacing: 6) {
           Text(title).shimmer(isLive)
-          Image(systemName: "chevron.right").font(.caption2.weight(.semibold))
+          Image(systemName: "chevron.right").font(.ui(.caption2, .medium))
             .rotationEffect(.degrees(isOpen ? 90 : 0))
         }
-        .font(.subheadline)
+        .font(.ui(.subheadline))
         .foregroundStyle(Theme.secondary)
         .frame(minHeight: 32)
         .contentShape(.rect)
@@ -176,7 +176,7 @@ struct ThinkingRow: View {
 
   private func body(_ text: String) -> some View {
     Text(text.trimmingCharacters(in: .whitespacesAndNewlines))
-      .font(.footnote).lineSpacing(3).foregroundStyle(Theme.tertiary)
+      .font(.ui(.footnote)).lineSpacing(3).foregroundStyle(Theme.tertiary)
       .frame(maxWidth: .infinity, alignment: .leading)
       .padding(.leading, 12)
       .overlay(alignment: .leading) { Theme.border.frame(width: 2) }
@@ -222,7 +222,7 @@ struct QuietRow: View {
         label
       }
       if isOpen, let detail = text.detail {
-        Text(detail).font(.footnote).foregroundStyle(Theme.secondary).multilineTextAlignment(.center)
+        Text(detail).font(.ui(.footnote)).foregroundStyle(Theme.secondary).multilineTextAlignment(.center)
           .transition(.opacity)
       }
     }
@@ -235,11 +235,11 @@ struct QuietRow: View {
       if let icon = text.icon { Image(systemName: icon).accessibilityHidden(true) }
       Text(text.text).multilineTextAlignment(.center)
       if text.detail != nil {
-        Image(systemName: "chevron.down").font(.caption2).rotationEffect(.degrees(isOpen ? 180 : 0))
+        Image(systemName: "chevron.down").font(.ui(.caption2)).rotationEffect(.degrees(isOpen ? 180 : 0))
           .accessibilityHidden(true)
       }
     }
-    .font(.footnote)
+    .font(.ui(.footnote))
     .foregroundStyle(text.tone == .neutral ? Theme.tertiary : text.tone.color)
   }
 }
@@ -259,7 +259,7 @@ struct OutcomeRow: View {
         Text(detail).foregroundStyle(Theme.secondary).padding(.leading, 26)
       }
     }
-    .font(.footnote)
+    .font(.ui(.footnote))
     .accessibilityElement(children: .combine)
   }
 }

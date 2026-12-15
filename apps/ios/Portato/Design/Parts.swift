@@ -19,7 +19,7 @@ struct StatusDot: View {
 
 /// A small activity mark on the middle of the cap height, like ``StatusDot``.
 struct Spinner: View {
-  var tone = Tone.info
+  var tone = Tone.neutral
   @ScaledMetric(relativeTo: .body) private var bodyCap: CGFloat = 12
 
   var body: some View {
@@ -50,7 +50,7 @@ struct TaggedTitle: View {
 
   var body: some View {
     if let tag {
-      let small = Text(tag).font(.caption).foregroundStyle(Theme.tertiary)
+      let small = Text(tag).font(.ui(.caption)).foregroundStyle(Theme.tertiary)
       ViewThatFits(in: .horizontal) {
         HStack(alignment: .firstTextBaseline, spacing: 8) {
           Text(title).fixedSize()
@@ -67,18 +67,60 @@ struct TaggedTitle: View {
   }
 }
 
-struct Chip<Content: View>: View {
+/// A short state or fact on its tint.
+struct Badge<Content: View>: View {
   var tone: Tone = .neutral
+  var isOutlined = false
   @ViewBuilder let content: Content
 
   var body: some View {
     content
-      .font(.footnote.weight(.medium))
+      .font(.ui(.caption, .medium))
+      .monospacedDigit()
       .lineLimit(1)
-      .foregroundStyle(tone == .neutral || tone == .warning ? Theme.foreground : tone.color)
-      .padding(.horizontal, 10)
-      .padding(.vertical, 5)
-      .background(tone.fill, in: .capsule)
+      .foregroundStyle(tone.ink)
+      .padding(.horizontal, 8)
+      .padding(.vertical, 4)
+      .background(isOutlined ? .clear : tone.fill, in: .rect(cornerRadius: 6, style: .continuous))
+      .overlay {
+        if isOutlined { RoundedRectangle(cornerRadius: 6, style: .continuous).strokeBorder(Theme.border, lineWidth: 1) }
+      }
+  }
+}
+
+/// A state as a badge with a dot. Only a state that needs no dot color of its own takes the tone's.
+struct StateBadge: View {
+  let text: String
+  var tone: Tone = .neutral
+  var dot: AnyShapeStyle?
+  var isLive = false
+  var isOutlined = false
+  @ScaledMetric(relativeTo: .caption) private var dotSize: CGFloat = 6
+
+  var body: some View {
+    Badge(tone: tone, isOutlined: isOutlined) {
+      HStack(spacing: 6) {
+        Circle().fill(dot ?? AnyShapeStyle(tone == .neutral ? Theme.tertiary : tone.color)).frame(width: dotSize, height: dotSize)
+        Text(text).shimmer(isLive)
+      }
+    }
+  }
+}
+
+/// A thin bar for a share or a progress. It has no hue, because it is no state.
+struct Meter: View {
+  let value: Double
+
+  var body: some View {
+    GeometryReader { proxy in
+      Capsule().fill(Theme.accent).frame(width: max(4, proxy.size.width * min(1, max(0, value))))
+    }
+    .frame(height: 4)
+    .background(Theme.accent.opacity(0.16), in: .capsule)
+    .motion(Motion.smooth, value: value)
+    .accessibilityElement()
+    .accessibilityLabel("Progress")
+    .accessibilityValue(value.formatted(.percent.precision(.fractionLength(0))))
   }
 }
 
@@ -89,7 +131,7 @@ struct IconTile: View {
 
   var body: some View {
     Image(systemName: systemImage)
-      .font(.body)
+      .font(.ui(.body))
       .foregroundStyle(tone.color)
       .frame(width: side, height: side)
       .background(tone.fill, in: .rect(cornerRadius: 10, style: .continuous))
@@ -110,15 +152,23 @@ struct ProblemLine: View {
         .fixedSize(horizontal: false, vertical: true)
       Spacer(minLength: 0)
     }
-    .font(.footnote)
+    .font(.ui(.footnote))
   }
 }
 
+/// The title of a card.
 struct CardHeading: View {
   let title: String
   var body: some View {
-    Text(title).font(.subheadline.weight(.medium)).foregroundStyle(Theme.secondary)
-      .accessibilityAddTraits(.isHeader)
+    Text(title).font(.ui(.headline, .medium)).accessibilityAddTraits(.isHeader)
+  }
+}
+
+/// The quiet title above a group of rows.
+struct GroupLabel: View {
+  let title: String
+  var body: some View {
+    Text(title).font(.ui(.footnote, .medium)).foregroundStyle(Theme.secondary).accessibilityAddTraits(.isHeader)
   }
 }
 
@@ -137,7 +187,7 @@ struct CopyButton: View {
     } label: {
       Image(systemName: isCopied ? "checkmark" : "square.on.square")
         .contentTransition(.symbolEffect(.replace))
-        .font(.footnote)
+        .font(.ui(.footnote))
         .foregroundStyle(isCopied ? Theme.success : Theme.secondary)
         .frame(width: 44, height: 44)
         .contentShape(.rect)

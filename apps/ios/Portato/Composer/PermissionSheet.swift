@@ -115,7 +115,7 @@ struct PermissionSheet: View {
         }
       }
       .card()
-      Text(isNew ? startMode.newNote : startMode.startNote).font(.footnote).foregroundStyle(Theme.secondary)
+      Text(isNew ? startMode.newNote : startMode.startNote).font(.ui(.footnote)).foregroundStyle(Theme.secondary)
     }
   }
 
@@ -130,13 +130,13 @@ struct PermissionSheet: View {
       HStack(alignment: .firstTextBaseline, spacing: 12) {
         Image(systemName: mode.icon).iconColumn(24).foregroundStyle(mode.tone.color)
         VStack(alignment: .leading, spacing: 3) {
-          Text(mode.name).font(.body.weight(.medium))
+          Text(mode.name).font(.ui(.body, .medium))
             .foregroundStyle(mode == .bypass ? Theme.danger : Theme.foreground)
           Text(isWaiting ? "Answer the open request first." : mode.note(folder: folder, temp: temp))
-            .font(.footnote).foregroundStyle(Theme.secondary).multilineTextAlignment(.leading)
+            .font(.ui(.footnote)).foregroundStyle(Theme.secondary).multilineTextAlignment(.leading)
         }
         Spacer(minLength: 0)
-        if mode == current { Image(systemName: "checkmark").font(.body.weight(.medium)) }
+        if mode == current { Image(systemName: "checkmark").font(.ui(.body, .medium)) }
       }
       .padding(14)
       .contentShape(.rect)
@@ -266,11 +266,11 @@ private struct ModeConfirm: View {
 
   var body: some View {
     VStack(alignment: .leading, spacing: 14) {
-      Image(systemName: mode.icon).font(.title2).foregroundStyle(mode.tone.color).accessibilityHidden(true)
-      Text("Switch to \(mode.name) in this conversation?").font(.title3.weight(.semibold))
+      Image(systemName: mode.icon).font(.display(.title2)).foregroundStyle(mode.tone.color).accessibilityHidden(true)
+      Text("Switch to \(mode.name) in this conversation?").font(.display(.title3))
         .foregroundStyle(mode == .bypass ? Theme.danger : Theme.foreground)
         .accessibilityAddTraits(.isHeader)
-      ForEach(lines, id: \.self) { Text($0).font(.subheadline).foregroundStyle(Theme.foreground) }
+      ForEach(lines, id: \.self) { Text($0).font(.ui(.subheadline)).foregroundStyle(Theme.foreground) }
     }
     .frame(maxWidth: .infinity, alignment: .leading)
   }

@@ -44,8 +44,7 @@ public final class HostSession: Identifiable {
   /// Nil until the first state comes; kept while the link is down.
   public private(set) var state: HostState?
   public private(set) var engine: EngineLive?
-  /// The output speed of the last two minutes, oldest first, one value per reading.
-  public private(set) var outputHistory: [Double] = []
+  public private(set) var engineHistory = EngineHistory()
   public private(set) var listError: RemoteError?
 
   private var lists: [ChatMode: [Conversation]] = [:]
@@ -214,8 +213,7 @@ public final class HostSession: Identifiable {
     for await event in await channel.stream(.live) where event.type.string == "runtime" {
       let next = EngineLive(event.snapshot)
       engine = next
-      outputHistory.append(next.outputTps ?? 0)
-      if outputHistory.count > 120 { outputHistory.removeFirst(outputHistory.count - 120) }
+      engineHistory.add(next)
     }
   }
 

@@ -77,7 +77,7 @@ struct PairStages: View {
     case .failed:
       if case .failed(let problem) = stage {
         StagePage(title: problem.title(name), text: problem.advice(name)) {
-          Image(systemName: "exclamationmark.triangle").font(.largeTitle).foregroundStyle(Theme.danger)
+          Image(systemName: "exclamationmark.triangle").font(.display(.largeTitle)).foregroundStyle(Theme.danger)
             .accessibilityHidden(true)
         } actions: {
           Button("Try again", action: again).buttonStyle(.portato())
@@ -116,8 +116,8 @@ struct StagePage<Picture: View, Actions: View>: View {
     ScrollView {
       VStack(spacing: 12) {
         picture.frame(minHeight: 84)
-        Text(title).font(.title3.weight(.semibold)).accessibilityAddTraits(.isHeader)
-        if let text { Text(text).font(.subheadline).foregroundStyle(Theme.secondary) }
+        Text(title).font(.display(.title3)).accessibilityAddTraits(.isHeader)
+        if let text { Text(text).font(.ui(.subheadline)).foregroundStyle(Theme.secondary) }
       }
       .multilineTextAlignment(.center)
       .frame(maxWidth: 420)
@@ -145,10 +145,10 @@ private struct CountdownRing: View {
       ZStack {
         Circle().stroke(Theme.border, lineWidth: 4)
         Circle().trim(from: 0, to: min(1, left / total))
-          .stroke(Theme.info, style: StrokeStyle(lineWidth: 4, lineCap: .round))
+          .stroke(Theme.accent, style: StrokeStyle(lineWidth: 4, lineCap: .round))
           .rotationEffect(.degrees(-90))
           .motion(.linear(duration: 1), value: Int(left))
-        Text(Formats.clock(seconds: Int(left.rounded()))).font(.subheadline.weight(.medium)).monospacedDigit()
+        Text(Formats.clock(seconds: Int(left.rounded()))).font(.ui(.subheadline, .medium)).monospacedDigit()
       }
     }
     .frame(width: 76, height: 76)

@@ -39,10 +39,10 @@ struct PairByHand: View {
         Image(systemName: icon).iconColumn(24).foregroundStyle(Theme.secondary)
         Text(title)
         Spacer()
-        Image(systemName: "chevron.down").font(.footnote).foregroundStyle(Theme.tertiary)
+        Image(systemName: "chevron.down").font(.ui(.footnote)).foregroundStyle(Theme.tertiary)
           .rotationEffect(.degrees(open == way ? 180 : 0))
       }
-      .font(.subheadline)
+      .font(.ui(.subheadline))
       .padding(.horizontal, 16)
       .frame(minHeight: 52)
       .contentShape(.rect)
@@ -84,7 +84,7 @@ struct PairByHand: View {
   private var codeForm: some View {
     VStack(alignment: .leading, spacing: 12) {
       Text("On the other device, choose Copy pairing code and send it to this device.")
-        .font(.footnote).foregroundStyle(Theme.secondary)
+        .font(.ui(.footnote)).foregroundStyle(Theme.secondary)
       HStack(spacing: 8) {
         TextField("portato-pair-v1:…", text: $code)
           .textInputAutocapitalization(.never).autocorrectionDisabled()

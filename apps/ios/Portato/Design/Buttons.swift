@@ -2,26 +2,26 @@ import SwiftUI
 
 /// A full width button. `.primary` is the one main action of a screen or card.
 struct PortatoButtonStyle: ButtonStyle {
-  enum Kind { case primary, secondary, danger, dangerFill, plain }
+  enum Kind { case primary, secondary, dangerFill, plain }
   var kind: Kind = .primary
   var isWide = true
   @Environment(\.isEnabled) private var isEnabled
 
   func makeBody(configuration: Configuration) -> some View {
     configuration.label
-      .font(.body.weight(.medium))
+      .font(.ui(.body, .medium))
       .multilineTextAlignment(.center)
       .foregroundStyle(text)
       .padding(.horizontal, 16)
       .padding(.vertical, 10)
       .frame(maxWidth: isWide ? .infinity : nil, minHeight: 44)
-      .background(fill, in: .rect(cornerRadius: 14, style: .continuous))
+      .background(fill, in: .rect(cornerRadius: Theme.controlRadius, style: .continuous))
       .overlay {
-        if kind == .secondary || kind == .danger {
-          RoundedRectangle(cornerRadius: 14, style: .continuous).strokeBorder(Theme.border, lineWidth: 1)
+        if kind == .secondary {
+          RoundedRectangle(cornerRadius: Theme.controlRadius, style: .continuous).strokeBorder(Theme.border, lineWidth: 1)
         }
       }
-      .contentShape(.rect(cornerRadius: 14, style: .continuous))
+      .contentShape(.rect(cornerRadius: Theme.controlRadius, style: .continuous))
       .opacity(configuration.isPressed ? 0.75 : 1)
       .motion(Motion.snappy, value: configuration.isPressed)
   }
@@ -32,17 +32,16 @@ struct PortatoButtonStyle: ButtonStyle {
     case .primary: Theme.background
     case .dangerFill: Theme.background
     case .secondary: Theme.foreground
-    case .danger: Theme.danger
     case .plain: Theme.secondary
     }
   }
 
   private var fill: Color {
-    guard isEnabled || kind == .secondary || kind == .danger || kind == .plain else { return Theme.border }
+    guard isEnabled || kind == .secondary || kind == .plain else { return Theme.border }
     return switch kind {
     case .primary: Theme.foreground
     case .dangerFill: Theme.danger
-    case .secondary, .danger: Theme.surface
+    case .secondary: Theme.surface
     case .plain: .clear
     }
   }
@@ -108,13 +107,13 @@ struct ChoiceRow: View {
         VStack(alignment: .leading, spacing: 2) {
           TaggedTitle(title: title, tag: tag).foregroundStyle(Theme.foreground)
           if let detail, !detail.isEmpty {
-            Text(detail).font(.footnote).foregroundStyle(Theme.secondary)
+            Text(detail).font(.ui(.footnote)).foregroundStyle(Theme.secondary)
           }
         }
         .multilineTextAlignment(.leading)
         Spacer(minLength: 0)
       }
-      .font(.subheadline)
+      .font(.ui(.subheadline))
       .padding(.horizontal, 12)
       .padding(.vertical, 10)
       .frame(minHeight: 44)

@@ -11,11 +11,11 @@ struct ToolCard: View {
   var body: some View {
     VStack(spacing: 0) {
       ForEach(tools) { tool in
-        if tool.id != tools.first?.id { Divider().overlay(Theme.border).padding(.leading, 42) }
+        if tool.id != tools.first?.id { Theme.borderSubtle.frame(height: 1).padding(.leading, 42) }
         ToolRow(tool: tool, isOver: isOver, folder: folder) { open(tool.id) }
       }
     }
-    .card()
+    .card(radius: Theme.panelRadius)
   }
 }
 
@@ -37,14 +37,14 @@ private struct ToolRow: View {
         Image(systemName: label.icon).iconColumn(20).foregroundStyle(Theme.secondary)
         VStack(alignment: .leading, spacing: 2) {
           title(label)
-          if let mark = tool.mark { Text(mark).font(.caption).foregroundStyle(Theme.tertiary) }
+          if let mark = tool.mark { Text(mark).font(.ui(.caption)).foregroundStyle(Theme.tertiary) }
           if size.isAccessibilitySize { facts(fact) }
         }
         .frame(maxWidth: .infinity, alignment: .leading)
         if !size.isAccessibilitySize { facts(fact).layoutPriority(1) }
         state
       }
-      .font(.subheadline)
+      .font(.ui(.subheadline))
       .padding(.horizontal, 12)
       .padding(.vertical, 11)
       .frame(minHeight: 44)
@@ -62,11 +62,11 @@ private struct ToolRow: View {
   private func title(_ label: ToolLabel) -> some View {
     HStack(alignment: .firstTextBaseline, spacing: 6) {
       if let verb = label.verb(call) {
-        Text(verb).fontWeight(.medium).foregroundStyle(Theme.foreground).shimmer(isRunning).layoutPriority(1)
+        Text(verb).font(.ui(.subheadline, .medium)).foregroundStyle(Theme.foreground).shimmer(isRunning).layoutPriority(1)
       }
       if !label.object.isEmpty {
         Text(label.object)
-          .font(label.isCode ? .footnote.monospaced() : .subheadline)
+          .font(label.isCode ? .code(.footnote) : .ui(.subheadline))
           .foregroundStyle(label.words == nil ? Theme.foreground : Theme.secondary)
           .truncationMode(label.icon == "doc.text" || label.icon == "pencil" ? .head : .tail)
       }
@@ -84,7 +84,7 @@ private struct ToolRow: View {
         Text(fact.text).foregroundStyle(fact.tone == .neutral ? Theme.tertiary : fact.tone.color)
       }
     }
-    .font(.footnote)
+    .font(.ui(.footnote))
     .monospacedDigit()
     .lineLimit(1)
   }
@@ -93,11 +93,11 @@ private struct ToolRow: View {
     if isRunning {
       Spinner()
     } else if call.isFailed {
-      Image(systemName: "xmark").font(.footnote.weight(.medium)).foregroundStyle(Theme.danger)
+      Image(systemName: "xmark").font(.ui(.footnote, .medium)).foregroundStyle(Theme.danger)
     } else if call.isRunning {
-      Image(systemName: "minus").font(.footnote).foregroundStyle(Theme.tertiary)
+      Image(systemName: "minus").font(.ui(.footnote)).foregroundStyle(Theme.tertiary)
     } else {
-      Image(systemName: "checkmark").font(.footnote.weight(.medium)).foregroundStyle(Theme.success)
+      Image(systemName: "checkmark").font(.ui(.footnote, .medium)).foregroundStyle(Theme.success)
     }
   }
 

@@ -62,7 +62,7 @@ struct McpFieldView: View {
         control
       }
       if let about = field.description, !about.isEmpty {
-        Text(PlainText.visible(about)).font(.footnote).foregroundStyle(Theme.secondary)
+        Text(PlainText.visible(about)).font(.ui(.footnote)).foregroundStyle(Theme.secondary)
       }
       if let error { ProblemLine(text: error) }
     }
@@ -70,8 +70,8 @@ struct McpFieldView: View {
 
   private var title: some View {
     HStack(alignment: .firstTextBaseline, spacing: 6) {
-      Text(PlainText.oneLine(field.title)).font(.subheadline.weight(.medium))
-      if field.required { Text("needed").font(.caption).foregroundStyle(Theme.warning) }
+      Text(PlainText.oneLine(field.title)).font(.ui(.subheadline, .medium))
+      if field.required { Text("needed").font(.ui(.caption)).foregroundStyle(Theme.warning) }
     }
     .accessibilityElement(children: .combine)
   }
@@ -113,7 +113,7 @@ struct McpFieldView: View {
         )
         .labelsHidden()
         Spacer()
-        Button("Clear") { value.date = nil }.font(.footnote)
+        Button("Clear") { value.date = nil }.font(.ui(.footnote))
       } else {
         Button(isTimed ? "Pick a date and time" : "Pick a date") { value.date = .now }
           .buttonStyle(.portato(.secondary))

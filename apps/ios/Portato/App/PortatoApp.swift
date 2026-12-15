@@ -9,6 +9,8 @@ struct PortatoApp: App {
     @State private var portato = Portato()
   #endif
 
+  init() { BarFonts.set() }
+
   var body: some Scene {
     WindowGroup {
       RootView().environment(portato)

@@ -81,9 +81,9 @@ struct TranscriptView: View {
       isAtEnd = true
       withAnimation(Motion.pick(Motion.smooth, reduce: reduce)) { position.scrollTo(edge: .bottom) }
     } label: {
-      Image(systemName: "arrow.down").font(.body.weight(.medium)).frame(width: 44, height: 44)
+      Image(systemName: "arrow.down").font(.ui(.body, .medium)).frame(width: 44, height: 44)
         .overlay(alignment: .topTrailing) {
-          if hasNews { Circle().fill(Theme.info).frame(width: 9, height: 9).offset(x: -4, y: 4) }
+          if hasNews { Circle().fill(Theme.accentStrong).frame(width: 9, height: 9).offset(x: -4, y: 4) }
         }
         .contentShape(.circle)
     }

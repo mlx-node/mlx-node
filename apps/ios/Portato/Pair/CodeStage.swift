@@ -32,7 +32,7 @@ struct CodeStage: View {
   var body: some View {
     ScrollView {
       VStack(alignment: .leading, spacing: 20) {
-        Text("Enter the codes from \(name)").font(.title3.weight(.semibold)).accessibilityAddTraits(.isHeader)
+        Text("Enter the codes from \(name)").font(.display(.title3)).accessibilityAddTraits(.isHeader)
         CodeCells(
           label: "Verification code", groups: [4, 4], separator: "-", text: $code, problem: codeProblem,
           isFocused: focus == .code, note: "The verification code proves that this is your computer."
@@ -138,7 +138,7 @@ private struct CodeCells: View {
 
   var body: some View {
     VStack(alignment: .leading, spacing: 8) {
-      Text(label).font(.subheadline.weight(.medium)).accessibilityHidden(true)
+      Text(label).font(.ui(.subheadline, .medium)).accessibilityHidden(true)
       ZStack {
         TextField("", text: $text)
           .textInputAutocapitalization(.characters)
@@ -153,7 +153,7 @@ private struct CodeCells: View {
       if let problem {
         ProblemLine(text: problem)
       } else if let note {
-        Text(note).font(.footnote).foregroundStyle(Theme.secondary)
+        Text(note).font(.ui(.footnote)).foregroundStyle(Theme.secondary)
       }
     }
     .dynamicTypeSize(...DynamicTypeSize.accessibility2)
@@ -176,7 +176,7 @@ private struct CodeCells: View {
 
   private func cell(_ character: String, isNext: Bool) -> some View {
     Text(character)
-      .font(.title3.weight(.medium).monospaced())
+      .font(.code(.title3, .medium))
       .minimumScaleFactor(0.6)
       .frame(maxWidth: .infinity, minHeight: 48)
       .background(Theme.muted, in: .rect(cornerRadius: 10, style: .continuous))
@@ -195,7 +195,7 @@ private struct PinTime: View {
     TimelineView(.periodic(from: .now, by: 1)) { context in
       let left = max(0, Int(until.timeIntervalSince(context.date).rounded()))
       Text(left > 0 ? "The PIN expires in \(Formats.clock(seconds: left))" : "The PIN expired.")
-        .font(.footnote).monospacedDigit()
+        .font(.ui(.footnote)).monospacedDigit()
         .foregroundStyle(left <= 20 ? Theme.warning : Theme.secondary)
     }
   }

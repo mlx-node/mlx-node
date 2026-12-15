@@ -45,7 +45,7 @@ struct ConversationList: View {
             Section {
               ForEach(group.items) { row($0) }
             } header: {
-              Text(group.title).font(.footnote.weight(.medium))
+              Text(group.title).font(.ui(.footnote, .medium))
                 .foregroundStyle(group.isWaiting ? Theme.warning : Theme.tertiary)
             }
           }
@@ -89,7 +89,7 @@ struct ConversationList: View {
     .plainRow()
     .swipeActions(edge: .trailing, allowsFullSwipe: false) {
       Button("Delete", systemImage: "trash") { edit.deleting = conversation }.tint(Theme.danger)
-      Button("Rename", systemImage: "pencil") { edit.rename(conversation) }.tint(Theme.info)
+      Button("Rename", systemImage: "pencil") { edit.rename(conversation) }.tint(Theme.accent)
     }
     .contextMenu {
       Button("Rename", systemImage: "pencil") { edit.rename(conversation) }

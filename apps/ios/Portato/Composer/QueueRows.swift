@@ -22,7 +22,7 @@ struct QueueRows: View {
               failed(error.message)
             }
           }
-          .fontWeight(.medium)
+          .font(.ui(.footnote, .medium))
           .buttonStyle(.plain)
           .frame(minHeight: 44)
         }
@@ -34,8 +34,8 @@ struct QueueRows: View {
         row(item)
       }
     }
-    .font(.footnote)
-    .card(radius: 18)
+    .font(.ui(.footnote))
+    .card(radius: Theme.panelRadius)
     .accessibilityElement(children: .contain)
     .accessibilityLabel("Queued messages")
   }

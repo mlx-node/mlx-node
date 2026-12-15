@@ -26,14 +26,14 @@ struct DiffView: View {
   var body: some View {
     VStack(alignment: .leading, spacing: 8) {
       HStack(alignment: .firstTextBaseline, spacing: 8) {
-        Text(PlainText.visible(edit.path)).font(.footnote.monospaced()).textSelection(.enabled)
+        Text(PlainText.visible(edit.path)).font(.code(.footnote)).textSelection(.enabled)
         Spacer(minLength: 8)
         if edit.isNew { Text("New file").foregroundStyle(Theme.tertiary) }
         if edit.added > 0 { Text("+\(edit.added)").foregroundStyle(Theme.success) }
         if edit.removed > 0 { Text("−\(edit.removed)").foregroundStyle(Theme.danger) }
       }
-      .font(.footnote)
-      if let status { Text(status).font(.footnote).foregroundStyle(Theme.warning) }
+      .font(.ui(.footnote))
+      if let status { Text(status).font(.ui(.footnote)).foregroundStyle(Theme.warning) }
       if !lines.isEmpty {
         ScrollView(.horizontal) {
           VStack(alignment: .leading, spacing: 0) { ForEach(lines) { row($0) } }
@@ -46,7 +46,7 @@ struct DiffView: View {
       }
       if edit.cut > 0 {
         Text(edit.cut == 1 ? "1 more changed line is not shown" : "\(edit.cut) more changed lines are not shown")
-          .font(.footnote).foregroundStyle(Theme.tertiary)
+          .font(.ui(.footnote)).foregroundStyle(Theme.tertiary)
       }
     }
   }
@@ -64,7 +64,7 @@ struct DiffView: View {
         Spacer(minLength: 12)
       }
     }
-    .font(.caption.monospaced())
+    .font(.code(.caption))
     .padding(.vertical, 3)
     .frame(maxWidth: .infinity, alignment: .leading)
     .background { Rectangle().fill(fill(line.kind)) }

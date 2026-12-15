@@ -17,7 +17,7 @@ struct PlanAskCard: View {
       Button {
         isOpen = true
       } label: {
-        Image(systemName: "arrow.up.left.and.arrow.down.right").font(.footnote).foregroundStyle(Theme.secondary)
+        Image(systemName: "arrow.up.left.and.arrow.down.right").font(.ui(.footnote)).foregroundStyle(Theme.secondary)
           .frame(width: 44, height: 28).contentShape(.rect)
       }
       .buttonStyle(.plain)
@@ -74,7 +74,7 @@ struct PlanAskCard: View {
     if plan.allSatisfy(\.isWhitespace) {
       AskNote("The agent sent no plan text.")
     } else {
-      MarkdownView(blocks: document.blocks, font: .subheadline, spacing: 10)
+      MarkdownView(blocks: document.blocks, font: .ui(.subheadline), spacing: 10)
     }
   }
 

@@ -108,7 +108,7 @@ struct NewConversationView: View {
       Image("Mascot").resizable().scaledToFit().frame(width: 64, height: 64)
         .clipShape(.rect(cornerRadius: 15, style: .continuous))
         .accessibilityHidden(true)
-      Text("What do you want to know?").font(.title3.weight(.semibold)).multilineTextAlignment(.center)
+      Text("What do you want to know?").font(.display(.title3)).multilineTextAlignment(.center)
     }
     .frame(maxWidth: .infinity)
   }
@@ -121,7 +121,7 @@ struct NewConversationView: View {
       Text(
         "The agent reads files, edits them and runs commands on \(session.host.name). \(startNote)"
       )
-      .font(.footnote).foregroundStyle(Theme.secondary)
+      .font(.ui(.footnote)).foregroundStyle(Theme.secondary)
     }
   }
 
@@ -145,17 +145,14 @@ struct NewConversationView: View {
         takesImages: model?.takesImages ?? false, isPlanning: false, isBusy: false, blocked: blocked, send: send,
         stop: {}
       ) {
-        PillButton(text: pickedId == nil ? "Model" : host.modelName(pickedId)) { isModelOpen = true }
-          .accessibilityLabel("Model: \(host.modelName(pickedId))")
+        ModelPill(
+          name: pickedId == nil ? "Model" : host.modelName(pickedId), modelId: pickedId, level: model?.level(thinking)
+        ) { isModelOpen = true }
         if mode == .work, place != .none {
           PillButton(text: shownMode.name, icon: shownMode.icon, tone: shownMode.tone, chevron: false) {
             isModeOpen = true
           }
           .accessibilityLabel("Permission mode: \(shownMode.name)")
-        }
-        if draft.plan != true, let level = model?.level(thinking) {
-          PillButton(text: level.name, icon: "brain", chevron: false) { isModelOpen = true }
-            .accessibilityLabel("Thinking: \(level.name)")
         }
       }
     }
@@ -223,8 +220,8 @@ struct EngineOffCard: View {
   private func card(_ title: String, _ text: String, canStart: Bool) -> some View {
     VStack(alignment: .leading, spacing: 12) {
       VStack(alignment: .leading, spacing: 2) {
-        Text(title).font(.body.weight(.medium))
-        Text(text).font(.subheadline).foregroundStyle(Theme.secondary)
+        Text(title).font(.ui(.body, .medium))
+        Text(text).font(.ui(.subheadline)).foregroundStyle(Theme.secondary)
       }
       if let problem { ProblemLine(text: problem) }
       if canStart {

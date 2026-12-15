@@ -15,18 +15,18 @@ struct PlaceCard: View {
       VStack(spacing: 0) {
         Button(action: browse) {
           HStack(spacing: 12) {
-            Image(systemName: "folder").font(.subheadline).iconColumn(22).foregroundStyle(Theme.secondary)
+            Image(systemName: "folder").font(.ui(.subheadline)).iconColumn(22).foregroundStyle(Theme.secondary)
             VStack(alignment: .leading, spacing: 2) {
-              Text("Folder").font(.footnote).foregroundStyle(Theme.secondary)
-              Text(title).font(.body.weight(.medium)).lineLimit(size.isAccessibilitySize ? 3 : 1)
+              Text("Folder").font(.ui(.footnote)).foregroundStyle(Theme.secondary)
+              Text(title).font(.ui(.body, .medium)).lineLimit(size.isAccessibilitySize ? 3 : 1)
                 .multilineTextAlignment(.leading)
               if let path = place.path {
-                Text(PlainText.oneLine(path)).font(.footnote).foregroundStyle(Theme.tertiary)
+                Text(PlainText.oneLine(path)).font(.ui(.footnote)).foregroundStyle(Theme.tertiary)
                   .lineLimit(1).truncationMode(.head)
               }
             }
             Spacer(minLength: 0)
-            if !size.isAccessibilitySize { Text("Choose").font(.subheadline).foregroundStyle(Theme.info) }
+            if !size.isAccessibilitySize { Text("Choose").font(.ui(.subheadline, .medium)).foregroundStyle(Theme.secondary) }
           }
           .padding(.horizontal, 12)
           .padding(.vertical, 14)
@@ -41,7 +41,7 @@ struct PlaceCard: View {
       }
       .card()
       if !recent.isEmpty {
-        CardHeading(title: "Recent folders").padding(.top, 8)
+        GroupLabel(title: "Recent folders").padding(.top, 8)
         VStack(spacing: 0) {
           ForEach(recent, id: \.self) { path in
             if path != recent.first { Divider().overlay(Theme.border) }

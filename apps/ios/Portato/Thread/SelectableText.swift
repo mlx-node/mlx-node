@@ -26,7 +26,7 @@ private struct SelectableText: UIViewRepresentable {
     let view = UITextView()
     view.isEditable = false
     view.backgroundColor = .clear
-    view.font = .preferredFont(forTextStyle: .body)
+    view.font = UIFontMetrics(forTextStyle: .body).scaledFont(for: UIFont(name: "Inter-Regular", size: 16) ?? .systemFont(ofSize: 16))
     view.adjustsFontForContentSizeCategory = true
     view.textContainerInset = UIEdgeInsets(top: 12, left: 15, bottom: 32, right: 15)
     return view

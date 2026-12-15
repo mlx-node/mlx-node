@@ -44,7 +44,7 @@ private struct LinkBanner: View {
               AsyncButton(action: { await session.retry() }) { Text("Try again") }.bannerButton()
               TimelineView(.periodic(from: .now, by: 1)) { context in
                 Text("in \(max(0, Int(retryAt.timeIntervalSince(context.date).rounded(.up)))) s")
-                  .font(.caption).monospacedDigit().foregroundStyle(Theme.tertiary)
+                  .font(.ui(.caption)).monospacedDigit().foregroundStyle(Theme.tertiary)
               }
               .accessibilityLabel("Trying again by itself soon")
             }
@@ -75,12 +75,12 @@ private struct LinkBanner: View {
       Spacer(minLength: 0)
       end()
     }
-    .font(.footnote)
+    .font(.ui(.footnote))
     .padding(.horizontal, 14)
     .padding(.vertical, 8)
     .frame(minHeight: 44)
-    .background(tone.fill, in: .rect(cornerRadius: 14, style: .continuous))
-    .background(Theme.background, in: .rect(cornerRadius: 14, style: .continuous))
+    .background(tone.fill, in: .rect(cornerRadius: Theme.panelRadius, style: .continuous))
+    .background(Theme.background, in: .rect(cornerRadius: Theme.panelRadius, style: .continuous))
     .padding(.horizontal, 16)
     .padding(.vertical, 4)
     .readableWidth()
@@ -91,7 +91,7 @@ private struct LinkBanner: View {
 
 extension View {
   fileprivate func bannerButton() -> some View {
-    font(.footnote.weight(.medium)).foregroundStyle(Theme.foreground).buttonStyle(.plain)
+    font(.ui(.footnote, .medium)).foregroundStyle(Theme.foreground).buttonStyle(.plain)
       .frame(minHeight: 28).contentShape(.rect)
   }
 

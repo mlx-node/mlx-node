@@ -27,8 +27,37 @@ public struct EngineLive: Sendable, Equatable {
     public var decodeMs: Double?
   }
 
+  /// Milliseconds that all lanes together spent in each phase since the engine started. They only go up.
+  public struct Work: Sendable, Equatable {
+    public var loading: Double
+    public var waiting: Double
+    public var prepare: Double
+    public var prefill: Double
+    public var decode: Double
+    public var running: Double
+
+    init?(_ json: JSON) {
+      guard let decode = json.decode.double, let prefill = json.prefill.double else { return nil }
+      self.decode = decode
+      self.prefill = prefill
+      loading = json.loading.double ?? 0
+      waiting = json.waiting.double ?? 0
+      prepare = json.prepare.double ?? 0
+      running = json.running.double ?? 0
+    }
+
+    func isAfter(_ old: Work) -> Bool {
+      loading >= old.loading && waiting >= old.waiting && prepare >= old.prepare && prefill >= old.prefill
+        && decode >= old.decode && running >= old.running
+    }
+  }
+
   public var status: Status
   public var at: Date
+  public var pid: Int?
+  /// When the engine wrote these numbers.
+  public var wroteAt: Date?
+  public var work: Work?
   public var startedAt: Date?
   public var version: String?
   public var gpuName: String?
@@ -37,6 +66,8 @@ public struct EngineLive: Sendable, Equatable {
   public var memoryCache: Double
   /// The most memory the engine keeps for the GPU; 0 when unknown.
   public var memoryLimit: Double
+  /// All memory of the engine's process; 0 when unknown.
+  public var memoryProcess: Double
   /// Tokens per second; nil when nothing ran in the window.
   public var outputTps: Double?
   public var prefillTps: Double?
@@ -44,6 +75,7 @@ public struct EngineLive: Sendable, Equatable {
   public var turns: [Turn]
   public var loading: [HostState.Load]
   public var answersDone: Int
+  public var answersFailed: Int
   public var outputTokens: Int
   public var failure: String?
 
@@ -51,6 +83,9 @@ public struct EngineLive: Sendable, Equatable {
     status = json.status.string.flatMap(Status.init) ?? .stopped
     at = json.now.date ?? .now
     let process = json.processes.array.first { $0.status.string == "running" } ?? .null
+    pid = process.pid.int
+    wroteAt = process.ts.date
+    work = Work(process.work.ms)
     startedAt = process.startedAt.date
     version = process.version.string
     gpuName = process.gpuName.string
@@ -58,6 +93,7 @@ public struct EngineLive: Sendable, Equatable {
     memoryPeak = process.mem.peak.double ?? 0
     memoryCache = process.mem.cache.double ?? 0
     memoryLimit = process.mem.wiredLimit.double ?? 0
+    memoryProcess = process.mem.rss.double ?? 0
     outputTps = process.rates.outputTps.double
     prefillTps = process.rates.prefillTps.double
     models = process.models.array.map {
@@ -79,6 +115,7 @@ public struct EngineLive: Sendable, Equatable {
         progress: done.flatMap { done in steps.flatMap { $0 > 0 ? min(1, done / $0) : nil } })
     }
     answersDone = process.counters.ok.int ?? 0
+    answersFailed = process.counters.error.int ?? 0
     outputTokens = process.counters.outputTokens.int ?? 0
     failure = json.supervisor.failureReason.string
   }

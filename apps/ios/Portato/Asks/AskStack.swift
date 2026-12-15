@@ -30,7 +30,7 @@ struct AskStack: View {
           Image(systemName: receipt.tone == .success ? "checkmark" : "minus").accessibilityHidden(true)
           Text(receipt.text)
         }
-        .font(.footnote.weight(.medium))
+        .font(.ui(.footnote, .medium))
         .foregroundStyle(receipt.tone == .success ? Theme.success : Theme.secondary)
         .padding(.horizontal, 12)
         .padding(.vertical, 7)

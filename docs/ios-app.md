@@ -54,6 +54,35 @@ The token and the relay key are in the Keychain, for this device only.
   starts it in Ask, whatever the default in its Settings is.
 - A login card can be answered on the host only. The password never leaves it.
 
+## Design
+
+The app has the desktop app's design system. The values are copies, so change both sides together.
+
+| On the phone                                         | Comes from (`packages/dashboard/ui/src`)                |
+| ---------------------------------------------------- | ------------------------------------------------------- |
+| `Design/Theme.swift`: colors, tones, series, corners | `components/arc/foundation.css`, `styles/tokens.css`    |
+| `Design/Type.swift`: Inter, Geist, Geist Mono        | the same files; the fonts are the same npm packages     |
+| `Design/ModelMark.swift`, `Assets.xcassets/Models`   | `components/arc-x/model-badge/model-logos.tsx`          |
+| `EngineHistory` in PortatoKit                        | `stackPoints` and `engineState` in `lib/engine-view.ts` |
+| `Engine/EngineCharts.swift`                          | the charts of the Engine page                           |
+
+- Views take a color from `Theme` or `Tone` and a font from `.ui`, `.display` or `.code`, never a raw one. Each font
+  follows Dynamic Type.
+- A hue means a state, a phase or a series. A progress bar, a link and a button have none.
+- Decode, prefill, other and waiting have the same color on every chart and badge.
+- A speed of nil means that nothing ran. The chart leaves a gap there and never draws a zero.
+- The color of a model comes from the order in which this phone first saw the models. The desktop keeps its own order,
+  so the same model can have another color there.
+- Muted text is darker than on the desktop in light mode, to keep 4.5:1 on a gray surface.
+- The system parts stay: SF Symbols, the tab bar, sheets, menus and Liquid Glass.
+
+The font files in `apps/ios/Portato/Fonts` come from the npm packages. Make them again after an update of a package:
+
+```bash
+uv run --with fonttools --with brotli python apps/ios/scripts/make-fonts.py \
+  node_modules/@fontsource-variable apps/ios/Portato/Fonts
+```
+
 ## Build and try it
 
 Open `apps/ios/Portato.xcodeproj` in Xcode 27, or use the command line:

@@ -57,10 +57,10 @@ struct PermissionCard: View {
     if let reason = request.reason(ask.mode, folder: ask.folder, temp: ask.temp) {
       HStack(alignment: .firstTextBaseline, spacing: 8) {
         Image(systemName: ask.mode == .bypass ? "shield.slash" : "checkmark.shield")
-          .foregroundStyle(ask.mode == .bypass ? Theme.danger : Theme.info).accessibilityHidden(true)
+          .foregroundStyle(ask.mode == .bypass ? Theme.danger : Theme.secondary).accessibilityHidden(true)
         Text(reason)
       }
-      .font(.footnote)
+      .font(.ui(.footnote))
     }
     ForEach(request.warnings, id: \.self) { ProblemLine(text: $0, tone: .warning) }
     ForEach(request.notes(ask.mode, ofRun: ask.interaction.fromRun != nil), id: \.self) { AskNote($0) }
@@ -82,7 +82,7 @@ struct PermissionCard: View {
     AskButtons {
       if let deny = request.deny {
         AsyncButton(deny.label) { _ = await ask.send(.option(deny.option.id), "Denied", .neutral) }
-          .buttonStyle(.portato(.danger))
+          .buttonStyle(.portato(.secondary))
       }
       if let once = request.once {
         AsyncButton(once.label) { await allow(once, "Allowed once") }.buttonStyle(.portato())
@@ -138,7 +138,7 @@ struct PermissionCard: View {
   @ViewBuilder private var neverStep: some View {
     let short = request.neverShort ?? ""
     let exact = request.neverExact ?? short
-    Text("Never allow, in this folder, commands that start with:").font(.subheadline)
+    Text("Never allow, in this folder, commands that start with:").font(.ui(.subheadline))
     VStack(spacing: 0) {
       ChoiceRow(title: PlainText.oneLine(short), isPicked: !isExact) { isExact = false }
       if exact != short {

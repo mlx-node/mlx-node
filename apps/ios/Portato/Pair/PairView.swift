@@ -124,14 +124,14 @@ struct PairStart: View {
         .clipShape(.rect(cornerRadius: 22, style: .continuous))
         .accessibilityHidden(true)
         .padding(.bottom, 4)
-      Text("Connect to your computer").font(.title2.weight(.semibold)).accessibilityAddTraits(.isHeader)
+      Text("Connect to your computer").font(.display(.title2)).accessibilityAddTraits(.isHeader)
       Text(
         """
         Portato on this device uses the models on your own Mac or Spark. Pair them once, then chat, approve work and \
         watch the engine from here.
         """
       )
-      .font(.body).foregroundStyle(Theme.secondary)
+      .font(.ui(.body)).foregroundStyle(Theme.secondary)
     }
   }
 }

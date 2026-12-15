@@ -12,10 +12,12 @@ nonisolated enum MarkdownInline {
     guard var out = try? AttributedString(markdown: text, options: options) else { return AttributedString(text) }
     for run in out.runs {
       if let link = run.link, !opens(link) { out[run.range].link = nil }
+      if run.link.map(opens) == true { out[run.range].underlineStyle = .single }
       // A picture's address is never loaded. It is a link, or only its words.
       if let image = run.imageURL, opens(image) { out[run.range].link = image }
       if run.inlinePresentationIntent?.contains(.code) == true {
         out[run.range].swiftUI.backgroundColor = Theme.muted
+        out[run.range].swiftUI.font = .code(.subheadline)
       }
     }
     return out
