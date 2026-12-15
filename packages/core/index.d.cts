@@ -7386,7 +7386,7 @@ export interface Qwen4ExpResidencyInfo {
    */
   draftOneRowCycles: number;
   /**
-   * Decode steps since load that ran the rows of 2-4 scheduled turns in
+   * Decode steps since load that ran the rows of 2..=8 scheduled turns in
    * one pass (the lane step); a turn decoding alone adds none.
    */
   laneSteps: number;
