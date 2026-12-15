@@ -25,6 +25,14 @@ const char* kSwigluStackedBody =
 #include "metal/common/swiglu_stacked.metal.inc"
     ;
 
+const char* kAddScaledBiasRmsNormBody =
+#include "metal/common/add_scaled_bias_rmsnorm.metal.inc"
+    ;
+
+const char* kStackedGateBiasBody =
+#include "metal/common/stacked_gate_bias.metal.inc"
+    ;
+
 bool metal_gpu_active() {
   return mlx::core::metal::is_available() &&
       mlx::core::default_device().type == mlx::core::Device::gpu;
@@ -142,6 +150,40 @@ mlx::core::fast::CustomKernelFunction& swiglu_stacked_kernel() {
         {"gate_up", "inter", "rows"},
         {"out"},
         kSwigluStackedBody,
+        "",
+        /*ensure_row_contiguous=*/true,
+        /*atomic_outputs=*/false);
+  }
+  return kernel.value();
+}
+
+mlx::core::fast::CustomKernelFunction& add_scaled_bias_rmsnorm_kernel() {
+  static std::mutex mtx;
+  static std::optional<mlx::core::fast::CustomKernelFunction> kernel;
+  std::lock_guard<std::mutex> lock(mtx);
+  if (!kernel.has_value()) {
+    kernel = mlx::core::fast::metal_kernel(
+        "mlx_node_add_scaled_bias_rmsnorm",
+        {"x", "delta", "bias", "w", "eps", "res_scale"},
+        {"h_out", "normed"},
+        kAddScaledBiasRmsNormBody,
+        "",
+        /*ensure_row_contiguous=*/true,
+        /*atomic_outputs=*/false);
+  }
+  return kernel.value();
+}
+
+mlx::core::fast::CustomKernelFunction& stacked_gate_bias_kernel() {
+  static std::mutex mtx;
+  static std::optional<mlx::core::fast::CustomKernelFunction> kernel;
+  std::lock_guard<std::mutex> lock(mtx);
+  if (!kernel.has_value()) {
+    kernel = mlx::core::fast::metal_kernel(
+        "mlx_node_stacked_gate_bias",
+        {"stacked", "bias", "inter", "rows"},
+        {"out"},
+        kStackedGateBiasBody,
         "",
         /*ensure_row_contiguous=*/true,
         /*atomic_outputs=*/false);
@@ -510,6 +552,83 @@ std::optional<mlx::core::array> swiglu_from_stacked_metal(
       {{"T", dt}}, std::nullopt, false, default_stream(Device::gpu));
   return std::move(outs[0]);
 }
+
+std::optional<std::pair<mlx::core::array, mlx::core::array>>
+fused_add_scaled_bias_rmsnorm_metal(const mlx::core::array& x,
+                                    const mlx::core::array& delta,
+                                    const mlx::core::array* bias_opt,
+                                    const mlx::core::array& w,
+                                    float eps_f32,
+                                    float res_scale,
+                                    int rows,
+                                    int axis) {
+  using namespace mlx::core;
+  if (!metal_gpu_active()) {
+    return std::nullopt;
+  }
+  const auto dt = x.dtype();
+  if (!is_supported_float_dtype(dt) || rows < 1 || rows > 4096 || axis < 1) {
+    return std::nullopt;
+  }
+  const bool has_bias = bias_opt != nullptr;
+  const bool has_scale = (res_scale != 1.0f);
+  array bias_in = has_bias ? *bias_opt : zeros({1}, dt);
+  constexpr int n_reads = 4;
+  const int lsize = axis <= 4096
+      ? ((axis + n_reads - 1) / n_reads + 31) / 32 * 32
+      : 1024;
+  auto outs = add_scaled_bias_rmsnorm_kernel()(
+      {x, delta, bias_in, w, array(eps_f32, float32), array(res_scale, float32)},
+      {x.shape(), x.shape()}, {dt, dt},
+      {lsize, rows, 1}, {lsize, 1, 1},
+      {{"T", dt}, {"AXIS", axis}, {"HAS_BIAS", has_bias}, {"HAS_SCALE", has_scale}},
+      std::nullopt, false, default_stream(Device::gpu));
+  return std::make_pair(std::move(outs[0]), std::move(outs[1]));
+}
+
+std::optional<mlx::core::array> stacked_gate_bias_metal(
+    const mlx::core::array& stacked,
+    const mlx::core::array* bias_opt,
+    bool is_swiglu) {
+  using namespace mlx::core;
+  if (!metal_gpu_active()) {
+    return std::nullopt;
+  }
+  const auto dt = stacked.dtype();
+  if (!is_supported_float_dtype(dt) || stacked.ndim() < 1 || stacked.size() == 0) {
+    return std::nullopt;
+  }
+  const int64_t last_dim = stacked.shape(-1);
+  if (last_dim < 2 || (last_dim % 2) != 0) {
+    return std::nullopt;
+  }
+  const bool has_bias = bias_opt != nullptr;
+  if (has_bias &&
+      (bias_opt->ndim() != 1 || bias_opt->shape(0) != last_dim ||
+       bias_opt->dtype() != dt)) {
+    return std::nullopt;
+  }
+  const int64_t inter64 = last_dim / 2;
+  const uint64_t rows64 = stacked.size() / static_cast<size_t>(last_dim);
+  if (inter64 > 65535 * 256 || rows64 < 1 ||
+      rows64 > static_cast<uint64_t>(INT32_MAX)) {
+    return std::nullopt;
+  }
+  Shape out_shape = stacked.shape();
+  out_shape.back() = static_cast<ShapeElem>(inter64);
+  const int inter = static_cast<int>(inter64);
+  const int rows_grid = static_cast<int>(std::min<uint64_t>(rows64, 65535));
+  const int tg_x = std::min(256, inter);
+  const int tg_y = tg_x < 256 ? std::min(rows_grid, 256 / tg_x) : 1;
+  array bias_in = has_bias ? *bias_opt : zeros({1}, dt);
+  auto outs = stacked_gate_bias_kernel()(
+      {stacked, bias_in, array(inter, int32),
+       array(static_cast<uint32_t>(rows64), uint32)},
+      {std::move(out_shape)}, {dt}, {inter, rows_grid, 1}, {tg_x, tg_y, 1},
+      {{"T", dt}, {"IS_SWIGLU", is_swiglu}, {"HAS_BIAS", has_bias}},
+      std::nullopt, false, default_stream(Device::gpu));
+  return std::move(outs[0]);
+}
 #else
 std::optional<std::pair<mlx::core::array, mlx::core::array>>
 fused_add_rmsnorm_metal(const mlx::core::array&,
@@ -575,6 +694,25 @@ causal_im2col_metal(const mlx::core::array&,
 
 std::optional<mlx::core::array> swiglu_from_stacked_metal(
     const mlx::core::array&) {
+  return std::nullopt;
+}
+
+std::optional<std::pair<mlx::core::array, mlx::core::array>>
+fused_add_scaled_bias_rmsnorm_metal(const mlx::core::array&,
+                                    const mlx::core::array&,
+                                    const mlx::core::array*,
+                                    const mlx::core::array&,
+                                    float,
+                                    float,
+                                    int,
+                                    int) {
+  return std::nullopt;
+}
+
+std::optional<mlx::core::array> stacked_gate_bias_metal(
+    const mlx::core::array&,
+    const mlx::core::array*,
+    bool) {
   return std::nullopt;
 }
 #endif

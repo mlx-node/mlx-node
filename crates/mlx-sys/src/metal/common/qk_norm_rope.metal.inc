@@ -19,9 +19,9 @@
 //   heads_q, heads_k, tokens : const constant int32_t&
 //   q_out, k_out : device T*       [B, HQ, T, D] / [B, HK, T, D] row-major
 //
-// Template: T (bfloat16_t / half / float), D (head dim, D % 128 == 0, one
-// thread per 4 elements), ROT (rotated dims, even, <= D).
-// Grid: (D / 4, B * (HQ + HK) * T, 1); threadgroup (D / 4, 1, 1).
+// Template: T (bfloat16_t / half / float), D (head dim, D % 32 == 0, one
+// thread per 4 elements, padded to a multiple of 32 threads), ROT (rotated dims, even, <= D).
+// Grid: (lsize, B * (HQ + HK) * T, 1); threadgroup (lsize, 1, 1).
 R"(
   {
     constexpr int N_READS = 4;
@@ -49,7 +49,9 @@ R"(
     device T* out = is_q
         ? q_out + (size_t(b) * HQ + hh) * size_t(TOK) * D + size_t(t) * D
         : k_out + (size_t(b) * HK + hh) * size_t(TOK) * D + size_t(t) * D;
-    x += lid * N_READS;
+    const uint base_d = lid * N_READS;
+    const bool active = base_d < uint(D);
+    x += base_d;
 
     threadgroup float local_inv_mean[1];
     threadgroup float local_sums[SIMD_SIZE];
@@ -58,9 +60,11 @@ R"(
     // rms_single_row, full-chunk branch (D % N_READS == 0).
     float acc = 0;
     float thread_x[N_READS];
-    for (int i = 0; i < N_READS; i++) {
-      thread_x[i] = x[i];
-      acc += thread_x[i] * thread_x[i];
+    if (active) {
+      for (int i = 0; i < N_READS; i++) {
+        thread_x[i] = x[i];
+        acc += thread_x[i] * thread_x[i];
+      }
     }
     acc = simd_sum(acc);
     if (sgid == 0) {
@@ -78,35 +82,39 @@ R"(
       }
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
-    for (int i = 0; i < N_READS; i++) {
-      const uint d = lid * N_READS + i;
-      normed[d] = w[d] * static_cast<T>(thread_x[i] * local_inv_mean[0]);
+    if (active) {
+      for (int i = 0; i < N_READS; i++) {
+        const uint d = base_d + i;
+        normed[d] = w[d] * static_cast<T>(thread_x[i] * local_inv_mean[0]);
+      }
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
 
     // rope_impl, forward, non-traditional: pair (p, p + HALF), p < HALF.
-    const float L = scale * static_cast<float>(uint(t) + offsets[b]);
-    for (int i = 0; i < N_READS; i++) {
-      const uint d = lid * N_READS + i;
-      T v = normed[d];
-      if (d < uint(ROT)) {
-        const uint p = d < uint(HALF) ? d : d - uint(HALF);
-        const float dd = static_cast<float>(p) / static_cast<float>(HALF);
-        const float inv_freq = metal::exp2(-dd * base);
-        const float theta = L * inv_freq;
-        const float costheta = metal::fast::cos(theta);
-        const float sintheta = metal::fast::sin(theta);
-        const float x1 = static_cast<float>(normed[p]);
-        const float x2 = static_cast<float>(normed[p + HALF]);
-        float r;
-        if (d < uint(HALF)) {
-          r = x1 * costheta - x2 * sintheta;
-        } else {
-          r = x1 * sintheta + x2 * costheta;
+    if (active) {
+      const float L = scale * static_cast<float>(uint(t) + offsets[b]);
+      for (int i = 0; i < N_READS; i++) {
+        const uint d = base_d + i;
+        T v = normed[d];
+        if (d < uint(ROT)) {
+          const uint p = d < uint(HALF) ? d : d - uint(HALF);
+          const float dd = static_cast<float>(p) / static_cast<float>(HALF);
+          const float inv_freq = metal::exp2(-dd * base);
+          const float theta = L * inv_freq;
+          const float costheta = metal::fast::cos(theta);
+          const float sintheta = metal::fast::sin(theta);
+          const float x1 = static_cast<float>(normed[p]);
+          const float x2 = static_cast<float>(normed[p + HALF]);
+          float r;
+          if (d < uint(HALF)) {
+            r = x1 * costheta - x2 * sintheta;
+          } else {
+            r = x1 * sintheta + x2 * costheta;
+          }
+          v = static_cast<T>(r);
         }
-        v = static_cast<T>(r);
+        out[d] = v;
       }
-      out[d] = v;
     }
   }
 )"

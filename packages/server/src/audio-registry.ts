@@ -1,22 +1,23 @@
-import type { Qwen3AsrResult, Qwen3AsrStreamOptions, Qwen3AsrTranscribeOptions } from '@mlx-node/core';
+import type { AsrCapabilities, AsrResult, AsrStreamOptions, AsrTranscribeOptions } from '@mlx-node/asr';
 import type { TtsModel } from '@mlx-node/tts';
 
 import type { PublicModelEntry } from './handler.js';
 
 export interface AsrStream {
-  feed(samples: Float32Array): Promise<Qwen3AsrResult | null | undefined>;
-  finish(): Promise<Qwen3AsrResult>;
+  feed(samples: Float32Array): Promise<AsrResult | null | undefined>;
+  finish(): Promise<AsrResult>;
   cancel(): void;
   dispose(): Promise<unknown>;
 }
 export interface AsrModel {
+  readonly capabilities?: AsrCapabilities;
   isModelThreadHealthy?(): boolean;
   modelThreadPanicReason?(): string | null;
   startTranscription(
     samples: Float32Array,
-    options?: Qwen3AsrTranscribeOptions,
-  ): { cancel(): void; result(): Promise<Qwen3AsrResult> };
-  createStream(options?: Qwen3AsrStreamOptions): Promise<AsrStream>;
+    options?: AsrTranscribeOptions,
+  ): { cancel(): void; result(): Promise<AsrResult> };
+  createStream?(options?: AsrStreamOptions): Promise<AsrStream>;
   dispose(): Promise<unknown>;
 }
 export type AudioModel = { kind: 'asr'; model: AsrModel } | { kind: 'tts'; model: TtsModel };
@@ -154,7 +155,9 @@ export class AudioRegistry {
       modality: 'audio',
       task: e.binding.model.kind,
       capabilities:
-        e.binding.model.kind === 'tts' ? ttsCapabilities(e.binding.model.model.capabilities) : asrCapabilities,
+        e.binding.model.kind === 'tts'
+          ? ttsCapabilities(e.binding.model.model.capabilities)
+          : formatAsrCapabilities(e.binding.model.model.capabilities),
     }));
   }
   acquire(
@@ -228,6 +231,25 @@ export const asrCapabilities = {
   input_formats: ['wav'],
   native_sample_rate: 16000,
 };
+export function formatAsrCapabilities(caps?: AsrCapabilities): Record<string, unknown> {
+  if (!caps) {
+    return {
+      ...asrCapabilities,
+      word_timestamps: false,
+    };
+  }
+  return {
+    family: caps.family,
+    variant: caps.variant,
+    transcription: true,
+    streaming: caps.streaming,
+    word_timestamps: caps.wordTimestamps,
+    input_formats: [...caps.inputFormats],
+    native_sample_rate: caps.sampleRate,
+    ...(caps.languages.length ? { languages: [...caps.languages] } : {}),
+    ...(caps.modes.length ? { modes: [...caps.modes] } : {}),
+  };
+}
 export function ttsCapabilities(c: TtsModel['capabilities']): Record<string, unknown> {
   return {
     family: c.family,

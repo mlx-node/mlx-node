@@ -50,6 +50,18 @@ causal_im2col_cuda(
     const mlx::core::array* history_opt,
     int32_t kernel,
     int32_t dilation);
+std::optional<std::pair<mlx::core::array, mlx::core::array>>
+fused_add_scaled_bias_rmsnorm_cuda(
+    const mlx::core::array& x,
+    const mlx::core::array& delta,
+    const mlx::core::array* bias_opt,
+    const mlx::core::array& w,
+    float eps_f32,
+    float res_scale);
+std::optional<mlx::core::array> stacked_gate_bias_cuda(
+    const mlx::core::array& stacked,
+    const mlx::core::array* bias_opt,
+    bool is_swiglu);
 #endif
 #ifdef MLX_NODE_METAL_ENABLED
 std::optional<std::pair<mlx::core::array, mlx::core::array>>
@@ -99,6 +111,20 @@ causal_im2col_metal(
     int32_t dilation);
 std::optional<mlx::core::array> swiglu_from_stacked_metal(
     const mlx::core::array& gate_up);
+std::optional<std::pair<mlx::core::array, mlx::core::array>>
+fused_add_scaled_bias_rmsnorm_metal(
+    const mlx::core::array& x,
+    const mlx::core::array& delta,
+    const mlx::core::array* bias_opt,
+    const mlx::core::array& w,
+    float eps_f32,
+    float res_scale,
+    int rows,
+    int axis);
+std::optional<mlx::core::array> stacked_gate_bias_metal(
+    const mlx::core::array& stacked,
+    const mlx::core::array* bias_opt,
+    bool is_swiglu);
 #endif
 }  // namespace mlx_node_internal
 
@@ -779,6 +805,146 @@ extern "C" bool mlx_fused_add_rmsnorm(mlx_array* x_handle,
   } catch (...) {
     std::cerr << "mlx_fused_add_rmsnorm error: unknown exception" << std::endl;
     return false;
+  }
+}
+
+extern "C" bool mlx_fused_add_scaled_bias_rmsnorm(
+    mlx_array* x_handle,
+    mlx_array* delta_handle,
+    mlx_array* bias_opt_handle,
+    mlx_array* w_handle,
+    float eps_f32,
+    float res_scale,
+    mlx_array** out_h,
+    mlx_array** out_normed) {
+  if (!x_handle || !delta_handle || !w_handle || !out_h || !out_normed) {
+    return false;
+  }
+  *out_h = nullptr;
+  *out_normed = nullptr;
+  try {
+    const auto& x = *reinterpret_cast<array*>(x_handle);
+    const auto& delta = *reinterpret_cast<array*>(delta_handle);
+    const array* bias_opt =
+        bias_opt_handle ? reinterpret_cast<const array*>(bias_opt_handle) : nullptr;
+    const auto& w = *reinterpret_cast<array*>(w_handle);
+    if (x.ndim() < 1 || delta.shape() != x.shape() || w.size() != x.shape(-1)) {
+      return false;
+    }
+    const auto dt = x.dtype();
+    if (delta.dtype() != dt || w.dtype() != dt) {
+      return false;
+    }
+    if (dt != mlx::core::bfloat16 && dt != mlx::core::float16 &&
+        dt != mlx::core::float32) {
+      return false;
+    }
+    if (bias_opt != nullptr &&
+        (bias_opt->ndim() != 1 || bias_opt->shape(0) != x.shape(-1) ||
+         bias_opt->dtype() != dt)) {
+      return false;
+    }
+    const int64_t axis64 = x.shape(-1);
+    if (axis64 < 1 || axis64 > INT32_MAX) {
+      return false;
+    }
+    const size_t total = x.size();
+    if (total == 0 || (total % static_cast<size_t>(axis64)) != 0) {
+      return false;
+    }
+    const size_t rows64 = total / static_cast<size_t>(axis64);
+    if (rows64 < 1 || rows64 > static_cast<size_t>(INT32_MAX)) {
+      return false;
+    }
+#ifdef MLX_NODE_CUDA_ENABLED
+    if (auto outs = mlx_node_internal::fused_add_scaled_bias_rmsnorm_cuda(
+            x, delta, bias_opt, w, eps_f32, res_scale)) {
+      *out_h = reinterpret_cast<mlx_array*>(new array(std::move(outs->first)));
+      *out_normed = reinterpret_cast<mlx_array*>(new array(std::move(outs->second)));
+      return true;
+    }
+    return false;
+#elif defined(MLX_NODE_METAL_ENABLED)
+    if (rows64 <= 4096) {
+      if (auto outs = mlx_node_internal::fused_add_scaled_bias_rmsnorm_metal(
+              x, delta, bias_opt, w, eps_f32, res_scale,
+              static_cast<int>(rows64), static_cast<int>(axis64))) {
+        *out_h = reinterpret_cast<mlx_array*>(new array(std::move(outs->first)));
+        *out_normed = reinterpret_cast<mlx_array*>(new array(std::move(outs->second)));
+        return true;
+      }
+    }
+    return false;
+#else
+    (void)eps_f32;
+    (void)res_scale;
+    return false;
+#endif
+  } catch (const std::exception& e) {
+    std::cerr << "mlx_fused_add_scaled_bias_rmsnorm error: " << e.what() << std::endl;
+    return false;
+  } catch (...) {
+    std::cerr << "mlx_fused_add_scaled_bias_rmsnorm error: unknown exception" << std::endl;
+    return false;
+  }
+}
+
+extern "C" mlx_array* mlx_stacked_gate_bias(
+    mlx_array* stacked_handle,
+    mlx_array* bias_opt_handle,
+    bool is_swiglu) {
+  if (!stacked_handle) {
+    return nullptr;
+  }
+  try {
+    const auto& stacked = *reinterpret_cast<array*>(stacked_handle);
+    const array* bias_opt =
+        bias_opt_handle ? reinterpret_cast<const array*>(bias_opt_handle) : nullptr;
+    if (stacked.ndim() < 1) {
+      return nullptr;
+    }
+    const int64_t last_dim = stacked.shape(-1);
+    if (last_dim < 2 || (last_dim % 2) != 0) {
+      return nullptr;
+    }
+    const int64_t inter = last_dim / 2;
+    if (stacked.size() == 0) {
+      Shape out_shape = stacked.shape();
+      out_shape.back() = static_cast<ShapeElem>(inter);
+      return reinterpret_cast<mlx_array*>(
+          new array(zeros(std::move(out_shape), stacked.dtype())));
+    }
+#ifdef MLX_NODE_CUDA_ENABLED
+    if (auto out = mlx_node_internal::stacked_gate_bias_cuda(
+            stacked, bias_opt, is_swiglu)) {
+      return reinterpret_cast<mlx_array*>(new array(std::move(*out)));
+    }
+#elif defined(MLX_NODE_METAL_ENABLED)
+    if (auto out = mlx_node_internal::stacked_gate_bias_metal(
+            stacked, bias_opt, is_swiglu)) {
+      return reinterpret_cast<mlx_array*>(new array(std::move(*out)));
+    }
+#endif
+    array x = bias_opt ? add(stacked, *bias_opt) : stacked;
+    Shape start_a(x.ndim(), 0);
+    Shape end_a = x.shape();
+    end_a.back() = static_cast<ShapeElem>(inter);
+    Shape start_b(x.ndim(), 0);
+    start_b.back() = static_cast<ShapeElem>(inter);
+    Shape end_b = x.shape();
+    auto a = slice(x, start_a, end_a);
+    auto b = slice(x, start_b, end_b);
+    if (is_swiglu) {
+      return reinterpret_cast<mlx_array*>(new array(qwen35_common::swiglu(a, b)));
+    }
+    static auto glu_fn = mlx::core::compile(sigmoid_mul_impl, /*shapeless=*/true);
+    return reinterpret_cast<mlx_array*>(new array(glu_fn({b, a})[0]));
+  } catch (const std::exception& e) {
+    std::cerr << "mlx_stacked_gate_bias error: " << e.what() << std::endl;
+    return nullptr;
+  } catch (...) {
+    std::cerr << "mlx_stacked_gate_bias error: unknown exception" << std::endl;
+    return nullptr;
   }
 }
 

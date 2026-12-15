@@ -51,6 +51,7 @@ export const CONVERT_DETECT: readonly ConvertDetectRow[] = [
   // dense-only quantization guard cannot be bypassed when -m is omitted.
   { rawModelTypes: ['internvl_chat', 'qianfan-ocr'], out: 'qianfan-ocr' },
   { rawModelTypes: ['qwen3_asr'] },
+  { rawModelTypes: ['cohere_asr_v2'] },
   { rawModelTypes: ['qwen3_tts'] },
   { rawModelTypes: ['qwen3_5_moe', 'qwen3_5'] },
   { rawModelTypes: ['gemma4', 'gemma4_text'], out: 'gemma4' },

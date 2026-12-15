@@ -189,6 +189,9 @@ export async function* ndjson(req: IncomingMessage, signal: AbortSignal, idleMs:
   }
 }
 
+const MULTI_VALUE_FIELDS = new Set(['timestamp_granularities[]', 'timestamp_granularities']);
+const MAX_MULTI_VALUE_ITEMS = 8;
+
 export async function uploadWav(
   req: IncomingMessage,
   signal: AbortSignal,
@@ -200,7 +203,21 @@ export async function uploadWav(
   const type = req.headers['content-type'] ?? '';
   if (/^audio\/wav(?:;|$)/i.test(type)) {
     for await (const chunk of inputBytes(req, signal, maxBytes, idleMs)) await file.write(chunk);
-    return Object.fromEntries(new URL(req.url ?? '/', 'http://localhost').searchParams);
+    const fields: Record<string, unknown> = Object.create(null);
+    for (const [name, value] of new URL(req.url ?? '/', 'http://localhost').searchParams.entries()) {
+      if (MULTI_VALUE_FIELDS.has(name)) {
+        const existing = fields[name] as string[] | undefined;
+        if (existing) {
+          if (existing.length >= MAX_MULTI_VALUE_ITEMS) bad('Too many values for repeated parameter', name);
+          existing.push(value);
+        } else {
+          fields[name] = [value];
+        }
+      } else {
+        fields[name] = value;
+      }
+    }
+    return fields;
   }
   if (!/^multipart\/form-data(?:;|$)/i.test(type))
     throw new AudioError(415, 'unsupported_media_type', 'Expected audio/wav or multipart/form-data');
@@ -241,9 +258,26 @@ export async function uploadWav(
   });
   void complete.catch(() => {});
   parser.on('field', (name, value, nameTruncated, valueTruncated) => {
-    if (nameTruncated || valueTruncated || Object.hasOwn(fields, name))
+    if (nameTruncated || valueTruncated) {
       fail(new AudioError(400, 'invalid_request', 'Duplicate or oversized multipart field', name));
-    else fields[name] = value;
+      return;
+    }
+    if (MULTI_VALUE_FIELDS.has(name)) {
+      const existing = fields[name] as string[] | undefined;
+      if (existing) {
+        if (existing.length >= MAX_MULTI_VALUE_ITEMS) {
+          fail(new AudioError(400, 'invalid_request', 'Too many values for multipart field', name));
+          return;
+        }
+        existing.push(value);
+      } else {
+        fields[name] = [value];
+      }
+    } else if (Object.hasOwn(fields, name)) {
+      fail(new AudioError(400, 'invalid_request', 'Duplicate or oversized multipart field', name));
+    } else {
+      fields[name] = value;
+    }
   });
   for (const event of ['filesLimit', 'fieldsLimit', 'partsLimit'] as const)
     parser.on(event, () => fail(new AudioError(400, 'invalid_request', 'Too many multipart parts')));

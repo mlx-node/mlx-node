@@ -453,4 +453,231 @@ __global__ __launch_bounds__(256) void mlx_sigmoid_mul_strided_cuda_kernel(
   const T sig = fused_sigmoid<T>(gate[r * g_rs + c]);
   out[idx] = fused_from_f32<T>(fused_to_f32<T>(value[r * v_rs + c]) * fused_to_f32<T>(sig));
 }
+
+// Fused [optional bias] + scaled delta + residual add + RMSNorm:
+//   d = HAS_BIAS ? T(float(delta) + float(bias[c])) : delta
+//   s = (res_scale == 1.0f) ? d : T(float(d) * res_scale)
+//   h = T(float(x) + float(s))
+//   normed = T(float(w[c]) * float(T(float(h) * rsqrtf(mean(h^2) + eps))))
+template <typename T, int BLOCK_SIZE, bool HAS_BIAS>
+__global__ __launch_bounds__(BLOCK_SIZE) void mlx_fused_add_scaled_bias_rmsnorm_cuda_kernel(
+    const T* __restrict__ x,
+    const T* __restrict__ delta,
+    const T* __restrict__ bias,
+    const T* __restrict__ w,
+    float eps,
+    float res_scale,
+    T* __restrict__ h_out,
+    T* __restrict__ normed_out,
+    int rows,
+    int axis) {
+  const int row = blockIdx.x;
+  if (row >= rows) {
+    return;
+  }
+  const int tid = threadIdx.x;
+  const int lane = tid & 31;
+  const int warp = tid >> 5;
+  const size_t base = (size_t)row * (size_t)axis;
+  const T* xr = x + base;
+  const T* dr = delta + base;
+  T* hr = h_out + base;
+  T* nr = normed_out + base;
+
+  constexpr int NUM_WARPS = BLOCK_SIZE / 32;
+  __shared__ float smem[NUM_WARPS];
+  float sq = 0.0f;
+  const bool has_scale = (res_scale != 1.0f);
+
+  if constexpr (sizeof(T) == 2) {
+    const bool vec8 =
+        ((axis & 7) == 0) &&
+        (((reinterpret_cast<unsigned long long>(xr) |
+           reinterpret_cast<unsigned long long>(dr) |
+           (HAS_BIAS ? reinterpret_cast<unsigned long long>(bias) : 0ull) |
+           reinterpret_cast<unsigned long long>(w) |
+           reinterpret_cast<unsigned long long>(hr) |
+           reinterpret_cast<unsigned long long>(nr)) & 15ull) == 0);
+    if (vec8) {
+      const int nvec = axis >> 3;
+      const uint4* xv = reinterpret_cast<const uint4*>(xr);
+      const uint4* dv = reinterpret_cast<const uint4*>(dr);
+      const uint4* bv = HAS_BIAS ? reinterpret_cast<const uint4*>(bias) : nullptr;
+      const uint4* wv = reinterpret_cast<const uint4*>(w);
+      uint4* hv = reinterpret_cast<uint4*>(hr);
+      uint4* nv = reinterpret_cast<uint4*>(nr);
+      auto load_add = [&](int i) -> uint4 {
+        const uint4 xa = xv[i];
+        const uint4 da = dv[i];
+        uint4 ba;
+        if constexpr (HAS_BIAS) {
+          ba = bv[i];
+        }
+        uint4 ha;
+        const T* xe = reinterpret_cast<const T*>(&xa);
+        const T* de = reinterpret_cast<const T*>(&da);
+        const T* be = reinterpret_cast<const T*>(&ba);
+        T* he = reinterpret_cast<T*>(&ha);
+#pragma unroll
+        for (int j = 0; j < 8; ++j) {
+          T dv_j = de[j];
+          if constexpr (HAS_BIAS) {
+            dv_j = fused_from_f32<T>(fused_to_f32<T>(dv_j) + fused_to_f32<T>(be[j]));
+          }
+          if (has_scale) {
+            dv_j = fused_from_f32<T>(fused_to_f32<T>(dv_j) * res_scale);
+          }
+          const T hv_j = fused_from_f32<T>(fused_to_f32<T>(xe[j]) + fused_to_f32<T>(dv_j));
+          he[j] = hv_j;
+          const float hf = fused_to_f32<T>(hv_j);
+          sq += hf * hf;
+        }
+        hv[i] = ha;
+        return ha;
+      };
+      uint4 h0, h1;
+      const bool use_reg2 = (nvec <= 2 * BLOCK_SIZE);
+      if (use_reg2) {
+        if (tid < nvec) h0 = load_add(tid);
+        if (tid + BLOCK_SIZE < nvec) h1 = load_add(tid + BLOCK_SIZE);
+      } else {
+        for (int i = tid; i < nvec; i += BLOCK_SIZE) {
+          (void)load_add(i);
+        }
+      }
+      sq = fused_warp_sum(sq);
+      if (lane == 0) smem[warp] = sq;
+      __syncthreads();
+      if (warp == 0) {
+        float total = lane < NUM_WARPS ? smem[lane] : 0.0f;
+        total = fused_warp_sum(total);
+        if (lane == 0) {
+          smem[0] = rsqrtf(total / static_cast<float>(axis) + eps);
+        }
+      }
+      __syncthreads();
+      const float inv = smem[0];
+      if (use_reg2) {
+        if (tid < nvec) fused_norm_store_vec8<T, false>(h0, wv, nv, tid, inv);
+        if (tid + BLOCK_SIZE < nvec) fused_norm_store_vec8<T, false>(h1, wv, nv, tid + BLOCK_SIZE, inv);
+      } else {
+        for (int i = tid; i < nvec; i += BLOCK_SIZE) {
+          fused_norm_store_vec8<T, false>(hv[i], wv, nv, i, inv);
+        }
+      }
+      return;
+    }
+  }
+
+  for (int i = tid; i < axis; i += BLOCK_SIZE) {
+    T dv_i = dr[i];
+    if constexpr (HAS_BIAS) {
+      dv_i = fused_from_f32<T>(fused_to_f32<T>(dv_i) + fused_to_f32<T>(bias[i]));
+    }
+    if (has_scale) {
+      dv_i = fused_from_f32<T>(fused_to_f32<T>(dv_i) * res_scale);
+    }
+    const T hv_i = fused_from_f32<T>(fused_to_f32<T>(xr[i]) + fused_to_f32<T>(dv_i));
+    hr[i] = hv_i;
+    const float hf = fused_to_f32<T>(hv_i);
+    sq += hf * hf;
+  }
+  sq = fused_warp_sum(sq);
+  if (lane == 0) smem[warp] = sq;
+  __syncthreads();
+  if (warp == 0) {
+    float total = lane < NUM_WARPS ? smem[lane] : 0.0f;
+    total = fused_warp_sum(total);
+    if (lane == 0) {
+      smem[0] = rsqrtf(total / static_cast<float>(axis) + eps);
+    }
+  }
+  __syncthreads();
+  const float inv = smem[0];
+  for (int i = tid; i < axis; i += BLOCK_SIZE) {
+    const T scaled = fused_from_f32<T>(fused_to_f32<T>(hr[i]) * inv);
+    nr[i] = fused_from_f32<T>(fused_to_f32<T>(w[i]) * fused_to_f32<T>(scaled));
+  }
+}
+
+// Fused [optional bias] + stacked SwiGLU (IS_SWIGLU=true: silu(a)*b)
+// or PyTorch-order GLU (IS_SWIGLU=false: a*sigmoid(b)) on [rows, 2 * inter].
+template <typename T, bool IS_SWIGLU, bool HAS_BIAS>
+__global__ __launch_bounds__(256) void mlx_stacked_gate_bias_cuda_kernel(
+    const T* __restrict__ stacked,
+    const T* __restrict__ bias,
+    T* __restrict__ out,
+    long long rows,
+    long long inter) {
+  const long long idx = (long long)blockIdx.x * blockDim.x + threadIdx.x;
+  const bool vec8 =
+      (sizeof(T) == 2) && ((inter & 7) == 0) &&
+      (((reinterpret_cast<unsigned long long>(stacked) |
+         (HAS_BIAS ? reinterpret_cast<unsigned long long>(bias) : 0ull) |
+         reinterpret_cast<unsigned long long>(out)) & 15ull) == 0);
+  if (vec8) {
+    const long long nvec_row = inter >> 3;
+    const long long total_vec = rows * nvec_row;
+    if (idx >= total_vec) {
+      return;
+    }
+    const long long r = idx / nvec_row;
+    const long long c8 = idx % nvec_row;
+    const long long c = c8 << 3;
+    const long long in_row = r * (inter * 2);
+    const uint4 av = *reinterpret_cast<const uint4*>(stacked + in_row + c);
+    const uint4 bv = *reinterpret_cast<const uint4*>(stacked + in_row + inter + c);
+    uint4 bav, bbv;
+    if constexpr (HAS_BIAS) {
+      bav = *reinterpret_cast<const uint4*>(bias + c);
+      bbv = *reinterpret_cast<const uint4*>(bias + inter + c);
+    }
+    uint4 ov;
+    const T* ae = reinterpret_cast<const T*>(&av);
+    const T* be = reinterpret_cast<const T*>(&bv);
+    const T* bae = reinterpret_cast<const T*>(&bav);
+    const T* bbe = reinterpret_cast<const T*>(&bbv);
+    T* oe = reinterpret_cast<T*>(&ov);
+#pragma unroll
+    for (int j = 0; j < 8; ++j) {
+      T a = ae[j];
+      T b = be[j];
+      if constexpr (HAS_BIAS) {
+        a = fused_from_f32<T>(fused_to_f32<T>(a) + fused_to_f32<T>(bae[j]));
+        b = fused_from_f32<T>(fused_to_f32<T>(b) + fused_to_f32<T>(bbe[j]));
+      }
+      if constexpr (IS_SWIGLU) {
+        const T sig = fused_sigmoid<T>(a);
+        const T silu = fused_from_f32<T>(fused_to_f32<T>(a) * fused_to_f32<T>(sig));
+        oe[j] = fused_from_f32<T>(fused_to_f32<T>(silu) * fused_to_f32<T>(b));
+      } else {
+        const T sig = fused_sigmoid<T>(b);
+        oe[j] = fused_from_f32<T>(fused_to_f32<T>(a) * fused_to_f32<T>(sig));
+      }
+    }
+    *reinterpret_cast<uint4*>(out + r * inter + c) = ov;
+    return;
+  }
+  const long long total = rows * inter;
+  if (idx >= total) {
+    return;
+  }
+  const long long r = idx / inter;
+  const long long c = idx % inter;
+  const long long in_row = r * (inter * 2);
+  T a = stacked[in_row + c];
+  T b = stacked[in_row + inter + c];
+  if constexpr (HAS_BIAS) {
+    a = fused_from_f32<T>(fused_to_f32<T>(a) + fused_to_f32<T>(bias[c]));
+    b = fused_from_f32<T>(fused_to_f32<T>(b) + fused_to_f32<T>(bias[inter + c]));
+  }
+  if constexpr (IS_SWIGLU) {
+    const T sig = fused_sigmoid<T>(a);
+    const T silu = fused_from_f32<T>(fused_to_f32<T>(a) * fused_to_f32<T>(sig));
+    out[idx] = fused_from_f32<T>(fused_to_f32<T>(silu) * fused_to_f32<T>(b));
+  } else {
+    const T sig = fused_sigmoid<T>(b);
+    out[idx] = fused_from_f32<T>(fused_to_f32<T>(a) * fused_to_f32<T>(sig));
+  }
+}
 )cuda"

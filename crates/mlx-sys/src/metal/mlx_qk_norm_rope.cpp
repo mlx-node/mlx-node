@@ -82,7 +82,7 @@ extern "C" bool mlx_qk_norm_rope(mlx_array* q_handle, mlx_array* k_handle,
     // Quiet contract misses: the caller keeps its four-op chain.
     const bool eligible =
         k.shape(0) == B && k.shape(1) == T && k.shape(3) == D &&
-        D % 128 == 0 && D <= 4096 && rope_dims > 0 && rope_dims % 2 == 0 &&
+        D > 0 && D % 32 == 0 && D <= 4096 && rope_dims > 0 && rope_dims % 2 == 0 &&
         rope_dims <= D && (dt == bfloat16 || dt == float16 || dt == float32) &&
         k.dtype() == dt && wq.dtype() == dt && wk.dtype() == dt &&
         wq.ndim() == 1 && wq.shape(0) == D && wq.flags().row_contiguous &&
@@ -96,7 +96,7 @@ extern "C" bool mlx_qk_norm_rope(mlx_array* q_handle, mlx_array* k_handle,
 
     // rope.cpp: `float base = std::log2(base_)` on the float theta.
     const float log2_base = std::log2(base);
-    const int lsize = D / 4;
+    const int lsize = (((D / 4) + 31) / 32) * 32;
     const int rows = B * (HQ + HK) * T;
     auto outs = qk_norm_rope_kernel()(
         {q, k, wq, wk, offsets, array(eps, float32), array(log2_base, float32),

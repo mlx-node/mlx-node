@@ -26,6 +26,18 @@ pub struct mlx_qwen3_tts_predictor_plan {
 }
 
 #[repr(C)]
+#[derive(Debug)]
+pub struct mlx_cohere_asr_encoder_plan {
+    _unused: [u8; 0],
+}
+
+#[repr(C)]
+#[derive(Debug)]
+pub struct mlx_cohere_asr_decoder_plan {
+    _unused: [u8; 0],
+}
+
+#[repr(C)]
 #[derive(Debug, Copy, Clone)]
 pub struct mlx_stream {
     pub index: i32,
@@ -1263,6 +1275,120 @@ unsafe extern "C-unwind" {
 
     /// Destroy an opaque fused Qwen3 decode plan.
     pub fn mlx_qwen3_fused_plan_destroy(plan: *mut mlx_qwen3_fused_plan);
+
+    /// Fused [optional bias] + scaled delta + residual add + RMSNorm.
+    pub fn mlx_fused_add_scaled_bias_rmsnorm(
+        x: *mut mlx_array,
+        delta: *mut mlx_array,
+        bias_opt: *mut mlx_array,
+        w: *mut mlx_array,
+        eps_f32: f32,
+        res_scale: f32,
+        out_h: *mut *mut mlx_array,
+        out_normed: *mut *mut mlx_array,
+    ) -> bool;
+
+    /// Fused [optional bias] + stacked SwiGLU (`is_swiglu=true`) or PyTorch GLU (`is_swiglu=false`).
+    pub fn mlx_stacked_gate_bias(
+        stacked: *mut mlx_array,
+        bias_opt: *mut mlx_array,
+        is_swiglu: bool,
+    ) -> *mut mlx_array;
+
+    /// Create an opaque fused Cohere-ASR v2 FastConformer encoder + cross-KV plan.
+    pub fn mlx_cohere_asr_encoder_plan_create(
+        subsampler_weights: *const *mut mlx_array,
+        subsampler_linear_scales: *mut mlx_array,
+        subsampler_linear_biases: *mut mlx_array,
+        layer_weights: *const *mut mlx_array,
+        layer_quant_scales: *const *mut mlx_array,
+        layer_quant_biases: *const *mut mlx_array,
+        out_norm_weight: *mut mlx_array,
+        bridge_weight: *mut mlx_array,
+        bridge_scales: *mut mlx_array,
+        bridge_biases: *mut mlx_array,
+        cross_kv_weights: *const *mut mlx_array,
+        cross_kv_scales: *const *mut mlx_array,
+        cross_kv_biases: *const *mut mlx_array,
+        num_layers: i32,
+        num_dec_layers: i32,
+        hidden_size: i32,
+        num_heads: i32,
+        head_dim: i32,
+        intermediate_size: i32,
+        conv_kernel_size: i32,
+        subsampling_channels: i32,
+        rope_theta: f32,
+        norm_eps: f32,
+        ff_residual_scale: f32,
+        word_timestamp_layer: i32,
+        word_boundary_layer: i32,
+        dec_num_heads: i32,
+        dec_head_dim: i32,
+        quant_group_size: i32,
+        quant_bits: i32,
+        quant_mode: *const std::ffi::c_char,
+    ) -> *mut mlx_cohere_asr_encoder_plan;
+
+    /// Destroy an opaque fused Cohere-ASR v2 encoder plan.
+    pub fn mlx_cohere_asr_encoder_plan_destroy(plan: *mut mlx_cohere_asr_encoder_plan);
+
+    /// Execute the entire Cohere-ASR v2 encoder + bridge + cross-KV precompute in 1 FFI call.
+    pub fn mlx_cohere_asr_encoder_plan_forward(
+        plan: *const mlx_cohere_asr_encoder_plan,
+        mel: *mut mlx_array,
+        want_timestamp_tap: bool,
+        want_boundary_tap: bool,
+        out_cross_k: *mut *mut mlx_array,
+        out_cross_v: *mut *mut mlx_array,
+        out_tap_timestamp: *mut *mut mlx_array,
+        out_tap_boundary: *mut *mut mlx_array,
+    ) -> bool;
+
+    /// Create an opaque fused Cohere-ASR v2 cross-attention decoder plan.
+    pub fn mlx_cohere_asr_decoder_plan_create(
+        embedding_weight: *mut mlx_array,
+        embedding_quant_scales: *mut mlx_array,
+        embedding_quant_biases: *mut mlx_array,
+        layer_weights: *const *mut mlx_array,
+        layer_quant_scales: *const *mut mlx_array,
+        layer_quant_biases: *const *mut mlx_array,
+        final_norm_weight: *mut mlx_array,
+        num_layers: i32,
+        hidden_size: i32,
+        num_heads: i32,
+        num_kv_heads: i32,
+        head_dim: i32,
+        intermediate_size: i32,
+        vocab_size: i32,
+        rope_theta: f32,
+        norm_eps: f32,
+        quant_group_size: i32,
+        quant_bits: i32,
+        quant_mode: *const std::ffi::c_char,
+    ) -> *mut mlx_cohere_asr_decoder_plan;
+
+    /// Destroy an opaque fused Cohere-ASR v2 decoder plan.
+    pub fn mlx_cohere_asr_decoder_plan_destroy(plan: *mut mlx_cohere_asr_decoder_plan);
+
+    /// Execute one fused Cohere-ASR v2 decoder prefill/decode step in 1 FFI call.
+    pub fn mlx_cohere_asr_decoder_plan_step(
+        plan: *const mlx_cohere_asr_decoder_plan,
+        input_ids: *mut mlx_array,
+        self_kv_keys_in: *const *mut mlx_array,
+        self_kv_values_in: *const *mut mlx_array,
+        cross_k_in: *const *mut mlx_array,
+        cross_v_in: *const *mut mlx_array,
+        cache_idx_in: i32,
+        rope_offsets: *mut mlx_array,
+        kv_buffers_exclusive: bool,
+        min_kv_capacity: i32,
+        return_argmax: bool,
+        out_result: *mut *mut mlx_array,
+        out_kv_keys: *mut *mut mlx_array,
+        out_kv_values: *mut *mut mlx_array,
+        out_cache_idx: *mut i32,
+    ) -> bool;
 
     /// Execute one fused Qwen3 decode/prefill step using the prebuilt plan.
     pub fn mlx_qwen3_fused_decode_step(

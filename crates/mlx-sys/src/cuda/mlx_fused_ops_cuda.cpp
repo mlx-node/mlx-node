@@ -1590,6 +1590,297 @@ fused_add_bias_layernorm_cuda(
       std::move(ins));
   return std::make_pair(std::move(outs[0]), std::move(outs[1]));
 }
+
+class FusedAddScaledBiasRmsNormCuda final : public mlx::core::Primitive {
+ public:
+  FusedAddScaledBiasRmsNormCuda(
+      mlx::core::Stream stream,
+      bool has_bias,
+      float eps_val,
+      float res_scale)
+      : Primitive(stream),
+        has_bias_(has_bias),
+        eps_val_(eps_val),
+        res_scale_(res_scale) {}
+
+  void eval_cpu(const std::vector<array>&, std::vector<array>&) override {
+    throw std::runtime_error("FusedAddScaledBiasRmsNormCuda requires CUDA");
+  }
+
+  void eval_gpu(const std::vector<array>& inputs,
+                std::vector<array>& outputs) override {
+    using namespace mlx::core;
+    auto& encoder = cu::get_command_encoder(stream());
+    auto owned = cu::contiguous_inputs(inputs, stream(), encoder);
+    const auto& x = owned[0];
+    const auto& delta = owned[1];
+    const auto& w = has_bias_ ? owned[3] : owned[2];
+    const int64_t axis64 = x.shape(-1);
+    const size_t total = x.size();
+    if (x.ndim() < 1 || axis64 < 1 ||
+        axis64 > static_cast<int64_t>(std::numeric_limits<int32_t>::max()) ||
+        total == 0 || (total % static_cast<size_t>(axis64)) != 0 ||
+        delta.shape() != x.shape() ||
+        w.size() != static_cast<size_t>(axis64)) {
+      throw std::invalid_argument("FusedAddScaledBiasRmsNormCuda: invalid shape");
+    }
+    const size_t rows64 = total / static_cast<size_t>(axis64);
+    if (rows64 < 1 ||
+        rows64 > static_cast<size_t>(std::numeric_limits<int32_t>::max())) {
+      throw std::invalid_argument("FusedAddScaledBiasRmsNormCuda: invalid rows");
+    }
+    const auto dt = x.dtype();
+    if (delta.dtype() != dt || w.dtype() != dt ||
+        (dt != bfloat16 && dt != float16 && dt != float32)) {
+      throw std::invalid_argument("FusedAddScaledBiasRmsNormCuda: invalid dtype");
+    }
+    encoder.set_input_array(x);
+    encoder.set_input_array(delta);
+    if (has_bias_) {
+      encoder.set_input_array(owned[2]);
+    }
+    encoder.set_input_array(w);
+
+    auto& h_out = outputs[0];
+    auto& normed_out = outputs[1];
+    h_out.set_data(cu::malloc_async(h_out.nbytes(), encoder));
+    normed_out.set_data(cu::malloc_async(normed_out.nbytes(), encoder));
+    encoder.set_output_array(h_out);
+    encoder.set_output_array(normed_out);
+
+    const int axis = static_cast<int>(axis64);
+    const int rows = static_cast<int>(rows64);
+    const bool use_256 = axis <= 2048;
+    const int block_size = use_256 ? 256 : 512;
+    const int dt_idx = (dt == bfloat16) ? 0 : (dt == float16 ? 1 : 2);
+    const int bs_idx = use_256 ? 0 : 1;
+    const int b_idx = has_bias_ ? 1 : 0;
+    static constexpr const char* kEntries[3][2][2] = {
+        {
+            {"mlx_fused_add_scaled_bias_rmsnorm_cuda_kernel<nv_bfloat16,256,false>",
+             "mlx_fused_add_scaled_bias_rmsnorm_cuda_kernel<nv_bfloat16,256,true>"},
+            {"mlx_fused_add_scaled_bias_rmsnorm_cuda_kernel<nv_bfloat16,512,false>",
+             "mlx_fused_add_scaled_bias_rmsnorm_cuda_kernel<nv_bfloat16,512,true>"},
+        },
+        {
+            {"mlx_fused_add_scaled_bias_rmsnorm_cuda_kernel<__half,256,false>",
+             "mlx_fused_add_scaled_bias_rmsnorm_cuda_kernel<__half,256,true>"},
+            {"mlx_fused_add_scaled_bias_rmsnorm_cuda_kernel<__half,512,false>",
+             "mlx_fused_add_scaled_bias_rmsnorm_cuda_kernel<__half,512,true>"},
+        },
+        {
+            {"mlx_fused_add_scaled_bias_rmsnorm_cuda_kernel<float,256,false>",
+             "mlx_fused_add_scaled_bias_rmsnorm_cuda_kernel<float,256,true>"},
+            {"mlx_fused_add_scaled_bias_rmsnorm_cuda_kernel<float,512,false>",
+             "mlx_fused_add_scaled_bias_rmsnorm_cuda_kernel<float,512,true>"},
+        },
+    };
+    auto kernel = cu::jit_kernel(
+        encoder.device(), add_rmsnorm_cuda_source, kEntries[dt_idx][bs_idx][b_idx]);
+    cu::KernelArgs args;
+    args.append(x);
+    args.append(delta);
+    if (has_bias_) {
+      args.append(owned[2]);
+    } else {
+      args.append<CUdeviceptr>(0);
+    }
+    args.append(w);
+    args.append<float>(eps_val_);
+    args.append<float>(res_scale_);
+    args.append(h_out);
+    args.append(normed_out);
+    args.append<int32_t>(rows);
+    args.append<int32_t>(axis);
+    encoder.add_kernel_node_raw(
+        kernel, dim3(static_cast<uint32_t>(rows), 1, 1),
+        dim3(static_cast<uint32_t>(block_size), 1, 1), {}, 0, args.args());
+  }
+
+  DEFINE_NAME(FusedAddScaledBiasRmsNormCuda)
+  bool is_equivalent(const mlx::core::Primitive& other) const override {
+    const auto* rhs = dynamic_cast<const FusedAddScaledBiasRmsNormCuda*>(&other);
+    return rhs && rhs->has_bias_ == has_bias_ && rhs->eps_val_ == eps_val_ &&
+        rhs->res_scale_ == res_scale_;
+  }
+  std::vector<mlx::core::Shape> output_shapes(
+      const std::vector<array>& inputs) override {
+    return {inputs[0].shape(), inputs[0].shape()};
+  }
+
+ private:
+  bool has_bias_;
+  float eps_val_;
+  float res_scale_;
+};
+
+class FusedStackedGateBiasCuda final : public mlx::core::UnaryPrimitive {
+ public:
+  FusedStackedGateBiasCuda(mlx::core::Stream stream, bool is_swiglu, bool has_bias)
+      : UnaryPrimitive(stream), is_swiglu_(is_swiglu), has_bias_(has_bias) {}
+
+  void eval_cpu(const std::vector<array>&, array&) override {
+    throw std::runtime_error("FusedStackedGateBiasCuda requires CUDA");
+  }
+
+  void eval_gpu(const std::vector<array>& inputs, array& out) override {
+    using namespace mlx::core;
+    auto& encoder = cu::get_command_encoder(stream());
+    auto owned = cu::contiguous_inputs(inputs, stream(), encoder);
+    const auto& stacked = owned[0];
+    out.set_data(cu::malloc_async(out.nbytes(), encoder));
+    const int64_t inter = stacked.shape(-1) / 2;
+    const int64_t rows =
+        inter > 0 ? static_cast<int64_t>(out.size()) / inter : 0;
+    if (rows <= 0 || inter <= 0) {
+      return;
+    }
+    encoder.set_input_array(stacked);
+    if (has_bias_) {
+      encoder.set_input_array(owned[1]);
+    }
+    encoder.set_output_array(out);
+
+    const auto dt = stacked.dtype();
+    const int dt_idx = (dt == bfloat16) ? 0 : (dt == float16 ? 1 : 2);
+    const int sw_idx = is_swiglu_ ? 1 : 0;
+    const int b_idx = has_bias_ ? 1 : 0;
+    static constexpr const char* kEntries[3][2][2] = {
+        {
+            {"mlx_stacked_gate_bias_cuda_kernel<nv_bfloat16,false,false>",
+             "mlx_stacked_gate_bias_cuda_kernel<nv_bfloat16,false,true>"},
+            {"mlx_stacked_gate_bias_cuda_kernel<nv_bfloat16,true,false>",
+             "mlx_stacked_gate_bias_cuda_kernel<nv_bfloat16,true,true>"},
+        },
+        {
+            {"mlx_stacked_gate_bias_cuda_kernel<__half,false,false>",
+             "mlx_stacked_gate_bias_cuda_kernel<__half,false,true>"},
+            {"mlx_stacked_gate_bias_cuda_kernel<__half,true,false>",
+             "mlx_stacked_gate_bias_cuda_kernel<__half,true,true>"},
+        },
+        {
+            {"mlx_stacked_gate_bias_cuda_kernel<float,false,false>",
+             "mlx_stacked_gate_bias_cuda_kernel<float,false,true>"},
+            {"mlx_stacked_gate_bias_cuda_kernel<float,true,false>",
+             "mlx_stacked_gate_bias_cuda_kernel<float,true,true>"},
+        },
+    };
+    const bool vec8 =
+        (stacked.itemsize() == 2) && ((inter & 7) == 0) &&
+        (((reinterpret_cast<uintptr_t>(gpu_ptr<void>(stacked)) |
+           (has_bias_ ? reinterpret_cast<uintptr_t>(gpu_ptr<void>(owned[1])) : 0u) |
+           reinterpret_cast<uintptr_t>(gpu_ptr<void>(out))) & 15u) == 0);
+    const int64_t work = vec8 ? (rows * (inter >> 3)) : (rows * inter);
+    auto kernel = cu::jit_kernel(
+        encoder.device(), add_rmsnorm_cuda_source, kEntries[dt_idx][sw_idx][b_idx]);
+    cu::KernelArgs args;
+    args.append(stacked);
+    if (has_bias_) {
+      args.append(owned[1]);
+    } else {
+      args.append<CUdeviceptr>(0);
+    }
+    args.append(out);
+    args.append<int64_t>(rows);
+    args.append<int64_t>(inter);
+    encoder.add_kernel_node_raw(
+        kernel, dim3(static_cast<uint32_t>((work + 255) / 256), 1, 1),
+        dim3(256, 1, 1), {}, 0, args.args());
+  }
+
+  DEFINE_NAME(FusedStackedGateBiasCuda)
+  bool is_equivalent(const mlx::core::Primitive& other) const override {
+    const auto* rhs = dynamic_cast<const FusedStackedGateBiasCuda*>(&other);
+    return rhs && rhs->is_swiglu_ == is_swiglu_ && rhs->has_bias_ == has_bias_;
+  }
+
+ private:
+  bool is_swiglu_;
+  bool has_bias_;
+};
+
+std::optional<std::pair<mlx::core::array, mlx::core::array>>
+fused_add_scaled_bias_rmsnorm_cuda(
+    const mlx::core::array& x,
+    const mlx::core::array& delta,
+    const mlx::core::array* bias_opt,
+    const mlx::core::array& w,
+    float eps_f32,
+    float res_scale) {
+  using namespace mlx::core;
+  if (default_device() != Device::gpu) {
+    return std::nullopt;
+  }
+  const auto dt = x.dtype();
+  if (!is_supported_audio_float_dtype(dt) || delta.dtype() != dt ||
+      w.dtype() != dt || x.ndim() < 1 || delta.shape() != x.shape()) {
+    return std::nullopt;
+  }
+  const int64_t axis = x.shape(-1);
+  if (axis < 1 || w.size() != static_cast<size_t>(axis)) {
+    return std::nullopt;
+  }
+  const bool has_bias = bias_opt != nullptr;
+  if (has_bias &&
+      (bias_opt->ndim() != 1 || bias_opt->shape(0) != axis ||
+       bias_opt->dtype() != dt)) {
+    return std::nullopt;
+  }
+  std::vector<array> ins;
+  ins.reserve(has_bias ? 4u : 3u);
+  ins.push_back(x);
+  ins.push_back(delta);
+  if (has_bias) {
+    ins.push_back(*bias_opt);
+  }
+  ins.push_back(w);
+  auto outs = array::make_arrays(
+      {x.shape(), x.shape()},
+      {dt, dt},
+      std::make_shared<FusedAddScaledBiasRmsNormCuda>(
+          default_stream(Device::gpu), has_bias, eps_f32, res_scale),
+      std::move(ins));
+  return std::make_pair(std::move(outs[0]), std::move(outs[1]));
+}
+
+std::optional<mlx::core::array> stacked_gate_bias_cuda(
+    const mlx::core::array& stacked,
+    const mlx::core::array* bias_opt,
+    bool is_swiglu) {
+  using namespace mlx::core;
+  if (default_device() != Device::gpu) {
+    return std::nullopt;
+  }
+  const auto dt = stacked.dtype();
+  if (!is_supported_audio_float_dtype(dt) || stacked.ndim() < 1 ||
+      stacked.size() == 0) {
+    return std::nullopt;
+  }
+  const int64_t last_dim = stacked.shape(-1);
+  if (last_dim < 2 || (last_dim % 2) != 0) {
+    return std::nullopt;
+  }
+  const bool has_bias = bias_opt != nullptr;
+  if (has_bias &&
+      (bias_opt->ndim() != 1 || bias_opt->shape(0) != last_dim ||
+       bias_opt->dtype() != dt)) {
+    return std::nullopt;
+  }
+  Shape out_shape = stacked.shape();
+  out_shape.back() = static_cast<ShapeElem>(last_dim / 2);
+  std::vector<array> ins;
+  ins.reserve(has_bias ? 2u : 1u);
+  ins.push_back(stacked);
+  if (has_bias) {
+    ins.push_back(*bias_opt);
+  }
+  return array(
+      std::move(out_shape),
+      dt,
+      std::make_shared<FusedStackedGateBiasCuda>(
+          default_stream(Device::gpu), is_swiglu, has_bias),
+      std::move(ins));
+}
 #else
 std::optional<mlx::core::array> fused_gate_binary_cuda(
     const mlx::core::array&,
@@ -1659,6 +1950,24 @@ fused_add_bias_layernorm_cuda(
     float,
     int,
     int) {
+  return std::nullopt;
+}
+
+std::optional<std::pair<mlx::core::array, mlx::core::array>>
+fused_add_scaled_bias_rmsnorm_cuda(
+    const mlx::core::array&,
+    const mlx::core::array&,
+    const mlx::core::array*,
+    const mlx::core::array&,
+    float,
+    float) {
+  return std::nullopt;
+}
+
+std::optional<mlx::core::array> stacked_gate_bias_cuda(
+    const mlx::core::array&,
+    const mlx::core::array*,
+    bool) {
   return std::nullopt;
 }
 #endif

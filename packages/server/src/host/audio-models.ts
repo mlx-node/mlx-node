@@ -1,11 +1,12 @@
 /** Audio inventory is config-only: listing models never imports the addon. */
-import { readdir, readFile } from 'node:fs/promises';
+import { readdir, readFile, stat } from 'node:fs/promises';
 import { join } from 'node:path';
 
+import { inspectAsrConfig } from '@mlx-node/asr/catalog';
 import { inspectTtsConfig } from '@mlx-node/tts/catalog';
 
 import { AudioError } from '../audio-io.js';
-import { asrCapabilities, ttsCapabilities, type AudioModel } from '../audio-registry.js';
+import { formatAsrCapabilities, ttsCapabilities, type AudioModel } from '../audio-registry.js';
 import type { ModelRegistry } from '../registry.js';
 import { chatCapability, withCapabilityModels, type CapabilityAdapter } from './capability-models.js';
 import { hasAudioCheckpointFiles } from './checkpoint-files.js';
@@ -14,9 +15,19 @@ import type { SwapController } from './swap.js';
 export interface DiscoveredAudioModel {
   name: string;
   path: string;
-  modelType: 'qwen3_asr' | 'qwen3_tts';
+  modelType: 'qwen3_asr' | 'cohere_asr_v2' | 'qwen3_tts';
   kind: 'asr' | 'tts';
   capabilities: Record<string, unknown>;
+}
+async function hasNonEmptyFile(path: string): Promise<boolean> {
+  try {
+    const info = await stat(path);
+    return info.isFile() && info.size > 0;
+  } catch (error) {
+    const code = (error as NodeJS.ErrnoException).code;
+    if (code === 'ENOENT' || code === 'ENOTDIR') return false;
+    throw error;
+  }
 }
 export async function discoverAudioModels(
   root: string,
@@ -39,7 +50,25 @@ export async function discoverAudioModels(
         if (!(await hasAudioCheckpointFiles(path, 'asr'))) continue;
         if (!config.audio_config || !config.text_config)
           throw new Error(`Unsupported ASR checkpoint layout at ${path}; convert Qwen/Qwen3-ASR-1.7B-hf first`);
-        result.push({ name: entry.name, path, modelType: 'qwen3_asr', kind: 'asr', capabilities: asrCapabilities });
+        const caps = inspectAsrConfig(config);
+        result.push({
+          name: entry.name,
+          path,
+          modelType: 'qwen3_asr',
+          kind: 'asr',
+          capabilities: formatAsrCapabilities(caps),
+        });
+      } else if (config.model_type === 'cohere_asr_v2') {
+        if (!(await hasAudioCheckpointFiles(path, 'asr'))) continue;
+        const hasAlignmentTokenizer = await hasNonEmptyFile(join(path, 'alignment_tokenizer/tokenizer.json'));
+        const caps = inspectAsrConfig(config, { hasAlignmentTokenizer });
+        result.push({
+          name: entry.name,
+          path,
+          modelType: 'cohere_asr_v2',
+          kind: 'asr',
+          capabilities: formatAsrCapabilities(caps),
+        });
       } else if (config.model_type === 'qwen3_tts') {
         if (!(await hasAudioCheckpointFiles(path, 'tts'))) continue;
         const codec = JSON.parse(await readFile(join(path, 'speech_tokenizer/config.json'), 'utf8'));
@@ -60,8 +89,8 @@ export async function discoverAudioModels(
 }
 export async function loadAudioModel(entry: DiscoveredAudioModel): Promise<AudioModel> {
   if (entry.kind === 'asr') {
-    const { Qwen3AsrModel } = await import('@mlx-node/asr');
-    return { kind: 'asr', model: await Qwen3AsrModel.load(entry.path) };
+    const { loadAsrModel } = await import('@mlx-node/asr');
+    return { kind: 'asr', model: await loadAsrModel(entry.path) };
   }
   const { loadTtsModel } = await import('@mlx-node/tts');
   return { kind: 'tts', model: await loadTtsModel(entry.path) };

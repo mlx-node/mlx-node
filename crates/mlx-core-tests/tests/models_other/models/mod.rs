@@ -1,6 +1,7 @@
 mod attention_core;
 mod clairic;
 mod clef;
+mod cohere_asr_v2;
 mod deepseek_v41;
 mod forward;
 mod free_released_wiring_tests;
