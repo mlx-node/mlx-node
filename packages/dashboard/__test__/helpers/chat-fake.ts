@@ -481,6 +481,8 @@ export interface FakeServiceOptions {
   contextSizes?: string;
   /** The size on disk of a model path (default: the service's own disk read). */
   modelSize?: ChatServiceOptions['modelSize'];
+  /** The agent to start instead of the fake one. */
+  launch?: AgentLaunch;
 }
 
 export interface FakeService {
@@ -539,7 +541,7 @@ export function fakeService(name: string, options: FakeServiceOptions = {}): Fak
       },
       ...(options.live === undefined ? {} : { live: options.live }),
       resolveAgent: () => ({
-        launch: {
+        launch: options.launch ?? {
           command: process.execPath,
           args: [FAKE_AGENT, scenarioPath],
           source: 'test',
