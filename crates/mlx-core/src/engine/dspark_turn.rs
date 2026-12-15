@@ -3578,6 +3578,7 @@ fn run_paged_dspark_turn_inner<B: PagedDsparkBackend>(
             turn_history_pin: crate::tokenizer::turn_history::TurnHistoryPin::Ambient,
             ttft_parts_ms: None,
             decode_gap_causes: None,
+            pool_grow: None,
         },
     )
 }

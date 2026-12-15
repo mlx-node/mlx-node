@@ -551,6 +551,7 @@ fn test_record_mtp_cycle() {
         itl_ms: None,
         ttft_parts_ms: None,
         decode_gap_causes: None,
+        pool_grow: None,
     };
     profiler.fill_mtp_acceptance(&mut m);
     assert_eq!(m.mtp_cycles, Some(3));
@@ -592,6 +593,7 @@ fn test_fill_mtp_acceptance_copies_phase_profiles_when_enabled() {
             itl_ms: None,
             ttft_parts_ms: None,
             decode_gap_causes: None,
+            pool_grow: None,
         };
         profiler.fill_mtp_acceptance(&mut m);
 

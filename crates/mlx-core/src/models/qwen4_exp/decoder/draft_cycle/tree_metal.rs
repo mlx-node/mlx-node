@@ -122,6 +122,13 @@ pub struct MetalTreeVerifyTicket {
     /// start of `verify_tree_metal_inner`, so an older sticky `gpu_sync_faulted`
     /// from an earlier unrelated pool resize does not quarantine this wave.
     pub(super) start_fault_epoch: u64,
+    /// Wall time of the solo verify forward call: graph build through the final
+    /// eval. Readback outside this pass is `verify_elapsed - verify_forward`.
+    pub(super) verify_forward: Duration,
+    /// Wall time inside the final eval call of the solo verify forward.
+    /// `verify_forward - verify_eval` is graph build and other pre-eval host
+    /// work. Zero on a no-consumer verify that only flushed the graph.
+    pub(super) verify_eval: Duration,
 }
 
 #[cfg(any(test, feature = "test-hooks"))]
@@ -180,6 +187,8 @@ impl MetalTreeVerifyTicket {
             gdn_in_place_mutated: false,
             gdn_gpu_completed: false,
             start_fault_epoch: 0,
+            verify_forward: Duration::ZERO,
+            verify_eval: Duration::ZERO,
         }
     }
 
@@ -1099,6 +1108,7 @@ impl Decoder {
             0,
             crate::transformer::paged_kv_cache_adapter::PagedKVCacheAdapter::gpu_sync_fault_epoch,
         );
+        let forward_started = Instant::now();
         let result = (|| -> Result<(MxArray, MetalTreeVerifyTicket)> {
             self.check_verify_forward_headroom()?;
             self.paged_chunk_start = base;
@@ -1134,6 +1144,7 @@ impl Decoder {
         self.rotary_tables.get_mut().clear();
         match result {
             Ok((out_arr, mut ticket)) => {
+                ticket.verify_forward = forward_started.elapsed();
                 ticket.gdn_in_place_mutated = self.metal_pending_gdn_count() < init_pending_cnt;
                 ticket.start_fault_epoch = start_fault_epoch;
                 self.observe_pass(t, started.elapsed());
@@ -1468,7 +1479,7 @@ impl Decoder {
             None => (logits, None),
         };
 
-        let ticket = MetalTreeVerifyTicket {
+        let mut ticket = MetalTreeVerifyTicket {
             base_history_len: base,
             tree_tokens: tree.tokens.clone(),
             hidden_x: x.clone(),
@@ -1480,6 +1491,8 @@ impl Decoder {
             gdn_in_place_mutated: false,
             gdn_gpu_completed: false,
             start_fault_epoch: 0,
+            verify_forward: Duration::ZERO,
+            verify_eval: Duration::ZERO,
         };
 
         let routes = self.device_routes.take_tentative();
@@ -1499,7 +1512,9 @@ impl Decoder {
                 &out_arr,
             );
             if let Some(eval_ctx) = sync_eval_ctx {
+                let eval_started = Instant::now();
                 MxArray::eval_arrays_with_context(&flush_list, eval_ctx)?;
+                ticket.verify_eval = eval_started.elapsed();
             } else {
                 MxArray::flush_graph_barrier_with_context(
                     &flush_list,
@@ -1518,7 +1533,9 @@ impl Decoder {
                 &planes,
             );
             let eval_ctx = sync_eval_ctx.unwrap_or("qwen4::decoder::verify_tree");
+            let eval_started = Instant::now();
             MxArray::eval_arrays_with_context(&completed, eval_ctx)?;
+            ticket.verify_eval = eval_started.elapsed();
             self.paged
                 .as_mut()
                 .ok_or_else(|| Error::from_reason("Qwen4 verify_tree has no paged cache"))?
@@ -4507,6 +4524,8 @@ impl Inner {
                 capture_taps,
             )?;
             let verify_ms = verify_elapsed.as_secs_f64() * 1e3;
+            let verify_forward_ms = ticket.verify_forward.as_secs_f64() * 1e3;
+            let verify_eval_ms = ticket.verify_eval.as_secs_f64() * 1e3;
 
             let Some(slot) = self.draft.as_mut() else {
                 self.decoder.abort_tree_metal_checked(
@@ -4547,6 +4566,13 @@ impl Inner {
                 tree_len,
                 ticket,
             });
+            self.decoder.weights.live.record_solo_tree(
+                tree_len,
+                propose_ms,
+                verify_ms,
+                verify_forward_ms,
+                verify_eval_ms,
+            );
             return Ok(Some(ScheduledSoloTreeVerifyResult {
                 tree: DsparkTreeGreedyResult {
                     emitted_tokens: walk.emitted_tokens,
@@ -4681,6 +4707,8 @@ impl Inner {
             req.rng,
         )?;
         let verify_ms = verify_elapsed.as_secs_f64() * 1e3;
+        let verify_forward_ms = ticket.verify_forward.as_secs_f64() * 1e3;
+        let verify_eval_ms = ticket.verify_eval.as_secs_f64() * 1e3;
 
         let walk_res = (|| -> Result<_> {
             let slot = self
@@ -4747,6 +4775,13 @@ impl Inner {
             return Err(Error::from_reason("Qwen4 solo tree lost draft lane"));
         }
 
+        self.decoder.weights.live.record_solo_tree(
+            tree_len,
+            propose_ms,
+            verify_ms,
+            verify_forward_ms,
+            verify_eval_ms,
+        );
         Ok(Some(ScheduledSoloTreeVerifyResult {
             tree: DsparkTreeGreedyResult {
                 emitted_tokens: walk.emitted_tokens,
@@ -4778,9 +4813,35 @@ impl Inner {
                     "Qwen4 scheduled solo tree commit without open verify tree for seq {seq}"
                 ))
             })?;
+        let commit_started = Instant::now();
         if let Err(err) = self.activate_paged_seq(seq) {
             self.abort_open_metal_solo_tree(seq, open, Some(&err.reason));
             return Err(err);
+        }
+        let mut boundary_capture: Option<(usize, super::super::super::prefix_state::Cell)> = None;
+        if self.decode_checkpoint_enabled() {
+            let base_len = open.ticket.base_history_len;
+            let end_len = base_len.saturating_add(keep_nodes.len());
+            let stride = Self::bf16_decode_checkpoint_stride();
+            if base_len / stride < end_len / stride && !end_len.is_multiple_of(stride) {
+                let boundary = (end_len / stride) * stride;
+                let keep_b = boundary.saturating_sub(base_len);
+                if keep_b > 0
+                    && keep_b <= keep_nodes.len()
+                    && self.preflight_bf16_decode_checkpoint(seq, boundary)
+                {
+                    let grid = self.decoder.prefill_slice_size();
+                    if let Ok(Some(cell)) = self.decoder.cell_from_metal_tree_prefix(
+                        base_len,
+                        &open.ticket.ple_tapes,
+                        &open.ticket.gdn_tapes,
+                        &keep_nodes[..keep_b],
+                        grid,
+                    ) {
+                        boundary_capture = Some((boundary, cell));
+                    }
+                }
+            }
         }
         let accepted_taps = self.decoder.commit_tree_metal_deferred(
             seq,
@@ -4863,6 +4924,15 @@ impl Inner {
             }
         }
         let _ = open.anchor_pos;
+        self.decoder
+            .weights
+            .live
+            .record_solo_tree_commit(commit_started.elapsed().as_secs_f64() * 1e3);
+        if let Some((boundary, cell)) = boundary_capture {
+            self.store_bf16_decode_checkpoint(seq, boundary, cell);
+        } else {
+            self.maybe_capture_bf16_decode_checkpoint(seq);
+        }
         Ok(())
     }
 
@@ -4929,6 +4999,21 @@ impl Inner {
                 let _ = adapter.activate_request(prev);
             }
         }
+    }
+
+    /// Test-only access to the currently open solo verify-tree node tokens.
+    /// The committed path can be a prefix of this tree even when the greedy
+    /// acceptance walk stopped earlier, so decode-prefix tests can exercise a
+    /// partial boundary inside a tree wave deterministically.
+    #[cfg(any(test, feature = "test-hooks"))]
+    pub fn open_solo_tree_tokens_for_test(&self, seq: SeqId) -> Option<Vec<u32>> {
+        self.draft
+            .as_ref()?
+            .lanes
+            .get(&seq)?
+            .open_tree
+            .as_ref()
+            .map(|open| open.ticket.tree_tokens.clone())
     }
 
     /// Abort and retract an **uncommitted** Metal solo verify-tree cycle for

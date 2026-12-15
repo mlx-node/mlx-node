@@ -1556,6 +1556,168 @@ impl Decoder {
         Ok(Some(cell))
     }
 
+    /// Capture a standalone `prefix_state::Cell` at a 32-token boundary inside
+    /// a committed Metal verify-tree wave without mutating `self.caches`.
+    ///
+    /// Metal solo and multi-lane tree tickets carry the same per-layer PLE/GDN
+    /// speculative tapes as `VerifyLaneTicket`, but their accepted path can be
+    /// a non-contiguous list of tree nodes. Rebuild only layers up to the
+    /// boundary's accepted prefix and reuse [`Self::cell_from_prepared_commit`]
+    /// (including its Metal `gdn_replay_settle` path) to materialize the cell.
+    pub(in super::super) fn cell_from_metal_tree_prefix(
+        &self,
+        base_history_len: usize,
+        ple_tapes: &[Option<PleVerifyTape>],
+        gdn_tapes: &[Option<GdnVerifyTape>],
+        accepted_prefix: &[usize],
+        grid: usize,
+    ) -> Result<Option<super::super::prefix_state::Cell>> {
+        use super::super::prefix_state::BLOCK_ROWS;
+
+        let keep = accepted_prefix.len();
+        if keep == 0 || accepted_prefix[0] != 0 {
+            return Ok(None);
+        }
+        let Some(boundary) = base_history_len.checked_add(keep) else {
+            return Ok(None);
+        };
+        if !boundary.is_multiple_of(BLOCK_ROWS)
+            || accepted_prefix.iter().any(|&node| node >= 32)
+            || accepted_prefix.windows(2).any(|w| w[0] >= w[1])
+        {
+            return Ok(None);
+        }
+        let layers = self.config.num_hidden_layers;
+        if ple_tapes.len() != layers || gdn_tapes.len() != layers {
+            return Ok(None);
+        }
+        let ratio = self.config.indexer_compress_ratio.max(1);
+        let contiguous = accepted_prefix
+            .iter()
+            .enumerate()
+            .all(|(idx, &node)| idx == node);
+        let mut ple_conv = Vec::with_capacity(layers);
+        let mut gdn = Vec::with_capacity(layers);
+        let mut qsa = Vec::with_capacity(layers);
+
+        for i in 0..layers {
+            let ple = if self.config.ple_layer_ids.contains(&(i + 1)) {
+                let Some(tape) = ple_tapes[i].as_ref() else {
+                    return Ok(None);
+                };
+                let conv_in = if contiguous {
+                    tape.conv_in.slice_axis(0, 0, keep as i64)?
+                } else {
+                    let idx: Vec<i32> = accepted_prefix
+                        .iter()
+                        .map(|&node| i32::try_from(node).unwrap_or(i32::MAX))
+                        .collect();
+                    let idx = MxArray::from_int32(&idx, &[keep as i64])?;
+                    tape.conv_in.take(&idx, 0)?
+                };
+                Some(math::advance_conv_history(
+                    tape.pre_conv.as_ref(),
+                    &conv_in,
+                    keep,
+                    self.config.ple_conv_kernel_size,
+                    self.config.ngram_size,
+                )?)
+            } else {
+                None
+            };
+            ple_conv.push(ple);
+
+            let g = if self.config.linear(i) {
+                let Some(tape) = gdn_tapes[i].as_ref() else {
+                    return Ok(None);
+                };
+                match tape {
+                    GdnVerifyTape::Deferred {
+                        settled_state,
+                        settled_conv,
+                        settled_conv_origin,
+                        qkv,
+                        k,
+                        v,
+                        g,
+                        beta,
+                        shared_batch,
+                    } => {
+                        let (resolved_conv, resolved_origin) =
+                            if let Some((conv_out_arc, lane_idx)) = settled_conv_origin {
+                                let hist_len =
+                                    self.config.linear_conv_kernel_dim.saturating_sub(1) as i64;
+                                let width = 2
+                                    * self.config.linear_num_key_heads as i64
+                                    * self.config.linear_key_head_dim as i64
+                                    + self.config.linear_num_value_heads as i64
+                                        * self.config.linear_value_head_dim as i64;
+                                let lane = i64::from(*lane_idx);
+                                let c_l = if conv_out_arc.shape_at(0)? == 1 && lane == 0 {
+                                    conv_out_arc.reshape(&[hist_len, width])?
+                                } else {
+                                    conv_out_arc
+                                        .slice_axis(0, lane, lane + 1)?
+                                        .reshape(&[hist_len, width])?
+                                };
+                                (c_l, Some((std::sync::Arc::clone(conv_out_arc), *lane_idx)))
+                            } else {
+                                (settled_conv.clone(), None)
+                            };
+                        let pending = (keep > 0).then(|| MetalPendingGdn {
+                            qkv: qkv.clone(),
+                            k: k.clone(),
+                            v: v.clone(),
+                            g: g.clone(),
+                            beta: beta.clone(),
+                            path_mask: MetalPendingGdn::mask_from_nodes(accepted_prefix),
+                            shared_batch: shared_batch.clone(),
+                        });
+                        PreparedGdnUpdate::Deferred {
+                            settled_state: settled_state.clone(),
+                            settled_conv: resolved_conv,
+                            settled_conv_origin: resolved_origin,
+                            pending,
+                        }
+                    }
+                    GdnVerifyTape::Fallback { after, .. } => {
+                        let (conv, recurrent) = after.get(keep - 1).ok_or_else(|| {
+                            Error::from_reason(
+                                "Qwen4 Metal tree checkpoint missing GDN fallback row",
+                            )
+                        })?;
+                        PreparedGdnUpdate::Fallback {
+                            conv: conv.clone(),
+                            recurrent: recurrent.clone(),
+                        }
+                    }
+                }
+            } else {
+                PreparedGdnUpdate::None
+            };
+            gdn.push(g);
+
+            qsa.push(if self.config.linear(i) {
+                PreparedQsaUpdate::None
+            } else {
+                PreparedQsaUpdate::Paged {
+                    index_blocks: boundary / ratio,
+                    index_tail: Vec::new(),
+                }
+            });
+        }
+
+        let prepared = PreparedTicketCommit {
+            base_history_len,
+            accepted_tokens: vec![0; keep],
+            last_chunk_hidden: None,
+            ple_conv,
+            gdn,
+            qsa,
+        };
+        self.cell_from_prepared_commit(prepared, grid)
+    }
+
     /// Lazily fold any pending Metal deferred GDN updates into
     /// `self.caches[i].recurrent` and `self.caches[i].conv` via
     /// `qwen4_gdn_replay_settle` (pure lazy GPU op, ZERO extra CPU<->GPU sync!).

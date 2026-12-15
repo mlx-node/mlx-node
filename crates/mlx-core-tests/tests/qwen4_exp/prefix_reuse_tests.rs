@@ -1242,6 +1242,10 @@ fn the_getter_names_every_prefix_counter() {
         missed_replay: 11,
         dropped_kv: 12,
         dropped_memory: 13,
+        stale_kv: 14,
+        ram_dropped: 15,
+        disk_read_busy: 16,
+        disk_read_failed: 17,
     };
     let info = Qwen4ExpResidencyInfo::default().with_prefix_counters(&c);
     assert_eq!(
@@ -1258,9 +1262,13 @@ fn the_getter_names_every_prefix_counter() {
             info.prefix_missed_replay,
             info.prefix_dropped_kv,
             info.prefix_dropped_memory,
+            info.prefix_stale_kv_states,
+            info.prefix_states_ram_dropped,
+            info.prefix_disk_read_busy,
+            info.prefix_disk_read_failed,
         ],
         [
-            1.0, 2.0, 4.0, 5.0, 6.0, 7.0, 8.0, 9.0, 10.0, 11.0, 12.0, 13.0
+            1.0, 2.0, 4.0, 5.0, 6.0, 7.0, 8.0, 9.0, 10.0, 11.0, 12.0, 13.0, 14.0, 15.0, 16.0, 17.0
         ]
     );
 }

@@ -378,6 +378,12 @@ pub struct BlockAllocator {
     /// preserve each other's O(1) incremental chain cursors.
     prefix_cache_removal_epoch: u64,
 
+    /// Cached cache-only blocks taken back by allocation or explicit eviction
+    /// since the allocator was built. Counts a subset of the removal-epoch
+    /// changes: administrative removals (state release, purge, shrink moves)
+    /// bump the epoch without evicting a block this way.
+    cached_evictions: u64,
+
     /// Monotonic epoch bumped whenever `state_marks` mutates.
     state_marks_epoch: u64,
 
@@ -529,6 +535,7 @@ impl BlockAllocator {
             state_marks: FastIntSet::default(),
             prefix_cache_epoch: 0,
             prefix_cache_removal_epoch: 1,
+            cached_evictions: 0,
             state_marks_epoch: 0,
             telemetry_cache: Mutex::new(None),
             #[cfg(test)]
@@ -761,6 +768,7 @@ impl BlockAllocator {
     /// Release the cache's ref on a cache-only `hash` and return its id,
     /// which leaves `allocated`.
     fn take_cached(&mut self, hash: u64) -> Option<u32> {
+        self.cached_evictions = self.cached_evictions.wrapping_add(1);
         let block = self.forget(hash)?;
         let block_id = block.block_id;
         let _ = block.decref();
@@ -835,6 +843,36 @@ impl BlockAllocator {
         Some(block_id)
     }
 
+    /// Release the cache's logical reference on every cache-only block whose
+    /// hash is outside `keep`, returning its id to the free queue. Blocks
+    /// still held by a request, or on a marked state chain, stay. This is the
+    /// administrative counterpart of allocation pressure (`purge_prefix_cache`
+    /// narrowed to one set): it does not count in `cached_evictions`.
+    pub fn evict_cached_outside(&mut self, keep: &HashSet<u64>) -> u32 {
+        let victims: Vec<u64> = self
+            .prefix_cache
+            .iter()
+            .filter(|(hash, entry)| {
+                entry.block.get_ref_count() == 1
+                    && !keep.contains(*hash)
+                    && !self.state_marks.contains(*hash)
+            })
+            .map(|(&hash, _)| hash)
+            .collect();
+        let mut evicted = 0;
+        for hash in victims {
+            let Some(block) = self.forget(hash) else {
+                continue;
+            };
+            let block_id = block.block_id;
+            let _ = block.decref();
+            self.allocated.remove(&block_id);
+            self.free_blocks.push_back(block_id);
+            evicted += 1;
+        }
+        evicted
+    }
+
     /// Replace the set of hashes a state needs.
     pub fn set_state_marks(&mut self, hashes: impl IntoIterator<Item = u64>) {
         self.state_marks = hashes.into_iter().collect();
@@ -880,6 +918,12 @@ impl BlockAllocator {
     /// this epoch.
     pub fn prefix_cache_removal_epoch(&self) -> u64 {
         self.prefix_cache_removal_epoch
+    }
+
+    /// Cached-only blocks allocated away or explicitly evicted since the
+    /// allocator was built. Administrative removals are not counted.
+    pub fn cached_evictions(&self) -> u64 {
+        self.cached_evictions
     }
 
     /// Whether `hash` is cached and only the cache holds it.
@@ -2609,6 +2653,48 @@ mod tests {
     }
 
     #[test]
+    fn evict_cached_outside_keeps_kept_held_and_marked_blocks() {
+        let mut allocator = BlockAllocator::new(8, 8, 32);
+        let cache_only = |allocator: &mut BlockAllocator, hash: u64| {
+            let block = allocator.allocate().unwrap();
+            allocator.register_prefix(Arc::clone(&block), hash);
+            allocator.free(block);
+        };
+        let (evict, kept, marked) = (
+            hash_tokens(&[1], 0, &[]),
+            hash_tokens(&[2], 0, &[]),
+            hash_tokens(&[3], 0, &[]),
+        );
+        cache_only(&mut allocator, evict);
+        cache_only(&mut allocator, kept);
+        cache_only(&mut allocator, marked);
+
+        // A request still holds this block: it is not cache-only.
+        let held = allocator.allocate().unwrap();
+        let held_hash = hash_tokens(&[4], 0, &[]);
+        allocator.register_prefix(Arc::clone(&held), held_hash);
+
+        let keep: HashSet<u64> = [kept].into_iter().collect();
+        allocator.set_state_marks([marked]);
+        assert_eq!(allocator.num_free_blocks(), 4);
+
+        assert_eq!(allocator.evict_cached_outside(&keep), 1);
+        assert!(!allocator.is_cached(evict));
+        assert!(allocator.is_cached(kept));
+        assert!(allocator.is_cached(held_hash));
+        assert!(allocator.is_cached(marked));
+        assert_eq!(allocator.num_free_blocks(), 5);
+        assert_eq!(
+            allocator.cached_evictions(),
+            0,
+            "administrative idle eviction is not pressure eviction"
+        );
+
+        allocator.free(held);
+        assert_eq!(allocator.num_free_blocks(), 5);
+    }
+
+    #[test]
     fn test_prefix_cache_eviction_cleanup() {
         let mut allocator = BlockAllocator::new(2, 2, 32);
 
@@ -3485,6 +3571,31 @@ mod tests {
         assert!(allocator.free_blocks.contains(&b1_id));
         assert_eq!(allocator.num_free_blocks(), 2);
         assert_eq!(allocator.evict_oldest_dead_leaf(), None);
+    }
+
+    #[test]
+    fn cached_evictions_count_only_blocks_taken_from_the_prefix_cache() {
+        let mut allocator = BlockAllocator::new(2, 2, 4);
+        let block = allocator.allocate().unwrap();
+        let hash = 0x5555_5555_5555_5555;
+        allocator.register_prefix(Arc::clone(&block), hash);
+        allocator.free(block);
+        assert_eq!(allocator.cached_evictions(), 0);
+
+        assert_eq!(allocator.evict_oldest_dead_leaf(), Some(0));
+        assert_eq!(allocator.cached_evictions(), 1);
+
+        let block = allocator.allocate().unwrap();
+        allocator.register_prefix(Arc::clone(&block), hash);
+        allocator.free(block);
+        // A free id is available, so this allocation does not evict.
+        let taken = allocator.allocate().unwrap();
+        assert_eq!(taken.block_id, 0);
+        assert_eq!(allocator.cached_evictions(), 1);
+        // With no free id left, allocation takes the cached leaf and counts it.
+        let evicted = allocator.allocate().unwrap();
+        assert_eq!(evicted.block_id, 1);
+        assert_eq!(allocator.cached_evictions(), 2);
     }
 
     // -------------------------------------------------------------------

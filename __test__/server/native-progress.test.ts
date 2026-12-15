@@ -2,9 +2,11 @@ import { describe, expect, it, vi } from 'vite-plus/test';
 
 vi.mock('@mlx-node/core', () => ({ __internal__: { clearCache: () => {} } }));
 
+import { RESIDENCY_DELTA_FIELDS } from '../../packages/server/src/metrics-trace.js';
 import {
   expertsLiveOf,
   loadProgressOf,
+  LOAD_RESIDENCY_FIELDS,
   pipelineStatsOf,
   readLoadProgress,
   readPipelineStats,
@@ -186,5 +188,25 @@ describe('residency snapshot', () => {
       counters: { bankSwitches: 5 },
     });
     expect(expertsLiveOf(deepseek!)).toEqual({ inMemory: 128, total: 128, streaming: true });
+  });
+
+  it("keeps Qwen4Exp's native prefill chunk separate from the residency counters", () => {
+    const qwen4: Record<string, unknown> = {
+      residency: 'direct',
+      partialExpertSlots: 256,
+      expertCount: 256,
+      prefillChunkTokens: 4096,
+    };
+    for (const key of LOAD_RESIDENCY_FIELDS) qwen4[key] = 0;
+    for (const key of RESIDENCY_DELTA_FIELDS) qwen4[key] = 0;
+
+    const snapshot = residencySnapshotOf(qwen4);
+    expect(snapshot?.prefillChunkTokens).toBe(4096);
+    expect(snapshot?.counters).not.toHaveProperty('prefillChunkTokens');
+
+    const withoutChunk: Record<string, unknown> = { ...qwen4 };
+    delete withoutChunk.prefillChunkTokens;
+    expect(residencySnapshotOf(withoutChunk)?.prefillChunkTokens).toBeUndefined();
+    expect(residencySnapshotOf({ ...qwen4, prefillChunkTokens: -1 })?.prefillChunkTokens).toBeUndefined();
   });
 });

@@ -37,15 +37,17 @@ fn cuda_prefill_pass_ms_override() -> Option<f64> {
 
 /// Default contended prefill pass budget on compiled Metal (ms).
 ///
-/// Raising the Metal default from `scheduler::PREFILL_PASS_MS = 100 ms` to
-/// `180 ms` lets double-buffered 8-layer pacing windows overlap cleanly on
-/// Metal while staying safely below `DECODE_GAP_MS = 500 ms`.
-const METAL_DEFAULT_PREFILL_PASS_MS: f64 = 180.0;
+/// Matches `scheduler::PREFILL_PASS_MS = 100 ms`: a deep-prefill A/B
+/// (129K prompt + seven decode lanes) showed the former 180 ms default
+/// produced >500 ms decode stalls (70 stalls, max ITL 595 ms), while 100 ms
+/// had none (max 465 ms) and higher end-to-end throughput (201.9 vs 177.5
+/// tok/s). `MLX_QWEN4_METAL_PREFILL_PASS_MS` remains the experiment override.
+const METAL_DEFAULT_PREFILL_PASS_MS: f64 = 100.0;
 
 /// Contended prefill pass budget on compiled Metal via
 /// `MLX_QWEN4_METAL_PREFILL_PASS_MS` (clamped within `[50, 450] ms`, staying
 /// safely below `DECODE_GAP_MS = 500 ms`), defaulting to
-/// [`METAL_DEFAULT_PREFILL_PASS_MS`] (`180 ms`).
+/// [`METAL_DEFAULT_PREFILL_PASS_MS`] (`100 ms`).
 fn metal_prefill_pass_ms() -> f64 {
     static BUDGET_MS: std::sync::OnceLock<f64> = std::sync::OnceLock::new();
     *BUDGET_MS.get_or_init(|| {
@@ -1164,6 +1166,12 @@ impl Inner {
     ) -> Result<PrimePrefixOutcome> {
         self.preserve_warm_paged_on_abort = false;
         self.preserve_warm_ssd_on_abort = None;
+        if let Some(adapter) = self.decoder.paged.as_ref() {
+            self.decoder
+                .weights
+                .live
+                .sync_prefix_cache_evictions(adapter.prefix_cache_evictions());
+        }
         self.ensure_kv_pool_restored()?;
         let seq = self.active_seq.unwrap_or(0);
         self.activate_row(seq)?;
@@ -2031,7 +2039,7 @@ impl Inner {
             || tokens.contains(&(IMAGE_TOKEN_ID as u32))
             || !self.decoder.media_digests.is_empty();
         self.discard_bf16_decode_checkpoint(seq);
-        if self.design_b_bf16_enabled() && !turn_is_media {
+        if self.decode_checkpoint_enabled() && !turn_is_media {
             self.prefix_states.decode_tracks.insert(
                 seq,
                 prefix_state::DecodeTrack {
@@ -3571,7 +3579,7 @@ impl Inner {
     /// starve `DFlash2State` persistence behind `DELAY = 10s` or active peers.
     fn close_prefix_turn_with_final(&mut self, seq: SeqId, final_id: Option<EntryId>) {
         let expedite = final_id.filter(|_| {
-            self.design_b_bf16_enabled()
+            self.decode_checkpoint_enabled()
                 || (!cfg!(any(test, feature = "test-hooks"))
                     && !crate::accelerator::host_has_metal()
                     && crate::accelerator::cuda_ops_available()
@@ -3622,6 +3630,106 @@ impl Inner {
         };
         disk.drops(memory_drops(&self.prefix_states.counters));
         disk.step_now(&mut self.prefix_states.store, adapter);
+    }
+
+    /// Demote inactive text prefix states to the model's SSD tier once every
+    /// open turn has been closed for the idle delay and no GPU/tree commit,
+    /// pending pool write, disk write, or open disk cursor remains. A state
+    /// whose whole chain (and draft segments) is intact on the SSD tier drops
+    /// only its RAM copy; its hot KV blocks are then freed from the prefix
+    /// cache and the pool shrinks back toward its runway. A later request
+    /// restores the state and its KV chain through `prefix_disk`.
+    ///
+    /// Disposable checkpoints never reach the SSD tier: one is retired only
+    /// when a deeper intact text state covers its prefix, so the
+    /// conversation's durable replay state still restores it.
+    pub(super) fn maybe_demote_idle_prefixes(&mut self) -> bool {
+        let Some(since) = self.prefix_states.idle_since() else {
+            return false;
+        };
+        let delay = self.prefix_states.idle_demote_delay();
+        let now = std::time::Instant::now();
+        let due = since.checked_add(delay).unwrap_or(now);
+        if now < due {
+            if let Some(disk) = self.disk.as_ref() {
+                disk.set_wake_at(Some(due));
+            }
+            return false;
+        }
+        // `idle_since` is set only once the scheduler has no open turn; the
+        // rest are independent guards against work that may still be in
+        // flight while no turn is open.
+        if !self.open_turns.is_empty()
+            || self.exclusive_turn
+            || !self.prefix_states.decode_tracks.is_empty()
+            || !self.prefill_runs.is_empty()
+            || !self.media_specs.is_empty()
+            || !self.active_scheduled_seqs.is_empty()
+            || self.decoder.has_pending_tree_commit()
+            || self.decoder.ssd_kv.is_some()
+            || self.paged_restore_pending
+        {
+            return false;
+        }
+        let Some(disk) = self.disk.as_ref() else {
+            self.prefix_states.clear_idle();
+            return false;
+        };
+        if !disk.is_open() {
+            self.prefix_states.clear_idle();
+            disk.set_wake_at(None);
+            return false;
+        }
+        if !disk.quiescent()
+            || !disk.drain_writer(std::time::Duration::from_millis(50))
+            || self
+                .decoder
+                .paged
+                .as_ref()
+                .is_some_and(|adapter| !adapter.pending_pool_write_arrays_for_eval().is_empty())
+        {
+            disk.set_wake_at(Some(now + std::time::Duration::from_millis(250)));
+            return false;
+        }
+        let plan = self
+            .prefix_states
+            .plan_idle_demotion(&|entry| disk.entry_ssd_intact(entry));
+        if plan.durable.is_empty() && plan.checkpoints.is_empty() {
+            self.prefix_states.clear_idle();
+            if let Some(disk) = self.disk.as_ref() {
+                disk.set_wake_at(None);
+            }
+            return false;
+        }
+        for id in &plan.durable {
+            self.prefix_states.release(*id);
+        }
+        for id in &plan.checkpoints {
+            let _ = self.prefix_states.retire_checkpoint(*id);
+        }
+        let mut evicted = 0u32;
+        let mut freed = 0u64;
+        if let Some(adapter) = self.decoder.paged.as_mut() {
+            evicted = adapter.evict_cached_prefix_blocks_outside(&plan.keep);
+            let want = adapter.pool_allocated_bytes().unwrap_or(0);
+            if want > 0 {
+                freed = adapter.try_release_pool_extents(want, false);
+            }
+        }
+        self.prefix_states.clear_idle();
+        if let Some(disk) = self.disk.as_ref() {
+            disk.set_wake_at(None);
+        }
+        self.telemetry.sync(&self.prefix_states);
+        tracing::info!(
+            target: "mlx_core::qwen4_exp::prefix",
+            durable_states = plan.durable.len(),
+            disposable_checkpoints = plan.checkpoints.len(),
+            evicted_blocks = evicted,
+            released_pool_bytes = freed,
+            "demoted inactive prefix states to the SSD tier"
+        );
+        true
     }
 
     /// After a decode step and on every drive pass: the disk's landings,
@@ -3919,8 +4027,12 @@ impl Inner {
             );
             let cell = match read {
                 super::prefix_disk::Read::Cell(cell) => cell,
-                super::prefix_disk::Read::Busy => return None,
+                super::prefix_disk::Read::Busy => {
+                    self.prefix_states.counters.disk_read_busy += 1;
+                    return None;
+                }
                 super::prefix_disk::Read::Failed => {
+                    self.prefix_states.counters.disk_read_failed += 1;
                     self.prefix_states.store.remove(id);
                     continue;
                 }
@@ -4432,8 +4544,9 @@ impl Inner {
     /// checkpoint capture + turn-end promotion to RAM/SSD) is active.
     ///
     /// Enabled on direct BF16 paged CUDA (`!host_has_metal() && cuda_ops_available()`)
-    /// when native MTP is off (`!self.has_mtp`). Metal keeps prefill-only state
-    /// publication (see [`Self::metal_single_pass_prefix_enabled`]).
+    /// when native MTP is off (`!self.has_mtp`). Metal prefill checkpoints are
+    /// separate (see [`Self::metal_single_pass_prefix_enabled`]), and Metal
+    /// INT8 + DFlash2 rolling decode checkpoints have their own gate.
     pub fn design_b_bf16_enabled(&self) -> bool {
         !crate::accelerator::host_has_metal()
             && crate::accelerator::cuda_ops_available()
@@ -4453,6 +4566,44 @@ impl Inner {
                 crate::transformer::KvFormat::Bf16 | crate::transformer::KvFormat::Nvfp4
             )
             && !self.has_mtp
+    }
+
+    /// Whether the Metal INT8 decode-prefix checkpoints are active.
+    ///
+    /// This is the direct Metal counterpart of the Design B rolling decode
+    /// checkpoint path. It is intentionally text/DFlash2-only, requires an
+    /// intact paged direct store, uses pass-invariant token block keys (the
+    /// target block keys must match a future prompt that contains the
+    /// generated tokens). Ineligible loads keep the prompt-only reuse path.
+    fn metal_int8_decode_prefix_enabled(&self) -> bool {
+        crate::accelerator::host_has_metal()
+            && self.decoder.paged.is_some()
+            && self.decoder.weights.plan.direct
+            && !self.decoder.weights.plan.partial_direct_gate
+            && !self.has_mtp
+            && self.draft.is_some()
+            && !self.exclusive_turn
+            && self.decoder.media_digests.is_empty()
+            && !self.decoder.has_media_rope()
+            && matches!(
+                self.decoder.config.kv_format,
+                crate::transformer::KvFormat::Int8
+            )
+            && self.decoder.prefill_slice_size() > 0
+            && self
+                .decoder
+                .prefill_slice_size()
+                .is_multiple_of(prefix_state::BLOCK_ROWS)
+            && self.decoder.config.indexer_compress_ratio > 0
+            && prefix_state::BLOCK_ROWS.is_multiple_of(self.decoder.config.indexer_compress_ratio)
+    }
+
+    /// Union of the CUDA Design B gate and the Metal INT8 decode-prefix gate.
+    /// All rolling-checkpoint store/preflight/capture/promote sites use this
+    /// predicate; the two gates themselves stay mutually exclusive by backend
+    /// and KV format.
+    pub(super) fn decode_checkpoint_enabled(&self) -> bool {
+        self.design_b_bf16_enabled() || self.metal_int8_decode_prefix_enabled()
     }
 
     /// Whether single-pass Metal prefill checkpointing is active: omits
@@ -4535,7 +4686,9 @@ impl Inner {
     }
 
     fn pass_invariant_text_keys_enabled(&self) -> bool {
-        self.design_b_bf16_enabled() || self.metal_single_pass_prefix_enabled()
+        self.design_b_bf16_enabled()
+            || self.metal_single_pass_prefix_enabled()
+            || self.metal_int8_decode_prefix_enabled()
     }
 
     fn rolling_checkpoint_referenced(
@@ -4609,8 +4762,9 @@ impl Inner {
         }
     }
 
-    /// Store a pre-captured BF16 rolling decode `Cell` at `depth` (must be a
-    /// positive multiple of `BLOCK_ROWS = 32`) as a disposable
+    /// Store a pre-captured rolling decode `Cell` (Design B BF16 CUDA or the
+    /// Metal INT8 decode-prefix feature) at `depth` (must be a positive
+    /// multiple of `BLOCK_ROWS = 32`) as a disposable
     /// `StateClass::Checkpoint`, registering blocks `0..depth/32` and retiring
     /// only this turn's previous rolling decode checkpoint.
     pub(super) fn store_bf16_decode_checkpoint(
@@ -4620,7 +4774,7 @@ impl Inner {
         cell: prefix_state::Cell,
     ) {
         use crate::models::qwen3_5::dflash2_state::store::{Lineage, StateClass, lineage_bytes};
-        if !self.design_b_bf16_enabled()
+        if !self.decode_checkpoint_enabled()
             || depth == 0
             || !depth.is_multiple_of(prefix_state::BLOCK_ROWS)
         {
@@ -4817,7 +4971,7 @@ impl Inner {
     /// checkpoint still held live while the new cell is allocated.
     pub fn preflight_bf16_decode_checkpoint(&mut self, seq: SeqId, depth: usize) -> bool {
         use crate::models::qwen3_5::dflash2_state::store::lineage_bytes;
-        if !self.design_b_bf16_enabled()
+        if !self.decode_checkpoint_enabled()
             || depth == 0
             || !depth.is_multiple_of(prefix_state::BLOCK_ROWS)
         {
@@ -4893,7 +5047,7 @@ impl Inner {
     }
 
     fn maybe_capture_bf16_decode_checkpoint_with_stride(&mut self, seq: SeqId, stride: usize) {
-        if !self.design_b_bf16_enabled() || self.active_seq != Some(seq) {
+        if !self.decode_checkpoint_enabled() || self.active_seq != Some(seq) {
             return;
         }
         let depth = self.decoder.history.len();
@@ -4926,8 +5080,9 @@ impl Inner {
         self.maybe_capture_bf16_decode_checkpoint_with_stride(seq, prefix_state::BLOCK_ROWS);
     }
 
-    /// Turn-end promotion for Design B: validates `seq`'s deepest rolling decode
-    /// `StateClass::Checkpoint`, promotes it to durable `StateClass::Ordinary`,
+    /// Turn-end promotion for rolling decode checkpoints: validates the deepest
+    /// rolling `StateClass::Checkpoint`, promotes it to durable
+    /// `StateClass::Ordinary`,
     /// ensures its KV blocks are registered, and extends SSD write-behind
     /// (`disk.start` + `disk.published` + `disk.top_up`). Retires unpromoted
     /// checkpoints on `reuse == false` or stale mismatch.
@@ -4938,12 +5093,12 @@ impl Inner {
         seq: SeqId,
         reuse: bool,
     ) -> Option<EntryId> {
-        if reuse && self.design_b_bf16_enabled() {
+        if reuse && self.decode_checkpoint_enabled() {
             self.maybe_capture_bf16_decode_checkpoint_exact(seq);
         }
         let track = self.prefix_states.decode_tracks.remove(&seq)?;
         let (cp_id, cp_pub, depth) = track.checkpoint?;
-        if !reuse || !track.reuse || track.is_media || !self.design_b_bf16_enabled() {
+        if !reuse || !track.reuse || track.is_media || !self.decode_checkpoint_enabled() {
             self.retire_rolling_decode_checkpoint(cp_id, cp_pub);
             self.telemetry.sync(&self.prefix_states);
             return None;
@@ -5017,7 +5172,7 @@ impl Inner {
             target: "mlx_core::qwen4_exp::prefix",
             seq,
             depth,
-            "promoted Design B BF16 rolling decode checkpoint on turn close"
+            "promoted rolling decode checkpoint on turn close"
         );
         Some(cp_id)
     }
@@ -5522,6 +5677,15 @@ impl HybridSchedulerBackend for Inner {
     fn supports_scheduled_speculation(&self) -> bool {
         self.has_mtp || self.draft.is_some()
     }
+    /// Metal Qwen4 multi-lane verify trees are validated through 8 lanes;
+    /// CUDA keeps the scheduler's 4-lane default.
+    fn multi_lane_tree_max_lanes(&self) -> usize {
+        if crate::accelerator::host_has_metal() && !super::cuda_qwen4_fast_enabled() {
+            8
+        } else {
+            4
+        }
+    }
     fn scheduled_draft_allowance(&self, params: &crate::engine::params::ChatParams) -> u32 {
         if self.draft.is_none()
             && self.decoder.weights.inline_mtp_block.is_some()
@@ -5762,6 +5926,12 @@ impl HybridSchedulerBackend for Inner {
     }
     fn scheduled_turn_closed(&mut self, seq: SeqId) {
         set_last_prefill_slice_synchronized(self, false);
+        if let Some(adapter) = self.decoder.paged.as_ref() {
+            self.decoder
+                .weights
+                .live
+                .sync_prefix_cache_evictions(adapter.prefix_cache_evictions());
+        }
         self.media_specs.remove(&seq);
         self.prefill_runs.remove(&seq);
         self.decoder.clear_scheduled_chunk_ple_for(seq);
@@ -7240,7 +7410,9 @@ impl HybridSchedulerBackend for Inner {
         {
             return self.poll_disk_landings();
         }
-        self.top_up_disk()
+        let landed = self.top_up_disk();
+        self.maybe_demote_idle_prefixes();
+        landed
     }
     fn replace_cached_token_history(&mut self, history: Vec<u32>) {
         self.saved_history = super::SavedHistory::Override(history);

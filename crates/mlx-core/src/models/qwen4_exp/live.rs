@@ -125,6 +125,59 @@ pub struct Live {
     pub draft_one_row_cycles: AtomicU64,
     /// Decode steps that ran the rows of 2-4 scheduled turns in one pass.
     pub lane_steps: AtomicU64,
+    /// Scheduled DFlash2 verify-tree cycles since load, and the tree widths,
+    /// proposal/verify/commit wall times they spent. Solo cycles are counted
+    /// per turn; multi-lane cycles are counted per wave with their lane and
+    /// total tree-node sums so the per-lane averages stay recoverable.
+    pub tree_solo_cycles: AtomicU64,
+    pub tree_solo_nodes: AtomicU64,
+    pub tree_solo_propose_micros: AtomicU64,
+    pub tree_solo_verify_micros: AtomicU64,
+    /// The solo verify forward call (graph build plus final eval) and the
+    /// final eval alone. `tree_solo_verify_micros` minus the forward time is
+    /// the outer readback/sync; forward minus eval is graph build and other
+    /// pre-eval host work.
+    pub tree_solo_verify_forward_micros: AtomicU64,
+    pub tree_solo_verify_eval_micros: AtomicU64,
+    pub tree_solo_commit_micros: AtomicU64,
+    pub tree_multi_cycles: AtomicU64,
+    pub tree_multi_lanes: AtomicU64,
+    pub tree_multi_nodes: AtomicU64,
+    pub tree_multi_propose_micros: AtomicU64,
+    pub tree_multi_verify_micros: AtomicU64,
+    pub tree_multi_commit_micros: AtomicU64,
+    /// Time the multi-lane tree entry spent draining a previous deferred
+    /// tree commit before it could propose, and how many entries paid it.
+    pub tree_commit_wait_micros: AtomicU64,
+    pub tree_commit_wait_calls: AtomicU64,
+    /// Synchronous per-PLE-layer `ple_embeddings_tree_lanes` calls inside the
+    /// multi-lane tree pass. The other PLE paths arm an async batch.
+    pub tree_ple_micros: AtomicU64,
+    pub tree_ple_calls: AtomicU64,
+    /// The same multi-lane verify counters split by wave lane count (2, 3,
+    /// 4). These sum into the aggregate fields above.
+    pub tree_multi2_cycles: AtomicU64,
+    pub tree_multi2_nodes: AtomicU64,
+    pub tree_multi2_verify_micros: AtomicU64,
+    pub tree_multi2_accepted: AtomicU64,
+    pub tree_multi3_cycles: AtomicU64,
+    pub tree_multi3_nodes: AtomicU64,
+    pub tree_multi3_verify_micros: AtomicU64,
+    pub tree_multi3_accepted: AtomicU64,
+    pub tree_multi4_cycles: AtomicU64,
+    pub tree_multi4_nodes: AtomicU64,
+    pub tree_multi4_verify_micros: AtomicU64,
+    pub tree_multi4_accepted: AtomicU64,
+    /// Wall time of the verify forward call (graph build plus final eval) and
+    /// of the inner final eval itself. `tree_multi_verify_micros` minus the
+    /// forward time is the outer readback/sync; forward minus eval is graph
+    /// build and other host work before the final eval.
+    pub tree_multi_verify_forward_micros: AtomicU64,
+    pub tree_multi_verify_eval_micros: AtomicU64,
+    /// Cached-only paged-KV prefix blocks eviction count mirrored from the
+    /// adapter's block allocator. A cumulative counter, so per-turn trace rows
+    /// diff it; a rising delta is the prefix cache losing hot KV.
+    pub prefix_cache_evicted_blocks: AtomicU64,
     pub fallback: Mutex<Option<Fallback>>,
     /// Tests hold the direct fill before its first layer until a pass waits
     /// for one.
@@ -203,6 +256,38 @@ impl Default for Live {
             promotion_refusals: AtomicU64::new(0),
             draft_one_row_cycles: AtomicU64::new(0),
             lane_steps: AtomicU64::new(0),
+            tree_solo_cycles: AtomicU64::new(0),
+            tree_solo_nodes: AtomicU64::new(0),
+            tree_solo_propose_micros: AtomicU64::new(0),
+            tree_solo_verify_micros: AtomicU64::new(0),
+            tree_solo_verify_forward_micros: AtomicU64::new(0),
+            tree_solo_verify_eval_micros: AtomicU64::new(0),
+            tree_solo_commit_micros: AtomicU64::new(0),
+            tree_multi_cycles: AtomicU64::new(0),
+            tree_multi_lanes: AtomicU64::new(0),
+            tree_multi_nodes: AtomicU64::new(0),
+            tree_multi_propose_micros: AtomicU64::new(0),
+            tree_multi_verify_micros: AtomicU64::new(0),
+            tree_multi_commit_micros: AtomicU64::new(0),
+            tree_commit_wait_micros: AtomicU64::new(0),
+            tree_commit_wait_calls: AtomicU64::new(0),
+            tree_ple_micros: AtomicU64::new(0),
+            tree_ple_calls: AtomicU64::new(0),
+            tree_multi2_cycles: AtomicU64::new(0),
+            tree_multi2_nodes: AtomicU64::new(0),
+            tree_multi2_verify_micros: AtomicU64::new(0),
+            tree_multi2_accepted: AtomicU64::new(0),
+            tree_multi3_cycles: AtomicU64::new(0),
+            tree_multi3_nodes: AtomicU64::new(0),
+            tree_multi3_verify_micros: AtomicU64::new(0),
+            tree_multi3_accepted: AtomicU64::new(0),
+            tree_multi4_cycles: AtomicU64::new(0),
+            tree_multi4_nodes: AtomicU64::new(0),
+            tree_multi4_verify_micros: AtomicU64::new(0),
+            tree_multi4_accepted: AtomicU64::new(0),
+            tree_multi_verify_forward_micros: AtomicU64::new(0),
+            tree_multi_verify_eval_micros: AtomicU64::new(0),
+            prefix_cache_evicted_blocks: AtomicU64::new(0),
             fallback: Mutex::new(None),
             #[cfg(any(test, feature = "test-hooks"))]
             fill_hold: FillHold::default(),
@@ -211,6 +296,134 @@ impl Default for Live {
 }
 
 impl Live {
+    #[inline]
+    fn millis_to_micros(ms: f64) -> u64 {
+        if ms.is_finite() && ms > 0.0 {
+            (ms * 1000.0).round() as u64
+        } else {
+            0
+        }
+    }
+
+    pub fn record_solo_tree(
+        &self,
+        nodes: usize,
+        propose_ms: f64,
+        verify_ms: f64,
+        verify_forward_ms: f64,
+        verify_eval_ms: f64,
+    ) {
+        self.tree_solo_cycles.fetch_add(1, Ordering::Relaxed);
+        self.tree_solo_nodes
+            .fetch_add(nodes as u64, Ordering::Relaxed);
+        self.tree_solo_propose_micros
+            .fetch_add(Self::millis_to_micros(propose_ms), Ordering::Relaxed);
+        self.tree_solo_verify_micros
+            .fetch_add(Self::millis_to_micros(verify_ms), Ordering::Relaxed);
+        self.tree_solo_verify_forward_micros
+            .fetch_add(Self::millis_to_micros(verify_forward_ms), Ordering::Relaxed);
+        self.tree_solo_verify_eval_micros
+            .fetch_add(Self::millis_to_micros(verify_eval_ms), Ordering::Relaxed);
+    }
+
+    pub fn record_solo_tree_commit(&self, commit_ms: f64) {
+        self.tree_solo_commit_micros
+            .fetch_add(Self::millis_to_micros(commit_ms), Ordering::Relaxed);
+    }
+
+    pub fn record_multi_tree_verify(
+        &self,
+        lanes: usize,
+        nodes: usize,
+        propose_ms: f64,
+        verify_ms: f64,
+    ) {
+        let propose_us = Self::millis_to_micros(propose_ms);
+        let verify_us = Self::millis_to_micros(verify_ms);
+        self.tree_multi_cycles.fetch_add(1, Ordering::Relaxed);
+        self.tree_multi_lanes
+            .fetch_add(lanes as u64, Ordering::Relaxed);
+        self.tree_multi_nodes
+            .fetch_add(nodes as u64, Ordering::Relaxed);
+        self.tree_multi_propose_micros
+            .fetch_add(propose_us, Ordering::Relaxed);
+        self.tree_multi_verify_micros
+            .fetch_add(verify_us, Ordering::Relaxed);
+        match lanes {
+            2 => {
+                self.tree_multi2_cycles.fetch_add(1, Ordering::Relaxed);
+                self.tree_multi2_nodes
+                    .fetch_add(nodes as u64, Ordering::Relaxed);
+                self.tree_multi2_verify_micros
+                    .fetch_add(verify_us, Ordering::Relaxed);
+            }
+            3 => {
+                self.tree_multi3_cycles.fetch_add(1, Ordering::Relaxed);
+                self.tree_multi3_nodes
+                    .fetch_add(nodes as u64, Ordering::Relaxed);
+                self.tree_multi3_verify_micros
+                    .fetch_add(verify_us, Ordering::Relaxed);
+            }
+            4 => {
+                self.tree_multi4_cycles.fetch_add(1, Ordering::Relaxed);
+                self.tree_multi4_nodes
+                    .fetch_add(nodes as u64, Ordering::Relaxed);
+                self.tree_multi4_verify_micros
+                    .fetch_add(verify_us, Ordering::Relaxed);
+            }
+            _ => {}
+        }
+    }
+
+    pub fn record_multi_tree_commit(&self, commit_ms: f64) {
+        self.tree_multi_commit_micros
+            .fetch_add(Self::millis_to_micros(commit_ms), Ordering::Relaxed);
+    }
+
+    pub fn record_multi_tree_accepted(&self, lanes: usize, accepted: usize) {
+        let accepted = accepted as u64;
+        match lanes {
+            2 => self
+                .tree_multi2_accepted
+                .fetch_add(accepted, Ordering::Relaxed),
+            3 => self
+                .tree_multi3_accepted
+                .fetch_add(accepted, Ordering::Relaxed),
+            4 => self
+                .tree_multi4_accepted
+                .fetch_add(accepted, Ordering::Relaxed),
+            _ => 0,
+        };
+    }
+
+    pub fn record_multi_tree_verify_forward(&self, forward_ms: f64) {
+        self.tree_multi_verify_forward_micros
+            .fetch_add(Self::millis_to_micros(forward_ms), Ordering::Relaxed);
+    }
+
+    pub fn record_multi_tree_verify_eval(&self, elapsed: std::time::Duration) {
+        self.tree_multi_verify_eval_micros
+            .fetch_add(elapsed.as_micros() as u64, Ordering::Relaxed);
+    }
+
+    /// Mirror the block allocator's cumulative prefix-cache eviction count.
+    pub fn sync_prefix_cache_evictions(&self, blocks: u64) {
+        self.prefix_cache_evicted_blocks
+            .store(blocks, Ordering::Relaxed);
+    }
+
+    pub fn record_tree_commit_wait(&self, elapsed: std::time::Duration) {
+        self.tree_commit_wait_calls.fetch_add(1, Ordering::Relaxed);
+        self.tree_commit_wait_micros
+            .fetch_add(elapsed.as_micros() as u64, Ordering::Relaxed);
+    }
+
+    pub fn record_tree_ple(&self, elapsed: std::time::Duration) {
+        self.tree_ple_calls.fetch_add(1, Ordering::Relaxed);
+        self.tree_ple_micros
+            .fetch_add(elapsed.as_micros() as u64, Ordering::Relaxed);
+    }
+
     /// Each since-load counter a prefill pass moves, with its prefill share.
     pub fn prefill_shares(&self) -> [(&AtomicU64, &AtomicU64); 6] {
         [

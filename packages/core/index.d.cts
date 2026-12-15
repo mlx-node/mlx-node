@@ -3979,6 +3979,12 @@ export interface ChatStreamProgress {
    */
   slotReason?: 'exclusive' | 'coalesce' | 'prefill_order' | 'memory' | 'lane' | undefined;
   /**
+   * The last non-`none` slot reason observed for this turn; retained after
+   * the turn leaves `slot`. `slot_reason` remains the live reason while
+   * `phase == 'slot'`.
+   */
+  lastSlotReason?: 'exclusive' | 'coalesce' | 'prefill_order' | 'memory' | 'lane' | undefined;
+  /**
    * Milliseconds from the request's creation to the model thread taking
    * it off its channel; runs until then, then frozen.
    */
@@ -4008,6 +4014,12 @@ export interface ChatStreamProgress {
   prefillElapsedMs?: number;
   /** Milliseconds from the first token to now, or to the end of the turn. */
   decodeElapsedMs?: number;
+  /**
+   * Milliseconds from native request creation to the first sampled token,
+   * including native wait, slot and prepare time; absent until the first
+   * token. Streaming turns only.
+   */
+  firstTokenMs?: number;
   /**
    * Milliseconds from the start of a whole turn to its prefill start,
    * when the prefill start moved there: `prefill_elapsed_ms` counted
@@ -6353,15 +6365,20 @@ export interface PerformanceMetrics {
    */
   itlMs?: ItlStats;
   /**
-   * Optional per-turn scheduler TTFT attribution (ms). Present on ledger-scheduled
+   * Optional per-turn scheduler TTFT attribution (ms). Present on scheduled
    * turns when per-request `perfMetrics: true`.
    */
   ttftPartsMs?: TurnTtftPartsMs;
   /**
-   * Optional per-turn scheduler decode-gap cause counters. Present on ledger-scheduled
-   * turns when per-request `perfMetrics: true`.
+   * Optional per-turn scheduler decode-gap cause counters. Present on
+   * scheduled turns when per-request `perfMetrics: true`.
    */
   decodeGapCauses?: TurnDecodeGapCauses;
+  /**
+   * Optional per-turn paged-KV pool-grow timing. Present on scheduled
+   * paged turns when per-request `perfMetrics: true`.
+   */
+  poolGrow?: PoolGrowStats;
 }
 
 export interface PhaseProfile {
@@ -6391,6 +6408,40 @@ export interface PipelineStats {
   loadingMs: number;
   /** Milliseconds spent in the serving creations. */
   servingMs: number;
+}
+
+/**
+ * Paged-KV pool-grow timings from the `[MLX_TRACE] paged pool_grow` line.
+ *
+ * The adapter keeps these counters cumulative since load; the scheduler
+ * takes a snapshot at a turn's admission baseline and reports the delta at
+ * finish. Only successful grows that reach the trace line are counted. A
+ * grow that fails (including one that swapped some layers before failing)
+ * logs a warning without grow stats and is not represented here.
+ *
+ * `alloc_ms` / `copy_ms` / `sync_ms` / `oom_retries` are only accumulated
+ * when the grow reports batches > 0, mirroring the trace line's stats.
+ */
+export interface PoolGrowStats {
+  /** Successful pool grows recorded. */
+  count: number;
+  /** Wall time from `try_grow_pool` start to the trace point (ms). */
+  totalMs: number;
+  /**
+   * `try_grow_pool` start to `grow_to` start: GPU stream drains, pending
+   * pool-write flush and admission/headroom waits (ms).
+   */
+  drainMs: number;
+  /** `grow_to`, allocator growth and notification time (ms). */
+  growMs: number;
+  /** Per-layer allocation time inside `grow_to` (ms). */
+  allocMs: number;
+  /** Per-layer old-buffer copy time inside `grow_to` (ms). */
+  copyMs: number;
+  /** Per-layer allocation/copy synchronization inside `grow_to` (ms). */
+  syncMs: number;
+  /** OOM retries inside `grow_to`. */
+  oomRetries: number;
 }
 
 /**
@@ -7340,6 +7391,68 @@ export interface Qwen4ExpResidencyInfo {
    */
   laneSteps: number;
   /**
+   * Scheduled DFlash2 verify-tree cycles since load, by tree path, with
+   * the tree widths and phase wall times they spent. Solo cycles count per
+   * turn; multi-lane cycles count per wave and carry separate lane and
+   * total-node sums. Microsecond fields are cumulative wall time.
+   */
+  treeSoloCycles: number;
+  treeSoloNodes: number;
+  treeSoloProposeMicros: number;
+  treeSoloVerifyMicros: number;
+  /**
+   * Solo verify split: the forward call (graph build plus final eval) and
+   * the final eval alone. The outer readback/sync is `verify - forward`.
+   */
+  treeSoloVerifyForwardMicros: number;
+  treeSoloVerifyEvalMicros: number;
+  treeSoloCommitMicros: number;
+  treeMultiCycles: number;
+  treeMultiLanes: number;
+  treeMultiNodes: number;
+  treeMultiProposeMicros: number;
+  treeMultiVerifyMicros: number;
+  treeMultiCommitMicros: number;
+  /**
+   * Multi-lane tree entries that had to drain a previous deferred tree
+   * commit before proposing, and the wall time those waits took.
+   */
+  treeCommitWaitCalls: number;
+  treeCommitWaitMicros: number;
+  /** Synchronous PLE layer calls inside the multi-lane tree pass. */
+  treePleCalls: number;
+  treePleMicros: number;
+  /**
+   * Multi-lane verify split by wave lane count 2/3/4: cycles, verify rows,
+   * verify wall time, and accepted draft tokens. These sum into the
+   * aggregate multi-lane fields above.
+   */
+  treeMulti2Cycles: number;
+  treeMulti2Nodes: number;
+  treeMulti2VerifyMicros: number;
+  treeMulti2Accepted: number;
+  treeMulti3Cycles: number;
+  treeMulti3Nodes: number;
+  treeMulti3VerifyMicros: number;
+  treeMulti3Accepted: number;
+  treeMulti4Cycles: number;
+  treeMulti4Nodes: number;
+  treeMulti4VerifyMicros: number;
+  treeMulti4Accepted: number;
+  /**
+   * Multi-lane tree verify split a second way: the verify forward call
+   * (graph build plus final eval) and the final eval alone. The remainder
+   * of `tree_multi_verify_micros` is outer readback/sync.
+   */
+  treeMultiVerifyForwardMicros: number;
+  treeMultiVerifyEvalMicros: number;
+  /**
+   * Cached-only paged-KV prefix blocks allocated away or evicted by the
+   * prefix cache since load. A rising delta means the hot KV prefix was
+   * lost under pool pressure, separate from administrative removals.
+   */
+  prefixCacheEvictedBlocks: number;
+  /**
    * Where the routed experts live: every one in a direct bank, partial
    * slots because the host refused the whole bank set or because the
    * store plan streams them, or per-row imports.
@@ -7468,6 +7581,20 @@ export interface Qwen4ExpResidencyInfo {
    */
   prefixDroppedKv: number;
   prefixDroppedMemory: number;
+  /**
+   * States a prune found stale (missing cached KV chain, or a changed
+   * grid), and RAM copies of stored states released or removed for any
+   * reason including durable RAM drops and command resets.
+   */
+  prefixStaleKvStates: number;
+  prefixStatesRamDropped: number;
+  /**
+   * Durable-state disk reads that hit the wait window (state stays on disk;
+   * the lookup falls back to an older RAM prefix) or failed and dropped the
+   * entry.
+   */
+  prefixDiskReadBusy: number;
+  prefixDiskReadFailed: number;
   /** The stored states' disk tier is open and takes writes. */
   prefixDiskEnabled: boolean;
   /** States waiting for their disk write, the one in flight included. */

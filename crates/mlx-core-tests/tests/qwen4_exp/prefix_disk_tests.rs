@@ -1853,6 +1853,163 @@ fn memory_takes_the_ram_copy_and_keeps_the_disk_state() {
     assert_eq!(inner.prefix_states.store.bytes().entries, left);
 }
 
+/// An idle session demotes its non-media text states to the SSD tier and
+/// frees their hot KV blocks: the durable replay state loses only its RAM
+/// copy, a disposable checkpoint covered by it is retired, and a later
+/// request restores the replay state and its KV chain from disk.
+/// Mutation: idle demotion drops RAM without evicting the pool chain, or
+/// restores through a RAM state → red.
+#[test]
+fn idle_demotion_moves_inactive_prefix_ram_to_ssd_and_restores() {
+    let _host = memory::scoped_fixture_host();
+    let root = Root::new();
+    let mut inner = on_disk(reuse_inner(), &root);
+    let a = prompt(100, 1);
+    turn(&mut inner, 1, &a);
+    // Release the live request so the published KV chain is cache-only, as
+    // it is after the last turn of an idle session.
+    inner.finalize_paged_turn(false, 0);
+    inner.save_paged_history(&[], &[], false, true).unwrap();
+    settle(&mut inner);
+    let replay = entry_at(&inner, 96).id();
+    assert!(entry_at(&inner, 96).ram().is_some());
+    assert!(prefix_state::durable(entry_at(&inner, 96)));
+    let chain = entry_at(&inner, 96).chain().to_vec();
+    let before = inner
+        .decoder
+        .paged
+        .as_ref()
+        .unwrap()
+        .block_telemetry()
+        .unwrap();
+    assert!(before.allocated_blocks > 0);
+    assert_eq!(
+        before.allocated_blocks, before.reclaimable_blocks,
+        "the released turn's blocks are all cache-only"
+    );
+
+    inner.prefix_states.idle_demote_delay_override = Some(Duration::ZERO);
+    inner.set_turn_cancel_flag(None);
+    tick(&mut inner);
+
+    let kept = inner
+        .prefix_states
+        .store
+        .get(replay)
+        .expect("the state stays");
+    assert!(kept.ram().is_none());
+    assert!(prefix_state::durable(kept));
+    assert!(disk(&inner).entry_ssd_intact(kept));
+    assert!(
+        inner
+            .prefix_states
+            .store
+            .entries()
+            .all(|entry| entry.depth() != 64),
+        "the disposable checkpoint covered by the replay state is retired"
+    );
+    let after = inner
+        .decoder
+        .paged
+        .as_ref()
+        .unwrap()
+        .block_telemetry()
+        .unwrap();
+    assert!(after.allocated_blocks < before.allocated_blocks);
+    assert!(after.reclaimable_blocks < before.reclaimable_blocks);
+    assert_eq!(
+        inner
+            .decoder
+            .paged
+            .as_ref()
+            .unwrap()
+            .prefix_cached_len(&chain),
+        0,
+        "the demoted state's hot KV chain is gone"
+    );
+    assert!(inner.prefix_states.counters.ram_dropped >= 2);
+    assert!(inner.prefix_states.counters.retired >= 1);
+
+    let b = fork(&a, 98, 110, 2);
+    let (cached, logits) = turn(&mut inner, 2, &b);
+    assert_eq!(cached, 96);
+    assert_eq!(count(&inner.telemetry.disk_restored), 1);
+    assert_eq!(logits, cold_logits_on(reuse_inner(), &b));
+    finish(&mut inner);
+}
+
+/// An open turn suppresses the idle window, and pending SSD writes keep the
+/// state RAM-resident until its whole chain is durable.
+#[test]
+fn idle_demotion_waits_for_an_open_turn_and_durability() {
+    let _host = memory::scoped_fixture_host();
+    let root = Root::new();
+    let mut inner = on_disk(reuse_inner(), &root);
+    let a = prompt(100, 1);
+    turn(&mut inner, 1, &a);
+    inner.finalize_paged_turn(false, 0);
+    inner.save_paged_history(&[], &[], false, true).unwrap();
+    inner.prefix_states.idle_demote_delay_override = Some(Duration::ZERO);
+
+    inner.open_turns.insert(99);
+    inner.set_turn_cancel_flag(None);
+    tick(&mut inner);
+    assert!(entry_at(&inner, 96).ram().is_some());
+    inner.open_turns.remove(&99);
+
+    // The state/chain is still owed to the tier: no RAM release yet.
+    inner.set_turn_cancel_flag(None);
+    tick(&mut inner);
+    assert!(entry_at(&inner, 96).ram().is_some());
+
+    settle(&mut inner);
+    tick(&mut inner);
+    assert!(entry_at(&inner, 96).ram().is_none());
+    assert!(prefix_state::durable(entry_at(&inner, 96)));
+}
+
+/// Idle demotion also gives the freed KV extents back to the host: the pool
+/// shrinks from its grown size down to its configured runway.
+/// Mutation: evict prefix-cache blocks without releasing pool extents → red.
+#[test]
+fn idle_demotion_shrinks_the_pool_toward_its_runway() {
+    let _host = memory::scoped_fixture_host();
+    let root = Root::new();
+    let mut inner = on_disk(reuse_inner(), &root);
+    let a = prompt(100, 1);
+    turn(&mut inner, 1, &a);
+    inner.finalize_paged_turn(false, 0);
+    inner.save_paged_history(&[], &[], false, true).unwrap();
+    settle(&mut inner);
+    let adapter = inner.decoder.paged.as_mut().unwrap();
+    let before = adapter.block_telemetry().unwrap().total_blocks;
+    assert!(before > 16, "fixture pool must have room to shrink");
+    adapter.set_extent_growth(4);
+    adapter.set_extent_runway_blocks(8);
+
+    inner.prefix_states.idle_demote_delay_override = Some(Duration::ZERO);
+    inner.set_turn_cancel_flag(None);
+    tick(&mut inner);
+
+    let after = inner
+        .decoder
+        .paged
+        .as_ref()
+        .unwrap()
+        .block_telemetry()
+        .unwrap()
+        .total_blocks;
+    assert!(after < before, "the pool shrank {before} -> {after}");
+    assert!(after <= 12, "the pool reached its runway: {after}");
+    assert!(entry_at(&inner, 96).ram().is_none());
+
+    let b = fork(&a, 98, 110, 2);
+    let (cached, logits) = turn(&mut inner, 2, &b);
+    assert_eq!(cached, 96);
+    assert_eq!(logits, cold_logits_on(reuse_inner(), &b));
+    finish(&mut inner);
+}
+
 /// A state published again at the block of a state on disk only takes its
 /// RAM copy back there: one entry at the block, both copies, nothing
 /// waiting and nothing encoded again.

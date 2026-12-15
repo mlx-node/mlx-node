@@ -3554,7 +3554,7 @@ impl Inner {
                 // removing `pending` from `self.mtp.pending`.
                 let mut boundary_capture: Option<(usize, super::prefix_state::Cell)> = None;
                 let boundary_plan: Option<(usize, usize)> =
-                    if row.keep > 0 && self.design_b_bf16_enabled() {
+                    if row.keep > 0 && self.decode_checkpoint_enabled() {
                         match self.mtp.pending.get(&row.seq_id).map(|p| &p.target) {
                             Some(PendingTarget::Ticket(ticket)) => {
                                 let base_len = ticket.base_history_len;

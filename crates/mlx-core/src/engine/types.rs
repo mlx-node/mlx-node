@@ -477,6 +477,11 @@ pub struct ChatStreamProgress {
     /// or `'lane'` when waiting for a free lane or held turn.
     #[napi(ts_type = "'exclusive' | 'coalesce' | 'prefill_order' | 'memory' | 'lane' | undefined")]
     pub slot_reason: Option<String>,
+    /// The last non-`none` slot reason observed for this turn; retained after
+    /// the turn leaves `slot`. `slot_reason` remains the live reason while
+    /// `phase == 'slot'`.
+    #[napi(ts_type = "'exclusive' | 'coalesce' | 'prefill_order' | 'memory' | 'lane' | undefined")]
+    pub last_slot_reason: Option<String>,
     /// Milliseconds from the request's creation to the model thread taking
     /// it off its channel; runs until then, then frozen.
     pub wait_ms: f64,
@@ -499,6 +504,10 @@ pub struct ChatStreamProgress {
     pub prefill_elapsed_ms: Option<f64>,
     /// Milliseconds from the first token to now, or to the end of the turn.
     pub decode_elapsed_ms: Option<f64>,
+    /// Milliseconds from native request creation to the first sampled token,
+    /// including native wait, slot and prepare time; absent until the first
+    /// token. Streaming turns only.
+    pub first_token_ms: Option<f64>,
     /// Milliseconds from the start of a whole turn to its prefill start,
     /// when the prefill start moved there: `prefill_elapsed_ms` counted
     /// them before and no longer does.

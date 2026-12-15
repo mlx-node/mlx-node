@@ -60,6 +60,7 @@ import {
   enumOf,
   MetricsTrace,
   metricsEnvDisabled,
+  nonNegInt,
   RESIDENCY_DELTA_FIELDS,
   safeErrorCode,
   STATE_TIER_MODES,
@@ -232,6 +233,10 @@ export interface TurnRequestMeta {
   loadWaitMs?: number;
   resolveMs?: number;
   preDispatchMs?: number;
+  /** The handler's own full-history context preflight, outside `durationMs`. */
+  preflightMs?: number;
+  /** Handler entry time (ms since epoch), for the post-pre-dispatch host handoff. */
+  handlerStartedAt?: number;
   /** Set when the turn has a thinking budget: the request's own, or the server's option. */
   thinkingBudgetFrom?: TurnBudgetFrom;
 }
@@ -735,6 +740,17 @@ export class TurnTraceModel implements SessionCapableModel {
    * their cumulative counters isolated from `SHARED_WATERMARKS`.
    */
   private readonly modelColdWatermarks: TurnWatermarks = { cold: {}, sidecar: {}, governor: {} };
+  /**
+   * Last successful prompt per client session + call kind, for the
+   * opt-in `/perf-metrics` prefix-reuse diagnostic. This lives on the wrapper
+   * (not the model) and is updated for every successful turn so a later
+   * perf-metrics turn can compare against it even if the prior turn had the
+   * switch off.
+   */
+  private readonly lastPromptBySession = new Map<
+    string,
+    { promptTokens: number; cachedTokens: number; endMs: number }
+  >();
 
   // Optional members installed verbatim on this instance in the constructor
   // when — and only when — the inner model defines them. `declare` so the
@@ -1109,6 +1125,11 @@ export class TurnTraceModel implements SessionCapableModel {
       out.modelFormat = this.deps.identity.format;
       hasAny = true;
     }
+    const residency = readResidency(this.inner);
+    if (residency?.prefillChunkTokens !== undefined) {
+      out.nativePrefillChunk = residency.prefillChunkTokens;
+      hasAny = true;
+    }
     if (config != null) {
       if (typeof config.enableMtp === 'boolean') {
         out.enableMtp = config.enableMtp;
@@ -1153,6 +1174,7 @@ export class TurnTraceModel implements SessionCapableModel {
       if (perf.itlMs !== undefined) rec.itlMs = perf.itlMs;
       if (perf.ttftPartsMs !== undefined) rec.ttftPartsMs = perf.ttftPartsMs;
       if (perf.decodeGapCauses !== undefined) rec.decodeGapCauses = perf.decodeGapCauses;
+      if (perf.poolGrow !== undefined) rec.poolGrow = perf.poolGrow;
       if (perf.profilePhases !== undefined) rec.profilePhases = perf.profilePhases;
     }
     const endProcMem = this.readProcessMemory();
@@ -1210,6 +1232,31 @@ export class TurnTraceModel implements SessionCapableModel {
     }
   }
 
+  /**
+   * Compare this turn's prompt with the previous successful turn of the same
+   * client session and call kind. Updated for every success; emitted only on
+   * opt-in `/perf-metrics` turns.
+   */
+  private attachPromptReuse(ctx: TurnContext, rec: MetricsTraceInput): void {
+    if (ctx.clientSession === undefined) return;
+    const prompt = nonNegInt(rec.promptTokens);
+    if (prompt === undefined) return;
+    const cached = nonNegInt(rec.cachedTokens) ?? 0;
+    const key = `${ctx.clientSession}\u0000${ctx.clientCall ?? ''}`;
+    const previous = this.lastPromptBySession.get(key);
+    if (ctx.perfMetrics && previous !== undefined) {
+      rec.prevPromptTokens = previous.promptTokens;
+      rec.prevCachedTokens = previous.cachedTokens;
+      rec.prevTurnGapMs = Math.max(0, ctx.startMs - previous.endMs);
+      rec.prefixReuseLostTokens = Math.max(0, Math.min(previous.promptTokens, prompt) - cached);
+    }
+    this.lastPromptBySession.set(key, {
+      promptTokens: prompt,
+      cachedTokens: cached,
+      endMs: rec.ts,
+    });
+  }
+
   /** The fields every outcome shares: identity, timing, counts, overlap, memory, phase timers, pipelines. */
   private baseRecord(ctx: TurnContext, snap: TurnProgressSnapshot | null): MetricsTraceInput {
     const now = this.now();
@@ -1235,6 +1282,7 @@ export class TurnTraceModel implements SessionCapableModel {
       loadWaitMs: meta?.loadWaitMs,
       resolveMs: meta?.resolveMs,
       preDispatchMs: meta?.preDispatchMs,
+      preflightMs: meta?.preflightMs,
       thinkingBudget: ctx.thinkingBudget,
       thinkingBudgetFrom: meta?.thinkingBudgetFrom,
       ...(ctx.thinkingGuard ? { thinkingGuard: true as const } : {}),
@@ -1245,6 +1293,11 @@ export class TurnTraceModel implements SessionCapableModel {
       concurrency: ctx.concurrency,
       concurrencyPeak: ctx.concurrencyPeak,
     };
+    const sinceHandler =
+      meta?.handlerStartedAt !== undefined ? Math.max(0, ctx.startMs - meta.handlerStartedAt) : undefined;
+    if (sinceHandler !== undefined) {
+      rec.serverPrepMs = Math.max(0, sinceHandler - (meta?.preDispatchMs ?? 0));
+    }
     let memory: { activeBytes: number; peakBytes: number; cacheBytes?: number } | undefined;
     try {
       memory = (this.deps.memory ?? safeMemory)();
@@ -1260,10 +1313,16 @@ export class TurnTraceModel implements SessionCapableModel {
     if (snap !== null) {
       rec.waitMs = snap.waitMs;
       rec.slotMs = snap.slotMs;
-      rec.slotReason = snap.slotReason;
+      rec.slotReason = snap.slotReason ?? snap.lastSlotReason;
       rec.prepareMs = snap.prepareMs;
       rec.setupMs = snap.setupMs;
       rec.decodeElapsedMs = snap.decodeElapsedMs;
+      if (snap.firstTokenMs !== undefined) {
+        rec.nativeFirstTokenMs = snap.firstTokenMs;
+        if (sinceHandler !== undefined) {
+          rec.startToFirstTokenMs = sinceHandler + snap.firstTokenMs;
+        }
+      }
     }
     const begin = ctx.pipelines;
     const end = begin === null ? null : this.pipelineStats();
@@ -1315,6 +1374,7 @@ export class TurnTraceModel implements SessionCapableModel {
       rec.promptTokens = final.promptTokens;
       rec.promptParts = final.promptParts;
       rec.cachedTokens = final.cachedTokens ?? 0;
+      this.attachPromptReuse(ctx, rec);
       rec.outputTokens = final.numTokens;
       rec.reasoningTokens = final.reasoningTokens;
       Object.assign(rec, reasoningOutcomeOf(final));

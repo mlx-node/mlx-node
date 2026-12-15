@@ -870,6 +870,47 @@ describe('TurnTraceModel', () => {
     });
   });
 
+  it('records the retained slot reason and request-start first-token latency across wait/slot/server prep', async () => {
+    const model = new TurnTraceModel(
+      streamWith(() =>
+        progress({
+          phase: 'done',
+          lastSlotReason: 'prefill_order',
+          waitMs: 20,
+          slotMs: 5_300,
+          prepareMs: 30,
+          firstTokenMs: 5_350,
+          prefillTotal: 40,
+          prefillElapsedMs: 461,
+          decodeElapsedMs: 1_200,
+          generatedTokens: 10,
+        }),
+      ),
+      deps(),
+    );
+    for await (const _ of model.chatStreamSessionStart([], {
+      turnMeta: {
+        endpoint: 'messages',
+        preDispatchMs: 25,
+        handlerStartedAt: FIXED_NOW - 100,
+      },
+    } as TracedChatConfig)) {
+      // drains
+    }
+
+    const [line] = readTraceLines(dir);
+    expect(line).toMatchObject({
+      slotReason: 'prefill_order',
+      nativeFirstTokenMs: 5_350,
+      startToFirstTokenMs: 5_450,
+      waitMs: 20,
+      slotMs: 5_300,
+      prepareMs: 30,
+      serverPrepMs: 75,
+    });
+    expect(line.ttftMs).toBeUndefined();
+  });
+
   // Mutation: drop the outcome copy from `finishTurn` → red.
   it('records the thinking config and the native thought outcome, plain and streamed, stop and length', async () => {
     const outcome = {
@@ -2180,6 +2221,35 @@ describe('TurnTraceModel', () => {
     expect(readTraceLines(dir)[0]).toMatchObject(advance);
   });
 
+  it('passes the native Qwen4 prefill chunk through turnConfig without reusing the server paged tuning', async () => {
+    const info: Record<string, unknown> = {
+      residency: 'store-plan',
+      partialExpertSlots: 412,
+      expertCount: 512,
+      prefillChunkTokens: 4096,
+    };
+    for (const key of LOAD_RESIDENCY_FIELDS) info[key] = 0;
+    for (const key of RESIDENCY_DELTA_FIELDS) info[key] = 0;
+    const inner = Object.assign(makeInner({ hasBlockPagedCache: vi.fn(() => true) }), {
+      residencyInfo: () => info,
+    });
+
+    const savedChunk = process.env.MLX_PAGED_PREFILL_CHUNK_SIZE;
+    process.env.MLX_PAGED_PREFILL_CHUNK_SIZE = '2048';
+    try {
+      await new TurnTraceModel(inner, deps()).chatSessionStart([]);
+    } finally {
+      if (savedChunk === undefined) delete process.env.MLX_PAGED_PREFILL_CHUNK_SIZE;
+      else process.env.MLX_PAGED_PREFILL_CHUNK_SIZE = savedChunk;
+    }
+
+    const [line] = readTraceLines(dir);
+    expect(line.turnConfig).toMatchObject({
+      pagedPrefillChunk: 2048,
+      nativePrefillChunk: 4096,
+    });
+  });
+
   // MUTATION: leave the `prefix*` keys out of RESIDENCY_DELTA_FIELDS -> they are absent from the row -> red.
   it('a turn row carries the deltas of the prefix-state publications, refusals, skips and drops', async () => {
     const advance = {
@@ -2736,6 +2806,16 @@ describe('TurnTraceModel', () => {
         other: 0,
         prefillMs: 620,
       },
+      poolGrow: {
+        count: 1,
+        totalMs: 3.5,
+        drainMs: 1.25,
+        growMs: 2.0,
+        allocMs: 1.0,
+        copyMs: 0.5,
+        syncMs: 0.25,
+        oomRetries: 0,
+      },
       profilePhases: [
         { name: 'forward', totalMs: 300, avgUsPerToken: 30000, count: 10 },
         { name: 'bad phase with spaces', totalMs: 10, avgUsPerToken: 1000, count: 10 },
@@ -2895,6 +2975,7 @@ describe('TurnTraceModel', () => {
     expect('itlMs' in offLine!).toBe(false);
     expect('ttftPartsMs' in offLine!).toBe(false);
     expect('decodeGapCauses' in offLine!).toBe(false);
+    expect('poolGrow' in offLine!).toBe(false);
     expect('profilePhases' in offLine!).toBe(false);
     expect('turnMem' in offLine!).toBe(false);
     expect('turnGovDelta' in offLine!).toBe(false);
@@ -2904,6 +2985,7 @@ describe('TurnTraceModel', () => {
       itlMs: perfWithOptIn.itlMs,
       ttftPartsMs: perfWithOptIn.ttftPartsMs,
       decodeGapCauses: perfWithOptIn.decodeGapCauses,
+      poolGrow: perfWithOptIn.poolGrow,
       profilePhases: [{ name: 'forward', totalMs: 300, avgUsPerToken: 30000, count: 10 }],
       turnMem: {
         physFootprint: 4_100_000_000,
@@ -2930,6 +3012,49 @@ describe('TurnTraceModel', () => {
       turnMem: { physFootprint: 5_000_000_000, peakPhysFootprint: 5_000_000_000, diskReadBytesDelta: 0 },
     });
     expect(JSON.stringify(errLine)).not.toContain('password123');
+  });
+
+  it('reports prefix reuse against the previous successful prompt only when /perf-metrics is on', async () => {
+    const results = [
+      makeResult({ promptTokens: 139_715, cachedTokens: 126_240 }),
+      makeResult({ promptTokens: 160_548, cachedTokens: 61_312 }),
+      makeResult({ promptTokens: 171_687, cachedTokens: 160_544 }),
+    ];
+    let next = 0;
+    const inner = makeInner({
+      chatSessionStart: vi.fn(async () => results[next++]!),
+    });
+    const model = new TurnTraceModel(inner, deps());
+    const session = {
+      'x-grok-session-id': '01a274e0-6d45-731e-902a-5de76c76e72d',
+      'x-grok-turn-idx': '1',
+    };
+    const first: TracedChatConfig = {};
+    stampClient(first, session);
+    await model.chatSessionStart([], first);
+    const second: TracedChatConfig = {};
+    stampClient(second, { ...session, 'x-mlx-perf-metrics': 'true' });
+    await model.chatSessionStart([], second);
+    const third: TracedChatConfig = {};
+    stampClient(third, { ...session, 'x-mlx-perf-metrics': 'true' });
+    await model.chatSessionStart([], third);
+
+    const [firstLine, secondLine, thirdLine] = readTraceLines(dir);
+    expect('prefixReuseLostTokens' in firstLine!).toBe(false);
+    expect(secondLine).toMatchObject({
+      perfMetrics: true,
+      prevPromptTokens: 139_715,
+      prevCachedTokens: 126_240,
+      prevTurnGapMs: 0,
+      // The parent session's 139,715-token prompt lost its cached tail while
+      // it idled behind two subagents: min(139715, 160548) - 61312.
+      prefixReuseLostTokens: 78_403,
+    });
+    expect(thirdLine).toMatchObject({
+      prevPromptTokens: 160_548,
+      prevCachedTokens: 61_312,
+      prefixReuseLostTokens: 4,
+    });
   });
 
   it('omits diskReadBytesDelta for unsupported platform sentinel (0, 0, 0) but preserves genuine measured zero', async () => {

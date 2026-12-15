@@ -1040,7 +1040,10 @@ impl Decoder {
                             )
                         })
                         .collect();
-                    self.ple_embeddings_tree_lanes(&ple_refs, i, dtype)?
+                    let ple_started = Instant::now();
+                    let ple_emb = self.ple_embeddings_tree_lanes(&ple_refs, i, dtype)?;
+                    self.weights.live.record_tree_ple(ple_started.elapsed());
+                    ple_emb
                 };
                 let (key, value) = self.ple_projections(&ple_emb, i)?;
                 let mut lane_outs: Vec<MxArray> = Vec::with_capacity(num_lanes);
@@ -1266,10 +1269,14 @@ impl Decoder {
                 &planes,
                 &consumer_out.eval_arrays,
             );
+            let eval_started = Instant::now();
             MxArray::eval_arrays_with_context(&flush_list, consumer_out.eval_ctx)?;
             if let Some(adapter) = self.paged.as_mut() {
                 adapter.mark_pending_pool_writes_submitted();
             }
+            self.weights
+                .live
+                .record_multi_tree_verify_eval(eval_started.elapsed());
         } else {
             let completed = collect_multi_lane_fallback_eval_list(
                 &consumer_out.eval_arrays,
@@ -1277,6 +1284,7 @@ impl Decoder {
                 lanes,
                 &planes,
             );
+            let eval_started = Instant::now();
             MxArray::eval_arrays_with_context(&completed, consumer_out.eval_ctx)?;
             self.paged
                 .as_mut()
@@ -1285,6 +1293,9 @@ impl Decoder {
                 })?
                 .eval_pending_pool_writes()
                 .map_err(Error::from_reason)?;
+            self.weights
+                .live
+                .record_multi_tree_verify_eval(eval_started.elapsed());
         }
 
         Ok(consumer_out.payload)
@@ -3107,10 +3118,15 @@ impl Inner {
         // per-lane quarantines so a failed prior commit quarantines ONLY its
         // own committed owners without collaterally failing healthy peers.
         if self.decoder.has_pending_tree_commit() {
+            let wait_started = Instant::now();
             let _ = self.decoder.eval_and_quarantine_pending_tree_commit(
                 lanes[0].seq_id,
                 "qwen4::decoder::multi_lane_tree_entry",
             );
+            self.decoder
+                .weights
+                .live
+                .record_tree_commit_wait(wait_started.elapsed());
         }
         let mut quarantined: Vec<(usize, Error)> = Vec::new();
         let mut healthy_indices: Vec<usize> = Vec::with_capacity(lanes.len());
@@ -3226,16 +3242,23 @@ impl Inner {
         self.in_decode_pass(|inner| {
             // Confirm any prior pending Metal tree commit if one somehow
             // survived into the inner pass.
-            if inner.decoder.has_pending_tree_commit()
-                && let Err(err) = inner.decoder.eval_and_quarantine_pending_tree_commit(
+            if inner.decoder.has_pending_tree_commit() {
+                let wait_started = Instant::now();
+                let wait = inner.decoder.eval_and_quarantine_pending_tree_commit(
                     lanes[0].seq_id,
                     "qwen4::decoder::multi_lane_tree_entry",
-                )
-            {
-                for req in lanes.iter() {
-                    inner.decoder.check_tree_commit_failed(req.seq_id)?;
+                );
+                inner
+                    .decoder
+                    .weights
+                    .live
+                    .record_tree_commit_wait(wait_started.elapsed());
+                if let Err(err) = wait {
+                    for req in lanes.iter() {
+                        inner.decoder.check_tree_commit_failed(req.seq_id)?;
+                    }
+                    let _ = err;
                 }
-                let _ = err;
             }
 
             let mut lane_speculative: Vec<bool> = lanes.iter().map(|req| req.speculative).collect();
@@ -4266,6 +4289,7 @@ impl Inner {
                     return Err(err);
                 }
             };
+            let forward_ms = verify_started.elapsed().as_secs_f64() * 1e3;
 
             let mut open_entries: Vec<PendingMetalMultiLaneTreeLane> =
                 Vec::with_capacity(num_lanes);
@@ -4391,6 +4415,17 @@ impl Inner {
                     calibrated_cost,
                 );
             }
+            inner.decoder.weights.live.record_multi_tree_verify(
+                num_lanes,
+                total_rows,
+                propose_ms,
+                verify_ms,
+            );
+            inner
+                .decoder
+                .weights
+                .live
+                .record_multi_tree_verify_forward(forward_ms);
 
             // 8. Walk each lane's tree on CPU and register healthy pending commits.
             if inner.draft.is_none() {
@@ -4658,6 +4693,37 @@ impl Inner {
                         inner.rollback_aborted_metal_tree_lane_kv(seq_id, total);
                         return Err(err);
                     }
+                    let mut boundary_capture: Option<(
+                        usize,
+                        super::super::super::prefix_state::Cell,
+                    )> = None;
+                    if inner.decode_checkpoint_enabled() {
+                        let base_len = pending.ticket.base_history_len;
+                        let end_len = base_len.saturating_add(keep);
+                        let stride =
+                            super::super::super::Inner::bf16_decode_checkpoint_stride();
+                        if base_len / stride < end_len / stride
+                            && !end_len.is_multiple_of(stride)
+                        {
+                            let boundary = (end_len / stride) * stride;
+                            let keep_b = boundary.saturating_sub(base_len);
+                            if keep_b > 0
+                                && keep_b <= commit.keep_nodes.len()
+                                && inner.preflight_bf16_decode_checkpoint(seq_id, boundary)
+                            {
+                                let grid = inner.decoder.prefill_slice_size();
+                                if let Ok(Some(cell)) = inner.decoder.cell_from_metal_tree_prefix(
+                                    base_len,
+                                    &pending.ticket.ple_tapes,
+                                    &pending.ticket.gdn_tapes,
+                                    &commit.keep_nodes[..keep_b],
+                                    grid,
+                                ) {
+                                    boundary_capture = Some((boundary, cell));
+                                }
+                            }
+                        }
+                    }
                     let accepted_taps = match inner.decoder.commit_multi_lane_tree_metal_lane(
                         seq_id,
                         pending.ticket,
@@ -4691,6 +4757,11 @@ impl Inner {
                         if !commit.emitted_tokens.is_empty() && lookup_on {
                             lane.lookup_index.append(commit.emitted_tokens);
                         }
+                    }
+                    if let Some((boundary, cell)) = boundary_capture {
+                        inner.store_bf16_decode_checkpoint(seq_id, boundary, cell);
+                    } else {
+                        inner.maybe_capture_bf16_decode_checkpoint(seq_id);
                     }
                     committed_seqs.push(seq_id);
                     committed_keep_sum += keep;
@@ -4987,11 +5058,11 @@ impl Inner {
                 }
             }
 
+            let commit_ms = commit_started.elapsed().as_secs_f64() * 1e3;
             if committed_lane_count > 0
                 && let Some(lanes_cnt) = wave_lanes
                 && let Some(slot) = inner.draft.as_mut()
             {
-                let commit_ms = commit_started.elapsed().as_secs_f64() * 1e3;
                 slot.multi_tree_stats.record_commit(
                     lanes_cnt,
                     committed_keep_sum,
@@ -5000,8 +5071,35 @@ impl Inner {
                     commit_ms,
                 );
             }
+            if committed_lane_count > 0 && wave_lanes.is_some() {
+                inner
+                    .decoder
+                    .weights
+                    .live
+                    .record_multi_tree_commit(commit_ms);
+                if let Some(lanes_cnt) = wave_lanes {
+                    inner
+                        .decoder
+                        .weights
+                        .live
+                        .record_multi_tree_accepted(lanes_cnt, committed_keep_sum);
+                }
+            }
             Ok(results)
         })
+    }
+
+    /// Test-only access to an open multi-lane Metal verify-tree lane's node
+    /// tokens, for deterministic partial-boundary capture tests.
+    #[cfg(any(test, feature = "test-hooks"))]
+    pub fn pending_multi_lane_tree_tokens_for_test(&self, seq: SeqId) -> Option<Vec<u32>> {
+        self.draft
+            .as_ref()?
+            .pending_multi_lane_tree_metal
+            .as_ref()?
+            .lanes
+            .get(&seq)
+            .map(|entry| entry.ticket.tree_tokens.clone())
     }
 
     /// Abort uncommitted scheduled multi-lane Metal VerifyTree entries for

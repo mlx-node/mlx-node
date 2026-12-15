@@ -1026,6 +1026,7 @@ mod request_perf_tests {
             itl_ms: None,
             ttft_parts_ms: None,
             decode_gap_causes: None,
+            pool_grow: None,
         }
     }
 

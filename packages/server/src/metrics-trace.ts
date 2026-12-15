@@ -131,6 +131,11 @@ export const RESIDENCY_DELTA_FIELDS = [
   'prefixMissedReplay',
   'prefixDroppedKv',
   'prefixDroppedMemory',
+  'prefixStaleKvStates',
+  'prefixStatesRamDropped',
+  'prefixCacheEvictedBlocks',
+  'prefixDiskReadBusy',
+  'prefixDiskReadFailed',
   'residencyPromotions',
   'residencyPromotionRefusals',
   'draftOneRowCycles',
@@ -147,6 +152,37 @@ export const RESIDENCY_DELTA_FIELDS = [
   'prefixDiskStateBytesWritten',
   'engramBytesRead',
   'bankSwitches',
+  'treeSoloCycles',
+  'treeSoloNodes',
+  'treeSoloProposeMicros',
+  'treeSoloVerifyMicros',
+  'treeSoloVerifyForwardMicros',
+  'treeSoloVerifyEvalMicros',
+  'treeSoloCommitMicros',
+  'treeMultiCycles',
+  'treeMultiLanes',
+  'treeMultiNodes',
+  'treeMultiProposeMicros',
+  'treeMultiVerifyMicros',
+  'treeMultiCommitMicros',
+  'treeCommitWaitCalls',
+  'treeCommitWaitMicros',
+  'treePleCalls',
+  'treePleMicros',
+  'treeMulti2Cycles',
+  'treeMulti2Nodes',
+  'treeMulti2VerifyMicros',
+  'treeMulti2Accepted',
+  'treeMulti3Cycles',
+  'treeMulti3Nodes',
+  'treeMulti3VerifyMicros',
+  'treeMulti3Accepted',
+  'treeMulti4Cycles',
+  'treeMulti4Nodes',
+  'treeMulti4VerifyMicros',
+  'treeMulti4Accepted',
+  'treeMultiVerifyForwardMicros',
+  'treeMultiVerifyEvalMicros',
 ] as const satisfies readonly (
   | keyof Qwen4ExpResidencyInfo
   | keyof HyV4FlashResidencyInfo
@@ -216,6 +252,8 @@ export interface TurnConfigRecord {
   pagedPrefillChunk?: number;
   pagedPrefillEvalInterval?: number;
   pagedDecodeCacheClearInterval?: number;
+  /** Qwen4Exp's native prefill chunk rows; separate from the server's paged tuning above. */
+  nativePrefillChunk?: number;
   maxConcurrent?: number;
   modelVariant?: string;
   modelFormat?: 'gguf' | 'mlx';
@@ -260,6 +298,18 @@ export interface TurnDecodeGapCausesRecord {
   replan: number;
   other: number;
   prefillMs: number;
+}
+
+/** Opt-in (`/perf-metrics on`): paged-KV pool-grow timing attributed to a turn. */
+export interface TurnPoolGrowRecord {
+  count: number;
+  totalMs: number;
+  drainMs: number;
+  growMs: number;
+  allocMs: number;
+  copyMs: number;
+  syncMs: number;
+  oomRetries: number;
 }
 
 export interface ProfilePhaseRecord {
@@ -351,13 +401,17 @@ export interface MetricsTraceRecord
   resolveMs?: number;
   /** Handler start → dispatch. Includes `queueMs`, `loadWaitMs` and `resolveMs`. */
   preDispatchMs?: number;
-  /** Native: creation → the model thread picked the turn up. Outside `ttftMs`. Streamed turns of a native that reports it. */
+  /** The endpoint's full-history context preflight, outside `durationMs`. */
+  preflightMs?: number;
+  /** Handler entry → native dispatch, after subtracting `preDispatchMs`: preflight, priming and the session's own capacity render. */
+  serverPrepMs?: number;
+  /** Native: creation → model thread pickup. Part of `startToFirstTokenMs`; native `ttftMs` may or may not include it. Streamed turns of a native that reports it. */
   waitMs?: number;
-  /** Native: time the scheduler could not start the turn (lanes or memory). Inside `ttftMs`. */
+  /** Native: scheduler wait for lanes or memory. Part of `startToFirstTokenMs`; not necessarily inside native `ttftMs`. */
   slotMs?: number;
   /** Native: why the turn waited in `slot` (when reported). */
   slotReason?: TurnSlotReason;
-  /** Native: render, prefix match, cache restore and GDN replay before the prefill. Inside `ttftMs`. */
+  /** Native: render, prefix match, cache restore and GDN replay before the prefill. Part of `startToFirstTokenMs`; native `ttftMs` starts at the native generation start. */
   prepareMs?: number;
   /** Native: setup time before prefill start when tracked separately from `prefillElapsedMs`. */
   setupMs?: number;
@@ -391,7 +445,16 @@ export interface MetricsTraceRecord
   /** Usable context of the loaded model, in tokens. */
   ctxWindow?: number;
 
+  /**
+   * Native's own generation-start → first token. Its origin depends on the
+   * native path (a scheduled lane starts after admission); it is not request
+   * start latency. Use `startToFirstTokenMs` for the request-visible value.
+   */
   ttftMs?: number;
+  /** Native: creation → first sampled token (native wait, slot, prepare and prefill). Streamed turns only. */
+  nativeFirstTokenMs?: number;
+  /** Handler entry → first sampled token: server pre-dispatch/prep plus native wait/slot/prepare/prefill. Streamed turns only; includes the admission wait that native `ttftMs` can omit. */
+  startToFirstTokenMs?: number;
   /** Prefill window: `begin_prefill` to the first token sampled. Ok streamed turns that native measured only. */
   prefillMs?: number;
   /** Tokens that prefill window processed (cached prefix excluded); written with `prefillMs`, never alone. */
@@ -627,12 +690,37 @@ export interface MetricsTraceRecord
   ttftPartsMs?: TurnTtftPartsRecord;
   /** Opt-in (`/perf-metrics on`): per-turn scheduler decode-gap cause counters. */
   decodeGapCauses?: TurnDecodeGapCausesRecord;
+  /**
+   * Opt-in (`/perf-metrics on`): per-turn paged-KV pool-grow timing. Counts
+   * the successful grows recorded between this turn's admission baseline and
+   * its finish. Counters are per adapter: a concurrent lane that grows
+   * through the same adapter is included; a grow through another adapter
+   * sharing the pool is not.
+   */
+  poolGrow?: TurnPoolGrowRecord;
   /** Opt-in (`/perf-metrics on`): native decode phase profile breakdown (capped at 64 entries). */
   profilePhases?: ProfilePhaseRecord[];
   /** Opt-in (`/perf-metrics on`): OS process memory snapshot and disk-read delta for this turn. */
   turnMem?: TurnMemRecord;
   /** Opt-in (`/perf-metrics on`): per-turn delta of key process memory-governor counters. */
   turnGovDelta?: TurnGovDeltaRecord;
+  /**
+   * Opt-in (`/perf-metrics on`): prefix-reuse diagnostics for the same client
+   * session and call kind. They compare this turn's prompt with the previous
+   * successful turn's prompt, which is the window where an idle session's
+   * cached prefix can disappear under pressure from other turns.
+   */
+  prevPromptTokens?: number;
+  prevCachedTokens?: number;
+  /** Milliseconds from the previous successful turn's end to this turn's start. */
+  prevTurnGapMs?: number;
+  /**
+   * `min(prevPromptTokens, promptTokens) - cachedTokens` (clamped at 0), the
+   * part of the previous prompt this turn could not reuse. Small residuals can
+   * be the template's generation opener; a large value is a prefix-cache miss
+   * or a rewritten conversation.
+   */
+  prefixReuseLostTokens?: number;
 }
 
 export type MetricsTraceInput = Omit<MetricsTraceRecord, 'v' | 'pid'>;
@@ -741,6 +829,7 @@ function turnConfigOf(value: unknown): TurnConfigRecord | undefined {
     'pagedPrefillChunk',
     'pagedPrefillEvalInterval',
     'pagedDecodeCacheClearInterval',
+    'nativePrefillChunk',
     'maxConcurrent',
     'mtpDepth',
     'topK',
@@ -854,6 +943,32 @@ function decodeGapCausesOf(value: unknown): TurnDecodeGapCausesRecord | undefine
     return undefined;
   }
   return { prefillUnit, claimWait, ssdRead, poolRelease, replan, other, prefillMs };
+}
+
+function poolGrowOf(value: unknown): TurnPoolGrowRecord | undefined {
+  if (typeof value !== 'object' || value === null || Array.isArray(value)) return undefined;
+  const src = value as Record<string, unknown>;
+  const count = nonNegInt(src.count);
+  const totalMs = nonNeg(src.totalMs);
+  const drainMs = nonNeg(src.drainMs);
+  const growMs = nonNeg(src.growMs);
+  const allocMs = nonNeg(src.allocMs);
+  const copyMs = nonNeg(src.copyMs);
+  const syncMs = nonNeg(src.syncMs);
+  const oomRetries = nonNegInt(src.oomRetries);
+  if (
+    count === undefined ||
+    totalMs === undefined ||
+    drainMs === undefined ||
+    growMs === undefined ||
+    allocMs === undefined ||
+    copyMs === undefined ||
+    syncMs === undefined ||
+    oomRetries === undefined
+  ) {
+    return undefined;
+  }
+  return { count, totalMs, drainMs, growMs, allocMs, copyMs, syncMs, oomRetries };
 }
 
 function profilePhasesOf(value: unknown): ProfilePhaseRecord[] | undefined {
@@ -1053,7 +1168,11 @@ export class MetricsTrace {
         'loadWaitMs',
         'resolveMs',
         'preDispatchMs',
+        'preflightMs',
+        'serverPrepMs',
         'ttftMs',
+        'nativeFirstTokenMs',
+        'startToFirstTokenMs',
         'waitMs',
         'slotMs',
         'prepareMs',
@@ -1163,12 +1282,20 @@ export class MetricsTrace {
 
       if (rec.perfMetrics === true) {
         out.perfMetrics = true;
+        for (const key of ['prevPromptTokens', 'prevCachedTokens', 'prefixReuseLostTokens'] as const) {
+          const value = nonNegInt(rec[key]);
+          if (value !== undefined) out[key] = value;
+        }
+        const prevTurnGapMs = nonNeg(rec.prevTurnGapMs);
+        if (prevTurnGapMs !== undefined) out.prevTurnGapMs = prevTurnGapMs;
         const itlMs = itlStatsOf(rec.itlMs);
         if (itlMs !== undefined) out.itlMs = itlMs;
         const ttftPartsMs = ttftPartsOf(rec.ttftPartsMs);
         if (ttftPartsMs !== undefined) out.ttftPartsMs = ttftPartsMs;
         const decodeGapCauses = decodeGapCausesOf(rec.decodeGapCauses);
         if (decodeGapCauses !== undefined) out.decodeGapCauses = decodeGapCauses;
+        const poolGrow = poolGrowOf(rec.poolGrow);
+        if (poolGrow !== undefined) out.poolGrow = poolGrow;
         const profilePhases = profilePhasesOf(rec.profilePhases);
         if (profilePhases !== undefined) out.profilePhases = profilePhases;
         const turnMem = turnMemOf(rec.turnMem);

@@ -223,6 +223,9 @@ pub struct Plan {
     pub owing: bool,
     /// The model thread's next pass that may copy.
     pub next_step: Option<Instant>,
+    /// The model thread asked to be woken at this instant even with no disk
+    /// work (Qwen4's idle prefix demotion). None when no such wake is armed.
+    pub wake_at: Option<Instant>,
 }
 
 /// RAII logical pin (`incref`) on one [`PhysicalBlock`] handed to the parker
@@ -495,6 +498,9 @@ pub struct Slot {
     pub measured: u64,
     /// The plan epoch whose wake went out.
     woke: u64,
+    /// The idle-wakeup instant that has already woken the model thread, so a
+    /// long-lived plan epoch cannot fire it twice.
+    idle_woke: Option<Instant>,
     /// The plan epoch for which the writer was drained.
     drained_epoch: u64,
     /// Monotonic count of objects accepted by `ColdCacheManager` (`offer` or
@@ -779,13 +785,26 @@ pub(crate) fn run(
             continue;
         }
         let mut wait = Duration::from_secs(3600);
-        let want = if plan.owing { Some(now) } else { plan.next_due };
-        if let Some(want) = want
-            && slot.woke != plan.epoch
-        {
-            let at = plan.next_step.map_or(want, |step| step.max(want));
+        let disk_at = (if plan.owing { Some(now) } else { plan.next_due })
+            .map(|want| plan.next_step.map_or(want, |step| step.max(want)));
+        let disk_at = disk_at.filter(|_| slot.woke != plan.epoch);
+        let idle_at = plan.wake_at.filter(|at| slot.idle_woke != Some(*at));
+        let at = match (disk_at, idle_at) {
+            (Some(disk), Some(idle)) => Some(disk.min(idle)),
+            (Some(disk), None) => Some(disk),
+            (None, Some(idle)) => Some(idle),
+            (None, None) => None,
+        };
+        if let Some(at) = at {
             if now >= at {
-                slot.woke = plan.epoch;
+                if disk_at.is_some_and(|disk| disk <= at) {
+                    slot.woke = plan.epoch;
+                }
+                if let Some(idle) = idle_at
+                    && idle <= at
+                {
+                    slot.idle_woke = Some(idle);
+                }
                 drop(slot);
                 wake.fire();
                 slot = parker.lock();
@@ -1764,6 +1783,62 @@ impl<C: PrefixCodec> PrefixDisk<C> {
         self.skip_once = true;
     }
 
+    /// Arm or clear a model-thread wake at `at` even when the disk has no
+    /// pending work. Qwen4 uses it to demote inactive prefixes after its idle
+    /// delay; the wake is cancelled when a new turn opens.
+    pub(crate) fn set_wake_at(&self, at: Option<Instant>) {
+        let mut slot = self.parker.lock();
+        if slot.plan.wake_at == at {
+            return;
+        }
+        slot.plan.wake_at = at;
+        slot.idle_woke = None;
+        if at.is_some() {
+            slot.plan.epoch = slot.plan.epoch.wrapping_add(1);
+        }
+        drop(slot);
+        self.parker.wake.notify_all();
+    }
+
+    /// Whether no disk work is queued, in flight or owed: no state point to
+    /// write, no state write in flight, no chain copy queued, and no cursor
+    /// still owing blocks or draft segments.
+    pub(crate) fn quiescent(&self) -> bool {
+        if !self.closer.tier.is_open() || self.has_read_waiters() {
+            return false;
+        }
+        if !self.points.is_empty() || self.lane.pending.is_some() || !self.owed.is_empty() {
+            return false;
+        }
+        // Copies queued to the parker (or popped and being offered) are
+        // counted here until the manager accepts them; no state chain may be
+        // left half-copied.
+        if self.telemetry.owed.load(Ordering::Acquire) != 0 {
+            return false;
+        }
+        if self.cursors.values().any(|cursor| {
+            !cursor.broken
+                && (cursor.blocks < (cursor.registered / C::BLOCK_ROWS).min(cursor.cold.len())
+                    || cursor.segments < cursor.pending.len())
+        }) {
+            return false;
+        }
+        let slot = self.parker.lock();
+        slot.items.is_empty() && slot.pinned_blocks == 0
+    }
+
+    /// Whether the tier still takes writes and leases objects.
+    pub(crate) fn is_open(&self) -> bool {
+        self.closer.tier.is_open()
+    }
+
+    /// Commit every block write the manager accepted before this call, bounded
+    /// by `timeout`. An idle chain demotion checks this before releasing RAM:
+    /// a state counts as restorable only once its whole chain reached disk.
+    pub(crate) fn drain_writer(&self, timeout: Duration) -> bool {
+        self.manager.drain(timeout)
+    }
+
     pub(crate) fn take_skip(&mut self) -> bool {
         std::mem::take(&mut self.skip_once)
     }
@@ -2464,12 +2539,14 @@ impl<C: PrefixCodec> PrefixDisk<C> {
                 next_due,
                 owing,
                 next_step,
+                wake_at: prev.wake_at,
             };
             self.parker.wake.notify_all();
         } else {
             slot.plan.next_due = next_due;
             slot.plan.owing = owing;
             slot.plan.next_step = next_step;
+            slot.plan.wake_at = prev.wake_at;
         }
         drop(slot);
         self.sync_waiting();
@@ -3619,6 +3696,21 @@ mod tests {
     fn try_alloc_zeroed_handles_impossible_and_small_sizes() {
         assert!(try_alloc_zeroed(usize::MAX).is_none());
         assert_eq!(try_alloc_zeroed(16), Some(vec![0u8; 16]));
+    }
+
+    #[test]
+    fn wake_at_wakes_an_idle_model_thread_with_no_disk_work() {
+        let dir = temp_dir("wake-at");
+        let disk = open_unit_disk(&dir, "0123456789abcdef0123456789abcdef");
+        assert!(disk.quiescent());
+        let (tx, rx) = std::sync::mpsc::channel();
+        disk.closer().upgrade().unwrap().set_wake(Arc::new(move || {
+            let _ = tx.send(());
+        }));
+        disk.set_wake_at(Some(Instant::now() + Duration::from_millis(40)));
+        rx.recv_timeout(Duration::from_secs(2))
+            .expect("the parker must wake the idle model thread at wake_at");
+        disk.set_wake_at(None);
     }
 
     #[test]

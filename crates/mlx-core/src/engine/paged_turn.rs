@@ -54,6 +54,7 @@ pub struct FinishPagedTurnArgs<'a> {
     pub turn_history_pin: crate::tokenizer::turn_history::TurnHistoryPin<'a>,
     pub ttft_parts_ms: Option<crate::profiling::TurnTtftPartsMs>,
     pub decode_gap_causes: Option<crate::profiling::TurnDecodeGapCauses>,
+    pub pool_grow: Option<crate::profiling::PoolGrowStats>,
 }
 
 pub fn finish_paged_turn<B: PagedBackend>(
@@ -139,6 +140,7 @@ fn emit_paged_turn_result_at<B: PagedBackend>(
             if args.params.perf_metrics {
                 metrics.ttft_parts_ms = args.ttft_parts_ms;
                 metrics.decode_gap_causes = args.decode_gap_causes;
+                metrics.pool_grow = args.pool_grow;
             }
             metrics
         })
@@ -593,6 +595,7 @@ pub fn run_paged_turn<B: PagedBackend>(
             turn_history_pin: crate::tokenizer::turn_history::TurnHistoryPin::Ambient,
             ttft_parts_ms: None,
             decode_gap_causes: None,
+            pool_grow: None,
         },
         generation_finished_at,
     )

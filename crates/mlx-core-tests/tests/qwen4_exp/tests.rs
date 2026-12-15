@@ -9702,7 +9702,7 @@ fn active_budget_follows_the_plan_ceiling() {
     let limit = store.active_limit(pools).unwrap();
     assert_eq!(limit, ceiling - pools);
     let active = (20u64 << 30) + 5_746_196_480 + (3 << 30);
-    memory::check_active_memory_budget(limit, || active as f64, || {}, |_| {}).unwrap();
+    memory::check_active_memory_budget(limit, || active as f64, || 0, |_| 0, |_| {}).unwrap();
 }
 
 /// Both qwen4 page gathers read the Flash Next page (K and V token-major,

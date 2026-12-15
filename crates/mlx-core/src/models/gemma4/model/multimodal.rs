@@ -846,6 +846,7 @@ impl Gemma4Inner {
             itl_ms: None,
             ttft_parts_ms: None,
             decode_gap_causes: None,
+            pool_grow: None,
         });
 
         let starts_in_prompted_channel = self.output_starts_in_reasoning_channel();
@@ -1117,6 +1118,7 @@ impl Gemma4Inner {
             itl_ms: None,
             ttft_parts_ms: None,
             decode_gap_causes: None,
+            pool_grow: None,
         });
 
         let parsed_tool_calls = stream_parser.tool_calls();

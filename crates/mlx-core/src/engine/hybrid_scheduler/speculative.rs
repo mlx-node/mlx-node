@@ -10,6 +10,10 @@ use engine::dspark_turn::{
 use engine::penalties::ThinkingCut;
 use engine::scheduler::SpeculativeRowResult;
 
+fn multi_lane_tree_lane_allowed(lanes: usize, max_lanes: usize) -> bool {
+    (2..=max_lanes).contains(&lanes)
+}
+
 struct VerifyWork {
     plan_index: usize,
     turn_index: usize,
@@ -641,7 +645,7 @@ impl<B: HybridSchedulerBackend> HybridStepExecutor<'_, B> {
                 }
             }
         }
-        if (2..=4).contains(&work.len()) {
+        if multi_lane_tree_lane_allowed(work.len(), self.inner.multi_lane_tree_max_lanes()) {
             #[cfg(any(test, feature = "test-hooks"))]
             let has_test_hooks = TEST_DRAFT_OVERRIDE.with(|slot| slot.borrow().is_some())
                 || TEST_POST_BATCH_PROPOSAL_HOOK.with(|slot| slot.borrow().is_some())
@@ -2208,4 +2212,24 @@ pub fn thinking_budget_wave_limit_for_test(
     tokens: &[u32],
 ) -> usize {
     engine::dspark_turn::thinking_budget_wave_limit(tracker, setup, close, tokens)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn multi_lane_tree_gate_keeps_solo_unchanged_and_honors_a_wide_cap() {
+        for cap in [4usize, 8] {
+            assert!(!multi_lane_tree_lane_allowed(1, cap));
+            assert!(multi_lane_tree_lane_allowed(2, cap));
+            assert!(multi_lane_tree_lane_allowed(4, cap));
+        }
+        assert!(!multi_lane_tree_lane_allowed(5, 4));
+        assert!(!multi_lane_tree_lane_allowed(6, 4));
+        for lanes in 5..=8 {
+            assert!(multi_lane_tree_lane_allowed(lanes, 8));
+        }
+        assert!(!multi_lane_tree_lane_allowed(9, 8));
+    }
 }

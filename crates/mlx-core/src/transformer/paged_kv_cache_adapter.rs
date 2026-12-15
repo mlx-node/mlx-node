@@ -114,6 +114,7 @@ pub use mlx_paged_attn::RestoreUploadBudget;
 use crate::array::{DType, MxArray};
 use crate::inference_trace::elapsed_ms;
 use crate::inference_trace::{enabled as inference_trace_enabled, write as write_inference_trace};
+use crate::profiling::PoolGrowStats;
 
 thread_local! {
     static BASE_GPU_STREAM: std::cell::Cell<Option<crate::stream::Stream>> =
@@ -1379,6 +1380,10 @@ pub struct PagedKVCacheAdapter {
     /// a cleared one-shot MLX stream error cannot let a subsequent retry copy
     /// or publish incomplete KV pages before a full cache purge/reset.
     gpu_sync_faulted: bool,
+    /// Cumulative successful pool-grow timings, recorded exactly where
+    /// [`Self::grow_pool_to`] emits the `[MLX_TRACE] paged pool_grow` line.
+    /// Failed/partial grow attempts have no trace line stats and stay out.
+    pool_grow_totals: PoolGrowStats,
     /// Monotonic counter incremented every time `record_gpu_sync_fault()` is
     /// called (never reset), so per-wave completion checks distinguish a NEW
     /// fault raised during an open wave from an older sticky `gpu_sync_faulted`
@@ -1655,6 +1660,7 @@ impl PagedKVCacheAdapter {
             refusals: Mutex::new(BTreeMap::new()),
             growth_hold: false,
             gpu_sync_faulted: false,
+            pool_grow_totals: PoolGrowStats::default(),
             gpu_sync_fault_epoch: 0,
             memory_ceiling: None,
             admission: None,
@@ -4628,6 +4634,18 @@ impl PagedKVCacheAdapter {
         }
     }
 
+    /// Cumulative successful paged-KV pool-grow timings since load. A cheap
+    /// copy of plain counters, no lock and no GPU work.
+    pub fn pool_grow_totals(&self) -> PoolGrowStats {
+        self.pool_grow_totals
+    }
+
+    /// This adapter's pool-grow counters minus an earlier snapshot. Saturating,
+    /// so a stale baseline yields zero; useful for a per-turn delta.
+    pub fn pool_grow_delta_since(&self, baseline: PoolGrowStats) -> PoolGrowStats {
+        self.pool_grow_totals.delta_since(&baseline)
+    }
+
     /// Bytes a grow to `new_num_blocks` asks the governor for: the pool's
     /// new bytes beyond its own, and the grow's transient beside them.
     #[cfg(not(feature = "test-hooks"))]
@@ -4722,9 +4740,26 @@ impl PagedKVCacheAdapter {
             old_total_bytes as f64 / (1024.0 * 1024.0),
             new_total_bytes as f64 / (1024.0 * 1024.0),
         );
+        // Record cumulative telemetry at the same successful-grow point that
+        // emits the existing `[MLX_TRACE] paged pool_grow` line, whether or
+        // not tracing is enabled. Failed/partial grow attempts log warnings
+        // without grow stats and are deliberately not counted.
+        let (batches, alloc_ms, copy_ms, sync_ms, oom_retries) =
+            self.layer_kv_pool.last_grow_stats();
+        let drain_ms = grow_started.duration_since(started).as_secs_f64() * 1000.0;
+        let grow_ms = grow_started.elapsed().as_secs_f64() * 1000.0;
+        let total_ms = started.elapsed().as_secs_f64() * 1000.0;
+        self.pool_grow_totals.add_grow(
+            drain_ms,
+            grow_ms,
+            total_ms,
+            batches,
+            alloc_ms,
+            copy_ms,
+            sync_ms,
+            oom_retries,
+        );
         if inference_trace_enabled() {
-            let (batches, alloc_ms, copy_ms, sync_ms, oom_retries) =
-                self.layer_kv_pool.last_grow_stats();
             if batches > 0 {
                 write_inference_trace(format_args!(
                     "[MLX_TRACE] paged pool_grow blocks_before={} blocks_after={} old_mib={:.2} new_mib={:.2} drain_ms={:.3} grow_ms={:.3} ms={:.3} batches={} alloc_ms={:.3} copy_ms={:.3} sync_ms={:.3} oom_retries={}",
@@ -4732,9 +4767,9 @@ impl PagedKVCacheAdapter {
                     new_num_blocks,
                     old_total_bytes as f64 / (1024.0 * 1024.0),
                     new_total_bytes as f64 / (1024.0 * 1024.0),
-                    grow_started.duration_since(started).as_secs_f64() * 1000.0,
-                    grow_started.elapsed().as_secs_f64() * 1000.0,
-                    started.elapsed().as_secs_f64() * 1000.0,
+                    drain_ms,
+                    grow_ms,
+                    total_ms,
                     batches,
                     alloc_ms,
                     copy_ms,
@@ -4748,9 +4783,9 @@ impl PagedKVCacheAdapter {
                     new_num_blocks,
                     old_total_bytes as f64 / (1024.0 * 1024.0),
                     new_total_bytes as f64 / (1024.0 * 1024.0),
-                    grow_started.duration_since(started).as_secs_f64() * 1000.0,
-                    grow_started.elapsed().as_secs_f64() * 1000.0,
-                    started.elapsed().as_secs_f64() * 1000.0,
+                    drain_ms,
+                    grow_ms,
+                    total_ms,
                 ));
             }
         }
@@ -11411,6 +11446,26 @@ impl PagedKVCacheAdapter {
     /// removed, replaced, or moved (normal insertions do not bump it).
     pub fn prefix_cache_removal_epoch(&self) -> u64 {
         self.allocator_guard().prefix_cache_removal_epoch()
+    }
+
+    /// Prefix-cache blocks allocated away or explicitly evicted since load.
+    /// This is the pressure loss of the prefix cache, separate from
+    /// administrative removals (owner release, purge, shrink moves).
+    pub fn prefix_cache_evictions(&self) -> u64 {
+        self.allocator_guard().cached_evictions()
+    }
+
+    /// Drop the cache's logical reference on every cache-only prefix block
+    /// outside `keep` (the chains of states that remain RAM-resident and of
+    /// media entries). Blocks held by a request or marked as a live state
+    /// chain stay. This is an administrative, restorable-by-design eviction
+    /// of inactive prefix data, not a pressure eviction: it does not bump
+    /// `prefix_cache_evictions`. Returns the number of blocks freed.
+    pub(crate) fn evict_cached_prefix_blocks_outside(
+        &mut self,
+        keep: &std::collections::HashSet<u64>,
+    ) -> u32 {
+        self.allocator_guard().evict_cached_outside(keep)
     }
 
     /// Stable pointer identity of the underlying `BlockAllocator` for cache keys.

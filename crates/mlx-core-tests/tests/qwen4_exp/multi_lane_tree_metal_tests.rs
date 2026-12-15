@@ -15,7 +15,7 @@
 //!    under `Inner::with_fail_next_eager_draft_async_eval`.
 
 use mlx_core::array::{DType, MxArray};
-use mlx_core::engine::backend::PagedBackend;
+use mlx_core::engine::backend::{PagedBackend, PagedPrefix};
 use mlx_core::engine::hybrid_scheduler::{
     HybridSchedulerBackend, ScheduledMultiLaneTreeCommit, ScheduledMultiLaneTreeLaneRequest,
 };
@@ -520,7 +520,7 @@ fn run_greedy_ar_reference_with_probe(
 }
 
 /// Kernel parity: `gdn_verify_tree_deferred_lanes` (borrowed & owned) MUST
-/// match solo `gdn_verify_tree_deferred` bit-for-bit across `L = 2..=4`,
+/// match solo `gdn_verify_tree_deferred` bit-for-bit across `L = 2..=8`,
 /// mixed `prev_masks` (`0`, contiguous, non-contiguous tree bitmask), `T_l = 1`
 /// AR peers mixed with branching trees (`T_tot <= 32`), non-identity
 /// `conv_in_lane_idx`, and per-lane in-place donation + shared-snapshot safety.
@@ -546,19 +546,24 @@ fn gdn_verify_tree_deferred_lanes_matches_solo_parity() {
         dev
     };
 
-    // 4 distinct tree topologies:
+    // 8 distinct tree topologies:
     //   - 1-node AR peer
     //   - 6-node branching tree
     //   - 9-node asymmetric branching tree
-    //   - 12-node deep + branching tree (total 1 + 6 + 9 + 12 = 28 <= 32)
-    let lane_parents: [&[i32]; 4] = [
+    //   - 12-node deep + branching tree
+    //   - 4 more 1-node AR peers (total 1 + 6 + 9 + 12 + 4 = 32 <= 32)
+    let lane_parents: [&[i32]; 8] = [
         &[-1],
         &[-1, 0, 1, 2, 0, 4],
         &[-1, 0, 1, 2, 3, 1, 5, 6, 0],
         &[-1, 0, 1, 2, 3, 4, 5, 6, 2, 8, 1, 10],
+        &[-1],
+        &[-1],
+        &[-1],
+        &[-1],
     ];
-    let lane_prev_lens: [usize; 4] = [4, 6, 5, 4];
-    let lane_prev_masks: [u32; 4] = [0b1011, 0b10101, 0, 0b111];
+    let lane_prev_lens: [usize; 8] = [4, 6, 5, 4, 4, 4, 4, 4];
+    let lane_prev_masks: [u32; 8] = [0b1011, 0b10101, 0, 0b111, 0, 0, 0, 0];
 
     for &(hk, hv, tiled_heads, sigmoid_gate) in
         &[(16usize, 48usize, true, true), (16, 32, false, false)]
@@ -591,7 +596,7 @@ fn gdn_verify_tree_deferred_lanes_matches_solo_parity() {
         )
         .unwrap();
 
-        for num_lanes in [2usize, 3, 4] {
+        for num_lanes in [2usize, 3, 4, 5, 6, 7, 8] {
             let tag = format!("lanes(L={num_lanes},hk={hk},hv={hv},sig={sigmoid_gate})");
             let mut row_offsets = vec![0i32; num_lanes + 1];
             let mut prev_row_offsets = vec![0i32; num_lanes];
@@ -1352,6 +1357,1245 @@ fn multi_lane_tree_metal_e2e_greedy_sampled_mixed_sparse_and_ragged() {
             );
         }
     }
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// 5-8 lane Metal multi-lane VerifyTree: the Qwen4 Metal backend advertises
+/// the validated 8-lane cap, and every lane set from 5 through 8 admits a
+/// greedy tree wave whose emitted tokens match sequential AR.
+#[test]
+fn multi_lane_tree_metal_five_to_eight_lane_greedy_parity() {
+    if !mlx_core::accelerator::host_has_metal()
+        || !mlx_core::engine::persistence::compiled_forward_backend_available()
+    {
+        return;
+    }
+    let _host = memory::scoped_fixture_host();
+    let dir = std::env::temp_dir().join(format!(
+        "mlx-qwen4-ml-tree-metal-5-8-{}",
+        uuid::Uuid::new_v4()
+    ));
+    std::fs::create_dir_all(&dir).unwrap();
+    let gguf_path = dir.join("metal-tree-5-8.gguf");
+    write_metal_tree_test_gguf(&gguf_path);
+
+    for num_lanes in 5usize..=8 {
+        let (mut inner, full_depth) = make_metal_tree_inner(&gguf_path, KvFormat::Bf16, true);
+        inner.max_lanes = 8;
+        assert_eq!(
+            inner.multi_lane_tree_max_lanes(),
+            8,
+            "Qwen4 Metal must advertise the validated 8-lane tree cap"
+        );
+        let vocab = inner.decoder.config.vocab_size;
+        let mut prompts: Vec<Vec<u32>> = Vec::with_capacity(num_lanes);
+        let mut histories: Vec<Vec<u32>> = Vec::with_capacity(num_lanes);
+        let mut anchors = Vec::with_capacity(num_lanes);
+        for idx in 0..num_lanes {
+            let prompt: Vec<u32> = (0..6)
+                .map(|i| ((i * (idx * 4 + 5) + idx * 3 + 2) % vocab) as u32)
+                .collect();
+            let seq = (idx + 1) as u32;
+            inner.scheduled_turn_opened(seq);
+            assert!(inner.begin_scheduled_speculation(seq, 0).unwrap());
+            let logits = prefill_seq(&mut inner, seq, &prompt);
+            let anchor = argmax_u32(&logits);
+            let mut history = prompt.clone();
+            history.push(anchor);
+            prompts.push(prompt);
+            histories.push(history);
+            anchors.push(anchor);
+        }
+
+        let params = make_chat_params(0.0, full_depth, false);
+        let mut rngs: Vec<rand::rngs::StdRng> = (0..num_lanes)
+            .map(|idx| {
+                rand::rngs::StdRng::seed_from_u64(0xD500_0000 + num_lanes as u64 * 16 + idx as u64)
+            })
+            .collect();
+        let mut reqs: Vec<ScheduledMultiLaneTreeLaneRequest<'_>> = Vec::with_capacity(num_lanes);
+        for (idx, rng) in rngs.iter_mut().enumerate() {
+            reqs.push(ScheduledMultiLaneTreeLaneRequest {
+                seq_id: (idx + 1) as u32,
+                anchor: anchors[idx],
+                first_position: (histories[idx].len() - 1) as u32,
+                max_nodes: 4,
+                max_depth: 3,
+                speculative: true,
+                token_history: &histories[idx],
+                params: &params,
+                suppressed_open_token: None,
+                stop_tokens: &[],
+                rng: Some(rng),
+            });
+        }
+        let outs: Vec<_> = inner
+            .try_verify_scheduled_multi_lane_tree(&mut reqs)
+            .unwrap()
+            .unwrap_or_else(|| panic!("L={num_lanes} Metal multi-lane tree must admit"))
+            .into_iter()
+            .map(Result::unwrap)
+            .collect();
+        assert_eq!(outs.len(), num_lanes);
+        let total_rows: usize = outs.iter().map(|o| o.tree.tree_nodes).sum();
+        assert!(
+            total_rows <= 32,
+            "L={num_lanes} total_rows={total_rows} must stay <= 32"
+        );
+        assert!(
+            outs.iter().all(|o| o.tree.tree_nodes >= 1),
+            "L={num_lanes} every lane must produce a non-empty tree"
+        );
+
+        let commits: Vec<ScheduledMultiLaneTreeCommit<'_>> = (0..num_lanes)
+            .map(|l| ScheduledMultiLaneTreeCommit {
+                seq_id: (l + 1) as u32,
+                keep_nodes: &outs[l].tree.accepted_nodes,
+                is_contiguous_prefix: outs[l].tree.is_contiguous_prefix,
+                emitted_tokens: &outs[l].tree.emitted_tokens,
+            })
+            .collect();
+        let cres = inner
+            .commit_scheduled_multi_lane_verify_tree(&commits)
+            .unwrap();
+        assert!(
+            cres.iter().all(Result::is_ok),
+            "L={num_lanes} commit results must all succeed"
+        );
+
+        for l in 0..num_lanes {
+            let emitted = &outs[l].tree.emitted_tokens;
+            let (want, _) = run_greedy_ar_reference_with_probe(
+                &gguf_path,
+                KvFormat::Bf16,
+                &prompts[l],
+                anchors[l],
+                emitted.len(),
+                0,
+            );
+            assert_eq!(
+                emitted,
+                &want,
+                "L={num_lanes} lane {} greedy emitted tokens must match AR",
+                l + 1
+            );
+        }
+    }
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Phase 1: an Int8 DFlash2 linear verify wave crossing a 32-token boundary
+/// publishes a rolling `StateClass::Checkpoint` at that boundary. Turn close
+/// promotes it, and the next turn's prompt containing the previous generated
+/// tokens restores at 32 instead of re-prefilling them. The restored suffix
+/// logits match a cold full-prompt prefill within the existing Metal INT8
+/// prefix-reuse tolerance.
+#[test]
+fn metal_int8_decode_prefix_linear_partial_boundary_restores() {
+    use mlx_core::engine::hybrid_scheduler::{ScheduledVerifyCommit, ScheduledVerifyRow};
+
+    if !mlx_core::accelerator::host_has_metal()
+        || !mlx_core::engine::persistence::compiled_forward_backend_available()
+    {
+        return;
+    }
+    let _host = memory::scoped_fixture_host();
+    let dir = std::env::temp_dir().join(format!(
+        "mlx-qwen4-decode-prefix-linear-{}",
+        uuid::Uuid::new_v4()
+    ));
+    std::fs::create_dir_all(&dir).unwrap();
+    let gguf_path = dir.join("decode-prefix-linear.gguf");
+    write_metal_tree_test_gguf(&gguf_path);
+
+    let (mut inner, _) = make_metal_tree_inner(&gguf_path, KvFormat::Int8, true);
+    inner.scheduled_turn_opened(1);
+    let vocab = inner.decoder.config.vocab_size;
+    let prompt: Vec<u32> = (0..30).map(|i| ((i * 5 + 3) % vocab) as u32).collect();
+    inner.activate_paged_seq(1).unwrap();
+    let prefix = inner.prime_prefix_state(&prompt, true, 32, &[], 0).unwrap();
+    let logits = f32_vec(
+        &inner
+            .paged_prefill(&prompt, &prefix, Stream::default(DeviceType::Gpu))
+            .unwrap(),
+    );
+    let anchor = argmax_u32(&logits);
+    let tokens = vec![
+        anchor,
+        (anchor + 1) % vocab as u32,
+        (anchor + 2) % vocab as u32,
+    ];
+    let first_position = inner.decoder.history.len() as u32;
+    inner
+        .verify_mtp(&[ScheduledVerifyRow {
+            seq_id: 1,
+            first_position,
+            tokens: tokens.clone(),
+            speculative: true,
+        }])
+        .unwrap();
+    inner
+        .commit_mtp(&[ScheduledVerifyCommit { seq_id: 1, keep: 3 }])
+        .unwrap()
+        .remove(0)
+        .unwrap();
+    assert_eq!(inner.decoder.history.len(), 33);
+    let cp = inner
+        .prefix_states
+        .store
+        .entries()
+        .find(|e| e.depth() == 32 && e.checkpoint())
+        .expect("a rolling checkpoint at the crossed depth-32 boundary");
+    let expected_32 = [prompt.as_slice(), &tokens[..2]].concat();
+    assert_eq!(cp.tokens(), expected_32.as_slice());
+    let cp_id = cp.id();
+
+    // Add one more generated token and close the turn: the final history is
+    // 34, so promotion must use the rolling depth-32 checkpoint.
+    let probe = (anchor + 3) % vocab as u32;
+    let _ = inner.decoder.step(probe).unwrap();
+    assert_eq!(inner.decoder.history.len(), 34);
+    inner.scheduled_turn_closed(1);
+    inner.finalize_paged_turn(true, 0);
+    let promoted = inner
+        .prefix_states
+        .store
+        .get(cp_id)
+        .expect("promoted checkpoint remains in the store");
+    assert!(
+        !promoted.checkpoint(),
+        "turn-close promotion makes it durable"
+    );
+    assert!(inner.prefix_states.decode_tracks.is_empty());
+
+    let mut next_prompt = prompt.clone();
+    next_prompt.extend_from_slice(&tokens);
+    next_prompt.push(probe);
+    inner.scheduled_turn_opened(2);
+    inner.activate_paged_seq(2).unwrap();
+    let prefix = inner
+        .prime_prefix_state(&next_prompt, true, 32, &[], 0)
+        .unwrap();
+    assert_eq!(
+        prefix.effective_cached_prefix_len(),
+        32,
+        "next turn restores through the generated tokens at the depth-32 boundary"
+    );
+    let restored = f32_vec(
+        &inner
+            .paged_prefill(
+                &next_prompt[32..],
+                &prefix,
+                Stream::default(DeviceType::Gpu),
+            )
+            .unwrap(),
+    );
+
+    let mut cold = make_metal_tree_inner(&gguf_path, KvFormat::Int8, false).0;
+    cold.scheduled_turn_opened(2);
+    let cold_logits = prefill_seq(&mut cold, 2, &next_prompt);
+    let max_diff = restored
+        .iter()
+        .zip(cold_logits.iter())
+        .map(|(a, b)| (a - b).abs())
+        .fold(0.0f32, f32::max);
+    assert!(
+        max_diff < 5e-2,
+        "restored generated-token prefix vs cold prefill max_diff={max_diff}"
+    );
+    assert_eq!(
+        argmax_u32(&restored),
+        argmax_u32(&cold_logits),
+        "T=0 greedy token must agree under bounded INT8 prefix parity"
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// The generated-token checkpoint is reused as `cachedTokens` on the next
+/// turn: when the prior output ends on a block boundary, the cache extends
+/// through the full prior prompt plus all previous generated output.
+#[test]
+fn metal_int8_decode_prefix_cached_tokens_cover_all_generated_output() {
+    use mlx_core::engine::hybrid_scheduler::{ScheduledVerifyCommit, ScheduledVerifyRow};
+
+    if !mlx_core::accelerator::host_has_metal()
+        || !mlx_core::engine::persistence::compiled_forward_backend_available()
+    {
+        return;
+    }
+    let _host = memory::scoped_fixture_host();
+    let dir = std::env::temp_dir().join(format!(
+        "mlx-qwen4-decode-prefix-cached-{}",
+        uuid::Uuid::new_v4()
+    ));
+    std::fs::create_dir_all(&dir).unwrap();
+    let gguf_path = dir.join("decode-prefix-cached.gguf");
+    write_metal_tree_test_gguf(&gguf_path);
+
+    let (mut inner, _) = make_metal_tree_inner(&gguf_path, KvFormat::Int8, true);
+    inner.scheduled_turn_opened(1);
+    let vocab = inner.decoder.config.vocab_size;
+    let prompt: Vec<u32> = (0..30).map(|i| ((i * 9 + 1) % vocab) as u32).collect();
+    inner.activate_paged_seq(1).unwrap();
+    let prefix = inner.prime_prefix_state(&prompt, true, 32, &[], 0).unwrap();
+    let _ = inner
+        .paged_prefill(&prompt, &prefix, Stream::default(DeviceType::Gpu))
+        .unwrap();
+    let output: Vec<u32> = (0..34).map(|i| ((i * 3 + 6) % vocab) as u32).collect();
+    for chunk in output.chunks(3) {
+        inner
+            .verify_mtp(&[ScheduledVerifyRow {
+                seq_id: 1,
+                first_position: inner.decoder.history.len() as u32,
+                tokens: chunk.to_vec(),
+                speculative: true,
+            }])
+            .unwrap();
+        inner
+            .commit_mtp(&[ScheduledVerifyCommit {
+                seq_id: 1,
+                keep: chunk.len(),
+            }])
+            .unwrap()
+            .remove(0)
+            .unwrap();
+    }
+    assert_eq!(inner.decoder.history.len(), prompt.len() + output.len());
+    let cp = inner
+        .prefix_states
+        .store
+        .entries()
+        .find(|e| e.depth() == 64 && e.checkpoint())
+        .expect("a rolling checkpoint at the exact end of the generated output");
+    assert_eq!(cp.tokens().len(), 64);
+
+    inner.scheduled_turn_closed(1);
+    inner.finalize_paged_turn(true, 0);
+    let mut next_prompt = prompt.clone();
+    next_prompt.extend_from_slice(&output);
+    next_prompt.push((output[33] + 1) % vocab as u32);
+    inner.scheduled_turn_opened(2);
+    inner.activate_paged_seq(2).unwrap();
+    let next_prefix = inner
+        .prime_prefix_state(&next_prompt, true, 32, &[], 0)
+        .unwrap();
+    assert_eq!(
+        next_prefix.effective_cached_prefix_len(),
+        prompt.len() + output.len(),
+        "cachedTokens must include the full previous prompt and generated output"
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// The ordinary batched AR decode hook also captures an exact block
+/// boundary with the Metal decode-prefix path active (the full trace mixes linear
+/// AR steps with its verify waves).
+#[test]
+fn metal_int8_decode_prefix_ar_step_captures_exact_boundary() {
+    if !mlx_core::accelerator::host_has_metal()
+        || !mlx_core::engine::persistence::compiled_forward_backend_available()
+    {
+        return;
+    }
+    let _host = memory::scoped_fixture_host();
+    let dir = std::env::temp_dir().join(format!(
+        "mlx-qwen4-decode-prefix-ar-{}",
+        uuid::Uuid::new_v4()
+    ));
+    std::fs::create_dir_all(&dir).unwrap();
+    let gguf_path = dir.join("decode-prefix-ar.gguf");
+    write_metal_tree_test_gguf(&gguf_path);
+
+    let (mut inner, _) = make_metal_tree_inner(&gguf_path, KvFormat::Int8, true);
+    inner.scheduled_turn_opened(1);
+    let vocab = inner.decoder.config.vocab_size;
+    let prompt: Vec<u32> = (0..31).map(|i| ((i * 3 + 2) % vocab) as u32).collect();
+    inner.activate_paged_seq(1).unwrap();
+    let prefix = inner.prime_prefix_state(&prompt, true, 32, &[], 0).unwrap();
+    let logits = f32_vec(
+        &inner
+            .paged_prefill(&prompt, &prefix, Stream::default(DeviceType::Gpu))
+            .unwrap(),
+    );
+    let anchor = argmax_u32(&logits);
+    inner.run_paged_decode_step_batched(&[(1, anchor)]).unwrap();
+    assert_eq!(inner.decoder.history.len(), 32);
+    let cp_id = inner
+        .prefix_states
+        .store
+        .entries()
+        .find(|e| e.depth() == 32 && e.checkpoint())
+        .expect("AR decode must capture the exact depth-32 boundary")
+        .id();
+    inner.scheduled_turn_closed(1);
+    inner.finalize_paged_turn(true, 0);
+    assert!(
+        !inner
+            .prefix_states
+            .store
+            .get(cp_id)
+            .expect("promoted AR checkpoint")
+            .checkpoint()
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Phase 2: a Metal verify-tree wave crossing a 32-token boundary captures the
+/// GDN/PLE cell at the crossed boundary from the tree ticket's tapes (not from
+/// the post-commit end state). The next turn restores through the generated
+/// tokens at depth 32 and matches a cold prefill within the Metal INT8
+/// prefix-reuse tolerance.
+#[test]
+fn metal_int8_decode_prefix_tree_partial_boundary_restores() {
+    use mlx_core::engine::hybrid_scheduler::ScheduledSoloTreeVerifyRequest;
+
+    if !mlx_core::accelerator::host_has_metal()
+        || !mlx_core::engine::persistence::compiled_forward_backend_available()
+    {
+        return;
+    }
+    let _host = memory::scoped_fixture_host();
+    let dir = std::env::temp_dir().join(format!(
+        "mlx-qwen4-decode-prefix-tree-{}",
+        uuid::Uuid::new_v4()
+    ));
+    std::fs::create_dir_all(&dir).unwrap();
+    let gguf_path = dir.join("decode-prefix-tree.gguf");
+    write_metal_tree_test_gguf(&gguf_path);
+
+    let (mut inner, full_depth) = make_metal_tree_inner(&gguf_path, KvFormat::Int8, true);
+    inner.scheduled_turn_opened(1);
+    assert!(inner.begin_scheduled_speculation(1, 0).unwrap());
+    let vocab = inner.decoder.config.vocab_size;
+    let prompt: Vec<u32> = (0..31).map(|i| ((i * 7 + 2) % vocab) as u32).collect();
+    inner.activate_paged_seq(1).unwrap();
+    let prefix = inner.prime_prefix_state(&prompt, true, 32, &[], 0).unwrap();
+    let logits = f32_vec(
+        &inner
+            .paged_prefill(&prompt, &prefix, Stream::default(DeviceType::Gpu))
+            .unwrap(),
+    );
+    let anchor = argmax_u32(&logits);
+    let mut history = prompt.clone();
+    history.push(anchor);
+    let params = make_chat_params(0.0, full_depth, false);
+    let mut rng = rand::rngs::StdRng::seed_from_u64(0xD3C0_DE01);
+    let _ = inner
+        .try_verify_scheduled_solo_tree(ScheduledSoloTreeVerifyRequest {
+            seq_id: 1,
+            anchor,
+            first_position: prompt.len() as u32,
+            max_nodes: 8,
+            max_depth: full_depth,
+            token_history: &history,
+            params: &params,
+            suppressed_open_token: None,
+            stop_tokens: &[],
+            rng: &mut rng,
+        })
+        .unwrap()
+        .expect("the Int8 DFlash2 fixture must admit a solo Metal tree");
+    let tree_tokens = inner
+        .open_solo_tree_tokens_for_test(1)
+        .expect("verified Metal solo tree is open");
+    assert!(tree_tokens.len() >= 2);
+    assert_eq!(tree_tokens[0], anchor);
+
+    // Commit a real two-node path through the verified tree. This crosses
+    // depth 32 at the anchor, so the checkpoint must come from the tree
+    // ticket's partial-boundary reconstruction rather than the end state.
+    let keep_nodes = [0usize, 1usize];
+    let emitted = [tree_tokens[0], tree_tokens[1]];
+    inner
+        .commit_scheduled_solo_verify_tree(1, &keep_nodes, true, &emitted)
+        .unwrap();
+    assert_eq!(inner.decoder.history.len(), 33);
+    let cp = inner
+        .prefix_states
+        .store
+        .entries()
+        .find(|e| e.depth() == 32 && e.checkpoint())
+        .expect("a rolling checkpoint at the tree-crossed depth-32 boundary");
+    let expected_32 = [prompt.as_slice(), &tree_tokens[..1]].concat();
+    assert_eq!(cp.tokens(), expected_32.as_slice());
+
+    let probe = (anchor + 4) % vocab as u32;
+    let _ = inner.decoder.step(probe).unwrap();
+    assert_eq!(inner.decoder.history.len(), 34);
+    inner.scheduled_turn_closed(1);
+    inner.finalize_paged_turn(true, 0);
+
+    let mut next_prompt = prompt.clone();
+    next_prompt.extend_from_slice(&tree_tokens[..2]);
+    next_prompt.push(probe);
+    inner.scheduled_turn_opened(2);
+    inner.activate_paged_seq(2).unwrap();
+    let next_prefix = inner
+        .prime_prefix_state(&next_prompt, true, 32, &[], 0)
+        .unwrap();
+    assert_eq!(
+        next_prefix.effective_cached_prefix_len(),
+        32,
+        "next turn restores through the tree-generated tokens at the depth-32 boundary"
+    );
+    let restored = f32_vec(
+        &inner
+            .paged_prefill(
+                &next_prompt[32..],
+                &next_prefix,
+                Stream::default(DeviceType::Gpu),
+            )
+            .unwrap(),
+    );
+
+    let mut cold = make_metal_tree_inner(&gguf_path, KvFormat::Int8, false).0;
+    cold.scheduled_turn_opened(2);
+    let cold_logits = prefill_seq(&mut cold, 2, &next_prompt);
+    let max_diff = restored
+        .iter()
+        .zip(cold_logits.iter())
+        .map(|(a, b)| (a - b).abs())
+        .fold(0.0f32, f32::max);
+    assert!(
+        max_diff < 5e-2,
+        "restored tree-generated prefix vs cold prefill max_diff={max_diff}"
+    );
+    assert_eq!(
+        argmax_u32(&restored),
+        argmax_u32(&cold_logits),
+        "T=0 greedy token must agree under bounded INT8 tree prefix parity"
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Phase 2 multi-lane variant: the crossed boundary is captured from a lane's
+/// Metal multi-lane tree ticket while a peer lane commits in the same wave.
+#[test]
+fn metal_int8_decode_prefix_multi_lane_tree_boundary_captures() {
+    if !mlx_core::accelerator::host_has_metal()
+        || !mlx_core::engine::persistence::compiled_forward_backend_available()
+    {
+        return;
+    }
+    let _host = memory::scoped_fixture_host();
+    let dir = std::env::temp_dir().join(format!(
+        "mlx-qwen4-decode-prefix-multi-tree-{}",
+        uuid::Uuid::new_v4()
+    ));
+    std::fs::create_dir_all(&dir).unwrap();
+    let gguf_path = dir.join("decode-prefix-multi-tree.gguf");
+    write_metal_tree_test_gguf(&gguf_path);
+
+    let (mut inner, full_depth) = make_metal_tree_inner(&gguf_path, KvFormat::Int8, true);
+    let vocab = inner.decoder.config.vocab_size;
+    let prompts: [Vec<u32>; 2] = [
+        (0..31).map(|i| ((i * 5 + 1) % vocab) as u32).collect(),
+        (0..5).map(|i| ((i * 11 + 3) % vocab) as u32).collect(),
+    ];
+    let mut histories = prompts.to_vec();
+    let mut anchors = Vec::new();
+    for (idx, prompt) in prompts.iter().enumerate() {
+        let seq = (idx + 1) as u32;
+        inner.scheduled_turn_opened(seq);
+        assert!(inner.begin_scheduled_speculation(seq, 0).unwrap());
+        inner.activate_paged_seq(seq).unwrap();
+        let prefix = inner.prime_prefix_state(prompt, true, 32, &[], 0).unwrap();
+        let logits = f32_vec(
+            &inner
+                .paged_prefill(prompt, &prefix, Stream::default(DeviceType::Gpu))
+                .unwrap(),
+        );
+        let anchor = argmax_u32(&logits);
+        anchors.push(anchor);
+        histories[idx].push(anchor);
+    }
+    let params = make_chat_params(0.0, full_depth, false);
+    let mut rngs = [
+        rand::rngs::StdRng::seed_from_u64(0xD3C0_DE11),
+        rand::rngs::StdRng::seed_from_u64(0xD3C0_DE12),
+    ];
+    let [r0, r1] = &mut rngs;
+    let mut reqs = vec![
+        ScheduledMultiLaneTreeLaneRequest {
+            seq_id: 1,
+            anchor: anchors[0],
+            first_position: (histories[0].len() - 1) as u32,
+            max_nodes: 8,
+            max_depth: full_depth,
+            speculative: true,
+            token_history: &histories[0],
+            params: &params,
+            suppressed_open_token: None,
+            stop_tokens: &[],
+            rng: Some(r0),
+        },
+        ScheduledMultiLaneTreeLaneRequest {
+            seq_id: 2,
+            anchor: anchors[1],
+            first_position: (histories[1].len() - 1) as u32,
+            max_nodes: 8,
+            max_depth: full_depth,
+            speculative: true,
+            token_history: &histories[1],
+            params: &params,
+            suppressed_open_token: None,
+            stop_tokens: &[],
+            rng: Some(r1),
+        },
+    ];
+    let outs: Vec<_> = inner
+        .try_verify_scheduled_multi_lane_tree(&mut reqs)
+        .unwrap()
+        .expect("the Int8 DFlash2 fixture must admit a two-lane Metal tree")
+        .into_iter()
+        .map(Result::unwrap)
+        .collect();
+    let tree_tokens = inner
+        .pending_multi_lane_tree_tokens_for_test(1)
+        .expect("multi-lane lane 1 tree is open");
+    assert!(tree_tokens.len() >= 2);
+    assert_eq!(tree_tokens[0], anchors[0]);
+    let keep_lane1 = [0usize, 1usize];
+    let emitted_lane1 = [tree_tokens[0], tree_tokens[1]];
+    let commits = [
+        ScheduledMultiLaneTreeCommit {
+            seq_id: 1,
+            keep_nodes: &keep_lane1,
+            is_contiguous_prefix: true,
+            emitted_tokens: &emitted_lane1,
+        },
+        ScheduledMultiLaneTreeCommit {
+            seq_id: 2,
+            keep_nodes: &outs[1].tree.accepted_nodes,
+            is_contiguous_prefix: outs[1].tree.is_contiguous_prefix,
+            emitted_tokens: &outs[1].tree.emitted_tokens,
+        },
+    ];
+    let results = inner
+        .commit_scheduled_multi_lane_verify_tree(&commits)
+        .unwrap();
+    assert!(results.iter().all(Result::is_ok));
+    let cp = inner
+        .prefix_states
+        .store
+        .entries()
+        .find(|e| e.depth() == 32 && e.checkpoint())
+        .expect("multi-lane tree crossing must publish the depth-32 checkpoint");
+    let expected_32 = [prompts[0].as_slice(), &tree_tokens[..1]].concat();
+    assert_eq!(cp.tokens(), expected_32.as_slice());
+
+    for seq in [1u32, 2] {
+        inner.scheduled_turn_closed(seq);
+        inner.activate_paged_seq(seq).unwrap();
+        inner.finalize_paged_turn(true, 0);
+    }
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// The Metal INT8 + DFlash2 decode-prefix feature is on by default for
+/// eligible loads, while ineligible loads stay on the prompt-only path.
+#[test]
+fn metal_decode_prefix_enabled_by_default_and_gated_off_for_ineligible_loads() {
+    if !mlx_core::accelerator::host_has_metal()
+        || !mlx_core::engine::persistence::compiled_forward_backend_available()
+    {
+        return;
+    }
+    let _host = memory::scoped_fixture_host();
+    let dir = std::env::temp_dir().join(format!(
+        "mlx-qwen4-decode-prefix-gates-{}",
+        uuid::Uuid::new_v4()
+    ));
+    std::fs::create_dir_all(&dir).unwrap();
+    let gguf_path = dir.join("decode-prefix-gates.gguf");
+    write_metal_tree_test_gguf(&gguf_path);
+
+    let prime_and_check_tracks = |mut inner: Inner, expect_track: bool, label: &str| {
+        let vocab = inner.decoder.config.vocab_size;
+        let prompt: Vec<u32> = (0..30).map(|i| ((i * 5 + 3) % vocab) as u32).collect();
+        inner.scheduled_turn_opened(1);
+        inner.activate_paged_seq(1).unwrap();
+        let _ = inner.prime_prefix_state(&prompt, true, 32, &[], 0).unwrap();
+        assert_eq!(
+            inner.prefix_states.decode_tracks.contains_key(&1),
+            expect_track,
+            "{label}"
+        );
+    };
+
+    prime_and_check_tracks(
+        make_metal_tree_inner(&gguf_path, KvFormat::Int8, true).0,
+        true,
+        "Metal INT8 + DFlash2 must create decode tracks by default",
+    );
+
+    let (mut inline_mtp, _) = make_metal_tree_inner(&gguf_path, KvFormat::Int8, true);
+    inline_mtp.has_mtp = true;
+    prime_and_check_tracks(inline_mtp, false, "native inline MTP must stay gated off");
+
+    let (mut exclusive, _) = make_metal_tree_inner(&gguf_path, KvFormat::Int8, true);
+    exclusive.exclusive_turn = true;
+    prime_and_check_tracks(exclusive, false, "exclusive turns must stay gated off");
+
+    // Media digests are cleared by a cold prime reset, so exercise the gate on
+    // a warm continuation where the digests survive priming.
+    {
+        let (mut media, _) = make_metal_tree_inner(&gguf_path, KvFormat::Int8, true);
+        let vocab = media.decoder.config.vocab_size;
+        let prompt: Vec<u32> = (0..30).map(|i| ((i * 5 + 3) % vocab) as u32).collect();
+        media.scheduled_turn_opened(1);
+        media.activate_paged_seq(1).unwrap();
+        let prefix = media.prime_prefix_state(&prompt, true, 32, &[], 0).unwrap();
+        let _ = media
+            .paged_prefill(&prompt, &prefix, Stream::default(DeviceType::Gpu))
+            .unwrap();
+        media.scheduled_turn_closed(1);
+        media.finalize_paged_turn(true, 0);
+        let mut continuation = prompt.clone();
+        continuation.push(prompt[0]);
+        media.decoder.media_digests.push([0; 4]);
+        media.scheduled_turn_opened(1);
+        let _ = media
+            .prime_prefix_state(&continuation, true, 32, &[], 0)
+            .unwrap();
+        assert!(
+            !media.decoder.media_digests.is_empty(),
+            "warm continuation must preserve the media digests"
+        );
+        assert!(
+            !media.prefix_states.decode_tracks.contains_key(&1),
+            "media metadata must stay gated off"
+        );
+    }
+
+    prime_and_check_tracks(
+        make_metal_tree_inner(&gguf_path, KvFormat::Bf16, true).0,
+        false,
+        "non-INT8 KV formats must stay gated off",
+    );
+
+    let (mut no_draft, _) = make_metal_tree_inner(&gguf_path, KvFormat::Int8, true);
+    no_draft.draft = None;
+    prime_and_check_tracks(
+        no_draft,
+        false,
+        "a load without the DFlash2 draft must stay gated off",
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Exact continuation: an exact-boundary decode checkpoint restored into a
+/// new turn and stepped with the same decode kernel produces bit-identical
+/// target logits to continuing the original live sequence.
+#[test]
+fn metal_int8_decode_prefix_exact_continuation_parity() {
+    use mlx_core::engine::hybrid_scheduler::{ScheduledVerifyCommit, ScheduledVerifyRow};
+
+    if !mlx_core::accelerator::host_has_metal()
+        || !mlx_core::engine::persistence::compiled_forward_backend_available()
+    {
+        return;
+    }
+    let _host = memory::scoped_fixture_host();
+    let dir = std::env::temp_dir().join(format!(
+        "mlx-qwen4-decode-prefix-exact-{}",
+        uuid::Uuid::new_v4()
+    ));
+    std::fs::create_dir_all(&dir).unwrap();
+    let gguf_path = dir.join("decode-prefix-exact.gguf");
+    write_metal_tree_test_gguf(&gguf_path);
+
+    // Bit-exact GDN state restoration needs the FP32 prefix codec; the
+    // default INT8 codec is covered by the bounded cold-prefill tests.
+    let _fp32_state = mlx_core::models::qwen4_exp::decoder::scoped_prefix_state_fp32(true);
+    let (mut inner, _) = make_metal_tree_inner(&gguf_path, KvFormat::Int8, true);
+    inner.scheduled_turn_opened(1);
+    let vocab = inner.decoder.config.vocab_size;
+    let prompt: Vec<u32> = (0..30).map(|i| ((i * 3 + 7) % vocab) as u32).collect();
+    inner.activate_paged_seq(1).unwrap();
+    let prefix = inner.prime_prefix_state(&prompt, true, 32, &[], 0).unwrap();
+    let logits = f32_vec(
+        &inner
+            .paged_prefill(&prompt, &prefix, Stream::default(DeviceType::Gpu))
+            .unwrap(),
+    );
+    let anchor = argmax_u32(&logits);
+    let tokens = [anchor, (anchor + 2) % vocab as u32];
+    inner
+        .verify_mtp(&[ScheduledVerifyRow {
+            seq_id: 1,
+            first_position: inner.decoder.history.len() as u32,
+            tokens: tokens.to_vec(),
+            speculative: true,
+        }])
+        .unwrap();
+    inner
+        .commit_mtp(&[ScheduledVerifyCommit { seq_id: 1, keep: 2 }])
+        .unwrap()
+        .remove(0)
+        .unwrap();
+    assert_eq!(inner.decoder.history.len(), 32);
+    let probe = (anchor + 6) % vocab as u32;
+    let live_probe = inner
+        .decoder
+        .step(probe)
+        .unwrap()
+        .to_float32()
+        .unwrap()
+        .to_vec();
+    inner.scheduled_turn_closed(1);
+    inner.finalize_paged_turn(true, 0);
+
+    let mut next_prompt = prompt.clone();
+    next_prompt.extend_from_slice(&tokens);
+    next_prompt.push(probe);
+    next_prompt.push((anchor + 7) % vocab as u32);
+    inner.scheduled_turn_opened(2);
+    inner.activate_paged_seq(2).unwrap();
+    let restored_prefix = inner
+        .prime_prefix_state(&next_prompt, true, 32, &[], 0)
+        .unwrap();
+    assert_eq!(restored_prefix.effective_cached_prefix_len(), 32);
+    let restored_probe = inner
+        .decoder
+        .step(probe)
+        .unwrap()
+        .to_float32()
+        .unwrap()
+        .to_vec();
+    assert_eq!(
+        live_probe.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+        restored_probe
+            .iter()
+            .map(|v| v.to_bits())
+            .collect::<Vec<_>>(),
+        "restored checkpoint exact continuation must be bit-identical"
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Preemption retires the disposable rolling checkpoint through the same path
+/// as Design B; a preempted turn cannot leave a stale generated-token state.
+#[test]
+fn metal_int8_decode_prefix_preemption_discards_rolling_checkpoint() {
+    use mlx_core::engine::hybrid_scheduler::{ScheduledVerifyCommit, ScheduledVerifyRow};
+    use mlx_core::engine::scheduler::PreemptionMode;
+
+    if !mlx_core::accelerator::host_has_metal()
+        || !mlx_core::engine::persistence::compiled_forward_backend_available()
+    {
+        return;
+    }
+    let _host = memory::scoped_fixture_host();
+    let dir = std::env::temp_dir().join(format!(
+        "mlx-qwen4-decode-prefix-preempt-{}",
+        uuid::Uuid::new_v4()
+    ));
+    std::fs::create_dir_all(&dir).unwrap();
+    let gguf_path = dir.join("decode-prefix-preempt.gguf");
+    write_metal_tree_test_gguf(&gguf_path);
+
+    let (mut inner, _) = make_metal_tree_inner(&gguf_path, KvFormat::Int8, true);
+    inner.scheduled_turn_opened(1);
+    let vocab = inner.decoder.config.vocab_size;
+    let prompt: Vec<u32> = (0..30).map(|i| ((i * 5 + 9) % vocab) as u32).collect();
+    inner.activate_paged_seq(1).unwrap();
+    let prefix = inner.prime_prefix_state(&prompt, true, 32, &[], 0).unwrap();
+    let logits = f32_vec(
+        &inner
+            .paged_prefill(&prompt, &prefix, Stream::default(DeviceType::Gpu))
+            .unwrap(),
+    );
+    let anchor = argmax_u32(&logits);
+    let tokens = [
+        anchor,
+        (anchor + 1) % vocab as u32,
+        (anchor + 2) % vocab as u32,
+    ];
+    inner
+        .verify_mtp(&[ScheduledVerifyRow {
+            seq_id: 1,
+            first_position: inner.decoder.history.len() as u32,
+            tokens: tokens.to_vec(),
+            speculative: true,
+        }])
+        .unwrap();
+    inner
+        .commit_mtp(&[ScheduledVerifyCommit { seq_id: 1, keep: 3 }])
+        .unwrap()
+        .remove(0)
+        .unwrap();
+    let cp_id = inner
+        .prefix_states
+        .store
+        .entries()
+        .find(|e| e.depth() == 32 && e.checkpoint())
+        .expect("rolling checkpoint before preemption")
+        .id();
+    inner.activate_paged_seq(1).unwrap();
+    inner
+        .preempt_scheduled_cache(1, 0, PreemptionMode::Recompute)
+        .unwrap();
+    assert!(inner.prefix_states.decode_tracks.is_empty());
+    assert!(
+        inner.prefix_states.store.entries().all(|e| e.id() != cp_id),
+        "preemption must retire the rolling generated-token checkpoint"
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A state-room refusal while capturing a rolling checkpoint is non-fatal:
+/// the verify commit succeeds and the turn closes normally without a
+/// generated-token state.
+#[test]
+fn metal_int8_decode_prefix_capture_refusal_is_nonfatal() {
+    use mlx_core::engine::hybrid_scheduler::{ScheduledVerifyCommit, ScheduledVerifyRow};
+
+    if !mlx_core::accelerator::host_has_metal()
+        || !mlx_core::engine::persistence::compiled_forward_backend_available()
+    {
+        return;
+    }
+    let _host = memory::scoped_fixture_host();
+    let dir = std::env::temp_dir().join(format!(
+        "mlx-qwen4-decode-prefix-refusal-{}",
+        uuid::Uuid::new_v4()
+    ));
+    std::fs::create_dir_all(&dir).unwrap();
+    let gguf_path = dir.join("decode-prefix-refusal.gguf");
+    write_metal_tree_test_gguf(&gguf_path);
+
+    let (mut inner, _) = make_metal_tree_inner(&gguf_path, KvFormat::Int8, true);
+    inner.scheduled_turn_opened(1);
+    let vocab = inner.decoder.config.vocab_size;
+    let prompt: Vec<u32> = (0..30).map(|i| ((i * 7 + 11) % vocab) as u32).collect();
+    inner.activate_paged_seq(1).unwrap();
+    let prefix = inner.prime_prefix_state(&prompt, true, 32, &[], 0).unwrap();
+    let logits = f32_vec(
+        &inner
+            .paged_prefill(&prompt, &prefix, Stream::default(DeviceType::Gpu))
+            .unwrap(),
+    );
+    let anchor = argmax_u32(&logits);
+    let tokens = [
+        anchor,
+        (anchor + 1) % vocab as u32,
+        (anchor + 2) % vocab as u32,
+    ];
+    inner.prefix_states.room_override = Some(0);
+    inner
+        .verify_mtp(&[ScheduledVerifyRow {
+            seq_id: 1,
+            first_position: inner.decoder.history.len() as u32,
+            tokens: tokens.to_vec(),
+            speculative: true,
+        }])
+        .unwrap();
+    inner
+        .commit_mtp(&[ScheduledVerifyCommit { seq_id: 1, keep: 3 }])
+        .unwrap()
+        .remove(0)
+        .unwrap();
+    assert_eq!(inner.decoder.history.len(), 33);
+    assert!(
+        inner
+            .prefix_states
+            .store
+            .entries()
+            .all(|e| !(e.depth() == 32 && e.checkpoint())),
+        "room refusal must skip the checkpoint, not fail the turn"
+    );
+    assert!(inner.prefix_states.counters.refused_room > 0);
+    inner.prefix_states.room_override = None;
+    inner.scheduled_turn_closed(1);
+    inner.finalize_paged_turn(true, 0);
+    assert!(inner.prefix_states.decode_tracks.is_empty());
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Concurrent adoption: another open turn can restore a rolling checkpoint
+/// while its owner still decodes. `use_state` makes it durable, and the
+/// owner's later turn-close promotion must not retire the adopted state.
+#[test]
+fn metal_int8_decode_prefix_concurrent_adoption_is_stable() {
+    use mlx_core::engine::hybrid_scheduler::{ScheduledVerifyCommit, ScheduledVerifyRow};
+
+    if !mlx_core::accelerator::host_has_metal()
+        || !mlx_core::engine::persistence::compiled_forward_backend_available()
+    {
+        return;
+    }
+    let _host = memory::scoped_fixture_host();
+    let dir = std::env::temp_dir().join(format!(
+        "mlx-qwen4-decode-prefix-adopt-{}",
+        uuid::Uuid::new_v4()
+    ));
+    std::fs::create_dir_all(&dir).unwrap();
+    let gguf_path = dir.join("decode-prefix-adopt.gguf");
+    write_metal_tree_test_gguf(&gguf_path);
+
+    let (mut inner, _) = make_metal_tree_inner(&gguf_path, KvFormat::Int8, true);
+    inner.scheduled_turn_opened(1);
+    let vocab = inner.decoder.config.vocab_size;
+    let prompt: Vec<u32> = (0..30).map(|i| ((i * 11 + 5) % vocab) as u32).collect();
+    inner.activate_paged_seq(1).unwrap();
+    let prefix = inner.prime_prefix_state(&prompt, true, 32, &[], 0).unwrap();
+    let logits = f32_vec(
+        &inner
+            .paged_prefill(&prompt, &prefix, Stream::default(DeviceType::Gpu))
+            .unwrap(),
+    );
+    let anchor = argmax_u32(&logits);
+    let tokens = [
+        anchor,
+        (anchor + 1) % vocab as u32,
+        (anchor + 2) % vocab as u32,
+    ];
+    inner
+        .verify_mtp(&[ScheduledVerifyRow {
+            seq_id: 1,
+            first_position: inner.decoder.history.len() as u32,
+            tokens: tokens.to_vec(),
+            speculative: true,
+        }])
+        .unwrap();
+    inner
+        .commit_mtp(&[ScheduledVerifyCommit { seq_id: 1, keep: 3 }])
+        .unwrap()
+        .remove(0)
+        .unwrap();
+    let cp_id = inner
+        .prefix_states
+        .store
+        .entries()
+        .find(|e| e.depth() == 32 && e.checkpoint())
+        .expect("rolling checkpoint before adoption")
+        .id();
+
+    // A second open turn restores the rolling checkpoint while its owner
+    // is still live.
+    let mut adopted_prompt = prompt.clone();
+    adopted_prompt.extend_from_slice(&tokens[..2]);
+    adopted_prompt.push((anchor + 9) % vocab as u32);
+    inner.scheduled_turn_opened(2);
+    inner.activate_paged_seq(2).unwrap();
+    let adopted_prefix = inner
+        .prime_prefix_state(&adopted_prompt, true, 32, &[], 0)
+        .unwrap();
+    assert_eq!(adopted_prefix.effective_cached_prefix_len(), 32);
+    assert!(
+        !inner
+            .prefix_states
+            .store
+            .get(cp_id)
+            .expect("adopted checkpoint entry")
+            .checkpoint(),
+        "use_state must make an adopted checkpoint ordinary"
+    );
+    let _ = inner
+        .paged_prefill(
+            &adopted_prompt[32..],
+            &adopted_prefix,
+            Stream::default(DeviceType::Gpu),
+        )
+        .unwrap();
+
+    // The owner closes later; its promotion must preserve the adopted
+    // entry used by the peer.
+    inner.activate_paged_seq(1).unwrap();
+    inner.scheduled_turn_closed(1);
+    inner.finalize_paged_turn(true, 0);
+    assert!(inner.prefix_states.store.get(cp_id).is_some());
+    inner.activate_paged_seq(2).unwrap();
+    inner.scheduled_turn_closed(2);
+    inner.finalize_paged_turn(true, 0);
+    assert!(inner.prefix_states.store.get(cp_id).is_some());
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Promoted generated-token states participate in the idle demotion tier and
+/// survive both idle demotion and a full model restart through the SSD cache.
+/// The disposable rolling checkpoint is gone after promotion; the ordinary
+/// state keeps its RAM copy only until the idle sweep and restores from disk.
+#[test]
+fn metal_int8_decode_prefix_promotes_to_ssd_survives_idle_and_restart() {
+    use mlx_core::engine::backend::ChatBackend;
+    use mlx_core::engine::hybrid_scheduler::{ScheduledVerifyCommit, ScheduledVerifyRow};
+    use std::time::{Duration, Instant};
+
+    if !mlx_core::accelerator::host_has_metal()
+        || !mlx_core::engine::persistence::compiled_forward_backend_available()
+    {
+        return;
+    }
+    let _host = memory::scoped_fixture_host();
+    let dir = std::env::temp_dir().join(format!(
+        "mlx-qwen4-decode-prefix-ssd-{}",
+        uuid::Uuid::new_v4()
+    ));
+    std::fs::create_dir_all(&dir).unwrap();
+    let gguf_path = dir.join("decode-prefix-ssd.gguf");
+    write_metal_tree_test_gguf(&gguf_path);
+    let cache_root = dir.join("cache");
+    let temp_root = dir.join("tmp");
+    std::fs::create_dir_all(&cache_root).unwrap();
+    std::fs::create_dir_all(&temp_root).unwrap();
+    let options = mlx_core::disk_tier::DiskTierOptions {
+        temp_root: Some(temp_root),
+        ..mlx_core::disk_tier::DiskTierOptions::from_load(
+            Some("1073741824"),
+            true,
+            Some(cache_root.to_string_lossy().into_owned()),
+        )
+        .unwrap()
+    };
+    let identity = "decode-prefix-ssd";
+    let mut next_prompt: Option<Vec<u32>> = None;
+
+    {
+        let (mut inner, _) = make_metal_tree_inner(&gguf_path, KvFormat::Int8, true);
+        inner.open_prefix_disk(&options, Some(identity), None);
+        assert!(inner.disk.is_some());
+        inner.disk.as_mut().unwrap().minimum = 32;
+        inner.scheduled_turn_opened(1);
+        let vocab = inner.decoder.config.vocab_size;
+        let prompt: Vec<u32> = (0..30).map(|i| ((i * 13 + 7) % vocab) as u32).collect();
+        inner.activate_paged_seq(1).unwrap();
+        let prefix = inner.prime_prefix_state(&prompt, true, 32, &[], 0).unwrap();
+        let logits = f32_vec(
+            &inner
+                .paged_prefill(&prompt, &prefix, Stream::default(DeviceType::Gpu))
+                .unwrap(),
+        );
+        let anchor = argmax_u32(&logits);
+        let tokens = [
+            anchor,
+            (anchor + 1) % vocab as u32,
+            (anchor + 2) % vocab as u32,
+        ];
+        inner
+            .verify_mtp(&[ScheduledVerifyRow {
+                seq_id: 1,
+                first_position: inner.decoder.history.len() as u32,
+                tokens: tokens.to_vec(),
+                speculative: true,
+            }])
+            .unwrap();
+        inner
+            .commit_mtp(&[ScheduledVerifyCommit { seq_id: 1, keep: 3 }])
+            .unwrap()
+            .remove(0)
+            .unwrap();
+        let cp_id = inner
+            .prefix_states
+            .store
+            .entries()
+            .find(|e| e.depth() == 32 && e.checkpoint())
+            .expect("rolling checkpoint before turn close")
+            .id();
+        inner.scheduled_turn_closed(1);
+        inner.finalize_paged_turn(true, 0);
+        assert!(
+            !inner
+                .prefix_states
+                .store
+                .get(cp_id)
+                .expect("promoted state")
+                .checkpoint(),
+            "promotion happens before SSD/idle handling"
+        );
+        inner.flush_disk(Instant::now() + Duration::from_secs(20));
+        assert!(
+            inner
+                .prefix_states
+                .store
+                .get(cp_id)
+                .is_some_and(|e| e.disk().is_some()),
+            "promoted decode state must be handed to the SSD tier"
+        );
+
+        // Close all turns and enable immediate idle demotion. The promoted
+        // ordinary state may drop its RAM copy only after its chain is SSD
+        // intact; the disposable rolling checkpoint is already gone.
+        inner.prefix_states.idle_demote_delay_override = Some(Duration::ZERO);
+        inner.set_turn_cancel_flag(None);
+        let deadline = Instant::now() + Duration::from_secs(20);
+        loop {
+            inner.tick_state_disk(mlx_core::disk_tier::state_disk::Tick::Poll);
+            if inner
+                .prefix_states
+                .store
+                .get(cp_id)
+                .is_some_and(|e| e.ram().is_none())
+            {
+                break;
+            }
+            assert!(Instant::now() < deadline, "idle demotion never ran");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let intact = inner.prefix_states.store.get(cp_id).is_some_and(|entry| {
+            inner
+                .disk
+                .as_ref()
+                .is_some_and(|disk| disk.entry_ssd_intact(entry))
+        });
+        assert!(intact, "demoted promoted state must be SSD-intact");
+        assert!(
+            inner
+                .prefix_states
+                .store
+                .entries()
+                .all(|e| e.id() != cp_id || !e.checkpoint()),
+            "the disposable rolling checkpoint must not survive promotion"
+        );
+        let mut prompt_out = prompt.clone();
+        prompt_out.extend_from_slice(&tokens);
+        prompt_out.push((anchor + 5) % vocab as u32);
+        prompt_out.push((anchor + 6) % vocab as u32);
+        next_prompt = Some(prompt_out);
+    }
+
+    // A fresh model over the same persistent namespace restores the promoted
+    // generated-token state from SSD.
+    let next_prompt = next_prompt.unwrap();
+    let mut restarted = make_metal_tree_inner(&gguf_path, KvFormat::Int8, true).0;
+    let deadline = Instant::now() + Duration::from_secs(20);
+    loop {
+        restarted.open_prefix_disk(&options, Some(identity), None);
+        if restarted
+            .disk
+            .as_ref()
+            .is_some_and(|disk| disk.tier().persistent)
+        {
+            restarted.disk.as_mut().unwrap().minimum = 32;
+            break;
+        }
+        restarted.disk = None;
+        assert!(Instant::now() < deadline, "the namespace stays held");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    restarted.scheduled_turn_opened(2);
+    restarted.activate_paged_seq(2).unwrap();
+    let prefix = restarted
+        .prime_prefix_state(&next_prompt, true, 32, &[], 0)
+        .unwrap();
+    assert_eq!(
+        prefix.effective_cached_prefix_len(),
+        32,
+        "restart restores the promoted decode state at the depth-32 boundary"
+    );
 
     let _ = std::fs::remove_dir_all(&dir);
 }

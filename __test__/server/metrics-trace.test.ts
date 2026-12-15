@@ -112,6 +112,8 @@ describe('MetricsTrace', () => {
         prefillDoneTokens: 40,
         ctxWindow: 262144,
         ttftMs: 125,
+        nativeFirstTokenMs: 5350,
+        startToFirstTokenMs: 5450,
         prefillMs: 90,
         prefillTokens: 40,
         decodeTps: 47.25,
@@ -161,6 +163,8 @@ describe('MetricsTrace', () => {
       prefillDoneTokens: 40,
       ctxWindow: 262144,
       ttftMs: 125,
+      nativeFirstTokenMs: 5350,
+      startToFirstTokenMs: 5450,
       decodeTps: 47.25,
       mtpCycles: 3,
       mtpMeanAccepted: 1.6,
@@ -528,6 +532,41 @@ describe('MetricsTrace', () => {
     const [line] = readLines(trace.currentFile()) as Record<string, unknown>[];
     expect('coldRoot' in line).toBe(false);
     expect(line.coldEnabled).toBe(false);
+  });
+
+  it('records poolGrow only on perfMetrics records and drops invalid values', () => {
+    const trace = new MetricsTrace({ dir, now: () => FIXED_NOW });
+    const poolGrow = {
+      count: 2,
+      totalMs: 3.5,
+      drainMs: 1.25,
+      growMs: 2.0,
+      allocMs: 1.0,
+      copyMs: 0.5,
+      syncMs: 0.25,
+      oomRetries: 1,
+    };
+    trace.record(baseRecord({ traceId: 'grow-on', perfMetrics: true, poolGrow }));
+    trace.record(baseRecord({ traceId: 'grow-off', poolGrow }));
+    trace.record(
+      baseRecord({
+        traceId: 'grow-invalid',
+        perfMetrics: true,
+        poolGrow: { ...poolGrow, count: -1 },
+      }),
+    );
+    trace.record(
+      baseRecord({
+        traceId: 'grow-non-int',
+        perfMetrics: true,
+        poolGrow: { ...poolGrow, oomRetries: 1.5 },
+      }),
+    );
+    const [on, off, invalid, nonInt] = readLines(trace.currentFile()) as MetricsTraceRecord[];
+    expect(on!.poolGrow).toEqual(poolGrow);
+    expect('poolGrow' in off!).toBe(false);
+    expect('poolGrow' in invalid!).toBe(false);
+    expect('poolGrow' in nonInt!).toBe(false);
   });
 
   it('writes state publication governor counters and drops invalid values', () => {

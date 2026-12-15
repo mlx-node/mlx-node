@@ -76,6 +76,11 @@ export const RESIDENCY_DELTA_FIELDS = [
   'prefixMissedReplay',
   'prefixDroppedKv',
   'prefixDroppedMemory',
+  'prefixStaleKvStates',
+  'prefixStatesRamDropped',
+  'prefixCacheEvictedBlocks',
+  'prefixDiskReadBusy',
+  'prefixDiskReadFailed',
   'residencyPromotions',
   'residencyPromotionRefusals',
   'draftOneRowCycles',
@@ -92,6 +97,37 @@ export const RESIDENCY_DELTA_FIELDS = [
   'prefixDiskStateBytesWritten',
   'engramBytesRead',
   'bankSwitches',
+  'treeSoloCycles',
+  'treeSoloNodes',
+  'treeSoloProposeMicros',
+  'treeSoloVerifyMicros',
+  'treeSoloVerifyForwardMicros',
+  'treeSoloVerifyEvalMicros',
+  'treeSoloCommitMicros',
+  'treeMultiCycles',
+  'treeMultiLanes',
+  'treeMultiNodes',
+  'treeMultiProposeMicros',
+  'treeMultiVerifyMicros',
+  'treeMultiCommitMicros',
+  'treeCommitWaitCalls',
+  'treeCommitWaitMicros',
+  'treePleCalls',
+  'treePleMicros',
+  'treeMulti2Cycles',
+  'treeMulti2Nodes',
+  'treeMulti2VerifyMicros',
+  'treeMulti2Accepted',
+  'treeMulti3Cycles',
+  'treeMulti3Nodes',
+  'treeMulti3VerifyMicros',
+  'treeMulti3Accepted',
+  'treeMulti4Cycles',
+  'treeMulti4Nodes',
+  'treeMulti4VerifyMicros',
+  'treeMulti4Accepted',
+  'treeMultiVerifyForwardMicros',
+  'treeMultiVerifyEvalMicros',
 ] as const;
 const EXTRA_NONNEG_INT_FIELDS = [
   'statePublicationsRefused',
@@ -307,6 +343,7 @@ export function pickTurnConfig(value: unknown): Record<string, number | string |
     'pagedPrefillChunk',
     'pagedPrefillEvalInterval',
     'pagedDecodeCacheClearInterval',
+    'nativePrefillChunk',
     'maxConcurrent',
     'mtpDepth',
     'topK',
@@ -418,6 +455,31 @@ function pickDecodeGapCauses(value: unknown): Record<string, number> | undefined
   return { prefillUnit, claimWait, ssdRead, poolRelease, replan, other, prefillMs };
 }
 
+function pickPoolGrow(value: unknown): Record<string, number> | undefined {
+  if (!isPlainObject(value)) return undefined;
+  const count = countOrUndefined(value.count);
+  const totalMs = nonNegOrUndefined(value.totalMs);
+  const drainMs = nonNegOrUndefined(value.drainMs);
+  const growMs = nonNegOrUndefined(value.growMs);
+  const allocMs = nonNegOrUndefined(value.allocMs);
+  const copyMs = nonNegOrUndefined(value.copyMs);
+  const syncMs = nonNegOrUndefined(value.syncMs);
+  const oomRetries = countOrUndefined(value.oomRetries);
+  if (
+    count === undefined ||
+    totalMs === undefined ||
+    drainMs === undefined ||
+    growMs === undefined ||
+    allocMs === undefined ||
+    copyMs === undefined ||
+    syncMs === undefined ||
+    oomRetries === undefined
+  ) {
+    return undefined;
+  }
+  return { count, totalMs, drainMs, growMs, allocMs, copyMs, syncMs, oomRetries };
+}
+
 function pickProfilePhases(value: unknown): Array<Record<string, number | string>> | undefined {
   if (!Array.isArray(value)) return undefined;
   const out: Array<Record<string, number | string>> = [];
@@ -499,6 +561,11 @@ export function pickPerfDetail(raw: Record<string, unknown>): Record<string, unk
   const decodeGapCauses = pickDecodeGapCauses(raw.decodeGapCauses);
   if (decodeGapCauses !== undefined) {
     out.decodeGapCauses = decodeGapCauses;
+    hasAny = true;
+  }
+  const poolGrow = pickPoolGrow(raw.poolGrow);
+  if (poolGrow !== undefined) {
+    out.poolGrow = poolGrow;
     hasAny = true;
   }
   const profilePhases = pickProfilePhases(raw.profilePhases);

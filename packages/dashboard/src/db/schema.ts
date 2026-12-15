@@ -170,7 +170,7 @@ export const traces = sqliteTable('traces', {
   perfMetrics: integer('perf_metrics'),
   /** Serialized allowlisted `turnConfig` object; NULL when absent. */
   turnConfigJson: text('turn_config_json'),
-  /** Serialized opt-in perf detail (`itlMs`, `ttftPartsMs`, `decodeGapCauses`, `profilePhases`, `turnMem`, `turnGovDelta`). */
+  /** Serialized opt-in perf detail (`itlMs`, `ttftPartsMs`, `decodeGapCauses`, `poolGrow`, `profilePhases`, `turnMem`, `turnGovDelta`). */
   perfDetailJson: text('perf_detail_json'),
   sourceFile: text('source_file'),
 });
