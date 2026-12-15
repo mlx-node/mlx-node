@@ -1092,9 +1092,13 @@ impl QwenImagePipeline {
         let h_lat = (2 * (height / 16)) as i64;
         let w_lat = (2 * (width / 16)) as i64;
         let z_dim = i64::from(self.vae_config.z_dim);
-        MxArray::seed(seed);
-        let noise_nhwc =
-            MxArray::random_normal(&[1, h_lat, w_lat, z_dim], 0.0, 1.0, Some(DType::Float32))?;
+        let noise_nhwc = MxArray::random_normal_seeded(
+            &[1, h_lat, w_lat, z_dim],
+            0.0,
+            1.0,
+            Some(DType::Float32),
+            seed,
+        )?;
         pack_latents_nhwc(&noise_nhwc)
     }
 

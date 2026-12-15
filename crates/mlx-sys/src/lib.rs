@@ -459,6 +459,14 @@ unsafe extern "C-unwind" {
         std: f32,
         dtype: i32,
     ) -> *mut mlx_array;
+    pub fn mlx_array_random_normal_seeded(
+        shape: *const i64,
+        ndim: usize,
+        mean: f32,
+        std: f32,
+        dtype: i32,
+        seed: u64,
+    ) -> *mut mlx_array;
     pub fn mlx_array_randint(shape: *const i64, ndim: usize, low: i32, high: i32)
     -> *mut mlx_array;
     pub fn mlx_array_categorical(handle: *mut mlx_array, axis: i32) -> *mut mlx_array;
