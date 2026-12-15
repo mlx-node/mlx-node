@@ -20,6 +20,7 @@ import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it } from 'vite-plus/test';
 
 import {
+  canonicalFsRoot,
   canLockNamespaces,
   canProbeLocks,
   closePrefixCacheWalks,
@@ -229,7 +230,17 @@ describe('scanPrefixCaches', () => {
     const linked = join(tmp, 'linked-root');
     symlinkSync(root, linked);
     const result = scan({}, linked);
-    expect(result.roots[0]!.namespaces.map((ns) => [ns.namespace, ns.bytes])).toEqual([[NS_A, 3]]);
+    expect(result.roots[0]!.canonicalRoot).toBe(canonicalFsRoot(root));
+    expect(result.roots[0]!.namespaces.map((ns) => [ns.namespace, ns.bytes, ns.canonicalFolder])).toEqual([
+      [NS_A, 3, join(canonicalFsRoot(root), NS_A)],
+    ]);
+  });
+
+  it('canonicalFsRoot preserves trailing whitespace while resolving symlinks and missing child segments', () => {
+    expect(canonicalFsRoot('')).toBe('');
+    const missingChild = join(tmp, 'not-created ', 'leaf ');
+    expect(canonicalFsRoot(missingChild)).toBe(join(canonicalFsRoot(tmp), 'not-created ', 'leaf '));
+    expect(canonicalFsRoot(missingChild).endsWith('leaf ')).toBe(true);
   });
 
   it.runIf(DARWIN)('reads the lock of each namespace', () => {

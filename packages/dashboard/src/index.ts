@@ -60,7 +60,15 @@ export type {
   TurnMetric,
   WakeCause,
 } from './agent-sessions/types.js';
-export { type ColdCacheDiskInfo, clearColdCache, evictOlderThan, scanColdCache } from './cache.js';
+export {
+  type ColdCacheDiskInfo,
+  type StateTierDiskInfo,
+  type StateTierQuotaSource,
+  clearColdCache,
+  evictOlderThan,
+  scanColdCache,
+  scanStateTier,
+} from './cache.js';
 export {
   type CatalogBlocker,
   type CatalogBuildItem,

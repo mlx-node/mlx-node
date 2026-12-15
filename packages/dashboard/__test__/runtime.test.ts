@@ -675,8 +675,9 @@ describe('dashboard runtime — route ownership', () => {
   it('keeps exactly the network-owning routes on the transport thread', () => {
     const main = ROUTES.filter((r) => r.thread === 'main').map((r) => `${r.method} /${r.segments.join('/')}`);
     // The transport thread owns local inference jobs and their cached status,
-    // plus downloads and remote catalog updates. Model inventory stays on the
-    // worker along with the other synchronous filesystem/database operations.
+    // downloads and remote catalog updates, plus the async-fs read/write of the
+    // shared engine settings file. Model inventory stays on the worker along
+    // with the other synchronous filesystem/database operations.
     expect(main).toEqual([
       'GET /api/coding-agents',
       'POST /api/coding-agents',
@@ -691,6 +692,8 @@ describe('dashboard runtime — route ownership', () => {
       'GET /api/runtime/live',
       'POST /api/engine/start',
       'POST /api/engine/stop',
+      'GET /api/cache/disk-limit',
+      'PUT /api/cache/disk-limit',
       'POST /api/sessions/:id/export/check',
       'GET /api/sessions/:id/export/check/:check',
       'DELETE /api/sessions/:id/export/check/:check',

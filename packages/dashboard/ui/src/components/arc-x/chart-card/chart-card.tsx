@@ -18,7 +18,7 @@ export interface ChartCardProps {
   state: ChartState;
   /** Plot box height in px, same in every state. Default 200. */
   height?: number;
-  empty?: { title: string; hint?: string };
+  empty?: { title: string; hint?: string; action?: ReactNode };
   error?: { message: string; retry?: () => void };
   /** Scope and sample note under the plot: "412 turns · this cache only". */
   footnote?: ReactNode;
@@ -44,6 +44,7 @@ export function ChartCard(props: ChartCardProps): ReactElement {
       <div className={styles.message} style={{ height: box }}>
         <span className={styles.messageTitle}>{props.empty?.title ?? 'No data'}</span>
         {props.empty?.hint !== undefined ? <span className={styles.messageHint}>{props.empty.hint}</span> : null}
+        {props.empty?.action ?? null}
       </div>
     );
   } else if (props.state === 'error') {

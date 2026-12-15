@@ -69,6 +69,11 @@
       "types": "./dist/host/cache-disk.d.ts",
       "import": "./dist/host/cache-disk.js"
     },
+    "./host/inference-settings": {
+      "@mlx-node/source": "./src/host/inference-settings.ts",
+      "types": "./dist/host/inference-settings.d.ts",
+      "import": "./dist/host/inference-settings.js"
+    },
     "./host/max-memory": {
       "@mlx-node/source": "./src/host/max-memory.ts",
       "types": "./dist/host/max-memory.d.ts",

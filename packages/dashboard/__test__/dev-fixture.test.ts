@@ -16,9 +16,10 @@ import {
   symlinkSync,
   writeFileSync,
 } from 'node:fs';
-import { tmpdir } from 'node:os';
+import { homedir, tmpdir } from 'node:os';
 import { dirname, isAbsolute, join, relative } from 'node:path';
 
+import { canonicalCacheRoot } from '@mlx-node/agent/catalog';
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it } from 'vite-plus/test';
 
 import {
@@ -52,6 +53,7 @@ import { ingestTraces } from '../src/ingest/traces.js';
 import { classifyProcess, parseLiveFile, parseSupervisorFile } from '../src/live.js';
 import { discoverLocalModels } from '../src/models.js';
 import { closePrefixCacheWalks, scanPrefixCaches } from '../src/prefix-cache.js';
+import { createDashboardRuntime } from '../src/runtime.js';
 
 let home: string;
 let readonlyHome: string;
@@ -177,7 +179,7 @@ describe('dev fixture home', () => {
       const names = readdirSync(a).sort();
       expect(readdirSync(b).sort()).toEqual(names);
       const read = (dir: string, root: string, name: string): string =>
-        readFileSync(join(dir, name), 'utf8').split(root).join('<home>');
+        readFileSync(join(dir, name), 'utf8').split(canonicalCacheRoot(root)).join('<home>').split(root).join('<home>');
       for (const name of names) expect(read(b, other, name) === read(a, home, name)).toBe(true);
     } finally {
       rmSync(other, { recursive: true, force: true });
@@ -670,9 +672,53 @@ describe('dev fixture home guard', () => {
   it('keeps every runtime root inside the fixture home', () => {
     const paths = fixturePaths(home);
     expect(paths.prefixCacheRoot).toBe(join(home, 'prefix-cache'));
+    expect(paths.inferenceSettingsPath).toBe(join(home, 'desktop', 'inference-settings.json'));
     for (const [key, value] of Object.entries(paths)) {
       const inside = relative(home, value);
       expect(inside.length > 0 && !inside.startsWith('..') && !isAbsolute(inside), key).toBe(true);
+    }
+  });
+
+  it('isolates PUT /api/cache/disk-limit inside the fixture home and canonicalizes trace coldRoot under symlinked homes', async () => {
+    const realParent = join(home, 'real-parent');
+    const linkParent = join(home, 'link-parent');
+    mkdirSync(realParent, { recursive: true });
+    symlinkSync(realParent, linkParent);
+    const linkedHome = join(linkParent, 'fixture');
+
+    writeFixtureHome(linkedHome, { now });
+    const paths = fixturePaths(linkedHome);
+    const realUserSettings = join(homedir(), '.mlx-node', 'desktop', 'inference-settings.json');
+    const realUserBefore = existsSync(realUserSettings) ? readFileSync(realUserSettings, 'utf8') : null;
+
+    const runtime = createDashboardRuntime({
+      ...paths,
+      inProcessWorker: true,
+      chat: { tempRoots: [], root: join(linkedHome, 'chat'), homeDir: linkedHome },
+    });
+    try {
+      const put = await runtime.call({ method: 'PUT', path: '/api/cache/disk-limit', body: { cacheDisk: '64G' } });
+      expect(put).toEqual({ ok: true, status: 200, body: { cacheDisk: '64G', problem: null } });
+      expect(existsSync(paths.inferenceSettingsPath)).toBe(true);
+      expect(JSON.parse(readFileSync(paths.inferenceSettingsPath, 'utf8'))).toMatchObject({ cacheDisk: '64G' });
+
+      const realUserAfter = existsSync(realUserSettings) ? readFileSync(realUserSettings, 'utf8') : null;
+      expect(realUserAfter).toBe(realUserBefore);
+
+      await runtime.ingestNow();
+      const cacheRes = await runtime.call({ method: 'GET', path: '/api/cache' });
+      expect(cacheRes.ok).toBe(true);
+      const body = (
+        cacheRes as {
+          ok: true;
+          body: { trend: unknown[]; scope: { otherRoots: { turns: number } }; stateTiers: Array<{ trend: unknown[] }> };
+        }
+      ).body;
+      expect(body.scope.otherRoots.turns).toBe(0);
+      expect(body.trend.length).toBeGreaterThan(0);
+      expect(body.stateTiers.some((tier) => tier.trend.length > 0)).toBe(true);
+    } finally {
+      await runtime.close();
     }
   });
 

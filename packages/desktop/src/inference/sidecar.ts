@@ -19,6 +19,8 @@ import { randomBytes } from 'node:crypto';
 
 import { familyDataFor } from '@mlx-node/lm/family-data';
 import { AGENT_HOST_THINKING } from '@mlx-node/server/host/agent-thinking';
+import { parseMaxCacheDisk } from '@mlx-node/server/host/cache-disk';
+import { inferenceSettingsPath, readCacheDiskSettingSync } from '@mlx-node/server/host/inference-settings';
 import { SERVER_CLOSE_MS } from '@mlx-node/server/supervision';
 
 import { EXIT_STARTUP_FAILED, STARTUP_FAILURE_PREFIX } from './exit-codes.js';
@@ -85,7 +87,10 @@ export function newSidecarAuthToken(): string {
  * enter renderer RPC, public snapshots, the `info` reply, or supervisor traces.
  * The supervisor polls unauthenticated `/health`.
  */
-export function sidecarHostOptions(env: NodeJS.ProcessEnv = process.env): SidecarHostOptions {
+export function sidecarHostOptions(
+  env: NodeJS.ProcessEnv = process.env,
+  cacheDisk: string = 'auto',
+): SidecarHostOptions {
   const turnJournal = turnJournalFromEnv(env);
   return {
     ...SIDECAR_HOST_OPTIONS,
@@ -94,6 +99,7 @@ export function sidecarHostOptions(env: NodeJS.ProcessEnv = process.env): Sideca
     allowEmpty: true,
     persistPagedCache: { byDefault: true },
     persistWholePrompt: true,
+    cacheDisk,
     thinkingTokenBudget: AGENT_HOST_THINKING.tokenBudget,
     thinkingCycleGuard: AGENT_HOST_THINKING.cycleGuard,
     thinkingEndText: AGENT_HOST_THINKING.endText,
@@ -124,6 +130,12 @@ export interface SidecarHostOptions {
   /** A turn of the cold tier families writes the whole prompt. `InferenceHostOptions.persistWholePrompt`. */
   persistWholePrompt: boolean;
   /**
+   * The SSD state tiers' quota, as the native `--max-cache-disk` text
+   * (`auto`, `0`, or a byte count): `sidecarCacheDiskSetting()` hands this the
+   * value saved in the app's shared settings file. `auto` when none was saved.
+   */
+  cacheDisk: string;
+  /**
    * The engine runs the app's agents: Messages thinking gets the agent hosts'
    * budget, cycle guard and end text (`AGENT_HOST_THINKING`).
    */
@@ -143,6 +155,31 @@ export function turnJournalFromEnv(env: NodeJS.ProcessEnv): SidecarTurnJournal |
   const dir = env[TURN_JOURNAL_ENV];
   if (dir === undefined || dir === '') return null;
   return { dir, quarantined: parseFingerprintList(env[QUARANTINED_ENV] ?? '') };
+}
+
+/** The saved SSD state-cache limit the desktop engine starts with. */
+export interface SidecarCacheDiskSetting {
+  /** The host's `cacheDisk` option: `auto`, `0`, or a decimal byte count. */
+  cacheDisk: string;
+  /** Why the shared file could not be used and the value is `auto`; null when clean or absent. */
+  problem: string | null;
+}
+
+/**
+ * The limit the app saved, in the host's `cacheDisk` form. The same shared
+ * settings file the Control Panel writes is read here at startup; a missing
+ * file is the host default (`auto`), and a file that cannot be read, parsed or
+ * validated falls back to `auto` with the reason for the entry to log.
+ */
+export function sidecarCacheDiskSetting(path: string = inferenceSettingsPath()): SidecarCacheDiskSetting {
+  const saved = readCacheDiskSettingSync(path);
+  if (saved.problem !== null) return { cacheDisk: 'auto', problem: saved.problem };
+  try {
+    return { cacheDisk: parseMaxCacheDisk(saved.cacheDisk), problem: null };
+  } catch (error) {
+    const why = error instanceof Error ? error.message : String(error);
+    return { cacheDisk: 'auto', problem: `The cache limit in ${path} could not be used: ${why}` };
+  }
 }
 
 /**

@@ -1,28 +1,30 @@
 import { RefreshCw } from 'lucide-react';
-import { useEffect, useMemo, useRef, useState, type ReactElement, type ReactNode } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState, type ReactElement, type ReactNode } from 'react';
+import { useSearchParams } from 'react-router-dom';
 
 import { ChartCard, type ChartState } from '../components/arc-x/chart-card/chart-card';
 import type { ChartPoint, ChartSeries } from '../components/arc-x/chart/types';
+import { CompactField } from '../components/arc-x/compact-field/compact-field';
 import { ConfirmDialog } from '../components/arc-x/confirm-dialog/confirm-dialog';
-import { ConfirmPopover, type ConfirmContent } from '../components/arc-x/confirm-popover/confirm-popover';
+import type { ConfirmContent } from '../components/arc-x/confirm-popover/confirm-popover';
 import { Disclosure } from '../components/arc-x/disclosure/disclosure';
 import { IconButton } from '../components/arc-x/icon-button/icon-button';
 import { Panel } from '../components/arc-x/panel/panel';
 import { PathText } from '../components/arc-x/path-text/path-text';
 import { Placeholder } from '../components/arc-x/placeholder/placeholder';
-import { Rule } from '../components/arc-x/rule/rule';
 import { Meter, SplitBar } from '../components/arc-x/split-bar/split-bar';
 import { StackedBarChart } from '../components/arc-x/stacked-bar-chart/stacked-bar-chart';
 import { StatGroup, StatTile } from '../components/arc-x/stat-tile/stat-tile';
-import { SwapText } from '../components/arc-x/swap-text/swap-text';
 import { TrendChart } from '../components/arc-x/trend-chart/trend-chart';
 import { Alert } from '../components/arc/alert/alert';
 import { Badge } from '../components/arc/badge/badge';
 import { Button } from '../components/arc/button/button';
 import { CopyButton } from '../components/arc/copy-button/copy-button';
 import SegmentedControl, { type Segment } from '../components/arc/segmented-control/segmented-control';
+import { Select } from '../components/arc/select/select';
 import { mutate } from '../lib/api';
-import { coldObjectCounts, coldWindowTotals, evictPreview, hitRateSeries, sidecarReading } from '../lib/cold-tier';
+import { buildCacheInventory, resolveCacheScope, selectCacheView, type CacheScopeId } from '../lib/cache-view';
+import { evictPreview, hitRateSeries, sidecarReading } from '../lib/cold-tier';
 import {
   formatBytes,
   formatBytesParts,
@@ -30,7 +32,6 @@ import {
   formatCount,
   formatCountNoun,
   formatNumber,
-  formatPercent,
   formatPercentValue,
   formatRate,
   formatRelativeTime,
@@ -38,25 +39,25 @@ import {
 import { useHeld } from '../lib/held';
 import { useDataVersion } from '../lib/live';
 import { axisNumber, byteAxis } from '../lib/metrics-view';
+import { STEP_GAP_MS } from '../lib/prefix-cache';
 import { alignedRange } from '../lib/range';
 import { LOOKUP_SERIES, SERIES_A, SERIES_B } from '../lib/series';
 import { bucketPoint } from '../lib/timeseries';
 import { toast } from '../lib/toast';
-import type { CacheMutationResult, CacheResponse } from '../lib/types';
+import type { CacheMutationResult, CacheResponse, PrefixCacheResponse } from '../lib/types';
 import { LIVE_REFETCH_FAST_MS, reloadMountedQueries, useJson } from '../lib/use-api';
 import { useCommands, type AppCommand } from '../shell/commands';
 import { Page, PageGrid, PageHeader } from '../shell/page';
+import { CachesTable } from './cache/caches-table';
 import { DiskCacheLine } from './cache/disk-cache-line';
-import { ModelCaches } from './cache/model-caches';
+import { ManageCache, type EvictDays } from './cache/manage-cache';
 
-type EvictDays = 1 | 7 | 30;
 type Pending = { kind: 'clear' } | { kind: 'evict'; days: EvictDays } | null;
 
-const EVICT_OPTIONS: Segment[] = [
-  { value: '1', label: '1 day' },
-  { value: '7', label: '7 days' },
-  { value: '30', label: '30 days' },
-];
+const STATE_SCAN_BASE_DELAY_MS = STEP_GAP_MS;
+const STATE_SCAN_MAX_DELAY_MS = 5_000;
+const STATE_SCAN_MAX_BACKOFF_EXP = 5;
+
 const MEASURE_OPTIONS: Segment[] = [
   { value: 'objects', label: 'Objects' },
   { value: 'bytes', label: 'Bytes' },
@@ -70,23 +71,21 @@ const KEPT_SERIES: ChartSeries[] = [
   { key: 'kept', label: 'Kept', color: SERIES_A },
   { key: 'evict', label: 'Would be evicted', color: SERIES_A, pattern: 'alt' },
 ];
+const OBJECTS_SERIES: ChartSeries[] = [{ key: 'total', label: 'Objects', color: SERIES_A }];
+const BYTES_AGE_SERIES: ChartSeries[] = [{ key: 'total', label: 'Bytes', color: SERIES_A }];
 const BYTES_SERIES: ChartSeries[] = [
   { key: 'written', label: 'Written', color: SERIES_A },
   { key: 'restored', label: 'Restored', color: SERIES_B },
 ];
 
 const HEALTH_HELP =
-  'Counters are per turn and belong to this cache root. A corruption always costs a miss, so never add the two. ' +
+  'Counters are per turn for the selected cache view. A corruption always costs a miss, so never add the two. ' +
   'A decline is neither a hit nor a miss: a refused restore looks nothing up. Sidecars hold family state kept outside ' +
   'the paged pool; the sidecar figures on the queue tile are a share of the object counts beside them. Writes, ' +
   'evictions and write errors advance on a background thread, so those totals are approximate.';
 
 function plural(n: number, one: string, many: string): string {
   return n === 1 ? one : many;
-}
-
-function evictDaysOf(value: string): EvictDays | null {
-  return value === '1' ? 1 : value === '7' ? 7 : value === '30' ? 30 : null;
 }
 
 /** The start index of the age histogram an eviction of `days` removes from. */
@@ -119,83 +118,183 @@ function Alarm({ on, children }: { on: boolean; children: string }): ReactElemen
 }
 
 export default function Cache(): ReactElement {
+  const [params, setSearch] = useSearchParams();
   const cache = useJson<CacheResponse>('/cache', { live: { minIntervalMs: LIVE_REFETCH_FAST_MS } });
+  const prefix = useJson<PrefixCacheResponse>('/cache/prefix', { live: true });
   const held = useHeld(cache);
   const data = held.data;
-  const disk = data?.disk;
   const scope = data?.scope;
-  const health = data?.health;
   const loading = data === undefined;
 
   const [evictDays, setEvictDays] = useState<EvictDays>(7);
   const [announced, setAnnounced] = useState('');
   const [measure, setMeasure] = useState<'objects' | 'bytes'>('objects');
-  const [view, setView] = useState<'lookups' | 'rate'>('lookups');
+  const [trendMode, setTrendMode] = useState<'lookups' | 'rate'>('lookups');
   const [pending, setPending] = useState<Pending>(null);
   const [refreshing, setRefreshing] = useState(false);
   const [receivedAt, setReceivedAt] = useState<number | null>(null);
+  const [prefixReceivedAt, setPrefixReceivedAt] = useState<number | null>(null);
   const result = useRef<CacheMutationResult | null>(null);
+  const scanProgress = useRef<{ data: CacheResponse | null; signature: string | null; stalls: number }>({
+    data: null,
+    signature: null,
+    stalls: 0,
+  });
+  const reloadCache = cache.reload;
 
   useEffect(() => {
-    if (cache.data !== undefined) setReceivedAt(Date.now());
-  }, [cache.data]);
+    if (cache.data === undefined) {
+      scanProgress.current = { data: null, signature: null, stalls: 0 };
+      return;
+    }
+    setReceivedAt(Date.now());
+    const incompleteTiers = (cache.data.stateTiers ?? []).filter(
+      (tier) => tier.disk.complete === false && tier.disk.readError == null,
+    );
+    if (incompleteTiers.length === 0) {
+      scanProgress.current = { data: cache.data, signature: null, stalls: 0 };
+      return;
+    }
+    const signature = incompleteTiers
+      .map(
+        (tier) =>
+          `${tier.root}:${String(tier.disk.totalBytes)}:${String(tier.disk.stateCount + tier.disk.segmentCount + tier.disk.blockCount)}`,
+      )
+      .sort()
+      .join('|');
+    let stalls = scanProgress.current.stalls;
+    if (scanProgress.current.data !== cache.data) {
+      stalls =
+        scanProgress.current.signature === signature
+          ? Math.min(scanProgress.current.stalls + 1, STATE_SCAN_MAX_BACKOFF_EXP)
+          : 0;
+      scanProgress.current = { data: cache.data, signature, stalls };
+    }
+    const delayMs = Math.min(STATE_SCAN_MAX_DELAY_MS, STATE_SCAN_BASE_DELAY_MS * 2 ** stalls);
+    const timer = setTimeout(() => {
+      reloadCache();
+    }, delayMs);
+    return () => {
+      clearTimeout(timer);
+    };
+  }, [cache.data, reloadCache]);
 
-  const totalBytes = disk?.totalBytes ?? 0;
-  const quotaBytes = disk?.quotaBytes ?? 0;
-  const sidecarBytes = disk?.sidecarBytes ?? 0;
-  const blockBytes = Math.max(0, totalBytes - sidecarBytes);
-  const { blocks, sidecars, objects } = coldObjectCounts(disk);
-  const quotaFraction = quotaBytes > 0 ? Math.min(1, totalBytes / quotaBytes) : 0;
+  useEffect(() => {
+    if (prefix.data === undefined) return;
+    setPrefixReceivedAt(Date.now());
+    if (prefix.data.counting) prefix.reload();
+  }, [prefix.data]);
 
   const dataVersion = useDataVersion();
   const range = useMemo(() => alignedRange('30d'), [dataVersion]);
   const now = range.to - 1;
 
-  const trend = useMemo(() => data?.trend ?? [], [data]);
-  const totals = useMemo(() => coldWindowTotals(trend, range.starts), [trend, range]);
-  const lookups = totals.hits + totals.misses;
-  const declines = health?.restoreDeclines ?? 0;
-  const sidecar = sidecarReading(health, scope, totals.hits);
-  const excludedLookups =
-    scope === undefined
-      ? 0
-      : scope.legacy.hits +
-        scope.legacy.misses +
-        scope.otherRoots.hits +
-        scope.otherRoots.misses +
-        scope.unattributed.hits +
-        scope.unattributed.misses;
+  const inventory = useMemo(
+    () => buildCacheInventory(data, prefix.data, range.starts),
+    [data, prefix.data, range.starts],
+  );
+
+  const rawScope = params.get('cache');
+  const scopeId = resolveCacheScope(rawScope, inventory.entries);
+  const setScope = useCallback(
+    (next: CacheScopeId) => {
+      setSearch(
+        (current) => {
+          const updated = new URLSearchParams(current);
+          if (next === 'all') updated.delete('cache');
+          else updated.set('cache', next);
+          return updated;
+        },
+        { replace: true },
+      );
+    },
+    [setSearch],
+  );
+
+  const view = useMemo(
+    () => selectCacheView(scopeId, data, inventory, range.starts),
+    [scopeId, data, inventory, range.starts],
+  );
+
+  const scopeOptions = useMemo(() => {
+    const modelCounts = new Map<string, number>();
+    for (const entry of inventory.stateEntries) {
+      if (entry.model !== null) modelCounts.set(entry.model, (modelCounts.get(entry.model) ?? 0) + 1);
+    }
+    const list: Array<{ value: string; label: string }> = [{ value: 'all', label: 'All caches' }];
+    for (const entry of inventory.entries) {
+      if (entry.kind === 'state') {
+        const label =
+          entry.model !== null && (modelCounts.get(entry.model) ?? 0) > 1
+            ? `${entry.model} (${entry.namespace.slice(0, 8)})`
+            : entry.label;
+        list.push({ value: entry.id, label });
+      } else {
+        list.push({ value: entry.id, label: entry.label });
+      }
+    }
+    if (scopeId === 'paged' && !list.some((opt) => opt.value === 'paged')) {
+      list.push({ value: 'paged', label: 'Shared paged cache' });
+    }
+    return list;
+  }, [inventory, scopeId]);
+
+  const lookups = view.totals.hits + view.totals.misses;
+  const declines = view.health.restoreDeclines;
+  const sidecar = sidecarReading(view.pagedEntry?.health, scope, view.pagedEntry?.totals.hits ?? 0);
+  const sidecarQueueDrops = view.pagedEntry?.health.sidecarQueueDrops ?? 0;
+
+  const pagedEntry = view.pagedEntry;
+  const pagedObjects = pagedEntry?.objects ?? 0;
+  const pagedBlocks = pagedEntry?.entryCount ?? 0;
+  const pagedSidecars = pagedEntry?.sidecarCount ?? 0;
+  const pagedTotalBytes = pagedEntry?.bytes ?? 0;
 
   const previewOf = (days: EvictDays): string => {
-    const preview = disk === undefined ? { count: 0, bytes: 0 } : evictPreview(disk.ageHistogram, days);
+    const preview = loading ? { count: 0, bytes: 0 } : evictPreview(view.evictHistogram, days);
     return preview.count === 0
       ? 'Nothing is that old.'
       : `${formatNumber(preview.count)} ${plural(preview.count, 'object', 'objects')} · ${formatBytes(preview.bytes)} would be removed`;
   };
-  const evictP = disk === undefined ? { count: 0, bytes: 0 } : evictPreview(disk.ageHistogram, evictDays);
+  const evictP = loading ? { count: 0, bytes: 0 } : evictPreview(view.evictHistogram, evictDays);
   const previewText = previewOf(evictDays);
-  const evictDisabled = cache.loading || evictP.count === 0;
-  const clearDisabled = cache.loading || objects === 0;
+  const evictDisabled = cache.loading || !view.canEvictByAge || evictP.count === 0;
+  const clearDisabled = cache.loading || pagedObjects === 0;
+
+  const splitEvict = view.canEvictByAge && scopeId === 'paged';
 
   const ageChart = useMemo(() => {
-    const buckets = disk?.ageHistogram ?? [];
+    const buckets = view.ageHistogram;
     const start = evictStart(evictDays);
     const axis = byteAxis(Math.max(0, ...buckets.map((bucket) => bucket.bytes)));
-    const data: ChartPoint[] = buckets.map((bucket, index) => {
+    let objects = 0;
+    let bytes = 0;
+    const points: ChartPoint[] = buckets.map((bucket, index): ChartPoint => {
+      objects += bucket.count;
+      bytes += bucket.bytes;
       const value = measure === 'objects' ? bucket.count : bucket.bytes / axis.div;
-      const evicted = index >= start;
+      const label = `${bucket.label} · ${formatNumber(bucket.count)} ${plural(bucket.count, 'object', 'objects')} · ${formatBytes(bucket.bytes)}`;
+      if (splitEvict) {
+        const evicted = index >= start;
+        return {
+          key: bucket.label,
+          label,
+          axisLabel: bucket.label,
+          values: { kept: evicted ? 0 : value, evict: evicted ? value : 0 },
+        };
+      }
       return {
         key: bucket.label,
-        label: `${bucket.label} · ${formatNumber(bucket.count)} ${plural(bucket.count, 'object', 'objects')} · ${formatBytes(bucket.bytes)}`,
+        label,
         axisLabel: bucket.label,
-        values: { kept: evicted ? 0 : value, evict: evicted ? value : 0 },
+        values: { total: value },
       };
     });
-    return { data, unit: measure === 'objects' ? 'objects' : axis.unit };
-  }, [disk, evictDays, measure]);
+    return { data: points, unit: measure === 'objects' ? 'objects' : axis.unit, objects, bytes };
+  }, [view.ageHistogram, evictDays, measure, splitEvict]);
 
   const lookupChart = useMemo(() => {
-    const days = hitRateSeries(trend, range.starts);
+    const days = hitRateSeries(view.trend, range.starts);
     const lookupData: ChartPoint[] = days.map((day) => {
       const point = bucketPoint(day.t, 'day', now);
       const rate = formatRate(day.hits, day.lookups);
@@ -212,11 +311,11 @@ export default function Cache(): ReactElement {
     }));
     const inWindow = days.reduce((sum, day) => sum + day.lookups, 0);
     return { lookupData, rateData, inWindow };
-  }, [trend, range, now]);
+  }, [view.trend, range.starts, now]);
 
   const bytesChart = useMemo(() => {
     const byDay = new Map<number, { written: number; restored: number }>();
-    for (const row of trend) {
+    for (const row of view.trend) {
       const seen = byDay.get(row.t);
       byDay.set(row.t, {
         written: (seen?.written ?? 0) + row.bytesWritten,
@@ -233,15 +332,15 @@ export default function Cache(): ReactElement {
       restored += day?.restored ?? 0;
     }
     const axis = byteAxis(max);
-    const data: ChartPoint[] = range.starts.map((t) => {
+    const points: ChartPoint[] = range.starts.map((t) => {
       const day = byDay.get(t);
       return {
         ...bucketPoint(t, 'day', now),
         values: { written: (day?.written ?? 0) / axis.div, restored: (day?.restored ?? 0) / axis.div },
       };
     });
-    return { data, unit: axis.unit, written, restored };
-  }, [trend, range, now]);
+    return { data: points, unit: axis.unit, written, restored };
+  }, [view.trend, range.starts, now]);
 
   const chartState = (empty: boolean): ChartState =>
     loading ? 'loading' : empty ? 'empty' : held.held ? 'held' : 'ready';
@@ -257,14 +356,14 @@ export default function Cache(): ReactElement {
   };
 
   const evictContent = (days: EvictDays): ConfirmContent => {
-    const preview = disk === undefined ? { count: 0, bytes: 0 } : evictPreview(disk.ageHistogram, days);
+    const preview = loading ? { count: 0, bytes: 0 } : evictPreview(view.evictHistogram, days);
     const daysText = `${String(days)} ${plural(days, 'day', 'days')}`;
     return {
       title: 'Evict old cache objects?',
       description: (
         <>
-          Removes cold-tier objects (blocks and state sidecars) older than <Strong>{daysText}</Strong>. This frees an
-          estimated{' '}
+          Removes shared paged cache objects (prefix blocks and state sidecars) older than <Strong>{daysText}</Strong>.
+          This frees an estimated{' '}
           <Strong>
             {`${formatNumber(preview.count)} ${plural(preview.count, 'object', 'objects')} · ${formatBytes(preview.bytes)}`}
           </Strong>
@@ -281,18 +380,18 @@ export default function Cache(): ReactElement {
       },
       onDone: () => {
         cache.reload();
-        toastResult(`Evicted cold-tier objects older than ${daysText}`);
+        toastResult(`Evicted paged cache objects older than ${daysText}`);
       },
     };
   };
 
   const clearContent: ConfirmContent = {
-    title: 'Clear the cold cache?',
+    title: 'Clear the shared paged cache?',
     description: (
       <>
-        Removes all <Strong>{`${formatNumber(objects)} ${plural(objects, 'object', 'objects')}`}</Strong> —{' '}
-        {`${formatNumber(blocks)} prefix ${plural(blocks, 'block', 'blocks')} and ${formatNumber(sidecars)} state ${plural(sidecars, 'sidecar', 'sidecars')}, ${formatBytes(totalBytes)} in total`}{' '}
-        — from the cold tier. This cannot be undone.
+        Removes all <Strong>{`${formatNumber(pagedObjects)} ${plural(pagedObjects, 'object', 'objects')}`}</Strong> (
+        {`${formatNumber(pagedBlocks)} prefix ${plural(pagedBlocks, 'block', 'blocks')} and ${formatNumber(pagedSidecars)} state ${plural(pagedSidecars, 'sidecar', 'sidecars')}, ${formatBytes(pagedTotalBytes)} in total`}
+        ) from the shared paged cache. This cannot be undone.
       </>
     ),
     confirmLabel: 'Clear all',
@@ -305,12 +404,49 @@ export default function Cache(): ReactElement {
     },
     onDone: () => {
       cache.reload();
-      toastResult('Cleared cold cache');
+      toastResult('Cleared shared paged cache');
     },
   };
 
+  const handleStateDeleted = useCallback(
+    (parentRoot: string, namespace: string) => {
+      prefix.patch((current) => ({
+        ...current,
+        roots: current.roots.map((root) =>
+          root.root === parentRoot
+            ? { ...root, namespaces: root.namespaces.filter((ns) => ns.namespace !== namespace) }
+            : root,
+        ),
+      }));
+      cache.reload();
+      if (
+        view.selectedEntry?.kind === 'state' &&
+        view.selectedEntry.namespace === namespace &&
+        view.selectedEntry.parentRoot === parentRoot
+      ) {
+        setScope('all');
+      }
+    },
+    [prefix, cache, view.selectedEntry, setScope],
+  );
+
   const commands = useMemo((): AppCommand[] => {
-    const list: AppCommand[] = [];
+    const list: AppCommand[] = [
+      {
+        id: 'cache-scope-all',
+        label: 'Cache: show all caches',
+        group: 'Cache',
+        run: () => setScope('all'),
+      },
+    ];
+    for (const entry of inventory.entries) {
+      list.push({
+        id: `cache-scope-${entry.id}`,
+        label: `Cache: show ${entry.label}`,
+        group: 'Cache',
+        run: () => setScope(entry.id),
+      });
+    }
     if (!evictDisabled) {
       list.push({
         id: 'cache-evict',
@@ -322,13 +458,13 @@ export default function Cache(): ReactElement {
     if (!clearDisabled) {
       list.push({
         id: 'cache-clear',
-        label: 'Clear cold cache…',
+        label: 'Clear shared paged cache…',
         group: 'Cache',
         run: () => setPending({ kind: 'clear' }),
       });
     }
     return list;
-  }, [evictDisabled, clearDisabled, evictDays]);
+  }, [inventory.entries, evictDisabled, clearDisabled, evictDays, setScope]);
   useCommands(commands);
 
   const refresh = async (): Promise<void> => {
@@ -345,20 +481,32 @@ export default function Cache(): ReactElement {
 
   const header = (
     <PageHeader
+      sticky
       title="Cache"
       description={
         <>
           <span className="block">Disk caches: use, reuse and health.</span>
-          {disk === undefined ? null : (
+          {view.path === null ? null : (
             <span className="mt-1 flex min-w-0 items-center gap-1">
               <span className="min-w-0 truncate text-caption text-secondary">
-                <PathText path={disk.root} title={scope?.root ?? disk.root} />
-                {disk.exists ? '' : ' · not created yet'}
+                <PathText path={view.path} title={view.canonicalPath ?? view.path} />
+                {view.exists ? '' : ' · not created yet'}
               </span>
-              <CopyButton value={disk.root} iconOnly variant="plain" label="Copy cache path" />
+              <CopyButton value={view.path} iconOnly variant="plain" label="Copy cache path" />
             </span>
           )}
         </>
+      }
+      controls={
+        <CompactField>
+          <Select
+            label="Cache"
+            menuWidth="content"
+            options={scopeOptions}
+            value={scopeId}
+            onValueChange={(value) => setScope(value as CacheScopeId)}
+          />
+        </CompactField>
       }
       actions={
         <IconButton
@@ -388,64 +536,72 @@ export default function Cache(): ReactElement {
     );
   }
 
-  const scopeSentences: string[] = [];
-  if (scope !== undefined) {
-    if (scope.legacy.turns > 0) {
-      scopeSentences.push(
-        `${formatNumber(scope.legacy.turns)} ${plural(scope.legacy.turns, 'turn', 'turns')} recorded before cache attribution existed (${formatCountNoun(scope.legacy.hits, 'hit', 'hits')} · ${formatCountNoun(scope.legacy.misses, 'miss', 'misses')}) ${plural(scope.legacy.turns, 'is', 'are')} excluded; they age out within ${String(scope.trendWindowDays)} days.`,
-      );
-    }
-    if (scope.otherRoots.turns > 0) {
-      scopeSentences.push(
-        `${formatNumber(scope.otherRoots.turns)} ${plural(scope.otherRoots.turns, 'turn', 'turns')} ran against a different cache directory (${formatCountNoun(scope.otherRoots.hits, 'hit', 'hits')} · ${formatCountNoun(scope.otherRoots.misses, 'miss', 'misses')}) and ${plural(scope.otherRoots.turns, 'is', 'are')} excluded too.`,
-      );
-    }
-    if (scope.unattributed.turns > 0) {
-      scopeSentences.push(
-        `${formatNumber(scope.unattributed.turns)} ${plural(scope.unattributed.turns, 'turn', 'turns')} ran with the cold tier on but recorded no cache directory (${formatCountNoun(scope.unattributed.hits, 'hit', 'hits')} · ${formatCountNoun(scope.unattributed.misses, 'miss', 'misses')}) and cannot be attributed.`,
-      );
-    }
-  }
-
+  const scopeWord = scopeId === 'all' ? 'all caches' : 'this cache only';
   const hitHint =
     lookups > 0
-      ? `${formatCountNoun(totals.hits, 'hit', 'hits', formatCount)} · ${formatCountNoun(totals.misses, 'miss', 'misses', formatCount)} · this cache only`
+      ? `${formatCountNoun(view.totals.hits, 'hit', 'hits', formatCount)} · ${formatCountNoun(view.totals.misses, 'miss', 'misses', formatCount)}`
       : declines > 0
         ? `${formatCount(declines)} ${plural(declines, 'restore', 'restores')} refused · no lookup was performed`
-        : 'no lookups recorded for this cache';
+        : scopeId === 'all'
+          ? 'no lookups recorded'
+          : 'no lookups recorded for this cache';
 
   const restoreFamilies = data?.restoreFamilies ?? [];
-  const ageEmptyHint =
-    restoreFamilies.length > 0
+  const ageEmptyHint = scopeId.startsWith('state:')
+    ? 'State files and KV segments appear here as this model persists prefixes to disk.'
+    : restoreFamilies.length > 0
       ? `Objects appear when a persistent paged cache is used by a restore-eligible family: ${restoreFamilies.join(', ')}.`
       : 'Objects appear when a persistent paged cache is used by a restore-eligible model family.';
-  const trendEmptyHint =
-    excludedLookups > 0
-      ? `${formatCountNoun(excludedLookups, 'lookup was', 'lookups were')} recorded against a different (or unattributed) cache root — see the note above.`
-      : (scope?.disabledTurns ?? 0) > 0
-        ? `${formatNumber(scope?.disabledTurns ?? 0)} ${plural(scope?.disabledTurns ?? 0, 'turn', 'turns')} ran with the cold tier off, so nothing was looked up.`
-        : 'Lookups are recorded per turn when a model runs with a persistent paged cache.';
 
-  const corruptionsSeen = (health?.corruptions ?? 0) > 0 || (health?.corruptionsTotal ?? 0) > 0;
-  const writeErrorsSeen = (health?.writeErrors ?? 0) > 0 || (health?.writeErrorsTotal ?? 0) > 0;
+  const ageSubtitle =
+    scopeId === 'paged'
+      ? `Prefix blocks and state sidecars · ${ageChart.unit}`
+      : scopeId.startsWith('state:')
+        ? `State files and KV segments · ${ageChart.unit}`
+        : inventory.stateEntries.length > 0
+          ? `All disk cache objects · ${ageChart.unit}`
+          : `Prefix blocks and state sidecars · ${ageChart.unit}`;
+
+  const trendEmptyHint =
+    scopeId === 'paged' && view.modelStateLookups > 0
+      ? `Model state caches recorded ${formatCountNoun(view.modelStateLookups, 'lookup', 'lookups', formatCount)} in the last ${String(scope?.trendWindowDays ?? 30)} days.`
+      : view.excludedLookups > 0
+        ? `${formatCountNoun(view.excludedLookups, 'lookup was', 'lookups were')} recorded against a different or unattributed cache root (see the note above).`
+        : (scope?.disabledTurns ?? 0) > 0
+          ? `${formatNumber(scope?.disabledTurns ?? 0)} ${plural(scope?.disabledTurns ?? 0, 'turn', 'turns')} ran with the disk cache off, so nothing was looked up.`
+          : scopeId.startsWith('state:')
+            ? 'Lookups are recorded per turn when this model runs with its persistent state cache.'
+            : 'Lookups are recorded per turn when a model runs with a persistent disk cache.';
+
+  const trendEmptyAction =
+    scopeId === 'paged' && view.modelStateLookups > 0 ? (
+      <Button type="button" variant="secondary" size="sm" onClick={() => setScope('all')}>
+        Show all caches
+      </Button>
+    ) : undefined;
+
+  const corruptionsSeen = view.health.corruptions > 0 || view.health.corruptionsTotal > 0;
+  const writeErrorsSeen = view.health.writeErrors > 0 || view.health.writeErrorsTotal > 0;
   const capturesHint =
     sidecar.captures === 0
       ? sidecar.unrooted > 0
-        ? `${formatNumber(sidecar.unrooted)} ran with no cache attached — persistence off, or the tier never opened`
-        : 'not reached — dense families keep no state outside the pool'
+        ? `${formatNumber(sidecar.unrooted)} ran with no cache attached (persistence off, or the cache never opened)`
+        : 'not reached (dense families keep no state outside the pool)'
       : sidecar.stranded
-        ? 'nothing written and nothing on disk — no prefix can restore state'
+        ? 'nothing written and nothing on disk: no prefix can restore state'
         : `${formatNumber(sidecar.written)} written · ${formatNumber(sidecar.persisted)} already on disk · ${formatNumber(sidecar.noAnchor)} found no anchor`;
   const installsHint = sidecar.replayed
-    ? 'state was on disk and prefixes restored — every one re-derived by a full replay'
+    ? 'state was on disk and prefixes restored: every one re-derived by a full replay'
     : sidecar.installed > 0
       ? 'restored prefixes that reused family state instead of replaying it'
       : 'no restored prefix carried family state in this window';
 
-  const usage = bytesTile(disk?.totalBytes);
-  const restored = bytesTile(loading ? undefined : totals.bytesRestored);
-  const hitRate = formatRate(totals.hits, lookups);
-  const oldest = disk?.oldestMtime ?? null;
+  const showSidecarTiles = loading ? scopeId === 'all' || scopeId === 'paged' : view.showSidecarHealth;
+  const usage = bytesTile(loading ? undefined : view.totalBytes);
+  const restored = bytesTile(loading ? undefined : view.totals.bytesRestored);
+  const hitRate = formatRate(view.totals.hits, lookups);
+  const oldest = view.oldestMtime;
+  const windowDays = String(scope?.trendWindowDays ?? 30);
 
   return (
     <Page busy={cache.loading || cache.refreshing}>
@@ -461,40 +617,39 @@ export default function Cache(): ReactElement {
           </span>
         </Alert>
       ) : null}
-      {scopeSentences.length > 0 ? (
+      {view.excludedNotes.length > 0 ? (
         <Alert tone="info" title="Some turns are not counted here">
-          {scopeSentences.join(' ')}
+          {view.excludedNotes.join(' ')}
         </Alert>
       ) : null}
-      <ModelCaches />
 
-      <StatGroup label="Cold cache">
+      <StatGroup label="Disk cache">
         <StatTile
           label="Usage"
           value={usage.value}
           unit={usage.unit}
           loading={loading}
           held={held.held}
-          hint={`${quotaBytes > 0 ? `${formatPercent(quotaFraction)} of ${formatBytes(quotaBytes)} quota` : 'no quota available'} · ${formatBytes(blockBytes)} blocks + ${formatBytes(sidecarBytes)} sidecars`}
+          hint={view.usageHint}
           footer={
-            loading ? (
-              <Placeholder height={6} radius="pill" />
-            ) : quotaBytes > 0 ? (
+            view.quotaBytes > 0 ? (
               <Meter
                 size="thin"
-                label={`Cold cache using ${formatBytes(totalBytes)} of ${formatBytes(quotaBytes)} quota`}
-                value={totalBytes}
-                max={quotaBytes}
+                label={`${view.label} using ${formatBytes(view.totalBytes)} of ${formatBytes(view.quotaBytes)} quota`}
+                value={view.totalBytes}
+                max={view.quotaBytes}
               />
+            ) : loading && scopeId === 'paged' ? (
+              <Placeholder height={6} radius="pill" />
             ) : undefined
           }
         />
         <StatTile
           label="Objects"
-          value={loading ? null : formatCount(objects)}
+          value={loading ? null : formatCount(view.objects)}
           loading={loading}
           held={held.held}
-          hint={`${formatCount(blocks)} prefix ${plural(blocks, 'block', 'blocks')} · ${formatCount(sidecars)} state ${plural(sidecars, 'sidecar', 'sidecars')}`}
+          hint={view.objectsHint}
         />
         <StatTile
           label="Hit rate"
@@ -509,25 +664,51 @@ export default function Cache(): ReactElement {
           unit={restored.unit}
           loading={loading}
           held={held.held}
-          hint={`${formatBytes(totals.bytesWritten)} landed`}
+          hint={`${formatBytes(view.totals.bytesWritten)} landed`}
         />
         <StatTile
           label="Oldest object"
           value={oldest === null ? null : formatRelativeTime(oldest)}
           loading={loading}
           held={held.held}
-          hint={disk?.newestMtime != null ? `newest ${formatRelativeTime(disk.newestMtime)}` : 'empty tier'}
+          hint={view.newestMtime != null ? `newest ${formatRelativeTime(view.newestMtime)}` : 'empty cache'}
         />
       </StatGroup>
+
+      <CachesTable
+        inventory={inventory}
+        scopeId={scopeId}
+        loading={loading && prefix.loading}
+        prefixError={prefix.error}
+        prefixReceivedAt={prefixReceivedAt}
+        onRetryPrefix={prefix.reload}
+        onShowAll={() => setScope('all')}
+        onDeleted={handleStateDeleted}
+      />
 
       <PageGrid>
         <ChartCard
           className="col-span-12 @md:col-span-7"
           title="Objects by age"
           height={200}
-          subtitle={`Prefix blocks and state sidecars · ${ageChart.unit}`}
-          state={chartState(objects === 0)}
-          empty={{ title: 'No cold-tier objects persisted yet.', hint: ageEmptyHint }}
+          subtitle={ageSubtitle}
+          state={chartState(ageChart.objects === 0)}
+          empty={
+            view.ageDataStatus === 'unavailable' && view.objects > 0
+              ? {
+                  title: 'Age breakdown unavailable.',
+                  hint:
+                    view.selectedEntry?.kind === 'state' && view.selectedEntry.readError !== null
+                      ? `Could not read this cache folder to measure file ages (${view.selectedEntry.readError}).`
+                      : 'This host does not report per-file age data for model state caches.',
+                }
+              : {
+                  title: scopeId.startsWith('state:')
+                    ? 'No objects in this cache yet.'
+                    : 'No cached objects persisted yet.',
+                  hint: ageEmptyHint,
+                }
+          }
           actions={
             <SegmentedControl
               label="Measure"
@@ -538,91 +719,69 @@ export default function Cache(): ReactElement {
               }}
             />
           }
-          footnote={`${formatCountNoun(objects, 'object', 'objects')} · ${formatBytes(totalBytes)}`}
+          footnote={`${formatCountNoun(ageChart.objects, 'object', 'objects')} · ${formatBytes(ageChart.bytes)}${view.ageDataStatus === 'partial' ? ' · excludes caches without age data' : ''}`}
         >
           <StackedBarChart
             label="Objects by age"
             unit={ageChart.unit}
             data={ageChart.data}
-            series={KEPT_SERIES}
+            series={splitEvict ? KEPT_SERIES : measure === 'objects' ? OBJECTS_SERIES : BYTES_AGE_SERIES}
             formatValue={measure === 'objects' ? formatNumber : undefined}
             formatTick={measure === 'objects' ? formatCount : undefined}
           />
         </ChartCard>
 
-        <Panel
-          className="col-span-12 @md:col-span-5"
-          title="Manage cold cache"
-          description="Removes blocks and their state sidecars from disk. They are made again on demand; the next matching prompt pays full prefill once."
-        >
-          <div className="grid gap-3">
-            <div className="grid justify-items-start gap-1.5">
-              <span className="text-body text-secondary">Evict objects older than</span>
-              <SegmentedControl
-                label="Eviction age threshold"
-                options={EVICT_OPTIONS}
-                value={String(evictDays)}
-                onValueChange={(value) => {
-                  const days = evictDaysOf(value);
-                  if (days === null) return;
-                  setEvictDays(days);
-                  if (!loading) setAnnounced(previewOf(days));
-                }}
-              />
-            </div>
-            <p className="text-body tabular-nums">
-              <SwapText text={loading ? '' : previewText} granularity="char" />
-            </p>
-            <p className="sr-only" aria-live="polite">
-              {announced}
-            </p>
-            <div className="flex flex-wrap items-center gap-2">
-              <ConfirmPopover
-                trigger={{ kind: 'button', label: 'Evict older', variant: 'secondary' }}
-                align="start"
-                disabled={evictDisabled}
-                disabledReason={previewText}
-                {...evictContent(evictDays)}
-              />
-            </div>
-            <Rule />
-            <div className="flex flex-wrap items-center gap-2">
-              <ConfirmPopover
-                trigger={{ kind: 'button', label: 'Clear all', variant: 'danger' }}
-                align="start"
-                disabled={clearDisabled}
-                disabledReason={objects === 0 ? 'The tier is empty.' : undefined}
-                {...clearContent}
-              />
-              {!loading && objects === 0 ? <span className="text-body text-secondary">The tier is empty.</span> : null}
-            </div>
-          </div>
-        </Panel>
+        <ManageCache
+          scopeId={scopeId}
+          selectedEntry={view.selectedEntry}
+          pagedObjects={pagedObjects}
+          canLock={inventory.canLock}
+          loading={loading}
+          evictDays={evictDays}
+          evictPreviewText={previewText}
+          announced={announced}
+          evictDisabled={evictDisabled}
+          clearDisabled={clearDisabled}
+          evictContent={evictContent(evictDays)}
+          clearContent={clearContent}
+          onEvictDaysChange={(days) => {
+            setEvictDays(days);
+            if (!loading) setAnnounced(previewOf(days));
+          }}
+          onDeleted={handleStateDeleted}
+          onReloadPrefix={prefix.reload}
+        />
 
         <ChartCard
           className="col-span-12 @md:col-span-7"
           title="Cache hit / miss trend"
           height={200}
           subtitle={
-            view === 'lookups'
-              ? `Lookups against this cache root, per day · last ${String(scope?.trendWindowDays ?? 30)} days`
+            trendMode === 'lookups'
+              ? scopeId === 'all'
+                ? `Lookups across all disk caches, per day · last ${windowDays} days`
+                : `Lookups against this cache, per day · last ${windowDays} days`
               : 'Hits ÷ lookups per day · % · axis does not start at 0'
           }
           state={chartState(lookupChart.inWindow === 0)}
-          empty={{ title: 'No hits or misses recorded for this cache.', hint: trendEmptyHint }}
+          empty={{
+            title: scopeId === 'all' ? 'No hits or misses recorded yet.' : 'No hits or misses recorded for this cache.',
+            hint: trendEmptyHint,
+            action: trendEmptyAction,
+          }}
           actions={
             <SegmentedControl
               label="View"
               options={VIEW_OPTIONS}
-              value={view}
+              value={trendMode}
               onValueChange={(value) => {
-                if (value === 'lookups' || value === 'rate') setView(value);
+                if (value === 'lookups' || value === 'rate') setTrendMode(value);
               }}
             />
           }
-          footnote={`${formatCountNoun(totals.hits, 'hit', 'hits', formatCount)} · ${formatCountNoun(totals.misses, 'miss', 'misses', formatCount)} · this cache only`}
+          footnote={`${formatCountNoun(view.totals.hits, 'hit', 'hits', formatCount)} · ${formatCountNoun(view.totals.misses, 'miss', 'misses', formatCount)} · ${scopeWord}`}
         >
-          {view === 'lookups' ? (
+          {trendMode === 'lookups' ? (
             <StackedBarChart
               label="Cache hit / miss trend"
               unit="lookups"
@@ -666,45 +825,47 @@ export default function Cache(): ReactElement {
           />
         </ChartCard>
 
-        <Panel className="col-span-12" title="Cold-tier health">
+        <Panel className="col-span-12" title="Cache health">
           <div className="grid gap-3">
             <Disclosure title="How to read these counters">
               <p className="max-w-[72ch] text-body text-secondary">{HEALTH_HELP}</p>
             </Disclosure>
-            <StatGroup label="Cold-tier health">
+            <StatGroup label="Cache health">
               <StatTile
                 label="Corruptions"
-                value={loading ? null : formatNumber(health?.corruptions ?? 0)}
+                value={loading ? null : formatNumber(view.health.corruptions)}
                 loading={loading}
                 held={held.held}
                 hint={
                   <Alarm on={corruptionsSeen}>
                     {corruptionsSeen
-                      ? `cumulative max ${formatNumber(health?.corruptionsTotal ?? 0)} — investigate`
+                      ? `cumulative max ${formatNumber(view.health.corruptionsTotal)}: investigate`
                       : 'none seen (acceptance bar: 0)'}
                   </Alarm>
                 }
               />
               <StatTile
                 label="Queue drops"
-                value={loading ? null : formatNumber(health?.queueDrops ?? 0)}
+                value={loading ? null : formatNumber(view.health.queueDrops)}
                 loading={loading}
                 held={held.held}
                 hint={
-                  <Alarm on={(health?.queueDropsTotal ?? 0) > 0}>
-                    {`cumulative max ${formatNumber(health?.queueDropsTotal ?? 0)} · ${formatNumber(health?.enqueued ?? 0)} objects enqueued · ${formatNumber(sidecar.written)} ${plural(sidecar.written, 'sidecar', 'sidecars')} among them, ${formatNumber(health?.sidecarQueueDrops ?? 0)} of the drops`}
+                  <Alarm on={view.health.queueDropsTotal > 0}>
+                    {view.showSidecarHealth
+                      ? `cumulative max ${formatNumber(view.health.queueDropsTotal)} · ${formatNumber(view.health.enqueued)} objects enqueued · ${formatNumber(sidecar.written)} ${plural(sidecar.written, 'sidecar', 'sidecars')} among them, ${formatNumber(sidecarQueueDrops)} of the drops`
+                      : `cumulative max ${formatNumber(view.health.queueDropsTotal)} · ${formatNumber(view.health.enqueued)} objects enqueued`}
                   </Alarm>
                 }
               />
               <StatTile
                 label="Write errors"
-                value={loading ? null : formatNumber(health?.writeErrors ?? 0)}
+                value={loading ? null : formatNumber(view.health.writeErrors)}
                 loading={loading}
                 held={held.held}
                 hint={
                   <Alarm on={writeErrorsSeen}>
                     {writeErrorsSeen
-                      ? `cumulative max ${formatNumber(health?.writeErrorsTotal ?? 0)} — the cache root is refusing writes`
+                      ? `cumulative max ${formatNumber(view.health.writeErrorsTotal)}: the cache folder is refusing writes`
                       : 'none seen (writes are landing)'}
                   </Alarm>
                 }
@@ -716,51 +877,62 @@ export default function Cache(): ReactElement {
                 held={held.held}
                 hint="refused before lookup · not counted as a lookup"
               />
-              <StatTile
-                label="Sidecar captures"
-                value={loading ? null : formatNumber(sidecar.captures)}
-                loading={loading}
-                held={held.held}
-                hint={<Alarm on={sidecar.stranded}>{capturesHint}</Alarm>}
-                footer={
-                  loading ? (
-                    <Placeholder height={6} radius="pill" />
-                  ) : sidecar.captures > 0 && !sidecar.stranded ? (
-                    <SplitBar
-                      size="dense"
-                      legend={false}
-                      label="Capture outcomes"
-                      total={sidecar.captures}
-                      segments={[
-                        { key: 'written', label: 'Written', value: sidecar.written, color: SERIES_A },
-                        { key: 'persisted', label: 'Already on disk', value: sidecar.persisted, color: SERIES_B },
-                        { key: 'noAnchor', label: 'No anchor', value: sidecar.noAnchor, color: 'var(--model-other)' },
-                      ]}
-                    />
-                  ) : undefined
-                }
-              />
-              <StatTile
-                label="Sidecar installs"
-                value={loading ? null : formatNumber(sidecar.installed)}
-                loading={loading}
-                held={held.held}
-                hint={<Alarm on={sidecar.replayed}>{installsHint}</Alarm>}
-              />
+              {showSidecarTiles ? (
+                <>
+                  <StatTile
+                    label="Sidecar captures"
+                    value={loading ? null : formatNumber(sidecar.captures)}
+                    loading={loading}
+                    held={held.held}
+                    hint={<Alarm on={sidecar.stranded}>{capturesHint}</Alarm>}
+                    footer={
+                      loading ? (
+                        <Placeholder height={6} radius="pill" />
+                      ) : sidecar.captures > 0 && !sidecar.stranded ? (
+                        <SplitBar
+                          size="dense"
+                          legend={false}
+                          label="Capture outcomes"
+                          total={sidecar.captures}
+                          segments={[
+                            { key: 'written', label: 'Written', value: sidecar.written, color: SERIES_A },
+                            { key: 'persisted', label: 'Already on disk', value: sidecar.persisted, color: SERIES_B },
+                            {
+                              key: 'noAnchor',
+                              label: 'No anchor',
+                              value: sidecar.noAnchor,
+                              color: 'var(--model-other)',
+                            },
+                          ]}
+                        />
+                      ) : undefined
+                    }
+                  />
+                  <StatTile
+                    label="Sidecar installs"
+                    value={loading ? null : formatNumber(sidecar.installed)}
+                    loading={loading}
+                    held={held.held}
+                    hint={<Alarm on={sidecar.replayed}>{installsHint}</Alarm>}
+                  />
+                </>
+              ) : null}
               <StatTile
                 label="Evictions"
-                value={loading ? null : formatNumber(health?.evictions ?? 0)}
+                value={loading ? null : formatNumber(view.health.evictions)}
                 loading={loading}
                 held={held.held}
                 hint="objects removed by quota pressure"
               />
-              <StatTile
-                label="Turns with the tier off"
-                value={loading ? null : formatNumber(scope?.disabledTurns ?? 0)}
-                loading={loading}
-                held={held.held}
-                hint="ran without a persistent cache"
-              />
+              {scopeId === 'all' || scopeId === 'paged' ? (
+                <StatTile
+                  label="Turns with disk cache off"
+                  value={loading ? null : formatNumber(scope?.disabledTurns ?? 0)}
+                  loading={loading}
+                  held={held.held}
+                  hint="ran without a persistent cache"
+                />
+              ) : null}
             </StatGroup>
           </div>
         </Panel>

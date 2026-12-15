@@ -12,6 +12,8 @@ import Overview from '../ui/src/pages/overview.js';
 import {
   busyTotals,
   cacheResponse,
+  cacheStateTier,
+  coldTierHealth,
   dayStart,
   emptySummary,
   live,
@@ -339,7 +341,7 @@ describe('Overview health and numbers', () => {
 });
 
 describe('Overview storage', () => {
-  it('counts the cold-cache hit rate over the same 30 days as the Cache page', async () => {
+  it('counts the disk-cache hit rate over the same 30 days as the Cache page', async () => {
     const page = await mountOverview({
       '/cache': cacheResponse({
         trend: [
@@ -348,16 +350,40 @@ describe('Overview storage', () => {
         ],
       }),
     });
-    const tile = (): string => byRole(page.container, 'group', 'Cold cache')?.textContent ?? '';
+    const tile = (): string => byRole(page.container, 'group', 'Disk cache')?.textContent ?? '';
     await waitFor(() => tile().includes('hit rate'));
     expect(tile()).toContain('hit rate 90%');
   });
 
-  it('prints the cold cache size with a small unit like every other tile', async () => {
+  it('prints the disk cache size with a small unit like every other tile', async () => {
     const page = await mountOverview();
-    await waitFor(() => statValue(page.container, 'Cold cache') === '300 MB');
-    const reading = byRole(page.container, 'group', 'Cold cache')?.querySelector('[data-stat-value]');
+    await waitFor(() => statValue(page.container, 'Disk cache') === '300 MB');
+    const reading = byRole(page.container, 'group', 'Disk cache')?.querySelector('[data-stat-value]');
     expect(reading?.lastElementChild?.textContent).toBe('MB');
+  });
+
+  it('counts model state tiers in the Disk cache tile when the paged cache is empty', async () => {
+    const base = cacheResponse();
+    const page = await mountOverview({
+      '/cache': cacheResponse({
+        disk: {
+          ...base.disk,
+          exists: false,
+          entryCount: 0,
+          sidecarCount: 0,
+          totalBytes: 0,
+          sidecarBytes: 0,
+          ageHistogram: base.disk.ageHistogram.map((bucket) => ({ ...bucket, count: 0, bytes: 0 })),
+        },
+        trend: [],
+        health: coldTierHealth(),
+        stateTiers: [cacheStateTier()],
+      }),
+    });
+    await waitFor(() => statValue(page.container, 'Disk cache') === '32.0 GB');
+    const tile = byRole(page.container, 'group', 'Disk cache')?.textContent ?? '';
+    expect(tile).toContain('32% of 100 GB');
+    expect(tile).toContain('hit rate 100%');
   });
 });
 

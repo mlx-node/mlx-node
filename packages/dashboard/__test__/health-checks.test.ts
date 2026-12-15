@@ -2,7 +2,17 @@ import { describe, expect, it } from 'vite-plus/test';
 
 import { healthChecks, type HealthCheck } from '../ui/src/lib/health-checks.js';
 import type { ModelsResponse } from '../ui/src/lib/types.js';
-import { busyTotals, cacheResponse, GIB, governor, live, process, totals } from './helpers/observability-fixtures.js';
+import {
+  busyTotals,
+  cacheResponse,
+  cacheStateTier,
+  coldTierHealth,
+  GIB,
+  governor,
+  live,
+  process,
+  totals,
+} from './helpers/observability-fixtures.js';
 
 function row(checks: HealthCheck[], key: HealthCheck['key']): Pick<HealthCheck, 'tone' | 'text'> {
   const found = checks.find((check) => check.key === key);
@@ -210,10 +220,11 @@ describe('healthChecks', () => {
     expect(row(healthChecks({ ...NONE, totals: busyTotals() }), 'turns').tone).toBe('warning');
   });
 
-  it('reads the cold cache faults in order and never warns on a full quota', () => {
+  it('reads the disk cache faults across paged and model state tiers and never warns on a full quota', () => {
     const base = cacheResponse();
     const cache = (health: Partial<typeof base.health>, extra: Partial<typeof base> = {}) =>
       row(healthChecks({ ...NONE, cache: { ...base, ...extra, health: { ...base.health, ...health } } }), 'cache');
+    expect(healthChecks({ ...NONE, cache: base }).find((item) => item.key === 'cache')?.label).toBe('Disk cache');
     expect(cache({ writeErrorsTotal: 1, corruptions: 1 })).toEqual({ tone: 'danger', text: 'Refusing writes' });
     expect(cache({ corruptionsTotal: 2 })).toEqual({ tone: 'danger', text: 'Corruption seen' });
     expect(cache({ queueDropsTotal: 4 })).toEqual({ tone: 'warning', text: 'Dropped writes' });
@@ -225,6 +236,125 @@ describe('healthChecks', () => {
       tone: 'success',
       text: 'Healthy',
     });
+
+    // Empty paged cache + live model state tier reports Healthy and surfaces state-tier faults.
+    const emptyPaged = {
+      ...base,
+      disk: { ...base.disk, exists: false, entryCount: 0, sidecarCount: 0, totalBytes: 0, sidecarBytes: 0 },
+      trend: [],
+      health: coldTierHealth(),
+    };
+    expect(row(healthChecks({ ...NONE, cache: { ...emptyPaged, stateTiers: [cacheStateTier()] } }), 'cache')).toEqual({
+      tone: 'success',
+      text: 'Healthy',
+    });
+    expect(
+      row(
+        healthChecks({
+          ...NONE,
+          cache: {
+            ...emptyPaged,
+            stateTiers: [cacheStateTier({ health: coldTierHealth({ writeErrorsTotal: 1 }) })],
+          },
+        }),
+        'cache',
+      ),
+    ).toEqual({ tone: 'danger', text: 'Refusing writes' });
+    expect(
+      row(
+        healthChecks({
+          ...NONE,
+          cache: {
+            ...emptyPaged,
+            stateTiers: [cacheStateTier({ health: coldTierHealth({ corruptionsTotal: 1 }) })],
+          },
+        }),
+        'cache',
+      ),
+    ).toEqual({ tone: 'danger', text: 'Corruption seen' });
+    expect(
+      row(
+        healthChecks({
+          ...NONE,
+          cache: {
+            ...emptyPaged,
+            stateTiers: [cacheStateTier({ health: coldTierHealth({ queueDropsTotal: 3 }) })],
+          },
+        }),
+        'cache',
+      ),
+    ).toEqual({ tone: 'warning', text: 'Dropped writes' });
+
+    // Rootless faults (cold_root IS NULL after a write error disabled persistence) surface on Overview.
+    expect(
+      row(
+        healthChecks({
+          ...NONE,
+          cache: {
+            ...emptyPaged,
+            stateTiers: [cacheStateTier()],
+            scope: {
+              ...emptyPaged.scope,
+              unrootedFaults: {
+                writeErrors: 1,
+                writeErrorsTotal: 1,
+                corruptions: 0,
+                corruptionsTotal: 0,
+                queueDrops: 0,
+                queueDropsTotal: 0,
+              },
+            },
+          },
+        }),
+        'cache',
+      ),
+    ).toEqual({ tone: 'danger', text: 'Refusing writes' });
+    expect(
+      row(
+        healthChecks({
+          ...NONE,
+          cache: {
+            ...emptyPaged,
+            stateTiers: [cacheStateTier()],
+            scope: {
+              ...emptyPaged.scope,
+              unrootedFaults: {
+                writeErrors: 0,
+                writeErrorsTotal: 0,
+                corruptions: 1,
+                corruptionsTotal: 1,
+                queueDrops: 0,
+                queueDropsTotal: 0,
+              },
+            },
+          },
+        }),
+        'cache',
+      ),
+    ).toEqual({ tone: 'danger', text: 'Corruption seen' });
+    expect(
+      row(
+        healthChecks({
+          ...NONE,
+          cache: {
+            ...emptyPaged,
+            stateTiers: [cacheStateTier()],
+            scope: {
+              ...emptyPaged.scope,
+              unrootedFaults: {
+                writeErrors: 0,
+                writeErrorsTotal: 0,
+                corruptions: 0,
+                corruptionsTotal: 0,
+                queueDrops: 2,
+                queueDropsTotal: 2,
+              },
+            },
+          },
+        }),
+        'cache',
+      ),
+    ).toEqual({ tone: 'warning', text: 'Dropped writes' });
   });
 
   it('counts installed models and unreadable folders', () => {

@@ -115,7 +115,7 @@ const TILES = [
   'First token',
   'Failed turns',
   'Local models',
-  'Cold cache',
+  'Disk cache',
   'Active downloads',
 ];
 

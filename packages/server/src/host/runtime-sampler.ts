@@ -555,19 +555,52 @@ const STATE_TIER_TYPES: ReadonlySet<string> = new Set([
   '',
 ]);
 
+export interface StateRootModelInfo {
+  modelType: string;
+  stateNamespace?: string | null;
+  stateLimitBytes?: number | null;
+}
+
 /**
- * One persistent state tier's limit, or null when the governor's figure is not one tier's: the governor sums the
- * limits of every state-tier model and reports the largest mode.
+ * One persistent state tier's limit, or null when the figure cannot be attributed
+ * unambiguously to one open persistent tier:
+ * - Governor-published families (`STATE_TIER_TYPES`, plus unknown `''`) share
+ *   `memory_governor.dflash2_states.disk` (which sums across them and reports the
+ *   largest mode).
+ * - Non-governor families with a per-model disk tier (such as `qwen4_exp`) report
+ *   their own open persistent `stateNamespace` and `stateLimitBytes` (from
+ *   `coldCacheStats().quotaBytes`).
+ * Whenever total persistent state-tier models across both groups is not 1, return
+ * `null` so a limit is never misattributed.
  */
 export function stateRootLimit(
   disk: { mode: string; limit_bytes: number } | undefined,
-  modelTypes: readonly string[],
+  models: readonly (string | StateRootModelInfo)[],
 ): number | null {
-  if (disk === undefined || disk.mode !== 'persistent') return null;
-  let tiers = 0;
-  for (const type of modelTypes) if (STATE_TIER_TYPES.has(type)) tiers += 1;
-  if (tiers !== 1) return null;
-  return Number.isFinite(disk.limit_bytes) && disk.limit_bytes > 0 ? disk.limit_bytes : null;
+  let governorTiers = 0;
+  let nonGovernorTiers = 0;
+  let modelLimit: number | null = null;
+  for (const entry of models) {
+    const modelType = typeof entry === 'string' ? entry : entry.modelType;
+    if (STATE_TIER_TYPES.has(modelType)) {
+      governorTiers += 1;
+      continue;
+    }
+    if (typeof entry === 'string') continue;
+    const hasNamespace = typeof entry.stateNamespace === 'string' && entry.stateNamespace.length > 0;
+    if (!hasNamespace) continue;
+    nonGovernorTiers += 1;
+    modelLimit =
+      typeof entry.stateLimitBytes === 'number' && Number.isFinite(entry.stateLimitBytes) && entry.stateLimitBytes > 0
+        ? entry.stateLimitBytes
+        : null;
+  }
+  if (governorTiers + nonGovernorTiers !== 1) return null;
+  if (governorTiers === 1) {
+    if (disk === undefined || disk.mode !== 'persistent') return null;
+    return Number.isFinite(disk.limit_bytes) && disk.limit_bytes > 0 ? disk.limit_bytes : null;
+  }
+  return modelLimit;
 }
 
 /** The model's `stateTierNamespace()`: a weak read of its tier, no call into the model thread. */
@@ -577,6 +610,28 @@ function stateNamespaceOf(model: object): string | null {
   try {
     const namespace = read.call(model);
     return typeof namespace === 'string' && namespace.length > 0 ? namespace : null;
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * The model's own persistent state-tier disk limit (`coldCacheStats().quotaBytes`),
+ * read without blocking the model thread. Only returned when the tier is persistent,
+ * open (`enabled === true`), has a namespace, and has a positive finite quota.
+ */
+function stateLimitBytesOf(model: object, stateNamespace: string | null): number | null {
+  if (stateNamespace === null) return null;
+  const readMode = (model as { stateTierMode?: () => unknown }).stateTierMode;
+  const readStats = (model as { coldCacheStats?: () => unknown }).coldCacheStats;
+  if (typeof readMode !== 'function' || typeof readStats !== 'function') return null;
+  try {
+    if (readMode.call(model) !== 'persistent') return null;
+    const stats = readStats.call(model) as { enabled?: unknown; quotaBytes?: unknown } | null | undefined;
+    if (!stats || typeof stats !== 'object' || stats.enabled !== true) return null;
+    return typeof stats.quotaBytes === 'number' && Number.isFinite(stats.quotaBytes) && stats.quotaBytes > 0
+      ? stats.quotaBytes
+      : null;
   } catch {
     return null;
   }
@@ -935,8 +990,10 @@ interface ModelFacts {
   paged: boolean;
   images: boolean | null;
   hasStateNamespace: boolean;
+  hasModelColdLimit: boolean;
   hasResidency: boolean;
   stateNamespace: string | null;
+  stateLimitBytes: number | null;
   stateNamespaceAt: number | null;
   experts: RuntimeLiveModel['experts'];
   expertsAt: number | null;
@@ -1165,14 +1222,20 @@ class Sampler implements RuntimeSampler {
         // Facts stay at their defaults.
       }
       const hasStateNamespace = typeof (model as { stateTierNamespace?: unknown }).stateTierNamespace === 'function';
+      const hasModelColdLimit =
+        hasStateNamespace &&
+        typeof (model as { stateTierMode?: unknown }).stateTierMode === 'function' &&
+        typeof (model as { coldCacheStats?: unknown }).coldCacheStats === 'function';
       const hasResidency = typeof (model as { residencyInfo?: unknown }).residencyInfo === 'function';
       facts = {
         ctxWindow,
         paged,
         images: imagesOf(model),
         hasStateNamespace,
+        hasModelColdLimit,
         hasResidency,
         stateNamespace: null,
+        stateLimitBytes: null,
         stateNamespaceAt: null,
         experts: null,
         expertsAt: null,
@@ -1531,6 +1594,7 @@ class Sampler implements RuntimeSampler {
       (facts.stateNamespaceAt === null || !busy || now - facts.stateNamespaceAt >= MODEL_META_REFRESH_MS)
     ) {
       facts.stateNamespace = stateNamespaceOf(model);
+      facts.stateLimitBytes = facts.hasModelColdLimit ? stateLimitBytesOf(model, facts.stateNamespace) : null;
       facts.stateNamespaceAt = now;
     }
     if (facts.hasResidency && (facts.expertsAt === null || !busy || now - facts.expertsAt >= MODEL_META_REFRESH_MS)) {
@@ -1652,7 +1716,15 @@ class Sampler implements RuntimeSampler {
         dir: this.deps.host.cacheDir === null ? null : resolve(this.deps.host.cacheDir),
         limitBytes: stateRootLimit(
           health?.memory_governor?.dflash2_states.disk,
-          models.map((model) => model.modelType),
+          views.map((view, idx) => {
+            const model = models[idx]!;
+            const facts = this.facts.get(view.entry.model as object);
+            return {
+              modelType: model.modelType,
+              stateNamespace: model.stateNamespace,
+              stateLimitBytes: facts?.stateLimitBytes ?? null,
+            };
+          }),
         ),
       },
       health: health?.status ?? 'error',

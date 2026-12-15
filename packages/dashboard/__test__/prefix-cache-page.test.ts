@@ -12,6 +12,7 @@ import { deleteNamespace, prefixTotals, STEP_GAP_MS } from '../ui/src/lib/prefix
 import { toast } from '../ui/src/lib/toast.js';
 import Cache from '../ui/src/pages/cache.js';
 import {
+  cacheDiskLimitResponse,
   cacheResponse,
   GIB,
   prefixCacheResponse,
@@ -48,9 +49,17 @@ afterEach(() => {
 });
 
 async function mountCache(prefix: unknown, extra: Record<string, unknown> = {}, onCall?: (call: ApiCall) => void) {
-  restoreApi = stubApi({ '/cache': cacheResponse(), '/cache/prefix': prefix, ...extra }, { onCall });
+  restoreApi = stubApi(
+    {
+      '/cache': cacheResponse(),
+      '/cache/prefix': prefix,
+      '/cache/disk-limit': cacheDiskLimitResponse(),
+      ...extra,
+    },
+    { onCall },
+  );
   mounted = await renderPage(createElement(MemoryRouter, null, createElement(Cache)), (text) =>
-    text.includes('mlx-paged-v1'),
+    text.includes('Shared paged cache'),
   );
   return mounted;
 }
@@ -71,9 +80,11 @@ function buttonNamed(scope: ParentNode, name: string): HTMLButtonElement | null 
   return [...scope.querySelectorAll('button')].find((button) => (button.textContent ?? '').trim() === name) ?? null;
 }
 
-function panels(page: RenderedPage): HTMLElement[] {
-  return [...page.container.querySelectorAll<HTMLElement>('section')].filter((section) =>
-    (section.querySelector(':scope > header h2')?.textContent ?? '').startsWith('Model caches'),
+function cachesPanel(page: RenderedPage): HTMLElement | null {
+  return (
+    [...page.container.querySelectorAll<HTMLElement>('section')].find(
+      (section) => (section.querySelector(':scope > header h2')?.textContent ?? '').trim() === 'Caches',
+    ) ?? null
   );
 }
 
@@ -107,25 +118,27 @@ function listing() {
   });
 }
 
-describe('Cache page model caches', () => {
-  it('lists the model caches', async () => {
+describe('Cache page unified caches table', () => {
+  it('lists all model caches and the shared paged cache in one table with volume room', async () => {
     const page = await mountCache(listing());
-    await waitFor(() => panels(page).length === 2 && row(panels(page)[1]!, OTHER) !== null);
-    const [main, other] = panels(page);
-    expect(main!.querySelector('h2')?.textContent).toBe('Model caches');
-    expect(other!.querySelector('h2')?.textContent).toBe('Model caches · mlx serve engine, pid 4411');
-    expect(row(main!, OTHER)).toBeNull();
-    expect(row(other!, HELD)).toBeNull();
-    const held = row(main!, HELD)?.textContent ?? '';
+    await waitFor(() => row(page.container, OTHER) !== null);
+    const panel = cachesPanel(page)!;
+    expect(panel.textContent).toContain('212 GB free of 994 GB');
+    const held = row(panel, HELD)?.textContent ?? '';
+    expect(held).toContain('Model state');
     expect(held).toContain('In use');
     expect(held).toContain('12.0 GB');
     expect(held).toContain('in use now');
-    const idle = row(main!, IDLE)?.textContent ?? '';
+    const idle = row(panel, IDLE)?.textContent ?? '';
     expect(idle).toContain('Idle');
     expect(idle).toContain(formatRelativeTime(lastUsed));
-    expect(row(other!, OTHER)?.textContent).toContain('112 MB');
-    expect(main!.textContent).toContain('56% of 32.0 GB limit');
-    expect(main!.textContent).toContain('1 in use · 1 idle');
+    const other = row(panel, OTHER)?.textContent ?? '';
+    expect(other).toContain('112 MB');
+    expect(other).toContain('mlx serve engine, pid 4411');
+    const paged = panel.querySelector('tr[data-cache-id="paged"]')?.textContent ?? '';
+    expect(paged).toContain('Shared paged cache');
+    expect(paged).toContain('Paged');
+    expect(paged).toContain('Active');
   });
 
   it('names the model a running engine reports, and only the hash of any other cache', async () => {
@@ -216,7 +229,7 @@ describe('Cache page model caches', () => {
     );
     const page = await mountCache(sequence(counting, done.body), {}, (call) => calls.push(call));
     await waitFor(() => (row(page.container, IDLE)?.textContent ?? '').includes('≥'));
-    expect(page.text()).toContain('counting files…');
+    expect(page.text()).toContain('Counting model cache files…');
     done.release();
     await waitFor(() => (row(page.container, IDLE)?.textContent ?? '').includes('6.0 GB'));
     expect(row(page.container, IDLE)?.textContent).not.toContain('≥');
@@ -229,6 +242,7 @@ describe('Cache page model caches', () => {
     await waitFor(() => page.text().includes('stubbed failure for /cache/prefix'));
     expect(byRole(page.container, 'group', 'Usage')).not.toBeNull();
     expect(page.text()).toContain('Objects by age');
+    expect(page.container.querySelector('tr[data-cache-id="paged"]')).not.toBeNull();
   });
 
   it('prefixTotals adds the rows and takes the smallest limit', () => {
@@ -257,23 +271,14 @@ describe('Cache page model caches', () => {
     });
   });
 
-  it('says the folder is not created yet', async () => {
-    const page = await mountCache(prefixCacheResponse({ roots: [prefixRoot({ exists: false, volume: null })] }));
-    await waitFor(() => page.text().includes('No model cache yet'));
-    expect(panels(page)[0]?.textContent).toContain('/tmp/prefix-cache · not created yet');
-    expect(panels(page)[0]?.textContent).toContain('A Qwen3.5 or Flash Next model writes here');
-    expect(panels(page)[0]?.textContent).not.toContain('could not be measured');
-  });
-
-  it('says a folder it could not read, not that it is empty', async () => {
+  it('says a folder it could not read in an inline warning', async () => {
     const page = await mountCache(
       prefixCacheResponse({ roots: [prefixRoot({ exists: true, readError: 'EACCES', namespaces: [] })] }),
     );
-    await waitFor(() => page.text().includes('Could not read this folder'));
-    const panel = panels(page)[0]?.textContent ?? '';
-    expect(panel).toContain('/tmp/prefix-cache · could not be read');
+    await waitFor(() => page.text().includes('Could not read model caches folder'));
+    const panel = cachesPanel(page)?.textContent ?? '';
+    expect(panel).toContain('/tmp/prefix-cache');
     expect(panel).toContain('The system answered EACCES');
-    expect(panel).not.toContain('No model cache yet');
   });
 
   it('leaves the lock free between two delete steps for longer than the engine waits between its tries', async () => {
@@ -296,7 +301,7 @@ describe('Cache page model caches', () => {
     const page = await mountCache(sequence(listing(), STUB_FAILURE));
     await waitFor(() => row(page.container, IDLE) !== null);
     click(byRole(page.container, 'button', 'Refresh data'));
-    await waitFor(() => (panels(page)[0]?.textContent ?? '').includes('Could not refresh'));
+    await waitFor(() => (cachesPanel(page)?.textContent ?? '').includes('Could not refresh model caches'));
     expect(row(page.container, IDLE)).not.toBeNull();
     expect(row(page.container, HELD)).not.toBeNull();
   });

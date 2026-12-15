@@ -1,0 +1,13 @@
+.table tr[data-selected='true'] > td {
+  background: var(--row-active);
+}
+
+.table tr[data-selected='true'] > td:first-child {
+  box-shadow:
+    inset 2px 0 0 var(--accent),
+    inset 0 -1px 0 var(--border-subtle);
+}
+
+.table tr[data-selected='true']:last-child > td:first-child {
+  box-shadow: inset 2px 0 0 var(--accent);
+}

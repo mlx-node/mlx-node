@@ -305,11 +305,66 @@ export interface CacheTrendRow {
   bytesRestored: number;
 }
 
+/** Disk view of one model state tier folder (server: `scanStateTier`). */
+export interface StateTierDiskInfo {
+  root: string;
+  exists: boolean;
+  /** `<64-hex>.<group>.safetensors` state files (e.g. `*.dflash2_state.safetensors`). */
+  stateCount: number;
+  stateBytes: number;
+  /** Coalesced KV block segments: `seg-<16-hex>.coldseg`. */
+  segmentCount: number;
+  segmentBytes: number;
+  /** Legacy per-object KV blocks (`<64-hex>.safetensors`). */
+  blockCount: number;
+  blockBytes: number;
+  /** States + segments + blocks. */
+  totalBytes: number;
+  /** The engine-reported limit, or 0 when no running engine reported one. */
+  quotaBytes: number;
+  quotaSource: 'engine' | 'none';
+  oldestMtime: number | null;
+  newestMtime: number | null;
+  ageHistogram: Array<{ label: string; count: number; bytes: number }>;
+  /** True when the directory walk reached EOF or the folder does not exist; false while stepping or on read error. */
+  complete?: boolean;
+  /** Error code (for example `EACCES`) when opening or reading the folder failed; absent on clean scans. */
+  readError?: string;
+}
+
+/** One model state tier: the folder a Qwen3.5 / Flash Next / Hy4-flash / Inkling2 engine keeps its own SSD cache in. */
+export interface CacheStateTier {
+  /** The folder's name: 32 lowercase hex digits. */
+  namespace: string;
+  /** Canonical folder path; the `cold_root` its trace rows carry. */
+  root: string;
+  /** Model name from the live engine, else from the newest trace row naming this folder. */
+  model: string | null;
+  /** A running engine's heartbeat names this namespace. */
+  live: boolean;
+  disk: StateTierDiskInfo;
+  /** Trace rows whose `cold_root` is this folder, over `trendWindowDays` local days. */
+  trend: CacheTrendRow[];
+  /** Health counters for trace rows naming this folder, over `trendWindowDays` local days. */
+  health: ColdTierHealth;
+  trendWindowDays: number;
+}
+
 /** Lookups the trend's root filter left out, so the page can say so out loud. */
 export interface CacheExcludedBucket {
   turns: number;
   hits: number;
   misses: number;
+}
+
+/** Fault counters from trace rows that carried no `cold_root` (for example, a tier disabled after a write error). */
+export interface CacheUnrootedFaults {
+  writeErrors: number;
+  writeErrorsTotal: number;
+  corruptions: number;
+  corruptionsTotal: number;
+  queueDrops: number;
+  queueDropsTotal: number;
 }
 
 /** What `trend` is (and is not) counting. */
@@ -322,6 +377,13 @@ export interface CacheScope {
   legacy: CacheExcludedBucket;
   /** Turns attributed to a DIFFERENT cache directory. */
   otherRoots: CacheExcludedBucket;
+  /**
+   * Turns attributed to a recognized model SSD state tier folder. They are not
+   * the process cold tier, so they stay out of `trend`, and they are not a
+   * stray directory either; `stateTiers` shows their own numbers. Absent in
+   * payloads from older Remote Control hosts.
+   */
+  stateTiers?: CacheExcludedBucket;
   /**
    * Turns whose tier was ON but which recorded no root. The writer cannot
    * produce these any more; the bucket keeps the partition EXHAUSTIVE so such a
@@ -342,6 +404,8 @@ export interface CacheScope {
    * name no cache root and `health` promises one.
    */
   unrootedSidecarCaptures: number;
+  /** Fault counters from trace rows that carried no `cold_root` in the trend window. */
+  unrootedFaults?: CacheUnrootedFaults;
 }
 
 /**
@@ -412,6 +476,12 @@ export interface CacheResponse {
   health: ColdTierHealth;
   /** Families whose prefixes may be restored — served, never bundled. */
   restoreFamilies: string[];
+  /**
+   * One model's SSD state tier (`<prefix-cache>/<namespace>`), with its own
+   * trace-scoped counters. Empty when no engine, trace row, or on-disk cache names one,
+   * and absent in payloads from older Remote Control hosts.
+   */
+  stateTiers?: CacheStateTier[];
 }
 
 /** Result of `DELETE /api/cache` (clear all or evict older-than). */
@@ -420,12 +490,28 @@ export interface CacheMutationResult {
   freedBytes: number;
 }
 
+/**
+ * The saved SSD state-cache limit for the local engine's model state caches
+ * (`GET`/`PUT /api/cache/disk-limit`, the shared desktop settings file the
+ * sidecar reads at startup). This is the setting for the NEXT engine start, not
+ * the quota the running engine reports: that stays on
+ * {@link CacheStateTier.disk}'s `quotaBytes`.
+ */
+export interface CacheDiskLimit {
+  /** `auto`, `0`, or a size such as `100G`, as saved. */
+  cacheDisk: string;
+  /** Why the saved value could not be read and fell back to `auto`; null when clean or absent. */
+  problem: string | null;
+}
+
 /** The model caches under `prefix-cache/` (server: `src/prefix-cache.ts`). */
 export type PrefixLockState = 'held' | 'free' | 'unknown';
 
 export interface PrefixCacheNamespace {
   /** The directory's name: 32 lowercase hex digits. */
   namespace: string;
+  /** Exact canonical on-disk folder path (`join(canonicalRoot, namespace)`), matching trace `cold_root`. */
+  canonicalFolder?: string;
   /** The model a running engine reports for this cache; null when no running engine reports it. */
   model: string | null;
   /** Regular files but `lock`, by size. A lower bound while `complete` is false. */
@@ -451,6 +537,8 @@ export interface PrefixCacheEngine {
 
 export interface PrefixCacheRoot {
   root: string;
+  /** Canonical on-disk folder path matching trace `cold_root` (absent in older payloads). */
+  canonicalRoot?: string;
   exists: boolean;
   /** Why the folder could not be read (an error code); null otherwise. */
   readError: string | null;

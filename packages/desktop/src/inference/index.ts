@@ -28,6 +28,7 @@ import {
   NoParentChannelError,
   resolveParentChannel,
   runSidecar,
+  sidecarCacheDiskSetting,
   sidecarHostOptions,
 } from './sidecar.js';
 
@@ -52,7 +53,9 @@ const channel = (() => {
 
 // Hoisted so the token the host is gated with is the same one the handshake
 // carries. Calling `sidecarHostOptions()` twice would mint two.
-const hostOptions = sidecarHostOptions();
+const cacheDisk = sidecarCacheDiskSetting();
+if (cacheDisk.problem !== null) logError(`[mlx] ${cacheDisk.problem}; using auto`);
+const hostOptions = sidecarHostOptions(process.env, cacheDisk.cacheDisk);
 
 void runSidecar({
   channel,

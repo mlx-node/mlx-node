@@ -1,5 +1,5 @@
-import { readdirSync, readFileSync, realpathSync, statSync } from 'node:fs';
-import { join, resolve } from 'node:path';
+import { readdirSync, readFileSync, statSync } from 'node:fs';
+import { join } from 'node:path';
 
 import {
   classifyProcess,
@@ -10,6 +10,7 @@ import {
   pidAlive,
 } from '../../live.js';
 import {
+  canonicalFsRoot,
   canLockNamespaces,
   defaultPrefixCacheRoot,
   isNamespaceName,
@@ -31,14 +32,13 @@ export interface ListedPrefixRoot extends PrefixScanRoot {
   /** The real path the roots are merged by; the configured text when the folder is missing. */
   canonical: string;
   models: Map<string, string>;
-}
-
-function canonicalRoot(path: string): string {
-  try {
-    return realpathSync(path);
-  } catch {
-    return resolve(path);
-  }
+  /**
+   * Namespace -> the limit of the engine that names it, when that engine's
+   * heartbeat names one namespace and reports one open persistent tier. Not
+   * part of the wire response; the Cache page uses it to show a state tier's
+   * quota without guessing which folder an engine's limit belongs to.
+   */
+  namespaceLimits: Map<string, number>;
 }
 
 /**
@@ -52,13 +52,27 @@ export function prefixCacheRoots(
 ): ListedPrefixRoot[] {
   const base = ctx.prefixCacheRoot ?? defaultPrefixCacheRoot();
   const roots: ListedPrefixRoot[] = [
-    { root: base, isDefault: true, engines: [], canonical: canonicalRoot(base), models: new Map() },
+    {
+      root: base,
+      isDefault: true,
+      engines: [],
+      canonical: canonicalFsRoot(base),
+      models: new Map(),
+      namespaceLimits: new Map(),
+    },
   ];
   const rootOf = (dir: string): ListedPrefixRoot => {
-    const canonical = canonicalRoot(dir);
+    const canonical = canonicalFsRoot(dir);
     const known = roots.find((root) => root.canonical === canonical);
     if (known !== undefined) return known;
-    const added: ListedPrefixRoot = { root: dir, isDefault: false, engines: [], canonical, models: new Map() };
+    const added: ListedPrefixRoot = {
+      root: dir,
+      isDefault: false,
+      engines: [],
+      canonical,
+      models: new Map(),
+      namespaceLimits: new Map(),
+    };
     roots.push(added);
     return added;
   };
@@ -84,8 +98,14 @@ export function prefixCacheRoots(
       if (state === null) continue;
       const root = state.dir === null ? roots[0]! : rootOf(state.dir);
       root.engines.push({ pid: file.pid, host: file.host, limitBytes: state.limitBytes });
-      for (const { model, namespace } of parseStateNamespaces((raw as { models?: unknown }).models)) {
+      const namespaces = parseStateNamespaces((raw as { models?: unknown }).models);
+      for (const { model, namespace } of namespaces) {
         if (!root.models.has(namespace)) root.models.set(namespace, model);
+      }
+      if (state.limitBytes !== null && namespaces.length === 1) {
+        const namespace = namespaces[0]!.namespace;
+        const known = root.namespaceLimits.get(namespace);
+        root.namespaceLimits.set(namespace, known === undefined ? state.limitBytes : Math.min(known, state.limitBytes));
       }
     } catch {
       continue;
@@ -127,7 +147,7 @@ export function handlePrefixCacheDelete(ctx: ApiPaths, req: ApiRequest): PrefixC
   if (typeof root !== 'string' || root.length === 0 || typeof openedMs !== 'number' || !Number.isFinite(openedMs)) {
     throw ApiError.badRequest(BODY_SHAPE);
   }
-  const asked = canonicalRoot(root);
+  const asked = canonicalFsRoot(root);
   const listed = prefixCacheRoots(ctx, Date.now()).find((candidate) => candidate.canonical === asked);
   if (listed === undefined) {
     throw ApiError.forbidden('This folder is no longer listed. Its engine stopped. Refresh the page.');

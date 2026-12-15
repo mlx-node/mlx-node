@@ -103,6 +103,11 @@ export type EngineAction = 'start' | 'stop';
 export interface MainApiContext extends ApiPaths {
   downloads: DownloadManager;
   live: LiveWatcher;
+  /**
+   * The shared desktop inference settings file (`~/.mlx-node/desktop/inference-settings.json`).
+   * Tests and the dev harness point it at a throwaway file; the sidecar reads the same default.
+   */
+  inferenceSettingsPath?: string;
   codingAgents?: CodingAgentsService;
   /** Chat and Work conversations and their agent processes. */
   chat?: ChatService;

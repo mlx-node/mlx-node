@@ -1,7 +1,10 @@
 /** Builders for the API bodies the Overview, Metrics, Engine and Cache pages read. Every field is overridable. */
 
 import type {
+  CacheDiskLimit,
   CacheResponse,
+  CacheStateTier,
+  ColdTierHealth,
   MetricsDistributions,
   MetricsSpeculative,
   MetricsSummary,
@@ -17,6 +20,7 @@ import type {
   RuntimeProcessLive,
   RuntimeSeries,
   SchedSnapshot,
+  StateTierDiskInfo,
   TurnRow,
 } from '../../ui/src/lib/types.js';
 
@@ -532,6 +536,79 @@ export function prefixCacheResponse(overrides: Partial<PrefixCacheResponse> = {}
   return { roots: [prefixRoot()], counting: false, canLock: true, ...overrides };
 }
 
+/** Disk view of one model state tier folder: Flash Next states plus coalesced KV segments. */
+export function stateTierDisk(overrides: Partial<StateTierDiskInfo> = {}): StateTierDiskInfo {
+  return {
+    root: '/tmp/prefix-cache/62132159fd8db5abdc14b7c0c211955d',
+    exists: true,
+    stateCount: 328,
+    stateBytes: 6 * GIB,
+    segmentCount: 108,
+    segmentBytes: 26 * GIB,
+    blockCount: 0,
+    blockBytes: 0,
+    totalBytes: 32 * GIB,
+    quotaBytes: 100 * GIB,
+    quotaSource: 'engine',
+    oldestMtime: Date.now() - 5 * 86_400_000,
+    newestMtime: Date.now() - 60_000,
+    ageHistogram: [
+      { label: '<1d', count: 120, bytes: 9 * GIB },
+      { label: '1-7d', count: 316, bytes: 23 * GIB },
+      { label: '7-30d', count: 0, bytes: 0 },
+      { label: '>30d', count: 0, bytes: 0 },
+    ],
+    ...overrides,
+  };
+}
+
+/** All-zero `ColdTierHealth` defaults, overridable per counter. */
+export function coldTierHealth(overrides: Partial<ColdTierHealth> = {}): ColdTierHealth {
+  return {
+    enqueued: 0,
+    queueDrops: 0,
+    evictions: 0,
+    corruptions: 0,
+    corruptionsTotal: 0,
+    queueDropsTotal: 0,
+    writeErrors: 0,
+    writeErrorsTotal: 0,
+    restoreDeclines: 0,
+    sidecarCaptureReached: 0,
+    sidecarChainEmpty: 0,
+    sidecarBoundarySkips: 0,
+    sidecarAlreadyPersisted: 0,
+    sidecarEnqueued: 0,
+    sidecarQueueDrops: 0,
+    sidecarInstalled: 0,
+    ...overrides,
+  };
+}
+
+/** One model state tier, with the Qwen4 evidence totals by default. */
+export function cacheStateTier(overrides: Partial<CacheStateTier> = {}): CacheStateTier {
+  const disk = stateTierDisk();
+  return {
+    namespace: '62132159fd8db5abdc14b7c0c211955d',
+    root: disk.root,
+    model: 'Qwen4-35B-A3B-UD-Q6_K',
+    live: true,
+    disk,
+    trend: [
+      {
+        t: dayStart(0),
+        hits: 67_304,
+        misses: 0,
+        bytesWritten: 92_814_133_576,
+        bytesRestored: 24_217_527_192,
+      },
+    ],
+    health: coldTierHealth({ enqueued: 108 }),
+    trendWindowDays: 30,
+    ...overrides,
+  };
+}
+
 export function cacheResponse(overrides: Partial<CacheResponse> = {}): CacheResponse {
   return {
     disk: {
@@ -560,10 +637,19 @@ export function cacheResponse(overrides: Partial<CacheResponse> = {}): CacheResp
       trendWindowDays: 30,
       legacy: { turns: 0, hits: 0, misses: 0 },
       otherRoots: { turns: 0, hits: 0, misses: 0 },
+      stateTiers: { turns: 0, hits: 0, misses: 0 },
       unattributed: { turns: 0, hits: 0, misses: 0 },
       disabledTurns: 0,
       enabledTurns: 40,
       unrootedSidecarCaptures: 0,
+      unrootedFaults: {
+        writeErrors: 0,
+        writeErrorsTotal: 0,
+        corruptions: 0,
+        corruptionsTotal: 0,
+        queueDrops: 0,
+        queueDropsTotal: 0,
+      },
     },
     health: {
       enqueued: 500,
@@ -584,6 +670,12 @@ export function cacheResponse(overrides: Partial<CacheResponse> = {}): CacheResp
       sidecarInstalled: 15,
     },
     restoreFamilies: ['gemma4', 'qwen3', 'qwen3_5', 'qwen3_5_moe'],
+    stateTiers: [],
     ...overrides,
   };
+}
+
+/** The shared model state cache limit the Cache page reads and saves. */
+export function cacheDiskLimitResponse(overrides: Partial<CacheDiskLimit> = {}): CacheDiskLimit {
+  return { cacheDisk: 'auto', problem: null, ...overrides };
 }

@@ -1,5 +1,6 @@
 /** The five rows of the Overview health list: one rule each, first match wins. React-free. */
 
+import { combinedCacheSummary } from './cache-view';
 import { formatBytes, formatCountNoun, formatNumber, formatPercent } from './format';
 import type { CacheResponse, MetricsTotals, ModelsResponse, RuntimeLive } from './types';
 
@@ -127,18 +128,18 @@ function turnsCheck(totals: MetricsTotals | undefined): HealthCheck {
 function cacheCheck(cache: CacheResponse | undefined): HealthCheck {
   const row = (tone: CheckTone, text: string): HealthCheck => ({
     key: 'cache',
-    label: 'Cold cache',
+    label: 'Disk cache',
     tone,
     text,
     to: '/cache',
   });
-  if (cache === undefined) return row('neutral', NONE);
-  const { health, disk, trend } = cache;
+  const summary = combinedCacheSummary(cache);
+  if (summary === null) return row('neutral', NONE);
+  const { health } = summary;
   if (health.writeErrors > 0 || health.writeErrorsTotal > 0) return row('danger', 'Refusing writes');
   if (health.corruptions > 0 || health.corruptionsTotal > 0) return row('danger', 'Corruption seen');
   if (health.queueDropsTotal > 0) return row('warning', 'Dropped writes');
-  const lookups = trend.reduce((total, day) => total + day.hits + day.misses, 0);
-  if (disk.entryCount + disk.sidecarCount === 0 && lookups === 0) return row('neutral', 'Empty');
+  if (summary.objects === 0 && summary.lookups === 0) return row('neutral', 'Empty');
   return row('success', 'Healthy');
 }
 
@@ -158,7 +159,7 @@ function modelsCheck(models: ModelsResponse | undefined): HealthCheck {
   return row('success', `${formatNumber(models.models.length)} installed`);
 }
 
-/** Always 5 rows, in this order: engine, memory, turns, cold cache, models. A full cold-cache quota is not a warning. */
+/** Always 5 rows, in this order: engine, memory, turns, disk cache, models. A full cache quota is not a warning. */
 export function healthChecks(input: {
   live: RuntimeLive | undefined;
   totals: MetricsTotals | undefined;
