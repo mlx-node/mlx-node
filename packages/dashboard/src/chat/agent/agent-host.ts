@@ -1848,9 +1848,9 @@ export class AgentHost {
   }
 
   /**
-   * Re-reads the endpoint while turns run (on runtime events). A missing or replaced endpoint cancels active in-flight
-   * turns as `inference-lost`, stops every workflow run (the process holds the old address and token, so neither turns
-   * nor helpers can reach the engine again), and marks the engine lost.
+   * Re-reads the endpoint while turns run (on runtime events). A missing file cancels every running turn as
+   * `inference-lost`; a missing or changed one stops every workflow run (the process holds the old address and
+   * token, so its helpers can never reach the engine again) and marks the engine lost.
    *
    * Overlapping calls collapse into at most one in-flight probe plus one trailing follow-up probe after the in-flight
    * probe settles, so bursts never stack concurrent reads and a stop/change transition during an in-flight probe is
@@ -1889,9 +1889,6 @@ export class AgentHost {
       return;
     }
     if (!sameEndpoint(endpointFingerprint(endpoint), running.fingerprint)) {
-      for (const s of this.sessions.values()) {
-        if (s.turn !== null && !s.turn.between && s.turn.phase !== 'starting') this.cancelTurn(s, 'inference-lost');
-      }
       this.stopAllRuns();
       this.engineMoved();
     }

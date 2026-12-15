@@ -806,7 +806,7 @@ describe('Chat host', () => {
     );
   });
 
-  it('a replaced endpoint observed by a trailing checkEndpoint probe still cancels the active turn as inference-lost', async () => {
+  it('overlapping checkEndpoint calls when the endpoint is replaced during a held probe mark engineLost and stale without cancelling the active turn', async () => {
     let holdNext = false;
     let releaseFirst: (() => void) | null = null;
     await withFake(
@@ -830,7 +830,11 @@ describe('Chat host', () => {
 
         releaseFirst!();
         await Promise.all([first, stopEvent, restartEvent]);
-        expect((await started.done).outcome).toBe('inference-lost');
+        expect(fake.host.modeState()).toMatchObject({ state: 'ready', stale: true, engineLost: true });
+        expect(fake.host.turnState(sessionId)).toMatchObject({ phase: 'running' });
+
+        fake.host.cancel(sessionId);
+        expect((await started.done).outcome).toBe('cancelled');
       },
       {
         readEndpoint: async (holder) => {
