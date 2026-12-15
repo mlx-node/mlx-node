@@ -1,4 +1,4 @@
-import type { Qwen3AsrStreamOptions, Qwen3AsrTranscribeOptions } from '@mlx-node/core';
+import type { AsrStreamOptions, AsrTranscribeOptions } from '@mlx-node/asr';
 import type { TtsInputEvent, TtsModel, TtsOptions } from '@mlx-node/tts';
 
 import { AudioError, bad, object, string } from './audio-io.js';
@@ -158,28 +158,97 @@ function extension(value: unknown, key: string): Record<string, unknown> {
   }
   return object(value, key);
 }
+function parseTimestampGranularities(raw: unknown): 'word'[] {
+  let items: unknown[];
+  if (typeof raw === 'string') {
+    if (raw.trimStart().startsWith('[')) {
+      let parsed: unknown;
+      try {
+        parsed = JSON.parse(raw);
+      } catch {
+        bad('Invalid timestamp_granularities JSON', 'timestamp_granularities');
+      }
+      if (!Array.isArray(parsed))
+        bad('timestamp_granularities must be a list of granularities', 'timestamp_granularities');
+      items = parsed as unknown[];
+    } else {
+      items = [raw];
+    }
+  } else if (Array.isArray(raw)) {
+    if (raw.length === 1 && typeof raw[0] === 'string' && raw[0].trimStart().startsWith('[')) {
+      let parsed: unknown;
+      try {
+        parsed = JSON.parse(raw[0]);
+      } catch {
+        bad('Invalid timestamp_granularities JSON', 'timestamp_granularities');
+      }
+      if (!Array.isArray(parsed))
+        bad('timestamp_granularities must be a list of granularities', 'timestamp_granularities');
+      items = parsed as unknown[];
+    } else {
+      items = raw;
+    }
+  } else {
+    bad('timestamp_granularities must be a string or array of strings', 'timestamp_granularities');
+  }
+  if (items!.length > 8) bad('Too many timestamp_granularities entries', 'timestamp_granularities');
+  const seen = new Set<'word'>();
+  for (const item of items!) {
+    if (item !== 'word')
+      bad(`Unsupported timestamp granularity: ${String(item)}. Only 'word' is supported`, 'timestamp_granularities');
+    seen.add('word');
+  }
+  return [...seen];
+}
+
 export function transcriptionRequest(body: Record<string, unknown>): {
   model: string;
   stream: boolean;
-  format: 'json' | 'text';
-  options: Qwen3AsrTranscribeOptions & Qwen3AsrStreamOptions;
+  format: 'json' | 'text' | 'verbose_json';
+  options: AsrTranscribeOptions & AsrStreamOptions;
 } {
   const model = string(body.model, 'model')!;
   const streaming = body.stream ?? false;
   if (![true, false, 'true', 'false'].includes(streaming as boolean)) bad('stream must be true or false', 'stream');
   const stream = streaming === true || streaming === 'true';
   const format = body.response_format ?? 'json';
-  if (format !== 'json' && format !== 'text')
+  if (format !== 'json' && format !== 'text' && format !== 'verbose_json')
     throw new AudioError(
       400,
       'unsupported_response_format',
-      'Only json and text transcription formats are supported',
+      'Only json, text, and verbose_json transcription formats are supported',
       'response_format',
     );
   if (stream && format !== 'json') bad('Streaming transcription uses JSON revision events', 'response_format');
   for (const key of Object.keys(body)) {
-    if (!['model', 'language', 'prompt', 'stream', 'response_format', 'sampling', 'stream_options'].includes(key))
+    if (
+      ![
+        'model',
+        'language',
+        'prompt',
+        'stream',
+        'response_format',
+        'sampling',
+        'stream_options',
+        'timestamp_granularities',
+        'timestamp_granularities[]',
+        'mode',
+        'punctuation',
+      ].includes(key)
+    )
       bad(`Unsupported transcription parameter: ${key}`, key);
+  }
+  const hasPlainGranularities = body.timestamp_granularities !== undefined;
+  const hasBracketGranularities = body['timestamp_granularities[]'] !== undefined;
+  if (hasPlainGranularities && hasBracketGranularities)
+    bad('Specify either timestamp_granularities or timestamp_granularities[], not both', 'timestamp_granularities');
+  const rawGranularities = hasBracketGranularities ? body['timestamp_granularities[]'] : body.timestamp_granularities;
+  let granularities: 'word'[] | undefined;
+  if (rawGranularities !== undefined) {
+    if (stream) bad('timestamp_granularities cannot be combined with stream:true', 'timestamp_granularities');
+    if (format !== 'verbose_json')
+      bad('timestamp_granularities requires response_format=verbose_json', 'timestamp_granularities');
+    granularities = parseTimestampGranularities(rawGranularities);
   }
   const sampling = extension(body.sampling, 'sampling');
   const rolling = extension(body.stream_options, 'stream_options');
@@ -189,7 +258,7 @@ export function transcriptionRequest(body: Record<string, unknown>): {
     if (!['chunk_seconds', 'provisional_tokens', 'unfixed_chunks'].includes(key))
       bad(`Unsupported stream_options.${key}`, `stream_options.${key}`);
   if (!stream && Object.keys(rolling).length) bad('stream_options requires stream:true', 'stream_options');
-  const options: Qwen3AsrTranscribeOptions & Qwen3AsrStreamOptions = {};
+  const options: AsrTranscribeOptions & AsrStreamOptions = {};
   if (sampling.max_tokens !== undefined)
     options.maxTokens = numeric(sampling.max_tokens, 'sampling.max_tokens', 1, 16384, true);
   else if (stream) options.maxTokens = 32;
@@ -198,6 +267,16 @@ export function transcriptionRequest(body: Record<string, unknown>): {
     if (typeof body.prompt !== 'string' || textLength(body.prompt) > 4096) bad('Invalid prompt', 'prompt');
     options.prompt = body.prompt as string;
   }
+  if (body.mode !== undefined) {
+    if (body.mode !== 'verbatim' && body.mode !== 'clean') bad("mode must be 'verbatim' or 'clean'", 'mode');
+    options.mode = body.mode as 'verbatim' | 'clean';
+  }
+  if (body.punctuation !== undefined) {
+    if (![true, false, 'true', 'false'].includes(body.punctuation as boolean))
+      bad('punctuation must be true or false', 'punctuation');
+    options.punctuation = body.punctuation === true || body.punctuation === 'true';
+  }
+  if (granularities?.includes('word')) options.timestamps = 'word';
   for (const [key, target, min, max, integer] of [
     ['chunk_seconds', 'chunkSeconds', 0.1, 10, false],
     ['provisional_tokens', 'provisionalTokens', 0, 128, true],

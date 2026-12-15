@@ -101,6 +101,10 @@ name = "affine_mixed_golden_gate"
 required-features = ["e2e-tests"]
 
 [[test]]
+name = "cohere_asr_v2_e2e"
+required-features = ["e2e-tests"]
+
+[[test]]
 name = "concurrent_batched_parity"
 required-features = ["e2e-tests"]
 

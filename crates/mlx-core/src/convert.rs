@@ -1742,6 +1742,88 @@ mod recipe_impl {
         }
     }
 
+    /// Cohere Transcribe 2.0 (`cohere_asr_v2`): remaps NeMo/Transformers keys to
+    /// canonical MLX layout, transposes Conv2d/Conv1d weights, squeezes encoder
+    /// k=1 pointwise convs to 2D GEMMs, keeps alignment heads in Float32 & dense,
+    /// and supports affine/mxfp4/mxfp8 quantization of encoder/decoder/embedding linears.
+    pub struct CohereAsrV2Recipe;
+
+    impl ConversionRecipe for CohereAsrV2Recipe {
+        fn model_types(&self) -> &'static [&'static str] {
+            &["cohere_asr_v2"]
+        }
+
+        fn dense_prefixes(&self) -> &'static [&'static str] {
+            &[
+                "word_timestamp_head.",
+                "word_boundary_head.",
+                "model.encoder.subsampler.layers.",
+            ]
+        }
+
+        fn owns_dtype_cast(&self) -> bool {
+            true
+        }
+
+        fn embed_quantizable(&self) -> bool {
+            true
+        }
+
+        fn sanitize(
+            &self,
+            weights: HashMap<String, MxArray>,
+            _config: &serde_json::Value,
+            target_dtype_str: &str,
+            _tie_word_embeddings: bool,
+            verbose: bool,
+        ) -> Result<HashMap<String, MxArray>> {
+            use crate::models::cohere_asr_v2::weights::{sanitize_weights, squeeze_k1_weight};
+
+            let target_dtype = match target_dtype_str {
+                "float32" | "f32" => DType::Float32,
+                "float16" | "f16" => DType::Float16,
+                "bfloat16" | "bf16" => DType::BFloat16,
+                other => {
+                    return Err(Error::from_reason(format!(
+                        "Unsupported Cohere-ASR v2 target dtype '{other}'"
+                    )));
+                }
+            };
+
+            let mut sanitized = sanitize_weights(weights, true)?;
+            let keys: Vec<String> = sanitized.keys().cloned().collect();
+            for key in keys {
+                let is_alignment = key.starts_with("word_timestamp_head.")
+                    || key.starts_with("word_boundary_head.");
+                if (key.ends_with(".conv.pointwise_conv1.weight")
+                    || key.ends_with(".conv.pointwise_conv2.weight"))
+                    && let Some(arr) = sanitized.get(&key)
+                {
+                    let squeezed = squeeze_k1_weight(arr, &key)?;
+                    sanitized.insert(key.clone(), squeezed);
+                }
+                if !is_alignment && let Some(arr) = sanitized.get(&key) {
+                    let dt = arr.dtype()?;
+                    if matches!(dt, DType::Float32 | DType::Float16 | DType::BFloat16)
+                        && dt != target_dtype
+                    {
+                        let cast = arr.astype(target_dtype)?;
+                        sanitized.insert(key, cast);
+                    }
+                }
+            }
+
+            if verbose {
+                info!(
+                    "  Cohere-ASR v2 sanitize: kept {} tensors (alignment heads FP32, backbone {:?})",
+                    sanitized.len(),
+                    target_dtype
+                );
+            }
+            Ok(sanitized)
+        }
+    }
+
     /// TTS keeps official names and records layout provenance explicitly. The
     /// speech codec remains at source precision under its own config.
     pub struct Qwen3TtsRecipe;
@@ -3010,6 +3092,7 @@ mod recipe_impl {
             Box::new(XlmRobertaRerankerRecipe)
         }),
         (&["qwen3_asr"], || Box::new(Qwen3AsrRecipe)),
+        (&["cohere_asr_v2"], || Box::new(CohereAsrV2Recipe)),
         (&["qwen3_tts"], || Box::new(Qwen3TtsRecipe)),
         (&["qwen3_5"], || Box::new(Qwen35Recipe { is_moe: false })),
         (&["qwen3_5_moe"], || Box::new(Qwen35Recipe { is_moe: true })),
@@ -3196,6 +3279,7 @@ fn validate_qwen3_packed_quantization(
     let family = match model_type {
         Some("qwen3_asr") => "Qwen3-ASR",
         Some("qwen3_tts") => "Qwen3-TTS",
+        Some("cohere_asr_v2") => "Cohere-ASR v2",
         _ => return Ok(()),
     };
     if !do_quantize {
@@ -3419,6 +3503,10 @@ fn effective_recipe_model_type(
     let is_nemotron = model_type == Some("nemotron_h") || is_nemotron_h_config(config);
     if is_nemotron {
         Some("nemotron_h".to_string())
+    } else if model_type.is_none()
+        && config.get("model_type").and_then(|v| v.as_str()) == Some("cohere_asr_v2")
+    {
+        Some("cohere_asr_v2".to_string())
     } else {
         model_type.map(str::to_string)
     }
@@ -3817,6 +3905,27 @@ async fn convert_model_inner(options: ConversionOptions) -> Result<ConversionRes
     let is_nemotron_h_ingest =
         model_type.as_deref() == Some("nemotron_h") || is_nemotron_h_config(&config);
     let recipe_model_type = effective_recipe_model_type(model_type.as_deref(), &config);
+    validate_qwen3_packed_quantization(
+        recipe_model_type.as_deref(),
+        do_quantize,
+        &quant_mode,
+        quant_recipe.as_deref(),
+    )?;
+    if recipe_model_type.as_deref() == Some("cohere_asr_v2") {
+        if quant_mxfp {
+            return Err(Error::from_reason(
+                "Cohere-ASR v2 packed conversion supports uniform quantization only; omit --q-mxfp",
+            ));
+        }
+        if do_quantize {
+            crate::models::cohere_asr_v2::weights::validate_cohere_quant_params(
+                &quant_mode,
+                quant_bits,
+                quant_group_size,
+            )?;
+        }
+        preflight_cohere_alignment_tokenizer(&output_dir)?;
+    }
     validate_nemotron_h_ingest_options(
         model_type.as_deref(),
         Some(&config),
@@ -4416,7 +4525,7 @@ async fn convert_model_inner(options: ConversionOptions) -> Result<ConversionRes
     }; // end is_gemma_e2b_import else branch
 
     let mut converted_tensors = converted_tensors;
-    let conversion_recipe = model_type.as_deref().and_then(recipe::recipe_for);
+    let conversion_recipe = recipe_model_type.as_deref().and_then(recipe::recipe_for);
     let preserved_dense: HashMap<_, _> = converted_tensors
         .extract_if(|key, _| {
             conversion_recipe
@@ -5034,6 +5143,13 @@ async fn convert_model_inner(options: ConversionOptions) -> Result<ConversionRes
         } else if verbose {
             warn!("Skipping {} (not found)", file_name);
         }
+    }
+
+    // Replace or remove Cohere-ASR v2's alignment_tokenizer/ files safely:
+    // scoped strictly to cohere_asr_v2, staged before replacement, and limited
+    // to converter-owned tokenizer filenames so unrelated user files survive.
+    if recipe_model_type.as_deref() == Some("cohere_asr_v2") {
+        sync_cohere_alignment_tokenizer(&input_dir, &output_dir, verbose)?;
     }
 
     // Copy *.py model definition files (mlx-lm/mlx-vlm load model classes from these)
@@ -10968,4 +11084,173 @@ pub mod test_hooks {
     pub fn complete_download_revision(marker: &serde_json::Value) -> Option<&str> {
         super::complete_download_revision(marker)
     }
+
+    pub fn sync_cohere_alignment_tokenizer(
+        input_dir: &Path,
+        output_dir: &Path,
+        verbose: bool,
+    ) -> Result<()> {
+        super::sync_cohere_alignment_tokenizer(input_dir, output_dir, verbose)
+    }
+}
+
+const COHERE_ALIGNMENT_TOKENIZER_FILES: [&str; 3] = [
+    "tokenizer.json",
+    "tokenizer_config.json",
+    "special_tokens_map.json",
+];
+
+fn is_link_or_reparse_point(path: &Path) -> Result<bool> {
+    match fs::symlink_metadata(path) {
+        Ok(meta) => {
+            #[cfg(windows)]
+            {
+                use std::os::windows::fs::MetadataExt;
+                const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
+                Ok(meta.file_type().is_symlink()
+                    || (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0)
+            }
+            #[cfg(not(windows))]
+            {
+                Ok(meta.file_type().is_symlink())
+            }
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Err(e) => Err(Error::from_reason(format!(
+            "Failed to inspect {}: {}",
+            path.display(),
+            e
+        ))),
+    }
+}
+
+fn preflight_cohere_alignment_tokenizer(output_dir: &Path) -> Result<()> {
+    let align_tok_dst = output_dir.join("alignment_tokenizer");
+    if is_link_or_reparse_point(&align_tok_dst)? {
+        return Err(Error::from_reason(format!(
+            "Refusing to modify linked alignment_tokenizer directory: {}",
+            align_tok_dst.display()
+        )));
+    }
+    Ok(())
+}
+
+fn sync_cohere_alignment_tokenizer(
+    input_dir: &Path,
+    output_dir: &Path,
+    verbose: bool,
+) -> Result<()> {
+    // In-place conversion must never delete or clobber its own source files.
+    if let (Ok(src_canon), Ok(dst_canon)) =
+        (fs::canonicalize(input_dir), fs::canonicalize(output_dir))
+        && src_canon == dst_canon
+    {
+        return Ok(());
+    }
+
+    preflight_cohere_alignment_tokenizer(output_dir)?;
+    let align_tok_src = input_dir.join("alignment_tokenizer");
+    let align_tok_dst = output_dir.join("alignment_tokenizer");
+
+    // Also guard against shared canonical alignment_tokenizer paths (e.g. when
+    // input_dir/alignment_tokenizer itself links to output_dir/alignment_tokenizer).
+    if let (Ok(src_canon), Ok(dst_canon)) = (
+        fs::canonicalize(&align_tok_src),
+        fs::canonicalize(&align_tok_dst),
+    ) && src_canon == dst_canon
+    {
+        return Ok(());
+    }
+
+    let present_src_files: Vec<&str> = if align_tok_src.is_dir() {
+        COHERE_ALIGNMENT_TOKENIZER_FILES
+            .iter()
+            .copied()
+            .filter(|name| align_tok_src.join(name).is_file())
+            .collect()
+    } else {
+        Vec::new()
+    };
+
+    if !present_src_files.is_empty() {
+        fs::create_dir_all(&align_tok_dst).map_err(|e| {
+            Error::from_reason(format!(
+                "Failed to create {}: {}",
+                align_tok_dst.display(),
+                e
+            ))
+        })?;
+
+        // Stage every source file into a temporary sibling first so any read/write
+        // failure leaves pre-existing destination files intact.
+        let pid = std::process::id();
+        let mut staged: Vec<(std::path::PathBuf, std::path::PathBuf)> =
+            Vec::with_capacity(present_src_files.len());
+        for (idx, file_name) in present_src_files.iter().enumerate() {
+            let src = align_tok_src.join(file_name);
+            let tmp = align_tok_dst.join(format!(".{file_name}.{pid}.{idx}.tmp"));
+            let dst = align_tok_dst.join(file_name);
+            if let Err(e) = fs::copy(&src, &tmp) {
+                let _ = fs::remove_file(&tmp);
+                for (prev_tmp, _) in &staged {
+                    let _ = fs::remove_file(prev_tmp);
+                }
+                return Err(Error::from_reason(format!(
+                    "Failed to copy alignment_tokenizer/{}: {}",
+                    file_name, e
+                )));
+            }
+            staged.push((tmp, dst));
+        }
+
+        for (i, (tmp, dst)) in staged.iter().enumerate() {
+            if let Err(e) = fs::rename(tmp, dst) {
+                for (rem_tmp, _) in &staged[i..] {
+                    let _ = fs::remove_file(rem_tmp);
+                }
+                return Err(Error::from_reason(format!(
+                    "Failed to replace {}: {}",
+                    dst.display(),
+                    e
+                )));
+            }
+        }
+
+        // Only remove stale converter-owned files that are absent from source.
+        for file_name in COHERE_ALIGNMENT_TOKENIZER_FILES {
+            if !present_src_files.contains(&file_name) {
+                let stale = align_tok_dst.join(file_name);
+                if stale.exists() && stale.is_file() {
+                    fs::remove_file(&stale).map_err(|e| {
+                        Error::from_reason(format!(
+                            "Failed to remove stale alignment_tokenizer/{}: {}",
+                            file_name, e
+                        ))
+                    })?;
+                }
+            }
+        }
+        if verbose {
+            info!("Copying alignment_tokenizer/");
+        }
+        return Ok(());
+    }
+
+    // Source has no alignment_tokenizer assets: remove only stale owned files,
+    // and remove the directory only if it is now completely empty.
+    if align_tok_dst.is_dir() {
+        for file_name in COHERE_ALIGNMENT_TOKENIZER_FILES {
+            let stale = align_tok_dst.join(file_name);
+            if stale.exists() && stale.is_file() {
+                fs::remove_file(&stale).map_err(|e| {
+                    Error::from_reason(format!(
+                        "Failed to remove stale alignment_tokenizer/{}: {}",
+                        file_name, e
+                    ))
+                })?;
+            }
+        }
+        let _ = fs::remove_dir(&align_tok_dst);
+    }
+    Ok(())
 }

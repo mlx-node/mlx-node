@@ -136,6 +136,36 @@ export declare class ClefModel {
 }
 
 /**
+ * Cohere Transcribe 2.0 (`cohere_asr_v2`) ASR model with hardware-fused
+ * FastConformer encoder, cross-attention decoder, and 10 ms word timestamps.
+ */
+export declare class CohereAsrV2Model {
+  /**
+   * Load a `cohere_asr_v2` checkpoint directly from HuggingFace NeMo layout,
+   * `mlx-community`, or `mlx convert` output.
+   */
+  static load(modelPath: string): Promise<CohereAsrV2Model>;
+  get metadata(): CohereAsrV2Metadata;
+  transcribe(
+    audio: Float32Array,
+    options?: CohereAsrV2TranscribeOptions | undefined | null,
+  ): Promise<CohereAsrV2Result>;
+  /**
+   * Start cancellable transcription. Await `result()` even after `cancel()`
+   * to observe native completion before releasing an inference lease.
+   */
+  startTranscription(audio: Float32Array, options?: CohereAsrV2TranscribeOptions | undefined | null): CohereAsrV2Task;
+  isModelThreadHealthy(): boolean;
+  modelThreadPanicReason(): string | null;
+  dispose(): Promise<undefined>;
+}
+
+export declare class CohereAsrV2Task {
+  cancel(): void;
+  result(): Promise<CohereAsrV2Result>;
+}
+
+/**
  * DeepSeek-V4.1 Flash (GGUF `deepseek41`) with SSD-streamed routed experts:
  * text-only chat, one session at a time, on one owned model thread.
  */
@@ -4053,6 +4083,54 @@ export interface CleanupStats {
   toolCallsDeleted: number;
   /** Number of logs deleted */
   logsDeleted: number;
+}
+
+export interface CohereAsrV2Metadata {
+  modelType: string;
+  variant: string;
+  sampleRate: number;
+  languages: Array<string>;
+  wordTimestamps: boolean;
+  modes: Array<string>;
+  maxPositionEmbeddings: number;
+}
+
+export interface CohereAsrV2Result {
+  text: string;
+  language?: string;
+  words?: Array<CohereAsrV2WordTimestamp>;
+  alignmentError?: string;
+  tokenIds: Array<number>;
+  reachedMaxTokens: boolean;
+  chunks: number;
+  audioSeconds: number;
+  featureMs: number;
+  prefillMs: number;
+  decodeMs: number;
+  totalMs: number;
+}
+
+export interface CohereAsrV2TranscribeOptions {
+  /** Input audio sample rate in Hz (default 16000; auto-resampled via `mlx-audio`). */
+  sampleRate?: number;
+  /** ISO language code (`"en"`, `"zh"`, ...), English name (`"english"`), or `"auto"` / omitted. */
+  language?: string;
+  /** Transcript mode: `"verbatim"` (default) or `"clean"`. */
+  mode?: string;
+  /** Enable punctuation (`<|pnc|>` vs `<|nopnc|>`). Defaults to `true`. */
+  punctuation?: boolean;
+  /** Word timestamps: `"none"` (default), `"ctc"` (80 ms), or `"word"` (10 ms boundary-refined). */
+  timestamps?: string;
+  /** Maximum generated tokens per <=35s chunk (default 1024, capped at `max_position_embeddings - 6`). */
+  maxTokens?: number;
+  /** Optional dither amplitude override (default from `processor_config.json`, `1e-5`; `0.0` disables dither). */
+  dither?: number;
+}
+
+export interface CohereAsrV2WordTimestamp {
+  word: string;
+  start: number;
+  end: number;
 }
 
 /**

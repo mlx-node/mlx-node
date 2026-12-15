@@ -1,7 +1,12 @@
 /**
- * Qwen3-ASR inference and low-latency Core Audio capture on Apple Silicon.
+ * Speech recognition (Qwen3-ASR, Cohere-ASR v2) and low-latency Core Audio capture on Apple Silicon.
  */
+import { readFile } from 'node:fs/promises';
+import { join } from 'node:path';
+
 import {
+  CohereAsrV2Model,
+  CohereAsrV2Task,
   Qwen3AsrCapture,
   Qwen3AsrCaptureSource,
   Qwen3AsrModel,
@@ -9,6 +14,10 @@ import {
   Qwen3AsrTask,
   qwen3AsrAudioDevices,
   qwen3AsrInputDevices,
+  type CohereAsrV2Metadata,
+  type CohereAsrV2Result,
+  type CohereAsrV2TranscribeOptions,
+  type CohereAsrV2WordTimestamp,
   type Qwen3AsrAudioDevice,
   type Qwen3AsrCaptureOptions,
   type Qwen3AsrCaptureStats,
@@ -18,7 +27,16 @@ import {
   type Qwen3AsrTranscribeOptions,
 } from '@mlx-node/core';
 
+import { loadCohereAsrV2Model } from './cohere.js';
+import { loadQwen3AsrModel } from './qwen3.js';
+import type { AsrModel } from './types.js';
+
+export { asrFamilies, COHERE_ASR_V2_LANGUAGES, inspectAsrConfig } from './catalog.js';
+export type * from './types.js';
+
 export {
+  CohereAsrV2Model,
+  CohereAsrV2Task,
   Qwen3AsrCapture,
   Qwen3AsrCaptureSource,
   Qwen3AsrModel,
@@ -26,6 +44,10 @@ export {
   Qwen3AsrTask,
   qwen3AsrAudioDevices,
   qwen3AsrInputDevices,
+  type CohereAsrV2Metadata,
+  type CohereAsrV2Result,
+  type CohereAsrV2TranscribeOptions,
+  type CohereAsrV2WordTimestamp,
   type Qwen3AsrAudioDevice,
   type Qwen3AsrCaptureOptions,
   type Qwen3AsrCaptureStats,
@@ -34,6 +56,13 @@ export {
   type Qwen3AsrStreamOptions,
   type Qwen3AsrTranscribeOptions,
 };
+
+export async function loadAsrModel(modelPath: string): Promise<AsrModel> {
+  const config = JSON.parse(await readFile(join(modelPath, 'config.json'), 'utf8')) as { model_type?: unknown };
+  if (config.model_type === 'qwen3_asr') return loadQwen3AsrModel(modelPath);
+  if (config.model_type === 'cohere_asr_v2') return loadCohereAsrV2Model(modelPath);
+  throw new Error(`Unsupported ASR model family: ${String(config.model_type)}`);
+}
 
 export interface Qwen3AsrRealtimeOptions {
   /** Rolling decode cadence, language, and prompting options. */

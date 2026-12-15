@@ -11,6 +11,7 @@ pub mod attention_core;
 pub(crate) mod chat_napi;
 pub mod clairic;
 pub mod clef;
+pub mod cohere_asr_v2;
 pub mod deepseek_v41;
 pub(crate) mod engram_hash;
 #[cfg(not(feature = "test-hooks"))]

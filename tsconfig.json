@@ -19,6 +19,7 @@
     { "path": "./examples" },
     { "path": "./__test__" },
     { "path": "./packages/agent/__test__" },
+    { "path": "./packages/asr/__test__" },
     { "path": "./packages/cli/__test__" },
     { "path": "./packages/dashboard/__test__" },
     { "path": "./packages/desktop/__test__" },

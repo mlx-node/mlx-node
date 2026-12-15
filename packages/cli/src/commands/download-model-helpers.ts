@@ -282,6 +282,64 @@ export function isCompatTokenizerPath(path: string): boolean {
   return !rel.includes('/') && (rel.endsWith('.json') || rel.endsWith('.jinja'));
 }
 
+/** Direct child of `alignment_tokenizer/` carrying Cohere-ASR v2 CTC alignment tokenizer assets. */
+export function isAlignmentTokenizerPath(path: string): boolean {
+  if (!path.startsWith('alignment_tokenizer/')) return false;
+  const rel = path.slice('alignment_tokenizer/'.length);
+  return !rel.includes('/') && rel.endsWith('.json');
+}
+
+/**
+ * Verify that an `alignment_tokenizer/*.json` file on disk is a regular file containing
+ * valid JSON (and for `alignment_tokenizer/tokenizer.json`, a non-empty tokenizer object
+ * with a `model` section) so truncated/corrupt local copies never bypass repair.
+ */
+export function isValidAlignmentTokenizerJson(outputDir: string, relPath: string): boolean {
+  try {
+    const fullPath = join(outputDir, relPath);
+    const st = statSync(fullPath);
+    if (!st.isFile() || st.size === 0) return false;
+    const parsed: unknown = JSON.parse(readFileSync(fullPath, 'utf8'));
+    if (parsed === null || typeof parsed !== 'object' || Array.isArray(parsed)) return false;
+    if (relPath === 'alignment_tokenizer/tokenizer.json') {
+      const model = (parsed as Record<string, unknown>).model;
+      if (model === null || typeof model !== 'object' || Array.isArray(model)) return false;
+      const m = model as Record<string, unknown>;
+      if (typeof m.type !== 'string' || m.type.length === 0) return false;
+      if (m.vocab === null || typeof m.vocab !== 'object') return false;
+      if (m.type === 'BPE' && !Array.isArray(m.merges)) return false;
+      return true;
+    }
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * Whether an installed directory satisfies Cohere-ASR v2's alignment tokenizer requirement
+ * locally (for unchanged-revision short-circuit). Returns `true` for non-Cohere models or
+ * Cohere checkpoints without `alignment_head_config`.
+ */
+export function hasCertifiedLocalAlignmentTokenizer(outputDir: string, markerFiles: readonly string[]): boolean {
+  let needsAlignmentTokenizer = false;
+  try {
+    const localCfg = JSON.parse(readFileSync(join(outputDir, 'config.json'), 'utf8')) as {
+      model_type?: unknown;
+      alignment_head_config?: unknown;
+    };
+    needsAlignmentTokenizer = localCfg.model_type === 'cohere_asr_v2' && Boolean(localCfg.alignment_head_config);
+  } catch {
+    return true;
+  }
+  if (!needsAlignmentTokenizer) return true;
+  if (!markerFiles.includes('alignment_tokenizer/tokenizer.json')) return false;
+  const trackedAlignFiles = markerFiles.filter(isAlignmentTokenizerPath);
+  return (
+    trackedAlignFiles.length > 0 && trackedAlignFiles.every((rel) => isValidAlignmentTokenizerJson(outputDir, rel))
+  );
+}
+
 /**
  * Whether root `tiktoken.model` should be selected automatically for a repo:
  * only when the repo ships root `tiktoken.model` and has neither `tokenizer.json`
@@ -302,6 +360,7 @@ export function shouldIncludeTiktokenModel(remotePaths: readonly string[]): bool
 export function isDefaultModelDownloadPath(path: string, previouslyTracked: ReadonlySet<string>): boolean {
   if (previouslyTracked.has(path)) return true;
   if (isCompatTokenizerPath(path)) return true;
+  if (isAlignmentTokenizerPath(path)) return true;
   if (path.includes('/')) return false;
   return (
     CORE_FILES.includes(path) ||

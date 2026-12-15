@@ -223,6 +223,11 @@ impl Linear {
         &self.weight
     }
 
+    /// Borrow the pre-transposed weight matrix `[in_features, out_features]`
+    pub(crate) fn weight_t_ref(&self) -> &MxArray {
+        &self.weight_t
+    }
+
     /// Get the bias vector (if present)
     pub fn get_bias(&self) -> Option<MxArray> {
         self.bias.clone()

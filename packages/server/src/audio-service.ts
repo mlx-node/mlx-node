@@ -1,7 +1,7 @@
 import { createReadStream } from 'node:fs';
 import type { IncomingMessage, ServerResponse } from 'node:http';
 
-import type { Qwen3AsrResult } from '@mlx-node/core';
+import type { AsrResult } from '@mlx-node/asr';
 import {
   InvalidReferenceAudioError,
   InvalidWavError,
@@ -232,7 +232,7 @@ export class AudioService {
     let e = error instanceof AudioError ? error : undefined;
     if (error instanceof AudioQueueFullError || error instanceof ModelLoadQueueFullError)
       e = new AudioError(429, 'queue_full', error.message);
-    if (!e && error instanceof Error && /Unsupported Qwen3-ASR language/.test(error.message))
+    if (!e && error instanceof Error && /Unsupported (?:Qwen3-ASR|Cohere-ASR) language/.test(error.message))
       e = new AudioError(400, 'unsupported_language', error.message, 'language');
     if (!e && error instanceof Error && /ASR input plus output budget/.test(error.message))
       e = new AudioError(400, 'context_length_exceeded', error.message);
@@ -503,6 +503,32 @@ export class AudioService {
       const audio = reader;
       await this.withModel(request.model, 'asr', signal, metrics, async (binding) => {
         if (binding.kind !== 'asr') throw new Error('Invalid ASR binding');
+        const caps = binding.model.capabilities;
+        if (request.stream && (!binding.model.createStream || caps?.streaming === 'none')) {
+          throw new AudioError(
+            400,
+            'unsupported_streaming',
+            'Model does not support streaming transcription',
+            'stream',
+          );
+        }
+        if (request.options.timestamps === 'word' && !(caps?.wordTimestamps ?? false)) {
+          throw new AudioError(
+            400,
+            'unsupported_feature',
+            'Model does not support word timestamps',
+            'timestamp_granularities',
+          );
+        }
+        if (request.options.mode !== undefined && !caps?.modes?.includes(request.options.mode)) {
+          throw new AudioError(400, 'unsupported_feature', 'Model does not support transcript mode selection', 'mode');
+        }
+        if (request.options.punctuation !== undefined && caps?.family !== 'cohere_asr_v2') {
+          throw new AudioError(400, 'unsupported_feature', 'Model does not support punctuation toggle', 'punctuation');
+        }
+        if (request.options.prompt !== undefined && caps?.family === 'cohere_asr_v2') {
+          throw new AudioError(400, 'unsupported_feature', 'Model does not support transcription prompts', 'prompt');
+        }
         if (!request.stream) {
           const samples = await readSamples(audio, signal, metrics);
           onDispatch();
@@ -513,51 +539,77 @@ export class AudioService {
             if (signal.aborted) task.cancel();
             const result = await task.result();
             addAsrStages(metrics, result);
+            const finishReason = result.reachedMaxTokens ? 'length' : 'stop';
             Object.assign(metrics, {
               audioSeconds: result.audioSeconds,
-              finishReason: result.reachedMaxTokens ? 'length' : 'stop',
+              finishReason,
             });
             signal.throwIfAborted();
             finishResponse = () => {
               signal.throwIfAborted();
-              res.setHeader('X-Finish-Reason', result.reachedMaxTokens ? 'length' : 'stop');
+              res.setHeader('X-Finish-Reason', finishReason);
               res.writeHead(200, {
                 'Content-Type': request.format === 'text' ? 'text/plain; charset=utf-8' : 'application/json',
               });
-              res.end(
-                request.format === 'text'
-                  ? result.text
-                  : JSON.stringify({
-                      text: result.text,
-                      language: result.language?.toLowerCase(),
-                      duration: result.audioSeconds,
-                      finish_reason: result.reachedMaxTokens ? 'length' : 'stop',
-                    }),
-              );
+              if (request.format === 'text') {
+                res.end(result.text);
+              } else if (request.format === 'verbose_json') {
+                res.end(
+                  JSON.stringify({
+                    task: 'transcribe',
+                    language: result.language?.toLowerCase(),
+                    duration: result.audioSeconds,
+                    text: result.text,
+                    finish_reason: finishReason,
+                    ...(result.words ? { words: result.words } : {}),
+                    ...(result.alignmentError
+                      ? {
+                          alignment_status: 'degraded',
+                          alignment_error: result.alignmentError,
+                        }
+                      : {}),
+                  }),
+                );
+              } else {
+                res.end(
+                  JSON.stringify({
+                    text: result.text,
+                    language: result.language?.toLowerCase(),
+                    duration: result.audioSeconds,
+                    finish_reason: finishReason,
+                  }),
+                );
+              }
             };
           } finally {
             signal.removeEventListener('abort', abort);
           }
         } else {
+          if (typeof binding.model.createStream !== 'function' || caps?.streaming === 'none') {
+            throw new AudioError(
+              400,
+              'unsupported_streaming',
+              'Model does not support streaming transcription',
+              'stream',
+            );
+          }
           onDispatch();
           const stream = await binding.model.createStream(request.options);
           let budgetExhausted = false;
           const abort = () => stream.cancel();
           signal.addEventListener('abort', abort, { once: true });
-          const emit = async (result: Qwen3AsrResult) => {
+          const emit = async (result: AsrResult) => {
             budgetExhausted ||= result.reachedMaxTokens;
             // A token frontier can split a UTF-8 character. Decoding that
             // prefix alone may contain a replacement character; preserve the
             // canonical full hypothesis instead of duplicating it on screen.
-            const stable = result.isFinal
-              ? result.text
-              : result.text.startsWith(result.stableText)
-                ? result.stableText
-                : '';
+            const isFinal = result.isFinal ?? false;
+            const stableText = result.stableText ?? '';
+            const stable = isFinal ? result.text : result.text.startsWith(stableText) ? stableText : '';
             const provisional = result.text.slice(stable.length);
             addAsrStages(metrics, result);
             metrics.audioSeconds = result.audioSeconds;
-            if (result.isFinal) metrics.finishReason = budgetExhausted ? 'length' : 'stop';
+            if (isFinal) metrics.finishReason = budgetExhausted ? 'length' : 'stop';
             signal.throwIfAborted();
             if (!res.headersSent) {
               res.setHeader('X-Accel-Buffering', 'no');
@@ -568,12 +620,12 @@ export class AudioService {
               event('transcript', {
                 stable,
                 provisional,
-                revision: result.revision,
-                is_final: result.isFinal,
+                revision: result.revision ?? 0,
+                is_final: isFinal,
                 language: result.language?.toLowerCase(),
                 duration: result.audioSeconds,
-                reached_max_tokens: result.isFinal ? budgetExhausted : result.reachedMaxTokens,
-                finish_reason: result.isFinal ? (budgetExhausted ? 'length' : 'stop') : null,
+                reached_max_tokens: isFinal ? budgetExhausted : result.reachedMaxTokens,
+                finish_reason: isFinal ? (budgetExhausted ? 'length' : 'stop') : null,
               }),
               signal,
               this.limits.outputDrainMs,
@@ -837,10 +889,10 @@ async function readSamples(audio: WavReader, signal: AbortSignal, metrics: Audio
   return samples;
 }
 /** Stage times add up over streaming revisions; a stream's tokenIds is its whole transcript so far. */
-function addAsrStages(metrics: AudioRequestMetrics, result: Qwen3AsrResult): void {
+function addAsrStages(metrics: AudioRequestMetrics, result: AsrResult): void {
   metrics.computeMs = (metrics.computeMs ?? 0) + result.totalMs;
   metrics.featureMs = (metrics.featureMs ?? 0) + result.featureMs;
   metrics.prefillMs = (metrics.prefillMs ?? 0) + result.prefillMs;
   metrics.decodeMs = (metrics.decodeMs ?? 0) + result.decodeMs;
-  metrics.outputTokens = result.tokenIds.length;
+  metrics.outputTokens = result.tokenIds?.length ?? 0;
 }

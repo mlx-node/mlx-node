@@ -21,6 +21,8 @@ import {
   ggufNextSteps,
   globSetLacksProjector,
   globToRegex,
+  hasCertifiedLocalAlignmentTokenizer,
+  isAlignmentTokenizerPath,
   isCompatTokenizerPath,
   isDefaultModelDownloadPath,
   isGgufRepoComplete,
@@ -30,6 +32,7 @@ import {
   isLocalCopyComplete,
   isModelAlreadyDownloaded,
   isRetriableFetchError,
+  isValidAlignmentTokenizerJson,
   matchesAnyGlob,
   pickAssetSidecars,
   planGgufProjectors,
@@ -758,7 +761,8 @@ export async function run(argv: string[]) {
           (compatFiles.includes('tokenizer-compat/tokenizer.json') &&
             compatFiles.includes('tokenizer-compat/chat_template.jinja') &&
             compatFiles.every(isValidNonEmptyFile));
-        if (hasCertifiedTokenizer) {
+        const hasCertifiedAlignmentTokenizer = hasCertifiedLocalAlignmentTokenizer(outputDir, completion!.files);
+        if (hasCertifiedTokenizer && hasCertifiedAlignmentTokenizer) {
           await repairSidecarsBeforeReturn();
           console.log(`Model already up to date (revision ${remoteSha.slice(0, 7)}).\n`);
           console.log('Use --force to re-verify every file against upstream.\n');
@@ -766,10 +770,11 @@ export async function run(argv: string[]) {
         }
         // No root `tokenizer.json` and no certified full `tokenizer-compat/*` set:
         // inspect the pinned remote manifest once so repos shipping `tiktoken.model`
-        // (e.g. Cloudflare/clef-2) or `tokenizer-compat/*` (e.g. Qwen4 NVFP4) verify
-        // exact byte size and repair missing, uncertified, or truncated tokenizer assets
-        // while reusing already-present shards, and tokenizer-less repos (e.g. DFlash2
-        // drafts) still short-circuit cleanly — failing open to the already-validated
+        // (e.g. Cloudflare/clef-2), `tokenizer-compat/*` (e.g. Qwen4 NVFP4), or
+        // `alignment_tokenizer/*` (Cohere-ASR v2) verify exact byte size and repair
+        // missing, uncertified, or truncated tokenizer assets while reusing
+        // already-present shards, and tokenizer-less repos (e.g. DFlash2 drafts)
+        // still short-circuit cleanly — failing open to the already-validated
         // local marker if the tree endpoint is temporarily unreachable.
         let missingTokenizer = false;
         try {
@@ -782,8 +787,13 @@ export async function run(argv: string[]) {
             completion!.files,
           );
           missingTokenizer = cachedManifest.filesToDownload.some((f) => {
-            if (f.path !== 'tiktoken.model' && !isCompatTokenizerPath(f.path)) return false;
+            if (f.path !== 'tiktoken.model' && !isCompatTokenizerPath(f.path) && !isAlignmentTokenizerPath(f.path)) {
+              return false;
+            }
             if (!completion!.files.includes(f.path)) return true;
+            if (isAlignmentTokenizerPath(f.path) && !isValidAlignmentTokenizerJson(outputDir, f.path)) {
+              return true;
+            }
             try {
               const st = statSync(join(outputDir, f.path));
               return !st.isFile() || (f.size > 0 && st.size !== f.size);
@@ -1116,7 +1126,8 @@ export async function run(argv: string[]) {
     // identical file sizes, which only the hash catches.
     const alreadyPresent = verifyContent
       ? await fileUpToDate(destPath, file)
-      : isLocalCopyComplete(destPath, file.size);
+      : isLocalCopyComplete(destPath, file.size) &&
+        (!isAlignmentTokenizerPath(file.path) || isValidAlignmentTokenizerJson(outputDir, file.path));
     if (alreadyPresent) {
       console.log(
         `  [${i + 1}/${total}] ${file.path}${fileSizeStr ? ` (${fileSizeStr})` : ''} — already present, skipping copy`,
