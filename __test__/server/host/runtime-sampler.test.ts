@@ -18,6 +18,7 @@ import {
   GOV_BUSY_MS,
   GOV_COUNTER_DEBOUNCE_MS,
   LIVE_DEAD_AFTER_MS,
+  reserveRuntimeStartedAt,
   SAMPLE_BUSY_MS,
   SAMPLE_IDLE_MS,
   shouldSnapshotScheduler,
@@ -2252,5 +2253,33 @@ describe('runtime sampler', () => {
     sampler = null;
     expect(getActiveRuntimeStartedAt()).toBeUndefined();
     expect(getActiveRuntimeProcKey()).toBeUndefined();
+  });
+
+  it('synchronously shares a reserved startedAt and procKey across overlapping callers before startRuntimeSampler', async () => {
+    expect(getActiveRuntimeStartedAt()).toBeUndefined();
+    const firstReserved = reserveRuntimeStartedAt(() => T0 + 1_111);
+    const secondReserved = reserveRuntimeStartedAt(() => T0 + 9_999);
+    expect(firstReserved).toBe(T0 + 1_111);
+    expect(secondReserved).toBe(firstReserved);
+    expect(`${firstReserved}-${process.pid}`).toBe(`${secondReserved}-${process.pid}`);
+
+    // Starting the sampler without an explicit startedAt adopts the reserved timestamp.
+    const records = start([], {});
+    await landed();
+    expect(getActiveRuntimeStartedAt()).toBe(firstReserved);
+    expect(getActiveRuntimeProcKey()).toBe(`${firstReserved}-${process.pid}`);
+    expect(reserveRuntimeStartedAt(() => T0 + 50_000)).toBe(firstReserved);
+    expect(samples(records)[0]?.startedAt).toBe(firstReserved);
+
+    // Stopping the active sampler clears the process reservation so the next lifecycle reserves fresh.
+    await sampler!.stop();
+    sampler = null;
+    const nextReserved = reserveRuntimeStartedAt(() => T0 + 60_000);
+    expect(nextReserved).toBe(T0 + 60_000);
+    start([], {});
+    await landed();
+    expect(getActiveRuntimeStartedAt()).toBe(T0 + 60_000);
+    await sampler!.stop();
+    sampler = null;
   });
 });

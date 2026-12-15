@@ -3130,7 +3130,9 @@ describe('TurnTraceModel', () => {
       streamWith(() => delayedSnap, makeFinalEvent({ performance: delayedPerf })),
       deps({ now: () => clock }),
     );
-    for await (const event of delayedModel.chatStreamSessionStart([])) {
+    for await (const event of delayedModel.chatStreamSessionStart([], {
+      turnMeta: { endpoint: 'messages', handlerStartedAt: 1000 },
+    } as TracedChatConfig)) {
       if (!event.done) clock = 6000;
     }
 
@@ -3148,7 +3150,9 @@ describe('TurnTraceModel', () => {
       streamWith(() => laggedSnap, makeFinalEvent()),
       deps({ now: () => clock }),
     );
-    for await (const event of laggedModel.chatStreamSessionStart([])) {
+    for await (const event of laggedModel.chatStreamSessionStart([], {
+      turnMeta: { endpoint: 'messages', handlerStartedAt: 1000 },
+    } as TracedChatConfig)) {
       if (!event.done) clock = 6000;
     }
 
@@ -3173,6 +3177,7 @@ describe('TurnTraceModel', () => {
       startTs: 1000,
       ts: 6000,
       nativeFirstTokenMs: 200,
+      startToFirstTokenMs: 4000,
       decodeElapsedMs: 1000,
       firstTokenTs: 5000,
     });
@@ -3180,6 +3185,8 @@ describe('TurnTraceModel', () => {
     expect(laggedLine).toMatchObject({
       startTs: 1000,
       ts: 6000,
+      nativeFirstTokenMs: 200,
+      startToFirstTokenMs: 3965,
       firstTokenTs: 4965,
     });
     expect(fallbackLine).toMatchObject({
@@ -4016,14 +4023,93 @@ describe('TurnTraceModel', () => {
       wideToolSession,
     );
 
+    // Non-string entry inside `parameters.required` array also aborts immediately without touching the object.
+    const wideArrayRequiredSession: TracedChatConfig = {
+      clientSession: '01f874e0-6d45-731e-902a-5de76c76e72d',
+      clientCall: 'turn',
+      tools: [
+        {
+          type: 'function',
+          function: {
+            name: 'wide_array_tool',
+            parameters: { type: 'object', required: ['valid', wideRequired] },
+          },
+        },
+      ] as unknown as TracedChatConfig['tools'],
+    };
+    await model.chatSessionStart([{ role: 'user', content: 'hi' }], wideArrayRequiredSession);
+    await model.chatSessionStart(
+      [
+        { role: 'user', content: 'hi' },
+        { role: 'assistant', content: 'ok' },
+      ],
+      wideArrayRequiredSession,
+    );
+
     expect(tailGetterTouched).toBe(false);
     expect(wideTailKeyTouched).toBe(false);
     const lines = readTraceLines(dir);
-    expect(lines).toHaveLength(7);
+    expect(lines).toHaveLength(9);
     for (const line of lines) {
       expect('prefixPromptDiverged' in line).toBe(false);
       expect('prefixDivergeMsgIndex' in line).toBe(false);
     }
+  });
+
+  it('fingerprints ToolDefinition parameters (type, required, properties) directly and detects tool schema drift', async () => {
+    const model = new TurnTraceModel(makeInner(), deps());
+    const baseTool = {
+      type: 'function',
+      function: {
+        name: 'search',
+        description: 'Search docs',
+        parameters: {
+          type: 'object',
+          required: ['query'],
+          properties: '{"query":{"type":"string"}}',
+        },
+      },
+    };
+    const requiredChangedTool = {
+      ...baseTool,
+      function: {
+        ...baseTool.function,
+        parameters: {
+          ...baseTool.function.parameters,
+          required: ['query', 'limit'],
+        },
+      },
+    };
+    const propsChangedTool = {
+      ...baseTool,
+      function: {
+        ...baseTool.function,
+        parameters: {
+          ...baseTool.function.parameters,
+          properties: '{"query":{"type":"string"},"limit":{"type":"number"}}',
+        },
+      },
+    };
+    const cfg = (tools: TracedChatConfig['tools']): TracedChatConfig => ({
+      clientSession: '01f974e0-6d45-731e-902a-5de76c76e72d',
+      clientCall: 'turn',
+      tools,
+    });
+    const m0: ChatMessage = { role: 'user', content: 'hi' };
+    const m1: ChatMessage = { role: 'assistant', content: 'ok' };
+    const m2: ChatMessage = { role: 'user', content: 'next' };
+
+    await model.chatSessionStart([m0], cfg([baseTool]));
+    await model.chatSessionStart([m0, m1], cfg([baseTool]));
+    await model.chatSessionStart([m0, m1, m2], cfg([requiredChangedTool]));
+    await model.chatSessionStart([m0, m1, m2], cfg([propsChangedTool]));
+
+    const lines = readTraceLines(dir);
+    expect(lines).toHaveLength(4);
+    expect('prefixPromptDiverged' in lines[0]!).toBe(false);
+    expect(lines[1]!.prefixPromptDiverged).toBe('none');
+    expect(lines[2]!.prefixPromptDiverged).toBe('tools');
+    expect(lines[3]!.prefixPromptDiverged).toBe('tools');
   });
 });
 

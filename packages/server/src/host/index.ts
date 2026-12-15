@@ -104,7 +104,7 @@ import {
 } from './persist-cache.js';
 import { loadRerankModel, rerankCapability } from './rerank-models.js';
 import {
-  getActiveRuntimeStartedAt,
+  reserveRuntimeStartedAt,
   startRuntimeSampler,
   type RuntimeSampler,
   type TimedLoadInfo,
@@ -581,7 +581,7 @@ export async function createInferenceHost(opts: InferenceHostOptions = {}): Prom
     return operation;
   };
 
-  const procStartedAt = getActiveRuntimeStartedAt() ?? Date.now();
+  const procStartedAt = reserveRuntimeStartedAt();
   const procKey = `${procStartedAt}-${process.pid}`;
   const serverConfig = {
     audio: opts.audio,

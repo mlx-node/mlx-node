@@ -26,7 +26,7 @@ export type RuntimeCapability = 'chat' | 'audio' | 'rerank' | 'decision';
 export type ThermalState = 'nominal' | 'fair' | 'serious' | 'critical';
 export const THERMAL_STATES: readonly ThermalState[] = ['nominal', 'fair', 'serious', 'critical'];
 
-export type EnvFlagSpec = 'boolean' | 'number' | 'presence' | readonly string[];
+export type EnvFlagSpec = 'boolean' | 'number' | 'presence' | 'zero_off' | readonly string[];
 
 /**
  * Strict per-key typed schema of performance-tuning `MLX_*` env vars persisted on
@@ -39,7 +39,7 @@ export const ALLOWLISTED_PERF_ENV_SCHEMA: Readonly<Record<string, EnvFlagSpec>> 
   MLX_QWEN4_KV_FORMAT: ['bf16', 'int8', 'nvfp4', 'auto'],
   MLX_QWEN4_MAX_LANES: 'number',
   MLX_QWEN4_PAGED: 'boolean',
-  MLX_QWEN4_CUDA_FAST: 'boolean',
+  MLX_QWEN4_CUDA_FAST: 'zero_off',
   MLX_QWEN4_SSD_KV: 'boolean',
   MLX_QWEN4_PREFILL_CHUNK: 'number',
   MLX_QWEN4_PREFIX_STATE_FP32: 'boolean',
@@ -56,7 +56,7 @@ export const ALLOWLISTED_PERF_ENV_SCHEMA: Readonly<Record<string, EnvFlagSpec>> 
   MLX_SERVE_FORCE_SERIAL: 'boolean',
   MLX_PAGED_PER_SEQ_CTX: 'boolean',
   MLX_PERSIST_PAGED_CACHE: 'boolean',
-  MLX_ENABLE_TF32: 'boolean',
+  MLX_ENABLE_TF32: 'zero_off',
   MLX_MTP_ADAPTIVE_DEPTH_MODE: ['throughput', 'expected-value', 'expected_value', 'ev'],
   MLX_MTP_CHAINED_CYCLES: 'boolean',
   MLX_GOVERNOR_PHYS_FOOTPRINT_GATE: 'boolean',
@@ -132,6 +132,9 @@ export function parseAllowlistedEnvFlagValue(spec: EnvFlagSpec, raw: unknown): s
   if (spec === 'presence') {
     return raw === true ? true : undefined;
   }
+  if (spec === 'zero_off') {
+    return typeof raw === 'boolean' ? raw : undefined;
+  }
   if (spec === 'boolean') {
     if (typeof raw === 'boolean') return raw;
     if (typeof raw !== 'string') return undefined;
@@ -170,12 +173,21 @@ function sanitizeEnvFlagsInner(
     const spec = ALLOWLISTED_PERF_ENV_SCHEMA[key];
     if (spec === undefined) continue;
     const value = source[key];
-    const parsed =
-      fromProcessEnv && spec === 'presence'
-        ? value !== undefined
-          ? true
-          : undefined
-        : parseAllowlistedEnvFlagValue(spec, value);
+    let parsed: string | number | boolean | undefined;
+    if (fromProcessEnv && spec === 'presence') {
+      parsed = value !== undefined ? true : undefined;
+    } else if (fromProcessEnv && spec === 'zero_off') {
+      if (typeof value === 'boolean') {
+        parsed = value;
+      } else if (typeof value === 'string') {
+        const trimmed = value.trim();
+        if (trimmed.length > 0) {
+          parsed = trimmed !== '0';
+        }
+      }
+    } else {
+      parsed = parseAllowlistedEnvFlagValue(spec, value);
+    }
     if (parsed === undefined) continue;
     out[key] = parsed;
     if (Buffer.byteLength(JSON.stringify(out), 'utf8') > ENV_FLAGS_MAX_BYTES) {
@@ -200,7 +212,10 @@ export function sanitizeEnvFlags(raw: unknown): Record<string, string | number |
  * Extract, validate, and size-cap the allowlisted `MLX_*` performance-tuning
  * env vars into a deterministic sorted map (`<= ENV_FLAGS_MAX_BYTES` serialized).
  * Presence-only flags (such as `MLX_PROFILE_DECODE`) emit `true` whenever the
- * env var is defined (even as `""`, `"0"`, or `"off"`).
+ * env var is defined (even as `""`, `"0"`, or `"off"`). Zero-off flags (such as
+ * `MLX_QWEN4_CUDA_FAST` and `MLX_ENABLE_TF32`, matching native `is_explicit_zero`)
+ * emit `false` only when trimmed to `"0"`, `true` for any other non-empty string,
+ * and are omitted when empty.
  * Returns `undefined` when no valid allowlisted flags are set.
  */
 export function collectAllowlistedEnvFlags(

@@ -648,7 +648,8 @@ export function buildPerfSummary(input: PerfSummaryInput): PerfSummary {
 
   const resolveTraceProcKey = (row: Record<string, unknown>, turnStartTs: number, ts: number): string => {
     const direct = str(row.proc_key);
-    if (direct !== null && direct.length > 0) return direct;
+    const explicitKey = direct !== null && direct.length > 0 ? direct : null;
+    if (explicitKey !== null && knownSeriesProcKeys.has(explicitKey)) return explicitKey;
     const pidNum = num(row.pid);
     if (pidNum !== null) {
       const candidates = procsByPid.get(pidNum);
@@ -669,7 +670,7 @@ export function buildPerfSummary(input: PerfSummaryInput): PerfSummary {
           if (m === null || Number(m[1]) === pidNum) return onlyPk;
         }
       }
-      return `pid:${pidNum}`;
+      return explicitKey ?? `pid:${pidNum}`;
     }
     if (runtime.procs.length > 0) {
       const match =
@@ -679,7 +680,7 @@ export function buildPerfSummary(input: PerfSummaryInput): PerfSummary {
     } else if (knownSeriesProcKeys.size === 1) {
       return [...knownSeriesProcKeys][0]!;
     }
-    return 'unknown';
+    return explicitKey ?? 'unknown';
   };
 
   const turnByProc = new Map<string, ProcTurnData>();

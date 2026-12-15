@@ -507,7 +507,7 @@ describe('RuntimeTrace', () => {
       MLX_QWEN4_TREE: 'has spaces',
       MLX_QWEN4_GPU_TREE: 'a'.repeat(33),
       MLX_QWEN4_SSD_KV: '..',
-      MLX_QWEN4_CUDA_FAST: 'foo=bar',
+      MLX_MTP_CHAINED_CYCLES: 'foo=bar',
       MLX_SCHED_MAX_NUM_SEQS: '   ',
     });
     expect(parsed).toEqual({
@@ -536,6 +536,27 @@ describe('RuntimeTrace', () => {
     expect(sanitizeEnvFlags({ MLX_PROFILE_DECODE: false })).toBeUndefined();
     expect(sanitizeEnvFlags({ MLX_PROFILE_DECODE: '0' })).toBeUndefined();
     expect(sanitizeEnvFlags({ MLX_PROFILE_DECODE: true })).toEqual({ MLX_PROFILE_DECODE: true });
+
+    // Zero-off semantics for MLX_QWEN4_CUDA_FAST and MLX_ENABLE_TF32 match native `is_explicit_zero`
+    // (precision.rs:223,244): only literal trimmed `'0'` disables them; any other non-empty string leaves them true.
+    for (const key of ['MLX_QWEN4_CUDA_FAST', 'MLX_ENABLE_TF32'] as const) {
+      expect(collectAllowlistedEnvFlags({ [key]: '0' })).toEqual({ [key]: false });
+      expect(collectAllowlistedEnvFlags({ [key]: ' 0 ' })).toEqual({ [key]: false });
+      expect(collectAllowlistedEnvFlags({ [key]: 'off' })).toEqual({ [key]: true });
+      expect(collectAllowlistedEnvFlags({ [key]: 'false' })).toEqual({ [key]: true });
+      expect(collectAllowlistedEnvFlags({ [key]: '1' })).toEqual({ [key]: true });
+      expect(collectAllowlistedEnvFlags({ [key]: '' })).toBeUndefined();
+      expect(collectAllowlistedEnvFlags({ [key]: '   ' })).toBeUndefined();
+      expect(collectAllowlistedEnvFlags({ [key]: undefined })).toBeUndefined();
+      expect(sanitizeEnvFlags({ [key]: false })).toEqual({ [key]: false });
+      expect(sanitizeEnvFlags({ [key]: true })).toEqual({ [key]: true });
+      expect(sanitizeEnvFlags({ [key]: '0' })).toBeUndefined();
+      expect(sanitizeEnvFlags({ [key]: '1' })).toBeUndefined();
+    }
+    expect(parseAllowlistedEnvFlagValue('zero_off', true)).toBe(true);
+    expect(parseAllowlistedEnvFlagValue('zero_off', false)).toBe(false);
+    expect(parseAllowlistedEnvFlagValue('zero_off', '0')).toBeUndefined();
+    expect(parseAllowlistedEnvFlagValue('zero_off', 0)).toBeUndefined();
 
     // Relative filenames and out-of-schema values on boolean, number, and enum keys are all dropped.
     expect(
@@ -576,7 +597,7 @@ describe('RuntimeTrace', () => {
     // Size cap: filling every allowlisted env var with valid typed values stays <= ENV_FLAGS_MAX_BYTES in sorted order.
     const crowded: Record<string, string | number | boolean> = {};
     for (const [key, spec] of Object.entries(ALLOWLISTED_PERF_ENV_SCHEMA)) {
-      if (spec === 'boolean') crowded[key] = false;
+      if (spec === 'boolean' || spec === 'zero_off') crowded[key] = false;
       else if (spec === 'presence') crowded[key] = '1';
       else if (spec === 'number') crowded[key] = '123456789012345678901234';
       else crowded[key] = spec[1] ?? spec[0]!;

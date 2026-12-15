@@ -724,6 +724,60 @@ function feedJsonValue(h: Hash, value: unknown, budget: FingerprintBudget, depth
   return feedFingerprintString(h, '}', budget);
 }
 
+function feedToolDefinition(h: Hash, tool: unknown, budget: FingerprintBudget): boolean {
+  if (typeof tool !== 'object' || tool === null || Array.isArray(tool)) return false;
+  const rawTool = tool as Record<string, unknown>;
+  const type = rawTool.type;
+  if (typeof type !== 'string') return false;
+  if (!feedTaggedString(h, 't:', type, budget)) return false;
+
+  const fn = rawTool.function;
+  if (typeof fn !== 'object' || fn === null || Array.isArray(fn)) return false;
+  const rawFn = fn as Record<string, unknown>;
+  const name = rawFn.name;
+  if (typeof name !== 'string') return false;
+  if (!feedTaggedString(h, 'n:', name, budget)) return false;
+
+  const desc = rawFn.description;
+  if (desc !== undefined) {
+    if (typeof desc !== 'string') return false;
+    if (!feedTaggedString(h, 'd:', desc, budget)) return false;
+  }
+
+  const params = rawFn.parameters;
+  if (params !== undefined) {
+    if (typeof params !== 'object' || params === null || Array.isArray(params)) return false;
+    const rawParams = params as Record<string, unknown>;
+    const pType = rawParams.type;
+    if (pType !== undefined) {
+      if (typeof pType !== 'string') return false;
+      if (!feedTaggedString(h, 'pt:', pType, budget)) return false;
+    }
+    const req = rawParams.required;
+    if (req !== undefined) {
+      if (!Array.isArray(req)) return false;
+      if (req.length > budget.remaining) {
+        budget.remaining = 0;
+        return false;
+      }
+      if (!feedFingerprintString(h, `pr:${req.length}:`, budget)) return false;
+      for (let i = 0; i < req.length; i++) {
+        if (budget.remaining <= 0) return false;
+        const entry = req[i];
+        if (typeof entry !== 'string') return false;
+        if (!feedTaggedString(h, 'r:', entry, budget)) return false;
+      }
+    }
+    const props = rawParams.properties;
+    if (props !== undefined) {
+      if (!feedFingerprintString(h, 'pp:', budget)) return false;
+      if (!feedJsonValue(h, props, budget, 1)) return false;
+      if (!feedFingerprintString(h, '\u0000', budget)) return false;
+    }
+  }
+  return feedFingerprintString(h, ';', budget);
+}
+
 function hashTools(tools: ChatConfig['tools'], budget: FingerprintBudget): string | undefined {
   if (!Array.isArray(tools) || tools.length === 0) return '';
   if (tools.length > budget.remaining) {
@@ -734,7 +788,7 @@ function hashTools(tools: ChatConfig['tools'], budget: FingerprintBudget): strin
   if (!feedFingerprintString(h, `[${tools.length}:`, budget)) return undefined;
   for (let i = 0; i < tools.length; i++) {
     if (budget.remaining <= 0) return undefined;
-    if (!feedJsonValue(h, tools[i], budget, 1)) return undefined;
+    if (!feedToolDefinition(h, tools[i], budget)) return undefined;
   }
   if (!feedFingerprintString(h, ']', budget)) return undefined;
   return h.digest('hex').slice(0, 16);
@@ -1808,6 +1862,9 @@ export class TurnTraceModel implements SessionCapableModel {
           const sinceDone = nonNeg(snap.sinceDoneMs) ?? 0;
           const rawFirstTokenTs = Math.round(rec.ts - decodeElapsed - sinceDone);
           rec.firstTokenTs = Math.max(rec.startTs, Math.min(rec.ts, rawFirstTokenTs));
+          if (rec.startToFirstTokenMs !== undefined) {
+            rec.startToFirstTokenMs = Math.max(rec.startToFirstTokenMs, rec.firstTokenTs - rec.startTs);
+          }
         } else if (rec.startToFirstTokenMs !== undefined) {
           rec.firstTokenTs = Math.round(rec.startTs + rec.startToFirstTokenMs);
         } else if (rec.nativeFirstTokenMs !== undefined) {

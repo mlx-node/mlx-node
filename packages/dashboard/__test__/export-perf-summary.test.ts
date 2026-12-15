@@ -1551,4 +1551,108 @@ describe('buildPerfSummary', () => {
     });
     expect(summary.anomalies.some((a) => a.kind === 'decode_stalls')).toBe(true);
   });
+
+  it('falls back to pid + lifetime matching when trace proc_key is absent from runtime.procs so disk reads are not double-counted', () => {
+    const sharedPid = 53_210;
+    const realKey = `${T0 - 120_000}-${sharedPid}`;
+    const unresolvedKey = `${T0 - 10_000}-${sharedPid}`;
+    const recycledKey = `${T0 + 20_000}-${sharedPid}`;
+
+    const summary = buildPerfSummary(
+      makeInput({
+        runtime: {
+          procs: [
+            {
+              procKey: realKey,
+              pid: sharedPid,
+              startedAt: T0 - 120_000,
+              host: 'embedded',
+              version: '0.0.35',
+              chip: 'Apple M4 Max',
+              wiredLimitBytes: 100 * 1024 ** 3,
+              totalMemBytes: 128 * 1024 ** 3,
+              backend: 'metal',
+              gpuName: 'Apple M4 Max',
+              gpuCoreCount: 40,
+              appleGpuGen: 16,
+              metalNax: true,
+              cudaSmMajor: null,
+              cudaSmMinor: null,
+              isUnifiedMemory: true,
+              mlxVersion: '0.26.1',
+              gitSha: null,
+              envFlags: null,
+              firstTs: T0 - 120_000,
+              lastTs: T0 + 5_000,
+              exitTs: T0 + 5_000,
+              uptimeMs: 125_000,
+            },
+            {
+              procKey: recycledKey,
+              pid: sharedPid,
+              startedAt: T0 + 20_000,
+              host: 'embedded',
+              version: '0.0.35',
+              chip: 'Apple M4 Max',
+              wiredLimitBytes: 100 * 1024 ** 3,
+              totalMemBytes: 128 * 1024 ** 3,
+              backend: 'metal',
+              gpuName: 'Apple M4 Max',
+              gpuCoreCount: 40,
+              appleGpuGen: 16,
+              metalNax: true,
+              cudaSmMajor: null,
+              cudaSmMinor: null,
+              isUnifiedMemory: true,
+              mlxVersion: '0.26.1',
+              gitSha: null,
+              envFlags: null,
+              firstTs: T0 + 20_000,
+              lastTs: T0 + 30_000,
+              exitTs: null,
+              uptimeMs: null,
+            },
+          ],
+          loads: [],
+          sched: [],
+        },
+        samples: [
+          { proc_key: realKey, ts: T0 - 3_000, disk_read_bytes: 5_000_000 },
+          { proc_key: realKey, ts: T0 + 1_000, disk_read_bytes: 15_000_000 },
+          { proc_key: recycledKey, ts: T0 + 21_000, disk_read_bytes: 0 },
+          { proc_key: recycledKey, ts: T0 + 25_000, disk_read_bytes: 0 },
+        ],
+        traceRecords: [
+          {
+            sessionId: SESSION_ID,
+            isSubagent: false,
+            row: {
+              trace_id: 'tr-unresolved-proc-key',
+              proc_key: unresolvedKey,
+              pid: sharedPid,
+              start_ts: T0 - 2_000,
+              ts: T0,
+              duration_ms: 2_000,
+              client_call: 'turn',
+              client_turn: 0,
+              model: 'qwen3.5-27b',
+              outcome: 'ok',
+              finish_reason: 'stop',
+              prompt_tokens: 400,
+              cached_tokens: 0,
+              output_tokens: 40,
+              perf_metrics: 1,
+              perfDetail: {
+                turnMem: { diskReadBytesDelta: 10_000_000 },
+              },
+            },
+          },
+        ],
+      }),
+    );
+
+    // Must resolve the unresolved proc_key to `realKey` via PID + lifetime and prefer its
+    // authoritative sample delta (10_000_000), never double-counting turn + sample (20_000_000).
+    expect(summary.rollup.memory.diskReadBytesDelta).toBe(10_000_000);
+  });
 });

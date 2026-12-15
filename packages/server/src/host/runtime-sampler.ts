@@ -313,6 +313,17 @@ const INERT: RuntimeSampler = {
 
 let running = false;
 let activeStartedAt: number | null = null;
+let processRuntimeStartedAt: number | undefined;
+
+/**
+ * Synchronously reserve and return the process-wide runtime `startedAt`
+ * timestamp before any async server bootstrap, so overlapping
+ * `createInferenceHost` calls share the same `procKey` before the singleton
+ * sampler starts.
+ */
+export function reserveRuntimeStartedAt(nowFn: () => number = Date.now): number {
+  return activeStartedAt ?? (processRuntimeStartedAt ??= Math.round(nowFn()));
+}
 
 /** `startedAt` timestamp (ms since epoch) of the process-wide active runtime sampler, if one is running. */
 export function getActiveRuntimeStartedAt(): number | undefined {
@@ -1116,7 +1127,7 @@ class Sampler implements RuntimeSampler {
     this.startedAt =
       typeof deps.startedAt === 'number' && Number.isFinite(deps.startedAt) && deps.startedAt >= 0
         ? Math.round(deps.startedAt)
-        : this.now();
+        : (processRuntimeStartedAt ?? this.now());
     this.dir = deps.dir ?? metricsRuntimeDir();
     this.memory = deps.memory ?? safeMemory;
     this.processMemory = deps.processMemory ?? safeProcessMemory;
@@ -2002,6 +2013,7 @@ class Sampler implements RuntimeSampler {
     } finally {
       running = false;
       activeStartedAt = null;
+      processRuntimeStartedAt = undefined;
     }
   }
 }
@@ -2013,14 +2025,17 @@ class Sampler implements RuntimeSampler {
 export function startRuntimeSampler(deps: RuntimeSamplerDeps): RuntimeSampler {
   if (metricsEnvDisabled() || running) return INERT;
   running = true;
+  const prevReserved = processRuntimeStartedAt;
   try {
     const sampler = new Sampler(deps);
     activeStartedAt = sampler.startedAt;
+    processRuntimeStartedAt = sampler.startedAt;
     sampler.start();
     return sampler;
   } catch (err) {
     running = false;
     activeStartedAt = null;
+    processRuntimeStartedAt = prevReserved;
     throw err;
   }
 }
