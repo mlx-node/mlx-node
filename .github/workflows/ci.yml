@@ -40,6 +40,11 @@ concurrency:
 #     (windows-11-arm; PRs [CGU=16], release commits, or workflow_dispatch)
 #   done (ubuntu, always) ◀── every job above; the one required status
 #
+# `changes` (ubuntu) runs first. A PR that changes no native input skips
+# clippy, rust-tests-*, rust-int and the Linux/Windows builds, and `build`
+# reuses the addon of the PR's base commit on main. Push, dispatch and
+# model-e2e runs always run everything.
+#
 # The Rust test legs, `e2e-build`, and `ts-test-pure` do NOT wait for `build`:
 # they need no `.node` addon, so they start at t=0 in parallel with the native
 # build. Each macOS cargo job has its own rust-cache `shared-key` so it restores
@@ -75,6 +80,53 @@ env:
   MLX_PREBUILT_CACHE_DIR: ${{ github.workspace }}/.mlx-prebuilt
 
 jobs:
+  # Native inputs are every path that is not TypeScript or Markdown, plus the
+  # TS and Markdown that the native build or the Rust tests read:
+  # packages/core/ (build.ts; metallib-select.ts is include_str!'d by a Rust
+  # test), vite.config.ts (imported by build.ts), crates/, and
+  # __test__/fixtures/ (read by Rust tests). The diff is the merge commit
+  # against its first parent, which is exactly what this PR adds to main.
+  changes:
+    name: Changes
+    if: >-
+      github.event.action != 'labeled' ||
+      github.event.label.name == 'model-e2e'
+    runs-on: ubuntu-latest
+    outputs:
+      rust: ${{ steps.diff.outputs.rust }}
+      base: ${{ steps.diff.outputs.base }}
+    steps:
+      - uses: actions/checkout@v7
+        if: github.event_name == 'pull_request'
+        with:
+          fetch-depth: 2
+          filter: blob:none
+          sparse-checkout: .github
+
+      - id: diff
+        env:
+          EVENT: ${{ github.event_name }}
+          E2E: ${{ contains(github.event.pull_request.labels.*.name, 'model-e2e') }}
+        run: |
+          set -euo pipefail
+          rust=true
+          base=
+          if [ "$EVENT" = pull_request ] && [ "$E2E" != true ] && git rev-parse -q --verify 'HEAD^2' >/dev/null; then
+            base="$(git rev-parse 'HEAD^1')"
+            files="$(git diff --name-only --no-renames 'HEAD^1' HEAD)"
+            rust=false
+            while IFS= read -r path; do
+              case "$path" in
+                crates/* | packages/core/* | __test__/fixtures/* | vite.config.ts | .github/*) rust=true ;;
+                *.ts | *.tsx | *.mts | *.cts | *.md | *.mdx) ;;
+                *) rust=true ;;
+              esac
+            done <<< "$files"
+          fi
+          echo "Native inputs changed: $rust"
+          echo "rust=$rust" >> "$GITHUB_OUTPUT"
+          echo "base=$base" >> "$GITHUB_OUTPUT"
+
   # TypeScript typecheck + lint and `cargo fmt --check` need neither Metal nor
   # a compiled MLX, so they run on a Linux runner and stay out of the small
   # macOS pool. `cargo fmt` only parses sources (no build.rs, no submodule).
@@ -122,6 +174,7 @@ jobs:
     # PR does NOT rebuild). When the `model-e2e` label DOES fire this run, the
     # "Reuse existing build" step below pulls the head SHA's already-uploaded
     # artifacts instead of recompiling, and model-test reuses them via needs.
+    needs: changes
     if: >-
       github.event.action != 'labeled' ||
       github.event.label.name == 'model-e2e'
@@ -135,13 +188,45 @@ jobs:
         with:
           submodules: recursive
 
+      # This PR changes no native input, so its addon is the one main built for
+      # the PR's base commit. Main's build of that commit may still be running;
+      # waiting for it is never slower than building here. Any miss (failed,
+      # expired) falls through to the native build below.
+      - name: Reuse main's build (no native input changed)
+        id: reuse_main
+        if: needs.changes.outputs.rust == 'false'
+        env:
+          BASE: ${{ needs.changes.outputs.base }}
+        run: |
+          set -euo pipefail
+          run_id="$(gh run list --repo "$GITHUB_REPOSITORY" --workflow ci.yml \
+            --branch main --event push --commit "$BASE" --limit 1 \
+            --json databaseId --jq '.[0].databaseId // empty')" || run_id=
+          if [ -n "$run_id" ]; then
+            for _ in $(seq 1 60); do
+              state="$(gh run view "$run_id" --repo "$GITHUB_REPOSITORY" --json jobs \
+                --jq '[.jobs[] | select(.name == "Build")][0].status // "missing"')" || state=error
+              case "$state" in queued | in_progress | waiting | pending | requested) sleep 30 ;; *) break ;; esac
+            done
+          fi
+          if [ -n "$run_id" ] \
+            && gh run download "$run_id" --repo "$GITHUB_REPOSITORY" -n mlx-node -D packages/core/ \
+            && gh run download "$run_id" --repo "$GITHUB_REPOSITORY" -n mlx-metallib -D packages/core/; then
+            echo "Reused native artifacts from main run $run_id for $BASE (no rebuild)"
+            echo "reused=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "No reusable main build for $BASE; building natively."
+          fi
+
       - name: Setup Node.js
+        if: steps.reuse_main.outputs.reused != 'true'
         uses: actions/setup-node@v7
         with:
           node-version: '26'
           cache: 'yarn'
 
       - name: Setup Rust
+        if: steps.reuse_main.outputs.reused != 'true'
         uses: actions-rust-lang/setup-rust-toolchain@v2
         with:
           toolchain: stable
@@ -150,6 +235,7 @@ jobs:
           rustflags: ''
 
       - name: Cache Rust
+        if: steps.reuse_main.outputs.reused != 'true'
         uses: Swatinem/rust-cache@v2
         with:
           # Don't cache ~/.cargo/bin — restoring it overwrites the
@@ -170,6 +256,7 @@ jobs:
           cache-on-failure: false
 
       - name: Cache prebuilt MLX
+        if: steps.reuse_main.outputs.reused != 'true'
         uses: actions/cache@v6
         with:
           path: .mlx-prebuilt
@@ -178,12 +265,14 @@ jobs:
       # Only used when build.rs falls back to the source cmake build (MLX's
       # FetchContent pulls from github.com).
       - name: Configure GitHub token for CMake downloads
+        if: steps.reuse_main.outputs.reused != 'true'
         run: |
           echo "machine github.com login x-access-token password ${{ secrets.GITHUB_TOKEN }}" >> ~/.netrc
           echo "machine objects.githubusercontent.com login x-access-token password ${{ secrets.GITHUB_TOKEN }}" >> ~/.netrc
           chmod 600 ~/.netrc
 
       - name: Install dependencies
+        if: steps.reuse_main.outputs.reused != 'true'
         run: yarn install --immutable
 
       # On a `model-e2e` label opt-in the head SHA was already built by its
@@ -225,7 +314,7 @@ jobs:
       # `rust-cache`) so PRs share `main`'s dep cache while compiling workspace
       # crates in parallel instead of on one rustc thread.
       - name: Build native module
-        if: steps.reuse.outputs.reused != 'true'
+        if: steps.reuse.outputs.reused != 'true' && steps.reuse_main.outputs.reused != 'true'
         env:
           CARGO_PROFILE_RELEASE_CODEGEN_UNITS: ${{ github.event_name == 'pull_request' && '16' || '1' }}
         run: yarn build
@@ -255,9 +344,11 @@ jobs:
     # run). When `model-e2e` fires this run, the "Reuse existing build" step
     # below pulls the head SHA's already-uploaded artifacts instead of
     # installing CUDA and recompiling.
+    needs: changes
     if: >-
-      github.event.action != 'labeled' ||
-      github.event.label.name == 'model-e2e'
+      (github.event.action != 'labeled' ||
+       github.event.label.name == 'model-e2e') &&
+      needs.changes.outputs.rust == 'true'
     runs-on: ubuntu-22.04-arm
     env:
       GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
@@ -497,9 +588,9 @@ jobs:
   # `release-check` is skipped (every `pull_request`).
   build-windows-arm64:
     name: Build (Windows arm64 CUDA)
-    needs: release-check
+    needs: [release-check, changes]
     if: >-
-      !cancelled() && (
+      !cancelled() && needs.changes.outputs.rust == 'true' && (
         (github.event_name == 'pull_request' &&
           (github.event.action != 'labeled' || github.event.label.name == 'model-e2e')) ||
         (needs.release-check.result == 'success' &&
@@ -785,9 +876,11 @@ jobs:
   clippy:
     name: Clippy
     # Keep required lint checks in a replacement model-e2e run too.
+    needs: changes
     if: >-
-      github.event.action != 'labeled' ||
-      github.event.label.name == 'model-e2e'
+      (github.event.action != 'labeled' ||
+       github.event.label.name == 'model-e2e') &&
+      needs.changes.outputs.rust == 'true'
     runs-on: macos-26
     env:
       GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
@@ -840,9 +933,11 @@ jobs:
   # colocated metallibs.
   rust-tests-build:
     name: cargo build (mlx-core-tests)
+    needs: changes
     if: >-
-      github.event.action != 'labeled' ||
-      github.event.label.name == 'model-e2e'
+      (github.event.action != 'labeled' ||
+       github.event.label.name == 'model-e2e') &&
+      needs.changes.outputs.rust == 'true'
     runs-on: macos-26
     env:
       GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
@@ -1064,9 +1159,11 @@ jobs:
   # `mlx-core` rlib built by Step 1 with zero extra compilation).
   rust-int:
     name: cargo test (integration + other crates)
+    needs: changes
     if: >-
-      github.event.action != 'labeled' ||
-      github.event.label.name == 'model-e2e'
+      (github.event.action != 'labeled' ||
+       github.event.label.name == 'model-e2e') &&
+      needs.changes.outputs.rust == 'true'
     runs-on: macos-26
     env:
       GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
@@ -1801,6 +1898,7 @@ jobs:
       always() &&
       (github.event.action != 'labeled' || github.event.label.name == 'model-e2e')
     needs:
+      - changes
       - lint-ts
       - build
       - build-linux-arm64
@@ -1825,19 +1923,21 @@ jobs:
         if: >-
           ${{ contains(needs.*.result, 'failure') ||
               contains(needs.*.result, 'cancelled') ||
-              needs.build-linux-arm64.result != 'success' ||
-              (needs.build-windows-arm64.result != 'success' &&
-                !(github.event_name == 'push' &&
-                  needs.release-check.result == 'success' &&
-                  needs.release-check.outputs.release == 'false' &&
-                  needs.build-windows-arm64.result == 'skipped')) ||
-              needs.rust-tests-build.result != 'success' ||
-              needs.rust-tests-1.result != 'success' ||
-              needs.rust-tests-2.result != 'success' ||
-              needs.rust-tests-3.result != 'success' ||
-              needs.rust-tests-4.result != 'success' ||
-              needs.rust-tests-5.result != 'success' ||
-              needs.rust-tests-6.result != 'success' ||
+              needs.changes.result != 'success' ||
+              (needs.changes.outputs.rust != 'false' && (
+                needs.build-linux-arm64.result != 'success' ||
+                (needs.build-windows-arm64.result != 'success' &&
+                  !(github.event_name == 'push' &&
+                    needs.release-check.result == 'success' &&
+                    needs.release-check.outputs.release == 'false' &&
+                    needs.build-windows-arm64.result == 'skipped')) ||
+                needs.rust-tests-build.result != 'success' ||
+                needs.rust-tests-1.result != 'success' ||
+                needs.rust-tests-2.result != 'success' ||
+                needs.rust-tests-3.result != 'success' ||
+                needs.rust-tests-4.result != 'success' ||
+                needs.rust-tests-5.result != 'success' ||
+                needs.rust-tests-6.result != 'success')) ||
               needs.ts-test-pure.result != 'success' ||
               !contains(needs.*.result, 'success') }}
 
