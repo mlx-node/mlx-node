@@ -94,7 +94,7 @@ jobs:
     runs-on: ubuntu-latest
     outputs:
       rust: ${{ steps.diff.outputs.rust }}
-      base: ${{ steps.diff.outputs.base }}
+      reuse_run: ${{ steps.diff.outputs.reuse_run }}
     steps:
       - uses: actions/checkout@v7
         if: github.event_name == 'pull_request'
@@ -103,10 +103,14 @@ jobs:
           filter: blob:none
           sparse-checkout: .github
 
+      # With no native change, `build` reuses main's addon for the base commit.
+      # Main's Build of that commit may still run: the wait happens here, on an
+      # Ubuntu runner, so it holds no macOS slot that main's Build may need.
       - id: diff
         env:
           EVENT: ${{ github.event_name }}
           E2E: ${{ contains(github.event.pull_request.labels.*.name, 'model-e2e') }}
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           set -euo pipefail
           rust=true
@@ -124,8 +128,25 @@ jobs:
             done <<< "$files"
           fi
           echo "Native inputs changed: $rust"
+          reuse_run=
+          if [ "$rust" = false ]; then
+            run_id="$(gh run list --repo "$GITHUB_REPOSITORY" --workflow ci.yml \
+              --branch main --event push --commit "$base" --limit 1 \
+              --json databaseId --jq '.[0].databaseId // empty')" || run_id=
+            for _ in $(seq 1 50); do
+              [ -n "$run_id" ] || break
+              build="$(gh run view "$run_id" --repo "$GITHUB_REPOSITORY" --json status,jobs \
+                --jq '([.jobs[] | select(.name == "Build")][0] // {status: .status, conclusion: ""}) | "\(.status) \(.conclusion)"')" || build=error
+              case "$build" in
+                'completed success') reuse_run="$run_id"; break ;;
+                queued* | in_progress* | waiting* | pending* | requested*) sleep 30 ;;
+                *) break ;;
+              esac
+            done
+            echo "Main's Build for $base: ${build:-no run} (reuse run: ${reuse_run:-none})"
+          fi
           echo "rust=$rust" >> "$GITHUB_OUTPUT"
-          echo "base=$base" >> "$GITHUB_OUTPUT"
+          echo "reuse_run=$reuse_run" >> "$GITHUB_OUTPUT"
 
   # TypeScript typecheck + lint and `cargo fmt --check` need neither Metal nor
   # a compiled MLX, so they run on a Linux runner and stay out of the small
@@ -189,33 +210,21 @@ jobs:
           submodules: recursive
 
       # This PR changes no native input, so its addon is the one main built for
-      # the PR's base commit. Main's build of that commit may still be running;
-      # waiting for it is never slower than building here. Any miss (failed,
-      # expired) falls through to the native build below.
+      # the PR's base commit (`changes` waited for it). A failed download falls
+      # through to the native build below.
       - name: Reuse main's build (no native input changed)
         id: reuse_main
-        if: needs.changes.outputs.rust == 'false'
+        if: needs.changes.outputs.reuse_run != ''
         env:
-          BASE: ${{ needs.changes.outputs.base }}
+          RUN_ID: ${{ needs.changes.outputs.reuse_run }}
         run: |
           set -euo pipefail
-          run_id="$(gh run list --repo "$GITHUB_REPOSITORY" --workflow ci.yml \
-            --branch main --event push --commit "$BASE" --limit 1 \
-            --json databaseId --jq '.[0].databaseId // empty')" || run_id=
-          if [ -n "$run_id" ]; then
-            for _ in $(seq 1 60); do
-              state="$(gh run view "$run_id" --repo "$GITHUB_REPOSITORY" --json jobs \
-                --jq '[.jobs[] | select(.name == "Build")][0].status // "missing"')" || state=error
-              case "$state" in queued | in_progress | waiting | pending | requested) sleep 30 ;; *) break ;; esac
-            done
-          fi
-          if [ -n "$run_id" ] \
-            && gh run download "$run_id" --repo "$GITHUB_REPOSITORY" -n mlx-node -D packages/core/ \
-            && gh run download "$run_id" --repo "$GITHUB_REPOSITORY" -n mlx-metallib -D packages/core/; then
-            echo "Reused native artifacts from main run $run_id for $BASE (no rebuild)"
+          if gh run download "$RUN_ID" --repo "$GITHUB_REPOSITORY" -n mlx-node -D packages/core/ \
+            && gh run download "$RUN_ID" --repo "$GITHUB_REPOSITORY" -n mlx-metallib -D packages/core/; then
+            echo "Reused native artifacts from main run $RUN_ID (no rebuild)"
             echo "reused=true" >> "$GITHUB_OUTPUT"
           else
-            echo "No reusable main build for $BASE; building natively."
+            echo "Could not download main run $RUN_ID artifacts; building natively."
           fi
 
       - name: Setup Node.js
