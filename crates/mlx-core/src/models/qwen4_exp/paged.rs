@@ -4635,7 +4635,7 @@ impl Inner {
     /// intact paged direct store, uses pass-invariant token block keys (the
     /// target block keys must match a future prompt that contains the
     /// generated tokens). Ineligible loads keep the prompt-only reuse path.
-    fn metal_int8_decode_prefix_enabled(&self) -> bool {
+    pub(super) fn metal_int8_decode_prefix_enabled(&self) -> bool {
         self.metal_int8_decode_prefix_capable()
             && !self.exclusive_turn
             && self.decoder.media_digests.is_empty()
@@ -4938,12 +4938,32 @@ impl Inner {
             self.telemetry.sync(&self.prefix_states);
             return Ok(());
         }
-        let need =
-            super::memory::state_bytes(&self.decoder.config, depth as u64, grid as u64, false)
-                .saturating_add(lineage_bytes(depth, blocks));
-        let retiring_id = self.retirable_rolling_checkpoint(seq).map(|(id, _)| id);
+        let cell_bytes =
+            super::memory::state_bytes(&self.decoder.config, depth as u64, grid as u64, false);
+        let need = cell_bytes.saturating_add(lineage_bytes(depth, blocks));
+        let retirable = self.retirable_rolling_checkpoint(seq);
+        let retiring_id = retirable.map(|(id, _)| id);
+        let own_retired_for = |victims: &[EntryId]| -> u64 {
+            retirable
+                .filter(|(old_id, _)| !victims.contains(old_id))
+                .map_or(0, |(_, bytes)| bytes)
+        };
+        let metal_lazy_cell = self.metal_int8_decode_prefix_enabled();
         let (idle_victims, victims) =
-            match self.plan_state_room_with_live(seq, need, retiring_id, |_, _| true) {
+            match self.plan_state_room_with_live(seq, need, retiring_id, |victims, ram_freed| {
+                if metal_lazy_cell {
+                    // On Metal, `cell` is lazy and has not allocated GPU memory
+                    // yet; price both peak active need and steady-state net
+                    // growth before confirming it so late refusal drops `cell`
+                    // without submitting any GPU work.
+                    let total_freed = ram_freed.saturating_add(own_retired_for(victims));
+                    let host_net = need.saturating_sub(total_freed);
+                    let cell_net = cell_bytes.saturating_sub(total_freed);
+                    self.state_fits_live_for_store(need, host_net, cell_net)
+                } else {
+                    true
+                }
+            }) {
                 StateRoomPlan::Ready {
                     idle_victims,
                     victims,
@@ -4958,10 +4978,10 @@ impl Inner {
                     return Ok(());
                 }
             };
-        // `cell` is already allocated in `anonymous_active_memory()` (and
-        // preflighted before allocation); verify current live headroom without
-        // double-charging `need`.
-        if !self.state_fits_live_for_store(0, 0, 0) {
+        if !metal_lazy_cell && !self.state_fits_live_for_store(0, 0, 0) {
+            // On CUDA, `cell` is already allocated in `anonymous_active_memory()`
+            // (and preflighted before allocation); verify current live headroom
+            // without double-charging `need`.
             self.prefix_states.counters.refused_live += 1;
             return Ok(());
         }
@@ -5028,6 +5048,16 @@ impl Inner {
         }
         self.telemetry.sync(&self.prefix_states);
         Ok(())
+    }
+
+    #[cfg(any(test, feature = "test-hooks"))]
+    pub fn store_bf16_decode_checkpoint_checked_for_test(
+        &mut self,
+        seq: SeqId,
+        depth: usize,
+        cell: prefix_state::Cell,
+    ) -> Result<()> {
+        self.store_bf16_decode_checkpoint_checked(seq, depth, cell)
     }
 
     /// Store a pre-captured rolling decode `Cell` (Design B BF16 CUDA or the
@@ -5185,7 +5215,11 @@ impl Inner {
             return Ok(());
         }
         let grid = self.decoder.prefill_slice_size();
-        let Some(cell) = self.decoder.cell(grid)? else {
+        let Some(cell) = (if self.metal_int8_decode_prefix_enabled() {
+            self.decoder.cell_lazy(grid)?
+        } else {
+            self.decoder.cell(grid)?
+        }) else {
             return Ok(());
         };
         self.store_bf16_decode_checkpoint_checked(seq, depth, cell)

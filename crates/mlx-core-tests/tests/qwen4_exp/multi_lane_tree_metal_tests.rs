@@ -5271,13 +5271,21 @@ fn metal_int8_decode_prefix_greedy_ar_solo_and_lanes_capture_and_restore() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-/// Fault injection on partial-boundary Metal tree checkpoint extraction
-/// (`cell_from_metal_tree_prefix` -> `"qwen4::prefix::mtp_checkpoint"`):
-/// - Solo partial-boundary commit returns `Err`, aborts the open tree cleanly
-///   back to pre-wave length, and publishes no depth-32 checkpoint or blocks.
-/// - Multi-lane partial-boundary commit fails ONLY the faulted lane
-///   (`results[0].is_err()`), rolls back and quarantines it, and lets healthy
-///   peer lane 2 commit `Ok(())` and continue decoding with AR parity.
+/// Fault injection on partial-boundary Metal tree checkpoint confirmation:
+/// `cell_from_metal_tree_prefix` stays lazy (never invoking
+/// `"qwen4::prefix::mtp_checkpoint"`), so no GPU work is submitted until
+/// `store_bf16_decode_checkpoint_checked` -> `confirm_metal_decode_checkpoint_cell`
+/// runs per lane AFTER `eval_pending_tree_commit` succeeds:
+/// - Solo partial-boundary commit fails cleanly on both submission
+///   (`"qwen4::prefix::decode_checkpoint"`) and completion sync
+///   (`"qwen4::prefix::decode_checkpoint::sync"`), quarantines `seq 1`,
+///   publishes no depth-32 checkpoint or blocks, and invalidates live state on
+///   turn close.
+/// - Multi-lane partial-boundary commit lets `eval_pending_tree_commit` succeed
+///   for the wave, fails ONLY the faulted lane (`results[0].is_err()`) on both
+///   submission and completion sync faults, quarantines ONLY lane 1, publishes
+///   nothing, and lets healthy peer lane 2 commit `Ok(())` and continue
+///   decoding cleanly with AR parity.
 #[test]
 fn metal_int8_decode_prefix_partial_boundary_cell_fault_aborts_and_isolates() {
     use mlx_core::engine::hybrid_scheduler::ScheduledSoloTreeVerifyRequest;
@@ -5297,8 +5305,19 @@ fn metal_int8_decode_prefix_partial_boundary_cell_fault_aborts_and_isolates() {
     let gguf_path = dir.join("partial-boundary-fault.gguf");
     write_metal_tree_test_gguf(&gguf_path);
 
+    let fault_cases = [
+        (
+            "qwen4::prefix::decode_checkpoint",
+            "injected_partial_boundary_ckpt_submit_fault",
+        ),
+        (
+            "qwen4::prefix::decode_checkpoint::sync",
+            "injected_partial_boundary_ckpt_sync_fault",
+        ),
+    ];
+
     // Case 1: Solo partial-boundary commit (31 -> 33 crossing boundary 32).
-    {
+    for (fault_ctx, fault_msg) in fault_cases {
         let (mut inner, full_depth) = make_metal_tree_inner(&gguf_path, KvFormat::Int8, true);
         inner.scheduled_turn_opened(1);
         assert!(inner.begin_scheduled_speculation(1, 0).unwrap());
@@ -5341,36 +5360,34 @@ fn metal_int8_decode_prefix_partial_boundary_cell_fault_aborts_and_isolates() {
         let expected_chain =
             compute_paged_prefix_block_hashes(&expected_32, 32, 32, &[Vec::new()], 0).unwrap();
         let err = {
-            let _fail_cell = mlx_core::array::fail_native_call_at(
-                "qwen4::prefix::mtp_checkpoint",
-                "injected_solo_partial_boundary_ckpt_fault",
-            );
+            let _fail_cell = mlx_core::array::fail_native_call_at(fault_ctx, fault_msg);
             inner
                 .commit_scheduled_solo_verify_tree(1, &keep_nodes, true, &emitted)
-                .expect_err("solo partial-boundary cell capture fault must fail commit")
+                .expect_err("solo partial-boundary cell confirm fault must fail commit")
         };
         assert!(
-            err.reason
-                .contains("injected_solo_partial_boundary_ckpt_fault"),
-            "unexpected error: {err}"
+            err.reason.contains(fault_msg),
+            "unexpected error for {fault_ctx}: {err}"
         );
         assert!(
             inner.open_solo_tree_tokens_for_test(1).is_none(),
-            "faulted solo commit must consume and abort the open tree"
+            "faulted solo commit must consume the open tree ({fault_ctx})"
         );
-        assert_eq!(
-            inner.decoder.history.len(),
-            31,
-            "aborted solo partial-boundary commit must not advance history"
+        assert!(
+            inner.decoder.check_tree_commit_failed(1).is_err(),
+            "faulted solo partial-boundary commit must quarantine seq 1 ({fault_ctx})"
         );
-        assert_eq!(
-            inner.decoder.paged.as_ref().unwrap().request_tokens().len(),
-            31,
-            "aborted solo partial-boundary commit must roll back tree KV tokens"
+        assert!(
+            !inner.decoder.has_pending_tree_commit(),
+            "solo target tree commit must have already flushed cleanly before checkpoint fault ({fault_ctx})"
         );
         assert!(
             inner.prefix_states.store.entries().all(|e| e.depth() != 32),
-            "faulted solo partial-boundary commit must not publish depth-32 checkpoint"
+            "faulted solo partial-boundary commit must not publish depth-32 checkpoint ({fault_ctx})"
+        );
+        assert_eq!(
+            inner.prefix_states.counters.refused_register, 0,
+            "checkpoint confirm fault must not be swallowed into refused_register ({fault_ctx})"
         );
         assert_eq!(
             inner
@@ -5380,12 +5397,23 @@ fn metal_int8_decode_prefix_partial_boundary_cell_fault_aborts_and_isolates() {
                 .unwrap()
                 .prefix_cached_len(&expected_chain),
             0,
-            "faulted solo partial-boundary commit must register zero blocks"
+            "faulted solo partial-boundary commit must register zero blocks ({fault_ctx})"
+        );
+        inner.scheduled_turn_closed(1);
+        inner.finalize_paged_turn(true, 0);
+        let adapter = inner.decoder.paged.as_ref().unwrap();
+        assert!(
+            adapter.block_table_for(1).is_none() && !adapter.is_live_for_continue_for(1),
+            "turn close on quarantined solo seq 1 must invalidate and release live state ({fault_ctx})"
+        );
+        assert!(
+            inner.decoder.check_tree_commit_failed(1).is_ok(),
+            "turn close must clear quarantine marker on seq 1 ({fault_ctx})"
         );
     }
 
     // Case 2: Multi-lane partial-boundary commit (lane 1: 31 -> 33, lane 2: healthy peer).
-    {
+    for (fault_ctx, fault_msg) in fault_cases {
         let (mut inner, full_depth) = make_metal_tree_inner(&gguf_path, KvFormat::Int8, true);
         let vocab = inner.decoder.config.vocab_size;
         let prompts: [Vec<u32>; 2] = [
@@ -5474,39 +5502,45 @@ fn metal_int8_decode_prefix_partial_boundary_cell_fault_aborts_and_isolates() {
             },
         ];
         let results = {
-            let _fail_cell = mlx_core::array::fail_native_call_at(
-                "qwen4::prefix::mtp_checkpoint",
-                "injected_multi_lane_partial_boundary_ckpt_fault",
-            );
+            let _fail_cell = mlx_core::array::fail_native_call_at(fault_ctx, fault_msg);
             inner
                 .commit_scheduled_multi_lane_verify_tree(&commits)
-                .expect("multi-lane partial-boundary cell fault must isolate to lane 1")
+                .expect(
+                    "multi-lane partial-boundary cell confirm fault must not poison eval_pending_tree_commit",
+                )
         };
+        assert!(
+            !inner.decoder.has_pending_tree_commit(),
+            "eval_pending_tree_commit must succeed and drain the wave before per-lane checkpoint confirm ({fault_ctx})"
+        );
         assert_eq!(results.len(), 2);
         let err = results[0]
             .as_ref()
             .expect_err("faulted lane 1 must return Err on partial-boundary checkpoint fault");
         assert!(
-            err.reason
-                .contains("injected_multi_lane_partial_boundary_ckpt_fault"),
-            "unexpected error: {err}"
+            err.reason.contains(fault_msg),
+            "unexpected error for {fault_ctx}: {err}"
         );
         assert!(
             results[1].is_ok(),
-            "healthy peer lane 2 must commit Ok(()) despite lane 1 partial-boundary fault: {:?}",
+            "healthy peer lane 2 must commit Ok(()) despite lane 1 partial-boundary fault ({fault_ctx}): {:?}",
             results[1]
         );
         assert!(
             inner.decoder.check_tree_commit_failed(1).is_err(),
-            "faulted lane 1 must be quarantined"
+            "faulted lane 1 must be quarantined ({fault_ctx})"
         );
         assert!(
             inner.decoder.check_tree_commit_failed(2).is_ok(),
-            "healthy peer lane 2 must not be quarantined"
+            "healthy peer lane 2 must not be quarantined ({fault_ctx})"
         );
         assert!(
             inner.prefix_states.store.entries().all(|e| e.depth() != 32),
-            "faulted multi-lane partial-boundary commit must not publish depth-32 checkpoint"
+            "faulted multi-lane partial-boundary commit must not publish depth-32 checkpoint ({fault_ctx})"
+        );
+        assert_eq!(
+            inner.prefix_states.counters.refused_register, 0,
+            "checkpoint confirm fault must not be swallowed into refused_register ({fault_ctx})"
         );
         assert_eq!(
             inner
@@ -5516,7 +5550,7 @@ fn metal_int8_decode_prefix_partial_boundary_cell_fault_aborts_and_isolates() {
                 .unwrap()
                 .prefix_cached_len(&expected_chain),
             0,
-            "faulted multi-lane partial-boundary commit must register zero blocks"
+            "faulted multi-lane partial-boundary commit must register zero blocks ({fault_ctx})"
         );
 
         // Healthy peer lane 2 continues decoding cleanly with AR parity.
@@ -5535,7 +5569,7 @@ fn metal_int8_decode_prefix_partial_boundary_cell_fault_aborts_and_isolates() {
         );
         assert_eq!(
             outs[1].tree.emitted_tokens, want2,
-            "healthy peer lane 2 emitted tokens must match sequential AR"
+            "healthy peer lane 2 emitted tokens must match sequential AR ({fault_ctx})"
         );
         inner.activate_paged_seq(2).unwrap();
         let got_probe2 = f32_vec(&inner.decoder.step(probe2).unwrap());
@@ -5546,15 +5580,21 @@ fn metal_int8_decode_prefix_partial_boundary_cell_fault_aborts_and_isolates() {
             .fold(0.0f32, f32::max);
         assert!(
             diff2 < 5e-2,
-            "healthy peer lane 2 post-commit AR probe parity diff={diff2}"
+            "healthy peer lane 2 post-commit AR probe parity diff={diff2} ({fault_ctx})"
         );
 
-        // Faulted lane 1 was rolled back to its pre-wave KV/history length.
+        // Closing quarantined lane 1 invalidates and releases only lane 1.
         inner.activate_paged_seq(1).unwrap();
-        assert_eq!(inner.decoder.history.len(), 31);
-        assert_eq!(
-            inner.decoder.paged.as_ref().unwrap().request_tokens().len(),
-            31
+        inner.scheduled_turn_closed(1);
+        inner.finalize_paged_turn(true, 0);
+        let adapter = inner.decoder.paged.as_ref().unwrap();
+        assert!(
+            adapter.block_table_for(1).is_none() && !adapter.is_live_for_continue_for(1),
+            "turn close on quarantined lane 1 must invalidate and release only lane 1 ({fault_ctx})"
+        );
+        assert!(
+            adapter.block_table_for(2).is_some(),
+            "closing quarantined lane 1 must preserve healthy peer lane 2 ({fault_ctx})"
         );
     }
 
@@ -5831,6 +5871,415 @@ fn metal_int8_decode_prefix_greedy_ar_ckpt_fault_fails_step() {
         assert!(
             adapter.block_table_for(1).is_none() && adapter.block_table_for(2).is_none(),
             "2-lane greedy AR batch forward fault must release both lanes cleanly"
+        );
+    }
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Turn-close late-refusal regression on Metal INT8 decode checkpoints:
+/// 1. When `cell_lazy` builds a checkpoint on Metal and
+///    `store_bf16_decode_checkpoint_checked` refuses due to late room or live
+///    host-memory pressure, ZERO Metal GPU work is submitted
+///    (`"qwen4::prefix_cell::quantize"`, `"qwen4::prefix::decode_checkpoint"`,
+///    `"qwen4::prefix::decode_checkpoint::sync"`, and any native eval/sync
+///    never fire), no checkpoint or KV block is published, and the live row
+///    remains healthy and parks warm on turn close.
+/// 2. When admission succeeds on turn close and
+///    `"qwen4::prefix::decode_checkpoint::sync"` faults, `finalize_paged_turn`
+///    invalidates and releases the live row instead of parking it warm.
+#[test]
+fn metal_int8_decode_prefix_turn_close_late_refusal_submits_zero_gpu_work() {
+    use mlx_core::models::qwen3_5::gdn_checkpoint_store::compute_paged_prefix_block_hashes;
+
+    if !mlx_core::accelerator::host_has_metal()
+        || !mlx_core::engine::persistence::compiled_forward_backend_available()
+    {
+        return;
+    }
+    let _host = memory::scoped_fixture_host();
+    let dir = std::env::temp_dir().join(format!(
+        "mlx-qwen4-turn-close-late-refusal-{}",
+        uuid::Uuid::new_v4()
+    ));
+    std::fs::create_dir_all(&dir).unwrap();
+    let gguf_path = dir.join("turn-close-late-refusal.gguf");
+    write_metal_tree_test_gguf(&gguf_path);
+
+    let gpu_contexts = [
+        "qwen4::prefix_cell::quantize",
+        "qwen4::prefix::decode_checkpoint",
+        "qwen4::prefix::decode_checkpoint::sync",
+    ];
+
+    // Case 1: Late room and late live-memory refusal submit ZERO Metal GPU work,
+    // publish nothing, and leave the live row healthy through turn close.
+    {
+        let (mut inner, _) = make_metal_tree_inner(&gguf_path, KvFormat::Int8, true);
+        let vocab = inner.decoder.config.vocab_size;
+        let prompt: Vec<u32> = (0..31).map(|i| ((i * 5 + 7) % vocab) as u32).collect();
+        inner.scheduled_turn_opened(1);
+        inner.activate_paged_seq(1).unwrap();
+        let prefix = inner.prime_prefix_state(&prompt, true, 32, &[], 0).unwrap();
+        let logits = f32_vec(
+            &inner
+                .paged_prefill(&prompt, &prefix, Stream::default(DeviceType::Gpu))
+                .unwrap(),
+        );
+        let anchor = argmax_u32(&logits);
+        let _ = f32_vec(&inner.decoder.step(anchor).unwrap());
+        assert_eq!(inner.decoder.history.len(), 32);
+        assert!(inner.preflight_bf16_decode_checkpoint(1, 32));
+        let grid = inner.decoder.prefill_slice_size();
+        let expected_32 = [prompt.as_slice(), &[anchor]].concat();
+        let expected_chain =
+            compute_paged_prefix_block_hashes(&expected_32, 32, 32, &[Vec::new()], 0).unwrap();
+
+        // 1a. Late room refusal after `cell_lazy` builds the checkpoint graph.
+        for ctx in gpu_contexts {
+            let before_room = inner.prefix_states.counters.refused_room;
+            let _no_gpu = mlx_core::array::fail_native_call_at(
+                ctx,
+                "late_room_refusal_must_not_submit_gpu_work",
+            );
+            let cell = inner
+                .decoder
+                .cell_lazy_for_test(grid)
+                .unwrap()
+                .expect("lazy depth-32 cell must build without flushing");
+            inner.prefix_states.room_override = Some(0);
+            inner
+                .store_bf16_decode_checkpoint_checked_for_test(1, 32, cell)
+                .expect("late room refusal must drop lazy cell without submitting GPU work");
+            inner.prefix_states.room_override = None;
+            assert!(
+                inner.prefix_states.counters.refused_room > before_room,
+                "late room refusal must increment refused_room ({ctx})"
+            );
+        }
+        {
+            let before_room = inner.prefix_states.counters.refused_room;
+            let _no_any_gpu =
+                mlx_core::array::fail_next_native_call("late_room_refusal_must_not_call_mlx_gpu");
+            let cell = inner
+                .decoder
+                .cell_lazy_for_test(grid)
+                .unwrap()
+                .expect("lazy depth-32 cell must build with zero native eval/sync");
+            inner.prefix_states.room_override = Some(0);
+            inner
+                .store_bf16_decode_checkpoint_checked_for_test(1, 32, cell)
+                .expect("late room refusal must drop lazy cell with zero native eval/sync");
+            inner.prefix_states.room_override = None;
+            assert!(inner.prefix_states.counters.refused_room > before_room);
+        }
+
+        // 1b. Late live host-memory refusal after `cell_lazy` builds the graph.
+        let tight_host = memory::HostMemory {
+            physical: 64 << 30,
+            free: 0,
+            file: 0,
+            ..memory::HostMemory::default()
+        };
+        for ctx in gpu_contexts {
+            let before_live = inner.prefix_states.counters.refused_live;
+            let _no_gpu = mlx_core::array::fail_native_call_at(
+                ctx,
+                "late_live_refusal_must_not_submit_gpu_work",
+            );
+            let cell = inner
+                .decoder
+                .cell_lazy_for_test(grid)
+                .unwrap()
+                .expect("lazy depth-32 cell must build without flushing");
+            {
+                let _tight = memory::scoped_test_host(tight_host);
+                inner
+                    .store_bf16_decode_checkpoint_checked_for_test(1, 32, cell)
+                    .expect("late live refusal must drop lazy cell without submitting GPU work");
+            }
+            assert!(
+                inner.prefix_states.counters.refused_live > before_live,
+                "late live refusal must increment refused_live ({ctx})"
+            );
+        }
+        {
+            let before_live = inner.prefix_states.counters.refused_live;
+            let _no_any_gpu =
+                mlx_core::array::fail_next_native_call("late_live_refusal_must_not_call_mlx_gpu");
+            let cell = inner
+                .decoder
+                .cell_lazy_for_test(grid)
+                .unwrap()
+                .expect("lazy depth-32 cell must build with zero native eval/sync");
+            {
+                let _tight = memory::scoped_test_host(tight_host);
+                inner
+                    .store_bf16_decode_checkpoint_checked_for_test(1, 32, cell)
+                    .expect("late live refusal must drop lazy cell with zero native eval/sync");
+            }
+            assert!(inner.prefix_states.counters.refused_live > before_live);
+        }
+
+        assert!(
+            inner.prefix_states.store.entries().all(|e| e.depth() != 32),
+            "late room/live refusals must publish no depth-32 checkpoint"
+        );
+        assert_eq!(
+            inner
+                .decoder
+                .paged
+                .as_ref()
+                .unwrap()
+                .prefix_cached_len(&expected_chain),
+            0,
+            "late room/live refusals must register zero blocks"
+        );
+        assert!(
+            inner.decoder.check_tree_commit_failed(1).is_ok(),
+            "late room/live refusals must not quarantine healthy seq 1"
+        );
+
+        // Turn close under tight live pressure submits zero GPU work and parks
+        // the live row warm and healthy.
+        {
+            let _tight = memory::scoped_test_host(tight_host);
+            let _no_any_gpu = mlx_core::array::fail_next_native_call(
+                "turn_close_refusal_must_not_submit_gpu_work",
+            );
+            inner.scheduled_turn_closed(1);
+            inner.finalize_paged_turn(true, 0);
+        }
+        let adapter = inner.decoder.paged.as_ref().unwrap();
+        assert!(
+            adapter.block_table_for(1).is_some() && adapter.is_live_for_continue_for(1),
+            "turn close after late refusal must keep the healthy live row parked warm"
+        );
+        assert_eq!(inner.decoder.history.len(), 32);
+        assert!(inner.decoder.check_tree_commit_failed(1).is_ok());
+        assert!(inner.prefix_states.store.entries().all(|e| e.depth() != 32));
+        let next_logits = f32_vec(&inner.decoder.step((anchor + 1) % vocab as u32).unwrap());
+        assert!(
+            next_logits.iter().all(|v| v.is_finite()),
+            "healthy live row must continue decoding cleanly after late refusal"
+        );
+    }
+
+    // Case 2: When admission succeeds on turn close and
+    // `"qwen4::prefix::decode_checkpoint::sync"` faults, `finalize_paged_turn`
+    // invalidates and releases the live row.
+    {
+        let (mut inner, _) = make_metal_tree_inner(&gguf_path, KvFormat::Int8, true);
+        let vocab = inner.decoder.config.vocab_size;
+        let prompt: Vec<u32> = (0..31).map(|i| ((i * 5 + 7) % vocab) as u32).collect();
+        inner.scheduled_turn_opened(1);
+        inner.activate_paged_seq(1).unwrap();
+        let prefix = inner.prime_prefix_state(&prompt, true, 32, &[], 0).unwrap();
+        let logits = f32_vec(
+            &inner
+                .paged_prefill(&prompt, &prefix, Stream::default(DeviceType::Gpu))
+                .unwrap(),
+        );
+        let anchor = argmax_u32(&logits);
+        let _ = f32_vec(&inner.decoder.step(anchor).unwrap());
+        assert_eq!(inner.decoder.history.len(), 32);
+        {
+            let _fail_sync = mlx_core::array::fail_native_call_at(
+                "qwen4::prefix::decode_checkpoint::sync",
+                "injected_turn_close_admitted_sync_fault",
+            );
+            inner.scheduled_turn_closed(1);
+            inner.finalize_paged_turn(true, 0);
+        }
+        let adapter = inner.decoder.paged.as_ref().unwrap();
+        assert!(
+            adapter.block_table_for(1).is_none() && !adapter.is_live_for_continue_for(1),
+            "admitted turn-close checkpoint sync fault must invalidate and release live row"
+        );
+        assert!(inner.decoder.history.is_empty());
+        assert!(inner.decoder.check_tree_commit_failed(1).is_ok());
+        assert!(inner.prefix_states.store.entries().all(|e| e.depth() != 32));
+    }
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Fault injection on `commit_mtp` linear-verify Metal decode checkpoints:
+/// In a 2-lane `verify_mtp` + `commit_mtp` wave where lane 1 crosses a 32-token
+/// boundary (both partial boundary `30 -> 33` and exact boundary `30 -> 32`), a
+/// checkpoint GPU confirmation fault at `"qwen4::prefix::decode_checkpoint::sync"`
+/// (or submission fault at `"qwen4::prefix::decode_checkpoint"`) must return
+/// `Err` for ONLY lane 1, quarantine ONLY lane 1, publish no depth-32 checkpoint
+/// or KV blocks, and return `Ok(())` for healthy peer lane 2 so lane 2 continues
+/// decoding cleanly.
+#[test]
+fn metal_int8_decode_prefix_commit_mtp_ckpt_sync_fault_isolates_lane() {
+    use mlx_core::engine::hybrid_scheduler::{ScheduledVerifyCommit, ScheduledVerifyRow};
+    use mlx_core::models::qwen3_5::gdn_checkpoint_store::compute_paged_prefix_block_hashes;
+
+    if !mlx_core::accelerator::host_has_metal()
+        || !mlx_core::engine::persistence::compiled_forward_backend_available()
+    {
+        return;
+    }
+    let _host = memory::scoped_fixture_host();
+    let dir = std::env::temp_dir().join(format!(
+        "mlx-qwen4-commit-mtp-ckpt-fault-{}",
+        uuid::Uuid::new_v4()
+    ));
+    std::fs::create_dir_all(&dir).unwrap();
+    let gguf_path = dir.join("commit-mtp-ckpt-fault.gguf");
+    write_metal_tree_test_gguf(&gguf_path);
+
+    let cases = [
+        (
+            "partial_submit",
+            3usize,
+            "qwen4::prefix::decode_checkpoint",
+            "injected_commit_mtp_partial_submit_fault",
+        ),
+        (
+            "partial_sync",
+            3usize,
+            "qwen4::prefix::decode_checkpoint::sync",
+            "injected_commit_mtp_partial_sync_fault",
+        ),
+        (
+            "exact_sync",
+            2usize,
+            "qwen4::prefix::decode_checkpoint::sync",
+            "injected_commit_mtp_exact_sync_fault",
+        ),
+    ];
+
+    for (label, lane1_keep, fault_ctx, fault_msg) in cases {
+        let (mut inner, _) = make_metal_tree_inner(&gguf_path, KvFormat::Int8, true);
+        let vocab = inner.decoder.config.vocab_size;
+        let prompts: [Vec<u32>; 2] = [
+            (0..30).map(|i| ((i * 7 + 5) % vocab) as u32).collect(),
+            (0..5).map(|i| ((i * 11 + 3) % vocab) as u32).collect(),
+        ];
+        let mut anchors = Vec::with_capacity(2);
+        for (idx, prompt) in prompts.iter().enumerate() {
+            let seq = (idx + 1) as u32;
+            inner.scheduled_turn_opened(seq);
+            inner.activate_paged_seq(seq).unwrap();
+            let prefix = inner.prime_prefix_state(prompt, true, 32, &[], 0).unwrap();
+            let logits = f32_vec(
+                &inner
+                    .paged_prefill(prompt, &prefix, Stream::default(DeviceType::Gpu))
+                    .unwrap(),
+            );
+            anchors.push(argmax_u32(&logits));
+        }
+        let lane1_tokens = vec![
+            anchors[0],
+            (anchors[0] + 1) % vocab as u32,
+            (anchors[0] + 2) % vocab as u32,
+        ];
+        let lane2_tokens = vec![
+            anchors[1],
+            (anchors[1] + 1) % vocab as u32,
+            (anchors[1] + 2) % vocab as u32,
+        ];
+        let verify_logits = inner
+            .verify_mtp(&[
+                ScheduledVerifyRow {
+                    seq_id: 1,
+                    first_position: prompts[0].len() as u32,
+                    tokens: lane1_tokens.clone(),
+                    speculative: true,
+                },
+                ScheduledVerifyRow {
+                    seq_id: 2,
+                    first_position: prompts[1].len() as u32,
+                    tokens: lane2_tokens.clone(),
+                    speculative: true,
+                },
+            ])
+            .unwrap();
+        let _ = f32_vec(&verify_logits);
+
+        let expected_32 = [prompts[0].as_slice(), &lane1_tokens[..2]].concat();
+        let expected_chain =
+            compute_paged_prefix_block_hashes(&expected_32, 32, 32, &[Vec::new()], 0).unwrap();
+
+        let results = {
+            let _fail = mlx_core::array::fail_native_call_at(fault_ctx, fault_msg);
+            inner
+                .commit_mtp(&[
+                    ScheduledVerifyCommit {
+                        seq_id: 1,
+                        keep: lane1_keep,
+                    },
+                    ScheduledVerifyCommit { seq_id: 2, keep: 2 },
+                ])
+                .expect("2-lane commit_mtp must isolate checkpoint fault to lane 1")
+        };
+        assert_eq!(results.len(), 2, "case {label}");
+        let err = results[0]
+            .as_ref()
+            .expect_err("faulted lane 1 must return Err from commit_mtp");
+        assert!(
+            err.reason.contains(fault_msg),
+            "case {label} unexpected error: {err}"
+        );
+        assert!(
+            results[1].is_ok(),
+            "case {label} healthy peer lane 2 must return Ok(()): {:?}",
+            results[1]
+        );
+        assert!(
+            inner.decoder.check_tree_commit_failed(1).is_err(),
+            "case {label} faulted lane 1 must be quarantined"
+        );
+        assert!(
+            inner.decoder.check_tree_commit_failed(2).is_ok(),
+            "case {label} healthy peer lane 2 must not be quarantined"
+        );
+        assert!(
+            inner.prefix_states.store.entries().all(|e| e.depth() != 32),
+            "case {label} faulted lane 1 must not publish a depth-32 checkpoint"
+        );
+        assert_eq!(
+            inner.prefix_states.counters.refused_register, 0,
+            "case {label} checkpoint fault must not be swallowed into refused_register"
+        );
+        assert_eq!(
+            inner
+                .decoder
+                .paged
+                .as_ref()
+                .unwrap()
+                .prefix_cached_len(&expected_chain),
+            0,
+            "case {label} faulted lane 1 must register zero KV blocks"
+        );
+
+        // Healthy peer lane 2 committed cleanly and continues decoding with AR parity.
+        inner.activate_paged_seq(2).unwrap();
+        assert_eq!(inner.decoder.history.len(), 7, "case {label}");
+        assert_eq!(
+            inner.decoder.paged.as_ref().unwrap().request_tokens().len(),
+            7,
+            "case {label}"
+        );
+        let probe2 = (anchors[1] + 3) % vocab as u32;
+        let got_probe2 = f32_vec(&inner.decoder.step(probe2).unwrap());
+        let mut ref_inner = make_metal_tree_inner(&gguf_path, KvFormat::Int8, false).0;
+        ref_inner.scheduled_turn_opened(2);
+        let _ = prefill_seq(&mut ref_inner, 2, &prompts[1]);
+        let _ = f32_vec(&ref_inner.decoder.step(lane2_tokens[0]).unwrap());
+        let _ = f32_vec(&ref_inner.decoder.step(lane2_tokens[1]).unwrap());
+        let want_probe2 = f32_vec(&ref_inner.decoder.step(probe2).unwrap());
+        let diff2 = got_probe2
+            .iter()
+            .zip(want_probe2.iter())
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0f32, f32::max);
+        assert!(
+            diff2 < 5e-2,
+            "case {label} healthy peer lane 2 post-commit AR probe parity diff={diff2}"
         );
     }
 

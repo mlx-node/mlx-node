@@ -1416,12 +1416,14 @@ pub fn gdn_verify_batch_config_eligible(c: &Config) -> bool {
 impl Decoder {
     /// Capture a standalone `prefix_state::Cell` from a [`PreparedTicketCommit`]
     /// at a 32-token boundary strictly inside a committed verify wave WITHOUT
-    /// mutating `self.caches`. Used by Design B rolling decode checkpoints when
-    /// multi-row `commit_mtp` jumps across a 32-token block boundary.
-    pub(in super::super) fn cell_from_prepared_commit(
+    /// mutating `self.caches`. When `flush` is `false`, keeps the cell lazy so
+    /// Metal callers submit no GPU command buffer until post-target-commit
+    /// admission confirms the cell.
+    pub(in super::super) fn cell_from_prepared_commit_with_flush(
         &self,
         prepared: PreparedTicketCommit,
         grid: usize,
+        flush: bool,
     ) -> Result<Option<super::super::prefix_state::Cell>> {
         use super::super::prefix_state::{BLOCK_ROWS, Cell, LayerCell, RecurrentCell};
         let boundary = prepared.base_history_len + prepared.accepted_tokens.len();
@@ -1545,15 +1547,35 @@ impl Decoder {
             media_prompt_len: 0,
             media_splits_image: false,
         };
-        let refs: Vec<&MxArray> = cell.arrays().collect();
-        if !refs.is_empty() {
-            if super::super::cuda_qwen4_fast_enabled() {
-                MxArray::async_eval_arrays_with_context(&refs, "qwen4::prefix::mtp_checkpoint")?;
-            } else {
-                MxArray::flush_graph_barrier_with_context(&refs, "qwen4::prefix::mtp_checkpoint")?;
+        if flush {
+            let refs: Vec<&MxArray> = cell.arrays().collect();
+            if !refs.is_empty() {
+                if super::super::cuda_qwen4_fast_enabled() {
+                    MxArray::async_eval_arrays_with_context(
+                        &refs,
+                        "qwen4::prefix::mtp_checkpoint",
+                    )?;
+                } else {
+                    MxArray::flush_graph_barrier_with_context(
+                        &refs,
+                        "qwen4::prefix::mtp_checkpoint",
+                    )?;
+                }
             }
         }
         Ok(Some(cell))
+    }
+
+    /// Capture a standalone `prefix_state::Cell` from a [`PreparedTicketCommit`]
+    /// at a 32-token boundary strictly inside a committed verify wave WITHOUT
+    /// mutating `self.caches`. Used by Design B rolling decode checkpoints when
+    /// multi-row `commit_mtp` jumps across a 32-token block boundary.
+    pub(in super::super) fn cell_from_prepared_commit(
+        &self,
+        prepared: PreparedTicketCommit,
+        grid: usize,
+    ) -> Result<Option<super::super::prefix_state::Cell>> {
+        self.cell_from_prepared_commit_with_flush(prepared, grid, true)
     }
 
     /// Capture a standalone `prefix_state::Cell` at a 32-token boundary inside
@@ -1562,8 +1584,10 @@ impl Decoder {
     /// Metal solo and multi-lane tree tickets carry the same per-layer PLE/GDN
     /// speculative tapes as `VerifyLaneTicket`, but their accepted path can be
     /// a non-contiguous list of tree nodes. Rebuild only layers up to the
-    /// boundary's accepted prefix and reuse [`Self::cell_from_prepared_commit`]
-    /// (including its Metal `gdn_replay_settle` path) to materialize the cell.
+    /// boundary's accepted prefix and reuse
+    /// [`Self::cell_from_prepared_commit_with_flush`] with `flush = false`
+    /// (including its Metal `gdn_replay_settle` path) so no GPU command buffer
+    /// is submitted before post-target-commit admission confirms the cell.
     pub(in super::super) fn cell_from_metal_tree_prefix(
         &self,
         base_history_len: usize,
@@ -1718,7 +1742,7 @@ impl Decoder {
             gdn,
             qsa,
         };
-        self.cell_from_prepared_commit(prepared, grid)
+        self.cell_from_prepared_commit_with_flush(prepared, grid, false)
     }
 
     /// Lazily fold any pending Metal deferred GDN updates into

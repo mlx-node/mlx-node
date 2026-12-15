@@ -3552,6 +3552,7 @@ impl Inner {
                 // Phase 2: fallible staging (+ non-direct frontier evaluation)
                 // BEFORE mutating `self.decoder`, rolling back paged KV, or
                 // removing `pending` from `self.mtp.pending`.
+                let metal_int8_ckpt = self.metal_int8_decode_prefix_enabled();
                 let mut boundary_capture: Option<(usize, super::prefix_state::Cell)> = None;
                 let boundary_plan: Option<(usize, usize)> =
                     if row.keep > 0 && self.decode_checkpoint_enabled() {
@@ -3577,6 +3578,7 @@ impl Inner {
                 let boundary_allowed = boundary_plan.filter(|&(boundary, _)| {
                     self.preflight_bf16_decode_checkpoint(row.seq_id, boundary)
                 });
+                let mut phase2_boundary_err: Option<Error> = None;
                 let prepared_ticket = match &self
                     .mtp
                     .pending
@@ -3588,7 +3590,27 @@ impl Inner {
                     PendingTarget::Ticket(ticket) => {
                         if let Some((boundary, keep_b)) = boundary_allowed {
                             let grid = self.decoder.prefill_slice_size();
-                            if let Ok(prep_b) = ticket.prepare_commit(
+                            if metal_int8_ckpt {
+                                match ticket
+                                    .prepare_commit(
+                                        &self.decoder.caches,
+                                        keep_b,
+                                        &self.decoder.config,
+                                    )
+                                    .and_then(|prep_b| {
+                                        self.decoder.cell_from_prepared_commit_with_flush(
+                                            prep_b, grid, false,
+                                        )
+                                    }) {
+                                    Ok(Some(cell)) => {
+                                        boundary_capture = Some((boundary, cell));
+                                    }
+                                    Ok(None) => {}
+                                    Err(err) => {
+                                        phase2_boundary_err = Some(err);
+                                    }
+                                }
+                            } else if let Ok(prep_b) = ticket.prepare_commit(
                                 &self.decoder.caches,
                                 keep_b,
                                 &self.decoder.config,
@@ -3599,34 +3621,51 @@ impl Inner {
                                 boundary_capture = Some((boundary, cell));
                             }
                         }
-                        let prepared = ticket.prepare_commit(
-                            &self.decoder.caches,
-                            row.keep,
-                            &self.decoder.config,
-                        )?;
-                        // Non-direct/partial stores evaluate their frontier eagerly
-                        // during verify; materialize the tiny rebuilt `ple_conv` /
-                        // `index_tail` slices here BEFORE mutating state or rolling
-                        // back KV. Direct-mode Metal keeps them lazy (zero extra syncs!).
-                        if !direct_identity_ready {
-                            let lazy_frontier: Vec<&MxArray> = prepared
-                                .arrays()
-                                .into_iter()
-                                .chain(self.decoder.caches.iter().flat_map(|c| c.arrays()))
-                                .filter(|a| !unsafe {
-                                    mlx_sys::mlx_array_is_available(a.as_raw_ptr())
-                                })
-                                .collect();
-                            if !lazy_frontier.is_empty() {
-                                MxArray::eval_arrays_with_context(
-                                    &lazy_frontier,
-                                    "qwen4::mtp::commit_frontier",
-                                )?;
+                        if phase2_boundary_err.is_some() {
+                            None
+                        } else {
+                            let prepared = ticket.prepare_commit(
+                                &self.decoder.caches,
+                                row.keep,
+                                &self.decoder.config,
+                            )?;
+                            // Non-direct/partial stores evaluate their frontier eagerly
+                            // during verify; materialize the tiny rebuilt `ple_conv` /
+                            // `index_tail` slices here BEFORE mutating state or rolling
+                            // back KV. Direct-mode Metal keeps them lazy (zero extra syncs!).
+                            if !direct_identity_ready {
+                                let lazy_frontier: Vec<&MxArray> = prepared
+                                    .arrays()
+                                    .into_iter()
+                                    .chain(self.decoder.caches.iter().flat_map(|c| c.arrays()))
+                                    .filter(|a| !unsafe {
+                                        mlx_sys::mlx_array_is_available(a.as_raw_ptr())
+                                    })
+                                    .collect();
+                                if !lazy_frontier.is_empty() {
+                                    MxArray::eval_arrays_with_context(
+                                        &lazy_frontier,
+                                        "qwen4::mtp::commit_frontier",
+                                    )?;
+                                }
                             }
+                            Some(prepared)
                         }
-                        Some(prepared)
                     }
                 };
+                if let Some(err) = phase2_boundary_err {
+                    if let Some(adapter) = self.decoder.paged.as_mut() {
+                        let _ = adapter.rollback_last_tokens(tokens_len as u32);
+                    }
+                    self.mtp.remove_pending(row.seq_id);
+                    if gdn_in_place_mutated {
+                        self.decoder.clear_active_gdn_caches();
+                        self.decoder
+                            .mark_tree_commit_failed(row.seq_id, err.reason.clone());
+                    }
+                    self.sync_saved_history_from_decoder();
+                    return Err(err);
+                }
 
                 // Phase 3: roll back rejected paged KV tokens BEFORE removing
                 // `pending` or mutating `self.decoder`.
@@ -3664,15 +3703,50 @@ impl Inner {
                 };
                 self.sync_saved_history_from_decoder();
                 if let Some((boundary, cell)) = boundary_capture {
-                    self.store_bf16_decode_checkpoint(row.seq_id, boundary, cell);
-                    any_checkpoint_queued = true;
+                    if metal_int8_ckpt {
+                        let before_cp = self
+                            .prefix_states
+                            .decode_tracks
+                            .get(&row.seq_id)
+                            .and_then(|t| t.checkpoint);
+                        if let Err(err) =
+                            self.store_bf16_decode_checkpoint_checked(row.seq_id, boundary, cell)
+                        {
+                            crate::array::synchronize();
+                            self.decoder
+                                .mark_tree_commit_failed(row.seq_id, err.reason.clone());
+                            return Err(err);
+                        }
+                        let after_cp = self
+                            .prefix_states
+                            .decode_tracks
+                            .get(&row.seq_id)
+                            .and_then(|t| t.checkpoint);
+                        if after_cp != before_cp {
+                            any_checkpoint_queued = true;
+                        }
+                    } else {
+                        self.store_bf16_decode_checkpoint(row.seq_id, boundary, cell);
+                        any_checkpoint_queued = true;
+                    }
                 } else {
                     let before_cp = self
                         .prefix_states
                         .decode_tracks
                         .get(&row.seq_id)
                         .and_then(|t| t.checkpoint);
-                    self.maybe_capture_bf16_decode_checkpoint(row.seq_id);
+                    if metal_int8_ckpt {
+                        if let Err(err) =
+                            self.maybe_capture_bf16_decode_checkpoint_checked(row.seq_id)
+                        {
+                            crate::array::synchronize();
+                            self.decoder
+                                .mark_tree_commit_failed(row.seq_id, err.reason.clone());
+                            return Err(err);
+                        }
+                    } else {
+                        self.maybe_capture_bf16_decode_checkpoint(row.seq_id);
+                    }
                     let after_cp = self
                         .prefix_states
                         .decode_tracks

@@ -1614,7 +1614,8 @@ impl Decoder {
         !self.positions.is_empty() || self.rope_delta != 0
     }
 
-    pub(super) fn cell_from_caches(
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn cell_from_caches_with_flush(
         caches: &[LayerCache],
         grid: usize,
         is_media: bool,
@@ -1622,6 +1623,7 @@ impl Decoder {
         media_digests: Vec<super::media::MediaDigest>,
         media_prompt_len: usize,
         media_splits_image: bool,
+        flush: bool,
     ) -> Result<Option<super::prefix_state::Cell>> {
         let fp32_opt_out = prefix_state_fp32_enabled();
         let copy = |array: &Option<MxArray>| array.as_ref().map(MxArray::deep_copy).transpose();
@@ -1673,20 +1675,63 @@ impl Decoder {
             media_prompt_len,
             media_splits_image,
         };
-        let arrays: Vec<&MxArray> = cell.arrays().collect();
-        if !arrays.is_empty() {
-            // Schedule quantize + independent copies asynchronously on the
-            // active GPU stream (Metal) before the next chunk runs, severing
-            // the lazy graph without blocking the CPU or draining the GPU.
-            // Disk serialization (`to_int8`/`to_uint16_native`/`to_float32`)
-            // and off-Metal fallback synchronize when needed.
-            if super::cuda_qwen4_fast_enabled() {
-                MxArray::async_eval_arrays_with_context(&arrays, "qwen4::prefix_cell::quantize")?;
-            } else {
-                MxArray::flush_graph_barrier_with_context(&arrays, "qwen4::prefix_cell::quantize")?;
+        if flush {
+            let arrays: Vec<&MxArray> = cell.arrays().collect();
+            if !arrays.is_empty() {
+                // Schedule quantize + independent copies asynchronously on the
+                // active GPU stream (Metal) before the next chunk runs, severing
+                // the lazy graph without blocking the CPU or draining the GPU.
+                // Disk serialization (`to_int8`/`to_uint16_native`/`to_float32`)
+                // and off-Metal fallback synchronize when needed.
+                if super::cuda_qwen4_fast_enabled() {
+                    MxArray::async_eval_arrays_with_context(
+                        &arrays,
+                        "qwen4::prefix_cell::quantize",
+                    )?;
+                } else {
+                    MxArray::flush_graph_barrier_with_context(
+                        &arrays,
+                        "qwen4::prefix_cell::quantize",
+                    )?;
+                }
             }
         }
         Ok(Some(cell))
+    }
+
+    pub(super) fn cell_from_caches(
+        caches: &[LayerCache],
+        grid: usize,
+        is_media: bool,
+        rope_delta: i64,
+        media_digests: Vec<super::media::MediaDigest>,
+        media_prompt_len: usize,
+        media_splits_image: bool,
+    ) -> Result<Option<super::prefix_state::Cell>> {
+        Self::cell_from_caches_with_flush(
+            caches,
+            grid,
+            is_media,
+            rope_delta,
+            media_digests,
+            media_prompt_len,
+            media_splits_image,
+            true,
+        )
+    }
+
+    fn cell_with_flush(
+        &mut self,
+        grid: usize,
+        flush: bool,
+    ) -> Result<Option<super::prefix_state::Cell>> {
+        if self.paged.is_none() || self.has_media_rope() || !self.media_digests.is_empty() {
+            return Ok(None);
+        }
+        self.flush_pending_tree_commit("qwen4::decoder::cell")?;
+        self.settle_cuda_pending_gdn()?;
+        self.settle_metal_pending_gdn()?;
+        Self::cell_from_caches_with_flush(&self.caches, grid, false, 0, Vec::new(), 0, false, flush)
     }
 
     /// The cell outside the pool at this row for a text sequence, in storage
@@ -1694,13 +1739,18 @@ impl Decoder {
     /// cache holds rows the pool does not (no pages, media M-RoPE, draft
     /// history).
     pub fn cell(&mut self, grid: usize) -> Result<Option<super::prefix_state::Cell>> {
-        if self.paged.is_none() || self.has_media_rope() || !self.media_digests.is_empty() {
-            return Ok(None);
-        }
-        self.flush_pending_tree_commit("qwen4::decoder::cell")?;
-        self.settle_cuda_pending_gdn()?;
-        self.settle_metal_pending_gdn()?;
-        Self::cell_from_caches(&self.caches, grid, false, 0, Vec::new(), 0, false)
+        self.cell_with_flush(grid, true)
+    }
+
+    /// Lazy variant of [`Self::cell`] that builds the checkpoint graph without
+    /// submitting GPU work until admission confirms the cell.
+    pub(super) fn cell_lazy(&mut self, grid: usize) -> Result<Option<super::prefix_state::Cell>> {
+        self.cell_with_flush(grid, false)
+    }
+
+    #[cfg(any(test, feature = "test-hooks"))]
+    pub fn cell_lazy_for_test(&mut self, grid: usize) -> Result<Option<super::prefix_state::Cell>> {
+        self.cell_lazy(grid)
     }
 
     /// Snapshot a pure-text prefix cell during a media turn at a block
