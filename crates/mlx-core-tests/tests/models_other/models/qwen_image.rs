@@ -7,7 +7,7 @@
 //! - Fast synthetic unit tests (always run, <5s).
 //! - Real-weight component tests (guarded by `D:\mlx-node\models\qwen-image-shared`).
 //! - Full E2E image generation & editing tests (`#[ignore]`, runnable via
-//!   `cargo test -p mlx-core-tests --test qwen_image -- --ignored --nocapture`).
+//!   `cargo test -p mlx-core-tests --test models_other models::qwen_image -- --ignored --nocapture`).
 
 use std::collections::HashMap;
 use std::io::Cursor;
