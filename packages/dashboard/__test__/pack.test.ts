@@ -70,8 +70,8 @@ const JS_URL_PREFIXES = [
   // Export for debug: Open an issue.
   'https://github.com/mlx-node/mlx-node/issues/new',
   // Gmail: Open in Gmail on a sent draft and Check in Gmail (Sent mail) of a draft whose delivery is unknown, in the
-  // draft's account (`/mail/u/<address>/`): links the person opens, not requests.
-  'https://mail.google.com/mail/u/',
+  // draft's account (`/mail/?authuser=<address>`): links the person opens, not requests.
+  'https://mail.google.com/mail/',
   // The browser tools' bad-request sentence (`browser-result-text.ts`), which the transcript parses: an example the
   // model reads, not a request.
   'https://example.com',
