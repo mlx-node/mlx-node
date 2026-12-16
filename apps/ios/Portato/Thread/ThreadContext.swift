@@ -27,6 +27,17 @@ final class ThreadContext {
 
   func loaded(_ count: Int) { if firstNew == nil { firstNew = count } }
 
+  /// Send again keeps the files of a message that this phone sent and still holds.
+  func withFiles(_ outcome: Outcome) -> Outcome {
+    guard case .sendAgain(true) = outcome.action,
+      case .user(let message) = entries.last(where: \.startsTurn)?.body,
+      store.sent(message.text)?.attachments.count == message.attachments.count
+    else { return outcome }
+    var kept = outcome
+    kept.action = .sendAgain(losesFiles: false)
+    return kept
+  }
+
   /// True once for a row that came while the person looked.
   func arrives(_ key: TranscriptRow.Key) -> Bool {
     guard let firstNew, key.index >= firstNew else { return false }
@@ -93,7 +104,7 @@ struct TranscriptRowView: View, Equatable {
     case .subagent(let agent): SubagentCard(agent: agent, isOver: row.isOver) { context.openAgent(agent.id) }
     case .workflow(let run): WorkflowCard(run: run, context: context, index: row.id.index)
     case .quiet(let text): QuietRow(text: text)
-    case .outcome(let outcome): OutcomeRow(outcome: outcome) { context.endTurn($0) }
+    case .outcome(let outcome): OutcomeRow(outcome: context.withFiles(outcome)) { context.endTurn($0) }
     case .mail(let mail): MailCard(mail: mail, context: context)
     }
   }

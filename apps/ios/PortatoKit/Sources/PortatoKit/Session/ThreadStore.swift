@@ -19,6 +19,7 @@ public final class ThreadStore: Identifiable {
   @ObservationIgnored private var edits: Set<String> = []
   /// Queued messages whose edit ended without the host's knowledge.
   @ObservationIgnored private var openEdits: Set<String> = []
+  @ObservationIgnored private var sent: [Sent] = []
   @ObservationIgnored private var pictures: [String: Data] = [:]
   @ObservationIgnored private var viewers: [String: Int] = [:]
   @ObservationIgnored private var watches: [String: Task<Void, Never>] = [:]
@@ -62,6 +63,25 @@ public final class ThreadStore: Identifiable {
     return next.apply(event) ? next : nil
   }
 
+  /// A message as this phone sent it: the transcript has neither its files nor whether it asked for a plan first.
+  public struct Sent: Sendable {
+    public let text: String
+    public let attachments: [Attachment]
+    public let plan: Bool?
+
+    public init(text: String, attachments: [Attachment], plan: Bool?) {
+      (self.text, self.attachments, self.plan) = (text, attachments, plan)
+    }
+  }
+
+  func remember(_ message: Sent) { sent = sent.suffix(3) + [message] }
+
+  /// The last message with this text; nil when the app was closed since, or another client sent it.
+  public func sent(_ text: String) -> Sent? {
+    func plain(_ text: String) -> String { text.trimmingCharacters(in: .whitespacesAndNewlines) }
+    return sent.last { plain($0.text) == plain(text) }
+  }
+
   public enum WhenBusy: String, Sendable { case queue, now }
 
   /// `whenBusy` is for a conversation that answers now: the message waits its turn, or it goes into the answer (Work).
@@ -72,6 +92,7 @@ public final class ThreadStore: Identifiable {
     if let whenBusy { body["whenBusy"] = .string(whenBusy.rawValue) }
     if let plan { body["plan"] = .bool(plan) }
     if !attachments.isEmpty { body["attachments"] = .array(attachments.map(\.json)) }
+    remember(Sent(text: text, attachments: attachments, plan: plan))
     _ = try await channel.call("POST", base + "/prompt", .object(body))
   }
 
@@ -141,6 +162,9 @@ public final class ThreadStore: Identifiable {
 
   /// New text for a row. It also ends the edit.
   public func setQueued(_ rowId: String, text: String) async throws(RemoteError) {
+    if let old = state.queue.items.first(where: { $0.id == rowId }).flatMap({ sent($0.text) }) {
+      remember(Sent(text: text, attachments: old.attachments, plan: old.plan))
+    }
     _ = try await channel.call("PATCH", base + "/queue/\(rowId)", ["text": .string(text)])
     edits.remove(rowId)
   }

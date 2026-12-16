@@ -163,6 +163,8 @@ public final class HostSession: Identifiable {
     if !new.attachments.isEmpty { body["attachments"] = .array(new.attachments.map(\.json)) }
     let answer = try await channel.call("POST", "/api/chat/conversations", .object(body))
     guard let conversation = Conversation(answer.conversation) else { throw .unknownOutcome }
+    thread(conversation.id).remember(
+      ThreadStore.Sent(text: new.text, attachments: new.attachments, plan: new.place == .chat ? nil : new.plan))
     return conversation
   }
 

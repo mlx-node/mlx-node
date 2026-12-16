@@ -152,4 +152,18 @@ private final class FakeChannel: HostChannel {
     await thread.releaseEdits()
     #expect(channel.calls.map(\.body) == [["editing": true], ["editing": false]])
   }
+
+  /// Send again must not drop the files or "Plan first".
+  @Test func aSentMessageIsKept() async throws {
+    let channel = FakeChannel([
+      "/conversations": ["conversation": ["id": "c", "mode": "work"]], "/prompt": [:],
+    ])
+    let session = HostSession(host: Self.host, channel: channel)
+    let file = PortatoKit.Attachment(.text(name: "a.txt", text: "a"))
+    _ = try await session.create(NewConversation(place: .noFolder, text: "Plan it", plan: true, attachments: [file]))
+    let thread = session.thread("c")
+    #expect(thread.sent("Plan it ")?.plan == true && thread.sent("Plan it")?.attachments == [file])
+    try await thread.send("Go", plan: false)
+    #expect(thread.sent("Go")?.plan == false && thread.sent("Other") == nil)
+  }
 }

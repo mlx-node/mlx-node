@@ -164,17 +164,29 @@ struct ConversationView: View {
   }
 
   private func endTurn(_ action: Outcome.Action) {
-    let text: String
+    let isPlanning = mode == .work ? store.state.isPlanning : nil
+    let message: ThreadStore.Sent
     switch action {
     case .pickModel: return isModelOpen = true
-    case .goOn: text = "continue"
+    case .goOn: message = ThreadStore.Sent(text: "continue", attachments: [], plan: isPlanning)
     case .sendAgain:
-      guard case .user(let message) = store.state.entries.last(where: \.startsTurn)?.body else { return }
-      text = message.text
+      let entries = store.state.entries
+      guard let start = entries.lastIndex(where: \.startsTurn), case .user(let last) = entries[start].body else {
+        return
+      }
+      if let sent = store.sent(last.text) {
+        message = sent
+      } else if mode == .work, !entries[start...].contains(where: \.isFromAgent) {
+        // Nothing here says whether the message asked for a plan first, and without that the agent could edit files.
+        navigator.draft(id).giveBack(last.text)
+        return notice.say("The message is in the message box. Check it and Plan first, then send it.")
+      } else {
+        message = ThreadStore.Sent(text: last.text, attachments: [], plan: isPlanning)
+      }
     }
     Task {
       await notice.run { () throws(RemoteError) in
-        try await store.send(text, plan: mode == .work ? store.state.isPlanning : nil)
+        try await store.send(message.text, attachments: message.attachments, plan: message.plan)
       }
     }
   }

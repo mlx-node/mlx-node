@@ -189,6 +189,14 @@ extension ThreadState {
 }
 
 extension TranscriptEntry {
+  /// The agent got the message before it.
+  var isFromAgent: Bool {
+    switch body {
+    case .assistant, .thinking, .tool, .plan, .planMode, .subagent, .workflow: true
+    default: false
+    }
+  }
+
   var startsTurn: Bool {
     switch body {
     case .user(let message): !message.isInterjection && !message.isNote
