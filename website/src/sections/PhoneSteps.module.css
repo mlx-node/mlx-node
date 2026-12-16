@@ -1,0 +1,171 @@
+/* Wide: four steps in a column, each with its text, a track on the left edge. Narrow: four tabs over one text, and all
+   texts share that place, so a step never moves the page. */
+.steps {
+  --play: 7500ms;
+  display: grid;
+  gap: var(--space-2);
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+.step {
+  position: relative;
+  padding: var(--space-4) var(--space-4) var(--space-4) var(--space-6);
+}
+
+.button {
+  display: block;
+  width: 100%;
+  border: 0;
+  padding: 0;
+  background: none;
+  color: var(--text-secondary);
+  font: inherit;
+  text-align: left;
+  cursor: pointer;
+  -webkit-tap-highlight-color: transparent;
+  transition: color var(--duration-fast) var(--ease-standard);
+}
+
+/* The whole step is the target. */
+.button::after {
+  position: absolute;
+  inset: 0;
+  border-radius: var(--radius-control);
+  content: '';
+}
+
+.button:focus-visible {
+  outline: none;
+}
+
+.button:focus-visible::after {
+  outline: 2px solid var(--focus-outline);
+  outline-offset: -2px;
+}
+
+.step[data-on] .button,
+.button:hover {
+  color: var(--foreground);
+}
+
+.title {
+  font-size: var(--text-lg);
+  font-weight: 500;
+  line-height: var(--leading-body);
+}
+
+.tab {
+  display: none;
+}
+
+.text {
+  margin: var(--space-1) 0 0;
+  color: var(--text-secondary);
+  font-size: var(--text-base);
+  line-height: var(--leading-body);
+  text-wrap: pretty;
+}
+
+.track {
+  position: absolute;
+  top: var(--space-4);
+  bottom: var(--space-4);
+  left: 0;
+  width: 3px;
+  overflow: hidden;
+  border-radius: 2px;
+  background: var(--border);
+}
+
+.fill {
+  position: absolute;
+  inset: 0;
+  background: var(--accent);
+  opacity: 0;
+  transform-origin: top;
+}
+
+.step[data-on] .fill {
+  opacity: 1;
+}
+
+.steps[data-auto] .step[data-on] .fill {
+  animation: fill var(--play) linear;
+}
+
+.steps[data-held] .fill {
+  animation-play-state: paused !important;
+}
+
+@keyframes fill {
+  from {
+    transform: scaleY(0);
+  }
+}
+
+@media (max-width: 899.98px) {
+  .steps {
+    grid-template-columns: repeat(4, minmax(0, 1fr));
+    gap: 0;
+  }
+
+  .step {
+    display: contents;
+  }
+
+  .button {
+    position: relative;
+    height: 44px;
+    grid-row: 1;
+    font-size: var(--text-base);
+    text-align: center;
+  }
+
+  .title {
+    display: none;
+  }
+
+  .tab {
+    display: inline;
+    font-weight: 500;
+  }
+
+  .track {
+    top: auto;
+    right: 0;
+    bottom: 0;
+    width: auto;
+    height: 2px;
+    border-radius: 0;
+  }
+
+  .fill {
+    transform-origin: left;
+  }
+
+  .text {
+    visibility: hidden;
+    grid-area: 2 / 1 / 3 / -1;
+    margin-top: var(--space-4);
+    text-align: center;
+    text-wrap: balance;
+  }
+
+  .step[data-on] .text {
+    visibility: visible;
+  }
+
+  @keyframes fill {
+    from {
+      transform: scaleX(0);
+    }
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .button {
+    transition: none;
+  }
+}

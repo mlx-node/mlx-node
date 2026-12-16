@@ -69,7 +69,7 @@
   text-wrap: pretty;
 }
 
-/* The menu bar command is one long line: it wraps inside the block between words, the rest indented by 4ch, so no
+/* The Claude Code command is one long line: it wraps inside the block between words, the rest indented by 4ch, so no
    part of it runs past the block's edge. */
 .command {
   min-width: 0;

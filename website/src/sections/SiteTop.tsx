@@ -19,6 +19,7 @@ import {
   ScanText,
   Server,
   ShieldCheck,
+  Smartphone,
   SquareTerminal,
   Volume2,
   type LucideIcon,
@@ -28,6 +29,7 @@ import { type FocusEvent, useEffect, useState } from 'react';
 const ICONS: Record<string, LucideIcon> = {
   chat: MessageSquareCode,
   panel: Gauge,
+  phone: Smartphone,
   remote: LaptopMinimal,
   local: LockKeyhole,
   download: Download,

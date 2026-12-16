@@ -1,4 +1,4 @@
-import { conversations, run } from '@/data/portato-run';
+import { conversations, pdfModel } from '@/data/portato-run';
 import { ChatFrame } from '@dashboard/components/arc-x/chat-frame/chat-frame';
 import type { ConversationGroup } from '@dashboard/components/arc-x/conversation-list/conversation-list';
 import { ChatThread } from '@dashboard/components/chat-thread';
@@ -9,11 +9,9 @@ import { AppWindow } from './AppWindow';
 import { composer, listPane, REMOVE, threadMenu } from './chat-parts';
 import { noop } from './still';
 
-export type ChatConversation = 'pdf' | 'letter';
-
 /** The list column: the conversation on screen, the one row of its capture's list a picture keeps. */
-function groups(conversation: ChatConversation): ConversationGroup[] {
-  const row = conversations[conversation];
+function groups(): ConversationGroup[] {
+  const row = conversations.pdf;
   return [
     {
       key: 'today',
@@ -28,10 +26,10 @@ function groups(conversation: ChatConversation): ConversationGroup[] {
  * frame with its list, the recorded thread and the message box, in the app's window (AppWindow). Its design width is
  * 1120: there the thread column holds the PDF answer's table without a wrapped cell.
  */
-export function ChatWindow({ conversation, height }: { conversation: ChatConversation; height: number }) {
-  const shown = conversations[conversation];
+export function ChatWindow({ height, rail }: { height: number; rail?: boolean }) {
+  const shown = conversations.pdf;
   return (
-    <AppWindow title={shown.title} height={height}>
+    <AppWindow title={shown.title} height={height} rail={rail}>
       <ChatFrame
         barStart={
           <>
@@ -47,11 +45,11 @@ export function ChatWindow({ conversation, height }: { conversation: ChatConvers
             menu={threadMenu()}
           />
         }
-        list={listPane(groups(conversation), shown.id, shown.now)}
+        list={listPane(groups(), shown.id, shown.now)}
         listLabel={CHAT.conversations}
         listOpen
         onListOpenChange={noop}
-        dock={composer(shown.contextUsed, false)}
+        dock={composer(shown.contextUsed, false, undefined, pdfModel)}
       >
         <ChatThread
           mode="chat"
@@ -59,7 +57,7 @@ export function ChatWindow({ conversation, height }: { conversation: ChatConvers
           turns={shown.turns}
           turn={null}
           lastEnd={null}
-          model={run.model.checkpoint}
+          model={pdfModel.checkpoint}
         />
       </ChatFrame>
     </AppWindow>

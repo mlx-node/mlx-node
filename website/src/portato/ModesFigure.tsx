@@ -1,35 +1,34 @@
 import type { ReactNode } from 'react';
 
 import { Fit } from './Fit';
-import { PANE_MAX, PANE_MIN, WINDOW_WIDTH } from './MockFigure';
 import mf from './MockFigure.module.css';
 import {
   CAPTION_ATTRIBUTE,
   FIGURE_MODES,
   MODES_ATTRIBUTE,
   OFF_ATTRIBUTE,
+  SCENE,
   VIEW_ATTRIBUTE,
   type FigureMode,
 } from './modes';
 import styles from './ModesFigure.module.css';
+import { PHONE_WIDTH } from './phone/phone-size';
 
 export interface ModeView {
   /** What a screen reader gets for this window: one image with this sentence. No numbers. */
   label: string;
   caption: ReactNode;
-  /** The whole window, shown when the figure is 840 px wide or more. */
-  wide: ReactNode;
-  /** The pane (thread and message box), shown below that. */
-  narrow: ReactNode;
-  /** The pane's smallest good width in CSS px. Defaults to PANE_MIN. */
-  paneMin?: number;
+  /** The computer's window. */
+  desktop: ReactNode;
+  /** The same conversation on the phone. */
+  phone: ReactNode;
 }
 
 /**
- * MockFigure with two windows, Chat and Work, in one place: the shown one on top, the other hidden but still in the
- * layout, so the figure has the height of the taller one and never moves the page when they switch. The server HTML
- * shows Chat; `control` (the island that switches them) is drawn over the window's own switch. Each pane takes the
- * cell's whole height, its message box at the bottom, as in the window.
+ * One conversation on two devices, Portato's window and the phone beside it, for Chat and for Work in one place: the
+ * shown pair on top, the other hidden but still in the layout, so a switch never moves the page. The server HTML shows
+ * Chat; `control` (the island that switches them) is drawn over the window's own switch. A page with no room for both
+ * devices shows the window, and a phone shows the phone.
  */
 export function ModesFigure({
   views,
@@ -53,19 +52,29 @@ export function ModesFigure({
               aria-label={views[mode].label}
               {...{ [VIEW_ATTRIBUTE]: mode, [OFF_ATTRIBUTE]: mode === 'chat' ? undefined : '' }}
             >
-              <div className={mf.wide}>
+              <div className={`${mf.wide} ${styles.scene}`}>
+                <Fit min={SCENE.width} max={SCENE.width}>
+                  <div className={styles.devices} style={{ gap: SCENE.gap }}>
+                    <div className={mf.frame} style={{ width: SCENE.window }}>
+                      {views[mode].desktop}
+                    </div>
+                    <div className={styles.phone} style={{ zoom: SCENE.phone / PHONE_WIDTH }}>
+                      {views[mode].phone}
+                    </div>
+                  </div>
+                </Fit>
+              </div>
+              <div className={`${mf.wide} ${styles.alone}`}>
                 <div className={mf.frame}>
-                  <Fit min={WINDOW_WIDTH} max={WINDOW_WIDTH}>
-                    {views[mode].wide}
+                  <Fit min={SCENE.window} max={SCENE.window}>
+                    {views[mode].desktop}
                   </Fit>
                 </div>
               </div>
-              <div className={styles.narrow}>
-                <div className={`${mf.frame} ${styles.paneFrame}`}>
-                  <Fit min={views[mode].paneMin ?? PANE_MIN} max={PANE_MAX} fill>
-                    {views[mode].narrow}
-                  </Fit>
-                </div>
+              <div className={styles.hand}>
+                <Fit min={PHONE_WIDTH} max={PHONE_WIDTH}>
+                  <div className={styles.phone}>{views[mode].phone}</div>
+                </Fit>
               </div>
             </div>
           ))}

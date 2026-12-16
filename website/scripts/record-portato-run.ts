@@ -18,8 +18,9 @@
 // part of portato-run.json, and also writes src/data/work-session.json: the same session as the Control Panel's
 // session page draws it (the app's session handlers' answers), and the session's model calls from the engine's trace
 // lines, which make-control-panel-mock.ts reads. Run `vp fmt` on the JSON files after any form.
-// The home of the 2026-11-30 capture (the catalog) is gone; pdf and letter were recorded with the second form from
-// captures of 2026-12-01, work with the third from the woff-build session of 2026-11-26.
+// The home of the 2026-11-30 capture (the catalog) is gone. letter was recorded with the second form from a capture of
+// 2026-12-01, and pdf from one of 2026-12-16 whose page text a script wrote with the app's own formatters from the live
+// events. work was recorded with the third form from the woff-build session of 2026-11-26.
 //
 // Patches, and nothing else (entry text, tool input and output and token counts stay as recorded; the folder changes
 // as 4 says, the times of the Work session as 5 says):
@@ -78,7 +79,7 @@ const MODEL_LABEL = 'Qwen3.8-27B';
 
 /** Thought times in ms, in order, read off the capture's page text ("Thought for 857 ms"). */
 const THOUGHT_MS = {
-  pdf: [35700],
+  pdf: [19628],
   letter: [15200],
 } as const;
 

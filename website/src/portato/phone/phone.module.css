@@ -1,0 +1,394 @@
+/* Portato for iPhone drawn in the page: a 402 by 874 point screen with the sizes of apps/ios/Portato. The colors and
+   fonts are the app's own tokens, which the iPhone app copies from the desktop app (Design/Theme.swift, Type.swift). */
+
+/* The app's scope paints the page color; around a device the page shows. */
+:global(.portato):has(> .device) {
+  height: auto;
+  background: none;
+}
+
+.device {
+  --edge: #1d1d1f;
+  --edge-line: #5d5d62;
+  box-sizing: border-box;
+  width: 426px;
+  height: 898px;
+  padding: 12px;
+  border-radius: 70px;
+  background: var(--edge);
+  box-shadow:
+    inset 0 0 0 2px var(--edge-line),
+    inset 0 0 0 3.5px #000;
+}
+
+.screen {
+  position: relative;
+  overflow: hidden;
+  width: 402px;
+  height: 874px;
+  border-radius: 58px;
+  background: var(--background);
+  color: var(--foreground);
+  font-family: var(--font-body);
+  font-size: 16px;
+  letter-spacing: -0.01em;
+  line-height: 22px;
+}
+
+.status {
+  position: absolute;
+  z-index: 4;
+  top: 25px;
+  right: 34px;
+  left: 56px;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+}
+
+.time {
+  font-size: 17px;
+  font-weight: 600;
+  line-height: 1;
+}
+
+.island {
+  position: absolute;
+  z-index: 5;
+  top: 14px;
+  left: 50%;
+  width: 96px;
+  height: 36px;
+  margin-left: -48px;
+  border-radius: 20px;
+  background: #000;
+}
+
+.home {
+  position: absolute;
+  z-index: 5;
+  bottom: 9px;
+  left: 50%;
+  width: 140px;
+  height: 5px;
+  margin-left: -70px;
+  border-radius: 3px;
+  background: var(--foreground);
+}
+
+.page {
+  position: absolute;
+  inset: 0;
+  background: var(--background);
+}
+
+/* ---------- the bar ---------- */
+
+.bar {
+  position: absolute;
+  z-index: 3;
+  top: 0;
+  right: 0;
+  left: 0;
+  display: grid;
+  grid-template-columns: auto minmax(0, 1fr) auto;
+  align-items: center;
+  gap: 12px;
+  padding: 60px 16px 10px;
+  border-bottom: 1px solid var(--border-subtle);
+  background: color-mix(in oklab, var(--background) 97%, transparent);
+}
+
+.bar[data-plain] {
+  border-bottom-color: transparent;
+}
+
+.round,
+.pair {
+  position: relative;
+  display: inline-flex;
+  box-sizing: border-box;
+  height: 46px;
+  align-items: center;
+  justify-content: center;
+  border: 1px solid var(--border);
+  border-radius: 23px;
+  background: var(--surface);
+  box-shadow: 0 3px 12px rgb(0 0 0 / 5%);
+}
+
+.round {
+  width: 46px;
+}
+
+.pair {
+  gap: 24px;
+  padding-inline: 14px;
+}
+
+.needs,
+.online {
+  position: absolute;
+  top: 8px;
+  right: 6px;
+  width: 8px;
+  height: 8px;
+  border-radius: 50%;
+  background: var(--warning);
+}
+
+.online {
+  background: var(--success);
+}
+
+.titles {
+  display: grid;
+  min-width: 0;
+  justify-items: center;
+}
+
+.bar[data-work] .titles {
+  justify-items: start;
+}
+
+.title {
+  overflow: hidden;
+  max-width: 100%;
+  font-weight: 500;
+  line-height: 20px;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.detail {
+  color: var(--text-muted);
+  font-size: 12px;
+  line-height: 15px;
+}
+
+/* ---------- the thread ---------- */
+
+/* At its end: the last lines stand on the message box and the first ones go under the bar. */
+.thread {
+  position: absolute;
+  top: 117px;
+  right: 0;
+  bottom: 140px;
+  left: 0;
+  display: flex;
+  overflow: hidden;
+  flex-direction: column;
+  justify-content: flex-end;
+  gap: 14px;
+  padding: 0 16px 14px;
+  -webkit-mask-image: linear-gradient(to bottom, transparent, #000 28px);
+  mask-image: linear-gradient(to bottom, transparent, #000 28px);
+}
+
+.thread > * {
+  flex: none;
+}
+
+.thread[data-top] {
+  justify-content: flex-start;
+  padding-top: 20px;
+  -webkit-mask-image: none;
+  mask-image: none;
+}
+
+.text,
+.list,
+.bubble {
+  margin: 0;
+}
+
+.list {
+  display: grid;
+  gap: 6px;
+  padding-left: 24px;
+  list-style: disc outside;
+}
+
+ol.list {
+  list-style: decimal outside;
+}
+
+.list li::marker {
+  color: var(--text-muted);
+}
+
+.list ul {
+  display: grid;
+  gap: 6px;
+  margin: 6px 0 0;
+  padding-left: 20px;
+  list-style: disc outside;
+}
+
+.text strong,
+.list strong,
+.table strong {
+  font-weight: 600;
+}
+
+.text code,
+.list code {
+  border-radius: 5px;
+  padding: 1px 4px;
+  background: var(--surface-muted);
+  font-family: var(--font-code);
+  font-size: 13.5px;
+  overflow-wrap: anywhere;
+}
+
+.whole {
+  display: grid;
+  gap: 10px;
+}
+
+.thread:has(> .whole) {
+  -webkit-mask-image: none;
+  mask-image: none;
+}
+
+.bubble {
+  align-self: flex-end;
+  max-width: 290px;
+  border-radius: 14px;
+  padding: 10px 14px;
+  background: var(--surface-muted);
+}
+
+.table {
+  width: 100%;
+  border-collapse: collapse;
+  font-size: 14.5px;
+  font-variant-numeric: tabular-nums;
+  line-height: 18px;
+}
+
+.table th,
+.table td {
+  padding: 6px 0;
+  border-top: 1px solid var(--border-subtle);
+  font-weight: 400;
+  text-align: left;
+  text-wrap: pretty;
+  vertical-align: top;
+}
+
+.table th {
+  padding-top: 4px;
+  border-top: 0;
+  color: var(--text-secondary);
+  font-weight: 500;
+}
+
+.table :is(th, td):first-child {
+  width: 100%;
+}
+
+.table :is(th, td) + :is(th, td) {
+  box-sizing: content-box;
+  padding-left: 12px;
+}
+
+.table [data-end] {
+  text-align: right;
+}
+
+.table td[data-end] {
+  white-space: nowrap;
+}
+
+/* Two lines for a head such as "Share of month". */
+.table th[data-end] {
+  min-width: 52px;
+  font-size: 13px;
+}
+
+.table th {
+  vertical-align: bottom;
+}
+
+/* ---------- the message box ---------- */
+
+.composer {
+  position: absolute;
+  z-index: 3;
+  right: 12px;
+  bottom: 40px;
+  left: 12px;
+  display: grid;
+  gap: 12px;
+  border: 1.5px solid var(--border-strong);
+  border-radius: 24px;
+  padding: 14px 10px 10px;
+  background: var(--surface);
+  box-shadow: 0 6px 18px rgb(0 0 0 / 5%);
+}
+
+.placeholder {
+  padding-inline: 6px;
+  color: var(--text-muted);
+  line-height: 20px;
+}
+
+.tools {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.tool,
+.pill,
+.send {
+  display: inline-flex;
+  box-sizing: border-box;
+  height: 34px;
+  align-items: center;
+  justify-content: center;
+  border: 1px solid var(--border);
+  border-radius: 17px;
+}
+
+.tool {
+  width: 34px;
+  flex: none;
+}
+
+.pill {
+  gap: 5px;
+  padding-inline: 11px;
+  font-size: 13px;
+  font-weight: 500;
+  white-space: nowrap;
+}
+
+.pill svg {
+  flex: none;
+}
+
+.logo {
+  width: 15px;
+  height: 15px;
+}
+
+.effort {
+  color: var(--text-secondary);
+  font-weight: 400;
+}
+
+.send {
+  width: 36px;
+  height: 36px;
+  margin-left: auto;
+  border: 0;
+  background: var(--surface-muted);
+  color: var(--text-muted);
+}
+
+.send[data-busy] {
+  background: var(--accent-strong);
+  color: var(--background);
+}

@@ -733,6 +733,10 @@ table.measure .bar[data-runtime='mlx-node'] {
 .hero-band > .site-hero {
   background: transparent;
 }
+/* The picture has two devices side by side, so it may be wider than the page's column. */
+.hero-band .site-hero [class*='_inner_'] {
+  max-width: 1328px;
+}
 .hero-band .site-hero [class*='_copy_'] > ul {
   border-top-color: var(--border);
   color: var(--text-secondary);

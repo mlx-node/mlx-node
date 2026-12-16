@@ -14,11 +14,17 @@
   }
 }
 
-/* The hero's own gutter is 32 px, the sections' 24: from 560 to 1183 px the window reaches 8 px into it on each side,
-   so its frame starts on the same edge as every section below. From 1184 px it is 1120 wide, as the Work window below
-   is. */
+/* The hero's own gutter is 32 px, the sections' 24: from 560 to 1183 px the picture reaches 8 px into it on each side,
+   so it starts on the same edge as every section below. From 1184 px it is wider than their column (style.css). */
 @media (min-width: 560px) and (max-width: 1183.98px) {
   .shot {
     margin-inline: -8px;
+  }
+}
+
+/* Only where the picture has both devices (ModesFigure.module.css). */
+@container mock (max-width: 939.98px) {
+  .both {
+    display: none;
   }
 }

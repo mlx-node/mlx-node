@@ -5,9 +5,14 @@ import { CHAT } from '@dashboard/lib/chat-strings';
 import { animate, type AnimationPlaybackControls } from 'motion/react';
 import { useEffect, useLayoutEffect, useRef, useState, type CSSProperties } from 'react';
 
-import { Fit } from '../portato/Fit';
-import { WINDOW_WIDTH } from '../portato/MockFigure';
-import { CAPTION_ATTRIBUTE, MODES_ATTRIBUTE, OFF_ATTRIBUTE, VIEW_ATTRIBUTE, type FigureMode } from '../portato/modes';
+import {
+  CAPTION_ATTRIBUTE,
+  MODES_ATTRIBUTE,
+  OFF_ATTRIBUTE,
+  SCENE,
+  VIEW_ATTRIBUTE,
+  type FigureMode,
+} from '../portato/modes';
 import { LIVE_ATTRIBUTE } from '../portato/portal.site';
 import { IslandIds } from '../ui/IslandIds';
 import '../portato/portato.css';
@@ -76,7 +81,7 @@ function show(
 
 /**
  * The switch of the hero's picture (ModesFigure): the app's own Chat and Work control, live, drawn over the window's
- * switch at its place and scale (beside the pane on a narrow page, above it). It switches the two windows and their
+ * switch at its place and scale (on a narrow page, above the phone). It switches the two pictures and their
  * captions. Until the reader uses it, the picture switches by itself every 10 seconds; it holds while the pointer is
  * over the picture or the focus is in it, while the picture is off screen and while the tab is hidden, and each hold
  * ends with a full 10 seconds. With reduced motion it never switches by itself. Without JavaScript the picture shows
@@ -101,7 +106,7 @@ export default function HeroModes() {
     setMode(to);
   }).current;
 
-  // The live switch takes the place of the window's own, measured in the window's design pixels.
+  // The live switch takes the place and the scale of the window's own switch.
   useLayoutEffect(() => {
     const box = anchor.current;
     const figure = box?.closest(`[${MODES_ATTRIBUTE}]`);
@@ -110,11 +115,11 @@ export default function HeroModes() {
       const target = [...figure.querySelectorAll<HTMLElement>(STATIC_SWITCH)].find(
         (node) => node.getBoundingClientRect().width > 0,
       );
+      const scale = (target?.closest('[data-shell]')?.getBoundingClientRect().width ?? 0) / SCENE.window;
+      if (target === undefined || scale === 0) return;
       const from = box.getBoundingClientRect();
-      if (target === undefined || from.width === 0) return;
-      const scale = from.width / WINDOW_WIDTH;
       const at = target.getBoundingClientRect();
-      setPlace({ left: (at.left - from.left) / scale, top: (at.top - from.top) / scale });
+      setPlace({ left: (at.left - from.left) / scale, top: (at.top - from.top) / scale, zoom: scale });
     };
     measure();
     void document.fonts.ready.then(measure);
@@ -197,18 +202,14 @@ export default function HeroModes() {
         <div className={`portato ${styles.scope} ${styles.narrow}`} {...{ [LIVE_ATTRIBUTE]: '' }}>
           {control}
         </div>
-        <div className={styles.wide}>
-          <Fit min={WINDOW_WIDTH} max={WINDOW_WIDTH}>
-            <div ref={anchor} className={styles.anchor}>
-              <div
-                className={`portato ${styles.scope} ${styles.place}`}
-                style={place ?? { visibility: 'hidden' }}
-                {...{ [LIVE_ATTRIBUTE]: '' }}
-              >
-                {control}
-              </div>
-            </div>
-          </Fit>
+        <div ref={anchor} className={styles.wide}>
+          <div
+            className={`portato ${styles.scope} ${styles.place}`}
+            style={place ?? { visibility: 'hidden' }}
+            {...{ [LIVE_ATTRIBUTE]: '' }}
+          >
+            {control}
+          </div>
         </div>
       </div>
     </IslandIds>

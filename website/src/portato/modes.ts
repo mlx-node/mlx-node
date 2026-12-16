@@ -14,3 +14,9 @@ export const VIEW_ATTRIBUTE = 'data-mode-view';
 export const CAPTION_ATTRIBUTE = 'data-mode-caption';
 /** On a window or caption that is not shown: hidden, but it keeps its room, so the figure never changes height. */
 export const OFF_ATTRIBUTE = 'data-off';
+
+/**
+ * The hero's scene in its own CSS px: the window (its sidebar closed to the icons) and the phone beside it. The page
+ * scales the scene as a whole.
+ */
+export const SCENE = { window: 1000, gap: 34, phone: 366, width: 1400 } as const;

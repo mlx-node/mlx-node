@@ -65,7 +65,7 @@ const tree = h(
             lineHeight: 1.4,
             color: '#b4b4b4',
           },
-          'A menu bar app for chat and coding work, on an Apple Silicon Mac, an NVIDIA DGX Spark or an NVIDIA RTX Spark.',
+          'A desktop app for chat and coding work, with an iPhone app, on an Apple Silicon Mac, an NVIDIA DGX Spark or an NVIDIA RTX Spark.',
         ),
       ],
     ),

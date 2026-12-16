@@ -17,7 +17,12 @@ export const faq: FaqItem[] = [
   {
     question: 'What is Portato?',
     answer:
-      'Portato is the desktop app built on mlx-node. It lives in the menu bar, bundles the engine, the mlx command and the agent, and has a Control Panel for models, sessions, speed and caches.',
+      'Portato is the desktop app built on mlx-node. It has Chat, Work and a Control Panel for models, sessions, speed and caches. The engine, the mlx command and the agent come with it. Portato for iPhone uses the same models from your phone.',
+  },
+  {
+    question: 'Is there a phone app?',
+    answer:
+      'Yes, for iPhone, as a preview. It pairs with Portato on your computer and gives you its Chat, Work and engine page. No model runs on the phone. It needs iOS 26 and is not on the App Store yet, so for now you build it with Xcode from the repository.',
   },
   {
     question: 'Do I need Node.js or a terminal to use Portato?',
@@ -32,7 +37,7 @@ export const faq: FaqItem[] = [
   {
     question: 'What leaves my machine?',
     answer:
-      'Inference runs on your machine. Models download from Hugging Face, and the first run of mlx agent downloads the agent. Portato checks GitHub Releases for updates on macOS and Linux. It also checks for a new version of the agent at launch and every 6 hours. Its web search stays off until you pick a provider (DuckDuckGo needs no key; other providers use your own key). Pages you or the agent open in Peek connect directly to those websites; agent tabs run in an isolated in-memory session cleared when closed. If you connect Gmail, Portato gets your mail from Google directly, with no server of ours between, and the model reads it on your machine. If you connect 1Password, Portato talks only to the 1Password app on your computer. If you pair two Macs or add an mlx serve server and use its engine, prompts and replies go to that machine directly, with no server of ours between (or through a relay in your own Cloudflare account if you set up away-from-home Remote, encrypted end to end).',
+      'Inference runs on your machine. Models download from Hugging Face, and the first run of mlx agent downloads the agent. Portato checks GitHub Releases for updates on macOS and Linux. It also checks for a new version of the agent at launch and every 6 hours. Its web search stays off until you pick a provider (DuckDuckGo needs no key; other providers use your own key). Pages you or the agent open in Peek connect directly to those websites; agent tabs run in an isolated in-memory session cleared when closed. If you connect Gmail, Portato gets your mail from Google directly, with no server of ours between, and the model reads it on your machine. If you connect 1Password, Portato talks only to the 1Password app on your computer. If you pair two devices or add an mlx serve server and use its engine, prompts and replies go to that machine directly, with no server of ours between (or through a relay in your own Cloudflare account if you set up away-from-home Remote, encrypted end to end).',
   },
   {
     question: 'Which machines does it run on?',
@@ -40,9 +45,9 @@ export const faq: FaqItem[] = [
       'Apple Silicon Macs with macOS 26.2 or newer. The npm packages also need Node.js 22.19 or newer. There is a CUDA preview for Linux arm64 on NVIDIA DGX Spark and Windows ARM64 on NVIDIA RTX Spark, for inference only. x86_64 and Intel Macs are not supported.',
   },
   {
-    question: "Can my laptop use a bigger Mac's GPU?",
+    question: "Can my laptop use a bigger computer's GPU?",
     answer:
-      "Yes. Turn on sharing in Settings › Remote on the bigger Mac. Your laptop asks to pair, you approve on the bigger Mac, then type the PIN it shows. The laptop then uses the bigger Mac's engine, or controls its whole Portato, over TLS 1.3 with a post-quantum key exchange.",
+      "Yes. Turn on sharing in Settings › Remote on the bigger computer, a Mac, a DGX Spark or an RTX Spark. Your laptop asks to pair, you approve on the bigger computer, then type the PIN it shows. The laptop then uses that computer's engine, or controls its whole Portato, over TLS 1.3 with a post-quantum key exchange.",
   },
   {
     question: 'Does it need Python?',

@@ -7,10 +7,10 @@ import styles from './portato.module.css';
 const CLAUDE_COMMAND =
   "env -u ANTHROPIC_API_KEY ANTHROPIC_BASE_URL='http://127.0.0.1:<port>' ANTHROPIC_AUTH_TOKEN='<token>' claude";
 
-/** The command the tray menu copies for Claude Code. An island only for its Copy button. */
-export default function MenuBarCommand() {
+/** The command the status icon's menu copies for Claude Code. An island only for its Copy button. */
+export default function EngineCommand() {
   return (
-    <IslandIds name="menu-bar-command">
+    <IslandIds name="engine-command">
       <div className={styles.command}>
         <CodeBlock code={CLAUDE_COMMAND} filename="Copied for Claude Code" language="bash" />
       </div>

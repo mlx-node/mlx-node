@@ -19,9 +19,7 @@ It uses the CUDA 13 and cuDNN 9 libraries of the system, which DGX OS ships. The
 
 ## First run
 
-Portato lives in the menu bar. Choose **Open Control Panel** to see its window.
-
-The first screen asks you to pick a model and downloads it. The list is the same as in the CLI: Qwen4-35B-A3B on machines with 32 GiB of RAM or more, Inkling-2-Mini, Qwen3.8-27B and, on machines with 96 GiB of RAM or more, Qwen3.8-Flash-Next and Hy4-flash. Qwen4-35B-A3B is the default where it is offered, and Inkling-2-Mini elsewhere. When the download ends you can start a chat.
+Open Portato. The first screen asks you to pick a model and downloads it. The list is the same as in the CLI: Qwen4-35B-A3B on machines with 32 GiB of RAM or more, Inkling-2-Mini, Qwen3.8-27B and, on machines with 96 GiB of RAM or more, Qwen3.8-Flash-Next and Hy4-flash. Qwen4-35B-A3B is the default where it is offered, and Inkling-2-Mini elsewhere. When the download ends you can start a chat.
 
 Already have model files on disk? **Models**, then **Locate**, reuses them without a new download.
 
@@ -84,7 +82,7 @@ A new conversation starts in Ask by default, unless you choose another default i
 - The card before a shell command comes from a hook Portato adds to the agent. If your agent settings allow only managed hooks, or the hook fails to run, the agent's own short list of commands (such as `ls`, `cat`, `grep` and read-only `git`), and every command an allow rule or saved grant covers, run without a card.
 - A command you allow runs as you, with your files and keys. Work is not a sandbox.
 
-## The menu bar
+## The status icon
 
 | Item                     | What it does                                                 |
 | ------------------------ | ------------------------------------------------------------ |
@@ -93,6 +91,27 @@ A new conversation starts in Ask by default, unless you choose another default i
 | Copy Claude Code Command | Copies a command that points Claude Code at the local engine |
 | Copy Codex Command       | The same for Codex                                           |
 | Show in Dock             | macOS only. Off by default                                   |
+
+Portato also has this small icon in the menu bar of macOS or in the system tray. The table lists its menu.
+
+## iPhone {#iphone}
+
+Portato for iPhone uses the Portato on your computer: its Chat, its Work with your folders, and its engine. No model runs on the phone. The app is a preview for iOS 26. It is not on the App Store yet, so you [build it with Xcode](https://github.com/mlx-node/mlx-node/blob/main/docs/ios-app.md#build-and-try-it).
+
+1. On the computer, open **Settings › Remote** and pick a **Sharing mode**.
+2. On the phone, open Portato and tap **Pair** beside the computer. Both must be on the same network.
+3. On the computer, click **Approve**. The dialog shows a PIN and a verification code for 2 minutes.
+4. On the phone, check that the verification code is the same. Then type the PIN and tap **Pair**.
+
+### What you can do from the phone
+
+| Page   | Actions                                                                                                   |
+| ------ | --------------------------------------------------------------------------------------------------------- |
+| Chat   | Pick a model, attach photos and files, read the answer as it comes in, stop it                            |
+| Work   | Pick a folder and a branch, allow or deny a command or an edit, see the diffs, stop an agent or a command |
+| Engine | See the speed, the lanes and the memory, start or stop the engine                                         |
+
+A phone always gets Full control of the computer it pairs with, so approve only your own phone. You can revoke it on the computer at any time. The connection, the PIN and the relay through your own Cloudflare account work as for [Remote](#remote-security).
 
 ## Remote {#remote}
 

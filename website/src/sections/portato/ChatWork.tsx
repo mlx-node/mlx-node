@@ -11,12 +11,12 @@ import styles from './portato.module.css';
 const CELLS: JoinedCell[] = [
   {
     title: 'Chat',
-    text: 'Attach text files, pictures and PDFs of up to 20 pages (pictures and PDFs need a vision model). Code in an answer is colored by language. Chat can browse web pages in Peek while you watch, and search the web through a provider you pick (DuckDuckGo needs no key; other providers use your own key). It has no shell.',
+    text: 'Attach text files, pictures and PDFs. Chat can search the web through a provider you pick, and open pages in Peek while you watch. It has no shell.',
   },
   {
     id: 'work',
     title: 'Work',
-    text: 'A file edit is shown as a diff, and each command shows its output. The agent can open your dev server in Peek to check its changes while you watch.',
+    text: 'Each file edit is a diff and each command shows its output. The agent can open your dev server in Peek to check its changes while you watch.',
   },
 ];
 

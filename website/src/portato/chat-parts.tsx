@@ -1,7 +1,7 @@
 // The parts the Chat and Work mocks share: the list column, the composer dock, the thread menu, the delete popover.
 // Each is the app's own component with the props pages/chat.tsx and pages/chat/list-pane.tsx give it; the values are
 // constants here, where the page computes them from live state.
-import { run, workModel } from '@/data/portato-run';
+import { type pdfModel, run, type workModel } from '@/data/portato-run';
 import { CompactField } from '@dashboard/components/arc-x/compact-field/compact-field';
 import { ComposerTray } from '@dashboard/components/arc-x/composer-tray/composer-tray';
 import { Composer } from '@dashboard/components/arc-x/composer/composer';
@@ -30,8 +30,11 @@ export const REMOVE: ConfirmContent = {
   onConfirm: async () => {},
 };
 
-/** The model a message box names: the Chat runs' or the Work run's. */
-export type ComposerModel = Pick<typeof run.model | typeof workModel, 'name' | 'folder' | 'quant' | 'contextWindow'>;
+/** The model a message box names. */
+export type ComposerModel = Pick<
+  typeof run.model | typeof pdfModel | typeof workModel,
+  'name' | 'folder' | 'quant' | 'contextWindow'
+>;
 
 /**
  * The model menu, closed: only its chip ("Qwen3.8-27B High") is drawn. The rows are never shown, so they hold the

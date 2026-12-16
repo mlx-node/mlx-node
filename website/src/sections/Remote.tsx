@@ -9,39 +9,22 @@ import styles from './Remote.module.css';
 
 const PAIRING_FEATURES: Feature[] = [
   {
-    term: 'Off until you turn it on',
-    href: '/docs/portato#remote',
-    detail:
-      'Other Macs can connect only after you turn on sharing in Settings › Remote, as Engine only or Full control.',
-  },
-  {
     term: 'Found on your network',
     href: '/docs/portato#remote',
     detail:
-      'Macs that share show up through Bonjour. Click Pair, then approve on the other Mac. You can also pair by address, for example over Tailscale, or with a pairing code.',
+      'Sharing is off until you turn it on in Settings › Remote. Then the computer shows up on your laptop. You can also pair by address, for example over Tailscale.',
   },
   {
     term: 'A PIN that works once',
     href: '/docs/portato#remote-security',
     detail:
-      'You approve each request on the bigger Mac. Its PIN lasts 2 minutes, works only for the Mac that asked, and locks after 5 wrong tries. Pairing sends a proof of the PIN, not the PIN, and you can revoke a paired Mac at any time.',
-  },
-  {
-    term: 'Post-quantum TLS',
-    href: '/docs/portato#remote-security',
-    detail:
-      "Every connection uses TLS 1.3 with the X25519MLKEM768 key exchange. Your laptop pins the host's certificate when you pair, and you type the host's verification code, so you know you paired the right Mac.",
+      'You approve each request on the bigger computer. Its PIN lasts 2 minutes, works only for the device that asked, and locks after 5 wrong tries. You can revoke a device at any time.',
   },
   {
     term: 'Its engine or its whole app',
     href: '/docs/portato#remote',
     detail:
-      "With Engine only, Work still edits files on your laptop while the bigger Mac runs the model. With Full control you use the bigger Mac's Portato and its folders.",
-  },
-  {
-    term: 'Its numbers, live',
-    href: '/docs/portato#remote',
-    detail: "The Engine and Overview pages show the other Mac's speed, turns and history while you use its engine.",
+      "With Engine only, Work still edits files on your laptop while the bigger computer runs the model. With Full control you use that computer's Portato and its folders.",
   },
 ];
 
@@ -84,7 +67,7 @@ function DemoFigure({
   );
 }
 
-/** C3b. Remote pairing: a laptop uses a bigger Mac's engine, or controls its whole Portato. */
+/** C3b. Remote pairing: a laptop uses a bigger computer's engine, or controls its whole Portato. */
 export default function Remote() {
   return (
     <section id="remote" className={l.section} aria-labelledby="remote-title">
@@ -92,14 +75,15 @@ export default function Remote() {
         <div className={styles.grid}>
           <div className={styles.copy}>
             <h2 id="remote-title" className={l.heading}>
-              Use your bigger Mac from your laptop
+              Use your bigger computer from your laptop
             </h2>
             <p className={l.lead}>
-              Turn on sharing on the Mac with the most memory. Your laptop asks to pair, you approve on the bigger Mac,
-              then type the PIN it shows. Chat and Work on the laptop run on the bigger Mac&apos;s engine, or you
-              control its whole Portato.
+              Turn on sharing on the computer with the most memory: a Mac, a DGX Spark or an RTX Spark. Chat and Work on
+              your laptop then run on its engine, or you control its whole Portato.
             </p>
-            <p className={l.muted}>Both Macs must be on the same network, or reachable by address.</p>
+            <p className={l.muted}>
+              Both must be on the same network, reachable by address, or connected through your own Cloudflare account.
+            </p>
             <p className={styles.more}>
               <a className={l.link} href="/docs/portato#remote">
                 How to pair
