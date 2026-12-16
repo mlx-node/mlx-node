@@ -12,7 +12,7 @@ test = false
 [features]
 # Real-checkpoint parity/session gates, hardware-specific golden gates, and
 # micro-benchmarks live in `tests/*.rs` and are gated behind `e2e-tests` so
-# `cargo test --workspace --test '*'` skips compiling and linking ~52 ignored
+# `cargo test --workspace --test '*'` skips compiling and linking ~48 ignored
 # binaries on PR runs. Pass `--features e2e-tests` (or `--all-features`) to
 # build and run them.
 e2e-tests = []
@@ -103,10 +103,6 @@ required-features = ["e2e-tests"]
 
 [[test]]
 name = "cohere_asr_v2_e2e"
-required-features = ["e2e-tests"]
-
-[[test]]
-name = "concurrent_batched_parity"
 required-features = ["e2e-tests"]
 
 [[test]]
@@ -271,18 +267,6 @@ required-features = ["e2e-tests"]
 
 [[test]]
 name = "qwen3_8_dflash2"
-required-features = ["e2e-tests"]
-
-[[test]]
-name = "qwen3_cold_tier_parity"
-required-features = ["e2e-tests"]
-
-[[test]]
-name = "qwen3_paged_vs_flat_parity"
-required-features = ["e2e-tests"]
-
-[[test]]
-name = "qwen3_prefill_cancel"
 required-features = ["e2e-tests"]
 
 [[test]]

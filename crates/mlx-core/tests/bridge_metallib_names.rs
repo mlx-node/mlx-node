@@ -14,7 +14,7 @@
 //! time: ~25 s on an M-series laptop, ~50 s on a hosted runner) and catches a
 //! pin-bump defect class — a function present but refusing to load or
 //! specialize on this OS — so it is `#[ignore]`d and runs in CI's
-//! `model-test` lane (`.github/workflows/ci.yml`, the `qwen3` leg):
+//! `model-test` lane (`.github/workflows/ci.yml`, the `qwen3_5-dense` leg):
 //!
 //!   cargo test -p mlx-core --test bridge_metallib_names -- --ignored
 

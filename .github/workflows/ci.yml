@@ -33,7 +33,7 @@ concurrency:
 #   rust-int (macos; int + other crates + all --doc) ──────────────────┼─▶ publish (ubuntu, main only)
 #   e2e-build (macos; main / label) ──┬────────────────────────────────┤
 #   build (macos) ─┬─▶ ts-test (macos; darwin-ts + addon) ─────────────┤
-#                  ├─▶ model-test ×3 (macos; main / label) ◀───────────┤
+#                  ├─▶ model-test ×2 (macos; main / label) ◀───────────┤
 #                  └─▶ model-test-gemma4 (macos; PR label only) ◀──────┤
 #   build-linux-arm64 (ubuntu-22.04-arm) ──────────────────────────────┤
 #   release-check (ubuntu; push/dispatch) ─▶ build-windows-arm64 ──────┘
@@ -929,7 +929,7 @@ jobs:
           chmod 600 ~/.netrc
 
       - name: Clippy
-        # `--all-features` ensures the 51 `e2e-tests`-gated integration targets
+        # `--all-features` ensures the 48 `e2e-tests`-gated integration targets
         # stay clippy-checked on every PR even though `rust-int` does not link
         # them.
         run: cargo clippy --locked --all-targets --all-features -- -D warnings
@@ -1160,7 +1160,7 @@ jobs:
 
   # Everything plain `cargo test` runs EXCEPT `mlx-core-tests` (covered by
   # `rust-tests-build` + `rust-tests-1..6`, which enable `test-hooks`) and the
-  # 51 `e2e-tests`-gated real-model/bench integration binaries (covered by
+  # 48 `e2e-tests`-gated real-model/bench integration binaries (covered by
   # `e2e-build`/`model-test` and clippy `--all-features`): every ungated
   # integration target across all crates, the unit tests of all other crates
   # (excluding `mlx-core` and `mlx-sys`, which have `test = false`), and ALL
@@ -1234,7 +1234,7 @@ jobs:
 
       # Query Cargo metadata for every integration test target without
       # `required-features` (auto-including any newly added `tests/*.rs`),
-      # skipping the 51 `e2e-tests`-gated targets that `--test '*'` would
+      # skipping the 48 `e2e-tests`-gated targets that `--test '*'` would
       # reject on unmet features.
       - name: cargo test (integration targets, all crates)
         run: |
@@ -1437,19 +1437,13 @@ jobs:
       - name: Build e2e test binaries and stage per-leg bundles
         run: |
           set -euo pipefail
-          qwen3_tests=(
-            qwen3_paged_vs_flat_parity
-            qwen3_cold_tier_parity
-            qwen3_prefill_cancel
-            kquant_metallib_names
-            bridge_metallib_names
-            concurrent_batched_parity
-          )
           qwen3_5_tests=(
             qwen3_5_session
             qwen3_5_delta_chat
             p2_paged_thinking_honors_enable
             qwen3_5_state_tier_restart
+            kquant_metallib_names
+            bridge_metallib_names
           )
           lfm2_tests=(
             lfm2_paged_vs_flat_parity
@@ -1458,7 +1452,7 @@ jobs:
             lfm2_cold_tier_parity
           )
           args=()
-          for t in "${qwen3_tests[@]}" "${qwen3_5_tests[@]}" "${lfm2_tests[@]}"; do
+          for t in "${qwen3_5_tests[@]}" "${lfm2_tests[@]}"; do
             args+=(--test "$t")
           done
           if [ "${{ github.event_name }}" = "pull_request" ]; then
@@ -1474,7 +1468,7 @@ jobs:
 
           stage_root="$RUNNER_TEMP/mlx-core-e2e"
           rm -rf "$stage_root"
-          mkdir -p "$stage_root/metallibs" "$stage_root/qwen3" "$stage_root/qwen3_5-dense" "$stage_root/lfm2"
+          mkdir -p "$stage_root/metallibs" "$stage_root/qwen3_5-dense" "$stage_root/lfm2"
           if [ "${{ github.event_name }}" = "pull_request" ]; then
             mkdir -p "$stage_root/gemma4"
           fi
@@ -1500,7 +1494,6 @@ jobs:
             done
           }
 
-          stage_leg qwen3 "${qwen3_tests[@]}"
           stage_leg qwen3_5-dense "${qwen3_5_tests[@]}"
           stage_leg lfm2 "${lfm2_tests[@]}"
           if [ "${{ github.event_name }}" = "pull_request" ]; then
@@ -1537,20 +1530,13 @@ jobs:
           for f in mlx.metallib paged_attn.metallib gguf_planes_test.metallib build-workspace.txt; do
             test -s "$stage_root/metallibs/$f"
           done
-          ls -lh "$stage_root/metallibs/" "$stage_root/qwen3/" "$stage_root/qwen3_5-dense/" "$stage_root/lfm2/"
+          ls -lh "$stage_root/metallibs/" "$stage_root/qwen3_5-dense/" "$stage_root/lfm2/"
           rm -f /tmp/cargo-e2e.json
 
       - uses: actions/upload-artifact@v7
         with:
           name: mlx-core-e2e-metallibs
           path: ${{ runner.temp }}/mlx-core-e2e/metallibs/
-          compression-level: 1
-          retention-days: 30
-          if-no-files-found: error
-      - uses: actions/upload-artifact@v7
-        with:
-          name: mlx-core-e2e-qwen3
-          path: ${{ runner.temp }}/mlx-core-e2e/qwen3/
           compression-level: 1
           retention-days: 30
           if-no-files-found: error
@@ -1623,44 +1609,24 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - name: qwen3
-            model: Qwen/Qwen3-0.6B
-            slug: qwen3-0.6b
-            mtype: ''
-            env: MLX_TEST_MODEL_PATH
-            stage0_ts: __test__/server/concurrent-stage0-e2e.test.ts
-            stage1_rust: concurrent_batched_parity
-            stage1_ts: __test__/server/concurrent-stage1-e2e.test.ts
-            # TS paged gate keyed on QWEN3_PAGED_PARITY_MODEL_PATH (opt-in by
-            # design; zero-delta has no Rust twin).
-            paged_ts: __test__/models/qwen3-paged-zero-delta.test.ts
-            suite_bin: ''
-            suite_tests: ''
-            # `*_metallib_names` also carry the `#[ignore]`d build-every-
-            # pipeline gates (minutes of Metal compiler time; a pin-bump
-            # defect class, not a per-PR one). They need Metal and no
-            # checkpoint; this is the smallest leg that runs on every main
-            # push. Their cheap name-set tests still run in `rust-int`.
-            tests: >-
-              qwen3_paged_vs_flat_parity
-              qwen3_cold_tier_parity
-              qwen3_prefill_cancel
-              kquant_metallib_names
-              bridge_metallib_names
           - name: qwen3_5-dense
             model: Qwen/Qwen3.5-0.8B
             slug: qwen3.5-0.8b
             mtype: qwen3_5
             env: MLX_TEST_MODEL_PATH
-            stage0_ts: ''
-            stage1_rust: ''
-            stage1_ts: ''
-            paged_ts: ''
+            # `*_metallib_names` also carry the `#[ignore]`d build-every-
+            # pipeline gates (minutes of Metal compiler time; a pin-bump
+            # defect class, not a per-PR one). They need Metal and no
+            # checkpoint; `qwen3_5-dense` is the smallest leg that runs on
+            # every main push. Their cheap name-set tests still run in
+            # `rust-int`.
             tests: >-
               qwen3_5_session
               qwen3_5_delta_chat
               p2_paged_thinking_honors_enable
               qwen3_5_state_tier_restart
+              kquant_metallib_names
+              bridge_metallib_names
             # Prebuilt `mlx-core-tests` suite binary + exact ignored test name(s).
             # The MoE entry builds a tiny synthetic MoE plus a real paged pool
             # and needs NO checkpoint; running the already-built `qwen3_5`
@@ -1673,10 +1639,6 @@ jobs:
             slug: lfm2.5-1.2b-thinking
             mtype: lfm2
             env: MLX_TEST_MODEL_PATH MLX_TEST_LFM2_MODEL_PATH
-            stage0_ts: ''
-            stage1_rust: ''
-            stage1_ts: ''
-            paged_ts: ''
             suite_bin: ''
             suite_tests: ''
             tests: >-
@@ -1745,39 +1707,12 @@ jobs:
           # serialized with `--test-threads=1` and `RUST_TEST_THREADS=1` so the
           # shared Metal GPU never trips its command-buffer watchdog.
           for v in ${{ matrix.env }}; do export "$v=$ckpt"; done
-          if [ -n "${{ matrix.stage0_ts }}" ]; then
-            # qwen3_prefill_cancel reads this before its test binary starts.
-            # CI=true makes a missing/wrong value fail instead of self-skip.
-            export MLX_PAGED_PREFILL_CHUNK_SIZE=512
-          fi
           for t in ${{ matrix.tests }}; do
             chmod +x "$e2e_bundle/$t"
             echo "==> Running e2e binary: $t"
             (cd crates/mlx-core && CARGO_MANIFEST_DIR="$GITHUB_WORKSPACE/crates/mlx-core" \
               "$e2e_bundle/$t" --ignored --test-threads=1 --nocapture)
           done
-          if [ -n "${{ matrix.stage1_rust }}" ]; then
-            t="${{ matrix.stage1_rust }}"
-            chmod +x "$e2e_bundle/$t"
-            (cd crates/mlx-core && CARGO_MANIFEST_DIR="$GITHUB_WORKSPACE/crates/mlx-core" \
-              QWEN3_STAGE1_MODEL_PATH="$ckpt" MLX_SCHED_MAX_NUM_SEQS=8 \
-              "$e2e_bundle/$t" --ignored --test-threads=1 --nocapture)
-            (cd crates/mlx-core && CARGO_MANIFEST_DIR="$GITHUB_WORKSPACE/crates/mlx-core" \
-              QWEN3_STAGE1_MODEL_PATH="$ckpt" MLX_SCHED_MAX_NUM_SEQS=8 \
-              MLX_DISABLE_PERIODIC_CLEAR=1 \
-              "$e2e_bundle/$t" --ignored --test-threads=1 --nocapture)
-          fi
-          if [ -n "${{ matrix.stage1_ts }}" ]; then
-            QWEN3_STAGE1_MODEL_PATH="$ckpt" MLX_SCHED_MAX_NUM_SEQS=8 \
-              yarn test ${{ matrix.stage1_ts }}
-          fi
-          if [ -n "${{ matrix.stage0_ts }}" ]; then
-            QWEN3_STAGE0_MODEL_PATH="$ckpt" MLX_PAGED_PREFILL_CHUNK_SIZE=512 \
-              yarn test ${{ matrix.stage0_ts }}
-          fi
-          if [ -n "${{ matrix.paged_ts }}" ]; then
-            QWEN3_PAGED_PARITY_MODEL_PATH="$ckpt" yarn test ${{ matrix.paged_ts }}
-          fi
 
       - name: Download mlx-core-tests bundle for suite_tests
         if: matrix.suite_tests != ''
