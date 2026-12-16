@@ -221,8 +221,7 @@ const CLEF2_SIDECARS = ['mmproj-BF16.gguf', ...CLEF2_SAFETENSORS_SIDECARS];
 export const MODEL_CATALOG: readonly CatalogEntry[] = [
   {
     label: 'Qwen4-35B-A3B',
-    description:
-      '35B MoE (3B active) with vision and DFlash2 draft, reads 780K words · streams Engram from SSD — recommended default',
+    description: '35B MoE (3B active) with vision and DFlash2 draft, reads 780K words',
     isDefault: true,
     minMemoryGb: 32,
     ggufFamily: 'qwen4_exp',

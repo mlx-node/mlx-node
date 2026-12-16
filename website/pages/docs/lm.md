@@ -119,7 +119,7 @@ const reply = await session.send('What is in this photo?', {
 console.log(reply.text);
 ```
 
-The sample uses Qwen3.8-27B, the model Portato and `mlx agent` install first. To get it from the terminal, use the GGUF command on the [@mlx-node/cli](/docs/cli) page; it writes `~/.mlx-node/models/qwen3.8-27b-gguf` and fetches the vision file with it. This model loads from its `.gguf` file, not from the folder.
+The sample uses Qwen3.8-27B, one of the models that Portato and `mlx agent` offer. To get it from the terminal, use the GGUF command on the [@mlx-node/cli](/docs/cli) page; it writes `~/.mlx-node/models/qwen3.8-27b-gguf` and fetches the vision file with it. This model loads from its `.gguf` file, not from the folder.
 
 `session.supportsImages()` tells you if the loaded model takes images. For OCR and document layout, use [@mlx-node/vlm](/docs/vlm).
 

@@ -1,4 +1,4 @@
-import { conversations, pdfModel } from '@/data/portato-run';
+import { conversations, chatModel } from '@/data/portato-run';
 import { ChatFrame } from '@dashboard/components/arc-x/chat-frame/chat-frame';
 import type { ConversationGroup } from '@dashboard/components/arc-x/conversation-list/conversation-list';
 import { ChatThread } from '@dashboard/components/chat-thread';
@@ -49,7 +49,7 @@ export function ChatWindow({ height, rail }: { height: number; rail?: boolean })
         listLabel={CHAT.conversations}
         listOpen
         onListOpenChange={noop}
-        dock={composer(shown.contextUsed, false, undefined, pdfModel)}
+        dock={composer(shown.contextUsed, false)}
       >
         <ChatThread
           mode="chat"
@@ -57,7 +57,7 @@ export function ChatWindow({ height, rail }: { height: number; rail?: boolean })
           turns={shown.turns}
           turn={null}
           lastEnd={null}
-          model={pdfModel.checkpoint}
+          model={chatModel.checkpoint}
         />
       </ChatFrame>
     </AppWindow>

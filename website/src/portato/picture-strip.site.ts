@@ -1,7 +1,7 @@
 // Served in place of the app's picture-strip.tsx (src/build/portato-swap.ts); everything but `usePictureStore` is the
 // app's module as it is. The app's sent-picture tiles (image-tile.tsx) read each picture through that store from the
 // running app's session route. Here the store serves the site's own copies of the one picture the recorded runs sent,
-// the made-up letter photo of the /portato hero: the 96 px tile the app makes of it (as the app's rule cuts it), shown
+// the made-up letter photo of the bento: the 96 px tile the app makes of it (as the app's rule cuts it), shown
 // at once, and the whole picture as WebP, read on the first pointer or focus on a tile (LivePictures) for the hover
 // card, the viewer and Copy, never at page load. A picture with no site copy throws, so a build never ships an empty
 // tile.
@@ -19,9 +19,9 @@ interface SitePicture {
   height: number;
 }
 
-/** By the sent picture's size in bytes, the one figure of it the recorded chip keeps (1341 x 1788 JPEG). */
+/** By the sent picture's size in bytes, the one figure of it the recorded chip keeps (1200 x 1400 JPEG). */
 const PICTURES: Readonly<Record<number, SitePicture>> = {
-  384_577: { thumb: '/letter-tile.webp', url: '/letter.webp', width: 1341, height: 1788 },
+  188_588: { thumb: '/letter-tile.webp', url: '/letter.webp', width: 1200, height: 1400 },
 };
 
 function pictureOf(bytes: number): SitePicture {

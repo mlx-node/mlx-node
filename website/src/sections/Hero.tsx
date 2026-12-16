@@ -1,6 +1,6 @@
 import { HeroContent } from '@/components/arc/blocks/hero-section/hero-content';
 import { DOWNLOAD } from '@/data/links';
-import { pdfModel, run } from '@/data/portato-run';
+import { chatModel, run } from '@/data/portato-run';
 import { ChatWindow } from '@/portato/ChatWindow';
 import { ModesFigure } from '@/portato/ModesFigure';
 import { ChatPhone, WorkPhone } from '@/portato/phone/HeroPhones';
@@ -50,7 +50,7 @@ export default function Hero({ modes }: { modes: ReactNode }) {
                 caption: (
                   <>
                     <span className={styles.both}>The same chat on the computer and on the phone. </span>
-                    The reply was recorded from <span className={styles.name}>{pdfModel.name}</span> on an{' '}
+                    The reply was recorded from <span className={styles.name}>{chatModel.name}</span> on an{' '}
                     <span className={styles.name}>{run.machine.short}</span>. The card statement is made up. The speed
                     is from that one reply, not a benchmark.
                   </>

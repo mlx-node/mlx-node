@@ -1,4 +1,4 @@
-import { conversations, pdfModel, workModel } from '@/data/portato-run';
+import { conversations, chatModel, workModel } from '@/data/portato-run';
 import type { TranscriptEntry } from '@dashboard/lib/types';
 
 import { Answer } from './markdown';
@@ -31,9 +31,9 @@ export function ChatPhone() {
     <Phone>
       <ThreadScreen
         title={pdf.title}
-        detail={pdfModel.name}
-        model={pdfModel.name}
-        effort={pdfModel.thinking}
+        detail={chatModel.name}
+        model={chatModel.name}
+        effort={chatModel.thinking}
         placeholder="Message"
       >
         <div className={styles.whole}>

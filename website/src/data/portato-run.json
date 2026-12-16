@@ -2,9 +2,8 @@
   "recorded": "By scripts/record-portato-run.ts from the session files of real Portato runs; `dates` names each capture.",
   "dates": {
     "pdf": "2026-12-16",
-    "letter": "2026-12-01",
-    "work": "2026-11-26",
-    "catalog": "2026-11-30"
+    "letter": "2026-12-16",
+    "work": "2026-11-26"
   },
   "conversations": {
     "pdf": {
@@ -70,64 +69,64 @@
       "now": 1797416699903
     },
     "letter": {
-      "id": "01a23125-ef11-7fd1-a9f9-661e00ad1a3b",
-      "title": "Analyze Letter Deadlines and Actions",
+      "id": "01a27e7e-f99e-73ca-8295-795fbc595ae5",
+      "title": "Identify Letter and Action Deadlines Briefly",
       "mode": "chat",
       "entries": [
         {
           "kind": "user",
-          "ts": 1796120899488,
+          "ts": 1797418580563,
           "text": "What is this letter, and what do I need to do by when? Answer briefly in English, with a small table.",
           "promptIndex": 0,
           "attachments": [
             {
               "kind": "image",
               "mediaType": "image/jpeg",
-              "bytes": 384577
+              "bytes": 188588
             }
           ]
         },
         {
           "kind": "thinking",
-          "ts": 1796120923590,
+          "ts": 1797418585503,
           "text": "",
-          "endTs": 1796120938790,
+          "endTs": 1797418589861,
           "timed": true
         },
         {
           "kind": "assistant",
-          "ts": 1796120927576,
-          "text": "\n\nThis is a **tax demand notice (督促状)** from **Hibari City**, reminding you to pay the **3rd installment** of your FY2026 (Reiwa 8) **city + prefectural tax**, which is past its original deadline.\n\n| Item | Detail |\n|---|---|\n| What it is | Unpaid city/prefectural tax reminder, FY2026, 3rd installment |\n| Amount due | **¥28,000** |\n| Pay by | **Fri, 2026‑12‑04** |\n| How to pay | Bank, any convenience store, smartphone app (scan the QR on the slip), or City Hall 1F tax window |\n\nUse the payment slip (納付書) below the cut line on the same page. A late surcharge may apply, and the city may take collection action if it stays unpaid past the deadline.\n\nNote: your 4th installment (¥28,000, due 2027‑02‑01) is separate — pay that with the slip you already have.",
-          "endTs": 1796120927576
+          "ts": 1797418586243,
+          "text": "It's a **tax payment reminder (督促状)** from the mayor of Hibari City, dated Dec 14, 2026 — your 3rd installment of prefectural/city inhabitant tax is still unpaid.\n\n| Item | Details |\n|---|---|\n| Amount due | ¥28,000 |\n| Original due date | Nov 30, 2026 (passed) |\n| **New deadline** | **Fri, Jan 15, 2027** |\n| Where to pay | Banks, convenience stores, or the Tax Division on the 1st floor of City Hall |\n\n**What to do:** pay ¥28,000 using the enclosed payment slip before January 15, 2027.",
+          "endTs": 1797418586243
         },
         {
           "kind": "turn-end",
-          "ts": 1796120927799,
+          "ts": 1797418586307,
           "stopReason": "end_turn",
-          "elapsedMs": 28310
+          "elapsedMs": 5744
         }
       ],
       "turns": [
         {
-          "promptId": "fdf4a020-7d7a-470f-948b-4f4d79c9d3c0",
-          "ts": 1796120927799,
-          "inputTokens": 4162,
-          "outputTokens": 1285,
-          "cachedTokens": 0,
+          "promptId": "18507a71-24f9-4cc7-8c86-ec5b9cbbfc6d",
+          "ts": 1797418586307,
+          "inputTokens": 3165,
+          "outputTokens": 919,
+          "cachedTokens": 2656,
           "reasoningTokens": 0,
-          "elapsedMs": 28310,
-          "ttftMs": 8702.246209,
-          "prefillMs": null,
-          "prefillTokens": null,
-          "prefillCalls": null,
+          "elapsedMs": 5744,
+          "ttftMs": 145.3685,
+          "prefillMs": 144.241,
+          "prefillTokens": 509,
+          "prefillCalls": 1,
           "modelCalls": 1,
-          "decodeTps": 66.65091176843836,
-          "model": "Qwen3.8-27B-UD-Q4_K_XL"
+          "decodeTps": 180.05300382674395,
+          "model": "Qwen4-35B-A3B-UD-Q6_K"
         }
       ],
-      "contextUsed": 5447,
-      "updatedAt": 1796120927830,
-      "now": 1796120940663
+      "contextUsed": 4084,
+      "updatedAt": 1797418586322,
+      "now": 1797418632809
     },
     "work": {
       "id": "01a216f4-6ec4-73a0-bd30-ca5d041ba1a7",
@@ -263,15 +262,15 @@
     }
   },
   "catalog": {
-    "label": "Qwen3.8-27B",
-    "description": "Best tool use — recommended default",
+    "label": "Qwen4-35B-A3B",
+    "description": "35B MoE (3B active) with vision and DFlash2 draft, reads 780K words",
     "builds": [
       {
-        "id": "UD-Q4_K_XL",
-        "hfRepo": "unsloth/Qwen3.8-27B-GGUF",
-        "sizeGb": 18.6,
+        "id": "UD-Q6_K",
+        "hfRepo": "unsloth/Qwen4-35B-A3B-GGUF",
+        "sizeGb": 51.9,
         "source": "Unsloth GGUF",
-        "slug": "qwen3.8-27b-gguf",
+        "slug": "qwen4-35b-a3b-gguf-ud-q6_k",
         "installed": true,
         "present": true,
         "heldBy": null,
@@ -282,15 +281,16 @@
         "localAssetsRevision": null,
         "located": null,
         "listed": true,
-        "included": "Vision included",
-        "assetsRepo": "Qwen/Qwen3.8-27B"
+        "note": "Recommended",
+        "included": "Q8_0 Engram streams from SSD · Vision and MTP fallback included",
+        "assetsRepo": "Qwen/Qwen4-35B-A3B"
       },
       {
-        "id": "UD-Q4_K_M",
-        "hfRepo": "unsloth/Qwen3.8-27B-GGUF",
-        "sizeGb": 17.5,
+        "id": "UD-Q4_K_XL",
+        "hfRepo": "unsloth/Qwen4-35B-A3B-GGUF",
+        "sizeGb": 47.4,
         "source": "Unsloth GGUF",
-        "slug": "qwen3.8-27b-gguf-ud-q4_k_m",
+        "slug": "qwen4-35b-a3b-gguf",
         "installed": false,
         "present": false,
         "heldBy": null,
@@ -301,17 +301,16 @@
         "localAssetsRevision": null,
         "located": null,
         "listed": false,
-        "note": "1.1 GB smaller",
-        "included": "Vision included",
-        "assetsRepo": "Qwen/Qwen3.8-27B"
+        "included": "Q8_0 Engram streams from SSD · Vision and MTP fallback included",
+        "assetsRepo": "Qwen/Qwen4-35B-A3B"
       }
     ],
     "isDefault": true,
     "draft": {
       "label": "DFlash2",
-      "hfRepo": "z-lab/Qwen3.8-27B-DFlash2",
-      "sizeGb": 3.85,
-      "slug": "qwen3.8-27b-dflash2",
+      "hfRepo": "RadixArk/Qwen4-35B-A3B-Dflash2",
+      "sizeGb": 0.79,
+      "slug": "qwen4-35b-a3b-dflash2",
       "installed": true,
       "present": true,
       "blockedByForeignDir": false,

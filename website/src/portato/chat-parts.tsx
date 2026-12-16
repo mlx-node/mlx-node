@@ -1,7 +1,7 @@
 // The parts the Chat and Work mocks share: the list column, the composer dock, the thread menu, the delete popover.
 // Each is the app's own component with the props pages/chat.tsx and pages/chat/list-pane.tsx give it; the values are
 // constants here, where the page computes them from live state.
-import { type pdfModel, run, type workModel } from '@/data/portato-run';
+import { chatModel, type workModel } from '@/data/portato-run';
 import { CompactField } from '@dashboard/components/arc-x/compact-field/compact-field';
 import { ComposerTray } from '@dashboard/components/arc-x/composer-tray/composer-tray';
 import { Composer } from '@dashboard/components/arc-x/composer/composer';
@@ -31,30 +31,25 @@ export const REMOVE: ConfirmContent = {
 };
 
 /** The model a message box names. */
-export type ComposerModel = Pick<
-  typeof run.model | typeof pdfModel | typeof workModel,
-  'name' | 'folder' | 'quant' | 'contextWindow'
->;
+export type ComposerModel = Pick<typeof chatModel | typeof workModel, 'name' | 'folder' | 'quant' | 'contextWindow'>;
 
 /**
- * The model menu, closed: only its chip ("Qwen3.8-27B High") is drawn. The rows are never shown, so they hold the
- * run's model alone (the app builds them from the loaded models with `modelBases()`).
+ * The model menu, closed: only its chip ("Qwen4-35B-A3B High") is drawn. The rows are never shown, so they hold the
+ * one model alone (the app builds them from the loaded models with `modelBases()`).
  */
 function bases(model: ComposerModel): ModelBaseOption[] {
-  const chat = model === run.model;
   return [
     {
       base: model.name,
-      ...(chat ? { note: 'Best tool use', recommended: true } : {}),
       state: 'loaded',
-      facts: chat ? ['reads 190K words'] : [],
+      facts: [],
       preselect: model.folder,
       variants: [
         {
           id: model.folder,
           label: model.quant,
           state: 'loaded',
-          facts: chat ? ['GGUF', '18.6 GB'] : [],
+          facts: [],
           effort: {
             levels: [
               { value: 'off', label: 'Off' },
@@ -121,7 +116,7 @@ export function composer(
   used: number,
   crowded: boolean,
   extra?: ReactNode,
-  model: ComposerModel = run.model,
+  model: ComposerModel = chatModel,
 ): ReactNode {
   return (
     <div className="grid gap-2">

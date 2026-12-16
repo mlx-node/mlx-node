@@ -128,7 +128,7 @@ describe('runFirstRunWizard', () => {
       'Hy4-flash',
     ]);
     expect(question.choices.map((c) => c.name)).toEqual([
-      'Qwen4-35B-A3B (~51.9 GB) — 35B MoE (3B active) with vision and DFlash2 draft, reads 780K words · streams Engram from SSD — recommended default',
+      'Qwen4-35B-A3B (~51.9 GB) — 35B MoE (3B active) with vision and DFlash2 draft, reads 780K words — recommended default',
       'Inkling-2-Mini (~20.2 GB) — Looped MoE with vision and DFlash2 draft, reads 780K words',
       'Qwen3.8-27B (~18.6 GB) — Dense 27B with vision and DFlash2 draft',
       'Qwen3.8-Flash-Next (~112.2 GB) — 125B MoE, 512 experts streamed from SSD',
