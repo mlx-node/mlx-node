@@ -40,15 +40,16 @@ concurrency:
 #     (windows-11-arm; PRs [CGU=16], release commits, or workflow_dispatch)
 #   done (ubuntu, always) ◀── every job above; the one required status
 #
-# `changes` (ubuntu) runs first. A PR that changes no native input skips
-# clippy, rust-tests-*, rust-int and the Linux/Windows builds, and `build`
-# reuses the addon of the PR's base commit on main. Push, dispatch and
-# model-e2e runs always run everything.
+# `changes` (ubuntu) runs first. A PR or a push to main that changes no native
+# input (an app, website, docs or TypeScript change) skips every job that
+# compiles or tests Rust, and `build` reuses an addon that an earlier run built
+# from the same native inputs. Release commits, dispatch and model-e2e runs
+# always run everything.
 #
 # The Rust test legs, `e2e-build`, and `ts-test-pure` do NOT wait for `build`:
-# they need no `.node` addon, so they start at t=0 in parallel with the native
-# build. Each macOS cargo job has its own rust-cache `shared-key` so it restores
-# the dependency set it actually compiles.
+# they need no `.node` addon, so they start in parallel with the native build.
+# Each macOS cargo job has its own rust-cache `shared-key` so it restores the
+# dependency set it actually compiles.
 env:
   CARGO_TERM_COLOR: always
   # rust-cache strips incremental artifacts before saving and every job starts
@@ -80,73 +81,105 @@ env:
   MLX_PREBUILT_CACHE_DIR: ${{ github.workspace }}/.mlx-prebuilt
 
 jobs:
-  # Native inputs are every path that is not TypeScript or Markdown, plus the
-  # TS and Markdown that the native build or the Rust tests read:
-  # packages/core/ (build.ts; metallib-select.ts is include_str!'d by a Rust
-  # test), vite.config.ts (imported by build.ts), crates/, and
-  # __test__/fixtures/ (read by Rust tests). The diff is the merge commit
-  # against its first parent, which is exactly what this PR adds to main.
+  # `native_inputs` lists every file that the native build or the Rust tests
+  # read, with its content hash. Rust jobs run when that list differs from the
+  # one of the parent commit, and the hash of the list (`key`) names the addon
+  # built from it. A path that no rule names counts as native, so a new
+  # top-level file or folder runs everything until a rule here says otherwise.
   changes:
     name: Changes
     if: >-
       github.event.action != 'labeled' ||
       github.event.label.name == 'model-e2e'
     runs-on: ubuntu-latest
+    permissions:
+      actions: read
+      contents: read
     outputs:
       rust: ${{ steps.diff.outputs.rust }}
+      key: ${{ steps.diff.outputs.key }}
       reuse_run: ${{ steps.diff.outputs.reuse_run }}
     steps:
       - uses: actions/checkout@v7
-        if: github.event_name == 'pull_request'
         with:
           fetch-depth: 2
           filter: blob:none
           sparse-checkout: .github
 
-      # With no native change, `build` reuses main's addon for the base commit.
-      # Main's Build of that commit may still run: the wait happens here, on an
-      # Ubuntu runner, so it holds no macOS slot that main's Build may need.
       - id: diff
         env:
           EVENT: ${{ github.event_name }}
+          BEFORE: ${{ github.event.before }}
           E2E: ${{ contains(github.event.pull_request.labels.*.name, 'model-e2e') }}
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           set -euo pipefail
-          rust=true
-          base=
-          if [ "$EVENT" = pull_request ] && [ "$E2E" != true ] && git rev-parse -q --verify 'HEAD^2' >/dev/null; then
-            base="$(git rev-parse 'HEAD^1')"
-            files="$(git diff --name-only --no-renames 'HEAD^1' HEAD)"
-            rust=false
-            while IFS= read -r path; do
+          native_inputs() {
+            git -c core.quotePath=false ls-tree -r "$1" | while IFS=$'\t' read -r entry path; do
               case "$path" in
-                crates/* | packages/core/* | __test__/fixtures/* | vite.config.ts | .github/*) rust=true ;;
-                *.ts | *.tsx | *.mts | *.cts | *.md | *.mdx) ;;
-                *) rust=true ;;
+                # build.ts and metallib-select.ts (include_str!'d by a Rust test),
+                # the config build.ts imports, and the data the Rust tests read.
+                crates/* | packages/core/* | vite.config.ts | fixtures/* | __test__/fixtures/*) ;;
+                # The apps, the TypeScript packages, the website and the docs.
+                apps/* | packages/* | website/* | docs/* | images/* | __test__/*) continue ;;
+                .github/workflows/desktop-release.yml | .github/workflows/ios-testflight.yml | .github/workflows/website.yml) continue ;;
+                .github/*) ;;
+                LICENSE | THIRD_PARTY_NOTICES | *.ts | *.tsx | *.mts | *.cts | *.md | *.mdx) continue ;;
+                # Only the build tools below count: an app dependency is not native.
+                yarn.lock) continue ;;
               esac
-            done <<< "$files"
+              printf '%s %s\n' "$entry" "$path"
+            done &&
+              git show "$1:yarn.lock" | grep -E '^  resolution: "(@napi-rs/cli|@oxc-node/[a-z-]+|vite-plus)@'
+          }
+
+          inputs="$(native_inputs HEAD)"
+          key="$(sha256sum <<< "$inputs" | cut -d ' ' -f 1)"
+
+          # The commit to compare with; empty runs everything. A PR run checks
+          # out the merge commit, so its first parent is main. A push of more
+          # than one commit and a release commit (same test as `release-check`)
+          # run everything.
+          base=
+          case "$EVENT" in
+            pull_request)
+              if [ "$E2E" != true ] && git rev-parse -q --verify 'HEAD^2' >/dev/null; then
+                base='HEAD^1'
+              fi ;;
+            push)
+              if [ "$(git rev-parse -q --verify 'HEAD^1')" = "$BEFORE" ] \
+                && ! git log -1 --pretty=%s | grep -q '^[0-9]\+\.[0-9]\+\.[0-9]\+'; then
+                base='HEAD^1'
+              fi ;;
+          esac
+
+          rust=true
+          if [ -n "$base" ]; then
+            base_inputs="$(native_inputs "$base")"
+            if [ "$base_inputs" = "$inputs" ]; then
+              rust=false
+            else
+              echo 'Changed native inputs (< before, > after):'
+              diff <(printf '%s\n' "$base_inputs") <(printf '%s\n' "$inputs") | grep '^[<>]' || true
+            fi
           fi
-          echo "Native inputs changed: $rust"
+          echo "Run the Rust jobs: $rust"
+
+          # `build` uploads `native-<key>` after its addon, so the run that holds
+          # this artifact has an addon for these inputs. A fork's run is not
+          # trusted: it can upload any file under this name.
           reuse_run=
           if [ "$rust" = false ]; then
-            run_id="$(gh run list --repo "$GITHUB_REPOSITORY" --workflow ci.yml \
-              --branch main --event push --commit "$base" --limit 1 \
-              --json databaseId --jq '.[0].databaseId // empty')" || run_id=
-            for _ in $(seq 1 50); do
-              [ -n "$run_id" ] || break
-              build="$(gh run view "$run_id" --repo "$GITHUB_REPOSITORY" --json status,jobs \
-                --jq '([.jobs[] | select(.name == "Build")][0] // {status: .status, conclusion: ""}) | "\(.status) \(.conclusion)"')" || build=error
-              case "$build" in
-                'completed success') reuse_run="$run_id"; break ;;
-                queued* | in_progress* | waiting* | pending* | requested*) sleep 30 ;;
-                *) break ;;
-              esac
-            done
-            echo "Main's Build for $base: ${build:-no run} (reuse run: ${reuse_run:-none})"
+            reuse_run="$(gh api "repos/$GITHUB_REPOSITORY/actions/artifacts?name=native-$key&per_page=100" \
+              --jq '[.artifacts[] | select(.expired | not) | .workflow_run
+                | select(.head_repository_id == .repository_id)][0].id // empty')" || reuse_run=
+            echo "Run with an addon for native-$key: ${reuse_run:-none}"
           fi
-          echo "rust=$rust" >> "$GITHUB_OUTPUT"
-          echo "reuse_run=$reuse_run" >> "$GITHUB_OUTPUT"
+          {
+            echo "rust=$rust"
+            echo "key=$key"
+            echo "reuse_run=$reuse_run"
+          } >> "$GITHUB_OUTPUT"
 
   # TypeScript typecheck + lint and `cargo fmt --check` need neither Metal nor
   # a compiled MLX, so they run on a Linux runner and stay out of the small
@@ -200,6 +233,9 @@ jobs:
       github.event.action != 'labeled' ||
       github.event.label.name == 'model-e2e'
     runs-on: macos-26
+    permissions:
+      actions: read
+      contents: read
     env:
       # build.rs downloads the prebuilt MLX asset with curl; an authenticated
       # request avoids anonymous GitHub rate limits.
@@ -209,11 +245,10 @@ jobs:
         with:
           submodules: recursive
 
-      # This PR changes no native input, so its addon is the one main built for
-      # the PR's base commit (`changes` waited for it). A failed download falls
-      # through to the native build below.
-      - name: Reuse main's build (no native input changed)
-        id: reuse_main
+      # No native input changed, so an earlier run already built this addon. A
+      # failed download falls through to the native build below.
+      - name: Reuse an earlier build (no native input changed)
+        id: reuse_native
         if: needs.changes.outputs.reuse_run != ''
         env:
           RUN_ID: ${{ needs.changes.outputs.reuse_run }}
@@ -221,21 +256,21 @@ jobs:
           set -euo pipefail
           if gh run download "$RUN_ID" --repo "$GITHUB_REPOSITORY" -n mlx-node -D packages/core/ \
             && gh run download "$RUN_ID" --repo "$GITHUB_REPOSITORY" -n mlx-metallib -D packages/core/; then
-            echo "Reused native artifacts from main run $RUN_ID (no rebuild)"
+            echo "Reused native artifacts from run $RUN_ID (no rebuild)"
             echo "reused=true" >> "$GITHUB_OUTPUT"
           else
-            echo "Could not download main run $RUN_ID artifacts; building natively."
+            echo "Could not download the artifacts of run $RUN_ID; building natively."
           fi
 
       - name: Setup Node.js
-        if: steps.reuse_main.outputs.reused != 'true'
+        if: steps.reuse_native.outputs.reused != 'true'
         uses: actions/setup-node@v7
         with:
           node-version: '26'
           cache: 'yarn'
 
       - name: Setup Rust
-        if: steps.reuse_main.outputs.reused != 'true'
+        if: steps.reuse_native.outputs.reused != 'true'
         uses: actions-rust-lang/setup-rust-toolchain@v2
         with:
           toolchain: stable
@@ -244,7 +279,7 @@ jobs:
           rustflags: ''
 
       - name: Cache Rust
-        if: steps.reuse_main.outputs.reused != 'true'
+        if: steps.reuse_native.outputs.reused != 'true'
         uses: Swatinem/rust-cache@v2
         with:
           # Don't cache ~/.cargo/bin — restoring it overwrites the
@@ -265,7 +300,7 @@ jobs:
           cache-on-failure: false
 
       - name: Cache prebuilt MLX
-        if: steps.reuse_main.outputs.reused != 'true'
+        if: steps.reuse_native.outputs.reused != 'true'
         uses: actions/cache@v6
         with:
           path: .mlx-prebuilt
@@ -274,14 +309,14 @@ jobs:
       # Only used when build.rs falls back to the source cmake build (MLX's
       # FetchContent pulls from github.com).
       - name: Configure GitHub token for CMake downloads
-        if: steps.reuse_main.outputs.reused != 'true'
+        if: steps.reuse_native.outputs.reused != 'true'
         run: |
           echo "machine github.com login x-access-token password ${{ secrets.GITHUB_TOKEN }}" >> ~/.netrc
           echo "machine objects.githubusercontent.com login x-access-token password ${{ secrets.GITHUB_TOKEN }}" >> ~/.netrc
           chmod 600 ~/.netrc
 
       - name: Install dependencies
-        if: steps.reuse_main.outputs.reused != 'true'
+        if: steps.reuse_native.outputs.reused != 'true'
         run: yarn install --immutable
 
       # On a `model-e2e` label opt-in the head SHA was already built by its
@@ -323,7 +358,7 @@ jobs:
       # `rust-cache`) so PRs share `main`'s dep cache while compiling workspace
       # crates in parallel instead of on one rustc thread.
       - name: Build native module
-        if: steps.reuse.outputs.reused != 'true' && steps.reuse_main.outputs.reused != 'true'
+        if: steps.reuse.outputs.reused != 'true' && steps.reuse_native.outputs.reused != 'true'
         env:
           CARGO_PROFILE_RELEASE_CODEGEN_UNITS: ${{ github.event_name == 'pull_request' && '16' || '1' }}
         run: yarn build
@@ -345,6 +380,16 @@ jobs:
           path: |
             packages/core/mlx.metallib
             packages/core/paged_attn.metallib
+      # Last, so a run that holds `native-<key>` also holds both artifacts above.
+      # `changes` finds the run by this name.
+      - name: Name the native inputs of this addon
+        env:
+          KEY: ${{ needs.changes.outputs.key }}
+        run: echo "$KEY" > "$RUNNER_TEMP/native-key.txt"
+      - uses: actions/upload-artifact@v7
+        with:
+          name: native-${{ needs.changes.outputs.key }}
+          path: ${{ runner.temp }}/native-key.txt
 
   build-linux-arm64:
     name: Build (Linux arm64 CUDA)
@@ -1385,18 +1430,20 @@ jobs:
   # every later commit while the label is present. The PR opt-in reuses the
   # `build` artifacts (no native rebuild; see the build job's reuse step).
   #
-  # Compile all `e2e-tests` binaries ONCE at t=0 (in parallel with `build` and
+  # Compile all `e2e-tests` binaries ONCE (in parallel with `build` and
   # `rust-tests-build`) so `model-test` / `model-test-gemma4` legs never rebuild
   # `mlx-sys` + `libmlx_core.rlib` three separate times. Stages shared metallibs
   # plus per-leg executable bundles.
   e2e-build:
     name: cargo build (e2e tests)
+    needs: changes
     if: >-
-      github.event_name == 'push' ||
-      github.event_name == 'workflow_dispatch' ||
-      github.event.label.name == 'model-e2e' ||
-      (github.event.action != 'labeled' &&
-       contains(github.event.pull_request.labels.*.name, 'model-e2e'))
+      needs.changes.outputs.rust == 'true' && (
+        github.event_name == 'push' ||
+        github.event_name == 'workflow_dispatch' ||
+        github.event.label.name == 'model-e2e' ||
+        (github.event.action != 'labeled' &&
+         contains(github.event.pull_request.labels.*.name, 'model-e2e')))
     runs-on: macos-26
     env:
       GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
@@ -1591,9 +1638,9 @@ jobs:
       - build
       - e2e-build
       - rust-tests-build
-    # push-to-main and manual dispatch always run. For PRs: a `labeled` event
-    # runs ONLY when the just-added label is `model-e2e` (github.event.label.name)
-    # — so unrelated label churn on an already-labeled PR is a no-op; a later
+    # Runs on push-to-main (native changes only, through `e2e-build`) and on
+    # manual dispatch. For PRs: a `labeled` event runs ONLY when the just-added
+    # label is `model-e2e` (github.event.label.name) — so unrelated label churn on an already-labeled PR is a no-op; a later
     # `synchronize` keeps re-running while the PR still carries the label
     # (full-set contains, gated to non-label actions).
     if: >-
