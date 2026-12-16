@@ -2775,8 +2775,10 @@ mod tests {
         w_u8[5 * k + 5] = 0u8;
         w_u8[6 * k + 6] = 255u8;
         let w_u32: Vec<u32> = w_u8
-            .chunks_exact(4)
-            .map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|&c| u32::from_le_bytes(c))
             .collect();
         let sc_f32 = vec![1.0f32; n * (k / 32)];
         let bias_f32 = vec![0.0f32; n];
