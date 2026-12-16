@@ -36,8 +36,9 @@ public enum PairingProblem: Error, Sendable, Equatable {
 }
 
 /// Pairs this device with one host. The checks and their order are those of the client in
-/// `packages/desktop/src/remote/manager.ts`: nothing made from the PIN leaves before the typed verification code
-/// matched the certificate, and it goes only over a connection pinned to that certificate.
+/// `packages/desktop/src/remote/manager.ts`: nothing made from the PIN leaves before the person checked the
+/// verification code (typed it, or compared ``foundCode``), and it goes only over a connection pinned to the
+/// certificate of that code.
 ///
 /// The app always asks for ``RemoteScope/control``. Engine only lends a computer's models to the agent of another
 /// computer, and a phone has no agent.
@@ -56,6 +57,9 @@ public final class PairingFlow {
     case failed(PairingProblem)
   }
   public private(set) var stage: Stage = .idle
+  /// The verification code of a host from the Nearby list, made from the certificate that answered. A fake host gets
+  /// its own code here, so the person must compare it with the code on the computer before the PIN goes out.
+  public private(set) var foundCode: String?
 
   private struct Session {
     var identity: HostIdentity
@@ -112,6 +116,7 @@ public final class PairingFlow {
     attempt = nil
     if let session, session.secret != nil, !session.isOver { withdraw(session) }
     session = nil
+    foundCode = nil
     stage = .idle
   }
 
@@ -152,6 +157,7 @@ public final class PairingFlow {
     let identity = session.identity
     if identity.scopes.isEmpty { throw PairingProblem.sharingOff }
     if !identity.scopes.contains(.control) { throw PairingProblem.engineOnly }
+    if expectedId != nil { foundCode = HostProof.shortCode(hostId: identity.id, fingerprint: identity.fingerprint) }
     if identity.isPairingOpen {
       self.session = session
       stage = .codes(name: identity.name, until: nil, problem: nil)

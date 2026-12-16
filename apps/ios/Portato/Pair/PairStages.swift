@@ -6,6 +6,8 @@ struct PairStages: View {
   let stage: PairingFlow.Stage
   /// The name of the request: an address until the computer tells its own name.
   let asked: String
+  /// See ``PairingFlow/foundCode``.
+  let foundCode: String?
   let submit: (_ code: String, _ pin: String) -> Void
   let again: () -> Void
   let close: () -> Void
@@ -67,7 +69,7 @@ struct PairStages: View {
     case .asking: asking
     case .codes:
       CodeStage(
-        name: name, until: until, problem: problem, isChecking: isChecking, submit: submit, cancel: close)
+        name: name, foundCode: foundCode, until: until, problem: problem, isChecking: isChecking, submit: submit, cancel: close)
     case .paired:
       if case .paired(let host) = stage {
         StagePage(title: "\(host.name) is connected", text: "You have Chat, Work and the engine here now.") { DrawnCheck() } actions: {

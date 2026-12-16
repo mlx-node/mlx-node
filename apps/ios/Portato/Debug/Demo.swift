@@ -61,7 +61,7 @@
       switch stage {
       case "pair-reaching": return .reaching(name: name)
       case "pair-asking": return .asking(name: name, until: .now + 112)
-      case "pair-codes": return .codes(name: name, until: .now + 112, problem: nil)
+      case "pair-codes", "pair-typed": return .codes(name: name, until: .now + 112, problem: nil)
       case "pair-wrong": return .codes(name: name, until: .now + 18, problem: .wrongPin)
       case "pair-done": return .paired(Demo.host)
       case "pair-failed": return .failed(.denied)
@@ -83,7 +83,7 @@
       .onAppear { value = fixed }
       .sheet(isPresented: Binding(get: { value != nil }, set: { if !$0 { value = nil } })) {
         PairStages(
-          stage: value ?? .idle, asked: "Studio Mac",
+          stage: value ?? .idle, asked: "Studio Mac", foundCode: stage == "pair-typed" ? nil : "4F7A-09C2",
           submit: { _, pin in
             value = .checking(name: "Studio Mac")
             Task {

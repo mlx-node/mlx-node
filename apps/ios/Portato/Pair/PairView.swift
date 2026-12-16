@@ -41,7 +41,7 @@ struct PairView: View {
       .sheet(isPresented: isPairing) {
         if let flow, let request {
           PairStages(
-            stage: flow.stage, asked: request.name,
+            stage: flow.stage, asked: request.name, foundCode: flow.foundCode,
             submit: { flow.submit(verificationCode: $0, pin: $1) }, again: { send(request) },
             close: { isPairing.wrappedValue = false },
             start: { _ in isPairing.wrappedValue = false })

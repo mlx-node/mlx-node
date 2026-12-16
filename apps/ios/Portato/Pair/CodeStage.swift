@@ -1,9 +1,11 @@
 import PortatoKit
 import SwiftUI
 
-/// The verification code and the PIN that the host shows.
+/// The PIN and the verification code that the host shows, in the order of its dialog.
 struct CodeStage: View {
   let name: String
+  /// The code of a found host. The person compares it and does not type it.
+  let foundCode: String?
   let until: Date?
   let problem: PairingProblem?
   let isChecking: Bool
@@ -24,7 +26,7 @@ struct CodeStage: View {
   @State private var shownSends = 0
   @FocusState private var focus: Field?
 
-  private var cleanCode: String { String(code.uppercased().filter(\.isHexDigit).prefix(8)) }
+  private var cleanCode: String { String((foundCode ?? code).uppercased().filter(\.isHexDigit).prefix(8)) }
   private var cleanPin: String { String(pin.filter { $0.isASCII && $0.isNumber }.prefix(6)) }
   private var isBusy: Bool { isChecking || isWaiting }
   private var isAnswered: Bool { isWaiting && shownSends == sends && !isChecking }
@@ -32,20 +34,27 @@ struct CodeStage: View {
   var body: some View {
     ScrollView {
       VStack(alignment: .leading, spacing: 20) {
-        Text("Enter the codes from \(name)").font(.display(.title3)).accessibilityAddTraits(.isHeader)
-        CodeCells(
-          label: "Verification code", groups: [4, 4], separator: "-", text: $code, problem: codeProblem,
-          isFocused: focus == .code, note: "The verification code proves that this is your computer."
-        )
-        .keyboardType(.asciiCapable)
-        .focused($focus, equals: .code)
-        .shake(codeShakes)
+        Text(foundCode == nil ? "Enter the codes from \(name)" : "Enter the PIN from \(name)")
+          .font(.display(.title3)).accessibilityAddTraits(.isHeader)
         CodeCells(
           label: "PIN", groups: [3, 3], separator: nil, text: $pin, problem: pinProblem, isFocused: focus == .pin
         )
         .keyboardType(.numberPad)
         .focused($focus, equals: .pin)
         .shake(pinShakes)
+        if foundCode != nil {
+          CodeCells(
+            label: "Verification code", groups: [4, 4], separator: "-", text: .constant(cleanCode), problem: nil,
+            isFocused: false, note: "Check that \(name) shows the same code. If it does not, tap Cancel.", isFixed: true)
+        } else {
+          CodeCells(
+            label: "Verification code", groups: [4, 4], separator: "-", text: $code, problem: codeProblem,
+            isFocused: focus == .code, note: "The verification code proves that this is your computer."
+          )
+          .keyboardType(.asciiCapable)
+          .focused($focus, equals: .code)
+          .shake(codeShakes)
+        }
         if let otherProblem { ProblemLine(text: otherProblem) }
         if let until { PinTime(until: until) }
       }
@@ -71,7 +80,7 @@ struct CodeStage: View {
       .padding(.vertical, 12)
     }
     .onAppear {
-      focus = .code
+      focus = .pin
       show(problem)
     }
     .onChange(of: code) {
@@ -83,8 +92,15 @@ struct CodeStage: View {
       if pin != cleanPin { pin = cleanPin }
       if !pin.isEmpty { pinProblem = nil }
     }
-    .onChange(of: cleanCode.count == 8) { _, isFull in if isFull { focus = .pin } }
-    .onChange(of: cleanPin.count == 6) { _, isFull in if isFull { send() } }
+    .onChange(of: cleanPin.count == 6) { _, isFull in
+      // With a found code the person taps Pair, so that there is time to compare it.
+      guard isFull, foundCode == nil else { return }
+      if cleanCode.count == 8 { send() } else { focus = .code }
+    }
+    .onChange(of: cleanCode.count == 8) { _, isFull in
+      guard isFull else { return }
+      if cleanPin.count == 6 { send() } else { focus = .pin }
+    }
     .task(id: sends) {
       guard sends > 0 else { return }
       try? await Task.sleep(for: .milliseconds(400))
@@ -100,8 +116,7 @@ struct CodeStage: View {
 
   private func send() {
     let (code, pin) = (cleanCode, cleanPin)
-    guard !isBusy, pin.count == 6 else { return }
-    guard code.count == 8 else { return focus = .code }
+    guard !isBusy, pin.count == 6, code.count == 8 else { return }
     otherProblem = nil
     isWaiting = true
     sends += 1
@@ -135,20 +150,29 @@ private struct CodeCells: View {
   let problem: String?
   let isFocused: Bool
   var note: String?
+  /// Shows the text and takes no typing.
+  var isFixed = false
 
   var body: some View {
     VStack(alignment: .leading, spacing: 8) {
       Text(label).font(.ui(.subheadline, .medium)).accessibilityHidden(true)
-      ZStack {
-        TextField("", text: $text)
-          .textInputAutocapitalization(.characters)
-          .autocorrectionDisabled()
-          .foregroundStyle(.clear)
-          .tint(.clear)
-          .frame(height: 52)
+      if isFixed {
+        cells
+          .accessibilityElement(children: .ignore)
           .accessibilityLabel(label)
-          .accessibilityHint(problem ?? note ?? "")
-        cells.allowsHitTesting(false).accessibilityHidden(true)
+          .accessibilityValue(text.map(String.init).joined(separator: " "))
+      } else {
+        ZStack {
+          TextField("", text: $text)
+            .textInputAutocapitalization(.characters)
+            .autocorrectionDisabled()
+            .foregroundStyle(.clear)
+            .tint(.clear)
+            .frame(height: 52)
+            .accessibilityLabel(label)
+            .accessibilityHint(problem ?? note ?? "")
+          cells.allowsHitTesting(false).accessibilityHidden(true)
+        }
       }
       if let problem {
         ProblemLine(text: problem)
@@ -179,7 +203,7 @@ private struct CodeCells: View {
       .font(.code(.title3, .medium))
       .minimumScaleFactor(0.6)
       .frame(maxWidth: .infinity, minHeight: 48)
-      .background(Theme.muted, in: .rect(cornerRadius: 10, style: .continuous))
+      .background(isFixed ? Theme.surface : Theme.muted, in: .rect(cornerRadius: 10, style: .continuous))
       .overlay {
         RoundedRectangle(cornerRadius: 10, style: .continuous)
           .strokeBorder(

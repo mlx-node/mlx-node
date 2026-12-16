@@ -26,7 +26,7 @@ itself. The host refuses any other key exchange. No public API reads the group t
 | -------------- | --------------------------------------------------------------------------------------------------- |
 | Find a host    | Bonjour `_portato._tcp`, an address, or a pairing code                                              |
 | Check it       | `GET /remote/info`: the pin, the host id and the ML-DSA signature must agree                        |
-| Pair           | `POST /remote/pair/request`, Approve on the host, then the verification code and the PIN            |
+| Pair           | `POST /remote/pair/request`, Approve on the host, then the PIN and the verification code            |
 | Use it         | `WS /remote/rpc`: the dashboard's own routes and streams (`packages/dashboard/src/rpc/protocol.ts`) |
 | Away from home | The Cloudflare relay. The same pinned TLS runs inside the relay stream                              |
 
@@ -35,8 +35,10 @@ models to the agent on another computer, and a phone has no agent. So the host's
 such a request, and a host that shares its engine only refuses it. An older host ignores the field and shows the
 choice. If its owner picks Engine only, the app stops and says what to change.
 
-The person types the host's verification code. The app compares it with the code it computed, and sends nothing made
-from the PIN before they agree. The app never shows its own computed code.
+The person types the PIN. For a computer from the Nearby list, the app fills the verification code that it computed
+from the certificate, and the person compares it with the code on the computer before Pair. A fake computer has another
+code. The PIN proof is a fast HMAC, so a fake computer that gets one finds the PIN at once: this is why a full PIN does
+not send itself here. For a typed address, the person types the code too, and the app compares the two codes.
 
 The app uses Network.framework and not URLSession, because App Transport Security refuses a pinned self-signed
 certificate on a host outside the local network.

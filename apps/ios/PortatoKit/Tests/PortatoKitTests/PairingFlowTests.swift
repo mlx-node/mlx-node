@@ -127,6 +127,7 @@ private final class FakeHost: PairingTransport {
     flow.submit(verificationCode: Vectors.shortCode, pin: "042137")
     host.poll(approved)
     try await reachCodes(flow, nil)
+    #expect(flow.foundCode == nil)
 
     flow.submit(verificationCode: "0000-0000", pin: "042137")
     try await reachCodes(flow, .wrongVerificationCode)
@@ -151,6 +152,22 @@ private final class FakeHost: PairingTransport {
     #expect(secrets.read(saved.id)?.token == "token")
     flow.cancel()
     #expect(host.sent("DELETE", "/").isEmpty)
+  }
+
+  @Test func aFoundHostBringsItsCode() async throws {
+    let host = FakeHost {
+      $0.polls = [approved]
+      $0.pair = [FakeHost.paired()]
+    }
+    let flow = flow(host)
+    flow.request(NearbyHost(id: Vectors.hostId, name: "Mac", deviceKind: "mac", canPair: true))
+    try await reachCodes(flow, nil)
+    #expect(flow.foundCode == Vectors.shortCode)
+    #expect(host.sent("POST", "/remote/pair").allSatisfy { $0.json.pinProof.isNull })
+    flow.submit(verificationCode: flow.foundCode ?? "", pin: "042137")
+    try await reach(flow, "paired") { if case .paired = $0 { true } else { false } }
+    flow.cancel()
+    #expect(flow.foundCode == nil)
   }
 
   @Test func openPairingNeedsNoRequest() async throws {
