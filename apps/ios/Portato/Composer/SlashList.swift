@@ -23,6 +23,8 @@ struct SlashList: View {
   let mode: ChatMode
   let run: (Slash.AppCommand) -> Void
   let insert: (String) -> Void
+  /// Five rows and a half: the half row says that there is more.
+  @ScaledMetric(relativeTo: .footnote) private var limit: CGFloat = 286
 
   private struct Row: Identifiable {
     var id: String { name }
@@ -56,20 +58,24 @@ struct SlashList: View {
         Text("No such command here.").font(.ui(.footnote)).foregroundStyle(Theme.secondary).padding(14)
           .frame(maxWidth: .infinity, alignment: .leading)
       } else {
-        ScrollView {
-          VStack(alignment: .leading, spacing: 0) {
-            ForEach(groups, id: \.title) { group in
-              GroupLabel(title: group.title).padding(.horizontal, 14).padding(.top, 12).padding(.bottom, 2)
-              ForEach(group.rows) { row($0) }
+        HeightCap(limit: limit) {
+          ScrollView {
+            VStack(alignment: .leading, spacing: 0) {
+              ForEach(groups, id: \.title) { group in
+                GroupLabel(title: group.title).padding(.horizontal, 14).padding(.top, 12).padding(.bottom, 2)
+                ForEach(group.rows) { row($0) }
+              }
             }
-            if mode == .work, agent == nil {
-              Text("More after the first message").font(.ui(.footnote)).foregroundStyle(Theme.tertiary).padding(14)
-            }
+            .padding(.bottom, 8)
           }
+          .scrollIndicatorsFlash(onAppear: true)
         }
-        .frame(maxHeight: 264)
-        .fixedSize(horizontal: false, vertical: true)
-        .scrollBounceBehavior(.basedOnSize)
+        if mode == .work, agent == nil {
+          Theme.border.frame(height: 1)
+          Text("More after the first message").font(.ui(.footnote)).foregroundStyle(Theme.tertiary)
+            .padding(.horizontal, 14).padding(.vertical, 10)
+            .frame(maxWidth: .infinity, alignment: .leading)
+        }
       }
     }
     .card(radius: Theme.panelRadius)
@@ -96,5 +102,19 @@ struct SlashList: View {
       .contentShape(.rect)
     }
     .buttonStyle(.plain)
+  }
+}
+
+/// As high as its content, up to a limit and to the room above the keyboard.
+private struct HeightCap: Layout {
+  let limit: CGFloat
+
+  func sizeThatFits(proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) -> CGSize {
+    let ideal = subviews.first?.sizeThatFits(ProposedViewSize(width: proposal.width, height: nil)) ?? .zero
+    return CGSize(width: proposal.width ?? ideal.width, height: min(ideal.height, limit, proposal.height ?? limit))
+  }
+
+  func placeSubviews(in bounds: CGRect, proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) {
+    subviews.first?.place(at: bounds.origin, proposal: ProposedViewSize(bounds.size))
   }
 }

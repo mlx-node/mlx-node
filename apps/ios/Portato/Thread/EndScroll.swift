@@ -10,6 +10,8 @@ struct EndScroll<Content: View>: View {
   @State private var position = ScrollPosition(edge: .bottom)
   @State private var isAtEnd = true
   @State private var isTouched = false
+  /// The person writes in a row, for example in an email: the page stays at that field.
+  @FocusState private var isWriting: Bool
   /// How far down the page was during this touch. A slow drag moves less than a point in each frame.
   @State private var lowest: CGFloat = 0
   @State private var hasNews = false
@@ -25,6 +27,7 @@ struct EndScroll<Content: View>: View {
   var body: some View {
     ScrollView {
       LazyVStack(spacing: 0) { content }
+        .focused($isWriting)
         .padding(.horizontal, 16)
         .padding(.bottom, 16)
         .onGeometryChange(for: CGFloat.self) { $0.size.height } action: { new in
@@ -39,12 +42,13 @@ struct EndScroll<Content: View>: View {
     .defaultScrollAnchor(isSettled ? nil : .bottom, for: .sizeChanges)
     .scrollPosition($position)
     .scrollDismissesKeyboard(.interactively)
+    .tapHidesKeyboard()
     .onScrollPhaseChange { _, phase in
       let wasTouched = isTouched
       isTouched = phase == .tracking || phase == .interacting || phase == .decelerating
       if isTouched, !wasTouched { lowest = place?.top ?? 0 }
       // What came under the finger waits for its end.
-      if wasTouched, !isTouched, isAtEnd { goToEnd(animated: true) }
+      if wasTouched, !isTouched, isAtEnd, !isWriting { goToEnd(animated: true) }
     }
     .onScrollGeometryChange(for: Place.self) { Place($0) } action: { old, new in
       place = new
@@ -60,10 +64,10 @@ struct EndScroll<Content: View>: View {
       }
       guard isAtEnd else { return }
       hasNews = false
-      guard isResized, isSettled, new.gap > 1 else { return }
+      guard isResized, isSettled, abs(new.way) > 1 else { return }
       Task {
         // A finger that came down in the same moment is known only now.
-        if isAtEnd, !isTouched { goToEnd(animated: new.gap < new.room) }
+        if isAtEnd, !isTouched, !isWriting { goToEnd(animated: new.gap < new.room) }
       }
     }
     .task {
@@ -104,7 +108,9 @@ struct EndScroll<Content: View>: View {
     var gap: CGFloat { content - top - room }
     var isEnd: Bool { gap <= 40 }
     /// The position of the end, as `scrollTo(y:)` counts it: from below the title bar.
-    var end: CGFloat { top + gap + bar }
+    var end: CGFloat { max(0, top + gap + bar) }
+    /// How far the page is from the end. It is negative when the keyboard went away and the page is still high.
+    var way: CGFloat { end - top - bar }
 
     init(_ geometry: ScrollGeometry) {
       bar = geometry.contentInsets.top

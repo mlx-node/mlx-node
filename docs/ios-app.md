@@ -82,6 +82,7 @@ Sidebar (drag right, or the menu button)     Page
   a change of mode or of computer loses no draft. A wide iPad shows the sidebar as a fixed column.
 - A tap on Chat or Work changes the list in the open sidebar. A second tap goes to the page.
 - The sidebar opens with a drag right from any point. Code and tables that are scrolled to the right keep the drag.
+- A tap beside the buttons, or a drag down to the keyboard, hides the keyboard (`Design/Keyboard.swift`).
 - Work rows are grouped as on the desktop: newest folder first, 5 rows and the running ones, then "Show all".
   `ConversationGroup` in PortatoKit has the rules.
 - The start page of Work has the folder and the branch under the message box, as the desktop has. The first folder is

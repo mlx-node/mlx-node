@@ -16,6 +16,8 @@ final class Draft {
   var plan: Bool?
   /// Groups of files that the app reads now.
   var reads = 0
+  /// A message or a stop is on its way. The page can go and come back meanwhile.
+  var isSending = false
   var hasText: Bool { !text.allSatisfy(\.isWhitespace) }
   var isEmpty: Bool { !hasText && attachments.isEmpty }
 

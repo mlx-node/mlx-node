@@ -30,7 +30,7 @@ struct MainView: View {
     .animation(drag == nil ? Motion.pick(Motion.smooth, reduce: reduce) : nil, value: open)
     .gesture(
       SidebarPan(isOn: !isWide, isOpen: navigator.isSidebarOpen) { way in
-        if drag == nil { endEditing() }
+        if drag == nil { Keyboard.hide() }
         drag = min(1, max(0, (navigator.isSidebarOpen ? 1 : 0) + way / 280))
       } ended: { way, speed in
         let end = (navigator.isSidebarOpen ? 1 : 0) + (way + speed * 0.2) / 280
@@ -38,7 +38,7 @@ struct MainView: View {
         navigator.isSidebarOpen = end > 0.5
       }
     )
-    .onChange(of: navigator.isSidebarOpen) { _, isOpen in if isOpen { endEditing() } }
+    .onChange(of: navigator.isSidebarOpen) { _, isOpen in if isOpen { Keyboard.hide() } }
     .sensoryFeedback(.impact(weight: .light), trigger: navigator.isSidebarOpen)
     .environment(navigator)
     .sheet(isPresented: $navigator.isPairing) {
@@ -96,10 +96,6 @@ struct MainView: View {
       case .conversation(let id): ConversationView(session: session, id: id, mode: mode).id(id)
       }
     }
-  }
-
-  private func endEditing() {
-    UIApplication.shared.sendAction(#selector(UIResponder.resignFirstResponder), to: nil, from: nil, for: nil)
   }
 }
 

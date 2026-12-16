@@ -32,13 +32,13 @@ struct Composer<Pills: View>: View {
   @State private var isImporting = false
   @State private var isBrowsing = false
   @State private var isWebOpen = false
-  @State private var isSending = false
   @State private var problem: String?
   @State private var sent = 0
   @FocusState private var isFocused: Bool
 
   private var plans: Bool { mode == .work && (draft.plan ?? isPlanning) }
   private var isReading: Bool { draft.reads > 0 }
+  private var isSending: Bool { draft.isSending }
   private var showsStop: Bool { isBusy && draft.isEmpty }
   private var fileProblem: String? {
     if !takesImages, let blind = draft.attachments.first(where: \.needsSight) {
@@ -326,10 +326,11 @@ struct Composer<Pills: View>: View {
 
   private func press(_ action: @escaping () async -> Void) {
     guard !isSending else { return }
-    isSending = true
+    let draft = draft
+    draft.isSending = true
     Task {
       await action()
-      isSending = false
+      draft.isSending = false
     }
   }
 }
