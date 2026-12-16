@@ -602,12 +602,22 @@ impl GgufTensorInfo {
         self.dims.iter().rev().map(|&d| d as i64).collect()
     }
 
+    /// Whether this descriptor is a 1-D zero-element sentinel tensor (e.g.,
+    /// `__index_timestep_zero__` in Unsloth Qwen-Image-Edit GGUF files, where
+    /// `n_dims = 1`, `dims = [0]`, and payload is 0 bytes).
+    pub fn is_empty_sentinel(&self) -> bool {
+        self.n_dims == 1 && self.dims.first() == Some(&0)
+    }
+
     /// Total number of elements
     ///
     /// `dims` come straight off the GGUF header, so the product is checked: a
     /// hostile descriptor that overflows u64 is an `Err`, not a panic or a
     /// silently wrapped count.
     pub fn num_elements(&self) -> Result<u64> {
+        if self.is_empty_sentinel() {
+            return Ok(0);
+        }
         self.dims
             .iter()
             .try_fold(1u64, |acc, &d| acc.checked_mul(d))
@@ -654,6 +664,14 @@ pub struct GgufFile {
     pub alignment: u64,
     /// Byte offset where tensor data begins
     pub data_offset: u64,
+}
+
+impl GgufFile {
+    /// Returns `true` if the GGUF header declares a tensor with the given exact
+    /// name (including 0-element sentinel tensors such as `__index_timestep_zero__`).
+    pub fn has_tensor(&self, name: &str) -> bool {
+        self.tensors.iter().any(|t| t.name == name)
+    }
 }
 
 // ── Binary Reader Helpers ───────────────────────────────────────────────────
@@ -927,7 +945,10 @@ pub fn parse_gguf_reader(mut reader: impl Read + Seek) -> Result<GgufFile> {
         for _ in 0..n_dims {
             let dim = read_u64(&mut reader)
                 .map_err(|e| Error::from_reason(format!("Failed to read tensor dim: {e}")))?;
-            if dim == 0 {
+            // Multi-dim tensors may never have a zero dimension; 1-D unquantized
+            // sentinel tensors (e.g. `__index_timestep_zero__`) are validated
+            // below once `tensor_type` is known.
+            if dim == 0 && n_dims != 1 {
                 return Err(Error::from_reason(format!(
                     "zero tensor dimension for {name}"
                 )));
@@ -978,6 +999,11 @@ pub fn parse_gguf_reader(mut reader: impl Read + Seek) -> Result<GgufFile> {
             }
         };
 
+        if dims[0] == 0 && tensor_type.is_quantized() {
+            return Err(Error::from_reason(format!(
+                "zero tensor dimension for {name}"
+            )));
+        }
         if !dims[0].is_multiple_of(tensor_type.block_size() as u64) {
             return Err(Error::from_reason(format!(
                 "tensor row is not block aligned: {name}"
@@ -2252,6 +2278,9 @@ pub fn load_gguf_tensors<P: AsRef<Path>>(
     let mut weights = HashMap::new();
 
     for (i, tensor) in gguf.tensors.iter().enumerate() {
+        if tensor.is_empty_sentinel() {
+            continue;
+        }
         if options.verbose && (i % 50 == 0 || i == gguf.tensors.len() - 1) {
             info!(
                 "Loading tensor {}/{}: {} ({}, shape {:?})",
@@ -2300,6 +2329,9 @@ fn load_gguf_tensor_impl(
     tensor: &GgufTensorInfo,
     options: GgufLoadOptions,
 ) -> Result<Vec<(String, MxArray)>> {
+    if tensor.is_empty_sentinel() {
+        return Ok(Vec::new());
+    }
     if is_gather_only_mxfp8(tensor) {
         // Checked before any read: DeepSeek-V4.1's 202 GB engram table is
         // gathered row by row and must never be loaded as a whole tensor.

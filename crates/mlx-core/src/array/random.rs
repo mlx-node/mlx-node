@@ -55,3 +55,35 @@ impl MxArray {
         MxArray::from_handle(handle, "categorical")
     }
 }
+
+impl MxArray {
+    /// Seed MLX's thread-local PRNG.
+    pub fn seed(seed: u64) {
+        unsafe {
+            sys::mlx_seed(seed);
+        }
+    }
+
+    /// Sample from a normal distribution using an explicit per-call PRNG key
+    /// derived from `seed`, without mutating MLX's default PRNG state.
+    pub fn random_normal_seeded(
+        shape: &[i64],
+        mean: f64,
+        std: f64,
+        dtype: Option<DType>,
+        seed: u64,
+    ) -> Result<Self> {
+        let dt = dtype.unwrap_or(DType::Float32);
+        let handle = unsafe {
+            sys::mlx_array_random_normal_seeded(
+                shape.as_ptr(),
+                shape.len(),
+                mean as f32,
+                std as f32,
+                dt.code(),
+                seed,
+            )
+        };
+        MxArray::from_handle(handle, "random_normal_seeded")
+    }
+}

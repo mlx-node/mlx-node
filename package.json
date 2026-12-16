@@ -23,6 +23,7 @@
   "devDependencies": {
     "@mlx-node/asr": "workspace:*",
     "@mlx-node/cli": "workspace:*",
+    "@mlx-node/image": "workspace:*",
     "@mlx-node/internal-tools": "workspace:*",
     "@mlx-node/lm": "workspace:*",
     "@mlx-node/privacy": "workspace:*",

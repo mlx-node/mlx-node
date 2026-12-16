@@ -990,6 +990,19 @@ mlx_array* mlx_array_random_normal(const int64_t* shape,
   return reinterpret_cast<mlx_array*>(new array(std::move(arr)));
 }
 
+mlx_array* mlx_array_random_normal_seeded(const int64_t* shape,
+                                          size_t ndim,
+                                          float mean,
+                                          float std,
+                                          int32_t dtype,
+                                          uint64_t seed) {
+  Shape target_shape = make_shape(shape, ndim);
+  array key = mlx::core::random::key(seed);
+  array arr = mlx::core::random::normal(
+      target_shape, to_mlx_dtype(dtype), mean, std, key);
+  return reinterpret_cast<mlx_array*>(new array(std::move(arr)));
+}
+
 mlx_array* mlx_array_randint(const int64_t* shape,
                              size_t ndim,
                              int32_t low,
@@ -1202,7 +1215,8 @@ mlx_array* mlx_array_pad(mlx_array* handle,
   for (size_t i = 0; i < ndim; ++i) {
     pad_pairs.push_back({pad_width[i * 2], pad_width[i * 2 + 1]});
   }
-  array result = mlx::core::pad(*arr, pad_pairs, array(constant_value));
+  array result =
+      mlx::core::pad(*arr, pad_pairs, array(constant_value, arr->dtype()));
   return reinterpret_cast<mlx_array*>(new array(std::move(result)));
 }
 

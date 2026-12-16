@@ -711,6 +711,15 @@ fn dequantize_target_chunk_bf16(
             }
             Ok(bf16)
         }
+        EmbeddedLmHead::Proj(LinearProj::SplashTiled64Q8(sq8)) => {
+            let deq = sq8.dequantized_weight()?;
+            let slice = deq.slice_axis(0, start, end)?;
+            if slice.dtype()? == DType::BFloat16 {
+                Ok(slice)
+            } else {
+                slice.astype(DType::BFloat16)
+            }
+        }
     }
 }
 
@@ -729,6 +738,7 @@ pub fn target_head_weight_handle(target_head: EmbeddedLmHead<'_>) -> Option<Arc<
             }
             Some(Arc::clone(&ql.get_weight().handle))
         }
+        EmbeddedLmHead::Proj(LinearProj::SplashTiled64Q8(_)) => None,
     }
 }
 
@@ -738,6 +748,7 @@ fn target_head_row_count(target_head: EmbeddedLmHead<'_>) -> Result<i64> {
         EmbeddedLmHead::Proj(LinearProj::Quantized(ql)) | EmbeddedLmHead::Quantized(ql) => {
             ql.get_weight().shape_at(0)
         }
+        EmbeddedLmHead::Proj(LinearProj::SplashTiled64Q8(sq8)) => Ok(sq8.out_features()),
     }
 }
 

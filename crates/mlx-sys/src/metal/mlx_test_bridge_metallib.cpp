@@ -37,6 +37,9 @@ const std::vector<std::string>& kernel_names();
 namespace mlx::core::qwen4_prefill_moe {
 const std::vector<std::string>& kernel_names();
 }
+namespace mlx::core::qwen_image_ops {
+const std::vector<std::string>& kernel_names();
+}
 #endif
 
 // True on a Metal device of no Apple GPU family (a hosted VM GPU): its
@@ -58,7 +61,8 @@ extern "C" bool mlx_test_gpu_lacks_apple_family() {
 }
 
 // `family` is "segmented_sdpa", "affine_mixed", "mixed_projection",
-// "splash_moe", "paged_prefill", "inkling2" or "qwen4". `counts` receives
+// "splash_moe", "paged_prefill", "inkling2", "qwen4", "dflash2_attention",
+// or "qwen_image". `counts` receives
 // {names the dispatcher can request, the family's functions in the library,
 // pipelines built}. `report` receives "missing <name>" / "unexpected <name>"
 // lines.
@@ -364,6 +368,21 @@ extern "C" bool mlx_test_bridge_metallib_check(const char *family,
           fast::paged::get_prebuilt_kernel(d, "dflash2_attention", "dflash2_attention", name);
         }
         return int64_t(names.size());
+      };
+    } else if (std::strcmp(family, "qwen_image") == 0) {
+      prefix = "qwen_image_";
+      names = qwen_image_ops::kernel_names();
+      build = [&d, &names] {
+        const bool nax_ok =
+            metal::is_nax_available() && d.get_architecture_gen() >= 17;
+        int64_t built = 0;
+        for (const auto& name : names) {
+          const bool is_nax_only = name.find("_nax_") != std::string::npos;
+          if (!nax_ok && is_nax_only) continue;
+          fast::paged::get_prebuilt_kernel(d, "qwen_image", "ops", name);
+          ++built;
+        }
+        return built;
       };
     } else {
       return false;

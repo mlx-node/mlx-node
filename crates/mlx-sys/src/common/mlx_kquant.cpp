@@ -13,10 +13,12 @@
 #include "mlx/ops.h"
 #include "mlx/transforms_impl.h"
 
+#include <cstdint>
 #include <cstdio>
 #include <memory>
 #include <numeric>
 #include <sstream>
+#include <typeinfo>
 
 namespace mlx::core::kquant {
 
@@ -550,7 +552,55 @@ bool KQuantMatmulEpilogue::is_equivalent(const Primitive &other) const {
 
 std::vector<Shape>
 KQuantMatmulEpilogue::output_shapes(const std::vector<array> &inputs) {
+  if (epilogue_ == StoreEpilogue::Bias ||
+      epilogue_ == StoreEpilogue::BiasGeluApprox) {
+    auto out_shape = inputs[0].shape();
+    out_shape.back() = inputs[1].shape(-2);
+    return {std::move(out_shape)};
+  }
   return {inputs[4].shape()};
+}
+
+bool KQuantMatmulLoraEpilogue::is_equivalent(const Primitive &other) const {
+  if (typeid(*this) != typeid(other)) {
+    return false;
+  }
+  const auto &o = static_cast<const KQuantMatmulLoraEpilogue &>(other);
+  return group_size_ == o.group_size_ && bits_ == o.bits_ && mode_ == o.mode_ &&
+         has_bias_ == o.has_bias_ && apply_gelu_ == o.apply_gelu_;
+}
+
+std::vector<Shape>
+KQuantMatmulLoraEpilogue::output_shapes(const std::vector<array> &inputs) {
+  auto out_shape = inputs[0].shape();
+  out_shape.back() = inputs[1].shape(0);
+  return {std::move(out_shape)};
+}
+
+bool KQuantMatmulGeluI8Out::is_equivalent(const Primitive &other) const {
+  if (typeid(*this) != typeid(other)) {
+    return false;
+  }
+  const auto &o = static_cast<const KQuantMatmulGeluI8Out &>(other);
+  return group_size_ == o.group_size_ && bits_ == o.bits_ && mode_ == o.mode_ &&
+         has_bias_ == o.has_bias_ && has_lora_ == o.has_lora_ &&
+         emit_bf16_ == o.emit_bf16_;
+}
+
+std::vector<Shape>
+KQuantMatmulGeluI8Out::output_shapes(const std::vector<array> &inputs) {
+  const auto &x = inputs[0];
+  const auto &w = inputs[1];
+  const int K = x.shape(-1);
+  const int N = w.shape(0);
+  const int M = static_cast<int>(x.size() / K);
+  const int M_pad = ((M + 31) / 32) * 32;
+  if (emit_bf16_) {
+    auto y_shape = x.shape();
+    y_shape.back() = N;
+    return {std::move(y_shape), Shape{M_pad, N}, Shape{N / 64, M_pad}};
+  }
+  return {Shape{M_pad, N}, Shape{N / 64, M_pad}};
 }
 
 bool KQuantQuantizePrefillInt8::is_equivalent(const Primitive &) const {
@@ -1370,6 +1420,19 @@ void KQuantMatmulEpilogue::eval_cpu(const std::vector<array> &,
       "[quantized_matmul] The K-quant store epilogue runs on the GPU only.");
 }
 
+void KQuantMatmulLoraEpilogue::eval_cpu(const std::vector<array> &, array &) {
+  throw std::runtime_error(
+      "[kquant_matmul_lora_epilogue] Fused LoRA epilogue runs on the Metal GPU "
+      "only.");
+}
+
+void KQuantMatmulGeluI8Out::eval_cpu(const std::vector<array> &,
+                                     std::vector<array> &) {
+  throw std::runtime_error(
+      "[kquant_matmul_gelu_i8out] Fused GELU INT8 emission runs on the Metal "
+      "GPU only.");
+}
+
 void KQuantQuantizePrefillInt8::eval_cpu(const std::vector<array> &,
                                          std::vector<array> &) {
   throw std::runtime_error(
@@ -1496,7 +1559,9 @@ int mlx_kquant_matmul_epilogue(mlx_array *x, mlx_array *w, mlx_array *scales,
       return -1;
     }
     if (epilogue != static_cast<int>(kquant::StoreEpilogue::Residual) &&
-        epilogue != static_cast<int>(kquant::StoreEpilogue::Swiglu)) {
+        epilogue != static_cast<int>(kquant::StoreEpilogue::Swiglu) &&
+        epilogue != static_cast<int>(kquant::StoreEpilogue::Bias) &&
+        epilogue != static_cast<int>(kquant::StoreEpilogue::BiasGeluApprox)) {
       return -1;
     }
     auto parsed = kquant::parse_mode_layout(mode);
@@ -1619,6 +1684,133 @@ int mlx_kquant_matmul_int8(mlx_array *xq, mlx_array *x_sa, mlx_array *x_ysum,
     return 1;
   } catch (const std::exception &e) {
     std::fprintf(stderr, "mlx_kquant_matmul_int8: %s\n", e.what());
+    return -1;
+  }
+}
+
+int32_t mlx_kquant_matmul_lora_epilogue(
+    const mlx_array *x, const mlx_array *w, const mlx_array *scales,
+    const mlx_array *biases, const mlx_array *bias_opt,
+    const mlx_array *lora_h, const mlx_array *lora_up, int32_t mode,
+    int32_t epilogue, mlx_array **out) {
+  using namespace mlx::core;
+  if (out) {
+    *out = nullptr;
+  }
+  try {
+    if (!x || !w || !scales || !biases || !lora_h || !lora_up || !out) {
+      return -1;
+    }
+    if (mode < 0 || mode > static_cast<int32_t>(kquant::Mode::A8G64)) {
+      return -1;
+    }
+    const auto kmode = static_cast<kquant::Mode>(mode);
+    if (kmode != kquant::Mode::Q6K && kmode != kquant::Mode::Q5K) {
+      return 0;
+    }
+    bool apply_gelu = false;
+    if (epilogue == 0 ||
+        epilogue == static_cast<int32_t>(kquant::StoreEpilogue::Bias)) {
+      apply_gelu = false;
+    } else if (epilogue ==
+               static_cast<int32_t>(kquant::StoreEpilogue::BiasGeluApprox)) {
+      apply_gelu = true;
+    } else if (epilogue ==
+                   static_cast<int32_t>(kquant::StoreEpilogue::Residual) ||
+               epilogue ==
+                   static_cast<int32_t>(kquant::StoreEpilogue::Swiglu)) {
+      return 0;
+    } else {
+      return -1;
+    }
+    std::optional<array> bias = std::nullopt;
+    if (bias_opt != nullptr) {
+      bias = *reinterpret_cast<const array *>(bias_opt);
+    }
+    auto result = kquant::quantized_matmul_lora_epilogue(
+        *reinterpret_cast<const array *>(x),
+        *reinterpret_cast<const array *>(w),
+        *reinterpret_cast<const array *>(scales),
+        *reinterpret_cast<const array *>(biases), bias,
+        *reinterpret_cast<const array *>(lora_h),
+        *reinterpret_cast<const array *>(lora_up), kmode, apply_gelu);
+    if (!result) {
+      return 0;
+    }
+    *out = reinterpret_cast<mlx_array *>(new array(std::move(*result)));
+    return 1;
+  } catch (const std::exception &e) {
+    std::fprintf(stderr, "mlx_kquant_matmul_lora_epilogue: %s\n", e.what());
+    return -1;
+  }
+}
+
+int32_t mlx_kquant_matmul_gelu_i8out(
+    const mlx_array *x, const mlx_array *w, const mlx_array *scales,
+    const mlx_array *biases, const mlx_array *bias_opt,
+    const mlx_array *lora_h_opt, const mlx_array *lora_up_opt, int32_t mode,
+    bool emit_bf16, mlx_array **out_y, mlx_array **out_xq,
+    mlx_array **out_x_sa) {
+  using namespace mlx::core;
+  if (out_y) {
+    *out_y = nullptr;
+  }
+  if (out_xq) {
+    *out_xq = nullptr;
+  }
+  if (out_x_sa) {
+    *out_x_sa = nullptr;
+  }
+  try {
+    if (!x || !w || !scales || !biases || !out_xq || !out_x_sa) {
+      return -1;
+    }
+    if (emit_bf16 && !out_y) {
+      return -1;
+    }
+    if ((lora_h_opt != nullptr) != (lora_up_opt != nullptr)) {
+      return -1;
+    }
+    if (mode < 0 || mode > static_cast<int32_t>(kquant::Mode::A8G64)) {
+      return -1;
+    }
+    const auto kmode = static_cast<kquant::Mode>(mode);
+    if (kmode != kquant::Mode::Q6K && kmode != kquant::Mode::Q5K) {
+      return 0;
+    }
+    std::optional<array> bias = std::nullopt;
+    if (bias_opt != nullptr) {
+      bias = *reinterpret_cast<const array *>(bias_opt);
+    }
+    std::optional<array> lora_h = std::nullopt;
+    std::optional<array> lora_up = std::nullopt;
+    if (lora_h_opt != nullptr) {
+      lora_h = *reinterpret_cast<const array *>(lora_h_opt);
+      lora_up = *reinterpret_cast<const array *>(lora_up_opt);
+    }
+    auto result = kquant::quantized_matmul_gelu_i8out(
+        *reinterpret_cast<const array *>(x),
+        *reinterpret_cast<const array *>(w),
+        *reinterpret_cast<const array *>(scales),
+        *reinterpret_cast<const array *>(biases), bias, lora_h, lora_up, kmode,
+        emit_bf16);
+    if (!result) {
+      return 0;
+    }
+    std::unique_ptr<array> y_ptr;
+    if (emit_bf16) {
+      y_ptr = std::make_unique<array>(std::move(*std::get<0>(*result)));
+    }
+    auto xq_ptr = std::make_unique<array>(std::move(std::get<1>(*result)));
+    auto x_sa_ptr = std::make_unique<array>(std::move(std::get<2>(*result)));
+    if (emit_bf16) {
+      *out_y = reinterpret_cast<mlx_array *>(y_ptr.release());
+    }
+    *out_xq = reinterpret_cast<mlx_array *>(xq_ptr.release());
+    *out_x_sa = reinterpret_cast<mlx_array *>(x_sa_ptr.release());
+    return 1;
+  } catch (const std::exception &e) {
+    std::fprintf(stderr, "mlx_kquant_matmul_gelu_i8out: %s\n", e.what());
     return -1;
   }
 }

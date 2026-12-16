@@ -459,6 +459,14 @@ unsafe extern "C-unwind" {
         std: f32,
         dtype: i32,
     ) -> *mut mlx_array;
+    pub fn mlx_array_random_normal_seeded(
+        shape: *const i64,
+        ndim: usize,
+        mean: f32,
+        std: f32,
+        dtype: i32,
+        seed: u64,
+    ) -> *mut mlx_array;
     pub fn mlx_array_randint(shape: *const i64, ndim: usize, low: i32, high: i32)
     -> *mut mlx_array;
     pub fn mlx_array_categorical(handle: *mut mlx_array, axis: i32) -> *mut mlx_array;
@@ -3158,6 +3166,22 @@ unsafe extern "C-unwind" {
         groups: i32,
     ) -> *mut mlx_array;
 
+    // 3D Convolution using MLX native conv3d
+    pub fn mlx_conv3d(
+        input: *mut mlx_array,
+        weight: *mut mlx_array,
+        stride_d: i32,
+        stride_h: i32,
+        stride_w: i32,
+        padding_d: i32,
+        padding_h: i32,
+        padding_w: i32,
+        dilation_d: i32,
+        dilation_h: i32,
+        dilation_w: i32,
+        groups: i32,
+    ) -> *mut mlx_array;
+
     // 2D Transposed Convolution using MLX native conv_transpose2d
     pub fn mlx_conv_transpose2d(
         input: *mut mlx_array,
@@ -5138,9 +5162,12 @@ unsafe extern "C" {
         output: *mut *mut mlx_array,
     ) -> i32;
     /// `x @ w.T` on a Tiled64 K-quant weight (`mode` "<mode>@t64") with the
-    /// GEMM store applying `epilogue` to `aux` (shaped as the output):
-    /// 1 = `aux + y`, 2 = `sigmoid(aux) * aux * y`. Returns 1 with `output`
-    /// set, 0 when the operands do not take the epilogue GEMM, -1 on error.
+    /// GEMM store applying `epilogue` to `aux`:
+    /// 1 = `aux + y` (2D), 2 = `sigmoid(aux) * aux * y` (2D),
+    /// 3 = `y + aux[n]` (1D `[N]` bf16, `M >= 65` p128),
+    /// 4 = `gelu_approx(y + aux[n])` (1D `[N]` bf16, `M >= 65` p128).
+    /// Returns 1 with `output` set, 0 when the operands do not take the
+    /// epilogue GEMM, -1 on error.
     pub fn mlx_kquant_matmul_epilogue(
         x: *mut mlx_array,
         weight: *mut mlx_array,
@@ -5150,6 +5177,39 @@ unsafe extern "C" {
         mode: *const std::ffi::c_char,
         epilogue: i32,
         output: *mut *mut mlx_array,
+    ) -> i32;
+    /// Metal 4 NAX `p128_bf16` K-quant (`Q6K` = 0, `Q5K` = 2) fused GEMM + LoRA Up
+    /// (`epilogue`: 0 / 3 = optional 1D bias, 4 = optional 1D bias + GELU approx).
+    /// Returns 1 on fused execution, 0 on declined fallback, -1 on error.
+    pub fn mlx_kquant_matmul_lora_epilogue(
+        x: *const mlx_array,
+        w: *const mlx_array,
+        scales: *const mlx_array,
+        biases: *const mlx_array,
+        bias_opt: *const mlx_array,
+        lora_h: *const mlx_array,
+        lora_up: *const mlx_array,
+        mode: i32,
+        epilogue: i32,
+        out: *mut *mut mlx_array,
+    ) -> i32;
+    /// Metal 4 NAX `p128_bf16` K-quant (`Q6K` = 0, `Q5K` = 2) fused GEMM with optional LoRA Up,
+    /// optional 1D bias, GELU approx, and Splash Tiled64 INT8 `(xq, x_sa)` emission.
+    /// When `emit_bf16` is false, `*out_y` stays null (`out_y` may be null).
+    /// Returns 1 on fused execution, 0 on declined fallback, -1 on error.
+    pub fn mlx_kquant_matmul_gelu_i8out(
+        x: *const mlx_array,
+        w: *const mlx_array,
+        scales: *const mlx_array,
+        biases: *const mlx_array,
+        bias_opt: *const mlx_array,
+        lora_h_opt: *const mlx_array,
+        lora_up_opt: *const mlx_array,
+        mode: i32,
+        emit_bf16: bool,
+        out_y: *mut *mut mlx_array,
+        out_xq: *mut *mut mlx_array,
+        out_x_sa: *mut *mut mlx_array,
     ) -> i32;
     /// Whether `m` bfloat16 rows times a Tiled64 `mode` weight of `(n, k)`
     /// take the store-epilogue GEMM.
@@ -5819,6 +5879,16 @@ unsafe extern "C" {
 
     // Qwen3.8-Flash-Next Wave 3 Metal AOT primitives (`mlx_qwen4_tiled64.cpp`,
     // `mlx_qwen4_moe_prefill.cpp`, `mlx_qwen4_ops_metal.cpp`, `mlx_qwen4_prefill_ops.cpp`).
+    /// Returns `true` only on Metal NAX when the active `paged_attn.metallib` contains
+    /// the complete Q8_0 Splash Tiled64 repack, quantize, split-reduce, and 1D bias /
+    /// bias+GELU epilogue kernel suite across all `M = 1..65536` regimes.
+    pub fn mlx_qwen4_tiled64_q8_bias_epilogue_supported() -> bool;
+
+    /// Returns `true` only when the Splash Tiled64 Q8 INT8-activation prefill path is
+    /// enabled by the active precision plan and environment AND every required `bm64`
+    /// pipeline (`need_lora`, `need_i8out`) is available on the active Metal NAX device.
+    pub fn mlx_qwen4_tiled64_q8_prefill_int8_supported(need_lora: bool, need_i8out: bool) -> bool;
+
     pub fn mlx_qwen4_repack_q8_to_tiled64(
         weight: *mut mlx_array,
         scales: *mut mlx_array,
@@ -5843,12 +5913,59 @@ unsafe extern "C" {
         out_ndim: i32,
     ) -> *mut mlx_array;
 
+    /// Splash Tiled64 Q8_0 `bm64` pre-quantized INT8 GEMM with fused BF16 LoRA Up
+    /// (`epilogue`: 0 = None (+ opt bias), 4 = Bias, 5 = Bias + GELU approx).
+    pub fn mlx_qwen4_tiled64_q8_prefill_int8_lora(
+        x_q: *const mlx_array,
+        x_sa: *const mlx_array,
+        w_t64: *const mlx_array,
+        w_s: *const mlx_array,
+        bias: *const mlx_array,
+        lora_h: *const mlx_array,
+        lora_up: *const mlx_array,
+        orig_m: i32,
+        out_ndim: i32,
+        out_shape: *const i32,
+        epilogue: i32,
+    ) -> *mut mlx_array;
+
+    /// Splash Tiled64 Q8_0 `bm64` pre-quantized INT8 GEMM + optional LoRA Up +
+    /// optional 1D bias + GELU approx + fused Splash Tiled64 INT8 `(xq, x_sa)` emission.
+    pub fn mlx_qwen4_tiled64_q8_prefill_int8_gelu_i8out(
+        x_q: *const mlx_array,
+        x_sa: *const mlx_array,
+        w_t64: *const mlx_array,
+        w_s: *const mlx_array,
+        bias: *const mlx_array,
+        lora_h_opt: *const mlx_array,
+        lora_up_opt: *const mlx_array,
+        orig_m: i32,
+        out_ndim: i32,
+        out_shape: *const i32,
+        emit_bf16: bool,
+        out_y: *mut *mut mlx_array,
+        out_xq: *mut *mut mlx_array,
+        out_x_sa: *mut *mut mlx_array,
+    ) -> bool;
+
     pub fn mlx_qwen4_tiled64_q8_linear(
         x: *mut mlx_array,
         plane0: *mut mlx_array,
         meta: *mut mlx_array,
         aux: *mut mlx_array,
         epilogue: i32,
+    ) -> *mut mlx_array;
+
+    /// Extended Splash Tiled64 Q8_0 linear with explicit `allow_int8_act` control
+    /// (`false` forces BF16-act NAX/SIMD path for A/B quality/speed testing) and
+    /// epilogues `0..=5` (`4 = 1D [N] bf16 bias`, `5 = 1D [N] bf16 bias + gelu_approx`).
+    pub fn mlx_qwen4_tiled64_q8_linear_ex(
+        x: *mut mlx_array,
+        plane0: *mut mlx_array,
+        meta: *mut mlx_array,
+        aux: *mut mlx_array,
+        epilogue: i32,
+        allow_int8_act: bool,
     ) -> *mut mlx_array;
 
     pub fn mlx_qwen4_hc_down_inject_fused(
@@ -8275,6 +8392,192 @@ unsafe extern "C" {
         count: *mut i64,
         report: *mut std::ffi::c_char,
         len: usize,
+    ) -> bool;
+
+    // Qwen-Image DiT + Qwen2.5-VL (ViT + LM) + VAE + Metal 4 NAX AOT fused kernels
+    /// Fused affine-free LayerNorm + AdaLN modulation (with optional `zero_cond_t`
+    /// and optional in-kernel `scale_plus_one`).
+    pub fn mlx_qwen_image_ln_mod(
+        x: *const mlx_array,
+        scale_t: *const mlx_array,
+        shift_t: *const mlx_array,
+        scale_0: *const mlx_array,
+        shift_0: *const mlx_array,
+        target_len: i64,
+        eps: f32,
+        scale_plus_one: bool,
+    ) -> *mut mlx_array;
+    /// Fused `D == 3072` BF16 affine-free LayerNorm + AdaLN modulation + Splash Tiled64
+    /// INT8 `(xq, x_sa)` emission (`out_m` may be null to skip BF16 output).
+    pub fn mlx_qwen_image_ln_mod_i8(
+        x: *const mlx_array,
+        scale_t: *const mlx_array,
+        shift_t: *const mlx_array,
+        scale_0: *const mlx_array,
+        shift_0: *const mlx_array,
+        target_len: i64,
+        eps: f32,
+        scale_plus_one: bool,
+        out_m: *mut *mut mlx_array,
+        out_xq: *mut *mut mlx_array,
+        out_x_sa: *mut *mut mlx_array,
+    ) -> bool;
+    /// Fused gated residual add (with optional bias, `zero_cond_t`, and nullable `out_h`)
+    /// + optional affine-free LayerNorm + AdaLN modulation (`scale_plus_one`).
+    pub fn mlx_qwen_image_gated_add_ln_mod(
+        x: *const mlx_array,
+        delta: *const mlx_array,
+        bias: *const mlx_array,
+        gate_t: *const mlx_array,
+        gate_0: *const mlx_array,
+        scale_t: *const mlx_array,
+        shift_t: *const mlx_array,
+        scale_0: *const mlx_array,
+        shift_0: *const mlx_array,
+        target_len: i64,
+        eps: f32,
+        scale_plus_one: bool,
+        out_h: *mut *mut mlx_array,
+        out_norm: *mut *mut mlx_array,
+    ) -> bool;
+    /// Fused `D == 3072` BF16 gated residual add + affine-free LayerNorm + AdaLN modulation
+    /// + Splash Tiled64 INT8 `(xq, x_sa)` emission (`out_h` and `out_m` are nullable).
+    pub fn mlx_qwen_image_gated_add_ln_mod_i8(
+        x: *const mlx_array,
+        delta: *const mlx_array,
+        bias: *const mlx_array,
+        gate_t: *const mlx_array,
+        gate_0: *const mlx_array,
+        scale_t: *const mlx_array,
+        shift_t: *const mlx_array,
+        scale_0: *const mlx_array,
+        shift_0: *const mlx_array,
+        target_len: i64,
+        eps: f32,
+        scale_plus_one: bool,
+        out_h: *mut *mut mlx_array,
+        out_m: *mut *mut mlx_array,
+        out_xq: *mut *mut mlx_array,
+        out_x_sa: *mut *mut mlx_array,
+    ) -> bool;
+    /// Fused dual-stream `[txt, img]` QK RMSNorm + interleaved FP32 3D RoPE + transpose
+    /// to contiguous `[B, H, S_txt + S_img, D]`.
+    pub fn mlx_qwen_image_joint_qkv_norm_rope(
+        img_q: *const mlx_array,
+        img_k: *const mlx_array,
+        img_v: *const mlx_array,
+        txt_q: *const mlx_array,
+        txt_k: *const mlx_array,
+        txt_v: *const mlx_array,
+        norm_q_w: *const mlx_array,
+        norm_k_w: *const mlx_array,
+        norm_added_q_w: *const mlx_array,
+        norm_added_k_w: *const mlx_array,
+        img_cos: *const mlx_array,
+        img_sin: *const mlx_array,
+        txt_cos: *const mlx_array,
+        txt_sin: *const mlx_array,
+        num_heads: i32,
+        eps: f32,
+        out_q: *mut *mut mlx_array,
+        out_k: *mut *mut mlx_array,
+        out_v: *mut *mut mlx_array,
+    ) -> bool;
+    /// Fused optional bias + tanh GELU approximation (`gelu_approx(x + opt_bias)`).
+    pub fn mlx_qwen_image_bias_gelu_approx(
+        x: *const mlx_array,
+        bias: *const mlx_array,
+    ) -> *mut mlx_array;
+    /// Fused Metal 2D Vision RoPE + QKV split + layout transpose to `[K, H, L, D]`.
+    pub fn mlx_qwen_image_vision_qkv_rope_split(
+        qkv: *const mlx_array,
+        cos: *const mlx_array,
+        sin: *const mlx_array,
+        num_heads: i32,
+        head_dim: i32,
+        batch_segments: i32,
+        out_q: *mut *mut mlx_array,
+        out_k: *mut *mut mlx_array,
+        out_v: *mut *mut mlx_array,
+    ) -> bool;
+    /// Returns `true` only on Metal NAX (Apple10+) when all 4 LoRA addmm NAX
+    /// pipelines (`bm64` and `m32`, plain and GELU) are available in the active metallib.
+    pub fn mlx_qwen_image_lora_addmm_nax_supported() -> bool;
+    /// Returns `true` only on Metal NAX (Apple10+) when `qwen_image_int8_lora_down_nax_bf16`
+    /// is available in the active metallib.
+    pub fn mlx_qwen_image_int8_lora_down_nax_supported() -> bool;
+    /// Metal 4 NAX (Apple10+) fused BF16 LoRA `epilogue(base + h @ up_scaled^T)`
+    /// (`epilogue`: 0 = add, 1 = add + gelu_approx).
+    pub fn mlx_qwen_image_lora_addmm_nax(
+        h: *const mlx_array,
+        up_scaled: *const mlx_array,
+        base: *const mlx_array,
+        epilogue: i32,
+    ) -> *mut mlx_array;
+    /// Metal 4 NAX (Apple10+) native `int8 x bf16 -> f32` LoRA down-projection
+    /// `h = (x_q * x_sa) @ down_t` directly from pre-quantized Splash Tiled64 `(x_q, x_sa)`.
+    pub fn mlx_qwen_image_int8_lora_down_nax(
+        x_q: *const mlx_array,
+        x_sa: *const mlx_array,
+        down_t: *const mlx_array,
+        orig_m: i32,
+        out_ndim: i32,
+        out_shape: *const i32,
+    ) -> *mut mlx_array;
+    /// Metal 4 NAX (Apple10+) bidirectional BF16 FlashAttention for `D = 384` (VAE MidBlock).
+    pub fn mlx_qwen_image_sdpa_nax(
+        q: *const mlx_array,
+        k: *const mlx_array,
+        v: *const mlx_array,
+        scale: f32,
+        out_bshd: bool,
+    ) -> *mut mlx_array;
+    /// Metal 4 NAX (Apple10+) NHWC BF16 3x3 Conv2d (stride=1, pad=1) with optional bias & residual.
+    pub fn mlx_qwen_image_conv2d_3x3_nax(
+        x: *const mlx_array,
+        w: *const mlx_array,
+        bias: *const mlx_array,
+        residual: *const mlx_array,
+    ) -> *mut mlx_array;
+    /// Metal 4 NAX (Apple10+) fused 2x nearest-neighbor upsample + 3x3 Conv2d using
+    /// pre-folded 4-phase `[4, C_out, 2, 2, C_in]` BF16 weights and optional bias.
+    pub fn mlx_qwen_image_upsample2x_conv2d_3x3_nax(
+        x_nhwc: *const mlx_array,
+        w_phases: *const mlx_array,
+        bias_opt: *const mlx_array,
+    ) -> *mut mlx_array;
+    /// Metal 4 NAX (Apple10+) NHWC BF16 3x3 Conv2d for small `1 <= C_out <= 32`
+    /// (e.g. VAE `conv_out` 96->3) with optional bias and optional `clamp(-1, 1)`.
+    pub fn mlx_qwen_image_conv2d_3x3_small_out_nax(
+        x_nhwc: *const mlx_array,
+        w_ohwi: *const mlx_array,
+        bias_opt: *const mlx_array,
+        clamp_unit: bool,
+    ) -> *mut mlx_array;
+    /// Universal VAE fused optional bias + optional residual + RMSNorm + optional SiLU.
+    pub fn mlx_qwen_image_vae_rmsnorm_silu(
+        x: *const mlx_array,
+        gamma: *const mlx_array,
+        bias: *const mlx_array,
+        residual: *const mlx_array,
+        eps: f32,
+        apply_silu: bool,
+        out_h: *mut *mut mlx_array,
+        out_norm: *mut *mut mlx_array,
+    ) -> bool;
+    /// Universal BF16/F16/F32 `[-1, 1]` -> `[0, 255]` uint8 RGB conversion.
+    pub fn mlx_qwen_image_to_rgb_u8(x: *const mlx_array) -> *mut mlx_array;
+    /// Universal Qwen2.5-VL LM fused QKV split + half-split FP32 M-RoPE -> BHSD.
+    pub fn mlx_qwen_image_lm_qkv_mrope_split(
+        qkv: *const mlx_array,
+        cos: *const mlx_array,
+        sin: *const mlx_array,
+        h_q: i32,
+        h_kv: i32,
+        head_dim: i32,
+        out_q: *mut *mut mlx_array,
+        out_k: *mut *mut mlx_array,
+        out_v: *mut *mut mlx_array,
     ) -> bool;
 }
 

@@ -25,5 +25,6 @@ mod qwen3;
 mod qwen3_asr;
 mod qwen3_moe;
 mod qwen3_tts;
+mod qwen_image;
 mod rerank_checkpoint;
 mod xlm_roberta_reranker;

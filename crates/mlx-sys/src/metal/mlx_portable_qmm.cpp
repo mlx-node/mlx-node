@@ -11,6 +11,7 @@
 #include "mlx/fast_primitives.h"
 #include "mlx/primitives.h"
 #include "mlx/transforms_impl.h"
+#include "mlx_metal_helpers.h"
 namespace mlx::core::quantized_preamble {
 const char *utils();
 }
@@ -106,16 +107,23 @@ public:
   }
   void eval_gpu(const std::vector<array> &inputs,
                 std::vector<array> &outputs) override {
-    const auto &x = inputs[0];
+    const auto &s = stream();
+    auto &encoder = metal::get_command_encoder(s);
+    std::vector<array> scratch;
+    const auto &bound = metal_helpers::ensure_aligned_contiguous_ref(
+        inputs, scratch, s, encoder);
+    const auto &x = bound[0];
+    const auto &w = bound[1];
+    const auto &scales = bound[2];
+    const auto &biases = bound[3];
     auto &out = outputs[0];
-    const int k = x.shape(-1), n = inputs[1].shape(0), m = x.size() / k;
+    const int k = x.shape(-1), n = w.shape(0), m = x.size() / k;
     out.set_data(allocator::malloc(out.nbytes()));
-    auto &encoder = metal::get_command_encoder(stream());
     encoder.set_compute_pipeline_state(
         portable_pipeline(x.dtype(), gs_, bits_, mode_, bm_, bn_, bk_));
-    encoder.set_input_array(inputs[1], 0);
-    encoder.set_input_array(inputs[2], 1);
-    encoder.set_input_array(inputs[3], 2);
+    encoder.set_input_array_with_budget(w, 0, 0);
+    encoder.set_input_array_with_budget(scales, 1, 0);
+    encoder.set_input_array_with_budget(biases, 2, 0);
     encoder.set_input_array(x, 3);
     encoder.set_output_array(out, 4);
     encoder.set_bytes(k, 5);

@@ -789,6 +789,17 @@ impl DFlash2Model {
                     components.push(vec![0u8]);
                 }
             }
+            LinearProj::SplashTiled64Q8(sq8) => {
+                components.push(b"fc:splash_tiled64_q8".to_vec());
+                push_array_bytes(&mut components, b"fc.plane0", sq8.plane0())?;
+                push_array_bytes(&mut components, b"fc.meta", sq8.meta())?;
+                if let Some(b) = sq8.bias() {
+                    components.push(vec![1u8]);
+                    push_array_bytes(&mut components, b"fc.bias", b)?;
+                } else {
+                    components.push(vec![0u8]);
+                }
+            }
         }
 
         // `self.hidden_norm` policy, epsilon, and exact materialized scale bytes.
@@ -929,7 +940,7 @@ impl DFlash2Model {
         let merge_rows = |first: &LinearProj, widths: &[i64]| -> bool {
             match first {
                 LinearProj::Quantized(packed) => kquant_rows_merge(packed, widths),
-                LinearProj::Standard(_) => false,
+                LinearProj::Standard(_) | LinearProj::SplashTiled64Q8(_) => false,
             }
         };
         for layer in &mut self.layers {
@@ -970,7 +981,7 @@ impl DFlash2Model {
                         LinearProj::Quantized(_) => {
                             Some(proj.slice_rows(0, proj.packed_out_features()?)?)
                         }
-                        LinearProj::Standard(_) => return Ok(()),
+                        LinearProj::Standard(_) | LinearProj::SplashTiled64Q8(_) => return Ok(()),
                     },
                     Some(acc) => match acc.concat_rows(proj)? {
                         Some(next) => Some(next),

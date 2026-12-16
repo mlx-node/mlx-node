@@ -432,6 +432,142 @@ mod cuda_prefill_tests {
     }
 
     #[test]
+    fn q6k_quantized_linear_with_bias_matches_nobias_plus_bias() {
+        use mlx_core::array::DType;
+
+        // K = 512 satisfies both kquant_matmul_few (K >= 256, K % 256 == 0)
+        // and kquant_matmul_prefill (K >= 512).
+        let (n, k) = (64i64, 512i64);
+        let bits = 6i64;
+        let group_size = 16i32;
+        let weight_cols = k * bits / 32;
+        let scale_cols = k / 16;
+        let bias_cols = k / 256;
+
+        let packed = (0..n * weight_cols)
+            .map(|i| 0x0123_4567u32.wrapping_mul(i as u32 + 1) ^ 0x5a5a_5a5a)
+            .collect::<Vec<_>>();
+        let weight = MxArray::from_uint32(&packed, &[n, weight_cols]).unwrap();
+
+        let scale_vals = (0..n * scale_cols)
+            .map(|i| (i % 31) as i8 - 15)
+            .collect::<Vec<_>>();
+        let scales = MxArray::from_int8(&scale_vals, &[n, scale_cols]).unwrap();
+
+        let qbias_vals = (0..n * bias_cols)
+            .map(|i| half::f16::from_f32(if i % 2 == 0 { 0.01 } else { 0.002 }).to_bits())
+            .collect::<Vec<_>>();
+        let biases = MxArray::from_float16(&qbias_vals, &[n, bias_cols]).unwrap();
+
+        // Linear biases in Unsloth Q6_K GGUF files are F32 while activations are BF16.
+        let linear_bias_vals = (0..n)
+            .map(|i| ((i % 17) as f32 - 8.0) * 0.125)
+            .collect::<Vec<_>>();
+        let bias_f32 = MxArray::from_float32(&linear_bias_vals, &[n]).unwrap();
+        let bias_bf16 = bias_f32.astype(DType::BFloat16).unwrap();
+
+        let mut linear_no_bias = QuantizedLinear::new(
+            weight.clone(),
+            scales.clone(),
+            Some(biases.clone()),
+            None,
+            group_size,
+            bits as i32,
+            "q6k".to_string(),
+        );
+        let mut linear_f32_bias = QuantizedLinear::new(
+            weight.clone(),
+            scales.clone(),
+            Some(biases.clone()),
+            Some(bias_f32.clone()),
+            group_size,
+            bits as i32,
+            "q6k".to_string(),
+        );
+        let mut linear_bf16_bias = QuantizedLinear::new(
+            weight,
+            scales,
+            Some(biases),
+            Some(bias_bf16.clone()),
+            group_size,
+            bits as i32,
+            "q6k".to_string(),
+        );
+        assert!(linear_no_bias.tile_kquant_layout().unwrap());
+        assert!(linear_f32_bias.tile_kquant_layout().unwrap());
+        assert!(linear_bf16_bias.tile_kquant_layout().unwrap());
+
+        let is_cuda = mlx_core::accelerator::cuda_ops_available();
+
+        // rows=4 exercises kquant_matmul_few (1..=16); rows=32 exercises kquant_matmul_prefill (>= 17).
+        for rows in [4i64, 32] {
+            let x_bits: Vec<u16> = (0..(rows * k) as usize)
+                .map(|i| {
+                    let v = ((((i as u32)
+                        .wrapping_mul(1664525)
+                        .wrapping_add(1013904223 ^ rows as u32))
+                        >> 16) as f32
+                        / 32768.0
+                        - 1.0)
+                        * 0.5;
+                    half::bf16::from_f32(v).to_bits()
+                })
+                .collect();
+            let x = MxArray::from_bfloat16(&x_bits, &[1, rows, k]).unwrap();
+
+            let base = linear_no_bias.forward(&x).unwrap();
+            let got_f32 = linear_f32_bias.forward(&x).unwrap();
+            let got_bf16 = linear_bf16_bias.forward(&x).unwrap();
+            MxArray::eval_arrays(&[&base, &got_f32, &got_bf16]).unwrap();
+
+            if is_cuda {
+                assert_eq!(
+                    got_f32.dtype().unwrap(),
+                    DType::BFloat16,
+                    "rows={rows}: Q6_K CUDA fast path must cast F32-bias output back to BF16"
+                );
+                assert_eq!(got_bf16.dtype().unwrap(), DType::BFloat16);
+                assert!(
+                    !linear_f32_bias.cuda_dense_prefill_resident(),
+                    "rows={rows}: Q6_K with F32 bias must use packed kquant kernel, not dense prefill"
+                );
+                assert!(
+                    !linear_bf16_bias.cuda_dense_prefill_resident(),
+                    "rows={rows}: Q6_K with BF16 bias must use packed kquant kernel, not dense prefill"
+                );
+            }
+
+            let expected_f32 = base
+                .add(&bias_f32)
+                .unwrap()
+                .astype(got_f32.dtype().unwrap())
+                .unwrap();
+            let expected_bf16 = base.add(&bias_bf16).unwrap();
+            MxArray::eval_arrays(&[&expected_f32, &expected_bf16]).unwrap();
+
+            let actual_f32 = got_f32.to_float32().unwrap();
+            let ref_f32 = expected_f32.to_float32().unwrap();
+            assert_eq!(actual_f32.len(), ref_f32.len());
+            for (idx, (&a, &e)) in actual_f32.iter().zip(ref_f32.iter()).enumerate() {
+                assert!(
+                    (a - e).abs() <= 1e-5,
+                    "rows={rows} f32-bias idx={idx}: got {a}, expected {e}"
+                );
+            }
+
+            let actual_bf16 = got_bf16.to_float32().unwrap();
+            let ref_bf16 = expected_bf16.to_float32().unwrap();
+            assert_eq!(actual_bf16.len(), ref_bf16.len());
+            for (idx, (&a, &e)) in actual_bf16.iter().zip(ref_bf16.iter()).enumerate() {
+                assert!(
+                    (a - e).abs() <= 1e-5,
+                    "rows={rows} bf16-bias idx={idx}: got {a}, expected {e}"
+                );
+            }
+        }
+    }
+
+    #[test]
     fn affine_q8_few_matches_naive() {
         if !mlx_core::accelerator::cuda_ops_available() {
             return;

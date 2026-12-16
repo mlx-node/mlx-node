@@ -2084,6 +2084,15 @@ __metadata:
   languageName: unknown
   linkType: soft
 
+"@mlx-node/image@workspace:*, @mlx-node/image@workspace:packages/image":
+  version: 0.0.0-use.local
+  resolution: "@mlx-node/image@workspace:packages/image"
+  dependencies:
+    "@mlx-node/core": "workspace:*"
+    "@types/node": "npm:^26.6.6"
+  languageName: unknown
+  linkType: soft
+
 "@mlx-node/internal-tools@workspace:*, @mlx-node/internal-tools@workspace:packages/internal-tools":
   version: 0.0.0-use.local
   resolution: "@mlx-node/internal-tools@workspace:packages/internal-tools"
@@ -9869,6 +9878,7 @@ __metadata:
   dependencies:
     "@mlx-node/asr": "workspace:*"
     "@mlx-node/cli": "workspace:*"
+    "@mlx-node/image": "workspace:*"
     "@mlx-node/internal-tools": "workspace:*"
     "@mlx-node/lm": "workspace:*"
     "@mlx-node/privacy": "workspace:*"

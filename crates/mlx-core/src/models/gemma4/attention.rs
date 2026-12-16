@@ -2319,7 +2319,7 @@ impl Gemma4Attention {
     pub fn proj_modes(&self) -> [Option<String>; 3] {
         let mode = |proj: &LinearProj| match proj {
             LinearProj::Quantized(ql) => Some(ql.mode().to_string()),
-            LinearProj::Standard(_) => None,
+            LinearProj::Standard(_) | LinearProj::SplashTiled64Q8(_) => None,
         };
         [mode(&self.q_proj), mode(&self.k_proj), mode(&self.o_proj)]
     }

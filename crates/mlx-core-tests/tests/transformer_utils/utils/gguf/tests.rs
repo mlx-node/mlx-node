@@ -12266,3 +12266,89 @@ fn check_gguf_headers_accepts_qwen4exp_with_engram_sidecar_and_rejects_other_inc
         ambig_err.reason
     );
 }
+
+#[test]
+fn gguf_accepts_1d_unquantized_empty_sentinel_and_rejects_quantized_or_2d_zero_dims() {
+    let f32_vals = [1.0f32, 2.0, 3.0, 4.0];
+    let mut f32_payload = Vec::with_capacity(16);
+    for v in f32_vals {
+        f32_payload.extend_from_slice(&v.to_le_bytes());
+    }
+
+    // 1-D unquantized 0-element sentinel (`__index_timestep_zero__` from Unsloth
+    // Qwen-Image-Edit GGUF files) alongside a normal F32 tensor.
+    let bytes = build_minimal_gguf(
+        &[(
+            "general.architecture",
+            GgufMetaValue::String("qwen_image".into()),
+        )],
+        &[
+            ("__index_timestep_zero__", &[0], GgufTensorType::F32, &[]),
+            ("weight", &[4], GgufTensorType::F32, &f32_payload),
+        ],
+    );
+    let gguf = parse_gguf_reader(std::io::Cursor::new(&bytes))
+        .expect("1-D unquantized empty sentinel tensor must parse cleanly");
+    assert!(gguf.has_tensor("__index_timestep_zero__"));
+    assert!(gguf.has_tensor("weight"));
+    assert!(!gguf.has_tensor("nonexistent"));
+
+    let sentinel = gguf
+        .tensors
+        .iter()
+        .find(|t| t.name == "__index_timestep_zero__")
+        .expect("sentinel descriptor must be present");
+    assert!(sentinel.is_empty_sentinel());
+    assert_eq!(sentinel.num_elements().unwrap(), 0);
+    assert_eq!(sentinel.data_size().unwrap(), 0);
+    assert_eq!(sentinel.mlx_shape(), vec![0]);
+
+    // Single-tensor loader must skip the sentinel cleanly (no 0-byte MxArray or seek error).
+    let single = load_gguf_tensor(
+        &mut std::io::Cursor::new(&bytes),
+        &gguf,
+        sentinel,
+        GgufLoadOptions::default(),
+    )
+    .expect("load_gguf_tensor must skip empty sentinel");
+    assert!(single.is_empty());
+
+    // Whole-file loader must skip the sentinel while loading normal tensors intact.
+    let dir = GemmaNativeTestDir::new();
+    let gguf_path = dir.path().join("sentinel.gguf");
+    fs::write(&gguf_path, &bytes).unwrap();
+    let loaded = load_gguf_tensors(&gguf_path, &gguf, GgufLoadOptions::default())
+        .expect("load_gguf_tensors must skip empty sentinel");
+    assert!(!loaded.contains_key("__index_timestep_zero__"));
+    let weight = loaded
+        .get("weight")
+        .expect("normal F32 tensor must be loaded");
+    assert_eq!(weight.to_float32_vec().unwrap(), f32_vals);
+
+    // 0-dim on quantized tensors must still be rejected.
+    for (name, ty) in [
+        ("bad_q6k", GgufTensorType::Q6K),
+        ("bad_q8_0", GgufTensorType::Q8_0),
+    ] {
+        let bad = build_minimal_gguf(&[], &[(name, &[0], ty, &[])]);
+        let err = parse_gguf_reader(std::io::Cursor::new(bad))
+            .expect_err("0-dim quantized tensor must be rejected");
+        assert!(
+            err.reason.contains("zero tensor dimension"),
+            "{name}: unexpected error: {}",
+            err.reason
+        );
+    }
+
+    // 0-dim on multi-dimensional tensors must still be rejected even when unquantized.
+    for dims in [&[0u64, 4][..], &[4u64, 0][..]] {
+        let bad = build_minimal_gguf(&[], &[("bad_2d", dims, GgufTensorType::F32, &[])]);
+        let err = parse_gguf_reader(std::io::Cursor::new(bad))
+            .expect_err("0-dim 2-D tensor must be rejected");
+        assert!(
+            err.reason.contains("zero tensor dimension"),
+            "{dims:?}: unexpected error: {}",
+            err.reason
+        );
+    }
+}

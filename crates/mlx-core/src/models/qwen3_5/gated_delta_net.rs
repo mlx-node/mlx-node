@@ -4160,7 +4160,7 @@ impl GatedDeltaNet {
     pub fn in_proj_modes(&self) -> (Option<String>, Option<String>, Option<String>) {
         let mode = |proj: &LinearProj| match proj {
             LinearProj::Quantized(ql) => Some(ql.mode().to_string()),
-            LinearProj::Standard(_) => None,
+            LinearProj::Standard(_) | LinearProj::SplashTiled64Q8(_) => None,
         };
         (
             mode(&self.in_proj_qkvz),
@@ -4198,7 +4198,7 @@ impl GatedDeltaNet {
     pub fn out_proj_mode(&self) -> Option<&str> {
         match &self.out_proj {
             LinearProj::Quantized(ql) => Some(ql.mode()),
-            LinearProj::Standard(_) => None,
+            LinearProj::Standard(_) | LinearProj::SplashTiled64Q8(_) => None,
         }
     }
 

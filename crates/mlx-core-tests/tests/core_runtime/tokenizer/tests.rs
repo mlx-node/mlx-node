@@ -10345,3 +10345,216 @@ fn qwen_vision_detection_requires_added_token_not_base_vocab_only() {
         tok.control_markers(),
     );
 }
+
+#[test]
+fn load_hf_tokenizer_from_dir_handles_vocab_merges_fallback_and_tokenizer_json() {
+    use tokenizers::pre_tokenizers::byte_level::ByteLevel;
+
+    let dir = TestModelDir::new("hf-bpe-fallback");
+
+    // Build deterministic 256-entry byte-level base vocab + 4 merges ("hello").
+    let mut alphabet: Vec<char> = ByteLevel::alphabet().into_iter().collect();
+    alphabet.sort_unstable();
+    let mut vocab = serde_json::Map::new();
+    for (id, ch) in alphabet.iter().enumerate() {
+        vocab.insert(ch.to_string(), serde_json::json!(id));
+    }
+    let base_len = alphabet.len() as u32;
+    vocab.insert("he".to_string(), serde_json::json!(base_len));
+    vocab.insert("hel".to_string(), serde_json::json!(base_len + 1));
+    vocab.insert("lo".to_string(), serde_json::json!(base_len + 2));
+    vocab.insert("hello".to_string(), serde_json::json!(base_len + 3));
+
+    std::fs::write(
+        dir.0.join("vocab.json"),
+        serde_json::to_vec(&vocab).unwrap(),
+    )
+    .unwrap();
+    std::fs::write(
+        dir.0.join("merges.txt"),
+        "#version: 0.2\nh e\nhe l\nl o\nhel lo\n",
+    )
+    .unwrap();
+
+    let im_start_id = base_len + 4;
+    let im_end_id = base_len + 5;
+    let tool_call_id = base_len + 6;
+    let mut added_tokens_decoder = serde_json::Map::new();
+    added_tokens_decoder.insert(
+        im_start_id.to_string(),
+        serde_json::json!({
+            "content": "<|im_start|>",
+            "lstrip": false,
+            "normalized": false,
+            "rstrip": false,
+            "single_word": false,
+            "special": true
+        }),
+    );
+    added_tokens_decoder.insert(
+        im_end_id.to_string(),
+        serde_json::json!({
+            "content": "<|im_end|>",
+            "lstrip": false,
+            "normalized": false,
+            "rstrip": false,
+            "single_word": false,
+            "special": true
+        }),
+    );
+    added_tokens_decoder.insert(
+        tool_call_id.to_string(),
+        serde_json::json!({
+            "content": "<tool_call>",
+            "lstrip": false,
+            "normalized": false,
+            "rstrip": false,
+            "single_word": false,
+            "special": false
+        }),
+    );
+    let config = serde_json::json!({
+        "add_prefix_space": false,
+        "unk_token": null,
+        "added_tokens_decoder": added_tokens_decoder,
+    });
+    std::fs::write(
+        dir.0.join("tokenizer_config.json"),
+        serde_json::to_vec(&config).unwrap(),
+    )
+    .unwrap();
+    std::fs::write(
+        dir.0.join("added_tokens.json"),
+        serde_json::to_vec(&serde_json::json!({
+            "<|im_start|>": im_start_id,
+            "<|im_end|>": im_end_id,
+            "<tool_call>": tool_call_id,
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+
+    // No tokenizer.json -> uses vocab.json + merges.txt fallback.
+    let tok =
+        load_hf_tokenizer_from_dir(&dir.0).expect("vocab.json + merges.txt fallback must load");
+    let enc = tok
+        .encode("<|im_start|>hello<tool_call><|im_end|>", false)
+        .unwrap();
+    assert_eq!(
+        enc.get_ids(),
+        &[im_start_id, base_len + 3, tool_call_id, im_end_id]
+    );
+    assert_eq!(tok.decode(enc.get_ids(), true).unwrap(), "hello<tool_call>");
+    assert_eq!(
+        tok.decode(enc.get_ids(), false).unwrap(),
+        "<|im_start|>hello<tool_call><|im_end|>"
+    );
+
+    // NFC normalization must unify decomposed and precomposed accents.
+    let nfd_ids = tok
+        .encode("cafe\u{0301}", false)
+        .unwrap()
+        .get_ids()
+        .to_vec();
+    let nfc_ids = tok.encode("caf\u{00e9}", false).unwrap().get_ids().to_vec();
+    assert_eq!(nfd_ids, nfc_ids);
+
+    // Writing tokenizer.json exercises the primary Tokenizer::from_file path.
+    tok.save(dir.tokenizer_path(), false).unwrap();
+    let tok_from_json = load_hf_tokenizer_from_dir(&dir.0).expect("tokenizer.json path must load");
+    assert_eq!(
+        tok_from_json
+            .encode("<|im_start|>hello<tool_call><|im_end|>", false)
+            .unwrap()
+            .get_ids(),
+        enc.get_ids()
+    );
+}
+
+#[test]
+fn load_hf_bpe_tokenizer_matches_qwen_image_processor_tokenizer_json() {
+    let processor_dir = Path::new(r"D:\mlx-node\models\qwen-image-shared\processor");
+    if !processor_dir.join("tokenizer.json").is_file()
+        || !processor_dir.join("vocab.json").is_file()
+        || !processor_dir.join("merges.txt").is_file()
+    {
+        return;
+    }
+
+    let from_json =
+        load_hf_tokenizer_from_dir(processor_dir).expect("load tokenizer.json from processor dir");
+    let from_bpe = load_hf_bpe_tokenizer_from_vocab_merges(processor_dir)
+        .expect("load vocab.json + merges.txt fallback from processor dir");
+
+    const T2I_PREFIX: &str = "<|im_start|>system\nDescribe the image by detailing the color, shape, size, texture, quantity, text, spatial relationships of the objects and background:<|im_end|>\n<|im_start|>user\n";
+    const EDIT_PREFIX: &str = "<|im_start|>system\nDescribe the key features of the input image (color, shape, size, texture, objects, background), then explain how the user's text instruction should alter or modify the image. Generate a new image that meets the user's requirements while maintaining consistency with the original input where appropriate.<|im_end|>\n<|im_start|>user\n";
+
+    let t2i_json_ids = from_json
+        .encode(T2I_PREFIX, false)
+        .unwrap()
+        .get_ids()
+        .to_vec();
+    let t2i_bpe_ids = from_bpe
+        .encode(T2I_PREFIX, false)
+        .unwrap()
+        .get_ids()
+        .to_vec();
+    assert_eq!(
+        t2i_bpe_ids, t2i_json_ids,
+        "T2I prefix token IDs must match tokenizer.json"
+    );
+    assert_eq!(
+        t2i_bpe_ids.len(),
+        34,
+        "Qwen-Image-2512 T2I prefix must be 34 tokens"
+    );
+
+    let edit_json_ids = from_json
+        .encode(EDIT_PREFIX, false)
+        .unwrap()
+        .get_ids()
+        .to_vec();
+    let edit_bpe_ids = from_bpe
+        .encode(EDIT_PREFIX, false)
+        .unwrap()
+        .get_ids()
+        .to_vec();
+    assert_eq!(
+        edit_bpe_ids, edit_json_ids,
+        "Edit prefix token IDs must match tokenizer.json"
+    );
+    assert_eq!(
+        edit_bpe_ids.len(),
+        64,
+        "Qwen-Image-Edit-2511 prefix must be 64 tokens"
+    );
+
+    let samples = [
+        format!("{T2I_PREFIX}A vibrant sunset over snow-capped mountains, 4K photo.<|im_end|>\n<|im_start|>assistant\n"),
+        format!("{EDIT_PREFIX}<|vision_start|><|image_pad|><|vision_end|>Change the sky to twilight and add neon cafe\u{0301} signs saying \"OPEN 24/7\"!<|im_end|>\n<|im_start|>assistant\n"),
+        "Contractions: don't won't I'll we've she'd; digits: 2026 3.14159; 中文测试 & <tool_call>ok</tool_call>".to_string(),
+    ];
+    for sample in &samples {
+        let json_ids = from_json
+            .encode(sample.as_str(), false)
+            .unwrap()
+            .get_ids()
+            .to_vec();
+        let bpe_ids = from_bpe
+            .encode(sample.as_str(), false)
+            .unwrap()
+            .get_ids()
+            .to_vec();
+        assert_eq!(bpe_ids, json_ids, "token ID mismatch for sample: {sample}");
+        assert_eq!(
+            from_bpe.decode(&bpe_ids, false).unwrap(),
+            from_json.decode(&json_ids, false).unwrap(),
+            "decode(skip_special=false) mismatch for sample: {sample}"
+        );
+        assert_eq!(
+            from_bpe.decode(&bpe_ids, true).unwrap(),
+            from_json.decode(&json_ids, true).unwrap(),
+            "decode(skip_special=true) mismatch for sample: {sample}"
+        );
+    }
+}

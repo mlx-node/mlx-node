@@ -625,7 +625,7 @@ mod tests {
 
         let ql = match &proj {
             LinearProj::Quantized(ql) => ql,
-            LinearProj::Standard(_) => {
+            LinearProj::Standard(_) | LinearProj::SplashTiled64Q8(_) => {
                 panic!("proj must hold a quantized backend after affine load")
             }
         };
@@ -705,7 +705,7 @@ mod tests {
 
         let ql = match &proj {
             LinearProj::Quantized(ql) => ql,
-            LinearProj::Standard(_) => {
+            LinearProj::Standard(_) | LinearProj::SplashTiled64Q8(_) => {
                 panic!("proj must hold a quantized backend after mxfp8 load")
             }
         };
@@ -824,7 +824,7 @@ mod tests {
             LinearProj::Quantized(ql) => {
                 assert_eq!(ql.mode(), SYM8_MODE, "backend must be mode=sym8")
             }
-            LinearProj::Standard(_) => {
+            LinearProj::Standard(_) | LinearProj::SplashTiled64Q8(_) => {
                 panic!("sym8 group must install a quantized backend, not dense")
             }
         }

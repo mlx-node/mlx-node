@@ -648,6 +648,9 @@ impl Inkling2DsparkLayer {
                     Ok(LinearProj::Standard(Linear::from_weights(&sub, None)?))
                 }
                 LinearProj::Quantized(ql) => Ok(LinearProj::Quantized(ql.slice_rows(start, end)?)),
+                LinearProj::SplashTiled64Q8(_) => Err(Error::from_reason(
+                    "dspark: cannot slice SplashTiled64Q8 projection",
+                )),
             }
         };
 
@@ -3358,6 +3361,10 @@ pub fn fold_markov_head_f64(
                     .get_weight()
                     .slice(&[start as i64, 0], &[end as i64, hidden_size as i64])?
                     .astype(DType::Float32)?,
+                LinearProj::SplashTiled64Q8(sq8) => sq8
+                    .dequantized_weight()?
+                    .slice(&[start as i64, 0], &[end as i64, hidden_size as i64])?
+                    .astype(DType::Float32)?,
             };
             let chunk_bf16 = head_slice.matmul(&proj_f32)?.astype(DType::BFloat16)?;
             let bias_bf16 = head_slice
@@ -3405,6 +3412,10 @@ pub fn fold_markov_head_f64(
                     .astype(DType::Float32)?,
                 LinearProj::Standard(lin) => lin
                     .get_weight()
+                    .slice(&[start as i64, 0], &[end as i64, hidden_size as i64])?
+                    .astype(DType::Float32)?,
+                LinearProj::SplashTiled64Q8(sq8) => sq8
+                    .dequantized_weight()?
                     .slice(&[start as i64, 0], &[end as i64, hidden_size as i64])?
                     .astype(DType::Float32)?,
             };

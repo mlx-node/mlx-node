@@ -3043,6 +3043,31 @@ mlx_array* mlx_conv2d(
     return reinterpret_cast<mlx_array*>(new mlx::core::array(std::move(result)));
 }
 
+mlx_array* mlx_conv3d(
+    mlx_array* input,
+    mlx_array* weight,
+    int stride_d, int stride_h, int stride_w,
+    int padding_d, int padding_h, int padding_w,
+    int dilation_d, int dilation_h, int dilation_w,
+    int groups
+) {
+    try {
+        auto inp = reinterpret_cast<mlx::core::array*>(input);
+        auto wt = reinterpret_cast<mlx::core::array*>(weight);
+        mlx::core::array result = mlx::core::conv3d(
+            *inp, *wt,
+            std::tuple<int, int, int>{stride_d, stride_h, stride_w},
+            std::tuple<int, int, int>{padding_d, padding_h, padding_w},
+            std::tuple<int, int, int>{dilation_d, dilation_h, dilation_w},
+            groups
+        );
+        return reinterpret_cast<mlx_array*>(new mlx::core::array(std::move(result)));
+    } catch (const std::exception& e) {
+        std::cerr << "mlx_conv3d error: " << e.what() << std::endl;
+        return nullptr;
+    }
+}
+
 mlx_array* mlx_conv_transpose2d(
     mlx_array* input,
     mlx_array* weight,

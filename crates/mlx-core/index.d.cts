@@ -3207,6 +3207,32 @@ export declare class Qwen4ExpModel {
 }
 
 /**
+ * NAPI wrapper for `Qwen-Image-2512` (text-to-image) and `Qwen-Image-Edit-2511`
+ * (multi-image editing), backed by a dedicated MLX model thread.
+ */
+export declare class QwenImageModel {
+  /**
+   * Load a Qwen-Image pipeline (`Qwen-Image-2512` or `Qwen-Image-Edit-2511`) on a
+   * dedicated MLX worker thread.
+   */
+  static load(options: QwenImageLoadOptions): Promise<QwenImageModel>;
+  /** Generate an image from a text prompt (`Qwen-Image-2512`). */
+  generate(options: QwenImageGenerateOptions): Promise<QwenImageResult>;
+  /** Edit or combine one or more input images with a text instruction (`Qwen-Image-Edit-2511`). */
+  edit(options: QwenImageEditOptions): Promise<QwenImageResult>;
+  /** Whether the loaded transformer checkpoint is an Edit-2511 model (`zero_cond_t = true`). */
+  get isEditModel(): boolean;
+  /** Whether a LoRA adapter is configured on this model. */
+  get hasLora(): boolean;
+  /** Lock-free check for whether the dedicated MLX worker thread is healthy. */
+  isModelThreadHealthy(): boolean;
+  /** Diagnostic reason if the dedicated MLX worker thread panicked or exited. */
+  modelThreadPanicReason(): string | null;
+  /** Release all loaded weights and drain the MLX allocator cache. */
+  dispose(): Promise<void>;
+}
+
+/**
  * Response store for OpenAI Responses API persistence.
  *
  * Stores responses in SQLite to support `previous_response_id`
@@ -7752,6 +7778,94 @@ export interface Qwen4ExpResidencyInfo {
   prefixDiskOwedBlocks: number;
   /** Bytes of states written. */
   prefixDiskStateBytesWritten: number;
+}
+
+/** Options for [`QwenImageModel::edit`] (`Qwen-Image-Edit-2511` multi-image editing). */
+export interface QwenImageEditOptions {
+  /** One or more reference images encoded as PNG/JPEG/WebP buffers. */
+  images: Array<Buffer>;
+  /** Text instruction describing how to edit or combine the input image(s). */
+  prompt: string;
+  /** Optional negative prompt for classifier-free guidance (e.g. `" "`). */
+  negativePrompt?: string;
+  /** Optional output image width in pixels (defaults to aspect-preserving `1024x1024` area from last image, rounded to multiple of 16). */
+  width?: number;
+  /** Optional output image height in pixels (defaults to aspect-preserving `1024x1024` area from last image, rounded to multiple of 16). */
+  height?: number;
+  /** Optional target pixel area for VAE reference image encoding (defaults to `1024 * 1024` for diffusers parity; valid range `32*32..=1024*1024`). */
+  refImageArea?: number;
+  /** Number of Euler denoising steps (default: `4` when `lightning` is enabled, else `40`). */
+  steps?: number;
+  /** True CFG guidance scale (`> 1.0` enables CFG when `negativePrompt` is set; default: `1.0` for Lightning, else `4.0`). */
+  trueCfgScale?: number;
+  /** Optional non-negative RNG seed for reproducible noise sampling. */
+  seed?: number;
+}
+
+/** Options for [`QwenImageModel::generate`] (`Qwen-Image-2512` text-to-image). */
+export interface QwenImageGenerateOptions {
+  /** Text prompt describing the image to generate. */
+  prompt: string;
+  /** Optional negative prompt for classifier-free guidance (e.g. `" "`). */
+  negativePrompt?: string;
+  /** Output image width in pixels (positive multiple of 16, default: `1024`). */
+  width?: number;
+  /** Output image height in pixels (positive multiple of 16, default: `1024`). */
+  height?: number;
+  /** Number of Euler denoising steps (default: `4` when `lightning` is enabled, else `50`). */
+  steps?: number;
+  /** True CFG guidance scale (`> 1.0` enables CFG when `negativePrompt` is set; default: `1.0` for Lightning, else `4.0`). */
+  trueCfgScale?: number;
+  /** Optional non-negative RNG seed for reproducible noise sampling. */
+  seed?: number;
+}
+
+/** Options for loading [`QwenImageModel`]. */
+export interface QwenImageLoadOptions {
+  /** Path to the Qwen-Image MMDiT transformer `.gguf` file (`2512` or `Edit-2511`). */
+  transformerPath: string;
+  /** Path to the `Qwen2.5-VL-7B` text encoder `.gguf` file. */
+  textEncoderPath: string;
+  /** Optional path to the `Qwen2.5-VL` vision projector (`mmproj`) `.gguf` file (required for `edit()`). */
+  mmprojPath?: string;
+  /** Path to the `AutoencoderKLQwenImage` `.safetensors` file (Diffusers or ComfyUI layout). */
+  vaePath: string;
+  /** Path to the HuggingFace tokenizer directory. */
+  tokenizerDir: string;
+  /** Optional path to a LoRA `.safetensors` file (e.g. LightX2V Lightning 4-step LoRA). */
+  loraPath?: string;
+  /** LoRA scaling strength (default: `1.0`). */
+  loraStrength?: number;
+  /** Enable LightX2V Lightning scheduler preset (`mu = ln(3)`, `shift_terminal = None`). Default: `false`. */
+  lightning?: boolean;
+  /** Sequential CPU/VRAM offload between encoder, transformer, and VAE stages. Default: `false`. */
+  offload?: boolean;
+  /** Optional explicit path to `transformer/config.json` (auto-discovered if omitted). */
+  transformerConfigPath?: string;
+  /** Optional explicit path to `vae/config.json` (auto-discovered if omitted). */
+  vaeConfigPath?: string;
+  /** Optional explicit path to `scheduler/scheduler_config.json` (auto-discovered if omitted). */
+  schedulerConfigPath?: string;
+}
+
+/** Output returned by [`QwenImageModel::generate`] and [`QwenImageModel::edit`]. */
+export interface QwenImageResult {
+  /** Generated image encoded as PNG bytes. */
+  png: Buffer;
+  /** Output width in pixels. */
+  width: number;
+  /** Output height in pixels. */
+  height: number;
+  /** RNG seed used to sample the initial noise latents. */
+  seed: number;
+  /** Number of denoising steps executed. */
+  steps: number;
+  /** Prompt / condition image encoding time in milliseconds. */
+  encodeMs: number;
+  /** Diffusion transformer denoising loop time in milliseconds. */
+  denoiseMs: number;
+  /** VAE decoding and PNG encoding time in milliseconds. */
+  decodeMs: number;
 }
 
 /** Result of text recognition. */

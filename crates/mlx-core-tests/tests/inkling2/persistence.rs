@@ -5319,7 +5319,9 @@ mod tests {
                             s[0]
                         );
                     }
-                    LinearProj::Standard(_) => panic!("{mode:?} {sub} must stay Quantized"),
+                    LinearProj::Standard(_) | LinearProj::SplashTiled64Q8(_) => {
+                        panic!("{mode:?} {sub} must stay Quantized")
+                    }
                 }
 
                 // Weight is all +1.0, x is all +1.0 (len=32), outer_scale=2.5 -> output = 32 * 2.5 = 80.0.

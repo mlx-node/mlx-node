@@ -5,6 +5,7 @@ use napi::bindgen_prelude::*;
 pub mod activations;
 pub mod causal_conv;
 pub mod conv1d;
+pub mod conv3d;
 pub mod conv_transpose1d;
 pub mod embedding;
 pub mod linear;
@@ -16,11 +17,13 @@ pub mod rope_scaling;
 // Re-export all public items
 pub use activations::Activations;
 pub use conv1d::Conv1d;
+pub use conv3d::{Conv3d, conv3d};
 pub use embedding::Embedding;
 pub use linear::Linear;
 pub use losses::Losses;
 pub use normalization::{
-    GroupedRMSNorm, LayerNorm, RMSNorm, RMSNormGated, rms_norm_scaled, rms_norm_unscaled,
+    GroupedRMSNorm, LayerNorm, RMSNorm, RMSNormGated, layer_norm_no_affine, rms_norm_scaled,
+    rms_norm_unscaled,
 };
 pub use rope::RoPE;
 
