@@ -13,6 +13,7 @@ import type {
   LiveEvent,
   OutgoingPairRequest,
   PairingSessionInfo,
+  HostSharingMode,
   RemoteState,
   RpcPort,
   RuntimeLive,
@@ -4066,28 +4067,46 @@ describe('RemoteManager: request to pair', () => {
     expect(studio.manager.getState().host.pairRequests).toEqual([]);
   });
 
-  it('ends a request for Full control when sharing goes down to Engine only', async () => {
+  it('ends a computer request for Full control when sharing goes down to Engine only, and not one of a phone', async () => {
     const studio = await createPeerHarness('Mac Studio', createMockMdnsBus());
     const host = await startHostSharing(studio, 'control');
     const info = await fetchRemoteHostInfo({ host: '127.0.0.1', port: host.boundPort });
-    const asked = await requestOverPqTls({
-      host: '127.0.0.1',
-      port: host.boundPort,
-      method: 'POST',
-      path: '/remote/pair/request',
-      headers: { 'content-type': 'application/json' },
-      body: JSON.stringify({ requestSecret: 'a'.repeat(32), deviceName: 'iPhone', scope: 'control' }),
-      expectedFingerprint256: info.certFingerprint256,
-    });
-    expect(asked.statusCode).toBe(202);
-    const state = studio.manager.getState();
-    expect(isRemoteState(state)).toBe(true);
-    expect(state.host.pairRequests[0]).toMatchObject({ status: 'pending', requestedScope: 'control' });
+    const ask = async (secret: string, deviceKind?: string): Promise<number> => {
+      const res = await requestOverPqTls({
+        host: '127.0.0.1',
+        port: host.boundPort,
+        method: 'POST',
+        path: '/remote/pair/request',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ requestSecret: secret.repeat(32), deviceName: 'Asker', scope: 'control', deviceKind }),
+        expectedFingerprint256: info.certFingerprint256,
+      });
+      return res.statusCode;
+    };
+    const setMode = async (mode: HostSharingMode): Promise<void> => {
+      expect((await studio.manager.handleAction({ action: 'update-host', payload: { mode } })).ok).toBe(true);
+    };
+    const requests = () => studio.manager.getState().host.pairRequests;
 
-    expect((await studio.manager.handleAction({ action: 'update-host', payload: { mode: 'inference' } })).ok).toBe(
-      true,
-    );
-    expect(studio.manager.getState().host.pairRequests[0]?.status).toBe('denied');
+    expect(await ask('a')).toBe(202);
+    expect(isRemoteState(studio.manager.getState())).toBe(true);
+    expect(requests()[0]).toMatchObject({ status: 'pending', requestedScope: 'control' });
+    await setMode('inference');
+    expect(requests()[0]?.status).toBe('denied');
+
+    expect(await ask('b', 'mobile')).toBe(202);
+    expect(isRemoteState(studio.manager.getState())).toBe(true);
+    const phone = requests().find((request) => request.mobile === true)!;
+    await setMode('inference');
+    expect(requests().find((request) => request.id === phone.id)?.status).toBe('pending');
+    const approved = await studio.manager.handleAction({
+      action: 'approve-pair-request',
+      id: phone.id,
+      scope: 'control',
+    });
+    expect(approved.ok).toBe(true);
+    await setMode('inference');
+    expect(studio.manager.getState().host.activePairing).toMatchObject({ scope: 'control', requestId: phone.id });
   });
 
   it('closes the host request when the client cancels, before or after approval, and expires an unanswered one', async () => {

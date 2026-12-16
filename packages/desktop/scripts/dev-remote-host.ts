@@ -351,7 +351,7 @@ async function main(): Promise<void> {
       store.denyPairRequest(id);
       return say('denied');
     }
-    const result = store.approvePairRequest(id, pairing(mode));
+    const result = store.approvePairRequest(id, pairing(store.isMobilePairRequest(id) ? 'control' : mode));
     if (result.ok) showCodes(result.session.pin);
     else say(`not approved: ${result.error}`);
   };
@@ -401,6 +401,11 @@ async function main(): Promise<void> {
         mdns?.update({ capabilities: capabilities() });
         say(`shares ${mode}`);
         break;
+      case 'devices':
+        for (const device of store.listDevices()) {
+          say(`device ${device.name}: ${device.scope}${device.mobile === true ? ', mobile' : ''}`);
+        }
+        break;
       case 'forget':
         void Promise.all(
           store.listDevices().map(async (device) => {
@@ -416,7 +421,7 @@ async function main(): Promise<void> {
       case '':
         break;
       default:
-        say('y, n, pin, control, inference, off, forget, drop');
+        say('y, n, pin, control, inference, off, devices, forget, drop');
     }
   });
 

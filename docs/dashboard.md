@@ -4775,6 +4775,10 @@ class of bug is deleted rather than mitigated. What remains:
   "Engine only" device also starts and stops the engine, reads the models, catalog and downloads, starts a catalog
   download and cancels one. It deletes no model, replaces no folder and learns no path on this disk. The whole list is
   one file, `packages/desktop/src/remote/manage.ts` (see [The engine and models of a paired host](#the-engine-and-models-of-a-paired-host)).
+- **"Engine only" sharing limits computers, not phones.** A phone has no agent to lend an engine to, so its request
+  always asks for Full control, and the dialog names it and offers no other access. The owner still approves each
+  request. The gateway keeps `mobile` only from the pairing, so a paired computer cannot get past an "Engine only"
+  setting with a later call. "Off" cuts off every device.
 - **Mutations are still the dangerous part** — model delete, cache clear, model cache delete, session rename/delete —
   and they are reachable by anything that gets the port. The port is minted
   by MAIN, transferred once to the Control Panel window it created, and consumed on receipt.

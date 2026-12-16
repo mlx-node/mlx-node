@@ -1,4 +1,4 @@
-import { Laptop, TriangleAlert } from 'lucide-react';
+import { Laptop, Smartphone, TriangleAlert } from 'lucide-react';
 import { type ReactElement, useEffect, useState } from 'react';
 
 import { DrawnCheck } from '../components/arc-x/drawn-check/drawn-check';
@@ -202,7 +202,11 @@ export function PairRequestDialog(): ReactElement | null {
       <div className={styles.stage}>
         <div className={styles.askRow}>
           <span className={styles.mark} aria-hidden="true">
-            <Laptop size={20} strokeWidth={1.75} />
+            {request.mobile === true ? (
+              <Smartphone size={20} strokeWidth={1.75} />
+            ) : (
+              <Laptop size={20} strokeWidth={1.75} />
+            )}
           </span>
           <div className={styles.access}>
             <span className={styles.accessLabel} aria-hidden="true">

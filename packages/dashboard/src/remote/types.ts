@@ -76,6 +76,8 @@ export interface IncomingPairRequest {
   status: PairRequestStatus;
   /** The only access that is of use to the device: a phone runs no agent, so it asks for `control`. */
   requestedScope?: RemoteScope;
+  /** A phone or a tablet. It gets `control` also while this host shares its engine only. */
+  mobile?: boolean;
   /** Set once approved. */
   scope?: RemoteScope;
   /** Set once paired. */
@@ -111,6 +113,8 @@ export interface PairedClientDevice {
   id: string;
   name: string;
   scope: RemoteScope;
+  /** A phone or a tablet, as it said when it paired. */
+  mobile?: boolean;
   createdAt: number;
   lastSeenAt: number | null;
   /** The host id the device says it has, to match it with a Nearby Mac. Never proof of who it is. */
@@ -621,6 +625,7 @@ function isIncomingPairRequest(value: unknown): value is IncomingPairRequest {
     isFiniteNumber(value.expiresAt) &&
     isPairRequestStatus(value.status) &&
     (value.requestedScope === undefined || isRemoteScope(value.requestedScope)) &&
+    (value.mobile === undefined || typeof value.mobile === 'boolean') &&
     (value.scope === undefined || isRemoteScope(value.scope)) &&
     isOptionalString(value.pairedDeviceId)
   );
@@ -646,6 +651,7 @@ function isPairedClientDevice(value: unknown): value is PairedClientDevice {
     typeof value.id === 'string' &&
     typeof value.name === 'string' &&
     isRemoteScope(value.scope) &&
+    (value.mobile === undefined || typeof value.mobile === 'boolean') &&
     isFiniteNumber(value.createdAt) &&
     isFiniteNumberOrNull(value.lastSeenAt) &&
     isStringOrNull(value.peerHostId) &&

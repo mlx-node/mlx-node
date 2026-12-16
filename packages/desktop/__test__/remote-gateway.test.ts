@@ -2615,6 +2615,94 @@ describe('request to pair', () => {
     expect(host.store.approvePairRequest(incoming.id, pairingStartOptions(host, 'control')).ok).toBe(true);
   });
 
+  it('gives a phone Full control while it shares its engine only, and keeps computers out', async () => {
+    const runtime: RpcRuntime = {
+      call: async (apiCall) => ({ ok: true, status: 200, body: { path: apiCall.path } }),
+      subscribe: () => () => {},
+      watchLive: () => () => {},
+    };
+    const host = await createHostFixture({
+      initialMode: 'control',
+      openControlPort: async () => {
+        const ch = new MessageChannel();
+        const dispose = serveRuntimeOverPort(runtime, bindEventTargetPort(ch.port1));
+        cleanups.push(() => {
+          dispose();
+          ch.port1.close();
+          ch.port2.close();
+        });
+        return bindEventTargetPort(ch.port2);
+      },
+    });
+    const post = async (path: string, body: Record<string, unknown>) => {
+      const res = await requestOverPqTls({
+        host: '127.0.0.1',
+        port: host.port,
+        method: 'POST',
+        path,
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ deviceName: 'iPhone', scope: 'control', ...body }),
+        expectedFingerprint256: host.identity.certFingerprint256,
+      });
+      return { statusCode: res.statusCode, body: JSON.parse(res.body.toString('utf8')) as Record<string, unknown> };
+    };
+    const dial = (token: string) =>
+      connectWebSocket({
+        host: '127.0.0.1',
+        port: host.port,
+        path: '/remote/rpc',
+        tls: createPqTlsClientOptions({
+          host: '127.0.0.1',
+          port: host.port,
+          expectedFingerprint256: host.identity.certFingerprint256,
+        }),
+        headers: { Authorization: `Bearer ${token}` },
+        verifyTlsSocket(sock) {
+          const check = verifyPqSocket(sock, host.identity.certFingerprint256);
+          if (!check.ok) throw new Error(check.reason);
+        },
+        wsOptions: NO_KEEPALIVE,
+      });
+
+    const computer = await pairDevice(host, 'control');
+    const { ws: computerWs } = await dial(computer.deviceToken);
+    const computerClosed = new Promise<number>((resolve) => computerWs.once('close', (code) => resolve(code)));
+
+    host.setMode('inference');
+    const requestSecret = newRequestSecret();
+    expect((await post('/remote/pair/request', { requestSecret })).statusCode).toBe(403);
+    expect((await post('/remote/pair/request', { requestSecret, deviceKind: 'mobile' })).statusCode).toBe(202);
+    const incoming = host.store.listPairRequests()[0]!;
+    expect(incoming).toMatchObject({ status: 'pending', requestedScope: 'control', mobile: true });
+    const approved = host.store.approvePairRequest(incoming.id, pairingStartOptions(host, 'control'));
+    if (!approved.ok) throw new Error(approved.error);
+
+    const pinProof = computePairingPinProof(
+      approved.session.pin,
+      host.identity.hostId,
+      host.identity.certFingerprint256,
+    );
+    const paired = await post('/remote/pair', { pinProof, requestSecret });
+    expect(paired).toMatchObject({ statusCode: 200, body: { scope: 'control' } });
+    expect(host.store.listDevices().map((device) => device.mobile === true)).toEqual([false, true]);
+
+    const { ws: phoneWs } = await dial(paired.body.deviceToken as string);
+    const phone = createRpcClient(createWsRpcPort(phoneWs), { timeoutMs: 3_000 });
+    cleanups.push(() => phone.close());
+    host.gateway.disconnectControlSessions();
+    expect(await computerClosed).toBe(1008);
+    expect((await phone.call({ method: 'GET', path: '/api/after' })).ok).toBe(true);
+    await expect(dial(computer.deviceToken)).rejects.toThrow('403');
+
+    // Off limits a phone too, and an open PIN for the engine never grows.
+    host.setMode('off');
+    await expect(dial(paired.body.deviceToken as string)).rejects.toThrow('403');
+    host.setMode('inference');
+    const open = host.store.startPairing(pairingStartOptions(host, 'inference'));
+    const openProof = computePairingPinProof(open.pin, host.identity.hostId, host.identity.certFingerprint256);
+    expect((await post('/remote/pair', { pinProof: openProof, deviceKind: 'mobile' })).statusCode).toBe(403);
+  });
+
   it('rate limits: one open request per address, three open in total, and a 30 s cooldown after Deny', async () => {
     let clock = 1_700_000_000_000;
     const host = await createHostFixture({ initialMode: 'control', now: () => clock });
