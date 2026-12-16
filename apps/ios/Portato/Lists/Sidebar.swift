@@ -48,7 +48,7 @@ struct Sidebar: View {
     .task(id: navigator.isSidebarOpen) {
       // The rows change only after the sidebar is gone.
       guard !navigator.isSidebarOpen, isSearching else { return }
-      try? await Task.sleep(for: .seconds(0.5))
+      try? await Task.sleep(for: .seconds(0.7))
       if !Task.isCancelled { endSearch() }
     }
     #if DEBUG
@@ -264,6 +264,7 @@ struct Sidebar: View {
             HStack(spacing: 9) {
               Image(systemName: "square.and.pencil")
               Text(mode == .chat ? "New chat" : "New work").contentTransition(.numericText())
+                .lineLimit(1).minimumScaleFactor(0.7)
             }
             .font(.ui(.body, .medium))
             .foregroundStyle(Theme.background)
