@@ -40,6 +40,8 @@ public final class ThreadStore: Identifiable {
   @ObservationIgnored private var watches: [String: Task<Void, Never>] = [:]
   /// What the newest watch of each agent calls itself to the host. The lines of an older watch do not count.
   @ObservationIgnored private var windows: [String: String] = [:]
+  /// Watches whose end did not reach the host. The next `sync` ends them.
+  @ObservationIgnored private var lostEnds: [(child: String, window: String)] = []
   private var base: String { "/api/chat/conversations/\(id)" }
 
   init(id: String, channel: any HostChannel) {
@@ -65,6 +67,9 @@ public final class ThreadStore: Identifiable {
         switch event.type.string {
         case "sync":
           for child in viewers.keys { watch(again: child) }
+          let ends = lostEnds
+          lostEnds = []
+          for end in ends { inTurn(end.child) { await self.endWatch(end.child, end.window) } }
           if showsMail { Task { await refreshMail() } }
           // The host ends an edit when its last client leaves, so a phone that slept must ask for it again.
           for row in next.queue.items where edits.contains(row.id) && !row.isEditing {
@@ -317,12 +322,18 @@ public final class ThreadStore: Identifiable {
     feeds[childId] = nil
     growth[childId] = nil
     let window = windows.removeValue(forKey: childId)
-    inTurn(childId) { [weak self] in await self?.endWatch(childId, window) }
+    inTurn(childId) { await self.endWatch(childId, window) }
   }
 
   private func endWatch(_ childId: String, _ window: String?) async {
     guard let window else { return }
-    _ = try? await channel.call("DELETE", "\(base)/subagents/\(childId)/watch?window=\(window)", nil)
+    do throws(RemoteError) {
+      _ = try await channel.call("DELETE", "\(base)/subagents/\(childId)/watch?window=\(window)", nil)
+    } catch .refused {
+      return
+    } catch {
+      lostEnds.append((childId, window))
+    }
   }
 
   /// The host reads a file before it holds a watch. Thus an end must not go out before the answer of the start.
@@ -342,7 +353,7 @@ public final class ThreadStore: Identifiable {
       $0.phase = .loading
       $0.early = []
     }
-    inTurn(childId) { [weak self, channel, base] in
+    inTurn(childId) { [self] in
       let start: (entries: [TranscriptEntry], isLive: Bool)?
       do throws(RemoteError) {
         let path = "\(base)/subagents/\(childId)/watch"
@@ -351,10 +362,10 @@ public final class ThreadStore: Identifiable {
       } catch {
         start = nil
       }
-      if let self, windows[childId] == window {
+      if windows[childId] == window {
         changeFeed(childId) { if let start { $0.begin(start.entries, isLive: start.isLive) } else { $0.phase = .failed } }
       }
-      await self?.endWatch(childId, old)
+      await endWatch(childId, old)
     }
   }
 

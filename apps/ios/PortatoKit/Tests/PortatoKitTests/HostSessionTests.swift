@@ -199,7 +199,18 @@ private final class FakeChannel: HostChannel {
       ])
     }
     try await until("the new watch's words") { thread.words(of: 0, agent: "a") == "Look once" }
+
+    // A page that closes without a connection ends its watch later.
+    channel.isOffline.withLock { $0 = true }
     watching.cancel()
+    await watching.value
+    try await Task.sleep(for: .milliseconds(20))
+    channel.isOffline.withLock { $0 = false }
+    channel.say([
+      "type": "sync", "seq": 0, "conversation": ["id": "c", "mode": "work"], "entries": [],
+    ])
+    try await until("the late end") { channel.calls.last?.path.hasSuffix("window=\(again.string ?? "")") == true }
+    #expect(thread.feeds["a"] == nil)
     following.cancel()
   }
 

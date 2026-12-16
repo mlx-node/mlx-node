@@ -213,7 +213,7 @@ actor ControlChannel: LinkHolder {
 
   /// Takes a link on the relay to the direct way: without it the link stays on the relay until the app opens again.
   /// The relay stays in use until each open conversation came on the new link: the host ends an open edit of the queue
-  /// when a conversation has no reader left. A call that waits for its answer keeps the relay.
+  /// when a conversation has no reader left. A call that waits for its answer keeps the relay, and so does a new reader.
   func improve() async {
     guard loop.state == .online(.relay), let old = link, !isImproving else { return }
     isImproving = true
@@ -225,7 +225,9 @@ actor ControlChannel: LinkHolder {
     for key in readers.keys.sorted() { if let id = ask(key, on: direct) { asked[id] = key } }
     let heard = await start(of: asked, on: direct)
     if candidate === direct { candidate = nil }
-    guard let heard, link === old, pending.isEmpty, loop.phase == .running else { return direct.close() }
+    guard let heard, link === old, pending.isEmpty, loop.phase == .running,
+      readers.keys.allSatisfy(asked.values.contains)
+    else { return direct.close() }
     loop.skipsNap = true
     next = direct
     link = direct
@@ -238,7 +240,6 @@ actor ControlChannel: LinkHolder {
         readerOf[id] = key
       }
     }
-    for key in readers.keys.sorted() where !asked.values.contains(key) { open(key) }
     for message in heard { receive(message) }
     old.abort()
   }

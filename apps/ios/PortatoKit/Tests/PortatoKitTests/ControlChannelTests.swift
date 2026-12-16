@@ -178,6 +178,20 @@ final class Dials<Link: Sendable>: Sendable {
     ])
     #expect(try await call.value == "done")
 
+    // So does a conversation that opens during the move: the host must hear it on the new link first.
+    let busy = FakeLink()
+    ways.add(.success(busy))
+    try await bench.clock.pass(ControlChannel.refreshEvery)
+    let first = try await busy.message("chat")
+    let second = Recorder<JSON>()
+    let opened = second.follow(await bench.channel.stream(.conversation("d")))
+    _ = try await relay.message("chat", 1)
+    busy.say(["kind": "chat", "id": first.id, "event": ["type": "sync"]])
+    try await eventually("the end of the move") { busy.isClosed }
+    #expect(!relay.isClosed && bench.states.values.last == .online(.relay) && events.values.isEmpty)
+    opened.cancel()
+    _ = try await relay.message("unsubscribe")
+
     ways.add(.success(direct))
     try await bench.clock.pass(ControlChannel.refreshEvery)
     let reader = try await direct.message("chat")
