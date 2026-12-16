@@ -78,6 +78,7 @@ struct ConversationView: View {
       }
       .onChange(of: store.state.rewindEnd) { _, end in if let end, let message = navigator.rewinding.removeValue(forKey: id) { finish(end, message) } }
       .onAppear(perform: connect)
+      .onDisappear { context.disconnect() }
   }
 
   private func finish(_ end: RewindEnd, _ message: String) {

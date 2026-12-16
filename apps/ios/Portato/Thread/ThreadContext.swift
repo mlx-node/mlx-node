@@ -22,6 +22,17 @@ final class ThreadContext {
     self.agent = agent
   }
 
+  /// The actions hold the page, and the page holds this context. A page that goes away must take them back, or both
+  /// stay in memory with the whole conversation.
+  func disconnect() {
+    openTool = { _ in }
+    openAgent = { _ in }
+    selectText = { _ in }
+    rewind = { _ in }
+    fork = { _ in }
+    endTurn = { _ in }
+  }
+
   var entries: [TranscriptEntry] { agent.map { store.feeds[$0]?.entries ?? [] } ?? store.state.entries }
   /// The text of a row with its newest words. Only a row that grows may read it.
   func words(_ entry: Int) -> String? { store.words(of: entry, agent: agent) }

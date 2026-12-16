@@ -41,8 +41,9 @@ struct AgentView: View {
     .sheet(item: $selected) { SelectTextSheet(text: $0.text) }
     .task(id: shown) {
       let context = ThreadContext(store: store, agent: shown)
-      context.openTool = { openTool = OpenTool(id: $0) }
-      context.selectText = { selected = SelectedText(text: $0) }
+      // Only the bindings: the view holds this context, so a closure that holds the view keeps both in memory.
+      context.openTool = { [$openTool] in $openTool.wrappedValue = OpenTool(id: $0) }
+      context.selectText = { [$selected] in $selected.wrappedValue = SelectedText(text: $0) }
       contexts[shown] = context
       await store.watch(shown)
     }
