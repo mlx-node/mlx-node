@@ -5211,11 +5211,10 @@ impl Qwen3Model {
 
     // ---------------------------------------------------------------
     // Test-only helpers: streaming session entry points that bypass
-    // ThreadsafeFunction and expose the mpsc receiver directly. Used
-    // by `crates/mlx-core/tests/qwen3_prefill_cancel.rs` to exercise
-    // the streaming path from a pure-Rust integration test without a
-    // NAPI host. Marked `#[doc(hidden)]` because they're not part of
-    // the public API surface. Mirrors `Lfm2Model`'s equivalents.
+    // ThreadsafeFunction and expose the mpsc receiver directly, so
+    // pure-Rust integration tests can exercise the streaming path
+    // without a NAPI host. Marked `#[doc(hidden)]` because they're not
+    // part of the public API surface. Mirrors `Lfm2Model`'s equivalents.
     // ---------------------------------------------------------------
 
     /// Test-only entry point that dispatches `ChatCmd::StreamSessionStart`

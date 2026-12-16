@@ -12,7 +12,7 @@
 //! longer on a hosted runner) and catches a different defect class: a
 //! function that is present but refuses to load on this OS, which changes on
 //! a metallib / MLX pin bump, not per PR. That test is `#[ignore]`d and runs
-//! in CI's `model-test` lane (`.github/workflows/ci.yml`, the `qwen3` leg):
+//! in CI's `model-test` lane (`.github/workflows/ci.yml`, the `qwen3_5-dense` leg):
 //!
 //!   cargo test -p mlx-core --test kquant_metallib_names -- --ignored
 //!
