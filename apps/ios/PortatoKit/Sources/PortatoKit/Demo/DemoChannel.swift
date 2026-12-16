@@ -135,6 +135,7 @@ actor DemoChannel: HostChannel {
     sendHost()
     send(.live, DemoEngine.stopped("starting"))
     await wait(1.2)
+    guard isStarting else { return }
     isStarting = false
     nextReading = 0
     engine = DemoEngine(pid: Int.random(in: 4_100...9_000), startedAt: .now)
@@ -143,6 +144,7 @@ actor DemoChannel: HostChannel {
 
   private func stopEngine() {
     engine = nil
+    isStarting = false
     send(.live, DemoEngine.stopped())
     for thread in threads.values where work[thread.id] != nil { finish(thread.id, "inference-lost") }
     sendHost()
