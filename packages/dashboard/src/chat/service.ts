@@ -24,6 +24,7 @@ import { levelsFor } from '@mlx-node/server/host/thinking-levels';
 
 import { ContextPartsReader, type DiskContextParts } from '../agent-sessions/context-parts.js';
 import { AgentSessionsReader, MAX_UPDATES_BYTES } from '../agent-sessions/reader.js';
+import { isHidden } from '../agent-sessions/summary.js';
 import { keptToolCallIds, type UpdateLine } from '../agent-sessions/transcript.js';
 import type { SessionDetailResponse, TranscriptEntry } from '../agent-sessions/types.js';
 import {
@@ -740,6 +741,14 @@ export class ChatService {
         const chatOk = this.hosts.chat.markMailReadByKey(key);
         const workOk = this.hosts.work.markMailReadByKey(key);
         return chatOk && workOk;
+      },
+      forks: () => {
+        const parents = new Map<string, string | null>();
+        for (const reader of [this.chatReader, this.workReader]) {
+          for (const [id, { summary }] of reader.scan().sessions)
+            parents.set(id, isHidden(summary) ? null : summary.parentSessionId);
+        }
+        return { parents, forking: [...this.lateForkSnapshots.keys()] };
       },
     });
     options.logins?.attach({
@@ -2440,6 +2449,8 @@ export class ChatService {
   private lateForkFailed(from: string): void {
     const snap = this.popLateForkSnapshot(from);
     if (snap !== null) removeBrowserShotSnapshot(this.opts.paths.browserShots, snap);
+    // The original may have been deleted while the copy was awaited, and its draft records kept for it.
+    void this.opts.gmail?.forgetConversation(from);
   }
 
   /**
@@ -3463,6 +3474,7 @@ export class ChatService {
     let sessionDeleted = false;
     let shotsDeleted = false;
     try {
+      await this.opts.gmail?.leaveConversation(id);
       if (host.isHot(id) || (await this.agentCanStart(host))) await host.deleteSession(id, '');
       else {
         this.deleteCold(id);
@@ -3565,6 +3577,7 @@ export class ChatService {
     let sessionDeleted = false;
     let shotsDeleted = false;
     try {
+      await this.opts.gmail?.leaveConversation(id);
       await host.deleteSession(id, conversation.info.cwd ?? '');
       sessionDeleted = true;
       await this.indexWrite((index) => {

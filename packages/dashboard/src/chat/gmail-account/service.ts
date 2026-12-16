@@ -17,7 +17,7 @@ import { isGmailId } from '../gmail/result-text.js';
 import { formatDraftText, formatErrorText, type GmailErrorCode } from '../gmail/result-text.js';
 import type { ChatMode } from '../types.js';
 import { GmailBroker, type BrokerSession } from './broker.js';
-import { DRAFTS_MAX, DraftsFullError, DraftsUnreadableError, GmailDraftStore } from './drafts.js';
+import { DRAFTS_MAX, DraftsFullError, DraftsUnreadableError, type ForkLines, GmailDraftStore } from './drafts.js';
 import { startLoopback, type CallbackAnswer, type Loopback } from './loopback.js';
 import { isMessageId, parseMailboxes, rawMessage, type ReplyTo } from './mime.js';
 import {
@@ -114,6 +114,8 @@ export interface GmailHooks {
   stateChanged(): void;
   /** A live `mlx_gmail` session key just read mail (fires before the broker sends the reply; false refuses delivery). */
   mailRead?(key: string): boolean | void;
+  /** Which stored conversations are forks, and of which: a conversation and its forks share their draft records. */
+  forks?(): ForkLines;
 }
 
 interface ActiveSignIn {
@@ -132,8 +134,8 @@ interface ActiveSignIn {
   committing: boolean;
 }
 
-/** What holds a draft: one Send, Discard or Mark as not sent at a time. */
-type DraftHold = { kind: 'send' | 'discard' | 'reopen'; at: number };
+/** What holds a draft, and from which conversation: one Send, Discard or Mark as not sent at a time. */
+type DraftHold = { kind: 'send' | 'discard' | 'reopen'; at: number; conversationId: string };
 
 /** What Gmail's answer to `messages.send` says of the message. */
 type SendVerdict =
@@ -212,7 +214,10 @@ export class GmailService implements GmailSource {
   private signIn: ActiveSignIn | null = null;
   private lastSignIn: GmailSignInEnd | null = null;
   private keychainTimer: ReturnType<typeof setTimeout> | null = null;
-  /** By `conversation\ncall`: the Send, Discard or Mark as not sent that holds the draft. */
+  /**
+   * By tool call id: the Send, Discard or Mark as not sent that holds the draft. The id is a UUID, so a draft has the
+   * same one in a fork and no other draft has it.
+   */
   private readonly drafting = new Map<string, DraftHold>();
   /** Sends of this run that ended: `GmailState.sendsEnded`. */
   private sendsEnded = 0;
@@ -229,7 +234,10 @@ export class GmailService implements GmailSource {
   constructor(options: GmailServiceOptions) {
     this.opts = options;
     this.now = options.now ?? Date.now;
-    this.drafts = new GmailDraftStore(options.paths.drafts);
+    this.drafts = new GmailDraftStore(
+      options.paths.drafts,
+      () => this.hooks.forks?.() ?? { parents: new Map(), forking: [] },
+    );
     this.broker = new GmailBroker({
       dir: options.paths.brokerDir,
       platform: options.platform,
@@ -534,15 +542,14 @@ export class GmailService implements GmailSource {
   }
 
   /**
-   * `GET /api/gmail/conversations/:id/drafts`. A draft a Send of this run holds reads `sending`. A records file that
-   * does not read is refused (`drafts-unreadable`), never answered as no records.
+   * `GET /api/gmail/conversations/:id/drafts`: of the conversation, the one it was forked from and their forks. A draft
+   * a Send of this run holds reads `sending`. A records file that does not read is refused (`drafts-unreadable`), never
+   * answered as no records.
    */
   async draftsOf(conversationId: string): Promise<GmailDraftsResponse> {
-    const drafts = await this.records(conversationId);
-    const head = `${conversationId}\n`;
-    for (const [key, hold] of this.drafting) {
-      if (hold.kind === 'send' && key.startsWith(head))
-        drafts[key.slice(head.length)] = { state: 'sending', at: hold.at };
+    const { drafts, line } = await this.records(conversationId);
+    for (const [call, hold] of this.drafting) {
+      if (hold.kind === 'send' && line.has(hold.conversationId)) drafts[call] = { state: 'sending', at: hold.at };
     }
     return { drafts };
   }
@@ -559,7 +566,7 @@ export class GmailService implements GmailSource {
   markNotSent(conversationId: string, callId: string): Promise<GmailDraftReopenReply> {
     return this.track(
       this.holding(conversationId, callId, 'reopen', async () => {
-        const existing = (await this.records(conversationId))[callId];
+        const existing = (await this.records(conversationId)).drafts[callId];
         if (existing?.state === 'sent') throw sendError('already-sent');
         if (existing?.state === 'discarded') throw sendError('discarded');
         if (existing !== undefined) {
@@ -574,8 +581,8 @@ export class GmailService implements GmailSource {
 
   /**
    * `POST …/drafts/:call/send`, after the page's own Undo countdown: one `messages.send` from the draft's account, as
-   * a reply when the draft names a thread that account can read. The result is recorded against the conversation and
-   * the call, with the account.
+   * a reply when the draft names a thread that account can read. The result is recorded against the call, with the
+   * account, for the conversation and every fork of its line.
    */
   send(conversationId: string, callId: string, input: GmailSendInput): Promise<GmailDraftReply> {
     return this.track(this.holding(conversationId, callId, 'send', () => this.sendNow(conversationId, callId, input)));
@@ -583,7 +590,7 @@ export class GmailService implements GmailSource {
 
   /**
    * Runs `work` while it alone holds the draft. The hold is taken before anything is awaited, so of a Send and a
-   * Discard that race, one runs and the other is refused with the winner's reason.
+   * Discard that race, one runs and the other is refused with the winner's reason, also from two forks.
    */
   private holding<T>(
     conversationId: string,
@@ -592,17 +599,16 @@ export class GmailService implements GmailSource {
     work: () => Promise<T>,
   ): Promise<T> {
     if (this.closed) return Promise.reject(sendError('unreachable'));
-    const key = `${conversationId}\n${callId}`;
-    const held = this.drafting.get(key);
+    const held = this.drafting.get(callId);
     if (held !== undefined) {
       return Promise.reject(
         sendError(held.kind === 'send' ? 'sending' : held.kind === 'discard' ? 'discarding' : 'delivery-unknown'),
       );
     }
-    const hold: DraftHold = { kind, at: this.now() };
-    this.drafting.set(key, hold);
+    const hold: DraftHold = { kind, at: this.now(), conversationId };
+    this.drafting.set(callId, hold);
     const release = (): void => {
-      if (this.drafting.get(key) === hold) this.drafting.delete(key);
+      if (this.drafting.get(callId) === hold) this.drafting.delete(callId);
       if (kind !== 'send') return;
       // A page that read this draft as `sending` reads the records again.
       this.sendsEnded += 1;
@@ -618,15 +624,15 @@ export class GmailService implements GmailSource {
     return running.finally(release);
   }
 
-  /** The draft records of a conversation; a file that does not read is `drafts-unreadable`. */
-  private records(conversationId: string): Promise<Record<string, GmailDraftRecord>> {
+  /** The draft records of a conversation and its fork line; a file that does not read is `drafts-unreadable`. */
+  private records(conversationId: string): ReturnType<GmailDraftStore['read']> {
     return this.drafts.read(conversationId).catch((error: unknown) => {
       throw draftStoreError(error, () => error as Error);
     });
   }
 
   private async discardNow(conversationId: string, callId: string): Promise<GmailDraftReply> {
-    const existing = (await this.records(conversationId))[callId];
+    const existing = (await this.records(conversationId)).drafts[callId];
     if (existing?.state === 'sent') throw sendError('already-sent');
     if (existing?.state === 'unknown') throw sendError('delivery-unknown');
     const draft = { state: 'discarded' as const, at: this.now() };
@@ -644,7 +650,7 @@ export class GmailService implements GmailSource {
    */
   private async sendNow(conversationId: string, callId: string, input: GmailSendInput): Promise<GmailDraftReply> {
     await this.start();
-    const existing = (await this.records(conversationId))[callId];
+    const existing = (await this.records(conversationId)).drafts[callId];
     if (existing?.state === 'sent') throw sendError('already-sent');
     if (existing?.state === 'discarded') throw sendError('discarded');
     if (existing?.state === 'unknown') throw sendError('delivery-unknown');
@@ -748,7 +754,12 @@ export class GmailService implements GmailSource {
     await this.drafts.settled();
   }
 
-  /** A conversation was deleted: its draft records go too. */
+  /** A conversation is about to be deleted. Rejects when its forks would lose the draft records they share with it. */
+  leaveConversation(conversationId: string): Promise<void> {
+    return this.drafts.leave(conversationId);
+  }
+
+  /** A conversation was deleted: its draft records go too, unless a fork of its line still has the drafts. */
   forgetConversation(conversationId: string): Promise<void> {
     return this.drafts.remove(conversationId).catch(() => {});
   }
