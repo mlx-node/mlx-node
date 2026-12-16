@@ -889,4 +889,248 @@ impl Qwen35Inner {
         check_cancel(cancelled)?;
         encoding::response(&record, probabilities)
     }
+
+    /// Flat forward from pre-computed `inputs_embeds` `[B, T, hidden]` through
+    /// all decoder layers and `final_norm`, updating `caches` in place, with
+    /// cross-layer `AddRMSNorm` fusion across all layers and into `final_norm`.
+    ///
+    /// Returns post-`final_norm` hidden states `[B, T, hidden]` so callers like
+    /// `fish_atd` (8-token tied-embedding projection) or `fish_omni` can avoid
+    /// projecting unused vocab logits.
+    pub(crate) fn forward_embeds_hidden_flat(
+        &mut self,
+        inputs_embeds: &MxArray,
+        caches: &mut [Qwen3_5LayerCache],
+        mask: Option<&MxArray>,
+        position_ids: Option<&MxArray>,
+    ) -> Result<MxArray> {
+        self.forward_embeds_hidden_flat_ex(inputs_embeds, caches, mask, position_ids, true, false)
+    }
+
+    /// Extended flat forward from pre-computed `inputs_embeds` `[B, T, hidden]`
+    /// with cross-layer `AddRMSNorm` fusion, optional `final_norm` skip for
+    /// non-final prefill chunks, and final-`FullAttention`-layer pruning when
+    /// `last_token_only` or `!apply_final_norm`.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn forward_embeds_hidden_flat_ex(
+        &mut self,
+        inputs_embeds: &MxArray,
+        caches: &mut [Qwen3_5LayerCache],
+        mask: Option<&MxArray>,
+        position_ids: Option<&MxArray>,
+        apply_final_norm: bool,
+        last_token_only: bool,
+    ) -> Result<MxArray> {
+        self.forward_embeds_hidden_flat_core(
+            inputs_embeds,
+            caches,
+            mask,
+            position_ids,
+            apply_final_norm,
+            last_token_only,
+            None,
+            None,
+        )
+    }
+
+    /// Whether this model's caches and linear-attention layers satisfy
+    /// `mlx_gdn_fused_step_deferred_cuda`'s contract for flat verify windows
+    /// up to `max_verify_rows` tokens (`1..=16`).
+    pub(crate) fn is_cuda_deferred_gdn_eligible(&self, max_verify_rows: usize) -> bool {
+        crate::accelerator::cuda_ops_available()
+            && (1..=16).contains(&max_verify_rows)
+            && self.config.linear_key_head_dim == 128
+            && self.config.linear_value_head_dim == 128
+            && self.config.linear_num_key_heads > 0
+            && self.config.linear_num_value_heads > 0
+            && self.config.linear_num_value_heads % self.config.linear_num_key_heads == 0
+            && self.caches.as_deref().is_some_and(|caches| {
+                caches.len() == self.layers.len()
+                    && caches.iter().all(|c| match c {
+                        Qwen3_5LayerCache::FullAttention(_) => true,
+                        Qwen3_5LayerCache::Linear(arrays) => {
+                            arrays.get(0).and_then(|a| a.dtype().ok())
+                                == Some(crate::array::DType::BFloat16)
+                                && arrays.get(1).and_then(|a| a.dtype().ok())
+                                    == Some(crate::array::DType::Float32)
+                        }
+                    })
+            })
+            && self.layers.iter().all(|layer| match &layer.attn {
+                super::super::decoder_layer::AttentionType::Full(_) => true,
+                super::super::decoder_layer::AttentionType::Linear(gdn) => {
+                    gdn.is_cuda_deferred_eligible()
+                }
+            })
+    }
+
+    /// Flat forward from pre-computed `inputs_embeds` `[B, T, hidden]` that
+    /// records a per-layer `GdnLayerTape` for every linear-attention layer
+    /// (used by flat inline MTP verification + rollback replay) while keeping
+    /// cross-layer `AddRMSNorm` fusion intact.
+    ///
+    /// When `cuda_pending` is `Some`, each linear layer folds `pending[index]`
+    /// into `caches[index][1]` in registers via `mlx_gdn_fused_step_deferred_cuda`,
+    /// leaves `caches[index][1]` at `S_folded`, and clears `pending[index]`
+    /// immediately afterward so `caches[i][1] + pending[i]` stays exact at
+    /// every layer boundary.
+    pub(crate) fn forward_embeds_hidden_flat_with_tape(
+        &mut self,
+        inputs_embeds: &MxArray,
+        caches: &mut [Qwen3_5LayerCache],
+        tape_out: &mut Vec<Option<super::super::gated_delta_net::GdnLayerTape>>,
+        cuda_pending: Option<&mut [Option<super::super::layer_cache::CudaPendingGdn>]>,
+    ) -> Result<MxArray> {
+        self.forward_embeds_hidden_flat_core(
+            inputs_embeds,
+            caches,
+            None,
+            None,
+            true,
+            false,
+            Some(tape_out),
+            cuda_pending,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn forward_embeds_hidden_flat_core(
+        &mut self,
+        inputs_embeds: &MxArray,
+        caches: &mut [Qwen3_5LayerCache],
+        mask: Option<&MxArray>,
+        position_ids: Option<&MxArray>,
+        apply_final_norm: bool,
+        last_token_only: bool,
+        mut tape_out: Option<&mut Vec<Option<super::super::gated_delta_net::GdnLayerTape>>>,
+        mut cuda_pending: Option<&mut [Option<super::super::layer_cache::CudaPendingGdn>]>,
+    ) -> Result<MxArray> {
+        use super::super::decoder_layer::LayerResidual;
+
+        if caches.len() != self.layers.len() {
+            return Err(Error::from_reason(format!(
+                "forward_embeds_hidden_flat: caches len {} != layers len {}",
+                caches.len(),
+                self.layers.len(),
+            )));
+        }
+        if let Some(pending) = cuda_pending.as_deref()
+            && pending.len() != self.layers.len()
+        {
+            return Err(Error::from_reason(format!(
+                "forward_embeds_hidden_flat: cuda_pending len {} != layers len {}",
+                pending.len(),
+                self.layers.len(),
+            )));
+        }
+        let seq_len = inputs_embeds.shape_at(1)?;
+        if seq_len <= 0 {
+            return Err(Error::from_reason(
+                "forward_embeds_hidden_flat: inputs_embeds requires seq_len >= 1",
+            ));
+        }
+
+        let num_layers = self.layers.len();
+        let last_layer_idx = num_layers.saturating_sub(1);
+        let can_prune_final_layer = tape_out.is_none()
+            && cuda_pending.is_none()
+            && mask.is_none()
+            && position_ids.is_none()
+            && (!apply_final_norm || last_token_only)
+            && seq_len > 1;
+
+        if let Some(tape) = tape_out.as_deref_mut() {
+            tape.clear();
+            tape.resize_with(num_layers, || None);
+        }
+
+        let mut state = LayerResidual::Hidden(inputs_embeds.clone());
+        for index in 0..num_layers {
+            if can_prune_final_layer
+                && index == last_layer_idx
+                && let Some((_, next_state)) = self.layers[index]
+                    .forward_final_prefill_pruned_pending(
+                        &state,
+                        Some(&mut caches[index]),
+                        last_token_only,
+                    )?
+            {
+                state = next_state;
+                continue;
+            }
+            let layer_deferred = cuda_pending
+                .as_deref()
+                .map(|pending| pending[index].as_ref());
+            let (_, next_state) = if let Some(tape) = tape_out.as_deref_mut() {
+                let mut slot = None;
+                let res = self.layers[index].forward_inner_with_tape_pending(
+                    state,
+                    mask,
+                    Some(&mut caches[index]),
+                    position_ids,
+                    true,
+                    Some(&mut slot),
+                    layer_deferred,
+                )?;
+                tape[index] = slot;
+                res
+            } else {
+                self.layers[index].forward_inner_with_tape_pending(
+                    state,
+                    mask,
+                    Some(&mut caches[index]),
+                    position_ids,
+                    true,
+                    None,
+                    layer_deferred,
+                )?
+            };
+            if let Some(pending) = cuda_pending.as_deref_mut() {
+                pending[index] = None;
+            }
+            state = next_state;
+        }
+
+        if !apply_final_norm {
+            return state.into_hidden();
+        }
+        if last_token_only {
+            match state {
+                LayerResidual::Hidden(hidden) => {
+                    let rows = hidden.shape_at(1)?;
+                    let last = if rows == 1 {
+                        hidden
+                    } else {
+                        hidden.slice_axis(1, rows - 1, rows)?
+                    };
+                    self.final_norm.forward(&last)
+                }
+                LayerResidual::Pending { h, delta } => {
+                    let rows = h.shape_at(1)?;
+                    let (h_last, delta_last) = if rows == 1 {
+                        (h, delta)
+                    } else {
+                        (
+                            h.slice_axis(1, rows - 1, rows)?,
+                            delta.slice_axis(1, rows - 1, rows)?,
+                        )
+                    };
+                    Ok(DecoderLayer::add_residual_norm(&self.final_norm, &h_last, &delta_last)?.1)
+                }
+            }
+        } else {
+            match state {
+                LayerResidual::Hidden(hidden) => self.final_norm.forward(&hidden),
+                LayerResidual::Pending { h, delta } => {
+                    Ok(DecoderLayer::add_residual_norm(&self.final_norm, &h, &delta)?.1)
+                }
+            }
+        }
+    }
+
+    /// Project post-`final_norm` hidden states `[B, T, hidden]` to vocab logits,
+    /// honoring tied embeddings when `lm_head` is `None`.
+    pub(crate) fn project_logits_flat(&self, hidden: &MxArray) -> Result<MxArray> {
+        project_logits_from_hidden(hidden, &self.lm_head, &self.embedding)
+    }
 }

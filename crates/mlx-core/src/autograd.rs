@@ -438,3 +438,9 @@ where
 
     outputs
 }
+
+/// Returns true when executing inside an MLX gradient trace (`value_and_grad`, `vjp`, etc.).
+#[inline]
+pub fn in_grad_tracing() -> bool {
+    unsafe { sys::mlx_in_grad_tracing() }
+}

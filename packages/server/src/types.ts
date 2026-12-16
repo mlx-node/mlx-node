@@ -18,6 +18,19 @@ export interface InputImagePart {
 }
 
 /**
+ * An audio clip attached to a user message. Supports both the nested OpenAI
+ * wire shape (`{ type: 'input_audio', input_audio: { data, format } }`) and
+ * the flat shape (`{ type: 'input_audio', data, format }`), where `data` is
+ * base64-encoded WAV audio.
+ */
+export interface InputAudioPart {
+  type: 'input_audio';
+  input_audio?: { data: string; format?: string };
+  data?: string;
+  format?: string;
+}
+
+/**
  * Echoed back by clients (Codex and other agent harnesses) when they replay prior
  * assistant turns in `input[]` instead of using `previous_response_id`.
  * Equivalent to `InputTextPart` for mapping purposes — we only need the text.
@@ -46,6 +59,7 @@ export interface InputSummaryTextPart {
 export type ContentPart =
   | InputTextPart
   | InputImagePart
+  | InputAudioPart
   | InputAssistantTextPart
   | InputRefusalPart
   | InputSummaryTextPart;

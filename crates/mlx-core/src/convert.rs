@@ -1162,9 +1162,15 @@ mod recipe_impl {
                 .keys()
                 .any(|k| k.contains(".experts.gate_up_proj") || k.contains(".experts.down_proj"));
 
-            if has_individual_experts && has_prestacked_experts {
-                warn!(
-                    "Model has both individual and pre-stacked expert weights — using individual format"
+            if has_prestacked_experts {
+                // Format B: split every member of a fused pre-stacked quant
+                // group along the shared output axis. Runs BEFORE Format A so
+                // mixed checkpoints (e.g. `fish_omni` with pre-stacked main
+                // layers + individual MTP experts) normalize both cleanly.
+                let normalized = normalize_qwen35_prestacked_experts(&mut new_weights)?;
+                info!(
+                    "  Normalized {} pre-stacked expert tensors (split gate_up_proj groups, preserved quant companions)",
+                    normalized
                 );
             }
 
@@ -1212,8 +1218,7 @@ mod recipe_impl {
                 // individual MTP expert and leave the MTP MoE head with missing
                 // weights. Detection is per-prefix because `n_mtp_layers` is not
                 // available in this scope; we walk every distinct `mtp.layers.{l}`
-                // we observe and stack on demand. No-cache sources ship MoE MTP as
-                // pre-stacked (Format B), so this branch is currently defensive.
+                // we observe and stack on demand.
                 let mtp_expert_prefixes: std::collections::BTreeSet<String> = new_weights
                     .keys()
                     .filter_map(|k| {
@@ -1256,22 +1261,12 @@ mod recipe_impl {
                 // Clean up any remaining individual expert keys
                 let expert_keys: Vec<String> = new_weights
                     .keys()
-                    .filter(|k| k.contains(".mlp.experts.") && k.ends_with(".weight"))
+                    .filter(|k| individual_qwen_expert_component(k) == Some("weight"))
                     .cloned()
                     .collect();
                 for k in expert_keys {
                     new_weights.remove(&k);
                 }
-            } else if has_prestacked_experts {
-                // Format B: split every member of a fused pre-stacked quant
-                // group along the shared output axis. The old suffixless-only
-                // branch silently removed `.weight/.scales/.biases` inputs
-                // without reinserting any of them.
-                let normalized = normalize_qwen35_prestacked_experts(&mut new_weights)?;
-                info!(
-                    "  Normalized {} pre-stacked expert tensors (split gate_up_proj groups, preserved quant companions)",
-                    normalized
-                );
             }
 
             info!("  After expert stacking: {} tensors", new_weights.len());
@@ -3080,6 +3075,510 @@ mod recipe_impl {
         }
     }
 
+    fn parse_fish_target_dtype(target_dtype_str: &str, family: &str) -> Result<DType> {
+        match target_dtype_str {
+            "float32" | "f32" => Ok(DType::Float32),
+            "float16" | "f16" => Ok(DType::Float16),
+            "bfloat16" | "bf16" => Ok(DType::BFloat16),
+            other => Err(Error::from_reason(format!(
+                "Unsupported {family} target dtype '{other}'. Supported: float32, float16, bfloat16"
+            ))),
+        }
+    }
+
+    fn is_gdn_f32_key(key: &str) -> bool {
+        key.ends_with(".linear_attn.norm.weight")
+            || key.ends_with(".linear_attn.A_log")
+            || key.ends_with(".linear_attn.dt_bias")
+    }
+
+    fn preserve_gdn_f32_scalars(weights: &mut HashMap<String, MxArray>) -> Result<()> {
+        let keys: Vec<String> = weights
+            .keys()
+            .filter(|k| is_gdn_f32_key(k))
+            .cloned()
+            .collect();
+        for key in keys {
+            if let Some(arr) = weights.get(&key)
+                && matches!(arr.dtype()?, DType::Float16 | DType::BFloat16)
+            {
+                let upcast = arr.astype(DType::Float32)?;
+                weights.insert(key, upcast);
+            }
+        }
+        Ok(())
+    }
+
+    /// Split raw Fish Audio multimodal weights into `(audio_encoder_weights, lm_weights)`,
+    /// canonicalizing `"model.audio_encoder.*"` -> `"audio_encoder.*"`, transposing
+    /// PyTorch OIHW Conv2d kernels to MLX OHWI when needed, and casting audio float
+    /// tensors to `target_dtype`.
+    fn split_and_sanitize_fish_audio_encoder(
+        weights: HashMap<String, MxArray>,
+        config: &serde_json::Value,
+        target_dtype: DType,
+        family: &str,
+    ) -> Result<(HashMap<String, MxArray>, HashMap<String, MxArray>)> {
+        let downsample_hidden_size = config
+            .get("audio_encoder_config")
+            .and_then(|c| c.get("downsample_hidden_size"))
+            .and_then(|v| v.as_i64())
+            .unwrap_or(480);
+        if downsample_hidden_size <= 0 {
+            return Err(Error::from_reason(format!(
+                "{family} convert: audio_encoder_config.downsample_hidden_size must be positive, got {downsample_hidden_size}"
+            )));
+        }
+
+        let mut audio_raw: HashMap<String, MxArray> = HashMap::new();
+        let mut lm_raw: HashMap<String, MxArray> = HashMap::new();
+        for (key, value) in weights {
+            if key.starts_with("audio_encoder.") {
+                if audio_raw.insert(key.clone(), value).is_some() {
+                    return Err(Error::from_reason(format!(
+                        "{family} convert: duplicate audio encoder key '{key}'"
+                    )));
+                }
+            } else if let Some(stripped) = key.strip_prefix("model.audio_encoder.") {
+                let canon = format!("audio_encoder.{stripped}");
+                if audio_raw.insert(canon.clone(), value).is_some() {
+                    return Err(Error::from_reason(format!(
+                        "{family} convert: duplicate canonical audio encoder key '{canon}'"
+                    )));
+                }
+            } else {
+                lm_raw.insert(key, value);
+            }
+        }
+
+        if audio_raw.is_empty() {
+            return Err(Error::from_reason(format!(
+                "{family} convert: checkpoint contains no 'audio_encoder.*' weights"
+            )));
+        }
+        if lm_raw.is_empty() {
+            return Err(Error::from_reason(format!(
+                "{family} convert: checkpoint contains no language model weights"
+            )));
+        }
+
+        let mut audio_sanitized = HashMap::with_capacity(audio_raw.len());
+        for (key, value) in audio_raw {
+            if key.ends_with(".scales")
+                || key.ends_with(".biases")
+                || key.ends_with(".weight_scale_inv")
+            {
+                return Err(Error::from_reason(format!(
+                    "{family} convert: audio_encoder is dense-only and does not support pre-quantized tensor '{key}'"
+                )));
+            }
+            let dt = value.dtype()?;
+            if !matches!(dt, DType::Float32 | DType::Float16 | DType::BFloat16) {
+                return Err(Error::from_reason(format!(
+                    "{family} convert: audio_encoder tensor '{key}' has non-float dtype {dt:?}"
+                )));
+            }
+
+            let value = if matches!(
+                key.as_str(),
+                "audio_encoder.conv2d1.weight"
+                    | "audio_encoder.conv2d2.weight"
+                    | "audio_encoder.conv2d3.weight"
+            ) {
+                let in_ch = if key == "audio_encoder.conv2d1.weight" {
+                    1
+                } else {
+                    downsample_hidden_size
+                };
+                if value.ndim()? != 4 {
+                    return Err(Error::from_reason(format!(
+                        "{family} convert: audio conv weight '{key}' must be rank 4, got {}",
+                        value.ndim()?
+                    )));
+                }
+                let shape = value.shape()?;
+                if shape[1] == in_ch && shape[3] != in_ch {
+                    let transposed = value.transpose(Some(&[0, 2, 3, 1]))?;
+                    transposed.eval();
+                    transposed
+                } else if shape[3] == in_ch {
+                    value
+                } else {
+                    return Err(Error::from_reason(format!(
+                        "{family} convert: audio conv weight '{key}' has unexpected shape {:?} for in_ch={in_ch}",
+                        shape.as_ref()
+                    )));
+                }
+            } else {
+                value
+            };
+
+            let value = if value.dtype()? != target_dtype {
+                value.astype(target_dtype)?
+            } else {
+                value
+            };
+            audio_sanitized.insert(key, value);
+        }
+
+        Ok((audio_sanitized, lm_raw))
+    }
+
+    /// Validate that a `fish_omni` checkpoint config is a speech-in/text-out
+    /// Realtime1-Mini-Thinker checkpoint and NOT a Drama 3 TTS checkpoint.
+    pub fn validate_fish_omni_convert_config(config: &serde_json::Value) -> Result<()> {
+        if let Some(decoder_cfg) = config.get("audio_decoder_config")
+            && !decoder_cfg.is_null()
+        {
+            return Err(Error::from_reason(
+                "FishOmni convert: checkpoint defines non-null audio_decoder_config \
+                 (Fish Drama 3 TTS checkpoints are not supported by fish_omni; \
+                 expected a speech-in/text-out Realtime1-Mini-Thinker checkpoint)",
+            ));
+        }
+        if !config
+            .get("audio_encoder_config")
+            .is_some_and(serde_json::Value::is_object)
+        {
+            return Err(Error::from_reason(
+                "FishOmni convert: missing required 'audio_encoder_config' object in config.json",
+            ));
+        }
+        Ok(())
+    }
+
+    /// Fish Audio S2-Pro (`fish_qwen3_omni`): canonicalizes HF DualAR keys
+    /// (`text_model.model.*` -> `model.*`, `audio_decoder.codebook_embeddings.*`
+    /// -> `model.codebook_embeddings.*`, `audio_decoder.*` -> `model.fast_*`),
+    /// keeps embeddings, output heads, and `fast_project_in` dense, and allows
+    /// both Slow-AR (`model.layers.*`) and Fast-AR (`model.fast_layers.*`)
+    /// transformer blocks to be quantized uniformly.
+    pub struct FishS2ProRecipe;
+
+    impl ConversionRecipe for FishS2ProRecipe {
+        fn model_types(&self) -> &'static [&'static str] {
+            &["fish_qwen3_omni"]
+        }
+
+        fn dense_prefixes(&self) -> &'static [&'static str] {
+            &[
+                "model.fast_embeddings.",
+                "model.fast_output.",
+                "model.fast_project_in.",
+                "model.codebook_embeddings.",
+                "model.embeddings.",
+                "model.output.",
+            ]
+        }
+
+        fn owns_dtype_cast(&self) -> bool {
+            true
+        }
+
+        fn embed_quantizable(&self) -> bool {
+            false
+        }
+
+        fn sanitize(
+            &self,
+            weights: HashMap<String, MxArray>,
+            config: &serde_json::Value,
+            target_dtype_str: &str,
+            tie_word_embeddings: bool,
+            verbose: bool,
+        ) -> Result<HashMap<String, MxArray>> {
+            let target_dtype = parse_fish_target_dtype(target_dtype_str, "Fish S2-Pro")?;
+            let effective_tied = config
+                .get("text_config")
+                .and_then(|tc| tc.get("tie_word_embeddings"))
+                .and_then(serde_json::Value::as_bool)
+                .unwrap_or(tie_word_embeddings);
+
+            let mut sanitized: HashMap<String, MxArray> = HashMap::with_capacity(weights.len());
+            for (raw_key, array) in weights {
+                let Some(canon) =
+                    crate::models::fish_s2_pro::weights::canonicalize_lm_key(&raw_key)
+                else {
+                    continue;
+                };
+                if effective_tied && (canon == "output.weight" || canon.starts_with("output.")) {
+                    continue;
+                }
+                let dest_key = format!("model.{canon}");
+                if sanitized.insert(dest_key.clone(), array).is_some() {
+                    return Err(Error::from_reason(format!(
+                        "Fish S2-Pro convert: duplicate canonical key '{dest_key}'"
+                    )));
+                }
+            }
+
+            if sanitized.is_empty() {
+                return Err(Error::from_reason(
+                    "Fish S2-Pro convert: checkpoint contains no recognizable DualAR weights",
+                ));
+            }
+
+            // Mirror `LmWeights::from_raw`: fuse legacy split dense wq/wk/wv into wqkv.
+            let split_prefixes: Vec<String> = sanitized
+                .keys()
+                .filter_map(|k| k.strip_suffix(".wq.weight").map(str::to_string))
+                .collect();
+            for prefix in split_prefixes {
+                let wq_k = format!("{prefix}.wq.weight");
+                let wk_k = format!("{prefix}.wk.weight");
+                let wv_k = format!("{prefix}.wv.weight");
+                let wqkv_k = format!("{prefix}.wqkv.weight");
+                let any_quant = sanitized.contains_key(&format!("{prefix}.wq.scales"))
+                    || sanitized.contains_key(&format!("{prefix}.wk.scales"))
+                    || sanitized.contains_key(&format!("{prefix}.wv.scales"));
+                if !any_quant
+                    && !sanitized.contains_key(&wqkv_k)
+                    && sanitized.contains_key(&wk_k)
+                    && sanitized.contains_key(&wv_k)
+                    && let (Some(wq), Some(wk), Some(wv)) = (
+                        sanitized.remove(&wq_k),
+                        sanitized.remove(&wk_k),
+                        sanitized.remove(&wv_k),
+                    )
+                {
+                    let wqkv = MxArray::concatenate_many(vec![&wq, &wk, &wv], Some(0))?;
+                    sanitized.insert(wqkv_k, wqkv);
+                }
+            }
+
+            cast_and_preserve_sym8(&mut sanitized, target_dtype, |_, _| Ok(false))?;
+            reject_unsided_non_float_weights(
+                &sanitized,
+                "fish_qwen3_omni",
+                |k| k.ends_with("norm.weight"),
+                "RMSNorm",
+                &[".scales"],
+            )?;
+
+            if verbose {
+                info!(
+                    "  Fish S2-Pro sanitize: {} canonical tensors (target_dtype={:?})",
+                    sanitized.len(),
+                    target_dtype
+                );
+            }
+            Ok(sanitized)
+        }
+    }
+
+    /// Sanitize Fish Audio's Qwen3.5 LM (+ optional MTP) weights via `Qwen35Recipe`
+    /// while preserving split GDN projections (`in_proj_qkv`/`in_proj_z`/`in_proj_a`/`in_proj_b`),
+    /// canonical `language_model.model.*` naming, and exact F32 precision for GDN
+    /// `linear_attn.norm.weight`, `A_log`, and `dt_bias`.
+    fn sanitize_fish_qwen35_backbone(
+        lm_raw: HashMap<String, MxArray>,
+        config: &serde_json::Value,
+        target_dtype_str: &str,
+        tie_word_embeddings: bool,
+        verbose: bool,
+        is_moe: bool,
+        strip_mtp: bool,
+    ) -> Result<HashMap<String, MxArray>> {
+        let effective_tied = config
+            .get("text_config")
+            .and_then(|tc| tc.get("tie_word_embeddings"))
+            .and_then(serde_json::Value::as_bool)
+            .unwrap_or(tie_word_embeddings);
+
+        let mut prepared = HashMap::with_capacity(lm_raw.len());
+        let mut preserved_f32_gdn: HashMap<String, MxArray> = HashMap::new();
+        for (raw_key, value) in lm_raw {
+            if strip_mtp && super::is_mtp_key(&raw_key) {
+                continue;
+            }
+            if effective_tied
+                && (raw_key == "lm_head.weight" || raw_key.ends_with(".lm_head.weight"))
+            {
+                continue;
+            }
+            // Accept already-bare Qwen3.5 keys (`embedding.weight`, `final_norm.weight`)
+            // idempotently by mapping them to HF names before `Qwen35Recipe` remapping.
+            let key = if raw_key == "embedding.weight" {
+                "embed_tokens.weight".to_string()
+            } else if let Some(rest) = raw_key.strip_prefix("embedding.") {
+                format!("embed_tokens.{rest}")
+            } else if raw_key == "final_norm.weight" {
+                "norm.weight".to_string()
+            } else {
+                raw_key
+            };
+
+            // Preserve original F32 GDN scalars (`A_log`, `dt_bias`, `linear_attn.norm.weight`)
+            // so `Qwen35Recipe`'s target-dtype cast does not lose F32 precision via BF16.
+            if is_gdn_f32_key(&key) && value.dtype()? == DType::Float32 {
+                let canon_key = if super::is_mtp_key(&key) {
+                    normalize_mtp_prefix(&key).to_string()
+                } else {
+                    remap_qwen35_body_key(&key)
+                };
+                preserved_f32_gdn.insert(canon_key, value.clone());
+            }
+            prepared.insert(key, value);
+        }
+
+        let mut lm_params = Qwen35Recipe { is_moe }.sanitize_with_options(
+            prepared,
+            config,
+            target_dtype_str,
+            effective_tied,
+            verbose,
+            false,
+        )?;
+        for (k, v) in preserved_f32_gdn {
+            if lm_params.contains_key(&k) {
+                lm_params.insert(k, v);
+            }
+        }
+        preserve_gdn_f32_scalars(&mut lm_params)?;
+        Ok(lm_params)
+    }
+
+    /// Fish Audio Realtime1-Mini-ATD (`fish_atd`): causal Conv2d+RoPE audio
+    /// encoder (kept dense, OIHW -> OHWI) paired with a dense Qwen3.5 hybrid
+    /// GDN/attention language backbone.
+    pub struct FishAtdRecipe;
+
+    impl ConversionRecipe for FishAtdRecipe {
+        fn model_types(&self) -> &'static [&'static str] {
+            &["fish_atd"]
+        }
+
+        fn dense_prefixes(&self) -> &'static [&'static str] {
+            &["audio_encoder."]
+        }
+
+        fn owns_dtype_cast(&self) -> bool {
+            true
+        }
+
+        fn sym8_supported(&self) -> bool {
+            true
+        }
+
+        fn sanitize(
+            &self,
+            weights: HashMap<String, MxArray>,
+            config: &serde_json::Value,
+            target_dtype_str: &str,
+            tie_word_embeddings: bool,
+            verbose: bool,
+        ) -> Result<HashMap<String, MxArray>> {
+            let target_dtype = parse_fish_target_dtype(target_dtype_str, "Fish ATD")?;
+            let (audio_weights, lm_raw) =
+                split_and_sanitize_fish_audio_encoder(weights, config, target_dtype, "Fish ATD")?;
+
+            let lm_params = sanitize_fish_qwen35_backbone(
+                lm_raw,
+                config,
+                target_dtype_str,
+                tie_word_embeddings,
+                verbose,
+                false,
+                true,
+            )?;
+
+            let mut combined = HashMap::with_capacity(audio_weights.len() + lm_params.len());
+            combined.extend(audio_weights);
+            for (k, v) in lm_params {
+                if combined.insert(k.clone(), v).is_some() {
+                    return Err(Error::from_reason(format!(
+                        "Fish ATD convert: colliding key '{k}' between audio_encoder and language model"
+                    )));
+                }
+            }
+
+            if verbose {
+                info!(
+                    "  Fish ATD sanitize: {} tensors (target_dtype={:?})",
+                    combined.len(),
+                    target_dtype
+                );
+            }
+            Ok(combined)
+        }
+    }
+
+    /// Fish Audio Realtime1-Mini-Thinker (`fish_omni`): causal Conv2d+RoPE audio
+    /// encoder (kept dense, OIHW -> OHWI) paired with a Qwen3.5 MoE hybrid
+    /// GDN/attention language backbone and inline MoE MTP head.
+    pub struct FishOmniRecipe;
+
+    impl ConversionRecipe for FishOmniRecipe {
+        fn model_types(&self) -> &'static [&'static str] {
+            &["fish_omni"]
+        }
+
+        fn dense_prefixes(&self) -> &'static [&'static str] {
+            &["audio_encoder."]
+        }
+
+        fn keep_dense(&self, key: &str) -> bool {
+            key.starts_with("audio_encoder.")
+                || key.ends_with(".mlp.gate.weight")
+                || key.ends_with(".mlp.shared_expert_gate.weight")
+        }
+
+        fn owns_dtype_cast(&self) -> bool {
+            true
+        }
+
+        fn sym8_supported(&self) -> bool {
+            true
+        }
+
+        fn has_mtp(&self) -> MtpPolicy {
+            MtpPolicy::Inline
+        }
+
+        fn sanitize(
+            &self,
+            weights: HashMap<String, MxArray>,
+            config: &serde_json::Value,
+            target_dtype_str: &str,
+            tie_word_embeddings: bool,
+            verbose: bool,
+        ) -> Result<HashMap<String, MxArray>> {
+            validate_fish_omni_convert_config(config)?;
+            let target_dtype = parse_fish_target_dtype(target_dtype_str, "Fish Omni")?;
+            let (audio_weights, text_raw) =
+                split_and_sanitize_fish_audio_encoder(weights, config, target_dtype, "Fish Omni")?;
+
+            let lm_params = sanitize_fish_qwen35_backbone(
+                text_raw,
+                config,
+                target_dtype_str,
+                tie_word_embeddings,
+                verbose,
+                true,
+                false,
+            )?;
+
+            let mut combined = HashMap::with_capacity(audio_weights.len() + lm_params.len());
+            combined.extend(audio_weights);
+            for (k, v) in lm_params {
+                if combined.insert(k.clone(), v).is_some() {
+                    return Err(Error::from_reason(format!(
+                        "Fish Omni convert: colliding key '{k}' between audio_encoder and language model"
+                    )));
+                }
+            }
+
+            if verbose {
+                info!(
+                    "  Fish Omni sanitize: {} tensors (target_dtype={:?})",
+                    combined.len(),
+                    target_dtype
+                );
+            }
+            Ok(combined)
+        }
+    }
+
     pub type RecipeFactory = fn() -> Box<dyn ConversionRecipe>;
 
     /// One row per convertible family: the exact HuggingFace `model_type`
@@ -3094,6 +3593,9 @@ mod recipe_impl {
         (&["qwen3_asr"], || Box::new(Qwen3AsrRecipe)),
         (&["cohere_asr_v2"], || Box::new(CohereAsrV2Recipe)),
         (&["qwen3_tts"], || Box::new(Qwen3TtsRecipe)),
+        (&["fish_qwen3_omni"], || Box::new(FishS2ProRecipe)),
+        (&["fish_atd"], || Box::new(FishAtdRecipe)),
+        (&["fish_omni"], || Box::new(FishOmniRecipe)),
         (&["qwen3_5"], || Box::new(Qwen35Recipe { is_moe: false })),
         (&["qwen3_5_moe"], || Box::new(Qwen35Recipe { is_moe: true })),
         (&["lfm2", "lfm2_moe"], || Box::new(Lfm2Recipe)),
@@ -3280,6 +3782,7 @@ fn validate_qwen3_packed_quantization(
         Some("qwen3_asr") => "Qwen3-ASR",
         Some("qwen3_tts") => "Qwen3-TTS",
         Some("cohere_asr_v2") => "Cohere-ASR v2",
+        Some("fish_qwen3_omni") => "Fish S2-Pro",
         _ => return Ok(()),
     };
     if !do_quantize {
@@ -3496,6 +3999,21 @@ fn dtype_cast_owned_by_sanitizer(effective_model_type: Option<&str>) -> bool {
 /// The Nemotron family is authoritative by ANY detection, overriding an
 /// explicit but conflicting `-m`: otherwise that family's sanitizer runs while
 /// the Nemotron branches below emit NVFP4 / affine-8 metadata.
+fn fish_arch_model_type(config: &serde_json::Value) -> Option<&'static str> {
+    let matches_arch = |target: &str| match config.get("architectures") {
+        Some(serde_json::Value::Array(arr)) => arr.iter().any(|v| v.as_str() == Some(target)),
+        Some(serde_json::Value::String(s)) => s == target,
+        _ => false,
+    };
+    if matches_arch("FishAtdForConditionalGeneration") {
+        Some("fish_atd")
+    } else if matches_arch("FishOmniModel") {
+        Some("fish_omni")
+    } else {
+        None
+    }
+}
+
 fn effective_recipe_model_type(
     model_type: Option<&str>,
     config: &serde_json::Value,
@@ -3504,9 +4022,15 @@ fn effective_recipe_model_type(
     if is_nemotron {
         Some("nemotron_h".to_string())
     } else if model_type.is_none()
-        && config.get("model_type").and_then(|v| v.as_str()) == Some("cohere_asr_v2")
+        && let Some(raw_mt @ ("cohere_asr_v2" | "fish_qwen3_omni" | "fish_atd" | "fish_omni")) =
+            config.get("model_type").and_then(|v| v.as_str())
     {
-        Some("cohere_asr_v2".to_string())
+        Some(raw_mt.to_string())
+    } else if model_type.is_none()
+        && config.get("model_type").and_then(|v| v.as_str()).is_none()
+        && let Some(arch_mt) = fish_arch_model_type(config)
+    {
+        Some(arch_mt.to_string())
     } else {
         model_type.map(str::to_string)
     }
@@ -3694,7 +4218,7 @@ async fn convert_model_inner(options: ConversionOptions) -> Result<ConversionRes
         if !sym8_supported {
             return Err(Error::from_reason(format!(
                 "sym8 is currently supported for model types qwen3, qwen3_5, \
-                 qwen3_5_moe, qwen3_moe, lfm2, lfm2_moe, gemma4, and k2_horizon only (got {:?}); \
+                 qwen3_5_moe, qwen3_moe, fish_atd, fish_omni, lfm2, lfm2_moe, gemma4, and k2_horizon only (got {:?}); \
                  other families' loaders have no sym8 dispatch",
                 model_type.as_deref()
             )));
@@ -3926,6 +4450,17 @@ async fn convert_model_inner(options: ConversionOptions) -> Result<ConversionRes
         }
         preflight_cohere_alignment_tokenizer(&output_dir)?;
     }
+    if recipe_model_type.as_deref() == Some("fish_qwen3_omni") && do_quantize {
+        let spec = crate::models::fish_s2_pro::weights::QuantSpec {
+            group_size: quant_group_size,
+            bits: quant_bits,
+            mode: quant_mode.clone(),
+        };
+        spec.validate()?;
+    }
+    if recipe_model_type.as_deref() == Some("fish_omni") {
+        recipe::validate_fish_omni_convert_config(&config)?;
+    }
     validate_nemotron_h_ingest_options(
         model_type.as_deref(),
         Some(&config),
@@ -3973,7 +4508,8 @@ async fn convert_model_inner(options: ConversionOptions) -> Result<ConversionRes
                             .any(|a| a.as_str().is_some_and(|s| s.starts_with("Gemma4Unified")))
                     })
                     .map(|_| "gemma4_unified")
-            });
+            })
+            .or_else(|| fish_arch_model_type(&config));
         // Resolve `enable_moe_block` EXACTLY as the gemma4 loader does
         // (`get_config_bool`: nested `text_config` first, then root) so the
         // gate's dense/MoE view can never disagree with how the model loads —
@@ -3986,7 +4522,7 @@ async fn convert_model_inner(options: ConversionOptions) -> Result<ConversionRes
         );
         validate_nvidia_recipe_options(
             config_family,
-            model_type.as_deref(),
+            recipe_model_type.as_deref(),
             is_moe,
             imatrix_path.as_deref(),
             quant_mxfp,
@@ -4094,6 +4630,17 @@ async fn convert_model_inner(options: ConversionOptions) -> Result<ConversionRes
         }
     }
 
+    // Validate and prepare Fish S2-Pro's required DAC codec sidecar BEFORE
+    // creating or modifying anything in `output_dir`.
+    let prepared_fish_codec = if recipe_model_type.as_deref() == Some("fish_qwen3_omni") {
+        preflight_fish_codec_output(&output_dir)?;
+        Some(prepare_fish_s2_pro_codec_sidecar(
+            &input_dir, &config, verbose,
+        )?)
+    } else {
+        None
+    };
+
     info!("Loading model from: {}", input_dir.display());
     info!("Target dtype: {}", target_dtype);
 
@@ -4116,11 +4663,13 @@ async fn convert_model_inner(options: ConversionOptions) -> Result<ConversionRes
     let tensors: HashMap<String, MxArray>;
     let num_tensors: usize;
     let num_parameters: usize;
-    // Absolute paths of every source safetensors file actually loaded. Used to
-    // build passthrough provenance (source on-disk byte ranges) so an oversized
-    // unmodified bf16/f16 tensor can be written by direct source file read,
-    // bypassing the Metal per-buffer cap.
-    let mut source_files: Vec<PathBuf> = Vec::new();
+    // Absolute paths (plus pre-load file identities) of every source safetensors
+    // file actually loaded. Used to build pinned passthrough provenance so an
+    // unmodified bf16/f16 tensor can be streamed from the exact same inode MLX
+    // loaded, bypassing the Metal per-buffer cap without risking version mixing
+    // if files are atomically replaced on disk.
+    let mut source_files: Vec<(PathBuf, Option<crate::utils::safetensors::FileIdentity>)> =
+        Vec::new();
 
     let index_path = input_dir.join("model.safetensors.index.json");
     let single_weights_path = input_dir.join("model.safetensors");
@@ -4152,8 +4701,10 @@ async fn convert_model_inner(options: ConversionOptions) -> Result<ConversionRes
             "Loading SafeTensors file (lazy): {}",
             single_weights_path.display()
         );
+        let pre_load_identity =
+            crate::utils::safetensors::FileIdentity::from_path(&single_weights_path).ok();
         tensors = load_safetensors_lazy(&single_weights_path)?;
-        source_files.push(single_weights_path.clone());
+        source_files.push((single_weights_path.clone(), pre_load_identity));
         num_parameters = tensors
             .values()
             .map(|a| a.size().unwrap_or(0) as usize)
@@ -4169,8 +4720,10 @@ async fn convert_model_inner(options: ConversionOptions) -> Result<ConversionRes
             "Loading SafeTensors file (lazy): {}",
             alt_weights_path.display()
         );
+        let pre_load_identity =
+            crate::utils::safetensors::FileIdentity::from_path(&alt_weights_path).ok();
         tensors = load_safetensors_lazy(&alt_weights_path)?;
-        source_files.push(alt_weights_path.clone());
+        source_files.push((alt_weights_path.clone(), pre_load_identity));
         num_parameters = tensors
             .values()
             .map(|a| a.size().unwrap_or(0) as usize)
@@ -4208,8 +4761,10 @@ async fn convert_model_inner(options: ConversionOptions) -> Result<ConversionRes
             }
 
             info!("  Loading shard (lazy): {}", shard_name);
+            let pre_load_identity =
+                crate::utils::safetensors::FileIdentity::from_path(&shard_path).ok();
             let shard_tensors = load_safetensors_lazy(&shard_path)?;
-            source_files.push(shard_path.clone());
+            source_files.push((shard_path.clone(), pre_load_identity));
             // Count parameters from shapes (lazy arrays have shape but no data yet)
             for arr in shard_tensors.values() {
                 total_params += arr.size()? as usize;
@@ -4259,9 +4814,17 @@ async fn convert_model_inner(options: ConversionOptions) -> Result<ConversionRes
     // skipped (the affected tensors simply fall back to the MLX writer path).
     let mut source_by_handle: HashMap<usize, crate::utils::safetensors::SourceProvenance> =
         HashMap::new();
-    for source_file in &source_files {
-        if let Err(e) = crate::utils::safetensors::record_passthrough_sources(
+    for (source_file, pre_load_identity) in &source_files {
+        let Some(expected_identity) = pre_load_identity else {
+            warn!(
+                "  Passthrough provenance skipped for {}: could not stat file identity before load (tensors fall back to MLX writer)",
+                source_file.display()
+            );
+            continue;
+        };
+        if let Err(e) = crate::utils::safetensors::record_passthrough_sources_verified(
             source_file,
+            expected_identity,
             &tensors,
             &mut source_by_handle,
         ) {
@@ -4553,7 +5116,7 @@ async fn convert_model_inner(options: ConversionOptions) -> Result<ConversionRes
     // quantized for real memory savings. Every other family keeps the embedding
     // bf16 (unchanged). A TIED `lm_head` is dropped at sanitize, so this never
     // quantizes an output head.
-    let embed_quantizable = model_type
+    let embed_quantizable = recipe_model_type
         .as_deref()
         .and_then(recipe::recipe_for)
         .is_some_and(|r| r.embed_quantizable());
@@ -4566,7 +5129,7 @@ async fn convert_model_inner(options: ConversionOptions) -> Result<ConversionRes
         &config,
         do_quantize,
         is_privacy_filter,
-        model_type.as_deref(),
+        recipe_model_type.as_deref(),
         quant_recipe.as_deref(),
         imatrix_path.as_deref(),
         &quant_mode,
@@ -4789,7 +5352,7 @@ async fn convert_model_inner(options: ConversionOptions) -> Result<ConversionRes
     // route, so exclude it from `emit_mtp_sidecar`.
     // The qwen35 family's MTP carry policy (Sidecar=dense, Inline=MoE, None
     // otherwise) drives all three MTP emission decisions below.
-    let mtp_policy = model_type
+    let mtp_policy = recipe_model_type
         .as_deref()
         .and_then(recipe::recipe_for)
         .map_or(recipe::MtpPolicy::None, |r| r.has_mtp());
@@ -4932,9 +5495,23 @@ async fn convert_model_inner(options: ConversionOptions) -> Result<ConversionRes
         info!("  Wrote mtp.safetensors");
     }
 
+    // Fish S2-Pro ships its Fish DAC audio codec alongside the DualAR LM as
+    // `codec.safetensors` or PyTorch `codec.pth`. The codec was validated and
+    // normalized before mutating `output_dir`; publish it atomically now.
+    let converted_fish_codec_from_pth = if let Some(prepared) = prepared_fish_codec {
+        write_fish_s2_pro_codec_sidecar(prepared, &output_dir, verbose)?
+    } else {
+        false
+    };
+
     // Write config.json — clean and sort keys to match mlx-lm/mlx-vlm save_config
     let output_config_path = output_dir.join("config.json");
     let mut output_config = config.clone();
+    if converted_fish_codec_from_pth {
+        // `codec.safetensors` converted from `codec.pth` is pre-folded in F32
+        // and pre-transposed to MLX conv1d layout (`[out, kernel, in/groups]`).
+        output_config["mlx_node_tts_format"] = serde_json::json!(1);
+    }
     if is_jina_reranker {
         let (_, profile) = crate::models::jina_reranker::config::Config::parse(&config)?;
         output_config["reranker"] = serde_json::json!({"version": 1, "profile": profile});
@@ -5108,6 +5685,7 @@ async fn convert_model_inner(options: ConversionOptions) -> Result<ConversionRes
         "video_preprocessor_config.json",
         "processor_config.json",
         "viterbi_calibration.json",
+        "mel_calibration.json",
         // CLEF's classifier head is separate from the backbone shard index.
         "joint_head_config.json",
         "joint_head.safetensors",
@@ -5142,6 +5720,21 @@ async fn convert_model_inner(options: ConversionOptions) -> Result<ConversionRes
             })?;
         } else if verbose {
             warn!("Skipping {} (not found)", file_name);
+        }
+    }
+
+    // Remove stale `mel_calibration.json` when re-converting `fish_atd` into an
+    // existing output directory whose new source relies on inline config calibration.
+    if recipe_model_type.as_deref() == Some("fish_atd") {
+        let src_cal = input_dir.join("mel_calibration.json");
+        let dst_cal = output_dir.join("mel_calibration.json");
+        if !src_cal.exists() && dst_cal.exists() {
+            if verbose {
+                info!("Removing stale mel_calibration.json");
+            }
+            fs::remove_file(&dst_cal).map_err(|e| {
+                Error::from_reason(format!("Failed to remove stale mel_calibration.json: {e}"))
+            })?;
         }
     }
 
@@ -5977,9 +6570,19 @@ fn extract_layer_index(key: &str) -> Option<usize> {
     after[..end].parse().ok()
 }
 
-/// Infer number of layers from weight keys by finding the max layer index.
+/// Infer number of layers from weight keys by finding the max layer index,
+/// excluding side modules (MTP, vision, audio encoders) that carry their own
+/// `layers.N` namespaces.
 fn infer_num_layers(keys: &[String]) -> usize {
     keys.iter()
+        .filter(|k| {
+            !is_mtp_key(k)
+                && !k.contains("vision_tower")
+                && !k.contains("visual.")
+                && !k.contains("vision_embedder")
+                && !k.contains("audio_encoder")
+                && !k.contains("audio_tower")
+        })
         .filter_map(|k| extract_layer_index(k))
         .max()
         .map(|m| m + 1)
@@ -6230,6 +6833,10 @@ pub(crate) fn build_unsloth_recipe(
     let gs = default_group_size;
 
     Box::new(move |key: &str| -> QuantDecision {
+        // Keep dense audio encoders untouched before checking embed_tokens/lm_head.
+        if key.contains("audio_encoder") || key.contains("audio_tower") {
+            return QuantDecision::Skip;
+        }
         // Handle embed_tokens and lm_head BEFORE should_quantize (which skips them).
         // These are among the least sensitive tensors per Unsloth's KLD analysis:
         // token_embedding KLD ~0.15, output KLD ~0.05 at q5_k
@@ -6328,13 +6935,19 @@ pub(crate) fn build_unsloth_recipe(
     })
 }
 
-/// Collapse Qwen3.5 wrapper/text aliases to the converter's two sanitizer
+/// Collapse Qwen3.5 wrapper/text aliases (and Fish Audio's Qwen3.5-backed
+/// `fish_atd` / `fish_omni` checkpoints) to the converter's two sanitizer
 /// families. Qwen3.6 checkpoints intentionally use the same Qwen3.5 model
 /// families and loaders in this repository.
 fn qwen35_recipe_family(model_type: Option<&str>) -> Option<&'static str> {
     match model_type {
-        Some("qwen3_5") | Some("qwen3_5_text") => Some("qwen3_5"),
-        Some("qwen3_5_moe") | Some("qwen3_5_moe_text") => Some("qwen3_5_moe"),
+        Some("qwen3_5") | Some("qwen3_5_text") | Some("fish_atd") | Some("fish_atd_text") => {
+            Some("qwen3_5")
+        }
+        Some("qwen3_5_moe")
+        | Some("qwen3_5_moe_text")
+        | Some("fish_omni")
+        | Some("fish_omni_text") => Some("qwen3_5_moe"),
         _ => None,
     }
 }
@@ -6369,10 +6982,14 @@ fn is_qwen35_hybrid_checkpoint(
     requested_model_type: Option<&str>,
     weight_keys: &[String],
 ) -> bool {
-    let config_family = qwen35_recipe_family(
-        config.get("model_type").and_then(|value| value.as_str()),
-    )
-    .or_else(|| {
+    let root_mt = config
+        .get("model_type")
+        .and_then(|value| value.as_str())
+        .or_else(|| fish_arch_model_type(config));
+    if root_mt == Some("fish_omni") && recipe::validate_fish_omni_convert_config(config).is_err() {
+        return false;
+    }
+    let config_family = qwen35_recipe_family(root_mt).or_else(|| {
         qwen35_recipe_family(
             config
                 .get("text_config")
@@ -6831,6 +7448,8 @@ pub(crate) fn build_official_unsloth_recipe(
                 && !key.contains("vision_tower")
                 && !key.contains("visual.")
                 && !key.contains("vision_embedder")
+                && !key.contains("audio_encoder")
+                && !key.contains("audio_tower")
         })
         .filter_map(|key| extract_layer_index(key))
         .max()
@@ -6949,6 +7568,8 @@ pub(crate) fn build_official_unsloth_recipe(
             || key.contains("vision_tower")
             || key.contains("visual.")
             || key.contains("vision_embedder")
+            || key.contains("audio_encoder")
+            || key.contains("audio_tower")
             || key.contains("embed_tokens")
             || key.contains("embedding.")
         {
@@ -7138,10 +7759,10 @@ fn validate_official_unsloth_shapes(
 /// mxfp4 FFN group → Skip.
 pub(crate) fn build_nvidia_recipe() -> Box<dyn Fn(&str) -> QuantDecision + Send + Sync> {
     Box::new(move |key: &str| -> QuantDecision {
-        // MTP head stays bf16 (before lm_head so `.mtp.*.lm_head`-shaped keys
-        // are not caught by the lm_head branch). `should_quantize` also excludes
-        // MTP, but check first so intent is explicit.
-        if is_mtp_key(key) {
+        // MTP head and audio encoders stay bf16 (before lm_head so side-module
+        // keys are never caught by the lm_head branch). `should_quantize` also
+        // excludes them, but check first so intent is explicit.
+        if is_mtp_key(key) || key.contains("audio_encoder") || key.contains("audio_tower") {
             return QuantDecision::Skip;
         }
 
@@ -7454,8 +8075,8 @@ pub(crate) fn validate_nvfp4_recipe(recipe: &str) -> std::result::Result<(), Str
 /// `None` remain unsupported by this recipe.
 fn nvidia_recipe_family(model_type: Option<&str>) -> Option<&'static str> {
     match model_type {
-        Some("qwen3_5") => Some("qwen3_5"),
-        Some("qwen3_5_moe") => Some("qwen3_5_moe"),
+        Some("qwen3_5") | Some("fish_atd") => Some("qwen3_5"),
+        Some("qwen3_5_moe") | Some("fish_omni") => Some("qwen3_5_moe"),
         Some("gemma4") | Some("gemma4_unified") | Some("gemma4_text") => Some("gemma4"),
         _ => None, // incl. lfm2, qwen3, None, etc.
     }
@@ -9433,6 +10054,15 @@ fn quantize_weights_inner(
                 // and lm_head here.
                 let (q, s) = crate::quant::mxfp8_weight::quantize_mxfp8(&array, &entry.key)?;
                 (q, s, None)
+            } else if entry.mode == crate::quant::mxfp8_weight::NVFP4_MODE
+                && entry.group_size == crate::quant::mxfp8_weight::NVFP4_GROUP_SIZE as i32
+                && entry.bits == 4
+            {
+                // Multi-threaded pure-Rust NVFP4 encoder (bit-exact with MLX's
+                // Metal/CUDA kernel), avoiding MLX's unfused single-threaded
+                // CPU fallback when `CpuConvertGuard` is active.
+                let (q, s) = crate::quant::mxfp8_weight::quantize_nvfp4(&array, &entry.key)?;
+                (q, s, None)
             } else {
                 let mode_c = CString::new(entry.mode.as_str())
                     .map_err(|_| Error::from_reason("Invalid quantize mode string"))?;
@@ -11092,6 +11722,601 @@ pub mod test_hooks {
     ) -> Result<()> {
         super::sync_cohere_alignment_tokenizer(input_dir, output_dir, verbose)
     }
+
+    pub fn convert_fish_s2_pro_codec_sidecar(
+        input_dir: &Path,
+        output_dir: &Path,
+        verbose: bool,
+    ) -> Result<bool> {
+        super::convert_fish_s2_pro_codec_sidecar(input_dir, output_dir, verbose)
+    }
+
+    pub struct PreparedFishCodecSidecarHandle(super::PreparedFishCodecSidecar);
+
+    pub fn prepare_fish_s2_pro_codec_sidecar(
+        input_dir: &Path,
+        config: &serde_json::Value,
+        verbose: bool,
+    ) -> Result<PreparedFishCodecSidecarHandle> {
+        super::prepare_fish_s2_pro_codec_sidecar(input_dir, config, verbose)
+            .map(PreparedFishCodecSidecarHandle)
+    }
+
+    pub fn write_fish_s2_pro_codec_sidecar(
+        prepared: PreparedFishCodecSidecarHandle,
+        output_dir: &Path,
+        verbose: bool,
+    ) -> Result<bool> {
+        super::write_fish_s2_pro_codec_sidecar(prepared.0, output_dir, verbose)
+    }
+}
+
+enum PreparedFishCodecSidecar {
+    CopyFrom { path: PathBuf, file: fs::File },
+    ConvertedFromPth(HashMap<String, MxArray>),
+}
+
+fn preflight_fish_codec_output(output_dir: &Path) -> Result<()> {
+    let dst_st = output_dir.join("codec.safetensors");
+    if let Ok(meta) = fs::symlink_metadata(&dst_st)
+        && meta.file_type().is_dir()
+    {
+        return Err(Error::from_reason(format!(
+            "Cannot write Fish DAC codec to '{}': destination is a directory",
+            dst_st.display()
+        )));
+    }
+    Ok(())
+}
+
+fn validate_fish_codec_safetensors_from_file(
+    file: &mut fs::File,
+    path: &Path,
+    file_len: u64,
+    mlx_layout: bool,
+    dac_cfg: &crate::models::fish_s2_pro::codec::FishDacConfig,
+) -> Result<()> {
+    use crate::utils::safetensors::SafeTensorDType;
+    use std::io::{Read, Seek, SeekFrom};
+
+    file.seek(SeekFrom::Start(0)).map_err(|e| {
+        Error::from_reason(format!(
+            "Invalid Fish DAC codec SafeTensors '{}' (seek failed): {e}",
+            path.display()
+        ))
+    })?;
+    let mut header_len_bytes = [0u8; 8];
+    file.read_exact(&mut header_len_bytes).map_err(|e| {
+        Error::from_reason(format!(
+            "Invalid Fish DAC codec SafeTensors '{}' (truncated header length): {e}",
+            path.display()
+        ))
+    })?;
+    let header_len_u64 = u64::from_le_bytes(header_len_bytes);
+    if header_len_u64 == 0 || header_len_u64 > 100_000_000 {
+        return Err(Error::from_reason(format!(
+            "Invalid Fish DAC codec SafeTensors '{}': header length {} out of range",
+            path.display(),
+            header_len_u64
+        )));
+    }
+    let data_offset = 8u64.checked_add(header_len_u64).ok_or_else(|| {
+        Error::from_reason(format!(
+            "Invalid Fish DAC codec SafeTensors '{}': header offset overflow",
+            path.display()
+        ))
+    })?;
+    if data_offset > file_len {
+        return Err(Error::from_reason(format!(
+            "Invalid Fish DAC codec SafeTensors '{}': file truncated before end of header ({file_len} < {data_offset})",
+            path.display()
+        )));
+    }
+    let header_len = usize::try_from(header_len_u64).map_err(|_| {
+        Error::from_reason(format!(
+            "Invalid Fish DAC codec SafeTensors '{}': header length exceeds addressable memory",
+            path.display()
+        ))
+    })?;
+    let mut header_bytes = vec![0u8; header_len];
+    file.read_exact(&mut header_bytes).map_err(|e| {
+        Error::from_reason(format!(
+            "Invalid Fish DAC codec SafeTensors '{}' (failed to read header): {e}",
+            path.display()
+        ))
+    })?;
+    let header: serde_json::Value = serde_json::from_slice(&header_bytes).map_err(|e| {
+        Error::from_reason(format!(
+            "Invalid Fish DAC codec SafeTensors '{}' (invalid header JSON): {e}",
+            path.display()
+        ))
+    })?;
+    let header_obj = header.as_object().ok_or_else(|| {
+        Error::from_reason(format!(
+            "Invalid Fish DAC codec SafeTensors '{}': header must be a JSON object",
+            path.display()
+        ))
+    })?;
+
+    let mut entries: Vec<(String, crate::utils::safetensors::TensorInfo)> =
+        Vec::with_capacity(header_obj.len());
+    for (key, value) in header_obj {
+        if key == "__metadata__" {
+            continue;
+        }
+        let info: crate::utils::safetensors::TensorInfo = serde_json::from_value(value.clone())
+            .map_err(|e| {
+                Error::from_reason(format!(
+                    "Invalid Fish DAC codec SafeTensors '{}': bad tensor metadata for '{key}': {e}",
+                    path.display()
+                ))
+            })?;
+        let start = info.data_offsets[0];
+        let end = info.data_offsets[1];
+        if end < start {
+            return Err(Error::from_reason(format!(
+                "Invalid Fish DAC codec SafeTensors '{}': tensor '{key}' has inverted data_offsets [{start}, {end}]",
+                path.display()
+            )));
+        }
+        let expected_bytes = info
+            .shape
+            .iter()
+            .try_fold(1usize, |acc, &d| acc.checked_mul(d))
+            .and_then(|numel| numel.checked_mul(info.dtype.byte_size()))
+            .ok_or_else(|| {
+                Error::from_reason(format!(
+                    "Invalid Fish DAC codec SafeTensors '{}': tensor '{key}' size overflow",
+                    path.display()
+                ))
+            })?;
+        let actual_bytes = end - start;
+        if expected_bytes != actual_bytes {
+            return Err(Error::from_reason(format!(
+                "Invalid Fish DAC codec SafeTensors '{}': tensor '{key}' byte size mismatch (expected {expected_bytes}, got {actual_bytes})",
+                path.display()
+            )));
+        }
+        let end_u64 = u64::try_from(end).map_err(|_| {
+            Error::from_reason(format!(
+                "Invalid Fish DAC codec SafeTensors '{}': tensor '{key}' offset overflow",
+                path.display()
+            ))
+        })?;
+        let needed_len = data_offset.checked_add(end_u64).ok_or_else(|| {
+            Error::from_reason(format!(
+                "Invalid Fish DAC codec SafeTensors '{}': tensor '{key}' file offset overflow",
+                path.display()
+            ))
+        })?;
+        if needed_len > file_len {
+            return Err(Error::from_reason(format!(
+                "Invalid Fish DAC codec SafeTensors '{}': file truncated for tensor '{key}' ({file_len} < {needed_len})",
+                path.display()
+            )));
+        }
+        entries.push((key.clone(), info));
+    }
+
+    if entries.is_empty() {
+        return Err(Error::from_reason(format!(
+            "Invalid Fish DAC codec SafeTensors '{}': archive contains no tensors",
+            path.display()
+        )));
+    }
+
+    // Build lazy zero-cost metadata arrays directly from this already-open
+    // `File`'s validated header (never reopening `path` on disk) and run the
+    // exact same CodecWeights normalization and FishDacCodec structural, shape,
+    // dtype, and conv1d-layout checks that `FishS2ProModel::load` enforces.
+    let has_generator = entries.iter().any(|(k, _)| k.starts_with("generator."));
+    let mut raw: HashMap<String, MxArray> = HashMap::with_capacity(entries.len());
+    for (key, info) in entries {
+        let effective_key = if has_generator {
+            match key.strip_prefix("generator.") {
+                Some(stripped) => stripped,
+                None => continue,
+            }
+        } else {
+            key.as_str()
+        };
+        if effective_key.ends_with(".causal_mask") || effective_key.ends_with(".freqs_cis") {
+            continue;
+        }
+        let dtype = match info.dtype {
+            SafeTensorDType::F32 => DType::Float32,
+            SafeTensorDType::F16 => DType::Float16,
+            SafeTensorDType::BF16 => DType::BFloat16,
+            SafeTensorDType::I32 => DType::Int32,
+            SafeTensorDType::F8_E4M3 | SafeTensorDType::U8 => DType::Uint8,
+            SafeTensorDType::I8 => DType::Int8,
+            SafeTensorDType::U32 => DType::Uint32,
+            other => {
+                return Err(Error::from_reason(format!(
+                    "Invalid Fish DAC codec SafeTensors '{}': unsupported dtype {:?} for tensor '{key}'",
+                    path.display(),
+                    other
+                )));
+            }
+        };
+        let shape: Vec<i64> = info
+            .shape
+            .iter()
+            .map(|&dim| {
+                i64::try_from(dim).map_err(|_| {
+                    Error::from_reason(format!(
+                        "Invalid Fish DAC codec SafeTensors '{}': tensor '{key}' shape dimension {dim} exceeds i64::MAX",
+                        path.display()
+                    ))
+                })
+            })
+            .collect::<Result<Vec<_>>>()?;
+        raw.insert(key, MxArray::zeros(&shape, Some(dtype))?);
+    }
+
+    let codec = crate::models::fish_s2_pro::weights::CodecWeights::from_raw(raw, mlx_layout)?;
+    crate::models::fish_s2_pro::codec::FishDacCodec::validate_weights(&codec, dac_cfg)?;
+    Ok(())
+}
+
+/// Pre-fold all PyTorch 3-D conv weight-norm pairs (`{prefix}.weight_g` +
+/// `{prefix}.weight_v`) into single F32 `{prefix}.weight` tensors while
+/// keeping PyTorch conv1d layout (`w = g * v / max(sqrt(sum(v^2, [1,2], keepdim=true)), 1e-12)`).
+///
+/// Matches `CodecWeights::fold_weight_norm` exactly so `codec.safetensors`
+/// loads directly via `CodecWeights::conv1d` with zero runtime weight-norm
+/// folding ops.
+fn fold_fish_dac_weight_norm(tensors: &mut HashMap<String, MxArray>) -> Result<usize> {
+    let mut prefixes: Vec<String> = tensors
+        .keys()
+        .filter_map(|k| k.strip_suffix(".weight_g").map(str::to_string))
+        .filter(|prefix| {
+            tensors.contains_key(&format!("{prefix}.weight_v"))
+                && !tensors.contains_key(&format!("{prefix}.weight"))
+        })
+        .collect();
+    prefixes.sort();
+
+    let eps = MxArray::scalar_float(1e-12)?;
+    let mut folded = 0usize;
+    for prefix in prefixes {
+        let g_key = format!("{prefix}.weight_g");
+        let v_key = format!("{prefix}.weight_v");
+        let w_key = format!("{prefix}.weight");
+
+        let is_3d = tensors.get(&v_key).map(|v| v.ndim()).transpose()? == Some(3);
+        if !is_3d {
+            continue;
+        }
+
+        let (Some(g), Some(v)) = (tensors.remove(&g_key), tensors.remove(&v_key)) else {
+            continue;
+        };
+        let g_f32 = if g.dtype()? == DType::Float32 {
+            g
+        } else {
+            g.astype(DType::Float32)?
+        };
+        let v_f32 = if v.dtype()? == DType::Float32 {
+            v
+        } else {
+            v.astype(DType::Float32)?
+        };
+        let norm_sq = v_f32.square()?.sum(Some(&[1, 2]), Some(true))?;
+        let norm = norm_sq.sqrt()?.maximum(&eps)?;
+        let weight = g_f32.mul(&v_f32)?.div(&norm)?;
+        MxArray::eval_arrays_with_context(
+            &[&weight],
+            &format!("fold Fish DAC weight_norm '{prefix}'"),
+        )?;
+        tensors.insert(w_key, weight);
+        folded += 1;
+    }
+    Ok(folded)
+}
+
+/// Whether a normalized Fish DAC 3-D conv `.weight` key is a PyTorch
+/// `ConvTranspose1d` (`[in_c, out_c, kernel]` -> `[1, 2, 0]`) rather than a
+/// regular `Conv1d` (`[out_c, in_c/groups, kernel]` -> `[0, 2, 1]`).
+///
+/// Mirrors the exact `transpose = true` sites in `models::fish_s2_pro::codec`:
+/// - `decoder.model.{1..=decoder_rates.len()}.block.1.weight`
+/// - `quantizer.upsample.{0..downsample_factor.len()}.0.weight`
+fn is_fish_dac_transposed_conv_weight(
+    key: &str,
+    dac_cfg: &crate::models::fish_s2_pro::codec::FishDacConfig,
+) -> bool {
+    if let Some(rest) = key.strip_prefix("decoder.model.")
+        && let Some(idx_str) = rest.strip_suffix(".block.1.weight")
+        && let Ok(idx) = idx_str.parse::<usize>()
+        && idx >= 1
+        && idx <= dac_cfg.decoder_rates.len()
+    {
+        return true;
+    }
+    if let Some(rest) = key.strip_prefix("quantizer.upsample.")
+        && let Some(idx_str) = rest.strip_suffix(".0.weight")
+        && let Ok(idx) = idx_str.parse::<usize>()
+        && idx < dac_cfg.downsample_factor.len()
+    {
+        return true;
+    }
+    false
+}
+
+/// Pre-transpose all 3-D Fish DAC conv `.weight` tensors from PyTorch layout
+/// into MLX layout (`[out_channels, kernel_size, in_channels/groups]`) so
+/// `mlx_node_tts_format = 1` checkpoints load with zero runtime transposes.
+fn transpose_fish_dac_convs_to_mlx(
+    tensors: &mut HashMap<String, MxArray>,
+    dac_cfg: &crate::models::fish_s2_pro::codec::FishDacConfig,
+) -> Result<usize> {
+    let mut keys: Vec<String> = tensors
+        .keys()
+        .filter(|k| k.ends_with(".weight"))
+        .cloned()
+        .collect();
+    keys.sort();
+
+    let mut transposed = 0usize;
+    for key in keys {
+        let is_3d = tensors.get(&key).map(|a| a.ndim()).transpose()? == Some(3);
+        if !is_3d {
+            continue;
+        }
+        let Some(arr) = tensors.remove(&key) else {
+            continue;
+        };
+        let axes: &[i32] = if is_fish_dac_transposed_conv_weight(&key, dac_cfg) {
+            &[1, 2, 0]
+        } else {
+            &[0, 2, 1]
+        };
+        let mlx_w = arr.transpose(Some(axes))?;
+        MxArray::eval_arrays_with_context(
+            &[&mlx_w],
+            &format!("transpose Fish DAC conv '{key}' to MLX layout"),
+        )?;
+        tensors.insert(key, mlx_w);
+        transposed += 1;
+    }
+    Ok(transposed)
+}
+
+/// Validate and prepare the required Fish DAC codec sidecar (`codec.safetensors`
+/// or PyTorch `codec.pth`) from `input_dir` without touching `output_dir`.
+fn prepare_fish_s2_pro_codec_sidecar(
+    input_dir: &Path,
+    config: &serde_json::Value,
+    verbose: bool,
+) -> Result<PreparedFishCodecSidecar> {
+    let dac_cfg = crate::models::fish_s2_pro::codec::FishDacConfig::from_config_value(config)?;
+    let src_st = input_dir.join("codec.safetensors");
+    let src_pth = input_dir.join("codec.pth");
+
+    // Match native `CodecWeights::load` precedence: if `codec.safetensors`
+    // exists (even if empty, non-file, broken link, or corrupt), validate it
+    // and never fall through to `codec.pth`.
+    match fs::symlink_metadata(&src_st) {
+        Ok(sym_meta) => {
+            if !sym_meta.file_type().is_symlink() && !sym_meta.is_file() {
+                return Err(Error::from_reason(format!(
+                    "Invalid Fish DAC codec '{}': expected a regular file",
+                    src_st.display()
+                )));
+            }
+            let mut file = fs::File::open(&src_st).map_err(|e| {
+                Error::from_reason(format!(
+                    "Invalid Fish DAC codec '{}': {e}",
+                    src_st.display()
+                ))
+            })?;
+            let meta = file.metadata().map_err(|e| {
+                Error::from_reason(format!(
+                    "Invalid Fish DAC codec '{}': {e}",
+                    src_st.display()
+                ))
+            })?;
+            if !meta.is_file() {
+                return Err(Error::from_reason(format!(
+                    "Invalid Fish DAC codec '{}': expected a regular file",
+                    src_st.display()
+                )));
+            }
+            if meta.len() == 0 {
+                return Err(Error::from_reason(format!(
+                    "Invalid Fish DAC codec '{}': file is empty",
+                    src_st.display()
+                )));
+            }
+            let mlx_layout = match config.get("mlx_node_tts_format") {
+                None | Some(serde_json::Value::Null) => false,
+                Some(v) if v.as_u64() == Some(1) => true,
+                Some(other) => {
+                    return Err(Error::from_reason(format!(
+                        "Unsupported Fish S2-Pro mlx_node_tts_format value: {other}"
+                    )));
+                }
+            };
+            validate_fish_codec_safetensors_from_file(
+                &mut file,
+                &src_st,
+                meta.len(),
+                mlx_layout,
+                &dac_cfg,
+            )?;
+            return Ok(PreparedFishCodecSidecar::CopyFrom { path: src_st, file });
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => {
+            return Err(Error::from_reason(format!(
+                "Failed to inspect Fish DAC codec '{}': {e}",
+                src_st.display()
+            )));
+        }
+    }
+
+    match fs::symlink_metadata(&src_pth) {
+        Ok(_) => {
+            let meta = fs::metadata(&src_pth).map_err(|e| {
+                Error::from_reason(format!(
+                    "Invalid Fish DAC codec '{}': {e}",
+                    src_pth.display()
+                ))
+            })?;
+            if !meta.is_file() {
+                return Err(Error::from_reason(format!(
+                    "Invalid Fish DAC codec '{}': expected a regular file",
+                    src_pth.display()
+                )));
+            }
+            if meta.len() == 0 {
+                return Err(Error::from_reason(format!(
+                    "Invalid Fish DAC codec '{}': file is empty",
+                    src_pth.display()
+                )));
+            }
+            info!("Converting Fish DAC codec {}", src_pth.display());
+            let raw = crate::utils::foreign_weights::load_pytorch_checkpoint_filtered(
+                &src_pth,
+                verbose,
+                |k| !k.ends_with(".causal_mask") && !k.ends_with(".freqs_cis"),
+            )?;
+            let mut codec =
+                crate::models::fish_s2_pro::weights::CodecWeights::from_raw(raw, false)?;
+            if codec.tensors.is_empty() {
+                return Err(Error::from_reason(format!(
+                    "Invalid Fish DAC codec '{}': checkpoint contains no weights",
+                    src_pth.display()
+                )));
+            }
+            for arr in codec.tensors.values_mut() {
+                if matches!(arr.dtype()?, DType::Float16 | DType::BFloat16) {
+                    *arr = arr.astype(DType::Float32)?;
+                }
+            }
+            let folded = fold_fish_dac_weight_norm(&mut codec.tensors)?;
+            let transposed = transpose_fish_dac_convs_to_mlx(&mut codec.tensors, &dac_cfg)?;
+            codec.mlx_layout = true;
+            if verbose && (folded > 0 || transposed > 0) {
+                info!(
+                    "  Pre-folded {folded} Fish DAC weight-norm convs and pre-transposed {transposed} conv weights to MLX layout"
+                );
+            }
+            crate::models::fish_s2_pro::codec::FishDacCodec::validate_weights(&codec, &dac_cfg)?;
+            Ok(PreparedFishCodecSidecar::ConvertedFromPth(codec.tensors))
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Err(Error::from_reason(format!(
+            "Fish S2-Pro conversion requires codec.safetensors or codec.pth in '{}'",
+            input_dir.display()
+        ))),
+        Err(e) => Err(Error::from_reason(format!(
+            "Failed to inspect Fish DAC codec '{}': {e}",
+            src_pth.display()
+        ))),
+    }
+}
+
+/// Stage and atomically publish a prepared Fish DAC codec sidecar into
+/// `output_dir/codec.safetensors`.
+fn write_fish_s2_pro_codec_sidecar(
+    prepared: PreparedFishCodecSidecar,
+    output_dir: &Path,
+    verbose: bool,
+) -> Result<bool> {
+    let dst_st = output_dir.join("codec.safetensors");
+    let tmp_st = output_dir.join(format!(".codec.safetensors.{}.tmp", uuid::Uuid::new_v4()));
+
+    match prepared {
+        PreparedFishCodecSidecar::CopyFrom {
+            path: src_st,
+            mut file,
+        } => {
+            let same_file = matches!(
+                (
+                    crate::utils::safetensors::FileIdentity::from_file(&file, &src_st),
+                    crate::utils::safetensors::FileIdentity::from_path(&dst_st),
+                ),
+                (Ok(s), Ok(d)) if s == d
+            );
+            if !same_file {
+                use std::io::{Seek, SeekFrom, Write};
+
+                if verbose {
+                    info!("Copying codec.safetensors");
+                }
+                if let Err(e) = file.seek(SeekFrom::Start(0)) {
+                    return Err(Error::from_reason(format!(
+                        "Failed to rewind codec.safetensors: {e}"
+                    )));
+                }
+                let copy_res = (|| -> std::io::Result<()> {
+                    let mut dst_tmp_file = fs::File::create(&tmp_st)?;
+                    std::io::copy(&mut file, &mut dst_tmp_file)?;
+                    dst_tmp_file.flush()?;
+                    dst_tmp_file.sync_all()?;
+                    Ok(())
+                })();
+                if let Err(e) = copy_res {
+                    let _ = fs::remove_file(&tmp_st);
+                    return Err(Error::from_reason(format!(
+                        "Failed to copy codec.safetensors: {e}"
+                    )));
+                }
+                if let Err(e) = fs::rename(&tmp_st, &dst_st) {
+                    let _ = fs::remove_file(&tmp_st);
+                    return Err(Error::from_reason(format!(
+                        "Failed to publish codec.safetensors: {e}"
+                    )));
+                }
+            }
+            Ok(false)
+        }
+        PreparedFishCodecSidecar::ConvertedFromPth(mut tensors) => {
+            let count = tensors.len();
+            if let Err(e) = crate::utils::safetensors::save_safetensors(&tmp_st, &mut tensors, None)
+            {
+                let _ = fs::remove_file(&tmp_st);
+                return Err(e);
+            }
+            if let Err(e) = fs::rename(&tmp_st, &dst_st) {
+                let _ = fs::remove_file(&tmp_st);
+                return Err(Error::from_reason(format!(
+                    "Failed to publish codec.safetensors: {e}"
+                )));
+            }
+            info!("  Wrote codec.safetensors ({count} F32 tensors)");
+            Ok(true)
+        }
+    }
+}
+
+/// Copy an existing `codec.safetensors` or convert a PyTorch `codec.pth` into
+/// normalized F32 `codec.safetensors` for Fish S2-Pro (`fish_qwen3_omni`).
+///
+/// Returns `Ok(true)` when `codec.safetensors` was freshly converted from
+/// `codec.pth` (PyTorch conv1d layout), `Ok(false)` when copied verbatim.
+/// Fails if neither codec file exists or if the selected source codec is invalid.
+#[cfg(any(test, feature = "test-hooks"))]
+fn convert_fish_s2_pro_codec_sidecar(
+    input_dir: &Path,
+    output_dir: &Path,
+    verbose: bool,
+) -> Result<bool> {
+    preflight_fish_codec_output(output_dir)?;
+    let config_path = input_dir.join("config.json");
+    let config: serde_json::Value = if config_path.is_file() {
+        let bytes = fs::read(&config_path).map_err(|e| {
+            Error::from_reason(format!("Failed to read {}: {e}", config_path.display()))
+        })?;
+        serde_json::from_slice(&bytes).map_err(|e| {
+            Error::from_reason(format!("Failed to parse {}: {e}", config_path.display()))
+        })?
+    } else {
+        serde_json::json!({})
+    };
+    let prepared = prepare_fish_s2_pro_codec_sidecar(input_dir, &config, verbose)?;
+    write_fish_s2_pro_codec_sidecar(prepared, output_dir, verbose)
 }
 
 const COHERE_ALIGNMENT_TOKENIZER_FILES: [&str; 3] = [

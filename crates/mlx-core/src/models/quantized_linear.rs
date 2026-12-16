@@ -5218,6 +5218,55 @@ impl QuantizedLinear {
             self.planes = None;
             return Ok(true);
         }
+        // MXFP8 row-reorder branch (`weight` is `[N, K/4]` Uint32 and `scales`
+        // is `[N, K/32]` Uint8 with no `biases`; rows along axis 0 are
+        // strictly independent). Reset cached CUDA prefill/swizzled scales so
+        // cuBLASLt re-swizzles from the permuted scales.
+        if self.mode == MXFP8_MODE && self.biases.is_none() {
+            let weight_shape = self.weight.shape()?.to_vec();
+            let scales_shape = self.scales.shape()?.to_vec();
+            let expected_rows = i64::from(num_heads)
+                .checked_mul(i64::from(head_dim))
+                .and_then(|value| value.checked_mul(2))
+                .ok_or_else(|| Error::from_reason("q/gate block row count overflow"))?;
+            let additive_bias_compatible = match self.bias.as_ref() {
+                Some(bias) => bias.shape()?.to_vec() == [expected_rows],
+                None => true,
+            };
+            if weight_shape.len() != 2
+                || scales_shape.len() != 2
+                || weight_shape[0] != expected_rows
+                || scales_shape[0] != expected_rows
+                || !additive_bias_compatible
+            {
+                return Ok(false);
+            }
+
+            let permutation = q_gate_block_permutation(num_heads, head_dim, expected_rows)?;
+            let indices = MxArray::from_int32(&permutation, &[expected_rows])?;
+            let weight = self.weight.take(&indices, 0)?;
+            let scales = self.scales.take(&indices, 0)?;
+            let bias = self
+                .bias
+                .as_ref()
+                .map(|bias| bias.take(&indices, 0))
+                .transpose()?;
+
+            let mut arrays = vec![&weight, &scales];
+            if let Some(bias) = bias.as_ref() {
+                arrays.push(bias);
+            }
+            MxArray::eval_arrays(&arrays)?;
+
+            self.weight = weight;
+            self.scales = scales;
+            self.bias = bias;
+            self.output_layout = QuantizedOutputLayout::QGateBlock;
+            self.clear_cuda_dense_prefill();
+            self.reset_nvfp4_cuda_cache();
+            self.planes = None;
+            return Ok(true);
+        }
         let (base_mode, tiled) = crate::models::quant_dispatch::split_kquant_layout(&self.mode);
         let mode = crate::models::quant_dispatch::parse_mode_str(Some(base_mode));
         // Affine (row-major or as the tiled `a4g64`/`a8g64` contract) and

@@ -53,6 +53,17 @@ export const CONVERT_DETECT: readonly ConvertDetectRow[] = [
   { rawModelTypes: ['qwen3_asr'] },
   { rawModelTypes: ['cohere_asr_v2'] },
   { rawModelTypes: ['qwen3_tts'] },
+  { rawModelTypes: ['fish_qwen3_omni'] },
+  {
+    rawModelTypes: ['fish_atd'],
+    architecture: 'FishAtdForConditionalGeneration',
+    out: 'fish_atd',
+  },
+  {
+    rawModelTypes: ['fish_omni'],
+    architecture: 'FishOmniModel',
+    out: 'fish_omni',
+  },
   { rawModelTypes: ['qwen3_5_moe', 'qwen3_5'] },
   { rawModelTypes: ['gemma4', 'gemma4_text'], out: 'gemma4' },
   // 'gemma4_unified' must reach the native side as that EXACT string: the E2B

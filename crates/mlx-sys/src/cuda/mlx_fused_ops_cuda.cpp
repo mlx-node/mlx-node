@@ -9,6 +9,7 @@
 #ifdef MLX_NODE_CUDA_ENABLED
 #include "mlx_cuda_ops.h"
 #include "mlx/primitives.h"
+#include "mlx/transforms_impl.h"
 
 namespace {
 
@@ -31,6 +32,52 @@ bool is_supported_audio_float_dtype(mlx::core::Dtype dt) {
 
 int audio_dtype_index(mlx::core::Dtype dt) {
   return dt == mlx::core::bfloat16 ? 0 : (dt == mlx::core::float16 ? 1 : 2);
+}
+
+const char* audio_dtype_cuda_name(mlx::core::Dtype dt) {
+  return dt == mlx::core::bfloat16 ? "nv_bfloat16"
+                                   : (dt == mlx::core::float16 ? "__half" : "float");
+}
+
+// Pick block_y <= 256 / block_x (clamped to rows) so (block_x * block_y) % 32 == 0
+// whenever possible, eliminating partial trailing warps (e.g. C4=48 -> (48,4)=192,
+// C4=24 -> (24,8)=192, C4=12 -> (12,16)=192).
+int choose_warp_aligned_block_y(int block_x, int64_t rows) {
+  if (block_x >= 256 || rows <= 1) {
+    return 1;
+  }
+  const int max_by = 256 / block_x;
+  const int target_by =
+      std::min<int>(static_cast<int>(std::min<int64_t>(rows, 256)), max_by);
+  int g = block_x & -block_x;
+  if (g > 32) {
+    g = 32;
+  }
+  const int by_step = 32 / g;
+  if (target_by >= by_step) {
+    return (target_by / by_step) * by_step;
+  }
+  return target_by;
+}
+
+// Pick block_z <= min(64, 256 / block_xy) (clamped to f_dim) so
+// (block_xy * block_z) % 32 == 0 whenever possible.
+int choose_warp_aligned_block_z(int block_xy, int64_t f_dim) {
+  if (block_xy >= 256 || f_dim <= 1) {
+    return 1;
+  }
+  const int max_bz = std::min<int>(64, 256 / block_xy);
+  const int target_bz =
+      std::min<int>(static_cast<int>(std::min<int64_t>(f_dim, 64)), max_bz);
+  int g = block_xy & -block_xy;
+  if (g > 32) {
+    g = 32;
+  }
+  const int bz_step = 32 / g;
+  if (target_bz >= bz_step) {
+    return (target_bz / bz_step) * bz_step;
+  }
+  return target_bz;
 }
 
 class FusedAddRmsNormCuda final : public mlx::core::Primitive {
@@ -397,6 +444,21 @@ class SnakeBetaCuda final : public mlx::core::Primitive {
     y.set_data(cu::malloc_async(y.nbytes(), encoder));
     encoder.set_output_array(y);
 
+    const uintptr_t ptr_bits =
+        reinterpret_cast<uintptr_t>(gpu_ptr<void>(x)) |
+        (has_bias_ ? reinterpret_cast<uintptr_t>(gpu_ptr<void>(owned[1]))
+                   : uintptr_t{0}) |
+        reinterpret_cast<uintptr_t>(gpu_ptr<void>(alpha)) |
+        reinterpret_cast<uintptr_t>(gpu_ptr<void>(inv_beta)) |
+        reinterpret_cast<uintptr_t>(gpu_ptr<void>(y));
+    const bool use_f4 = (dt == float32) && (p_dt == float32) &&
+        ((ch64 & 3) == 0) && ((ptr_bits & uintptr_t{15}) == 0);
+    const int64_t ch_work = use_f4 ? (ch64 >> 2) : ch64;
+
+    static constexpr const char* kF4Entries[2] = {
+        "mlx_node_snake_beta_f4_cuda<false>",
+        "mlx_node_snake_beta_f4_cuda<true>",
+    };
     static constexpr const char* kEntries[2][3][3] = {
         {
             {"mlx_node_snake_beta_cuda<nv_bfloat16,nv_bfloat16>",
@@ -421,27 +483,28 @@ class SnakeBetaCuda final : public mlx::core::Primitive {
              "mlx_node_bias_snake_beta_cuda<float,float>"},
         },
     };
-    const char* entry =
-        kEntries[has_bias_ ? 1 : 0][audio_dtype_index(dt)][audio_dtype_index(p_dt)];
+    const char* entry = use_f4
+        ? kF4Entries[has_bias_ ? 1 : 0]
+        : kEntries[has_bias_ ? 1 : 0][audio_dtype_index(dt)][audio_dtype_index(p_dt)];
     auto kernel = cu::jit_kernel(encoder.device(), audio_fused_ops_cuda_source, entry);
-    const int channels = static_cast<int>(ch64);
     cu::KernelArgs args;
     args.append(x);
     if (has_bias_) {
       args.append(owned[1]);
+    } else if (use_f4) {
+      args.append<CUdeviceptr>(0);
     }
     args.append(alpha);
     args.append(inv_beta);
     args.append(y);
-    args.append<int32_t>(channels);
+    args.append<int32_t>(static_cast<int32_t>(ch_work));
     args.append<uint32_t>(static_cast<uint32_t>(rows64));
 
-    const int block_x = std::min(256, channels);
-    const int block_y = block_x < 256
-        ? std::min<int>(static_cast<int>(std::min<uint64_t>(rows64, 256)), 256 / block_x)
-        : 1;
+    const int block_x = std::min<int>(256, static_cast<int>(ch_work));
+    const int block_y =
+        choose_warp_aligned_block_y(block_x, static_cast<int64_t>(rows64));
     const uint32_t grid_x =
-        static_cast<uint32_t>((ch64 + block_x - 1) / block_x);
+        static_cast<uint32_t>((ch_work + block_x - 1) / block_x);
     const uint64_t rows_blocks =
         (rows64 + static_cast<uint64_t>(block_y) - 1) /
         static_cast<uint64_t>(block_y);
@@ -468,8 +531,11 @@ class SnakeBetaCuda final : public mlx::core::Primitive {
 
 class AddBiasResidualSnakeBetaCuda final : public mlx::core::Primitive {
  public:
-  AddBiasResidualSnakeBetaCuda(mlx::core::Stream stream, bool has_bias)
-      : Primitive(stream), has_bias_(has_bias) {}
+  AddBiasResidualSnakeBetaCuda(
+      mlx::core::Stream stream,
+      bool has_bias,
+      bool write_h_out = true)
+      : Primitive(stream), has_bias_(has_bias), write_h_out_(write_h_out) {}
 
   void eval_cpu(const std::vector<array>&, std::vector<array>&) override {
     throw std::runtime_error("AddBiasResidualSnakeBetaCuda requires CUDA");
@@ -480,8 +546,9 @@ class AddBiasResidualSnakeBetaCuda final : public mlx::core::Primitive {
     auto& encoder = cu::get_command_encoder(stream());
     auto owned = cu::contiguous_inputs(inputs, stream(), encoder);
     const size_t expected_inputs = has_bias_ ? 5u : 4u;
-    if (owned.size() != expected_inputs) {
-      throw std::invalid_argument("AddBiasResidualSnakeBetaCuda: invalid input count");
+    const size_t expected_outputs = write_h_out_ ? 2u : 1u;
+    if (owned.size() != expected_inputs || outputs.size() != expected_outputs) {
+      throw std::invalid_argument("AddBiasResidualSnakeBetaCuda: invalid input/output count");
     }
     const auto& x = owned[0];
     const auto& residual = has_bias_ ? owned[2] : owned[1];
@@ -520,43 +587,61 @@ class AddBiasResidualSnakeBetaCuda final : public mlx::core::Primitive {
     for (const auto& arr : owned) {
       encoder.set_input_array(arr);
     }
-    auto& h_out = outputs[0];
-    auto& y_out = outputs[1];
-    h_out.set_data(cu::malloc_async(h_out.nbytes(), encoder));
-    y_out.set_data(cu::malloc_async(y_out.nbytes(), encoder));
-    encoder.set_output_array(h_out);
-    encoder.set_output_array(y_out);
+    if (write_h_out_) {
+      auto& h_out = outputs[0];
+      auto& y_out = outputs[1];
+      h_out.set_data(cu::malloc_async(h_out.nbytes(), encoder));
+      y_out.set_data(cu::malloc_async(y_out.nbytes(), encoder));
+      encoder.set_output_array(h_out);
+      encoder.set_output_array(y_out);
+    } else {
+      auto& y_out = outputs[0];
+      y_out.set_data(cu::malloc_async(y_out.nbytes(), encoder));
+      encoder.set_output_array(y_out);
+    }
 
-    static constexpr const char* kEntries[3][3][2] = {
-        {
-            {"mlx_node_add_bias_residual_snake_beta_cuda<nv_bfloat16,nv_bfloat16,false>",
-             "mlx_node_add_bias_residual_snake_beta_cuda<nv_bfloat16,nv_bfloat16,true>"},
-            {"mlx_node_add_bias_residual_snake_beta_cuda<nv_bfloat16,__half,false>",
-             "mlx_node_add_bias_residual_snake_beta_cuda<nv_bfloat16,__half,true>"},
-            {"mlx_node_add_bias_residual_snake_beta_cuda<nv_bfloat16,float,false>",
-             "mlx_node_add_bias_residual_snake_beta_cuda<nv_bfloat16,float,true>"},
-        },
-        {
-            {"mlx_node_add_bias_residual_snake_beta_cuda<__half,nv_bfloat16,false>",
-             "mlx_node_add_bias_residual_snake_beta_cuda<__half,nv_bfloat16,true>"},
-            {"mlx_node_add_bias_residual_snake_beta_cuda<__half,__half,false>",
-             "mlx_node_add_bias_residual_snake_beta_cuda<__half,__half,true>"},
-            {"mlx_node_add_bias_residual_snake_beta_cuda<__half,float,false>",
-             "mlx_node_add_bias_residual_snake_beta_cuda<__half,float,true>"},
-        },
-        {
-            {"mlx_node_add_bias_residual_snake_beta_cuda<float,nv_bfloat16,false>",
-             "mlx_node_add_bias_residual_snake_beta_cuda<float,nv_bfloat16,true>"},
-            {"mlx_node_add_bias_residual_snake_beta_cuda<float,__half,false>",
-             "mlx_node_add_bias_residual_snake_beta_cuda<float,__half,true>"},
-            {"mlx_node_add_bias_residual_snake_beta_cuda<float,float,false>",
-             "mlx_node_add_bias_residual_snake_beta_cuda<float,float,true>"},
-        },
-    };
-    const char* entry =
-        kEntries[audio_dtype_index(dt)][audio_dtype_index(p_dt)][has_bias_ ? 1 : 0];
-    auto kernel = cu::jit_kernel(encoder.device(), audio_fused_ops_cuda_source, entry);
-    const int channels = static_cast<int>(ch64);
+    const uintptr_t ptr_bits =
+        reinterpret_cast<uintptr_t>(gpu_ptr<void>(x)) |
+        (has_bias_ ? reinterpret_cast<uintptr_t>(gpu_ptr<void>(owned[1]))
+                   : uintptr_t{0}) |
+        reinterpret_cast<uintptr_t>(gpu_ptr<void>(residual)) |
+        reinterpret_cast<uintptr_t>(gpu_ptr<void>(alpha)) |
+        reinterpret_cast<uintptr_t>(gpu_ptr<void>(inv_beta)) |
+        (write_h_out_ ? reinterpret_cast<uintptr_t>(gpu_ptr<void>(outputs[0]))
+                      : uintptr_t{0}) |
+        reinterpret_cast<uintptr_t>(
+            gpu_ptr<void>(write_h_out_ ? outputs[1] : outputs[0]));
+    const bool use_f4 = (dt == float32) && (p_dt == float32) &&
+        ((ch64 & 3) == 0) && ((ptr_bits & uintptr_t{15}) == 0);
+    const int64_t ch_work = use_f4 ? (ch64 >> 2) : ch64;
+
+    char entry_buf[128];
+    std::string_view entry_view;
+    if (use_f4) {
+      static constexpr const char* kF4Entries[2][2] = {
+          {"mlx_node_add_bias_residual_snake_beta_f4_cuda<false,false>",
+           "mlx_node_add_bias_residual_snake_beta_f4_cuda<false,true>"},
+          {"mlx_node_add_bias_residual_snake_beta_f4_cuda<true,false>",
+           "mlx_node_add_bias_residual_snake_beta_f4_cuda<true,true>"},
+      };
+      entry_view = kF4Entries[has_bias_ ? 1 : 0][write_h_out_ ? 1 : 0];
+    } else {
+      const int n_entry = std::snprintf(
+          entry_buf,
+          sizeof(entry_buf),
+          "mlx_node_add_bias_residual_snake_beta_cuda<%s,%s,%s,%s>",
+          audio_dtype_cuda_name(dt),
+          audio_dtype_cuda_name(p_dt),
+          has_bias_ ? "true" : "false",
+          write_h_out_ ? "true" : "false");
+      if (n_entry <= 0 || static_cast<size_t>(n_entry) >= sizeof(entry_buf)) {
+        throw std::runtime_error(
+            "AddBiasResidualSnakeBetaCuda: entry name overflow");
+      }
+      entry_view = std::string_view(entry_buf, static_cast<size_t>(n_entry));
+    }
+    auto kernel = cu::jit_kernel(
+        encoder.device(), audio_fused_ops_cuda_source, entry_view);
     cu::KernelArgs args;
     args.append(x);
     if (has_bias_) {
@@ -567,17 +652,21 @@ class AddBiasResidualSnakeBetaCuda final : public mlx::core::Primitive {
     args.append(residual);
     args.append(alpha);
     args.append(inv_beta);
-    args.append(h_out);
-    args.append(y_out);
-    args.append<int32_t>(channels);
+    if (write_h_out_) {
+      args.append(outputs[0]);
+      args.append(outputs[1]);
+    } else {
+      args.append<CUdeviceptr>(0);
+      args.append(outputs[0]);
+    }
+    args.append<int32_t>(static_cast<int32_t>(ch_work));
     args.append<uint32_t>(static_cast<uint32_t>(rows64));
 
-    const int block_x = std::min(256, channels);
-    const int block_y = block_x < 256
-        ? std::min<int>(static_cast<int>(std::min<uint64_t>(rows64, 256)), 256 / block_x)
-        : 1;
+    const int block_x = std::min<int>(256, static_cast<int>(ch_work));
+    const int block_y =
+        choose_warp_aligned_block_y(block_x, static_cast<int64_t>(rows64));
     const uint32_t grid_x =
-        static_cast<uint32_t>((ch64 + block_x - 1) / block_x);
+        static_cast<uint32_t>((ch_work + block_x - 1) / block_x);
     const uint64_t rows_blocks =
         (rows64 + static_cast<uint64_t>(block_y) - 1) /
         static_cast<uint64_t>(block_y);
@@ -592,14 +681,18 @@ class AddBiasResidualSnakeBetaCuda final : public mlx::core::Primitive {
   DEFINE_NAME(AddBiasResidualSnakeBetaCuda)
   bool is_equivalent(const mlx::core::Primitive& other) const override {
     const auto* rhs = dynamic_cast<const AddBiasResidualSnakeBetaCuda*>(&other);
-    return rhs && rhs->has_bias_ == has_bias_;
+    return rhs && rhs->has_bias_ == has_bias_ && rhs->write_h_out_ == write_h_out_;
   }
   std::vector<mlx::core::Shape> output_shapes(const std::vector<array>& inputs) override {
-    return {inputs[0].shape(), inputs[0].shape()};
+    if (write_h_out_) {
+      return {inputs[0].shape(), inputs[0].shape()};
+    }
+    return {inputs[0].shape()};
   }
 
  private:
   bool has_bias_;
+  bool write_h_out_;
 };
 
 class CausalIm2colCuda final : public mlx::core::Primitive {
@@ -821,6 +914,32 @@ class CausalTransposeOverlapAddCuda final : public mlx::core::Primitive {
     encoder.set_output_array(out_emit);
     encoder.set_output_array(out_tail);
 
+    const uintptr_t ptr_bits =
+        reinterpret_cast<uintptr_t>(gpu_ptr<void>(y)) |
+        (has_tail_ ? reinterpret_cast<uintptr_t>(gpu_ptr<void>(owned[tail_idx]))
+                   : uintptr_t{0}) |
+        (has_bias_ ? reinterpret_cast<uintptr_t>(gpu_ptr<void>(owned[bias_idx]))
+                   : uintptr_t{0}) |
+        reinterpret_cast<uintptr_t>(gpu_ptr<void>(out_emit)) |
+        reinterpret_cast<uintptr_t>(gpu_ptr<void>(out_tail));
+    const bool use_f4 =
+        (dt == float32) && ((O & 3) == 0) && ((ptr_bits & uintptr_t{15}) == 0);
+    const int64_t o_work = use_f4 ? (O >> 2) : O;
+
+    static constexpr const char* kF4Entries[2][2][2] = {
+        {
+            {"mlx_node_causal_transpose_overlap_add_f4_cuda<false,false,false>",
+             "mlx_node_causal_transpose_overlap_add_f4_cuda<false,false,true>"},
+            {"mlx_node_causal_transpose_overlap_add_f4_cuda<false,true,false>",
+             "mlx_node_causal_transpose_overlap_add_f4_cuda<false,true,true>"},
+        },
+        {
+            {"mlx_node_causal_transpose_overlap_add_f4_cuda<true,false,false>",
+             "mlx_node_causal_transpose_overlap_add_f4_cuda<true,false,true>"},
+            {"mlx_node_causal_transpose_overlap_add_f4_cuda<true,true,false>",
+             "mlx_node_causal_transpose_overlap_add_f4_cuda<true,true,true>"},
+        },
+    };
     static constexpr const char* kEntries[3][2][2][2] = {
         {
             {
@@ -865,8 +984,9 @@ class CausalTransposeOverlapAddCuda final : public mlx::core::Primitive {
             },
         },
     };
-    const char* entry =
-        kEntries[audio_dtype_index(dt)][has_tail_ ? 1 : 0][has_bias_ ? 1 : 0][B == 1 ? 1 : 0];
+    const char* entry = use_f4
+        ? kF4Entries[has_tail_ ? 1 : 0][has_bias_ ? 1 : 0][B == 1 ? 1 : 0]
+        : kEntries[audio_dtype_index(dt)][has_tail_ ? 1 : 0][has_bias_ ? 1 : 0][B == 1 ? 1 : 0];
     auto kernel = cu::jit_kernel(encoder.device(), audio_fused_ops_cuda_source, entry);
     cu::KernelArgs args;
     args.append(y);
@@ -885,22 +1005,13 @@ class CausalTransposeOverlapAddCuda final : public mlx::core::Primitive {
     args.append<int32_t>(static_cast<int32_t>(B));
     args.append<int32_t>(static_cast<int32_t>(F));
     args.append<int32_t>(static_cast<int32_t>(S));
-    args.append<int32_t>(static_cast<int32_t>(O));
+    args.append<int32_t>(static_cast<int32_t>(o_work));
 
-    const int block_x = std::min<int>(256, static_cast<int>(O));
-    const int block_y = block_x < 256
-        ? std::min<int>(
-              static_cast<int>(std::min<int64_t>(S, 256)), 256 / block_x)
-        : 1;
-    const int rem_threads = 256 / (block_x * block_y);
-    const int block_z = rem_threads > 1
-        ? std::min<int>(
-              64,
-              std::min<int>(
-                  static_cast<int>(std::min<int64_t>(F, 64)), rem_threads))
-        : 1;
+    const int block_x = std::min<int>(256, static_cast<int>(o_work));
+    const int block_y = choose_warp_aligned_block_y(block_x, S);
+    const int block_z = choose_warp_aligned_block_z(block_x * block_y, F);
     const uint32_t grid_x =
-        static_cast<uint32_t>((O + block_x - 1) / block_x);
+        static_cast<uint32_t>((o_work + block_x - 1) / block_x);
     const uint32_t grid_y =
         static_cast<uint32_t>((S + block_y - 1) / block_y);
     const int64_t f_blocks = (F + block_z - 1) / block_z;
@@ -935,6 +1046,373 @@ class CausalTransposeOverlapAddCuda final : public mlx::core::Primitive {
  private:
   bool has_tail_;
   bool has_bias_;
+};
+
+class CausalTransposeOverlapAddSnakeCuda final : public mlx::core::Primitive {
+ public:
+  CausalTransposeOverlapAddSnakeCuda(
+      mlx::core::Stream stream,
+      bool has_tail,
+      bool has_bias,
+      bool write_raw_emit)
+      : Primitive(stream),
+        has_tail_(has_tail),
+        has_bias_(has_bias),
+        write_raw_emit_(write_raw_emit) {}
+
+  void eval_cpu(const std::vector<array>&, std::vector<array>&) override {
+    throw std::runtime_error("CausalTransposeOverlapAddSnakeCuda requires CUDA");
+  }
+
+  void eval_gpu(const std::vector<array>& inputs, std::vector<array>& outputs) override {
+    using namespace mlx::core;
+    auto& encoder = cu::get_command_encoder(stream());
+    auto owned = cu::contiguous_inputs(inputs, stream(), encoder);
+    const size_t expected_inputs =
+        3u + (has_tail_ ? 1u : 0u) + (has_bias_ ? 1u : 0u);
+    const size_t expected_outputs = write_raw_emit_ ? 3u : 2u;
+    if (owned.size() != expected_inputs || outputs.size() != expected_outputs) {
+      throw std::invalid_argument(
+          "CausalTransposeOverlapAddSnakeCuda: invalid input/output count");
+    }
+    const auto& y = owned[0];
+    const auto& alpha = owned[1];
+    const auto& inv_alpha = owned[2];
+    const auto dt = y.dtype();
+    const auto p_dt = alpha.dtype();
+    if (!is_supported_audio_float_dtype(dt) ||
+        !is_supported_audio_float_dtype(p_dt) ||
+        inv_alpha.dtype() != p_dt ||
+        y.ndim() != 5 || y.shape(2) != 2) {
+      throw std::invalid_argument("CausalTransposeOverlapAddSnakeCuda: invalid y or snake params");
+    }
+    const int64_t B = y.shape(0);
+    const int64_t F = y.shape(1);
+    const int64_t S = y.shape(3);
+    const int64_t O = y.shape(4);
+    if (B < 1 || F < 1 || S < 1 || O < 1 ||
+        B > static_cast<int64_t>(std::numeric_limits<int32_t>::max()) ||
+        F > static_cast<int64_t>(std::numeric_limits<int32_t>::max()) ||
+        S > 65535 ||
+        O > static_cast<int64_t>(std::numeric_limits<int32_t>::max()) ||
+        F * S > static_cast<int64_t>(std::numeric_limits<int32_t>::max()) ||
+        alpha.size() != static_cast<size_t>(O) ||
+        inv_alpha.size() != static_cast<size_t>(O)) {
+      throw std::invalid_argument(
+          "CausalTransposeOverlapAddSnakeCuda: invalid dimensions");
+    }
+    const size_t tail_idx = 3u;
+    const size_t bias_idx = has_tail_ ? 4u : 3u;
+    if (has_tail_) {
+      const auto& tail = owned[tail_idx];
+      if (tail.ndim() != 3 || tail.shape(0) != B || tail.shape(1) != S ||
+          tail.shape(2) != O || tail.dtype() != dt) {
+        throw std::invalid_argument(
+            "CausalTransposeOverlapAddSnakeCuda: tail mismatch");
+      }
+    }
+    if (has_bias_) {
+      const auto& bias = owned[bias_idx];
+      if (bias.ndim() != 1 || bias.shape(0) != O || bias.dtype() != dt) {
+        throw std::invalid_argument(
+            "CausalTransposeOverlapAddSnakeCuda: bias mismatch");
+      }
+    }
+
+    for (const auto& arr : owned) {
+      encoder.set_input_array(arr);
+    }
+    if (write_raw_emit_) {
+      auto& out_emit = outputs[0];
+      auto& out_snake = outputs[1];
+      auto& out_tail = outputs[2];
+      out_emit.set_data(cu::malloc_async(out_emit.nbytes(), encoder));
+      out_snake.set_data(cu::malloc_async(out_snake.nbytes(), encoder));
+      out_tail.set_data(cu::malloc_async(out_tail.nbytes(), encoder));
+      encoder.set_output_array(out_emit);
+      encoder.set_output_array(out_snake);
+      encoder.set_output_array(out_tail);
+    } else {
+      auto& out_snake = outputs[0];
+      auto& out_tail = outputs[1];
+      out_snake.set_data(cu::malloc_async(out_snake.nbytes(), encoder));
+      out_tail.set_data(cu::malloc_async(out_tail.nbytes(), encoder));
+      encoder.set_output_array(out_snake);
+      encoder.set_output_array(out_tail);
+    }
+
+    const uintptr_t ptr_bits =
+        reinterpret_cast<uintptr_t>(gpu_ptr<void>(y)) |
+        reinterpret_cast<uintptr_t>(gpu_ptr<void>(alpha)) |
+        reinterpret_cast<uintptr_t>(gpu_ptr<void>(inv_alpha)) |
+        (has_tail_ ? reinterpret_cast<uintptr_t>(gpu_ptr<void>(owned[tail_idx]))
+                   : uintptr_t{0}) |
+        (has_bias_ ? reinterpret_cast<uintptr_t>(gpu_ptr<void>(owned[bias_idx]))
+                   : uintptr_t{0}) |
+        (write_raw_emit_
+             ? reinterpret_cast<uintptr_t>(gpu_ptr<void>(outputs[0]))
+             : uintptr_t{0}) |
+        reinterpret_cast<uintptr_t>(
+            gpu_ptr<void>(write_raw_emit_ ? outputs[1] : outputs[0])) |
+        reinterpret_cast<uintptr_t>(
+            gpu_ptr<void>(write_raw_emit_ ? outputs[2] : outputs[1]));
+    const bool use_f4 = (dt == float32) && (p_dt == float32) &&
+        ((O & 3) == 0) && ((ptr_bits & uintptr_t{15}) == 0);
+    const int64_t o_work = use_f4 ? (O >> 2) : O;
+
+    char entry_buf[128];
+    const int n_entry = use_f4
+        ? std::snprintf(
+              entry_buf,
+              sizeof(entry_buf),
+              "mlx_node_causal_transpose_overlap_add_snake_f4_cuda<%s,%s,%s,%s>",
+              has_tail_ ? "true" : "false",
+              has_bias_ ? "true" : "false",
+              write_raw_emit_ ? "true" : "false",
+              (B == 1) ? "true" : "false")
+        : std::snprintf(
+              entry_buf,
+              sizeof(entry_buf),
+              "mlx_node_causal_transpose_overlap_add_snake_cuda<%s,%s,%s,%s,%s,%s>",
+              audio_dtype_cuda_name(dt),
+              audio_dtype_cuda_name(p_dt),
+              has_tail_ ? "true" : "false",
+              has_bias_ ? "true" : "false",
+              write_raw_emit_ ? "true" : "false",
+              (B == 1) ? "true" : "false");
+    if (n_entry <= 0 || static_cast<size_t>(n_entry) >= sizeof(entry_buf)) {
+      throw std::runtime_error("CausalTransposeOverlapAddSnakeCuda: entry name overflow");
+    }
+    auto kernel = cu::jit_kernel(
+        encoder.device(),
+        audio_fused_ops_cuda_source,
+        std::string_view(entry_buf, static_cast<size_t>(n_entry)));
+    cu::KernelArgs args;
+    args.append(y);
+    if (has_tail_) {
+      args.append(owned[tail_idx]);
+    } else {
+      args.append<CUdeviceptr>(0);
+    }
+    if (has_bias_) {
+      args.append(owned[bias_idx]);
+    } else {
+      args.append<CUdeviceptr>(0);
+    }
+    args.append(alpha);
+    args.append(inv_alpha);
+    if (write_raw_emit_) {
+      args.append(outputs[0]);
+      args.append(outputs[1]);
+      args.append(outputs[2]);
+    } else {
+      args.append<CUdeviceptr>(0);
+      args.append(outputs[0]);
+      args.append(outputs[1]);
+    }
+    args.append<int32_t>(static_cast<int32_t>(B));
+    args.append<int32_t>(static_cast<int32_t>(F));
+    args.append<int32_t>(static_cast<int32_t>(S));
+    args.append<int32_t>(static_cast<int32_t>(o_work));
+
+    const int block_x = std::min<int>(256, static_cast<int>(o_work));
+    const int block_y = choose_warp_aligned_block_y(block_x, S);
+    const int block_z = choose_warp_aligned_block_z(block_x * block_y, F);
+    const uint32_t grid_x =
+        static_cast<uint32_t>((o_work + block_x - 1) / block_x);
+    const uint32_t grid_y =
+        static_cast<uint32_t>((S + block_y - 1) / block_y);
+    const int64_t f_blocks = (F + block_z - 1) / block_z;
+    const uint32_t grid_z =
+        static_cast<uint32_t>(std::min<int64_t>(f_blocks, 65535));
+    encoder.add_kernel_node_raw(
+        kernel, dim3(grid_x, grid_y, grid_z),
+        dim3(static_cast<uint32_t>(block_x), static_cast<uint32_t>(block_y),
+             static_cast<uint32_t>(block_z)),
+        {}, 0, args.args());
+  }
+
+  DEFINE_NAME(CausalTransposeOverlapAddSnakeCuda)
+  bool is_equivalent(const mlx::core::Primitive& other) const override {
+    const auto* rhs =
+        dynamic_cast<const CausalTransposeOverlapAddSnakeCuda*>(&other);
+    return rhs && rhs->has_tail_ == has_tail_ && rhs->has_bias_ == has_bias_ &&
+        rhs->write_raw_emit_ == write_raw_emit_;
+  }
+  std::vector<mlx::core::Shape> output_shapes(const std::vector<array>& inputs) override {
+    using namespace mlx::core;
+    const int64_t B = inputs[0].shape(0);
+    const int64_t F = inputs[0].shape(1);
+    const int64_t S = inputs[0].shape(3);
+    const int64_t O = inputs[0].shape(4);
+    Shape emit_shape{
+        static_cast<ShapeElem>(B), static_cast<ShapeElem>(F * S),
+        static_cast<ShapeElem>(O)};
+    Shape tail_shape{
+        static_cast<ShapeElem>(B), static_cast<ShapeElem>(S),
+        static_cast<ShapeElem>(O)};
+    if (write_raw_emit_) {
+      return {emit_shape, emit_shape, tail_shape};
+    }
+    return {emit_shape, tail_shape};
+  }
+
+ private:
+  bool has_tail_;
+  bool has_bias_;
+  bool write_raw_emit_;
+};
+
+class CausalDepthwiseConv1dCuda final : public mlx::core::Primitive {
+ public:
+  CausalDepthwiseConv1dCuda(
+      mlx::core::Stream stream,
+      bool has_history,
+      bool has_bias,
+      int32_t kernel)
+      : Primitive(stream),
+        has_history_(has_history),
+        has_bias_(has_bias),
+        kernel_(kernel) {}
+
+  void eval_cpu(const std::vector<array>&, std::vector<array>&) override {
+    throw std::runtime_error("CausalDepthwiseConv1dCuda requires CUDA");
+  }
+
+  void eval_gpu(const std::vector<array>& inputs, std::vector<array>& outputs) override {
+    using namespace mlx::core;
+    auto& encoder = cu::get_command_encoder(stream());
+    auto owned = cu::contiguous_inputs(inputs, stream(), encoder);
+    const size_t expected_inputs =
+        2u + (has_history_ ? 1u : 0u) + (has_bias_ ? 1u : 0u);
+    if (owned.size() != expected_inputs || outputs.size() != 2u) {
+      throw std::invalid_argument(
+          "CausalDepthwiseConv1dCuda: invalid input/output count");
+    }
+    const auto& x = owned[0];
+    const auto& weight = owned[1];
+    const auto dt = x.dtype();
+    if (!is_supported_audio_float_dtype(dt) || x.ndim() != 3 ||
+        kernel_ < 2 || kernel_ > 16 || weight.dtype() != dt) {
+      throw std::invalid_argument("CausalDepthwiseConv1dCuda: invalid input");
+    }
+    const int64_t B = x.shape(0);
+    const int64_t T_len = x.shape(1);
+    const int64_t C = x.shape(2);
+    const int64_t H = static_cast<int64_t>(kernel_ - 1);
+    const bool weight_2d =
+        weight.ndim() == 2 && weight.shape(0) == C && weight.shape(1) == kernel_;
+    const bool weight_3d =
+        weight.ndim() == 3 && weight.shape(0) == C &&
+        weight.shape(1) == kernel_ && weight.shape(2) == 1;
+    if (B < 1 || B > 65535 || T_len < 1 ||
+        T_len > static_cast<int64_t>(std::numeric_limits<int32_t>::max()) - 16 ||
+        C < 1 || C > static_cast<int64_t>(std::numeric_limits<int32_t>::max()) ||
+        (!weight_2d && !weight_3d)) {
+      throw std::invalid_argument("CausalDepthwiseConv1dCuda: invalid dimensions");
+    }
+    const size_t history_idx = 2u;
+    const size_t bias_idx = has_history_ ? 3u : 2u;
+    if (has_history_) {
+      const auto& history = owned[history_idx];
+      if (history.ndim() != 3 || history.shape(0) != B ||
+          history.shape(1) != H || history.shape(2) != C ||
+          history.dtype() != dt) {
+        throw std::invalid_argument("CausalDepthwiseConv1dCuda: history mismatch");
+      }
+    }
+    if (has_bias_) {
+      const auto& bias = owned[bias_idx];
+      if (bias.ndim() != 1 || bias.shape(0) != C || bias.dtype() != dt) {
+        throw std::invalid_argument("CausalDepthwiseConv1dCuda: bias mismatch");
+      }
+    }
+
+    for (const auto& arr : owned) {
+      encoder.set_input_array(arr);
+    }
+    auto& out = outputs[0];
+    auto& out_next_history = outputs[1];
+    out.set_data(cu::malloc_async(out.nbytes(), encoder));
+    out_next_history.set_data(cu::malloc_async(out_next_history.nbytes(), encoder));
+    encoder.set_output_array(out);
+    encoder.set_output_array(out_next_history);
+
+    char entry_buf[128];
+    const int k_const = (kernel_ == 7) ? 7 : 0;
+    const int n_entry = std::snprintf(
+        entry_buf,
+        sizeof(entry_buf),
+        "mlx_node_causal_depthwise_conv1d_cuda<%s,%s,%s,%d>",
+        audio_dtype_cuda_name(dt),
+        has_history_ ? "true" : "false",
+        has_bias_ ? "true" : "false",
+        k_const);
+    if (n_entry <= 0 || static_cast<size_t>(n_entry) >= sizeof(entry_buf)) {
+      throw std::runtime_error("CausalDepthwiseConv1dCuda: entry name overflow");
+    }
+    auto kernel = cu::jit_kernel(
+        encoder.device(),
+        audio_fused_ops_cuda_source,
+        std::string_view(entry_buf, static_cast<size_t>(n_entry)));
+    cu::KernelArgs args;
+    args.append(x);
+    if (has_history_) {
+      args.append(owned[history_idx]);
+    } else {
+      args.append<CUdeviceptr>(0);
+    }
+    args.append(weight);
+    if (has_bias_) {
+      args.append(owned[bias_idx]);
+    } else {
+      args.append<CUdeviceptr>(0);
+    }
+    args.append(out);
+    args.append(out_next_history);
+    args.append<int32_t>(static_cast<int32_t>(B));
+    args.append<int32_t>(static_cast<int32_t>(T_len));
+    args.append<int32_t>(static_cast<int32_t>(C));
+    args.append<int32_t>(kernel_);
+
+    const int block_x = C < 256
+        ? static_cast<int>(((C + 31) / 32) * 32)
+        : 256;
+    const uint32_t grid_x =
+        static_cast<uint32_t>((C + block_x - 1) / block_x);
+    const uint32_t grid_y =
+        static_cast<uint32_t>(std::min<int64_t>(T_len + 1, 65535));
+    const uint32_t grid_z = static_cast<uint32_t>(B);
+    encoder.add_kernel_node_raw(
+        kernel,
+        dim3(grid_x, grid_y, grid_z),
+        dim3(static_cast<uint32_t>(block_x), 1, 1),
+        {},
+        0,
+        args.args());
+  }
+
+  DEFINE_NAME(CausalDepthwiseConv1dCuda)
+  bool is_equivalent(const mlx::core::Primitive& other) const override {
+    const auto* rhs = dynamic_cast<const CausalDepthwiseConv1dCuda*>(&other);
+    return rhs && rhs->has_history_ == has_history_ &&
+        rhs->has_bias_ == has_bias_ && rhs->kernel_ == kernel_;
+  }
+  std::vector<mlx::core::Shape> output_shapes(const std::vector<array>& inputs) override {
+    using namespace mlx::core;
+    const int64_t B = inputs[0].shape(0);
+    const int64_t C = inputs[0].shape(2);
+    return {
+        inputs[0].shape(),
+        Shape{static_cast<ShapeElem>(B), static_cast<ShapeElem>(kernel_ - 1),
+              static_cast<ShapeElem>(C)},
+    };
+  }
+
+ private:
+  bool has_history_;
+  bool has_bias_;
+  int32_t kernel_;
 };
 
 class FusedAddBiasLayerNormCuda final : public mlx::core::Primitive {
@@ -1013,31 +1491,81 @@ class FusedAddBiasLayerNormCuda final : public mlx::core::Primitive {
     encoder.set_output_array(h_out);
     encoder.set_output_array(normed);
 
-    static constexpr const char* kEntries[3][2][2] = {
-        {
-            {"mlx_node_add_bias_layernorm_cuda<nv_bfloat16,false,false>",
-             "mlx_node_add_bias_layernorm_cuda<nv_bfloat16,false,true>"},
-            {"mlx_node_add_bias_layernorm_cuda<nv_bfloat16,true,false>",
-             "mlx_node_add_bias_layernorm_cuda<nv_bfloat16,true,true>"},
-        },
-        {
-            {"mlx_node_add_bias_layernorm_cuda<__half,false,false>",
-             "mlx_node_add_bias_layernorm_cuda<__half,false,true>"},
-            {"mlx_node_add_bias_layernorm_cuda<__half,true,false>",
-             "mlx_node_add_bias_layernorm_cuda<__half,true,true>"},
-        },
-        {
-            {"mlx_node_add_bias_layernorm_cuda<float,false,false>",
-             "mlx_node_add_bias_layernorm_cuda<float,false,true>"},
-            {"mlx_node_add_bias_layernorm_cuda<float,true,false>",
-             "mlx_node_add_bias_layernorm_cuda<float,true,true>"},
-        },
-    };
-    const char* entry =
-        kEntries[audio_dtype_index(dt)][has_bias_ ? 1 : 0][has_ln_bias_ ? 1 : 0];
-    auto kernel = cu::jit_kernel(encoder.device(), audio_fused_ops_cuda_source, entry);
     const int rows = static_cast<int>(rows64);
     const int axis = static_cast<int>(axis64);
+    const uintptr_t ptr_bits =
+        reinterpret_cast<uintptr_t>(gpu_ptr<void>(x)) |
+        (has_bias_ ? reinterpret_cast<uintptr_t>(gpu_ptr<void>(owned[1]))
+                   : uintptr_t{0}) |
+        reinterpret_cast<uintptr_t>(gpu_ptr<void>(res)) |
+        reinterpret_cast<uintptr_t>(gpu_ptr<void>(w)) |
+        (has_ln_bias_
+             ? reinterpret_cast<uintptr_t>(gpu_ptr<void>(owned[ln_bias_idx]))
+             : uintptr_t{0}) |
+        reinterpret_cast<uintptr_t>(gpu_ptr<void>(h_out)) |
+        reinterpret_cast<uintptr_t>(gpu_ptr<void>(normed));
+    const bool aligned16 = (ptr_bits & uintptr_t{15}) == 0;
+    const bool use_vec8 =
+        (dt == bfloat16 || dt == float16) && ((axis & 7) == 0) && aligned16;
+    const bool use_vec4 = (dt == float32) && ((axis & 3) == 0) && aligned16;
+
+    const char* entry = nullptr;
+    int lsize = 0;
+    if (use_vec8) {
+      static constexpr const char* kVec8Entries[2][2][2] = {
+          {
+              {"mlx_node_add_bias_layernorm_vec8_cuda<nv_bfloat16,false,false>",
+               "mlx_node_add_bias_layernorm_vec8_cuda<nv_bfloat16,false,true>"},
+              {"mlx_node_add_bias_layernorm_vec8_cuda<nv_bfloat16,true,false>",
+               "mlx_node_add_bias_layernorm_vec8_cuda<nv_bfloat16,true,true>"},
+          },
+          {
+              {"mlx_node_add_bias_layernorm_vec8_cuda<__half,false,false>",
+               "mlx_node_add_bias_layernorm_vec8_cuda<__half,false,true>"},
+              {"mlx_node_add_bias_layernorm_vec8_cuda<__half,true,false>",
+               "mlx_node_add_bias_layernorm_vec8_cuda<__half,true,true>"},
+          },
+      };
+      entry = kVec8Entries[dt == float16 ? 1 : 0][has_bias_ ? 1 : 0][has_ln_bias_ ? 1 : 0];
+      const int nvec = axis >> 3;
+      lsize = ((nvec + 31) / 32) * 32;
+    } else if (use_vec4) {
+      static constexpr const char* kVec4Entries[2][2] = {
+          {"mlx_node_add_bias_layernorm_f4_cuda<false,false>",
+           "mlx_node_add_bias_layernorm_f4_cuda<false,true>"},
+          {"mlx_node_add_bias_layernorm_f4_cuda<true,false>",
+           "mlx_node_add_bias_layernorm_f4_cuda<true,true>"},
+      };
+      entry = kVec4Entries[has_bias_ ? 1 : 0][has_ln_bias_ ? 1 : 0];
+      const int nvec = axis >> 2;
+      lsize = ((nvec + 31) / 32) * 32;
+    } else {
+      static constexpr const char* kEntries[3][2][2] = {
+          {
+              {"mlx_node_add_bias_layernorm_cuda<nv_bfloat16,false,false>",
+               "mlx_node_add_bias_layernorm_cuda<nv_bfloat16,false,true>"},
+              {"mlx_node_add_bias_layernorm_cuda<nv_bfloat16,true,false>",
+               "mlx_node_add_bias_layernorm_cuda<nv_bfloat16,true,true>"},
+          },
+          {
+              {"mlx_node_add_bias_layernorm_cuda<__half,false,false>",
+               "mlx_node_add_bias_layernorm_cuda<__half,false,true>"},
+              {"mlx_node_add_bias_layernorm_cuda<__half,true,false>",
+               "mlx_node_add_bias_layernorm_cuda<__half,true,true>"},
+          },
+          {
+              {"mlx_node_add_bias_layernorm_cuda<float,false,false>",
+               "mlx_node_add_bias_layernorm_cuda<float,false,true>"},
+              {"mlx_node_add_bias_layernorm_cuda<float,true,false>",
+               "mlx_node_add_bias_layernorm_cuda<float,true,true>"},
+          },
+      };
+      entry = kEntries[audio_dtype_index(dt)][has_bias_ ? 1 : 0][has_ln_bias_ ? 1 : 0];
+      constexpr int n_reads = 4;
+      lsize = ((axis + n_reads - 1) / n_reads + 31) / 32 * 32;
+    }
+
+    auto kernel = cu::jit_kernel(encoder.device(), audio_fused_ops_cuda_source, entry);
     cu::KernelArgs args;
     args.append(x);
     if (has_bias_) {
@@ -1058,8 +1586,6 @@ class FusedAddBiasLayerNormCuda final : public mlx::core::Primitive {
     args.append<int32_t>(rows);
     args.append<int32_t>(axis);
 
-    constexpr int n_reads = 4;
-    const int lsize = ((axis + n_reads - 1) / n_reads + 31) / 32 * 32;
     encoder.add_kernel_node_raw(
         kernel, dim3(static_cast<uint32_t>(rows), 1, 1),
         dim3(static_cast<uint32_t>(lsize), 1, 1), {}, 0, args.args());
@@ -1244,7 +1770,8 @@ std::optional<mlx::core::array> fused_gate_binary_cuda(
     const mlx::core::array& gate,
     const mlx::core::array& value,
     bool is_swiglu) {
-  if (mlx::core::default_device() == mlx::core::Device::gpu &&
+  if (!mlx::core::detail::in_grad_tracing() &&
+      mlx::core::default_device() == mlx::core::Device::gpu &&
       gate.shape() == value.shape() && gate.dtype() == value.dtype() &&
       (gate.dtype() == mlx::core::bfloat16 ||
        gate.dtype() == mlx::core::float16 ||
@@ -1369,7 +1896,7 @@ add_bias_residual_snake_beta_cuda(
     const mlx::core::array& alpha,
     const mlx::core::array& inv_beta) {
   using namespace mlx::core;
-  if (default_device() != Device::gpu) {
+  if (detail::in_grad_tracing() || default_device() != Device::gpu) {
     return std::nullopt;
   }
   const auto dt = x.dtype();
@@ -1415,9 +1942,68 @@ add_bias_residual_snake_beta_cuda(
       {x.shape(), x.shape()},
       {dt, dt},
       std::make_shared<AddBiasResidualSnakeBetaCuda>(
-          default_stream(Device::gpu), has_bias),
+          default_stream(Device::gpu), has_bias, /*write_h_out=*/true),
       std::move(ins));
   return std::make_pair(std::move(outs[0]), std::move(outs[1]));
+}
+
+std::optional<mlx::core::array>
+add_bias_residual_snake_beta_only_cuda(
+    const mlx::core::array& x,
+    const mlx::core::array* bias_opt,
+    const mlx::core::array& residual,
+    const mlx::core::array& alpha,
+    const mlx::core::array& inv_beta) {
+  using namespace mlx::core;
+  if (detail::in_grad_tracing() || default_device() != Device::gpu) {
+    return std::nullopt;
+  }
+  const auto dt = x.dtype();
+  if (!is_supported_audio_float_dtype(dt) || x.ndim() < 1 || x.size() == 0 ||
+      residual.shape() != x.shape() || residual.dtype() != dt) {
+    return std::nullopt;
+  }
+  const int64_t ch64 = x.shape(-1);
+  if (ch64 < 1 ||
+      ch64 > static_cast<int64_t>(std::numeric_limits<int32_t>::max()) ||
+      alpha.size() != static_cast<size_t>(ch64) ||
+      inv_beta.size() != static_cast<size_t>(ch64)) {
+    return std::nullopt;
+  }
+  const bool has_bias = bias_opt != nullptr;
+  if (has_bias &&
+      (bias_opt->size() != static_cast<size_t>(ch64) ||
+       bias_opt->dtype() != dt)) {
+    return std::nullopt;
+  }
+  const uint64_t rows64 = x.size() / static_cast<size_t>(ch64);
+  if (rows64 < 1 ||
+      rows64 > static_cast<uint64_t>(std::numeric_limits<int32_t>::max())) {
+    return std::nullopt;
+  }
+  array a_in = alpha;
+  array ib_in = inv_beta;
+  if (!(alpha.dtype() == inv_beta.dtype() &&
+        is_supported_audio_float_dtype(alpha.dtype()))) {
+    if (a_in.dtype() != float32) a_in = astype(a_in, float32);
+    if (ib_in.dtype() != float32) ib_in = astype(ib_in, float32);
+  }
+  std::vector<array> ins;
+  ins.reserve(has_bias ? 5u : 4u);
+  ins.push_back(x);
+  if (has_bias) {
+    ins.push_back(*bias_opt);
+  }
+  ins.push_back(residual);
+  ins.push_back(std::move(a_in));
+  ins.push_back(std::move(ib_in));
+  auto outs = array::make_arrays(
+      {x.shape()},
+      {dt},
+      std::make_shared<AddBiasResidualSnakeBetaCuda>(
+          default_stream(Device::gpu), has_bias, /*write_h_out=*/false),
+      std::move(ins));
+  return std::move(outs[0]);
 }
 
 std::optional<std::pair<mlx::core::array, mlx::core::array>>
@@ -1536,6 +2122,92 @@ causal_transpose_overlap_add_cuda(
   return std::make_pair(std::move(outs[0]), std::move(outs[1]));
 }
 
+std::optional<std::vector<mlx::core::array>>
+causal_transpose_overlap_add_snake_cuda(
+    const mlx::core::array& y,
+    const mlx::core::array* tail_opt,
+    const mlx::core::array* bias_opt,
+    const mlx::core::array& alpha,
+    const mlx::core::array& inv_alpha,
+    bool write_raw_emit) {
+  using namespace mlx::core;
+  if (detail::in_grad_tracing() || default_device() != Device::gpu) {
+    return std::nullopt;
+  }
+  const auto dt = y.dtype();
+  if (!is_supported_audio_float_dtype(dt) || y.ndim() != 5 || y.shape(2) != 2) {
+    return std::nullopt;
+  }
+  const int64_t B = y.shape(0);
+  const int64_t F = y.shape(1);
+  const int64_t S = y.shape(3);
+  const int64_t O = y.shape(4);
+  if (B < 1 || F < 1 || S < 1 || O < 1 ||
+      B > static_cast<int64_t>(std::numeric_limits<int32_t>::max()) ||
+      F > static_cast<int64_t>(std::numeric_limits<int32_t>::max()) ||
+      S > 65535 ||
+      O > static_cast<int64_t>(std::numeric_limits<int32_t>::max()) ||
+      F * S > static_cast<int64_t>(std::numeric_limits<int32_t>::max()) ||
+      alpha.size() != static_cast<size_t>(O) ||
+      inv_alpha.size() != static_cast<size_t>(O)) {
+    return std::nullopt;
+  }
+  const bool has_tail = tail_opt != nullptr;
+  const bool has_bias = bias_opt != nullptr;
+  if (has_tail) {
+    if (tail_opt->ndim() != 3 || tail_opt->shape(0) != B ||
+        tail_opt->shape(1) != S || tail_opt->shape(2) != O ||
+        tail_opt->dtype() != dt) {
+      return std::nullopt;
+    }
+  }
+  if (has_bias) {
+    if (bias_opt->ndim() != 1 || bias_opt->shape(0) != O ||
+        bias_opt->dtype() != dt) {
+      return std::nullopt;
+    }
+  }
+  array a_in = alpha;
+  array ib_in = inv_alpha;
+  if (!(alpha.dtype() == inv_alpha.dtype() &&
+        is_supported_audio_float_dtype(alpha.dtype()))) {
+    if (a_in.dtype() != float32) a_in = astype(a_in, float32);
+    if (ib_in.dtype() != float32) ib_in = astype(ib_in, float32);
+  }
+  std::vector<array> ins;
+  ins.reserve(3u + (has_tail ? 1u : 0u) + (has_bias ? 1u : 0u));
+  ins.push_back(y);
+  ins.push_back(std::move(a_in));
+  ins.push_back(std::move(ib_in));
+  if (has_tail) {
+    ins.push_back(*tail_opt);
+  }
+  if (has_bias) {
+    ins.push_back(*bias_opt);
+  }
+  Shape emit_shape{
+      static_cast<ShapeElem>(B), static_cast<ShapeElem>(F * S),
+      static_cast<ShapeElem>(O)};
+  Shape tail_shape{
+      static_cast<ShapeElem>(B), static_cast<ShapeElem>(S),
+      static_cast<ShapeElem>(O)};
+  std::vector<Shape> out_shapes;
+  std::vector<Dtype> out_dtypes;
+  if (write_raw_emit) {
+    out_shapes = {emit_shape, emit_shape, tail_shape};
+    out_dtypes = {dt, dt, dt};
+  } else {
+    out_shapes = {emit_shape, tail_shape};
+    out_dtypes = {dt, dt};
+  }
+  return array::make_arrays(
+      std::move(out_shapes),
+      std::move(out_dtypes),
+      std::make_shared<CausalTransposeOverlapAddSnakeCuda>(
+          default_stream(Device::gpu), has_tail, has_bias, write_raw_emit),
+      std::move(ins));
+}
+
 std::optional<std::pair<mlx::core::array, mlx::core::array>>
 fused_add_bias_layernorm_cuda(
     const mlx::core::array& x,
@@ -1547,7 +2219,7 @@ fused_add_bias_layernorm_cuda(
     int rows,
     int axis) {
   using namespace mlx::core;
-  if (default_device() != Device::gpu) {
+  if (detail::in_grad_tracing() || default_device() != Device::gpu) {
     return std::nullopt;
   }
   const auto dt = x.dtype();
@@ -1923,6 +2595,16 @@ add_bias_residual_snake_beta_cuda(
   return std::nullopt;
 }
 
+std::optional<mlx::core::array>
+add_bias_residual_snake_beta_only_cuda(
+    const mlx::core::array&,
+    const mlx::core::array*,
+    const mlx::core::array&,
+    const mlx::core::array&,
+    const mlx::core::array&) {
+  return std::nullopt;
+}
+
 std::optional<std::pair<mlx::core::array, mlx::core::array>>
 causal_im2col_cuda(
     const mlx::core::array&,
@@ -1937,6 +2619,17 @@ causal_transpose_overlap_add_cuda(
     const mlx::core::array&,
     const mlx::core::array*,
     const mlx::core::array*) {
+  return std::nullopt;
+}
+
+std::optional<std::vector<mlx::core::array>>
+causal_transpose_overlap_add_snake_cuda(
+    const mlx::core::array&,
+    const mlx::core::array*,
+    const mlx::core::array*,
+    const mlx::core::array&,
+    const mlx::core::array&,
+    bool) {
   return std::nullopt;
 }
 
@@ -2217,6 +2910,134 @@ extern "C" bool mlx_vision_qkv_rope_split_cuda(
   (void)num_heads;
   (void)head_dim;
   (void)batch_segments;
+  return false;
+#endif
+}
+
+// Fused streaming CausalDepthwiseConv1d (groups == C, dilation == 1, 2 <= K <= 16)
+// + optional bias + next_history update on CUDA in a single kernel launch.
+// Inputs:
+//   x:        [B, T, C] (F32/BF16/FP16)
+//   history:  optional [B, K-1, C] (same dtype; nullptr treated as zeros)
+//   weight:   [C, K] or [C, K, 1] (same dtype)
+//   bias_opt: optional [C] (same dtype)
+// Outputs:
+//   out:          [B, T, C]
+//   next_history: [B, K-1, C]
+extern "C" bool mlx_causal_depthwise_conv1d_cuda(
+    mlx_array* x_handle,
+    mlx_array* history_handle,
+    mlx_array* weight_handle,
+    mlx_array* bias_opt_handle,
+    mlx_array** out,
+    mlx_array** next_history) {
+  if (out) *out = nullptr;
+  if (next_history) *next_history = nullptr;
+#ifdef MLX_NODE_CUDA_ENABLED
+  try {
+    using namespace mlx::core;
+    if (!x_handle || !weight_handle || !out || !next_history ||
+        detail::in_grad_tracing() || default_device() != Device::gpu) {
+      return false;
+    }
+    const auto& x = *reinterpret_cast<const array*>(x_handle);
+    const auto* history =
+        history_handle ? reinterpret_cast<const array*>(history_handle) : nullptr;
+    const auto& weight = *reinterpret_cast<const array*>(weight_handle);
+    const auto* bias =
+        bias_opt_handle ? reinterpret_cast<const array*>(bias_opt_handle) : nullptr;
+    const auto dt = x.dtype();
+    if (!is_supported_audio_float_dtype(dt) || x.ndim() != 3 ||
+        weight.dtype() != dt) {
+      return false;
+    }
+    const int64_t B = x.shape(0);
+    const int64_t T_len = x.shape(1);
+    const int64_t C = x.shape(2);
+    if (B < 1 || B > 65535 || T_len < 1 ||
+        T_len > static_cast<int64_t>(std::numeric_limits<int32_t>::max()) - 16 ||
+        C < 1 || C > static_cast<int64_t>(std::numeric_limits<int32_t>::max())) {
+      return false;
+    }
+    int64_t K = 0;
+    if (weight.ndim() == 2 && weight.shape(0) == C) {
+      K = weight.shape(1);
+    } else if (weight.ndim() == 3 && weight.shape(0) == C && weight.shape(2) == 1) {
+      K = weight.shape(1);
+    } else {
+      return false;
+    }
+    if (K < 2 || K > 16) {
+      return false;
+    }
+    const int64_t H = K - 1;
+    const bool has_history = history != nullptr;
+    const bool has_bias = bias != nullptr;
+    if (has_history) {
+      if (history->ndim() != 3 || history->shape(0) != B ||
+          history->shape(1) != H || history->shape(2) != C ||
+          history->dtype() != dt) {
+        return false;
+      }
+    }
+    if (has_bias) {
+      if (bias->ndim() != 1 || bias->shape(0) != C || bias->dtype() != dt) {
+        return false;
+      }
+    }
+
+    std::vector<array> ins;
+    ins.reserve(2u + (has_history ? 1u : 0u) + (has_bias ? 1u : 0u));
+    ins.push_back(x);
+    ins.push_back(weight);
+    if (has_history) {
+      ins.push_back(*history);
+    }
+    if (has_bias) {
+      ins.push_back(*bias);
+    }
+    auto outs = array::make_arrays(
+        {x.shape(),
+         Shape{static_cast<ShapeElem>(B), static_cast<ShapeElem>(H),
+               static_cast<ShapeElem>(C)}},
+        {dt, dt},
+        std::make_shared<CausalDepthwiseConv1dCuda>(
+            default_stream(Device::gpu),
+            has_history,
+            has_bias,
+            static_cast<int32_t>(K)),
+        std::move(ins));
+    *out = reinterpret_cast<mlx_array*>(new array(std::move(outs[0])));
+    *next_history = reinterpret_cast<mlx_array*>(new array(std::move(outs[1])));
+    return true;
+  } catch (const std::exception& e) {
+    if (out && *out) {
+      delete reinterpret_cast<mlx::core::array*>(*out);
+      *out = nullptr;
+    }
+    if (next_history && *next_history) {
+      delete reinterpret_cast<mlx::core::array*>(*next_history);
+      *next_history = nullptr;
+    }
+    std::fprintf(stderr, "mlx_causal_depthwise_conv1d_cuda: %s\n", e.what());
+    return false;
+  } catch (...) {
+    if (out && *out) {
+      delete reinterpret_cast<mlx::core::array*>(*out);
+      *out = nullptr;
+    }
+    if (next_history && *next_history) {
+      delete reinterpret_cast<mlx::core::array*>(*next_history);
+      *next_history = nullptr;
+    }
+    std::fprintf(stderr, "mlx_causal_depthwise_conv1d_cuda: unknown exception\n");
+    return false;
+  }
+#else
+  (void)x_handle;
+  (void)history_handle;
+  (void)weight_handle;
+  (void)bias_opt_handle;
   return false;
 #endif
 }

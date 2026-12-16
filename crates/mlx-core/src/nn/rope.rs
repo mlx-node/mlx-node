@@ -1,6 +1,7 @@
 use std::sync::Arc;
 
 use crate::array::{DType, MxArray};
+use crate::nn::RMSNorm;
 use mlx_sys as sys;
 use napi::bindgen_prelude::*;
 
@@ -274,6 +275,70 @@ impl RoPE {
             )
         };
         MxArray::from_handle(handle, "rope_with_offsets")
+    }
+
+    /// Fused per-head optional RMSNorm + RoPE + `[B, T, H, D] -> [B, H, T, D]`
+    /// transpose for `(q, k)` in a single GPU dispatch (`mlx_qk_norm_rope_ext`,
+    /// supporting both Metal and CUDA GPUs).
+    ///
+    /// Supports both split-half (`traditional = false`) and interleaved
+    /// (`traditional = true`) pairing, and skips RMSNorm when both `q_norm` and
+    /// `k_norm` are `None`. Returns `Ok(None)` when no GPU backend is available,
+    /// custom frequency tables are configured, norm specs disagree, or inputs
+    /// miss the kernel contract so callers fall back cleanly to the unfused MLX
+    /// chain.
+    pub fn fused_qk_norm_rope(
+        &self,
+        q: &MxArray,
+        k: &MxArray,
+        q_norm: Option<&RMSNorm>,
+        k_norm: Option<&RMSNorm>,
+        offsets: &MxArray,
+    ) -> Result<Option<(MxArray, MxArray)>> {
+        if self.has_custom_freqs() {
+            return Ok(None);
+        }
+        let (wq_ptr, wk_ptr, eps, apply_norm) = match (q_norm, k_norm) {
+            (Some(qn), Some(kn)) => {
+                if qn.eps_f32() != kn.eps_f32() {
+                    return Ok(None);
+                }
+                (
+                    qn.weight_ref().as_raw_ptr(),
+                    kn.weight_ref().as_raw_ptr(),
+                    qn.eps_f32(),
+                    true,
+                )
+            }
+            (None, None) => (std::ptr::null_mut(), std::ptr::null_mut(), 0.0f32, false),
+            _ => return Ok(None),
+        };
+        let mut out_q = std::ptr::null_mut();
+        let mut out_k = std::ptr::null_mut();
+        let ok = unsafe {
+            sys::mlx_qk_norm_rope_ext(
+                q.as_raw_ptr(),
+                k.as_raw_ptr(),
+                wq_ptr,
+                wk_ptr,
+                offsets.as_raw_ptr(),
+                eps,
+                self.base,
+                self.scale,
+                self.dims,
+                self.traditional,
+                apply_norm,
+                &mut out_q,
+                &mut out_k,
+            )
+        };
+        if !ok || out_q.is_null() || out_k.is_null() {
+            return Ok(None);
+        }
+        Ok(Some((
+            MxArray::from_handle(out_q, "qk_norm_rope_ext:q")?,
+            MxArray::from_handle(out_k, "qk_norm_rope_ext:k")?,
+        )))
     }
 }
 

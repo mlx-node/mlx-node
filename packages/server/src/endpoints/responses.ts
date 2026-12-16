@@ -24,6 +24,7 @@ import {
 } from '@mlx-node/lm/chat-session';
 import { ToolCallTagBuffer } from '@mlx-node/lm/tool-call-buffer';
 
+import { validateRequestAudio } from '../audio-preflight.js';
 import { resetPreservingNativeCacheForWarmReuse } from '../chat-session-warm-reuse.js';
 import {
   sendBadRequest,
@@ -1178,8 +1179,14 @@ async function runSessionNonStreaming(
     const last = newInputMessages[0]!;
     if (last.role === 'user') {
       const initialTurns = session.turns;
-      const images = last.images ?? undefined;
-      const result = await session.send(last.content, images ? { images, config, signal } : { config, signal });
+      const images = last.images && last.images.length > 0 ? last.images : undefined;
+      const audio = last.audio && last.audio.length > 0 ? last.audio : undefined;
+      const result = await session.send(last.content, {
+        ...(images ? { images } : {}),
+        ...(audio ? { audio } : {}),
+        config,
+        signal,
+      });
       return { result, committed: session.turns > initialTurns };
     }
     if (last.role === 'tool') {
@@ -1296,12 +1303,15 @@ async function runSessionStreaming(
         session.preflightPendingContextCapacity(last, config),
       );
       const initialTurns = session.turns;
-      const images = last.images ?? undefined;
+      const images = last.images && last.images.length > 0 ? last.images : undefined;
+      const audio = last.audio && last.audio.length > 0 ? last.audio : undefined;
       return {
-        stream: session.sendStream(
-          last.content,
-          images ? { images, config: constrainedConfig, signal } : { config: constrainedConfig, signal },
-        ),
+        stream: session.sendStream(last.content, {
+          ...(images ? { images } : {}),
+          ...(audio ? { audio } : {}),
+          config: constrainedConfig,
+          signal,
+        }),
         wasCommitted: () => session.turns > initialTurns,
       };
     }
@@ -2286,6 +2296,11 @@ export async function handleCreateResponse(
       sendBadRequest(res, `Could not process image: the model "${body.model}" does not take images.`, 'input');
       return;
     }
+    const hasAudio = messages.some((message) => (message.audio?.length ?? 0) > 0);
+    if (hasAudio && leaseModel.supportsAudio?.() !== true) {
+      sendBadRequest(res, `Could not process audio: the model "${body.model}" does not take audio.`, 'input');
+      return;
+    }
     // Only preflight-validate newly submitted images in this request. Images
     // reconstructed from `priorMessages` (stored `ResponseStore` history) were
     // already validated when originally accepted — re-decoding them on every
@@ -2300,6 +2315,15 @@ export async function handleCreateResponse(
           return;
         }
         sendBadRequest(res, 'Could not process image', 'input');
+        return;
+      }
+    }
+    const hasNewAudio = newInputMessages.some((message) => (message.audio?.length ?? 0) > 0);
+    if (hasNewAudio) {
+      try {
+        validateRequestAudio(newInputMessages, messages);
+      } catch (err) {
+        sendBadRequest(res, err instanceof Error ? err.message : 'Could not process audio', 'input');
         return;
       }
     }

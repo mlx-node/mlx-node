@@ -818,3 +818,105 @@ describe('mlx convert Unsloth MXFP messaging', () => {
     );
   });
 });
+
+describe('mlx convert Fish Audio validation and auto-detection', () => {
+  it.each([
+    ['fish_qwen3_omni', { model_type: 'fish_qwen3_omni' }],
+    ['fish_atd', { model_type: 'fish_atd' }],
+    ['fish_atd', { architectures: ['FishAtdForConditionalGeneration'] }],
+    ['fish_omni', { model_type: 'fish_omni' }],
+    ['fish_omni', { architectures: ['FishOmniModel'] }],
+  ])('auto-detects %s from config.json and forwards it to convertModel', async (expectedType, config) => {
+    vi.spyOn(console, 'log').mockImplementation(() => {});
+    vi.spyOn(console, 'error').mockImplementation(() => {});
+    const inputDir = mkdtempSync(join(tmpdir(), 'mlx-convert-fish-in-'));
+    writeFileSync(join(inputDir, 'config.json'), JSON.stringify(config));
+
+    await runConvert(['--input', inputDir, '--output', join(tmp, 'out')]);
+
+    expect(vi.mocked(convertModel)).toHaveBeenCalledWith(expect.objectContaining({ modelType: expectedType }));
+    rmSync(inputDir, { recursive: true, force: true });
+  });
+
+  it.each([
+    ['nvfp4 mode', ['--quantize', '--q-mode', 'nvfp4']],
+    ['sym8 mode', ['--quantize', '--q-mode', 'sym8']],
+    ['a quant recipe', ['--quantize', '--q-recipe', 'qwen3_5']],
+  ])('rejects fish_qwen3_omni quantization with %s upfront', async (_label, quantArgs) => {
+    const errSpy = vi.spyOn(console, 'error').mockImplementation(() => {});
+    vi.spyOn(console, 'log').mockImplementation(() => {});
+    const exitSpy = vi.spyOn(process, 'exit').mockImplementation(((code?: number) => {
+      throw new Error(`process.exit(${code})`);
+    }) as never);
+    writeFileSync(join(tmp, 'config.json'), JSON.stringify({ model_type: 'fish_qwen3_omni' }));
+
+    await expect(runConvert(['--input', tmp, '--output', join(tmp, 'out'), ...quantArgs])).rejects.toThrow(
+      'process.exit(1)',
+    );
+
+    const errors = errSpy.mock.calls.map((call) => String(call[0])).join('\n');
+    expect(errors).toContain('Fish S2-Pro packed conversion supports uniform affine, mxfp4, or mxfp8 quantization');
+    expect(exitSpy).toHaveBeenCalledWith(1);
+    expect(convertModel).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    ['affine', ['--quantize', '--q-bits', '4']],
+    ['mxfp4', ['--quantize', '--q-mode', 'mxfp4']],
+    ['mxfp8', ['--quantize', '--q-mode', 'mxfp8']],
+  ])('allows fish_qwen3_omni uniform %s quantization', async (_mode, quantArgs) => {
+    vi.spyOn(console, 'log').mockImplementation(() => {});
+    vi.spyOn(console, 'error').mockImplementation(() => {});
+    writeFileSync(join(tmp, 'config.json'), JSON.stringify({ model_type: 'fish_qwen3_omni' }));
+
+    await runConvert(['--input', tmp, '--output', join(tmp, 'out'), ...quantArgs]);
+
+    expect(vi.mocked(convertModel)).toHaveBeenCalledWith(
+      expect.objectContaining({ modelType: 'fish_qwen3_omni', quantize: true }),
+    );
+  });
+
+  it('allows fish_omni mixed-precision recipes (unsloth --q-mxfp, nvfp4_mxfp8, nvidia)', async () => {
+    vi.spyOn(console, 'log').mockImplementation(() => {});
+    vi.spyOn(console, 'error').mockImplementation(() => {});
+    vi.spyOn(console, 'warn').mockImplementation(() => {});
+    writeFileSync(join(tmp, 'config.json'), JSON.stringify({ model_type: 'fish_omni' }));
+
+    await runConvert([
+      '--input',
+      tmp,
+      '--output',
+      join(tmp, 'out-unsloth'),
+      '--quantize',
+      '--q-recipe',
+      'unsloth',
+      '--q-mxfp',
+    ]);
+    await runConvert([
+      '--input',
+      tmp,
+      '--output',
+      join(tmp, 'out-nvfp4'),
+      '--quantize',
+      '--q-mode',
+      'nvfp4',
+      '--q-recipe',
+      'nvfp4_mxfp8',
+    ]);
+    await runConvert(['--input', tmp, '--output', join(tmp, 'out-nvidia'), '--quantize', '--q-recipe', 'nvidia']);
+
+    expect(vi.mocked(convertModel)).toHaveBeenCalledTimes(3);
+    expect(vi.mocked(convertModel)).toHaveBeenNthCalledWith(
+      1,
+      expect.objectContaining({ modelType: 'fish_omni', quantRecipe: 'unsloth', quantMxfp: true }),
+    );
+    expect(vi.mocked(convertModel)).toHaveBeenNthCalledWith(
+      2,
+      expect.objectContaining({ modelType: 'fish_omni', quantMode: 'nvfp4', quantRecipe: 'nvfp4_mxfp8' }),
+    );
+    expect(vi.mocked(convertModel)).toHaveBeenNthCalledWith(
+      3,
+      expect.objectContaining({ modelType: 'fish_omni', quantRecipe: 'nvidia' }),
+    );
+  });
+});

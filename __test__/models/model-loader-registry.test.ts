@@ -5,6 +5,7 @@ import { join } from 'node:path';
 import {
   CHAT_FAMILY_IDS,
   detectModelType,
+  FishOmniModel,
   Gemma4Model,
   HyV4FlashModel,
   Inkling2Model,
@@ -39,6 +40,7 @@ const RAW_MODEL_TYPE_ALIASES = {
   lfm2_moe: ['lfm2_moe'],
   nemotron_h: ['nemotron_h'],
   k2_horizon: ['k2_horizon'],
+  fish_omni: ['fish_omni'],
   internvl_chat: ['internvl_chat'],
   'qianfan-ocr': ['qianfan-ocr'],
 } as const satisfies Record<ModelType, readonly string[]>;
@@ -410,5 +412,40 @@ describe('declarative model loader registry', () => {
       await writeConfig({ architectures: [arch] });
       await expect(detectModelType(tempDir)).resolves.toBe('qwen4_exp');
     }
+  });
+
+  it('detects FishOmniModel Thinker checkpoints and loads through FishOmniModel wrapper', async () => {
+    await writeConfig({ architectures: ['FishOmniModel'] });
+    await expect(detectModelType(tempDir)).resolves.toBe('fish_omni');
+
+    await writeConfig({ model_type: null, architectures: ['FishOmniModel'] });
+    await expect(detectModelType(tempDir)).resolves.toBe('fish_omni');
+
+    await writeConfig({ model_type: 'fish_omni', audio_decoder_config: null, architectures: ['FishOmniModel'] });
+    await expect(detectModelType(tempDir)).resolves.toBe('fish_omni');
+
+    const loadedModel = { model: 'fish_omni' };
+    const loadSpy = vi.spyOn(FishOmniModel, 'load').mockResolvedValue(loadedModel as never);
+    await expect(loadModel(tempDir)).resolves.toBe(loadedModel);
+    expect(loadSpy).toHaveBeenCalledWith(tempDir);
+  });
+
+  it('rejects Drama 3 fish_omni checkpoints that define a non-null audio_decoder_config', async () => {
+    await writeConfig({
+      model_type: 'fish_omni',
+      architectures: ['FishOmniModel'],
+      audio_decoder_config: {},
+    });
+    await expect(detectModelType(tempDir)).rejects.toThrow(
+      `Unsupported model_type "fish_omni" in ${tempDir}/config.json`,
+    );
+
+    await writeConfig({
+      model_type: 'fish_omni',
+      audio_decoder_config: { hidden_size: 1024 },
+    });
+    await expect(detectModelType(tempDir)).rejects.toThrow(
+      `Unsupported model_type "fish_omni" in ${tempDir}/config.json`,
+    );
   });
 });

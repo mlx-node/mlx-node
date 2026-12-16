@@ -1,5 +1,6 @@
 /**
- * Speech recognition (Qwen3-ASR, Cohere-ASR v2) and low-latency Core Audio capture on Apple Silicon.
+ * Speech recognition (Qwen3-ASR, Cohere-ASR v2), streaming turn detection (Fish Audio ATD),
+ * and low-latency Core Audio capture on Apple Silicon.
  */
 import { readFile } from 'node:fs/promises';
 import { join } from 'node:path';
@@ -7,6 +8,8 @@ import { join } from 'node:path';
 import {
   CohereAsrV2Model,
   CohereAsrV2Task,
+  FishAtdModel,
+  FishAtdSession,
   Qwen3AsrCapture,
   Qwen3AsrCaptureSource,
   Qwen3AsrModel,
@@ -18,6 +21,8 @@ import {
   type CohereAsrV2Result,
   type CohereAsrV2TranscribeOptions,
   type CohereAsrV2WordTimestamp,
+  type FishAtdChunkResult,
+  type FishAtdSessionOptions,
   type Qwen3AsrAudioDevice,
   type Qwen3AsrCaptureOptions,
   type Qwen3AsrCaptureStats,
@@ -32,11 +37,20 @@ import { loadQwen3AsrModel } from './qwen3.js';
 import type { AsrModel } from './types.js';
 
 export { asrFamilies, COHERE_ASR_V2_LANGUAGES, inspectAsrConfig } from './catalog.js';
+export {
+  loadFishAtdModel,
+  parseFishAtdMetadata,
+  type FishAtdMetadata,
+  type FishAtdModelInstance,
+  type FishAtdSessionInstance,
+} from './fish-atd.js';
 export type * from './types.js';
 
 export {
   CohereAsrV2Model,
   CohereAsrV2Task,
+  FishAtdModel,
+  FishAtdSession,
   Qwen3AsrCapture,
   Qwen3AsrCaptureSource,
   Qwen3AsrModel,
@@ -48,6 +62,8 @@ export {
   type CohereAsrV2Result,
   type CohereAsrV2TranscribeOptions,
   type CohereAsrV2WordTimestamp,
+  type FishAtdChunkResult,
+  type FishAtdSessionOptions,
   type Qwen3AsrAudioDevice,
   type Qwen3AsrCaptureOptions,
   type Qwen3AsrCaptureStats,

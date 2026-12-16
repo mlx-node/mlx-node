@@ -151,6 +151,13 @@ unsafe extern "C-unwind" {
     pub fn mlx_array_sub_scalar(handle: *mut mlx_array, value: f64) -> *mut mlx_array;
     pub fn mlx_array_div_scalar(handle: *mut mlx_array, value: f64) -> *mut mlx_array;
     pub fn mlx_array_matmul(lhs: *mut mlx_array, rhs: *mut mlx_array) -> *mut mlx_array;
+    pub fn mlx_array_addmm(
+        c: *mut mlx_array,
+        a: *mut mlx_array,
+        b: *mut mlx_array,
+        alpha: f32,
+        beta: f32,
+    ) -> *mut mlx_array;
 
     // Shape-independent activation fusion; projection formats remain independent.
     pub fn mlx_swiglu_compiled(gate: *mut mlx_array, up: *mut mlx_array) -> *mut mlx_array;
@@ -404,6 +411,23 @@ unsafe extern "C-unwind" {
         top_p: f32,
         rep_penalty: f32,
     ) -> *mut mlx_array;
+    /// Single-dispatch Fish S2-Pro sampler with optional inline RAS fallback on
+    /// Metal (`V <= 4100`). Returns `false` on non-Metal or contract miss so
+    /// callers fall back to the pure-MLX implementation.
+    pub fn mlx_sample_fish_logits(
+        logits: *mut mlx_array,
+        u_normal: f32,
+        temperature: f32,
+        top_p: f32,
+        top_k: i32,
+        ras_window: *mut mlx_array,
+        use_ras: bool,
+        u_high: f32,
+        high_temp: f32,
+        high_top_p: f32,
+        eos_index: i32,
+        out_token: *mut *mut mlx_array,
+    ) -> bool;
     /// macOS shared-memory draft sampling; both functions validate rank/dtype
     /// and wait for completion before reading. No pointer escapes the call.
     pub fn mlx_array_positive_probability_mass(handle: *mut mlx_array, out: *mut f64) -> bool;
@@ -477,6 +501,7 @@ unsafe extern "C-unwind" {
     ) -> *mut mlx_array;
 
     // Gradient computation (callback-based - this is the MLX-native approach)
+    pub fn mlx_in_grad_tracing() -> bool;
     pub fn mlx_value_and_gradients(
         loss_fn: LossFunctionPtr,
         context: *mut std::os::raw::c_void,
@@ -644,6 +669,13 @@ unsafe extern "C-unwind" {
     pub fn mlx_geglu(gate: *mut mlx_array, up: *mut mlx_array) -> *mut mlx_array;
     // Compiled logit softcap: tanh(x / softcap) * softcap (fused kernel)
     pub fn mlx_logit_softcap(x: *mut mlx_array, softcap: *mut mlx_array) -> *mut mlx_array;
+    // Compiled log10 mel spectrogram clamp/norm + [T, M] -> [M, T] contiguous transpose
+    pub fn mlx_mel_log_norm_transpose(
+        mel: *mut mlx_array,
+        floor_val: f32,
+        offset: f32,
+        inv_scale: f32,
+    ) -> *mut mlx_array;
 
     // Fast operations (mlx::fast namespace)
     pub fn mlx_fast_rope(
@@ -715,6 +747,18 @@ unsafe extern "C-unwind" {
         keys: *mut mlx_array,
         values: *mut mlx_array,
         scale: f32,
+        mask_mode: *const std::os::raw::c_char,
+        mask: *mut mlx_array,
+        has_mask: bool,
+    ) -> *mut mlx_array;
+    /// Scaled dot-product attention with native MLX sliding window (`window_size > 0`
+    /// or `-1` for no window).
+    pub fn mlx_fast_scaled_dot_product_attention_windowed(
+        queries: *mut mlx_array,
+        keys: *mut mlx_array,
+        values: *mut mlx_array,
+        scale: f32,
+        window_size: i32,
         mask_mode: *const std::os::raw::c_char,
         mask: *mut mlx_array,
         has_mask: bool,
@@ -946,6 +990,26 @@ unsafe extern "C-unwind" {
         base: f32,
         scale: f32,
         rope_dims: i32,
+        out_q: *mut *mut mlx_array,
+        out_k: *mut *mut mlx_array,
+    ) -> bool;
+
+    /// Extended fused Q/K optional RMSNorm + partial RoPE supporting both
+    /// non-traditional (`traditional = false`) and traditional interleaved
+    /// (`traditional = true`) pairing, and optional RMSNorm bypass
+    /// (`apply_norm = false`, allowing null `wq` / `wk`).
+    pub fn mlx_qk_norm_rope_ext(
+        q: *mut mlx_array,
+        k: *mut mlx_array,
+        wq: *mut mlx_array,
+        wk: *mut mlx_array,
+        offsets: *mut mlx_array,
+        eps: f32,
+        base: f32,
+        scale: f32,
+        rope_dims: i32,
+        traditional: bool,
+        apply_norm: bool,
         out_q: *mut *mut mlx_array,
         out_k: *mut *mut mlx_array,
     ) -> bool;
@@ -4335,6 +4399,65 @@ unsafe extern "C-unwind" {
         out_k_cache: *mut *mut mlx_array,
         out_v_cache: *mut *mut mlx_array,
     ) -> bool;
+
+    /// Extended fused CUDA optional QK-Norm + split-half/traditional partial RoPE +
+    /// in-place KV cache store with separate KV write offset and RoPE offset,
+    /// BF16/F32 support, and optional BTHD memory layout for `out_q`.
+    pub fn mlx_qk_norm_rope_kv_store_ext_cuda(
+        q: *mut mlx_array,
+        k: *mut mlx_array,
+        v: *mut mlx_array,
+        q_w: *mut mlx_array,
+        k_w: *mut mlx_array,
+        k_cache: *mut mlx_array,
+        v_cache: *mut mlx_array,
+        kv_offset: i32,
+        rope_offset: i32,
+        eps: f32,
+        rope_base: f32,
+        rope_scale: f32,
+        rope_dims: i32,
+        traditional: bool,
+        apply_norm: bool,
+        q_out_bthd: bool,
+        out_q: *mut *mut mlx_array,
+        out_k_cache: *mut *mut mlx_array,
+        out_v_cache: *mut *mut mlx_array,
+    ) -> bool;
+
+    /// Fused streaming CUDA depthwise CausalConv1d (`groups == C`, `dilation == 1`,
+    /// `2 <= K <= 16`) + optional bias + next_history update in a single launch.
+    pub fn mlx_causal_depthwise_conv1d_cuda(
+        x: *mut mlx_array,
+        history: *mut mlx_array,
+        weight: *mut mlx_array,
+        bias: *mut mlx_array,
+        out: *mut *mut mlx_array,
+        next_history: *mut *mut mlx_array,
+    ) -> bool;
+
+    /// Fused overlap-add + streaming tail carry + optional bias + SnakeBeta for
+    /// CausalTransposeConv1d (`kernel == 2 * stride`).
+    pub fn mlx_causal_transpose_overlap_add_snake(
+        y: *mut mlx_array,
+        tail: *mut mlx_array,
+        bias: *mut mlx_array,
+        alpha: *mut mlx_array,
+        inv_alpha: *mut mlx_array,
+        out_emit: *mut *mut mlx_array,
+        out_snake: *mut *mut mlx_array,
+        out_tail: *mut *mut mlx_array,
+    ) -> bool;
+
+    /// Fused `snake_beta(x + (bias ? bias : 0) + residual)` returning only the
+    /// activated output (omitting the residual sum write).
+    pub fn mlx_add_bias_residual_snake_beta_only(
+        x: *mut mlx_array,
+        bias: *mut mlx_array,
+        residual: *mut mlx_array,
+        alpha: *mut mlx_array,
+        inv_beta: *mut mlx_array,
+    ) -> *mut mlx_array;
 
     /// Race-free in-place CUDA KV cache row compaction for tree acceptance (`keep <= 16`).
     pub fn mlx_kv_compact_rows_cuda(

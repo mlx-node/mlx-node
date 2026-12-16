@@ -46,6 +46,7 @@ const TABLE: Record<string, { levels: string[]; settings: Record<string, LevelSe
     },
   },
   nemotron_h: BUDGET_FAMILY,
+  fish_omni: BUDGET_FAMILY,
   deepseek_v41: BUDGET_EFFORT_FAMILY,
   hy_v4_flash: {
     levels: ['none', 'low', 'high', 'max'],
@@ -157,12 +158,7 @@ describe('thinking levels: the family table', () => {
       ]),
     ).toEqual(levelsFor('qwen4_exp'));
     expect(
-      reasoningEffortsFor('qwen4_exp', [
-        { value: 'none' },
-        { value: 'low' },
-        { value: 'high' },
-        { value: 'xhigh' },
-      ]),
+      reasoningEffortsFor('qwen4_exp', [{ value: 'none' }, { value: 'low' }, { value: 'high' }, { value: 'xhigh' }]),
     ).toEqual([
       { value: 'none', label: 'Off' },
       { value: 'low', label: 'Low' },

@@ -35,7 +35,8 @@ namespace {
 constexpr size_t kPageAlign = 16 * 1024;             // 16 KiB (Apple Silicon page size)
 constexpr size_t kBounceBytes = 4 * 1024 * 1024;     // 4 MiB aligned bounce chunk
 constexpr size_t kMaxBounceBuffers = 8;              // 32 MiB transient peak RSS
-constexpr size_t kParallelReadMinBytes = 32 * 1024 * 1024;  // 32 MiB
+constexpr size_t kParallelReadMinBytes = 8 * 1024 * 1024;    // 8 MiB
+constexpr size_t kParallelMinSliceBytes = 2 * 1024 * 1024;   // 2 MiB per worker slice
 constexpr size_t kParallelWorkers = 4;
 constexpr uint64_t kDefaultThresholdBytes = 1ULL << 20;  // 1 MiB
 
@@ -179,7 +180,7 @@ std::shared_ptr<AlignedBouncePool> acquire_bounce_pool() {
   return pool;
 }
 
-/// Dedicated worker pool for splitting single huge tensors (>= 32 MiB) across
+/// Dedicated worker pool for splitting single large tensors (>= 8 MiB) across
 /// concurrent aligned `pread` calls. Kept separate from MLX's `io::thread_pool`
 /// to prevent pool-starvation deadlock, and held via `std::weak_ptr` so worker
 /// threads exit cleanly once all readers are dropped.
@@ -473,10 +474,10 @@ class NocacheFdReader final : public mlx::core::io::Reader {
   }
 
   void read_range_parallel(char* data, size_t n, size_t offset) const {
-    // Split into roughly equal slices aligned to 4 MiB internal boundaries
-    // when possible so worker threads never overlap on the same 16 KiB pages.
+    // Split into roughly equal slices (>= 2 MiB each, 16 KiB-aligned internal
+    // boundaries) so worker threads never overlap on the same 16 KiB pages.
     const size_t raw_slice = (n + kParallelWorkers - 1) / kParallelWorkers;
-    const size_t slice_step = std::max(kBounceBytes, align_up(raw_slice, kPageAlign));
+    const size_t slice_step = std::max(kParallelMinSliceBytes, align_up(raw_slice, kPageAlign));
     std::vector<std::future<void>> futures;
     futures.reserve(kParallelWorkers);
 
@@ -674,7 +675,7 @@ bool nocache_reader_selftest_parallel_exception_drain(const char* path) noexcept
     return false;
   }
   try {
-    constexpr size_t kTestBytes = kParallelReadMinBytes;  // 32 MiB -> 4 slices (3 worker + 1 final)
+    constexpr size_t kTestBytes = kParallelReadMinBytes;  // 8 MiB -> 4 slices (3 worker + 1 final)
     // Case 1: calling-thread final slice throws immediately while all 3
     // background worker slices are still sleeping and about to write into `buf`.
     {

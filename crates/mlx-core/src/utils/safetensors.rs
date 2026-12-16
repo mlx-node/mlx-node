@@ -89,7 +89,14 @@ impl TensorInfo {
     /// Validate that offsets match expected size
     pub fn validate(&self) -> Result<()> {
         let expected_bytes = self.byte_size();
-        let actual_bytes = self.data_offsets[1] - self.data_offsets[0];
+        let actual_bytes = self.data_offsets[1]
+            .checked_sub(self.data_offsets[0])
+            .ok_or_else(|| {
+                Error::from_reason(format!(
+                    "Invalid tensor data_offsets: start {} > end {}",
+                    self.data_offsets[0], self.data_offsets[1]
+                ))
+            })?;
 
         if expected_bytes != actual_bytes {
             return Err(Error::from_reason(format!(
@@ -114,22 +121,34 @@ impl SafeTensorsFile {
     pub fn load<P: AsRef<Path>>(path: P) -> Result<Self> {
         let mut file = File::open(path.as_ref())
             .map_err(|e| Error::from_reason(format!("Failed to open file: {}", e)))?;
+        Self::load_from_file(&mut file)
+    }
+
+    /// Load SafeTensors header metadata from an already-open `File` (seeks to 0).
+    pub fn load_from_file(file: &mut File) -> Result<Self> {
+        file.seek(SeekFrom::Start(0)).map_err(|e| {
+            Error::from_reason(format!(
+                "Failed to seek to start of safetensors file: {}",
+                e
+            ))
+        })?;
 
         // Read header length (first 8 bytes, little-endian u64)
         let mut header_len_bytes = [0u8; 8];
         file.read_exact(&mut header_len_bytes)
             .map_err(|e| Error::from_reason(format!("Failed to read header length: {}", e)))?;
 
-        let header_len = u64::from_le_bytes(header_len_bytes) as usize;
+        let header_len_u64 = u64::from_le_bytes(header_len_bytes);
 
         // Validate header length (prevent absurdly large allocations)
-        if header_len > 100_000_000 {
+        if header_len_u64 > 100_000_000 {
             // 100MB max header
             return Err(Error::from_reason(format!(
                 "Invalid header length: {} bytes (too large)",
-                header_len
+                header_len_u64
             )));
         }
+        let header_len = header_len_u64 as usize;
 
         // Read header JSON
         let mut header_bytes = vec![0u8; header_len];
@@ -185,11 +204,28 @@ impl SafeTensorsFile {
     pub fn load_tensors<P: AsRef<Path>>(&self, path: P) -> Result<HashMap<String, MxArray>> {
         let mut file = File::open(path.as_ref())
             .map_err(|e| Error::from_reason(format!("Failed to open file: {}", e)))?;
+        self.load_tensors_filtered_from_file(&mut file, |_| true)
+    }
 
-        let mut result = HashMap::new();
+    /// Load only tensors whose names satisfy `keep` from an already-open `File`.
+    ///
+    /// Matching tensors are read in ascending file-offset order so I/O stays sequential.
+    pub fn load_tensors_filtered_from_file<F: Fn(&str) -> bool>(
+        &self,
+        file: &mut File,
+        keep: F,
+    ) -> Result<HashMap<String, MxArray>> {
+        let mut matching: Vec<(&String, &TensorInfo)> = self
+            .tensors
+            .iter()
+            .filter(|(name, _)| keep(name.as_str()))
+            .collect();
+        matching.sort_by_key(|(_, info)| info.data_offsets[0]);
 
-        for (name, info) in self.tensors.iter() {
-            let array = self.load_tensor(&mut file, name, info)?;
+        let mut result = HashMap::with_capacity(matching.len());
+
+        for (name, info) in matching {
+            let array = self.load_tensor(file, name, info)?;
             result.insert(name.clone(), array);
         }
 
@@ -199,8 +235,10 @@ impl SafeTensorsFile {
     /// Load a single tensor
     fn load_tensor(&self, file: &mut File, name: &str, info: &TensorInfo) -> Result<MxArray> {
         // Seek to tensor data
-        let absolute_offset = self.data_offset + info.data_offsets[0];
-        file.seek(SeekFrom::Start(absolute_offset as u64))
+        let absolute_offset = (self.data_offset as u64)
+            .checked_add(info.data_offsets[0] as u64)
+            .ok_or_else(|| Error::from_reason(format!("Offset overflow for tensor {}", name)))?;
+        file.seek(SeekFrom::Start(absolute_offset))
             .map_err(|e| Error::from_reason(format!("Failed to seek to tensor {}: {}", name, e)))?;
 
         // Read tensor data
@@ -275,46 +313,112 @@ impl SafeTensorsFile {
 
 // Helper functions for byte conversion
 
+/// Sealed marker for little-endian scalar types with no padding bytes whose
+/// in-memory representation matches SafeTensors' little-endian byte layout.
+trait LeSafeTensorScalar: Copy {}
+
+impl LeSafeTensorScalar for f32 {}
+impl LeSafeTensorScalar for i32 {}
+impl LeSafeTensorScalar for u32 {}
+impl LeSafeTensorScalar for u16 {}
+impl LeSafeTensorScalar for i8 {}
+
+#[cfg(target_endian = "little")]
+#[inline]
+fn bytes_to_le_vec<T: LeSafeTensorScalar>(bytes: &[u8]) -> Vec<T> {
+    let elem_size = std::mem::size_of::<T>();
+    let count = bytes.len() / elem_size;
+    let mut out = Vec::<T>::with_capacity(count);
+    // SAFETY: `bytes` holds at least `count * elem_size` initialized bytes,
+    // `out` has capacity `count`, and `T` is a plain little-endian scalar with
+    // no padding bytes or invalid bit patterns.
+    unsafe {
+        std::ptr::copy_nonoverlapping(
+            bytes.as_ptr(),
+            out.as_mut_ptr().cast::<u8>(),
+            count * elem_size,
+        );
+        out.set_len(count);
+    }
+    out
+}
+
+#[cfg(target_endian = "little")]
+#[inline]
+fn slice_as_le_bytes<T: LeSafeTensorScalar>(data: &[T]) -> &[u8] {
+    // SAFETY: `T` is a plain scalar with no padding bytes; on little-endian
+    // targets its in-memory bytes match SafeTensors' little-endian layout.
+    unsafe { std::slice::from_raw_parts(data.as_ptr().cast::<u8>(), std::mem::size_of_val(data)) }
+}
+
 /// Convert bytes to f32 array (little-endian)
 fn bytes_to_f32(bytes: &[u8]) -> Vec<f32> {
-    bytes
-        .as_chunks::<4>()
-        .0
-        .iter()
-        .map(|chunk| f32::from_le_bytes(*chunk))
-        .collect()
+    #[cfg(target_endian = "little")]
+    {
+        bytes_to_le_vec(bytes)
+    }
+    #[cfg(not(target_endian = "little"))]
+    {
+        bytes
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|chunk| f32::from_le_bytes(*chunk))
+            .collect()
+    }
 }
 
 /// Convert bytes to i32 array (little-endian)
 fn bytes_to_i32(bytes: &[u8]) -> Vec<i32> {
-    bytes
-        .as_chunks::<4>()
-        .0
-        .iter()
-        .map(|chunk| i32::from_le_bytes(*chunk))
-        .collect()
+    #[cfg(target_endian = "little")]
+    {
+        bytes_to_le_vec(bytes)
+    }
+    #[cfg(not(target_endian = "little"))]
+    {
+        bytes
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|chunk| i32::from_le_bytes(*chunk))
+            .collect()
+    }
 }
 
 /// Convert bytes to u32 array (little-endian)
 /// Used for packed quantized weight loading
 fn bytes_to_u32(bytes: &[u8]) -> Vec<u32> {
-    bytes
-        .as_chunks::<4>()
-        .0
-        .iter()
-        .map(|chunk| u32::from_le_bytes(*chunk))
-        .collect()
+    #[cfg(target_endian = "little")]
+    {
+        bytes_to_le_vec(bytes)
+    }
+    #[cfg(not(target_endian = "little"))]
+    {
+        bytes
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|chunk| u32::from_le_bytes(*chunk))
+            .collect()
+    }
 }
 
 /// Convert bytes to u16 array (little-endian)
 /// Used for direct bf16/f16 loading without f32 conversion
 fn bytes_to_u16(bytes: &[u8]) -> Vec<u16> {
-    bytes
-        .as_chunks::<2>()
-        .0
-        .iter()
-        .map(|chunk| u16::from_le_bytes(*chunk))
-        .collect()
+    #[cfg(target_endian = "little")]
+    {
+        bytes_to_le_vec(bytes)
+    }
+    #[cfg(not(target_endian = "little"))]
+    {
+        bytes
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|chunk| u16::from_le_bytes(*chunk))
+            .collect()
+    }
 }
 
 // ============================================================================
@@ -327,12 +431,12 @@ const MAX_SHARD_SIZE: usize = 5 << 30;
 /// Default minimum byte size at which a passthrough tensor is written by
 /// reading the source file directly instead of materializing it through MLX.
 ///
-/// Chosen safely below the smallest real Metal per-buffer cap (3.5 GiB on the
-/// memory-constrained CI runner that triggered the original OOM). A whole-tensor
-/// MLX `eval()` over a tensor at or above this size risks allocating one Metal
-/// buffer that trips `metal::malloc`. Below it, the normal `array_to_bytes`
-/// path is unchanged.
-const DEFAULT_RAW_PASSTHROUGH_THRESHOLD_BYTES: u64 = 2 << 30; // 2 GiB
+/// Set to 1 MiB so unmodified BF16/F16 passthrough tensors (such as kept-dense
+/// vision/audio encoders, MTP layers, or unquantized LM weights) stream straight
+/// from source shards without triggering MLX `eval()` + copy or risking Metal
+/// per-buffer caps on multi-gigabyte tables. Below 1 MiB, small 1-D norms/biases
+/// stay on the normal writer path to avoid per-tensor open/seek overhead.
+const DEFAULT_RAW_PASSTHROUGH_THRESHOLD_BYTES: u64 = 1 << 20; // 1 MiB
 
 /// Resolve the raw-passthrough byte threshold, honoring the
 /// `MLX_CONVERT_RAW_THRESHOLD_BYTES` override (used by tests / large-tensor
@@ -343,6 +447,59 @@ fn raw_passthrough_threshold_bytes() -> u64 {
         .ok()
         .and_then(|v| v.trim().parse::<u64>().ok())
         .unwrap_or(DEFAULT_RAW_PASSTHROUGH_THRESHOLD_BYTES)
+}
+
+/// Platform file identity used to detect concurrent atomic file replacement
+/// during lazy loading and to reject source/destination aliasing before truncation.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FileIdentity {
+    #[cfg(unix)]
+    dev: u64,
+    #[cfg(unix)]
+    ino: u64,
+    #[cfg(not(unix))]
+    canonical_path: std::path::PathBuf,
+}
+
+impl FileIdentity {
+    /// Capture file identity for `path` (following symlinks, matching `File::open` / `File::create`).
+    pub fn from_path<P: AsRef<Path>>(path: P) -> std::io::Result<Self> {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            let meta = std::fs::metadata(path.as_ref())?;
+            Ok(Self {
+                dev: meta.dev(),
+                ino: meta.ino(),
+            })
+        }
+        #[cfg(not(unix))]
+        {
+            Ok(Self {
+                canonical_path: std::fs::canonicalize(path.as_ref())?,
+            })
+        }
+    }
+
+    /// Capture file identity from an already-open `File` (via `fstat` on Unix;
+    /// falls back to canonicalizing `fallback_path` on non-Unix).
+    pub fn from_file(file: &File, fallback_path: &Path) -> std::io::Result<Self> {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            let _ = fallback_path;
+            let meta = file.metadata()?;
+            Ok(Self {
+                dev: meta.dev(),
+                ino: meta.ino(),
+            })
+        }
+        #[cfg(not(unix))]
+        {
+            let _ = file;
+            Self::from_path(fallback_path)
+        }
+    }
 }
 
 /// Where to find a dest tensor's raw bytes in a SOURCE safetensors file.
@@ -364,6 +521,10 @@ pub struct PassthroughSource {
     pub byte_len: usize,
     /// Source dtype, used as a cheap pre-read guard against the dest header.
     pub dtype: DType,
+    /// Pinned open handle to the source file, captured when recording provenance.
+    /// When `Some`, reads go directly against this file descriptor so atomic
+    /// file replacement or unlinking on disk cannot mix checkpoint versions.
+    pub file: Option<Arc<File>>,
 }
 
 /// A recorded source tensor's provenance, keyed during convert by the loaded
@@ -412,12 +573,40 @@ impl SourceProvenance {
 /// `src.byte_len == dest_len`, so a smaller entry can never be consulted.
 /// Excluding a tensor cannot produce a false passthrough: an entry that was
 /// never inserted has no pointer for a recycled address to collide with.
+///
+/// On non-Unix platforms (where [`FileIdentity`] lacks inode identity and
+/// cannot detect atomic same-path replacement or hard-link aliases), this is
+/// a no-op so callers cleanly fall back to the standard MLX writer.
 pub fn record_passthrough_sources<P: AsRef<Path>>(
     source_file: P,
     loaded: &HashMap<String, MxArray>,
     out: &mut HashMap<usize, SourceProvenance>,
 ) -> Result<()> {
     record_passthrough_sources_with(source_file, loaded, out, raw_passthrough_threshold_bytes())
+}
+
+/// Like [`record_passthrough_sources`], but verifies that the opened and pinned
+/// `File` matches `expected_identity` (captured before `load_safetensors_lazy`).
+///
+/// Returns `Err` without recording any entries if the file was atomically
+/// replaced concurrently during loading, so callers skip passthrough for that
+/// shard and let all tensors read from MLX's own handle.
+///
+/// On non-Unix platforms this is a no-op returning `Ok(())` without inserting
+/// entries so callers fall back cleanly to the standard MLX writer.
+pub fn record_passthrough_sources_verified<P: AsRef<Path>>(
+    source_file: P,
+    expected_identity: &FileIdentity,
+    loaded: &HashMap<String, MxArray>,
+    out: &mut HashMap<usize, SourceProvenance>,
+) -> Result<()> {
+    record_passthrough_sources_inner(
+        source_file.as_ref(),
+        Some(expected_identity),
+        loaded,
+        out,
+        raw_passthrough_threshold_bytes(),
+    )
 }
 
 /// [`record_passthrough_sources`] with the size gate lifted into an argument.
@@ -432,45 +621,177 @@ pub(crate) fn record_passthrough_sources_with<P: AsRef<Path>>(
     out: &mut HashMap<usize, SourceProvenance>,
     raw_threshold: u64,
 ) -> Result<()> {
-    let path = source_file.as_ref();
-    let st = SafeTensorsFile::load(path)?;
-    for (name, info) in st.tensors.iter() {
-        let Some(array) = loaded.get(name) else {
-            continue;
-        };
-        // Only bf16/f16 — see fn doc.
-        let dtype = match info.dtype {
-            SafeTensorDType::BF16 => DType::BFloat16,
-            SafeTensorDType::F16 => DType::Float16,
-            _ => continue,
-        };
-        let byte_len = info.data_offsets[1] - info.data_offsets[0];
-        // Unusable below the writer's size gate. See fn doc.
-        if (byte_len as u64) < raw_threshold {
-            continue;
-        }
-        let file_offset = (st.data_offset + info.data_offsets[0]) as u64;
-        // Weak, not a clone: see `SourceProvenance`.
-        out.insert(
-            array.as_raw_ptr() as usize,
-            SourceProvenance {
-                alive: Arc::downgrade(&array.handle),
-                source: PassthroughSource {
-                    file_path: path.to_path_buf(),
-                    file_offset,
-                    byte_len,
-                    dtype,
-                },
-            },
-        );
-    }
-    Ok(())
+    record_passthrough_sources_inner(source_file.as_ref(), None, loaded, out, raw_threshold)
 }
 
-/// Read a passthrough tensor's raw bytes straight from the source file via FFI,
-/// constructing no MLX array (so no Metal per-buffer cap applies). The host
-/// `Vec` is sized to the tensor; host RAM has no per-buffer cap.
+fn record_passthrough_sources_inner(
+    path: &Path,
+    expected_identity: Option<&FileIdentity>,
+    loaded: &HashMap<String, MxArray>,
+    out: &mut HashMap<usize, SourceProvenance>,
+    raw_threshold: u64,
+) -> Result<()> {
+    // On non-Unix platforms `FileIdentity` falls back to pathname
+    // canonicalization, which cannot detect atomic replacement at the same
+    // path or hard-link aliases. Skip passthrough recording there so the
+    // writer cleanly falls back to the standard MLX path with zero
+    // version-mixing or hard-link truncation risk.
+    #[cfg(not(unix))]
+    {
+        let _ = (path, expected_identity, loaded, out, raw_threshold);
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    {
+        let mut file = File::open(path)
+            .map_err(|e| Error::from_reason(format!("Failed to open {}: {}", path.display(), e)))?;
+        if let Some(expected) = expected_identity {
+            let actual = FileIdentity::from_file(&file, path).map_err(|e| {
+                Error::from_reason(format!("Failed to inspect {}: {}", path.display(), e))
+            })?;
+            if &actual != expected {
+                return Err(Error::from_reason(format!(
+                    "Source file {} changed concurrently during load (file identity mismatch)",
+                    path.display()
+                )));
+            }
+        }
+        let st = SafeTensorsFile::load_from_file(&mut file)?;
+        let pinned = Arc::new(file);
+        for (name, info) in st.tensors.iter() {
+            let Some(array) = loaded.get(name) else {
+                continue;
+            };
+            // Only bf16/f16 — see fn doc.
+            let dtype = match info.dtype {
+                SafeTensorDType::BF16 => DType::BFloat16,
+                SafeTensorDType::F16 => DType::Float16,
+                _ => continue,
+            };
+            let byte_len = info.data_offsets[1]
+                .checked_sub(info.data_offsets[0])
+                .ok_or_else(|| {
+                    Error::from_reason(format!("Invalid data_offsets for tensor {}", name))
+                })?;
+            // Unusable below the writer's size gate. See fn doc.
+            if (byte_len as u64) < raw_threshold {
+                continue;
+            }
+            let file_offset = (st.data_offset as u64)
+                .checked_add(info.data_offsets[0] as u64)
+                .ok_or_else(|| {
+                    Error::from_reason(format!("Offset overflow for tensor {}", name))
+                })?;
+            // Weak, not a clone: see `SourceProvenance`.
+            out.insert(
+                array.as_raw_ptr() as usize,
+                SourceProvenance {
+                    alive: Arc::downgrade(&array.handle),
+                    source: PassthroughSource {
+                        file_path: path.to_path_buf(),
+                        file_offset,
+                        byte_len,
+                        dtype,
+                        file: Some(Arc::clone(&pinned)),
+                    },
+                },
+            );
+        }
+        Ok(())
+    }
+}
+
+/// Read exactly `buf.len()` bytes from `file` starting at `offset` without
+/// reopening the path on disk.
+fn read_exact_at_file(file: &File, buf: &mut [u8], offset: u64) -> std::io::Result<()> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::FileExt;
+        file.read_exact_at(buf, offset)
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::FileExt;
+        let mut remaining = buf;
+        let mut pos = offset;
+        while !remaining.is_empty() {
+            let n = file.seek_read(remaining, pos)?;
+            if n == 0 {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::UnexpectedEof,
+                    "unexpected EOF while reading pinned passthrough tensor",
+                ));
+            }
+            pos = pos.checked_add(n as u64).ok_or_else(|| {
+                std::io::Error::new(
+                    std::io::ErrorKind::InvalidInput,
+                    "file offset overflow while reading pinned passthrough tensor",
+                )
+            })?;
+            remaining = &mut remaining[n..];
+        }
+        Ok(())
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        let mut cloned = file.try_clone()?;
+        cloned.seek(SeekFrom::Start(offset))?;
+        cloned.read_exact(buf)
+    }
+}
+
+/// Read a passthrough tensor's raw bytes straight from the pinned open source
+/// `File` handle (or via FFI fallback when `src.file` is `None`), constructing
+/// no MLX array (so no Metal per-buffer cap applies). The host `Vec` is sized
+/// to the tensor; host RAM has no per-buffer cap.
 fn read_passthrough_bytes(src: &PassthroughSource) -> Result<Vec<u8>> {
+    if let Some(ref file) = src.file {
+        let file_len = file
+            .metadata()
+            .map_err(|e| {
+                Error::from_reason(format!(
+                    "Failed to stat pinned passthrough source {}: {}",
+                    src.file_path.display(),
+                    e
+                ))
+            })?
+            .len();
+        let end = src
+            .file_offset
+            .checked_add(src.byte_len as u64)
+            .ok_or_else(|| {
+                Error::from_reason(format!(
+                    "Passthrough byte range overflow for {} (offset={}, len={})",
+                    src.file_path.display(),
+                    src.file_offset,
+                    src.byte_len
+                ))
+            })?;
+        if end > file_len {
+            return Err(Error::from_reason(format!(
+                "Passthrough range [{}, {}) exceeds pinned source file size {} for {}",
+                src.file_offset,
+                end,
+                file_len,
+                src.file_path.display()
+            )));
+        }
+        let mut buf = vec![0u8; src.byte_len];
+        if !buf.is_empty() {
+            read_exact_at_file(file.as_ref(), &mut buf, src.file_offset).map_err(|e| {
+                Error::from_reason(format!(
+                    "Failed to read passthrough tensor bytes from pinned {} (offset={}, len={}): {}",
+                    src.file_path.display(),
+                    src.file_offset,
+                    src.byte_len,
+                    e
+                ))
+            })?;
+        }
+        return Ok(buf);
+    }
+
     use mlx_sys as sys;
 
     let path_str = src
@@ -496,6 +817,78 @@ fn read_passthrough_bytes(src: &PassthroughSource) -> Result<Vec<u8>> {
         )));
     }
     Ok(buf)
+}
+
+/// Reject destination paths that alias any live passthrough source file BEFORE
+/// `File::create` can truncate the underlying inode in place.
+fn check_no_passthrough_alias(
+    dest_path: &Path,
+    passthrough: &HashMap<String, PassthroughSource>,
+) -> Result<()> {
+    if passthrough.is_empty() {
+        return Ok(());
+    }
+    let dest_id = match FileIdentity::from_path(dest_path) {
+        Ok(id) => id,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(e) => {
+            return Err(Error::from_reason(format!(
+                "Failed to inspect destination path {} before writing: {}",
+                dest_path.display(),
+                e
+            )));
+        }
+    };
+
+    let mut checked_fds: std::collections::HashSet<usize> = std::collections::HashSet::new();
+    let mut checked_paths: std::collections::HashSet<&Path> = std::collections::HashSet::new();
+
+    for (tensor_name, src) in passthrough {
+        let src_id = if let Some(ref file) = src.file {
+            if !checked_fds.insert(Arc::as_ptr(file) as usize) {
+                continue;
+            }
+            match FileIdentity::from_file(file.as_ref(), &src.file_path) {
+                Ok(id) => Some(id),
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+                Err(e) => {
+                    return Err(Error::from_reason(format!(
+                        "Failed to inspect pinned passthrough source {} for tensor '{}': {}",
+                        src.file_path.display(),
+                        tensor_name,
+                        e
+                    )));
+                }
+            }
+        } else {
+            if !checked_paths.insert(src.file_path.as_path()) {
+                continue;
+            }
+            match FileIdentity::from_path(&src.file_path) {
+                Ok(id) => Some(id),
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+                Err(e) => {
+                    return Err(Error::from_reason(format!(
+                        "Failed to inspect passthrough source {} for tensor '{}': {}",
+                        src.file_path.display(),
+                        tensor_name,
+                        e
+                    )));
+                }
+            }
+        };
+
+        if src_id.as_ref() == Some(&dest_id) {
+            return Err(Error::from_reason(format!(
+                "Refusing to overwrite SafeTensors file {} in place: it aliases passthrough source {} (tensor '{}'). Write to a different output path.",
+                dest_path.display(),
+                src.file_path.display(),
+                tensor_name
+            )));
+        }
+    }
+
+    Ok(())
 }
 
 /// Load a dense bf16 2-D tensor as axis-0 row shards, each `<= shard_byte_budget`
@@ -690,6 +1083,12 @@ fn save_safetensors_single<P: AsRef<Path>>(
 ) -> Result<()> {
     use std::io::{BufWriter, Write};
 
+    // Guard against in-place overwrite/aliasing BEFORE `File::create` can
+    // truncate a passthrough source inode.
+    if let Some(pt) = passthrough {
+        check_no_passthrough_alias(path.as_ref(), pt)?;
+    }
+
     let raw_threshold = raw_passthrough_threshold_bytes();
 
     // --- Pass 1: Build header from metadata only (no tensor evaluation) ---
@@ -730,7 +1129,7 @@ fn save_safetensors_single<P: AsRef<Path>>(
     // --- Pass 2: Stream header + tensor data to file ---
     let file = File::create(path.as_ref())
         .map_err(|e| Error::from_reason(format!("Failed to create file: {}", e)))?;
-    let mut writer = BufWriter::new(file);
+    let mut writer = BufWriter::with_capacity(4 << 20, file);
 
     writer
         .write_all(&header_len.to_le_bytes())
@@ -772,13 +1171,13 @@ fn save_safetensors_single<P: AsRef<Path>>(
             _ => None,
         };
 
-        // Oversized passthrough fast path: for a verified unmodified passthrough
-        // of a source tensor whose byte size exceeds the threshold, read its
-        // bytes straight from the source file (no MLX array → no Metal
-        // per-buffer cap). Only taken when the source's dtype + byte length
-        // match the dest header exactly; any mismatch falls back to the
-        // standard `array_to_bytes` path.
-        let raw_bytes = match (
+        // Direct source-file passthrough fast path: for a verified unmodified
+        // passthrough of a source tensor whose byte size meets the threshold,
+        // read its bytes straight from the source file (no MLX eval → no GPU
+        // copy and no Metal per-buffer cap). Only taken when the source's dtype
+        // + byte length match the dest header exactly; any mismatch falls back
+        // to the standard `write_array_bytes` path.
+        let written_bytes = match (
             passthrough.and_then(|m| m.get(name)),
             dest_byte_size,
             dest_dtype,
@@ -794,12 +1193,21 @@ fn save_safetensors_single<P: AsRef<Path>>(
                         name, e
                     ))
                 })?;
-                tracing::info!(
-                    tensor = %name,
-                    bytes = bytes.len(),
-                    source = %src.file_path.display(),
-                    "wrote oversized tensor via direct source file read (bypassed MLX)"
-                );
+                if bytes.len() >= 256 << 20 {
+                    tracing::info!(
+                        tensor = %name,
+                        bytes = bytes.len(),
+                        source = %src.file_path.display(),
+                        "wrote oversized tensor via direct source file read (bypassed MLX)"
+                    );
+                } else {
+                    tracing::debug!(
+                        tensor = %name,
+                        bytes = bytes.len(),
+                        source = %src.file_path.display(),
+                        "wrote passthrough tensor via direct source file read (bypassed MLX)"
+                    );
+                }
                 if std::env::var("MLX_CONVERT_RAW_DEBUG").is_ok() {
                     eprintln!(
                         "[raw-passthrough] tensor={} bytes={} source={}",
@@ -808,45 +1216,31 @@ fn save_safetensors_single<P: AsRef<Path>>(
                         src.file_path.display()
                     );
                 }
-                Some(bytes)
+                let len = bytes.len();
+                writer.write_all(&bytes).map_err(|e| {
+                    Error::from_reason(format!("Failed to write tensor {}: {}", name, e))
+                })?;
+                drop(bytes);
+                len
             }
-            _ => None,
-        };
-
-        let bytes = match raw_bytes {
-            Some(b) => b,
-            None => array_to_bytes(array).map_err(|e| {
-                let dtype = array.dtype().ok();
-                let shape = array.shape().ok();
-                Error::from_reason(format!(
-                    "Failed to serialize tensor '{}' (dtype={:?}, shape={:?}): {}",
-                    name,
-                    dtype,
-                    shape.as_ref().map(|s| s.as_ref()),
-                    e
-                ))
-            })?,
+            _ => write_array_bytes(array, name, &mut writer)?,
         };
         let elapsed = t0.elapsed();
         if trace_enabled {
             tracing::debug!(
                 tensor = %name,
-                bytes = bytes.len(),
+                bytes = written_bytes,
                 elapsed_ms = elapsed.as_millis() as u64,
                 "tensor written"
             );
         } else if elapsed.as_millis() >= 2000 {
             tracing::info!(
                 tensor = %name,
-                bytes = bytes.len(),
+                bytes = written_bytes,
                 elapsed_ms = elapsed.as_millis() as u64,
                 "slow tensor materialization"
             );
         }
-        writer
-            .write_all(&bytes)
-            .map_err(|e| Error::from_reason(format!("Failed to write tensor {}: {}", name, e)))?;
-        drop(bytes);
 
         // Release the MLX backing buffer for this tensor now that its bytes
         // are on disk. See the function-level doc on `tensors: &mut` for the
@@ -928,6 +1322,19 @@ pub fn save_safetensors_sharded(
     }
 
     let num_shards = shards.len();
+    // Pre-check every planned shard output path against passthrough sources
+    // before writing shard 1 so a multi-shard save fails cleanly before
+    // truncating or creating any file.
+    if let Some(pt) = passthrough {
+        for i in 0..num_shards {
+            let shard_filename = if num_shards == 1 {
+                "model.safetensors".to_string()
+            } else {
+                format!("model-{:05}-of-{:05}.safetensors", i + 1, num_shards)
+            };
+            check_no_passthrough_alias(&output_dir.join(&shard_filename), pt)?;
+        }
+    }
     info!(
         "Saving {} tensors ({:.2} GB) in {} shard(s)",
         all_names.len(),
@@ -1019,16 +1426,103 @@ pub fn save_safetensors_sharded(
     Ok(())
 }
 
+/// Stream an `MxArray`'s little-endian SafeTensors bytes directly to `writer`.
+///
+/// On little-endian hosts this writes the raw slice returned by `MxArray`
+/// straight into `writer` with zero intermediate `Vec<u8>` allocation or
+/// byte-swapping copy.
+fn write_array_bytes<W: std::io::Write>(
+    array: &MxArray,
+    name: &str,
+    writer: &mut W,
+) -> Result<usize> {
+    #[cfg(target_endian = "little")]
+    {
+        let serialize_err = |e: Error| {
+            let dtype = array.dtype().ok();
+            let shape = array.shape().ok();
+            Error::from_reason(format!(
+                "Failed to serialize tensor '{}' (dtype={:?}, shape={:?}): {}",
+                name,
+                dtype,
+                shape.as_ref().map(|s| s.as_ref()),
+                e
+            ))
+        };
+        let write_err = |e: std::io::Error| {
+            Error::from_reason(format!("Failed to write tensor {}: {}", name, e))
+        };
+
+        let dtype = array.dtype().map_err(serialize_err)?;
+        match dtype {
+            DType::Float32 => {
+                let data = array.to_float32_vec().map_err(serialize_err)?;
+                let bytes = slice_as_le_bytes(&data);
+                writer.write_all(bytes).map_err(write_err)?;
+                Ok(bytes.len())
+            }
+            DType::Float16 | DType::BFloat16 => {
+                let data = array.to_uint16_native().map_err(serialize_err)?;
+                let bytes = slice_as_le_bytes(&data);
+                writer.write_all(bytes).map_err(write_err)?;
+                Ok(bytes.len())
+            }
+            DType::Int32 => {
+                let data = array.to_int32().map_err(serialize_err)?;
+                let bytes = slice_as_le_bytes(&data);
+                writer.write_all(bytes).map_err(write_err)?;
+                Ok(bytes.len())
+            }
+            DType::Uint32 => {
+                let data = array.to_uint32().map_err(serialize_err)?;
+                let bytes = slice_as_le_bytes(&data);
+                writer.write_all(bytes).map_err(write_err)?;
+                Ok(bytes.len())
+            }
+            DType::Uint8 => {
+                let data = array.to_uint8().map_err(serialize_err)?;
+                writer.write_all(&data).map_err(write_err)?;
+                Ok(data.len())
+            }
+            DType::Int8 => {
+                let data = array.to_int8().map_err(serialize_err)?;
+                let bytes = slice_as_le_bytes(&data);
+                writer.write_all(bytes).map_err(write_err)?;
+                Ok(bytes.len())
+            }
+        }
+    }
+    #[cfg(not(target_endian = "little"))]
+    {
+        let bytes = array_to_bytes(array).map_err(|e| {
+            let dtype = array.dtype().ok();
+            let shape = array.shape().ok();
+            Error::from_reason(format!(
+                "Failed to serialize tensor '{}' (dtype={:?}, shape={:?}): {}",
+                name,
+                dtype,
+                shape.as_ref().map(|s| s.as_ref()),
+                e
+            ))
+        })?;
+        writer
+            .write_all(&bytes)
+            .map_err(|e| Error::from_reason(format!("Failed to write tensor {}: {}", name, e)))?;
+        Ok(bytes.len())
+    }
+}
+
 /// Convert MxArray to bytes for SafeTensors format.
 ///
 /// For bf16/f16 arrays, extracts raw 16-bit values directly via FFI instead of
 /// round-tripping through f32, which would triple per-tensor memory usage.
+#[cfg(any(not(target_endian = "little"), test, feature = "test-hooks"))]
 fn array_to_bytes(array: &MxArray) -> Result<Vec<u8>> {
     let dtype = array.dtype()?;
 
     match dtype {
         DType::Float32 => {
-            let data = array.to_float32()?;
+            let data = array.to_float32_vec()?;
             Ok(f32_to_bytes(&data))
         }
         DType::Float16 | DType::BFloat16 => {
@@ -1041,7 +1535,7 @@ fn array_to_bytes(array: &MxArray) -> Result<Vec<u8>> {
         }
         DType::Uint32 => {
             let data = array.to_uint32()?;
-            Ok(data.iter().flat_map(|&x| x.to_le_bytes()).collect())
+            Ok(u32_to_bytes(&data))
         }
         DType::Uint8 => {
             let data = array.to_uint8()?;
@@ -1051,7 +1545,7 @@ fn array_to_bytes(array: &MxArray) -> Result<Vec<u8>> {
             // sym8 quantized weights: int8 bytes are bit-identical to their
             // unsigned reinterpretation, so the cast is lossless.
             let data = array.to_int8()?;
-            Ok(data.into_iter().map(|x| x as u8).collect())
+            Ok(i8_to_bytes(&data))
         }
     }
 }
@@ -1069,20 +1563,82 @@ fn dtype_to_safetensor_str(dtype: DType) -> String {
     }
 }
 
-/// Convert f32 array to bytes (little-endian)
+/// Convert f32 array to bytes (little-endian) without iterator reallocations.
+#[cfg(any(not(target_endian = "little"), test, feature = "test-hooks"))]
 fn f32_to_bytes(data: &[f32]) -> Vec<u8> {
-    data.iter().flat_map(|&x| x.to_le_bytes()).collect()
+    #[cfg(target_endian = "little")]
+    {
+        slice_as_le_bytes(data).to_vec()
+    }
+    #[cfg(not(target_endian = "little"))]
+    {
+        let mut out = Vec::with_capacity(std::mem::size_of_val(data));
+        for &x in data {
+            out.extend_from_slice(&x.to_le_bytes());
+        }
+        out
+    }
 }
 
-/// Convert i32 array to bytes (little-endian)
+/// Convert i32 array to bytes (little-endian) without iterator reallocations.
+#[cfg(any(not(target_endian = "little"), test, feature = "test-hooks"))]
 fn i32_to_bytes(data: &[i32]) -> Vec<u8> {
-    data.iter().flat_map(|&x| x.to_le_bytes()).collect()
+    #[cfg(target_endian = "little")]
+    {
+        slice_as_le_bytes(data).to_vec()
+    }
+    #[cfg(not(target_endian = "little"))]
+    {
+        let mut out = Vec::with_capacity(std::mem::size_of_val(data));
+        for &x in data {
+            out.extend_from_slice(&x.to_le_bytes());
+        }
+        out
+    }
 }
 
-/// Convert u16 array to bytes (little-endian)
-/// Used for writing bf16/f16 tensors extracted via direct FFI
+/// Convert u32 array to bytes (little-endian) without iterator reallocations.
+#[cfg(any(not(target_endian = "little"), test, feature = "test-hooks"))]
+fn u32_to_bytes(data: &[u32]) -> Vec<u8> {
+    #[cfg(target_endian = "little")]
+    {
+        slice_as_le_bytes(data).to_vec()
+    }
+    #[cfg(not(target_endian = "little"))]
+    {
+        let mut out = Vec::with_capacity(std::mem::size_of_val(data));
+        for &x in data {
+            out.extend_from_slice(&x.to_le_bytes());
+        }
+        out
+    }
+}
+
+/// Convert u16 array to bytes (little-endian) without iterator reallocations.
+/// Used for writing bf16/f16 tensors extracted via direct FFI.
+#[cfg(any(not(target_endian = "little"), test, feature = "test-hooks"))]
 fn u16_to_bytes(data: &[u16]) -> Vec<u8> {
-    data.iter().flat_map(|&x| x.to_le_bytes()).collect()
+    #[cfg(target_endian = "little")]
+    {
+        slice_as_le_bytes(data).to_vec()
+    }
+    #[cfg(not(target_endian = "little"))]
+    {
+        let mut out = Vec::with_capacity(std::mem::size_of_val(data));
+        for &x in data {
+            out.extend_from_slice(&x.to_le_bytes());
+        }
+        out
+    }
+}
+
+/// Reinterpret an `i8` slice as `u8` bytes without per-element iteration.
+#[cfg(any(not(target_endian = "little"), test, feature = "test-hooks"))]
+fn i8_to_bytes(data: &[i8]) -> Vec<u8> {
+    // SAFETY: `i8` and `u8` have identical size (1), alignment (1), and all
+    // bit patterns are valid for both types.
+    let bytes = unsafe { std::slice::from_raw_parts(data.as_ptr().cast::<u8>(), data.len()) };
+    bytes.to_vec()
 }
 
 /// Active byte-size threshold above which SafeTensors loads bypass the OS

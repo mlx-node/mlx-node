@@ -14,6 +14,10 @@ pub mod clef;
 pub mod cohere_asr_v2;
 pub mod deepseek_v41;
 pub(crate) mod engram_hash;
+pub mod fish_atd;
+pub mod fish_audio;
+pub mod fish_omni;
+pub mod fish_s2_pro;
 #[cfg(not(feature = "test-hooks"))]
 pub(crate) mod forward;
 #[cfg(feature = "test-hooks")]

@@ -78,6 +78,10 @@ describe('CONVERT_DETECT row semantics', () => {
     ['internvl_chat', 'qianfan-ocr'],
     ['qianfan-ocr', 'qianfan-ocr'],
     ['qwen3_asr', 'qwen3_asr'],
+    ['qwen3_tts', 'qwen3_tts'],
+    ['fish_qwen3_omni', 'fish_qwen3_omni'],
+    ['fish_atd', 'fish_atd'],
+    ['fish_omni', 'fish_omni'],
     ['qwen3_5_moe', 'qwen3_5_moe'],
     ['qwen3_5', 'qwen3_5'],
     ['gemma4', 'gemma4'],
@@ -100,6 +104,8 @@ describe('CONVERT_DETECT row semantics', () => {
     ['NemotronHForCausalLM', 'nemotron_h'],
     ['K2HorizonForCausalLM', 'k2_horizon'],
     ['Qwen3MoeForCausalLM', 'qwen3_moe'],
+    ['FishAtdForConditionalGeneration', 'fish_atd'],
+    ['FishOmniModel', 'fish_omni'],
   ])("detects an architecture-only config with '%s' as '%s' (array and scalar)", (architecture, out) => {
     expect(detectConvertModelType({ architectures: [architecture] })).toBe(out);
     expect(detectConvertModelType({ architectures: architecture })).toBe(out);

@@ -988,6 +988,7 @@ const OPTIONAL_MEMBER_NAMES = [
   'expandedPromptTokenCount',
   'contextLimits',
   'supportsImages',
+  'supportsAudio',
   'supportsReplayReasoningCapture',
   'replaysAssistantRawText',
   'hasBlockPagedCache',
@@ -1074,6 +1075,7 @@ export class TurnTraceModel implements SessionCapableModel {
   declare expandedPromptTokenCount: SessionCapableModel['expandedPromptTokenCount'];
   declare contextLimits: SessionCapableModel['contextLimits'];
   declare supportsImages: SessionCapableModel['supportsImages'];
+  declare supportsAudio: SessionCapableModel['supportsAudio'];
   declare supportsReplayReasoningCapture: SessionCapableModel['supportsReplayReasoningCapture'];
   declare replaysAssistantRawText: SessionCapableModel['replaysAssistantRawText'];
   declare hasBlockPagedCache: SessionCapableModel['hasBlockPagedCache'];

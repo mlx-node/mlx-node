@@ -3,6 +3,7 @@ import { join } from 'node:path';
 
 import {
   DeepseekV41Model as DeepseekV41ModelNative,
+  FishOmniModel as FishOmniModelNative,
   Gemma4Model as Gemma4ModelNative,
   HyV4FlashModel as HyV4FlashModelNative,
   Inkling2Model as Inkling2ModelNative,
@@ -653,12 +654,22 @@ type StreamingReplacementMethod<O extends StreamingModelOptions> =
  *
  * @internal Concrete instance type returned by {@link makeStreamingModel}.
  */
+interface PathBackedApplyChatTemplate {
+  applyChatTemplate(
+    messages: ChatMessage[],
+    addGenerationPrompt?: boolean | null,
+    tools?: ToolDefinition[] | null,
+    enableThinking?: boolean | null,
+    reasoningEffort?: string | null,
+  ): Promise<Uint32Array>;
+}
+
 export type StreamingInstance<C extends NativeStreamingCtor, O extends StreamingModelOptions> = Omit<
   InstanceType<C>,
   StreamingReplacementMethod<O>
 > &
   SessionCapableModel &
-  (ResolvedApplyTemplate<O> extends true ? Required<Pick<SessionCapableModel, 'applyChatTemplate'>> : object);
+  (ResolvedApplyTemplate<O> extends true ? PathBackedApplyChatTemplate : object);
 
 /**
  * Build the streaming-model subclass for a native chat model class.
@@ -934,6 +945,205 @@ export class Gemma4Model extends makeStreamingModel(Gemma4ModelNative, FAMILY_RO
 /** Muse-Glimmer text model with embedded DFlash speculative decoding. */
 export class MuseGlimmerModel extends makeStreamingModel(MuseGlimmerModelNative, FAMILY_ROWS.muse_glimmer.streamOpts) {}
 
+const FISH_OMNI_AUDIO_START = '<|audio_start|>';
+const FISH_OMNI_AUDIO_PAD = '<|audio_pad|>';
+const FISH_OMNI_AUDIO_END = '<|audio_end|>';
+const FISH_OMNI_AUDIO_SPAN = `${FISH_OMNI_AUDIO_START}${FISH_OMNI_AUDIO_PAD}${FISH_OMNI_AUDIO_END}`;
+
+const FISH_OMNI_DEFAULT_SAMPLE_RATE = 16_000;
+const FISH_OMNI_N_FFT = 400;
+const FISH_OMNI_WIN_LENGTH = 400;
+const FISH_OMNI_HOP_LENGTH = 160;
+const FISH_OMNI_PAD_MULTIPLE = 640;
+
+function matchesAscii4(bytes: Uint8Array, offset: number, tag: string): boolean {
+  return (
+    bytes[offset] === tag.charCodeAt(0) &&
+    bytes[offset + 1] === tag.charCodeAt(1) &&
+    bytes[offset + 2] === tag.charCodeAt(2) &&
+    bytes[offset + 3] === tag.charCodeAt(3)
+  );
+}
+
+/**
+ * Predict the exact number of audio encoder tokens `FishOmniModel` produces
+ * for one WAV clip.
+ *
+ * Mirrors:
+ *   - `crates/mlx-audio/src/wav.rs::decode_wav_mono_f32`
+ *   - `crates/mlx-audio/src/dsp.rs::SincResampler::new`
+ *   - `crates/mlx-core/src/models/fish_omni/model.rs::audio_tokens_for_pcm_len`
+ *     (`n_fft=400, win_length=400, hop_length=160, pad_multiple=640`)
+ *
+ * Returns `1` (the single `<|audio_pad|>` placeholder count) for malformed or
+ * unparseable WAV headers so WAV validation / native decode rejects them cleanly.
+ */
+export function estimateFishOmniAudioClipTokens(
+  wavBytes: Uint8Array,
+  targetSampleRate: number = FISH_OMNI_DEFAULT_SAMPLE_RATE,
+): number {
+  const len = wavBytes.byteLength;
+  if (
+    len < 12 ||
+    !matchesAscii4(wavBytes, 0, 'RIFF') ||
+    !matchesAscii4(wavBytes, 8, 'WAVE') ||
+    !Number.isSafeInteger(targetSampleRate) ||
+    targetSampleRate <= 0
+  ) {
+    return 1;
+  }
+
+  const view = new DataView(wavBytes.buffer, wavBytes.byteOffset, len);
+  let fmtStart = -1;
+  let dataLen = -1;
+
+  let pos = 12;
+  while (pos + 8 <= len) {
+    const chunkSize = view.getUint32(pos + 4, true);
+    const bodyStart = pos + 8;
+    const bodyEnd = bodyStart + chunkSize;
+    if (bodyEnd > len) {
+      return 1;
+    }
+    if (matchesAscii4(wavBytes, pos, 'fmt ')) {
+      if (chunkSize < 16) {
+        return 1;
+      }
+      fmtStart = bodyStart;
+    } else if (matchesAscii4(wavBytes, pos, 'data')) {
+      dataLen = chunkSize;
+    }
+    pos = bodyEnd + (chunkSize & 1);
+  }
+
+  if (fmtStart < 0 || dataLen < 0) {
+    return 1;
+  }
+
+  const channels = view.getUint16(fmtStart + 2, true);
+  const sampleRate = view.getUint32(fmtStart + 4, true);
+  const blockAlign = view.getUint16(fmtStart + 12, true);
+  if (channels === 0 || sampleRate === 0 || blockAlign === 0) {
+    return 1;
+  }
+
+  const frameCount = Math.floor(dataLen / blockAlign);
+  const pcm16kLen =
+    sampleRate === targetSampleRate
+      ? frameCount
+      : Number((BigInt(frameCount) * BigInt(targetSampleRate)) / BigInt(sampleRate));
+
+  let padded: number;
+  if (pcm16kLen === 0) {
+    padded = Math.max(FISH_OMNI_N_FFT, FISH_OMNI_PAD_MULTIPLE);
+  } else {
+    const rem = pcm16kLen % FISH_OMNI_PAD_MULTIPLE;
+    const aligned = rem === 0 ? pcm16kLen : pcm16kLen + (FISH_OMNI_PAD_MULTIPLE - rem);
+    padded = Math.max(FISH_OMNI_N_FFT, aligned);
+  }
+
+  const frames =
+    padded < FISH_OMNI_WIN_LENGTH ? 0 : Math.floor((padded - FISH_OMNI_WIN_LENGTH) / FISH_OMNI_HOP_LENGTH) + 1;
+  const fullBlocks = Math.floor(frames / 100) * 13;
+  const leave = frames % 100;
+  if (leave === 0) {
+    return Math.max(1, fullBlocks);
+  }
+  const l1 = Math.floor((leave - 1) / 2) + 1;
+  const l2 = Math.floor((l1 - 1) / 2) + 1;
+  const l3 = Math.floor((l2 - 1) / 2) + 1;
+  return Math.max(1, fullBlocks + l3);
+}
+
+function countLiteralOccurrences(haystack: string, needle: string): number {
+  let count = 0;
+  let idx = 0;
+  while ((idx = haystack.indexOf(needle, idx)) !== -1) {
+    count++;
+    idx += needle.length;
+  }
+  return count;
+}
+
+/**
+ * Prepare chat messages for the unmodified `realtime1-mini-thinker` Jinja chat
+ * template. Mirrors `crates/mlx-core/src/models/fish_omni/model.rs::prepare_fish_omni_messages`.
+ */
+export function prepareFishOmniTemplateMessages(messages: ChatMessage[]): ChatMessage[] {
+  const anyAudio = messages.some((m) => (m.audio?.length ?? 0) > 0);
+  const out: ChatMessage[] = [];
+  for (const msg of messages) {
+    if ((msg.images?.length ?? 0) > 0) {
+      throw new Error('FishOmniModel: image inputs are not supported (audio + text only)');
+    }
+    const clipCount = msg.audio?.length ?? 0;
+    let content: string;
+    if (clipCount > 0) {
+      if (msg.role !== 'user') {
+        throw new Error(`FishOmniModel: only 'user' messages can contain audio, got role '${msg.role}'`);
+      }
+      const existingPads = countLiteralOccurrences(msg.content, FISH_OMNI_AUDIO_PAD);
+      if (existingPads === clipCount) {
+        content = msg.content;
+      } else {
+        const cleanText = existingPads > 0 ? msg.content.split(FISH_OMNI_AUDIO_PAD).join(' ') : msg.content;
+        const spans = FISH_OMNI_AUDIO_SPAN.repeat(clipCount);
+        content = cleanText.length > 0 ? `${cleanText}\n${spans}` : spans;
+      }
+    } else if (anyAudio && msg.content.includes(FISH_OMNI_AUDIO_PAD)) {
+      content = msg.content.split(FISH_OMNI_AUDIO_PAD).join(' ');
+    } else {
+      content = msg.content;
+    }
+
+    const cloned: ChatMessage = {
+      ...msg,
+      content,
+    };
+    delete cloned.images;
+    delete cloned.audio;
+    out.push(cloned);
+  }
+  return out;
+}
+
+/** Fish Audio Realtime1-Mini-Thinker (`fish_omni`: causal audio encoder + Qwen3.5-35B-A3B MoE). */
+export class FishOmniModel extends makeStreamingModel(FishOmniModelNative, FAMILY_ROWS.fish_omni.streamOpts) {
+  override async applyChatTemplate(
+    messages: ChatMessage[],
+    addGenerationPrompt?: boolean | null,
+    tools?: ToolDefinition[] | null,
+    enableThinking?: boolean | null,
+    reasoningEffort?: string | null,
+  ): Promise<Uint32Array> {
+    const prepared = prepareFishOmniTemplateMessages(messages);
+    return super.applyChatTemplate(prepared, addGenerationPrompt, tools, enableThinking, reasoningEffort);
+  }
+
+  expandedPromptTokenCount(promptTokens: Uint32Array, messages: ChatMessage[]): number {
+    let targetSampleRate = FISH_OMNI_DEFAULT_SAMPLE_RATE;
+    if (typeof this.config === 'function') {
+      try {
+        const sampleRate = this.config()?.sampleRate;
+        if (typeof sampleRate === 'number' && Number.isSafeInteger(sampleRate) && sampleRate > 0) {
+          targetSampleRate = sampleRate;
+        }
+      } catch {
+        // Fall back to the fixed 16 kHz Fish Omni frontend rate when invoked on
+        // a non-native prototype double (e.g. unit tests without a loaded checkpoint).
+      }
+    }
+    let extraTokens = 0;
+    for (const msg of messages) {
+      if (!msg.audio || msg.audio.length === 0) continue;
+      for (const clip of msg.audio) {
+        extraTokens += Math.max(0, estimateFishOmniAudioClipTokens(clip, targetSampleRate) - 1);
+      }
+    }
+    return promptTokens.length + extraTokens;
+  }
+}
+
 /**
  * Qwen3 (first-gen, text-only) model.
  *
@@ -1005,6 +1215,7 @@ const FAMILY_WRAPPERS = {
   lfm2_moe: { wrapper: Lfm2Model, native: Lfm2ModelNative },
   nemotron_h: { wrapper: NemotronHModel, native: NemotronHModelNative },
   k2_horizon: { wrapper: K2HorizonModel, native: K2HorizonModelNative },
+  fish_omni: { wrapper: FishOmniModel, native: FishOmniModelNative },
 } as const satisfies Record<ChatFamilyId, FamilyWrapperEntry>;
 
 type QwenVisionSurface = Required<Pick<SessionCapableModel, 'supportsImages' | 'expandedPromptTokenCount'>>;

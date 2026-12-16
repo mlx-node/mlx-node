@@ -553,6 +553,152 @@ impl KVCache {
         Ok(Some((q_out, result_keys, result_values)))
     }
 
+    /// Generalized fused CUDA QK-Norm (optional) + RoPE (traditional or split-half) +
+    /// in-place KV cache store.
+    ///
+    /// Supports both BF16 and F32 (`q_bthd`, `k_bthd`, `v_bthd`, and cache buffers
+    /// sharing the same dtype), optional Q/K RMSNorm weights, decoupled `rope_offset`
+    /// vs `self.offset` (for sliding-window KV caches after `retain_recent`), and
+    /// optional `[B, T, Hq, D]` output layout (`q_out_bthd = true`) vs `[B, Hq, T, D]`.
+    ///
+    /// Returns `Ok(None)` without advancing `self.offset` on contract miss so the
+    /// caller can fall back cleanly to the unfused path.
+    #[allow(clippy::too_many_arguments)]
+    pub fn qk_norm_rope_update_and_fetch_ext(
+        &mut self,
+        q_bthd: &MxArray,
+        k_bthd: &MxArray,
+        v_bthd: &MxArray,
+        q_norm_w: Option<&MxArray>,
+        k_norm_w: Option<&MxArray>,
+        rope_offset: i32,
+        eps: f32,
+        rope_base: f32,
+        rope_scale: f32,
+        rope_dims: i32,
+        traditional: bool,
+        q_out_bthd: bool,
+    ) -> Result<Option<(MxArray, MxArray, MxArray)>> {
+        if self.prefix_len > 0
+            || !crate::accelerator::cuda_ops_available()
+            || q_norm_w.is_some() != k_norm_w.is_some()
+        {
+            return Ok(None);
+        }
+        let dt = q_bthd.dtype()?;
+        if !matches!(dt, DType::BFloat16 | DType::Float32)
+            || k_bthd.dtype()? != dt
+            || v_bthd.dtype()? != dt
+        {
+            return Ok(None);
+        }
+        if let Some(cached_keys) = &self.keys
+            && cached_keys.dtype()? != dt
+        {
+            return Ok(None);
+        }
+        if let Some(cached_values) = &self.values
+            && cached_values.dtype()? != dt
+        {
+            return Ok(None);
+        }
+        if q_bthd.ndim()? != 4 || k_bthd.ndim()? != 4 || v_bthd.ndim()? != 4 {
+            return Ok(None);
+        }
+        let batch_size = k_bthd.shape_at(0)?;
+        let seq_len = i32::try_from(k_bthd.shape_at(1)?)
+            .map_err(|_| Error::from_reason("KV cache input sequence is too large"))?;
+        if batch_size <= 0 || seq_len <= 0 {
+            return Ok(None);
+        }
+        let n_kv_heads = k_bthd.shape_at(2)?;
+        let k_head_dim = k_bthd.shape_at(3)?;
+        let v_head_dim = v_bthd.shape_at(3)?;
+        if k_head_dim != v_head_dim
+            || q_bthd.shape_at(0)? != batch_size
+            || q_bthd.shape_at(1)? != i64::from(seq_len)
+            || q_bthd.shape_at(3)? != k_head_dim
+            || v_bthd.shape_at(0)? != batch_size
+            || v_bthd.shape_at(1)? != i64::from(seq_len)
+            || v_bthd.shape_at(2)? != n_kv_heads
+        {
+            return Ok(None);
+        }
+
+        let prev = self.offset;
+        let next = prev
+            .checked_add(seq_len)
+            .ok_or_else(|| Error::from_reason("KV cache sequence is too large"))?;
+        self.ensure_rows(
+            batch_size, n_kv_heads, seq_len, k_head_dim, v_head_dim, dt, dt,
+        )?;
+        self.detach_shared_buffers_if_needed()?;
+        let (Some(cached_keys), Some(cached_values)) = (&self.keys, &self.values) else {
+            return Ok(None);
+        };
+        if cached_keys.dtype()? != dt || cached_values.dtype()? != dt {
+            return Ok(None);
+        }
+
+        let apply_norm = q_norm_w.is_some();
+        let mut out_q = std::ptr::null_mut();
+        let mut out_k_cache = std::ptr::null_mut();
+        let mut out_v_cache = std::ptr::null_mut();
+        let ok = unsafe {
+            mlx_sys::mlx_qk_norm_rope_kv_store_ext_cuda(
+                q_bthd.as_raw_ptr(),
+                k_bthd.as_raw_ptr(),
+                v_bthd.as_raw_ptr(),
+                q_norm_w.map_or(std::ptr::null_mut(), MxArray::as_raw_ptr),
+                k_norm_w.map_or(std::ptr::null_mut(), MxArray::as_raw_ptr),
+                cached_keys.as_raw_ptr(),
+                cached_values.as_raw_ptr(),
+                prev,
+                rope_offset,
+                eps,
+                rope_base,
+                rope_scale,
+                rope_dims,
+                traditional,
+                apply_norm,
+                q_out_bthd,
+                &mut out_q,
+                &mut out_k_cache,
+                &mut out_v_cache,
+            )
+        };
+        if !ok || out_q.is_null() || out_k_cache.is_null() || out_v_cache.is_null() {
+            if !out_q.is_null() {
+                unsafe { mlx_sys::mlx_array_delete(out_q) };
+            }
+            if !out_k_cache.is_null() {
+                unsafe { mlx_sys::mlx_array_delete(out_k_cache) };
+            }
+            if !out_v_cache.is_null() {
+                unsafe { mlx_sys::mlx_array_delete(out_v_cache) };
+            }
+            return Ok(None);
+        }
+        let q_out = MxArray::from_handle(out_q, "qk_norm_rope_kv_store_ext:q")?;
+        let new_k = MxArray::from_handle(out_k_cache, "qk_norm_rope_kv_store_ext:k_cache")?;
+        let new_v = MxArray::from_handle(out_v_cache, "qk_norm_rope_kv_store_ext:v_cache")?;
+        self.keys = Some(new_k);
+        self.values = Some(new_v);
+        self.offset = next;
+
+        let result_keys = self
+            .keys
+            .as_ref()
+            .ok_or_else(|| Error::from_reason("KV cache keys missing after buffer update"))?
+            .slice_axis(2, 0, self.offset as i64)?;
+        let result_values = self
+            .values
+            .as_ref()
+            .ok_or_else(|| Error::from_reason("KV cache values missing after buffer update"))?
+            .slice_axis(2, 0, self.offset as i64)?;
+        Ok(Some((q_out, result_keys, result_values)))
+    }
+
     /// Tree-RoPE variant of [`Self::qk_norm_rope_update_and_fetch`]: applies
     /// QK-Norm + non-traditional partial RoPE at position `offset + depths[t]`
     /// while storing K/V at slot `offset + t`.

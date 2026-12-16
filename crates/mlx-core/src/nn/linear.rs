@@ -1,5 +1,22 @@
-use crate::array::MxArray;
+use crate::array::{DType, MxArray};
 use napi::bindgen_prelude::*;
+use std::borrow::Cow;
+use std::ffi::{CStr, CString};
+
+/// Zero-allocation lookup for well-known MLX quantization mode strings, falling
+/// back to a heap `CString` only for unknown/custom modes.
+#[inline]
+fn quant_mode_cstr(mode: &str) -> Result<Cow<'static, CStr>> {
+    match mode {
+        "affine" => Ok(Cow::Borrowed(c"affine")),
+        "mxfp4" => Ok(Cow::Borrowed(c"mxfp4")),
+        "mxfp8" => Ok(Cow::Borrowed(c"mxfp8")),
+        "nvfp4" => Ok(Cow::Borrowed(c"nvfp4")),
+        other => Ok(Cow::Owned(CString::new(other).map_err(|_| {
+            Error::from_reason("Invalid quantized linear mode string")
+        })?)),
+    }
+}
 
 // ============================================
 // Linear Layer (supports optional quantized backend)
@@ -57,12 +74,124 @@ impl Linear {
     }
 
     /// Forward pass: y = xW^T + b
-    /// When quantized, uses fused dequantize+matmul Metal kernel.
+    /// When quantized, uses fused dequantize+matmul GPU kernels where eligible.
     pub fn forward(&self, input: &MxArray) -> Result<MxArray> {
         if let Some(ref q) = self.quantized {
             let activation_dtype = input.dtype()?;
-            let mode_c = std::ffi::CString::new(q.mode.as_str())
-                .map_err(|_| Error::from_reason("Invalid quantized linear mode string"))?;
+            // On Metal, bias-free affine projections with F32 sidecars avoid
+            // FP32 output promotion for small decode batches via the fused kernel.
+            if self.bias.is_none()
+                && q.mode == "affine"
+                && activation_dtype == DType::BFloat16
+                && q.biases.is_some()
+                && crate::accelerator::metal_ops_available()
+                && q.scales.dtype()? == DType::Float32
+                && let Some(out) = crate::kernels::linear::affine_bf16_matmul_few(
+                    input,
+                    &q.weight,
+                    &q.scales,
+                    q.biases.as_ref(),
+                    q.group_size,
+                    q.bits,
+                )?
+            {
+                return Ok(out);
+            }
+
+            if crate::accelerator::cuda_ops_available()
+                && activation_dtype == DType::BFloat16
+                && !crate::autograd::in_grad_tracing()
+            {
+                let apply_bias_bf16 = |mut out: MxArray| -> Result<MxArray> {
+                    if let Some(ref b) = self.bias {
+                        out = out.add(b)?;
+                        if out.dtype()? != DType::BFloat16 {
+                            out = out.astype(DType::BFloat16)?;
+                        }
+                    }
+                    Ok(out)
+                };
+
+                if q.mode == "mxfp8"
+                    && q.bits == 8
+                    && q.group_size == 32
+                    && q.biases.is_none()
+                    && q.scales.dtype()? == DType::Uint8
+                {
+                    if let Some(out) =
+                        crate::kernels::linear::mxfp8_few(input, &q.weight, &q.scales)?
+                    {
+                        return apply_bias_bf16(out);
+                    }
+                    if let Some(out) = crate::kernels::linear::mxfp8_prefill(
+                        input,
+                        &q.weight,
+                        &q.scales,
+                        None,
+                        crate::kernels::linear::Mxfp8PrefillMode::Bf16Tc,
+                    )? {
+                        return apply_bias_bf16(out);
+                    }
+                } else if q.mode == "affine" {
+                    let scales_dtype = q.scales.dtype()?;
+                    let bf16_sidecars = scales_dtype == DType::BFloat16
+                        && match q.biases.as_ref() {
+                            Some(b) => b.dtype()? == DType::BFloat16,
+                            None => true,
+                        };
+                    // Affine QMM with F32/F16 sidecars promotes to FP32 before adding
+                    // `self.bias`. Only take BF16-output CUDA fast paths when
+                    // `self.bias.is_none()` or sidecars are already BF16 (matching Metal's
+                    // contract above and avoiding FP32->BF16 bias cancellation).
+                    // For Q8-g64 with BF16 asymmetric sidecars, stay on MLX native
+                    // `cu::qmv_kernel`/`qmm_sm80` (benchmarks prove it beats
+                    // `mlx_affine_q8_g64_few_cuda`); only intercept F32/F16 sidecars
+                    // (avoiding native FP32 promotion + extra astype/copy launches) or
+                    // symmetric Q8-g64 (`q.biases.is_none()`).
+                    let q8_few_eligible = q.bits == 8
+                        && (self.bias.is_none() || bf16_sidecars)
+                        && (q.group_size == 32
+                            || (q.group_size == 64
+                                && ((!bf16_sidecars && self.bias.is_none())
+                                    || q.biases.is_none())));
+                    if q8_few_eligible {
+                        if let Some(out) = crate::kernels::linear::affine_bf16_matmul_few(
+                            input,
+                            &q.weight,
+                            &q.scales,
+                            q.biases.as_ref(),
+                            q.group_size,
+                            q.bits,
+                        )? {
+                            return apply_bias_bf16(out);
+                        }
+                        if q.group_size == 32
+                            && scales_dtype == DType::Float16
+                            && let Some(out) = crate::kernels::linear::q8_prefill_cuda(
+                                input,
+                                &q.weight,
+                                &q.scales,
+                                q.biases.as_ref(),
+                                -2,
+                                q.biases.is_some(),
+                            )?
+                        {
+                            return apply_bias_bf16(out);
+                        }
+                    } else if q.bits == 4
+                        && q.group_size == 64
+                        && let Some(ref biases) = q.biases
+                        && bf16_sidecars
+                        && let Some(out) = crate::kernels::linear::affine_q4_g64_matmul_few(
+                            input, &q.weight, &q.scales, biases,
+                        )?
+                    {
+                        return apply_bias_bf16(out);
+                    }
+                }
+            }
+
+            let mode_c = quant_mode_cstr(q.mode.as_str())?;
             let biases_ptr = q
                 .biases
                 .as_ref()
@@ -169,8 +298,7 @@ impl Linear {
 
         // Dequantize for get_weight() (used by tied embeddings path)
         let biases_ptr = biases.map_or(std::ptr::null_mut(), |b| b.as_raw_ptr());
-        let mode_c = std::ffi::CString::new(mode)
-            .map_err(|_| Error::from_reason("Invalid quantized linear mode string"))?;
+        let mode_c = quant_mode_cstr(mode)?;
         let handle = unsafe {
             mlx_sys::mlx_dequantize(
                 weight.as_raw_ptr(),
@@ -241,6 +369,200 @@ impl Linear {
     /// Whether this linear layer uses quantized weights
     pub fn is_quantized(&self) -> bool {
         self.quantized.is_some()
+    }
+
+    /// Whether dense BF16 decode (`M <= 32`) routes through `bf16_matmul_few`
+    /// using `self.weight` directly instead of `self.weight_t`.
+    pub(crate) fn prefers_bf16_matmul_few(&self) -> bool {
+        if self.quantized.is_some() || self.bias.is_some() {
+            return false;
+        }
+        if self.weight.dtype().ok() != Some(DType::BFloat16) {
+            return false;
+        }
+        let k = i64::from(self.in_features);
+        match crate::accelerator::active_backend() {
+            crate::accelerator::ActiveBackend::MetalGpu => k >= 64 && k % 64 == 0,
+            crate::accelerator::ActiveBackend::CudaGpu => k >= 256 && k % 16 == 0,
+            crate::accelerator::ActiveBackend::Cpu => false,
+        }
+    }
+
+    /// Collect resident arrays backing this layer for batched load-time
+    /// materialization. Skips the lazy dequant graph on quantized layers and
+    /// skips `weight_t` when `include_weight_t` is `false`.
+    pub(crate) fn collect_resident<'a>(
+        &'a self,
+        out: &mut Vec<&'a MxArray>,
+        include_weight_t: bool,
+    ) {
+        if let Some(ref q) = self.quantized {
+            out.push(&q.weight);
+            out.push(&q.scales);
+            if let Some(ref qb) = q.biases {
+                out.push(qb);
+            }
+        } else if include_weight_t {
+            out.push(&self.weight_t);
+        } else {
+            out.push(&self.weight);
+        }
+        if let Some(ref b) = self.bias {
+            out.push(b);
+        }
+    }
+
+    /// Construct a quantized `Linear` directly from packed tensors without
+    /// creating a throwaway `weight_t` transpose of the packed storage.
+    pub(crate) fn from_quantized_parts(
+        weight: MxArray,
+        scales: MxArray,
+        biases: Option<MxArray>,
+        bias: Option<MxArray>,
+        in_features: u32,
+        out_features: u32,
+        group_size: i32,
+        bits: i32,
+        mode: &str,
+    ) -> Result<Self> {
+        if weight.shape_at(0)? != i64::from(out_features) {
+            return Err(Error::from_reason(format!(
+                "Quantized weight out_features mismatch: expected {}, got {}",
+                out_features,
+                weight.shape_at(0)?
+            )));
+        }
+        let mode_c = quant_mode_cstr(mode)?;
+        let biases_ptr = biases
+            .as_ref()
+            .map_or(std::ptr::null_mut(), |b| b.as_raw_ptr());
+        let handle = unsafe {
+            mlx_sys::mlx_dequantize(
+                weight.as_raw_ptr(),
+                scales.as_raw_ptr(),
+                biases_ptr,
+                group_size,
+                bits,
+                -1,
+                mode_c.as_ptr(),
+            )
+        };
+        let dense_lazy = MxArray::from_handle(handle, "dequantize_linear")?;
+        let placeholder_t = MxArray::zeros(&[1, 1], None)?;
+        Ok(Self {
+            weight: dense_lazy,
+            weight_t: placeholder_t,
+            bias,
+            in_features,
+            out_features,
+            quantized: Some(QuantizedBackend {
+                weight,
+                scales,
+                biases,
+                group_size,
+                bits,
+                mode: mode.to_string(),
+            }),
+        })
+    }
+
+    /// Stack two bias-free `Linear` layers with identical `in_features` along
+    /// output axis 0 (`[a; b]`) for fused projections such as `[w1; w3]` SwiGLU.
+    ///
+    /// Supports both dense layers (matching dtype) and quantized layers with
+    /// matching `(bits, group_size, mode, has_biases, dtypes)`. Returns
+    /// `Ok(None)` when the two layers cannot be stacked cleanly.
+    pub(crate) fn try_stack_output(a: &Linear, b: &Linear) -> Result<Option<Linear>> {
+        if a.in_features != b.in_features || a.bias.is_some() || b.bias.is_some() {
+            return Ok(None);
+        }
+        let Some(out_features) = a.out_features.checked_add(b.out_features) else {
+            return Ok(None);
+        };
+        match (&a.quantized, &b.quantized) {
+            (None, None) => {
+                if a.weight.dtype()? != b.weight.dtype()? {
+                    return Ok(None);
+                }
+                let stacked = MxArray::concatenate(&a.weight, &b.weight, 0)?;
+                Ok(Some(Linear::from_weights(&stacked, None)?))
+            }
+            (Some(qa), Some(qb)) => {
+                if qa.bits != qb.bits
+                    || qa.group_size != qb.group_size
+                    || qa.mode != qb.mode
+                    || qa.biases.is_some() != qb.biases.is_some()
+                    || qa.weight.dtype()? != qb.weight.dtype()?
+                    || qa.scales.dtype()? != qb.scales.dtype()?
+                {
+                    return Ok(None);
+                }
+                if let (Some(ba), Some(bb)) = (&qa.biases, &qb.biases)
+                    && ba.dtype()? != bb.dtype()?
+                {
+                    return Ok(None);
+                }
+                let weight = MxArray::concatenate(&qa.weight, &qb.weight, 0)?;
+                let scales = MxArray::concatenate(&qa.scales, &qb.scales, 0)?;
+                let biases = match (&qa.biases, &qb.biases) {
+                    (Some(ba), Some(bb)) => Some(MxArray::concatenate(ba, bb, 0)?),
+                    _ => None,
+                };
+                Ok(Some(Linear::from_quantized_parts(
+                    weight,
+                    scales,
+                    biases,
+                    None,
+                    a.in_features,
+                    out_features,
+                    qa.group_size,
+                    qa.bits,
+                    &qa.mode,
+                )?))
+            }
+            _ => Ok(None),
+        }
+    }
+
+    /// Build a row-sliced `Linear` covering `[first_row, range_start..range_end]`
+    /// along axis 0 (works for both dense and packed-quantized bias-free linears).
+    pub(crate) fn slice_rows_concat(
+        &self,
+        first_row: i64,
+        range_start: i64,
+        range_end: i64,
+    ) -> Result<Option<Linear>> {
+        if self.bias.is_some() || range_end < range_start {
+            return Ok(None);
+        }
+        let total_rows = 1i64
+            .checked_add(range_end - range_start)
+            .and_then(|r| u32::try_from(r).ok())
+            .ok_or_else(|| Error::from_reason("Linear::slice_rows_concat row count overflow"))?;
+        let slice_concat = |arr: &MxArray| -> Result<MxArray> {
+            let r0 = arr.slice_axis(0, first_row, first_row + 1)?;
+            let rest = arr.slice_axis(0, range_start, range_end)?;
+            MxArray::concatenate(&r0, &rest, 0)
+        };
+        if let Some(ref q) = self.quantized {
+            let weight = slice_concat(&q.weight)?;
+            let scales = slice_concat(&q.scales)?;
+            let biases = q.biases.as_ref().map(slice_concat).transpose()?;
+            Ok(Some(Linear::from_quantized_parts(
+                weight,
+                scales,
+                biases,
+                None,
+                self.in_features,
+                total_rows,
+                q.group_size,
+                q.bits,
+                &q.mode,
+            )?))
+        } else {
+            let weight = slice_concat(&self.weight)?;
+            Ok(Some(Linear::from_weights(&weight, None)?))
+        }
     }
 }
 

@@ -114,21 +114,66 @@ pub(crate) fn e8m0_degenerate_byte(target: f32) -> u8 {
 
 /// Read `slice` as `f32` without losing the sign of a negative zero.
 ///
-/// `to_float32` materializes through `add(arr, zeros)`, and `-0.0 + 0.0` is
-/// `+0.0`; the Metal kernel sees the original sign and encodes it into the
-/// element's sign bit. BF16 — the dtype every MX recipe converts to — is read
-/// by its raw bits instead, so the two agree. A negative zero in an F32 or F16
-/// source still collapses to the positive zero code, which dequantizes to a
-/// zero of the other sign.
+/// BF16 and F16 are extracted via raw `uint16` bits so `-0.0` preserves its
+/// sign bit and no extra GPU cast allocation is created; F32 copies directly
+/// into a `Vec<f32>`.
 fn slice_to_f32(slice: &MxArray) -> Result<Vec<f32>> {
-    if slice.dtype()? == DType::BFloat16 {
-        return Ok(slice
+    match slice.dtype()? {
+        DType::BFloat16 => Ok(slice
             .to_uint16_native()?
             .into_iter()
             .map(|bits| f32::from_bits((bits as u32) << 16))
-            .collect());
+            .collect()),
+        DType::Float16 => Ok(slice
+            .to_uint16_native()?
+            .into_iter()
+            .map(|bits| half::f16::from_bits(bits).to_f32())
+            .collect()),
+        DType::Float32 => slice.to_float32_vec(),
+        _ => slice.astype(DType::Float32)?.to_float32_vec(),
     }
-    Ok(slice.astype(DType::Float32)?.to_float32()?.to_vec())
+}
+
+/// Parallelize `encode_rows` across whole 32-element MX blocks when the chunk
+/// is large enough to amortize thread dispatch.
+fn encode_values_parallel(
+    values: &[f32],
+    values_per_word: usize,
+    packed_out: &mut Vec<u32>,
+    scales_out: &mut Vec<u8>,
+    encode_rows: &(impl Fn(&[f32], &mut Vec<u32>, &mut Vec<u8>) + Sync),
+) {
+    let block_elems = MX_GROUP_SIZE as usize;
+    let num_blocks = values.len() / block_elems;
+    let threads = std::thread::available_parallelism()
+        .map_or(1, usize::from)
+        .min(num_blocks)
+        .max(1);
+    if threads == 1 || values.len() < 16 * 1024 {
+        encode_rows(values, packed_out, scales_out);
+        return;
+    }
+
+    let chunk_blocks = num_blocks.div_ceil(threads);
+    let chunk_elems = chunk_blocks * block_elems;
+    let num_chunks = values.len().div_ceil(chunk_elems);
+    let mut partials: Vec<(Vec<u32>, Vec<u8>)> = vec![(Vec::new(), Vec::new()); num_chunks];
+
+    std::thread::scope(|scope| {
+        for (in_chunk, out_slot) in values.chunks(chunk_elems).zip(partials.iter_mut()) {
+            scope.spawn(move || {
+                let (p, s) = out_slot;
+                p.reserve(in_chunk.len() / values_per_word);
+                s.reserve(in_chunk.len() / block_elems);
+                encode_rows(in_chunk, p, s);
+            });
+        }
+    });
+
+    for (p, s) in partials {
+        packed_out.extend_from_slice(&p);
+        scales_out.extend_from_slice(&s);
+    }
 }
 
 /// Drive one of the MX encoders over a 2-D dense or 3-D expert-stack weight.
@@ -142,7 +187,7 @@ pub(crate) fn quantize_mx(
     mode: &str,
     values_per_word: i64,
     key_for_error: &str,
-    mut encode_rows: impl FnMut(&[f32], &mut Vec<u32>, &mut Vec<u8>),
+    encode_rows: impl Fn(&[f32], &mut Vec<u32>, &mut Vec<u8>) + Sync,
 ) -> Result<(MxArray, MxArray)> {
     if !matches!(
         weight.dtype()?,
@@ -186,51 +231,57 @@ pub(crate) fn quantize_mx(
 
     let leading = shape[0];
     let per_leading: i64 = shape[1..].iter().product();
+    if leading == 0 || per_leading == 0 {
+        return Ok((
+            MxArray::from_uint32(&[], &packed_shape)?,
+            MxArray::from_uint8(&[], &scales_shape)?,
+        ));
+    }
+
+    let total_elems = usize::try_from(leading.checked_mul(per_leading).ok_or_else(|| {
+        Error::from_reason(format!(
+            "{mode} quantization for '{key_for_error}' element count overflow for {shape:?}"
+        ))
+    })?)
+    .map_err(|_| {
+        Error::from_reason(format!(
+            "{mode} quantization for '{key_for_error}' negative shape {shape:?}"
+        ))
+    })?;
+    let vpw = usize::try_from(values_per_word).map_err(|_| {
+        Error::from_reason(format!(
+            "{mode} quantization for '{key_for_error}' invalid values_per_word {values_per_word}"
+        ))
+    })?;
+    let mut packed = Vec::with_capacity(total_elems / vpw);
+    let mut scales = Vec::with_capacity(total_elems / (MX_GROUP_SIZE as usize));
+
     // One host f32 copy at a time. A 3-D expert stack is what makes this
     // mandatory: read whole, it would be gigabytes before a single byte is
     // packed.
     let chunk = ((CHUNK_BYTE_BUDGET as i64 / (per_leading.max(1) * 4)).max(1)).min(leading);
-
-    let mut packed_chunks: Vec<MxArray> = Vec::new();
-    let mut scale_chunks: Vec<MxArray> = Vec::new();
-    let mut start = 0i64;
-    while start < leading {
-        let end = (start + chunk).min(leading);
-        let rows = end - start;
-        let source = weight.slice_axis(0, start, end)?;
-        let values = slice_to_f32(&source)?;
-        drop(source);
-
-        let mut packed = Vec::with_capacity((rows * per_leading / values_per_word) as usize);
-        let mut scales = Vec::with_capacity((rows * per_leading / MX_GROUP_SIZE) as usize);
-        encode_rows(&values, &mut packed, &mut scales);
+    if chunk >= leading {
+        let values = slice_to_f32(weight)?;
+        encode_values_parallel(&values, vpw, &mut packed, &mut scales, &encode_rows);
         drop(values);
+    } else {
+        let mut start = 0i64;
+        while start < leading {
+            let end = (start + chunk).min(leading);
+            let source = weight.slice_axis(0, start, end)?;
+            let values = slice_to_f32(&source)?;
+            drop(source);
 
-        let mut chunk_packed_shape = packed_shape.clone();
-        let mut chunk_scales_shape = scales_shape.clone();
-        chunk_packed_shape[0] = rows;
-        chunk_scales_shape[0] = rows;
-        packed_chunks.push(MxArray::from_uint32(&packed, &chunk_packed_shape)?);
-        scale_chunks.push(MxArray::from_uint8(&scales, &chunk_scales_shape)?);
-        crate::array::memory::synchronize_and_clear_cache();
-        start = end;
+            encode_values_parallel(&values, vpw, &mut packed, &mut scales, &encode_rows);
+            drop(values);
+
+            crate::array::memory::synchronize_and_clear_cache();
+            start = end;
+        }
     }
 
-    if packed_chunks.len() == 1 {
-        let scales = scale_chunks.pop().ok_or_else(|| {
-            Error::from_reason(format!(
-                "{mode} quantization for '{key_for_error}' produced no scale chunk"
-            ))
-        })?;
-        let packed = packed_chunks.pop().ok_or_else(|| {
-            Error::from_reason(format!(
-                "{mode} quantization for '{key_for_error}' produced no packed chunk"
-            ))
-        })?;
-        return Ok((packed, scales));
-    }
     Ok((
-        MxArray::concatenate_many(packed_chunks.iter().collect(), Some(0))?,
-        MxArray::concatenate_many(scale_chunks.iter().collect(), Some(0))?,
+        MxArray::from_uint32(&packed, &packed_shape)?,
+        MxArray::from_uint8(&scales, &scales_shape)?,
     ))
 }

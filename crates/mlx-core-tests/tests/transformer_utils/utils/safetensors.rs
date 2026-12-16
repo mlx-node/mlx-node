@@ -8,7 +8,9 @@ use mlx_core::utils::safetensors::safetensors_test_hooks::{
     load_bf16_tensor_sharded, read_passthrough_bytes, record_passthrough_sources_with,
 };
 use mlx_core::utils::safetensors::{
-    PassthroughSource, SafeTensorDType, SafeTensorsFile, save_safetensors,
+    FileIdentity, PassthroughSource, SafeTensorDType, SafeTensorsFile, load_safetensors_lazy,
+    record_passthrough_sources, record_passthrough_sources_verified, save_safetensors,
+    save_safetensors_sharded,
 };
 
 #[test]
@@ -104,6 +106,7 @@ fn test_passthrough_raw_read_matches_array_to_bytes_bf16() {
         file_offset,
         byte_len,
         dtype: DType::BFloat16,
+        file: None,
     })
     .unwrap();
 
@@ -567,6 +570,7 @@ fn test_passthrough_raw_read_rejects_out_of_range() {
         file_offset,
         byte_len: 1 << 30,
         dtype: DType::BFloat16,
+        file: None,
     });
     assert!(res.is_err(), "out-of-range read must return Err");
 
@@ -782,6 +786,7 @@ fn nocache_safetensors_reader_zero_ubc_and_bit_exact() {
         file_offset: big_file_offset,
         byte_len: big_bytes.len(),
         dtype: DType::Uint32,
+        file: None,
     })
     .expect("raw nocache read");
     assert_eq!(raw_got, big_bytes);
@@ -833,4 +838,292 @@ fn nocache_safetensors_reader_zero_ubc_and_bit_exact() {
     );
 
     std::fs::remove_dir_all(&dir).ok();
+}
+
+/// Pinned passthrough file handles must survive atomic replacement of the source
+/// shard on disk: once provenance is recorded, both `read_passthrough_bytes` and
+/// `save_safetensors_sharded` must emit v1 bytes (never v2), AND
+/// `record_passthrough_sources_verified` must reject a pre-load identity that no
+/// longer matches the replaced file.
+#[test]
+fn passthrough_pinned_handle_survives_atomic_source_replacement() {
+    let base = std::env::temp_dir().join(format!(
+        "st_passthrough_replace_{}_{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    let src_dir = base.join("src");
+    let out_dir = base.join("out");
+    std::fs::create_dir_all(&src_dir).unwrap();
+    std::fs::create_dir_all(&out_dir).unwrap();
+
+    // > 1 MiB BF16 tensor so the default raw-passthrough threshold (1 MiB) fires.
+    const ROWS: i64 = 1024;
+    const COLS: i64 = 520;
+    const NUMEL: usize = (ROWS * COLS) as usize;
+    let v1_bits: Vec<u16> = (0..NUMEL)
+        .map(|i| 0x3F80u16 ^ ((i & 0x007F) as u16))
+        .collect();
+    let v2_bits: Vec<u16> = (0..NUMEL)
+        .map(|i| 0x4100u16 ^ ((i & 0x007F) as u16))
+        .collect();
+    let sentinel_bits: Vec<u16> = vec![0xBF80u16; NUMEL];
+    assert_ne!(v1_bits, v2_bits);
+    assert_ne!(v1_bits, sentinel_bits);
+
+    let src_path = src_dir.join("model.safetensors");
+    {
+        let mut t = HashMap::new();
+        t.insert(
+            "w".to_string(),
+            MxArray::from_bfloat16(&v1_bits, &[ROWS, COLS]).unwrap(),
+        );
+        save_safetensors(&src_path, &mut t, None).unwrap();
+    }
+
+    // Capture pre-load identity, lazy-load v1, and record pinned passthrough.
+    let pre_id = FileIdentity::from_path(&src_path).unwrap();
+    let loaded_v1 = load_safetensors_lazy(&src_path).unwrap();
+    let mut prov = HashMap::new();
+    record_passthrough_sources_verified(&src_path, &pre_id, &loaded_v1, &mut prov).unwrap();
+    assert_eq!(prov.len(), 1);
+
+    let arr_v1 = loaded_v1.get("w").unwrap();
+    let entry = prov.get(&(arr_v1.as_raw_ptr() as usize)).unwrap();
+    assert!(entry.matches(arr_v1));
+    assert!(
+        entry.source.file.is_some(),
+        "recorded passthrough source must pin an open File handle"
+    );
+
+    let mut dest_passthrough = HashMap::new();
+    dest_passthrough.insert("w".to_string(), entry.source.clone());
+
+    // Atomically replace `src_path` on disk with same-sized shard v2.
+    let v2_tmp = src_dir.join("model.safetensors.v2.tmp");
+    {
+        let mut t = HashMap::new();
+        t.insert(
+            "w".to_string(),
+            MxArray::from_bfloat16(&v2_bits, &[ROWS, COLS]).unwrap(),
+        );
+        save_safetensors(&v2_tmp, &mut t, None).unwrap();
+    }
+    assert_eq!(
+        std::fs::metadata(&v2_tmp).unwrap().len(),
+        std::fs::metadata(&src_path).unwrap().len(),
+        "v1 and v2 shards must have identical byte length"
+    );
+    std::fs::rename(&v2_tmp, &src_path).unwrap();
+
+    // Confirm on-disk path now serves v2.
+    let disk_after = SafeTensorsFile::load(&src_path)
+        .unwrap()
+        .load_tensors(&src_path)
+        .unwrap();
+    assert_eq!(
+        disk_after["w"].to_uint16_native().unwrap(),
+        v2_bits,
+        "on-disk path must now contain v2"
+    );
+
+    // On Unix, verifying the stale pre-load identity against the replaced path
+    // must detect the concurrent replacement and reject passthrough recording.
+    #[cfg(unix)]
+    {
+        let mut rejected = HashMap::new();
+        let verify_res =
+            record_passthrough_sources_verified(&src_path, &pre_id, &loaded_v1, &mut rejected);
+        assert!(
+            verify_res.is_err(),
+            "record_passthrough_sources_verified must reject a concurrently replaced shard"
+        );
+        assert!(rejected.is_empty());
+    }
+
+    // Direct raw read from pinned PassthroughSource must return exact v1 bytes.
+    let expected_v1_bytes: Vec<u8> = v1_bits.iter().flat_map(|&x| x.to_le_bytes()).collect();
+    let pinned_bytes = read_passthrough_bytes(&dest_passthrough["w"]).unwrap();
+    assert_eq!(
+        pinned_bytes, expected_v1_bytes,
+        "pinned passthrough read must return v1 bytes, not replaced v2"
+    );
+
+    // Save through `save_safetensors_sharded` using a sentinel array in `tensors`
+    // (same shape/dtype, different bits) so we prove the writer actually took the
+    // raw-passthrough path AND read the pinned v1 inode (not v2, not sentinel).
+    let mut tensors_for_save = HashMap::new();
+    tensors_for_save.insert(
+        "w".to_string(),
+        MxArray::from_bfloat16(&sentinel_bits, &[ROWS, COLS]).unwrap(),
+    );
+    save_safetensors_sharded(&out_dir, &mut tensors_for_save, Some(&dest_passthrough)).unwrap();
+
+    let saved_path = out_dir.join("model.safetensors");
+    let saved = SafeTensorsFile::load(&saved_path)
+        .unwrap()
+        .load_tensors(&saved_path)
+        .unwrap();
+    assert_eq!(
+        saved["w"].to_uint16_native().unwrap(),
+        v1_bits,
+        "saved passthrough output must match v1 byte-for-byte, not replaced v2 or fallback sentinel"
+    );
+
+    std::fs::remove_dir_all(&base).ok();
+}
+
+/// Saving with passthrough directly over the source file path (or a symlink
+/// aliasing the source inode) must fail BEFORE `File::create` can truncate the
+/// source file on disk.
+#[test]
+fn save_safetensors_rejects_passthrough_source_dest_alias_without_truncating() {
+    let base = std::env::temp_dir().join(format!(
+        "st_passthrough_alias_{}_{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    let src_dir = base.join("src");
+    std::fs::create_dir_all(&src_dir).unwrap();
+
+    const ROWS: i64 = 1024;
+    const COLS: i64 = 520;
+    const NUMEL: usize = (ROWS * COLS) as usize;
+    let v1_bits: Vec<u16> = (0..NUMEL)
+        .map(|i| 0x3F80u16 ^ ((i & 0x00FF) as u16))
+        .collect();
+
+    let src_path = src_dir.join("model.safetensors");
+    {
+        let mut t = HashMap::new();
+        t.insert(
+            "w".to_string(),
+            MxArray::from_bfloat16(&v1_bits, &[ROWS, COLS]).unwrap(),
+        );
+        save_safetensors(&src_path, &mut t, None).unwrap();
+    }
+    let original_bytes = std::fs::read(&src_path).unwrap();
+
+    let mut loaded = load_safetensors_lazy(&src_path).unwrap();
+    let mut prov = HashMap::new();
+    record_passthrough_sources(&src_path, &loaded, &mut prov).unwrap();
+    assert_eq!(prov.len(), 1);
+
+    let mut dest_passthrough = HashMap::new();
+    let arr = loaded.get("w").unwrap();
+    let entry = prov.get(&(arr.as_raw_ptr() as usize)).unwrap();
+    dest_passthrough.insert("w".to_string(), entry.source.clone());
+
+    // Direct overwrite of the exact source path must fail and leave the file intact.
+    let direct_res = save_safetensors_sharded(&src_dir, &mut loaded, Some(&dest_passthrough));
+    assert!(
+        direct_res.is_err(),
+        "saving passthrough directly over its source file must return Err"
+    );
+    assert_eq!(
+        std::fs::read(&src_path).unwrap(),
+        original_bytes,
+        "source file must remain completely intact (not truncated) after rejected alias save"
+    );
+
+    // Symlink pointing at the source file must also be rejected without truncating.
+    #[cfg(unix)]
+    {
+        let link_dir = base.join("link_out");
+        std::fs::create_dir_all(&link_dir).unwrap();
+        let link_path = link_dir.join("model.safetensors");
+        std::os::unix::fs::symlink(&src_path, &link_path).unwrap();
+
+        let link_res = save_safetensors_sharded(&link_dir, &mut loaded, Some(&dest_passthrough));
+        assert!(
+            link_res.is_err(),
+            "saving passthrough through a symlink aliasing its source inode must return Err"
+        );
+        assert_eq!(
+            std::fs::read(&src_path).unwrap(),
+            original_bytes,
+            "source file must remain completely intact after rejected symlink alias save"
+        );
+    }
+
+    std::fs::remove_dir_all(&base).ok();
+}
+
+/// Filtered SafeTensors loading from an already-open pinned `File` handle must
+/// keep reading the original inode after the path on disk is atomically replaced.
+#[test]
+fn safetensors_filtered_load_from_pinned_file_survives_atomic_replacement() {
+    let base = std::env::temp_dir().join(format!(
+        "st_pinned_filtered_{}_{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    std::fs::create_dir_all(&base).unwrap();
+
+    let path = base.join("codec.safetensors");
+    {
+        let mut v1 = HashMap::new();
+        v1.insert(
+            "decoder.weight".to_string(),
+            MxArray::from_float32(&[1.0, 2.0, 3.0, 4.0], &[2, 2]).unwrap(),
+        );
+        v1.insert(
+            "encoder.weight".to_string(),
+            MxArray::from_float32(&[10.0, 20.0, 30.0, 40.0], &[2, 2]).unwrap(),
+        );
+        save_safetensors(&path, &mut v1, None).unwrap();
+    }
+
+    // Open once, read decoder keys from the pinned handle.
+    let pinned = std::fs::File::open(&path).unwrap();
+    let mut dec_file = pinned.try_clone().unwrap();
+    let st_dec = SafeTensorsFile::load_from_file(&mut dec_file).unwrap();
+    let dec = st_dec
+        .load_tensors_filtered_from_file(&mut dec_file, |k| k.starts_with("decoder."))
+        .unwrap();
+    assert_eq!(dec.len(), 1);
+    assert_eq!(
+        dec["decoder.weight"].to_float32_vec().unwrap(),
+        vec![1.0, 2.0, 3.0, 4.0]
+    );
+
+    // Atomically replace `codec.safetensors` with v2 holding different encoder weights.
+    let v2_tmp = base.join("codec.safetensors.v2.tmp");
+    {
+        let mut v2 = HashMap::new();
+        v2.insert(
+            "decoder.weight".to_string(),
+            MxArray::from_float32(&[9.0, 9.0, 9.0, 9.0], &[2, 2]).unwrap(),
+        );
+        v2.insert(
+            "encoder.weight".to_string(),
+            MxArray::from_float32(&[90.0, 90.0, 90.0, 90.0], &[2, 2]).unwrap(),
+        );
+        save_safetensors(&v2_tmp, &mut v2, None).unwrap();
+    }
+    std::fs::rename(&v2_tmp, &path).unwrap();
+
+    // Later lazy encoder load from the same pinned handle must still read v1.
+    let mut enc_file = pinned.try_clone().unwrap();
+    let st_enc = SafeTensorsFile::load_from_file(&mut enc_file).unwrap();
+    let enc = st_enc
+        .load_tensors_filtered_from_file(&mut enc_file, |k| k.starts_with("encoder."))
+        .unwrap();
+    assert_eq!(enc.len(), 1);
+    assert_eq!(
+        enc["encoder.weight"].to_float32_vec().unwrap(),
+        vec![10.0, 20.0, 30.0, 40.0],
+        "pinned filtered SafeTensors read must see v1 encoder weights, not replaced v2"
+    );
+
+    std::fs::remove_dir_all(&base).ok();
 }

@@ -109,7 +109,18 @@ enum StackItem {
     Mark,
 }
 
+#[cfg(not(feature = "test-hooks"))]
 pub(crate) fn unpickle(data: &[u8]) -> Result<PickleValue> {
+    unpickle_inner(data)
+}
+
+#[cfg(feature = "test-hooks")]
+#[doc(hidden)]
+pub fn unpickle(data: &[u8]) -> Result<PickleValue> {
+    unpickle_inner(data)
+}
+
+fn unpickle_inner(data: &[u8]) -> Result<PickleValue> {
     let mut cur = Cursor::new(data);
     let mut stack: Vec<StackItem> = Vec::new();
     let mut memo: HashMap<u32, PickleValue> = HashMap::new();
@@ -157,9 +168,25 @@ pub(crate) fn unpickle(data: &[u8]) -> Result<PickleValue> {
                         "pickle LONG1 too large for i64: {n} bytes"
                     )));
                 }
-                let mut buf = vec![0u8; n];
-                cur.read_exact(&mut buf)
-                    .map_err(|e| Error::from_reason(format!("pickle LONG1 read: {e}")))?;
+                let buf = read_bytes(&mut cur, n)?;
+                let v = long_from_bytes(&buf);
+                stack.push(StackItem::Value(PickleValue::Int(v)));
+            }
+            0x8b => {
+                // LONG4 (4-byte signed length, little-endian signed integer)
+                let n_i32 = read_i32(&mut cur)?;
+                if n_i32 < 0 {
+                    return Err(Error::from_reason(format!(
+                        "pickle LONG4 has negative byte count: {n_i32}"
+                    )));
+                }
+                let n = n_i32 as usize;
+                if n > 8 {
+                    return Err(Error::from_reason(format!(
+                        "pickle LONG4 too large for i64: {n} bytes"
+                    )));
+                }
+                let buf = read_bytes(&mut cur, n)?;
                 let v = long_from_bytes(&buf);
                 stack.push(StackItem::Value(PickleValue::Int(v)));
             }
@@ -204,7 +231,19 @@ pub(crate) fn unpickle(data: &[u8]) -> Result<PickleValue> {
             }
             0x8e => {
                 // BINBYTES8 (8-byte length)
-                let len = read_u64(&mut cur)? as usize;
+                let len_u64 = read_u64(&mut cur)?;
+                let len = usize::try_from(len_u64).map_err(|_| {
+                    Error::from_reason(format!("pickle BINBYTES8 length overflow: {len_u64}"))
+                })?;
+                let data = read_bytes(&mut cur, len)?;
+                stack.push(StackItem::Value(PickleValue::Bytes(data)));
+            }
+            0x96 => {
+                // BYTEARRAY8 (8-byte length, proto 5)
+                let len_u64 = read_u64(&mut cur)?;
+                let len = usize::try_from(len_u64).map_err(|_| {
+                    Error::from_reason(format!("pickle BYTEARRAY8 length overflow: {len_u64}"))
+                })?;
                 let data = read_bytes(&mut cur, len)?;
                 stack.push(StackItem::Value(PickleValue::Bytes(data)));
             }
@@ -224,6 +263,17 @@ pub(crate) fn unpickle(data: &[u8]) -> Result<PickleValue> {
                 let data = read_bytes(&mut cur, len)?;
                 let s = String::from_utf8(data)
                     .map_err(|e| Error::from_reason(format!("pickle string utf8: {e}")))?;
+                stack.push(StackItem::Value(PickleValue::String(s)));
+            }
+            0x8d => {
+                // BINUNICODE8 (8-byte length, proto 4)
+                let len_u64 = read_u64(&mut cur)?;
+                let len = usize::try_from(len_u64).map_err(|_| {
+                    Error::from_reason(format!("pickle BINUNICODE8 length overflow: {len_u64}"))
+                })?;
+                let data = read_bytes(&mut cur, len)?;
+                let s = String::from_utf8(data)
+                    .map_err(|e| Error::from_reason(format!("pickle BINUNICODE8 utf8: {e}")))?;
                 stack.push(StackItem::Value(PickleValue::String(s)));
             }
             b'T' => {
@@ -310,8 +360,21 @@ pub(crate) fn unpickle(data: &[u8]) -> Result<PickleValue> {
                 // SETITEM
                 let val = pop_value(&mut stack)?;
                 let key = pop_value(&mut stack)?;
-                match stack.last_mut() {
-                    Some(StackItem::Value(PickleValue::Dict(d))) => d.push((key, val)),
+                let Some(slot) = stack.last_mut() else {
+                    return Err(Error::from_reason(
+                        "pickle SETITEM: top is not a dict".to_string(),
+                    ));
+                };
+                match slot {
+                    StackItem::Value(PickleValue::Dict(d)) => d.push((key, val)),
+                    StackItem::Value(PickleValue::Object { name, args, .. })
+                        if name == "OrderedDict" =>
+                    {
+                        // OrderedDict constructed via REDUCE then populated with SETITEM.
+                        let mut pairs = ordered_dict_initial_pairs(args);
+                        pairs.push((key, val));
+                        *slot = StackItem::Value(PickleValue::Dict(pairs));
+                    }
                     _ => {
                         return Err(Error::from_reason(
                             "pickle SETITEM: top is not a dict".to_string(),
@@ -322,18 +385,22 @@ pub(crate) fn unpickle(data: &[u8]) -> Result<PickleValue> {
             b'u' => {
                 // SETITEMS
                 let items = pop_mark(&mut stack)?;
-                let pairs = items_to_pairs(items)?;
-                match stack.last_mut() {
-                    Some(StackItem::Value(PickleValue::Dict(d))) => d.extend(pairs),
-                    Some(StackItem::Value(PickleValue::Object { name, .. }))
+                let new_pairs = items_to_pairs(items)?;
+                let Some(slot) = stack.last_mut() else {
+                    return Err(Error::from_reason(
+                        "pickle SETITEMS: top is not a dict".to_string(),
+                    ));
+                };
+                match slot {
+                    StackItem::Value(PickleValue::Dict(d)) => d.extend(new_pairs),
+                    StackItem::Value(PickleValue::Object { name, args, .. })
                         if name == "OrderedDict" =>
                     {
                         // OrderedDict constructed via REDUCE then populated with SETITEMS.
-                        // Replace the Object with a plain Dict.
-                        // Safety: last_mut() is guaranteed Some — we're inside a match on it.
-                        if let Some(slot) = stack.last_mut() {
-                            *slot = StackItem::Value(PickleValue::Dict(pairs));
-                        }
+                        // Replace the Object with a plain Dict, preserving any initial pairs.
+                        let mut pairs = ordered_dict_initial_pairs(args);
+                        pairs.extend(new_pairs);
+                        *slot = StackItem::Value(PickleValue::Dict(pairs));
                     }
                     _ => {
                         return Err(Error::from_reason(
@@ -341,6 +408,29 @@ pub(crate) fn unpickle(data: &[u8]) -> Result<PickleValue> {
                         ));
                     }
                 }
+            }
+
+            // -- Sets (proto 4; represented as List) --
+            0x8f => {
+                // EMPTY_SET
+                stack.push(StackItem::Value(PickleValue::List(vec![])));
+            }
+            0x90 => {
+                // ADDITEMS: pop items until MARK, add to set/list below
+                let items = pop_mark(&mut stack)?;
+                match stack.last_mut() {
+                    Some(StackItem::Value(PickleValue::List(list))) => list.extend(items),
+                    _ => {
+                        return Err(Error::from_reason(
+                            "pickle ADDITEMS: top is not a set/list".to_string(),
+                        ));
+                    }
+                }
+            }
+            0x91 => {
+                // FROZENSET: pop items until MARK, push frozenset (List)
+                let items = pop_mark(&mut stack)?;
+                stack.push(StackItem::Value(PickleValue::List(items)));
             }
 
             // -- Object construction --
@@ -544,6 +634,17 @@ pub(crate) fn unpickle(data: &[u8]) -> Result<PickleValue> {
             }
 
             // -- Persistent ID (used by PyTorch for tensor storage references) --
+            b'P' => {
+                // PERSID (proto 0): newline-terminated ASCII persistent ID string
+                let pid_str = read_line(&mut cur)?;
+                let pid = PickleValue::String(pid_str.trim_end_matches('\r').to_string());
+                stack.push(StackItem::Value(PickleValue::Object {
+                    module: "torch".to_string(),
+                    name: "persistent_load".to_string(),
+                    args: vec![pid],
+                    state: None,
+                }));
+            }
             b'Q' => {
                 // BINPERSID: pop persistent_id, push persistent_load(pid)
                 // PyTorch pid format: ('storage', StorageClass, key, location, numel)
@@ -647,6 +748,12 @@ fn read_u64(cur: &mut Cursor<&[u8]>) -> Result<u64> {
 }
 
 fn read_bytes(cur: &mut Cursor<&[u8]>, len: usize) -> Result<Vec<u8>> {
+    let remaining = (cur.get_ref().len() as u64).saturating_sub(cur.position());
+    if (len as u64) > remaining {
+        return Err(Error::from_reason(format!(
+            "pickle read_bytes({len}): exceeds remaining {remaining} bytes"
+        )));
+    }
     let mut buf = vec![0u8; len];
     cur.read_exact(&mut buf)
         .map_err(|e| Error::from_reason(format!("pickle read_bytes({len}): {e}")))?;
@@ -724,4 +831,26 @@ fn items_to_pairs(items: Vec<PickleValue>) -> Result<Vec<(PickleValue, PickleVal
         pairs.push((key, val));
     }
     Ok(pairs)
+}
+
+fn ordered_dict_initial_pairs(args: &[PickleValue]) -> Vec<(PickleValue, PickleValue)> {
+    let Some(first) = args.first() else {
+        return Vec::new();
+    };
+    match first {
+        PickleValue::Dict(pairs) => pairs.clone(),
+        PickleValue::List(items) | PickleValue::Tuple(items) => {
+            let mut out = Vec::with_capacity(items.len());
+            for item in items {
+                match item {
+                    PickleValue::Tuple(pair) | PickleValue::List(pair) if pair.len() == 2 => {
+                        out.push((pair[0].clone(), pair[1].clone()));
+                    }
+                    _ => return Vec::new(),
+                }
+            }
+            out
+        }
+        _ => Vec::new(),
+    }
 }
