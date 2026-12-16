@@ -345,14 +345,18 @@ mod test_exposed_types {
         }
     }
 
-    /// What the store of a Tiled64 K-quant GEMM applies to its operand `aux`
-    /// (shaped as the output), as `mlx_kquant.h` `StoreEpilogue`: `aux + y`, or
-    /// `sigmoid(aux) * aux * y` with the gate as `aux`. Both give the bits of
-    /// the separate ops they replace.
+    /// What the store of a Tiled64 K-quant GEMM applies to its operand `aux`,
+    /// matching `mlx_kquant.h` `StoreEpilogue`:
+    /// - `Residual` (1): 2D `aux` (output shape) -> `aux + y`
+    /// - `Swiglu` (2): 2D `aux` (output shape) -> `sigmoid(aux) * aux * y`
+    /// - `Bias` (3): 1D `[N]` BF16 `aux` -> `y + aux[n]` (M >= 65 p128)
+    /// - `BiasGeluApprox` (4): 1D `[N]` BF16 `aux` -> `gelu_approx(y + aux[n])` (M >= 65 p128)
     #[derive(Clone, Copy, Debug, PartialEq, Eq)]
     pub enum StoreEpilogue {
         Residual = 1,
         Swiglu = 2,
+        Bias = 3,
+        BiasGeluApprox = 4,
     }
 
     /// The residual a mixer output projection adds; the result then holds the
@@ -548,15 +552,672 @@ fn planes_route_off() -> bool {
     }
 }
 
-/// A linear projection that can be either standard or quantized.
+/// Apply tanh GELU approximation, preferring the AOT Metal kernel when available
+/// and falling back cleanly to [`Activations::gelu`] on non-Metal / unsupported inputs.
+#[inline]
+fn apply_gelu_approx_metal_or_fallback(x: &MxArray) -> Result<MxArray> {
+    if crate::accelerator::metal_ops_available() {
+        // SAFETY: `x` is a live `MxArray` handle; null bias denotes no additive bias.
+        let handle = unsafe {
+            sys::mlx_qwen_image_bias_gelu_approx(x.as_raw_ptr().cast_const(), std::ptr::null())
+        };
+        if !handle.is_null() {
+            return MxArray::from_handle(handle, "qwen_image_gelu_approx");
+        }
+    }
+    Activations::gelu(x)
+}
+
+/// Whether INT8 activation quantization is enabled for Qwen-Image `SplashTiled64Q8`
+/// prefill GEMMs (`MLX_QWEN_IMAGE_INT8_ACT`, default `true`).
 ///
-/// Shared between attention, GatedDeltaNet, and SparseMoeBlock.
+/// Setting `MLX_QWEN_IMAGE_INT8_ACT=0` or `false` disables INT8 activations and forces
+/// the exact BF16-activation NAX/SIMD path via `allow_int8_act = false`.
+pub fn qwen_image_q8_int8_act_enabled() -> bool {
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ENABLED.get_or_init(|| match std::env::var("MLX_QWEN_IMAGE_INT8_ACT") {
+        Ok(val) => {
+            let trimmed = val.trim();
+            !(trimmed == "0" || trimmed.eq_ignore_ascii_case("false"))
+        }
+        Err(_) => true,
+    })
+}
+
+/// Whether Splash Tiled64 Q8 INT8 prefill (`rows > 64 && rows <= 65536`) is enabled and
+/// supported on the active Metal 4 NAX device.
+///
+/// Honors `MLX_QWEN_IMAGE_INT8_ACT`, the active C++ precision plan, `MLX_QWEN4_INT8_ACT`,
+/// and exact `bm64` pipeline readiness via `mlx_qwen4_tiled64_q8_prefill_int8_supported`.
+pub fn splash_q8_int8_prefill_available() -> bool {
+    splash_q8_int8_prefill_caps(false, false)
+}
+
+/// Exact Splash Tiled64 Q8 INT8 prefill capability query for optional fused LoRA
+/// (`bm64_lora`, `bm64_lora_gelu`) and/or fused INT8 output (`bm64[_lora]_gelu_i8out`)
+/// pipelines, honoring the active C++ precision plan and environment toggles.
+pub(crate) fn splash_q8_int8_prefill_caps(need_lora: bool, need_i8out: bool) -> bool {
+    // Ensure `MLX_QWEN4_PLAN` is synced to C++ even in Qwen-Image-only processes
+    // that have never touched `qwen4_exp`.
+    let _ = crate::models::qwen4_exp::precision::Plan::current();
+    if !qwen_image_q8_int8_act_enabled()
+        || crate::accelerator::cuda_ops_available()
+        || !crate::accelerator::metal_ops_available()
+        || !crate::accelerator::caps().metal_nax
+    {
+        return false;
+    }
+    // SAFETY: read-only capability query honoring the active C++ precision plan,
+    // `MLX_QWEN4_INT8_ACT` env, and exact `bm64[_lora|_i8out]` pipeline availability.
+    unsafe { sys::mlx_qwen4_tiled64_q8_prefill_int8_supported(need_lora, need_i8out) }
+}
+
+/// Quantize a BF16 activation `x` (`2 <= ndim <= 8`, `64 < rows <= 65536`, `K % 64 == 0`)
+/// into Splash Tiled64 per-64 symmetric INT8 `(xq, x_sa, rows)` for any batch rank.
+pub(crate) fn try_prepare_splash_q8_int8_rows(
+    x: &MxArray,
+) -> Result<Option<(MxArray, MxArray, i64)>> {
+    use crate::array::DType;
+    if !splash_q8_int8_prefill_available() || x.dtype()? != DType::BFloat16 {
+        return Ok(None);
+    }
+    let ndim = x.ndim()?;
+    if !(2..=8).contains(&ndim) {
+        return Ok(None);
+    }
+    let k = x.shape_at(ndim - 1)?;
+    if k < 64 || k % 64 != 0 {
+        return Ok(None);
+    }
+    let rows = x.size()? as i64 / k;
+    if rows <= 64 || rows > 65536 {
+        return Ok(None);
+    }
+    let (mut xq_ptr, mut x_sa_ptr) = (std::ptr::null_mut(), std::ptr::null_mut());
+    // SAFETY: `x` is a live `MxArray` handle and output slots are writable pointers.
+    let ok =
+        unsafe { sys::mlx_qwen4_tiled64_int8_quantize(x.as_raw_ptr(), &mut xq_ptr, &mut x_sa_ptr) };
+    if !ok || xq_ptr.is_null() || x_sa_ptr.is_null() {
+        if !xq_ptr.is_null() {
+            unsafe { sys::mlx_array_delete(xq_ptr) };
+        }
+        if !x_sa_ptr.is_null() {
+            unsafe { sys::mlx_array_delete(x_sa_ptr) };
+        }
+        return Ok(None);
+    }
+    let xq_res = MxArray::from_handle(xq_ptr, "splash_tiled64_q8_int8_xq");
+    let x_sa_res = MxArray::from_handle(x_sa_ptr, "splash_tiled64_q8_int8_x_sa");
+    Ok(Some((xq_res?, x_sa_res?, rows)))
+}
+
+/// Quantize a BF16 activation `x` ONCE into Splash Tiled64 per-64 symmetric INT8
+/// `(xq, x_sa, rows, out_ndim)` so sibling `SplashTiled64Q8` projections (e.g. Q/K/V)
+/// share a single quantization pass.
+pub fn try_prepare_splash_q8_int8(x: &MxArray) -> Result<Option<(MxArray, MxArray, i32, i32)>> {
+    let ndim = x.ndim()?;
+    if ndim != 2 && !(ndim == 3 && x.shape_at(0)? == 1) {
+        return Ok(None);
+    }
+    let Some((xq, x_sa, rows)) = try_prepare_splash_q8_int8_rows(x)? else {
+        return Ok(None);
+    };
+    Ok(Some((xq, x_sa, rows as i32, ndim as i32)))
+}
+
+/// Metal 4 NAX Splash-layout Tiled64 symmetric `Q8_0` linear projection with optional
+/// fused 1D `[out_features]` BF16 bias and tanh-GELU epilogues.
+///
+/// Repacks row-major GGUF `Q8_0` (`weight [N, K/4]` u32, `scales [N, K/32]` f16) into
+/// `plane0 [N/64, K/32, 64, 32]` u8 + `meta [N/64, K/32, 64]` f16 once at load time,
+/// replacing MLX affine `Q8_0` across every regime (`M = 1..=2` Splash column GEMV,
+/// `M = 3..=64` NAX register-dequant tiles, `M > 64` INT8-act NAX prefill with shared
+/// `(xq, x_sa)` across QKV).
+pub struct SplashTiled64Q8Linear {
+    plane0: MxArray,
+    meta: MxArray,
+    bias: Option<MxArray>,
+    out_features: i64,
+    in_features: i64,
+}
+
+impl SplashTiled64Q8Linear {
+    /// Attempt to lazily repack row-major symmetric `Q8_0` `(weight, scales)` into
+    /// Splash Tiled64 `(plane0, meta)` on Metal NAX, pushing both outputs onto
+    /// `pending_eval` for one batched GPU evaluation instead of per-layer syncs.
+    pub fn try_repack_from_q8_deferred(
+        weight: &MxArray,
+        scales: &MxArray,
+        bias: Option<MxArray>,
+        pending_eval: &mut Vec<MxArray>,
+    ) -> Result<Option<Self>> {
+        use crate::array::DType;
+        let _ = crate::models::qwen4_exp::precision::Plan::current();
+        if crate::accelerator::cuda_ops_available()
+            || !unsafe {
+                sys::mlx_metal_is_available()
+                    && sys::mlx_metal_is_nax_available()
+                    && sys::mlx_qwen4_tiled64_q8_bias_epilogue_supported()
+            }
+        {
+            return Ok(None);
+        }
+        if weight.ndim()? != 2
+            || weight.dtype()? != DType::Uint32
+            || scales.ndim()? != 2
+            || scales.dtype()? != DType::Float16
+        {
+            return Ok(None);
+        }
+        let out_features = weight.shape_at(0)?;
+        let in_features = weight.shape_at(1)? * 4;
+        if out_features < 64 || out_features % 64 != 0 || in_features < 64 || in_features % 64 != 0
+        {
+            return Ok(None);
+        }
+        if scales.shape_at(0)? != out_features || scales.shape_at(1)? != in_features / 32 {
+            return Ok(None);
+        }
+        if let Some(ref b) = bias
+            && (b.ndim()? != 1 || b.shape_at(0)? != out_features || b.dtype()? != DType::BFloat16)
+        {
+            return Ok(None);
+        }
+        let (mut p0, mut meta_ptr) = (std::ptr::null_mut(), std::ptr::null_mut());
+        // SAFETY: live `MxArray` handles and writable output slots.
+        let ok = unsafe {
+            sys::mlx_qwen4_repack_q8_to_tiled64(
+                weight.as_raw_ptr(),
+                scales.as_raw_ptr(),
+                &mut p0,
+                &mut meta_ptr,
+            )
+        };
+        if !ok || p0.is_null() || meta_ptr.is_null() {
+            if !p0.is_null() {
+                unsafe { sys::mlx_array_delete(p0) };
+            }
+            if !meta_ptr.is_null() {
+                unsafe { sys::mlx_array_delete(meta_ptr) };
+            }
+            return Ok(None);
+        }
+        let plane0 = MxArray::from_handle(p0, "splash_tiled64_q8_plane0")?;
+        let meta = MxArray::from_handle(meta_ptr, "splash_tiled64_q8_meta")?;
+        pending_eval.push(plane0.clone());
+        pending_eval.push(meta.clone());
+        Ok(Some(Self {
+            plane0,
+            meta,
+            bias,
+            out_features,
+            in_features,
+        }))
+    }
+
+    pub fn out_features(&self) -> i64 {
+        self.out_features
+    }
+
+    pub fn in_features(&self) -> i64 {
+        self.in_features
+    }
+
+    pub fn bias(&self) -> Option<&MxArray> {
+        self.bias.as_ref()
+    }
+
+    pub fn plane0(&self) -> &MxArray {
+        &self.plane0
+    }
+
+    pub fn meta(&self) -> &MxArray {
+        &self.meta
+    }
+
+    /// Reconstruct the dense Float32 `[out_features, in_features]` weight matrix
+    /// (inverse of `qwen4_repack_q8_to_tiled64`).
+    pub fn dequantized_weight(&self) -> Result<MxArray> {
+        use crate::array::DType;
+        let n_tiles = self.plane0.shape_at(0)?;
+        let groups = self.plane0.shape_at(1)?;
+        let codes = self
+            .plane0
+            .reshape(&[n_tiles, groups, 64, 4, 2, 4])?
+            .transpose(Some(&[0, 2, 1, 4, 3, 5]))?
+            .reshape(&[self.out_features, groups, 32])?
+            .view(DType::Int8)?
+            .astype(DType::Float32)?;
+        let scales = self
+            .meta
+            .transpose(Some(&[0, 2, 1]))?
+            .reshape(&[self.out_features, groups, 1])?
+            .astype(DType::Float32)?;
+        codes
+            .mul(&scales)?
+            .reshape(&[self.out_features, self.in_features])
+    }
+
+    /// Reconstruct the row-major affine `Q8_0` `(weight [N, K/4] u32, scales [N, K/32] f16,
+    /// biases [N, K/32] f16)` representation (exact inverse of `qwen4_repack_q8_to_tiled64`).
+    ///
+    /// Used only on the non-BF16 (`Float16` / `Float32`) fallback path so inputs keep exact
+    /// packed `mlx_quantized_matmul` semantics without retaining duplicate weight storage.
+    fn unpack_affine_q8(&self) -> Result<(MxArray, MxArray, MxArray)> {
+        use crate::array::DType;
+        let n_tiles = self.plane0.shape_at(0)?;
+        let groups = self.plane0.shape_at(1)?;
+        // Undo the `^ 0x80808080u` sign-bit flip from `qwen4_repack_q8_to_tiled64`:
+        // for any `u8`, wrapping `+ 0x80` is bit-identical to `^ 0x80`, and the
+        // elementwise op materializes a row-contiguous `[N, K]` `u8` buffer ready
+        // for zero-copy `view(Uint32)` -> `[N, K/4]`.
+        let sign_flip = MxArray::from_uint8(&[0x80], &[1])?;
+        let weight = self
+            .plane0
+            .reshape(&[n_tiles, groups, 64, 4, 2, 4])?
+            .transpose(Some(&[0, 2, 1, 4, 3, 5]))?
+            .reshape(&[self.out_features, self.in_features])?
+            .add(&sign_flip)?
+            .view(DType::Uint32)?;
+        let scales = self
+            .meta
+            .transpose(Some(&[0, 2, 1]))?
+            .reshape(&[self.out_features, groups])?;
+        let biases = scales.mul_scalar(-128.0)?.astype(DType::Float16)?;
+        Ok((weight, scales, biases))
+    }
+
+    /// Forward pass: `x @ W^T + bias` (with 1D bias fused in the GEMM epilogue).
+    pub fn forward(&self, x: &MxArray) -> Result<MxArray> {
+        self.forward_with_epilogue(x, false)
+    }
+
+    /// Forward pass with fused tanh-GELU epilogue: `gelu_approx(x @ W^T + bias)`.
+    pub fn forward_with_gelu_approx(&self, x: &MxArray) -> Result<MxArray> {
+        self.forward_with_epilogue(x, true)
+    }
+
+    fn forward_with_epilogue(&self, x: &MxArray, gelu_approx: bool) -> Result<MxArray> {
+        use crate::array::DType;
+        const MAX_SPLASH_Q8_ROWS: i64 = 65_536;
+
+        let _ = crate::models::qwen4_exp::precision::Plan::current();
+        let orig_dtype = x.dtype()?;
+        let x_shape = x.shape()?;
+        let x_ndim = x_shape.len();
+        if x_ndim == 0 || x_shape[x_ndim - 1] != self.in_features {
+            return Err(Error::from_reason(format!(
+                "SplashTiled64Q8Linear::forward_with_epilogue: expected trailing dim {}, got {:?}",
+                self.in_features,
+                x_shape.as_ref(),
+            )));
+        }
+
+        let mut out_shape: Vec<i64> = x_shape.to_vec();
+        out_shape[x_ndim - 1] = self.out_features;
+        let total_rows: i64 = x_shape[..x_ndim - 1].iter().copied().product();
+        if total_rows == 0 {
+            return MxArray::zeros(&out_shape, Some(orig_dtype));
+        }
+
+        if orig_dtype != DType::BFloat16 {
+            // Preserve exact packed affine `Q8_0` semantics for non-BF16 (`Float16` / `Float32`)
+            // inputs, avoiding BF16 narrowing (which overflows finite FP16 values like 65504)
+            // and dense FP32 NAX TF32 matmul truncation on small/medium batches.
+            let (weight, scales, biases) = self.unpack_affine_q8()?;
+            let handle = unsafe {
+                sys::mlx_quantized_matmul(
+                    x.as_raw_ptr(),
+                    weight.as_raw_ptr(),
+                    scales.as_raw_ptr(),
+                    biases.as_raw_ptr(),
+                    true,
+                    32,
+                    8,
+                    c"affine".as_ptr(),
+                )
+            };
+            let mut y = MxArray::from_handle(handle, "splash_q8_affine_fallback")?;
+            if let Some(ref b) = self.bias {
+                y = y.add(b)?;
+            }
+            if y.dtype()? != orig_dtype {
+                y = y.astype(orig_dtype)?;
+            }
+            if gelu_approx {
+                y = apply_gelu_approx_metal_or_fallback(&y)?;
+            }
+            return Ok(y);
+        }
+
+        let (epilogue, aux_ptr, apply_gelu_after) = match &self.bias {
+            Some(b) => (if gelu_approx { 5 } else { 4 }, b.as_raw_ptr(), false),
+            None => (0, std::ptr::null_mut(), gelu_approx),
+        };
+        let allow_int8_act = qwen_image_q8_int8_act_enabled();
+
+        let call_native = |input: &MxArray| -> Result<MxArray> {
+            // SAFETY: live `MxArray` handles; `aux_ptr` is non-null iff `epilogue` is 4 or 5.
+            let raw = unsafe {
+                sys::mlx_qwen4_tiled64_q8_linear_ex(
+                    input.as_raw_ptr(),
+                    self.plane0.as_raw_ptr(),
+                    self.meta.as_raw_ptr(),
+                    aux_ptr,
+                    epilogue,
+                    allow_int8_act,
+                )
+            };
+            if raw.is_null() {
+                return Err(Error::from_reason(format!(
+                    "SplashTiled64Q8Linear::forward_with_epilogue failed (x shape={:?}, dtype={orig_dtype:?}, out={}, in={}, epilogue={epilogue})",
+                    input.shape()?.as_ref(),
+                    self.out_features,
+                    self.in_features,
+                )));
+            }
+            MxArray::from_handle(raw, "splash_tiled64_q8_linear_ex")
+        };
+
+        let mut out = if total_rows > MAX_SPLASH_Q8_ROWS {
+            // Splash Tiled64 Q8 kernels cap flattened rows at 65,536; split oversized
+            // batches (e.g., direct multi-image transformer calls) into supported row
+            // chunks so we never drop previously accepted shapes.
+            let flat = x.reshape(&[total_rows, self.in_features])?;
+            let num_chunks = ((total_rows + MAX_SPLASH_Q8_ROWS - 1) / MAX_SPLASH_Q8_ROWS) as usize;
+            let mut chunks = Vec::with_capacity(num_chunks);
+            let mut start = 0i64;
+            while start < total_rows {
+                let end = (start + MAX_SPLASH_Q8_ROWS).min(total_rows);
+                let slice = flat.slice_axis(0, start, end)?;
+                chunks.push(call_native(&slice)?);
+                start = end;
+            }
+            let refs: Vec<&MxArray> = chunks.iter().collect();
+            MxArray::concatenate_many(refs, Some(0))?.reshape(&out_shape)?
+        } else if x_ndim == 1 {
+            let x_2d = x.reshape(&[1, self.in_features])?;
+            call_native(&x_2d)?.reshape(&out_shape)?
+        } else {
+            call_native(x)?
+        };
+
+        if apply_gelu_after {
+            out = apply_gelu_approx_metal_or_fallback(&out)?;
+        }
+        Ok(out)
+    }
+
+    /// Forward pass consuming pre-quantized INT8 activation `(xq, x_sa)` from
+    /// [`try_prepare_splash_q8_int8`], avoiding duplicate activation quantization
+    /// across sibling QKV projections. Returns `Ok(None)` if unsupported/declined.
+    pub fn forward_prequantized(
+        &self,
+        xq: &MxArray,
+        x_sa: &MxArray,
+        rows: i32,
+        out_ndim: i32,
+        gelu_approx: bool,
+    ) -> Result<Option<MxArray>> {
+        let _ = crate::models::qwen4_exp::precision::Plan::current();
+        if !qwen_image_q8_int8_act_enabled() {
+            return Ok(None);
+        }
+        let (epilogue, aux_ptr) = match &self.bias {
+            Some(b) => (if gelu_approx { 5 } else { 4 }, b.as_raw_ptr()),
+            None if !gelu_approx => (0, std::ptr::null_mut()),
+            None => return Ok(None),
+        };
+        // SAFETY: live `MxArray` handles; `aux_ptr` is non-null iff `epilogue` is 4 or 5.
+        let raw = unsafe {
+            sys::mlx_qwen4_tiled64_q8_prefill_int8(
+                xq.as_raw_ptr(),
+                x_sa.as_raw_ptr(),
+                self.plane0.as_raw_ptr(),
+                self.meta.as_raw_ptr(),
+                aux_ptr,
+                rows,
+                epilogue,
+                out_ndim,
+            )
+        };
+        if raw.is_null() {
+            return Ok(None);
+        }
+        MxArray::from_handle(raw, "splash_tiled64_q8_prefill_int8").map(Some)
+    }
+
+    /// Forward pass consuming pre-quantized INT8 activation `(xq, x_sa)` with fused BF16
+    /// LoRA Up (`+ optional 1D bias [+ tanh-GELU]`) in a single Metal 4 NAX `bm64` dispatch.
+    ///
+    /// Returns `Ok(None)` when off-contract (`rows < 64 || rows > 65536`, non-NAX, INT8 act
+    /// disabled, unsupported dtype/shape/rank, or kernel unavailable) so callers fall back cleanly.
+    #[allow(clippy::too_many_arguments)]
+    pub fn forward_prequantized_with_lora(
+        &self,
+        xq: &MxArray,
+        x_sa: &MxArray,
+        rows: i64,
+        out_shape: &[i64],
+        lora_h: &MxArray,
+        lora_up: &MxArray,
+        gelu_approx: bool,
+    ) -> Result<Option<MxArray>> {
+        use crate::array::DType;
+        let _ = crate::models::qwen4_exp::precision::Plan::current();
+        if !qwen_image_q8_int8_act_enabled()
+            || crate::accelerator::cuda_ops_available()
+            || !crate::accelerator::metal_ops_available()
+            || !crate::accelerator::caps().metal_nax
+        {
+            return Ok(None);
+        }
+        if !(64..=65_536).contains(&rows) || !(2..=8).contains(&out_shape.len()) {
+            return Ok(None);
+        }
+        if *out_shape.last().unwrap_or(&0) != self.out_features {
+            return Ok(None);
+        }
+        if lora_h.dtype()? != DType::BFloat16 || lora_up.dtype()? != DType::BFloat16 {
+            return Ok(None);
+        }
+        let Ok(orig_m) = i32::try_from(rows) else {
+            return Ok(None);
+        };
+        let Ok(out_ndim) = i32::try_from(out_shape.len()) else {
+            return Ok(None);
+        };
+        let mut out_shape_i32 = Vec::with_capacity(out_shape.len());
+        for &dim in out_shape {
+            let Ok(d) = i32::try_from(dim) else {
+                return Ok(None);
+            };
+            out_shape_i32.push(d);
+        }
+        let (epilogue, bias_ptr) = match &self.bias {
+            Some(b) => (if gelu_approx { 5 } else { 4 }, b.as_raw_ptr().cast_const()),
+            None => (if gelu_approx { 5 } else { 0 }, std::ptr::null()),
+        };
+        // SAFETY: all non-null pointers are live `MxArray` handles and `out_shape_i32` has
+        // length `out_ndim`. C++ validates all contracts and returns null on decline.
+        let raw = unsafe {
+            sys::mlx_qwen4_tiled64_q8_prefill_int8_lora(
+                xq.as_raw_ptr().cast_const(),
+                x_sa.as_raw_ptr().cast_const(),
+                self.plane0.as_raw_ptr().cast_const(),
+                self.meta.as_raw_ptr().cast_const(),
+                bias_ptr,
+                lora_h.as_raw_ptr().cast_const(),
+                lora_up.as_raw_ptr().cast_const(),
+                orig_m,
+                out_ndim,
+                out_shape_i32.as_ptr(),
+                epilogue,
+            )
+        };
+        if raw.is_null() {
+            return Ok(None);
+        }
+        MxArray::from_handle(raw, "splash_tiled64_q8_prefill_int8_lora").map(Some)
+    }
+
+    /// Forward pass consuming pre-quantized INT8 activation `(xq, x_sa)` with fused optional
+    /// BF16 LoRA Up + optional 1D bias + tanh-GELU + Splash Tiled64 INT8 `(xq, x_sa)` emission
+    /// for a downstream `SplashTiled64Q8Linear` (e.g. `fc1 -> fc2`).
+    ///
+    /// When `emit_bf16 == false`, skips allocating/writing the BF16 intermediate tensor
+    /// (`Ok(Some((None, xq, x_sa)))`). Returns `Ok(None)` when off-contract or declined.
+    #[allow(clippy::too_many_arguments)]
+    pub fn forward_prequantized_gelu_i8out(
+        &self,
+        xq: &MxArray,
+        x_sa: &MxArray,
+        rows: i64,
+        out_shape: &[i64],
+        lora: Option<(&MxArray, &MxArray)>,
+        emit_bf16: bool,
+    ) -> Result<Option<(Option<MxArray>, MxArray, MxArray)>> {
+        use crate::array::DType;
+        let _ = crate::models::qwen4_exp::precision::Plan::current();
+        if !qwen_image_q8_int8_act_enabled()
+            || crate::accelerator::cuda_ops_available()
+            || !crate::accelerator::metal_ops_available()
+            || !crate::accelerator::caps().metal_nax
+        {
+            return Ok(None);
+        }
+        if !(64..=65_536).contains(&rows) {
+            return Ok(None);
+        }
+        let Ok(orig_m) = i32::try_from(rows) else {
+            return Ok(None);
+        };
+        let mut out_shape_i32 = Vec::new();
+        let (out_ndim, out_shape_ptr) = if emit_bf16 {
+            if !(2..=8).contains(&out_shape.len())
+                || *out_shape.last().unwrap_or(&0) != self.out_features
+            {
+                return Ok(None);
+            }
+            let Ok(ndim) = i32::try_from(out_shape.len()) else {
+                return Ok(None);
+            };
+            out_shape_i32.reserve(out_shape.len());
+            for &dim in out_shape {
+                let Ok(d) = i32::try_from(dim) else {
+                    return Ok(None);
+                };
+                out_shape_i32.push(d);
+            }
+            (ndim, out_shape_i32.as_ptr())
+        } else {
+            (0i32, std::ptr::null())
+        };
+        let (lora_h_ptr, lora_up_ptr) = match lora {
+            Some((lh, lup)) => {
+                if lh.dtype()? != DType::BFloat16 || lup.dtype()? != DType::BFloat16 {
+                    return Ok(None);
+                }
+                (lh.as_raw_ptr().cast_const(), lup.as_raw_ptr().cast_const())
+            }
+            None => (std::ptr::null(), std::ptr::null()),
+        };
+        let bias_ptr = self
+            .bias
+            .as_ref()
+            .map_or(std::ptr::null(), |b| b.as_raw_ptr().cast_const());
+        let mut out_y = std::ptr::null_mut();
+        let mut out_xq = std::ptr::null_mut();
+        let mut out_x_sa = std::ptr::null_mut();
+        // SAFETY: all non-null inputs are live `MxArray` handles; out slots are writable.
+        let ok = unsafe {
+            sys::mlx_qwen4_tiled64_q8_prefill_int8_gelu_i8out(
+                xq.as_raw_ptr().cast_const(),
+                x_sa.as_raw_ptr().cast_const(),
+                self.plane0.as_raw_ptr().cast_const(),
+                self.meta.as_raw_ptr().cast_const(),
+                bias_ptr,
+                lora_h_ptr,
+                lora_up_ptr,
+                orig_m,
+                out_ndim,
+                out_shape_ptr,
+                emit_bf16,
+                if emit_bf16 {
+                    &mut out_y
+                } else {
+                    std::ptr::null_mut()
+                },
+                &mut out_xq,
+                &mut out_x_sa,
+            )
+        };
+        if !ok || (emit_bf16 && out_y.is_null()) || out_xq.is_null() || out_x_sa.is_null() {
+            if !out_y.is_null() {
+                unsafe { sys::mlx_array_delete(out_y) };
+            }
+            if !out_xq.is_null() {
+                unsafe { sys::mlx_array_delete(out_xq) };
+            }
+            if !out_x_sa.is_null() {
+                unsafe { sys::mlx_array_delete(out_x_sa) };
+            }
+            return Ok(None);
+        }
+        if !emit_bf16 && !out_y.is_null() {
+            unsafe { sys::mlx_array_delete(out_y) };
+        }
+        let y_res = if emit_bf16 {
+            Some(MxArray::from_handle(
+                out_y,
+                "splash_tiled64_q8_gelu_i8out:y",
+            ))
+        } else {
+            None
+        };
+        let xq_res = MxArray::from_handle(out_xq, "splash_tiled64_q8_gelu_i8out:xq");
+        let x_sa_res = MxArray::from_handle(out_x_sa, "splash_tiled64_q8_gelu_i8out:x_sa");
+        let y = match y_res {
+            Some(r) => Some(r?),
+            None => None,
+        };
+        Ok(Some((y, xq_res?, x_sa_res?)))
+    }
+}
+
+/// A linear projection that can be either standard, quantized, or Metal NAX Splash Tiled64 Q8.
+///
+/// Shared between attention, GatedDeltaNet, SparseMoeBlock, and Qwen-Image DiT.
 pub enum LinearProj {
     Standard(Linear),
     Quantized(QuantizedLinear),
+    SplashTiled64Q8(SplashTiled64Q8Linear),
 }
 
 impl LinearProj {
+    /// Whether this projection uses Metal 4 NAX Splash Tiled64 Q8 weights.
+    #[inline]
+    pub fn is_splash_tiled64_q8(&self) -> bool {
+        matches!(self, Self::SplashTiled64Q8(_))
+    }
+
+    /// Borrow the underlying [`SplashTiled64Q8Linear`] if this projection uses Splash Tiled64 Q8.
+    #[inline]
+    pub fn as_splash_tiled64_q8(&self) -> Option<&SplashTiled64Q8Linear> {
+        match self {
+            Self::SplashTiled64Q8(l) => Some(l),
+            _ => None,
+        }
+    }
+
+    /// Borrow the underlying [`QuantizedLinear`] if this projection is quantized.
+    #[inline]
+    pub fn as_quantized(&self) -> Option<&QuantizedLinear> {
+        match self {
+            Self::Quantized(l) => Some(l),
+            _ => None,
+        }
+    }
     #[cfg(not(feature = "test-hooks"))]
     pub(crate) fn supports_prepared_sg8(&self) -> bool {
         matches!(self, Self::Quantized(q) if q.supports_prepared_sg8())
@@ -788,7 +1449,7 @@ impl LinearProj {
     pub(crate) fn store_epilogue_route(&self, rows: i64, k: i64) -> Result<bool> {
         match self {
             LinearProj::Quantized(q) => q.store_epilogue_route(rows, k),
-            LinearProj::Standard(_) => Ok(false),
+            LinearProj::Standard(_) | LinearProj::SplashTiled64Q8(_) => Ok(false),
         }
     }
 
@@ -878,6 +1539,7 @@ impl LinearProj {
                 }
                 lin.forward(x)
             }
+            Self::SplashTiled64Q8(sq8) => sq8.forward(x),
         }
     }
 
@@ -911,6 +1573,7 @@ impl LinearProj {
                 }
                 lin.forward(x)
             }
+            Self::SplashTiled64Q8(sq8) => sq8.forward(x),
         }
     }
 
@@ -942,6 +1605,7 @@ impl LinearProj {
                 }
                 forward_per_lane(x, |lane| lin.forward(lane))
             }
+            Self::SplashTiled64Q8(sq8) => forward_per_lane(x, |lane| sq8.forward(lane)),
         }
     }
 
@@ -983,6 +1647,22 @@ impl LinearProj {
         match self {
             LinearProj::Standard(l) => l.forward(x),
             LinearProj::Quantized(l) => l.forward(x),
+            LinearProj::SplashTiled64Q8(l) => l.forward(x),
+        }
+    }
+
+    /// Forward pass with fused tanh-GELU epilogue: `gelu_approx(self.forward(x))`.
+    ///
+    /// On Metal 4 NAX, fuses 1D bias + tanh-GELU directly into the GEMM store for both
+    /// `SplashTiled64Q8` and supported `Quantized` Tiled64 K-quant layers (`M >= 65`).
+    pub fn forward_with_gelu_approx(&self, x: &MxArray) -> Result<MxArray> {
+        match self {
+            LinearProj::Standard(l) => {
+                let out = l.forward(x)?;
+                apply_gelu_approx_metal_or_fallback(&out)
+            }
+            LinearProj::Quantized(l) => l.forward_with_gelu_approx(x),
+            LinearProj::SplashTiled64Q8(l) => l.forward_with_gelu_approx(x),
         }
     }
 
@@ -1014,20 +1694,18 @@ impl LinearProj {
     pub fn set_weight(&mut self, w: &MxArray, name: &str) -> Result<()> {
         match self {
             LinearProj::Standard(l) => l.set_weight(w),
-            LinearProj::Quantized(_) => Err(Error::from_reason(format!(
-                "Cannot set weight on quantized {}",
-                name
-            ))),
+            LinearProj::Quantized(_) | LinearProj::SplashTiled64Q8(_) => Err(Error::from_reason(
+                format!("Cannot set weight on quantized {}", name),
+            )),
         }
     }
 
     pub fn set_bias(&mut self, b: Option<&MxArray>, name: &str) -> Result<()> {
         match self {
             LinearProj::Standard(l) => l.set_bias(b),
-            LinearProj::Quantized(_) => Err(Error::from_reason(format!(
-                "Cannot set bias on quantized {}",
-                name
-            ))),
+            LinearProj::Quantized(_) | LinearProj::SplashTiled64Q8(_) => Err(Error::from_reason(
+                format!("Cannot set bias on quantized {}", name),
+            )),
         }
     }
 
@@ -1039,6 +1717,7 @@ impl LinearProj {
         match self {
             LinearProj::Standard(l) => l.get_weight(),
             LinearProj::Quantized(ql) => ql.get_weight().clone(),
+            LinearProj::SplashTiled64Q8(sq8) => sq8.plane0.clone(),
         }
     }
 
@@ -1046,6 +1725,7 @@ impl LinearProj {
         match self {
             LinearProj::Standard(l) => l.ensure_cuda_device(),
             LinearProj::Quantized(ql) => ql.ensure_cuda_device(),
+            LinearProj::SplashTiled64Q8(_) => Ok(0),
         }
     }
 
@@ -1057,6 +1737,7 @@ impl LinearProj {
         match self {
             LinearProj::Standard(l) => Ok(l.get_weight()),
             LinearProj::Quantized(ql) => ql.dequantized_weight(),
+            LinearProj::SplashTiled64Q8(sq8) => sq8.dequantized_weight(),
         }
     }
 
@@ -1072,6 +1753,9 @@ impl LinearProj {
                 .get_weight()
                 .take(&MxArray::from_uint32(row_ids, &[row_ids.len() as i64])?, 0),
             LinearProj::Quantized(ql) => ql.take_dequantized_rows(row_ids),
+            LinearProj::SplashTiled64Q8(sq8) => sq8
+                .dequantized_weight()?
+                .take(&MxArray::from_uint32(row_ids, &[row_ids.len() as i64])?, 0),
         }
     }
 
@@ -1081,7 +1765,10 @@ impl LinearProj {
     /// emitting a quantized projection's stale dense `weight` as if it were
     /// a valid bf16 tensor (see `Qwen3_5MTPModule::has_quantized_weights`).
     pub fn is_quantized(&self) -> bool {
-        matches!(self, LinearProj::Quantized(_))
+        matches!(
+            self,
+            LinearProj::Quantized(_) | LinearProj::SplashTiled64Q8(_)
+        )
     }
 
     /// Whether any tensor backing this projection is already settled in CUDA
@@ -1093,6 +1780,7 @@ impl LinearProj {
                     || l.get_bias().is_some_and(|b| b.is_settled_cuda_host())
             }
             LinearProj::Quantized(ql) => ql.has_settled_cuda_host_storage(),
+            LinearProj::SplashTiled64Q8(_) => false,
         }
     }
 
@@ -1109,13 +1797,49 @@ impl LinearProj {
         }
     }
 
+    /// Deferred variant of [`Self::concat_rows`] that pushes newly created
+    /// lazy arrays onto `pending_eval` instead of evaluating them immediately.
+    pub fn concat_rows_deferred(
+        &self,
+        other: &LinearProj,
+        pending_eval: &mut Vec<MxArray>,
+    ) -> Result<Option<LinearProj>> {
+        match (self, other) {
+            (LinearProj::Quantized(a), LinearProj::Quantized(b)) => Ok(a
+                .concat_rows_deferred(b, pending_eval)?
+                .map(LinearProj::Quantized)),
+            _ => Ok(None),
+        }
+    }
+
+    /// Deferred N-way row-merge of two or more quantized projections in a
+    /// single axis-0 `concatenate_many` per field (e.g. Q+K+V without an
+    /// intermediate Q+K buffer), pushing the resulting arrays onto
+    /// `pending_eval` for one batched GPU evaluation.
+    pub fn concat_rows_slice(
+        layers: &[&LinearProj],
+        pending_eval: &mut Vec<MxArray>,
+    ) -> Result<Option<LinearProj>> {
+        if layers.len() < 2 {
+            return Ok(None);
+        }
+        let mut qls = Vec::with_capacity(layers.len());
+        for layer in layers {
+            match layer {
+                LinearProj::Quantized(ql) => qls.push(ql),
+                LinearProj::Standard(_) | LinearProj::SplashTiled64Q8(_) => return Ok(None),
+            }
+        }
+        Ok(QuantizedLinear::concat_rows_slice(&qls, pending_eval)?.map(LinearProj::Quantized))
+    }
+
     /// Row-slice view of a quantized projection — see
     /// [`QuantizedLinear::slice_rows`]. `Err` on a dense projection (dense
     /// callers have their own slicing) or a non-plain quantized projection.
     pub fn slice_rows(&self, start: i64, end: i64) -> Result<LinearProj> {
         match self {
             LinearProj::Quantized(ql) => Ok(LinearProj::Quantized(ql.slice_rows(start, end)?)),
-            LinearProj::Standard(_) => Err(Error::from_reason(
+            LinearProj::Standard(_) | LinearProj::SplashTiled64Q8(_) => Err(Error::from_reason(
                 "LinearProj::slice_rows requires a quantized projection",
             )),
         }
@@ -1127,7 +1851,7 @@ impl LinearProj {
     pub(crate) fn amax_key(&self) -> Option<&str> {
         match self {
             LinearProj::Quantized(ql) => ql.amax_key(),
-            LinearProj::Standard(_) => None,
+            LinearProj::Standard(_) | LinearProj::SplashTiled64Q8(_) => None,
         }
     }
 
@@ -1137,7 +1861,7 @@ impl LinearProj {
     pub(crate) fn with_amax_key(self, amax_key: Option<String>) -> Self {
         match self {
             LinearProj::Quantized(ql) => LinearProj::Quantized(ql.with_amax_key(amax_key)),
-            LinearProj::Standard(_) => self,
+            LinearProj::Standard(_) | LinearProj::SplashTiled64Q8(_) => self,
         }
     }
 
@@ -1146,7 +1870,7 @@ impl LinearProj {
     pub fn with_amax_key(self, amax_key: Option<String>) -> Self {
         match self {
             LinearProj::Quantized(ql) => LinearProj::Quantized(ql.with_amax_key(amax_key)),
-            LinearProj::Standard(_) => self,
+            LinearProj::Standard(_) | LinearProj::SplashTiled64Q8(_) => self,
         }
     }
 
@@ -1156,6 +1880,7 @@ impl LinearProj {
         match self {
             LinearProj::Standard(l) => Ok(l.get_weight().shape()?[0]),
             LinearProj::Quantized(ql) => Ok(ql.get_weight().shape()?[0]),
+            LinearProj::SplashTiled64Q8(sq8) => Ok(sq8.out_features),
         }
     }
 
@@ -1166,6 +1891,7 @@ impl LinearProj {
         match self {
             LinearProj::Standard(l) => Ok(l.get_weight().shape()?[0]),
             LinearProj::Quantized(ql) => Ok(ql.get_weight().shape()?[0]),
+            LinearProj::SplashTiled64Q8(sq8) => Ok(sq8.out_features),
         }
     }
 
@@ -1186,7 +1912,7 @@ impl LinearProj {
     pub(crate) fn tile_kquant_layout_padded(&mut self) -> Result<bool> {
         match self {
             LinearProj::Quantized(ql) => ql.tile_kquant_layout_padded(),
-            LinearProj::Standard(_) => Ok(false),
+            LinearProj::Standard(_) | LinearProj::SplashTiled64Q8(_) => Ok(false),
         }
     }
 
@@ -1198,7 +1924,7 @@ impl LinearProj {
     #[doc(hidden)]
     pub fn input_amax(&self) -> Option<f32> {
         match self {
-            LinearProj::Standard(_) => None,
+            LinearProj::Standard(_) | LinearProj::SplashTiled64Q8(_) => None,
             LinearProj::Quantized(ql) => ql.input_amax(),
         }
     }
@@ -1212,13 +1938,6 @@ impl LinearProj {
     #[doc(hidden)]
     pub fn has_hadamard(&self) -> bool {
         matches!(self, LinearProj::Quantized(ql) if ql.has_hadamard())
-    }
-
-    pub(crate) fn as_quantized(&self) -> Option<&QuantizedLinear> {
-        match self {
-            LinearProj::Quantized(ql) => Some(ql),
-            LinearProj::Standard(_) => None,
-        }
     }
 
     /// See [`QuantizedLinear::attach_planes`]; a dense projection takes none.
@@ -1248,10 +1967,12 @@ impl LinearProj {
     ) -> Result<()> {
         match self {
             LinearProj::Quantized(ql) => ql.attach_planes(array, tensor),
-            LinearProj::Standard(_) => Err(Error::from_reason(format!(
-                "planes {} cannot attach to a dense projection",
-                tensor.key
-            ))),
+            LinearProj::Standard(_) | LinearProj::SplashTiled64Q8(_) => {
+                Err(Error::from_reason(format!(
+                    "planes {} cannot attach to a non-QuantizedLinear projection",
+                    tensor.key
+                )))
+            }
         }
     }
 
@@ -1259,7 +1980,7 @@ impl LinearProj {
     pub(crate) fn planes(&self) -> Option<&AttachedPlanes> {
         match self {
             LinearProj::Quantized(ql) => ql.planes(),
-            LinearProj::Standard(_) => None,
+            LinearProj::Standard(_) | LinearProj::SplashTiled64Q8(_) => None,
         }
     }
 
@@ -1268,7 +1989,7 @@ impl LinearProj {
     pub fn planes(&self) -> Option<&AttachedPlanes> {
         match self {
             LinearProj::Quantized(ql) => ql.planes(),
-            LinearProj::Standard(_) => None,
+            LinearProj::Standard(_) | LinearProj::SplashTiled64Q8(_) => None,
         }
     }
 
@@ -1276,7 +1997,7 @@ impl LinearProj {
     pub(crate) fn detach_planes(&mut self) -> Option<Box<AttachedPlanes>> {
         match self {
             LinearProj::Quantized(ql) => ql.detach_planes(),
-            LinearProj::Standard(_) => None,
+            LinearProj::Standard(_) | LinearProj::SplashTiled64Q8(_) => None,
         }
     }
 
@@ -1285,7 +2006,7 @@ impl LinearProj {
     pub fn detach_planes(&mut self) -> Option<Box<AttachedPlanes>> {
         match self {
             LinearProj::Quantized(ql) => ql.detach_planes(),
-            LinearProj::Standard(_) => None,
+            LinearProj::Standard(_) | LinearProj::SplashTiled64Q8(_) => None,
         }
     }
 }
@@ -3733,82 +4454,136 @@ impl QuantizedLinear {
     /// projection keeps up to two keys and records the shared input under
     /// each, which reproduces the unmerged recordings exactly.
     pub fn concat_rows(&self, other: &QuantizedLinear) -> Result<Option<QuantizedLinear>> {
-        // CUDA Sym8 row-merge branch (gate+up -> gate_up, k+v -> kv_proj).
+        let mut pending_eval = Vec::new();
+        let merged = self.concat_rows_deferred(other, &mut pending_eval)?;
+        if !pending_eval.is_empty() {
+            let refs: Vec<&MxArray> = pending_eval.iter().collect();
+            MxArray::eval_arrays_with_context(&refs, "quantized_linear_concat_rows")?;
+        }
+        Ok(merged)
+    }
+
+    /// Deferred variant of [`Self::concat_rows`] that builds the concatenated
+    /// `weight`, `scales`, `biases`, and `bias` arrays without triggering
+    /// per-tensor `.eval()` syncs, pushing all new arrays onto `pending_eval`
+    /// so the caller can materialize many layers in one batched eval.
+    pub fn concat_rows_deferred(
+        &self,
+        other: &QuantizedLinear,
+        pending_eval: &mut Vec<MxArray>,
+    ) -> Result<Option<QuantizedLinear>> {
+        Self::concat_rows_slice(&[self, other], pending_eval)
+    }
+
+    /// Row-concatenate two or more compatible quantized projections along
+    /// axis 0 in a single `concatenate_many` per field (avoiding intermediate
+    /// buffers for 3-way Q+K+V merges), pushing all newly constructed arrays
+    /// onto `pending_eval` without evaluating them immediately.
+    pub fn concat_rows_slice(
+        layers: &[&QuantizedLinear],
+        pending_eval: &mut Vec<MxArray>,
+    ) -> Result<Option<QuantizedLinear>> {
+        if layers.len() < 2 {
+            return Ok(None);
+        }
+        let first = layers[0];
+
+        // Collect deduplicated calibration keys; refuse if any source is
+        // already merged or if more than two distinct keys would be needed.
+        let mut unique_keys: Vec<String> = Vec::new();
+        for l in layers {
+            if let Some(k) = &l.amax_keys {
+                if k.1.is_some() {
+                    return Ok(None);
+                }
+                if !unique_keys.contains(&k.0) {
+                    if unique_keys.len() >= 2 {
+                        return Ok(None);
+                    }
+                    unique_keys.push(k.0.clone());
+                }
+            }
+        }
+        let mut keys_iter = unique_keys.into_iter();
+        let amax_keys = keys_iter.next().map(|k0| Box::new((k0, keys_iter.next())));
+
+        let concat_axis0 = |parts: Vec<&MxArray>| -> Result<MxArray> {
+            if parts.len() == 2 {
+                MxArray::concatenate(parts[0], parts[1], 0)
+            } else {
+                MxArray::concatenate_many(parts, Some(0))
+            }
+        };
+
+        // CUDA Sym8 row-merge branch (gate+up -> gate_up, k+v -> kv_proj, q+k+v -> qkv_proj).
         // Gated on `cuda_sym8_available()` so macOS Metal and pre-Ampere CUDA behavior is untouched.
         if crate::accelerator::cuda_sym8_available()
-            && let (Some(s_w1), Some(s_w2)) = (&self.s_w, &other.s_w)
+            && let Some(s_ws) = layers
+                .iter()
+                .map(|l| l.s_w.as_ref())
+                .collect::<Option<Vec<&MxArray>>>()
         {
-            if self.preserve_promoted_dtype != other.preserve_promoted_dtype
-                || self.mode != SYM8_MODE
-                || other.mode != SYM8_MODE
-                || self.bits != other.bits
-                || self.group_size != other.group_size
-                || self.output_layout != QuantizedOutputLayout::Native
-                || other.output_layout != QuantizedOutputLayout::Native
-                || self.input_amax.is_some()
-                || other.input_amax.is_some()
-                || self.fp8_dequant_weight.is_some()
-                || other.fp8_dequant_weight.is_some()
-                || self.biases.is_some()
-                || other.biases.is_some()
-                || self.decode_sidecars.is_some()
-                || other.decode_sidecars.is_some()
-                || self.outer_scale.is_some()
-                || other.outer_scale.is_some()
-                || self.capture_input.is_some()
-                || other.capture_input.is_some()
-                || self.amax_keys.as_ref().is_some_and(|k| k.1.is_some())
-                || other.amax_keys.as_ref().is_some_and(|k| k.1.is_some())
-                || !self.sym8_hadamard_compatible_with(other)?
-            {
+            let first_w_shape = first.weight.shape()?;
+            if first_w_shape.len() != 2 {
                 return Ok(None);
             }
-            let (w1, w2) = (self.weight.shape()?, other.weight.shape()?);
-            let (s1, s2) = (s_w1.shape()?, s_w2.shape()?);
-            if w1.len() != 2
-                || w2.len() != 2
-                || w1[1] != w2[1]
-                || s1.len() != 1
-                || s2.len() != 1
-                || s1[0] != w1[0]
-                || s2[0] != w2[0]
-            {
-                return Ok(None);
-            }
-            if self.weight.dtype()? != crate::array::DType::Int8
-                || other.weight.dtype()? != crate::array::DType::Int8
-                || s_w1.dtype()? != crate::array::DType::Float32
-                || s_w2.dtype()? != crate::array::DType::Float32
-                || match (&self.bias, &other.bias) {
-                    (Some(a), Some(b)) => {
-                        a.dtype()? != b.dtype()?
-                            || a.shape()?.as_ref() != [w1[0]]
-                            || b.shape()?.as_ref() != [w2[0]]
-                    }
-                    (None, None) => false,
-                    _ => true,
+            let k_cols = first_w_shape[1];
+            let first_bias_dtype = first.bias.as_ref().map(MxArray::dtype).transpose()?;
+
+            for (l, &s_w) in layers.iter().zip(s_ws.iter()) {
+                if l.preserve_promoted_dtype != first.preserve_promoted_dtype
+                    || l.mode != SYM8_MODE
+                    || l.bits != first.bits
+                    || l.group_size != first.group_size
+                    || l.output_layout != QuantizedOutputLayout::Native
+                    || l.input_amax.is_some()
+                    || l.fp8_dequant_weight.is_some()
+                    || l.biases.is_some()
+                    || l.decode_sidecars.is_some()
+                    || l.outer_scale.is_some()
+                    || l.capture_input.is_some()
+                    || !first.sym8_hadamard_compatible_with(l)?
+                {
+                    return Ok(None);
                 }
+                let w_shape = l.weight.shape()?;
+                let s_shape = s_w.shape()?;
+                if w_shape.len() != 2
+                    || w_shape[1] != k_cols
+                    || s_shape.len() != 1
+                    || s_shape[0] != w_shape[0]
+                    || l.weight.dtype()? != crate::array::DType::Int8
+                    || s_w.dtype()? != crate::array::DType::Float32
+                {
+                    return Ok(None);
+                }
+                match (&l.bias, first_bias_dtype) {
+                    (Some(b), Some(expected_dtype)) => {
+                        if b.dtype()? != expected_dtype || b.shape()?.as_ref() != [w_shape[0]] {
+                            return Ok(None);
+                        }
+                    }
+                    (None, None) => {}
+                    _ => return Ok(None),
+                }
+            }
+
+            let weight = concat_axis0(layers.iter().map(|l| &l.weight).collect())?;
+            let s_w = concat_axis0(s_ws)?;
+            let bias = if let Some(parts) = layers
+                .iter()
+                .map(|l| l.bias.as_ref())
+                .collect::<Option<Vec<&MxArray>>>()
             {
-                return Ok(None);
-            }
-            let weight = MxArray::concatenate(&self.weight, &other.weight, 0)?;
-            let s_w = MxArray::concatenate(s_w1, s_w2, 0)?;
-            let bias = match (&self.bias, &other.bias) {
-                (Some(a), Some(b)) => Some(MxArray::concatenate(a, b, 0)?),
-                (None, None) => None,
-                _ => return Ok(None),
+                Some(concat_axis0(parts)?)
+            } else {
+                None
             };
-            let mut to_eval = vec![&weight, &s_w];
-            if let Some(b) = bias.as_ref() {
-                to_eval.push(b);
+            pending_eval.push(weight.clone());
+            pending_eval.push(s_w.clone());
+            if let Some(ref b) = bias {
+                pending_eval.push(b.clone());
             }
-            MxArray::eval_arrays(&to_eval)?;
-            let a_key = self.amax_keys.as_ref().map(|k| k.0.clone());
-            let b_key = other.amax_keys.as_ref().map(|k| k.0.clone());
-            let amax_keys = match (a_key, b_key) {
-                (Some(a), Some(b)) if a != b => Some(Box::new((a, Some(b)))),
-                (a, b) => a.or(b).map(|k| Box::new((k, None))),
-            };
             return Ok(Some(QuantizedLinear {
                 weight,
                 scales: s_w.clone(),
@@ -3817,113 +4592,118 @@ impl QuantizedLinear {
                 biases: None,
                 bias,
                 outer_scale: None,
-                group_size: self.group_size,
-                bits: self.bits,
-                mode: self.mode.clone(),
+                group_size: first.group_size,
+                bits: first.bits,
+                mode: first.mode.clone(),
                 fp8_dequant_weight: None,
                 s_w: Some(s_w),
                 input_amax: None,
                 amax_keys,
                 output_layout: QuantizedOutputLayout::Native,
-                hadamard: self.hadamard.clone(),
-                cuda_cache: Self::new_cuda_cache_slot(&self.mode),
+                hadamard: first.hadamard.clone(),
+                cuda_cache: Self::new_cuda_cache_slot(&first.mode),
                 planes: None,
                 symmetric_q8: false,
-                preserve_promoted_dtype: self.preserve_promoted_dtype,
+                preserve_promoted_dtype: first.preserve_promoted_dtype,
                 q8_symmetric_128: false,
                 q8_scales_f16: None,
             }));
         }
-        if self.symmetric_q8 != other.symmetric_q8
-            || self.preserve_promoted_dtype != other.preserve_promoted_dtype
-            || self.mode != other.mode
-            || self.bits != other.bits
-            || self.group_size != other.group_size
-            || self.output_layout != QuantizedOutputLayout::Native
-            || other.output_layout != QuantizedOutputLayout::Native
-            || self.input_amax != other.input_amax
-            || self.outer_scale.is_some()
-            || other.outer_scale.is_some()
-            || self.fp8_dequant_weight.is_some()
-            || other.fp8_dequant_weight.is_some()
-            || self.s_w.is_some()
-            || other.s_w.is_some()
-            || self.hadamard.is_some()
-            || other.hadamard.is_some()
-            || self.decode_sidecars.is_some()
-            || other.decode_sidecars.is_some()
-            || self.capture_input.is_some()
-            || other.capture_input.is_some()
-            // An already-merged projection carries a peer key a second merge
-            // cannot represent; refuse rather than silently drop it.
-            || self.amax_keys.as_ref().is_some_and(|k| k.1.is_some())
-            || other.amax_keys.as_ref().is_some_and(|k| k.1.is_some())
-        {
+
+        let first_w_shape = first.weight.shape()?;
+        if first_w_shape.len() != 2 {
             return Ok(None);
         }
-        let (w1, w2) = (self.weight.shape()?, other.weight.shape()?);
-        if w1.len() != 2 || w2.len() != 2 || w1[1] != w2[1] {
-            return Ok(None);
-        }
-        // Sidecar dtypes must match exactly: a merged matmul sees one scales/
-        // biases dtype, and a silent concatenate-promotion would change the
-        // dequant arithmetic on half the rows.
-        if self.weight.dtype()? != other.weight.dtype()?
-            || self.scales.dtype()? != other.scales.dtype()?
-            || match (&self.biases, &other.biases) {
-                (Some(a), Some(b)) => a.dtype()? != b.dtype()?,
-                (None, None) => false,
-                _ => true,
+        let k_cols = first_w_shape[1];
+        let first_w_dtype = first.weight.dtype()?;
+        let first_s_dtype = first.scales.dtype()?;
+        let first_biases_dtype = first.biases.as_ref().map(MxArray::dtype).transpose()?;
+        let first_bias_dtype = first.bias.as_ref().map(MxArray::dtype).transpose()?;
+
+        for l in layers {
+            if l.symmetric_q8 != first.symmetric_q8
+                || l.preserve_promoted_dtype != first.preserve_promoted_dtype
+                || l.mode != first.mode
+                || l.bits != first.bits
+                || l.group_size != first.group_size
+                || l.output_layout != QuantizedOutputLayout::Native
+                || l.input_amax != first.input_amax
+                || l.outer_scale.is_some()
+                || l.fp8_dequant_weight.is_some()
+                || l.s_w.is_some()
+                || l.hadamard.is_some()
+                || l.decode_sidecars.is_some()
+                || l.capture_input.is_some()
+            {
+                return Ok(None);
             }
-            || match (&self.bias, &other.bias) {
-                (Some(a), Some(b)) => a.dtype()? != b.dtype()?,
-                (None, None) => false,
-                _ => true,
+            let w_shape = l.weight.shape()?;
+            if w_shape.len() != 2 || w_shape[1] != k_cols {
+                return Ok(None);
             }
-        {
-            return Ok(None);
-        }
-        let weight = MxArray::concatenate(&self.weight, &other.weight, 0)?;
-        let scales = MxArray::concatenate(&self.scales, &other.scales, 0)?;
-        let biases = match (&self.biases, &other.biases) {
-            (Some(a), Some(b)) => Some(MxArray::concatenate(a, b, 0)?),
-            (None, None) => None,
-            _ => return Ok(None),
-        };
-        let bias = match (&self.bias, &other.bias) {
-            (Some(a), Some(b)) => Some(MxArray::concatenate(a, b, 0)?),
-            (None, None) => None,
-            _ => return Ok(None),
-        };
-        let q8_symmetric_128 = self.q8_symmetric_128 && other.q8_symmetric_128;
-        let q8_scales_f16 = if q8_symmetric_128 {
-            match (&self.q8_scales_f16, &other.q8_scales_f16) {
-                (Some(a), Some(b)) => {
-                    let combined = MxArray::concatenate(a, b, 0)?;
-                    combined.eval();
-                    Some(combined)
+            // Sidecar dtypes must match exactly: a merged matmul sees one scales/
+            // biases dtype, and a silent concatenate-promotion would change the
+            // dequant arithmetic on half the rows.
+            if l.weight.dtype()? != first_w_dtype
+                || l.scales.dtype()? != first_s_dtype
+                || match (&l.biases, first_biases_dtype) {
+                    (Some(b), Some(expected)) => b.dtype()? != expected,
+                    (None, None) => false,
+                    _ => true,
                 }
-                _ => None,
+                || match (&l.bias, first_bias_dtype) {
+                    (Some(b), Some(expected)) => b.dtype()? != expected,
+                    (None, None) => false,
+                    _ => true,
+                }
+            {
+                return Ok(None);
             }
+        }
+
+        let weight = concat_axis0(layers.iter().map(|l| &l.weight).collect())?;
+        let scales = concat_axis0(layers.iter().map(|l| &l.scales).collect())?;
+        let biases = if let Some(parts) = layers
+            .iter()
+            .map(|l| l.biases.as_ref())
+            .collect::<Option<Vec<&MxArray>>>()
+        {
+            Some(concat_axis0(parts)?)
         } else {
             None
         };
-        weight.eval();
-        scales.eval();
-        if let Some(b) = &biases {
-            b.eval();
-        }
-        if let Some(b) = &bias {
-            b.eval();
-        }
-        // Carry both sources' calibration keys (deduplicated) so a merged
-        // mxfp8 site still records under each per-layer config key.
-        let a_key = self.amax_keys.as_ref().map(|k| k.0.clone());
-        let b_key = other.amax_keys.as_ref().map(|k| k.0.clone());
-        let amax_keys = match (a_key, b_key) {
-            (Some(a), Some(b)) if a != b => Some(Box::new((a, Some(b)))),
-            (a, b) => a.or(b).map(|k| Box::new((k, None))),
+        let bias = if let Some(parts) = layers
+            .iter()
+            .map(|l| l.bias.as_ref())
+            .collect::<Option<Vec<&MxArray>>>()
+        {
+            Some(concat_axis0(parts)?)
+        } else {
+            None
         };
+        let q8_symmetric_128 = layers.iter().all(|l| l.q8_symmetric_128);
+        let q8_scales_f16 = if q8_symmetric_128
+            && let Some(parts) = layers
+                .iter()
+                .map(|l| l.q8_scales_f16.as_ref())
+                .collect::<Option<Vec<&MxArray>>>()
+        {
+            let combined = concat_axis0(parts)?;
+            pending_eval.push(combined.clone());
+            Some(combined)
+        } else {
+            None
+        };
+
+        pending_eval.push(weight.clone());
+        pending_eval.push(scales.clone());
+        if let Some(ref b) = biases {
+            pending_eval.push(b.clone());
+        }
+        if let Some(ref b) = bias {
+            pending_eval.push(b.clone());
+        }
+
         Ok(Some(QuantizedLinear {
             weight,
             scales,
@@ -3932,19 +4712,19 @@ impl QuantizedLinear {
             biases,
             bias,
             outer_scale: None,
-            group_size: self.group_size,
-            bits: self.bits,
-            mode: self.mode.clone(),
+            group_size: first.group_size,
+            bits: first.bits,
+            mode: first.mode.clone(),
             fp8_dequant_weight: None,
             s_w: None,
-            input_amax: self.input_amax,
+            input_amax: first.input_amax,
             amax_keys,
             output_layout: QuantizedOutputLayout::Native,
             hadamard: None,
-            cuda_cache: Self::new_cuda_cache_slot(&self.mode),
+            cuda_cache: Self::new_cuda_cache_slot(&first.mode),
             planes: None,
-            symmetric_q8: self.symmetric_q8,
-            preserve_promoted_dtype: self.preserve_promoted_dtype,
+            symmetric_q8: first.symmetric_q8,
+            preserve_promoted_dtype: first.preserve_promoted_dtype,
             q8_symmetric_128,
             q8_scales_f16,
         }))
@@ -4873,7 +5653,10 @@ impl QuantizedLinear {
         aux: &MxArray,
         epilogue: StoreEpilogue,
     ) -> Result<Option<MxArray>> {
-        if !self.supports_int8_prefill() || !self.store_epilogue_plain() {
+        if !matches!(epilogue, StoreEpilogue::Residual | StoreEpilogue::Swiglu)
+            || !self.supports_int8_prefill()
+            || !self.store_epilogue_plain()
+        {
             return Ok(None);
         }
         let Some(biases) = self.biases.as_ref() else {
@@ -5107,10 +5890,378 @@ impl QuantizedLinear {
         Ok(Some(out))
     }
 
+    /// Try Metal 4 NAX K-quant `p128_bf16` GEMM with fused 1D `[N]` BF16 bias
+    /// (`StoreEpilogue::Bias = 3`) or 1D bias + tanh-GELU (`StoreEpilogue::BiasGeluApprox = 4`).
+    ///
+    /// Returns `Ok(Some(out))` when fused (the caller MUST NOT add `self.bias` a second time),
+    /// or `Ok(None)` when off-contract (`M < 65`, non-NAX, unsupported mode/dtype/shape) so
+    /// the caller falls back cleanly to `mlx_quantized_matmul` + separate bias/GELU.
+    fn try_metal_kquant_bias_epilogue(
+        &self,
+        x: &MxArray,
+        gelu_approx: bool,
+    ) -> Result<Option<MxArray>> {
+        use crate::array::DType;
+        if crate::accelerator::cuda_ops_available()
+            || !unsafe { sys::mlx_metal_is_available() && sys::mlx_metal_is_nax_available() }
+            || self.outer_scale.is_some()
+            || self.hadamard.is_some()
+            || self.input_amax.is_some()
+            || self.fp8_dequant_weight.is_some()
+            || self.s_w.is_some()
+            || self.decode_sidecars.is_some()
+            || self.output_layout != QuantizedOutputLayout::Native
+            || !matches!(
+                self.mode.as_str(),
+                "q6k@t64" | "q5k@t64" | "q4k@t64" | "iq4xs@t64" | "iq4nl@t64"
+            )
+        {
+            return Ok(None);
+        }
+        let Some(biases) = self.biases.as_ref() else {
+            return Ok(None);
+        };
+        let Some(bias) = self.bias.as_ref() else {
+            return Ok(None);
+        };
+        if x.dtype()? != DType::BFloat16 || bias.ndim()? != 1 || bias.dtype()? != DType::BFloat16 {
+            return Ok(None);
+        }
+        let ndim = x.ndim()?;
+        if ndim < 1 {
+            return Ok(None);
+        }
+        let k = x.shape_at(ndim - 1)?;
+        if k <= 0 {
+            return Ok(None);
+        }
+        let rows = x.size()? as i64 / k;
+        if rows < 65 {
+            return Ok(None);
+        }
+        let mode_owned;
+        let mode_ptr = match intern_quant_mode(self.mode.as_str()) {
+            Some(cstr) => cstr.as_ptr(),
+            None => {
+                mode_owned = CString::new(self.mode.as_str())
+                    .map_err(|e| Error::from_reason(format!("Invalid mode string: {e}")))?;
+                mode_owned.as_ptr()
+            }
+        };
+        let epilogue = if gelu_approx {
+            StoreEpilogue::BiasGeluApprox as i32
+        } else {
+            StoreEpilogue::Bias as i32
+        };
+        let mut output = std::ptr::null_mut();
+        // SAFETY: live `MxArray` handles, NUL-terminated mode string, and writable out slot.
+        let status = unsafe {
+            sys::mlx_kquant_matmul_epilogue(
+                x.handle.0,
+                self.weight.handle.0,
+                self.scales.handle.0,
+                biases.handle.0,
+                bias.handle.0,
+                mode_ptr,
+                epilogue,
+                &mut output,
+            )
+        };
+        match status {
+            1 => Ok(Some(MxArray::from_handle(
+                output,
+                "kquant_matmul_bias_epilogue",
+            )?)),
+            0 => Ok(None),
+            _ => Err(Error::from_reason(
+                "K-quant 1D bias store epilogue construction failed",
+            )),
+        }
+    }
+
+    /// Map Tiled64 K-quant modes supported by Metal 4 NAX `p128` fused LoRA / `gelu_i8out`
+    /// kernels to `kquant::Mode` integer IDs (`Q6K = 0`, `Q5K = 2`).
+    #[inline]
+    fn kquant_p128_lora_mode_id(&self) -> Option<i32> {
+        match self.mode.as_str() {
+            "q6k@t64" => Some(0), // kquant::Mode::Q6K
+            "q5k@t64" => Some(2), // kquant::Mode::Q5K
+            _ => None,
+        }
+    }
+
+    /// Shared eligibility guard for Metal 4 NAX `p128` fused LoRA and `gelu_i8out` dispatches.
+    #[inline]
+    fn check_metal_kquant_p128_lora_guards(&self) -> Option<(&MxArray, i32)> {
+        if crate::accelerator::cuda_ops_available()
+            || !crate::accelerator::metal_ops_available()
+            || !crate::accelerator::caps().metal_nax
+            || self.capture_input.is_some()
+            || self.outer_scale.is_some()
+            || self.hadamard.is_some()
+            || self.input_amax.is_some()
+            || self.fp8_dequant_weight.is_some()
+            || self.s_w.is_some()
+            || self.decode_sidecars.is_some()
+            || self.output_layout != QuantizedOutputLayout::Native
+        {
+            return None;
+        }
+        let mode_id = self.kquant_p128_lora_mode_id()?;
+        let biases = self.biases.as_ref()?;
+        Some((biases, mode_id))
+    }
+
+    /// Try Metal 4 NAX `p128_bf16` K-quant (`q6k@t64` / `q5k@t64`) fused GEMM + BF16 LoRA Up
+    /// (+ optional 1D `[N]` BF16 bias [+ tanh-GELU]) in a single dispatch.
+    ///
+    /// Returns `Ok(Some(out))` when fused (bias and LoRA are already applied), or `Ok(None)`
+    /// when off-contract (`M < 18`, non-NAX, unsupported mode/dtype/shape) for clean fallback.
+    pub fn try_metal_kquant_lora_epilogue(
+        &self,
+        x: &MxArray,
+        lora_h: &MxArray,
+        lora_up: &MxArray,
+        gelu_approx: bool,
+    ) -> Result<Option<MxArray>> {
+        use crate::array::DType;
+        let Some((biases, mode_id)) = self.check_metal_kquant_p128_lora_guards() else {
+            return Ok(None);
+        };
+        if x.dtype()? != DType::BFloat16
+            || lora_h.dtype()? != DType::BFloat16
+            || lora_up.dtype()? != DType::BFloat16
+        {
+            return Ok(None);
+        }
+        let bias_ptr = match self.bias.as_ref() {
+            Some(b) => {
+                if b.ndim()? != 1 || b.dtype()? != DType::BFloat16 {
+                    return Ok(None);
+                }
+                b.as_raw_ptr().cast_const()
+            }
+            None => std::ptr::null(),
+        };
+        let ndim = x.ndim()?;
+        if ndim < 2 {
+            return Ok(None);
+        }
+        let k = x.shape_at(ndim - 1)?;
+        if k <= 0 {
+            return Ok(None);
+        }
+        let rows = x.size()? as i64 / k;
+        if rows < 18 {
+            return Ok(None);
+        }
+        let epilogue = if gelu_approx {
+            StoreEpilogue::BiasGeluApprox as i32
+        } else if self.bias.is_some() {
+            StoreEpilogue::Bias as i32
+        } else {
+            0
+        };
+        let mut output = std::ptr::null_mut();
+        // SAFETY: all non-null pointers are live `MxArray` handles; `output` is a writable out slot.
+        let status = unsafe {
+            sys::mlx_kquant_matmul_lora_epilogue(
+                x.as_raw_ptr().cast_const(),
+                self.weight.as_raw_ptr().cast_const(),
+                self.scales.as_raw_ptr().cast_const(),
+                biases.as_raw_ptr().cast_const(),
+                bias_ptr,
+                lora_h.as_raw_ptr().cast_const(),
+                lora_up.as_raw_ptr().cast_const(),
+                mode_id,
+                epilogue,
+                &mut output,
+            )
+        };
+        match status {
+            1 => {
+                if output.is_null() {
+                    return Err(Error::from_reason(
+                        "K-quant fused LoRA epilogue returned success with null output",
+                    ));
+                }
+                Ok(Some(MxArray::from_handle(
+                    output,
+                    "kquant_matmul_lora_epilogue",
+                )?))
+            }
+            0 => {
+                if !output.is_null() {
+                    unsafe { sys::mlx_array_delete(output) };
+                }
+                Ok(None)
+            }
+            _ => {
+                if !output.is_null() {
+                    unsafe { sys::mlx_array_delete(output) };
+                }
+                Err(Error::from_reason(
+                    "K-quant fused LoRA epilogue construction failed",
+                ))
+            }
+        }
+    }
+
+    /// Try Metal 4 NAX `p128_bf16` K-quant (`q6k@t64` / `q5k@t64`) fused GEMM + optional BF16
+    /// LoRA Up + optional 1D bias + tanh-GELU + Splash Tiled64 INT8 `(xq, x_sa)` emission.
+    ///
+    /// When `emit_bf16 == false`, skips allocating/writing the BF16 intermediate (`Ok(Some((None, xq, x_sa)))`).
+    /// Returns `Ok(None)` when off-contract or declined for clean fallback.
+    pub fn try_metal_kquant_gelu_i8out(
+        &self,
+        x: &MxArray,
+        lora: Option<(&MxArray, &MxArray)>,
+        emit_bf16: bool,
+    ) -> Result<Option<(Option<MxArray>, MxArray, MxArray)>> {
+        use crate::array::DType;
+        if !splash_q8_int8_prefill_available() {
+            return Ok(None);
+        }
+        let Some((biases, mode_id)) = self.check_metal_kquant_p128_lora_guards() else {
+            return Ok(None);
+        };
+        if x.dtype()? != DType::BFloat16 {
+            return Ok(None);
+        }
+        let bias_ptr = match self.bias.as_ref() {
+            Some(b) => {
+                if b.ndim()? != 1 || b.dtype()? != DType::BFloat16 {
+                    return Ok(None);
+                }
+                b.as_raw_ptr().cast_const()
+            }
+            None => std::ptr::null(),
+        };
+        let (lora_h_ptr, lora_up_ptr) = match lora {
+            Some((lh, lup)) => {
+                if lh.dtype()? != DType::BFloat16 || lup.dtype()? != DType::BFloat16 {
+                    return Ok(None);
+                }
+                (lh.as_raw_ptr().cast_const(), lup.as_raw_ptr().cast_const())
+            }
+            None => (std::ptr::null(), std::ptr::null()),
+        };
+        let ndim = x.ndim()?;
+        if ndim < 2 {
+            return Ok(None);
+        }
+        let k = x.shape_at(ndim - 1)?;
+        if k <= 0 {
+            return Ok(None);
+        }
+        let rows = x.size()? as i64 / k;
+        if rows < 18 {
+            return Ok(None);
+        }
+        let mut out_y = std::ptr::null_mut();
+        let mut out_xq = std::ptr::null_mut();
+        let mut out_x_sa = std::ptr::null_mut();
+        // SAFETY: all non-null inputs are live `MxArray` handles; out slots are writable.
+        let status = unsafe {
+            sys::mlx_kquant_matmul_gelu_i8out(
+                x.as_raw_ptr().cast_const(),
+                self.weight.as_raw_ptr().cast_const(),
+                self.scales.as_raw_ptr().cast_const(),
+                biases.as_raw_ptr().cast_const(),
+                bias_ptr,
+                lora_h_ptr,
+                lora_up_ptr,
+                mode_id,
+                emit_bf16,
+                if emit_bf16 {
+                    &mut out_y
+                } else {
+                    std::ptr::null_mut()
+                },
+                &mut out_xq,
+                &mut out_x_sa,
+            )
+        };
+        match status {
+            1 => {
+                if (emit_bf16 && out_y.is_null()) || out_xq.is_null() || out_x_sa.is_null() {
+                    if !out_y.is_null() {
+                        unsafe { sys::mlx_array_delete(out_y) };
+                    }
+                    if !out_xq.is_null() {
+                        unsafe { sys::mlx_array_delete(out_xq) };
+                    }
+                    if !out_x_sa.is_null() {
+                        unsafe { sys::mlx_array_delete(out_x_sa) };
+                    }
+                    return Err(Error::from_reason(
+                        "K-quant fused GELU+INT8 emission returned success with null output",
+                    ));
+                }
+                if !emit_bf16 && !out_y.is_null() {
+                    unsafe { sys::mlx_array_delete(out_y) };
+                }
+                let y_res = if emit_bf16 {
+                    Some(MxArray::from_handle(out_y, "kquant_matmul_gelu_i8out:y"))
+                } else {
+                    None
+                };
+                let xq_res = MxArray::from_handle(out_xq, "kquant_matmul_gelu_i8out:xq");
+                let x_sa_res = MxArray::from_handle(out_x_sa, "kquant_matmul_gelu_i8out:x_sa");
+                let y = match y_res {
+                    Some(r) => Some(r?),
+                    None => None,
+                };
+                Ok(Some((y, xq_res?, x_sa_res?)))
+            }
+            0 => {
+                if !out_y.is_null() {
+                    unsafe { sys::mlx_array_delete(out_y) };
+                }
+                if !out_xq.is_null() {
+                    unsafe { sys::mlx_array_delete(out_xq) };
+                }
+                if !out_x_sa.is_null() {
+                    unsafe { sys::mlx_array_delete(out_x_sa) };
+                }
+                Ok(None)
+            }
+            _ => {
+                if !out_y.is_null() {
+                    unsafe { sys::mlx_array_delete(out_y) };
+                }
+                if !out_xq.is_null() {
+                    unsafe { sys::mlx_array_delete(out_xq) };
+                }
+                if !out_x_sa.is_null() {
+                    unsafe { sys::mlx_array_delete(out_x_sa) };
+                }
+                Err(Error::from_reason(
+                    "K-quant fused GELU+INT8 emission construction failed",
+                ))
+            }
+        }
+    }
+
     /// Forward pass using quantized_matmul (sym8 routes to the int8 W8A8
     /// kernels instead — `mlx_quantized_matmul` has no sym8 pack).
     pub fn forward(&self, x: &MxArray) -> Result<MxArray> {
         self.forward_with_rounding(x, !self.preserve_promoted_dtype)
+    }
+
+    /// Forward pass with fused 1D bias + tanh-GELU epilogue (`gelu_approx(self.forward(x))`).
+    ///
+    /// On Metal 4 NAX with `M >= 65` and a 1D BF16 linear `bias` on a supported Tiled64 K-quant
+    /// mode (`q6k@t64`, `q5k@t64`, `q4k@t64`, `iq4xs@t64`, `iq4nl@t64`), executes a single fused
+    /// `p128_bias_gelu_bf16` dispatch; otherwise computes `self.forward(x)` followed by tanh-GELU.
+    pub fn forward_with_gelu_approx(&self, x: &MxArray) -> Result<MxArray> {
+        if self.capture_input.is_none()
+            && let Some(out) = self.try_metal_kquant_bias_epilogue(x, true)?
+        {
+            return Ok(out);
+        }
+        let out = self.forward(x)?;
+        apply_gelu_approx_metal_or_fallback(&out)
     }
 
     /// Like [`Self::forward`], but skips the trailing FP32->BF16 cast when an
@@ -5735,6 +6886,13 @@ impl QuantizedLinear {
                     }
                 }
             }
+        }
+
+        // Metal 4 NAX `p128_bf16` K-quant GEMM with fused 1D `[N]` BF16 bias epilogue
+        // (`M >= 65` on `q6k@t64`, `q5k@t64`, `q4k@t64`, `iq4xs@t64`, `iq4nl@t64`).
+        // The kernel already adds `self.bias`, so return directly without adding it again.
+        if let Some(out) = self.try_metal_kquant_bias_epilogue(x, false)? {
+            return Ok(out);
         }
 
         let mode_owned;

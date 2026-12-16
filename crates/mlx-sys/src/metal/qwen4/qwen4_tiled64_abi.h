@@ -22,6 +22,14 @@
 #define QWEN4_TILED64_EP_SILU_DIV4 1u
 #define QWEN4_TILED64_EP_SWIGLU 2u
 #define QWEN4_TILED64_EP_HCMIX 3u
+#define QWEN4_TILED64_EP_BIAS 4u
+#define QWEN4_TILED64_EP_BIAS_GELU_APPROX 5u
+
+// Optional flags packed into upper bits of `Qwen4Tiled64LinearParams::epilogue`
+// for `prefill_int8_nax_bm64` LoRA / i8out kernels (epilogue IDs occupy bits 0..7;
+// non-LoRA/non-i8out callers leave bits 8+ zero).
+#define QWEN4_T64_FLAG_HAS_BIAS (1u << 8)
+#define QWEN4_T64_FLAG_EMIT_BF16 (1u << 9)
 
 struct Qwen4Tiled64RepackParams {
   uint32_t N;       // output rows, multiple of 64
@@ -44,14 +52,14 @@ static_assert(
     "Qwen4Tiled64QuantParams ABI");
 
 struct Qwen4Tiled64LinearParams {
-  uint32_t M;         // live rows
-  uint32_t M_pad;     // ceil(M / 32) * 32 (used by prefill_int8; 0 otherwise)
-  uint32_t N;         // weight rows (multiple of 64; multiple of 256 for epilogue 3)
-  uint32_t K;         // input cols (multiple of 64)
-  uint32_t splits;    // K partitions (grid.y); 1 = single dispatch
-  uint32_t epilogue;  // QWEN4_TILED64_EP_*
-  uint32_t pad0;
-  uint32_t pad1;
+  uint32_t M;              // live rows
+  uint32_t M_pad;          // ceil(M / 32) * 32 (used by prefill_int8; 0 otherwise)
+  uint32_t N;              // weight rows (multiple of 64; multiple of 256 for epilogue 3)
+  uint32_t K;              // input cols (multiple of 64)
+  uint32_t splits;         // K partitions (grid.y); 1 = single dispatch
+  uint32_t epilogue;       // QWEN4_TILED64_EP_* (bits 0..7) | QWEN4_T64_FLAG_* (bits 8+)
+  uint32_t lora_R;         // LoRA rank (0 when unused)
+  uint32_t lora_h_stride;  // LoRA h row stride in bfloat elements (0 => lora_R)
 };
 static_assert(
     sizeof(Qwen4Tiled64LinearParams) == 32,

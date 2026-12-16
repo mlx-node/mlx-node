@@ -3911,7 +3911,7 @@ impl Qwen3_5Attention {
     pub fn q_proj_mode_and_block(&self) -> (Option<String>, bool) {
         let mode = match &self.q_proj {
             LinearProj::Quantized(ql) => Some(ql.mode().to_string()),
-            LinearProj::Standard(_) => None,
+            LinearProj::Standard(_) | LinearProj::SplashTiled64Q8(_) => None,
         };
         (
             mode,

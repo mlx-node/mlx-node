@@ -387,10 +387,12 @@ bool lane_tier_available(Mode mode, int N, int K);
 void prepared_sg8_matmul_eval(const std::vector<array>& inputs, array& out,
                               const Stream& stream);
 
-// What the store of the Tiled64 tensor-op GEMM does with its operand `aux`
-// (shaped as the output): `aux + y`, or `sigmoid(aux) * aux * y` with the
-// gate as aux. The values are the separate ops' bits (kquant_nax.h).
-enum class StoreEpilogue { Residual = 1, Swiglu = 2 };
+// What the store of the Tiled64 tensor-op GEMM does with its operand `aux`:
+//   Residual       (1): 2D `aux` (shaped as output) -> `aux + y`
+//   Swiglu         (2): 2D `aux` (shaped as output) -> `sigmoid(aux) * aux * y`
+//   Bias           (3): 1D `aux` (`[N]` bf16) -> `y + aux[n]` (M >= 65 p128)
+//   BiasGeluApprox (4): 1D `aux` (`[N]` bf16) -> `gelu_approx(y + aux[n])` (M >= 65 p128)
+enum class StoreEpilogue { Residual = 1, Swiglu = 2, Bias = 3, BiasGeluApprox = 4 };
 
 // Whether a bfloat16 x @ w.T of (M, N, K) on a Tiled64 `mode` weight runs
 // the plain KQuantMatmul on the tensor-op GEMM (qmm_t_nax_t64) on this
@@ -425,6 +427,74 @@ private:
   int bits_;
   Mode mode_;
   StoreEpilogue epilogue_;
+};
+
+// Fused Tiled64 Q6_K/Q5_K BF16 prefill GEMM + LoRA Up (`x @ w.T + h @ up^T`
+// + optional 1D bias + optional GELU approx) via Metal 4 NAX `p128_bf16`
+// (`M >= 18`, `N % 64 == 0`, `K % 256 == 0`, `R >= 16`). Returns nullopt when
+// unavailable or off-contract.
+std::optional<array> quantized_matmul_lora_epilogue(
+    const array &x, const array &w, const array &scales, const array &biases,
+    const std::optional<array> &bias, const array &lora_h, const array &lora_up,
+    Mode mode, bool apply_gelu, StreamOrDevice s = {});
+
+// Fused Tiled64 Q6_K/Q5_K BF16 prefill GEMM + optional LoRA Up + optional 1D
+// bias + GELU approx with inline per-64 symmetric INT8 `(xq, x_sa)` emission
+// matching `qwen4_tiled64_int8_quantize` bit-for-bit (`M >= 18`, `N % 64 == 0`,
+// `K % 256 == 0`). When `emit_bf16` is true, also returns the BF16 output `y`
+// in `std::get<0>`; otherwise `std::get<0>` is `std::nullopt`.
+std::optional<std::tuple<std::optional<array>, array, array>>
+quantized_matmul_gelu_i8out(
+    const array &x, const array &w, const array &scales, const array &biases,
+    const std::optional<array> &bias, const std::optional<array> &lora_h,
+    const std::optional<array> &lora_up, Mode mode, bool emit_bf16,
+    StreamOrDevice s = {});
+
+class KQuantMatmulLoraEpilogue : public UnaryPrimitive {
+public:
+  KQuantMatmulLoraEpilogue(Stream stream, int group_size, int bits, Mode mode,
+                           bool has_bias, bool apply_gelu)
+      : UnaryPrimitive(stream), group_size_(group_size), bits_(bits),
+        mode_(mode), has_bias_(has_bias), apply_gelu_(apply_gelu) {}
+
+  void eval_cpu(const std::vector<array> &inputs, array &out) override;
+  void eval_gpu(const std::vector<array> &inputs, array &out) override;
+
+  DEFINE_NAME(KQuantMatmulLoraEpilogue)
+  bool is_equivalent(const Primitive &other) const override;
+  std::vector<Shape> output_shapes(const std::vector<array> &inputs) override;
+
+private:
+  int group_size_;
+  int bits_;
+  Mode mode_;
+  bool has_bias_;
+  bool apply_gelu_;
+};
+
+class KQuantMatmulGeluI8Out : public Primitive {
+public:
+  KQuantMatmulGeluI8Out(Stream stream, int group_size, int bits, Mode mode,
+                        bool has_bias, bool has_lora, bool emit_bf16)
+      : Primitive(stream), group_size_(group_size), bits_(bits), mode_(mode),
+        has_bias_(has_bias), has_lora_(has_lora), emit_bf16_(emit_bf16) {}
+
+  void eval_cpu(const std::vector<array> &inputs,
+                std::vector<array> &outputs) override;
+  void eval_gpu(const std::vector<array> &inputs,
+                std::vector<array> &outputs) override;
+
+  DEFINE_NAME(KQuantMatmulGeluI8Out)
+  bool is_equivalent(const Primitive &other) const override;
+  std::vector<Shape> output_shapes(const std::vector<array> &inputs) override;
+
+private:
+  int group_size_;
+  int bits_;
+  Mode mode_;
+  bool has_bias_;
+  bool has_lora_;
+  bool emit_bf16_;
 };
 
 // Whether `mode` has Tiled64 INT8-activation NAX prefill kernels

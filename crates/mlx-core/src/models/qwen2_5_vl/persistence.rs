@@ -21,6 +21,7 @@ use std::sync::Arc;
 use napi::bindgen_prelude::*;
 use tracing::info;
 
+use crate::accelerator::{HostGpuBackend, caps};
 use crate::array::{DType, MxArray};
 use crate::cold_tier::ShardIdentity;
 use crate::models::quant_dispatch::{
@@ -258,6 +259,23 @@ fn read_gguf_fast(
         &budget,
     )?;
     Ok((raw.map, budget))
+}
+
+/// Whether a 2-D K-quant linear weight in `Qwen2_5VlEncoder` LM should be repacked to `Tiled64`.
+///
+/// - On CUDA: tiles the 6 native K-quant modes (`q3k`, `q4k`, `q5k`, `q6k`, `iq4nl`, `iq4xs`).
+/// - On Metal NAX (M5+): tiles all K-quant modes for the NAX `Tiled64` kernels.
+/// - On non-NAX Apple Silicon (M1–M4) and CPU: keeps `RowMajor` so `portable_kquant_matmul`
+///   (64×64×32 16-bit MMA) fires on prompt/multimodal prefill GEMMs instead of FP32-widened
+///   `q6k_qmm_t_t64`.
+#[inline]
+fn should_tile_kquant_for_lm(mode: PerLayerMode) -> bool {
+    let c = caps();
+    match c.host_gpu {
+        HostGpuBackend::Cuda => kquant_mode_tiled_enabled(mode),
+        HostGpuBackend::Metal => c.metal_nax,
+        HostGpuBackend::None => false,
+    }
 }
 
 /// Whether `name` is one of the 7 per-block LM 2D linear projections eligible for
@@ -519,15 +537,18 @@ fn build_lm_linear_proj(
     }
 }
 
-/// Row-merge two `LinearProj` projections (`Quantized` via `LinearProj::concat_rows`, or
-/// dense `Standard` via lazy axis-0 concatenation queued into `pending_eval`).
+/// Row-merge two `LinearProj` projections (`Quantized` via `LinearProj::concat_rows_deferred`,
+/// or dense `Standard` via lazy axis-0 concatenation), queueing all newly created tensors into
+/// `pending_eval` for one batched GPU evaluation.
 fn try_concat_two_projs(
     a: &LinearProj,
     b: &LinearProj,
     pending_eval: &mut Vec<MxArray>,
 ) -> Result<Option<LinearProj>> {
     match (a, b) {
-        (LinearProj::Quantized(_), LinearProj::Quantized(_)) => a.concat_rows(b),
+        (LinearProj::Quantized(_), LinearProj::Quantized(_)) => {
+            a.concat_rows_deferred(b, pending_eval)
+        }
         (LinearProj::Standard(la), LinearProj::Standard(lb)) => {
             let (wa, wb) = (la.weight_ref(), lb.weight_ref());
             let (sa, sb) = (wa.shape()?, wb.shape()?);
@@ -571,10 +592,7 @@ fn try_concat_three_projs(
             if !same_quant {
                 return Ok(None);
             }
-            let Some(ab) = a.concat_rows(b)? else {
-                return Ok(None);
-            };
-            ab.concat_rows(c)
+            LinearProj::concat_rows_slice(&[a, b, c], pending_eval)
         }
         (LinearProj::Standard(la), LinearProj::Standard(lb), LinearProj::Standard(lc)) => {
             let (wa, wb, wc) = (la.weight_ref(), lb.weight_ref(), lc.weight_ref());
@@ -901,7 +919,7 @@ impl Qwen2_5VlEncoder {
             if is_lm_tileable_weight_name(&t.name)
                 && t.tensor_type.k_quant_format().is_some()
                 && let Some(plq) = gguf_type_to_plq(t.tensor_type)
-                && kquant_mode_tiled_enabled(plq.mode)
+                && should_tile_kquant_for_lm(plq.mode)
             {
                 let shape = t.mlx_shape();
                 if shape.len() == 2 && kquant_tileable(shape[0], shape[1]) {
@@ -969,7 +987,7 @@ impl Qwen2_5VlEncoder {
         let norm = RMSNorm::from_weight(&norm_w, Some(config.rms_norm_eps))?;
 
         let mut layers = Vec::with_capacity(config.num_hidden_layers);
-        let mut pending_dense_merges: Vec<MxArray> = Vec::new();
+        let mut pending_merges: Vec<MxArray> = Vec::new();
         for i in 0..config.num_hidden_layers {
             let p = format!("blk.{i}");
             let attn_norm_w = take_required(&mut params, &format!("{p}.attn_norm.weight"))?;
@@ -1051,7 +1069,7 @@ impl Qwen2_5VlEncoder {
                 &k_proj,
                 &v_proj,
                 qkv_same_quant,
-                &mut pending_dense_merges,
+                &mut pending_merges,
             )? {
                 Qwen2_5VlAttention::new_fused(
                     qkv_proj,
@@ -1074,7 +1092,7 @@ impl Qwen2_5VlEncoder {
 
             // Merge gate + up when both share a compatible quant mode (56 -> 28 GEMMs).
             let mlp = if let Some(gate_up) =
-                try_concat_two_projs(&gate_proj, &up_proj, &mut pending_dense_merges)?
+                try_concat_two_projs(&gate_proj, &up_proj, &mut pending_merges)?
             {
                 Qwen2_5VlMlp::new_fused(gate_up, down_proj)
             } else {
@@ -1090,9 +1108,10 @@ impl Qwen2_5VlEncoder {
         }
         drop(params);
 
-        if !pending_dense_merges.is_empty() {
-            let refs: Vec<&MxArray> = pending_dense_merges.iter().collect();
-            MxArray::eval_arrays_with_context(&refs, "qwen2_5_vl lm merged dense weights")?;
+        if !pending_merges.is_empty() {
+            let refs: Vec<&MxArray> = pending_merges.iter().collect();
+            MxArray::eval_arrays_with_context(&refs, "qwen2_5_vl lm merged weights")?;
+            crate::array::memory::synchronize_checked("qwen2_5_vl lm merged weights")?;
         }
 
         let vision = match mmproj_gguf_path {

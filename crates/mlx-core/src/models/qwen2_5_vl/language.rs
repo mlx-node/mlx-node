@@ -6,6 +6,7 @@
 //!   with `drop_prefix = 64`, 3D M-RoPE `mrope_section = [16, 24, 24]`)
 
 use image::DynamicImage;
+use mlx_sys as sys;
 use napi::bindgen_prelude::*;
 
 use crate::array::{
@@ -21,19 +22,13 @@ use super::processing::{
 };
 use super::vision::Qwen2_5VlVisionModel;
 
-/// Compute mirrored contiguous M-RoPE `(cos, sin)` of shape `[B, 1, S, head_dim]`
-/// in `target_dtype`, matching `Qwen2_5_VLRotaryEmbedding` +
-/// `apply_multimodal_rotary_pos_emb` with `mrope_section = [16, 24, 24]`.
-///
-/// Half-dim frequencies (`[3, B, S, head_dim/2]`, computed in FP32) are stitched
-/// from `[t: 0..s0, h: s0..s0+s1, w: s0+s1..half_dim]`, doubled to `[B, S, head_dim]`
-/// (`[merged, merged]`), and passed through `cos`/`sin` before casting to `target_dtype`.
-pub fn compute_mrope_cos_sin(
+/// Compute half-dim FP32 M-RoPE `(cos, sin)` of shape `[B, S, head_dim / 2]` by stitching
+/// per-axis frequencies `[t: 0..s0, h: s0..s0+s1, w: s0+s1..half_dim]`.
+fn compute_mrope_cos_sin_half_f32(
     position_ids: &MxArray,
     head_dim: usize,
     rope_theta: f64,
     mrope_section: [usize; 3],
-    target_dtype: DType,
 ) -> Result<(MxArray, MxArray)> {
     if head_dim == 0 || !head_dim.is_multiple_of(2) {
         return Err(Error::new(
@@ -65,7 +60,6 @@ pub fn compute_mrope_cos_sin(
     let b = pos_shape[1];
     let s = pos_shape[2];
     let half_dim_i64 = half_dim as i64;
-    let head_dim_i64 = head_dim as i64;
 
     let inv_freq_data: Vec<f32> = (0..half_dim)
         .map(|i| {
@@ -73,17 +67,16 @@ pub fn compute_mrope_cos_sin(
             (1.0 / rope_theta.powf(exp)) as f32
         })
         .collect();
-    let inv_freq = MxArray::from_float32(&inv_freq_data, &[1, 1, half_dim_i64, 1])?;
-    let inv_freq_b = MxArray::broadcast_to(&inv_freq, &[3, b, half_dim_i64, 1])?;
-
+    // Use elementwise broadcast multiply rather than a K=1 `matmul` so Apple M5
+    // Metal NAX (which computes FP32 matmul via TF32 10-bit mantissas) does not
+    // truncate RoPE phase angles before `cos`/`sin`.
+    let inv_freq = MxArray::from_float32(&inv_freq_data, &[1, 1, 1, half_dim_i64])?;
     let pos_f32 = position_ids
-        .reshape(&[3, b, 1, s])?
+        .reshape(&[3, b, s, 1])?
         .astype(DType::Float32)?;
 
-    // [3, B, half_dim, S] -> [3, B, S, half_dim]
-    let freqs = inv_freq_b
-        .matmul(&pos_f32)?
-        .transpose(Some(&[0, 1, 3, 2]))?;
+    // [3, B, S, half_dim]
+    let freqs = pos_f32.mul(&inv_freq)?;
 
     let s0 = mrope_section[0] as i64;
     let s1 = mrope_section[1] as i64;
@@ -102,16 +95,44 @@ pub fn compute_mrope_cos_sin(
         .slice_axis(2, s0 + s1, half_dim_i64)?;
 
     let merged = MxArray::concatenate_many(vec![&f_t, &f_h, &f_w], Some(-1))?;
-    let emb = MxArray::concatenate(&merged, &merged, -1)?;
+    Ok((merged.cos()?, merged.sin()?))
+}
 
-    let mut cos = emb.cos()?.reshape(&[b, 1, s, head_dim_i64])?;
-    let mut sin = emb.sin()?.reshape(&[b, 1, s, head_dim_i64])?;
-
+/// Mirror `[B, S, head_dim / 2]` FP32 `(cos, sin)` into `[B, 1, S, head_dim]` in `target_dtype`.
+fn expand_mrope_half_to_full(
+    cos_half: &MxArray,
+    sin_half: &MxArray,
+    target_dtype: DType,
+) -> Result<(MxArray, MxArray)> {
+    let shape = cos_half.shape()?;
+    let (b, s, half_dim) = (shape[0], shape[1], shape[2]);
+    let head_dim = half_dim * 2;
+    let mut cos = MxArray::concatenate(cos_half, cos_half, -1)?.reshape(&[b, 1, s, head_dim])?;
+    let mut sin = MxArray::concatenate(sin_half, sin_half, -1)?.reshape(&[b, 1, s, head_dim])?;
     if target_dtype != DType::Float32 {
         cos = cos.astype(target_dtype)?;
         sin = sin.astype(target_dtype)?;
     }
     Ok((cos, sin))
+}
+
+/// Compute mirrored contiguous M-RoPE `(cos, sin)` of shape `[B, 1, S, head_dim]`
+/// in `target_dtype`, matching `Qwen2_5_VLRotaryEmbedding` +
+/// `apply_multimodal_rotary_pos_emb` with `mrope_section = [16, 24, 24]`.
+///
+/// Half-dim frequencies (`[3, B, S, head_dim/2]`, computed in FP32) are stitched
+/// from `[t: 0..s0, h: s0..s0+s1, w: s0+s1..half_dim]`, doubled to `[B, S, head_dim]`
+/// (`[merged, merged]`), and passed through `cos`/`sin` before casting to `target_dtype`.
+pub fn compute_mrope_cos_sin(
+    position_ids: &MxArray,
+    head_dim: usize,
+    rope_theta: f64,
+    mrope_section: [usize; 3],
+    target_dtype: DType,
+) -> Result<(MxArray, MxArray)> {
+    let (cos_half, sin_half) =
+        compute_mrope_cos_sin_half_f32(position_ids, head_dim, rope_theta, mrope_section)?;
+    expand_mrope_half_to_full(&cos_half, &sin_half, target_dtype)
 }
 
 /// Apply precomputed `(cos, sin)` (`[B, 1, S, head_dim]`) to `q` and `k`
@@ -191,7 +212,68 @@ impl Qwen2_5VlAttention {
         }
     }
 
-    pub fn forward(&self, x: &MxArray, cos: &MxArray, sin: &MxArray) -> Result<MxArray> {
+    /// Try AOT Metal fused GQA LM QKV split + split-half FP32 M-RoPE + BHSD transpose:
+    /// `[B, L, (Hq + 2*Hkv)*D] -> (q [B, Hq, L, D], k [B, Hkv, L, D], v [B, Hkv, L, D])`.
+    fn try_metal_lm_qkv_mrope_split(
+        &self,
+        combined: &MxArray,
+        cos_f32_3d: &MxArray,
+        sin_f32_3d: &MxArray,
+    ) -> Result<Option<(MxArray, MxArray, MxArray)>> {
+        if !crate::accelerator::metal_ops_available() {
+            return Ok(None);
+        }
+        let (Ok(h_q), Ok(h_kv), Ok(head_dim)) = (
+            i32::try_from(self.num_heads),
+            i32::try_from(self.num_kv_heads),
+            i32::try_from(self.head_dim),
+        ) else {
+            return Ok(None);
+        };
+        let mut out_q = std::ptr::null_mut();
+        let mut out_k = std::ptr::null_mut();
+        let mut out_v = std::ptr::null_mut();
+        // SAFETY: live `MxArray` handles and writable output slots; C++ validates all contracts.
+        let ok = unsafe {
+            sys::mlx_qwen_image_lm_qkv_mrope_split(
+                combined.as_raw_ptr().cast_const(),
+                cos_f32_3d.as_raw_ptr().cast_const(),
+                sin_f32_3d.as_raw_ptr().cast_const(),
+                h_q,
+                h_kv,
+                head_dim,
+                &mut out_q,
+                &mut out_k,
+                &mut out_v,
+            )
+        };
+        if !ok || out_q.is_null() || out_k.is_null() || out_v.is_null() {
+            if !out_q.is_null() {
+                unsafe { sys::mlx_array_delete(out_q) };
+            }
+            if !out_k.is_null() {
+                unsafe { sys::mlx_array_delete(out_k) };
+            }
+            if !out_v.is_null() {
+                unsafe { sys::mlx_array_delete(out_v) };
+            }
+            return Ok(None);
+        }
+        let q = MxArray::from_handle(out_q, "qwen_image_lm_qkv_mrope_split:q")?;
+        let k = MxArray::from_handle(out_k, "qwen_image_lm_qkv_mrope_split:k")?;
+        let v = MxArray::from_handle(out_v, "qwen_image_lm_qkv_mrope_split:v")?;
+        Ok(Some((q, k, v)))
+    }
+
+    /// Forward pass accepting an optional precomputed 3D FP32 `(cos, sin)` (`[B or 1, L, D/2 or D]`)
+    /// so 28-layer encoder passes share one FP32 M-RoPE table with zero per-layer casts/squeezes.
+    pub(crate) fn forward_with_mrope_f32(
+        &self,
+        x: &MxArray,
+        cos: &MxArray,
+        sin: &MxArray,
+        cos_sin_f32_3d: Option<(&MxArray, &MxArray)>,
+    ) -> Result<MxArray> {
         let b = x.shape_at(0)?;
         let s = x.shape_at(1)?;
         let n_heads = self.num_heads as i64;
@@ -203,17 +285,75 @@ impl Qwen2_5VlAttention {
         let (q, k, v) = match &self.qkv {
             LmQkvProj::Fused(qkv_proj) => {
                 let combined = qkv_proj.forward(x)?;
-                let parts = combined.split_sections(&[q_dim, q_dim + kv_dim], -1)?;
-                let q = parts[0]
-                    .reshape(&[b, s, n_heads, head_dim])?
-                    .transpose(Some(&[0, 2, 1, 3]))?;
-                let k = parts[1]
-                    .reshape(&[b, s, n_kv_heads, head_dim])?
-                    .transpose(Some(&[0, 2, 1, 3]))?;
-                let v = parts[2]
-                    .reshape(&[b, s, n_kv_heads, head_dim])?
-                    .transpose(Some(&[0, 2, 1, 3]))?;
-                (q, k, v)
+                let metal_qkv = if crate::accelerator::metal_ops_available() {
+                    if let Some((c32, s32)) = cos_sin_f32_3d {
+                        self.try_metal_lm_qkv_mrope_split(&combined, c32, s32)?
+                    } else if cos.dtype()? == combined.dtype()?
+                        && sin.dtype()? == combined.dtype()?
+                    {
+                        let c_ndim = cos.ndim()?;
+                        let s_ndim = sin.ndim()?;
+                        let cos_3d_owned;
+                        let sin_3d_owned;
+                        let pair_3d = if c_ndim == 4
+                            && s_ndim == 4
+                            && cos.shape_at(1)? == 1
+                            && sin.shape_at(1)? == 1
+                        {
+                            cos_3d_owned = cos.squeeze(Some(&[1]))?;
+                            sin_3d_owned = sin.squeeze(Some(&[1]))?;
+                            Some((&cos_3d_owned, &sin_3d_owned))
+                        } else if c_ndim == 3
+                            && s_ndim == 3
+                            && cos.shape_at(0)? == 1
+                            && sin.shape_at(0)? == 1
+                        {
+                            Some((cos, sin))
+                        } else {
+                            None
+                        };
+                        if let Some((c3, s3)) = pair_3d {
+                            let c_f32_owned;
+                            let s_f32_owned;
+                            let c_f32 = if c3.dtype()? == DType::Float32 {
+                                c3
+                            } else {
+                                c_f32_owned = c3.astype(DType::Float32)?;
+                                &c_f32_owned
+                            };
+                            let s_f32 = if s3.dtype()? == DType::Float32 {
+                                s3
+                            } else {
+                                s_f32_owned = s3.astype(DType::Float32)?;
+                                &s_f32_owned
+                            };
+                            self.try_metal_lm_qkv_mrope_split(&combined, c_f32, s_f32)?
+                        } else {
+                            None
+                        }
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                };
+
+                if let Some((q, k, v)) = metal_qkv {
+                    (q, k, v)
+                } else {
+                    let parts = combined.split_sections(&[q_dim, q_dim + kv_dim], -1)?;
+                    let q = parts[0]
+                        .reshape(&[b, s, n_heads, head_dim])?
+                        .transpose(Some(&[0, 2, 1, 3]))?;
+                    let k = parts[1]
+                        .reshape(&[b, s, n_kv_heads, head_dim])?
+                        .transpose(Some(&[0, 2, 1, 3]))?;
+                    let v = parts[2]
+                        .reshape(&[b, s, n_kv_heads, head_dim])?
+                        .transpose(Some(&[0, 2, 1, 3]))?;
+                    let (q, k) = apply_rotary_pos_emb(&q, &k, cos, sin)?;
+                    (q, k, v)
+                }
             }
             LmQkvProj::Split { q, k, v } => {
                 let q = q
@@ -228,11 +368,10 @@ impl Qwen2_5VlAttention {
                     .forward(x)?
                     .reshape(&[b, s, n_kv_heads, head_dim])?
                     .transpose(Some(&[0, 2, 1, 3]))?;
+                let (q, k) = apply_rotary_pos_emb(&q, &k, cos, sin)?;
                 (q, k, v)
             }
         };
-
-        let (q, k) = apply_rotary_pos_emb(&q, &k, cos, sin)?;
 
         let attended = if s > 1 {
             scaled_dot_product_attention_causal(&q, &k, &v, self.scale)?
@@ -245,6 +384,10 @@ impl Qwen2_5VlAttention {
             .reshape(&[b, s, q_dim])?;
 
         self.o_proj.forward(&out)
+    }
+
+    pub fn forward(&self, x: &MxArray, cos: &MxArray, sin: &MxArray) -> Result<MxArray> {
+        self.forward_with_mrope_f32(x, cos, sin, None)
     }
 }
 
@@ -315,8 +458,11 @@ impl Qwen2_5VlLayer {
         normed_input: &MxArray,
         cos: &MxArray,
         sin: &MxArray,
+        cos_sin_f32_3d: Option<(&MxArray, &MxArray)>,
     ) -> Result<(MxArray, MxArray)> {
-        let attn_out = self.self_attn.forward(normed_input, cos, sin)?;
+        let attn_out =
+            self.self_attn
+                .forward_with_mrope_f32(normed_input, cos, sin, cos_sin_f32_3d)?;
         let (hidden_states, normed) = match self
             .post_attention_layernorm
             .forward_residual_add(hidden_states, &attn_out)
@@ -339,7 +485,8 @@ impl Qwen2_5VlLayer {
         sin: &MxArray,
     ) -> Result<MxArray> {
         let normed = self.input_layernorm.forward(hidden_states)?;
-        let (hidden_states, mlp_out) = self.forward_pre_normed(hidden_states, &normed, cos, sin)?;
+        let (hidden_states, mlp_out) =
+            self.forward_pre_normed(hidden_states, &normed, cos, sin, None)?;
         hidden_states.add(&mlp_out)
     }
 }
@@ -422,18 +569,21 @@ impl Qwen2_5VlEncoder {
         position_ids: &MxArray,
     ) -> Result<MxArray> {
         let compute_dtype = inputs_embeds.dtype()?;
-        let (cos, sin) = compute_mrope_cos_sin(
+        let (cos_half_f32, sin_half_f32) = compute_mrope_cos_sin_half_f32(
             position_ids,
             self.config.head_dim,
             self.config.rope_theta,
             self.config.mrope_section,
-            compute_dtype,
         )?;
+        // Lazy mirrored full-dim tables for Split QKV / non-Metal fallback (never evaluated
+        // on Metal when all layers execute `mlx_qwen_image_lm_qkv_mrope_split`).
+        let (cos, sin) = expand_mrope_half_to_full(&cos_half_f32, &sin_half_f32, compute_dtype)?;
+        let mrope_f32 = Some((&cos_half_f32, &sin_half_f32));
 
         let out = if let Some((first, rest)) = self.layers.split_first() {
             let normed = first.input_layernorm.forward(inputs_embeds)?;
             let (mut hidden, mut mlp_out) =
-                first.forward_pre_normed(inputs_embeds, &normed, &cos, &sin)?;
+                first.forward_pre_normed(inputs_embeds, &normed, &cos, &sin, mrope_f32)?;
             for layer in rest {
                 let (h, n) = match layer
                     .input_layernorm
@@ -446,7 +596,7 @@ impl Qwen2_5VlEncoder {
                         (h, n)
                     }
                 };
-                let (next_h, next_mlp) = layer.forward_pre_normed(&h, &n, &cos, &sin)?;
+                let (next_h, next_mlp) = layer.forward_pre_normed(&h, &n, &cos, &sin, mrope_f32)?;
                 hidden = next_h;
                 mlp_out = next_mlp;
             }
@@ -507,7 +657,32 @@ impl Qwen2_5VlEncoder {
     /// Preprocess and encode one or more condition images through the vision tower once,
     /// returning [`PrecomputedVision`] that can be reused across positive and negative
     /// prompts in [`Self::encode_multimodal_with_vision`].
+    ///
+    /// Evaluates synchronously and verifies stream completion so standalone callers never
+    /// observe unwritten embeddings after a GPU execution failure.
     pub fn encode_vision_images(&self, images: &[DynamicImage]) -> Result<PrecomputedVision> {
+        let vision = self.encode_vision_images_impl(images, false)?;
+        if !vision.image_grids.is_empty() {
+            crate::array::memory::synchronize_checked("qwen2_5_vl vision encode")?;
+        }
+        Ok(vision)
+    }
+
+    /// Internal async variant for callers (e.g. `QwenImagePipeline::edit`) that immediately
+    /// build the LM graph on the same stream and perform checked synchronization before
+    /// returning to the caller.
+    pub(crate) fn encode_vision_images_async(
+        &self,
+        images: &[DynamicImage],
+    ) -> Result<PrecomputedVision> {
+        self.encode_vision_images_impl(images, true)
+    }
+
+    fn encode_vision_images_impl(
+        &self,
+        images: &[DynamicImage],
+        async_eval: bool,
+    ) -> Result<PrecomputedVision> {
         if images.is_empty() {
             let empty =
                 MxArray::zeros(&[0, self.config.hidden_size as i64], Some(DType::BFloat16))?;
@@ -545,7 +720,11 @@ impl Qwen2_5VlEncoder {
         } else {
             image_embeds.astype(DType::BFloat16)?
         };
-        MxArray::eval_arrays_with_context(&[&image_embeds], "qwen2_5_vl vision encode")?;
+        if async_eval {
+            MxArray::async_eval_arrays_with_context(&[&image_embeds], "qwen2_5_vl vision encode")?;
+        } else {
+            MxArray::eval_arrays_with_context(&[&image_embeds], "qwen2_5_vl vision encode")?;
+        }
 
         Ok(PrecomputedVision {
             image_embeds,
@@ -786,5 +965,589 @@ mod tests {
             let norm_sq = cos_v[idx] * cos_v[idx] + sin_v[idx] * sin_v[idx];
             assert!((norm_sq - 1.0).abs() < 1e-5);
         }
+    }
+
+    #[test]
+    fn test_fused_lm_qkv_mrope_split_matches_split_attention() {
+        use crate::nn::Linear;
+
+        let hidden = 64i64;
+        let num_heads = 4usize;
+        let num_kv_heads = 2usize;
+        let head_dim = 128usize;
+        let q_dim = (num_heads * head_dim) as i64;
+        let kv_dim = (num_kv_heads * head_dim) as i64;
+        let seq_len = 5i64;
+
+        let make_mat = |rows: i64, cols: i64, seed: f32, dtype: DType| {
+            let vals: Vec<f32> = (0..(rows * cols) as usize)
+                .map(|i| ((i as f32 * 0.031 + seed).sin()) * 0.08)
+                .collect();
+            let arr = MxArray::from_float32(&vals, &[rows, cols]).unwrap();
+            if dtype == DType::Float32 {
+                arr
+            } else {
+                arr.astype(dtype).unwrap()
+            }
+        };
+        let make_bias = |rows: i64, seed: f32, dtype: DType| {
+            let vals: Vec<f32> = (0..rows as usize)
+                .map(|i| ((i as f32 * 0.13 + seed).cos()) * 0.02)
+                .collect();
+            let arr = MxArray::from_float32(&vals, &[rows]).unwrap();
+            if dtype == DType::Float32 {
+                arr
+            } else {
+                arr.astype(dtype).unwrap()
+            }
+        };
+
+        let pos_data = [
+            0i32, 1, 2, 5, 6, // t
+            0, 1, 3, 5, 7, // h
+            0, 2, 4, 6, 8, // w
+        ];
+        let pos_ids = MxArray::from_int32(&pos_data, &[3, 1, seq_len]).unwrap();
+
+        for dtype in [DType::Float32, DType::BFloat16] {
+            let tol = if dtype == DType::Float32 { 1e-4 } else { 2e-2 };
+            let wq = make_mat(q_dim, hidden, 0.1, dtype);
+            let wk = make_mat(kv_dim, hidden, 0.2, dtype);
+            let wv = make_mat(kv_dim, hidden, 0.3, dtype);
+            let bq = make_bias(q_dim, 0.4, dtype);
+            let bk = make_bias(kv_dim, 0.5, dtype);
+            let bv = make_bias(kv_dim, 0.6, dtype);
+            let wo = make_mat(hidden, q_dim, 0.7, dtype);
+
+            let wqkv = MxArray::concatenate_many(vec![&wq, &wk, &wv], Some(0)).unwrap();
+            let bqkv = MxArray::concatenate_many(vec![&bq, &bk, &bv], Some(0)).unwrap();
+
+            let attn_split = Qwen2_5VlAttention::new(
+                LinearProj::Standard(Linear::from_weights(&wq, Some(&bq)).unwrap()),
+                LinearProj::Standard(Linear::from_weights(&wk, Some(&bk)).unwrap()),
+                LinearProj::Standard(Linear::from_weights(&wv, Some(&bv)).unwrap()),
+                LinearProj::Standard(Linear::from_weights(&wo, None).unwrap()),
+                num_heads,
+                num_kv_heads,
+                head_dim,
+            );
+            let attn_fused = Qwen2_5VlAttention::new_fused(
+                LinearProj::Standard(Linear::from_weights(&wqkv, Some(&bqkv)).unwrap()),
+                LinearProj::Standard(Linear::from_weights(&wo, None).unwrap()),
+                num_heads,
+                num_kv_heads,
+                head_dim,
+            );
+
+            let mut x = MxArray::from_float32(
+                &(0..(seq_len * hidden) as usize)
+                    .map(|i| ((i as f32 * 0.19).sin()) * 0.5)
+                    .collect::<Vec<_>>(),
+                &[1, seq_len, hidden],
+            )
+            .unwrap();
+            if dtype != DType::Float32 {
+                x = x.astype(dtype).unwrap();
+            }
+
+            let (cos_half_f32, sin_half_f32) =
+                compute_mrope_cos_sin_half_f32(&pos_ids, head_dim, 1_000_000.0, [16, 24, 24])
+                    .unwrap();
+            let (cos_full, sin_full) =
+                expand_mrope_half_to_full(&cos_half_f32, &sin_half_f32, dtype).unwrap();
+
+            let expected = attn_split
+                .forward(&x, &cos_full, &sin_full)
+                .unwrap()
+                .astype(DType::Float32)
+                .unwrap()
+                .to_float32_vec()
+                .unwrap();
+            let got_public = attn_fused
+                .forward(&x, &cos_full, &sin_full)
+                .unwrap()
+                .astype(DType::Float32)
+                .unwrap()
+                .to_float32_vec()
+                .unwrap();
+            let got_pre = attn_fused
+                .forward_with_mrope_f32(
+                    &x,
+                    &cos_full,
+                    &sin_full,
+                    Some((&cos_half_f32, &sin_half_f32)),
+                )
+                .unwrap()
+                .astype(DType::Float32)
+                .unwrap()
+                .to_float32_vec()
+                .unwrap();
+
+            for (label, got) in [("public", got_public), ("precomputed_f32", got_pre)] {
+                assert_eq!(expected.len(), got.len());
+                let max_diff = expected
+                    .iter()
+                    .zip(got.iter())
+                    .map(|(a, b)| (a - b).abs())
+                    .fold(0.0_f32, f32::max);
+                assert!(
+                    max_diff <= tol,
+                    "fused LM QKV M-RoPE ({label}, dtype={dtype:?}) mismatch: max_diff={max_diff} > {tol}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn test_non_mirrored_full_width_mrope_matches_portable_vectorized_and_scalar() {
+        use crate::nn::Linear;
+
+        let batch = 2i64;
+        let seq_len = 5i64;
+        let hidden = 32i64;
+        let num_heads = 4usize;
+        let num_kv_heads = 2usize;
+
+        let make_mat = |rows: i64, cols: i64, seed: f32, dtype: DType| {
+            let vals: Vec<f32> = (0..(rows * cols) as usize)
+                .map(|i| ((i as f32 * 0.031 + seed).sin()) * 0.08)
+                .collect();
+            let arr = MxArray::from_float32(&vals, &[rows, cols]).unwrap();
+            if dtype == DType::Float32 {
+                arr
+            } else {
+                arr.astype(dtype).unwrap()
+            }
+        };
+        let make_bias = |rows: i64, seed: f32, dtype: DType| {
+            let vals: Vec<f32> = (0..rows as usize)
+                .map(|i| ((i as f32 * 0.13 + seed).cos()) * 0.02)
+                .collect();
+            let arr = MxArray::from_float32(&vals, &[rows]).unwrap();
+            if dtype == DType::Float32 {
+                arr
+            } else {
+                arr.astype(dtype).unwrap()
+            }
+        };
+        let max_abs_diff = |a: &MxArray, b: &MxArray| -> f32 {
+            let va = a.astype(DType::Float32).unwrap().to_float32_vec().unwrap();
+            let vb = b.astype(DType::Float32).unwrap().to_float32_vec().unwrap();
+            assert_eq!(va.len(), vb.len());
+            va.iter()
+                .zip(vb.iter())
+                .map(|(x, y)| {
+                    assert!(x.is_finite() && y.is_finite(), "non-finite: {x} vs {y}");
+                    (x - y).abs()
+                })
+                .fold(0.0_f32, f32::max)
+        };
+
+        // Exercise both the vectorized float4 path (D=128 -> half_d=64 % 4 == 0) and
+        // the scalar fallback path (D=10 -> half_d=5 % 4 != 0).
+        for head_dim in [128usize, 10usize] {
+            let half_dim = head_dim / 2;
+            let q_dim = (num_heads * head_dim) as i64;
+            let kv_dim = (num_kv_heads * head_dim) as i64;
+
+            // Explicitly non-mirrored full-width [B, S, head_dim] cos/sin table where
+            // first half [0..D/2] and second half [D/2..D] carry independent angles.
+            let mut cos_vals = vec![0.0_f32; (batch * seq_len) as usize * head_dim];
+            let mut sin_vals = vec![0.0_f32; (batch * seq_len) as usize * head_dim];
+            for b in 0..batch as usize {
+                for s in 0..seq_len as usize {
+                    let row = (b * seq_len as usize + s) * head_dim;
+                    for d in 0..half_dim {
+                        let angle_lo = ((b * 7 + s * 3 + d) as f32) * 0.13 + 0.25;
+                        let angle_hi = ((b * 11 + s * 5 + d) as f32) * 0.29 + 1.45;
+                        cos_vals[row + d] = angle_lo.cos();
+                        sin_vals[row + d] = angle_lo.sin();
+                        cos_vals[row + half_dim + d] = angle_hi.cos();
+                        sin_vals[row + half_dim + d] = angle_hi.sin();
+                    }
+                }
+            }
+            assert!(
+                (cos_vals[0] - cos_vals[half_dim]).abs() > 0.2
+                    && (sin_vals[0] - sin_vals[half_dim]).abs() > 0.2,
+                "test table must be non-mirrored across halves"
+            );
+
+            let cos_f32_3d =
+                MxArray::from_float32(&cos_vals, &[batch, seq_len, head_dim as i64]).unwrap();
+            let sin_f32_3d =
+                MxArray::from_float32(&sin_vals, &[batch, seq_len, head_dim as i64]).unwrap();
+            let cos_f32_4d = cos_f32_3d
+                .reshape(&[batch, 1, seq_len, head_dim as i64])
+                .unwrap();
+            let sin_f32_4d = sin_f32_3d
+                .reshape(&[batch, 1, seq_len, head_dim as i64])
+                .unwrap();
+
+            for dtype in [DType::Float32, DType::BFloat16] {
+                let tol = if dtype == DType::Float32 { 1e-4 } else { 2e-2 };
+                let wq = make_mat(q_dim, hidden, 0.11, dtype);
+                let wk = make_mat(kv_dim, hidden, 0.22, dtype);
+                let wv = make_mat(kv_dim, hidden, 0.33, dtype);
+                let bq = make_bias(q_dim, 0.44, dtype);
+                let bk = make_bias(kv_dim, 0.55, dtype);
+                let bv = make_bias(kv_dim, 0.66, dtype);
+                let wo = make_mat(hidden, q_dim, 0.77, dtype);
+
+                let wqkv = MxArray::concatenate_many(vec![&wq, &wk, &wv], Some(0)).unwrap();
+                let bqkv = MxArray::concatenate_many(vec![&bq, &bk, &bv], Some(0)).unwrap();
+
+                let attn_split = Qwen2_5VlAttention::new(
+                    LinearProj::Standard(Linear::from_weights(&wq, Some(&bq)).unwrap()),
+                    LinearProj::Standard(Linear::from_weights(&wk, Some(&bk)).unwrap()),
+                    LinearProj::Standard(Linear::from_weights(&wv, Some(&bv)).unwrap()),
+                    LinearProj::Standard(Linear::from_weights(&wo, None).unwrap()),
+                    num_heads,
+                    num_kv_heads,
+                    head_dim,
+                );
+                let qkv_lin = Linear::from_weights(&wqkv, Some(&bqkv)).unwrap();
+                let mut x = MxArray::from_float32(
+                    &(0..(batch * seq_len * hidden) as usize)
+                        .map(|i| ((i as f32 * 0.17).sin()) * 0.5)
+                        .collect::<Vec<_>>(),
+                    &[batch, seq_len, hidden],
+                )
+                .unwrap();
+                if dtype != DType::Float32 {
+                    x = x.astype(dtype).unwrap();
+                }
+                let combined = qkv_lin.forward(&x).unwrap();
+
+                let attn_fused = Qwen2_5VlAttention::new_fused(
+                    LinearProj::Standard(qkv_lin),
+                    LinearProj::Standard(Linear::from_weights(&wo, None).unwrap()),
+                    num_heads,
+                    num_kv_heads,
+                    head_dim,
+                );
+
+                // 1. Direct kernel check against portable `q * cos + rotate_half(q) * sin`.
+                if crate::accelerator::metal_ops_available() {
+                    let (q_m, k_m, v_m) = attn_fused
+                        .try_metal_lm_qkv_mrope_split(&combined, &cos_f32_3d, &sin_f32_3d)
+                        .unwrap()
+                        .expect("Metal lm_qkv_mrope_split must accept full-width [B, S, D] table");
+                    let parts = combined
+                        .split_sections(&[q_dim, q_dim + kv_dim], -1)
+                        .unwrap();
+                    let q_raw = parts[0]
+                        .reshape(&[batch, seq_len, num_heads as i64, head_dim as i64])
+                        .unwrap()
+                        .transpose(Some(&[0, 2, 1, 3]))
+                        .unwrap();
+                    let k_raw = parts[1]
+                        .reshape(&[batch, seq_len, num_kv_heads as i64, head_dim as i64])
+                        .unwrap()
+                        .transpose(Some(&[0, 2, 1, 3]))
+                        .unwrap();
+                    let v_ref = parts[2]
+                        .reshape(&[batch, seq_len, num_kv_heads as i64, head_dim as i64])
+                        .unwrap()
+                        .transpose(Some(&[0, 2, 1, 3]))
+                        .unwrap();
+                    let (q_ref, k_ref) = apply_rotary_pos_emb(
+                        &q_raw.astype(DType::Float32).unwrap(),
+                        &k_raw.astype(DType::Float32).unwrap(),
+                        &cos_f32_4d,
+                        &sin_f32_4d,
+                    )
+                    .unwrap();
+                    let dq = max_abs_diff(&q_m, &q_ref);
+                    let dk = max_abs_diff(&k_m, &k_ref);
+                    let dv = max_abs_diff(&v_m, &v_ref);
+                    assert!(
+                        dq <= tol && dk <= tol && dv <= tol,
+                        "non-mirrored lm_qkv_mrope_split direct mismatch (D={head_dim}, dtype={dtype:?}): dq={dq}, dk={dk}, dv={dv}"
+                    );
+                }
+
+                // 2. Full `Qwen2_5VlAttention::forward` and `forward_with_mrope_f32` parity.
+                let (cos_4d, sin_4d) = if dtype == DType::Float32 {
+                    (cos_f32_4d.clone(), sin_f32_4d.clone())
+                } else {
+                    (
+                        cos_f32_4d.astype(dtype).unwrap(),
+                        sin_f32_4d.astype(dtype).unwrap(),
+                    )
+                };
+                let expected = attn_split.forward(&x, &cos_4d, &sin_4d).unwrap();
+                let got_public = attn_fused.forward(&x, &cos_4d, &sin_4d).unwrap();
+                let got_pre = attn_fused
+                    .forward_with_mrope_f32(&x, &cos_4d, &sin_4d, Some((&cos_f32_3d, &sin_f32_3d)))
+                    .unwrap();
+                for (label, got) in [("public", &got_public), ("precomputed_f32", &got_pre)] {
+                    let diff = max_abs_diff(&expected, got);
+                    assert!(
+                        diff <= tol,
+                        "non-mirrored attention forward mismatch ({label}, D={head_dim}, dtype={dtype:?}): diff={diff} > {tol}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn test_public_attention_bf16_qkv_fp32_rope_preserves_fp32_dtype_and_values() {
+        use crate::nn::Linear;
+
+        let batch = 2i64;
+        let seq_len = 5i64;
+        let hidden = 32i64;
+        let num_heads = 4usize;
+        let num_kv_heads = 2usize;
+        let head_dim = 128usize;
+        let q_dim = (num_heads * head_dim) as i64;
+        let kv_dim = (num_kv_heads * head_dim) as i64;
+
+        let make_bf16_mat = |rows: i64, cols: i64, seed: f32| {
+            let vals: Vec<f32> = (0..(rows * cols) as usize)
+                .map(|i| ((i as f32 * 0.037 + seed).sin()) * 0.09)
+                .collect();
+            MxArray::from_float32(&vals, &[rows, cols])
+                .unwrap()
+                .astype(DType::BFloat16)
+                .unwrap()
+        };
+        let make_bf16_bias = |rows: i64, seed: f32| {
+            let vals: Vec<f32> = (0..rows as usize)
+                .map(|i| ((i as f32 * 0.11 + seed).cos()) * 0.02)
+                .collect();
+            MxArray::from_float32(&vals, &[rows])
+                .unwrap()
+                .astype(DType::BFloat16)
+                .unwrap()
+        };
+
+        let wq = make_bf16_mat(q_dim, hidden, 0.1);
+        let wk = make_bf16_mat(kv_dim, hidden, 0.2);
+        let wv = make_bf16_mat(kv_dim, hidden, 0.3);
+        let bq = make_bf16_bias(q_dim, 0.4);
+        let bk = make_bf16_bias(kv_dim, 0.5);
+        let bv = make_bf16_bias(kv_dim, 0.6);
+        let wo = make_bf16_mat(hidden, q_dim, 0.7);
+
+        let wqkv = MxArray::concatenate_many(vec![&wq, &wk, &wv], Some(0)).unwrap();
+        let bqkv = MxArray::concatenate_many(vec![&bq, &bk, &bv], Some(0)).unwrap();
+
+        let qkv_lin = Linear::from_weights(&wqkv, Some(&bqkv)).unwrap();
+        let o_lin_ref = Linear::from_weights(&wo, None).unwrap();
+
+        let x = MxArray::from_float32(
+            &(0..(batch * seq_len * hidden) as usize)
+                .map(|i| ((i as f32 * 0.17).sin()) * 0.5)
+                .collect::<Vec<_>>(),
+            &[batch, seq_len, hidden],
+        )
+        .unwrap()
+        .astype(DType::BFloat16)
+        .unwrap();
+
+        let mut pos_data = Vec::with_capacity((3 * batch * seq_len) as usize);
+        for axis in 0..3 {
+            for b in 0..batch {
+                for s in 0..seq_len {
+                    pos_data.push((b * 7 + s * (axis + 1)) as i32);
+                }
+            }
+        }
+        let pos_ids = MxArray::from_int32(&pos_data, &[3, batch, seq_len]).unwrap();
+        let (cos_f32_4d, sin_f32_4d) = compute_mrope_cos_sin(
+            &pos_ids,
+            head_dim,
+            1_000_000.0,
+            [16, 24, 24],
+            DType::Float32,
+        )
+        .unwrap();
+
+        // Exact portable FP32-promoted reference from the same fused BF16 QKV projection.
+        let combined = qkv_lin.forward(&x).unwrap();
+        let parts = combined
+            .split_sections(&[q_dim, q_dim + kv_dim], -1)
+            .unwrap();
+        let q_raw = parts[0]
+            .reshape(&[batch, seq_len, num_heads as i64, head_dim as i64])
+            .unwrap()
+            .transpose(Some(&[0, 2, 1, 3]))
+            .unwrap();
+        let k_raw = parts[1]
+            .reshape(&[batch, seq_len, num_kv_heads as i64, head_dim as i64])
+            .unwrap()
+            .transpose(Some(&[0, 2, 1, 3]))
+            .unwrap();
+        let v_raw = parts[2]
+            .reshape(&[batch, seq_len, num_kv_heads as i64, head_dim as i64])
+            .unwrap()
+            .transpose(Some(&[0, 2, 1, 3]))
+            .unwrap();
+        let (q_ref, k_ref) =
+            apply_rotary_pos_emb(&q_raw, &k_raw, &cos_f32_4d, &sin_f32_4d).unwrap();
+        let scale = 1.0 / (head_dim as f64).sqrt();
+        let att_ref = scaled_dot_product_attention_causal(&q_ref, &k_ref, &v_raw, scale)
+            .unwrap()
+            .transpose(Some(&[0, 2, 1, 3]))
+            .unwrap()
+            .reshape(&[batch, seq_len, q_dim])
+            .unwrap();
+        let ref_out = o_lin_ref.forward(&att_ref).unwrap();
+
+        let attn_split = Qwen2_5VlAttention::new(
+            LinearProj::Standard(Linear::from_weights(&wq, Some(&bq)).unwrap()),
+            LinearProj::Standard(Linear::from_weights(&wk, Some(&bk)).unwrap()),
+            LinearProj::Standard(Linear::from_weights(&wv, Some(&bv)).unwrap()),
+            LinearProj::Standard(Linear::from_weights(&wo, None).unwrap()),
+            num_heads,
+            num_kv_heads,
+            head_dim,
+        );
+        let attn_fused = Qwen2_5VlAttention::new_fused(
+            LinearProj::Standard(qkv_lin),
+            LinearProj::Standard(Linear::from_weights(&wo, None).unwrap()),
+            num_heads,
+            num_kv_heads,
+            head_dim,
+        );
+
+        let split_out = attn_split.forward(&x, &cos_f32_4d, &sin_f32_4d).unwrap();
+        let fused_out = attn_fused.forward(&x, &cos_f32_4d, &sin_f32_4d).unwrap();
+
+        assert_eq!(ref_out.dtype().unwrap(), DType::Float32);
+        assert_eq!(split_out.dtype().unwrap(), DType::Float32);
+        assert_eq!(
+            fused_out.dtype().unwrap(),
+            DType::Float32,
+            "public Qwen2_5VlAttention::forward must preserve FP32 promotion when cos/sin are FP32"
+        );
+
+        let ref_v = ref_out.to_float32_vec().unwrap();
+        let fused_v = fused_out.to_float32_vec().unwrap();
+        let split_v = split_out.to_float32_vec().unwrap();
+        assert_eq!(ref_v.len(), fused_v.len());
+        let max_diff_ref = ref_v
+            .iter()
+            .zip(fused_v.iter())
+            .map(|(a, b)| {
+                assert!(a.is_finite() && b.is_finite(), "non-finite: {a} vs {b}");
+                (a - b).abs()
+            })
+            .fold(0.0_f32, f32::max);
+        let max_diff_split = split_v
+            .iter()
+            .zip(fused_v.iter())
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0_f32, f32::max);
+        assert!(
+            max_diff_ref <= 1e-5,
+            "BF16 QKV + FP32 RoPE portable reference mismatch: max_diff_ref={max_diff_ref}"
+        );
+        assert!(
+            max_diff_split <= 2e-2,
+            "BF16 QKV + FP32 RoPE split attention mismatch: max_diff_split={max_diff_split}"
+        );
+    }
+
+    #[test]
+    fn test_public_attention_rank3_per_head_rope_broadcasts_along_heads() {
+        use crate::nn::Linear;
+        let batch = 2i64;
+        let seq_len = 5i64;
+        let num_heads = 2usize;
+        let num_kv_heads = 2usize;
+        let head_dim = 16usize;
+        let hidden = (num_heads * head_dim) as i64;
+        let q_dim = (num_heads * head_dim) as i64;
+        let kv_dim = (num_kv_heads * head_dim) as i64;
+
+        let x = MxArray::random_normal_seeded(
+            &[batch, seq_len, hidden],
+            0.0,
+            0.4,
+            Some(DType::Float32),
+            941,
+        )
+        .unwrap();
+        let wq =
+            MxArray::random_normal_seeded(&[q_dim, hidden], 0.0, 0.25, Some(DType::Float32), 942)
+                .unwrap();
+        let wk =
+            MxArray::random_normal_seeded(&[kv_dim, hidden], 0.0, 0.25, Some(DType::Float32), 943)
+                .unwrap();
+        let wv =
+            MxArray::random_normal_seeded(&[kv_dim, hidden], 0.0, 0.25, Some(DType::Float32), 944)
+                .unwrap();
+        let bq =
+            MxArray::random_normal_seeded(&[q_dim], 0.0, 0.1, Some(DType::Float32), 945).unwrap();
+        let bk =
+            MxArray::random_normal_seeded(&[kv_dim], 0.0, 0.1, Some(DType::Float32), 946).unwrap();
+        let bv =
+            MxArray::random_normal_seeded(&[kv_dim], 0.0, 0.1, Some(DType::Float32), 947).unwrap();
+        let wo =
+            MxArray::random_normal_seeded(&[hidden, q_dim], 0.0, 0.25, Some(DType::Float32), 948)
+                .unwrap();
+
+        // Rank-3 [H=2, S, D] with strongly distinct per-head phases: portable MLX
+        // broadcasts axis 0 along heads (dim 1 of [B, H, S, D]), NOT along batch.
+        let mut cos_data =
+            Vec::with_capacity((num_heads as i64 * seq_len * head_dim as i64) as usize);
+        let mut sin_data =
+            Vec::with_capacity((num_heads as i64 * seq_len * head_dim as i64) as usize);
+        for h in 0..num_heads {
+            for s in 0..seq_len as usize {
+                for d in 0..head_dim {
+                    let angle = if h == 0 {
+                        0.05 * (s as f32 + 1.0) + 0.01 * (d as f32)
+                    } else {
+                        1.7 + 0.63 * (s as f32 + 1.0) - 0.19 * (d as f32)
+                    };
+                    cos_data.push(angle.cos());
+                    sin_data.push(angle.sin());
+                }
+            }
+        }
+        let cos_3d =
+            MxArray::from_float32(&cos_data, &[num_heads as i64, seq_len, head_dim as i64])
+                .unwrap();
+        let sin_3d =
+            MxArray::from_float32(&sin_data, &[num_heads as i64, seq_len, head_dim as i64])
+                .unwrap();
+
+        let w_qkv = MxArray::concatenate_many(vec![&wq, &wk, &wv], Some(0)).unwrap();
+        let b_qkv = MxArray::concatenate_many(vec![&bq, &bk, &bv], Some(0)).unwrap();
+        let attn_split = Qwen2_5VlAttention::new(
+            LinearProj::Standard(Linear::from_weights(&wq, Some(&bq)).unwrap()),
+            LinearProj::Standard(Linear::from_weights(&wk, Some(&bk)).unwrap()),
+            LinearProj::Standard(Linear::from_weights(&wv, Some(&bv)).unwrap()),
+            LinearProj::Standard(Linear::from_weights(&wo, None).unwrap()),
+            num_heads,
+            num_kv_heads,
+            head_dim,
+        );
+        let attn_fused = Qwen2_5VlAttention::new_fused(
+            LinearProj::Standard(Linear::from_weights(&w_qkv, Some(&b_qkv)).unwrap()),
+            LinearProj::Standard(Linear::from_weights(&wo, None).unwrap()),
+            num_heads,
+            num_kv_heads,
+            head_dim,
+        );
+
+        let split_out = attn_split.forward(&x, &cos_3d, &sin_3d).unwrap();
+        let fused_out = attn_fused.forward(&x, &cos_3d, &sin_3d).unwrap();
+        let split_v = split_out.to_float32_vec().unwrap();
+        let fused_v = fused_out.to_float32_vec().unwrap();
+        let max_diff = split_v
+            .iter()
+            .zip(fused_v.iter())
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0_f32, f32::max);
+        assert!(
+            max_diff <= 1e-4,
+            "public rank-3 [H, S, D] RoPE must broadcast along heads, got max_diff={max_diff}"
+        );
     }
 }

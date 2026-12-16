@@ -212,5 +212,8 @@ fn set_linear_proj_bias(proj: &mut LinearProj, b: Option<&MxArray>) -> Result<()
             ql.set_bias(b.cloned());
             Ok(())
         }
+        LinearProj::SplashTiled64Q8(_) => Err(Error::from_reason(
+            "Cannot set bias on SplashTiled64Q8 projection",
+        )),
     }
 }

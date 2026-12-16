@@ -30,8 +30,10 @@
 #include <algorithm>
 #include <array>
 #include <climits>
+#include <cstdint>
 #include <cstdlib>
 #include <iostream>
+#include <limits>
 #include <mutex>
 #include <optional>
 #include <set>
@@ -299,16 +301,60 @@ std::string qmm_t_nax_t64_epilogue(Mode m, StoreEpilogue ep) {
 }
 
 // Standalone Metal 4 BM=128 BF16 prefill kernels (`kquant_prefill_nax.metal`).
+constexpr Mode kBiasEpilogueModes[] = {Mode::Q6K, Mode::Q5K, Mode::Q4K,
+                                       Mode::IQ4XS, Mode::IQ4NL};
+constexpr bool bias_epilogue_mode(Mode mode) {
+  for (Mode m : kBiasEpilogueModes) {
+    if (m == mode) {
+      return true;
+    }
+  }
+  return false;
+}
 std::string qmm_t_nax_t64_p128_bf16(Mode m) {
   std::string name;
-  concatenate(name, mode_name(m), "_qmm_t_nax_t64_p128_bf16");
+  concatenate(name, mode_name(m), "_qmm_t_nax_t64_p128_w16_bf16");
   return name;
 }
 std::string qmm_t_nax_t64_p128_epilogue(Mode m, StoreEpilogue ep) {
   std::string name;
+  const char *suffix = "_qmm_t_nax_t64_p128_w16_swiglu_bf16";
+  switch (ep) {
+  case StoreEpilogue::Residual:
+    suffix = "_qmm_t_nax_t64_p128_w16_res_bf16";
+    break;
+  case StoreEpilogue::Swiglu:
+    suffix = "_qmm_t_nax_t64_p128_w16_swiglu_bf16";
+    break;
+  case StoreEpilogue::Bias:
+    suffix = "_qmm_t_nax_t64_p128_w16_bias_bf16";
+    break;
+  case StoreEpilogue::BiasGeluApprox:
+    suffix = "_qmm_t_nax_t64_p128_w16_bias_gelu_bf16";
+    break;
+  }
+  concatenate(name, mode_name(m), suffix);
+  return name;
+}
+
+// Standalone Metal 4 BM=128 BF16 fused LoRA Up & fused fc1 -> fc2 INT8
+// `(xq, x_sa)` emission kernels (`kquant_prefill_nax.metal`, Q6_K & Q5_K).
+constexpr Mode kLoraI8OutModes[] = {Mode::Q6K, Mode::Q5K};
+constexpr bool lora_i8out_mode(Mode mode) {
+  return mode == Mode::Q6K || mode == Mode::Q5K;
+}
+std::string qmm_t_nax_t64_p128_lora(Mode m, bool gelu) {
+  std::string name;
   concatenate(name, mode_name(m),
-              ep == StoreEpilogue::Residual ? "_qmm_t_nax_t64_p128_res_bf16"
-                                            : "_qmm_t_nax_t64_p128_swiglu_bf16");
+              gelu ? "_qmm_t_nax_t64_p128_w16_lora_bias_gelu_bf16"
+                   : "_qmm_t_nax_t64_p128_w16_lora_bias_bf16");
+  return name;
+}
+std::string qmm_t_nax_t64_p128_i8out(Mode m, bool with_lora) {
+  std::string name;
+  concatenate(name, mode_name(m),
+              with_lora ? "_qmm_t_nax_t64_p128_w16_lora_bias_gelu_i8out_bf16"
+                        : "_qmm_t_nax_t64_p128_w16_bias_gelu_i8out_bf16");
   return name;
 }
 
@@ -409,7 +455,7 @@ std::vector<KernelName> metal_kernel_names() {
       add(qmm_t_nax_t64_epilogue(m, ep), true);
     }
   }
-  // Standalone Metal 4 BM=128 BF16 prefill kernels (17 plain + 14 epilogue).
+  // Standalone Metal 4 BM=128 BF16 prefill kernels (17 plain + 14 res/swiglu + 10 bias/gelu).
   for (Mode m : kModes) {
     add(qmm_t_nax_t64_p128_bf16(m), true);
   }
@@ -420,6 +466,19 @@ std::vector<KernelName> metal_kernel_names() {
     for (StoreEpilogue ep : {StoreEpilogue::Residual, StoreEpilogue::Swiglu}) {
       add(qmm_t_nax_t64_p128_epilogue(m, ep), true);
     }
+  }
+  for (Mode m : kBiasEpilogueModes) {
+    for (StoreEpilogue ep :
+         {StoreEpilogue::Bias, StoreEpilogue::BiasGeluApprox}) {
+      add(qmm_t_nax_t64_p128_epilogue(m, ep), true);
+    }
+  }
+  // Standalone Metal 4 BM=128 BF16 fused LoRA Up & INT8-out kernels (2 modes x 4).
+  for (Mode m : kLoraI8OutModes) {
+    add(qmm_t_nax_t64_p128_lora(m, false), true);
+    add(qmm_t_nax_t64_p128_lora(m, true), true);
+    add(qmm_t_nax_t64_p128_i8out(m, false), true);
+    add(qmm_t_nax_t64_p128_i8out(m, true), true);
   }
   // Standalone Metal 4 INT8-activation NAX prefill kernels (1 quantizer + 12 GEMMs).
   add("kquant_quantize_prefill_int8", true);
@@ -533,8 +592,83 @@ inline array ensure_aligned16_matrix(const array &x, const Stream &s) {
   return x;
 }
 
+// Zero-copy row-strided view for LoRA `h` (`[..., R]` sliced e.g. from `[B, S, 3*R]`).
+// Checks `try_row_strided_view` first and also collapses leading batch dims when
+// all `M` rows share a uniform aligned inter-row stride <= INT32_MAX; otherwise
+// falls back to `ensure_aligned_contiguous`.
+inline const array &ensure_lora_h_row_strided_ref(
+    const array &input, size_t rows, size_t row_elems, size_t align_bytes,
+    std::optional<array> &copy_slot, const Stream &s,
+    metal::CommandEncoder &enc, uint32_t &out_row_stride) {
+  constexpr uint32_t kMaxStride =
+      static_cast<uint32_t>(std::numeric_limits<int32_t>::max());
+  uint32_t stride = 0u;
+  if (metal_helpers::try_row_strided_view(input, rows, row_elems, align_bytes,
+                                          stride) &&
+      stride <= kMaxStride) {
+    out_row_stride = stride;
+    return input;
+  }
+
+  const size_t align = align_bytes == 0u ? 1u : align_bytes;
+  if (input.ndim() >= 3 && rows > 1u && row_elems > 0u &&
+      input.size() == rows * row_elems && (input.offset() % align) == 0u &&
+      input.shape(-1) == static_cast<int64_t>(row_elems) &&
+      input.strides(-1) == 1) {
+    int d = static_cast<int>(input.ndim()) - 2;
+    while (d >= 0 && input.shape(d) == 1) {
+      --d;
+    }
+    if (d >= 0) {
+      const int64_t rs = input.strides(d);
+      if (rs >= static_cast<int64_t>(row_elems) &&
+          rs <= static_cast<int64_t>(kMaxStride) &&
+          ((static_cast<size_t>(rs) * input.itemsize()) % align) == 0u) {
+        bool uniform = true;
+        int64_t expected_stride = rs * input.shape(d);
+        size_t prod_rows = static_cast<size_t>(input.shape(d));
+        for (int i = d - 1; i >= 0; --i) {
+          const int64_t dim = input.shape(i);
+          if (dim > 1) {
+            if (input.strides(i) != expected_stride) {
+              uniform = false;
+              break;
+            }
+            if (expected_stride > std::numeric_limits<int64_t>::max() / dim) {
+              uniform = false;
+              break;
+            }
+            expected_stride *= dim;
+            prod_rows *= static_cast<size_t>(dim);
+          }
+        }
+        if (uniform && prod_rows == rows) {
+          out_row_stride = static_cast<uint32_t>(rs);
+          return input;
+        }
+      }
+    }
+  }
+
+  copy_slot.emplace(metal_helpers::ensure_aligned_contiguous(input, s, enc));
+  out_row_stride = static_cast<uint32_t>(row_elems);
+  return *copy_slot;
+}
+
+// Parameter ABI matching `kq_prefill::KQPrefillLoraParams` in `kquant_prefill_nax.h`.
+struct KQPrefillLoraParams {
+  uint32_t R;
+  uint32_t h_stride;
+  uint32_t M_pad;
+  uint32_t flags;
+};
+static_assert(sizeof(KQPrefillLoraParams) == 16, "KQPrefillLoraParams ABI");
+
 struct PrefillMetallibCaps {
   bool has_p128 = false;
+  bool has_p128_bias = false;
+  bool has_p128_lora = false;
+  bool has_p128_i8out = false;
   bool has_int8 = false;
 };
 
@@ -548,6 +682,9 @@ PrefillMetallibCaps kquant_prefill_caps(metal::Device &d) {
     return cached;
   }
   PrefillMetallibCaps caps{};
+  uint32_t bias_mask = 0u;
+  uint8_t lora_mask = 0u;
+  uint8_t i8out_mask = 0u;
   if (lib != nullptr) {
     auto *names = lib->functionNames();
     if (names != nullptr) {
@@ -557,24 +694,86 @@ PrefillMetallibCaps kquant_prefill_caps(metal::Device &d) {
           continue;
         }
         std::string_view sv(name->utf8String());
-        if (sv == "q4k_qmm_t_nax_t64_p128_bf16") {
+        if (sv == "q4k_qmm_t_nax_t64_p128_w16_bf16") {
           caps.has_p128 = true;
+        } else if (sv == "q6k_qmm_t_nax_t64_p128_w16_bias_bf16") {
+          bias_mask |= (1u << 0);
+        } else if (sv == "q6k_qmm_t_nax_t64_p128_w16_bias_gelu_bf16") {
+          bias_mask |= (1u << 1);
+        } else if (sv == "q5k_qmm_t_nax_t64_p128_w16_bias_bf16") {
+          bias_mask |= (1u << 2);
+        } else if (sv == "q5k_qmm_t_nax_t64_p128_w16_bias_gelu_bf16") {
+          bias_mask |= (1u << 3);
+        } else if (sv == "q4k_qmm_t_nax_t64_p128_w16_bias_bf16") {
+          bias_mask |= (1u << 4);
+        } else if (sv == "q4k_qmm_t_nax_t64_p128_w16_bias_gelu_bf16") {
+          bias_mask |= (1u << 5);
+        } else if (sv == "iq4xs_qmm_t_nax_t64_p128_w16_bias_bf16") {
+          bias_mask |= (1u << 6);
+        } else if (sv == "iq4xs_qmm_t_nax_t64_p128_w16_bias_gelu_bf16") {
+          bias_mask |= (1u << 7);
+        } else if (sv == "iq4nl_qmm_t_nax_t64_p128_w16_bias_bf16") {
+          bias_mask |= (1u << 8);
+        } else if (sv == "iq4nl_qmm_t_nax_t64_p128_w16_bias_gelu_bf16") {
+          bias_mask |= (1u << 9);
+        } else if (sv == "q6k_qmm_t_nax_t64_p128_w16_lora_bias_bf16") {
+          lora_mask |= 1u;
+        } else if (sv == "q6k_qmm_t_nax_t64_p128_w16_lora_bias_gelu_bf16") {
+          lora_mask |= 2u;
+        } else if (sv == "q5k_qmm_t_nax_t64_p128_w16_lora_bias_bf16") {
+          lora_mask |= 4u;
+        } else if (sv == "q5k_qmm_t_nax_t64_p128_w16_lora_bias_gelu_bf16") {
+          lora_mask |= 8u;
+        } else if (sv == "q6k_qmm_t_nax_t64_p128_w16_bias_gelu_i8out_bf16") {
+          i8out_mask |= 1u;
+        } else if (sv == "q6k_qmm_t_nax_t64_p128_w16_lora_bias_gelu_i8out_bf16") {
+          i8out_mask |= 2u;
+        } else if (sv == "q5k_qmm_t_nax_t64_p128_w16_bias_gelu_i8out_bf16") {
+          i8out_mask |= 4u;
+        } else if (sv == "q5k_qmm_t_nax_t64_p128_w16_lora_bias_gelu_i8out_bf16") {
+          i8out_mask |= 8u;
         } else if (sv == "kquant_quantize_prefill_int8") {
           caps.has_int8 = true;
         }
-        if (caps.has_p128 && caps.has_int8) {
+        if (caps.has_p128 && bias_mask == 0x3FFu && lora_mask == 0xFu &&
+            i8out_mask == 0xFu && caps.has_int8) {
           break;
         }
       }
     }
   }
+  caps.has_p128_bias = (bias_mask == 0x3FFu);
+  caps.has_p128_lora = (lora_mask == 0xFu);
+  caps.has_p128_i8out = (i8out_mask == 0xFu);
   cached_lib = lib;
   cached = caps;
   return caps;
 }
 
+inline bool p128_pipeline_ready(metal::Device &d, const std::string &kname) {
+  try {
+    auto *pipe = load_kernel(d, kname);
+    return pipe != nullptr &&
+           pipe->maxTotalThreadsPerThreadgroup() >= 128u &&
+           pipe->threadExecutionWidth() == 32u;
+  } catch (const std::exception &) {
+    return false;
+  }
+}
+
 inline bool metallib_has_kquant_prefill128(metal::Device &d) {
   return kquant_prefill_caps(d).has_p128;
+}
+
+// 2D L2/SLC tile-band grid for BM=128, BN=64 prefill kernels (`kPrefillWalkM = 16`):
+// keeps `group.x` in [0..walk_m-1] inside one contiguous M band while `group.y`
+// walks all N tiles of the band, eliminating cross-band M jumps when m_tiles % 16 != 0.
+inline MTL::Size p128_grid_dims(int M, int N) {
+  const size_t m_tiles = (static_cast<size_t>(M) + 127u) / 128u;
+  const size_t n_tiles = static_cast<size_t>(N) / 64u;
+  const size_t walk_m = std::min<size_t>(16u, m_tiles);
+  const size_t bands = (m_tiles + 15u) / 16u;
+  return MTL::Size(walk_m, bands * n_tiles, 1);
 }
 
 inline bool metallib_has_kquant_prefill_int8(metal::Device &d) {
@@ -1198,7 +1397,7 @@ void qmm_nax(const Operands &o, int M, int N, int K) {
   MTL::Size group_dims =
       prefill_128 ? MTL::Size(128, 1, 1) : MTL::Size(32, tile.wn, tile.wm);
   MTL::Size grid_dims = prefill_128
-      ? MTL::Size((M + 127) / 128, N / 64, 1)
+      ? p128_grid_dims(M, N)
       : MTL::Size((N + tile.bn - 1) / tile.bn, (M + tile.bm - 1) / tile.bm, B);
 
   bool aligned = N % tile.bn == 0;
@@ -1261,8 +1460,19 @@ void qmm(const Operands &o, bool transpose, int M, int N, int K) {
 }
 
 // The K partitions qmm_splitk runs; 1 sends it to qmm.
-int splitk_count(int group_size, int M, int N, int K) {
+int splitk_count(Mode mode, int group_size, int M, int N, int K,
+                 bool tiled = false, Dtype x_dtype = bfloat16) {
   if (M >= 65 && (K % 64 == 0) && metal::is_nax_available()) {
+    return 1;
+  }
+  // Keep M = 18..64 BF16 Tiled64 Q6_K/Q5_K projections (N >= 2048, e.g.
+  // Qwen-Image N=3072 and Qwen2.5-VL N=3584) on Metal 4 NAX qmm_t_nax_t64
+  // instead of dropping off NAX onto legacy non-NAX qmm_t_splitk_t64 + FP32
+  // scratch + accum, while preserving FP32 split-K (no silent TF32) and
+  // Q4_K / affine split-K contracts unchanged.
+  if (tiled && x_dtype == bfloat16 &&
+      (mode == Mode::Q6K || mode == Mode::Q5K) && M >= 18 && N >= 2048 &&
+      (K % 64 == 0) && metal::is_nax_available()) {
     return 1;
   }
   // Target ~512 threadgroups.
@@ -1286,7 +1496,8 @@ void qmm_splitk(const Operands &o, int M, int N, int K) {
   int bm = 32, bn = 32;
   int n_tiles = (N + bn - 1) / bn;
   int m_tiles = (M + bm - 1) / bm;
-  int split_k = splitk_count(o.group_size, M, N, K);
+  int split_k =
+      splitk_count(o.mode, o.group_size, M, N, K, o.tiled, o.x.dtype());
   if (split_k <= 1) {
     return qmm(o, true, M, N, K);
   }
@@ -1819,7 +2030,8 @@ bool store_epilogue_route(Mode mode, int M, int N, int K) {
     return false;
   }
   return M >= qmv_vector_limit(K, N, true, d) &&
-         splitk_count(default_group_size(mode), M, N, K) <= 1;
+         splitk_count(mode, default_group_size(mode), M, N, K, true,
+                      bfloat16) <= 1;
 }
 
 std::optional<array> quantized_matmul_epilogue(
@@ -1839,10 +2051,25 @@ std::optional<array> quantized_matmul_epilogue(
   if (!store_epilogue_route(mode, M, N, K)) {
     return std::nullopt;
   }
+  const bool is_1d_bias = (epilogue == StoreEpilogue::Bias ||
+                           epilogue == StoreEpilogue::BiasGeluApprox);
+  if (is_1d_bias) {
+    auto &d = metal::device(Device::gpu);
+    const auto caps = kquant_prefill_caps(d);
+    if (M < 65 || !kernels::bias_epilogue_mode(mode) || !caps.has_p128 ||
+        !caps.has_p128_bias ||
+        !p128_pipeline_ready(
+            d, kernels::qmm_t_nax_t64_p128_epilogue(mode, epilogue))) {
+      return std::nullopt;
+    }
+    if (aux.ndim() != 1 || aux.shape(0) != N) {
+      return std::nullopt;
+    }
+  }
   // The plain op validates the operands and gives the output's shape.
   array plain = quantized_matmul(x, w, scales, biases, true, std::nullopt,
                                  std::nullopt, mode, {}, Layout::Tiled64);
-  if (aux.shape() != plain.shape()) {
+  if (!is_1d_bias && aux.shape() != plain.shape()) {
     return std::nullopt;
   }
   std::vector<array> inputs = plain.inputs();
@@ -1868,20 +2095,40 @@ void KQuantMatmulEpilogue::eval_gpu(const std::vector<array> &inputs,
   const int K = x.shape(-1);
   const int M = x.size() / K;
   const int N = out.shape(-1);
+  const bool is_1d_bias = (epilogue_ == StoreEpilogue::Bias ||
+                           epilogue_ == StoreEpilogue::BiasGeluApprox);
   if (!store_epilogue_route(mode_, M, N, K)) {
     throw std::runtime_error(
         "[quantized_matmul] The K-quant store epilogue left the tensor-op GEMM.");
   }
   constexpr auto tile = kernels::kNaxTile;
   const bool prefill_128 = M >= 65 && metallib_has_kquant_prefill128(d);
+  if (is_1d_bias &&
+      (!prefill_128 || !kernels::bias_epilogue_mode(mode_) ||
+       !kquant_prefill_caps(d).has_p128_bias)) {
+    throw std::runtime_error(
+        "[quantized_matmul] The K-quant 1D bias/GELU store epilogue requires M >= 65 p128 prefill.");
+  }
   MTL::Size group_dims =
       prefill_128 ? MTL::Size(128, 1, 1) : MTL::Size(32, tile.wn, tile.wm);
   MTL::Size grid_dims = prefill_128
-      ? MTL::Size((M + 127) / 128, N / 64, 1)
+      ? p128_grid_dims(M, N)
       : MTL::Size(N / tile.bn, (M + tile.bm - 1) / tile.bm, 1);
-  std::string_view family = epilogue_ == StoreEpilogue::Residual
-      ? "qmm_t_nax_t64_res"
-      : "qmm_t_nax_t64_swiglu";
+  std::string_view family = "qmm_t_nax_t64_swiglu";
+  switch (epilogue_) {
+  case StoreEpilogue::Residual:
+    family = "qmm_t_nax_t64_res";
+    break;
+  case StoreEpilogue::Swiglu:
+    family = "qmm_t_nax_t64_swiglu";
+    break;
+  case StoreEpilogue::Bias:
+    family = "qmm_t_nax_t64_bias";
+    break;
+  case StoreEpilogue::BiasGeluApprox:
+    family = "qmm_t_nax_t64_bias_gelu";
+    break;
+  }
   std::string kname = prefill_128
       ? kernels::qmm_t_nax_t64_p128_epilogue(mode_, epilogue_)
       : kernels::qmm_t_nax_t64_epilogue(mode_, epilogue_);
@@ -1890,6 +2137,9 @@ void KQuantMatmulEpilogue::eval_gpu(const std::vector<array> &inputs,
     w = ensure_aligned16_matrix(w, s);
     scales = ensure_aligned16_matrix(scales, s);
     biases = ensure_aligned16_matrix(biases, s);
+    if (is_1d_bias) {
+      aux = ensure_aligned16_matrix(aux, s);
+    }
   }
   auto &enc = metal::get_command_encoder(s);
   enc.set_compute_pipeline_state(kernel);
@@ -1899,8 +2149,319 @@ void KQuantMatmulEpilogue::eval_gpu(const std::vector<array> &inputs,
   enc.set_bytes(K, 5);
   enc.set_bytes(N, 6);
   enc.set_bytes(M, 7);
-  enc.set_input_array(aux, 8);
+  if (is_1d_bias) {
+    enc.set_input_array_with_budget(aux, 8, 0);
+  } else {
+    enc.set_input_array(aux, 8);
+  }
   enc.dispatch_threadgroups(grid_dims, group_dims);
+}
+
+namespace {
+
+bool validate_p128_lora_i8out_operands(
+    const array &x, const array &w, const array &scales, const array &biases,
+    const std::optional<array> &bias, const std::optional<array> &lora_h,
+    const std::optional<array> &lora_up, Mode mode, int &out_M, int &out_N,
+    int &out_K) {
+  if (!kernels::lora_i8out_mode(mode)) {
+    return false;
+  }
+  if (x.dtype() != bfloat16 || x.ndim() < 2 || x.size() == 0 ||
+      w.dtype() != uint32 || w.ndim() != 2 ||
+      scales.dtype() != scales_dtype(mode) || scales.ndim() != 2 ||
+      biases.dtype() != biases_dtype(mode) || biases.ndim() != 2) {
+    return false;
+  }
+  const int K = x.shape(-1);
+  const int N = w.shape(0);
+  if (K <= 0 || K % 256 != 0 || N <= 0 || N % kTileRows != 0) {
+    return false;
+  }
+  if (x.size() % static_cast<size_t>(K) != 0) {
+    return false;
+  }
+  const int64_t M64 = static_cast<int64_t>(x.size() / static_cast<size_t>(K));
+  if (M64 < 18 || M64 > std::numeric_limits<int>::max() - 127) {
+    return false;
+  }
+  const int bits = default_bits(mode);
+  const int gs = default_group_size(mode);
+  const int sr = super_ratio(mode);
+  const int64_t expected_w_cols = (static_cast<int64_t>(K) * bits) / 32;
+  const int64_t expected_scale_cols =
+      (static_cast<int64_t>(K) / gs) * scale_bytes_per_group(mode);
+  const int64_t expected_bias_cols =
+      (static_cast<int64_t>(K) / (static_cast<int64_t>(gs) * sr)) *
+      bias_entries_per_super_block(mode);
+  if (static_cast<int64_t>(w.shape(1)) != expected_w_cols ||
+      scales.shape(0) != N || biases.shape(0) != N ||
+      static_cast<int64_t>(scales.shape(1)) != expected_scale_cols ||
+      static_cast<int64_t>(biases.shape(1)) != expected_bias_cols) {
+    return false;
+  }
+  if (bias.has_value()) {
+    if (bias->dtype() != bfloat16 || bias->ndim() != 1 ||
+        bias->shape(0) != N) {
+      return false;
+    }
+  }
+  if (lora_h.has_value() != lora_up.has_value()) {
+    return false;
+  }
+  if (lora_h.has_value()) {
+    if (lora_h->dtype() != bfloat16 || lora_up->dtype() != bfloat16 ||
+        lora_h->ndim() < 2 || lora_up->ndim() != 2) {
+      return false;
+    }
+    const int64_t R = lora_h->shape(-1);
+    if (R < 16 || R > std::numeric_limits<int32_t>::max()) {
+      return false;
+    }
+    if (lora_h->size() !=
+            static_cast<size_t>(M64) * static_cast<size_t>(R) ||
+        lora_up->shape(0) != N || lora_up->shape(1) != R) {
+      return false;
+    }
+  }
+  out_M = static_cast<int>(M64);
+  out_N = N;
+  out_K = K;
+  return true;
+}
+
+} // namespace
+
+std::optional<array> quantized_matmul_lora_epilogue(
+    const array &x, const array &w, const array &scales, const array &biases,
+    const std::optional<array> &bias, const array &lora_h, const array &lora_up,
+    Mode mode, bool apply_gelu, StreamOrDevice s) {
+  if (detail::in_grad_tracing()) {
+    return std::nullopt;
+  }
+  auto st = to_stream(s);
+  if (!(st.device == Device::gpu) || !metal::is_nax_available()) {
+    return std::nullopt;
+  }
+  auto &d = metal::device(st.device);
+  if (!kquant_prefill_caps(d).has_p128_lora) {
+    return std::nullopt;
+  }
+  int M = 0, N = 0, K = 0;
+  if (!validate_p128_lora_i8out_operands(x, w, scales, biases, bias, lora_h,
+                                         lora_up, mode, M, N, K)) {
+    return std::nullopt;
+  }
+  if (!p128_pipeline_ready(
+          d, kernels::qmm_t_nax_t64_p128_lora(mode, apply_gelu))) {
+    return std::nullopt;
+  }
+  (void)M;
+  (void)K;
+  Shape out_shape = x.shape();
+  out_shape.back() = N;
+  std::vector<array> inputs = {x, w, scales, biases, lora_h, lora_up};
+  if (bias.has_value()) {
+    inputs.push_back(*bias);
+  }
+  return array(std::move(out_shape), bfloat16,
+               std::make_shared<KQuantMatmulLoraEpilogue>(
+                   st, default_group_size(mode), default_bits(mode), mode,
+                   bias.has_value(), apply_gelu),
+               std::move(inputs));
+}
+
+void KQuantMatmulLoraEpilogue::eval_gpu(const std::vector<array> &inputs,
+                                        array &out) {
+  auto &s = stream();
+  auto &d = metal::device(s.device);
+  auto &enc = metal::get_command_encoder(s);
+
+  array x = ensure_aligned16_matrix(ensure_row_contiguous(inputs[0], s), s);
+  array w =
+      ensure_aligned16_matrix(ensure_row_contiguous_matrix(inputs[1], s), s);
+  array scales =
+      ensure_aligned16_matrix(ensure_row_contiguous_matrix(inputs[2], s), s);
+  array biases =
+      ensure_aligned16_matrix(ensure_row_contiguous_matrix(inputs[3], s), s);
+  const int K = x.shape(-1);
+  const int M = static_cast<int>(x.size() / K);
+  const int N = out.shape(-1);
+  const uint32_t R = static_cast<uint32_t>(inputs[4].shape(-1));
+
+  std::optional<array> h_copy;
+  uint32_t h_stride = R;
+  const array &lora_h = ensure_lora_h_row_strided_ref(
+      inputs[4], static_cast<size_t>(M), static_cast<size_t>(R),
+      /*align_bytes=*/16u, h_copy, s, enc, h_stride);
+  array lora_up =
+      ensure_aligned16_matrix(ensure_row_contiguous_matrix(inputs[5], s), s);
+  std::optional<array> bias;
+  if (has_bias_) {
+    bias = ensure_aligned16_matrix(ensure_row_contiguous(inputs[6], s), s);
+  }
+
+  out.set_data(allocator::malloc(out.nbytes()));
+
+  std::string_view family =
+      apply_gelu_ ? "qmm_t_nax_t64_p128_lora_bias_gelu"
+                  : "qmm_t_nax_t64_p128_lora_bias";
+  auto kernel = get_kernel(
+      d, family, kernels::qmm_t_nax_t64_p128_lora(mode_, apply_gelu_), M, N, K);
+
+  const KQPrefillLoraParams lp{R, h_stride, 0u, has_bias_ ? 1u : 0u};
+
+  enc.set_compute_pipeline_state(kernel);
+  set_weights(enc, w, scales, biases);
+  enc.set_input_array(x, 3);
+  enc.set_output_array(out, 4);
+  enc.set_bytes(K, 5);
+  enc.set_bytes(N, 6);
+  enc.set_bytes(M, 7);
+  enc.set_input_array_with_budget(has_bias_ ? *bias : lora_up, 8, 0);
+  enc.set_input_array(lora_h, 9);
+  enc.set_input_array_with_budget(lora_up, 10, 0);
+  enc.set_bytes(lp, 11);
+  enc.dispatch_threadgroups(p128_grid_dims(M, N), MTL::Size(128, 1, 1));
+}
+
+std::optional<std::tuple<std::optional<array>, array, array>>
+quantized_matmul_gelu_i8out(
+    const array &x, const array &w, const array &scales, const array &biases,
+    const std::optional<array> &bias, const std::optional<array> &lora_h,
+    const std::optional<array> &lora_up, Mode mode, bool emit_bf16,
+    StreamOrDevice s) {
+  if (detail::in_grad_tracing()) {
+    return std::nullopt;
+  }
+  auto st = to_stream(s);
+  if (!(st.device == Device::gpu) || !metal::is_nax_available()) {
+    return std::nullopt;
+  }
+  auto &d = metal::device(st.device);
+  if (!kquant_prefill_caps(d).has_p128_i8out) {
+    return std::nullopt;
+  }
+  int M = 0, N = 0, K = 0;
+  if (!validate_p128_lora_i8out_operands(x, w, scales, biases, bias, lora_h,
+                                         lora_up, mode, M, N, K)) {
+    return std::nullopt;
+  }
+  if (!p128_pipeline_ready(
+          d, kernels::qmm_t_nax_t64_p128_i8out(mode, lora_h.has_value()))) {
+    return std::nullopt;
+  }
+  (void)K;
+  const int M_pad = ((M + 31) / 32) * 32;
+  const bool has_bias = bias.has_value();
+  const bool has_lora = lora_h.has_value();
+  std::vector<array> inputs = {x, w, scales, biases};
+  if (has_bias) {
+    inputs.push_back(*bias);
+  }
+  if (has_lora) {
+    inputs.push_back(*lora_h);
+    inputs.push_back(*lora_up);
+  }
+  auto prim = std::make_shared<KQuantMatmulGeluI8Out>(
+      st, default_group_size(mode), default_bits(mode), mode, has_bias,
+      has_lora, emit_bf16);
+  if (emit_bf16) {
+    Shape y_shape = x.shape();
+    y_shape.back() = N;
+    auto outputs = array::make_arrays(
+        {std::move(y_shape), Shape{M_pad, N}, Shape{N / 64, M_pad}},
+        {bfloat16, int8, float32}, std::move(prim), std::move(inputs));
+    return std::make_tuple(std::optional<array>(std::move(outputs[0])),
+                           std::move(outputs[1]), std::move(outputs[2]));
+  }
+  auto outputs = array::make_arrays(
+      {Shape{M_pad, N}, Shape{N / 64, M_pad}}, {int8, float32}, std::move(prim),
+      std::move(inputs));
+  return std::make_tuple(std::optional<array>(std::nullopt),
+                         std::move(outputs[0]), std::move(outputs[1]));
+}
+
+void KQuantMatmulGeluI8Out::eval_gpu(const std::vector<array> &inputs,
+                                     std::vector<array> &outputs) {
+  auto &s = stream();
+  auto &d = metal::device(s.device);
+  auto &enc = metal::get_command_encoder(s);
+
+  array x = ensure_aligned16_matrix(ensure_row_contiguous(inputs[0], s), s);
+  array w =
+      ensure_aligned16_matrix(ensure_row_contiguous_matrix(inputs[1], s), s);
+  array scales =
+      ensure_aligned16_matrix(ensure_row_contiguous_matrix(inputs[2], s), s);
+  array biases =
+      ensure_aligned16_matrix(ensure_row_contiguous_matrix(inputs[3], s), s);
+  const int K = x.shape(-1);
+  const int M = static_cast<int>(x.size() / K);
+  const int N = w.shape(0);
+  const int M_pad = ((M + 31) / 32) * 32;
+
+  size_t idx = 4;
+  std::optional<array> bias;
+  if (has_bias_) {
+    bias = ensure_aligned16_matrix(ensure_row_contiguous(inputs[idx++], s), s);
+  }
+  std::optional<array> h_copy;
+  const array *lora_h_ptr = nullptr;
+  std::optional<array> lora_up;
+  uint32_t R = 0u;
+  uint32_t h_stride = 0u;
+  if (has_lora_) {
+    const array &raw_h = inputs[idx++];
+    const array &raw_up = inputs[idx++];
+    R = static_cast<uint32_t>(raw_h.shape(-1));
+    h_stride = R;
+    lora_h_ptr = &ensure_lora_h_row_strided_ref(
+        raw_h, static_cast<size_t>(M), static_cast<size_t>(R),
+        /*align_bytes=*/16u, h_copy, s, enc, h_stride);
+    lora_up =
+        ensure_aligned16_matrix(ensure_row_contiguous_matrix(raw_up, s), s);
+  }
+
+  array &out_xq = emit_bf16_ ? outputs[1] : outputs[0];
+  array &out_x_sa = emit_bf16_ ? outputs[2] : outputs[1];
+  if (emit_bf16_) {
+    outputs[0].set_data(allocator::malloc(outputs[0].nbytes()));
+  }
+  out_xq.set_data(allocator::malloc(out_xq.nbytes()));
+  out_x_sa.set_data(allocator::malloc(out_x_sa.nbytes()));
+
+  std::string_view family =
+      has_lora_ ? "qmm_t_nax_t64_p128_lora_bias_gelu_i8out"
+                : "qmm_t_nax_t64_p128_bias_gelu_i8out";
+  auto kernel = get_kernel(
+      d, family, kernels::qmm_t_nax_t64_p128_i8out(mode_, has_lora_), M, N, K);
+
+  const uint32_t flags = (has_bias_ ? 1u : 0u) | (emit_bf16_ ? 2u : 0u);
+  const KQPrefillLoraParams lp{
+      R, h_stride, static_cast<uint32_t>(M_pad), flags};
+
+  enc.set_compute_pipeline_state(kernel);
+  set_weights(enc, w, scales, biases);
+  enc.set_input_array(x, 3);
+  if (emit_bf16_) {
+    enc.set_output_array(outputs[0], 4);
+  } else {
+    // emit_bf16 == 0: shader never writes buffer(4); bind out_xq as valid dummy
+    // (registered as output once at slot 12 below).
+    enc.set_input_array(out_xq, 4);
+  }
+  enc.set_bytes(K, 5);
+  enc.set_bytes(N, 6);
+  enc.set_bytes(M, 7);
+  enc.set_input_array_with_budget(has_bias_ ? *bias : w, 8, 0);
+  if (has_lora_) {
+    enc.set_input_array(*lora_h_ptr, 9);
+    enc.set_input_array_with_budget(*lora_up, 10, 0);
+  }
+  enc.set_bytes(lp, 11);
+  enc.set_output_array(out_xq, 12);
+  enc.set_output_array(out_x_sa, 13);
+  enc.dispatch_threadgroups(p128_grid_dims(M, N), MTL::Size(128, 1, 1));
 }
 
 std::optional<std::tuple<array, array, array>>
@@ -2254,6 +2815,33 @@ std::optional<array> quantized_matmul_epilogue(const array &, const array &,
 void KQuantMatmulEpilogue::eval_gpu(const std::vector<array> &, array &) {
   throw std::runtime_error(
       "[quantized_matmul] The K-quant store epilogue needs Metal.");
+}
+
+std::optional<array> quantized_matmul_lora_epilogue(
+    const array &, const array &, const array &, const array &,
+    const std::optional<array> &, const array &, const array &, Mode, bool,
+    StreamOrDevice) {
+  return std::nullopt;
+}
+
+std::optional<std::tuple<std::optional<array>, array, array>>
+quantized_matmul_gelu_i8out(const array &, const array &, const array &,
+                            const array &, const std::optional<array> &,
+                            const std::optional<array> &,
+                            const std::optional<array> &, Mode, bool,
+                            StreamOrDevice) {
+  return std::nullopt;
+}
+
+void KQuantMatmulLoraEpilogue::eval_gpu(const std::vector<array> &, array &) {
+  throw std::runtime_error(
+      "[kquant_matmul_lora_epilogue] Fused LoRA epilogue needs Metal.");
+}
+
+void KQuantMatmulGeluI8Out::eval_gpu(const std::vector<array> &,
+                                     std::vector<array> &) {
+  throw std::runtime_error(
+      "[kquant_matmul_gelu_i8out] Fused GELU INT8 emission needs Metal.");
 }
 
 std::optional<std::tuple<array, array, array>>

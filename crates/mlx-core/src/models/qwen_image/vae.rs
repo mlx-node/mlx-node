@@ -14,8 +14,10 @@
 use std::collections::HashMap;
 use std::path::Path;
 
+use mlx_sys as sys;
 use napi::bindgen_prelude::*;
 
+use crate::accelerator::{caps, metal_ops_available};
 use crate::array::{DType, MxArray, scaled_dot_product_attention};
 use crate::nn::normalization::rms_norm_scaled;
 use crate::nn::{Activations, Linear};
@@ -66,10 +68,330 @@ impl QwenVaeRmsNorm {
         })
     }
 
+    /// Try AOT Metal fused `QwenVaeRmsNorm` (+ optional `SiLU`) in one register-cached pass.
+    fn try_metal_vae_rmsnorm(&self, x: &MxArray, apply_silu: bool) -> Result<Option<MxArray>> {
+        if !metal_ops_available() || x.dtype()? != self.gamma.dtype()? {
+            return Ok(None);
+        }
+        let mut out_norm = std::ptr::null_mut();
+        // SAFETY: `x` and `self.gamma` are live `MxArray` handles; optional inputs/out_h are null.
+        let ok = unsafe {
+            sys::mlx_qwen_image_vae_rmsnorm_silu(
+                x.as_raw_ptr().cast_const(),
+                self.gamma.as_raw_ptr().cast_const(),
+                std::ptr::null(),
+                std::ptr::null(),
+                self.eps_rms,
+                apply_silu,
+                std::ptr::null_mut(),
+                &mut out_norm,
+            )
+        };
+        if !ok || out_norm.is_null() {
+            if !out_norm.is_null() {
+                unsafe { sys::mlx_array_delete(out_norm) };
+            }
+            return Ok(None);
+        }
+        Ok(Some(MxArray::from_handle(
+            out_norm,
+            "qwen_image_vae_rmsnorm_silu",
+        )?))
+    }
+
     /// Forward pass on `x: [B, H, W, C]`.
     fn forward(&self, x: &MxArray) -> Result<MxArray> {
+        if let Some(out) = self.try_metal_vae_rmsnorm(x, false)? {
+            return Ok(out);
+        }
         rms_norm_scaled(x, &self.gamma, self.eps_rms)
     }
+
+    /// `RMSNorm(x) -> SiLU` forward pass on `x: [B, H, W, C]`.
+    ///
+    /// Dispatches to the AOT Metal fused `mlx_qwen_image_vae_rmsnorm_silu` kernel on Metal
+    /// with exact portable `rms_norm_scaled` + `SiLU` fallback.
+    fn forward_silu(&self, x: &MxArray) -> Result<MxArray> {
+        if let Some(out) = self.try_metal_vae_rmsnorm(x, true)? {
+            return Ok(out);
+        }
+        let h = self.forward(x)?;
+        Activations::sigmoid_mul_compiled(&h, &h)
+    }
+}
+
+/// Try AOT Metal 4 NAX 3×3 NHWC BF16 Conv2d (`stride = (1, 1)`, `padding = (1, 1)`)
+/// with optional fused 1D `[C_out]` bias and optional fused `[B, H, W, C_out]` residual add.
+fn try_metal_conv2d_3x3_nax(
+    x_nhwc: &MxArray,
+    weight: &MxArray,
+    bias: Option<&MxArray>,
+    residual: Option<&MxArray>,
+    stride: (u32, u32),
+    padding: (u32, u32),
+) -> Result<Option<MxArray>> {
+    if !metal_ops_available()
+        || !caps().metal_nax
+        || stride != (1, 1)
+        || padding != (1, 1)
+        || x_nhwc.dtype()? != DType::BFloat16
+        || weight.dtype()? != DType::BFloat16
+    {
+        return Ok(None);
+    }
+    let x_shape = x_nhwc.shape()?;
+    let w_shape = weight.shape()?;
+    if x_shape.len() != 4 || w_shape.len() != 4 || w_shape[1] != 3 || w_shape[2] != 3 {
+        return Ok(None);
+    }
+    let (c_out, c_in) = (w_shape[0], w_shape[3]);
+    // Stock MLX Winograd NAX (`C + O >= 256`) uses 2.25x fewer FLOPs on 192->192 and 384->384;
+    // route `C_in + C_out < 256` (e.g. Stage 3 decoder & Stage 0 encoder 96->96, where MLX drops
+    // to legacy non-NAX BlockMMA) to our 9x faster Metal 4 NAX 3x3 conv kernel.
+    if c_in < 32
+        || c_in % 32 != 0
+        || c_out < 32
+        || c_out % 32 != 0
+        || c_in + c_out >= 256
+        || x_shape[3] != c_in
+    {
+        return Ok(None);
+    }
+    if let Some(b) = bias
+        && (b.dtype()? != DType::BFloat16 || b.ndim()? != 1 || b.shape_at(0)? != c_out)
+    {
+        return Ok(None);
+    }
+    if let Some(r) = residual
+        && (r.dtype()? != DType::BFloat16
+            || r.shape()?.as_ref() != [x_shape[0], x_shape[1], x_shape[2], c_out])
+    {
+        return Ok(None);
+    }
+    let bias_ptr = bias.map_or(std::ptr::null(), |b| b.as_raw_ptr().cast_const());
+    let residual_ptr = residual.map_or(std::ptr::null(), |r| r.as_raw_ptr().cast_const());
+    // SAFETY: live `MxArray` handles; optional bias/residual pointers are null when absent.
+    let handle = unsafe {
+        sys::mlx_qwen_image_conv2d_3x3_nax(
+            x_nhwc.as_raw_ptr().cast_const(),
+            weight.as_raw_ptr().cast_const(),
+            bias_ptr,
+            residual_ptr,
+        )
+    };
+    if handle.is_null() {
+        return Ok(None);
+    }
+    Ok(Some(MxArray::from_handle(
+        handle,
+        "qwen_image_conv2d_3x3_nax",
+    )?))
+}
+
+/// Pre-fold a 3×3 OHWI convolution weight `[C_out, 3, 3, C_in]` into the exact
+/// 4-phase 2×2 BF16 kernel `[4, C_out, 2, 2, C_in]` for algebraic fusion of
+/// `Conv3x3(Nearest2x(x), W, pad=1)` (matching `qwen_image_upsample2x_conv2d_3x3_nax_bf16`).
+///
+/// Phase indexing `(p, oc, dy, dx, ic)` where `p = py * 2 + px`:
+/// - `p = 0 (py=0, px=0)`: `[W00, W01+W02; W10+W20, W11+W12+W21+W22]`
+/// - `p = 1 (py=0, px=1)`: `[W00+W01, W02; W10+W11+W20+W21, W12+W22]`
+/// - `p = 2 (py=1, px=0)`: `[W00+W10, W01+W02+W11+W12; W20, W21+W22]`
+/// - `p = 3 (py=1, px=1)`: `[W00+W01+W10+W11, W02+W12; W20+W21, W22]`
+fn fold_upsample2x_conv3x3_phases(weight_ohwi: &MxArray) -> Result<MxArray> {
+    let shape = weight_ohwi.shape()?;
+    if shape.len() != 4 || shape[1] != 3 || shape[2] != 3 {
+        return Err(Error::new(
+            Status::InvalidArg,
+            format!(
+                "fold_upsample2x_conv3x3_phases: expected [C_out, 3, 3, C_in], got {:?}",
+                shape.as_ref()
+            ),
+        ));
+    }
+    let (c_out, c_in) = (shape[0], shape[3]);
+    let w_f32 = if weight_ohwi.dtype()? != DType::Float32 {
+        weight_ohwi.astype(DType::Float32)?
+    } else {
+        weight_ohwi.clone()
+    };
+
+    let tap = |ky: i64, kx: i64| -> Result<MxArray> {
+        w_f32
+            .slice_axis(1, ky, ky + 1)?
+            .slice_axis(2, kx, kx + 1)?
+            .reshape(&[c_out, c_in])
+    };
+    let w00 = tap(0, 0)?;
+    let w01 = tap(0, 1)?;
+    let w02 = tap(0, 2)?;
+    let w10 = tap(1, 0)?;
+    let w11 = tap(1, 1)?;
+    let w12 = tap(1, 2)?;
+    let w20 = tap(2, 0)?;
+    let w21 = tap(2, 1)?;
+    let w22 = tap(2, 2)?;
+
+    let w0_01 = w00.add(&w01)?;
+    let w0_12 = w01.add(&w02)?;
+    let w1_01 = w10.add(&w11)?;
+    let w1_12 = w11.add(&w12)?;
+    let w2_01 = w20.add(&w21)?;
+    let w2_12 = w21.add(&w22)?;
+
+    let build_phase =
+        |t00: &MxArray, t01: &MxArray, t10: &MxArray, t11: &MxArray| -> Result<MxArray> {
+            MxArray::stack(vec![t00, t01, t10, t11], Some(1))?.reshape(&[c_out, 2, 2, c_in])
+        };
+
+    let p0 = build_phase(&w00, &w0_12, &w10.add(&w20)?, &w1_12.add(&w2_12)?)?;
+    let p1 = build_phase(&w0_01, &w02, &w1_01.add(&w2_01)?, &w12.add(&w22)?)?;
+    let p2 = build_phase(&w00.add(&w10)?, &w0_12.add(&w1_12)?, &w20, &w2_12)?;
+    let p3 = build_phase(&w0_01.add(&w1_01)?, &w02.add(&w12)?, &w2_01, &w22)?;
+
+    MxArray::stack(vec![&p0, &p1, &p2, &p3], Some(0))?.astype(DType::BFloat16)
+}
+
+/// Try AOT Metal 4 NAX fused 2× nearest-neighbor upsample + 3×3 NHWC BF16 Conv2d
+/// (`stride = (1, 1)`, `padding = (1, 1)`) using pre-folded `[4, C_out, 2, 2, C_in]` weights.
+fn try_metal_upsample2x_conv2d_3x3_nax(
+    x_nhwc: &MxArray,
+    w_phases: &MxArray,
+    bias: Option<&MxArray>,
+) -> Result<Option<MxArray>> {
+    if !metal_ops_available()
+        || !caps().metal_nax
+        || x_nhwc.dtype()? != DType::BFloat16
+        || w_phases.dtype()? != DType::BFloat16
+    {
+        return Ok(None);
+    }
+    let x_shape = x_nhwc.shape()?;
+    let w_shape = w_phases.shape()?;
+    if x_shape.len() != 4
+        || w_shape.len() != 5
+        || w_shape[0] != 4
+        || w_shape[2] != 2
+        || w_shape[3] != 2
+    {
+        return Ok(None);
+    }
+    let (c_out, c_in) = (w_shape[1], w_shape[4]);
+    if c_in < 32 || c_in % 32 != 0 || c_out < 32 || c_out % 32 != 0 || x_shape[3] != c_in {
+        return Ok(None);
+    }
+    if let Some(b) = bias
+        && (b.dtype()? != DType::BFloat16 || b.ndim()? != 1 || b.shape_at(0)? != c_out)
+    {
+        return Ok(None);
+    }
+    let bias_ptr = bias.map_or(std::ptr::null(), |b| b.as_raw_ptr().cast_const());
+    // SAFETY: live `MxArray` handles; optional bias pointer is null when absent.
+    let handle = unsafe {
+        sys::mlx_qwen_image_upsample2x_conv2d_3x3_nax(
+            x_nhwc.as_raw_ptr().cast_const(),
+            w_phases.as_raw_ptr().cast_const(),
+            bias_ptr,
+        )
+    };
+    if handle.is_null() {
+        return Ok(None);
+    }
+    Ok(Some(MxArray::from_handle(
+        handle,
+        "qwen_image_upsample2x_conv2d_3x3_nax",
+    )?))
+}
+
+/// Try AOT Metal 4 NAX 3×3 NHWC BF16 Conv2d for small output channels (`1 <= C_out <= 32`,
+/// e.g. decoder `conv_out` `96 -> 3`) with optional 1D bias and optional fused `clamp(-1.0, 1.0)`.
+fn try_metal_conv2d_3x3_small_out_nax(
+    x_nhwc: &MxArray,
+    weight: &MxArray,
+    bias: Option<&MxArray>,
+    stride: (u32, u32),
+    padding: (u32, u32),
+    clamp_unit: bool,
+) -> Result<Option<MxArray>> {
+    if !metal_ops_available()
+        || !caps().metal_nax
+        || stride != (1, 1)
+        || padding != (1, 1)
+        || x_nhwc.dtype()? != DType::BFloat16
+        || weight.dtype()? != DType::BFloat16
+    {
+        return Ok(None);
+    }
+    let x_shape = x_nhwc.shape()?;
+    let w_shape = weight.shape()?;
+    if x_shape.len() != 4 || w_shape.len() != 4 || w_shape[1] != 3 || w_shape[2] != 3 {
+        return Ok(None);
+    }
+    let (c_out, c_in) = (w_shape[0], w_shape[3]);
+    if c_in < 32 || c_in % 32 != 0 || !(1..=32).contains(&c_out) || x_shape[3] != c_in {
+        return Ok(None);
+    }
+    if let Some(b) = bias
+        && (b.dtype()? != DType::BFloat16 || b.ndim()? != 1 || b.shape_at(0)? != c_out)
+    {
+        return Ok(None);
+    }
+    let bias_ptr = bias.map_or(std::ptr::null(), |b| b.as_raw_ptr().cast_const());
+    // SAFETY: live `MxArray` handles; optional bias pointer is null when absent.
+    let handle = unsafe {
+        sys::mlx_qwen_image_conv2d_3x3_small_out_nax(
+            x_nhwc.as_raw_ptr().cast_const(),
+            weight.as_raw_ptr().cast_const(),
+            bias_ptr,
+            clamp_unit,
+        )
+    };
+    if handle.is_null() {
+        return Ok(None);
+    }
+    Ok(Some(MxArray::from_handle(
+        handle,
+        "qwen_image_conv2d_3x3_small_out_nax",
+    )?))
+}
+
+/// Shared 2D convolution dispatch for `CausalConv3dT1` and `VaeConv2d`.
+///
+/// Uses Metal 4 NAX `mlx_qwen_image_conv2d_3x3_nax` on Apple10+ for BF16 3×3
+/// (`stride = (1, 1)`, `padding = (1, 1)`, `C_in/C_out % 32 == 0`), with portable fallback.
+#[inline]
+fn vae_conv2d_forward(
+    x_nhwc: &MxArray,
+    weight: &MxArray,
+    bias: Option<&MxArray>,
+    stride: (u32, u32),
+    padding: (u32, u32),
+) -> Result<MxArray> {
+    if let Some(out) = try_metal_conv2d_3x3_nax(x_nhwc, weight, bias, None, stride, padding)? {
+        return Ok(out);
+    }
+    conv2d_forward(x_nhwc, weight, bias, stride, padding, (1, 1), 1)
+}
+
+/// Shared 2D convolution + residual add dispatch for `QwenVaeResBlock::conv2`.
+///
+/// On Metal 4 NAX BF16 3×3 (`stride = (1, 1)`, `padding = (1, 1)`), fuses
+/// `conv2d + bias + residual` in a single NAX kernel pass.
+#[inline]
+fn vae_conv2d_3x3_residual_forward(
+    x_nhwc: &MxArray,
+    weight: &MxArray,
+    bias: Option<&MxArray>,
+    residual: &MxArray,
+    stride: (u32, u32),
+    padding: (u32, u32),
+) -> Result<MxArray> {
+    if let Some(out) =
+        try_metal_conv2d_3x3_nax(x_nhwc, weight, bias, Some(residual), stride, padding)?
+    {
+        return Ok(out);
+    }
+    let h = conv2d_forward(x_nhwc, weight, bias, stride, padding, (1, 1), 1)?;
+    h.add(residual)
 }
 
 /// 3D causal convolution specialized for `T = 1` still images without temporal cache.
@@ -148,15 +470,39 @@ impl CausalConv3dT1 {
     }
 
     fn forward(&self, x_nhwc: &MxArray) -> Result<MxArray> {
-        conv2d_forward(
+        vae_conv2d_forward(
             x_nhwc,
             &self.weight,
             self.bias.as_ref(),
             (1, 1),
             self.padding,
-            (1, 1),
-            1,
         )
+    }
+
+    fn forward_with_residual(&self, x_nhwc: &MxArray, residual: &MxArray) -> Result<MxArray> {
+        vae_conv2d_3x3_residual_forward(
+            x_nhwc,
+            &self.weight,
+            self.bias.as_ref(),
+            residual,
+            (1, 1),
+            self.padding,
+        )
+    }
+
+    /// Forward pass fused with `clamp(-1.0, 1.0)` (used by decoder `conv_out` `96 -> 3`).
+    fn forward_clamped_unit(&self, x_nhwc: &MxArray) -> Result<MxArray> {
+        if let Some(out) = try_metal_conv2d_3x3_small_out_nax(
+            x_nhwc,
+            &self.weight,
+            self.bias.as_ref(),
+            (1, 1),
+            self.padding,
+            true,
+        )? {
+            return Ok(out);
+        }
+        self.forward(x_nhwc)?.clip(Some(-1.0), Some(1.0))
     }
 }
 
@@ -225,14 +571,12 @@ impl VaeConv2d {
     }
 
     fn forward(&self, x_nhwc: &MxArray) -> Result<MxArray> {
-        conv2d_forward(
+        vae_conv2d_forward(
             x_nhwc,
             &self.weight,
             self.bias.as_ref(),
             self.stride,
             self.padding,
-            (1, 1),
-            1,
         )
     }
 }
@@ -248,17 +592,18 @@ struct QwenVaeResBlock {
 
 impl QwenVaeResBlock {
     fn forward(&self, x: &MxArray) -> Result<MxArray> {
+        let shortcut_owned;
         let residual = match &self.shortcut {
-            Some(sc) => sc.forward(x)?,
-            None => x.clone(),
+            Some(sc) => {
+                shortcut_owned = sc.forward(x)?;
+                &shortcut_owned
+            }
+            None => x,
         };
-        let h = self.norm1.forward(x)?;
-        let h = Activations::sigmoid_mul_compiled(&h, &h)?;
+        let h = self.norm1.forward_silu(x)?;
         let h = self.conv1.forward(&h)?;
-        let h = self.norm2.forward(&h)?;
-        let h = Activations::sigmoid_mul_compiled(&h, &h)?;
-        let h = self.conv2.forward(&h)?;
-        h.add(&residual)
+        let h = self.norm2.forward_silu(&h)?;
+        self.conv2.forward_with_residual(&h, residual)
     }
 }
 
@@ -300,7 +645,31 @@ impl QwenVaeAttentionBlock {
         let (q, k, v) = (&parts[0], &parts[1], &parts[2]);
 
         let scale = 1.0 / (c as f64).sqrt();
-        let attn = scaled_dot_product_attention(q, k, v, scale, None)?; // [B, 1, H*W, C]
+        // Metal 4 NAX FlashAttention for 1-head spatial self-attention (D = 384, BF16),
+        // eliminating the O(N^2) score matrix (537 MB at 1024^2, 1.52 GB at 1328^2).
+        let attn = if metal_ops_available()
+            && caps().metal_nax
+            && c == 384
+            && q.dtype()? == DType::BFloat16
+        {
+            // SAFETY: `q`, `k`, `v` are live `MxArray` handles; `out_bshd = false` returns `[B, 1, H*W, 384]`.
+            let handle = unsafe {
+                sys::mlx_qwen_image_sdpa_nax(
+                    q.as_raw_ptr().cast_const(),
+                    k.as_raw_ptr().cast_const(),
+                    v.as_raw_ptr().cast_const(),
+                    scale as f32,
+                    false,
+                )
+            };
+            if !handle.is_null() {
+                MxArray::from_handle(handle, "qwen_image_vae_sdpa_nax")?
+            } else {
+                scaled_dot_product_attention(q, k, v, scale, None)?
+            }
+        } else {
+            scaled_dot_product_attention(q, k, v, scale, None)?
+        };
         let attn_nhwc = attn.reshape(&[b, h, w, c])?;
         let out = self.proj.forward(&attn_nhwc)?;
         out.add(x)
@@ -312,23 +681,51 @@ enum QwenVaeResample {
     /// Asymmetric zero-pad `(bottom=1, right=1)` + `Conv2d(C, C, k=3, stride=2, pad=0)`.
     Downsample(VaeConv2d),
     /// Nearest-neighbor 2× upsample + `Conv2d(C, C/2, k=3, stride=1, pad=1)`.
-    Upsample(VaeConv2d),
+    Upsample {
+        conv: VaeConv2d,
+        /// Pre-folded 4-phase `[4, C_out, 2, 2, C_in]` BF16 weights on Metal 4 NAX
+        /// (computed once at load time to fuse `Nearest2x + Conv3x3` into 4 MMAs/pixel).
+        w_phases: Option<MxArray>,
+    },
 }
 
 impl QwenVaeResample {
+    fn upsample(conv: VaeConv2d) -> Result<Self> {
+        let w_phases = if metal_ops_available()
+            && caps().metal_nax
+            && conv.stride == (1, 1)
+            && conv.padding == (1, 1)
+            && conv.weight.dtype()? == DType::BFloat16
+        {
+            let w_shape = conv.weight.shape()?;
+            if w_shape.len() == 4
+                && w_shape[1] == 3
+                && w_shape[2] == 3
+                && w_shape[0] >= 32
+                && w_shape[0] % 32 == 0
+                && w_shape[3] >= 32
+                && w_shape[3] % 32 == 0
+            {
+                Some(fold_upsample2x_conv3x3_phases(&conv.weight)?)
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        Ok(QwenVaeResample::Upsample { conv, w_phases })
+    }
+
     fn forward(&self, x: &MxArray) -> Result<MxArray> {
         match self {
             QwenVaeResample::Downsample(conv) => {
-                let orig_dtype = x.dtype()?;
                 // NHWC [B, H, W, C]: pad 1 at bottom of H and 1 at right of W.
-                let mut padded = x.pad(&[0, 0, 0, 1, 0, 1, 0, 0], 0.0)?;
-                // `mlx_array_pad` uses an f32 constant scalar, which may promote bf16/f16 to f32.
-                if padded.dtype()? != orig_dtype {
-                    padded = padded.astype(orig_dtype)?;
-                }
+                // `mlx_array_pad` constructs the constant scalar in `x.dtype()` and
+                // `mlx::core::pad` preserves `x.dtype()` natively (no BF16 -> F32 promotion).
+                let padded = x.pad(&[0, 0, 0, 1, 0, 1, 0, 0], 0.0)?;
                 conv.forward(&padded)
             }
-            QwenVaeResample::Upsample(conv) => {
+            QwenVaeResample::Upsample { conv, w_phases } => {
                 let shape = x.shape()?;
                 if shape.len() != 4 {
                     return Err(Error::new(
@@ -338,6 +735,12 @@ impl QwenVaeResample {
                             shape.as_ref()
                         ),
                     ));
+                }
+                if let Some(wp) = w_phases
+                    && let Some(out) =
+                        try_metal_upsample2x_conv2d_3x3_nax(x, wp, conv.bias.as_ref())?
+                {
+                    return Ok(out);
                 }
                 let (b, h, w, c) = (shape[0], shape[1], shape[2], shape[3]);
                 let up = x
@@ -382,14 +785,21 @@ impl QwenVaeEncoder {
     fn forward(&self, x: &MxArray) -> Result<MxArray> {
         let mut h = self.conv_in.forward(x)?;
         for block in &self.down_blocks {
-            h = match block {
-                QwenVaeDownBlock::Res(res) => res.forward(&h)?,
-                QwenVaeDownBlock::Downsample(ds) => ds.forward(&h)?,
-            };
+            match block {
+                QwenVaeDownBlock::Res(res) => {
+                    h = res.forward(&h)?;
+                }
+                QwenVaeDownBlock::Downsample(ds) => {
+                    h = ds.forward(&h)?;
+                    // Flush each completed downsampling stage asynchronously so MLX can
+                    // recycle high-resolution activation buffers without blocking the host.
+                    MxArray::async_eval_arrays_with_context(&[&h], "qwen_image_vae_enc_stage")?;
+                }
+            }
         }
+        MxArray::async_eval_arrays_with_context(&[&h], "qwen_image_vae_enc_stage")?;
         h = self.mid_block.forward(&h)?;
-        h = self.norm_out.forward(&h)?;
-        h = Activations::sigmoid_mul_compiled(&h, &h)?;
+        h = self.norm_out.forward_silu(&h)?;
         self.conv_out.forward(&h)
     }
 }
@@ -408,7 +818,7 @@ struct QwenVaeDecoder {
 }
 
 impl QwenVaeDecoder {
-    fn forward(&self, z: &MxArray) -> Result<MxArray> {
+    fn forward(&self, z: &MxArray, clamp_unit: bool) -> Result<MxArray> {
         let mut h = self.conv_in.forward(z)?;
         h = self.mid_block.forward(&h)?;
         for stage in &self.up_blocks {
@@ -423,9 +833,12 @@ impl QwenVaeDecoder {
             // blocking the host.
             MxArray::async_eval_arrays_with_context(&[&h], "qwen_image_vae_dec_stage")?;
         }
-        h = self.norm_out.forward(&h)?;
-        h = Activations::sigmoid_mul_compiled(&h, &h)?;
-        self.conv_out.forward(&h)
+        h = self.norm_out.forward_silu(&h)?;
+        if clamp_unit {
+            self.conv_out.forward_clamped_unit(&h)
+        } else {
+            self.conv_out.forward(&h)
+        }
     }
 }
 
@@ -444,6 +857,7 @@ struct WeightLoader {
     tensors: HashMap<String, MxArray>,
     layout: KeyLayout,
     dtype: DType,
+    pending_eval: Vec<MxArray>,
 }
 
 impl WeightLoader {
@@ -470,11 +884,26 @@ impl WeightLoader {
             )));
         }
 
+        let pending_eval = Vec::with_capacity(tensors.len());
         Ok(Self {
             tensors,
             layout,
             dtype,
+            pending_eval,
         })
+    }
+
+    /// Materialize all transformed VAE weights/biases in a single batched GPU
+    /// evaluation pass at load time so the first encode/decode incurs zero
+    /// lazy disk-read / slice / transpose stall.
+    fn finish_eval(self) -> Result<()> {
+        drop(self.tensors);
+        if !self.pending_eval.is_empty() {
+            let refs: Vec<&MxArray> = self.pending_eval.iter().collect();
+            MxArray::eval_arrays_with_context(&refs, "qwen_image_vae_weights")?;
+            crate::array::memory::synchronize_checked("qwen_image_vae_weights")?;
+        }
+        Ok(())
     }
 
     fn take(&mut self, diffusers_key: &str, comfy_key: &str) -> Result<MxArray> {
@@ -500,7 +929,9 @@ impl WeightLoader {
         if gamma.dtype()? != self.dtype {
             gamma = gamma.astype(self.dtype)?;
         }
-        QwenVaeRmsNorm::new(&gamma, channels)
+        let norm = QwenVaeRmsNorm::new(&gamma, channels)?;
+        self.pending_eval.push(norm.gamma.clone());
+        Ok(norm)
     }
 
     fn load_causal_conv3d_t1(
@@ -511,7 +942,12 @@ impl WeightLoader {
     ) -> Result<CausalConv3dT1> {
         let w = self.take(&format!("{d_prefix}.weight"), &format!("{c_prefix}.weight"))?;
         let b = self.take(&format!("{d_prefix}.bias"), &format!("{c_prefix}.bias"))?;
-        CausalConv3dT1::from_pytorch_5d(&w, Some(&b), padding, self.dtype)
+        let conv = CausalConv3dT1::from_pytorch_5d(&w, Some(&b), padding, self.dtype)?;
+        self.pending_eval.push(conv.weight.clone());
+        if let Some(ref bias) = conv.bias {
+            self.pending_eval.push(bias.clone());
+        }
+        Ok(conv)
     }
 
     fn load_conv2d(
@@ -523,7 +959,12 @@ impl WeightLoader {
     ) -> Result<VaeConv2d> {
         let w = self.take(&format!("{d_prefix}.weight"), &format!("{c_prefix}.weight"))?;
         let b = self.take(&format!("{d_prefix}.bias"), &format!("{c_prefix}.bias"))?;
-        VaeConv2d::from_pytorch_4d(&w, Some(&b), stride, padding, self.dtype)
+        let conv = VaeConv2d::from_pytorch_4d(&w, Some(&b), stride, padding, self.dtype)?;
+        self.pending_eval.push(conv.weight.clone());
+        if let Some(ref bias) = conv.bias {
+            self.pending_eval.push(bias.clone());
+        }
+        Ok(conv)
     }
 
     /// Load a PyTorch 5D 1×1×1 convolution (`[O, I, 1, 1, 1]`, bias `[O]`) directly as a
@@ -566,7 +1007,13 @@ impl WeightLoader {
         } else {
             b
         };
-        Linear::from_weights(&w_2d, Some(&b_cast))
+        let linear = Linear::from_weights(&w_2d, Some(&b_cast))?;
+        self.pending_eval.push(linear.weight_ref().clone());
+        self.pending_eval.push(linear.weight_t_ref().clone());
+        if let Some(bias) = linear.bias_ref() {
+            self.pending_eval.push(bias.clone());
+        }
+        Ok(linear)
     }
 
     /// Load a PyTorch 4D 1×1 convolution (`[O, I, 1, 1]`, bias `[O]`) directly as a
@@ -605,7 +1052,13 @@ impl WeightLoader {
         } else {
             b
         };
-        Linear::from_weights(&w_2d, Some(&b_cast))
+        let linear = Linear::from_weights(&w_2d, Some(&b_cast))?;
+        self.pending_eval.push(linear.weight_ref().clone());
+        self.pending_eval.push(linear.weight_t_ref().clone());
+        if let Some(bias) = linear.bias_ref() {
+            self.pending_eval.push(bias.clone());
+        }
+        Ok(linear)
     }
 
     fn load_res_block(
@@ -827,7 +1280,15 @@ impl AutoencoderKLQwenImage {
                 let c_prefix = format!("decoder.upsamples.{comfy_up_idx}.resample.1");
                 let conv = loader.load_conv2d(&d_prefix, &c_prefix, (1, 1), (1, 1))?;
                 comfy_up_idx += 1;
-                Some(QwenVaeResample::Upsample(conv))
+                let resample = QwenVaeResample::upsample(conv)?;
+                if let QwenVaeResample::Upsample {
+                    w_phases: Some(ref wp),
+                    ..
+                } = resample
+                {
+                    loader.pending_eval.push(wp.clone());
+                }
+                Some(resample)
             } else {
                 None
             };
@@ -853,6 +1314,8 @@ impl AutoencoderKLQwenImage {
             norm_out: dec_norm_out,
             conv_out: dec_conv_out,
         };
+
+        loader.finish_eval()?;
 
         let latents_mean = MxArray::from_float32(&config.latents_mean, &[1, 1, 1, z_dim as i64])?;
         let latents_std = MxArray::from_float32(&config.latents_std, &[1, 1, 1, z_dim as i64])?;
@@ -1028,8 +1491,7 @@ impl AutoencoderKLQwenImage {
         };
 
         let z = self.post_quant_conv.forward(&z)?;
-        let image = self.decoder.forward(&z)?;
-        image.clip(Some(-1.0), Some(1.0))
+        self.decoder.forward(&z, true)
     }
 
     /// Decode **normalized** NHWC latents `[B, H_lat, W_lat, z_dim]` to an image
@@ -1255,6 +1717,158 @@ mod tests {
                     expected
                 );
             }
+        }
+    }
+
+    #[test]
+    fn test_downsample_pad_preserves_bf16() {
+        let x = MxArray::ones(&[1, 4, 4, 8], Some(DType::BFloat16)).unwrap();
+        let padded = x.pad(&[0, 0, 0, 1, 0, 1, 0, 0], 0.0).unwrap();
+        assert_eq!(padded.dtype().unwrap(), DType::BFloat16);
+        assert_eq!(padded.shape().unwrap().as_ref(), &[1, 5, 5, 8]);
+
+        let weight = MxArray::ones(&[8, 8, 3, 3], Some(DType::BFloat16)).unwrap();
+        let conv =
+            VaeConv2d::from_pytorch_4d(&weight, None, (2, 2), (0, 0), DType::BFloat16).unwrap();
+        let ds = QwenVaeResample::Downsample(conv);
+        let out = ds.forward(&x).unwrap();
+        assert_eq!(out.dtype().unwrap(), DType::BFloat16);
+        assert_eq!(out.shape().unwrap().as_ref(), &[1, 2, 2, 8]);
+    }
+
+    #[test]
+    fn test_upsample2x_nax_and_conv_out_clamped_unit_match_reference() {
+        // 1. QwenVaeResample::upsample (fused 4-phase NAX on Apple10+, fallback elsewhere)
+        for &(h, w, c_in, c_out) in &[(7i64, 9i64, 192i64, 96i64), (1, 1, 64, 32)] {
+            let x = MxArray::random_normal_seeded(
+                &[1, h, w, c_in],
+                0.0,
+                0.35,
+                Some(DType::BFloat16),
+                1101 + h as u64,
+            )
+            .unwrap();
+            let weight_oihw = MxArray::random_normal_seeded(
+                &[c_out, c_in, 3, 3],
+                0.0,
+                0.06,
+                Some(DType::BFloat16),
+                1201 + h as u64,
+            )
+            .unwrap();
+            let bias = MxArray::random_normal_seeded(
+                &[c_out],
+                0.0,
+                0.2,
+                Some(DType::BFloat16),
+                1301 + h as u64,
+            )
+            .unwrap();
+
+            let conv = VaeConv2d::from_pytorch_4d(
+                &weight_oihw,
+                Some(&bias),
+                (1, 1),
+                (1, 1),
+                DType::BFloat16,
+            )
+            .unwrap();
+            let weight_ohwi = conv.weight.clone();
+            let resample = QwenVaeResample::upsample(conv).unwrap();
+            let got = resample.forward(&x).unwrap();
+
+            let up = x
+                .reshape(&[1, h, 1, w, 1, c_in])
+                .unwrap()
+                .broadcast_to(&[1, h, 2, w, 2, c_in])
+                .unwrap()
+                .reshape(&[1, 2 * h, 2 * w, c_in])
+                .unwrap();
+            let expected =
+                conv2d_forward(&up, &weight_ohwi, Some(&bias), (1, 1), (1, 1), (1, 1), 1).unwrap();
+
+            assert_eq!(got.shape().unwrap().as_ref(), &[1, 2 * h, 2 * w, c_out]);
+            assert_eq!(got.dtype().unwrap(), DType::BFloat16);
+            let got_v = got
+                .astype(DType::Float32)
+                .unwrap()
+                .to_float32_vec()
+                .unwrap();
+            let ref_v = expected
+                .astype(DType::Float32)
+                .unwrap()
+                .to_float32_vec()
+                .unwrap();
+            let max_diff = got_v
+                .iter()
+                .zip(ref_v.iter())
+                .map(|(a, b)| (a - b).abs())
+                .fold(0.0f32, f32::max);
+            assert!(
+                max_diff < 0.05,
+                "upsample2x ({h}x{w}, {c_in}->{c_out}) mismatch: max_diff={max_diff}"
+            );
+        }
+
+        // 2. CausalConv3dT1::forward_clamped_unit (96->3 + clamp(-1, 1))
+        {
+            let (h, w, c_in, c_out) = (13i64, 35i64, 96i64, 3i64);
+            let x = MxArray::random_normal_seeded(
+                &[1, h, w, c_in],
+                0.0,
+                0.5,
+                Some(DType::BFloat16),
+                1401,
+            )
+            .unwrap();
+            let w5d = MxArray::random_normal_seeded(
+                &[c_out, c_in, 3, 3, 3],
+                0.0,
+                0.06,
+                Some(DType::BFloat16),
+                1402,
+            )
+            .unwrap();
+            let bias = MxArray::from_float32(&[-1.2, 0.25, 1.3], &[c_out])
+                .unwrap()
+                .astype(DType::BFloat16)
+                .unwrap();
+            let conv = CausalConv3dT1::from_pytorch_5d(&w5d, Some(&bias), (1, 1), DType::BFloat16)
+                .unwrap();
+            let got = conv.forward_clamped_unit(&x).unwrap();
+            let expected = conv
+                .forward(&x)
+                .unwrap()
+                .clip(Some(-1.0), Some(1.0))
+                .unwrap();
+
+            assert_eq!(got.shape().unwrap().as_ref(), &[1, h, w, c_out]);
+            assert_eq!(got.dtype().unwrap(), DType::BFloat16);
+            let got_v = got
+                .astype(DType::Float32)
+                .unwrap()
+                .to_float32_vec()
+                .unwrap();
+            let ref_v = expected
+                .astype(DType::Float32)
+                .unwrap()
+                .to_float32_vec()
+                .unwrap();
+            let max_diff = got_v
+                .iter()
+                .zip(ref_v.iter())
+                .map(|(a, b)| {
+                    assert!(
+                        (-1.0..=1.0).contains(a),
+                        "forward_clamped_unit output outside [-1, 1]: {a}"
+                    );
+                    (a - b).abs()
+                })
+                .fold(0.0f32, f32::max);
+            assert!(
+                max_diff < 0.05,
+                "forward_clamped_unit (96->3) mismatch: max_diff={max_diff}"
+            );
         }
     }
 

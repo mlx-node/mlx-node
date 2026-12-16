@@ -248,6 +248,11 @@ impl DFlash2Model {
                 LinearProj::Standard(lin) => {
                     arr_ready(&lin.get_weight()) && lin.get_bias().as_ref().is_none_or(arr_ready)
                 }
+                LinearProj::SplashTiled64Q8(sq8) => {
+                    arr_ready(sq8.plane0())
+                        && arr_ready(sq8.meta())
+                        && sq8.bias().is_none_or(arr_ready)
+                }
             }
         }
         if !arr_ready(self.norm.weight()) {

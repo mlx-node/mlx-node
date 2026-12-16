@@ -2325,6 +2325,11 @@ pub fn load_inkling2_linear_proj(
             let bias = lin.get_bias();
             *proj = LinearProj::Standard(Linear::from_weights(&scaled, bias.as_ref())?);
         }
+        LinearProj::SplashTiled64Q8(_) => {
+            return Err(Error::from_reason(format!(
+                "Cannot apply outer_scale '{scale_key}' to SplashTiled64Q8 projection"
+            )));
+        }
     }
     Ok(())
 }

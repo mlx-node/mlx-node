@@ -60,6 +60,19 @@ inline bfloat q4_t64_silu_div4_bf16(float v) {
 inline bfloat q4_t64_swiglu_bf16(bfloat gate, float up) {
   return bfloat(float(bfloat(float(q4_t64_sigmoid_bf16(gate)) * float(gate))) * float(bfloat(up)));
 }
+
+inline bfloat q4_t64_bias_bf16(float v, bfloat bias) {
+  return bfloat(v + float(bias));
+}
+
+inline bfloat q4_t64_gelu_approx_bf16(float x) {
+  const float inner = 0.7978845608028654f * (x + 0.044715f * x * x * x);
+  return bfloat(0.5f * x * (1.0f + metal::precise::tanh(inner)));
+}
+
+inline bfloat q4_t64_bias_gelu_approx_bf16(float v, bfloat bias) {
+  return q4_t64_gelu_approx_bf16(v + float(bias));
+}
 #pragma clang fp contract(fast)
 
 template <uint Ep>
@@ -67,28 +80,42 @@ struct Q4T64ScalarEp;
 
 template <>
 struct Q4T64ScalarEp<QWEN4_TILED64_EP_NONE> {
-  static inline bfloat apply(float v, const device bfloat*, ulong) {
+  static inline bfloat apply(float v, const device bfloat*, ulong, uint) {
     return bfloat(v);
   }
 };
 
 template <>
 struct Q4T64ScalarEp<QWEN4_TILED64_EP_SILU_DIV4> {
-  static inline bfloat apply(float v, const device bfloat*, ulong) {
+  static inline bfloat apply(float v, const device bfloat*, ulong, uint) {
     return q4_t64_silu_div4_bf16(v);
   }
 };
 
 template <>
 struct Q4T64ScalarEp<QWEN4_TILED64_EP_SWIGLU> {
-  static inline bfloat apply(float v, const device bfloat* aux, ulong idx) {
+  static inline bfloat apply(float v, const device bfloat* aux, ulong idx, uint) {
     return q4_t64_swiglu_bf16(aux[idx], v);
   }
 };
 
+template <>
+struct Q4T64ScalarEp<QWEN4_TILED64_EP_BIAS> {
+  static inline bfloat apply(float v, const device bfloat* aux, ulong, uint col) {
+    return q4_t64_bias_bf16(v, aux[col]);
+  }
+};
+
+template <>
+struct Q4T64ScalarEp<QWEN4_TILED64_EP_BIAS_GELU_APPROX> {
+  static inline bfloat apply(float v, const device bfloat* aux, ulong, uint col) {
+    return q4_t64_bias_gelu_approx_bf16(v, aux[col]);
+  }
+};
+
 template <uint Ep>
-inline bfloat q4_t64_apply_epilogue(float v, const device bfloat* aux, ulong idx) {
-  return Q4T64ScalarEp<Ep>::apply(v, aux, idx);
+inline bfloat q4_t64_apply_epilogue(float v, const device bfloat* aux, ulong idx, uint col) {
+  return Q4T64ScalarEp<Ep>::apply(v, aux, idx, col);
 }
 
 // Dot one 32-element Tiled64 Q8_0 group `(cur_a, cur_b)` against 32 BF16 activations `xr[0..3]`.
@@ -235,7 +262,7 @@ inline void q4_t64_col_impl(
       partials[(ulong(split) * ulong(p.M) + ulong(r)) * ulong(N) + ulong(col)] = total;
     } else {
       const ulong at = ulong(r) * ulong(N) + ulong(col);
-      y[at] = q4_t64_apply_epilogue<Ep>(total, aux, at);
+      y[at] = q4_t64_apply_epilogue<Ep>(total, aux, at, col);
     }
   }
 }
@@ -383,7 +410,7 @@ inline void q4_t64_col16_m1_impl(
   if (p.splits > 1u) {
     partials[ulong(split) * ulong(N) + ulong(col)] = total;
   } else {
-    y[ulong(col)] = q4_t64_apply_epilogue<Ep>(total, aux, ulong(col));
+    y[ulong(col)] = q4_t64_apply_epilogue<Ep>(total, aux, ulong(col), col);
   }
 }
 
@@ -566,7 +593,7 @@ inline void q4_t64_mat_simd_impl(
     partials[(ulong(split) * ulong(M) + ulong(m)) * ulong(N) + ulong(col)] = total;
   } else {
     const ulong at = ulong(m) * ulong(N) + ulong(col);
-    y[at] = q4_t64_apply_epilogue<Ep>(total, aux, at);
+    y[at] = q4_t64_apply_epilogue<Ep>(total, aux, at, col);
   }
 }
 
@@ -795,7 +822,7 @@ inline void q4_t64_mat_nax_m8_impl(
     partials[(ulong(split) * ulong(M) + ulong(r)) * ulong(N) + ulong(col0 + lc)] = total;
   } else {
     const ulong at = ulong(r) * ulong(N) + ulong(col0 + lc);
-    y[at] = q4_t64_apply_epilogue<Ep>(total, aux, at);
+    y[at] = q4_t64_apply_epilogue<Ep>(total, aux, at, col0 + lc);
   }
 }
 
@@ -1130,7 +1157,7 @@ inline void q4_t64_mat_nax_impl(
               total;
         } else {
           const ulong at = ulong(r) * ulong(N) + ulong(col0 + lc);
-          y[at] = q4_t64_apply_epilogue<Ep>(total, aux, at);
+          y[at] = q4_t64_apply_epilogue<Ep>(total, aux, at, col0 + lc);
         }
       }
     });
@@ -1142,6 +1169,7 @@ inline void q4_t64_i8_store_quad(
     device bfloat* y,
     const device bfloat* aux,
     ulong o0,
+    uint col,
     float v0,
     float v1,
     float v2,
@@ -1155,14 +1183,28 @@ inline void q4_t64_i8_store_quad(
         q4_t64_silu_div4_bf16(v1),
         q4_t64_silu_div4_bf16(v2),
         q4_t64_silu_div4_bf16(v3));
-  } else {
-    static_assert(Ep == QWEN4_TILED64_EP_SWIGLU, "unsupported quad epilogue");
+  } else if constexpr (Ep == QWEN4_TILED64_EP_SWIGLU) {
     const bfloat4 g4 = *reinterpret_cast<const device bfloat4*>(aux + o0);
     *reinterpret_cast<device bfloat4*>(y + o0) = bfloat4(
         q4_t64_swiglu_bf16(g4.x, v0),
         q4_t64_swiglu_bf16(g4.y, v1),
         q4_t64_swiglu_bf16(g4.z, v2),
         q4_t64_swiglu_bf16(g4.w, v3));
+  } else if constexpr (Ep == QWEN4_TILED64_EP_BIAS) {
+    const bfloat4 b4 = *reinterpret_cast<const device bfloat4*>(aux + ulong(col));
+    *reinterpret_cast<device bfloat4*>(y + o0) = bfloat4(
+        q4_t64_bias_bf16(v0, b4.x),
+        q4_t64_bias_bf16(v1, b4.y),
+        q4_t64_bias_bf16(v2, b4.z),
+        q4_t64_bias_bf16(v3, b4.w));
+  } else {
+    static_assert(Ep == QWEN4_TILED64_EP_BIAS_GELU_APPROX, "unsupported quad epilogue");
+    const bfloat4 b4 = *reinterpret_cast<const device bfloat4*>(aux + ulong(col));
+    *reinterpret_cast<device bfloat4*>(y + o0) = bfloat4(
+        q4_t64_bias_gelu_approx_bf16(v0, b4.x),
+        q4_t64_bias_gelu_approx_bf16(v1, b4.y),
+        q4_t64_bias_gelu_approx_bf16(v2, b4.z),
+        q4_t64_bias_gelu_approx_bf16(v3, b4.w));
   }
 }
 
@@ -1385,11 +1427,13 @@ inline void q4_t64_prefill_int8_nax_impl(
 #pragma unroll
           for (uint hh = 0u; hh < 2u; ++hh) {
             const uint eb = hh * 8u + r * 4u;
-            const ulong o0 = ulong(m) * ulong(N) + ulong(n_run + hh * 16u);
+            const uint col = n_run + hh * 16u;
+            const ulong o0 = ulong(m) * ulong(N) + ulong(col);
             q4_t64_i8_store_quad<Ep>(
                 y,
                 aux,
                 o0,
+                col,
                 cf[i][eb + 0u],
                 cf[i][eb + 1u],
                 cf[i][eb + 2u],
@@ -1424,13 +1468,94 @@ inline void q4_t64_prefill_int8_nax_impl(
   }
 }
 
+// Fused LoRA Up accumulation: cf[i][e] += (lora_h[row_base+i*16.., 0..R] @ lora_up[col_base..+32, 0..R]^T)[e].
+// Runs after the INT8 K-loop finishes (when `acc`, `ct_a`, `ct_b` are dead) with zero TG mem & zero barriers.
+// Exact 1-to-1 coordinate match: `q4_t64_coord(lane)` == `matmul2d(16, 32, K)` cooperative destination layout
+// (`e = hh*8 + r*4 + c`).
+//
+// Uses a single `16x32x32` BF16 cooperative-tensor NAX descriptor looped sequentially over the two 16-row
+// halves so only ONE 16-element `acc` lives at a time (never dual `acc0`/`acc1`), covering all ranks `R`
+// (2 NAX ops/half for R=64, 1 for R<=32, exact tail handling via `dextents` / `extents<dynamic_extent, 32>`)
+// with minimal AGX17 register footprint (101 regs, 0 B spill) and 2.8x smaller code size.
+__attribute__((always_inline)) inline void q4_t64_bm64_add_lora(
+    const device bfloat* lora_h,
+    const device bfloat* lora_up,
+    uint row_base,
+    uint col_base,
+    uint rows,
+    uint R,
+    uint h_ld,
+    thread float (&cf)[kT64I8RowFrags][kT64I8Elements]) {
+  if (R == 0u || rows == 0u) {
+    return;
+  }
+
+  constexpr auto d = matmul2d_descriptor(
+      16,
+      32,
+      32,
+      false,
+      true,
+      false,
+      matmul2d_descriptor::mode::multiply_accumulate);
+  matmul2d<d, execution_simdgroup> op;
+
+  device bfloat* h_sg = const_cast<device bfloat*>(lora_h) + ulong(row_base) * ulong(h_ld);
+  device bfloat* u_sg = const_cast<device bfloat*>(lora_up) + ulong(col_base) * ulong(R);
+  const array<int, 2> h_strides{1, int(h_ld)};
+  const array<int, 2> u_strides{1, int(R)};
+
+  for (uint ih = 0u; ih < kT64I8RowFrags; ++ih) {
+    const uint off_r = ih * kT64I8FragM;
+    if (off_r >= rows) {
+      break;
+    }
+    const uint r_i = min(kT64I8FragM, rows - off_r);
+    device bfloat* h_half = h_sg + ulong(off_r) * ulong(h_ld);
+
+    auto ct_a = op.template get_left_input_cooperative_tensor<bfloat, bfloat, float>();
+    auto ct_b = op.template get_right_input_cooperative_tensor<bfloat, bfloat, float>();
+    auto acc = op.template get_destination_cooperative_tensor<
+        decltype(ct_a), decltype(ct_b), float>();
+#pragma unroll
+    for (uint e = 0u; e < kT64I8Elements; ++e) {
+      acc[e] = 0.0f;
+    }
+
+    for (uint k = 0u; k < R; k += 32u) {
+      const uint k_len = min(32u, R - k);
+      auto tA = tensor<device bfloat, dextents<int, 2>, tensor_inline>(
+          h_half + k, dextents<int, 2>{int(k_len), int(r_i)}, h_strides);
+      auto tB = tensor<device bfloat, extents<int, dynamic_extent, 32>, tensor_inline>(
+          u_sg + k, extents<int, dynamic_extent, 32>{int(k_len)}, u_strides);
+      ct_a.load(tA);
+      ct_b.load(tB);
+      op.run(ct_a, ct_b, acc);
+    }
+
+    if (ih == 0u) {
+#pragma unroll
+      for (uint e = 0u; e < kT64I8Elements; ++e) {
+        cf[0][e] += float(acc[e]);
+      }
+    } else {
+#pragma unroll
+      for (uint e = 0u; e < kT64I8Elements; ++e) {
+        cf[1][e] += float(acc[e]);
+      }
+    }
+  }
+}
+
 // Regime 3B: Splash INT8-Activation NAX Prefill Tile (M >= 64, BM=64, BN=64, BK=64).
 // 4 SGs = 128 threads in a 2x2 SG grid: (sg_m in {0,1} x 32 rows) x (sg_n in {0,1} x 32 cols).
-// Zero threadgroup memory and zero barriers -> per-SG early exit on `row_base >= M` is safe
-// even when `M_pad` is padded only to 32. Walk-32 L2 schedule covers 2048 rows/sweep (1x weight
-// DRAM read at M=2048, 2x at M=4096) and shares plane0/meta & xq across sibling SGs in L1.
-template <uint Ep>
-inline void q4_t64_prefill_int8_nax_bm64_impl(
+// When `!kEmitInt8`: zero threadgroup memory and zero barriers -> per-SG early exit on
+// `row_base >= M` is safe even when `M_pad` is padded only to 32.
+// When `kEmitInt8`: 512 B TG (`tg_amax[2][2][32]`) + 1 barrier -> all 4 SGs reach the barrier
+// (never early-exit on `row_base >= M`), emitting bit-exact Splash INT8 `(out_xq, out_x_sa)`
+// (plus optional BF16 `y` when `QWEN4_T64_FLAG_EMIT_BF16` is set).
+template <uint Ep, bool kHasLora = false, bool kEmitInt8 = false>
+__attribute__((always_inline)) inline void q4_t64_prefill_int8_nax_bm64_impl(
     const device int8_t* xq,
     const device float* x_sa,
     const device uchar* plane0,
@@ -1440,8 +1565,16 @@ inline void q4_t64_prefill_int8_nax_bm64_impl(
     constant Qwen4Tiled64LinearParams& p,
     uint2 group,
     ushort lane,
-    ushort sg) {
+    ushort sg,
+    const device bfloat* lora_h = nullptr,
+    const device bfloat* lora_up = nullptr,
+    device int8_t* out_xq = nullptr,
+    device float* out_x_sa = nullptr,
+    threadgroup float (*tg_amax)[2][32] = nullptr) {
   constexpr bool kHcMix = (Ep == QWEN4_TILED64_EP_HCMIX);
+  static_assert(
+      !(kHcMix && (kHasLora || kEmitInt8)),
+      "hcmix cannot be combined with LoRA or i8out");
   const uint M = p.M;
   const uint M_pad = p.M_pad;
   const uint N = p.N;
@@ -1459,11 +1592,15 @@ inline void q4_t64_prefill_int8_nax_bm64_impl(
   const uint sg_m = uint(sg) >> 1u;  // 0 -> rows +0..+31, 1 -> rows +32..+63
   const uint sg_n = uint(sg) & 1u;   // 0 -> cols +0..+31, 1 -> cols +32..+63
   const uint row_base = tile.y * kT64I8BM64 + sg_m * kT64I8BM;
-  if (row_base >= M) {
-    // Zero barriers in this kernel: safe per-SG early exit; when row_base < M,
-    // row_base is a multiple of 32 and M_pad >= ceil(M/32)*32 => row_base + 32 <= M_pad.
-    return;
+
+  if constexpr (!kEmitInt8) {
+    if (row_base >= M) {
+      // Zero barriers in this kernel: safe per-SG early exit; when row_base < M,
+      // row_base is a multiple of 32 and M_pad >= ceil(M/32)*32 => row_base + 32 <= M_pad.
+      return;
+    }
   }
+  const bool sg_has_rows = kEmitInt8 ? (row_base < M) : true;
 
   const uint col_local = sg_n * kT64I8FragN;
   const ushort2 coord = q4_t64_coord(lane);
@@ -1472,25 +1609,6 @@ inline void q4_t64_prefill_int8_nax_bm64_impl(
   const uint n_run_local = col_local + uint(coord.x);
   const uint n_run = tile.x * kT64I8BN + n_run_local;
 
-  // Single 32x32x32 INT8->INT32 NAX op covers an entire g32 group (4x fewer NAX
-  // dispatches than 16x32x16, hitting ~89-91 TFLOPS with 0 TG mem & 0 barriers).
-  constexpr auto desc = matmul2d_descriptor(
-      32,
-      32,
-      32,
-      false,
-      true,
-      false,
-      matmul2d_descriptor::mode::multiply);
-  matmul2d<desc, execution_simdgroup> op;
-
-  auto ct_a =
-      op.template get_left_input_cooperative_tensor<int8_t, int8_t, int32_t>();
-  auto ct_b =
-      op.template get_right_input_cooperative_tensor<int8_t, int8_t, int32_t>();
-  auto acc = op.template get_destination_cooperative_tensor<
-      decltype(ct_a), decltype(ct_b), int32_t>();
-
   const uint groups64 = K >> 6u;
   const uint G = K >> 5u;
   const device int8_t* x_base = xq + ulong(m_base) * ulong(K) + ulong(cx * 4u);
@@ -1498,93 +1616,169 @@ inline void q4_t64_prefill_int8_nax_bm64_impl(
   const ulong x_s16 = ulong(16u) * ulong(K);
   const uint plane_row_b = col_local + uint(coord.y);
 
-  bfloat mix_acc[kT64I8RowFrags][kT64I8Elements];
-  if constexpr (kHcMix) {
+  // Existing non-LoRA / non-i8out path: preserved verbatim with zero overhead.
+  if constexpr (!kHasLora && !kEmitInt8) {
+    // Single 32x32x32 INT8->INT32 NAX op covers an entire g32 group (4x fewer NAX
+    // dispatches than 16x32x16, hitting ~89-91 TFLOPS with 0 TG mem & 0 barriers).
+    constexpr auto desc = matmul2d_descriptor(
+        32,
+        32,
+        32,
+        false,
+        true,
+        false,
+        matmul2d_descriptor::mode::multiply);
+    matmul2d<desc, execution_simdgroup> op;
+
+    auto ct_a =
+        op.template get_left_input_cooperative_tensor<int8_t, int8_t, int32_t>();
+    auto ct_b =
+        op.template get_right_input_cooperative_tensor<int8_t, int8_t, int32_t>();
+    auto acc = op.template get_destination_cooperative_tensor<
+        decltype(ct_a), decltype(ct_b), int32_t>();
+
+    bfloat mix_acc[kT64I8RowFrags][kT64I8Elements];
+    if constexpr (kHcMix) {
 #pragma unroll
-    for (uint i = 0u; i < kT64I8RowFrags; ++i) {
-#pragma unroll
-      for (uint e = 0u; e < kT64I8Elements; ++e) {
-        mix_acc[i][e] = bfloat(0.0f);
-      }
-    }
-  }
-
-  constexpr uint kStreams = kHcMix ? 4u : 1u;
-  for (uint stream = 0u; stream < kStreams; ++stream) {
-    float cf[kT64I8RowFrags][kT64I8Elements];
-#pragma unroll
-    for (uint i = 0u; i < kT64I8RowFrags; ++i) {
-#pragma unroll
-      for (uint e = 0u; e < kT64I8Elements; ++e) {
-        cf[i][e] = 0.0f;
-      }
-    }
-
-    const uint w_tile = kHcMix ? (stream * col_tiles + tile.x) : tile.x;
-    const ulong tile_rec0 = ulong(w_tile) * ulong(G) * 64ul;
-    const device uchar* wq =
-        plane0 + (tile_rec0 + ulong(plane_row_b)) * 32ul + ulong(cx) * 8ul;
-    const device half* mq = meta + tile_rec0 + ulong(n_run_local);
-
-    for (uint g64 = 0u; g64 < groups64; ++g64) {
-      const device float* xsg = x_sa + ulong(g64) * ulong(M_pad) + ulong(m_base);
-      const float sa00 = xsg[0];
-      const float sa01 = xsg[8];
-      const float sa10 = xsg[16];
-      const float sa11 = xsg[24];
-
-#pragma unroll
-      for (uint h = 0u; h < 2u; ++h) {
-        const uint g32 = g64 * 2u + h;
-        const ulong g32_off = ulong(g32) * 64ul;
-        // Hoist meta loads before B/A loads + 32x32x32 NAX op to hide L1/L2 latency.
-        const half4 d0 = *reinterpret_cast<const device half4*>(mq + g32_off);
-        const half4 d1 = *reinterpret_cast<const device half4*>(mq + g32_off + 16ul);
-#pragma unroll
-        for (uint q = 0u; q < 4u; ++q) {
-          const uint2 wv = *reinterpret_cast<const device uint2*>(
-              wq + (g32_off + ulong(q) * 8ul) * 32ul);
-          const char4 q0 = as_type<char4>(wv.x);
-          const char4 q1 = as_type<char4>(wv.y);
-          const uint base = q * 4u;
-          ct_b[base + 0u] = q0.x;
-          ct_b[base + 1u] = q0.y;
-          ct_b[base + 2u] = q0.z;
-          ct_b[base + 3u] = q0.w;
-          ct_b[16u + base + 0u] = q1.x;
-          ct_b[16u + base + 1u] = q1.y;
-          ct_b[16u + base + 2u] = q1.z;
-          ct_b[16u + base + 3u] = q1.w;
-        }
-
-        const device int8_t* xp0 = x_base + ulong(g32) * 32ul;
-        const device int8_t* xp1 = xp0 + x_s16;
-        const char4 a00 = as_type<char4>(*reinterpret_cast<const device uint*>(xp0));
-        const char4 a01 = as_type<char4>(*reinterpret_cast<const device uint*>(xp0 + x_s8));
-        const char4 a02 = as_type<char4>(*reinterpret_cast<const device uint*>(xp0 + 16ul));
-        const char4 a03 = as_type<char4>(*reinterpret_cast<const device uint*>(xp0 + x_s8 + 16ul));
-        const char4 a10 = as_type<char4>(*reinterpret_cast<const device uint*>(xp1));
-        const char4 a11 = as_type<char4>(*reinterpret_cast<const device uint*>(xp1 + x_s8));
-        const char4 a12 = as_type<char4>(*reinterpret_cast<const device uint*>(xp1 + 16ul));
-        const char4 a13 = as_type<char4>(*reinterpret_cast<const device uint*>(xp1 + x_s8 + 16ul));
-
-        ct_a[0] = a00.x;  ct_a[1] = a00.y;  ct_a[2] = a00.z;  ct_a[3] = a00.w;
-        ct_a[4] = a01.x;  ct_a[5] = a01.y;  ct_a[6] = a01.z;  ct_a[7] = a01.w;
-        ct_a[8] = a02.x;  ct_a[9] = a02.y;  ct_a[10] = a02.z; ct_a[11] = a02.w;
-        ct_a[12] = a03.x; ct_a[13] = a03.y; ct_a[14] = a03.z; ct_a[15] = a03.w;
-        ct_a[16] = a10.x; ct_a[17] = a10.y; ct_a[18] = a10.z; ct_a[19] = a10.w;
-        ct_a[20] = a11.x; ct_a[21] = a11.y; ct_a[22] = a11.z; ct_a[23] = a11.w;
-        ct_a[24] = a12.x; ct_a[25] = a12.y; ct_a[26] = a12.z; ct_a[27] = a12.w;
-        ct_a[28] = a13.x; ct_a[29] = a13.y; ct_a[30] = a13.z; ct_a[31] = a13.w;
-
-        op.run(ct_a, ct_b, acc);
-
+      for (uint i = 0u; i < kT64I8RowFrags; ++i) {
 #pragma unroll
         for (uint e = 0u; e < kT64I8Elements; ++e) {
-          const uint r = (e & 7u) >> 2u;
-          const float d = float((e >> 3u) ? d1[e & 3u] : d0[e & 3u]);
-          cf[0][e] = fma((r ? sa01 : sa00) * d, float(acc[e]), cf[0][e]);
-          cf[1][e] = fma((r ? sa11 : sa10) * d, float(acc[16u + e]), cf[1][e]);
+          mix_acc[i][e] = bfloat(0.0f);
+        }
+      }
+    }
+
+    constexpr uint kStreams = kHcMix ? 4u : 1u;
+    for (uint stream = 0u; stream < kStreams; ++stream) {
+      float cf[kT64I8RowFrags][kT64I8Elements];
+#pragma unroll
+      for (uint i = 0u; i < kT64I8RowFrags; ++i) {
+#pragma unroll
+        for (uint e = 0u; e < kT64I8Elements; ++e) {
+          cf[i][e] = 0.0f;
+        }
+      }
+
+      const uint w_tile = kHcMix ? (stream * col_tiles + tile.x) : tile.x;
+      const ulong tile_rec0 = ulong(w_tile) * ulong(G) * 64ul;
+      const device uchar* wq =
+          plane0 + (tile_rec0 + ulong(plane_row_b)) * 32ul + ulong(cx) * 8ul;
+      const device half* mq = meta + tile_rec0 + ulong(n_run_local);
+
+      for (uint g64 = 0u; g64 < groups64; ++g64) {
+        const device float* xsg = x_sa + ulong(g64) * ulong(M_pad) + ulong(m_base);
+        const float sa00 = xsg[0];
+        const float sa01 = xsg[8];
+        const float sa10 = xsg[16];
+        const float sa11 = xsg[24];
+
+#pragma unroll
+        for (uint h = 0u; h < 2u; ++h) {
+          const uint g32 = g64 * 2u + h;
+          const ulong g32_off = ulong(g32) * 64ul;
+          // Hoist meta loads before B/A loads + 32x32x32 NAX op to hide L1/L2 latency.
+          const half4 d0 = *reinterpret_cast<const device half4*>(mq + g32_off);
+          const half4 d1 = *reinterpret_cast<const device half4*>(mq + g32_off + 16ul);
+#pragma unroll
+          for (uint q = 0u; q < 4u; ++q) {
+            const uint2 wv = *reinterpret_cast<const device uint2*>(
+                wq + (g32_off + ulong(q) * 8ul) * 32ul);
+            const char4 q0 = as_type<char4>(wv.x);
+            const char4 q1 = as_type<char4>(wv.y);
+            const uint base = q * 4u;
+            ct_b[base + 0u] = q0.x;
+            ct_b[base + 1u] = q0.y;
+            ct_b[base + 2u] = q0.z;
+            ct_b[base + 3u] = q0.w;
+            ct_b[16u + base + 0u] = q1.x;
+            ct_b[16u + base + 1u] = q1.y;
+            ct_b[16u + base + 2u] = q1.z;
+            ct_b[16u + base + 3u] = q1.w;
+          }
+
+          const device int8_t* xp0 = x_base + ulong(g32) * 32ul;
+          const device int8_t* xp1 = xp0 + x_s16;
+          const char4 a00 = as_type<char4>(*reinterpret_cast<const device uint*>(xp0));
+          const char4 a01 = as_type<char4>(*reinterpret_cast<const device uint*>(xp0 + x_s8));
+          const char4 a02 = as_type<char4>(*reinterpret_cast<const device uint*>(xp0 + 16ul));
+          const char4 a03 = as_type<char4>(*reinterpret_cast<const device uint*>(xp0 + x_s8 + 16ul));
+          const char4 a10 = as_type<char4>(*reinterpret_cast<const device uint*>(xp1));
+          const char4 a11 = as_type<char4>(*reinterpret_cast<const device uint*>(xp1 + x_s8));
+          const char4 a12 = as_type<char4>(*reinterpret_cast<const device uint*>(xp1 + 16ul));
+          const char4 a13 = as_type<char4>(*reinterpret_cast<const device uint*>(xp1 + x_s8 + 16ul));
+
+          ct_a[0] = a00.x;  ct_a[1] = a00.y;  ct_a[2] = a00.z;  ct_a[3] = a00.w;
+          ct_a[4] = a01.x;  ct_a[5] = a01.y;  ct_a[6] = a01.z;  ct_a[7] = a01.w;
+          ct_a[8] = a02.x;  ct_a[9] = a02.y;  ct_a[10] = a02.z; ct_a[11] = a02.w;
+          ct_a[12] = a03.x; ct_a[13] = a03.y; ct_a[14] = a03.z; ct_a[15] = a03.w;
+          ct_a[16] = a10.x; ct_a[17] = a10.y; ct_a[18] = a10.z; ct_a[19] = a10.w;
+          ct_a[20] = a11.x; ct_a[21] = a11.y; ct_a[22] = a11.z; ct_a[23] = a11.w;
+          ct_a[24] = a12.x; ct_a[25] = a12.y; ct_a[26] = a12.z; ct_a[27] = a12.w;
+          ct_a[28] = a13.x; ct_a[29] = a13.y; ct_a[30] = a13.z; ct_a[31] = a13.w;
+
+          op.run(ct_a, ct_b, acc);
+
+#pragma unroll
+          for (uint e = 0u; e < kT64I8Elements; ++e) {
+            const uint r = (e & 7u) >> 2u;
+            const float d = float((e >> 3u) ? d1[e & 3u] : d0[e & 3u]);
+            cf[0][e] = fma((r ? sa01 : sa00) * d, float(acc[e]), cf[0][e]);
+            cf[1][e] = fma((r ? sa11 : sa10) * d, float(acc[16u + e]), cf[1][e]);
+          }
+        }
+      }
+
+      if constexpr (kHcMix) {
+#pragma unroll
+        for (uint i = 0u; i < kT64I8RowFrags; ++i) {
+#pragma unroll
+          for (uint r = 0u; r < 2u; ++r) {
+            const uint m = m_base + i * kT64I8FragM + r * 8u;
+            if (m >= M) {
+              continue;
+            }
+#pragma unroll
+            for (uint hh = 0u; hh < 2u; ++hh) {
+              const uint eb = hh * 8u + r * 4u;
+              const ulong a_off =
+                  ulong(m) * ulong(N) + ulong(stream) * ulong(H) + ulong(n_run + hh * 16u);
+              const float4 af = float4(*reinterpret_cast<const device bfloat4*>(aux + a_off));
+              mix_acc[i][eb + 0u] = bfloat(
+                  fma(q4_t64_fast_sigmoid_f32(cf[i][eb + 0u]), af.x, float(mix_acc[i][eb + 0u])));
+              mix_acc[i][eb + 1u] = bfloat(
+                  fma(q4_t64_fast_sigmoid_f32(cf[i][eb + 1u]), af.y, float(mix_acc[i][eb + 1u])));
+              mix_acc[i][eb + 2u] = bfloat(
+                  fma(q4_t64_fast_sigmoid_f32(cf[i][eb + 2u]), af.z, float(mix_acc[i][eb + 2u])));
+              mix_acc[i][eb + 3u] = bfloat(
+                  fma(q4_t64_fast_sigmoid_f32(cf[i][eb + 3u]), af.w, float(mix_acc[i][eb + 3u])));
+            }
+          }
+        }
+      } else {
+#pragma unroll
+        for (uint i = 0u; i < kT64I8RowFrags; ++i) {
+#pragma unroll
+          for (uint r = 0u; r < 2u; ++r) {
+            const uint m = m_base + i * kT64I8FragM + r * 8u;
+            if (m >= M) {
+              continue;
+            }
+#pragma unroll
+            for (uint hh = 0u; hh < 2u; ++hh) {
+              const uint eb = hh * 8u + r * 4u;
+              const uint col = n_run + hh * 16u;
+              const ulong o0 = ulong(m) * ulong(N) + ulong(col);
+              q4_t64_i8_store_quad<Ep>(
+                  y,
+                  aux,
+                  o0,
+                  col,
+                  cf[i][eb + 0u],
+                  cf[i][eb + 1u],
+                  cf[i][eb + 2u],
+                  cf[i][eb + 3u]);
+            }
+          }
         }
       }
     }
@@ -1601,21 +1795,155 @@ inline void q4_t64_prefill_int8_nax_bm64_impl(
 #pragma unroll
           for (uint hh = 0u; hh < 2u; ++hh) {
             const uint eb = hh * 8u + r * 4u;
-            const ulong a_off =
-                ulong(m) * ulong(N) + ulong(stream) * ulong(H) + ulong(n_run + hh * 16u);
-            const float4 af = float4(*reinterpret_cast<const device bfloat4*>(aux + a_off));
-            mix_acc[i][eb + 0u] = bfloat(
-                fma(q4_t64_fast_sigmoid_f32(cf[i][eb + 0u]), af.x, float(mix_acc[i][eb + 0u])));
-            mix_acc[i][eb + 1u] = bfloat(
-                fma(q4_t64_fast_sigmoid_f32(cf[i][eb + 1u]), af.y, float(mix_acc[i][eb + 1u])));
-            mix_acc[i][eb + 2u] = bfloat(
-                fma(q4_t64_fast_sigmoid_f32(cf[i][eb + 2u]), af.z, float(mix_acc[i][eb + 2u])));
-            mix_acc[i][eb + 3u] = bfloat(
-                fma(q4_t64_fast_sigmoid_f32(cf[i][eb + 3u]), af.w, float(mix_acc[i][eb + 3u])));
+            const ulong o0 = ulong(m) * ulong(H) + ulong(n_run + hh * 16u);
+            *reinterpret_cast<device bfloat4*>(y + o0) = bfloat4(
+                bfloat(float(mix_acc[i][eb + 0u]) * 0.25f),
+                bfloat(float(mix_acc[i][eb + 1u]) * 0.25f),
+                bfloat(float(mix_acc[i][eb + 2u]) * 0.25f),
+                bfloat(float(mix_acc[i][eb + 3u]) * 0.25f));
           }
         }
       }
-    } else {
+    }
+    return;
+  }
+
+  // Fused LoRA and/or fused INT8 `(out_xq, out_x_sa)` emission path.
+  float cf[kT64I8RowFrags][kT64I8Elements];
+  if (sg_has_rows) {
+#pragma unroll
+    for (uint i = 0u; i < kT64I8RowFrags; ++i) {
+#pragma unroll
+      for (uint e = 0u; e < kT64I8Elements; ++e) {
+        cf[i][e] = 0.0f;
+      }
+    }
+
+    // Scoped INT8 K-loop so `ct_a`, `ct_b`, `acc` die cleanly before LoRA NAX ops.
+    {
+      constexpr auto desc = matmul2d_descriptor(
+          32,
+          32,
+          32,
+          false,
+          true,
+          false,
+          matmul2d_descriptor::mode::multiply);
+      matmul2d<desc, execution_simdgroup> op;
+
+      auto ct_a =
+          op.template get_left_input_cooperative_tensor<int8_t, int8_t, int32_t>();
+      auto ct_b =
+          op.template get_right_input_cooperative_tensor<int8_t, int8_t, int32_t>();
+      auto acc = op.template get_destination_cooperative_tensor<
+          decltype(ct_a), decltype(ct_b), int32_t>();
+
+      const ulong tile_rec0 = ulong(tile.x) * ulong(G) * 64ul;
+      const device uchar* wq =
+          plane0 + (tile_rec0 + ulong(plane_row_b)) * 32ul + ulong(cx) * 8ul;
+      const device half* mq = meta + tile_rec0 + ulong(n_run_local);
+
+      for (uint g64 = 0u; g64 < groups64; ++g64) {
+        const device float* xsg = x_sa + ulong(g64) * ulong(M_pad) + ulong(m_base);
+
+#pragma unroll
+        for (uint h = 0u; h < 2u; ++h) {
+          const uint g32 = g64 * 2u + h;
+          const ulong g32_off = ulong(g32) * 64ul;
+          const half4 d0 = *reinterpret_cast<const device half4*>(mq + g32_off);
+          const half4 d1 = *reinterpret_cast<const device half4*>(mq + g32_off + 16ul);
+#pragma unroll
+          for (uint q = 0u; q < 4u; ++q) {
+            const uint2 wv = *reinterpret_cast<const device uint2*>(
+                wq + (g32_off + ulong(q) * 8ul) * 32ul);
+            const char4 q0 = as_type<char4>(wv.x);
+            const char4 q1 = as_type<char4>(wv.y);
+            const uint base = q * 4u;
+            ct_b[base + 0u] = q0.x;
+            ct_b[base + 1u] = q0.y;
+            ct_b[base + 2u] = q0.z;
+            ct_b[base + 3u] = q0.w;
+            ct_b[16u + base + 0u] = q1.x;
+            ct_b[16u + base + 1u] = q1.y;
+            ct_b[16u + base + 2u] = q1.z;
+            ct_b[16u + base + 3u] = q1.w;
+          }
+
+          const device int8_t* xp0 = x_base + ulong(g32) * 32ul;
+          const device int8_t* xp1 = xp0 + x_s16;
+          const char4 a00 = as_type<char4>(*reinterpret_cast<const device uint*>(xp0));
+          const char4 a01 = as_type<char4>(*reinterpret_cast<const device uint*>(xp0 + x_s8));
+          const char4 a02 = as_type<char4>(*reinterpret_cast<const device uint*>(xp0 + 16ul));
+          const char4 a03 = as_type<char4>(*reinterpret_cast<const device uint*>(xp0 + x_s8 + 16ul));
+          const char4 a10 = as_type<char4>(*reinterpret_cast<const device uint*>(xp1));
+          const char4 a11 = as_type<char4>(*reinterpret_cast<const device uint*>(xp1 + x_s8));
+          const char4 a12 = as_type<char4>(*reinterpret_cast<const device uint*>(xp1 + 16ul));
+          const char4 a13 = as_type<char4>(*reinterpret_cast<const device uint*>(xp1 + x_s8 + 16ul));
+
+          ct_a[0] = a00.x;  ct_a[1] = a00.y;  ct_a[2] = a00.z;  ct_a[3] = a00.w;
+          ct_a[4] = a01.x;  ct_a[5] = a01.y;  ct_a[6] = a01.z;  ct_a[7] = a01.w;
+          ct_a[8] = a02.x;  ct_a[9] = a02.y;  ct_a[10] = a02.z; ct_a[11] = a02.w;
+          ct_a[12] = a03.x; ct_a[13] = a03.y; ct_a[14] = a03.z; ct_a[15] = a03.w;
+          ct_a[16] = a10.x; ct_a[17] = a10.y; ct_a[18] = a10.z; ct_a[19] = a10.w;
+          ct_a[20] = a11.x; ct_a[21] = a11.y; ct_a[22] = a11.z; ct_a[23] = a11.w;
+          ct_a[24] = a12.x; ct_a[25] = a12.y; ct_a[26] = a12.z; ct_a[27] = a12.w;
+          ct_a[28] = a13.x; ct_a[29] = a13.y; ct_a[30] = a13.z; ct_a[31] = a13.w;
+
+          // Load activation scales right before NAX op so they do not stay live across
+          // `wq`/`xp` loads, trimming K-loop peak register pressure for higher occupancy.
+          const float sa00 = xsg[0];
+          const float sa01 = xsg[8];
+          const float sa10 = xsg[16];
+          const float sa11 = xsg[24];
+          op.run(ct_a, ct_b, acc);
+
+#pragma unroll
+          for (uint e = 0u; e < kT64I8Elements; ++e) {
+            const uint r = (e & 7u) >> 2u;
+            const float d = float((e >> 3u) ? d1[e & 3u] : d0[e & 3u]);
+            cf[0][e] = fma((r ? sa01 : sa00) * d, float(acc[e]), cf[0][e]);
+            cf[1][e] = fma((r ? sa11 : sa10) * d, float(acc[16u + e]), cf[1][e]);
+          }
+        }
+      }
+    }
+
+    // Fused LoRA Up (`+ lora_h @ lora_up^T`) directly in FP32 registers.
+    // Recover simdgroup-uniform `(row_base, col_base)` from lane 0 (`q4_t64_coord(0) == (0, 0)`)
+    // after the K-loop so neither `row_base` nor `col_base` stays live across the INT8 K-loop.
+    if constexpr (kHasLora) {
+      const uint rb = simd_broadcast_first(m_base);
+      const uint cb = simd_broadcast_first(n_run);
+      const uint rows = min(kT64I8BM, M - rb);
+      const uint h_ld = (p.lora_h_stride != 0u) ? p.lora_h_stride : p.lora_R;
+      q4_t64_bm64_add_lora(lora_h, lora_up, rb, cb, rows, p.lora_R, h_ld, cf);
+    }
+
+    // Apply optional 1D bias directly into FP32 `cf` once before epilogue/store.
+    // Bit-exact with `q4_t64_bias_bf16` / `q4_t64_bias_gelu_approx_bf16` while keeping
+    // bias registers dead during GELU/store and eliminating duplicate GELU code paths.
+    if ((p.epilogue & QWEN4_T64_FLAG_HAS_BIAS) != 0u) {
+      const float4 b_lo = float4(*reinterpret_cast<const device bfloat4*>(aux + ulong(n_run)));
+      const float4 b_hi = float4(*reinterpret_cast<const device bfloat4*>(aux + ulong(n_run + 16u)));
+#pragma unroll
+      for (uint i = 0u; i < kT64I8RowFrags; ++i) {
+#pragma unroll
+        for (uint r = 0u; r < 2u; ++r) {
+          const uint eb0 = r * 4u;
+          const uint eb1 = 8u + r * 4u;
+          cf[i][eb0 + 0u] += b_lo.x;
+          cf[i][eb0 + 1u] += b_lo.y;
+          cf[i][eb0 + 2u] += b_lo.z;
+          cf[i][eb0 + 3u] += b_lo.w;
+          cf[i][eb1 + 0u] += b_hi.x;
+          cf[i][eb1 + 1u] += b_hi.y;
+          cf[i][eb1 + 2u] += b_hi.z;
+          cf[i][eb1 + 3u] += b_hi.w;
+        }
+      }
+    }
+
+    if constexpr (!kEmitInt8) {
 #pragma unroll
       for (uint i = 0u; i < kT64I8RowFrags; ++i) {
 #pragma unroll
@@ -1624,42 +1952,176 @@ inline void q4_t64_prefill_int8_nax_bm64_impl(
           if (m >= M) {
             continue;
           }
-#pragma unroll
-          for (uint hh = 0u; hh < 2u; ++hh) {
-            const uint eb = hh * 8u + r * 4u;
-            const ulong o0 = ulong(m) * ulong(N) + ulong(n_run + hh * 16u);
-            q4_t64_i8_store_quad<Ep>(
-                y,
-                aux,
-                o0,
-                cf[i][eb + 0u],
-                cf[i][eb + 1u],
-                cf[i][eb + 2u],
-                cf[i][eb + 3u]);
+          const uint eb0 = r * 4u;
+          const uint eb1 = 8u + r * 4u;
+          bfloat4 bv0;
+          bfloat4 bv1;
+          if constexpr (Ep == QWEN4_TILED64_EP_BIAS_GELU_APPROX) {
+            bv0 = bfloat4(
+                q4_t64_gelu_approx_bf16(cf[i][eb0 + 0u]),
+                q4_t64_gelu_approx_bf16(cf[i][eb0 + 1u]),
+                q4_t64_gelu_approx_bf16(cf[i][eb0 + 2u]),
+                q4_t64_gelu_approx_bf16(cf[i][eb0 + 3u]));
+            bv1 = bfloat4(
+                q4_t64_gelu_approx_bf16(cf[i][eb1 + 0u]),
+                q4_t64_gelu_approx_bf16(cf[i][eb1 + 1u]),
+                q4_t64_gelu_approx_bf16(cf[i][eb1 + 2u]),
+                q4_t64_gelu_approx_bf16(cf[i][eb1 + 3u]));
+          } else {
+            bv0 = bfloat4(
+                bfloat(cf[i][eb0 + 0u]),
+                bfloat(cf[i][eb0 + 1u]),
+                bfloat(cf[i][eb0 + 2u]),
+                bfloat(cf[i][eb0 + 3u]));
+            bv1 = bfloat4(
+                bfloat(cf[i][eb1 + 0u]),
+                bfloat(cf[i][eb1 + 1u]),
+                bfloat(cf[i][eb1 + 2u]),
+                bfloat(cf[i][eb1 + 3u]));
           }
+          const ulong o0 = ulong(m) * ulong(N) + ulong(n_run);
+          *reinterpret_cast<device bfloat4*>(y + o0) = bv0;
+          *reinterpret_cast<device bfloat4*>(y + o0 + 16ul) = bv1;
+        }
+      }
+      return;
+    }
+
+    // kEmitInt8 == true: apply GELU (bias already added into `cf`), round to BF16 first (bit-exact
+    // match with `qwen4_tiled64_int8_quantize`), optionally write BF16 `y`, and reduce half-tile amax.
+    const bool emit_bf16 = (p.epilogue & QWEN4_T64_FLAG_EMIT_BF16) != 0u;
+#pragma unroll
+    for (uint i = 0u; i < kT64I8RowFrags; ++i) {
+#pragma unroll
+      for (uint r = 0u; r < 2u; ++r) {
+        const uint local_r = i * kT64I8FragM + r * 8u + uint(coord.y);
+        const uint m = row_base + local_r;
+        const uint eb0 = r * 4u;
+        const uint eb1 = 8u + r * 4u;
+        float rmax = 0.0f;
+        uint rnf = 0u;
+        if (m < M) {
+          bfloat4 bv0;
+          bfloat4 bv1;
+          if constexpr (Ep == QWEN4_TILED64_EP_BIAS_GELU_APPROX) {
+            bv0 = bfloat4(
+                q4_t64_gelu_approx_bf16(cf[i][eb0 + 0u]),
+                q4_t64_gelu_approx_bf16(cf[i][eb0 + 1u]),
+                q4_t64_gelu_approx_bf16(cf[i][eb0 + 2u]),
+                q4_t64_gelu_approx_bf16(cf[i][eb0 + 3u]));
+            bv1 = bfloat4(
+                q4_t64_gelu_approx_bf16(cf[i][eb1 + 0u]),
+                q4_t64_gelu_approx_bf16(cf[i][eb1 + 1u]),
+                q4_t64_gelu_approx_bf16(cf[i][eb1 + 2u]),
+                q4_t64_gelu_approx_bf16(cf[i][eb1 + 3u]));
+          } else {
+            bv0 = bfloat4(
+                bfloat(cf[i][eb0 + 0u]),
+                bfloat(cf[i][eb0 + 1u]),
+                bfloat(cf[i][eb0 + 2u]),
+                bfloat(cf[i][eb0 + 3u]));
+            bv1 = bfloat4(
+                bfloat(cf[i][eb1 + 0u]),
+                bfloat(cf[i][eb1 + 1u]),
+                bfloat(cf[i][eb1 + 2u]),
+                bfloat(cf[i][eb1 + 3u]));
+          }
+          if (emit_bf16) {
+            const ulong o0 = ulong(m) * ulong(N) + ulong(n_run);
+            *reinterpret_cast<device bfloat4*>(y + o0) = bv0;
+            *reinterpret_cast<device bfloat4*>(y + o0 + 16ul) = bv1;
+          }
+          const ushort4 u0 = as_type<ushort4>(bv0);
+          const ushort4 u1 = as_type<ushort4>(bv1);
+          const bool4 nf0 = (u0 & ushort4(0x7f80u)) == ushort4(0x7f80u);
+          const bool4 nf1 = (u1 & ushort4(0x7f80u)) == ushort4(0x7f80u);
+          rnf = uint(any(nf0) || any(nf1));
+          const float4 f0 = float4(bv0);
+          const float4 f1 = float4(bv1);
+          const float a0 = max(
+              max(nf0.x ? 0.0f : fabs(f0.x), nf0.y ? 0.0f : fabs(f0.y)),
+              max(nf0.z ? 0.0f : fabs(f0.z), nf0.w ? 0.0f : fabs(f0.w)));
+          const float a1 = max(
+              max(nf1.x ? 0.0f : fabs(f1.x), nf1.y ? 0.0f : fabs(f1.y)),
+              max(nf1.z ? 0.0f : fabs(f1.z), nf1.w ? 0.0f : fabs(f1.w)));
+          rmax = max(a0, a1);
+          // Reuse `cf` in-place to hold BF16-rounded floats across the barrier (0 extra regs).
+          cf[i][eb0 + 0u] = f0.x;
+          cf[i][eb0 + 1u] = f0.y;
+          cf[i][eb0 + 2u] = f0.z;
+          cf[i][eb0 + 3u] = f0.w;
+          cf[i][eb1 + 0u] = f1.x;
+          cf[i][eb1 + 1u] = f1.y;
+          cf[i][eb1 + 2u] = f1.z;
+          cf[i][eb1 + 3u] = f1.w;
+        }
+        // Butterfly reduce over the 4 lanes sharing `coord.y`:
+        // `q4_t64_coord(lane)` encodes `coord.x` in lane bits 0 (`1u`) and 3 (`8u`).
+        rmax = max(rmax, simd_shuffle_xor(rmax, 1u));
+        rmax = max(rmax, simd_shuffle_xor(rmax, 8u));
+        rnf |= simd_shuffle_xor(rnf, 1u);
+        rnf |= simd_shuffle_xor(rnf, 8u);
+        if (coord.x == 0u) {
+          tg_amax[sg_m][sg_n][local_r] = (rnf != 0u) ? -1.0f : rmax;
         }
       }
     }
   }
 
-  if constexpr (kHcMix) {
+  // All 4 SGs reach this single barrier unconditionally (no deadlock on M-tail when sg_m=1 is idle).
+  if constexpr (kEmitInt8) {
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (!sg_has_rows) {
+      return;
+    }
+
+    const uint out_M_pad = ((M + 31u) / 32u) * 32u;
+    const uint g64 = tile.x;
+    device uint* sa_out =
+        reinterpret_cast<device uint*>(out_x_sa) + ulong(g64) * ulong(out_M_pad);
+
 #pragma unroll
     for (uint i = 0u; i < kT64I8RowFrags; ++i) {
 #pragma unroll
       for (uint r = 0u; r < 2u; ++r) {
-        const uint m = m_base + i * kT64I8FragM + r * 8u;
+        const uint local_r = i * kT64I8FragM + r * 8u + uint(coord.y);
+        const uint m = row_base + local_r;
+        const ulong o0 = ulong(m) * ulong(N) + ulong(n_run);
         if (m >= M) {
+          *reinterpret_cast<device char4*>(out_xq + o0) = char4(0);
+          *reinterpret_cast<device char4*>(out_xq + o0 + 16ul) = char4(0);
+          if (sg_n == 0u && coord.x == 0u) {
+            sa_out[m] = 0u;
+          }
           continue;
         }
-#pragma unroll
-        for (uint hh = 0u; hh < 2u; ++hh) {
-          const uint eb = hh * 8u + r * 4u;
-          const ulong o0 = ulong(m) * ulong(H) + ulong(n_run + hh * 16u);
-          *reinterpret_cast<device bfloat4*>(y + o0) = bfloat4(
-              bfloat(float(mix_acc[i][eb + 0u]) * 0.25f),
-              bfloat(float(mix_acc[i][eb + 1u]) * 0.25f),
-              bfloat(float(mix_acc[i][eb + 2u]) * 0.25f),
-              bfloat(float(mix_acc[i][eb + 3u]) * 0.25f));
+        const float my = tg_amax[sg_m][sg_n][local_r];
+        const float peer = tg_amax[sg_m][sg_n ^ 1u][local_r];
+        const bool full_nf = (my < 0.0f) || (peer < 0.0f);
+        const float amax = full_nf ? 0.0f : max(my, peer);
+        const bool coded = (!full_nf) && (amax > 0x1p-100f);
+        const float scale = coded ? metal::precise::divide(amax, 127.0f) : 0.0f;
+        const float inv = coded ? metal::precise::divide(127.0f, amax) : 0.0f;
+        const uint eb0 = r * 4u;
+        const uint eb1 = 8u + r * 4u;
+        const char4 q0 = coded
+            ? char4(
+                  int8_t(int(clamp(rint(cf[i][eb0 + 0u] * inv), -127.0f, 127.0f))),
+                  int8_t(int(clamp(rint(cf[i][eb0 + 1u] * inv), -127.0f, 127.0f))),
+                  int8_t(int(clamp(rint(cf[i][eb0 + 2u] * inv), -127.0f, 127.0f))),
+                  int8_t(int(clamp(rint(cf[i][eb0 + 3u] * inv), -127.0f, 127.0f))))
+            : char4(0);
+        const char4 q1 = coded
+            ? char4(
+                  int8_t(int(clamp(rint(cf[i][eb1 + 0u] * inv), -127.0f, 127.0f))),
+                  int8_t(int(clamp(rint(cf[i][eb1 + 1u] * inv), -127.0f, 127.0f))),
+                  int8_t(int(clamp(rint(cf[i][eb1 + 2u] * inv), -127.0f, 127.0f))),
+                  int8_t(int(clamp(rint(cf[i][eb1 + 3u] * inv), -127.0f, 127.0f))))
+            : char4(0);
+        *reinterpret_cast<device char4*>(out_xq + o0) = q0;
+        *reinterpret_cast<device char4*>(out_xq + o0 + 16ul) = q1;
+        if (sg_n == 0u && coord.x == 0u) {
+          sa_out[m] = full_nf ? 0x7fc00000u : as_type<uint>(scale);
         }
       }
     }
@@ -1777,9 +2239,13 @@ qwen4_tiled64_int8_quantize(
 QWEN4_T64_COL_KERNEL(qwen4_tiled64_q8_col_m1_bf16, 1, QWEN4_TILED64_EP_NONE)
 QWEN4_T64_COL_KERNEL(qwen4_tiled64_q8_col_m1_silu_div4, 1, QWEN4_TILED64_EP_SILU_DIV4)
 QWEN4_T64_COL_KERNEL(qwen4_tiled64_q8_col_m1_swiglu, 1, QWEN4_TILED64_EP_SWIGLU)
+QWEN4_T64_COL_KERNEL(qwen4_tiled64_q8_col_m1_bias, 1, QWEN4_TILED64_EP_BIAS)
+QWEN4_T64_COL_KERNEL(qwen4_tiled64_q8_col_m1_bias_gelu, 1, QWEN4_TILED64_EP_BIAS_GELU_APPROX)
 QWEN4_T64_COL_KERNEL(qwen4_tiled64_q8_col_m2_bf16, 2, QWEN4_TILED64_EP_NONE)
 QWEN4_T64_COL_KERNEL(qwen4_tiled64_q8_col_m2_silu_div4, 2, QWEN4_TILED64_EP_SILU_DIV4)
 QWEN4_T64_COL_KERNEL(qwen4_tiled64_q8_col_m2_swiglu, 2, QWEN4_TILED64_EP_SWIGLU)
+QWEN4_T64_COL_KERNEL(qwen4_tiled64_q8_col_m2_bias, 2, QWEN4_TILED64_EP_BIAS)
+QWEN4_T64_COL_KERNEL(qwen4_tiled64_q8_col_m2_bias_gelu, 2, QWEN4_TILED64_EP_BIAS_GELU_APPROX)
 #undef QWEN4_T64_COL_KERNEL
 
 // Regime 1B (M = 1, 16 cols/TG occupancy variant) (Grid: (N/16, splits, 1), TG: (128, 1, 1))
@@ -1803,6 +2269,8 @@ QWEN4_T64_COL_KERNEL(qwen4_tiled64_q8_col_m2_swiglu, 2, QWEN4_TILED64_EP_SWIGLU)
 QWEN4_T64_COL16_M1_KERNEL(qwen4_tiled64_q8_col_m1_16_bf16, QWEN4_TILED64_EP_NONE)
 QWEN4_T64_COL16_M1_KERNEL(qwen4_tiled64_q8_col_m1_16_silu_div4, QWEN4_TILED64_EP_SILU_DIV4)
 QWEN4_T64_COL16_M1_KERNEL(qwen4_tiled64_q8_col_m1_16_swiglu, QWEN4_TILED64_EP_SWIGLU)
+QWEN4_T64_COL16_M1_KERNEL(qwen4_tiled64_q8_col_m1_16_bias, QWEN4_TILED64_EP_BIAS)
+QWEN4_T64_COL16_M1_KERNEL(qwen4_tiled64_q8_col_m1_16_bias_gelu, QWEN4_TILED64_EP_BIAS_GELU_APPROX)
 #undef QWEN4_T64_COL16_M1_KERNEL
 
 [[kernel, max_total_threads_per_threadgroup(128)]] void
@@ -1871,6 +2339,8 @@ qwen4_tiled64_q8_col_m2_hcmix(
 QWEN4_T64_SIMD_KERNEL(qwen4_tiled64_q8_mat_simd_bf16, QWEN4_TILED64_EP_NONE)
 QWEN4_T64_SIMD_KERNEL(qwen4_tiled64_q8_mat_simd_silu_div4, QWEN4_TILED64_EP_SILU_DIV4)
 QWEN4_T64_SIMD_KERNEL(qwen4_tiled64_q8_mat_simd_swiglu, QWEN4_TILED64_EP_SWIGLU)
+QWEN4_T64_SIMD_KERNEL(qwen4_tiled64_q8_mat_simd_bias, QWEN4_TILED64_EP_BIAS)
+QWEN4_T64_SIMD_KERNEL(qwen4_tiled64_q8_mat_simd_bias_gelu, QWEN4_TILED64_EP_BIAS_GELU_APPROX)
 #undef QWEN4_T64_SIMD_KERNEL
 
 [[kernel, max_total_threads_per_threadgroup(256)]] void
@@ -1910,6 +2380,12 @@ qwen4_tiled64_split_reduce(
     y[idx] = q4_t64_silu_div4_bf16(acc);
   } else if (p.epilogue == QWEN4_TILED64_EP_SWIGLU) {
     y[idx] = q4_t64_swiglu_bf16(aux[idx], acc);
+  } else if (p.epilogue == QWEN4_TILED64_EP_BIAS) {
+    const uint col = uint(idx % ulong(p.N));
+    y[idx] = q4_t64_bias_bf16(acc, aux[col]);
+  } else if (p.epilogue == QWEN4_TILED64_EP_BIAS_GELU_APPROX) {
+    const uint col = uint(idx % ulong(p.N));
+    y[idx] = q4_t64_bias_gelu_approx_bf16(acc, aux[col]);
   } else {
     y[idx] = bfloat(acc);
   }
@@ -1945,7 +2421,9 @@ qwen4_tiled64_split_reduce(
   QWEN4_T64_MAT_NAX_KERNEL(qwen4_tiled64_q8_mat_nax_bf16_m##R, Frags, QWEN4_TILED64_EP_NONE) \
   QWEN4_T64_MAT_NAX_KERNEL(qwen4_tiled64_q8_mat_nax_silu_div4_m##R, Frags, QWEN4_TILED64_EP_SILU_DIV4) \
   QWEN4_T64_MAT_NAX_KERNEL(qwen4_tiled64_q8_mat_nax_swiglu_m##R, Frags, QWEN4_TILED64_EP_SWIGLU) \
-  QWEN4_T64_MAT_NAX_KERNEL(qwen4_tiled64_q8_mat_nax_hcmix_m##R, Frags, QWEN4_TILED64_EP_HCMIX)
+  QWEN4_T64_MAT_NAX_KERNEL(qwen4_tiled64_q8_mat_nax_hcmix_m##R, Frags, QWEN4_TILED64_EP_HCMIX) \
+  QWEN4_T64_MAT_NAX_KERNEL(qwen4_tiled64_q8_mat_nax_bias_m##R, Frags, QWEN4_TILED64_EP_BIAS) \
+  QWEN4_T64_MAT_NAX_KERNEL(qwen4_tiled64_q8_mat_nax_bias_gelu_m##R, Frags, QWEN4_TILED64_EP_BIAS_GELU_APPROX)
 
 QWEN4_T64_MAT_NAX_ROW_GROUP(1, 16)
 QWEN4_T64_MAT_NAX_ROW_GROUP(2, 32)
@@ -1975,6 +2453,8 @@ QWEN4_T64_PREFILL_INT8_KERNEL(qwen4_tiled64_q8_prefill_int8_nax_bf16, QWEN4_TILE
 QWEN4_T64_PREFILL_INT8_KERNEL(qwen4_tiled64_q8_prefill_int8_nax_bf16_silu_div4, QWEN4_TILED64_EP_SILU_DIV4)
 QWEN4_T64_PREFILL_INT8_KERNEL(qwen4_tiled64_q8_prefill_int8_nax_bf16_swiglu, QWEN4_TILED64_EP_SWIGLU)
 QWEN4_T64_PREFILL_INT8_KERNEL(qwen4_tiled64_q8_prefill_int8_nax_bf16_hcmix, QWEN4_TILED64_EP_HCMIX)
+QWEN4_T64_PREFILL_INT8_KERNEL(qwen4_tiled64_q8_prefill_int8_nax_bf16_bias, QWEN4_TILED64_EP_BIAS)
+QWEN4_T64_PREFILL_INT8_KERNEL(qwen4_tiled64_q8_prefill_int8_nax_bf16_bias_gelu, QWEN4_TILED64_EP_BIAS_GELU_APPROX)
 #undef QWEN4_T64_PREFILL_INT8_KERNEL
 
 // Regime 3B: Splash INT8-Act Prefill GEMM BM=64 (M >= 64, 4 SGs = 128 th, 0 TG mem, 0 barriers, walk-32 L2).
@@ -1998,6 +2478,115 @@ QWEN4_T64_PREFILL_INT8_BM64_KERNEL(qwen4_tiled64_q8_prefill_int8_nax_bm64_bf16, 
 QWEN4_T64_PREFILL_INT8_BM64_KERNEL(qwen4_tiled64_q8_prefill_int8_nax_bm64_bf16_silu_div4, QWEN4_TILED64_EP_SILU_DIV4)
 QWEN4_T64_PREFILL_INT8_BM64_KERNEL(qwen4_tiled64_q8_prefill_int8_nax_bm64_bf16_swiglu, QWEN4_TILED64_EP_SWIGLU)
 QWEN4_T64_PREFILL_INT8_BM64_KERNEL(qwen4_tiled64_q8_prefill_int8_nax_bm64_bf16_hcmix, QWEN4_TILED64_EP_HCMIX)
+QWEN4_T64_PREFILL_INT8_BM64_KERNEL(qwen4_tiled64_q8_prefill_int8_nax_bm64_bf16_bias, QWEN4_TILED64_EP_BIAS)
+QWEN4_T64_PREFILL_INT8_BM64_KERNEL(qwen4_tiled64_q8_prefill_int8_nax_bm64_bf16_bias_gelu, QWEN4_TILED64_EP_BIAS_GELU_APPROX)
 #undef QWEN4_T64_PREFILL_INT8_BM64_KERNEL
+
+// Regime 3C: Splash INT8-Act Prefill BM=64 + Fused LoRA Up (0 TG mem, 0 barriers, optional bias/GELU).
+[[kernel, max_total_threads_per_threadgroup(128)]] void
+qwen4_tiled64_q8_prefill_int8_nax_bm64_lora_bf16(
+    const device int8_t* xq [[buffer(0)]],
+    const device float* x_sa [[buffer(1)]],
+    const device uchar* plane0 [[buffer(2)]],
+    const device half* meta [[buffer(3)]],
+    device bfloat* y [[buffer(4)]],
+    const device bfloat* aux [[buffer(5)]],
+    constant Qwen4Tiled64LinearParams& p [[buffer(6)]],
+    const device bfloat* lora_h [[buffer(7)]],
+    const device bfloat* lora_up [[buffer(8)]],
+    uint2 group [[threadgroup_position_in_grid]],
+    ushort lane [[thread_index_in_simdgroup]],
+    ushort sg [[simdgroup_index_in_threadgroup]]) {
+  q4_t64_prefill_int8_nax_bm64_impl<QWEN4_TILED64_EP_NONE, true, false>(
+      xq, x_sa, plane0, meta, y, aux, p, group, lane, sg, lora_h, lora_up);
+}
+
+[[kernel, max_total_threads_per_threadgroup(128)]] void
+qwen4_tiled64_q8_prefill_int8_nax_bm64_lora_gelu_bf16(
+    const device int8_t* xq [[buffer(0)]],
+    const device float* x_sa [[buffer(1)]],
+    const device uchar* plane0 [[buffer(2)]],
+    const device half* meta [[buffer(3)]],
+    device bfloat* y [[buffer(4)]],
+    const device bfloat* aux [[buffer(5)]],
+    constant Qwen4Tiled64LinearParams& p [[buffer(6)]],
+    const device bfloat* lora_h [[buffer(7)]],
+    const device bfloat* lora_up [[buffer(8)]],
+    uint2 group [[threadgroup_position_in_grid]],
+    ushort lane [[thread_index_in_simdgroup]],
+    ushort sg [[simdgroup_index_in_threadgroup]]) {
+  q4_t64_prefill_int8_nax_bm64_impl<QWEN4_TILED64_EP_BIAS_GELU_APPROX, true, false>(
+      xq, x_sa, plane0, meta, y, aux, p, group, lane, sg, lora_h, lora_up);
+}
+
+// Regime 3D: Splash INT8-Act Prefill BM=64 + Fused GELU + INT8 `(out_xq, out_x_sa)` emission
+// (512 B TG, 1 barrier, optional BF16 `y` via `QWEN4_T64_FLAG_EMIT_BF16`, optional bias & LoRA).
+[[kernel, max_total_threads_per_threadgroup(128)]] void
+qwen4_tiled64_q8_prefill_int8_nax_bm64_gelu_i8out_bf16(
+    const device int8_t* xq [[buffer(0)]],
+    const device float* x_sa [[buffer(1)]],
+    const device uchar* plane0 [[buffer(2)]],
+    const device half* meta [[buffer(3)]],
+    device bfloat* y [[buffer(4)]],
+    const device bfloat* aux [[buffer(5)]],
+    constant Qwen4Tiled64LinearParams& p [[buffer(6)]],
+    device int8_t* out_xq [[buffer(9)]],
+    device float* out_x_sa [[buffer(10)]],
+    uint2 group [[threadgroup_position_in_grid]],
+    ushort lane [[thread_index_in_simdgroup]],
+    ushort sg [[simdgroup_index_in_threadgroup]]) {
+  threadgroup float tg_amax[2][2][32];
+  q4_t64_prefill_int8_nax_bm64_impl<QWEN4_TILED64_EP_BIAS_GELU_APPROX, false, true>(
+      xq,
+      x_sa,
+      plane0,
+      meta,
+      y,
+      aux,
+      p,
+      group,
+      lane,
+      sg,
+      nullptr,
+      nullptr,
+      out_xq,
+      out_x_sa,
+      tg_amax);
+}
+
+[[kernel, max_total_threads_per_threadgroup(128)]] void
+qwen4_tiled64_q8_prefill_int8_nax_bm64_lora_gelu_i8out_bf16(
+    const device int8_t* xq [[buffer(0)]],
+    const device float* x_sa [[buffer(1)]],
+    const device uchar* plane0 [[buffer(2)]],
+    const device half* meta [[buffer(3)]],
+    device bfloat* y [[buffer(4)]],
+    const device bfloat* aux [[buffer(5)]],
+    constant Qwen4Tiled64LinearParams& p [[buffer(6)]],
+    const device bfloat* lora_h [[buffer(7)]],
+    const device bfloat* lora_up [[buffer(8)]],
+    device int8_t* out_xq [[buffer(9)]],
+    device float* out_x_sa [[buffer(10)]],
+    uint2 group [[threadgroup_position_in_grid]],
+    ushort lane [[thread_index_in_simdgroup]],
+    ushort sg [[simdgroup_index_in_threadgroup]]) {
+  threadgroup float tg_amax[2][2][32];
+  q4_t64_prefill_int8_nax_bm64_impl<QWEN4_TILED64_EP_BIAS_GELU_APPROX, true, true>(
+      xq,
+      x_sa,
+      plane0,
+      meta,
+      y,
+      aux,
+      p,
+      group,
+      lane,
+      sg,
+      lora_h,
+      lora_up,
+      out_xq,
+      out_x_sa,
+      tg_amax);
+}
 
 #endif  // __METAL_VERSION__ >= 400

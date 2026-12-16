@@ -29,6 +29,10 @@ pub struct QwenRopeEmbeddings {
     pub(crate) txt_cos_5d: MxArray,
     /// Pre-expanded 5D text sines `[1, txt_seq_len, 1, head_dim / 2, 1]` (`Float32`).
     pub(crate) txt_sin_5d: MxArray,
+    /// Ordered image grid shapes `(frame, height, width)` used to build `img_cos`/`img_sin`.
+    pub(crate) img_shapes: Vec<(usize, usize, usize)>,
+    /// RoPE configuration `(theta_bits, axes_dims, scale_rope)` used to build `img_cos`/`img_sin`.
+    pub(crate) rope_key: (u64, [i32; 3], bool),
 }
 
 /// 3D `(frame, height, width)` RoPE generator matching `diffusers` `QwenEmbedRope`.
@@ -92,6 +96,11 @@ impl QwenEmbedRope {
     /// Total half head dimension (`sum(axes_dims) / 2`, e.g. `64`).
     pub fn half_dim(&self) -> usize {
         self.half_dim
+    }
+
+    #[inline]
+    fn config_key(&self) -> (u64, [i32; 3], bool) {
+        (self.theta.to_bits(), self.axes_dims, self.scale_rope)
     }
 
     /// Compute `(cos, sin)` vectors for a single scalar position along `axis` (`0=f, 1=h, 2=w`).
@@ -180,6 +189,39 @@ impl QwenEmbedRope {
             }
         }
 
+        let (txt_cos, txt_sin, txt_cos_5d, txt_sin_5d) =
+            self.compute_txt_tables(img_shapes, txt_seq_len)?;
+
+        let half_dim_i64 = self.half_dim as i64;
+        let img_shape = [1, total_img_tokens as i64, 1, half_dim_i64];
+
+        let img_cos = MxArray::from_float32(&img_cos_buf, &img_shape)?;
+        let img_sin = MxArray::from_float32(&img_sin_buf, &img_shape)?;
+
+        let img_cos_5d = img_cos.expand_dims(4)?;
+        let img_sin_5d = img_sin.expand_dims(4)?;
+
+        Ok(QwenRopeEmbeddings {
+            img_cos,
+            img_sin,
+            txt_cos,
+            txt_sin,
+            img_cos_5d,
+            img_sin_5d,
+            txt_cos_5d,
+            txt_sin_5d,
+            img_shapes: img_shapes.to_vec(),
+            rope_key: self.config_key(),
+        })
+    }
+
+    /// Compute text-only FP32 `(txt_cos, txt_sin, txt_cos_5d, txt_sin_5d)` tables
+    /// starting at `max_vid_index` derived from `img_shapes`.
+    fn compute_txt_tables(
+        &self,
+        img_shapes: &[(usize, usize, usize)],
+        txt_seq_len: usize,
+    ) -> Result<(MxArray, MxArray, MxArray, MxArray)> {
         // First unused positive index for text tokens across all images.
         let max_vid_index: usize = img_shapes
             .iter()
@@ -207,29 +249,81 @@ impl QwenEmbedRope {
             }
         }
 
-        let half_dim_i64 = self.half_dim as i64;
-        let img_shape = [1, total_img_tokens as i64, 1, half_dim_i64];
-        let txt_shape = [1, txt_seq_len as i64, 1, half_dim_i64];
-
-        let img_cos = MxArray::from_float32(&img_cos_buf, &img_shape)?;
-        let img_sin = MxArray::from_float32(&img_sin_buf, &img_shape)?;
+        let txt_shape = [1, txt_seq_len as i64, 1, self.half_dim as i64];
         let txt_cos = MxArray::from_float32(&txt_cos_buf, &txt_shape)?;
         let txt_sin = MxArray::from_float32(&txt_sin_buf, &txt_shape)?;
-
-        let img_cos_5d = img_cos.expand_dims(4)?;
-        let img_sin_5d = img_sin.expand_dims(4)?;
         let txt_cos_5d = txt_cos.expand_dims(4)?;
         let txt_sin_5d = txt_sin.expand_dims(4)?;
+        Ok((txt_cos, txt_sin, txt_cos_5d, txt_sin_5d))
+    }
+
+    /// Reuse the precomputed image RoPE tables (`img_cos`, `img_sin`, `img_cos_5d`,
+    /// `img_sin_5d`) from `shared` while computing fresh text RoPE tables for
+    /// `txt_seq_len` (e.g. CFG negative prompts with identical `img_shapes`).
+    pub fn compute_with_shared_img_rope(
+        &self,
+        shared: &QwenRopeEmbeddings,
+        img_shapes: &[(usize, usize, usize)],
+        txt_seq_len: usize,
+    ) -> Result<QwenRopeEmbeddings> {
+        if shared.rope_key != self.config_key() {
+            return Err(Error::new(
+                Status::InvalidArg,
+                format!(
+                    "QwenEmbedRope::compute_with_shared_img_rope: shared RoPE config (theta={}, axes_dims={:?}, scale_rope={}) does not match receiver (theta={}, axes_dims={:?}, scale_rope={})",
+                    f64::from_bits(shared.rope_key.0),
+                    shared.rope_key.1,
+                    shared.rope_key.2,
+                    self.theta,
+                    self.axes_dims,
+                    self.scale_rope,
+                ),
+            ));
+        }
+        if shared.img_shapes.as_slice() != img_shapes {
+            return Err(Error::new(
+                Status::InvalidArg,
+                format!(
+                    "QwenEmbedRope::compute_with_shared_img_rope: shared img_shapes {:?} does not match requested {:?}",
+                    shared.img_shapes, img_shapes
+                ),
+            ));
+        }
+        let total_img_tokens: usize = img_shapes
+            .iter()
+            .try_fold(0usize, |acc, &(f, h, w)| {
+                f.checked_mul(h)
+                    .and_then(|fh| fh.checked_mul(w))
+                    .and_then(|n| acc.checked_add(n))
+            })
+            .ok_or_else(|| Error::from_reason("QwenEmbedRope: image token count overflow"))?;
+        let expected_img_shape = [1, total_img_tokens as i64, 1, self.half_dim as i64];
+        let shared_shape = shared.img_cos.shape()?;
+        if shared_shape.as_ref() != expected_img_shape {
+            return Err(Error::new(
+                Status::InvalidArg,
+                format!(
+                    "QwenEmbedRope::compute_with_shared_img_rope: shared img_cos shape {:?} does not match expected {:?}",
+                    shared_shape.as_ref(),
+                    expected_img_shape
+                ),
+            ));
+        }
+
+        let (txt_cos, txt_sin, txt_cos_5d, txt_sin_5d) =
+            self.compute_txt_tables(img_shapes, txt_seq_len)?;
 
         Ok(QwenRopeEmbeddings {
-            img_cos,
-            img_sin,
+            img_cos: shared.img_cos.clone(),
+            img_sin: shared.img_sin.clone(),
             txt_cos,
             txt_sin,
-            img_cos_5d,
-            img_sin_5d,
+            img_cos_5d: shared.img_cos_5d.clone(),
+            img_sin_5d: shared.img_sin_5d.clone(),
             txt_cos_5d,
             txt_sin_5d,
+            img_shapes: shared.img_shapes.clone(),
+            rope_key: shared.rope_key,
         })
     }
 }
@@ -463,5 +557,76 @@ mod tests {
             assert!((txt_cos[64 + axis_off] - 2.0_f64.cos() as f32).abs() < 1e-6);
             assert!((txt_sin[64 + axis_off] - 2.0_f64.sin() as f32).abs() < 1e-6);
         }
+    }
+
+    #[test]
+    fn test_compute_with_shared_img_rope_matches_forward() {
+        let rope = QwenEmbedRope::new(10000.0, [16, 56, 56], true);
+        let shapes = [(1, 4, 6), (1, 2, 4)];
+        let pos_emb = rope.forward(&shapes, 12).unwrap();
+        let neg_shared = rope
+            .compute_with_shared_img_rope(&pos_emb, &shapes, 3)
+            .unwrap();
+        let neg_full = rope.forward(&shapes, 3).unwrap();
+
+        assert_eq!(
+            neg_shared.img_cos.to_float32_vec().unwrap(),
+            neg_full.img_cos.to_float32_vec().unwrap()
+        );
+        assert_eq!(
+            neg_shared.img_sin.to_float32_vec().unwrap(),
+            neg_full.img_sin.to_float32_vec().unwrap()
+        );
+        assert_eq!(
+            neg_shared.txt_cos.to_float32_vec().unwrap(),
+            neg_full.txt_cos.to_float32_vec().unwrap()
+        );
+        assert_eq!(
+            neg_shared.txt_sin.to_float32_vec().unwrap(),
+            neg_full.txt_sin.to_float32_vec().unwrap()
+        );
+        assert_eq!(
+            neg_shared.txt_cos_5d.shape().unwrap().as_ref(),
+            &[1, 3, 1, 64, 1]
+        );
+        assert_eq!(
+            neg_shared.txt_sin_5d.shape().unwrap().as_ref(),
+            &[1, 3, 1, 64, 1]
+        );
+
+        // Mismatched image token count must be rejected.
+        assert!(
+            rope.compute_with_shared_img_rope(&pos_emb, &[(1, 2, 2)], 3)
+                .is_err()
+        );
+        // Equal token count (4*6 + 2*4 = 32) with different grid geometry or order must be rejected.
+        let single_grid = rope.forward(&[(1, 4, 6)], 4).unwrap();
+        assert!(
+            rope.compute_with_shared_img_rope(&single_grid, &[(1, 2, 12)], 4)
+                .is_err()
+        );
+        assert!(
+            rope.compute_with_shared_img_rope(&pos_emb, &[(1, 2, 4), (1, 4, 6)], 3)
+                .is_err()
+        );
+        // Mismatched RoPE config (`theta`, `axes_dims`, or `scale_rope`) must be rejected.
+        let other_theta = QwenEmbedRope::new(5000.0, [16, 56, 56], true);
+        assert!(
+            other_theta
+                .compute_with_shared_img_rope(&pos_emb, &shapes, 3)
+                .is_err()
+        );
+        let unscaled = QwenEmbedRope::new(10000.0, [16, 56, 56], false);
+        assert!(
+            unscaled
+                .compute_with_shared_img_rope(&pos_emb, &shapes, 3)
+                .is_err()
+        );
+        let other_axes = QwenEmbedRope::new(10000.0, [32, 48, 48], true);
+        assert!(
+            other_axes
+                .compute_with_shared_img_rope(&pos_emb, &shapes, 3)
+                .is_err()
+        );
     }
 }

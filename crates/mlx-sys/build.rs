@@ -391,8 +391,8 @@ fn compile_paged_attn_metallib(
         ],
     });
     // Standalone Metal 4 Tiled64 prefill GEMM kernels (zero MLX headers):
-    // plain BF16 stores (-O3), BF16 residual/SwiGLU epilogues (-O3 -fno-fast-math),
-    // and INT8-activation quantizer + GEMM (-O3).
+    // plain BF16 stores (-O3), BF16 residual/SwiGLU/bias/GELU epilogues (-O3
+    // with per-helper fp pragmas), and INT8-activation quantizer + GEMM (-O3).
     jobs.push(AirJob {
         src: bridge_dir.join("kquant").join("kquant_prefill_nax.metal"),
         air: out_dir.join("kquant_prefill_nax.air"),
@@ -412,7 +412,6 @@ fn compile_paged_attn_metallib(
             "metal".to_string(),
             "-std=metal4.0".to_string(),
             "-O3".to_string(),
-            "-fno-fast-math".to_string(),
             "-DKQUANT_PREFILL_EPILOGUES=1".to_string(),
             min_os.clone(),
         ],
@@ -449,6 +448,9 @@ fn compile_paged_attn_metallib(
         "qwen4/qwen4_dense_int8_nax.metal",
         "qwen4/qwen4_tiled64_linear.metal",
         "qwen4/qwen4_moe_prefill.metal",
+        "qwen_image/qwen_image_nax.metal",
+        "qwen_image/qwen_image_sdpa_nax.metal",
+        "qwen_image/qwen_image_vae_nax.metal",
     ] {
         jobs.push(AirJob {
             src: bridge_dir.join(file),
@@ -484,6 +486,7 @@ fn compile_paged_attn_metallib(
         "qwen4/qwen4_gdn_prefill.metal",
         "cohere_asr/cohere_asr_ops.metal",
         "cohere_asr/cohere_asr_decode.metal",
+        "qwen_image/qwen_image_ops.metal",
     ] {
         let args = vec![
             "-x".to_string(),

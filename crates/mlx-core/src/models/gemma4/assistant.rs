@@ -641,7 +641,7 @@ impl AssistantDraftModel {
                 // draft projection is Standard); collecting nothing here
                 // means a future quantized draft FAILS the byte-coverage
                 // test loudly instead of silently under-materializing.
-                LinearProj::Quantized(_) => {}
+                LinearProj::Quantized(_) | LinearProj::SplashTiled64Q8(_) => {}
             }
         }
         let mut out = Vec::with_capacity(4 + 11 * self.layers.len());

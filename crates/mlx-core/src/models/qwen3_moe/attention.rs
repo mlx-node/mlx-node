@@ -97,7 +97,7 @@ fn kquant_tile_aligned(proj: &LinearProj, widths: &[i64]) -> bool {
         LinearProj::Quantized(ql) => {
             !ql.is_kquant_tiled() || widths.iter().all(|w| w % KQUANT_TILE_ROWS == 0)
         }
-        LinearProj::Standard(_) => true,
+        LinearProj::Standard(_) | LinearProj::SplashTiled64Q8(_) => true,
     }
 }
 

@@ -571,6 +571,11 @@ impl Inkling2Attention {
                         self.fused_qrg =
                             Some(LinearProj::Quantized(fused_ql.slice_rows(0, qrg_dim)?));
                     }
+                    LinearProj::SplashTiled64Q8(_) => {
+                        return Err(Error::from_reason(
+                            "inkling2 attention: cannot slice SplashTiled64Q8 fused qrgkv",
+                        ));
+                    }
                 }
                 self.fused_qrgkv = Some(qrgkv);
                 return Ok(());
@@ -603,6 +608,11 @@ impl Inkling2Attention {
                             self.sink_proj =
                                 LinearProj::Quantized(fused_ql.slice_rows(o3, o3 + s_dim)?);
                         }
+                    }
+                    LinearProj::SplashTiled64Q8(_) => {
+                        return Err(Error::from_reason(
+                            "inkling2 attention: cannot slice SplashTiled64Q8 fused qrg",
+                        ));
                     }
                 }
                 self.fused_qrg = Some(qrg_base);
@@ -1196,6 +1206,9 @@ impl Inkling2Attention {
                     )?))
                 }
                 LinearProj::Quantized(ql) => Ok(LinearProj::Quantized(ql.slice_rows(start, end)?)),
+                LinearProj::SplashTiled64Q8(_) => Err(Error::from_reason(
+                    "inkling2 attention: cannot slice SplashTiled64Q8 projection",
+                )),
             }
         };
 
@@ -1324,6 +1337,13 @@ pub fn push_linear_proj_arrays(proj: &LinearProj, out: &mut Vec<MxArray>) {
             out.push(ql.get_weight().clone());
             out.push(ql.get_scales().clone());
             if let Some(b) = ql.get_biases() {
+                out.push(b.clone());
+            }
+        }
+        LinearProj::SplashTiled64Q8(sq8) => {
+            out.push(sq8.plane0().clone());
+            out.push(sq8.meta().clone());
+            if let Some(b) = sq8.bias() {
                 out.push(b.clone());
             }
         }

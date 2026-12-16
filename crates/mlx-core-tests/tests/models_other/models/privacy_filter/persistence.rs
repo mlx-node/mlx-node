@@ -148,7 +148,9 @@ mod tests {
                 let shape: Vec<i64> = ql.get_weight().shape().unwrap().to_vec();
                 assert_eq!(shape, vec![896, 160]);
             }
-            LinearProj::Standard(_) => panic!("expected mxfp8 q_proj to be quantized"),
+            LinearProj::Standard(_) | LinearProj::SplashTiled64Q8(_) => {
+                panic!("expected mxfp8 q_proj to be quantized")
+            }
         }
 
         // Router stays bf16 in fp-mode checkpoints.

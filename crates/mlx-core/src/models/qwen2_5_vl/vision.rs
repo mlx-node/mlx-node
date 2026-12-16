@@ -99,14 +99,16 @@ impl Qwen2_5VlVisionAttention {
         }
     }
 
-    fn try_fused_qkv_rope_split_cuda(
+    fn try_fused_qkv_rope_split(
         &self,
         qkv: &MxArray,
         cos: &MxArray,
         sin: &MxArray,
         batch_segments: i64,
     ) -> Option<(MxArray, MxArray, MxArray)> {
-        if !crate::accelerator::cuda_ops_available()
+        let use_cuda = crate::accelerator::cuda_ops_available();
+        let use_metal = !use_cuda && crate::accelerator::metal_ops_available();
+        if (!use_cuda && !use_metal)
             || self.head_dim == 0
             || !self.head_dim.is_multiple_of(2)
             || batch_segments < 1
@@ -121,17 +123,31 @@ impl Qwen2_5VlVisionAttention {
         let mut out_v = std::ptr::null_mut();
         // SAFETY: all input handles are valid live MxArray pointers and output slots are writable.
         let ok = unsafe {
-            sys::mlx_vision_qkv_rope_split_cuda(
-                qkv.as_raw_ptr().cast_const(),
-                cos.as_raw_ptr().cast_const(),
-                sin.as_raw_ptr().cast_const(),
-                num_heads,
-                head_dim,
-                batch_segments_i32,
-                &mut out_q,
-                &mut out_k,
-                &mut out_v,
-            )
+            if use_cuda {
+                sys::mlx_vision_qkv_rope_split_cuda(
+                    qkv.as_raw_ptr().cast_const(),
+                    cos.as_raw_ptr().cast_const(),
+                    sin.as_raw_ptr().cast_const(),
+                    num_heads,
+                    head_dim,
+                    batch_segments_i32,
+                    &mut out_q,
+                    &mut out_k,
+                    &mut out_v,
+                )
+            } else {
+                sys::mlx_qwen_image_vision_qkv_rope_split(
+                    qkv.as_raw_ptr().cast_const(),
+                    cos.as_raw_ptr().cast_const(),
+                    sin.as_raw_ptr().cast_const(),
+                    num_heads,
+                    head_dim,
+                    batch_segments_i32,
+                    &mut out_q,
+                    &mut out_k,
+                    &mut out_v,
+                )
+            }
         };
         if !ok || out_q.is_null() || out_k.is_null() || out_v.is_null() {
             if !out_q.is_null() {
@@ -145,15 +161,15 @@ impl Qwen2_5VlVisionAttention {
             }
             return None;
         }
-        let q = MxArray::from_handle(out_q, "vision_qkv_rope_split_cuda:q").ok()?;
-        let k = MxArray::from_handle(out_k, "vision_qkv_rope_split_cuda:k").ok()?;
-        let v = MxArray::from_handle(out_v, "vision_qkv_rope_split_cuda:v").ok()?;
+        let q = MxArray::from_handle(out_q, "vision_qkv_rope_split:q").ok()?;
+        let k = MxArray::from_handle(out_k, "vision_qkv_rope_split:k").ok()?;
+        let v = MxArray::from_handle(out_v, "vision_qkv_rope_split:v").ok()?;
         Some((q, k, v))
     }
 
     /// Forward pass over `[seq_len, hidden_size]` with precomputed FP32 vision RoPE
     /// `(cos, sin)` of shape either `[seq_len, head_dim / 2]` (untiled half-dim for
-    /// the fused CUDA kernel) or `[seq_len, 1, head_dim]` (tiled), and segment
+    /// fused CUDA/Metal kernels) or `[seq_len, 1, head_dim]` (tiled), and segment
     /// boundaries `cu_seqlens`.
     pub fn forward(
         &self,
@@ -171,7 +187,7 @@ impl Qwen2_5VlVisionAttention {
         let single_full_span =
             buckets.len() == 1 && buckets[0].start == 0 && buckets[0].end == seq_len;
 
-        // Compute fused QKV once if available; attempt CUDA fused QKV+RoPE+split+transpose
+        // Compute fused QKV once if available; attempt CUDA/Metal fused QKV+RoPE+split+transpose
         // per equal-length bucket before falling back to the portable MLX path.
         let fused_qkv = match &self.qkv {
             VisionQkvProj::Fused(qkv) => Some(qkv.forward(hidden_states)?),
@@ -179,12 +195,20 @@ impl Qwen2_5VlVisionAttention {
         };
 
         let cos_ndim = cos.ndim()?;
+        let use_cuda = crate::accelerator::cuda_ops_available();
+        let use_metal = !use_cuda && crate::accelerator::metal_ops_available();
         if let Some(ref combined) = fused_qkv
-            && crate::accelerator::cuda_ops_available()
+            && (use_cuda || use_metal)
             && self.head_dim > 0
             && self.head_dim.is_multiple_of(2)
         {
-            let owned_half = if cos_ndim == 3
+            // Preserve existing CUDA half-slicing for 3D `[S, 1, D]` tables.
+            // On Metal, only use the half-width fused kernel when the caller passes explicit
+            // 2D `[S, D/2]` tables (as `Qwen2_5VlVisionModel::forward` does); full-width 3D
+            // `[S, 1, D]` tables fall through to the portable path so independent phases in
+            // the upper half `D/2..D` are preserved exactly.
+            let owned_half = if use_cuda
+                && cos_ndim == 3
                 && sin.ndim()? == 3
                 && cos.shape_at(1)? == 1
                 && sin.shape_at(1)? == 1
@@ -207,7 +231,7 @@ impl Qwen2_5VlVisionAttention {
             if let Some((cos_h, sin_h)) = half_pair {
                 if single_full_span {
                     if let Some((q, k, v)) =
-                        self.try_fused_qkv_rope_split_cuda(combined, cos_h, sin_h, buckets[0].count)
+                        self.try_fused_qkv_rope_split(combined, cos_h, sin_h, buckets[0].count)
                     {
                         let attended = scaled_dot_product_attention(&q, &k, &v, self.scale, None)?;
                         let attn_out = attended
@@ -217,15 +241,15 @@ impl Qwen2_5VlVisionAttention {
                     }
                 } else {
                     let mut bucket_outs = Vec::with_capacity(buckets.len());
-                    let mut all_cuda_ok = true;
+                    let mut all_fused_ok = true;
                     for b in &buckets {
                         let qkv_b = combined.slice_axis(0, b.start, b.end)?;
                         let cos_b = cos_h.slice_axis(0, b.start, b.end)?;
                         let sin_b = sin_h.slice_axis(0, b.start, b.end)?;
                         let Some((q_b, k_b, v_b)) =
-                            self.try_fused_qkv_rope_split_cuda(&qkv_b, &cos_b, &sin_b, b.count)
+                            self.try_fused_qkv_rope_split(&qkv_b, &cos_b, &sin_b, b.count)
                         else {
-                            all_cuda_ok = false;
+                            all_fused_ok = false;
                             break;
                         };
                         let seg_out =
@@ -235,7 +259,7 @@ impl Qwen2_5VlVisionAttention {
                             .reshape(&[b.count * b.seg_len, hidden_size])?;
                         bucket_outs.push(seg_out);
                     }
-                    if all_cuda_ok {
+                    if all_fused_ok {
                         let attn_out = if bucket_outs.len() == 1 {
                             bucket_outs.remove(0)
                         } else {
@@ -248,7 +272,7 @@ impl Qwen2_5VlVisionAttention {
             }
         }
 
-        // Portable MLX path (Metal / CPU / Split QKV / CUDA fallback).
+        // Portable MLX path (CPU / Split QKV / fused kernel fallback).
         let (q, k, v) = match (&self.qkv, fused_qkv) {
             (VisionQkvProj::Split { q, k, v }, _) => {
                 let q = q
@@ -729,16 +753,17 @@ impl Qwen2_5VlVisionModel {
             .take(&win_idx_arr, 0)?
             .reshape(&[seq_len, rotary_dim])?;
 
-        // Precompute FP32 (cos, sin): untiled `[seq_len, head_dim / 2]` when CUDA fused
-        // QKV+RoPE can run across all blocks, else tiled `[seq_len, 1, head_dim]`.
-        let use_cuda_half_rope = crate::accelerator::cuda_ops_available()
+        // Precompute FP32 (cos, sin): untiled `[seq_len, head_dim / 2]` when CUDA or Metal
+        // fused QKV+RoPE can run across all blocks, else tiled `[seq_len, 1, head_dim]`.
+        let use_fused_half_rope = (crate::accelerator::cuda_ops_available()
+            || crate::accelerator::metal_ops_available())
             && self.config.head_dim() > 0
             && self.config.head_dim().is_multiple_of(2)
             && self
                 .blocks
                 .iter()
                 .all(|b| matches!(b.attn.qkv, VisionQkvProj::Fused(_)));
-        let (cos, sin) = if use_cuda_half_rope {
+        let (cos, sin) = if use_fused_half_rope {
             precompute_rotary_cos_sin_half(&rotary_pos_emb)?
         } else {
             precompute_rotary_cos_sin(&rotary_pos_emb)?
@@ -917,5 +942,202 @@ mod tests {
                 seg_len: 64,
             }]
         );
+    }
+
+    #[test]
+    fn test_vision_attention_full_width_non_mirrored_rope_preserves_both_halves() {
+        use crate::vision::rope_vision::rotate_half;
+
+        if crate::accelerator::cuda_ops_available() {
+            return;
+        }
+
+        let num_heads = 2usize;
+        let head_dim = 8usize;
+        let half_dim = head_dim / 2;
+        let hidden = (num_heads * head_dim) as i64;
+        let seq_len = 6i64;
+        let cu_seqlens = [0i64, 4, 6];
+
+        let make_mat = |rows: i64, cols: i64, seed: f32, dtype: DType| {
+            let vals: Vec<f32> = (0..(rows * cols) as usize)
+                .map(|i| ((i as f32 * 0.071 + seed).sin()) * 0.45)
+                .collect();
+            let arr = MxArray::from_float32(&vals, &[rows, cols]).unwrap();
+            if dtype == DType::Float32 {
+                arr
+            } else {
+                arr.astype(dtype).unwrap()
+            }
+        };
+        let make_bias = |rows: i64, seed: f32, dtype: DType| {
+            let vals: Vec<f32> = (0..rows as usize)
+                .map(|i| ((i as f32 * 0.19 + seed).cos()) * 0.05)
+                .collect();
+            let arr = MxArray::from_float32(&vals, &[rows]).unwrap();
+            if dtype == DType::Float32 {
+                arr
+            } else {
+                arr.astype(dtype).unwrap()
+            }
+        };
+        let max_abs_diff = |a: &MxArray, b: &MxArray| -> f32 {
+            let va = a.astype(DType::Float32).unwrap().to_float32_vec().unwrap();
+            let vb = b.astype(DType::Float32).unwrap().to_float32_vec().unwrap();
+            assert_eq!(va.len(), vb.len());
+            va.iter()
+                .zip(vb.iter())
+                .map(|(x, y)| {
+                    assert!(x.is_finite() && y.is_finite(), "non-finite: {x} vs {y}");
+                    (x - y).abs()
+                })
+                .fold(0.0_f32, f32::max)
+        };
+
+        // Construct an explicitly non-mirrored 3D `[S, 1, D]` RoPE table where the upper half
+        // `D/2..D` carries independent phases from the lower half `0..D/2`.
+        let mut cos_vals = vec![0.0_f32; seq_len as usize * head_dim];
+        let mut sin_vals = vec![0.0_f32; seq_len as usize * head_dim];
+        for s in 0..seq_len as usize {
+            let row = s * head_dim;
+            for d in 0..half_dim {
+                let angle_lo = ((s * 3 + d + 1) as f32) * 0.23 + 0.15;
+                let angle_hi = ((s * 5 + d + 2) as f32) * 0.41 + 1.35;
+                cos_vals[row + d] = angle_lo.cos();
+                sin_vals[row + d] = angle_lo.sin();
+                cos_vals[row + half_dim + d] = angle_hi.cos();
+                sin_vals[row + half_dim + d] = angle_hi.sin();
+            }
+        }
+        assert!(
+            (cos_vals[0] - cos_vals[half_dim]).abs() > 0.2
+                && (sin_vals[0] - sin_vals[half_dim]).abs() > 0.2,
+            "test table must have distinct lower and upper halves"
+        );
+        let cos_3d = MxArray::from_float32(&cos_vals, &[seq_len, 1, head_dim as i64]).unwrap();
+        let sin_3d = MxArray::from_float32(&sin_vals, &[seq_len, 1, head_dim as i64]).unwrap();
+        let cos_half_2d = cos_3d
+            .slice_axis(2, 0, half_dim as i64)
+            .unwrap()
+            .squeeze(Some(&[1]))
+            .unwrap();
+        let sin_half_2d = sin_3d
+            .slice_axis(2, 0, half_dim as i64)
+            .unwrap()
+            .squeeze(Some(&[1]))
+            .unwrap();
+
+        for dtype in [DType::Float32, DType::BFloat16] {
+            let tol = if dtype == DType::Float32 { 1e-5 } else { 2e-3 };
+            let wq = make_mat(hidden, hidden, 0.1, dtype);
+            let wk = make_mat(hidden, hidden, 0.2, dtype);
+            let wv = make_mat(hidden, hidden, 0.3, dtype);
+            let bq = make_bias(hidden, 0.4, dtype);
+            let bk = make_bias(hidden, 0.5, dtype);
+            let bv = make_bias(hidden, 0.6, dtype);
+            let wp = make_mat(hidden, hidden, 0.7, dtype);
+            let bp = make_bias(hidden, 0.8, dtype);
+
+            let wqkv = MxArray::concatenate_many(vec![&wq, &wk, &wv], Some(0)).unwrap();
+            let bqkv = MxArray::concatenate_many(vec![&bq, &bk, &bv], Some(0)).unwrap();
+            let qkv_lin = Linear::from_weights(&wqkv, Some(&bqkv)).unwrap();
+            let proj_lin = Linear::from_weights(&wp, Some(&bp)).unwrap();
+
+            let x_vals: Vec<f32> = (0..(seq_len * hidden) as usize)
+                .map(|i| (i as f32 * 0.29 + 0.3).sin())
+                .collect();
+            let mut x = MxArray::from_float32(&x_vals, &[seq_len, hidden]).unwrap();
+            if dtype != DType::Float32 {
+                x = x.astype(dtype).unwrap();
+            }
+
+            // Explicit portable `q * cos + rotate_half(q) * sin` reference on the same fused QKV.
+            let combined = qkv_lin.forward(&x).unwrap();
+            let parts = combined.split_sections(&[hidden, 2 * hidden], -1).unwrap();
+            let q_raw = parts[0]
+                .reshape(&[seq_len, num_heads as i64, head_dim as i64])
+                .unwrap();
+            let k_raw = parts[1]
+                .reshape(&[seq_len, num_heads as i64, head_dim as i64])
+                .unwrap();
+            let v_raw = parts[2]
+                .reshape(&[seq_len, num_heads as i64, head_dim as i64])
+                .unwrap();
+            let q_ref = q_raw
+                .mul(&cos_3d)
+                .unwrap()
+                .add(&rotate_half(&q_raw).unwrap().mul(&sin_3d).unwrap())
+                .unwrap()
+                .astype(dtype)
+                .unwrap();
+            let k_ref = k_raw
+                .mul(&cos_3d)
+                .unwrap()
+                .add(&rotate_half(&k_raw).unwrap().mul(&sin_3d).unwrap())
+                .unwrap()
+                .astype(dtype)
+                .unwrap();
+
+            let scale = 1.0 / (head_dim as f64).sqrt();
+            let mut seg_outs = Vec::new();
+            for win in cu_seqlens.windows(2) {
+                let (s0, s1) = (win[0], win[1]);
+                let q_s = q_ref
+                    .slice_axis(0, s0, s1)
+                    .unwrap()
+                    .reshape(&[1, s1 - s0, num_heads as i64, head_dim as i64])
+                    .unwrap()
+                    .transpose(Some(&[0, 2, 1, 3]))
+                    .unwrap();
+                let k_s = k_ref
+                    .slice_axis(0, s0, s1)
+                    .unwrap()
+                    .reshape(&[1, s1 - s0, num_heads as i64, head_dim as i64])
+                    .unwrap()
+                    .transpose(Some(&[0, 2, 1, 3]))
+                    .unwrap();
+                let v_s = v_raw
+                    .slice_axis(0, s0, s1)
+                    .unwrap()
+                    .reshape(&[1, s1 - s0, num_heads as i64, head_dim as i64])
+                    .unwrap()
+                    .transpose(Some(&[0, 2, 1, 3]))
+                    .unwrap();
+                let att = scaled_dot_product_attention(&q_s, &k_s, &v_s, scale, None)
+                    .unwrap()
+                    .transpose(Some(&[0, 2, 1, 3]))
+                    .unwrap()
+                    .reshape(&[s1 - s0, hidden])
+                    .unwrap();
+                seg_outs.push(att);
+            }
+            let att_ref = MxArray::concatenate_many(seg_outs.iter().collect(), Some(0)).unwrap();
+            let expected = proj_lin.forward(&att_ref).unwrap();
+
+            let attn_fused = Qwen2_5VlVisionAttention::new(
+                VisionQkvProj::Fused(qkv_lin),
+                proj_lin,
+                num_heads,
+                head_dim,
+            );
+            let got = attn_fused
+                .forward(&x, &cu_seqlens, &cos_3d, &sin_3d)
+                .unwrap();
+            let half_mirrored = attn_fused
+                .forward(&x, &cu_seqlens, &cos_half_2d, &sin_half_2d)
+                .unwrap();
+
+            assert_eq!(got.dtype().unwrap(), dtype);
+            let diff_ref = max_abs_diff(&got, &expected);
+            let diff_mirrored = max_abs_diff(&got, &half_mirrored);
+            assert!(
+                diff_ref <= tol,
+                "full-width non-mirrored vision RoPE mismatch (dtype={dtype:?}): diff={diff_ref} > {tol}"
+            );
+            assert!(
+                diff_mirrored > 1e-2,
+                "full-width non-mirrored vision RoPE must differ from half-mirrored output (dtype={dtype:?}): diff_mirrored={diff_mirrored}"
+            );
+        }
     }
 }
