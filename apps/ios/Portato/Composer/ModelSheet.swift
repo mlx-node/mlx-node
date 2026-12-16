@@ -82,7 +82,7 @@ extension View {
   }
 }
 
-/// The host's models by family, and the thinking level of the picked one.
+/// The host's models, the builds of the one that was tapped, and the thinking level of the picked one.
 struct ModelSheet: View {
   let pick: ModelPick
   let state: HostState?
@@ -94,61 +94,55 @@ struct ModelSheet: View {
   let pickModel: (String) async -> String?
   let pickThinking: (ThinkingLevel) async -> String?
   @Environment(\.dismiss) private var dismiss
+  @State private var path: [Page] = []
   @State private var query = ""
+  @State private var moreQuery = ""
+
+  private enum Page: Hashable {
+    case builds(String)
+    case more
+  }
 
   private var model: Choice<String> { pick.model }
   private var level: Choice<ThinkingLevel> { pick.level }
   private var shownId: String? { model.value ?? modelId }
   private var current: ChatModel? { state?.model(shownId) }
 
-  private var groups: [(base: String, models: [ChatModel])] {
-    let words = query.trimmingCharacters(in: .whitespaces)
-    let models = (state?.models ?? []).filter { words.isEmpty || $0.id.localizedStandardContains(words) }
-    var order: [String] = []
-    for model in models.filter(\.isRecommended) + models where !order.contains(model.base) { order.append(model.base) }
-    return order.map { base in (base, models.filter { $0.base == base }) }
-  }
-
   var body: some View {
-    NavigationStack {
-      ScrollView {
-        LazyVStack(alignment: .leading, spacing: 20) {
-          // Also for a model without levels: the rows must not move under the finger.
-          if let current, state?.models.contains(where: { !$0.thinkingLevels.isEmpty }) == true {
-            level(current)
-          }
-          if let off { ProblemLine(text: off, tone: .neutral) }
-          ForEach(groups, id: \.base) { group in
-            VStack(alignment: .leading, spacing: 8) {
-              HStack(spacing: 8) {
-                ModelMark(group.models.first?.id ?? group.base)
-                GroupLabel(title: PlainText.oneLine(group.base))
-              }
-              VStack(spacing: 0) {
-                ForEach(group.models) { model in
-                  if model.id != group.models.first?.id { Divider().overlay(Theme.border) }
-                  row(model)
-                }
-              }
-              .card()
-            }
-          }
-          if groups.isEmpty {
-            Text(
-              query.isEmpty
-                ? "No models yet. Download one on your computer to start." : "No model matches “\(query)”."
-            )
-            .font(.ui(.subheadline)).foregroundStyle(Theme.secondary)
-          }
+    let families = state?.families ?? []
+    let recommended = families.filter(\.isRecommended)
+    let more = recommended.isEmpty ? [] : families.filter { !$0.isRecommended }
+    NavigationStack(path: $path) {
+      page("Model") {
+        // Also for a model without levels: the rows must not move under the finger.
+        if let current, state?.models.contains(where: { !$0.thinkingLevels.isEmpty }) == true {
+          level(current)
         }
-        .padding(20)
+        if let off { ProblemLine(text: off, tone: .neutral) }
+        if !query.isEmpty {
+          found(families, query)
+        } else if families.isEmpty {
+          Text("No models yet. Download one on your computer to start.")
+            .font(.ui(.subheadline)).foregroundStyle(Theme.secondary)
+        } else {
+          list(recommended.isEmpty ? families : recommended, title: recommended.isEmpty ? nil : "Recommended")
+          if !more.isEmpty { moreRow(more) }
+        }
       }
-      .background(Theme.surface)
-      .navigationTitle("Model")
-      .navigationBarTitleDisplayMode(.inline)
-      .modifier(SearchWhenLong(query: $query, count: state?.models.count ?? 0))
-      .toolbar {
-        ToolbarItem(placement: .topBarTrailing) { Button("Close", systemImage: "xmark") { dismiss() } }
+      .modifier(SearchWhenLong(query: $query, count: families.count))
+      .navigationDestination(for: Page.self) { step in
+        switch step {
+        case .builds(let base):
+          page(PlainText.oneLine(base)) {
+            if let family = families.first(where: { $0.base == base }) { builds(family) }
+          }
+        case .more:
+          page("More models") {
+            if let off { ProblemLine(text: off, tone: .neutral) }
+            if moreQuery.isEmpty { list(more) } else { found(more, moreQuery) }
+          }
+          .modifier(SearchWhenLong(query: $moreQuery, count: more.count))
+        }
       }
     }
     .foregroundStyle(Theme.foreground)
@@ -157,7 +151,27 @@ struct ModelSheet: View {
     .sensoryFeedback(.selection, trigger: shownId)
     .sensoryFeedback(.selection, trigger: level.value ?? thinking)
     .sensoryFeedback(.error, trigger: model.failures + level.failures)
+    #if DEBUG
+      .onAppear {
+        if Demo.screen == "work-model-builds" { path = [.builds("Qwen4-35B-A3B")] }
+        if Demo.screen == "work-model-more" { path = [.more] }
+      }
+    #endif
   }
+
+  private func page(_ title: String, @ViewBuilder content: () -> some View) -> some View {
+    ScrollView {
+      LazyVStack(alignment: .leading, spacing: 20, content: content).padding(20)
+    }
+    .background(Theme.surface)
+    .navigationTitle(title)
+    .navigationBarTitleDisplayMode(.inline)
+    .toolbar {
+      ToolbarItem(placement: .topBarTrailing) { Button("Close", systemImage: "xmark") { dismiss() } }
+    }
+  }
+
+  // MARK: Thinking
 
   private func level(_ model: ChatModel) -> some View {
     let levels = model.thinkingLevels
@@ -186,39 +200,153 @@ struct ModelSheet: View {
     }
   }
 
-  private func row(_ model: ChatModel) -> some View {
-    let isPicked = model.id == shownId
+  // MARK: Models
+
+  @ViewBuilder
+  private func found(_ families: [ModelFamily], _ query: String) -> some View {
+    let words = query.trimmingCharacters(in: .whitespaces)
+    let shown = families.filter { family in
+      words.isEmpty || family.builds.contains { $0.id.localizedStandardContains(words) }
+        || family.base.localizedStandardContains(words)
+    }
+    if shown.isEmpty {
+      Text("No model matches “\(query)”.").font(.ui(.subheadline)).foregroundStyle(Theme.secondary)
+    } else {
+      list(shown)
+    }
+  }
+
+  private func list(_ families: [ModelFamily], title: String? = nil) -> some View {
+    VStack(alignment: .leading, spacing: 8) {
+      if let title { GroupLabel(title: title) }
+      LazyVStack(spacing: 0) {
+        ForEach(families) { family in
+          if family.id != families.first?.id { Divider().overlay(Theme.border) }
+          row(family)
+        }
+      }
+      .card()
+    }
+  }
+
+  /// A model with one build is picked here. One with more opens its builds.
+  private func row(_ family: ModelFamily) -> some View {
+    let isPicked = current?.base == family.base
+    let only = family.builds.count == 1 ? family.builds.first : nil
+    let isInMemory = family.builds.contains { state?.resident.contains($0.id) == true }
     return Button {
-      if !isPicked { self.model.pick(model.id, send: pickModel) }
+      if let only { choose(only) } else { path.append(.builds(family.base)) }
     } label: {
       HStack(spacing: 12) {
+        ModelMark(family.base, side: 22)
         VStack(alignment: .leading, spacing: 3) {
-          TaggedTitle(
-            title: model.variant.isEmpty ? model.base : model.variant, tag: model.isRecommended ? "Recommended" : nil
-          )
-          .font(.ui(.body))
-          Text(facts(model)).font(.ui(.footnote)).foregroundStyle(Theme.secondary)
-          if state?.resident.contains(model.id) == true {
-            StateBadge(text: "In memory", tone: .success)
-          }
-          if let problem = self.model.problem, problem.value == model.id {
+          Text(PlainText.oneLine(family.base)).font(.ui(.body))
+          Text(facts(family, picked: isPicked ? current : nil)).font(.ui(.footnote)).foregroundStyle(Theme.secondary)
+          if isInMemory { StateBadge(text: "In memory", tone: .success) }
+          if let problem = model.problem, family.builds.contains(where: { $0.id == problem.value }) {
             ProblemLine(text: problem.text)
           }
         }
         Spacer(minLength: 0)
-        if isPicked {
-          if self.model.isSlow { ProgressView().controlSize(.small) }
-          Image(systemName: "checkmark").font(.ui(.body, .medium))
-        }
+        if isPicked { check }
+        if only == nil { chevron }
       }
-      .opacity(off == nil || isPicked ? 1 : 0.5)
-      .padding(.horizontal, 16)
-      .padding(.vertical, 12)
-      .contentShape(.rect)
+      .modifier(Row(isDimmed: off != nil && !isPicked))
     }
     .buttonStyle(.plain)
     .disabled(off != nil)
     .accessibilityAddTraits(isPicked ? .isSelected : [])
+  }
+
+  private func moreRow(_ families: [ModelFamily]) -> some View {
+    let picked = families.first { $0.base == current?.base }
+    return Button {
+      path.append(.more)
+    } label: {
+      HStack(spacing: 12) {
+        VStack(alignment: .leading, spacing: 3) {
+          Text("More models").font(.ui(.body))
+          Text(picked.map { PlainText.oneLine($0.base) } ?? "\(families.count) on this computer")
+            .font(.ui(.footnote)).foregroundStyle(Theme.secondary)
+        }
+        Spacer(minLength: 0)
+        if picked != nil { check }
+        chevron
+      }
+      .modifier(Row())
+      .card()
+    }
+    .buttonStyle(.plain)
+  }
+
+  // MARK: Builds
+
+  @ViewBuilder
+  private func builds(_ family: ModelFamily) -> some View {
+    if let about = family.about { Text(about).font(.ui(.subheadline)).foregroundStyle(Theme.secondary) }
+    if let off { ProblemLine(text: off, tone: .neutral) }
+    VStack(spacing: 0) {
+      ForEach(family.builds) { model in
+        if model.id != family.builds.first?.id { Divider().overlay(Theme.border) }
+        row(model)
+      }
+    }
+    .card()
+  }
+
+  private func row(_ model: ChatModel) -> some View {
+    let isPicked = model.id == shownId
+    return Button {
+      choose(model)
+    } label: {
+      HStack(spacing: 12) {
+        VStack(alignment: .leading, spacing: 3) {
+          TaggedTitle(
+            title: model.variant.isEmpty ? model.base : model.variant,
+            tag: model.isRecommendedBuild ? "Recommended" : nil
+          )
+          .font(.ui(.body))
+          Text(facts(model)).font(.ui(.footnote)).foregroundStyle(Theme.secondary)
+          if state?.resident.contains(model.id) == true { StateBadge(text: "In memory", tone: .success) }
+        }
+        Spacer(minLength: 0)
+        if isPicked { check }
+      }
+      .modifier(Row(isDimmed: off != nil && !isPicked))
+    }
+    .buttonStyle(.plain)
+    .disabled(off != nil)
+    .accessibilityAddTraits(isPicked ? .isSelected : [])
+  }
+
+  /// The first page shows the pick, its thinking levels, and a failure.
+  private func choose(_ model: ChatModel) {
+    if model.id != shownId { self.model.pick(model.id, send: pickModel) }
+    path = []
+  }
+
+  // MARK: Words
+
+  @ViewBuilder
+  private var check: some View {
+    if model.isSlow { ProgressView().controlSize(.small) }
+    Image(systemName: "checkmark").font(.ui(.body, .medium))
+  }
+
+  private var chevron: some View {
+    Image(systemName: "chevron.right").font(.ui(.footnote, .medium)).foregroundStyle(Theme.tertiary)
+      .accessibilityHidden(true)
+  }
+
+  /// The build that the row stands for, else how many there are.
+  private func facts(_ family: ModelFamily, picked: ChatModel?) -> String {
+    if family.builds.count == 1, let only = family.builds.first {
+      return [only.variant, facts(only)].filter { !$0.isEmpty }.joined(separator: " · ")
+    }
+    let context = (picked?.contextTokens ?? family.builds.compactMap(\.contextTokens).max())
+      .map { "\(Formats.tokens($0)) context" }
+    let first = picked?.variant ?? "\(family.builds.count) quantizations"
+    return [first, picked?.sizeBytes.map(Formats.bytes), context].compactMap { $0 }.joined(separator: " · ")
   }
 
   private func facts(_ model: ChatModel) -> String {
@@ -226,6 +354,17 @@ struct ModelSheet: View {
       model.sizeBytes.map(Formats.bytes), model.contextTokens.map { "\(Formats.tokens($0)) context" },
       model.takesImages ? "sees images" : nil,
     ].compactMap { $0 }.joined(separator: " · ")
+  }
+
+  private struct Row: ViewModifier {
+    var isDimmed = false
+    func body(content: Content) -> some View {
+      content
+        .opacity(isDimmed ? 0.5 : 1)
+        .padding(.horizontal, 16)
+        .padding(.vertical, 12)
+        .contentShape(.rect)
+    }
   }
 }
 

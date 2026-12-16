@@ -15,7 +15,7 @@
       switch id {
       case "work-rows", "work-diff", "work-output": thread.title = "Move the settings to one file"
       case "work-reading": break
-      case "work-mode", "work-model": thread.isBusy = false
+      case "work-mode", "work-model", "work-model-builds", "work-model-more": thread.isBusy = false
       case "work-queue":
         thread.queue = [
           ["id": "q1", "text": "Then run the tests again", "files": [], "queuedAt": time(9)],

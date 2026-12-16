@@ -12,6 +12,10 @@ public struct ChatModel: Sendable, Equatable, Identifiable {
   public var thinkingLevels: [ThinkingLevel]
   public var defaultThinking: ThinkingLevel?
   public var isRecommended: Bool
+  /// The place of a recommended model in the host's list; the host's first choice is 0.
+  public var recommendedOrder: Int?
+  /// The one build of its model that fits the host best.
+  public var isRecommendedBuild: Bool
   public var about: String?
 
   init?(_ json: JSON) {
@@ -25,8 +29,20 @@ public struct ChatModel: Sendable, Equatable, Identifiable {
     thinkingLevels = json.thinking.levels.array.compactMap { $0.string.flatMap(ThinkingLevel.init) }
     defaultThinking = json.thinking.default.string.flatMap(ThinkingLevel.init)
     isRecommended = json.recommended.bool ?? false
+    recommendedOrder = json.recommendedOrder.int
+    isRecommendedBuild = json.recommendedBuild.bool ?? false
     about = json.description.string
   }
+}
+
+/// One model with its builds.
+public struct ModelFamily: Sendable, Equatable, Identifiable {
+  public var base: String
+  /// The recommended build first, then the smallest.
+  public var builds: [ChatModel]
+  public var id: String { base }
+  public var isRecommended: Bool { builds.contains(where: \.isRecommended) }
+  public var about: String? { builds.lazy.compactMap(\.about).first }
 }
 
 /// What the host's Chat and Work can do now.
@@ -112,6 +128,18 @@ public struct HostState: Sendable, Equatable {
   }
 
   public func model(_ id: String?) -> ChatModel? { models.first { $0.id == id } }
+
+  /// The models with their builds: the recommended ones in the host's order, then the others by name.
+  public var families: [ModelFamily] {
+    let size = { (model: ChatModel) in (model.isRecommendedBuild ? -1 : model.sizeBytes ?? .infinity, model.variant) }
+    let place = { (family: ModelFamily) in
+      family.builds.lazy.compactMap(\.recommendedOrder).min() ?? (family.isRecommended ? .max - 1 : .max)
+    }
+    return Dictionary(grouping: models, by: \.base)
+      .map { ModelFamily(base: $0, builds: $1.sorted { size($0) < size($1) }) }
+      .sorted { (place($0), $0.base.lowercased(), $0.base) < (place($1), $1.base.lowercased(), $1.base) }
+  }
+
   /// The temp folder that Auto covers beside the Work folder `cwd`: none when that folder holds it.
   /// The confirm for Auto must name it, and `ThreadStore.setPermissionMode` must send it.
   public func tempFolder(for cwd: String?) -> String? {

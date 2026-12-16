@@ -87,7 +87,7 @@ struct ConversationBar: View {
     }
     #if DEBUG
       .onAppear {
-        if Demo.screen == "work-model" { isModelOpen = true }
+        if Demo.screen.hasPrefix("work-model") { isModelOpen = true }
         isModeOpen = Demo.screen == "work-mode"
       }
     #endif
