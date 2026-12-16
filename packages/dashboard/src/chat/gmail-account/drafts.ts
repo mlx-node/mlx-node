@@ -307,22 +307,30 @@ export class GmailDraftStore {
     });
   }
 
+  /** Every records file that names a call, with its records. */
+  private async naming(call: string): Promise<Map<string, Record<string, GmailDraftRecord>>> {
+    const names = await readdir(this.dir).catch((error: unknown) => {
+      if (missing(error)) return [];
+      throw new DraftsUnreadableError();
+    });
+    const files = new Map<string, Record<string, GmailDraftRecord>>();
+    for (const name of names) {
+      if (!name.endsWith('.json') || name.endsWith('.fork.json')) continue;
+      const path = join(this.dir, name);
+      const text = await this.textOf(path).catch(() => null);
+      if (text?.includes(call) === true) files.set(path, parseDraftsFile(text));
+    }
+    return files;
+  }
+
   /**
    * The record of a call in any file. A call id is a UUID, so it is the record of this draft also where the line is
    * not known any more: an earlier version deleted a fork and did not keep the name of its original.
    */
   find(call: string): Promise<GmailDraftRecord | null> {
     return this.serial(async () => {
-      const names = await readdir(this.dir).catch((error: unknown) => {
-        if (missing(error)) return [];
-        throw new DraftsUnreadableError();
-      });
       const found = noRecords();
-      for (const name of names) {
-        if (!name.endsWith('.json') || name.endsWith('.fork.json')) continue;
-        const text = await this.textOf(join(this.dir, name)).catch(() => null);
-        if (text?.includes(call) === true) merge(found, parseDraftsFile(text));
-      }
+      for (const drafts of (await this.naming(call)).values()) merge(found, drafts);
       return found[call] ?? null;
     });
   }
@@ -344,14 +352,17 @@ export class GmailDraftStore {
     });
   }
 
-  /** Deletes the record of one call (the draft is open again); rejects when a file did not read or was not written. */
+  /**
+   * Deletes the record of one call from every file that holds it, as {@link find} looks for it (the draft is open
+   * again); rejects when a file did not read or was not written.
+   */
   delete(id: string, call: string): Promise<void> {
     return this.serial(async () => {
-      for (const member of (await this.lineOf(id)).line) {
-        const drafts = await this.recordsOf(member);
+      for (const member of (await this.lineOf(id)).line) await this.recordsOf(member);
+      for (const [path, drafts] of await this.naming(call)) {
         if (!(call in drafts)) continue;
         delete drafts[call];
-        await this.write(this.path(member), draftsFileText(drafts));
+        await this.write(path, draftsFileText(drafts));
       }
     });
   }

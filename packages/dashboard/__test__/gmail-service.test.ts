@@ -1150,6 +1150,9 @@ describe('A draft in a conversation and its forks', () => {
   it('a fork whose line an earlier version broke still refuses a draft that has a record anywhere', async () => {
     const h = await line();
     await h.service.send('orig', 'call_1', input);
+    h.google.send = 'lost';
+    expect(await reason(h.service.send('orig', 'call_u', input))).toBe('delivery-unknown');
+    h.google.send = 'ok';
     // The earlier version deleted `copy` and kept no name of its original.
     const parents = new Map<string, string | null>([
       ['orig', null],
@@ -1159,7 +1162,17 @@ describe('A draft in a conversation and its forks', () => {
     expect(await states(h, 'copy2')).toEqual({});
     expect(await reason(h.service.send('copy2', 'call_1', input))).toBe('already-sent');
     expect((await h.service.send('copy2', 'call_2', input)).draft.state).toBe('sent');
-    expect(h.google.delivered).toBe(2);
+
+    // "Not sent" opens it from the broken side too, and then one Send goes.
+    expect(await reason(h.service.markNotSent('copy2', 'call_1'))).toBe('already-sent');
+    expect(await reason(h.service.send('copy2', 'call_u', input))).toBe('delivery-unknown');
+    expect(await reason(h.service.discard('copy2', 'call_u'))).toBe('delivery-unknown');
+    const delivered = h.google.delivered;
+    await h.service.markNotSent('copy2', 'call_u');
+    expect(await states(h, 'orig')).toEqual({ call_1: 'sent' });
+    expect((await h.service.send('copy2', 'call_u', input)).draft.state).toBe('sent');
+    expect(await reason(h.service.send('orig', 'call_u', input))).toBe('already-sent');
+    expect(h.google.delivered).toBe(delivered + 1);
     await h.service.close();
   });
 

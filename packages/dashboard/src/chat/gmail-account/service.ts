@@ -566,10 +566,10 @@ export class GmailService implements GmailSource {
   markNotSent(conversationId: string, callId: string): Promise<GmailDraftReopenReply> {
     return this.track(
       this.holding(conversationId, callId, 'reopen', async () => {
-        const existing = (await this.records(conversationId)).drafts[callId];
+        const existing = await this.recordOf(conversationId, callId);
         if (existing?.state === 'sent') throw sendError('already-sent');
         if (existing?.state === 'discarded') throw sendError('discarded');
-        if (existing !== undefined) {
+        if (existing !== null) {
           await this.drafts.delete(conversationId, callId).catch((error: unknown) => {
             throw draftStoreError(error, () => new ApiError('E_INTERNAL', 'The draft could not be opened again.'));
           });
@@ -631,8 +631,16 @@ export class GmailService implements GmailSource {
     });
   }
 
+  /** The record of one draft, also where an earlier version lost the fork line of the conversation. */
+  private async recordOf(conversationId: string, callId: string): Promise<GmailDraftRecord | null> {
+    await this.records(conversationId);
+    return this.drafts.find(callId).catch((error: unknown) => {
+      throw draftStoreError(error, () => error as Error);
+    });
+  }
+
   private async discardNow(conversationId: string, callId: string): Promise<GmailDraftReply> {
-    const existing = (await this.records(conversationId)).drafts[callId];
+    const existing = await this.recordOf(conversationId, callId);
     if (existing?.state === 'sent') throw sendError('already-sent');
     if (existing?.state === 'unknown') throw sendError('delivery-unknown');
     const draft = { state: 'discarded' as const, at: this.now() };
@@ -650,11 +658,7 @@ export class GmailService implements GmailSource {
    */
   private async sendNow(conversationId: string, callId: string, input: GmailSendInput): Promise<GmailDraftReply> {
     await this.start();
-    const existing =
-      (await this.records(conversationId)).drafts[callId] ??
-      (await this.drafts.find(callId).catch((error: unknown) => {
-        throw draftStoreError(error, () => error as Error);
-      }));
+    const existing = await this.recordOf(conversationId, callId);
     if (existing?.state === 'sent') throw sendError('already-sent');
     if (existing?.state === 'discarded') throw sendError('discarded');
     if (existing?.state === 'unknown') throw sendError('delivery-unknown');
