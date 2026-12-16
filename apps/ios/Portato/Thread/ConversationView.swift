@@ -6,6 +6,7 @@ struct ConversationView: View {
   let session: HostSession
   let id: String
   let mode: ChatMode
+  @Environment(\.horizontalSizeClass) private var width
   @Environment(Navigator.self) private var navigator
   @Environment(\.dynamicTypeSize) private var type
   @State private var context: ThreadContext
@@ -62,7 +63,8 @@ struct ConversationView: View {
       .navigationSubtitle(subtitle)
       .navigationBarTitleDisplayMode(.inline)
       .toolbar {
-        if mode == .work { ToolbarItem(placement: .topBarTrailing) { activity } }
+        // A new button for a new width: an iPhone Duo that unfolds does not draw the old one again.
+        if mode == .work { ToolbarItem(placement: .topBarTrailing) { activity.id(width) } }
         ToolbarItem(placement: .topBarTrailing) { menu }
       }
       .conversationEdit($edit, session: session) { _ in
@@ -255,11 +257,7 @@ struct ConversationView: View {
     } label: {
       Image(systemName: "waveform.path.ecg")
         .overlay(alignment: .topTrailing) {
-          if count > 0 {
-            Text("\(count)").font(.ui(.caption2, .medium)).monospacedDigit().foregroundStyle(Theme.background)
-              .padding(.horizontal, 4).frame(minWidth: 16, minHeight: 16)
-              .background(Theme.accentStrong, in: .capsule).fixedSize().offset(x: 9, y: -8)
-          }
+          if count > 0 { CountBadge(count: count).offset(x: 9, y: -8) }
         }
     }
     .accessibilityLabel("Activity")
@@ -323,5 +321,21 @@ struct ConversationView: View {
       return withNewest ? store.words(of: index) ?? text : text
     }
     return texts.isEmpty ? nil : texts.joined(separator: "\n\n")
+  }
+}
+
+/// A number on a bar button, drawn and not a text: a folded iPhone Duo keeps only buttons without text in its side bar.
+/// A button that gets a text later does not find its new place and covers the page.
+private struct CountBadge: View {
+  let count: Int
+
+  var body: some View {
+    Canvas { context, size in
+      context.fill(Capsule().path(in: CGRect(origin: .zero, size: size)), with: .color(Theme.accentStrong))
+      let number = Text("\(count)").font(.ui(.caption2, .medium)).monospacedDigit().foregroundStyle(Theme.background)
+      context.draw(number, at: CGPoint(x: size.width / 2, y: size.height / 2))
+    }
+    .frame(width: count > 9 ? 22 : 16, height: 16)
+    .dynamicTypeSize(.large)
   }
 }
