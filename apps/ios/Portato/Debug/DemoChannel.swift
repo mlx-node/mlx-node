@@ -251,7 +251,7 @@
         threads[id]?.isBusy = true
         send(id, ["type": "turn", "turn": ["turnId": "t", "phase": "running", "startedAt": DemoData.time(0)]])
         try? await Task.sleep(for: .seconds(1.2))
-        await write(id, "thinking", "The person wants a clear answer. I compare the two ways and give one example.")
+        await write(id, "thinking", DemoData.thought)
         await write(id, "assistant", DemoData.answer)
         guard !Task.isCancelled else { return }
         threads[id]?.isBusy = false

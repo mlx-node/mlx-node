@@ -97,7 +97,7 @@ struct AgentView: View {
     case .live, .ended:
       if let feed, let context = contexts[shown], !feed.entries.isEmpty {
         EndScroll(
-          rows: feed.entries.count,
+          rows: feed.entries.count, isRunning: feed.phase == .live,
           isGrowing: feed.phase == .live && feed.entries.last?.words != nil
         ) {
           prompt(feed)

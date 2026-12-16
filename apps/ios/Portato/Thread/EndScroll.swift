@@ -3,6 +3,7 @@ import SwiftUI
 /// Rows that stay at the end until the person scrolls up.
 struct EndScroll<Content: View>: View {
   let rows: Int
+  let isRunning: Bool
   /// The last row gets more words.
   let isGrowing: Bool
   @ViewBuilder let content: Content
@@ -15,6 +16,10 @@ struct EndScroll<Content: View>: View {
   /// The first layout is done: from here on the page glides to what is new.
   @State private var isSettled = false
   @State private var place: Place?
+  /// The page is at least this tall. A row that gets shorter during a turn thus leaves room for the next one, and the
+  /// page does not move back.
+  @State private var floor: CGFloat = 0
+  @State private var height: CGFloat = 0
   @Environment(\.accessibilityReduceMotion) private var reduce
 
   var body: some View {
@@ -22,6 +27,12 @@ struct EndScroll<Content: View>: View {
       LazyVStack(spacing: 0) { content }
         .padding(.horizontal, 16)
         .padding(.bottom, 16)
+        .onGeometryChange(for: CGFloat.self) { $0.size.height } action: { new in
+          height = new
+          // The stack starts with a guess for each new row and corrects it in the same frame.
+          Task { keepHeight() }
+        }
+        .frame(minHeight: floor, alignment: .top)
         .readableWidth()
     }
     .defaultScrollAnchor(.bottom, for: .initialOffset)
@@ -61,11 +72,20 @@ struct EndScroll<Content: View>: View {
       if isAtEnd, !isTouched { goToEnd(animated: false) }
     }
     .onChange(of: rows) { if !isAtEnd { hasNews = true } }
+    .onChange(of: isRunning) {
+      if !isRunning { withAnimation(Motion.pick(Motion.smooth, reduce: reduce)) { floor = 0 } }
+    }
     .overlay(alignment: .bottom) { if !isAtEnd { jump } }
     .motion(Motion.snappy, value: isAtEnd)
   }
 
   private var isNews: Bool { hasNews || isGrowing }
+
+  private func keepHeight() {
+    guard isRunning, isAtEnd else { return }
+    // A larger loss is a part that the person closed.
+    floor = floor - height > 160 ? height : max(floor, height)
+  }
 
   private func goToEnd(animated: Bool) {
     guard let place else { return }

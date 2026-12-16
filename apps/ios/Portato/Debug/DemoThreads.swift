@@ -28,7 +28,12 @@
 
     private static func chat(_ id: String) -> DemoThread {
       var thread = DemoThread(id: id, isWork: false, title: "How does a heat pump work?")
-      thread.entries = [entry("user", 60, ["text": "How does a heat pump work? Keep it simple."])]
+      thread.entries = [
+        entry("user", 900, ["text": "Which small camera is best for a hiking trip?"]),
+        entry("assistant", 890, end: 880, ["text": .string(markdown)]),
+        entry("turn-end", 880, ["stopReason": "end_turn"]),
+        entry("user", 60, ["text": "How does a heat pump work? Keep it simple."]),
+      ]
       if id == "chat-stream" { return thread }
       thread.title = "Compare three small cameras"
       let text = id == "chat-photo" ? "What plant is this?" : "Compare three small cameras for a hiking trip."
@@ -46,6 +51,24 @@
       ]
       return thread
     }
+
+    static let thought = """
+      The person wants to know how a heat pump works. I explain the loop in plain words and give one number.
+
+      First the idea. It does not make heat, it moves heat. Outside air holds heat even in winter, and a cold fluid can \
+      pick it up. So the fluid must be colder than the air outside.
+
+      What are the steps?
+      1. The fluid boils in the outside unit and takes heat.
+      2. The compressor squeezes it, so it gets hot.
+      3. Inside it gives the heat away and turns into a liquid.
+      4. A valve drops the pressure, and it is cold again.
+
+      The number people ask for is the ratio of heat to power. Three to four on a mild day, about two in hard frost. I \
+      should say that it falls with the temperature, because that is the usual worry.
+
+      The answer should be short. The loop first, then the number, then when it is a good choice.
+      """
 
     static let answer = """
       A heat pump **moves** heat. It does not make heat, so it uses much less power than a plain electric heater.

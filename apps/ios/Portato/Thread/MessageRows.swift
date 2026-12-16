@@ -188,35 +188,86 @@ struct ThinkingRow: View {
       .buttonStyle(.plain)
       .accessibilityValue(isOpen ? "Open" : "Closed")
       if isOpen {
-        body(text).textSelection(.enabled).transition(.opacity)
+        rail(Text(text.trimmingCharacters(in: .whitespacesAndNewlines))).textSelection(.enabled).transition(.opacity)
       } else if isLive, !text.isEmpty {
-        body(tail).lineLimit(3, reservesSpace: false).transaction { $0.animation = nil }
+        rail(ThoughtTail(text: text)).transition(.identity)
       }
     }
     .motion(Motion.smooth, value: isOpen)
   }
 
-  private func body(_ text: String) -> some View {
-    Text(text.trimmingCharacters(in: .whitespacesAndNewlines))
-      .font(.ui(.footnote)).lineSpacing(3).foregroundStyle(Theme.tertiary)
+  private func rail(_ words: some View) -> some View {
+    words.font(.ui(.footnote)).lineSpacing(3).foregroundStyle(Theme.tertiary)
       .frame(maxWidth: .infinity, alignment: .leading)
       .padding(.leading, 12)
       .overlay(alignment: .leading) { Theme.border.frame(width: 2) }
-  }
-
-  /// The last words, about three lines of them.
-  private var tail: String {
-    let lines = text.suffix(600).split(separator: "\n", omittingEmptySubsequences: true).suffix(3)
-    let text = lines.joined(separator: "\n")
-    guard text.count > 130 else { return text }
-    let end = text.suffix(130)
-    return end.firstIndex(of: " ").map { String(end[end.index(after: $0)...]) } ?? String(end)
   }
 
   private var title: String {
     if isLive { return "Thinking" }
     guard let seconds, seconds > 0 else { return "Thought" }
     return "Thought for \(Formats.duration(ms: seconds * 1_000))"
+  }
+}
+
+/// The last three lines of a thought that still grows. A new line pushes the others up.
+private struct ThoughtTail: View {
+  let text: String
+  @State private var height: CGFloat = 0
+  @State private var room: CGFloat = 0
+  @Environment(\.accessibilityReduceMotion) private var reduce
+
+  var body: some View {
+    let start = start
+    LastLines {
+      Text(" ").lineLimit(3, reservesSpace: true).hidden()
+      Text(words(from: start))
+        .contentTransition(.identity)
+        .fixedSize(horizontal: false, vertical: true)
+        .onGeometryChange(for: CGFloat.self) { $0.size.height } action: { height = $0 }
+        .animation(reduce ? nil : .easeOut(duration: 0.2), value: text)
+        .id(start)
+        .transition(.identity)
+    }
+    .onGeometryChange(for: CGFloat.self) { $0.size.height } action: { room = $0 }
+    .mask {
+      LinearGradient(
+        stops: [.init(color: .black.opacity(height > room + 1 ? 0 : 1), location: 0), .init(color: .black, location: 0.4)],
+        startPoint: .top, endPoint: .bottom)
+    }
+  }
+
+  private func words(from start: Int) -> String {
+    let words = text.utf8
+    return text[words.index(words.startIndex, offsetBy: start)...].split(separator: "\n").joined(separator: "\n")
+  }
+
+  /// Where the drawn part starts. It moves in large steps and to the start of a line, so the lines that show keep their
+  /// breaks.
+  private var start: Int {
+    let words = text.utf8
+    let from = (words.count - 1_200) / 2_000 * 2_000
+    guard from > 0 else { return 0 }
+    let near = words.dropFirst(from).prefix(800)
+    let cut = near.firstIndex(of: UInt8(ascii: "\n")) ?? near.firstIndex(of: UInt8(ascii: " ")) ?? near.startIndex
+    return words.distance(from: words.startIndex, to: cut)
+  }
+}
+
+/// The second view at the bottom of a box that is as tall as it, but not taller than the first one.
+private struct LastLines: Layout {
+  func sizeThatFits(proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) -> CGSize {
+    let width = ProposedViewSize(width: proposal.width, height: nil)
+    let heights = subviews.map { $0.sizeThatFits(width).height }
+    return CGSize(width: proposal.width ?? 0, height: heights.min() ?? 0)
+  }
+
+  func placeSubviews(in bounds: CGRect, proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) {
+    for view in subviews {
+      view.place(
+        at: CGPoint(x: bounds.minX, y: bounds.maxY), anchor: .bottomLeading,
+        proposal: ProposedViewSize(width: bounds.width, height: nil))
+    }
   }
 }
 

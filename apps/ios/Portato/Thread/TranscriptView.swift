@@ -10,7 +10,7 @@ struct TranscriptView: View {
   var body: some View {
     let state = context.store.state
     let rows = TranscriptRow.make(state)
-    EndScroll(rows: state.entries.count, isGrowing: rows.last?.isLive ?? false) {
+    EndScroll(rows: state.entries.count, isRunning: state.turn != nil, isGrowing: rows.last?.isLive ?? false) {
       if let fork = state.conversation?.forkOf { ForkLine(fork: fork, open: openOriginal) }
       if state.transcriptError != nil {
         ProblemLine(text: "Some messages could not be read", tone: .warning).padding(.top, 12)
