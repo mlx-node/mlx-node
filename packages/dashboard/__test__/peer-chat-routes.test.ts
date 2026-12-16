@@ -5,7 +5,7 @@
  * call is the runtime's own fact (`ApiRequest.peer`), never the body's. A temp folder; no 1Password, no network.
  */
 
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 
@@ -24,7 +24,15 @@ import type { OnePasswordHelperRequest } from '../src/onepassword/types.js';
 import { createRemoteScopedRuntime } from '../src/remote/scope.js';
 import type { RpcRuntime } from '../src/rpc/host.js';
 import { createDashboardRuntime, type ApiCall, type DashboardRuntime } from '../src/runtime.js';
-import { endpointModel, FAKE_AGENT, INFERENCE_TOKEN, readScenario, until, type Json } from './helpers/chat-fake.js';
+import {
+  endpointModel,
+  FAKE_AGENT,
+  INFERENCE_TOKEN,
+  readRecords,
+  readScenario,
+  until,
+  type Json,
+} from './helpers/chat-fake.js';
 import { startFakeEngine, type FakeEngine } from './helpers/fake-engine.js';
 
 const LINKED = 'exa-linked-key-7f3a9c2e';
@@ -201,16 +209,7 @@ async function start(
     },
   });
   const sent = (): Json[] => {
-    let text = '';
-    try {
-      text = readFileSync(recordTo, 'utf8');
-    } catch {
-      return [];
-    }
-    return text
-      .split('\n')
-      .filter((line) => line !== '')
-      .map((line) => JSON.parse(line) as Json)
+    return readRecords(recordTo)
       .filter((record) => record.kind === 'in')
       .map((record) => record.msg as Json);
   };

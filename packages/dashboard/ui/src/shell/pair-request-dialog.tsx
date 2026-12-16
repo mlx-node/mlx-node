@@ -1,4 +1,4 @@
-import { Laptop, TriangleAlert } from 'lucide-react';
+import { Laptop, Smartphone, TriangleAlert } from 'lucide-react';
 import { type ReactElement, useEffect, useState } from 'react';
 
 import { DrawnCheck } from '../components/arc-x/drawn-check/drawn-check';
@@ -172,7 +172,8 @@ export function PairRequestDialog(): ReactElement | null {
   const shownStage: Stage = stage ?? (request.scope !== undefined && view.session !== null ? 'pin' : 'ask');
   const working = busy !== null && busy.id === request.id && busy.stage === shownStage ? busy.action : null;
   const controlMode = host?.mode === 'control';
-  const grant: RemoteScope = controlMode ? scope : 'inference';
+  const asksControl = request.requestedScope === 'control';
+  const grant: RemoteScope = asksControl ? 'control' : controlMode ? scope : 'inference';
   const waiting = requests.filter((item) => item.status === 'pending').length;
   const description =
     shownStage === 'ask' && waiting > 1 ? `${request.address} · 1 of ${String(waiting)}` : request.address;
@@ -201,13 +202,17 @@ export function PairRequestDialog(): ReactElement | null {
       <div className={styles.stage}>
         <div className={styles.askRow}>
           <span className={styles.mark} aria-hidden="true">
-            <Laptop size={20} strokeWidth={1.75} />
+            {request.mobile === true ? (
+              <Smartphone size={20} strokeWidth={1.75} />
+            ) : (
+              <Laptop size={20} strokeWidth={1.75} />
+            )}
           </span>
           <div className={styles.access}>
             <span className={styles.accessLabel} aria-hidden="true">
               Access
             </span>
-            {controlMode ? (
+            {controlMode && !asksControl ? (
               <SegmentedControl
                 label="Access"
                 options={ACCESS_OPTIONS}
@@ -217,7 +222,7 @@ export function PairRequestDialog(): ReactElement | null {
                 }}
               />
             ) : (
-              <ScopeBadge scope="inference" />
+              <ScopeBadge scope={grant} />
             )}
           </div>
         </div>

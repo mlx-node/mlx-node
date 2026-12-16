@@ -164,6 +164,8 @@ export interface StoredDeviceRecord {
   id: string;
   name: string;
   scope: RemoteScope;
+  /** Kept from the pairing only: a later call must not lift a computer over an Engine only setting. */
+  mobile?: true;
   tokenHash: string;
   createdAt: number;
   lastSeenAt: number | null;
@@ -181,6 +183,7 @@ export interface AuthenticatedDevice {
   id: string;
   name: string;
   scope: RemoteScope;
+  mobile: boolean;
 }
 
 export interface PairingCodePayload {
@@ -258,6 +261,8 @@ export interface ConsumePairingPinOptions {
   deviceName: string;
   deviceHostId?: unknown;
   requestedScope?: RemoteScope;
+  /** The device says it is a phone or a tablet. For a bound PIN, what its approved request said counts. */
+  mobile?: boolean;
   maxAllowedScope: RemoteScope;
   /** Required when the active session was made by approving a pair request. */
   requestSecret?: string;
@@ -267,6 +272,8 @@ export interface CreatePairRequestOptions {
   requestSecret: unknown;
   deviceName: unknown;
   deviceHostId?: unknown;
+  requestedScope?: RemoteScope;
+  mobile?: boolean;
   address: string;
 }
 
@@ -343,6 +350,8 @@ interface PairRequestRecord {
   createdAt: number;
   expiresAt: number;
   status: PairRequestStatus;
+  requestedScope?: RemoteScope;
+  mobile: boolean;
   scope?: RemoteScope;
   pairedDeviceId?: string;
   endedAt: number | null;
@@ -640,6 +649,7 @@ function parseDeviceRecord(raw: unknown): StoredDeviceRecord | null {
     id: raw.id,
     name: raw.name.trim().slice(0, MAX_DEVICE_NAME_LENGTH),
     scope: raw.scope,
+    ...(raw.mobile === true ? { mobile: true } : {}),
     tokenHash: raw.tokenHash.toLowerCase(),
     createdAt: raw.createdAt,
     lastSeenAt: raw.lastSeenAt,
@@ -1165,8 +1175,11 @@ export class RemoteStore {
       return { ok: false, status: 401, error: 'Invalid pairing PIN.' };
     }
 
+    const mobile = boundRecord !== undefined ? boundRecord.mobile : opts.mobile === true;
     const ceilingScope: RemoteScope =
-      active.scope === 'control' && opts.maxAllowedScope === 'control' ? 'control' : 'inference';
+      active.scope === 'control' && (opts.maxAllowedScope === 'control' || boundRecord?.mobile === true)
+        ? 'control'
+        : 'inference';
     if (opts.requestedScope === 'control' && ceilingScope !== 'control') {
       return {
         ok: false,
@@ -1192,6 +1205,7 @@ export class RemoteStore {
       id,
       name: deviceName,
       scope: effectiveScope,
+      ...(mobile ? { mobile } : {}),
       tokenHash,
       createdAt,
       lastSeenAt: null,
@@ -1218,6 +1232,7 @@ export class RemoteStore {
         id: record.id,
         name: record.name,
         scope: record.scope,
+        ...(mobile ? { mobile } : {}),
         createdAt: record.createdAt,
         lastSeenAt: record.lastSeenAt,
         peerHostId: record.peerHostId,
@@ -1354,6 +1369,8 @@ export class RemoteStore {
         createdAt: now,
         expiresAt: now + this._pairRequestTtlMs,
         status: 'pending',
+        ...(opts.requestedScope !== undefined ? { requestedScope: opts.requestedScope } : {}),
+        mobile: opts.mobile === true,
         endedAt: null,
         clientRead: false,
       };
@@ -1433,6 +1450,9 @@ export class RemoteStore {
       if (record.status !== 'pending') {
         return { ok: false, status: 409, error: 'This pair request is no longer waiting for an answer.' };
       }
+      if (record.requestedScope === 'control' && opts.scope !== 'control') {
+        return { ok: false, status: 409, error: 'This device pairs with Full control only.' };
+      }
       return { ok: true, session: this._startPairing(opts, record) };
     } finally {
       this._flushPairRequestChanges();
@@ -1458,6 +1478,23 @@ export class RemoteStore {
     } finally {
       this._flushPairRequestChanges();
     }
+  }
+
+  /** Sharing went down to Engine only: no computer can get Full control now, and a phone still can. */
+  endComputerControlPairing(): void {
+    const active = this._activePairing;
+    const bound = active === null ? undefined : this._pairRequests.get(active.boundRequestId ?? '');
+    if (active?.scope === 'control' && bound?.mobile !== true) this._endActivePairing('denied');
+    for (const record of this._pairRequests.values()) {
+      if (record.status === 'pending' && record.requestedScope === 'control' && !record.mobile) {
+        this._finishPairRequest(record, 'denied');
+      }
+    }
+    this._flushPairRequestChanges();
+  }
+
+  isMobilePairRequest(id: string): boolean {
+    return this._pairRequests.get(id)?.mobile === true;
   }
 
   listPairRequests(): IncomingPairRequest[] {
@@ -1585,6 +1622,8 @@ export class RemoteStore {
       createdAt: record.createdAt,
       expiresAt: record.expiresAt,
       status: record.status,
+      ...(record.requestedScope !== undefined ? { requestedScope: record.requestedScope } : {}),
+      ...(record.mobile ? { mobile: true } : {}),
       ...(record.scope !== undefined ? { scope: record.scope } : {}),
       ...(record.pairedDeviceId !== undefined ? { pairedDeviceId: record.pairedDeviceId } : {}),
     };
@@ -1630,6 +1669,7 @@ export class RemoteStore {
       id: matched.id,
       name: matched.name,
       scope: matched.scope,
+      mobile: matched.mobile === true,
     };
   }
 
@@ -1657,6 +1697,7 @@ export class RemoteStore {
       id: device.id,
       name: device.name,
       scope: device.scope,
+      ...(device.mobile === true ? { mobile: true } : {}),
       createdAt: device.createdAt,
       lastSeenAt: device.lastSeenAt,
       peerHostId: device.peerHostId,
@@ -1667,6 +1708,7 @@ export class RemoteStore {
         id: device.id,
         name: device.name,
         scope: device.scope,
+        ...(device.mobile === true ? { mobile: true } : {}),
         createdAt: device.createdAt,
         lastSeenAt: device.lastSeenAt,
         peerHostId: device.peerHostId,

@@ -21,36 +21,53 @@
   visibility: hidden;
 }
 
-/* The pane fills the cell (the Work pane is taller than the Chat pane), so its message box sits at the bottom. */
-.narrow {
-  display: flex;
+/* From 940 px both devices; from 600 px the window alone; below that the phone alone. */
+.stage .scene,
+.stage .alone {
+  display: none;
+}
+
+.hand {
   width: 100%;
-  max-width: 720px;
-  flex: 1;
-  flex-direction: column;
+  max-width: 340px;
   align-self: center;
 }
 
-@container mock (min-width: 840px) {
-  .narrow {
+@container mock (min-width: 600px) {
+  .stage .alone {
+    display: block;
+  }
+
+  .hand {
     display: none;
   }
 }
 
-.paneFrame {
-  display: flex;
-  flex: 1;
-  flex-direction: column;
+@container mock (min-width: 940px) {
+  .stage .scene {
+    display: block;
+  }
+
+  .stage .alone {
+    display: none;
+  }
 }
 
-.paneFrame :global(.portato) {
+.devices {
   display: flex;
-  flex: 1;
-  flex-direction: column;
+  align-items: center;
 }
 
-.paneFrame :global(.portato) > :last-child {
-  margin-top: auto;
+.devices > * {
+  flex: none;
+}
+
+/* A device stands on the page: a near shadow at its edge and a wide soft one below. */
+.phone {
+  border-radius: 70px;
+  box-shadow:
+    0 2px 6px rgb(0 0 0 / 18%),
+    0 30px 60px -18px rgb(0 0 0 / 38%);
 }
 
 .captions {

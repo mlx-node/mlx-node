@@ -1,0 +1,204 @@
+# iOS app
+
+`apps/ios` is the Portato app for iPhone and iPad. It is a client of the desktop app's Remote access feature: it pairs
+with a computer, and then shows that computer's Chat, Work and engine. No model runs on the phone.
+
+```
+Portato (SwiftUI)          apps/ios/Portato
+   │  views only
+PortatoKit (Swift package) apps/ios/PortatoKit
+   ├─ Session    HostSession, ThreadStore, the event reducer
+   ├─ Model      wire types, read from loose JSON
+   ├─ Pairing    Bonjour list, request to pair, codes
+   └─ Remote     pinned TLS, HTTP, RPC, relay, Keychain
+        │
+        │  TLS 1.3, X25519MLKEM768, pinned certificate
+        ▼
+packages/desktop/src/remote/gateway.ts  on the host
+```
+
+Both parts need iOS 26. CryptoKit has ML-DSA-65 from that version, and the system's TLS then offers X25519MLKEM768 by
+itself. The host refuses any other key exchange. No public API reads the group that a connection used.
+
+## How it connects
+
+| Step           | Path                                                                                                |
+| -------------- | --------------------------------------------------------------------------------------------------- |
+| Find a host    | Bonjour `_portato._tcp`, an address, or a pairing code                                              |
+| Check it       | `GET /remote/info`: the pin, the host id and the ML-DSA signature must agree                        |
+| Pair           | `POST /remote/pair/request`, Approve on the host, then the PIN and the verification code            |
+| Use it         | `WS /remote/rpc`: the dashboard's own routes and streams (`packages/dashboard/src/rpc/protocol.ts`) |
+| Away from home | The Cloudflare relay. The same pinned TLS runs inside the relay stream                              |
+
+The app always asks for Full control (`scope: "control"` and `deviceKind: "mobile"` in both pairing requests). Engine
+only lends a computer's models to the agent on another computer, and a phone has no agent. So the host's dialog offers no
+choice of access for such a request. The sharing mode Engine only limits computers only: a phone can still ask, its owner
+approves it with Full control, and a later change to Engine only does not cut it off. Off cuts off every device.
+
+The host keeps `mobile` from the pairing. It never takes it from a later call, so a paired computer cannot lift itself
+over an Engine only setting. The kind is what the device says about itself: an owner who does not trust a device with
+Full control must not approve it, and Forget ends its access. A PIN or a pairing code that the owner opened for Engine
+only gives no more than that: a phone must send a request. An older host ignores `deviceKind`, and the app says what to
+change there.
+
+iOS tells an app only the model as the device name, unless Apple grants the entitlement
+`com.apple.developer.device-information.user-assigned-device-name`. So the person types the name, on the pairing page or
+in Settings. A changed name goes to every paired host at once, and with each new connection.
+
+The person types the PIN. For a computer from the Nearby list, the app fills the verification code that it computed
+from the certificate, and the person compares it with the code on the computer before Pair. A fake computer has another
+code. The PIN proof is a fast HMAC, so a fake computer that gets one finds the PIN at once: this is why a full PIN does
+not send itself here. For a typed address, the person types the code too, and the app compares the two codes.
+
+The app uses Network.framework and not URLSession, because App Transport Security refuses a pinned self-signed
+certificate on a host outside the local network.
+
+The token and the relay key are in the Keychain, for this device only.
+
+## Rules
+
+- The host can be newer than the app. Read each field from `JSON` with a default, and draw nothing for an unknown kind.
+- `ThreadState.apply` is the same reducer as `applyConversationEvent` in
+  `packages/dashboard/ui/src/lib/chat-store.ts`. Change both together.
+- The host checks request bodies for exact fields. A new field in `InteractionAnswer.body` or `NewConversation` must
+  exist in `packages/dashboard/src/chat/route-input.ts` first.
+- A new Work conversation sends a `draft` id and the permission mode that the screen showed. Without them the host
+  starts it in Ask, whatever the default in its Settings is.
+- A login card can be answered on the host only. The password never leaves it.
+
+## How a person moves around
+
+```
+Sidebar (drag right, or the menu button)     Page
+┌──────────────────────────┐                ┌──────────────────────────┐
+│ Chat · Work · Engine     │   a tap on     │ the start page, or       │
+│ conversations of Chat by │   a row ──►    │ the conversation, or     │
+│ day, of Work by folder   │                │ the Engine page          │
+│ New chat · search · ⚙    │   ◄── drag     │ message box              │
+└──────────────────────────┘                └──────────────────────────┘
+```
+
+- `App/Navigator.swift` has the state. Each mode keeps its own page, and each paired computer has its own navigator, so
+  a change of mode or of computer loses no draft. A wide iPad shows the sidebar as a fixed column.
+- A tap on Chat or Work changes the list in the open sidebar. A second tap goes to the page.
+- The sidebar opens with a drag right from any point. Code and tables that are scrolled to the right keep the drag.
+- A tap beside the buttons, or a drag down to the keyboard, hides the keyboard (`Design/Keyboard.swift`).
+- Work rows are grouped as on the desktop: newest folder first, 5 rows and the running ones, then "Show all".
+  `ConversationGroup` in PortatoKit has the rules.
+- The start page of Work has the folder and the branch under the message box, as the desktop has. The first folder is
+  the one of the newest Work conversation.
+- The rows of the search and of the list are in two lazy stacks. One stack uses a row again for the same conversation
+  and then shows its old text.
+
+## What a person can do with the agent
+
+| Place on the phone                        | Actions                                                                                      |
+| ----------------------------------------- | -------------------------------------------------------------------------------------------- |
+| Activity button (Work)                    | Stop an agent, a run, a command or a monitor. Delete a schedule. Pause, resume, clear a goal |
+| An agent's own page                       | Read its transcript as it grows, change the attempt, send it a message, stop it              |
+| Long press on a message                   | Rewind to here, Fork with this answer, Copy, Select text                                     |
+| The "…" menu                              | Compact now, Recap, Fork, Context, Rename, Delete                                            |
+| Below an answer that did not end normally | Continue, Send again, Pick another model                                                     |
+| The queue above the message box           | Edit, Send now (Work), Remove, Clear                                                         |
+| "+" and `/` in the message box            | Photo, file, folder (Work), web search, Gmail, plan, the host's commands                     |
+| Below the box of a new Work conversation  | The folder, or no folder, and the git branch of the folder                                   |
+| Long press on a row in the sidebar        | Rename, Delete                                                                               |
+| The permission sheet                      | The "never allow" rules                                                                      |
+| An email draft                            | Edit, Send, Discard                                                                          |
+
+- An action that the host would refuse now stays visible, is off, and says why. The rules are in
+  `History/HistoryRules.swift`.
+- The app keeps Send of an email for 5 seconds with an Undo. Nothing goes to the host before that. When the card leaves
+  the screen, or the phone sleeps through the end, the email does not go out and the draft stays.
+- The host keeps what became of an email, and a conversation shares these records with all its forks.
+- When Send had no answer, the card says so and offers no second Send before the person looked in Gmail.
+- The files of a message have the host's limits (`packages/dashboard/src/chat/attachment-rule.ts`). The phone draws the
+  pages of a PDF itself, 20 at most. It uses PDFKit: Core Graphics leaves out marks on a page, so text that a person
+  covered would reach the model.
+- `ThreadState.running`, `schedules` and `goal` (`Model/Background.swift`) follow `activity.ts` and `goal.ts` in
+  `packages/dashboard/ui/src/lib`. Change both together.
+
+## Design
+
+The app has the desktop app's design system. The values are copies, so change both sides together.
+
+| On the phone                                         | Comes from (`packages/dashboard/ui/src`)                |
+| ---------------------------------------------------- | ------------------------------------------------------- |
+| `Design/Theme.swift`: colors, tones, series, corners | `components/arc/foundation.css`, `styles/tokens.css`    |
+| `Design/Type.swift`: Inter, Geist, Geist Mono        | the same files; the fonts are the same npm packages     |
+| `Design/ModelMark.swift`, `Assets.xcassets/Models`   | `components/arc-x/model-badge/model-logos.tsx`          |
+| `EngineHistory` in PortatoKit                        | `stackPoints` and `engineState` in `lib/engine-view.ts` |
+| `Engine/EngineCharts.swift`                          | the charts of the Engine page                           |
+
+- Views take a color from `Theme` or `Tone` and a font from `.ui`, `.display` or `.code`, never a raw one. Each font
+  follows Dynamic Type.
+- A hue means a state, a phase or a series. A progress bar, a link and a button have none.
+- Decode, prefill, other and waiting have the same color on every chart and badge.
+- A speed of nil means that nothing ran. The chart leaves a gap there and never draws a zero.
+- The model sheet has the steps of the desktop's picker: a model, then its build (`ModelSheet`, `HostState.families`). The
+  host marks one build of a recommended model (`recommendedBuild`, from the memory of the computer that runs the engine)
+  and gives the default model; the phone computes neither.
+- The model sheet speaks to people who do not know LLMs: "Ready" for a loaded model, "versions" for quantizations, and
+  the context window in words (`Formats.words`, the desktop's `wordsText`).
+- The color of a model comes from the order in which this phone first saw the models. The desktop keeps its own order,
+  so the same model can have another color there.
+- Muted text is darker than on the desktop in light mode, to keep 4.5:1 on a gray surface.
+- The system parts stay: SF Symbols, sheets, menus and Liquid Glass.
+
+The font files in `apps/ios/Portato/Fonts` come from the npm packages. Make them again after an update of a package:
+
+```bash
+uv run --with fonttools --with brotli python apps/ios/scripts/make-fonts.py \
+  node_modules/@fontsource-variable apps/ios/Portato/Fonts
+```
+
+## Build and try it
+
+Open `apps/ios/Portato.xcodeproj` in Xcode 27, or use the command line:
+
+```bash
+xcodebuild -project apps/ios/Portato.xcodeproj -scheme Portato \
+  -destination 'generic/platform=iOS Simulator' -derivedDataPath apps/ios/build build
+```
+
+The folder `apps/ios/Portato` is synchronized with the project, so a new file needs no project change. Set your own
+signing team in Xcode for a real device; the repository has none.
+
+```bash
+swift test --package-path apps/ios/PortatoKit
+```
+
+Run the package tests in the simulator too after a change in `Remote/`. Network.framework differs there: the simulator
+does not keep `requiredLocalEndpoint`, and a listener with `acceptLocalOnly` refuses every connection.
+
+```bash
+(cd apps/ios/PortatoKit && xcodebuild test -scheme PortatoKit \
+  -destination 'platform=iOS Simulator,name=iPhone 18 Pro' -derivedDataPath ../build)
+```
+
+### A host to try it with
+
+`dev:remote-host` puts the real gateway in front of the dashboard's fixture data and its scripted agent. It uses a
+temporary home folder, so it never reads or changes the real Portato data.
+
+```bash
+yarn workspace @mlx-node/desktop dev:remote-host --auto-approve
+```
+
+It listens on port 18443, shows itself over Bonjour as "Dev host", and prints the PIN and the verification code. The
+iOS Simulator reaches it at `127.0.0.1`. Useful flags: `--scope inference` (a phone still gets Full control), `--pin` (prints a whole pairing code),
+`--relay` and `--relay-only`. While it runs, it takes commands such as `off`, `control`, `devices`, `forget` and `drop` to try a lost link.
+
+Some words in a prompt start a scripted scene: `run`, `edit`, `plan`, `question`, `mcp`, `slow`, `long`, `diff`,
+`background`, `agentview`, `twoagents`, `picture`, `leftpad`, `/goal <text>`. `packages/dashboard/scripts/dev-dashboard.ts` lists them all.
+The host has no Gmail, so the email draft has the demo only.
+
+The live tests pair with such a host by themselves:
+
+```bash
+PORTATO_LIVE=1 swift test --package-path apps/ios/PortatoKit --filter LiveHostTests
+```
+
+`everyAction` there uses each action of the table above, except the email, and reads the host's answer.
+
+The app also has a demo without any host, in debug builds only: start it with the launch argument `-demo`.

@@ -3,7 +3,7 @@
 <p align="center"><a href="https://www.npmjs.com/package/@mlx-node/cli"><img src="https://img.shields.io/npm/v/@mlx-node/cli?label=%40mlx-node%2Fcli" alt="npm version"></a> <a href="https://github.com/mlx-node/mlx-node/actions/workflows/ci.yml"><img src="https://github.com/mlx-node/mlx-node/actions/workflows/ci.yml/badge.svg" alt="CI status"></a> <a href="#license"><img src="https://img.shields.io/badge/License-MIT-blue.svg" alt="MIT license"></a></p>
 
 <p align="center">
-  Run local models on your own device. Portato is a menu bar app for chat and coding work,<br>
+  Run local models on your own device. Portato is a desktop app for chat and coding work, with an iPhone app,<br>
   built on mlx-node, the open source engine and libraries in this repository.<br><br>
   <a href="https://github.com/mlx-node/mlx-node/releases/latest"><b>Download for Mac</b></a> · macOS 26.2 or newer on Apple Silicon · preview builds for Windows ARM64 and Linux arm64 on the same page
 </p>
@@ -36,13 +36,14 @@ Models are stored in `~/.mlx-node/models` (set `MLX_MODELS_DIR` to change it). A
 
 ## Portato, the desktop app
 
-Portato lives in the menu bar. It bundles the engine, the `mlx` command and a coding agent, so it needs no Node.js.
+Portato bundles the engine, the `mlx` command and a coding agent, so it needs no Node.js.
 
 - **Chat** with a local model. Attach text files, pictures and PDFs. Code in an answer is colored by language. Web search is optional (DuckDuckGo needs no key; Exa, DeepSeek, Brave and Firecrawl use your own key).
 - **Work** lets the agent read, edit and run commands in a folder you pick. A file edit is shown as a diff, and each command shows its output. A new conversation starts in Ask mode by default (changeable in Settings › Coding): shell commands, file edits and MCP tool calls wait for you, while reading and searching files does not. Saved grants and allow rules, yours or in the folder's own settings, can let a call run without asking; [the Portato guide](website/pages/docs/portato.md#permission-modes) lists every case.
 - **Browser use and Peek** sit beside the chat. Both Chat and Work can open, click, type and read web pages in an isolated in-memory tab while you watch (with Take over, Hand back and Stop), and Work can open your `localhost` dev server to verify UI changes. You can also peek at links, preview HTML/SVG code blocks, and connect **1Password** to fill logins in your own Peek tabs (never in agent tabs).
 - **Gmail and Remote** are built in and optional: connect up to 5 Gmail accounts so Chat and Work can search, read and draft mail directly with Google (only you can send, and web/browser exfiltration checks stay on by default), or pair another Mac, RTX Spark or DGX Spark over TLS 1.3 (and optionally your own Cloudflare relay) to share an engine or control Portato remotely.
 - **Control Panel** installs models and shows sessions, speed, memory and the disk cache.
+- **Portato for iPhone** (preview, iOS 26) uses the Chat, Work and engine of your computer from your phone. No model runs on the phone. It is not on the App Store yet: [build it with Xcode](docs/ios-app.md#build-and-try-it).
 
 <p align="center"><a href="images/portato-work-light.webp"><picture><source media="(prefers-color-scheme: dark)" srcset="images/portato-work-dark.webp"><img src="images/portato-work-light.webp" alt="Work mode in Portato: the agent edits a file, shows the diff, runs the tests and reports that they pass" width="860"></picture></a><br><sub>Work mode in Auto, fixing a failing test in a small sample project.</sub></p>
 

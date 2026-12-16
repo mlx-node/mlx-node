@@ -6,12 +6,22 @@
 
 import { constants as fsConstants, existsSync, readdirSync } from 'node:fs';
 import { lstat, mkdir, open, readdir, readFile, rm, stat } from 'node:fs/promises';
-import { homedir, tmpdir } from 'node:os';
+import { homedir, tmpdir, totalmem } from 'node:os';
 import { basename, dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 import { MLX_AGENT_MIN_RELEASE } from '@mlx-node/agent/binary';
-import { catalogSupportedOnPlatform, catalogTargetForSlug, MODEL_CATALOG } from '@mlx-node/agent/catalog';
+import {
+  type CatalogBuild,
+  catalogBuildsForHost,
+  catalogBuildSlug,
+  catalogBuildSupportedOnHost,
+  catalogFitsMemory,
+  type CatalogGpuInfo,
+  catalogSupportedOnPlatform,
+  catalogTargetForSlug,
+  MODEL_CATALOG,
+} from '@mlx-node/agent/catalog';
 import { agentConfigDir } from '@mlx-node/agent/paths';
 import {
   ggufSplitPartNames,
@@ -24,6 +34,7 @@ import { levelsFor } from '@mlx-node/server/host/thinking-levels';
 
 import { ContextPartsReader, type DiskContextParts } from '../agent-sessions/context-parts.js';
 import { AgentSessionsReader, MAX_UPDATES_BYTES } from '../agent-sessions/reader.js';
+import { isHidden } from '../agent-sessions/summary.js';
 import { keptToolCallIds, type UpdateLine } from '../agent-sessions/transcript.js';
 import type { SessionDetailResponse, TranscriptEntry } from '../agent-sessions/types.js';
 import {
@@ -421,6 +432,13 @@ function reachedAgent(result: TurnResult): boolean {
   );
 }
 
+/** The computer that runs the engine: what the recommended build of a model depends on. */
+export interface EngineHost {
+  totalMemBytes: number;
+  platform: NodeJS.Platform;
+  gpu?: CatalogGpuInfo;
+}
+
 /** Where the agent binary comes from, for the host state and for each spawn. */
 export interface AgentResolution {
   launch: LaunchResolution;
@@ -476,6 +494,9 @@ export interface ChatServiceOptions {
   homeDir?: string;
   /** Work: the temp roots Auto covers beside the Work folder. Default: `/tmp` when `resolveTempRoot` accepts it. */
   tempRoots?: readonly AllowedRoot[];
+  /** The computer that runs the engine. Default: this one, without a GPU reading. */
+  /** Undefined while the facts of another computer are not known: then no build is recommended. */
+  engineHost?: () => EngineHost | undefined;
   username?: string;
   pageGoneMs?: number;
   needlesWaitMs?: number;
@@ -740,6 +761,14 @@ export class ChatService {
         const chatOk = this.hosts.chat.markMailReadByKey(key);
         const workOk = this.hosts.work.markMailReadByKey(key);
         return chatOk && workOk;
+      },
+      forks: () => {
+        const parents = new Map<string, string | null>();
+        for (const reader of [this.chatReader, this.workReader]) {
+          for (const [id, { summary }] of reader.scan().sessions)
+            parents.set(id, isHidden(summary) ? null : summary.parentSessionId);
+        }
+        return { parents, forking: [...this.lateForkSnapshots.keys()] };
       },
     });
     options.logins?.attach({
@@ -2440,6 +2469,8 @@ export class ChatService {
   private lateForkFailed(from: string): void {
     const snap = this.popLateForkSnapshot(from);
     if (snap !== null) removeBrowserShotSnapshot(this.opts.paths.browserShots, snap);
+    // The original may have been deleted while the copy was awaited, and its draft records kept for it.
+    void this.opts.gmail?.forgetConversation(from);
   }
 
   /**
@@ -3463,6 +3494,7 @@ export class ChatService {
     let sessionDeleted = false;
     let shotsDeleted = false;
     try {
+      await this.opts.gmail?.leaveConversation(id);
       if (host.isHot(id) || (await this.agentCanStart(host))) await host.deleteSession(id, '');
       else {
         this.deleteCold(id);
@@ -3565,6 +3597,7 @@ export class ChatService {
     let sessionDeleted = false;
     let shotsDeleted = false;
     try {
+      await this.opts.gmail?.leaveConversation(id);
       await host.deleteSession(id, conversation.info.cwd ?? '');
       sessionDeleted = true;
       await this.indexWrite((index) => {
@@ -3744,7 +3777,9 @@ export class ChatService {
         if (snap !== null) removeBrowserShotSnapshot(this.opts.paths.browserShots, snap);
       }
     }
+    const forked = [...this.lateForkSnapshots.keys()];
     this.lateForkSnapshots.clear();
+    for (const id of forked) await this.opts.gmail?.forgetConversation(id);
     this.hostSinks.clear();
     await this.windowsWrite;
     await this.composerStore.settled();
@@ -4751,9 +4786,23 @@ export class ChatService {
       for (const model of process.models)
         if (!stale || !unloaded.names.has(model.name)) inMemory.set(model.name, model);
     }
+    const engineHost =
+      endpoint === null
+        ? undefined
+        : this.opts.engineHost === undefined
+          ? { totalMemBytes: totalmem(), platform: process.platform }
+          : this.opts.engineHost();
+    const order = new Map<string, number>();
+    const marked = new Set<number>();
     const models = served.map((m, index) => {
       const thinking = this.thinkingOf(m);
       const catalog = recommendedCatalogMeta(m);
+      const rank =
+        catalog === undefined || engineHost === undefined ? -1 : buildRank(m, catalog.recommendedOrder, engineHost);
+      if (catalog !== undefined) order.set(m.name, catalog.recommendedOrder * 100 + (rank === -1 ? 99 : rank));
+      // Two copies of the recommended build: one mark.
+      const isRecommendedBuild = catalog !== undefined && rank === 0 && !marked.has(catalog.recommendedOrder);
+      if (isRecommendedBuild) marked.add(catalog.recommendedOrder);
       return {
         id: m.name,
         base: m.base,
@@ -4765,6 +4814,7 @@ export class ChatService {
         family: m.modelType ?? null,
         ...(thinking === undefined ? {} : { thinking }),
         ...(catalog === undefined ? {} : catalog),
+        ...(isRecommendedBuild ? { recommendedBuild: true } : {}),
       };
     });
     const resident: ChatHostState['resident'] = [];
@@ -4831,7 +4881,15 @@ export class ChatService {
       answers,
       requests,
       models,
-      defaultModelId: resident[0]?.modelId ?? models[0]?.id ?? null,
+      defaultModelId:
+        firstOf(
+          resident.map((entry) => entry.modelId),
+          order,
+        ) ??
+        firstOf(
+          models.map((model) => model.id),
+          order,
+        ),
       agent,
       modes: { chat: this.modeState('chat'), work: this.modeState('work') },
       providers: this.providers.summary(),
@@ -4946,17 +5004,27 @@ export class ChatService {
   }
 }
 
+/** The id with the lowest `order`; ids without one come last, in their own order. Null for no ids. */
+function firstOf(ids: readonly string[], order: ReadonlyMap<string, number>): string | null {
+  const at = (id: string): number => order.get(id) ?? Number.MAX_SAFE_INTEGER;
+  return ids.reduce<string | null>((best, id) => (best === null || at(id) < at(best) ? id : best), null);
+}
+
 interface RecommendedCatalogMeta {
   recommended: true;
   recommendedOrder: number;
   description: string;
 }
 
+function chatCatalog(platform: NodeJS.Platform) {
+  return MODEL_CATALOG.filter(
+    (entry) => !entry.hidden && (entry.category ?? 'chat') === 'chat' && catalogSupportedOnPlatform(entry, platform),
+  );
+}
+
 function recommendedChatByLabel(platform: NodeJS.Platform = process.platform): Map<string, RecommendedCatalogMeta> {
   return new Map<string, RecommendedCatalogMeta>(
-    MODEL_CATALOG.filter(
-      (entry) => !entry.hidden && (entry.category ?? 'chat') === 'chat' && catalogSupportedOnPlatform(entry, platform),
-    ).map((entry, index) => [
+    chatCatalog(platform).map((entry, index) => [
       entry.label.toLowerCase(),
       { recommended: true, recommendedOrder: index, description: entry.description },
     ]),
@@ -4964,6 +5032,34 @@ function recommendedChatByLabel(platform: NodeJS.Platform = process.platform): M
 }
 
 const RECOMMENDED_CHAT_BY_LABEL = recommendedChatByLabel();
+
+/**
+ * The place of a served model among the builds its catalog entry offers on `host`: 0 is the recommended build, -1 none
+ * of them, `Infinity` a model that needs more memory or a larger GPU than `host` has. A GGUF file names its build; one
+ * folder can hold more than one. A SafeTensors build is its folder.
+ */
+export function buildRank(
+  model: { name: string; variant: string; format: 'gguf' | 'mlx' },
+  entryOrder: number,
+  host: EngineHost,
+): number {
+  const entry = chatCatalog(process.platform)[entryOrder];
+  if (entry === undefined) return -1;
+  const fitsGpu = (build: CatalogBuild): boolean =>
+    host.gpu === undefined ||
+    catalogBuildSupportedOnHost({ minGpuMemoryGb: build.minGpuMemoryGb }, host.platform, host.gpu);
+  if (!catalogFitsMemory(entry, host.totalMemBytes) || !entry.builds.some(fitsGpu)) return Infinity;
+  // `settleVariants` adds the id to the label of a second copy.
+  const copy = ` (${model.name})`;
+  const label = model.variant.endsWith(copy) ? model.variant.slice(0, -copy.length) : model.variant;
+  const own = (model.format === 'gguf' ? label : model.name).toLowerCase();
+  const isOwn = (build: CatalogBuild): boolean =>
+    (model.format === 'gguf' ? build.id.toLowerCase() : catalogBuildSlug(build, host.platform)) === own;
+  const rank = catalogBuildsForHost(entry, host.totalMemBytes, host.platform, host.gpu).findIndex(isOwn);
+  if (rank !== -1) return rank;
+  const build = entry.builds.find(isOwn);
+  return build === undefined || (fitsGpu(build) && catalogFitsMemory(build, host.totalMemBytes)) ? -1 : Infinity;
+}
 
 export function recommendedCatalogMeta(
   model: {

@@ -20,6 +20,7 @@ import {
   planChip,
   type PlanChipView,
   startModel,
+  wordsText,
 } from '../ui/src/pages/chat/composer-tools.js';
 import { RenameDialog } from '../ui/src/pages/chat/conversation-actions.js';
 import { type PlanArm, pickedVariants, storeVariant } from '../ui/src/pages/chat/drafts.js';
@@ -148,21 +149,34 @@ describe('modelBases', () => {
     expect(flash.base).toBe('Qwen3.8-Flash-Next');
     expect(flash.state).toBe('loaded');
     expect(flash.stateVariant).toBeUndefined();
-    expect(flash.facts).toEqual(['256K context', 'GGUF', '111 GB']);
+    expect(flash.facts).toEqual(['reads 190K words', 'GGUF', '111 GB']);
     const qwen = rows.find((row) => row.base === 'Qwen3.8-27B')!;
-    expect(qwen.facts).toEqual(['3 quantizations', '256K context']);
+    expect(qwen.facts).toEqual(['3 versions', 'reads 190K words']);
     expect(qwen.variants[0]!.facts).toEqual(['GGUF', '16.5 GB']);
     expect(qwen.variants[2]!.facts).toEqual(['MLX', '55.6 GB']);
     expect(rows.find((row) => row.base === 'zeta')!.variants[1]!.facts).toEqual(['MLX']);
   });
 
+  it('says a context window in words, rounded down to two digits', () => {
+    expect([0, 1024, 8192, 40960, 131072, 262144, 1048576, 2097152].map(wordsText)).toEqual([
+      '0 words',
+      '760 words',
+      '6.1K words',
+      '30K words',
+      '98K words',
+      '190K words',
+      '780K words',
+      '1.5M words',
+    ]);
+  });
+
   it('contexts that differ inside a base: "up to" on the base, the context on each quantization', () => {
     const models = [build('a-q4', 'a', 'Q4_0', 1, { contextTokens: 40960 }), build('a-q8', 'a', 'Q8_0', 2)];
     const [row] = modelBases(host({ models }), new Set(), 'chat', null, {});
-    expect(row!.facts).toEqual(['2 quantizations', 'up to 256K context']);
+    expect(row!.facts).toEqual(['2 versions', 'reads up to 190K words']);
     expect(row!.variants.map((v) => v.facts)).toEqual([
-      ['MLX', '1.0 GB', '40K context'],
-      ['MLX', '2.0 GB', '256K context'],
+      ['MLX', '1.0 GB', 'reads 30K words'],
+      ['MLX', '2.0 GB', 'reads 190K words'],
     ]);
   });
 
@@ -197,6 +211,20 @@ describe('modelBases', () => {
 
   it('the chat is on M while memory holds XL: M is preselected', () => {
     expect(bases({}, [XL.id], M.id).find((row) => row.base === 'Qwen3.8-27B')!.preselect).toBe(M.id);
+  });
+
+  it('the recommended quantization comes first and is preselected, after a model in memory and the last pick', () => {
+    const picks = [M, XL, AGENTS].map((model) => (model === XL ? { ...model, recommendedBuild: true } : model));
+    const row = (resident: string[], picked: Record<string, string> = {}) =>
+      modelBases(host({ models: picks }), new Set(resident), 'chat', null, picked).find(
+        (entry) => entry.base === 'Qwen3.8-27B',
+      )!;
+    expect(row([]).preselect).toBe(XL.id);
+    expect(row([]).variants[0]).toMatchObject({ id: XL.id, recommended: true });
+    expect(row([]).variants.filter((variant) => variant.recommended === true)).toHaveLength(1);
+    expect(row([], { 'qwen3.8-27b': M.id }).preselect).toBe(M.id);
+    expect(row([M.id]).preselect).toBe(M.id);
+    expect(row([M.id]).variants[0]!.id).toBe(M.id);
   });
 
   it('propagates recommended metadata, sorts recommended bases by curated order within each state rank, and populates effort notes and defaultValue', () => {

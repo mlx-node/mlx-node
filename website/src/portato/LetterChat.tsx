@@ -1,4 +1,4 @@
-import { conversations, run } from '@/data/portato-run';
+import { chatModel, conversations } from '@/data/portato-run';
 import { ChatThread } from '@dashboard/components/chat-thread';
 import type { ReactNode } from 'react';
 
@@ -16,12 +16,12 @@ const MIN = 400;
 const MAX = 704;
 
 /**
- * Bento, chat: the recorded reply to the photo of a letter (the /portato hero's turn) as the app's thread draws it,
- * over the app's message box. The box sits at the bottom of the cell, as it sits at the bottom of the app's window.
+ * Bento, chat: the recorded reply to the photo of a letter as the app's thread draws it, over the app's message box.
+ * The box sits at the bottom of the cell, as it sits at the bottom of the app's window.
  *
  * The play: the thread while the model thinks (the app's live Thought row), then the answer arriving at the turn's
- * recorded decode speed, then the stats line. The waits are cut short: the 8.7 s before the first token is not
- * played, and the 15.2 s of thinking pass on the row's own clock in `thinkSeconds`. The answer's share of the turn's
+ * recorded decode speed, then the stats line. The waits are cut short: the time before the first token is not
+ * played, and the 4.36 s of thinking pass on the row's own clock in `thinkSeconds`. The answer's share of the turn's
  * tokens is not recorded, so it is the turn's tokens less the thinking time at the decode speed.
  */
 export function LetterChat() {
@@ -56,7 +56,7 @@ export function LetterChat() {
             turn={{ turnId: 'letter', phase: 'running', startedAt: user.ts, wait: null }}
             asOfMs={thought.ts}
             lastEnd={null}
-            model={run.model.checkpoint}
+            model={chatModel.checkpoint}
           />,
         ),
       }}
@@ -68,7 +68,7 @@ export function LetterChat() {
           turns={shown.turns}
           turn={null}
           lastEnd={null}
-          model={run.model.checkpoint}
+          model={chatModel.checkpoint}
         />,
       )}
     </Stage>

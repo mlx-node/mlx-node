@@ -541,8 +541,8 @@ models and one Delete. The chat builds:
 | ------------------ | ---------- | ------------------------------- | -------- |
 | Qwen3.8-27B        | UD-Q4_K_XL | `qwen3.8-27b-gguf`              | 18.6 GB  |
 | Qwen3.8-27B        | UD-Q4_K_M  | `qwen3.8-27b-gguf-ud-q4_k_m`    | 17.5 GB  |
-| Inkling-2-Mini     | UD-Q4_K_XL | `inkling-2-mini-gguf`           | 18.7 GB  |
 | Inkling-2-Mini     | UD-Q4_K_M  | `inkling-2-mini-gguf-ud-q4_k_m` | 17.7 GB  |
+| Inkling-2-Mini     | UD-Q4_K_XL | `inkling-2-mini-gguf`           | 18.7 GB  |
 | Inkling-2-Mini     | Original   | `inkling-2-mini`                | 20.2 GB  |
 | Qwen3.8-Flash-Next | UD-Q4_K_XL | `qwen3.8-flash-next-gguf`       | 112.2 GB |
 | Hy4-flash          | Q4_K_M     | `hy4-flash-gguf`                | 169.4 GB |
@@ -2846,6 +2846,9 @@ The page is `ui/src/pages/chat.tsx` plus `ui/src/pages/chat/`.
   badge hides under 520 px of composer, and in Work it is drawn whenever the row has room for it (while no folder is
   chosen, with the folder label at its floor), else not at all). The quantization is in the popover's middle list, and
   the pill's title and its name always say it (`Qwen3.8-27B-UD-Q4_K_XL, Thinking: High`), the title the full id. The
+  picker speaks to people who do not know LLMs: a quantization is a "version", a loaded model is "Ready", and a context
+  window is the number of English words that fit (`wordsText`, 0.75 words per token, rounded down). The Engine page keeps
+  the technical words. The
   popover is a cascade: one row per base on the left, the quantizations of the open base in the middle, and Thinking
   effort on the right (see **Thinking**): Model → Quantization → Thinking effort for a base with several
   quantizations, Model → Thinking effort for a base with one (its levels take the middle column), and no Thinking
@@ -4775,6 +4778,10 @@ class of bug is deleted rather than mitigated. What remains:
   "Engine only" device also starts and stops the engine, reads the models, catalog and downloads, starts a catalog
   download and cancels one. It deletes no model, replaces no folder and learns no path on this disk. The whole list is
   one file, `packages/desktop/src/remote/manage.ts` (see [The engine and models of a paired host](#the-engine-and-models-of-a-paired-host)).
+- **"Engine only" sharing limits computers, not phones.** A phone has no agent to lend an engine to, so its request
+  always asks for Full control, and the dialog names it and offers no other access. The owner still approves each
+  request. The gateway keeps `mobile` only from the pairing, so a paired computer cannot get past an "Engine only"
+  setting with a later call. "Off" cuts off every device.
 - **Mutations are still the dangerous part** — model delete, cache clear, model cache delete, session rename/delete —
   and they are reachable by anything that gets the port. The port is minted
   by MAIN, transferred once to the Control Panel window it created, and consumed on receipt.

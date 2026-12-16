@@ -38,7 +38,7 @@ import {
 } from '../src/chat/work-git.js';
 import { createDashboardRuntime, type ChatRuntimeOptions, type DashboardRuntime } from '../src/runtime.js';
 import type * as Page from '../ui/src/lib/chat-types.js';
-import { endpointModel, FAKE_AGENT, INFERENCE_TOKEN, readScenario, until } from './helpers/chat-fake.js';
+import { endpointModel, FAKE_AGENT, INFERENCE_TOKEN, readRecords, readScenario, until } from './helpers/chat-fake.js';
 import { startFakeEngine, type FakeEngine } from './helpers/fake-engine.js';
 
 const POSIX = process.platform !== 'win32';
@@ -773,13 +773,8 @@ describe.runIf(POSIX)('the busy guard (fake agent, fake git)', () => {
 
   /** How many requests of `method` the agent got. */
   function received(method: string): number {
-    const file = join(base, 'agent.jsonl');
-    if (!existsSync(file)) return 0;
-    return readFileSync(file, 'utf8')
-      .split('\n')
-      .filter((line) => line !== '')
-      .map((line) => JSON.parse(line) as { kind: string; msg?: { method?: string } })
-      .filter((entry) => entry.kind === 'in' && entry.msg?.method === method).length;
+    const entries = readRecords(join(base, 'agent.jsonl')) as Array<{ kind?: string; msg?: { method?: string } }>;
+    return entries.filter((entry) => entry.kind === 'in' && entry.msg?.method === method).length;
   }
 
   // Mutations: the create's check of a running switch removed (the session is made); the message's check removed (the

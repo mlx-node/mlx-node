@@ -1,0 +1,130 @@
+import SwiftUI
+
+/// Every animation of the app. With Reduce Motion each one becomes a short crossfade.
+enum Motion {
+  static let smooth = Animation.spring(duration: 0.4, bounce: 0)
+  static let snappy = Animation.spring(duration: 0.26, bounce: 0.12)
+  static let exit = Animation.easeOut(duration: 0.18)
+  static let reduced = Animation.easeOut(duration: 0.15)
+
+  static func pick(_ animation: Animation, reduce: Bool) -> Animation { reduce ? reduced : animation }
+}
+
+private struct MotionModifier<V: Equatable>: ViewModifier {
+  @Environment(\.accessibilityReduceMotion) private var reduce
+  let animation: Animation
+  let value: V
+  func body(content: Content) -> some View {
+    content.animation(Motion.pick(animation, reduce: reduce), value: value)
+  }
+}
+
+private struct TravelModifier: ViewModifier {
+  @Environment(\.accessibilityReduceMotion) private var reduce
+  let phase: TransitionPhase
+  let enter: CGSize
+  let leave: CGSize
+  func body(content: Content) -> some View {
+    let offset = phase == .willAppear ? enter : phase == .didDisappear ? leave : .zero
+    content.opacity(phase.isIdentity ? 1 : 0).offset(reduce ? .zero : offset)
+  }
+}
+
+/// Moves by a fixed distance and fades; only fades with Reduce Motion.
+struct Travel: Transition {
+  var enter: CGSize
+  var leave: CGSize
+  func body(content: Content, phase: TransitionPhase) -> some View {
+    content.modifier(TravelModifier(phase: phase, enter: enter, leave: leave))
+  }
+}
+
+extension AnyTransition {
+  /// The old one is gone before the new one comes.
+  static var swap: AnyTransition {
+    .asymmetric(
+      insertion: .opacity.animation(.easeOut(duration: 0.2).delay(0.1)),
+      removal: .opacity.animation(.easeOut(duration: 0.1)))
+  }
+  static var rise: AnyTransition { AnyTransition(Travel(enter: CGSize(width: 0, height: 8), leave: .zero)) }
+  /// The next pairing stage comes from the right, and the old one leaves to the left.
+  static var stage: AnyTransition {
+    AnyTransition(Travel(enter: CGSize(width: 36, height: 0), leave: CGSize(width: -36, height: 0)))
+  }
+  static var fromBottom: AnyTransition {
+    AnyTransition(Travel(enter: CGSize(width: 0, height: 120), leave: CGSize(width: 0, height: 24)))
+  }
+}
+
+private struct Shimmer: ViewModifier {
+  @Environment(\.accessibilityReduceMotion) private var reduce
+  let isOn: Bool
+  let low: Double
+
+  func body(content: Content) -> some View {
+    if isOn, !reduce {
+      content.mask {
+        GeometryReader { proxy in
+          LinearGradient(
+            stops: [
+              .init(color: .black.opacity(low), location: 0.34), .init(color: .black, location: 0.5),
+              .init(color: .black.opacity(low), location: 0.66),
+            ], startPoint: .leading, endPoint: .trailing
+          )
+          .frame(width: proxy.size.width * 3)
+          // Not one animation that repeats for ever: each return to the screen adds one, and their sum moves the mask
+          // off the text.
+          .phaseAnimator([false, true]) { mask, moved in
+            mask.offset(x: moved ? 0 : -proxy.size.width * 2)
+          } animation: { moved in
+            moved ? .linear(duration: 1.6) : nil
+          }
+        }
+      }
+    } else {
+      content
+    }
+  }
+}
+
+private struct Pulse: ViewModifier {
+  @Environment(\.accessibilityReduceMotion) private var reduce
+  let isOn: Bool
+  func body(content: Content) -> some View {
+    if isOn, !reduce {
+      content.phaseAnimator([1.0, 0.35]) { view, opacity in
+        view.opacity(opacity)
+      } animation: { _ in
+        .easeInOut(duration: 0.8)
+      }
+    } else {
+      content
+    }
+  }
+}
+
+/// One short side to side move each time `count` goes up.
+private struct Shake: ViewModifier {
+  @Environment(\.accessibilityReduceMotion) private var reduce
+  let count: Int
+  func body(content: Content) -> some View {
+    let width = reduce ? 0.0 : 1
+    content.keyframeAnimator(initialValue: 0.0, trigger: count) { view, x in
+      view.offset(x: x * width)
+    } keyframes: { _ in
+      LinearKeyframe(-8, duration: 0.06)
+      LinearKeyframe(8, duration: 0.09)
+      LinearKeyframe(-5, duration: 0.08)
+      LinearKeyframe(0, duration: 0.07)
+    }
+  }
+}
+
+extension View {
+  func motion<V: Equatable>(_ animation: Animation, value: V) -> some View {
+    modifier(MotionModifier(animation: animation, value: value))
+  }
+  func shimmer(_ isOn: Bool = true, low: Double = 0.4) -> some View { modifier(Shimmer(isOn: isOn, low: low)) }
+  func pulse(_ isOn: Bool) -> some View { modifier(Pulse(isOn: isOn)) }
+  func shake(_ count: Int) -> some View { modifier(Shake(count: count)) }
+}

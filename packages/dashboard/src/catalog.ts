@@ -65,6 +65,8 @@ export interface CatalogBuildItem {
   preferOnUnifiedCuda?: boolean;
   /** Offer exclusively this build on unified-memory CUDA hosts and hide it on non-unified hosts. */
   unifiedCudaOnly?: boolean;
+  /** From this much device memory in GiB on, this build comes before the other builds of its entry. */
+  preferFromMemoryGb?: number;
   /**
    * The sidecar source a job plans for this repo: the build's `assetsRepo` only when {@link hfRepo} is the build's
    * GGUF repo. A platform-override build plans none, and serving the raw field would pin an update badge its marker
@@ -405,6 +407,7 @@ function buildWithState(
     ...(build.minGpuMemoryGb !== undefined ? { minGpuMemoryGb: build.minGpuMemoryGb } : {}),
     ...(build.preferOnUnifiedCuda ? { preferOnUnifiedCuda: true } : {}),
     ...(build.unifiedCudaOnly ? { unifiedCudaOnly: true } : {}),
+    ...(build.preferFromMemoryGb !== undefined ? { preferFromMemoryGb: build.preferFromMemoryGb } : {}),
     ...(hfRepo === build.hfRepo && build.assetsRepo !== undefined ? { assetsRepo: build.assetsRepo } : {}),
     slug,
     installed,

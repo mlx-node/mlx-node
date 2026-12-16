@@ -136,7 +136,11 @@ function toRequest(req: http.IncomingMessage, port: number): Request {
   return new Request(`http://127.0.0.1:${String(port)}${req.url ?? '/'}`, { method: req.method ?? 'GET', headers });
 }
 
-export async function startFakeRelay(keys: { hostKey: string; accessKey: string }): Promise<FakeRelay> {
+/** `listenPort`: 0 for a free one. */
+export async function startFakeRelay(
+  keys: { hostKey: string; accessKey: string },
+  listenPort = 0,
+): Promise<FakeRelay> {
   const mod = (await import(/* @vite-ignore */ RELAY_MODULE_PATH)) as RelayModule;
   const sockets = new Map<FakeWebSocket, string[]>();
   const nodeSockets = new Set<RemoteWebSocket>();
@@ -219,7 +223,7 @@ export async function startFakeRelay(keys: { hostKey: string; accessKey: string 
     });
   });
 
-  await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
+  await new Promise<void>((resolve) => server.listen(listenPort, '127.0.0.1', resolve));
   const port = (server.address() as AddressInfo).port;
 
   return {

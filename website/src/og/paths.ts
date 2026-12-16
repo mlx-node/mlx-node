@@ -5,7 +5,7 @@ import { type RouteMeta, routes } from '../data/routes.ts';
 export const FALLBACK_IMAGE = '/og.png';
 
 export const HOME_IMAGE_ALT =
-  'Portato: run local models on your own device. A menu bar app for chat and coding work, on an Apple Silicon Mac, an NVIDIA DGX Spark or an NVIDIA RTX Spark.';
+  'Portato: run local models on your own device. A desktop app for chat and coding work, with an iPhone app, on an Apple Silicon Mac, an NVIDIA DGX Spark or an NVIDIA RTX Spark.';
 
 /** The card route of a page: `/` is `/og/index.png`, `/docs/lm` is `/og/docs/lm.png`. */
 export function ogImagePath(route: RouteMeta): string {

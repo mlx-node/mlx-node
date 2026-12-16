@@ -1,9 +1,12 @@
 import { Badge } from '@/components/arc/badge/badge';
 import { ActionLink } from '@/components/arc/blocks/hero-section/hero-content';
-import { RELEASE } from '@/data/links';
+import { IPHONE_BUILD, RELEASE } from '@/data/links';
 import { portatoBuilds, statusLabel, type SupportStatus } from '@/data/models';
 import { FactTable, type FactColumn } from '@/ui/FactTable';
+import { JoinedCells, type JoinedCell } from '@/ui/JoinedCells';
 import { SectionHeader } from '@/ui/SectionHeader';
+import { TermList, type Term } from '@/ui/TermList';
+import type { ReactNode } from 'react';
 
 import l from '../landing.module.css';
 import styles from './portato.module.css';
@@ -15,6 +18,59 @@ const COLUMNS: FactColumn[] = [
   { key: 'notes', label: 'Notes' },
 ];
 
+const CELLS: JoinedCell[] = [
+  { title: 'The engine', text: 'The same native engine as the npm packages, with its native kernels.' },
+  { title: 'A local server', text: 'It listens on 127.0.0.1 on a port picked at start and needs a token.' },
+  {
+    title: 'The mlx command',
+    text: (
+      <>
+        At launch the app creates <span className={l.nowrap}>~/.mlx-node/bin/mlx</span>. It does not overwrite another
+        command and does not edit your shell files.
+      </>
+    ),
+  },
+  {
+    title: 'The agent',
+    text: 'The coding agent behind Chat and Work. It updates on its own schedule from the menu.',
+  },
+];
+
+const PLACES: Term[] = [
+  {
+    term: 'Models',
+    detail: (
+      <>
+        <code>~/.mlx-node/models</code>, shared with the CLI. <code>MLX_MODELS_DIR</code> changes it.
+      </>
+    ),
+  },
+  {
+    term: 'The mlx command',
+    detail: (
+      <>
+        <code>~/.mlx-node/bin/mlx</code>, created at launch.
+      </>
+    ),
+  },
+  {
+    term: 'Sessions',
+    detail: (
+      <>
+        Read from <code>~/.mlx-agent</code> and <code>~/.mlx-node/chat/chat-agent</code>.
+      </>
+    ),
+  },
+  {
+    term: 'Traces, metrics and the cache',
+    detail: (
+      <>
+        Under <code>~/.mlx-node</code>.
+      </>
+    ),
+  },
+];
+
 /** "Preview" is a neutral outlined badge: status colors are kept for real status. */
 const badge = (status: SupportStatus) => (
   <Badge tone="neutral" outline={status === 'preview'}>
@@ -23,10 +79,12 @@ const badge = (status: SupportStatus) => (
 );
 
 /**
- * Every download link is the latest release page, never a file: file names carry a version (O14). The table names the
- * kind of file only.
+ * The builds, then what the one download holds and how other tools use its engine. Every download link is the latest
+ * release page, never a file: file names carry a version (O14). The table names the kind of file only. `command` is the
+ * island the page passes in: the Claude Code command with its Copy button. `in-the-box`, `menu-bar-title` and
+ * `places-title` are ids that links from elsewhere use.
  */
-export default function Download() {
+export default function Download({ command }: { command: ReactNode }) {
   return (
     <section id="download" className={l.section} aria-labelledby="download-title">
       <div className={l.inner}>
@@ -43,18 +101,53 @@ export default function Download() {
             action={{ label: 'Open the latest release', href: RELEASE, external: true }}
           />
         </SectionHeader>
-        <div className={styles.block}>
-          <FactTable
-            caption="Portato builds"
-            columns={COLUMNS}
-            rows={portatoBuilds.map((row) => ({ ...row, status: badge(row.status) }))}
-          />
-          <p className={l.note}>
-            Install steps for each system are in the Portato guide.{' '}
-            <a className={l.link} href="/docs/portato#install">
-              Read the Portato guide
-            </a>
-          </p>
+        <div className={styles.stack}>
+          <div className={styles.block}>
+            <FactTable
+              caption="Portato builds"
+              columns={COLUMNS}
+              rows={portatoBuilds.map((row) => ({ ...row, status: badge(row.status) }))}
+            />
+            <p className={l.note}>
+              Install steps for each system are in the Portato guide.{' '}
+              <a className={l.link} href="/docs/portato#install">
+                Read the Portato guide
+              </a>
+            </p>
+            <p className={l.note}>
+              Portato for iPhone is a preview that you build with Xcode.{' '}
+              <a className={l.link} href={IPHONE_BUILD}>
+                Build the iPhone app
+              </a>
+            </p>
+          </div>
+          <div id="in-the-box" className={styles.block}>
+            <h3 id="in-the-box-title" className={l.subheading}>
+              One download, the whole stack
+            </h3>
+            <JoinedCells cells={CELLS} row />
+          </div>
+          <div className={styles.pair}>
+            <div className={styles.block}>
+              <h3 id="menu-bar-title" className={l.subheading}>
+                Use the engine in other tools
+              </h3>
+              <p className={styles.prose}>
+                Claude Code and Codex can run on the same engine. In the menu of Portato&apos;s status icon, pick Copy
+                Claude Code Command or Copy Codex Command, then paste it in a terminal.
+              </p>
+              {command}
+              <p className={l.note}>
+                The app fills in the port and the token. They change each time the engine starts.
+              </p>
+            </div>
+            <div className={styles.block}>
+              <h3 id="places-title" className={l.subheading}>
+                Where things live
+              </h3>
+              <TermList items={PLACES} />
+            </div>
+          </div>
         </div>
       </div>
     </section>

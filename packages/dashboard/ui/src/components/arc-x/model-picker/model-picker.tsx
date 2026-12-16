@@ -58,6 +58,8 @@ export interface ModelVariantOption {
   state: 'loaded' | 'loading' | 'idle';
   /** "GGUF", "17.6 GB": joined with " · " after the state word. */
   facts: readonly string[];
+  /** The one quantization of its base that fits the engine's computer best: draws the quiet "Recommended" tag. */
+  recommended?: boolean;
   /** e.g. "small for Work"; drawn with a warning icon. */
   warning?: string;
   /** Absent or no levels: no Effort row, and a pick sends no level. */
@@ -924,6 +926,7 @@ export function ModelPicker(props: ModelPickerProps): ReactElement {
           <span className={styles.itemText}>
             <span className={styles.itemName}>
               <span className={styles.itemNameText}>{variant.label}</span>
+              {variant.recommended === true ? <span className={styles.default}>{CHAT.modelRecommended}</span> : null}
             </span>
             <VariantFacts state={variant.state} facts={variant.facts} warning={variant.warning} />
           </span>

@@ -1034,6 +1034,164 @@ describe('Send and Discard of one draft', () => {
   });
 });
 
+describe('A draft in a conversation and its forks', () => {
+  const input = { account: DANA, to: 'sam@example.com', subject: 'Plan', body: 'Thursday.' };
+
+  /** `orig`, its fork `copy`, and the fork of that one, `copy2`; `remove` deletes one as the Chat service does. */
+  async function line(root?: string): Promise<Harness & { remove: (id: string) => Promise<void> }> {
+    const parents = new Map<string, string | null>([
+      ['orig', null],
+      ['copy', 'orig'],
+      ['copy2', 'copy'],
+      ['other', null],
+    ]);
+    const h = harness({}, root);
+    h.service.attach({
+      servedChanged: () => {},
+      stateChanged: () => {},
+      forks: () => ({ parents, forking: [] }),
+    });
+    await connected(h);
+    return Object.assign(h, {
+      remove: async (id: string): Promise<void> => {
+        await h.service.leaveConversation(id);
+        parents.delete(id);
+        await h.service.forgetConversation(id);
+      },
+    });
+  }
+  const states = async (h: Harness, id: string): Promise<Record<string, string>> =>
+    Object.fromEntries(Object.entries((await h.service.draftsOf(id)).drafts).map(([call, r]) => [call, r.state]));
+
+  it('a fork shows what became of a sent, an unknown and a discarded draft, and sends none of them again', async () => {
+    const h = await line();
+    await h.service.send('orig', 'call_s', input);
+    h.google.send = 'lost';
+    expect(await reason(h.service.send('orig', 'call_u', input))).toBe('delivery-unknown');
+    h.google.send = 'ok';
+    await h.service.discard('orig', 'call_d');
+    const sends = h.google.sends();
+
+    const sent = (await h.service.draftsOf('orig')).drafts.call_s;
+    expect(sent).toMatchObject({ state: 'sent', messageId: 'sent1', ...input });
+    for (const id of ['copy', 'copy2']) {
+      expect(await states(h, id)).toEqual({ call_s: 'sent', call_u: 'unknown', call_d: 'discarded' });
+      expect((await h.service.draftsOf(id)).drafts.call_s).toEqual(sent);
+      expect(await reason(h.service.send(id, 'call_s', input))).toBe('already-sent');
+      expect(await reason(h.service.send(id, 'call_u', input))).toBe('delivery-unknown');
+      expect(await reason(h.service.send(id, 'call_d', input))).toBe('discarded');
+      expect(await reason(h.service.discard(id, 'call_s'))).toBe('already-sent');
+      expect(await reason(h.service.discard(id, 'call_u'))).toBe('delivery-unknown');
+      expect(await reason(h.service.markNotSent(id, 'call_s'))).toBe('already-sent');
+    }
+    expect(h.google.sends()).toBe(sends);
+    expect(await states(h, 'other')).toEqual({});
+    await h.service.close();
+  });
+
+  it.each([
+    ['the copy', 'copy', 'orig'],
+    ['the original', 'orig', 'copy'],
+    ['a fork of the fork', 'copy2', 'orig'],
+  ])('a Send from %s after the fork is refused everywhere else', async (_, from, to) => {
+    const h = await line();
+    await h.service.send(from, 'call_1', input);
+    expect(await states(h, to)).toEqual({ call_1: 'sent' });
+    expect(await reason(h.service.send(to, 'call_1', input))).toBe('already-sent');
+    expect(h.google.delivered).toBe(1);
+    await h.service.close();
+  });
+
+  it('two Sends of one draft at the same moment: one goes, and the other conversation reads it as sending', async () => {
+    const h = await line();
+    const gate = opened();
+    h.google.sendGate = gate.gate;
+    const first = h.service.send('copy', 'call_1', input);
+    expect(await reason(h.service.send('orig', 'call_1', input))).toBe('sending');
+    await until(() => h.google.sends() === 1);
+    expect(await states(h, 'orig')).toEqual({ call_1: 'sending' });
+    expect(await states(h, 'other')).toEqual({});
+    expect(await reason(h.service.discard('copy2', 'call_1'))).toBe('sending');
+    gate.open();
+    await first;
+    expect(await states(h, 'orig')).toEqual({ call_1: 'sent' });
+    expect(h.google.delivered).toBe(1);
+    await h.service.close();
+  });
+
+  it('Mark as not sent opens the draft in every conversation of the line, for one Send', async () => {
+    const h = await line();
+    h.google.send = 'lost';
+    expect(await reason(h.service.send('orig', 'call_1', input))).toBe('delivery-unknown');
+    h.google.send = 'ok';
+    await h.service.markNotSent('copy', 'call_1');
+    expect(await states(h, 'orig')).toEqual({});
+    await h.service.send('copy', 'call_1', input);
+    expect(await reason(h.service.send('orig', 'call_1', input))).toBe('already-sent');
+    await h.service.close();
+  });
+
+  it('a deleted original and a deleted fork leave what they sent to the rest of the line', async () => {
+    const h = await line();
+    await h.service.send('orig', 'call_1', input);
+    await h.service.send('copy', 'call_2', input);
+    await h.remove('copy');
+    expect(await states(h, 'orig')).toEqual({ call_1: 'sent', call_2: 'sent' });
+    await h.remove('orig');
+    expect(await states(h, 'copy2')).toEqual({ call_1: 'sent', call_2: 'sent' });
+    expect(await reason(h.service.send('copy2', 'call_1', input))).toBe('already-sent');
+    expect(await reason(h.service.send('copy2', 'call_2', input))).toBe('already-sent');
+    expect(h.google.delivered).toBe(2);
+    await h.remove('copy2');
+    expect(readdirSync(join(h.root, 'drafts'))).toEqual([]);
+    await h.service.close();
+  });
+
+  it('a fork whose line an earlier version broke still refuses a draft that has a record anywhere', async () => {
+    const h = await line();
+    await h.service.send('orig', 'call_1', input);
+    h.google.send = 'lost';
+    expect(await reason(h.service.send('orig', 'call_u', input))).toBe('delivery-unknown');
+    h.google.send = 'ok';
+    // The earlier version deleted `copy` and kept no name of its original.
+    const parents = new Map<string, string | null>([
+      ['orig', null],
+      ['copy2', 'copy'],
+    ]);
+    h.service.attach({ servedChanged: () => {}, stateChanged: () => {}, forks: () => ({ parents, forking: [] }) });
+    expect(await states(h, 'copy2')).toEqual({});
+    expect(await reason(h.service.send('copy2', 'call_1', input))).toBe('already-sent');
+    expect((await h.service.send('copy2', 'call_2', input)).draft.state).toBe('sent');
+
+    // "Not sent" opens it from the broken side too, and then one Send goes.
+    expect(await reason(h.service.markNotSent('copy2', 'call_1'))).toBe('already-sent');
+    expect(await reason(h.service.send('copy2', 'call_u', input))).toBe('delivery-unknown');
+    expect(await reason(h.service.discard('copy2', 'call_u'))).toBe('delivery-unknown');
+    const delivered = h.google.delivered;
+    await h.service.markNotSent('copy2', 'call_u');
+    expect(await states(h, 'orig')).toEqual({ call_1: 'sent' });
+    expect((await h.service.send('copy2', 'call_u', input)).draft.state).toBe('sent');
+    expect(await reason(h.service.send('orig', 'call_u', input))).toBe('already-sent');
+    expect(h.google.delivered).toBe(delivered + 1);
+    await h.service.close();
+  });
+
+  it('a records file that does not read sends nothing from any conversation of the line', async () => {
+    const root = mkdtempSync(join(tmpdir(), 'mlx-gmail-svc-'));
+    mkdirSync(join(root, 'drafts'));
+    writeFileSync(join(root, 'drafts', 'orig.json'), 'not json');
+    const h = await line(root);
+    for (const id of ['orig', 'copy', 'copy2']) {
+      expect(await reason(h.service.draftsOf(id))).toBe('drafts-unreadable');
+      expect(await reason(h.service.send(id, 'call_1', input))).toBe('drafts-unreadable');
+    }
+    expect(h.google.sends()).toBe(0);
+    expect((await h.service.send('other', 'call_9', input)).draft.state).toBe('sent');
+    expect(readFileSync(join(root, 'drafts', 'orig.json'), 'utf8')).toBe('not json');
+    await h.service.close();
+  });
+});
+
 describe('Disconnect that cannot finish', () => {
   it('turns Gmail off and saves that first; a failed revoke stays pending and is tried again at start', async () => {
     const h = harness();

@@ -54,8 +54,18 @@ type State = ModelBaseOption['state'];
 
 const STATE_RANK: Record<State, number> = { loaded: 0, loading: 1, idle: 2 };
 
+/** How much text fits in `tokens`, in English words, rounded down: "190K words". The phone's `Formats.words`. */
+export function wordsText(tokens: number): string {
+  const words = tokens * 0.75;
+  if (words < 1) return '0 words';
+  const step = 10 ** Math.max(0, Math.floor(Math.log10(words)) - 1);
+  const value = Math.floor(words / step) * step;
+  if (value < 1_000) return `${value} words`;
+  return value < 1_000_000 ? `${value / 1_000}K words` : `${value / 1_000_000}M words`;
+}
+
 function contextText(tokens: number): string {
-  return fill(CHAT.modelContext, { n: Math.round(tokens / 1024) });
+  return fill(CHAT.modelContext, { words: wordsText(tokens) });
 }
 
 /** Smallest on disk first, unknown sizes last, equal sizes by label. */
@@ -98,8 +108,8 @@ function effortOf(
 
 /**
  * The picker rows: one per base, each with its quantizations. Both lists put the model in memory first, then the model
- * in load, then the rest (recommended bases in curated catalog order, then bases by name without case; quantizations by
- * size). `value` is the conversation's model; `picked` is the last model picked per base (keys in lower case);
+ * in load, then the rest (recommended bases in curated catalog order, then bases by name without case; the recommended
+ * quantization, then the others by size). `value` is the conversation's model; `picked` is the last model picked per base (keys in lower case);
  * `thinking` gives each model its levels.
  */
 export function modelBases(
@@ -123,7 +133,11 @@ export function modelBases(
   const bases: Array<{ option: ModelBaseOption; rank: number; recommendedOrder: number }> = [];
   for (const [base, members] of groups) {
     const sized = [...members].sort(bySize);
-    const ordered = [...sized].sort((a, b) => STATE_RANK[stateOf(a.id)] - STATE_RANK[stateOf(b.id)]);
+    const ordered = [...sized].sort(
+      (a, b) =>
+        STATE_RANK[stateOf(a.id)] - STATE_RANK[stateOf(b.id)] ||
+        Number(b.recommendedBuild === true) - Number(a.recommendedBuild === true),
+    );
     const contexts = members.flatMap((model) => (model.contextTokens === null ? [] : [model.contextTokens]));
     const differ = contexts.some((tokens) => tokens !== contexts[0]);
     const home = members.some((model) => model.id === value);
@@ -132,6 +146,7 @@ export function modelBases(
       if (model.sizeBytes !== null) facts.push(formatBytes(model.sizeBytes));
       if (differ && model.contextTokens !== null) facts.push(contextText(model.contextTokens));
       const option: ModelVariantOption = { id: model.id, label: model.variant, state: stateOf(model.id), facts };
+      if (model.recommendedBuild === true) option.recommended = true;
       if (small(model)) option.warning = CHAT.modelSmall;
       const effort = thinking === undefined ? null : effortOf(model, home, thinking.level, thinking.busy);
       if (effort !== null) option.effort = effort;
@@ -142,14 +157,14 @@ export function modelBases(
     const stateVariant = loading ?? loaded;
     const most = contexts.length === 0 ? null : Math.max(...contexts);
     const context =
-      most === null ? [] : [differ ? fill(CHAT.modelContextUpTo, { n: Math.round(most / 1024) }) : contextText(most)];
+      most === null ? [] : [differ ? fill(CHAT.modelContextUpTo, { words: wordsText(most) }) : contextText(most)];
     const facts =
       variants.length === 1
         ? [...context, ...variants[0]!.facts]
         : [fill(CHAT.modelQuantCount, { n: variants.length }), ...context];
     const lastId = picked[base.toLowerCase()];
     const preselect =
-      [value, loaded?.id, loading?.id, lastId].find(
+      [value, loaded?.id, loading?.id, lastId, members.find((model) => model.recommendedBuild === true)?.id].find(
         (id) => id !== undefined && id !== null && members.some((model) => model.id === id),
       ) ?? sized[0]!.id;
     const option: ModelBaseOption = {
@@ -201,7 +216,8 @@ export function modelBases(
 export function startModel(host: ChatHostState | null, stored: string | null): string | null {
   if (host === null || host.models.length === 0) return null;
   const served = (id: string | null): id is string => id !== null && host.models.some((model) => model.id === id);
-  const inMemory = host.resident.find((entry) => served(entry.modelId))?.modelId ?? null;
+  const resident = host.resident.filter((entry) => served(entry.modelId)).map((entry) => entry.modelId);
+  const inMemory = resident.find((id) => id === host.defaultModelId) ?? resident[0] ?? null;
   for (const id of [inMemory, host.loading[0]?.modelId ?? null, stored, host.defaultModelId]) if (served(id)) return id;
   return host.models[0]!.id;
 }

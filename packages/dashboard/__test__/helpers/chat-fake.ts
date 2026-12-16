@@ -524,6 +524,8 @@ export interface FakeServiceOptions {
   live?: ChatServiceOptions['live'];
   /** The temp roots Auto covers (default: none); `'default'` leaves the service's own default. */
   tempRoots?: ChatServiceOptions['tempRoots'] | 'default';
+  /** The computer that runs the engine (default: the service's own reading). */
+  engineHost?: ChatServiceOptions['engineHost'];
   /** Read at each service start (a Control Panel restart reads MAIN's ledger again). */
   appEnds?: () => ChatServiceOptions['appEnds'];
   onBusyChange?: ChatServiceOptions['onBusyChange'];
@@ -627,6 +629,7 @@ export function fakeService(name: string, options: FakeServiceOptions = {}): Fak
       workAgentHome: join(root, 'agent-home'),
       homeDir: userHome,
       ...(options.tempRoots === 'default' ? {} : { tempRoots: options.tempRoots ?? [] }),
+      engineHost: options.engineHost,
       username: 'tester',
       pageGoneMs: options.pageGoneMs,
       needlesWaitMs: options.needlesWaitMs,

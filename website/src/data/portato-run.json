@@ -1,21 +1,20 @@
 {
   "recorded": "By scripts/record-portato-run.ts from the session files of real Portato runs; `dates` names each capture.",
   "dates": {
-    "pdf": "2026-12-01",
-    "letter": "2026-12-01",
-    "work": "2026-11-26",
-    "catalog": "2026-11-30"
+    "pdf": "2026-12-16",
+    "letter": "2026-12-16",
+    "work": "2026-11-26"
   },
   "conversations": {
     "pdf": {
-      "id": "01a22ff5-d132-7901-97d4-bd035c940fe5",
-      "title": "November card spending category breakdown",
+      "id": "01a27e61-3e4a-755d-a2f5-4d4f20c69fd5",
+      "title": "Card statement category breakdown analysis",
       "mode": "chat",
       "entries": [
         {
           "kind": "user",
-          "ts": 1796101021881,
-          "text": "Here is my November card statement. Break down my spending by category in a table, with the total and share of the month for each category.",
+          "ts": 1797416632045,
+          "text": "Break down this card statement by category. Give me one table with the total and share of the month for each category, then one short sentence.",
           "promptIndex": 0,
           "attachments": [
             {
@@ -23,111 +22,111 @@
               "name": "statement-2026-11.pdf",
               "pages": 1,
               "way": "message",
-              "bytes": 147423
+              "bytes": 174402
             }
           ]
         },
         {
           "kind": "thinking",
-          "ts": 1796101063974,
+          "ts": 1797416652253,
           "text": "",
-          "endTs": 1796101099674,
+          "endTs": 1797416671881,
           "timed": true
         },
         {
           "kind": "assistant",
-          "ts": 1796101069445,
-          "text": "\n\nHere's your November 2026 spending by category (all 31 transactions, total $3,696.33):\n\n| Category | Amount | Share |\n|---|---:|---:|\n| Housing (rent) | $1,850.00 | 50.05% |\n| Travel (Coastline Air, Seaside Inn) | $437.00 | 11.82% |\n| Groceries | $383.46 | 10.37% |\n| Utilities (power, water, internet, phone) | $248.55 | 6.72% |\n| Dining out | $243.90 | 6.60% |\n| Shopping (clothing, books, home) | $239.70 | 6.48% |\n| Transportation (transit, gas, parking, taxi) | $138.10 | 3.74% |\n| Health (pharmacy, dental) | $78.65 | 2.13% |\n| Fitness (gym) | $39.00 | 1.06% |\n| Subscriptions (video, music, news, storage) | $37.97 | 1.03% |\n| **Total** | **$3,696.33** | **100%** |\n\nRent alone is half the month. The trip (flight + hotel) is the second-largest chunk at ~12%.",
-          "endTs": 1796101069445
+          "ts": 1797416653328,
+          "text": "| Category | Total | Share of month |\n|---|---:|---:|\n| Housing (rent) | $1,850.00 | 50.1% |\n| Travel (Coastline Air + Seaside Inn) | $437.00 | 11.8% |\n| Groceries (Greenleaf Market ×4) | $383.46 | 10.4% |\n| Utilities & phone/internet | $248.55 | 6.7% |\n| Dining out & coffee | $243.90 | 6.6% |\n| Local transport (transit, fuel, parking, taxi) | $138.10 | 3.7% |\n| Clothing | $118.00 | 3.2% |\n| Health & fitness (pharmacy, dental, gym) | $117.65 | 3.2% |\n| Home goods | $87.00 | 2.4% |\n| Subscriptions & media (video, music, news, cloud) | $37.97 | 1.0% |\n| Other (books) | $34.70 | 0.9% |\n| **Total** | **$3,696.33** | **100%** |\n\nRent takes half of November's spending, and a one-off flight plus inn stay pushed travel ahead of groceries into second place while everything else stayed under 7% each.",
+          "endTs": 1797416653328
         },
         {
           "kind": "turn-end",
-          "ts": 1796101069871,
+          "ts": 1797416653402,
           "stopReason": "end_turn",
-          "elapsedMs": 47994
+          "elapsedMs": 21356
         }
       ],
       "turns": [
         {
-          "promptId": "97deca9e-dd9e-4940-8d49-964458d025e2",
-          "ts": 1796101069871,
-          "inputTokens": 2950,
-          "outputTokens": 3970,
-          "cachedTokens": 0,
+          "promptId": "83fe159a-8893-458c-9f52-793eab73c543",
+          "ts": 1797416653402,
+          "inputTokens": 3337,
+          "outputTokens": 4837,
+          "cachedTokens": 2656,
           "reasoningTokens": 0,
-          "elapsedMs": 47994,
-          "ttftMs": 5440.783625,
-          "prefillMs": null,
-          "prefillTokens": null,
-          "prefillCalls": null,
+          "elapsedMs": 21356,
+          "ttftMs": 156.561417,
+          "prefillMs": 155.26,
+          "prefillTokens": 681,
+          "prefillCalls": 1,
           "modelCalls": 1,
-          "decodeTps": 96.32623065921459,
-          "model": "Qwen3.8-27B-UD-Q4_K_XL"
+          "decodeTps": 233.35716078030256,
+          "model": "Qwen4-35B-A3B-UD-Q6_K"
         }
       ],
-      "contextUsed": 1627,
-      "updatedAt": 1796101069891,
-      "now": 1796101130846
+      "contextUsed": 8174,
+      "updatedAt": 1797416653415,
+      "now": 1797416699903
     },
     "letter": {
-      "id": "01a23125-ef11-7fd1-a9f9-661e00ad1a3b",
-      "title": "Analyze Letter Deadlines and Actions",
+      "id": "01a27e7e-f99e-73ca-8295-795fbc595ae5",
+      "title": "Identify Letter and Action Deadlines Briefly",
       "mode": "chat",
       "entries": [
         {
           "kind": "user",
-          "ts": 1796120899488,
+          "ts": 1797418580563,
           "text": "What is this letter, and what do I need to do by when? Answer briefly in English, with a small table.",
           "promptIndex": 0,
           "attachments": [
             {
               "kind": "image",
               "mediaType": "image/jpeg",
-              "bytes": 384577
+              "bytes": 188588
             }
           ]
         },
         {
           "kind": "thinking",
-          "ts": 1796120923590,
+          "ts": 1797418585503,
           "text": "",
-          "endTs": 1796120938790,
+          "endTs": 1797418589861,
           "timed": true
         },
         {
           "kind": "assistant",
-          "ts": 1796120927576,
-          "text": "\n\nThis is a **tax demand notice (督促状)** from **Hibari City**, reminding you to pay the **3rd installment** of your FY2026 (Reiwa 8) **city + prefectural tax**, which is past its original deadline.\n\n| Item | Detail |\n|---|---|\n| What it is | Unpaid city/prefectural tax reminder, FY2026, 3rd installment |\n| Amount due | **¥28,000** |\n| Pay by | **Fri, 2026‑12‑04** |\n| How to pay | Bank, any convenience store, smartphone app (scan the QR on the slip), or City Hall 1F tax window |\n\nUse the payment slip (納付書) below the cut line on the same page. A late surcharge may apply, and the city may take collection action if it stays unpaid past the deadline.\n\nNote: your 4th installment (¥28,000, due 2027‑02‑01) is separate — pay that with the slip you already have.",
-          "endTs": 1796120927576
+          "ts": 1797418586243,
+          "text": "It's a **tax payment reminder (督促状)** from the mayor of Hibari City, dated Dec 14, 2026 — your 3rd installment of prefectural/city inhabitant tax is still unpaid.\n\n| Item | Details |\n|---|---|\n| Amount due | ¥28,000 |\n| Original due date | Nov 30, 2026 (passed) |\n| **New deadline** | **Fri, Jan 15, 2027** |\n| Where to pay | Banks, convenience stores, or the Tax Division on the 1st floor of City Hall |\n\n**What to do:** pay ¥28,000 using the enclosed payment slip before January 15, 2027.",
+          "endTs": 1797418586243
         },
         {
           "kind": "turn-end",
-          "ts": 1796120927799,
+          "ts": 1797418586307,
           "stopReason": "end_turn",
-          "elapsedMs": 28310
+          "elapsedMs": 5744
         }
       ],
       "turns": [
         {
-          "promptId": "fdf4a020-7d7a-470f-948b-4f4d79c9d3c0",
-          "ts": 1796120927799,
-          "inputTokens": 4162,
-          "outputTokens": 1285,
-          "cachedTokens": 0,
+          "promptId": "18507a71-24f9-4cc7-8c86-ec5b9cbbfc6d",
+          "ts": 1797418586307,
+          "inputTokens": 3165,
+          "outputTokens": 919,
+          "cachedTokens": 2656,
           "reasoningTokens": 0,
-          "elapsedMs": 28310,
-          "ttftMs": 8702.246209,
-          "prefillMs": null,
-          "prefillTokens": null,
-          "prefillCalls": null,
+          "elapsedMs": 5744,
+          "ttftMs": 145.3685,
+          "prefillMs": 144.241,
+          "prefillTokens": 509,
+          "prefillCalls": 1,
           "modelCalls": 1,
-          "decodeTps": 66.65091176843836,
-          "model": "Qwen3.8-27B-UD-Q4_K_XL"
+          "decodeTps": 180.05300382674395,
+          "model": "Qwen4-35B-A3B-UD-Q6_K"
         }
       ],
-      "contextUsed": 5447,
-      "updatedAt": 1796120927830,
-      "now": 1796120940663
+      "contextUsed": 4084,
+      "updatedAt": 1797418586322,
+      "now": 1797418632809
     },
     "work": {
       "id": "01a216f4-6ec4-73a0-bd30-ca5d041ba1a7",
@@ -263,15 +262,15 @@
     }
   },
   "catalog": {
-    "label": "Qwen3.8-27B",
-    "description": "Best tool use — recommended default",
+    "label": "Qwen4-35B-A3B",
+    "description": "35B MoE (3B active) with vision and DFlash2 draft, reads 780K words",
     "builds": [
       {
-        "id": "UD-Q4_K_XL",
-        "hfRepo": "unsloth/Qwen3.8-27B-GGUF",
-        "sizeGb": 18.6,
+        "id": "UD-Q6_K",
+        "hfRepo": "unsloth/Qwen4-35B-A3B-GGUF",
+        "sizeGb": 51.9,
         "source": "Unsloth GGUF",
-        "slug": "qwen3.8-27b-gguf",
+        "slug": "qwen4-35b-a3b-gguf-ud-q6_k",
         "installed": true,
         "present": true,
         "heldBy": null,
@@ -282,15 +281,16 @@
         "localAssetsRevision": null,
         "located": null,
         "listed": true,
-        "included": "Vision included",
-        "assetsRepo": "Qwen/Qwen3.8-27B"
+        "note": "Recommended",
+        "included": "Q8_0 Engram streams from SSD · Vision and MTP fallback included",
+        "assetsRepo": "Qwen/Qwen4-35B-A3B"
       },
       {
-        "id": "UD-Q4_K_M",
-        "hfRepo": "unsloth/Qwen3.8-27B-GGUF",
-        "sizeGb": 17.5,
+        "id": "UD-Q4_K_XL",
+        "hfRepo": "unsloth/Qwen4-35B-A3B-GGUF",
+        "sizeGb": 47.4,
         "source": "Unsloth GGUF",
-        "slug": "qwen3.8-27b-gguf-ud-q4_k_m",
+        "slug": "qwen4-35b-a3b-gguf",
         "installed": false,
         "present": false,
         "heldBy": null,
@@ -301,17 +301,16 @@
         "localAssetsRevision": null,
         "located": null,
         "listed": false,
-        "note": "1.1 GB smaller",
-        "included": "Vision included",
-        "assetsRepo": "Qwen/Qwen3.8-27B"
+        "included": "Q8_0 Engram streams from SSD · Vision and MTP fallback included",
+        "assetsRepo": "Qwen/Qwen4-35B-A3B"
       }
     ],
     "isDefault": true,
     "draft": {
       "label": "DFlash2",
-      "hfRepo": "z-lab/Qwen3.8-27B-DFlash2",
-      "sizeGb": 3.85,
-      "slug": "qwen3.8-27b-dflash2",
+      "hfRepo": "RadixArk/Qwen4-35B-A3B-Dflash2",
+      "sizeGb": 0.79,
+      "slug": "qwen4-35b-a3b-dflash2",
       "installed": true,
       "present": true,
       "blockedByForeignDir": false,

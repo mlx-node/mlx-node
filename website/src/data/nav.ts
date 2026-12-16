@@ -57,8 +57,14 @@ export const navItems: (NavMenu | NavPage)[] = [
             icon: 'panel',
           },
           {
+            label: 'iPhone app',
+            description: 'Your own models, from your pocket',
+            href: '/#iphone',
+            icon: 'phone',
+          },
+          {
             label: 'Remote',
-            description: 'Use your bigger Mac from your laptop',
+            description: 'Use your bigger computer from your laptop',
             href: '/#remote',
             icon: 'remote',
           },

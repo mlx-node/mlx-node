@@ -76,7 +76,7 @@ export interface ChatPaths {
   gmail: string;
   /** Gmail: the 0700 folder of the local socket `mlx_gmail` asks for reads (`gmail-account/broker.ts`); no token. */
   gmailBroker: string;
-  /** Gmail: one file per conversation with what became of its drafts (`gmail-account/drafts.ts`), mode 0600. */
+  /** Gmail: what became of the drafts of a conversation and its forks (`gmail-account/drafts.ts`), mode 0600. */
   gmailDrafts: string;
   /** The 0700 folder of the local socket `mlx_browser` asks for its calls (`browser-host/broker.ts`). */
   browserBroker: string;

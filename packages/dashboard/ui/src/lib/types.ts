@@ -88,6 +88,8 @@ export interface CatalogBuildItem {
   preferOnUnifiedCuda?: boolean;
   /** Offer exclusively this build on unified-memory CUDA hosts and hide it on non-unified hosts. */
   unifiedCudaOnly?: boolean;
+  /** From this much device memory in GiB on, this build comes before the other builds of its entry. */
+  preferFromMemoryGb?: number;
   /**
    * Base-model repo the build CURRENTLY sources its tokenizer sidecars from — compared against `localAssetsRepo` so
    * a switched source is itself an update (the marker's repo is what the probe map lacks).
@@ -150,7 +152,7 @@ export interface CatalogItem {
   platforms?: readonly string[];
   /** Physical RAM in GiB the model's load needs at least; the page leaves the entry out below it. */
   minMemoryGb?: number;
-  /** In catalog order; `builds[0]` is the build every surface chooses first. */
+  /** In catalog order; after `catalogItemForHost` the first build is the recommended one of that host. */
   builds: CatalogBuildItem[];
   /** Separate companion draft weights, never a standalone chat-model entry. */
   draft?: CatalogDraftItem;

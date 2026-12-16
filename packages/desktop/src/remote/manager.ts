@@ -2424,9 +2424,8 @@ export function createRemoteManager(opts: RemoteManagerOptions): RemoteManager {
       payload.mode === 'inference' && HOST_MODE_RANK[prevConfig.mode] > HOST_MODE_RANK['inference'];
 
     const enforceInferenceModeRestrictions = (): void => {
-      const activePairing = store!.getActivePairing();
-      if (activePairing !== null && activePairing.scope === 'control') {
-        store!.cancelPairing();
+      store!.endComputerControlPairing();
+      if (store!.getActivePairing() === null) {
         clearPairingTimer();
         mdnsAdvertiser?.update({ pairingOpen: false });
       }
@@ -2622,7 +2621,7 @@ export function createRemoteManager(opts: RemoteManagerOptions): RemoteManager {
     }
 
     const result = store.approvePairRequest(trimmed, {
-      scope: mode === 'control' ? scope : 'inference',
+      scope: mode === 'control' || store.isMobilePairRequest(trimmed) ? scope : 'inference',
       hostId: identity.hostId,
       hostName: store.getHostConfig().hostName,
       addresses: getLocalAddressesList(),

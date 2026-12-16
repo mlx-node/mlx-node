@@ -24,7 +24,7 @@ export const REMOTE_HOW = {
     },
     models: {
       title: 'Its models, your folders',
-      text: "The model picker lists that device's models, each with its quantizations inside. Work still reads and edits the folders on this {self}.",
+      text: "The model picker lists that device's models, each with its versions inside. Work still reads and edits the folders on this {self}.",
     },
     away: {
       title: 'Private on every path',

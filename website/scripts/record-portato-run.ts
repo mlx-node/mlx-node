@@ -1,11 +1,11 @@
 // Writes src/data/portato-run.json: the conversations the site's Portato mocks draw, read with the app's own session
-// reader from the session files of real runs, plus the catalog entry of the model the Chat runs used.
+// reader from the session files of real runs, plus the app's catalog entry of the model the Chat runs used.
 //
 //   oxnode scripts/record-portato-run.ts --home <capture home> --manifest <manifest.json>
 //   oxnode scripts/record-portato-run.ts --only <name> --home <capture home> --page <page text .txt>
 //   oxnode scripts/record-portato-run.ts --work <session id> --home <home>
 //
-// The first form records SOURCES and the catalog from one capture. `--home` is the scratch home the capture's
+// The first form records SOURCES from one capture. `--home` is the scratch home the capture's
 // Portato ran with (it holds `.mlx-node/chat` and `.mlx-agent`), `--manifest` the capture manifest (conversation ids,
 // capture times, the stats lines and thought rows the pictures showed).
 // The second form records the one conversation `<name>` of SOURCES from a later capture and keeps every other part of
@@ -18,8 +18,8 @@
 // part of portato-run.json, and also writes src/data/work-session.json: the same session as the Control Panel's
 // session page draws it (the app's session handlers' answers), and the session's model calls from the engine's trace
 // lines, which make-control-panel-mock.ts reads. Run `vp fmt` on the JSON files after any form.
-// The home of the 2026-11-30 capture (the catalog) is gone; pdf and letter were recorded with the second form from
-// captures of 2026-12-01, work with the third from the woff-build session of 2026-11-26.
+// letter and pdf were recorded with the second form from captures of 2026-12-16, whose page texts a script wrote with
+// the app's own formatters from the live events. work was recorded with the third form from the woff-build session of 2026-11-26.
 //
 // Patches, and nothing else (entry text, tool input and output and token counts stay as recorded; the folder changes
 // as 4 says, the times of the Work session as 5 says):
@@ -34,10 +34,12 @@
 //    user entry keeps the fields of USER_FIELDS, and each attachment only what its chip draws (CHIP_FIELDS): a PDF's
 //    name, pages, way and size; a picture's type and size. The pages the PDF was sent as (pictures) and a sent picture
 //    itself never reach the JSON: the reader gives sizes only, and `chars`, `block` and `picturesRef` are dropped. The
-//    site draws a sent picture's tile from its own copy (src/portato/image-tile.static.tsx). The session page (work-session.json) draws no tool text and no answer text: tool entries keep their kind,
+//    site draws a sent picture's tile from its own copy (src/portato/picture-strip.site.ts). The session page (work-session.json) draws no tool text and no answer text: tool entries keep their kind,
 //    name, status and times, thoughts and answers their times; prompts and wakes keep their text (the turn titles).
 //    The agent's name and the resume command are dropped (the page draws neither for a Work conversation).
-// 3. The Chat model's catalog entry is the one MODEL_LABEL names.
+// 3. The catalog entry is the one MODEL_LABEL names, with its macOS builds. It is no recording: every form writes it
+//    again from the app's catalog, with the first build and the draft installed. The draft goes by its short name
+//    ("DFlash2"): with the model's name before it, the card of the bento cuts the draft's size off.
 // 4. The Work folder. Every string written has the session's folder (`<home>/workspace/github/woff-build`) replaced
 //    with its `~/` form, `~/workspace/github/woff-build` (SHOWN_FOLDER), with or without a trailing slash. Nothing else
 //    in those strings changes. The session edits files only through shell commands (no edit, read or list call), so
@@ -74,12 +76,12 @@ import type { CatalogBuildItem, CatalogItem } from '../../packages/dashboard/ui/
 import { ENGINE_PR, type Piece, scaleCall, TimeMap, turnDecodeTps } from './engine-scale.ts';
 
 const OUT = fileURLToPath(new URL('../src/data/portato-run.json', import.meta.url));
-const MODEL_LABEL = 'Qwen3.8-27B';
+const MODEL_LABEL = 'Qwen4-35B-A3B';
 
 /** Thought times in ms, in order, read off the capture's page text ("Thought for 857 ms"). */
 const THOUGHT_MS = {
-  pdf: [35700],
-  letter: [15200],
+  pdf: [19628],
+  letter: [4358],
 } as const;
 
 /** Capture name in the manifest, agent home under `--home`, reader origin. */
@@ -276,8 +278,8 @@ function stats(entries: readonly TranscriptEntry[], turns: readonly TurnMetric[]
 function catalogEntry(): CatalogItem {
   const entry = MODEL_CATALOG.find((item) => item.label === MODEL_LABEL);
   if (entry === undefined) fail(`${MODEL_LABEL} is not in MODEL_CATALOG`);
-  const builds: CatalogBuildItem[] = entry.builds.map((build, index) => {
-    // The capture's Models page: the first build installed ("UD-Q4_K_XL installed"), the second not.
+  const offered = entry.builds.filter((build) => build.platforms === undefined || build.platforms.includes('darwin'));
+  const builds: CatalogBuildItem[] = offered.map((build, index) => {
     const installed = index === 0;
     const item: CatalogBuildItem = {
       id: build.id,
@@ -304,9 +306,8 @@ function catalogEntry(): CatalogItem {
   const out: CatalogItem = { label: entry.label, description: entry.description, builds };
   if (entry.isDefault === true) out.isDefault = true;
   if (entry.draft !== undefined) {
-    // "DFlash2 · added": the draft is installed beside the build.
     out.draft = {
-      label: entry.draft.label,
+      label: entry.draft.label.slice(entry.draft.label.lastIndexOf(' ') + 1),
       hfRepo: entry.draft.hfRepo,
       sizeGb: entry.draft.sizeGb,
       slug: catalogDraftSlug(entry.draft),
@@ -414,7 +415,7 @@ interface Recorded {
   catalog: CatalogItem;
 }
 
-type Current = Partial<Recorded> & { date?: string; conversations: Record<string, unknown>; catalog: CatalogItem };
+type Current = Partial<Recorded> & { date?: string; conversations: Record<string, unknown> };
 
 const readCurrent = (): Current => JSON.parse(readFileSync(OUT, 'utf8')) as Current;
 
@@ -432,7 +433,7 @@ function keepWork(out: Recorded, current: Current): void {
   out.dates.work = dateIn(current, 'work');
 }
 
-/** The full form: SOURCES and the catalog from one capture. */
+/** The full form: SOURCES from one capture. */
 function recordAll(home: string, manifestPath: string): { out: Recorded; report: string[] } {
   const manifest = JSON.parse(readFileSync(manifestPath, 'utf8')) as { date: string; captures: Capture[] };
   const captureOf = (name: string): Capture => {
@@ -451,13 +452,12 @@ function recordAll(home: string, manifestPath: string): { out: Recorded; report:
     report.push(done.report);
   }
   keepWork(out, readCurrent());
-  out.dates.catalog = manifest.date;
   return { out, report };
 }
 
 /** Every part of the current JSON but the ones `fresh` holds. */
 function keepRest(current: Current, fresh: Partial<Record<Name | 'work', { conversation: unknown; date: string }>>) {
-  const out: Recorded = { dates: {}, conversations: {}, catalog: current.catalog };
+  const out: Recorded = { dates: {}, conversations: {}, catalog: catalogEntry() };
   for (const part of Object.keys(SOURCES) as Name[]) {
     const done = fresh[part];
     if (done !== undefined) {
@@ -474,7 +474,6 @@ function keepRest(current: Current, fresh: Partial<Record<Name | 'work', { conve
     out.conversations.work = fresh.work.conversation;
     out.dates.work = fresh.work.date;
   } else keepWork(out, current);
-  out.dates.catalog = dateIn(current, 'catalog');
   return out;
 }
 

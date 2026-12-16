@@ -17,9 +17,9 @@ import { askCalls, permissionChip, sliceMarks, work, workGroups } from './work-p
  * its end would need a scroll position, and WebKit does not start a reversed scroller at its end reliably (it lands 0
  * to 109 px off, depending on when the fonts arrive), so the bar would cut a row there.
  */
-export function WorkWindow({ height }: { height: number }) {
+export function WorkWindow({ height, rail }: { height: number; rail?: boolean }) {
   return (
-    <AppWindow title={work.title} height={height}>
+    <AppWindow title={work.title} height={height} rail={rail}>
       <ChatFrame
         barStart={
           <>

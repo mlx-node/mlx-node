@@ -797,6 +797,9 @@ enum InitGateCmd {
     Ping,
 }
 
+/// Only a deadlock takes this long. A panic prints its backtrace first, which takes seconds on a busy CI machine.
+const DEADLOCK_WAIT: std::time::Duration = std::time::Duration::from_secs(30);
+
 fn assert_init_failure_does_not_block_on_queued_drop(
     thread: ModelThread<InitGateCmd>,
     init_rx: tokio::sync::oneshot::Receiver<napi::Result<()>>,
@@ -806,7 +809,7 @@ fn assert_init_failure_does_not_block_on_queued_drop(
     expected_reason: &str,
 ) {
     init_entered_rx
-        .recv_timeout(std::time::Duration::from_secs(2))
+        .recv_timeout(DEADLOCK_WAIT)
         .expect("init_fn did not start");
     let cmd_sender = thread.cmd_sender().expect("model sender missing");
 
@@ -826,7 +829,7 @@ fn assert_init_failure_does_not_block_on_queued_drop(
         let _ = init_done_tx.send(init_rx.blocking_recv());
     });
     let init_err = init_done_rx
-        .recv_timeout(std::time::Duration::from_secs(2))
+        .recv_timeout(DEADLOCK_WAIT)
         .expect("init_rx deadlocked waiting for queued command Drop")
         .expect("init channel stayed open")
         .expect_err("init failure must return Err");
@@ -861,7 +864,7 @@ fn assert_init_failure_does_not_block_on_queued_drop(
 
     // Confirm the worker thread actually entered and is blocked inside Drop.
     drop_entered_rx
-        .recv_timeout(std::time::Duration::from_secs(2))
+        .recv_timeout(DEADLOCK_WAIT)
         .expect("queued command Drop did not start");
     assert!(
         !drop_completed.load(Ordering::SeqCst),

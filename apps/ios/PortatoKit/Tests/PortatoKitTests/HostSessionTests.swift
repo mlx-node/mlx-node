@@ -1,0 +1,259 @@
+import Foundation
+import Synchronization
+import Testing
+
+@testable import PortatoKit
+
+/// Keeps the calls and answers each from a table.
+private final class FakeChannel: HostChannel {
+  private let answers: [String: JSON]
+  private let sent = Mutex<[(path: String, body: JSON?)]>([])
+  private let host: AsyncStream<JSON>
+  let hostEvents: AsyncStream<JSON>.Continuation
+
+  private let sync: JSON?
+  private let conversation = Mutex<AsyncStream<JSON>.Continuation?>(nil)
+  let isOffline = Mutex(false)
+
+  /// `sync` is the first event of each conversation.
+  init(_ answers: [String: JSON], sync: JSON? = nil) {
+    self.answers = answers
+    self.sync = sync
+    (host, hostEvents) = AsyncStream<JSON>.makeStream()
+  }
+
+  var calls: [(path: String, body: JSON?)] { sent.withLock { $0 } }
+
+  /// The next event of the open conversation.
+  func say(_ event: JSON) { conversation.withLock { _ = $0?.yield(event) } }
+
+  func states() async -> AsyncStream<LinkState> { AsyncStream { $0.finish() } }
+  func start() async {}
+  func pause() async {}
+  func stop() async {}
+  func wake() async {}
+  func call(_ method: String, _ path: String, _ body: JSON?) async throws(RemoteError) -> JSON {
+    if isOffline.withLock({ $0 }) { throw .disconnected }
+    sent.withLock { $0.append((path, body)) }
+    for (suffix, answer) in answers where path.hasSuffix(suffix) { return answer }
+    throw .refused(message: "No such route.", code: "E_NOT_FOUND", reason: nil, status: 404)
+  }
+  func stream(_ topic: StreamTopic) async -> AsyncStream<JSON> {
+    guard topic != .host else { return host }
+    return AsyncStream { events in
+      guard let sync else { return events.finish() }
+      events.yield(sync)
+      conversation.withLock { $0 = events }
+    }
+  }
+}
+
+@MainActor @Suite struct HostSessionTests {
+  private static let host = SavedHost(
+    id: "h", name: "Mac", addresses: [], port: 1, fingerprint: "f", identityPublicKeyPem: "",
+    deviceKind: nil, hasRelay: false, pairedAt: .now)
+
+  /// Creates the conversation on a host whose Settings have `start` and returns the bodies of its calls.
+  private func create(_ new: NewConversation, start: PermissionMode) async throws -> [(path: String, body: JSON?)] {
+    let channel = FakeChannel([
+      "/permission-mode": ["mode": .string(new.permissionMode.rawValue)],
+      "/conversations": ["conversation": ["id": "c", "mode": "work"]],
+    ])
+    let session = HostSession(host: Self.host, channel: channel)
+    session.start()
+    channel.hostEvents.yield(["type": "state", "state": ["permissionDefault": .string(start.rawValue)]])
+    for _ in 0..<2_000 where session.state == nil { try await Task.sleep(for: .milliseconds(1)) }
+    #expect(session.state?.permissionDefault == start)
+    _ = try await session.create(new)
+    await session.stop()
+    return channel.calls
+  }
+
+  @Test func aChatHasNoPermissionMode() async throws {
+    let calls = try await create(NewConversation(place: .chat, text: "Hi"), start: .auto)
+    #expect(calls.count == 1)
+    #expect(calls[0].body == ["mode": "chat", "text": "Hi"])
+  }
+
+  @Test func theDefaultModeNeedsNoPick() async throws {
+    let calls = try await create(
+      NewConversation(place: .folder("/a"), text: "Go", permissionMode: .auto), start: .auto)
+    #expect(calls.count == 1)
+    #expect(calls[0].body?.shownMode == "auto")
+    #expect(calls[0].body?.draft.string != nil)
+  }
+
+  @Test func aHigherModeNamesItsPlace() async throws {
+    let calls = try await create(
+      NewConversation(place: .folder("/a"), text: "Go", permissionMode: .auto, temp: "/tmp"), start: .ask)
+    #expect(calls.count == 2)
+    #expect(calls[0].body == ["mode": "auto", "up": true, "cwd": "/a", "temp": "/tmp"])
+    let draft = try #require(calls[1].body?.draft.string)
+    #expect(calls[0].path == "/api/chat/drafts/\(draft)/permission-mode")
+    #expect(
+      calls[1].body
+        == ["mode": "work", "text": "Go", "cwd": "/a", "draft": .string(draft), "shownMode": "auto"])
+  }
+
+  @Test func bypassWithoutAFolder() async throws {
+    let calls = try await create(
+      NewConversation(place: .noFolder, text: "Go", permissionMode: .bypass, temp: "/tmp"), start: .ask)
+    #expect(calls[0].body == ["mode": "bypass", "up": true, "noFolder": true])
+  }
+
+  @Test func aLowerModeNamesNoPlace() async throws {
+    let calls = try await create(
+      NewConversation(place: .folder("/a"), text: "Go", permissionMode: .ask, temp: "/tmp"), start: .bypass)
+    #expect(calls[0].body == ["mode": "ask", "up": false])
+    #expect(calls[1].body?.shownMode == "ask")
+  }
+
+  @Test func emailRecordsComeFromTheHost() async throws {
+    let channel = FakeChannel([
+      "/copy/drafts": ["drafts": ["a": ["state": "sent", "at": 1], "b": ["state": "unknown", "at": 1]]],
+      "/not-sent": [:],
+    ])
+    let thread = HostSession(host: Self.host, channel: channel).thread("copy")
+    #expect(await thread.refreshMail())
+    #expect(thread.mail?.mapValues(\.state) == ["a": .sent, "b": .unknown])
+    try await thread.markMailNotSent("b")
+    #expect(channel.calls.last?.path == "/api/gmail/conversations/copy/drafts/b/not-sent")
+    #expect(thread.mail?["b"] == nil)
+  }
+
+  /// A page reads `state`, so a word must not change it.
+  @Test func wordsThatGrowLeaveTheStateAlone() async throws {
+    func text(_ index: Double, _ more: String) -> JSON {
+      ["op": "text", "index": .number(index), "append": .string(more), "endTs": 2]
+    }
+    let channel = FakeChannel(
+      [
+        "/subagents/a/watch": [
+          "entries": [["kind": "thinking", "ts": 1, "text": "Look"]], "live": true,
+        ]
+      ],
+      sync: [
+        "type": "sync", "seq": 0, "conversation": ["id": "c", "mode": "work"],
+        "entries": [
+          ["kind": "user", "ts": 1, "text": "Hi"], ["kind": "assistant", "ts": 1, "text": ""],
+        ],
+      ])
+    let thread = HostSession(host: Self.host, channel: channel).thread("c")
+    let following = Task { await thread.follow() }
+    func until(_ what: String, _ condition: @MainActor () -> Bool) async throws {
+      for _ in 0..<2_000 where !condition() { try await Task.sleep(for: .milliseconds(1)) }
+      #expect(condition(), "\(what)")
+    }
+    try await until("loaded") { thread.state.isLoaded }
+
+    // The first words make the row.
+    channel.say(["type": "ops", "seq": 1, "ops": [text(1, " He")]])
+    try await until("the row") { thread.state.entries[1].words == " He" }
+    #expect(thread.words(of: 1) == nil)
+
+    channel.say(["type": "ops", "seq": 2, "ops": [text(1, "l"), text(1, "lo")]])
+    try await until("more words") { thread.words(of: 1) == " Hello" }
+    #expect(thread.state.entries[1].words == " He" && thread.words(of: 0) == nil)
+
+    // Any other change brings all words along.
+    channel.say(["type": "ops", "seq": 3, "ops": [text(1, "!"), ["op": "context", "used": 7]]])
+    try await until("the whole state") { thread.state.contextUsed == 7 }
+    #expect(thread.state.entries[1].words == " Hello!" && thread.words(of: 1) == nil)
+
+    let watching = Task { await thread.watch("a") }
+    try await until("the agent") { thread.feeds["a"]?.phase == .live }
+    let window = try #require(channel.calls.last?.body?.window)
+    let seen = Mutex(false)
+    withObservationTracking {
+      _ = thread.state
+    } onChange: {
+      seen.withLock { $0 = true }
+    }
+    channel.say([
+      "type": "agent-entries", "seq": 4, "window": window, "childId": "a",
+      "ops": [text(0, " here")],
+    ])
+    try await until("the agent's words") { thread.words(of: 0, agent: "a") == "Look here" }
+    #expect(thread.feeds["a"]?.entries[0].words == "Look" && thread.words(of: 0) == nil)
+    channel.say([
+      "type": "agent-entries", "seq": 5, "window": window, "childId": "a", "ops": [],
+      "stored": [["kind": "thinking", "ts": 1, "text": "Look here."]],
+    ])
+    try await until("the agent's end") { thread.feeds["a"]?.phase == .ended }
+    #expect(
+      thread.feeds["a"]?.entries[0].words == "Look here." && thread.words(of: 0, agent: "a") == nil)
+    #expect(!seen.withLock { $0 })
+
+    // The old watch still talks while the host reads the file for the new one.
+    channel.say([
+      "type": "sync", "seq": 0, "conversation": ["id": "c", "mode": "work"], "entries": [],
+    ])
+    try await until("the second watch") {
+      thread.feeds["a"]?.phase == .live && channel.calls.last?.path.hasSuffix("window=\(window.string ?? "")") == true
+    }
+    let again = try #require(channel.calls.last { $0.body?.window.string != nil }?.body?.window)
+    #expect(again != window)
+    for (seq, name) in [(1.0, window), (2.0, again)] {
+      channel.say([
+        "type": "agent-entries", "seq": .number(seq), "window": name, "childId": "a", "ops": [text(0, " once")],
+      ])
+    }
+    try await until("the new watch's words") { thread.words(of: 0, agent: "a") == "Look once" }
+
+    // A page that closes without a connection ends its watch later.
+    channel.isOffline.withLock { $0 = true }
+    watching.cancel()
+    await watching.value
+    try await Task.sleep(for: .milliseconds(20))
+    channel.isOffline.withLock { $0 = false }
+    channel.say([
+      "type": "sync", "seq": 0, "conversation": ["id": "c", "mode": "work"], "entries": [],
+    ])
+    try await until("the late end") { channel.calls.last?.path.hasSuffix("window=\(again.string ?? "")") == true }
+    #expect(thread.feeds["a"] == nil)
+    following.cancel()
+  }
+
+  /// The host drops the hold of an edit when the phone sleeps.
+  @Test func anOpenEditHoldsTheQueueAgain() async throws {
+    let channel = FakeChannel(
+      ["/queue/q1": [:]],
+      sync: [
+        "type": "sync", "seq": 0, "entries": [], "conversation": ["id": "c", "mode": "work"],
+        "queue": ["items": [["id": "q1", "text": "Go", "files": [], "queuedAt": 1, "editing": false]], "count": 1],
+      ])
+    let thread = HostSession(host: Self.host, channel: channel).thread("c")
+    try await thread.startEdit("q1")
+    let following = Task { await thread.follow() }
+    for _ in 0..<2_000 where channel.calls.count < 2 { try await Task.sleep(for: .milliseconds(1)) }
+    #expect(channel.calls.map(\.body) == [["editing": true], ["editing": true]])
+    following.cancel()
+  }
+
+  @Test func anEditThatEndsOfflineReleasesTheQueueLater() async throws {
+    let channel = FakeChannel(["/queue/q1": [:]])
+    let thread = HostSession(host: Self.host, channel: channel).thread("c")
+    try await thread.startEdit("q1")
+    channel.isOffline.withLock { $0 = true }
+    await thread.endEdit("q1")
+    await thread.releaseEdits()
+    channel.isOffline.withLock { $0 = false }
+    await thread.releaseEdits()
+    await thread.releaseEdits()
+    #expect(channel.calls.map(\.body) == [["editing": true], ["editing": false]])
+  }
+
+  /// Send again must not drop the files or "Plan first".
+  @Test func aSentMessageIsKept() async throws {
+    let channel = FakeChannel([
+      "/conversations": ["conversation": ["id": "c", "mode": "work"]], "/prompt": [:],
+    ])
+    let session = HostSession(host: Self.host, channel: channel)
+    let file = PortatoKit.Attachment(.text(name: "a.txt", text: "a"))
+    _ = try await session.create(NewConversation(place: .noFolder, text: "Plan it", plan: true, attachments: [file]))
+    let thread = session.thread("c")
+    #expect(thread.sent("Plan it ")?.plan == true && thread.sent("Plan it")?.attachments == [file])
+    try await thread.send("Go", plan: false)
+    #expect(thread.sent("Go")?.plan == false && thread.sent("Other") == nil)
+  }
+}

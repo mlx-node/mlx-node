@@ -1,0 +1,116 @@
+import SwiftUI
+
+/// The desktop app's colors and corners (`components/arc/foundation.css` and `styles/tokens.css` in the dashboard).
+/// Change both together. Views take every color from here.
+nonisolated enum Theme {
+  static let background = dynamic(0xFFFFFF, 0x141414)
+  static let surface = dynamic(0xFFFFFF, 0x191919)
+  static let muted = dynamic(0xF8F8F8, 0x242424)
+  static let border = dynamic(0xE9E9E9, 0x2B2B2B)
+  static let borderSubtle = dynamic(0xF3F3F3, 0x222222)
+  static let borderStrong = dynamic(0xC4C4C4, 0x484848)
+  static let foreground = dynamic(0x0B0B0B, 0xF2F2F2)
+  static let secondary = dynamic(0x585858, 0xB4B4B4)
+  /// Darker than the desktop's `--text-muted` in light: 4.5:1 on ``muted``.
+  static let tertiary = dynamic(0x717171, 0x8C8C8C)
+  /// Chart lines, meters and the send button. A hue is for a state or a series only.
+  static let accent = dynamic(0x353535, 0xBDBEBE)
+  static let accentStrong = dynamic(0x1F1F1F, 0xE1E1E1)
+  /// The row of the place that is open.
+  static let picked = foreground.opacity(0.08)
+  /// The soft dark edge behind the open sidebar.
+  static let shade = dynamic(0xD4D4D4, 0x000000)
+  static let success = dynamic(0x00774E, 0x55D69F)
+  static let warning = dynamic(0x9F6202, 0xF2BD68)
+  static let danger = dynamic(0xBB2C54, 0xF0738F)
+  static let info = dynamic(0x136D9E, 0x7CC4F0)
+  static let violet = dynamic(0x6850B9, 0xAA9DF4)
+
+  /// The categorical colors, in their fixed order.
+  static let series = [
+    dynamic(0x2A78D6, 0x3987E5), dynamic(0xEB6834, 0xD95926), dynamic(0x1BAF7A, 0x199E70),
+    dynamic(0xEDA100, 0xC98500), dynamic(0xE87BA4, 0xD55181), dynamic(0x008300, 0x008300),
+    dynamic(0x6250D6, 0x9085E9), dynamic(0xE34948, 0xE66767),
+  ]
+  static let seriesOther = dynamic(0x868686, 0x7A7A7A)
+
+  /// The phases of an answer, on every chart and badge.
+  static let decode = series[2]
+  static let prefill = series[0]
+  static let otherWork = series[3]
+  static let waiting = borderStrong
+
+  static let cardRadius: CGFloat = 20
+  static let panelRadius: CGFloat = 14
+  static let controlRadius: CGFloat = 12
+  static let wellRadius: CGFloat = 10
+  static let readableWidth: CGFloat = 720
+
+  // UIKit reads a dynamic color on any thread, so nothing here may be on the main actor.
+  static func dynamic(_ light: UInt32, _ dark: UInt32) -> Color {
+    Color(uiColor: UIColor { $0.userInterfaceStyle == .dark ? color(dark) : color(light) })
+  }
+
+  private static func color(_ rgb: UInt32) -> UIColor {
+    UIColor(
+      red: CGFloat((rgb >> 16) & 0xFF) / 255, green: CGFloat((rgb >> 8) & 0xFF) / 255,
+      blue: CGFloat(rgb & 0xFF) / 255, alpha: 1)
+  }
+}
+
+/// A state color. On its ``fill``, text takes ``ink`` and a mark takes ``color``.
+nonisolated enum Tone: Equatable {
+  case neutral, success, warning, danger, info, violet
+
+  var color: Color {
+    switch self {
+    case .neutral: Theme.secondary
+    case .success: Theme.success
+    case .warning: Theme.warning
+    case .danger: Theme.danger
+    case .info: Theme.info
+    case .violet: Theme.violet
+    }
+  }
+
+  var fill: Color { Self.fills[self] ?? Theme.muted }
+  var ink: Color { Self.inks[self] ?? Theme.foreground }
+
+  private static let fills: [Tone: Color] = [
+    .neutral: Theme.dynamic(0xEDEDED, 0x292929), .success: Theme.dynamic(0xE8F1EC, 0x232D27),
+    .warning: Theme.dynamic(0xF6EFE8, 0x2F2A23), .danger: Theme.dynamic(0xFBEBED, 0x302426),
+    .info: Theme.dynamic(0xE8F0F6, 0x252B2F), .violet: Theme.dynamic(0xEEEDF9, 0x28272F),
+  ]
+  private static let inks: [Tone: Color] = [
+    .neutral: Theme.dynamic(0x4A4A4A, 0xB8B8B8), .success: Theme.dynamic(0x006442, 0x62D8A4),
+    .warning: Theme.dynamic(0x774B11, 0xF2C171), .danger: Theme.dynamic(0x9C2947, 0xF17C95),
+    .info: Theme.dynamic(0x175C84, 0x84C7F0), .violet: Theme.dynamic(0x57449A, 0xAEA2F4),
+  ]
+}
+
+extension View {
+  /// A hairline card: the surface color, a 1 px edge and no shadow.
+  func card(radius: CGFloat = Theme.cardRadius, border: Color = Theme.border) -> some View {
+    background(Theme.surface, in: .rect(cornerRadius: radius, style: .continuous))
+      .clipShape(.rect(cornerRadius: radius, style: .continuous))
+      .overlay {
+        RoundedRectangle(cornerRadius: radius, style: .continuous).strokeBorder(border, lineWidth: 1)
+      }
+  }
+
+  /// The dashed card of something that the agent proposes: nothing has run yet.
+  func proposal() -> some View {
+    let shape = RoundedRectangle(cornerRadius: Theme.panelRadius, style: .continuous)
+    return background(Theme.surface, in: shape).clipShape(shape)
+      .overlay { shape.strokeBorder(Theme.borderStrong, style: StrokeStyle(lineWidth: 1, dash: [4, 3])) }
+  }
+
+  func well(radius: CGFloat = Theme.wellRadius) -> some View {
+    background(Theme.muted, in: .rect(cornerRadius: radius, style: .continuous))
+      .clipShape(.rect(cornerRadius: radius, style: .continuous))
+  }
+
+  func readableWidth() -> some View {
+    frame(maxWidth: Theme.readableWidth).frame(maxWidth: .infinity)
+  }
+}

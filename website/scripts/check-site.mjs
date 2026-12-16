@@ -72,6 +72,7 @@ const PINNED = {
   '/': [
     'chat-work',
     'work',
+    'iphone',
     'control-panel',
     'remote',
     'privacy',

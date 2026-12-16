@@ -18,7 +18,7 @@
 
 import { existsSync, mkdirSync, readFileSync } from 'node:fs';
 import { statfs } from 'node:fs/promises';
-import { homedir } from 'node:os';
+import { homedir, totalmem } from 'node:os';
 import { dirname, isAbsolute, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
@@ -60,7 +60,7 @@ import { ProvidersService } from './chat/providers/service.js';
 import type { ProviderId } from './chat/providers/types.js';
 import { redactDeep, redactEntry } from './chat/redact.js';
 import { noBody } from './chat/route-input.js';
-import { ChatService, webServerScript, type AgentResolution } from './chat/service.js';
+import { ChatService, type EngineHost, webServerScript, type AgentResolution } from './chat/service.js';
 import type { AppEnd, ChatHostEvent, ConversationEvent } from './chat/types.js';
 import { UserSkillsService, type UserSkillsServiceOptions } from './chat/user-skills/service.js';
 import type { GitDeps } from './chat/work-git.js';
@@ -89,7 +89,7 @@ import {
   systemOneHistoryPath,
 } from './paths.js';
 import { createRemoteFeed } from './remote/feed.js';
-import type { RemoteState } from './remote/types.js';
+import type { ManagedHostInfo, RemoteState } from './remote/types.js';
 import type { ChatScope } from './rpc/protocol.js';
 import { SystemOneService, type SystemOneJobSnapshot } from './systemone.js';
 import { WhatsNewStore } from './whats-new.js';
@@ -133,6 +133,9 @@ function isRuntimeLiveBody(value: unknown): value is RuntimeLive {
     Array.isArray(body.processes)
   );
 }
+
+/** The least time between two questions to a computer that did not say what it has. */
+const REMOTE_HOST_RETRY_MS = 10_000;
 
 function engineSourceKey(active: RemoteState['active']): string {
   return active.mode === 'remote-engine' ? `remote-engine:${active.hostId ?? ''}:${active.status}` : active.mode;
@@ -796,6 +799,7 @@ export function createDashboardRuntime(opts: DashboardRuntimeOptions = {}): Dash
     baseEnv: chatOpts.baseEnv,
     workLoginPath,
     tempRoots: chatOpts.tempRoots,
+    engineHost: () => engineHost(),
     pageGoneMs: chatOpts.pageGoneMs,
     homeDir: chatOpts.homeDir,
     timings: chatOpts.timings,
@@ -845,6 +849,47 @@ export function createDashboardRuntime(opts: DashboardRuntimeOptions = {}): Dash
       () => undefined,
     );
     return hostGpuPromise;
+  };
+  let engineGpu: CatalogGpuInfo | undefined;
+  let engineGpuAsked = false;
+  /** The facts of the computer whose engine this app uses, asked once for each connection, again after a failure. */
+  let remoteHost: { source: string; host?: EngineHost; askAgainAt?: number } | null = null;
+  const remoteEngineHost = (active: RemoteState['active']): EngineHost | undefined => {
+    const source = engineSourceKey(active);
+    if (remoteHost?.source === source && performance.now() < (remoteHost.askAgainAt ?? Infinity))
+      return remoteHost.host;
+    const asked: NonNullable<typeof remoteHost> = { source };
+    remoteHost = asked;
+    if (active.hostId !== null && opts.remoteControl !== undefined) {
+      const failed = (): void => {
+        asked.askAgainAt = performance.now() + REMOTE_HOST_RETRY_MS;
+      };
+      opts.remoteControl({ action: 'host-api', hostId: active.hostId, method: 'GET', path: 'host' }).then((res) => {
+        const info = res.ok ? (res.body as ManagedHostInfo | null) : null;
+        if (info === null) return failed();
+        if (remoteHost !== asked) return;
+        asked.host = { totalMemBytes: info.totalMemBytes, platform: info.platform, gpu: info.gpu };
+        chat.modelsChanged();
+      }, failed);
+    }
+    return undefined;
+  };
+  const engineHost = (): EngineHost | undefined => {
+    const active = remoteFeed.current()?.active;
+    if (active?.mode === 'remote-engine') return remoteEngineHost(active);
+    if (!engineGpuAsked && process.platform !== 'darwin') {
+      engineGpuAsked = true;
+      void hostGpu().then((gpu) => {
+        if (gpu === undefined) return;
+        engineGpu = gpu;
+        chat.modelsChanged();
+      });
+    }
+    return {
+      totalMemBytes: totalmem(),
+      platform: process.platform,
+      ...(engineGpu === undefined ? {} : { gpu: engineGpu }),
+    };
   };
   const appUpdate = new AppUpdateFeed();
   const context: MainApiContext = {

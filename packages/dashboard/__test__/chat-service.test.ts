@@ -21,6 +21,7 @@ import {
 import { tmpdir } from 'node:os';
 import { basename, dirname, join } from 'node:path';
 
+import type { CatalogGpuInfo } from '@mlx-node/agent/catalog';
 import { describe, expect, it, onTestFinished } from 'vite-plus/test';
 
 import { AgentSessionsReader } from '../src/agent-sessions/reader.js';
@@ -1041,6 +1042,105 @@ describe('Chat service — engine facts and unload', () => {
     } finally {
       await fake.close();
       rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it('recommends one build per model and starts on the catalog default, not on the first name', async () => {
+    const gguf = (base: string, variant: string) => ({
+      name: `${base}-${variant}`,
+      path: `/models/${base.toLowerCase()}-gguf/${base}-${variant}.gguf`,
+      base,
+      variant,
+      format: 'gguf' as const,
+    });
+    let snapshot = liveWith([], []);
+    let memory: number | null = 128;
+    let gpu: CatalogGpuInfo | null = null;
+    const fake = fakeService('chat-basic', {
+      mutate: scripted,
+      endpointModels: [
+        gguf('DaisyRose-27B', 'Q4_K_XL'),
+        // One folder holds both builds: the file names the build.
+        gguf('Inkling-2-Mini', 'UD-Q4_K_M'),
+        gguf('Inkling-2-Mini', 'UD-Q4_K_XL'),
+        gguf('Qwen3.8-27B', 'UD-Q4_K_M'),
+        gguf('Qwen3.8-27B', 'UD-Q4_K_XL'),
+        gguf('Qwen4-35B-A3B', 'UD-Q4_K_S'),
+        gguf('Qwen4-35B-A3B', 'UD-Q4_K_XL'),
+        gguf('Qwen4-35B-A3B', 'UD-Q6_K'),
+        {
+          name: 'inkling-2-mini',
+          path: '/models/inkling-2-mini',
+          base: 'Inkling-2-Mini',
+          variant: 'NVFP4',
+          format: 'mlx',
+        },
+        { name: 'qwen3.8-27b', path: '/models/qwen3.8-27b', base: 'Qwen3.8-27B', variant: 'BF16', format: 'mlx' },
+      ],
+      live: { subscribe: () => () => {}, readNow: async () => snapshot },
+      engineHost: () =>
+        gpu !== null
+          ? { totalMemBytes: 64 * 2 ** 30, platform: 'linux', gpu }
+          : memory === null
+            ? undefined
+            : { totalMemBytes: memory * 2 ** 30, platform: 'darwin' },
+    });
+    try {
+      const read = async () => {
+        const { models, defaultModelId } = await fake.service.state();
+        return [defaultModelId, models.filter((m) => m.recommendedBuild === true).map((m) => m.id)];
+      };
+      expect(await read()).toEqual([
+        'Qwen4-35B-A3B-UD-Q6_K',
+        ['Qwen3.8-27B-UD-Q4_K_XL', 'Qwen4-35B-A3B-UD-Q6_K', 'inkling-2-mini'],
+      ]);
+      // An engine on another computer before that computer said what it has: no mark, the same default model.
+      memory = null;
+      const unknown = await read();
+      expect(unknown[0]).toMatch(/^Qwen4-35B-A3B-/);
+      expect(unknown[1]).toEqual([]);
+      // Qwen4 and Qwen4 UD-Q6_K need more memory than this: they are no default.
+      memory = 24;
+      expect((await read())[0]).toBe('Inkling-2-Mini-UD-Q4_K_M');
+      // Every Qwen4 build needs a larger GPU than this.
+      gpu = { backend: 'cuda', totalMemoryBytes: 24 * 2 ** 30, isUnifiedMemory: false };
+      expect((await read())[0]).toBe('Inkling-2-Mini-UD-Q4_K_M');
+      gpu = null;
+      memory = 36;
+      expect(await read()).toEqual([
+        'Qwen4-35B-A3B-UD-Q4_K_XL',
+        ['Inkling-2-Mini-UD-Q4_K_M', 'Qwen3.8-27B-UD-Q4_K_XL', 'Qwen4-35B-A3B-UD-Q4_K_XL'],
+      ]);
+      // A model in memory answers at once, so it comes first.
+      snapshot = liveWith([], ['DaisyRose-27B-Q4_K_XL']);
+      expect((await read())[0]).toBe('DaisyRose-27B-Q4_K_XL');
+      snapshot = liveWith([], ['DaisyRose-27B-Q4_K_XL', 'Qwen3.8-27B-UD-Q4_K_M']);
+      expect((await read())[0]).toBe('Qwen3.8-27B-UD-Q4_K_M');
+    } finally {
+      await fake.close();
+    }
+  });
+
+  it('marks one of two copies of the recommended build', async () => {
+    const copy = (folder: string, variant: string) => ({
+      name: `${folder}-${variant}`,
+      path: `/models/${folder}/Qwen4-35B-A3B-${variant}.gguf`,
+      base: 'Qwen4-35B-A3B',
+      // The label that `settleVariants` gives two equal builds.
+      variant: variant === 'UD-Q6_K' ? `${variant} (${folder}-${variant})` : variant,
+      format: 'gguf' as const,
+    });
+    const fake = fakeService('chat-basic', {
+      mutate: scripted,
+      endpointModels: [copy('a', 'UD-Q4_K_XL'), copy('b', 'UD-Q6_K'), copy('c', 'UD-Q6_K')],
+      engineHost: () => ({ totalMemBytes: 64 * 2 ** 30, platform: 'darwin' }),
+    });
+    try {
+      const { models, defaultModelId } = await fake.service.state();
+      expect(defaultModelId).toBe('b-UD-Q6_K');
+      expect(models.filter((m) => m.recommendedBuild === true).map((m) => m.id)).toEqual(['b-UD-Q6_K']);
+    } finally {
+      await fake.close();
     }
   });
 

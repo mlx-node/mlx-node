@@ -18,6 +18,7 @@ const NO_SCRIPT = `<style>
 .panel~.panel{margin-top:40px!important;padding-top:40px;border-top:1px solid var(--border)}
 [data-js-only],#libraries [data-overflow],.site-top nav button,.theme-row,button[aria-label^="Copy"]:not([data-portato-mock] *),.void-md div[class*="language-"]>.copy{display:none!important}
 [data-nojs-only]{display:block!important}
+@media(max-width:899.98px){[data-phone-steps],[data-phone-steps] li{display:block!important}[data-phone-steps] li{margin-bottom:20px}[data-phone-steps] button{height:auto!important;text-align:left!important}[data-phone-steps] button>:first-child{display:inline!important}[data-phone-steps] button>:not(:first-child){display:none!important}[data-phone-steps] p{visibility:visible!important;text-align:left!important}}
 .site-bottom footer [class*="_bottom_"]{padding-right:0!important}
 </style>`;
 

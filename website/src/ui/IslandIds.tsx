@@ -14,11 +14,12 @@ const SLOTS = {
   libraries: 7,
   'control-panel': 8,
   'mode-picker': 9,
-  'menu-bar-command': 10,
+  'engine-command': 10,
   'whats-new': 11,
   changelog: 12,
   toc: 13,
   'hero-modes': 14,
+  'phone-steps': 15,
 } as const;
 
 export type IslandName = keyof typeof SLOTS;

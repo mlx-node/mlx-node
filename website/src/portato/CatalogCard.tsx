@@ -91,7 +91,7 @@ const DOWNLOAD_SECONDS = 3.2;
 const STEPS = 16;
 
 /**
- * Bento, models: the run's model in the catalog, as the Models page listed it. The play shows the same entry being
+ * Bento, models: the chats' model in the catalog, as the Models page lists it. The play shows the same entry being
  * installed: the card before the install, the card with its job (the bar and the app's own progress line, worked out
  * here for each step from the build's size), then the card as listed.
  */

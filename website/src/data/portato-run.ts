@@ -1,11 +1,13 @@
-// The data Portato's own components draw on the site, recorded from real Portato runs on an M5 Max: Chat with
-// Qwen3.8-27B (the capture of 2026-11-30, and the PDF statement and letter photo chats of 2026-12-01), Work with
+// The data Portato's own components draw on the site, recorded from real Portato runs on an M5 Max: the PDF statement
+// chat and the letter photo chat with Qwen4-35B-A3B (2026-12-16, the app's chat service on a scratch home, the PDF page
+// sent as one picture), the speed, speculation and memory parts with Qwen3.8-27B (the capture of 2026-11-30), Work with
 // Inkling-2-Mini (the owner's session of 2026-11-26 that fixed the CI of woff-build PR #91). Nothing here is invented;
-// the card statement the PDF chat reads and the city letter in the photo are made-up ones. The Work session's speeds and times are scaled to the current engine (PR #456).
+// the card statement the PDF chat reads and the city letter in the photo are made-up ones. The Work session's speeds
+// and times are scaled to the current engine (PR #456).
 //
 // - `conversations` and `catalog` come from portato-run.json, which scripts/record-portato-run.ts writes from
-//   the runs' session files with the app's own session reader. Never edit the JSON by hand; run the script again. Its
-//   header names the patches it applies (thought times, the fields it drops, the folder, the engine speed).
+//   the runs' session files with the app's own session reader, and from the app's catalog. Never edit the JSON by
+//   hand; run the script again. Its header names the patches it applies (thought times, the fields it drops, the folder, the engine speed).
 // - The speed tiles, the speculation chart and the Memory card take ready strings or whole percents, so their values
 //   are the page text of the run's Metrics and Engine captures, copied here.
 // - The Memory card's parts and the catalog card's free disk take bytes, and the capture kept only the printed text.
@@ -24,17 +26,19 @@ const MIB = 2 ** 20;
 export const run = {
   date: '2026-11-30',
   machine: { chip: 'Apple M5 Max', short: 'M5 Max', memory: '128 GB' },
-  model: {
-    name: 'Qwen3.8-27B',
-    checkpoint: 'Qwen3.8-27B-UD-Q4_K_XL',
-    folder: 'qwen3.8-27b-gguf',
-    quant: 'UD-Q4_K_XL',
-    thinking: 'High',
-    contextWindow: 262_144,
-  },
   engine: { port: 55011, models: 1 },
   /** Every tok/s figure a mock prints. check-numbers allows them inside a mock and nowhere else. */
-  speeds: ['96.3', '66.7', '84.5', '74.6', '94.9'],
+  speeds: ['233', '180', '84.5', '74.6', '94.9'],
+} as const;
+
+/** The model of the two chats, as their message box draws it. */
+export const chatModel = {
+  name: 'Qwen4-35B-A3B',
+  checkpoint: 'Qwen4-35B-A3B-UD-Q6_K',
+  folder: 'qwen4-35b-a3b-gguf-ud-q6_k',
+  quant: 'UD-Q6_K',
+  thinking: 'High',
+  contextWindow: 1_048_576,
 } as const;
 
 /** The Work session's model, as its message box draws it (the app's `modelBases()` row of the loaded model). */
@@ -83,7 +87,7 @@ const recorded = data as unknown as {
 
 export const conversations = recorded.conversations;
 
-/** The catalog entry of the run's model, as the Models page listed it: XL installed, M not, DFlash2 added. */
+/** The app's catalog entry of the chats' model, its first build and its draft installed. */
 export const catalog: CatalogItem = recorded.catalog;
 
 /** Metrics, Speed tab (metrics-speed-light.txt). */

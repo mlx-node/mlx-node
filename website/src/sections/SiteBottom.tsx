@@ -8,7 +8,7 @@ import { useSyncExternalStore } from 'react';
 const pkg = (group: 'run' | 'more') => packagesIn(group).map((row) => ({ label: row.name, href: row.docs }));
 
 const NAME = 'Portato';
-const TAGLINE = 'Local models in your menu bar.';
+const TAGLINE = 'Local models on your own device.';
 const ICON = <img src="/portato-icon.png" width={22} height={22} alt="" />;
 
 /** Every link of the header menus is here too, as static HTML, because a closed menu is not in the page (B3). */
@@ -18,6 +18,7 @@ const COLUMNS: SiteFooterColumn[] = [
     links: [
       { label: 'Chat and Work', href: '/#chat-work' },
       { label: 'Control Panel', href: '/#control-panel' },
+      { label: 'iPhone app', href: '/#iphone' },
       { label: 'Remote', href: '/#remote' },
       { label: 'Privacy', href: '/#privacy' },
       { label: 'Download', href: '/#download' },

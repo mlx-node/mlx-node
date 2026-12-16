@@ -91,6 +91,8 @@ const INTEGER_QUERY_RE = /^-?\d+$/;
 /** The request secret travels only in this header, never in a URL, so it never lands in a log. */
 export const PAIR_REQUEST_SECRET_HEADER = 'x-portato-pair-request';
 /** The client's current Name, UTF-8 percent-encoded, on every authenticated call. */
+/** `deviceKind` in both pairing requests of a phone or a tablet. */
+export const MOBILE_DEVICE_KIND = 'mobile';
 export const DEVICE_NAME_HEADER = 'x-portato-device-name';
 /** The client's own host id on every authenticated call. A label only: never used to decide access. */
 export const DEVICE_HOST_ID_HEADER = 'x-portato-device-host-id';
@@ -230,6 +232,7 @@ export interface RemoteGateway {
   start(): Promise<{ port: number }>;
   stop(): Promise<void>;
   disconnectDevice(deviceId: string): void;
+  /** Ends the control sessions of computers: the host shares its engine only now, which does not limit a phone. */
   disconnectControlSessions(): void;
   getConnectedDeviceIds(): ReadonlySet<string>;
   getActiveConnectionCount(): number;
@@ -668,12 +671,14 @@ function parseErrorMessageFromBody(body: Buffer, fallback: string): string {
 
 interface ActiveControlSession {
   deviceId: string;
+  mobile: boolean;
   terminate: () => void;
   closeControlDisabled: () => void;
 }
 
 interface PendingControlUpgrade {
   deviceId: string;
+  mobile: boolean;
   abort: (statusCode: number, message: string) => void;
 }
 
@@ -725,6 +730,12 @@ export function createRemoteGateway(opts: RemoteGatewayOptions): RemoteGateway {
     } catch {
       // Never let an observer error take down the gateway server.
     }
+  };
+
+  /** Engine only limits computers. A phone runs no agent, so an engine alone is of no use to it. */
+  const mayControl = (device: AuthenticatedDevice): boolean => {
+    const mode = getMode();
+    return device.scope === 'control' && (mode === 'control' || (mode === 'inference' && device.mobile));
   };
 
   const capabilitiesForMode = (mode: HostSharingMode): RemoteScope[] => {
@@ -798,7 +809,7 @@ export function createRemoteGateway(opts: RemoteGatewayOptions): RemoteGateway {
       return;
     }
 
-    const { pinProof, deviceName, deviceHostId, scope, requestSecret } = bodyResult.data;
+    const { pinProof, deviceName, deviceHostId, deviceKind, scope, requestSecret } = bodyResult.data;
     if (typeof pinProof !== 'string' || pinProof.trim().length === 0 || typeof deviceName !== 'string') {
       sendJson(res, 400, {
         error: { type: 'invalid_request', message: 'Fields "pinProof" and "deviceName" are required.' },
@@ -828,6 +839,7 @@ export function createRemoteGateway(opts: RemoteGatewayOptions): RemoteGateway {
       deviceName,
       deviceHostId,
       requestedScope: scope,
+      mobile: deviceKind === MOBILE_DEVICE_KIND,
       maxAllowedScope,
       ...(requestSecret !== undefined ? { requestSecret } : {}),
     });
@@ -884,15 +896,25 @@ export function createRemoteGateway(opts: RemoteGatewayOptions): RemoteGateway {
       sendJson(res, 400, { error: { type: 'invalid_request', message: 'Request body must be a JSON object.' } });
       return;
     }
-    const { requestSecret, deviceName, deviceHostId } = bodyResult.data;
+    const { requestSecret, deviceName, deviceHostId, deviceKind, scope } = bodyResult.data;
     if (typeof requestSecret !== 'string' || typeof deviceName !== 'string') {
       sendJson(res, 400, {
         error: { type: 'invalid_request', message: 'Fields "requestSecret" and "deviceName" are required.' },
       });
       return;
     }
-    if (getMode() === 'off') {
+    if (scope !== undefined && !isRemoteScopeValue(scope)) {
+      sendJson(res, 400, { error: { type: 'invalid_request', message: 'Invalid "scope" value.' } });
+      return;
+    }
+    const mode = getMode();
+    if (mode === 'off') {
       sendJson(res, 403, { error: { type: 'sharing_disabled', message: 'Remote access is disabled on this host.' } });
+      return;
+    }
+    const mobile = deviceKind === MOBILE_DEVICE_KIND;
+    if (scope === 'control' && mode !== 'control' && !mobile) {
+      sendJson(res, 403, { error: { type: 'control_disabled', message: 'This host shares its engine only.' } });
       return;
     }
 
@@ -900,6 +922,8 @@ export function createRemoteGateway(opts: RemoteGatewayOptions): RemoteGateway {
       requestSecret,
       deviceName,
       deviceHostId,
+      ...(scope !== undefined ? { requestedScope: scope } : {}),
+      mobile,
       address: peerLabels.get(req.socket) ?? formatPeerAddress(req.socket.remoteAddress),
     });
     if (!created.ok) {
@@ -1627,7 +1651,7 @@ export function createRemoteGateway(opts: RemoteGatewayOptions): RemoteGateway {
     }
     const { token, device } = authed;
 
-    if (getMode() !== 'control' || device.scope !== 'control') {
+    if (!mayControl(device)) {
       rejectHttpUpgrade(socket, 403, 'Remote control not permitted');
       return;
     }
@@ -1676,6 +1700,7 @@ export function createRemoteGateway(opts: RemoteGatewayOptions): RemoteGateway {
 
     const pendingUpgrade: PendingControlUpgrade = {
       deviceId: device.id,
+      mobile: device.mobile,
       abort(statusCode: number, message: string): void {
         if (pendingSettled) return;
         pendingSettled = true;
@@ -1713,12 +1738,6 @@ export function createRemoteGateway(opts: RemoteGatewayOptions): RemoteGateway {
             return;
           }
 
-          if (getMode() !== 'control') {
-            safeClosePort(opened);
-            rejectPending(403, 'Remote control not permitted');
-            return;
-          }
-
           const refreshedDevice = store.authenticateDevice(token);
           if (refreshedDevice === null) {
             safeClosePort(opened);
@@ -1726,7 +1745,7 @@ export function createRemoteGateway(opts: RemoteGatewayOptions): RemoteGateway {
             return;
           }
 
-          if (refreshedDevice.scope !== 'control') {
+          if (!mayControl(refreshedDevice)) {
             safeClosePort(opened);
             rejectPending(403, 'Remote control not permitted');
             return;
@@ -1783,6 +1802,7 @@ export function createRemoteGateway(opts: RemoteGatewayOptions): RemoteGateway {
 
           const session: ActiveControlSession = {
             deviceId: refreshedDevice.id,
+            mobile: refreshedDevice.mobile,
             terminate(): void {
               teardown('terminate');
             },
@@ -1796,7 +1816,7 @@ export function createRemoteGateway(opts: RemoteGatewayOptions): RemoteGateway {
           detachWs = wsRpcPort.listen({
             onMessage(data: unknown): void {
               if (closed) return;
-              if (getMode() !== 'control') {
+              if (!mayControl(refreshedDevice)) {
                 teardown('control-disabled');
                 return;
               }
@@ -1820,7 +1840,7 @@ export function createRemoteGateway(opts: RemoteGatewayOptions): RemoteGateway {
           detachControl = controlPort.listen({
             onMessage(data: unknown): void {
               if (closed) return;
-              if (getMode() !== 'control') {
+              if (!mayControl(refreshedDevice)) {
                 teardown('control-disabled');
                 return;
               }
@@ -1970,10 +1990,10 @@ export function createRemoteGateway(opts: RemoteGatewayOptions): RemoteGateway {
 
     disconnectControlSessions(): void {
       for (const pending of Array.from(pendingUpgrades)) {
-        pending.abort(403, 'Remote control not permitted');
+        if (!pending.mobile) pending.abort(403, 'Remote control not permitted');
       }
       for (const session of Array.from(activeSessions)) {
-        session.closeControlDisabled();
+        if (!session.mobile) session.closeControlDisabled();
       }
     },
 

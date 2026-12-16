@@ -244,7 +244,7 @@ describe('Overview engine panel', () => {
   it('links a loaded GGUF checkpoint to its folder through its served id', async () => {
     const page = await mountOverview();
     await push(live({ processes: [process({ models: [liveModel('Qwen3.6-27B-Q4_K_M')] })] }), (text) =>
-      text.includes('Loaded'),
+      text.includes('Ready'),
     );
     const links = allByRole(page.container, 'link').map((link) => link.getAttribute('href'));
     expect(links).toContain('/models?focus=Qwen3.6-27B-GGUF');

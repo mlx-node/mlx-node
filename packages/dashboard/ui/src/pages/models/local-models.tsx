@@ -95,7 +95,7 @@ export function LiveBadge({ state }: { state: LiveState }): ReactElement | null 
         dot
         title={inFlight > 0 ? `${inFlight} turn${inFlight === 1 ? '' : 's'} in flight` : undefined}
       >
-        Loaded
+        Ready
       </Badge>
     );
   }

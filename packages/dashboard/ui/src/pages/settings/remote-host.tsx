@@ -1,4 +1,4 @@
-import { Laptop } from 'lucide-react';
+import { Laptop, Smartphone } from 'lucide-react';
 import { type ReactElement, useEffect, useId, useLayoutEffect, useRef, useState } from 'react';
 
 import { ConfirmPopover } from '../../components/arc-x/confirm-popover/confirm-popover';
@@ -49,7 +49,7 @@ function hostModeNote(mode: HostSharingMode, self: string): string {
     case 'off':
       return `This ${self} is not shared on the network.`;
     case 'inference':
-      return `Paired devices can use this ${self}'s engine: run models, download models, and start or stop the engine. They cannot see your chats or files.`;
+      return `Paired computers can use this ${self}'s engine: run models, download models, and start or stop the engine. They cannot see your chats or files. A phone that you approve still gets full control.`;
     case 'control':
       return `Paired devices can use this ${self}'s engine and control the full Portato workspace.`;
   }
@@ -412,7 +412,11 @@ export function RemoteHostSection({ remote, refresh }: RemoteHostSectionProps): 
                     name={device.name}
                     mark={
                       <span className={styles.deviceMark} data-fresh={freshIds.has(device.id) ? '' : undefined}>
-                        <Laptop size={18} strokeWidth={1.75} />
+                        {device.mobile === true ? (
+                          <Smartphone size={18} strokeWidth={1.75} />
+                        ) : (
+                          <Laptop size={18} strokeWidth={1.75} />
+                        )}
                       </span>
                     }
                     line={{

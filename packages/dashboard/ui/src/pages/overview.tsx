@@ -441,7 +441,7 @@ function ProcessBody({
       )}
       {process.models.length === 0 ? null : (
         <div className="flex min-w-0 flex-wrap items-center gap-2">
-          <span className="text-body text-secondary">Loaded</span>
+          <span className="text-body text-secondary">Ready</span>
           {process.models.map((model) => {
             const local = findLocalModel(locals?.models, model.name);
             return (

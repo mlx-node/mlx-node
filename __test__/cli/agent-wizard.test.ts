@@ -128,11 +128,11 @@ describe('runFirstRunWizard', () => {
       'Hy4-flash',
     ]);
     expect(question.choices.map((c) => c.name)).toEqual([
-      'Qwen4-35B-A3B (~51.9 GB) — 35B MoE (3B active) with vision and DFlash2 draft, 1M context · streams Engram from SSD — recommended default',
-      'Inkling-2-Mini (~18.7 GB) — Looped MoE with vision and DFlash2 draft, 1M context',
+      'Qwen4-35B-A3B (~51.9 GB) — 35B MoE (3B active) with vision and DFlash2 draft, reads 780K words — recommended default',
+      'Inkling-2-Mini (~20.2 GB) — Looped MoE with vision and DFlash2 draft, reads 780K words',
       'Qwen3.8-27B (~18.6 GB) — Dense 27B with vision and DFlash2 draft',
       'Qwen3.8-Flash-Next (~112.2 GB) — 125B MoE, 512 experts streamed from SSD',
-      'Hy4-flash (~169.4 GB) — 512-expert MoE streamed from SSD, 256K context',
+      'Hy4-flash (~169.4 GB) — 512-expert MoE streamed from SSD, reads 190K words',
     ]);
 
     // Hidden entries are never offered (the catalog must actually carry one
@@ -173,7 +173,7 @@ describe('runFirstRunWizard', () => {
     });
     expect(smallSelectCalls[0]!.choices.map((c) => c.value)).toEqual(['Inkling-2-Mini', 'Qwen3.8-27B']);
     expect(smallSelectCalls[0]!.choices[0]!.name).toBe(
-      'Inkling-2-Mini (~18.7 GB) — Looped MoE with vision and DFlash2 draft, 1M context — recommended default',
+      'Inkling-2-Mini (~17.7 GB) — Looped MoE with vision and DFlash2 draft, reads 780K words — recommended default',
     );
 
     for (const platform of ['linux', 'win32'] as const) {
@@ -207,7 +207,7 @@ describe('runFirstRunWizard', () => {
       ).not.toContain('Qwen4-35B-A3B');
       expect(cpuCalls[0]!.choices[0]!.value, `${platform} cpu`).toBe('Inkling-2-Mini');
       expect(cpuCalls[0]!.choices[0]!.name, `${platform} cpu`).toBe(
-        'Inkling-2-Mini (~18.7 GB) — Looped MoE with vision and DFlash2 draft, 1M context — recommended default',
+        'Inkling-2-Mini (~20.2 GB) — Looped MoE with vision and DFlash2 draft, reads 780K words — recommended default',
       );
     }
   });
@@ -316,27 +316,16 @@ describe('runFirstRunWizard', () => {
 
     expect(selectCalls.map((call) => call.message)).toEqual(['Model to download', 'Build of Inkling-2-Mini']);
     expect(selectCalls[1]!.choices).toEqual([
-      { name: 'UD-Q4_K_XL (~18.7 GB) — Unsloth GGUF', value: 'UD-Q4_K_XL' },
-      { name: 'UD-Q4_K_M (~17.7 GB) — Unsloth GGUF · 1 GB smaller', value: 'UD-Q4_K_M' },
-      { name: 'Original (~20.2 GB) — Thinking Machines · NVFP4 + MXFP8', value: 'Original' },
+      {
+        name: 'Original (~20.2 GB) — Thinking Machines · NVFP4 + MXFP8 · Recommended from 48 GB',
+        value: 'Original',
+      },
+      { name: 'UD-Q4_K_M (~17.7 GB) — Unsloth GGUF', value: 'UD-Q4_K_M' },
+      { name: 'UD-Q4_K_XL (~18.7 GB) — Unsloth GGUF · 1 GB larger', value: 'UD-Q4_K_XL' },
     ]);
-    expect(folder).toBe('inkling-2-mini-gguf');
+    expect(folder).toBe('inkling-2-mini');
     expect(calls).toEqual([
-      [
-        '-m',
-        'unsloth/Inkling-2-Mini-GGUF',
-        '-g',
-        '*UD-Q4_K_XL.gguf',
-        '-g',
-        'mmproj-BF16.gguf',
-        '-g',
-        'dspark-Inkling-2-Mini-Q8_0.gguf',
-        '--assets-repo',
-        'thinkingmachines/Inkling-2-Mini',
-        '--complete',
-        '-o',
-        '/custom/models/inkling-2-mini-gguf',
-      ],
+      ['-m', 'thinkingmachines/Inkling-2-Mini', '--complete', '-o', '/custom/models/inkling-2-mini'],
       ['-m', 'incoai/Inkling-2-Mini-DFlash2', '--complete', '-o', '/custom/models/inkling-2-mini-dflash2'],
     ]);
   });

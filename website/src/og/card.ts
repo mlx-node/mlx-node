@@ -154,7 +154,7 @@ function body(route: RouteMeta) {
   if (route.home) {
     return html`<main class="body">
       <h1>Run local models on your own device</h1>
-      <p class="lead">A menu bar app for chat and coding work.</p>
+      <p class="lead">A desktop app for chat and coding work, with an iPhone app.</p>
       ${chips(DEVICES)}
     </main>`;
   }

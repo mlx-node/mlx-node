@@ -17,6 +17,7 @@ import {
   catalogBuildSlug,
   catalogBuildSupportedOnHost,
   catalogDraftSlug,
+  catalogBuildsForHost,
   catalogFitsMemory,
   catalogSharesRepo,
   catalogSupportedOnPlatform,
@@ -585,8 +586,8 @@ describe('install folders', () => {
       ['Qwen4-35B-A3B', 'UD-Q6_K', 'qwen4-35b-a3b-gguf-ud-q6_k'],
       ['Qwen4-35B-A3B', 'UD-Q4_K_XL', 'qwen4-35b-a3b-gguf'],
       ['Qwen4-35B-A3B', 'NVFP4-MXFP8', 'qwen4-35b-a3b-nvfp4-mxfp8'],
-      ['Inkling-2-Mini', 'UD-Q4_K_XL', 'inkling-2-mini-gguf'],
       ['Inkling-2-Mini', 'UD-Q4_K_M', 'inkling-2-mini-gguf-ud-q4_k_m'],
+      ['Inkling-2-Mini', 'UD-Q4_K_XL', 'inkling-2-mini-gguf'],
       ['Inkling-2-Mini', 'Original', 'inkling-2-mini'],
       ['Qwen3.8-27B', 'UD-Q4_K_XL', 'qwen3.8-27b-gguf'],
       ['Qwen3.8-27B', 'UD-Q4_K_M', 'qwen3.8-27b-gguf-ud-q4_k_m'],
@@ -643,8 +644,8 @@ describe('install folders', () => {
     expect(sharedOn('darwin')).toEqual([
       ['Qwen4-35B-A3B', 'UD-Q6_K'],
       ['Qwen4-35B-A3B', 'UD-Q4_K_XL'],
-      ['Inkling-2-Mini', 'UD-Q4_K_XL'],
       ['Inkling-2-Mini', 'UD-Q4_K_M'],
+      ['Inkling-2-Mini', 'UD-Q4_K_XL'],
       ['Qwen3.8-27B', 'UD-Q4_K_XL'],
       ['Qwen3.8-27B', 'UD-Q4_K_M'],
       ['Clairic Flash (9B)', 'UD-Q6_K'],
@@ -659,8 +660,8 @@ describe('install folders', () => {
       expect(sharedOn(platform), platform).toEqual([
         ['Qwen4-35B-A3B', 'UD-Q6_K'],
         ['Qwen4-35B-A3B', 'UD-Q4_K_XL'],
-        ['Inkling-2-Mini', 'UD-Q4_K_XL'],
         ['Inkling-2-Mini', 'UD-Q4_K_M'],
+        ['Inkling-2-Mini', 'UD-Q4_K_XL'],
         ['Qwen3.8-27B', 'UD-Q4_K_XL'],
         ['Qwen3.8-27B', 'UD-Q4_K_M'],
         ['Hy4-flash', 'SPARK-4Bit'],
@@ -709,9 +710,9 @@ describe('builds', () => {
       [
         'Inkling-2-Mini',
         [
-          ['UD-Q4_K_XL', 'unsloth/Inkling-2-Mini-GGUF', 'thinkingmachines/Inkling-2-Mini', 18.7, 'Unsloth GGUF'],
-          ['UD-Q4_K_M', 'unsloth/Inkling-2-Mini-GGUF', 'thinkingmachines/Inkling-2-Mini', 17.7, 'Unsloth GGUF'],
           ['Original', 'thinkingmachines/Inkling-2-Mini', undefined, 20.2, 'Thinking Machines'],
+          ['UD-Q4_K_M', 'unsloth/Inkling-2-Mini-GGUF', 'thinkingmachines/Inkling-2-Mini', 17.7, 'Unsloth GGUF'],
+          ['UD-Q4_K_XL', 'unsloth/Inkling-2-Mini-GGUF', 'thinkingmachines/Inkling-2-Mini', 18.7, 'Unsloth GGUF'],
         ],
       ],
       [
@@ -1074,8 +1075,8 @@ describe('the files each build installs', () => {
     expect(projectorFamilies).toEqual([
       'Qwen4-35B-A3B UD-Q6_K',
       'Qwen4-35B-A3B UD-Q4_K_XL',
-      'Inkling-2-Mini UD-Q4_K_XL',
       'Inkling-2-Mini UD-Q4_K_M',
+      'Inkling-2-Mini UD-Q4_K_XL',
       'Qwen3.8-27B UD-Q4_K_XL',
       'Qwen3.8-27B UD-Q4_K_M',
       'Qwen3.8-Flash-Next UD-Q4_K_XL',
@@ -1099,8 +1100,8 @@ describe('download targets', () => {
       ['build', 'qwen4-35b-a3b-gguf-ud-q6_k', 'unsloth/Qwen4-35B-A3B-GGUF'],
       ['build', 'qwen4-35b-a3b-gguf', 'unsloth/Qwen4-35B-A3B-GGUF'],
       ['draft', 'qwen4-35b-a3b-dflash2', 'RadixArk/Qwen4-35B-A3B-Dflash2'],
-      ['build', 'inkling-2-mini-gguf', 'unsloth/Inkling-2-Mini-GGUF'],
       ['build', 'inkling-2-mini-gguf-ud-q4_k_m', 'unsloth/Inkling-2-Mini-GGUF'],
+      ['build', 'inkling-2-mini-gguf', 'unsloth/Inkling-2-Mini-GGUF'],
       ['build', 'inkling-2-mini', 'thinkingmachines/Inkling-2-Mini'],
       ['draft', 'inkling-2-mini-dflash2', 'incoai/Inkling-2-Mini-DFlash2'],
       ['build', 'qwen3.8-27b-gguf', 'unsloth/Qwen3.8-27B-GGUF'],
@@ -1408,6 +1409,29 @@ describe('visibleCatalog', () => {
     )) {
       expect(small, entry.label).toContain(entry);
     }
+  });
+
+  it('recommends one build per model, by the memory of the computer', () => {
+    const first = (label: string, mem: number, platform: NodeJS.Platform = 'darwin', gpu?: CatalogGpuInfo) =>
+      catalogBuildsForHost(
+        MODEL_CATALOG.find((e) => e.label === label)!,
+        mem,
+        platform,
+        gpu,
+      )[0]?.id;
+    expect(first('Qwen4-35B-A3B', 64 * GIB)).toBe('UD-Q6_K');
+    expect(first('Qwen4-35B-A3B', 64 * GIB - 1)).toBe('UD-Q4_K_XL');
+    expect(first('Qwen4-35B-A3B', 24 * GIB)).toBeUndefined();
+    expect(first('Inkling-2-Mini', 48 * GIB)).toBe('Original');
+    expect(first('Inkling-2-Mini', 48 * GIB - 1)).toBe('UD-Q4_K_M');
+    for (const mem of [16, 64, 512]) expect(first('Qwen3.8-27B', mem * GIB)).toBe('UD-Q4_K_XL');
+
+    // On a CUDA host the memory of the card decides, not the RAM.
+    const card = { backend: 'cuda', totalMemoryBytes: 24 * GIB, isUnifiedMemory: false };
+    expect(first('Inkling-2-Mini', 128 * GIB, 'linux', card)).toBe('UD-Q4_K_M');
+    const spark = { backend: 'cuda', totalMemoryBytes: 119 * GIB, isUnifiedMemory: true };
+    expect(first('Inkling-2-Mini', 119 * GIB, 'linux', spark)).toBe('Original');
+    expect(first('Qwen4-35B-A3B', 119 * GIB, 'linux', spark)).toBe('NVFP4-MXFP8');
   });
 
   it('gates Qwen4-35B-A3B UD-Q6_K at >=64 GiB and promotes Inkling-2-Mini when Qwen4-35B-A3B is not offered', () => {

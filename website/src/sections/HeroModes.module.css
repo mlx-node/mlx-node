@@ -9,7 +9,7 @@
   background: none;
 }
 
-/* Narrow page: the pane has no bar, so the switch sits above it, centered. */
+/* Narrow page: the phone has no such switch, so it sits above it, centered. */
 .narrow:global(.portato) {
   display: flex;
   justify-content: center;
@@ -20,8 +20,8 @@
   display: none;
 }
 
-/* Wide page: over the windows at their scale (the same Fit in the same width), on top of the window's own switch. */
-@container mock (min-width: 840px) {
+/* Wide page: on top of the window's own switch. */
+@container mock (min-width: 600px) {
   .narrow:global(.portato) {
     display: none;
   }
@@ -31,14 +31,11 @@
     z-index: 2;
     top: 0;
     right: 0;
+    bottom: 0;
     left: 0;
     display: block;
     pointer-events: none;
   }
-}
-
-.anchor {
-  position: relative;
 }
 
 .place:global(.portato) {

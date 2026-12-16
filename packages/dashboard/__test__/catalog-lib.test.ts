@@ -248,6 +248,11 @@ describe('offeredOnHost', () => {
       expect(catalogItemForHost(qwen4Item, host(128, 'darwin'))).toBe(qwen4Item);
       expect(catalogItemForHost(qwen4Item, undefined)).toBeUndefined();
 
+      const inklingItem = darwinItems.find((item) => item.label === 'Inkling-2-Mini')!;
+      const inklingOn = (gb: number) => catalogItemForHost(inklingItem, host(gb, 'darwin'))?.builds.map((b) => b.id);
+      expect(inklingOn(47)).toEqual(['UD-Q4_K_M', 'UD-Q4_K_XL', 'Original']);
+      expect(inklingOn(48)).toEqual(['Original', 'UD-Q4_K_M', 'UD-Q4_K_XL']);
+
       const clef2Item = darwinItems.find((item) => item.label === 'Clef-2 (35B-A3B)')!;
       expect(clef2Item.builds.map((b) => [b.id, b.slug, b.minMemoryGb, b.minGpuMemoryGb])).toEqual([
         ['UD-Q6_K', 'clef-2-gguf-ud-q6_k', 64, undefined],
