@@ -8,12 +8,20 @@ struct MainView: View {
   @Environment(\.horizontalSizeClass) private var width
   @Environment(\.accessibilityReduceMotion) private var reduce
   @Bindable var navigator: Navigator
-  /// How far the sidebar is open while a finger moves it.
-  @State private var drag: CGFloat?
+  /// How far the sidebar is open, from 0 to 1.
+  @State private var opening: CGFloat = 0
+  @State private var seen = Seen()
+  /// How far the sidebar was open when the finger took it.
+  @State private var grip: CGFloat = 0
+  @State private var room = Room()
 
   /// With enough room the sidebar stays beside the page.
   private var isWide: Bool { width == .regular }
-  private var open: CGFloat { isWide ? 0 : drag ?? (navigator.isSidebarOpen ? 1 : 0) }
+  private var open: CGFloat { isWide ? 0 : opening }
+  /// A part of the page stays in sight, for the tap that goes back to it.
+  private var drawerWidth: CGFloat { min(320, max(0, room.width - 56)) }
+  /// In landscape the sidebar starts beside the camera, and its color goes to the edge of the screen.
+  private var travel: CGFloat { drawerWidth + room.edge }
 
   var body: some View {
     HStack(spacing: 0) {
@@ -22,23 +30,34 @@ struct MainView: View {
         Theme.border.frame(width: 1).ignoresSafeArea()
       }
       page
-        .modifier(Opening(open: open, part: .page))
         .allowsHitTesting(open == 0)
         .accessibilityHidden(open > 0)
+        .overlay { if !isWide { veil } }
+        .modifier(part(.page))
     }
-    .overlay { if !isWide { drawer } }
-    .animation(drag == nil ? Motion.pick(Motion.smooth, reduce: reduce) : nil, value: open)
+    .overlay(alignment: .leading) { if !isWide { drawer } }
+    .onGeometryChange(for: Room.self) {
+      Room(width: $0.size.width, edge: $0.safeAreaInsets.leading)
+    } action: {
+      room = $0
+    }
     .gesture(
-      SidebarPan(isOn: !isWide, isOpen: navigator.isSidebarOpen) { way in
-        if drag == nil { Keyboard.hide() }
-        drag = min(1, max(0, (navigator.isSidebarOpen ? 1 : 0) + way / 280))
-      } ended: { way, speed in
-        let end = (navigator.isSidebarOpen ? 1 : 0) + (way + speed * 0.2) / 280
-        drag = nil
-        navigator.isSidebarOpen = end > 0.5
+      SidebarPan(isOn: !isWide, isOpen: navigator.isSidebarOpen) {
+        Keyboard.hide()
+        grip = seen.open
+        hold(grip)
+      } moved: { way in
+        hold(grip + way / travel)
+      } ended: { speed in
+        let isOpen = opening + speed * 0.2 / travel > 0.5
+        settle(isOpen, speed: speed / travel)
+        navigator.isSidebarOpen = isOpen
       }
     )
-    .onChange(of: navigator.isSidebarOpen) { _, isOpen in if isOpen { Keyboard.hide() } }
+    .onChange(of: navigator.isSidebarOpen, initial: true) { _, isOpen in
+      if isOpen { Keyboard.hide() }
+      settle(isOpen)
+    }
     .sensoryFeedback(.impact(weight: .light), trigger: navigator.isSidebarOpen)
     .environment(navigator)
     .sheet(isPresented: $navigator.isPairing) {
@@ -53,26 +72,46 @@ struct MainView: View {
     #endif
   }
 
-  private var drawer: some View {
-    ZStack {
-      ZStack {
-        Theme.background.opacity(0.72)
-        LinearGradient(
-          stops: [.init(color: Theme.shade, location: 0), .init(color: Theme.shade.opacity(0), location: 0.7)],
-          startPoint: .leading, endPoint: .trailing)
-      }
+  private func part(_ part: Opening.Part) -> Opening {
+    Opening(open: open, part: part, travel: travel, reduce: reduce, seen: seen)
+  }
+
+  /// Puts the sidebar where the finger is, and stops an animation that runs.
+  private func hold(_ open: CGFloat) {
+    var still = Transaction()
+    still.disablesAnimations = true
+    withTransaction(still) { opening = min(1, max(0, open)) }
+  }
+
+  /// The sidebar keeps the speed of the finger that let it go.
+  private func settle(_ isOpen: Bool, speed: CGFloat = 0) {
+    let end: CGFloat = isOpen ? 1 : 0
+    guard opening != end else { return }
+    let glide = speed == 0 ? Motion.glide : Motion.glide(speed: speed / (end - opening))
+    withAnimation(Motion.pick(glide, reduce: reduce)) { opening = end }
+  }
+
+  private var veil: some View {
+    Theme.background.opacity(0.6)
       .ignoresSafeArea()
       .contentShape(.rect)
       .onTapGesture { navigator.isSidebarOpen = false }
+      .allowsHitTesting(navigator.isSidebarOpen)
       .accessibilityHidden(true)
-      .modifier(Opening(open: open, part: .veil))
-      Sidebar(session: session).modifier(Opening(open: open, part: .sidebar(travel: reduce ? 0 : 24)))
-    }
-    .allowsHitTesting(navigator.isSidebarOpen)
-    .accessibilityHidden(!navigator.isSidebarOpen)
-    .accessibilityElement(children: .contain)
-    .accessibilityAddTraits(.isModal)
-    .accessibilityAction(.escape) { navigator.isSidebarOpen = false }
+      .modifier(part(.veil))
+  }
+
+  private var drawer: some View {
+    Sidebar(session: session)
+      .frame(width: drawerWidth)
+      .background { Theme.muted.ignoresSafeArea() }
+      .overlay(alignment: .trailing) { Theme.border.frame(width: 1).ignoresSafeArea() }
+      .modifier(part(.sidebar))
+      .allowsHitTesting(navigator.isSidebarOpen)
+      .accessibilityHidden(!navigator.isSidebarOpen)
+      .accessibilityElement(children: .contain)
+      .accessibilityAddTraits(.isModal)
+      .accessibilityAction(.escape) { navigator.isSidebarOpen = false }
   }
 
   private var page: some View {
@@ -99,11 +138,25 @@ struct MainView: View {
   }
 }
 
-/// The page blurs first and the sidebar comes after it, so that nobody reads two texts at once.
+private nonisolated struct Room: Equatable {
+  var width: CGFloat = 0
+  var edge: CGFloat = 0
+}
+
+/// Where the sidebar is on the screen, also in the middle of an animation. A finger takes it from there.
+private final class Seen {
+  var open: CGFloat = 0
+}
+
+/// The sidebar and the page are one piece, as on the desktop: the sidebar comes in from the edge and pushes the page.
+/// With Reduce Motion nothing travels and the sidebar fades in over the page.
 private struct Opening: ViewModifier, Animatable {
-  enum Part { case page, veil, sidebar(travel: CGFloat) }
+  enum Part { case page, veil, sidebar }
   var open: CGFloat
   let part: Part
+  let travel: CGFloat
+  let reduce: Bool
+  let seen: Seen
 
   nonisolated var animatableData: CGFloat {
     get { open }
@@ -111,14 +164,23 @@ private struct Opening: ViewModifier, Animatable {
   }
 
   func body(content: Content) -> some View {
-    let early = min(1, max(0, open * 1.6))
-    let late = min(1, max(0, (open - 0.35) / 0.65))
+    // Two quick taps can take a spring past its end.
+    let open = min(1, max(0, open))
     switch part {
-    case .page: content.blur(radius: 24 * early)
-    case .veil: content.opacity(early)
-    case .sidebar(let travel): content.opacity(late).offset(x: -travel * (1 - open))
+    case .page:
+      let _ = seen.open = open
+      content.modifier(Shift(x: reduce ? 0 : travel * open).ignoredByLayout())
+    case .veil: content.opacity(open)
+    case .sidebar:
+      content.opacity(reduce ? open : 1).modifier(Shift(x: reduce ? 0 : travel * (open - 1)).ignoredByLayout())
     }
   }
+}
+
+/// A move that only the drawing sees. With `offset`, the bars of the page end before its edge in landscape.
+private nonisolated struct Shift: GeometryEffect {
+  let x: CGFloat
+  func effectValue(size: CGSize) -> ProjectionTransform { ProjectionTransform(CGAffineTransform(translationX: x, y: 0)) }
 }
 
 /// Opens the sidebar. Its dot says that another conversation waits for the person.
@@ -159,8 +221,9 @@ private struct MenuButton: View {
 private struct SidebarPan: UIGestureRecognizerRepresentable {
   let isOn: Bool
   let isOpen: Bool
-  let moved: (CGFloat) -> Void
-  let ended: (_ way: CGFloat, _ speed: CGFloat) -> Void
+  let began: () -> Void
+  let moved: (_ way: CGFloat) -> Void
+  let ended: (_ speed: CGFloat) -> Void
 
   final class Coordinator: NSObject, UIGestureRecognizerDelegate {
     var isOn = false
@@ -203,11 +266,14 @@ private struct SidebarPan: UIGestureRecognizerRepresentable {
   }
 
   func handleUIGestureRecognizerAction(_ pan: UIPanGestureRecognizer, context: Context) {
-    let way = pan.translation(in: pan.view).x
     switch pan.state {
-    case .began, .changed: moved(way)
-    case .ended: ended(way, pan.velocity(in: pan.view).x)
-    case .cancelled, .failed: ended(0, 0)
+    case .began:
+      // Without the way that the finger went before the drag began, the sidebar does not jump to it.
+      pan.setTranslation(.zero, in: pan.view)
+      began()
+    case .changed: moved(pan.translation(in: pan.view).x)
+    case .ended: ended(pan.velocity(in: pan.view).x)
+    case .cancelled, .failed: ended(0)
     default: break
     }
   }
