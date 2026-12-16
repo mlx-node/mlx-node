@@ -199,6 +199,20 @@ describe('modelBases', () => {
     expect(bases({}, [XL.id], M.id).find((row) => row.base === 'Qwen3.8-27B')!.preselect).toBe(M.id);
   });
 
+  it('the recommended quantization comes first and is preselected, after a model in memory and the last pick', () => {
+    const picks = [M, XL, AGENTS].map((model) => (model === XL ? { ...model, recommendedBuild: true } : model));
+    const row = (resident: string[], picked: Record<string, string> = {}) =>
+      modelBases(host({ models: picks }), new Set(resident), 'chat', null, picked).find(
+        (entry) => entry.base === 'Qwen3.8-27B',
+      )!;
+    expect(row([]).preselect).toBe(XL.id);
+    expect(row([]).variants[0]).toMatchObject({ id: XL.id, recommended: true });
+    expect(row([]).variants.filter((variant) => variant.recommended === true)).toHaveLength(1);
+    expect(row([], { 'qwen3.8-27b': M.id }).preselect).toBe(M.id);
+    expect(row([M.id]).preselect).toBe(M.id);
+    expect(row([M.id]).variants[0]!.id).toBe(M.id);
+  });
+
   it('propagates recommended metadata, sorts recommended bases by curated order within each state rank, and populates effort notes and defaultValue', () => {
     const models = [
       build('zeta-q4', 'zeta', 'Q4_0', 4),

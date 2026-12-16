@@ -463,7 +463,7 @@ describe('runFirstRunWizard', () => {
       totalMemBytes: 24 * GIB,
       platform: 'darwin',
     });
-    expect(slug24).toBe('inkling-2-mini-gguf');
+    expect(slug24).toBe('inkling-2-mini-gguf-ud-q4_k_m');
     expect(darwin24Choices.map((c) => c.value)).toEqual(['Inkling-2-Mini', 'Qwen3.8-27B']);
     expect(darwin24Choices[0]!.name).toContain('recommended default');
   });

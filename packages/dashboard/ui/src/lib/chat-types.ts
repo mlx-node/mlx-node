@@ -1142,9 +1142,14 @@ export interface ChatHostState {
     thinking?: ModelThinking | null;
     recommended?: boolean;
     recommendedOrder?: number;
+    /** The one build of a recommended model that fits the engine's computer best. */
+    recommendedBuild?: boolean;
     description?: string;
   }>;
-  /** The resident chat model when one is in `models`, else the first of `models`. */
+  /**
+   * A model in memory when there is one, else any of `models`. The catalog decides between several: its first model
+   * (Qwen4-35B-A3B) and the recommended build of it come first.
+   */
   defaultModelId: string | null;
   agent: {
     binary: 'ok' | 'missing' | 'too-old';

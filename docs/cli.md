@@ -1003,22 +1003,34 @@ On a fresh run (no explicit `--model`/`--provider`/session flag), it injects the
 
 When no local model exists, an interactive terminal shows a first-run wizard over a curated catalog and downloads the choice via `mlx download model`. It asks at most two questions:
 
-1. **Model to download**: one line per model, the default first, with the size of its first build and its description.
-2. **Build of {model}**: only for a model with two or more builds, its builds in catalog order with size, source and note. A one-build model skips it.
+1. **Model to download**: one line per model, the default first, with the size of its recommended build and its description.
+2. **Build of {model}**: only for a model with two or more builds, the recommended build first, with size, source and note. A one-build model skips it.
 
-Enter on both questions installs the first build of the default model. In a non-interactive shell the wizard prints one `mlx download model` command per model, for its first build, instead.
+Enter on both questions installs the recommended build of the default model. In a non-interactive shell the wizard prints one `mlx download model` command per model, for its recommended build, instead.
+
+Each model has one recommended build, and the memory of the computer decides (the memory of the card on a CUDA computer):
+
+| Model          | Recommended build                                                              |
+| -------------- | ------------------------------------------------------------------------------ |
+| Qwen4-35B-A3B  | UD-Q6_K from 64 GB on, else UD-Q4_K_XL; NVFP4-MXFP8 on DGX Spark and RTX Spark |
+| Inkling-2-Mini | Original (NVFP4) from 48 GB on, else UD-Q4_K_M                                 |
+| Qwen3.8-27B    | UD-Q4_K_XL                                                                     |
+
+The model picker of the app and of the phone marks the same build, and a new conversation starts on Qwen4-35B-A3B when no model is in memory.
 
 Each build installs to its own folder under the models directory. The catalog (`MODEL_CATALOG` in `packages/agent/src/catalog.ts`):
 
-| Model                    | Build      | HuggingFace repo                  | Folder                          | Size      | Globs (`-g`)                                                              |
-| ------------------------ | ---------- | --------------------------------- | ------------------------------- | --------- | ------------------------------------------------------------------------- |
-| Inkling-2-Mini (default) | UD-Q4_K_XL | `unsloth/Inkling-2-Mini-GGUF`     | `inkling-2-mini-gguf`           | ~18.7 GB  | `*UD-Q4_K_XL.gguf`, `mmproj-BF16.gguf`, `dspark-Inkling-2-Mini-Q8_0.gguf` |
-| Inkling-2-Mini           | UD-Q4_K_M  | `unsloth/Inkling-2-Mini-GGUF`     | `inkling-2-mini-gguf-ud-q4_k_m` | ~17.7 GB  | `*UD-Q4_K_M.gguf`, `mmproj-BF16.gguf`, `dspark-Inkling-2-Mini-Q8_0.gguf`  |
-| Inkling-2-Mini           | Original   | `thinkingmachines/Inkling-2-Mini` | `inkling-2-mini`                | ~20.2 GB  | none (default filter)                                                     |
-| Qwen3.8-27B              | UD-Q4_K_XL | `unsloth/Qwen3.8-27B-GGUF`        | `qwen3.8-27b-gguf`              | ~18.6 GB  | `*UD-Q4_K_XL*`, `config.json`, `mmproj-BF16.gguf`                         |
-| Qwen3.8-27B              | UD-Q4_K_M  | `unsloth/Qwen3.8-27B-GGUF`        | `qwen3.8-27b-gguf-ud-q4_k_m`    | ~17.5 GB  | `*UD-Q4_K_M*`, `config.json`, `mmproj-BF16.gguf`                          |
-| Qwen3.8-Flash-Next       | UD-Q4_K_XL | `unsloth/Qwen3.8-Flash-Next-GGUF` | `qwen3.8-flash-next-gguf`       | ~112.2 GB | `*UD-Q4_K_XL*`, `mmproj-BF16.gguf`                                        |
-| Hy4-flash                | Q4_K_M     | `AngelSlim/Hy4-flash-GGUF`        | `hy4-flash-gguf`                | ~169.4 GB | `Hy4-flash-Q4_K_M-*`, `mmproj-Hy4-flash-bf16.gguf`                        |
+| Model                   | Build      | HuggingFace repo                  | Folder                          | Size      | Globs (`-g`)                                                                |
+| ----------------------- | ---------- | --------------------------------- | ------------------------------- | --------- | --------------------------------------------------------------------------- |
+| Qwen4-35B-A3B (default) | UD-Q6_K    | `unsloth/Qwen4-35B-A3B-GGUF`      | `qwen4-35b-a3b-gguf-ud-q6_k`    | ~51.9 GB  | `*UD-Q6_K-*.gguf`, `mmproj-BF16.gguf`                                       |
+| Qwen4-35B-A3B           | UD-Q4_K_XL | `unsloth/Qwen4-35B-A3B-GGUF`      | `qwen4-35b-a3b-gguf`            | ~47.4 GB  | `*UD-Q4_K_XL-00001-of-00002.gguf`, the Q8_0 Engram file, `mmproj-BF16.gguf` |
+| Inkling-2-Mini          | UD-Q4_K_M  | `unsloth/Inkling-2-Mini-GGUF`     | `inkling-2-mini-gguf-ud-q4_k_m` | ~17.7 GB  | `*UD-Q4_K_M.gguf`, `mmproj-BF16.gguf`, `dspark-Inkling-2-Mini-Q8_0.gguf`    |
+| Inkling-2-Mini          | UD-Q4_K_XL | `unsloth/Inkling-2-Mini-GGUF`     | `inkling-2-mini-gguf`           | ~18.7 GB  | `*UD-Q4_K_XL.gguf`, `mmproj-BF16.gguf`, `dspark-Inkling-2-Mini-Q8_0.gguf`   |
+| Inkling-2-Mini          | Original   | `thinkingmachines/Inkling-2-Mini` | `inkling-2-mini`                | ~20.2 GB  | none (default filter)                                                       |
+| Qwen3.8-27B             | UD-Q4_K_XL | `unsloth/Qwen3.8-27B-GGUF`        | `qwen3.8-27b-gguf`              | ~18.6 GB  | `*UD-Q4_K_XL*`, `config.json`, `mmproj-BF16.gguf`                           |
+| Qwen3.8-27B             | UD-Q4_K_M  | `unsloth/Qwen3.8-27B-GGUF`        | `qwen3.8-27b-gguf-ud-q4_k_m`    | ~17.5 GB  | `*UD-Q4_K_M*`, `config.json`, `mmproj-BF16.gguf`                            |
+| Qwen3.8-Flash-Next      | UD-Q4_K_XL | `unsloth/Qwen3.8-Flash-Next-GGUF` | `qwen3.8-flash-next-gguf`       | ~112.2 GB | `*UD-Q4_K_XL*`, `mmproj-BF16.gguf`                                          |
+| Hy4-flash               | Q4_K_M     | `AngelSlim/Hy4-flash-GGUF`        | `hy4-flash-gguf`                | ~169.4 GB | `Hy4-flash-Q4_K_M-*`, `mmproj-Hy4-flash-bf16.gguf`                          |
 
 For each build the wizard runs `mlx download model -m <repo>`, one `-g` per glob,
 `--assets-repo <repo>` when the build has one, `--complete`, and

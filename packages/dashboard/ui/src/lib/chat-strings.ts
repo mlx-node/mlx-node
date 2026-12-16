@@ -48,6 +48,7 @@ export const CHAT = {
   modelLoaded: 'Loaded',
   modelLoading: 'Loading…',
   modelQuant: 'Quantization',
+  modelRecommended: 'Recommended',
   modelQuantList: 'Quantization, {base}',
   modelQuantCount: '{n} quantizations',
   modelMore: 'More models',

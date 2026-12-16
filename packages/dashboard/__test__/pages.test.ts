@@ -4782,7 +4782,7 @@ describe('Models page — the Install affordance', () => {
       expect(segmentButtons[1]!.getAttribute('aria-pressed')).toBe('false');
       expect(card64!.textContent).toContain('51.9 GB · Unsloth GGUF · Recommended');
       expect(
-        mounted!.container.querySelector('[data-model="inkling-2-mini-gguf"] [data-row="title"]')?.textContent,
+        mounted!.container.querySelector('[data-model="inkling-2-mini"] [data-row="title"]')?.textContent,
       ).not.toContain('Default');
 
       // 32 GiB darwin: Qwen4-35B-A3B has Default badge and ONLY UD-Q4_K_XL (no SegmentedControl, no UD-Q6_K).
@@ -4797,7 +4797,8 @@ describe('Models page — the Install affordance', () => {
       expect(card32!.textContent).not.toContain('UD-Q6_K');
       expect(card32!.textContent).toContain('47.4 GB · Unsloth GGUF');
       expect(
-        mounted!.container.querySelector('[data-model="inkling-2-mini-gguf"] [data-row="title"]')?.textContent,
+        mounted!.container.querySelector('[data-model="inkling-2-mini-gguf-ud-q4_k_m"] [data-row="title"]')
+          ?.textContent,
       ).not.toContain('Default');
 
       // 24 GiB darwin: Qwen4-35B-A3B is hidden and Inkling-2-Mini carries the Default badge.
@@ -4805,7 +4806,8 @@ describe('Models page — the Install affordance', () => {
       expect(mounted!.container.querySelector('[data-model="qwen4-35b-a3b-gguf-ud-q6_k"]')).toBeNull();
       expect(mounted!.container.querySelector('[data-model="qwen4-35b-a3b-gguf"]')).toBeNull();
       expect(
-        mounted!.container.querySelector('[data-model="inkling-2-mini-gguf"] [data-row="title"]')?.textContent,
+        mounted!.container.querySelector('[data-model="inkling-2-mini-gguf-ud-q4_k_m"] [data-row="title"]')
+          ?.textContent,
       ).toContain('Default');
     });
   });

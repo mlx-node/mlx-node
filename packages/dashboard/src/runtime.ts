@@ -18,7 +18,7 @@
 
 import { existsSync, mkdirSync, readFileSync } from 'node:fs';
 import { statfs } from 'node:fs/promises';
-import { homedir } from 'node:os';
+import { homedir, totalmem } from 'node:os';
 import { dirname, isAbsolute, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
@@ -60,7 +60,7 @@ import { ProvidersService } from './chat/providers/service.js';
 import type { ProviderId } from './chat/providers/types.js';
 import { redactDeep, redactEntry } from './chat/redact.js';
 import { noBody } from './chat/route-input.js';
-import { ChatService, webServerScript, type AgentResolution } from './chat/service.js';
+import { ChatService, type EngineHost, webServerScript, type AgentResolution } from './chat/service.js';
 import type { AppEnd, ChatHostEvent, ConversationEvent } from './chat/types.js';
 import { UserSkillsService, type UserSkillsServiceOptions } from './chat/user-skills/service.js';
 import type { GitDeps } from './chat/work-git.js';
@@ -796,6 +796,7 @@ export function createDashboardRuntime(opts: DashboardRuntimeOptions = {}): Dash
     baseEnv: chatOpts.baseEnv,
     workLoginPath,
     tempRoots: chatOpts.tempRoots,
+    engineHost: () => engineHost(),
     pageGoneMs: chatOpts.pageGoneMs,
     homeDir: chatOpts.homeDir,
     timings: chatOpts.timings,
@@ -845,6 +846,24 @@ export function createDashboardRuntime(opts: DashboardRuntimeOptions = {}): Dash
       () => undefined,
     );
     return hostGpuPromise;
+  };
+  let engineGpu: CatalogGpuInfo | undefined;
+  let engineGpuAsked = false;
+  const engineHost = (): EngineHost => {
+    if (isRemoteEngineActive()) return { totalMemBytes: Infinity, platform: 'darwin' };
+    if (!engineGpuAsked && process.platform !== 'darwin') {
+      engineGpuAsked = true;
+      void hostGpu().then((gpu) => {
+        if (gpu === undefined) return;
+        engineGpu = gpu;
+        chat.modelsChanged();
+      });
+    }
+    return {
+      totalMemBytes: totalmem(),
+      platform: process.platform,
+      ...(engineGpu === undefined ? {} : { gpu: engineGpu }),
+    };
   };
   const appUpdate = new AppUpdateFeed();
   const context: MainApiContext = {

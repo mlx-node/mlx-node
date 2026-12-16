@@ -541,8 +541,8 @@ models and one Delete. The chat builds:
 | ------------------ | ---------- | ------------------------------- | -------- |
 | Qwen3.8-27B        | UD-Q4_K_XL | `qwen3.8-27b-gguf`              | 18.6 GB  |
 | Qwen3.8-27B        | UD-Q4_K_M  | `qwen3.8-27b-gguf-ud-q4_k_m`    | 17.5 GB  |
-| Inkling-2-Mini     | UD-Q4_K_XL | `inkling-2-mini-gguf`           | 18.7 GB  |
 | Inkling-2-Mini     | UD-Q4_K_M  | `inkling-2-mini-gguf-ud-q4_k_m` | 17.7 GB  |
+| Inkling-2-Mini     | UD-Q4_K_XL | `inkling-2-mini-gguf`           | 18.7 GB  |
 | Inkling-2-Mini     | Original   | `inkling-2-mini`                | 20.2 GB  |
 | Qwen3.8-Flash-Next | UD-Q4_K_XL | `qwen3.8-flash-next-gguf`       | 112.2 GB |
 | Hy4-flash          | Q4_K_M     | `hy4-flash-gguf`                | 169.4 GB |

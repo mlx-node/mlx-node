@@ -359,6 +359,7 @@ function managedBuild(row: Record<string, unknown>): ManagedCatalogBuild | null 
     ...optional('minGpuMemoryGb', optionalCount(row.minGpuMemoryGb)),
     ...optional('preferOnUnifiedCuda', optionalFlag(row.preferOnUnifiedCuda)),
     ...optional('unifiedCudaOnly', optionalFlag(row.unifiedCudaOnly)),
+    ...optional('preferFromMemoryGb', optionalCount(row.preferFromMemoryGb)),
     ...optional('assetsRepo', optionalText(row.assetsRepo)),
     slug,
     installed: row.installed === true,

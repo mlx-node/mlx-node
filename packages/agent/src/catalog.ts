@@ -117,6 +117,11 @@ export interface CatalogBuild {
    */
   preferOnUnifiedCuda?: boolean;
   /**
+   * From this much device memory in GiB on, this build comes before the other builds of its entry. Device memory is
+   * the CUDA device's on a CUDA host, else the physical RAM.
+   */
+  preferFromMemoryGb?: number;
+  /**
    * When true, offer this build ONLY on unified-memory CUDA hosts (e.g. DGX Spark / RTX Spark),
    * and hide non-`unifiedCudaOnly` sibling builds of the same entry on those hosts so Spark users
    * are recommended exclusively this build while macOS / non-Spark hosts keep their existing default.
@@ -170,7 +175,7 @@ export interface CatalogEntry {
    * {@link CatalogBuild.assetsRepo} installs with no `config.json`.
    */
   ggufFamily?: string;
-  /** `builds[0]` is the build every surface chooses first. */
+  /** The first build that a host can run is its recommended one ({@link catalogBuildsForHost}). */
   builds: readonly [CatalogBuild, ...CatalogBuild[]];
   /**
    * Companion draft weights, downloaded to their own folder and never offered as a chat model.
@@ -286,6 +291,18 @@ export const MODEL_CATALOG: readonly CatalogEntry[] = [
     ggufFamily: 'inkling2',
     builds: [
       {
+        // The glob ends in `.gguf` because `*UD-Q4_K_M*` also matches the
+        // Mainline_Support copy.
+        id: 'UD-Q4_K_M',
+        hfRepo: 'unsloth/Inkling-2-Mini-GGUF',
+        globs: ['*UD-Q4_K_M.gguf', ...INKLING_COMPANIONS],
+        assetsRepo: 'thinkingmachines/Inkling-2-Mini',
+        sizeGb: 17.7,
+        source: 'Unsloth GGUF',
+        included: 'Vision and DSpark fallback included',
+        folderSuffix: 'ud-q4_k_m',
+      },
+      {
         // The weight glob ends in `.gguf` because `*UD-Q4_K_XL*` also matches
         // `Mainline_Support/Inkling-2-Mini-UD-Q4_K_XL.gguf_file`, a second 17.6 GB
         // copy. The native loader pairs the vision tower (`mmproj-BF16.gguf`) and
@@ -298,20 +315,8 @@ export const MODEL_CATALOG: readonly CatalogEntry[] = [
         assetsRepo: 'thinkingmachines/Inkling-2-Mini',
         sizeGb: 18.7,
         source: 'Unsloth GGUF',
+        note: '1 GB larger',
         included: 'Vision and DSpark fallback included',
-      },
-      {
-        // `.gguf` ending for the same reason: `*UD-Q4_K_M*` doubles the download
-        // with the Mainline_Support copy.
-        id: 'UD-Q4_K_M',
-        hfRepo: 'unsloth/Inkling-2-Mini-GGUF',
-        globs: ['*UD-Q4_K_M.gguf', ...INKLING_COMPANIONS],
-        assetsRepo: 'thinkingmachines/Inkling-2-Mini',
-        sizeGb: 17.7,
-        source: 'Unsloth GGUF',
-        note: '1 GB smaller',
-        included: 'Vision and DSpark fallback included',
-        folderSuffix: 'ud-q4_k_m',
       },
       {
         // The original safetensors release: experts NVFP4 (layers 0-19) and
@@ -324,8 +329,9 @@ export const MODEL_CATALOG: readonly CatalogEntry[] = [
         hfRepo: 'thinkingmachines/Inkling-2-Mini',
         sizeGb: 20.2,
         source: 'Thinking Machines',
-        note: 'NVFP4 + MXFP8',
+        note: 'NVFP4 + MXFP8 · Recommended from 48 GB',
         included: 'Vision and DSpark fallback included',
+        preferFromMemoryGb: 48,
       },
     ],
     // Shared incoai DFlash2 draft pairs with every Inkling-2-Mini build (GGUF
@@ -789,24 +795,23 @@ function isUnifiedCudaHost(platform: NodeJS.Platform, gpu?: CatalogGpuInfo): boo
   return platform !== 'darwin' && gpu?.backend === 'cuda' && gpu.isUnifiedMemory === true;
 }
 
-function orderBuildsForHost<T extends Pick<CatalogBuild, 'preferOnUnifiedCuda' | 'unifiedCudaOnly'>>(
-  builds: readonly T[],
-  platform: NodeJS.Platform,
-  gpu?: CatalogGpuInfo,
-): T[] {
-  if (!isUnifiedCudaHost(platform, gpu)) {
-    return [...builds];
-  }
+function promote<T>(builds: readonly T[], first: (build: T) => boolean): T[] {
+  return [...builds.filter(first), ...builds.filter((build) => !first(build))];
+}
+
+function orderBuildsForHost<
+  T extends Pick<CatalogBuild, 'preferOnUnifiedCuda' | 'unifiedCudaOnly' | 'preferFromMemoryGb'>,
+>(all: readonly T[], totalMemBytes: number, platform: NodeJS.Platform, gpu?: CatalogGpuInfo): T[] {
+  const memory = platform !== 'darwin' && gpu?.backend === 'cuda' ? gpu.totalMemoryBytes : totalMemBytes;
+  const builds = promote(
+    all,
+    (build) => build.preferFromMemoryGb !== undefined && memory >= build.preferFromMemoryGb * GIB,
+  );
+  if (!isUnifiedCudaHost(platform, gpu)) return builds;
   if (builds.some((build) => build.unifiedCudaOnly === true)) {
     return builds.filter((build) => build.unifiedCudaOnly === true);
   }
-  if (!builds.some((build) => build.preferOnUnifiedCuda === true)) {
-    return [...builds];
-  }
-  return [
-    ...builds.filter((build) => build.preferOnUnifiedCuda === true),
-    ...builds.filter((build) => build.preferOnUnifiedCuda !== true),
-  ];
+  return promote(builds, (build) => build.preferOnUnifiedCuda === true);
 }
 
 function filterEntryForHost(
@@ -817,7 +822,7 @@ function filterEntryForHost(
 ): CatalogEntry | undefined {
   if (!catalogSupportedOnPlatform(entry, platform)) return undefined;
   const eligible = entry.builds.filter((build) => catalogBuildSupportedOnHost(build, platform, gpu, totalMemBytes));
-  const [first, ...rest] = orderBuildsForHost(eligible, platform, gpu);
+  const [first, ...rest] = orderBuildsForHost(eligible, totalMemBytes, platform, gpu);
   if (first === undefined) return undefined;
   const builds: readonly [CatalogBuild, ...CatalogBuild[]] = [first, ...rest];
   const draft =
@@ -913,6 +918,17 @@ export function catalogUpdateRepos(platform: NodeJS.Platform = process.platform)
 /** Whether the catalog offers `entry` on a machine with `totalMemBytes` of physical RAM ({@link CatalogEntry.minMemoryGb}). */
 export function catalogFitsMemory(entry: Pick<CatalogEntry, 'minMemoryGb'>, totalMemBytes: number): boolean {
   return entry.minMemoryGb === undefined || totalMemBytes >= entry.minMemoryGb * GIB;
+}
+
+/** The builds of `entry` that a host can run, its recommended one first. Empty when the host cannot run the entry. */
+export function catalogBuildsForHost(
+  entry: CatalogEntry,
+  totalMemBytes: number,
+  platform: NodeJS.Platform = process.platform,
+  gpu?: CatalogGpuInfo,
+): readonly CatalogBuild[] {
+  if (!catalogFitsMemory(entry, totalMemBytes)) return [];
+  return filterEntryForHost(entry, totalMemBytes, platform, gpu)?.builds ?? [];
 }
 
 /** Catalog entries the wizard offers: visible chat entries supported on this host whose memory and GPU floors are met. */

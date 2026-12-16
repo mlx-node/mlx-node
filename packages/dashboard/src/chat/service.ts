@@ -6,12 +6,19 @@
 
 import { constants as fsConstants, existsSync, readdirSync } from 'node:fs';
 import { lstat, mkdir, open, readdir, readFile, rm, stat } from 'node:fs/promises';
-import { homedir, tmpdir } from 'node:os';
+import { homedir, tmpdir, totalmem } from 'node:os';
 import { basename, dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 import { MLX_AGENT_MIN_RELEASE } from '@mlx-node/agent/binary';
-import { catalogSupportedOnPlatform, catalogTargetForSlug, MODEL_CATALOG } from '@mlx-node/agent/catalog';
+import {
+  catalogBuildsForHost,
+  catalogBuildSlug,
+  type CatalogGpuInfo,
+  catalogSupportedOnPlatform,
+  catalogTargetForSlug,
+  MODEL_CATALOG,
+} from '@mlx-node/agent/catalog';
 import { agentConfigDir } from '@mlx-node/agent/paths';
 import {
   ggufSplitPartNames,
@@ -422,6 +429,14 @@ function reachedAgent(result: TurnResult): boolean {
   );
 }
 
+/** What the recommended build of a model depends on. */
+export interface EngineHost {
+  /** `Infinity` when the engine runs on another computer: its memory is not known here. */
+  totalMemBytes: number;
+  platform: NodeJS.Platform;
+  gpu?: CatalogGpuInfo;
+}
+
 /** Where the agent binary comes from, for the host state and for each spawn. */
 export interface AgentResolution {
   launch: LaunchResolution;
@@ -477,6 +492,8 @@ export interface ChatServiceOptions {
   homeDir?: string;
   /** Work: the temp roots Auto covers beside the Work folder. Default: `/tmp` when `resolveTempRoot` accepts it. */
   tempRoots?: readonly AllowedRoot[];
+  /** The computer that runs the engine. Default: this one, without a GPU reading. */
+  engineHost?: () => EngineHost;
   username?: string;
   pageGoneMs?: number;
   needlesWaitMs?: number;
@@ -4766,9 +4783,17 @@ export class ChatService {
       for (const model of process.models)
         if (!stale || !unloaded.names.has(model.name)) inMemory.set(model.name, model);
     }
+    const engineHost =
+      endpoint === null
+        ? undefined
+        : (this.opts.engineHost?.() ?? { totalMemBytes: totalmem(), platform: process.platform });
+    const order = new Map<string, number>();
     const models = served.map((m, index) => {
       const thinking = this.thinkingOf(m);
       const catalog = recommendedCatalogMeta(m);
+      const rank =
+        catalog === undefined || engineHost === undefined ? -1 : buildRank(m, catalog.recommendedOrder, engineHost);
+      if (catalog !== undefined) order.set(m.name, catalog.recommendedOrder * 100 + (rank === -1 ? 99 : rank));
       return {
         id: m.name,
         base: m.base,
@@ -4780,6 +4805,7 @@ export class ChatService {
         family: m.modelType ?? null,
         ...(thinking === undefined ? {} : { thinking }),
         ...(catalog === undefined ? {} : catalog),
+        ...(rank === 0 ? { recommendedBuild: true } : {}),
       };
     });
     const resident: ChatHostState['resident'] = [];
@@ -4846,7 +4872,15 @@ export class ChatService {
       answers,
       requests,
       models,
-      defaultModelId: resident[0]?.modelId ?? models[0]?.id ?? null,
+      defaultModelId:
+        firstOf(
+          resident.map((entry) => entry.modelId),
+          order,
+        ) ??
+        firstOf(
+          models.map((model) => model.id),
+          order,
+        ),
       agent,
       modes: { chat: this.modeState('chat'), work: this.modeState('work') },
       providers: this.providers.summary(),
@@ -4961,17 +4995,27 @@ export class ChatService {
   }
 }
 
+/** The id with the lowest `order`; ids without one come last, in their own order. Null for no ids. */
+function firstOf(ids: readonly string[], order: ReadonlyMap<string, number>): string | null {
+  const at = (id: string): number => order.get(id) ?? Number.MAX_SAFE_INTEGER;
+  return ids.reduce<string | null>((best, id) => (best === null || at(id) < at(best) ? id : best), null);
+}
+
 interface RecommendedCatalogMeta {
   recommended: true;
   recommendedOrder: number;
   description: string;
 }
 
+function chatCatalog(platform: NodeJS.Platform) {
+  return MODEL_CATALOG.filter(
+    (entry) => !entry.hidden && (entry.category ?? 'chat') === 'chat' && catalogSupportedOnPlatform(entry, platform),
+  );
+}
+
 function recommendedChatByLabel(platform: NodeJS.Platform = process.platform): Map<string, RecommendedCatalogMeta> {
   return new Map<string, RecommendedCatalogMeta>(
-    MODEL_CATALOG.filter(
-      (entry) => !entry.hidden && (entry.category ?? 'chat') === 'chat' && catalogSupportedOnPlatform(entry, platform),
-    ).map((entry, index) => [
+    chatCatalog(platform).map((entry, index) => [
       entry.label.toLowerCase(),
       { recommended: true, recommendedOrder: index, description: entry.description },
     ]),
@@ -4979,6 +5023,23 @@ function recommendedChatByLabel(platform: NodeJS.Platform = process.platform): M
 }
 
 const RECOMMENDED_CHAT_BY_LABEL = recommendedChatByLabel();
+
+/**
+ * The place of a served model among the builds its catalog entry offers on `host`: 0 is the recommended build, -1 no
+ * build of the entry. A GGUF file names its build; one folder can hold more than one. A SafeTensors build is its folder.
+ */
+export function buildRank(
+  model: { name: string; variant: string; format: 'gguf' | 'mlx' },
+  entryOrder: number,
+  host: EngineHost,
+): number {
+  const entry = chatCatalog(process.platform)[entryOrder];
+  if (entry === undefined) return -1;
+  const own = (model.format === 'gguf' ? model.variant : model.name).toLowerCase();
+  return catalogBuildsForHost(entry, host.totalMemBytes, host.platform, host.gpu).findIndex(
+    (build) => (model.format === 'gguf' ? build.id.toLowerCase() : catalogBuildSlug(build, host.platform)) === own,
+  );
+}
 
 export function recommendedCatalogMeta(
   model: {

@@ -1044,6 +1044,67 @@ describe('Chat service — engine facts and unload', () => {
     }
   });
 
+  it('recommends one build per model and starts on the catalog default, not on the first name', async () => {
+    const gguf = (base: string, variant: string) => ({
+      name: `${base}-${variant}`,
+      path: `/models/${base.toLowerCase()}-gguf/${base}-${variant}.gguf`,
+      base,
+      variant,
+      format: 'gguf' as const,
+    });
+    let snapshot = liveWith([], []);
+    let memory = 128;
+    const fake = fakeService('chat-basic', {
+      mutate: scripted,
+      endpointModels: [
+        gguf('DaisyRose-27B', 'Q4_K_XL'),
+        // One folder holds both builds: the file names the build.
+        gguf('Inkling-2-Mini', 'UD-Q4_K_M'),
+        gguf('Inkling-2-Mini', 'UD-Q4_K_XL'),
+        gguf('Qwen3.8-27B', 'UD-Q4_K_M'),
+        gguf('Qwen3.8-27B', 'UD-Q4_K_XL'),
+        gguf('Qwen4-35B-A3B', 'UD-Q4_K_S'),
+        gguf('Qwen4-35B-A3B', 'UD-Q4_K_XL'),
+        gguf('Qwen4-35B-A3B', 'UD-Q6_K'),
+        {
+          name: 'inkling-2-mini',
+          path: '/models/inkling-2-mini',
+          base: 'Inkling-2-Mini',
+          variant: 'NVFP4',
+          format: 'mlx',
+        },
+        { name: 'qwen3.8-27b', path: '/models/qwen3.8-27b', base: 'Qwen3.8-27B', variant: 'BF16', format: 'mlx' },
+      ],
+      live: { subscribe: () => () => {}, readNow: async () => snapshot },
+      engineHost: () => ({ totalMemBytes: memory * 2 ** 30, platform: 'darwin' }),
+    });
+    try {
+      const read = async () => {
+        const { models, defaultModelId } = await fake.service.state();
+        return [defaultModelId, models.filter((m) => m.recommendedBuild === true).map((m) => m.id)];
+      };
+      expect(await read()).toEqual([
+        'Qwen4-35B-A3B-UD-Q6_K',
+        ['Qwen3.8-27B-UD-Q4_K_XL', 'Qwen4-35B-A3B-UD-Q6_K', 'inkling-2-mini'],
+      ]);
+      // An engine on another computer: its memory is not known.
+      memory = Infinity;
+      expect((await read())[0]).toBe('Qwen4-35B-A3B-UD-Q6_K');
+      memory = 36;
+      expect(await read()).toEqual([
+        'Qwen4-35B-A3B-UD-Q4_K_XL',
+        ['Inkling-2-Mini-UD-Q4_K_M', 'Qwen3.8-27B-UD-Q4_K_XL', 'Qwen4-35B-A3B-UD-Q4_K_XL'],
+      ]);
+      // A model in memory answers at once, so it comes first.
+      snapshot = liveWith([], ['DaisyRose-27B-Q4_K_XL']);
+      expect((await read())[0]).toBe('DaisyRose-27B-Q4_K_XL');
+      snapshot = liveWith([], ['DaisyRose-27B-Q4_K_XL', 'Qwen3.8-27B-UD-Q4_K_M']);
+      expect((await read())[0]).toBe('Qwen3.8-27B-UD-Q4_K_M');
+    } finally {
+      await fake.close();
+    }
+  });
+
   it('matches recommended catalog metadata for a 2-level nested GGUF path under its catalog repo folder', async () => {
     const dir = mkdtempSync(join(tmpdir(), 'mlx-chat-nested-catalog-'));
     const nested = join(dir, 'qwen3.8-27b-gguf', 'UD-Q4_K_XL');
