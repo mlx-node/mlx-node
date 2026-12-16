@@ -256,4 +256,40 @@ private final class FakeChannel: HostChannel {
     try await thread.send("Go", plan: false)
     #expect(thread.sent("Go")?.plan == false && thread.sent("Other") == nil)
   }
+
+  @Test func theLastConversationsAreKept() {
+    let session = HostSession(host: Self.host, channel: FakeChannel([:]))
+    weak let first = session.thread("0")
+    weak let second = session.thread("1")
+    for id in 2..<HostSession.keptThreads { _ = session.thread("\(id)") }
+    #expect(first != nil && second != nil)
+    // The first one becomes the newest again.
+    _ = session.thread("0")
+    _ = session.thread("new")
+    #expect(first != nil && second == nil)
+  }
+
+  @Test func aConversationInUseIsNotDropped() async throws {
+    let channel = FakeChannel(
+      ["/queue/q1": [:]], sync: ["type": "sync", "seq": 0, "entries": [], "conversation": ["id": "shown", "mode": "chat"]])
+    let session = HostSession(host: Self.host, channel: channel)
+    let edited = session.thread("edited")
+    try await edited.startEdit("q1")
+    channel.isOffline.withLock { $0 = true }
+    await edited.endEdit("q1")
+    weak let shown = session.thread("shown")
+    let following = Task { [shown] in await shown?.follow() }
+    for _ in 0..<2_000 where shown?.state.isLoaded != true { try await Task.sleep(for: .milliseconds(1)) }
+
+    func openOthers() { for id in 0..<HostSession.keptThreads { _ = session.thread("\(id)") } }
+    openOthers()
+    #expect(session.thread("edited") === edited && session.thread("shown") === shown)
+
+    following.cancel()
+    await following.value
+    channel.isOffline.withLock { $0 = false }
+    await edited.releaseEdits()
+    openOthers()
+    #expect(shown == nil && session.thread("edited") !== edited)
+  }
 }

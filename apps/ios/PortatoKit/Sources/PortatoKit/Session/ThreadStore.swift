@@ -42,6 +42,9 @@ public final class ThreadStore: Identifiable {
   @ObservationIgnored private var windows: [String: String] = [:]
   /// Watches whose end did not reach the host. The next `sync` ends them.
   @ObservationIgnored private var lostEnds: [(child: String, window: String)] = []
+  @ObservationIgnored private var followers = 0
+  /// It is on screen, or it still has to tell the host something.
+  var isInUse: Bool { followers > 0 || !edits.isEmpty || !openEdits.isEmpty || !lostEnds.isEmpty }
   private var base: String { "/api/chat/conversations/\(id)" }
 
   init(id: String, channel: any HostChannel) {
@@ -51,6 +54,8 @@ public final class ThreadStore: Identifiable {
 
   /// Follows the conversation until the calling task ends.
   public func follow() async {
+    followers += 1
+    defer { followers -= 1 }
     while !Task.isCancelled, state.gone == nil {
       for await event in await channel.stream(.conversation(id)) {
         guard let next = await Self.reduce(newest, event) else { break }
@@ -143,7 +148,8 @@ public final class ThreadStore: Identifiable {
 
   func remember(_ message: Sent) { sent = sent.suffix(3) + [message] }
 
-  /// The last message with this text; nil when the app was closed since, or another client sent it.
+  /// The last message with this text; nil when another client sent it, or when the app was closed or dropped this
+  /// conversation since (``HostSession/keptThreads``).
   public func sent(_ text: String) -> Sent? {
     func plain(_ text: String) -> String { text.trimmingCharacters(in: .whitespacesAndNewlines) }
     return sent.last { plain($0.text) == plain(text) }

@@ -50,7 +50,10 @@ public final class HostSession: Identifiable {
   public private(set) var listError: RemoteError?
 
   private var lists: [ChatMode: [Conversation]] = [:]
-  @ObservationIgnored private var threads: [String: ThreadStore] = [:]
+  /// The last opened one is at the end.
+  @ObservationIgnored private var threads: [ThreadStore] = []
+  /// How many conversations keep their transcript and pictures, with the open one. An older one loads again.
+  static let keptThreads = 5
   @ObservationIgnored private let paired: SavedHost
   @ObservationIgnored private let vault: HostVault?
   @ObservationIgnored private let channel: any HostChannel
@@ -80,7 +83,7 @@ public final class HostSession: Identifiable {
           let wasOnline = self.link.isOnline
           self.link = state
           guard state.isOnline, !wasOnline else { continue }
-          for thread in self.threads.values { Task { await thread.releaseEdits() } }
+          for thread in self.threads { Task { await thread.releaseEdits() } }
           await self.refreshLists()
         }
       })
@@ -139,9 +142,11 @@ public final class HostSession: Identifiable {
   }
 
   public func thread(_ id: String) -> ThreadStore {
-    if let thread = threads[id] { return thread }
-    let thread = ThreadStore(id: id, channel: channel)
-    threads[id] = thread
+    if let last = threads.last, last.id == id { return last }
+    let thread = threads.first { $0.id == id } ?? ThreadStore(id: id, channel: channel)
+    let others = threads.filter { $0.id != id }
+    let old = others.dropLast(Self.keptThreads - 1).filter(\.isInUse)
+    threads = old + others.suffix(Self.keptThreads - 1) + [thread]
     return thread
   }
 
@@ -201,7 +206,7 @@ public final class HostSession: Identifiable {
 
   public func delete(_ id: String) async throws(RemoteError) {
     _ = try await channel.call("DELETE", "/api/chat/conversations/\(id)", nil)
-    threads[id] = nil
+    threads.removeAll { $0.id == id }
     for mode in ChatMode.allCases { lists[mode]?.removeAll { $0.id == id } }
   }
 
