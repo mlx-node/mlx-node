@@ -122,6 +122,7 @@ import Testing
     #expect(read("/Goal ship") == .agent("goal") && read("/fix x") == .agent("fix"))
     #expect(read("/goal x", .chat) == .refused("goal"))
     #expect(read("/yolo") == .refused("yolo") && read("/") == .refused("") && read("/usr/bin") == .refused("usr/bin"))
+    #expect(read("/user:commit fix") == .agent("user:commit"))
     #expect(read("/other") == .refused("other") && Slash.read("/other", mode: .work, names: nil) == .agent("other"))
     #expect(Slash.typed("/co") == "co" && Slash.typed("/co x") == nil && Slash.typed("co") == nil)
   }

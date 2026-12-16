@@ -44,6 +44,10 @@ public struct HostState: Sendable, Equatable {
     public var busy: Bool
     public var waiting: Bool
     public var asks: Int
+    /// A workflow run, a subagent, a wake or a history action runs now.
+    public var background: Bool
+    /// A subagent of the conversation itself runs now.
+    public var helpers: Bool
   }
   public struct Request: Sendable, Equatable {
     public var session: String?
@@ -94,7 +98,8 @@ public struct HostState: Sendable, Equatable {
       guard let id = row.conversationId.string else { continue }
       active[id] = Active(
         id: id, mode: row.mode.string.flatMap(ChatMode.init) ?? .chat, busy: row.busy.bool ?? false,
-        waiting: row.waiting.bool ?? false, asks: row.asks.int ?? 0)
+        waiting: row.waiting.bool ?? false, asks: row.asks.int ?? 0, background: row.background.bool ?? false,
+        helpers: row.helpers.bool ?? false)
     }
     unlisted = json.unlisted.array.compactMap(Conversation.init)
     permissionDefault = json.permissionDefault.string.flatMap(PermissionMode.init) ?? .ask

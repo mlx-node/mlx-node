@@ -45,7 +45,8 @@ public enum Slash {
     }
     let isWrong = name.isEmpty || name.contains("/") || name.contains("\\")
     if isWrong || mode == .chat || blocked.contains(name) || desktopOnly.contains(name) { return .refused(name) }
-    if let names, !names.contains(where: { $0.lowercased() == name }) { return .refused(name) }
+    // The host takes `user:commit` for the skill `commit`, but lists the short name only.
+    if let names, !name.contains(":"), !names.contains(where: { $0.lowercased() == name }) { return .refused(name) }
     return .agent(name)
   }
 }

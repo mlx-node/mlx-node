@@ -19,6 +19,8 @@ struct NewConversationView: View {
   @State private var isModeOpen = false
   @State private var isBrowsing = false
   @State private var git: WorkGit?
+  /// The folder that ``git`` is of.
+  @State private var gitFolder: String?
   @State private var failures = 0
 
   init(session: HostSession, mode: ChatMode) {
@@ -103,7 +105,8 @@ struct NewConversationView: View {
     .onAppear { navigator.newPage[mode] = page }
     .motion(Motion.smooth, value: git)
     .task(id: GitPlace(path: place.path, isOnline: session.link.isOnline)) {
-      git = nil
+      // A new connection keeps the branch on screen, so that Send can see a change.
+      if gitFolder != place.path { (git, gitFolder) = (nil, place.path) }
       guard mode == .work, let path = place.path, session.link.isOnline else { return }
       if let read = try? await session.git(in: path), !Task.isCancelled { git = read }
     }

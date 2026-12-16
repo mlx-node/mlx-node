@@ -15,10 +15,10 @@ struct HistoryRules {
   }
   private var working: String? {
     if state.runs.contains(where: \.live) { return "A workflow run is live. Stop it or wait." }
-    if state.agents(of: nil).contains(where: { $0.state == .running }) {
-      return "A subagent runs here. Wait for it to end."
-    }
-    return nil
+    // Not the transcript: an agent whose computer stopped has no end there.
+    let live = state.conversation.flatMap { session.state?.active[$0.id] }
+    if live?.helpers == true { return "A subagent runs here. Wait for it to end." }
+    return live?.background == true ? "Work runs in the background. Wait for it to end." : nil
   }
   private var hasAnswer: Bool { state.entries.contains { if case .assistant = $0.body { true } else { false } } }
 
