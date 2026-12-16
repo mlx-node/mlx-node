@@ -4,6 +4,14 @@ import SwiftUI
 enum Motion {
   static let smooth = Animation.spring(duration: 0.4, bounce: 0)
   static let snappy = Animation.spring(duration: 0.26, bounce: 0.12)
+  /// The sidebar: the desktop's `motionX.spring.glide`. Its 0.48 s of visual duration is a period of 0.576 s here.
+  static let glide = Animation.spring(duration: glidePeriod, bounce: 0)
+  private static let glidePeriod = 0.576
+  /// ``glide`` from a finger. `speed` is in ways to the end per second. A higher one than the limit goes past the end.
+  static func glide(speed: CGFloat) -> Animation {
+    .interpolatingSpring(
+      duration: glidePeriod, bounce: 0, initialVelocity: min(max(0, speed), 2 * .pi / glidePeriod))
+  }
   static let exit = Animation.easeOut(duration: 0.18)
   static let reduced = Animation.easeOut(duration: 0.15)
 
