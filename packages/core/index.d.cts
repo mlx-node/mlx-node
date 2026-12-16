@@ -1739,20 +1739,17 @@ export declare class MxArray {
   divScalar(value: number): MxArray;
   matmul(other: MxArray): MxArray;
   /**
-   * Matrix multiply-add: D = beta * C + alpha * (self @ B), where self is A.
+   * Fused matrix multiply-add: D = beta * C + alpha * (self @ B), where self is A.
    * Default: alpha=1.0, beta=1.0, giving D = C + (self @ B).
    *
-   * Computed explicitly (matmul, optional alpha scale, then add beta*C)
-   * rather than via the fused `mlx::core::addmm` primitive. The fused
-   * primitive is correct on a well-formed metallib, but this project's local
-   * release build is known to non-deterministically miscompile fused GEMM
-   * kernels (see the metallib-corruption notes), which manifested as the
-   * fused addmm dropping `beta*C` and corrupting every biased linear — most
-   * visibly the vision tower (`qkv`, `proj`, `fc1`, `fc2`, merger all carry a
-   * bias; bias-free LM/MoE linears pass a zero `C` and were unaffected). The
-   * explicit form keeps the `C` term robust to that build hazard; the
-   * `nn::linear` unit tests assert it applies a non-zero `C`, so they double
-   * as a canary if a future build corrupts the matmul kernel too.
+   * Dispatches MLX's fused `mlx::core::addmm` primitive on both Metal
+   * (`gemv_wide` / `gemv_axbpy` / `steel_matmul_axpby`) and CUDA
+   * (`cublasLtMatmul` with `CUBLASLT_EPILOGUE_BIAS` / fused `alpha*AB + beta*C`)
+   * whenever `self`, `b`, and `c` share a real floating dtype (`f16`/`bf16`/`f32`)
+   * and `alpha != 0.0`. Falls back to explicit `matmul` + `add` for mixed dtypes
+   * (avoiding unintended BF16->F32 weight promotion), non-floating dtypes,
+   * `alpha == 0.0` (avoiding upstream Metal `steel_gemm_thin_nax` `alpha == 0`
+   * edge case), or broadcast shapes where `c` expands `self @ b`.
    */
   addmm(c: MxArray, b: MxArray, alpha?: number | undefined | null, beta?: number | undefined | null): MxArray;
   abs(): MxArray;
