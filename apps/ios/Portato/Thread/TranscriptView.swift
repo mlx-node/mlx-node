@@ -10,7 +10,7 @@ struct TranscriptView: View {
   var body: some View {
     let state = context.store.state
     let rows = TranscriptRow.make(state)
-    EndScroll(rows: state.entries.count, last: state.entries.last?.endAt) {
+    EndScroll(rows: state.entries.count, isGrowing: rows.last?.isLive ?? false) {
       if let fork = state.conversation?.forkOf { ForkLine(fork: fork, open: openOriginal) }
       if state.transcriptError != nil {
         ProblemLine(text: "Some messages could not be read", tone: .warning).padding(.top, 12)
@@ -18,7 +18,7 @@ struct TranscriptView: View {
       ForEach(rows) {
         TranscriptRowView(row: $0, folder: state.conversation?.cwd, context: context).equatable()
       }
-      if let pending = PendingText(state, host: session.state) { PendingRow(pending: pending) }
+      PendingRow(store: context.store, session: session)
       ForEach(state.notices) { notice in
         if let text = notice.text {
           ProblemLine(text: text, tone: notice.isDanger ? .danger : .warning).padding(.top, 14)

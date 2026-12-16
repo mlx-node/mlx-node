@@ -5,6 +5,8 @@ import Foundation
 actor ControlChannel: LinkHolder {
   struct Source: Sendable {
     var open: @Sendable () async throws(LinkFailure) -> (link: any MessageLink, path: LinkPath)
+    /// The same connection without the relay, or nil when the host has no direct way now.
+    var openDirect: @Sendable () async -> (any MessageLink)? = { nil }
     var refresh: @Sendable () async -> Void = {}
     var networkChanged: @Sendable () async -> Void = {}
   }
@@ -28,6 +30,8 @@ actor ControlChannel: LinkHolder {
   static let pongLimit = Duration.seconds(10)
   static let checkLimit = Duration.seconds(3)
   static let refreshEvery = Duration.seconds(60)
+  /// The short try of the direct way can fail while the Wi-Fi wakes up. So a new link on the relay tries it again soon.
+  static let directAfter = Duration.seconds(5)
   /// The host closed the connection because its owner turned Full control or all sharing off.
   private static let policyClose = 1008
 
@@ -36,6 +40,10 @@ actor ControlChannel: LinkHolder {
   nonisolated let networkChanges: @Sendable () -> AsyncStream<Void>
   private let source: Source
   private var link: (any MessageLink)?
+  /// The direct link that took the place of the relay, until ``connect()`` reports it.
+  private var next: (any MessageLink)?
+  private var isImproving = false
+  private var move: Task<Void, Never>?
   private var nextId = 1
   private var pending: [Int: Pending] = [:]
   private var readers: [Int: Reader] = [:]
@@ -145,6 +153,11 @@ actor ControlChannel: LinkHolder {
   // MARK: The link
 
   func connect() async throws(LinkFailure) -> LinkPath {
+    await move?.value
+    if next != nil, !Task.isCancelled {
+      next = nil
+      return .direct
+    }
     let opened = try await source.open()
     if Task.isCancelled {
       opened.link.close()
@@ -158,9 +171,13 @@ actor ControlChannel: LinkHolder {
   func hold() async -> LinkProblem {
     guard let link else { return .unreachable }
     let beat = Task { await self.beat(link) }
+    var pause = loop.state == .online(.relay) ? Self.directAfter : Self.refreshEvery
     let refresh = Task {
       while true {
-        do { try await clock.sleep(for: Self.refreshEvery) } catch { return }
+        do { try await clock.sleep(for: pause) } catch { return }
+        pause = Self.refreshEvery
+        await improve()
+        if Task.isCancelled { return }
         await source.refresh()
       }
     }
@@ -187,7 +204,52 @@ actor ControlChannel: LinkHolder {
     return false
   }
 
+  /// Takes a link on the relay to the direct way: without it the link stays on the relay until the app opens again.
+  /// A call that waits for its answer keeps the old link.
+  func improve() async {
+    guard loop.state == .online(.relay), let old = link, !isImproving else { return }
+    isImproving = true
+    defer { isImproving = false }
+    guard let direct = await source.openDirect() else { return }
+    guard link === old, pending.isEmpty, loop.phase == .running else { return direct.close() }
+    loop.skipsNap = true
+    next = direct
+    link = direct
+    readerOf = [:]
+    for key in readers.keys.sorted() { open(key) }
+    let move = Task {
+      await heard(on: direct)
+      old.abort()
+    }
+    self.move = move
+    await move.value
+    self.move = nil
+  }
+
+  /// Reads `direct` until each open conversation came on it. The host ends an open edit of the queue when a
+  /// conversation has no reader left, so the old link must not go before that.
+  private func heard(on direct: any MessageLink) async {
+    var waiting = Set(
+      readers.values.compactMap { reader in
+        if case .conversation = reader.topic { reader.remoteId } else { nil }
+      })
+    let limit = after(Self.checkLimit) { _ in direct.abort() }
+    defer { limit.cancel() }
+    do {
+      while !waiting.isEmpty {
+        guard let message = await Self.decoded(try await direct.receive()) else { continue }
+        receive(message)
+        if let id = message.id.int { waiting.remove(id) }
+        waiting.formIntersection(readerOf.keys)
+      }
+    } catch {
+      if next === direct { next = nil }
+    }
+  }
+
   func drop() {
+    if next != nil, loop.phase == .running { return }
+    next = nil
     link?.close()
     link = nil
     readerOf = [:]

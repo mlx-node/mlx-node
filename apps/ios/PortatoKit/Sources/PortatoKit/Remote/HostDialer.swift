@@ -74,6 +74,14 @@ actor HostDialer {
     directTriedAt = nil
   }
 
+  /// The direct way only, with the full time for it.
+  func reachDirect() async -> Reached? {
+    directTriedAt = .now
+    guard case .success(let reached) = await direct(limit: Self.directLimit) else { return nil }
+    isOnRelay = false
+    return reached
+  }
+
   /// The first way that answers.
   func reach() async throws(LinkFailure) -> Reached {
     guard let relay = target.relay else {

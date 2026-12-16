@@ -24,6 +24,15 @@ struct HistoryRules {
 
   var fork: String? { blocked ?? working ?? (hasAnswer ? nil : "Nothing to fork yet.") }
   var compact: String? { blocked ?? working ?? (hasAnswer ? nil : "Nothing to compact yet.") }
+  /// Why the model must stay. A command in the background does not keep it.
+  var model: String? {
+    if state.isBusy || state.isCompacting { return "Wait for the answer to finish." }
+    if state.runs.contains(where: \.live) {
+      return "A workflow runs here. Wait for it to end, or stop it."
+    }
+    let live = state.conversation.flatMap { session.state?.active[$0.id] }
+    return live?.helpers == true ? "A subagent runs here. Wait for it to end." : nil
+  }
   var recap: String? { blocked ?? (hasAnswer ? nil : "Nothing to recap yet.") }
 
   func rewind(to entry: Int) -> String? {

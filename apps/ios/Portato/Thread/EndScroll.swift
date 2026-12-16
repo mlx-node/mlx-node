@@ -2,14 +2,17 @@ import SwiftUI
 
 /// Rows that stay at the end until the person scrolls up.
 struct EndScroll<Content: View>: View {
-  /// They change when there is something new.
   let rows: Int
-  let last: Date?
+  /// The last row gets more words.
+  let isGrowing: Bool
   @ViewBuilder let content: Content
   @State private var position = ScrollPosition(edge: .bottom)
   @State private var isAtEnd = true
   @State private var isTouched = false
   @State private var hasNews = false
+  /// The first layout is done: from here on the page glides to what is new.
+  @State private var isSettled = false
+  @State private var place: Place?
   @Environment(\.accessibilityReduceMotion) private var reduce
 
   var body: some View {
@@ -20,36 +23,71 @@ struct EndScroll<Content: View>: View {
         .readableWidth()
     }
     .defaultScrollAnchor(.bottom, for: .initialOffset)
-    .defaultScrollAnchor(isAtEnd ? .bottom : nil, for: .sizeChanges)
+    .defaultScrollAnchor(isSettled ? nil : .bottom, for: .sizeChanges)
     .scrollPosition($position)
     .scrollDismissesKeyboard(.interactively)
-    .onScrollPhaseChange { _, phase in isTouched = phase == .interacting || phase == .decelerating }
+    .onScrollPhaseChange { _, phase in
+      let wasTouched = isTouched
+      isTouched = phase == .tracking || phase == .interacting || phase == .decelerating
+      // What came under the finger waits for its end.
+      if wasTouched, !isTouched, isAtEnd { goToEnd(animated: true) }
+    }
     .onScrollGeometryChange(for: Place.self) { Place($0) } action: { old, new in
+      place = new
+      let isResized = !old.hasSameSize(as: new)
       if new.isEnd {
         isAtEnd = true
-        hasNews = false
-      } else if isTouched || old.hasSameSize(as: new) {
+      } else if new.top < old.top - 1,
+        isTouched || (new.content >= old.content && new.room <= old.room)
+      {
+        // A glide only goes down, so this is a person: a finger, VoiceOver or a tap on the status bar.
         isAtEnd = false
-      } else if isAtEnd {
-        // Rows, the keyboard or a card changed the size, not the person: stay at the end.
-        position.scrollTo(edge: .bottom)
+      }
+      guard isAtEnd else { return }
+      hasNews = false
+      guard isResized, isSettled, new.gap > 1 else { return }
+      Task {
+        // A finger that came down in the same moment is known only now.
+        if isAtEnd, !isTouched { goToEnd(animated: new.gap < new.room) }
       }
     }
+    .task {
+      try? await Task.sleep(for: .milliseconds(600))
+      isSettled = true
+      if isAtEnd, !isTouched { goToEnd(animated: false) }
+    }
     .onChange(of: rows) { if !isAtEnd { hasNews = true } }
-    .onChange(of: last) { if !isAtEnd { hasNews = true } }
     .overlay(alignment: .bottom) { if !isAtEnd { jump } }
     .motion(Motion.snappy, value: isAtEnd)
   }
 
-  private struct Place: Equatable {
-    var isEnd: Bool
+  private var isNews: Bool { hasNews || isGrowing }
+
+  private func goToEnd(animated: Bool) {
+    guard let place else { return }
+    // Not the edge: a position at an edge jumps along with each new row.
+    withAnimation(animated ? Motion.pick(Motion.smooth, reduce: reduce) : nil) {
+      position.scrollTo(y: place.end)
+    }
+  }
+
+  private nonisolated struct Place: Equatable {
+    var bar: CGFloat
+    var top: CGFloat
     var content: CGFloat
     var room: CGFloat
+    /// How much is below the visible part.
+    var gap: CGFloat { content - top - room }
+    var isEnd: Bool { gap <= 40 }
+    /// The position of the end, as `scrollTo(y:)` counts it: from below the title bar.
+    var end: CGFloat { top + gap + bar }
+
     init(_ geometry: ScrollGeometry) {
+      bar = geometry.contentInsets.top
+      top = geometry.visibleRect.minY
       content = geometry.contentSize.height
       // `containerSize` can leave out the bars; the visible rect never does.
       room = geometry.visibleRect.height - geometry.contentInsets.bottom
-      isEnd = geometry.visibleRect.minY + room >= content - 40
     }
     func hasSameSize(as other: Place) -> Bool { content == other.content && room == other.room }
   }
@@ -57,11 +95,11 @@ struct EndScroll<Content: View>: View {
   private var jump: some View {
     Button {
       isAtEnd = true
-      withAnimation(Motion.pick(Motion.smooth, reduce: reduce)) { position.scrollTo(edge: .bottom) }
+      goToEnd(animated: true)
     } label: {
       Image(systemName: "arrow.down").font(.ui(.body, .medium)).frame(width: 44, height: 44)
         .overlay(alignment: .topTrailing) {
-          if hasNews { Circle().fill(Theme.accentStrong).frame(width: 9, height: 9).offset(x: -4, y: 4) }
+          if isNews { Circle().fill(Theme.accentStrong).frame(width: 9, height: 9).offset(x: -4, y: 4) }
         }
         .contentShape(.circle)
     }
@@ -69,6 +107,6 @@ struct EndScroll<Content: View>: View {
     .glassEffect(.regular.interactive(), in: .circle)
     .padding(.bottom, 12)
     .transition(.opacity)
-    .accessibilityLabel(hasNews ? "Jump to latest, new messages" : "Jump to latest")
+    .accessibilityLabel(isNews ? "Jump to latest, new messages" : "Jump to latest")
   }
 }

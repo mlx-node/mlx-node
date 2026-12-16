@@ -30,10 +30,20 @@ itself. The host refuses any other key exchange. No public API reads the group t
 | Use it         | `WS /remote/rpc`: the dashboard's own routes and streams (`packages/dashboard/src/rpc/protocol.ts`) |
 | Away from home | The Cloudflare relay. The same pinned TLS runs inside the relay stream                              |
 
-The app always asks for Full control (`scope: "control"` in both pairing requests). Engine only lends a computer's
-models to the agent on another computer, and a phone has no agent. So the host's dialog offers no choice of access for
-such a request, and a host that shares its engine only refuses it. An older host ignores the field and shows the
-choice. If its owner picks Engine only, the app stops and says what to change.
+The app always asks for Full control (`scope: "control"` and `deviceKind: "mobile"` in both pairing requests). Engine
+only lends a computer's models to the agent on another computer, and a phone has no agent. So the host's dialog offers no
+choice of access for such a request. The sharing mode Engine only limits computers only: a phone can still ask, its owner
+approves it with Full control, and a later change to Engine only does not cut it off. Off cuts off every device.
+
+The host keeps `mobile` from the pairing. It never takes it from a later call, so a paired computer cannot lift itself
+over an Engine only setting. The kind is what the device says about itself: an owner who does not trust a device with
+Full control must not approve it, and Forget ends its access. A PIN or a pairing code that the owner opened for Engine
+only gives no more than that: a phone must send a request. An older host ignores `deviceKind`, and the app says what to
+change there.
+
+iOS tells an app only the model as the device name, unless Apple grants the entitlement
+`com.apple.developer.device-information.user-assigned-device-name`. So the person types the name, on the pairing page or
+in Settings. A changed name goes to every paired host at once, and with each new connection.
 
 The person types the PIN. For a computer from the Nearby list, the app fills the verification code that it computed
 from the certificate, and the person compares it with the code on the computer before Pair. A fake computer has another
@@ -146,8 +156,8 @@ yarn workspace @mlx-node/desktop dev:remote-host --auto-approve
 ```
 
 It listens on port 18443, shows itself over Bonjour as "Dev host", and prints the PIN and the verification code. The
-iOS Simulator reaches it at `127.0.0.1`. Useful flags: `--scope inference` (the app must refuse to pair), `--pin` (prints a whole pairing code),
-`--relay` and `--relay-only`. While it runs, it takes commands such as `off`, `control`, `forget` and `drop` to try a lost link.
+iOS Simulator reaches it at `127.0.0.1`. Useful flags: `--scope inference` (a phone still gets Full control), `--pin` (prints a whole pairing code),
+`--relay` and `--relay-only`. While it runs, it takes commands such as `off`, `control`, `devices`, `forget` and `drop` to try a lost link.
 
 Some words in a prompt start a scripted scene: `run`, `edit`, `plan`, `question`, `mcp`, `slow`, `long`, `diff`,
 `background`, `agentview`, `twoagents`, `picture`, `leftpad`, `/goal <text>`. `packages/dashboard/scripts/dev-dashboard.ts` lists them all.

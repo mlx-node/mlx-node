@@ -41,7 +41,8 @@ public enum PairingProblem: Error, Sendable, Equatable {
 /// certificate of that code.
 ///
 /// The app always asks for ``RemoteScope/control``. Engine only lends a computer's models to the agent of another
-/// computer, and a phone has no agent.
+/// computer, and a phone has no agent. So the app says that it is a mobile device, and a host that shares its engine
+/// only still asks its owner.
 @MainActor @Observable
 public final class PairingFlow {
   public enum Stage: Sendable, Equatable {
@@ -72,28 +73,27 @@ public final class PairingFlow {
   }
 
   private static let requestPath = "/remote/pair/request"
+  private static let deviceKind: JSON = "mobile"
   private static let answerLimit = Duration.seconds(5)
   private static let pollSeconds = 25
   private static let maxPollFailures = 3
 
   @ObservationIgnored private let vault: HostVault
-  @ObservationIgnored private let deviceName: String
   @ObservationIgnored private let transport: any PairingTransport
   @ObservationIgnored private let clock: any Clock<Duration>
   @ObservationIgnored private var session: Session?
   @ObservationIgnored private var work: Task<Void, Never>?
   @ObservationIgnored private var attempt: Task<Void, Never>?
 
-  public convenience init(vault: HostVault, deviceName: String) {
-    self.init(vault: vault, deviceName: deviceName, transport: NetworkPairingTransport())
+  public convenience init(vault: HostVault) {
+    self.init(vault: vault, transport: NetworkPairingTransport())
   }
 
   init(
-    vault: HostVault, deviceName: String, transport: any PairingTransport,
+    vault: HostVault, transport: any PairingTransport,
     clock: any Clock<Duration> = ContinuousClock()
   ) {
     self.vault = vault
-    self.deviceName = DeviceLabel.clean(deviceName)
     self.transport = transport
     self.clock = clock
   }
@@ -156,9 +156,9 @@ public final class PairingFlow {
     try Task.checkCancellation()
     let identity = session.identity
     if identity.scopes.isEmpty { throw PairingProblem.sharingOff }
-    if !identity.scopes.contains(.control) { throw PairingProblem.engineOnly }
     if expectedId != nil { foundCode = HostProof.shortCode(hostId: identity.id, fingerprint: identity.fingerprint) }
-    if identity.isPairingOpen {
+    // A PIN that is open while the host shares its engine only is for a computer.
+    if identity.isPairingOpen, identity.scopes.contains(.control) {
       self.session = session
       stage = .codes(name: identity.name, until: nil, problem: nil)
       return
@@ -169,8 +169,9 @@ public final class PairingFlow {
     let answer = try await send(
       "POST", Self.requestPath, session,
       body: [
-        "requestSecret": JSON.string(session.secret ?? ""), "deviceName": .string(deviceName),
-        "deviceHostId": .string(vault.deviceId), "scope": .string(RemoteScope.control.rawValue),
+        "requestSecret": JSON.string(session.secret ?? ""), "deviceName": .string(vault.deviceName),
+        "deviceHostId": .string(vault.deviceId), "deviceKind": Self.deviceKind,
+        "scope": .string(RemoteScope.control.rawValue),
       ])
     try Task.checkCancellation()
     switch answer.status {
@@ -341,7 +342,7 @@ public final class PairingFlow {
     let identity = session.identity
     var body: [String: JSON] = [
       "pinProof": .string(HostProof.pinProof(pin: pin, hostId: identity.id, fingerprint: identity.fingerprint)),
-      "deviceName": .string(deviceName), "deviceHostId": .string(vault.deviceId),
+      "deviceName": .string(vault.deviceName), "deviceHostId": .string(vault.deviceId), "deviceKind": Self.deviceKind,
       "scope": .string(RemoteScope.control.rawValue),
     ]
     if let secret = session.secret { body["requestSecret"] = .string(secret) }
@@ -370,7 +371,6 @@ public final class PairingFlow {
       addresses: first + (code?.addresses ?? []).filter { !first.contains($0) },
       port: address?.port ?? code?.port ?? 443, fingerprint: proof.fingerprint, identityPublicKeyPem: proof.pem,
       deviceKind: reply.deviceKind.string, hasRelay: relay != nil, pairedAt: .now)
-    vault.deviceName = deviceName
     guard vault.save(host, secrets: HostSecrets(token: token, relay: relay)) else {
       throw PairingProblem.refused("This device could not store the pairing.")
     }

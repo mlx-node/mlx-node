@@ -32,13 +32,18 @@ final class Dials<Link: Sendable>: Sendable {
     let states = Recorder<LinkState>()
     let network: AsyncStream<Void>.Continuation
 
-    init(_ links: [Result<FakeLink, LinkFailure>]) async {
+    init(
+      _ links: [Result<FakeLink, LinkFailure>], path: LinkPath = .direct,
+      direct: Dials<FakeLink>? = nil
+    ) async {
       let dials = Dials(links)
       let (changes, network) = AsyncStream<Void>.makeStream()
       self.dials = dials
       self.network = network
       channel = ControlChannel(
-        source: ControlChannel.Source(open: { () async throws(LinkFailure) in (try await dials.next(), .direct) }),
+        source: ControlChannel.Source(
+          open: { () async throws(LinkFailure) in (try await dials.next(), path) },
+          openDirect: { try? await direct?.next() }),
         clock: clock, networkChanges: { changes })
       _ = states.follow(await channel.states())
       await channel.start()
@@ -147,6 +152,72 @@ final class Dials<Link: Sendable>: Sendable {
 
     reading.cancel()
     #expect(try await second.message("unsubscribe").id == again.id)
+  }
+
+  @Test func leavesTheRelayForTheDirectWay() async throws {
+    let relay = FakeLink()
+    let direct = FakeLink()
+    let ways = Dials<FakeLink>([Self.fails(.unreachable)])
+    let bench = await Bench([.success(relay)], path: .relay, direct: ways)
+    let events = Recorder<JSON>()
+    _ = events.follow(await bench.channel.stream(.conversation("c")))
+    try await eventually("online") { bench.states.values.last == .online(.relay) }
+    try await bench.clock.pass(ControlChannel.directAfter)
+    try await eventually("the first try") { ways.count == 1 }
+    #expect(!relay.isClosed)
+
+    // A call that waits keeps its link.
+    let late = FakeLink()
+    ways.add(.success(late))
+    let call = bench.start("POST", "/api/x", nil)
+    let sent = try await relay.message("call")
+    bench.network.yield()
+    try await eventually("a direct link that came too early") { late.isClosed }
+    relay.say([
+      "kind": "response", "id": sent.id, "response": ["ok": true, "status": 200, "body": "done"],
+    ])
+    #expect(try await call.value == "done")
+
+    ways.add(.success(direct))
+    try await bench.clock.pass(ControlChannel.refreshEvery)
+    let reader = try await direct.message("chat")
+    #expect(reader.conversationId == "c")
+
+    // The host ends an open edit with the last reader, so the relay stays until the conversation came on the new link.
+    let early = bench.start("GET", "/api/y", nil)
+    let asked = try await direct.message("call")
+    direct.say([
+      "kind": "response", "id": asked.id, "response": ["ok": true, "status": 200, "body": "early"],
+    ])
+    #expect(try await early.value == "early")
+    #expect(!relay.isClosed)
+    direct.say(["kind": "chat", "id": reader.id, "event": ["type": "sync"]])
+    try await eventually("direct") { bench.states.values.last == .online(.direct) }
+    direct.say(["kind": "chat", "id": reader.id, "event": ["type": "ops"]])
+    try await eventually("the events") { events.values == [["type": "sync"], ["type": "ops"]] }
+    #expect(relay.isClosed && !direct.isClosed && bench.dials.count == 1)
+    #expect(!bench.states.values.contains { if case .offline = $0 { true } else { false } })
+
+    await bench.channel.pause()
+    #expect(direct.isClosed)
+  }
+
+  @Test func aDirectWayThatStaysSilentGivesUp() async throws {
+    let relay = FakeLink()
+    let direct = FakeLink()
+    let again = FakeLink()
+    let bench = await Bench(
+      [.success(relay), .success(again)], path: .relay, direct: Dials<FakeLink>([.success(direct)]))
+    let events = Recorder<JSON>()
+    _ = events.follow(await bench.channel.stream(.conversation("c")))
+    try await eventually("online") { bench.states.values.last == .online(.relay) }
+    try await bench.clock.pass(ControlChannel.directAfter)
+    _ = try await direct.message("chat")
+    try await bench.clock.pass(ControlChannel.checkLimit)
+    #expect(try await again.message("chat").conversationId == "c")
+    #expect(relay.isClosed && direct.isClosed && bench.dials.count == 2)
+    #expect(!bench.states.values.contains { if case .offline = $0 { true } else { false } })
+    await bench.channel.pause()
   }
 
   @Test func liveEventsWithoutTheHostsOwnRemoteState() async throws {

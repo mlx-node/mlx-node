@@ -268,8 +268,10 @@ struct ConversationView: View {
 
   private var menu: some View {
     Menu("More", systemImage: "ellipsis") {
-      if let answer = lastAnswer {
-        Button("Copy last answer", systemImage: "square.on.square") { UIPasteboard.general.string = answer }
+      if lastAnswer() != nil {
+        Button("Copy last answer", systemImage: "square.on.square") {
+          UIPasteboard.general.string = lastAnswer(withNewest: true)
+        }
       }
       Section {
         item("Compact now", "rectangle.compress.vertical", "Summarize older messages", rules.compact, compact)
@@ -314,10 +316,11 @@ struct ConversationView: View {
     }
   #endif
 
-  private var lastAnswer: String? {
+  private func lastAnswer(withNewest: Bool = false) -> String? {
     let start = store.state.entries.lastIndex(where: \.startsTurn) ?? 0
-    let texts = store.state.entries.dropFirst(start).compactMap { entry -> String? in
-      if case .assistant(let text) = entry.body, !text.allSatisfy(\.isWhitespace) { text } else { nil }
+    let texts = store.state.entries.enumerated().dropFirst(start).compactMap { index, entry -> String? in
+      guard case .assistant(let text) = entry.body, !text.allSatisfy(\.isWhitespace) else { return nil }
+      return withNewest ? store.words(of: index) ?? text : text
     }
     return texts.isEmpty ? nil : texts.joined(separator: "\n\n")
   }

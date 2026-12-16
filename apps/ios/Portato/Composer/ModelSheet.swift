@@ -13,20 +13,79 @@ extension ChatModel {
   }
 }
 
+/// A choice that shows at once, while the computer still hears of it. The last tap counts.
+@MainActor @Observable
+final class Choice<Value: Equatable & Sendable> {
+  /// What shows; nil when the computer's own value does.
+  private(set) var value: Value?
+  private(set) var isSlow = false
+  private(set) var problem: (value: Value, text: String)?
+  private(set) var failures = 0
+  @ObservationIgnored private var isSending = false
+
+  func pick(_ picked: Value, send: @escaping (Value) async -> String?) {
+    value = picked
+    problem = nil
+    guard !isSending else { return }
+    isSending = true
+    let slow = Task {
+      try? await Task.sleep(for: .milliseconds(600))
+      if !Task.isCancelled { isSlow = true }
+    }
+    Task {
+      while let next = value {
+        let failure = await send(next)
+        if value != next { continue }
+        if let failure {
+          value = nil
+          problem = (next, failure)
+          failures += 1
+        }
+        break
+      }
+      slow.cancel()
+      isSlow = false
+      isSending = false
+    }
+  }
+
+  /// The computer has a new value.
+  func settle() { if !isSending { value = nil } }
+}
+
+/// The picks of one page. They outlive the sheet, so an older pick cannot end after a newer one.
+@MainActor @Observable
+final class ModelPick {
+  let model = Choice<String>()
+  let level = Choice<ThinkingLevel>()
+}
+
+extension View {
+  func modelSheet(isPresented: Binding<Bool>, _ sheet: ModelSheet) -> some View {
+    self.sheet(isPresented: isPresented) { sheet }
+      .onChange(of: sheet.modelId) { sheet.pick.model.settle() }
+      .onChange(of: sheet.thinking) { sheet.pick.level.settle() }
+  }
+}
+
 /// The host's models by family, and the thinking level of the picked one.
 struct ModelSheet: View {
+  let pick: ModelPick
   let state: HostState?
   let modelId: String?
   let thinking: ThinkingLevel?
+  /// Why the model must stay as it is now. The thinking level can change.
+  var off: String?
   /// Each gives the sentence of a failure, or nil.
   let pickModel: (String) async -> String?
   let pickThinking: (ThinkingLevel) async -> String?
   @Environment(\.dismiss) private var dismiss
   @State private var query = ""
-  @State private var waiting: String?
-  @State private var problem: String?
 
-  private var current: ChatModel? { state?.model(modelId) }
+  private var model: Choice<String> { pick.model }
+  private var level: Choice<ThinkingLevel> { pick.level }
+  private var shownId: String? { model.value ?? modelId }
+  private var current: ChatModel? { state?.model(shownId) }
 
   private var groups: [(base: String, models: [ChatModel])] {
     let words = query.trimmingCharacters(in: .whitespaces)
@@ -40,8 +99,11 @@ struct ModelSheet: View {
     NavigationStack {
       ScrollView {
         LazyVStack(alignment: .leading, spacing: 20) {
-          if let current, !current.thinkingLevels.isEmpty { level(current) }
-          if let problem { ProblemLine(text: problem) }
+          // Also for a model without levels: the rows must not move under the finger.
+          if let current, state?.models.contains(where: { !$0.thinkingLevels.isEmpty }) == true {
+            level(current)
+          }
+          if let off { ProblemLine(text: off, tone: .neutral) }
           ForEach(groups, id: \.base) { group in
             VStack(alignment: .leading, spacing: 8) {
               HStack(spacing: 8) {
@@ -78,38 +140,42 @@ struct ModelSheet: View {
     .foregroundStyle(Theme.foreground)
     .presentationDetents([.medium, .large])
     .presentationDragIndicator(.visible)
-    .sensoryFeedback(.selection, trigger: modelId)
-    .sensoryFeedback(.selection, trigger: thinking)
-    .sensoryFeedback(.error, trigger: problem) { _, problem in problem != nil }
+    .sensoryFeedback(.selection, trigger: shownId)
+    .sensoryFeedback(.selection, trigger: level.value ?? thinking)
+    .sensoryFeedback(.error, trigger: model.failures + level.failures)
   }
 
   private func level(_ model: ChatModel) -> some View {
-    VStack(alignment: .leading, spacing: 8) {
+    let levels = model.thinkingLevels
+    return VStack(alignment: .leading, spacing: 8) {
       GroupLabel(title: "Thinking")
       Picker(
         "Thinking",
-        selection: Binding(
-          get: { model.level(thinking) ?? .none },
-          set: { level in Task { problem = await pickThinking(level) } })
+        selection: Binding<ThinkingLevel?>(
+          get: {
+            levels.isEmpty ? nil : model.level(level.value ?? thinking) ?? ThinkingLevel.none
+          },
+          set: { if let picked = $0 { level.pick(picked, send: pickThinking) } })
       ) {
-        ForEach(model.thinkingLevels, id: \.self) { Text($0.name).tag($0) }
+        ForEach(levels.isEmpty ? [.none, .low, .medium, .high] : levels, id: \.self) {
+          Text($0.name).tag(ThinkingLevel?.some($0))
+        }
       }
       .pickerStyle(.segmented)
+      .disabled(levels.isEmpty)
       Text(
-        model.thinkingLevels.contains(.none)
-          ? "Less thinking is faster. Off answers at once." : "Less thinking is faster.")
+        levels.isEmpty
+          ? "This model has no thinking levels."
+          : levels.contains(.none) ? "Less thinking is faster. Off answers at once." : "Less thinking is faster.")
         .font(.ui(.footnote)).foregroundStyle(Theme.secondary)
+      if let problem = level.problem { ProblemLine(text: problem.text) }
     }
   }
 
   private func row(_ model: ChatModel) -> some View {
-    Button {
-      guard waiting == nil, model.id != modelId else { return }
-      waiting = model.id
-      Task {
-        problem = await pickModel(model.id)
-        waiting = nil
-      }
+    let isPicked = model.id == shownId
+    return Button {
+      if !isPicked { self.model.pick(model.id, send: pickModel) }
     } label: {
       HStack(spacing: 12) {
         VStack(alignment: .leading, spacing: 3) {
@@ -121,20 +187,24 @@ struct ModelSheet: View {
           if state?.resident.contains(model.id) == true {
             StateBadge(text: "In memory", tone: .success)
           }
+          if let problem = self.model.problem, problem.value == model.id {
+            ProblemLine(text: problem.text)
+          }
         }
         Spacer(minLength: 0)
-        if waiting == model.id {
-          ProgressView().controlSize(.small)
-        } else if model.id == modelId {
+        if isPicked {
+          if self.model.isSlow { ProgressView().controlSize(.small) }
           Image(systemName: "checkmark").font(.ui(.body, .medium))
         }
       }
+      .opacity(off == nil || isPicked ? 1 : 0.5)
       .padding(.horizontal, 16)
       .padding(.vertical, 12)
       .contentShape(.rect)
     }
     .buttonStyle(.plain)
-    .accessibilityAddTraits(model.id == modelId ? .isSelected : [])
+    .disabled(off != nil)
+    .accessibilityAddTraits(isPicked ? .isSelected : [])
   }
 
   private func facts(_ model: ChatModel) -> String {

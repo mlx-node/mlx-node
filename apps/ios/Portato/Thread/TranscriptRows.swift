@@ -28,7 +28,7 @@ struct TranscriptRow: Identifiable, Equatable {
   }
   var id: Key
   var kind: Kind
-  /// The entry still grows.
+  /// The turn runs and this is its newest entry. The host gives each part of a text an end time, so that says nothing.
   var isLive = false
   /// The conversation's turn ended, so an open call will not finish.
   var isOver = true
@@ -86,7 +86,7 @@ extension TranscriptRow {
       }
       let isLast = index == entries.count - 1
       var row = TranscriptRow(id: Key(index: index), kind: .assistant(""))
-      row.isLive = isBusy && isLast && entry.endAt == nil
+      row.isLive = isBusy && isLast
       row.isOver = !(isBusy && index >= turnStart)
       if let run = work.runs[index] {
         row.kind = .workflow(run)

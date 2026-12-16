@@ -138,13 +138,14 @@ private struct PictureView: View {
 }
 
 struct AssistantRow: View {
-  let text: String
-  let blocks: [MarkdownBlock]
+  let stored: String
+  let isLive: Bool
   let index: Int
   let context: ThreadContext
 
   var body: some View {
-    MarkdownView(blocks: blocks)
+    let text = isLive ? context.words(index) ?? stored : stored
+    MarkdownView(blocks: context.markdown.blocks(index, text, isStreaming: isLive))
       .frame(maxWidth: .infinity, alignment: .leading)
       .contentShape(.rect)
       .contextMenu {
@@ -160,10 +161,14 @@ struct AssistantRow: View {
 }
 
 struct ThinkingRow: View {
-  let text: String
+  let stored: String
   let seconds: Double?
   let isLive: Bool
+  let index: Int
+  let context: ThreadContext
   @State private var isOpen = false
+
+  private var text: String { isLive ? context.words(index) ?? stored : stored }
 
   var body: some View {
     VStack(alignment: .leading, spacing: 8) {

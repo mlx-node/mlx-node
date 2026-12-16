@@ -96,7 +96,10 @@ struct AgentView: View {
       ProgressView().frame(maxWidth: .infinity, maxHeight: .infinity).accessibilityLabel("Reading the agent's lines")
     case .live, .ended:
       if let feed, let context = contexts[shown], !feed.entries.isEmpty {
-        EndScroll(rows: feed.entries.count, last: feed.entries.last?.endAt) {
+        EndScroll(
+          rows: feed.entries.count,
+          isGrowing: feed.phase == .live && feed.entries.last?.words != nil
+        ) {
           prompt(feed)
           ForEach(TranscriptRow.make(feed).filter { $0.id.index > 0 || !isPrompt(feed) }) { row in
             TranscriptRowView(row: row, folder: store.state.conversation?.cwd, context: context).equatable()

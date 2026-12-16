@@ -15,12 +15,29 @@ enum PairRequest: Equatable {
   }
 }
 
-/// The name that hosts show for this device.
-enum DeviceName {
-  static let key = "deviceName"
-  static var current: String {
-    let saved = UserDefaults.standard.string(forKey: key)?.trimmingCharacters(in: .whitespaces) ?? ""
-    return saved.isEmpty ? UIDevice.current.name : saved
+/// The name that the computers show for this device.
+struct DeviceNameRow: View {
+  let vault: HostVault
+  @FocusState private var isFocused: Bool
+
+  var body: some View {
+    @Bindable var vault = vault
+    HStack(spacing: 12) {
+      Text("Name of this device").layoutPriority(1)
+      TextField("", text: $vault.ownName, prompt: Text(vault.systemName).foregroundStyle(Theme.tertiary))
+        .multilineTextAlignment(.trailing)
+        .autocorrectionDisabled()
+        .submitLabel(.done)
+        .focused($isFocused)
+        .accessibilityLabel("Name of this device")
+    }
+    .font(.ui(.subheadline))
+    .padding(.horizontal, 16)
+    .frame(minHeight: 52)
+    .contentShape(.rect)
+    .onTapGesture { isFocused = true }
+    .onChange(of: isFocused) { if !isFocused { vault.tellName() } }
+    .onDisappear { vault.tellName() }
   }
 }
 
@@ -35,18 +52,21 @@ struct PairView: View {
   @State private var request: PairRequest?
 
   var body: some View {
-    PairStart(hosts: browser.hosts, isDenied: browser.isDenied, isFirstRun: isFirstRun, send: send)
-      .onAppear { browser.start() }
-      .onDisappear { browser.stop() }
-      .sheet(isPresented: isPairing) {
-        if let flow, let request {
-          PairStages(
-            stage: flow.stage, asked: request.name, foundCode: flow.foundCode,
-            submit: { flow.submit(verificationCode: $0, pin: $1) }, again: { send(request) },
-            close: { isPairing.wrappedValue = false },
-            start: { _ in isPairing.wrappedValue = false })
-        }
+    PairStart(
+      vault: vault, hosts: browser.hosts, isDenied: browser.isDenied, isFirstRun: isFirstRun,
+      send: send
+    )
+    .onAppear { browser.start() }
+    .onDisappear { browser.stop() }
+    .sheet(isPresented: isPairing) {
+      if let flow, let request {
+        PairStages(
+          stage: flow.stage, asked: request.name, foundCode: flow.foundCode,
+          submit: { flow.submit(verificationCode: $0, pin: $1) }, again: { send(request) },
+          close: { isPairing.wrappedValue = false },
+          start: { _ in isPairing.wrappedValue = false })
       }
+    }
   }
 
   private var isPairing: Binding<Bool> {
@@ -62,7 +82,7 @@ struct PairView: View {
 
   private func send(_ request: PairRequest) {
     flow?.cancel()
-    let flow = PairingFlow(vault: vault, deviceName: DeviceName.current)
+    let flow = PairingFlow(vault: vault)
     self.flow = flow
     self.request = request
     switch request {
@@ -75,6 +95,7 @@ struct PairView: View {
 
 /// The screen itself, on plain values.
 struct PairStart: View {
+  let vault: HostVault
   let hosts: [NearbyHost]
   let isDenied: Bool
   let isFirstRun: Bool
@@ -89,7 +110,13 @@ struct PairStart: View {
           VStack(alignment: .leading, spacing: 24) {
             heading
             NearbySection(hosts: hosts, isDenied: isDenied) { send(.nearby($0)) }
-            PairByHand(send: send) { reveal(scroll) }.id("byHand")
+            PairByHand(send: send) { reveal(scroll) }
+            VStack(alignment: .leading, spacing: 8) {
+              DeviceNameRow(vault: vault).card()
+              Text("Your computer shows this name.").font(.ui(.footnote)).foregroundStyle(
+                Theme.secondary)
+            }
+            .id("end")
           }
           .padding(.horizontal, 20)
           .padding(.top, isFirstRun ? 32 : 8)
@@ -98,7 +125,7 @@ struct PairStart: View {
         }
         .scrollDismissesKeyboard(.interactively)
         .onGeometryChange(for: CGFloat.self) { $0.safeAreaInsets.bottom } action: { old, new in
-          // The keyboard came: only the form under the list has text fields.
+          // The keyboard came: only the parts under the list have text fields.
           if new > old + 100 { reveal(scroll) }
         }
       }
@@ -115,7 +142,7 @@ struct PairStart: View {
   }
 
   private func reveal(_ scroll: ScrollViewProxy) {
-    withAnimation(Motion.pick(Motion.smooth, reduce: reduce)) { scroll.scrollTo("byHand", anchor: .bottom) }
+    withAnimation(Motion.pick(Motion.smooth, reduce: reduce)) { scroll.scrollTo("end", anchor: .bottom) }
   }
 
   private var heading: some View {

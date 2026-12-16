@@ -40,6 +40,8 @@ protocol LinkHolder: HostChannel, Actor {
   func hold() async -> LinkProblem
   /// False when the link did not answer. It is closed then.
   func check() async -> Bool
+  /// Moves an open link to a better way when there is one.
+  func improve() async
   func drop()
   func endStreams()
   func networkChanged() async
@@ -92,7 +94,10 @@ extension LinkHolder {
       nap.cancel()
     } else if loop.state.isOnline {
       loop.skipsNap = true
-      if await check() { loop.skipsNap = false }
+      if await check() {
+        loop.skipsNap = false
+        await improve()
+      }
     } else {
       loop.skipsNap = true
     }

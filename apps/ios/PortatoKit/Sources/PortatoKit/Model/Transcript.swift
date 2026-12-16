@@ -68,6 +68,14 @@ public struct TranscriptEntry: Sendable, Equatable {
     }
   }
 
+  /// The text of an answer or a thought.
+  public var words: String? {
+    switch body {
+    case .assistant(let text), .thinking(let text): text
+    default: nil
+    }
+  }
+
   /// Adds text to an answer or a thought; any other entry stays as it is.
   mutating func append(_ text: String, endAt: Date?) {
     switch body {

@@ -6,7 +6,7 @@ struct PendingText: Equatable {
   var text: String
   var progress: Double?
 
-  init?(_ state: ThreadState, host: HostState?) {
+  init?(_ state: ThreadState, host: HostState?, isQuiet: Bool) {
     if state.turn?.phase == .cancelling, state.interactions.isEmpty {
       self.init(text: "Stopping…")
       return
@@ -30,16 +30,12 @@ struct PendingText: Equatable {
       self.init(text: "Waiting for \(model) to load", progress: load?.progress)
       return
     }
-    switch state.entries.last {
-    case .some(let entry) where entry.endAt == nil:
-      switch entry.body {
-      case .assistant(let text) where !text.isEmpty: return nil
-      case .thinking: return nil
-      case .tool(let call) where call.isRunning: return nil
-      case .subagent(let agent) where agent.status == nil: return nil
-      case .workflow(let run) where run.status == "active": return nil
-      default: break
-      }
+    switch state.entries.last?.body {
+    case .assistant(let text) where !isQuiet && !text.allSatisfy(\.isWhitespace): return nil
+    case .thinking: return nil
+    case .tool(let call) where call.isRunning: return nil
+    case .subagent(let agent) where agent.status == nil: return nil
+    case .workflow(let run) where run.status == "active": return nil
     default: break
     }
     let request = host?.requests.first { $0.session == state.conversation?.id }
@@ -61,9 +57,16 @@ struct PendingText: Equatable {
 }
 
 struct PendingRow: View {
-  let pending: PendingText
+  let store: ThreadStore
+  let session: HostSession
 
   var body: some View {
+    if let pending = PendingText(store.state, host: session.state, isQuiet: store.isQuiet) {
+      line(pending)
+    }
+  }
+
+  private func line(_ pending: PendingText) -> some View {
     VStack(alignment: .leading, spacing: 8) {
       Text(pending.text).font(.ui(.subheadline)).foregroundStyle(Theme.secondary).monospacedDigit().shimmer()
       if let progress = pending.progress {

@@ -5,11 +5,27 @@ import Observation
 @MainActor @Observable
 public final class ThreadStore: Identifiable {
   public let id: String
+  /// The newest words of the row that grows are only in ``words(of:agent:)``, so that a page does not draw again for
+  /// each of them.
   public private(set) var state = ThreadState()
+  /// The agents whose views are open, by child session id. Their newest words are not here too.
+  public private(set) var feeds: [String: AgentFeed] = [:]
+  /// No event came for three seconds.
+  public private(set) var isQuiet = false
+  /// By conversation or child session id.
+  private var growth: [String: Growth] = [:]
+
+  struct Growth {
+    var entry: Int
+    var text: String
+  }
 
   @ObservationIgnored private let channel: any HostChannel
-  /// The agents whose views are open, by child session id.
-  public private(set) var feeds: [String: AgentFeed] = [:]
+  /// ``state`` and ``feeds`` with every word.
+  @ObservationIgnored private var newest = ThreadState()
+  @ObservationIgnored private var newestFeeds: [String: AgentFeed] = [:]
+  @ObservationIgnored private var lastEvent = ContinuousClock.now
+  @ObservationIgnored private var silence: Task<Void, Never>?
   /// What became of the emails of this conversation, by tool call id; nil until the first answer.
   public private(set) var mail: [String: MailRecord]?
   /// The emails whose record is the one of the original of this copy.
@@ -35,8 +51,17 @@ public final class ThreadStore: Identifiable {
   public func follow() async {
     while !Task.isCancelled, state.gone == nil {
       for await event in await channel.stream(.conversation(id)) {
-        guard let next = await Self.reduce(state, event) else { break }
-        state = next
+        guard let next = await Self.reduce(newest, event) else { break }
+        newest = next
+        if event.type.string == "agent-entries" {
+          // Only the feed below changes.
+        } else if let more = state.entries.growth(to: next.entries, by: event) {
+          growth[id] = more
+        } else {
+          state = next
+          growth[id] = nil
+        }
+        hear()
         switch event.type.string {
         case "sync":
           for child in viewers.keys { watch(again: child) }
@@ -46,13 +71,49 @@ public final class ThreadStore: Identifiable {
             Task { try? await startEdit(row.id) }
           }
         case "agent-entries" where event.window.string == Self.window:
-          if let child = event.childId.string { feeds[child]?.receive(event) }
+          if let child = event.childId.string { changeFeed(child, by: event) { $0.receive(event) } }
         default: break
         }
         if next.gone != nil { return }
       }
       if Task.isCancelled { return }
       await Task.yield()
+    }
+  }
+
+  /// The whole text of an entry that can still grow; nil when ``state`` or ``feeds`` has it.
+  public func words(of entry: Int, agent: String? = nil) -> String? {
+    growth[agent ?? id].flatMap { $0.entry == entry ? $0.text : nil }
+  }
+
+  private func hear() {
+    lastEvent = .now
+    if isQuiet { isQuiet = false }
+    guard silence == nil else { return }
+    silence = Task { [weak self] in
+      while let last = self?.lastEvent, case let left = .seconds(3) - last.duration(to: .now),
+        left > .zero
+      {
+        try? await Task.sleep(for: left)
+      }
+      self?.silence = nil
+      self?.isQuiet = true
+    }
+  }
+
+  private func changeFeed(
+    _ child: String, by event: JSON = .null, _ change: (inout AgentFeed) -> Void
+  ) {
+    guard var feed = newestFeeds[child] else { return }
+    change(&feed)
+    newestFeeds[child] = feed
+    if let shown = feeds[child], shown.phase == feed.phase,
+      let more = shown.entries.growth(to: feed.entries, by: event)
+    {
+      growth[child] = more
+    } else {
+      feeds[child] = feed
+      growth[child] = nil
     }
   }
 
@@ -244,13 +305,15 @@ public final class ThreadStore: Identifiable {
   /// Keeps ``feeds`` current for one agent until the calling task ends.
   public func watch(_ childId: String) async {
     viewers[childId, default: 0] += 1
-    if feeds[childId] == nil { feeds[childId] = AgentFeed(childId: childId) }
+    if newestFeeds[childId] == nil { newestFeeds[childId] = AgentFeed(childId: childId) }
     watch(again: childId)
     while !Task.isCancelled { try? await Task.sleep(for: .seconds(3600)) }
     viewers[childId, default: 1] -= 1
     guard viewers[childId] == 0 else { return }
     viewers[childId] = nil
+    newestFeeds[childId] = nil
     feeds[childId] = nil
+    growth[childId] = nil
     inTurn(childId) { [channel, base] in
       _ = try? await channel.call("DELETE", "\(base)/subagents/\(childId)/watch?window=\(Self.window)", nil)
     }
@@ -266,15 +329,15 @@ public final class ThreadStore: Identifiable {
   }
 
   public func watch(again childId: String) {
-    feeds[childId]?.phase = .loading
+    changeFeed(childId) { $0.phase = .loading }
     inTurn(childId) { [weak self, channel, base] in
       do throws(RemoteError) {
         let path = "\(base)/subagents/\(childId)/watch"
         let answer = try await channel.call("POST", path, ["window": .string(Self.window)])
         let entries = await Self.entries(answer.entries)
-        self?.feeds[childId]?.begin(entries, isLive: answer.live.bool ?? false)
+        self?.changeFeed(childId) { $0.begin(entries, isLive: answer.live.bool ?? false) }
       } catch {
-        self?.feeds[childId]?.phase = .failed
+        self?.changeFeed(childId) { $0.phase = .failed }
       }
     }
   }

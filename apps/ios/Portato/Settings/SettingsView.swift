@@ -5,7 +5,6 @@ struct SettingsView: View {
   let session: HostSession
   @Environment(Portato.self) private var portato
   @Environment(\.dismiss) private var dismiss
-  @AppStorage(DeviceName.key) private var deviceName = ""
   @State private var forgetting: SavedHost?
 
   private var hosts: [SavedHost] {
@@ -20,17 +19,11 @@ struct SettingsView: View {
       ScrollView {
         VStack(alignment: .leading, spacing: 24) {
           section("This device") {
-            LabeledContent("Name") {
-              TextField(
-                "", text: $deviceName, prompt: Text(UIDevice.current.name).foregroundStyle(Theme.tertiary)
-              )
-              .multilineTextAlignment(.trailing)
-              .submitLabel(.done)
-              .accessibilityLabel("Name of this device")
-            }
-            .settingsRow()
+            DeviceNameRow(vault: portato.vault)
           } note: {
-            Text("Computers show this name when you pair. A change counts for the next pairing.")
+            Text(
+              "Your computers show this name. iOS does not tell an app the name that you gave this device."
+            )
           }
           section("Paired computers") {
             ForEach(hosts) { host in

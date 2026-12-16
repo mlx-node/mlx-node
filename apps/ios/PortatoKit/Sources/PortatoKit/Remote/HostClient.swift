@@ -10,15 +10,29 @@ struct HostClient: Sendable {
   /// Nil when the Keychain has no token for the host: only a new pairing helps then.
   let credentials: DeviceCredentials?
 
-  private func headers() throws(LinkFailure) -> [(String, String)] {
+  private func headers() async throws(LinkFailure) -> [(String, String)] {
     guard let credentials else { throw LinkFailure(problem: .notPaired) }
-    return credentials.headers
+    return await credentials.headers
   }
 
   /// The message connection for ``ControlChannel``.
   func openControl() async throws(LinkFailure) -> (link: any MessageLink, path: LinkPath) {
-    let headers = try headers()
-    let reached = try await dialer.reach()
+    let headers = try await headers()
+    return try await openControl(try await dialer.reach(), headers: headers)
+  }
+
+  /// The same connection without the relay, or nil when the host has no direct way now.
+  func openDirect() async -> (any MessageLink)? {
+    guard let headers = try? await headers(), let reached = await dialer.reachDirect() else {
+      return nil
+    }
+    return try? await openControl(reached, headers: headers).link
+  }
+
+  private func openControl(_ reached: HostDialer.Reached, headers: [(String, String)])
+    async throws(LinkFailure)
+    -> (link: any MessageLink, path: LinkPath)
+  {
     let http = HTTPLink(wire: reached.wire, host: reached.route.hostHeader)
     let ping = Task { await Self.ping(http, headers: headers) }
     do {
@@ -54,9 +68,11 @@ struct HostClient: Sendable {
     return shared.contains(RemoteScope.control.rawValue) ? nil : LinkFailure(problem: .controlOff)
   }
 
-  /// Asks for the host's name and relay again while a link is up.
+  /// Tells the host this device's name, and asks for the host's name and relay again.
   func refresh() async {
-    guard let headers = try? headers(), let reached = try? await dialer.reach() else { return }
+    guard let headers = try? await headers(), let reached = try? await dialer.reach() else {
+      return
+    }
     let http = HTTPLink(wire: reached.wire, host: reached.route.hostHeader)
     if case .success(let ping) = await Self.ping(http, headers: headers) { await dialer.learned(ping) }
     http.close()

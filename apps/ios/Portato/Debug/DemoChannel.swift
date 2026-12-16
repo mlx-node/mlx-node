@@ -267,12 +267,16 @@
       while !left.isEmpty, !Task.isCancelled {
         let part = left.prefix(7)
         left = left.dropFirst(7)
-        let end: JSON = left.isEmpty ? DemoData.time(0) : nil
         send(
           id,
           [
             "type": "ops",
-            "ops": [["op": "text", "index": .number(Double(index)), "append": .string(String(part)), "endTs": end]],
+            "ops": [
+              [
+                "op": "text", "index": .number(Double(index)), "append": .string(String(part)),
+                "endTs": DemoData.time(0),
+              ]
+            ],
           ])
         try? await Task.sleep(for: .milliseconds(30))
       }

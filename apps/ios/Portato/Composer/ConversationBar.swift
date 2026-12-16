@@ -12,12 +12,15 @@ struct ConversationBar: View {
   /// Runs one of the app's own commands.
   let run: (Slash.AppCommand) -> Void
   @State private var isModeOpen = false
+  @State private var pick = ModelPick()
   @State private var queued: QueuedMessage?
   @State private var failures = 0
 
   private var state: ThreadState { store.state }
   private var mode: ChatMode { state.conversation?.mode ?? .chat }
-  private var model: ChatModel? { session.state?.model(state.conversation?.modelId) }
+  /// The pick shows here at once too.
+  private var modelId: String? { pick.model.value ?? state.conversation?.modelId }
+  private var model: ChatModel? { session.state?.model(modelId) }
   /// A question or a permission of the conversation's own agent waits, so it will not read a message now.
   private var isWaiting: Bool {
     state.interactions.contains { item in
@@ -59,12 +62,14 @@ struct ConversationBar: View {
     .motion(Motion.smooth, value: state.goal == nil)
     .motion(Motion.smooth, value: state.queue.items.map(\.id))
     .sensoryFeedback(.error, trigger: failures)
-    .sheet(isPresented: $isModelOpen) {
+    .modelSheet(
+      isPresented: $isModelOpen,
       ModelSheet(
-        state: session.state, modelId: state.conversation?.modelId, thinking: state.conversation?.thinking,
+        pick: pick, state: session.state, modelId: state.conversation?.modelId, thinking: state.conversation?.thinking,
+        off: HistoryRules(state: state, session: session).model,
         pickModel: { id in await result { () throws(RemoteError) in try await store.setModel(id) } },
         pickThinking: { level in await result { () throws(RemoteError) in try await store.setThinking(level) } })
-    }
+    )
     .sheet(item: $queued) { item in
       QueueEdit(store: store, item: item, giveBack: { draft.giveBack($0) }, notice: notice)
     }
@@ -96,8 +101,8 @@ struct ConversationBar: View {
       agentCommands: state.commands, run: run, send: send, stop: stop
     ) {
       ModelPill(
-        name: session.state.modelName(state.conversation?.modelId), modelId: state.conversation?.modelId,
-        level: model?.level(state.conversation?.thinking)
+        name: session.state.modelName(modelId), modelId: modelId,
+        level: model?.level(pick.level.value ?? state.conversation?.thinking)
       ) { isModelOpen = true }
       if mode == .work, let permission = state.conversation?.permissionMode {
         PillButton(text: permission.name, icon: permission.icon, tone: permission.tone, chevron: false) {

@@ -16,6 +16,7 @@ struct NewConversationView: View {
   @State private var confirmedTemp: String?
   @State private var hasHooks: Bool?
   @State private var isModelOpen = false
+  @State private var pick = ModelPick()
   @State private var isModeOpen = false
   @State private var isBrowsing = false
   @State private var git: WorkGit?
@@ -72,9 +73,10 @@ struct NewConversationView: View {
     .navigationTitle(mode == .chat ? "New chat" : "New work")
     .navigationBarTitleDisplayMode(.inline)
     .toolbarVisibility(.hidden, for: .tabBar)
-    .sheet(isPresented: $isModelOpen) {
+    .modelSheet(
+      isPresented: $isModelOpen,
       ModelSheet(
-        state: host, modelId: pickedId, thinking: thinking,
+        pick: pick, state: host, modelId: pickedId, thinking: thinking,
         pickModel: {
           modelId = $0
           return nil
@@ -83,7 +85,7 @@ struct NewConversationView: View {
           thinking = $0
           return nil
         })
-    }
+    )
     .sheet(isPresented: $isBrowsing) {
       FolderBrowser(session: session, start: place.path) { choose(.folder($0)) }
     }

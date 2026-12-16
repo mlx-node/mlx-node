@@ -23,6 +23,8 @@ final class ThreadContext {
   }
 
   var entries: [TranscriptEntry] { agent.map { store.feeds[$0]?.entries ?? [] } ?? store.state.entries }
+  /// The text of a row with its newest words. Only a row that grows may read it.
+  func words(_ entry: Int) -> String? { store.words(of: entry, agent: agent) }
   var isBusy: Bool { agent.map { store.feeds[$0]?.phase == .live } ?? store.state.isBusy }
 
   func loaded(_ count: Int) { if firstNew == nil { firstNew = count } }
@@ -95,10 +97,9 @@ struct TranscriptRowView: View, Equatable {
     switch row.kind {
     case .user(let message): UserRow(message: message, index: row.id.index, context: context)
     case .assistant(let text):
-      AssistantRow(
-        text: text, blocks: context.markdown.blocks(row.id.index, text, isStreaming: row.isLive), index: row.id.index,
-        context: context)
-    case .thinking(let text, let seconds): ThinkingRow(text: text, seconds: seconds, isLive: row.isLive)
+      AssistantRow(stored: text, isLive: row.isLive, index: row.id.index, context: context)
+    case .thinking(let text, let seconds):
+      ThinkingRow(stored: text, seconds: seconds, isLive: row.isLive, index: row.id.index, context: context)
     case .tools(let tools): ToolCard(tools: tools, isOver: row.isOver, folder: folder) { context.openTool($0) }
     case .plan(let steps, let isNewest): PlanStepsCard(steps: steps, isNewest: isNewest, isOver: row.isOver)
     case .subagent(let agent): SubagentCard(agent: agent, isOver: row.isOver) { context.openAgent(agent.id) }

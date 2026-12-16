@@ -12,6 +12,7 @@ private final class FakeChannel: HostChannel {
   let hostEvents: AsyncStream<JSON>.Continuation
 
   private let sync: JSON?
+  private let conversation = Mutex<AsyncStream<JSON>.Continuation?>(nil)
   let isOffline = Mutex(false)
 
   /// `sync` is the first event of each conversation.
@@ -22,6 +23,9 @@ private final class FakeChannel: HostChannel {
   }
 
   var calls: [(path: String, body: JSON?)] { sent.withLock { $0 } }
+
+  /// The next event of the open conversation.
+  func say(_ event: JSON) { conversation.withLock { _ = $0?.yield(event) } }
 
   func states() async -> AsyncStream<LinkState> { AsyncStream { $0.finish() } }
   func start() async {}
@@ -36,7 +40,11 @@ private final class FakeChannel: HostChannel {
   }
   func stream(_ topic: StreamTopic) async -> AsyncStream<JSON> {
     guard topic != .host else { return host }
-    return AsyncStream { events in if let sync { events.yield(sync) } else { events.finish() } }
+    return AsyncStream { events in
+      guard let sync else { return events.finish() }
+      events.yield(sync)
+      conversation.withLock { $0 = events }
+    }
   }
 }
 
@@ -111,6 +119,72 @@ private final class FakeChannel: HostChannel {
     try await thread.markMailNotSent("b")
     #expect(channel.calls.last?.path == "/api/gmail/conversations/copy/drafts/b/not-sent")
     #expect(thread.mail?["b"] == nil)
+  }
+
+  /// A page reads `state`, so a word must not change it.
+  @Test func wordsThatGrowLeaveTheStateAlone() async throws {
+    func text(_ index: Double, _ more: String) -> JSON {
+      ["op": "text", "index": .number(index), "append": .string(more), "endTs": 2]
+    }
+    let channel = FakeChannel(
+      [
+        "/subagents/a/watch": [
+          "entries": [["kind": "thinking", "ts": 1, "text": "Look"]], "live": true,
+        ]
+      ],
+      sync: [
+        "type": "sync", "seq": 0, "conversation": ["id": "c", "mode": "work"],
+        "entries": [
+          ["kind": "user", "ts": 1, "text": "Hi"], ["kind": "assistant", "ts": 1, "text": ""],
+        ],
+      ])
+    let thread = HostSession(host: Self.host, channel: channel).thread("c")
+    let following = Task { await thread.follow() }
+    func until(_ what: String, _ condition: @MainActor () -> Bool) async throws {
+      for _ in 0..<2_000 where !condition() { try await Task.sleep(for: .milliseconds(1)) }
+      #expect(condition(), "\(what)")
+    }
+    try await until("loaded") { thread.state.isLoaded }
+
+    // The first words make the row.
+    channel.say(["type": "ops", "seq": 1, "ops": [text(1, " He")]])
+    try await until("the row") { thread.state.entries[1].words == " He" }
+    #expect(thread.words(of: 1) == nil)
+
+    channel.say(["type": "ops", "seq": 2, "ops": [text(1, "l"), text(1, "lo")]])
+    try await until("more words") { thread.words(of: 1) == " Hello" }
+    #expect(thread.state.entries[1].words == " He" && thread.words(of: 0) == nil)
+
+    // Any other change brings all words along.
+    channel.say(["type": "ops", "seq": 3, "ops": [text(1, "!"), ["op": "context", "used": 7]]])
+    try await until("the whole state") { thread.state.contextUsed == 7 }
+    #expect(thread.state.entries[1].words == " Hello!" && thread.words(of: 1) == nil)
+
+    let watching = Task { await thread.watch("a") }
+    try await until("the agent") { thread.feeds["a"]?.phase == .live }
+    let window = try #require(channel.calls.last?.body?.window)
+    let seen = Mutex(false)
+    withObservationTracking {
+      _ = thread.state
+    } onChange: {
+      seen.withLock { $0 = true }
+    }
+    channel.say([
+      "type": "agent-entries", "seq": 4, "window": window, "childId": "a",
+      "ops": [text(0, " here")],
+    ])
+    try await until("the agent's words") { thread.words(of: 0, agent: "a") == "Look here" }
+    #expect(thread.feeds["a"]?.entries[0].words == "Look" && thread.words(of: 0) == nil)
+    channel.say([
+      "type": "agent-entries", "seq": 5, "window": window, "childId": "a", "ops": [],
+      "stored": [["kind": "thinking", "ts": 1, "text": "Look here."]],
+    ])
+    try await until("the agent's end") { thread.feeds["a"]?.phase == .ended }
+    #expect(
+      thread.feeds["a"]?.entries[0].words == "Look here." && thread.words(of: 0, agent: "a") == nil)
+    #expect(!seen.withLock { $0 })
+    watching.cancel()
+    following.cancel()
   }
 
   /// The host drops the hold of an edit when the phone sleeps.

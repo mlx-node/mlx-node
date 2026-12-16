@@ -81,19 +81,26 @@ struct HostPing: Sendable, Equatable {
 /// The headers of a paired device.
 struct DeviceCredentials: Sendable {
   var token: String
-  var deviceName: String
+  /// Asked for each connection: the host takes a new name from any of them.
+  var deviceName: @MainActor @Sendable () -> String
   var deviceId: String
 
   var headers: [(String, String)] {
-    [
-      ("Authorization", "Bearer \(token)"),
-      ("x-portato-device-name", DeviceLabel.encoded(deviceName)),
-      ("x-portato-device-host-id", deviceId),
-    ]
+    get async {
+      [
+        ("Authorization", "Bearer \(token)"),
+        ("x-portato-device-name", DeviceLabel.encoded(await deviceName())),
+        ("x-portato-device-host-id", deviceId),
+      ]
+    }
   }
 }
 
 enum DeviceLabel {
+  static func isEmpty(_ name: String) -> Bool {
+    name.allSatisfy { $0.isWhitespace || $0.isNewline }
+  }
+
   /// A name that the host takes: 1 to 128 UTF-16 units without control characters.
   static func clean(_ name: String) -> String {
     let plain = String(String.UnicodeScalarView(name.unicodeScalars.filter { $0.value >= 0x20 && $0.value != 0x7f }))

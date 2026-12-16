@@ -54,6 +54,8 @@
       try await wait("the host's line \(start)") { self.lines.withLock { $0.last { $0.hasPrefix(start) } } }
     }
 
+    func said(_ line: String) -> Bool { lines.withLock { $0.contains(line) } }
+
     func codes() async throws -> (pin: String, code: String) {
       let words = try await line("PIN ").split(separator: " ").map(String.init)
       try #require(words.count == 4)
@@ -92,9 +94,15 @@
   @Suite(.serialized, .enabled(if: ProcessInfo.processInfo.environment["PORTATO_LIVE"] == "1"))
   @MainActor struct LiveHostTests {
     private let home = FileManager.default.temporaryDirectory.appending(path: "portato-live-\(UUID().uuidString)")
-    private let vault = HostVault(defaults: MemoryDefaults(), secrets: MemorySecretStore())
+    private let secrets: MemorySecretStore
+    private let vault: HostVault
 
-    private func flow() -> PairingFlow { PairingFlow(vault: vault, deviceName: "Zoë's iPhone") }
+    init() {
+      secrets = MemorySecretStore()
+      vault = HostVault(defaults: MemoryDefaults(), secrets: secrets, systemName: "Zoë's iPhone")
+    }
+
+    private func flow() -> PairingFlow { PairingFlow(vault: vault) }
 
     private func codesStage(_ flow: PairingFlow) async throws -> PairingProblem? {
       try await wait("the codes stage") {
@@ -214,8 +222,25 @@
       say("a new card on the same thread, \(thread.state.entries.count) entries")
       try await thread.stop()
 
+      vault.ownName = "LYN"
+      vault.tellName()
+      let running = host
+      _ = try await wait("the new name on the host") {
+        try? running.tell("devices")
+        try? await Task.sleep(for: .milliseconds(200))
+        return running.said("device LYN: control, mobile") ? true : nil
+      }
+
+      // Engine only limits computers, so the phone keeps its link.
       try host.tell("inference")
-      try await link(session, "control off") { if case .offline(.controlOff, _?) = $0 { true } else { false } }
+      _ = try await host.line("shares inference")
+      _ = try await wait("the end of the stopped turn") {
+        await MainActor.run { thread.state.interactions.isEmpty && !thread.state.isBusy ? true : nil }
+      }
+      try await thread.send("run it under Engine only")
+      _ = try await wait("a card under Engine only") { await MainActor.run { thread.state.interactions.first } }
+      try await thread.stop()
+      #expect(session.link == .online(.direct))
       try host.tell("off")
       _ = try await host.line("shares off")
       await session.retry()
@@ -293,6 +318,27 @@
       #expect(saved.addresses.allSatisfy { !$0.contains("%") })
       let session = try await open(saved)
       try await link(session, "online") { $0 == .online(.direct) }
+
+      let client = vault.client(for: saved)
+      let route = try #require(secrets.read(saved.id)?.relay)
+      let moving = HostSession(
+        host: saved,
+        channel: ControlChannel(
+          source: ControlChannel.Source(
+            open: { () async throws(LinkFailure) in
+              let headers = await client.credentials?.headers ?? []
+              let wire = try await client.dialer.open(
+                .relay(route),
+                webSocket: WebSocketLink.options(headers: headers, maxMessage: 1 << 20))
+              return (WebSocketLink(wire: wire, content: .text), .relay)
+            }, openDirect: { await client.openDirect() })))
+      moving.start()
+      try await link(moving, "online on the relay") { $0 == .online(.relay) }
+      try await link(moving, "online on the direct way") { $0 == .online(.direct) }
+      _ = try await moving.webProviders()
+      say("moved from the relay to the direct way")
+      await moving.stop()
+
       let watching = Task { await session.watchEngine() }
       _ = try await wait("5 readings") { await MainActor.run { session.engineHistory.steps.count >= 4 ? true : nil } }
       say("engine: \(session.engine?.status.rawValue ?? "-"), tok/s \(session.engineHistory.points.map(\.output))")

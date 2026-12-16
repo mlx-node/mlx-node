@@ -92,10 +92,10 @@ private final class FakeHost: PairingTransport {
   private let secrets = MemorySecretStore()
   private let approved: (Int, JSON) = (200, ["status": "approved", "pinExpiresAt": 4_102_444_800_000])
 
-  init() { vault = HostVault(defaults: MemoryDefaults(), secrets: secrets) }
+  init() { vault = HostVault(defaults: MemoryDefaults(), secrets: secrets, systemName: "Phone") }
 
   private func flow(_ host: FakeHost) -> PairingFlow {
-    PairingFlow(vault: vault, deviceName: "Phone", transport: host, clock: ManualClock())
+    PairingFlow(vault: vault, transport: host, clock: ManualClock())
   }
 
   private func reach(
@@ -220,11 +220,15 @@ private final class FakeHost: PairingTransport {
   }
 
   @Test func alwaysAsksForFullControl() async throws {
-    let shares = FakeHost { $0.info = FakeHost.info(scopes: ["inference"]) }
+    // A host that shares its engine only still asks its owner for a phone, also with a PIN open for a computer.
+    let shares = FakeHost { $0.info = FakeHost.info(open: true, scopes: ["inference"]) }
     let early = flow(shares)
     early.request(address: "10.0.0.2", port: 18443)
-    try await fail(early, .engineOnly)
-    #expect(shares.sent("POST", "/").isEmpty)
+    try await reach(early, "asking") { if case .asking = $0 { true } else { false } }
+    let asked = try #require(shares.sent("POST", "/remote/pair/request").first?.json)
+    #expect(asked.scope.string == "control" && asked.deviceKind.string == "mobile")
+    #expect(asked.deviceName.string == "Phone")
+    early.cancel()
 
     // The person at an older host can still approve with Engine only.
     let host = FakeHost { $0.pair = [FakeHost.refused(403, "Requested control scope is not permitted.")] }
@@ -235,6 +239,7 @@ private final class FakeHost: PairingTransport {
     late.submit(verificationCode: Vectors.shortCode, pin: "042137")
     try await fail(late, .engineOnly)
     #expect(host.sent("POST", "/remote/pair").map(\.json.scope) == ["control", "control"])
+    #expect(host.sent("POST", "/remote/pair").map(\.json.deviceKind) == ["mobile", "mobile"])
     try await eventually("the request is withdrawn") { !host.sent("DELETE", "/remote/pair/request").isEmpty }
     #expect(vault.hosts.isEmpty)
   }

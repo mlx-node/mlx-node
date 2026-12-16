@@ -45,6 +45,7 @@
   /// The pairing screens on fixed stages.
   struct DemoPairView: View {
     let stage: String
+    @State private var vault = HostVault()
     @State private var value: PairingFlow.Stage?
 
     private var hosts: [NearbyHost] {
@@ -71,7 +72,8 @@
     }
 
     var body: some View {
-      PairStart(hosts: hosts, isDenied: stage == "pair-denied", isFirstRun: true) { _ in
+      PairStart(vault: vault, hosts: hosts, isDenied: stage == "pair-denied", isFirstRun: true) {
+        _ in
         value = .reaching(name: "Studio Mac")
         Task {
           try? await Task.sleep(for: .seconds(1.2))

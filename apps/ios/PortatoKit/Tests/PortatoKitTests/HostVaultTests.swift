@@ -51,6 +51,18 @@ import Testing
     #expect(secrets.read("h9") == nil)
   }
 
+  @Test func theNameOfThisDevice() async {
+    let vault = HostVault(defaults: defaults, secrets: secrets, systemName: "iPhone")
+    #expect(vault.deviceName == "iPhone")
+    let credentials = DeviceCredentials(token: "t", deviceName: { vault.deviceName }, deviceId: "d")
+    vault.ownName = " Zoë's iPhone "
+    #expect(vault.deviceName == "Zoë's iPhone" && self.vault().deviceName == "Zoë's iPhone")
+    #expect(
+      await credentials.headers.contains { $0 == ("x-portato-device-name", "Zo%C3%AB's%20iPhone") })
+    vault.ownName = "  "
+    #expect(vault.deviceName == "iPhone")
+  }
+
   @Test func newsFromTheHost() {
     let vault = vault()
     _ = vault.save(host(), secrets: HostSecrets(token: "t", relay: nil))

@@ -163,6 +163,18 @@ public struct AgentFeed: Sendable, Equatable {
 }
 
 extension [TranscriptEntry] {
+  /// What `event` added to the last entry, when it did nothing else and that entry already shows words.
+  func growth(to next: [TranscriptEntry], by event: JSON) -> ThreadStore.Growth? {
+    let ops = event.ops.array
+    let last = count - 1
+    guard event.stored.isNull, event.type.string == "ops" || event.type.string == "agent-entries",
+      !ops.isEmpty,
+      next.count == count, ops.allSatisfy({ $0.op.string == "text" && $0.index.int == last }),
+      let old = self[last].words, !old.allSatisfy(\.isWhitespace), let text = next[last].words
+    else { return nil }
+    return ThreadStore.Growth(entry: last, text: text)
+  }
+
   /// The operations that change entries; the others stay for the caller.
   mutating func apply(_ ops: [JSON]) {
     for op in ops {
