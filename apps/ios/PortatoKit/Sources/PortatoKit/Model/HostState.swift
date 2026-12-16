@@ -69,6 +69,9 @@ public struct HostState: Sendable, Equatable {
   /// The real top of that temp folder.
   public var tempTop: String?
   public var agentMissing: Bool
+  /// Nil when the host has no Gmail.
+  public var gmail: GmailState?
+  public var web: WebProviders?
 
   public init(_ json: JSON) {
     inference = json.inference.string.flatMap(Inference.init) ?? .stopped
@@ -98,6 +101,8 @@ public struct HostState: Sendable, Equatable {
     scratchRoot = json.scratchRoot.string ?? "~/Portato"
     tempRoot = json.tempRoot.string
     tempTop = json.tempTop.string
+    gmail = json.gmail.isNull ? nil : GmailState(json.gmail)
+    web = json.providers.isNull ? nil : WebProviders(json.providers)
     agentMissing = json.agent.binary.string.map { $0 != "ok" } ?? false
   }
 

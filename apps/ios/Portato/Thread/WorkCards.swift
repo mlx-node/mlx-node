@@ -62,98 +62,124 @@ struct PlanStepsCard: View {
   }
 }
 
+/// A subagent. It opens the agent's own view.
 struct SubagentCard: View {
-  let agent: Subagent
+  let agent: AgentRow
   let isOver: Bool
-
-  private var state: (text: String, tone: Tone) {
-    switch agent.status {
-    case nil: isOver ? ("Not finished", .neutral) : ("Running", .info)
-    case "failed": ("Failed", .danger)
-    case "cancelled": ("Stopped", .neutral)
-    default: ("Done", .success)
-    }
-  }
+  let open: () -> Void
 
   var body: some View {
-    VStack(alignment: .leading, spacing: 6) {
-      HStack(alignment: .firstTextBaseline, spacing: 10) {
-        Image(systemName: "person.crop.circle").iconColumn(20).foregroundStyle(Theme.secondary)
-        Text(PlainText.oneLine(agent.description)).font(.ui(.subheadline, .medium))
-        Spacer(minLength: 8)
-        StateBadge(text: state.text, tone: state.tone, isLive: agent.status == nil && !isOver)
+    Button(action: open) {
+      VStack(alignment: .leading, spacing: 6) {
+        HStack(alignment: .firstTextBaseline, spacing: 10) {
+          Image(systemName: "person.crop.circle").iconColumn(20).foregroundStyle(Theme.secondary)
+            .accessibilityHidden(true)
+          Text(PlainText.oneLine(agent.label)).font(.ui(.subheadline, .medium)).multilineTextAlignment(.leading)
+          Spacer(minLength: 8)
+          StateBadge(text: agent.word.text, tone: agent.word.tone, isLive: agent.state == .running)
+        }
+        AgentLine(agent: agent, kind: "Subagent").padding(.leading, 30)
+        if let error = agent.error { ProblemLine(text: PlainText.visible(error)).padding(.leading, 30) }
       }
-      Text(facts).font(.ui(.footnote)).foregroundStyle(Theme.tertiary).padding(.leading, 30)
-      if let error = agent.error { ProblemLine(text: PlainText.visible(error)).padding(.leading, 30) }
+      .font(.ui(.subheadline))
+      .padding(12)
+      .contentShape(.rect)
     }
-    .font(.ui(.subheadline))
-    .padding(12)
+    .buttonStyle(.plain)
     .card(radius: Theme.panelRadius)
     .accessibilityElement(children: .combine)
-  }
-
-  private var facts: String {
-    ["Subagent" + (agent.type.isEmpty ? "" : " · \(PlainText.oneLine(agent.type))"),
-      agent.toolCalls.map { Formats.counted($0, "tool call", "tool calls") },
-      agent.durationMs.map { Formats.duration(ms: $0) },
-    ].compactMap { $0 }.joined(separator: " · ")
+    .accessibilityHint("Shows what the subagent did")
   }
 }
 
+/// A workflow run: its steps, its agents and its report.
 struct WorkflowCard: View {
-  let run: Workflow
+  let run: RunBlock
   let context: ThreadContext
   let index: Int
   @State private var isReportOpen = false
-
-  private var state: (text: String, tone: Tone) {
-    switch run.status {
-    case "active": ("Running", .info)
-    case "complete": ("Done", .success)
-    case "failed": ("Failed", .danger)
-    case "cancelled": ("Stopped", .neutral)
-    case "interrupted": ("Ended early", .neutral)
-    case "budget_limited": ("Out of agents", .warning)
-    default: ("Paused", .warning)
-    }
-  }
+  @State private var showsAll = false
 
   var body: some View {
+    let status = run.status
     VStack(alignment: .leading, spacing: 10) {
       HStack(alignment: .firstTextBaseline, spacing: 10) {
         Image(systemName: "point.3.connected.trianglepath.dotted").iconColumn(20).foregroundStyle(Theme.secondary)
-        Text(PlainText.oneLine(run.name)).font(.ui(.subheadline, .medium))
+          .accessibilityHidden(true)
+        Text(run.name).font(.ui(.subheadline, .medium))
         Spacer(minLength: 8)
-        StateBadge(text: state.text, tone: state.tone, isLive: run.status == "active")
+        StateBadge(text: status.text, tone: status.tone, isLive: status.isLive)
       }
-      if let objective = run.objective, !objective.isEmpty {
+      if let objective = run.flow?.objective, !objective.isEmpty {
         Text(PlainText.visible(objective)).font(.ui(.footnote)).foregroundStyle(Theme.secondary).lineLimit(3)
       }
-      if !run.phases.isEmpty {
-        VStack(alignment: .leading, spacing: 6) {
-          ForEach(Array(run.phases.enumerated()), id: \.offset) { _, phase in
-            HStack(alignment: .firstTextBaseline, spacing: 10) {
-              Image(systemName: icon(phase.state)).iconColumn(20).foregroundStyle(color(phase.state))
-                .accessibilityHidden(true)
-              Text(PlainText.oneLine(phase.title))
-                .foregroundStyle(phase.state == "active" ? Theme.foreground : Theme.secondary)
-            }
-            .accessibilityElement(children: .combine)
-            .accessibilityValue(phase.state)
-          }
-        }
-        .font(.ui(.footnote))
+      if let phases = run.flow?.phases, !phases.isEmpty { steps(phases, isLive: status.isLive) }
+      if let note = status.note {
+        Text(note).font(.ui(.footnote)).foregroundStyle(status.tone == .neutral ? Theme.secondary : status.tone.color)
       }
-      if let message = run.pauseMessage, !message.isEmpty {
-        Text(PlainText.visible(message)).font(.ui(.footnote)).foregroundStyle(state.tone.color)
-      }
-      Text(facts).font(.ui(.footnote)).foregroundStyle(Theme.tertiary)
-      if let report = run.report, !report.isEmpty { reportFold(report) }
+      if !run.agents.isEmpty { agents }
+      Text(facts).font(.ui(.footnote)).foregroundStyle(Theme.tertiary).monospacedDigit()
+      if run.canStop { StopRunButton(run: run, store: context.store, notice: context.notice) }
+      if let report = run.flow?.report, !report.isEmpty { reportFold(report) }
     }
     .font(.ui(.subheadline))
     .padding(12)
     .card(radius: Theme.panelRadius)
     .motion(Motion.smooth, value: isReportOpen)
+    .motion(Motion.smooth, value: showsAll)
+  }
+
+  private func steps(_ phases: [Workflow.Phase], isLive: Bool) -> some View {
+    VStack(alignment: .leading, spacing: 6) {
+      ForEach(Array(phases.enumerated()), id: \.offset) { _, phase in
+        let isActive = phase.state == "active" && isLive
+        HStack(alignment: .firstTextBaseline, spacing: 10) {
+          Image(systemName: phase.state == "done" ? "checkmark.circle.fill" : isActive ? "circle.dotted" : "circle")
+            .iconColumn(20)
+            .foregroundStyle(phase.state == "done" ? Theme.success : isActive ? Theme.accent : Theme.tertiary)
+            .accessibilityHidden(true)
+          Text(PlainText.oneLine(phase.title)).foregroundStyle(isActive ? Theme.foreground : Theme.secondary)
+          Spacer(minLength: 8)
+          if let count = count(phase) { Text(count).foregroundStyle(Theme.tertiary).monospacedDigit() }
+        }
+        .accessibilityElement(children: .combine)
+        .accessibilityValue(phase.state == "done" ? "Done" : isActive ? "Running" : "Waiting")
+      }
+    }
+    .font(.ui(.footnote))
+  }
+
+  private func count(_ phase: Workflow.Phase) -> String? {
+    let own = run.agents.filter { $0.phase == phase.title }
+    return own.isEmpty ? nil : "\(own.count { $0.state == .done }) of \(own.count)"
+  }
+
+  /// What runs or failed first; the rest in start order.
+  private var shown: [AgentRow] {
+    let first = run.agents.filter { $0.state == .running || $0.state == .failed }
+    let rest = run.agents.filter { $0.state != .running && $0.state != .failed }
+    return showsAll ? first + rest : Array((first + rest).prefix(5))
+  }
+
+  private var agents: some View {
+    VStack(spacing: 0) {
+      ForEach(shown) { agent in
+        if agent.id != shown.first?.id { Theme.borderSubtle.frame(height: 1).padding(.leading, 40) }
+        AgentButton(agent: agent) { context.openAgent(agent.id) }
+      }
+      if run.agents.count > 5 {
+        Theme.borderSubtle.frame(height: 1)
+        Button(showsAll ? "Show less" : "Show \(run.agents.count - 5) more agents") { showsAll.toggle() }
+          .buttonStyle(.plain)
+          .font(.ui(.footnote, .medium))
+          .foregroundStyle(Theme.secondary)
+          .frame(maxWidth: .infinity, minHeight: 44)
+          .contentShape(.rect)
+      }
+    }
+    .well()
+    .accessibilityElement(children: .contain)
+    .accessibilityLabel("Agents of \(run.name)")
   }
 
   @ViewBuilder private func reportFold(_ report: String) -> some View {
@@ -178,13 +204,10 @@ struct WorkflowCard: View {
   }
 
   private var facts: String {
-    "\(Formats.counted(run.agentsUsed, "agent", "agents")) · \(Formats.duration(ms: run.elapsedMs))"
-  }
-
-  private func icon(_ state: String) -> String {
-    state == "done" ? "checkmark.circle.fill" : state == "active" ? "circle.dotted" : "circle"
-  }
-  private func color(_ state: String) -> Color {
-    state == "done" ? Theme.success : state == "active" ? Theme.accent : Theme.tertiary
+    guard let flow = run.flow else { return Formats.counted(run.agents.count, "agent", "agents") }
+    let used =
+      flow.agentBudget.map { "\(Formats.count(flow.agentsUsed)) of \(Formats.count($0)) agents used" }
+      ?? Formats.counted(flow.agentsUsed, "agent used", "agents used")
+    return "\(used) · \(Formats.duration(ms: flow.elapsedMs))"
   }
 }

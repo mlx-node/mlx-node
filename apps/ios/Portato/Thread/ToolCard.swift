@@ -34,7 +34,7 @@ private struct ToolRow: View {
     let fact = call.fact(isOver: isOver)
     Button(action: open) {
       HStack(alignment: .firstTextBaseline, spacing: 10) {
-        Image(systemName: label.icon).iconColumn(20).foregroundStyle(Theme.secondary)
+        ToolMark(icon: label.icon)
         VStack(alignment: .leading, spacing: 2) {
           title(label)
           if let mark = tool.mark { Text(mark).font(.ui(.caption)).foregroundStyle(Theme.tertiary) }
@@ -68,7 +68,7 @@ private struct ToolRow: View {
         Text(label.object)
           .font(label.isCode ? .code(.footnote) : .ui(.subheadline))
           .foregroundStyle(label.words == nil ? Theme.foreground : Theme.secondary)
-          .truncationMode(label.icon == "doc.text" || label.icon == "pencil" ? .head : .tail)
+          .truncationMode(label.keepsEnd ? .head : .tail)
       }
     }
     .lineLimit(size.isAccessibilitySize ? 2 : 1)

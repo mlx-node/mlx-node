@@ -1,6 +1,32 @@
 import PortatoKit
 import SwiftUI
 
+enum ToolIcon: Equatable {
+  case symbol(String)
+  /// A mark of `Assets.xcassets/Brands`.
+  case brand(String)
+}
+
+struct ToolMark: View {
+  let icon: ToolIcon
+  @ScaledMetric(relativeTo: .subheadline) private var side: CGFloat = 15
+  @ScaledMetric(relativeTo: .body) private var cap: CGFloat = 11
+
+  var body: some View {
+    Group {
+      switch icon {
+      case .symbol(let name): Image(systemName: name)
+      case .brand(let name):
+        Image("Brands/\(name)").resizable().scaledToFit().frame(width: side, height: side)
+          .alignmentGuide(.firstTextBaseline) { [cap] in $0[VerticalAlignment.center] + cap / 2 }
+      }
+    }
+    .iconColumn(20)
+    .foregroundStyle(Theme.secondary)
+    .accessibilityHidden(true)
+  }
+}
+
 /// The icon and the words of one tool call. The rules are those of `workCallOf` in
 /// `packages/dashboard/ui/src/lib/work-tools.ts`.
 struct ToolLabel: Equatable {
@@ -14,11 +40,13 @@ struct ToolLabel: Equatable {
       self.failed = failed
     }
   }
-  var icon: String
+  var icon: ToolIcon
   var words: Words?
   /// What the verb is about; the whole label when there are no words.
   var object: String
   var isCode = false
+  /// The end of the object says the most, as in a path.
+  var keepsEnd = false
   /// The whole command, path or query.
   var whole: String?
   var wholeTitle = "Input"
@@ -29,7 +57,7 @@ struct ToolLabel: Equatable {
   }
 
   private init(_ icon: String, _ words: Words?, _ object: String) {
-    self.icon = icon
+    self.icon = .symbol(icon)
     self.words = words
     self.object = object
   }
@@ -39,7 +67,7 @@ struct ToolLabel: Equatable {
   }
 
   /// An MCP call comes by its own name, or inside `use_tool`.
-  private static func unwrap(_ tool: ToolCall) -> (name: String, input: JSON) {
+  static func unwrap(_ tool: ToolCall) -> (name: String, input: JSON) {
     let input = tool.input.flatMap { try? JSON(text: $0) } ?? .null
     if let inner = input.tool_name.string, tool.name == "use_tool" || inner == tool.name {
       let fields = input.tool_input
@@ -60,6 +88,7 @@ struct ToolLabel: Equatable {
         "terminal", Words("Running", "Ran", "Command failed"),
         PlainText.cutMiddle(PlainText.firstLine(command), to: 80))
       label.isCode = true
+      if let brand = CommandProgram.name(command).flatMap(CommandProgram.brand) { label.icon = .brand(brand) }
       label.whole = PlainText.visible(command)
       label.wholeTitle = "Command"
       return label
@@ -77,47 +106,97 @@ struct ToolLabel: Equatable {
       return quoted("magnifyingglass", Words("Searching files", "Searched files", "Search failed"), pattern, "Pattern")
     case "mlx_web__web_search":
       guard let query = input.query.string else { return nil }
-      return quoted("globe", Words("Searching", "Searched", "Search failed"), query, "Query")
+      var label = quoted("magnifyingglass", Words("Searching", "Searched", "Search failed"), query, "Query")
+      if let brand = provider(tool) { label.icon = .brand(brand) }
+      return label
     case "mlx_web__web_fetch":
       guard let url = input.url.string else { return nil }
-      var label = ToolLabel("globe", Words("Reading", "Read", "Could not read"), host(url))
+      var label = ToolLabel("doc.text", Words("Reading", "Read", "Could not read"), host(url))
+      if let brand = provider(tool) { label.icon = .brand(brand) }
       label.whole = PlainText.visible(url)
       label.wholeTitle = "Address"
       return label
     case "mlx_gmail__gmail_search":
-      return ToolLabel("envelope", Words("Searching Gmail", "Searched Gmail", "Gmail search failed"), "")
+      return ToolLabel("magnifyingglass", Words("Searching Gmail", "Searched Gmail", "Gmail search failed"), "")
     case "mlx_gmail__gmail_read":
-      return ToolLabel("envelope", Words("Reading", "Read", "Could not read"), "Email thread")
+      return ToolLabel("envelope.open", Words("Reading", "Read", "Could not read"), "Email thread")
     case "mlx_gmail__gmail_draft":
-      return ToolLabel("envelope", Words("Drafting", "Draft email", "Could not draft"), "")
+      return ToolLabel("square.and.pencil", Words("Drafting", "Draft email", "Could not draft"), "")
     case "mlx_logins__list_logins":
       let site = PlainText.oneLine(input.site.string ?? "")
-      return ToolLabel("key", nil, "Looking for \(site) in the Password book")
+      return ToolLabel("book.closed", nil, "Looking for \(site) in the Password book")
     case "mlx_logins__fill_login": return ToolLabel("key", nil, "Asking to sign in")
     case "exit_plan_mode": return ToolLabel("list.bullet.clipboard", nil, "Plan review")
-    default: return name.hasPrefix("mlx_browser__browser_") ? browser(name, input) : nil
+    case "workflow": return workflow(input, tool)
+    default: return name.hasPrefix("mlx_browser__browser_") ? browser(name, input, tool) : nil
     }
   }
 
-  private static func browser(_ name: String, _ input: JSON) -> ToolLabel? {
-    let page = "macwindow"
+  /// The web provider that answered, from the first line of the result.
+  private static func provider(_ tool: ToolCall) -> String? {
+    guard !tool.isRunning, let line = tool.output?.prefix(while: { !$0.isNewline }) else { return nil }
+    let words = line.split(separator: " ")
+    guard words.count >= 2 else { return nil }
+    let name: Substring
+    switch words[0] {
+    case "WEB_SEARCH", "WEB_PAGE":
+      guard words[1].hasPrefix("provider=") else { return nil }
+      name = words[1].dropFirst(9)
+    case "WEB_ERROR":
+      guard words.count > 2 else { return nil }
+      name = words[2]
+    default: return nil
+    }
+    return ["duckduckgo", "exa", "deepseek", "brave", "firecrawl"].first { $0 == name }
+  }
+
+  /// A `workflow` call that is no launch. A launch is the card of its run.
+  private static func workflow(_ input: JSON, _ tool: ToolCall) -> ToolLabel? {
+    let icon = "point.3.connected.trianglepath.dotted"
+    let name = PlainText.oneLine(input.source.name.string ?? input.name.string ?? tool.run?.id ?? "a workflow")
+    switch tool.run?.kind {
+    case .check:
+      return ToolLabel(icon, Words("Checking workflow", "Checked workflow", "Workflow check failed"), name)
+    case .pause: return ToolLabel(icon, Words("Pausing", "The main agent paused", "Could not pause"), name)
+    case .stop: return ToolLabel(icon, Words("Stopping", "The main agent stopped", "Could not stop"), name)
+    case .resume: return ToolLabel(icon, Words("Resuming", "The main agent resumed", "Could not resume"), name)
+    case .launch, nil:
+      return ToolLabel(icon, Words("Starting workflow", "Started workflow", "Workflow could not start"), name)
+    }
+  }
+
+  /// The quoted part of the line that says what a browser action did.
+  private static func did(_ tool: ToolCall, _ verb: String) -> String? {
+    guard let lines = tool.output?.split(separator: "\n", maxSplits: 4, omittingEmptySubsequences: false),
+      let line = lines.first(where: { $0.hasPrefix("did: \(verb)") }),
+      let from = line.firstIndex(of: "\""), let to = line[line.index(after: from)...].firstIndex(of: "\"")
+    else { return nil }
+    return "“\(PlainText.oneLine(String(line[line.index(after: from)..<to])))”"
+  }
+
+  private static func browser(_ name: String, _ input: JSON, _ tool: ToolCall) -> ToolLabel? {
     switch name.dropFirst("mlx_browser__browser_".count) {
     case "open":
-      var label = ToolLabel(page, Words("Opening", "Opened", "Could not open"), host(input.url.string ?? "a page"))
+      var label = ToolLabel("globe", Words("Opening", "Opened", "Could not open"), host(input.url.string ?? "a page"))
       label.whole = input.url.string.map(PlainText.visible)
       label.wholeTitle = "Address"
       return label
     case "snapshot", "read":
-      return ToolLabel(page, Words("Reading the page", "Read the page", "Could not read the page"), "")
-    case "click": return ToolLabel(page, Words("Clicking", "Clicked", "Could not click"), "on the page")
-    case "type": return ToolLabel(page, Words("Typing in", "Typed in", "Could not type in"), "the page")
+      return ToolLabel("doc.text", Words("Reading the page", "Read the page", "Could not read the page"), "")
+    case "click":
+      return ToolLabel(
+        "cursorarrow.click", Words("Clicking", "Clicked", "Could not click"), did(tool, "clicked") ?? "on the page")
+    case "type":
+      if let option = did(tool, "picked") { return ToolLabel("checklist", Words("Picking", "Picked", "Could not pick"), option) }
+      return ToolLabel(
+        "character.cursor.ibeam", Words("Typing in", "Typed in", "Could not type in"), did(tool, "typed") ?? "the page")
     case "press":
       return ToolLabel(
-        page, Words("Pressing", "Pressed", "Could not press"), PlainText.oneLine(input.key.string ?? "a key"))
-    case "scroll": return ToolLabel(page, Words("Scrolling", "Scrolled", "Could not scroll"), "")
-    case "back": return ToolLabel(page, Words("Going back", "Went back", "Could not go back"), "")
+        "keyboard", Words("Pressing", "Pressed", "Could not press"), PlainText.oneLine(input.key.string ?? "a key"))
+    case "scroll": return ToolLabel("arrow.up.and.down", Words("Scrolling", "Scrolled", "Could not scroll"), "")
+    case "back": return ToolLabel("arrow.left", Words("Going back", "Went back", "Could not go back"), "")
     case "screenshot":
-      return ToolLabel(page, Words("Taking a screenshot", "Took a screenshot", "Could not take a screenshot"), "")
+      return ToolLabel("camera", Words("Taking a screenshot", "Took a screenshot", "Could not take a screenshot"), "")
     default: return nil
     }
   }
@@ -126,13 +205,14 @@ struct ToolLabel: Equatable {
     let title = PlainText.oneLine(tool.title)
     let label = title.isEmpty ? PlainText.oneLine(name) : title
     if let server = tool.server { return ToolLabel("powerplug", nil, "\(PlainText.oneLine(server)): \(label)") }
-    return ToolLabel("hammer", nil, label)
+    return ToolLabel("wrench.adjustable", nil, label)
   }
 
   private static func file(_ icon: String, _ words: Words, _ path: String, _ folder: String?) -> ToolLabel {
     var label = ToolLabel(icon, words, PlainText.oneLine(PlainText.relative(path, to: folder)))
     label.whole = PlainText.visible(path)
     label.wholeTitle = "File"
+    label.keepsEnd = true
     return label
   }
 
@@ -164,7 +244,7 @@ extension ToolCall {
     if !questions.isEmpty, !isRunning {
       return (questions.contains { $0.answer != nil } ? "answered" : "not answered", .neutral)
     }
-    if pictureCount > 0 { return (Formats.counted(pictureCount, "picture", "pictures"), .neutral) }
+    if !pictures.isEmpty { return (Formats.counted(pictures.count, "picture", "pictures"), .neutral) }
     return nil
   }
 }

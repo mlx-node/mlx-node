@@ -54,6 +54,34 @@ The token and the relay key are in the Keychain, for this device only.
   starts it in Ask, whatever the default in its Settings is.
 - A login card can be answered on the host only. The password never leaves it.
 
+## What a person can do with the agent
+
+| Place on the phone                        | Actions                                                                                      |
+| ----------------------------------------- | -------------------------------------------------------------------------------------------- |
+| Activity button (Work)                    | Stop an agent, a run, a command or a monitor. Delete a schedule. Pause, resume, clear a goal |
+| An agent's own page                       | Read its transcript as it grows, change the attempt, send it a message, stop it              |
+| Long press on a message                   | Rewind to here, Fork with this answer, Copy, Select text                                     |
+| The "…" menu                              | Compact now, Recap, Fork, Context, Rename, Delete                                            |
+| Below an answer that did not end normally | Continue, Send again, Pick another model                                                     |
+| The queue above the message box           | Edit, Send now (Work), Remove, Clear                                                         |
+| "+" and `/` in the message box            | Photo, file, folder (Work), web search, Gmail, plan, the host's commands                     |
+| New work                                  | The git branch of the folder                                                                 |
+| The permission sheet                      | The "never allow" rules                                                                      |
+| An email draft                            | Edit, Send, Discard                                                                          |
+
+- An action that the host would refuse now stays visible, is off, and says why. The rules are in
+  `History/HistoryRules.swift`.
+- The app keeps Send of an email for 5 seconds with an Undo. Nothing goes to the host before that. When the card leaves
+  the screen, or the phone sleeps through the end, the email does not go out and the draft stays.
+- The host keeps what became of an email with the conversation that drafted it, and a fork gets no copy. So
+  `ThreadStore.refreshMail` reads the records of the original too.
+- When Send had no answer, the card says so and offers no second Send before the person looked in Gmail.
+- The files of a message have the host's limits (`packages/dashboard/src/chat/attachment-rule.ts`). The phone draws the
+  pages of a PDF itself, 20 at most. It uses PDFKit: Core Graphics leaves out marks on a page, so text that a person
+  covered would reach the model.
+- `ThreadState.running`, `schedules` and `goal` (`Model/Background.swift`) follow `activity.ts` and `goal.ts` in
+  `packages/dashboard/ui/src/lib`. Change both together.
+
 ## Design
 
 The app has the desktop app's design system. The values are copies, so change both sides together.
@@ -120,12 +148,16 @@ It listens on port 18443, shows itself over Bonjour as "Dev host", and prints th
 iOS Simulator reaches it at `127.0.0.1`. Useful flags: `--scope inference` (the app must refuse to pair), `--pin` (prints a whole pairing code),
 `--relay` and `--relay-only`. While it runs, it takes commands such as `off`, `control`, `forget` and `drop` to try a lost link.
 
-Some words in a prompt start a scripted scene: `run`, `edit`, `plan`, `question`, `mcp`, `slow`, `long`, `diff`.
+Some words in a prompt start a scripted scene: `run`, `edit`, `plan`, `question`, `mcp`, `slow`, `long`, `diff`,
+`background`, `agentview`, `twoagents`, `picture`, `leftpad`, `/goal <text>`. `packages/dashboard/scripts/dev-dashboard.ts` lists them all.
+The host has no Gmail, so the email draft has the demo only.
 
 The live tests pair with such a host by themselves:
 
 ```bash
 PORTATO_LIVE=1 swift test --package-path apps/ios/PortatoKit --filter LiveHostTests
 ```
+
+`everyAction` there uses each action of the table above, except the email, and reads the host's answer.
 
 The app also has a demo without any host, in debug builds only: start it with the launch argument `-demo`.

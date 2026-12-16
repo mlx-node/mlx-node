@@ -17,11 +17,11 @@ public struct NewConversation: Sendable {
   public var permissionMode: PermissionMode
   /// The temp folder that the confirm for Auto named.
   public var temp: String?
-  public var images: [PreparedImage]
+  public var attachments: [Attachment]
 
   public init(
     place: Place, text: String, modelId: String? = nil, thinking: ThinkingLevel? = nil, plan: Bool = false,
-    permissionMode: PermissionMode = .ask, temp: String? = nil, images: [PreparedImage] = []
+    permissionMode: PermissionMode = .ask, temp: String? = nil, attachments: [Attachment] = []
   ) {
     self.place = place
     self.text = text
@@ -30,7 +30,7 @@ public struct NewConversation: Sendable {
     self.plan = plan
     self.permissionMode = permissionMode
     self.temp = temp
-    self.images = images
+    self.attachments = attachments
   }
 }
 
@@ -76,7 +76,9 @@ public final class HostSession: Identifiable {
           guard let self else { return }
           let wasOnline = self.link.isOnline
           self.link = state
-          if state.isOnline, !wasOnline { await self.refreshLists() }
+          guard state.isOnline, !wasOnline else { continue }
+          for thread in self.threads.values { Task { await thread.releaseEdits() } }
+          await self.refreshLists()
         }
       })
     tasks.append(
@@ -158,7 +160,7 @@ public final class HostSession: Identifiable {
     if let model = new.modelId { body["modelId"] = .string(model) }
     if let thinking = new.thinking { body["thinking"] = .string(thinking.rawValue) }
     if new.plan, new.place != .chat { body["plan"] = true }
-    if !new.images.isEmpty { body["attachments"] = .array(new.images.map(\.json)) }
+    if !new.attachments.isEmpty { body["attachments"] = .array(new.attachments.map(\.json)) }
     let answer = try await channel.call("POST", "/api/chat/conversations", .object(body))
     guard let conversation = Conversation(answer.conversation) else { throw .unknownOutcome }
     return conversation
@@ -204,6 +206,51 @@ public final class HostSession: Identifiable {
     components.path = "/api/remote/fs"
     if let path { components.queryItems = [URLQueryItem(name: "path", value: path)] }
     return FolderListing(try await channel.call("GET", components.portatoPath, nil))
+  }
+
+  // MARK: Work folder
+
+  public func git(in folder: String) async throws(RemoteError) -> WorkGit {
+    WorkGit(try await channel.call("GET", path("/api/chat/work/git", "cwd", folder), nil))
+  }
+
+  public func switchBranch(_ branch: String, in folder: String) async throws(RemoteError) -> WorkSwitch {
+    let body: JSON = ["cwd": .string(folder), "branch": .string(branch)]
+    return WorkSwitch(try await channel.call("POST", "/api/chat/work/git/switch", body))
+  }
+
+  /// Whether a message can attach the folder.
+  public func checkFolder(_ folder: String) async throws(RemoteError) -> FolderCheck {
+    FolderCheck(try await channel.call("GET", path("/api/chat/work/attach-folder", "path", folder), nil))
+  }
+
+  private func path(_ route: String, _ name: String, _ value: String) -> String {
+    var components = URLComponents()
+    components.path = route
+    components.queryItems = [URLQueryItem(name: name, value: value)]
+    return components.portatoPath
+  }
+
+  // MARK: Web search and Gmail
+
+  public func webProviders() async throws(RemoteError) -> WebProviders {
+    WebProviders(try await channel.call("GET", "/api/providers", nil))
+  }
+
+  /// Nil turns web search off. The choice is for Chat and Work.
+  public func setSearch(_ provider: String?) async throws(RemoteError) -> WebProviders {
+    let body: JSON = ["search": provider.map(JSON.string) ?? .null]
+    return WebProviders(try await channel.call("PUT", "/api/providers/selection", body))
+  }
+
+  public func setFirecrawl(_ isOn: Bool) async throws(RemoteError) -> WebProviders {
+    WebProviders(try await channel.call("PUT", "/api/providers/selection", ["firecrawl": .bool(isOn)]))
+  }
+
+  /// Turns Gmail on or off in one mode, for every account.
+  public func setGmail(_ isOn: Bool, in mode: ChatMode) async throws(RemoteError) {
+    _ = try await channel.call(
+      "PUT", "/api/gmail/switches", [mode == .chat ? "useInChat" : "useInWork": .bool(isOn)])
   }
 
   // MARK: Engine

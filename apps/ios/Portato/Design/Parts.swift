@@ -101,7 +101,7 @@ struct StateBadge: View {
     Badge(tone: tone, isOutlined: isOutlined) {
       HStack(spacing: 6) {
         Circle().fill(dot ?? AnyShapeStyle(tone == .neutral ? Theme.tertiary : tone.color)).frame(width: dotSize, height: dotSize)
-        Text(text).shimmer(isLive)
+        Text(text).shimmer(isLive, low: 0.72)
       }
     }
   }
@@ -237,6 +237,8 @@ private struct CheckShape: Shape {
 /// Puts its items in rows, and starts a new row when one is full.
 struct FlowLayout: Layout {
   var spacing: CGFloat = 8
+  /// Between lines; nil is the same as `spacing`.
+  var lineSpacing: CGFloat?
 
   nonisolated func sizeThatFits(proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) -> CGSize {
     place(subviews, in: proposal.width ?? .infinity).size
@@ -263,7 +265,7 @@ struct FlowLayout: Layout {
         center()
         first = frames.count
         x = 0
-        y += line + spacing
+        y += line + (lineSpacing ?? spacing)
         line = 0
       }
       frames.append(CGRect(origin: CGPoint(x: x, y: y), size: size))

@@ -2,12 +2,14 @@ import PortatoKit
 import SwiftUI
 
 /// The folder of a new Work conversation: the picked one, the recent ones, or none.
-struct PlaceCard: View {
+struct PlaceCard<Branch: View>: View {
   let place: WorkPlace
   let recent: [String]
   let scratchRoot: String
   let choose: (WorkPlace) -> Void
   let browse: () -> Void
+  /// The git branch of the picked folder.
+  @ViewBuilder let branch: Branch
   @Environment(\.dynamicTypeSize) private var size
 
   var body: some View {
@@ -33,6 +35,7 @@ struct PlaceCard: View {
           .contentShape(.rect)
         }
         .buttonStyle(.plain)
+        branch
         Divider().overlay(Theme.border)
         ChoiceRow(
           title: "No folder", detail: "A new empty folder in \(PlainText.oneLine(scratchRoot))",

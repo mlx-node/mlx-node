@@ -15,8 +15,9 @@ struct TranscriptRow: Identifiable, Equatable {
     case thinking(String, seconds: Double?)
     case tools([Tool])
     case plan([PlanStep], isNewest: Bool)
-    case subagent(Subagent)
-    case workflow(Workflow)
+    case subagent(AgentRow)
+    case workflow(RunBlock)
+    case mail(MailAsk)
     case quiet(QuietText)
     case outcome(Outcome)
   }
@@ -43,18 +44,39 @@ struct QuietText: Equatable {
 }
 
 struct Outcome: Equatable {
+  enum Action: Equatable {
+    case sendAgain(losesFiles: Bool)
+    case goOn, pickModel
+  }
   var text: String
   var detail: String?
   var tone: Tone
+  var action: Action?
 }
 
 extension TranscriptRow {
   static func make(_ state: ThreadState) -> [TranscriptRow] {
-    let entries = state.entries
-    let isBusy = state.isBusy
+    var rows = make(
+      state.entries, isBusy: state.isBusy, marks: state.permissionMarks, work: WorkBlocks(state),
+      hasLiveEnd: state.lastEnd?.outcome != nil, canAct: true)
+    if !state.isBusy, let outcome = lastOutcome(state) {
+      rows.append(TranscriptRow(id: Key(index: state.entries.count), kind: .outcome(outcome)))
+    }
+    return rows
+  }
+
+  /// The rows of one agent's own transcript.
+  static func make(_ feed: AgentFeed) -> [TranscriptRow] {
+    make(feed.entries, isBusy: feed.phase == .live, marks: [], work: WorkBlocks(), hasLiveEnd: false, canAct: false)
+  }
+
+  private static func make(
+    _ entries: [TranscriptEntry], isBusy: Bool, marks: [PermissionMark], work: WorkBlocks, hasLiveEnd: Bool,
+    canAct: Bool
+  ) -> [TranscriptRow] {
     var rows: [TranscriptRow] = []
     rows.reserveCapacity(entries.count)
-    var marks = MarkLines(state.permissionMarks)
+    var marks = MarkLines(marks)
     let newestPlans = newestPlans(entries)
     let turnStart = entries.lastIndex { $0.startsTurn } ?? 0
 
@@ -66,6 +88,11 @@ extension TranscriptRow {
       var row = TranscriptRow(id: Key(index: index), kind: .assistant(""))
       row.isLive = isBusy && isLast && entry.endAt == nil
       row.isOver = !(isBusy && index >= turnStart)
+      if let run = work.runs[index] {
+        row.kind = .workflow(run)
+        rows.append(row)
+        continue
+      }
       switch entry.body {
       case .user(let message):
         row.kind = message.isContinue ? .quiet(QuietText(text: "Continued", isRule: true)) : .user(message)
@@ -76,6 +103,12 @@ extension TranscriptRow {
         if text.allSatisfy(\.isWhitespace), !row.isLive { continue }
         row.kind = .thinking(text, seconds: entry.endAt.map { $0.timeIntervalSince(entry.at) })
       case .tool(let call):
+        if call.run?.kind == .launch, let id = call.run?.id, work.ids.contains(id) { continue }
+        if let mail = MailAsk(call) {
+          row.kind = .mail(mail)
+          rows.append(row)
+          continue
+        }
         let tool = Tool(id: index, call: call, mark: marks.word(call.id))
         if case .tools(let before) = rows.last?.kind {
           rows[rows.count - 1].kind = .tools(before + [tool])
@@ -84,11 +117,14 @@ extension TranscriptRow {
         }
         row.kind = .tools([tool])
       case .plan(let steps): row.kind = .plan(steps, isNewest: newestPlans.contains(index))
-      case .subagent(let agent): row.kind = .subagent(agent)
-      case .workflow(let run): row.kind = .workflow(run)
+      case .subagent:
+        guard let agent = work.agents[index] else { continue }
+        row.kind = .subagent(agent)
+      case .workflow: continue
       case .turnEnd(let mark):
         let isLastTurn = !entries[(index + 1)...].contains { $0.startsTurn }
-        guard !(isLastTurn && !isBusy && state.lastEnd?.outcome != nil), let outcome = Outcome(mark) else { continue }
+        guard !(isLastTurn && !isBusy && hasLiveEnd), var outcome = Outcome(mark) else { continue }
+        if isLastTurn, !isBusy, canAct { outcome.action = resend(Outcome.action(mark), entries) }
         row.kind = .outcome(outcome)
       case .notice(.retry(let retry)) where retry.isOpen && !row.isOver: continue
       default:
@@ -100,17 +136,31 @@ extension TranscriptRow {
     for (part, line) in marks.rest().enumerated() {
       rows.append(TranscriptRow(id: Key(index: entries.count, part: part + 1), kind: .quiet(line)))
     }
-    if !isBusy, let outcome = lastOutcome(state) {
-      rows.append(TranscriptRow(id: Key(index: entries.count), kind: .outcome(outcome)))
-    }
     return rows
   }
 
   private static func lastOutcome(_ state: ThreadState) -> Outcome? {
-    if let end = state.lastEnd, end.outcome != nil { return Outcome(end, mode: state.conversation?.mode ?? .chat) }
+    if let end = state.lastEnd, end.outcome != nil {
+      var outcome = Outcome(end, mode: state.conversation?.mode ?? .chat)
+      outcome?.action = resend(Outcome.action(end), state.entries)
+      return outcome
+    }
     guard let start = state.entries.lastIndex(where: \.startsTurn) else { return nil }
     let isEnded = state.entries[start...].contains { if case .turnEnd = $0.body { true } else { false } }
-    return isEnded ? nil : Outcome(text: "This answer did not finish.", tone: .neutral)
+    return isEnded
+      ? nil
+      : Outcome(
+        text: "This answer did not finish.", tone: .neutral,
+        action: resend(.sendAgain(losesFiles: false), state.entries))
+  }
+
+  /// Send again needs the message that started the last turn. Its files are not on the phone.
+  private static func resend(_ action: Outcome.Action?, _ entries: [TranscriptEntry]) -> Outcome.Action? {
+    guard case .sendAgain = action else { return action }
+    guard let start = entries.last(where: \.startsTurn), case .user(let message) = start.body,
+      !message.isContinue, !message.text.allSatisfy(\.isWhitespace)
+    else { return nil }
+    return .sendAgain(losesFiles: !message.attachments.isEmpty)
   }
 
   /// The last plan of every turn.
@@ -127,6 +177,14 @@ extension TranscriptRow {
     }
     if let last { found.insert(last) }
     return found
+  }
+}
+
+extension ThreadState {
+  /// The plan mode that the conversation has now.
+  var isPlanning: Bool {
+    for entry in entries.reversed() { if case .planMode(let isOn) = entry.body { return isOn } }
+    return false
   }
 }
 

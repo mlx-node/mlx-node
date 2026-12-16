@@ -3,15 +3,14 @@ import SwiftUI
 
 /// All of one tool call: the whole input, the change, and the output. It follows the call while it runs.
 struct ToolSheet: View {
-  let store: ThreadStore
+  let context: ThreadContext
   let index: Int
   let folder: String?
   @Environment(\.dismiss) private var dismiss
 
   private var call: ToolCall? {
-    guard store.state.entries.indices.contains(index), case .tool(let call) = store.state.entries[index].body else {
-      return nil
-    }
+    let entries = context.entries
+    guard entries.indices.contains(index), case .tool(let call) = entries[index].body else { return nil }
     return call
   }
 
@@ -42,7 +41,7 @@ struct ToolSheet: View {
   }
 
   @ViewBuilder private func sections(_ call: ToolCall, _ label: ToolLabel) -> some View {
-    if let fact = call.fact(isOver: !store.state.isBusy) {
+    if let fact = call.fact(isOver: !context.isBusy) {
       Badge(tone: fact.tone) { Text(fact.text) }
     }
     if let blocked = call.blocked, !blocked.isEmpty {
@@ -61,8 +60,22 @@ struct ToolSheet: View {
       DiffView(
         edit: edit, status: call.isRunning ? "Not applied yet" : call.status == "failed" ? "Not applied" : nil)
     }
-    if label.whole == nil, call.questions.isEmpty, let input = call.input, !input.isEmpty {
+    if label.whole == nil, call.questions.isEmpty, let input = call.input, !input.isEmpty, input != "{}" {
       ExactWell(title: "Input", text: Self.readable(input))
+    }
+    ForEach(call.pictures) { picture in
+      VStack(alignment: .leading, spacing: 8) {
+        if let page = picture.page { GroupLabel(title: "Page \(page)") }
+        LoadedPicture(isWide: true) { [store = context.store, agent = context.agent] in
+          await store.picture(call: call.id, picture.id, session: agent)
+        }
+      }
+    }
+    if let task = context.store.state.live.tasks.first(where: { $0.id == call.task?.id }), !task.recent.isEmpty {
+      VStack(alignment: .leading, spacing: 8) {
+        GroupLabel(title: "Events (\(task.eventCount))")
+        TaskEvents(task: task)
+      }
     }
     if call.edits.isEmpty, call.questions.isEmpty { output(call) }
   }

@@ -1,5 +1,7 @@
 #if os(macOS)
+  import CoreGraphics
   import Foundation
+  import ImageIO
   import Synchronization
   import Testing
 
@@ -306,6 +308,232 @@
       }
       say("engine stopped and started")
       watching.cancel()
+      await session.stop()
+      try await host.stop()
+      try FileManager.default.removeItem(at: home)
+    }
+
+    private func until(_ thread: ThreadStore, _ what: String, _ test: @escaping @Sendable (ThreadState) -> Bool)
+      async throws
+    {
+      do {
+        _ = try await wait(what, seconds: 60) { await MainActor.run { test(thread.state) ? true : nil } }
+        say(what)
+      } catch {
+        Issue.record("no \(what): \(thread.state.turn == nil ? "idle" : "busy"), \(thread.state.entries.count) entries")
+        throw error
+      }
+    }
+
+    /// A Work conversation whose commands all get a yes.
+    private func allowed(_ session: HostSession, _ text: String) async throws -> ThreadStore {
+      let conversation = try await session.create(
+        NewConversation(place: .noFolder, text: text, modelId: session.state?.models.first?.id))
+      let thread = session.thread(conversation.id)
+      Task { await thread.follow() }
+      Task {
+        while thread.state.gone == nil {
+          if let card = thread.state.interactions.first, case .permission(let ask) = card.body,
+            let allow = ask.option(.allowOnce)
+          {
+            _ = try? await thread.answer(card, .option(allow.id))
+          }
+          try? await Task.sleep(for: .milliseconds(100))
+        }
+      }
+      return thread
+    }
+
+    /// Every action that the phone offers on a conversation, with the host's own answer to it.
+    @Test(.timeLimit(.minutes(5))) func everyAction() async throws {
+      let host = try DevHost(home: home, "--port", "18583", "--auto-approve")
+      _ = try await host.line("ready")
+      let flow = flow()
+      flow.request(address: "127.0.0.1", port: 18583)
+      let session = try await open(try await pair(flow, with: host))
+      try await link(session, "online") { $0.isOnline }
+
+      let thread = try await allowed(session, "diff")
+      try await until(thread, "the first answer") { $0.lastEnd != nil && !$0.isBusy }
+      let use = try await thread.contextUse()
+      say("context: \(use.used ?? -1), \(use.parts.count) parts")
+      #expect(use.used != nil && !use.parts.isEmpty)
+      let fork = try await thread.fork(at: 0)
+      #expect(fork != thread.id)
+      let copy = session.thread(fork)
+      let reading = Task { await copy.follow() }
+      try await until(copy, "the copy") { $0.conversation?.forkOf != nil && !$0.entries.isEmpty }
+      reading.cancel()
+      try await thread.recap()
+      try await until(thread, "the recap") { $0.historyEnd?.work == .recap && $0.recapping == nil }
+      try await thread.compact()
+      try await until(thread, "the compaction") { $0.historyEnd?.work == .compact && !$0.isCompacting }
+      say("compacted: \(thread.state.historyEnd?.outcome ?? "-")")
+
+      try await thread.send("slow")
+      try await until(thread, "a running answer") { $0.isBusy }
+      try await thread.send("first", whenBusy: .queue)
+      try await thread.send("second", whenBusy: .queue)
+      try await until(thread, "two queued messages") { $0.queue.items.count == 2 }
+      let rows = thread.state.queue.items
+      try await thread.startEdit(rows[0].id)
+      try await thread.setQueued(rows[0].id, text: "first, but better")
+      try await until(thread, "the new words") { $0.queue.items.first?.text == "first, but better" }
+      try await thread.sendQueuedNow(rows[0].id)
+      try await until(thread, "one queued message") { $0.queue.items.map(\.text) == ["second"] }
+      try await thread.clearQueue()
+      try await until(thread, "an empty queue") { $0.queue.items.isEmpty }
+      try await thread.stop()
+      try await until(thread, "the stop") { !$0.isBusy }
+
+      let edits = try await allowed(session, "diff")
+      try await until(edits, "the edits") { $0.lastEnd != nil && !$0.isBusy }
+      let first = try #require(edits.state.entries.firstIndex { if case .user = $0.body { true } else { false } })
+      let files = try await edits.planRewind(to: first, ts: edits.state.entries[first].ts)
+      say("rewind: \(files.steps) steps, \(files.fileCount) files, \(files.conflicts) changed")
+      #expect(files.fileCount > 0 && files.conflicts > 0)
+      try await edits.rewind(files, .files)
+      try await until(edits, "the files back") { $0.rewindEnd?.mode == .files }
+      #expect(edits.state.rewindEnd?.restored == files.fileCount)
+      let number = edits.state.rewindEnd?.number
+      try await edits.rewind(try await edits.planRewind(to: first, ts: edits.state.entries[first].ts), .conversation)
+      try await until(edits, "the conversation back") { $0.rewindEnd?.number != number }
+      #expect(edits.state.entries.allSatisfy { if case .user = $0.body { false } else { true } })
+
+      let goal = try await allowed(session, "/goal Fix the flaky cache tests")
+      try await until(goal, "a goal") { $0.goal?.actions.contains(.pause) == true }
+      // The scripted agent takes a stop only at the end of a round of 8 s, and the host ends an agent that is 5 s late.
+      try await Task.sleep(for: .seconds(5))
+      try await goal.goal(.pause)
+      try await until(goal, "a paused goal") { $0.goal?.state == .paused }
+      try await goal.goal(.resume)
+      try await until(goal, "a goal that works again") { $0.goal?.isRunning == true }
+      try await Task.sleep(for: .seconds(5))
+      try await goal.goal(.pause)
+      try await until(goal, "a goal to clear") { $0.goal?.actions.contains(.clear) == true && !$0.isBusy }
+      try await goal.goal(.clear)
+      try await until(goal, "no goal") { $0.goal == nil }
+
+      let background = try await allowed(session, "background")
+      try await until(background, "a command, a monitor, an agent and a schedule") { state in
+        let tasks = state.running.compactMap { if case .task(let row) = $0, row.canStop { row } else { nil } }
+        let agents = state.running.count { if case .agent(let row) = $0 { row.canStop } else { false } }
+        return tasks.contains { $0.isMonitor } && tasks.contains { !$0.isMonitor } && agents == 1
+          && state.schedules.count == 1 && !state.isBusy
+      }
+      for case .agent(let row) in background.state.running { try await background.stopAgent(row.id) }
+      for case .task(let row) in background.state.running { try await background.stopTask(row.id) }
+      let schedule = try #require(background.state.schedules.first)
+      try await background.deleteSchedule(schedule.id)
+      try await until(background, "no background work") { $0.running.isEmpty && $0.schedules.isEmpty }
+
+      let helper = try await allowed(session, "agentview")
+      try await until(helper, "an agent that takes messages") { state in
+        state.running.contains { if case .agent(let row) = $0 { row.canMessage } else { false } }
+      }
+      for case .agent(let row) in helper.state.running {
+        let watching = Task { await helper.watch(row.id) }
+        _ = try await wait("the agent's own transcript", seconds: 60) {
+          await MainActor.run { (helper.feeds[row.id]?.entries.count ?? 0) > 2 ? true : nil }
+        }
+        #expect(helper.feeds[row.id]?.phase == .live)
+        #expect(try await helper.message(row.id, "Look at the cache first") == .sent)
+        try await helper.stopAgent(row.id)
+        _ = try await wait("the agent's stored transcript", seconds: 60) {
+          await MainActor.run { helper.feeds[row.id]?.phase == .ended ? true : nil }
+        }
+        say("agent: \(helper.feeds[row.id]?.entries.count ?? 0) entries of its own")
+        watching.cancel()
+      }
+      try await until(helper, "the agent stopped") { $0.running.isEmpty }
+
+      let workflow = try await allowed(session, "twoagents")
+      try await until(workflow, "a workflow with two agents") { state in
+        state.running.contains { if case .run(let row) = $0 { row.agents.count { $0.canStop } == 2 } else { false } }
+      }
+      for case .run(let row) in workflow.state.running {
+        let agent = try #require(row.agents.first)
+        try await workflow.stopAgent(agent.id)
+        try await until(workflow, "one agent stopped by the person") {
+          $0.agent(agent.id)?.wasStoppedByPerson == true
+        }
+        try await workflow.stopRun(row.id)
+      }
+      try await until(workflow, "no workflow") { $0.running.isEmpty }
+
+      let picture = try await allowed(session, "picture")
+      try await until(picture, "a tool's picture") { state in
+        state.entries.contains { if case .tool(let call) = $0.body { !call.pictures.isEmpty } else { false } }
+          && !state.isBusy
+      }
+      for entry in picture.state.entries {
+        guard case .tool(let call) = entry.body, let shown = call.pictures.first else { continue }
+        let data = try #require(await picture.picture(call: call.id, shown.id))
+        say("picture: \(data.count) bytes")
+      }
+
+      let asked = try await session.create(NewConversation(place: .noFolder, text: "leftpad"))
+      let ruled = session.thread(asked.id)
+      Task { await ruled.follow() }
+      let card = try await wait("a card") { await MainActor.run { ruled.state.interactions.first } }
+      try await ruled.answer(card, .neverAllow(exact: false))
+      let rules = try await ruled.neverRules()
+      say("rules: \(rules.map(\.words))")
+      try await ruled.removeRule(try #require(rules.first).id)
+      #expect(try await ruled.neverRules().isEmpty)
+
+      let folder = home.appending(path: "garden")
+      try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+      for words in ["init -b main", "commit --allow-empty -m start", "branch watering"] {
+        let git = Process()
+        git.executableURL = URL(fileURLWithPath: "/usr/bin/git")
+        git.arguments =
+          ["-C", folder.path, "-c", "user.name=t", "-c", "user.email=t@example.com", "-c", "commit.gpgsign=false"]
+          + words.split(separator: " ").map(String.init)
+        git.standardOutput = FileHandle.nullDevice
+        try git.run()
+        git.waitUntilExit()
+      }
+      guard case .repo(let repo) = try await session.git(in: folder.path) else { throw Missing(what: "a repository") }
+      #expect(repo.head == "main" && Set(repo.branches.map(\.name)) == ["main", "watering"])
+      let switched = try await session.switchBranch("watering", in: folder.path)
+      #expect(switched.refusal == nil)
+      guard case .repo(let after) = switched.git else { throw Missing(what: "the repository after the switch") }
+      #expect(after.head == "watering")
+      guard case .ok(let path, let name) = try await session.checkFolder(folder.path) else {
+        throw Missing(what: "a folder to attach")
+      }
+
+      let sees = try #require(session.state?.models.first { $0.takesImages })
+      let pixels = try #require(
+        CGContext(
+          data: nil, width: 40, height: 40, bitsPerComponent: 8, bytesPerRow: 0,
+          space: CGColorSpaceCreateDeviceRGB(), bitmapInfo: CGImageAlphaInfo.noneSkipLast.rawValue)?.makeImage())
+      let png = NSMutableData()
+      let target = try #require(CGImageDestinationCreateWithData(png, "public.png" as CFString, 1, nil))
+      CGImageDestinationAddImage(target, pixels, nil)
+      #expect(CGImageDestinationFinalize(target))
+      let image = try await PreparedImage.prepare(png as Data)
+      let message = try await session.create(
+        NewConversation(
+          place: .folder(folder.path), text: "hello", modelId: sees.id,
+          attachments: [
+            Attachment(.image(image)), Attachment(.text(name: "notes.txt", text: "Water the fern.")),
+            Attachment(.pdf(name: "plan.pdf", pages: [image.jpeg])), Attachment(.folder(name: name, path: path)),
+          ]))
+      let carried = session.thread(message.id)
+      Task { await carried.follow() }
+      try await until(carried, "a message with a picture, a text, a PDF and a folder") { state in
+        state.entries.contains { if case .user(let sent) = $0.body { sent.attachments.count == 4 } else { false } }
+      }
+
+      let providers = try await session.webProviders()
+      say("web: \(providers.picked ?? "off") of \(providers.searches.map(\.id))")
+      if let other = providers.searches.first(where: { $0.isConfigured && $0.id != providers.picked }) {
+        #expect(try await session.setSearch(other.id).picked == other.id)
+        #expect(try await session.setSearch(nil).picked == nil)
+      }
+      #expect(await thread.refreshMail())
       await session.stop()
       try await host.stop()
       try FileManager.default.removeItem(at: home)

@@ -5,8 +5,6 @@ import UniformTypeIdentifiers
 
 /// A picture that fits the host's limits (`packages/dashboard/src/chat/attachment-rule.ts`).
 public struct PreparedImage: Sendable, Equatable, Identifiable {
-  /// Pictures one message holds at most.
-  public static let maxPerMessage = 4
   static let maxBytes = 1_000_000
   static let maxSide = 2_000.0
   static let maxPixels = 2_400_000.0
@@ -43,7 +41,7 @@ public struct PreparedImage: Sendable, Equatable, Identifiable {
     throw .tooLarge
   }
 
-  private static func encode(_ image: CGImage, quality: Double) -> Data? {
+  static func encode(_ image: CGImage, quality: Double) -> Data? {
     let data = NSMutableData()
     guard
       let target = CGImageDestinationCreateWithData(data, UTType.jpeg.identifier as CFString, 1, nil)

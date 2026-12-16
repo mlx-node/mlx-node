@@ -23,7 +23,7 @@ extension QuietText {
       }
     case .recap(let text): self.init(icon: "text.redaction", text: "Recap", detail: PlainText.visible(text))
     case .goal(let goal):
-      self.init(icon: "target", text: "Goal · \(PlainText.oneLine(goal.objective)) · \(goal.word)")
+      self.init(icon: "target", text: "Goal · \(PlainText.oneLine(goal.objective))" + (goal.status == "active" ? "" : " · \(goal.word)"))
     case .notice(.retry(let retry)):
       self.init(
         icon: "arrow.clockwise", text: "\(retry.isOpen ? "Retry not finished" : "Retried") · \(retry.causeWords)",
@@ -159,7 +159,41 @@ extension RetryState {
   }
 }
 
+extension Outcome.Action {
+  var name: String {
+    switch self {
+    case .sendAgain(let losesFiles): losesFiles ? "Send again without files" : "Send again"
+    case .goOn: "Continue"
+    case .pickModel: "Pick another model"
+    }
+  }
+  var icon: String {
+    switch self {
+    case .sendAgain: "arrow.clockwise"
+    case .goOn: "arrow.right"
+    case .pickModel: "cpu"
+    }
+  }
+}
+
 extension Outcome {
+  /// What the person can do about it. Only the last turn has a button.
+  static func action(_ end: TurnEnd) -> Action? {
+    switch end.outcome {
+    case "output-limit": .goOn
+    case "cancelled", "tool-loop", "tool-refused", "arguments-unreadable", "turn-timeout", "inference-lost",
+      "interrupted", "agent-crashed", "model-error", "no-model":
+      .sendAgain(losesFiles: false)
+    case "refused": end.failure?.code == "model-unavailable" ? .pickModel : nil
+    default: nil
+    }
+  }
+
+  static func action(_ mark: TurnEndMark) -> Action? {
+    if mark.lengthLimit || mark.stopReason == "max_tokens" { return .goOn }
+    return mark.stopReason == "cancelled" && !mark.hookStopped ? .sendAgain(losesFiles: false) : nil
+  }
+
   /// How a stored turn ended; nil for a normal end.
   init?(_ mark: TurnEndMark) {
     let detail = mark.error.flatMap { $0.isEmpty ? nil : PlainText.visible($0) }

@@ -6,6 +6,7 @@ struct NewConversationView: View {
   let session: HostSession
   let mode: ChatMode
   @Environment(Navigator.self) private var navigator
+  @State private var page = UUID()
   @State private var place: WorkPlace
   @State private var modelId: String?
   @State private var thinking: ThinkingLevel?
@@ -17,6 +18,7 @@ struct NewConversationView: View {
   @State private var isModelOpen = false
   @State private var isModeOpen = false
   @State private var isBrowsing = false
+  @State private var git: WorkGit?
   @State private var failures = 0
 
   init(session: HostSession, mode: ChatMode) {
@@ -98,9 +100,21 @@ struct NewConversationView: View {
       }
     }
     .sensoryFeedback(.error, trigger: failures)
+    .onAppear { navigator.newPage[mode] = page }
+    .motion(Motion.smooth, value: git)
+    .task(id: GitPlace(path: place.path, isOnline: session.link.isOnline)) {
+      git = nil
+      guard mode == .work, let path = place.path, session.link.isOnline else { return }
+      if let read = try? await session.git(in: path), !Task.isCancelled { git = read }
+    }
     #if DEBUG
       .onAppear { isBrowsing = Demo.screen == "folder-browser" }
     #endif
+  }
+
+  private struct GitPlace: Equatable {
+    var path: String?
+    var isOnline: Bool
   }
 
   private var chatHeading: some View {
@@ -116,8 +130,15 @@ struct NewConversationView: View {
   private var workHeading: some View {
     VStack(alignment: .leading, spacing: 12) {
       PlaceCard(
-        place: place, recent: recent, scratchRoot: host?.scratchRoot ?? "~/Portato", choose: choose
-      ) { isBrowsing = true }
+        place: place, recent: recent, scratchRoot: host?.scratchRoot ?? "~/Portato", choose: choose,
+        browse: { isBrowsing = true }
+      ) {
+        if let path = place.path, case .repo(let repo) = git {
+          Divider().overlay(Theme.border)
+          BranchRow(session: session, folder: path, repo: repo) { if place.path == path { git = $0 } }
+            .transition(.opacity)
+        }
+      }
       Text(
         "The agent reads files, edits them and runs commands on \(session.host.name). \(startNote)"
       )
@@ -141,8 +162,9 @@ struct NewConversationView: View {
     VStack(spacing: 8) {
       if let problem { ProblemLine(text: problem).padding(.horizontal, 12) }
       Composer(
-        placeholder: mode == .chat ? "Message" : "Give the agent a task", mode: mode, draft: draft,
-        takesImages: model?.takesImages ?? false, isPlanning: false, isBusy: false, blocked: blocked, send: send,
+        session: session, placeholder: mode == .chat ? "Message" : "Give the agent a task", mode: mode, draft: draft,
+        takesImages: model?.takesImages ?? false, isPlanning: false, isBusy: false, blocked: blocked,
+        appCommands: mode == .work ? [.plan] : [], send: send,
         stop: {}
       ) {
         ModelPill(
@@ -163,14 +185,38 @@ struct NewConversationView: View {
   }
 
   private func send(_ kind: SendKind) async {
-    let draft = draft, sent = draft.take()
+    let (draft, page) = (draft, page)
+    var sent = draft.take()
+    switch Slash.read(sent.text, mode: mode, names: nil) {
+    case .text, .agent: break
+    case .app(.plan, let rest):
+      sent = Draft.Sent(text: rest, attachments: sent.attachments, plan: true)
+      if rest.isEmpty { return draft.giveBack(sent) }
+    case .app, .refused:
+      draft.giveBack(sent)
+      problem = "No such command here."
+      failures += 1
+      return
+    }
     let new = NewConversation(
       place: mode == .chat ? .chat : place.path.map { .folder($0) } ?? .noFolder,
       text: sent.text, modelId: pickedId, thinking: thinking, plan: sent.plan ?? false, permissionMode: shownMode,
-      temp: confirmedTemp, images: sent.images)
+      temp: confirmedTemp, attachments: sent.attachments)
     problem = nil
+    // The branch can change on the computer while this page is open.
+    if case .repo(let shown) = git, let path = place.path, let now = try? await session.git(in: path),
+      case .repo(let repo) = now, repo.head != shown.head
+    {
+      if place.path == path { git = now }
+      draft.giveBack(sent)
+      problem = "\(PlainText.oneLine(PlainText.lastPart(path))) is now on \(PlainText.oneLine(repo.head)). Send again to work there."
+      failures += 1
+      return
+    }
     do throws(RemoteError) {
       let conversation = try await session.create(new)
+      // The person can be on another page by now, also on a second one like this.
+      guard navigator.path(mode).wrappedValue.last == .new(mode), navigator.newPage[mode] == page else { return }
       navigator.draft(conversation.id).giveBack(draft.take())
       navigator.open(.conversation(conversation.id), in: mode)
     } catch {

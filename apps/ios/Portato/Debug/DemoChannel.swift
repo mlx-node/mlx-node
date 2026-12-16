@@ -9,6 +9,8 @@
     private var link: AsyncStream<LinkState>.Continuation?
     private var threads: [String: DemoThread] = [:]
     private var isEngineOn: Bool
+    private var branch = "main"
+    private var providers = DemoData.providers
     private var work: [String: Task<Void, Never>] = [:]
 
     init(screen: String) {
@@ -72,6 +74,25 @@
       }
       if path.hasPrefix("/api/remote/fs") { return DemoData.folders(path) }
       if path.contains("/prompt-pictures") { return await DemoData.picture() }
+      if path.hasPrefix("/api/sessions/") { return await DemoData.picture().pictures[0] }
+      if path.hasPrefix("/api/providers") {
+        if case .object(var fields) = providers, let changes = body?.object {
+          fields.merge(changes) { $1 }
+          providers = .object(fields)
+        }
+        return providers
+      }
+      if path.hasPrefix("/api/chat/work/git/switch") {
+        try? await Task.sleep(for: .seconds(1))
+        branch = body?.branch.string ?? branch
+        return ["outcome": "switched", "git": DemoData.git(current: branch)]
+      }
+      if path.hasPrefix("/api/chat/work/git") { return DemoData.git(current: branch) }
+      if path.hasPrefix("/api/chat/work/attach-folder") {
+        let folder = URLComponents(string: path)?.queryItems?.first { $0.name == "path" }?.value ?? "/"
+        return ["ok": true, "path": .string(folder), "name": .string((folder as NSString).lastPathComponent)]
+      }
+      if path.hasPrefix("/api/gmail/conversations/") { return drafts(path, body ?? .null) }
       if path.hasPrefix("/api/engine/") {
         isEngineOn = path.hasSuffix("start")
         readers["live"]?.finish()
@@ -127,12 +148,77 @@
           answer(id)
         }
       case ("DELETE", "queue"):
-        threads[id]?.queue.removeAll { $0.id.string == rest.last }
+        threads[id]?.queue.removeAll { rest.count == 1 || $0.id.string == rest.last }
         sendQueue(id)
+      case ("PATCH", "queue"):
+        guard let text = body.text.string, let index = threads[id]?.queue.firstIndex(where: { $0.id.string == rest.last })
+        else { break }
+        threads[id]?.queue[index] = ["id": .string(rest[1]), "text": .string(text), "files": [], "queuedAt": DemoData.time(1)]
+        sendQueue(id)
+      case ("POST", "queue"):
+        guard let index = threads[id]?.queue.firstIndex(where: { rest.contains($0.id.string ?? "") }) else { break }
+        let item = threads[id]?.queue.remove(at: index)
+        sendQueue(id)
+        push(id, DemoData.entry("user", 0, ["text": item?.text ?? "", "interjection": true]))
+      case ("GET", "never"):
+        return [
+          "rules": [
+            ["id": "n1", "words": "git push --force", "at": DemoData.time(90_000)],
+            ["id": "n2", "words": "rm -rf dist", "at": DemoData.time(400_000)],
+          ]
+        ]
+      case ("GET", "context"): return DemoData.contextUse
+      case ("POST", "rewind"):
+        if rest.last == "plan" { return DemoData.rewind(isWork: threads[id]?.isWork ?? false) }
+        threads[id]?.entries = []
+        if let thread = threads[id] { readers[id]?.yield(thread.sync) }
+        send(id, ["type": "rewind", "n": 1, "end": ["outcome": "done", "mode": body.mode, "restored": 3]])
+      case ("POST", "fork"):
+        let copy = "copy-\(Int.random(in: 1_000...9_999))"
+        var thread = threads[id]!
+        thread.id = copy
+        thread.fork = ["id": .string(id), "title": .string(thread.title)]
+        threads[copy] = thread
+        return ["id": .string(copy)]
+      case ("POST", "recap"), ("POST", "compact"):
+        let kind = rest[0]
+        let name = kind == "recap" ? "recap" : "compaction"
+        send(id, ["type": .string(name), .init(name): ["startedAt": DemoData.time(0)]])
+        Task {
+          try? await Task.sleep(for: .seconds(2))
+          if kind == "compact" {
+            push(id, DemoData.entry("compaction", 0, ["outcome": "done", "tokensBefore": 96_400, "tokensAfter": 14_000]))
+          }
+          send(id, ["type": .string(name), .init(name): nil, "end": kind == "recap" ? "none" : "compacted"])
+        }
+      case ("POST", "subagents"):
+        if rest.last == "watch" { return ["entries": .array(DemoData.feed), "live": true] }
+        if rest.last == "message" { return ["result": "sent"] }
+      case ("POST", "goal"):
+        guard let index = threads[id]?.entries.firstIndex(where: { $0.kind.string == "goal" }),
+          case .object(var goal)? = threads[id]?.entries[index]
+        else { break }
+        goal["status"] = body.action.string == "pause" ? "user_paused" : body.action.string == "clear" ? "cleared" : "active"
+        threads[id]?.entries[index] = .object(goal)
+        send(id, ["type": "ops", "ops": [["op": "set", "index": .number(Double(index)), "entry": .object(goal)]]])
       case ("DELETE", _): threads[id] = nil
       default: break
       }
       return [:]
+    }
+
+    private func drafts(_ path: String, _ body: JSON) -> JSON {
+      let parts = path.split(separator: "/").map(String.init)
+      let id = parts[3]
+      if parts.count > 6 {
+        var record: [String: JSON] = body.object ?? [:]
+        record["state"] = parts[6] == "send" ? "sent" : "discarded"
+        record["at"] = DemoData.time(0)
+        threads[id]?.mail[parts[5]] = .object(record)
+        return ["draft": .object(record)]
+      }
+      if id == "chat-sent" { threads[id]?.mail["m3"] = ["state": "unknown", "at": DemoData.time(20), "account": "mia@example.com"] }
+      return ["drafts": .object(threads[id]?.mail ?? [:])]
     }
 
     // MARK: Events

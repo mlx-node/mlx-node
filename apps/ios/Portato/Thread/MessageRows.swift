@@ -3,6 +3,7 @@ import SwiftUI
 
 struct UserRow: View {
   let message: UserMessage
+  let index: Int
   let context: ThreadContext
 
   var body: some View {
@@ -10,7 +11,9 @@ struct UserRow: View {
       if !pictures.isEmpty {
         FlowLayout(spacing: 6) {
           ForEach(pictures, id: \.self) { block in
-            PromptPicture(store: context.store, ref: message.picturesRef ?? "", block: block)
+            LoadedPicture { [store = context.store, ref = message.picturesRef ?? ""] in
+              await store.picture(ref: ref, block: block)
+            }
           }
         }
       }
@@ -26,6 +29,11 @@ struct UserRow: View {
           .contextMenu {
             Button("Copy", systemImage: "square.on.square") { UIPasteboard.general.string = message.text }
             Button("Select text", systemImage: "character.cursor.ibeam") { context.selectText(message.text) }
+            if context.agent == nil, !message.isInterjection, !message.isNote {
+              Divider()
+              Button("Rewind to here…", systemImage: "arrow.uturn.backward") { context.rewind(index) }
+              Button("Fork with this answer", systemImage: "arrow.triangle.branch") { context.fork(index) }
+            }
           }
       }
       if let caption {
@@ -62,11 +70,10 @@ struct UserRow: View {
   }
 }
 
-/// A picture of a message, read from the host when its row comes on screen.
-struct PromptPicture: View {
-  let store: ThreadStore
-  let ref: String
-  let block: Int
+/// A picture that stays on the host, read when it comes on screen.
+struct LoadedPicture: View {
+  var isWide = false
+  let load: () async -> Data?
   @State private var image: UIImage?
   @State private var isGone = false
   @State private var isOpen = false
@@ -78,14 +85,19 @@ struct PromptPicture: View {
       ZStack {
         Theme.muted
         if let image {
-          Image(uiImage: image).resizable().scaledToFill().transition(.opacity)
+          Image(uiImage: image).resizable().aspectRatio(contentMode: isWide ? .fit : .fill).transition(.opacity)
         } else if isGone {
-          Image(systemName: "photo").foregroundStyle(Theme.tertiary)
+          VStack(spacing: 6) {
+            Image(systemName: "photo")
+            if isWide { Text("This picture is not on the computer any more.").font(.ui(.footnote)) }
+          }
+          .foregroundStyle(Theme.tertiary)
         } else {
           ProgressView()
         }
       }
-      .frame(width: 112, height: 112)
+      .frame(width: isWide ? nil : 112, height: isWide ? (image == nil ? 180 : nil) : 112)
+      .frame(maxWidth: isWide ? .infinity : nil)
       .clipShape(.rect(cornerRadius: Theme.panelRadius, style: .continuous))
       .overlay { RoundedRectangle(cornerRadius: Theme.panelRadius, style: .continuous).strokeBorder(Theme.border, lineWidth: 1) }
     }
@@ -94,7 +106,7 @@ struct PromptPicture: View {
     .accessibilityLabel(isGone ? "Picture, not on the computer any more" : "Picture")
     .task {
       guard image == nil else { return }
-      let data = await store.picture(ref: ref, block: block)
+      let data = await load()
       image = await data.flatMap { UIImage(data: $0) }?.byPreparingForDisplay()
       isGone = image == nil
     }
@@ -128,7 +140,8 @@ private struct PictureView: View {
 struct AssistantRow: View {
   let text: String
   let blocks: [MarkdownBlock]
-  let select: (String) -> Void
+  let index: Int
+  let context: ThreadContext
 
   var body: some View {
     MarkdownView(blocks: blocks)
@@ -136,8 +149,12 @@ struct AssistantRow: View {
       .contentShape(.rect)
       .contextMenu {
         Button("Copy", systemImage: "square.on.square") { UIPasteboard.general.string = text }
-        Button("Select text", systemImage: "character.cursor.ibeam") { select(text) }
+        Button("Select text", systemImage: "character.cursor.ibeam") { context.selectText(text) }
         ShareLink(item: text)
+        if context.agent == nil {
+          Divider()
+          Button("Fork with this answer", systemImage: "arrow.triangle.branch") { context.fork(index) }
+        }
       }
   }
 }
@@ -246,8 +263,23 @@ struct QuietRow: View {
 
 struct OutcomeRow: View {
   let outcome: Outcome
+  let act: (Outcome.Action) -> Void
 
   var body: some View {
+    VStack(alignment: .leading, spacing: 10) {
+      words
+      if let action = outcome.action {
+        Button {
+          act(action)
+        } label: {
+          Label(action.name, systemImage: action.icon)
+        }
+        .buttonStyle(.portato(.secondary, wide: false))
+      }
+    }
+  }
+
+  private var words: some View {
     VStack(alignment: .leading, spacing: 4) {
       HStack(alignment: .firstTextBaseline, spacing: 8) {
         Image(systemName: outcome.tone == .neutral ? "stop.circle" : "exclamationmark.triangle")

@@ -11,8 +11,8 @@ struct ConversationView: View {
   @Environment(\.dynamicTypeSize) private var type
   @State private var context: ThreadContext
   @State private var edit = ConversationEdit()
-  @State private var openTool: OpenTool?
-  @State private var selected: SelectedText?
+  @State private var sheet: Sheet?
+  @State private var isModelOpen = false
   @State private var heights = Heights(screen: 874, free: 700)
 
   private nonisolated struct Heights: Equatable {
@@ -20,10 +20,19 @@ struct ConversationView: View {
     /// Between the title bar and the home indicator or the keyboard.
     let free: CGFloat
   }
-  private struct OpenTool: Identifiable { let id: Int }
-  private struct SelectedText: Identifiable {
-    let id = UUID()
-    let text: String
+  private enum Sheet: Identifiable {
+    case tool(Int), text(String), agent(String), rewind(Int)
+    case activity, context
+    var id: String {
+      switch self {
+      case .tool(let index): "tool:\(index)"
+      case .text: "text"
+      case .agent(let id): "agent:" + id
+      case .rewind(let index): "rewind:\(index)"
+      case .activity: "activity"
+      case .context: "context"
+      }
+    }
   }
 
   init(session: HostSession, id: String, mode: ChatMode) {
@@ -34,6 +43,8 @@ struct ConversationView: View {
   }
 
   private var store: ThreadStore { context.store }
+  private var notice: Notice { context.notice }
+  private var rules: HistoryRules { HistoryRules(state: store.state, session: session) }
   private var conversation: Conversation? {
     store.state.conversation ?? session.conversations(mode)?.first { $0.id == id }
   }
@@ -51,16 +62,121 @@ struct ConversationView: View {
       .navigationTitle(title)
       .navigationSubtitle(subtitle)
       .navigationBarTitleDisplayMode(.inline)
-      .toolbar { ToolbarItem(placement: .topBarTrailing) { menu } }
+      .toolbar {
+        if mode == .work { ToolbarItem(placement: .topBarTrailing) { activity } }
+        ToolbarItem(placement: .topBarTrailing) { menu }
+      }
       .toolbarVisibility(.hidden, for: .tabBar)
       .conversationEdit($edit, session: session) { dismiss() }
-      .sheet(item: $openTool) { ToolSheet(store: store, index: $0.id, folder: conversation?.cwd) }
-      .sheet(item: $selected) { SelectTextSheet(text: $0.text) }
+      .sheet(item: $sheet) { page($0) }
+      .environment(\.gmail, session.state?.gmail)
       .task(id: id) { await store.follow() }
-      .onAppear {
-        context.openTool = { openTool = OpenTool(id: $0) }
-        context.selectText = { selected = SelectedText(text: $0) }
+      .onChange(of: store.state.historyEnd) { _, end in
+        if let line = end?.line { notice.say(line.text, line.tone) }
       }
+      .onChange(of: store.state.rewindEnd) { _, end in if let end, let message = navigator.rewinding.removeValue(forKey: id) { finish(end, message) } }
+      .onAppear(perform: connect)
+  }
+
+  private func finish(_ end: RewindEnd, _ message: String) {
+    if end.isDone, end.mode != .files { navigator.draft(id).giveBack(message) }
+    // An open sheet says itself why a rewind failed.
+    if end.isDone || sheet == nil { notice.say(end.line.text, end.line.tone) }
+  }
+
+  private func connect() {
+    context.openTool = { sheet = .tool($0) }
+    context.openAgent = { sheet = .agent($0) }
+    context.selectText = { sheet = .text($0) }
+    context.rewind = { rewind(to: $0) }
+    context.fork = { fork(at: $0) }
+    context.endTurn = { endTurn($0) }
+  }
+
+  @ViewBuilder private func page(_ sheet: Sheet) -> some View {
+    switch sheet {
+    case .tool(let index): ToolSheet(context: context, index: index, folder: conversation?.cwd)
+    case .text(let text): SelectTextSheet(text: text)
+    case .agent(let id): AgentSheet(store: store, childId: id)
+    case .activity: ActivitySheet(context: context, folder: conversation?.cwd)
+    case .context:
+      ContextSheet(
+        store: store, model: session.state?.model(conversation?.modelId), compactOff: rules.compact, compact: compact)
+    case .rewind(let index):
+      RewindSheet(store: store, entry: index, mode: mode) { navigator.rewinding[id] = $0 }
+    }
+  }
+
+  // MARK: Actions
+
+  private func rewind(to entry: Int) {
+    if let off = rules.rewind(to: entry) { return notice.say(off) }
+    sheet = .rewind(entry)
+  }
+
+  /// A copy up to the answer that holds `entry`, or the whole conversation.
+  private func fork(at entry: Int? = nil) {
+    if let off = rules.fork { return notice.say(off) }
+    var prompt: Int?
+    if let entry {
+      switch HistoryRules.forkPoint(of: entry, in: store.state.entries) {
+      case .prompt(let start): prompt = start
+      case .whole: break
+      case nil: return notice.say("The agent started this answer itself. Fork at an answer to a message of yours.")
+      }
+    }
+    Task {
+      notice.say("Forking…")
+      await notice.run("Could not fork the conversation.") { () throws(RemoteError) in
+        let copy = try await store.fork(at: prompt)
+        notice.clear()
+        // The person can be on another page by now.
+        guard navigator.path(mode).wrappedValue.last == .conversation(id) else { return }
+        navigator.open(.conversation(copy), in: mode)
+      }
+    }
+  }
+
+  private func compact() {
+    if let off = rules.compact { return notice.say(off) }
+    Task { await notice.run { () throws(RemoteError) in try await store.compact() } }
+  }
+
+  private func recap() {
+    if let off = rules.recap { return notice.say(off) }
+    Task { await notice.run("Could not write a recap.") { () throws(RemoteError) in try await store.recap() } }
+  }
+
+  private func run(_ command: Slash.AppCommand) {
+    switch command {
+    case .compact: compact()
+    case .context: sheet = .context
+    case .fork: fork()
+    case .recap: recap()
+    case .plan: navigator.draft(id).plan = true
+    case .rewind:
+      let entries = store.state.entries
+      guard let last = HistoryRules.prompt(of: entries.count - 1, in: entries) else {
+        return notice.say("Nothing to rewind yet.")
+      }
+      rewind(to: last)
+    }
+  }
+
+  private func endTurn(_ action: Outcome.Action) {
+    let text: String
+    switch action {
+    case .pickModel: return isModelOpen = true
+    case .goOn: text = "continue"
+    case .sendAgain:
+      guard case .user(let message) = store.state.entries.last(where: \.startsTurn)?.body else { return }
+      text = message.text
+    }
+    Task {
+      await notice.run { () throws(RemoteError) in
+        try await store.send(text, plan: mode == .work ? store.state.isPlanning : nil)
+      }
+    }
   }
 
   @ViewBuilder private var content: some View {
@@ -69,7 +185,7 @@ struct ConversationView: View {
         gone == .deleted ? "This conversation was deleted." : "This conversation does not exist.",
         systemImage: "bubble.left.and.exclamationmark.bubble.right")
     } else if store.state.isLoaded {
-      TranscriptView(session: session, context: context)
+      TranscriptView(session: session, context: context) { navigator.open(.conversation($0), in: mode) }
         // Outside the bar: the blur of a bar grows with the text that scrolls inside a card.
         .safeAreaInset(edge: .bottom, spacing: 0) {
           AskStack(session: session, store: store, room: room)
@@ -77,10 +193,12 @@ struct ConversationView: View {
             .readableWidth()
         }
         .safeAreaBar(edge: .bottom, spacing: 0) {
-          ConversationBar(session: session, store: store, draft: navigator.draft(id))
+          ConversationBar(
+            session: session, store: store, draft: navigator.draft(id), notice: notice, isModelOpen: $isModelOpen,
+            openActivity: { sheet = .activity }, run: run)
         }
         #if DEBUG
-          .onAppear { if let index = Demo.openTool { openTool = OpenTool(id: index) } }
+          .onAppear { openDemo() }
         #endif
     } else {
       VStack(alignment: .leading, spacing: 16) {
@@ -116,10 +234,36 @@ struct ConversationView: View {
     return session.state.modelName(conversation.modelId)
   }
 
+  /// How many things run now.
+  private var activity: some View {
+    let state = store.state
+    let count = state.running.count
+    return Button {
+      sheet = .activity
+    } label: {
+      Image(systemName: "waveform.path.ecg")
+        .overlay(alignment: .topTrailing) {
+          if count > 0 {
+            Text("\(count)").font(.ui(.caption2, .medium)).monospacedDigit().foregroundStyle(Theme.background)
+              .padding(.horizontal, 4).frame(minWidth: 16, minHeight: 16)
+              .background(Theme.accentStrong, in: .capsule).fixedSize().offset(x: 9, y: -8)
+          }
+        }
+    }
+    .accessibilityLabel("Activity")
+    .accessibilityValue(count > 0 ? "\(count) running" : "")
+  }
+
   private var menu: some View {
     Menu("More", systemImage: "ellipsis") {
       if let answer = lastAnswer {
         Button("Copy last answer", systemImage: "square.on.square") { UIPasteboard.general.string = answer }
+      }
+      Section {
+        item("Compact now", "rectangle.compress.vertical", "Summarize older messages", rules.compact, compact)
+        item("Recap", "text.redaction", "Where things stand, in a few lines", rules.recap, recap)
+        item("Fork", "arrow.triangle.branch", "Copy this conversation", rules.fork) { fork() }
+        Button("Context", systemImage: "chart.bar") { sheet = .context }
       }
       if let conversation {
         Button("Rename", systemImage: "pencil") { edit.rename(conversation) }
@@ -127,6 +271,36 @@ struct ConversationView: View {
       }
     }
   }
+
+  /// A menu row that says why it is off.
+  private func item(
+    _ title: String, _ icon: String, _ about: String, _ off: String?, _ action: @escaping () -> Void
+  ) -> some View {
+    Button(action: action) {
+      Label(title, systemImage: icon)
+      Text(off ?? about)
+    }
+    .disabled(off != nil)
+  }
+
+  #if DEBUG
+    private func openDemo() {
+      if let index = Demo.openTool { sheet = .tool(index) }
+      switch Demo.screen {
+      case "work-activity": sheet = .activity
+      case "work-agent": sheet = .agent("c2")
+      case "chat-context", "work-context": sheet = .context
+      case "chat-rewind", "work-rewind": sheet = .rewind(0)
+      case "work-slash": navigator.draft(id).text = "/"
+      case "chat-attach":
+        navigator.draft(id).attachments = [
+          Attachment(.text(name: "lighthouse.md", text: String(repeating: "The lamp turned. ", count: 120))),
+          Attachment(.folder(name: "drafts", path: "/Users/mia/Documents/drafts")),
+        ]
+      default: break
+      }
+    }
+  #endif
 
   private var lastAnswer: String? {
     let start = store.state.entries.lastIndex(where: \.startsTurn) ?? 0

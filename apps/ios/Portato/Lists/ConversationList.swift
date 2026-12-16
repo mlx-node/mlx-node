@@ -24,7 +24,8 @@ struct ConversationList: View {
         .linkBanner(session)
         .navigationDestination(for: Route.self) { route in
           switch route {
-          case .conversation(let id): ConversationView(session: session, id: id, mode: mode)
+          // A copy opens in the place of its original. Without the id it would keep the state of the original.
+          case .conversation(let id): ConversationView(session: session, id: id, mode: mode).id(id)
           case .new(let mode): NewConversationView(session: session, mode: mode)
           }
         }

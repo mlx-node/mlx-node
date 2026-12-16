@@ -7,8 +7,7 @@ struct PendingText: Equatable {
   var progress: Double?
 
   init?(_ state: ThreadState, host: HostState?) {
-    guard let turn = state.turn, state.interactions.isEmpty else { return nil }
-    if turn.phase == .cancelling {
+    if state.turn?.phase == .cancelling, state.interactions.isEmpty {
       self.init(text: "Stopping…")
       return
     }
@@ -16,6 +15,11 @@ struct PendingText: Equatable {
       self.init(text: "Compacting the conversation")
       return
     }
+    if state.recapping != nil {
+      self.init(text: "Writing a recap…")
+      return
+    }
+    guard let turn = state.turn, state.interactions.isEmpty else { return nil }
     if let retry = state.retry, retry.isOpen {
       self.init(text: retry.liveWords)
       return

@@ -6,9 +6,13 @@ struct ConversationBar: View {
   let session: HostSession
   let store: ThreadStore
   let draft: Draft
-  @State private var problem: String?
-  @State private var isModelOpen = false
+  let notice: Notice
+  @Binding var isModelOpen: Bool
+  let openActivity: () -> Void
+  /// Runs one of the app's own commands.
+  let run: (Slash.AppCommand) -> Void
   @State private var isModeOpen = false
+  @State private var queued: QueuedMessage?
   @State private var failures = 0
 
   private var state: ThreadState { store.state }
@@ -24,22 +28,26 @@ struct ConversationBar: View {
       }
     }
   }
-  private var isPlanning: Bool {
-    for entry in state.entries.reversed() { if case .planMode(let isOn) = entry.body { return isOn } }
-    return false
-  }
+  /// An answer or a compaction runs: a message waits for its end.
+  private var isBusy: Bool { state.isBusy || state.isCompacting }
+  private var isPlanning: Bool { state.isPlanning }
 
   private var blocked: String? {
     if !session.link.isOnline { return "\(session.host.name) is not connected." }
-    if state.isBusy, state.queue.items.count >= QueueState.max { return "5 messages wait. Remove one to queue more." }
+    if isBusy, state.queue.items.count >= QueueState.max { return "5 messages wait. Remove one to queue more." }
     return nil
   }
 
   var body: some View {
     VStack(spacing: 8) {
-      if !state.queue.items.isEmpty { QueueRows(store: store, queue: state.queue) { problem = $0 } }
-      if let problem { ProblemLine(text: problem).padding(.horizontal, 12) }
-      if state.isBusy, blocked != nil, session.link.isOnline, !draft.isEmpty, let blocked {
+      if let goal = state.goal { GoalStrip(goal: goal, store: store, notice: notice, open: openActivity) }
+      if !state.queue.items.isEmpty {
+        QueueRows(
+          store: store, queue: state.queue, mode: mode, isAnswering: state.turn?.phase == .running, notice: notice
+        ) { queued = $0 }
+      }
+      NoticeRow(notice: notice)
+      if isBusy, blocked != nil, session.link.isOnline, !draft.isEmpty, let blocked {
         ProblemLine(text: blocked, tone: .warning).padding(.horizontal, 12)
       }
       composer
@@ -47,7 +55,8 @@ struct ConversationBar: View {
     .padding(.horizontal, 12)
     .padding(.vertical, 8)
     .readableWidth()
-    .motion(Motion.smooth, value: problem)
+    .motion(Motion.smooth, value: notice.line)
+    .motion(Motion.smooth, value: state.goal == nil)
     .motion(Motion.smooth, value: state.queue.items.map(\.id))
     .sensoryFeedback(.error, trigger: failures)
     .sheet(isPresented: $isModelOpen) {
@@ -56,13 +65,16 @@ struct ConversationBar: View {
         pickModel: { id in await result { () throws(RemoteError) in try await store.setModel(id) } },
         pickThinking: { level in await result { () throws(RemoteError) in try await store.setThinking(level) } })
     }
+    .sheet(item: $queued) { item in
+      QueueEdit(store: store, item: item, giveBack: { draft.giveBack($0) }, notice: notice)
+    }
     .sheet(isPresented: $isModeOpen) {
       if let conversation = state.conversation {
         let temp = session.state?.tempFolder(for: conversation.cwd)
         PermissionSheet(
           current: conversation.permissionMode, folderName: conversation.folderName, hostName: session.host.name,
           temp: temp, startMode: session.state?.permissionDefault ?? .ask, hasHooks: conversation.userHooks,
-          open: state.interactions
+          open: state.interactions, rules: (store, conversation.neverRules)
         ) { mode in
           await result { () throws(RemoteError) in try await store.setPermissionMode(mode, temp: temp) }
         }
@@ -70,7 +82,7 @@ struct ConversationBar: View {
     }
     #if DEBUG
       .onAppear {
-        isModelOpen = Demo.screen == "work-model"
+        if Demo.screen == "work-model" { isModelOpen = true }
         isModeOpen = Demo.screen == "work-mode"
       }
     #endif
@@ -78,9 +90,10 @@ struct ConversationBar: View {
 
   private var composer: some View {
     Composer(
-      placeholder: placeholder, mode: mode, draft: draft, takesImages: model?.takesImages ?? false,
-      isPlanning: isPlanning, isBusy: state.isBusy, isStopping: state.turn?.phase == .cancelling, isDimmed: isWaiting,
-      blocked: blocked, send: send, stop: stop
+      session: session, placeholder: placeholder, mode: mode, draft: draft, takesImages: model?.takesImages ?? false,
+      isPlanning: isPlanning, isBusy: isBusy, isStopping: state.turn?.phase == .cancelling, isDimmed: isWaiting,
+      blocked: blocked, appCommands: Slash.AppCommand.allCases.filter { $0 != .plan || mode == .work },
+      agentCommands: state.commands, run: run, send: send, stop: stop
     ) {
       ModelPill(
         name: session.state.modelName(state.conversation?.modelId), modelId: state.conversation?.modelId,
@@ -111,19 +124,33 @@ struct ConversationBar: View {
   }
 
   private func stop() async {
-    problem = await result { () throws(RemoteError) in try await store.stop() }
-    if problem != nil { failures += 1 }
+    if !(await notice.run { () throws(RemoteError) in try await store.stop() }) { failures += 1 }
   }
 
   private func send(_ kind: SendKind) async {
-    let sent = draft.take()
-    problem = await result { () throws(RemoteError) in
+    let names = state.commands?.map(\.name)
+    var sent = draft.take()
+    switch Slash.read(sent.text, mode: mode, names: names) {
+    case .text, .agent: break
+    case .refused:
+      failures += 1
+      draft.giveBack(sent)
+      return notice.say("No such command here.", .warning)
+    case .app(.plan, let rest):
+      sent = Draft.Sent(text: rest, attachments: sent.attachments, plan: true)
+      if rest.isEmpty { return draft.giveBack(sent) }
+    case .app(let command, _):
+      draft.giveBack(Draft.Sent(text: "", attachments: sent.attachments, plan: sent.plan))
+      return run(command)
+    }
+    notice.clear()
+    let isSent = await notice.run { () throws(RemoteError) in
       try await store.send(
-        sent.text, images: sent.images, whenBusy: kind == .now ? .now : kind == .queue ? .queue : nil,
+        sent.text, attachments: sent.attachments, whenBusy: kind == .now ? .now : kind == .queue ? .queue : nil,
         // The host reads a message without the flag as "plan mode off".
         plan: mode == .work ? sent.plan ?? isPlanning : nil)
     }
-    guard problem != nil else { return }
+    guard !isSent else { return }
     failures += 1
     draft.giveBack(sent)
   }

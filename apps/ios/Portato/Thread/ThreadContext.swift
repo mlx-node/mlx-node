@@ -4,13 +4,26 @@ import SwiftUI
 /// What the rows of one open conversation share. It is not observed, so a token redraws only its own row.
 final class ThreadContext {
   let store: ThreadStore
+  /// The child session of an agent whose own transcript this is; nil for the conversation.
+  let agent: String?
   let markdown = MarkdownCache()
+  let notice = Notice()
   var openTool: (Int) -> Void = { _ in }
+  var openAgent: (String) -> Void = { _ in }
   var selectText: (String) -> Void = { _ in }
+  var rewind: (Int) -> Void = { _ in }
+  var fork: (Int) -> Void = { _ in }
+  var endTurn: (Outcome.Action) -> Void = { _ in }
   /// Rows at or after this entry came while the conversation was on screen.
   private var firstNew: Int?
 
-  init(store: ThreadStore) { self.store = store }
+  init(store: ThreadStore, agent: String? = nil) {
+    self.store = store
+    self.agent = agent
+  }
+
+  var entries: [TranscriptEntry] { agent.map { store.feeds[$0]?.entries ?? [] } ?? store.state.entries }
+  var isBusy: Bool { agent.map { store.feeds[$0]?.phase == .live } ?? store.state.isBusy }
 
   func loaded(_ count: Int) { if firstNew == nil { firstNew = count } }
 
@@ -69,18 +82,19 @@ struct TranscriptRowView: View, Equatable {
 
   @ViewBuilder private var content: some View {
     switch row.kind {
-    case .user(let message): UserRow(message: message, context: context)
+    case .user(let message): UserRow(message: message, index: row.id.index, context: context)
     case .assistant(let text):
-      AssistantRow(text: text, blocks: context.markdown.blocks(row.id.index, text, isStreaming: row.isLive)) {
-        context.selectText($0)
-      }
+      AssistantRow(
+        text: text, blocks: context.markdown.blocks(row.id.index, text, isStreaming: row.isLive), index: row.id.index,
+        context: context)
     case .thinking(let text, let seconds): ThinkingRow(text: text, seconds: seconds, isLive: row.isLive)
-    case .tools(let tools): ToolCard(tools: tools, isOver: row.isOver, folder: folder, open: context.openTool)
+    case .tools(let tools): ToolCard(tools: tools, isOver: row.isOver, folder: folder) { context.openTool($0) }
     case .plan(let steps, let isNewest): PlanStepsCard(steps: steps, isNewest: isNewest, isOver: row.isOver)
-    case .subagent(let agent): SubagentCard(agent: agent, isOver: row.isOver)
+    case .subagent(let agent): SubagentCard(agent: agent, isOver: row.isOver) { context.openAgent(agent.id) }
     case .workflow(let run): WorkflowCard(run: run, context: context, index: row.id.index)
     case .quiet(let text): QuietRow(text: text)
-    case .outcome(let outcome): OutcomeRow(outcome: outcome)
+    case .outcome(let outcome): OutcomeRow(outcome: outcome) { context.endTurn($0) }
+    case .mail(let mail): MailCard(mail: mail, context: context)
     }
   }
 }

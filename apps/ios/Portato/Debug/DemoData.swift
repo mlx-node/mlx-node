@@ -15,6 +15,14 @@
     var marks: [JSON] = []
     var queue: [JSON] = []
     var isBusy = false
+    var isHot = false
+    var neverRules = 0
+    var fork: JSON = nil
+    var live: JSON = [:]
+    var runs: [JSON] = []
+    var commands: JSON = nil
+    var lastEnd: JSON = nil
+    var mail: [String: JSON] = [:]
     var seq = 1
 
     init(id: String, isWork: Bool, title: String) {
@@ -28,7 +36,8 @@
         "id": .string(id), "mode": isWork ? "work" : "chat", "title": .string(title),
         "cwd": isWork ? "/Users/mia/Code/garden-app" : nil, "modelId": .string(model),
         "createdAt": DemoData.time(900), "updatedAt": DemoData.time(20), "permissionMode": .string(mode),
-        "thinking": .string(thinking), "userHooks": true, "turns": 2,
+        "thinking": .string(thinking), "userHooks": true, "turns": 2, "hot": .bool(isHot),
+        "neverRules": .number(Double(neverRules)), "forkOf": fork,
       ]
     }
 
@@ -37,7 +46,8 @@
         "type": "sync", "seq": .number(Double(seq)), "conversation": conversation, "entries": .array(entries),
         "turns": [],
         "turn": isBusy ? ["turnId": "t", "phase": "running", "startedAt": DemoData.time(12)] : nil,
-        "interactions": .array(interactions), "permissionMarks": .array(marks), "notices": [], "runs": [],
+        "interactions": .array(interactions), "permissionMarks": .array(marks), "notices": [], "runs": .array(runs),
+        "live": live, "commands": commands, "lastEnd": lastEnd, "contextUsed": 96_400,
         "queue": ["items": .array(queue), "count": .number(Double(queue.count))],
       ]
     }
@@ -90,7 +100,7 @@
           ],
           "models": models, "defaultModelId": "Qwen3.8-27B-Q8", "agent": ["binary": "ok"],
           "active": .array(active), "unlisted": [], "permissionDefault": "ask", "scratchRoot": "~/Portato",
-          "tempRoot": "/tmp", "tempTop": "/private/tmp",
+          "tempRoot": "/tmp", "tempTop": "/private/tmp", "gmail": gmail, "providers": providers,
         ],
       ]
     }
@@ -110,6 +120,7 @@
           ("chat-table", "Compare three small cameras", 25, nil),
           ("chat-stream", "How does a heat pump work?", 1_900, nil),
           ("chat-photo", "What plant is this?", 12_000, nil),
+          ("chat-mail", "Answer the landlord", 14_000, nil),
           ("chat-a", "", 93_000, nil),
           ("chat-b", "A week of easy dinners", 260_000, nil),
           ("chat-c", "Explain compound interest", 2_500_000, nil),

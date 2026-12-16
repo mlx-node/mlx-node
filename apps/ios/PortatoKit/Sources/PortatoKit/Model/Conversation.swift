@@ -27,6 +27,17 @@ public struct Conversation: Sendable, Equatable, Identifiable {
   public var userHooks: Bool
   public var thinking: ThinkingLevel?
   public var turns: Int
+  /// The agent has the conversation loaded.
+  public var isHot: Bool
+  public var forkOf: Fork?
+  /// Never-allow rules of its Work folder.
+  public var neverRules: Int
+
+  public struct Fork: Sendable, Equatable {
+    public var id: String
+    /// Nil when that conversation is gone.
+    public var title: String?
+  }
 
   public init?(_ json: JSON) {
     guard let id = json.id.string else { return nil }
@@ -43,6 +54,9 @@ public struct Conversation: Sendable, Equatable, Identifiable {
     userHooks = json.userHooks.bool ?? false
     thinking = json.thinking.string.flatMap(ThinkingLevel.init)
     turns = json.turns.int ?? 0
+    isHot = json.hot.bool ?? false
+    forkOf = json.forkOf.id.string.map { Fork(id: $0, title: json.forkOf.title.string) }
+    neverRules = json.neverRules.int ?? 0
   }
 
   /// The last part of the Work folder's path; nil without a folder.
@@ -94,6 +108,14 @@ public struct TurnEnd: Sendable, Equatable {
   public var unsent: Bool
   /// The text of a prompt that a hook blocked.
   public var blocked: String?
+  /// The agent moved to another model during the turn.
+  public var model: ModelSwitch?
+
+  public struct ModelSwitch: Sendable, Equatable {
+    public var previous: String?
+    public var next: String?
+    public var reason: String
+  }
 
   public init(_ json: JSON) {
     turnId = json.turnId.string
@@ -101,6 +123,10 @@ public struct TurnEnd: Sendable, Equatable {
     failure = ChatFailure(json.failure)
     unsent = json.unsent.bool ?? false
     blocked = json.blocked.string
+    if !json.model.isNull {
+      model = ModelSwitch(
+        previous: json.model.previous.string, next: json.model.next.string, reason: json.model.reason.string ?? "")
+    }
   }
 }
 
@@ -109,6 +135,10 @@ public struct QueuedMessage: Sendable, Equatable, Identifiable {
   public var text: String
   public var files: [UserAttachment]
   public var queuedAt: Date
+  /// Work: the message asks for plan mode.
+  public var plan: Bool
+  /// A person edits the row: the queue sends nothing meanwhile.
+  public var isEditing: Bool
 
   public init?(_ json: JSON) {
     guard let id = json.id.string else { return nil }
@@ -116,6 +146,8 @@ public struct QueuedMessage: Sendable, Equatable, Identifiable {
     text = json.text.string ?? ""
     files = json.files.array.compactMap(UserAttachment.init)
     queuedAt = json.queuedAt.date ?? .now
+    plan = json.plan.bool ?? false
+    isEditing = json.editing.bool ?? false
   }
 }
 
@@ -165,7 +197,12 @@ public struct WorkflowRun: Sendable, Equatable, Identifiable {
   public var name: String
   public var status: String
   public var live: Bool
+  /// It waits for the person or for the main agent.
   public var waiting: Bool
+  public var isStopping: Bool
+  /// Its end starts an answer of the main agent soon.
+  public var isWakeDue: Bool
+  public var canStop: Bool { !isStopping && (live || (waiting && status != "budget_limited")) }
 
   public init?(_ json: JSON) {
     guard let id = json.runId.string else { return nil }
@@ -174,6 +211,8 @@ public struct WorkflowRun: Sendable, Equatable, Identifiable {
     status = json.status.string ?? ""
     live = json.live.bool ?? false
     waiting = json.waiting.bool ?? false
+    isStopping = json.stopping.bool ?? false
+    isWakeDue = json.wakeDue.bool ?? false
   }
 }
 

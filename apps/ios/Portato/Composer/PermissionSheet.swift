@@ -53,6 +53,8 @@ struct PermissionSheet: View {
   var isNew = false
   /// The open requests. A permission or plan card keeps Auto off until it has an answer.
   var open: [Interaction] = []
+  /// The conversation whose folder has never-allow rules, and their number.
+  var rules: (store: ThreadStore, count: Int)?
   /// Gives the sentence of a failure, or nil.
   let pick: (PermissionMode) async -> String?
   @Environment(\.dismiss) private var dismiss
@@ -115,6 +117,23 @@ struct PermissionSheet: View {
         }
       }
       .card()
+      if let rules, rules.count > 0 {
+        NavigationLink {
+          NeverRulesList(store: rules.store, folder: folder)
+        } label: {
+          HStack(spacing: 12) {
+            Image(systemName: "nosign").iconColumn(24).foregroundStyle(Theme.secondary)
+            Text("Never allowed · \(rules.count)")
+            Spacer(minLength: 0)
+            Image(systemName: "chevron.right").font(.ui(.footnote)).foregroundStyle(Theme.tertiary)
+          }
+          .padding(.horizontal, 14)
+          .frame(minHeight: 48)
+          .contentShape(.rect)
+        }
+        .buttonStyle(.plain)
+        .card()
+      }
       Text(isNew ? startMode.newNote : startMode.startNote).font(.ui(.footnote)).foregroundStyle(Theme.secondary)
     }
   }

@@ -46,6 +46,35 @@ import Testing
     #expect(HostState(json).tempFolder(for: folder) == result)
   }
 
+  /// `handleGmailDraftSend` in `packages/dashboard/src/api/handlers/gmail.ts` takes these fields only.
+  @Test func mailFields() throws {
+    var draft = MailDraft(
+      account: "mia@example.com", to: "weber@example.com", cc: "", subject: "Re: Heating", body: "Hello,\nTuesday.",
+      threadId: nil)
+    #expect(
+      draft.json
+        == (try JSON(
+          text: #"{"account":"mia@example.com","to":"weber@example.com","subject":"Re: Heating","body":"Hello,\nTuesday."}"#)))
+    draft.cc = "ben@example.com"
+    draft.threadId = "18f"
+    #expect(draft.json.cc.string == "ben@example.com" && draft.json.threadId.string == "18f")
+  }
+
+  /// The host refuses these without a reason that helps.
+  @Test func attachmentsOfOneMessage() {
+    typealias Attachment = PortatoKit.Attachment
+    let page = Data([1])
+    func pdf(_ pages: Int) -> Attachment { Attachment(.pdf(name: "a.pdf", pages: Array(repeating: page, count: pages))) }
+    let text = Attachment(.text(name: "a.txt", text: String(repeating: "x", count: 19_000)))
+    let folder = Attachment(.folder(name: "a", path: "/a"))
+    #expect(Attachment.problem([pdf(10), pdf(10), text, folder], text: "Hi") == nil)
+    #expect(Attachment.problem([pdf(11), pdf(10)], text: "Hi")?.contains("21 pages") == true)
+    #expect(Attachment.problem([folder, folder], text: "Hi")?.contains("twice") == true)
+    let long = String(repeating: "x", count: 20_000)
+    #expect(Attachment.problem([text, text, text, text], text: long) != nil)
+    #expect(Attachment.problem([], text: String(repeating: "x", count: 100_000)) == nil)
+  }
+
   @Test func paths() {
     var parts = URLComponents()
     parts.path = "/api/chat/folders"

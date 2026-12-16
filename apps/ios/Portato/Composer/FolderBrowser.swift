@@ -5,6 +5,8 @@ import SwiftUI
 struct FolderBrowser: View {
   let session: HostSession
   let start: String?
+  /// The folder goes with a message; it is not the work folder.
+  var isAttaching = false
   let choose: (String) -> Void
   @Environment(\.dismiss) private var dismiss
   @State private var listing: FolderListing?
@@ -26,14 +28,14 @@ struct FolderBrowser: View {
       .safeAreaInset(edge: .bottom) {
         VStack(spacing: 8) {
           if let problem { ProblemLine(text: problem) }
-          Button("Choose this folder") {
+          Button(isAttaching ? "Attach this folder" : "Choose this folder") {
             if let listing { choose(listing.path) }
             dismiss()
           }
           .buttonStyle(.portato())
           .disabled(listing == nil || loading != nil || listing?.path == listing?.home)
           if listing?.path == listing?.home, listing != nil {
-            Text("Your home folder cannot be a work folder. Choose a folder inside it.")
+            Text("Your home folder cannot be \(isAttaching ? "attached" : "a work folder"). Choose a folder inside it.")
               .font(.ui(.footnote)).foregroundStyle(Theme.secondary)
           }
         }

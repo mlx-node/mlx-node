@@ -11,8 +11,13 @@ private final class FakeChannel: HostChannel {
   private let host: AsyncStream<JSON>
   let hostEvents: AsyncStream<JSON>.Continuation
 
-  init(_ answers: [String: JSON]) {
+  private let sync: JSON?
+  let isOffline = Mutex(false)
+
+  /// `sync` is the first event of each conversation.
+  init(_ answers: [String: JSON], sync: JSON? = nil) {
     self.answers = answers
+    self.sync = sync
     (host, hostEvents) = AsyncStream<JSON>.makeStream()
   }
 
@@ -24,11 +29,15 @@ private final class FakeChannel: HostChannel {
   func stop() async {}
   func wake() async {}
   func call(_ method: String, _ path: String, _ body: JSON?) async throws(RemoteError) -> JSON {
+    if isOffline.withLock({ $0 }) { throw .disconnected }
     sent.withLock { $0.append((path, body)) }
     for (suffix, answer) in answers where path.hasSuffix(suffix) { return answer }
     throw .refused(message: "No such route.", code: "E_NOT_FOUND", reason: nil, status: 404)
   }
-  func stream(_ topic: StreamTopic) async -> AsyncStream<JSON> { topic == .host ? host : AsyncStream { $0.finish() } }
+  func stream(_ topic: StreamTopic) async -> AsyncStream<JSON> {
+    guard topic != .host else { return host }
+    return AsyncStream { events in if let sync { events.yield(sync) } else { events.finish() } }
+  }
 }
 
 @MainActor @Suite struct HostSessionTests {
@@ -89,5 +98,58 @@ private final class FakeChannel: HostChannel {
       NewConversation(place: .folder("/a"), text: "Go", permissionMode: .ask, temp: "/tmp"), start: .bypass)
     #expect(calls[0].body == ["mode": "ask", "up": false])
     #expect(calls[1].body?.shownMode == "ask")
+  }
+
+  /// The host keeps what became of an email with the original, so the copy must ask there too.
+  @Test func aCopyKnowsTheEmailsOfItsOriginal() async throws {
+    let channel = FakeChannel(
+      [
+        "/first/drafts": ["drafts": ["a": ["state": "sent", "at": 1], "b": ["state": "unknown", "at": 1]]],
+        "/copy/drafts": ["drafts": ["c": ["state": "discarded", "at": 1]]],
+        "/not-sent": [:],
+      ],
+      sync: [
+        "type": "sync", "seq": 0, "entries": [],
+        "conversation": ["id": "copy", "mode": "chat", "forkOf": ["id": "first", "title": "First"]],
+      ])
+    let session = HostSession(host: Self.host, channel: channel)
+    let thread = session.thread("copy")
+    let following = Task { await thread.follow() }
+    for _ in 0..<2_000 where !thread.state.isLoaded { try await Task.sleep(for: .milliseconds(1)) }
+    #expect(await thread.refreshMail())
+    #expect(thread.mail?.mapValues(\.state) == ["a": .sent, "b": .unknown, "c": .discarded])
+    try await thread.markMailNotSent("b")
+    #expect(channel.calls.last?.path == "/api/gmail/conversations/first/drafts/b/not-sent")
+    #expect(thread.mail?["b"] == nil)
+    following.cancel()
+  }
+
+  /// The host drops the hold of an edit when the phone sleeps.
+  @Test func anOpenEditHoldsTheQueueAgain() async throws {
+    let channel = FakeChannel(
+      ["/queue/q1": [:]],
+      sync: [
+        "type": "sync", "seq": 0, "entries": [], "conversation": ["id": "c", "mode": "work"],
+        "queue": ["items": [["id": "q1", "text": "Go", "files": [], "queuedAt": 1, "editing": false]], "count": 1],
+      ])
+    let thread = HostSession(host: Self.host, channel: channel).thread("c")
+    try await thread.startEdit("q1")
+    let following = Task { await thread.follow() }
+    for _ in 0..<2_000 where channel.calls.count < 2 { try await Task.sleep(for: .milliseconds(1)) }
+    #expect(channel.calls.map(\.body) == [["editing": true], ["editing": true]])
+    following.cancel()
+  }
+
+  @Test func anEditThatEndsOfflineReleasesTheQueueLater() async throws {
+    let channel = FakeChannel(["/queue/q1": [:]])
+    let thread = HostSession(host: Self.host, channel: channel).thread("c")
+    try await thread.startEdit("q1")
+    channel.isOffline.withLock { $0 = true }
+    await thread.endEdit("q1")
+    await thread.releaseEdits()
+    channel.isOffline.withLock { $0 = false }
+    await thread.releaseEdits()
+    await thread.releaseEdits()
+    #expect(channel.calls.map(\.body) == [["editing": true], ["editing": false]])
   }
 }

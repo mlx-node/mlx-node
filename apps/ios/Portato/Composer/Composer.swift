@@ -6,6 +6,7 @@ enum SendKind { case start, queue, now }
 
 /// The message box. It knows nothing of a conversation: the caller gives the state and takes the message.
 struct Composer<Pills: View>: View {
+  let session: HostSession
   let placeholder: String
   let mode: ChatMode
   @Bindable var draft: Draft
@@ -18,30 +19,69 @@ struct Composer<Pills: View>: View {
   var isDimmed = false
   /// Why a message cannot go now; nil when it can.
   let blocked: String?
+  /// The app's own commands that work here, and the agent's.
+  var appCommands: [Slash.AppCommand] = []
+  var agentCommands: [AgentCommand]?
+  var run: (Slash.AppCommand) -> Void = { _ in }
   let send: (SendKind) async -> Void
   let stop: () async -> Void
   @ViewBuilder let pills: Pills
 
   @State private var picked: [PhotosPickerItem] = []
   @State private var isPicking = false
-  @State private var isReading = false
+  @State private var isImporting = false
+  @State private var isBrowsing = false
+  @State private var isWebOpen = false
   @State private var isSending = false
   @State private var problem: String?
   @State private var sent = 0
   @FocusState private var isFocused: Bool
 
   private var plans: Bool { mode == .work && (draft.plan ?? isPlanning) }
+  private var isReading: Bool { draft.reads > 0 }
   private var showsStop: Bool { isBusy && draft.isEmpty }
-  private var imageProblem: String? {
-    !draft.images.isEmpty && !takesImages
-      ? "This model cannot see images. Remove them or pick another model." : nil
+  private var fileProblem: String? {
+    if !takesImages, let blind = draft.attachments.first(where: \.needsSight) {
+      if case .pdf = blind.body { return "This model cannot read PDF pages. Remove the PDF or pick another model." }
+      return "This model cannot see images. Remove them or pick another model."
+    }
+    return Attachment.problem(draft.attachments, text: draft.text)
   }
 
   var body: some View {
+    VStack(spacing: 8) {
+      if let typed = Slash.typed(draft.text) {
+        SlashList(typed: typed, app: appCommands, agent: agentCommands, mode: mode) { command in
+          draft.text = ""
+          if command == .plan { draft.plan = true } else { run(command) }
+        } insert: { name in
+          draft.text = "/\(name) "
+          isFocused = true
+        }
+        .transition(.opacity)
+      }
+      box
+    }
+    .motion(Motion.smooth, value: Slash.typed(draft.text) == nil)
+    .fileImporter(isPresented: $isImporting, allowedContentTypes: [.item], allowsMultipleSelection: true) { result in
+      guard case .success(let urls) = result else { return problem = "The files could not be read." }
+      add(urls.map { url in { [takesImages] () throws(AttachRefusal) in try await Attachment.read(url, seesImages: takesImages) } })
+    }
+    .sheet(isPresented: $isBrowsing) {
+      FolderBrowser(session: session, start: nil, isAttaching: true, choose: addFolder)
+    }
+    .sheet(isPresented: $isWebOpen) { WebSheet(session: session) }
+  }
+
+  private var prompt: String {
+    !draft.attachments.isEmpty ? "Add a message for these files" : placeholder
+  }
+
+  private var box: some View {
     VStack(alignment: .leading, spacing: 8) {
-      if let text = problem ?? imageProblem { ProblemLine(text: text).padding(.horizontal, 4) }
-      if !draft.images.isEmpty { thumbnails }
-      TextField("", text: $draft.text, prompt: Text(placeholder).foregroundStyle(Theme.tertiary), axis: .vertical)
+      if let text = problem ?? fileProblem { ProblemLine(text: text).padding(.horizontal, 4) }
+      if !draft.attachments.isEmpty || isReading { files }
+      TextField("", text: $draft.text, prompt: Text(prompt).foregroundStyle(Theme.tertiary), axis: .vertical)
         .lineLimit(1...6)
         .focused($isFocused)
         .padding(.horizontal, 6)
@@ -77,28 +117,32 @@ struct Composer<Pills: View>: View {
     }
     .contentShape(.rect(cornerRadius: 24, style: .continuous))
     .motion(Motion.exit, value: isFocused)
-    .motion(Motion.smooth, value: draft.images)
+    .motion(Motion.smooth, value: draft.attachments)
     .motion(Motion.snappy, value: plans)
     .motion(Motion.smooth, value: isDimmed)
     .photosPicker(
       isPresented: $isPicking, selection: $picked,
-      maxSelectionCount: max(1, PreparedImage.maxPerMessage - draft.images.count), matching: .images
+      maxSelectionCount: max(1, Attachment.maxPerMessage - draft.attachments.count), matching: .images
     )
-    .onChange(of: picked) { _, items in read(items) }
+    .onChange(of: picked) { _, items in addPhotos(items) }
     .onChange(of: draft.text) { problem = nil }
     .onChange(of: isDimmed) { _, isDimmed in if isDimmed, draft.isEmpty { isFocused = false } }
     .sensoryFeedback(.impact(weight: .light), trigger: sent)
   }
 
-  // MARK: Pictures
+  // MARK: Files
 
-  private var thumbnails: some View {
+  private var files: some View {
     ScrollView(.horizontal) {
       HStack(spacing: 8) {
-        ForEach(draft.images) { image in
-          Thumbnail(image: image) { draft.images.removeAll { $0.id == image.id } }
+        ForEach(draft.attachments) { item in
+          if case .image(let image) = item.body {
+            Thumbnail(image: image) { remove(item) }
+          } else {
+            AttachmentChip(attachment: item) { remove(item) }
+          }
         }
-        if isReading { ProgressView().frame(width: 64, height: 64) }
+        if isReading { ProgressView().frame(width: 64, height: 64).accessibilityLabel("Reading files") }
       }
       .padding(.top, 6)
       .padding(.trailing, 6)
@@ -106,26 +150,65 @@ struct Composer<Pills: View>: View {
     .scrollIndicators(.hidden)
   }
 
-  private func read(_ items: [PhotosPickerItem]) {
-    guard !items.isEmpty else { return }
-    picked = []
-    isReading = true
+  private func remove(_ item: Attachment) { draft.attachments.removeAll { $0.id == item.id } }
+
+  /// Reads one thing after the other, so that the order stays. Each says by itself why it was not added.
+  private func add(_ sources: [() async throws(AttachRefusal) -> Attachment]) {
+    guard !sources.isEmpty else { return }
+    draft.reads += 1
     problem = nil
     Task {
-      for item in items where draft.images.count < PreparedImage.maxPerMessage {
-        do throws(PreparedImage.Problem) {
-          guard let data = try? await item.loadTransferable(type: Data.self) else { throw .unreadable }
-          draft.images.append(try await PreparedImage.prepare(data))
+      var left = sources.count
+      for source in sources {
+        do throws(AttachRefusal) {
+          let item = try await source()
+          // Two reads can run at the same time, so only the count after the read is true.
+          if isFull { break }
+          draft.attachments.append(item)
         } catch {
-          switch error {
-          case .unreadable: problem = "A picture could not be read."
-          case .tooSmall: problem = "A picture is too small for the model to see."
-          case .tooLarge: problem = "A picture could not be made small enough to attach."
+          problem = error.message
+        }
+        left -= 1
+      }
+      if left > 0 { problem = "Up to 4 files or folders per message. \(left) not added." }
+      draft.reads -= 1
+    }
+  }
+
+  private func addPhotos(_ items: [PhotosPickerItem]) {
+    guard !items.isEmpty else { return }
+    picked = []
+    add(
+      items.map { item in
+        { () throws(AttachRefusal) in
+          guard let data = try? await item.loadTransferable(type: Data.self) else {
+            throw AttachRefusal(message: "A picture could not be read.")
+          }
+          do throws(PreparedImage.Problem) {
+            return Attachment(.image(try await PreparedImage.prepare(data)))
+          } catch {
+            throw AttachRefusal(message: error.sentence("A picture"))
           }
         }
+      })
+  }
+
+  private func addFolder(_ path: String) {
+    let name = PlainText.oneLine(PlainText.lastPart(path))
+    let isThere = draft.attachments.contains { if case .folder(_, path) = $0.body { true } else { false } }
+    guard !isThere else { return problem = "\(name) is already attached." }
+    add([
+      { [session] () throws(AttachRefusal) in
+        do throws(RemoteError) {
+          switch try await session.checkFolder(path) {
+          case .ok(let path, let name): return Attachment(.folder(name: name, path: path))
+          case .refused(let problem): throw RemoteError.refused(message: FolderCheck.sentence(problem, name), code: "", reason: nil, status: 0)
+          }
+        } catch {
+          throw AttachRefusal(message: error.reason == nil ? error.message : "\(name) could not be checked. Try again.")
+        }
       }
-      isReading = false
-    }
+    ])
   }
 
   private var plus: some View {
@@ -134,19 +217,43 @@ struct Composer<Pills: View>: View {
         isPicking = true
       } label: {
         Label("Photos", systemImage: "photo.on.rectangle")
-        if !takesImages {
-          Text("This model cannot see images")
-        } else if draft.images.count >= PreparedImage.maxPerMessage {
-          Text("Up to 4 pictures per message")
-        }
+        if !takesImages { Text("This model cannot see images") } else if isFull { Text("Up to 4 per message") }
       }
-      .disabled(!takesImages || draft.images.count >= PreparedImage.maxPerMessage)
+      .disabled(!takesImages || isFull)
+      Button {
+        isImporting = true
+      } label: {
+        Label("Files", systemImage: "doc")
+        if isFull { Text("Up to 4 per message") } else if !takesImages { Text("Text files only") }
+      }
+      .disabled(isFull)
+      if mode == .work {
+        Button {
+          isBrowsing = true
+        } label: {
+          Label("Folder on \(session.host.name)", systemImage: "folder")
+          if isFull { Text("Up to 4 per message") }
+        }
+        .disabled(isFull || !session.link.isOnline)
+      }
+      Divider()
       if mode == .work {
         Toggle(isOn: Binding(get: { plans }, set: { draft.plan = $0 })) {
           Label("Plan first", systemImage: "list.bullet.clipboard")
           Text("The agent writes a plan and waits for your OK. It changes no files.")
         }
       }
+      if session.link.isOnline {
+        HostToolsMenu(session: session, mode: mode, openWeb: { isWebOpen = true }) { problem = $0 }
+      }
+      Button {
+        draft.text = "/"
+        isFocused = true
+      } label: {
+        Label("Commands", systemImage: "slash.circle")
+        Text("Type / in the message box")
+      }
+      .disabled(draft.hasText)
     } label: {
       Image(systemName: "plus").font(.ui(.body, .medium)).frame(width: 34, height: 34)
         .overlay { Circle().strokeBorder(Theme.border, lineWidth: 1) }
@@ -154,8 +261,12 @@ struct Composer<Pills: View>: View {
     }
     .foregroundStyle(Theme.foreground)
     .frame(minWidth: 36, minHeight: 44)
+    // A file that is read now would land in the next message.
+    .disabled(isSending)
     .accessibilityLabel("Add")
   }
+
+  private var isFull: Bool { draft.attachments.count >= Attachment.maxPerMessage }
 
   // MARK: Send
 
@@ -163,7 +274,7 @@ struct Composer<Pills: View>: View {
     if isBusy, !draft.isEmpty, mode == .work {
       Menu {
         Button("Send now into the answer", systemImage: "arrow.turn.down.right") { submit(.now) }
-          .disabled(!draft.images.isEmpty)
+          .disabled(!draft.attachments.isEmpty || draft.text.hasPrefix("/"))
         Button("Queue", systemImage: "clock") { submit(.queue) }
       } label: {
         sendLabel
@@ -185,7 +296,7 @@ struct Composer<Pills: View>: View {
     }
   }
 
-  private var canSend: Bool { !draft.isEmpty && blocked == nil && imageProblem == nil && !isSending && !isReading }
+  private var canSend: Bool { draft.hasText && blocked == nil && fileProblem == nil && !isSending && !isReading }
 
   private var sendLabel: some View {
     let isOn = showsStop || canSend

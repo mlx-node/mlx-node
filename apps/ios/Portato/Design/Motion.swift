@@ -54,6 +54,7 @@ private struct Shimmer: ViewModifier {
   @Environment(\.accessibilityReduceMotion) private var reduce
   @State private var moved = false
   let isOn: Bool
+  let low: Double
 
   func body(content: Content) -> some View {
     if isOn, !reduce {
@@ -62,8 +63,8 @@ private struct Shimmer: ViewModifier {
           GeometryReader { proxy in
             LinearGradient(
               stops: [
-                .init(color: .black.opacity(0.4), location: 0.34), .init(color: .black, location: 0.5),
-                .init(color: .black.opacity(0.4), location: 0.66),
+                .init(color: .black.opacity(low), location: 0.34), .init(color: .black, location: 0.5),
+                .init(color: .black.opacity(low), location: 0.66),
               ], startPoint: .leading, endPoint: .trailing
             )
             .frame(width: proxy.size.width * 3)
@@ -116,7 +117,7 @@ extension View {
   func motion<V: Equatable>(_ animation: Animation, value: V) -> some View {
     modifier(MotionModifier(animation: animation, value: value))
   }
-  func shimmer(_ isOn: Bool = true) -> some View { modifier(Shimmer(isOn: isOn)) }
+  func shimmer(_ isOn: Bool = true, low: Double = 0.4) -> some View { modifier(Shimmer(isOn: isOn, low: low)) }
   func pulse(_ isOn: Bool) -> some View { modifier(Pulse(isOn: isOn)) }
   func shake(_ count: Int) -> some View { modifier(Shake(count: count)) }
 }

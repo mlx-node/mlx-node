@@ -41,8 +41,11 @@ public struct TranscriptEntry: Sendable, Equatable {
   public var at: Date
   public var endAt: Date?
   public var body: Body
+  /// The host's own number for `at`: with the index it names the entry for Rewind and Fork.
+  public var ts: Double
 
   public init(_ json: JSON) {
+    ts = json.ts.double ?? 0
     at = json.ts.date ?? .distantPast
     endAt = json.endTs.date
     switch json.kind.string {
@@ -87,6 +90,13 @@ public struct UserMessage: Sendable, Equatable {
   public var isNote: Bool
   /// The key of the prompt-pictures route, with each picture's `block`.
   public var picturesRef: String?
+  /// A typed `/workflow pause`, `resume` or `stop`: the run it names.
+  public var runControl: RunControl?
+
+  public struct RunControl: Sendable, Equatable {
+    public var verb: String
+    public var runId: String
+  }
 
   init(_ json: JSON) {
     text = json.text.string ?? ""
@@ -95,6 +105,9 @@ public struct UserMessage: Sendable, Equatable {
     isContinue = json.continued.bool ?? false
     isNote = json.note.bool ?? false
     picturesRef = json.picturesRef.string
+    runControl = json.runControl.runId.string.map {
+      RunControl(verb: json.runControl.verb.string ?? "", runId: $0)
+    }
   }
 }
 
@@ -138,6 +151,27 @@ public struct ToolCall: Sendable, Equatable {
     public var endAt: Date?
     public var killed: Bool
   }
+  public struct Schedule: Sendable, Equatable {
+    public var id: String
+    public var prompt: String
+    /// How it repeats, such as `every 5 minutes`.
+    public var every: String?
+    public var nextAt: Date?
+    public var endAt: Date?
+  }
+  /// What a `workflow` call did, and the run it names.
+  public struct Run: Sendable, Equatable {
+    public enum Kind: String, Sendable { case launch, check, pause, stop, resume }
+    public var id: String?
+    public var kind: Kind
+  }
+  public struct Picture: Sendable, Equatable, Identifiable {
+    /// Its place among the pictures of the call.
+    public var id: Int
+    public var bytes: Int
+    /// The PDF page it shows, from 1.
+    public var page: Int?
+  }
 
   public var id: String
   public var name: String
@@ -156,7 +190,11 @@ public struct ToolCall: Sendable, Equatable {
   public var questions: [Question]
   /// A hook denied the call: its words.
   public var blocked: String?
-  public var pictureCount: Int
+  public var pictures: [Picture]
+  /// How many pages the PDF has that the call read.
+  public var pdfPages: Int?
+  public var schedule: Schedule?
+  public var run: Run?
 
   public var isRunning: Bool { status == "pending" || status == "in_progress" }
   public var isFailed: Bool { status == "failed" || (exitCode ?? 0) != 0 || signal != nil || timedOut }
@@ -174,7 +212,16 @@ public struct ToolCall: Sendable, Equatable {
     signal = json.signal.string
     timedOut = json.timedOut.bool ?? false
     blocked = json.blocked.string
-    pictureCount = json.pictures.array.count
+    pictures = json.pictures.array.compactMap { picture in
+      picture.n.int.map { Picture(id: $0, bytes: picture.bytes.int ?? 0, page: picture.page.int) }
+    }
+    pdfPages = json.pdfPages.int
+    if let id = json.schedule.id.string {
+      schedule = Schedule(
+        id: id, prompt: json.schedule.prompt.string ?? "", every: json.schedule["repeat"].string,
+        nextAt: json.schedule.nextTs.date, endAt: json.schedule.endTs.date)
+    }
+    run = json.run.kind.string.flatMap(Run.Kind.init).map { Run(id: json.run.id.string, kind: $0) }
     if let id = json.task.id.string {
       task = BackgroundTask(
         id: id, isMonitor: json.task.kind.string == "monitor", label: json.task.label.string ?? "",
@@ -223,6 +270,18 @@ public struct Subagent: Sendable, Equatable {
   public var error: String?
   /// The workflow run that started it.
   public var run: String?
+  /// Its context at its end.
+  public var tokens: Int?
+  /// What it used: input plus output.
+  public var tokensUsed: Int?
+  public var turns: Int?
+  public var model: String?
+  /// The attempt that this one follows.
+  public var retryOf: String?
+  /// The helper that this one continues.
+  public var resumedFrom: String?
+  /// Only its end is in the conversation.
+  public var hasNoStart: Bool
 
   init(_ json: JSON) {
     childId = json.childId.string ?? ""
@@ -233,6 +292,13 @@ public struct Subagent: Sendable, Equatable {
     toolCalls = json.toolCalls.int
     error = json.error.string
     run = json.run.string
+    tokens = json.tokens.int
+    tokensUsed = json.tokensUsed.int
+    turns = json.turns.int
+    model = json.model.string
+    retryOf = json.retryOf.string
+    resumedFrom = json.resumedFrom.string
+    hasNoStart = json.noSpawn.bool ?? false
   }
 }
 
@@ -241,8 +307,11 @@ public struct Compaction: Sendable, Equatable {
   public var outcome: Outcome
   public var tokensBefore: Int?
   public var tokensAfter: Int?
+  /// It ran because the conversation moved to another model.
+  public var isModelSwitch: Bool
 
   init(_ json: JSON) {
+    isModelSwitch = json.reason.string == "model-switch"
     outcome = json.outcome.string.flatMap(Outcome.init) ?? .done
     tokensBefore = json.tokensBefore.int
     tokensAfter = json.tokensAfter.int
@@ -250,14 +319,31 @@ public struct Compaction: Sendable, Equatable {
 }
 
 public struct Goal: Sendable, Equatable {
+  public var id: String
   public var objective: String
+  /// `active`, `user_paused`, `back_off_paused`, `no_progress_paused`, `infra_paused`, `blocked`, `budget_limited`,
+  /// `complete`, `cleared`.
   public var status: String
   public var pauseMessage: String?
+  public var tokensUsed: Int
+  public var tokenBudget: Int?
+  public var elapsedMs: Double
+  /// The time of the line that gave `elapsedMs` and `tokensUsed`.
+  public var asOf: Date
+  public var isVerifying: Bool
+  public var isPlanning: Bool
 
   init(_ json: JSON) {
+    id = json.goalId.string ?? ""
     objective = json.objective.string ?? ""
     status = json.status.string ?? ""
     pauseMessage = json.pauseMessage.string
+    tokensUsed = json.tokensUsed.int ?? 0
+    tokenBudget = json.tokenBudget.int
+    elapsedMs = json.elapsedMs.double ?? 0
+    asOf = json.asOf.date ?? json.ts.date ?? .distantPast
+    isVerifying = json.verifying.bool ?? false
+    isPlanning = json.planning.bool ?? false
   }
 }
 
@@ -265,6 +351,15 @@ public struct Workflow: Sendable, Equatable {
   public struct Phase: Sendable, Equatable {
     public var title: String
     public var state: String
+  }
+  public struct Agent: Sendable, Equatable {
+    public var id: String
+    public var label: String
+    public var phase: String?
+    /// The agent's word: `done`, `failed`, `cancelled`, or that it runs.
+    public var state: String
+    public var tokens: Int
+    public var durationMs: Double
   }
   public var runId: String
   public var name: String
@@ -274,6 +369,9 @@ public struct Workflow: Sendable, Equatable {
   public var phases: [Phase]
   public var currentPhase: String?
   public var agentsUsed: Int
+  public var agentBudget: Int?
+  public var agents: [Agent]
+  public var updatedAt: Date
   public var report: String?
   public var pauseMessage: String?
 
@@ -286,6 +384,15 @@ public struct Workflow: Sendable, Equatable {
     phases = json.phases.array.map { Phase(title: $0.title.string ?? "", state: $0.state.string ?? "") }
     currentPhase = json.currentPhase.string
     agentsUsed = json.agentsUsed.int ?? 0
+    agentBudget = json.agentBudget.int
+    agents = json.agents.array.compactMap { agent in
+      agent.agentId.string.map {
+        Agent(
+          id: $0, label: agent.label.string ?? "", phase: agent.phase.string, state: agent.state.string ?? "",
+          tokens: agent.tokens.int ?? 0, durationMs: agent.durationMs.double ?? 0)
+      }
+    }
+    updatedAt = json.updatedTs.date ?? json.ts.date ?? .distantPast
     report = json.report.string
     pauseMessage = json.pauseMessage.string
   }

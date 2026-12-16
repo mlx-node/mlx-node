@@ -3,6 +3,7 @@
 
   nonisolated extension DemoData {
     static func thread(_ id: String) -> DemoThread {
+      if let special = special(id) { return special }
       if id.hasPrefix("chat") { return chat(id) }
       var thread = DemoThread(id: id, isWork: true, title: "Fix the watering reminder")
       thread.entries = id == "work-rows" || id == "work-diff" || id == "work-output" ? rows : shortWork

@@ -8,7 +8,22 @@ public final class ThreadStore: Identifiable {
   public private(set) var state = ThreadState()
 
   @ObservationIgnored private let channel: any HostChannel
+  /// The agents whose views are open, by child session id.
+  public private(set) var feeds: [String: AgentFeed] = [:]
+  /// What became of the emails of this conversation, by tool call id; nil until the first answer.
+  public private(set) var mail: [String: MailRecord]?
+  /// The emails whose record is the one of the original of this copy.
+  @ObservationIgnored private var inheritedMail: Set<String> = []
+  @ObservationIgnored private var showsMail = false
+  /// Queued messages that the person edits now.
+  @ObservationIgnored private var edits: Set<String> = []
+  /// Queued messages whose edit ended without the host's knowledge.
+  @ObservationIgnored private var openEdits: Set<String> = []
   @ObservationIgnored private var pictures: [String: Data] = [:]
+  @ObservationIgnored private var viewers: [String: Int] = [:]
+  @ObservationIgnored private var watches: [String: Task<Void, Never>] = [:]
+  /// Names this app to the host, which keeps the views of one window apart from another's.
+  private static let window = UUID().uuidString.lowercased()
   private var base: String { "/api/chat/conversations/\(id)" }
 
   init(id: String, channel: any HostChannel) {
@@ -22,6 +37,18 @@ public final class ThreadStore: Identifiable {
       for await event in await channel.stream(.conversation(id)) {
         guard let next = await Self.reduce(state, event) else { break }
         state = next
+        switch event.type.string {
+        case "sync":
+          for child in viewers.keys { watch(again: child) }
+          if showsMail { Task { await refreshMail() } }
+          // The host ends an edit when its last client leaves, so a phone that slept must ask for it again.
+          for row in next.queue.items where edits.contains(row.id) && !row.isEditing {
+            Task { try? await startEdit(row.id) }
+          }
+        case "agent-entries" where event.window.string == Self.window:
+          if let child = event.childId.string { feeds[child]?.receive(event) }
+        default: break
+        }
         if next.gone != nil { return }
       }
       if Task.isCancelled { return }
@@ -38,13 +65,13 @@ public final class ThreadStore: Identifiable {
   public enum WhenBusy: String, Sendable { case queue, now }
 
   /// `whenBusy` is for a conversation that answers now: the message waits its turn, or it goes into the answer (Work).
-  public func send(_ text: String, images: [PreparedImage] = [], whenBusy: WhenBusy? = nil, plan: Bool? = nil)
-    async throws(RemoteError)
-  {
+  public func send(
+    _ text: String, attachments: [Attachment] = [], whenBusy: WhenBusy? = nil, plan: Bool? = nil
+  ) async throws(RemoteError) {
     var body: [String: JSON] = ["text": .string(text)]
     if let whenBusy { body["whenBusy"] = .string(whenBusy.rawValue) }
     if let plan { body["plan"] = .bool(plan) }
-    if !images.isEmpty { body["attachments"] = .array(images.map(\.json)) }
+    if !attachments.isEmpty { body["attachments"] = .array(attachments.map(\.json)) }
     _ = try await channel.call("POST", base + "/prompt", .object(body))
   }
 
@@ -74,6 +101,8 @@ public final class ThreadStore: Identifiable {
     _ = try await channel.call("PATCH", base, ["thinking": .string(level.rawValue)])
   }
 
+  // MARK: Queue
+
   public func removeQueued(_ rowId: String) async throws(RemoteError) {
     _ = try await channel.call("DELETE", base + "/queue/\(rowId)", nil)
   }
@@ -81,6 +110,221 @@ public final class ThreadStore: Identifiable {
   /// Lets a held queue go on.
   public func releaseQueue() async throws(RemoteError) {
     _ = try await channel.call("POST", base + "/queue/release", nil)
+  }
+
+  public func clearQueue() async throws(RemoteError) { _ = try await channel.call("DELETE", base + "/queue", nil) }
+
+  /// The queue sends nothing until ``endEdit(_:)`` or a new text.
+  public func startEdit(_ rowId: String) async throws(RemoteError) {
+    openEdits.remove(rowId)
+    edits.insert(rowId)
+    _ = try await channel.call("PATCH", base + "/queue/\(rowId)", ["editing": true])
+  }
+
+  /// Without a link it goes out with the next connection: another client can keep the host's hold alive until then.
+  public func endEdit(_ rowId: String) async {
+    edits.remove(rowId)
+    do throws(RemoteError) {
+      _ = try await channel.call("PATCH", base + "/queue/\(rowId)", ["editing": false])
+    } catch {
+      if case .refused = error { return }
+      openEdits.insert(rowId)
+    }
+  }
+
+  /// Sends the ends of edits that the host did not get.
+  func releaseEdits() async {
+    let rows = openEdits
+    openEdits = []
+    for row in rows { await endEdit(row) }
+  }
+
+  /// New text for a row. It also ends the edit.
+  public func setQueued(_ rowId: String, text: String) async throws(RemoteError) {
+    _ = try await channel.call("PATCH", base + "/queue/\(rowId)", ["text": .string(text)])
+    edits.remove(rowId)
+  }
+
+  /// Work: puts a queued message into the answer that runs.
+  public func sendQueuedNow(_ rowId: String) async throws(RemoteError) {
+    _ = try await channel.call("POST", base + "/queue/\(rowId)/send", ["how": "now"])
+  }
+
+  // MARK: History
+
+  /// ``ThreadState/historyEnd`` says how it ended. ``stop()`` stops it.
+  public func compact() async throws(RemoteError) { _ = try await channel.call("POST", base + "/compact", nil) }
+
+  public func recap() async throws(RemoteError) { _ = try await channel.call("POST", base + "/recap", nil) }
+
+  public func contextUse() async throws(RemoteError) -> ContextUse {
+    ContextUse(try await channel.call("GET", base + "/context", nil))
+  }
+
+  /// A copy of the conversation. With `entry` it ends with the answer to that message. The result is its id.
+  public func fork(at entry: Int? = nil) async throws(RemoteError) -> String {
+    let answer = try await channel.call("POST", base + "/fork", entry.flatMap(place) ?? [:])
+    guard let id = answer.id.string else { throw .unknownOutcome }
+    return id
+  }
+
+  /// What a rewind to the message at `entry` removes and puts back. `ts` is the time of that message: the host refuses
+  /// when another message is there now.
+  public func planRewind(to entry: Int, ts: Double) async throws(RemoteError) -> RewindPlan {
+    let body: JSON = ["entry": .number(Double(entry)), "ts": .number(ts)]
+    guard let plan = RewindPlan(try await channel.call("POST", base + "/rewind/plan", body)) else {
+      throw .unknownOutcome
+    }
+    return plan
+  }
+
+  /// ``ThreadState/rewindEnd`` says how it ended.
+  public func rewind(_ plan: RewindPlan, _ mode: RewindMode) async throws(RemoteError) {
+    let body: JSON = ["token": .string(plan.token), "mode": .string(mode.rawValue)]
+    _ = try await channel.call("POST", base + "/rewind", body)
+  }
+
+  private func place(_ entry: Int) -> JSON? {
+    guard state.entries.indices.contains(entry) else { return nil }
+    return ["entry": .number(Double(entry)), "ts": .number(state.entries[entry].ts)]
+  }
+
+  // MARK: Background work
+
+  public enum GoalAction: String, Sendable { case pause, resume, clear }
+
+  public func goal(_ action: GoalAction) async throws(RemoteError) {
+    _ = try await channel.call("POST", base + "/goal", ["action": .string(action.rawValue)])
+  }
+
+  public func stopRun(_ runId: String) async throws(RemoteError) {
+    _ = try await channel.call("POST", base + "/runs/\(runId)/stop", nil)
+  }
+
+  public func stopTask(_ taskId: String) async throws(RemoteError) {
+    _ = try await channel.call("POST", base + "/tasks/\(taskId)/stop", nil)
+  }
+
+  public func stopAgent(_ childId: String) async throws(RemoteError) {
+    _ = try await channel.call("POST", base + "/subagents/\(childId)/stop", nil)
+  }
+
+  public func deleteSchedule(_ scheduleId: String) async throws(RemoteError) {
+    _ = try await channel.call("POST", base + "/schedules/\(scheduleId)/delete", nil)
+  }
+
+  public func message(_ childId: String, _ text: String) async throws(RemoteError) -> AgentMessageResult {
+    let answer = try await channel.call("POST", base + "/subagents/\(childId)/message", ["text": .string(text)])
+    return answer.result.string.flatMap(AgentMessageResult.init) ?? .error
+  }
+
+  /// Keeps ``feeds`` current for one agent until the calling task ends.
+  public func watch(_ childId: String) async {
+    viewers[childId, default: 0] += 1
+    if feeds[childId] == nil { feeds[childId] = AgentFeed(childId: childId) }
+    watch(again: childId)
+    while !Task.isCancelled { try? await Task.sleep(for: .seconds(3600)) }
+    viewers[childId, default: 1] -= 1
+    guard viewers[childId] == 0 else { return }
+    viewers[childId] = nil
+    feeds[childId] = nil
+    inTurn(childId) { [channel, base] in
+      _ = try? await channel.call("DELETE", "\(base)/subagents/\(childId)/watch?window=\(Self.window)", nil)
+    }
+  }
+
+  /// The host reads a file before it holds a watch. Thus an end must not go out before the answer of the start.
+  private func inTurn(_ childId: String, _ work: @escaping @MainActor () async -> Void) {
+    let before = watches[childId]
+    watches[childId] = Task {
+      await before?.value
+      await work()
+    }
+  }
+
+  public func watch(again childId: String) {
+    feeds[childId]?.phase = .loading
+    inTurn(childId) { [weak self, channel, base] in
+      do throws(RemoteError) {
+        let path = "\(base)/subagents/\(childId)/watch"
+        let answer = try await channel.call("POST", path, ["window": .string(Self.window)])
+        let entries = await Self.entries(answer.entries)
+        self?.feeds[childId]?.begin(entries, isLive: answer.live.bool ?? false)
+      } catch {
+        self?.feeds[childId]?.phase = .failed
+      }
+    }
+  }
+
+  @concurrent
+  private static func entries(_ json: JSON) async -> [TranscriptEntry] { json.array.map(TranscriptEntry.init) }
+
+  // MARK: Rules
+
+  public func neverRules() async throws(RemoteError) -> [NeverRule] {
+    try await channel.call("GET", base + "/never", nil).rules.array.compactMap(NeverRule.init)
+  }
+
+  public func removeRule(_ ruleId: String) async throws(RemoteError) {
+    _ = try await channel.call("DELETE", base + "/never/\(ruleId)", nil)
+  }
+
+  // MARK: Email
+
+  private var mailBase: String { mailBase(of: id) }
+  private func mailBase(of id: String) -> String { "/api/gmail/conversations/\(id)/drafts" }
+
+  /// False when the host gave no answer: ``mail`` is then as old as before.
+  @discardableResult
+  public func refreshMail() async -> Bool {
+    showsMail = true
+    guard let own = await mailRecords(of: id) else { return false }
+    // The host keeps the records with the conversation that has the draft, and a copy gets none. Without those of the
+    // original, an email that went out would look unsent in the copy.
+    var records: [String: MailRecord] = [:]
+    if let origin = state.conversation?.forkOf?.id {
+      guard let first = await mailRecords(of: origin) else { return false }
+      records = first
+    }
+    inheritedMail = Set(records.keys).subtracting(own.keys)
+    mail = records.merging(own) { $1 }
+    return true
+  }
+
+  private func mailRecords(of id: String) async -> [String: MailRecord]? {
+    guard let answer = try? await channel.call("GET", mailBase(of: id), nil) else { return nil }
+    return (answer.drafts.object ?? [:]).compactMapValues(MailRecord.init)
+  }
+
+  /// Sends the email that `call` drafted, with the fields as the person left them.
+  public func sendMail(_ call: String, _ draft: MailDraft) async throws(RemoteError) {
+    let answer = try await channel.call("POST", "\(mailBase)/\(call)/send", draft.json)
+    mail = (mail ?? [:]).merging([call: MailRecord(answer.draft)].compactMapValues { $0 }) { $1 }
+  }
+
+  public func discardMail(_ call: String) async throws(RemoteError) {
+    let answer = try await channel.call("POST", "\(mailBase)/\(call)/discard", nil)
+    mail = (mail ?? [:]).merging([call: MailRecord(answer.draft)].compactMapValues { $0 }) { $1 }
+  }
+
+  /// Opens an email again whose Send had no answer.
+  public func markMailNotSent(_ call: String) async throws(RemoteError) {
+    let owner = inheritedMail.contains(call) ? state.conversation?.forkOf?.id : nil
+    _ = try await channel.call("POST", "\(mailBase(of: owner ?? id))/\(call)/not-sent", nil)
+    mail?[call] = nil
+  }
+
+  // MARK: Pictures
+
+  /// A picture that a tool call read. `session` is the agent's, when an agent made the call.
+  public func picture(call: String, _ number: Int, session: String? = nil) async -> Data? {
+    let key = "\(session ?? id)/\(call)/\(number)"
+    if let data = pictures[key] { return data }
+    let path = "/api/sessions/\(session ?? id)/pictures/\(call)/\(number)"
+    guard let data = try? await channel.call("GET", path, nil).data.string.flatMap({ Data(base64Encoded: $0) })
+    else { return nil }
+    pictures[key] = data
+    return data
   }
 
   /// A picture of a message, by ``UserMessage/picturesRef`` and the picture's `block`.
