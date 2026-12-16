@@ -21,6 +21,7 @@ import {
 import { tmpdir } from 'node:os';
 import { basename, dirname, join } from 'node:path';
 
+import type { CatalogGpuInfo } from '@mlx-node/agent/catalog';
 import { describe, expect, it, onTestFinished } from 'vite-plus/test';
 
 import { AgentSessionsReader } from '../src/agent-sessions/reader.js';
@@ -1054,6 +1055,7 @@ describe('Chat service — engine facts and unload', () => {
     });
     let snapshot = liveWith([], []);
     let memory: number | null = 128;
+    let gpu: CatalogGpuInfo | null = null;
     const fake = fakeService('chat-basic', {
       mutate: scripted,
       endpointModels: [
@@ -1076,7 +1078,12 @@ describe('Chat service — engine facts and unload', () => {
         { name: 'qwen3.8-27b', path: '/models/qwen3.8-27b', base: 'Qwen3.8-27B', variant: 'BF16', format: 'mlx' },
       ],
       live: { subscribe: () => () => {}, readNow: async () => snapshot },
-      engineHost: () => (memory === null ? undefined : { totalMemBytes: memory * 2 ** 30, platform: 'darwin' }),
+      engineHost: () =>
+        gpu !== null
+          ? { totalMemBytes: 64 * 2 ** 30, platform: 'linux', gpu }
+          : memory === null
+            ? undefined
+            : { totalMemBytes: memory * 2 ** 30, platform: 'darwin' },
     });
     try {
       const read = async () => {
@@ -1095,6 +1102,10 @@ describe('Chat service — engine facts and unload', () => {
       // Qwen4 and Qwen4 UD-Q6_K need more memory than this: they are no default.
       memory = 24;
       expect((await read())[0]).toBe('Inkling-2-Mini-UD-Q4_K_M');
+      // Every Qwen4 build needs a larger GPU than this.
+      gpu = { backend: 'cuda', totalMemoryBytes: 24 * 2 ** 30, isUnifiedMemory: false };
+      expect((await read())[0]).toBe('Inkling-2-Mini-UD-Q4_K_M');
+      gpu = null;
       memory = 36;
       expect(await read()).toEqual([
         'Qwen4-35B-A3B-UD-Q4_K_XL',

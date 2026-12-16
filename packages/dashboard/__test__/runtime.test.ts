@@ -663,6 +663,7 @@ describe('dashboard runtime — an engine on another computer', () => {
       modelsDir,
       remoteControl: (request) => {
         if (request.action === 'host-api') asked.push(request);
+        if (asked.length === 1) return Promise.resolve({ ok: false, status: 503, code: 'E_UNAVAILABLE', message: '' });
         const gpu = { backend: 'cuda', totalMemoryBytes: 128 * 2 ** 30, isUnifiedMemory: true };
         const body = { totalMemBytes: 128 * 2 ** 30, diskFreeBytes: null, platform: 'linux', gpu, engineControl: true };
         return Promise.resolve({ ok: true, status: 200, body });
@@ -678,12 +679,20 @@ describe('dashboard runtime — an engine on another computer', () => {
       const state = defaultUnavailableRemoteState();
       const active = { ...state.active, mode: 'remote-engine' as const, status: 'connected' as const, hostId: 'spark' };
       wired.setRemoteState({ ...state, available: true, active });
+      await vi.waitFor(async () => expect([(await marked()) !== null, asked.length]).toEqual([true, 1]));
+      // The computer did not answer. The app does not ask it again at once, but it asks later.
+      await marked();
+      expect(asked).toHaveLength(1);
+      const now = performance.now.bind(performance);
+      vi.spyOn(performance, 'now').mockImplementation(() => now() + 60_000);
       await vi.waitFor(
         async () => expect(await marked()).toEqual(['qwen4-35b-a3b-nvfp4-mxfp8', ['qwen4-35b-a3b-nvfp4-mxfp8']]),
         { timeout: 5_000 },
       );
-      expect(asked).toEqual([{ action: 'host-api', hostId: 'spark', method: 'GET', path: 'host' }]);
+      const question = { action: 'host-api', hostId: 'spark', method: 'GET', path: 'host' };
+      expect(asked).toEqual([question, question]);
     } finally {
+      vi.restoreAllMocks();
       expect(await withDeadline(wired.close(), 10_000)).not.toBe('HUNG');
     }
   });

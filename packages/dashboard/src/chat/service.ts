@@ -15,6 +15,7 @@ import {
   type CatalogBuild,
   catalogBuildsForHost,
   catalogBuildSlug,
+  catalogBuildSupportedOnHost,
   catalogFitsMemory,
   type CatalogGpuInfo,
   catalogSupportedOnPlatform,
@@ -5034,8 +5035,8 @@ const RECOMMENDED_CHAT_BY_LABEL = recommendedChatByLabel();
 
 /**
  * The place of a served model among the builds its catalog entry offers on `host`: 0 is the recommended build, -1 none
- * of them, `Infinity` a model that needs more memory than `host` has. A GGUF file names its build; one folder can hold
- * more than one. A SafeTensors build is its folder.
+ * of them, `Infinity` a model that needs more memory or a larger GPU than `host` has. A GGUF file names its build; one
+ * folder can hold more than one. A SafeTensors build is its folder.
  */
 export function buildRank(
   model: { name: string; variant: string; format: 'gguf' | 'mlx' },
@@ -5044,7 +5045,10 @@ export function buildRank(
 ): number {
   const entry = chatCatalog(process.platform)[entryOrder];
   if (entry === undefined) return -1;
-  if (!catalogFitsMemory(entry, host.totalMemBytes)) return Infinity;
+  const fitsGpu = (build: CatalogBuild): boolean =>
+    host.gpu === undefined ||
+    catalogBuildSupportedOnHost({ minGpuMemoryGb: build.minGpuMemoryGb }, host.platform, host.gpu);
+  if (!catalogFitsMemory(entry, host.totalMemBytes) || !entry.builds.some(fitsGpu)) return Infinity;
   // `settleVariants` adds the id to the label of a second copy.
   const copy = ` (${model.name})`;
   const label = model.variant.endsWith(copy) ? model.variant.slice(0, -copy.length) : model.variant;
@@ -5054,7 +5058,7 @@ export function buildRank(
   const rank = catalogBuildsForHost(entry, host.totalMemBytes, host.platform, host.gpu).findIndex(isOwn);
   if (rank !== -1) return rank;
   const build = entry.builds.find(isOwn);
-  return build !== undefined && !catalogFitsMemory(build, host.totalMemBytes) ? Infinity : -1;
+  return build === undefined || (fitsGpu(build) && catalogFitsMemory(build, host.totalMemBytes)) ? -1 : Infinity;
 }
 
 export function recommendedCatalogMeta(

@@ -134,6 +134,9 @@ function isRuntimeLiveBody(value: unknown): value is RuntimeLive {
   );
 }
 
+/** The least time between two questions to a computer that did not say what it has. */
+const REMOTE_HOST_RETRY_MS = 10_000;
+
 function engineSourceKey(active: RemoteState['active']): string {
   return active.mode === 'remote-engine' ? `remote-engine:${active.hostId ?? ''}:${active.status}` : active.mode;
 }
@@ -849,23 +852,25 @@ export function createDashboardRuntime(opts: DashboardRuntimeOptions = {}): Dash
   };
   let engineGpu: CatalogGpuInfo | undefined;
   let engineGpuAsked = false;
-  /** The facts of the computer whose engine this app uses, asked once for each connection. */
-  let remoteHost: { source: string; host?: EngineHost } | null = null;
+  /** The facts of the computer whose engine this app uses, asked once for each connection, again after a failure. */
+  let remoteHost: { source: string; host?: EngineHost; askAgainAt?: number } | null = null;
   const remoteEngineHost = (active: RemoteState['active']): EngineHost | undefined => {
     const source = engineSourceKey(active);
-    if (remoteHost?.source === source) return remoteHost.host;
+    if (remoteHost?.source === source && performance.now() < (remoteHost.askAgainAt ?? Infinity))
+      return remoteHost.host;
     const asked: NonNullable<typeof remoteHost> = { source };
     remoteHost = asked;
     if (active.hostId !== null && opts.remoteControl !== undefined) {
-      opts.remoteControl({ action: 'host-api', hostId: active.hostId, method: 'GET', path: 'host' }).then(
-        (res) => {
-          const info = res.ok ? (res.body as ManagedHostInfo | null) : null;
-          if (info === null || remoteHost !== asked) return;
-          asked.host = { totalMemBytes: info.totalMemBytes, platform: info.platform, gpu: info.gpu };
-          chat.modelsChanged();
-        },
-        () => {},
-      );
+      const failed = (): void => {
+        asked.askAgainAt = performance.now() + REMOTE_HOST_RETRY_MS;
+      };
+      opts.remoteControl({ action: 'host-api', hostId: active.hostId, method: 'GET', path: 'host' }).then((res) => {
+        const info = res.ok ? (res.body as ManagedHostInfo | null) : null;
+        if (info === null) return failed();
+        if (remoteHost !== asked) return;
+        asked.host = { totalMemBytes: info.totalMemBytes, platform: info.platform, gpu: info.gpu };
+        chat.modelsChanged();
+      }, failed);
     }
     return undefined;
   };
