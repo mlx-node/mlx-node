@@ -100,28 +100,17 @@ private final class FakeChannel: HostChannel {
     #expect(calls[1].body?.shownMode == "ask")
   }
 
-  /// The host keeps what became of an email with the original, so the copy must ask there too.
-  @Test func aCopyKnowsTheEmailsOfItsOriginal() async throws {
-    let channel = FakeChannel(
-      [
-        "/first/drafts": ["drafts": ["a": ["state": "sent", "at": 1], "b": ["state": "unknown", "at": 1]]],
-        "/copy/drafts": ["drafts": ["c": ["state": "discarded", "at": 1]]],
-        "/not-sent": [:],
-      ],
-      sync: [
-        "type": "sync", "seq": 0, "entries": [],
-        "conversation": ["id": "copy", "mode": "chat", "forkOf": ["id": "first", "title": "First"]],
-      ])
-    let session = HostSession(host: Self.host, channel: channel)
-    let thread = session.thread("copy")
-    let following = Task { await thread.follow() }
-    for _ in 0..<2_000 where !thread.state.isLoaded { try await Task.sleep(for: .milliseconds(1)) }
+  @Test func emailRecordsComeFromTheHost() async throws {
+    let channel = FakeChannel([
+      "/copy/drafts": ["drafts": ["a": ["state": "sent", "at": 1], "b": ["state": "unknown", "at": 1]]],
+      "/not-sent": [:],
+    ])
+    let thread = HostSession(host: Self.host, channel: channel).thread("copy")
     #expect(await thread.refreshMail())
-    #expect(thread.mail?.mapValues(\.state) == ["a": .sent, "b": .unknown, "c": .discarded])
+    #expect(thread.mail?.mapValues(\.state) == ["a": .sent, "b": .unknown])
     try await thread.markMailNotSent("b")
-    #expect(channel.calls.last?.path == "/api/gmail/conversations/first/drafts/b/not-sent")
+    #expect(channel.calls.last?.path == "/api/gmail/conversations/copy/drafts/b/not-sent")
     #expect(thread.mail?["b"] == nil)
-    following.cancel()
   }
 
   /// The host drops the hold of an edit when the phone sleeps.

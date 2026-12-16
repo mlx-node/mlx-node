@@ -75,8 +75,7 @@ The token and the relay key are in the Keychain, for this device only.
   `History/HistoryRules.swift`.
 - The app keeps Send of an email for 5 seconds with an Undo. Nothing goes to the host before that. When the card leaves
   the screen, or the phone sleeps through the end, the email does not go out and the draft stays.
-- The host keeps what became of an email with the conversation that drafted it, and a fork gets no copy. So
-  `ThreadStore.refreshMail` reads the records of the original too.
+- The host keeps what became of an email, and a conversation shares these records with all its forks.
 - When Send had no answer, the card says so and offers no second Send before the person looked in Gmail.
 - The files of a message have the host's limits (`packages/dashboard/src/chat/attachment-rule.ts`). The phone draws the
   pages of a PDF itself, 20 at most. It uses PDFKit: Core Graphics leaves out marks on a page, so text that a person

@@ -13,7 +13,6 @@ public final class ThreadStore: Identifiable {
   /// What became of the emails of this conversation, by tool call id; nil until the first answer.
   public private(set) var mail: [String: MailRecord]?
   /// The emails whose record is the one of the original of this copy.
-  @ObservationIgnored private var inheritedMail: Set<String> = []
   @ObservationIgnored private var showsMail = false
   /// Queued messages that the person edits now.
   @ObservationIgnored private var edits: Set<String> = []
@@ -295,29 +294,15 @@ public final class ThreadStore: Identifiable {
 
   // MARK: Email
 
-  private var mailBase: String { mailBase(of: id) }
-  private func mailBase(of id: String) -> String { "/api/gmail/conversations/\(id)/drafts" }
+  private var mailBase: String { "/api/gmail/conversations/\(id)/drafts" }
 
   /// False when the host gave no answer: ``mail`` is then as old as before.
   @discardableResult
   public func refreshMail() async -> Bool {
     showsMail = true
-    guard let own = await mailRecords(of: id) else { return false }
-    // The host keeps the records with the conversation that has the draft, and a copy gets none. Without those of the
-    // original, an email that went out would look unsent in the copy.
-    var records: [String: MailRecord] = [:]
-    if let origin = state.conversation?.forkOf?.id {
-      guard let first = await mailRecords(of: origin) else { return false }
-      records = first
-    }
-    inheritedMail = Set(records.keys).subtracting(own.keys)
-    mail = records.merging(own) { $1 }
+    guard let answer = try? await channel.call("GET", mailBase, nil) else { return false }
+    mail = (answer.drafts.object ?? [:]).compactMapValues(MailRecord.init)
     return true
-  }
-
-  private func mailRecords(of id: String) async -> [String: MailRecord]? {
-    guard let answer = try? await channel.call("GET", mailBase(of: id), nil) else { return nil }
-    return (answer.drafts.object ?? [:]).compactMapValues(MailRecord.init)
   }
 
   /// Sends the email that `call` drafted, with the fields as the person left them.
@@ -333,8 +318,7 @@ public final class ThreadStore: Identifiable {
 
   /// Opens an email again whose Send had no answer.
   public func markMailNotSent(_ call: String) async throws(RemoteError) {
-    let owner = inheritedMail.contains(call) ? state.conversation?.forkOf?.id : nil
-    _ = try await channel.call("POST", "\(mailBase(of: owner ?? id))/\(call)/not-sent", nil)
+    _ = try await channel.call("POST", "\(mailBase)/\(call)/not-sent", nil)
     mail?[call] = nil
   }
 
