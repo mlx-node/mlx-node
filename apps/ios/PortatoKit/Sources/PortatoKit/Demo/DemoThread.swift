@@ -56,7 +56,7 @@ struct DemoThread: Sendable {
   var lastEnd: JSON = nil
   var fork: JSON = nil
   var neverRules = 0
-  var rewinds = 0
+  var rewindEnd: JSON = .null
   var seq = 1
   /// Fields of `sync` that no conversation of the demo has.
   var more: [String: JSON] = [:]
@@ -104,7 +104,7 @@ struct DemoThread: Sendable {
     let fields: [String: JSON] = [
       "type": "sync", "seq": .number(Double(seq)), "conversation": conversation, "entries": .array(entries),
       "turns": [], "turn": turn, "interactions": .array(cards), "permissionMarks": .array(marks), "notices": [],
-      "runs": [], "live": [:], "commands": [], "lastEnd": lastEnd, "queue": queueState,
+      "runs": [], "live": [:], "commands": [], "lastEnd": lastEnd, "queue": queueState, "rewindEnd": rewindEnd,
     ]
     return .object(fields.merging(more) { $1 })
   }

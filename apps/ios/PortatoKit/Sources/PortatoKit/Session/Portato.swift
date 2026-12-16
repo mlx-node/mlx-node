@@ -40,16 +40,14 @@ public final class Portato {
   /// Opens the demo. It has no entry in the vault, and the app does not open it again at its next start.
   /// `picture` is the one that a conversation of the demo shows.
   public func openDemo(picture: Data) {
-    close()
+    guard session == nil, vault.hosts.isEmpty else { return }
     let session = HostSession(host: .demo, channel: DemoChannel(picture: picture), isDemo: true)
     self.session = session
     session.start()
   }
 
   public func leaveDemo() {
-    guard session?.isDemo == true else { return }
-    close()
-    if let host = vault.hosts.first { open(host) }
+    if session?.isDemo == true { close() }
   }
 
   public func forget(_ host: SavedHost) {

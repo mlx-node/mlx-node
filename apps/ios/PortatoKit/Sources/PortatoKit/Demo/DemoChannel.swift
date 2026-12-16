@@ -13,7 +13,9 @@ actor DemoChannel: HostChannel {
   private var isOver = false
   private var work: [String: Task<Void, Never>] = [:]
   private var engine: DemoEngine?
-  private var isStarting = false
+  /// The start that runs now. Stop ends it.
+  private var starting: UUID?
+  private var isStarting: Bool { starting != nil }
   /// The second of the engine whose reading is the next one.
   private var nextReading = 0
   private var providers = DemoData.providers
@@ -131,12 +133,13 @@ actor DemoChannel: HostChannel {
 
   private func startEngine() async {
     guard engine == nil, !isStarting else { return }
-    isStarting = true
+    let this = UUID()
+    starting = this
     sendHost()
     send(.live, DemoEngine.stopped("starting"))
     await wait(1.2)
-    guard isStarting else { return }
-    isStarting = false
+    guard starting == this else { return }
+    starting = nil
     nextReading = 0
     engine = DemoEngine(pid: Int.random(in: 4_100...9_000), startedAt: .now)
     sendHost()
@@ -144,9 +147,9 @@ actor DemoChannel: HostChannel {
 
   private func stopEngine() {
     engine = nil
-    isStarting = false
+    starting = nil
     send(.live, DemoEngine.stopped())
-    for thread in threads.values where work[thread.id] != nil { finish(thread.id, "inference-lost") }
+    for thread in threads.values where thread.isBusy { finish(thread.id, "inference-lost") }
     sendHost()
   }
 
@@ -465,10 +468,6 @@ actor DemoChannel: HostChannel {
       throw Self.refuse("This request is not open any more.", status: 404)
     }
     guard body.never.isNull else { throw Self.refuse() }
-    if engine == nil {
-      finish(id, "inference-lost")
-      return
-    }
     close(id, ask.id)
     switch thread.steps.first {
     case .run(let call): if !permit(id, call, body) { return }
@@ -525,7 +524,7 @@ actor DemoChannel: HostChannel {
         "kind": "mode", "mode": .string(mode.rawValue), "from": .string(thread.permission.rawValue), "by": "user",
       ])
     sendConversation(id)
-    guard mode == .bypass, engine != nil, case .run = thread.steps.first, !thread.cards.isEmpty else { return }
+    guard mode == .bypass, case .run = thread.steps.first, !thread.cards.isEmpty else { return }
     for card in thread.cards { close(id, card.id) }
     sendHost()
     go(id)
@@ -535,6 +534,7 @@ actor DemoChannel: HostChannel {
 
   private func changeQueue(_ method: String, _ id: String, _ rest: [String], _ body: JSON) throws(RemoteError) {
     guard let row = rest.first, row != "release" else {
+      guard engine != nil || method == "DELETE" else { throw Self.refuse("The engine is off. Start it first.") }
       if method == "DELETE" { threads[id]?.queue = [] }
       threads[id]?.held = nil
       sendQueue(id)
@@ -596,7 +596,6 @@ actor DemoChannel: HostChannel {
       entry < thread.entries.count
     else { throw Self.refuse("The conversation changed. Open Rewind again.") }
     let restored = body.mode.string == "conversation" ? 0 : files(id, from: entry).count
-    thread.rewinds += 1
     if body.mode.string != "files" {
       thread.entries.removeSubrange(entry...)
       thread.lastEnd = nil
@@ -604,8 +603,10 @@ actor DemoChannel: HostChannel {
     threads[id] = thread
     send(.conversation(id), thread.sync)
     if restored > 0 { mark(id, ["kind": "rewind", "files": .number(Double(restored))]) }
+    let number = JSON.number(Double((thread.rewindEnd.n.int ?? 0) + 1))
     let end: JSON = ["outcome": "done", "mode": body.mode, "restored": .number(Double(restored))]
-    send(id, ["type": "rewind", "n": .number(Double(thread.rewinds)), "end": end])
+    threads[id]?.rewindEnd = ["n": number, "end": end]
+    send(id, ["type": "rewind", "n": number, "end": end])
     sendConversation(id)
   }
 

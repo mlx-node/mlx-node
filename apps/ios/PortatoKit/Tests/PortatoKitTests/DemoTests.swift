@@ -4,8 +4,10 @@ import Testing
 @testable import PortatoKit
 
 @MainActor @Suite struct DemoTests {
-  private let session = HostSession(
-    host: .demo, channel: DemoChannel(picture: Data("picture".utf8), pace: 0), isDemo: true)
+  private let channel = DemoChannel(picture: Data("picture".utf8), pace: 0)
+  private let session: HostSession
+
+  init() { session = HostSession(host: .demo, channel: channel, isDemo: true) }
 
   /// Follows one conversation until it has its first state.
   private func open(_ id: String) async throws -> ThreadStore {
@@ -40,6 +42,14 @@ import Testing
     portato.leaveDemo()
     #expect(portato.session == nil && vault.hosts.isEmpty)
     #expect(defaults.all.mapValues { "\($0)" } == before && secrets.read("demo") == nil)
+  }
+
+  @Test func staysAwayFromPairedComputers() {
+    let vault = HostVault(defaults: MemoryDefaults(), secrets: MemorySecretStore())
+    let portato = Portato(vault: vault, defaults: MemoryDefaults())
+    #expect(vault.save(.demo, secrets: HostSecrets(token: "t", relay: nil)))
+    portato.openDemo(picture: Data())
+    #expect(portato.session == nil)
   }
 
   @Test func everyConversationOpens() async throws {
@@ -125,6 +135,20 @@ import Testing
     #expect(thread.state.queue.items.isEmpty)
   }
 
+  @Test func engineStopEndsTheAnswerAndHoldsTheQueue() async throws {
+    let thread = try await open("demo-reminder")
+    try await thread.send("Then this", whenBusy: .queue)
+    try await session.stopEngine()
+    try await ends(thread)
+    #expect(thread.state.lastEnd?.outcome == "inference-lost" && thread.state.interactions.isEmpty)
+    await #expect(throws: RemoteError.self) { try await thread.releaseQueue() }
+    #expect(thread.state.queue.held != nil && thread.state.queue.items.count == 1)
+    try await session.startEngine()
+    try await thread.releaseQueue()
+    try await eventually("the next card") { @MainActor in !thread.state.interactions.isEmpty }
+    #expect(thread.state.queue.items.isEmpty)
+  }
+
   @Test func rewindsAndForks() async throws {
     let thread = try await open("demo-settings")
     let copy = try await open(try await thread.fork())
@@ -134,6 +158,9 @@ import Testing
     try await thread.rewind(plan, .all)
     try await eventually("the rewind") { @MainActor in thread.state.rewindEnd?.outcome == "done" }
     #expect(thread.state.entries.isEmpty && !copy.state.entries.isEmpty)
+    // A reader that comes back after the rewind learns its end too.
+    var events = await channel.stream(.conversation("demo-settings")).makeAsyncIterator()
+    #expect(await events.next()?.rewindEnd.n.int == 1)
   }
 
   @Test func saysWhatItCannotDo() async throws {
