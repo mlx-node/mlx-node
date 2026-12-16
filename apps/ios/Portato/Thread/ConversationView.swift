@@ -7,7 +7,6 @@ struct ConversationView: View {
   let id: String
   let mode: ChatMode
   @Environment(Navigator.self) private var navigator
-  @Environment(\.dismiss) private var dismiss
   @Environment(\.dynamicTypeSize) private var type
   @State private var context: ThreadContext
   @State private var edit = ConversationEdit()
@@ -66,8 +65,9 @@ struct ConversationView: View {
         if mode == .work { ToolbarItem(placement: .topBarTrailing) { activity } }
         ToolbarItem(placement: .topBarTrailing) { menu }
       }
-      .toolbarVisibility(.hidden, for: .tabBar)
-      .conversationEdit($edit, session: session) { dismiss() }
+      .conversationEdit($edit, session: session) { _ in
+        if navigator.page(mode) == .conversation(id) { navigator.open(.new, in: mode) }
+      }
       .sheet(item: $sheet) { page($0) }
       .environment(\.gmail, session.state?.gmail)
       .task(id: id) { await store.follow() }
@@ -131,7 +131,7 @@ struct ConversationView: View {
         let copy = try await store.fork(at: prompt)
         notice.clear()
         // The person can be on another page by now.
-        guard navigator.path(mode).wrappedValue.last == .conversation(id) else { return }
+        guard navigator.page(mode) == .conversation(id) else { return }
         navigator.open(.conversation(copy), in: mode)
       }
     }

@@ -1,9 +1,10 @@
 import PortatoKit
 import SwiftUI
 
-enum Route: Hashable {
+/// What one mode shows.
+enum Page: Hashable {
+  case new
   case conversation(String)
-  case new(ChatMode)
 }
 
 /// Text and files that are not sent yet.
@@ -44,19 +45,65 @@ final class Draft {
 /// Where the person is in one host, and the drafts of its conversations.
 @Observable
 final class Navigator {
-  enum Tab: Hashable { case chat, work, engine }
+  enum Area: Hashable {
+    case mode(ChatMode), engine
+  }
 
-  var tab = Tab.chat
-  var chat: [Route] = []
-  var work: [Route] = []
+  /// The mode of the sidebar's list. The app opens in the last one.
+  private(set) var mode: ChatMode
+  private(set) var area: Area
+  private var pages: [ChatMode: Page] = [:]
+  var isSidebarOpen = false
+  /// Where the next Work conversation works.
+  private(set) var place: WorkPlace
   var isPairing = false
   var isSettingsOpen = false
+  private let host: String
   @ObservationIgnored private var drafts: [String: Draft] = [:]
   @ObservationIgnored private var mails: [String: MailEdit] = [:]
   /// The last opened page for a new conversation.
   @ObservationIgnored var newPage: [ChatMode: UUID] = [:]
   /// By conversation: the text of the message that a started rewind removes.
   @ObservationIgnored var rewinding: [String: String] = [:]
+
+  init(host: String) {
+    self.host = host
+    let mode = UserDefaults.standard.string(forKey: Self.modeKey).flatMap(ChatMode.init) ?? .chat
+    (self.mode, area, place) = (mode, .mode(mode), WorkPlace.last(on: host))
+  }
+
+  private static let modeKey = "lastMode"
+
+  func page(_ mode: ChatMode) -> Page { pages[mode] ?? .new }
+
+  /// Puts a page in the place of the one that its mode shows. The person stays where they are.
+  func open(_ page: Page, in mode: ChatMode) { pages[mode] = page }
+
+  /// Goes to a page.
+  func go(to page: Page, in mode: ChatMode) {
+    pages[mode] = page
+    pick(.mode(mode))
+    isSidebarOpen = false
+  }
+
+  func pick(_ area: Area) {
+    self.area = area
+    guard case .mode(let mode) = area else { return }
+    self.mode = mode
+    UserDefaults.standard.set(mode.rawValue, forKey: Self.modeKey)
+  }
+
+  func choose(_ place: WorkPlace) {
+    self.place = place
+    place.save(on: host)
+  }
+
+  /// The place of a person who has not chosen one: that of the newest Work conversation, as on the desktop.
+  func settlePlace(_ work: [Conversation]?) {
+    guard place == .none, let work else { return }
+    let newest = work.first
+    place = newest.flatMap { $0.noFolder || $0.cwdProblem != nil ? nil : $0.cwd }.map(WorkPlace.folder) ?? .noFolder
+  }
 
   func draft(_ key: String) -> Draft {
     if let draft = drafts[key] { return draft }
@@ -72,12 +119,4 @@ final class Navigator {
     mails[key] = edit
     return edit
   }
-
-  func path(_ mode: ChatMode) -> Binding<[Route]> {
-    Binding(
-      get: { mode == .chat ? self.chat : self.work },
-      set: { if mode == .chat { self.chat = $0 } else { self.work = $0 } })
-  }
-
-  func open(_ route: Route, in mode: ChatMode) { path(mode).wrappedValue = [route] }
 }

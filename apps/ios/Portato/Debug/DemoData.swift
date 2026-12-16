@@ -99,7 +99,7 @@
             ["session": "work-reading", "phase": "prefill", "prefillDone": 12_400, "prefillTotal": 48_000]
           ],
           "models": models, "defaultModelId": "Qwen3.8-27B-Q8", "agent": ["binary": "ok"],
-          "active": .array(active), "unlisted": [], "permissionDefault": "ask", "scratchRoot": "~/Portato",
+          "active": .array(active), "unlisted": [], "permissionDefault": "ask", "scratchRoot": "/Users/mia/Portato",
           "tempRoot": "/tmp", "tempTop": "/private/tmp", "gmail": gmail, "providers": providers,
         ],
       ]

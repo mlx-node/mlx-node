@@ -105,10 +105,7 @@ struct ConversationBar: View {
         level: model?.level(pick.level.value ?? state.conversation?.thinking)
       ) { isModelOpen = true }
       if mode == .work, let permission = state.conversation?.permissionMode {
-        PillButton(text: permission.name, icon: permission.icon, tone: permission.tone, chevron: false) {
-          isModeOpen = true
-        }
-        .accessibilityLabel("Permission mode: \(permission.name)")
+        ModePill(mode: permission) { isModeOpen = true }
       }
     }
   }

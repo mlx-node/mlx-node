@@ -44,15 +44,6 @@ extension View {
     let bar = UINavigationBar.appearance()
     bar.largeTitleTextAttributes = [.font: font("Geist-Medium", 32, .largeTitle), .kern: -0.96]
     bar.titleTextAttributes = [.font: font("Inter-Medium", 16, .headline), .kern: -0.16]
-    let tabs = UITabBarAppearance()
-    for item in [tabs.stackedLayoutAppearance, tabs.inlineLayoutAppearance, tabs.compactInlineLayoutAppearance] {
-      for state in [item.normal, item.selected] {
-        state.titleTextAttributes = [.font: UIFont(name: "Inter-Medium", size: 10) as Any]
-        state.badgeBackgroundColor = UIColor(Theme.warning)
-        state.badgeTextAttributes = [.foregroundColor: UIColor(Theme.background)]
-      }
-    }
-    UITabBar.appearance().standardAppearance = tabs
     UISegmentedControl.appearance().setTitleTextAttributes([.font: font("Inter-Medium", 13, .footnote)], for: .normal)
   }
 

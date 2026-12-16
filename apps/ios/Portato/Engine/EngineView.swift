@@ -6,34 +6,33 @@ struct EngineView: View {
   let session: HostSession
 
   var body: some View {
-    NavigationStack {
-      ScrollView {
-        VStack(spacing: 12) {
-          if let engine = session.engine {
-            EngineStatusCard(session: session, engine: engine)
-            if engine.status == .running || engine.status == .loading {
-              SpeedCard(engine: engine, history: session.engineHistory)
-              if engine.memoryActive > 0 || engine.memoryCache > 0 { MemoryCard(engine: engine) }
-              if !engine.turns.isEmpty { TurnsCard(engine: engine) }
-              if !engine.models.isEmpty { ModelsCard(models: engine.models) }
-              CountersCard(engine: engine)
-            }
-          } else {
-            placeholder
+    ScrollView {
+      VStack(spacing: 12) {
+        if let engine = session.engine {
+          EngineStatusCard(session: session, engine: engine)
+          if engine.status == .running || engine.status == .loading {
+            SpeedCard(engine: engine, history: session.engineHistory)
+            if engine.memoryActive > 0 || engine.memoryCache > 0 { MemoryCard(engine: engine) }
+            if !engine.turns.isEmpty { TurnsCard(engine: engine) }
+            if !engine.models.isEmpty { ModelsCard(models: engine.models) }
+            CountersCard(engine: engine)
           }
+        } else {
+          placeholder
         }
-        .padding(.horizontal, 16)
-        .padding(.vertical, 12)
-        .readableWidth()
-        .motion(Motion.smooth, value: session.engine?.status)
-        .motion(Motion.smooth, value: session.engine?.turns.map(\.id))
       }
-      .background(Theme.background)
-      .navigationTitle("Engine")
-      .toolbar { ToolbarItem(placement: .topBarLeading) { HostMenu(session: session) } }
-      .linkBanner(session)
-      .task { await session.watchEngine() }
+      .padding(.horizontal, 16)
+      .padding(.vertical, 12)
+      .readableWidth()
+      .motion(Motion.smooth, value: session.engine?.status)
+      .motion(Motion.smooth, value: session.engine?.turns.map(\.id))
     }
+    .background(Theme.background)
+    .navigationTitle("Engine")
+    .navigationBarTitleDisplayMode(.inline)
+    .toolbar { ToolbarItem(placement: .topBarTrailing) { HostMenu(session: session) } }
+    .linkBanner(session)
+    .task { await session.watchEngine() }
   }
 
   private var placeholder: some View {

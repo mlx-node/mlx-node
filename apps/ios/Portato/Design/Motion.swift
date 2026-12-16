@@ -40,6 +40,12 @@ struct Travel: Transition {
 }
 
 extension AnyTransition {
+  /// The old one is gone before the new one comes.
+  static var swap: AnyTransition {
+    .asymmetric(
+      insertion: .opacity.animation(.easeOut(duration: 0.2).delay(0.1)),
+      removal: .opacity.animation(.easeOut(duration: 0.1)))
+  }
   static var rise: AnyTransition { AnyTransition(Travel(enter: CGSize(width: 0, height: 8), leave: .zero)) }
   /// The next pairing stage comes from the right, and the old one leaves to the left.
   static var stage: AnyTransition {

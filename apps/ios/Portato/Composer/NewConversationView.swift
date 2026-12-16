@@ -1,13 +1,12 @@
 import PortatoKit
 import SwiftUI
 
-/// An empty page with the composer. The first message makes the conversation and takes this page's place.
+/// The start page: one heading and the box. The first message makes the conversation and takes this page's place.
 struct NewConversationView: View {
   let session: HostSession
   let mode: ChatMode
   @Environment(Navigator.self) private var navigator
   @State private var page = UUID()
-  @State private var place: WorkPlace
   @State private var modelId: String?
   @State private var thinking: ThinkingLevel?
   @State private var problem: String?
@@ -18,20 +17,14 @@ struct NewConversationView: View {
   @State private var isModelOpen = false
   @State private var pick = ModelPick()
   @State private var isModeOpen = false
-  @State private var isBrowsing = false
   @State private var git: WorkGit?
   /// The folder that ``git`` is of.
   @State private var gitFolder: String?
   @State private var failures = 0
 
-  init(session: HostSession, mode: ChatMode) {
-    self.session = session
-    self.mode = mode
-    _place = State(initialValue: WorkPlace.last(on: session.host.id))
-  }
-
   private var draft: Draft { navigator.draft(mode == .chat ? "new-chat" : "new-work") }
   private var host: HostState? { session.state }
+  private var place: WorkPlace { navigator.place }
   private var pickedId: String? { modelId ?? host?.defaultModelId }
   private var model: ChatModel? { host?.model(pickedId) }
 
@@ -45,7 +38,7 @@ struct NewConversationView: View {
     for item in session.conversations(.work) ?? [] where !item.noFolder && item.cwdProblem == nil {
       if let cwd = item.cwd, !paths.contains(cwd) { paths.append(cwd) }
     }
-    return Array(paths.prefix(5))
+    return Array(paths.prefix(6))
   }
 
   private var blocked: String? {
@@ -57,22 +50,23 @@ struct NewConversationView: View {
 
   var body: some View {
     ScrollView {
-      VStack(alignment: .leading, spacing: 20) {
+      VStack(spacing: 24) {
+        heading
         EngineOffCard(session: session)
-        if mode == .chat { chatHeading } else { workHeading }
+        NeedsYouCard(session: session)
       }
-      .padding(.horizontal, 20)
+      .padding(.horizontal, 24)
       .padding(.vertical, 24)
       .readableWidth()
     }
-    .defaultScrollAnchor(mode == .chat ? .center : .top, for: .alignment)
+    .defaultScrollAnchor(.center, for: .alignment)
     .scrollDismissesKeyboard(.interactively)
     .background(Theme.background)
     .safeAreaBar(edge: .bottom, spacing: 0) { bar }
     .linkBanner(session)
-    .navigationTitle(mode == .chat ? "New chat" : "New work")
+    .navigationTitle("")
     .navigationBarTitleDisplayMode(.inline)
-    .toolbarVisibility(.hidden, for: .tabBar)
+    .toolbar { ToolbarItem(placement: .topBarTrailing) { HostMenu(session: session) } }
     .modelSheet(
       isPresented: $isModelOpen,
       ModelSheet(
@@ -86,9 +80,6 @@ struct NewConversationView: View {
           return nil
         })
     )
-    .sheet(isPresented: $isBrowsing) {
-      FolderBrowser(session: session, start: place.path) { choose(.folder($0)) }
-    }
     .sheet(isPresented: $isModeOpen) {
       PermissionSheet(
         current: shownMode, folderName: folderName, hostName: session.host.name, temp: temp, startMode: startMode,
@@ -105,16 +96,18 @@ struct NewConversationView: View {
     }
     .sensoryFeedback(.error, trigger: failures)
     .onAppear { navigator.newPage[mode] = page }
-    .motion(Motion.smooth, value: git)
+    .motion(Motion.smooth, value: place)
+    // A picked mode counts for the folder that its confirm named.
+    .onChange(of: place) { permission = nil }
+    .onChange(of: session.conversations(.work) != nil, initial: true) {
+      navigator.settlePlace(session.conversations(.work))
+    }
     .task(id: GitPlace(path: place.path, isOnline: session.link.isOnline)) {
       // A new connection keeps the branch on screen, so that Send can see a change.
       if gitFolder != place.path { (git, gitFolder) = (nil, place.path) }
       guard mode == .work, let path = place.path, session.link.isOnline else { return }
       if let read = try? await session.git(in: path), !Task.isCancelled { git = read }
     }
-    #if DEBUG
-      .onAppear { isBrowsing = Demo.screen == "folder-browser" }
-    #endif
   }
 
   private struct GitPlace: Equatable {
@@ -122,52 +115,44 @@ struct NewConversationView: View {
     var isOnline: Bool
   }
 
-  private var chatHeading: some View {
-    VStack(spacing: 14) {
-      Image("Mascot").resizable().scaledToFit().frame(width: 64, height: 64)
-        .clipShape(.rect(cornerRadius: 15, style: .continuous))
-        .accessibilityHidden(true)
-      Text("What do you want to know?").font(.display(.title3)).multilineTextAlignment(.center)
+  private var heading: some View {
+    VStack(spacing: 8) {
+      Text(title).font(.display(.title2)).displayTracking(22).accessibilityAddTraits(.isHeader)
+      Text(note).foregroundStyle(Theme.secondary).fixedSize(horizontal: false, vertical: true)
     }
-    .frame(maxWidth: .infinity)
+    .multilineTextAlignment(.center)
+    .frame(maxWidth: 420)
+    .contentTransition(.opacity)
   }
 
-  private var workHeading: some View {
-    VStack(alignment: .leading, spacing: 12) {
-      PlaceCard(
-        place: place, recent: recent, scratchRoot: host?.scratchRoot ?? "~/Portato", choose: choose,
-        browse: { isBrowsing = true }
-      ) {
-        if let path = place.path, case .repo(let repo) = git {
-          Divider().overlay(Theme.border)
-          BranchRow(session: session, folder: path, repo: repo) { if place.path == path { git = $0 } }
-            .transition(.opacity)
-        }
-      }
-      Text(
-        "The agent reads files, edits them and runs commands on \(session.host.name). \(startNote)"
-      )
-      .font(.ui(.footnote)).foregroundStyle(Theme.secondary)
+  private var title: String {
+    guard mode == .work else { return "Ask anything" }
+    switch place {
+    case .none: return "Work in a folder"
+    case .folder(let path): return "Work in \(PlainText.oneLine(PlainText.lastPart(path)))"
+    case .noFolder: return "Work without a folder"
     }
   }
 
-  private var startNote: String {
-    if shownMode == .ask { return "It asks before each command and each edit; reading files does not ask." }
-    let note = shownMode.note(folder: folderName.map(PlainText.oneLine) ?? "the work folder", temp: temp)
-    return "It starts in \(shownMode.name). \(note)"
+  private var note: String {
+    guard mode == .work else { return "Your own models answer on \(session.host.name)." }
+    return switch shownMode {
+    case .ask: "Commands and edits ask you first."
+    case .auto: "Plain commands and edits run. The rest asks you first."
+    case .bypass: "Commands and edits run without asking."
+    }
   }
 
-  private func choose(_ place: WorkPlace) {
-    if place != self.place { permission = nil }
-    self.place = place
-    place.save(on: session.host.id)
+  private var prompt: String {
+    guard mode == .work else { return "Message" }
+    return place.path.map { "Describe a task for \(PlainText.oneLine(PlainText.lastPart($0)))" } ?? "Describe a task"
   }
 
   private var bar: some View {
     VStack(spacing: 8) {
       if let problem { ProblemLine(text: problem).padding(.horizontal, 12) }
       Composer(
-        session: session, placeholder: mode == .chat ? "Message" : "Give the agent a task", mode: mode, draft: draft,
+        session: session, placeholder: prompt, mode: mode, draft: draft,
         takesImages: model?.takesImages ?? false, isPlanning: false, isBusy: false, blocked: blocked,
         appCommands: mode == .work ? [.plan] : [], send: send,
         stop: {}
@@ -176,11 +161,13 @@ struct NewConversationView: View {
           name: pickedId == nil ? "Model" : host.modelName(pickedId), modelId: pickedId, level: model?.level(thinking)
         ) { isModelOpen = true }
         if mode == .work, place != .none {
-          PillButton(text: shownMode.name, icon: shownMode.icon, tone: shownMode.tone, chevron: false) {
-            isModeOpen = true
-          }
-          .accessibilityLabel("Permission mode: \(shownMode.name)")
+          ModePill(mode: shownMode) { isModeOpen = true }
         }
+      }
+      .padding(.bottom, mode == .work ? 0 : 4)
+      if mode == .work {
+        PlaceTray(session: session, place: place, git: git, recent: recent) { git = $0 } choose: { navigator.choose($0) }
+          .padding(.top, -6)
       }
     }
     .padding(.horizontal, 12)
@@ -221,7 +208,7 @@ struct NewConversationView: View {
     do throws(RemoteError) {
       let conversation = try await session.create(new)
       // The person can be on another page by now, also on a second one like this.
-      guard navigator.path(mode).wrappedValue.last == .new(mode), navigator.newPage[mode] == page else { return }
+      guard navigator.page(mode) == .new, navigator.newPage[mode] == page else { return }
       navigator.draft(conversation.id).giveBack(draft.take())
       navigator.open(.conversation(conversation.id), in: mode)
     } catch {
@@ -291,5 +278,48 @@ struct EngineOffCard: View {
     .frame(maxWidth: .infinity, alignment: .leading)
     .padding(16)
     .card()
+  }
+}
+
+/// The newest conversation that waits for the person, and how many more there are.
+private struct NeedsYouCard: View {
+  let session: HostSession
+  @Environment(Navigator.self) private var navigator
+
+  private var waiting: [Conversation] {
+    ChatMode.allCases.flatMap { session.conversations($0) ?? [] }
+      .filter { session.state?.active[$0.id]?.waiting == true }.sorted { $0.updatedAt > $1.updatedAt }
+  }
+
+  var body: some View {
+    let waiting = waiting
+    Group {
+      if let first = waiting.first {
+        let title = PlainText.oneLine(first.title)
+        Button {
+          navigator.go(to: .conversation(first.id), in: first.mode)
+        } label: {
+          HStack(alignment: .firstTextBaseline, spacing: 12) {
+            StatusDot(color: Theme.warning)
+            VStack(alignment: .leading, spacing: 2) {
+              Text(title.isEmpty ? "New conversation" : title).font(.ui(.body, .medium)).lineLimit(2)
+                .multilineTextAlignment(.leading)
+              Text(waiting.count == 1 ? "Waits for your answer" : "Waits for your answer, and \(waiting.count - 1) more")
+                .font(.ui(.subheadline)).foregroundStyle(Theme.secondary)
+            }
+            Spacer(minLength: 0)
+            Image(systemName: "chevron.right").font(.ui(.footnote)).foregroundStyle(Theme.tertiary)
+          }
+          .padding(.horizontal, 16)
+          .padding(.vertical, 12)
+          .card()
+          .contentShape(.rect)
+        }
+        .buttonStyle(.row)
+        .frame(maxWidth: 420)
+        .transition(.opacity)
+      }
+    }
+    .motion(Motion.smooth, value: waiting.map(\.id))
   }
 }

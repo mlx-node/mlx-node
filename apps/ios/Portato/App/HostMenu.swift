@@ -18,7 +18,7 @@ extension LinkState {
   }
 }
 
-/// The open host's name in the toolbar, with the other hosts, pairing and the settings.
+/// The open host in the toolbar, with the other hosts and the way to pair one more.
 struct HostMenu: View {
   let session: HostSession
   @Environment(Portato.self) private var portato
@@ -30,22 +30,17 @@ struct HostMenu: View {
 
   var body: some View {
     Menu {
-      Picker("Computer", selection: Binding(get: { session.host.id }, set: open)) {
-        ForEach(hosts) { Text($0.name).tag($0.id) }
+      Picker(session.link.word, selection: Binding(get: { session.host.id }, set: open)) {
+        ForEach(hosts) { Label($0.name, systemImage: DeviceKind.icon($0.deviceKind)).tag($0.id) }
       }
-      Section {
-        Button("Pair another computer", systemImage: "plus") { navigator.isPairing = true }
-        Button("Settings", systemImage: "gearshape") { navigator.isSettingsOpen = true }
-      }
+      .pickerStyle(.inline)
+      Button("Pair another computer", systemImage: "plus") { navigator.isPairing = true }
     } label: {
-      HStack(alignment: .firstTextBaseline, spacing: 7) {
-        StatusDot(color: session.link.color, isPulsing: session.link == .connecting)
-        Text(session.host.name).font(.ui(.subheadline, .medium)).lineLimit(1).frame(maxWidth: 170)
-          .fixedSize()
-        Image(systemName: "chevron.down").font(.ui(.caption2, .medium)).foregroundStyle(Theme.tertiary)
-      }
-      .foregroundStyle(Theme.foreground)
-      .padding(.horizontal, 6)
+      Image(systemName: DeviceKind.icon(session.host.deviceKind)).symbolRenderingMode(.monochrome)
+        .overlay(alignment: .topTrailing) {
+          Circle().fill(session.link.color).frame(width: 8, height: 8)
+            .pulse(session.link == .connecting).offset(x: 5, y: -3)
+        }
     }
     .accessibilityLabel("\(session.host.name), \(session.link.word)")
     .accessibilityHint("Opens the list of computers")

@@ -66,6 +66,29 @@ The token and the relay key are in the Keychain, for this device only.
   starts it in Ask, whatever the default in its Settings is.
 - A login card can be answered on the host only. The password never leaves it.
 
+## How a person moves around
+
+```
+Sidebar (drag right, or the menu button)     Page
+┌──────────────────────────┐                ┌──────────────────────────┐
+│ Chat · Work · Engine     │   a tap on     │ the start page, or       │
+│ conversations of Chat by │   a row ──►    │ the conversation, or     │
+│ day, of Work by folder   │                │ the Engine page          │
+│ New chat · search · ⚙    │   ◄── drag     │ message box              │
+└──────────────────────────┘                └──────────────────────────┘
+```
+
+- `App/Navigator.swift` has the state. Each mode keeps its own page, so a change of mode loses nothing. A wide iPad
+  shows the sidebar as a fixed column.
+- A tap on Chat or Work changes the list in the open sidebar. A second tap goes to the page.
+- The sidebar opens with a drag right from any point. Code and tables that are scrolled to the right keep the drag.
+- Work rows are grouped as on the desktop: newest folder first, 5 rows and the running ones, then "Show all".
+  `ConversationGroup` in PortatoKit has the rules.
+- The start page of Work has the folder and the branch under the message box, as the desktop has. The first folder is
+  the one of the newest Work conversation.
+- The rows of the search and of the list are in two lazy stacks. One stack uses a row again for the same conversation
+  and then shows its old text.
+
 ## What a person can do with the agent
 
 | Place on the phone                        | Actions                                                                                      |
@@ -77,7 +100,8 @@ The token and the relay key are in the Keychain, for this device only.
 | Below an answer that did not end normally | Continue, Send again, Pick another model                                                     |
 | The queue above the message box           | Edit, Send now (Work), Remove, Clear                                                         |
 | "+" and `/` in the message box            | Photo, file, folder (Work), web search, Gmail, plan, the host's commands                     |
-| New work                                  | The git branch of the folder                                                                 |
+| Below the box of a new Work conversation  | The folder, or no folder, and the git branch of the folder                                   |
+| Long press on a row in the sidebar        | Rename, Delete                                                                               |
 | The permission sheet                      | The "never allow" rules                                                                      |
 | An email draft                            | Edit, Send, Discard                                                                          |
 
@@ -113,7 +137,7 @@ The app has the desktop app's design system. The values are copies, so change bo
 - The color of a model comes from the order in which this phone first saw the models. The desktop keeps its own order,
   so the same model can have another color there.
 - Muted text is darker than on the desktop in light mode, to keep 4.5:1 on a gray surface.
-- The system parts stay: SF Symbols, the tab bar, sheets, menus and Liquid Glass.
+- The system parts stay: SF Symbols, sheets, menus and Liquid Glass.
 
 The font files in `apps/ios/Portato/Fonts` come from the npm packages. Make them again after an update of a package:
 

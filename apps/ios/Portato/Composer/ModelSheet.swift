@@ -236,3 +236,11 @@ private struct SearchWhenLong: ViewModifier {
     if count > 8 { content.searchable(text: $query, prompt: "Search models") } else { content }
   }
 }
+
+extension HostState? {
+  /// The model's name without its quantization.
+  func modelName(_ id: String?) -> String {
+    guard let id, !id.isEmpty else { return "" }
+    return self?.model(id)?.base ?? PlainText.lastPart(id)
+  }
+}

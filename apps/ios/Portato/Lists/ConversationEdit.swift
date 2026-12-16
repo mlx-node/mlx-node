@@ -17,7 +17,7 @@ struct ConversationEdit {
 private struct ConversationEditModifier: ViewModifier {
   @Binding var edit: ConversationEdit
   let session: HostSession
-  let deleted: () -> Void
+  let deleted: (Conversation) -> Void
 
   func body(content: Content) -> some View {
     content
@@ -68,7 +68,7 @@ private struct ConversationEditModifier: ViewModifier {
     Task {
       do throws(RemoteError) {
         try await session.delete(item.id)
-        deleted()
+        deleted(item)
       } catch {
         edit.problem = error.message
       }
@@ -79,7 +79,7 @@ private struct ConversationEditModifier: ViewModifier {
 extension View {
   /// The rename and delete dialogs of a conversation.
   func conversationEdit(
-    _ edit: Binding<ConversationEdit>, session: HostSession, deleted: @escaping () -> Void = {}
+    _ edit: Binding<ConversationEdit>, session: HostSession, deleted: @escaping (Conversation) -> Void
   ) -> some View {
     modifier(ConversationEditModifier(edit: edit, session: session, deleted: deleted))
   }

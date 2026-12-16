@@ -21,19 +21,14 @@
 
     static func route(_ navigator: Navigator) {
       switch screen {
-      case "work": navigator.tab = .work
-      case "engine", "engine-stopped": navigator.tab = .engine
-      case "settings": navigator.isSettingsOpen = true
-      case "new-chat": navigator.open(.new(.chat), in: .chat)
-      case "new-work", "folder-browser":
-        navigator.tab = .work
-        navigator.open(.new(.work), in: .work)
-      case let name where name.hasPrefix("chat-"): navigator.open(.conversation(name), in: .chat)
-      case let name where name.hasPrefix("work-"):
-        navigator.tab = .work
-        navigator.open(.conversation(name), in: .work)
-      default: break
+      case "engine", "engine-stopped": navigator.pick(.engine)
+      case let name where name.hasPrefix("chat-"): navigator.go(to: .conversation(name), in: .chat)
+      case "work", "new-work", "folder", "folder-browser", "sidebar-work": navigator.go(to: .new, in: .work)
+      case let name where name.hasPrefix("work-"): navigator.go(to: .conversation(name), in: .work)
+      default: navigator.go(to: .new, in: .chat)
       }
+      navigator.isSettingsOpen = screen == "settings"
+      navigator.isSidebarOpen = screen.hasPrefix("sidebar")
     }
 
     /// The transcript index of the tool call whose sheet opens at once.

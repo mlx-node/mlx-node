@@ -16,6 +16,10 @@ nonisolated enum Theme {
   /// Chart lines, meters and the send button. A hue is for a state or a series only.
   static let accent = dynamic(0x353535, 0xBDBEBE)
   static let accentStrong = dynamic(0x1F1F1F, 0xE1E1E1)
+  /// The row of the place that is open.
+  static let picked = foreground.opacity(0.08)
+  /// The soft dark edge behind the open sidebar.
+  static let shade = dynamic(0xD4D4D4, 0x000000)
   static let success = dynamic(0x00774E, 0x55D69F)
   static let warning = dynamic(0x9F6202, 0xF2BD68)
   static let danger = dynamic(0xBB2C54, 0xF0738F)

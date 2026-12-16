@@ -399,6 +399,27 @@ struct PillButton: View {
   }
 }
 
+/// The permission mode as a mark alone, so that the model's name has room. The sheet says the rest.
+struct ModePill: View {
+  let mode: PermissionMode
+  let action: () -> Void
+
+  var body: some View {
+    Button(action: action) {
+      Image(systemName: mode.icon).font(.ui(.footnote, .medium))
+        .foregroundStyle(mode.tone == .neutral ? Theme.foreground : mode.tone.ink)
+        .frame(width: 34, height: 34)
+        .background(mode.tone == .neutral ? .clear : mode.tone.fill, in: .circle)
+        .overlay { if mode.tone == .neutral { Circle().strokeBorder(Theme.border, lineWidth: 1) } }
+        .contentTransition(.symbolEffect(.replace))
+        .frame(minHeight: 44)
+        .contentShape(.rect)
+    }
+    .buttonStyle(.plain)
+    .accessibilityLabel("Permission mode: \(mode.name)")
+  }
+}
+
 /// The model's mark, its name and the thinking level. It opens the model sheet.
 struct ModelPill: View {
   let name: String

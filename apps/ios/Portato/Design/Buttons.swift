@@ -53,6 +53,37 @@ extension ButtonStyle where Self == PortatoButtonStyle {
   }
 }
 
+/// A row or an icon without a frame of its own: it only dims under the finger.
+struct RowButtonStyle: ButtonStyle {
+  func makeBody(configuration: Configuration) -> some View {
+    configuration.label.opacity(configuration.isPressed ? 0.5 : 1).motion(Motion.snappy, value: configuration.isPressed)
+  }
+}
+
+extension ButtonStyle where Self == RowButtonStyle {
+  static var row: RowButtonStyle { RowButtonStyle() }
+}
+
+/// A mark alone, with a touch area around it.
+struct IconButton: View {
+  let name: String
+  let icon: String
+  var area = CGSize(width: 44, height: 44)
+  let action: () -> Void
+
+  init(_ name: String, icon: String, area: CGSize = CGSize(width: 44, height: 44), action: @escaping () -> Void) {
+    (self.name, self.icon, self.area, self.action) = (name, icon, area, action)
+  }
+
+  var body: some View {
+    Button(action: action) {
+      Image(systemName: icon).frame(width: area.width, height: area.height).contentShape(.rect)
+    }
+    .buttonStyle(.row)
+    .accessibilityLabel(name)
+  }
+}
+
 /// A button that shows a spinner while its action runs, and takes no second press in that time.
 struct AsyncButton<Label: View>: View {
   let action: () async -> Void
