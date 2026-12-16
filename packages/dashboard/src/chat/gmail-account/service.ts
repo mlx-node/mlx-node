@@ -650,7 +650,11 @@ export class GmailService implements GmailSource {
    */
   private async sendNow(conversationId: string, callId: string, input: GmailSendInput): Promise<GmailDraftReply> {
     await this.start();
-    const existing = (await this.records(conversationId)).drafts[callId];
+    const existing =
+      (await this.records(conversationId)).drafts[callId] ??
+      (await this.drafts.find(callId).catch((error: unknown) => {
+        throw draftStoreError(error, () => error as Error);
+      }));
     if (existing?.state === 'sent') throw sendError('already-sent');
     if (existing?.state === 'discarded') throw sendError('discarded');
     if (existing?.state === 'unknown') throw sendError('delivery-unknown');

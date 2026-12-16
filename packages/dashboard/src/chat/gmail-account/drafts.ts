@@ -17,7 +17,7 @@
  * draft is not sent.
  */
 
-import { chmod, lstat, mkdir, readFile, unlink } from 'node:fs/promises';
+import { chmod, lstat, mkdir, readdir, readFile, unlink } from 'node:fs/promises';
 import { join } from 'node:path';
 
 import { isGmailId } from '../gmail/result-text.js';
@@ -156,13 +156,20 @@ interface Chain {
   whole: boolean;
 }
 
-/** Of two records of one call, the higher one is kept. */
 const STATE_RANK: Readonly<Record<GmailDraftRecord['state'], number>> = {
   discarded: 0,
   sending: 1,
   unknown: 1,
   sent: 2,
 };
+
+/** Of two records of one call, the one that says more of a delivery stays; of two equal ones, that of `into`. */
+function merge(into: Record<string, GmailDraftRecord>, from: Readonly<Record<string, GmailDraftRecord>>): void {
+  for (const [call, record] of Object.entries(from)) {
+    const held = into[call];
+    if (held === undefined || STATE_RANK[record.state] > STATE_RANK[held.state]) into[call] = record;
+  }
+}
 
 function parseLink(text: string): string {
   try {
@@ -271,48 +278,53 @@ export class GmailDraftStore {
     return ids;
   }
 
-  /**
-   * The fork line of a conversation: the id its file is named after, every id of the line, and its records. Records
-   * that an earlier version wrote to a fork's own file are moved into the shared one here.
-   */
-  private async open(
-    id: string,
-    lines = this.lines(),
-  ): Promise<{ root: string; line: Set<string>; drafts: Record<string, GmailDraftRecord> }> {
-    const own = await this.chainOf(id, lines.parents);
+  /** The id the file of a conversation's fork line is named after, and every id of the line, the nearest first. */
+  private async lineOf(id: string): Promise<{ root: string; line: Set<string> }> {
+    const { parents } = this.lines();
+    const own = await this.chainOf(id, parents);
     if (!own.whole) throw new DraftsUnreadableError();
     const root = own.ids.at(-1);
     if (root === undefined) throw new Error('bad conversation id');
     const line = new Set(own.ids);
-    for (const [tip, parent] of lines.parents) {
+    for (const [tip, parent] of parents) {
       if (parent === null || line.has(tip)) continue;
-      const chain = await this.chainOf(tip, lines.parents);
+      const chain = await this.chainOf(tip, parents);
       if (chain.whole && chain.ids.at(-1) === root) for (const member of chain.ids) line.add(member);
     }
-    const drafts = await this.recordsOf(root);
-    const moved: string[] = [];
-    for (const member of line) {
-      if (member === root) continue;
-      const records = Object.entries(await this.recordsOf(member));
-      if (records.length > 0) moved.push(member);
-      for (const [call, record] of records) {
-        const held = drafts[call];
-        if (held === undefined || STATE_RANK[record.state] > STATE_RANK[held.state]) drafts[call] = record;
-      }
-    }
-    if (moved.length > 0) {
-      await this.write(this.path(root), draftsFileText(drafts));
-      for (const member of moved) await unlink(this.path(member));
-    }
-    return { root, line, drafts };
+    return { root, line };
   }
 
   /**
-   * The records of a conversation's fork line, and the ids of the line; no records when it has no file. Rejects with
-   * {@link DraftsUnreadableError}.
+   * The records of a conversation's fork line, and the ids of the line; no records when it has no file. An earlier
+   * version gave each fork a file of its own: those count too. Rejects with {@link DraftsUnreadableError}.
    */
   read(id: string): Promise<{ drafts: Record<string, GmailDraftRecord>; line: ReadonlySet<string> }> {
-    return this.serial(() => this.open(id));
+    return this.serial(async () => {
+      const { line } = await this.lineOf(id);
+      const drafts = noRecords();
+      for (const member of line) merge(drafts, await this.recordsOf(member));
+      return { drafts, line };
+    });
+  }
+
+  /**
+   * The record of a call in any file. A call id is a UUID, so it is the record of this draft also where the line is
+   * not known any more: an earlier version deleted a fork and did not keep the name of its original.
+   */
+  find(call: string): Promise<GmailDraftRecord | null> {
+    return this.serial(async () => {
+      const names = await readdir(this.dir).catch((error: unknown) => {
+        if (missing(error)) return [];
+        throw new DraftsUnreadableError();
+      });
+      const found = noRecords();
+      for (const name of names) {
+        if (!name.endsWith('.json') || name.endsWith('.fork.json')) continue;
+        const text = await this.textOf(join(this.dir, name)).catch(() => null);
+        if (text?.includes(call) === true) merge(found, parseDraftsFile(text));
+      }
+      return found[call] ?? null;
+    });
   }
 
   /**
@@ -323,8 +335,9 @@ export class GmailDraftStore {
   put(id: string, call: string, record: GmailDraftRecord): Promise<void> {
     return this.serial(async () => {
       if (!isCallId(call)) throw new Error('bad call id');
-      const { root, drafts } = await this.open(id);
+      const { root } = await this.lineOf(id);
       if (this.removed.has(root)) throw new Error('conversation deleted');
+      const drafts = await this.recordsOf(root);
       if (!(call in drafts) && Object.keys(drafts).length >= DRAFTS_MAX) throw new DraftsFullError();
       drafts[call] = record;
       await this.write(this.path(root), draftsFileText(drafts));
@@ -334,24 +347,40 @@ export class GmailDraftStore {
   /** Deletes the record of one call (the draft is open again); rejects when a file did not read or was not written. */
   delete(id: string, call: string): Promise<void> {
     return this.serial(async () => {
-      const { root, drafts } = await this.open(id);
-      if (!(call in drafts)) return;
-      delete drafts[call];
-      await this.write(this.path(root), draftsFileText(drafts));
+      for (const member of (await this.lineOf(id)).line) {
+        const drafts = await this.recordsOf(member);
+        if (!(call in drafts)) continue;
+        delete drafts[call];
+        await this.write(this.path(member), draftsFileText(drafts));
+      }
     });
+  }
+
+  /** Copies the records of one file into another, unless one of them does not read: that one is never written over. */
+  private async fold(from: string, into: string): Promise<void> {
+    let drafts: Record<string, GmailDraftRecord>;
+    try {
+      const records = await this.recordsOf(from);
+      if (Object.keys(records).length === 0) return;
+      drafts = await this.recordsOf(into);
+      merge(drafts, records);
+    } catch {
+      return;
+    }
+    await this.write(this.path(into), draftsFileText(drafts));
   }
 
   /**
    * Before the session of a conversation is deleted, which takes the name of its original with it: the name is kept
-   * when a fork of it stays. Rejects when it could not be, and the conversation must not be deleted then.
+   * when a fork of it stays, and records in its own file (an earlier version) go to the file of the line. Rejects when
+   * one of them could not be written, and the conversation must not be deleted then.
    */
   leave(id: string): Promise<void> {
     return this.serial(async () => {
       const lines = this.lines();
-      await this.open(id, lines).catch((error: unknown) => {
-        if (!(error instanceof DraftsUnreadableError)) throw error;
-      });
       const chain = await this.chainOf(id, lines.parents);
+      const root = chain.ids.at(-1);
+      if (chain.whole && root !== undefined && root !== id) await this.fold(id, root);
       const parent = lines.parents.get(id) ?? null;
       if (parent !== null && (await this.reached(lines, id)).has(id))
         await this.write(this.path(id, '.fork.json'), `${JSON.stringify({ v: 1, forkOf: parent })}\n`);
