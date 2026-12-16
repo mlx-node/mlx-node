@@ -12,8 +12,10 @@ import { fileURLToPath } from 'node:url';
 
 import { MLX_AGENT_MIN_RELEASE } from '@mlx-node/agent/binary';
 import {
+  type CatalogBuild,
   catalogBuildsForHost,
   catalogBuildSlug,
+  catalogFitsMemory,
   type CatalogGpuInfo,
   catalogSupportedOnPlatform,
   catalogTargetForSlug,
@@ -429,9 +431,8 @@ function reachedAgent(result: TurnResult): boolean {
   );
 }
 
-/** What the recommended build of a model depends on. */
+/** The computer that runs the engine: what the recommended build of a model depends on. */
 export interface EngineHost {
-  /** `Infinity` when the engine runs on another computer: its memory is not known here. */
   totalMemBytes: number;
   platform: NodeJS.Platform;
   gpu?: CatalogGpuInfo;
@@ -493,7 +494,8 @@ export interface ChatServiceOptions {
   /** Work: the temp roots Auto covers beside the Work folder. Default: `/tmp` when `resolveTempRoot` accepts it. */
   tempRoots?: readonly AllowedRoot[];
   /** The computer that runs the engine. Default: this one, without a GPU reading. */
-  engineHost?: () => EngineHost;
+  /** Undefined while the facts of another computer are not known: then no build is recommended. */
+  engineHost?: () => EngineHost | undefined;
   username?: string;
   pageGoneMs?: number;
   needlesWaitMs?: number;
@@ -4786,14 +4788,20 @@ export class ChatService {
     const engineHost =
       endpoint === null
         ? undefined
-        : (this.opts.engineHost?.() ?? { totalMemBytes: totalmem(), platform: process.platform });
+        : this.opts.engineHost === undefined
+          ? { totalMemBytes: totalmem(), platform: process.platform }
+          : this.opts.engineHost();
     const order = new Map<string, number>();
+    const marked = new Set<number>();
     const models = served.map((m, index) => {
       const thinking = this.thinkingOf(m);
       const catalog = recommendedCatalogMeta(m);
       const rank =
         catalog === undefined || engineHost === undefined ? -1 : buildRank(m, catalog.recommendedOrder, engineHost);
       if (catalog !== undefined) order.set(m.name, catalog.recommendedOrder * 100 + (rank === -1 ? 99 : rank));
+      // Two copies of the recommended build: one mark.
+      const isRecommendedBuild = catalog !== undefined && rank === 0 && !marked.has(catalog.recommendedOrder);
+      if (isRecommendedBuild) marked.add(catalog.recommendedOrder);
       return {
         id: m.name,
         base: m.base,
@@ -4805,7 +4813,7 @@ export class ChatService {
         family: m.modelType ?? null,
         ...(thinking === undefined ? {} : { thinking }),
         ...(catalog === undefined ? {} : catalog),
-        ...(rank === 0 ? { recommendedBuild: true } : {}),
+        ...(isRecommendedBuild ? { recommendedBuild: true } : {}),
       };
     });
     const resident: ChatHostState['resident'] = [];
@@ -5025,8 +5033,9 @@ function recommendedChatByLabel(platform: NodeJS.Platform = process.platform): M
 const RECOMMENDED_CHAT_BY_LABEL = recommendedChatByLabel();
 
 /**
- * The place of a served model among the builds its catalog entry offers on `host`: 0 is the recommended build, -1 no
- * build of the entry. A GGUF file names its build; one folder can hold more than one. A SafeTensors build is its folder.
+ * The place of a served model among the builds its catalog entry offers on `host`: 0 is the recommended build, -1 none
+ * of them, `Infinity` a model that needs more memory than `host` has. A GGUF file names its build; one folder can hold
+ * more than one. A SafeTensors build is its folder.
  */
 export function buildRank(
   model: { name: string; variant: string; format: 'gguf' | 'mlx' },
@@ -5035,10 +5044,17 @@ export function buildRank(
 ): number {
   const entry = chatCatalog(process.platform)[entryOrder];
   if (entry === undefined) return -1;
-  const own = (model.format === 'gguf' ? model.variant : model.name).toLowerCase();
-  return catalogBuildsForHost(entry, host.totalMemBytes, host.platform, host.gpu).findIndex(
-    (build) => (model.format === 'gguf' ? build.id.toLowerCase() : catalogBuildSlug(build, host.platform)) === own,
-  );
+  if (!catalogFitsMemory(entry, host.totalMemBytes)) return Infinity;
+  // `settleVariants` adds the id to the label of a second copy.
+  const copy = ` (${model.name})`;
+  const label = model.variant.endsWith(copy) ? model.variant.slice(0, -copy.length) : model.variant;
+  const own = (model.format === 'gguf' ? label : model.name).toLowerCase();
+  const isOwn = (build: CatalogBuild): boolean =>
+    (model.format === 'gguf' ? build.id.toLowerCase() : catalogBuildSlug(build, host.platform)) === own;
+  const rank = catalogBuildsForHost(entry, host.totalMemBytes, host.platform, host.gpu).findIndex(isOwn);
+  if (rank !== -1) return rank;
+  const build = entry.builds.find(isOwn);
+  return build !== undefined && !catalogFitsMemory(build, host.totalMemBytes) ? Infinity : -1;
 }
 
 export function recommendedCatalogMeta(

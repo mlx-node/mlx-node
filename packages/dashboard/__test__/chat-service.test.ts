@@ -1053,7 +1053,7 @@ describe('Chat service — engine facts and unload', () => {
       format: 'gguf' as const,
     });
     let snapshot = liveWith([], []);
-    let memory = 128;
+    let memory: number | null = 128;
     const fake = fakeService('chat-basic', {
       mutate: scripted,
       endpointModels: [
@@ -1076,7 +1076,7 @@ describe('Chat service — engine facts and unload', () => {
         { name: 'qwen3.8-27b', path: '/models/qwen3.8-27b', base: 'Qwen3.8-27B', variant: 'BF16', format: 'mlx' },
       ],
       live: { subscribe: () => () => {}, readNow: async () => snapshot },
-      engineHost: () => ({ totalMemBytes: memory * 2 ** 30, platform: 'darwin' }),
+      engineHost: () => (memory === null ? undefined : { totalMemBytes: memory * 2 ** 30, platform: 'darwin' }),
     });
     try {
       const read = async () => {
@@ -1087,9 +1087,14 @@ describe('Chat service — engine facts and unload', () => {
         'Qwen4-35B-A3B-UD-Q6_K',
         ['Qwen3.8-27B-UD-Q4_K_XL', 'Qwen4-35B-A3B-UD-Q6_K', 'inkling-2-mini'],
       ]);
-      // An engine on another computer: its memory is not known.
-      memory = Infinity;
-      expect((await read())[0]).toBe('Qwen4-35B-A3B-UD-Q6_K');
+      // An engine on another computer before that computer said what it has: no mark, the same default model.
+      memory = null;
+      const unknown = await read();
+      expect(unknown[0]).toMatch(/^Qwen4-35B-A3B-/);
+      expect(unknown[1]).toEqual([]);
+      // Qwen4 and Qwen4 UD-Q6_K need more memory than this: they are no default.
+      memory = 24;
+      expect((await read())[0]).toBe('Inkling-2-Mini-UD-Q4_K_M');
       memory = 36;
       expect(await read()).toEqual([
         'Qwen4-35B-A3B-UD-Q4_K_XL',
@@ -1100,6 +1105,29 @@ describe('Chat service — engine facts and unload', () => {
       expect((await read())[0]).toBe('DaisyRose-27B-Q4_K_XL');
       snapshot = liveWith([], ['DaisyRose-27B-Q4_K_XL', 'Qwen3.8-27B-UD-Q4_K_M']);
       expect((await read())[0]).toBe('Qwen3.8-27B-UD-Q4_K_M');
+    } finally {
+      await fake.close();
+    }
+  });
+
+  it('marks one of two copies of the recommended build', async () => {
+    const copy = (folder: string, variant: string) => ({
+      name: `${folder}-${variant}`,
+      path: `/models/${folder}/Qwen4-35B-A3B-${variant}.gguf`,
+      base: 'Qwen4-35B-A3B',
+      // The label that `settleVariants` gives two equal builds.
+      variant: variant === 'UD-Q6_K' ? `${variant} (${folder}-${variant})` : variant,
+      format: 'gguf' as const,
+    });
+    const fake = fakeService('chat-basic', {
+      mutate: scripted,
+      endpointModels: [copy('a', 'UD-Q4_K_XL'), copy('b', 'UD-Q6_K'), copy('c', 'UD-Q6_K')],
+      engineHost: () => ({ totalMemBytes: 64 * 2 ** 30, platform: 'darwin' }),
+    });
+    try {
+      const { models, defaultModelId } = await fake.service.state();
+      expect(defaultModelId).toBe('b-UD-Q6_K');
+      expect(models.filter((m) => m.recommendedBuild === true).map((m) => m.id)).toEqual(['b-UD-Q6_K']);
     } finally {
       await fake.close();
     }

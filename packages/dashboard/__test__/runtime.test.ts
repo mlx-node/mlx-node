@@ -14,6 +14,7 @@ import type { MainApiContext, WorkerApiContext } from '../src/api/context.js';
 import { dispatchMain, dispatchWorker, routeThreadFor } from '../src/api/dispatch.js';
 import { ROUTES } from '../src/api/routes.js';
 import { MemorySecretStore } from '../src/chat/providers/secrets.js';
+import type { ChatHostState } from '../src/chat/types.js';
 import type { LiveEvent } from '../src/live.js';
 import { AccountStore } from '../src/onepassword/accounts.js';
 import type { PeekRequest } from '../src/onepassword/peek-types.js';
@@ -623,6 +624,65 @@ describe('dashboard runtime — Password book', () => {
       const cleared = { action: 'set-token-link', hostId: 'studio', link: null };
       await vi.waitFor(() => expect(remoteCalls).toEqual([sent, cleared]), { timeout: 5_000 });
       expect(await hosts()).toEqual(['lab']);
+    } finally {
+      expect(await withDeadline(wired.close(), 10_000)).not.toBe('HUNG');
+    }
+  });
+});
+
+describe('dashboard runtime — an engine on another computer', () => {
+  it('recommends the build for that computer, not for this one', async () => {
+    const asked: unknown[] = [];
+    const model = (name: string, variant: string, format: 'gguf' | 'mlx') => ({
+      name,
+      path: `/models/${name}`,
+      base: 'Qwen4-35B-A3B',
+      variant,
+      format,
+    });
+    const wired = createDashboardRuntime({
+      chat: {
+        tempRoots: [],
+        root: join(base, 'chat'),
+        homeDir: join(base, 'home'),
+        secrets: new MemorySecretStore(),
+        readEndpoint: async () => ({
+          version: 1,
+          pid: 1,
+          url: 'http://127.0.0.1:1',
+          token: 'x',
+          models: [
+            model('Qwen4-35B-A3B-UD-Q6_K', 'UD-Q6_K', 'gguf'),
+            model('qwen4-35b-a3b-nvfp4-mxfp8', 'NVFP4-MXFP8', 'mlx'),
+          ],
+        }),
+      },
+      agentHome: join(base, 'agent-home'),
+      dbPath: ':memory:',
+      tracesDir,
+      modelsDir,
+      remoteControl: (request) => {
+        if (request.action === 'host-api') asked.push(request);
+        const gpu = { backend: 'cuda', totalMemoryBytes: 128 * 2 ** 30, isUnifiedMemory: true };
+        const body = { totalMemBytes: 128 * 2 ** 30, diskFreeBytes: null, platform: 'linux', gpu, engineControl: true };
+        return Promise.resolve({ ok: true, status: 200, body });
+      },
+    });
+    const marked = async (): Promise<unknown> => {
+      const res = await wired.call({ method: 'GET', path: '/api/chat/state' });
+      if (!res.ok) return res;
+      const { models, defaultModelId } = res.body as ChatHostState;
+      return [defaultModelId, models.filter((m) => m.recommendedBuild === true).map((m) => m.id)];
+    };
+    try {
+      const state = defaultUnavailableRemoteState();
+      const active = { ...state.active, mode: 'remote-engine' as const, status: 'connected' as const, hostId: 'spark' };
+      wired.setRemoteState({ ...state, available: true, active });
+      await vi.waitFor(
+        async () => expect(await marked()).toEqual(['qwen4-35b-a3b-nvfp4-mxfp8', ['qwen4-35b-a3b-nvfp4-mxfp8']]),
+        { timeout: 5_000 },
+      );
+      expect(asked).toEqual([{ action: 'host-api', hostId: 'spark', method: 'GET', path: 'host' }]);
     } finally {
       expect(await withDeadline(wired.close(), 10_000)).not.toBe('HUNG');
     }

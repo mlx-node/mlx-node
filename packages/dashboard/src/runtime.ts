@@ -89,7 +89,7 @@ import {
   systemOneHistoryPath,
 } from './paths.js';
 import { createRemoteFeed } from './remote/feed.js';
-import type { RemoteState } from './remote/types.js';
+import type { ManagedHostInfo, RemoteState } from './remote/types.js';
 import type { ChatScope } from './rpc/protocol.js';
 import { SystemOneService, type SystemOneJobSnapshot } from './systemone.js';
 import { WhatsNewStore } from './whats-new.js';
@@ -849,8 +849,29 @@ export function createDashboardRuntime(opts: DashboardRuntimeOptions = {}): Dash
   };
   let engineGpu: CatalogGpuInfo | undefined;
   let engineGpuAsked = false;
-  const engineHost = (): EngineHost => {
-    if (isRemoteEngineActive()) return { totalMemBytes: Infinity, platform: 'darwin' };
+  /** The facts of the computer whose engine this app uses, asked once for each connection. */
+  let remoteHost: { source: string; host?: EngineHost } | null = null;
+  const remoteEngineHost = (active: RemoteState['active']): EngineHost | undefined => {
+    const source = engineSourceKey(active);
+    if (remoteHost?.source === source) return remoteHost.host;
+    const asked: NonNullable<typeof remoteHost> = { source };
+    remoteHost = asked;
+    if (active.hostId !== null && opts.remoteControl !== undefined) {
+      opts.remoteControl({ action: 'host-api', hostId: active.hostId, method: 'GET', path: 'host' }).then(
+        (res) => {
+          const info = res.ok ? (res.body as ManagedHostInfo | null) : null;
+          if (info === null || remoteHost !== asked) return;
+          asked.host = { totalMemBytes: info.totalMemBytes, platform: info.platform, gpu: info.gpu };
+          chat.modelsChanged();
+        },
+        () => {},
+      );
+    }
+    return undefined;
+  };
+  const engineHost = (): EngineHost | undefined => {
+    const active = remoteFeed.current()?.active;
+    if (active?.mode === 'remote-engine') return remoteEngineHost(active);
     if (!engineGpuAsked && process.platform !== 'darwin') {
       engineGpuAsked = true;
       void hostGpu().then((gpu) => {
