@@ -27,7 +27,7 @@ There are already some wild used inference implementations for your reference:
 - [docs/cli.md](docs/cli.md) — `mlx download`, `mlx convert`, `mlx launch claude`
 - [docs/convert-quantize.md](docs/convert-quantize.md) — Convert/quantize internals: on-disk formats, recipe decision engine, GGUF import, provenance, gotchas
 - [docs/dashboard.md](docs/dashboard.md) — Control Panel window (Portato desktop app) for models/sessions/metrics/cache; `app://` + MessagePort, no HTTP server, no `mlx dashboard`
-- [docs/ios-app.md](docs/ios-app.md) — Portato for iPhone (`apps/ios`): SwiftUI app + PortatoKit, a client of the desktop app's Remote access; pairing, pinned post-quantum TLS, relay, dev host
+- [docs/ios-app.md](docs/ios-app.md) — Portato for iPhone (`apps/ios`): SwiftUI app + PortatoKit, a client of the desktop app's Remote access; pairing, pinned post-quantum TLS, relay, dev host, TestFlight
 
 ## Build, test, lint
 

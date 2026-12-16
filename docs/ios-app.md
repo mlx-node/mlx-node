@@ -176,6 +176,40 @@ does not keep `requiredLocalEndpoint`, and a listener with `acceptLocalOnly` ref
   -destination 'platform=iOS Simulator,name=iPhone 18 Pro' -derivedDataPath ../build)
 ```
 
+### TestFlight
+
+`.github/workflows/ios-testflight.yml` sends the app to TestFlight. Each merge to `main` that changes `apps/ios` makes a
+build. A manual run on `main` makes one too.
+
+```
+pull request   test → archive
+main           test → archive (no signature) → sign + upload → App Store Connect → internal testers
+                                                  │
+                                                  └ the API key of `desktop-release`, Apple's cloud certificate
+```
+
+What it needs at Apple:
+
+| Where                       | Value                                                                                        |
+| --------------------------- | -------------------------------------------------------------------------------------------- |
+| App ID                      | `ai.mlxnode.ios`, with no capability. Nobody can change it after the first upload            |
+| App Store Connect           | "Portato: Your Own AI" (Apple ID 6848149991). Another developer has the name "Portato"       |
+| TestFlight group            | "Internal", with automatic distribution. Its testers must be users of App Store Connect      |
+| API key (`APPLE_API_KEY_*`) | The access Admin. Apple refuses cloud signing to a key with a lower one, such as App Manager |
+
+Nobody can give an existing key more access: make a new key, and change `APPLE_API_KEY_P8` and `APPLE_API_KEY_ID` in the
+`desktop-release` environment. The Mac app's notarization uses the same key.
+
+Apple processes a build for some minutes after the upload. Then TestFlight offers it to the group.
+
+- The version is `MARKETING_VERSION` in the project, apart from the desktop app's version. The build number is
+  `<run number>.<attempt>` of the workflow, so a build leads back to its commit.
+- `ITSAppUsesNonExemptEncryption` is false in `Info.plist`, because the app only uses the encryption of iOS (CryptoKit,
+  Network.framework, Keychain). Change it before the app gets a cipher of its own or a crypto library.
+- `PrivacyInfo.xcprivacy` gives the reason for `UserDefaults`. App Store Connect refuses a build that uses another
+  [API of Apple's list](https://developer.apple.com/documentation/bundleresources/describing-use-of-required-reason-api)
+  with no reason there.
+
 ### A host to try it with
 
 `dev:remote-host` puts the real gateway in front of the dashboard's fixture data and its scripted agent. It uses a
