@@ -112,7 +112,8 @@ struct Sidebar: View {
       ForEach(groups) { group in
         let shown = rows(of: group, active: active)
         header(group)
-        ForEach(shown) { row($0) }
+        // The stack uses a row again for a conversation that changes its section, with its old marks.
+        ForEach(shown) { item in row(item).id(RowID(kind: group.kind, conversation: item.id)) }
         if case .folder = group.kind, group.items.count > 5 { more(group) }
       }
       .id(mode)
@@ -143,6 +144,11 @@ struct Sidebar: View {
       .accessibilityElement(children: .ignore)
       .accessibilityLabel("Loading conversations")
     }
+  }
+
+  private struct RowID: Hashable {
+    let kind: ConversationGroup.Kind
+    let conversation: String
   }
 
   private func rows(of group: ConversationGroup, active: [String: HostState.Active]) -> [Conversation] {

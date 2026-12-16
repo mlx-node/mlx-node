@@ -18,19 +18,7 @@ struct SettingsView: View {
     NavigationStack {
       ScrollView {
         VStack(alignment: .leading, spacing: 24) {
-          section("This device") {
-            DeviceNameRow(vault: portato.vault)
-          } note: {
-            Text(
-              "Your computers show this name. iOS does not tell an app the name that you gave this device."
-            )
-          }
-          section("Paired computers") {
-            ForEach(hosts) { host in
-              if host.id != hosts.first?.id { Divider().overlay(Theme.border) }
-              HostCard(host: host, link: host.id == session.host.id ? session.link : nil) { forgetting = host }
-            }
-          }
+          if session.isDemo { demo } else { computers }
           section("About") {
             LabeledContent("Version", value: version).settingsRow()
             if let url = URL(string: "https://portato.si") {
@@ -69,6 +57,35 @@ struct SettingsView: View {
     }
     .foregroundStyle(Theme.foreground)
     .tint(Theme.foreground)
+  }
+
+  @ViewBuilder private var computers: some View {
+    section("This device") {
+      DeviceNameRow(vault: portato.vault)
+    } note: {
+      Text("Your computers show this name. iOS does not tell an app the name that you gave this device.")
+    }
+    section("Paired computers") {
+      ForEach(hosts) { host in
+        if host.id != hosts.first?.id { Divider().overlay(Theme.border) }
+        HostCard(host: host, link: host.id == session.host.id ? session.link : nil) { forgetting = host }
+      }
+    }
+  }
+
+  private var demo: some View {
+    section("Demo") {
+      Button {
+        dismiss()
+        portato.leaveDemo()
+      } label: {
+        Label("Leave the demo", systemImage: "rectangle.portrait.and.arrow.right")
+          .frame(maxWidth: .infinity, alignment: .leading).settingsRow()
+      }
+      .buttonStyle(.row)
+    } note: {
+      Text("The computer in this demo is not real. Nothing is saved, and nothing is sent. Leave the demo to pair your own.")
+    }
   }
 
   private func section(

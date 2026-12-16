@@ -30,11 +30,17 @@ struct HostMenu: View {
 
   var body: some View {
     Menu {
-      Picker(session.link.word, selection: Binding(get: { session.host.id }, set: open)) {
-        ForEach(hosts) { Label($0.name, systemImage: DeviceKind.icon($0.deviceKind)).tag($0.id) }
+      if session.isDemo {
+        Section(session.host.name) {
+          Button("Leave the demo", systemImage: "rectangle.portrait.and.arrow.right") { portato.leaveDemo() }
+        }
+      } else {
+        Picker(session.link.word, selection: Binding(get: { session.host.id }, set: open)) {
+          ForEach(hosts) { Label($0.name, systemImage: DeviceKind.icon($0.deviceKind)).tag($0.id) }
+        }
+        .pickerStyle(.inline)
+        Button("Pair another computer", systemImage: "plus") { navigator.isPairing = true }
       }
-      .pickerStyle(.inline)
-      Button("Pair another computer", systemImage: "plus") { navigator.isPairing = true }
     } label: {
       Image(systemName: DeviceKind.icon(session.host.deviceKind)).symbolRenderingMode(.monochrome)
         .overlay(alignment: .topTrailing) {
@@ -43,7 +49,7 @@ struct HostMenu: View {
         }
     }
     .accessibilityLabel("\(session.host.name), \(session.link.word)")
-    .accessibilityHint("Opens the list of computers")
+    .accessibilityHint(session.isDemo ? "Opens the way out of the demo" : "Opens the list of computers")
   }
 
   private func open(_ id: String) {

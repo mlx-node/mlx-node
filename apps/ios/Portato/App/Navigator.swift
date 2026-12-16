@@ -48,10 +48,10 @@ final class Draft {
 final class Navigators {
   private var byHost: [String: Navigator] = [:]
 
-  func of(_ host: String) -> Navigator {
-    if let navigator = byHost[host] { return navigator }
-    let navigator = Navigator(host: host)
-    byHost[host] = navigator
+  func of(_ session: HostSession) -> Navigator {
+    if let navigator = byHost[session.id] { return navigator }
+    let navigator = Navigator(host: session.isDemo ? nil : session.id)
+    byHost[session.id] = navigator
     return navigator
   }
 
@@ -75,7 +75,8 @@ final class Navigator {
   private(set) var place: WorkPlace
   var isPairing = false
   var isSettingsOpen = false
-  private let host: String
+  /// Nil in the demo: this device then keeps neither the mode nor the folder.
+  private let host: String?
   @ObservationIgnored private var drafts: [String: Draft] = [:]
   @ObservationIgnored private var mails: [String: MailEdit] = [:]
   /// How often the person began something new in a mode. A first message that is on its way belongs to one beginning.
@@ -83,10 +84,11 @@ final class Navigator {
   /// By conversation: the text of the message that a started rewind removes.
   @ObservationIgnored var rewinding: [String: String] = [:]
 
-  init(host: String) {
+  init(host: String?) {
     self.host = host
-    let mode = UserDefaults.standard.string(forKey: Self.modeKey).flatMap(ChatMode.init) ?? .chat
-    (self.mode, area, place) = (mode, .mode(mode), WorkPlace.last(on: host))
+    let last = host == nil ? nil : UserDefaults.standard.string(forKey: Self.modeKey)
+    let mode = last.flatMap(ChatMode.init) ?? .chat
+    (self.mode, area, place) = (mode, .mode(mode), host.map(WorkPlace.last) ?? .none)
   }
 
   private static let modeKey = "lastMode"
@@ -108,13 +110,13 @@ final class Navigator {
     self.area = area
     guard case .mode(let mode) = area else { return }
     self.mode = mode
-    UserDefaults.standard.set(mode.rawValue, forKey: Self.modeKey)
+    if host != nil { UserDefaults.standard.set(mode.rawValue, forKey: Self.modeKey) }
   }
 
   func choose(_ place: WorkPlace) {
     beginnings[.work, default: 0] += 1
     self.place = place
-    place.save(on: host)
+    if let host { place.save(on: host) }
   }
 
   /// The place of a person who has not chosen one: that of the newest Work conversation, as on the desktop.

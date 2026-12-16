@@ -51,8 +51,12 @@ struct ModelMark: View {
   private static let key = "modelColors"
   private static var names = UserDefaults.standard.stringArray(forKey: key) ?? []
 
-  static func look(_ name: String) -> (color: Color, isRing: Bool) {
-    let index = names.firstIndex(of: name) ?? add(name)
+  /// The models of the demo, which the phone does not keep.
+  private static var demoNames: [String] = []
+
+  static func look(_ name: String, isDemo: Bool) -> (color: Color, isRing: Bool) {
+    if isDemo, !demoNames.contains(name) { demoNames.append(name) }
+    let index = isDemo ? demoNames.firstIndex(of: name) : names.firstIndex(of: name) ?? add(name)
     guard let index, index < Theme.series.count * 2 else { return (Theme.seriesOther, false) }
     return (Theme.series[index % Theme.series.count], index >= Theme.series.count)
   }
@@ -68,9 +72,10 @@ struct ModelMark: View {
 /// A model's name beside numbers, with the model's color.
 struct ModelName: View {
   let model: String
+  @Environment(\.isDemo) private var isDemo
 
   var body: some View {
-    let look = ModelColors.look(model)
+    let look = ModelColors.look(model, isDemo: isDemo)
     HStack(alignment: .firstTextBaseline, spacing: 8) {
       if look.isRing {
         StatusDot(color: .clear).overlay { Circle().strokeBorder(look.color, lineWidth: 2) }

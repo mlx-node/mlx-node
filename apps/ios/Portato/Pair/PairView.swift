@@ -45,6 +45,7 @@ struct DeviceNameRow: View {
 struct PairView: View {
   let vault: HostVault
   let isFirstRun: Bool
+  var tryDemo: (() -> Void)?
   let open: (SavedHost) -> Void
 
   @State private var browser = NearbyBrowser()
@@ -54,7 +55,7 @@ struct PairView: View {
   var body: some View {
     PairStart(
       vault: vault, hosts: browser.hosts, isDenied: browser.isDenied, isFirstRun: isFirstRun,
-      send: send
+      tryDemo: tryDemo, send: send
     )
     .onAppear { browser.start() }
     .onDisappear { browser.stop() }
@@ -99,6 +100,7 @@ struct PairStart: View {
   let hosts: [NearbyHost]
   let isDenied: Bool
   let isFirstRun: Bool
+  var tryDemo: (() -> Void)?
   let send: (PairRequest) -> Void
   @Environment(\.dismiss) private var dismiss
   @Environment(\.accessibilityReduceMotion) private var reduce
@@ -117,6 +119,10 @@ struct PairStart: View {
                 Theme.secondary)
             }
             .id("end")
+            if let tryDemo {
+              Button("Try the demo", action: tryDemo).buttonStyle(.portato(.plain))
+                .accessibilityHint("Shows the app without a computer")
+            }
           }
           .padding(.horizontal, 20)
           .padding(.top, isFirstRun ? 32 : 8)

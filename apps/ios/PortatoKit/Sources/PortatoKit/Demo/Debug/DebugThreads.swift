@@ -1,13 +1,11 @@
 #if DEBUG
-  import PortatoKit
-
-  nonisolated extension DemoData {
-    static func thread(_ id: String) -> DemoThread {
+  extension DemoData {
+    static func debugThread(_ id: String) -> DemoThread {
       if let special = special(id) { return special }
       if id.hasPrefix("chat") { return chat(id) }
-      var thread = DemoThread(id: id, isWork: true, title: "Fix the watering reminder")
+      var thread = DemoThread(id, .work, "Fix the watering reminder", ago: 20)
       thread.entries = id == "work-rows" || id == "work-diff" || id == "work-output" ? rows : shortWork
-      thread.isBusy = true
+      thread.turn = turn(12)
       thread.marks = [
         ["kind": "allowed", "at": time(200), "mode": "auto", "toolCallId": "t2"],
         ["kind": "mode", "at": time(260), "mode": "ask", "from": "auto", "by": "user"],
@@ -15,26 +13,32 @@
       switch id {
       case "work-rows", "work-diff", "work-output": thread.title = "Move the settings to one file"
       case "work-reading": break
-      case "work-mode", "work-model", "work-model-builds", "work-model-more": thread.isBusy = false
+      case "work-mode", "work-model", "work-model-builds", "work-model-more": thread.turn = nil
       case "work-queue":
         thread.queue = [
           ["id": "q1", "text": "Then run the tests again", "files": [], "queuedAt": time(9)],
           ["id": "q2", "text": "And write a short note for the changelog", "files": [], "queuedAt": time(4)],
         ]
-      default: thread.interactions = ask(id)
+      default:
+        thread.cards = ask(id)
+        thread.steps = [.think(thought), .say(answer)]
       }
       return thread
     }
 
     private static func chat(_ id: String) -> DemoThread {
-      var thread = DemoThread(id: id, isWork: false, title: "How does a heat pump work?")
+      var thread = DemoThread(id, .chat, "How does a heat pump work?", ago: 20)
       thread.entries = [
         entry("user", 900, ["text": "Which small camera is best for a hiking trip?"]),
         entry("assistant", 890, end: 880, ["text": .string(markdown)]),
         entry("turn-end", 880, ["stopReason": "end_turn"]),
         entry("user", 60, ["text": "How does a heat pump work? Keep it simple."]),
       ]
-      if id == "chat-stream" { return thread }
+      if id == "chat-stream" {
+        thread.turn = turn()
+        thread.steps = [.think(thought), .say(answer)]
+        return thread
+      }
       thread.title = "Compare three small cameras"
       let text = id == "chat-photo" ? "What plant is this?" : "Compare three small cameras for a hiking trip."
       var user: [String: JSON] = ["text": .string(text)]
@@ -68,27 +72,6 @@
       should say that it falls with the temperature, because that is the usual worry.
 
       The answer should be short. The loop first, then the number, then when it is a good choice.
-      """
-
-    static let answer = """
-      A heat pump **moves** heat. It does not make heat, so it uses much less power than a plain electric heater.
-
-      1. A cold liquid takes heat from the outside air.
-      2. A compressor makes it hot.
-      3. The heat goes into your rooms, and the liquid is cold again.
-
-      | Heater | Heat for 1 kWh |
-      | --- | ---: |
-      | Electric | 1 kWh |
-      | Heat pump | 3 to 4 kWh |
-
-      In code the idea is one line:
-
-      ```python
-      heat_out = power_in * cop  # cop is 3 to 4
-      ```
-
-      On very cold days it has to work harder, so the number goes down.
       """
 
     static let markdown = """
@@ -134,20 +117,6 @@
       tool("t1", "grep", ["pattern": "nextReminder"], 108, output: "src/reminders.ts:41\nsrc/reminders.ts:88"),
       tool("t2", "read_file", ["path": "/Users/mia/Code/garden-app/src/reminders.ts"], 106, output: "export …"),
     ]
-
-    static func tool(
-      _ id: String, _ name: String, _ input: JSON, _ ago: Double, output: String? = nil, status: String = "completed",
-      _ more: [String: JSON] = [:]
-    ) -> JSON {
-      var fields = more
-      fields["id"] = .string(id)
-      fields["name"] = .string(name)
-      fields["title"] = fields["title"] ?? .string(name)
-      fields["status"] = .string(status)
-      fields["input"] = .string(input.encodedText())
-      if let output { fields["output"] = .string(output) }
-      return entry("tool", ago, end: status == "completed" || status == "failed" ? ago - 1 : nil, fields)
-    }
 
     private static let rows: [JSON] = [
       entry("user", 300, ["text": "Move all settings to one file and keep the old names working."]),

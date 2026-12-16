@@ -17,9 +17,15 @@ extension LinkProblem {
   var needsPairing: Bool { self == .notPaired || self == .identityChanged }
 }
 
-/// One slim line under the toolbar while the host is not connected.
+extension EnvironmentValues {
+  /// The open host is the demo, so this device keeps nothing of it.
+  @Entry var isDemo = false
+}
+
+/// One slim line under the toolbar while the host is not connected, and always in the demo.
 private struct LinkBanner: View {
   let session: HostSession
+  @Environment(Portato.self) private var portato
   @Environment(Navigator.self) private var navigator
   @State private var isLate = false
   /// Why the link was down before this try. The line stays during the try, so that the page does not jump.
@@ -28,15 +34,20 @@ private struct LinkBanner: View {
   var body: some View {
     Group {
       switch session.link {
-      case .online: EmptyView()
+      case .online:
+        if session.isDemo {
+          row("theatermasks", "This is a demo. Nothing here is real.", .neutral) {
+            Button("Leave") { portato.leaveDemo() }.bannerButton().accessibilityLabel("Leave the demo")
+          }
+        }
       case .connecting:
         if let last {
-          row(text: last.sentence(session.host), tone: .warning) { Spinner(tone: .neutral) }
+          row(text: last.sentence(session.host)) { Spinner(tone: .neutral) }
         } else if isLate {
-          row(text: "Connecting to \(session.host.name)…", tone: .warning) { Spinner(tone: .neutral) }
+          row(text: "Connecting to \(session.host.name)…") { Spinner(tone: .neutral) }
         }
       case .offline(let problem, let retryAt):
-        row(text: problem.sentence(session.host), tone: .warning) {
+        row(text: problem.sentence(session.host)) {
           if problem.needsPairing {
             Button("Pair again") { navigator.isPairing = true }.bannerButton()
           } else if let retryAt {
@@ -68,9 +79,13 @@ private struct LinkBanner: View {
     }
   }
 
-  private func row(text: String, tone: Tone, @ViewBuilder end: () -> some View) -> some View {
+  private func row(text: String, @ViewBuilder end: () -> some View) -> some View {
+    row("wifi.exclamationmark", text, .warning, end: end)
+  }
+
+  private func row(_ icon: String, _ text: String, _ tone: Tone, @ViewBuilder end: () -> some View) -> some View {
     HStack(spacing: 12) {
-      Image(systemName: "wifi.exclamationmark").foregroundStyle(tone.color).accessibilityHidden(true)
+      Image(systemName: icon).foregroundStyle(tone.color).accessibilityHidden(true)
       Text(text).fixedSize(horizontal: false, vertical: true)
       Spacer(minLength: 0)
       end()

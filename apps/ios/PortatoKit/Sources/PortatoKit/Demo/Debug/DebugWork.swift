@@ -1,9 +1,6 @@
 #if DEBUG
-  import PortatoKit
-  import UIKit
-
   /// Conversations with background work, emails and ends that need an action.
-  nonisolated extension DemoData {
+  extension DemoData {
     static func special(_ id: String) -> DemoThread? {
       switch id {
       case "work-live", "work-activity", "work-agent", "work-goal": live(id)
@@ -15,9 +12,8 @@
     }
 
     private static func live(_ id: String) -> DemoThread {
-      var thread = DemoThread(id: id, isWork: true, title: "Compare every screen")
-      thread.isHot = true
-      thread.isBusy = id != "work-goal"
+      var thread = DemoThread(id, .work, "Compare every screen", ago: 20)
+      thread.turn = id == "work-goal" ? nil : turn(12)
       thread.neverRules = 2
       thread.entries = [
         entry("user", 900, ["text": "Open each screen on both phones, compare them, and fix what is different."]),
@@ -69,7 +65,7 @@
         tool("t6", "run_terminal_command", ["command": "git diff --stat"], 70, output: " 3 files changed"),
       ]
       if id == "work-goal" { thread.entries.append(entry("turn-end", 60, ["stopReason": "end_turn"])) }
-      thread.live = [
+      thread.more["live"] = [
         "helpers": [
           helper("a4", "tool", "Compare the chat list", 12, 41), helper("a5", "thinking", "", 8, 22),
           helper("c2", "writing", "", 14, 37),
@@ -91,8 +87,8 @@
         ],
         "schedules": [["id": "s1", "nextTs": time(-420)]], "stoppedByYou": [],
       ]
-      thread.runs = [["runId": "r", "name": "Check every screen", "status": "active", "live": true]]
-      thread.commands = commands
+      thread.more["runs"] = [["runId": "r", "name": "Check every screen", "status": "active", "live": true]]
+      thread.more["commands"] = commands
       return thread
     }
 
@@ -125,10 +121,9 @@
     ]
 
     private static func idle(_ id: String) -> DemoThread {
-      var thread = DemoThread(id: id, isWork: true, title: "Fix the watering reminder")
-      thread.isHot = true
+      var thread = DemoThread(id, .work, "Fix the watering reminder", ago: 20)
       thread.neverRules = 2
-      thread.commands = commands
+      thread.more["commands"] = commands
       thread.entries = [
         entry("user", 300, ["text": "The watering reminder fires twice on days with a time change. Find out why and fix it."]),
         tool("t1", "grep", ["pattern": "nextReminder"], 290, output: "src/reminders.ts:41"),
@@ -147,7 +142,7 @@
     }
 
     private static func ended(_ id: String) -> DemoThread {
-      var thread = DemoThread(id: id, isWork: false, title: "A long story about a lighthouse")
+      var thread = DemoThread(id, .chat, "A long story about a lighthouse", ago: 20)
       thread.entries = [
         entry("user", 90, ["text": "Write a long story about a lighthouse keeper who collects clocks."]),
         entry("assistant", 84, end: 60, ["text": "The lamp turned once every nine seconds. Ansel had set all forty clocks by it, and no clock in the tower had ever agreed with another. On the first night of"]),
@@ -164,7 +159,7 @@
     }
 
     private static func mail(_ id: String) -> DemoThread {
-      var thread = DemoThread(id: id, isWork: false, title: "Answer the landlord")
+      var thread = DemoThread(id, .chat, "Answer the landlord", ago: 20)
       let letter = "Hello Ms. Weber,\n\nTuesday at 10:00 works for me. Please ring the bell twice.\n\nKind regards,\nMia"
       thread.entries = [
         entry("user", 90, ["text": "Answer the landlord: Tuesday at 10 is fine."]),
@@ -188,15 +183,6 @@
       entry("assistant", 210, ["text": "Two files still use the old names: `src/theme.ts` and `src/card.ts`. I look at the mobile app next."]),
     ]
 
-    static let providers: JSON = [
-      "search": "duckduckgo", "firecrawl": false,
-      "providers": [
-        ["id": "duckduckgo", "role": "search", "configured": true], ["id": "exa", "role": "search", "configured": true],
-        ["id": "deepseek", "role": "search", "configured": false], ["id": "brave", "role": "search", "configured": false],
-        ["id": "firecrawl", "role": "fetch", "configured": false],
-      ],
-    ]
-
     static let gmail: JSON = [
       "sendsEnded": 0,
       "accounts": [
@@ -206,19 +192,6 @@
         ]
       ],
     ]
-
-    static func git(current: String) -> JSON {
-      let names = ["main", "claude/reminders", "photo-import", "release/1.4"]
-      return [
-        "kind": "repo", "head": ["branch": .string(current)], "total": 64, "busy": 0, "changes": 0,
-        "branches": .array(
-          names.map { name in
-            var branch: [String: JSON] = ["name": .string(name), "current": .bool(name == current)]
-            if name == "release/1.4" { branch["elsewhere"] = "/Users/mia/Code/garden-release" }
-            return .object(branch)
-          }),
-      ]
-    }
 
     static let contextUse: JSON = [
       "used": 96_400, "measured": true,
