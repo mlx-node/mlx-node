@@ -21,7 +21,10 @@ mod reduction;
 mod shape;
 
 // Re-exports from existing submodules
-pub use attention::{scaled_dot_product_attention, scaled_dot_product_attention_causal};
+pub use attention::{
+    scaled_dot_product_attention, scaled_dot_product_attention_causal,
+    scaled_dot_product_attention_windowed,
+};
 pub use banded_attention::banded_attention;
 #[cfg(not(feature = "test-hooks"))]
 pub(crate) use handle::MxHandle;

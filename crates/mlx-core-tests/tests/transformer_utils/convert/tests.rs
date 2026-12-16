@@ -2090,6 +2090,9 @@ fn recipe_registry_reproduces_inline_flags() {
             "qwen3_asr",
             "cohere_asr_v2",
             "qwen3_tts",
+            "fish_qwen3_omni",
+            "fish_atd",
+            "fish_omni",
             "qwen3_5",
             "qwen3_5_moe",
             "lfm2",
@@ -2124,6 +2127,9 @@ fn recipe_registry_reproduces_inline_flags() {
             matches!(
                 mt,
                 "cohere_asr_v2"
+                    | "fish_qwen3_omni"
+                    | "fish_atd"
+                    | "fish_omni"
                     | "qwen3"
                     | "qwen3_5_moe"
                     | "qwen3_5"
@@ -2154,7 +2160,7 @@ fn recipe_registry_reproduces_inline_flags() {
             "{mt}: embed_quantizable mismatch vs inline match"
         );
 
-        // qwen3_5_moe and qwen3_moe dispatch sym8 on their non-expert
+        // qwen3_5_moe, fish_omni, and qwen3_moe dispatch sym8 on their non-expert
         // sublayers only: 3-D stacked experts stay convert-forced affine-8.
         assert_eq!(
             r.sym8_supported(),
@@ -2163,6 +2169,8 @@ fn recipe_registry_reproduces_inline_flags() {
                 "qwen3"
                     | "qwen3_5"
                     | "qwen3_5_moe"
+                    | "fish_atd"
+                    | "fish_omni"
                     | "qwen3_moe"
                     | "lfm2"
                     | "lfm2_moe"
@@ -2189,9 +2197,8 @@ fn recipe_registry_reproduces_inline_flags() {
             "{mt}: quantization_supported mismatch vs runtime capability"
         );
 
-        // has_mtp drives the driver's MTP emission, replacing the inline
-        // matches!(model_type, "qwen3_5" / "qwen3_5_moe") checks: Sidecar
-        // iff dense qwen3_5, Inline iff qwen3_5_moe, None otherwise.
+        // has_mtp drives the driver's MTP emission: Sidecar iff dense qwen3_5,
+        // Inline iff qwen3_5_moe or fish_omni, None otherwise.
         assert_eq!(
             r.has_mtp() == recipe::MtpPolicy::Sidecar,
             mt == "qwen3_5",
@@ -2199,12 +2206,12 @@ fn recipe_registry_reproduces_inline_flags() {
         );
         assert_eq!(
             r.has_mtp() == recipe::MtpPolicy::Inline,
-            mt == "qwen3_5_moe",
-            "{mt}: has_mtp Inline must hold iff qwen3_5_moe"
+            matches!(mt, "qwen3_5_moe" | "fish_omni"),
+            "{mt}: has_mtp Inline must hold iff qwen3_5_moe or fish_omni"
         );
         assert_eq!(
             r.has_mtp() == recipe::MtpPolicy::None,
-            !matches!(mt, "qwen3_5" | "qwen3_5_moe"),
+            !matches!(mt, "qwen3_5" | "qwen3_5_moe" | "fish_omni"),
             "{mt}: has_mtp None must hold iff a non-MTP family"
         );
     }
@@ -12808,4 +12815,3340 @@ async fn clairic_stale_head_sidecars_removed_on_reused_output_dir() {
     }
 
     std::fs::remove_dir_all(&base).ok();
+}
+
+// ============================================================================
+// Fish Audio conversion recipes: fish_qwen3_omni, fish_atd, fish_omni
+// ============================================================================
+
+fn fish_det_tensor(shape: &[i64], seed: u64, scale: f32) -> MxArray {
+    let n: usize = shape.iter().map(|&d| d as usize).product();
+    let mut state = seed.wrapping_add(0x9e37_79b9_7f4a_7c15);
+    let mut data = Vec::with_capacity(n);
+    for _ in 0..n {
+        state ^= state << 13;
+        state ^= state >> 7;
+        state ^= state << 17;
+        let u = ((state >> 40) as f32) / ((1u64 << 24) as f32);
+        data.push((u * 2.0 - 1.0) * scale);
+    }
+    MxArray::from_float32(&data, shape).expect("fish_det_tensor")
+}
+
+fn fish_build_synthetic_audio_encoder_weights(
+    ds: i64,
+    d_model: i64,
+    ffn: i64,
+    num_mel_bins: i64,
+    out_dim: i64,
+    encoder_layers: usize,
+    prefix: &str,
+) -> HashMap<String, MxArray> {
+    let mut w = HashMap::new();
+    let conv_out_bins = (((num_mel_bins + 1) / 2 + 1) / 2 + 1) / 2;
+    let conv_in = ds * conv_out_bins;
+    let proj_hidden = d_model;
+
+    // PyTorch OIHW layout `[out_ch, in_ch, 3, 3]` for conv2d1/2/3.
+    w.insert(
+        format!("{prefix}conv2d1.weight"),
+        fish_det_tensor(&[ds, 1, 3, 3], 101, 0.1),
+    );
+    w.insert(
+        format!("{prefix}conv2d1.bias"),
+        fish_det_tensor(&[ds], 102, 0.05),
+    );
+    w.insert(
+        format!("{prefix}conv2d2.weight"),
+        fish_det_tensor(&[ds, ds, 3, 3], 201, 0.1),
+    );
+    w.insert(
+        format!("{prefix}conv2d2.bias"),
+        fish_det_tensor(&[ds], 202, 0.05),
+    );
+    w.insert(
+        format!("{prefix}conv2d3.weight"),
+        fish_det_tensor(&[ds, ds, 3, 3], 301, 0.1),
+    );
+    w.insert(
+        format!("{prefix}conv2d3.bias"),
+        fish_det_tensor(&[ds], 302, 0.05),
+    );
+    w.insert(
+        format!("{prefix}conv_out.weight"),
+        fish_det_tensor(&[d_model, conv_in], 401, 0.08),
+    );
+
+    for layer in 0..encoder_layers {
+        let lp = format!("{prefix}layers.{layer}.");
+        let base = 1000 + (layer as u64) * 100;
+        w.insert(
+            format!("{lp}self_attn_layer_norm.weight"),
+            MxArray::ones(&[d_model], Some(DType::Float32)).unwrap(),
+        );
+        w.insert(
+            format!("{lp}self_attn_layer_norm.bias"),
+            MxArray::zeros(&[d_model], Some(DType::Float32)).unwrap(),
+        );
+        for (idx, proj) in ["q_proj", "k_proj", "v_proj", "out_proj"]
+            .iter()
+            .enumerate()
+        {
+            let s = base + 10 + (idx as u64) * 4;
+            w.insert(
+                format!("{lp}self_attn.{proj}.weight"),
+                fish_det_tensor(&[d_model, d_model], s, 0.08),
+            );
+            w.insert(
+                format!("{lp}self_attn.{proj}.bias"),
+                fish_det_tensor(&[d_model], s + 1, 0.02),
+            );
+        }
+        w.insert(
+            format!("{lp}final_layer_norm.weight"),
+            MxArray::ones(&[d_model], Some(DType::Float32)).unwrap(),
+        );
+        w.insert(
+            format!("{lp}final_layer_norm.bias"),
+            MxArray::zeros(&[d_model], Some(DType::Float32)).unwrap(),
+        );
+        w.insert(
+            format!("{lp}fc1.weight"),
+            fish_det_tensor(&[ffn, d_model], base + 50, 0.08),
+        );
+        w.insert(
+            format!("{lp}fc1.bias"),
+            fish_det_tensor(&[ffn], base + 51, 0.02),
+        );
+        w.insert(
+            format!("{lp}fc2.weight"),
+            fish_det_tensor(&[d_model, ffn], base + 60, 0.08),
+        );
+        w.insert(
+            format!("{lp}fc2.bias"),
+            fish_det_tensor(&[d_model], base + 61, 0.02),
+        );
+    }
+
+    w.insert(
+        format!("{prefix}ln_post.weight"),
+        MxArray::ones(&[d_model], Some(DType::Float32)).unwrap(),
+    );
+    w.insert(
+        format!("{prefix}ln_post.bias"),
+        MxArray::zeros(&[d_model], Some(DType::Float32)).unwrap(),
+    );
+    w.insert(
+        format!("{prefix}proj1.weight"),
+        fish_det_tensor(&[proj_hidden, d_model], 9010, 0.08),
+    );
+    w.insert(
+        format!("{prefix}proj1.bias"),
+        fish_det_tensor(&[proj_hidden], 9011, 0.02),
+    );
+    w.insert(
+        format!("{prefix}proj2.weight"),
+        fish_det_tensor(&[out_dim, proj_hidden], 9020, 0.08),
+    );
+    w.insert(
+        format!("{prefix}proj2.bias"),
+        fish_det_tensor(&[out_dim], 9021, 0.02),
+    );
+    w
+}
+
+fn fish_tiny_dac_config(
+    num_codebooks: usize,
+    semantic_codebook_size: usize,
+) -> mlx_core::models::fish_s2_pro::codec::FishDacConfig {
+    mlx_core::models::fish_s2_pro::codec::FishDacConfig {
+        sample_rate: 44100,
+        encoder_dim: 4,
+        encoder_rates: vec![2],
+        encoder_transformer_layers: vec![0],
+        encoder_transformer_window: 4,
+        latent_dim: 8,
+        decoder_dim: 8,
+        decoder_rates: vec![2],
+        n_residual_codebooks: num_codebooks.saturating_sub(1),
+        semantic_codebook_size,
+        residual_codebook_size: 8,
+        codebook_dim: 4,
+        downsample_factor: vec![2],
+        pre_post_n_layer: 1,
+        pre_post_n_head: 2,
+        pre_post_head_dim: 4,
+        pre_post_intermediate: 16,
+        pre_post_window: 4,
+        transformer_rope_base: 10_000.0,
+        transformer_norm_eps: 1e-5,
+    }
+}
+
+fn fish_build_synthetic_dac_weights(
+    cfg: &mlx_core::models::fish_s2_pro::codec::FishDacConfig,
+) -> HashMap<String, MxArray> {
+    let mut map = HashMap::new();
+    let mut seed = 100u64;
+    let mut next_seed = || {
+        seed += 1;
+        seed
+    };
+
+    let add_wn_conv1d = |map: &mut HashMap<String, MxArray>,
+                         next_seed: &mut dyn FnMut() -> u64,
+                         prefix: &str,
+                         out_c: i64,
+                         in_c: i64,
+                         k: i64,
+                         wrapped: bool| {
+        let g = fish_det_tensor(&[out_c, 1, 1], next_seed(), 0.08)
+            .abs()
+            .unwrap()
+            .add_scalar(0.05)
+            .unwrap();
+        let v = fish_det_tensor(&[out_c, in_c, k], next_seed(), 0.25);
+        let b = fish_det_tensor(&[out_c], next_seed(), 0.02);
+        if wrapped {
+            map.insert(
+                format!("{prefix}.conv.parametrizations.weight.original0"),
+                g,
+            );
+            map.insert(
+                format!("{prefix}.conv.parametrizations.weight.original1"),
+                v,
+            );
+            map.insert(format!("{prefix}.conv.bias"), b);
+        } else {
+            map.insert(format!("{prefix}.weight_g"), g);
+            map.insert(format!("{prefix}.weight_v"), v);
+            map.insert(format!("{prefix}.bias"), b);
+        }
+    };
+
+    let add_wn_transconv1d = |map: &mut HashMap<String, MxArray>,
+                              next_seed: &mut dyn FnMut() -> u64,
+                              prefix: &str,
+                              in_c: i64,
+                              out_c: i64,
+                              k: i64| {
+        let g = fish_det_tensor(&[in_c, 1, 1], next_seed(), 0.08)
+            .abs()
+            .unwrap()
+            .add_scalar(0.05)
+            .unwrap();
+        let v = fish_det_tensor(&[in_c, out_c, k], next_seed(), 0.25);
+        let b = fish_det_tensor(&[out_c], next_seed(), 0.02);
+        map.insert(
+            format!("{prefix}.conv.parametrizations.weight.original0"),
+            g,
+        );
+        map.insert(
+            format!("{prefix}.conv.parametrizations.weight.original1"),
+            v,
+        );
+        map.insert(format!("{prefix}.conv.bias"), b);
+    };
+
+    let add_snake = |map: &mut HashMap<String, MxArray>,
+                     next_seed: &mut dyn FnMut() -> u64,
+                     prefix: &str,
+                     dim: i64| {
+        let alpha = fish_det_tensor(&[1, dim, 1], next_seed(), 0.3)
+            .abs()
+            .unwrap()
+            .add_scalar(0.5)
+            .unwrap();
+        map.insert(format!("{prefix}.alpha"), alpha);
+    };
+
+    let add_convnext = |map: &mut HashMap<String, MxArray>,
+                        next_seed: &mut dyn FnMut() -> u64,
+                        prefix: &str,
+                        dim: i64| {
+        map.insert(
+            format!("{prefix}.dwconv.conv.weight"),
+            fish_det_tensor(&[dim, 1, 7], next_seed(), 0.2),
+        );
+        map.insert(
+            format!("{prefix}.dwconv.conv.bias"),
+            fish_det_tensor(&[dim], next_seed(), 0.05),
+        );
+        map.insert(
+            format!("{prefix}.norm.weight"),
+            MxArray::ones(&[dim], Some(DType::Float32)).unwrap(),
+        );
+        map.insert(
+            format!("{prefix}.norm.bias"),
+            MxArray::zeros(&[dim], Some(DType::Float32)).unwrap(),
+        );
+        map.insert(
+            format!("{prefix}.pwconv1.weight"),
+            fish_det_tensor(&[dim * 4, dim], next_seed(), 0.15),
+        );
+        map.insert(
+            format!("{prefix}.pwconv1.bias"),
+            fish_det_tensor(&[dim * 4], next_seed(), 0.05),
+        );
+        map.insert(
+            format!("{prefix}.pwconv2.weight"),
+            fish_det_tensor(&[dim, dim * 4], next_seed(), 0.15),
+        );
+        map.insert(
+            format!("{prefix}.pwconv2.bias"),
+            fish_det_tensor(&[dim], next_seed(), 0.05),
+        );
+        map.insert(
+            format!("{prefix}.gamma"),
+            fish_det_tensor(&[dim], next_seed(), 0.1),
+        );
+    };
+
+    let add_transformer = |map: &mut HashMap<String, MxArray>,
+                           next_seed: &mut dyn FnMut() -> u64,
+                           prefix: &str,
+                           n_layer: usize,
+                           dim: i64,
+                           n_head: usize,
+                           head_dim: i64,
+                           inter: i64| {
+        let q_size = (n_head as i64) * head_dim;
+        for l in 0..n_layer {
+            let lp = format!("{prefix}.layers.{l}");
+            map.insert(
+                format!("{lp}.attention.wqkv.weight"),
+                fish_det_tensor(&[3 * q_size, dim], next_seed(), 0.15),
+            );
+            map.insert(
+                format!("{lp}.attention.wo.weight"),
+                fish_det_tensor(&[dim, q_size], next_seed(), 0.15),
+            );
+            map.insert(
+                format!("{lp}.feed_forward.w1.weight"),
+                fish_det_tensor(&[inter, dim], next_seed(), 0.15),
+            );
+            map.insert(
+                format!("{lp}.feed_forward.w2.weight"),
+                fish_det_tensor(&[dim, inter], next_seed(), 0.15),
+            );
+            map.insert(
+                format!("{lp}.feed_forward.w3.weight"),
+                fish_det_tensor(&[inter, dim], next_seed(), 0.15),
+            );
+            map.insert(
+                format!("{lp}.attention_norm.weight"),
+                MxArray::ones(&[dim], Some(DType::Float32)).unwrap(),
+            );
+            map.insert(
+                format!("{lp}.ffn_norm.weight"),
+                MxArray::ones(&[dim], Some(DType::Float32)).unwrap(),
+            );
+            map.insert(
+                format!("{lp}.attention_layer_scale.gamma"),
+                fish_det_tensor(&[dim], next_seed(), 0.1),
+            );
+            map.insert(
+                format!("{lp}.ffn_layer_scale.gamma"),
+                fish_det_tensor(&[dim], next_seed(), 0.1),
+            );
+        }
+        map.insert(
+            format!("{prefix}.norm.weight"),
+            MxArray::ones(&[dim], Some(DType::Float32)).unwrap(),
+        );
+    };
+
+    // Encoder
+    add_wn_conv1d(
+        &mut map,
+        &mut next_seed,
+        "encoder.block.0",
+        cfg.encoder_dim,
+        1,
+        7,
+        true,
+    );
+    let mut d = cfg.encoder_dim;
+    for (idx, (&stride, &nt)) in cfg
+        .encoder_rates
+        .iter()
+        .zip(cfg.encoder_transformer_layers.iter())
+        .enumerate()
+    {
+        let in_d = d;
+        d *= 2;
+        let bp = format!("encoder.block.{}", idx + 1);
+        for r in 0..3 {
+            let rp = format!("{bp}.block.{r}");
+            add_snake(&mut map, &mut next_seed, &format!("{rp}.block.0"), in_d);
+            add_wn_conv1d(
+                &mut map,
+                &mut next_seed,
+                &format!("{rp}.block.1"),
+                in_d,
+                in_d,
+                7,
+                true,
+            );
+            add_snake(&mut map, &mut next_seed, &format!("{rp}.block.2"), in_d);
+            add_wn_conv1d(
+                &mut map,
+                &mut next_seed,
+                &format!("{rp}.block.3"),
+                in_d,
+                in_d,
+                1,
+                true,
+            );
+        }
+        add_snake(&mut map, &mut next_seed, &format!("{bp}.block.3"), in_d);
+        add_wn_conv1d(
+            &mut map,
+            &mut next_seed,
+            &format!("{bp}.block.4"),
+            d,
+            in_d,
+            2 * stride,
+            true,
+        );
+        if nt > 0 {
+            let hd = if d >= 64 && d % 64 == 0 {
+                64
+            } else {
+                (d / 2).max(2)
+            };
+            add_transformer(
+                &mut map,
+                &mut next_seed,
+                &format!("{bp}.block.5"),
+                nt,
+                d,
+                (d / hd) as usize,
+                hd,
+                d * 3,
+            );
+        }
+    }
+    let enc_s_idx = cfg.encoder_rates.len() + 1;
+    let enc_c_idx = cfg.encoder_rates.len() + 2;
+    add_snake(
+        &mut map,
+        &mut next_seed,
+        &format!("encoder.block.{enc_s_idx}"),
+        d,
+    );
+    add_wn_conv1d(
+        &mut map,
+        &mut next_seed,
+        &format!("encoder.block.{enc_c_idx}"),
+        cfg.latent_dim,
+        d,
+        3,
+        true,
+    );
+
+    // Quantizer
+    add_wn_conv1d(
+        &mut map,
+        &mut next_seed,
+        "quantizer.semantic_quantizer.quantizers.0.in_proj",
+        cfg.codebook_dim,
+        cfg.latent_dim,
+        1,
+        false,
+    );
+    add_wn_conv1d(
+        &mut map,
+        &mut next_seed,
+        "quantizer.semantic_quantizer.quantizers.0.out_proj",
+        cfg.latent_dim,
+        cfg.codebook_dim,
+        1,
+        false,
+    );
+    map.insert(
+        "quantizer.semantic_quantizer.quantizers.0.codebook.weight".to_string(),
+        fish_det_tensor(
+            &[cfg.semantic_codebook_size as i64, cfg.codebook_dim],
+            next_seed(),
+            0.5,
+        ),
+    );
+    for i in 0..cfg.n_residual_codebooks {
+        let qp = format!("quantizer.quantizer.quantizers.{i}");
+        add_wn_conv1d(
+            &mut map,
+            &mut next_seed,
+            &format!("{qp}.in_proj"),
+            cfg.codebook_dim,
+            cfg.latent_dim,
+            1,
+            false,
+        );
+        add_wn_conv1d(
+            &mut map,
+            &mut next_seed,
+            &format!("{qp}.out_proj"),
+            cfg.latent_dim,
+            cfg.codebook_dim,
+            1,
+            false,
+        );
+        map.insert(
+            format!("{qp}.codebook.weight"),
+            fish_det_tensor(
+                &[cfg.residual_codebook_size as i64, cfg.codebook_dim],
+                next_seed(),
+                0.5,
+            ),
+        );
+    }
+    for (idx, &f) in cfg.downsample_factor.iter().enumerate() {
+        map.insert(
+            format!("quantizer.downsample.{idx}.0.conv.weight"),
+            fish_det_tensor(&[cfg.latent_dim, cfg.latent_dim, f], next_seed(), 0.15),
+        );
+        map.insert(
+            format!("quantizer.downsample.{idx}.0.conv.bias"),
+            fish_det_tensor(&[cfg.latent_dim], next_seed(), 0.05),
+        );
+        add_convnext(
+            &mut map,
+            &mut next_seed,
+            &format!("quantizer.downsample.{idx}.1"),
+            cfg.latent_dim,
+        );
+    }
+    for (idx, &f) in cfg.downsample_factor.iter().rev().enumerate() {
+        map.insert(
+            format!("quantizer.upsample.{idx}.0.conv.weight"),
+            fish_det_tensor(&[cfg.latent_dim, cfg.latent_dim, f], next_seed(), 0.15),
+        );
+        map.insert(
+            format!("quantizer.upsample.{idx}.0.conv.bias"),
+            fish_det_tensor(&[cfg.latent_dim], next_seed(), 0.05),
+        );
+        add_convnext(
+            &mut map,
+            &mut next_seed,
+            &format!("quantizer.upsample.{idx}.1"),
+            cfg.latent_dim,
+        );
+    }
+    add_transformer(
+        &mut map,
+        &mut next_seed,
+        "quantizer.pre_module",
+        cfg.pre_post_n_layer,
+        cfg.latent_dim,
+        cfg.pre_post_n_head,
+        cfg.pre_post_head_dim,
+        cfg.pre_post_intermediate,
+    );
+    add_transformer(
+        &mut map,
+        &mut next_seed,
+        "quantizer.post_module",
+        cfg.pre_post_n_layer,
+        cfg.latent_dim,
+        cfg.pre_post_n_head,
+        cfg.pre_post_head_dim,
+        cfg.pre_post_intermediate,
+    );
+
+    // Decoder
+    add_wn_conv1d(
+        &mut map,
+        &mut next_seed,
+        "decoder.model.0",
+        cfg.decoder_dim,
+        cfg.latent_dim,
+        7,
+        true,
+    );
+    let mut dec_in = cfg.decoder_dim;
+    for (idx, &stride) in cfg.decoder_rates.iter().enumerate() {
+        let dec_out = dec_in / 2;
+        let dp = format!("decoder.model.{}", idx + 1);
+        add_snake(&mut map, &mut next_seed, &format!("{dp}.block.0"), dec_in);
+        add_wn_transconv1d(
+            &mut map,
+            &mut next_seed,
+            &format!("{dp}.block.1"),
+            dec_in,
+            dec_out,
+            2 * stride,
+        );
+        for r in 0..3 {
+            let rp = format!("{dp}.block.{}", r + 2);
+            add_snake(&mut map, &mut next_seed, &format!("{rp}.block.0"), dec_out);
+            add_wn_conv1d(
+                &mut map,
+                &mut next_seed,
+                &format!("{rp}.block.1"),
+                dec_out,
+                dec_out,
+                7,
+                true,
+            );
+            add_snake(&mut map, &mut next_seed, &format!("{rp}.block.2"), dec_out);
+            add_wn_conv1d(
+                &mut map,
+                &mut next_seed,
+                &format!("{rp}.block.3"),
+                dec_out,
+                dec_out,
+                1,
+                true,
+            );
+        }
+        dec_in = dec_out;
+    }
+    let dec_s_idx = cfg.decoder_rates.len() + 1;
+    let dec_c_idx = cfg.decoder_rates.len() + 2;
+    add_snake(
+        &mut map,
+        &mut next_seed,
+        &format!("decoder.model.{dec_s_idx}"),
+        dec_in,
+    );
+    add_wn_conv1d(
+        &mut map,
+        &mut next_seed,
+        &format!("decoder.model.{dec_c_idx}"),
+        1,
+        dec_in,
+        7,
+        true,
+    );
+
+    map
+}
+
+fn fish_write_dac_pth(
+    path: &Path,
+    weights: &HashMap<String, MxArray>,
+    generator_prefix: bool,
+    bf16_key: Option<&str>,
+    add_filtered_missing_keys: bool,
+) {
+    use std::io::Write;
+
+    let mut pkl: Vec<u8> = vec![0x80, 2];
+    let push_global = |buf: &mut Vec<u8>, m: &str, n: &str| {
+        buf.push(b'c');
+        buf.extend_from_slice(m.as_bytes());
+        buf.push(b'\n');
+        buf.extend_from_slice(n.as_bytes());
+        buf.push(b'\n');
+    };
+    let push_str = |buf: &mut Vec<u8>, s: &str| {
+        buf.push(b'X');
+        buf.extend_from_slice(&(s.len() as u32).to_le_bytes());
+        buf.extend_from_slice(s.as_bytes());
+    };
+    let push_int = |buf: &mut Vec<u8>, v: i64| {
+        if (0..=255).contains(&v) {
+            buf.push(b'K');
+            buf.push(v as u8);
+        } else if (0..=65535).contains(&v) {
+            buf.push(b'M');
+            buf.extend_from_slice(&(v as u16).to_le_bytes());
+        } else {
+            buf.push(b'J');
+            buf.extend_from_slice(&(v as i32).to_le_bytes());
+        }
+    };
+    let push_tensor = |buf: &mut Vec<u8>,
+                       storage_cls: &str,
+                       key: &str,
+                       numel: i64,
+                       shape: &[i64],
+                       stride: &[i64]| {
+        push_global(buf, "torch._utils", "_rebuild_tensor_v2");
+        buf.push(b'(');
+        buf.push(b'(');
+        push_str(buf, "storage");
+        push_global(buf, "torch", storage_cls);
+        push_str(buf, key);
+        push_str(buf, "cpu");
+        push_int(buf, numel);
+        buf.push(b't');
+        buf.push(b'Q'); // BINPERSID
+        push_int(buf, 0);
+        buf.push(b'(');
+        for &d in shape {
+            push_int(buf, d);
+        }
+        buf.push(b't');
+        buf.push(b'(');
+        for &s in stride {
+            push_int(buf, s);
+        }
+        buf.push(b't');
+        buf.push(0x89); // NEWFALSE
+        push_global(buf, "collections", "OrderedDict");
+        buf.push(b')');
+        buf.push(b'R');
+        buf.push(b't');
+        buf.push(b'R');
+    };
+
+    push_global(&mut pkl, "collections", "OrderedDict");
+    pkl.push(b')');
+    pkl.push(b'R');
+    pkl.push(b'(');
+
+    let mut keys: Vec<&String> = weights.keys().collect();
+    keys.sort();
+    let mut storage_entries: Vec<(String, Vec<u8>)> = Vec::with_capacity(keys.len());
+
+    for (idx, raw_key) in keys.into_iter().enumerate() {
+        let arr = &weights[raw_key];
+        let shape: Vec<i64> = arr.shape().unwrap().to_vec();
+        let mut stride = vec![1i64; shape.len()];
+        for axis in (0..shape.len().saturating_sub(1)).rev() {
+            stride[axis] = stride[axis + 1] * shape[axis + 1];
+        }
+        let f32_vals = arr
+            .astype(DType::Float32)
+            .unwrap()
+            .to_float32_vec()
+            .unwrap();
+        let numel = f32_vals.len() as i64;
+        let storage_key = idx.to_string();
+        let full_key = if generator_prefix {
+            format!("generator.{raw_key}")
+        } else {
+            raw_key.clone()
+        };
+        push_str(&mut pkl, &full_key);
+        if bf16_key == Some(raw_key.as_str()) {
+            let bytes: Vec<u8> = f32_vals
+                .iter()
+                .flat_map(|&v| half::bf16::from_f32(v).to_le_bytes())
+                .collect();
+            push_tensor(
+                &mut pkl,
+                "BFloat16Storage",
+                &storage_key,
+                numel,
+                &shape,
+                &stride,
+            );
+            storage_entries.push((format!("codec/data/{storage_key}"), bytes));
+        } else {
+            let bytes: Vec<u8> = f32_vals.iter().flat_map(|v| v.to_le_bytes()).collect();
+            push_tensor(
+                &mut pkl,
+                "FloatStorage",
+                &storage_key,
+                numel,
+                &shape,
+                &stride,
+            );
+            storage_entries.push((format!("codec/data/{storage_key}"), bytes));
+        }
+    }
+
+    if add_filtered_missing_keys {
+        let prefix = if generator_prefix { "generator." } else { "" };
+        push_str(
+            &mut pkl,
+            &format!("{prefix}quantizer.pre_module.causal_mask"),
+        );
+        push_tensor(&mut pkl, "BoolStorage", "99999", 4, &[2, 2], &[2, 1]);
+        push_str(&mut pkl, &format!("{prefix}quantizer.pre_module.freqs_cis"));
+        push_tensor(&mut pkl, "BFloat16Storage", "99998", 4, &[2, 2], &[2, 1]);
+    }
+
+    pkl.push(b'u');
+    pkl.push(b'.');
+
+    let zip_file = fs::File::create(path).unwrap();
+    let mut zw = zip::ZipWriter::new(zip_file);
+    let opts =
+        zip::write::SimpleFileOptions::default().compression_method(zip::CompressionMethod::Stored);
+    zw.start_file("codec/data.pkl", opts).unwrap();
+    zw.write_all(&pkl).unwrap();
+    for (name, bytes) in &storage_entries {
+        zw.start_file(name, opts).unwrap();
+        zw.write_all(bytes).unwrap();
+    }
+    zw.finish().unwrap();
+}
+
+#[tokio::test]
+async fn fish_s2_pro_recipe_sanitizes_quantizes_copies_codec_and_loads() {
+    use mlx_core::models::fish_s2_pro::{
+        codec::{FishDacCodec, FishDacConfig},
+        config::FishS2ProConfig,
+        model::DualARTransformer,
+        weights::{CodecWeights, LmWeights},
+    };
+
+    let base = std::env::temp_dir().join(format!("fish_s2_pro_convert_{}", uuid::Uuid::new_v4()));
+    let input = base.join("in");
+    let output_q = base.join("out_q4");
+    fs::create_dir_all(&input).unwrap();
+
+    let dim = 64i64;
+    let intermediate = 128i64;
+    let n_head = 4i64;
+    let n_local_heads = 2i64;
+    let head_dim = 16i64;
+    let slow_qkv = (n_head + 2 * n_local_heads) * head_dim;
+    let slow_o_in = n_head * head_dim;
+    let vocab_size = 64i64;
+    let fast_vocab = 16i64;
+    let num_codebooks = 4i64;
+
+    let dac_cfg = fish_tiny_dac_config(num_codebooks as usize, fast_vocab as usize);
+
+    let config_json = serde_json::json!({
+        "model_type": "fish_qwen3_omni",
+        "pad_token_id": 0,
+        "eos_token_id": 2,
+        "audio_pad_token_id": 3,
+        "semantic_start_token_id": 32,
+        "semantic_end_token_id": 47,
+        "sample_rate": 44100,
+        "codec_config": serde_json::to_value(&dac_cfg).unwrap(),
+        "text_config": {
+            "vocab_size": vocab_size,
+            "n_layer": 1,
+            "n_head": n_head,
+            "dim": dim,
+            "intermediate_size": intermediate,
+            "n_local_heads": n_local_heads,
+            "head_dim": head_dim,
+            "rope_base": 1_000_000.0,
+            "norm_eps": 1e-6,
+            "max_seq_len": 128,
+            "tie_word_embeddings": true,
+            "attention_qkv_bias": false,
+            "attention_o_bias": false,
+            "attention_qk_norm": true
+        },
+        "audio_decoder_config": {
+            "vocab_size": fast_vocab,
+            "n_layer": 1,
+            "n_head": n_head,
+            "dim": dim,
+            "intermediate_size": intermediate,
+            "n_local_heads": n_local_heads,
+            "head_dim": head_dim,
+            "rope_base": 1_000_000.0,
+            "norm_eps": 1e-6,
+            "max_seq_len": 8,
+            "text_dim": dim,
+            "num_codebooks": num_codebooks,
+            "attention_qkv_bias": false,
+            "attention_o_bias": false,
+            "attention_qk_norm": false
+        }
+    });
+    fs::write(
+        input.join("config.json"),
+        serde_json::to_string_pretty(&config_json).unwrap(),
+    )
+    .unwrap();
+
+    // Build HF-keyed DualAR weights (`text_model.model.*` + `audio_decoder.*`),
+    // including a tied `output.weight` that sanitize must drop.
+    let mut hf_weights = HashMap::new();
+    hf_weights.insert(
+        "text_model.model.embeddings.weight".to_string(),
+        fish_det_tensor(&[vocab_size, dim], 1, 0.2),
+    );
+    hf_weights.insert(
+        "text_model.model.output.weight".to_string(),
+        fish_det_tensor(&[vocab_size, dim], 2, 0.2),
+    );
+    hf_weights.insert(
+        "audio_decoder.codebook_embeddings.weight".to_string(),
+        fish_det_tensor(&[fast_vocab * num_codebooks, dim], 3, 0.2),
+    );
+    hf_weights.insert(
+        "text_model.model.layers.0.attention.wqkv.weight".to_string(),
+        fish_det_tensor(&[slow_qkv, dim], 4, 0.15),
+    );
+    hf_weights.insert(
+        "text_model.model.layers.0.attention.wo.weight".to_string(),
+        fish_det_tensor(&[dim, slow_o_in], 5, 0.15),
+    );
+    hf_weights.insert(
+        "text_model.model.layers.0.attention.q_norm.weight".to_string(),
+        MxArray::ones(&[head_dim], Some(DType::Float32)).unwrap(),
+    );
+    hf_weights.insert(
+        "text_model.model.layers.0.attention.k_norm.weight".to_string(),
+        MxArray::ones(&[head_dim], Some(DType::Float32)).unwrap(),
+    );
+    hf_weights.insert(
+        "text_model.model.layers.0.attention_norm.weight".to_string(),
+        MxArray::ones(&[dim], Some(DType::Float32)).unwrap(),
+    );
+    hf_weights.insert(
+        "text_model.model.layers.0.feed_forward.w1.weight".to_string(),
+        fish_det_tensor(&[intermediate, dim], 6, 0.15),
+    );
+    hf_weights.insert(
+        "text_model.model.layers.0.feed_forward.w2.weight".to_string(),
+        fish_det_tensor(&[dim, intermediate], 7, 0.15),
+    );
+    hf_weights.insert(
+        "text_model.model.layers.0.feed_forward.w3.weight".to_string(),
+        fish_det_tensor(&[intermediate, dim], 8, 0.15),
+    );
+    hf_weights.insert(
+        "text_model.model.layers.0.ffn_norm.weight".to_string(),
+        MxArray::ones(&[dim], Some(DType::Float32)).unwrap(),
+    );
+    hf_weights.insert(
+        "text_model.model.norm.weight".to_string(),
+        MxArray::ones(&[dim], Some(DType::Float32)).unwrap(),
+    );
+    // Fast-AR weights
+    hf_weights.insert(
+        "audio_decoder.embeddings.weight".to_string(),
+        fish_det_tensor(&[fast_vocab, dim], 9, 0.2),
+    );
+    hf_weights.insert(
+        "audio_decoder.layers.0.attention.wqkv.weight".to_string(),
+        fish_det_tensor(&[slow_qkv, dim], 10, 0.15),
+    );
+    hf_weights.insert(
+        "audio_decoder.layers.0.attention.wo.weight".to_string(),
+        fish_det_tensor(&[dim, slow_o_in], 11, 0.15),
+    );
+    hf_weights.insert(
+        "audio_decoder.layers.0.attention_norm.weight".to_string(),
+        MxArray::ones(&[dim], Some(DType::Float32)).unwrap(),
+    );
+    hf_weights.insert(
+        "audio_decoder.layers.0.feed_forward.w1.weight".to_string(),
+        fish_det_tensor(&[intermediate, dim], 12, 0.15),
+    );
+    hf_weights.insert(
+        "audio_decoder.layers.0.feed_forward.w2.weight".to_string(),
+        fish_det_tensor(&[dim, intermediate], 13, 0.15),
+    );
+    hf_weights.insert(
+        "audio_decoder.layers.0.feed_forward.w3.weight".to_string(),
+        fish_det_tensor(&[intermediate, dim], 14, 0.15),
+    );
+    hf_weights.insert(
+        "audio_decoder.layers.0.ffn_norm.weight".to_string(),
+        MxArray::ones(&[dim], Some(DType::Float32)).unwrap(),
+    );
+    hf_weights.insert(
+        "audio_decoder.norm.weight".to_string(),
+        MxArray::ones(&[dim], Some(DType::Float32)).unwrap(),
+    );
+    hf_weights.insert(
+        "audio_decoder.output.weight".to_string(),
+        fish_det_tensor(&[fast_vocab, dim], 15, 0.15),
+    );
+
+    // 1. Direct sanitize + idempotency + keep_dense check
+    let sanitized_once = recipe::FishS2ProRecipe
+        .sanitize(hf_weights.clone(), &config_json, "bfloat16", true, false)
+        .expect("FishS2Pro sanitize pass 1");
+    assert!(!sanitized_once.contains_key("model.output.weight"));
+    assert!(sanitized_once.contains_key("model.embeddings.weight"));
+    assert!(sanitized_once.contains_key("model.codebook_embeddings.weight"));
+    assert!(sanitized_once.contains_key("model.layers.0.attention.wqkv.weight"));
+    assert!(sanitized_once.contains_key("model.fast_layers.0.attention.wqkv.weight"));
+    assert!(sanitized_once.contains_key("model.fast_output.weight"));
+
+    let sanitized_twice = recipe::FishS2ProRecipe
+        .sanitize(
+            sanitized_once.clone(),
+            &config_json,
+            "bfloat16",
+            true,
+            false,
+        )
+        .expect("FishS2Pro sanitize pass 2 must be idempotent");
+    let keys_once: HashSet<_> = sanitized_once.keys().collect();
+    let keys_twice: HashSet<_> = sanitized_twice.keys().collect();
+    assert_eq!(keys_once, keys_twice);
+
+    assert!(!recipe::FishS2ProRecipe.keep_dense("model.fast_layers.0.attention.wqkv.weight"));
+    assert!(recipe::FishS2ProRecipe.keep_dense("model.fast_embeddings.weight"));
+    assert!(recipe::FishS2ProRecipe.keep_dense("model.fast_output.weight"));
+    assert!(recipe::FishS2ProRecipe.keep_dense("model.fast_project_in.weight"));
+    assert!(recipe::FishS2ProRecipe.keep_dense("model.codebook_embeddings.weight"));
+    assert!(recipe::FishS2ProRecipe.keep_dense("model.embeddings.weight"));
+    assert!(recipe::FishS2ProRecipe.keep_dense("model.output.weight"));
+    assert!(!recipe::FishS2ProRecipe.keep_dense("model.layers.0.attention.wqkv.weight"));
+
+    // Save HF weights + complete valid synthetic codec.safetensors for end-to-end convert_model
+    let mut disk_weights = hf_weights;
+    mlx_core::utils::safetensors::save_safetensors(
+        input.join("model.safetensors"),
+        &mut disk_weights,
+        None,
+    )
+    .unwrap();
+    let dac_weights = fish_build_synthetic_dac_weights(&dac_cfg);
+    let mut codec_tensors = dac_weights.clone();
+    mlx_core::utils::safetensors::save_safetensors(
+        input.join("codec.safetensors"),
+        &mut codec_tensors,
+        None,
+    )
+    .unwrap();
+
+    // 2. Guard rejects unsupported quant modes / recipes
+    for (mode, recipe_opt) in [
+        (Some("nvfp4"), None),
+        (Some("sym8"), None),
+        (Some("affine"), Some("qwen3_5")),
+    ] {
+        let err = convert_model(ConversionOptions {
+            input_dir: input.to_string_lossy().to_string(),
+            output_dir: base.join("out_bad").to_string_lossy().to_string(),
+            dtype: Some("bfloat16".to_string()),
+            verbose: Some(false),
+            model_type: Some("fish_qwen3_omni".to_string()),
+            quantize: Some(true),
+            quant_bits: Some(4),
+            quant_group_size: Some(32),
+            quant_mode: mode.map(str::to_string),
+            quant_recipe: recipe_opt.map(str::to_string),
+            imatrix_path: None,
+            quant_mxfp: None,
+            quant_mtp: None,
+        })
+        .await
+        .err()
+        .expect("unsupported Fish S2-Pro quant config must fail");
+        assert!(
+            err.reason.contains("Fish S2-Pro") || err.reason.contains("sym8"),
+            "unexpected error for mode={mode:?} recipe={recipe_opt:?}: {}",
+            err.reason
+        );
+    }
+
+    // 3. End-to-end 4-bit affine convert_model (auto-detected via model_type: None)
+    convert_model(ConversionOptions {
+        input_dir: input.to_string_lossy().to_string(),
+        output_dir: output_q.to_string_lossy().to_string(),
+        dtype: Some("bfloat16".to_string()),
+        verbose: Some(false),
+        model_type: None,
+        quantize: Some(true),
+        quant_bits: Some(4),
+        quant_group_size: Some(32),
+        quant_mode: Some("affine".to_string()),
+        quant_recipe: None,
+        imatrix_path: None,
+        quant_mxfp: None,
+        quant_mtp: None,
+    })
+    .await
+    .expect("Fish S2-Pro 4-bit convert_model should succeed");
+
+    assert!(output_q.join("codec.safetensors").is_file());
+    // Same-dir sidecar copy must be a safe no-op
+    let from_pth = convert_fish_s2_pro_codec_sidecar(&output_q, &output_q, false).unwrap();
+    assert!(!from_pth);
+    let loaded_codec = CodecWeights::load(&output_q, false).expect("CodecWeights::load");
+    assert!(
+        loaded_codec
+            .tensors
+            .contains_key("decoder.model.0.weight_g")
+    );
+    let loaded_dac_cfg = FishDacConfig::load_from_dir(&output_q).expect("FishDacConfig::load");
+    let _loaded_dac =
+        FishDacCodec::load(&loaded_codec, loaded_dac_cfg).expect("FishDacCodec::load(output_q)");
+
+    let out_cfg = FishS2ProConfig::load(&output_q).expect("FishS2ProConfig::load");
+    let loaded_lm =
+        LmWeights::load(&output_q, out_cfg.quantization.as_ref()).expect("LmWeights::load");
+    assert!(
+        loaded_lm
+            .tensors
+            .contains_key("layers.0.attention.wqkv.scales"),
+        "Slow-AR layer linear should be quantized"
+    );
+    assert!(
+        loaded_lm
+            .tensors
+            .contains_key("fast_layers.0.attention.wqkv.scales"),
+        "Fast-AR transformer layers should be quantized"
+    );
+    assert!(
+        loaded_lm
+            .tensors
+            .contains_key("fast_layers.0.feed_forward.w1.scales"),
+        "Fast-AR feed-forward layers should be quantized"
+    );
+    assert!(
+        !loaded_lm.tensors.contains_key("fast_embeddings.scales"),
+        "fast_embeddings must remain dense"
+    );
+    assert!(
+        !loaded_lm.tensors.contains_key("fast_output.scales"),
+        "fast_output must remain dense"
+    );
+    assert!(
+        !loaded_lm.tensors.contains_key("fast_project_in.scales"),
+        "fast_project_in must remain dense"
+    );
+    assert!(
+        !loaded_lm.tensors.contains_key("embeddings.scales"),
+        "Slow-AR embeddings must remain dense"
+    );
+    assert!(
+        !loaded_lm.tensors.contains_key("codebook_embeddings.scales"),
+        "codebook_embeddings must remain dense"
+    );
+
+    let mut model = DualARTransformer::load(&loaded_lm, out_cfg).expect("DualARTransformer::load");
+    model
+        .prepare_allowed_lm_head(2)
+        .expect("prepare_allowed_lm_head");
+    let seq = MxArray::from_int32(
+        &[
+            5, 35, 40, // row 0
+            0, 3, 8, // cb 0
+            0, 2, 5, // cb 1
+            0, 1, 9, // cb 2
+            0, 0, 11, // cb 3
+        ],
+        &[1, 5, 3],
+    )
+    .unwrap();
+    let mut cache = model.make_slow_cache().unwrap();
+    let (logits, hidden) = model.forward_slow_allowed(&seq, &mut cache, 2).unwrap();
+    assert_eq!(logits.shape().unwrap().as_ref(), &[1, 17]);
+    assert_eq!(hidden.shape().unwrap().as_ref(), &[1, 1, dim]);
+    assert!(
+        logits
+            .astype(DType::Float32)
+            .unwrap()
+            .to_float32_vec()
+            .unwrap()
+            .iter()
+            .all(|v| v.is_finite())
+    );
+
+    // 4. Test PyTorch `codec.pth` -> normalized F32 `codec.safetensors` conversion
+    //    (verifies `generator.` stripping, `.conv.parametrizations.weight.original0/1`
+    //    -> `weight_g`/`weight_v` pre-folding, `.conv.bias` -> `.bias`, `.causal_mask`/
+    //    `.freqs_cis` skipping before storage read, BF16->F32 upcast, conv1d MLX
+    //    pre-transpose + `mlx_node_tts_format = 1`, and full runtime `FishDacCodec::load` parity).
+    {
+        let pth_in = base.join("in_pth");
+        let pth_out = base.join("out_pth");
+        fs::create_dir_all(&pth_in).unwrap();
+        let mut stale_cfg = config_json.clone();
+        stale_cfg["mlx_node_tts_format"] = serde_json::json!(1);
+        fs::write(
+            pth_in.join("config.json"),
+            serde_json::to_string_pretty(&stale_cfg).unwrap(),
+        )
+        .unwrap();
+        fs::copy(
+            input.join("model.safetensors"),
+            pth_in.join("model.safetensors"),
+        )
+        .unwrap();
+
+        let bf16_target = "decoder.model.0.conv.parametrizations.weight.original0";
+        let expected_g: Vec<f32> = dac_weights[bf16_target]
+            .to_float32_vec()
+            .unwrap()
+            .into_iter()
+            .map(|v| half::bf16::from_f32(v).to_f32())
+            .collect();
+        fish_write_dac_pth(
+            &pth_in.join("codec.pth"),
+            &dac_weights,
+            true,
+            Some(bf16_target),
+            true,
+        );
+
+        convert_model(ConversionOptions {
+            input_dir: pth_in.to_string_lossy().to_string(),
+            output_dir: pth_out.to_string_lossy().to_string(),
+            dtype: Some("bfloat16".to_string()),
+            verbose: Some(false),
+            model_type: Some("fish_qwen3_omni".to_string()),
+            quantize: Some(false),
+            quant_bits: None,
+            quant_group_size: None,
+            quant_mode: None,
+            quant_recipe: None,
+            imatrix_path: None,
+            quant_mxfp: None,
+            quant_mtp: None,
+        })
+        .await
+        .expect("Fish S2-Pro convert_model with codec.pth should succeed");
+
+        assert!(pth_out.join("codec.safetensors").is_file());
+        let saved_cfg: serde_json::Value =
+            serde_json::from_str(&fs::read_to_string(pth_out.join("config.json")).unwrap())
+                .unwrap();
+        assert_eq!(
+            saved_cfg.get("mlx_node_tts_format"),
+            Some(&serde_json::json!(1)),
+            "codec converted from codec.pth must stamp mlx_node_tts_format = 1 for pre-transposed MLX conv layout"
+        );
+        let codec_loaded = CodecWeights::load(&pth_out, true)
+            .expect("CodecWeights::load(pth_out, mlx_layout=true)");
+        let expected_folded_pairs = dac_weights
+            .keys()
+            .filter(|k| k.ends_with(".original0") || k.ends_with(".weight_g"))
+            .count();
+        assert!(
+            expected_folded_pairs > 0,
+            "synthetic DAC fixture must contain weight-norm conv pairs"
+        );
+        assert_eq!(
+            codec_loaded.tensors.len(),
+            dac_weights.len() - expected_folded_pairs,
+            "each weight_g/weight_v pair must pre-fold into a single .weight tensor"
+        );
+        assert!(
+            !codec_loaded
+                .tensors
+                .keys()
+                .any(|k| k.ends_with(".weight_g") || k.ends_with(".weight_v")),
+            "codec.safetensors converted from codec.pth must have no unfolded weight_g/weight_v left"
+        );
+        assert_eq!(
+            codec_loaded.tensors["decoder.model.0.weight"]
+                .dtype()
+                .unwrap(),
+            DType::Float32
+        );
+        assert_eq!(
+            codec_loaded.tensors["decoder.model.0.bias"]
+                .dtype()
+                .unwrap(),
+            DType::Float32
+        );
+        let g_shape = dac_weights[bf16_target].shape().unwrap();
+        let expected_g_arr = MxArray::from_float32(&expected_g, g_shape.as_ref()).unwrap();
+        let orig_v = &dac_weights["decoder.model.0.conv.parametrizations.weight.original1"];
+        let eps = MxArray::scalar_float(1e-12).unwrap();
+        let expected_norm = orig_v
+            .square()
+            .unwrap()
+            .sum(Some(&[1, 2]), Some(true))
+            .unwrap()
+            .sqrt()
+            .unwrap()
+            .maximum(&eps)
+            .unwrap();
+        // Regular Conv1d is pre-transposed [0, 2, 1]: [out, in, k] -> [out, k, in].
+        let expected_folded_mlx = expected_g_arr
+            .mul(orig_v)
+            .unwrap()
+            .div(&expected_norm)
+            .unwrap()
+            .transpose(Some(&[0, 2, 1]))
+            .unwrap();
+        assert_eq!(
+            codec_loaded.tensors["decoder.model.0.weight"]
+                .shape()
+                .unwrap()
+                .as_ref(),
+            expected_folded_mlx.shape().unwrap().as_ref()
+        );
+        let expected_folded = expected_folded_mlx.to_float32_vec().unwrap();
+        let actual_folded = codec_loaded.tensors["decoder.model.0.weight"]
+            .to_float32_vec()
+            .unwrap();
+        assert_eq!(actual_folded.len(), expected_folded.len());
+        for (i, (got, want)) in actual_folded.iter().zip(expected_folded.iter()).enumerate() {
+            assert!(
+                (got - want).abs() <= 1e-6,
+                "pre-folded/transposed decoder.model.0.weight mismatch at {i}: got={got}, want={want}"
+            );
+        }
+        // Transposed Conv1d (`quantizer.upsample.0.0.weight` and `decoder.model.1.block.1.weight`)
+        // must be pre-transposed with `[1, 2, 0]` (`[in, out, k] -> [out, k, in]`).
+        let expected_up0 = dac_weights["quantizer.upsample.0.0.conv.weight"]
+            .transpose(Some(&[1, 2, 0]))
+            .unwrap()
+            .to_float32_vec()
+            .unwrap();
+        let actual_up0 = codec_loaded.tensors["quantizer.upsample.0.0.weight"]
+            .to_float32_vec()
+            .unwrap();
+        assert_eq!(actual_up0.len(), expected_up0.len());
+        for (i, (got, want)) in actual_up0.iter().zip(expected_up0.iter()).enumerate() {
+            assert!(
+                (got - want).abs() <= 1e-6,
+                "pre-transposed quantizer.upsample.0.0.weight mismatch at {i}: got={got}, want={want}"
+            );
+        }
+
+        let pth_dac_cfg =
+            FishDacConfig::load_from_dir(&pth_out).expect("FishDacConfig::load(pth_out)");
+        let pth_dac = FishDacCodec::load(&codec_loaded, pth_dac_cfg.clone())
+            .expect("FishDacCodec::load(pth_out, mlx_layout=true)");
+        // Verify full runtime decode parity against PyTorch layout weights (with matching BF16 g).
+        let mut pt_ref_map = dac_weights.clone();
+        pt_ref_map.insert(bf16_target.to_string(), expected_g_arr);
+        let pt_ref_weights = CodecWeights::from_raw(pt_ref_map, false).unwrap();
+        let pt_ref_dac = FishDacCodec::load(&pt_ref_weights, pth_dac_cfg.clone()).unwrap();
+        let test_codes = MxArray::from_int32(
+            &[
+                1, 2, 3, 4, // cb 0
+                0, 1, 2, 3, // cb 1
+                2, 3, 0, 1, // cb 2
+                1, 0, 3, 2, // cb 3
+            ],
+            &[1, 4, 4],
+        )
+        .unwrap();
+        let audio_mlx = pth_dac
+            .decode(&test_codes)
+            .unwrap()
+            .to_float32_vec()
+            .unwrap();
+        let audio_pt = pt_ref_dac
+            .decode(&test_codes)
+            .unwrap()
+            .to_float32_vec()
+            .unwrap();
+        assert_eq!(audio_mlx.len(), audio_pt.len());
+        let max_audio_diff = audio_mlx
+            .iter()
+            .zip(audio_pt.iter())
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0f32, f32::max);
+        assert!(
+            max_audio_diff < 1e-4,
+            "pre-transposed mlx_node_tts_format=1 DAC decode diverged from PyTorch layout by {max_audio_diff}"
+        );
+    }
+
+    fs::remove_dir_all(&base).ok();
+}
+
+fn write_minimal_fish_s2_pro_input(input: &Path) {
+    fs::create_dir_all(input).unwrap();
+    let config_json = serde_json::json!({
+        "model_type": "fish_qwen3_omni",
+        "pad_token_id": 0,
+        "eos_token_id": 2,
+        "audio_pad_token_id": 3,
+        "semantic_start_token_id": 32,
+        "semantic_end_token_id": 47,
+        "sample_rate": 44100,
+        "text_config": {
+            "vocab_size": 16,
+            "n_layer": 1,
+            "n_head": 2,
+            "dim": 16,
+            "intermediate_size": 32,
+            "n_local_heads": 1,
+            "head_dim": 8,
+            "tie_word_embeddings": true
+        },
+        "audio_decoder_config": {
+            "vocab_size": 8,
+            "n_layer": 1,
+            "n_head": 2,
+            "dim": 16,
+            "intermediate_size": 32,
+            "n_local_heads": 1,
+            "head_dim": 8,
+            "text_dim": 16,
+            "num_codebooks": 2
+        }
+    });
+    fs::write(
+        input.join("config.json"),
+        serde_json::to_string_pretty(&config_json).unwrap(),
+    )
+    .unwrap();
+    let mut weights = HashMap::from([(
+        "text_model.model.embeddings.weight".to_string(),
+        MxArray::ones(&[16, 16], Some(DType::Float32)).unwrap(),
+    )]);
+    mlx_core::utils::safetensors::save_safetensors(
+        input.join("model.safetensors"),
+        &mut weights,
+        None,
+    )
+    .unwrap();
+}
+
+#[tokio::test]
+async fn fish_s2_pro_convert_rejects_missing_codec_without_touching_existing_output() {
+    let base = std::env::temp_dir().join(format!(
+        "fish_s2_pro_missing_codec_{}",
+        uuid::Uuid::new_v4()
+    ));
+    let input = base.join("in");
+    let output = base.join("out_existing");
+    let output_new = base.join("out_nonexistent");
+
+    write_minimal_fish_s2_pro_input(&input);
+    fs::create_dir_all(&output).unwrap();
+
+    let sentinel_model = b"sentinel-backbone-weights-must-remain-untouched";
+    let sentinel_config = b"{\"sentinel\":\"keep-old-config\"}\n";
+    fs::write(output.join("model.safetensors"), sentinel_model).unwrap();
+    fs::write(output.join("config.json"), sentinel_config).unwrap();
+
+    let err = convert_model(ConversionOptions {
+        input_dir: input.to_string_lossy().to_string(),
+        output_dir: output.to_string_lossy().to_string(),
+        dtype: Some("bfloat16".to_string()),
+        verbose: Some(false),
+        model_type: None,
+        quantize: Some(false),
+        quant_bits: None,
+        quant_group_size: None,
+        quant_mode: None,
+        quant_recipe: None,
+        imatrix_path: None,
+        quant_mxfp: None,
+        quant_mtp: None,
+    })
+    .await
+    .err()
+    .expect("fish_qwen3_omni conversion without codec must fail");
+
+    assert!(
+        err.reason.contains("codec.safetensors") && err.reason.contains("codec.pth"),
+        "expected missing codec error, got: {}",
+        err.reason
+    );
+    assert_eq!(
+        fs::read(output.join("model.safetensors")).unwrap(),
+        sentinel_model,
+        "existing model.safetensors must remain byte-identical on missing codec"
+    );
+    assert_eq!(
+        fs::read(output.join("config.json")).unwrap(),
+        sentinel_config,
+        "existing config.json must remain byte-identical on missing codec"
+    );
+    assert!(!output.join("model.safetensors.index.json").exists());
+    assert!(!output.join("codec.safetensors").exists());
+
+    // Direct sidecar helper must also fail instead of silently returning Ok(false).
+    assert!(convert_fish_s2_pro_codec_sidecar(&input, &output, false).is_err());
+
+    // A non-existent destination must not even be created when codec preflight fails.
+    assert!(
+        convert_model(ConversionOptions {
+            input_dir: input.to_string_lossy().to_string(),
+            output_dir: output_new.to_string_lossy().to_string(),
+            dtype: Some("bfloat16".to_string()),
+            verbose: Some(false),
+            model_type: Some("fish_qwen3_omni".to_string()),
+            quantize: Some(false),
+            quant_bits: None,
+            quant_group_size: None,
+            quant_mode: None,
+            quant_recipe: None,
+            imatrix_path: None,
+            quant_mxfp: None,
+            quant_mtp: None,
+        })
+        .await
+        .is_err()
+    );
+    assert!(!output_new.exists());
+
+    fs::remove_dir_all(&base).ok();
+}
+
+#[tokio::test]
+async fn fish_s2_pro_convert_rejects_corrupt_codec_without_touching_existing_output() {
+    let base = std::env::temp_dir().join(format!(
+        "fish_s2_pro_corrupt_codec_{}",
+        uuid::Uuid::new_v4()
+    ));
+
+    let sentinel_model = b"sentinel-backbone-weights-corrupt-codec-check";
+    let sentinel_config = b"{\"sentinel\":\"preserve-before-codec-validation\"}\n";
+
+    // Build a truncated SafeTensors archive (valid header claiming 16 bytes, only 4 bytes payload).
+    let truncated_header =
+        br#"{"decoder.model.0.weight":{"dtype":"F32","shape":[4],"data_offsets":[0,16]}}"#;
+    let mut truncated_st = Vec::new();
+    truncated_st.extend_from_slice(&(truncated_header.len() as u64).to_le_bytes());
+    truncated_st.extend_from_slice(truncated_header);
+    truncated_st.extend_from_slice(&[0u8; 4]);
+
+    let cases: [(&str, Option<&[u8]>, Option<&[u8]>); 4] = [
+        ("corrupt_pth", None, Some(b"not-a-valid-pytorch-zip")),
+        ("corrupt_st", Some(b"not-a-valid-safetensors"), None),
+        ("truncated_st", Some(truncated_st.as_slice()), None),
+        // Empty codec.safetensors must NOT fall through to codec.pth.
+        ("empty_st_no_fallthrough", Some(b""), Some(b"dummy-pth")),
+    ];
+
+    for (label, st_bytes, pth_bytes) in cases {
+        let case_dir = base.join(label);
+        let input = case_dir.join("in");
+        let output = case_dir.join("out_existing");
+        write_minimal_fish_s2_pro_input(&input);
+        fs::create_dir_all(&output).unwrap();
+
+        if let Some(bytes) = st_bytes {
+            fs::write(input.join("codec.safetensors"), bytes).unwrap();
+        }
+        if let Some(bytes) = pth_bytes {
+            fs::write(input.join("codec.pth"), bytes).unwrap();
+        }
+
+        fs::write(output.join("model.safetensors"), sentinel_model).unwrap();
+        fs::write(output.join("config.json"), sentinel_config).unwrap();
+
+        let err = convert_model(ConversionOptions {
+            input_dir: input.to_string_lossy().to_string(),
+            output_dir: output.to_string_lossy().to_string(),
+            dtype: Some("bfloat16".to_string()),
+            verbose: Some(false),
+            model_type: Some("fish_qwen3_omni".to_string()),
+            quantize: Some(false),
+            quant_bits: None,
+            quant_group_size: None,
+            quant_mode: None,
+            quant_recipe: None,
+            imatrix_path: None,
+            quant_mxfp: None,
+            quant_mtp: None,
+        })
+        .await
+        .err()
+        .unwrap_or_else(|| panic!("case '{label}' must fail conversion"));
+
+        if label == "empty_st_no_fallthrough" {
+            assert!(
+                err.reason.contains("empty"),
+                "empty codec.safetensors must fail directly instead of falling through to codec.pth, got: {}",
+                err.reason
+            );
+        }
+
+        assert_eq!(
+            fs::read(output.join("model.safetensors")).unwrap(),
+            sentinel_model,
+            "case '{label}': existing model.safetensors must remain byte-identical"
+        );
+        assert_eq!(
+            fs::read(output.join("config.json")).unwrap(),
+            sentinel_config,
+            "case '{label}': existing config.json must remain byte-identical"
+        );
+        assert!(
+            !output.join("model.safetensors.index.json").exists(),
+            "case '{label}': index must not be written"
+        );
+        assert!(
+            !output.join("codec.safetensors").exists(),
+            "case '{label}': codec.safetensors must not be written"
+        );
+    }
+
+    fs::remove_dir_all(&base).ok();
+}
+
+#[tokio::test]
+async fn fish_s2_pro_convert_rejects_incomplete_or_mismatched_codec_without_touching_existing_output()
+ {
+    let base = std::env::temp_dir().join(format!(
+        "fish_s2_pro_incomplete_codec_{}",
+        uuid::Uuid::new_v4()
+    ));
+    let sentinel_model = b"sentinel-backbone-weights-incomplete-codec-check";
+    let sentinel_config = b"{\"sentinel\":\"preserve-before-dac-validation\"}\n";
+    let tiny_dac_cfg = fish_tiny_dac_config(2, 8);
+    let valid_dac_weights = fish_build_synthetic_dac_weights(&tiny_dac_cfg);
+
+    for case in [
+        "partial_st_single_tensor_default_schema",
+        "partial_pth_single_layer",
+        "missing_codebook_tensor_st",
+        "wrong_shape_codebook_st",
+        "wrong_mlx_layout_flag_st",
+    ] {
+        let case_dir = base.join(case);
+        let input = case_dir.join("in");
+        let output = case_dir.join("out_existing");
+        write_minimal_fish_s2_pro_input(&input);
+        fs::create_dir_all(&output).unwrap();
+        fs::write(output.join("model.safetensors"), sentinel_model).unwrap();
+        fs::write(output.join("config.json"), sentinel_config).unwrap();
+
+        if case != "partial_st_single_tensor_default_schema" {
+            let mut cfg_val: serde_json::Value =
+                serde_json::from_str(&fs::read_to_string(input.join("config.json")).unwrap())
+                    .unwrap();
+            cfg_val["codec_config"] = serde_json::to_value(&tiny_dac_cfg).unwrap();
+            if case == "wrong_mlx_layout_flag_st" {
+                // Claims pre-transposed MLX conv1d layout while codec.safetensors stays PyTorch layout.
+                cfg_val["mlx_node_tts_format"] = serde_json::json!(1);
+            }
+            fs::write(
+                input.join("config.json"),
+                serde_json::to_string_pretty(&cfg_val).unwrap(),
+            )
+            .unwrap();
+        }
+
+        match case {
+            "partial_st_single_tensor_default_schema" => {
+                let mut partial = HashMap::from([(
+                    "decoder.model.0.weight_g".to_string(),
+                    MxArray::ones(&[4, 1, 1], Some(DType::Float32)).unwrap(),
+                )]);
+                mlx_core::utils::safetensors::save_safetensors(
+                    input.join("codec.safetensors"),
+                    &mut partial,
+                    None,
+                )
+                .unwrap();
+            }
+            "partial_pth_single_layer" => {
+                let partial = HashMap::from([
+                    (
+                        "decoder.model.0.conv.parametrizations.weight.original0".to_string(),
+                        MxArray::ones(&[8, 1, 1], Some(DType::Float32)).unwrap(),
+                    ),
+                    (
+                        "decoder.model.0.conv.parametrizations.weight.original1".to_string(),
+                        MxArray::ones(&[8, 8, 7], Some(DType::Float32)).unwrap(),
+                    ),
+                    (
+                        "decoder.model.0.conv.bias".to_string(),
+                        MxArray::zeros(&[8], Some(DType::Float32)).unwrap(),
+                    ),
+                ]);
+                fish_write_dac_pth(&input.join("codec.pth"), &partial, true, None, false);
+            }
+            "missing_codebook_tensor_st" => {
+                let mut missing = valid_dac_weights.clone();
+                missing.remove("quantizer.semantic_quantizer.quantizers.0.codebook.weight");
+                mlx_core::utils::safetensors::save_safetensors(
+                    input.join("codec.safetensors"),
+                    &mut missing,
+                    None,
+                )
+                .unwrap();
+            }
+            "wrong_shape_codebook_st" => {
+                let mut bad_shape = valid_dac_weights.clone();
+                bad_shape.insert(
+                    "quantizer.semantic_quantizer.quantizers.0.codebook.weight".to_string(),
+                    MxArray::zeros(&[3, 4], Some(DType::Float32)).unwrap(),
+                );
+                mlx_core::utils::safetensors::save_safetensors(
+                    input.join("codec.safetensors"),
+                    &mut bad_shape,
+                    None,
+                )
+                .unwrap();
+            }
+            "wrong_mlx_layout_flag_st" => {
+                let mut pt_layout = valid_dac_weights.clone();
+                mlx_core::utils::safetensors::save_safetensors(
+                    input.join("codec.safetensors"),
+                    &mut pt_layout,
+                    None,
+                )
+                .unwrap();
+            }
+            _ => unreachable!(),
+        }
+
+        let err = convert_model(ConversionOptions {
+            input_dir: input.to_string_lossy().to_string(),
+            output_dir: output.to_string_lossy().to_string(),
+            dtype: Some("bfloat16".to_string()),
+            verbose: Some(false),
+            model_type: Some("fish_qwen3_omni".to_string()),
+            quantize: Some(false),
+            quant_bits: None,
+            quant_group_size: None,
+            quant_mode: None,
+            quant_recipe: None,
+            imatrix_path: None,
+            quant_mxfp: None,
+            quant_mtp: None,
+        })
+        .await
+        .err()
+        .unwrap_or_else(|| panic!("case '{case}' must fail Fish DAC codec validation"));
+
+        assert!(
+            err.reason.contains("Fish DAC"),
+            "case '{case}': expected Fish DAC validation error, got: {}",
+            err.reason
+        );
+        assert_eq!(
+            fs::read(output.join("model.safetensors")).unwrap(),
+            sentinel_model,
+            "case '{case}': existing model.safetensors must remain untouched"
+        );
+        assert_eq!(
+            fs::read(output.join("config.json")).unwrap(),
+            sentinel_config,
+            "case '{case}': existing config.json must remain untouched"
+        );
+        assert!(!output.join("model.safetensors.index.json").exists());
+        assert!(!output.join("codec.safetensors").exists());
+    }
+
+    fs::remove_dir_all(&base).ok();
+}
+
+#[test]
+fn fish_s2_pro_codec_sidecar_pinned_handle_survives_atomic_replacement_and_removal() {
+    use mlx_core::models::fish_s2_pro::codec::FishDacCodec;
+    use mlx_core::models::fish_s2_pro::weights::CodecWeights;
+
+    let base =
+        std::env::temp_dir().join(format!("fish_s2_pro_pinned_codec_{}", uuid::Uuid::new_v4()));
+    let input = base.join("in");
+    let output_replaced = base.join("out_replaced");
+    let output_removed = base.join("out_removed");
+    fs::create_dir_all(&input).unwrap();
+    fs::create_dir_all(&output_replaced).unwrap();
+    fs::create_dir_all(&output_removed).unwrap();
+
+    let dac_cfg = fish_tiny_dac_config(2, 8);
+    let config_json = serde_json::json!({
+        "model_type": "fish_qwen3_omni",
+        "codec_config": serde_json::to_value(&dac_cfg).unwrap(),
+    });
+    let mut codec_tensors = fish_build_synthetic_dac_weights(&dac_cfg);
+    let src_codec = input.join("codec.safetensors");
+    mlx_core::utils::safetensors::save_safetensors(&src_codec, &mut codec_tensors, None).unwrap();
+    let original_bytes = fs::read(&src_codec).unwrap();
+    assert!(!original_bytes.is_empty());
+
+    // 1. Prepare opens and validates `codec.safetensors` once, pinning its open File handle.
+    let prepared_replace =
+        prepare_fish_s2_pro_codec_sidecar(&input, &config_json, false).expect("prepare codec");
+    let prepared_same_dir = prepare_fish_s2_pro_codec_sidecar(&input, &config_json, false)
+        .expect("prepare codec for same-dir replacement check");
+
+    // Atomically replace `input/codec.safetensors` with corrupt bytes AFTER preflight.
+    let corrupt_bytes = b"corrupted-replacement-after-preflight";
+    let tmp_corrupt = input.join(".codec.safetensors.corrupt.tmp");
+    fs::write(&tmp_corrupt, corrupt_bytes).unwrap();
+    fs::rename(&tmp_corrupt, &src_codec).unwrap();
+    assert_eq!(fs::read(&src_codec).unwrap(), corrupt_bytes);
+
+    // Publishing to `output_replaced` must stream the pinned v1 inode, not the corrupt path!
+    let from_pth =
+        write_fish_s2_pro_codec_sidecar(prepared_replace, &output_replaced, false).unwrap();
+    assert!(!from_pth);
+    assert_eq!(
+        fs::read(output_replaced.join("codec.safetensors")).unwrap(),
+        original_bytes,
+        "published codec.safetensors must match the validated v1 inode byte-for-byte"
+    );
+    let loaded = CodecWeights::load(&output_replaced, false).expect("CodecWeights::load");
+    let _dac = FishDacCodec::load(&loaded, dac_cfg.clone()).expect("FishDacCodec::load");
+
+    // On Unix, even when publishing back to `input` itself, `FileIdentity` detects that
+    // the on-disk path was replaced with a different inode (`same_file == false`) and
+    // publishes the validated v1 bytes instead of silently leaving the corrupt replacement.
+    #[cfg(unix)]
+    {
+        let from_pth_same =
+            write_fish_s2_pro_codec_sidecar(prepared_same_dir, &input, false).unwrap();
+        assert!(!from_pth_same);
+        assert_eq!(
+            fs::read(&src_codec).unwrap(),
+            original_bytes,
+            "same-dir publish after atomic replacement must overwrite corrupt replacement with validated v1"
+        );
+    }
+    #[cfg(not(unix))]
+    {
+        drop(prepared_same_dir);
+    }
+
+    // 2. Unlinking `input/codec.safetensors` between prepare and publish on Unix must still
+    //    succeed by copying from the pinned open file descriptor.
+    #[cfg(unix)]
+    {
+        let prepared_unlink =
+            prepare_fish_s2_pro_codec_sidecar(&input, &config_json, false).expect("prepare v1");
+        fs::remove_file(&src_codec).unwrap();
+        assert!(!src_codec.exists());
+
+        let from_pth_unlink =
+            write_fish_s2_pro_codec_sidecar(prepared_unlink, &output_removed, false).unwrap();
+        assert!(!from_pth_unlink);
+        assert_eq!(
+            fs::read(output_removed.join("codec.safetensors")).unwrap(),
+            original_bytes,
+            "published codec.safetensors must survive source unlink via pinned File handle"
+        );
+    }
+
+    // 3. Same-dir publish with no concurrent replacement remains a safe no-op.
+    let prepared_noop =
+        prepare_fish_s2_pro_codec_sidecar(&output_replaced, &config_json, false).unwrap();
+    let from_pth_noop =
+        write_fish_s2_pro_codec_sidecar(prepared_noop, &output_replaced, false).unwrap();
+    assert!(!from_pth_noop);
+    assert_eq!(
+        fs::read(output_replaced.join("codec.safetensors")).unwrap(),
+        original_bytes
+    );
+
+    fs::remove_dir_all(&base).ok();
+}
+
+#[tokio::test]
+async fn fish_atd_recipe_sanitizes_quantizes_copies_mel_calibration_and_loads() {
+    use mlx_core::models::fish_atd::model::FishAtdInner;
+
+    let base = std::env::temp_dir().join(format!("fish_atd_convert_{}", uuid::Uuid::new_v4()));
+    let input = base.join("in");
+    let output = base.join("out_q4");
+    fs::create_dir_all(&input).unwrap();
+
+    let hidden = 64i64;
+    let intermediate = 128i64;
+    let vocab = 64i64;
+    let head_dim = 16i64;
+    let num_heads = 4i64;
+    let num_kv_heads = 2i64;
+    let lin_k_heads = 2i64;
+    let lin_v_heads = 4i64;
+    let lin_head_dim = 16i64;
+    let conv_dim = 2 * lin_k_heads * lin_head_dim + lin_v_heads * lin_head_dim; // 128
+    let value_dim = lin_v_heads * lin_head_dim; // 64
+    let ds = 8i64;
+    let d_model = 32i64;
+    let enc_ffn = 64i64;
+
+    let config_json = serde_json::json!({
+        "model_type": "fish_atd",
+        "architectures": ["FishAtdForConditionalGeneration"],
+        "tie_word_embeddings": true,
+        "audio_encoder_config": {
+            "model_type": "fish_atd_audio_encoder",
+            "attention_segment_mode": "sample",
+            "attention_window_size": [255, 0],
+            "conv_block_limit": 500,
+            "d_model": d_model,
+            "downsample_hidden_size": ds,
+            "encoder_attention_heads": 4,
+            "encoder_ffn_dim": enc_ffn,
+            "encoder_layers": 1,
+            "max_source_positions": 1024,
+            "n_window": 50,
+            "n_window_infer": 800,
+            "num_mel_bins": 128,
+            "output_dim": hidden,
+            "pe_mode": "rope",
+            "rope_base": 10000.0,
+            "scale_embedding": false
+        },
+        "text_config": {
+            "model_type": "fish_atd_text",
+            "attention_bias": false,
+            "attn_output_gate": true,
+            "eos_token_id": 2,
+            "full_attention_interval": 2,
+            "head_dim": head_dim,
+            "hidden_size": hidden,
+            "intermediate_size": intermediate,
+            "layer_types": ["linear_attention", "full_attention"],
+            "layernorm_zero_centered_gamma": true,
+            "linear_conv_kernel_dim": 4,
+            "linear_key_head_dim": lin_head_dim,
+            "linear_num_key_heads": lin_k_heads,
+            "linear_num_value_heads": lin_v_heads,
+            "linear_value_head_dim": lin_head_dim,
+            "max_position_embeddings": 1024,
+            "mlp_layer_types": ["dense", "dense"],
+            "num_attention_heads": num_heads,
+            "num_hidden_layers": 2,
+            "num_key_value_heads": num_kv_heads,
+            "pad_token_id": 0,
+            "rms_norm_eps": 1e-6,
+            "rope_parameters": {
+                "partial_rotary_factor": 0.25,
+                "rope_theta": 10000000.0,
+                "rope_type": "default"
+            },
+            "rotary_interleaved": false,
+            "tie_word_embeddings": true,
+            "use_qk_norm": true,
+            "vocab_size": vocab
+        },
+        "turn_detection": {
+            "chunk_duration_sec": 0.32,
+            "tokens_per_chunk": 8,
+            "audio_slots_per_chunk": 4,
+            "chunk_frames": 300,
+            "chunk_encoder_frames": [35, 39],
+            "preroll_chunks": 4,
+            "max_chunks": 2000,
+            "turn_token_ids": [10, 11, 12, 13, 14, 15, 16, 17],
+            "turn_token_names": [
+                "<|background_user_silent|>",
+                "<|background_user_speak|>",
+                "<|background_third_party|>",
+                "<|user_turn_taken|>",
+                "<|user_backchannel|>",
+                "<|user_turn_end_eager|>",
+                "<|user_turn_resumed|>",
+                "<|user_turn_end|>"
+            ],
+            "background_token_ids": [10, 11, 12],
+            "state_token_ids": { "playing": 18, "idle": 19 },
+            "turn_slot_token_id": 20,
+            "audio_start_token_id": 21,
+            "audio_end_token_id": 22,
+            "audio_pad_token_id": 23
+        }
+    });
+    fs::write(
+        input.join("config.json"),
+        serde_json::to_string_pretty(&config_json).unwrap(),
+    )
+    .unwrap();
+    fs::write(
+        input.join("mel_calibration.json"),
+        r#"{"sample_rate":16000,"n_fft":400,"win_length":400,"hop_length":160,"n_mels":128,"f_min":0.0,"f_max":8000.0,"center":false,"floor":-6.558402478694916,"norm_offset":4.0,"norm_scale":4.0}"#,
+    )
+    .unwrap();
+
+    let mut raw = fish_build_synthetic_audio_encoder_weights(
+        ds,
+        d_model,
+        enc_ffn,
+        128,
+        hidden,
+        1,
+        "audio_encoder.",
+    );
+    // Language model weights (raw HF format: zero-centered norms ~0.0, conv1d [C, 1, 4], split GDN)
+    raw.insert(
+        "model.language_model.embed_tokens.weight".to_string(),
+        fish_det_tensor(&[vocab, hidden], 500, 0.1),
+    );
+    raw.insert(
+        "model.language_model.norm.weight".to_string(),
+        MxArray::zeros(&[hidden], Some(DType::Float32)).unwrap(),
+    );
+    // Layer 0: linear_attention (GDN)
+    raw.insert(
+        "model.language_model.layers.0.input_layernorm.weight".to_string(),
+        MxArray::zeros(&[hidden], Some(DType::Float32)).unwrap(),
+    );
+    raw.insert(
+        "model.language_model.layers.0.post_attention_layernorm.weight".to_string(),
+        MxArray::zeros(&[hidden], Some(DType::Float32)).unwrap(),
+    );
+    raw.insert(
+        "model.language_model.layers.0.linear_attn.in_proj_qkv.weight".to_string(),
+        fish_det_tensor(&[conv_dim, hidden], 510, 0.1),
+    );
+    raw.insert(
+        "model.language_model.layers.0.linear_attn.in_proj_z.weight".to_string(),
+        fish_det_tensor(&[value_dim, hidden], 511, 0.1),
+    );
+    raw.insert(
+        "model.language_model.layers.0.linear_attn.in_proj_a.weight".to_string(),
+        fish_det_tensor(&[lin_v_heads, hidden], 512, 0.1),
+    );
+    raw.insert(
+        "model.language_model.layers.0.linear_attn.in_proj_b.weight".to_string(),
+        fish_det_tensor(&[lin_v_heads, hidden], 513, 0.1),
+    );
+    raw.insert(
+        "model.language_model.layers.0.linear_attn.conv1d.weight".to_string(),
+        fish_det_tensor(&[conv_dim, 1, 4], 514, 0.1),
+    );
+    raw.insert(
+        "model.language_model.layers.0.linear_attn.A_log".to_string(),
+        MxArray::from_float32(
+            &[0.123_456_7, -0.234_567_8, 0.345_678_9, -0.456_789],
+            &[lin_v_heads],
+        )
+        .unwrap(),
+    );
+    raw.insert(
+        "model.language_model.layers.0.linear_attn.dt_bias".to_string(),
+        MxArray::from_float32(
+            &[0.111_111_1, 0.222_222_2, 0.333_333_3, 0.444_444_4],
+            &[lin_v_heads],
+        )
+        .unwrap(),
+    );
+    raw.insert(
+        "model.language_model.layers.0.linear_attn.norm.weight".to_string(),
+        MxArray::ones(&[lin_head_dim], Some(DType::Float32)).unwrap(),
+    );
+    raw.insert(
+        "model.language_model.layers.0.linear_attn.out_proj.weight".to_string(),
+        fish_det_tensor(&[hidden, value_dim], 515, 0.1),
+    );
+    raw.insert(
+        "model.language_model.layers.0.mlp.gate_proj.weight".to_string(),
+        fish_det_tensor(&[intermediate, hidden], 516, 0.1),
+    );
+    raw.insert(
+        "model.language_model.layers.0.mlp.up_proj.weight".to_string(),
+        fish_det_tensor(&[intermediate, hidden], 517, 0.1),
+    );
+    raw.insert(
+        "model.language_model.layers.0.mlp.down_proj.weight".to_string(),
+        fish_det_tensor(&[hidden, intermediate], 518, 0.1),
+    );
+    // Layer 1: full_attention (with attn_output_gate => q_proj out = 2 * num_heads * head_dim)
+    raw.insert(
+        "model.language_model.layers.1.input_layernorm.weight".to_string(),
+        MxArray::zeros(&[hidden], Some(DType::Float32)).unwrap(),
+    );
+    raw.insert(
+        "model.language_model.layers.1.post_attention_layernorm.weight".to_string(),
+        MxArray::zeros(&[hidden], Some(DType::Float32)).unwrap(),
+    );
+    raw.insert(
+        "model.language_model.layers.1.self_attn.q_proj.weight".to_string(),
+        fish_det_tensor(&[2 * num_heads * head_dim, hidden], 520, 0.1),
+    );
+    raw.insert(
+        "model.language_model.layers.1.self_attn.k_proj.weight".to_string(),
+        fish_det_tensor(&[num_kv_heads * head_dim, hidden], 521, 0.1),
+    );
+    raw.insert(
+        "model.language_model.layers.1.self_attn.v_proj.weight".to_string(),
+        fish_det_tensor(&[num_kv_heads * head_dim, hidden], 522, 0.1),
+    );
+    raw.insert(
+        "model.language_model.layers.1.self_attn.o_proj.weight".to_string(),
+        fish_det_tensor(&[hidden, num_heads * head_dim], 523, 0.1),
+    );
+    raw.insert(
+        "model.language_model.layers.1.self_attn.q_norm.weight".to_string(),
+        MxArray::zeros(&[head_dim], Some(DType::Float32)).unwrap(),
+    );
+    raw.insert(
+        "model.language_model.layers.1.self_attn.k_norm.weight".to_string(),
+        MxArray::zeros(&[head_dim], Some(DType::Float32)).unwrap(),
+    );
+    raw.insert(
+        "model.language_model.layers.1.mlp.gate_proj.weight".to_string(),
+        fish_det_tensor(&[intermediate, hidden], 524, 0.1),
+    );
+    raw.insert(
+        "model.language_model.layers.1.mlp.up_proj.weight".to_string(),
+        fish_det_tensor(&[intermediate, hidden], 525, 0.1),
+    );
+    raw.insert(
+        "model.language_model.layers.1.mlp.down_proj.weight".to_string(),
+        fish_det_tensor(&[hidden, intermediate], 526, 0.1),
+    );
+
+    // 1. Direct sanitize + idempotency + F32 GDN scalar preservation + split GDN keys
+    let sanitized = recipe::FishAtdRecipe
+        .sanitize(raw.clone(), &config_json, "bfloat16", true, false)
+        .expect("FishAtdRecipe sanitize");
+    assert_eq!(
+        sanitized["audio_encoder.conv2d1.weight"]
+            .shape()
+            .unwrap()
+            .as_ref(),
+        &[ds, 3, 3, 1],
+        "conv2d1 must transpose OIHW -> OHWI"
+    );
+    assert_eq!(
+        sanitized["audio_encoder.conv2d2.weight"]
+            .shape()
+            .unwrap()
+            .as_ref(),
+        &[ds, 3, 3, ds]
+    );
+    assert_eq!(
+        sanitized["language_model.model.layers.0.linear_attn.conv1d.weight"]
+            .shape()
+            .unwrap()
+            .as_ref(),
+        &[conv_dim, 4, 1],
+        "GDN conv1d must transpose [C, 1, 4] -> [C, 4, 1]"
+    );
+    assert!(
+        sanitized.contains_key("language_model.model.layers.0.linear_attn.in_proj_qkv.weight")
+            && sanitized.contains_key("language_model.model.layers.0.linear_attn.in_proj_z.weight")
+            && sanitized.contains_key("language_model.model.layers.0.linear_attn.in_proj_a.weight")
+            && sanitized.contains_key("language_model.model.layers.0.linear_attn.in_proj_b.weight"),
+        "GDN projections must stay split in converted checkpoint"
+    );
+    assert_eq!(
+        sanitized["language_model.model.layers.0.linear_attn.A_log"]
+            .dtype()
+            .unwrap(),
+        DType::Float32
+    );
+    assert_eq!(
+        sanitized["language_model.model.layers.0.linear_attn.dt_bias"]
+            .dtype()
+            .unwrap(),
+        DType::Float32
+    );
+    assert_eq!(
+        sanitized["language_model.model.layers.0.linear_attn.norm.weight"]
+            .dtype()
+            .unwrap(),
+        DType::Float32
+    );
+    let shifted_norm = sanitized["language_model.model.layers.0.input_layernorm.weight"]
+        .astype(DType::Float32)
+        .unwrap()
+        .to_float32_vec()
+        .unwrap();
+    assert!((shifted_norm[0] - 1.0).abs() < 1e-2);
+
+    // Second sanitize pass must be idempotent (no double conv transpose or norm shift)
+    let sanitized2 = recipe::FishAtdRecipe
+        .sanitize(sanitized.clone(), &config_json, "bfloat16", true, false)
+        .expect("FishAtdRecipe sanitize pass 2");
+    assert_eq!(
+        sanitized2["audio_encoder.conv2d1.weight"]
+            .shape()
+            .unwrap()
+            .as_ref(),
+        &[ds, 3, 3, 1]
+    );
+    let norm2 = sanitized2["language_model.model.layers.0.input_layernorm.weight"]
+        .astype(DType::Float32)
+        .unwrap()
+        .to_float32_vec()
+        .unwrap();
+    assert!((norm2[0] - 1.0).abs() < 1e-2, "must not double-shift norm");
+
+    // 2. End-to-end 4-bit affine convert_model + mel_calibration.json copy + FishAtdInner::load
+    mlx_core::utils::safetensors::save_safetensors(input.join("model.safetensors"), &mut raw, None)
+        .unwrap();
+
+    convert_model(ConversionOptions {
+        input_dir: input.to_string_lossy().to_string(),
+        output_dir: output.to_string_lossy().to_string(),
+        dtype: Some("bfloat16".to_string()),
+        verbose: Some(false),
+        model_type: None,
+        quantize: Some(true),
+        quant_bits: Some(4),
+        quant_group_size: Some(32),
+        quant_mode: Some("affine".to_string()),
+        quant_recipe: None,
+        imatrix_path: None,
+        quant_mxfp: None,
+        quant_mtp: None,
+    })
+    .await
+    .expect("Fish ATD convert_model should succeed");
+
+    assert!(
+        output.join("mel_calibration.json").is_file(),
+        "mel_calibration.json must be copied to converted fish_atd directory"
+    );
+
+    let out_tensors = load_safetensors_lazy(&output.join("model.safetensors")).unwrap();
+    assert!(
+        !out_tensors
+            .keys()
+            .any(|k| k.starts_with("audio_encoder.") && k.ends_with(".scales")),
+        "audio_encoder must remain dense"
+    );
+    assert!(
+        out_tensors.contains_key("language_model.model.layers.1.mlp.gate_proj.scales"),
+        "LM linears should be quantized"
+    );
+
+    let (mut loaded, _bytes) = FishAtdInner::load(&output).expect("FishAtdInner::load");
+    let mel = MxArray::zeros(&[128, 300], Some(DType::Float32)).unwrap();
+    let mut caches = mlx_core::models::qwen3_5::layer_cache::Qwen3_5LayerCache::fresh_layer_caches(
+        &loaded.config.text_config,
+    );
+    let (logits, probs) = loaded
+        .forward_chunk(
+            &mel,
+            loaded.config.turn_detection.turn_slot_token_id,
+            false,
+            &mut caches,
+        )
+        .expect("FishAtdInner::forward_chunk");
+    assert_eq!(logits.len(), 8);
+    assert!(logits.iter().all(|v| v.is_finite()));
+    assert_eq!(probs.len(), 8);
+    assert!(probs.iter().all(|v| v.is_finite() && *v >= 0.0));
+
+    // 3. Re-converting a fish_atd source WITHOUT `mel_calibration.json` (inline
+    //    calibration in config.json only) into an existing output dir MUST remove
+    //    any stale `mel_calibration.json` so FishAtdConfig::load_from_dir reads
+    //    the new checkpoint's inline calibration instead of the stale override.
+    let inline_input = base.join("in_inline_cal");
+    fs::create_dir_all(&inline_input).unwrap();
+    let mut inline_cfg = config_json.clone();
+    inline_cfg["turn_detection"]["mel_calibration"] = serde_json::json!({
+        "sample_rate": 16000,
+        "n_fft": 400,
+        "win_length": 400,
+        "hop_length": 160,
+        "n_mels": 128,
+        "f_min": 0.0,
+        "f_max": 8000.0,
+        "center": false,
+        "floor": -5.25,
+        "norm_offset": 4.0,
+        "norm_scale": 4.0
+    });
+    fs::write(
+        inline_input.join("config.json"),
+        serde_json::to_string_pretty(&inline_cfg).unwrap(),
+    )
+    .unwrap();
+    fs::copy(
+        input.join("model.safetensors"),
+        inline_input.join("model.safetensors"),
+    )
+    .unwrap();
+    assert!(!inline_input.join("mel_calibration.json").exists());
+
+    // Pre-populate `output` with a stale `mel_calibration.json` carrying a different floor.
+    fs::write(
+        output.join("mel_calibration.json"),
+        r#"{"sample_rate":16000,"n_fft":400,"win_length":400,"hop_length":160,"n_mels":128,"f_min":0.0,"f_max":8000.0,"center":false,"floor":-1.25,"norm_offset":4.0,"norm_scale":4.0}"#,
+    )
+    .unwrap();
+
+    convert_model(ConversionOptions {
+        input_dir: inline_input.to_string_lossy().to_string(),
+        output_dir: output.to_string_lossy().to_string(),
+        dtype: Some("bfloat16".to_string()),
+        verbose: Some(false),
+        model_type: None,
+        quantize: Some(false),
+        quant_bits: None,
+        quant_group_size: None,
+        quant_mode: None,
+        quant_recipe: None,
+        imatrix_path: None,
+        quant_mxfp: None,
+        quant_mtp: None,
+    })
+    .await
+    .expect("Fish ATD re-conversion without mel_calibration.json should succeed");
+
+    assert!(
+        !output.join("mel_calibration.json").exists(),
+        "stale mel_calibration.json must be removed when new fish_atd source omits it"
+    );
+    let (reloaded_cfg, _) =
+        mlx_core::models::fish_atd::config::FishAtdConfig::load_from_dir(&output)
+            .expect("FishAtdConfig::load_from_dir after reconversion");
+    assert_eq!(
+        reloaded_cfg.turn_detection.mel_calibration.floor,
+        Some(-5.25),
+        "FishAtdConfig::load_from_dir must read the new checkpoint's inline floor, not stale mel_calibration.json"
+    );
+
+    fs::remove_dir_all(&base).ok();
+}
+
+#[tokio::test]
+async fn fish_omni_recipe_rejects_drama3_sanitizes_mixed_experts_and_loads() {
+    use mlx_core::models::fish_omni::persistence::load_fish_omni_inner;
+    use tokenizers::{AddedToken, Tokenizer, pre_tokenizers::byte_level::ByteLevel};
+
+    // 1. Drama 3 rejection (non-null audio_decoder_config) & missing audio_encoder_config
+    let drama3_cfg = serde_json::json!({
+        "model_type": "fish_omni",
+        "audio_encoder_config": { "downsample_hidden_size": 8 },
+        "audio_decoder_config": { "vocab_size": 4096 }
+    });
+    let err = recipe::FishOmniRecipe
+        .sanitize(HashMap::new(), &drama3_cfg, "bfloat16", false, false)
+        .err()
+        .expect("Drama 3 config must be rejected");
+    assert!(
+        err.reason.contains("audio_decoder_config"),
+        "unexpected Drama 3 error: {}",
+        err.reason
+    );
+
+    let missing_enc_cfg = serde_json::json!({
+        "model_type": "fish_omni",
+        "audio_decoder_config": null
+    });
+    let err = recipe::FishOmniRecipe
+        .sanitize(HashMap::new(), &missing_enc_cfg, "bfloat16", false, false)
+        .err()
+        .expect("missing audio_encoder_config must be rejected");
+    assert!(
+        err.reason.contains("audio_encoder_config"),
+        "unexpected missing encoder error: {}",
+        err.reason
+    );
+
+    // 2. Synthetic mixed-expert checkpoint (main layers Format B pre-stacked + MTP Format A individual)
+    let base = std::env::temp_dir().join(format!("fish_omni_convert_{}", uuid::Uuid::new_v4()));
+    let input = base.join("in");
+    let out_unsloth = base.join("out_unsloth_mxfp");
+    let out_nvidia = base.join("out_nvidia");
+    fs::create_dir_all(&input).unwrap();
+
+    // Write minimal tokenizer.json with Fish audio tokens
+    let vocab_map: serde_json::Map<String, serde_json::Value> = ByteLevel::alphabet()
+        .into_iter()
+        .enumerate()
+        .map(|(id, c)| (c.to_string(), serde_json::json!(id)))
+        .collect();
+    let bpe: tokenizers::models::bpe::BPE = serde_json::from_str(
+        &serde_json::json!({ "type": "BPE", "vocab": vocab_map, "merges": [] }).to_string(),
+    )
+    .unwrap();
+    let mut tok = Tokenizer::new(bpe);
+    tok.with_pre_tokenizer(Some(ByteLevel::new(false, true, true)));
+    tok.with_decoder(Some(ByteLevel::default()));
+    tok.add_tokens([
+        AddedToken::from("<|endoftext|>", true),
+        AddedToken::from("<|im_start|>", true),
+        AddedToken::from("<|im_end|>", true),
+        AddedToken::from("<|audio_start|>", true),
+        AddedToken::from("<|audio_end|>", true),
+        AddedToken::from("<|audio_pad|>", true),
+    ])
+    .unwrap();
+    let vocab_size = tok.get_vocab_size(true) as i64;
+    let pad_id = tok.token_to_id("<|endoftext|>").unwrap() as i32;
+    let eos_id = tok.token_to_id("<|im_end|>").unwrap() as i32;
+    let audio_start_id = tok.token_to_id("<|audio_start|>").unwrap() as i32;
+    let audio_end_id = tok.token_to_id("<|audio_end|>").unwrap() as i32;
+    let audio_pad_id = tok.token_to_id("<|audio_pad|>").unwrap() as i32;
+    tok.save(input.join("tokenizer.json"), false).unwrap();
+
+    let hidden = 64i64;
+    let moe_inter = 64i64;
+    let shared_inter = 64i64;
+    let num_experts = 4usize;
+    let head_dim = 16i64;
+    let num_heads = 4i64;
+    let num_kv_heads = 2i64;
+    let lin_k_heads = 2i64;
+    let lin_v_heads = 4i64;
+    let lin_head_dim = 16i64;
+    let conv_dim = 2 * lin_k_heads * lin_head_dim + lin_v_heads * lin_head_dim; // 128
+    let value_dim = lin_v_heads * lin_head_dim; // 64
+    let ds = 8i64;
+    let d_model = 32i64;
+    let enc_ffn = 64i64;
+
+    let audio_encoder_cfg = serde_json::json!({
+        "model_type": "fish_qwen3_audio_encoder",
+        "attention_segment_mode": "sample",
+        "attention_window_size": [255, 0],
+        "conv_block_limit": 500,
+        "d_model": d_model,
+        "downsample_hidden_size": ds,
+        "encoder_attention_heads": 4,
+        "encoder_ffn_dim": enc_ffn,
+        "encoder_layers": 1,
+        "max_source_positions": 1024,
+        "n_window": 50,
+        "n_window_infer": 800,
+        "num_mel_bins": 128,
+        "output_dim": hidden,
+        "pe_mode": "rope",
+        "rope_base": 10000.0,
+        "scale_embedding": false
+    });
+    let text_cfg = serde_json::json!({
+        "model_type": "fish_omni_text",
+        "attention_bias": false,
+        "attn_output_gate": true,
+        "eos_token_id": eos_id,
+        "full_attention_interval": 2,
+        "head_dim": head_dim,
+        "hidden_size": hidden,
+        "layer_types": ["linear_attention", "full_attention"],
+        "layernorm_zero_centered_gamma": true,
+        "linear_conv_kernel_dim": 4,
+        "linear_key_head_dim": lin_head_dim,
+        "linear_num_key_heads": lin_k_heads,
+        "linear_num_value_heads": lin_v_heads,
+        "linear_value_head_dim": lin_head_dim,
+        "max_position_embeddings": 1024,
+        "mlp_layer_types": ["moe", "moe"],
+        "moe_intermediate_size": moe_inter,
+        "shared_expert_intermediate_size": shared_inter,
+        "num_experts": num_experts,
+        "num_experts_per_tok": 2,
+        "num_attention_heads": num_heads,
+        "num_hidden_layers": 2,
+        "num_key_value_heads": num_kv_heads,
+        "mtp_num_hidden_layers": 1,
+        "pad_token_id": pad_id,
+        "rms_norm_eps": 1e-6,
+        "rope_parameters": {
+            "partial_rotary_factor": 0.25,
+            "rope_theta": 10000000.0,
+            "rope_type": "default"
+        },
+        "rotary_interleaved": false,
+        "tie_word_embeddings": false,
+        "use_qk_norm": true,
+        "vocab_size": vocab_size
+    });
+    let config_json = serde_json::json!({
+        "model_type": "fish_omni",
+        "architectures": ["FishOmniModel"],
+        "audio_decoder_config": null,
+        "audio_start_token_id": audio_start_id,
+        "audio_end_token_id": audio_end_id,
+        "audio_pad_token_id": audio_pad_id,
+        "eos_token_id": eos_id,
+        "pad_token_id": pad_id,
+        "audio_encoder_config": audio_encoder_cfg,
+        "text_config": text_cfg
+    });
+    fs::write(
+        input.join("config.json"),
+        serde_json::to_string_pretty(&config_json).unwrap(),
+    )
+    .unwrap();
+
+    let mut raw = fish_build_synthetic_audio_encoder_weights(
+        ds,
+        d_model,
+        enc_ffn,
+        128,
+        hidden,
+        1,
+        "audio_encoder.",
+    );
+    raw.insert(
+        "model.language_model.embed_tokens.weight".to_string(),
+        fish_det_tensor(&[vocab_size, hidden], 600, 0.1),
+    );
+    raw.insert(
+        "model.language_model.norm.weight".to_string(),
+        MxArray::zeros(&[hidden], Some(DType::Float32)).unwrap(),
+    );
+    raw.insert(
+        "lm_head.weight".to_string(),
+        fish_det_tensor(&[vocab_size, hidden], 601, 0.1),
+    );
+
+    // Main layers 0 (linear_attention) and 1 (full_attention) with Format B pre-stacked experts
+    for l in 0..2 {
+        let lp = format!("model.language_model.layers.{l}");
+        raw.insert(
+            format!("{lp}.input_layernorm.weight"),
+            MxArray::zeros(&[hidden], Some(DType::Float32)).unwrap(),
+        );
+        raw.insert(
+            format!("{lp}.post_attention_layernorm.weight"),
+            MxArray::zeros(&[hidden], Some(DType::Float32)).unwrap(),
+        );
+        if l == 0 {
+            raw.insert(
+                format!("{lp}.linear_attn.in_proj_qkv.weight"),
+                fish_det_tensor(&[conv_dim, hidden], 610, 0.1),
+            );
+            raw.insert(
+                format!("{lp}.linear_attn.in_proj_z.weight"),
+                fish_det_tensor(&[value_dim, hidden], 611, 0.1),
+            );
+            raw.insert(
+                format!("{lp}.linear_attn.in_proj_a.weight"),
+                fish_det_tensor(&[lin_v_heads, hidden], 612, 0.1),
+            );
+            raw.insert(
+                format!("{lp}.linear_attn.in_proj_b.weight"),
+                fish_det_tensor(&[lin_v_heads, hidden], 613, 0.1),
+            );
+            raw.insert(
+                format!("{lp}.linear_attn.conv1d.weight"),
+                fish_det_tensor(&[conv_dim, 1, 4], 614, 0.1),
+            );
+            raw.insert(
+                format!("{lp}.linear_attn.A_log"),
+                MxArray::from_float32(&[0.1, -0.2, 0.3, -0.4], &[lin_v_heads]).unwrap(),
+            );
+            raw.insert(
+                format!("{lp}.linear_attn.dt_bias"),
+                MxArray::from_float32(&[0.05, 0.15, 0.25, 0.35], &[lin_v_heads]).unwrap(),
+            );
+            raw.insert(
+                format!("{lp}.linear_attn.norm.weight"),
+                MxArray::ones(&[lin_head_dim], Some(DType::Float32)).unwrap(),
+            );
+            raw.insert(
+                format!("{lp}.linear_attn.out_proj.weight"),
+                fish_det_tensor(&[hidden, value_dim], 615, 0.1),
+            );
+        } else {
+            raw.insert(
+                format!("{lp}.self_attn.q_proj.weight"),
+                fish_det_tensor(&[2 * num_heads * head_dim, hidden], 620, 0.1),
+            );
+            raw.insert(
+                format!("{lp}.self_attn.k_proj.weight"),
+                fish_det_tensor(&[num_kv_heads * head_dim, hidden], 621, 0.1),
+            );
+            raw.insert(
+                format!("{lp}.self_attn.v_proj.weight"),
+                fish_det_tensor(&[num_kv_heads * head_dim, hidden], 622, 0.1),
+            );
+            raw.insert(
+                format!("{lp}.self_attn.o_proj.weight"),
+                fish_det_tensor(&[hidden, num_heads * head_dim], 623, 0.1),
+            );
+            raw.insert(
+                format!("{lp}.self_attn.q_norm.weight"),
+                MxArray::zeros(&[head_dim], Some(DType::Float32)).unwrap(),
+            );
+            raw.insert(
+                format!("{lp}.self_attn.k_norm.weight"),
+                MxArray::zeros(&[head_dim], Some(DType::Float32)).unwrap(),
+            );
+        }
+        // Pre-stacked MoE experts (Format B, suffixless)
+        raw.insert(
+            format!("{lp}.mlp.gate.weight"),
+            fish_det_tensor(&[num_experts as i64, hidden], 630 + l as u64, 0.1),
+        );
+        raw.insert(
+            format!("{lp}.mlp.shared_expert_gate.weight"),
+            fish_det_tensor(&[1, hidden], 640 + l as u64, 0.1),
+        );
+        raw.insert(
+            format!("{lp}.mlp.shared_expert.gate_proj.weight"),
+            fish_det_tensor(&[shared_inter, hidden], 650 + l as u64, 0.1),
+        );
+        raw.insert(
+            format!("{lp}.mlp.shared_expert.up_proj.weight"),
+            fish_det_tensor(&[shared_inter, hidden], 660 + l as u64, 0.1),
+        );
+        raw.insert(
+            format!("{lp}.mlp.shared_expert.down_proj.weight"),
+            fish_det_tensor(&[hidden, shared_inter], 670 + l as u64, 0.1),
+        );
+        raw.insert(
+            format!("{lp}.mlp.experts.gate_up_proj"),
+            fish_det_tensor(
+                &[num_experts as i64, 2 * moe_inter, hidden],
+                680 + l as u64,
+                0.1,
+            ),
+        );
+        raw.insert(
+            format!("{lp}.mlp.experts.down_proj"),
+            fish_det_tensor(
+                &[num_experts as i64, hidden, moe_inter],
+                690 + l as u64,
+                0.1,
+            ),
+        );
+    }
+
+    // MTP layer 0 with Format A individual experts (exact real realtime1-mini-thinker layout!)
+    raw.insert(
+        "mtp.fc.weight".to_string(),
+        fish_det_tensor(&[hidden, 2 * hidden], 700, 0.1),
+    );
+    raw.insert(
+        "mtp.pre_fc_norm_embedding.weight".to_string(),
+        MxArray::zeros(&[hidden], Some(DType::Float32)).unwrap(),
+    );
+    raw.insert(
+        "mtp.pre_fc_norm_hidden.weight".to_string(),
+        MxArray::zeros(&[hidden], Some(DType::Float32)).unwrap(),
+    );
+    raw.insert(
+        "mtp.norm.weight".to_string(),
+        MxArray::zeros(&[hidden], Some(DType::Float32)).unwrap(),
+    );
+    raw.insert(
+        "mtp.layers.0.input_layernorm.weight".to_string(),
+        MxArray::zeros(&[hidden], Some(DType::Float32)).unwrap(),
+    );
+    raw.insert(
+        "mtp.layers.0.post_attention_layernorm.weight".to_string(),
+        MxArray::zeros(&[hidden], Some(DType::Float32)).unwrap(),
+    );
+    raw.insert(
+        "mtp.layers.0.self_attn.q_proj.weight".to_string(),
+        fish_det_tensor(&[2 * num_heads * head_dim, hidden], 710, 0.1),
+    );
+    raw.insert(
+        "mtp.layers.0.self_attn.k_proj.weight".to_string(),
+        fish_det_tensor(&[num_kv_heads * head_dim, hidden], 711, 0.1),
+    );
+    raw.insert(
+        "mtp.layers.0.self_attn.v_proj.weight".to_string(),
+        fish_det_tensor(&[num_kv_heads * head_dim, hidden], 712, 0.1),
+    );
+    raw.insert(
+        "mtp.layers.0.self_attn.o_proj.weight".to_string(),
+        fish_det_tensor(&[hidden, num_heads * head_dim], 713, 0.1),
+    );
+    raw.insert(
+        "mtp.layers.0.self_attn.q_norm.weight".to_string(),
+        MxArray::zeros(&[head_dim], Some(DType::Float32)).unwrap(),
+    );
+    raw.insert(
+        "mtp.layers.0.self_attn.k_norm.weight".to_string(),
+        MxArray::zeros(&[head_dim], Some(DType::Float32)).unwrap(),
+    );
+    raw.insert(
+        "mtp.layers.0.mlp.gate.weight".to_string(),
+        fish_det_tensor(&[num_experts as i64, hidden], 720, 0.1),
+    );
+    raw.insert(
+        "mtp.layers.0.mlp.shared_expert_gate.weight".to_string(),
+        fish_det_tensor(&[1, hidden], 721, 0.1),
+    );
+    raw.insert(
+        "mtp.layers.0.mlp.shared_expert.gate_proj.weight".to_string(),
+        fish_det_tensor(&[shared_inter, hidden], 722, 0.1),
+    );
+    raw.insert(
+        "mtp.layers.0.mlp.shared_expert.up_proj.weight".to_string(),
+        fish_det_tensor(&[shared_inter, hidden], 723, 0.1),
+    );
+    raw.insert(
+        "mtp.layers.0.mlp.shared_expert.down_proj.weight".to_string(),
+        fish_det_tensor(&[hidden, shared_inter], 724, 0.1),
+    );
+    for e in 0..num_experts {
+        raw.insert(
+            format!("mtp.layers.0.mlp.experts.{e}.gate_proj.weight"),
+            fish_det_tensor(&[moe_inter, hidden], 730 + e as u64, 0.1),
+        );
+        raw.insert(
+            format!("mtp.layers.0.mlp.experts.{e}.up_proj.weight"),
+            fish_det_tensor(&[moe_inter, hidden], 740 + e as u64, 0.1),
+        );
+        raw.insert(
+            format!("mtp.layers.0.mlp.experts.{e}.down_proj.weight"),
+            fish_det_tensor(&[hidden, moe_inter], 750 + e as u64, 0.1),
+        );
+    }
+
+    // Direct sanitize: verifies BOTH pre-stacked main layers AND individual MTP experts convert!
+    let sanitized = recipe::FishOmniRecipe
+        .sanitize(raw.clone(), &config_json, "bfloat16", false, false)
+        .expect("FishOmniRecipe sanitize");
+    assert_eq!(
+        sanitized["audio_encoder.conv2d1.weight"]
+            .shape()
+            .unwrap()
+            .as_ref(),
+        &[ds, 3, 3, 1]
+    );
+    assert_eq!(
+        sanitized["language_model.model.layers.0.mlp.switch_mlp.gate_proj.weight"]
+            .shape()
+            .unwrap()
+            .as_ref(),
+        &[num_experts as i64, moe_inter, hidden]
+    );
+    assert_eq!(
+        sanitized["language_model.model.layers.0.mlp.switch_mlp.down_proj.weight"]
+            .shape()
+            .unwrap()
+            .as_ref(),
+        &[num_experts as i64, hidden, moe_inter]
+    );
+    assert_eq!(
+        sanitized["mtp.layers.0.mlp.switch_mlp.gate_proj.weight"]
+            .shape()
+            .unwrap()
+            .as_ref(),
+        &[num_experts as i64, moe_inter, hidden]
+    );
+    assert_eq!(
+        sanitized["mtp.layers.0.mlp.switch_mlp.down_proj.weight"]
+            .shape()
+            .unwrap()
+            .as_ref(),
+        &[num_experts as i64, hidden, moe_inter]
+    );
+    assert!(
+        !sanitized.keys().any(|k| k.contains(".mlp.experts.")),
+        "all raw experts must be normalized to switch_mlp"
+    );
+    let mtp_norm = sanitized["mtp.pre_fc_norm_embedding.weight"]
+        .astype(DType::Float32)
+        .unwrap()
+        .to_float32_vec()
+        .unwrap();
+    assert!(
+        (mtp_norm[0] - 1.0).abs() < 1e-2,
+        "raw MTP norms must shift +1"
+    );
+    assert_eq!(
+        sanitized["language_model.model.layers.0.linear_attn.A_log"]
+            .dtype()
+            .unwrap(),
+        DType::Float32
+    );
+    assert!(recipe::FishOmniRecipe.keep_dense("audio_encoder.conv2d1.weight"));
+    assert!(recipe::FishOmniRecipe.keep_dense("language_model.model.layers.0.mlp.gate.weight"));
+    assert!(
+        recipe::FishOmniRecipe
+            .keep_dense("language_model.model.layers.0.mlp.shared_expert_gate.weight")
+    );
+
+    // Save HF weights for end-to-end mixed-precision convert_model + loader verification
+    mlx_core::utils::safetensors::save_safetensors(input.join("model.safetensors"), &mut raw, None)
+        .unwrap();
+
+    // 3a. `--quantize --q-recipe unsloth --q-mxfp` end-to-end + load_fish_omni_inner
+    convert_model(ConversionOptions {
+        input_dir: input.to_string_lossy().to_string(),
+        output_dir: out_unsloth.to_string_lossy().to_string(),
+        dtype: Some("bfloat16".to_string()),
+        verbose: Some(false),
+        model_type: None,
+        quantize: Some(true),
+        quant_bits: None,
+        quant_group_size: None,
+        quant_mode: Some("affine".to_string()),
+        quant_recipe: Some("unsloth".to_string()),
+        imatrix_path: None,
+        quant_mxfp: Some(true),
+        quant_mtp: None,
+    })
+    .await
+    .expect("FishOmni convert_model (--q-recipe unsloth --q-mxfp) should succeed");
+
+    let unsloth_tensors = load_safetensors_lazy(&out_unsloth.join("model.safetensors")).unwrap();
+    assert!(
+        !unsloth_tensors
+            .keys()
+            .any(|k| k.starts_with("audio_encoder.") && k.ends_with(".scales")),
+        "audio_encoder must stay dense"
+    );
+    assert!(
+        !unsloth_tensors.contains_key("language_model.model.layers.0.mlp.gate.scales")
+            && !unsloth_tensors
+                .contains_key("language_model.model.layers.0.mlp.shared_expert_gate.scales"),
+        "router gates must stay dense"
+    );
+    assert!(
+        unsloth_tensors
+            .contains_key("language_model.model.layers.0.mlp.switch_mlp.gate_proj.scales"),
+        "switch_mlp experts must be quantized"
+    );
+    let (loaded_unsloth, _) =
+        load_fish_omni_inner(&out_unsloth).expect("load_fish_omni_inner (unsloth mxfp)");
+    assert!(loaded_unsloth.has_mtp_weights());
+
+    // 3b. `--quantize --q-recipe nvidia` end-to-end + load_fish_omni_inner
+    convert_model(ConversionOptions {
+        input_dir: input.to_string_lossy().to_string(),
+        output_dir: out_nvidia.to_string_lossy().to_string(),
+        dtype: Some("bfloat16".to_string()),
+        verbose: Some(false),
+        model_type: None,
+        quantize: Some(true),
+        quant_bits: None,
+        quant_group_size: None,
+        quant_mode: Some("affine".to_string()),
+        quant_recipe: Some("nvidia".to_string()),
+        imatrix_path: None,
+        quant_mxfp: Some(false),
+        quant_mtp: None,
+    })
+    .await
+    .expect("FishOmni convert_model (--q-recipe nvidia) should succeed");
+
+    let (loaded_nvidia, _) =
+        load_fish_omni_inner(&out_nvidia).expect("load_fish_omni_inner (nvidia)");
+    assert!(loaded_nvidia.has_mtp_weights());
+
+    // 3c. `--quantize --q-mode nvfp4 --q-recipe nvfp4_mxfp8` end-to-end + load_fish_omni_inner
+    let out_nvfp4_mxfp8 = base.join("out_nvfp4_mxfp8");
+    convert_model(ConversionOptions {
+        input_dir: input.to_string_lossy().to_string(),
+        output_dir: out_nvfp4_mxfp8.to_string_lossy().to_string(),
+        dtype: Some("bfloat16".to_string()),
+        verbose: Some(false),
+        model_type: None,
+        quantize: Some(true),
+        quant_bits: Some(4),
+        quant_group_size: Some(16),
+        quant_mode: Some("nvfp4".to_string()),
+        quant_recipe: Some("nvfp4_mxfp8".to_string()),
+        imatrix_path: None,
+        quant_mxfp: Some(false),
+        quant_mtp: None,
+    })
+    .await
+    .expect("FishOmni convert_model (--q-mode nvfp4 --q-recipe nvfp4_mxfp8) should succeed");
+    let (loaded_nvfp4, _) =
+        load_fish_omni_inner(&out_nvfp4_mxfp8).expect("load_fish_omni_inner (nvfp4_mxfp8)");
+    assert!(loaded_nvfp4.has_mtp_weights());
+
+    // 3d. `--quantize --q-recipe qwen3_5` end-to-end + load_fish_omni_inner
+    let out_qwen35 = base.join("out_qwen35");
+    convert_model(ConversionOptions {
+        input_dir: input.to_string_lossy().to_string(),
+        output_dir: out_qwen35.to_string_lossy().to_string(),
+        dtype: Some("bfloat16".to_string()),
+        verbose: Some(false),
+        model_type: None,
+        quantize: Some(true),
+        quant_bits: Some(4),
+        quant_group_size: Some(32),
+        quant_mode: Some("affine".to_string()),
+        quant_recipe: Some("qwen3_5".to_string()),
+        imatrix_path: None,
+        quant_mxfp: Some(false),
+        quant_mtp: None,
+    })
+    .await
+    .expect("FishOmni convert_model (--q-recipe qwen3_5) should succeed");
+    let (loaded_q35, _) =
+        load_fish_omni_inner(&out_qwen35).expect("load_fish_omni_inner (qwen3_5)");
+    assert!(loaded_q35.has_mtp_weights());
+
+    fs::remove_dir_all(&base).ok();
+}
+
+#[test]
+fn fish_omni_and_fish_atd_mixed_precision_recipes_protect_audio_encoder_and_final_eight() {
+    // Realistic 40-LM-layer fish_omni key set with 32 audio_encoder layers + MTP layer 0.
+    let mut omni_keys: Vec<String> = Vec::new();
+    for a in 0..32 {
+        omni_keys.push(format!("audio_encoder.layers.{a}.self_attn.q_proj.weight"));
+        omni_keys.push(format!("audio_encoder.layers.{a}.fc1.weight"));
+        // Synthetic adversarial key name containing `.mlp.down_proj.weight` under audio_encoder
+        omni_keys.push(format!("audio_encoder.layers.{a}.mlp.down_proj.weight"));
+    }
+    omni_keys.push("audio_encoder.conv2d1.weight".to_string());
+    omni_keys.push("audio_encoder.proj1.weight".to_string());
+    omni_keys.push("language_model.model.embed_tokens.weight".to_string());
+    omni_keys.push("language_model.lm_head.weight".to_string());
+    for l in 0..40 {
+        if (l + 1) % 4 == 0 {
+            omni_keys.push(format!(
+                "language_model.model.layers.{l}.self_attn.q_proj.weight"
+            ));
+            omni_keys.push(format!(
+                "language_model.model.layers.{l}.self_attn.o_proj.weight"
+            ));
+        } else {
+            omni_keys.push(format!(
+                "language_model.model.layers.{l}.linear_attn.in_proj_qkv.weight"
+            ));
+            omni_keys.push(format!(
+                "language_model.model.layers.{l}.linear_attn.in_proj_z.weight"
+            ));
+            omni_keys.push(format!(
+                "language_model.model.layers.{l}.linear_attn.in_proj_a.weight"
+            ));
+            omni_keys.push(format!(
+                "language_model.model.layers.{l}.linear_attn.in_proj_b.weight"
+            ));
+            omni_keys.push(format!(
+                "language_model.model.layers.{l}.linear_attn.out_proj.weight"
+            ));
+        }
+        omni_keys.push(format!("language_model.model.layers.{l}.mlp.gate.weight"));
+        omni_keys.push(format!(
+            "language_model.model.layers.{l}.mlp.shared_expert_gate.weight"
+        ));
+        omni_keys.push(format!(
+            "language_model.model.layers.{l}.mlp.switch_mlp.gate_proj.weight"
+        ));
+        omni_keys.push(format!(
+            "language_model.model.layers.{l}.mlp.switch_mlp.up_proj.weight"
+        ));
+        omni_keys.push(format!(
+            "language_model.model.layers.{l}.mlp.switch_mlp.down_proj.weight"
+        ));
+    }
+    omni_keys.push("mtp.fc.weight".to_string());
+    omni_keys.push("mtp.layers.0.mlp.switch_mlp.gate_proj.weight".to_string());
+
+    let omni_cfg = serde_json::json!({
+        "model_type": "fish_omni",
+        "audio_encoder_config": { "encoder_layers": 32 },
+        "audio_decoder_config": null,
+        "text_config": { "model_type": "fish_omni_text", "num_hidden_layers": 40 }
+    });
+    let drama3_cfg = serde_json::json!({
+        "model_type": "fish_omni",
+        "audio_encoder_config": { "encoder_layers": 32 },
+        "audio_decoder_config": { "vocab_size": 4096 },
+        "text_config": { "model_type": "fish_omni_text", "num_hidden_layers": 40 }
+    });
+
+    // Checkpoint family verification
+    assert!(is_qwen35_hybrid_checkpoint(
+        &omni_cfg,
+        Some("fish_omni"),
+        &omni_keys
+    ));
+    assert!(
+        !is_qwen35_hybrid_checkpoint(&drama3_cfg, Some("fish_omni"), &omni_keys),
+        "Drama 3 must NOT qualify as a verified Qwen3.5 hybrid fish_omni checkpoint"
+    );
+    assert_eq!(
+        select_and_validate_official_unsloth_recipe(
+            "unsloth",
+            None,
+            true,
+            "affine",
+            &omni_cfg,
+            Some("fish_omni"),
+            &omni_keys,
+        )
+        .unwrap(),
+        Some(OfficialUnslothRecipeKind::QwenMxfp)
+    );
+    assert_eq!(
+        select_and_validate_official_unsloth_recipe(
+            "nvfp4_mxfp8",
+            None,
+            false,
+            "nvfp4",
+            &omni_cfg,
+            Some("fish_omni"),
+            &omni_keys,
+        )
+        .unwrap(),
+        Some(OfficialUnslothRecipeKind::QwenNvfp4Mxfp8)
+    );
+    validate_nvidia_recipe_options(
+        Some("fish_omni"),
+        Some("fish_omni"),
+        false,
+        None,
+        false,
+        None,
+        None,
+    )
+    .expect("nvidia recipe must accept fish_omni");
+
+    // Verify Official Unsloth MXFP predicate on 40-layer fish_omni (final_eight_start = 32)
+    let pred_mxfp = build_official_unsloth_recipe(&omni_keys, OfficialUnslothRecipeKind::QwenMxfp);
+    for k in omni_keys.iter().filter(|k| k.starts_with("audio_encoder.")) {
+        assert_eq!(
+            pred_mxfp(k),
+            QuantDecision::Skip,
+            "audio_encoder key '{k}' must stay BF16"
+        );
+    }
+    // Layers 0..31 experts -> mxfp4 4/32; layers 32..39 experts -> mxfp8 8/32
+    assert_eq!(
+        pred_mxfp("language_model.model.layers.31.mlp.switch_mlp.gate_proj.weight"),
+        QuantDecision::Custom {
+            bits: 4,
+            group_size: 32,
+            mode: "mxfp4".to_string()
+        }
+    );
+    assert_eq!(
+        pred_mxfp("language_model.model.layers.32.mlp.switch_mlp.gate_proj.weight"),
+        QuantDecision::Custom {
+            bits: 8,
+            group_size: 32,
+            mode: "mxfp8".to_string()
+        }
+    );
+    // Attention / GDN -> mxfp8 8/32; in_proj_a/b, router gates, embed_tokens, mtp -> Skip
+    assert_eq!(
+        pred_mxfp("language_model.model.layers.3.self_attn.q_proj.weight"),
+        QuantDecision::Custom {
+            bits: 8,
+            group_size: 32,
+            mode: "mxfp8".to_string()
+        }
+    );
+    assert_eq!(
+        pred_mxfp("language_model.model.layers.0.linear_attn.in_proj_qkv.weight"),
+        QuantDecision::Custom {
+            bits: 8,
+            group_size: 32,
+            mode: "mxfp8".to_string()
+        }
+    );
+    assert_eq!(
+        pred_mxfp("language_model.model.layers.0.linear_attn.in_proj_a.weight"),
+        QuantDecision::Skip
+    );
+    assert_eq!(
+        pred_mxfp("language_model.model.layers.0.mlp.gate.weight"),
+        QuantDecision::Skip
+    );
+    assert_eq!(
+        pred_mxfp("language_model.model.embed_tokens.weight"),
+        QuantDecision::Skip
+    );
+    assert_eq!(
+        pred_mxfp("mtp.layers.0.mlp.switch_mlp.gate_proj.weight"),
+        QuantDecision::Skip
+    );
+
+    // Verify NVIDIA recipe keeps all audio_encoder.* and mtp.* as Skip
+    let pred_nvidia = build_nvidia_recipe();
+    for k in omni_keys.iter().filter(|k| k.starts_with("audio_encoder.")) {
+        assert_eq!(pred_nvidia(k), QuantDecision::Skip);
+    }
+    assert_eq!(
+        pred_nvidia("language_model.model.layers.0.mlp.switch_mlp.gate_proj.weight"),
+        QuantDecision::Custom {
+            bits: 4,
+            group_size: 32,
+            mode: "mxfp4".to_string()
+        }
+    );
+    assert_eq!(
+        pred_nvidia("language_model.model.layers.3.self_attn.q_proj.weight"),
+        QuantDecision::Custom {
+            bits: 8,
+            group_size: 32,
+            mode: "mxfp8".to_string()
+        }
+    );
+    assert_eq!(
+        pred_nvidia("mtp.layers.0.mlp.switch_mlp.gate_proj.weight"),
+        QuantDecision::Skip
+    );
+
+    // Crucial regression check: 24-LM-layer fish_atd with 32 audio_encoder layers!
+    // audio_encoder.layers.0..31 MUST NOT pollute num_layers -> final_eight_start must be 16, NOT 24!
+    let mut atd_keys: Vec<String> = Vec::new();
+    for a in 0..32 {
+        atd_keys.push(format!("audio_encoder.layers.{a}.self_attn.q_proj.weight"));
+    }
+    for l in 0..24 {
+        if (l + 1) % 4 == 0 {
+            atd_keys.push(format!(
+                "language_model.model.layers.{l}.self_attn.q_proj.weight"
+            ));
+        } else {
+            atd_keys.push(format!(
+                "language_model.model.layers.{l}.linear_attn.in_proj_qkv.weight"
+            ));
+            atd_keys.push(format!(
+                "language_model.model.layers.{l}.linear_attn.in_proj_z.weight"
+            ));
+            atd_keys.push(format!(
+                "language_model.model.layers.{l}.linear_attn.out_proj.weight"
+            ));
+        }
+        atd_keys.push(format!(
+            "language_model.model.layers.{l}.mlp.gate_proj.weight"
+        ));
+    }
+    let atd_cfg = serde_json::json!({
+        "model_type": "fish_atd",
+        "audio_encoder_config": { "encoder_layers": 32 },
+        "text_config": { "model_type": "fish_atd_text", "num_hidden_layers": 24 }
+    });
+    assert!(is_qwen35_hybrid_checkpoint(
+        &atd_cfg,
+        Some("fish_atd"),
+        &atd_keys
+    ));
+    validate_nvidia_recipe_options(
+        Some("fish_atd"),
+        Some("fish_atd"),
+        false,
+        None,
+        false,
+        None,
+        None,
+    )
+    .expect("nvidia recipe must accept fish_atd");
+
+    let pred_atd = build_official_unsloth_recipe(&atd_keys, OfficialUnslothRecipeKind::QwenMxfp);
+    assert_eq!(
+        pred_atd("language_model.model.layers.15.mlp.gate_proj.weight"),
+        QuantDecision::Custom {
+            bits: 4,
+            group_size: 32,
+            mode: "mxfp4".to_string()
+        },
+        "layer 15 < final_eight_start (16) must be mxfp4"
+    );
+    assert_eq!(
+        pred_atd("language_model.model.layers.16.mlp.gate_proj.weight"),
+        QuantDecision::Custom {
+            bits: 8,
+            group_size: 32,
+            mode: "mxfp8".to_string()
+        },
+        "layer 16 >= final_eight_start (16) must be mxfp8 (not polluted by audio_encoder.layers.31)"
+    );
+    assert_eq!(
+        pred_atd("audio_encoder.layers.31.self_attn.q_proj.weight"),
+        QuantDecision::Skip
+    );
+}
+
+#[test]
+fn nvfp4_encode_bf16_rows_and_quantize_bit_exact_vs_mlx_quantize() {
+    use mlx_core::quant::mxfp8_weight::{encode_bf16_rows_nvfp4, quantize_nvfp4};
+
+    fn assert_nvfp4_bit_exact(label: &str, w: &MxArray, check_bf16_raw: bool) {
+        let (ref_w, ref_s, ref_b) = quantize_reference(w, 16, 4, "nvfp4");
+        assert!(ref_b.is_none(), "{label}: nvfp4 must not emit biases");
+        let (got_w, got_s) = quantize_nvfp4(w, label).expect("quantize_nvfp4");
+
+        assert_eq!(got_w.dtype().unwrap(), DType::Uint32, "{label}: w dtype");
+        assert_eq!(got_s.dtype().unwrap(), DType::Uint8, "{label}: s dtype");
+        assert_eq!(
+            got_w.shape().unwrap().as_ref(),
+            ref_w.shape().unwrap().as_ref(),
+            "{label}: w shape"
+        );
+        assert_eq!(
+            got_s.shape().unwrap().as_ref(),
+            ref_s.shape().unwrap().as_ref(),
+            "{label}: s shape"
+        );
+
+        let ref_w_vec = ref_w.to_uint32().unwrap().to_vec();
+        let ref_s_vec = ref_s.to_uint8().unwrap();
+        let got_w_vec = got_w.to_uint32().unwrap().to_vec();
+        let got_s_vec = got_s.to_uint8().unwrap();
+        assert_eq!(
+            got_s_vec, ref_s_vec,
+            "{label}: scales mismatch vs mlx_quantize"
+        );
+        assert_eq!(
+            got_w_vec, ref_w_vec,
+            "{label}: weights mismatch vs mlx_quantize"
+        );
+
+        if check_bf16_raw {
+            let shape = w.shape().unwrap();
+            let k = *shape.as_ref().last().unwrap() as usize;
+            let raw_u16 = w.to_uint16_native().unwrap();
+            let mut raw_le = Vec::with_capacity(raw_u16.len() * 2);
+            for bits in raw_u16 {
+                raw_le.extend_from_slice(&bits.to_le_bytes());
+            }
+            let (raw_w, raw_s) =
+                encode_bf16_rows_nvfp4(&raw_le, k).expect("encode_bf16_rows_nvfp4");
+            assert_eq!(
+                raw_s, ref_s_vec,
+                "{label}: encode_bf16_rows_nvfp4 scales mismatch"
+            );
+            assert_eq!(
+                raw_w, ref_w_vec,
+                "{label}: encode_bf16_rows_nvfp4 weights mismatch"
+            );
+        }
+    }
+
+    // 1. Hand-crafted edge blocks (8 blocks of 16 = 128 cols, 1 row):
+    //    block 0: all +0.0
+    //    block 1: mixed +0.0 and -0.0
+    //    block 2: tiny sub-scale values (amax / 6.0 rounds to E4M3 0x00), both signs
+    //    block 3: E4M3 subnormal scale (amax = 6 * 3/512)
+    //    block 4: exact E2M1 ties-to-even midpoints at scale = 1.0 (amax = 6.0)
+    //    block 5: non-power-of-two E4M3 scale = 1.5 (amax = 9.0), testing v * (1/s) vs v / s
+    //    block 6: scale saturation to E4M3 max 448.0 (0x7E)
+    //    block 7: negative/positive large-dynamic-range mix
+    let mut edge_f32: Vec<f32> = Vec::with_capacity(8 * 16);
+    // block 0
+    edge_f32.extend_from_slice(&[0.0f32; 16]);
+    // block 1
+    for i in 0..16 {
+        edge_f32.push(if i % 2 == 0 { 0.0f32 } else { -0.0f32 });
+    }
+    // block 2: max = 1e-4 => 1e-4 / 6 = 1.67e-5 < 2^-10 => scale_byte = 0x00
+    for i in 0..16 {
+        let sign = if i % 2 == 0 { 1.0f32 } else { -1.0f32 };
+        edge_f32.push(sign * (1e-6f32 * (i as f32 + 1.0)));
+    }
+    // block 3: E4M3 subnormal scale (3/512)
+    let sub_scale = 3.0f32 / 512.0;
+    for i in 0..16 {
+        let v = if i == 0 {
+            6.0 * sub_scale
+        } else {
+            ((i as f32) - 7.5) * 0.5 * sub_scale
+        };
+        edge_f32.push(v);
+    }
+    // block 4: E2M1 midpoints at scale = 1.0
+    edge_f32.extend_from_slice(&[
+        6.0, -6.0, 5.0, -5.0, 3.5, -3.5, 2.5, -2.5, 1.75, -1.75, 1.25, -1.25, 0.75, -0.75, 0.25,
+        -0.25,
+    ]);
+    // block 5: non-power-of-2 E4M3 scale = 1.5 (1.875 * (1/1.5) = 1.2500001 -> 0x3, whereas 1.875 / 1.5 = 1.25 -> 0x2)
+    edge_f32.extend_from_slice(&[
+        9.0, -9.0, 1.875, -1.875, 5.25, -5.25, 3.75, -3.75, 2.625, -2.625, 1.125, -1.125, 0.375,
+        -0.375, 7.5, -7.5,
+    ]);
+    // block 6: saturating scale >= 448.0 * 6 = 2688.0 (within F16 max 65504)
+    edge_f32.extend_from_slice(&[
+        4000.0, -4000.0, 2240.0, -2240.0, 1568.0, -1568.0, 1120.0, -1120.0, 784.0, -784.0, 560.0,
+        -560.0, 336.0, -336.0, 112.0, -112.0,
+    ]);
+    // block 7: mixed signs & sub-midpoint perturbations
+    edge_f32.extend_from_slice(&[
+        -12.0, 11.5, 8.25, -7.0, 4.75, -3.25, 2.125, -1.625, 0.875, -0.5, 0.125, -0.0625, 0.0,
+        -0.0, 6.25, -9.5,
+    ]);
+
+    let edge_f32_arr = MxArray::from_float32(&edge_f32, &[1, 128]).unwrap();
+    let edge_bf16_u16: Vec<u16> = edge_f32
+        .iter()
+        .map(|&v| half::bf16::from_f32(v).to_bits())
+        .collect();
+    let edge_bf16_arr = MxArray::from_bfloat16(&edge_bf16_u16, &[1, 128]).unwrap();
+    let edge_f16_u16: Vec<u16> = edge_f32
+        .iter()
+        .map(|&v| half::f16::from_f32(v).to_bits())
+        .collect();
+    let edge_f16_arr = MxArray::from_float16(&edge_f16_u16, &[1, 128]).unwrap();
+
+    assert_nvfp4_bit_exact("edge_bf16", &edge_bf16_arr, true);
+    assert_nvfp4_bit_exact("edge_f16", &edge_f16_arr, false);
+    assert_nvfp4_bit_exact("edge_f32", &edge_f32_arr, false);
+
+    // 2. Large 2-D BF16 matrix (>= 64 KiB -> exercises multi-threaded std::thread::scope path)
+    let mut state: u64 = 0x9E37_79B9_7F4A_7C15;
+    let mut next_u16 = || {
+        state = state
+            .wrapping_mul(6364136223846793005)
+            .wrapping_add(1442695040888963407);
+        let f = (((state >> 40) as f32) / ((1u32 << 24) as f32) - 0.5) * 24.0;
+        half::bf16::from_f32(f).to_bits()
+    };
+    let big_2d_u16: Vec<u16> = (0..(256 * 256)).map(|_| next_u16()).collect();
+    let big_2d_bf16 = MxArray::from_bfloat16(&big_2d_u16, &[256, 256]).unwrap();
+    assert_nvfp4_bit_exact("big_2d_256x256_bf16", &big_2d_bf16, true);
+
+    // 3. Large 3-D MoE expert stack [16, 64, 128] (256 KiB BF16 -> multi-threaded 3-D)
+    let moe_u16: Vec<u16> = (0..(16 * 64 * 128)).map(|_| next_u16()).collect();
+    let moe_bf16 = MxArray::from_bfloat16(&moe_u16, &[16, 64, 128]).unwrap();
+    assert_nvfp4_bit_exact("moe_3d_16x64x128_bf16", &moe_bf16, true);
+
+    // 4. End-to-end convert `quantize_weights` routing for mode="nvfp4"
+    let mut weights = HashMap::new();
+    weights.insert(
+        "model.layers.0.mlp.gate_proj.weight".to_string(),
+        big_2d_bf16.clone(),
+    );
+    let overrides =
+        quantize_weights(&mut weights, 4, 16, "nvfp4", false).expect("quantize_weights(nvfp4)");
+    assert!(
+        overrides.is_empty(),
+        "uniform nvfp4 layer should not emit non-default overrides: {overrides:?}"
+    );
+    assert!(!weights.contains_key("model.layers.0.mlp.gate_proj.biases"));
+    let (ref_w, ref_s, _) = quantize_reference(&big_2d_bf16, 16, 4, "nvfp4");
+    assert_eq!(
+        weights["model.layers.0.mlp.gate_proj.weight"]
+            .to_uint32()
+            .unwrap()
+            .to_vec(),
+        ref_w.to_uint32().unwrap().to_vec()
+    );
+    assert_eq!(
+        weights["model.layers.0.mlp.gate_proj.scales"]
+            .to_uint8()
+            .unwrap(),
+        ref_s.to_uint8().unwrap()
+    );
+}
+
+#[test]
+fn mxfp8_quantize_3d_moe_and_multithreaded_parity() {
+    use mlx_core::quant::mxfp8_weight::{encode_bf16_rows_mxfp8, quantize_mxfp8};
+
+    let mut state: u64 = 0xD1B5_4A32_D192_ED03;
+    let (e, o, i) = (16usize, 64usize, 128usize);
+    let mut bf16_u16 = Vec::with_capacity(e * o * i);
+    let mut bf16_le = Vec::with_capacity(e * o * i * 2);
+    for _ in 0..(e * o * i) {
+        state = state.wrapping_mul(6364136223846793005).wrapping_add(1);
+        let val = (((state >> 40) as f32) / ((1u32 << 24) as f32) - 0.5) * 10.0;
+        let bits = half::bf16::from_f32(val).to_bits();
+        bf16_u16.push(bits);
+        bf16_le.extend_from_slice(&bits.to_le_bytes());
+    }
+
+    let arr_bf16 = MxArray::from_bfloat16(&bf16_u16, &[e as i64, o as i64, i as i64]).unwrap();
+    let (q_w, q_s) = quantize_mxfp8(&arr_bf16, "moe_3d_bf16").expect("quantize_mxfp8 3D BF16");
+    assert_eq!(q_w.dtype().unwrap(), DType::Uint32);
+    assert_eq!(q_s.dtype().unwrap(), DType::Uint8);
+    assert_eq!(
+        q_w.shape().unwrap().as_ref(),
+        &[e as i64, o as i64, (i / 4) as i64]
+    );
+    assert_eq!(
+        q_s.shape().unwrap().as_ref(),
+        &[e as i64, o as i64, (i / 32) as i64]
+    );
+
+    let (ref_w, ref_s) = encode_bf16_rows_mxfp8(&bf16_le, i).expect("encode_bf16_rows_mxfp8");
+    assert_eq!(q_w.to_uint32().unwrap().to_vec(), ref_w);
+    assert_eq!(q_s.to_uint8().unwrap(), ref_s);
+
+    // Same BF16-exact values represented as F32 and F16 must produce identical 3-D MXFP8 output.
+    let vals_f32: Vec<f32> = bf16_u16
+        .iter()
+        .map(|&bits| f32::from_bits((bits as u32) << 16))
+        .collect();
+    let arr_f32 = MxArray::from_float32(&vals_f32, &[e as i64, o as i64, i as i64]).unwrap();
+    let (q_w_f32, q_s_f32) = quantize_mxfp8(&arr_f32, "moe_3d_f32").expect("quantize_mxfp8 3D F32");
+    assert_eq!(
+        q_w_f32.shape().unwrap().as_ref(),
+        &[e as i64, o as i64, (i / 4) as i64]
+    );
+    assert_eq!(
+        q_s_f32.shape().unwrap().as_ref(),
+        &[e as i64, o as i64, (i / 32) as i64]
+    );
+    assert_eq!(q_w_f32.to_uint32().unwrap().to_vec(), ref_w);
+    assert_eq!(q_s_f32.to_uint8().unwrap(), ref_s);
+
+    let vals_f16: Vec<u16> = vals_f32
+        .iter()
+        .map(|&v| half::f16::from_f32(v).to_bits())
+        .collect();
+    let arr_f16 = MxArray::from_float16(&vals_f16, &[e as i64, o as i64, i as i64]).unwrap();
+    let (q_w_f16, q_s_f16) = quantize_mxfp8(&arr_f16, "moe_3d_f16").expect("quantize_mxfp8 3D F16");
+    assert_eq!(
+        q_w_f16.shape().unwrap().as_ref(),
+        &[e as i64, o as i64, (i / 4) as i64]
+    );
+    assert_eq!(
+        q_s_f16.shape().unwrap().as_ref(),
+        &[e as i64, o as i64, (i / 32) as i64]
+    );
+    // Every F16 value decoded back to F32 and quantized as F32 must match F16 bit-for-bit.
+    let f16_as_f32: Vec<f32> = vals_f16
+        .iter()
+        .map(|&bits| half::f16::from_bits(bits).to_f32())
+        .collect();
+    let arr_f16_f32 = MxArray::from_float32(&f16_as_f32, &[e as i64, o as i64, i as i64]).unwrap();
+    let (ref_w_f16, ref_s_f16) =
+        quantize_mxfp8(&arr_f16_f32, "moe_3d_f16_ref").expect("quantize_mxfp8 3D F16 ref");
+    assert_eq!(
+        q_w_f16.to_uint32().unwrap().to_vec(),
+        ref_w_f16.to_uint32().unwrap().to_vec()
+    );
+    assert_eq!(q_s_f16.to_uint8().unwrap(), ref_s_f16.to_uint8().unwrap());
 }

@@ -105,6 +105,7 @@ Optional Arguments:
                         when converting a GGUF model
   --model-type, -m      Model type (auto-detected if not specified)
                         Options: paddleocr-vl, pp-lcnet-ori, uvdoc, qwen3_asr, qwen3_tts,
+                        fish_qwen3_omni, fish_atd, fish_omni,
                         qwen3_5, qwen3_5_moe, lfm2_moe, lfm2, qianfan-ocr,
                         privacy-filter, muse_glimmer, nemotron_h, k2_horizon
   --verbose, -v         Enable verbose logging
@@ -122,8 +123,8 @@ Quantization Arguments:
   --q-group-size <int>  Group size (default per --q-mode: affine=64, mxfp4=32, mxfp8=32, nvfp4=16; not applicable to sym8)
   --q-mode <string>     Mode: "affine" (default), "mxfp4", "mxfp8", "nvfp4", or "sym8".
                         sym8 = per-output-channel symmetric int8 (SafeTensors
-                        input only; qwen3_5/qwen3_5_moe, lfm2/lfm2_moe,
-                        gemma4/gemma4_unified, k2_horizon):
+                        input only; qwen3_5/qwen3_5_moe, fish_atd/fish_omni,
+                        lfm2/lfm2_moe, gemma4/gemma4_unified, k2_horizon):
                         int8 [N,K] .weight + f32 [N] .scales, no .biases,
                         no group_size.
                         Routers/gates, 3D stacked experts, embeddings, and
@@ -266,6 +267,9 @@ Model Types:
   qwen3_5_moe           Qwen3.5 MoE model (FP8 dequant, expert stacking)
   qwen3_asr             Qwen3-ASR audio encoder + Qwen3 decoder
   qwen3_tts             Qwen3-TTS Talker, predictor, and declared speech codec
+  fish_qwen3_omni       Fish Audio S2-Pro DualAR TTS + Fish DAC codec (uniform affine/mxfp4/mxfp8)
+  fish_atd              Fish Audio Realtime1-Mini-ATD audio encoder + dense Qwen3.5 LM
+  fish_omni             Fish Audio Realtime1-Mini-Thinker audio encoder + Qwen3.5 MoE LM + MTP
   lfm2_moe              LFM2 MoE model (MLP rename, conv transpose, expert stacking; affine quant only)
   lfm2                  LFM2 dense model (MLP rename, conv transpose; affine quant only)
   pp-lcnet-ori          PP-LCNet orientation classifier (Paddle -> SafeTensors)
@@ -674,7 +678,7 @@ export async function run(argv: string[]) {
     // late native error.
     if (args.quantize && quantMode === 'sym8') {
       console.error(
-        'Error: --q-mode sym8 is not supported for GGUF input; sym8 is available for SafeTensors models (qwen3_5/qwen3_5_moe, lfm2/lfm2_moe, gemma4/gemma4_unified, k2_horizon)',
+        'Error: --q-mode sym8 is not supported for GGUF input; sym8 is available for SafeTensors models (qwen3_5/qwen3_5_moe, fish_atd/fish_omni, lfm2/lfm2_moe, gemma4/gemma4_unified, k2_horizon)',
       );
       process.exit(1);
     }
@@ -884,11 +888,12 @@ export async function run(argv: string[]) {
   }
 
   if (
-    (modelType === 'qwen3_asr' || modelType === 'qwen3_tts') &&
+    (modelType === 'qwen3_asr' || modelType === 'qwen3_tts' || modelType === 'fish_qwen3_omni') &&
     args.quantize &&
     ((quantMode !== undefined && !['affine', 'mxfp4', 'mxfp8'].includes(quantMode)) || args['q-recipe'] !== undefined)
   ) {
-    const family = modelType === 'qwen3_tts' ? 'Qwen3-TTS' : 'Qwen3-ASR';
+    const family =
+      modelType === 'qwen3_tts' ? 'Qwen3-TTS' : modelType === 'fish_qwen3_omni' ? 'Fish S2-Pro' : 'Qwen3-ASR';
     console.error(
       `Error: ${family} packed conversion supports uniform affine, mxfp4, or mxfp8 quantization; omit --q-recipe`,
     );

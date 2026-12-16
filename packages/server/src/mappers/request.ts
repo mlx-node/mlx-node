@@ -4,9 +4,11 @@ import type { ChatConfig, ChatMessage, ToolDefinition } from '@mlx-node/core';
 
 import { decodeBase64Strict, isAllowedImageMediaType, MAX_REQUEST_IMAGES } from '../base64.js';
 import { stringifyStrictJson } from '../strict-json.js';
-import type { ContentPart, ResponsesAPIRequest, ResponsesToolDefinition } from '../types.js';
+import type { ContentPart, InputAudioPart, ResponsesAPIRequest, ResponsesToolDefinition } from '../types.js';
 
 export { MAX_REQUEST_IMAGES };
+
+export const MAX_REQUEST_AUDIO = 16;
 
 export const MAX_CACHE_SALT_BYTES = 256;
 
@@ -94,10 +96,38 @@ function decodeInputImagePart(p: Extract<ContentPart, { type: 'input_image' }>):
   return decodeBase64Strict(match[2], 'Could not process image');
 }
 
+function decodeInputAudioPart(p: InputAudioPart): Uint8Array {
+  let rawData: unknown;
+  let rawFormat: unknown;
+  if (p.input_audio !== undefined) {
+    if (p.input_audio === null || typeof p.input_audio !== 'object' || Array.isArray(p.input_audio)) {
+      throw new Error('Could not process audio: input_audio.input_audio must be an object');
+    }
+    rawData = p.input_audio.data;
+    rawFormat = p.input_audio.format;
+  } else {
+    rawData = p.data;
+    rawFormat = p.format;
+  }
+  if (typeof rawData !== 'string' || rawData.trim().length === 0) {
+    throw new Error('Could not process audio: input_audio is missing base64 data');
+  }
+  if (rawFormat !== undefined && rawFormat !== null) {
+    if (typeof rawFormat !== 'string') {
+      throw new Error('Could not process audio: input_audio format must be a string');
+    }
+    const normalizedFormat = rawFormat.trim().toLowerCase();
+    if (normalizedFormat !== 'wav') {
+      throw new Error(`Could not process audio: unsupported audio format "${rawFormat}" (only "wav" is supported)`);
+    }
+  }
+  return decodeBase64Strict(rawData, 'Could not process audio');
+}
+
 /**
- * Resolve a message's `content` array into text + optional image bytes.
+ * Resolve a message's `content` array into text + optional image/audio bytes.
  *
- * Accepts both input-side (`input_text`, `input_image`) and replay-side
+ * Accepts both input-side (`input_text`, `input_image`, `input_audio`) and replay-side
  * (`output_text`, `refusal`, `summary_text`) content parts. Clients that echo
  * prior assistant turns in `input[]` instead of using `previous_response_id`
  * (Codex and other agent harnesses) send `output_text` on assistant messages — rejecting those
@@ -107,19 +137,21 @@ function decodeInputImagePart(p: Extract<ContentPart, { type: 'input_image' }>):
 function resolveMessageContent(
   content: string | ContentPart[],
   role: 'user' | 'assistant' | 'system',
-): { text: string; images?: Uint8Array[] } {
+): { text: string; images?: Uint8Array[]; audio?: Uint8Array[] } {
   if (typeof content === 'string') return { text: content };
 
   const parts: string[] = [];
   const images: Uint8Array[] = [];
-  // The internal `ChatMessage` shape is `{ content: string, images: Uint8Array[] }`
-  // and the downstream Jinja serializer always emits `[{type:"text",...},
-  // {type:"image"}*N]` — it cannot represent a text part that appears AFTER
-  // an image part in the caller's content array. Detect and reject that
-  // shape rather than silently reordering it and changing user intent.
+  const audio: Uint8Array[] = [];
+  // The internal `ChatMessage` shape is `{ content: string, images?: Uint8Array[], audio?: Uint8Array[] }`
+  // and the downstream serializers always place all text before all images/audio —
+  // they cannot represent a text or refusal part that appears AFTER an image or audio
+  // part in the caller's content array. Detect and reject that shape rather than
+  // silently reordering it and changing user intent.
   // Mirrors the existing rejection in `anthropic-request.ts` for the
   // tool_result + trailing-mixed case.
   let seenImage = false;
+  let seenAudio = false;
 
   for (const p of content) {
     if (p.type === 'input_text' || p.type === 'output_text' || p.type === 'summary_text') {
@@ -131,11 +163,25 @@ function resolveMessageContent(
             'Place all text parts before any image parts, or split across separate user turns.',
         );
       }
+      if (seenAudio) {
+        throw new Error(
+          'Unsupported: text content part after an audio part in the same message is not representable ' +
+            'in the internal message model. The flat ChatMessage shape places all text before all audio ' +
+            'in a user turn, so any mapping would silently reorder your content. ' +
+            'Place all text parts before any audio parts, or split across separate user turns.',
+        );
+      }
       parts.push(p.text);
     } else if (p.type === 'refusal') {
       if (seenImage) {
         throw new Error(
           'Unsupported: refusal content part after an image part in the same message is not representable ' +
+            'in the internal message model; the flat ChatMessage shape would silently reorder it.',
+        );
+      }
+      if (seenAudio) {
+        throw new Error(
+          'Unsupported: refusal content part after an audio part in the same message is not representable ' +
             'in the internal message model; the flat ChatMessage shape would silently reorder it.',
         );
       }
@@ -146,13 +192,20 @@ function resolveMessageContent(
       }
       images.push(decodeInputImagePart(p));
       seenImage = true;
+    } else if (p.type === 'input_audio') {
+      if (role !== 'user') {
+        throw new Error(`input_audio content parts are only allowed on user messages (got role="${role}")`);
+      }
+      audio.push(decodeInputAudioPart(p));
+      seenAudio = true;
     } else {
       throw new Error(`Unsupported content part type: "${(p as { type: string }).type}"`);
     }
   }
 
-  const out: { text: string; images?: Uint8Array[] } = { text: parts.join('') };
+  const out: { text: string; images?: Uint8Array[]; audio?: Uint8Array[] } = { text: parts.join('') };
   if (images.length > 0) out.images = images;
+  if (audio.length > 0) out.audio = audio;
   return out;
 }
 
@@ -259,9 +312,11 @@ export function applyExtraBodyMtpOverrides(
 
 export function mapRequest(req: ResponsesAPIRequest, priorMessages?: ChatMessage[]): MappedRequest {
   let totalImageCount = 0;
+  let totalAudioCount = 0;
   if (priorMessages) {
     for (const m of priorMessages) {
       totalImageCount += m.images?.length ?? 0;
+      totalAudioCount += m.audio?.length ?? 0;
     }
   }
   if (Array.isArray(req.input)) {
@@ -272,8 +327,12 @@ export function mapRequest(req: ResponsesAPIRequest, priorMessages?: ChatMessage
         const content = (item as { content?: unknown }).content;
         if (Array.isArray(content)) {
           for (const part of content) {
-            if (part != null && typeof part === 'object' && (part as { type?: unknown }).type === 'input_image') {
+            if (part == null || typeof part !== 'object') continue;
+            const partType = (part as { type?: unknown }).type;
+            if (partType === 'input_image') {
               totalImageCount++;
+            } else if (partType === 'input_audio') {
+              totalAudioCount++;
             }
           }
         }
@@ -291,6 +350,9 @@ export function mapRequest(req: ResponsesAPIRequest, priorMessages?: ChatMessage
   }
   if (totalImageCount > MAX_REQUEST_IMAGES) {
     throw new Error(`input: requests support at most ${MAX_REQUEST_IMAGES} images`);
+  }
+  if (totalAudioCount > MAX_REQUEST_AUDIO) {
+    throw new Error(`input: requests support at most ${MAX_REQUEST_AUDIO} audio clips`);
   }
 
   const messages: ChatMessage[] = [];
@@ -355,9 +417,10 @@ export function mapRequest(req: ResponsesAPIRequest, priorMessages?: ChatMessage
           a.content = (a.content ?? '') + text;
         } else {
           flushAssistant();
-          const { text, images } = resolveMessageContent(msg.content, role);
+          const { text, images, audio } = resolveMessageContent(msg.content, role);
           const m: ChatMessage = { role, content: text };
           if (images) m.images = images;
+          if (audio) m.audio = audio;
           messages.push(m);
         }
       } else if (itemType === 'reasoning') {

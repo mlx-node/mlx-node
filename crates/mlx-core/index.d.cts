@@ -344,6 +344,220 @@ export declare class DocUnwarpModel {
 }
 
 /**
+ * Loaded `fishaudio/realtime1-mini-atd` streaming turn-detection model.
+ *
+ * Owns a dedicated MLX worker thread and can host multiple independent
+ * [`FishAtdSession`] instances sharing the loaded weights.
+ */
+export declare class FishAtdModel {
+  /** Load a `fish_atd` checkpoint directory asynchronously on a dedicated MLX worker thread. */
+  static load(path: string): Promise<FishAtdModel>;
+  /** JSON metadata string describing chunk geometry, reset defaults, and turn tokens. */
+  get metadata(): string;
+  /** Create a new independent streaming session bound to this model. */
+  createSession(options?: FishAtdSessionOptions | undefined | null): Promise<FishAtdSession>;
+  /** Returns `true` if the dedicated MLX worker thread is alive and has not panicked. */
+  isModelThreadHealthy(): boolean;
+  /** Returns the panic message if the dedicated MLX worker thread panicked. */
+  modelThreadPanicReason(): string | null;
+  /** Release all sessions, model weights, and cache-limit registration on the worker thread. */
+  dispose(): Promise<undefined>;
+}
+
+/** Independent streaming turn-detection session backed by a [`FishAtdModel`]. */
+export declare class FishAtdSession {
+  /** Number of 16 kHz mono float32 PCM samples expected by the next `step()` call. */
+  get samplesNeeded(): number;
+  /** Advance this session by one 320 ms chunk. */
+  step(pcm: Float32Array, playing?: boolean | undefined | null): Promise<FishAtdChunkResult>;
+  /** Reset this session back to chunk 0 (clears audio buffer, caches, and decode chain). */
+  reset(): Promise<undefined>;
+  /** Reset KV/GDN caches while preserving the continuous 16 kHz audio clock. */
+  resetContext(prefix: string): Promise<undefined>;
+  /** Release this session's KV/GDN caches and streaming mel buffer on the worker thread. */
+  dispose(): Promise<undefined>;
+}
+
+/**
+ * Handle to a full-duplex streaming audio session owned on `FishOmniModel`'s dedicated thread.
+ *
+ * Holds a weak command sender so `FishOmniModel::dispose()` can cleanly shut down the
+ * model thread even before JS garbage-collects expired session handles.
+ */
+export declare class FishOmniAudioSession {
+  /**
+   * Feed mono 16 kHz float32 PCM samples; prefills every completed 1.0 s block and
+   * returns total prompt tokens prefilled so far.
+   */
+  feedPcm(samples: Float32Array): Promise<number>;
+  /**
+   * Close audio input, pad and encode any trailing tail, prefill the generation
+   * suffix, and return total prompt tokens ready for decoding.
+   */
+  finishAudio(): Promise<number>;
+  /**
+   * Snapshot the live audio session into an independent finished branch for tentative
+   * reply decoding without closing or mutating this session.
+   */
+  draft(): Promise<FishOmniAudioSession>;
+  /**
+   * Decode up to `max_decode_tokens` (default 4) tokens and return incremental
+   * text and reasoning deltas.
+   */
+  decodeStep(maxDecodeTokens?: number | undefined | null): Promise<FishOmniStreamStepResult>;
+  /**
+   * Continue into the next audio turn from the saved pre-suffix context snapshot
+   * using the audible assistant reply (`spoken_assistant_text`).
+   */
+  nextTurn(spokenAssistantText: string): Promise<FishOmniAudioSession>;
+  /** Cancel decoding on this session immediately. */
+  cancel(): Promise<void>;
+  /** Free this session's encoder and LM caches on the model thread. */
+  dispose(): Promise<void>;
+}
+
+/**
+ * Fish Audio Realtime1-Mini-Thinker (`model_type = "fish_omni"`):
+ * causal sliding-window RoPE audio encoder + Qwen3.5-35B-A3B hybrid MoE backbone.
+ *
+ * Supports both standard multi-turn `ChatSession` (text-only and WAV audio turns)
+ * and low-latency 1-second incremental full-duplex streaming via `createAudioSession()`.
+ */
+export declare class FishOmniModel {
+  /** Load a pretrained `fishaudio/realtime1-mini-thinker` checkpoint directory. */
+  static load(modelPath: string): Promise<FishOmniModel>;
+  /** Whether this model supports image inputs (`false` for Fish Omni Thinker). */
+  supportsImages(): boolean;
+  /** Whether this model supports audio inputs (`true` for Fish Omni Thinker). */
+  supportsAudio(): boolean;
+  /** Whether the loaded checkpoint includes inline MTP speculative weights. */
+  hasMtpWeights(): boolean;
+  /** Total parameter count across audio encoder and MoE language backbone. */
+  numParameters(): number;
+  /** Directory containing tokenizer and config assets for this loaded model. */
+  modelAssetsPath(): string | null;
+  /** Summary of model configuration fields. */
+  config(): FishOmniConfigNapi;
+  /** Trained and effective context window limits for this model. */
+  contextLimits(): FishOmniContextLimits;
+  /** Whether the block-paged KV adapter is active (`false` — Stage 0 flat cache). */
+  hasBlockPagedCache(): boolean;
+  /** Concurrent admission width (`1` — single-stream flat model thread). */
+  maxConcurrentSequences(): number;
+  /** Create an incremental 1-second streaming audio session on this model thread. */
+  createAudioSession(optionsJson?: string | undefined | null): Promise<FishOmniAudioSession>;
+  /** Release all weights, caches, streaming sessions, and the dedicated model thread. */
+  dispose(): Promise<void>;
+  /**
+   * Lock-free model-thread health probe for `/readyz` and `/health`.
+   * Never touches the MLX allocator, locks, or model-thread channel.
+   */
+  isModelThreadHealthy(): boolean;
+  /**
+   * Diagnostic reason if the model thread panicked or exited
+   * unexpectedly, else `null`.
+   */
+  modelThreadPanicReason(): string | null;
+  /** Snapshot scheduler occupancy and paged-pool admission telemetry. */
+  schedulerStats(): Promise<SchedulerStats>;
+  /**
+   * Reset all caches and clear cached token history. Async so a reset
+   * queued behind an in-flight turn parks a tokio future, never the
+   * Node event loop (H1: a dead prefill used to freeze all HTTP traffic).
+   */
+  resetCaches(): Promise<void>;
+  /**
+   * Release scheduler-owned KV/history state for one logical
+   * session owner without purging content-addressed prefix blocks.
+   */
+  releaseCacheOwner(ownerId: string): Promise<void>;
+  /**
+   * Start a new chat session.
+   *
+   * Renders the complete conversation through the loaded chat
+   * template, decodes until the family's session stop token, and
+   * preserves the resulting KV state for exact-prefix reuse.
+   */
+  chatSessionStart(messages: Array<ChatMessage>, config?: ChatConfig | undefined | null): Promise<ChatResult>;
+  /**
+   * Internal operation bridge for `chatSessionStart` (H2). Resolves
+   * IMMEDIATELY with a `ChatSessionCall` whose `cancel()`
+   * can cancel the queued/running turn; the reply arrives via
+   * `call.result()`. A cancelled turn rejects `result()` with
+   * the exact string `"chat session cancelled"`. The LM wrapper
+   * keeps this two-phase operation private and exposes cancellation
+   * through the ordinary method's `AbortSignal` argument.
+   */
+  beginChatSessionStart(messages: Array<ChatMessage>, config?: ChatConfig | undefined | null): Promise<ChatSessionCall>;
+  /**
+   * Continue an existing chat session from the complete
+   * structured conversation. The loaded model template is the
+   * sole authority for the rendered suffix; native cache reuse
+   * occurs only after the completed structured history is verified
+   * against the saved token history.
+   */
+  chatSessionContinue(messages: Array<ChatMessage>, config?: ChatConfig | undefined | null): Promise<ChatResult>;
+  /**
+   * Internal operation bridge for `chatSessionContinue` (H2). Same
+   * contract as `beginChatSessionStart`.
+   */
+  beginChatSessionContinue(
+    messages: Array<ChatMessage>,
+    config?: ChatConfig | undefined | null,
+  ): Promise<ChatSessionCall>;
+  /**
+   * Continue an existing chat session from a complete
+   * structured conversation ending in a tool-role message.
+   */
+  chatSessionContinueTool(messages: Array<ChatMessage>, config?: ChatConfig | undefined | null): Promise<ChatResult>;
+  /**
+   * Internal operation bridge for `chatSessionContinueTool` (H2). Same
+   * contract as `beginChatSessionStart`.
+   */
+  beginChatSessionContinueTool(
+    messages: Array<ChatMessage>,
+    config?: ChatConfig | undefined | null,
+  ): Promise<ChatSessionCall>;
+  /** Streaming variant of `chatSessionStart`. */
+  chatStreamSessionStart(
+    messages: ChatMessage[],
+    config: ChatConfig | null,
+    callback: (err: Error | null, chunk: ChatStreamChunk) => void,
+  ): Promise<ChatStreamHandle>;
+  /** Streaming variant of `chatSessionContinue`. */
+  chatStreamSessionContinue(
+    messages: ChatMessage[],
+    config: ChatConfig | null,
+    callback: (err: Error | null, chunk: ChatStreamChunk) => void,
+  ): Promise<ChatStreamHandle>;
+  /** Streaming variant of `chatSessionContinueTool`. */
+  chatStreamSessionContinueTool(
+    messages: ChatMessage[],
+    config: ChatConfig | null,
+    callback: (err: Error | null, chunk: ChatStreamChunk) => void,
+  ): Promise<ChatStreamHandle>;
+}
+
+export declare class FishS2ProTtsModel {
+  static load(path: string, optionsJson?: string | undefined | null): Promise<FishS2ProTtsModel>;
+  get metadata(): string;
+  start(text: string, optionsJson: string): FishS2ProTtsStream;
+  prepareVoice(audio: Float32Array, sampleRate: number, transcript: string): Promise<string>;
+  hasVoice(id: string): Promise<boolean>;
+  cancelVoicePreparation(): void;
+  releaseVoice(id: string): Promise<undefined>;
+  isModelThreadHealthy(): boolean;
+  modelThreadPanicReason(): string | null;
+  dispose(): Promise<undefined>;
+}
+
+export declare class FishS2ProTtsStream {
+  next(): Promise<FishS2ProTtsChunk | undefined | null>;
+  waitFinished(): Promise<undefined>;
+  cancel(): void;
+}
+
+/**
  * Gemma 4 dense language model.
  *
  * Supports E2B (2.3B), E4B (4.5B), and 31B variants.
@@ -4736,6 +4950,81 @@ export interface EvalReport {
    * position `p`, whose query attends to `p + 1` keys.
    */
   depth: Array<EvalDepthBucket>;
+}
+
+/** Output of one 320 ms streaming ATD chunk returned by [`FishAtdSession::step`]. */
+export interface FishAtdChunkResult {
+  chunk: number;
+  engineChunk: number;
+  ctxChunk: number;
+  tEndS: number;
+  state: string;
+  rawToken: string;
+  aggregatedToken: string;
+  decodedToken: string;
+  aggregatorRule?: string;
+  stateMachineRule?: string;
+  resetReason?: string;
+  resetPrefix?: string;
+  logits: Array<number>;
+  probs: Array<number>;
+  turnNames: Array<string>;
+  stepMs: number;
+}
+
+/** Optional per-session overrides passed to [`FishAtdModel::create_session`]. */
+export interface FishAtdSessionOptions {
+  prerollChunks?: number;
+  autoReset?: boolean;
+  initialState?: string;
+  softResetChunks?: number;
+  hardResetChunks?: number;
+  resetQuietChunks?: number;
+}
+
+/** N-API view of key `FishOmniConfig` fields for TypeScript model loaders. */
+export interface FishOmniConfigNapi {
+  hiddenSize: number;
+  numLayers: number;
+  vocabSize: number;
+  numExperts: number;
+  numExpertsPerTok: number;
+  maxPositionEmbeddings: number;
+  audioPadTokenId: number;
+  audioStartTokenId: number;
+  audioEndTokenId: number;
+  eosTokenId: number;
+  padTokenId: number;
+  sampleRate: number;
+  encoderLayers: number;
+  encoderOutputDim: number;
+}
+
+/** Trained and effective context window limits for `FishOmniModel`. */
+export interface FishOmniContextLimits {
+  trainedWindowTokens: number;
+  effectiveWindowTokens: number;
+  pagedBlockCapacity: number;
+  pagedBlockSize: number;
+  restOfWindowOutputBudget?: boolean;
+}
+
+/** Incremental result returned by [`FishOmniAudioSessionState::decode_step`]. */
+export interface FishOmniStreamStepResult {
+  text: string;
+  reasoningDelta: string;
+  done: boolean;
+  finishReason?: string;
+  promptTokens: number;
+  generationTokens: number;
+}
+
+export interface FishS2ProTtsChunk {
+  samples: Float32Array;
+  finished: boolean;
+  finishReason?: string;
+  synthesisMs?: number;
+  firstPcmMs?: number;
 }
 
 export interface ForeignConversionOptions {

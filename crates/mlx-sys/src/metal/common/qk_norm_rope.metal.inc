@@ -1,26 +1,29 @@
-// Fused per-head RMSNorm + partial RoPE for the Q and K projections of one
-// attention layer, in one dispatch (Splash `attention_qkv.metal` does norm +
-// rope + staging in one kernel). Bit-identical to MLX's
-// `fast::rms_norm` followed by `fast::rope(traditional=false)` on the
-// `[B, H, T, D]` transpose: the RMS part mirrors `rms_single_row` (N_READS=4
-// contiguous chunks, the same two `simd_sum` folds, `precise::rsqrt`, the
-// BF16 `w * T(x * inv)` product), the rotation part mirrors `rope_impl`
-// (`exp2(-d * log2(base))`, `fast::cos/sin`, the same product order), and
-// the normed row is rounded to T before it is rotated, as the two-op chain
-// rounds it in memory. Dimensions `>= ROT` are copied, as the partial-rope
-// `copy_gpu` does.
+// Fused optional per-head RMSNorm + partial RoPE (non-traditional split-half or
+// traditional interleaved) for the Q and K projections of one attention layer,
+// in one dispatch (Splash `attention_qkv.metal` does norm + rope + staging in
+// one kernel). Bit-identical to MLX's `fast::rms_norm` (when `APPLY_NORM`)
+// followed by `fast::rope(traditional = TRADITIONAL)` on the `[B, H, T, D]`
+// transpose: the RMS part mirrors `rms_single_row` (N_READS=4 contiguous
+// chunks, the same two `simd_sum` folds, `precise::rsqrt`, the BF16
+// `w * T(x * inv)` product), the rotation part mirrors `rope_impl`
+// (`exp2(-d * log2(base))`, `fast::cos/sin`, the same product order), and the
+// normed row is rounded to T before it is rotated, as the two-op chain rounds
+// it in memory. Dimensions `>= ROT` are copied, as the partial-rope `copy_gpu`
+// does. When `APPLY_NORM == false && TRADITIONAL == true`, rotation runs
+// directly in registers with zero threadgroup barriers.
 //
 // Bound names (fast::metal_kernel generates the signature):
 //   q, k      : const device T*     [B, T, HQ, D] / [B, T, HK, D], any strides
 //               with a contiguous last axis (q_strides / k_strides supplied)
-//   wq, wk    : const device T*     [D] contiguous RMSNorm weights
-//   offsets   : int32 [B] (or a scalar) position offset per batch row
+//   wq, wk    : const device T*     [D] contiguous RMSNorm weights (unused when !APPLY_NORM)
+//   offsets   : int32 [B] position offset per batch row
 //   eps, base, scale : const constant float&  (base = log2(theta))
 //   heads_q, heads_k, tokens : const constant int32_t&
 //   q_out, k_out : device T*       [B, HQ, T, D] / [B, HK, T, D] row-major
 //
 // Template: T (bfloat16_t / half / float), D (head dim, D % 32 == 0, one
-// thread per 4 elements, padded to a multiple of 32 threads), ROT (rotated dims, even, <= D).
+// thread per 4 elements, padded to a multiple of 32 threads), ROT (rotated
+// dims, even, <= D), TRADITIONAL (bool), APPLY_NORM (bool).
 // Grid: (lsize, B * (HQ + HK) * T, 1); threadgroup (lsize, 1, 1).
 R"(
   {
@@ -57,63 +60,140 @@ R"(
     threadgroup float local_sums[SIMD_SIZE];
     threadgroup T normed[D];
 
-    // rms_single_row, full-chunk branch (D % N_READS == 0).
-    float acc = 0;
-    float thread_x[N_READS];
-    if (active) {
-      for (int i = 0; i < N_READS; i++) {
-        thread_x[i] = x[i];
-        acc += thread_x[i] * thread_x[i];
-      }
-    }
-    acc = simd_sum(acc);
-    if (sgid == 0) {
-      local_sums[lane] = 0;
-    }
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-    if (lane == 0) {
-      local_sums[sgid] = acc;
-    }
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-    if (sgid == 0) {
-      acc = simd_sum(local_sums[lane]);
-      if (lane == 0) {
-        local_inv_mean[0] = metal::precise::rsqrt(acc / uint(D) + eps);
-      }
-    }
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-    if (active) {
-      for (int i = 0; i < N_READS; i++) {
-        const uint d = base_d + i;
-        normed[d] = w[d] * static_cast<T>(thread_x[i] * local_inv_mean[0]);
-      }
-    }
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-
-    // rope_impl, forward, non-traditional: pair (p, p + HALF), p < HALF.
-    if (active) {
-      const float L = scale * static_cast<float>(uint(t) + offsets[b]);
-      for (int i = 0; i < N_READS; i++) {
-        const uint d = base_d + i;
-        T v = normed[d];
-        if (d < uint(ROT)) {
-          const uint p = d < uint(HALF) ? d : d - uint(HALF);
-          const float dd = static_cast<float>(p) / static_cast<float>(HALF);
-          const float inv_freq = metal::exp2(-dd * base);
-          const float theta = L * inv_freq;
-          const float costheta = metal::fast::cos(theta);
-          const float sintheta = metal::fast::sin(theta);
-          const float x1 = static_cast<float>(normed[p]);
-          const float x2 = static_cast<float>(normed[p + HALF]);
-          float r;
-          if (d < uint(HALF)) {
-            r = x1 * costheta - x2 * sintheta;
-          } else {
-            r = x1 * sintheta + x2 * costheta;
+    if (TRADITIONAL) {
+      T vals[N_READS];
+      if (APPLY_NORM) {
+        // rms_single_row, full-chunk branch (D % N_READS == 0).
+        float acc = 0;
+        float thread_x[N_READS];
+        if (active) {
+          for (int i = 0; i < N_READS; i++) {
+            thread_x[i] = x[i];
+            acc += thread_x[i] * thread_x[i];
           }
-          v = static_cast<T>(r);
         }
-        out[d] = v;
+        acc = simd_sum(acc);
+        if (sgid == 0) {
+          local_sums[lane] = 0;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (lane == 0) {
+          local_sums[sgid] = acc;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (sgid == 0) {
+          acc = simd_sum(local_sums[lane]);
+          if (lane == 0) {
+            local_inv_mean[0] = metal::precise::rsqrt(acc / uint(D) + eps);
+          }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (active) {
+          const float inv_mean = local_inv_mean[0];
+          for (int i = 0; i < N_READS; i++) {
+            const uint d = base_d + i;
+            vals[i] = w[d] * static_cast<T>(thread_x[i] * inv_mean);
+          }
+        }
+      } else if (active) {
+        for (int i = 0; i < N_READS; i++) {
+          vals[i] = x[i];
+        }
+      }
+
+      // rope_impl, forward, traditional: adjacent pairs (2*p, 2*p + 1), p < HALF.
+      // Because base_d = lid * 4 is even and ROT is even, both elements of each
+      // pair live in this thread's `vals` registers (zero extra barriers).
+      if (active) {
+        const float L = scale * static_cast<float>(uint(t) + offsets[b]);
+        for (int i = 0; i < N_READS; i += 2) {
+          const uint d0 = base_d + i;
+          if (d0 < uint(ROT)) {
+            const uint p = d0 >> 1;
+            const float dd = static_cast<float>(p) / static_cast<float>(HALF);
+            const float inv_freq = metal::exp2(-dd * base);
+            const float theta = L * inv_freq;
+            const float costheta = metal::fast::cos(theta);
+            const float sintheta = metal::fast::sin(theta);
+            const float x1 = static_cast<float>(vals[i]);
+            const float x2 = static_cast<float>(vals[i + 1]);
+            out[d0] = static_cast<T>(x1 * costheta - x2 * sintheta);
+            out[d0 + 1] = static_cast<T>(x1 * sintheta + x2 * costheta);
+          } else {
+            out[d0] = vals[i];
+            out[d0 + 1] = vals[i + 1];
+          }
+        }
+      }
+    } else {
+      if (APPLY_NORM) {
+        // rms_single_row, full-chunk branch (D % N_READS == 0).
+        float acc = 0;
+        float thread_x[N_READS];
+        if (active) {
+          for (int i = 0; i < N_READS; i++) {
+            thread_x[i] = x[i];
+            acc += thread_x[i] * thread_x[i];
+          }
+        }
+        acc = simd_sum(acc);
+        if (sgid == 0) {
+          local_sums[lane] = 0;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (lane == 0) {
+          local_sums[sgid] = acc;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (sgid == 0) {
+          acc = simd_sum(local_sums[lane]);
+          if (lane == 0) {
+            local_inv_mean[0] = metal::precise::rsqrt(acc / uint(D) + eps);
+          }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (active) {
+          for (int i = 0; i < N_READS; i++) {
+            const uint d = base_d + i;
+            normed[d] = w[d] * static_cast<T>(thread_x[i] * local_inv_mean[0]);
+          }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+      } else {
+        if (active) {
+          for (int i = 0; i < N_READS; i++) {
+            const uint d = base_d + i;
+            normed[d] = x[i];
+          }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+      }
+
+      // rope_impl, forward, non-traditional: pair (p, p + HALF), p < HALF.
+      if (active) {
+        const float L = scale * static_cast<float>(uint(t) + offsets[b]);
+        for (int i = 0; i < N_READS; i++) {
+          const uint d = base_d + i;
+          T v = normed[d];
+          if (d < uint(ROT)) {
+            const uint p = d < uint(HALF) ? d : d - uint(HALF);
+            const float dd = static_cast<float>(p) / static_cast<float>(HALF);
+            const float inv_freq = metal::exp2(-dd * base);
+            const float theta = L * inv_freq;
+            const float costheta = metal::fast::cos(theta);
+            const float sintheta = metal::fast::sin(theta);
+            const float x1 = static_cast<float>(normed[p]);
+            const float x2 = static_cast<float>(normed[p + HALF]);
+            float r;
+            if (d < uint(HALF)) {
+              r = x1 * costheta - x2 * sintheta;
+            } else {
+              r = x1 * sintheta + x2 * costheta;
+            }
+            v = static_cast<T>(r);
+          }
+          out[d] = v;
+        }
       }
     }
   }

@@ -301,3 +301,172 @@ it.each(['single', 'capability'] as const)(
     for (const model of rankModels) expect(vi.spyOn(model, 'dispose')).toHaveBeenCalledOnce();
   },
 );
+
+async function writeFishCheckpoint(
+  dir: string,
+  options: {
+    codecFile?: 'codec.safetensors' | 'codec.pth' | null;
+    sampleRate?: number;
+    useFallbackTokenizer?: boolean;
+  } = {},
+) {
+  await mkdir(dir, { recursive: true });
+  await writeFile(
+    join(dir, 'config.json'),
+    JSON.stringify({
+      model_type: 'fish_qwen3_omni',
+      ...(options.sampleRate !== undefined ? { sample_rate: options.sampleRate } : {}),
+      text_config: {},
+      audio_decoder_config: {},
+    }),
+  );
+  await writeFile(join(dir, 'model.safetensors'), 'test fixture');
+  if (options.useFallbackTokenizer) {
+    for (const name of ['vocab.json', 'merges.txt', 'tokenizer_config.json'])
+      await writeFile(join(dir, name), 'test fixture');
+  } else {
+    await writeFile(join(dir, 'tokenizer.json'), 'test fixture');
+  }
+  const codecFile = options.codecFile === undefined ? 'codec.safetensors' : options.codecFile;
+  if (codecFile) await writeFile(join(dir, codecFile), 'test fixture');
+}
+
+it('discovers fish_qwen3_omni checkpoints with codec.safetensors or codec.pth and skips incomplete ones', async () => {
+  root = await mkdtemp(join(tmpdir(), 'mlx-audio-fish-'));
+  await writeFishCheckpoint(join(root, 'fish-st'), { codecFile: 'codec.safetensors' });
+  await writeFishCheckpoint(join(root, 'fish-pth'), { codecFile: 'codec.pth', sampleRate: 24000 });
+  // FishTokenizer::load requires tokenizer.json unconditionally (no BPE fallback).
+  await writeFishCheckpoint(join(root, 'fish-bpe'), { codecFile: 'codec.safetensors', useFallbackTokenizer: true });
+  await writeFishCheckpoint(join(root, 'fish-empty-tok'), { codecFile: 'codec.safetensors' });
+  await writeFile(join(root, 'fish-empty-tok', 'tokenizer.json'), '');
+  await writeFishCheckpoint(join(root, 'fish-no-codec'), { codecFile: null });
+  await writeFishCheckpoint(join(root, 'fish-empty-st'), { codecFile: 'codec.pth' });
+  await writeFile(join(root, 'fish-empty-st', 'codec.safetensors'), '');
+  await writeFishCheckpoint(join(root, 'fish-no-weights'), { codecFile: 'codec.safetensors' });
+  await rm(join(root, 'fish-no-weights', 'model.safetensors'));
+
+  const discovered = await discoverAudioModels(root);
+  expect(discovered.map((m) => m.name)).toEqual(['fish-pth', 'fish-st']);
+  const st = discovered.find((m) => m.name === 'fish-st')!;
+  expect(st).toMatchObject({
+    name: 'fish-st',
+    modelType: 'fish_qwen3_omni',
+    kind: 'tts',
+    capabilities: {
+      family: 'fish_qwen3_omni',
+      variant: 's2_pro',
+      sample_rate: 44100,
+      channels: 1,
+      voices: ['default'],
+      languages: [],
+      conditioning: [
+        { voice: 'preset', instruct: 'supported' },
+        { voice: 'reference', instruct: 'supported' },
+      ],
+      voice_cloning: true,
+      text_streaming: 'segmented',
+      audio_streaming: true,
+      http_speech: true,
+      http_voice_cloning: true,
+    },
+  });
+  const pth = discovered.find((m) => m.name === 'fish-pth')!;
+  expect(pth.capabilities.sample_rate).toBe(24000);
+
+  // Providing a valid non-empty tokenizer.json makes the checkpoint discoverable.
+  await writeFile(join(root, 'fish-empty-tok', 'tokenizer.json'), 'test fixture');
+  expect((await discoverAudioModels(root)).map((m) => m.name)).toEqual(['fish-empty-tok', 'fish-pth', 'fish-st']);
+});
+
+it('verifies fish_qwen3_omni ttsCapabilities parity during resolveModel', async () => {
+  root = await mkdtemp(join(tmpdir(), 'mlx-audio-fish-host-'));
+  await writeFishCheckpoint(join(root, 'fish'), { codecFile: 'codec.safetensors' });
+
+  const dispose = vi.fn(async () => {});
+  const loadAudioModel = vi.fn(async () => ({
+    kind: 'tts' as const,
+    model: {
+      dispose,
+      capabilities: {
+        family: 'fish_qwen3_omni',
+        variant: 's2_pro',
+        sampleRate: 44100,
+        channels: 1,
+        voices: ['default'],
+        languages: [],
+        conditioning: [
+          { voice: 'preset' as const, instruct: 'supported' as const },
+          { voice: 'reference' as const, instruct: 'supported' as const },
+        ],
+        voiceCloning: true,
+        textStreaming: 'segmented' as const,
+        audioStreaming: true,
+      },
+    } as unknown as TtsModel,
+  }));
+
+  host = await createInferenceHost({
+    modelsDir: root,
+    model: 'fish',
+    modelResidency: 'capability',
+    port: 0,
+    disableStore: true,
+    sweepOrphanTempRoots: false,
+    loadAudioModel,
+    loadModel: async () => ({}) as LoadableModel,
+  });
+
+  expect(host.audioModels).toHaveLength(1);
+  expect(host.audioModels[0]).toMatchObject({ name: 'fish', modelType: 'fish_qwen3_omni', kind: 'tts' });
+  const voices = await (await fetch(`${host.url}/v1/audio/voices?model=fish`)).json();
+  expect(voices.data[0]).toMatchObject({
+    sample_rate: 44100,
+    http_speech: true,
+    http_voice_cloning: true,
+  });
+
+  await host.loadModel('fish');
+  expect(loadAudioModel).toHaveBeenCalledTimes(1);
+  expect(host.server.registry.audio.get('fish')).toBeDefined();
+
+  // Verify mismatch rejection and disposal on a second Fish model
+  await writeFishCheckpoint(join(root, 'fish-bad'), { codecFile: 'codec.pth' });
+  await host.close({ timeoutMs: 100 });
+  const badDispose = vi.fn(async () => {});
+  host = await createInferenceHost({
+    modelsDir: root,
+    model: 'fish-bad',
+    modelResidency: 'capability',
+    port: 0,
+    disableStore: true,
+    sweepOrphanTempRoots: false,
+    loadAudioModel: vi.fn(async () => ({
+      kind: 'tts' as const,
+      model: {
+        dispose: badDispose,
+        capabilities: {
+          family: 'fish_qwen3_omni',
+          variant: 's2_pro',
+          sampleRate: 24000,
+          channels: 1,
+          voices: ['default'],
+          languages: [],
+          conditioning: [
+            { voice: 'preset' as const, instruct: 'supported' as const },
+            { voice: 'reference' as const, instruct: 'supported' as const },
+          ],
+          voiceCloning: true,
+          textStreaming: 'segmented' as const,
+          audioStreaming: true,
+        },
+      } as unknown as TtsModel,
+    })),
+    loadModel: async () => ({}) as LoadableModel,
+  });
+
+  await expect(host.loadModel('fish-bad')).rejects.toThrow(
+    'TTS catalogue does not match loaded checkpoint: sample_rate',
+  );
+  expect(badDispose).toHaveBeenCalledOnce();
+  expect(host.server.registry.audio.get('fish-bad')).toBeUndefined();
+});

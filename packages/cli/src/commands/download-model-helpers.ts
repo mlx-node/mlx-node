@@ -364,6 +364,7 @@ export function isDefaultModelDownloadPath(path: string, previouslyTracked: Read
   if (path.includes('/')) return false;
   return (
     CORE_FILES.includes(path) ||
+    path === 'codec.pth' ||
     path.endsWith('.safetensors') ||
     path.endsWith('.json') ||
     path.endsWith('.pdiparams') ||
@@ -384,6 +385,9 @@ export function isModelAlreadyDownloaded(
   if (!hasConfig) return false;
   try {
     const config = JSON.parse(readFileSync(join(outputDir, 'config.json'), 'utf8')) as { model_type?: unknown };
+    if (config.model_type === 'fish_qwen3_omni' && !fileSet.has('codec.safetensors') && !fileSet.has('codec.pth')) {
+      return false;
+    }
     for (const component of ttsComponents(config)) {
       const path = join(outputDir, component);
       const prefix = `${component}/`;

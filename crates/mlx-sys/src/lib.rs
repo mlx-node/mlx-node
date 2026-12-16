@@ -404,6 +404,23 @@ unsafe extern "C-unwind" {
         top_p: f32,
         rep_penalty: f32,
     ) -> *mut mlx_array;
+    /// Single-dispatch Fish S2-Pro sampler with optional inline RAS fallback on
+    /// Metal (`V <= 4100`). Returns `false` on non-Metal or contract miss so
+    /// callers fall back to the pure-MLX implementation.
+    pub fn mlx_sample_fish_logits(
+        logits: *mut mlx_array,
+        u_normal: f32,
+        temperature: f32,
+        top_p: f32,
+        top_k: i32,
+        ras_window: *mut mlx_array,
+        use_ras: bool,
+        u_high: f32,
+        high_temp: f32,
+        high_top_p: f32,
+        eos_index: i32,
+        out_token: *mut *mut mlx_array,
+    ) -> bool;
     /// macOS shared-memory draft sampling; both functions validate rank/dtype
     /// and wait for completion before reading. No pointer escapes the call.
     pub fn mlx_array_positive_probability_mass(handle: *mut mlx_array, out: *mut f64) -> bool;
@@ -719,6 +736,18 @@ unsafe extern "C-unwind" {
         mask: *mut mlx_array,
         has_mask: bool,
     ) -> *mut mlx_array;
+    /// Scaled dot-product attention with native MLX sliding window (`window_size > 0`
+    /// or `-1` for no window).
+    pub fn mlx_fast_scaled_dot_product_attention_windowed(
+        queries: *mut mlx_array,
+        keys: *mut mlx_array,
+        values: *mut mlx_array,
+        scale: f32,
+        window_size: i32,
+        mask_mode: *const std::os::raw::c_char,
+        mask: *mut mlx_array,
+        has_mask: bool,
+    ) -> *mut mlx_array;
     pub fn mlx_fast_rms_norm(
         x: *mut mlx_array,
         weight: *mut mlx_array, // nullable
@@ -946,6 +975,26 @@ unsafe extern "C-unwind" {
         base: f32,
         scale: f32,
         rope_dims: i32,
+        out_q: *mut *mut mlx_array,
+        out_k: *mut *mut mlx_array,
+    ) -> bool;
+
+    /// Extended fused Q/K optional RMSNorm + partial RoPE supporting both
+    /// non-traditional (`traditional = false`) and traditional interleaved
+    /// (`traditional = true`) pairing, and optional RMSNorm bypass
+    /// (`apply_norm = false`, allowing null `wq` / `wk`).
+    pub fn mlx_qk_norm_rope_ext(
+        q: *mut mlx_array,
+        k: *mut mlx_array,
+        wq: *mut mlx_array,
+        wk: *mut mlx_array,
+        offsets: *mut mlx_array,
+        eps: f32,
+        base: f32,
+        scale: f32,
+        rope_dims: i32,
+        traditional: bool,
+        apply_norm: bool,
         out_q: *mut *mut mlx_array,
         out_k: *mut *mut mlx_array,
     ) -> bool;

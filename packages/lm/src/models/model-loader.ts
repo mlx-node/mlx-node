@@ -5,6 +5,7 @@
 
 import {
   DeepseekV41Model as NativeDeepseekV41Model,
+  FishOmniModel as NativeFishOmniModel,
   Gemma4Model as NativeGemma4Model,
   getRuntimeCapabilities,
   ggufArchitecture,
@@ -44,6 +45,7 @@ import {
 import { detectModelType as detectLocalModelType } from '../model-detection.js';
 import {
   DeepseekV41Model,
+  FishOmniModel,
   Gemma4Model,
   HyV4FlashModel,
   Inkling2Model,
@@ -184,6 +186,10 @@ const LOADER_BINDINGS = {
   k2_horizon: {
     load: (modelPath: string) => K2HorizonModel.load(modelPath),
     nativeModelClass: NativeK2HorizonModel,
+  },
+  fish_omni: {
+    load: (modelPath: string) => FishOmniModel.load(modelPath),
+    nativeModelClass: NativeFishOmniModel,
   },
   internvl_chat: {
     load: (modelPath: string) => QianfanOCRModel.load(modelPath),

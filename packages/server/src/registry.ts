@@ -86,6 +86,7 @@ const MODEL_CLASS_TO_FAMILY: Readonly<Record<string, ChatFamilyId>> = {
   K2HorizonModel: 'k2_horizon',
   Gemma4Model: 'gemma4',
   MuseGlimmerModel: 'muse_glimmer',
+  FishOmniModel: 'fish_omni',
 };
 
 function modelTypeFromInstance(model: ServableModel): ChatFamilyId | undefined {

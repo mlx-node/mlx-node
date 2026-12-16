@@ -9,13 +9,13 @@ import { AudioError } from '../audio-io.js';
 import { formatAsrCapabilities, ttsCapabilities, type AudioModel } from '../audio-registry.js';
 import type { ModelRegistry } from '../registry.js';
 import { chatCapability, withCapabilityModels, type CapabilityAdapter } from './capability-models.js';
-import { hasAudioCheckpointFiles } from './checkpoint-files.js';
+import { hasAudioCheckpointFiles, hasFishS2ProCheckpointFiles } from './checkpoint-files.js';
 import type { SwapController } from './swap.js';
 
 export interface DiscoveredAudioModel {
   name: string;
   path: string;
-  modelType: 'qwen3_asr' | 'cohere_asr_v2' | 'qwen3_tts';
+  modelType: 'qwen3_asr' | 'cohere_asr_v2' | 'qwen3_tts' | 'fish_qwen3_omni';
   kind: 'asr' | 'tts';
   capabilities: Record<string, unknown>;
 }
@@ -77,6 +77,16 @@ export async function discoverAudioModels(
           name: entry.name,
           path,
           modelType: 'qwen3_tts',
+          kind: 'tts',
+          capabilities: ttsCapabilities(caps),
+        });
+      } else if (config.model_type === 'fish_qwen3_omni') {
+        if (!(await hasFishS2ProCheckpointFiles(path))) continue;
+        const caps = inspectTtsConfig(config);
+        result.push({
+          name: entry.name,
+          path,
+          modelType: 'fish_qwen3_omni',
           kind: 'tts',
           capabilities: ttsCapabilities(caps),
         });

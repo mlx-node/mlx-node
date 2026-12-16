@@ -1164,6 +1164,14 @@ export interface SessionCapableModel {
    */
   supportsImages?(): boolean;
   /**
+   * Whether this loaded model instance has a complete audio-input path.
+   *
+   * Optional so text-only and older wrappers continue to satisfy the
+   * structural contract. Supporting native wrappers snapshot this value after
+   * load, once the audio encoder/frontend is known to be available.
+   */
+  supportsAudio?(): boolean;
+  /**
    * Whether this bundled wrapper can capture full reasoning internally while
    * returning a privacy-safe public result. Third-party implementations omit
    * this capability and keep their original `includeReasoning` config.
@@ -1425,10 +1433,11 @@ export interface SendOptions {
    */
   images?: Uint8Array[];
   /**
-   * Optional audio bytes (encoded WAV) attached to this user turn. When
-   * the audio set differs from the session's current `lastAudioKey`, the
-   * session forcibly restarts via `chatSessionStart` (mirrors `images`).
-   * Only the unified Gemma 4 audio checkpoint consumes this.
+   * Optional audio bytes (encoded WAV) attached to this user turn. Whenever
+   * non-empty `audio` is explicitly attached to a turn (even if its bytes
+   * match a prior turn's clip), the session routes through `chatSessionStart`
+   * so the new user message keeps its audio attachment. Omitting `audio`
+   * after an audio turn still takes the continuation path.
    */
   audio?: Uint8Array[];
   /**
@@ -1530,7 +1539,7 @@ function computeByteListKey(buffers: Uint8Array[] | undefined): string | null {
 
 /**
  * The prompt tokens a turn prefills: the chat template rendered with the
- * turn's tools and reasoning effort, widened for images where the model
+ * turn's tools and reasoning effort, widened for images/audio where the model
  * expands them. Context clamping and Messages `count_tokens` share it.
  */
 export async function countPromptTokens(
@@ -1544,8 +1553,8 @@ export async function countPromptTokens(
   const effort = config.reasoningEffort;
   const enableThinking = effort === undefined ? null : !isThinkingOffEffort(effort);
   const tokens = await model.applyChatTemplate(messages, true, config.tools ?? null, enableThinking, effort ?? null);
-  const hasImages = messages.some((message) => (message.images?.length ?? 0) > 0);
-  if (!hasImages || typeof model.expandedPromptTokenCount !== 'function') {
+  const hasMedia = messages.some((message) => (message.images?.length ?? 0) > 0 || (message.audio?.length ?? 0) > 0);
+  if (!hasMedia || typeof model.expandedPromptTokenCount !== 'function') {
     return tokens.length;
   }
   const promptTokens = await model.expandedPromptTokenCount(tokens, messages);
@@ -1603,10 +1612,8 @@ export class ChatSession<M extends SessionCapableModel = SessionCapableModel> {
   private lastImagesKey: string | null = null;
 
   /**
-   * Hex-encoded byte-identity key of the audio set currently bound to the
-   * server's KV cache (see {@link computeByteListKey}). `null` when no audio is
-   * cached. A `send()` whose new key differs triggers a full
-   * `chatSessionStart` restart — the audio counterpart of `lastImagesKey`.
+   * Hex-encoded byte-identity key of the trailing audio set in `history`
+   * (see {@link computeByteListKey}), or `null` when no audio is cached.
    */
   private lastAudioKey: string | null = null;
 
@@ -1770,22 +1777,28 @@ export class ChatSession<M extends SessionCapableModel = SessionCapableModel> {
       const mergedConfig = this.mergeConfig(opts.config);
       const newImagesKey = computeByteListKey(opts.images);
       const newAudioKey = computeByteListKey(opts.audio);
-      // Only an explicit NEW image/audio set can trigger a forced restart. Omitting
-      // `images`/`audio` (key === null) is interpreted as "keep the current
-      // media cache state" — the server-side cache already holds any prior
-      // media context, so a text-only follow-up like "what about the
-      // top-right?" can ask native code to verify/reuse the templated history.
+      // Only an explicit NEW image set can trigger a forced restart. Omitting
+      // `images` (key === null) is interpreted as "keep the current image cache
+      // state" — the server-side cache already holds any prior media context,
+      // so a text-only follow-up like "what about the top-right?" can ask
+      // native code to verify/reuse the templated history.
+      //
+      // For audio, whenever the caller explicitly attaches `opts.audio` to THIS
+      // turn (`newAudioKey !== null`) — even if its bytes match a prior turn's
+      // clip — we MUST route through the start path so the new user message
+      // carries its attached audio instead of being dropped by the text-only
+      // continuation shortcut. Omitting `audio` still takes the cheap delta path.
       const imageChanged = newImagesKey !== null && newImagesKey !== this.lastImagesKey;
-      const audioChanged = newAudioKey !== null && newAudioKey !== this.lastAudioKey;
+      const hasExplicitAudio = newAudioKey !== null;
       const isFirstTurn = this.turnCount === 0;
       const replayRequired = this.needsFullReplay;
 
-      if (isFirstTurn || imageChanged || audioChanged || replayRequired) {
+      if (isFirstTurn || imageChanged || hasExplicitAudio || replayRequired) {
         return await this.runStartPath(
           userMessage,
           opts.images,
           opts.audio,
-          imageChanged || audioChanged || replayRequired,
+          imageChanged || hasExplicitAudio || replayRequired,
           isFirstTurn,
           mergedConfig,
           opts.signal,
@@ -1861,22 +1874,27 @@ export class ChatSession<M extends SessionCapableModel = SessionCapableModel> {
       const mergedConfig = this.mergeConfig(opts.config);
       const newImagesKey = computeByteListKey(opts.images);
       const newAudioKey = computeByteListKey(opts.audio);
-      // Only an explicit NEW image/audio set can trigger a restart. Omitting
-      // `images`/`audio` (key === null) is interpreted as "keep the current
-      // media cache state" — the server-side cache already holds any prior
-      // media context, so a text-only follow-up like "what about the
-      // top-right?" can stay on the cheap delta path even after a media turn.
+      // Only an explicit NEW image set can trigger a restart. Omitting
+      // `images` (key === null) is interpreted as "keep the current image cache
+      // state" — the server-side cache already holds any prior media context,
+      // so a text-only follow-up like "what about the top-right?" can stay on
+      // the cheap delta path even after a media turn.
+      //
+      // Explicit `opts.audio` (`newAudioKey !== null`) always routes through
+      // the start stream path so attached audio clips — including repeated
+      // identical clips — are preserved on the new user message rather than
+      // dropped by the text-only continuation shortcut.
       const imageChanged = newImagesKey !== null && newImagesKey !== this.lastImagesKey;
-      const audioChanged = newAudioKey !== null && newAudioKey !== this.lastAudioKey;
+      const hasExplicitAudio = newAudioKey !== null;
       const isFirstTurn = this.turnCount === 0;
       const replayRequired = this.needsFullReplay;
 
-      if (isFirstTurn || imageChanged || audioChanged || replayRequired) {
+      if (isFirstTurn || imageChanged || hasExplicitAudio || replayRequired) {
         yield* this.runStartStreamPath(
           userMessage,
           opts.images,
           opts.audio,
-          imageChanged || audioChanged || replayRequired,
+          imageChanged || hasExplicitAudio || replayRequired,
           isFirstTurn,
           mergedConfig,
           opts.signal,

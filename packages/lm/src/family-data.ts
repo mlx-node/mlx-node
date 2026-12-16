@@ -19,6 +19,7 @@ export interface NormalizedModelConfig {
   readonly textModelType: string | undefined;
   readonly rawModelTypeLabel: string;
   readonly architectures: ReadonlySet<string>;
+  readonly hasAudioDecoder?: boolean;
 }
 
 export interface ModelConfigMatchContext extends NormalizedModelConfig {
@@ -30,6 +31,8 @@ export interface ModelConfigMatcher {
   readonly rawModelTypes: readonly string[];
   /** Optional higher-priority architecture probe for shared or absent model_type values. */
   readonly architectureProbe?: (config: ModelConfigMatchContext) => boolean;
+  /** Optional exclusion predicate to reject incompatible checkpoints sharing a model_type or architecture. */
+  readonly exclude?: (config: ModelConfigMatchContext) => boolean;
 }
 
 /**
@@ -1079,6 +1082,27 @@ export const MODEL_FAMILY_DATA = [
     },
   },
   {
+    id: 'fish_omni',
+    kind: 'loadable',
+    match: {
+      rawModelTypes: ['fish_omni'],
+      architectureProbe: ({ architectures }) => architectures.has('FishOmniModel'),
+      exclude: ({ hasAudioDecoder }) => hasAudioDecoder === true,
+    },
+    streamOpts: { recordModelPath: true },
+    traits: {
+      reasoning: true,
+      reasoningEfforts: BINARY_THINKING_EFFORTS,
+      thinkingLevels: BUDGET_THINKING_LEVELS,
+      fallbackContextWindow: 262144,
+    },
+    launchPreset: {
+      sampling: QWEN35_SAMPLING_DEFAULTS,
+      nonThinkingSampling: QWEN_SAMPLING_DEFAULTS.instructGeneral,
+      maxOutputTokens: 32768,
+    },
+  },
+  {
     id: 'internvl_chat',
     kind: 'vlm',
     match: { rawModelTypes: ['internvl_chat'] },
@@ -1327,12 +1351,18 @@ function normalizeConfig(modelPath: string, config: unknown): NormalizedModelCon
       ? ((rawTextConfig as Record<string, unknown>).model_type as string)
       : undefined;
 
+  const hasAudioDecoder =
+    Object.hasOwn(object, 'audio_decoder_config') &&
+    object.audio_decoder_config !== null &&
+    object.audio_decoder_config !== undefined;
+
   return {
     usesDefaultModelType,
     rawModelType,
     textModelType,
     rawModelTypeLabel,
     architectures: new Set(architectures),
+    hasAudioDecoder,
   };
 }
 
@@ -1354,8 +1384,14 @@ export function matchFamily(modelPath: string, parsedConfig: unknown): ModelType
       ? undefined
       : FAMILY_DATA_INDEX.byRawModelType.get(config.rawModelType);
   const matchContext: ModelConfigMatchContext = { ...config, modelType: baseFamily?.id };
-  const family = rows.find((candidate) => candidate.match.architectureProbe?.(matchContext) === true) ?? baseFamily;
-  if (family === undefined) throw new UnsupportedModelTypeError(modelPath, config.rawModelTypeLabel);
+  const family =
+    rows.find(
+      (candidate) =>
+        candidate.match.architectureProbe?.(matchContext) === true && candidate.match.exclude?.(matchContext) !== true,
+    ) ?? baseFamily;
+  if (family === undefined || family.match.exclude?.(matchContext) === true) {
+    throw new UnsupportedModelTypeError(modelPath, config.rawModelTypeLabel);
+  }
   return family.id as ModelType;
 }
 

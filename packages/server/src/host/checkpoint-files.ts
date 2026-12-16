@@ -53,13 +53,27 @@ async function hasWeights(path: string, requireAsrIndex = false): Promise<boolea
   return true;
 }
 
+async function hasTtsTokenizer(path: string): Promise<boolean> {
+  if (await hasFile(join(path, 'tokenizer.json'))) return true;
+  for (const name of ['vocab.json', 'merges.txt', 'tokenizer_config.json'])
+    if (!(await hasFile(join(path, name)))) return false;
+  return true;
+}
+
 export async function hasAudioCheckpointFiles(path: string, kind: 'asr' | 'tts'): Promise<boolean> {
   if (!(await hasWeights(path, kind === 'asr'))) return false;
-  const tokenizer = await hasFile(join(path, 'tokenizer.json'));
-  if (kind === 'asr') return tokenizer;
-  if (!tokenizer) {
-    for (const name of ['vocab.json', 'merges.txt', 'tokenizer_config.json'])
-      if (!(await hasFile(join(path, name)))) return false;
-  }
+  if (kind === 'asr') return hasFile(join(path, 'tokenizer.json'));
+  if (!(await hasTtsTokenizer(path))) return false;
   return (await hasFile(join(path, 'generation_config.json'))) && (await hasWeights(join(path, 'speech_tokenizer')));
+}
+
+export async function hasFishS2ProCheckpointFiles(path: string): Promise<boolean> {
+  if (!(await hasWeights(path, false))) return false;
+  // FishTokenizer::load opens tokenizer.json unconditionally (no BPE fallback).
+  if (!(await hasFile(join(path, 'tokenizer.json')))) return false;
+  // Existence selects the native path: an empty/invalid preferred codec.safetensors
+  // must not fall through to codec.pth.
+  const codecSafetensors = await fileState(join(path, 'codec.safetensors'));
+  if (codecSafetensors !== undefined) return codecSafetensors;
+  return hasFile(join(path, 'codec.pth'));
 }

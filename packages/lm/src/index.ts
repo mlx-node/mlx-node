@@ -68,6 +68,11 @@ export type { NemotronHConfig, NemotronHContextLimits } from '@mlx-node/core';
 export { K2HorizonModel } from './stream.js';
 export type { K2HorizonConfig, K2RopeParameters } from '@mlx-node/core';
 
+// Fish Audio Realtime1-Mini-Thinker (`fish_omni`: causal audio encoder + Qwen3.5-35B-A3B MoE)
+export { FishOmniModel } from './stream.js';
+export { FishOmniAudioSession } from '@mlx-node/core';
+export type { FishOmniConfigNapi, FishOmniContextLimits, FishOmniStreamStepResult } from '@mlx-node/core';
+
 // Memory hygiene: most management is automatic — the decode loop
 // inside `@mlx-node/core` calls `mlx_clear_cache()` every 256 generated
 // tokens to prevent unbounded free-pool growth during long

@@ -8,8 +8,8 @@
 //! - Paddle `.pdparams` (pickle with inline numpy arrays)
 
 use std::collections::HashMap;
-use std::fs;
-use std::io::Read as IoRead;
+use std::fs::{self, File};
+use std::io::{BufReader, Read as IoRead, Seek as IoSeek, SeekFrom};
 use std::path::{Path, PathBuf};
 
 use napi::bindgen_prelude::*;
@@ -360,32 +360,139 @@ fn load_paddle_params(path: &Path, verbose: bool) -> Result<HashMap<String, MxAr
 /// Load a PyTorch checkpoint file (`.pt`, `.pkl`, `.pth`).
 ///
 /// PyTorch's `torch.save()` creates a ZIP archive containing:
-/// - `archive/data.pkl` (or `data.pkl`) - pickle with state dict structure
+/// - `archive/data.pkl` (or `<prefix>/data.pkl` / `data.pkl`) - pickle with state dict structure
 /// - `archive/data/0`, `archive/data/1`, ... - raw tensor data
 ///
-/// The pickle references "storages" by key; actual data lives in the ZIP entries.
-fn load_pytorch_checkpoint(path: &Path, verbose: bool) -> Result<HashMap<String, MxArray>> {
-    let file_data = fs::read(path)
-        .map_err(|e| Error::from_reason(format!("Failed to read {}: {e}", path.display())))?;
+/// The pickle references "storages" by key; actual data is read lazily from
+/// disk via `ZipArchive<BufReader<File>>` without buffering the whole archive
+/// in RAM.
+pub(crate) fn load_pytorch_checkpoint(
+    path: &Path,
+    verbose: bool,
+) -> Result<HashMap<String, MxArray>> {
+    load_pytorch_checkpoint_filtered(path, verbose, |_| true)
+}
+
+/// Maximum materialized byte size for a single non-contiguous/strided PyTorch tensor view.
+const MAX_STRIDED_TENSOR_BYTES: usize = 4 * 1024 * 1024 * 1024; // 4 GiB
+
+/// Maximum cumulative materialized byte size across all non-contiguous/strided views
+/// in a single PyTorch checkpoint load.
+const MAX_TOTAL_STRIDED_BYTES: usize = 8 * 1024 * 1024 * 1024; // 8 GiB
+
+/// Maximum tensor rank accepted when materializing a strided PyTorch view.
+const MAX_STRIDED_NDIM: usize = 64;
+
+struct StridedMaterializeBudget {
+    max_tensor_bytes: usize,
+    max_total_bytes: usize,
+    cumulative_bytes: usize,
+}
+
+/// Load a PyTorch checkpoint file, keeping only tensors whose key matches `filter`.
+///
+/// Filtered-out keys (as well as non-tensor metadata entries) are skipped BEFORE
+/// reading their raw storage bytes from the ZIP archive, saving both disk I/O and
+/// memory (e.g. skipping large `*.causal_mask` bool buffers).
+pub(crate) fn load_pytorch_checkpoint_filtered<F: Fn(&str) -> bool>(
+    path: &Path,
+    verbose: bool,
+    filter: F,
+) -> Result<HashMap<String, MxArray>> {
+    let file = File::open(path)
+        .map_err(|e| Error::from_reason(format!("Failed to open {}: {e}", path.display())))?;
+    load_pytorch_checkpoint_filtered_from_file(&file, path, verbose, filter)
+}
+
+/// Load a PyTorch checkpoint from an already-open `File` handle, keeping only
+/// tensors whose key matches `filter`.
+///
+/// Clones the open handle (`try_clone()`), seeks to offset 0, and streams only
+/// matching entries directly from that pinned file descriptor so concurrent
+/// atomic replacement or unlinking on disk cannot mix checkpoint versions.
+pub fn load_pytorch_checkpoint_filtered_from_file<F: Fn(&str) -> bool>(
+    file: &File,
+    path_label: &Path,
+    verbose: bool,
+    filter: F,
+) -> Result<HashMap<String, MxArray>> {
+    load_pytorch_checkpoint_filtered_from_file_with_strided_limits(
+        file,
+        path_label,
+        verbose,
+        filter,
+        MAX_STRIDED_TENSOR_BYTES,
+        MAX_TOTAL_STRIDED_BYTES,
+    )
+}
+
+#[cfg(any(test, feature = "test-hooks"))]
+fn load_pytorch_checkpoint_filtered_with_strided_limits<F: Fn(&str) -> bool>(
+    path: &Path,
+    verbose: bool,
+    filter: F,
+    max_strided_tensor_bytes: usize,
+    max_total_strided_bytes: usize,
+) -> Result<HashMap<String, MxArray>> {
+    let file = File::open(path)
+        .map_err(|e| Error::from_reason(format!("Failed to open {}: {e}", path.display())))?;
+    load_pytorch_checkpoint_filtered_from_file_with_strided_limits(
+        &file,
+        path,
+        verbose,
+        filter,
+        max_strided_tensor_bytes,
+        max_total_strided_bytes,
+    )
+}
+
+fn load_pytorch_checkpoint_filtered_from_file_with_strided_limits<F: Fn(&str) -> bool>(
+    file: &File,
+    path_label: &Path,
+    verbose: bool,
+    filter: F,
+    max_strided_tensor_bytes: usize,
+    max_total_strided_bytes: usize,
+) -> Result<HashMap<String, MxArray>> {
+    let mut cloned = file.try_clone().map_err(|e| {
+        Error::from_reason(format!(
+            "Failed to clone file handle for {}: {e}",
+            path_label.display()
+        ))
+    })?;
+    cloned
+        .seek(SeekFrom::Start(0))
+        .map_err(|e| Error::from_reason(format!("Failed to seek {}: {e}", path_label.display())))?;
 
     if verbose {
-        eprintln!("Loading PyTorch checkpoint from {}...", path.display());
+        eprintln!(
+            "Loading PyTorch checkpoint from {}...",
+            path_label.display()
+        );
     }
 
-    // PyTorch checkpoints are ZIP archives
-    let cursor = std::io::Cursor::new(&file_data);
-    let mut archive = zip::ZipArchive::new(cursor)
+    // PyTorch checkpoints are ZIP archives; wrap File in a 4 MiB BufReader so
+    // entries stream lazily from disk without tiny 8 KiB read syscalls or
+    // loading the full archive into RAM.
+    let reader = BufReader::with_capacity(4 << 20, cloned);
+    let mut archive = zip::ZipArchive::new(reader)
         .map_err(|e| Error::from_reason(format!("Not a valid ZIP/PyTorch file: {e}")))?;
 
     // Find the pickle file inside the archive
     let pickle_name = find_pickle_entry(&archive)?;
 
-    // Read the pickle data
+    // Build storage entry lookup once so each tensor resolves in O(1).
+    let storage_index = StorageIndex::new(&archive, &pickle_name);
+
+    // Read only the pickle metadata stream
     let pickle_data = {
         let mut entry = archive.by_name(&pickle_name).map_err(|e| {
             Error::from_reason(format!("Failed to read pickle entry '{pickle_name}': {e}"))
         })?;
-        let mut buf = Vec::new();
+        let cap = usize::try_from(entry.size())
+            .unwrap_or(0)
+            .min(64 * 1024 * 1024);
+        let mut buf = Vec::with_capacity(cap);
         entry
             .read_to_end(&mut buf)
             .map_err(|e| Error::from_reason(format!("Failed to read pickle data: {e}")))?;
@@ -395,20 +502,28 @@ fn load_pytorch_checkpoint(path: &Path, verbose: bool) -> Result<HashMap<String,
     // Parse pickle to get the state dict structure
     let root = unpickle(&pickle_data)?;
 
-    // The root might be a dict directly (state_dict) or a checkpoint dict
-    // with "model_state" / "state_dict" keys
+    // The root might be a dict / OrderedDict directly (state_dict) or a wrapped
+    // checkpoint dict with "state_dict" / "model_state" / "model" / "generator" / "weights".
     let state_dict = extract_state_dict(&root)?;
 
-    // Build storage map: storage_key -> (dtype, raw_data)
-    // We lazily read storage data from the ZIP as needed
     let mut tensors = HashMap::new();
+    let mut strided_budget = StridedMaterializeBudget {
+        max_tensor_bytes: max_strided_tensor_bytes,
+        max_total_bytes: max_total_strided_bytes,
+        cumulative_bytes: 0,
+    };
 
     for (key_val, val) in state_dict {
-        let key = key_val.as_string().ok_or_else(|| {
-            Error::from_reason("PyTorch state_dict: key is not a string".to_string())
-        })?;
+        let Some(key) = key_val.as_string() else {
+            if matches!(classify_pytorch_value(val), PyTorchEntryKind::Metadata) {
+                continue;
+            }
+            return Err(Error::from_reason(
+                "PyTorch state_dict: key is not a string".to_string(),
+            ));
+        };
 
-        // Skip non-tensor entries (e.g., _metadata dict added by PyTorch)
+        // Skip internal PyTorch metadata keys and batch-norm step counters
         if key.starts_with('_') || key.ends_with(".num_batches_tracked") {
             if verbose {
                 eprintln!("  {key}  [skipped]");
@@ -416,7 +531,30 @@ fn load_pytorch_checkpoint(path: &Path, verbose: bool) -> Result<HashMap<String,
             continue;
         }
 
-        let array = pytorch_value_to_mxarray(val, key, &mut archive)?;
+        // Skip non-tensor metadata values (None, Int, Float, Bool, String, Dict, etc.)
+        if matches!(classify_pytorch_value(val), PyTorchEntryKind::Metadata) {
+            if verbose {
+                eprintln!("  {key}  [skipped non-tensor]");
+            }
+            continue;
+        }
+
+        // Apply caller key filter BEFORE reading storage bytes from the ZIP
+        if !filter(key) {
+            if verbose {
+                eprintln!("  {key}  [filtered]");
+            }
+            continue;
+        }
+
+        let array = pytorch_value_to_mxarray(
+            val,
+            key,
+            &mut archive,
+            &storage_index,
+            0,
+            &mut strided_budget,
+        )?;
 
         if verbose {
             let shape = array.shape()?;
@@ -429,12 +567,103 @@ fn load_pytorch_checkpoint(path: &Path, verbose: bool) -> Result<HashMap<String,
     Ok(tensors)
 }
 
+enum PyTorchEntryKind {
+    Tensor,
+    Metadata,
+}
+
+fn classify_pytorch_value(val: &PickleValue) -> PyTorchEntryKind {
+    match val {
+        PickleValue::None
+        | PickleValue::Bool(_)
+        | PickleValue::Int(_)
+        | PickleValue::Float(_)
+        | PickleValue::Bytes(_)
+        | PickleValue::String(_)
+        | PickleValue::List(_)
+        | PickleValue::Tuple(_)
+        | PickleValue::Dict(_)
+        | PickleValue::Global { .. } => PyTorchEntryKind::Metadata,
+        PickleValue::Object { module, name, .. } => {
+            if matches!(
+                name.as_str(),
+                "_rebuild_tensor"
+                    | "_rebuild_tensor_v2"
+                    | "_rebuild_tensor_v3"
+                    | "_rebuild_parameter"
+                    | "_rebuild_parameter_with_state"
+                    | "_rebuild_from_type_v2"
+                    | "ndarray"
+            ) || module.contains("numpy")
+                || name.contains("reconstruct")
+                || (module.starts_with("torch") && name.starts_with("_rebuild_"))
+            {
+                PyTorchEntryKind::Tensor
+            } else {
+                PyTorchEntryKind::Metadata
+            }
+        }
+    }
+}
+
+/// Fast lookup table from PyTorch storage key to ZIP archive entry name.
+struct StorageIndex {
+    /// Preferred prefix derived from `data.pkl` path (e.g. `"modded_dac.../data/"`).
+    data_prefix: String,
+    /// Map of storage key -> full entry path for entries under `.../data/<key>` or `data/<key>`.
+    by_data_key: HashMap<String, String>,
+    /// Fallback map of basename -> full entry path for non-standard layouts.
+    by_basename: HashMap<String, String>,
+}
+
+impl StorageIndex {
+    fn new<R: IoRead + std::io::Seek>(archive: &zip::ZipArchive<R>, pickle_name: &str) -> Self {
+        let data_prefix = match pickle_name.rfind('/') {
+            Some(pos) => format!("{}data/", &pickle_name[..=pos]),
+            None => "data/".to_string(),
+        };
+
+        let mut by_data_key = HashMap::new();
+        let mut by_basename = HashMap::new();
+
+        for name in archive.file_names().filter_map(std::result::Result::ok) {
+            let owned = name.into_owned();
+            if let Some(idx) = owned.rfind("/data/") {
+                let key = &owned[idx + "/data/".len()..];
+                if !key.is_empty() && !key.contains('/') {
+                    by_data_key.insert(key.to_string(), owned.clone());
+                }
+            } else if let Some(key) = owned.strip_prefix("data/")
+                && !key.is_empty()
+                && !key.contains('/')
+            {
+                by_data_key.insert(key.to_string(), owned.clone());
+            }
+
+            if let Some(pos) = owned.rfind('/') {
+                let base = &owned[pos + 1..];
+                if !base.is_empty() {
+                    by_basename.entry(base.to_string()).or_insert(owned);
+                }
+            } else if !owned.is_empty() {
+                by_basename.entry(owned.clone()).or_insert(owned);
+            }
+        }
+
+        Self {
+            data_prefix,
+            by_data_key,
+            by_basename,
+        }
+    }
+}
+
 /// Find the pickle entry in a PyTorch ZIP archive.
 fn find_pickle_entry<R: IoRead + std::io::Seek>(archive: &zip::ZipArchive<R>) -> Result<String> {
     // Try common paths. zip v9 yields ZipResult per name; PyTorch writes
     // ASCII entry names, so undecodable names can never match our suffixes.
     for name in archive.file_names().filter_map(std::result::Result::ok) {
-        if name.ends_with("data.pkl") || name.ends_with("/data.pkl") {
+        if name == "data.pkl" || name.ends_with("/data.pkl") {
             return Ok(name.into_owned());
         }
     }
@@ -449,42 +678,78 @@ fn find_pickle_entry<R: IoRead + std::io::Seek>(archive: &zip::ZipArchive<R>) ->
     ))
 }
 
-/// Extract the state dict from a PyTorch checkpoint.
-/// Handles both raw state dicts and wrapped checkpoints.
-fn extract_state_dict(root: &PickleValue) -> Result<&[(PickleValue, PickleValue)]> {
-    // If root is a dict, check if it has model_state/state_dict keys
-    if let Some(dict) = root.as_dict() {
-        for (k, v) in dict {
-            if let Some(key) = k.as_string()
-                && (key == "model_state" || key == "state_dict")
-                && let Some(inner) = v.as_dict()
-            {
-                return Ok(inner);
-            }
-        }
-        // Otherwise the root dict IS the state dict
-        return Ok(dict);
+/// Extract `(key, value)` entries from a `Dict` or `OrderedDict` `PickleValue`.
+fn extract_dict_entries(val: &PickleValue) -> Option<Vec<(&PickleValue, &PickleValue)>> {
+    if let Some(dict) = val.as_dict() {
+        return Some(dict.iter().map(|(k, v)| (k, v)).collect());
     }
 
-    // Handle OrderedDict (collections.OrderedDict)
-    if let Some((module, name, args, _state)) = root.as_object()
-        && module == "collections"
+    if let Some((module, name, args, _state)) = val.as_object()
+        && (module == "collections" || module == "_collections" || module == "typing")
         && name == "OrderedDict"
     {
-        // OrderedDict is constructed from a list of (key, value) tuples
-        // or from a dict. Check args.
-        if let Some(first_arg) = args.first()
-            && let Some(dict) = first_arg.as_dict()
-        {
-            return Ok(dict);
+        let Some(first_arg) = args.first() else {
+            return Some(Vec::new());
+        };
+        if let Some(dict) = first_arg.as_dict() {
+            return Some(dict.iter().map(|(k, v)| (k, v)).collect());
         }
-        // Empty OrderedDict
-        return Ok(&[]);
+        if let Some(items) = first_arg.as_list().or_else(|| first_arg.as_tuple()) {
+            let mut entries = Vec::with_capacity(items.len());
+            for item in items {
+                let pair = item.as_tuple().or_else(|| item.as_list())?;
+                if pair.len() != 2 {
+                    return None;
+                }
+                entries.push((&pair[0], &pair[1]));
+            }
+            return Some(entries);
+        }
+        return None;
     }
 
-    Err(Error::from_reason(
-        "Could not extract state dict from PyTorch checkpoint".to_string(),
-    ))
+    None
+}
+
+/// Extract the state dict from a PyTorch checkpoint.
+/// Handles raw state dicts, `OrderedDict` (populated via SETITEM/SETITEMS or
+/// constructed from a list of `(key, value)` 2-tuples), and wrapped checkpoints
+/// under `"state_dict"`, `"model_state"`, `"model"`, `"generator"`, or `"weights"`.
+fn extract_state_dict(root: &PickleValue) -> Result<Vec<(&PickleValue, &PickleValue)>> {
+    const WRAPPER_KEYS: &[&str] = &["state_dict", "model_state", "model", "generator", "weights"];
+    const MAX_UNWRAP_DEPTH: usize = 3;
+
+    let mut current = extract_dict_entries(root).ok_or_else(|| {
+        Error::from_reason("Could not extract state dict from PyTorch checkpoint".to_string())
+    })?;
+
+    for _ in 0..MAX_UNWRAP_DEPTH {
+        let mut unwrapped: Option<Vec<(&PickleValue, &PickleValue)>> = None;
+        let mut empty_fallback: Option<Vec<(&PickleValue, &PickleValue)>> = None;
+
+        for &wrapper_key in WRAPPER_KEYS {
+            if let Some((_, v)) = current
+                .iter()
+                .find(|(k, _)| k.as_string() == Some(wrapper_key))
+                && let Some(inner) = extract_dict_entries(v)
+            {
+                if !inner.is_empty() {
+                    unwrapped = Some(inner);
+                    break;
+                } else if empty_fallback.is_none() {
+                    empty_fallback = Some(inner);
+                }
+            }
+        }
+
+        if let Some(inner) = unwrapped.or(empty_fallback) {
+            current = inner;
+        } else {
+            break;
+        }
+    }
+
+    Ok(current)
 }
 
 // ===========================================================================
@@ -541,63 +806,373 @@ fn numpy_value_to_mxarray(val: &PickleValue, name: &str) -> Result<MxArray> {
 
 /// Convert a PyTorch tensor pickle value to MxArray.
 ///
-/// PyTorch tensors use: torch._utils._rebuild_tensor_v2(storage, offset, shape, stride, requires_grad, backward_hooks)
-/// The storage references a data file in the ZIP archive.
+/// Supports:
+/// - `torch._utils._rebuild_tensor_v2(storage, offset, shape, stride, requires_grad, hooks)`
+/// - `torch._utils._rebuild_tensor_v3(storage, offset, shape, stride, requires_grad, hooks, dtype, metadata?)`
+/// - `torch._utils._rebuild_tensor(storage, offset, shape, stride)`
+/// - `torch._utils._rebuild_parameter(tensor, ...)` / `_rebuild_parameter_with_state(tensor, ...)`
+/// - `torch._tensor._rebuild_from_type_v2(func, new_type, args, state)`
+/// - Inline numpy ndarrays as fallback
 fn pytorch_value_to_mxarray<R: IoRead + std::io::Seek>(
     val: &PickleValue,
     name: &str,
     archive: &mut zip::ZipArchive<R>,
+    storage_index: &StorageIndex,
+    depth: usize,
+    strided_budget: &mut StridedMaterializeBudget,
 ) -> Result<MxArray> {
-    let (_module, func, args, _state) = val.as_object().ok_or_else(|| {
+    const MAX_REBUILD_DEPTH: usize = 8;
+    if depth > MAX_REBUILD_DEPTH {
+        return Err(Error::from_reason(format!(
+            "Tensor '{name}': exceeded max PyTorch rebuild nesting depth ({MAX_REBUILD_DEPTH})"
+        )));
+    }
+
+    let (module, func, args, _state) = val.as_object().ok_or_else(|| {
         Error::from_reason(format!(
             "Tensor '{name}': expected torch object, got {:?}",
             std::mem::discriminant(val)
         ))
     })?;
 
-    if func == "_rebuild_tensor_v2" {
-        // args: [storage, storage_offset, size, stride, requires_grad, backward_hooks]
+    if func == "_rebuild_parameter" || func == "_rebuild_parameter_with_state" {
+        let inner = args.first().ok_or_else(|| {
+            Error::from_reason(format!("Tensor '{name}': {func} has no data argument"))
+        })?;
+        return pytorch_value_to_mxarray(
+            inner,
+            name,
+            archive,
+            storage_index,
+            depth + 1,
+            strided_budget,
+        );
+    }
+
+    if func == "_rebuild_from_type_v2" {
+        // _rebuild_from_type_v2(func, new_type, args, state)
+        if args.len() < 3 {
+            return Err(Error::from_reason(format!(
+                "Tensor '{name}': _rebuild_from_type_v2 has {} args, expected >= 3",
+                args.len()
+            )));
+        }
+        let (inner_module, inner_func) = match &args[0] {
+            PickleValue::Global { module, name } => (module.clone(), name.clone()),
+            _ => {
+                return Err(Error::from_reason(format!(
+                    "Tensor '{name}': _rebuild_from_type_v2 arg 0 is not a global callable"
+                )));
+            }
+        };
+        let inner_args = match &args[2] {
+            PickleValue::Tuple(t) => t.clone(),
+            other => vec![other.clone()],
+        };
+        let synthetic = PickleValue::Object {
+            module: inner_module,
+            name: inner_func,
+            args: inner_args,
+            state: args.get(3).cloned().map(Box::new),
+        };
+        return pytorch_value_to_mxarray(
+            &synthetic,
+            name,
+            archive,
+            storage_index,
+            depth + 1,
+            strided_budget,
+        );
+    }
+
+    if func == "_rebuild_tensor_v2" || func == "_rebuild_tensor_v3" || func == "_rebuild_tensor" {
+        // _rebuild_tensor(storage, storage_offset, size, stride)
+        // _rebuild_tensor_v2(storage, storage_offset, size, stride, requires_grad, backward_hooks)
+        // _rebuild_tensor_v3(storage, storage_offset, size, stride, requires_grad, backward_hooks, dtype, metadata?)
         if args.len() < 4 {
             return Err(Error::from_reason(format!(
-                "Tensor '{name}': _rebuild_tensor_v2 has {} args, expected >= 4",
+                "Tensor '{name}': {func} has {} args, expected >= 4",
                 args.len()
             )));
         }
 
         let storage = &args[0];
-        let storage_offset = args[1].as_int().unwrap_or(0) as usize;
-        let shape = extract_shape(&args[2], name)?;
+        let storage_offset_i64 = args[1].as_int().ok_or_else(|| {
+            Error::from_reason(format!("Tensor '{name}': storage_offset is not an int"))
+        })?;
+        let storage_offset = usize::try_from(storage_offset_i64).map_err(|_| {
+            Error::from_reason(format!(
+                "Tensor '{name}': negative storage_offset {storage_offset_i64}"
+            ))
+        })?;
+        let shape = extract_i64_seq(&args[2], name, "shape")?;
+        let strides = extract_i64_seq(&args[3], name, "stride")?;
 
-        // Storage is a reconstructed object:
-        //   torch._utils._rebuild_storage(StorageClass, storage_key, location, num_elements)
-        // or just the storage object itself
-        let (dtype_str, storage_key) = extract_storage_info(storage, name)?;
-
-        // Read raw data from ZIP archive
-        let data = read_storage_data(archive, &storage_key)?;
-
-        let elem_size = numpy_dtype_size(&dtype_str);
-        let num_elements: usize = shape.iter().map(|&d| d as usize).product();
-        let byte_offset = storage_offset * elem_size;
-        let byte_len = num_elements * elem_size;
-
-        if byte_offset + byte_len > data.len() {
+        if strides.len() != shape.len() {
             return Err(Error::from_reason(format!(
-                "Tensor '{name}': data slice out of bounds (offset={byte_offset}, len={byte_len}, total={})",
-                data.len()
+                "Tensor '{name}': stride length ({}) does not match shape length ({})",
+                strides.len(),
+                shape.len()
             )));
         }
 
-        let slice = &data[byte_offset..byte_offset + byte_len];
-        bytes_to_mxarray(slice, &shape, &dtype_str, name)
-    } else {
-        // Try as numpy array (some checkpoints contain numpy arrays directly)
+        let mut num_elements: usize = 1;
+        for (axis, &d) in shape.iter().enumerate() {
+            if d < 0 {
+                return Err(Error::from_reason(format!(
+                    "Tensor '{name}': negative dimension {d} at axis {axis}"
+                )));
+            }
+            num_elements = num_elements.checked_mul(d as usize).ok_or_else(|| {
+                Error::from_reason(format!("Tensor '{name}': shape {shape:?} overflows usize"))
+            })?;
+        }
+
+        let (storage_dtype, storage_key) = extract_storage_info(storage, name)?;
+
+        // `_rebuild_tensor_v3` carries an explicit `dtype` at args[6] (for UntypedStorage).
+        let explicit_dtype = if func == "_rebuild_tensor_v3" {
+            args.get(6).and_then(extract_torch_dtype)
+        } else {
+            None
+        };
+        let dtype_str = explicit_dtype.or(storage_dtype).ok_or_else(|| {
+            Error::from_reason(format!(
+                "Tensor '{name}': unsupported or unknown PyTorch dtype in {func}"
+            ))
+        })?;
+
+        if num_elements == 0 {
+            return bytes_to_mxarray(&[], &shape, dtype_str, name);
+        }
+
+        // Read raw data from ZIP archive
+        let data = read_storage_data(archive, &storage_key, storage_index)?;
+
+        let elem_size = numpy_dtype_size(dtype_str);
+        let byte_len = num_elements.checked_mul(elem_size).ok_or_else(|| {
+            Error::from_reason(format!("Tensor '{name}': byte length overflows usize"))
+        })?;
+
+        if is_row_contiguous(&shape, &strides) {
+            let byte_offset = storage_offset.checked_mul(elem_size).ok_or_else(|| {
+                Error::from_reason(format!("Tensor '{name}': storage_offset overflows usize"))
+            })?;
+            let end = byte_offset.checked_add(byte_len).ok_or_else(|| {
+                Error::from_reason(format!("Tensor '{name}': byte range overflows usize"))
+            })?;
+            if end > data.len() {
+                return Err(Error::from_reason(format!(
+                    "Tensor '{name}': data slice out of bounds (offset={byte_offset}, len={byte_len}, total={})",
+                    data.len()
+                )));
+            }
+            bytes_to_mxarray(&data[byte_offset..end], &shape, dtype_str, name)
+        } else {
+            let gathered = gather_strided_bytes(
+                &data,
+                storage_offset,
+                &shape,
+                &strides,
+                elem_size,
+                name,
+                strided_budget,
+            )?;
+            bytes_to_mxarray(&gathered, &shape, dtype_str, name)
+        }
+    } else if module.contains("numpy") || func.contains("reconstruct") || func == "ndarray" {
+        // Inline numpy array (some checkpoints contain numpy arrays directly)
         numpy_value_to_mxarray(val, name)
+    } else {
+        Err(Error::from_reason(format!(
+            "Tensor '{name}': unsupported PyTorch object {module}.{func}"
+        )))
     }
 }
 
-/// Extract storage info (dtype_str, storage_key) from a PyTorch storage object.
-fn extract_storage_info(storage: &PickleValue, name: &str) -> Result<(String, String)> {
+/// Check whether `(shape, strides)` is row-major (C) contiguous.
+/// Matches PyTorch's rule: dimensions of size 1 may have any stride.
+fn is_row_contiguous(shape: &[i64], strides: &[i64]) -> bool {
+    let mut expected: i64 = 1;
+    for (&dim, &stride) in shape.iter().rev().zip(strides.iter().rev()) {
+        if dim == 0 {
+            return true;
+        }
+        if dim > 1 {
+            if stride != expected {
+                return false;
+            }
+            match expected.checked_mul(dim) {
+                Some(next) => expected = next,
+                None => return false,
+            }
+        }
+    }
+    true
+}
+
+/// Materialize a non-contiguous (transposed, sliced, or broadcasted) strided view
+/// into tightly-packed row-major bytes, enforcing per-tensor and cumulative byte budgets.
+fn gather_strided_bytes(
+    data: &[u8],
+    storage_offset: usize,
+    shape: &[i64],
+    strides: &[i64],
+    elem_size: usize,
+    name: &str,
+    strided_budget: &mut StridedMaterializeBudget,
+) -> Result<Vec<u8>> {
+    let ndim = shape.len();
+    if ndim != strides.len() {
+        return Err(Error::from_reason(format!(
+            "Tensor '{name}': stride length ({}) does not match shape length ({ndim})",
+            strides.len()
+        )));
+    }
+    if ndim > MAX_STRIDED_NDIM {
+        return Err(Error::from_reason(format!(
+            "Tensor '{name}': strided tensor rank {ndim} exceeds maximum supported rank ({MAX_STRIDED_NDIM})"
+        )));
+    }
+    if elem_size == 0 {
+        return Err(Error::from_reason(format!(
+            "Tensor '{name}': invalid zero element size"
+        )));
+    }
+
+    let mut dims = Vec::with_capacity(ndim);
+    let mut eff_strides = Vec::with_capacity(ndim);
+    let mut num_elements: usize = 1;
+    let mut max_elem = storage_offset;
+
+    for (axis, (&dim_i64, &stride_i64)) in shape.iter().zip(strides.iter()).enumerate() {
+        let dim = usize::try_from(dim_i64).map_err(|_| {
+            Error::from_reason(format!(
+                "Tensor '{name}': negative dimension {dim_i64} at axis {axis}"
+            ))
+        })?;
+        num_elements = num_elements.checked_mul(dim).ok_or_else(|| {
+            Error::from_reason(format!("Tensor '{name}': shape {shape:?} overflows usize"))
+        })?;
+        dims.push(dim);
+
+        if dim <= 1 {
+            // Size-1 axes never advance beyond index 0; ignore their stride.
+            eff_strides.push(0usize);
+        } else {
+            let stride = usize::try_from(stride_i64).map_err(|_| {
+                Error::from_reason(format!(
+                    "Tensor '{name}': negative stride {stride_i64} on axis {axis} is not supported"
+                ))
+            })?;
+            let span = (dim - 1).checked_mul(stride).ok_or_else(|| {
+                Error::from_reason(format!(
+                    "Tensor '{name}': stride span overflows usize on axis {axis}"
+                ))
+            })?;
+            max_elem = max_elem.checked_add(span).ok_or_else(|| {
+                Error::from_reason(format!(
+                    "Tensor '{name}': strided element index overflows usize"
+                ))
+            })?;
+            eff_strides.push(stride);
+        }
+    }
+
+    if num_elements == 0 {
+        return Ok(Vec::new());
+    }
+
+    let max_byte_end = max_elem
+        .checked_add(1)
+        .and_then(|n| n.checked_mul(elem_size))
+        .ok_or_else(|| {
+            Error::from_reason(format!("Tensor '{name}': byte bound overflows usize"))
+        })?;
+    if max_byte_end > data.len() {
+        return Err(Error::from_reason(format!(
+            "Tensor '{name}': strided view out of bounds (max_byte_end={max_byte_end}, total={})",
+            data.len()
+        )));
+    }
+
+    let out_bytes = num_elements.checked_mul(elem_size).ok_or_else(|| {
+        Error::from_reason(format!(
+            "Tensor '{name}': output byte length overflows usize"
+        ))
+    })?;
+    if out_bytes > strided_budget.max_tensor_bytes {
+        return Err(Error::from_reason(format!(
+            "Tensor '{name}': materialized strided view size ({out_bytes} bytes) exceeds per-tensor limit ({} bytes)",
+            strided_budget.max_tensor_bytes
+        )));
+    }
+    let next_cumulative = strided_budget
+        .cumulative_bytes
+        .checked_add(out_bytes)
+        .filter(|&total| total <= strided_budget.max_total_bytes)
+        .ok_or_else(|| {
+            Error::from_reason(format!(
+                "Tensor '{name}': cumulative materialized strided view size exceeds checkpoint limit ({} bytes)",
+                strided_budget.max_total_bytes
+            ))
+        })?;
+
+    let mut out = Vec::new();
+    out.try_reserve_exact(out_bytes).map_err(|e| {
+        Error::from_reason(format!(
+            "Tensor '{name}': failed to allocate {out_bytes} bytes for strided view: {e}"
+        ))
+    })?;
+    out.resize(out_bytes, 0u8);
+    strided_budget.cumulative_bytes = next_cumulative;
+
+    let mut coords = vec![0usize; ndim];
+    let mut src_elem = storage_offset;
+
+    for dst_idx in 0..num_elements {
+        let src_byte = src_elem * elem_size;
+        let dst_byte = dst_idx * elem_size;
+        out[dst_byte..dst_byte + elem_size].copy_from_slice(&data[src_byte..src_byte + elem_size]);
+
+        for axis in (0..ndim).rev() {
+            let dim = dims[axis];
+            coords[axis] += 1;
+            if coords[axis] < dim {
+                src_elem += eff_strides[axis];
+                break;
+            }
+            src_elem -= (dim - 1) * eff_strides[axis];
+            coords[axis] = 0;
+        }
+    }
+
+    Ok(out)
+}
+
+/// Extract a dtype string from a PyTorch Global/Object/String (e.g. `torch.bfloat16` or `FloatStorage`).
+fn extract_torch_dtype(val: &PickleValue) -> Option<&'static str> {
+    match val {
+        PickleValue::Global { name, .. } | PickleValue::Object { name, .. } => {
+            storage_class_to_dtype(name)
+        }
+        PickleValue::String(s) => storage_class_to_dtype(s),
+        _ => None,
+    }
+}
+
+fn is_device_location(s: &str) -> bool {
+    matches!(s, "cpu" | "cuda" | "mps" | "meta" | "xpu")
+        || s.starts_with("cuda:")
+        || s.starts_with("mps:")
+        || s.starts_with("xpu:")
+}
+
+/// Extract storage info `(dtype_opt, storage_key)` from a PyTorch storage object.
+fn extract_storage_info(
+    storage: &PickleValue,
+    name: &str,
+) -> Result<(Option<&'static str>, String)> {
     match storage {
         PickleValue::Object {
             module: _,
@@ -605,58 +1180,63 @@ fn extract_storage_info(storage: &PickleValue, name: &str) -> Result<(String, St
             args,
             ..
         } => {
-            // _rebuild_storage or _rebuild_tensor_v2's storage arg
-            // Common patterns:
-            //   torch._utils._rebuild_storage(StorageClass, key, location, num_elements)
-            //   or the storage class itself as args[0]
+            // Standard BINPERSID format:
+            //   ('storage', StorageClass, key, location, num_elements)
+            if args.first().and_then(PickleValue::as_string) == Some("storage") && args.len() >= 3 {
+                let dtype_opt = extract_torch_dtype(&args[1]);
+                let storage_key = args[2].as_string().ok_or_else(|| {
+                    Error::from_reason(format!(
+                        "Tensor '{name}': PyTorch storage key is not a string"
+                    ))
+                })?;
+                return Ok((dtype_opt, storage_key.to_string()));
+            }
 
-            // Try to find the storage class to determine dtype
-            let mut dtype_str = "f32".to_string();
-            let mut storage_key = "0".to_string();
+            // Fallback patterns:
+            //   torch._utils._rebuild_storage(StorageClass, key, location, num_elements)
+            //   StorageClass(key, ...)
+            //   persistent_load(key)
+            let mut dtype_opt = storage_class_to_dtype(func_name);
+            let mut storage_key: Option<String> = None;
 
             for arg in args {
                 match arg {
-                    PickleValue::Global {
-                        module: _,
-                        name: cls_name,
-                    }
+                    PickleValue::Global { name: cls_name, .. }
                     | PickleValue::Object { name: cls_name, .. } => {
                         if let Some(dt) = storage_class_to_dtype(cls_name) {
-                            dtype_str = dt.to_string();
+                            dtype_opt = Some(dt);
                         }
                     }
                     PickleValue::String(s)
-                        // Could be storage_key or location
-                        // Storage keys are typically numeric strings
-                        if s.chars().all(|c| c.is_ascii_digit()) => {
-                            storage_key = s.clone();
-                        }
+                        if storage_key.is_none() && s != "storage" && !is_device_location(s) =>
+                    {
+                        storage_key = Some(s.clone());
+                    }
                     _ => {}
                 }
             }
 
-            // If func_name itself is a storage class
-            if let Some(dt) = storage_class_to_dtype(func_name) {
-                dtype_str = dt.to_string();
-            }
-
-            Ok((dtype_str, storage_key))
+            let key = storage_key.ok_or_else(|| {
+                Error::from_reason(format!("Tensor '{name}': cannot find storage key"))
+            })?;
+            Ok((dtype_opt, key))
         }
-        PickleValue::Tuple(t) if t.len() >= 3 => {
-            // (storage_class, key, location, num_elements) tuple
-            let mut dtype_str = "f32".to_string();
-            let mut storage_key = "0".to_string();
-
-            if let Some(cls) = t[0].as_string()
-                && let Some(dt) = storage_class_to_dtype(cls)
-            {
-                dtype_str = dt.to_string();
+        PickleValue::Tuple(t) if t.len() >= 2 => {
+            // Either ('storage', StorageClass, key, location, numel)
+            // or (StorageClass, key, location, numel)
+            if t.first().and_then(PickleValue::as_string) == Some("storage") && t.len() >= 3 {
+                let dtype_opt = extract_torch_dtype(&t[1]);
+                let key = t[2].as_string().ok_or_else(|| {
+                    Error::from_reason(format!("Tensor '{name}': storage tuple key is not string"))
+                })?;
+                Ok((dtype_opt, key.to_string()))
+            } else {
+                let dtype_opt = extract_torch_dtype(&t[0]);
+                let key = t[1].as_string().ok_or_else(|| {
+                    Error::from_reason(format!("Tensor '{name}': storage tuple key is not string"))
+                })?;
+                Ok((dtype_opt, key.to_string()))
             }
-            if let Some(key) = t[1].as_string() {
-                storage_key = key.to_string();
-            }
-
-            Ok((dtype_str, storage_key))
         }
         _ => Err(Error::from_reason(format!(
             "Tensor '{name}': cannot extract storage info"
@@ -664,67 +1244,79 @@ fn extract_storage_info(storage: &PickleValue, name: &str) -> Result<(String, St
     }
 }
 
-/// Map PyTorch storage class names to dtype strings
+/// Map PyTorch storage class names and `torch.<dtype>` names to internal dtype strings.
 fn storage_class_to_dtype(class_name: &str) -> Option<&'static str> {
     match class_name {
-        "FloatStorage" | "float" => Some("f32"),
-        "HalfStorage" | "half" => Some("f16"),
+        "FloatStorage" | "float" | "float32" => Some("f32"),
+        "HalfStorage" | "half" | "float16" => Some("f16"),
         "BFloat16Storage" | "bfloat16" => Some("bf16"),
-        "DoubleStorage" | "double" => Some("f64"),
-        "IntStorage" | "int" => Some("i32"),
-        "LongStorage" | "long" => Some("i64"),
+        "DoubleStorage" | "double" | "float64" => Some("f64"),
+        "IntStorage" | "int" | "int32" => Some("i32"),
+        "LongStorage" | "long" | "int64" => Some("i64"),
+        "ShortStorage" | "short" | "int16" => Some("i16"),
         "ByteStorage" | "byte" | "uint8" => Some("u8"),
-        "CharStorage" | "int8" => Some("i8"),
+        "CharStorage" | "char" | "int8" => Some("i8"),
+        "BoolStorage" | "bool" => Some("bool"),
         _ => None,
     }
 }
 
-/// Read raw storage data from a PyTorch ZIP archive.
+/// Read raw storage data from a PyTorch ZIP archive using the pre-built index.
 fn read_storage_data<R: IoRead + std::io::Seek>(
     archive: &mut zip::ZipArchive<R>,
     storage_key: &str,
+    storage_index: &StorageIndex,
 ) -> Result<Vec<u8>> {
-    // Try common paths for the data file
+    // 1. Direct lookup using prefix derived from `data.pkl` (O(1) for standard PyTorch archives)
+    let primary = format!("{}{storage_key}", storage_index.data_prefix);
+    if let Ok(mut entry) = archive.by_name(&primary) {
+        return read_zip_entry(&mut entry, &primary);
+    }
+
+    // 2. Indexed lookup under any `.../data/<key>` entry
+    if let Some(entry_name) = storage_index.by_data_key.get(storage_key) {
+        let mut entry = archive.by_name(entry_name).map_err(|e| {
+            Error::from_reason(format!("Failed to read storage '{entry_name}': {e}"))
+        })?;
+        return read_zip_entry(&mut entry, entry_name);
+    }
+
+    // 3. Common fallback paths and indexed basename match
     let candidates = [
         format!("archive/data/{storage_key}"),
         format!("data/{storage_key}"),
         storage_key.to_string(),
     ];
-
     for candidate in &candidates {
         if let Ok(mut entry) = archive.by_name(candidate) {
-            let mut buf = Vec::new();
-            entry.read_to_end(&mut buf).map_err(|e| {
-                Error::from_reason(format!("Failed to read storage '{candidate}': {e}"))
-            })?;
-            return Ok(buf);
+            return read_zip_entry(&mut entry, candidate);
         }
     }
 
-    // Try to find by suffix match (skip names that fail to decode — see
-    // find_pickle_entry for why that is safe for PyTorch archives)
-    let names: Vec<String> = archive
-        .file_names()
-        .filter_map(std::result::Result::ok)
-        .map(|s| s.into_owned())
-        .collect();
-    for name in &names {
-        if name.ends_with(&format!("/{storage_key}")) {
-            let mut entry = archive
-                .by_name(name)
-                .map_err(|e| Error::from_reason(format!("Failed to read storage '{name}': {e}")))?;
-            let mut buf = Vec::new();
-            entry
-                .read_to_end(&mut buf)
-                .map_err(|e| Error::from_reason(format!("Failed to read storage data: {e}")))?;
-            return Ok(buf);
-        }
+    if let Some(entry_name) = storage_index.by_basename.get(storage_key) {
+        let mut entry = archive.by_name(entry_name).map_err(|e| {
+            Error::from_reason(format!("Failed to read storage '{entry_name}': {e}"))
+        })?;
+        return read_zip_entry(&mut entry, entry_name);
     }
 
     Err(Error::from_reason(format!(
-        "Storage key '{storage_key}' not found in archive. Available: {:?}",
-        names
+        "Storage key '{storage_key}' not found in PyTorch archive"
     )))
+}
+
+fn read_zip_entry<R: IoRead>(
+    entry: &mut zip::read::ZipFile<'_, R>,
+    label: &str,
+) -> Result<Vec<u8>> {
+    let cap = usize::try_from(entry.size())
+        .unwrap_or(0)
+        .min(64 * 1024 * 1024);
+    let mut buf = Vec::with_capacity(cap);
+    entry
+        .read_to_end(&mut buf)
+        .map_err(|e| Error::from_reason(format!("Failed to read storage '{label}': {e}")))?;
+    Ok(buf)
 }
 
 // ===========================================================================
@@ -732,16 +1324,20 @@ fn read_storage_data<R: IoRead + std::io::Seek>(
 // ===========================================================================
 
 fn extract_shape(val: &PickleValue, name: &str) -> Result<Vec<i64>> {
-    let items = val
-        .as_tuple()
-        .or_else(|| val.as_list())
-        .ok_or_else(|| Error::from_reason(format!("Tensor '{name}': shape is not a tuple/list")))?;
+    extract_i64_seq(val, name, "shape")
+}
+
+fn extract_i64_seq(val: &PickleValue, name: &str, field: &str) -> Result<Vec<i64>> {
+    let items = val.as_tuple().or_else(|| val.as_list()).ok_or_else(|| {
+        Error::from_reason(format!("Tensor '{name}': {field} is not a tuple/list"))
+    })?;
 
     items
         .iter()
         .map(|v| {
-            v.as_int()
-                .ok_or_else(|| Error::from_reason(format!("Tensor '{name}': shape dim is not int")))
+            v.as_int().ok_or_else(|| {
+                Error::from_reason(format!("Tensor '{name}': {field} element is not int"))
+            })
         })
         .collect()
 }
@@ -775,9 +1371,11 @@ fn normalize_numpy_dtype(s: &str) -> String {
         "<f4" | "float32" | "f4" => "f32".to_string(),
         "<f2" | "float16" | "f2" => "f16".to_string(),
         "<f8" | "float64" | "f8" => "f64".to_string(),
+        "<i2" | "int16" | "i2" => "i16".to_string(),
         "<i4" | "int32" | "i4" => "i32".to_string(),
         "<i8" | "int64" | "i8" => "i64".to_string(),
-        "<u1" | "uint8" | "u1" => "u8".to_string(),
+        "<u1" | "|u1" | "uint8" | "u1" => "u8".to_string(),
+        "<i1" | "|i1" | "int8" | "i1" => "i8".to_string(),
         "|b1" | "bool" => "bool".to_string(),
         _ => s.to_string(),
     }
@@ -787,9 +1385,60 @@ fn numpy_dtype_size(dtype: &str) -> usize {
     match dtype {
         "f32" | "i32" => 4,
         "f64" | "i64" => 8,
-        "f16" | "bf16" => 2,
+        "f16" | "bf16" | "i16" => 2,
         "u8" | "i8" | "bool" => 1,
         _ => 4, // default to 4 bytes
+    }
+}
+
+/// Sealed marker for little-endian scalar types with no padding bytes whose
+/// in-memory layout matches raw PyTorch/Paddle little-endian storage bytes.
+#[cfg(target_endian = "little")]
+trait LeBytesPod: Copy {}
+
+#[cfg(target_endian = "little")]
+impl LeBytesPod for f32 {}
+#[cfg(target_endian = "little")]
+impl LeBytesPod for f64 {}
+#[cfg(target_endian = "little")]
+impl LeBytesPod for u16 {}
+#[cfg(target_endian = "little")]
+impl LeBytesPod for i16 {}
+#[cfg(target_endian = "little")]
+impl LeBytesPod for i32 {}
+#[cfg(target_endian = "little")]
+impl LeBytesPod for i64 {}
+
+/// View `data` (whose byte length is already verified to be a multiple of
+/// `size_of::<T>()`) as `&[T]` on little-endian targets: zero-copy when the
+/// pointer satisfies `align_of::<T>()`, otherwise a single bulk copy into an
+/// aligned `Vec<T>`.
+#[cfg(target_endian = "little")]
+fn with_le_slice<T: LeBytesPod, R>(data: &[u8], f: impl FnOnce(&[T]) -> R) -> R {
+    let elem_size = std::mem::size_of::<T>();
+    let count = data.len() / elem_size;
+    if count == 0 {
+        return f(&[]);
+    }
+    if (data.as_ptr() as usize).is_multiple_of(std::mem::align_of::<T>()) {
+        // SAFETY: `data.as_ptr()` is aligned to `align_of::<T>()`, `data` holds
+        // `count * size_of::<T>()` initialized bytes, and `T` is a plain
+        // little-endian numeric scalar with no invalid bit patterns.
+        let slice = unsafe { std::slice::from_raw_parts(data.as_ptr().cast::<T>(), count) };
+        f(slice)
+    } else {
+        let mut aligned = Vec::<T>::with_capacity(count);
+        // SAFETY: `aligned` has capacity `count`, `data` has `count * elem_size`
+        // initialized bytes, and `T` is a plain little-endian numeric scalar.
+        unsafe {
+            std::ptr::copy_nonoverlapping(
+                data.as_ptr(),
+                aligned.as_mut_ptr().cast::<u8>(),
+                count * elem_size,
+            );
+            aligned.set_len(count);
+        }
+        f(&aligned)
     }
 }
 
@@ -797,59 +1446,178 @@ fn numpy_dtype_size(dtype: &str) -> usize {
 fn bytes_to_mxarray(data: &[u8], shape: &[i64], dtype: &str, name: &str) -> Result<MxArray> {
     match dtype {
         "f32" => {
-            let floats: Vec<f32> = data
-                .as_chunks::<4>()
-                .0
-                .iter()
-                .map(|c| f32::from_le_bytes(*c))
-                .collect();
-            MxArray::from_float32(&floats, shape)
+            if !data.len().is_multiple_of(4) {
+                return Err(Error::from_reason(format!(
+                    "Tensor '{name}': f32 byte length {} is not a multiple of 4",
+                    data.len()
+                )));
+            }
+            #[cfg(target_endian = "little")]
+            {
+                with_le_slice::<f32, _>(data, |floats| MxArray::from_float32(floats, shape))
+            }
+            #[cfg(not(target_endian = "little"))]
+            {
+                let floats: Vec<f32> = data
+                    .as_chunks::<4>()
+                    .0
+                    .iter()
+                    .map(|c| f32::from_le_bytes(*c))
+                    .collect();
+                MxArray::from_float32(&floats, shape)
+            }
         }
         "f64" => {
+            if !data.len().is_multiple_of(8) {
+                return Err(Error::from_reason(format!(
+                    "Tensor '{name}': f64 byte length {} is not a multiple of 8",
+                    data.len()
+                )));
+            }
             // Downcast f64 to f32
-            let floats: Vec<f32> = data
-                .as_chunks::<8>()
-                .0
-                .iter()
-                .map(|c| f64::from_le_bytes(*c) as f32)
-                .collect();
-            MxArray::from_float32(&floats, shape)
+            #[cfg(target_endian = "little")]
+            {
+                with_le_slice::<f64, _>(data, |vals| {
+                    let floats: Vec<f32> = vals.iter().map(|&v| v as f32).collect();
+                    MxArray::from_float32(&floats, shape)
+                })
+            }
+            #[cfg(not(target_endian = "little"))]
+            {
+                let floats: Vec<f32> = data
+                    .as_chunks::<8>()
+                    .0
+                    .iter()
+                    .map(|c| f64::from_le_bytes(*c) as f32)
+                    .collect();
+                MxArray::from_float32(&floats, shape)
+            }
         }
         "f16" => {
-            let u16s: Vec<u16> = data
-                .as_chunks::<2>()
-                .0
-                .iter()
-                .map(|c| u16::from_le_bytes(*c))
-                .collect();
-            MxArray::from_float16(&u16s, shape)
+            if !data.len().is_multiple_of(2) {
+                return Err(Error::from_reason(format!(
+                    "Tensor '{name}': f16 byte length {} is not a multiple of 2",
+                    data.len()
+                )));
+            }
+            #[cfg(target_endian = "little")]
+            {
+                with_le_slice::<u16, _>(data, |u16s| MxArray::from_float16(u16s, shape))
+            }
+            #[cfg(not(target_endian = "little"))]
+            {
+                let u16s: Vec<u16> = data
+                    .as_chunks::<2>()
+                    .0
+                    .iter()
+                    .map(|c| u16::from_le_bytes(*c))
+                    .collect();
+                MxArray::from_float16(&u16s, shape)
+            }
         }
         "bf16" => {
-            let u16s: Vec<u16> = data
-                .as_chunks::<2>()
-                .0
-                .iter()
-                .map(|c| u16::from_le_bytes(*c))
-                .collect();
-            MxArray::from_bfloat16(&u16s, shape)
+            if !data.len().is_multiple_of(2) {
+                return Err(Error::from_reason(format!(
+                    "Tensor '{name}': bf16 byte length {} is not a multiple of 2",
+                    data.len()
+                )));
+            }
+            #[cfg(target_endian = "little")]
+            {
+                with_le_slice::<u16, _>(data, |u16s| MxArray::from_bfloat16(u16s, shape))
+            }
+            #[cfg(not(target_endian = "little"))]
+            {
+                let u16s: Vec<u16> = data
+                    .as_chunks::<2>()
+                    .0
+                    .iter()
+                    .map(|c| u16::from_le_bytes(*c))
+                    .collect();
+                MxArray::from_bfloat16(&u16s, shape)
+            }
+        }
+        "i16" => {
+            if !data.len().is_multiple_of(2) {
+                return Err(Error::from_reason(format!(
+                    "Tensor '{name}': i16 byte length {} is not a multiple of 2",
+                    data.len()
+                )));
+            }
+            // MLX core DType has no Int16 variant; widen losslessly to i32.
+            #[cfg(target_endian = "little")]
+            {
+                with_le_slice::<i16, _>(data, |vals| {
+                    let ints: Vec<i32> = vals.iter().map(|&v| v as i32).collect();
+                    MxArray::from_int32(&ints, shape)
+                })
+            }
+            #[cfg(not(target_endian = "little"))]
+            {
+                let ints: Vec<i32> = data
+                    .as_chunks::<2>()
+                    .0
+                    .iter()
+                    .map(|c| i16::from_le_bytes(*c) as i32)
+                    .collect();
+                MxArray::from_int32(&ints, shape)
+            }
         }
         "i32" => {
-            let ints: Vec<i32> = data
-                .as_chunks::<4>()
-                .0
-                .iter()
-                .map(|c| i32::from_le_bytes(*c))
-                .collect();
-            MxArray::from_int32(&ints, shape)
+            if !data.len().is_multiple_of(4) {
+                return Err(Error::from_reason(format!(
+                    "Tensor '{name}': i32 byte length {} is not a multiple of 4",
+                    data.len()
+                )));
+            }
+            #[cfg(target_endian = "little")]
+            {
+                with_le_slice::<i32, _>(data, |ints| MxArray::from_int32(ints, shape))
+            }
+            #[cfg(not(target_endian = "little"))]
+            {
+                let ints: Vec<i32> = data
+                    .as_chunks::<4>()
+                    .0
+                    .iter()
+                    .map(|c| i32::from_le_bytes(*c))
+                    .collect();
+                MxArray::from_int32(&ints, shape)
+            }
         }
         "i64" => {
-            let ints: Vec<i64> = data
-                .as_chunks::<8>()
-                .0
-                .iter()
-                .map(|c| i64::from_le_bytes(*c))
-                .collect();
-            MxArray::from_int64(&ints, shape)
+            if !data.len().is_multiple_of(8) {
+                return Err(Error::from_reason(format!(
+                    "Tensor '{name}': i64 byte length {} is not a multiple of 8",
+                    data.len()
+                )));
+            }
+            #[cfg(target_endian = "little")]
+            {
+                with_le_slice::<i64, _>(data, |ints| MxArray::from_int64(ints, shape))
+            }
+            #[cfg(not(target_endian = "little"))]
+            {
+                let ints: Vec<i64> = data
+                    .as_chunks::<8>()
+                    .0
+                    .iter()
+                    .map(|c| i64::from_le_bytes(*c))
+                    .collect();
+                MxArray::from_int64(&ints, shape)
+            }
+        }
+        "u8" => MxArray::from_uint8(data, shape),
+        "i8" => {
+            // SAFETY: `i8` and `u8` have identical size (1), alignment (1),
+            // and all bit patterns are valid for both types.
+            let ints =
+                unsafe { std::slice::from_raw_parts(data.as_ptr().cast::<i8>(), data.len()) };
+            MxArray::from_int8(ints, shape)
+        }
+        "bool" => {
+            let bools: Vec<bool> = data.iter().map(|&b| b != 0).collect();
+            MxArray::from_bool(&bools, shape)
         }
         _ => Err(Error::from_reason(format!(
             "Tensor '{name}': unsupported dtype '{dtype}'"
@@ -1771,9 +2539,40 @@ fn build_uvdoc_prelu_map() -> Vec<(usize, &'static str)> {
 #[cfg(feature = "test-hooks")]
 #[doc(hidden)]
 pub mod foreign_weights_test_hooks {
+    use std::collections::HashMap;
+    use std::path::Path;
+
     use napi::bindgen_prelude::Result;
 
     use crate::array::MxArray;
+
+    pub fn load_pytorch_checkpoint(path: &Path, verbose: bool) -> Result<HashMap<String, MxArray>> {
+        super::load_pytorch_checkpoint(path, verbose)
+    }
+
+    pub fn load_pytorch_checkpoint_filtered<F: Fn(&str) -> bool>(
+        path: &Path,
+        verbose: bool,
+        filter: F,
+    ) -> Result<HashMap<String, MxArray>> {
+        super::load_pytorch_checkpoint_filtered(path, verbose, filter)
+    }
+
+    pub fn load_pytorch_checkpoint_filtered_with_strided_limits<F: Fn(&str) -> bool>(
+        path: &Path,
+        verbose: bool,
+        filter: F,
+        max_strided_tensor_bytes: usize,
+        max_total_strided_bytes: usize,
+    ) -> Result<HashMap<String, MxArray>> {
+        super::load_pytorch_checkpoint_filtered_with_strided_limits(
+            path,
+            verbose,
+            filter,
+            max_strided_tensor_bytes,
+            max_total_strided_bytes,
+        )
+    }
 
     pub fn normalize_numpy_dtype(s: &str) -> String {
         super::normalize_numpy_dtype(s)

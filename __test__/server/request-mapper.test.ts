@@ -2,6 +2,7 @@ import { describe, expect, it } from 'vite-plus/test';
 
 import {
   mapRequest,
+  MAX_REQUEST_AUDIO,
   reconstructMessagesFromChain,
   stringifyStoredInputMessages,
   validateToolChoice,
@@ -1117,6 +1118,285 @@ describe('mapRequest', () => {
       expect(messages[0].images).toHaveLength(2);
     });
   });
+
+  describe('input_audio content parts', () => {
+    const wavBytes = new Uint8Array([0x52, 0x49, 0x46, 0x46, 0x24, 0x00, 0x00, 0x00, 0x57, 0x41, 0x56, 0x45]);
+    const wavB64 = Buffer.from(wavBytes).toString('base64');
+
+    it('decodes nested { input_audio: { data, format: "wav" } } shape', () => {
+      const { messages } = mapRequest({
+        model: 'test-model',
+        input: [
+          {
+            type: 'message',
+            role: 'user',
+            content: [
+              { type: 'input_text', text: 'Transcribe this.' },
+              { type: 'input_audio', input_audio: { data: wavB64, format: 'wav' } },
+            ],
+          },
+        ],
+      });
+      expect(messages).toHaveLength(1);
+      expect(messages[0].role).toBe('user');
+      expect(messages[0].content).toBe('Transcribe this.');
+      expect(messages[0].audio).toHaveLength(1);
+      expect(messages[0].audio![0]).toBeInstanceOf(Uint8Array);
+      expect(Array.from(messages[0].audio![0])).toEqual(Array.from(wavBytes));
+    });
+
+    it('decodes flat { data, format: "wav" } shape and accepts case-insensitive format or omitted format', () => {
+      const { messages } = mapRequest({
+        model: 'test-model',
+        input: [
+          {
+            type: 'message',
+            role: 'user',
+            content: [
+              { type: 'input_audio', data: wavB64, format: ' WAV ' },
+              { type: 'input_audio', data: wavB64 },
+            ],
+          },
+        ],
+      });
+      expect(messages).toHaveLength(1);
+      expect(messages[0].content).toBe('');
+      expect(messages[0].audio).toHaveLength(2);
+      expect(Array.from(messages[0].audio![0])).toEqual(Array.from(wavBytes));
+      expect(Array.from(messages[0].audio![1])).toEqual(Array.from(wavBytes));
+    });
+
+    it('rejects text or refusal parts after input_audio rather than silently reordering', () => {
+      // `[input_audio, input_text]` cannot be represented in the flat `ChatMessage`
+      // shape without silently moving text before audio.
+      expect(() =>
+        mapRequest({
+          model: 'test-model',
+          input: [
+            {
+              type: 'message',
+              role: 'user',
+              content: [
+                { type: 'input_audio', input_audio: { data: wavB64, format: 'wav' } },
+                { type: 'input_text', text: 'What was said?' },
+              ],
+            },
+          ],
+        }),
+      ).toThrow('text content part after an audio part in the same message');
+
+      // Interleaved `[text1, audio1, text2, audio2]` must also be rejected.
+      expect(() =>
+        mapRequest({
+          model: 'test-model',
+          input: [
+            {
+              type: 'message',
+              role: 'user',
+              content: [
+                { type: 'input_text', text: 'First clip:' },
+                { type: 'input_audio', input_audio: { data: wavB64, format: 'wav' } },
+                { type: 'input_text', text: 'Second clip:' },
+                { type: 'input_audio', data: wavB64, format: 'wav' },
+              ],
+            },
+          ],
+        }),
+      ).toThrow('text content part after an audio part in the same message');
+
+      // Refusal after input_audio must also be rejected.
+      expect(() =>
+        mapRequest({
+          model: 'test-model',
+          input: [
+            {
+              type: 'message',
+              role: 'user',
+              content: [
+                { type: 'input_audio', input_audio: { data: wavB64, format: 'wav' } },
+                { type: 'refusal', refusal: 'Cannot comply.' },
+              ],
+            } as any,
+          ],
+        }),
+      ).toThrow('refusal content part after an audio part in the same message');
+    });
+
+    it('accepts pure audio and [text, audio1, audio2] and round-trips through stored chain', () => {
+      const wavBytes2 = new Uint8Array([0x52, 0x49, 0x46, 0x46, 0x00, 0x00, 0x00, 0x00, 0x57, 0x41, 0x56, 0x45]);
+      const wavB64_2 = Buffer.from(wavBytes2).toString('base64');
+
+      const audioOnly = mapRequest({
+        model: 'test-model',
+        input: [
+          {
+            type: 'message',
+            role: 'user',
+            content: [{ type: 'input_audio', input_audio: { data: wavB64, format: 'wav' } }],
+          },
+        ],
+      });
+      expect(audioOnly.messages).toHaveLength(1);
+      expect(audioOnly.messages[0].content).toBe('');
+      expect(audioOnly.messages[0].audio).toHaveLength(1);
+      expect(Array.from(audioOnly.messages[0].audio![0])).toEqual(Array.from(wavBytes));
+
+      const audioOnlyRoundTrip = reconstructMessagesFromChain([
+        { inputJson: stringifyStoredInputMessages(audioOnly.messages), outputJson: '[]' },
+      ]);
+      expect(audioOnlyRoundTrip).toHaveLength(1);
+      expect(audioOnlyRoundTrip[0].content).toBe('');
+      expect(audioOnlyRoundTrip[0].audio).toHaveLength(1);
+      expect(Array.from(audioOnlyRoundTrip[0].audio![0])).toEqual(Array.from(wavBytes));
+
+      const textThenMultiAudio = mapRequest({
+        model: 'test-model',
+        input: [
+          {
+            type: 'message',
+            role: 'user',
+            content: [
+              { type: 'input_text', text: 'Compare these clips:' },
+              { type: 'input_audio', input_audio: { data: wavB64, format: 'wav' } },
+              { type: 'input_audio', data: wavB64_2, format: 'wav' },
+            ],
+          },
+        ],
+      });
+      expect(textThenMultiAudio.messages).toHaveLength(1);
+      expect(textThenMultiAudio.messages[0].content).toBe('Compare these clips:');
+      expect(textThenMultiAudio.messages[0].audio).toHaveLength(2);
+      expect(Array.from(textThenMultiAudio.messages[0].audio![0])).toEqual(Array.from(wavBytes));
+      expect(Array.from(textThenMultiAudio.messages[0].audio![1])).toEqual(Array.from(wavBytes2));
+
+      const multiRoundTrip = reconstructMessagesFromChain([
+        { inputJson: stringifyStoredInputMessages(textThenMultiAudio.messages), outputJson: '[]' },
+      ]);
+      expect(multiRoundTrip).toHaveLength(1);
+      expect(multiRoundTrip[0].content).toBe('Compare these clips:');
+      expect(multiRoundTrip[0].audio).toHaveLength(2);
+      expect(Array.from(multiRoundTrip[0].audio![0])).toEqual(Array.from(wavBytes));
+      expect(Array.from(multiRoundTrip[0].audio![1])).toEqual(Array.from(wavBytes2));
+    });
+
+    it('rejects input_audio attached to non-user messages', () => {
+      for (const role of ['assistant', 'system', 'developer'] as const) {
+        expect(() =>
+          mapRequest({
+            model: 'test-model',
+            input: [
+              {
+                type: 'message',
+                role,
+                content: [{ type: 'input_audio', input_audio: { data: wavB64, format: 'wav' } }],
+              } as any,
+            ],
+          }),
+        ).toThrow('input_audio content parts are only allowed on user messages');
+      }
+    });
+
+    it('rejects unsupported audio formats, missing data, null input_audio, and invalid base64', () => {
+      for (const format of ['mp3', 'ogg', 'flac']) {
+        expect(() =>
+          mapRequest({
+            model: 'test-model',
+            input: [
+              {
+                type: 'message',
+                role: 'user',
+                content: [{ type: 'input_audio', input_audio: { data: wavB64, format } }],
+              },
+            ],
+          }),
+        ).toThrow('unsupported audio format');
+      }
+
+      expect(() =>
+        mapRequest({
+          model: 'test-model',
+          input: [
+            {
+              type: 'message',
+              role: 'user',
+              content: [{ type: 'input_audio', input_audio: { data: '', format: 'wav' } }],
+            },
+          ],
+        }),
+      ).toThrow('missing base64 data');
+
+      expect(() =>
+        mapRequest({
+          model: 'test-model',
+          input: [
+            {
+              type: 'message',
+              role: 'user',
+              content: [{ type: 'input_audio', input_audio: null as any }],
+            },
+          ],
+        }),
+      ).toThrow('input_audio.input_audio must be an object');
+
+      expect(() =>
+        mapRequest({
+          model: 'test-model',
+          input: [
+            {
+              type: 'message',
+              role: 'user',
+              content: [{ type: 'input_audio', data: '@@@', format: 'wav' }],
+            },
+          ],
+        }),
+      ).toThrow('Could not process audio');
+    });
+
+    it('enforces the MAX_REQUEST_AUDIO cap across priorMessages and req.input', () => {
+      expect(MAX_REQUEST_AUDIO).toBe(16);
+      const prior = [{ role: 'user' as const, content: 'prior', audio: Array.from({ length: 12 }, () => wavBytes) }];
+
+      // 12 prior + 4 new = 16 -> succeeds
+      expect(() =>
+        mapRequest(
+          {
+            model: 'test-model',
+            input: [
+              {
+                type: 'message',
+                role: 'user',
+                content: Array.from({ length: 4 }, () => ({
+                  type: 'input_audio' as const,
+                  input_audio: { data: wavB64, format: 'wav' },
+                })),
+              },
+            ],
+          },
+          prior,
+        ),
+      ).not.toThrow();
+
+      // 12 prior + 5 new = 17 -> rejects
+      expect(() =>
+        mapRequest(
+          {
+            model: 'test-model',
+            input: [
+              {
+                type: 'message',
+                role: 'user',
+                content: Array.from({ length: 5 }, () => ({
+                  type: 'input_audio' as const,
+                  input_audio: { data: wavB64, format: 'wav' },
+                })),
+              },
+            ],
+          },
+          prior,
+        ),
+      ).toThrow('requests support at most 16 audio clips');
+    });
+  });
 });
 
 describe('reconstructMessagesFromChain', () => {
@@ -1486,5 +1766,31 @@ describe('stored-input codec (images round-trip)', () => {
     expect(msg.images).toHaveLength(1);
     expect(msg.images![0]).toBeInstanceOf(Uint8Array);
     expect(Array.from(msg.images![0])).toEqual(bytes);
+  });
+
+  it('round-trips audio Uint8Array clips through stringifyStoredInputMessages and reconstructMessagesFromChain', () => {
+    const clipA = new Uint8Array([0x52, 0x49, 0x46, 0x46, 0x01, 0x02]);
+    const clipB = new Uint8Array([0x57, 0x41, 0x56, 0x45]);
+    const inputJson = stringifyStoredInputMessages([
+      {
+        role: 'user',
+        content: 'listen',
+        audio: [clipA, clipB],
+      },
+    ]);
+    const wire = JSON.parse(inputJson);
+    expect(wire[0].audio).toEqual([
+      { __u8__: Buffer.from(clipA).toString('base64') },
+      { __u8__: Buffer.from(clipB).toString('base64') },
+    ]);
+
+    const [msg] = reconstructMessagesFromChain([{ inputJson, outputJson: '[]' }]);
+    expect(msg.role).toBe('user');
+    expect(msg.content).toBe('listen');
+    expect(msg.audio).toHaveLength(2);
+    expect(msg.audio![0]).toBeInstanceOf(Uint8Array);
+    expect(msg.audio![1]).toBeInstanceOf(Uint8Array);
+    expect(Array.from(msg.audio![0])).toEqual(Array.from(clipA));
+    expect(Array.from(msg.audio![1])).toEqual(Array.from(clipB));
   });
 });

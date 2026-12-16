@@ -41,6 +41,33 @@ mlx::core::array explicit_key(uint64_t seed) {
 // kernel's reduction order, so wider rows take the unfused ops.
 constexpr int kFusedSampleMaxWidth = 4096;
 
+#ifdef __APPLE__
+constexpr int kFusedFishSampleMaxWidth = 4100;
+
+const char* kSampleFishLogitsBody =
+#include "metal/common/sample_fish_logits.metal.inc"
+    ;
+
+mlx::core::fast::CustomKernelFunction& sample_fish_logits_kernel() {
+  static std::mutex mtx;
+  static std::optional<mlx::core::fast::CustomKernelFunction> kernel;
+  std::lock_guard<std::mutex> lock(mtx);
+  if (!kernel.has_value()) {
+    kernel = mlx::core::fast::metal_kernel(
+        "mlx_node_sample_fish_logits",
+        /* input_names  */
+        {"logits", "ras_window", "ras_len", "u_normal", "temperature", "top_p",
+         "top_k", "u_high", "high_temp", "high_top_p", "eos_index"},
+        /* output_names */ {"token"},
+        /* source       */ kSampleFishLogitsBody,
+        /* header       */ "",
+        /* ensure_row_contiguous */ true,
+        /* atomic_outputs        */ false);
+  }
+  return kernel.value();
+}
+#endif
+
 const char* kSampleLogitsBody =
 #include "metal/common/sample_logits.metal.inc"
     ;
@@ -442,6 +469,125 @@ mlx_array* mlx_array_sample_talker_logits(mlx_array* logits_handle,
   } catch (...) {
     return nullptr;
   }
+}
+
+// Single-dispatch Fish S2-Pro sampler with optional inline RAS fallback on
+// Metal (`V <= 4100`). Returns false on non-Metal / contract miss so callers
+// fall back cleanly to the pure-MLX implementation.
+bool mlx_sample_fish_logits(mlx_array* logits_handle,
+                            float u_normal,
+                            float temperature,
+                            float top_p,
+                            int32_t top_k,
+                            mlx_array* ras_window_handle,
+                            bool use_ras,
+                            float u_high,
+                            float high_temp,
+                            float high_top_p,
+                            int32_t eos_index,
+                            mlx_array** out_token) {
+  if (out_token) *out_token = nullptr;
+#ifdef __APPLE__
+  using namespace mlx::core;
+  if (!logits_handle || !out_token) {
+    return false;
+  }
+  try {
+    if (!metal::is_available() || default_device().type != Device::gpu) {
+      return false;
+    }
+    const auto& logits_in = *reinterpret_cast<array*>(logits_handle);
+    int width = 0;
+    if (logits_in.ndim() == 1) {
+      width = logits_in.shape(0);
+    } else if (logits_in.ndim() == 2 && logits_in.shape(0) == 1) {
+      width = logits_in.shape(1);
+    } else {
+      return false;
+    }
+    if (width <= 0 || width > kFusedFishSampleMaxWidth) {
+      return false;
+    }
+    const auto dtype = logits_in.dtype();
+    if (dtype != float32 && dtype != bfloat16 && dtype != float16) {
+      return false;
+    }
+    if (!std::isfinite(temperature) || temperature < 0.0f ||
+        !std::isfinite(u_normal) || u_normal < 0.0f || u_normal >= 1.0f ||
+        std::isnan(top_p)) {
+      return false;
+    }
+    if (use_ras) {
+      if (!std::isfinite(high_temp) || high_temp < 0.0f ||
+          !std::isfinite(u_high) || u_high < 0.0f || u_high >= 1.0f ||
+          std::isnan(high_top_p)) {
+        return false;
+      }
+    }
+
+    const int32_t dummy_win_val = -1;
+    array ras_win(&dummy_win_val, {1}, int32);
+    int32_t ras_len = 0;
+    bool eff_use_ras = false;
+    if (use_ras && ras_window_handle != nullptr) {
+      const auto& rw = *reinterpret_cast<array*>(ras_window_handle);
+      if (!issubdtype(rw.dtype(), integer)) {
+        return false;
+      }
+      const size_t sz = rw.size();
+      if (sz > 16) {
+        return false;
+      }
+      if (sz > 0) {
+        array rw_i32 = (rw.dtype() == int32) ? rw : astype(rw, int32);
+        ras_win = (rw_i32.ndim() == 1)
+            ? std::move(rw_i32)
+            : reshape(rw_i32, {static_cast<ShapeElem>(sz)});
+        ras_len = static_cast<int32_t>(sz);
+        eff_use_ras = true;
+      }
+    }
+
+    array logits_2d = (logits_in.ndim() == 2)
+        ? logits_in
+        : reshape(logits_in, {1, static_cast<ShapeElem>(width)});
+    // N_READS = 8 -> 256 elements per 32-thread simdgroup; V <= 4100 -> TG <= 544 <= 1024.
+    const int threads = 32 * ((width + 255) / 256);
+    auto outs = sample_fish_logits_kernel()(
+        {logits_2d, ras_win, array(ras_len, int32), array(u_normal, float32),
+         array(temperature, float32), array(top_p, float32),
+         array(top_k, int32), array(u_high, float32),
+         array(high_temp, float32), array(high_top_p, float32),
+         array(eos_index, int32)},
+        /* output_shapes */ {Shape{1, 1}},
+        /* output_dtypes */ {int32},
+        /* grid        */ {threads, 1, 1},
+        /* threadgroup */ {threads, 1, 1},
+        /* template_args */ {{"T", dtype}, {"V", width}, {"USE_RAS", eff_use_ras}},
+        /* init_value */ std::nullopt,
+        /* verbose */ false, default_stream(Device::gpu));
+    *out_token = reinterpret_cast<mlx_array*>(new array(std::move(outs[0])));
+    return true;
+  } catch (const std::exception& e) {
+    mlx_trace_native_error("sample_fish_logits", e.what());
+    return false;
+  } catch (...) {
+    return false;
+  }
+#else
+  (void)logits_handle;
+  (void)u_normal;
+  (void)temperature;
+  (void)top_p;
+  (void)top_k;
+  (void)ras_window_handle;
+  (void)use_ras;
+  (void)u_high;
+  (void)high_temp;
+  (void)high_top_p;
+  (void)eos_index;
+  return false;
+#endif
 }
 
 mlx_array* mlx_array_transpose(mlx_array* handle,
@@ -1745,13 +1891,18 @@ mlx_array* mlx_fast_rope_with_freqs(mlx_array* handle,
   return reinterpret_cast<mlx_array*>(new array(std::move(result)));
 }
 
-mlx_array* mlx_fast_scaled_dot_product_attention(mlx_array* queries,
-                                                 mlx_array* keys,
-                                                 mlx_array* values,
-                                                 float scale,
-                                                 const char* mask_mode_str,
-                                                 mlx_array* mask,
-                                                 bool has_mask) {
+mlx_array* mlx_fast_scaled_dot_product_attention_windowed(
+    mlx_array* queries,
+    mlx_array* keys,
+    mlx_array* values,
+    float scale,
+    int32_t window_size,
+    const char* mask_mode_str,
+    mlx_array* mask,
+    bool has_mask) {
+  if (!queries || !keys || !values) {
+    return nullptr;
+  }
   auto q = reinterpret_cast<array*>(queries);
   auto k = reinterpret_cast<array*>(keys);
   auto v = reinterpret_cast<array*>(values);
@@ -1770,21 +1921,32 @@ mlx_array* mlx_fast_scaled_dot_product_attention(mlx_array* queries,
   }
 
   try {
-    if (mask_mode == "causal" && !mask_arr) {
+    if (window_size == -1 && mask_mode == "causal" && !mask_arr) {
       if (auto result = fast::portable_d256_sdpa(*q, *k, *v, scale)) {
         return reinterpret_cast<mlx_array*>(new array(std::move(*result)));
       }
     }
     array result = fast::scaled_dot_product_attention(
-        *q, *k, *v, scale, -1, mask_mode, mask_arr, std::nullopt);
+        *q, *k, *v, scale, window_size, mask_mode, mask_arr, std::nullopt);
     return reinterpret_cast<mlx_array*>(new array(std::move(result)));
   } catch (const std::exception& e) {
-    mlx_trace_native_error("fast_scaled_dot_product_attention", e.what());
+    mlx_trace_native_error("fast_scaled_dot_product_attention_windowed", e.what());
     return nullptr;
   } catch (...) {
-    mlx_trace_native_error("fast_scaled_dot_product_attention", "unknown exception");
+    mlx_trace_native_error("fast_scaled_dot_product_attention_windowed", "unknown exception");
     return nullptr;
   }
+}
+
+mlx_array* mlx_fast_scaled_dot_product_attention(mlx_array* queries,
+                                                 mlx_array* keys,
+                                                 mlx_array* values,
+                                                 float scale,
+                                                 const char* mask_mode_str,
+                                                 mlx_array* mask,
+                                                 bool has_mask) {
+  return mlx_fast_scaled_dot_product_attention_windowed(
+      queries, keys, values, scale, -1, mask_mode_str, mask, has_mask);
 }
 
 mlx_array* mlx_fast_rms_norm(mlx_array* x,

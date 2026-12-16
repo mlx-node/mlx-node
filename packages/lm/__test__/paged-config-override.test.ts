@@ -277,6 +277,7 @@ describe('PagedConfigOverrideManager persist-paged-cache', () => {
         'lfm2_moe',
         'nemotron_h',
         'k2_horizon',
+        'fish_omni',
       ].sort(),
     );
   });
