@@ -112,7 +112,7 @@ export function ModelsView() {
         />
         <StatTile label="On disk" value={disk.value} unit={disk.unit} hint={diskHint} />
         <StatTile label="Used in 30 days" value={usageTile.value} hint={usageTile.hint} />
-        <StatTile label="Loaded now" value={loaded.value} hint={loaded.hint} to="/engine" />
+        <StatTile label="Ready now" value={loaded.value} hint={loaded.hint} to="/engine" />
       </StatGroup>
 
       <LocalModels

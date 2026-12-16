@@ -2846,6 +2846,9 @@ The page is `ui/src/pages/chat.tsx` plus `ui/src/pages/chat/`.
   badge hides under 520 px of composer, and in Work it is drawn whenever the row has room for it (while no folder is
   chosen, with the folder label at its floor), else not at all). The quantization is in the popover's middle list, and
   the pill's title and its name always say it (`Qwen3.8-27B-UD-Q4_K_XL, Thinking: High`), the title the full id. The
+  picker speaks to people who do not know LLMs: a quantization is a "version", a loaded model is "Ready", and a context
+  window is the number of English words that fit (`wordsText`, 0.75 words per token, rounded down). The Engine page keeps
+  the technical words. The
   popover is a cascade: one row per base on the left, the quantizations of the open base in the middle, and Thinking
   effort on the right (see **Thinking**): Model → Quantization → Thinking effort for a base with several
   quantizations, Model → Thinking effort for a base with one (its levels take the middle column), and no Thinking

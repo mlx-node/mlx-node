@@ -136,8 +136,10 @@ The app has the desktop app's design system. The values are copies, so change bo
 - Decode, prefill, other and waiting have the same color on every chart and badge.
 - A speed of nil means that nothing ran. The chart leaves a gap there and never draws a zero.
 - The model sheet has the steps of the desktop's picker: a model, then its build (`ModelSheet`, `HostState.families`). The
-  host marks one build of a recommended model (`recommendedBuild`, from the host's memory) and gives the default model;
-  the phone computes neither.
+  host marks one build of a recommended model (`recommendedBuild`, from the memory of the computer that runs the engine)
+  and gives the default model; the phone computes neither.
+- The model sheet speaks to people who do not know LLMs: "Ready" for a loaded model, "versions" for quantizations, and
+  the context window in words (`Formats.words`, the desktop's `wordsText`).
 - The color of a model comes from the order in which this phone first saw the models. The desktop keeps its own order,
   so the same model can have another color there.
 - Muted text is darker than on the desktop in light mode, to keep 4.5:1 on a gray surface.

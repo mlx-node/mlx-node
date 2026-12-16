@@ -506,7 +506,7 @@ function ModelsOf({ on, engineOn, onLists }: ModelsOfProps): ReactElement {
             loading={modelsLoading || (summary.data === undefined && summary.error === undefined)}
           />
         ) : null}
-        <StatTile label="Loaded now" value={loaded.value} hint={loaded.hint} to="/engine" />
+        <StatTile label="Ready now" value={loaded.value} hint={loaded.hint} to="/engine" />
       </StatGroup>
 
       {on !== undefined && trouble !== undefined ? (

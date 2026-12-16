@@ -54,8 +54,18 @@ type State = ModelBaseOption['state'];
 
 const STATE_RANK: Record<State, number> = { loaded: 0, loading: 1, idle: 2 };
 
+/** How much text fits in `tokens`, in English words, rounded down: "190K words". The phone's `Formats.words`. */
+export function wordsText(tokens: number): string {
+  const words = tokens * 0.75;
+  if (words < 1) return '0 words';
+  const step = 10 ** Math.max(0, Math.floor(Math.log10(words)) - 1);
+  const value = Math.floor(words / step) * step;
+  if (value < 1_000) return `${value} words`;
+  return value < 1_000_000 ? `${value / 1_000}K words` : `${value / 1_000_000}M words`;
+}
+
 function contextText(tokens: number): string {
-  return fill(CHAT.modelContext, { n: Math.round(tokens / 1024) });
+  return fill(CHAT.modelContext, { words: wordsText(tokens) });
 }
 
 /** Smallest on disk first, unknown sizes last, equal sizes by label. */
@@ -147,7 +157,7 @@ export function modelBases(
     const stateVariant = loading ?? loaded;
     const most = contexts.length === 0 ? null : Math.max(...contexts);
     const context =
-      most === null ? [] : [differ ? fill(CHAT.modelContextUpTo, { n: Math.round(most / 1024) }) : contextText(most)];
+      most === null ? [] : [differ ? fill(CHAT.modelContextUpTo, { words: wordsText(most) }) : contextText(most)];
     const facts =
       variants.length === 1
         ? [...context, ...variants[0]!.facts]

@@ -5032,7 +5032,7 @@ describe('Models page — local models and the drawer', () => {
       act(() =>
         api?.emitLive({ type: 'runtime', snapshot: live({ processes: [process({ models: [liveModel(SERVED)] })] }) }),
       );
-      return modelRow().textContent?.includes('Loaded') === true;
+      return modelRow().textContent?.includes('Ready') === true;
     }, 2000);
     await act(async () => modelRow().querySelector<HTMLAnchorElement>(`a[href="/models?focus=${NAME}"]`)!.click());
     await waitFor(() => calls.some((call) => call.path.includes(`model=${SERVED}`)));

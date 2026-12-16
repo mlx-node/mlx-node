@@ -30,6 +30,16 @@ enum Formats {
     return trimmed(number / 1_048_576) + "M"
   }
 
+  /// How much text fits in that many tokens, in English words, rounded down: "190K words". The desktop's `wordsText`.
+  static func words(_ tokens: Int) -> String {
+    let words = Double(tokens) * 0.75
+    guard words >= 1 else { return "0 words" }
+    let step = pow(10, max(0, floor(log10(words)) - 1))
+    let value = floor(words / step) * step
+    if value < 1_000 { return "\(Int(value)) words" }
+    return (value < 1_000_000 ? trimmed(value / 1_000) + "K" : trimmed(value / 1_000_000) + "M") + " words"
+  }
+
   static func bytes(_ value: Double) -> String {
     var number = value
     for unit in ["B", "KB", "MB", "GB"] {

@@ -222,7 +222,7 @@ export const MODEL_CATALOG: readonly CatalogEntry[] = [
   {
     label: 'Qwen4-35B-A3B',
     description:
-      '35B MoE (3B active) with vision and DFlash2 draft, 1M context · streams Engram from SSD — recommended default',
+      '35B MoE (3B active) with vision and DFlash2 draft, reads 780K words · streams Engram from SSD — recommended default',
     isDefault: true,
     minMemoryGb: 32,
     ggufFamily: 'qwen4_exp',
@@ -287,7 +287,7 @@ export const MODEL_CATALOG: readonly CatalogEntry[] = [
   },
   {
     label: 'Inkling-2-Mini',
-    description: 'Looped MoE with vision and DFlash2 draft, 1M context',
+    description: 'Looped MoE with vision and DFlash2 draft, reads 780K words',
     ggufFamily: 'inkling2',
     builds: [
       {
@@ -407,7 +407,7 @@ export const MODEL_CATALOG: readonly CatalogEntry[] = [
   },
   {
     label: 'Hy4-flash',
-    description: '512-expert MoE streamed from SSD, 256K context',
+    description: '512-expert MoE streamed from SSD, reads 190K words',
     // The load admission accepts 39 GiB on Metal (its fixed bytes at smallest
     // settings are 26.52 GiB + 12 GiB reserve) and ~90 GiB on unified CUDA
     // (SPARK-4Bit / SPARK-4Bit-Fast direct VRAM + SSD-streamed Q8_0 Engram).
@@ -489,7 +489,7 @@ export const MODEL_CATALOG: readonly CatalogEntry[] = [
   },
   {
     label: 'Nemotron-3.5-Lightning-30B-A3B',
-    description: 'Hybrid Mamba-2 + MoE, native MTP, 1M context',
+    description: 'Hybrid Mamba-2 + MoE, native MTP, reads 780K words',
     hidden: true,
     builds: [
       {

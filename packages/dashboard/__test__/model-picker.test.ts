@@ -412,7 +412,7 @@ describe('ModelPicker: multi-variant quantization submenus', () => {
     await waitFor(() => byRole(document.body, 'menu', quantLabel) !== null);
     const quantMenu = byRole(document.body, 'menu', quantLabel)!;
     expect(quantMenu.textContent).toContain('UD-Q4_K_XL');
-    expect(quantMenu.textContent).toContain('Loaded · GGUF · 17.6 GB');
+    expect(quantMenu.textContent).toContain('Ready · GGUF · 17.6 GB');
     expect(quantMenu.textContent).toContain('UD-Q4_K_M');
     expect(quantMenu.textContent).toContain('BF16');
 

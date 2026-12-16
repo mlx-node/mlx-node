@@ -44,7 +44,7 @@ function bases(model: ComposerModel): ModelBaseOption[] {
       base: model.name,
       ...(chat ? { note: 'Best tool use', recommended: true } : {}),
       state: 'loaded',
-      facts: chat ? ['256K context'] : [],
+      facts: chat ? ['reads 190K words'] : [],
       preselect: model.folder,
       variants: [
         {

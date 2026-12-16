@@ -119,6 +119,8 @@ struct ModelSheet: View {
           level(current)
         }
         if let off { ProblemLine(text: off, tone: .neutral) }
+        // Here, not on the row: the row of a model can be behind "More models".
+        if let problem = model.problem { ProblemLine(text: problem.text) }
         if !query.isEmpty {
           found(families, query)
         } else if families.isEmpty {
@@ -254,9 +256,6 @@ struct ModelSheet: View {
           Text(PlainText.oneLine(family.base)).font(.ui(.body))
           Text(facts(family, picked: isPicked ? current : nil)).font(.ui(.footnote)).foregroundStyle(Theme.secondary)
           if isReady { StateBadge(text: "Ready", tone: .success) }
-          if let problem = model.problem, family.builds.contains(where: { $0.id == problem.value }) {
-            ProblemLine(text: problem.text)
-          }
         }
         Spacer(minLength: 0)
         if isPicked { check }
@@ -355,15 +354,14 @@ struct ModelSheet: View {
     if family.builds.count == 1, let only = family.builds.first {
       return [only.variant, facts(only)].filter { !$0.isEmpty }.joined(separator: " · ")
     }
-    let context = (picked?.contextTokens ?? family.builds.compactMap(\.contextTokens).max())
-      .map { "\(Formats.tokens($0)) context" }
-    let first = picked?.variant ?? "\(family.builds.count) quantizations"
-    return [first, picked?.sizeBytes.map(Formats.bytes), context].compactMap { $0 }.joined(separator: " · ")
+    let reads = (picked?.contextTokens ?? family.builds.compactMap(\.contextTokens).max())
+      .map { "reads \(Formats.words($0))" }
+    return [picked?.variant ?? "\(family.builds.count) versions", reads].compactMap { $0 }.joined(separator: " · ")
   }
 
   private func facts(_ model: ChatModel) -> String {
     [
-      model.sizeBytes.map(Formats.bytes), model.contextTokens.map { "\(Formats.tokens($0)) context" },
+      model.sizeBytes.map(Formats.bytes), model.contextTokens.map { "reads \(Formats.words($0))" },
       model.takesImages ? "sees images" : nil,
     ].compactMap { $0 }.joined(separator: " · ")
   }

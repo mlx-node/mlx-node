@@ -45,27 +45,28 @@ export const CHAT = {
 
   model: 'Model',
   noModel: 'No model',
-  modelLoaded: 'Loaded',
+  modelLoaded: 'Ready',
   modelLoading: 'Loading…',
-  modelQuant: 'Quantization',
+  modelQuant: 'Version',
   modelRecommended: 'Recommended',
-  modelQuantList: 'Quantization, {base}',
-  modelQuantCount: '{n} quantizations',
+  modelQuantList: 'Version, {base}',
+  modelQuantCount: '{n} versions',
   modelMore: 'More models',
   modelMoreList: 'More models',
   modelOtherProvider: 'Other',
-  modelContext: '{n}K context',
-  modelContextUpTo: 'up to {n}K context',
-  modelFooterIdle: 'A model loads on your next message.',
+  /** `words` is `wordsText` of the context window. */
+  modelContext: 'reads {words}',
+  modelContextUpTo: 'reads up to {words}',
+  modelFooterIdle: 'A model starts with your next message.',
   modelSmall: 'small for Work',
   modelFooter:
-    'One chat model stays in memory. Another model loads on your next message and replaces {resident}. During that load, both models are in memory.',
+    'One chat model is ready at a time. Another model starts with your next message and replaces {resident}. The change needs memory for both models.',
   modelSwap: 'A running answer uses {resident}. It waits while the models swap.',
   modelBusy: 'Wait for the answer to finish.',
   modelUnavailable: 'That model is not available.',
   /** `state` is one of `pillStates`. */
   pillName: 'Model: {model}, {state}',
-  pillStates: { loaded: 'loaded', loading: 'loading', idle: 'not loaded' },
+  pillStates: { loaded: 'ready', loading: 'loading', idle: 'not started' },
 
   /** The `+` of the composer and its menu. `problem` is `webProblemRejected` or `webProblemNoCredit`. */
   tools: 'Tools',
