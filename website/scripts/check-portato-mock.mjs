@@ -770,7 +770,7 @@ const GLUE = [
       'hint={companions.length > 0 ? `${formatCount(companions.length)} companion weights` : undefined}',
       'label="On disk"',
       'label="Used in 30 days"',
-      '<StatTile label="Loaded now" value={loaded.value} hint={loaded.hint} to="/engine" />',
+      '<StatTile label="Ready now" value={loaded.value} hint={loaded.hint} to="/engine" />',
       '<LocalModels',
       '<div id="recommended-models" className="min-w-0">',
       'title="Recommended models"',
