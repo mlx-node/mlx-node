@@ -9,6 +9,8 @@ struct EndScroll<Content: View>: View {
   @State private var position = ScrollPosition(edge: .bottom)
   @State private var isAtEnd = true
   @State private var isTouched = false
+  /// How far down the page was during this touch. A slow drag moves less than a point in each frame.
+  @State private var lowest: CGFloat = 0
   @State private var hasNews = false
   /// The first layout is done: from here on the page glides to what is new.
   @State private var isSettled = false
@@ -29,18 +31,20 @@ struct EndScroll<Content: View>: View {
     .onScrollPhaseChange { _, phase in
       let wasTouched = isTouched
       isTouched = phase == .tracking || phase == .interacting || phase == .decelerating
+      if isTouched, !wasTouched { lowest = place?.top ?? 0 }
       // What came under the finger waits for its end.
       if wasTouched, !isTouched, isAtEnd { goToEnd(animated: true) }
     }
     .onScrollGeometryChange(for: Place.self) { Place($0) } action: { old, new in
       place = new
       let isResized = !old.hasSameSize(as: new)
+      if isTouched { lowest = max(lowest, new.top) }
+      // A glide only goes down, so a move up is a person: a finger, VoiceOver or a tap on the status bar.
+      let isLeft =
+        isTouched ? new.top < lowest - 1 : new.top < old.top - 1 && new.content >= old.content && new.room <= old.room
       if new.isEnd {
         isAtEnd = true
-      } else if new.top < old.top - 1,
-        isTouched || (new.content >= old.content && new.room <= old.room)
-      {
-        // A glide only goes down, so this is a person: a finger, VoiceOver or a tap on the status bar.
+      } else if isLeft {
         isAtEnd = false
       }
       guard isAtEnd else { return }

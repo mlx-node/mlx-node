@@ -42,8 +42,9 @@ actor ControlChannel: LinkHolder {
   private var link: (any MessageLink)?
   /// The direct link that took the place of the relay, until ``connect()`` reports it.
   private var next: (any MessageLink)?
+  /// A direct link that does not count yet.
+  private var candidate: (any MessageLink)?
   private var isImproving = false
-  private var move: Task<Void, Never>?
   private var nextId = 1
   private var pending: [Int: Pending] = [:]
   private var readers: [Int: Reader] = [:]
@@ -125,18 +126,25 @@ actor ControlChannel: LinkHolder {
   }
 
   private func open(_ key: Int) {
-    guard var reader = readers[key] else { return }
-    let id = takeId()
-    reader.remoteId = id
-    readers[key] = reader
+    guard let link, let id = ask(key, on: link) else { return }
+    readers[key]?.remoteId = id
     readerOf[id] = key
+  }
+
+  /// Asks for the events of a reader. They come with the id that this returns.
+  private func ask(_ key: Int, on link: any MessageLink) -> Int? {
+    guard let reader = readers[key] else { return nil }
+    let id = takeId()
     let number = JSON.number(Double(id))
-    switch reader.topic {
-    case .host: post(["kind": "chat", "id": number, "scope": "host"])
-    case .conversation(let conversation):
-      post(["kind": "chat", "id": number, "scope": "conversation", "conversationId": .string(conversation)])
-    case .live: post(["kind": "watch", "id": number, "topic": "live"])
-    }
+    let message: JSON =
+      switch reader.topic {
+      case .host: ["kind": "chat", "id": number, "scope": "host"]
+      case .conversation(let conversation):
+        ["kind": "chat", "id": number, "scope": "conversation", "conversationId": .string(conversation)]
+      case .live: ["kind": "watch", "id": number, "topic": "live"]
+      }
+    link.post(message.encodedData())
+    return id
   }
 
   private func closeReader(_ key: Int) {
@@ -153,7 +161,6 @@ actor ControlChannel: LinkHolder {
   // MARK: The link
 
   func connect() async throws(LinkFailure) -> LinkPath {
-    await move?.value
     if next != nil, !Task.isCancelled {
       next = nil
       return .direct
@@ -205,51 +212,58 @@ actor ControlChannel: LinkHolder {
   }
 
   /// Takes a link on the relay to the direct way: without it the link stays on the relay until the app opens again.
-  /// A call that waits for its answer keeps the old link.
+  /// The relay stays in use until each open conversation came on the new link: the host ends an open edit of the queue
+  /// when a conversation has no reader left. A call that waits for its answer keeps the relay.
   func improve() async {
     guard loop.state == .online(.relay), let old = link, !isImproving else { return }
     isImproving = true
     defer { isImproving = false }
     guard let direct = await source.openDirect() else { return }
     guard link === old, pending.isEmpty, loop.phase == .running else { return direct.close() }
+    candidate = direct
+    var asked: [Int: Int] = [:]
+    for key in readers.keys.sorted() { if let id = ask(key, on: direct) { asked[id] = key } }
+    let heard = await start(of: asked, on: direct)
+    if candidate === direct { candidate = nil }
+    guard let heard, link === old, pending.isEmpty, loop.phase == .running else { return direct.close() }
     loop.skipsNap = true
     next = direct
     link = direct
     readerOf = [:]
-    for key in readers.keys.sorted() { open(key) }
-    let move = Task {
-      await heard(on: direct)
-      old.abort()
+    for (id, key) in asked {
+      if readers[key] == nil {
+        post(["kind": "unsubscribe", "id": .number(Double(id))])
+      } else {
+        readers[key]?.remoteId = id
+        readerOf[id] = key
+      }
     }
-    self.move = move
-    await move.value
-    self.move = nil
+    for key in readers.keys.sorted() where !asked.values.contains(key) { open(key) }
+    for message in heard { receive(message) }
+    old.abort()
   }
 
-  /// Reads `direct` until each open conversation came on it. The host ends an open edit of the queue when a
-  /// conversation has no reader left, so the old link must not go before that.
-  private func heard(on direct: any MessageLink) async {
+  /// The messages on `link` until each conversation in `asked` came; nil when the link failed or was too slow.
+  private func start(of asked: [Int: Int], on link: any MessageLink) async -> [JSON]? {
     var waiting = Set(
-      readers.values.compactMap { reader in
-        if case .conversation = reader.topic { reader.remoteId } else { nil }
-      })
-    let limit = after(Self.checkLimit) { _ in direct.abort() }
+      asked.compactMap { id, key in if case .conversation = readers[key]?.topic { id } else { nil } })
+    var messages: [JSON] = []
+    let limit = after(Self.checkLimit) { _ in link.abort() }
     defer { limit.cancel() }
-    do {
-      while !waiting.isEmpty {
-        guard let message = await Self.decoded(try await direct.receive()) else { continue }
-        receive(message)
-        if let id = message.id.int { waiting.remove(id) }
-        waiting.formIntersection(readerOf.keys)
-      }
-    } catch {
-      if next === direct { next = nil }
+    while !waiting.isEmpty {
+      guard let data = try? await link.receive() else { return nil }
+      guard let message = await Self.decoded(data) else { continue }
+      messages.append(message)
+      if let id = message.id.int { waiting.remove(id) }
     }
+    return messages
   }
 
   func drop() {
     if next != nil, loop.phase == .running { return }
     next = nil
+    candidate?.close()
+    candidate = nil
     link?.close()
     link = nil
     readerOf = [:]

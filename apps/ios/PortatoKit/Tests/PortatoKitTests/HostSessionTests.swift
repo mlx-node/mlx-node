@@ -183,6 +183,22 @@ private final class FakeChannel: HostChannel {
     #expect(
       thread.feeds["a"]?.entries[0].words == "Look here." && thread.words(of: 0, agent: "a") == nil)
     #expect(!seen.withLock { $0 })
+
+    // The old watch still talks while the host reads the file for the new one.
+    channel.say([
+      "type": "sync", "seq": 0, "conversation": ["id": "c", "mode": "work"], "entries": [],
+    ])
+    try await until("the second watch") {
+      thread.feeds["a"]?.phase == .live && channel.calls.last?.path.hasSuffix("window=\(window.string ?? "")") == true
+    }
+    let again = try #require(channel.calls.last { $0.body?.window.string != nil }?.body?.window)
+    #expect(again != window)
+    for (seq, name) in [(1.0, window), (2.0, again)] {
+      channel.say([
+        "type": "agent-entries", "seq": .number(seq), "window": name, "childId": "a", "ops": [text(0, " once")],
+      ])
+    }
+    try await until("the new watch's words") { thread.words(of: 0, agent: "a") == "Look once" }
     watching.cancel()
     following.cancel()
   }

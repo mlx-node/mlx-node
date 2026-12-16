@@ -52,28 +52,29 @@ extension AnyTransition {
 
 private struct Shimmer: ViewModifier {
   @Environment(\.accessibilityReduceMotion) private var reduce
-  @State private var moved = false
   let isOn: Bool
   let low: Double
 
   func body(content: Content) -> some View {
     if isOn, !reduce {
-      content
-        .mask {
-          GeometryReader { proxy in
-            LinearGradient(
-              stops: [
-                .init(color: .black.opacity(low), location: 0.34), .init(color: .black, location: 0.5),
-                .init(color: .black.opacity(low), location: 0.66),
-              ], startPoint: .leading, endPoint: .trailing
-            )
-            .frame(width: proxy.size.width * 3)
-            .offset(x: moved ? 0 : -proxy.size.width * 2)
-            .animation(.linear(duration: 1.6).repeatForever(autoreverses: false), value: moved)
+      content.mask {
+        GeometryReader { proxy in
+          LinearGradient(
+            stops: [
+              .init(color: .black.opacity(low), location: 0.34), .init(color: .black, location: 0.5),
+              .init(color: .black.opacity(low), location: 0.66),
+            ], startPoint: .leading, endPoint: .trailing
+          )
+          .frame(width: proxy.size.width * 3)
+          // Not one animation that repeats for ever: each return to the screen adds one, and their sum moves the mask
+          // off the text.
+          .phaseAnimator([false, true]) { mask, moved in
+            mask.offset(x: moved ? 0 : -proxy.size.width * 2)
+          } animation: { moved in
+            moved ? .linear(duration: 1.6) : nil
           }
         }
-        .onAppear { moved = true }
-        .onDisappear { moved = false }
+      }
     } else {
       content
     }

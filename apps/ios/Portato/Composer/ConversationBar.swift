@@ -67,8 +67,8 @@ struct ConversationBar: View {
       ModelSheet(
         pick: pick, state: session.state, modelId: state.conversation?.modelId, thinking: state.conversation?.thinking,
         off: HistoryRules(state: state, session: session).model,
-        pickModel: { id in await result { () throws(RemoteError) in try await store.setModel(id) } },
-        pickThinking: { level in await result { () throws(RemoteError) in try await store.setThinking(level) } })
+        pickModel: { id in await picked { () throws(RemoteError) in try await store.setModel(id) } },
+        pickThinking: { level in await picked { () throws(RemoteError) in try await store.setThinking(level) } })
     )
     .sheet(item: $queued) { item in
       QueueEdit(store: store, item: item, giveBack: { draft.giveBack($0) }, notice: notice)
@@ -128,6 +128,13 @@ struct ConversationBar: View {
     }
   }
 
+  /// The sheet shows the failure of a pick, unless it is closed.
+  private func picked(_ action: () async throws(RemoteError) -> Void) async -> String? {
+    let failure = await result(action)
+    if let failure, !isModelOpen { notice.say(failure, .danger) }
+    return failure
+  }
+
   private func stop() async {
     if !(await notice.run { () throws(RemoteError) in try await store.stop() }) { failures += 1 }
   }
@@ -149,6 +156,12 @@ struct ConversationBar: View {
       return run(command)
     }
     notice.clear()
+    // The answer must use the model that the composer shows.
+    if let failure = await pick.arrived() {
+      failures += 1
+      draft.giveBack(sent)
+      return notice.say(failure, .danger)
+    }
     let isSent = await notice.run { () throws(RemoteError) in
       try await store.send(
         sent.text, attachments: sent.attachments, whenBusy: kind == .now ? .now : kind == .queue ? .queue : nil,

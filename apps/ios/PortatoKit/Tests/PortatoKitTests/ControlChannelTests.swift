@@ -183,18 +183,19 @@ final class Dials<Link: Sendable>: Sendable {
     let reader = try await direct.message("chat")
     #expect(reader.conversationId == "c")
 
-    // The host ends an open edit with the last reader, so the relay stays until the conversation came on the new link.
+    // The host ends an open edit with the last reader, so the relay stays in use until the conversation came.
+    let old = try await relay.message("chat")
+    relay.say(["kind": "chat", "id": old.id, "event": ["type": "state"]])
+    try await eventually("an event on the relay") { events.values == [["type": "state"]] }
     let early = bench.start("GET", "/api/y", nil)
-    let asked = try await direct.message("call")
-    direct.say([
-      "kind": "response", "id": asked.id, "response": ["ok": true, "status": 200, "body": "early"],
-    ])
+    let asked = try await relay.message("call", 1)
+    relay.say(["kind": "response", "id": asked.id, "response": ["ok": true, "status": 200, "body": "early"]])
     #expect(try await early.value == "early")
-    #expect(!relay.isClosed)
+    #expect(!relay.isClosed && bench.states.values.last == .online(.relay))
     direct.say(["kind": "chat", "id": reader.id, "event": ["type": "sync"]])
     try await eventually("direct") { bench.states.values.last == .online(.direct) }
     direct.say(["kind": "chat", "id": reader.id, "event": ["type": "ops"]])
-    try await eventually("the events") { events.values == [["type": "sync"], ["type": "ops"]] }
+    try await eventually("the events") { events.values.suffix(2) == [["type": "sync"], ["type": "ops"]] }
     #expect(relay.isClosed && !direct.isClosed && bench.dials.count == 1)
     #expect(!bench.states.values.contains { if case .offline = $0 { true } else { false } })
 
@@ -202,22 +203,29 @@ final class Dials<Link: Sendable>: Sendable {
     #expect(direct.isClosed)
   }
 
-  @Test func aDirectWayThatStaysSilentGivesUp() async throws {
+  @Test func aDirectWayThatStaysSilentKeepsTheRelay() async throws {
     let relay = FakeLink()
-    let direct = FakeLink()
-    let again = FakeLink()
-    let bench = await Bench(
-      [.success(relay), .success(again)], path: .relay, direct: Dials<FakeLink>([.success(direct)]))
+    let silent = FakeLink()
+    let late = FakeLink()
+    let ways = Dials<FakeLink>([.success(silent), .success(late)])
+    let bench = await Bench([.success(relay)], path: .relay, direct: ways)
     let events = Recorder<JSON>()
     _ = events.follow(await bench.channel.stream(.conversation("c")))
     try await eventually("online") { bench.states.values.last == .online(.relay) }
     try await bench.clock.pass(ControlChannel.directAfter)
-    _ = try await direct.message("chat")
+    _ = try await silent.message("chat")
     try await bench.clock.pass(ControlChannel.checkLimit)
-    #expect(try await again.message("chat").conversationId == "c")
-    #expect(relay.isClosed && direct.isClosed && bench.dials.count == 2)
-    #expect(!bench.states.values.contains { if case .offline = $0 { true } else { false } })
+    try await eventually("the end of the try") { silent.isClosed }
+    let reader = try await relay.message("chat")
+    relay.say(["kind": "chat", "id": reader.id, "event": ["type": "sync"]])
+    try await eventually("an event on the relay") { events.values == [["type": "sync"]] }
+    #expect(!relay.isClosed && bench.dials.count == 1 && bench.states.values.last == .online(.relay))
+
+    // A pause in the middle of a try closes both.
+    try await bench.clock.pass(ControlChannel.refreshEvery)
+    _ = try await late.message("chat")
     await bench.channel.pause()
+    #expect(relay.isClosed && late.isClosed)
   }
 
   @Test func liveEventsWithoutTheHostsOwnRemoteState() async throws {

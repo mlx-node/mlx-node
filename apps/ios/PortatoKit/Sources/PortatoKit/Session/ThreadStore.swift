@@ -38,8 +38,8 @@ public final class ThreadStore: Identifiable {
   @ObservationIgnored private var pictures: [String: Data] = [:]
   @ObservationIgnored private var viewers: [String: Int] = [:]
   @ObservationIgnored private var watches: [String: Task<Void, Never>] = [:]
-  /// Names this app to the host, which keeps the views of one window apart from another's.
-  private static let window = UUID().uuidString.lowercased()
+  /// What the newest watch of each agent calls itself to the host. The lines of an older watch do not count.
+  @ObservationIgnored private var windows: [String: String] = [:]
   private var base: String { "/api/chat/conversations/\(id)" }
 
   init(id: String, channel: any HostChannel) {
@@ -70,8 +70,10 @@ public final class ThreadStore: Identifiable {
           for row in next.queue.items where edits.contains(row.id) && !row.isEditing {
             Task { try? await startEdit(row.id) }
           }
-        case "agent-entries" where event.window.string == Self.window:
-          if let child = event.childId.string { changeFeed(child, by: event) { $0.receive(event) } }
+        case "agent-entries":
+          if let child = event.childId.string, event.window.string == windows[child] {
+            changeFeed(child, by: event) { $0.receive(event) }
+          }
         default: break
         }
         if next.gone != nil { return }
@@ -314,9 +316,13 @@ public final class ThreadStore: Identifiable {
     newestFeeds[childId] = nil
     feeds[childId] = nil
     growth[childId] = nil
-    inTurn(childId) { [channel, base] in
-      _ = try? await channel.call("DELETE", "\(base)/subagents/\(childId)/watch?window=\(Self.window)", nil)
-    }
+    let window = windows.removeValue(forKey: childId)
+    inTurn(childId) { [weak self] in await self?.endWatch(childId, window) }
+  }
+
+  private func endWatch(_ childId: String, _ window: String?) async {
+    guard let window else { return }
+    _ = try? await channel.call("DELETE", "\(base)/subagents/\(childId)/watch?window=\(window)", nil)
   }
 
   /// The host reads a file before it holds a watch. Thus an end must not go out before the answer of the start.
@@ -329,16 +335,26 @@ public final class ThreadStore: Identifiable {
   }
 
   public func watch(again childId: String) {
-    changeFeed(childId) { $0.phase = .loading }
+    let old = windows[childId]
+    let window = UUID().uuidString.lowercased()
+    windows[childId] = window
+    changeFeed(childId) {
+      $0.phase = .loading
+      $0.early = []
+    }
     inTurn(childId) { [weak self, channel, base] in
+      let start: (entries: [TranscriptEntry], isLive: Bool)?
       do throws(RemoteError) {
         let path = "\(base)/subagents/\(childId)/watch"
-        let answer = try await channel.call("POST", path, ["window": .string(Self.window)])
-        let entries = await Self.entries(answer.entries)
-        self?.changeFeed(childId) { $0.begin(entries, isLive: answer.live.bool ?? false) }
+        let answer = try await channel.call("POST", path, ["window": .string(window)])
+        start = (await Self.entries(answer.entries), answer.live.bool ?? false)
       } catch {
-        self?.changeFeed(childId) { $0.phase = .failed }
+        start = nil
       }
+      if let self, windows[childId] == window {
+        changeFeed(childId) { if let start { $0.begin(start.entries, isLive: start.isLive) } else { $0.phase = .failed } }
+      }
+      await self?.endWatch(childId, old)
     }
   }
 

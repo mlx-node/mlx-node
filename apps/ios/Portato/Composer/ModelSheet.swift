@@ -21,36 +21,45 @@ final class Choice<Value: Equatable & Sendable> {
   private(set) var isSlow = false
   private(set) var problem: (value: Value, text: String)?
   private(set) var failures = 0
-  @ObservationIgnored private var isSending = false
+  @ObservationIgnored private var sending: Task<Void, Never>?
+  /// The computer's value changed since the last send.
+  @ObservationIgnored private var hasNews = false
 
   func pick(_ picked: Value, send: @escaping (Value) async -> String?) {
     value = picked
     problem = nil
-    guard !isSending else { return }
-    isSending = true
-    let slow = Task {
-      try? await Task.sleep(for: .milliseconds(600))
-      if !Task.isCancelled { isSlow = true }
-    }
-    Task {
+    guard sending == nil else { return }
+    sending = Task {
+      let slow = Task {
+        try? await Task.sleep(for: .milliseconds(600))
+        if !Task.isCancelled { isSlow = true }
+      }
       while let next = value {
+        hasNews = false
         let failure = await send(next)
         if value != next { continue }
         if let failure {
-          value = nil
           problem = (next, failure)
           failures += 1
         }
+        if failure != nil || hasNews { value = nil }
         break
       }
       slow.cancel()
       isSlow = false
-      isSending = false
+      sending = nil
     }
   }
 
   /// The computer has a new value.
-  func settle() { if !isSending { value = nil } }
+  func settle() { if sending == nil { value = nil } else { hasNews = true } }
+
+  /// Waits until the computer has the last pick. The sentence of a failure, or nil.
+  func arrived() async -> String? {
+    guard let sending else { return nil }
+    await sending.value
+    return problem?.text
+  }
 }
 
 /// The picks of one page. They outlive the sheet, so an older pick cannot end after a newer one.
@@ -58,6 +67,11 @@ final class Choice<Value: Equatable & Sendable> {
 final class ModelPick {
   let model = Choice<String>()
   let level = Choice<ThinkingLevel>()
+
+  func arrived() async -> String? {
+    if let failure = await model.arrived() { return failure }
+    return await level.arrived()
+  }
 }
 
 extension View {
