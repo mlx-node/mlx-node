@@ -177,9 +177,11 @@ struct ConversationView: View {
       guard let start = entries.lastIndex(where: \.startsTurn), case .user(let last) = entries[start].body else {
         return
       }
+      let turn = entries[start...]
+      let changedMode = turn.contains { if case .planMode = $0.body { true } else { false } }
       if let sent = store.sent(last.text) {
         message = sent
-      } else if mode == .work, !entries[start...].contains(where: \.isFromAgent) {
+      } else if mode == .work, changedMode || !turn.contains(where: \.isFromAgent) {
         // Nothing here says whether the message asked for a plan first, and without that the agent could edit files.
         navigator.draft(id).giveBack(last.text)
         return notice.say("The message is in the message box. Check it and Plan first, then send it.")
