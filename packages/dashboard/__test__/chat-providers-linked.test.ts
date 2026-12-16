@@ -23,7 +23,15 @@ import {
 import type { KeyedProviderId, ProvidersResponse, ProviderState } from '../src/chat/providers/types.js';
 import { PasswordBookService } from '../src/onepassword/book-service.js';
 import { BookStore, emptyBook } from '../src/onepassword/book.js';
-import { fakeService, until, type FakeService, type Json } from './helpers/chat-fake.js';
+import { AcpPeer } from './helpers/acp-peer.js';
+import { fakeService, page, until, type FakeService, type Json } from './helpers/chat-fake.js';
+
+// A `ChatService` takes no `spawn`: an `AcpPeer` launch starts its agent in this process, any other the real one.
+vi.mock('node:child_process', async (importOriginal) => {
+  const real = await importOriginal<typeof import('node:child_process')>();
+  const { peerSpawn } = await import('./helpers/acp-peer.js');
+  return { ...real, spawn: peerSpawn(real.spawn) };
+});
 
 const LINKED = 'exa-linked-key-7f3a9c2e';
 const KEYCHAIN = 'exa-keychain-key-0001';
@@ -579,7 +587,9 @@ describe('a turn stopped while it waits for the provider settings', () => {
       }
     }
     let providers: HeldProviders | undefined;
+    const agent = new AcpPeer();
     const fake = fakeService('chat-basic', {
+      launch: agent.launch,
       providers: (p) => {
         mkdirSync(p.root, { recursive: true });
         writeFileSync(p.providers, JSON.stringify({ version: 1, search: 'exa', firecrawl: false, checks: {} }));
@@ -597,8 +607,11 @@ describe('a turn stopped while it waits for the provider settings', () => {
       // A peer's start reads nothing, so the key is still to be read.
       const { conversation } = await svc.create({ mode: 'chat', text: 'hi' }, true);
       const id = conversation.id;
-      const { ends, off } = turnEnds(svc, id);
-      await until(() => ends() === 1, 10_000);
+      const watch = page(svc, id);
+      const first = await agent.prompt();
+      await watch.synced;
+      first.end();
+      await watch.ended(1);
       expect(links.asked).toEqual([]);
       let release = (): void => {};
       providers!.gate = new Promise((resolve) => {
@@ -607,12 +620,12 @@ describe('a turn stopped while it waits for the provider settings', () => {
       await svc.prompt(id, 'again');
       await flush();
       expect(await svc.cancel(id)).toEqual({ cancelled: true });
-      await until(() => ends() === 2, 10_000);
+      await watch.ended(2);
       providers!.gate = null;
       release();
       await flush();
       expect(links.asked).toEqual([]);
-      off();
+      watch.off();
     } finally {
       await fake.close();
     }
@@ -720,59 +733,43 @@ describe('a Stop after the read of a linked key began', () => {
 
 describe("a paired peer's queued message", () => {
   it('is sent later with no 1Password read, and a message typed on this Mac then reads the key', async () => {
-    const links = fakeLinks();
-    links.answerAll(() => ({ value: LINKED }));
-    let gate = '';
-    const fake = fakeService('chat-basic', {
-      mutate: (scenario) => {
-        gate = join(String(scenario.recordTo), '..', 'gate');
-        const end = [{ text: 'Done.', chunk: 5 }, { end: { stopReason: 'end_turn' } }];
-        scenario.prompts = [
-          { match: 'hold', steps: [{ holdOn: gate }, ...end] },
-          { match: '', steps: end },
-        ];
-      },
-      providers: (p) => {
-        mkdirSync(p.root, { recursive: true });
-        writeFileSync(p.providers, JSON.stringify({ version: 1, search: 'exa', firecrawl: false, checks: {} }));
-        return new ProvidersService({
-          paths: p,
-          secrets: new MemorySecretStore(),
-          fetch: () => Promise.reject(new Error('no network')),
-          links: links.book,
-        });
-      },
-    });
+    const agent = new AcpPeer();
+    const { fake, links } = linkedChat(agent);
     try {
       const svc = fake.service;
       const { conversation } = await svc.create({ mode: 'chat', text: 'hold first' }, true);
       const id = conversation.id;
-      let ends = 0;
-      const off = svc.watchConversation(id, (event) => {
-        if (event.type === 'turn' && event.turn === null) ends += 1;
-      });
+      const watch = page(svc, id);
       expect(await svc.prompt(id, 'second', [], undefined, 'queue', true)).toEqual({ queued: expect.any(String) });
-      writeFileSync(gate, '');
-      await until(() => ends === 2, 10_000);
+      const first = await agent.prompt();
+      await watch.synced;
+      first.end();
+      (await agent.prompt()).end();
+      await watch.ended(2);
       expect(links.asked).toEqual([]);
       await svc.prompt(id, 'third');
-      await until(() => ends === 3, 10_000);
+      (await agent.prompt()).end();
+      await watch.ended(3);
       expect(links.asked).toEqual(['pb_00000001']);
-      off();
+      expect(promptTexts(agent.sent())).toEqual(['hold first', 'second', 'third']);
+      watch.off();
     } finally {
       await fake.close();
     }
   }, 30_000);
 });
 
-/** A Chat service on the fake agent with Exa linked: `hold` waits for the gate file, any other prompt ends at once. */
-function linkedChat(): { fake: FakeService; links: ReturnType<typeof fakeLinks>; gate: () => string } {
+/**
+ * A Chat service with Exa linked, on `agent`; with none, on the fake agent, where a `hold` prompt runs until the agent
+ * stops and any other ends at once.
+ */
+function linkedChat(agent?: AcpPeer): { fake: FakeService; links: ReturnType<typeof fakeLinks> } {
   const links = fakeLinks();
   links.answerAll(() => ({ value: LINKED }));
-  let gate = '';
   const fake = fakeService('chat-basic', {
+    ...(agent === undefined ? {} : { launch: agent.launch }),
     mutate: (scenario) => {
-      gate = join(String(scenario.recordTo), '..', 'gate');
+      const gate = join(String(scenario.recordTo), '..', 'gate');
       const end = [{ text: 'Done.', chunk: 5 }, { end: { stopReason: 'end_turn' } }];
       scenario.prompts = [
         { match: 'hold', steps: [{ holdOn: gate }, ...end] },
@@ -790,21 +787,12 @@ function linkedChat(): { fake: FakeService; links: ReturnType<typeof fakeLinks>;
       });
     },
   });
-  return { fake, links, gate: () => gate };
+  return { fake, links };
 }
 
-/** Counts the ends of the conversation's turns from now. */
-function turnEnds(svc: FakeService['service'], id: string): { ends: () => number; off: () => void } {
-  let ends = 0;
-  const off = svc.watchConversation(id, (event) => {
-    if (event.type === 'turn' && event.turn === null) ends += 1;
-  });
-  return { ends: () => ends, off };
-}
-
-function promptTexts(fake: FakeService): string[] {
-  return fake
-    .sent()
+/** The text of each `session/prompt` among the messages the agent got. */
+function promptTexts(sent: Json[]): string[] {
+  return sent
     .filter((m) => m.method === 'session/prompt')
     .map((m) => (((m.params as Json).prompt as Json[])[0]!.text as string) ?? '');
 }
@@ -812,51 +800,57 @@ function promptTexts(fake: FakeService): string[] {
 describe('the rows a paired peer let go or gave its words', () => {
   // Mutation: `queueRelease` leaves the rows unmarked → the row goes as this Mac's turn and reads the key.
   it("a peer's Send next while an answer runs: each row it let go goes later with no 1Password read", async () => {
-    const { fake, links, gate } = linkedChat();
+    const agent = new AcpPeer();
+    const { fake, links } = linkedChat(agent);
     try {
       const svc = fake.service;
       const { conversation } = await svc.create({ mode: 'chat', text: 'hold first' }, true);
       const id = conversation.id;
-      const turns = turnEnds(svc, id);
+      const watch = page(svc, id);
       expect(await svc.prompt(id, 'second', [], undefined, 'queue')).toEqual({ queued: expect.any(String) });
       expect(await svc.prompt(id, 'third', [], undefined, 'queue')).toEqual({ queued: expect.any(String) });
       // The Stop holds the list; a peer's answer runs when the peer presses Send next.
-      await until(() => promptTexts(fake).length === 1, 10_000);
+      await agent.prompt();
+      await watch.synced;
       await svc.cancel(id);
-      await until(() => turns.ends() === 1, 10_000);
+      await watch.ended(1);
       await svc.prompt(id, 'hold again', [], undefined, undefined, true);
       await svc.queueRelease(id, true);
-      writeFileSync(gate(), '');
-      await until(() => turns.ends() === 4, 10_000);
-      expect(promptTexts(fake)).toEqual(['hold first', 'hold again', 'second', 'third']);
+      for (let i = 0; i < 3; i++) (await agent.prompt()).end();
+      await watch.ended(4);
+      expect(promptTexts(agent.sent())).toEqual(['hold first', 'hold again', 'second', 'third']);
       expect(links.asked).toEqual([]);
       await svc.prompt(id, 'fourth');
-      await until(() => turns.ends() === 5, 10_000);
+      (await agent.prompt()).end();
+      await watch.ended(5);
       expect(links.asked).toEqual(['pb_00000001']);
-      turns.off();
+      watch.off();
     } finally {
       await fake.close();
     }
   }, 30_000);
 
   it("a peer's Send next while a row is open for edit: the row goes when the edit ends, with no 1Password read", async () => {
-    const { fake, links } = linkedChat();
+    const agent = new AcpPeer();
+    const { fake, links } = linkedChat(agent);
     try {
       const svc = fake.service;
       const { conversation } = await svc.create({ mode: 'chat', text: 'hold first' }, true);
       const id = conversation.id;
-      const turns = turnEnds(svc, id);
+      const watch = page(svc, id);
       const queued = (await svc.prompt(id, 'second', [], undefined, 'queue')) as { queued: string };
-      await until(() => promptTexts(fake).length === 1, 10_000);
+      await agent.prompt();
+      await watch.synced;
       await svc.cancel(id);
-      await until(() => turns.ends() === 1, 10_000);
+      await watch.ended(1);
       await svc.queueEdit(id, queued.queued, { editing: true });
       await svc.queueRelease(id, true);
       await svc.queueEdit(id, queued.queued, { editing: false });
-      await until(() => turns.ends() === 2, 10_000);
-      expect(promptTexts(fake)).toEqual(['hold first', 'second']);
+      (await agent.prompt()).end();
+      await watch.ended(2);
+      expect(promptTexts(agent.sent())).toEqual(['hold first', 'second']);
       expect(links.asked).toEqual([]);
-      turns.off();
+      watch.off();
     } finally {
       await fake.close();
     }
@@ -864,19 +858,23 @@ describe('the rows a paired peer let go or gave its words', () => {
 
   // Mutation: `queueEdit` drops the peer's mark → this Mac's row with the peer's words reads the key.
   it("a peer's words for a row this Mac typed make it the peer's", async () => {
-    const { fake, links, gate } = linkedChat();
+    const agent = new AcpPeer();
+    const { fake, links } = linkedChat(agent);
     try {
       const svc = fake.service;
       const { conversation } = await svc.create({ mode: 'chat', text: 'hold first' }, true);
       const id = conversation.id;
-      const turns = turnEnds(svc, id);
+      const watch = page(svc, id);
       const queued = (await svc.prompt(id, 'second', [], undefined, 'queue')) as { queued: string };
       await svc.queueEdit(id, queued.queued, { text: 'the peer words' }, true);
-      writeFileSync(gate(), '');
-      await until(() => turns.ends() === 2, 10_000);
-      expect(promptTexts(fake)).toEqual(['hold first', 'the peer words']);
+      const first = await agent.prompt();
+      await watch.synced;
+      first.end();
+      (await agent.prompt()).end();
+      await watch.ended(2);
+      expect(promptTexts(agent.sent())).toEqual(['hold first', 'the peer words']);
       expect(links.asked).toEqual([]);
-      turns.off();
+      watch.off();
     } finally {
       await fake.close();
     }
@@ -889,18 +887,20 @@ describe('the rows a paired peer let go or gave its words', () => {
       const svc = fake.service;
       const { conversation } = await svc.create({ mode: 'chat', text: 'hold first' }, true);
       const id = conversation.id;
-      await until(() => promptTexts(fake).length === 1, 10_000);
+      await until(() => promptTexts(fake.sent()).length === 1, 10_000);
       expect(await svc.prompt(id, 'second', [], undefined, 'queue', true)).toEqual({ queued: expect.any(String) });
       // Close ends only after the rows are written.
       await svc.close();
 
+      // The real agent: a restarted Control Panel finds the conversation only in the session the agent stored.
       const svc2 = fake.restart();
-      const turns = turnEnds(svc2, id);
+      const watch = page(svc2, id);
+      await watch.synced;
       await svc2.queueRelease(id);
-      await until(() => turns.ends() === 1, 10_000);
-      expect(promptTexts(fake)).toEqual(['hold first', 'second']);
+      await watch.ended(1);
+      expect(promptTexts(fake.sent())).toEqual(['hold first', 'second']);
       expect(links.asked).toEqual([]);
-      turns.off();
+      watch.off();
     } finally {
       await fake.close();
     }

@@ -36,6 +36,7 @@ import { LIVE_FRESH_MS, useFreshness, WAKE_ENDED } from '../ui/src/lib/sessions.
 import type { TranscriptEntry, TurnMetric } from '../ui/src/lib/types.js';
 import { formatPageText, formatSearchText } from '../ui/src/lib/web-result-text.js';
 import { applyAgentTabMessage, dropAgentTabs, reportTab, webPaneSnapshot } from '../ui/src/lib/web-view.js';
+import { flush } from './helpers/mount.js';
 import { byRole, waitFor } from './render.js';
 
 let mounted: { root: Root; container: HTMLElement } | undefined;
@@ -1424,7 +1425,7 @@ describe('TranscriptStream & AgentView: formatted tool rows and icons', () => {
     expect(container.textContent).toContain('"later consent"');
   });
 
-  it('generic MCP tool calls in TranscriptStream render entry.pictures with detail, strip, input, and output', () => {
+  it('generic MCP tool calls in TranscriptStream render entry.pictures with detail, strip, input, and output', async () => {
     const entries: TranscriptEntry[] = [
       {
         kind: 'tool',
@@ -1457,6 +1458,8 @@ describe('TranscriptStream & AgentView: formatted tool rows and icons', () => {
     expect(container.querySelector(`ul[aria-label="${CHAT.pictures.label}"]`)).not.toBeNull();
     expect(container.textContent).toContain('browser__screenshot');
     expect(container.textContent).toContain('Captured #chart.');
+    // The picture read ends (no API: gone) inside an `act`, not after the test.
+    await flush();
   });
 
   it('hook-blocked Gmail tool calls in TranscriptStream show Blocked by hook and expand to the block reason', () => {

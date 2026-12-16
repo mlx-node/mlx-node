@@ -12,7 +12,6 @@ import { join } from 'node:path';
 import { afterEach, describe, expect, it, vi } from 'vite-plus/test';
 
 import { AddressLedger } from '../src/chat/agent/address-ledger.js';
-import type { ConversationEvent } from '../src/chat/types.js';
 import { braveFetch, braveSearch, stripTags } from '../src/chat/web/adapters/brave.js';
 import { deepseekFetch, deepseekQuery, deepseekSearch } from '../src/chat/web/adapters/deepseek.js';
 import { directFetch, htmlText, readableText } from '../src/chat/web/adapters/direct.js';
@@ -37,7 +36,7 @@ import { ledgerAllows } from '../src/chat/web/ledger-file.js';
 import { formatErrorText, parseWebResultText, type WebErrorCode } from '../src/chat/web/result-text.js';
 import { WebTools } from '../src/chat/web/tools.js';
 import { applyConversationEvent, type ConversationState } from '../ui/src/lib/chat-store.js';
-import { fakeService, until, type Json } from './helpers/chat-fake.js';
+import { fakeService, page, type Json } from './helpers/chat-fake.js';
 import { type FakeAnswer, type FakeProvider, type FakeRequest, startFakeProvider } from './helpers/fake-providers.js';
 
 const KEY = 'sk-ADAPTER-KEY-0123456789abcdef';
@@ -820,16 +819,16 @@ describe('a Chat turn with adapter-written web results', () => {
       });
       try {
         let state: ConversationState | null = null;
-        const ends: ConversationEvent[] = [];
-        const { conversation } = await svc.service.create({ mode: 'chat', text: 'What is the newest Rust?' });
-        const detach = svc.service.watchConversation(conversation.id, (event) => {
-          if (event.type === 'turn' && event.turn === null) ends.push(event);
+        const { conversation, turnId } = await svc.service.create({ mode: 'chat', text: 'What is the newest Rust?' });
+        // The real agent plays the scenario's recorded calls: the turn may end before the page attaches.
+        const watch = page(svc.service, conversation.id);
+        const end = await watch.endOf(turnId);
+        watch.off();
+        for (const event of watch.events) {
           const next = applyConversationEvent(state, event);
           if (next !== 'resync') state = next;
-        });
-        await until(() => ends.length === 1, 10_000);
-        detach();
-        expect(ends[0]).toMatchObject({ outcome: 'completed' });
+        }
+        expect(end).toMatchObject({ outcome: 'completed' });
         const tools = (state as ConversationState | null)!.entries.filter((e) => e.kind === 'tool');
         const outputs = tools.map((t) => (t.kind === 'tool' ? t.output : undefined));
         expect(outputs).toContain(searchOut);

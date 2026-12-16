@@ -739,7 +739,7 @@ describe('ActivityRail: Stop a command or monitor (T1)', () => {
     const one = taskRow('t1', 'command', 'npm run dev');
     const two = taskRow('t2', 'monitor', 'Watch the build log');
     const { container, set } = harness([one, two]);
-    stopOf('npm run dev')!.focus();
+    act(() => stopOf('npm run dev')!.focus());
     set([{ ...one, stopping: true }, two]);
     await waitFor(() => document.activeElement === jumpOf('npm run dev'));
     set([two]);
@@ -972,7 +972,7 @@ describe('ActivityRail: Delete a schedule (T3)', () => {
     const one = scheduleRow('s1', 'Check the deploy', 'paused');
     const two = scheduleRow('s2', 'Nightly report', 'paused');
     const { container, set } = harness([one, two]);
-    deleteOf('Check the deploy')!.focus();
+    act(() => deleteOf('Check the deploy')!.focus());
     set([{ ...one, state: 'opening' }, two]);
     await waitFor(() => document.activeElement === jumpOf('Check the deploy'));
     expect(jumpOf('Check the deploy')!.textContent).toContain(a.opening);

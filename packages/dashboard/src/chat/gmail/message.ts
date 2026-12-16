@@ -9,6 +9,8 @@ import type { GmailAttachment } from './result-text.js';
 
 /** Bytes of one part body that are decoded at most. */
 const PART_MAX_BYTES = 2 * 1024 * 1024;
+/** Distinct character references a plain part may hold and still be decoded; more keeps it as written. */
+const REFERENCES_MAX = 64;
 const PARTS_MAX = 200;
 const DEPTH_MAX = 12;
 const LINK_MAX_CHARS = 120;
@@ -79,9 +81,17 @@ function walk(part: Record<string, unknown>, out: Walked, depth: number, seen: {
       .filter((p): p is Record<string, unknown> => p !== null);
     if (mime === 'multipart/alternative') {
       const plain = children.find((c) => text(c.mimeType).toLowerCase() === 'text/plain');
-      const chosen = plain ?? children.find((c) => text(c.mimeType).toLowerCase() === 'text/html') ?? children.at(-1);
+      const html = children.find((c) => text(c.mimeType).toLowerCase() === 'text/html');
+      const chosen = plain ?? html ?? children.at(-1);
+      const fixed =
+        plain !== undefined && html !== undefined && text(plain.filename) === '' ? decodedPlain(plain, html) : null;
       for (const c of children) {
-        if (c === chosen || text(c.filename) !== '') walk(c, out, depth + 1, seen);
+        if (c === chosen && fixed !== null) {
+          if (depth + 1 <= DEPTH_MAX && seen.parts < PARTS_MAX) {
+            seen.parts += 1;
+            out.plain.push(fixed);
+          }
+        } else if (c === chosen || text(c.filename) !== '') walk(c, out, depth + 1, seen);
       }
       return;
     }
@@ -89,13 +99,78 @@ function walk(part: Record<string, unknown>, out: Walked, depth: number, seen: {
     return;
   }
   if (mime !== 'text/plain' && mime !== 'text/html') return;
-  const data = text(body?.data);
-  if (data === '' || data.length > (PART_MAX_BYTES * 4) / 3 + 4) return;
-  const bytes = base64UrlBytes(data);
-  if (bytes === null) return;
-  const decoded = decodeBytes(bytes, charsetOf(header(part, 'Content-Type')));
+  const decoded = partText(part);
+  if (decoded === null) return;
   if (mime === 'text/plain') out.plain.push(decoded);
   else out.html.push(decoded);
+}
+
+/** The decoded body of one leaf part in its charset; null when it has none or it is too large. */
+function partText(part: Record<string, unknown>): string | null {
+  const data = text(record(part.body)?.data);
+  if (data === '' || data.length > (PART_MAX_BYTES * 4) / 3 + 4) return null;
+  const bytes = base64UrlBytes(data);
+  if (bytes === null) return null;
+  return decodeBytes(bytes, charsetOf(header(part, 'Content-Type')));
+}
+
+/**
+ * The plain part with its character references decoded, when it is the HTML part with the tags cut: QQ Mail writes
+ * `Time &nbsp; Tuesday` so. Only a reference that ends in `;` counts (`?id=37&copy=1` stays a URL). Null keeps the plain
+ * part as written: it holds no such reference, the HTML source lacks one of them, the HTML shows a reference as text
+ * (written on purpose, as in a code sample), or decoding would make {@link trimQuoted} cut another line.
+ */
+function decodedPlain(plain: Record<string, unknown>, html: Record<string, unknown>): string | null {
+  const value = partText(plain);
+  if (value === null) return null;
+  const written = new Set<string>();
+  const lines = value.split('\n');
+  const decoded = lines.map((line) => decodeTerminated(line, written));
+  if (written.size === 0 || written.size > REFERENCES_MAX) return null;
+  const markup = partText(html);
+  if (markup === null || showsReference(markup)) return null;
+  for (const reference of written) if (!markup.includes(reference)) return null;
+  for (let i = 0; i < lines.length; i++) {
+    const was = lines[i]!;
+    const now = decoded[i]!;
+    if (now.trimStart().startsWith('>') !== was.trimStart().startsWith('>')) return null;
+    if (isQuoteHead(now, decoded[i + 1]) !== isQuoteHead(was, lines[i + 1])) return null;
+  }
+  return decoded.join('\n');
+}
+
+/**
+ * The text with each reference that ends in `;` decoded, and added to `written` as written. A reference with no `;`,
+ * or one that decodes to a line break, stays as written.
+ */
+function decodeTerminated(value: string, written: Set<string>): string {
+  let out = '';
+  let from = 0;
+  let amp = value.indexOf('&');
+  while (amp !== -1) {
+    const entity = entityAt(value, amp);
+    if (entity !== null && value[entity.end - 1] === ';' && !/[\r\n]/.test(entity.text)) {
+      written.add(value.slice(amp, entity.end));
+      out += value.slice(from, amp) + entity.text;
+      from = entity.end;
+      amp = value.indexOf('&', from);
+    } else {
+      amp = value.indexOf('&', amp + 1);
+    }
+  }
+  return out + value.slice(from);
+}
+
+/** Whether the HTML source shows a reference as text: an escaped ampersand that starts one (`&amp;nbsp;`). */
+function showsReference(markup: string): boolean {
+  for (let amp = markup.indexOf('&'); amp !== -1; amp = markup.indexOf('&', amp + 1)) {
+    const entity = entityAt(markup, amp);
+    if (entity?.text !== '&') continue;
+    const probe = `&${markup.slice(entity.end, entity.end + 12)}`;
+    const shown = entityAt(probe, 0);
+    if (shown !== null && probe[shown.end - 1] === ';') return true;
+  }
+  return false;
 }
 
 export interface MessageText {

@@ -818,7 +818,8 @@ describe('RemoteFolderDialog + pickFolder', () => {
       api!.emitLive({ type: 'remote', state: localState });
     });
 
-    expect(await pickPromise).toBeNull();
+    // The live event reaches the page while the pick settles, so the wait is inside `act`.
+    expect(await act(() => pickPromise)).toBeNull();
     await waitFor(() => document.querySelector('[role="dialog"]') === null);
     expect(getDraftHostScope()).toBe('local');
   });
@@ -1152,9 +1153,11 @@ describe('Host-scoped Chat/Work drafts & Work folder isolation', () => {
 
     // Forgetting a conversation in its own host STILL blocks stale scope-targeted restoration.
     const staleForgetEpoch = placeForgetEpochInScope('local', 'conv-busy-1');
-    setDraftHostScope('local');
-    forgetPlace('conv-busy-1');
-    setDraftHostScope('remote:studio-1');
+    act(() => {
+      setDraftHostScope('local');
+      forgetPlace('conv-busy-1');
+      setDraftHostScope('remote:studio-1');
+    });
     const att: DraftAttachment = {
       id: 'att-deleted',
       kind: 'file',

@@ -146,12 +146,13 @@ it('only reads state on open and refreshes when Check again or Check status is p
   await act(async () => {});
   expect(call.mock.calls.every(([request]) => request.method === 'GET')).toBe(true);
   for (const label of ['Check again', 'Check status']) {
-    await vi.waitFor(() => expect(buttonText(page!, label).disabled).toBe(false));
+    await waitFor(() => !buttonText(page!, label).disabled);
     call.mockClear();
     await act(async () => buttonText(page!, label).click());
-    await vi.waitFor(() =>
-      expect(call.mock.calls.map(([request]) => request.body?.action).filter(Boolean)).toEqual(['refresh']),
-    );
+    const actions = (): unknown[] => call.mock.calls.map(([request]) => request.body?.action).filter(Boolean);
+    // The harness wait polls inside `act`: the refresh reply re-renders the page.
+    await waitFor(() => actions().length > 0);
+    expect(actions()).toEqual(['refresh']);
   }
 });
 
@@ -163,7 +164,7 @@ it('reads state again when the window regains focus', async () => {
   await act(async () => {
     window.dispatchEvent(new Event('focus'));
   });
-  await vi.waitFor(() => expect(call.mock.calls.some(([request]) => request.method === 'GET')).toBe(true));
+  await waitFor(() => call.mock.calls.some(([request]) => request.method === 'GET'));
 });
 
 it('shows the model and command the agents will use', async () => {

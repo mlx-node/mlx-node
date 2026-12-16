@@ -18,7 +18,7 @@ import { TitleBar } from '../ui/src/shell/title-bar.js';
 import { TabPage } from '../ui/src/shell/web-page.js';
 import { WindowDragStrip } from '../ui/src/shell/window-chrome.js';
 import { cssRules, cssValue } from './helpers/css-rules.js';
-import { mount, unmountAll } from './helpers/mount.js';
+import { flush, mount, unmountAll } from './helpers/mount.js';
 
 afterEach(() => {
   unmountAll();
@@ -307,7 +307,7 @@ describe('TabPage agent UX fixes', () => {
     crash: 0,
   };
 
-  it('disables Copy link and Open in Browser on about:blank, guards crashed Reload while locked, and jumps to chat on asking shield click', () => {
+  it('disables Copy link and Open in Browser on about:blank, guards crashed Reload while locked, and jumps to chat on asking shield click', async () => {
     let currentPath = '';
     function Spy() {
       const loc = useLocation();
@@ -367,5 +367,7 @@ describe('TabPage agent UX fixes', () => {
     );
     const unlockedReload = [...unlocked.querySelectorAll('button')].find((b) => b.textContent === WEB.reloadPage);
     expect(unlockedReload).not.toBeUndefined();
+    // The second mount's exits end inside an `act`, not after the test.
+    await flush();
   });
 });

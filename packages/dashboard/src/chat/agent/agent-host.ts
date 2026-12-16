@@ -1313,6 +1313,9 @@ export class AgentHost {
   /** Work: the app's `read-pdf`, as the last agent start found it in the agent home; null when that file is not the app's. */
   private appWorkflow: AppWorkflow | null = null;
   private running: Running | null = null;
+  /** An in-flight endpoint check, and at most one trailing follow-up check queued behind it. */
+  private endpointCheck: Promise<void> | null = null;
+  private endpointCheckQueued: Promise<void> | null = null;
   /** A process being stopped: it holds no new work, and the next start waits for its exit. */
   private retiring: Running | null = null;
   private starting: Promise<Running> | null = null;
@@ -1848,8 +1851,33 @@ export class AgentHost {
    * Re-reads the endpoint while turns run (on runtime events). A missing file cancels every running turn as
    * `inference-lost`; a missing or changed one stops every workflow run (the process holds the old address and
    * token, so its helpers can never reach the engine again) and marks the engine lost.
+   *
+   * Overlapping calls collapse into at most one in-flight probe plus one trailing follow-up probe after the in-flight
+   * probe settles, so bursts never stack concurrent reads and a stop/change transition during an in-flight probe is
+   * never dropped.
    */
-  async checkEndpoint(): Promise<void> {
+  checkEndpoint(): Promise<void> {
+    if (this.running === null) return Promise.resolve();
+    if (this.endpointCheck !== null) {
+      if (this.endpointCheckQueued !== null) return this.endpointCheckQueued;
+      const inFlight = this.endpointCheck;
+      const queued: Promise<void> = inFlight
+        .catch(() => {})
+        .then(() => {
+          if (this.endpointCheckQueued === queued) this.endpointCheckQueued = null;
+          return this.checkEndpoint();
+        });
+      this.endpointCheckQueued = queued;
+      return queued;
+    }
+    const current: Promise<void> = this.runCheckEndpoint().finally(() => {
+      if (this.endpointCheck === current) this.endpointCheck = null;
+    });
+    this.endpointCheck = current;
+    return current;
+  }
+
+  private async runCheckEndpoint(): Promise<void> {
     const running = this.running;
     if (running === null) return;
     const endpoint = await this.opts.readEndpoint();

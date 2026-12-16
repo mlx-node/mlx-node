@@ -988,10 +988,6 @@ assert nothing at all.
 
 ```bash
 MLX_COLD_CACHE_DIR=$(mktemp -d) \
-  MLX_TEST_MODEL_PATH=~/.mlx-node/models/qwen3-0.6b-mlx-bf16 \
-  cargo test -p mlx-core --features e2e-tests --test qwen3_cold_tier_parity -- --ignored --test-threads=1 --nocapture
-
-MLX_COLD_CACHE_DIR=$(mktemp -d) \
   MLX_TEST_MODEL_PATH=~/.mlx-node/models/lfm2.5-1.2b-thinking-mlx \
   cargo test -p mlx-core --features e2e-tests --test lfm2_cold_tier_parity -- --ignored --exact \
     --test-threads=1 --nocapture lfm2_cold_tier_restart_parity
@@ -1004,8 +1000,8 @@ MLX_PAGED_PREFILL_CHUNK_SIZE=64 MLX_COLD_CACHE_DIR=$(mktemp -d) \
 
 The small-checkpoint gates run in CI, on the existing `model-test` matrix legs
 that already download and convert the checkpoint they need (`.github/workflows/ci.yml`):
-`qwen3_cold_tier_parity` on the `qwen3` leg, `lfm2_cold_tier_parity` on the LFM2.5
-leg, and `gemma4_grouped_cold_tier_parity` on the Gemma4 QAT PR leg.
+`lfm2_cold_tier_parity` on the LFM2.5 leg, and `gemma4_grouped_cold_tier_parity`
+on the Gemma4 QAT PR leg.
 
 The real-weights gate that stays local-only stays that way because of its
 CHECKPOINT, not its runtime:
@@ -1057,13 +1053,11 @@ Before `use_block_paged_cache` defaults can flip from `Some(false)` to enabled, 
 
 | Test                                                            | Gate env var                     |
 | --------------------------------------------------------------- | -------------------------------- |
-| `crates/mlx-core/tests/qwen3_paged_vs_flat_parity.rs`           | `MLX_TEST_MODEL_PATH`            |
 | `crates/mlx-core/tests/lfm2_paged_vs_flat_parity.rs`            | `MLX_TEST_MODEL_PATH`            |
 | `crates/mlx-core/tests/gemma4_paged_vs_flat_parity.rs`          | `MLX_TEST_MODEL_PATH`            |
 | `crates/mlx-core/tests/nemotron_h_paged_vs_flat_parity.rs`      | `MLX_TEST_MODEL_PATH`            |
 | `crates/mlx-core/tests/nemotron_h_concurrent_batched_parity.rs` | `MLX_TEST_NEMOTRON_H_MODEL_PATH` |
 | `crates/mlx-core/tests/nemotron_h_mtp_midcycle_state.rs`        | `MLX_TEST_NEMOTRON_H_MODEL_PATH` |
-| `__test__/models/qwen3-paged-zero-delta.test.ts`                | `QWEN3_PAGED_PARITY_MODEL_PATH`  |
 
 The three NemotronH gates do **not** all read the same env var — `nemotron_h_paged_vs_flat_parity.rs`
 (`resolve_source_model`) reads the generic `MLX_TEST_MODEL_PATH`, while
@@ -1129,15 +1123,13 @@ docstring for the current, authoritative list — it also records that invariant
 at 1-token granularity on the v3 checkpoint, which is exactly why the numeric one leads. The gate
 needs a checkpoint that actually carries an MTP head.
 
-All Rust tests are `#[ignore]` and skip cleanly without the env var; the zero-delta TS test uses `it.runIf`. Example invocation:
+All Rust tests are `#[ignore]` and skip cleanly without the env var. Example invocation:
 
 ```bash
-MLX_TEST_MODEL_PATH=./.cache/models/qwen3-0.6b-mlx-bf16 \
-  cargo test -p mlx-core --features e2e-tests --test qwen3_paged_vs_flat_parity \
-  -- --ignored --nocapture
-
-QWEN3_PAGED_PARITY_MODEL_PATH=./.cache/models/qwen3-0.6b-mlx-bf16 \
-  yarn test __test__/models/qwen3-paged-zero-delta.test.ts
+ckpt="$PWD/.cache/models/lfm2.5-1.2b-thinking-mlx-bf16"
+test -f "$ckpt/config.json" && MLX_TEST_MODEL_PATH="$ckpt" \
+  cargo test -p mlx-core --test lfm2_paged_vs_flat_parity \
+  -- --ignored --test-threads=1 --nocapture
 ```
 
 Pass criteria: byte-equal `text` and `numTokens` between flat and paged on every prompt; byte-equal across a two-turn dialog (validates `find_cached_prefix` + `finalize_turn_keep_live` cross-turn semantics).

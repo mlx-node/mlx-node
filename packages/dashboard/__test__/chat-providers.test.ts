@@ -21,7 +21,6 @@ import type { KeyedProviderId, ProviderId, ProvidersResponse } from '../src/chat
 import { validateKey } from '../src/chat/providers/validate.js';
 import { routeError } from '../src/chat/route-errors.js';
 import { providerIdParam, providerKeyInput, providerSelectionInput } from '../src/chat/route-input.js';
-import type { ChatService } from '../src/chat/service.js';
 import { formatErrorText } from '../src/chat/web/result-text.js';
 import { createDashboardRuntime, type DashboardRuntime } from '../src/runtime.js';
 import {
@@ -30,6 +29,7 @@ import {
   FAKE_AGENT,
   INFERENCE_TOKEN,
   NO_NETWORK,
+  page,
   readScenario,
   until,
   type Json,
@@ -154,15 +154,6 @@ function filesUnder(dir: string): Array<[string, string]> {
     }
   }
   return out;
-}
-
-/** Grows by one entry each time a turn of the conversation ends. */
-function turnEnds(svc: ChatService, id: string): number[] {
-  const ends: number[] = [];
-  svc.watchConversation(id, (event) => {
-    if (event.type === 'turn' && event.turn === null) ends.push(ends.length);
-  });
-  return ends;
 }
 
 /** Every 8-character window of the marker. */
@@ -722,17 +713,17 @@ describe('key cache', () => {
       providers: (p) => new ProvidersService({ paths: p, secrets: store, fetch: NO_NETWORK }),
     });
     try {
-      const { conversation } = await fake.service.create({ mode: 'chat', text: 'hello' });
-      const ends = turnEnds(fake.service, conversation.id);
-      await until(() => ends.length === 1, 5_000);
-      await fake.service.prompt(conversation.id, 'second');
-      await until(() => ends.length === 2, 5_000);
+      const { conversation, turnId } = await fake.service.create({ mode: 'chat', text: 'hello' });
+      // The real agent: a restarted Control Panel finds the conversation only in the session the agent stored. A turn
+      // may end before the page attaches.
+      const watch = page(fake.service, conversation.id);
+      await watch.endOf(turnId);
+      await watch.endOf((await fake.service.prompt(conversation.id, 'second')).turnId);
       expect(store.calls).toHaveLength(4);
       await fake.service.close();
       const svc = fake.restart();
-      const cold = turnEnds(svc, conversation.id);
-      await svc.prompt(conversation.id, 'after a restart');
-      await until(() => cold.length === 1, 5_000);
+      const cold = page(svc, conversation.id);
+      await cold.endOf((await svc.prompt(conversation.id, 'after a restart')).turnId);
       expect(fake.sent().filter((m) => m.method === 'session/load')).toHaveLength(1);
       expect(store.calls).toHaveLength(8);
       expect(store.calls.filter((c) => !c.startsWith('get '))).toEqual([]);
@@ -924,19 +915,19 @@ describe('a change and the agent hosts', () => {
       },
     });
     try {
-      const { conversation } = await fake.service.create({ mode: 'chat', text: 'slow please' });
-      const ends = turnEnds(fake.service, conversation.id);
+      const { conversation, turnId } = await fake.service.create({ mode: 'chat', text: 'slow please' });
+      // The real agent, as the host restarts its process: a turn may end before the page attaches.
+      const watch = page(fake.service, conversation.id);
       await until(() => fake.sent().some((m) => m.method === 'session/prompt'), 5_000);
       const svc = holder.svc!;
       await svc.putKey('exa', 'exa-key-0001');
       expect((await svc.list()).applyPending).toBe(true);
       expect((await fake.service.state()).providers).toMatchObject({ search: 'exa', applyPending: true });
       const starts = (): number => fake.records().filter((r) => r.kind === 'start').length;
-      await until(() => ends.length === 1, 5_000);
+      await watch.endOf(turnId);
       await until(() => !svc.summary().applyPending, 5_000);
       expect(starts()).toBe(1);
-      await fake.service.prompt(conversation.id, 'hello again');
-      await until(() => ends.length === 2, 5_000);
+      await watch.endOf((await fake.service.prompt(conversation.id, 'hello again')).turnId);
       expect(starts()).toBe(2);
       const load = fake.sent().filter((m) => m.method === 'session/load');
       expect(load).toHaveLength(1);
@@ -987,21 +978,21 @@ describe('a change and the agent hosts', () => {
       },
     });
     try {
-      const { conversation } = await fake.service.create({ mode: 'chat', text: 'hello' });
-      const ends = turnEnds(fake.service, conversation.id);
-      await until(() => ends.length === 1, 5_000);
+      const { conversation, turnId } = await fake.service.create({ mode: 'chat', text: 'hello' });
+      // The real agent, as the host restarts its process: a turn may end before the page attaches.
+      const watch = page(fake.service, conversation.id);
+      await watch.endOf(turnId);
       const svc = holder.svc!;
       await svc.putKey('exa', 'exa-key-0001');
       await until(() => !svc.summary().applyPending, 5_000);
-      await fake.service.prompt(conversation.id, 'slow please');
+      const slow = await fake.service.prompt(conversation.id, 'slow please');
       await until(() => fake.sent().filter((m) => m.method === 'session/prompt').length === 2, 5_000);
       expect((await svc.putKey('exa', 'exa-key-0002')).check).toBe('ok');
-      await until(() => ends.length === 2, 5_000);
+      await watch.endOf(slow.turnId);
       await svc.settled();
       expect(provider(await svc.list(), 'exa').check).toBe('ok');
       await until(() => !svc.summary().applyPending, 5_000);
-      await fake.service.prompt(conversation.id, 'search now');
-      await until(() => ends.length === 3, 5_000);
+      await watch.endOf((await fake.service.prompt(conversation.id, 'search now')).turnId);
       await until(() => svc.summary().searchCheck === 'rejected', 5_000);
     } finally {
       await fake.close();

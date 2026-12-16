@@ -63,6 +63,7 @@ import {
   workflowRun,
   type ThreadSample,
 } from './helpers/chat-thread-fixtures.js';
+import { flush } from './helpers/mount.js';
 import { runView } from './helpers/run-views.js';
 import { allByRole, byRole, skipAnimations, waitFor } from './render.js';
 
@@ -1162,6 +1163,187 @@ describe('ChatThread: outcomes and actions', () => {
     );
     expect(container.textContent).toContain(CHAT.outcomes['stopped-stored']);
     expect(container.textContent).not.toContain(CHAT.outcomes.denied);
+  });
+
+  it('preserves a prior cancelled turn live outcome while a wake turn runs on fresh mount and same-frame transition', () => {
+    const cancelledTurn = [user('Run the build', 1_000), answer('Building…', 1_500), end('cancelled', 2_000)];
+    const wakeEntry = { kind: 'wake' as const, ts: 2_500, cause: 'notifications' as const, text: 'Build finished' };
+    const wakeRunning = {
+      turnId: 'w1',
+      phase: 'running' as const,
+      startedAt: 2_500,
+      wait: null,
+      origin: 'wake' as const,
+    };
+    const lostEnd = { turnId: 't1', outcome: 'inference-lost' as const };
+
+    // Fresh mount while the wake is already running: prior cancelled turn keeps its live outcome instead of stopped-stored.
+    const mountedFresh = mount(
+      threadOf(
+        {
+          mode: 'work',
+          entries: [...cancelledTurn, wakeEntry, answer('Checking results…', 2_600)],
+          turns: [],
+          turn: wakeRunning,
+          lastEnd: lostEnd,
+        },
+        { conversationId: 'wake-fresh' },
+      ),
+    );
+    expect(mountedFresh.textContent).toContain(CHAT.outcomes['inference-lost']);
+    expect(mountedFresh.textContent).not.toContain(CHAT.outcomes['stopped-stored']);
+
+    // Once the wake finishes, the earlier turn still retains its live outcome.
+    rerender(
+      threadOf(
+        {
+          mode: 'work',
+          entries: [...cancelledTurn, wakeEntry, answer('Build passed.', 2_800), end('end_turn', 3_000)],
+          turns: [],
+          turn: null,
+          lastEnd: { turnId: 'w1', outcome: 'completed' },
+        },
+        { conversationId: 'wake-fresh' },
+      ),
+    );
+    expect(mountedFresh.textContent).toContain(CHAT.outcomes['inference-lost']);
+    expect(mountedFresh.textContent).not.toContain(CHAT.outcomes['stopped-stored']);
+
+    // Same-frame transition from running turn 1 directly into a running wake with turn 1's lastEnd.
+    rerender(
+      threadOf(
+        {
+          mode: 'work',
+          entries: [user('Run the build', 1_000), answer('Building…', 1_500)],
+          turns: [],
+          turn: { turnId: 't1', phase: 'running', startedAt: 1_000, wait: null },
+          lastEnd: null,
+        },
+        { conversationId: 'wake-same-frame' },
+      ),
+    );
+    rerender(
+      threadOf(
+        {
+          mode: 'work',
+          entries: [...cancelledTurn, wakeEntry],
+          turns: [],
+          turn: wakeRunning,
+          lastEnd: lostEnd,
+        },
+        { conversationId: 'wake-same-frame' },
+      ),
+    );
+    expect(mountedFresh.textContent).toContain(CHAT.outcomes['inference-lost']);
+    expect(mountedFresh.textContent).not.toContain(CHAT.outcomes['stopped-stored']);
+
+    // Does not misattribute an already-placed lastEnd to a later ended turn.
+    const secondCancelled = [user('Second run', 4_000), end('cancelled', 5_000)];
+    const wake2 = { kind: 'wake' as const, ts: 5_500, cause: 'notifications' as const, text: 'Done' };
+    rerender(
+      threadOf(
+        {
+          mode: 'work',
+          entries: [...cancelledTurn, ...secondCancelled, wake2],
+          turns: [],
+          turn: { turnId: 'w2', phase: 'running', startedAt: 5_500, wait: null, origin: 'wake' },
+          lastEnd: lostEnd,
+        },
+        { conversationId: 'wake-same-frame' },
+      ),
+    );
+    expect(mountedFresh.textContent).toContain(CHAT.outcomes['inference-lost']);
+    expect(mountedFresh.textContent).toContain(CHAT.outcomes['stopped-stored']);
+
+    // Intermediate frame where the wake entry arrives with turn: null before turn: { origin: 'wake' } arrives.
+    rerender(
+      threadOf(
+        {
+          mode: 'work',
+          entries: [...cancelledTurn, wakeEntry],
+          turns: [],
+          turn: null,
+          lastEnd: lostEnd,
+        },
+        { conversationId: 'wake-intermediate' },
+      ),
+    );
+    rerender(
+      threadOf(
+        {
+          mode: 'work',
+          entries: [...cancelledTurn, wakeEntry],
+          turns: [],
+          turn: wakeRunning,
+          lastEnd: lostEnd,
+        },
+        { conversationId: 'wake-intermediate' },
+      ),
+    );
+    expect(mountedFresh.textContent).toContain(CHAT.outcomes['inference-lost']);
+    expect(mountedFresh.textContent).not.toContain(CHAT.outcomes['stopped-stored']);
+    rerender(
+      threadOf(
+        {
+          mode: 'work',
+          entries: [...cancelledTurn, wakeEntry, answer('Build passed.', 2_800), end('end_turn', 3_000)],
+          turns: [],
+          turn: null,
+          lastEnd: { turnId: 'w1', outcome: 'completed' },
+        },
+        { conversationId: 'wake-intermediate' },
+      ),
+    );
+    expect(mountedFresh.textContent).toContain(CHAT.outcomes['inference-lost']);
+    expect(mountedFresh.textContent).not.toContain(CHAT.outcomes['stopped-stored']);
+
+    // A dropped/hook-blocked prompt outcome must never attach to an earlier finished turn during or after a wake.
+    const completedTurn = [user('Run the build', 1_000), answer('Done.', 1_500), end('end_turn', 2_000)];
+    const blockedEnd = { turnId: 'blocked-turn', outcome: 'hook-stopped' as const, blocked: 'blocked prompt' };
+    rerender(
+      threadOf(
+        {
+          mode: 'work',
+          entries: [...completedTurn, wakeEntry],
+          turns: [],
+          turn: wakeRunning,
+          lastEnd: blockedEnd,
+        },
+        { conversationId: 'wake-blocked-prompt' },
+      ),
+    );
+    expect(mountedFresh.textContent).not.toContain(CHAT.outcomes['hook-stopped']);
+    rerender(
+      threadOf(
+        {
+          mode: 'work',
+          entries: [...completedTurn, wakeEntry, answer('Build passed.', 2_800), end('end_turn', 3_000)],
+          turns: [],
+          turn: null,
+          lastEnd: { turnId: 'w1', outcome: 'completed' },
+        },
+        { conversationId: 'wake-blocked-prompt' },
+      ),
+    );
+    expect(mountedFresh.textContent).not.toContain(CHAT.outcomes['hook-stopped']);
+
+    // If turn: { origin: 'wake' } arrives before the wake entry itself and the latest prompt has no turn-end,
+    // never misattribute that prompt's lastEnd onto an even earlier cancelled turn.
+    const failedPromptNoEnd = [user('Failed prompt', 4_000)];
+    rerender(
+      threadOf(
+        {
+          mode: 'work',
+          entries: [...cancelledTurn, ...failedPromptNoEnd],
+          turns: [],
+          turn: wakeRunning,
+          lastEnd: { turnId: 'u1', outcome: 'model-error' },
+        },
+        { conversationId: 'wake-before-entry' },
+      ),
+    );
+    expect(mountedFresh.textContent).not.toContain(CHAT.outcomes['model-error']);
+    expect(mountedFresh.textContent).toContain(CHAT.outcomes['stopped-stored']);
   });
 
   it('the length limit offers Continue', () => {
@@ -2687,7 +2869,7 @@ describe('ChatThread: pictures in tool results', () => {
       (b.getAttribute('aria-label') ?? '').startsWith(CHAT.workRead[1]),
     ) as HTMLButtonElement[];
 
-  it('the read row says "1 picture · 412 KB" or "3 of 12 pages · 1.4 MB" and has no Output', () => {
+  it('the read row says "1 picture · 412 KB" or "3 of 12 pages · 1.4 MB" and has no Output', async () => {
     const container = mount(
       threadOf(
         { mode: 'work', entries: [user('Look', T0), shot, pdf, end()], turns: [], turn: null, lastEnd: null },
@@ -2708,6 +2890,8 @@ describe('ChatThread: pictures in tool results', () => {
     );
     expect(list.querySelectorAll('[data-state="loading"]')).toHaveLength(3);
     expect(byRole(container, 'figure', CHAT.output)).toBeNull();
+    // The reads end (no API: gone) inside an `act`, not after the test.
+    await flush();
   });
 
   it('a read row with no pictures keeps its plain detail and its Output', () => {
