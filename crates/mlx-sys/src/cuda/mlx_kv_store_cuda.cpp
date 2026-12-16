@@ -2,12 +2,15 @@
 
 #include <cmath>
 #include <cstdio>
+#include <optional>
 #include <stdexcept>
+#include <utility>
 #include <vector>
 
 #ifdef MLX_NODE_CUDA_ENABLED
 #include "mlx_cuda_ops.h"
 #include "mlx/primitives.h"
+#include "mlx/transforms_impl.h"
 #endif
 
 namespace {
@@ -33,13 +36,35 @@ class QkNormRopeKvStoreCuda final : public Primitive {
       int32_t rope_dims,
       float rope_base,
       float rope_scale,
-      int32_t offset)
+      int32_t offset,
+      int32_t rope_offset,
+      bool precise_f32 = false,
+      bool traditional = false,
+      bool apply_norm = true,
+      bool q_out_bthd = false)
       : Primitive(stream),
         eps_(eps),
         rope_dims_(rope_dims),
         rope_base_(rope_base),
         rope_scale_(rope_scale),
-        offset_(offset) {}
+        offset_(offset),
+        rope_offset_(rope_offset),
+        precise_f32_(precise_f32 && apply_norm),
+        traditional_(traditional),
+        apply_norm_(apply_norm),
+        q_out_bthd_(q_out_bthd) {}
+
+  QkNormRopeKvStoreCuda(
+      Stream stream,
+      float eps,
+      int32_t rope_dims,
+      float rope_base,
+      float rope_scale,
+      int32_t offset)
+      : QkNormRopeKvStoreCuda(
+            stream, eps, rope_dims, rope_base, rope_scale, offset, offset,
+            /*precise_f32=*/false, /*traditional=*/false, /*apply_norm=*/true,
+            /*q_out_bthd=*/false) {}
 
   void eval_cpu(const std::vector<array>&, std::vector<array>&) override {
     throw std::runtime_error("QkNormRopeKvStoreCuda requires CUDA");
@@ -47,6 +72,11 @@ class QkNormRopeKvStoreCuda final : public Primitive {
 
   void eval_gpu(const std::vector<array>& inputs,
                 std::vector<array>& outputs) override {
+    const size_t expected_inputs = apply_norm_ ? 7u : 5u;
+    if (inputs.size() != expected_inputs) {
+      throw std::invalid_argument("QkNormRopeKvStoreCuda: unexpected input count");
+    }
+
     auto& encoder = cu::get_command_encoder(stream());
     auto ensure_last_contiguous = [&](const array& x) {
       if (x.strides(3) == 1) {
@@ -60,10 +90,14 @@ class QkNormRopeKvStoreCuda final : public Primitive {
     const array q_in = ensure_last_contiguous(inputs[0]);
     const array k_in = ensure_last_contiguous(inputs[1]);
     const array v_in = ensure_last_contiguous(inputs[2]);
-    const array q_w = cu::ensure_row_contiguous_aligned<4>(inputs[3], stream(), encoder);
-    const array k_w = cu::ensure_row_contiguous_aligned<4>(inputs[4], stream(), encoder);
-    const array& k_cache = inputs[5];
-    const array& v_cache = inputs[6];
+    std::optional<array> q_w;
+    std::optional<array> k_w;
+    if (apply_norm_) {
+      q_w.emplace(cu::ensure_row_contiguous_aligned<8>(inputs[3], stream(), encoder));
+      k_w.emplace(cu::ensure_row_contiguous_aligned<8>(inputs[4], stream(), encoder));
+    }
+    const array& k_cache = inputs[apply_norm_ ? 5u : 3u];
+    const array& v_cache = inputs[apply_norm_ ? 6u : 4u];
 
     const int B = q_in.shape(0);
     const int T = q_in.shape(1);
@@ -71,37 +105,78 @@ class QkNormRopeKvStoreCuda final : public Primitive {
     const int D = q_in.shape(3);
     const int Hkv = k_in.shape(2);
     const int cap = k_cache.shape(2);
-    if (B < 1 || T < 1 || Hq < 1 || Hkv < 1 || D < 2 || D > 1024 || (D & 1) != 0 ||
+    const auto dt = q_in.dtype();
+    const auto expected_w_dt = precise_f32_ ? float32 : dt;
+    auto cache_strides_ok = [&](const array& c) {
+      return c.strides(3) == 1 &&
+          (cap <= 1 || c.strides(2) >= D) &&
+          (Hkv <= 1 ||
+           (c.strides(1) >= static_cast<int64_t>(cap) * D &&
+            (cap <= 1 || c.strides(1) / cap >= c.strides(2)))) &&
+          (B <= 1 ||
+           (c.strides(0) >= static_cast<int64_t>(Hkv) * cap * D &&
+            (Hkv <= 1 || c.strides(0) / Hkv >= c.strides(1)) &&
+            (Hkv > 1 || cap <= 1 || c.strides(0) / cap >= c.strides(2))));
+    };
+    const bool valid_weights = !apply_norm_ ||
+        (q_w->ndim() == 1 && q_w->shape(0) == D &&
+         k_w->ndim() == 1 && k_w->shape(0) == D &&
+         q_w->dtype() == expected_w_dt && k_w->dtype() == expected_w_dt);
+    if (B < 1 || B > 65535 || T < 1 || Hq < 1 || Hkv < 1 ||
+        static_cast<int64_t>(Hq) + Hkv > 65535 ||
+        D < 2 || D > 4096 || (D & 1) != 0 ||
+        (dt != bfloat16 && dt != float32) ||
+        k_in.dtype() != dt || v_in.dtype() != dt ||
+        k_cache.dtype() != dt || v_cache.dtype() != dt ||
+        !valid_weights ||
         k_in.shape() != Shape{B, T, Hkv, D} || v_in.shape() != Shape{B, T, Hkv, D} ||
         k_cache.shape() != Shape{B, Hkv, cap, D} ||
         v_cache.shape() != Shape{B, Hkv, cap, D} ||
-        k_cache.strides(3) != 1 || v_cache.strides(3) != 1 ||
+        !cache_strides_ok(k_cache) || !cache_strides_ok(v_cache) ||
         offset_ < 0 || int64_t(offset_) + T > cap ||
-        rope_dims_ < 0 || rope_dims_ > D || (rope_dims_ & 1) != 0) {
-      throw std::invalid_argument("QkNormRopeKvStoreCuda: invalid shape or bounds");
+        rope_dims_ < 0 || rope_dims_ > D || (rope_dims_ & 1) != 0 ||
+        !(rope_base_ > 0.0f)) {
+      throw std::invalid_argument("QkNormRopeKvStoreCuda: invalid shape, dtype, or bounds");
     }
     const void* kc_ptr = k_cache.buffer().ptr();
     const void* vc_ptr = v_cache.buffer().ptr();
+    const bool aliases_weights = apply_norm_ &&
+        (kc_ptr == q_w->buffer().ptr() || kc_ptr == k_w->buffer().ptr() ||
+         vc_ptr == q_w->buffer().ptr() || vc_ptr == k_w->buffer().ptr());
     if (kc_ptr == vc_ptr ||
         kc_ptr == q_in.buffer().ptr() || kc_ptr == k_in.buffer().ptr() ||
         kc_ptr == v_in.buffer().ptr() ||
         vc_ptr == q_in.buffer().ptr() || vc_ptr == k_in.buffer().ptr() ||
-        vc_ptr == v_in.buffer().ptr()) {
+        vc_ptr == v_in.buffer().ptr() ||
+        aliases_weights) {
       throw std::invalid_argument("QkNormRopeKvStoreCuda: cache buffer aliases input");
     }
 
     auto& q_out = outputs[0];
     auto& k_cache_out = outputs[1];
     auto& v_cache_out = outputs[2];
-    q_out.set_data(cu::malloc_async(q_out.nbytes(), encoder));
+    if (q_out_bthd_ && T > 1 && Hq > 1) {
+      const int64_t q_out_sh = static_cast<int64_t>(D);
+      const int64_t q_out_st = static_cast<int64_t>(Hq) * D;
+      const int64_t q_out_sb = static_cast<int64_t>(T) * q_out_st;
+      q_out.set_data(
+          cu::malloc_async(q_out.nbytes(), encoder),
+          q_out.size(),
+          Strides{q_out_sb, q_out_sh, q_out_st, 1},
+          {/*contiguous=*/true, /*row_contiguous=*/false, /*col_contiguous=*/false});
+    } else {
+      q_out.set_data(cu::malloc_async(q_out.nbytes(), encoder));
+    }
     k_cache_out.copy_shared_buffer(k_cache);
     v_cache_out.copy_shared_buffer(v_cache);
 
     encoder.set_input_array(q_in);
     encoder.set_input_array(k_in);
     encoder.set_input_array(v_in);
-    encoder.set_input_array(q_w);
-    encoder.set_input_array(k_w);
+    if (apply_norm_) {
+      encoder.set_input_array(*q_w);
+      encoder.set_input_array(*k_w);
+    }
     // Do NOT call encoder.set_input_array(k_cache/v_cache): k_cache_out and
     // v_cache_out alias them and set_output_array already tracks dependencies
     // without inflating bytes_in_graph_ by the preallocated KV buffers.
@@ -109,17 +184,47 @@ class QkNormRopeKvStoreCuda final : public Primitive {
     encoder.set_output_array(k_cache_out);
     encoder.set_output_array(v_cache_out);
 
-    const char* entry = D == 256
-        ? "mlx_qk_norm_rope_kv_store_cuda_kernel<true>"
-        : "mlx_qk_norm_rope_kv_store_cuda_kernel<false>";
-    auto kernel = cu::jit_kernel(encoder.device(), kQkNormRopeKvCudaSrc, entry);
+    const int dt_idx = (dt == bfloat16) ? 0 : 1;
+    const int d_idx = (D == 64) ? 0 : (D == 128 ? 1 : (D == 256 ? 2 : 3));
+    const int w_idx = (apply_norm_ && precise_f32_ && dt != float32) ? 1 : 0;
+    const int trad_idx = traditional_ ? 1 : 0;
+    const int mode_idx = apply_norm_ ? (trad_idx * 2 + w_idx) : (4 + trad_idx);
+#define QKNR_KV_ENTRY_MODES(T, D)                                             \
+  {                                                                           \
+    "mlx_qk_norm_rope_kv_store_ext_cuda_kernel<" T "," D ",false,false,true>", \
+    "mlx_qk_norm_rope_kv_store_ext_cuda_kernel<" T "," D ",true,false,true>",  \
+    "mlx_qk_norm_rope_kv_store_ext_cuda_kernel<" T "," D ",false,true,true>",  \
+    "mlx_qk_norm_rope_kv_store_ext_cuda_kernel<" T "," D ",true,true,true>",   \
+    "mlx_qk_norm_rope_kv_store_ext_cuda_kernel<" T "," D ",false,false,false>", \
+    "mlx_qk_norm_rope_kv_store_ext_cuda_kernel<" T "," D ",false,true,false>", \
+  }
+#define QKNR_KV_ENTRY_DT(T)                                                   \
+  {                                                                           \
+    QKNR_KV_ENTRY_MODES(T, "64"),                                             \
+    QKNR_KV_ENTRY_MODES(T, "128"),                                            \
+    QKNR_KV_ENTRY_MODES(T, "256"),                                            \
+    QKNR_KV_ENTRY_MODES(T, "0"),                                              \
+  }
+    static constexpr const char* kEntries[2][4][6] = {
+        QKNR_KV_ENTRY_DT("nv_bfloat16"),
+        QKNR_KV_ENTRY_DT("float"),
+    };
+#undef QKNR_KV_ENTRY_DT
+#undef QKNR_KV_ENTRY_MODES
+    auto kernel = cu::jit_kernel(
+        encoder.device(), kQkNormRopeKvCudaSrc, kEntries[dt_idx][d_idx][mode_idx]);
 
     cu::KernelArgs args;
     args.append(q_in);
     args.append(k_in);
     args.append(v_in);
-    args.append(q_w);
-    args.append(k_w);
+    if (apply_norm_) {
+      args.append(*q_w);
+      args.append(*k_w);
+    } else {
+      args.append<CUdeviceptr>(0);
+      args.append<CUdeviceptr>(0);
+    }
     args.append(q_out);
     args.append(k_cache_out);
     args.append(v_cache_out);
@@ -131,6 +236,7 @@ class QkNormRopeKvStoreCuda final : public Primitive {
     args.append<float>(rope_scale_);
     args.append<float>(eps_);
     args.append<int32_t>(offset_);
+    args.append<int32_t>(rope_offset_);
     args.append<int64_t>(q_in.strides(0));
     args.append<int64_t>(q_in.strides(1));
     args.append<int64_t>(q_in.strides(2));
@@ -140,6 +246,8 @@ class QkNormRopeKvStoreCuda final : public Primitive {
     args.append<int64_t>(v_in.strides(0));
     args.append<int64_t>(v_in.strides(1));
     args.append<int64_t>(v_in.strides(2));
+    args.append<int64_t>(q_out.strides(1));
+    args.append<int64_t>(q_out.strides(2));
     args.append<int64_t>(k_cache.strides(0));
     args.append<int64_t>(k_cache.strides(1));
     args.append<int64_t>(k_cache.strides(2));
@@ -147,8 +255,9 @@ class QkNormRopeKvStoreCuda final : public Primitive {
     args.append<int64_t>(v_cache.strides(1));
     args.append<int64_t>(v_cache.strides(2));
 
+    const uint32_t block_x = (D == 64) ? 64u : 128u;
     encoder.add_kernel_node_raw(
-        kernel, dim3(T, Hq + Hkv, B), dim3(128, 1, 1), {}, 0, args.args());
+        kernel, dim3(T, Hq + Hkv, B), dim3(block_x, 1, 1), {}, 0, args.args());
   }
 
   DEFINE_NAME(QkNormRopeKvStoreCuda)
@@ -156,14 +265,20 @@ class QkNormRopeKvStoreCuda final : public Primitive {
     const auto* rhs = dynamic_cast<const QkNormRopeKvStoreCuda*>(&other);
     return rhs && rhs->eps_ == eps_ && rhs->rope_dims_ == rope_dims_ &&
         rhs->rope_base_ == rope_base_ && rhs->rope_scale_ == rope_scale_ &&
-        rhs->offset_ == offset_;
+        rhs->offset_ == offset_ && rhs->rope_offset_ == rope_offset_ &&
+        rhs->precise_f32_ == precise_f32_ &&
+        rhs->traditional_ == traditional_ &&
+        rhs->apply_norm_ == apply_norm_ &&
+        rhs->q_out_bthd_ == q_out_bthd_;
   }
   std::vector<Shape> output_shapes(const std::vector<array>& inputs) override {
     const auto& q = inputs[0];
+    const size_t kc_idx = apply_norm_ ? 5u : 3u;
+    const size_t vc_idx = apply_norm_ ? 6u : 4u;
     return {
         {q.shape(0), q.shape(2), q.shape(1), q.shape(3)},
-        inputs[5].shape(),
-        inputs[6].shape(),
+        inputs[kc_idx].shape(),
+        inputs[vc_idx].shape(),
     };
   }
 
@@ -173,6 +288,11 @@ class QkNormRopeKvStoreCuda final : public Primitive {
   float rope_base_;
   float rope_scale_;
   int32_t offset_;
+  int32_t rope_offset_;
+  bool precise_f32_;
+  bool traditional_;
+  bool apply_norm_;
+  bool q_out_bthd_;
 };
 
 class QkNormRopeKvStoreTreeCuda final : public Primitive {
@@ -661,13 +781,17 @@ class QkNormRopeCuda final : public Primitive {
       float rope_base,
       float rope_scale,
       int32_t rope_dims,
-      bool precise_f32 = false)
+      bool precise_f32 = false,
+      bool traditional = false,
+      bool apply_norm = true)
       : Primitive(stream),
         eps_(eps),
         rope_base_(rope_base),
         rope_scale_(rope_scale),
         rope_dims_(rope_dims),
-        precise_f32_(precise_f32) {}
+        precise_f32_(precise_f32 && apply_norm),
+        traditional_(traditional),
+        apply_norm_(apply_norm) {}
 
   void eval_cpu(const std::vector<array>&, std::vector<array>&) override {
     throw std::runtime_error("QkNormRopeCuda requires CUDA");
@@ -675,6 +799,11 @@ class QkNormRopeCuda final : public Primitive {
 
   void eval_gpu(const std::vector<array>& inputs,
                 std::vector<array>& outputs) override {
+    const size_t expected_inputs = apply_norm_ ? 5u : 3u;
+    if (inputs.size() != expected_inputs) {
+      throw std::invalid_argument("QkNormRopeCuda: unexpected input count");
+    }
+
     auto& encoder = cu::get_command_encoder(stream());
     auto ensure_last_contiguous = [&](const array& x) {
       if (x.strides(3) == 1) {
@@ -687,9 +816,13 @@ class QkNormRopeCuda final : public Primitive {
 
     const array q_in = ensure_last_contiguous(inputs[0]);
     const array k_in = ensure_last_contiguous(inputs[1]);
-    const array q_w = cu::ensure_row_contiguous_aligned<8>(inputs[2], stream(), encoder);
-    const array k_w = cu::ensure_row_contiguous_aligned<8>(inputs[3], stream(), encoder);
-    const array& positions = inputs[4];
+    std::optional<array> q_w;
+    std::optional<array> k_w;
+    if (apply_norm_) {
+      q_w.emplace(cu::ensure_row_contiguous_aligned<8>(inputs[2], stream(), encoder));
+      k_w.emplace(cu::ensure_row_contiguous_aligned<8>(inputs[3], stream(), encoder));
+    }
+    const array& positions = apply_norm_ ? inputs[4] : inputs[2];
 
     const int B = q_in.shape(0);
     const int T = q_in.shape(1);
@@ -704,14 +837,16 @@ class QkNormRopeCuda final : public Primitive {
     const bool is_0d = positions.ndim() == 0 && B == 1;
     const bool valid_positions =
         positions.dtype() == int32 && (is_2d || is_1d || is_0d);
+    const bool valid_weights = !apply_norm_ ||
+        (q_w->ndim() == 1 && q_w->shape(0) == D &&
+         k_w->ndim() == 1 && k_w->shape(0) == D &&
+         q_w->dtype() == expected_w_dt && k_w->dtype() == expected_w_dt);
     if (B < 1 || B > 65535 || T < 1 || Hq < 1 || Hk < 1 ||
         static_cast<int64_t>(Hq) + Hk > 65535 ||
         D < 2 || D > 4096 || (D & 1) != 0 ||
         k_in.shape() != Shape{B, T, Hk, D} ||
-        q_w.ndim() != 1 || q_w.shape(0) != D ||
-        k_w.ndim() != 1 || k_w.shape(0) != D ||
-        k_in.dtype() != dt || q_w.dtype() != expected_w_dt ||
-        k_w.dtype() != expected_w_dt ||
+        k_in.dtype() != dt ||
+        !valid_weights ||
         (dt != bfloat16 && dt != float16 && dt != float32) ||
         !valid_positions ||
         rope_dims_ < 0 || rope_dims_ > D || (rope_dims_ & 1) != 0 ||
@@ -726,43 +861,44 @@ class QkNormRopeCuda final : public Primitive {
 
     encoder.set_input_array(q_in);
     encoder.set_input_array(k_in);
-    encoder.set_input_array(q_w);
-    encoder.set_input_array(k_w);
+    if (apply_norm_) {
+      encoder.set_input_array(*q_w);
+      encoder.set_input_array(*k_w);
+    }
     encoder.set_input_array(positions);
     encoder.set_output_array(q_out);
     encoder.set_output_array(k_out);
 
     const int dt_idx = (dt == bfloat16) ? 0 : (dt == float16 ? 1 : 2);
-    const int d_idx = (D == 128) ? 0 : (D == 256 ? 1 : 2);
-    const int w_idx = (precise_f32_ && dt != float32) ? 1 : 0;
-    static constexpr const char* kEntries[3][3][2] = {
-        {
-            {"mlx_qk_norm_rope_cuda_kernel<nv_bfloat16,128,false>",
-             "mlx_qk_norm_rope_cuda_kernel<nv_bfloat16,128,true>"},
-            {"mlx_qk_norm_rope_cuda_kernel<nv_bfloat16,256,false>",
-             "mlx_qk_norm_rope_cuda_kernel<nv_bfloat16,256,true>"},
-            {"mlx_qk_norm_rope_cuda_kernel<nv_bfloat16,0,false>",
-             "mlx_qk_norm_rope_cuda_kernel<nv_bfloat16,0,true>"},
-        },
-        {
-            {"mlx_qk_norm_rope_cuda_kernel<__half,128,false>",
-             "mlx_qk_norm_rope_cuda_kernel<__half,128,true>"},
-            {"mlx_qk_norm_rope_cuda_kernel<__half,256,false>",
-             "mlx_qk_norm_rope_cuda_kernel<__half,256,true>"},
-            {"mlx_qk_norm_rope_cuda_kernel<__half,0,false>",
-             "mlx_qk_norm_rope_cuda_kernel<__half,0,true>"},
-        },
-        {
-            {"mlx_qk_norm_rope_cuda_kernel<float,128,false>",
-             "mlx_qk_norm_rope_cuda_kernel<float,128,true>"},
-            {"mlx_qk_norm_rope_cuda_kernel<float,256,false>",
-             "mlx_qk_norm_rope_cuda_kernel<float,256,true>"},
-            {"mlx_qk_norm_rope_cuda_kernel<float,0,false>",
-             "mlx_qk_norm_rope_cuda_kernel<float,0,true>"},
-        },
+    const int d_idx = (D == 64) ? 0 : (D == 128 ? 1 : (D == 256 ? 2 : 3));
+    const int w_idx = (apply_norm_ && precise_f32_ && dt != float32) ? 1 : 0;
+    const int trad_idx = traditional_ ? 1 : 0;
+    const int mode_idx = apply_norm_ ? (trad_idx * 2 + w_idx) : (4 + trad_idx);
+#define QKNR_ENTRY_MODES(T, D)                                         \
+  {                                                                    \
+    "mlx_qk_norm_rope_cuda_kernel<" T "," D ",false,false,true>",      \
+    "mlx_qk_norm_rope_cuda_kernel<" T "," D ",true,false,true>",       \
+    "mlx_qk_norm_rope_cuda_kernel<" T "," D ",false,true,true>",       \
+    "mlx_qk_norm_rope_cuda_kernel<" T "," D ",true,true,true>",        \
+    "mlx_qk_norm_rope_cuda_kernel<" T "," D ",false,false,false>",     \
+    "mlx_qk_norm_rope_cuda_kernel<" T "," D ",false,true,false>",      \
+  }
+#define QKNR_ENTRY_DT(T)                                               \
+  {                                                                    \
+    QKNR_ENTRY_MODES(T, "64"),                                         \
+    QKNR_ENTRY_MODES(T, "128"),                                        \
+    QKNR_ENTRY_MODES(T, "256"),                                        \
+    QKNR_ENTRY_MODES(T, "0"),                                          \
+  }
+    static constexpr const char* kEntries[3][4][6] = {
+        QKNR_ENTRY_DT("nv_bfloat16"),
+        QKNR_ENTRY_DT("__half"),
+        QKNR_ENTRY_DT("float"),
     };
+#undef QKNR_ENTRY_DT
+#undef QKNR_ENTRY_MODES
     auto kernel = cu::jit_kernel(
-        encoder.device(), kQkNormRopeKvCudaSrc, kEntries[dt_idx][d_idx][w_idx]);
+        encoder.device(), kQkNormRopeKvCudaSrc, kEntries[dt_idx][d_idx][mode_idx]);
 
     const int32_t pos_is_2d = is_2d ? 1 : 0;
     const int64_t pos_sb = is_0d ? 0 : positions.strides(0);
@@ -771,8 +907,13 @@ class QkNormRopeCuda final : public Primitive {
     cu::KernelArgs args;
     args.append(q_in);
     args.append(k_in);
-    args.append(q_w);
-    args.append(k_w);
+    if (apply_norm_) {
+      args.append(*q_w);
+      args.append(*k_w);
+    } else {
+      args.append<CUdeviceptr>(0);
+      args.append<CUdeviceptr>(0);
+    }
     args.append(positions);
     args.append(q_out);
     args.append(k_out);
@@ -793,9 +934,12 @@ class QkNormRopeCuda final : public Primitive {
     args.append<int64_t>(k_in.strides(0));
     args.append<int64_t>(k_in.strides(1));
     args.append<int64_t>(k_in.strides(2));
+    args.append<int64_t>(q_out.strides(1));
+    args.append<int64_t>(q_out.strides(2));
 
+    const uint32_t block_x = (D == 64) ? 64u : 128u;
     encoder.add_kernel_node_raw(
-        kernel, dim3(T, Hq + Hk, B), dim3(128, 1, 1), {}, 0, args.args());
+        kernel, dim3(T, Hq + Hk, B), dim3(block_x, 1, 1), {}, 0, args.args());
   }
 
   DEFINE_NAME(QkNormRopeCuda)
@@ -803,7 +947,9 @@ class QkNormRopeCuda final : public Primitive {
     const auto* rhs = dynamic_cast<const QkNormRopeCuda*>(&other);
     return rhs && rhs->eps_ == eps_ && rhs->rope_base_ == rope_base_ &&
         rhs->rope_scale_ == rope_scale_ && rhs->rope_dims_ == rope_dims_ &&
-        rhs->precise_f32_ == precise_f32_;
+        rhs->precise_f32_ == precise_f32_ &&
+        rhs->traditional_ == traditional_ &&
+        rhs->apply_norm_ == apply_norm_;
   }
   std::vector<Shape> output_shapes(const std::vector<array>& inputs) override {
     const auto& q = inputs[0];
@@ -820,6 +966,8 @@ class QkNormRopeCuda final : public Primitive {
   float rope_scale_;
   int32_t rope_dims_;
   bool precise_f32_;
+  bool traditional_;
+  bool apply_norm_;
 };
 
 class KvStoreRowsCuda final : public Primitive {
@@ -1098,6 +1246,170 @@ extern "C" bool mlx_qk_norm_rope_kv_store_cuda(
   (void)q_in; (void)k_in; (void)v_in; (void)q_norm_w; (void)k_norm_w;
   (void)k_cache; (void)v_cache; (void)eps; (void)rope_dims;
   (void)rope_base; (void)rope_scale; (void)offset;
+  return false;
+#endif
+}
+
+// Extended fused CUDA optional QK-Norm + split-half/traditional partial RoPE +
+// in-place KV cache store with separate KV write offset and RoPE position offset,
+// BF16/F32 support, and optional BTHD memory layout for q_out.
+extern "C" bool mlx_qk_norm_rope_kv_store_ext_cuda(
+    mlx_array* q_handle,
+    mlx_array* k_handle,
+    mlx_array* v_handle,
+    mlx_array* q_w_handle,
+    mlx_array* k_w_handle,
+    mlx_array* k_cache_handle,
+    mlx_array* v_cache_handle,
+    int32_t offset,
+    int32_t rope_offset,
+    float eps,
+    float rope_base,
+    float rope_scale,
+    int32_t rope_dims,
+    bool traditional,
+    bool apply_norm,
+    bool q_out_bthd,
+    mlx_array** out_q,
+    mlx_array** out_k_cache,
+    mlx_array** out_v_cache) {
+  if (out_q) *out_q = nullptr;
+  if (out_k_cache) *out_k_cache = nullptr;
+  if (out_v_cache) *out_v_cache = nullptr;
+#ifdef MLX_NODE_CUDA_ENABLED
+  try {
+    using namespace mlx::core;
+    if (!q_handle || !k_handle || !v_handle ||
+        !k_cache_handle || !v_cache_handle ||
+        !out_q || !out_k_cache || !out_v_cache ||
+        detail::in_grad_tracing() ||
+        default_device() != Device::gpu) {
+      return false;
+    }
+    const auto& qa = *reinterpret_cast<array*>(q_handle);
+    const auto& ka = *reinterpret_cast<array*>(k_handle);
+    const auto& va = *reinterpret_cast<array*>(v_handle);
+    const auto& kc = *reinterpret_cast<array*>(k_cache_handle);
+    const auto& vc = *reinterpret_cast<array*>(v_cache_handle);
+    if (qa.ndim() != 4 || ka.ndim() != 4 || va.ndim() != 4 ||
+        kc.ndim() != 4 || vc.ndim() != 4) {
+      return false;
+    }
+    const auto dt = qa.dtype();
+    if ((dt != bfloat16 && dt != float32) ||
+        ka.dtype() != dt || va.dtype() != dt ||
+        kc.dtype() != dt || vc.dtype() != dt) {
+      return false;
+    }
+    const int B = qa.shape(0);
+    const int T = qa.shape(1);
+    const int Hq = qa.shape(2);
+    const int D = qa.shape(3);
+    const int Hkv = ka.shape(2);
+    const int cap = kc.shape(2);
+    auto cache_strides_ok = [&](const array& c) {
+      return c.strides(3) == 1 &&
+          (cap <= 1 || c.strides(2) >= D) &&
+          (Hkv <= 1 ||
+           (c.strides(1) >= static_cast<int64_t>(cap) * D &&
+            (cap <= 1 || c.strides(1) / cap >= c.strides(2)))) &&
+          (B <= 1 ||
+           (c.strides(0) >= static_cast<int64_t>(Hkv) * cap * D &&
+            (Hkv <= 1 || c.strides(0) / Hkv >= c.strides(1)) &&
+            (Hkv > 1 || cap <= 1 || c.strides(0) / cap >= c.strides(2))));
+    };
+    if (B < 1 || B > 65535 || T < 1 || Hq < 1 || Hkv < 1 ||
+        static_cast<int64_t>(Hq) + Hkv > 65535 ||
+        D < 2 || D > 4096 || (D & 1) != 0 ||
+        ka.shape() != Shape{B, T, Hkv, D} || va.shape() != Shape{B, T, Hkv, D} ||
+        kc.shape() != Shape{B, Hkv, cap, D} || vc.shape() != Shape{B, Hkv, cap, D} ||
+        !cache_strides_ok(kc) || !cache_strides_ok(vc) ||
+        offset < 0 || int64_t(offset) + T > cap ||
+        rope_dims < 0 || rope_dims > D || (rope_dims & 1) != 0 ||
+        !(rope_base > 0.0f) || !std::isfinite(rope_base) ||
+        !std::isfinite(rope_scale) ||
+        (apply_norm && (!std::isfinite(eps) || eps < 0.0f))) {
+      return false;
+    }
+    const array* qw_ptr = nullptr;
+    const array* kw_ptr = nullptr;
+    bool precise_f32 = false;
+    if (apply_norm) {
+      if (!q_w_handle || !k_w_handle) {
+        return false;
+      }
+      qw_ptr = reinterpret_cast<const array*>(q_w_handle);
+      kw_ptr = reinterpret_cast<const array*>(k_w_handle);
+      if (qw_ptr->ndim() != 1 || kw_ptr->ndim() != 1 ||
+          qw_ptr->shape(0) != D || kw_ptr->shape(0) != D) {
+        return false;
+      }
+      if (dt == bfloat16 &&
+          qw_ptr->dtype() == float32 && kw_ptr->dtype() == float32) {
+        precise_f32 = true;
+      } else if (qw_ptr->dtype() != dt || kw_ptr->dtype() != dt) {
+        return false;
+      }
+    }
+    auto safe_buf_ptr = [](const array& a) -> const void* {
+      return a.data_shared_ptr() ? a.buffer().ptr() : nullptr;
+    };
+    const void* kc_ptr = safe_buf_ptr(kc);
+    const void* vc_ptr = safe_buf_ptr(vc);
+    if (kc.id() == vc.id() ||
+        kc.id() == qa.id() || kc.id() == ka.id() || kc.id() == va.id() ||
+        vc.id() == qa.id() || vc.id() == ka.id() || vc.id() == va.id() ||
+        (apply_norm && (kc.id() == qw_ptr->id() || kc.id() == kw_ptr->id() ||
+                        vc.id() == qw_ptr->id() || vc.id() == kw_ptr->id()))) {
+      return false;
+    }
+    if (kc_ptr != nullptr &&
+        (kc_ptr == vc_ptr || kc_ptr == safe_buf_ptr(qa) ||
+         kc_ptr == safe_buf_ptr(ka) || kc_ptr == safe_buf_ptr(va) ||
+         (apply_norm && (kc_ptr == safe_buf_ptr(*qw_ptr) ||
+                         kc_ptr == safe_buf_ptr(*kw_ptr))))) {
+      return false;
+    }
+    if (vc_ptr != nullptr &&
+        (vc_ptr == safe_buf_ptr(qa) || vc_ptr == safe_buf_ptr(ka) ||
+         vc_ptr == safe_buf_ptr(va) ||
+         (apply_norm && (vc_ptr == safe_buf_ptr(*qw_ptr) ||
+                         vc_ptr == safe_buf_ptr(*kw_ptr))))) {
+      return false;
+    }
+
+    auto stream = default_stream(Device::gpu);
+    std::vector<array> inputs;
+    if (apply_norm) {
+      inputs = {qa, ka, va, *qw_ptr, *kw_ptr, kc, vc};
+    } else {
+      inputs = {qa, ka, va, kc, vc};
+    }
+    auto outputs = array::make_arrays(
+        {Shape{B, Hq, T, D}, kc.shape(), vc.shape()},
+        {dt, dt, dt},
+        std::make_shared<QkNormRopeKvStoreCuda>(
+            stream, eps, rope_dims, rope_base, rope_scale, offset, rope_offset,
+            precise_f32, traditional, apply_norm, q_out_bthd),
+        std::move(inputs));
+    *out_q = reinterpret_cast<mlx_array*>(new array(std::move(outputs[0])));
+    *out_k_cache = reinterpret_cast<mlx_array*>(new array(std::move(outputs[1])));
+    *out_v_cache = reinterpret_cast<mlx_array*>(new array(std::move(outputs[2])));
+    return true;
+  } catch (const std::exception& e) {
+    std::fprintf(stderr, "mlx_qk_norm_rope_kv_store_ext_cuda: %s\n", e.what());
+    return false;
+  } catch (...) {
+    std::fprintf(stderr, "mlx_qk_norm_rope_kv_store_ext_cuda: unknown exception\n");
+    return false;
+  }
+#else
+  (void)q_handle; (void)k_handle; (void)v_handle;
+  (void)q_w_handle; (void)k_w_handle;
+  (void)k_cache_handle; (void)v_cache_handle;
+  (void)offset; (void)rope_offset; (void)eps;
+  (void)rope_base; (void)rope_scale; (void)rope_dims;
+  (void)traditional; (void)apply_norm; (void)q_out_bthd;
   return false;
 #endif
 }
@@ -1518,3 +1830,83 @@ extern "C" bool mlx_qk_norm_rope_positions_cuda(
   return false;
 #endif
 }
+
+namespace mlx_node_internal {
+
+std::optional<std::pair<mlx::core::array, mlx::core::array>>
+qk_norm_rope_ext_cuda(
+    const mlx::core::array& q,
+    const mlx::core::array& k,
+    const mlx::core::array* wq_opt,
+    const mlx::core::array* wk_opt,
+    const mlx::core::array& offsets,
+    float eps,
+    float base,
+    float scale,
+    int32_t rope_dims,
+    bool traditional,
+    bool apply_norm) {
+#ifdef MLX_NODE_CUDA_ENABLED
+  using namespace mlx::core;
+  if (detail::in_grad_tracing()) {
+    return std::nullopt;
+  }
+  if (default_device() != Device::gpu) {
+    return std::nullopt;
+  }
+  if (q.ndim() != 4 || k.ndim() != 4) {
+    return std::nullopt;
+  }
+  const int B = q.shape(0);
+  const int T = q.shape(1);
+  const int Hq = q.shape(2);
+  const int D = q.shape(3);
+  const int Hk = k.shape(2);
+  const auto dt = q.dtype();
+  const bool valid_offsets =
+      offsets.dtype() == int32 &&
+      ((offsets.ndim() == 1 && offsets.shape(0) == B) ||
+       (offsets.ndim() == 0 && B == 1));
+  if (B < 1 || B > 65535 || T < 1 || Hq < 1 || Hk < 1 ||
+      static_cast<int64_t>(Hq) + Hk > 65535 ||
+      D < 2 || D > 4096 || (D & 1) != 0 ||
+      k.shape() != Shape{B, T, Hk, D} ||
+      (dt != bfloat16 && dt != float16 && dt != float32) ||
+      k.dtype() != dt ||
+      !valid_offsets ||
+      rope_dims < 0 || rope_dims > D || (rope_dims & 1) != 0 ||
+      !(base > 0.0f)) {
+    return std::nullopt;
+  }
+  if (apply_norm) {
+    if (!wq_opt || !wk_opt ||
+        wq_opt->ndim() != 1 || wk_opt->ndim() != 1 ||
+        wq_opt->shape(0) != D || wk_opt->shape(0) != D ||
+        wq_opt->dtype() != dt || wk_opt->dtype() != dt) {
+      return std::nullopt;
+    }
+  }
+  auto stream = default_stream(Device::gpu);
+  std::vector<array> inputs;
+  if (apply_norm) {
+    inputs = {q, k, *wq_opt, *wk_opt, offsets};
+  } else {
+    inputs = {q, k, offsets};
+  }
+  auto outputs = array::make_arrays(
+      {Shape{B, Hq, T, D}, Shape{B, Hk, T, D}},
+      {dt, dt},
+      std::make_shared<QkNormRopeCuda>(
+          stream, eps, base, scale, rope_dims,
+          /*precise_f32=*/false, traditional, apply_norm),
+      std::move(inputs));
+  return std::make_pair(std::move(outputs[0]), std::move(outputs[1]));
+#else
+  (void)q; (void)k; (void)wq_opt; (void)wk_opt; (void)offsets;
+  (void)eps; (void)base; (void)scale; (void)rope_dims;
+  (void)traditional; (void)apply_norm;
+  return std::nullopt;
+#endif
+}
+
+}  // namespace mlx_node_internal

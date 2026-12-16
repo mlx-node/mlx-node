@@ -128,6 +128,32 @@ pub(super) fn affine_q8_matmul_few(
 }
 
 #[inline]
+pub(super) fn affine_q8_g64_matmul_few(
+    x: &MxArray,
+    weight: &MxArray,
+    scales: &MxArray,
+    biases: Option<&MxArray>,
+) -> Result<Option<MxArray>> {
+    let biases_ptr = biases.map_or(std::ptr::null_mut(), MxArray::as_raw_ptr);
+    let handle = unsafe {
+        sys::mlx_affine_q8_g64_few_cuda(
+            x.as_raw_ptr(),
+            weight.as_raw_ptr(),
+            scales.as_raw_ptr(),
+            biases_ptr,
+        )
+    };
+    if handle.is_null() {
+        Ok(None)
+    } else {
+        Ok(Some(MxArray::from_handle(
+            handle,
+            "affine_q8_g64_few_cuda",
+        )?))
+    }
+}
+
+#[inline]
 #[allow(clippy::too_many_arguments)]
 pub(super) fn affine_q8_matmul_few_pair(
     x0: &MxArray,

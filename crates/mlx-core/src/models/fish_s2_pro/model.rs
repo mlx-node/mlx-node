@@ -452,7 +452,7 @@ impl DualARAttention {
     fn forward(
         &self,
         x: &MxArray,
-        cache: Option<&mut KVCache>,
+        mut cache: Option<&mut KVCache>,
         hoisted_offsets: Option<(i32, &MxArray)>,
     ) -> Result<MxArray> {
         let shape = x.shape()?;
@@ -470,63 +470,118 @@ impl DualARAttention {
             self.n_kv_heads,
             self.head_dim,
         ])?;
-        let v = qkv
+        let v_bthd = qkv
             .slice_axis(2, q_size + kv_size, q_size + 2 * kv_size)?
-            .reshape(&[bsz, seqlen, self.n_kv_heads, self.head_dim])?
-            .transpose(Some(&[0, 2, 1, 3]))?;
+            .reshape(&[bsz, seqlen, self.n_kv_heads, self.head_dim])?;
 
-        let offset = cache.as_ref().map_or(0, |c| c.get_offset());
-        let owned_offsets;
-        let offsets_ref = match hoisted_offsets {
-            Some((off, arr)) if off == offset => Some(arr),
-            _ if self.head_dim % 32 == 0 => {
-                owned_offsets = MxArray::from_int32(&vec![offset; bsz as usize], &[bsz])?;
-                Some(&owned_offsets)
-            }
-            _ => None,
-        };
-
-        let (q, k) = if let Some(offsets) = offsets_ref
-            && let Some(pair) = self.rope.fused_qk_norm_rope(
+        let fused = if crate::accelerator::cuda_ops_available()
+            && !self.rope.has_custom_freqs()
+            && let Some(kv_cache) = cache.as_deref_mut()
+        {
+            let rope_offset = kv_cache.get_offset();
+            let eps = self.q_norm.as_ref().map_or(0.0, RMSNorm::eps_f32);
+            kv_cache.qk_norm_rope_update_and_fetch_ext(
                 &q_bthd,
                 &k_bthd,
-                self.q_norm.as_ref(),
-                self.k_norm.as_ref(),
-                offsets,
-            )? {
-            pair
+                &v_bthd,
+                self.q_norm.as_ref().map(RMSNorm::weight_ref),
+                self.k_norm.as_ref().map(RMSNorm::weight_ref),
+                rope_offset,
+                eps,
+                self.rope.base(),
+                self.rope.scale(),
+                self.rope.dims(),
+                self.rope.traditional(),
+                false,
+            )?
         } else {
-            let mut q = q_bthd.transpose(Some(&[0, 2, 1, 3]))?;
-            let mut k = k_bthd.transpose(Some(&[0, 2, 1, 3]))?;
-            if let Some(qn) = &self.q_norm {
-                q = qn.forward(&q)?;
-            }
-            if let Some(kn) = &self.k_norm {
-                k = kn.forward(&k)?;
-            }
-            q = self.rope.forward(&q, Some(offset))?;
-            k = self.rope.forward(&k, Some(offset))?;
-            (q, k)
+            None
         };
 
-        let (k, v) = if let Some(kv_cache) = cache {
-            kv_cache.store_block(&KvBlock::Bf16 { keys: k, values: v })?;
-            let new_offset = i64::from(kv_cache.get_offset());
-            let k_all = kv_cache
-                .keys_ref()
-                .ok_or_else(|| Error::from_reason("DualAR KV keys missing after store"))?
-                .slice_axis(2, 0, new_offset)?;
-            let v_all = kv_cache
-                .values_ref()
-                .ok_or_else(|| Error::from_reason("DualAR KV values missing after store"))?
-                .slice_axis(2, 0, new_offset)?;
-            (k_all, v_all)
+        let (q, k, v) = if let Some(triple) = fused {
+            triple
         } else {
-            (k, v)
+            let v = v_bthd.transpose(Some(&[0, 2, 1, 3]))?;
+            let offset = cache.as_ref().map_or(0, |c| c.get_offset());
+            let owned_offsets;
+            let offsets_ref = match hoisted_offsets {
+                Some((off, arr)) if off == offset => Some(arr),
+                _ if self.head_dim % 32 == 0 => {
+                    owned_offsets = MxArray::from_int32(&vec![offset; bsz as usize], &[bsz])?;
+                    Some(&owned_offsets)
+                }
+                _ => None,
+            };
+
+            let (q, k) = if let Some(offsets) = offsets_ref
+                && let Some(pair) = self.rope.fused_qk_norm_rope(
+                    &q_bthd,
+                    &k_bthd,
+                    self.q_norm.as_ref(),
+                    self.k_norm.as_ref(),
+                    offsets,
+                )? {
+                pair
+            } else {
+                let mut q = q_bthd.transpose(Some(&[0, 2, 1, 3]))?;
+                let mut k = k_bthd.transpose(Some(&[0, 2, 1, 3]))?;
+                if let Some(qn) = &self.q_norm {
+                    q = qn.forward(&q)?;
+                }
+                if let Some(kn) = &self.k_norm {
+                    k = kn.forward(&k)?;
+                }
+                q = self.rope.forward(&q, Some(offset))?;
+                k = self.rope.forward(&k, Some(offset))?;
+                (q, k)
+            };
+
+            let (k, v) = if let Some(kv_cache) = cache {
+                kv_cache.store_block(&KvBlock::Bf16 { keys: k, values: v })?;
+                let new_offset = i64::from(kv_cache.get_offset());
+                let k_all = kv_cache
+                    .keys_ref()
+                    .ok_or_else(|| Error::from_reason("DualAR KV keys missing after store"))?
+                    .slice_axis(2, 0, new_offset)?;
+                let v_all = kv_cache
+                    .values_ref()
+                    .ok_or_else(|| Error::from_reason("DualAR KV values missing after store"))?
+                    .slice_axis(2, 0, new_offset)?;
+                (k_all, v_all)
+            } else {
+                (k, v)
+            };
+            (q, k, v)
         };
+
+        let gqa = self.n_heads / self.n_kv_heads.max(1);
+        if let Some(out_bthd) = crate::kernels::attention::sdpa_few_bthd(
+            &q,
+            &k,
+            &v,
+            self.head_dim,
+            gqa,
+            seqlen,
+            self.scale as f32,
+            seqlen > 1,
+        )? {
+            return self.wo.forward(&out_bthd);
+        }
 
         let out = if seqlen == 1 {
-            scaled_dot_product_attention(&q, &k, &v, self.scale, None)?
+            if let Some(fast) = crate::kernels::attention::sdpa_unmasked_few(
+                &q,
+                &k,
+                &v,
+                self.head_dim,
+                gqa,
+                seqlen,
+                self.scale as f32,
+            )? {
+                fast
+            } else {
+                scaled_dot_product_attention(&q, &k, &v, self.scale, None)?
+            }
         } else {
             scaled_dot_product_attention_causal(&q, &k, &v, self.scale)?
         };
@@ -685,6 +740,9 @@ pub struct DualARTransformer {
     fast_layers: Vec<DualARBlock>,
     fast_norm: RMSNorm,
     fast_output: Linear,
+    /// Pre-allocated `[1]` i32 RoPE offset scalars (`0..=num_codebooks + 1`) for
+    /// non-CUDA Fast-AR steps (`bsz == 1`), avoiding per-step host-to-device allocs.
+    fast_step_offsets: Vec<MxArray>,
 }
 
 impl DualARTransformer {
@@ -762,6 +820,11 @@ impl DualARTransformer {
         }
         let fast_norm = w.rms_norm("fast_norm", ac.dim, ac.norm_eps)?;
         let fast_output = w.linear("fast_output", ac.vocab_size as i64, ac.dim, false)?;
+        let fast_offset_count = ac.num_codebooks.saturating_add(2);
+        let mut fast_step_offsets = Vec::with_capacity(fast_offset_count);
+        for off in 0..fast_offset_count {
+            fast_step_offsets.push(MxArray::from_int32(&[off as i32], &[1])?);
+        }
 
         let mut model = Self {
             config,
@@ -777,6 +840,7 @@ impl DualARTransformer {
             fast_layers,
             fast_norm,
             fast_output,
+            fast_step_offsets,
         };
         model.prepare_allowed_lm_head(im_end_id)?;
         Ok(model)
@@ -861,6 +925,9 @@ impl DualARTransformer {
         out.push(self.fast_norm.weight_ref());
         self.fast_output
             .collect_resident(out, !self.fast_output.prefers_bf16_matmul_few());
+        for off in &self.fast_step_offsets {
+            out.push(off);
+        }
     }
 
     pub fn make_slow_cache(&self) -> Result<Vec<KVCache>> {
@@ -949,7 +1016,9 @@ impl DualARTransformer {
             )));
         }
         let mut stream = self.embed_inner(inp, guaranteed_semantic)?;
-        let hoisted_offsets = if self.config.text_config.head_dim % 32 == 0 {
+        let hoisted_offsets = if self.config.text_config.head_dim % 32 == 0
+            && !(crate::accelerator::cuda_ops_available() && cache.is_some())
+        {
             let bsz = stream.shape_at(0)?;
             let off = cache
                 .as_deref()
@@ -1081,14 +1150,24 @@ impl DualARTransformer {
             )));
         }
         let mut stream = x.clone();
-        let hoisted_offsets = if self.config.audio_decoder_config.head_dim % 32 == 0 {
+        let owned_hoisted_offsets;
+        let hoisted_ref = if self.config.audio_decoder_config.head_dim % 32 == 0
+            && !crate::accelerator::cuda_ops_available()
+        {
             let bsz = stream.shape_at(0)?;
             let off = fast_cache.first().map_or(0, KVCache::get_offset);
-            Some((off, MxArray::from_int32(&vec![off; bsz as usize], &[bsz])?))
+            if bsz == 1
+                && let Ok(idx) = usize::try_from(off)
+                && let Some(cached) = self.fast_step_offsets.get(idx)
+            {
+                Some((off, cached))
+            } else {
+                owned_hoisted_offsets = MxArray::from_int32(&vec![off; bsz as usize], &[bsz])?;
+                Some((off, &owned_hoisted_offsets))
+            }
         } else {
             None
         };
-        let hoisted_ref = hoisted_offsets.as_ref().map(|(off, arr)| (*off, arr));
         let mut pending: Option<MxArray> = None;
         for (layer, cache) in self.fast_layers.iter().zip(fast_cache.iter_mut()) {
             let (next_stream, next_delta) =
@@ -1127,7 +1206,11 @@ impl DualARTransformer {
         top_k: i32,
         rng: &mut StdRng,
     ) -> Result<MxArray> {
-        let ctx = FishSamplerConstants::new(self.config.semantic_start_token_id, top_p)?;
+        let ctx = FishSamplerConstants::new(
+            self.config.semantic_start_token_id,
+            self.config.audio_decoder_config.vocab_size,
+            top_p,
+        )?;
         self.generate_fast_codebooks_with_ctx(
             hidden_state,
             semantic_code_0,
@@ -1222,6 +1305,7 @@ struct FishSamplerConstants {
     one_i32: MxArray,
     neg_one_i32: MxArray,
     sem_start_i32: MxArray,
+    max_audio_code_i32: MxArray,
     zero_f32: MxArray,
     rank0_false: MxArray,
     neg_inf: MxArray,
@@ -1230,12 +1314,13 @@ struct FishSamplerConstants {
 }
 
 impl FishSamplerConstants {
-    fn new(sem_start: i32, top_p: f64) -> Result<Self> {
+    fn new(sem_start: i32, audio_vocab_size: usize, top_p: f64) -> Result<Self> {
         Ok(Self {
             zero_i32: MxArray::scalar_int(0)?,
             one_i32: MxArray::scalar_int(1)?,
             neg_one_i32: MxArray::scalar_int(-1)?,
             sem_start_i32: MxArray::scalar_int(sem_start)?,
+            max_audio_code_i32: MxArray::scalar_int(audio_vocab_size.saturating_sub(1) as i32)?,
             zero_f32: MxArray::scalar_float(0.0)?,
             rank0_false: MxArray::from_bool(&[false], &[1, 1])?,
             neg_inf: MxArray::scalar_float(-f64::INFINITY)?,
@@ -1462,7 +1547,7 @@ pub fn sample_fish_logits(
     if temperature <= 1e-6 {
         return logits.argmax(-1, Some(true))?.astype(DType::Int32);
     }
-    let ctx = FishSamplerConstants::new(0, top_p)?;
+    let ctx = FishSamplerConstants::new(0, 1, top_p)?;
     sample_fish_logits_with_ctx(logits, temperature, top_p, top_k, rng, &ctx)
 }
 
@@ -1475,7 +1560,7 @@ pub fn sample_fish_logits_pure_mlx(
     top_p: f64,
     top_k: i32,
 ) -> Result<MxArray> {
-    let ctx = FishSamplerConstants::new(0, top_p)?;
+    let ctx = FishSamplerConstants::new(0, 1, top_p)?;
     sample_fish_logits_pure_mlx_inner(logits, u_normal, temperature, top_p, top_k, &ctx)
 }
 
@@ -1496,7 +1581,7 @@ pub fn sample_semantic_with_ras_gpu(
     top_k: i32,
     rng: &mut StdRng,
 ) -> Result<(MxArray, MxArray)> {
-    let ctx = FishSamplerConstants::new(0, top_p)?;
+    let ctx = FishSamplerConstants::new(0, 1, top_p)?;
     sample_semantic_with_ras_gpu_ctx(
         allowed_logits,
         ras_window,
@@ -1623,7 +1708,7 @@ pub fn sample_semantic_with_ras_gpu_pure_mlx(
     top_p: f64,
     top_k: i32,
 ) -> Result<(MxArray, MxArray)> {
-    let ctx = FishSamplerConstants::new(0, top_p)?;
+    let ctx = FishSamplerConstants::new(0, 1, top_p)?;
     sample_semantic_with_ras_gpu_pure_mlx_inner(
         allowed_logits,
         ras_window,
@@ -1989,17 +2074,21 @@ impl FishS2ProModel {
             mlx_audio::dsp::resample_mono_cow(&audio, sample_rate, self.config.sample_rate);
         check_cancelled(cancelled)?;
 
-        let codes_2d = self.codec.encode_mono(&resampled)?;
-        let shape = codes_2d.shape()?;
-        let num_codebooks = shape[0] as usize;
-        let num_frames = shape[1] as usize;
-        let expected_cb = self.config.audio_decoder_config.num_codebooks;
-        if num_codebooks != expected_cb || num_frames == 0 {
-            return Err(Error::from_reason(format!(
-                "Fish DAC encode produced unexpected code shape [{num_codebooks}, {num_frames}] (expected {expected_cb} codebooks)"
-            )));
-        }
-        let codes = codes_2d.to_int32()?.to_vec();
+        let (codes, num_codebooks, num_frames) = {
+            let _cuda_graphs_guard = crate::accelerator::CudaGraphsGuard::disable_for_prefill();
+            let codes_2d = self.codec.encode_mono(&resampled)?;
+            let shape = codes_2d.shape()?;
+            let num_codebooks = shape[0] as usize;
+            let num_frames = shape[1] as usize;
+            let expected_cb = self.config.audio_decoder_config.num_codebooks;
+            if num_codebooks != expected_cb || num_frames == 0 {
+                return Err(Error::from_reason(format!(
+                    "Fish DAC encode produced unexpected code shape [{num_codebooks}, {num_frames}] (expected {expected_cb} codebooks)"
+                )));
+            }
+            let codes = codes_2d.to_int32()?.to_vec();
+            (codes, num_codebooks, num_frames)
+        };
         check_cancelled(cancelled)?;
 
         let condition = FishVoiceCondition::new(codes, num_codebooks, num_frames, transcript);
@@ -2081,8 +2170,9 @@ impl FishS2ProModel {
         let sem_start = self.config.semantic_start_token_id;
         let max_seq_len = self.config.text_config.max_seq_len;
 
-        let sampler_ctx = FishSamplerConstants::new(sem_start, top_p)?;
-        let use_overlap = crate::accelerator::supports_async_overlap();
+        let sampler_ctx = FishSamplerConstants::new(sem_start, audio_vocab_size, top_p)?;
+        let use_overlap = crate::accelerator::supports_async_overlap()
+            || crate::accelerator::cuda_ops_available();
         let lead = 1usize;
 
         let mut first_pcm_ms: Option<f64> = None;
@@ -2091,6 +2181,10 @@ impl FishS2ProModel {
         let mut remaining_frames = max_frames;
 
         for (batch_idx, batch_text) in batches.iter().enumerate() {
+            // Derive an isolated per-batch RNG so a discarded lookahead frame at EOS
+            // cannot shift the RNG stream of subsequent text batches (keeps overlap
+            // and serial execution seed-identical across multi-batch utterances).
+            let mut batch_rng = StdRng::seed_from_u64(rng.random::<u64>());
             if cancelled.load(Ordering::Acquire) {
                 finish_reason = "cancelled";
                 break;
@@ -2160,17 +2254,21 @@ impl FishS2ProModel {
                     for c in &mut base_cache {
                         c.reserve(prefix_len as i64)?;
                     }
-                    self.dual_ar
-                        .prefill_slow_kv(&base_encoded.to_mx_array()?, &mut base_cache)?;
-                    for c in &mut base_cache {
-                        c.compact()?;
-                    }
-                    let kv_refs: Vec<&MxArray> = base_cache
-                        .iter()
-                        .flat_map(|c| [c.keys_ref(), c.values_ref()].into_iter().flatten())
-                        .collect();
-                    MxArray::eval_arrays(&kv_refs)?;
-                    let prefix_bytes: u64 = kv_refs.iter().map(|a| a.nbytes() as u64).sum();
+                    let prefix_bytes: u64 = {
+                        let _cuda_graphs_guard =
+                            crate::accelerator::CudaGraphsGuard::disable_for_prefill();
+                        self.dual_ar
+                            .prefill_slow_kv(&base_encoded.to_mx_array()?, &mut base_cache)?;
+                        for c in &mut base_cache {
+                            c.compact()?;
+                        }
+                        let kv_refs: Vec<&MxArray> = base_cache
+                            .iter()
+                            .flat_map(|c| [c.keys_ref(), c.values_ref()].into_iter().flatten())
+                            .collect();
+                        MxArray::eval_arrays(&kv_refs)?;
+                        kv_refs.iter().map(|a| a.nbytes() as u64).sum()
+                    };
 
                     let mut forked = Vec::with_capacity(base_cache.len());
                     for c in &base_cache {
@@ -2277,7 +2375,10 @@ impl FishS2ProModel {
                             let mut to_eval: Vec<&MxArray> = Vec::with_capacity(64);
                             to_eval.push(&pcm);
                             to_eval.extend(dac_state.retained_arrays());
-                            MxArray::async_eval_arrays(&to_eval);
+                            MxArray::async_eval_arrays_with_context(
+                                &to_eval,
+                                "fish_s2_pro_overlap",
+                            )?;
                             deferred_pcm = Some(pcm);
                         }
                     }
@@ -2301,60 +2402,94 @@ impl FishS2ProModel {
                         break;
                     }
 
-                    let (allowed_logits, hidden_state) = self.dual_ar.forward_slow_allowed_step(
-                        &slow_input,
-                        &mut slow_cache,
-                        im_end_id,
-                        step > 0,
-                    )?;
+                    let _prefill_cuda_graphs_guard = (step == 0 && slow_input.shape_at(2)? > 1)
+                        .then(crate::accelerator::CudaGraphsGuard::disable_for_prefill);
 
-                    let (selected_idx, next_ras_window) = sample_semantic_with_ras_gpu_ctx(
-                        &allowed_logits,
-                        &ras_window,
-                        step > 0,
-                        temperature,
-                        top_p,
-                        top_k,
-                        &mut rng,
-                        &sampler_ctx,
-                    )?;
-                    ras_window = next_ras_window;
+                    let mut build_frame = || -> Result<(MxArray, MxArray, MxArray, MxArray)> {
+                        let (allowed_logits, hidden_state) =
+                            self.dual_ar.forward_slow_allowed_step(
+                                &slow_input,
+                                &mut slow_cache,
+                                im_end_id,
+                                step > 0,
+                            )?;
 
-                    let sem_code = selected_idx
-                        .sub(&sampler_ctx.one_i32)?
-                        .clip(Some(0.0), Some((audio_vocab_size - 1) as f64))?
-                        .astype(DType::Int32)?; // [1, 1] i32
-                    let frame_codes = self.dual_ar.generate_fast_codebooks_with_ctx(
-                        &hidden_state,
-                        &sem_code,
-                        &mut fast_cache,
-                        temperature,
-                        top_p,
-                        top_k,
-                        &mut rng,
-                        &sampler_ctx,
-                    )?; // [1, num_codebooks, 1]
+                        let (selected_idx, next_ras_window) = sample_semantic_with_ras_gpu_ctx(
+                            &allowed_logits,
+                            &ras_window,
+                            step > 0,
+                            temperature,
+                            top_p,
+                            top_k,
+                            &mut batch_rng,
+                            &sampler_ctx,
+                        )?;
 
-                    let sem_token_id = sem_code
-                        .add(&sampler_ctx.sem_start_i32)?
-                        .reshape(&[1, 1, 1])?;
-                    slow_input = MxArray::concatenate(&sem_token_id, &frame_codes, 1)?;
+                        let sem_code = selected_idx
+                            .sub(&sampler_ctx.one_i32)?
+                            .maximum(&sampler_ctx.zero_i32)?
+                            .minimum(&sampler_ctx.max_audio_code_i32)?; // [1, 1] i32
+                        let frame_codes = self.dual_ar.generate_fast_codebooks_with_ctx(
+                            &hidden_state,
+                            &sem_code,
+                            &mut fast_cache,
+                            temperature,
+                            top_p,
+                            top_k,
+                            &mut batch_rng,
+                            &sampler_ctx,
+                        )?; // [1, num_codebooks, 1]
+
+                        let sem_token_id = sem_code
+                            .add(&sampler_ctx.sem_start_i32)?
+                            .reshape(&[1, 1, 1])?;
+                        let next_slow_input = MxArray::concatenate(&sem_token_id, &frame_codes, 1)?;
+                        if use_overlap {
+                            MxArray::async_eval_arrays_with_context(
+                                &[
+                                    &frame_codes,
+                                    &selected_idx,
+                                    &next_slow_input,
+                                    &next_ras_window,
+                                ],
+                                "fish_s2_pro_overlap",
+                            )?;
+                        }
+                        Ok((frame_codes, selected_idx, next_slow_input, next_ras_window))
+                    };
 
                     if use_overlap {
-                        MxArray::async_eval_arrays(&[
-                            &frame_codes,
-                            &selected_idx,
-                            &slow_input,
-                            &ras_window,
-                        ]);
-                        if let Some((prev_codes, prev_idx)) = in_flight.take()
-                            && !retire(prev_codes, prev_idx, false)?
-                        {
-                            hit_eos = true;
-                            break;
+                        match build_frame() {
+                            Ok((frame_codes, selected_idx, next_slow_input, next_ras_window)) => {
+                                slow_input = next_slow_input;
+                                ras_window = next_ras_window;
+                                if let Some((prev_codes, prev_idx)) = in_flight.take()
+                                    && !retire(prev_codes, prev_idx, false)?
+                                {
+                                    hit_eos = true;
+                                    break;
+                                }
+                                in_flight = Some((frame_codes, selected_idx));
+                            }
+                            Err(err) => {
+                                // A lookahead frame may fail after the previous in-flight frame
+                                // already sampled EOS; retire the previous frame first so EOS
+                                // terminates cleanly (and flushes deferred_pcm) instead of
+                                // surfacing a spurious error from an unneeded successor frame.
+                                if let Some((prev_codes, prev_idx)) = in_flight.take()
+                                    && !retire(prev_codes, prev_idx, false)?
+                                {
+                                    hit_eos = true;
+                                    break;
+                                }
+                                return Err(err);
+                            }
                         }
-                        in_flight = Some((frame_codes, selected_idx));
                     } else {
+                        let (frame_codes, selected_idx, next_slow_input, next_ras_window) =
+                            build_frame()?;
+                        slow_input = next_slow_input;
+                        ras_window = next_ras_window;
                         MxArray::eval_arrays(&[
                             &frame_codes,
                             &selected_idx,

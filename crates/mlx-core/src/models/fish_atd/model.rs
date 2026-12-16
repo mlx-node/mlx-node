@@ -291,6 +291,9 @@ mod inner_vis {
         pub config: FishAtdConfig,
         pub audio_encoder: FishCausalAudioEncoder,
         pub lm: Qwen35Inner,
+        /// Precomputed `[8, hidden_size]` row-major projection matrix for the 8 turn tokens
+        /// (used by the small-row BF16 GEMM fast path).
+        pub turn_rows: MxArray,
         /// Precomputed `[hidden_size, 8]` projection matrix for the 8 turn tokens.
         pub turn_rows_t: MxArray,
         /// Pre-extracted `[K, hidden_size]` compact embedding table containing only the <=14
@@ -605,10 +608,10 @@ impl FishAtdInner {
             lm_head.take_dequantized_rows(&row_ids)?
         };
         let turn_rows_t = turn_rows.transpose(None)?;
-        MxArray::eval_arrays(&[&token_embeds, &turn_rows_t])?;
+        MxArray::eval_arrays(&[&token_embeds, &turn_rows, &turn_rows_t])?;
 
         // Permanently release the full vocab embedding table (saves ~1.20 GiB resident RAM)
-        // and any untied lm_head; `forward_chunk` uses `token_embeds` and `turn_rows_t` only.
+        // and any untied lm_head; `forward_chunk` uses `token_embeds` and `turn_rows` / `turn_rows_t` only.
         let hidden_u32 = u32::try_from(config.text_config.hidden_size).map_err(|_| {
             Error::from_reason(format!(
                 "FishAtdInner::load: invalid hidden_size {}",
@@ -618,8 +621,9 @@ impl FishAtdInner {
         lm.embedding = Embedding::new_uninitialized(1, hidden_u32)?;
         lm.lm_head = None;
 
-        let compact_vocab_bytes =
-            (token_embeds.nbytes() as u64).saturating_add(turn_rows_t.nbytes() as u64);
+        let compact_vocab_bytes = (token_embeds.nbytes() as u64)
+            .saturating_add(turn_rows.nbytes() as u64)
+            .saturating_add(turn_rows_t.nbytes() as u64);
         let total_weight_bytes = audio_weight_bytes
             .saturating_add(lm_weight_bytes)
             .saturating_add(plain_fp8_residency.nbytes())
@@ -641,6 +645,7 @@ impl FishAtdInner {
                 config,
                 audio_encoder,
                 lm,
+                turn_rows,
                 turn_rows_t,
                 token_embeds,
                 token_embed_index,
@@ -684,6 +689,8 @@ impl FishAtdInner {
         playing: bool,
         caches: &mut [Qwen3_5LayerCache],
     ) -> Result<(Vec<f32>, Vec<f64>)> {
+        // Flat KVCache hits `cudaGraphExecUpdate` (topology-keyed), so ATD's 64-layer chunk
+        // replays via CUDA Graphs without stalling concurrent Thinker with 2x global-lock syncs.
         let td = &self.config.turn_detection;
         let [lo, hi] = td.chunk_encoder_frames;
         let audio_slots_count = td.audio_slots_per_chunk as i64;
@@ -726,18 +733,30 @@ impl FishAtdInner {
         let right = text_emb.slice_axis(1, 2, 4)?;
         let inputs = MxArray::concatenate_many(vec![&left, &mid, &right], Some(1))?;
 
-        // 4. Hybrid Qwen3.5 backbone forward updating caches in place -> [1, 8, hidden].
+        // 4. Hybrid Qwen3.5 backbone forward updating caches in place -> [1, 1, hidden].
+        //    `last_token_only = true` prunes the first 7 of 8 tokens in the final
+        //    FullAttention layer (Q/SDPA/O/MLP) and `final_norm` while keeping KV caches exact.
         let hidden = self
             .lm
-            .forward_embeds_hidden_flat(&inputs, caches, None, None)?;
+            .forward_embeds_hidden_flat_ex(&inputs, caches, None, None, true, true)?;
 
-        // 5. Project final token hidden state [1, hidden] @ turn_rows_t [hidden, 8] -> [1, 8].
-        let last_pos = td.tokens_per_chunk as i64;
-        let last_h = hidden
-            .slice_axis(1, last_pos - 1, last_pos)?
-            .reshape(&[1, hidden_size])?;
+        // 5. Project final token hidden state [1, hidden] @ turn_rows^T -> [1, 8].
+        let last_h = if hidden.shape_at(1)? == 1 {
+            hidden.reshape(&[1, hidden_size])?
+        } else {
+            let last_pos = hidden.shape_at(1)?;
+            hidden
+                .slice_axis(1, last_pos - 1, last_pos)?
+                .reshape(&[1, hidden_size])?
+        };
         let last_dtype = last_h.dtype()?;
-        let turn_logits = if self.turn_rows_t.dtype()? == last_dtype {
+        let turn_logits = if let Some(out) = crate::kernels::linear::bf16_matmul_few(
+            &last_h,
+            &self.turn_rows,
+            self.turn_rows.shape_at(0)?,
+        )? {
+            out
+        } else if self.turn_rows_t.dtype()? == last_dtype {
             last_h.matmul(&self.turn_rows_t)?
         } else {
             let rows_t = self.turn_rows_t.astype(last_dtype)?;

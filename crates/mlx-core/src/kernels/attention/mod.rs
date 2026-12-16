@@ -106,6 +106,30 @@ pub(crate) fn sdpa_unmasked_few(
     }
 }
 
+/// Small-query (`Q in 1..=16`) causal/unmasked Flash-Decoding SDPA fast path on
+/// CUDA outputting `[B, Q, Hq * D]` (BTHD) directly (`D in {128, 256}`,
+/// `GQA >= 1`, `M = gqa * Q <= 96` or two-tile `Q > 8 && gqa * 8 <= 96`, BF16;
+/// uses the 1-pass zero-SMEM register kernel when `K_len <= 32`).
+#[inline]
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn sdpa_few_bthd(
+    queries: &MxArray,
+    keys: &MxArray,
+    values: &MxArray,
+    head_dim: i64,
+    gqa: i64,
+    seq_len: i64,
+    scale: f32,
+    is_causal: bool,
+) -> Result<Option<MxArray>> {
+    match active_backend() {
+        ActiveBackend::CudaGpu => cuda::sdpa_few_bthd(
+            queries, keys, values, head_dim, gqa, seq_len, scale, is_causal,
+        ),
+        ActiveBackend::MetalGpu | ActiveBackend::Cpu => Ok(None),
+    }
+}
+
 /// Masked small-query (`Q in 1..=16`) Flash-Decoding SDPA fast path on CUDA
 /// (`D in {128, 256}`, `GQA >= 1`, `M = gqa * Q <= 96` or two-tile `Q > 8 && gqa * 8 <= 96`,
 /// BF16, boolean mask).

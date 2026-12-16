@@ -74,7 +74,7 @@ impl Linear {
     }
 
     /// Forward pass: y = xW^T + b
-    /// When quantized, uses fused dequantize+matmul Metal kernel.
+    /// When quantized, uses fused dequantize+matmul GPU kernels where eligible.
     pub fn forward(&self, input: &MxArray) -> Result<MxArray> {
         if let Some(ref q) = self.quantized {
             let activation_dtype = input.dtype()?;
@@ -96,6 +96,99 @@ impl Linear {
                 )?
             {
                 return Ok(out);
+            }
+
+            if crate::accelerator::cuda_ops_available()
+                && activation_dtype == DType::BFloat16
+                && !crate::autograd::in_grad_tracing()
+            {
+                let apply_bias_bf16 = |mut out: MxArray| -> Result<MxArray> {
+                    if let Some(ref b) = self.bias {
+                        out = out.add(b)?;
+                        if out.dtype()? != DType::BFloat16 {
+                            out = out.astype(DType::BFloat16)?;
+                        }
+                    }
+                    Ok(out)
+                };
+
+                if q.mode == "mxfp8"
+                    && q.bits == 8
+                    && q.group_size == 32
+                    && q.biases.is_none()
+                    && q.scales.dtype()? == DType::Uint8
+                {
+                    if let Some(out) =
+                        crate::kernels::linear::mxfp8_few(input, &q.weight, &q.scales)?
+                    {
+                        return apply_bias_bf16(out);
+                    }
+                    if let Some(out) = crate::kernels::linear::mxfp8_prefill(
+                        input,
+                        &q.weight,
+                        &q.scales,
+                        None,
+                        crate::kernels::linear::Mxfp8PrefillMode::Bf16Tc,
+                    )? {
+                        return apply_bias_bf16(out);
+                    }
+                } else if q.mode == "affine" {
+                    let scales_dtype = q.scales.dtype()?;
+                    let bf16_sidecars = scales_dtype == DType::BFloat16
+                        && match q.biases.as_ref() {
+                            Some(b) => b.dtype()? == DType::BFloat16,
+                            None => true,
+                        };
+                    // Affine QMM with F32/F16 sidecars promotes to FP32 before adding
+                    // `self.bias`. Only take BF16-output CUDA fast paths when
+                    // `self.bias.is_none()` or sidecars are already BF16 (matching Metal's
+                    // contract above and avoiding FP32->BF16 bias cancellation).
+                    // For Q8-g64 with BF16 asymmetric sidecars, stay on MLX native
+                    // `cu::qmv_kernel`/`qmm_sm80` (benchmarks prove it beats
+                    // `mlx_affine_q8_g64_few_cuda`); only intercept F32/F16 sidecars
+                    // (avoiding native FP32 promotion + extra astype/copy launches) or
+                    // symmetric Q8-g64 (`q.biases.is_none()`).
+                    let q8_few_eligible = q.bits == 8
+                        && (self.bias.is_none() || bf16_sidecars)
+                        && (q.group_size == 32
+                            || (q.group_size == 64
+                                && ((!bf16_sidecars && self.bias.is_none())
+                                    || q.biases.is_none())));
+                    if q8_few_eligible {
+                        if let Some(out) = crate::kernels::linear::affine_bf16_matmul_few(
+                            input,
+                            &q.weight,
+                            &q.scales,
+                            q.biases.as_ref(),
+                            q.group_size,
+                            q.bits,
+                        )? {
+                            return apply_bias_bf16(out);
+                        }
+                        if q.group_size == 32
+                            && scales_dtype == DType::Float16
+                            && let Some(out) = crate::kernels::linear::q8_prefill_cuda(
+                                input,
+                                &q.weight,
+                                &q.scales,
+                                q.biases.as_ref(),
+                                -2,
+                                q.biases.is_some(),
+                            )?
+                        {
+                            return apply_bias_bf16(out);
+                        }
+                    } else if q.bits == 4
+                        && q.group_size == 64
+                        && let Some(ref biases) = q.biases
+                        && bf16_sidecars
+                        && let Some(out) = crate::kernels::linear::affine_q4_g64_matmul_few(
+                            input, &q.weight, &q.scales, biases,
+                        )?
+                    {
+                        return apply_bias_bf16(out);
+                    }
+                }
             }
 
             let mode_c = quant_mode_cstr(q.mode.as_str())?;

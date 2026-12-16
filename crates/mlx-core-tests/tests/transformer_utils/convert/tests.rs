@@ -1,6 +1,5 @@
 use std::collections::{HashMap, HashSet};
 use std::fs;
-#[cfg(unix)]
 use std::path::Path;
 
 use mlx_core::array::{DType, MxArray};

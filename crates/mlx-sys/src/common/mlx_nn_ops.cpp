@@ -18,6 +18,26 @@ std::optional<mlx::core::array> sample_logits_cuda(
     int32_t top_k,
     float top_p,
     float rep_penalty);
+
+std::optional<mlx::core::array> sample_fish_logits_cuda(
+    const mlx::core::array& logits,
+    float u_normal,
+    float temperature,
+    float top_p,
+    int32_t top_k,
+    const mlx::core::array* ras_window_opt,
+    bool use_ras,
+    float u_high,
+    float high_temp,
+    float high_top_p,
+    int32_t eos_index);
+
+std::optional<mlx::core::array> sdpa_f32_causal_windowed_cuda(
+    const mlx::core::array& q,
+    const mlx::core::array& k,
+    const mlx::core::array& v,
+    float scale,
+    int32_t window_size);
 }  // namespace mlx_node_internal
 #endif
 
@@ -472,8 +492,8 @@ mlx_array* mlx_array_sample_talker_logits(mlx_array* logits_handle,
 }
 
 // Single-dispatch Fish S2-Pro sampler with optional inline RAS fallback on
-// Metal (`V <= 4100`). Returns false on non-Metal / contract miss so callers
-// fall back cleanly to the pure-MLX implementation.
+// Metal / CUDA (`V <= 4100`). Returns false on unsupported backend / contract
+// miss so callers fall back cleanly to the pure-MLX implementation.
 bool mlx_sample_fish_logits(mlx_array* logits_handle,
                             float u_normal,
                             float temperature,
@@ -568,6 +588,29 @@ bool mlx_sample_fish_logits(mlx_array* logits_handle,
         /* verbose */ false, default_stream(Device::gpu));
     *out_token = reinterpret_cast<mlx_array*>(new array(std::move(outs[0])));
     return true;
+  } catch (const std::exception& e) {
+    mlx_trace_native_error("sample_fish_logits", e.what());
+    return false;
+  } catch (...) {
+    return false;
+  }
+#elif defined(MLX_NODE_CUDA_ENABLED)
+  using namespace mlx::core;
+  if (!logits_handle || !out_token) {
+    return false;
+  }
+  try {
+    const auto& logits_in = *reinterpret_cast<array*>(logits_handle);
+    const array* ras_window_ptr = ras_window_handle
+        ? reinterpret_cast<const array*>(ras_window_handle)
+        : nullptr;
+    if (auto out = mlx_node_internal::sample_fish_logits_cuda(
+            logits_in, u_normal, temperature, top_p, top_k, ras_window_ptr,
+            use_ras, u_high, high_temp, high_top_p, eos_index)) {
+      *out_token = reinterpret_cast<mlx_array*>(new array(std::move(*out)));
+      return true;
+    }
+    return false;
   } catch (const std::exception& e) {
     mlx_trace_native_error("sample_fish_logits", e.what());
     return false;
@@ -1857,6 +1900,54 @@ mlx_array* mlx_logit_softcap(mlx_array* x_handle, mlx_array* softcap_handle) {
     return reinterpret_cast<mlx_array*>(new array(std::move(result)));
 }
 
+// Compiled log10 mel spectrogram normalization + transpose:
+//   transpose(((maximum(log10(maximum(mel, 1e-10f)), floor_val) + offset) * inv_scale), {1, 0})
+// Transposing `mel` into a zero-copy view before the compiled elementwise graph lets
+// MLX fuse the elementwise math and contiguous `[M, T]` transpose write into a single kernel.
+static auto compiled_mel_log_norm_transpose = mlx::core::compile(
+    [](const std::vector<array>& inputs) -> std::vector<array> {
+        const auto& mel_t = inputs[0];
+        const auto& floor_val = inputs[1];
+        const auto& offset = inputs[2];
+        const auto& inv_scale = inputs[3];
+        auto clamped = mlx::core::maximum(mel_t, array(1e-10f, mel_t.dtype()));
+        auto logged = mlx::core::maximum(mlx::core::log10(clamped), floor_val);
+        return {(logged + offset) * inv_scale};
+    },
+    /* shapeless */ true
+);
+
+mlx_array* mlx_mel_log_norm_transpose(
+    mlx_array* mel_handle,
+    float floor_val,
+    float offset,
+    float inv_scale) {
+    if (!mel_handle) {
+        return nullptr;
+    }
+    try {
+        const auto& mel = *reinterpret_cast<array*>(mel_handle);
+        if (mel.ndim() != 2) {
+            return nullptr;
+        }
+        auto dt = mel.dtype();
+        auto mel_t = mlx::core::transpose(mel, {1, 0});
+        auto result = compiled_mel_log_norm_transpose({
+            mel_t,
+            array(floor_val, dt),
+            array(offset, dt),
+            array(inv_scale, dt),
+        })[0];
+        return reinterpret_cast<mlx_array*>(new array(std::move(result)));
+    } catch (const std::exception& e) {
+        mlx_trace_native_error("mel_log_norm_transpose", e.what());
+        return nullptr;
+    } catch (...) {
+        mlx_trace_native_error("mel_log_norm_transpose", "unknown exception");
+        return nullptr;
+    }
+}
+
 // Fast operations
 mlx_array* mlx_fast_rope(mlx_array* handle,
                          int32_t dims,
@@ -1926,6 +2017,15 @@ mlx_array* mlx_fast_scaled_dot_product_attention_windowed(
         return reinterpret_cast<mlx_array*>(new array(std::move(*result)));
       }
     }
+#ifdef MLX_NODE_CUDA_ENABLED
+    if (mask_mode == "causal" && !mask_arr && q->dtype() == mlx::core::float32 &&
+        (window_size > 0 || (q->ndim() == 4 && q->shape(2) >= 4))) {
+      if (auto result = mlx_node_internal::sdpa_f32_causal_windowed_cuda(
+              *q, *k, *v, scale, window_size)) {
+        return reinterpret_cast<mlx_array*>(new array(std::move(*result)));
+      }
+    }
+#endif
     array result = fast::scaled_dot_product_attention(
         *q, *k, *v, scale, window_size, mask_mode, mask_arr, std::nullopt);
     return reinterpret_cast<mlx_array*>(new array(std::move(result)));

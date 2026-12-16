@@ -110,20 +110,17 @@ impl MxArray {
         MxArray::from_handle(handle, "array_matmul")
     }
 
-    /// Matrix multiply-add: D = beta * C + alpha * (self @ B), where self is A.
+    /// Fused matrix multiply-add: D = beta * C + alpha * (self @ B), where self is A.
     /// Default: alpha=1.0, beta=1.0, giving D = C + (self @ B).
     ///
-    /// Computed explicitly (matmul, optional alpha scale, then add beta*C)
-    /// rather than via the fused `mlx::core::addmm` primitive. The fused
-    /// primitive is correct on a well-formed metallib, but this project's local
-    /// release build is known to non-deterministically miscompile fused GEMM
-    /// kernels (see the metallib-corruption notes), which manifested as the
-    /// fused addmm dropping `beta*C` and corrupting every biased linear — most
-    /// visibly the vision tower (`qkv`, `proj`, `fc1`, `fc2`, merger all carry a
-    /// bias; bias-free LM/MoE linears pass a zero `C` and were unaffected). The
-    /// explicit form keeps the `C` term robust to that build hazard; the
-    /// `nn::linear` unit tests assert it applies a non-zero `C`, so they double
-    /// as a canary if a future build corrupts the matmul kernel too.
+    /// Dispatches MLX's fused `mlx::core::addmm` primitive on both Metal
+    /// (`gemv_wide` / `gemv_axbpy` / `steel_matmul_axpby`) and CUDA
+    /// (`cublasLtMatmul` with `CUBLASLT_EPILOGUE_BIAS` / fused `alpha*AB + beta*C`)
+    /// whenever `self`, `b`, and `c` share a real floating dtype (`f16`/`bf16`/`f32`)
+    /// and `alpha != 0.0`. Falls back to explicit `matmul` + `add` for mixed dtypes
+    /// (avoiding unintended BF16->F32 weight promotion), non-floating dtypes,
+    /// `alpha == 0.0` (avoiding upstream Metal `steel_gemm_thin_nax` `alpha == 0`
+    /// edge case), or broadcast shapes where `c` expands `self @ b`.
     #[napi]
     pub fn addmm(
         &self,
@@ -134,6 +131,46 @@ impl MxArray {
     ) -> Result<MxArray> {
         let alpha = alpha.unwrap_or(1.0);
         let beta = beta.unwrap_or(1.0);
+
+        // On CUDA, MLX's AddMM skips `cu::gemv` when a bias is present and routes
+        // M=1 to `cublasLtMatmul + CUBLASLT_EPILOGUE_BIAS` (~0.95x vs `cu::gemv + add`
+        // at M=1, 1.04x-1.59x faster for M>1). Metal fuses bias directly into
+        // `gemv_wide` and `gemv_axbpy`, so Metal uses fused `addmm` for all M.
+        let skip_cuda_m1 = crate::accelerator::cuda_ops_available()
+            && self
+                .ndim()
+                .ok()
+                .and_then(|nd| {
+                    if nd <= 1 {
+                        Some(true)
+                    } else {
+                        let k = self.shape_at(nd - 1).ok()?;
+                        let total = self.size().ok()?;
+                        Some(k > 0 && total == k as u64)
+                    }
+                })
+                .unwrap_or(false);
+
+        if !skip_cuda_m1
+            && alpha != 0.0
+            && let (Ok(a_dt), Ok(b_dt), Ok(c_dt)) = (self.dtype(), b.dtype(), c.dtype())
+            && a_dt == b_dt
+            && a_dt == c_dt
+            && matches!(a_dt, DType::Float16 | DType::BFloat16 | DType::Float32)
+        {
+            let handle = unsafe {
+                sys::mlx_array_addmm(
+                    c.handle.0,
+                    self.handle.0,
+                    b.handle.0,
+                    alpha as f32,
+                    beta as f32,
+                )
+            };
+            if !handle.is_null() {
+                return MxArray::from_handle(handle, "array_addmm");
+            }
+        }
 
         let mut mm = self.matmul(b)?;
         if alpha != 1.0 {

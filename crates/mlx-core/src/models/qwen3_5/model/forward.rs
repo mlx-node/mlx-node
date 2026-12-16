@@ -929,18 +929,57 @@ impl Qwen35Inner {
             apply_final_norm,
             last_token_only,
             None,
+            None,
         )
+    }
+
+    /// Whether this model's caches and linear-attention layers satisfy
+    /// `mlx_gdn_fused_step_deferred_cuda`'s contract for flat verify windows
+    /// up to `max_verify_rows` tokens (`1..=16`).
+    pub(crate) fn is_cuda_deferred_gdn_eligible(&self, max_verify_rows: usize) -> bool {
+        crate::accelerator::cuda_ops_available()
+            && (1..=16).contains(&max_verify_rows)
+            && self.config.linear_key_head_dim == 128
+            && self.config.linear_value_head_dim == 128
+            && self.config.linear_num_key_heads > 0
+            && self.config.linear_num_value_heads > 0
+            && self.config.linear_num_value_heads % self.config.linear_num_key_heads == 0
+            && self.caches.as_deref().is_some_and(|caches| {
+                caches.len() == self.layers.len()
+                    && caches.iter().all(|c| match c {
+                        Qwen3_5LayerCache::FullAttention(_) => true,
+                        Qwen3_5LayerCache::Linear(arrays) => {
+                            arrays.get(0).and_then(|a| a.dtype().ok())
+                                == Some(crate::array::DType::BFloat16)
+                                && arrays.get(1).and_then(|a| a.dtype().ok())
+                                    == Some(crate::array::DType::Float32)
+                        }
+                    })
+            })
+            && self.layers.iter().all(|layer| match &layer.attn {
+                super::super::decoder_layer::AttentionType::Full(_) => true,
+                super::super::decoder_layer::AttentionType::Linear(gdn) => {
+                    gdn.is_cuda_deferred_eligible()
+                }
+            })
     }
 
     /// Flat forward from pre-computed `inputs_embeds` `[B, T, hidden]` that
     /// records a per-layer `GdnLayerTape` for every linear-attention layer
     /// (used by flat inline MTP verification + rollback replay) while keeping
     /// cross-layer `AddRMSNorm` fusion intact.
+    ///
+    /// When `cuda_pending` is `Some`, each linear layer folds `pending[index]`
+    /// into `caches[index][1]` in registers via `mlx_gdn_fused_step_deferred_cuda`,
+    /// leaves `caches[index][1]` at `S_folded`, and clears `pending[index]`
+    /// immediately afterward so `caches[i][1] + pending[i]` stays exact at
+    /// every layer boundary.
     pub(crate) fn forward_embeds_hidden_flat_with_tape(
         &mut self,
         inputs_embeds: &MxArray,
         caches: &mut [Qwen3_5LayerCache],
         tape_out: &mut Vec<Option<super::super::gated_delta_net::GdnLayerTape>>,
+        cuda_pending: Option<&mut [Option<super::super::layer_cache::CudaPendingGdn>]>,
     ) -> Result<MxArray> {
         self.forward_embeds_hidden_flat_core(
             inputs_embeds,
@@ -950,6 +989,7 @@ impl Qwen35Inner {
             true,
             false,
             Some(tape_out),
+            cuda_pending,
         )
     }
 
@@ -963,6 +1003,7 @@ impl Qwen35Inner {
         apply_final_norm: bool,
         last_token_only: bool,
         mut tape_out: Option<&mut Vec<Option<super::super::gated_delta_net::GdnLayerTape>>>,
+        mut cuda_pending: Option<&mut [Option<super::super::layer_cache::CudaPendingGdn>]>,
     ) -> Result<MxArray> {
         use super::super::decoder_layer::LayerResidual;
 
@@ -970,6 +1011,15 @@ impl Qwen35Inner {
             return Err(Error::from_reason(format!(
                 "forward_embeds_hidden_flat: caches len {} != layers len {}",
                 caches.len(),
+                self.layers.len(),
+            )));
+        }
+        if let Some(pending) = cuda_pending.as_deref()
+            && pending.len() != self.layers.len()
+        {
+            return Err(Error::from_reason(format!(
+                "forward_embeds_hidden_flat: cuda_pending len {} != layers len {}",
+                pending.len(),
                 self.layers.len(),
             )));
         }
@@ -983,6 +1033,7 @@ impl Qwen35Inner {
         let num_layers = self.layers.len();
         let last_layer_idx = num_layers.saturating_sub(1);
         let can_prune_final_layer = tape_out.is_none()
+            && cuda_pending.is_none()
             && mask.is_none()
             && position_ids.is_none()
             && (!apply_final_norm || last_token_only)
@@ -1007,6 +1058,9 @@ impl Qwen35Inner {
                 state = next_state;
                 continue;
             }
+            let layer_deferred = cuda_pending
+                .as_deref()
+                .map(|pending| pending[index].as_ref());
             let (_, next_state) = if let Some(tape) = tape_out.as_deref_mut() {
                 let mut slot = None;
                 let res = self.layers[index].forward_inner_with_tape_pending(
@@ -1016,7 +1070,7 @@ impl Qwen35Inner {
                     position_ids,
                     true,
                     Some(&mut slot),
-                    None,
+                    layer_deferred,
                 )?;
                 tape[index] = slot;
                 res
@@ -1028,9 +1082,12 @@ impl Qwen35Inner {
                     position_ids,
                     true,
                     None,
-                    None,
+                    layer_deferred,
                 )?
             };
+            if let Some(pending) = cuda_pending.as_deref_mut() {
+                pending[index] = None;
+            }
             state = next_state;
         }
 

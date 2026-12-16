@@ -963,3 +963,281 @@ __global__ void mlx_node_sdpa_tc_reduce_batched(
   }
 }
 )cuda"
+R"cuda(
+// Single-pass warp-per-(b, hq, q_pos) BF16 SDPA for tiny K_len <= 32.
+// Eliminates partial_O/m/l workspace and the second reduce launch when
+// num_splits == 1. Zero shared memory: all <= 32 scores live 1-per-lane
+// in registers; Q/K/V/O use coalesced uint2 (D=128) or uint4 (D=256) ops.
+// - MASK_MODE: 0=unmasked, 1=causal (bottom-right alignment).
+// - OUT_BTHD: false=[B, Hq, Q_len, D], true=[B, Q_len, Hq * D].
+// - HAS_GATE: multiplies output by sigmoid(gate) (only with OUT_BTHD=true).
+// - Grid: (Hq, Q_len, B), Block: (32, 1, 1).
+template <int HEAD_DIM, int MASK_MODE, bool OUT_BTHD, bool HAS_GATE>
+__global__ __launch_bounds__(32) void mlx_node_sdpa_small_k_cuda(
+    const nv_bfloat16* __restrict__ Q,
+    const nv_bfloat16* __restrict__ K,
+    const nv_bfloat16* __restrict__ V,
+    nv_bfloat16* __restrict__ out,
+    int Hq, int gqa, int Q_len, int K_len,
+    long long q_sb, long long q_sh, long long q_st,
+    long long k_sb, long long k_sh, long long k_st,
+    long long v_sb, long long v_sh, long long v_st,
+    float scale,
+    const nv_bfloat16* __restrict__ gate_ptr,
+    long long gate_sb,
+    long long gate_st) {
+  static_assert(
+      HEAD_DIM == 128 || HEAD_DIM == 256, "HEAD_DIM must be 128 or 256");
+  constexpr int ELEMS = HEAD_DIM / 32;  // 4 for D=128, 8 for D=256
+  const int lane = threadIdx.x;
+  const int hq = blockIdx.x;
+  const int q_pos = blockIdx.y;
+  const int b = blockIdx.z;
+  const int hkv = (gqa == 1) ? hq : (hq / gqa);
+
+  const nv_bfloat16* q_row = Q + (long long)b * q_sb + (long long)hq * q_sh +
+      (long long)q_pos * q_st + lane * ELEMS;
+  float q_reg[ELEMS];
+  if constexpr (ELEMS == 8) {
+    const uint4 qv = *reinterpret_cast<const uint4*>(q_row);
+    const __nv_bfloat162* q2 = reinterpret_cast<const __nv_bfloat162*>(&qv);
+#pragma unroll
+    for (int i = 0; i < 4; ++i) {
+      q_reg[2 * i] = __low2float(q2[i]) * scale;
+      q_reg[2 * i + 1] = __high2float(q2[i]) * scale;
+    }
+  } else {
+    const uint2 qv = *reinterpret_cast<const uint2*>(q_row);
+    const __nv_bfloat162* q2 = reinterpret_cast<const __nv_bfloat162*>(&qv);
+#pragma unroll
+    for (int i = 0; i < 2; ++i) {
+      q_reg[2 * i] = __low2float(q2[i]) * scale;
+      q_reg[2 * i + 1] = __high2float(q2[i]) * scale;
+    }
+  }
+
+  int k_limit = K_len;
+  if constexpr (MASK_MODE == 1) {
+    const int causal_end = (K_len - Q_len) + q_pos + 1;
+    if (causal_end < k_limit) {
+      k_limit = causal_end;
+    }
+    if (k_limit < 0) {
+      k_limit = 0;
+    }
+  }
+
+  const nv_bfloat16* k_head =
+      K + (long long)b * k_sb + (long long)hkv * k_sh + lane * ELEMS;
+  const nv_bfloat16* v_head =
+      V + (long long)b * v_sb + (long long)hkv * v_sh + lane * ELEMS;
+
+  const float neg_inf = __uint_as_float(0xff800000u);
+  float my_score = neg_inf;
+  int k = 0;
+  for (; k + 1 < k_limit; k += 2) {
+    const nv_bfloat16* kr0 = k_head + (long long)k * k_st;
+    const nv_bfloat16* kr1 = k_head + (long long)(k + 1) * k_st;
+    float d0 = 0.0f;
+    float d1 = 0.0f;
+    if constexpr (ELEMS == 8) {
+      const uint4 kv0 = *reinterpret_cast<const uint4*>(kr0);
+      const uint4 kv1 = *reinterpret_cast<const uint4*>(kr1);
+      const __nv_bfloat162* k2_0 =
+          reinterpret_cast<const __nv_bfloat162*>(&kv0);
+      const __nv_bfloat162* k2_1 =
+          reinterpret_cast<const __nv_bfloat162*>(&kv1);
+#pragma unroll
+      for (int i = 0; i < 4; ++i) {
+        d0 = fmaf(q_reg[2 * i], __low2float(k2_0[i]), d0);
+        d0 = fmaf(q_reg[2 * i + 1], __high2float(k2_0[i]), d0);
+        d1 = fmaf(q_reg[2 * i], __low2float(k2_1[i]), d1);
+        d1 = fmaf(q_reg[2 * i + 1], __high2float(k2_1[i]), d1);
+      }
+    } else {
+      const uint2 kv0 = *reinterpret_cast<const uint2*>(kr0);
+      const uint2 kv1 = *reinterpret_cast<const uint2*>(kr1);
+      const __nv_bfloat162* k2_0 =
+          reinterpret_cast<const __nv_bfloat162*>(&kv0);
+      const __nv_bfloat162* k2_1 =
+          reinterpret_cast<const __nv_bfloat162*>(&kv1);
+#pragma unroll
+      for (int i = 0; i < 2; ++i) {
+        d0 = fmaf(q_reg[2 * i], __low2float(k2_0[i]), d0);
+        d0 = fmaf(q_reg[2 * i + 1], __high2float(k2_0[i]), d0);
+        d1 = fmaf(q_reg[2 * i], __low2float(k2_1[i]), d1);
+        d1 = fmaf(q_reg[2 * i + 1], __high2float(k2_1[i]), d1);
+      }
+    }
+#pragma unroll
+    for (int offset = 16; offset > 0; offset >>= 1) {
+      d0 += __shfl_xor_sync(0xffffffffu, d0, offset);
+      d1 += __shfl_xor_sync(0xffffffffu, d1, offset);
+    }
+    if (lane == k) my_score = d0;
+    if (lane == k + 1) my_score = d1;
+  }
+  if (k < k_limit) {
+    const nv_bfloat16* kr0 = k_head + (long long)k * k_st;
+    float d0 = 0.0f;
+    if constexpr (ELEMS == 8) {
+      const uint4 kv0 = *reinterpret_cast<const uint4*>(kr0);
+      const __nv_bfloat162* k2_0 =
+          reinterpret_cast<const __nv_bfloat162*>(&kv0);
+#pragma unroll
+      for (int i = 0; i < 4; ++i) {
+        d0 = fmaf(q_reg[2 * i], __low2float(k2_0[i]), d0);
+        d0 = fmaf(q_reg[2 * i + 1], __high2float(k2_0[i]), d0);
+      }
+    } else {
+      const uint2 kv0 = *reinterpret_cast<const uint2*>(kr0);
+      const __nv_bfloat162* k2_0 =
+          reinterpret_cast<const __nv_bfloat162*>(&kv0);
+#pragma unroll
+      for (int i = 0; i < 2; ++i) {
+        d0 = fmaf(q_reg[2 * i], __low2float(k2_0[i]), d0);
+        d0 = fmaf(q_reg[2 * i + 1], __high2float(k2_0[i]), d0);
+      }
+    }
+#pragma unroll
+    for (int offset = 16; offset > 0; offset >>= 1) {
+      d0 += __shfl_xor_sync(0xffffffffu, d0, offset);
+    }
+    if (lane == k) my_score = d0;
+  }
+
+  float m = my_score;
+#pragma unroll
+  for (int offset = 16; offset > 0; offset >>= 1) {
+    m = fmaxf(m, __shfl_xor_sync(0xffffffffu, m, offset));
+  }
+  const float my_p =
+      (lane < k_limit && m != neg_inf) ? expf(my_score - m) : 0.0f;
+  float l = my_p;
+#pragma unroll
+  for (int offset = 16; offset > 0; offset >>= 1) {
+    l += __shfl_xor_sync(0xffffffffu, l, offset);
+  }
+  const float inv_l = (l > 0.0f && isfinite(l)) ? (1.0f / l) : 0.0f;
+  const float my_w = my_p * inv_l;
+
+  float acc[ELEMS];
+#pragma unroll
+  for (int i = 0; i < ELEMS; ++i) {
+    acc[i] = 0.0f;
+  }
+  int vk = 0;
+  for (; vk + 1 < k_limit; vk += 2) {
+    const float w0 = __shfl_sync(0xffffffffu, my_w, vk);
+    const float w1 = __shfl_sync(0xffffffffu, my_w, vk + 1);
+    const nv_bfloat16* vr0 = v_head + (long long)vk * v_st;
+    const nv_bfloat16* vr1 = v_head + (long long)(vk + 1) * v_st;
+    if constexpr (ELEMS == 8) {
+      const uint4 vv0 = *reinterpret_cast<const uint4*>(vr0);
+      const uint4 vv1 = *reinterpret_cast<const uint4*>(vr1);
+      const __nv_bfloat162* v2_0 =
+          reinterpret_cast<const __nv_bfloat162*>(&vv0);
+      const __nv_bfloat162* v2_1 =
+          reinterpret_cast<const __nv_bfloat162*>(&vv1);
+#pragma unroll
+      for (int i = 0; i < 4; ++i) {
+        acc[2 * i] = fmaf(w0, __low2float(v2_0[i]), acc[2 * i]);
+        acc[2 * i + 1] = fmaf(w0, __high2float(v2_0[i]), acc[2 * i + 1]);
+        acc[2 * i] = fmaf(w1, __low2float(v2_1[i]), acc[2 * i]);
+        acc[2 * i + 1] = fmaf(w1, __high2float(v2_1[i]), acc[2 * i + 1]);
+      }
+    } else {
+      const uint2 vv0 = *reinterpret_cast<const uint2*>(vr0);
+      const uint2 vv1 = *reinterpret_cast<const uint2*>(vr1);
+      const __nv_bfloat162* v2_0 =
+          reinterpret_cast<const __nv_bfloat162*>(&vv0);
+      const __nv_bfloat162* v2_1 =
+          reinterpret_cast<const __nv_bfloat162*>(&vv1);
+#pragma unroll
+      for (int i = 0; i < 2; ++i) {
+        acc[2 * i] = fmaf(w0, __low2float(v2_0[i]), acc[2 * i]);
+        acc[2 * i + 1] = fmaf(w0, __high2float(v2_0[i]), acc[2 * i + 1]);
+        acc[2 * i] = fmaf(w1, __low2float(v2_1[i]), acc[2 * i]);
+        acc[2 * i + 1] = fmaf(w1, __high2float(v2_1[i]), acc[2 * i + 1]);
+      }
+    }
+  }
+  if (vk < k_limit) {
+    const float w0 = __shfl_sync(0xffffffffu, my_w, vk);
+    const nv_bfloat16* vr0 = v_head + (long long)vk * v_st;
+    if constexpr (ELEMS == 8) {
+      const uint4 vv0 = *reinterpret_cast<const uint4*>(vr0);
+      const __nv_bfloat162* v2_0 =
+          reinterpret_cast<const __nv_bfloat162*>(&vv0);
+#pragma unroll
+      for (int i = 0; i < 4; ++i) {
+        acc[2 * i] = fmaf(w0, __low2float(v2_0[i]), acc[2 * i]);
+        acc[2 * i + 1] = fmaf(w0, __high2float(v2_0[i]), acc[2 * i + 1]);
+      }
+    } else {
+      const uint2 vv0 = *reinterpret_cast<const uint2*>(vr0);
+      const __nv_bfloat162* v2_0 =
+          reinterpret_cast<const __nv_bfloat162*>(&vv0);
+#pragma unroll
+      for (int i = 0; i < 2; ++i) {
+        acc[2 * i] = fmaf(w0, __low2float(v2_0[i]), acc[2 * i]);
+        acc[2 * i + 1] = fmaf(w0, __high2float(v2_0[i]), acc[2 * i + 1]);
+      }
+    }
+  }
+
+  long long out_row_idx;
+  if constexpr (OUT_BTHD) {
+    out_row_idx = ((long long)b * Q_len + q_pos) * (long long)Hq + hq;
+  } else {
+    out_row_idx = ((long long)b * Hq + hq) * (long long)Q_len + q_pos;
+  }
+  nv_bfloat16* dst = out + out_row_idx * HEAD_DIM + lane * ELEMS;
+  if constexpr (HAS_GATE) {
+    const nv_bfloat16* gsrc = gate_ptr + (long long)b * gate_sb +
+        (long long)q_pos * gate_st + (long long)hq * HEAD_DIM + lane * ELEMS;
+    if constexpr (ELEMS == 8) {
+      uint4 packed;
+      unsigned int* u = reinterpret_cast<unsigned int*>(&packed);
+#pragma unroll
+      for (int i = 0; i < 4; ++i) {
+        const __nv_bfloat162 gv =
+            *reinterpret_cast<const __nv_bfloat162*>(gsrc + 2 * i);
+        u[i] = sdpa_few_gate_pack_bf16x2(acc[2 * i], acc[2 * i + 1], gv);
+      }
+      *reinterpret_cast<uint4*>(dst) = packed;
+    } else {
+      uint2 packed;
+      unsigned int* u = reinterpret_cast<unsigned int*>(&packed);
+#pragma unroll
+      for (int i = 0; i < 2; ++i) {
+        const __nv_bfloat162 gv =
+            *reinterpret_cast<const __nv_bfloat162*>(gsrc + 2 * i);
+        u[i] = sdpa_few_gate_pack_bf16x2(acc[2 * i], acc[2 * i + 1], gv);
+      }
+      *reinterpret_cast<uint2*>(dst) = packed;
+    }
+  } else {
+    (void)gate_ptr;
+    (void)gate_sb;
+    (void)gate_st;
+    if constexpr (ELEMS == 8) {
+      uint4 packed;
+      unsigned int* u = reinterpret_cast<unsigned int*>(&packed);
+#pragma unroll
+      for (int i = 0; i < 4; ++i) {
+        u[i] = sdpa_pack_bf16x2(acc[2 * i], acc[2 * i + 1]);
+      }
+      *reinterpret_cast<uint4*>(dst) = packed;
+    } else {
+      uint2 packed;
+      unsigned int* u = reinterpret_cast<unsigned int*>(&packed);
+#pragma unroll
+      for (int i = 0; i < 2; ++i) {
+        u[i] = sdpa_pack_bf16x2(acc[2 * i], acc[2 * i + 1]);
+      }
+      *reinterpret_cast<uint2*>(dst) = packed;
+    }
+  }
+}
+)cuda"

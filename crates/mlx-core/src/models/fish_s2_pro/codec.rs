@@ -11,7 +11,10 @@ use napi::{Error, Result};
 use serde::{Deserialize, Serialize};
 
 use crate::{
-    array::{DType, MxArray, scaled_dot_product_attention, scaled_dot_product_attention_causal},
+    array::{
+        DType, MxArray, scaled_dot_product_attention, scaled_dot_product_attention_causal,
+        scaled_dot_product_attention_windowed,
+    },
     nn::{
         Activations, Conv1d, LayerNorm, Linear, RMSNorm, RoPE,
         causal_conv::{CausalConv1d, CausalTransposeConv1d, ConvState},
@@ -266,6 +269,21 @@ impl Snake1d {
         Activations::add_bias_residual_snake_beta(x, bias, residual, &self.alpha, &self.inv_alpha)
     }
 
+    fn forward_with_bias_residual_only(
+        &self,
+        x: &MxArray,
+        bias: Option<&MxArray>,
+        residual: &MxArray,
+    ) -> Result<MxArray> {
+        Activations::add_bias_residual_snake_beta_only(
+            x,
+            bias,
+            residual,
+            &self.alpha,
+            &self.inv_alpha,
+        )
+    }
+
     fn collect_derived<'a>(&'a self, out: &mut Vec<&'a MxArray>) {
         out.push(&self.alpha);
         out.push(&self.inv_alpha);
@@ -401,7 +419,18 @@ impl ResidualUnit {
     }
 }
 
-/// ConvNeXt block (`CausalConv1d(k=7, dw) -> LayerNorm(1e-6) -> pw1+bias_gelu -> pw2 * gamma + x`).
+/// Fold an output-channel scale vector `[dim]` into a dense F32 `Linear`
+/// layer's weight (`W * scale[:, None]`) and optional bias (`b * scale`) at
+/// load time: `(x @ W^T + b) * scale == x @ (W * scale[:, None])^T + b * scale`.
+fn fold_linear_output_scale(linear: &Linear, scale: &MxArray, dim: i64) -> Result<Linear> {
+    let scale_col = scale.reshape(&[dim, 1])?;
+    let folded_w = linear.weight_ref().mul(&scale_col)?;
+    let folded_b = linear.bias_ref().map(|b| b.mul(scale)).transpose()?;
+    Linear::from_weights(&folded_w, folded_b.as_ref())
+}
+
+/// ConvNeXt block (`CausalConv1d(k=7, dw) -> LayerNorm(1e-6) -> pw1+bias_gelu -> pw2_folded + x`),
+/// with LayerScale `gamma` folded into `pwconv2` weight and bias at load time.
 struct ConvNeXtBlock {
     dwconv: CausalConv1d,
     dw_weight: MxArray,
@@ -410,7 +439,6 @@ struct ConvNeXtBlock {
     norm_bias: MxArray,
     pwconv1: Linear,
     pwconv2: Linear,
-    gamma: MxArray,
 }
 
 impl ConvNeXtBlock {
@@ -421,7 +449,7 @@ impl ConvNeXtBlock {
         let norm_weight = norm.get_weight();
         let norm_bias = norm.get_bias();
         let pwconv1 = w.linear_f32(&format!("{prefix}.pwconv1"), dim * 4, dim)?;
-        let pwconv2 = w.linear_f32(&format!("{prefix}.pwconv2"), dim, dim * 4)?;
+        let pwconv2_raw = w.linear_f32(&format!("{prefix}.pwconv2"), dim, dim * 4)?;
         let gamma = w.get_f32(&format!("{prefix}.gamma"))?;
         if gamma.shape()?.as_ref() != [dim] {
             return Err(Error::from_reason(format!(
@@ -429,6 +457,7 @@ impl ConvNeXtBlock {
                 gamma.shape()?.as_ref()
             )));
         }
+        let pwconv2 = fold_linear_output_scale(&pwconv2_raw, &gamma, dim)?;
         Ok(Self {
             dwconv,
             dw_weight: dw_w,
@@ -437,7 +466,6 @@ impl ConvNeXtBlock {
             norm_bias,
             pwconv1,
             pwconv2,
-            gamma,
         })
     }
 
@@ -455,7 +483,6 @@ impl ConvNeXtBlock {
             None => Activations::gelu_exact(&pw1_mm)?,
         };
         let h = self.pwconv2.forward(&h)?;
-        let h = h.mul(&self.gamma)?;
         x.add(&h)
     }
 
@@ -468,19 +495,18 @@ impl ConvNeXtBlock {
         out.push(&self.norm_bias);
         self.pwconv1.collect_resident(out, true);
         self.pwconv2.collect_resident(out, true);
-        out.push(&self.gamma);
     }
 }
 
 struct DacTransformerBlock {
     wqkv: Linear,
+    /// Attention output projection with `attention_layer_scale.gamma` folded at load time.
     wo: Linear,
     w13: Linear,
+    /// FFN down projection with `ffn_layer_scale.gamma` folded at load time.
     w2: Linear,
     attention_norm: RMSNorm,
     ffn_norm: RMSNorm,
-    attention_layer_scale: MxArray,
-    ffn_layer_scale: MxArray,
     n_head: i64,
     head_dim: i64,
     scale: f64,
@@ -502,9 +528,9 @@ impl DacTransformerBlock {
         let q_size = (n_head as i64) * head_dim;
         let total_qkv = 3 * q_size;
         let wqkv = w.linear_f32(&format!("{prefix}.attention.wqkv"), total_qkv, dim)?;
-        let wo = w.linear_f32(&format!("{prefix}.attention.wo"), dim, q_size)?;
+        let wo_raw = w.linear_f32(&format!("{prefix}.attention.wo"), dim, q_size)?;
         let w1 = w.linear_f32(&format!("{prefix}.feed_forward.w1"), intermediate, dim)?;
-        let w2 = w.linear_f32(&format!("{prefix}.feed_forward.w2"), dim, intermediate)?;
+        let w2_raw = w.linear_f32(&format!("{prefix}.feed_forward.w2"), dim, intermediate)?;
         let w3 = w.linear_f32(&format!("{prefix}.feed_forward.w3"), intermediate, dim)?;
         let w13 = Linear::try_stack_output(&w1, &w3)?.ok_or_else(|| {
             Error::from_reason(format!(
@@ -522,6 +548,8 @@ impl DacTransformerBlock {
                 "Fish DAC LayerScale '{prefix}': expected [{dim}]"
             )));
         }
+        let wo = fold_linear_output_scale(&wo_raw, &attention_layer_scale, dim)?;
+        let w2 = fold_linear_output_scale(&w2_raw, &ffn_layer_scale, dim)?;
         // CRITICAL: Fish DAC uses traditional/interleaved RoPE (base=10000.0).
         let rope = RoPE::new(head_dim as i32, Some(true), Some(rope_base), None);
         Ok(Self {
@@ -531,8 +559,6 @@ impl DacTransformerBlock {
             w2,
             attention_norm,
             ffn_norm,
-            attention_layer_scale,
-            ffn_layer_scale,
             n_head: n_head as i64,
             head_dim,
             scale: 1.0 / (head_dim as f64).sqrt(),
@@ -540,42 +566,96 @@ impl DacTransformerBlock {
         })
     }
 
-    fn project_qkv(&self, x: &MxArray) -> Result<(MxArray, MxArray, MxArray)> {
+    fn project_qkv_rope(
+        &self,
+        x: &MxArray,
+        position: i32,
+        hoisted_offsets: Option<&MxArray>,
+    ) -> Result<(MxArray, MxArray, MxArray)> {
         let shape = x.shape()?;
         let (bsz, seqlen) = (shape[0], shape[1]);
         let q_size = self.n_head * self.head_dim;
         let qkv = self.wqkv.forward(x)?;
-        let q = qkv
-            .slice_axis(2, 0, q_size)?
-            .reshape(&[bsz, seqlen, self.n_head, self.head_dim])?
-            .transpose(Some(&[0, 2, 1, 3]))?;
-        let k = qkv
-            .slice_axis(2, q_size, 2 * q_size)?
-            .reshape(&[bsz, seqlen, self.n_head, self.head_dim])?
-            .transpose(Some(&[0, 2, 1, 3]))?;
-        let v = qkv
-            .slice_axis(2, 2 * q_size, 3 * q_size)?
-            .reshape(&[bsz, seqlen, self.n_head, self.head_dim])?
-            .transpose(Some(&[0, 2, 1, 3]))?;
+        let q_bthd =
+            qkv.slice_axis(2, 0, q_size)?
+                .reshape(&[bsz, seqlen, self.n_head, self.head_dim])?;
+        let k_bthd = qkv.slice_axis(2, q_size, 2 * q_size)?.reshape(&[
+            bsz,
+            seqlen,
+            self.n_head,
+            self.head_dim,
+        ])?;
+        let v_bthd = qkv.slice_axis(2, 2 * q_size, 3 * q_size)?.reshape(&[
+            bsz,
+            seqlen,
+            self.n_head,
+            self.head_dim,
+        ])?;
+        self.finish_qkv_rope_from_bthd(q_bthd, k_bthd, v_bthd, bsz, position, hoisted_offsets)
+    }
+
+    fn finish_qkv_rope_from_bthd(
+        &self,
+        q_bthd: MxArray,
+        k_bthd: MxArray,
+        v_bthd: MxArray,
+        bsz: i64,
+        position: i32,
+        hoisted_offsets: Option<&MxArray>,
+    ) -> Result<(MxArray, MxArray, MxArray)> {
+        let v = v_bthd.transpose(Some(&[0, 2, 1, 3]))?;
+
+        if self.head_dim % 32 == 0
+            && (crate::accelerator::metal_ops_available()
+                || crate::accelerator::cuda_ops_available())
+        {
+            let owned_offsets;
+            let offsets = match hoisted_offsets {
+                Some(arr) => arr,
+                None => {
+                    let bsz_usize = usize::try_from(bsz).map_err(|_| {
+                        Error::from_reason("Fish DAC transformer: negative batch size")
+                    })?;
+                    owned_offsets = MxArray::from_int32(&vec![position; bsz_usize], &[bsz])?;
+                    &owned_offsets
+                }
+            };
+            if let Some((q, k)) = self
+                .rope
+                .fused_qk_norm_rope(&q_bthd, &k_bthd, None, None, offsets)?
+            {
+                return Ok((q, k, v));
+            }
+        }
+
+        let q = self
+            .rope
+            .forward(&q_bthd.transpose(Some(&[0, 2, 1, 3]))?, Some(position))?;
+        let k = self
+            .rope
+            .forward(&k_bthd.transpose(Some(&[0, 2, 1, 3]))?, Some(position))?;
         Ok((q, k, v))
     }
 
     fn ffn_delta(&self, h_stream: &MxArray, attn_delta: &MxArray) -> Result<(MxArray, MxArray)> {
         let (h, normed) = rms_residual_add(&self.ffn_norm, h_stream, attn_delta)?;
         let gate_up = self.w13.forward(&normed)?;
-        let ffn = self
+        let ffn_delta = self
             .w2
             .forward(&Activations::swiglu_from_stacked(&gate_up)?)?;
-        let ffn_delta = ffn.mul(&self.ffn_layer_scale)?;
         Ok((h, ffn_delta))
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn forward_batch_residual(
         &self,
         x: &MxArray,
         pending_delta: Option<&MxArray>,
+        rope_offsets: Option<&MxArray>,
         mask: Option<&MxArray>,
         use_causal_fast: bool,
+        use_cuda_windowed: bool,
+        window_size: usize,
     ) -> Result<(MxArray, MxArray)> {
         let shape = x.shape()?;
         let (bsz, seqlen) = (shape[0], shape[1]);
@@ -583,10 +663,18 @@ impl DacTransformerBlock {
             Some(delta) => rms_residual_add(&self.attention_norm, x, delta)?,
             None => (x.clone(), self.attention_norm.forward(x)?),
         };
-        let (q, k, v) = self.project_qkv(&normed)?;
-        let q = self.rope.forward(&q, Some(0))?;
-        let k = self.rope.forward(&k, Some(0))?;
-        let attn = if use_causal_fast {
+        let (q, k, v) = self.project_qkv_rope(&normed, 0, rope_offsets)?;
+        let attn = if use_cuda_windowed {
+            scaled_dot_product_attention_windowed(
+                &q,
+                &k,
+                &v,
+                self.scale,
+                window_size as i32,
+                "causal",
+                None,
+            )?
+        } else if use_causal_fast {
             scaled_dot_product_attention_causal(&q, &k, &v, self.scale)?
         } else {
             scaled_dot_product_attention(&q, &k, &v, self.scale, mask)?
@@ -596,7 +684,7 @@ impl DacTransformerBlock {
             seqlen,
             self.n_head * self.head_dim,
         ])?;
-        let attn_delta = self.wo.forward(&attn)?.mul(&self.attention_layer_scale)?;
+        let attn_delta = self.wo.forward(&attn)?;
         self.ffn_delta(&stream, &attn_delta)
     }
 
@@ -606,9 +694,11 @@ impl DacTransformerBlock {
         x: &MxArray,
         pending_delta: Option<&MxArray>,
         position: i32,
+        rope_offsets: Option<&MxArray>,
         mask: Option<&MxArray>,
         cache: &mut KVCache,
         window_size: usize,
+        use_cuda_windowed: bool,
     ) -> Result<(MxArray, MxArray)> {
         let shape = x.shape()?;
         let (bsz, seqlen) = (shape[0], shape[1]);
@@ -616,27 +706,106 @@ impl DacTransformerBlock {
             Some(delta) => rms_residual_add(&self.attention_norm, x, delta)?,
             None => (x.clone(), self.attention_norm.forward(x)?),
         };
-        let (q, k, v) = self.project_qkv(&normed)?;
-        let q = self.rope.forward(&q, Some(position))?;
-        let k = self.rope.forward(&k, Some(position))?;
-
         let prev = i64::from(cache.get_offset());
-        cache.store_block(&KvBlock::Bf16 { keys: k, values: v })?;
-        let new_offset = i64::from(cache.get_offset());
         let key_start = (prev - window_size.saturating_sub(1) as i64).max(0);
         let visible_prev = prev - key_start;
         let total = visible_prev + seqlen;
 
-        let k_vis = cache
-            .keys_ref()
-            .ok_or_else(|| Error::from_reason("Fish DAC KV keys missing after store"))?
-            .slice_axis(2, key_start, new_offset)?;
-        let v_vis = cache
-            .values_ref()
-            .ok_or_else(|| Error::from_reason("Fish DAC KV values missing after store"))?
-            .slice_axis(2, key_start, new_offset)?;
+        let (q, k_vis, v_vis) = if crate::accelerator::cuda_ops_available()
+            && !self.rope.has_custom_freqs()
+            && self.head_dim % 32 == 0
+        {
+            let q_size = self.n_head * self.head_dim;
+            let qkv = self.wqkv.forward(&normed)?;
+            let q_bthd = qkv.slice_axis(2, 0, q_size)?.reshape(&[
+                bsz,
+                seqlen,
+                self.n_head,
+                self.head_dim,
+            ])?;
+            let k_bthd = qkv.slice_axis(2, q_size, 2 * q_size)?.reshape(&[
+                bsz,
+                seqlen,
+                self.n_head,
+                self.head_dim,
+            ])?;
+            let v_bthd = qkv.slice_axis(2, 2 * q_size, 3 * q_size)?.reshape(&[
+                bsz,
+                seqlen,
+                self.n_head,
+                self.head_dim,
+            ])?;
+            if let Some((q, k_all, v_all)) = cache.qk_norm_rope_update_and_fetch_ext(
+                &q_bthd,
+                &k_bthd,
+                &v_bthd,
+                None,
+                None,
+                position,
+                0.0,
+                self.rope.base(),
+                self.rope.scale(),
+                self.rope.dims(),
+                self.rope.traditional(),
+                false,
+            )? {
+                let new_offset = i64::from(cache.get_offset());
+                let (k_vis, v_vis) = if key_start == 0 {
+                    (k_all, v_all)
+                } else {
+                    (
+                        k_all.slice_axis(2, key_start, new_offset)?,
+                        v_all.slice_axis(2, key_start, new_offset)?,
+                    )
+                };
+                (q, k_vis, v_vis)
+            } else {
+                let (q, k, v) = self.finish_qkv_rope_from_bthd(
+                    q_bthd,
+                    k_bthd,
+                    v_bthd,
+                    bsz,
+                    position,
+                    rope_offsets,
+                )?;
+                cache.store_block(&KvBlock::Bf16 { keys: k, values: v })?;
+                let new_offset = i64::from(cache.get_offset());
+                let k_vis = cache
+                    .keys_ref()
+                    .ok_or_else(|| Error::from_reason("Fish DAC KV keys missing after store"))?
+                    .slice_axis(2, key_start, new_offset)?;
+                let v_vis = cache
+                    .values_ref()
+                    .ok_or_else(|| Error::from_reason("Fish DAC KV values missing after store"))?
+                    .slice_axis(2, key_start, new_offset)?;
+                (q, k_vis, v_vis)
+            }
+        } else {
+            let (q, k, v) = self.project_qkv_rope(&normed, position, rope_offsets)?;
+            cache.store_block(&KvBlock::Bf16 { keys: k, values: v })?;
+            let new_offset = i64::from(cache.get_offset());
+            let k_vis = cache
+                .keys_ref()
+                .ok_or_else(|| Error::from_reason("Fish DAC KV keys missing after store"))?
+                .slice_axis(2, key_start, new_offset)?;
+            let v_vis = cache
+                .values_ref()
+                .ok_or_else(|| Error::from_reason("Fish DAC KV values missing after store"))?
+                .slice_axis(2, key_start, new_offset)?;
+            (q, k_vis, v_vis)
+        };
 
-        let attn = if total <= window_size as i64 {
+        let attn = if use_cuda_windowed {
+            scaled_dot_product_attention_windowed(
+                &q,
+                &k_vis,
+                &v_vis,
+                self.scale,
+                window_size as i32,
+                "causal",
+                None,
+            )?
+        } else if total <= window_size as i64 {
             if seqlen == 1 {
                 scaled_dot_product_attention(&q, &k_vis, &v_vis, self.scale, None)?
             } else {
@@ -655,7 +824,7 @@ impl DacTransformerBlock {
             seqlen,
             self.n_head * self.head_dim,
         ])?;
-        let attn_delta = self.wo.forward(&attn)?.mul(&self.attention_layer_scale)?;
+        let attn_delta = self.wo.forward(&attn)?;
         self.ffn_delta(&stream, &attn_delta)
     }
 
@@ -666,8 +835,6 @@ impl DacTransformerBlock {
         self.w2.collect_resident(out, true);
         out.push(self.attention_norm.weight_ref());
         out.push(self.ffn_norm.weight_ref());
-        out.push(&self.attention_layer_scale);
-        out.push(&self.ffn_layer_scale);
     }
 }
 
@@ -755,27 +922,57 @@ impl WindowLimitedTransformer {
         WindowTransformerState::new(self.layers.len(), self.window_size)
     }
 
+    fn use_cuda_windowed_sdpa(&self) -> bool {
+        crate::accelerator::cuda_ops_available()
+            && self.window_size >= 1
+            && self.window_size <= i32::MAX as usize
+            && self
+                .layers
+                .first()
+                .is_some_and(|l| l.head_dim == 64 || l.head_dim == 128)
+    }
+
+    fn hoist_rope_offsets(&self, bsz: i64, position: i32) -> Result<Option<MxArray>> {
+        if !(crate::accelerator::metal_ops_available() || crate::accelerator::cuda_ops_available())
+            || !self.layers.first().is_some_and(|l| l.head_dim % 32 == 0)
+        {
+            return Ok(None);
+        }
+        let bsz_usize = usize::try_from(bsz)
+            .map_err(|_| Error::from_reason("WindowLimitedTransformer: negative batch size"))?;
+        Ok(Some(MxArray::from_int32(
+            &vec![position; bsz_usize],
+            &[bsz],
+        )?))
+    }
+
     fn forward(&self, x: &MxArray) -> Result<MxArray> {
-        let seqlen = x.shape_at(1)?;
+        let shape = x.shape()?;
+        let (bsz, seqlen) = (shape[0], shape[1]);
         if seqlen == 0 {
             return Err(Error::from_reason(
                 "WindowLimitedTransformer requires non-empty sequence",
             ));
         }
+        let use_cuda_windowed = self.use_cuda_windowed_sdpa();
         let use_causal_fast = seqlen <= self.window_size as i64;
-        let mask = if use_causal_fast {
+        let mask = if use_cuda_windowed || use_causal_fast {
             None
         } else {
             Some(build_sliding_window_mask_f32(seqlen, 0, self.window_size)?)
         };
+        let rope_offsets = self.hoist_rope_offsets(bsz, 0)?;
         let mut stream = x.clone();
         let mut pending: Option<MxArray> = None;
         for layer in &self.layers {
             let (next_stream, next_delta) = layer.forward_batch_residual(
                 &stream,
                 pending.as_ref(),
+                rope_offsets.as_ref(),
                 mask.as_ref(),
                 use_causal_fast,
+                use_cuda_windowed,
+                self.window_size,
             )?;
             stream = next_stream;
             pending = Some(next_delta);
@@ -792,7 +989,8 @@ impl WindowLimitedTransformer {
                 "WindowTransformerState layer count mismatch",
             ));
         }
-        let seqlen = x.shape_at(1)?;
+        let shape = x.shape()?;
+        let (bsz, seqlen) = (shape[0], shape[1]);
         if seqlen == 0 {
             return Err(Error::from_reason(
                 "WindowLimitedTransformer::step requires non-empty sequence",
@@ -806,7 +1004,8 @@ impl WindowLimitedTransformer {
         let visible_prev = prev - key_start;
         let total = visible_prev + seqlen;
 
-        let mask: Option<MxArray> = if total <= self.window_size as i64 {
+        let use_cuda_windowed = self.use_cuda_windowed_sdpa();
+        let mask: Option<MxArray> = if use_cuda_windowed || total <= self.window_size as i64 {
             None
         } else if let Some((m_seq, m_prev, cached)) = &state.cached_mask
             && *m_seq == seqlen
@@ -822,6 +1021,16 @@ impl WindowLimitedTransformer {
         };
 
         let pos = state.position;
+        let rope_offsets = if crate::accelerator::cuda_ops_available()
+            && self
+                .layers
+                .first()
+                .is_some_and(|l| !l.rope.has_custom_freqs() && l.head_dim % 32 == 0)
+        {
+            None
+        } else {
+            self.hoist_rope_offsets(bsz, pos)?
+        };
         let mut stream = x.clone();
         let mut pending: Option<MxArray> = None;
         for (layer, cache) in self.layers.iter().zip(state.caches.iter_mut()) {
@@ -829,9 +1038,11 @@ impl WindowLimitedTransformer {
                 &stream,
                 pending.as_ref(),
                 pos,
+                rope_offsets.as_ref(),
                 mask.as_ref(),
                 cache,
                 self.window_size,
+                use_cuda_windowed,
             )?;
             stream = next_stream;
             pending = Some(next_delta);
@@ -1610,11 +1821,16 @@ impl DecoderBlock {
         state: &mut DecoderBlockState,
         next_snake: &Snake1d,
     ) -> Result<MxArray> {
-        let mut x = self.up.step(act_in, &mut state.up)?;
         if self.residuals.is_empty() {
+            let x = self.up.step(act_in, &mut state.up)?;
             return next_snake.forward(&x);
         }
-        let mut res_act = self.residuals[0].snake1.forward(&x)?;
+        let (mut x, mut res_act) = self.up.step_fused_snake(
+            act_in,
+            &mut state.up,
+            &self.residuals[0].snake1.alpha,
+            &self.residuals[0].snake1.inv_alpha,
+        )?;
         let last_idx = self.residuals.len() - 1;
         for (idx, (res, res_state)) in self
             .residuals
@@ -1627,18 +1843,14 @@ impl DecoderBlock {
                 .step_without_bias(&res_act, &mut res_state.conv1)?;
             let a2 = res.snake2.forward_with_bias(&h1, res.conv1.bias())?;
             let h2 = res.conv2.step_without_bias(&a2, &mut res_state.conv2)?;
-            let following_snake = if idx < last_idx {
-                &self.residuals[idx + 1].snake1
-            } else {
-                next_snake
-            };
-            let (next_x, fused_act) =
-                following_snake.forward_with_bias_residual(&h2, res.conv2.bias(), &x)?;
-            x = next_x;
             if idx < last_idx {
+                let (next_x, fused_act) = self.residuals[idx + 1]
+                    .snake1
+                    .forward_with_bias_residual(&h2, res.conv2.bias(), &x)?;
+                x = next_x;
                 res_act = fused_act;
             } else {
-                return Ok(fused_act);
+                return next_snake.forward_with_bias_residual_only(&h2, res.conv2.bias(), &x);
             }
         }
         next_snake.forward(&x)

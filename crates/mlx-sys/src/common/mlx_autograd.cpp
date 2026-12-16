@@ -1,4 +1,5 @@
 #include "mlx_common.h"
+#include "mlx/transforms_impl.h"
 
 // ============================================================================
 // Gradient Computation
@@ -315,4 +316,8 @@ extern "C" size_t mlx_checkpoint_apply(LayerFunctionPtr layer_fn,
               << std::endl;
     return 0;
   }
+}
+
+extern "C" bool mlx_in_grad_tracing() {
+  return mlx::core::detail::in_grad_tracing();
 }

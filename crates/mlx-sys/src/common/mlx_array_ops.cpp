@@ -750,6 +750,29 @@ mlx_array* mlx_array_matmul(mlx_array* lhs, mlx_array* rhs) {
   return reinterpret_cast<mlx_array*>(new array(std::move(result)));
 }
 
+// Fused matrix multiply-add: D = beta * C + alpha * (A @ B).
+// Returns nullptr if MLX rejects the shape/dtype combination (e.g. non-floating
+// dtype or C expanding A@B) so callers can fall back to explicit matmul + add.
+mlx_array* mlx_array_addmm(
+    mlx_array* c,
+    mlx_array* a,
+    mlx_array* b,
+    float alpha,
+    float beta) {
+  if (!c || !a || !b) {
+    return nullptr;
+  }
+  try {
+    auto* c_arr = reinterpret_cast<array*>(c);
+    auto* a_arr = reinterpret_cast<array*>(a);
+    auto* b_arr = reinterpret_cast<array*>(b);
+    array result = addmm(*c_arr, *a_arr, *b_arr, alpha, beta);
+    return reinterpret_cast<mlx_array*>(new array(std::move(result)));
+  } catch (...) {
+    return nullptr;
+  }
+}
+
 // Extract uint8 data from a uint8 array (used for MXFP8 scales in SafeTensors writer)
 bool mlx_array_to_uint8(mlx_array* handle, uint8_t* out, size_t len) {
   if (!out) {

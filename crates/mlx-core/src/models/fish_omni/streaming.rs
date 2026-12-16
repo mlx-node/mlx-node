@@ -40,6 +40,22 @@ const STREAM_PREFILL_CHUNK_SIZE: usize = 2048;
 const MAX_STREAM_MEL_BLOCKS: usize = 60;
 const STREAM_REPETITION_CONTEXT_SIZE: i32 = 64;
 
+fn async_eval_layer_caches_single_stream(caches: &[Qwen3_5LayerCache], ctx: &str) -> Result<()> {
+    let mut arrays: Vec<&MxArray> = Vec::with_capacity(caches.len() * 2);
+    for cache in caches {
+        cache.collect_arrays(&mut arrays);
+    }
+    if arrays.is_empty() {
+        return Ok(());
+    }
+    if crate::accelerator::supports_async_overlap() || crate::accelerator::cuda_ops_available() {
+        MxArray::async_eval_arrays_with_context(&arrays, ctx)
+    } else {
+        MxArray::async_eval_arrays(&arrays);
+        Ok(())
+    }
+}
+
 fn default_enable_thinking() -> bool {
     true
 }
@@ -768,7 +784,10 @@ impl FishOmniAudioSessionState {
                     .squeeze(Some(&[1]))?;
                 last_logits = Some(logits);
             } else {
-                crate::models::forward::async_eval_layer_caches(&self.lm_caches);
+                async_eval_layer_caches_single_stream(
+                    &self.lm_caches,
+                    "fish_omni_stream_prefill_chunk",
+                )?;
                 soft_trim_cache(SoftTrimPhase::Prefill);
             }
             start = end;
@@ -823,43 +842,62 @@ impl FishOmniAudioSessionState {
             .saturating_add(self.suffix_tokens.len());
         ensure_fits_context_window(planned_total, model_context_window(model))?;
 
-        let audio_cache = self.audio_cache.as_mut().ok_or_else(|| {
-            Error::from_reason("FishOmniAudioSession: audio encoder cache already finalized")
-        })?;
+        let cur_enc_pos = self
+            .audio_cache
+            .as_ref()
+            .ok_or_else(|| {
+                Error::from_reason("FishOmniAudioSession: audio encoder cache already finalized")
+            })?
+            .position();
         model
             .audio_encoder
-            .validate_streaming_capacity(audio_cache.position(), planned_audio)?;
-        let audio_embeds_2d = model
-            .audio_encoder
-            .forward_streaming(mel, audio_cache, true)?;
-        let n_audio = audio_embeds_2d.shape_at(0)?;
-        let hidden_dim = audio_embeds_2d.shape_at(1)?;
-        let audio_embeds_3d = audio_embeds_2d.reshape(&[1, n_audio, hidden_dim])?;
+            .validate_streaming_capacity(cur_enc_pos, planned_audio)?;
 
-        let combined = if need_prefix {
-            if !self.prefix_tokens.is_empty() {
-                let prefix_ids = MxArray::from_int32(
-                    &self.prefix_tokens,
-                    &[1, self.prefix_tokens.len() as i64],
-                )?;
-                let prefix_embeds = model.lm.embedding.forward(&prefix_ids)?;
-                let embed_dtype = prefix_embeds.dtype()?;
-                let typed_audio = if audio_embeds_3d.dtype()? == embed_dtype {
-                    audio_embeds_3d
+        // Once `forward_streaming` runs, `audio_cache` (and subsequently `lm_caches`)
+        // have advanced. Any error from this point onward must close/poison the session
+        // via `cancel()` so callers cannot retry buffered `pending_pcm` against
+        // partially-advanced caches.
+        let res: Result<()> = (|| {
+            let audio_cache = self.audio_cache.as_mut().ok_or_else(|| {
+                Error::from_reason("FishOmniAudioSession: audio encoder cache already finalized")
+            })?;
+            let audio_embeds_2d = model
+                .audio_encoder
+                .forward_streaming(mel, audio_cache, true)?;
+            let n_audio = audio_embeds_2d.shape_at(0)?;
+            let hidden_dim = audio_embeds_2d.shape_at(1)?;
+            let audio_embeds_3d = audio_embeds_2d.reshape(&[1, n_audio, hidden_dim])?;
+
+            let combined = if need_prefix {
+                if !self.prefix_tokens.is_empty() {
+                    let prefix_ids = MxArray::from_int32(
+                        &self.prefix_tokens,
+                        &[1, self.prefix_tokens.len() as i64],
+                    )?;
+                    let prefix_embeds = model.lm.embedding.forward(&prefix_ids)?;
+                    let embed_dtype = prefix_embeds.dtype()?;
+                    let typed_audio = if audio_embeds_3d.dtype()? == embed_dtype {
+                        audio_embeds_3d
+                    } else {
+                        audio_embeds_3d.astype(embed_dtype)?
+                    };
+                    MxArray::concatenate(&prefix_embeds, &typed_audio, 1)?
                 } else {
-                    audio_embeds_3d.astype(embed_dtype)?
-                };
-                MxArray::concatenate(&prefix_embeds, &typed_audio, 1)?
+                    cast_to_dtype(&audio_embeds_3d, model.lm_embed_dtype())?
+                }
             } else {
                 cast_to_dtype(&audio_embeds_3d, model.lm_embed_dtype())?
-            }
-        } else {
-            cast_to_dtype(&audio_embeds_3d, model.lm_embed_dtype())?
-        };
+            };
 
-        let _ = self.prefill_embeds_into_caches(model, &combined, false)?;
-        if need_prefix {
-            self.prefix_prefilled = true;
+            let _ = self.prefill_embeds_into_caches(model, &combined, false)?;
+            if need_prefix {
+                self.prefix_prefilled = true;
+            }
+            Ok(())
+        })();
+        if let Err(err) = res {
+            self.cancel();
+            return Err(err);
         }
         Ok(())
     }
@@ -931,6 +969,8 @@ impl FishOmniAudioSessionState {
             usage.mark();
         }
         let _stream_ctx = StreamContext::new(Stream::generation());
+        // `feed_pcm` submits fixed-size async blocks and must not force a stream sync at feed
+        // exit or hold the global CUDA Graphs disable flag across idle waits / concurrent `draft()` decode.
         self.drain_ready_streaming_blocks(model)?;
         Ok(self.prompt_tokens)
     }
@@ -979,81 +1019,99 @@ impl FishOmniAudioSessionState {
         }
         let _stream_ctx = StreamContext::new(Stream::generation());
 
-        // Drain any full blocks that might still sit in pending_pcm (defensive).
-        self.drain_ready_streaming_blocks(model)?;
+        let mut tail_mutated = false;
+        let res: Result<usize> = {
+            let _cuda_graphs_guard = crate::accelerator::CudaGraphsGuard::disable_for_prefill();
+            (|| {
+                // Drain any full blocks that might still sit in pending_pcm (defensive).
+                self.drain_ready_streaming_blocks(model)?;
 
-        if self.cancel_flag.load(Ordering::Acquire) {
+                if self.cancel_flag.load(Ordering::Acquire) {
+                    self.cancel();
+                    return Err(Error::from_reason("FishOmniAudioSession cancelled"));
+                }
+
+                // Pad remaining tail to pad_multiple=640 (at least n_fft=400), no last-frame drop.
+                let tail_mel = model.mel_extractor.extract_clip(
+                    &self.pending_pcm,
+                    MelNormMode::atd_default(),
+                    false,
+                )?;
+                self.encode_and_prefill_mel(model, &tail_mel)?;
+                tail_mutated = true;
+
+                if self.cancel_flag.load(Ordering::Acquire) {
+                    self.cancel();
+                    return Err(Error::from_reason("FishOmniAudioSession cancelled"));
+                }
+
+                // Capture user-side cache state BEFORE consuming the generation suffix so
+                // `next_turn(spoken)` can append the audible assistant reply without prior `<think>`.
+                // Throwaway tentative `draft()` branches pass `save_snapshot = false` to avoid a
+                // redundant second full KV-cache deep copy.
+                if save_snapshot {
+                    self.context_snapshot_tokens = self.total_context_tokens();
+                    self.context_snapshot = Some(clone_layer_caches(&self.lm_caches)?);
+                }
+
+                self.pending_pcm.clear();
+                self.audio_cache = None;
+                self.closed = true;
+
+                if self.cancel_flag.load(Ordering::Acquire) {
+                    self.cancel();
+                    return Err(Error::from_reason("FishOmniAudioSession cancelled"));
+                }
+
+                let suffix_ids = MxArray::from_int32(
+                    &self.suffix_tokens,
+                    &[1, self.suffix_tokens.len() as i64],
+                )?;
+                let suffix_embeds = model.lm.embedding.forward(&suffix_ids)?;
+                let logits = self
+                    .prefill_embeds_into_caches(model, &suffix_embeds, true)?
+                    .ok_or_else(|| {
+                        Error::from_reason(
+                            "FishOmniAudioSession: suffix prefill produced no logits",
+                        )
+                    })?;
+                let first_tok =
+                    sample_streaming_token(&logits, &self.generated_ids, &self.sampling, 0)?
+                        .reshape(&[1])?;
+
+                // Materialize all LM caches, optional pre-suffix snapshot, and the first
+                // sampled token in ONE GPU synchronization instead of separate evals.
+                let snap_extra = self.context_snapshot.as_ref().map_or(0, |s| s.len() * 2);
+                let mut to_eval: Vec<&MxArray> =
+                    Vec::with_capacity(self.lm_caches.len() * 2 + snap_extra + 2);
+                for cache in &self.lm_caches {
+                    cache.collect_arrays(&mut to_eval);
+                }
+                if let Some(ref snapshot) = self.context_snapshot {
+                    for cache in snapshot {
+                        cache.collect_arrays(&mut to_eval);
+                    }
+                }
+                to_eval.push(&first_tok);
+                #[cfg(any(test, feature = "test-hooks"))]
+                to_eval.push(&logits);
+                MxArray::eval_arrays(&to_eval)?;
+
+                self.pending_token = Some(first_tok);
+                #[cfg(any(test, feature = "test-hooks"))]
+                {
+                    self.next_logits = Some(logits);
+                }
+
+                Ok(self.prompt_tokens)
+            })()
+        };
+
+        if res.is_err() && (tail_mutated || self.closed) {
+            self.context_snapshot = None;
             self.cancel();
-            return Err(Error::from_reason("FishOmniAudioSession cancelled"));
         }
-
-        // Pad remaining tail to pad_multiple=640 (at least n_fft=400), no last-frame drop.
-        let tail_mel = model.mel_extractor.extract_clip(
-            &self.pending_pcm,
-            MelNormMode::atd_default(),
-            false,
-        )?;
-        self.encode_and_prefill_mel(model, &tail_mel)?;
-
-        if self.cancel_flag.load(Ordering::Acquire) {
-            self.cancel();
-            return Err(Error::from_reason("FishOmniAudioSession cancelled"));
-        }
-
-        // Capture user-side cache state BEFORE consuming the generation suffix so
-        // `next_turn(spoken)` can append the audible assistant reply without prior `<think>`.
-        // Throwaway tentative `draft()` branches pass `save_snapshot = false` to avoid a
-        // redundant second full KV-cache deep copy.
-        if save_snapshot {
-            self.context_snapshot_tokens = self.total_context_tokens();
-            self.context_snapshot = Some(clone_layer_caches(&self.lm_caches)?);
-        }
-
-        self.pending_pcm.clear();
-        self.audio_cache = None;
-        self.closed = true;
-
-        if self.cancel_flag.load(Ordering::Acquire) {
-            self.cancel();
-            return Err(Error::from_reason("FishOmniAudioSession cancelled"));
-        }
-
-        let suffix_ids =
-            MxArray::from_int32(&self.suffix_tokens, &[1, self.suffix_tokens.len() as i64])?;
-        let suffix_embeds = model.lm.embedding.forward(&suffix_ids)?;
-        let logits = self
-            .prefill_embeds_into_caches(model, &suffix_embeds, true)?
-            .ok_or_else(|| {
-                Error::from_reason("FishOmniAudioSession: suffix prefill produced no logits")
-            })?;
-        let first_tok = sample_streaming_token(&logits, &self.generated_ids, &self.sampling, 0)?
-            .reshape(&[1])?;
-
-        // Materialize all LM caches, optional pre-suffix snapshot, and the first
-        // sampled token in ONE GPU synchronization instead of separate evals.
-        let snap_extra = self.context_snapshot.as_ref().map_or(0, |s| s.len() * 2);
-        let mut to_eval: Vec<&MxArray> =
-            Vec::with_capacity(self.lm_caches.len() * 2 + snap_extra + 2);
-        for cache in &self.lm_caches {
-            cache.collect_arrays(&mut to_eval);
-        }
-        if let Some(ref snapshot) = self.context_snapshot {
-            for cache in snapshot {
-                cache.collect_arrays(&mut to_eval);
-            }
-        }
-        to_eval.push(&first_tok);
-        #[cfg(any(test, feature = "test-hooks"))]
-        to_eval.push(&logits);
-        MxArray::eval_arrays(&to_eval)?;
-
-        self.pending_token = Some(first_tok);
-        #[cfg(any(test, feature = "test-hooks"))]
-        {
-            self.next_logits = Some(logits);
-        }
-
-        Ok(self.prompt_tokens)
+        res
     }
 
     /// Snapshot the live audio session into an independent finished branch for
@@ -1207,12 +1265,22 @@ impl FishOmniAudioSessionState {
 
             // Single sync point per token: read the already-submitted async token.
             tok_arr.eval();
-            let raw_id = tok_arr.item_at_int32(0)?;
-            let token_id = u32::try_from(raw_id).map_err(|_| {
-                Error::from_reason(format!(
-                    "FishOmniAudioSession: sampled negative token id {raw_id}"
-                ))
-            })?;
+            let raw_id = match tok_arr.item_at_int32(0) {
+                Ok(v) => v,
+                Err(err) => {
+                    self.cancel();
+                    return Err(err);
+                }
+            };
+            let token_id = match u32::try_from(raw_id) {
+                Ok(v) => v,
+                Err(_) => {
+                    self.cancel();
+                    return Err(Error::from_reason(format!(
+                        "FishOmniAudioSession: sampled negative token id {raw_id}"
+                    )));
+                }
+            };
 
             if self.cancel_flag.load(Ordering::Acquire) {
                 return Ok(self.cancelled_step_result());
@@ -1237,26 +1305,44 @@ impl FishOmniAudioSessionState {
                 if self.cancel_flag.load(Ordering::Acquire) {
                     return Ok(self.cancelled_step_result());
                 }
-                let tok_2d = tok_arr.reshape(&[1, 1])?;
-                let tok_emb = model.lm.embedding.forward(&tok_2d)?;
-                let hidden = model.lm.forward_embeds_hidden_flat_ex(
-                    &tok_emb,
-                    &mut self.lm_caches,
-                    None,
-                    None,
-                    true,
-                    false,
-                )?;
-                let next_logits = model.lm.project_logits_flat(&hidden)?.squeeze(Some(&[1]))?;
-                let next_tok = sample_streaming_token(
-                    &next_logits,
-                    &self.generated_ids,
-                    &self.sampling,
-                    self.generation_tokens,
-                )?
-                .reshape(&[1])?;
-                MxArray::async_eval_arrays(&[&next_tok]);
-                self.pending_token = Some(next_tok);
+                let next_res: Result<MxArray> = (|| {
+                    let tok_2d = tok_arr.reshape(&[1, 1])?;
+                    let tok_emb = model.lm.embedding.forward(&tok_2d)?;
+                    let hidden = model.lm.forward_embeds_hidden_flat_ex(
+                        &tok_emb,
+                        &mut self.lm_caches,
+                        None,
+                        None,
+                        true,
+                        false,
+                    )?;
+                    let next_logits = model.lm.project_logits_flat(&hidden)?.squeeze(Some(&[1]))?;
+                    let next_tok = sample_streaming_token(
+                        &next_logits,
+                        &self.generated_ids,
+                        &self.sampling,
+                        self.generation_tokens,
+                    )?
+                    .reshape(&[1])?;
+                    if crate::accelerator::supports_async_overlap()
+                        || crate::accelerator::cuda_ops_available()
+                    {
+                        MxArray::async_eval_arrays_with_context(
+                            &[&next_tok],
+                            "fish_omni_stream_decode",
+                        )?;
+                    } else {
+                        MxArray::async_eval_arrays(&[&next_tok]);
+                    }
+                    Ok(next_tok)
+                })();
+                match next_res {
+                    Ok(next_tok) => self.pending_token = Some(next_tok),
+                    Err(err) => {
+                        self.cancel();
+                        return Err(err);
+                    }
+                }
             }
 
             let mut closed_think_here = false;
@@ -1382,9 +1468,13 @@ impl FishOmniAudioSessionState {
     pub fn cancel(&mut self) {
         self.cancel_flag.store(true, Ordering::Release);
         self.done = true;
+        self.closed = true;
         if self.finish_reason.is_none() {
             self.finish_reason = Some("cancelled".to_owned());
         }
+        self.pending_pcm.clear();
+        self.audio_cache = None;
+        self.lm_caches.clear();
         self.pending_token = None;
         #[cfg(any(test, feature = "test-hooks"))]
         {

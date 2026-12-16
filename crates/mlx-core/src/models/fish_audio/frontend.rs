@@ -1,6 +1,7 @@
 use std::collections::VecDeque;
 
 use mlx_audio::dsp::mel_filter_bank;
+use mlx_sys as sys;
 use napi::bindgen_prelude::{Error, Result};
 
 use crate::array::{DType, MxArray};
@@ -149,16 +150,58 @@ impl FishMelExtractor {
         self.extract_raw_log10_from_signal(&signal, n_frames)
     }
 
-    fn extract_raw_log10_from_signal(&self, signal: &MxArray, n_frames: usize) -> Result<MxArray> {
+    fn extract_mel_power_from_signal(&self, signal: &MxArray, n_frames: usize) -> Result<MxArray> {
         let frames = signal.as_strided(
             &[n_frames as i64, self.config.n_fft as i64],
             &[self.config.hop_length as i64, 1],
             0,
         )?;
         let power = frames.mul(&self.gpu_window)?.rfft_power(1)?;
-        let mel = power.matmul(&self.gpu_mel_filters)?;
+        power.matmul(&self.gpu_mel_filters)
+    }
+
+    fn mel_power_to_raw_log10(&self, mel: &MxArray) -> Result<MxArray> {
         let log_spec = mel.maximum(&self.gpu_eps_1e10)?.log10()?;
         log_spec.transpose(Some(&[1, 0]))
+    }
+
+    fn extract_raw_log10_from_signal(&self, signal: &MxArray, n_frames: usize) -> Result<MxArray> {
+        let mel = self.extract_mel_power_from_signal(signal, n_frames)?;
+        self.mel_power_to_raw_log10(&mel)
+    }
+
+    /// Fused `maximum(1e-10) -> log10 -> maximum(floor) -> (+ offset) * (1 / scale)`
+    /// + `[n_frames, n_mels] -> [n_mels, n_frames]` transpose for `MelNormMode::FixedFloor`.
+    fn mel_power_to_fixed_floor(
+        &self,
+        mel: &MxArray,
+        floor: f32,
+        offset: f32,
+        scale: f32,
+    ) -> Result<MxArray> {
+        if !floor.is_finite() || !offset.is_finite() || !scale.is_finite() || scale <= 0.0 {
+            return Err(Error::from_reason(format!(
+                "FishMelExtractor: invalid FixedFloor params (floor={floor}, offset={offset}, scale={scale})"
+            )));
+        }
+        let inv_scale = (1.0f64 / f64::from(scale)) as f32;
+        if inv_scale.is_finite() {
+            let handle = unsafe {
+                sys::mlx_mel_log_norm_transpose(mel.as_raw_ptr(), floor, offset, inv_scale)
+            };
+            if !handle.is_null() {
+                return MxArray::from_handle(handle, "mel_log_norm_transpose");
+            }
+        }
+        let log_spec = self.mel_power_to_raw_log10(mel)?;
+        self.normalize_log10(
+            &log_spec,
+            MelNormMode::FixedFloor {
+                floor,
+                offset,
+                scale,
+            },
+        )
     }
 
     /// Apply fixed-floor or dynamic-range affine normalization to a raw `log10` spectrogram.
@@ -265,18 +308,55 @@ impl FishMelExtractor {
         };
 
         let n_frames = frames_available(target_len, self.config.win_length, self.config.hop_length);
-        let mut log_spec = self.extract_raw_log10_from_signal(&signal, n_frames)?;
-        if drop_last_frame && n_frames > 1 {
-            log_spec = log_spec.slice_axis(1, 0, (n_frames - 1) as i64)?;
+        match norm {
+            MelNormMode::FixedFloor {
+                floor,
+                offset,
+                scale,
+            } if n_frames > 0 => {
+                let mut mel = self.extract_mel_power_from_signal(&signal, n_frames)?;
+                if drop_last_frame && n_frames > 1 {
+                    mel = mel.slice_axis(0, 0, (n_frames - 1) as i64)?;
+                }
+                self.mel_power_to_fixed_floor(&mel, floor, offset, scale)
+            }
+            _ => {
+                let mut log_spec = self.extract_raw_log10_from_signal(&signal, n_frames)?;
+                if drop_last_frame && n_frames > 1 {
+                    log_spec = log_spec.slice_axis(1, 0, (n_frames - 1) as i64)?;
+                }
+                self.normalize_log10(&log_spec, norm)
+            }
         }
-        self.normalize_log10(&log_spec, norm)
     }
 
     /// Extract normalized `[n_mels, n_frames]` f32 features for a streaming block with no
     /// trailing zero-padding and no last-frame drop (e.g. 16,240 samples -> 100 frames).
     pub fn extract_streaming_block(&self, pcm: &[f32], norm: MelNormMode) -> Result<MxArray> {
-        let log_spec = self.extract_raw_log10(pcm)?;
-        self.normalize_log10(&log_spec, norm)
+        if pcm.iter().any(|s| !s.is_finite()) {
+            return Err(Error::from_reason(
+                "FishMelExtractor: input PCM contains NaN or infinity",
+            ));
+        }
+        let n_frames = frames_available(pcm.len(), self.config.win_length, self.config.hop_length);
+        if n_frames == 0 {
+            return MxArray::zeros(&[self.config.n_mels as i64, 0], Some(DType::Float32));
+        }
+        let signal = MxArray::from_float32(pcm, &[pcm.len() as i64])?;
+        match norm {
+            MelNormMode::FixedFloor {
+                floor,
+                offset,
+                scale,
+            } => {
+                let mel = self.extract_mel_power_from_signal(&signal, n_frames)?;
+                self.mel_power_to_fixed_floor(&mel, floor, offset, scale)
+            }
+            MelNormMode::DynamicRange { .. } => {
+                let log_spec = self.extract_raw_log10_from_signal(&signal, n_frames)?;
+                self.normalize_log10(&log_spec, norm)
+            }
+        }
     }
 }
 
@@ -483,20 +563,45 @@ impl StreamingLogMel {
 
         let lo = self.n_frames * hop_length - self.pcm_offset;
         let hi = (n_avail - 1) * hop_length + win_length - self.pcm_offset;
-        let log_spec = self
-            .extractor
-            .extract_raw_log10_validated(&self.pcm_buf[lo..hi])?;
-        let produced = log_spec.shape_at(1)? as usize;
+        let slice = &self.pcm_buf[lo..hi];
+        let produced = frames_available(slice.len(), win_length, hop_length);
         if produced != new_count {
             return Err(Error::from_reason(format!(
                 "StreamingLogMel: streaming STFT produced {produced} frames, expected {new_count}"
             )));
         }
+        let signal = MxArray::from_float32(slice, &[slice.len() as i64])?;
+        let mel_power = self
+            .extractor
+            .extract_mel_power_from_signal(&signal, produced)?;
 
-        let norm_spec = if self.norm_frames.is_some() {
-            Some(self.extractor.normalize_log10(&log_spec, self.norm_mode)?)
-        } else {
-            None
+        let (log_spec, norm_spec) = match (self.norm_frames.is_some(), self.norm_mode) {
+            (
+                true,
+                MelNormMode::FixedFloor {
+                    floor,
+                    offset,
+                    scale,
+                },
+            ) => {
+                // Fuse the FixedFloor mel tail directly from `mel_power` so
+                // `history_window()` runs a single kernel instead of 6 ops;
+                // `log_spec` remains lazy unless `raw_log10()` is requested.
+                let norm_spec = self
+                    .extractor
+                    .mel_power_to_fixed_floor(&mel_power, floor, offset, scale)?;
+                let log_spec = self.extractor.mel_power_to_raw_log10(&mel_power)?;
+                (log_spec, Some(norm_spec))
+            }
+            _ => {
+                let log_spec = self.extractor.mel_power_to_raw_log10(&mel_power)?;
+                let norm_spec = if self.norm_frames.is_some() {
+                    Some(self.extractor.normalize_log10(&log_spec, self.norm_mode)?)
+                } else {
+                    None
+                };
+                (log_spec, norm_spec)
+            }
         };
 
         self.raw_frames.push(self.n_frames, new_count, log_spec);

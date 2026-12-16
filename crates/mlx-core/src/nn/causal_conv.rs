@@ -19,7 +19,12 @@ pub struct CausalConv1d {
     conv: Conv1d,
     /// `[K * I, O]` weight for the tap GEMM (dense convolutions only).
     gemm_weight: Option<MxArray>,
+    /// `[C, K, 1]` weight for fused CUDA depthwise streaming conv (`groups == C`, `dilation == 1`, `2 <= K <= 16`).
+    depthwise_weight: Option<MxArray>,
     bias: Option<MxArray>,
+    /// True only when `bias` is strictly 1D `[out_channels]`, safe to fuse via
+    /// 2D `columns.addmm(bias, gemm_weight)` without changing broadcast semantics.
+    bias_is_1d_channel: bool,
     kernel: i64,
     dilation: i64,
     history_len: i64,
@@ -48,6 +53,16 @@ impl CausalConv1d {
                     .reshape(&[kernel * in_channels, out_channels])
             })
             .transpose()?;
+        let depthwise_weight = (groups > 1
+            && i64::from(groups) == out_channels
+            && in_channels == 1
+            && dilation == 1
+            && (2..=16).contains(&kernel))
+        .then(|| weight.clone());
+        let bias_is_1d_channel = match bias {
+            Some(b) => b.shape()?.as_ref() == [out_channels],
+            None => false,
+        };
         Ok(Self {
             conv: Conv1d::from_weights(
                 weight,
@@ -58,7 +73,9 @@ impl CausalConv1d {
                 Some(groups),
             )?,
             gemm_weight,
+            depthwise_weight,
             bias: bias.cloned(),
+            bias_is_1d_channel,
             kernel,
             dilation: i64::from(dilation),
             history_len: (kernel - 1) * i64::from(dilation),
@@ -95,9 +112,12 @@ impl CausalConv1d {
         outputs + self.history_len
     }
 
-    /// Streaming causal convolution step omitting bias addition so callers can
-    /// fuse bias with a downstream activation or residual add.
-    pub fn step_without_bias(&self, input: &MxArray, state: &mut ConvState) -> Result<MxArray> {
+    fn step_inner(
+        &self,
+        input: &MxArray,
+        state: &mut ConvState,
+        apply_bias: bool,
+    ) -> Result<MxArray> {
         let shape = input.shape()?;
         let (batch, n, channels) = (shape[0], shape[1], shape[2]);
         if n == 0 {
@@ -106,6 +126,45 @@ impl CausalConv1d {
             ));
         }
         let Some(gemm_weight) = &self.gemm_weight else {
+            if crate::accelerator::cuda_ops_available()
+                && let Some(dw_weight) = &self.depthwise_weight
+            {
+                let mut out_ptr = std::ptr::null_mut();
+                let mut next_hist_ptr = std::ptr::null_mut();
+                let bias_ptr = if apply_bias {
+                    self.bias
+                        .as_ref()
+                        .map_or(std::ptr::null_mut(), |b| b.handle.0)
+                } else {
+                    std::ptr::null_mut()
+                };
+                let ok = unsafe {
+                    mlx_sys::mlx_causal_depthwise_conv1d_cuda(
+                        input.handle.0,
+                        state
+                            .history
+                            .as_ref()
+                            .map_or(std::ptr::null_mut(), |h| h.handle.0),
+                        dw_weight.handle.0,
+                        bias_ptr,
+                        &mut out_ptr,
+                        &mut next_hist_ptr,
+                    )
+                };
+                if ok && !out_ptr.is_null() && !next_hist_ptr.is_null() {
+                    state.history = Some(MxArray::from_handle(
+                        next_hist_ptr,
+                        "causal_depthwise_conv1d_cuda:next_history",
+                    )?);
+                    return MxArray::from_handle(out_ptr, "causal_depthwise_conv1d_cuda:out");
+                }
+                if !out_ptr.is_null() {
+                    unsafe { mlx_sys::mlx_array_delete(out_ptr) };
+                }
+                if !next_hist_ptr.is_null() {
+                    unsafe { mlx_sys::mlx_array_delete(next_hist_ptr) };
+                }
+            }
             let x = match &state.history {
                 Some(history) => MxArray::concatenate_many(vec![history, input], Some(1))?,
                 None if self.history_len == 0 => input.clone(),
@@ -114,10 +173,15 @@ impl CausalConv1d {
             if self.history_len > 0 {
                 state.history = Some(x.slice_axis(1, n, n + self.history_len)?.deep_copy()?);
             }
-            return self.conv.forward_without_bias(&x);
+            let output = self.conv.forward_without_bias(&x)?;
+            return match &self.bias {
+                Some(bias) if apply_bias => output.add(bias),
+                _ => Ok(output),
+            };
         };
         // Tap j of output t reads x[t + j * dilation]; stacking the K shifted
         // views along the channel axis gives the `[B * n, K * I]` GEMM operand.
+        let mut next_history: Option<MxArray> = None;
         let columns = if self.kernel == 1 {
             input.reshape(&[batch * n, channels])?
         } else {
@@ -137,7 +201,7 @@ impl CausalConv1d {
                 )
             };
             if ok && !out_columns.is_null() && !out_next_history.is_null() {
-                state.history = Some(MxArray::from_handle(
+                next_history = Some(MxArray::from_handle(
                     out_next_history,
                     "causal_im2col:next_history",
                 )?);
@@ -155,7 +219,7 @@ impl CausalConv1d {
                     None => input.pad(&[0, 0, self.history_len as i32, 0, 0, 0], 0.)?,
                 };
                 if self.history_len > 0 {
-                    state.history = Some(x.slice_axis(1, n, n + self.history_len)?.deep_copy()?);
+                    next_history = Some(x.slice_axis(1, n, n + self.history_len)?.deep_copy()?);
                 }
                 let taps = (0..self.kernel)
                     .map(|tap| x.slice_axis(1, tap * self.dilation, tap * self.dilation + n))
@@ -165,17 +229,38 @@ impl CausalConv1d {
             }
         };
         let out_channels = gemm_weight.shape_at(1)?;
-        columns
-            .matmul(gemm_weight)?
-            .reshape(&[batch, n, out_channels])
+        let out = if apply_bias {
+            match &self.bias {
+                Some(bias) if self.bias_is_1d_channel => columns
+                    .addmm(bias, gemm_weight, None, None)?
+                    .reshape(&[batch, n, out_channels])?,
+                Some(bias) => columns
+                    .matmul(gemm_weight)?
+                    .reshape(&[batch, n, out_channels])?
+                    .add(bias)?,
+                None => columns
+                    .matmul(gemm_weight)?
+                    .reshape(&[batch, n, out_channels])?,
+            }
+        } else {
+            columns
+                .matmul(gemm_weight)?
+                .reshape(&[batch, n, out_channels])?
+        };
+        if let Some(history) = next_history {
+            state.history = Some(history);
+        }
+        Ok(out)
+    }
+
+    /// Streaming causal convolution step omitting bias addition so callers can
+    /// fuse bias with a downstream activation or residual add.
+    pub fn step_without_bias(&self, input: &MxArray, state: &mut ConvState) -> Result<MxArray> {
+        self.step_inner(input, state, false)
     }
 
     pub fn step(&self, input: &MxArray, state: &mut ConvState) -> Result<MxArray> {
-        let output = self.step_without_bias(input, state)?;
-        match &self.bias {
-            Some(bias) => output.add(bias),
-            None => Ok(output),
-        }
+        self.step_inner(input, state, true)
     }
 }
 
@@ -341,5 +426,83 @@ impl CausalTransposeConv1d {
         // Bias is added only once, after overlap accumulation. Final overlap is the
         // causal right trim; it is discarded on end, never emitted as extra audio.
         self.conv.add_bias(output.slice_axis(1, 0, emit)?)
+    }
+
+    /// Streaming transposed convolution step fused with SnakeBeta activation:
+    /// returns `(emit, snake_beta(emit, alpha, inv_alpha))` in a single CUDA
+    /// overlap-add + SnakeBeta launch when `kernel == 2 * stride` and `gemm_weight`
+    /// is available, falling back to `step` + `Activations::snake_beta` otherwise.
+    pub fn step_fused_snake(
+        &self,
+        x: &MxArray,
+        state: &mut ConvState,
+        alpha: &MxArray,
+        inv_alpha: &MxArray,
+    ) -> Result<(MxArray, MxArray)> {
+        let shape = x.shape()?;
+        let (batch, frames, channels) = (shape[0], shape[1], shape[2]);
+        if frames == 0 {
+            return Err(Error::from_reason(
+                "Causal transposed convolution requires nonempty input",
+            ));
+        }
+        let stride = i64::from(self.conv.stride);
+        let kernel = i64::from(self.conv.kernel);
+
+        if crate::accelerator::cuda_ops_available()
+            && kernel == 2 * stride
+            && let Some(gemm_weight) = &self.gemm_weight
+        {
+            let out_channels = gemm_weight.shape_at(1)? / (2 * stride);
+            let y = x
+                .reshape(&[batch * frames, channels])?
+                .matmul(gemm_weight)?
+                .reshape(&[batch, frames, 2, stride, out_channels])?;
+            let mut emit_ptr = std::ptr::null_mut();
+            let mut snake_ptr = std::ptr::null_mut();
+            let mut next_tail_ptr = std::ptr::null_mut();
+            let ok = unsafe {
+                mlx_sys::mlx_causal_transpose_overlap_add_snake(
+                    y.handle.0,
+                    state
+                        .history
+                        .as_ref()
+                        .map_or(std::ptr::null_mut(), |h| h.handle.0),
+                    self.conv
+                        .bias()
+                        .map_or(std::ptr::null_mut(), |b| b.handle.0),
+                    alpha.handle.0,
+                    inv_alpha.handle.0,
+                    &mut emit_ptr,
+                    &mut snake_ptr,
+                    &mut next_tail_ptr,
+                )
+            };
+            if ok && !emit_ptr.is_null() && !snake_ptr.is_null() && !next_tail_ptr.is_null() {
+                state.history = Some(MxArray::from_handle(
+                    next_tail_ptr,
+                    "causal_transpose_overlap_add_snake:tail",
+                )?);
+                let emit =
+                    MxArray::from_handle(emit_ptr, "causal_transpose_overlap_add_snake:emit")?;
+                let snake =
+                    MxArray::from_handle(snake_ptr, "causal_transpose_overlap_add_snake:snake")?;
+                return Ok((emit, snake));
+            }
+            if !emit_ptr.is_null() {
+                unsafe { mlx_sys::mlx_array_delete(emit_ptr) };
+            }
+            if !snake_ptr.is_null() {
+                unsafe { mlx_sys::mlx_array_delete(snake_ptr) };
+            }
+            if !next_tail_ptr.is_null() {
+                unsafe { mlx_sys::mlx_array_delete(next_tail_ptr) };
+            }
+        }
+        let mut staged = state.clone();
+        let emit = self.step(x, &mut staged)?;
+        let snake = crate::nn::Activations::snake_beta(&emit, alpha, inv_alpha)?;
+        *state = staged;
+        Ok((emit, snake))
     }
 }

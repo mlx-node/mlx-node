@@ -278,13 +278,15 @@ impl RoPE {
     }
 
     /// Fused per-head optional RMSNorm + RoPE + `[B, T, H, D] -> [B, H, T, D]`
-    /// transpose for `(q, k)` in a single Metal dispatch (`mlx_qk_norm_rope_ext`).
+    /// transpose for `(q, k)` in a single GPU dispatch (`mlx_qk_norm_rope_ext`,
+    /// supporting both Metal and CUDA GPUs).
     ///
     /// Supports both split-half (`traditional = false`) and interleaved
     /// (`traditional = true`) pairing, and skips RMSNorm when both `q_norm` and
-    /// `k_norm` are `None`. Returns `Ok(None)` when Metal is unavailable, custom
-    /// frequency tables are configured, norm specs disagree, or inputs miss the
-    /// kernel contract so callers fall back cleanly to the unfused MLX chain.
+    /// `k_norm` are `None`. Returns `Ok(None)` when no GPU backend is available,
+    /// custom frequency tables are configured, norm specs disagree, or inputs
+    /// miss the kernel contract so callers fall back cleanly to the unfused MLX
+    /// chain.
     pub fn fused_qk_norm_rope(
         &self,
         q: &MxArray,

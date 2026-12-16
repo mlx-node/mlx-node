@@ -165,6 +165,48 @@ pub(super) fn sdpa_unmasked_few(
 
 #[inline]
 #[allow(clippy::too_many_arguments)]
+pub(super) fn sdpa_few_bthd(
+    queries: &MxArray,
+    keys: &MxArray,
+    values: &MxArray,
+    head_dim: i64,
+    gqa: i64,
+    seq_len: i64,
+    scale: f32,
+    is_causal: bool,
+) -> Result<Option<MxArray>> {
+    let m = gqa * seq_len;
+    let ok_single = (1..=96).contains(&m);
+    let ok_two_tile = seq_len > 8 && gqa * 8 <= 96;
+    if !(1..=16).contains(&seq_len)
+        || !(head_dim == 128 || head_dim == 256)
+        || gqa < 1
+        || (!ok_single && !ok_two_tile)
+        || queries.dtype()? != DType::BFloat16
+        || keys.dtype()? != DType::BFloat16
+        || values.dtype()? != DType::BFloat16
+    {
+        return Ok(None);
+    }
+    let handle = unsafe {
+        sys::mlx_sdpa_tc_few_masked_bthd_cuda(
+            queries.as_raw_ptr(),
+            keys.as_raw_ptr(),
+            values.as_raw_ptr(),
+            std::ptr::null_mut(),
+            scale,
+            is_causal,
+        )
+    };
+    if handle.is_null() {
+        Ok(None)
+    } else {
+        Ok(Some(MxArray::from_handle(handle, "sdpa_tc_few_bthd_cuda")?))
+    }
+}
+
+#[inline]
+#[allow(clippy::too_many_arguments)]
 pub(super) fn sdpa_masked_few(
     queries: &MxArray,
     keys: &MxArray,

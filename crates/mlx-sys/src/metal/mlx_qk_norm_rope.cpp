@@ -12,6 +12,25 @@
 #include <mutex>
 #include <optional>
 #include <stdexcept>
+#include <utility>
+
+#ifdef MLX_NODE_CUDA_ENABLED
+namespace mlx_node_internal {
+std::optional<std::pair<mlx::core::array, mlx::core::array>>
+qk_norm_rope_ext_cuda(
+    const mlx::core::array& q,
+    const mlx::core::array& k,
+    const mlx::core::array* wq_opt,
+    const mlx::core::array* wk_opt,
+    const mlx::core::array& offsets,
+    float eps,
+    float base,
+    float scale,
+    int32_t rope_dims,
+    bool traditional,
+    bool apply_norm);
+}  // namespace mlx_node_internal
+#endif
 
 namespace {
 
@@ -70,6 +89,25 @@ extern "C" bool mlx_qk_norm_rope_ext(mlx_array* q_handle, mlx_array* k_handle,
       expect(wq_handle && wk_handle,
              "mlx_qk_norm_rope_ext: null norm weight with apply_norm=true");
     }
+#ifdef MLX_NODE_CUDA_ENABLED
+    if (!metal::is_available() && default_device().type == Device::gpu) {
+      const auto& q = *reinterpret_cast<array*>(q_handle);
+      const auto& k = *reinterpret_cast<array*>(k_handle);
+      const auto* wq =
+          apply_norm ? reinterpret_cast<const array*>(wq_handle) : nullptr;
+      const auto* wk =
+          apply_norm ? reinterpret_cast<const array*>(wk_handle) : nullptr;
+      const auto& offsets = *reinterpret_cast<array*>(offsets_handle);
+      if (auto outs = mlx_node_internal::qk_norm_rope_ext_cuda(
+              q, k, wq, wk, offsets, eps, base, scale, rope_dims,
+              traditional, apply_norm)) {
+        *out_q = reinterpret_cast<mlx_array*>(new array(std::move(outs->first)));
+        *out_k = reinterpret_cast<mlx_array*>(new array(std::move(outs->second)));
+        return true;
+      }
+      return false;
+    }
+#endif
     if (!metal::is_available() || default_device().type != Device::gpu) {
       return false;
     }

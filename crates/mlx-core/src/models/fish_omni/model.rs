@@ -43,7 +43,8 @@ use crate::models::fish_audio::{
 use crate::models::qwen3_5::config::Qwen3_5Config;
 use crate::models::qwen3_5::gated_delta_net::GdnLayerTape;
 use crate::models::qwen3_5::layer_cache::{
-    Qwen3_5LayerCache, Qwen35FlatSnapshot, replay_flat_dflash2_snapshot_to, snapshot_flat_dflash2,
+    CudaPendingGdn, Qwen3_5LayerCache, Qwen35FlatSnapshot, commit_flat_dflash2_deferred,
+    replay_flat_dflash2_snapshot_to, settle_flat_dflash2_deferred, snapshot_flat_dflash2,
 };
 use crate::models::qwen3_5::model::Qwen35Inner;
 use crate::models::qwen3_5::mtp::Qwen3_5MTPModule;
@@ -75,6 +76,35 @@ pub const MAX_INPUT_WAV_SAMPLE_RATE: u32 = 192_000;
 pub const MAX_CLIP_DURATION_SECONDS: u64 = 600;
 /// Maximum permitted cumulative WAV audio duration in seconds per request (30 minutes).
 pub const MAX_TOTAL_AUDIO_DURATION_SECONDS: u64 = 1_800;
+
+#[inline]
+fn async_eval_single_stream(arrays: &[&MxArray], ctx: &str) -> Result<()> {
+    if arrays.is_empty() {
+        return Ok(());
+    }
+    if crate::accelerator::supports_async_overlap() || crate::accelerator::cuda_ops_available() {
+        MxArray::async_eval_arrays_with_context(arrays, ctx)
+    } else {
+        MxArray::async_eval_arrays(arrays);
+        Ok(())
+    }
+}
+
+fn async_eval_caches_and_arrays(
+    caches: &Option<Vec<Qwen3_5LayerCache>>,
+    extra: &[&MxArray],
+    ctx: &str,
+) -> Result<()> {
+    let cache_cap = caches.as_ref().map_or(0, |c| c.len() * 2);
+    let mut arrays: Vec<&MxArray> = Vec::with_capacity(cache_cap + extra.len());
+    if let Some(caches) = caches {
+        for cache in caches {
+            cache.collect_arrays(&mut arrays);
+        }
+    }
+    arrays.extend_from_slice(extra);
+    async_eval_single_stream(&arrays, ctx)
+}
 
 /// Prepare chat messages for the unmodified `realtime1-mini-thinker` Jinja chat template.
 ///
@@ -670,6 +700,7 @@ mod inner_vis {
     /// Drives the engine's `run_mtp_turn` loop directly against `lm.caches`
     /// (`Qwen3_5LayerCache::Linear` + `Qwen3_5LayerCache::FullAttention`) and
     /// `lm.mtp` (`Qwen3_5MTPModule`), using `snapshot_flat_dflash2` and
+    /// `commit_flat_dflash2_deferred` (CUDA deferred in-register GDN fold) or
     /// `replay_flat_dflash2_snapshot_to` for exact rollback on both rejection
     /// and mid-cycle stops.
     pub struct FishOmniFlatMtpStepper<'a> {
@@ -677,6 +708,11 @@ mod inner_vis {
         pub(super) mtp_caches: Vec<Qwen3_5LayerCache>,
         pub(super) snap: Option<Result<Qwen35FlatSnapshot>>,
         pub(super) tape: Vec<Option<GdnLayerTape>>,
+        /// CUDA flat-verify deferred GDN fold slots (one per layer). `Some` when
+        /// `lm.is_cuda_deferred_gdn_eligible(16)` holds; each cycle's commit
+        /// records `(tape, keep)` here so the next verify folds it in registers
+        /// instead of launching a separate per-layer GDN replay pass on rejection.
+        pub(super) cuda_pending_gdn: Option<Vec<Option<CudaPendingGdn>>>,
         pub(super) last_cycle_steps: usize,
         pub(super) recurrent_frontier: Option<u64>,
         pub(super) recurrent_snapshot_base: Option<u64>,
@@ -911,6 +947,8 @@ impl FishOmniInner {
         }
 
         let _stream_ctx = StreamContext::new(stream);
+        let _cuda_graphs_guard =
+            (total_len > 1).then(crate::accelerator::CudaGraphsGuard::disable_for_prefill);
         let mut start = 0usize;
         let mut last_logits: Option<MxArray> = None;
 
@@ -951,9 +989,19 @@ impl FishOmniInner {
                     .lm
                     .project_logits_flat(&last_hidden)?
                     .squeeze(Some(&[1]))?;
+                // On CUDA, submit the final dynamic-shape prefill chunk while
+                // `CudaGraphsGuard::disable_for_prefill()` is still held so it
+                // executes without CUDA Graph capture before decode begins.
+                if crate::accelerator::cuda_ops_available() && total_len > 1 {
+                    async_eval_caches_and_arrays(
+                        &self.lm.caches,
+                        &[&logits],
+                        "fish_omni_prefill_final_chunk",
+                    )?;
+                }
                 last_logits = Some(logits);
             } else {
-                crate::models::forward::async_eval_layer_caches(&self.lm.caches);
+                async_eval_caches_and_arrays(&self.lm.caches, &[], "fish_omni_prefill_chunk")?;
                 soft_trim_cache(SoftTrimPhase::Prefill);
             }
             start = end;
@@ -1195,56 +1243,62 @@ impl FishOmniInner {
             }
             profiler.begin_prefill();
 
-            let prefill_embeds = {
-                // Keep audio encoder, text embedding gather, and splice on
-                // `generation_stream` so LM prefill sees zero cross-stream handoff.
-                let _stream_ctx = StreamContext::new(generation_stream);
-                let mut suffix_clip_embeds: Vec<MxArray> = Vec::with_capacity(prepared_clips.len());
-                for clip in prepared_clips {
-                    match clip {
-                        PreparedClip::Cached(emb) => suffix_clip_embeds.push(emb),
-                        PreparedClip::Decoded {
-                            digest,
-                            pcm_16k,
-                            expected_tokens,
-                        } => {
-                            if cancel_ref.is_some_and(|flag| flag.load(Ordering::Relaxed)) {
-                                return Err(Error::from_reason("prefill cancelled"));
-                            }
-                            let emb = self.encode_pcm_16k(&pcm_16k)?;
-                            #[cfg(any(test, feature = "test-hooks"))]
-                            {
-                                self.audio_encode_count += 1;
-                            }
-                            self.audio_feature_cache.insert(
+            let has_uncached_audio = prepared_clips
+                .iter()
+                .any(|clip| matches!(clip, PreparedClip::Decoded { .. }));
+            let y = {
+                let _cuda_graphs_guard = (has_uncached_audio || prefill_len > 1)
+                    .then(crate::accelerator::CudaGraphsGuard::disable_for_prefill);
+                let prefill_embeds = {
+                    // Keep audio encoder, text embedding gather, and splice on
+                    // `generation_stream` so LM prefill sees zero cross-stream handoff.
+                    let _stream_ctx = StreamContext::new(generation_stream);
+                    let mut suffix_clip_embeds: Vec<MxArray> =
+                        Vec::with_capacity(prepared_clips.len());
+                    for clip in prepared_clips {
+                        match clip {
+                            PreparedClip::Cached(emb) => suffix_clip_embeds.push(emb),
+                            PreparedClip::Decoded {
                                 digest,
-                                pcm_16k.len(),
+                                pcm_16k,
                                 expected_tokens,
-                                emb.clone(),
-                            );
-                            suffix_clip_embeds.push(emb);
+                            } => {
+                                if cancel_ref.is_some_and(|flag| flag.load(Ordering::Relaxed)) {
+                                    return Err(Error::from_reason("prefill cancelled"));
+                                }
+                                let emb = self.encode_pcm_16k(&pcm_16k)?;
+                                #[cfg(any(test, feature = "test-hooks"))]
+                                {
+                                    self.audio_encode_count += 1;
+                                }
+                                self.audio_feature_cache.insert(
+                                    digest,
+                                    pcm_16k.len(),
+                                    expected_tokens,
+                                    emb.clone(),
+                                );
+                                suffix_clip_embeds.push(emb);
+                            }
                         }
                     }
+
+                    let suffix_tokens = &expanded_tokens[cached_prefix_len..];
+                    merge_text_and_audio_embeddings(
+                        suffix_tokens,
+                        &suffix_clip_embeds,
+                        pad_token_u32,
+                        &self.lm.embedding,
+                        self.lm_embed_dtype,
+                    )?
+                };
+
+                if !can_reuse_prefix {
+                    self.reset_caches(ResetScope::PrefixMiss)?;
                 }
+                let last_logits =
+                    self.prefill_embeds_chunked(&prefill_embeds, generation_stream, cancel_ref)?;
+                profiler.end_prefill();
 
-                let suffix_tokens = &expanded_tokens[cached_prefix_len..];
-                merge_text_and_audio_embeddings(
-                    suffix_tokens,
-                    &suffix_clip_embeds,
-                    pad_token_u32,
-                    &self.lm.embedding,
-                    self.lm_embed_dtype,
-                )?
-            };
-
-            if !can_reuse_prefix {
-                self.reset_caches(ResetScope::PrefixMiss)?;
-            }
-            let last_logits =
-                self.prefill_embeds_chunked(&prefill_embeds, generation_stream, cancel_ref)?;
-            profiler.end_prefill();
-
-            let y = {
                 let _stream_ctx = StreamContext::new(generation_stream);
                 let last_logits = apply_all_penalties(last_logits, &token_history, p)?;
                 let last_logits = apply_suppressed_open_token(last_logits, &reasoning_tracker)?;
@@ -1464,11 +1518,11 @@ impl DecodeStep for FishOmniDecode<'_> {
     }
 
     fn eval_step(&mut self, next_token: &MxArray, logits: &MxArray, budget_forced: bool) {
-        if budget_forced {
-            MxArray::async_eval_arrays(&[next_token, logits]);
+        let _ = if budget_forced {
+            async_eval_single_stream(&[next_token, logits], "fish_omni_decode_step")
         } else {
-            MxArray::async_eval_arrays(&[next_token]);
-        }
+            async_eval_single_stream(&[next_token], "fish_omni_decode_step")
+        };
     }
 
     fn profiler_relabel(&self) -> Option<&'static str> {
@@ -1476,6 +1530,11 @@ impl DecodeStep for FishOmniDecode<'_> {
     }
 }
 
+impl Drop for FishOmniFlatMtpStepper<'_> {
+    fn drop(&mut self) {
+        let _ = self.settle_cuda_pending(false);
+    }
+}
 impl FishOmniFlatMtpStepper<'_> {
     fn attention_frontier(&self) -> Option<u64> {
         self.lm
@@ -1486,6 +1545,37 @@ impl FishOmniFlatMtpStepper<'_> {
                 Qwen3_5LayerCache::FullAttention(kv) => Some(kv.get_offset().max(0) as u64),
                 Qwen3_5LayerCache::Linear(_) => None,
             })
+    }
+
+    fn settle_cuda_pending_in(
+        caches: &mut [Qwen3_5LayerCache],
+        pending_opt: &mut Option<Vec<Option<CudaPendingGdn>>>,
+    ) -> Result<bool> {
+        let Some(pending) = pending_opt.as_mut() else {
+            return Ok(false);
+        };
+        if !pending.iter().any(Option::is_some) {
+            return Ok(false);
+        }
+        settle_flat_dflash2_deferred(caches, pending)?;
+        Ok(true)
+    }
+
+    fn settle_cuda_pending(&mut self, flush_async: bool) -> Result<()> {
+        let has_pending = self
+            .cuda_pending_gdn
+            .as_ref()
+            .is_some_and(|pending| pending.iter().any(Option::is_some));
+        if !has_pending {
+            return Ok(());
+        }
+        let caches = self.lm.caches.as_mut().ok_or_else(|| {
+            Error::from_reason("FishOmniFlatMtpStepper::settle_cuda_pending: lm.caches is None")
+        })?;
+        if Self::settle_cuda_pending_in(caches, &mut self.cuda_pending_gdn)? && flush_async {
+            async_eval_caches_and_arrays(&self.lm.caches, &[], "fish_omni_mtp_settle")?;
+        }
+        Ok(())
     }
 
     fn replay_flat_to(&mut self, steps: usize) -> Result<()> {
@@ -1507,13 +1597,24 @@ impl FishOmniFlatMtpStepper<'_> {
             self.lm.caches.as_mut().ok_or_else(|| {
                 Error::from_reason("fish_omni flat MTP replay: lm.caches is None")
             })?;
-        replay_flat_dflash2_snapshot_to(
-            caches,
-            snap,
-            &self.tape,
-            steps,
-            "fish_omni flat MTP replay",
-        )
+        if let Some(pending) = self.cuda_pending_gdn.as_mut() {
+            commit_flat_dflash2_deferred(
+                caches,
+                snap,
+                &self.tape,
+                steps,
+                pending,
+                "fish_omni flat MTP deferred commit",
+            )
+        } else {
+            replay_flat_dflash2_snapshot_to(
+                caches,
+                snap,
+                &self.tape,
+                steps,
+                "fish_omni flat MTP replay",
+            )
+        }
     }
 }
 
@@ -1543,9 +1644,11 @@ impl MtpStepper for FishOmniFlatMtpStepper<'_> {
         let mut caches = self.lm.caches.take().ok_or_else(|| {
             Error::from_reason("FishOmniFlatMtpStepper::forward_with_hidden: caches missing")
         })?;
-        let forward_res =
+        let settle_res = Self::settle_cuda_pending_in(&mut caches, &mut self.cuda_pending_gdn);
+        let forward_res = settle_res.and_then(|_| {
             self.lm
-                .forward_embeds_hidden_flat_ex(&embeds, &mut caches, None, None, true, false);
+                .forward_embeds_hidden_flat_ex(&embeds, &mut caches, None, None, true, false)
+        });
         self.lm.caches = Some(caches);
         let hidden_3d = forward_res?;
         let logits = self.lm.project_logits_flat(&hidden_3d)?;
@@ -1584,9 +1687,21 @@ impl MtpStepper for FishOmniFlatMtpStepper<'_> {
         let mut caches = self.lm.caches.take().ok_or_else(|| {
             Error::from_reason("FishOmniFlatMtpStepper::verify_step: caches missing")
         })?;
-        let forward_res =
-            self.lm
-                .forward_embeds_hidden_flat_with_tape(&embeds, &mut caches, &mut self.tape);
+        let settle_res = if self.cuda_pending_gdn.is_some() && ids.len() > 16 {
+            Self::settle_cuda_pending_in(&mut caches, &mut self.cuda_pending_gdn).map(|_| {
+                self.cuda_pending_gdn = None;
+            })
+        } else {
+            Ok(())
+        };
+        let forward_res = settle_res.and_then(|()| {
+            self.lm.forward_embeds_hidden_flat_with_tape(
+                &embeds,
+                &mut caches,
+                &mut self.tape,
+                self.cuda_pending_gdn.as_deref_mut(),
+            )
+        });
         self.lm.caches = Some(caches);
         let hiddens = forward_res?;
         let logits = self.lm.project_logits_flat(&hiddens)?;
@@ -1661,16 +1776,20 @@ impl MtpStepper for FishOmniFlatMtpStepper<'_> {
     }
 
     fn eval_step(&self, token: &MxArray, logits: &MxArray, budget_forced: bool) {
-        crate::models::forward::async_eval_layer_caches(&self.lm.caches);
-        token.eval();
-        if budget_forced {
-            logits.eval();
-        }
+        let extra: &[&MxArray] = if budget_forced {
+            &[token, logits]
+        } else {
+            &[token]
+        };
+        let _ = async_eval_caches_and_arrays(&self.lm.caches, extra, "fish_omni_mtp_eval_step");
     }
 
     fn eval_step_with_chained_hidden(&self, token: &MxArray, chained_h: &MxArray) {
-        crate::models::forward::async_eval_layer_caches(&self.lm.caches);
-        MxArray::async_eval_arrays(&[token, chained_h]);
+        let _ = async_eval_caches_and_arrays(
+            &self.lm.caches,
+            &[token, chained_h],
+            "fish_omni_mtp_chained",
+        );
     }
 
     fn rollback_unemitted(&mut self, unemitted: usize) {
@@ -1707,14 +1826,18 @@ impl MtpStepper for FishOmniFlatMtpStepper<'_> {
     }
 
     fn take_replay_error(&mut self) -> Option<Error> {
-        self.replay_err.take()
+        if self.replay_err.is_some() {
+            return self.replay_err.take();
+        }
+        self.settle_cuda_pending(true).err()
     }
 
-    fn into_desynced(self) -> bool {
+    fn into_desynced(mut self) -> bool {
         // `rollback_unemitted` rewinds both full-attention K/V and linear GDN
-        // states to the exact drop-last-of-emitted frontier; any rewind error
-        // surfaces through `take_replay_error` and fail-closes the turn.
-        false
+        // states to the exact drop-last-of-emitted frontier; any deferred GDN
+        // settle failure is caught in `take_replay_error` (and checked here as
+        // a backstop so direct callers still fail closed).
+        self.settle_cuda_pending(true).is_err()
     }
 }
 
@@ -1735,6 +1858,9 @@ impl MtpBackend for FishOmniInner {
                 "FishOmniInner::begin_mtp_decode: checkpoint has no MTP weights",
             ));
         }
+        let cuda_deferred_eligible = self.lm.is_cuda_deferred_gdn_eligible(16)
+            && !std::env::var("MLX_MTP_CUDA_DEFERRED").is_ok_and(|v| v == "0");
+        let cuda_pending_gdn = cuda_deferred_eligible.then(|| vec![None; self.lm.layers.len()]);
         let embedding = self.lm.embedding.clone();
         let config = self.lm.config.clone();
         let mtp_caches = Qwen3_5MTPModule::fresh_caches(&config);
@@ -1743,6 +1869,7 @@ impl MtpBackend for FishOmniInner {
             mtp_caches,
             snap: None,
             tape: Vec::new(),
+            cuda_pending_gdn,
             last_cycle_steps: 0,
             recurrent_frontier: None,
             recurrent_snapshot_base: None,

@@ -103,9 +103,9 @@ pub(crate) fn bf16_gemm_few_pair_cuda(
 }
 
 /// Small-row BF16-in / BF16-out affine quantized matmul (Metal `M in 2..=8`
-/// `mlx_quantized_matmul_affine_bf16` with F32 sidecars, or CUDA `M in 1..=16`
-/// `Q8_0` fast path with F32/BF16/F16 sidecars, supporting `biases = None`
-/// for symmetric Q8_0).
+/// `mlx_quantized_matmul_affine_bf16` with F32 sidecars, or CUDA `Q8` fast paths:
+/// `group_size=32` `M in 1..=32` and `group_size=64` `M in 1..=8` with
+/// F32/BF16/F16 sidecars, supporting `biases = None` for symmetric Q8).
 #[inline]
 pub(crate) fn affine_bf16_matmul_few(
     x: &MxArray,
@@ -124,6 +124,9 @@ pub(crate) fn affine_bf16_matmul_few(
         },
         ActiveBackend::CudaGpu if bits == 8 && group_size == 32 => {
             cuda::affine_q8_matmul_few(x, weight, scales, biases)
+        }
+        ActiveBackend::CudaGpu if bits == 8 && group_size == 64 => {
+            cuda::affine_q8_g64_matmul_few(x, weight, scales, biases)
         }
         ActiveBackend::CudaGpu | ActiveBackend::Cpu => Ok(None),
     }

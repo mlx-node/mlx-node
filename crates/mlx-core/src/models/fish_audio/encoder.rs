@@ -1,6 +1,8 @@
 use std::collections::HashMap;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 
+use mlx_sys as sys;
 use napi::bindgen_prelude::{Error, Result};
 
 use crate::array::{
@@ -15,6 +17,7 @@ use super::config::{FishAudioEncoderConfig, get_feat_extract_output_lengths};
 const LAYER_NORM_EPS: f64 = 1e-5;
 const FP16_CLAMP_LIMIT: f64 = 64_504.0;
 const ROLLING_CACHE_SLACK: usize = 256;
+const ROLLING_CACHE_ALIGN: usize = 32;
 
 fn required<'a>(weights: &'a HashMap<String, MxArray>, key: &str) -> Result<&'a MxArray> {
     weights.get(key).ok_or_else(|| {
@@ -387,7 +390,7 @@ fn run_sdpa(
 }
 
 fn rolling_buffer_capacity(max_window: usize, keep: usize) -> usize {
-    if max_window <= 1024 {
+    let raw = if max_window <= 1024 {
         max_window
             .saturating_mul(2)
             .max(max_window.saturating_add(ROLLING_CACHE_SLACK))
@@ -400,14 +403,19 @@ fn rolling_buffer_capacity(max_window: usize, keep: usize) -> usize {
         aligned
             .min(max_window.saturating_add(ROLLING_CACHE_SLACK))
             .max(keep)
-    }
+    };
+    raw.div_ceil(ROLLING_CACHE_ALIGN)
+        .saturating_mul(ROLLING_CACHE_ALIGN)
 }
 
-#[derive(Clone)]
 struct LayerKvBuffer {
     /// Pre-allocated rolling buffer `[1, num_heads, capacity, head_dim]`.
     k: MxArray,
     v: MxArray,
+    /// Shared copy-on-write flag set whenever this buffer is cloned so both the
+    /// original and cloned cache detach via `deep_copy()` before in-place GPU
+    /// writes (`store_kv_pair`) can mutate the backing storage.
+    shared: Arc<AtomicBool>,
     /// Start index of valid cached past tokens in `[0..write_head]`.
     valid_start: usize,
     /// Exclusive end index of valid cached past tokens (`write_head <= capacity`).
@@ -416,9 +424,25 @@ struct LayerKvBuffer {
     capacity: usize,
 }
 
+impl Clone for LayerKvBuffer {
+    fn clone(&self) -> Self {
+        self.shared.store(true, Ordering::Release);
+        Self {
+            k: self.k.clone(),
+            v: self.v.clone(),
+            shared: Arc::clone(&self.shared),
+            valid_start: self.valid_start,
+            write_head: self.write_head,
+            capacity: self.capacity,
+        }
+    }
+}
+
 enum LayerCacheUpdate {
     Clear,
     InPlace {
+        k: Option<MxArray>,
+        v: Option<MxArray>,
         valid_start: usize,
         write_head: usize,
     },
@@ -587,11 +611,10 @@ impl FishAudioEncoderLayer {
         out.push(self.fc2_bias.clone());
     }
 
-    fn project_qkv(
+    fn split_qkv_bthd(
         &self,
         normed: &MxArray,
         seq_len: i64,
-        rope_offset: i32,
     ) -> Result<(MxArray, MxArray, MxArray)> {
         let qkv = self.qkv_proj.forward(normed)?;
         let parts = qkv.split_sections(&[self.d_model, 2 * self.d_model], -1)?;
@@ -599,21 +622,60 @@ impl FishAudioEncoderLayer {
             Error::from_reason("FishCausalAudioEncoder: QKV split did not return 3 tensors")
         })?;
 
-        let mut q = q_lin
-            .reshape(&[1, seq_len, self.num_heads, self.head_dim])?
-            .transpose(Some(&[0, 2, 1, 3]))?;
-        let mut k = k_lin
-            .reshape(&[1, seq_len, self.num_heads, self.head_dim])?
-            .transpose(Some(&[0, 2, 1, 3]))?;
-        let v = v_lin
-            .reshape(&[1, seq_len, self.num_heads, self.head_dim])?
-            .transpose(Some(&[0, 2, 1, 3]))?;
+        let q_bthd = q_lin.reshape(&[1, seq_len, self.num_heads, self.head_dim])?;
+        let k_bthd = k_lin.reshape(&[1, seq_len, self.num_heads, self.head_dim])?;
+        let v_bthd = v_lin.reshape(&[1, seq_len, self.num_heads, self.head_dim])?;
+        Ok((q_bthd, k_bthd, v_bthd))
+    }
+
+    fn finalize_qkv_from_bthd(
+        &self,
+        q_bthd: &MxArray,
+        k_bthd: &MxArray,
+        v_bthd: &MxArray,
+        rope_offset: i32,
+        rope_offsets: Option<&MxArray>,
+    ) -> Result<(MxArray, MxArray, MxArray)> {
+        let v = v_bthd.transpose(Some(&[0, 2, 1, 3]))?;
 
         if let Some(ref rope) = self.rope {
-            q = rope.forward(&q, Some(rope_offset))?;
-            k = rope.forward(&k, Some(rope_offset))?;
+            if self.head_dim % 32 == 0
+                && (crate::accelerator::metal_ops_available()
+                    || crate::accelerator::cuda_ops_available())
+            {
+                let owned_offsets;
+                let offsets = match rope_offsets {
+                    Some(arr) => arr,
+                    None => {
+                        owned_offsets = MxArray::from_int32(&[rope_offset], &[1])?;
+                        &owned_offsets
+                    }
+                };
+                if let Some((q, k)) =
+                    rope.fused_qk_norm_rope(q_bthd, k_bthd, None, None, offsets)?
+                {
+                    return Ok((q, k, v));
+                }
+            }
+            let q = rope.forward(&q_bthd.transpose(Some(&[0, 2, 1, 3]))?, Some(rope_offset))?;
+            let k = rope.forward(&k_bthd.transpose(Some(&[0, 2, 1, 3]))?, Some(rope_offset))?;
+            Ok((q, k, v))
+        } else {
+            let q = q_bthd.transpose(Some(&[0, 2, 1, 3]))?;
+            let k = k_bthd.transpose(Some(&[0, 2, 1, 3]))?;
+            Ok((q, k, v))
         }
-        Ok((q, k, v))
+    }
+
+    fn project_qkv(
+        &self,
+        normed: &MxArray,
+        seq_len: i64,
+        rope_offset: i32,
+        rope_offsets: Option<&MxArray>,
+    ) -> Result<(MxArray, MxArray, MxArray)> {
+        let (q_bthd, k_bthd, v_bthd) = self.split_qkv_bthd(normed, seq_len)?;
+        self.finalize_qkv_from_bthd(&q_bthd, &k_bthd, &v_bthd, rope_offset, rope_offsets)
     }
 
     fn finish_attn_and_ffn(
@@ -650,9 +712,10 @@ impl FishAudioEncoderLayer {
         normed: &MxArray,
         next_norm: &LayerNorm,
         mask_mode: &AttentionMaskMode,
+        rope_offsets: Option<&MxArray>,
     ) -> Result<(MxArray, MxArray)> {
         let seq_len = hidden_states.shape_at(1)?;
-        let (q, k, v) = self.project_qkv(normed, seq_len, 0)?;
+        let (q, k, v) = self.project_qkv(normed, seq_len, 0, rope_offsets)?;
 
         let attended = run_sdpa(&q, &k, &v, self.attn_scale, mask_mode)?
             .transpose(Some(&[0, 2, 1, 3]))?
@@ -748,11 +811,21 @@ impl FishAudioEncoderLayer {
             &[1, self.num_heads, cap as i64, self.head_dim],
             Some(v_tail.dtype()?),
         )?;
-        buf_k.slice_assign_axis_inplace(2, 0, keep as i64, &k_tail)?;
-        buf_v.slice_assign_axis_inplace(2, 0, keep as i64, &v_tail)?;
+        if keep > 0 {
+            if let Some((new_k, new_v)) =
+                crate::kernels::kv::store_kv_pair(&buf_k, &buf_v, &k_tail, &v_tail, 0)?
+            {
+                buf_k = new_k;
+                buf_v = new_v;
+            } else {
+                buf_k.slice_assign_axis_inplace(2, 0, keep as i64, &k_tail)?;
+                buf_v.slice_assign_axis_inplace(2, 0, keep as i64, &v_tail)?;
+            }
+        }
         Ok(LayerKvBuffer {
             k: buf_k,
             v: buf_v,
+            shared: Arc::new(AtomicBool::new(false)),
             valid_start: 0,
             write_head: keep,
             capacity: cap,
@@ -766,6 +839,7 @@ impl FishAudioEncoderLayer {
         normed: &MxArray,
         next_norm: &LayerNorm,
         rope_offset: i32,
+        rope_offsets: &mut Option<MxArray>,
         cache_slot: &mut Option<LayerKvBuffer>,
         mask_mode: &AttentionMaskMode,
         max_window: usize,
@@ -773,7 +847,102 @@ impl FishAudioEncoderLayer {
     ) -> Result<(MxArray, MxArray, Option<LayerCacheUpdate>)> {
         let seq_len = hidden_states.shape_at(1)?;
         let seq_len_usize = seq_len as usize;
-        let (q, k, v) = self.project_qkv(normed, seq_len, rope_offset)?;
+        let (q_bthd, k_bthd, v_bthd) = self.split_qkv_bthd(normed, seq_len)?;
+
+        // CUDA fused fast path: single-launch RoPE + in-place KV cache write
+        // (eliminating QK-RoPE + 2x KV-store: 3 launches -> 1 launch per layer).
+        // Keep `q_out_bthd = false` (canonical BHSD) so `sdpa_cudnn` receives
+        // uniform BHSD `{Q, K, V, O}` layouts rather than mixed BSHD/BHSD.
+        if advance_cache
+            && max_window > 0
+            && crate::accelerator::cuda_ops_available()
+            && self.head_dim % 32 == 0
+            && let Some(ref rope) = self.rope
+            && !rope.has_custom_freqs()
+            && let Some(slot) = cache_slot.as_mut()
+            && slot.write_head + seq_len_usize <= slot.capacity
+            && let Ok(write_pos) = i32::try_from(slot.write_head)
+        {
+            let q_dtype = q_bthd.dtype()?;
+            if matches!(q_dtype, DType::BFloat16 | DType::Float32)
+                && slot.k.dtype()? == q_dtype
+                && slot.v.dtype()? == q_dtype
+            {
+                // Copy-on-write detach when cloned caches (e.g. `draft()`) share buffers.
+                if slot.shared.load(Ordering::Acquire)
+                    || Arc::strong_count(&slot.k.handle) > 1
+                    || Arc::strong_count(&slot.v.handle) > 1
+                {
+                    slot.k = slot.k.deep_copy()?;
+                    slot.v = slot.v.deep_copy()?;
+                    slot.shared = Arc::new(AtomicBool::new(false));
+                }
+                let mut out_q = std::ptr::null_mut();
+                let mut out_k_cache = std::ptr::null_mut();
+                let mut out_v_cache = std::ptr::null_mut();
+                let ok = unsafe {
+                    sys::mlx_qk_norm_rope_kv_store_ext_cuda(
+                        q_bthd.as_raw_ptr(),
+                        k_bthd.as_raw_ptr(),
+                        v_bthd.as_raw_ptr(),
+                        std::ptr::null_mut(),
+                        std::ptr::null_mut(),
+                        slot.k.as_raw_ptr(),
+                        slot.v.as_raw_ptr(),
+                        write_pos,
+                        rope_offset,
+                        0.0,
+                        rope.base(),
+                        rope.scale(),
+                        rope.dims(),
+                        rope.traditional(),
+                        false,
+                        false,
+                        &mut out_q,
+                        &mut out_k_cache,
+                        &mut out_v_cache,
+                    )
+                };
+                if ok && !out_q.is_null() && !out_k_cache.is_null() && !out_v_cache.is_null() {
+                    let q = MxArray::from_handle(out_q, "fish_audio_qk_rope_kv_store:q")?;
+                    let new_k =
+                        MxArray::from_handle(out_k_cache, "fish_audio_qk_rope_kv_store:k_cache")?;
+                    let new_v =
+                        MxArray::from_handle(out_v_cache, "fish_audio_qk_rope_kv_store:v_cache")?;
+                    let new_head = slot.write_head + seq_len_usize;
+                    let k_all = new_k.slice_axis(2, slot.valid_start as i64, new_head as i64)?;
+                    let v_all = new_v.slice_axis(2, slot.valid_start as i64, new_head as i64)?;
+                    let new_valid_start = new_head.saturating_sub(max_window).max(slot.valid_start);
+                    let update = Some(LayerCacheUpdate::InPlace {
+                        k: Some(new_k),
+                        v: Some(new_v),
+                        valid_start: new_valid_start,
+                        write_head: new_head,
+                    });
+                    let attended = run_sdpa(&q, &k_all, &v_all, self.attn_scale, mask_mode)?
+                        .transpose(Some(&[0, 2, 1, 3]))?
+                        .reshape(&[1, seq_len, self.d_model])?;
+                    let (h_next, normed_next) =
+                        self.finish_attn_and_ffn(&attended, hidden_states, next_norm)?;
+                    return Ok((h_next, normed_next, update));
+                }
+            }
+        }
+
+        let fallback_offsets = if self.rope.is_some()
+            && self.head_dim % 32 == 0
+            && (crate::accelerator::metal_ops_available()
+                || crate::accelerator::cuda_ops_available())
+        {
+            if rope_offsets.is_none() {
+                *rope_offsets = Some(MxArray::from_int32(&[rope_offset], &[1])?);
+            }
+            rope_offsets.as_ref()
+        } else {
+            None
+        };
+        let (q, k, v) =
+            self.finalize_qkv_from_bthd(&q_bthd, &k_bthd, &v_bthd, rope_offset, fallback_offsets)?;
 
         let (k_all, v_all, update) = if !advance_cache {
             let (ka, va) = match cache_slot.as_ref() {
@@ -801,37 +970,52 @@ impl FishAudioEncoderLayer {
                     (k, v, Some(LayerCacheUpdate::Replace(buf)))
                 }
                 Some(slot) if slot.write_head + seq_len_usize <= slot.capacity => {
-                    // Copy-on-write detach when cloned caches (e.g. `draft()`) share handles.
-                    if Arc::strong_count(&slot.k.handle) > 1
+                    // Copy-on-write detach when cloned caches (e.g. `draft()`) share buffers.
+                    if slot.shared.load(Ordering::Acquire)
+                        || Arc::strong_count(&slot.k.handle) > 1
                         || Arc::strong_count(&slot.v.handle) > 1
                     {
                         slot.k = slot.k.deep_copy()?;
                         slot.v = slot.v.deep_copy()?;
+                        slot.shared = Arc::new(AtomicBool::new(false));
                     }
                     let new_head = slot.write_head + seq_len_usize;
-                    slot.k.slice_assign_axis_inplace(
-                        2,
-                        slot.write_head as i64,
-                        new_head as i64,
-                        &k,
-                    )?;
-                    slot.v.slice_assign_axis_inplace(
-                        2,
-                        slot.write_head as i64,
-                        new_head as i64,
-                        &v,
-                    )?;
-                    let ka = slot
-                        .k
-                        .slice_axis(2, slot.valid_start as i64, new_head as i64)?;
-                    let va = slot
-                        .v
-                        .slice_axis(2, slot.valid_start as i64, new_head as i64)?;
+                    let (new_k_opt, new_v_opt, ka, va) = if let Ok(write_pos) =
+                        i32::try_from(slot.write_head)
+                        && let Some((new_k, new_v)) =
+                            crate::kernels::kv::store_kv_pair(&slot.k, &slot.v, &k, &v, write_pos)?
+                    {
+                        let ka = new_k.slice_axis(2, slot.valid_start as i64, new_head as i64)?;
+                        let va = new_v.slice_axis(2, slot.valid_start as i64, new_head as i64)?;
+                        (Some(new_k), Some(new_v), ka, va)
+                    } else {
+                        slot.k.slice_assign_axis_inplace(
+                            2,
+                            slot.write_head as i64,
+                            new_head as i64,
+                            &k,
+                        )?;
+                        slot.v.slice_assign_axis_inplace(
+                            2,
+                            slot.write_head as i64,
+                            new_head as i64,
+                            &v,
+                        )?;
+                        let ka = slot
+                            .k
+                            .slice_axis(2, slot.valid_start as i64, new_head as i64)?;
+                        let va = slot
+                            .v
+                            .slice_axis(2, slot.valid_start as i64, new_head as i64)?;
+                        (None, None, ka, va)
+                    };
                     let new_valid_start = new_head.saturating_sub(max_window).max(slot.valid_start);
                     (
                         ka,
                         va,
                         Some(LayerCacheUpdate::InPlace {
+                            k: new_k_opt,
+                            v: new_v_opt,
                             valid_start: new_valid_start,
                             write_head: new_head,
                         }),
@@ -1209,6 +1393,12 @@ impl FishCausalAudioEncoder {
         let mut h = segment.reshape(&[1, seg_len as i64, self.config.d_model as i64])?;
         let mut normed = self.layers[0].self_attn_layer_norm.forward(&h)?;
         let mut cached_mask: Option<(Option<(i32, i32)>, AttentionMaskMode)> = None;
+        let rope_offsets = ((crate::accelerator::metal_ops_available()
+            || crate::accelerator::cuda_ops_available())
+            && self.layers[0].rope.is_some()
+            && self.layers[0].head_dim % 32 == 0)
+            .then(|| MxArray::from_int32(&[0], &[1]))
+            .transpose()?;
 
         for (index, layer) in self.layers.iter().enumerate() {
             let need_rebuild = match &cached_mask {
@@ -1232,8 +1422,13 @@ impl FishCausalAudioEncoder {
             } else {
                 &self.ln_post
             };
-            let (h_next, normed_next) =
-                layer.forward_segment_fused(&h, &normed, next_norm, mask_mode)?;
+            let (h_next, normed_next) = layer.forward_segment_fused(
+                &h,
+                &normed,
+                next_norm,
+                mask_mode,
+                rope_offsets.as_ref(),
+            )?;
             h = h_next;
             normed = normed_next;
         }
@@ -1268,6 +1463,13 @@ impl FishCausalAudioEncoder {
         let mut normed = self.layers[0].self_attn_layer_norm.forward(&h)?;
         let mut cached_mask: Option<(Option<(i32, i32)>, AttentionMaskMode)> = None;
         let last_idx = self.layers.len() - 1;
+        let rope_offsets = (last_idx > 0
+            && (crate::accelerator::metal_ops_available()
+                || crate::accelerator::cuda_ops_available())
+            && self.layers[0].rope.is_some()
+            && self.layers[0].head_dim % 32 == 0)
+            .then(|| MxArray::from_int32(&[0], &[1]))
+            .transpose()?;
 
         for index in 0..last_idx {
             let layer = &self.layers[index];
@@ -1288,8 +1490,13 @@ impl FishCausalAudioEncoder {
                 }
             };
             let next_norm = &self.layers[index + 1].self_attn_layer_norm;
-            let (h_next, normed_next) =
-                layer.forward_segment_fused(&h, &normed, next_norm, mask_mode)?;
+            let (h_next, normed_next) = layer.forward_segment_fused(
+                &h,
+                &normed,
+                next_norm,
+                mask_mode,
+                rope_offsets.as_ref(),
+            )?;
             h = h_next;
             normed = normed_next;
         }
@@ -1414,6 +1621,7 @@ impl FishCausalAudioEncoder {
             Vec::new()
         };
         let mut cached_mask: Option<(usize, Option<(i32, i32)>, AttentionMaskMode)> = None;
+        let mut rope_offsets: Option<MxArray> = None;
 
         for (idx, layer) in self.layers.iter().enumerate() {
             let hist_len = cache_layers[idx]
@@ -1448,6 +1656,7 @@ impl FishCausalAudioEncoder {
                 &normed,
                 next_norm,
                 rope_offset,
+                &mut rope_offsets,
                 &mut cache_layers[idx],
                 mask_mode,
                 max_windows[idx],
@@ -1466,10 +1675,18 @@ impl FishCausalAudioEncoder {
                 match update {
                     LayerCacheUpdate::Clear => *slot = None,
                     LayerCacheUpdate::InPlace {
+                        k,
+                        v,
                         valid_start,
                         write_head,
                     } => {
                         if let Some(buf) = slot.as_mut() {
+                            if let Some(new_k) = k {
+                                buf.k = new_k;
+                            }
+                            if let Some(new_v) = v {
+                                buf.v = new_v;
+                            }
                             buf.valid_start = valid_start;
                             buf.write_head = write_head;
                         }

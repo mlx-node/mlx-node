@@ -128,8 +128,9 @@ fn load_fish_omni_inner_impl(model_path: &Path) -> Result<(FishOmniInner, u64)> 
         "audio_encoder.",
     )?;
     {
-        let audio_arrays: Vec<&MxArray> = audio_weights.values().collect();
-        let _ = crate::array::memory::materialize_weights(&audio_arrays)?;
+        let audio_arrays = audio_encoder.weight_arrays();
+        let audio_refs: Vec<&MxArray> = audio_arrays.iter().collect();
+        let _ = crate::array::memory::materialize_weights(&audio_refs)?;
     }
     drop(audio_weights);
 

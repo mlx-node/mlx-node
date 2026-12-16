@@ -408,7 +408,14 @@ public:
       throw std::invalid_argument("SdpaTcFewCuda: invalid input configuration");
     }
 
-    array q = cu::ensure_row_contiguous_aligned<16>(inputs[0], stream(), encoder);
+    const bool use_small_k = !shared_prefix_ &&
+        (mask_mode_ == 0 || mask_mode_ == 1) &&
+        inputs[1].shape(2) >= 1 && inputs[1].shape(2) <= 32 &&
+        (inputs[0].shape(3) == 128 || inputs[0].shape(3) == 256);
+
+    array q = use_small_k
+        ? ensure_kv_aligned(inputs[0])
+        : cu::ensure_row_contiguous_aligned<16>(inputs[0], stream(), encoder);
     std::optional<array> k_pre_opt;
     std::optional<array> v_pre_opt;
     if (shared_prefix_) {
@@ -482,6 +489,67 @@ public:
       gate_st = gate_arr->strides(1);
     }
 
+    const int d_idx = (D == 256) ? 1 : 0;
+    if (use_small_k) {
+      out.set_data(cu::malloc_async(out.nbytes(), encoder));
+      encoder.set_input_array(q);
+      encoder.set_input_array(k);
+      encoder.set_input_array(v);
+      if (gate_arr) {
+        encoder.set_input_array(*gate_arr);
+      }
+      encoder.set_output_array(out);
+
+      // [D==256 ? 1 : 0][MASK_MODE: 0=unmasked, 1=causal][out_mode: 0=bhtd, 1=bthd, 2=bthd+gate]
+      static constexpr const char* kSmallKEntries[2][2][3] = {
+          {{"mlx_node_sdpa_small_k_cuda<128,0,false,false>",
+            "mlx_node_sdpa_small_k_cuda<128,0,true,false>",
+            "mlx_node_sdpa_small_k_cuda<128,0,true,true>"},
+           {"mlx_node_sdpa_small_k_cuda<128,1,false,false>",
+            "mlx_node_sdpa_small_k_cuda<128,1,true,false>",
+            "mlx_node_sdpa_small_k_cuda<128,1,true,true>"}},
+          {{"mlx_node_sdpa_small_k_cuda<256,0,false,false>",
+            "mlx_node_sdpa_small_k_cuda<256,0,true,false>",
+            "mlx_node_sdpa_small_k_cuda<256,0,true,true>"},
+           {"mlx_node_sdpa_small_k_cuda<256,1,false,false>",
+            "mlx_node_sdpa_small_k_cuda<256,1,true,false>",
+            "mlx_node_sdpa_small_k_cuda<256,1,true,true>"}},
+      };
+      const int small_k_mask_mode = (mask_mode_ == 0) ? 1 : 0;
+      const int out_mode = !out_bthd_ ? 0 : (gated_ ? 2 : 1);
+      auto small_k_kernel = cu::jit_kernel(
+          encoder.device(), sdpa_tc_few_source,
+          kSmallKEntries[d_idx][small_k_mask_mode][out_mode]);
+      cu::KernelArgs args;
+      args.append(q);
+      args.append(k);
+      args.append(v);
+      args.append(out);
+      args.append<int32_t>(Hq);
+      args.append<int32_t>(gqa);
+      args.append<int32_t>(Q_len);
+      args.append<int32_t>(K_len);
+      args.append<int64_t>(q.strides(0));
+      args.append<int64_t>(q.strides(1));
+      args.append<int64_t>(q.strides(2));
+      args.append<int64_t>(k.strides(0));
+      args.append<int64_t>(k.strides(1));
+      args.append<int64_t>(k.strides(2));
+      args.append<int64_t>(v.strides(0));
+      args.append<int64_t>(v.strides(1));
+      args.append<int64_t>(v.strides(2));
+      args.append<float>(scale_);
+      args.append<CUdeviceptr>(gate_ptr);
+      args.append<int64_t>(gate_sb);
+      args.append<int64_t>(gate_st);
+      encoder.add_kernel_node_raw(
+          small_k_kernel,
+          dim3(static_cast<uint32_t>(Hq), static_cast<uint32_t>(Q_len),
+               static_cast<uint32_t>(B)),
+          dim3(32, 1, 1), {}, 0, args.args());
+      return;
+    }
+
     auto partials = acquire_sdpa_few_partials(
         B, Hkv, num_splits, M, D, encoder, stream());
     const array& partial_o = partials.partial_o;
@@ -530,7 +598,6 @@ public:
     encoder.set_output_array(partial_m);
     encoder.set_output_array(partial_l);
 
-    const int d_idx = (D == 256) ? 1 : 0;
     constexpr float kLog2E = 1.4426950408889634f;
     if (shared_prefix_) {
       static constexpr const char* kSharedPrefixSplitEntries[2][6][3] = {

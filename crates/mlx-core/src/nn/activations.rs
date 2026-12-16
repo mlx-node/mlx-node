@@ -190,6 +190,27 @@ impl Activations {
         Ok((h, y))
     }
 
+    /// Fused `y = snake_beta(x + (bias ? bias : 0) + residual)` in one dispatch,
+    /// returning only `y` without writing the intermediate residual sum `h`.
+    pub fn add_bias_residual_snake_beta_only(
+        x: &MxArray,
+        bias: Option<&MxArray>,
+        residual: &MxArray,
+        alpha: &MxArray,
+        inv_beta: &MxArray,
+    ) -> Result<MxArray> {
+        let handle = unsafe {
+            sys::mlx_add_bias_residual_snake_beta_only(
+                x.handle.0,
+                bias.map_or(std::ptr::null_mut(), |b| b.handle.0),
+                residual.handle.0,
+                alpha.handle.0,
+                inv_beta.handle.0,
+            )
+        };
+        MxArray::from_handle(handle, "add_bias_residual_snake_beta_only")
+    }
+
     /// ReLU: max(0, x)
     /// Uses dtype-aware zero to avoid f32 promotion with bf16 inputs.
     pub fn relu(input: &MxArray) -> Result<MxArray> {
