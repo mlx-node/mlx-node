@@ -172,5 +172,7 @@ import Testing
     #expect(state == before)
     #expect(applied(["type": "gone", "reason": "unknown"], &fresh))
     #expect(fresh.gone == .unknown && !fresh.isLoaded)
+    #expect(applied(["type": "gone", "seq": 1, "reason": "unknown"], &state))
+    #expect(state.gone == .unknown)
   }
 }

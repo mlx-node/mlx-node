@@ -42,6 +42,21 @@ final class Draft {
   func giveBack(_ text: String) { giveBack(Sent(text: text, attachments: [], plan: nil)) }
 }
 
+/// One navigator for each paired computer, so that a change of computer loses no draft.
+final class Navigators {
+  private var byHost: [String: Navigator] = [:]
+
+  func of(_ host: String) -> Navigator {
+    if let navigator = byHost[host] { return navigator }
+    let navigator = Navigator(host: host)
+    byHost[host] = navigator
+    return navigator
+  }
+
+  /// Forgets what belongs to other computers.
+  func keep(_ hosts: [String]) { byHost = byHost.filter { hosts.contains($0.key) } }
+}
+
 /// Where the person is in one host, and the drafts of its conversations.
 @Observable
 final class Navigator {
@@ -61,8 +76,8 @@ final class Navigator {
   private let host: String
   @ObservationIgnored private var drafts: [String: Draft] = [:]
   @ObservationIgnored private var mails: [String: MailEdit] = [:]
-  /// The last opened page for a new conversation.
-  @ObservationIgnored var newPage: [ChatMode: UUID] = [:]
+  /// How often the person began something new in a mode. A first message that is on its way belongs to one beginning.
+  @ObservationIgnored private(set) var beginnings: [ChatMode: Int] = [:]
   /// By conversation: the text of the message that a started rewind removes.
   @ObservationIgnored var rewinding: [String: String] = [:]
 
@@ -81,6 +96,7 @@ final class Navigator {
 
   /// Goes to a page.
   func go(to page: Page, in mode: ChatMode) {
+    beginnings[mode, default: 0] += 1
     pages[mode] = page
     pick(.mode(mode))
     isSidebarOpen = false
@@ -94,6 +110,7 @@ final class Navigator {
   }
 
   func choose(_ place: WorkPlace) {
+    beginnings[.work, default: 0] += 1
     self.place = place
     place.save(on: host)
   }

@@ -6,6 +6,7 @@ struct RootView: View {
   @Environment(Portato.self) private var portato
   @Environment(\.scenePhase) private var phase
   @State private var wasInBackground = false
+  @State private var navigators = Navigators()
 
   var body: some View {
     ZStack {
@@ -16,6 +17,7 @@ struct RootView: View {
     .foregroundStyle(Theme.foreground)
     .tint(Theme.foreground)
     .motion(Motion.smooth, value: portato.session.map(ObjectIdentifier.init))
+    .onChange(of: portato.vault.hosts.map(\.id)) { _, hosts in navigators.keep(hosts) }
     .onChange(of: phase) { _, phase in
       switch phase {
       case .background:
@@ -44,7 +46,7 @@ struct RootView: View {
   @ViewBuilder private var host: some View {
     if let session = portato.session {
       // A new pairing with the same computer is a new session with the same id.
-      MainView(session: session).id(ObjectIdentifier(session)).transition(.opacity)
+      MainView(session: session, navigator: navigators.of(session.host.id)).id(ObjectIdentifier(session)).transition(.opacity)
     } else {
       PairView(vault: portato.vault, isFirstRun: true) { portato.open($0) }.transition(.opacity)
     }

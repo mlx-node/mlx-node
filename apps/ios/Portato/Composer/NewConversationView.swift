@@ -6,7 +6,6 @@ struct NewConversationView: View {
   let session: HostSession
   let mode: ChatMode
   @Environment(Navigator.self) private var navigator
-  @State private var page = UUID()
   @State private var modelId: String?
   @State private var thinking: ThinkingLevel?
   @State private var problem: String?
@@ -17,14 +16,14 @@ struct NewConversationView: View {
   @State private var isModelOpen = false
   @State private var pick = ModelPick()
   @State private var isModeOpen = false
-  @State private var git: WorkGit?
-  /// The folder that ``git`` is of.
-  @State private var gitFolder: String?
+  @State private var read: (folder: String, git: WorkGit)?
   @State private var failures = 0
 
   private var draft: Draft { navigator.draft(mode == .chat ? "new-chat" : "new-work") }
   private var host: HostState? { session.state }
   private var place: WorkPlace { navigator.place }
+  /// The git state of the picked folder. An answer about another folder can come late.
+  private var git: WorkGit? { read?.folder == place.path ? read?.git : nil }
   private var pickedId: String? { modelId ?? host?.defaultModelId }
   private var model: ChatModel? { host?.model(pickedId) }
 
@@ -95,7 +94,6 @@ struct NewConversationView: View {
       }
     }
     .sensoryFeedback(.error, trigger: failures)
-    .onAppear { navigator.newPage[mode] = page }
     .motion(Motion.smooth, value: place)
     // A picked mode counts for the folder that its confirm named.
     .onChange(of: place) { permission = nil }
@@ -104,10 +102,13 @@ struct NewConversationView: View {
     }
     .task(id: GitPlace(path: place.path, isOnline: session.link.isOnline)) {
       // A new connection keeps the branch on screen, so that Send can see a change.
-      if gitFolder != place.path { (git, gitFolder) = (nil, place.path) }
       guard mode == .work, let path = place.path, session.link.isOnline else { return }
-      if let read = try? await session.git(in: path), !Task.isCancelled { git = read }
+      if let git = try? await session.git(in: path), !Task.isCancelled { take(git, of: path) }
     }
+  }
+
+  private func take(_ git: WorkGit, of folder: String) {
+    if folder == place.path { read = (folder, git) }
   }
 
   private struct GitPlace: Equatable {
@@ -166,7 +167,7 @@ struct NewConversationView: View {
       }
       .padding(.bottom, mode == .work ? 0 : 4)
       if mode == .work {
-        PlaceTray(session: session, place: place, git: git, recent: recent) { git = $0 } choose: { navigator.choose($0) }
+        PlaceTray(session: session, place: place, git: git, recent: recent, changed: take, choose: navigator.choose)
           .padding(.top, -6)
       }
     }
@@ -177,7 +178,7 @@ struct NewConversationView: View {
   }
 
   private func send(_ kind: SendKind) async {
-    let (draft, page) = (draft, page)
+    let (draft, place, beginning) = (draft, place, navigator.beginnings[mode])
     var sent = draft.take()
     switch Slash.read(sent.text, mode: mode, names: nil) {
     case .text, .agent: break
@@ -199,7 +200,7 @@ struct NewConversationView: View {
     if case .repo(let shown) = git, let path = place.path, let now = try? await session.git(in: path),
       case .repo(let repo) = now, repo.head != shown.head
     {
-      if place.path == path { git = now }
+      take(now, of: path)
       draft.giveBack(sent)
       problem = "\(PlainText.oneLine(PlainText.lastPart(path))) is now on \(PlainText.oneLine(repo.head)). Send again to work there."
       failures += 1
@@ -207,13 +208,18 @@ struct NewConversationView: View {
     }
     do throws(RemoteError) {
       let conversation = try await session.create(new)
-      // The person can be on another page by now, also on a second one like this.
-      guard navigator.page(mode) == .new, navigator.newPage[mode] == page else { return }
+      // The person can have begun something else by now, and what is in the box belongs to that.
+      guard navigator.page(mode) == .new, navigator.beginnings[mode] == beginning else { return }
       navigator.draft(conversation.id).giveBack(draft.take())
       navigator.open(.conversation(conversation.id), in: mode)
     } catch {
       draft.giveBack(sent)
-      problem = error.message
+      if navigator.beginnings[mode] == beginning {
+        problem = error.message
+      } else {
+        let lost = place.path.map { "The message for \(PlainText.oneLine(PlainText.lastPart($0)))" } ?? "Your last message"
+        problem = "\(lost) did not go out. It is in the box again. \(error.message)"
+      }
       failures += 1
     }
   }

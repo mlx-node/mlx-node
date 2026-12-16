@@ -7,7 +7,7 @@ struct PlaceTray: View {
   let place: WorkPlace
   let git: WorkGit?
   let recent: [String]
-  let changed: (WorkGit) -> Void
+  let changed: (WorkGit, _ folder: String) -> Void
   let choose: (WorkPlace) -> Void
   @State private var isFolderOpen = false
   @State private var isBranchOpen = false
@@ -45,7 +45,7 @@ struct PlaceTray: View {
     }
     .sheet(isPresented: $isBranchOpen) {
       if let path = place.path, case .repo(let repo) = git {
-        BranchSheet(session: session, folder: path, repo: repo, changed: changed)
+        BranchSheet(session: session, folder: path, repo: repo) { changed($0, path) }
       }
     }
     #if DEBUG

@@ -7,14 +7,9 @@ struct MainView: View {
   @Environment(Portato.self) private var portato
   @Environment(\.horizontalSizeClass) private var width
   @Environment(\.accessibilityReduceMotion) private var reduce
-  @State private var navigator: Navigator
+  @Bindable var navigator: Navigator
   /// How far the sidebar is open while a finger moves it.
   @State private var drag: CGFloat?
-
-  init(session: HostSession) {
-    self.session = session
-    _navigator = State(initialValue: Navigator(host: session.host.id))
-  }
 
   /// With enough room the sidebar stays beside the page.
   private var isWide: Bool { width == .regular }
@@ -179,9 +174,10 @@ private struct SidebarPan: UIGestureRecognizerRepresentable {
       guard isOn, let pan = recognizer as? UIPanGestureRecognizer, let root = pan.view else { return false }
       let speed = pan.velocity(in: root)
       guard abs(speed.x) > abs(speed.y) * 1.5, (speed.x < 0) == isOpen else { return false }
-      // Code and tables that can still move to the left keep the finger.
+      // Code and tables that can still move to the left keep the finger, and so does text with a cursor.
       var view = root.hitTest(pan.location(in: root), with: nil)
       while let now = view, now !== root {
+        if now is any UITextInput, now.isFirstResponder { return false }
         if let scroll = now as? UIScrollView, scroll.contentSize.width > scroll.bounds.width + 1,
           scroll.contentOffset.x > 1
         {

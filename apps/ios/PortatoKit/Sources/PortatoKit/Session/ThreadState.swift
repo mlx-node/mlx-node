@@ -44,7 +44,8 @@ public struct ThreadState: Sendable, Equatable {
       sync(event)
       return true
     }
-    if type == "gone", seq == nil {
+    // Nothing comes after this one. A new stream of a deleted conversation starts with it, at any number.
+    if type == "gone" {
       gone = event.reason.string.flatMap(Gone.init) ?? .unknown
       return true
     }
@@ -89,7 +90,6 @@ public struct ThreadState: Sendable, Equatable {
       apply(ops: event.ops.array)
       runs = event.runs.array.compactMap(WorkflowRun.init)
     case "queue": queue = QueueState(event.queue)
-    case "gone": gone = event.reason.string.flatMap(Gone.init) ?? .unknown
     default: break
     }
     return true
