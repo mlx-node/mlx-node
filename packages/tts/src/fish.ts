@@ -59,6 +59,10 @@ export async function loadFishS2ProBackend(path: string, options: TtsLoadOptions
   return {
     capabilities,
     start(text, options) {
+      if (options.repetitionPenalty !== undefined && options.repetitionPenalty !== 1)
+        throw new RangeError(
+          'Fish S2-Pro does not support repetitionPenalty (uses built-in repetition-aware sampling); omit it or pass 1',
+        );
       const frameMs = (meta.samplesPerFrame * 1000) / capabilities.sampleRate;
       const chunkFrames = Math.max(1, Math.ceil(options.chunkDurationMs / frameMs));
       const bufferChunks = Math.max(1, Math.floor((options.audioBufferSeconds * 1000) / (chunkFrames * frameMs)));

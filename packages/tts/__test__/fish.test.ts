@@ -163,6 +163,22 @@ describe('Fish S2-Pro backend adapter', () => {
     expect(mock.startArgs.length).toBe(before);
   });
 
+  it('rejects non-default repetitionPenalty while accepting 1 or undefined', async () => {
+    const backend = await loadFishS2ProBackend('/fish-model');
+    const model = createTtsModel(backend);
+    const before = mock.startArgs.length;
+
+    expect(() => backend.start('x', options({ repetitionPenalty: 1.2 }))).toThrow(RangeError);
+    await expect(model.synthesize('Hello.', { voice: 'default', repetitionPenalty: 0.8 })).rejects.toThrow(RangeError);
+    expect(mock.startArgs.length).toBe(before);
+
+    await expect(model.synthesize('Hello.', { voice: 'default', repetitionPenalty: 1 })).resolves.toMatchObject({
+      sampleRate: 44100,
+    });
+    expect(mock.startArgs.length).toBe(before + 1);
+    await model.dispose();
+  });
+
   it('preserves InvalidArg reference validation as InvalidReferenceAudioError without relabeling other errors', async () => {
     const backend = await loadFishS2ProBackend('/fish-model');
     const invalid = Object.assign(new Error('Reference audio too long'), { code: 'InvalidArg' });
