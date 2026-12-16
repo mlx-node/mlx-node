@@ -226,6 +226,17 @@ struct ModelSheet: View {
         }
       }
       .card()
+      readyNote(families.map { $0.builds.contains(where: isReady) })
+    }
+  }
+
+  private func isReady(_ model: ChatModel) -> Bool { state?.resident.contains(model.id) == true }
+
+  @ViewBuilder
+  private func readyNote(_ rows: [Bool]) -> some View {
+    if rows.contains(true), rows.contains(false) {
+      Text("A ready model answers right away. The others need time to start.")
+        .font(.ui(.footnote)).foregroundStyle(Theme.secondary)
     }
   }
 
@@ -233,7 +244,7 @@ struct ModelSheet: View {
   private func row(_ family: ModelFamily) -> some View {
     let isPicked = current?.base == family.base
     let only = family.builds.count == 1 ? family.builds.first : nil
-    let isInMemory = family.builds.contains { state?.resident.contains($0.id) == true }
+    let isReady = family.builds.contains(where: isReady)
     return Button {
       if let only { choose(only) } else { path.append(.builds(family.base)) }
     } label: {
@@ -242,7 +253,7 @@ struct ModelSheet: View {
         VStack(alignment: .leading, spacing: 3) {
           Text(PlainText.oneLine(family.base)).font(.ui(.body))
           Text(facts(family, picked: isPicked ? current : nil)).font(.ui(.footnote)).foregroundStyle(Theme.secondary)
-          if isInMemory { StateBadge(text: "In memory", tone: .success) }
+          if isReady { StateBadge(text: "Ready", tone: .success) }
           if let problem = model.problem, family.builds.contains(where: { $0.id == problem.value }) {
             ProblemLine(text: problem.text)
           }
@@ -292,6 +303,7 @@ struct ModelSheet: View {
       }
     }
     .card()
+    readyNote(family.builds.map(isReady))
   }
 
   private func row(_ model: ChatModel) -> some View {
@@ -307,7 +319,7 @@ struct ModelSheet: View {
           )
           .font(.ui(.body))
           Text(facts(model)).font(.ui(.footnote)).foregroundStyle(Theme.secondary)
-          if state?.resident.contains(model.id) == true { StateBadge(text: "In memory", tone: .success) }
+          if isReady(model) { StateBadge(text: "Ready", tone: .success) }
         }
         Spacer(minLength: 0)
         if isPicked { check }
