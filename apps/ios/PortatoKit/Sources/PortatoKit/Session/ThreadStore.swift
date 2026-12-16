@@ -43,8 +43,10 @@ public final class ThreadStore: Identifiable {
   /// Watches whose end did not reach the host. The next `sync` ends them.
   @ObservationIgnored private var lostEnds: [(child: String, window: String)] = []
   @ObservationIgnored private var followers = 0
-  /// It is on screen, or it still has to tell the host something.
-  var isInUse: Bool { followers > 0 || !edits.isEmpty || !openEdits.isEmpty || !lostEnds.isEmpty }
+  /// Ends of edits that are on their way to the host.
+  @ObservationIgnored private var endingEdits = 0
+  /// It is on screen, or the host does not know yet that an edit ended.
+  var isInUse: Bool { followers > 0 || endingEdits > 0 || !openEdits.isEmpty }
   private var base: String { "/api/chat/conversations/\(id)" }
 
   init(id: String, channel: any HostChannel) {
@@ -217,6 +219,8 @@ public final class ThreadStore: Identifiable {
 
   /// Without a link it goes out with the next connection: another client can keep the host's hold alive until then.
   public func endEdit(_ rowId: String) async {
+    endingEdits += 1
+    defer { endingEdits -= 1 }
     edits.remove(rowId)
     do throws(RemoteError) {
       _ = try await channel.call("PATCH", base + "/queue/\(rowId)", ["editing": false])

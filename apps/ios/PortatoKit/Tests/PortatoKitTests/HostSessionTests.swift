@@ -14,6 +14,8 @@ private final class FakeChannel: HostChannel {
   private let sync: JSON?
   private let conversation = Mutex<AsyncStream<JSON>.Continuation?>(nil)
   let isOffline = Mutex(false)
+  /// A call waits while this is true.
+  let isSlow = Mutex(false)
 
   /// `sync` is the first event of each conversation.
   init(_ answers: [String: JSON], sync: JSON? = nil) {
@@ -33,6 +35,7 @@ private final class FakeChannel: HostChannel {
   func stop() async {}
   func wake() async {}
   func call(_ method: String, _ path: String, _ body: JSON?) async throws(RemoteError) -> JSON {
+    while isSlow.withLock({ $0 }) { try? await Task.sleep(for: .milliseconds(1)) }
     if isOffline.withLock({ $0 }) { throw .disconnected }
     sent.withLock { $0.append((path, body)) }
     for (suffix, answer) in answers where path.hasSuffix(suffix) { return answer }
@@ -275,8 +278,10 @@ private final class FakeChannel: HostChannel {
     let session = HostSession(host: Self.host, channel: channel)
     let edited = session.thread("edited")
     try await edited.startEdit("q1")
-    channel.isOffline.withLock { $0 = true }
-    await edited.endEdit("q1")
+    #expect(!edited.isInUse)
+    channel.isSlow.withLock { $0 = true }
+    let ending = Task { await edited.endEdit("q1") }
+    for _ in 0..<2_000 where !edited.isInUse { try await Task.sleep(for: .milliseconds(1)) }
     weak let shown = session.thread("shown")
     let following = Task { [shown] in await shown?.follow() }
     for _ in 0..<2_000 where shown?.state.isLoaded != true { try await Task.sleep(for: .milliseconds(1)) }
@@ -284,6 +289,11 @@ private final class FakeChannel: HostChannel {
     func openOthers() { for id in 0..<HostSession.keptThreads { _ = session.thread("\(id)") } }
     openOthers()
     #expect(session.thread("edited") === edited && session.thread("shown") === shown)
+    channel.isOffline.withLock { $0 = true }
+    channel.isSlow.withLock { $0 = false }
+    await ending.value
+    openOthers()
+    #expect(session.thread("edited") === edited)
 
     following.cancel()
     await following.value
