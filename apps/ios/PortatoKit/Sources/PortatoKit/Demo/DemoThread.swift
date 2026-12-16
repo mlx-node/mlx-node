@@ -82,6 +82,8 @@ struct DemoThread: Sendable {
     }
   }
 
+  var isPlanning: Bool { entries.last { $0.kind.string == "plan-mode" }?.mode.string == "plan" }
+
   var conversation: JSON {
     let at = DemoData.time(updatedAt)
     return [

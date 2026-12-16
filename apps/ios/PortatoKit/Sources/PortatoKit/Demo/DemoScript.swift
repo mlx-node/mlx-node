@@ -63,8 +63,9 @@ enum DemoScript {
           *This is the demo, so the task ends here.*
           """)
       ])
+    let mark: [DemoStep] = plan == thread.isPlanning ? [] : [.entry("plan-mode", ["mode": plan ? "plan" : "default"])]
     let start: [DemoStep] =
-      [.think("I look at the folder first. Then I know what the task needs.")] + (look.map { [.call($0)] } ?? [])
+      mark + [.think("I look at the folder first. Then I know what the task needs.")] + (look.map { [.call($0)] } ?? [])
     let end: [DemoStep] = [
       .call(run),
       .say(
@@ -76,7 +77,7 @@ enum DemoScript {
         """),
     ]
     guard plan else { return start + end }
-    return [.entry("plan-mode", ["mode": "plan"])] + start + [
+    return start + [
       .ask(
         [
           "kind": "plan",

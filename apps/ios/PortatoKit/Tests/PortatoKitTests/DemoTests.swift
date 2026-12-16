@@ -25,6 +25,10 @@ import Testing
     thread.state.entries.compactMap { if case .tool(let call) = $0.body { call } else { nil } }
   }
 
+  private func planMarks(_ thread: ThreadStore) -> [Bool] {
+    thread.state.entries.compactMap { if case .planMode(let isOn) = $0.body { isOn } else { nil } }
+  }
+
   private func ends(_ thread: ThreadStore) async throws {
     try await eventually("the end of the answer") { @MainActor in thread.state.isLoaded && !thread.state.isBusy }
   }
@@ -119,6 +123,16 @@ import Testing
       try #require(names.state.interactions.first), .answers([.init(picks: [0]), .init(picks: [0, 1])]))
     try await ends(names)
     #expect(tools(names).last?.questions.last?.answer == "Camera, Screenshots")
+  }
+
+  @Test func planModeEndsWhenThePersonTurnsItOff() async throws {
+    let thread = try await open("demo-import")
+    try await thread.answer(try #require(thread.state.interactions.first), .plan(approved: false, feedback: nil))
+    try await ends(thread)
+    #expect(planMarks(thread) == [true])
+    try await thread.send("Go on", plan: false)
+    try await eventually("the card") { @MainActor in !thread.state.interactions.isEmpty }
+    #expect(planMarks(thread) == [true, false])
   }
 
   @Test func stopHoldsTheQueue() async throws {
