@@ -3757,7 +3757,9 @@ export class ChatService {
         if (snap !== null) removeBrowserShotSnapshot(this.opts.paths.browserShots, snap);
       }
     }
+    const forked = [...this.lateForkSnapshots.keys()];
     this.lateForkSnapshots.clear();
+    for (const id of forked) await this.opts.gmail?.forgetConversation(id);
     this.hostSinks.clear();
     await this.windowsWrite;
     await this.composerStore.settled();

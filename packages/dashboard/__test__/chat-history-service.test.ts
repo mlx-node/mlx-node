@@ -2322,11 +2322,12 @@ describe('The email drafts of a conversation and its forks', () => {
 
   // Mutation: leave `forking` out of the fork lines → the delete takes the records before the copy is on disk.
   it.each([
-    ['a late copy gets them', false],
-    ['a copy that never comes lets them go', true],
-  ])(
+    ['a late copy gets them', 'lands'],
+    ['a copy that never comes lets them go', 'fails'],
+    ['so does a quit before it came', 'quit'],
+  ] as const)(
     'the original deleted while its fork is still being written: %s',
-    async (_, fails) => {
+    async (_, end) => {
       const gateDir = mkdtempSync(join(tmpdir(), 'mlx-fork-gate-'));
       const go = join(gateDir, 'go');
       const { gmail, files, seedSent } = gmailOver();
@@ -2334,7 +2335,7 @@ describe('The email drafts of a conversation and its forks', () => {
         gmail,
         timings: { forkMs: 300 },
         mutate: (scenario) => {
-          scenario.fork = fails ? { holdOn: go, rpcError: true } : { holdReplyOn: go };
+          scenario.fork = end === 'lands' ? { holdReplyOn: go } : { holdOn: go, rpcError: true };
         },
       });
       try {
@@ -2347,8 +2348,13 @@ describe('The email drafts of a conversation and its forks', () => {
         expect(await refusal(fake.service.fork(id))).toMatchObject({ reason: 'agent-slow' });
         await fake.service.delete(id);
         expect(files()).toEqual([`${id}.json`]);
+        if (end === 'quit') {
+          await fake.service.close();
+          expect(files()).toEqual([]);
+          return;
+        }
         writeFileSync(go, '');
-        if (fails) await until(() => files().length === 0, 8_000);
+        if (end === 'fails') await until(() => files().length === 0, 8_000);
         else {
           const copy = [...fake.reader.scan().sessions.keys()].find((other) => other !== id)!;
           expect(await states(gmail, copy)).toEqual({ call_sent: 'sent' });

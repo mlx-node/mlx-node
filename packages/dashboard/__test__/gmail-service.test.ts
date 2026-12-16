@@ -1147,6 +1147,22 @@ describe('A draft in a conversation and its forks', () => {
     await h.service.close();
   });
 
+  it('a fork whose line an earlier version broke still refuses a draft that has a record anywhere', async () => {
+    const h = await line();
+    await h.service.send('orig', 'call_1', input);
+    // The earlier version deleted `copy` and kept no name of its original.
+    const parents = new Map<string, string | null>([
+      ['orig', null],
+      ['copy2', 'copy'],
+    ]);
+    h.service.attach({ servedChanged: () => {}, stateChanged: () => {}, forks: () => ({ parents, forking: [] }) });
+    expect(await states(h, 'copy2')).toEqual({});
+    expect(await reason(h.service.send('copy2', 'call_1', input))).toBe('already-sent');
+    expect((await h.service.send('copy2', 'call_2', input)).draft.state).toBe('sent');
+    expect(h.google.delivered).toBe(2);
+    await h.service.close();
+  });
+
   it('a records file that does not read sends nothing from any conversation of the line', async () => {
     const root = mkdtempSync(join(tmpdir(), 'mlx-gmail-svc-'));
     mkdirSync(join(root, 'drafts'));

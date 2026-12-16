@@ -271,16 +271,50 @@ describe('the records of a fork line', () => {
     expect(h.files()).toEqual(['a.json']);
   });
 
-  it("moves the records an earlier version wrote to a fork's own file, and a sent one wins", async () => {
+  it("counts the records an earlier version wrote to a fork's own file, and leaves the files as they are", async () => {
     const h = forked({ a: null, b: 'a', c: 'a' });
-    const own = (records: Record<string, GmailDraftRecord>): string => draftsFileText(records);
-    writeFileSync(join(h.dir, 'a.json'), own({ call_1: { state: 'discarded', at: 1 }, call_2: sent(2, 'two') }));
-    writeFileSync(join(h.dir, 'b.json'), own({ call_1: sent(1, 'one'), call_2: { state: 'discarded', at: 9 } }));
-    expect(await h.calls('a')).toEqual({ call_1: 'sent', call_2: 'sent' });
+    const twice = { ...sent(9, 'edited'), to: 'kim@example.com' };
+    const write = (id: string, records: Record<string, GmailDraftRecord>): void =>
+      writeFileSync(join(h.dir, `${id}.json`), draftsFileText(records));
+    const unknown: GmailDraftRecord = { state: 'unknown', account: 'dana@example.com', to: 'a@b.co', at: 4 };
+    write('a', { call_1: { state: 'discarded', at: 1 }, call_2: sent(2, 'two'), call_4: unknown });
+    write('b', { call_1: sent(1, 'one'), call_2: twice, call_4: unknown });
+    const before = h.files().map((name) => readFileSync(join(h.dir, name), 'utf8'));
+    for (const id of ['a', 'b', 'c'])
+      expect(await h.calls(id), id).toEqual({ call_1: 'sent', call_2: 'sent', call_4: 'unknown' });
+    // Sent from both before they shared a file: each shows what went out from it.
+    expect((await h.store.read('a')).drafts.call_2).toEqual(sent(2, 'two'));
+    expect((await h.store.read('b')).drafts.call_2).toEqual(twice);
+    expect(h.files().map((name) => readFileSync(join(h.dir, name), 'utf8'))).toEqual(before);
+
+    await h.store.delete('c', 'call_4');
+    expect(await h.calls('b')).toEqual({ call_1: 'sent', call_2: 'sent' });
+    await h.remove('b');
     expect(h.files()).toEqual(['a.json']);
-    writeFileSync(join(h.dir, 'c.json'), own({ call_3: sent(3, 'three') }));
+    expect(await h.calls('c')).toEqual({ call_1: 'sent', call_2: 'sent' });
+  });
+
+  // Mutation: fold only when the whole line reads → the delete takes the one sent record of the draft.
+  it("a deleted fork hands its own file's records over also while another fork's file does not read", async () => {
+    const h = forked({ a: null, b: 'a', c: 'a' });
+    writeFileSync(join(h.dir, 'b.json'), draftsFileText({ call_1: sent(1, 'one') }));
+    writeFileSync(join(h.dir, 'c.json'), 'not json');
+    await h.remove('b');
+    await expect(h.store.read('a')).rejects.toBeInstanceOf(DraftsUnreadableError);
     await h.remove('c');
-    expect(await h.calls('a')).toEqual({ call_1: 'sent', call_2: 'sent', call_3: 'sent' });
+    expect(await h.calls('a')).toEqual({ call_1: 'sent' });
+  });
+
+  it('finds the record of a call in any file, past a file that does not read and does not name it', async () => {
+    const h = forked({ a: null });
+    expect(await h.store.find('call_1')).toBeNull();
+    writeFileSync(join(h.dir, 'x.json'), 'not json');
+    writeFileSync(join(h.dir, 'y.json'), draftsFileText({ call_1: { state: 'discarded', at: 1 } }));
+    writeFileSync(join(h.dir, 'z.json'), draftsFileText({ call_1: sent(1, 'one') }));
+    expect(await h.store.find('call_1')).toEqual(sent(1, 'one'));
+    expect(await h.store.find('call_2')).toBeNull();
+    writeFileSync(join(h.dir, 'x.json'), '{"v":1,"drafts":{"call_2":');
+    await expect(h.store.find('call_2')).rejects.toBeInstanceOf(DraftsUnreadableError);
   });
 
   it.each(UNREADABLE)('%s: no conversation of the line reads or writes, another one does', async (_, make) => {
