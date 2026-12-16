@@ -834,6 +834,7 @@ mod tests {
     /// - `M=2` (MTP verify grouped streaming `q35x_few_grouped_*_mxfp8`)
     /// - `M=8` (grouped TC-MMA)
     /// - `M=64` (persistent prefill `q35x_prefill_*_mxfp8`, hot + cold tiles)
+    ///
     /// Plus `value_and_grad` fallback verification at `M=1` and `M=4`.
     #[test]
     fn cuda_qwen35_moe_mxfp8_parity() -> Result<()> {
