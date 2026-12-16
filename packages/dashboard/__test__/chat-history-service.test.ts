@@ -35,6 +35,10 @@ import {
   writeBrowserShot,
 } from '../src/chat/browser-shots.js';
 import type { BrowserControl } from '../src/chat/browser/main-wire.js';
+import { draftsFileText } from '../src/chat/gmail-account/drafts.js';
+import { MemoryGmailSecretStore } from '../src/chat/gmail-account/secrets.js';
+import { GmailService } from '../src/chat/gmail-account/service.js';
+import type { GmailDraftRecord } from '../src/chat/gmail-account/types.js';
 import { routeError } from '../src/chat/route-errors.js';
 import type { ConversationEvent, RewindPlan } from '../src/chat/types.js';
 import { applyConversationEvent, type ConversationState } from '../ui/src/lib/chat-store.js';
@@ -2218,4 +2222,143 @@ describe('Browser screenshot sidecar lifecycle', () => {
       rmSync(gateDir, { recursive: true, force: true });
     }
   }, 30_000);
+});
+
+/** Gmail with no account and no client: its records decide before any account is asked for, and nothing is sent. */
+describe('The email drafts of a conversation and its forks', () => {
+  const SENT: GmailDraftRecord = {
+    state: 'sent',
+    account: 'dana@example.com',
+    messageId: 'm1',
+    threadId: 't1',
+    to: 'sam@example.com',
+    at: 1,
+  };
+  const mail = { account: 'dana@example.com', to: 'sam@example.com', subject: 's', body: 'b' };
+
+  function gmailOver(): { gmail: GmailService; dir: string; files: () => string[]; seedSent: (id: string) => void } {
+    const root = mkdtempSync(join(tmpdir(), 'mlx-fork-gmail-'));
+    const dir = join(root, 'drafts');
+    mkdirSync(dir);
+    const gmail = new GmailService({
+      paths: { settings: join(root, 'gmail.json'), brokerDir: join(root, 'gmail'), drafts: dir },
+      client: null,
+      secrets: new MemoryGmailSecretStore(),
+    });
+    return {
+      gmail,
+      dir,
+      files: () => readdirSync(dir).sort(),
+      seedSent: (id) => writeFileSync(join(dir, `${id}.json`), draftsFileText({ call_sent: SENT })),
+    };
+  }
+  const states = async (gmail: GmailService, id: string): Promise<Record<string, string>> =>
+    Object.fromEntries(Object.entries((await gmail.draftsOf(id)).drafts).map(([call, r]) => [call, r.state]));
+
+  it.each(['chat', 'work'] as const)(
+    '%s: the copies and the original share them through every delete, and the last one takes them',
+    async (mode) => {
+      const { gmail, files, seedSent } = gmailOver();
+      const fake = fakeService(mode === 'chat' ? 'chat-basic' : 'work-workflow-run', {
+        gmail,
+        mutate: (scenario) => void (mode === 'work' && (scenario.prompts = [])),
+      });
+      try {
+        const project = join(fake.root, 'home', 'code', 'app');
+        mkdirSync(project, { recursive: true });
+        const { conversation } = await fake.service.create({
+          mode,
+          text: 'one',
+          ...(mode === 'work' ? { cwd: project } : {}),
+        });
+        const id = conversation.id;
+        const w = watch(fake.service, id);
+        await idle(w, 1);
+        w.off();
+        seedSent(id);
+
+        const { id: copy } = await fake.service.fork(id);
+        const { id: copy2 } = await fake.service.fork(copy);
+        expect(await states(gmail, copy2)).toEqual({ call_sent: 'sent' });
+        expect(await refusal(gmail.send(copy2, 'call_sent', mail))).toMatchObject({ reason: 'already-sent' });
+        await gmail.discard(copy2, 'call_gone');
+        expect(await refusal(gmail.send(id, 'call_gone', mail))).toMatchObject({ reason: 'discarded' });
+
+        await fake.service.delete(copy);
+        expect(files()).toEqual([`${copy}.fork.json`, `${id}.json`].sort());
+        expect(await refusal(gmail.send(copy2, 'call_sent', mail))).toMatchObject({ reason: 'already-sent' });
+        await fake.service.delete(id);
+        expect(await states(gmail, copy2)).toEqual({ call_sent: 'sent', call_gone: 'discarded' });
+        await fake.service.delete(copy2);
+        expect(files()).toEqual([]);
+      } finally {
+        await fake.close();
+        await gmail.close();
+      }
+    },
+    30_000,
+  );
+
+  it('a conversation whose fork links cannot be kept is not deleted', async () => {
+    const { gmail, dir, seedSent } = gmailOver();
+    const fake = fakeService('chat-basic', { gmail });
+    try {
+      const { conversation } = await fake.service.create({ mode: 'chat', text: 'one' });
+      const w = watch(fake.service, conversation.id);
+      await idle(w, 1);
+      w.off();
+      seedSent(conversation.id);
+      const { id: copy } = await fake.service.fork(conversation.id);
+      const { id: copy2 } = await fake.service.fork(copy);
+      mkdirSync(join(dir, `${copy}.fork.json`));
+      await expect(fake.service.delete(copy)).rejects.toThrow();
+      expect(fake.reader.scan().sessions.has(copy)).toBe(true);
+      expect(await states(gmail, copy2)).toEqual({ call_sent: 'sent' });
+    } finally {
+      await fake.close();
+      await gmail.close();
+    }
+  }, 30_000);
+
+  // Mutation: leave `forking` out of the fork lines → the delete takes the records before the copy is on disk.
+  it.each([
+    ['a late copy gets them', false],
+    ['a copy that never comes lets them go', true],
+  ])(
+    'the original deleted while its fork is still being written: %s',
+    async (_, fails) => {
+      const gateDir = mkdtempSync(join(tmpdir(), 'mlx-fork-gate-'));
+      const go = join(gateDir, 'go');
+      const { gmail, files, seedSent } = gmailOver();
+      const fake = fakeService('chat-basic', {
+        gmail,
+        timings: { forkMs: 300 },
+        mutate: (scenario) => {
+          scenario.fork = fails ? { holdOn: go, rpcError: true } : { holdReplyOn: go };
+        },
+      });
+      try {
+        const { conversation } = await fake.service.create({ mode: 'chat', text: 'one' });
+        const id = conversation.id;
+        const w = watch(fake.service, id);
+        await idle(w, 1);
+        w.off();
+        seedSent(id);
+        expect(await refusal(fake.service.fork(id))).toMatchObject({ reason: 'agent-slow' });
+        await fake.service.delete(id);
+        expect(files()).toEqual([`${id}.json`]);
+        writeFileSync(go, '');
+        if (fails) await until(() => files().length === 0, 8_000);
+        else {
+          const copy = [...fake.reader.scan().sessions.keys()].find((other) => other !== id)!;
+          expect(await states(gmail, copy)).toEqual({ call_sent: 'sent' });
+        }
+      } finally {
+        await fake.close();
+        await gmail.close();
+        rmSync(gateDir, { recursive: true, force: true });
+      }
+    },
+    30_000,
+  );
 });

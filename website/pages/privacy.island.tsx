@@ -210,8 +210,8 @@ export default function PrivacyPage() {
                 <li>Mail that the model reads becomes part of the conversation, which is stored on your computer.</li>
                 <li>
                   What became of each draft is in <code className={s.code}>~/.mlx-node/chat/gmail-drafts/</code>, one
-                  file per conversation. For a sent draft, this record keeps the account it was sent from, the To and Cc
-                  lines, the subject and the text that was sent.
+                  file for a conversation and its forks. For a sent draft, this record keeps the account it was sent
+                  from, the To and Cc lines, the subject and the text that was sent.
                 </li>
               </ul>
 
@@ -265,7 +265,8 @@ export default function PrivacyPage() {
                 </li>
                 <li>
                   Disconnect does not delete conversations: they keep the mail they show. Deleting a conversation in
-                  Portato deletes it and its draft records from your computer.
+                  Portato deletes it and its draft records from your computer. Forks of a conversation share these
+                  records, so the records go when you delete the last one.
                 </li>
               </ul>
 

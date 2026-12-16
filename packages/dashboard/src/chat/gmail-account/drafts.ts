@@ -1,14 +1,20 @@
 /**
- * `gmail-drafts/<conversation id>.json` (0600): what became of each `gmail_draft` call of a conversation, by tool call
- * id: sent (the account, Gmail's message and thread ids, the time, and To, Cc, Subject and body as they were sent), unknown (Send
+ * `gmail-drafts/<conversation id>.json` (0600): what became of each `gmail_draft` call, by tool call id: sent (the
+ * account, Gmail's message and thread ids, the time, and To, Cc, Subject and body as they were sent), unknown (Send
  * was pressed and the request may have reached Gmail; written before the request goes) or discarded. The model's
- * draft stays in the agent's session file. Removed with the conversation.
+ * draft stays in the agent's session file.
+ *
+ * A fork holds the same calls under the same ids, so a conversation and all its forks share one file: that of the
+ * first conversation of the line, also once that one is deleted. The line is read from the agent's sessions (each
+ * copy names its original). `<conversation id>.fork.json` keeps that name for a deleted fork that has forks of its own.
+ * A file goes with the last conversation that leads to it.
  *
  * A file holds at most {@link FILE_TEXT_BUDGET} bytes: past it, the oldest sent and unknown records give up their Cc,
  * Subject and body (never their state and ids, which keep a draft from being sent again). Only a missing file reads
  * as no records: a file that does not read whole (not a file, past {@link FILE_READ_MAX}, bad JSON, one entry that
- * does not read) is {@link DraftsUnreadableError}, and nothing writes over it. No record is ever dropped to make room: a conversation holds at most
- * {@link DRAFTS_MAX} records, and past that a new one is refused ({@link DraftsFullError}), so its draft is not sent.
+ * does not read) is {@link DraftsUnreadableError}, and nothing writes over it. No record is ever dropped to make room:
+ * a file holds at most {@link DRAFTS_MAX} records, and past that a new one is refused ({@link DraftsFullError}), so its
+ * draft is not sent.
  */
 
 import { chmod, lstat, mkdir, readFile, unlink } from 'node:fs/promises';
@@ -27,7 +33,7 @@ export const DRAFTS_MAX = 500;
 const FIELD_MAX = 2000;
 const BODY_MAX = 100_000;
 
-/** A conversation holds {@link DRAFTS_MAX} records: a record for one more call is not written. */
+/** The file holds {@link DRAFTS_MAX} records: a record for one more call is not written. */
 export class DraftsFullError extends Error {
   constructor() {
     super('too many draft records');
@@ -135,95 +141,243 @@ function missing(error: unknown): boolean {
   return (error as NodeJS.ErrnoException).code === 'ENOENT';
 }
 
-/** One file per conversation; reads, writes and removes of one conversation run in the order they were asked for. */
+/** The fork lines of the stored conversations, as their sessions say them now. */
+export interface ForkLines {
+  /** Every stored conversation: the one it was forked from, or null. */
+  parents: ReadonlyMap<string, string | null>;
+  /** Conversations with a fork that is still being written. */
+  forking: Iterable<string>;
+}
+
+/** A conversation, the one it was forked from, and so on to the first of the line. */
+interface Chain {
+  ids: string[];
+  /** False when a kept fork link did not read: the rest of the line is not known. */
+  whole: boolean;
+}
+
+/** Of two records of one call, the higher one is kept. */
+const STATE_RANK: Readonly<Record<GmailDraftRecord['state'], number>> = {
+  discarded: 0,
+  sending: 1,
+  unknown: 1,
+  sent: 2,
+};
+
+function parseLink(text: string): string {
+  try {
+    const link = JSON.parse(text) as { v?: unknown; forkOf?: unknown } | null;
+    if (link !== null && link.v === 1 && typeof link.forkOf === 'string' && safeId(link.forkOf)) return link.forkOf;
+  } catch {
+    // Refused below.
+  }
+  throw new DraftsUnreadableError();
+}
+
+/** One file per fork line; every read, write and remove runs in the order it was asked for. */
 export class GmailDraftStore {
   readonly dir: string;
-  private readonly chains = new Map<string, Promise<void>>();
+  private readonly forks: () => ForkLines;
+  private chain: Promise<void> = Promise.resolve();
+  /** The chains of the conversations that were deleted in this run: a Send may still end after its delete. */
+  private readonly left = new Map<string, Chain>();
+  /** The ids whose files were removed in this run: no later write makes one again. */
   private readonly removed = new Set<string>();
 
-  constructor(dir: string) {
+  constructor(dir: string, forks: () => ForkLines = () => ({ parents: new Map(), forking: [] })) {
     this.dir = dir;
+    this.forks = forks;
   }
 
-  private path(id: string): string {
+  private path(id: string, kind: '.json' | '.fork.json' = '.json'): string {
     if (!safeId(id)) throw new Error('bad conversation id');
-    return join(this.dir, `${id}.json`);
+    return join(this.dir, `${id}${kind}`);
   }
 
-  private serial<T>(id: string, run: () => Promise<T>): Promise<T> {
-    const next = (this.chains.get(id) ?? Promise.resolve()).then(run, run);
-    const tail = next.then(
+  private serial<T>(run: () => Promise<T>): Promise<T> {
+    const next = this.chain.then(run);
+    this.chain = next.then(
       () => {},
       () => {},
     );
-    this.chains.set(id, tail);
-    void tail.then(() => {
-      if (this.chains.get(id) === tail) this.chains.delete(id);
-    });
     return next;
   }
 
-  async settled(): Promise<void> {
-    await Promise.all(this.chains.values());
+  settled(): Promise<void> {
+    return this.chain;
   }
 
-  /** The records of a conversation; none when it has no file. Rejects with {@link DraftsUnreadableError}. */
-  read(id: string): Promise<Record<string, GmailDraftRecord>> {
-    return this.serial(id, () => this.readNow(id));
+  private lines(): ForkLines {
+    try {
+      return this.forks();
+    } catch {
+      throw new DraftsUnreadableError();
+    }
   }
 
-  private async readNow(id: string): Promise<Record<string, GmailDraftRecord>> {
-    const path = this.path(id);
-    let text: string;
+  /** The text of a file; null when there is none. Rejects with {@link DraftsUnreadableError}. */
+  private async textOf(path: string): Promise<string | null> {
     try {
       const info = await lstat(path);
       if (!info.isFile() || info.size > FILE_READ_MAX) throw new DraftsUnreadableError();
-      text = await readFile(path, 'utf8');
+      return await readFile(path, 'utf8');
     } catch (error) {
-      if (missing(error)) return noRecords();
+      if (missing(error)) return null;
       throw error instanceof DraftsUnreadableError ? error : new DraftsUnreadableError();
     }
-    return parseDraftsFile(text);
+  }
+
+  private async recordsOf(id: string): Promise<Record<string, GmailDraftRecord>> {
+    const text = await this.textOf(this.path(id));
+    return text === null ? noRecords() : parseDraftsFile(text);
+  }
+
+  private async write(path: string, text: string): Promise<void> {
+    await mkdir(this.dir, { recursive: true, mode: 0o700 });
+    await chmod(this.dir, 0o700);
+    await writeFileAtomic(path, text);
+  }
+
+  private async chainOf(id: string, parents: ForkLines['parents']): Promise<Chain> {
+    const ids: string[] = [];
+    let whole = true;
+    for (let at: string | null = id; at !== null && safeId(at) && !ids.includes(at);) {
+      const left = this.left.get(at);
+      if (left !== undefined) return { ids: [...ids, ...left.ids], whole: left.whole };
+      ids.push(at);
+      let parent = parents.get(at);
+      if (parent === undefined) {
+        try {
+          const text = await this.textOf(this.path(at, '.fork.json'));
+          parent = text === null ? null : parseLink(text);
+        } catch {
+          whole = false;
+          parent = null;
+        }
+      }
+      at = parent;
+    }
+    return { ids, whole };
+  }
+
+  /** Every id a stored conversation (but `except`) or a fork still being written leads to. */
+  private async reached(lines: ForkLines, except: string | null = null): Promise<Set<string>> {
+    const ids = new Set<string>();
+    const add = async (tip: string): Promise<void> => {
+      if (!ids.has(tip)) for (const id of (await this.chainOf(tip, lines.parents)).ids) ids.add(id);
+    };
+    for (const tip of lines.parents.keys()) if (tip !== except) await add(tip);
+    for (const tip of lines.forking) await add(tip);
+    return ids;
   }
 
   /**
-   * Writes the record of one call; rejects when the conversation was removed, it holds {@link DRAFTS_MAX} records and
-   * this call has none ({@link DraftsFullError}), the file did not read ({@link DraftsUnreadableError}: it stays as it
+   * The fork line of a conversation: the id its file is named after, every id of the line, and its records. Records
+   * that an earlier version wrote to a fork's own file are moved into the shared one here.
+   */
+  private async open(
+    id: string,
+    lines = this.lines(),
+  ): Promise<{ root: string; line: Set<string>; drafts: Record<string, GmailDraftRecord> }> {
+    const own = await this.chainOf(id, lines.parents);
+    if (!own.whole) throw new DraftsUnreadableError();
+    const root = own.ids.at(-1);
+    if (root === undefined) throw new Error('bad conversation id');
+    const line = new Set(own.ids);
+    for (const [tip, parent] of lines.parents) {
+      if (parent === null || line.has(tip)) continue;
+      const chain = await this.chainOf(tip, lines.parents);
+      if (chain.whole && chain.ids.at(-1) === root) for (const member of chain.ids) line.add(member);
+    }
+    const drafts = await this.recordsOf(root);
+    const moved: string[] = [];
+    for (const member of line) {
+      if (member === root) continue;
+      const records = Object.entries(await this.recordsOf(member));
+      if (records.length > 0) moved.push(member);
+      for (const [call, record] of records) {
+        const held = drafts[call];
+        if (held === undefined || STATE_RANK[record.state] > STATE_RANK[held.state]) drafts[call] = record;
+      }
+    }
+    if (moved.length > 0) {
+      await this.write(this.path(root), draftsFileText(drafts));
+      for (const member of moved) await unlink(this.path(member));
+    }
+    return { root, line, drafts };
+  }
+
+  /**
+   * The records of a conversation's fork line, and the ids of the line; no records when it has no file. Rejects with
+   * {@link DraftsUnreadableError}.
+   */
+  read(id: string): Promise<{ drafts: Record<string, GmailDraftRecord>; line: ReadonlySet<string> }> {
+    return this.serial(() => this.open(id));
+  }
+
+  /**
+   * Writes the record of one call; rejects when the line was removed, its file holds {@link DRAFTS_MAX} records and
+   * this call has none ({@link DraftsFullError}), a file did not read ({@link DraftsUnreadableError}: it stays as it
    * is), or the file could not be written.
    */
   put(id: string, call: string, record: GmailDraftRecord): Promise<void> {
-    return this.serial(id, async () => {
-      if (this.removed.has(id)) throw new Error('conversation deleted');
+    return this.serial(async () => {
       if (!isCallId(call)) throw new Error('bad call id');
-      const drafts = await this.readNow(id);
+      const { root, drafts } = await this.open(id);
+      if (this.removed.has(root)) throw new Error('conversation deleted');
       if (!(call in drafts) && Object.keys(drafts).length >= DRAFTS_MAX) throw new DraftsFullError();
       drafts[call] = record;
-      await mkdir(this.dir, { recursive: true, mode: 0o700 });
-      await chmod(this.dir, 0o700);
-      await writeFileAtomic(this.path(id), draftsFileText(drafts));
+      await this.write(this.path(root), draftsFileText(drafts));
     });
   }
 
-  /** Deletes the record of one call (the draft is open again); rejects when the file did not read or was not written. */
+  /** Deletes the record of one call (the draft is open again); rejects when a file did not read or was not written. */
   delete(id: string, call: string): Promise<void> {
-    return this.serial(id, async () => {
-      if (this.removed.has(id)) return;
-      const drafts = await this.readNow(id);
+    return this.serial(async () => {
+      const { root, drafts } = await this.open(id);
       if (!(call in drafts)) return;
       delete drafts[call];
-      await writeFileAtomic(this.path(id), draftsFileText(drafts));
+      await this.write(this.path(root), draftsFileText(drafts));
     });
   }
 
-  /** Deletes the file whatever it holds; every later write of this conversation is refused for the rest of the run. */
+  /**
+   * Before the session of a conversation is deleted, which takes the name of its original with it: the name is kept
+   * when a fork of it stays. Rejects when it could not be, and the conversation must not be deleted then.
+   */
+  leave(id: string): Promise<void> {
+    return this.serial(async () => {
+      const lines = this.lines();
+      await this.open(id, lines).catch((error: unknown) => {
+        if (!(error instanceof DraftsUnreadableError)) throw error;
+      });
+      const chain = await this.chainOf(id, lines.parents);
+      const parent = lines.parents.get(id) ?? null;
+      if (parent !== null && (await this.reached(lines, id)).has(id))
+        await this.write(this.path(id, '.fork.json'), `${JSON.stringify({ v: 1, forkOf: parent })}\n`);
+      this.left.set(id, chain);
+    });
+  }
+
+  /**
+   * After a conversation is deleted: removes every file it led to, whatever it holds, that no other conversation leads
+   * to. A removed file is not written again for the rest of the run.
+   */
   remove(id: string): Promise<void> {
-    return this.serial(id, async () => {
-      this.removed.add(id);
-      try {
-        await unlink(this.path(id));
-      } catch (error) {
-        if (!missing(error)) throw error;
+    return this.serial(async () => {
+      const lines = this.lines();
+      const reached = await this.reached(lines);
+      let failed: unknown;
+      for (const gone of (await this.chainOf(id, lines.parents)).ids) {
+        if (reached.has(gone)) continue;
+        this.removed.add(gone);
+        for (const path of [this.path(gone), this.path(gone, '.fork.json')]) {
+          await unlink(path).catch((error: unknown) => {
+            if (!missing(error)) failed = error;
+          });
+        }
       }
+      if (failed !== undefined) throw failed;
     });
   }
 }
