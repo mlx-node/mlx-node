@@ -38,6 +38,8 @@ public struct NewConversation: Sendable {
 @MainActor @Observable
 public final class HostSession: Identifiable {
   public nonisolated let id: String
+  /// The session has no computer: ``DemoChannel`` answers.
+  public nonisolated let isDemo: Bool
   /// The vault's entry: the host can change its name and its addresses while the link is open.
   public var host: SavedHost { vault?.hosts.first { $0.id == id } ?? paired }
   public private(set) var link: LinkState = .connecting
@@ -54,8 +56,9 @@ public final class HostSession: Identifiable {
   @ObservationIgnored private let channel: any HostChannel
   @ObservationIgnored private var tasks: [Task<Void, Never>] = []
 
-  public init(host: SavedHost, channel: any HostChannel, vault: HostVault? = nil) {
+  public init(host: SavedHost, channel: any HostChannel, vault: HostVault? = nil, isDemo: Bool = false) {
     id = host.id
+    self.isDemo = isDemo
     paired = host
     self.vault = vault
     self.channel = channel

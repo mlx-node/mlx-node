@@ -10,6 +10,7 @@ PortatoKit (Swift package) apps/ios/PortatoKit
    ├─ Session    HostSession, ThreadStore, the event reducer
    ├─ Model      wire types, read from loose JSON
    ├─ Pairing    Bonjour list, request to pair, codes
+   ├─ Demo       the computer of "Try the demo": no network, no Keychain
    └─ Remote     pinned TLS, HTTP, RPC, relay, Keychain
         │
         │  TLS 1.3, X25519MLKEM768, pinned certificate
@@ -88,7 +89,8 @@ Sidebar (drag right, or the menu button)     Page
 - The start page of Work has the folder and the branch under the message box, as the desktop has. The first folder is
   the one of the newest Work conversation.
 - The rows of the search and of the list are in two lazy stacks. One stack uses a row again for the same conversation
-  and then shows its old text.
+  and then shows its old text. In the list, each section has its own rows for the same reason (`RowID`): a conversation
+  that moves from "Needs you" to its folder would keep its dot.
 
 ## What a person can do with the agent
 
@@ -117,6 +119,38 @@ Sidebar (drag right, or the menu button)     Page
   covered would reach the model.
 - `ThreadState.running`, `schedules` and `goal` (`Model/Background.swift`) follow `activity.ts` and `goal.ts` in
   `packages/dashboard/ui/src/lib`. Change both together.
+
+## The demo
+
+"Try the demo" on the pairing page opens a computer that is not there. It is for Apple's reviewers, who have no paired
+computer, and for a new user who wants to look around. It is in the release build.
+
+```
+PairView ── Try the demo ──► Portato.openDemo ──► HostSession(isDemo) ──► DemoChannel
+    ▲                                                     │                scripted events
+    └────────── Leave (the line on each page, ────────────┘                and answers
+                the computer menu, Settings)
+```
+
+- `DemoChannel` takes the place of `ControlChannel`, so the views, the reducer and the event stream are the real ones.
+- The button is only there while no computer is paired, and the demo is never in `HostVault`. It opens no connection, and
+  it writes nothing to the Keychain or the defaults: its navigator and its model colors stay in memory. The end of the
+  app ends the demo.
+- Each page shows the line "This is a demo. Nothing here is real." with Leave. A view that needs to know reads
+  `@Environment(\.isDemo)`.
+- The answers say that no model read the message. Do not write an answer that looks like a real one to the person's own
+  words.
+- An action that the demo does not have ends in `DemoChannel.refuse`, and the view shows "The demo cannot do this." So a
+  new host route fails there with words until the demo has it.
+
+| File in `PortatoKit/Demo` | What it has                                                                  |
+| ------------------------- | ---------------------------------------------------------------------------- |
+| `DemoThreads.swift`       | The conversations that are there at the start                                |
+| `DemoScript.swift`        | The answers to the person's own messages                                     |
+| `DemoThread.swift`        | One conversation, and the steps that its answer still has to do              |
+| `DemoEngine.swift`        | The readings of the Engine page: the same minute again and again             |
+| `DemoChannel.swift`       | The host's routes and streams on this data                                   |
+| `Debug/`                  | Debug builds only: the fixed screens of `-demo`, which look like a real host |
 
 ## Design
 
@@ -210,6 +244,28 @@ Apple processes a build for some minutes after the upload. Then TestFlight offer
   [API of Apple's list](https://developer.apple.com/documentation/bundleresources/describing-use-of-required-reason-api)
   with no reason there.
 
+#### Outside testers
+
+People without access to App Store Connect need an external group, and Apple's review of the build (Beta App Review; App
+Store Connect calls it TestFlight App Review). The reviewer has no paired computer and sees only the pairing page, so
+**the review notes must point to "Try the demo"**. Someone with the role Admin or App Manager does this in App Store
+Connect, in the TestFlight tab of the app:
+
+1. Click "+" next to External Testing, and give the group a name.
+2. Open Test Information. Enter the description, the feedback email, the contact for the review, and the review notes.
+   Sign-in is not required.
+3. Open the group, click Add Builds, and pick a build that has the demo. Write what to test.
+4. Click Submit Review. The first build of a version gets a full review. A later one of the same version often does not.
+5. After the approval, invite people in the group: Create Public Link, or "+" next to Testers for emails.
+
+Review notes to copy:
+
+> Portato is a client for the Portato desktop app, and it needs a paired computer. To review it without one, tap "Try the
+> demo" at the end of the first page. The demo has conversations, an approval request (Work > Fix the watering reminder)
+> and the Engine page. It uses no account and no network. "Leave" at the top goes back to the pairing page.
+
+The workflow sends builds to the internal group only. Add each build for outside testers to the external group by hand.
+
 ### A host to try it with
 
 `dev:remote-host` puts the real gateway in front of the dashboard's fixture data and its scripted agent. It uses a
@@ -225,7 +281,7 @@ iOS Simulator reaches it at `127.0.0.1`. Useful flags: `--scope inference` (a ph
 
 Some words in a prompt start a scripted scene: `run`, `edit`, `plan`, `question`, `mcp`, `slow`, `long`, `diff`,
 `background`, `agentview`, `twoagents`, `picture`, `leftpad`, `/goal <text>`. `packages/dashboard/scripts/dev-dashboard.ts` lists them all.
-The host has no Gmail, so the email draft has the demo only.
+The host has no Gmail, so only `-demoScreen chat-mail` shows the email draft.
 
 The live tests pair with such a host by themselves:
 
@@ -235,4 +291,6 @@ PORTATO_LIVE=1 swift test --package-path apps/ios/PortatoKit --filter LiveHostTe
 
 `everyAction` there uses each action of the table above, except the email, and reads the host's answer.
 
-The app also has a demo without any host, in debug builds only: start it with the launch argument `-demo`.
+Debug builds also have fixed screens without any host: start the app with `-demo`, and with `-demoScreen <name>` for one
+screen, such as `work-queue` or `pair-codes` (`Portato/Debug/Demo.swift`). They look like a real paired computer. They are
+not the demo that people open with "Try the demo".

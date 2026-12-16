@@ -2,7 +2,8 @@
   import PortatoKit
   import SwiftUI
 
-  /// `-demo` runs the app on scripted data, with no computer. `-demoScreen <name>` opens one screen.
+  /// `-demo` runs the app on fixed data that looks like a paired computer. `-demoScreen <name>` opens one screen.
+  /// The demo that people open with "Try the demo" is in PortatoKit.
   enum Demo {
     static let isOn = ProcessInfo.processInfo.arguments.contains("-demo")
     static let screen: String = {
@@ -16,10 +17,12 @@
       port: 8443, fingerprint: "", identityPublicKeyPem: "", deviceKind: "mac", hasRelay: true, pairedAt: .now)
 
     static func portato() -> Portato {
-      Portato(demo: HostSession(host: host, channel: DemoChannel(screen: screen)))
+      let picture = UIImage(named: "Mascot")?.jpegData(compressionQuality: 0.8) ?? Data()
+      return Portato(demo: .debug(host: host, picture: picture, screen: screen.isEmpty ? "start" : screen))
     }
 
     static func route(_ navigator: Navigator) {
+      guard isOn else { return }
       switch screen {
       case "engine", "engine-stopped": navigator.pick(.engine)
       case let name where name.hasPrefix("chat-"): navigator.go(to: .conversation(name), in: .chat)
@@ -67,7 +70,7 @@
     }
 
     var body: some View {
-      PairStart(vault: vault, hosts: hosts, isDenied: stage == "pair-denied", isFirstRun: true) {
+      PairStart(vault: vault, hosts: hosts, isDenied: stage == "pair-denied", isFirstRun: true, tryDemo: {}) {
         _ in
         value = .reaching(name: "Studio Mac")
         Task {

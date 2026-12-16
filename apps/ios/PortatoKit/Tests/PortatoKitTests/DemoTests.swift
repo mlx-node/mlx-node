@@ -1,0 +1,174 @@
+import Foundation
+import Testing
+
+@testable import PortatoKit
+
+@MainActor @Suite struct DemoTests {
+  private let session = HostSession(
+    host: .demo, channel: DemoChannel(picture: Data("picture".utf8), pace: 0), isDemo: true)
+
+  /// Follows one conversation until it has its first state.
+  private func open(_ id: String) async throws -> ThreadStore {
+    let thread = session.thread(id)
+    Task { await thread.follow() }
+    try await eventually("the conversation \(id)") { @MainActor in thread.state.isLoaded }
+    return thread
+  }
+
+  private func answers(_ thread: ThreadStore) -> [String] {
+    thread.state.entries.compactMap { if case .assistant(let text) = $0.body { text } else { nil } }
+  }
+
+  private func tools(_ thread: ThreadStore) -> [ToolCall] {
+    thread.state.entries.compactMap { if case .tool(let call) = $0.body { call } else { nil } }
+  }
+
+  private func ends(_ thread: ThreadStore) async throws {
+    try await eventually("the end of the answer") { @MainActor in thread.state.isLoaded && !thread.state.isBusy }
+  }
+
+  @Test func leavesNothingOnTheDevice() async throws {
+    let defaults = MemoryDefaults(), secrets = MemorySecretStore()
+    let vault = HostVault(defaults: defaults, secrets: secrets)
+    let portato = Portato(vault: vault, defaults: defaults)
+    let before = defaults.all.mapValues { "\($0)" }
+    portato.openDemo(picture: Data())
+    let demo = try #require(portato.session)
+    #expect(demo.isDemo && vault.hosts.isEmpty)
+    try await eventually("the lists") { @MainActor in demo.conversations(.work) != nil }
+    _ = try await demo.create(NewConversation(place: .chat, text: "Hello"))
+    portato.leaveDemo()
+    #expect(portato.session == nil && vault.hosts.isEmpty)
+    #expect(defaults.all.mapValues { "\($0)" } == before && secrets.read("demo") == nil)
+  }
+
+  @Test func everyConversationOpens() async throws {
+    session.start()
+    try await eventually("the lists and the state") { @MainActor in
+      session.conversations(.chat) != nil && session.conversations(.work) != nil && session.state != nil
+    }
+    let all = ChatMode.allCases.flatMap { session.conversations($0) ?? [] }
+    #expect(all.count == 9 && session.state?.waitingCount(.work) == 3)
+    #expect(session.state?.model(session.state?.defaultModelId) != nil)
+    for item in all {
+      let thread = try await open(item.id)
+      #expect(!thread.state.entries.isEmpty)
+      let unknown = thread.state.entries.contains { if case .unknown = $0.body { true } else { false } }
+      #expect(!unknown && thread.state.isBusy == !thread.state.interactions.isEmpty, "\(item.title)")
+    }
+    let picture = await session.thread("demo-picture").picture(ref: DemoData.pictureRef, block: 0)
+    #expect(picture == Data("picture".utf8))
+  }
+
+  @Test func answersAMessageAndTheNextOne() async throws {
+    let conversation = try await session.create(NewConversation(place: .chat, text: "Hello\nthere"))
+    #expect(conversation.title == "Hello")
+    let thread = try await open(conversation.id)
+    try await ends(thread)
+    #expect(answers(thread).count == 1 && answers(thread)[0].contains("no model read your message"))
+    try await thread.send("Again")
+    try await eventually("the second answer") { @MainActor in !thread.state.isBusy && answers(thread).count == 2 }
+    #expect(answers(thread)[0] != answers(thread)[1])
+  }
+
+  @Test func allowRunsTheCommand() async throws {
+    let thread = try await open("demo-reminder")
+    let card = try #require(thread.state.interactions.first)
+    guard case .permission(let ask) = card.body else { return #expect(Bool(false), "no permission card") }
+    #expect(ask.command?.hasPrefix("rm -rf dist") == true && ask.flags == ["deletes"])
+    try await thread.answer(card, .option("allow-once"))
+    try await eventually("the answer") { @MainActor in !thread.state.isBusy && answers(thread).count == 2 }
+    #expect(tools(thread).last?.status == "completed" && thread.state.lastEnd?.outcome == "completed")
+  }
+
+  @Test func denyStopsAndANoteGoesOn() async throws {
+    let thread = try await open("demo-reminder")
+    try await thread.answer(try #require(thread.state.interactions.first), .option("reject-once"))
+    try await ends(thread)
+    #expect(thread.state.lastEnd?.outcome == "denied" && answers(thread).count == 1)
+
+    try await thread.send("Run the tests")
+    try await eventually("the card") { @MainActor in !thread.state.interactions.isEmpty }
+    try await thread.answer(try #require(thread.state.interactions.first), .deny(note: "Not now"))
+    try await ends(thread)
+    #expect(thread.state.lastEnd?.outcome == "completed")
+    #expect(answers(thread).last?.contains("I read your note") == true)
+  }
+
+  @Test func planAndQuestionsGoOn() async throws {
+    let plan = try await open("demo-import")
+    let first = try #require(plan.state.interactions.first)
+    try await plan.answer(first, .plan(approved: true, feedback: nil))
+    try await eventually("the edit card") { @MainActor in plan.state.interactions.contains { $0.id != first.id } }
+    try await plan.answer(try #require(plan.state.interactions.first), .option("allow-edits-session"))
+    try await ends(plan)
+    #expect(tools(plan).last?.edits.first?.isNew == true)
+
+    let names = try await open("demo-names")
+    try await names.answer(
+      try #require(names.state.interactions.first), .answers([.init(picks: [0]), .init(picks: [0, 1])]))
+    try await ends(names)
+    #expect(tools(names).last?.questions.last?.answer == "Camera, Screenshots")
+  }
+
+  @Test func stopHoldsTheQueue() async throws {
+    let thread = try await open("demo-reminder")
+    try await thread.send("Then this", whenBusy: .queue)
+    try await eventually("the queue") { @MainActor in thread.state.queue.items.count == 1 }
+    try await thread.stop()
+    try await eventually("the hold") { @MainActor in
+      thread.state.queue.held == .stopped && thread.state.lastEnd?.outcome == "cancelled"
+    }
+    #expect(thread.state.interactions.isEmpty)
+    try await thread.releaseQueue()
+    try await eventually("the next card") { @MainActor in !thread.state.interactions.isEmpty }
+    #expect(thread.state.queue.items.isEmpty)
+  }
+
+  @Test func rewindsAndForks() async throws {
+    let thread = try await open("demo-settings")
+    let copy = try await open(try await thread.fork())
+    #expect(copy.state.conversation?.forkOf?.id == "demo-settings" && copy.state.entries.count == thread.state.entries.count)
+    let plan = try await thread.planRewind(to: 0, ts: thread.state.entries[0].ts)
+    #expect(plan.steps == 1 && plan.files.map(\.path) == [DemoData.garden + "/src/settings.ts"])
+    try await thread.rewind(plan, .all)
+    try await eventually("the rewind") { @MainActor in thread.state.rewindEnd?.outcome == "done" }
+    #expect(thread.state.entries.isEmpty && !copy.state.entries.isEmpty)
+  }
+
+  @Test func saysWhatItCannotDo() async throws {
+    let thread = try await open("demo-dinners")
+    for action in [thread.compact, thread.recap] {
+      let error = await #expect(throws: RemoteError.self) { try await action() }
+      #expect(error?.message == DemoChannel.refusal)
+    }
+    let error = await #expect(throws: RemoteError.self) { try await session.setGmail(true, in: .chat) }
+    #expect(error?.message == DemoChannel.refusal)
+  }
+
+  @Test func engineStopsAndStarts() async throws {
+    session.start()
+    Task { await session.watchEngine() }
+    try await eventually("a reading") { @MainActor in session.engine?.status == .running }
+    #expect(session.engine?.models.isEmpty == false)
+    try await session.stopEngine()
+    try await eventually("the stop") { @MainActor in
+      session.engine?.status == .stopped && session.state?.inference == .stopped
+    }
+    await #expect(throws: RemoteError.self) { try await session.create(NewConversation(place: .chat, text: "Hello")) }
+    try await session.startEngine()
+    try await eventually("the start") { @MainActor in session.state?.inference == .ready }
+    _ = try await session.create(NewConversation(place: .chat, text: "Hello"))
+  }
+
+  @Test func engineReadingsMakeOneLine() {
+    let engine = DemoEngine()
+    var history = EngineHistory()
+    let seconds = engine.seconds(from: 0)
+    for second in seconds { history.add(EngineLive(engine.reading(second).snapshot)) }
+    #expect(seconds.count == history.points.count)
+    #expect(history.steps.count == seconds.count - 1, "\(history.steps.map(\.total)) \(seconds)")
+    #expect(history.steps.allSatisfy { $0.total <= 3 && $0.total.rounded() == $0.total })
+    #expect(engine.seconds(from: seconds[seconds.count - 1] + 100).isEmpty)
+  }
+}

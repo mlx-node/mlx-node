@@ -18,6 +18,9 @@ struct RootView: View {
     .tint(Theme.foreground)
     .motion(Motion.smooth, value: portato.session.map(ObjectIdentifier.init))
     .onChange(of: portato.vault.hosts.map(\.id)) { _, hosts in navigators.keep(hosts) }
+    .onChange(of: portato.session?.isDemo == true) { _, isDemo in
+      if !isDemo { navigators.keep(portato.vault.hosts.map(\.id)) }
+    }
     .onChange(of: phase) { _, phase in
       switch phase {
       case .background:
@@ -46,9 +49,14 @@ struct RootView: View {
   @ViewBuilder private var host: some View {
     if let session = portato.session {
       // A new pairing with the same computer is a new session with the same id.
-      MainView(session: session, navigator: navigators.of(session.host.id)).id(ObjectIdentifier(session)).transition(.opacity)
+      MainView(session: session, navigator: navigators.of(session)).id(ObjectIdentifier(session)).transition(.opacity)
+        .environment(\.isDemo, session.isDemo)
     } else {
-      PairView(vault: portato.vault, isFirstRun: true) { portato.open($0) }.transition(.opacity)
+      PairView(vault: portato.vault, isFirstRun: true, tryDemo: openDemo) { portato.open($0) }.transition(.opacity)
     }
+  }
+
+  private func openDemo() {
+    portato.openDemo(picture: UIImage(named: "Mascot")?.jpegData(compressionQuality: 0.8) ?? Data())
   }
 }

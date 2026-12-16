@@ -137,7 +137,9 @@ struct NewConversationView: View {
   }
 
   private var note: String {
-    guard mode == .work else { return "Your own models answer on \(session.host.name)." }
+    guard mode == .work else {
+      return session.isDemo ? "The answers were written in advance." : "Your own models answer on \(session.host.name)."
+    }
     return switch shownMode {
     case .ask: "Commands and edits ask you first."
     case .auto: "Plain commands and edits run. The rest asks you first."
