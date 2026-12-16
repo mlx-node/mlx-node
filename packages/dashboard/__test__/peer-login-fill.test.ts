@@ -6,7 +6,7 @@
  * fill to belong to, so the fill is not answered. A fake MAIN (`peekControl`); a temp folder; no 1Password, no network.
  */
 
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 
@@ -20,7 +20,15 @@ import { BookStore, emptyBook } from '../src/onepassword/book.js';
 import type { PeekRequest, PeekTarget } from '../src/onepassword/peek-types.js';
 import { createRemoteScopedRuntime } from '../src/remote/scope.js';
 import { createDashboardRuntime, type DashboardRuntime } from '../src/runtime.js';
-import { endpointModel, FAKE_AGENT, INFERENCE_TOKEN, readScenario, until, type Json } from './helpers/chat-fake.js';
+import {
+  endpointModel,
+  FAKE_AGENT,
+  INFERENCE_TOKEN,
+  readRecords,
+  readScenario,
+  until,
+  type Json,
+} from './helpers/chat-fake.js';
 import { startFakeEngine, type FakeEngine } from './helpers/fake-engine.js';
 
 const LOGIN_ID = 'pb_00000201';
@@ -138,16 +146,7 @@ async function start(): Promise<{
     },
   });
   const sessions = (): Json[] => {
-    let text = '';
-    try {
-      text = readFileSync(recordTo, 'utf8');
-    } catch {
-      return [];
-    }
-    return text
-      .split('\n')
-      .filter((line) => line !== '')
-      .map((line) => JSON.parse(line) as Json)
+    return readRecords(recordTo)
       .filter((record) => record.kind === 'in' && (record.msg as Json).method === 'session/new')
       .map((record) => record.msg as Json);
   };

@@ -77,6 +77,7 @@ import {
   fakeService,
   INFERENCE_TOKEN,
   noProviders,
+  readRecords,
   readScenario,
   until,
   type Json,
@@ -329,16 +330,7 @@ async function browserFake(options: FakeOptions): Promise<Fake> {
     ...fake,
     host,
     sent: () => {
-      let text = '';
-      try {
-        text = readFileSync(recordTo, 'utf8');
-      } catch {
-        return [];
-      }
-      return text
-        .split('\n')
-        .filter((l) => l !== '')
-        .map((l) => JSON.parse(l) as Json)
+      return readRecords(recordTo)
         .filter((r) => r.kind === 'in')
         .map((r) => r.msg as Json);
     },
@@ -5045,10 +5037,7 @@ describe('backend hardening: idle helpers, ledger F-a/F-b, rewind closeTab, hot 
       tempRoots: [],
     });
     const sentMsgs = (): Json[] =>
-      readFileSync(recordTo, 'utf8')
-        .split('\n')
-        .filter((l) => l !== '')
-        .map((l) => JSON.parse(l) as Json)
+      readRecords(recordTo)
         .filter((r) => r.kind === 'in')
         .map((r) => r.msg as Json);
     const inits = (): number => sentMsgs().filter((m) => m.method === 'initialize').length;
@@ -5163,10 +5152,7 @@ describe('backend hardening: idle helpers, ledger F-a/F-b, rewind closeTab, hot 
       tempRoots: [],
     });
     const sentMsgs = (): Json[] =>
-      readFileSync(recordTo, 'utf8')
-        .split('\n')
-        .filter((l) => l !== '')
-        .map((l) => JSON.parse(l) as Json)
+      readRecords(recordTo)
         .filter((r) => r.kind === 'in')
         .map((r) => r.msg as Json);
     const inits = (): number => sentMsgs().filter((m) => m.method === 'initialize').length;
@@ -5599,10 +5585,7 @@ describe('backend hardening: idle helpers, ledger F-a/F-b, rewind closeTab, hot 
       tempRoots: [],
     });
     const sentMsgs = (): Json[] =>
-      readFileSync(recordTo, 'utf8')
-        .split('\n')
-        .filter((l) => l !== '')
-        .map((l) => JSON.parse(l) as Json)
+      readRecords(recordTo)
         .filter((r) => r.kind === 'in')
         .map((r) => r.msg as Json);
     const inits = (): number => sentMsgs().filter((m) => m.method === 'initialize').length;
