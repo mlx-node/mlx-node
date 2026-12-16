@@ -402,10 +402,17 @@ R"(
                 (raw_ld[i] > cl || (raw_ld[i] == cl && j <= ci));
           }
         } else {
-          // k > 256: exact 8-pass 4-bit radix search on positive raw_p within top_k.
-          uint pkeys[N_READS];
+          // k > 256: exact 8-pass 4-bit radix search ordered by raw logit key
+          // while accumulating positive raw_p mass within top_k.
+          uint lkeys[N_READS];
           for (int i = 0; i < N_READS; i++) {
-            pkeys[i] = (in_topk[i] && raw_p[i] > 0.0f) ? as_type<uint>(raw_p[i]) : 0u;
+            if (in_topk[i] && raw_p[i] > 0.0f) {
+              const float v_norm = (raw_ld[i] == 0.0f) ? 0.0f : raw_ld[i];
+              const uint bits = as_type<uint>(v_norm);
+              lkeys[i] = (bits & 0x80000000u) ? ~bits : (bits | 0x80000000u);
+            } else {
+              lkeys[i] = 0u;
+            }
           }
           uint prefix = 0u;
           uint mask = 0u;
@@ -414,8 +421,8 @@ R"(
             for (int b = 0; b < 16; b++) {
               float bsum = 0.0f;
               for (int i = 0; i < N_READS; i++) {
-                if (in_topk[i] && raw_p[i] > 0.0f && (pkeys[i] & mask) == prefix &&
-                    int((pkeys[i] >> shift) & 0xfu) == b) {
+                if (in_topk[i] && raw_p[i] > 0.0f && (lkeys[i] & mask) == prefix &&
+                    int((lkeys[i] >> shift) & 0xfu) == b) {
                   bsum += raw_p[i];
                 }
               }
@@ -459,10 +466,9 @@ R"(
             total_above = pick_above[0];
           }
 
-          const float tau = as_type<float>(prefix);
           uint eq_cnt = 0u;
           for (int i = 0; i < N_READS; i++) {
-            if (in_topk[i] && raw_p[i] == tau) {
+            if (in_topk[i] && raw_p[i] > 0.0f && lkeys[i] == prefix) {
               eq_cnt++;
             }
           }
@@ -482,10 +488,10 @@ R"(
             const uint j = uint(first + i);
             if (!in_topk[i]) {
               kept[i] = false;
-            } else if (raw_p[i] > tau) {
+            } else if (raw_p[i] > 0.0f && lkeys[i] > prefix) {
               kept[i] = true;
-            } else if (raw_p[i] == tau) {
-              const float c = total_above + float(eq_pos + 1u) * tau;
+            } else if (raw_p[i] > 0.0f && lkeys[i] == prefix) {
+              const float c = total_above + float(eq_pos + 1u) * raw_p[i];
               kept[i] = (j == top1_idx) || (c <= cur_top_p);
               eq_pos++;
             } else {
