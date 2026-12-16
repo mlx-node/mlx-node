@@ -19,5 +19,8 @@ pub use decode_chain::{
     SessionReset, SessionResetPolicy, TURN_TOKEN_ORDER, TurnStateMachine, TwoChunkAggregator,
     VOICE_TOKENS, class_background, is_background_token, is_event_token, is_voice_token,
 };
-pub use model::{FishAtdChunkOutput, FishAtdInner, FishAtdSessionConfig, FishAtdSessionState};
+pub use model::{FishAtdChunkOutput, FishAtdSessionConfig};
+#[cfg(feature = "test-hooks")]
+#[doc(hidden)]
+pub use model::{FishAtdInner, FishAtdSessionState};
 pub use runtime::{FishAtdChunkResult, FishAtdModel, FishAtdSession, FishAtdSessionOptions};

@@ -283,19 +283,52 @@ fn read_dense_embedding_rows_from_safetensors(
     Ok(Some(arr))
 }
 
-/// Loaded Realtime1-Mini-ATD model (audio encoder + Qwen3.5 hybrid LM + 8-token head).
-pub struct FishAtdInner {
-    pub config: FishAtdConfig,
-    pub audio_encoder: FishCausalAudioEncoder,
-    pub lm: Qwen35Inner,
-    /// Precomputed `[hidden_size, 8]` projection matrix for the 8 turn tokens.
-    pub turn_rows_t: MxArray,
-    /// Pre-extracted `[K, hidden_size]` compact embedding table containing only the <=14
-    /// discrete token IDs ATD ever embeds (replacing the 1.29 GB full vocab table).
-    token_embeds: MxArray,
-    /// Maps vocabulary token ID -> row index in `token_embeds`.
-    token_embed_index: HashMap<i32, i32>,
+mod inner_vis {
+    use super::*;
+
+    /// Loaded Realtime1-Mini-ATD model (audio encoder + Qwen3.5 hybrid LM + 8-token head).
+    pub struct FishAtdInner {
+        pub config: FishAtdConfig,
+        pub audio_encoder: FishCausalAudioEncoder,
+        pub lm: Qwen35Inner,
+        /// Precomputed `[hidden_size, 8]` projection matrix for the 8 turn tokens.
+        pub turn_rows_t: MxArray,
+        /// Pre-extracted `[K, hidden_size]` compact embedding table containing only the <=14
+        /// discrete token IDs ATD ever embeds (replacing the 1.29 GB full vocab table).
+        pub(super) token_embeds: MxArray,
+        /// Maps vocabulary token ID -> row index in `token_embeds`.
+        pub(super) token_embed_index: HashMap<i32, i32>,
+    }
+
+    /// Per-session streaming state mirroring `AtdStreamingEngine` in `streaming_engine.py`.
+    pub struct FishAtdSessionState {
+        pub(super) mel: StreamingLogMel,
+        pub(super) caches: Vec<Qwen3_5LayerCache>,
+        pub(super) next_token: i32,
+        pub(super) engine_chunk: usize,
+        pub(super) ctx_chunk: usize,
+        pub(super) ctx_start_chunk: usize,
+        pub(super) session_chunk: usize,
+        pub(super) n_no_onset: usize,
+        pub(super) preroll_fed: usize,
+        pub(super) preroll_head_done: bool,
+        pub(super) preroll_tail_done: bool,
+        pub(super) preroll_chunks: usize,
+        pub(super) auto_reset: bool,
+        pub(super) initial_state: String,
+        pub(super) hard_reset_chunks: usize,
+        pub preroll_tokens: Vec<String>,
+        pub(super) aggregator: TwoChunkAggregator,
+        pub(super) state_machine: TurnStateMachine,
+        pub(super) reset_policy: SessionResetPolicy,
+    }
 }
+
+#[cfg(not(feature = "test-hooks"))]
+pub(crate) use inner_vis::{FishAtdInner, FishAtdSessionState};
+#[cfg(feature = "test-hooks")]
+#[doc(hidden)]
+pub use inner_vis::{FishAtdInner, FishAtdSessionState};
 
 impl FishAtdInner {
     /// Load a `fish_atd` checkpoint directory (raw BF16 HF or quantized MLX conversion).
@@ -846,31 +879,9 @@ pub struct FishAtdChunkOutput {
     pub step_ms: f64,
 }
 
-/// Per-session streaming state mirroring `AtdStreamingEngine` in `streaming_engine.py`.
-pub struct FishAtdSessionState {
-    mel: StreamingLogMel,
-    caches: Vec<Qwen3_5LayerCache>,
-    next_token: i32,
-    engine_chunk: usize,
-    ctx_chunk: usize,
-    ctx_start_chunk: usize,
-    session_chunk: usize,
-    n_no_onset: usize,
-    preroll_fed: usize,
-    preroll_head_done: bool,
-    preroll_tail_done: bool,
-    preroll_chunks: usize,
-    auto_reset: bool,
-    initial_state: String,
-    hard_reset_chunks: usize,
-    pub preroll_tokens: Vec<String>,
-    aggregator: TwoChunkAggregator,
-    state_machine: TurnStateMachine,
-    reset_policy: SessionResetPolicy,
-}
-
 impl FishAtdSessionState {
     /// Create a fresh session with default settings from `config`.
+    #[cfg(any(test, feature = "test-hooks"))]
     pub fn new(config: &FishAtdConfig) -> Result<Self> {
         Self::new_with_config(config, FishAtdSessionConfig::from_model_config(config))
     }
@@ -1087,6 +1098,7 @@ impl FishAtdSessionState {
     }
 
     /// Run engine chunk `preroll_chunks - 1` combining remaining digital zeros + caller's first 240 samples.
+    #[cfg(any(test, feature = "test-hooks"))]
     pub fn run_preroll_tail(
         &mut self,
         model: &mut FishAtdInner,

@@ -14962,7 +14962,7 @@ async fn fish_atd_recipe_sanitizes_quantizes_copies_mel_calibration_and_loads() 
         "mel_calibration.json must be copied to converted fish_atd directory"
     );
 
-    let out_tensors = load_safetensors_lazy(&output.join("model.safetensors")).unwrap();
+    let out_tensors = load_safetensors_lazy(output.join("model.safetensors")).unwrap();
     assert!(
         !out_tensors
             .keys()
@@ -15534,7 +15534,7 @@ async fn fish_omni_recipe_rejects_drama3_sanitizes_mixed_experts_and_loads() {
     .await
     .expect("FishOmni convert_model (--q-recipe unsloth --q-mxfp) should succeed");
 
-    let unsloth_tensors = load_safetensors_lazy(&out_unsloth.join("model.safetensors")).unwrap();
+    let unsloth_tensors = load_safetensors_lazy(out_unsloth.join("model.safetensors")).unwrap();
     assert!(
         !unsloth_tensors
             .keys()

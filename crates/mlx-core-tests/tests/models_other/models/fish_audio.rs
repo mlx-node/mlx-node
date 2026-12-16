@@ -973,8 +973,8 @@ fn test_causal_audio_encoder_uses_interleaved_traditional_rope() {
             stem[t][3] + attn_out[3],
         ];
         let post = ln(h);
-        for c in 0..4 {
-            expected.push(gelu(post[c]) as f32);
+        for val in post {
+            expected.push(gelu(val) as f32);
         }
     }
 

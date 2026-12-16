@@ -660,13 +660,37 @@ mod inner_vis {
         #[cfg(any(test, feature = "test-hooks"))]
         pub(super) audio_encode_count: usize,
     }
+    /// Per-turn flat autoregressive decode stepper for `FishOmniInner`.
+    pub struct FishOmniDecode<'a> {
+        pub(super) lm: &'a mut Qwen35Inner,
+    }
+
+    /// Per-turn flat inline MTP speculative decode stepper for `FishOmniInner`.
+    ///
+    /// Drives the engine's `run_mtp_turn` loop directly against `lm.caches`
+    /// (`Qwen3_5LayerCache::Linear` + `Qwen3_5LayerCache::FullAttention`) and
+    /// `lm.mtp` (`Qwen3_5MTPModule`), using `snapshot_flat_dflash2` and
+    /// `replay_flat_dflash2_snapshot_to` for exact rollback on both rejection
+    /// and mid-cycle stops.
+    pub struct FishOmniFlatMtpStepper<'a> {
+        pub(super) lm: &'a mut Qwen35Inner,
+        pub(super) mtp_caches: Vec<Qwen3_5LayerCache>,
+        pub(super) snap: Option<Result<Qwen35FlatSnapshot>>,
+        pub(super) tape: Vec<Option<GdnLayerTape>>,
+        pub(super) last_cycle_steps: usize,
+        pub(super) recurrent_frontier: Option<u64>,
+        pub(super) recurrent_snapshot_base: Option<u64>,
+        pub(super) replay_err: Option<Error>,
+        pub(super) embedding: Embedding,
+        pub(super) config: Qwen3_5Config,
+    }
 }
 
 #[cfg(not(feature = "test-hooks"))]
-pub(crate) use inner_vis::FishOmniInner;
+pub(crate) use inner_vis::{FishOmniDecode, FishOmniFlatMtpStepper, FishOmniInner};
 #[cfg(feature = "test-hooks")]
 #[doc(hidden)]
-pub use inner_vis::FishOmniInner;
+pub use inner_vis::{FishOmniDecode, FishOmniFlatMtpStepper, FishOmniInner};
 
 impl FishOmniInner {
     /// Construct a `FishOmniInner` from pre-built components (used by persistence and synthetic tests).
@@ -1424,11 +1448,6 @@ impl FishOmniInner {
     }
 }
 
-/// Per-turn flat autoregressive decode stepper for `FishOmniInner`.
-pub struct FishOmniDecode<'a> {
-    lm: &'a mut Qwen35Inner,
-}
-
 impl DecodeStep for FishOmniDecode<'_> {
     fn forward(&mut self, input_ids: &MxArray) -> Result<(MxArray, bool)> {
         let embeds = self.lm.embedding.forward(input_ids)?;
@@ -1455,26 +1474,6 @@ impl DecodeStep for FishOmniDecode<'_> {
     fn profiler_relabel(&self) -> Option<&'static str> {
         Some("fish_omni_flat")
     }
-}
-
-/// Per-turn flat inline MTP speculative decode stepper for `FishOmniInner`.
-///
-/// Drives the engine's `run_mtp_turn` loop directly against `lm.caches`
-/// (`Qwen3_5LayerCache::Linear` + `Qwen3_5LayerCache::FullAttention`) and
-/// `lm.mtp` (`Qwen3_5MTPModule`), using `snapshot_flat_dflash2` and
-/// `replay_flat_dflash2_snapshot_to` for exact rollback on both rejection
-/// and mid-cycle stops.
-pub struct FishOmniFlatMtpStepper<'a> {
-    lm: &'a mut Qwen35Inner,
-    mtp_caches: Vec<Qwen3_5LayerCache>,
-    snap: Option<Result<Qwen35FlatSnapshot>>,
-    tape: Vec<Option<GdnLayerTape>>,
-    last_cycle_steps: usize,
-    recurrent_frontier: Option<u64>,
-    recurrent_snapshot_base: Option<u64>,
-    replay_err: Option<Error>,
-    embedding: Embedding,
-    config: Qwen3_5Config,
 }
 
 impl FishOmniFlatMtpStepper<'_> {
