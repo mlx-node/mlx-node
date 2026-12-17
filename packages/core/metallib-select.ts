@@ -293,7 +293,7 @@ export const KQUANT_NAX_KERNEL_MARKERS = [
 
 /**
  * Kernel names present in every healthy mlx.metallib from the vendored MLX
- * pin (91b1276ea). `sdpa_blocked_scale_copy` and `seq_gated_delta` are absent
+ * pin (d6e2c1c68). `sdpa_blocked_scale_copy` and `seq_gated_delta` are absent
  * from 053e43fe, `sdpa_split_reduce` (upstream #4723) is absent from 76276123a,
  * and `gemv_wide_float32_nv2_kl16`, `sdpa_vjp_reduce_add_float_float16_t`, and
  * the `_hgs_0` `affine_qmv_wide` symbol are absent from the previous pin
@@ -311,7 +311,7 @@ export const BASE_KERNEL_MARKERS = [
 ] as const;
 
 /**
- * NAX gen-17 kernel names of the current MLX pin (91b1276ea). Their absence
+ * NAX gen-17 kernel names of the current MLX pin (d6e2c1c68). Their absence
  * means a stale or NAX-less metallib was selected; `steel_attention_dsplit` is
  * absent from 053e43fe, `steel_gemm_thin_nax` (upstream #4654) from e091d6784,
  * `affine_qmv_nax` (upstream #4781) / `affine_qmm_t_int_nax` (upstream #4802)
