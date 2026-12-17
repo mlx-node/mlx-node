@@ -16,7 +16,8 @@
  *
  * HOME is a folder of the dev home, so nothing here reads or writes `~/.mlx-node` or `~/.mlx-agent`. Secrets are plain
  * files there, never the Keychain. The scripted agent knows the prompt words that
- * `packages/dashboard/scripts/dev-dashboard.ts` lists, such as "run", "write", "question" and "plan".
+ * `packages/dashboard/scripts/dev-dashboard.ts` lists, such as "run", "write", "question" and "plan". The Images page is
+ * played too: `MLX_DEV_IMAGES` picks its start (`packages/dashboard/scripts/dev/fake-images.ts`).
  */
 
 import { randomBytes, randomUUID } from 'node:crypto';
@@ -243,6 +244,7 @@ async function main(): Promise<void> {
   const args = parseArgs(process.argv.slice(2));
   openHome(args);
 
+  const { withFakeImages } = await import('../../dashboard/scripts/dev/fake-images.js');
   const { createRemoteScopedRuntime } = await import('../../dashboard/src/remote/scope.js');
   const { serveRuntimeOverPort } = await import('../../dashboard/src/rpc/host.js');
   const { createRemoteGateway } = await import('../src/remote/gateway.js');
@@ -256,6 +258,7 @@ async function main(): Promise<void> {
   const say = (line: string): void => void process.stdout.write(`${line}\n`);
   const fixture = await startFixtureRuntime(join(args.home, 'fixture'));
   const { runtime } = fixture;
+  const played = withFakeImages({ ...runtime, call: (call, signal) => runtime.callPeer(call, signal) });
   const identity = await loadOrCreateHostIdentity(join(args.home, 'remote'), args.name);
   const store = await openRemoteStore({ dir: join(args.home, 'remote'), secretBox: createPlainSecretBox() });
 
@@ -282,7 +285,7 @@ async function main(): Promise<void> {
         : { kind: 'not-sent' },
     openControlPort: async () => {
       const [near, far] = createPairedRpcPorts();
-      serveRuntimeOverPort(createRemoteScopedRuntime(runtime), far);
+      serveRuntimeOverPort(createRemoteScopedRuntime({ ...played, callPeer: played.call }), far);
       return near;
     },
     getEngineLive: async () => {

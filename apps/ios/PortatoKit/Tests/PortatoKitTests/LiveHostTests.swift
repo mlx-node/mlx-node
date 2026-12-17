@@ -627,6 +627,56 @@
       try FileManager.default.removeItem(at: home)
     }
 
+    /// The Images page over the real gateway, with the dashboard's fake picture engine behind it.
+    @Test(.timeLimit(.minutes(2))) func pictures() async throws {
+      let host = try DevHost(home: home, "--port", "18563", "--auto-approve")
+      _ = try await host.line("ready")
+      let flow = flow()
+      flow.request(address: "127.0.0.1", port: 18563)
+      let session = try await open(try await pair(flow, with: host)), images = session.images
+      try await link(session, "online") { $0 == .online(.direct) }
+      let watch = Task { await images.watch() }
+      let state = try await wait("the gallery") { await MainActor.run { images.state } }
+      say("\(state.images.count) pictures, ready: \(state.create.isReady) \(state.edit.isReady), \(state.parts.count) parts")
+      #expect(state.isEngineRunning && state.create.isReady && !state.images.isEmpty && !state.parts.isEmpty)
+      let small = await images.picture(state.images[0].id), full = await images.picture(state.images[0].id, isFull: true)
+      #expect(small != nil && full != nil)
+
+      let light = CGContext(
+        data: nil, width: 640, height: 480, bitsPerComponent: 8, bytesPerRow: 0, space: CGColorSpaceCreateDeviceRGB(),
+        bitmapInfo: CGImageAlphaInfo.noneSkipLast.rawValue)
+      let given = try #require(light?.makeImage().flatMap { PreparedImage.encode($0, quality: 0.8) })
+      images.draft.pictures = [.given(try await PreparedImage.prepare(given))]
+      images.draft.text = "Put a lighthouse on it"
+      await images.send()
+      let first = try #require(images.openId)
+      images.draft.text = "Now at night"
+      await images.send()
+      #expect(images.held.count == 1 && images.notice == nil)
+      _ = try await wait("a step with its picture") { await MainActor.run { images.openJob?.preview } }
+      say("drawing: \(images.openJob.map { "\($0.step) of \($0.totalSteps)" } ?? "-")")
+      // The run goes on while the app is in the background.
+      await session.pause()
+      try await Task.sleep(for: .seconds(1))
+      await session.resume()
+      let second = try await wait("the held change") { await MainActor.run { images.openId == first ? nil : images.openId } }
+      _ = try await wait("its picture", seconds: 60) { await MainActor.run { images.openRecord?.id == second ? true : nil } }
+      let family = try #require(images.openFamilyId)
+      #expect(images.state?.versions(family).map(\.kind) == [.given, .edit, .edit])
+
+      await images.vary(try #require(images.openRecord))
+      let job = try await wait("the variation") { await MainActor.run { images.openJob } }
+      await images.stop(job)
+      _ = try await wait("the stop") { await MainActor.run { images.openId == second ? true : nil } }
+      #expect(images.notice == .stopped(step: job.step, hasWords: false) && images.draft.isEmpty)
+      try await images.delete(ImageFamily(id: family, versions: images.state?.versions(family) ?? []))
+      _ = try await wait("the gallery") { await MainActor.run { images.openId == nil ? true : nil } }
+      watch.cancel()
+      await session.stop()
+      try await host.stop()
+      try FileManager.default.removeItem(at: home)
+    }
+
     @Test(.timeLimit(.minutes(1))) func denyAndCancel() async throws {
       let host = try DevHost(home: home, "--port", "18573")
       _ = try await host.line("ready")

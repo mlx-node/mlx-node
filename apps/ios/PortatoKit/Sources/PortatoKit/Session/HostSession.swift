@@ -48,6 +48,7 @@ public final class HostSession: Identifiable {
   public private(set) var engine: EngineLive?
   public private(set) var engineHistory = EngineHistory()
   public private(set) var listError: RemoteError?
+  public let images: ImagesStore
 
   private var lists: [ChatMode: [Conversation]] = [:]
   /// The last opened one is at the end.
@@ -59,12 +60,17 @@ public final class HostSession: Identifiable {
   @ObservationIgnored private let channel: any HostChannel
   @ObservationIgnored private var tasks: [Task<Void, Never>] = []
 
-  public init(host: SavedHost, channel: any HostChannel, vault: HostVault? = nil, isDemo: Bool = false) {
+  public init(
+    host: SavedHost, channel: any HostChannel, vault: HostVault? = nil, images: ImagesStore = ImagesStore(),
+    isDemo: Bool = false
+  ) {
     id = host.id
+    self.images = images
     self.isDemo = isDemo
     paired = host
     self.vault = vault
     self.channel = channel
+    images.connect(channel)
   }
 
   /// Whether this session was opened with the pairing of `host`. A new pairing has a new token.
@@ -84,6 +90,7 @@ public final class HostSession: Identifiable {
           self.link = state
           guard state.isOnline, !wasOnline else { continue }
           for thread in self.threads { Task { await thread.releaseEdits() } }
+          self.images.refresh()
           await self.refreshLists()
         }
       })
@@ -110,8 +117,9 @@ public final class HostSession: Identifiable {
   private func receive(host event: JSON) async {
     switch event.type.string {
     case "state":
-      let next = HostState(event.state)
+      let next = HostState(event.state), engine = state?.inference
       if next != state { state = next }
+      if let engine, engine != next.inference { images.refresh() }
     case "conversations-changed": await refreshLists()
     default: break
     }

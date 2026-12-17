@@ -39,6 +39,18 @@
         thread.steps = [.think(thought), .say(answer)]
         return thread
       }
+      if id.hasPrefix("chat-code") {
+        thread.title = "Save the watering times"
+        thread.entries = [entry("user", 60, ["text": "How do I save the watering times? Show the code."])]
+        if id == "chat-code" {
+          thread.entries.append(entry("assistant", 50, end: 30, ["text": .string(code)]))
+          thread.entries.append(entry("turn-end", 30, ["stopReason": "end_turn"]))
+        } else {
+          thread.turn = turn()
+          thread.steps = [.say(code)]
+        }
+        return thread
+      }
       thread.title = "Compare three small cameras"
       let text = id == "chat-photo" ? "What plant is this?" : "Compare three small cameras for a hiking trip."
       var user: [String: JSON] = ["text": .string(text)]
@@ -73,6 +85,67 @@
 
       The answer should be short. The loop first, then the number, then when it is a good choice.
       """
+
+    static let code = #"""
+      Keep the times in one file. First the script:
+
+      ```python
+      from dataclasses import dataclass
+      import json
+
+      @dataclass
+      class Plant:
+          """One plant and its next watering."""
+          name: str
+          days: int = 3
+
+      def save(plants: list[Plant], path="plants.json"):
+          # One line for each plant.
+          with open(path, "w") as file:
+              for plant in plants:
+                  file.write(f"{plant.name}: every {plant.days} days\n")
+          return len(plants) > 0
+      ```
+
+      Then the page that shows them:
+
+      ```tsx
+      export function Plants({ items }: { items: Plant[] }) {
+        const [open, setOpen] = useState<string | null>(null);
+        return (
+          <ul className="plants">
+            {items.map((plant) => (
+              <li key={plant.name} onClick={() => setOpen(plant.name)}>
+                {plant.name} needs water every {plant.days} days
+              </li>
+            ))}
+          </ul>
+        );
+      }
+      ```
+
+      Run it:
+
+      ```bash
+      # every morning at seven
+      export PLANTS="$HOME/plants.json"
+      python3 water.py --file "$PLANTS" | tee -a water.log
+      ```
+
+      ```json
+      { "name": "Basil", "days": 2, "inside": true, "pot": null }
+      ```
+
+      ```diff
+      @@ -8,1 +8,1 @@
+      -    days: int = 3
+      +    days: int = 2
+      ```
+
+      ```mermaid
+      graph TD; Plant --> Water
+      ```
+      """#
 
     static let markdown = """
       ## Short answer

@@ -1,0 +1,143 @@
+import PortatoKit
+import SwiftUI
+
+/// The shape, the size, the speed and the rest of the next picture. They stay for the ones after it.
+struct ImageOptions: View {
+  let session: HostSession
+  @Environment(\.dismiss) private var dismiss
+
+  private var images: ImagesStore { session.images }
+  private var isEdit: Bool { images.task == .edit }
+
+  var body: some View {
+    @Bindable var images = images
+    NavigationStack {
+      ScrollView {
+        VStack(alignment: .leading, spacing: 24) {
+          group("Shape") {
+            LazyVGrid(columns: Array(repeating: GridItem(.flexible(), spacing: 8), count: 4), spacing: 8) {
+              if isEdit {
+                cell("Same", ratio: nil, isPicked: images.choices.editShape == nil) { images.choices.editShape = nil }
+              }
+              ForEach(ImageShape.all) { shape in
+                cell(
+                  shape.id, ratio: shape.ratio.ratio,
+                  isPicked: (isEdit ? images.choices.editShape : images.choices.shape) == shape
+                ) {
+                  if isEdit { images.choices.editShape = shape } else { images.choices.shape = shape }
+                }
+              }
+            }
+          }
+          let size = images.choices.size(images.task)
+          if let size {
+            group("Size") {
+              Picker("Size", selection: $images.choices.isLarge) {
+                Text("Standard").tag(false)
+                Text("Large").tag(true)
+              }
+              .pickerStyle(.segmented)
+              note("\(ImageWords.size(size)) px")
+            }
+          }
+          group("Speed") {
+            Picker("Speed", selection: $images.choices.speed) {
+              ForEach(ImageSpeed.allCases, id: \.self) { Text($0.name).tag($0) }
+            }
+            .pickerStyle(.segmented)
+            note(speedNote)
+          }
+          if images.choices.speed == .fine {
+            group("Leave out") {
+              TextField(
+                "", text: $images.choices.leaveOut,
+                prompt: Text("blurry text, extra fingers").foregroundStyle(Theme.tertiary), axis: .vertical
+              )
+              .lineLimit(1...3)
+              .font(.ui(.subheadline))
+              .padding(12)
+              .card(radius: Theme.controlRadius)
+              .accessibilityLabel("Leave out")
+              note("Words for things that you do not want to see.")
+            }
+            .transition(.opacity)
+          }
+          if let seed = images.choices.seed ?? images.openRecord?.seed {
+            group("Seed") {
+              VStack(spacing: 0) {
+                ChoiceRow(title: "New each time", isPicked: images.choices.seed == nil) { images.choices.seed = nil }
+                Divider().overlay(Theme.border)
+                ChoiceRow(
+                  title: "Keep \(String(seed))", detail: "The same words make the same picture.",
+                  isPicked: images.choices.seed != nil
+                ) { images.choices.seed = seed }
+              }
+              .card(radius: Theme.panelRadius)
+            }
+          }
+        }
+        .padding(20)
+        .motion(Motion.smooth, value: images.choices)
+      }
+      .scrollDismissesKeyboard(.interactively)
+      .background(Theme.surface)
+      .navigationTitle("Options")
+      .navigationBarTitleDisplayMode(.inline)
+      .toolbar {
+        ToolbarItem(placement: .topBarTrailing) { Button("Close", systemImage: "xmark") { dismiss() } }
+      }
+    }
+    .foregroundStyle(Theme.foreground)
+    .presentationDetents([.medium, .large])
+    .presentationDragIndicator(.visible)
+    .sensoryFeedback(.selection, trigger: images.choices.shape)
+    .sensoryFeedback(.selection, trigger: images.choices.editShape)
+    .sensoryFeedback(.selection, trigger: images.choices.seed)
+  }
+
+  private var speedNote: String {
+    let choices = images.choices, steps = images.task.steps(choices.speed)
+    let what = choices.speed == .fast ? "Good for most pictures." : "For small text and detail."
+    let time = images.estimateMs.map { " About \(ImageWords.time(ms: $0)) on \(session.host.name)." } ?? ""
+    return "\(steps) steps. \(what)\(time)"
+  }
+
+  private func note(_ text: String) -> some View {
+    Text(text).font(.ui(.footnote)).foregroundStyle(Theme.secondary).monospacedDigit()
+  }
+
+  private func group(_ title: String, @ViewBuilder _ content: () -> some View) -> some View {
+    VStack(alignment: .leading, spacing: 8) {
+      GroupLabel(title: title)
+      content()
+    }
+  }
+
+  private func cell(_ name: String, ratio: Double?, isPicked: Bool, pick: @escaping () -> Void) -> some View {
+    Button(action: pick) {
+      VStack(spacing: 6) {
+        Group {
+          if let ratio {
+            RoundedRectangle(cornerRadius: 3, style: .continuous).strokeBorder(lineWidth: 1.5)
+              .aspectRatio(ratio, contentMode: .fit)
+          } else {
+            Image(systemName: "photo").font(.ui(.body))
+          }
+        }
+        .frame(width: 24, height: 24)
+        Text(name).font(.ui(.caption, .medium)).monospacedDigit()
+      }
+      .foregroundStyle(isPicked ? Theme.foreground : Theme.secondary)
+      .frame(maxWidth: .infinity, minHeight: 64)
+      .background(isPicked ? Theme.picked : .clear, in: .rect(cornerRadius: Theme.controlRadius, style: .continuous))
+      .overlay {
+        RoundedRectangle(cornerRadius: Theme.controlRadius, style: .continuous)
+          .strokeBorder(isPicked ? Theme.foreground : Theme.border, lineWidth: 1)
+      }
+      .contentShape(.rect)
+    }
+    .buttonStyle(.row)
+    .accessibilityLabel(ratio == nil ? "Same shape as the picture" : "Shape \(name)")
+    .accessibilityAddTraits(isPicked ? .isSelected : [])
+  }
+}

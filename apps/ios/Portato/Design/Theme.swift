@@ -1,6 +1,8 @@
+import PortatoKit
 import SwiftUI
 
-/// The desktop app's colors and corners (`components/arc/foundation.css` and `styles/tokens.css` in the dashboard).
+/// The desktop app's colors and corners (`components/arc/foundation.css`, `styles/tokens.css` and, for code,
+/// `lib/code-theme.ts` in the dashboard).
 /// Change both together. Views take every color from here.
 nonisolated enum Theme {
   static let background = dynamic(0xFFFFFF, 0x141414)
@@ -23,6 +25,28 @@ nonisolated enum Theme {
   static let danger = dynamic(0xBB2C54, 0xF0738F)
   static let info = dynamic(0x136D9E, 0x7CC4F0)
   static let violet = dynamic(0x6850B9, 0xAA9DF4)
+
+  /// The color of a piece of code on ``muted``, or nil for the color of the text around it.
+  static func code(_ role: CodeRole) -> Color? {
+    switch role {
+    case .plain: nil
+    case .comment: codeComment
+    case .keyword: violet
+    case .string: codeString
+    case .number: codeNumber
+    case .function: info
+    case .type: codeType
+    case .regexp: codeRegexp
+    case .mark: secondary
+    case .added: success
+    case .removed: danger
+    }
+  }
+  private static let codeComment = dynamic(0x6C6C6C, 0x929292)
+  private static let codeString = dynamic(0x027650, 0x55D69F)
+  private static let codeNumber = dynamic(0x985602, 0xF2BD68)
+  private static let codeType = dynamic(0x007176, 0x52D0D4)
+  private static let codeRegexp = dynamic(0x943FA2, 0xDD8FE9)
 
   /// The categorical colors, in their fixed order.
   static let series = [

@@ -102,10 +102,12 @@ public enum StreamTopic: Sendable, Equatable {
   case conversation(String)
   /// `runtime` events, about one per second.
   case live
+  /// The picture runs. The first event has everything. Only for a host that answered `/api/images/state`.
+  case images
 }
 
 /// The link to one paired host. It reconnects by itself, and it opens each stream again after a reconnect.
-public protocol HostChannel: Sendable {
+public protocol HostChannel: AnyObject, Sendable {
   /// The current state first, then each change.
   func states() async -> AsyncStream<LinkState>
   func start() async

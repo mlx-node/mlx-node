@@ -8,6 +8,8 @@ public final class Portato {
   public private(set) var session: HostSession?
 
   @ObservationIgnored private let defaults: UserDefaults
+  /// By host, so that a change of computer loses no words and no run.
+  @ObservationIgnored private var images: [String: ImagesStore] = [:]
   private static let openKey = "openHost"
 
   public init(vault: HostVault = HostVault(), defaults: UserDefaults = .standard) {
@@ -32,7 +34,9 @@ public final class Portato {
     close()
     guard let channel = vault.channel(for: host) else { return }
     defaults.set(host.id, forKey: Self.openKey)
-    let session = HostSession(host: host, channel: channel, vault: vault)
+    let images = images[host.id] ?? ImagesStore()
+    self.images[host.id] = images
+    let session = HostSession(host: host, channel: channel, vault: vault, images: images)
     self.session = session
     session.start()
   }
@@ -55,6 +59,7 @@ public final class Portato {
     // Made first: it needs the token that the vault drops.
     let client = vault.client(for: host)
     vault.forget(host.id)
+    images[host.id] = nil
     Task { await client.unpair() }
     if session == nil, let next = vault.hosts.first { open(next) }
   }

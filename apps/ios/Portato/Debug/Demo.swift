@@ -21,10 +21,13 @@
       return Portato(demo: .debug(host: host, picture: picture, screen: screen.isEmpty ? "start" : screen))
     }
 
-    static func route(_ navigator: Navigator) {
+    static func route(_ navigator: Navigator, _ session: HostSession) {
       guard isOn else { return }
       switch screen {
       case "engine", "engine-stopped": navigator.pick(.engine)
+      case let name where name.hasPrefix("images"):
+        navigator.pick(.images)
+        if name == "images-picture" { session.images.open("demo-picture-1") }
       case let name where name.hasPrefix("chat-"): navigator.go(to: .conversation(name), in: .chat)
       case "work", "new-work", "folder", "folder-browser", "sidebar-work": navigator.go(to: .new, in: .work)
       case let name where name.hasPrefix("work-"): navigator.go(to: .conversation(name), in: .work)

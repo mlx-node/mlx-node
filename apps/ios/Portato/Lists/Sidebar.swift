@@ -1,7 +1,7 @@
 import PortatoKit
 import SwiftUI
 
-/// Chat, Work and Engine, the conversations of the picked mode, and the way to a new one.
+/// Chat, Work, Images and Engine, the conversations of the picked mode, and the way to a new one.
 struct Sidebar: View {
   let session: HostSession
   @Environment(Navigator.self) private var navigator
@@ -64,6 +64,7 @@ struct Sidebar: View {
     VStack(spacing: 4) {
       area(.mode(.chat), "Chat", "bubble.left", count: session.waitingCount(.chat))
       area(.mode(.work), "Work", "hammer", count: session.waitingCount(.work))
+      area(.images, "Images", "photo.on.rectangle", count: 0, isLive: isDrawing)
       area(.engine, "Engine", "cpu", count: 0)
     }
     .frame(maxWidth: 270)
@@ -71,11 +72,16 @@ struct Sidebar: View {
     .sensoryFeedback(.selection, trigger: navigator.area)
   }
 
-  private func area(_ area: Navigator.Area, _ title: String, _ icon: String, count: Int) -> some View {
+  private var isDrawing: Bool { session.link.isOnline && session.images.state?.jobs.isEmpty == false }
+
+  private func area(
+    _ area: Navigator.Area, _ title: String, _ icon: String, count: Int, isLive: Bool = false
+  ) -> some View {
     let isPicked = navigator.area == area
     return Button {
       // The list of the other mode comes in the open sidebar. A second tap goes to the page.
-      if isPicked || area == .engine { navigator.isSidebarOpen = false }
+      if isPicked || area == .engine || area == .images { navigator.isSidebarOpen = false }
+      if isPicked, area == .images { session.images.open(nil) }
       navigator.pick(area)
     } label: {
       HStack(spacing: 14) {
@@ -87,6 +93,9 @@ struct Sidebar: View {
             .padding(.horizontal, 6).frame(minWidth: 20, minHeight: 20)
             .background(Theme.warning, in: .capsule)
             .accessibilityLabel("\(count) \(count == 1 ? "needs" : "need") you")
+        }
+        if isLive {
+          Circle().fill(Theme.info).frame(width: 8, height: 8).pulse(true).accessibilityLabel("Drawing")
         }
       }
       .padding(.horizontal, 14)
