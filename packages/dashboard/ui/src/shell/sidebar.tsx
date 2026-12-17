@@ -8,6 +8,7 @@ import { motionX } from '../components/arc-x/motion/motion';
 import { useStaticMotion } from '../components/arc-x/motion/use-static-motion';
 import { Tooltip } from '../components/arc/tooltip/tooltip';
 import { CHAT, fill } from '../lib/chat-strings';
+import { IMAGES } from '../lib/images/strings';
 import { chatEntryPath, useChatHost } from '../pages/chat/use-chat-host';
 import { type AppRoute, NAV_ROUTES, NAV_SECTIONS } from './routes';
 import styles from './sidebar.module.css';
@@ -38,6 +39,10 @@ function badgeFor(route: AppRoute, status: ShellStatus): Badge | null {
       const label = fill(CHAT.badgeRunning, { n: running });
       return { node: <LiveDot tone="success" pulse size={6} label={label} />, text: label, tone: 'success' };
     }
+  }
+  if (route.id === 'images' && status.image !== undefined && status.image !== null) {
+    const label = IMAGES.run.badge;
+    return { node: <LiveDot tone="success" pulse size={6} label={label} />, text: label, tone: 'success' };
   }
   if (route.id === 'models' && status.runningDownloads !== null && status.runningDownloads > 0) {
     const count = status.runningDownloads;

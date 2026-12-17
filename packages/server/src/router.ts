@@ -24,6 +24,7 @@ import {
 import type { PublicModelEntry } from './handler.js';
 import { toMinimalHealth, type ServerHealth } from './health.js';
 import type { IdleSweeper } from './idle-sweeper.js';
+import type { ImageService } from './image-service.js';
 import type { ModelWorkCoordinator } from './model-work-coordinator.js';
 import {
   PERF_METRICS_MAX_BODY_BYTES,
@@ -189,6 +190,7 @@ export interface RouteExtras {
   authenticated?: boolean;
   audio?: AudioService;
   rerank?: RerankService;
+  images?: ImageService;
   /** Thinking budget of a Messages thinking request that sets none. */
   thinkingTokenBudget?: number;
   /** The cycle guard of a Messages request. */
@@ -236,7 +238,10 @@ export async function routeRequest(
       !(
         registry.audio.get(name) ||
         registry.rerank.get(name) ||
-        listModels?.().some((e) => e.id === name && (e.modality === 'audio' || e.task === 'rerank'))
+        registry.images.resident?.name === name ||
+        listModels?.().some(
+          (e) => e.id === name && (e.modality === 'audio' || e.modality === 'image' || e.task === 'rerank'),
+        )
       )
     )
       return false;
@@ -276,6 +281,11 @@ export async function routeRequest(
 
   if (path === '/v1/rerank' && extras?.rerank) {
     await extras.rerank.handle(req, res);
+    return;
+  }
+
+  if (path.startsWith('/v1/images/') && extras?.images) {
+    await extras.images.handle(req, res, path);
     return;
   }
 

@@ -205,6 +205,7 @@ async function startFixtureRuntime(home: string) {
     chat: { ...harnessChatOptions(home, providers.baseUrls, engine.url), tempRoots: harnessTempRoot(home) },
     systemOneHistoryPath: join(home, 'desktop', 'systemone-history.json'),
     whatsNew: { path: join(home, 'desktop', 'whats-new.json'), earlierData: false },
+    imagesDir: join(home, 'images'),
     exportDir: join(home, 'Downloads'),
     moveToTrash: async (path) => {
       const into = join(home, '.dev-trash', randomUUID());

@@ -18,6 +18,7 @@ import { createRpcClient, type RpcClient, type RpcClientOptions } from '../../..
 import type { RpcPort } from '../../../src/rpc/port.js';
 import type { ChatHostEvent, ConversationEvent } from './chat-types';
 import { bumpConnectionGeneration, markTransportDown } from './connection';
+import type { ImagesEvent } from './images/types';
 import { cacheEpoch, clearCache } from './json-cache';
 import type { LiveEvent, SystemOneJobSnapshot } from './types';
 
@@ -257,6 +258,14 @@ export function subscribeConversation(id: string, onEvent: (event: ConversationE
     onEvent(event as ConversationEvent),
   );
   return { close: unsubscribe };
+}
+
+/**
+ * Watch the Images page's runs and pictures; the current ones come at once. Same lifetime rule as
+ * {@link subscribeChatHost}.
+ */
+export function subscribeImages(listener: (event: ImagesEvent) => void): () => void {
+  return requireClient().subscribeImages(listener);
 }
 
 function isTerminalSystemOneStatus(status: SystemOneJobSnapshot['status']): boolean {

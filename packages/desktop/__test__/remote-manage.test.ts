@@ -1,5 +1,6 @@
 /** The list of `/remote/manage/*` calls and the copies of their answers that may leave a host. */
 
+import { catalogPartTargets } from '@mlx-node/agent/catalog';
 import type { ApiResponse, RemoteHostApiRequest } from '@mlx-node/dashboard';
 import { describe, expect, it } from 'vite-plus/test';
 
@@ -13,6 +14,7 @@ import {
   manageRuntimeCall,
   mayHoldPath,
   parseManageRequest,
+  PICTURE_PART_FOLDERS,
   projectManageReply,
 } from '../src/remote/manage.js';
 import { ENGINE_START_WAIT_MS, HOST_API_TIMEOUT_MS } from '../src/remote/manager.js';
@@ -125,6 +127,23 @@ describe('the list of calls', () => {
     for (const request of ALLOWED) {
       if ('body' in request) continue;
       expect(parseManageRequest(request.method, request.path, {}), request.path).toBeNull();
+    }
+  });
+
+  it('leaves the files of the picture models to the device itself', () => {
+    const slugs = catalogPartTargets('darwin').map((target) => target.slug);
+    expect([...PICTURE_PART_FOLDERS].sort()).toEqual([...slugs].sort());
+    const job = { id: JOB, repo: 'org/repo', kind: 'install', state: 'running', receivedBytes: 1, totalBytes: 2 };
+    for (const slug of slugs) {
+      expect(parseManageRequest('POST', 'downloads', { slug }), slug).toBeNull();
+      expect(hostControlTimeoutMs({ method: 'POST', path: '/api/downloads', body: { slug } }), slug).toBeNull();
+      const jobs = [
+        { ...job, slug },
+        { ...job, slug: 'qwen3.8-27b' },
+      ];
+      expect(projectManageReply({ method: 'GET', path: 'downloads' }, { jobs })).toEqual({
+        jobs: [{ ...job, slug: 'qwen3.8-27b' }],
+      });
     }
   });
 

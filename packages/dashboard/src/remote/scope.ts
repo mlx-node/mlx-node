@@ -17,6 +17,11 @@ import type { ApiCall, DashboardRuntime } from '../runtime.js';
 /** The host runtime a peer reaches: its peer entry marks each call as a peer's (`ApiRequest.peer`). */
 export type PeerRuntime = RpcRuntime & Pick<DashboardRuntime, 'callPeer'>;
 
+/** `:id/reveal` and `reveal-folder` under `/api/images`: both open Finder on the host. */
+function isImageReveal(rest: readonly string[]): boolean {
+  return (rest.length === 1 && rest[0] === 'reveal-folder') || (rest.length === 2 && rest[1] === 'reveal');
+}
+
 export function createRemoteScopedRuntime(runtime: PeerRuntime): RpcRuntime {
   const scoped: RpcRuntime = {
     async call(apiCall: ApiCall, signal?: AbortSignal): Promise<ApiResponse> {
@@ -47,6 +52,9 @@ export function createRemoteScopedRuntime(runtime: PeerRuntime): RpcRuntime {
       // Reveal in Finder operates on the host desktop and is unavailable remotely.
       if (segments.length === 3 && segments[0] === 'api' && segments[1] === 'app' && segments[2] === 'reveal') {
         return failure('E_UNAVAILABLE', 'Reveal in Finder is not available from a remote session.', NO_REVEAL);
+      }
+      if (segments[0] === 'api' && segments[1] === 'images' && isImageReveal(segments.slice(2))) {
+        return failure('E_UNAVAILABLE', 'Show in Finder is not available from a remote session.', NO_REVEAL);
       }
 
       // Gmail OAuth sign-in actions require interactive browser sign-in on the host Mac.
@@ -108,6 +116,10 @@ export function createRemoteScopedRuntime(runtime: PeerRuntime): RpcRuntime {
   if (runtime.watchSystemOne !== undefined) {
     const watchSystemOne = runtime.watchSystemOne.bind(runtime);
     scoped.watchSystemOne = (jobId, listener) => watchSystemOne(jobId, listener);
+  }
+  if (runtime.watchImages !== undefined) {
+    const watchImages = runtime.watchImages.bind(runtime);
+    scoped.watchImages = (listener) => watchImages(listener);
   }
 
   return scoped;

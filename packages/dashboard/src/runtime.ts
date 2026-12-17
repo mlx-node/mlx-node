@@ -71,6 +71,8 @@ import { exportHostInput, exportKeys } from './export/host.js';
 import { checkModel, ModelChecks } from './export/model-check.js';
 import { hostNames, type ScrubSystem } from './export/scrub.js';
 import { GithubService, type GithubDeps } from './github/service.js';
+import { ImagesService } from './images/service.js';
+import type { ImagesEvent } from './images/types.js';
 import { createLiveWatcher, type LiveEvent, type LiveWatcher, type RuntimeLive } from './live.js';
 import { defaultModelsDir } from './models.js';
 import { AccountStore } from './onepassword/accounts.js';
@@ -252,7 +254,9 @@ export interface DashboardRuntimeOptions {
   chat?: ChatRuntimeOptions;
   /** System One history file override (tests / dev harness). Default `~/.mlx-node/desktop/systemone-history.json`. */
   systemOneHistoryPath?: string;
-  /** How a cleanup moves an old entry to the Trash. Default `/usr/bin/trash`; tests and the dev harness pass a fake. */
+  /** The Images page's pictures folder (tests / dev harness). Default `~/.mlx-node/images`. */
+  imagesDir?: string;
+  /** How a cleanup and the Images page move an entry to the Trash. Default `/usr/bin/trash`; tests and the dev harness pass a fake. */
   moveToTrash?: (path: string) => Promise<void>;
   /** Host GPU capability probe for `GET /api/host` (tests / dev harness). Default: out-of-process probe on non-darwin hosts. */
   probeHostGpu?: () => Promise<CatalogGpuInfo | undefined>;
@@ -272,7 +276,7 @@ export interface DashboardRuntimeOptions {
   exportDir?: string;
   /** Tests: this computer's names as Export for debug replaces them. Default: the real ones, with the Work home. */
   exportNames?: Partial<ScrubSystem>;
-  /** Shows a saved export in Finder, through MAIN. Without it `POST /api/app/reveal` answers 503 and the page hides the button. */
+  /** Shows a saved export or picture in Finder, through MAIN. Without it the reveal routes answer 503 and the export sheet hides the button. */
   revealControl?: (path: string) => void;
   /**
    * Gmail's sign-in, through MAIN: open the Google page in the system browser, and bring the window to the front when
@@ -364,6 +368,8 @@ export interface DashboardRuntime {
   watchChat(scope: ChatScope, send: (event: ChatHostEvent | ConversationEvent) => void): () => void;
   /** Subscribe to a System One job's status/result updates. Returns the unsubscribe. */
   watchSystemOne(jobId: string, listener: (event: SystemOneJobSnapshot) => void): () => void;
+  /** Subscribe to the Images page's runs and pictures, what is there now first. Returns the unsubscribe. */
+  watchImages(listener: (event: ImagesEvent) => void): () => void;
   /**
    * Keep MAIN's app update state: answered by `GET /api/app/update` and pushed to every live watch. False, and nothing
    * kept, when `state` is not a valid state.
@@ -842,6 +848,13 @@ export function createDashboardRuntime(opts: DashboardRuntimeOptions = {}): Dash
     live: localReadLive,
     historyPath: opts.systemOneHistoryPath ?? systemOneHistoryPath(),
   });
+  const images = new ImagesService({
+    modelsDir,
+    readEndpoint,
+    remoteEngine: isRemoteEngineActive,
+    ...(opts.imagesDir === undefined ? {} : { dir: opts.imagesDir }),
+    ...(opts.moveToTrash === undefined ? {} : { moveToTrash: opts.moveToTrash }),
+  });
   const hostGpuAbort = new AbortController();
   let hostGpuPromise: Promise<CatalogGpuInfo | undefined> | undefined;
   const hostGpu = (): Promise<CatalogGpuInfo | undefined> => {
@@ -907,6 +920,7 @@ export function createDashboardRuntime(opts: DashboardRuntimeOptions = {}): Dash
     providers,
     gmail,
     systemone,
+    images,
     github,
     onePassword,
     passwordBook,
@@ -1010,6 +1024,7 @@ export function createDashboardRuntime(opts: DashboardRuntimeOptions = {}): Dash
         codingAgents.close(),
         chat.close(),
         systemone.close(),
+        images.close(),
         userSkills.dispose(),
       ]);
       // After the agents: the token file, the browser socket and the sign-in socket go with the app, and no provider step
@@ -1224,6 +1239,9 @@ export function createDashboardRuntime(opts: DashboardRuntimeOptions = {}): Dash
     },
     watchSystemOne(jobId: string, listener: (event: SystemOneJobSnapshot) => void): () => void {
       return systemone.watch(jobId, listener);
+    },
+    watchImages(listener: (event: ImagesEvent) => void): () => void {
+      return images.watch(listener);
     },
     busyConversations(): string[] {
       return chat.busyConversations();

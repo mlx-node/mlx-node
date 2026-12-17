@@ -22,7 +22,7 @@ export const HOST_KINDS: readonly HostKind[] = ['serve', 'launch', 'desktop', 'e
 
 export type RuntimeHealth = 'ok' | 'loading' | 'degraded' | 'error';
 export type HostFormFactor = 'laptop' | 'desktop';
-export type RuntimeCapability = 'chat' | 'audio' | 'rerank' | 'decision';
+export type RuntimeCapability = 'chat' | 'audio' | 'rerank' | 'decision' | 'image';
 export type ThermalState = 'nominal' | 'fair' | 'serious' | 'critical';
 export const THERMAL_STATES: readonly ThermalState[] = ['nominal', 'fair', 'serious', 'critical'];
 

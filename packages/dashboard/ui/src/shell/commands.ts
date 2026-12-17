@@ -3,6 +3,8 @@ import {
   Box,
   CodeXml,
   Download,
+  Image,
+  ImagePlus,
   type LucideIcon,
   MessageCircle,
   MessageCirclePlus,
@@ -11,6 +13,7 @@ import {
   Moon,
   PaletteIcon,
   PanelLeft,
+  Pencil,
   Radio,
   RefreshCw,
   RotateCcw,
@@ -28,6 +31,9 @@ import { chatTitle } from '../lib/chat-turns';
 import type { ChatHostState, ConversationRow } from '../lib/chat-types';
 import { FONTS } from '../lib/fonts-strings';
 import { formatBytes, formatRelativeTime } from '../lib/format';
+import { familiesOf } from '../lib/images/families';
+import { IMAGES } from '../lib/images/strings';
+import type { ImageRecord } from '../lib/images/types';
 import { INTEGRATIONS } from '../lib/integrations-strings';
 import { LICENSES } from '../lib/licenses-strings';
 import { tildePath } from '../lib/paths';
@@ -36,6 +42,7 @@ import { SETTINGS } from '../lib/settings-strings';
 import type { LocalModel, SessionRow } from '../lib/types';
 import { WHATS_NEW } from '../lib/whats-new-strings';
 import { pinOpenWorkFolder } from '../pages/chat/drafts';
+import { composerRequestCell } from '../pages/images/draft';
 import type { ThemePreference } from '../theme/theme';
 import { NAV_ROUTES } from './routes';
 
@@ -198,6 +205,28 @@ export function globalCommands(deps: GlobalCommandDeps): AppCommand[] {
       },
     },
     {
+      id: 'act:new-picture',
+      label: IMAGES.palette.newPicture,
+      group: 'Actions',
+      keywords: ['image', 'draw', 'generate', 'make'],
+      icon: glyph(ImagePlus),
+      run: () => {
+        composerRequestCell.set('focus');
+        deps.navigate('/images');
+      },
+    },
+    {
+      id: 'act:change-picture',
+      label: IMAGES.palette.changePicture,
+      group: 'Actions',
+      keywords: ['image', 'edit', 'photo'],
+      icon: glyph(Pencil),
+      run: () => {
+        composerRequestCell.set('pick');
+        deps.navigate('/images');
+      },
+    },
+    {
       id: 'act:refresh',
       label: 'Refresh data',
       description: 'Read new traces now',
@@ -293,6 +322,24 @@ export function sessionCommands(
       run: () => navigate(`/sessions/${encodeURIComponent(session.id)}`),
     };
   });
+}
+
+/** The pictures of the Images page, newest first: the prompt is the name. */
+export function pictureCommands(images: readonly ImageRecord[], navigate: (to: string) => void): AppCommand[] {
+  return familiesOf(images)
+    .slice(0, 50)
+    .map(({ id, versions, newest }) => {
+      const first = versions.find((record) => record.prompt !== '');
+      return {
+        id: `picture:${id}`,
+        label: first?.prompt ?? IMAGES.tile.untitled,
+        description: formatRelativeTime(newest.createdAt),
+        group: IMAGES.palette.group,
+        icon: glyph(Image),
+        keywords: ['picture', ...versions.map((record) => record.prompt).filter((text) => text !== '')],
+        run: () => navigate(`/images?picture=${encodeURIComponent(newest.id)}`),
+      };
+    });
 }
 
 /** The newest 20 conversations of both modes, by `updatedAt`, each with its mode, folder, age and live state. */

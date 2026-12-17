@@ -678,6 +678,86 @@ export const MODEL_CATALOG: readonly CatalogEntry[] = [
   },
 ];
 
+/** What a picture model does: `create` draws from words, `edit` changes or combines pictures. */
+export type CatalogPartTask = 'create' | 'edit';
+
+/**
+ * One repository of files that the picture models load (`@mlx-node/image`). It is no model by itself: it has no root
+ * `config.json`, no chat list or wizard offers it, and the update sweep leaves it out. It installs to its own folder,
+ * and only {@link files}: the other files of the repository can be a second copy of the model.
+ */
+export interface CatalogPart {
+  label: string;
+  hfRepo: string;
+  /** The exact repository paths to install. Every one is required. */
+  files: readonly string[];
+  /** Bytes of the weight files. The config and tokenizer files add about 5 MB and are not counted. */
+  sizeBytes: number;
+  /** The picture models that load it. */
+  tasks: readonly CatalogPartTask[];
+  platforms?: readonly NodeJS.Platform[];
+}
+
+/** The downloads of the picture models, the files of each model before the files both share. */
+export const IMAGE_PART_CATALOG: readonly CatalogPart[] = [
+  {
+    label: 'Qwen-Image-2512',
+    hfRepo: 'unsloth/Qwen-Image-2512-GGUF',
+    files: ['qwen-image-2512-Q6_K.gguf'],
+    sizeBytes: 17_948_936_736,
+    tasks: ['create'],
+    platforms: ['darwin'],
+  },
+  {
+    label: 'Fast speed for Qwen-Image-2512',
+    hfRepo: 'lightx2v/Qwen-Image-2512-Lightning',
+    files: ['Qwen-Image-2512-Lightning-4steps-V1.0-bf16.safetensors'],
+    sizeBytes: 849_608_296,
+    tasks: ['create'],
+    platforms: ['darwin'],
+  },
+  {
+    label: 'Qwen-Image-Edit-2511',
+    hfRepo: 'unsloth/Qwen-Image-Edit-2511-GGUF',
+    files: ['qwen-image-edit-2511-Q6_K.gguf'],
+    sizeBytes: 17_947_757_152,
+    tasks: ['edit'],
+    platforms: ['darwin'],
+  },
+  {
+    label: 'Fast speed for Qwen-Image-Edit-2511',
+    hfRepo: 'lightx2v/Qwen-Image-Edit-2511-Lightning',
+    files: ['Qwen-Image-Edit-2511-Lightning-4steps-V1.0-bf16.safetensors'],
+    sizeBytes: 849_608_296,
+    tasks: ['edit'],
+    platforms: ['darwin'],
+  },
+  {
+    label: 'Text encoder',
+    hfRepo: 'unsloth/Qwen2.5-VL-7B-Instruct-GGUF',
+    files: ['Qwen2.5-VL-7B-Instruct-Q6_K.gguf', 'mmproj-BF16.gguf'],
+    sizeBytes: 6_254_197_632 + 1_354_163_040,
+    tasks: ['create', 'edit'],
+    platforms: ['darwin'],
+  },
+  {
+    label: 'Picture decoder and tokenizer',
+    hfRepo: 'Qwen/Qwen-Image-2512',
+    files: [
+      'vae/config.json',
+      'vae/diffusion_pytorch_model.safetensors',
+      'tokenizer/vocab.json',
+      'tokenizer/merges.txt',
+      'tokenizer/tokenizer_config.json',
+      'tokenizer/special_tokens_map.json',
+      'tokenizer/added_tokens.json',
+    ],
+    sizeBytes: 253_806_966,
+    tasks: ['create', 'edit'],
+    platforms: ['darwin'],
+  },
+];
+
 /**
  * The repo THIS platform installs for `build`.
  *
@@ -731,6 +811,11 @@ export function catalogDraftSlug(draft: NonNullable<CatalogEntry['draft']>): str
   return repoFolderName(draft.hfRepo);
 }
 
+/** The folder a part installs to: its repository's name, in lower case. */
+export function catalogPartSlug(part: CatalogPart): string {
+  return repoFolderName(part.hfRepo);
+}
+
 /** One thing the dashboard downloader may start a job for, keyed by the folder it installs to. */
 export type CatalogTarget =
   | {
@@ -745,7 +830,8 @@ export type CatalogTarget =
       /** The build's sidecar source, only when {@link repo} is the build's GGUF repo. */
       assetsRepo?: string;
     }
-  | { kind: 'draft'; slug: string; entry: CatalogEntry; repo: string };
+  | { kind: 'draft'; slug: string; entry: CatalogEntry; repo: string }
+  | { kind: 'part'; slug: string; part: CatalogPart; repo: string };
 
 /** Whether `entry` or `build` is supported on `platform` (`platforms`; absent means every platform). */
 export function catalogSupportedOnPlatform(
@@ -832,7 +918,8 @@ function filterEntryForHost(
 }
 
 /**
- * Every build and every draft of the entries that are not hidden and supported on `platform`, in catalog order.
+ * Every build and every draft of the entries that are not hidden and supported on `platform`, in catalog order. The
+ * files of the picture models are no models and are not here ({@link catalogPartTargets}).
  * `globs` and `assetsRepo` describe the GGUF repo only, so a platform override repo (a plain safetensors layout) gets
  * neither: globbing it would filter out every weight, and its config/tokenizer files are its own.
  */
@@ -867,12 +954,25 @@ export function catalogTargets(platform: NodeJS.Platform = process.platform): Ca
   return targets;
 }
 
+/** The downloads of the picture models that `platform` supports, in the order of {@link IMAGE_PART_CATALOG}. */
+export function catalogPartTargets(
+  platform: NodeJS.Platform = process.platform,
+): Extract<CatalogTarget, { kind: 'part' }>[] {
+  return IMAGE_PART_CATALOG.filter((part) => catalogSupportedOnPlatform(part, platform)).map((part) => ({
+    kind: 'part',
+    slug: catalogPartSlug(part),
+    part,
+    repo: part.hfRepo,
+  }));
+}
+
 /** The target that installs to the folder `slug`: the download allowlist and the lookup of a job. */
 export function catalogTargetForSlug(
   slug: string,
   platform: NodeJS.Platform = process.platform,
 ): CatalogTarget | undefined {
-  return catalogTargets(platform).find((target) => target.slug === slug);
+  const isSlug = (target: CatalogTarget): boolean => target.slug === slug;
+  return catalogTargets(platform).find(isSlug) ?? catalogPartTargets(platform).find(isSlug);
 }
 
 /**

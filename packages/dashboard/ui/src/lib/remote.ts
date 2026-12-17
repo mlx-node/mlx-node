@@ -209,6 +209,11 @@ setRemoteLiveListener((state) => {
   setAuthoritative(state, getConnectionGeneration());
 });
 
+/** Calls `listener` each time the remote state may have changed, for code outside React. */
+export function onRemoteState(listener: () => void): () => void {
+  return subscribeStore(listener);
+}
+
 /** Synchronous check for whether the current session is controlling a remote host. */
 export function isRemoteControlSession(): boolean {
   return currentRemoteState()?.isRemoteSession ?? false;

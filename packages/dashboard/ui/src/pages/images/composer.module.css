@@ -1,0 +1,238 @@
+.box {
+  position: relative;
+  display: grid;
+  width: 100%;
+  max-width: 720px;
+  box-sizing: border-box;
+  gap: var(--space-1);
+  border: 1px solid var(--border-strong);
+  border-radius: var(--radius-surface);
+  margin: 0 auto;
+  padding: var(--space-2);
+  background: var(--surface);
+  box-shadow: var(--shadow-resting);
+  container: image-box / inline-size;
+  transition: border-color var(--duration-fast) var(--ease-standard);
+}
+
+.box:focus-within,
+.box[data-over] {
+  border-color: var(--foreground);
+}
+
+.row {
+  position: relative;
+  display: flex;
+  min-width: 0;
+  min-height: var(--control-height-sm);
+  align-items: flex-start;
+  flex-wrap: wrap;
+  gap: var(--space-2);
+}
+
+/* The height of the thumb, also without one: the picture over the box must not move when a run ends. */
+.row[data-tall] {
+  min-height: 46px;
+}
+
+.thumb {
+  position: relative;
+  width: 44px;
+  height: 44px;
+  flex: none;
+  margin: 1px 0 1px 1px;
+}
+
+.thumb > img,
+.thumbWait {
+  display: block;
+  width: 44px;
+  height: 44px;
+  border-radius: 12px;
+  object-fit: cover;
+}
+
+.thumbWait {
+  background: var(--surface-muted);
+}
+
+.number {
+  position: absolute;
+  bottom: 4px;
+  left: 4px;
+  min-width: 16px;
+  height: 16px;
+  box-sizing: border-box;
+  border-radius: 8px;
+  padding: 0 4px;
+  background: var(--scrim-strong);
+  color: var(--neutral-0);
+  font-size: var(--text-xs);
+  font-weight: 500;
+  line-height: 16px;
+  text-align: center;
+}
+
+.remove {
+  position: absolute;
+  top: -4px;
+  right: -4px;
+  display: grid;
+  width: 18px;
+  height: 18px;
+  border: 0;
+  border-radius: var(--radius-pill);
+  padding: 0;
+  background: var(--control-on);
+  color: var(--control-glyph);
+  cursor: pointer;
+  place-items: center;
+}
+
+/* A bigger target than the 18 px mark. */
+.remove::after {
+  position: absolute;
+  content: '';
+  inset: -5px;
+}
+
+.field {
+  display: block;
+  min-width: 180px;
+  max-height: var(--composer-max-height);
+  box-sizing: border-box;
+  flex: 1;
+  border: 0;
+  padding: var(--space-1) var(--space-1-5);
+  background: transparent;
+  color: var(--foreground);
+  font: inherit;
+  font-size: var(--text-sm);
+  line-height: var(--leading-prose);
+  outline: none;
+  overflow-y: auto;
+  resize: none;
+}
+
+.field::placeholder {
+  color: var(--text-muted);
+}
+
+.drop {
+  position: absolute;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: var(--space-2);
+  border-radius: 12px;
+  background: var(--surface-muted);
+  font-weight: 500;
+  inset: 0;
+  pointer-events: none;
+}
+
+.tools {
+  display: flex;
+  min-width: 0;
+  align-items: center;
+  gap: var(--space-1-5);
+}
+
+.round {
+  border-radius: var(--radius-pill);
+  color: var(--text-secondary);
+}
+
+.estimate {
+  min-width: 0;
+  flex: 1;
+  overflow: hidden;
+  padding-inline-end: var(--space-1);
+  color: var(--text-secondary);
+  font-size: 0.75rem;
+  font-variant-numeric: tabular-nums;
+  text-align: end;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.send {
+  display: grid;
+  width: var(--control-height-sm);
+  height: var(--control-height-sm);
+  flex: none;
+  border: 0;
+  border-radius: var(--radius-pill);
+  padding: 0;
+  background: var(--control-on);
+  color: var(--control-glyph);
+  cursor: pointer;
+  place-items: center;
+  transition: opacity var(--duration-fast) var(--ease-standard);
+}
+
+.send[aria-disabled] {
+  cursor: default;
+  opacity: 0.35;
+}
+
+.stopMark {
+  width: 10px;
+  height: 10px;
+  border-radius: 2px;
+  background: currentColor;
+}
+
+/* In a very narrow window the controls wrap, and the time goes. */
+@container image-box (max-width: 400px) {
+  .tools {
+    flex-wrap: wrap;
+  }
+
+  .estimate {
+    display: none;
+  }
+
+  .send {
+    margin-inline-start: auto;
+  }
+}
+
+.notice {
+  display: flex;
+  min-height: var(--control-height-md);
+  min-width: 0;
+  box-sizing: border-box;
+  align-items: center;
+  gap: var(--space-2);
+  border-radius: 12px;
+  padding: 2px 2px 2px var(--space-2-5);
+  margin-bottom: 2px;
+  background: var(--surface-muted);
+}
+
+.noticeIcon {
+  flex: none;
+  color: var(--text-secondary);
+}
+
+.notice[data-tone='warning'] .noticeIcon {
+  color: var(--warning);
+}
+
+.notice[data-tone='danger'] .noticeIcon {
+  color: var(--danger);
+}
+
+.noticeText {
+  min-width: 0;
+  flex: 1;
+  overflow-wrap: anywhere;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .box,
+  .send {
+    transition: none;
+  }
+}

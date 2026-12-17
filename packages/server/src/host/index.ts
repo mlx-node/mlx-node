@@ -56,6 +56,12 @@ import {
   type Qwen4ExpLoadOptions,
 } from '@mlx-node/core';
 import {
+  discoverImageModels,
+  type DiscoveredImageModel,
+  type ImageModelName,
+  type ImageSpeed,
+} from '@mlx-node/image/catalog';
+import {
   loadModel as loadModelNative,
   PagedConfigOverrideManager,
   supportsAutomaticDFlash2,
@@ -78,6 +84,7 @@ import type { RerankerFamilyOptions, RerankerModel } from '@mlx-node/rerank/type
 import type { AudioModel } from '../audio-registry.js';
 import type { AudioServiceOptions } from '../audio-service.js';
 import type { ServerHealth } from '../health.js';
+import { resolveClearCache } from '../idle-sweeper.js';
 import { readResidency, readWarmupReport } from '../native-progress.js';
 import { resolveRerankLimits, type RerankServiceOptions } from '../rerank-service.js';
 import type { HostKind } from '../runtime-trace.js';
@@ -90,6 +97,7 @@ import { chatCapability, withCapabilityModels } from './capability-models.js';
 import { discoverModels, type DiscoveredModel } from './discover.js';
 import { applyEnginePolicy, type EnginePolicy } from './env-policy.js';
 import { DEFAULT_IDLE_RELEASE_SECONDS } from './idle-release.js';
+import { imageCapability, loadImagePipeline, type ImageCapabilityOptions } from './image-models.js';
 import { attachLogger as defaultAttachLogger, type Logger } from './logger.js';
 import { createModelReleaser, type Collector } from './model-release.js';
 import { hostUrl, isLoopbackBindHost, normalizeLoopbackBindHost, pickFreePort } from './net.js';
@@ -169,6 +177,9 @@ export interface InferenceHostOptions {
   rerank?: RerankServiceOptions;
   reranker?: RerankerFamilyOptions;
   loadRerankModel?: (entry: DiscoveredReranker) => Promise<RerankerModel>;
+  loadImagePipeline?: ImageCapabilityOptions['load'];
+  /** Reads this machine's memory before an image model loads. */
+  imageMemory?: ImageCapabilityOptions['memory'];
   loadAudioModel?: (entry: DiscoveredAudioModel) => Promise<AudioModel>;
   /**
    * Port to bind. Omitted ⇒ a free port is picked up-front (so the URL is
@@ -369,6 +380,7 @@ export interface InferenceHost {
   readonly models: DiscoveredModel[];
   readonly audioModels: DiscoveredAudioModel[];
   readonly rerankModels: DiscoveredReranker[];
+  readonly imageModels: DiscoveredImageModel[];
   /** Name of the default model in models or audioModels; null only while there is no model at all. */
   readonly boundModel: string | null;
   /** Verbose log directory, or `null` when logging is off. */
@@ -428,13 +440,20 @@ interface ModelInventory {
   chat: DiscoveredModel[];
   audio: DiscoveredAudioModel[];
   rerank: DiscoveredReranker[];
+  image: DiscoveredImageModel[];
 }
 
-const entriesOf = (inventory: ModelInventory): Array<DiscoveredModel | DiscoveredAudioModel | DiscoveredReranker> => [
+/** The models a host can bind as its default. */
+const bindable = (inventory: ModelInventory): Array<DiscoveredModel | DiscoveredAudioModel | DiscoveredReranker> => [
   ...inventory.chat,
   ...inventory.audio,
   ...inventory.rerank,
 ];
+
+const entriesOf = (inventory: ModelInventory): Array<{ name: string }> => [...bindable(inventory), ...inventory.image];
+
+/** The image pipeline's kernels are Metal ones, measured on Apple silicon only. */
+const runsImageModels = process.platform === 'darwin' && process.arch === 'arm64';
 
 const isChat = (entry: DiscoveredModel): boolean => familyDataFor(entry.modelType)?.kind !== 'decision';
 
@@ -460,7 +479,8 @@ async function scanModels(
   const chat = await discoverModels(modelsDir, { onEntryFailure: note });
   const audio = await discoverAudioModels(modelsDir, note);
   const rerank = await discoverRerankers(modelsDir, note);
-  const inventory = { chat, audio, rerank };
+  const image = runsImageModels ? await discoverImageModels(modelsDir, note) : [];
+  const inventory = { chat, audio, rerank, image };
   const all = entriesOf(inventory);
   if (new Set(all.map((entry) => entry.name)).size !== all.length)
     throw new Error('A model declares conflicting capabilities');
@@ -548,7 +568,7 @@ export async function createInferenceHost(opts: InferenceHostOptions = {}): Prom
     throw new ModelNotFoundError(requestedModel, modelsDir, namesNow());
   }
   const pickBound = (): string | null => {
-    const all = entriesOf(inventory);
+    const all = bindable(inventory);
     if (requestedModel != null && all.some((entry) => entry.name === requestedModel)) return requestedModel;
     return (inventory.chat.find(isChat) ?? all[0])?.name ?? null;
   };
@@ -570,9 +590,9 @@ export async function createInferenceHost(opts: InferenceHostOptions = {}): Prom
   let acceptingHttpModelLoads = true;
   const activeHttpModelLoads = new Set<Promise<void>>();
 
-  const resolveHttpModel = (name: string): Promise<void> => {
+  const trackHttpModelLoad = (load: () => Promise<void>): Promise<void> => {
     if (!acceptingHttpModelLoads) return Promise.reject(new InferenceHostClosedError());
-    const operation = ctrlRef.current!.resolveModel(name);
+    const operation = load();
     activeHttpModelLoads.add(operation);
     void operation.then(
       () => activeHttpModelLoads.delete(operation),
@@ -580,6 +600,9 @@ export async function createInferenceHost(opts: InferenceHostOptions = {}): Prom
     );
     return operation;
   };
+  const resolveHttpModel = (name: string): Promise<void> =>
+    trackHttpModelLoad(() => ctrlRef.current!.resolveModel(name));
+  const imagesRef: { current: ((name: ImageModelName, speed: ImageSpeed) => Promise<void>) | null } = { current: null };
 
   const procStartedAt = reserveRuntimeStartedAt();
   const procKey = `${procStartedAt}-${process.pid}`;
@@ -590,15 +613,23 @@ export async function createInferenceHost(opts: InferenceHostOptions = {}): Prom
     host: bindHost,
     procKey,
     resolveModel: resolveHttpModel,
+    resolveImageModel: (name: ImageModelName, speed: ImageSpeed): Promise<void> =>
+      trackHttpModelLoad(() => imagesRef.current!(name, speed)),
     bindLoadedModel: (name: string): boolean =>
       acceptingHttpModelLoads && (ctrlRef.current?.bindLoadedAlias?.(name) ?? false),
     listModels: () => ctrlRef.current!.listModels(),
     idleReleaseMs: idleReleaseSeconds * 1000,
-    releaseWeights: () => chatRef.current!.releaseAll(),
+    releaseWeights: async () => {
+      await server.registry.images.disposeAll();
+      await chatRef.current!.releaseAll();
+    },
     unloadModels: async (): Promise<string[]> => {
       const names = new Set(inventory.chat.map((m) => m.name).filter((name) => server.registry.getAny(name)));
       const resident = chatRef.current!.residentName();
       if (resident !== null) names.add(resident);
+      const image = server.registry.images.resident;
+      if (image !== null) names.add(image.name);
+      await server.registry.images.disposeAll();
       await chatRef.current!.releaseAll();
       return [...names];
     },
@@ -677,6 +708,8 @@ export async function createInferenceHost(opts: InferenceHostOptions = {}): Prom
       ...filterFamilyLoadOptions(entry.modelType, opts),
     };
     try {
+      // The chat load plans its context from the memory that is free now.
+      await server.registry.images.disposeAll();
       return await timedLoad(
         {
           model: entry.name,
@@ -721,30 +754,52 @@ export async function createInferenceHost(opts: InferenceHostOptions = {}): Prom
   const rerankLoader =
     opts.loadRerankModel ??
     ((entry: DiscoveredReranker) => loadRerankModel(entry, familyLoadOptions(opts.reranker, entry.modelType)));
-  const controller = withCapabilityModels(
-    [
-      chatCapability(chatController, server.registry),
-      ...audioCapabilities(
-        () => inventory.audio,
-        server.registry,
-        (entry) =>
-          timedLoad({ model: entry.name, modelType: entry.modelType, capability: 'audio', path: entry.path }, () =>
-            audioLoader(entry),
-          ),
+  const images = imageCapability({
+    entries: () => inventory.image,
+    registry: server.registry,
+    load: (entry, speed, offload) =>
+      timedLoad(
+        {
+          model: entry.name,
+          modelType: 'qwen_image',
+          capability: 'image',
+          path: (entry.files.createTransformer ?? entry.files.editTransformer)!,
+        },
+        () => (opts.loadImagePipeline ?? loadImagePipeline)(entry, speed, offload),
       ),
-      rerankCapability(
-        () => inventory.rerank,
-        server.registry,
-        (entry) =>
-          timedLoad(
-            { model: entry.name, modelType: String(entry.modelType), capability: 'rerank', path: entry.path },
-            () => rerankLoader(entry),
-          ),
-      ),
-    ],
-    opts.modelResidency ?? 'capability',
-  );
+    releaseChat: async () => {
+      await chatController.releaseAll();
+      resolveClearCache()();
+    },
+    ...(opts.imageMemory !== undefined ? { memory: opts.imageMemory } : {}),
+  });
+  const adapters = [
+    chatCapability(chatController, server.registry),
+    ...audioCapabilities(
+      () => inventory.audio,
+      server.registry,
+      (entry) =>
+        timedLoad({ model: entry.name, modelType: entry.modelType, capability: 'audio', path: entry.path }, () =>
+          audioLoader(entry),
+        ),
+    ),
+    rerankCapability(
+      () => inventory.rerank,
+      server.registry,
+      (entry) =>
+        timedLoad(
+          { model: entry.name, modelType: String(entry.modelType), capability: 'rerank', path: entry.path },
+          () => rerankLoader(entry),
+        ),
+    ),
+    images,
+  ];
+  const controller = withCapabilityModels(adapters, opts.modelResidency ?? 'capability');
   ctrlRef.current = controller;
+  imagesRef.current = async (name, speed) => {
+    if (opts.modelResidency === 'single') for (const other of adapters) if (other !== images) await other.disposeAll();
+    await images.resolve(name, speed);
+  };
 
   // Attach AFTER `createServer` so the wrapper sees every incoming request,
   // including the `GET /v1/models` a client fires on startup.
@@ -813,7 +868,7 @@ export async function createInferenceHost(opts: InferenceHostOptions = {}): Prom
       inventory = next;
       // The default stays while it is listed, but a model of another kind gives way to the first chat model.
       const chats = next.chat.filter(isChat);
-      if (!(chats.length > 0 ? chats : entriesOf(next)).some((m) => m.name === boundModel)) boundModel = pickBound();
+      if (!(chats.length > 0 ? chats : bindable(next)).some((m) => m.name === boundModel)) boundModel = pickBound();
       estimates.list(next.chat);
       chatController.setModels(next.chat, boundModel ?? undefined);
       told = false;
@@ -918,6 +973,9 @@ export async function createInferenceHost(opts: InferenceHostOptions = {}): Prom
     get rerankModels() {
       return inventory.rerank;
     },
+    get imageModels() {
+      return inventory.image;
+    },
     get boundModel() {
       return boundModel;
     },
@@ -1012,6 +1070,7 @@ export async function createInferenceHost(opts: InferenceHostOptions = {}): Prom
         for (const [kind, capability] of [
           ['audio', server.registry.audio],
           ['rerank', server.registry.rerank],
+          ['image', server.registry.images],
         ] as const) {
           try {
             if (capability.list().length)

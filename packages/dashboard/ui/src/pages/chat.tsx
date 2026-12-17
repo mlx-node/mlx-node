@@ -282,6 +282,7 @@ import {
 } from './chat/work/permission-mode';
 import { keepQuestionDrafts, QuestionCard } from './chat/work/question';
 import { useWorkGit } from './chat/work/use-work-git';
+import { takeWords } from './images/draft';
 
 interface CreateReply {
   conversation: ConversationInfo;
@@ -3795,6 +3796,11 @@ export default function Chat(): ReactElement {
         mode={mode}
         attach={attachRow}
         folder={folderRow}
+        onPicture={() => {
+          takeWords(readDraft(place));
+          setDraft('');
+          void navigate('/images');
+        }}
         onCommands={openCommands}
       />
       <span ref={pickerRef} className="inline-flex min-w-0" data-give="3">

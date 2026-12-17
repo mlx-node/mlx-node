@@ -66,7 +66,7 @@ export interface HostResponse {
   engineControl?: boolean;
 }
 
-export type RuntimeCapability = 'chat' | 'audio' | 'rerank' | 'decision';
+export type RuntimeCapability = 'chat' | 'audio' | 'rerank' | 'decision' | 'image';
 
 /** One build of a catalog model with the state of its install folder. */
 export interface CatalogBuildItem {

@@ -16,6 +16,7 @@ import { DashboardApiError, getJson } from '../../../lib/api';
 import { CHAT, fill } from '../../../lib/chat-strings';
 import { formatBytes } from '../../../lib/format';
 import { makeThumb, readImageHeader } from '../../../lib/image-thumb';
+import { OpenInImages } from '../../../lib/images/open-in-images';
 import type {
   PromptPictureAnswer,
   SessionPictureResponse,
@@ -107,10 +108,8 @@ function decodeBase64(data: string): Uint8Array<ArrayBuffer> | null {
   return bytes;
 }
 
-/** A picture's bytes as a blob URL; null when `data` is no base64. */
-function blobUrl(mediaType: string, data: string): string | null {
-  const bytes = decodeBase64(data);
-  return bytes === null ? null : URL.createObjectURL(new Blob([bytes], { type: mediaType }));
+function lastPart(path: string): string {
+  return path.slice(Math.max(path.lastIndexOf('/'), path.lastIndexOf('\\')) + 1);
 }
 
 function failedLoad(error: Extract<PromptPictureAnswer, { error: string }>['error']): PromptPictureLoad {
@@ -133,6 +132,8 @@ function revokePrompt(load: PromptPictureLoad): void {
 export class PictureStore {
   private readonly items = new Map<string, PictureLoad>();
   private readonly running = new Map<string, Promise<void>>();
+  /** The bytes behind each URL of `items`: the window's policy does not let the page fetch a blob URL. */
+  private readonly blobs = new Map<string, Blob>();
   private readonly prompts = new Map<string, PromptEntry>();
   /** Sent pictures asked for since the last frame: read together, {@link PROMPT_PICTURES_MAX} per call. */
   private readonly asked = new Set<string>();
@@ -155,6 +156,12 @@ export class PictureStore {
     return this.items.get(pictureKey(call, n));
   }
 
+  /** The bytes of a picture once read. */
+  blobOf(call: string, n: number): Blob | undefined {
+    const load = this.get(call, n);
+    return load?.state === 'ready' ? this.blobs.get(load.url) : undefined;
+  }
+
   /** Reads the picture unless it is read, being read, or failed. */
   ensure(call: string, n: number): Promise<void> {
     const key = pictureKey(call, n);
@@ -167,7 +174,10 @@ export class PictureStore {
     const read = this.read(call, n).then((load) => {
       if (this.running.get(key) === read) this.running.delete(key);
       if (generation !== this.generation) {
-        if (load.state === 'ready') URL.revokeObjectURL(load.url);
+        if (load.state === 'ready') {
+          URL.revokeObjectURL(load.url);
+          this.blobs.delete(load.url);
+        }
         return;
       }
       this.set(key, load);
@@ -223,6 +233,7 @@ export class PictureStore {
     for (const load of this.items.values()) if (load.state === 'ready') URL.revokeObjectURL(load.url);
     for (const entry of this.prompts.values()) revokePrompt(entry.load);
     this.items.clear();
+    this.blobs.clear();
     this.running.clear();
     this.prompts.clear();
     this.asked.clear();
@@ -321,8 +332,12 @@ export class PictureStore {
     for (let tries = 0; ; tries++) {
       try {
         const body = await getJson<SessionPictureResponse>(path);
-        const url = blobUrl(body.mediaType, body.data);
-        return url === null ? { state: 'gone' } : { state: 'ready', url };
+        const bytes = decodeBase64(body.data);
+        if (bytes === null) return { state: 'gone' };
+        const blob = new Blob([bytes], { type: body.mediaType });
+        const url = URL.createObjectURL(blob);
+        this.blobs.set(url, blob);
+        return { state: 'ready', url };
       } catch (err) {
         const status = err instanceof DashboardApiError ? err.status : 0;
         if (status === 413) return { state: 'too-big' };
@@ -385,6 +400,7 @@ export function PictureStrip({ call, pictures, path }: PictureStripProps): React
   const store = usePictureStore();
   const [viewer, setViewer] = useState({ open: false, index: 0 });
   const tiles = useRef(new Map<number, HTMLButtonElement>());
+  const openInImages = useContext(OpenInImages);
   const order = pictures.map((picture) => picture.n).join(',');
 
   useEffect(() => {
@@ -494,6 +510,14 @@ export function PictureStrip({ call, pictures, path }: PictureStripProps): React
         onIndex={(index) => setViewer({ open: true, index })}
         onClose={() => setViewer((shown) => ({ ...shown, open: false }))}
         returnFocus={(index) => tiles.current.get(index) ?? null}
+        onOpenInImages={
+          openInImages === null
+            ? undefined
+            : (index) => {
+                const blob = store.blobOf(call, pictures[index]?.n ?? -1);
+                if (blob !== undefined) openInImages(blob, lastPart(path));
+              }
+        }
       />
     </div>
   );

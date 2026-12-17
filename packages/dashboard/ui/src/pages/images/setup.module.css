@@ -1,0 +1,180 @@
+.root {
+  display: grid;
+  min-height: calc(100vh - var(--shell-titlebar-height));
+  box-sizing: border-box;
+  padding: var(--space-6);
+  grid-template-columns: minmax(0, 560px);
+  place-content: center;
+}
+
+.column {
+  display: grid;
+  min-width: 0;
+  gap: var(--space-6);
+}
+
+.hero {
+  position: relative;
+  overflow: hidden;
+  height: 248px;
+  border-radius: var(--radius-surface);
+}
+
+.heroBefore {
+  position: absolute;
+  inset: 0;
+  clip-path: inset(0 33% 0 0);
+}
+
+.heroLine {
+  position: absolute;
+  top: 0;
+  bottom: 0;
+  left: 67%;
+  width: 2px;
+  margin-left: -1px;
+  background: var(--neutral-0);
+}
+
+.head {
+  display: grid;
+  gap: var(--space-1-5);
+}
+
+.title {
+  margin: 0;
+  font-family: var(--font-display);
+  font-size: var(--text-2xl);
+  font-weight: 500;
+  letter-spacing: var(--tracking-display);
+  line-height: 1.2;
+}
+
+.text {
+  margin: 0;
+  color: var(--text-secondary);
+  font-size: var(--text-base);
+  line-height: 1.5;
+}
+
+.part {
+  display: grid;
+  gap: var(--space-4);
+}
+
+.options {
+  display: grid;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-surface);
+  padding: var(--space-1);
+  gap: 2px;
+}
+
+.option {
+  position: relative;
+  display: flex;
+  align-items: center;
+  gap: var(--space-3);
+  border-radius: var(--radius-panel);
+  padding: var(--space-3);
+  cursor: pointer;
+  transition: background-color var(--duration-fast) var(--ease-standard);
+}
+
+.option:hover {
+  background: var(--row-hover);
+}
+
+.input {
+  position: absolute;
+  width: 18px;
+  height: 18px;
+  margin: 0;
+  cursor: pointer;
+  opacity: 0;
+}
+
+.mark {
+  display: grid;
+  width: 18px;
+  height: 18px;
+  box-sizing: border-box;
+  flex: none;
+  border: 1.5px solid var(--border-strong);
+  border-radius: var(--radius-chip);
+  color: var(--control-glyph);
+  place-items: center;
+}
+
+.mark > svg {
+  opacity: 0;
+}
+
+.input:checked + .mark {
+  border-color: var(--control-on);
+  background: var(--control-on);
+}
+
+.input:checked + .mark > svg {
+  opacity: 1;
+}
+
+.input:focus-visible + .mark {
+  outline: var(--focus-outline-width, 2px) solid
+    var(--focus-outline, color-mix(in oklab, var(--accent-strong) 72%, transparent));
+  outline-offset: var(--focus-outline-offset, 2px);
+}
+
+.optionText {
+  display: grid;
+  min-width: 0;
+  flex: 1;
+  gap: 1px;
+}
+
+.optionTitle {
+  font-weight: 500;
+}
+
+.optionNote {
+  color: var(--text-secondary);
+  font-size: 0.75rem;
+}
+
+.size {
+  color: var(--text-secondary);
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+
+.bars {
+  display: grid;
+  gap: var(--space-4);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-surface);
+  padding: var(--space-4);
+}
+
+.actions {
+  display: flex;
+  align-items: center;
+  gap: var(--space-3);
+}
+
+.actions > button {
+  flex: none;
+}
+
+.note {
+  min-width: 0;
+  margin: 0;
+  color: var(--text-secondary);
+  font-size: 0.75rem;
+  overflow-wrap: anywhere;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .option {
+    transition: none;
+  }
+}

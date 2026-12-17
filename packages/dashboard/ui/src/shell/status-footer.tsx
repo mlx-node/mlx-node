@@ -5,6 +5,9 @@ import { LiveDot, type LiveDotProps } from '../components/arc-x/live-dot/live-do
 import { LiveLabel } from '../components/arc-x/live-label/live-label';
 import { SwapText } from '../components/arc-x/swap-text/swap-text';
 import { Tooltip } from '../components/arc/tooltip/tooltip';
+import { fill } from '../lib/chat-strings';
+import { IMAGES } from '../lib/images/strings';
+import type { ImageJob } from '../lib/images/types';
 import { activeHostName } from '../lib/remote';
 import { engineOffState } from '../lib/remote-engine';
 import styles from './sidebar.module.css';
@@ -17,6 +20,13 @@ export interface FooterLine {
   working: boolean;
   line1: string;
   line2: string | null;
+}
+
+function drawingLine(job: ImageJob): string {
+  const words = IMAGES.run.footer;
+  if (job.status === 'finishing') return words.finishing;
+  if (job.status !== 'drawing') return words.loading;
+  return fill(words.step, { step: Math.min(job.totalSteps, job.step + 1), total: job.totalSteps });
 }
 
 /** What the footer says for a shell status. */
@@ -51,6 +61,7 @@ export function footerLine(status: ShellStatus): FooterLine {
         // The 208 px sidebar fits two of the three parts; the port gives way while turns run.
         line2 = primary.inFlight > 0 ? `${models} · ${primary.inFlight} active` : `:${primary.port} · ${models}`;
       }
+      if (status.image !== undefined && status.image !== null) line2 = drawingLine(status.image);
       return { tone: 'success', pulse: true, working: false, line1: 'Inference running', line2 };
     }
     case 'loading':

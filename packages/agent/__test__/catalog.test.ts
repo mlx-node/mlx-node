@@ -19,6 +19,7 @@ import {
   catalogDraftSlug,
   catalogBuildsForHost,
   catalogFitsMemory,
+  catalogPartTargets,
   catalogSharesRepo,
   catalogSupportedOnPlatform,
   catalogTargetForSlug,
@@ -1134,6 +1135,100 @@ describe('download targets', () => {
     expect(target.assetsRepo).toBe('Qwen/Qwen3.8-27B');
     expect(original?.kind === 'build' && original.globs === undefined && original.assetsRepo === undefined).toBe(true);
     expect(catalogTargetForSlug('someone-not-in-catalog')).toBeUndefined();
+  });
+});
+
+describe('the files of the picture models', () => {
+  const parts = catalogPartTargets('darwin');
+
+  it('pins each part: its folder, repository, files, size and tasks', () => {
+    expect(
+      parts.map(({ kind, slug, repo, part }) => [kind, slug, repo, part.files, part.sizeBytes, part.tasks]),
+    ).toEqual([
+      [
+        'part',
+        'qwen-image-2512-gguf',
+        'unsloth/Qwen-Image-2512-GGUF',
+        ['qwen-image-2512-Q6_K.gguf'],
+        17_948_936_736,
+        ['create'],
+      ],
+      [
+        'part',
+        'qwen-image-2512-lightning',
+        'lightx2v/Qwen-Image-2512-Lightning',
+        ['Qwen-Image-2512-Lightning-4steps-V1.0-bf16.safetensors'],
+        849_608_296,
+        ['create'],
+      ],
+      [
+        'part',
+        'qwen-image-edit-2511-gguf',
+        'unsloth/Qwen-Image-Edit-2511-GGUF',
+        ['qwen-image-edit-2511-Q6_K.gguf'],
+        17_947_757_152,
+        ['edit'],
+      ],
+      [
+        'part',
+        'qwen-image-edit-2511-lightning',
+        'lightx2v/Qwen-Image-Edit-2511-Lightning',
+        ['Qwen-Image-Edit-2511-Lightning-4steps-V1.0-bf16.safetensors'],
+        849_608_296,
+        ['edit'],
+      ],
+      [
+        'part',
+        'qwen2.5-vl-7b-instruct-gguf',
+        'unsloth/Qwen2.5-VL-7B-Instruct-GGUF',
+        ['Qwen2.5-VL-7B-Instruct-Q6_K.gguf', 'mmproj-BF16.gguf'],
+        6_254_197_632 + 1_354_163_040,
+        ['create', 'edit'],
+      ],
+      [
+        'part',
+        'qwen-image-2512',
+        'Qwen/Qwen-Image-2512',
+        [
+          'vae/config.json',
+          'vae/diffusion_pytorch_model.safetensors',
+          'tokenizer/vocab.json',
+          'tokenizer/merges.txt',
+          'tokenizer/tokenizer_config.json',
+          'tokenizer/special_tokens_map.json',
+          'tokenizer/added_tokens.json',
+        ],
+        expect.any(Number),
+        ['create', 'edit'],
+      ],
+    ]);
+    const shared = parts.at(-1)!.part.sizeBytes;
+    // The decoder and the small text files, and nothing near the 40 GB of the rest of that repository.
+    expect(shared).toBeGreaterThanOrEqual(253_806_966);
+    expect(shared).toBeLessThan(270_000_000);
+  });
+
+  it('can be downloaded by folder, only where the models run, and in no folder of a chat model', () => {
+    for (const { slug } of parts) {
+      expect(catalogTargetForSlug(slug, 'darwin')?.kind).toBe('part');
+      expect(catalogTargetForSlug(slug, 'linux')).toBeUndefined();
+      expect(catalogTargetForSlug(slug, 'win32')).toBeUndefined();
+    }
+    expect(catalogPartTargets('linux')).toEqual([]);
+    const slugs = new Set(parts.map((target) => target.slug));
+    expect(slugs.size).toBe(parts.length);
+    expect(catalogTargets('darwin').filter((target) => slugs.has(target.slug))).toEqual([]);
+  });
+
+  it('are in no list of models and in no update check', () => {
+    const repos = new Set(parts.map((target) => target.repo));
+    const offered = [
+      ...MODEL_CATALOG,
+      ...visibleCatalog(BIG_MAC, 'darwin'),
+      ...visibleSystemOneCatalog(BIG_MAC, 'darwin'),
+    ];
+    expect(offered.flatMap((entry) => entry.builds).filter((build) => repos.has(build.hfRepo))).toEqual([]);
+    expect(catalogUpdateRepos('darwin').filter((repo) => repos.has(repo))).toEqual([]);
   });
 });
 

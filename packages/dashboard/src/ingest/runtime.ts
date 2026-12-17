@@ -81,7 +81,7 @@ const SORTED_PERF_ENV_KEYS: readonly string[] = Object.keys(ALLOWLISTED_PERF_ENV
 
 const HEALTH = ['ok', 'loading', 'degraded', 'error'];
 const HOSTS = ['serve', 'launch', 'desktop', 'embedded'];
-const CAPABILITIES = ['chat', 'audio', 'rerank', 'decision'];
+const CAPABILITIES = ['chat', 'audio', 'rerank', 'decision', 'image'];
 const GOVERNOR_PRESSURES = ['normal', 'warning', 'critical'];
 export const THERMAL_STATES = ['nominal', 'fair', 'serious', 'critical'] as const;
 

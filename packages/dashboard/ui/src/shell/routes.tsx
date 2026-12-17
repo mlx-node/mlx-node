@@ -3,6 +3,7 @@ import {
   Cpu,
   Globe,
   HardDrive,
+  Image,
   LayoutDashboard,
   type LucideIcon,
   MessageCircle,
@@ -17,6 +18,7 @@ import Cache from '../pages/cache';
 import Chat from '../pages/chat';
 import CodingAgents from '../pages/coding-agents';
 import Engine from '../pages/engine';
+import Images from '../pages/images';
 import Metrics from '../pages/metrics';
 import Models from '../pages/models';
 import Overview from '../pages/overview';
@@ -33,6 +35,7 @@ export interface AppRoute {
   id:
     | 'overview'
     | 'chat'
+    | 'images'
     | 'system-one'
     | 'sessions'
     | 'session-detail'
@@ -59,6 +62,7 @@ export interface AppRoute {
 export const APP_ROUTES: readonly AppRoute[] = [
   { id: 'overview', path: '/', label: 'Overview', icon: LayoutDashboard, section: 'top', element: Overview, end: true },
   { id: 'chat', path: '/chat', label: 'Chat', icon: MessageCircle, section: 'top', element: Chat },
+  { id: 'images', path: '/images', label: 'Images', icon: Image, section: 'top', element: Images },
   { id: 'system-one', path: '/system-one', label: 'System One', icon: ScanSearch, section: 'top', element: SystemOne },
   { id: 'sessions', path: '/sessions', label: 'Sessions', icon: MessagesSquare, section: 'observe', element: Sessions },
   { id: 'session-detail', path: '/sessions/:id', label: 'Session', parent: 'sessions', element: SessionDetail },

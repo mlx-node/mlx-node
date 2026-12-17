@@ -2,7 +2,7 @@ import type { PublicModelEntry } from '../handler.js';
 import type { ModelRegistry } from '../registry.js';
 import type { SwapController } from './swap.js';
 export interface CapabilityAdapter {
-  kind: 'chat' | 'asr' | 'tts' | 'rerank';
+  kind: 'chat' | 'asr' | 'tts' | 'rerank' | 'image';
   listModels(): PublicModelEntry[];
   hasResident(name: string): boolean;
   resolveModel(name: string): Promise<void>;

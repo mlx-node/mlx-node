@@ -21,6 +21,7 @@ import { isLoopbackHttpOrigin } from '../../src/chat/web/http.js';
 import { type RpcRuntime, serveRuntimeOverPort } from '../../src/rpc/host.js';
 import type { RpcPort, RpcPortEvents } from '../../src/rpc/port.js';
 import type { ChatRuntimeOptions } from '../../src/runtime.js';
+import { withFakeImages } from './fake-images.js';
 
 export const DEV_OPEN = 'mlx:dev-open';
 export const DEV_RPC = 'mlx:dev-rpc';
@@ -389,6 +390,7 @@ export function guardRuntime(runtime: RpcRuntime, allowNetwork: boolean): RpcRun
     watchLive: (listener) => runtime.watchLive(listener),
     ...(runtime.watchChat === undefined ? {} : { watchChat: runtime.watchChat.bind(runtime) }),
     ...(runtime.watchSystemOne === undefined ? {} : { watchSystemOne: runtime.watchSystemOne.bind(runtime) }),
+    ...(runtime.watchImages === undefined ? {} : { watchImages: runtime.watchImages.bind(runtime) }),
   };
   return guarded;
 }
@@ -500,7 +502,7 @@ export function attachHarness(
 export function devHarness(runtime: RpcRuntime, options: HarnessOptions): Plugin {
   assertHarnessChat(options.chat);
   const allowNetwork = options.allowNetwork ?? process.env.MLX_DEV_NETWORK === '1';
-  const served = guardRuntime(runtime, allowNetwork);
+  const served = withFakeImages(guardRuntime(runtime, allowNetwork));
   return {
     name: 'mlx-node-dev-harness',
     apply: 'serve',

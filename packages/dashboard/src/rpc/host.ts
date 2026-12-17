@@ -2,7 +2,7 @@
  * The runtime's end of the dashboard RPC: answer {@link RpcRequest}s arriving on
  * one {@link RpcPort}.
  *
- * Only `call`, `subscribe`, `watch` and `chat` are reachable over the port. `ingestNow`, `drain`
+ * Only `call` and the streams (downloads, live state, Chat, System One, Images) are reachable over the port. `ingestNow`, `drain`
  * and `close` are deliberately NOT — they are the supervisor's, and the process
  * that owns the runtime already holds it directly. A renderer that could close
  * the runtime it is rendering is not a feature.
@@ -22,7 +22,7 @@ import { isRpcRequest, type ChatScope, type RpcReply } from './protocol.js';
  * `watchChat` out: a Chat stream on it stays silent.
  */
 export type RpcRuntime = Pick<DashboardRuntime, 'call' | 'subscribe' | 'watchLive'> &
-  Partial<Pick<DashboardRuntime, 'watchLocalLive' | 'watchChat' | 'watchSystemOne'>>;
+  Partial<Pick<DashboardRuntime, 'watchLocalLive' | 'watchChat' | 'watchSystemOne' | 'watchImages'>>;
 
 /** One page call the runtime has not answered yet, by route pattern only. */
 export interface OpenCall {
@@ -262,6 +262,18 @@ export function serveRuntimeOverPort(runtime: RpcRuntime, port: RpcPort, options
             id,
             runtime.watchSystemOne(data.jobId, (event) => {
               post({ kind: 'systemone', id, event });
+            }),
+          );
+          return;
+        }
+        case 'images': {
+          const id = data.id;
+          release(id);
+          if (runtime.watchImages === undefined) return;
+          subscriptions.set(
+            id,
+            runtime.watchImages((event) => {
+              post({ kind: 'images', id, event });
             }),
           );
           return;

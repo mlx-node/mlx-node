@@ -12,6 +12,7 @@ pub mod config;
 pub mod lora;
 pub mod pipeline;
 pub mod rope;
+pub mod run;
 pub mod scheduler;
 pub mod transformer;
 pub mod vae;
@@ -31,6 +32,10 @@ pub use pipeline::{
     validate_ref_image_area, validate_true_cfg_scale,
 };
 pub use rope::{QwenEmbedRope, QwenRopeEmbeddings, apply_qwen_rope};
+pub use run::{
+    CANCELLED_MESSAGE, QwenImagePreview, QwenImageRun, QwenImageStepEvent, THUMBNAIL_SIDE,
+    area_weights, preview_latent_dims,
+};
 pub use scheduler::{FlowMatchEulerDiscreteScheduler, calculate_shift};
 pub use transformer::{
     QwenImageTransformer, QwenImageTransformerBlock, StepSharedContext, known_lora_target_dims,
@@ -43,6 +48,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 use napi::bindgen_prelude::*;
+use napi::threadsafe_function::{ThreadsafeFunction, ThreadsafeFunctionCallMode};
 use napi_derive::napi;
 
 use crate::array::synchronize_and_clear_cache;
@@ -126,6 +132,8 @@ pub struct QwenImageEditOptions {
 pub struct QwenImageResult {
     /// Generated image encoded as PNG bytes.
     pub png: Buffer,
+    /// JPEG of the image, at most 768 pixels on its longest side.
+    pub thumbnail: Buffer,
     /// Output width in pixels.
     pub width: u32,
     /// Output height in pixels.
@@ -142,10 +150,85 @@ pub struct QwenImageResult {
     pub decode_ms: f64,
 }
 
+/// Progress of a running [`QwenImageModel::generate`] or [`QwenImageModel::edit`].
+#[napi(object)]
+pub struct QwenImageStep {
+    /// Finished denoising steps. `0` says the prompt is encoded and the first step starts.
+    pub step: u32,
+    /// Denoising steps of this run.
+    pub total: u32,
+    /// Small JPEG of the picture so far, in the shape of the result. Absent for step `0`.
+    pub preview: Option<Buffer>,
+    /// Width of `preview` in pixels.
+    pub preview_width: Option<u32>,
+    /// Height of `preview` in pixels.
+    pub preview_height: Option<u32>,
+}
+
+impl From<QwenImageStepEvent> for QwenImageStep {
+    fn from(event: QwenImageStepEvent) -> Self {
+        let size = event.preview.as_ref().map(|p| (p.width, p.height));
+        Self {
+            step: event.step,
+            total: event.total,
+            preview: event.preview.map(|p| Buffer::from(p.jpeg)),
+            preview_width: size.map(|(width, _)| width),
+            preview_height: size.map(|(_, height)| height),
+        }
+    }
+}
+
+type StepCallback = ThreadsafeFunction<QwenImageStep, (), QwenImageStep, Status, false>;
+
+/// Cooperative cancellation token for a queued or running `generate()` / `edit()`.
+/// The run stops before its next denoising step and rejects with `"Image generation cancelled"`.
+#[napi]
+pub struct QwenImageCancellation {
+    flag: Arc<AtomicBool>,
+}
+
+#[napi]
+impl QwenImageCancellation {
+    #[napi(constructor)]
+    pub fn new() -> Self {
+        Self {
+            flag: Arc::new(AtomicBool::new(false)),
+        }
+    }
+
+    #[napi]
+    pub fn cancel(&self) {
+        self.flag.store(true, Ordering::Release);
+    }
+}
+
+impl Default for QwenImageCancellation {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+fn build_run(
+    on_step: Option<StepCallback>,
+    cancellation: Option<&QwenImageCancellation>,
+) -> QwenImageRun {
+    QwenImageRun::new(
+        cancellation
+            .map(|token| Arc::clone(&token.flag))
+            .unwrap_or_default(),
+        on_step.map(|callback| {
+            Box::new(move |event: QwenImageStepEvent| {
+                callback.call(event.into(), ThreadsafeFunctionCallMode::NonBlocking);
+            }) as Box<dyn FnMut(QwenImageStepEvent) + Send>
+        }),
+    )
+}
+
 impl From<QwenImageOutput> for QwenImageResult {
     fn from(out: QwenImageOutput) -> Self {
         Self {
             png: Buffer::from(out.png),
+            thumbnail: Buffer::from(out.thumbnail),
             width: out.width,
             height: out.height,
             seed: out.seed as i64,
@@ -181,10 +264,12 @@ struct QwenImageInitMeta {
 enum QwenImageCmd {
     Generate {
         params: QwenImageGenerateParams,
+        run: QwenImageRun,
         reply: ResponseTx<QwenImageOutput>,
     },
     Edit {
         params: QwenImageEditParams,
+        run: QwenImageRun,
         reply: ResponseTx<QwenImageOutput>,
     },
     Dispose {
@@ -194,16 +279,24 @@ enum QwenImageCmd {
 
 fn handle_cmd(state: &mut QwenImageThreadState, cmd: QwenImageCmd) {
     match cmd {
-        QwenImageCmd::Generate { params, reply } => {
+        QwenImageCmd::Generate {
+            params,
+            mut run,
+            reply,
+        } => {
             let res = match state.pipeline.as_mut() {
-                Some(pipeline) => pipeline.generate(params),
+                Some(pipeline) => pipeline.generate_with(params, &mut run),
                 None => Err(Error::from_reason("Qwen-Image model is disposed")),
             };
             let _ = reply.send(res);
         }
-        QwenImageCmd::Edit { params, reply } => {
+        QwenImageCmd::Edit {
+            params,
+            mut run,
+            reply,
+        } => {
             let res = match state.pipeline.as_mut() {
-                Some(pipeline) => pipeline.edit(params),
+                Some(pipeline) => pipeline.edit_with(params, &mut run),
                 None => Err(Error::from_reason("Qwen-Image model is disposed")),
             };
             let _ = reply.send(res);
@@ -338,9 +431,18 @@ impl QwenImageModel {
         })
     }
 
-    /// Generate an image from a text prompt (`Qwen-Image-2512`).
+    /// Generate an image from a text prompt (`Qwen-Image-2512`). `onStep` reports each
+    /// denoising step with a small preview; `cancellation` stops the run before its next step.
     #[napi]
-    pub async fn generate(&self, options: QwenImageGenerateOptions) -> Result<QwenImageResult> {
+    pub async fn generate(
+        &self,
+        options: QwenImageGenerateOptions,
+        #[napi(ts_arg_type = "((step: QwenImageStep) => void) | undefined | null")] on_step: Option<
+            StepCallback,
+        >,
+        cancellation: Option<&QwenImageCancellation>,
+    ) -> Result<QwenImageResult> {
+        let run = build_run(on_step, cancellation);
         if self.shutdown.load(Ordering::Acquire) {
             return Err(Error::from_reason("Qwen-Image model is disposed"));
         }
@@ -364,6 +466,7 @@ impl QwenImageModel {
 
         let output = send_and_await(&self.thread, |reply| QwenImageCmd::Generate {
             params,
+            run,
             reply,
         })
         .await?;
@@ -371,11 +474,16 @@ impl QwenImageModel {
     }
 
     /// Edit or combine one or more input images with a text instruction (`Qwen-Image-Edit-2511`).
+    /// `onStep` and `cancellation` work as in [`Self::generate`].
     #[napi]
     pub fn edit<'env>(
         &self,
         env: &'env Env,
         options: QwenImageEditOptions,
+        #[napi(ts_arg_type = "((step: QwenImageStep) => void) | undefined | null")] on_step: Option<
+            StepCallback,
+        >,
+        cancellation: Option<&QwenImageCancellation>,
     ) -> Result<PromiseRaw<'env, QwenImageResult>> {
         if self.shutdown.load(Ordering::Acquire) {
             return Err(Error::from_reason("Qwen-Image model is disposed"));
@@ -454,11 +562,12 @@ impl QwenImageModel {
             seed,
         };
 
+        let run = build_run(on_step, cancellation);
         let thread = Arc::clone(&self.thread);
         env.spawn_future(async move {
             let _permit = permit;
             let output =
-                send_and_await(&thread, |reply| QwenImageCmd::Edit { params, reply }).await?;
+                send_and_await(&thread, |reply| QwenImageCmd::Edit { params, run, reply }).await?;
             Ok(output.into())
         })
     }

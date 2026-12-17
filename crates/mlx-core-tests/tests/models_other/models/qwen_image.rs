@@ -12,15 +12,18 @@
 use std::collections::HashMap;
 use std::io::Cursor;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
 
 use image::{DynamicImage, GenericImageView, ImageFormat, Rgb, RgbImage};
 use mlx_core::array::{DType, MxArray, synchronize_and_clear_cache};
 use mlx_core::models::qwen_image::{
-    AutoencoderKLQwenImage, CONDITION_IMAGE_AREA, EDIT_DROP_PREFIX, EDIT_PROMPT_TEMPLATE,
-    FlowMatchEulerDiscreteScheduler, FlowMatchSchedulerConfig, LoraCollection, LoraLinear,
-    LoraWeights, MAX_DENOISER_IMAGE_TOKENS, MAX_EDIT_IMAGES, MAX_IMAGE_DIM, MAX_INFERENCE_STEPS,
-    MAX_PROMPT_BYTES, MAX_REF_IMAGE_AREA, MIN_IMAGE_DIM, MIN_REF_IMAGE_AREA, QwenEmbedRope,
-    QwenImageEditParams, QwenImageGenerateParams, QwenImagePipeline, QwenImagePipelineConfig,
+    AutoencoderKLQwenImage, CANCELLED_MESSAGE, CONDITION_IMAGE_AREA, EDIT_DROP_PREFIX,
+    EDIT_PROMPT_TEMPLATE, FlowMatchEulerDiscreteScheduler, FlowMatchSchedulerConfig,
+    LoraCollection, LoraLinear, LoraWeights, MAX_DENOISER_IMAGE_TOKENS, MAX_EDIT_IMAGES,
+    MAX_IMAGE_DIM, MAX_INFERENCE_STEPS, MAX_PROMPT_BYTES, MAX_REF_IMAGE_AREA, MIN_IMAGE_DIM,
+    MIN_REF_IMAGE_AREA, QwenEmbedRope, QwenImageEditParams, QwenImageGenerateParams,
+    QwenImagePipeline, QwenImagePipelineConfig, QwenImageRun, QwenImageStepEvent,
     QwenImageTransformerConfig, QwenImageVaeConfig, T2I_DROP_PREFIX, T2I_PROMPT_TEMPLATE,
     VAE_IMAGE_AREA, apply_cfg_norm_rescale, apply_qwen_rope, calculate_dimensions, calculate_shift,
     image_to_vae_nhwc, known_lora_target_dims, pack_latents_nhwc, unpack_latents_nhwc,
@@ -1763,6 +1766,101 @@ fn e2e_qwen_image_2512_q6k_lightning_4steps() {
         output.encode_ms,
         output.denoise_ms,
         output.decode_ms,
+    );
+
+    drop(pipeline);
+    synchronize_and_clear_cache();
+}
+
+#[test]
+#[ignore = "Runs full 20B Qwen-Image-2512 Q6_K + 4-step Lightning E2E generation three times"]
+fn e2e_qwen_image_2512_reports_steps_and_stops() {
+    let shared = shared_model_dir();
+    let model_dir = model_2512_dir();
+    let transformer_path = model_dir.join("qwen-image-2512-Q6_K.gguf");
+    if !shared.exists() || !transformer_path.is_file() {
+        eprintln!(
+            "skipping e2e_qwen_image_2512_reports_steps_and_stops: required model files missing under {}",
+            shared.display()
+        );
+        return;
+    }
+    let mut pipeline = QwenImagePipeline::load(QwenImagePipelineConfig {
+        transformer_path,
+        text_encoder_path: shared
+            .join("text_encoder")
+            .join("Qwen2.5-VL-7B-Instruct-Q6_K.gguf"),
+        mmproj_path: None,
+        vae_path: shared
+            .join("vae")
+            .join("diffusion_pytorch_model.safetensors"),
+        tokenizer_dir: shared.join("processor"),
+        lora_path: Some(model_dir.join("Qwen-Image-2512-Lightning-4steps-V1.0-bf16.safetensors")),
+        lora_strength: 1.0,
+        lightning: true,
+        offload: false,
+        transformer_config_path: None,
+        vae_config_path: None,
+        scheduler_config_path: None,
+    })
+    .unwrap();
+    let params = || QwenImageGenerateParams {
+        prompt: "A red ceramic coffee mug on a wooden table".to_string(),
+        negative_prompt: None,
+        width: 768,
+        height: 512,
+        steps: 4,
+        true_cfg_scale: 1.0,
+        seed: Some(7),
+    };
+    let plain = pipeline.generate(params()).unwrap();
+
+    let events = Arc::new(Mutex::new(Vec::<QwenImageStepEvent>::new()));
+    let heard = Arc::clone(&events);
+    let mut run = QwenImageRun::new(
+        Arc::default(),
+        Some(Box::new(move |event| heard.lock().unwrap().push(event))),
+    );
+    let watched = pipeline.generate_with(params(), &mut run).unwrap();
+    assert_eq!(
+        watched.png, plain.png,
+        "watching a run must not change its picture"
+    );
+    let thumbnail = image::load_from_memory(&watched.thumbnail).unwrap();
+    assert_eq!(thumbnail.dimensions(), (768, 512));
+
+    let events = events.lock().unwrap();
+    let steps: Vec<(u32, u32)> = events.iter().map(|e| (e.step, e.total)).collect();
+    assert_eq!(steps, [(0, 4), (1, 4), (2, 4), (3, 4), (4, 4)]);
+    assert!(events[0].preview.is_none());
+    for event in &events[1..4] {
+        let preview = event.preview.as_ref().unwrap();
+        assert_eq!((preview.width, preview.height), (384, 256));
+        let decoded = image::load_from_memory(&preview.jpeg).unwrap();
+        assert_eq!(decoded.dimensions(), (384, 256));
+        assert!(pixel_stddev(&decoded.to_rgb8()) > 1.0);
+    }
+
+    let flag = Arc::new(AtomicBool::new(false));
+    let last = Arc::new(Mutex::new(0));
+    let (stop, seen) = (Arc::clone(&flag), Arc::clone(&last));
+    let mut run = QwenImageRun::new(
+        Arc::clone(&flag),
+        Some(Box::new(move |event| {
+            *seen.lock().unwrap() = event.step;
+            if event.step == 1 {
+                stop.store(true, Ordering::Release);
+            }
+        })),
+    );
+    let error = pipeline.generate_with(params(), &mut run).err().unwrap();
+    assert_eq!(error.reason.as_str(), CANCELLED_MESSAGE);
+    assert_eq!(*last.lock().unwrap(), 1);
+
+    let after = pipeline.generate(params()).unwrap();
+    assert_eq!(
+        after.png, plain.png,
+        "a stopped run must not change the next one"
     );
 
     drop(pipeline);

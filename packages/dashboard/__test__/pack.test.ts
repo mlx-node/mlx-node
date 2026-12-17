@@ -22,11 +22,11 @@ const assetsDir = join(webDir, 'assets');
  * Ceilings in bytes that only an accident reaches: a whole library or its locales pulled in, source maps, a second
  * copy of a dependency. Features grow the bundle and stay far below them (main JS 3.27 MB with pdf.js, the code
  * highlighter's worker 1.49 MB with Shiki and its 29 grammars, CSS 429 KB on 2026-11-30; main JS reached ~4.02 MB
- * after Settings > Coding Skills GUI with no new dependencies).
+ * after Settings > Coding Skills GUI with no new dependencies; CSS 622 KB with the Images page).
  */
 const JS_CAP_BYTES = 4_500_000;
 const WORKER_CAP_BYTES = 2_500_000;
-const CSS_CAP_BYTES = 600_000;
+const CSS_CAP_BYTES = 900_000;
 /** The one worker chunk: the code highlighter's tokenizer (`ui/src/lib/code-highlight.worker.ts`). */
 const WORKER_PREFIX = 'code-highlight.worker-';
 const FONTS_CAP_BYTES = 230_000;
@@ -209,6 +209,7 @@ function workerFile(): { name: string; path: string; text: string } {
 const DEPENDENCIES = [
   '@huggingface/hub',
   '@mlx-node/agent',
+  '@mlx-node/image',
   '@mlx-node/lm',
   '@mlx-node/server',
   '@napi-rs/keyring',

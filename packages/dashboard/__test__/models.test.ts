@@ -15,7 +15,13 @@ import {
 import { tmpdir } from 'node:os';
 import { basename, dirname, join } from 'node:path';
 
-import { type CatalogBuild, catalogBuildRepo, catalogBuildSlug, MODEL_CATALOG } from '@mlx-node/agent/catalog';
+import {
+  type CatalogBuild,
+  catalogBuildRepo,
+  catalogBuildSlug,
+  IMAGE_PART_CATALOG,
+  MODEL_CATALOG,
+} from '@mlx-node/agent/catalog';
 import { discoverLocalChatModels } from '@mlx-node/lm/model-discovery';
 import { afterEach, beforeEach, describe, expect, it, onTestFinished } from 'vite-plus/test';
 
@@ -43,6 +49,7 @@ import {
   sameForeignEntry,
   summarizeForeignEntry,
 } from '../src/models.js';
+import { PART_FILES } from './helpers/image-fixtures.js';
 
 let modelsDir: string;
 
@@ -405,6 +412,68 @@ describe('discoverLocalModels', () => {
     expect(models.map((m) => m.name)).toEqual(['model-a', 'model-b']);
     expect(warnings).toHaveLength(1);
     expect(warnings[0]).toContain('junk');
+  });
+});
+
+describe('folders with files of the picture models', () => {
+  const put = (paths: readonly string[]): void => {
+    for (const path of paths) {
+      mkdirSync(dirname(join(modelsDir, path)), { recursive: true });
+      writeFileSync(join(modelsDir, path), path.endsWith('.gguf') ? ggufHeader('qwen2vl') : 'x');
+    }
+  };
+
+  it('are no models and no broken folders, whether the app or a person made them', () => {
+    put(PART_FILES);
+    put([
+      'qwen-image-shared/Qwen2.5-VL-7B-Instruct-Q6_K.gguf',
+      'qwen-image-shared/mmproj-BF16.gguf',
+      'qwen-image-shared/vae/config.json',
+      'qwen-image-shared/vae/diffusion_pytorch_model.safetensors',
+      'qwen-image-shared/tokenizer/vocab.json',
+      'sorted/text_encoder/Qwen2.5-VL-7B-Instruct-Q6_K.gguf',
+    ]);
+    const { models, companions, warnings } = discoverLocalModels(modelsDir);
+    expect(models.map((model) => model.name)).toEqual(['model-a', 'model-b']);
+    expect(companions).toEqual([]);
+    expect(warnings).toHaveLength(1);
+    expect(warnings[0]).toContain('junk');
+  });
+
+  it('can be deleted, unless something else is in them', () => {
+    put([...PART_FILES, 'mine/qwen-image-2512-Q6_K.gguf', 'mine/README.md', 'mixed/vae/notes.psd']);
+    put(['mixed/qwen-image-2512-Q6_K.gguf', 'deep/qwen-image-2512-Q6_K.gguf', 'deep/a/b/c/work.json']);
+    for (const name of new Set([...PART_FILES.map((path) => path.split('/')[0]!), 'mine'])) {
+      deleteLocalModel(modelsDir, name);
+      expect(existsSync(join(modelsDir, name)), name).toBe(false);
+    }
+    for (const name of ['mixed', 'deep']) {
+      expect(() => deleteLocalModel(modelsDir, name)).toThrow('holds other files too');
+      expect(existsSync(join(modelsDir, name, 'qwen-image-2512-Q6_K.gguf'))).toBe(true);
+    }
+    expect(() => deleteLocalModel(modelsDir, 'junk')).toThrow('not a model checkpoint directory');
+  });
+
+  it('keep a photo that a person put beside the files the app downloaded', () => {
+    put(PART_FILES);
+    const { hfRepo, files } = IMAGE_PART_CATALOG[0]!;
+    const name = PART_FILES[0]!.split('/')[0]!;
+    const marker = { repo: hfRepo, revision: 'a'.repeat(40), files, completedAt: 'x' };
+    writeFileSync(join(modelsDir, name, DOWNLOAD_COMPLETE_MARKER), JSON.stringify(marker));
+    put([`${name}/my-photo.jpg`]);
+    expect(() => deleteLocalModel(modelsDir, name)).toThrow('holds other files too');
+    expect(existsSync(join(modelsDir, name, 'my-photo.jpg'))).toBe(true);
+  });
+
+  it('a linked one loses only its link, whatever is in it', () => {
+    const outside = mkdtempSync(join(tmpdir(), 'dash-outside-'));
+    onTestFinished(() => rmSync(outside, { recursive: true, force: true }));
+    writeFileSync(join(outside, 'qwen-image-2512-Q6_K.gguf'), 'x');
+    writeFileSync(join(outside, 'work.psd'), 'x');
+    symlinkSync(outside, join(modelsDir, 'linked'));
+    deleteLocalModel(modelsDir, 'linked');
+    expect(existsSync(join(modelsDir, 'linked'))).toBe(false);
+    expect(existsSync(join(outside, 'work.psd'))).toBe(true);
   });
 });
 

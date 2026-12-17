@@ -1,6 +1,6 @@
 {
   "name": "@mlx-node/image",
-  "version": "0.0.1",
+  "version": "0.0.34",
   "description": "Native image generation and editing (Qwen-Image) on MLX",
   "homepage": "https://github.com/mlx-node/mlx-node",
   "bugs": {
@@ -24,6 +24,11 @@
       "@mlx-node/source": "./src/index.ts",
       "types": "./dist/index.d.ts",
       "import": "./dist/index.js"
+    },
+    "./catalog": {
+      "@mlx-node/source": "./src/catalog.ts",
+      "types": "./dist/catalog.d.ts",
+      "import": "./dist/catalog.js"
     }
   },
   "scripts": {

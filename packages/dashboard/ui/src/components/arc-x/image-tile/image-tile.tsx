@@ -1,9 +1,10 @@
 import { Image as ImageIcon, ImageOff } from 'lucide-react';
-import { useEffect, useLayoutEffect, useRef, useState, type KeyboardEvent, type ReactElement } from 'react';
+import { useContext, useEffect, useLayoutEffect, useRef, useState, type KeyboardEvent, type ReactElement } from 'react';
 
 import { CHAT, fill } from '../../../lib/chat-strings';
 import { copyImage, copyKeyShortcut, isCopyKey, isMac, menuCopyWanted, noteKeyCopy } from '../../../lib/copy-image';
 import { isWideImage } from '../../../lib/image-thumb';
+import { OpenInImages } from '../../../lib/images/open-in-images';
 import { HoverCard } from '../../arc/hover-card/hover-card';
 import { useCopyRun } from '../copy-action/copy-action';
 import {
@@ -67,6 +68,7 @@ export function ImageTiles({ images, itemClassName }: ImageTilesProps): ReactEle
   const store = usePictureStore();
   const [viewer, setViewer] = useState({ open: false, index: 0 });
   const tiles = useRef(new Map<number, HTMLButtonElement>()).current;
+  const openInImages = useContext(OpenInImages);
   const total = images.length;
   const loads = images.map((image) => loadOf(store, image));
   const wanted: PromptPictureWant[] = images.flatMap((image) =>
@@ -141,6 +143,14 @@ export function ImageTiles({ images, itemClassName }: ImageTilesProps): ReactEle
           const load = loads[index];
           return load?.state === 'ready' ? copyImage(load.blob) : Promise.reject(new Error('The image is not read'));
         }}
+        onOpenInImages={
+          openInImages === null
+            ? undefined
+            : (index) => {
+                const load = loads[index];
+                if (load?.state === 'ready') openInImages(load.blob, viewed[index]?.alt ?? '');
+              }
+        }
       />
     </>
   );

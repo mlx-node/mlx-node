@@ -23,6 +23,9 @@
       "path": "../asr"
     },
     {
+      "path": "../image"
+    },
+    {
       "path": "../rerank"
     }
   ]

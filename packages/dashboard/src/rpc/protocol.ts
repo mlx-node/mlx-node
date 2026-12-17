@@ -16,6 +16,7 @@
 import type { ApiResponse } from '../api/errors.js';
 import type { ChatHostEvent, ConversationEvent } from '../chat/types.js';
 import type { DownloadEvent } from '../download.js';
+import type { ImagesEvent } from '../images/types.js';
 import type { LiveEvent, LiveTopic } from '../live.js';
 import type { ApiCall } from '../runtime.js';
 import type { SystemOneJobSnapshot } from '../systemone.js';
@@ -51,6 +52,8 @@ export type RpcRequest =
   | ({ kind: 'chat'; id: number } & ChatScope)
   /** Open a System One job stream; `id` tags every `systemone` reply that follows. Closed by `unsubscribe`. */
   | { kind: 'systemone'; id: number; jobId: string }
+  /** Open the Images page's stream; `id` tags every `images` reply that follows. Closed by `unsubscribe`. */
+  | { kind: 'images'; id: number }
   /** Close the subscription (any kind) opened under `id`. Never answered. */
   | { kind: 'unsubscribe'; id: number };
 
@@ -59,7 +62,8 @@ export type RpcReply =
   | { kind: 'event'; id: number; event: DownloadEvent }
   | { kind: 'live'; id: number; event: LiveEvent }
   | { kind: 'chat'; id: number; event: ChatHostEvent | ConversationEvent }
-  | { kind: 'systemone'; id: number; event: SystemOneJobSnapshot };
+  | { kind: 'systemone'; id: number; event: SystemOneJobSnapshot }
+  | { kind: 'images'; id: number; event: ImagesEvent };
 
 /**
  * Whether an inbound payload is a well-formed request. A port is only as trusted
@@ -94,6 +98,7 @@ export function isRpcRequest(value: unknown): value is RpcRequest {
       );
     case 'systemone':
       return typeof msg.jobId === 'string' && msg.jobId !== '';
+    case 'images':
     case 'unsubscribe':
       return true;
     default:
@@ -113,6 +118,7 @@ export function isRpcReply(value: unknown): value is RpcReply {
     case 'live':
     case 'chat':
     case 'systemone':
+    case 'images':
       return typeof msg.event === 'object' && msg.event !== null;
     default:
       return false;

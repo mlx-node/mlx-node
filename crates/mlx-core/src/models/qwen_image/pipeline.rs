@@ -11,12 +11,15 @@ use std::time::Instant;
 
 use image::codecs::png::{CompressionType, FilterType as PngFilterType, PngEncoder};
 use image::imageops::FilterType;
-use image::{DynamicImage, ExtendedColorType, GenericImageView, ImageEncoder, RgbImage};
+use image::{
+    DynamicImage, ExtendedColorType, GenericImageView, ImageDecoder, ImageEncoder, ImageReader,
+    RgbImage,
+};
 use mlx_sys as sys;
 use napi::bindgen_prelude::*;
 use rand::RngExt;
 use tokenizers::Tokenizer;
-use tracing::info;
+use tracing::{info, warn};
 
 use crate::array::{DType, MxArray, clear_cache, synchronize_and_clear_cache};
 use crate::models::qwen2_5_vl::{Qwen2_5VlEncoder, Qwen2_5VlVisionConfig, smart_resize};
@@ -26,6 +29,7 @@ use crate::vision::validate::{MAX_IMAGE_BYTES, validate_and_decode_image_bytes_s
 
 use super::config::{FlowMatchSchedulerConfig, QwenImageTransformerConfig, QwenImageVaeConfig};
 use super::lora::LoraCollection;
+use super::run::{QwenImageRun, build_preview, encode_preview, encode_thumbnail};
 use super::scheduler::FlowMatchEulerDiscreteScheduler;
 use super::transformer::{
     QwenImageTransformer, infer_num_layers_from_gguf, known_lora_target_dims,
@@ -263,6 +267,20 @@ pub fn validate_ref_image_area(ref_image_area: u32) -> Result<()> {
     Ok(())
 }
 
+/// The size of one of `images` references when the caller names no area: 1 MP, or the largest one that leaves room for
+/// the others and `target_tokens` in [`MAX_DENOISER_IMAGE_TOKENS`].
+fn default_reference_size(ratio: f64, images: usize, target_tokens: usize) -> (u32, u32) {
+    let share = MAX_DENOISER_IMAGE_TOKENS.saturating_sub(target_tokens) / images.max(1);
+    let mut area = VAE_IMAGE_AREA;
+    loop {
+        let (w, h) = calculate_dimensions(area, ratio);
+        if (w / 16) as usize * (h / 16) as usize <= share || area < f64::from(MIN_REF_IMAGE_AREA) {
+            return (w, h);
+        }
+        area *= 0.98;
+    }
+}
+
 /// Validate all parameters for [`QwenImagePipeline::edit`] prior to decoding images or running models.
 pub fn validate_edit_params(params: &QwenImageEditParams) -> Result<()> {
     validate_prompt_bytes(&params.prompt, params.negative_prompt.as_deref())?;
@@ -323,6 +341,19 @@ pub fn calculate_dimensions(target_area: f64, ratio: f64) -> (u32, u32) {
     (w, h)
 }
 
+/// `img` turned the way the EXIF orientation of `bytes` says: cameras store a sideways picture and a tag.
+fn upright(mut img: DynamicImage, bytes: &[u8]) -> DynamicImage {
+    let orientation = ImageReader::new(Cursor::new(bytes))
+        .with_guessed_format()
+        .ok()
+        .and_then(|reader| reader.into_decoder().ok())
+        .and_then(|mut decoder| decoder.orientation().ok());
+    if let Some(orientation) = orientation {
+        img.apply_orientation(orientation);
+    }
+    img
+}
+
 /// Resize `img` directly to `(width, height)` as `DynamicImage::ImageRgb8` using
 /// bicubic (`FilterType::CatmullRom`) filtering.
 ///
@@ -374,6 +405,10 @@ pub fn image_to_vae_nhwc(img: &DynamicImage) -> Result<MxArray> {
 
 /// Convert a decoded NHWC image `[1, H, W, 3]` in `[-1.0, 1.0]` into PNG-encoded bytes.
 pub fn vae_nhwc_to_png(img_nhwc: &MxArray) -> Result<Vec<u8>> {
+    encode_png(&vae_nhwc_to_rgb(img_nhwc)?)
+}
+
+fn vae_nhwc_to_rgb(img_nhwc: &MxArray) -> Result<RgbImage> {
     let shape = img_nhwc.shape()?;
     if shape.len() != 4 || shape[0] != 1 || shape[3] != 3 {
         return Err(Error::new(
@@ -439,30 +474,29 @@ pub fn vae_nhwc_to_png(img_nhwc: &MxArray) -> Result<Vec<u8>> {
     };
     let rgb_bytes = u8_img.to_uint8()?;
 
-    let expected_len = (w as usize)
-        .checked_mul(h as usize)
-        .and_then(|n| n.checked_mul(3))
-        .ok_or_else(|| {
-            Error::from_reason(format!(
-                "vae_nhwc_to_png: pixel buffer size overflow for {w}x{h} RGB image"
-            ))
-        })?;
-    if rgb_bytes.len() != expected_len {
-        return Err(Error::from_reason(format!(
+    RgbImage::from_raw(w, h, rgb_bytes).ok_or_else(|| {
+        Error::from_reason(format!(
             "vae_nhwc_to_png: pixel buffer size mismatch for {w}x{h} RGB image"
-        )));
-    }
+        ))
+    })
+}
 
+fn encode_png(rgb: &RgbImage) -> Result<Vec<u8>> {
     // Pre-allocate and use single-pass `Up` PNG filtering instead of `PngEncoder::new`'s
     // 5-pass `Adaptive` filter search (100% lossless PNG, ~5-8 ms faster at 1024²).
-    let mut png_bytes = Vec::with_capacity(expected_len);
+    let mut png_bytes = Vec::with_capacity(rgb.as_raw().len());
     let encoder = PngEncoder::new_with_quality(
         Cursor::new(&mut png_bytes),
         CompressionType::Fast,
         PngFilterType::Up,
     );
     encoder
-        .write_image(&rgb_bytes, w, h, ExtendedColorType::Rgb8)
+        .write_image(
+            rgb.as_raw(),
+            rgb.width(),
+            rgb.height(),
+            ExtendedColorType::Rgb8,
+        )
         .map_err(|e| Error::from_reason(format!("Failed to encode PNG image: {e}")))?;
     Ok(png_bytes)
 }
@@ -557,6 +591,8 @@ pub struct QwenImageEditParams {
 #[derive(Debug, Clone)]
 pub struct QwenImageOutput {
     pub png: Vec<u8>,
+    /// JPEG of the picture, at most [`THUMBNAIL_SIDE`] px on its longest side.
+    pub thumbnail: Vec<u8>,
     pub width: u32,
     pub height: u32,
     pub seed: u64,
@@ -834,6 +870,47 @@ fn encode_reference_vae_latents(
     Ok(image_latents)
 }
 
+/// What a step preview needs besides the latents.
+#[derive(Clone, Copy)]
+struct PreviewTarget<'a> {
+    vae: &'a AutoencoderKLQwenImage,
+    height: u32,
+    width: u32,
+}
+
+/// A submitted denoising step: its latents and, for a watched run, its preview.
+struct SubmittedStep {
+    latents: MxArray,
+    preview: Option<MxArray>,
+}
+
+impl SubmittedStep {
+    fn arrays(&self) -> Vec<&MxArray> {
+        std::iter::once(&self.latents)
+            .chain(self.preview.as_ref())
+            .collect()
+    }
+
+    /// Wait for the step, then report it as `done` of `total`.
+    fn finish(&self, run: &mut QwenImageRun, done: usize, total: usize) -> Result<()> {
+        MxArray::eval_arrays_with_context(&self.arrays(), "qwen_image_denoise_pipeline_wait")?;
+        self.report(run, done, total);
+        Ok(())
+    }
+
+    fn report(&self, run: &mut QwenImageRun, done: usize, total: usize) {
+        if !run.is_watched() {
+            return;
+        }
+        let preview = self.preview.as_ref().and_then(|rgb| {
+            encode_preview(rgb)
+                .inspect_err(|error| warn!(%error, "Qwen-Image step preview failed"))
+                .ok()
+        });
+        run.emit(done, total, preview);
+    }
+}
+
 fn denoise_latents(
     transformer: &QwenImageTransformer,
     mut latents: MxArray,
@@ -844,6 +921,8 @@ fn denoise_latents(
     target_seq_len: usize,
     scheduler: &FlowMatchEulerDiscreteScheduler,
     true_cfg_scale: f32,
+    run: &mut QwenImageRun,
+    preview: Option<PreviewTarget<'_>>,
 ) -> Result<MxArray> {
     let timesteps = scheduler.timesteps();
     let num_train_timesteps = scheduler.config().num_train_timesteps as f64;
@@ -914,10 +993,29 @@ fn denoise_latents(
     }
     MxArray::async_eval_arrays_with_context(&prepare_arrays, "qwen_image_prepare_text")?;
 
-    let mut prev_step_latents: Option<MxArray> = None;
+    let mut submitted: Option<SubmittedStep> = None;
     let total_steps = timesteps.len();
+    run.emit(0, total_steps, None);
 
     for (step_idx, &timestep) in timesteps.iter().enumerate() {
+        // The transformer submits blocks while it builds a step, which waits for the GPU. A watched
+        // run therefore hears of a step before the next one is built.
+        if run.is_watched()
+            && let Some(prev) = submitted.take()
+        {
+            prev.finish(run, step_idx, total_steps)?;
+        }
+        if let Err(cancelled) = run.check() {
+            // Nothing may stay in flight: a later run must not meet this run's GPU error.
+            if let Some(prev) = submitted.take() {
+                MxArray::eval_arrays_with_context(
+                    &prev.arrays(),
+                    "qwen_image_denoise_cancel_drain",
+                )?;
+            }
+            crate::array::memory::synchronize_checked("qwen_image_denoise_cancel_drain")?;
+            return Err(cancelled);
+        }
         let t_sigma = (timestep / num_train_timesteps) as f32;
         let latents_bf16 = if latents.dtype()? == DType::BFloat16 {
             latents.clone()
@@ -973,42 +1071,60 @@ fn denoise_latents(
             cond_pred
         };
 
+        let step_preview = preview.and_then(|target| {
+            build_preview(
+                target.vae,
+                &latents,
+                &noise_pred,
+                timestep / num_train_timesteps,
+                target.height,
+                target.width,
+            )
+            .inspect_err(|error| warn!(%error, "Qwen-Image step preview failed"))
+            .ok()
+        });
         latents = scheduler.step(&noise_pred, step_idx, &latents)?;
+        let step = SubmittedStep {
+            latents: latents.clone(),
+            preview: step_preview,
+        };
 
         if step_idx + 1 < total_steps {
             // Double-buffered pipelining: submit intermediate step `i` asynchronously so
             // Metal keeps the GPU saturated with zero inter-step bubble, then wait for
             // step `i - 1` so at most 2 steps remain in flight (bounding peak memory even
             // for 50-step runs).
-            MxArray::async_eval_arrays_with_context(&[&latents], "qwen_image_denoise_step")?;
-            if let Some(prev) = prev_step_latents.take() {
-                MxArray::eval_arrays_with_context(&[&prev], "qwen_image_denoise_pipeline_wait")?;
+            MxArray::async_eval_arrays_with_context(&step.arrays(), "qwen_image_denoise_step")?;
+            if let Some(prev) = submitted.take() {
+                prev.finish(run, step_idx, total_steps)?;
             }
-            prev_step_latents = Some(latents.clone());
+            submitted = Some(step);
         } else {
-            // Final step: evaluate synchronously (never async_eval + eval) and verify
-            // stream completion so any prior or final Metal command-buffer error surfaces
-            // immediately instead of being swallowed before offload/VAE decode.
-            MxArray::eval_arrays_with_context(&[&latents], "qwen_image_denoise_final")?;
-            if let Some(prev) = prev_step_latents.take() {
-                MxArray::eval_arrays_with_context(&[&prev], "qwen_image_denoise_pipeline_wait")?;
+            // Final step: evaluate synchronously and verify stream completion so any prior or
+            // final Metal command-buffer error surfaces immediately instead of being swallowed
+            // before offload/VAE decode.
+            MxArray::eval_arrays_with_context(&step.arrays(), "qwen_image_denoise_final")?;
+            if let Some(prev) = submitted.take() {
+                prev.finish(run, step_idx, total_steps)?;
             }
             crate::array::memory::synchronize_checked("qwen_image_denoise_final")?;
+            step.report(run, total_steps, total_steps);
         }
     }
 
     Ok(latents)
 }
 
-fn decode_latents_to_png(
+/// The PNG and the JPEG thumbnail of the picture `latents` holds.
+fn decode_latents(
     vae: &AutoencoderKLQwenImage,
     latents: &MxArray,
     height: u32,
     width: u32,
-) -> Result<Vec<u8>> {
+) -> Result<(Vec<u8>, Vec<u8>)> {
     let unpacked = unpack_latents_nhwc(latents, height as usize, width as usize)?;
-    let decoded = vae.decode(&unpacked)?;
-    vae_nhwc_to_png(&decoded)
+    let rgb = vae_nhwc_to_rgb(&vae.decode(&unpacked)?)?;
+    Ok((encode_png(&rgb)?, encode_thumbnail(&rgb)?))
 }
 
 impl QwenImagePipeline {
@@ -1261,6 +1377,16 @@ impl QwenImagePipeline {
             .ok_or_else(|| Error::from_reason("QwenImagePipeline: VAE is not loaded"))
     }
 
+    fn preview_target(
+        &self,
+        run: &QwenImageRun,
+        height: u32,
+        width: u32,
+    ) -> Option<PreviewTarget<'_>> {
+        let vae = self.vae.as_ref().filter(|_| run.is_watched())?;
+        Some(PreviewTarget { vae, height, width })
+    }
+
     fn load_offloaded_transformer(&self) -> Result<QwenImageTransformer> {
         let lora = if let Some(ref lora_path) = self.config.lora_path {
             let known_targets = known_lora_target_dims(&self.effective_transformer_config);
@@ -1313,7 +1439,17 @@ impl QwenImagePipeline {
 
     /// Run text-to-image generation (`Qwen-Image-2512`).
     pub fn generate(&mut self, params: QwenImageGenerateParams) -> Result<QwenImageOutput> {
+        self.generate_with(params, &mut QwenImageRun::default())
+    }
+
+    /// [`Self::generate`] that reports each step to `run` and stops when `run` is cancelled.
+    pub fn generate_with(
+        &mut self,
+        params: QwenImageGenerateParams,
+        run: &mut QwenImageRun,
+    ) -> Result<QwenImageOutput> {
         validate_generate_params(&params)?;
+        run.check()?;
 
         // Keep Metal GPU working set wired for the duration of generation:
         // resident mode reuses the model-lifetime `WiredResidency` lease without
@@ -1347,6 +1483,11 @@ impl QwenImagePipeline {
         };
         let encode_ms = encode_start.elapsed().as_secs_f64() * 1000.0;
 
+        run.check()?;
+        if run.is_watched() {
+            self.ensure_vae()?;
+        }
+
         // Stage 2: Flow-matching MMDiT denoising
         let denoise_start = Instant::now();
         let target_h_patches = (params.height / 16) as usize;
@@ -1356,6 +1497,7 @@ impl QwenImagePipeline {
 
         let init_latents = self.sample_initial_latents(params.height, params.width, seed)?;
         let scheduler = self.build_scheduler(params.steps, target_seq_len);
+        let preview = self.preview_target(run, params.height, params.width);
 
         let latents = if self.config.offload {
             let transformer = self.load_offloaded_transformer()?;
@@ -1369,6 +1511,8 @@ impl QwenImagePipeline {
                 target_seq_len,
                 &scheduler,
                 params.true_cfg_scale,
+                run,
+                preview,
             )?;
             drop(transformer);
             drop(prompt_embeds);
@@ -1389,6 +1533,8 @@ impl QwenImagePipeline {
                 target_seq_len,
                 &scheduler,
                 params.true_cfg_scale,
+                run,
+                preview,
             )?;
             drop(prompt_embeds);
             drop(neg_prompt_embeds);
@@ -1397,9 +1543,10 @@ impl QwenImagePipeline {
         let denoise_ms = denoise_start.elapsed().as_secs_f64() * 1000.0;
 
         // Stage 3: VAE decode + PNG encode (keep 242 MB VAE resident even in offload mode)
+        run.check()?;
         let decode_start = Instant::now();
         let vae = self.ensure_vae()?;
-        let png = decode_latents_to_png(vae, &latents, params.height, params.width)?;
+        let (png, thumbnail) = decode_latents(vae, &latents, params.height, params.width)?;
         drop(latents);
         if self.config.offload {
             synchronize_and_clear_cache();
@@ -1410,6 +1557,7 @@ impl QwenImagePipeline {
 
         Ok(QwenImageOutput {
             png,
+            thumbnail,
             width: params.width,
             height: params.height,
             seed,
@@ -1422,7 +1570,17 @@ impl QwenImagePipeline {
 
     /// Run multi-image editing (`Qwen-Image-Edit-2511`).
     pub fn edit(&mut self, params: QwenImageEditParams) -> Result<QwenImageOutput> {
+        self.edit_with(params, &mut QwenImageRun::default())
+    }
+
+    /// [`Self::edit`] that reports each step to `run` and stops when `run` is cancelled.
+    pub fn edit_with(
+        &mut self,
+        params: QwenImageEditParams,
+        run: &mut QwenImageRun,
+    ) -> Result<QwenImageOutput> {
         validate_edit_params(&params)?;
+        run.check()?;
 
         let mmproj_path = self.config.mmproj_path.clone().ok_or_else(|| {
             Error::new(
@@ -1432,7 +1590,11 @@ impl QwenImagePipeline {
         })?;
 
         let encode_start = Instant::now();
-        let ref_image_area = f64::from(params.ref_image_area.unwrap_or(1024 * 1024));
+        // With no size the target is 1 MP, which its rounded sides take to less than 4,400 tokens.
+        let target_tokens = match (params.width, params.height) {
+            (Some(w), Some(h)) => (w / 16) as usize * (h / 16) as usize,
+            _ => 4_400,
+        };
 
         // When the text encoder is already resident, resolve its exact Qwen2.5-VL vision
         // geometry once so each condition image resizes directly to its final `smart_resize`
@@ -1461,6 +1623,7 @@ impl QwenImagePipeline {
                     format!("{} (QwenImagePipeline::edit: input image {idx})", e.reason),
                 )
             })?;
+            let img = upright(img, bytes);
             let (w, h) = img.dimensions();
             if w == 0 || h == 0 {
                 return Err(Error::new(
@@ -1538,7 +1701,10 @@ impl QwenImagePipeline {
                 _ => (cond_w, cond_h),
             };
 
-            let (vae_w, vae_h) = calculate_dimensions(ref_image_area, ratio);
+            let (vae_w, vae_h) = match params.ref_image_area {
+                Some(area) => calculate_dimensions(f64::from(area), ratio),
+                None => default_reference_size(ratio, params.images.len(), target_tokens),
+            };
             ref_img_shapes.push((1usize, (vae_h / 16) as usize, (vae_w / 16) as usize));
 
             // Produce `vlm_img` directly in `ImageRgb8` at `(vlm_w, vlm_h)` so
@@ -1721,10 +1887,13 @@ impl QwenImagePipeline {
         drop(vlm_images);
         let encode_ms = encode_start.elapsed().as_secs_f64() * 1000.0;
 
+        run.check()?;
+
         // Stage 2: Flow-matching MMDiT denoising over [target_latents, image_latents]
         let denoise_start = Instant::now();
         let init_latents = self.sample_initial_latents(height, width, seed)?;
         let scheduler = self.build_scheduler(params.steps, target_seq_len);
+        let preview = self.preview_target(run, height, width);
 
         let latents = if self.config.offload {
             let transformer = self.load_offloaded_transformer()?;
@@ -1738,6 +1907,8 @@ impl QwenImagePipeline {
                 target_seq_len,
                 &scheduler,
                 params.true_cfg_scale,
+                run,
+                preview,
             )?;
             drop(transformer);
             drop(image_latents);
@@ -1759,6 +1930,8 @@ impl QwenImagePipeline {
                 target_seq_len,
                 &scheduler,
                 params.true_cfg_scale,
+                run,
+                preview,
             )?;
             drop(image_latents);
             drop(prompt_embeds);
@@ -1768,9 +1941,10 @@ impl QwenImagePipeline {
         let denoise_ms = denoise_start.elapsed().as_secs_f64() * 1000.0;
 
         // Stage 3: VAE decode target latents + PNG encode (keep 242 MB VAE resident even in offload mode)
+        run.check()?;
         let decode_start = Instant::now();
         let vae = self.ensure_vae()?;
-        let png = decode_latents_to_png(vae, &latents, height, width)?;
+        let (png, thumbnail) = decode_latents(vae, &latents, height, width)?;
         drop(latents);
         if self.config.offload {
             synchronize_and_clear_cache();
@@ -1781,6 +1955,7 @@ impl QwenImagePipeline {
 
         Ok(QwenImageOutput {
             png,
+            thumbnail,
             width,
             height,
             seed,
@@ -1796,6 +1971,57 @@ impl QwenImagePipeline {
 mod tests {
     use super::*;
     use image::Rgb;
+    use image::codecs::jpeg::JpegEncoder;
+
+    #[test]
+    fn every_allowed_number_of_references_fits() {
+        assert_eq!(default_reference_size(1.0, 1, 4_400), (1024, 1024));
+        assert_eq!(default_reference_size(1.0, 6, 4_400), (1024, 1024));
+        for target_tokens in [4_096, 104 * 58, 96 * 96] {
+            for images in 1..=MAX_EDIT_IMAGES {
+                for ratio in [0.1, 0.25, 9.0 / 16.0, 0.75, 1.0, 1.5, 16.0 / 9.0, 3.0, 10.0] {
+                    let (w, h) = default_reference_size(ratio, images, target_tokens);
+                    let tokens = (w / 16 * (h / 16)) as usize * images + target_tokens;
+                    assert!(
+                        tokens <= MAX_DENOISER_IMAGE_TOKENS,
+                        "{images} of {w}x{h}: {tokens}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_photo_stored_on_its_side_is_turned() {
+        let mut plain = Vec::new();
+        let stored = RgbImage::from_fn(32, 16, |x, _| {
+            if x < 16 {
+                Rgb([250, 0, 0])
+            } else {
+                Rgb([0, 0, 250])
+            }
+        });
+        JpegEncoder::new_with_quality(Cursor::new(&mut plain), 95)
+            .write_image(stored.as_raw(), 32, 16, ExtendedColorType::Rgb8)
+            .unwrap();
+        let decode = |bytes: &[u8]| upright(image::load_from_memory(bytes).unwrap(), bytes);
+        assert_eq!(decode(&plain).dimensions(), (32, 16));
+
+        // Orientation 6: turn the stored picture 90 degrees clockwise.
+        let exif = b"Exif\0\0MM\0*\0\0\0\x08\0\x01\x01\x12\0\x03\0\0\0\x01\0\x06\0\0\0\0\0\0";
+        let mut tagged = plain[..2].to_vec();
+        tagged.extend([0xff, 0xe1]);
+        tagged.extend((exif.len() as u16 + 2).to_be_bytes());
+        tagged.extend(exif);
+        tagged.extend(&plain[2..]);
+        let turned = decode(&tagged).to_rgb8();
+        assert_eq!(turned.dimensions(), (16, 32));
+        assert!(
+            turned.get_pixel(8, 4)[0] > 200,
+            "the left side goes to the top"
+        );
+        assert!(turned.get_pixel(8, 28)[2] > 200);
+    }
 
     #[test]
     fn test_calculate_dimensions() {

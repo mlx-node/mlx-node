@@ -35,3 +35,8 @@ export function desktopSupervisorStatePath(): string {
 export function systemOneHistoryPath(): string {
   return join(mlxNodeHome(), 'desktop', 'systemone-history.json');
 }
+
+/** The pictures the Images page made, in one folder per day. */
+export function imagesDir(): string {
+  return join(mlxNodeHome(), 'images');
+}

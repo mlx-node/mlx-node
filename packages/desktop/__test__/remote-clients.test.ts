@@ -282,7 +282,7 @@ describe('Mode 2: createRemoteEngineProxy', () => {
     expect(isAbsolute(models[1]!.path)).toBe(true);
   });
 
-  it('excludes non-chat ASR, TTS, and rerank checkpoints from converted remote models while keeping chat and decision models', () => {
+  it('excludes non-chat ASR, TTS, rerank, and picture models from converted remote models while keeping chat and decision models', () => {
     const models = convertRemoteModelsPayload(
       {
         object: 'list',
@@ -291,6 +291,7 @@ describe('Mode 2: createRemoteEngineProxy', () => {
           { id: 'qwen3-tts-0.6b', modality: 'audio', task: 'tts', model_family: 'qwen3-tts' },
           { id: 'harrier-rerank', modality: 'text', task: 'rerank', model_family: 'harrier' },
           { id: 'audio-only-model', modality: 'audio' },
+          { id: 'Qwen-Image-2512', modality: 'image', task: 'text-to-image' },
           { id: 'qwen3-32b-4bit', model_family: 'qwen3', supports_images: true },
           { id: 'clairic-extractor', model_family: 'clairic', kind: 'decision' },
         ],
@@ -1229,6 +1230,10 @@ async function createMockStudioRpcServer(
         liveListeners.delete(listener);
       };
     },
+    watchImages(listener): () => void {
+      listener({ jobs: [], failures: [], images: [] });
+      return () => {};
+    },
   };
 
   const server = https.createServer(createPqTlsServerOptions(identity));
@@ -1389,6 +1394,10 @@ describe('Mode 1: createRemoteControlBridge', () => {
     expect((fsRes as { ok: true; body: { path: string } }).body.path).toBe('/Users/studio/projects');
     expect(studio.receivedCalls.some((c) => c.path === '/api/remote/fs?path=%2FUsers%2Fstudio%2Fprojects')).toBe(true);
     expect(localCallsReceived.some((c) => c.path.startsWith('/api/remote/fs?'))).toBe(false);
+
+    // 4. The Images page's stream is Mac Studio's
+    const images = await new Promise((resolve) => client.subscribeImages(resolve));
+    expect(images).toEqual({ jobs: [], failures: [], images: [] });
   });
 
   it('refuses /api/onepassword* in place: no account id or sign-in address reaches the controlled Mac', async () => {
