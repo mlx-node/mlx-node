@@ -1,3 +1,4 @@
+import PortatoKit
 import SwiftUI
 
 struct MarkdownView: View {
@@ -76,18 +77,21 @@ private struct MarkdownList: View {
 struct CodeBlock: View {
   let language: String
   let text: String
+  @State private var painter = CodePainter()
+
+  private var known: CodeLanguage? { CodeLanguage(fence: language) }
 
   var body: some View {
     VStack(alignment: .leading, spacing: 0) {
       HStack {
-        Text(language.isEmpty ? "Code" : language).font(.ui(.caption)).foregroundStyle(Theme.tertiary)
+        Text(known?.name ?? (language.isEmpty ? "Code" : language)).font(.ui(.caption)).foregroundStyle(Theme.tertiary)
         Spacer()
         CopyButton(text: text, label: "Copy code")
       }
       .padding(.leading, 12)
       .frame(height: 36)
       ScrollView(.horizontal) {
-        Text(text).font(.code(.footnote)).lineSpacing(3).fixedSize()
+        Text(painter.paint(text, known)).font(.code(.footnote)).lineSpacing(3).fixedSize()
           .padding([.horizontal, .bottom], 12)
       }
       .scrollIndicators(.hidden)
