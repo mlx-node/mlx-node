@@ -653,6 +653,11 @@ export class Conversation {
     this.clearTimer();
   }
 
+  /** The title as the list row shows it. */
+  shownTitle(): string {
+    return redactTitle(this.info.title, this.needles());
+  }
+
   publicInfo(): ConversationInfo {
     const info: ConversationInfo = { ...this.info, perfMetrics: this.info.perfMetrics === true };
     const cwd = info.mode === 'work' ? info.cwd : null;

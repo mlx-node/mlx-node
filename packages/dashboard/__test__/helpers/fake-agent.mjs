@@ -3336,6 +3336,7 @@ async function runPrompt(id, params) {
         call.tool_name === 'mlx_web__web_fetch' ||
         call.tool_name === 'mlx_gmail__gmail_search' ||
         call.tool_name === 'mlx_gmail__gmail_read' ||
+        call.tool_name === 'mlx_gmail__gmail_draft' ||
         call.tool_name.startsWith('mlx_browser__browser_');
       const failed = (text, message) =>
         update(session, 'tool_call_update', {
@@ -4441,7 +4442,8 @@ async function listRunning(id, params) {
 // A `schedule` step: `scheduler_create` makes a schedule (`scheduled_task_created` before the tool result); at its gate
 // `scheduled_task_deleted` with `reason` (default `expired`). With `fireAfterMs` it fires once then (`scheduler/actor.rs`):
 // its run is a background subagent (`subagent_spawned`, stored), then `scheduled_task_fired` names that run (live only,
-// never stored), and the run ends after `runMs` (default 3 s) with `subagent_finished` and no wake.
+// never stored), and the run ends after `runMs` (default 3 s) with `subagent_finished`, and with `wake: true` the wake
+// turn `subagent-completed-<run>`. `once: true`: a one-time schedule, which the agent removes as its run starts.
 function scheduleStep(session, s, toolCallId) {
   const taskId = s.taskId ?? `sched-${toolCallId}`;
   const prompt = s.prompt ?? 'Check the deploy';
@@ -4521,6 +4523,12 @@ async function fireSchedule(session, taskId, prompt, every, s) {
     },
   });
   record({ kind: 'schedule-fire', taskId, child });
+  if (s.once === true && session.schedules.delete(taskId)) {
+    xaiUpdate(session, '_x.ai/scheduled_task_deleted', 'scheduled_task_deleted', {
+      task_id: taskId,
+      reason: 'completed',
+    });
+  }
   await sleep(s.runMs ?? 3_000);
   if (!helpers.delete(child)) return;
   update(
@@ -4536,10 +4544,17 @@ async function fireSchedule(session, taskId, prompt, every, s) {
       tokens_used: 900,
       total_tokens_used: 2600,
       output: 'Checked.',
-      will_wake: false,
+      will_wake: s.wake === true,
     },
     true,
   );
+  if (s.wake === true) {
+    await wakeTurn(session, `subagent-completed-${child}`, {
+      ...s,
+      wakeText: `A subagent finished: ${prompt}`,
+      wakeAnswer: 'Nothing new.',
+    });
+  }
 }
 
 /**

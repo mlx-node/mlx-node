@@ -65,7 +65,7 @@ export function handleImagesState(ctx: ImagesContext): Promise<unknown> {
 }
 
 export function handleImagesRun(ctx: ImagesContext, req: ApiRequest): Promise<unknown> {
-  return service(ctx).run(readRunInput(requireBody(req)));
+  return service(ctx).run(readRunInput(requireBody(req)), req.peer === true);
 }
 
 export function handleImagesJobCancel(ctx: ImagesContext, req: ApiRequest): Promise<unknown> {
@@ -73,7 +73,7 @@ export function handleImagesJobCancel(ctx: ImagesContext, req: ApiRequest): Prom
 }
 
 export function handleImagesFailureRetry(ctx: ImagesContext, req: ApiRequest): Promise<unknown> {
-  return service(ctx).retry(idParam(req));
+  return service(ctx).retry(idParam(req), req.peer === true);
 }
 
 export function handleImagesFailureDelete(ctx: ImagesContext, req: ApiRequest): Promise<unknown> {

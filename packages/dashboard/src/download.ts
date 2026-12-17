@@ -77,6 +77,7 @@ import { basename, dirname, join, resolve, sep, win32 } from 'node:path';
 
 import { downloadFileToCacheDir, getRepoFolderName, listFiles, type ListFileEntry, modelInfo } from '@huggingface/hub';
 import { type CatalogTarget, catalogTargetForSlug, catalogTargets, catalogUpdateRepos } from '@mlx-node/agent/catalog';
+import { discoverImageModels, IMAGE_MODEL_NAMES } from '@mlx-node/image/catalog';
 import { isDraftCompanion } from '@mlx-node/lm/draft-companion';
 import { isGgufEngramName, isGgufProjectorName } from '@mlx-node/lm/model-discovery';
 
@@ -1424,8 +1425,42 @@ function jobKind(job: Pick<JobState, 'adopt' | 'replace' | 'locate'>): DownloadJ
   return 'install';
 }
 
+/** The jobs of one model ended: a build with its companion draft, or the files of the picture models. */
+export interface ModelDownloadEnd {
+  /** The last of the jobs. */
+  id: string;
+  /** Display names, at least one. */
+  models: string[];
+  /** One of the jobs failed. */
+  failed: boolean;
+  /** When the person asked for the first of them (epoch ms). */
+  startedAt: number;
+  /** A paired device asked for the last one. */
+  fromPeer: boolean;
+}
+
+/** The jobs with the same key make one model; the picture models share files, so their files are one. */
+function modelKey(target: CatalogTarget): string {
+  return target.kind === 'part' ? 'pictures' : `entry:${target.entry.label}`;
+}
+
+function modelNames(targets: readonly CatalogTarget[]): string[] {
+  const names = new Set<string>();
+  for (const target of targets) {
+    if (target.kind === 'build') return [target.entry.label];
+    if (target.kind === 'draft') names.add(target.entry.draft?.label ?? target.entry.label);
+    // A file both picture models load names neither.
+    else if (target.part.tasks.length === 1) names.add(IMAGE_MODEL_NAMES[target.part.tasks[0]!]);
+  }
+  if (names.size > 0) return [...names];
+  return targets.slice(0, 1).map((target) => (target.kind === 'part' ? target.part.label : target.slug));
+}
+
 interface JobState {
   id: string;
+  startedAt: number;
+  /** A paired device asked for it. */
+  fromPeer: boolean;
   /** The folder the job installs to under the models directory: the key of a job. */
   slug: string;
   /** The catalog build, draft or part that installs to {@link slug}, looked up when the job was accepted. */
@@ -1559,6 +1594,13 @@ export class DownloadManager {
   private readonly moveToTrash: (path: string) => Promise<void>;
   /** Called when a job left its model in the models folder, before its `done` event. Must not throw. */
   private readonly onInstalled: (() => void) | undefined;
+  /**
+   * Called once for each model whose jobs all ended, unless the person cancelled one of them or a picture model still
+   * misses a file. Must not throw.
+   */
+  private readonly onEnded: ((end: ModelDownloadEnd) => void) | undefined;
+  /** The ended jobs of each model with a job that has not ended, by {@link modelKey}. */
+  private readonly endedOf = new Map<string, JobState[]>();
   /** Platform whose catalog targets this manager serves (defaults to `process.platform`). */
   private readonly platform: NodeJS.Platform;
 
@@ -1571,10 +1613,12 @@ export class DownloadManager {
     diskDeadlineMs?: number;
     moveToTrash?: (path: string) => Promise<void>;
     onInstalled?: () => void;
+    onEnded?: (end: ModelDownloadEnd) => void;
     platform?: NodeJS.Platform;
   }) {
     this.modelsDir = opts.modelsDir;
     this.onInstalled = opts.onInstalled;
+    this.onEnded = opts.onEnded;
     this.platform = opts.platform ?? process.platform;
     this.cacheDir = opts.cacheDir ?? DEFAULT_CACHE_DIR;
     this.fetchImpl = opts.fetchImpl ?? globalThis.fetch;
@@ -1617,11 +1661,11 @@ export class DownloadManager {
    * holds the folder is refused. `locate` makes the job a Locate, by the same rules with {@link planLocate}, except
    * that only the active Locate's own token hands back its id.
    *
-   * Answers the job's id, the repository it downloads, and its kind.
+   * `fromPeer`: a paired device asks. Answers the job's id, the repository it downloads, and its kind.
    */
   start(
     slug: string,
-    opts?: { replaceBlocker?: ReplaceBlocker; adopt?: string; locate?: string },
+    opts?: { replaceBlocker?: ReplaceBlocker; adopt?: string; locate?: string; fromPeer?: boolean },
   ): { id: string; repo: string; kind: DownloadJobKind } {
     if (this.closed) throw new DownloadsClosedError();
     // `hidden` entries are unpublished repos. They stay in MODEL_CATALOG so a
@@ -1660,6 +1704,8 @@ export class DownloadManager {
     const id = randomUUID();
     const job: JobState = {
       id,
+      startedAt: Date.now(),
+      fromPeer: opts?.fromPeer === true,
       slug,
       target,
       repo: target.repo,
@@ -2488,6 +2534,37 @@ export class DownloadManager {
     if (event.type === 'start') this.startEvent.set(event.id, event);
     this.lastEvent.set(event.id, event);
     this.emitter.emit(event.id, event);
+    if (event.type === 'done' || event.type === 'error' || event.type === 'cancelled') this.jobEnded(event.id);
+  }
+
+  private jobEnded(id: string): void {
+    const job = this.jobsById.get(id);
+    if (job === undefined) return;
+    const key = modelKey(job.target);
+    // Another try of the same file takes the place of the one before it.
+    const ended = [...(this.endedOf.get(key) ?? []).filter(({ slug }) => slug !== job.slug), job];
+    for (const other of this.jobsById.values()) {
+      if (isTerminal(other.state) || modelKey(other.target) !== key) continue;
+      this.endedOf.set(key, ended);
+      return;
+    }
+    this.endedOf.delete(key);
+    // With one job cancelled the model is not whole, and the person who cancelled it was at the page.
+    if (ended.some(({ state }) => state === 'cancelled')) return;
+    const targets = ended.map(({ target }) => target);
+    const failed = ended.some(({ state }) => state === 'error');
+    const tell = (models: string[]): void =>
+      this.onEnded?.({ id, models, failed, startedAt: ended[0]!.startedAt, fromPeer: job.fromPeer });
+    if (failed || job.target.kind !== 'part') {
+      tell(modelNames(targets));
+      return;
+    }
+    // A device asks for the files one by one, so a lost connection can leave the rest of them out.
+    const tasks = new Set(targets.flatMap((target) => (target.kind === 'part' ? target.part.tasks : [])));
+    void discoverImageModels(this.modelsDir).then((whole) => {
+      const models = whole.filter(({ task }) => tasks.has(task)).map(({ name }) => name);
+      if (models.length > 0) tell(models);
+    });
   }
 
   private makeCountingFetch(): typeof fetch {

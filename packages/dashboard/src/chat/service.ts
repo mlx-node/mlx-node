@@ -46,6 +46,8 @@ import {
 } from '../agent-sessions/writes.js';
 import { ApiError } from '../api/errors.js';
 import type { LiveEvent, RuntimeLive, RuntimeLiveModel } from '../live.js';
+import type { ConversationFacts, NoticeTracker, RunFacts, WatchOrigin, WorkEnd } from '../notices/tracker.js';
+import { requestWords } from '../notices/words.js';
 import type { LoginsSource } from '../onepassword/agent-logins.js';
 import type { ChatScope } from '../rpc/protocol.js';
 import type { SessionInfoFacts } from './acp/messages.js';
@@ -77,7 +79,12 @@ import {
   readPdfCommand,
 } from './agent/pdf-tool.js';
 import type { PdfFacts } from './agent/permissions.js';
-import { ALLOW_ONCE_OPTION_ID, type ChatPromptSkills, REJECT_ONCE_OPTION_ID } from './agent/profiles.js';
+import {
+  ALLOW_ONCE_OPTION_ID,
+  type ChatPromptSkills,
+  GMAIL_SERVER_NAME,
+  REJECT_ONCE_OPTION_ID,
+} from './agent/profiles.js';
 import { tempRoots, type AllowedRoot } from './agent/roots.js';
 import { UNLOAD_MAX_MS, unloadModels } from './agent/select-model.js';
 import { visibleText } from './agent/visible-text.js';
@@ -139,6 +146,7 @@ import { Conversation, type ConversationSink, type HostView } from './conversati
 import { PermissionDraft } from './draft-mode.js';
 import type { GmailService } from './gmail-account/service.js';
 import type { GmailState } from './gmail-account/types.js';
+import { parseGmailResultText } from './gmail/result-text.js';
 import { readWorkIndexSync, writeWorkIndex, type WorkIndex } from './index-file.js';
 import { type LiveAnswer, LivePictures } from './live-pictures.js';
 import { readModelWindowsSync, writeModelWindows } from './model-windows.js';
@@ -158,7 +166,7 @@ import {
 import type { ProvidersService } from './providers/service.js';
 import type { ProviderSource } from './providers/source.js';
 import { ConversationQueue, QUEUE_FULL_MESSAGE, type QueueRow } from './queue.js';
-import { needleList, redactText } from './redact.js';
+import { needleList, redactDeep, redactText } from './redact.js';
 import { answerEnd, planFiles, rewindCounts, targetOf } from './rewind-target.js';
 import { chatRouteError, folderNotMadeError, routeError, workGitError } from './route-errors.js';
 import {
@@ -201,6 +209,7 @@ import {
   type QueueHold,
   type RewindMode,
   type RewindPlan,
+  type RunView,
   type SubagentMessageResult,
   type ThinkingLevel,
   type TurnOutcome,
@@ -229,7 +238,7 @@ import { readWorkSettingsSync, type WorkSettings, writeWorkSettings } from './wo
 export const CREATE_BUDGET_MS = 20_000;
 /** The host stream sends at most one `state` per this. */
 export const STATE_COALESCE_MS = 100;
-/** With no window attached for this long, open Work requests are denied: nobody is left to answer them. */
+/** With nobody left to answer them for this long, open requests are denied. */
 export const PAGE_GONE_MS = 60_000;
 /** Session text routes wait this long at most for the Keychain before they redact with what is known. */
 export const NEEDLES_WAIT_MS = 10_000;
@@ -432,6 +441,35 @@ function reachedAgent(result: TurnResult): boolean {
   );
 }
 
+/** How a turn's end counts for a notice. A start its send gate held back has no outcome and no failure. */
+function workEndOf(result: TurnResult): WorkEnd {
+  switch (result.outcome) {
+    case undefined:
+      return result.failure === undefined ? 'quiet' : 'failed';
+    case 'completed':
+      return 'completed';
+    case 'cancelled':
+    case 'denied':
+    case 'interrupted':
+    case 'hook-stopped':
+      return 'quiet';
+    default:
+      return 'failed';
+  }
+}
+
+function runFactsOf(run: RunView): RunFacts {
+  const state = (): RunFacts['state'] => {
+    if (run.live) return 'live';
+    if (run.by === 'you') return 'stopped';
+    if (run.by === 'engine') return 'broken';
+    // A pause that no call of the agent made is the person's.
+    if (run.status === 'user_paused') return run.by === null ? 'stopped' : 'over';
+    return run.waiting ? 'stuck' : 'over';
+  };
+  return { id: run.runId, state: state() };
+}
+
 /** The computer that runs the engine: what the recommended build of a model depends on. */
 export interface EngineHost {
   totalMemBytes: number;
@@ -514,6 +552,13 @@ export interface ChatServiceOptions {
   appEnds?: Promise<readonly AppEnd[]>;
   /** Called when a turn starts or ends. */
   onBusyChange?: () => void;
+  /** Hears what the person should know of each conversation, and which ones are on a screen. */
+  notices?: NoticeTracker;
+  /**
+   * A device away from this computer can tell the person about an open request, so it waits for them with no window
+   * too. {@link ChatService.reachChanged} says that the answer changed.
+   */
+  canReachPerson?: () => boolean;
   /** The engine's trace rows of one model in a time window (the database worker's); without it no row is read. */
   readTraceCalls?: (query: TurnQuery) => Promise<readonly TraceCall[] | null>;
   /** The server's per-session size files (`~/.mlx-node/metrics/context`); without it none is read or removed. */
@@ -902,6 +947,10 @@ export class ChatService {
         listener: this.listenerFor('work'),
       }),
     };
+    options.notices?.follow({
+      read: (id) => this.noticeFacts(id),
+      draftWaits: (id, since) => this.draftWaits(id, since),
+    });
     options.browser?.attach({
       session: (key) => {
         const found = this.hosts.chat.browserSession(key) ?? this.hosts.work.browserSession(key);
@@ -3507,6 +3556,7 @@ export class ChatService {
       await this.opts.gmail?.forgetConversation(id);
       await this.removeSizes(id);
       conversation.gone('deleted');
+      this.opts.notices?.deleted(id);
       this.conversations.delete(id);
       this.livePictures.keep(id);
       this.shotSizes.delete(id);
@@ -3615,6 +3665,7 @@ export class ChatService {
       await this.opts.gmail?.forgetConversation(id);
       await this.removeSizes(id);
       conversation.gone('deleted');
+      this.opts.notices?.deleted(id);
       this.conversations.delete(id);
       this.livePictures.keep(id);
       this.shotSizes.delete(id);
@@ -3654,9 +3705,14 @@ export class ChatService {
 
   // ── streams ──────────────────────────────────────────────────────────────────────────────────────────────────────
 
-  watch(scope: ChatScope, send: (event: ChatHostEvent | ConversationEvent) => void): () => void {
+  /** `origin`: whose screen reads the stream. */
+  watch(
+    scope: ChatScope,
+    send: (event: ChatHostEvent | ConversationEvent) => void,
+    origin: WatchOrigin = 'local',
+  ): () => void {
     if (scope.scope === 'host') return this.watchHost(send);
-    return this.watchConversation(scope.conversationId, send);
+    return this.watchConversation(scope.conversationId, send, origin);
   }
 
   watchHost(send: (event: ChatHostEvent) => void): () => void {
@@ -3700,8 +3756,9 @@ export class ChatService {
     };
   }
 
-  watchConversation(id: string, send: ConversationSink): () => void {
+  watchConversation(id: string, send: ConversationSink, origin: WatchOrigin = 'local'): () => void {
     const pending: PendingAttach = { cancelled: false, detach: null };
+    let unwatched = (): void => {};
     const attach = async (): Promise<void> => {
       let conversation: Conversation | null;
       try {
@@ -3722,11 +3779,13 @@ export class ChatService {
       const host = this.hosts[conversation.info.mode];
       conversation.info = { ...conversation.info, hot: host.isHot(id) };
       pending.detach = conversation.attach(send, hostView(host, id));
+      unwatched = this.opts.notices?.watched(id, origin) ?? unwatched;
     };
     void attach();
     return () => {
       pending.cancelled = true;
       pending.detach?.();
+      unwatched();
       // A row left open for edit by the last page would keep the queue from sending for good. An edit a paired peer
       // opened held the rows for the peer: when its end lets them go, they are the peer's, as at its own close.
       const conversation = this.conversations.get(id);
@@ -3853,10 +3912,20 @@ export class ChatService {
     }
   }
 
-  /** Open requests while no window holds the host stream: denied once {@link PAGE_GONE_MS} passed. */
+  /** What {@link ChatServiceOptions.canReachPerson} says changed. */
+  reachChanged(): void {
+    this.watchPage();
+  }
+
+  /** Nobody is left to answer an open request: no window holds the host stream, and nothing else reaches the person. */
+  private nobodyAnswers(): boolean {
+    return this.hostSinks.size === 0 && this.opts.canReachPerson?.() !== true;
+  }
+
+  /** Open requests while {@link nobodyAnswers}: denied once {@link PAGE_GONE_MS} passed. */
   private watchPage(): void {
     const open = this.hosts.work.hasOpenInteractions() || this.hosts.chat.hasOpenInteractions();
-    const waiting = this.hostSinks.size === 0 && !this.closed && open;
+    const waiting = !this.closed && open && this.nobodyAnswers();
     if (!waiting) {
       if (this.pageGoneTimer !== null) clearTimeout(this.pageGoneTimer);
       this.pageGoneTimer = null;
@@ -3865,7 +3934,7 @@ export class ChatService {
     if (this.pageGoneTimer !== null) return;
     this.pageGoneTimer = setTimeout(() => {
       this.pageGoneTimer = null;
-      if (this.hostSinks.size === 0) {
+      if (this.nobodyAnswers()) {
         this.hosts.work.denyOpen();
         this.hosts.chat.denyOpen();
       }
@@ -4128,6 +4197,7 @@ export class ChatService {
   /** The page gets the new view; `store`: the rows changed, so the composer file is written again. */
   private publishQueue(conversation: Conversation, queue: ConversationQueue, store: boolean): void {
     conversation.queueChanged(queue.view());
+    this.opts.notices?.changed(conversation.info.id);
     if (store) {
       const id = conversation.info.id;
       // The rows stay in memory when the write fails: only a restart would lose them.
@@ -4237,6 +4307,7 @@ export class ChatService {
     conversation: Conversation,
     outcome: TurnOutcome | 'compacted' | 'stopped' | 'failed' | 'load-slow' | undefined,
   ): void {
+    this.opts.notices?.changed(conversation.info.id);
     const queue = this.queues.get(conversation.info.id);
     if (queue === undefined || queue.size === 0) return;
     if (outcome === 'completed' || outcome === 'compacted') void this.drainQueue(conversation.info.id, false);
@@ -4378,16 +4449,23 @@ export class ChatService {
       const c = this.conversations.get(id);
       return c?.info.mode === mode ? c : undefined;
     };
+    const { notices } = this.opts;
     return {
       onState: () => {
         this.rememberWindows(this.hosts[mode].models());
         this.rememberLevels(this.hosts[mode].models());
         this.scheduleState();
+        // Every helper, history op and due wake that ends comes with a state.
+        notices?.somethingChanged();
       },
       onUpdate: (id, line) => {
         const c = conv(id);
         if (c !== undefined) c.applyLine(line);
         else if (this.creates > 0) this.keepEarly(id, line);
+        if (c !== undefined && line.xai && line.update.sessionUpdate === 'goal_updated') {
+          const { status } = line.update;
+          if (typeof status === 'string') notices?.goalChanged(id, status);
+        }
         // The goal paused, blocked, ran out or ended with no answer running: the rows that waited for it go.
         if (
           c !== undefined &&
@@ -4424,6 +4502,7 @@ export class ChatService {
         }
         const c = conv(id);
         if (c === undefined || turn === null) return;
+        notices?.working(id, turn.startedAt, turn.origin === 'wake' ? null : turn.turnId);
         if (turn.phase === 'running') this.rowStarted(c, turn.turnId, true);
         if (turn.phase === 'running' && !c.info.hot && this.hosts[mode].isHot(id)) c.setInfo({ hot: true });
         c.turnChanged(turn);
@@ -4431,6 +4510,7 @@ export class ChatService {
       onRunState: (id, state, fileTs) => conv(id)?.runState(state, fileTs),
       onRuns: (id, runs) => {
         conv(id)?.runsChanged(runs);
+        if (conv(id) !== undefined) notices?.runsChanged(id, runs.map(runFactsOf));
         this.updateLive();
         this.scheduleState();
         this.busyChanged();
@@ -4468,6 +4548,7 @@ export class ChatService {
           }
           c.info = { ...c.info, updatedAt: this.now(), hot: this.hosts[mode].isHot(id) };
           this.emitHost({ type: 'conversations-changed' });
+          notices?.workEnded(id, workEndOf(result), result.wake ?? 'typed');
         }
         this.livePictures.ended(id, result.turnId);
         this.updateLive();
@@ -4478,15 +4559,20 @@ export class ChatService {
       },
       // The rows that waited for the wake go as after a turn's end; a held list stays held.
       onWakeDropped: (id) => {
+        notices?.changed(id);
         if (conv(id) !== undefined) queueMicrotask(() => void this.drainQueue(id, false));
       },
       onInteraction: (id, interaction) => {
         conv(id)?.interaction(interaction);
+        if (conv(id) !== undefined) {
+          notices?.requestOpened(id, interaction.id, requestWords(redactDeep(interaction, needleList(this.needles()))));
+        }
         this.watchPage();
         this.scheduleState();
       },
       onInteractionClosed: (id, interactionId, reason) => {
         conv(id)?.interactionClosed(interactionId, reason);
+        notices?.requestClosed(id, interactionId);
         this.watchPage();
         this.scheduleState();
       },
@@ -4506,12 +4592,45 @@ export class ChatService {
       // session and sends no live copy.
       onWebDenied: (id, note) => conv(id)?.noteSent(note),
       onCold: (ids) => {
+        const { state } = this.hosts[mode].modeState();
+        notices?.wentCold(ids, state === 'crashed' || state === 'failed');
         for (const id of ids) {
           const c = conv(id);
           if (c !== undefined) void this.goCold(c);
         }
       },
     };
+  }
+
+  /** What a notice reads of a conversation; a held queue, or a row open for edit, starts nothing by itself. */
+  private noticeFacts(id: string): ConversationFacts | null {
+    const conversation = this.conversations.get(id);
+    if (conversation === undefined) return null;
+    const { mode } = conversation.info;
+    const host = this.hosts[mode];
+    const follows =
+      host.engineBusy(id) ||
+      host.wakeDue(id) ||
+      host.goalRuns(id) ||
+      this.rewinding.has(id) ||
+      (this.queues.get(id)?.next() ?? null) !== null;
+    return { mode, title: conversation.shownTitle(), fromPeer: host.peerLeads(id), settled: !follows };
+  }
+
+  /** The drafts are in the thread and what became of each one is in the Gmail records: no record, and it waits. */
+  private async draftWaits(id: string, since: number): Promise<boolean> {
+    const { gmail } = this.opts;
+    const entries = this.conversations.get(id)?.shownEntries() ?? [];
+    const made = entries.filter(
+      (entry) =>
+        entry.kind === 'tool' &&
+        entry.ts >= since &&
+        entry.server === GMAIL_SERVER_NAME &&
+        parseGmailResultText(entry.output ?? '')?.kind === 'draft',
+    );
+    if (gmail === undefined || made.length === 0) return false;
+    const { drafts } = await gmail.draftsOf(id);
+    return made.some((entry) => entry.kind === 'tool' && drafts[entry.id] === undefined);
   }
 
   /**

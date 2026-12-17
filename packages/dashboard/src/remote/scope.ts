@@ -111,7 +111,7 @@ export function createRemoteScopedRuntime(runtime: PeerRuntime): RpcRuntime {
 
   if (runtime.watchChat !== undefined) {
     const watchChat = runtime.watchChat.bind(runtime);
-    scoped.watchChat = (scope, send) => watchChat(scope, send);
+    scoped.watchChat = (scope, send) => watchChat(scope, send, 'peer');
   }
   if (runtime.watchSystemOne !== undefined) {
     const watchSystemOne = runtime.watchSystemOne.bind(runtime);

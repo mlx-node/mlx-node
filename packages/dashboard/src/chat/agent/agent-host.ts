@@ -24,6 +24,7 @@ import {
   toolOutputCut,
   truncateField,
   WAKE_PROMPT_ID,
+  wakeCause,
   workflowCommand,
   type PromptModels,
   type UpdateLine,
@@ -663,7 +664,15 @@ export interface TurnResult {
   totalTokens?: number;
   inputTokens?: number;
   outputTokens?: number;
+  /** Set for a wake turn only: what started it. */
+  wake?: WakeStart;
 }
+
+/**
+ * What started a wake turn. `finished`: a command, a subagent or a workflow run that ended. `event`: a monitor that
+ * runs on, or the run of a schedule that goes on. `other`: the agent itself, as for the next round of a goal.
+ */
+export type WakeStart = 'finished' | 'event' | 'other';
 
 /**
  * Why a Work turn that ended `output-limit` was not continued: a second length stop with no tool call between, the
@@ -857,6 +866,8 @@ interface WakeRecord {
   cancelled?: true;
   /** The run whose wake the host took this one for; null for any other wake. */
   runId: string | null;
+  /** The prompt id the host expects for it; its `turn_completed` names the real one. */
+  promptId: string | null;
 }
 
 /**
@@ -1150,6 +1161,8 @@ interface HostSession {
   wakeDue: WakeDue | null;
   /** The run wake the agent queued; held the same way, and it names the wake row before its `turn_completed` does. */
   runWake: RunWake | null;
+  /** Work: the schedule behind each ended subagent whose wake has not ended yet, by subagent id. */
+  scheduledRuns: Map<string, string>;
   /** Work: the pending `state.json` read of each run, by run id. */
   runStateTimers: Map<string, ReturnType<typeof setTimeout>>;
   /** Work: the helpers, commands, monitors and schedules that run in the process now. */
@@ -4041,6 +4054,7 @@ export class AgentHost {
       this.agentsSettled(s);
       s.runNames.clear();
       s.runCalls.clear();
+      s.scheduledRuns.clear();
       if (s.runs.size > 0 || s.endedRuns.size > 0) {
         clearStopTimers(s);
         s.runs.clear();
@@ -4373,6 +4387,7 @@ export class AgentHost {
       wake: null,
       wakeDue: null,
       runWake: null,
+      scheduledRuns: new Map(),
       runStateTimers: new Map(),
       tracker: new ActivityTracker(),
       activityTimer: null,
@@ -5948,7 +5963,14 @@ export class AgentHost {
   private startWake(session: HostSession): void {
     const startedAt = this.now();
     const run = session.runWake !== null && !session.runWake.behind ? session.runWake : null;
-    session.wake = { turnId: randomUUID(), startedAt, phase: 'running', runId: run?.runId ?? null };
+    const wake: WakeRecord = {
+      turnId: randomUUID(),
+      startedAt,
+      phase: 'running',
+      runId: run?.runId ?? null,
+      promptId: null,
+    };
+    session.wake = wake;
     const due = session.wakeDue;
     session.wakeDue = null;
     if (run !== null) session.runWake = null;
@@ -5968,6 +5990,7 @@ export class AgentHost {
           : reported
             ? NOTIFICATIONS_WAKE
             : null;
+    wake.promptId = promptId;
     // The agent writes a wake's prompt to disk only. Without this line the live transcript has no wake row, and the
     // answer joins the turn before it. A wake nothing made due gets its cause from its `turn_completed`; one after
     // monitor events is the agent's drain of them until then.
@@ -5984,9 +6007,30 @@ export class AgentHost {
     if (run !== null) this.emitRuns(session);
   }
 
-  private endWake(session: HostSession, result: TurnResult): void {
+  /** A schedule that was removed, as a one-time one is after its run, goes on no more: its run is finished work. */
+  private wakeStart(session: HostSession, promptId: string | null): WakeStart {
+    switch (wakeCause(promptId)) {
+      case 'notifications':
+        return 'event';
+      case 'subagent': {
+        const subagent = promptId?.slice(SUBAGENT_WAKE_PREFIX.length) ?? '';
+        const schedule = session.scheduledRuns.get(subagent);
+        session.scheduledRuns.delete(subagent);
+        return schedule !== undefined && session.tracker.hasSchedule(schedule) ? 'event' : 'finished';
+      }
+      case 'task':
+      case 'workflow':
+        return 'finished';
+      default:
+        return 'other';
+    }
+  }
+
+  /** `promptId`: what its `turn_completed` names, when one ended it. */
+  private endWake(session: HostSession, result: TurnResult, promptId: string | null = null): void {
     const wake = session.wake;
     if (wake === null) return;
+    const start = this.wakeStart(session, promptId ?? wake.promptId);
     if (result.outcome === 'cancelled' || result.outcome === 'interrupted' || result.outcome === 'agent-crashed') {
       wake.cancelled = true;
       this.cancelSpawnedHelpers(session, wake.turnId, (entry) => entry.wake === wake);
@@ -5996,7 +6040,7 @@ export class AgentHost {
     this.closeOwned(session, (o) => o.kind === 'wake', 'cancelled');
     this.endBrowserOwner(session, wake.turnId);
     if (session.turn === null) this.opts.listener?.onTurn?.(session.id, null);
-    this.opts.listener?.onTurnEnd?.(session.id, result);
+    this.opts.listener?.onTurnEnd?.(session.id, { ...result, wake: start });
     this.emitState();
     this.idleStep();
   }
@@ -6036,6 +6080,9 @@ export class AgentHost {
   private trackWork(session: HostSession, line: UpdateLine): void {
     const due = wakeDueOf(line);
     if (due !== null) session.wakeDue = due;
+    // Read before the tracker takes the line: a schedule whose run ended no longer names that run.
+    const schedule = due?.kind === 'subagent' ? session.tracker.scheduleOf(due.subagentId) : null;
+    if (due?.kind === 'subagent' && schedule !== null) session.scheduledRuns.set(due.subagentId, schedule);
     const ticked = session.tracker.tickedCount();
     const tasks = session.tracker.tasksVersion();
     const schedules = session.tracker.schedulesVersion();
@@ -6347,7 +6394,8 @@ export class AgentHost {
     const wake = session.wake;
     if (wake !== null && line.xai && line.update.sessionUpdate === 'turn_completed' && !this.promptOpen(session.id)) {
       const outcome: TurnOutcome = line.update.stop_reason === 'cancelled' ? 'cancelled' : 'completed';
-      this.endWake(session, { turnId: wake.turnId, outcome });
+      const { prompt_id: promptId } = line.update;
+      this.endWake(session, { turnId: wake.turnId, outcome }, typeof promptId === 'string' ? promptId : null);
     }
     if (this.mode === 'work') this.checkPrinted(session, line.update);
     if (updateReadsMail(line.update)) this.markMailRead(session);
@@ -7713,6 +7761,7 @@ function opOf(s: HostSession): HistoryOp | 'recap' | null {
 const NOTIFICATIONS_WAKE = 'notifications-';
 /** The prompt id of a run's wake is this, the run id, `-` and the revision (`run_loop.rs`). */
 const WORKFLOW_WAKE_PREFIX = 'workflow-completed-';
+const SUBAGENT_WAKE_PREFIX = 'subagent-completed-';
 
 /** The prompt id the agent gives the wake a due one starts (grok `notification_bridge.rs`, `spawn.rs`, `run_loop.rs`). */
 function wakePromptId(due: WakeDue): string {
@@ -7720,7 +7769,7 @@ function wakePromptId(due: WakeDue): string {
     case 'task':
       return `task-completed-${due.taskId}`;
     case 'subagent':
-      return `subagent-completed-${due.subagentId}`;
+      return `${SUBAGENT_WAKE_PREFIX}${due.subagentId}`;
   }
 }
 

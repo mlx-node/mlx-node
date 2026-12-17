@@ -76,6 +76,10 @@ export interface ImagesServiceOptions {
   randomSeed?: () => number;
   /** This computer. */
   host?: { platform: NodeJS.Platform; arch: string; memoryBytes: number };
+  /** A new run is in the line. */
+  onBegan?: () => void;
+  /** The line is empty, and at least one of its runs was saved or failed. A Stop that empties it tells nothing. */
+  onEnded?: (line: { saved: number; failed: number; startedAt: number; fromPeer: boolean }) => void;
 }
 
 /** What one run draws. It stays the same when the run is tried again. */
@@ -153,6 +157,8 @@ export class ImagesService {
   private readonly randomSeed: () => number;
   private readonly host: { platform: NodeJS.Platform; arch: string; memoryBytes: number };
   private readonly store: ImageStore;
+  private readonly onBegan: ImagesServiceOptions['onBegan'];
+  private readonly onEnded: ImagesServiceOptions['onEnded'];
   private readonly timings = new ImageTimings();
 
   private runs: Run[] = [];
@@ -161,6 +167,8 @@ export class ImagesService {
   private entering = 0;
   private entry: Promise<unknown> = Promise.resolve();
   private drawing: Promise<void> | null = null;
+  /** What came of the line since it was empty; `fromPeer`: a paired device asked for its newest run. */
+  private tally: { saved: number; failed: number; startedAt: number; fromPeer: boolean } | null = null;
   private readonly listeners = new Set<(event: ImagesEvent) => void>();
   private loading: Promise<void> | null = null;
   private closed = false;
@@ -172,6 +180,8 @@ export class ImagesService {
     this.now = options.now ?? Date.now;
     this.randomSeed = options.randomSeed ?? (() => randomInt(2 ** 32));
     this.host = options.host ?? { platform: process.platform, arch: arch(), memoryBytes: totalmem() };
+    this.onBegan = options.onBegan;
+    this.onEnded = options.onEnded;
     this.store = new ImageStore({
       dir: options.dir ?? imagesDir(),
       moveToTrash: options.moveToTrash ?? ((path) => moveToSystemTrash(path)),
@@ -215,8 +225,11 @@ export class ImagesService {
     };
   }
 
-  /** Takes a run into the line once its request is checked and its given pictures are saved. */
-  async run(input: ImageRunInput): Promise<{ jobId: string }> {
+  /**
+   * Takes a run into the line once its request is checked and its given pictures are saved. `fromPeer`: a paired device
+   * asks.
+   */
+  async run(input: ImageRunInput, fromPeer = false): Promise<{ jobId: string }> {
     return this.enter(async () => {
       await this.load();
       const draft = this.draft(input);
@@ -226,11 +239,11 @@ export class ImagesService {
         await this.store.discard(saved);
         throw ApiError.unavailable(CLOSING);
       }
-      return this.accept(request);
+      return this.accept(request, fromPeer);
     });
   }
 
-  async retry(failureId: string): Promise<{ jobId: string }> {
+  async retry(failureId: string, fromPeer = false): Promise<{ jobId: string }> {
     return this.enter(async () => {
       const { request } = this.failure(failureId);
       if (!request.sourceIds.every((id) => this.store.get(id) !== undefined)) throw ApiError.conflict(SOURCE_GONE);
@@ -239,7 +252,7 @@ export class ImagesService {
       const failed = this.failure(failureId);
       if (this.closed) throw ApiError.unavailable(CLOSING);
       this.failed = this.failed.filter((item) => item !== failed);
-      return this.accept(request);
+      return this.accept(request, fromPeer);
     });
   }
 
@@ -247,6 +260,7 @@ export class ImagesService {
     const run = this.runs.find((item) => item.job.id === jobId);
     if (run === undefined) throw ApiError.notFound('This picture is not in the line any more.');
     this.runs = this.runs.filter((item) => item !== run);
+    if (this.runs.length === 0) this.tally = null;
     run.controller.abort(new Error('Cancelled'));
     this.emit();
     await this.dropUnused(run.request.sourceIds);
@@ -387,12 +401,15 @@ export class ImagesService {
       return await turn;
     } finally {
       this.entering -= 1;
+      this.lineMoved();
     }
   }
 
-  private accept(request: RunRequest): { jobId: string } {
+  private accept(request: RunRequest, fromPeer: boolean): { jobId: string } {
     const run: Run = { request, job: this.newJob(request), controller: new AbortController() };
     this.runs.push(run);
+    this.tally = { saved: 0, failed: 0, startedAt: this.now(), ...this.tally, fromPeer };
+    this.onBegan?.();
     this.emit({ images: request.sourceIds.length > 0 });
     this.draw();
     return { jobId: run.job.id };
@@ -645,6 +662,8 @@ export class ImagesService {
       }
       // From here a Stop comes too late: the picture is saved.
       this.runs = this.runs.filter((item) => item !== run);
+      if (this.tally !== null) this.tally.saved += 1;
+      this.lineMoved();
       if (picture.timings !== null) {
         this.timings.add({ ...request, ...picture, sources: request.sourceIds.length }, picture.timings);
         for (const { request: next, job: waiting } of this.runs) {
@@ -691,8 +710,18 @@ export class ImagesService {
     this.emit();
   }
 
+  /** Tells the end of the line. A run whose pictures are being checked still belongs to it. */
+  private lineMoved(): void {
+    const { tally } = this;
+    if (tally === null || this.closed || this.runs.length > 0 || this.entering > 0) return;
+    this.tally = null;
+    if (tally.saved + tally.failed > 0) this.onEnded?.(tally);
+  }
+
   private fail(run: Run, code: string, message: string): void {
     this.runs = this.runs.filter((item) => item !== run);
+    if (this.tally !== null) this.tally.failed += 1;
+    this.lineMoved();
     const failure: ImageFailure = {
       id: randomUUID(),
       job: { ...run.job, preview: null },

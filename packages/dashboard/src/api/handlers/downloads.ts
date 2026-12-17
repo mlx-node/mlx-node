@@ -80,16 +80,12 @@ export function handleDownloadStart(ctx: MainApiContext, req: ApiRequest): unkno
     throw ApiError.badRequest('"replaceBlocker", "adopt" and "locate" cannot come together');
   }
   try {
-    const { id, repo, kind } = ctx.downloads.start(
-      slug,
-      replaceBlocker !== undefined
-        ? { replaceBlocker }
-        : adopt !== undefined
-          ? { adopt }
-          : locate !== undefined
-            ? { locate }
-            : undefined,
-    );
+    const { id, repo, kind } = ctx.downloads.start(slug, {
+      ...(replaceBlocker === undefined ? {} : { replaceBlocker }),
+      ...(adopt === undefined ? {} : { adopt }),
+      ...(locate === undefined ? {} : { locate }),
+      ...(req.peer === true ? { fromPeer: true } : {}),
+    });
     // Accepted, not done: the route declares `successStatus: 202` so the HTTP
     // adapter still answers 202 for a job that is only queued.
     return { id, slug, repo, kind };

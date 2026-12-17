@@ -120,6 +120,8 @@ export interface PairedClientDevice {
   /** The host id the device says it has, to match it with a Nearby Mac. Never proof of who it is. */
   peerHostId: string | null;
   connected: boolean;
+  /** This computer sends it a push when a request waits for the person. */
+  push?: true;
 }
 
 export interface DiscoveredPeer {
@@ -655,7 +657,8 @@ function isPairedClientDevice(value: unknown): value is PairedClientDevice {
     isFiniteNumber(value.createdAt) &&
     isFiniteNumberOrNull(value.lastSeenAt) &&
     isStringOrNull(value.peerHostId) &&
-    typeof value.connected === 'boolean'
+    typeof value.connected === 'boolean' &&
+    (value.push === undefined || value.push === true)
   );
 }
 

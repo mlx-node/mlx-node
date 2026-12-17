@@ -183,6 +183,10 @@
   padding: var(--space-4) var(--space-5);
 }
 
+.toggleRow + .toggleRow {
+  border-top: 1px solid var(--border-subtle);
+}
+
 .toggleText {
   display: grid;
   min-width: 0;

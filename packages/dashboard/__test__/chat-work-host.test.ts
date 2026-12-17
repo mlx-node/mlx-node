@@ -3694,7 +3694,7 @@ describe('workflow runs', () => {
         expect(fake.events.closed.at(-1)).toEqual({ sessionId: id, id: card.id, reason: 'cancelled' });
         await until(() => fake.events.ends.length === 2);
         expect(asked(fake, 'session/cancel').map((m) => m.params)).toEqual([{ sessionId: id }]);
-        expect(fake.events.ends[1]!.result).toEqual({ turnId: wake.turnId, outcome: 'cancelled' });
+        expect(fake.events.ends[1]!.result).toEqual({ turnId: wake.turnId, outcome: 'cancelled', wake: 'finished' });
         expect(fake.host.turnState(id)).toBeNull();
         expect(fake.host.isBusy(id)).toBe(false);
       },

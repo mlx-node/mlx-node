@@ -529,6 +529,9 @@ export interface FakeServiceOptions {
   /** Read at each service start (a Control Panel restart reads MAIN's ledger again). */
   appEnds?: () => ChatServiceOptions['appEnds'];
   onBusyChange?: ChatServiceOptions['onBusyChange'];
+  /** What hears of requests, ends and viewers (default: none); made at each service start. */
+  notices?: () => ChatServiceOptions['notices'];
+  canReachPerson?: ChatServiceOptions['canReachPerson'];
   maxPicturesBase64?: ChatServiceOptions['maxPicturesBase64'];
   maxLivePicturesBase64?: ChatServiceOptions['maxLivePicturesBase64'];
   /** The service's clock (default: `Date.now`). */
@@ -639,6 +642,8 @@ export function fakeService(name: string, options: FakeServiceOptions = {}): Fak
       createBudgetMs: options.createBudgetMs,
       appEnds: options.appEnds?.(),
       onBusyChange: options.onBusyChange,
+      notices: options.notices?.(),
+      canReachPerson: options.canReachPerson,
       maxPicturesBase64: options.maxPicturesBase64,
       maxLivePicturesBase64: options.maxLivePicturesBase64,
       ...(options.now === undefined ? {} : { now: options.now }),
