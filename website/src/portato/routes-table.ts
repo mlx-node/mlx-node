@@ -1,11 +1,12 @@
 // Served in place of the app's `shell/routes.tsx` (src/build/portato-swap.ts): the same exports, ids, paths, labels,
-// icons and sections, but no page. The real table imports all thirteen pages, so a mock of the sidebar would pull the
+// icons and sections, but no page. The real table imports all fourteen pages, so a mock of the sidebar would pull the
 // whole app. scripts/check-portato-mock.mjs fails when the nav rows here and in the real table differ.
 import {
   Boxes,
   Cpu,
   Globe,
   HardDrive,
+  Image,
   LayoutDashboard,
   type LucideIcon,
   MessageCircle,
@@ -22,6 +23,7 @@ export interface AppRoute {
   id:
     | 'overview'
     | 'chat'
+    | 'images'
     | 'system-one'
     | 'sessions'
     | 'session-detail'
@@ -47,6 +49,7 @@ const none: ComponentType = () => null;
 export const APP_ROUTES: readonly AppRoute[] = [
   { id: 'overview', path: '/', label: 'Overview', icon: LayoutDashboard, section: 'top', element: none, end: true },
   { id: 'chat', path: '/chat', label: 'Chat', icon: MessageCircle, section: 'top', element: none },
+  { id: 'images', path: '/images', label: 'Images', icon: Image, section: 'top', element: none },
   { id: 'system-one', path: '/system-one', label: 'System One', icon: ScanSearch, section: 'top', element: none },
   { id: 'sessions', path: '/sessions', label: 'Sessions', icon: MessagesSquare, section: 'observe', element: none },
   { id: 'session-detail', path: '/sessions/:id', label: 'Session', parent: 'sessions', element: none },

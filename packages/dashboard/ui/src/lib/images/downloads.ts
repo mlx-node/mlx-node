@@ -31,6 +31,8 @@ const listeners = new Set<() => void>();
 const subscriptions = new Map<string, Subscription>();
 let boundGeneration = getConnectionGeneration();
 let partSlugs: ReadonlySet<string> = new Set();
+/** A start that began before the last Pause asks for no more parts. */
+let pauses = 0;
 
 function put(patch: Partial<PartDownloads>): void {
   snapshot = { ...snapshot, ...patch };
@@ -115,17 +117,24 @@ async function adopt(): Promise<void> {
 export async function startPartDownloads(slugs: readonly string[]): Promise<void> {
   put({ paused: false, error: null });
   const generation = boundGeneration;
+  const pausesBefore = pauses;
   for (const slug of slugs) {
-    // The other parts were asked of another device.
-    if (generation !== boundGeneration) return;
+    // The other parts were asked of another device, or the user paused.
+    if (generation !== boundGeneration || pausesBefore !== pauses) return;
     if (snapshot.parts.get(slug)?.active === true) continue;
     const received = snapshot.parts.get(slug)?.received ?? 0;
     const total = snapshot.parts.get(slug)?.total ?? 0;
     try {
       const { id } = await mutate<DownloadStartResponse>('POST', '/downloads', { slug });
       if (generation !== boundGeneration) return;
+      if (snapshot.paused) {
+        // Paused while the host made this job: Pause did not know it.
+        await cancelDownload(id);
+        return;
+      }
       follow(slug, id, received, total);
     } catch (error) {
+      if (generation !== boundGeneration || pausesBefore !== pauses) return;
       put({ error: errMessage(error) });
       await adopt();
       return;
@@ -133,13 +142,16 @@ export async function startPartDownloads(slugs: readonly string[]): Promise<void
   }
 }
 
+async function cancelDownload(id: string): Promise<void> {
+  await mutate('DELETE', `/downloads/${encodeURIComponent(id)}`).catch(() => {});
+}
+
 /** Ends the downloads; the files fetched so far stay in the cache. The last one first, so none starts in between. */
 export async function pausePartDownloads(): Promise<void> {
+  pauses++;
   put({ paused: true });
   const active = [...snapshot.parts.values()].filter((part) => part.active).reverse();
-  for (const part of active) {
-    await mutate('DELETE', `/downloads/${encodeURIComponent(part.id)}`).catch(() => {});
-  }
+  for (const part of active) await cancelDownload(part.id);
 }
 
 function subscribe(listener: () => void): () => void {

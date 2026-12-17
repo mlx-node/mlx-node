@@ -977,9 +977,10 @@ scanModels({ ...cp, catalog: null }, 'control-panel.json', '');
   const catalogFile = 'packages/agent/src/catalog.ts';
   const source = withoutComments(readFileSync(join(REPO, catalogFile), 'utf8'));
   const start = source.indexOf('export const MODEL_CATALOG');
+  const end = source.indexOf('\n];', start);
   const labels = [];
   const marker = "\n    label: '";
-  for (let at = source.indexOf(marker, start); start >= 0 && at >= 0; at = source.indexOf(marker, at + 1)) {
+  for (let at = source.indexOf(marker, start); start >= 0 && at >= 0 && at < end; at = source.indexOf(marker, at + 1)) {
     const from = at + marker.length;
     labels.push(source.slice(from, source.indexOf("'", from)));
   }
