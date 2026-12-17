@@ -3859,7 +3859,7 @@ mod tests {
         // Verify should_use_tiled_decode policy for 1024x1024, 2048x2048, and 4096x4096.
         const GIB: u64 = 1u64 << 30;
         let limit_16 = 11 * GIB;
-        let active_16 = 1 * GIB;
+        let active_16 = GIB;
         let limit_128 = 96 * GIB;
         let active_128 = 16 * GIB;
 

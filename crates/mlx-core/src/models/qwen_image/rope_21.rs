@@ -622,7 +622,7 @@ mod tests {
         let sin = emb.target_sin.to_float32_vec().unwrap();
 
         // Token (r=1, c=1) has (h=-1, w=-1); token (r=3, c=3) has (h=+1, w=+1); both have frame=0.
-        let idx_neg = (1 * 4 + 1) * 64;
+        let idx_neg = (4 + 1) * 64;
         let idx_pos = (3 * 4 + 3) * 64;
         // Frame axis [0..8]: frame=0 -> cos=1, sin=0
         for k in 0..8 {
