@@ -1,13 +1,22 @@
 name: iOS TestFlight
 
-# Tests and archives the iPhone app (`apps/ios`). On `main`, the `testflight`
-# job then signs that archive and uploads it to App Store Connect. Pull
-# requests only test and archive: they read no secret.
+# Tests and archives the iPhone app (`apps/ios`) with its notification
+# extension. On `main`, the `testflight` job then signs that archive and uploads
+# it to App Store Connect. Pull requests only test and archive: they read no
+# secret.
 #
 # The archive is unsigned on purpose. A signed archive needs a development
 # certificate, and Xcode would make a new one on each fresh runner until the
 # account has no room left. The export signs with the distribution certificate
 # that Apple keeps in the cloud, so no certificate is stored here.
+#
+# An unsigned archive has no entitlements, and the export takes them only from
+# the archive. So the job first signs the extension and the app ad hoc with
+# their entitlements. It uploads the .ipa only when the export kept them:
+# without them the app starts, but it gets no notification.
+#
+# Both App IDs, `ai.mlxnode.ios` and `ai.mlxnode.ios.notify`, must have their
+# capabilities at Apple ("TestFlight" in docs/ios-app.md).
 #
 # Secrets, from the `desktop-release` environment (only `main` and `v*` tags can
 # read it), the same ones that notarize the Mac app:
@@ -82,12 +91,42 @@ jobs:
     environment: desktop-release
     timeout-minutes: 30
     steps:
+      - uses: actions/checkout@v7
+        with:
+          sparse-checkout: apps/ios
+          persist-credentials: false
+
       - uses: actions/download-artifact@v8
         with:
           name: portato-ios-archive
           path: ${{ runner.temp }}
 
-      - name: Sign and upload
+      - name: Put the entitlements into the archive
+        env:
+          TEAM: ${{ secrets.APPLE_TEAM_ID }}
+        run: |
+          set -euo pipefail
+          tar -xzf "$RUNNER_TEMP/Portato.xcarchive.tar.gz" -C "$RUNNER_TEMP"
+          APP="$RUNNER_TEMP/Portato.xcarchive/Products/Applications/Portato.app"
+
+          sign() { # <bundle> <entitlements>
+            local prefix='$(AppIdentifierPrefix)' plist="$RUNNER_TEMP/${2##*/}" text id
+            text=$(<"apps/ios/$2")
+            printf '%s\n' "${text//"$prefix"/$TEAM.}" > "$plist"
+            id=$(plutil -extract CFBundleIdentifier raw "$1/Info.plist")
+            plutil -insert application-identifier -string "$TEAM.$id" "$plist"
+            plutil -insert 'com\.apple\.developer\.team-identifier' -string "$TEAM" "$plist"
+            if plutil -extract aps-environment raw "$plist" &> /dev/null; then
+              plutil -replace aps-environment -string production "$plist"
+            fi
+            codesign --force --sign - --timestamp=none --generate-entitlement-der --entitlements "$plist" "$1"
+          }
+          # The signature of the app covers the extension.
+          sign "$APP/PlugIns/PortatoNotify.appex" PortatoNotify/PortatoNotify.entitlements
+          sign "$APP" Portato/Portato.entitlements
+          codesign --verify --deep --strict "$APP"
+
+      - name: Sign for the App Store
         env:
           APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
           APPLE_API_KEY_P8: ${{ secrets.APPLE_API_KEY_P8 }}
@@ -96,7 +135,6 @@ jobs:
         run: |
           set -euo pipefail
           cd "$RUNNER_TEMP"
-          tar -xzf Portato.xcarchive.tar.gz
 
           KEY="$RUNNER_TEMP/asc-key.p8"
           trap 'rm -f "$KEY"' EXIT
@@ -106,7 +144,7 @@ jobs:
 
           plutil -create xml1 export.plist
           plutil -insert method -string app-store-connect export.plist
-          plutil -insert destination -string upload export.plist
+          plutil -insert destination -string export export.plist
           plutil -insert signingStyle -string automatic export.plist
           plutil -insert teamID -string "$APPLE_TEAM_ID" export.plist
           plutil -insert manageAppVersionAndBuildNumber -bool NO export.plist
@@ -117,6 +155,46 @@ jobs:
             -authenticationKeyPath "$KEY" \
             -authenticationKeyID "$APPLE_API_KEY_ID" \
             -authenticationKeyIssuerID "$APPLE_API_ISSUER_ID"
+
+      - name: Check the entitlements
+        env:
+          TEAM: ${{ secrets.APPLE_TEAM_ID }}
+        run: |
+          set -euo pipefail
+          cd "$RUNNER_TEMP"
+          unzip -q export/Portato.ipa -d ipa
+          APP=ipa/Payload/Portato.app
+
+          check() { # <bundle> <what must be true>
+            local has
+            # A bundle without entitlements prints nothing.
+            has=$(codesign -d --entitlements - --xml "$1" 2> /dev/null | plutil -convert json -o - -) || has='{}'
+            jq -e --arg own "$TEAM.ai.mlxnode.ios" "$2" <<< "$has" > /dev/null \
+              || { echo "::error::${1##*/} lost entitlements in the export"; jq . <<< "$has"; exit 1; }
+          }
+          # A new Keychain item goes to the first group, and the pairing secrets belong in the app's own one.
+          check "$APP" '
+            .["aps-environment"] == "production"
+            and .["com.apple.developer.usernotifications.time-sensitive"] == true
+            and .["keychain-access-groups"][:2] == [$own, $own + ".push"]'
+          check "$APP/PlugIns/PortatoNotify.appex" '.["keychain-access-groups"] | index($own + ".push") != null'
+
+      - name: Upload
+        env:
+          APPLE_API_KEY_P8: ${{ secrets.APPLE_API_KEY_P8 }}
+          APPLE_API_KEY_ID: ${{ secrets.APPLE_API_KEY_ID }}
+          APPLE_API_ISSUER_ID: ${{ secrets.APPLE_API_ISSUER_ID }}
+        run: |
+          set -euo pipefail
+          cd "$RUNNER_TEMP"
+
+          # altool finds the key by this name.
+          export API_PRIVATE_KEYS_DIR="$RUNNER_TEMP/keys"
+          trap 'rm -rf "$API_PRIVATE_KEYS_DIR"' EXIT
+          mkdir -m 700 "$API_PRIVATE_KEYS_DIR"
+          printf '%s' "$APPLE_API_KEY_P8" | base64 --decode > "$API_PRIVATE_KEYS_DIR/AuthKey_$APPLE_API_KEY_ID.p8"
+          xcrun altool --upload-package export/Portato.ipa \
+            --api-key "$APPLE_API_KEY_ID" --api-issuer "$APPLE_API_ISSUER_ID"
 
           INFO=Portato.xcarchive/Info.plist
           VERSION=$(plutil -extract ApplicationProperties.CFBundleShortVersionString raw "$INFO")

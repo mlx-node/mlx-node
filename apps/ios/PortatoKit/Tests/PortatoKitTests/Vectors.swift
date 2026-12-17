@@ -112,4 +112,29 @@ enum Vectors {
     QUFBQUFBQUFBQUIifX0\
 
     """
+
+  /// `fixtures/push/vector.json`. Its words are the request of a Work conversation, "Fix the café menu".
+  static let pushKey = "AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8"
+  static let pushHost = "00112233445566778899aabbccddeeff"
+  static let pushSubject = "0193a1b2-0000-7000-8000-000000000001"
+  static let pushId = "6f1c2f0e-8a53-4c0e-9d7b-2d8f0f5f2a11"
+  static let pushTag = "CqEKjM2Biz3BR48sS0cot-fA7DM8SG_S"
+  static let pushSealed = """
+    oKGio6SlpqeoqaqrnToKD3_6Lp0NFaXpJQmosQeOdTL702BWvjhAtxyZEzG3W3-emhF-CTysYeUwHrSbaikicATgfEsnbGpvlVKp\
+    ksfJ5wVVxpDCzsDPKbb9rYuvOYaU9fGpV9lFDqqcon2kv6kbmzOev6uu6zZgtbnPBAY7CMC6F6EeX6qsyd0mgSSqf5JT8S_vc1J7\
+    xKllJeO9qvWPBdu1nv-tqM-GwKkWEbJqatSaSDR_9mZOAFXw8IgPBonwZ0bNX-RB3xkx53EiFhpuqw-1ws_JfxeuJ1BBlSaGxJpK\
+    DfjZzaI3iDCntANGcx4D0QKqS-KGYAw2fiQWZJ_uHegmUr1ampRdUQsYoicP-bffsYLARoN3pUcbTPMYMSpwm5rjCthHNvrCkKQN\
+    u2hmggAiXe3FTW4M04-mfvg3_nUrRuODUoBNjbWtlSP1_jPw3lUVN7P4Sym3JPSHW-OmMbZuF9B4P7TqSBrkbWEzgnD2EQh42uEj\
+    vFODM-7tzC5xpR0i4IQkbTD9x_PJCuuBGtVitiNYeIRIC42I6z_HPLjxG6VbCs6G6ExBUgOnYWBobpfSqgNZA97vf6hKLZvuoVed\
+    91DDZ6Wb3FIEhXSOlszc-rXE_Lb-bMkQIvvp_8ljEzSgVwy9xAHnfZjRdtipdLslMqCtHF9mmFJZGyX8lphRuf0rwmc0wNj_MSxh\
+    F_XsEHQ_PZVRxKfPtPszNMW6q622SaIzj1-CuqLFbEoXmJX4x499Xb-jfeNg5rUdvdKyWZBZMYcLPWAe45iXLJeXtucQirq3MNA7\
+    BOxteMstJBwBx5qd_XyorG02D3pi5Z3pHFuPOc_dKML7kwzffDBjyKTnekrWXnIkZIEPIm_tjix-V_89atVNqbgrAOsc3ySmXBj6\
+    hZC5IhQKwnmxHreqHUNJIQvsuxR-YPx4WA0QzUG_yvlQ2-GwCIaN3YLm572PHbk84r1a3x6rMTydQPqd2yXZ9kGzAy9epRKhUB3T\
+    FWIQi4AEmE7fE6noTmEclNUbu1hJ3Ih098-Ga0XyqaXTHu6nzRbu09oH4m5GGzx_FWji5w89uzqsd6olDKoCbo7dfmovgGg_1AOW\
+    jWT1yLENifYMG5f9m7m7VwfEijA7_3QQG3I9paHJwU4N5bClKkWLnWpMYxM9saIbm1TWqFyO1UvnswryJ67iUAdSyk2uQNx_VisF\
+    DYVDdA0GQ7AOcv1xq0DoMHMpwDtXWJKz9ZtavFogC5blpasr5Ub6X_MZfV1I4PC31-bzMwgwOLhyN2fEX0z_mMB0Cele5dVnO7NH\
+    tWszdbQQPzmtP5i0eMxLkGWfFdD_rv3RDoO_4idBF4ZLUQ5-P1R9ovg9PJF_7ITZJYAJmSyBu56X-Os0qwpCRrBXNO2staqNR6mn\
+    IVw\
+
+    """
 }

@@ -22,6 +22,8 @@ public final class HostVault {
   @ObservationIgnored private let secrets: any SecretStore
   /// A random label of this device in the place of a desktop's host id. It proves nothing.
   @ObservationIgnored let deviceId: String
+  /// Gets each ping of a paired host.
+  @ObservationIgnored var heard: ((_ ping: HostPing, _ id: String) -> Void)?
   @ObservationIgnored private var toldName: String?
   @ObservationIgnored private var telling: Task<Void, Never>?
   private static let hostsKey = "pairedHosts"
@@ -123,6 +125,7 @@ public final class HostVault {
       host.addresses = addresses
       host.port = port
     case .ping(let ping):
+      heard?(ping, id)
       host.name = ping.name
       if let kind = ping.deviceKind { host.deviceKind = kind }
       if ping.relay != .keep, var known = secrets.read(id) {

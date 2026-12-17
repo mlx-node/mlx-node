@@ -11,6 +11,7 @@ struct ConversationBar: View {
   let openActivity: () -> Void
   /// Runs one of the app's own commands.
   let run: (Slash.AppCommand) -> Void
+  @Environment(Portato.self) private var portato
   @State private var isModeOpen = false
   @State private var pick = ModelPick()
   @State private var queued: QueuedMessage?
@@ -50,6 +51,7 @@ struct ConversationBar: View {
         ) { queued = $0 }
       }
       NoticeRow(notice: notice)
+      NotificationOffer(push: portato.push, host: session.id)
       if isBusy, blocked != nil, session.link.isOnline, !draft.isEmpty, let blocked {
         ProblemLine(text: blocked, tone: .warning).padding(.horizontal, 12)
       }
@@ -165,7 +167,10 @@ struct ConversationBar: View {
         // The host reads a message without the flag as "plan mode off".
         plan: mode == .work ? sent.plan ?? isPlanning : nil)
     }
-    guard !isSent else { return }
+    guard !isSent else {
+      if !session.isDemo { portato.push.sentMessage() }
+      return
+    }
     failures += 1
     draft.giveBack(sent)
   }

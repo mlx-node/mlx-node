@@ -1,5 +1,6 @@
 import CryptoKit
 import Foundation
+import PortatoPush
 
 /// What a host proves about itself, with the same texts as `packages/desktop/src/remote/pq-tls.ts`.
 enum HostProof {
@@ -87,19 +88,5 @@ enum HostProof {
 
   private static func hex(_ bytes: some Sequence<UInt8>, uppercase: Bool) -> String {
     bytes.map { String(format: uppercase ? "%02X" : "%02x", $0) }.joined()
-  }
-}
-
-extension Data {
-  init?(base64url text: String) {
-    guard text.utf8.allSatisfy({ $0 != UInt8(ascii: "+") && $0 != UInt8(ascii: "/") && $0 != UInt8(ascii: "=") }) else {
-      return nil
-    }
-    let plain = text.replacing("-", with: "+").replacing("_", with: "/")
-    self.init(base64Encoded: plain + String(repeating: "=", count: (4 - plain.utf8.count % 4) % 4))
-  }
-
-  var base64url: String {
-    base64EncodedString().replacing("+", with: "-").replacing("/", with: "_").replacing("=", with: "")
   }
 }

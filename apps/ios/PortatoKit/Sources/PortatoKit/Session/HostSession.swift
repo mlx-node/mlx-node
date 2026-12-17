@@ -45,6 +45,8 @@ public final class HostSession: Identifiable {
   public private(set) var link: LinkState = .connecting
   /// Nil until the first state comes; kept while the link is down.
   public private(set) var state: HostState?
+  /// When the host last told its state, also when it was the same one.
+  public private(set) var stateAt = Date.distantPast
   public private(set) var engine: EngineLive?
   public private(set) var engineHistory = EngineHistory()
   public private(set) var listError: RemoteError?
@@ -119,6 +121,7 @@ public final class HostSession: Identifiable {
     case "state":
       let next = HostState(event.state), engine = state?.inference
       if next != state { state = next }
+      stateAt = .now
       if let engine, engine != next.inference { images.refresh() }
     case "conversations-changed": await refreshLists()
     default: break

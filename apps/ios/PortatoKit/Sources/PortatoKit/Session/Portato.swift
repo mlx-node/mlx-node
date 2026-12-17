@@ -1,10 +1,12 @@
 import Foundation
 import Observation
+import PortatoPush
 
 /// The app's state: the paired hosts and the one that is open.
 @MainActor @Observable
 public final class Portato {
   public let vault: HostVault
+  public let push: PushRegistration
   public private(set) var session: HostSession?
 
   @ObservationIgnored private let defaults: UserDefaults
@@ -12,9 +14,17 @@ public final class Portato {
   @ObservationIgnored private var images: [String: ImagesStore] = [:]
   private static let openKey = "openHost"
 
-  public init(vault: HostVault = HostVault(), defaults: UserDefaults = .standard) {
+  /// Without a `system` there are no notifications.
+  public init(
+    vault: HostVault = HostVault(), defaults: UserDefaults = .standard, system: (any PushSystem)? = nil,
+    service: PushServiceClient = PushServiceClient()
+  ) {
     self.vault = vault
     self.defaults = defaults
+    push = PushRegistration(
+      defaults: defaults, keys: PushKeychain(), service: service, system: system, environment: .current(),
+      hosts: { vault.hosts }, computer: { vault.client(for: $0) })
+    vault.heard = { [weak push] ping, id in push?.heard(ping, from: id) }
     let last = defaults.string(forKey: Self.openKey)
     if let host = vault.hosts.first(where: { $0.id == last }) ?? vault.hosts.first { open(host) }
   }
@@ -24,6 +34,9 @@ public final class Portato {
     public init(demo session: HostSession, defaults: UserDefaults = .standard) {
       vault = HostVault()
       self.defaults = defaults
+      push = PushRegistration(
+        defaults: defaults, keys: PushKeychain(), service: PushServiceClient(), system: nil, environment: .sandbox,
+        hosts: { [] }, computer: { [vault] in vault.client(for: $0) })
       self.session = session
       session.start()
     }
@@ -59,13 +72,17 @@ public final class Portato {
     // Made first: it needs the token that the vault drops.
     let client = vault.client(for: host)
     vault.forget(host.id)
+    push.forget(host.id)
     images[host.id] = nil
     Task { await client.unpair() }
     if session == nil, let next = vault.hosts.first { open(next) }
   }
 
   public func enterBackground() async { await session?.pause() }
-  public func enterForeground() async { await session?.resume() }
+  public func enterForeground() async {
+    await session?.resume()
+    await push.begin()
+  }
 
   private func close() {
     let old = session

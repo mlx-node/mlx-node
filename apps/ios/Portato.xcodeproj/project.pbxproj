@@ -7,10 +7,38 @@
 	objects = {
 
 /* Begin PBXBuildFile section */
+		4E8D02B7A6F14C9583B1D7E0 /* PortatoPush in Frameworks */ = {isa = PBXBuildFile; productRef = 90C3F5A1D7B84E26A1F46B8D /* PortatoPush */; };
 		E1B6505E82AA7C6ED7AA2E49 /* PortatoKit in Frameworks */ = {isa = PBXBuildFile; productRef = 5498E46895A9EA9CBCB89052 /* PortatoKit */; };
+		C2850E9174AB4D3F96E1B70A /* PortatoNotify.appex in Embed Foundation Extensions */ = {isa = PBXBuildFile; fileRef = 3D6E0B7A51C94F2E8A107C55 /* PortatoNotify.appex */; settings = {ATTRIBUTES = (RemoveHeadersOnCopy, ); }; };
+		7A1F9C3E62D84B05B9E3D412 /* PortatoPush in Frameworks */ = {isa = PBXBuildFile; productRef = F51A8E3C96B04D72A3E0C64D /* PortatoPush */; };
 /* End PBXBuildFile section */
 
+/* Begin PBXContainerItemProxy section */
+		48E5C0F3A92B4D17BC63E7D4 /* PBXContainerItemProxy */ = {
+			isa = PBXContainerItemProxy;
+			containerPortal = D093A389822EF312C1796078 /* Project object */;
+			proxyType = 1;
+			remoteGlobalIDString = B30D96E17C5A4F2889D4E6A1;
+			remoteInfo = PortatoNotify;
+		};
+/* End PBXContainerItemProxy section */
+
+/* Begin PBXCopyFilesBuildPhase section */
+		D67A13B95F2C4E80B4F1A928 /* Embed Foundation Extensions */ = {
+			isa = PBXCopyFilesBuildPhase;
+			buildActionMask = 2147483647;
+			dstPath = "";
+			dstSubfolderSpec = 13;
+			files = (
+				C2850E9174AB4D3F96E1B70A /* PortatoNotify.appex in Embed Foundation Extensions */,
+			);
+			name = "Embed Foundation Extensions";
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+/* End PBXCopyFilesBuildPhase section */
+
 /* Begin PBXFileReference section */
+		3D6E0B7A51C94F2E8A107C55 /* PortatoNotify.appex */ = {isa = PBXFileReference; explicitFileType = "wrapper.app-extension"; includeInIndex = 0; path = PortatoNotify.appex; sourceTree = BUILT_PRODUCTS_DIR; };
 		8F16A5AE8E4BE6E40A8EFD1D /* Portato.app */ = {isa = PBXFileReference; includeInIndex = 0; lastKnownFileType = wrapper.application; path = Portato.app; sourceTree = BUILT_PRODUCTS_DIR; };
 		FA3E2EAB366E0FB47586B796 /* PortatoKit */ = {isa = PBXFileReference; lastKnownFileType = folder; name = PortatoKit; path = PortatoKit; sourceTree = SOURCE_ROOT; };
 /* End PBXFileReference section */
@@ -20,8 +48,17 @@
 			isa = PBXFileSystemSynchronizedBuildFileExceptionSet;
 			membershipExceptions = (
 				Info.plist,
+				Portato.entitlements,
 			);
 			target = 64C0D52BD627EEE6E13AC665 /* Portato */;
+		};
+		5E93A7D1084C46F2B3D8E961 /* PBXFileSystemSynchronizedBuildFileExceptionSet */ = {
+			isa = PBXFileSystemSynchronizedBuildFileExceptionSet;
+			membershipExceptions = (
+				Info.plist,
+				PortatoNotify.entitlements,
+			);
+			target = B30D96E17C5A4F2889D4E6A1 /* PortatoNotify */;
 		};
 /* End PBXFileSystemSynchronizedBuildFileExceptionSet section */
 
@@ -38,6 +75,18 @@
 			path = Portato;
 			sourceTree = "<group>";
 		};
+		91B7F4C82E3D4A60A5C9D013 /* PortatoNotify */ = {
+			isa = PBXFileSystemSynchronizedRootGroup;
+			exceptions = (
+				5E93A7D1084C46F2B3D8E961 /* PBXFileSystemSynchronizedBuildFileExceptionSet */,
+			);
+			explicitFileTypes = {
+			};
+			explicitFolders = (
+			);
+			path = PortatoNotify;
+			sourceTree = "<group>";
+		};
 /* End PBXFileSystemSynchronizedRootGroup section */
 
 /* Begin PBXFrameworksBuildPhase section */
@@ -46,6 +95,15 @@
 			buildActionMask = 2147483647;
 			files = (
 				E1B6505E82AA7C6ED7AA2E49 /* PortatoKit in Frameworks */,
+				4E8D02B7A6F14C9583B1D7E0 /* PortatoPush in Frameworks */,
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+		0C48D2E6B71F4935A8E2F376 /* Frameworks */ = {
+			isa = PBXFrameworksBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+				7A1F9C3E62D84B05B9E3D412 /* PortatoPush in Frameworks */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};
@@ -56,6 +114,7 @@
 			isa = PBXGroup;
 			children = (
 				8F16A5AE8E4BE6E40A8EFD1D /* Portato.app */,
+				3D6E0B7A51C94F2E8A107C55 /* PortatoNotify.appex */,
 			);
 			name = Products;
 			sourceTree = "<group>";
@@ -65,6 +124,7 @@
 			children = (
 				AAEF804E3A8C673C7CFB8BF0 /* Packages */,
 				C39075F86E44FD8CB36E4AEF /* Portato */,
+				91B7F4C82E3D4A60A5C9D013 /* PortatoNotify */,
 				1BF318CA5096C41AA15B0394 /* Products */,
 			);
 			sourceTree = "<group>";
@@ -87,10 +147,12 @@
 				6D8B3F9A8B532D276C6F4929 /* Sources */,
 				F528E6D6279FF3CEB25949FC /* Resources */,
 				2917BC4CF40C73EE9BAF8D74 /* Frameworks */,
+				D67A13B95F2C4E80B4F1A928 /* Embed Foundation Extensions */,
 			);
 			buildRules = (
 			);
 			dependencies = (
+				2B8F5D60E41A4C73956ED8B1 /* PBXTargetDependency */,
 			);
 			fileSystemSynchronizedGroups = (
 				C39075F86E44FD8CB36E4AEF /* Portato */,
@@ -98,10 +160,34 @@
 			name = Portato;
 			packageProductDependencies = (
 				5498E46895A9EA9CBCB89052 /* PortatoKit */,
+				90C3F5A1D7B84E26A1F46B8D /* PortatoPush */,
 			);
 			productName = Portato;
 			productReference = 8F16A5AE8E4BE6E40A8EFD1D /* Portato.app */;
 			productType = "com.apple.product-type.application";
+		};
+		B30D96E17C5A4F2889D4E6A1 /* PortatoNotify */ = {
+			isa = PBXNativeTarget;
+			buildConfigurationList = 83C6F0D5A27E4B19AD14E7B2 /* Build configuration list for PBXNativeTarget "PortatoNotify" */;
+			buildPhases = (
+				A94C7E025B1D43F6B8F3C02E /* Sources */,
+				6F21B8D4C30E4A95A7E8D15C /* Resources */,
+				0C48D2E6B71F4935A8E2F376 /* Frameworks */,
+			);
+			buildRules = (
+			);
+			dependencies = (
+			);
+			fileSystemSynchronizedGroups = (
+				91B7F4C82E3D4A60A5C9D013 /* PortatoNotify */,
+			);
+			name = PortatoNotify;
+			packageProductDependencies = (
+				F51A8E3C96B04D72A3E0C64D /* PortatoPush */,
+			);
+			productName = PortatoNotify;
+			productReference = 3D6E0B7A51C94F2E8A107C55 /* PortatoNotify.appex */;
+			productType = "com.apple.product-type.app-extension";
 		};
 /* End PBXNativeTarget section */
 
@@ -113,6 +199,9 @@
 				LastUpgradeCheck = 1600;
 				TargetAttributes = {
 					64C0D52BD627EEE6E13AC665 = {
+						ProvisioningStyle = Automatic;
+					};
+					B30D96E17C5A4F2889D4E6A1 = {
 						ProvisioningStyle = Automatic;
 					};
 				};
@@ -135,12 +224,20 @@
 			projectRoot = "";
 			targets = (
 				64C0D52BD627EEE6E13AC665 /* Portato */,
+				B30D96E17C5A4F2889D4E6A1 /* PortatoNotify */,
 			);
 		};
 /* End PBXProject section */
 
 /* Begin PBXResourcesBuildPhase section */
 		F528E6D6279FF3CEB25949FC /* Resources */ = {
+			isa = PBXResourcesBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+		6F21B8D4C30E4A95A7E8D15C /* Resources */ = {
 			isa = PBXResourcesBuildPhase;
 			buildActionMask = 2147483647;
 			files = (
@@ -157,7 +254,22 @@
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};
+		A94C7E025B1D43F6B8F3C02E /* Sources */ = {
+			isa = PBXSourcesBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
 /* End PBXSourcesBuildPhase section */
+
+/* Begin PBXTargetDependency section */
+		2B8F5D60E41A4C73956ED8B1 /* PBXTargetDependency */ = {
+			isa = PBXTargetDependency;
+			target = B30D96E17C5A4F2889D4E6A1 /* PortatoNotify */;
+			targetProxy = 48E5C0F3A92B4D17BC63E7D4 /* PBXContainerItemProxy */;
+		};
+/* End PBXTargetDependency section */
 
 /* Begin XCBuildConfiguration section */
 		8C5EC11FADC4750F5C429DF3 /* Debug */ = {
@@ -288,6 +400,7 @@
 			buildSettings = {
 				ASSETCATALOG_COMPILER_APPICON_NAME = AppIcon;
 				ASSETCATALOG_COMPILER_GLOBAL_ACCENT_COLOR_NAME = AccentColor;
+				CODE_SIGN_ENTITLEMENTS = Portato/Portato.entitlements;
 				CODE_SIGN_IDENTITY = "iPhone Developer";
 				CODE_SIGN_STYLE = Automatic;
 				GENERATE_INFOPLIST_FILE = YES;
@@ -315,6 +428,7 @@
 			buildSettings = {
 				ASSETCATALOG_COMPILER_APPICON_NAME = AppIcon;
 				ASSETCATALOG_COMPILER_GLOBAL_ACCENT_COLOR_NAME = AccentColor;
+				CODE_SIGN_ENTITLEMENTS = Portato/Portato.entitlements;
 				CODE_SIGN_IDENTITY = "iPhone Developer";
 				CODE_SIGN_STYLE = Automatic;
 				GENERATE_INFOPLIST_FILE = YES;
@@ -333,6 +447,52 @@
 				SDKROOT = iphoneos;
 				SWIFT_APPROACHABLE_CONCURRENCY = YES;
 				SWIFT_DEFAULT_ACTOR_ISOLATION = MainActor;
+				TARGETED_DEVICE_FAMILY = "1,2";
+			};
+			name = Release;
+		};
+		E7034AC918D64B5FA2C5F987 /* Debug */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				APPLICATION_EXTENSION_API_ONLY = YES;
+				CODE_SIGN_ENTITLEMENTS = PortatoNotify/PortatoNotify.entitlements;
+				CODE_SIGN_IDENTITY = "iPhone Developer";
+				CODE_SIGN_STYLE = Automatic;
+				GENERATE_INFOPLIST_FILE = YES;
+				INFOPLIST_FILE = PortatoNotify/Info.plist;
+				INFOPLIST_KEY_CFBundleDisplayName = Portato;
+				LD_RUNPATH_SEARCH_PATHS = (
+					"$(inherited)",
+					"@executable_path/Frameworks",
+					"@executable_path/../../Frameworks",
+				);
+				PRODUCT_BUNDLE_IDENTIFIER = ai.mlxnode.ios.notify;
+				SDKROOT = iphoneos;
+				SKIP_INSTALL = YES;
+				SWIFT_APPROACHABLE_CONCURRENCY = YES;
+				TARGETED_DEVICE_FAMILY = "1,2";
+			};
+			name = Debug;
+		};
+		1D95E2B6F04C4378B6A9C3F0 /* Release */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				APPLICATION_EXTENSION_API_ONLY = YES;
+				CODE_SIGN_ENTITLEMENTS = PortatoNotify/PortatoNotify.entitlements;
+				CODE_SIGN_IDENTITY = "iPhone Developer";
+				CODE_SIGN_STYLE = Automatic;
+				GENERATE_INFOPLIST_FILE = YES;
+				INFOPLIST_FILE = PortatoNotify/Info.plist;
+				INFOPLIST_KEY_CFBundleDisplayName = Portato;
+				LD_RUNPATH_SEARCH_PATHS = (
+					"$(inherited)",
+					"@executable_path/Frameworks",
+					"@executable_path/../../Frameworks",
+				);
+				PRODUCT_BUNDLE_IDENTIFIER = ai.mlxnode.ios.notify;
+				SDKROOT = iphoneos;
+				SKIP_INSTALL = YES;
+				SWIFT_APPROACHABLE_CONCURRENCY = YES;
 				TARGETED_DEVICE_FAMILY = "1,2";
 			};
 			name = Release;
@@ -358,6 +518,15 @@
 			defaultConfigurationIsVisible = 0;
 			defaultConfigurationName = Debug;
 		};
+		83C6F0D5A27E4B19AD14E7B2 /* Build configuration list for PBXNativeTarget "PortatoNotify" */ = {
+			isa = XCConfigurationList;
+			buildConfigurations = (
+				E7034AC918D64B5FA2C5F987 /* Debug */,
+				1D95E2B6F04C4378B6A9C3F0 /* Release */,
+			);
+			defaultConfigurationIsVisible = 0;
+			defaultConfigurationName = Debug;
+		};
 /* End XCConfigurationList section */
 
 /* Begin XCLocalSwiftPackageReference section */
@@ -371,6 +540,14 @@
 		5498E46895A9EA9CBCB89052 /* PortatoKit */ = {
 			isa = XCSwiftPackageProductDependency;
 			productName = PortatoKit;
+		};
+		F51A8E3C96B04D72A3E0C64D /* PortatoPush */ = {
+			isa = XCSwiftPackageProductDependency;
+			productName = PortatoPush;
+		};
+		90C3F5A1D7B84E26A1F46B8D /* PortatoPush */ = {
+			isa = XCSwiftPackageProductDependency;
+			productName = PortatoPush;
 		};
 /* End XCSwiftPackageProductDependency section */
 	};
