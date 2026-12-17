@@ -325,6 +325,8 @@ export class NoticeTracker {
     if (kind === 'done' && (await this.draftWaits(id, period.startedAt))) kind = 'mail';
     // Deleted, or at work again, while the drafts were read.
     if (this.closed || this.conversations.get(id) !== c || c.period !== period || period.end === null) return;
+    // A newer end has its own look.
+    if (c.stopLook !== null) return;
     c.period = null;
     if (kind === null) return;
     const body: Record<typeof kind, string> = {

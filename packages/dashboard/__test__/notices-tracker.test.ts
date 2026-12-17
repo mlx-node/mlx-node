@@ -283,6 +283,20 @@ describe('an end', () => {
     expect(events).toEqual([]);
   });
 
+  it('is the newest end when another turn ends while the drafts are read', async () => {
+    const answers: Array<(waits: boolean) => void> = [];
+    tracker.follow({
+      read: (id) => facts.get(id) ?? null,
+      draftWaits: () => new Promise((resolve) => answers.push(resolve)),
+    });
+    await turn('t1');
+    await pass(SETTLE_MS);
+    await turn('t2', 5, 'failed');
+    answers[0]!(true);
+    await pass(SETTLE_MS);
+    expect(kinds()).toEqual(['failed']);
+  });
+
   it('is taken back when the conversation works again, and when it is deleted', async () => {
     await turn('t1');
     await pass(SETTLE_MS);
