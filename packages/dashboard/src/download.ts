@@ -2562,7 +2562,9 @@ export class DownloadManager {
     // A device asks for the files one by one, so a lost connection can leave the rest of them out.
     const tasks = new Set(targets.flatMap((target) => (target.kind === 'part' ? target.part.tasks : [])));
     void discoverImageModels(this.modelsDir).then((whole) => {
-      const models = whole.filter(({ task }) => tasks.has(task)).map(({ name }) => name);
+      const models = whole
+        .filter(({ tasks: modelTasks }) => modelTasks.some((task) => tasks.has(task)))
+        .map(({ name }) => name);
       if (models.length > 0) tell(models);
     });
   }

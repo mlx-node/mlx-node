@@ -1062,10 +1062,8 @@ describe('DownloadManager', () => {
       const parts = [...IMAGE_PART_CATALOG];
       const ids = parts.map((part) => manager.start(catalogPartSlug(part)).id);
       await over(manager, ...ids);
-      expect(ended).toMatchObject([
-        { id: ids.at(-1), models: ['Qwen-Image-2512', 'Qwen-Image-Edit-2511'], failed: true },
-      ]);
-      // A file that both load names no model.
+      expect(ended).toMatchObject([{ id: ids.at(-1), models: ['Qwen-Image-2.1'], failed: true }]);
+      // A file that both tasks load names no model.
       const shared = parts.find((part) => part.tasks.length === 2)!;
       await over(manager, manager.start(catalogPartSlug(shared)).id);
       expect(ended.slice(1)).toMatchObject([{ models: [shared.label] }]);
@@ -1073,21 +1071,77 @@ describe('DownloadManager', () => {
 
     it('names only the picture models that have every file', async () => {
       const parts = [...IMAGE_PART_CATALOG];
-      hub.manifest = parts.flatMap(({ files }) => files.map((path) => ({ type: 'file' as const, path, size: 16 })));
-      const manager = open(makeFetchImpl(Object.fromEntries(hub.manifest.map(({ path }) => [path, 16]))));
-      const create = parts.filter(({ tasks }) => tasks.includes('create'));
+      const ggufStr = (text: string): Buffer => {
+        const raw = Buffer.from(text, 'utf8');
+        const len = Buffer.alloc(8);
+        len.writeBigUInt64LE(BigInt(raw.length), 0);
+        return Buffer.concat([len, raw]);
+      };
+      const ggufU32 = (n: number): Buffer => {
+        const b = Buffer.alloc(4);
+        b.writeUInt32LE(n, 0);
+        return b;
+      };
+      const ggufU64 = (n: number): Buffer => {
+        const b = Buffer.alloc(8);
+        b.writeBigUInt64LE(BigInt(n), 0);
+        return b;
+      };
+      const validMmproj = Buffer.concat([
+        Buffer.from('GGUF'),
+        ggufU32(3),
+        ggufU64(1),
+        ggufU64(4),
+        ggufStr('general.architecture'),
+        ggufU32(8),
+        ggufStr('clip'),
+        ggufStr('clip.has_vision_encoder'),
+        ggufU32(7),
+        Buffer.from([1]),
+        ggufStr('clip.projector_type'),
+        ggufU32(8),
+        ggufStr('qwen3vl_merger'),
+        ggufStr('clip.vision.projection_dim'),
+        ggufU32(4),
+        ggufU32(4096),
+      ]);
+      const validVaeConfig = Buffer.from(
+        JSON.stringify({ _class_name: 'AutoencoderKLQwenImage21', z_dim: 64, out_channels: 4 }),
+      );
+      const payloads: Record<string, Uint8Array> = {};
+      hub.manifest = parts.flatMap(({ files }) =>
+        files.map((path) => {
+          const body = path.endsWith('vae/config.json')
+            ? validVaeConfig
+            : path.includes('mmproj')
+              ? validMmproj
+              : new Uint8Array(16);
+          payloads[path] = body;
+          return { type: 'file' as const, path, size: body.byteLength };
+        }),
+      );
+      const fetchPayload: typeof fetch = async (input) => {
+        const url = typeof input === 'string' ? input : input instanceof URL ? input.href : input.url;
+        const path = url.split('/').slice(3).join('/');
+        const body = payloads[path] ?? new Uint8Array(0);
+        return new Response(Buffer.from(body), {
+          status: 200,
+          headers: { 'content-length': String(body.byteLength) },
+        });
+      };
+      const manager = open(fetchPayload);
       const run = async (some: typeof parts): Promise<void> => {
         const ids = some.map((part) => manager.start(catalogPartSlug(part)).id);
         await over(manager, ...ids);
         for (const id of ids) expect(manager.jobs().find((job) => job.id === id)!.state).toBe('done');
       };
-      await run(create.slice(0, 1));
-      await run(create.slice(1));
+      // Partial downloads must stay quiet until every required file of Qwen-Image-2.1 is on disk.
+      await run(parts.slice(0, 1));
+      await run(parts.slice(1, 2));
+      expect(ended).toEqual([]);
+      await run(parts.slice(2));
       await waitFor(() => ended.length > 0);
-      expect(ended).toMatchObject([{ models: ['Qwen-Image-2512'], failed: false }]);
-      await run(parts.filter((part) => !create.includes(part)));
-      await waitFor(() => ended.length > 1);
-      expect(ended.slice(1)).toMatchObject([{ models: ['Qwen-Image-Edit-2511'], failed: false }]);
+      expect(ended).toMatchObject([{ models: ['Qwen-Image-2.1'], failed: false }]);
     });
 
     it('is not called for a job that the person cancelled, and another model does not wait for it', async () => {
