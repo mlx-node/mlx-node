@@ -25,6 +25,8 @@ actor ControlChannel: LinkHolder {
   }
 
   static let callLimit = Duration.seconds(30)
+  /// A picture has some megabytes, and the host saves the given ones before it answers a run.
+  static let pictureLimit = Duration.seconds(120)
   static let withdrawLimit = Duration.seconds(5)
   static let pingEvery = Duration.seconds(15)
   static let pongLimit = Duration.seconds(10)
@@ -70,13 +72,17 @@ actor ControlChannel: LinkHolder {
     let result = await withTaskCancellationHandler {
       await withCheckedContinuation { answer in
         pending[id] = Pending(isRead: method == "GET", answer: answer)
-        pending[id]?.deadline = after(Self.callLimit) { await $0.withdraw(id) }
+        pending[id]?.deadline = after(Self.limit(path)) { await $0.withdraw(id) }
         link.post(message)
       }
     } onCancel: {
       Task { await withdraw(id) }
     }
     return try result.get()
+  }
+
+  private static func limit(_ path: String) -> Duration {
+    path == "/api/images/run" || path.hasSuffix("/file?variant=full") ? pictureLimit : callLimit
   }
 
   private static var cancelled: RemoteError {
@@ -142,6 +148,7 @@ actor ControlChannel: LinkHolder {
       case .conversation(let conversation):
         ["kind": "chat", "id": number, "scope": "conversation", "conversationId": .string(conversation)]
       case .live: ["kind": "watch", "id": number, "topic": "live"]
+      case .images: ["kind": "images", "id": number]
       }
     link.post(message.encodedData())
     return id
@@ -292,7 +299,7 @@ actor ControlChannel: LinkHolder {
     case "live":
       // The host's own list of paired devices is not for a paired device.
       if message.event.type.string != "remote" { deliver(id, message.event) }
-    case "chat": deliver(id, message.event)
+    case "chat", "images": deliver(id, message.event)
     default: break
     }
   }

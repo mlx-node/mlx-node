@@ -255,6 +255,23 @@ final class Dials<Link: Sendable>: Sendable {
     #expect(events.values == [["type": "runtime"]])
   }
 
+  @Test func picturesHaveTheirStreamAndMoreTime() async throws {
+    let link = FakeLink()
+    let bench = await Bench([.success(link)])
+    try await online(bench)
+    let events = Recorder<JSON>()
+    let reading = events.follow(await bench.channel.stream(.images))
+    let sent = try await link.message("images")
+    link.say(["kind": "images", "id": sent.id, "event": ["jobs": []]])
+    try await eventually("the event") { events.values == [["jobs": []]] }
+    let run = bench.start("POST", "/api/images/run", [:])
+    _ = try await link.message("call")
+    try await eventually("the longer limit") { bench.clock.waits.contains(ControlChannel.pictureLimit) }
+    run.cancel()
+    reading.cancel()
+    _ = try await link.message("unsubscribe")
+  }
+
   @Test func backoff() async throws {
     let link = FakeLink()
     let bench = await Bench(Array(repeating: Self.fails(.unreachable), count: 6) + [.success(link)])

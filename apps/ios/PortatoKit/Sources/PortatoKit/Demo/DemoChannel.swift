@@ -13,6 +13,10 @@ actor DemoChannel: HostChannel {
   private var isOver = false
   private var work: [String: Task<Void, Never>] = [:]
   private var engine: DemoEngine?
+  var isEngineOn: Bool { engine != nil }
+  var shelf: DemoImages
+  /// The picture that is drawn now.
+  var painting: Task<Void, Never>?
   /// The start that runs now. Stop ends it.
   private var starting: UUID?
   private var isStarting: Bool { starting != nil }
@@ -29,6 +33,7 @@ actor DemoChannel: HostChannel {
     self.pace = pace
     threads = Dictionary(scene.threads.map { ($0.id, $0) }) { $1 }
     engine = scene.isEngineOn ? DemoEngine() : nil
+    shelf = DemoImages(scene.images)
     pictures = ["\(DemoData.pictureRef).0": picture.base64EncodedString()]
   }
 
@@ -48,6 +53,7 @@ actor DemoChannel: HostChannel {
   func stop() {
     isOver = true
     for task in work.values { task.cancel() }
+    painting?.cancel()
     work = [:]
     for reader in readers.values { reader.out.finish() }
     readers = [:]
@@ -73,6 +79,7 @@ actor DemoChannel: HostChannel {
       out.yield(thread.sync)
       if thread.isBusy, thread.cards.isEmpty, !thread.steps.isEmpty, work[id] == nil { go(id) }
     case .live: clock = Task { await self.readEngine() }
+    case .images: out.yield(shelf.event(images: true))
     }
     out.onTermination = { [weak self, clock] _ in
       clock?.cancel()
@@ -83,7 +90,7 @@ actor DemoChannel: HostChannel {
 
   private func forget(_ reader: UUID) { readers[reader] = nil }
 
-  private func send(_ topic: StreamTopic, _ event: JSON) {
+  func send(_ topic: StreamTopic, _ event: JSON) {
     for reader in readers.values where reader.topic == topic { reader.out.yield(event) }
   }
 
@@ -150,12 +157,16 @@ actor DemoChannel: HostChannel {
     starting = nil
     send(.live, DemoEngine.stopped())
     for thread in threads.values where thread.isBusy { finish(thread.id, "inference-lost") }
+    painting?.cancel()
+    shelf.loaded = nil
+    shelf.jobs = []
+    sendImages()
     sendHost()
   }
 
   // MARK: Calls
 
-  private static func refuse(_ message: String = refusal, status: Int = 400) -> RemoteError {
+  static func refuse(_ message: String = refusal, status: Int = 400) -> RemoteError {
     .refused(message: message, code: "E_DEMO", reason: nil, status: status)
   }
 
@@ -194,6 +205,7 @@ actor DemoChannel: HostChannel {
       case ("sessions", _) where route.last == "prompt-pictures":
         guard let data = pictures[query("keys") ?? ""] else { throw Self.refuse(status: 404) }
         return ["pictures": [["data": .string(data)]]]
+      case ("images", _): return try images(method, route, body)
       case ("chat", "drafts") where route.last == "permission-mode":
         modes[route[3]] = body.mode.string.flatMap(PermissionMode.init)
       case ("chat", "conversations") where route.count > 3:

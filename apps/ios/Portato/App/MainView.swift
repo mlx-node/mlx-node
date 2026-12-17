@@ -18,6 +18,8 @@ struct MainView: View {
   /// With enough room the sidebar stays beside the page.
   private var isWide: Bool { width == .regular }
   private var open: CGFloat { isWide ? 0 : opening }
+  /// On the page of a picture a drag to the right goes back.
+  private var isPictureOpen: Bool { navigator.area == .images && session.images.openId != nil }
   /// A part of the page stays in sight, for the tap that goes back to it.
   private var drawerWidth: CGFloat { min(320, max(0, room.width - 56)) }
   /// In landscape the sidebar starts beside the camera, and its color goes to the edge of the screen.
@@ -42,7 +44,7 @@ struct MainView: View {
       room = $0
     }
     .gesture(
-      SidebarPan(isOn: !isWide, isOpen: navigator.isSidebarOpen) {
+      SidebarPan(isOn: !isWide && !isPictureOpen, isOpen: navigator.isSidebarOpen) {
         Keyboard.hide()
         grip = seen.open
         hold(grip)
@@ -68,7 +70,7 @@ struct MainView: View {
     }
     .sheet(isPresented: $navigator.isSettingsOpen) { SettingsView(session: session) }
     #if DEBUG
-      .onAppear { Demo.route(navigator) }
+      .onAppear { Demo.route(navigator, session) }
     #endif
   }
 
@@ -127,6 +129,7 @@ struct MainView: View {
 
   @ViewBuilder private var content: some View {
     switch navigator.area {
+    case .images: ImagesView(session: session)
     case .engine: EngineView(session: session)
     case .mode(let mode):
       switch navigator.page(mode) {

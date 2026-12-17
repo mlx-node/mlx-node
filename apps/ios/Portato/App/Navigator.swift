@@ -63,7 +63,7 @@ final class Navigators {
 @Observable
 final class Navigator {
   enum Area: Hashable {
-    case mode(ChatMode), engine
+    case mode(ChatMode), images, engine
   }
 
   /// The mode of the sidebar's list. The app opens in the last one.

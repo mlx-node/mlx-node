@@ -1,14 +1,15 @@
 # iOS app
 
 `apps/ios` is the Portato app for iPhone and iPad. It is a client of the desktop app's Remote access feature: it pairs
-with a computer, and then shows that computer's Chat, Work and engine. No model runs on the phone.
+with a computer, and then shows that computer's Chat, Work, Images and engine. No model runs on the phone.
 
 ```
 Portato (SwiftUI)          apps/ios/Portato
    │  views only
 PortatoKit (Swift package) apps/ios/PortatoKit
-   ├─ Session    HostSession, ThreadStore, the event reducer
+   ├─ Session    HostSession, ThreadStore, the event reducer, ImagesStore
    ├─ Model      wire types, read from loose JSON
+   ├─ Code       the colors of code blocks: a scanner, no grammar files
    ├─ Pairing    Bonjour list, request to pair, codes
    ├─ Demo       the computer of "Try the demo": no network, no Keychain
    └─ Remote     pinned TLS, HTTP, RPC, relay, Keychain
@@ -80,8 +81,9 @@ The token and the relay key are in the Keychain, for this device only.
 ```
 Sidebar (drag right, or the menu button)     Page
 ┌──────────────────────────┐                ┌──────────────────────────┐
-│ Chat · Work · Engine     │   a tap on     │ the start page, or       │
-│ conversations of Chat by │   a row ──►    │ the conversation, or     │
+│ Chat · Work · Images ·   │   a tap on     │ the start page, or       │
+│ Engine                   │   a row ──►    │ the conversation, or     │
+│ conversations of Chat by │                │ the Images page, or      │
 │ day, of Work by folder   │                │ the Engine page          │
 │ New chat · search · ⚙    │   ◄── drag     │ message box              │
 └──────────────────────────┘                └──────────────────────────┘
@@ -132,6 +134,34 @@ Sidebar (drag right, or the menu button)     Page
 - `ThreadState.running`, `schedules` and `goal` (`Model/Background.swift`) follow `activity.ts` and `goal.ts` in
   `packages/dashboard/ui/src/lib`. Change both together.
 
+## Images
+
+The page makes, changes and combines pictures on the computer. The computer has the models, the queue and the files
+(`packages/dashboard/src/images`), and the phone shows them.
+
+```
+ImagesView ──► setup         no model yet: what to download, and the progress
+           ├─► start page    no picture yet: a question and some ideas
+           ├─► gallery       one tile for each family of versions, by day
+           └─► ImagePage     one picture: versions, Vary, Compare, zoom, Save, Share, Delete
+                   │
+ImageBar  the same box on each page: words, added pictures, shape, speed, Send or Stop
+                   │
+ImagesStore ──► /api/images/*  and the stream { kind: "images" }
+```
+
+- An event of the stream has all the runs, and all the pictures when their list changed, so the store replaces what it
+  has. The stream is open only while a page of Images is, or while a run is active.
+- The stream also has the small previews of each step. The phone asks for the preview of a picture, and for the whole
+  file only for zoom, share and save. On a direct link the open picture gets its whole file too.
+- `ImageDraft` is the box of one page, and each picture has its own. When a run starts or ends, the page goes to another
+  picture, so the store moves the words that the person types meanwhile (`ImagesStore.show`).
+- While the computer draws a change, the next change waits with "Next" and starts by itself.
+- A host without the Images page answers `/api/images/state` with 404, and the page says to update Portato on the
+  computer. Such a host ends the link at an unknown stream, so the stream opens only after a good answer.
+- The words are those of `packages/dashboard/ui/src/lib/images/strings.ts`, and the rows of the gallery come from
+  `ImageGallery` in PortatoKit. The phone cannot delete the model files.
+
 ## The demo
 
 "Try the demo" on the pairing page opens a computer that is not there. It is for Apple's reviewers, who have no paired
@@ -161,6 +191,8 @@ PairView ── Try the demo ──► Portato.openDemo ──► HostSession(is
 | `DemoScript.swift`        | The answers to the person's own messages                                     |
 | `DemoThread.swift`        | One conversation, and the steps that its answer still has to do              |
 | `DemoEngine.swift`        | The readings of the Engine page: the same minute again and again             |
+| `DemoImages.swift`        | The pictures, runs and downloads of the Images page                          |
+| `DemoPainter.swift`       | Draws the demo's pictures: paper hills, and no model                         |
 | `DemoChannel.swift`       | The host's routes and streams on this data                                   |
 | `Debug/`                  | Debug builds only: the fixed screens of `-demo`, which look like a real host |
 
@@ -173,6 +205,7 @@ The app has the desktop app's design system. The values are copies, so change bo
 | `Design/Theme.swift`: colors, tones, series, corners | `components/arc/foundation.css`, `styles/tokens.css`    |
 | `Design/Type.swift`: Inter, Geist, Geist Mono        | the same files; the fonts are the same npm packages     |
 | `Design/ModelMark.swift`, `Assets.xcassets/Models`   | `components/arc-x/model-badge/model-logos.tsx`          |
+| `Theme.code`, `CodeLanguage` in PortatoKit           | `lib/code-theme.ts`, `lib/code-lang.ts`                 |
 | `EngineHistory` in PortatoKit                        | `stackPoints` and `engineState` in `lib/engine-view.ts` |
 | `Engine/EngineCharts.swift`                          | the charts of the Engine page                           |
 
@@ -190,6 +223,9 @@ The app has the desktop app's design system. The values are copies, so change bo
   so the same model can have another color there.
 - Muted text is darker than on the desktop in light mode, to keep 4.5:1 on a gray surface.
 - The system parts stay: SF Symbols, sheets, menus and Liquid Glass.
+- A code block that names a language has the desktop's colors. The desktop reads TextMate grammars with Shiki; the phone
+  has `CodeHighlighter`, a scanner that reads one line at a time and keeps what is still open. So an answer that grows
+  colors only its new lines. A rare construct can have another color than on the desktop.
 
 The font files in `apps/ios/Portato/Fonts` come from the npm packages. Make them again after an update of a package:
 
@@ -273,8 +309,8 @@ Connect, in the TestFlight tab of the app:
 Review notes to copy:
 
 > Portato is a client for the Portato desktop app, and it needs a paired computer. To review it without one, tap "Try the
-> demo" at the end of the first page. The demo has conversations, an approval request (Work > Fix the watering reminder)
-> and the Engine page. It uses no account and no network. "Leave" at the top goes back to the pairing page.
+> demo" at the end of the first page. The demo has conversations, an approval request (Work > Fix the watering reminder),
+> the Images page with pictures that the app draws itself, and the Engine page. It uses no account and no network. "Leave" at the top goes back to the pairing page.
 
 The workflow sends builds to the internal group only. Add each build for outside testers to the external group by hand.
 
@@ -301,8 +337,12 @@ The live tests pair with such a host by themselves:
 PORTATO_LIVE=1 swift test --package-path apps/ios/PortatoKit --filter LiveHostTests
 ```
 
-`everyAction` there uses each action of the table above, except the email, and reads the host's answer.
+`everyAction` there uses each action of the table above, except the email, and reads the host's answer. `pictures` goes
+through the Images page.
+
+The pictures of this host are fake, and `MLX_DEV_IMAGES` picks what the Images page starts with: `gallery` (the default),
+`empty`, `setup`, `edit-missing`, `engine-off`, `busy`, `fail`, `unsupported` or `off`.
 
 Debug builds also have fixed screens without any host: start the app with `-demo`, and with `-demoScreen <name>` for one
-screen, such as `work-queue` or `pair-codes` (`Portato/Debug/Demo.swift`). They look like a real paired computer. They are
+screen, such as `work-queue`, `chat-code`, `images-setup` or `pair-codes` (`Portato/Debug/Demo.swift`). They look like a real paired computer. They are
 not the demo that people open with "Try the demo".
