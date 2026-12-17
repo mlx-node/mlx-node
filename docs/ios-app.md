@@ -4,14 +4,17 @@
 with a computer, and then shows that computer's Chat, Work, Images and engine. No model runs on the phone.
 
 ```
-Portato (SwiftUI)          apps/ios/Portato
-   │  views only
-PortatoKit (Swift package) apps/ios/PortatoKit
+Portato (SwiftUI)          apps/ios/Portato            PortatoNotify  apps/ios/PortatoNotify
+   │  views only                                          │  the words of one notification
+PortatoKit (Swift package) apps/ios/PortatoKit            │
    ├─ Session    HostSession, ThreadStore, the event reducer, ImagesStore
-   ├─ Model      wire types, read from loose JSON
+   ├─ Model      wire types, read from loose JSON         │
    ├─ Code       the colors of code blocks: a scanner, no grammar files
-   ├─ Pairing    Bonjour list, request to pair, codes
+   ├─ Pairing    Bonjour list, request to pair, codes     │
    ├─ Demo       the computer of "Try the demo": no network, no Keychain
+   ├─ Push       the two switches, an address and a key for each computer
+   │     └──────► PortatoPush ◄───────────────────────────┘  a second library of the package:
+   │                                                         the push keys, opening the sealed words
    └─ Remote     pinned TLS, HTTP, RPC, relay, Keychain
         │
         │  TLS 1.3, X25519MLKEM768, pinned certificate
@@ -63,7 +66,8 @@ not send itself here. For a typed address, the person types the code too, and th
 The app uses Network.framework and not URLSession, because App Transport Security refuses a pinned self-signed
 certificate on a host outside the local network.
 
-The token and the relay key are in the Keychain, for this device only.
+The token and the relay key are in the Keychain, for this device only, in the app's own Keychain group. The notification
+extension cannot read them.
 
 ## Rules
 
@@ -162,6 +166,48 @@ ImagesStore ──► /api/images/*  and the stream { kind: "images" }
 - The words are those of `packages/dashboard/ui/src/lib/images/strings.ts`, and the rows of the gallery come from
   `ImageGallery` in PortatoKit. The phone cannot delete the model files.
 
+## Notifications
+
+[notifications.md](notifications.md) has the design: when a push comes, what the service and Apple see, the sealed words.
+This is the phone's side of it.
+
+```
+Settings, or the line         PushRegistration ──► portato.si/push/register      token ► address
+above the message box  ──►      (PortatoKit)   ──► PUT /remote/push              address + key + switches, to each computer
+                                      ▲
+                                      └── the `push` field of every ping: compare, correct
+
+a push ──► PortatoNotify ──► iOS ──► Notifications (App/Notifications.swift): on screen? tap, clean up
+            opens the words
+```
+
+- Everything is off until the person turns a switch on. The first switch asks iOS. The line above the message box offers
+  it once, after the first message from this phone. The demo never registers.
+- `PushRegistration` has the rules: a new address for each computer, after 7 days, with another token, after a new
+  pairing, and when the computer lost it. The computer gets the new address first, and then the old one ends. After the
+  service gave no answer, it rests until the app starts or comes back, or until a switch changes.
+- Addresses that the service did not end yet wait in the defaults, also those of a forgotten computer. An app whose data
+  came from a backup of another device starts with both switches off, and it leaves that device's addresses alone.
+- `PortatoNotify` keeps the generic words when anything fails. iOS gives it 24 MB of memory, so it links only
+  `PortatoPush`.
+- While the app is on the screen, the open conversation shows nothing, a request of another one shows a banner with
+  sound, and an end goes only to the list.
+- A tap opens the computer and the page, also over Settings or the pairing sheet. A finished download opens the Engine
+  page. A computer that was forgotten meanwhile opens nothing.
+- The app removes a notification when its conversation is open, when the computer says that it no longer waits, when its
+  computer is not paired any more, and when a `clear` comes. iOS does not start the app for a `clear` when the person
+  closed it in the app switcher or turned off Background App Refresh. Then the next start cleans up.
+
+| Entitlement                                            | App                                                       | `PortatoNotify`              |
+| ------------------------------------------------------ | --------------------------------------------------------- | ---------------------------- |
+| `keychain-access-groups`                               | `<team>.ai.mlxnode.ios`, then the shared group            | `<team>.ai.mlxnode.ios.push` |
+| `aps-environment`                                      | `development`; a build for the App Store has `production` | none                         |
+| `com.apple.developer.usernotifications.time-sensitive` | yes                                                       | none                         |
+
+The app's own group must stay the first one: a new Keychain item goes there, and the pairing secrets must not reach the
+extension. Only the push keys are in the shared group, readable after the first unlock. `PushKeychain` finds the team's
+prefix at run time, because an unsigned archive has no build setting for it.
+
 ## The demo
 
 "Try the demo" on the pairing page opens a computer that is not there. It is for Apple's reviewers, who have no paired
@@ -243,8 +289,9 @@ xcodebuild -project apps/ios/Portato.xcodeproj -scheme Portato \
   -destination 'generic/platform=iOS Simulator' -derivedDataPath apps/ios/build build
 ```
 
-The folder `apps/ios/Portato` is synchronized with the project, so a new file needs no project change. Set your own
-signing team in Xcode for a real device; the repository has none.
+The folders `apps/ios/Portato` and `apps/ios/PortatoNotify` are synchronized with the project, so a new file needs no
+project change. Set your own signing team in Xcode for both targets for a real device; the repository has none. The team
+needs the paid program: a free one has no push notifications.
 
 ```bash
 swift test --package-path apps/ios/PortatoKit
@@ -265,19 +312,26 @@ build. A manual run on `main` makes one too.
 
 ```
 pull request   test → archive
-main           test → archive (no signature) → sign + upload → App Store Connect → internal testers
-                                                  │
-                                                  └ the API key of `desktop-release`, Apple's cloud certificate
+main           test → archive (no signature) → put the entitlements in → export → check → upload → App Store Connect
+                                                (ad hoc signature)         │       │                → internal testers
+                                                                           │       └ stops here when one is lost
+                                                                           └ the API key of `desktop-release`,
+                                                                             Apple's cloud certificate
 ```
+
+An archive without a signature has no entitlements, and the export takes them only from the archive. So the job signs the
+extension and then the app ad hoc with their entitlement files and the team's id. The export replaces these signatures.
+Before the upload, the job reads the entitlements of the `.ipa`. A new entitlement needs a line in that check.
 
 What it needs at Apple:
 
-| Where                       | Value                                                                                        |
-| --------------------------- | -------------------------------------------------------------------------------------------- |
-| App ID                      | `ai.mlxnode.ios`, with no capability. Nobody can change it after the first upload            |
-| App Store Connect           | "Portato: Your Own AI" (Apple ID 6848149991). Another developer has the name "Portato"       |
-| TestFlight group            | "Internal", with automatic distribution. Its testers must be users of App Store Connect      |
-| API key (`APPLE_API_KEY_*`) | The access Admin. Apple refuses cloud signing to a key with a lower one, such as App Manager |
+| Where                       | Value                                                                                                                       |
+| --------------------------- | --------------------------------------------------------------------------------------------------------------------------- |
+| App ID of the app           | `ai.mlxnode.ios`, with Push Notifications and Time Sensitive Notifications. Nobody can change the id after the first upload |
+| App ID of the extension     | `ai.mlxnode.ios.notify`, with no capability                                                                                 |
+| App Store Connect           | "Portato: Your Own AI" (Apple ID 6848149991). Another developer has the name "Portato"                                      |
+| TestFlight group            | "Internal", with automatic distribution. Its testers must be users of App Store Connect                                     |
+| API key (`APPLE_API_KEY_*`) | The access Admin. Apple refuses cloud signing to a key with a lower one, such as App Manager                                |
 
 Nobody can give an existing key more access: make a new key, and change `APPLE_API_KEY_P8` and `APPLE_API_KEY_ID` in the
 `desktop-release` environment. The Mac app's notarization uses the same key.
@@ -313,7 +367,7 @@ Review notes to copy:
 
 > Portato is a client for the Portato desktop app, and it needs a paired computer. To review it without one, tap "Try the
 > demo" at the end of the first page. The demo has conversations, an approval request (Work > Fix the watering reminder),
-> the Images page with pictures that the app draws itself, and the Engine page. It uses no account and no network. "Leave" at the top goes back to the pairing page.
+> the Images page with pictures that the app draws itself, and the Engine page. It uses no account and no network. "Leave" at the top goes back to the pairing page. Notifications come only from a paired computer, so the demo sends none.
 
 The workflow sends builds to the internal group only. Add each build for outside testers to the external group by hand.
 
@@ -342,6 +396,35 @@ PORTATO_LIVE=1 swift test --package-path apps/ios/PortatoKit --filter LiveHostTe
 
 `everyAction` there uses each action of the table above, except the email, and reads the host's answer. `pictures` goes
 through the Images page.
+
+#### Pushes in the Simulator
+
+`--push` runs a fake push service on port + 2, and `--push-simulator` also hands each push to a Simulator:
+
+```bash
+xcrun simctl list devices booted      # the id of the Simulator
+yarn workspace @mlx-node/desktop dev:remote-host --auto-approve --push-simulator <id>
+xcrun simctl spawn <id> defaults write ai.mlxnode.ios pushService http://127.0.0.1:18445
+```
+
+Only Debug builds read `pushService`. The launch argument `-pushService <url>` does the same for one start, but a tap on a
+notification starts the app without arguments. Pair with the host, turn the switches on, send `run` in a new Work
+conversation, and leave the app at once: a request that is on the screen sends no push. The command `push` prints the
+switches of each phone.
+
+`simctl push` does not go through Apple, and that changes three things:
+
+- It never starts `PortatoNotify`, so the notification keeps the generic words. The app opens the words itself after a
+  tap. To see the words of the computer, push a payload as the extension leaves it: `title` and `body` in `aps.alert`,
+  `category` (`request` or `end`) and `thread-id` (the host id) in `aps`, and `host`, `subject`, `id`, `kind` and `mode`
+  beside `aps`.
+- It has no collapse id, so a later push of a conversation does not replace the older one.
+- It does not give a `clear` to the app. The app removes the old notification when it opens.
+
+The extension and the `clear` need a real push: an iPhone with a build from Xcode or TestFlight, and the deployed
+service. Builds from Xcode use Apple's sandbox, and the service needs its sandbox key for them.
+
+#### Fixed pictures and screens
 
 The pictures of this host are fake, and `MLX_DEV_IMAGES` picks what the Images page starts with: `gallery` (the default),
 `empty`, `setup`, `edit-missing`, `engine-off`, `busy`, `fail`, `unsupported` or `off`.
