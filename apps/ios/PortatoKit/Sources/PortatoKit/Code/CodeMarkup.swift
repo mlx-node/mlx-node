@@ -209,7 +209,9 @@ extension CodeHighlighter {
       line.take(count, .mark)
       let info = line.word(line.count)
       line.takeRest(.plain)
-      frames.append(.embedded(close: close, CodeLanguage(fence: info).map { CodeHighlighter($0) }))
+      // Markdown in Markdown stays plain. Else each open fence would read all the lines after it once more.
+      let inner = CodeLanguage(fence: info).flatMap { $0 == .markdown ? nil : CodeHighlighter($0) }
+      frames.append(.embedded(close: close, inner))
       return
     }
     if next == "#", count <= 6, line.peek(count).isSpace { return line.takeRest(.keyword) }

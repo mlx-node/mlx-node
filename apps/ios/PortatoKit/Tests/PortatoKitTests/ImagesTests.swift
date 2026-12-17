@@ -14,11 +14,15 @@ private final class ImagesHost: HostChannel {
     var runs = 0
     var streams = 0
     var downloads: JSON = ["jobs": []]
+    var retries: [String: String] = [:]
     var events: AsyncStream<JSON>.Continuation?
   }
   private let state: Mutex<State>
 
   init(_ body: JSON) { state = Mutex(State(body: body)) }
+  func answerRetry(_ failure: String, _ job: String) {
+    state.withLock { $0.retries["POST /api/images/failures/\(failure)/retry"] = job }
+  }
   func setState(_ body: JSON) { state.withLock { $0.body = body } }
 
   var streams: Int { state.withLock { $0.streams } }
@@ -59,7 +63,7 @@ private final class ImagesHost: HostChannel {
       case "POST /api/images/run":
         state.runs += 1
         return .success(["jobId": .string("run\(state.runs)")])
-      default: return .success([:])
+      default: return .success(state.retries[line].map { ["jobId": .string($0)] } ?? [:])
       }
     }
     if line == "POST /api/images/run", let gate = state.withLock({ $0.runGate }) { _ = try? await gate.value() }
@@ -338,6 +342,28 @@ private final class ImagesHost: HostChannel {
     host.say(failures: [["id": "e", "job": job, "code": "out_of_memory", "message": "no"]])
     try await follows(store, [])
     #expect(store.openId == "a" && store.state?.failures.first?.isOutOfMemory == true)
+    watch.cancel()
+  }
+
+  @Test func aRetryThatIsStoppedGivesThePicturesBack() async throws {
+    let host = ImagesHost(Self.state())
+    let (store, watch) = try await open(host)
+    store.draft.pictures = [.saved("x")]
+    await send("A hat on it", in: store)
+    let job = Self.job("run1", prompt: "A hat on it"), failure: JSON = ["id": "e", "job": job, "code": "failed"]
+    host.say(jobs: [job])
+    try await follows(store, ["run1"])
+    host.say(failures: [failure])
+    try await follows(store, [])
+    host.answerRetry("e", "run2")
+    await store.retry(try #require(store.state?.failures.first))
+    #expect(store.openId == "run2")
+    host.say(jobs: [Self.job("run2", prompt: "A hat on it")])
+    try await follows(store, ["run2"])
+    await store.stop(try #require(store.openJob))
+    host.say()
+    try await follows(store, [])
+    #expect(store.draft.text == "A hat on it" && store.draft.pictures == [.saved("x")])
     watch.cancel()
   }
 

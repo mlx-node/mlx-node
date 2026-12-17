@@ -200,6 +200,8 @@ public final class ImagesStore {
     if let typed { box.giveBack(typed) }
     for change in waiting.reversed() { box.giveBack(.init(text: change.text, pictures: change.pictures)) }
     if state.failures.contains(where: { $0.job.id == job.id }) {
+      // "Try again" can be stopped too.
+      self.sent[job.id] = sent
       if openId == job.id, let parent { openId = parent.id }
       return
     }
@@ -225,7 +227,8 @@ public final class ImagesStore {
     if let gone = before.image(openId), next.image(openId) == nil, next.job(openId) == nil {
       openId = next.versions(gone.familyId).last?.id
     }
-    if let failure = before.failures.first(where: { $0.job.id == openId }), !retrying.contains(failure.job.id) {
+    for failure in before.failures where !retrying.contains(failure.job.id) && !next.failures.contains(failure) {
+      sent[failure.job.id] = nil
       leave(failure)
     }
   }
@@ -368,6 +371,7 @@ public final class ImagesStore {
     do throws(RemoteError) {
       let body = try await call("POST", "/api/images/failures/\(Self.part(failure.id))/retry")
       guard let id = body.jobId.string else { throw .unknownOutcome }
+      sent[id] = sent.removeValue(forKey: failure.job.id)
       show(id, from: from)
     } catch {
       notice = .refused(Self.sentence(error))

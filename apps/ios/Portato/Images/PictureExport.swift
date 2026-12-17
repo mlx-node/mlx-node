@@ -21,7 +21,10 @@ final class PictureExport {
 
   func share(_ record: ImageRecord, from images: ImagesStore) {
     run(record, images, "The picture was not shared.") { data in
-      let folder = FileManager.default.temporaryDirectory.appending(path: "pictures/\(record.id)")
+      let all = FileManager.default.temporaryDirectory.appending(path: "pictures")
+      // Only the last one stays: an app that got it can still read it after the sheet is closed.
+      try? FileManager.default.removeItem(at: all)
+      let folder = all.appending(path: record.id)
       let file = folder.appending(path: Self.name(record)).appendingPathExtension(for: Self.type(data))
       try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
       try data.write(to: file)

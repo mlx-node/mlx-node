@@ -146,6 +146,7 @@ struct ImagePage: View {
       if before != nil {
         Button {
           isComparing.toggle()
+          run = nil
         } label: {
           pill("Compare", "square.split.2x1", isOn: isComparing)
         }
