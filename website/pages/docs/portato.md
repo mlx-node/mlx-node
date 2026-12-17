@@ -96,7 +96,7 @@ Portato also has this small icon in the menu bar of macOS or in the system tray.
 
 ## iPhone {#iphone}
 
-Portato for iPhone uses the Portato on your computer: its Chat, its Work with your folders, and its engine. No model runs on the phone. The app is a preview for iOS 26. It is not on the App Store yet, so you [build it with Xcode](https://github.com/mlx-node/mlx-node/blob/main/docs/ios-app.md#build-and-try-it).
+Portato for iPhone uses the Portato on your computer: its Chat, its Work with your folders, and its engine. No model runs on the phone. The app is a beta for iOS 26. It is not on the App Store yet: [install it with TestFlight](https://testflight.apple.com/join/1NSyRSWV), Apple's free app for betas. You can also [build it with Xcode](https://github.com/mlx-node/mlx-node/blob/main/docs/ios-app.md#build-and-try-it).
 
 1. On the computer, open **Settings › Remote** and pick a **Sharing mode**.
 2. On the phone, open Portato and tap **Pair** beside the computer. Both must be on the same network.

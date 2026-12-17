@@ -122,6 +122,10 @@ outside the six Pro folders.
 
 - `LICENSE` is added: the MIT license of the free items, a copy of the Control Panel's Arc `LICENSE`.
 
+- `blocks/hero-section/hero-content.tsx`: `HeroContent` takes an optional `tertiaryAction`, a third link in the
+  secondary style after `secondaryAction`, and an action takes an optional `className` (the hero's TestFlight link
+  needs both). Without them the hero renders as shipped.
+
 - `blocks/site-footer/site-footer.module.css`: one rule added at the end, so a wide footer holds its five link columns
   in one row beside the brand instead of three plus two. Nothing upstream is changed.
 

@@ -23,5 +23,5 @@ export const ARCHITECTURE = gh('docs/architecture.md');
 export const CONCURRENT_NOTES = gh('docs/concurrent-inference.md#dflash2-lanes-qwen35-dense');
 export const DEEPSEEK_NOTES = gh('docs/models.md#deepseek-v41-flash');
 export const DESKTOP_UPDATES = gh('packages/desktop/README.md#updates');
-/** Portato for iPhone has no store page yet: the guide that builds it with Xcode. */
-export const IPHONE_BUILD = gh('docs/ios-app.md#build-and-try-it');
+/** Portato for iPhone has no store page yet: the public link of its external TestFlight group. */
+export const TESTFLIGHT = 'https://testflight.apple.com/join/1NSyRSWV';

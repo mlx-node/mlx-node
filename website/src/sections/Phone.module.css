@@ -169,11 +169,23 @@
   text-wrap: balance;
 }
 
-.state {
-  margin: var(--space-6) 0 0;
-  color: var(--text-secondary);
-  font-size: var(--text-base);
-  line-height: var(--leading-body);
+/* Where the page is one column, the link comes after the phone, in the middle as its caption. */
+.get {
+  display: grid;
+  justify-items: center;
+  align-content: start;
+  gap: var(--space-3);
+  text-align: center;
+}
+
+/* Arc's action is one line; with large text its label wraps inside the button instead of pushing the page wider. */
+a.action {
+  height: auto;
+  min-height: var(--control-height-md);
+  max-width: 100%;
+  padding-block: var(--space-1);
+  text-align: center;
+  white-space: normal;
 }
 
 @media (min-width: 560px) {
@@ -220,9 +232,39 @@
 }
 
 @media (min-width: 900px) {
+  /* The steps and the link share the left side. The figure spans both rows, which grow by the same amount, so the two
+     stay together in the middle of its height. */
   .grid {
     grid-template-columns: minmax(0, 5fr) minmax(0, 7fr);
-    align-items: center;
-    gap: var(--space-12);
+    gap: var(--space-8) var(--space-12);
+  }
+
+  .steps {
+    align-self: end;
+  }
+
+  .figure {
+    grid-area: 1 / 2 / span 2;
+    align-self: center;
+  }
+
+  .get {
+    justify-items: start;
+    text-align: left;
+  }
+}
+
+/* Two columns, but a small right one: a smaller phone leaves the computer's card enough width for its text. */
+@media (min-width: 900px) and (max-width: 1039.98px) {
+  .stage {
+    padding-inline: var(--space-4);
+  }
+
+  .device {
+    width: 232px;
+  }
+
+  .computer {
+    padding: var(--space-4);
   }
 }

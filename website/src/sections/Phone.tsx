@@ -1,4 +1,5 @@
-import { IPHONE_BUILD } from '@/data/links';
+import { ActionLink } from '@/components/arc/blocks/hero-section/hero-content';
+import { TESTFLIGHT } from '@/data/links';
 import { Fit } from '@/portato/Fit';
 import { Phone as Device } from '@/portato/phone/Phone';
 import { PHONE_WIDTH } from '@/portato/phone/phone-size';
@@ -156,14 +157,18 @@ export default function Phone({ steps }: { steps: ReactNode }) {
               The app&apos;s own screens, drawn here with made-up conversations, codes and speeds.
             </figcaption>
           </figure>
+          <div className={styles.get}>
+            <ActionLink
+              className={`${l.iphone} ${styles.action}`}
+              kind="secondary"
+              action={{ label: 'Get the beta on TestFlight', href: TESTFLIGHT, external: true }}
+            />
+            <p className={l.note}>
+              It needs iOS 26 and Portato on a computer. TestFlight is Apple&apos;s app for betas.
+            </p>
+          </div>
         </div>
         <FeatureList title="How the phone reaches your computer" items={FACTS} />
-        <p className={styles.state}>
-          The iPhone app is a preview for iOS 26. It is not on the App Store yet, so you build it with Xcode.{' '}
-          <a className={l.link} href={IPHONE_BUILD}>
-            Build the iPhone app
-          </a>
-        </p>
       </div>
     </section>
   );

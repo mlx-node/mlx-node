@@ -91,3 +91,53 @@
     transition: none;
   }
 }
+
+/* The iPhone link: the hero's mesh colors, stronger, as its border, with a trace of them in the fill. The border layer is
+   twice the link's width and begins and ends on one color, so it can slide on hover. The class is
+   doubled to win over the hover background of Arc's secondary action. */
+a.iphone.iphone {
+  --green: oklch(72% 0.14 150);
+  --blue: oklch(66% 0.15 265);
+  --rose: oklch(70% 0.17 10);
+  --amber: oklch(78% 0.15 65);
+  --tint: 9%;
+  border: 1.5px solid transparent;
+  background:
+    linear-gradient(
+        100deg,
+        color-mix(in oklab, var(--blue) var(--tint), var(--surface)),
+        color-mix(in oklab, var(--rose) var(--tint), var(--surface)),
+        color-mix(in oklab, var(--amber) var(--tint), var(--surface))
+      )
+      padding-box,
+    linear-gradient(100deg, var(--blue), var(--rose), var(--amber), var(--green), var(--blue)) 0 0 / 200% 100%
+      border-box;
+  transition:
+    transform var(--duration-fast) var(--ease-standard),
+    background-position 900ms var(--ease-standard);
+}
+
+:global(:root[data-theme='dark']) a.iphone.iphone {
+  --tint: 14%;
+}
+
+@media (prefers-color-scheme: dark) {
+  :global(:root:not([data-theme='light'])) a.iphone.iphone {
+    --tint: 14%;
+  }
+}
+
+@media (hover: hover) and (pointer: fine) {
+  a.iphone.iphone:hover {
+    --tint: 16%;
+    background-position:
+      0 0,
+      100% 0;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  a.iphone.iphone {
+    transition: none;
+  }
+}

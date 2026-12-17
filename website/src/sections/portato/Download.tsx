@@ -1,6 +1,6 @@
 import { Badge } from '@/components/arc/badge/badge';
 import { ActionLink } from '@/components/arc/blocks/hero-section/hero-content';
-import { IPHONE_BUILD, RELEASE } from '@/data/links';
+import { RELEASE, TESTFLIGHT } from '@/data/links';
 import { portatoBuilds, statusLabel, type SupportStatus } from '@/data/models';
 import { FactTable, type FactColumn } from '@/ui/FactTable';
 import { JoinedCells, type JoinedCell } from '@/ui/JoinedCells';
@@ -115,9 +115,9 @@ export default function Download({ command }: { command: ReactNode }) {
               </a>
             </p>
             <p className={l.note}>
-              Portato for iPhone is a preview that you build with Xcode.{' '}
-              <a className={l.link} href={IPHONE_BUILD}>
-                Build the iPhone app
+              Portato for iPhone is a beta on TestFlight, for iOS 26.{' '}
+              <a className={l.link} href={TESTFLIGHT}>
+                Get the iPhone app
               </a>
             </p>
           </div>

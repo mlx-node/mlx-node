@@ -1,5 +1,5 @@
 import { HeroContent } from '@/components/arc/blocks/hero-section/hero-content';
-import { DOWNLOAD } from '@/data/links';
+import { DOWNLOAD, TESTFLIGHT } from '@/data/links';
 import { chatModel, run } from '@/data/portato-run';
 import { Approve } from '@/portato/Approve';
 import { ChatWindow } from '@/portato/ChatWindow';
@@ -9,6 +9,7 @@ import { WorkWindow } from '@/portato/WorkWindow';
 import type { ReactNode } from 'react';
 
 import styles from './Hero.module.css';
+import l from './landing.module.css';
 
 /**
  * One window height for both modes, as the app keeps one window. The Work thread (the last turn of the recorded
@@ -33,7 +34,8 @@ export default function Hero({ modes }: { modes: ReactNode }) {
       description="Portato is a desktop app for chat and coding work, with an iPhone app that uses it from your pocket. Models run in the memory of your own Mac, DGX Spark or RTX Spark. One download has it all, so you need no Node.js and no terminal."
       // Same tab and the same arrow as the closing card's Download for Mac (Arc cta-section opens no new tab).
       primaryAction={{ label: 'Download for Mac', href: DOWNLOAD }}
-      secondaryAction={{ label: 'See all builds', href: '#download' }}
+      secondaryAction={{ label: 'Get the iPhone beta', href: TESTFLIGHT, external: true, className: l.iphone }}
+      tertiaryAction={{ label: 'See all builds', href: '#download' }}
       meta={[
         'macOS 26.2 or newer on Apple Silicon',
         'Previews for Windows ARM64, Linux arm64 and iPhone',

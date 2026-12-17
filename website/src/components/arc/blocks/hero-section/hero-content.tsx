@@ -18,6 +18,8 @@ export interface HeroAction {
   external?: boolean;
   /** Shown in place of the label for a moment after a press, such as "Trial started". Buttons only. */
   doneLabel?: string;
+  /** Added to the link's or button's classes. */
+  className?: string;
 }
 
 export interface HeroInstallCommand {
@@ -33,6 +35,8 @@ export interface HeroContentProps {
   description?: string;
   primaryAction?: HeroAction | null;
   secondaryAction?: HeroAction | null;
+  /** A third link after the secondary one, in the same style. */
+  tertiaryAction?: HeroAction | null;
   install?: HeroInstallCommand[] | null;
   media?: ReactNode;
   meta?: string[];
@@ -48,10 +52,10 @@ export function ActionLink({ action, kind, className }: { action: HeroAction; ki
     const timer = window.setTimeout(() => setDone(false), 2400);
     return () => window.clearTimeout(timer);
   }, [done]);
-  const cls = [styles.action, styles[kind], className].filter(Boolean).join(" ");
+  const cls = [styles.action, styles[kind], className, action.className].filter(Boolean).join(" ");
   const icon = action.external ? <ArrowUpRight size={16} strokeWidth={1.75} aria-hidden="true" /> : kind === "primary" ? <ArrowRight className={styles.arrow} size={16} strokeWidth={1.75} aria-hidden="true" /> : null;
   if (action.href) return <a className={cls} href={action.href} onClick={action.onClick} {...(action.external ? { target: "_blank", rel: "noopener noreferrer" } : {})}>{action.label}{icon}</a>;
-  return <Button variant={kind} size="lg" className={[styles.button, className].filter(Boolean).join(" ")} onClick={() => { action.onClick?.(); if (action.doneLabel) setDone(true); }}>
+  return <Button variant={kind} size="lg" className={[styles.button, className, action.className].filter(Boolean).join(" ")} onClick={() => { action.onClick?.(); if (action.doneLabel) setDone(true); }}>
     {done ? <><Check size={16} strokeWidth={1.75} aria-hidden="true" />{action.doneLabel}</> : <>{action.label}{icon}</>}
   </Button>;
 }
@@ -60,7 +64,7 @@ export function ActionLink({ action, kind, className }: { action: HeroAction; ki
  * The hero with your own content: announcement, headline, description, actions, an optional install line, and an
  * optional visual beside the copy. Use it when none of the three designed variants fits the product.
  */
-export function HeroContent({ layout, announcement, title, description, primaryAction, secondaryAction, install, media, meta, animateIn = true, className }: HeroContentProps) {
+export function HeroContent({ layout, announcement, title, description, primaryAction, secondaryAction, tertiaryAction, install, media, meta, animateIn = true, className }: HeroContentProps) {
   const item = heroRise;
   const command = install?.[0];
   // Reduced motion: Motion skips every transform (rise, zoom, tilt entrance); opacity still fades briefly.
@@ -74,9 +78,10 @@ export function HeroContent({ layout, announcement, title, description, primaryA
         </motion.div>}
         <motion.h1 variants={item} className={[shell.title, styles.title].join(" ")}>{title}</motion.h1>
         {description && <motion.p variants={item} className={[shell.description, styles.description].join(" ")}>{description}</motion.p>}
-        {(primaryAction || secondaryAction) && <motion.div variants={item} className={styles.actions}>
+        {(primaryAction || secondaryAction || tertiaryAction) && <motion.div variants={item} className={styles.actions}>
           {primaryAction && <ActionLink action={primaryAction} kind="primary" />}
           {secondaryAction && <ActionLink action={secondaryAction} kind="secondary" />}
+          {tertiaryAction && <ActionLink action={tertiaryAction} kind="secondary" />}
         </motion.div>}
         {command && <motion.div variants={item} className={styles.install}>
           <span className={styles.prompt} aria-hidden="true">$</span>

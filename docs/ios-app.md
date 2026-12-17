@@ -306,6 +306,9 @@ Connect, in the TestFlight tab of the app:
 4. Click Submit Review. The first build of a version gets a full review. A later one of the same version often does not.
 5. After the approval, invite people in the group: Create Public Link, or "+" next to Testers for emails.
 
+The website, its guide and the README give the public link to everyone. A new link must replace the old one in
+`website/src/data/links.ts` (`TESTFLIGHT`), `website/pages/docs/portato.md` and `README.md`.
+
 Review notes to copy:
 
 > Portato is a client for the Portato desktop app, and it needs a paired computer. To review it without one, tap "Try the
