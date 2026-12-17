@@ -58,6 +58,10 @@ struct HostPing: Sendable, Equatable {
   var scope: RemoteScope
   var relay: Relay
   var deviceKind: String?
+  /// Whether the host can send pushes to this device. Nil: its Portato is from before pushes.
+  var push: Bool?
+  /// When this device asked. The host can have changed since then.
+  var askedAt = ContinuousClock.now
 
   init?(_ json: JSON) {
     guard json.ok.bool == true, let id = json.hostId.string, let name = json.name.string, !name.isEmpty,
@@ -68,6 +72,7 @@ struct HostPing: Sendable, Equatable {
     self.scope = scope
     relay = Self.relay(json)
     deviceKind = json.deviceKind.string
+    push = json.push.bool
   }
 
   /// No `relay` field, or a bad one, changes nothing. `null` says that the host has none.

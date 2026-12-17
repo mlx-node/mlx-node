@@ -8,6 +8,13 @@
       "when": 1796128178964,
       "tag": "20261201122938_fearless_white_tiger",
       "breakpoints": true
+    },
+    {
+      "idx": 1,
+      "version": "6",
+      "when": 1797507482511,
+      "tag": "20261217113802_normal_satana",
+      "breakpoints": true
     }
   ]
 }

@@ -10,6 +10,7 @@ import Models from './pages/models';
 import { AppShell } from './shell/app-shell';
 import { ArcLink } from './shell/arc-link';
 import { FirstRunGate } from './shell/first-run-gate';
+import { OpenTargetHost } from './shell/open-target';
 import { APP_ROUTES } from './shell/routes';
 import toastStyles from './shell/toasts.module.css';
 
@@ -40,6 +41,7 @@ export default function App(): ReactElement {
               </Route>
             </Routes>
             <SwitchGuideHost />
+            <OpenTargetHost />
           </ArcProvider>
         </BrowserRouter>
         <ToastStack position="bottom-right" label="Notifications" className={toastStyles.viewport} />

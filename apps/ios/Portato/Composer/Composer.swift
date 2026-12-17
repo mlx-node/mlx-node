@@ -84,6 +84,7 @@ struct Composer<Pills: View>: View {
       TextField("", text: $draft.text, prompt: Text(prompt).foregroundStyle(Theme.tertiary), axis: .vertical)
         .lineLimit(1...6)
         .focused($isFocused)
+        .emptiesField(with: $draft.text, when: isFocused)
         .padding(.horizontal, 6)
         .padding(.top, 4)
         .accessibilityLabel("Message")

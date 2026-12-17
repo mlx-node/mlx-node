@@ -32,6 +32,7 @@ struct RootView: View {
       default: break
       }
     }
+    .modifier(NotificationCare(portato: portato, navigators: navigators))
   }
 
   @ViewBuilder private var content: some View {

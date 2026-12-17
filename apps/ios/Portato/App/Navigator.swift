@@ -1,4 +1,5 @@
 import PortatoKit
+import PortatoPush
 import SwiftUI
 
 /// What one mode shows.
@@ -104,6 +105,31 @@ final class Navigator {
     pages[mode] = page
     pick(.mode(mode))
     isSidebarOpen = false
+  }
+
+  /// Goes to what a notification is about, also from a sheet that is open.
+  func go(to notice: PushNotice) {
+    (isPairing, isSettingsOpen, isSidebarOpen) = (false, false, false)
+    if notice.subject == PushNotice.images {
+      pick(.images)
+    } else if notice.isDownload {
+      pick(.engine)
+    } else {
+      let mode = notice.mode.flatMap(ChatMode.init) ?? .chat
+      if page(mode) != .conversation(notice.subject) || area != .mode(mode) {
+        go(to: .conversation(notice.subject), in: mode)
+      }
+    }
+  }
+
+  /// The subject of the notifications that the page on the screen answers; nil while something covers it.
+  var subject: String? {
+    guard !isPairing, !isSettingsOpen, !isSidebarOpen else { return nil }
+    switch area {
+    case .images: return PushNotice.images
+    case .engine: return nil
+    case .mode(let mode): if case .conversation(let id) = page(mode) { return id } else { return nil }
+    }
   }
 
   func pick(_ area: Area) {

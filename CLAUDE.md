@@ -28,6 +28,7 @@ There are already some wild used inference implementations for your reference:
 - [docs/convert-quantize.md](docs/convert-quantize.md) — Convert/quantize internals: on-disk formats, recipe decision engine, GGUF import, provenance, gotchas
 - [docs/dashboard.md](docs/dashboard.md) — Control Panel window (Portato desktop app) for models/sessions/metrics/cache; `app://` + MessagePort, no HTTP server, no `mlx dashboard`
 - [docs/ios-app.md](docs/ios-app.md) — Portato for iPhone (`apps/ios`): SwiftUI app + PortatoKit, a client of the desktop app's Remote access; pairing, pinned post-quantum TLS, relay, dev host, TestFlight
+- [docs/notifications.md](docs/notifications.md) — Notifications on the desktop and the iPhone: when, where, words, the push service on portato.si, sealed words, registration
 
 ## Build, test, lint
 

@@ -38,7 +38,7 @@ export function newRelayKey(): string {
   return randomBytes(32).toString('base64url');
 }
 
-function isBase64UrlChar(code: number): boolean {
+export function isBase64UrlChar(code: number): boolean {
   return (
     (code >= 0x30 && code <= 0x39) ||
     (code >= 0x41 && code <= 0x5a) ||

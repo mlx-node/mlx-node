@@ -252,6 +252,16 @@ export {
   type RemoteControlHandler,
 } from './api/handlers/remote.js';
 export { createRemoteFeed, defaultUnavailableRemoteState, type RemoteFeed } from './remote/feed.js';
+export {
+  IMAGES_SUBJECT,
+  NOTICE_BODY_MAX,
+  NOTICE_TITLE_MAX,
+  NOTICE_VIEWERS_MAX,
+  type Notice,
+  type NoticeEvent,
+  type NoticeKind,
+  type NoticeViewers,
+} from './notices/types.js';
 export { listRemoteDirectory } from './remote/fs.js';
 export { createRemoteScopedRuntime, type PeerRuntime } from './remote/scope.js';
 export {

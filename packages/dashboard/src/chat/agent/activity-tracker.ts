@@ -257,6 +257,12 @@ export class ActivityTracker {
     return false;
   }
 
+  /** The live schedule whose last fire started the helper `run` (child session id or subagent id), while that runs. */
+  scheduleOf(run: string): string | null {
+    for (const [id, schedule] of this.schedules) if (schedule.firing === run) return id;
+    return null;
+  }
+
   /**
    * The child sessions of the attempts of the row that `child` (any attempt's id) is on, oldest first: of a running
    * helper, or of a workflow agent that ended in this process; `[child]` for any other.

@@ -3,17 +3,13 @@ import SwiftUI
 
 @main
 struct PortatoApp: App {
-  #if DEBUG
-    @State private var portato = Demo.isOn ? Demo.portato() : Portato()
-  #else
-    @State private var portato = Portato()
-  #endif
+  @UIApplicationDelegateAdaptor private var delegate: AppDelegate
 
   init() { BarFonts.set() }
 
   var body: some Scene {
     WindowGroup {
-      RootView().environment(portato)
+      RootView().environment(delegate.portato).environment(delegate.notifications)
     }
   }
 }

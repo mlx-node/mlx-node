@@ -181,6 +181,31 @@ describe('RemoteFeed & defaultUnavailableRemoteState', () => {
     for (const bad of ['stopped', '', null, 7]) expect(isRemoteState(withActive(bad))).toBe(false);
   });
 
+  it('accepts a device that takes push notifications, and no other value for it', () => {
+    const base = defaultUnavailableRemoteState();
+    const withPush = (fields: Record<string, unknown>): unknown => ({
+      ...base,
+      host: {
+        ...base.host,
+        devices: [
+          {
+            id: 'd1',
+            name: 'iPhone',
+            scope: 'control',
+            createdAt: 1,
+            lastSeenAt: null,
+            peerHostId: null,
+            connected: false,
+            ...fields,
+          },
+        ],
+      },
+    });
+    expect(isRemoteState(withPush({}))).toBe(true);
+    expect(isRemoteState(withPush({ push: true }))).toBe(true);
+    for (const push of [false, null, 1]) expect(isRemoteState(withPush({ push }))).toBe(false);
+  });
+
   it('accepts a Cloudflare state that waits for an account pick, and turns down a bad account list', () => {
     const base = defaultUnavailableRemoteState();
     const withCloudflare = (cloudflare: Record<string, unknown>): unknown => ({
@@ -1024,6 +1049,7 @@ describe('createRemoteScopedRuntime', () => {
     emitLive: (event: LiveEvent) => void;
     subCalls: string[];
     chatScopes: unknown[];
+    chatOrigins: unknown[];
     sysOneJobs: string[];
   } {
     const forwarded: ApiCall[] = [];
@@ -1031,6 +1057,7 @@ describe('createRemoteScopedRuntime', () => {
     const liveListeners = new Set<(event: LiveEvent) => void>();
     const subCalls: string[] = [];
     const chatScopes: unknown[] = [];
+    const chatOrigins: unknown[] = [];
     const sysOneJobs: string[] = [];
 
     const stub: PeerRuntime = {
@@ -1055,8 +1082,9 @@ describe('createRemoteScopedRuntime', () => {
           liveListeners.delete(listener);
         };
       },
-      watchChat(scope) {
+      watchChat(scope, _send, origin) {
         chatScopes.push(scope);
+        chatOrigins.push(origin);
         return () => {};
       },
       watchSystemOne(jobId) {
@@ -1074,6 +1102,7 @@ describe('createRemoteScopedRuntime', () => {
       },
       subCalls,
       chatScopes,
+      chatOrigins,
       sysOneJobs,
     };
   }
@@ -1468,7 +1497,7 @@ describe('createRemoteScopedRuntime', () => {
   });
 
   it('strips { type: "remote" } events from watchLive and forwards subscriptions', () => {
-    const { stub, emitLive, subCalls, chatScopes, sysOneJobs } = makeStubRuntime();
+    const { stub, emitLive, subCalls, chatScopes, chatOrigins, sysOneJobs } = makeStubRuntime();
     const scoped = createRemoteScopedRuntime(stub);
 
     const received: LiveEvent[] = [];
@@ -1489,6 +1518,8 @@ describe('createRemoteScopedRuntime', () => {
     scoped.watchSystemOne?.('sys-1', () => {});
     expect(subCalls).toEqual(['job-1']);
     expect(chatScopes).toEqual([{ scope: 'host' }]);
+    // The host learns whose screen shows it.
+    expect(chatOrigins).toEqual(['peer']);
     expect(sysOneJobs).toEqual(['sys-1']);
 
     // Optional methods omitted on underlying runtime stay omitted on scoped runtime.

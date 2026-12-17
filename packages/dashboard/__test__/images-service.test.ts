@@ -219,6 +219,73 @@ async function draw(service: ImagesService, input: ImageRunInput): Promise<Image
   return (await service.state()).images[0]!;
 }
 
+describe('the end of the line', () => {
+  type Line = Parameters<NonNullable<ImagesServiceOptions['onEnded']>>[0];
+
+  function told(): { service: ImagesService; ended: Line[]; began: () => number } {
+    const ended: Line[] = [];
+    let began = 0;
+    const service = open({ onBegan: () => (began += 1), onEnded: (line) => ended.push(line) });
+    return { service, ended, began: () => began };
+  }
+
+  it('is told once for all its runs, with what became of them', async () => {
+    const { service, ended, began } = told();
+    const { until } = follow(service);
+    const startedAt = clock;
+    await service.run(words());
+    clock += 1_000;
+    await service.run(words());
+    await service.run(words(), true);
+    expect(began()).toBe(3);
+    (await nextDrawing()).done(png(1024, 1024));
+    (await nextDrawing()).refuse(500, 'image_generation_failed', 'no');
+    const last = await nextDrawing();
+    expect(ended).toEqual([]);
+    last.done(png(1024, 1024));
+    await until(idle);
+    expect(ended).toEqual([{ saved: 2, failed: 1, startedAt, fromPeer: true }]);
+
+    clock += 1_000;
+    await service.run(words());
+    (await nextDrawing()).done(png(1024, 1024));
+    await until(idle);
+    expect(ended.slice(1)).toEqual([{ saved: 1, failed: 0, startedAt: clock, fromPeer: false }]);
+  });
+
+  it('tells nothing when a Stop empties it, also after a saved picture, and forgets what it had', async () => {
+    const { service, ended } = told();
+    const { until } = follow(service);
+    await service.run(words());
+    const { jobId } = await service.run(words());
+    (await nextDrawing()).done(png(1024, 1024));
+    await nextDrawing();
+    await service.cancel(jobId);
+    await until(idle);
+    expect(ended).toEqual([]);
+    await service.run(words());
+    (await nextDrawing()).done(png(1024, 1024));
+    await until(idle);
+    expect(ended).toMatchObject([{ saved: 1, failed: 0 }]);
+  });
+
+  it('tells nothing when the app closes', async () => {
+    const { service, ended } = told();
+    const { until } = follow(service);
+    await service.run(words());
+    await service.run(words());
+    (await nextDrawing()).done(png(1024, 1024));
+    const drawing = await nextDrawing();
+    await until((event) => event.images?.length === 1);
+    // Still checked when the app closes, so it is the last one to leave the line.
+    const late = service.run(words()).catch(() => null);
+    await service.close();
+    await drawing.closed;
+    expect(await late).toBeNull();
+    expect(ended).toEqual([]);
+  });
+});
+
 describe('a run', () => {
   it('goes from the line to a saved picture, and each change is sent once', async () => {
     const service = open({ randomSeed: () => 77 });
@@ -776,6 +843,31 @@ describe('the routes and the stream', () => {
       client.close();
       dispose();
     }
+  });
+
+  it('say who asked for a run, and for another try', async () => {
+    const peers: boolean[] = [];
+    const service = open({ onEnded: ({ fromPeer }) => peers.push(fromPeer) });
+    const { until } = follow(service);
+    const call = (pathname: string, peer: boolean, body?: unknown): Promise<unknown> =>
+      dispatchMain(context(service), {
+        method: 'POST',
+        pathname,
+        query: new URLSearchParams(),
+        body,
+        ...(peer ? { peer } : {}),
+      });
+    await call('/api/images/run', true, words());
+    (await nextDrawing()).hangUp();
+    const failed = (await until((event) => event.failures.length === 1)).failures[0]!;
+    await call(`/api/images/failures/${failed.id}/retry`, false);
+    (await nextDrawing()).hangUp();
+    const again = (await until((event) => event.failures[0] !== undefined && event.failures[0].id !== failed.id))
+      .failures[0]!;
+    await call(`/api/images/failures/${again.id}/retry`, true);
+    (await nextDrawing()).hangUp();
+    await until((event) => event.failures[0] !== undefined && ![failed.id, again.id].includes(event.failures[0].id));
+    expect(peers).toEqual([true, false, true]);
   });
 
   it('are in the runtime, and stop with it', async () => {

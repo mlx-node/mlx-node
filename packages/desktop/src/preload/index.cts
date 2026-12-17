@@ -133,6 +133,28 @@ const STATUS_ICON_GET_MESSAGE = 'mlx:status-icon-get';
 const STATUS_ICON_SET_MESSAGE = 'mlx:status-icon-set';
 const STATUS_ICON_MESSAGE = 'mlx:status-icon';
 
+/**
+ * The page's notification settings get/set requests and MAIN's answer. Keep in sync with the notification settings
+ * constants in `src/main/window-policy.ts` and `ui/src/lib/notification-settings.ts`.
+ */
+const CONTROL_PANEL_NOTIFICATIONS_GET_CHANNEL = 'mlx:control-panel-notifications-get';
+const CONTROL_PANEL_NOTIFICATIONS_SET_CHANNEL = 'mlx:control-panel-notifications-set';
+const CONTROL_PANEL_NOTIFICATIONS_CHANNEL = 'mlx:control-panel-notifications';
+const NOTIFICATIONS_GET_MESSAGE = 'mlx:notifications-get';
+const NOTIFICATIONS_SET_MESSAGE = 'mlx:notifications-set';
+const NOTIFICATIONS_MESSAGE = 'mlx:notifications';
+
+/**
+ * What a click on a system notification opens, and the page's two answers: it listens, and it took a target. Keep in
+ * sync with `src/main/window-policy.ts` and `ui/src/lib/open-target.ts`.
+ */
+const OPEN_TARGET_CHANNEL = 'mlx:open-target';
+const OPEN_TARGET_MESSAGE = 'mlx:open-target';
+const OPEN_TARGET_READY_CHANNEL = 'mlx:open-target-ready';
+const OPEN_TARGET_READY_MESSAGE = 'mlx:open-target-ready';
+const OPEN_TARGET_TAKEN_CHANNEL = 'mlx:open-target-taken';
+const OPEN_TARGET_TAKEN_MESSAGE = 'mlx:open-target-taken';
+
 /** MAIN's close-shortcut focus query and this preload's answer. Keep in sync with `src/main/window-policy.ts`. */
 const CONTROL_PANEL_CLOSE_QUERY_CHANNEL = 'mlx:close-query';
 const CONTROL_PANEL_CLOSE_ANSWER_CHANNEL = 'mlx:close-answer';
@@ -349,6 +371,26 @@ function isText(value: unknown, max: number): value is string {
   return typeof value === 'string' && value.length >= 1 && value.length <= max;
 }
 
+/** Keep in sync with `readNotificationSettings` in `src/main/settings.ts`. */
+function readNotifications(value: unknown): Record<string, unknown> | null {
+  if (typeof value !== 'object' || value === null) return null;
+  const record = value as Record<string, unknown>;
+  if (!hasOnlyKeys(record, ['needs', 'finished', 'sound'])) return null;
+  const { needs, finished, sound } = record;
+  if (typeof needs !== 'boolean' || typeof finished !== 'boolean') return null;
+  return sound === 'needs' || sound === 'all' || sound === 'off' ? { needs, finished, sound } : null;
+}
+
+/** Keep in sync with `OpenTarget` in `src/main/window-policy.ts`. 200 is the longest subject of a notice. */
+function readOpenTarget(value: unknown): Record<string, unknown> | null {
+  if (typeof value !== 'object' || value === null) return null;
+  const record = value as Record<string, unknown>;
+  const { kind, id, mode } = record;
+  if (kind === 'images' || kind === 'models') return hasOnlyKeys(record, ['kind']) ? { kind } : null;
+  if (kind !== 'conversation' || !hasOnlyKeys(record, ['kind', 'id', 'mode'])) return null;
+  return isText(id, 200) && (mode === 'chat' || mode === 'work') ? { kind, id, mode } : null;
+}
+
 function isPeekForm(value: unknown): boolean {
   if (typeof value !== 'object' || value === null || Array.isArray(value)) return false;
   const form = value as {
@@ -557,6 +599,7 @@ window.addEventListener('message', (event: MessageEvent) => {
     id?: unknown;
     ok?: unknown;
     show?: unknown;
+    settings?: unknown;
   };
   const type = message.type;
   if (type === CONTROL_PANEL_READY_CHANNEL) requestPort();
@@ -604,6 +647,18 @@ window.addEventListener('message', (event: MessageEvent) => {
   if (type === STATUS_ICON_SET_MESSAGE && isRequestId(message.requestId) && typeof message.show === 'boolean') {
     ipcRenderer.send(CONTROL_PANEL_STATUS_ICON_SET_CHANNEL, message.requestId, message.show);
   }
+  // Only a request id crosses; MAIN answers with the current notification settings.
+  if (type === NOTIFICATIONS_GET_MESSAGE && isRequestId(message.requestId)) {
+    ipcRenderer.send(CONTROL_PANEL_NOTIFICATIONS_GET_CHANNEL, message.requestId);
+  }
+  // A request id and the three checked settings cross; MAIN checks them again and answers with the resulting ones.
+  if (type === NOTIFICATIONS_SET_MESSAGE && isRequestId(message.requestId)) {
+    const settings = readNotifications(message.settings);
+    if (settings !== null) ipcRenderer.send(CONTROL_PANEL_NOTIFICATIONS_SET_CHANNEL, message.requestId, settings);
+  }
+  // Nothing crosses but the fact: the page listens for open targets, or it took the one MAIN sent.
+  if (type === OPEN_TARGET_READY_MESSAGE) ipcRenderer.send(OPEN_TARGET_READY_CHANNEL);
+  if (type === OPEN_TARGET_TAKEN_MESSAGE) ipcRenderer.send(OPEN_TARGET_TAKEN_CHANNEL);
 });
 
 ipcRenderer.on(CONTROL_PANEL_PORT_CHANNEL, (event: IpcRendererEvent, generation: unknown) => {
@@ -677,6 +732,18 @@ ipcRenderer.on(WEB_SIGNIN_FIELD_CHANNEL, (_event: IpcRendererEvent, field: unkno
 ipcRenderer.on(CONTROL_PANEL_STATUS_ICON_CHANNEL, (_event: IpcRendererEvent, requestId: unknown, show: unknown) => {
   if (!isRequestId(requestId) || typeof show !== 'boolean') return;
   window.postMessage({ type: STATUS_ICON_MESSAGE, requestId, show }, '*');
+});
+
+ipcRenderer.on(CONTROL_PANEL_NOTIFICATIONS_CHANNEL, (_event: IpcRendererEvent, requestId: unknown, value: unknown) => {
+  const settings = readNotifications(value);
+  if (!isRequestId(requestId) || settings === null) return;
+  window.postMessage({ type: NOTIFICATIONS_MESSAGE, requestId, settings }, '*');
+});
+
+ipcRenderer.on(OPEN_TARGET_CHANNEL, (_event: IpcRendererEvent, value: unknown) => {
+  const target = readOpenTarget(value);
+  if (target === null) return;
+  window.postMessage({ type: OPEN_TARGET_MESSAGE, target }, '*');
 });
 
 ipcRenderer.on(CONTROL_PANEL_CLOSE_QUERY_CHANNEL, (_event: IpcRendererEvent, requestId: unknown) => {

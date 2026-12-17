@@ -75,6 +75,8 @@ import { ImagesService } from './images/service.js';
 import type { ImagesEvent } from './images/types.js';
 import { createLiveWatcher, type LiveEvent, type LiveWatcher, type RuntimeLive } from './live.js';
 import { defaultModelsDir } from './models.js';
+import { NoticeTracker, type WatchOrigin } from './notices/tracker.js';
+import type { NoticeEvent } from './notices/types.js';
 import { AccountStore } from './onepassword/accounts.js';
 import { AgentLogins } from './onepassword/agent-logins.js';
 import { PasswordBookService } from './onepassword/book-service.js';
@@ -264,6 +266,8 @@ export interface DashboardRuntimeOptions {
   github?: Partial<GithubDeps>;
   /** The desktop app's engine Start / Stop. Without it `POST /api/engine/*` answers 503 and the Engine page shows no button. */
   engineControl?: (action: EngineAction) => void;
+  /** What the person should know while they look elsewhere, for MAIN's notifications (docs/notifications.md). */
+  noticeControl?: (event: NoticeEvent) => void;
   /** The window's app update actions, for MAIN. Without it `POST /api/app/update` answers 503. */
   appUpdateControl?: (action: AppUpdateAction) => void;
   /**
@@ -364,8 +368,15 @@ export interface DashboardRuntime {
    * (ignoring any active `remote-engine` override). Used for incoming remote peers.
    */
   watchLocalLive(listener: (event: LiveEvent) => void): () => void;
-  /** Open a Chat stream: the host state, or one conversation. Returns the unsubscribe. */
-  watchChat(scope: ChatScope, send: (event: ChatHostEvent | ConversationEvent) => void): () => void;
+  /**
+   * Open a Chat stream: the host state, or one conversation. `origin`: whose screen reads it, by default this
+   * device's. Returns the unsubscribe.
+   */
+  watchChat(
+    scope: ChatScope,
+    send: (event: ChatHostEvent | ConversationEvent) => void,
+    origin?: WatchOrigin,
+  ): () => void;
   /** Subscribe to a System One job's status/result updates. Returns the unsubscribe. */
   watchSystemOne(jobId: string, listener: (event: SystemOneJobSnapshot) => void): () => void;
   /** Subscribe to the Images page's runs and pictures, what is there now first. Returns the unsubscribe. */
@@ -545,10 +556,12 @@ export function createDashboardRuntime(opts: DashboardRuntimeOptions = {}): Dash
         ...(opts.workerRequestTimeoutMs === undefined ? {} : { requestTimeoutMs: opts.workerRequestTimeoutMs }),
         ...workerBoot,
       });
+  const notices = new NoticeTracker({ emit: (event) => opts.noticeControl?.(event) });
   const downloads = new DownloadManager({
     modelsDir,
     // Made below; a job cannot end before this factory returns.
     onInstalled: () => engineRefresh.changed(),
+    onEnded: (end) => notices.downloadEnded(end),
     ...(opts.moveToTrash === undefined ? {} : { moveToTrash: opts.moveToTrash }),
   });
 
@@ -814,8 +827,14 @@ export function createDashboardRuntime(opts: DashboardRuntimeOptions = {}): Dash
     stateCoalesceMs: chatOpts.stateCoalesceMs,
     appEnds: chatOpts.appEnds,
     onBusyChange: chatOpts.onBusyChange,
+    notices,
+    canReachPerson: () => {
+      const host = remoteFeed.current()?.host;
+      return host !== undefined && host.mode !== 'off' && host.devices.some((device) => device.push === true);
+    },
     gitDeps: chatOpts.gitDeps,
   });
+  const stopReachWatch = remoteFeed.subscribe(() => chat.reachChanged());
   const userSkills = new UserSkillsService({
     paths,
     agentHome,
@@ -852,6 +871,8 @@ export function createDashboardRuntime(opts: DashboardRuntimeOptions = {}): Dash
     modelsDir,
     readEndpoint,
     remoteEngine: isRemoteEngineActive,
+    onBegan: () => notices.picturesBegan(),
+    onEnded: (line) => notices.picturesEnded(line),
     ...(opts.imagesDir === undefined ? {} : { dir: opts.imagesDir }),
     ...(opts.moveToTrash === undefined ? {} : { moveToTrash: opts.moveToTrash }),
   });
@@ -1008,8 +1029,11 @@ export function createDashboardRuntime(opts: DashboardRuntimeOptions = {}): Dash
   const drain = (): Promise<void> => {
     draining ??= (async () => {
       clearInterval(ingestTimer);
+      // First: the stops below end work that did not end by itself.
+      notices.close();
       stopRemoteEngineWatch();
       stopSavedHostsWatch();
+      stopReachWatch();
       hostGpuAbort.abort();
       exportChecks.close();
       engineRefresh.close();
@@ -1234,8 +1258,12 @@ export function createDashboardRuntime(opts: DashboardRuntimeOptions = {}): Dash
     addPeekSaves(saves: readonly unknown[]): Promise<void> {
       return peek.addLateSaves(saves);
     },
-    watchChat(scope: ChatScope, send: (event: ChatHostEvent | ConversationEvent) => void): () => void {
-      return chat.watch(scope, send);
+    watchChat(
+      scope: ChatScope,
+      send: (event: ChatHostEvent | ConversationEvent) => void,
+      origin?: WatchOrigin,
+    ): () => void {
+      return chat.watch(scope, send, origin);
     },
     watchSystemOne(jobId: string, listener: (event: SystemOneJobSnapshot) => void): () => void {
       return systemone.watch(jobId, listener);

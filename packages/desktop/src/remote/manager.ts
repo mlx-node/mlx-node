@@ -111,6 +111,8 @@ import {
   PQ_TLS_GROUP,
   type HostIdentity,
 } from './pq-tls.js';
+import type { PushSender } from './push-types.js';
+import { createPushSender } from './push.js';
 import { allowInsecureRelay, parseCloudflareAddress, relayHostName, type RelayEndpoint } from './relay/address.js';
 import type { RelaySocketConnector } from './relay/connect.js';
 import {
@@ -218,6 +220,8 @@ export interface RemoteManagerOptions {
    * Absent, such a connect fails and nothing is sent. `cancel` aborts once the connect no longer waits for the token.
    */
   onePassword?: (request: unknown, cancel: AbortSignal) => Promise<unknown>;
+  /** Reaches the push service; Electron's `net.fetch` in the app, so that a push takes the system's proxy. */
+  pushFetch?: typeof fetch;
 
   // Optional host metadata & test seams
   mdnsSocketFactory?: () => Promise<MdnsSocket>;
@@ -247,6 +251,8 @@ export interface RemoteManagerOptions {
 }
 
 export interface RemoteManager {
+  /** The paired phones that get pushes. It works from the start and has no phone before {@link init}. */
+  readonly push: PushSender;
   init(): Promise<RemoteState>;
   getState(): RemoteState;
   handleAction(request: RemoteActionRequest): Promise<ApiResponse>;
@@ -1638,6 +1644,32 @@ export function createRemoteManager(opts: RemoteManagerOptions): RemoteManager {
     }
   };
 
+  const endDevicePush = async (
+    target: RemoteStore,
+    ...args: Parameters<RemoteStore['clearDevicePush']>
+  ): Promise<boolean> => {
+    const ended = await target.clearDevicePush(...args);
+    if (ended) emitState();
+    return ended;
+  };
+
+  const pushSender = createPushSender({
+    listDevicePushes: () => store?.listDevicePushes() ?? [],
+    clearDevicePush: async (deviceId, address) => {
+      if (store !== null) await endDevicePush(store, deviceId, address);
+    },
+    // Every mode but Off gives a phone control, Engine only too.
+    isSharing: () => hostRunning && getEffectiveHostMode() !== 'off',
+    hostId: () => identity?.hostId ?? '',
+    hostName: () => store?.getHostConfig().hostName ?? localDeviceName,
+    fetch: opts.pushFetch ?? fetch,
+    delay: (fn, ms) => {
+      const timer = setTimeout(fn, ms);
+      return () => clearTimeout(timer);
+    },
+    report: (line) => console.error(`[mlx] push: ${line}`),
+  });
+
   const createObservedGatewayStore = (targetStore: RemoteStore): RemoteStore => {
     return new Proxy(targetStore, {
       get(target, prop) {
@@ -1660,6 +1692,16 @@ export function createRemoteManager(opts: RemoteManagerOptions): RemoteManager {
               if (!disposed) emitState();
             }
           };
+        }
+        if (prop === 'setDevicePush') {
+          return async (...args: Parameters<RemoteStore['setDevicePush']>): Promise<boolean> => {
+            const kept = await target.setDevicePush(...args);
+            if (kept) emitState();
+            return kept;
+          };
+        }
+        if (prop === 'clearDevicePush') {
+          return (...args: Parameters<RemoteStore['clearDevicePush']>) => endDevicePush(target, ...args);
         }
         if (prop === 'updateDeviceLabels') {
           return (...args: Parameters<RemoteStore['updateDeviceLabels']>): boolean => {
@@ -3987,6 +4029,8 @@ export function createRemoteManager(opts: RemoteManagerOptions): RemoteManager {
   // -------------------------------------------------------------------------
 
   return {
+    push: pushSender,
+
     init(): Promise<RemoteState> {
       if (disposed) {
         return Promise.reject(new Error('Remote manager has been disposed'));
@@ -4205,6 +4249,7 @@ export function createRemoteManager(opts: RemoteManagerOptions): RemoteManager {
       }
       unsubscribePairRequests?.();
       unsubscribePairRequests = null;
+      const pushesEnded = pushSender.dispose();
       if (outgoingPair !== null) {
         releaseOutgoingPair(outgoingPair);
       }
@@ -4234,6 +4279,7 @@ export function createRemoteManager(opts: RemoteManagerOptions): RemoteManager {
 
         notifyHostSharingChange(false);
 
+        await pushesEnded;
         if (store !== null) {
           await store.flush().catch(() => {});
         }

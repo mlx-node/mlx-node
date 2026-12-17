@@ -6,6 +6,7 @@ struct NewConversationView: View {
   let session: HostSession
   let mode: ChatMode
   @Environment(Navigator.self) private var navigator
+  @Environment(Portato.self) private var portato
   @State private var modelId: String?
   @State private var thinking: ThinkingLevel?
   @State private var problem: String?
@@ -211,6 +212,7 @@ struct NewConversationView: View {
     }
     do throws(RemoteError) {
       let conversation = try await session.create(new)
+      if !session.isDemo { portato.push.sentMessage() }
       // The person can have begun something else by now, and what is in the box belongs to that.
       guard navigator.page(mode) == .new, navigator.beginnings[mode] == beginning else { return }
       navigator.draft(conversation.id).giveBack(draft.take())

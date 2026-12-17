@@ -32,6 +32,18 @@ export interface WindowBounds {
   y: number | null;
 }
 
+/** `needs`: only for a notice that needs the person. */
+export type NoticeSound = 'needs' | 'all' | 'off';
+
+/** What this computer tells the person (docs/notifications.md). Each phone has its own switches. */
+export interface NotificationSettings {
+  /** When Portato needs the person. */
+  needs: boolean;
+  /** When work is finished. */
+  finished: boolean;
+  sound: NoticeSound;
+}
+
 export interface DesktopSettings {
   /**
    * Fork the INFERENCE sidecar at launch. Off means the app costs a menubar
@@ -54,6 +66,7 @@ export interface DesktopSettings {
   /** Overrides the shared `$HOME/.mlx-node/models` discovery root. `null` = use the default. */
   modelsDir: string | null;
   controlPanelWindow: WindowBounds;
+  notifications: NotificationSettings;
 }
 
 /**
@@ -70,6 +83,7 @@ export const DEFAULT_SETTINGS: DesktopSettings = Object.freeze({
   showStatusIcon: true,
   modelsDir: null,
   controlPanelWindow: Object.freeze({ width: 1180, height: 800, x: null, y: null }),
+  notifications: Object.freeze({ needs: true, finished: true, sound: 'needs' }),
 });
 
 export interface NormalizedSettings {
@@ -128,6 +142,31 @@ function normalizeBounds(raw: unknown, repaired: string[]): WindowBounds {
   };
 }
 
+function isNoticeSound(value: unknown): value is NoticeSound {
+  return value === 'needs' || value === 'all' || value === 'off';
+}
+
+function normalizeNotifications(raw: unknown, repaired: string[]): NotificationSettings {
+  const source = typeof raw === 'object' && raw !== null ? (raw as Record<string, unknown>) : {};
+  if (raw !== undefined && (typeof raw !== 'object' || raw === null)) repaired.push('notifications');
+  const fallback = DEFAULT_SETTINGS.notifications;
+  const { sound } = source;
+  if (sound !== undefined && !isNoticeSound(sound)) repaired.push('notifications.sound');
+  return {
+    needs: bool(source.needs, fallback.needs, 'notifications.needs', repaired),
+    finished: bool(source.finished, fallback.finished, 'notifications.finished', repaired),
+    sound: isNoticeSound(sound) ? sound : fallback.sound,
+  };
+}
+
+/** The page's notification settings with exactly their keys, copied; null for anything else. */
+export function readNotificationSettings(value: unknown): NotificationSettings | null {
+  if (typeof value !== 'object' || value === null || Object.keys(value).length !== 3) return null;
+  const { needs, finished, sound } = value as Record<string, unknown>;
+  if (typeof needs !== 'boolean' || typeof finished !== 'boolean' || !isNoticeSound(sound)) return null;
+  return { needs, finished, sound };
+}
+
 /**
  * Merge whatever was on disk over the defaults, key by key.
  *
@@ -154,6 +193,7 @@ export function normalizeSettings(raw: unknown): NormalizedSettings {
       showStatusIcon: bool(source.showStatusIcon, DEFAULT_SETTINGS.showStatusIcon, 'showStatusIcon', repaired),
       modelsDir: optionalString(source.modelsDir, 'modelsDir', repaired),
       controlPanelWindow: normalizeBounds(source.controlPanelWindow, repaired),
+      notifications: normalizeNotifications(source.notifications, repaired),
     },
     repaired,
   };

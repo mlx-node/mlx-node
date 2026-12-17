@@ -10,6 +10,8 @@
  * - `GET  /remote/pair/request?wait=<s>` — long-poll the request's status (secret in a header)
  * - `DELETE /remote/pair/request` — the client withdraws its request
  * - `GET  /remote/ping`  — authenticated health/scope/engine status check
+ * - `PUT  /remote/push`  — authenticated, a phone with Full control: where it gets its pushes
+ * - `DELETE /remote/push` — authenticated: no more pushes to this device
  * - `GET  /remote/engine/live` — authenticated read-only host engine live telemetry
  * - `GET  /remote/engine/series` — authenticated read-only host engine telemetry series
  * - `*    /remote/manage/*` — authenticated engine start/stop, model list, catalog and downloads of this host, for a
@@ -70,6 +72,7 @@ import {
   verifyPqServerSocket,
   type HostIdentity,
 } from './pq-tls.js';
+import { parsePushRegistration } from './push.js';
 import { allowInsecureRelay, isRelayKey, parseRelayUrl, type RelayEndpoint } from './relay/address.js';
 import type { RemotePath } from './relay/dialer.js';
 import type { AuthenticatedDevice, PairRequestClientView, RemoteStore } from './store.js';
@@ -87,6 +90,8 @@ const MAX_MANAGE_CALLS_PER_DEVICE = 8;
 /** Calls into the host's runtime at once, from every device. */
 const MAX_CONCURRENT_MANAGE_CALLS = 24;
 const MANAGE_BODY_TIMEOUT_MS = 5_000;
+const MAX_PUSH_BODY_BYTES = 4 * 1024;
+const PUSH_BODY_TIMEOUT_MS = 5_000;
 const INTEGER_QUERY_RE = /^-?\d+$/;
 
 /** The request secret travels only in this header, never in a URL, so it never lands in a log. */
@@ -188,6 +193,8 @@ export interface RemotePingResponse {
   relay?: RelayEndpoint | null;
   /** Absent from a host that does not send one (Portato 0.0.31). */
   deviceKind?: DeviceKind;
+  /** For a phone or a tablet only: whether this host has its push registration. */
+  push?: boolean;
 }
 
 export interface RemotePingResult extends RemotePingResponse {
@@ -1095,8 +1102,83 @@ export function createRemoteGateway(opts: RemoteGatewayOptions): RemoteGateway {
       ...engineReplyField(),
       ...relayReplyField(),
       ...deviceKindReplyField(),
+      ...(authed.device.mobile ? { push: store.hasDevicePush(authed.device.id) } : {}),
     };
     sendJson(res, 200, payload);
+  };
+
+  const handlePushRequest = async (req: IncomingMessage, res: ServerResponse): Promise<void> => {
+    // An unread body stays in the socket, where it would be read as the next request.
+    const closing = declaresBody(req.headers) ? { connection: 'close' } : undefined;
+    const refuse = (status: number, type: string, message: string): void => {
+      sendJson(res, status, { error: { type, message } }, closing);
+    };
+    const refuseToken = (): void => refuse(401, 'unauthorized', 'Valid paired device token is required.');
+    /** The phone that may register, or null once it is refused. */
+    const admit = (): AuthenticatedDevice | null => {
+      if (getMode() === 'off') {
+        refuse(403, 'sharing_disabled', 'Remote access is disabled on this host.');
+        return null;
+      }
+      const device = authenticateRequest(req.headers)?.device ?? null;
+      if (device === null) {
+        refuseToken();
+        return null;
+      }
+      if (!mayControl(device)) {
+        refuse(403, 'control_required', 'Notifications need Full control of this host.');
+        return null;
+      }
+      if (!device.mobile) {
+        refuse(403, 'mobile_only', 'Only a phone or a tablet gets notifications from this host.');
+        return null;
+      }
+      return device;
+    };
+
+    const method = (req.method ?? 'GET').toUpperCase();
+    if (method === 'DELETE') {
+      const authed = authenticateRequest(req.headers);
+      if (authed === null) {
+        refuseToken();
+        return;
+      }
+      await store.clearDevicePush(authed.device.id);
+      sendJson(res, 200, { ok: true }, closing);
+      return;
+    }
+    if (method !== 'PUT') {
+      refuse(405, 'method_not_allowed', 'Method not allowed.');
+      return;
+    }
+    if (admit() === null) return;
+
+    const read = await readJsonBody(req, MAX_PUSH_BODY_BYTES, PUSH_BODY_TIMEOUT_MS);
+    if (!read.ok) {
+      refuse(read.status, read.status === 413 ? 'payload_too_large' : 'invalid_request', read.error);
+      return;
+    }
+    const registration = parsePushRegistration(read.data);
+    if (registration === null) {
+      refuse(
+        400,
+        'invalid_request',
+        'The request body must be exactly { "v": 1, "address", "key", "needsPerson", "finished" }.',
+      );
+      return;
+    }
+    // The body may have taken seconds: the device can be removed, or sharing switched off, by now.
+    const device = admit();
+    if (device === null) return;
+    if (!store.hasOsKeychain()) {
+      refuse(503, 'keychain_unavailable', 'This host cannot keep the registration without its system keychain.');
+      return;
+    }
+    if (!(await store.setDevicePush(device.id, registration))) {
+      refuseToken();
+      return;
+    }
+    sendJson(res, 200, { ok: true });
   };
 
   const handleEngineLiveRequest = async (req: IncomingMessage, res: ServerResponse): Promise<void> => {
@@ -1618,6 +1700,19 @@ export function createRemoteGateway(opts: RemoteGatewayOptions): RemoteGateway {
     }
     if (pathname === '/remote/ping') {
       handlePingRequest(req, res);
+      return;
+    }
+    if (pathname === '/remote/push') {
+      void handlePushRequest(req, res).catch(() => {
+        if (!res.headersSent && !res.destroyed) {
+          sendJson(
+            res,
+            500,
+            { error: { type: 'internal_error', message: 'Internal error.' } },
+            { connection: 'close' },
+          );
+        }
+      });
       return;
     }
     if (pathname === '/remote/engine/live') {

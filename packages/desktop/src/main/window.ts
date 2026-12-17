@@ -47,7 +47,7 @@ import {
   previewIdIn,
 } from './preview.js';
 import { installPreviewProtocol } from './protocol.js';
-import { clampBoundsToDisplays, type Rect, type WindowBounds } from './settings.js';
+import { clampBoundsToDisplays, type NotificationSettings, type Rect, type WindowBounds } from './settings.js';
 import {
   AGENT_TAB_ACTION_CHANNEL,
   AGENT_TAB_CHANNEL,
@@ -62,6 +62,8 @@ import {
   browserShortName,
   CONTROL_PANEL_BROWSER_REQUEST_CHANNEL,
   CONTROL_PANEL_CLOSE_ANSWER_CHANNEL,
+  CONTROL_PANEL_NOTIFICATIONS_GET_CHANNEL,
+  CONTROL_PANEL_NOTIFICATIONS_SET_CHANNEL,
   CONTROL_PANEL_PICK_FOLDER_CHANNEL,
   CONTROL_PANEL_PREVIEW_OPEN_CHANNEL,
   CONTROL_PANEL_PREVIEW_REQUEST_CHANNEL,
@@ -78,10 +80,13 @@ import {
   createBrowserAnswer,
   createCloseQuery,
   createFolderPicker,
+  createNotificationsGet,
+  createNotificationsSet,
   createPreviewAnswer,
   createPreviewOpener,
   createStatusIconGet,
   createStatusIconSet,
+  createTargetLink,
   DEV_PARTITION,
   devCertificateVerdict,
   type GuestKind,
@@ -89,6 +94,9 @@ import {
   isFocusId,
   type LinkMenuAction,
   linkContextMenu,
+  OPEN_TARGET_READY_CHANNEL,
+  OPEN_TARGET_TAKEN_CHANNEL,
+  type OpenTarget,
   WEB_COMMAND_CHANNEL,
   WEB_PARTITION,
   WEB_PEEK_CHANNEL,
@@ -585,6 +593,13 @@ export interface ControlPanelWindowOptions {
     get(): boolean;
     set(show: boolean): void;
   };
+  /** Get/set this computer's notification settings in MAIN. */
+  notifications: {
+    get(): NotificationSettings;
+    set(next: NotificationSettings): void;
+  };
+  /** The window got or lost the focus, or went to another page. */
+  onWindowChange?(): void;
   /** Called with the window's normal bounds, already debounced. */
   onBounds(bounds: WindowBounds): void;
   /**
@@ -605,6 +620,8 @@ export interface ControlPanelWindowOptions {
 export interface ControlPanelWindowManager {
   /** Create the window if it is gone, otherwise reveal the hidden one. */
   show(): void;
+  /** As {@link show}, and the page goes to `target`, once it listens. */
+  open(target: OpenTarget): void;
   /** The live window, or `null`. */
   current(): BrowserWindow | null;
   /**
@@ -620,6 +637,8 @@ export interface ControlPanelWindowManager {
   agentTabs: AgentTabs;
   /** The window shows a paired computer: no agent tab opens while it does. */
   setExternalRenderer(on: boolean): void;
+  /** The window does not show a paired computer. */
+  showsOwnApp(): boolean;
 }
 
 export function createControlPanelWindowManager(options: ControlPanelWindowOptions): ControlPanelWindowManager {
@@ -691,6 +710,16 @@ export function createControlPanelWindowManager(options: ControlPanelWindowOptio
   };
   const onStatusIconGet = createStatusIconGet<WebContents>(statusIconDeps);
   const onStatusIconSet = createStatusIconSet<WebContents>(statusIconDeps);
+  const notificationsDeps = {
+    contents: () => (win === null || win.isDestroyed() ? null : win.webContents),
+    get: () => options.notifications.get(),
+    set: (next: NotificationSettings) => options.notifications.set(next),
+  };
+  const onNotificationsGet = createNotificationsGet<WebContents>(notificationsDeps);
+  const onNotificationsSet = createNotificationsSet<WebContents>(notificationsDeps);
+  const targets = createTargetLink<WebContents>({
+    contents: () => (win === null || win.isDestroyed() ? null : win.webContents),
+  });
   const closeQuery = createCloseQuery<WebContents, BrowserWindow>({
     window: () =>
       win === null || win.isDestroyed() || win.webContents.isDestroyed() ? null : { win, contents: win.webContents },
@@ -726,6 +755,10 @@ export function createControlPanelWindowManager(options: ControlPanelWindowOptio
   ipcMain.on(CONTROL_PANEL_PREVIEW_OPEN_CHANNEL, onPreviewOpen);
   ipcMain.on(CONTROL_PANEL_STATUS_ICON_GET_CHANNEL, onStatusIconGet);
   ipcMain.on(CONTROL_PANEL_STATUS_ICON_SET_CHANNEL, onStatusIconSet);
+  ipcMain.on(CONTROL_PANEL_NOTIFICATIONS_GET_CHANNEL, onNotificationsGet);
+  ipcMain.on(CONTROL_PANEL_NOTIFICATIONS_SET_CHANNEL, onNotificationsSet);
+  ipcMain.on(OPEN_TARGET_READY_CHANNEL, targets.onReady);
+  ipcMain.on(OPEN_TARGET_TAKEN_CHANNEL, targets.onTaken);
   ipcMain.on(CONTROL_PANEL_CLOSE_ANSWER_CHANNEL, closeQuery.onAnswer);
   configureWebSession(options.framePreload);
   configureDevSession(options.framePreload);
@@ -862,6 +895,11 @@ export function createControlPanelWindowManager(options: ControlPanelWindowOptio
 
     created.on('resize', persistBounds);
     created.on('move', persistBounds);
+    const windowChanged = (): void => options.onWindowChange?.();
+    created.on('focus', windowChanged);
+    created.on('blur', windowChanged);
+    created.webContents.on('did-navigate', windowChanged);
+    created.webContents.on('did-navigate-in-page', windowChanged);
     created.on('show', () => {
       if (win === created) hiddenByClose = false;
     });
@@ -936,14 +974,21 @@ export function createControlPanelWindowManager(options: ControlPanelWindowOptio
     return created;
   }
 
+  function show(): void {
+    if (disposed) return;
+    if (win === null || win.isDestroyed()) {
+      win = create();
+      return;
+    }
+    reveal(win);
+  }
+
   return {
-    show(): void {
+    show,
+    open(target: OpenTarget): void {
       if (disposed) return;
-      if (win === null || win.isDestroyed()) {
-        win = create();
-        return;
-      }
-      reveal(win);
+      show();
+      targets.open(target);
     },
     current(): BrowserWindow | null {
       return win !== null && !win.isDestroyed() ? win : null;
@@ -965,6 +1010,10 @@ export function createControlPanelWindowManager(options: ControlPanelWindowOptio
       ipcMain.removeListener(CONTROL_PANEL_PREVIEW_OPEN_CHANNEL, onPreviewOpen);
       ipcMain.removeListener(CONTROL_PANEL_STATUS_ICON_GET_CHANNEL, onStatusIconGet);
       ipcMain.removeListener(CONTROL_PANEL_STATUS_ICON_SET_CHANNEL, onStatusIconSet);
+      ipcMain.removeListener(CONTROL_PANEL_NOTIFICATIONS_GET_CHANNEL, onNotificationsGet);
+      ipcMain.removeListener(CONTROL_PANEL_NOTIFICATIONS_SET_CHANNEL, onNotificationsSet);
+      ipcMain.removeListener(OPEN_TARGET_READY_CHANNEL, targets.onReady);
+      ipcMain.removeListener(OPEN_TARGET_TAKEN_CHANNEL, targets.onTaken);
       ipcMain.removeListener(CONTROL_PANEL_CLOSE_ANSWER_CHANNEL, closeQuery.onAnswer);
       closeQuery.cancel();
       nativeTheme.removeListener('updated', onThemeUpdated);
@@ -985,6 +1034,8 @@ export function createControlPanelWindowManager(options: ControlPanelWindowOptio
       const was = external;
       external = on;
       if (!was && on) agentTabs.leaveWindow();
+      if (on) targets.drop();
     },
+    showsOwnApp: () => !external,
   };
 }

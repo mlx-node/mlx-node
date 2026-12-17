@@ -65,6 +65,13 @@ struct SettingsView: View {
     } note: {
       Text("Your computers show this name. iOS does not tell an app the name that you gave this device.")
     }
+    section("Notifications") {
+      NotificationRows(push: portato.push, hosts: hosts)
+    } note: {
+      Text(
+        "Your computer encrypts each notification for this \(UIDevice.current.model). Portato's push service and Apple cannot read it."
+      )
+    }
     section("Paired computers") {
       ForEach(hosts) { host in
         if host.id != hosts.first?.id { Divider().overlay(Theme.border) }
@@ -104,7 +111,7 @@ struct SettingsView: View {
 }
 
 extension View {
-  fileprivate func settingsRow() -> some View {
+  func settingsRow() -> some View {
     padding(.horizontal, 16).padding(.vertical, 12).frame(minHeight: 48).contentShape(.rect)
   }
 }

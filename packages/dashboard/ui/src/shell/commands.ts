@@ -1,4 +1,5 @@
 import {
+  Bell,
   Blocks,
   Box,
   CodeXml,
@@ -146,6 +147,15 @@ export function globalCommands(deps: GlobalCommandDeps): AppCommand[] {
     keywords: [...FONTS.goTo.keywords],
     icon: glyph(Type),
     run: () => deps.navigate('/settings'),
+  });
+  goTo.push({
+    id: 'go:notification-settings',
+    label: SETTINGS.goToNotifications.label,
+    description: SETTINGS.goToNotifications.description,
+    group: 'Go to',
+    keywords: [...SETTINGS.goToNotifications.keywords],
+    icon: glyph(Bell),
+    run: () => deps.navigate('/settings?section=notifications'),
   });
   goTo.push({
     id: 'go:coding-settings',

@@ -77,6 +77,7 @@ import {
   TRACE_DIR_ENV,
   WINDOWS_STORE_ENV,
 } from './lifecycle.js';
+import { NOTICE_MESSAGE } from './notice-messages.js';
 import { createControlPanelSession, type ControlPanelSession } from './session.js';
 import { CONTROL_PANEL_PROCESS_EXIT_CAP_MS, CONTROL_PANEL_WORKER_SHUTDOWN_STEP_MS } from './shutdown-timings.js';
 
@@ -558,6 +559,8 @@ runtime = createDashboardRuntime({
   shutdownTimeoutMs: CONTROL_PANEL_WORKER_SHUTDOWN_STEP_MS,
   // The Engine page's Start / Stop; MAIN's broker checks the message and drives the supervisor.
   engineControl: (action) => post({ type: 'mlx-engine', action }),
+  // What the person should know while they look elsewhere; MAIN decides which device tells them.
+  noticeControl: (event) => post({ type: NOTICE_MESSAGE, event }),
   // The window's Restart, Check, Download and seen; MAIN's broker checks the message and asks the updater.
   appUpdateControl: (action) => post({ type: 'mlx-app-update', action }),
   // The export sheet's Show in Finder; MAIN's broker checks the path and the file before Finder opens.

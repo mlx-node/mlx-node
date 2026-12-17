@@ -79,21 +79,39 @@ struct HostClient: Sendable {
   }
 
   /// Ends this device's pairing on the host. One that is away keeps its row for this device until the next pairing.
-  func unpair() async {
-    guard let headers = try? await headers(), let reached = try? await dialer.reach() else { return }
+  func unpair() async { _ = await change("DELETE", "/remote/pair") }
+
+  /// Where and how the host reaches this device while the app is closed.
+  func setPush(_ registration: JSON) async -> PushAnswer {
+    switch await status("PUT", "/remote/push", registration) {
+    case .some(200..<300): .taken
+    case 503: .noKeychain
+    default: .notTaken
+    }
+  }
+  func endPush() async -> Bool { await change("DELETE", "/remote/push") }
+
+  private func change(_ method: String, _ path: String) async -> Bool {
+    await status(method, path).map { (200..<300).contains($0) } ?? false
+  }
+
+  private func status(_ method: String, _ path: String, _ body: JSON? = nil) async -> Int? {
+    guard let headers = try? await headers(), let reached = try? await dialer.reach() else { return nil }
     let http = HTTPLink(wire: reached.wire, host: reached.route.hostHeader)
-    _ = try? await http.send(
-      HTTPRequest(method: "DELETE", path: "/remote/pair", headers: headers), limit: Self.pingLimit)
-    http.close()
+    defer { http.close() }
+    let request = HTTPRequest.json(method, path, headers: headers, body: body)
+    return (try? await http.send(request, limit: Self.pingLimit))?.status
   }
 
   private static func ping(_ http: HTTPLink, headers: [(String, String)]) async -> Result<HostPing, LinkFailure> {
     let request = HTTPRequest(method: "GET", path: "/remote/ping", headers: headers)
+    let askedAt = ContinuousClock.now
     guard let answer = try? await http.send(request, limit: pingLimit) else {
       return .failure(LinkFailure(problem: .unreachable))
     }
     if answer.status == 401 { return .failure(LinkFailure(problem: .notPaired)) }
-    guard answer.isOK, let ping = HostPing(answer.json) else { return .failure(LinkFailure(problem: .unreachable)) }
+    guard answer.isOK, var ping = HostPing(answer.json) else { return .failure(LinkFailure(problem: .unreachable)) }
+    ping.askedAt = askedAt
     return .success(ping)
   }
 }

@@ -27,7 +27,9 @@ import {
   catalogBuildRepo,
   catalogBuildSlug,
   catalogDraftSlug,
+  catalogPartSlug,
   catalogUpdateRepos,
+  IMAGE_PART_CATALOG,
   MODEL_CATALOG,
 } from '@mlx-node/agent/catalog';
 import { findDFlash2Draft, HY4_FLASH_DFLY2_B6, INKLING2_DFLASH2, QWEN38_DFLASH2 } from '@mlx-node/lm/draft-companion';
@@ -41,6 +43,7 @@ import {
   DownloadConflictError,
   type DownloadEvent,
   DownloadManager,
+  type ModelDownloadEnd,
   pidAlive,
   proveInPlace,
   type ReplaceBlocker,
@@ -995,6 +998,147 @@ describe('DownloadManager', () => {
     const id = manager.start(SLUG).id;
     await waitFor(() => manager.jobs().some((job) => job.id === id && job.state === 'done'));
     expect(seen).toEqual([true]);
+  });
+
+  describe('`onEnded`', () => {
+    const sizes = { 'config.json': 12, [WEIGHT]: 300 };
+    const ended: ModelDownloadEnd[] = [];
+    const managers: DownloadManager[] = [];
+
+    function open(fetchImpl: typeof fetch): DownloadManager {
+      const manager = new DownloadManager({
+        modelsDir,
+        cacheDir,
+        fetchImpl,
+        platform: 'darwin',
+        onEnded: (end) => ended.push(end),
+      });
+      managers.push(manager);
+      return manager;
+    }
+
+    const over = (manager: DownloadManager, ...ids: string[]): Promise<void> =>
+      waitFor(() =>
+        ids.every((id) =>
+          manager.jobs().some((job) => job.id === id && ['done', 'error', 'cancelled'].includes(job.state)),
+        ),
+      );
+
+    afterEach(async () => {
+      ended.length = 0;
+      for (const manager of managers.splice(0)) await manager.shutdown();
+    });
+
+    it('names the model, how it ended and who asked', async () => {
+      const manager = open(makeFetchImpl(sizes));
+      const before = Date.now();
+      const first = manager.start(SLUG, { fromPeer: true }).id;
+      await over(manager, first);
+      expect(ended).toEqual([
+        { id: first, models: ['Qwen3.8-27B'], failed: false, startedAt: expect.any(Number) as number, fromPeer: true },
+      ]);
+      expect(ended[0]!.startedAt).toBeGreaterThanOrEqual(before);
+      rmSync(finalDir(), { recursive: true });
+      hub.failOn = [WEIGHT];
+      rmSync(cacheDir, { recursive: true });
+      const second = manager.start(SLUG).id;
+      await over(manager, second);
+      expect(ended.slice(1)).toMatchObject([{ id: second, failed: true, fromPeer: false }]);
+    });
+
+    it('is called once for a build and its draft, after both, and is a failure when one failed', async () => {
+      const manager = open(makeFetchImpl(sizes));
+      const build = manager.start(SLUG).id;
+      // The listing has no draft file, so this one fails.
+      const draft = manager.start(DRAFT_SLUG).id;
+      await over(manager, build);
+      expect(manager.jobs().find((job) => job.id === build)!.state).toBe('done');
+      await over(manager, draft);
+      expect(ended).toMatchObject([{ id: draft, models: ['Qwen3.8-27B'], failed: true }]);
+    });
+
+    it('is called once for the parts of the picture models, by the names of the models', async () => {
+      const manager = open(makeFetchImpl(sizes));
+      const parts = [...IMAGE_PART_CATALOG];
+      const ids = parts.map((part) => manager.start(catalogPartSlug(part)).id);
+      await over(manager, ...ids);
+      expect(ended).toMatchObject([
+        { id: ids.at(-1), models: ['Qwen-Image-2512', 'Qwen-Image-Edit-2511'], failed: true },
+      ]);
+      // A file that both load names no model.
+      const shared = parts.find((part) => part.tasks.length === 2)!;
+      await over(manager, manager.start(catalogPartSlug(shared)).id);
+      expect(ended.slice(1)).toMatchObject([{ models: [shared.label] }]);
+    });
+
+    it('names only the picture models that have every file', async () => {
+      const parts = [...IMAGE_PART_CATALOG];
+      hub.manifest = parts.flatMap(({ files }) => files.map((path) => ({ type: 'file' as const, path, size: 16 })));
+      const manager = open(makeFetchImpl(Object.fromEntries(hub.manifest.map(({ path }) => [path, 16]))));
+      const create = parts.filter(({ tasks }) => tasks.includes('create'));
+      const run = async (some: typeof parts): Promise<void> => {
+        const ids = some.map((part) => manager.start(catalogPartSlug(part)).id);
+        await over(manager, ...ids);
+        for (const id of ids) expect(manager.jobs().find((job) => job.id === id)!.state).toBe('done');
+      };
+      await run(create.slice(0, 1));
+      await run(create.slice(1));
+      await waitFor(() => ended.length > 0);
+      expect(ended).toMatchObject([{ models: ['Qwen-Image-2512'], failed: false }]);
+      await run(parts.filter((part) => !create.includes(part)));
+      await waitFor(() => ended.length > 1);
+      expect(ended.slice(1)).toMatchObject([{ models: ['Qwen-Image-Edit-2511'], failed: false }]);
+    });
+
+    it('is not called for a job that the person cancelled, and another model does not wait for it', async () => {
+      let blocked = false;
+      const manager = open(makeCancelFetch(sizes, WEIGHT, () => (blocked = true)));
+      const build = manager.start(SLUG).id;
+      await waitFor(() => blocked);
+      const other = manager.start(SLUG_OTHER).id;
+      manager.cancel(build);
+      await over(manager, build);
+      expect(ended).toEqual([]);
+      manager.cancel(other);
+      await over(manager, other);
+      expect(ended).toEqual([]);
+    });
+
+    describe('with one job of a model cancelled while the others wait', () => {
+      /** Another model holds the line, and its end lets the rest go. */
+      async function line(): Promise<{ manager: DownloadManager; go: () => void; build: string; draft: string }> {
+        let held = false;
+        const holding = makeCancelFetch(sizes, WEIGHT, () => (held = true));
+        const normal = makeFetchImpl(sizes);
+        let isHolding = true;
+        const manager = open((input, init) => (isHolding ? holding : normal)(input, init));
+        const first = manager.start(SLUG_OTHER).id;
+        await waitFor(() => held);
+        const go = (): void => {
+          isHolding = false;
+          manager.cancel(first);
+        };
+        return { manager, go, build: manager.start(SLUG).id, draft: manager.start(DRAFT_SLUG).id };
+      }
+
+      it('is not called after the rest of them', async () => {
+        const { manager, go, build, draft } = await line();
+        manager.cancel(draft);
+        go();
+        await over(manager, build, draft);
+        expect(manager.jobs().find((job) => job.id === build)!.state).toBe('done');
+        expect(ended).toEqual([]);
+      });
+
+      it('is called when the person starts that one again', async () => {
+        const { manager, go, build, draft } = await line();
+        manager.cancel(build);
+        const again = manager.start(SLUG).id;
+        go();
+        await over(manager, draft, again);
+        expect(ended).toMatchObject([{ id: again, models: ['Qwen3.8-27B'], failed: true }]);
+      });
+    });
   });
 
   it('emits start → per-file progress → done and atomically publishes into modelsDir/<slug>', async () => {

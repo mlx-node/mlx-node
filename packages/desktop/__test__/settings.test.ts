@@ -62,6 +62,7 @@ describe('normalizeSettings', () => {
       showStatusIcon: false,
       modelsDir: '/Volumes/models',
       controlPanelWindow: { width: 900, height: 700, x: 12, y: 34 },
+      notifications: { needs: false, finished: false, sound: 'all' },
     });
     expect(settings).toEqual({
       autoStartInference: false,
@@ -69,6 +70,7 @@ describe('normalizeSettings', () => {
       showStatusIcon: false,
       modelsDir: '/Volumes/models',
       controlPanelWindow: { width: 900, height: 700, x: 12, y: 34 },
+      notifications: { needs: false, finished: false, sound: 'all' },
     });
     expect(repaired).toEqual([]);
   });
@@ -107,6 +109,27 @@ describe('normalizeSettings', () => {
       const result = normalizeSettings({ showStatusIcon: value });
       expect(result.settings.showStatusIcon, JSON.stringify(value)).toBe(true);
       expect(result.repaired, JSON.stringify(value)).toEqual(['showStatusIcon']);
+    }
+  });
+
+  it('repairs the notification settings per key and keeps the rest', () => {
+    expect(DEFAULT_SETTINGS.notifications).toEqual({ needs: true, finished: true, sound: 'needs' });
+    expect(normalizeSettings({})).toMatchObject({
+      settings: { notifications: DEFAULT_SETTINGS.notifications },
+      repaired: [],
+    });
+    expect(normalizeSettings({ notifications: { needs: false } })).toMatchObject({
+      settings: { notifications: { needs: false, finished: true, sound: 'needs' } },
+      repaired: [],
+    });
+    expect(normalizeSettings({ notifications: { needs: 'no', finished: false, sound: 'loud' } })).toMatchObject({
+      settings: { notifications: { needs: true, finished: false, sound: 'needs' } },
+      repaired: ['notifications.sound', 'notifications.needs'],
+    });
+    for (const value of [null, 'all', 1]) {
+      const result = normalizeSettings({ notifications: value });
+      expect(result.settings.notifications, JSON.stringify(value)).toEqual(DEFAULT_SETTINGS.notifications);
+      expect(result.repaired, JSON.stringify(value)).toEqual(['notifications']);
     }
   });
 
@@ -231,6 +254,7 @@ describe('saveSettings', () => {
       showStatusIcon: false,
       modelsDir: '/Volumes/models',
       controlPanelWindow: { width: 1000, height: 620, x: 40, y: 60 },
+      notifications: { needs: true, finished: false, sound: 'off' },
     };
     await saveSettings(file, settings);
     expect((await loadSettings(file)).settings).toEqual(settings);

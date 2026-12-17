@@ -4,6 +4,7 @@ export const SETTINGS = {
   tabs: {
     label: 'Settings sections',
     appearance: 'Appearance',
+    notifications: 'Notifications',
     coding: 'Coding',
     integrations: 'Integrations',
     remote: 'Remote',
@@ -43,6 +44,20 @@ export const SETTINGS = {
       mac: 'Hidden from the menu bar. Portato stays in the Dock while this is off.',
       other: 'Hidden from the system tray. Closing the window quits Portato.',
     },
+  },
+  notifications: {
+    here: { mac: 'On this Mac', other: 'On this computer' },
+    needs: 'When Portato needs you',
+    needsNote: 'An approval, a question or a plan waits for you.',
+    finished: 'When work is finished',
+    finishedNote: 'An answer, a picture or a download is ready and you are not looking at it.',
+    sound: 'Sound',
+    sounds: { needs: 'Only when needed', all: 'Always', off: 'Never' },
+    phone: 'On your iPhone',
+    phoneNote:
+      'Turn notifications on in Portato on your iPhone, under Settings. Portato on this computer then tells your phone when you are away or do not answer here.',
+    openRemote: 'Open Remote',
+    appOnly: 'The notification settings are in the Portato desktop app.',
   },
   github: {
     title: 'GitHub',
@@ -122,6 +137,11 @@ export const SETTINGS = {
     traces: 'Traces',
     runtime: 'Runtime',
     unavailable: 'The folders are not available right now.',
+  },
+  goToNotifications: {
+    label: 'Notification settings',
+    description: 'What this computer tells you, and its sound',
+    keywords: ['settings', 'notifications', 'alerts', 'sound', 'iphone', 'push'],
   },
   goToCoding: {
     label: 'Coding settings',
