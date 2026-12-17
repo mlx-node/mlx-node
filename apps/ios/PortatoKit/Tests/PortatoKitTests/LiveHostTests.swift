@@ -54,6 +54,13 @@
       try await wait("the host's line \(start)") { self.lines.withLock { $0.last { $0.hasPrefix(start) } } }
     }
 
+    /// The line that answers `command`, not one from an earlier time.
+    func answer(_ command: String, _ start: String) async throws -> String {
+      lines.withLock { $0.removeAll { $0.hasPrefix(start) } }
+      try tell(command)
+      return try await line(start)
+    }
+
     func said(_ line: String) -> Bool { lines.withLock { $0.contains(line) } }
 
     func codes() async throws -> (pin: String, code: String) {
@@ -180,6 +187,41 @@
           if case .tool(let call) = $0.body { call.status == "completed" } else { false }
         })
       return thread
+    }
+
+    /// The host keeps one row for this device: a new pairing replaces it, and Forget removes it.
+    @Test(.timeLimit(.minutes(1))) func pairAgainAndForget() async throws {
+      let host = try DevHost(home: home, "--port", "18544", "--auto-approve")
+      _ = try await host.line("ready")
+      let count: @Sendable () async throws -> String = {
+        try await host.answer("devices", "paired devices: ")
+      }
+      var pins: Set<String> = []
+      for _ in 1...2 {
+        let flow = flow()
+        flow.request(address: "127.0.0.1", port: 18544)
+        _ = try await codesStage(flow)
+        let used = pins
+        let codes = try await wait("a new PIN") { () -> (pin: String, code: String)? in
+          guard let codes = try? await host.codes(), !used.contains(codes.pin) else { return nil }
+          return codes
+        }
+        pins.insert(codes.pin)
+        flow.submit(verificationCode: codes.code, pin: codes.pin)
+        _ = try await paired(flow)
+        #expect(try await count() == "paired devices: 1")
+      }
+
+      let portato = Portato(vault: vault, defaults: MemoryDefaults())
+      let session = try #require(portato.session)
+      try await link(session, "online with the second pairing") { $0 == .online(.direct) }
+      portato.forget(vault.hosts[0])
+      #expect(portato.session == nil && vault.hosts.isEmpty)
+      _ = try await wait("the host to drop this device") {
+        (try? await count()) == "paired devices: 0" ? true : nil
+      }
+      try await host.stop()
+      try FileManager.default.removeItem(at: home)
     }
 
     @Test(.timeLimit(.minutes(3))) func pairAndWorkAndReconnect() async throws {

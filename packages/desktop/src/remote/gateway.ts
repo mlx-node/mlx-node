@@ -5,6 +5,7 @@
  * Host endpoints:
  * - `GET  /remote/info`  — public PQ-bound host identity & capabilities
  * - `POST /remote/pair`  — single-use PIN exchange for a scoped device token
+ * - `DELETE /remote/pair` — authenticated: the device ends its own pairing (Forget on the device)
  * - `POST /remote/pair/request` — ask this Mac's user to approve pairing (shows the PIN on approve)
  * - `GET  /remote/pair/request?wait=<s>` — long-poll the request's status (secret in a header)
  * - `DELETE /remote/pair/request` — the client withdraws its request
@@ -94,7 +95,7 @@ export const PAIR_REQUEST_SECRET_HEADER = 'x-portato-pair-request';
 /** `deviceKind` in both pairing requests of a phone or a tablet. */
 export const MOBILE_DEVICE_KIND = 'mobile';
 export const DEVICE_NAME_HEADER = 'x-portato-device-name';
-/** The client's own host id on every authenticated call. A label only: never used to decide access. */
+/** The client's own host id on every authenticated call. A label only: it never gives access. */
 export const DEVICE_HOST_ID_HEADER = 'x-portato-device-host-id';
 /** Answers before common idle cutoffs on the way; the client simply polls again. */
 export const MAX_PAIR_REQUEST_WAIT_S = 25;
@@ -755,6 +756,18 @@ export function createRemoteGateway(opts: RemoteGatewayOptions): RemoteGateway {
     return { token, device };
   };
 
+  const disconnectDevice = (deviceId: string): void => {
+    for (const pending of Array.from(pendingUpgrades)) {
+      if (pending.deviceId === deviceId) pending.abort(401, 'Unauthorized');
+    }
+    for (const session of Array.from(activeSessions)) {
+      if (session.deviceId === deviceId) session.terminate();
+    }
+    for (const call of Array.from(activeProxyCalls)) {
+      if (call.deviceId === deviceId) call.abort();
+    }
+  };
+
   const handleInfoRequest = (req: IncomingMessage, res: ServerResponse): void => {
     if ((req.method ?? 'GET').toUpperCase() !== 'GET') {
       sendJson(res, 405, { error: { type: 'method_not_allowed', message: 'Method not allowed.' } });
@@ -867,6 +880,22 @@ export function createRemoteGateway(opts: RemoteGatewayOptions): RemoteGateway {
       ...relayReplyField(),
       ...deviceKindReplyField(),
     });
+    for (const deviceId of consumed.replacedDeviceIds) disconnectDevice(deviceId);
+  };
+
+  /** Ends the pairing of the token that asks, so a device can only remove itself. */
+  const handleUnpairRequest = async (req: IncomingMessage, res: ServerResponse): Promise<void> => {
+    const token = extractDeviceToken(req.headers);
+    const device = token === null ? null : store.authenticateDevice(token);
+    if (device === null) {
+      sendJson(res, 401, { error: { type: 'unauthorized', message: 'Valid paired device token is required.' } });
+      return;
+    }
+    // The token is dead before the write ends, so the connections end now, whatever the write does.
+    const saved = store.revokeDevice(device.id);
+    disconnectDevice(device.id);
+    await saved;
+    sendJson(res, 200, { ok: true });
   };
 
   const pairRequestWaits = new Map<string, number>();
@@ -1562,7 +1591,8 @@ export function createRemoteGateway(opts: RemoteGatewayOptions): RemoteGateway {
       return;
     }
     if (pathname === '/remote/pair') {
-      void handlePairRequest(req, res).catch(() => {
+      const handle = (req.method ?? 'GET').toUpperCase() === 'DELETE' ? handleUnpairRequest : handlePairRequest;
+      void handle(req, res).catch(() => {
         if (!res.headersSent && !res.destroyed) {
           sendJson(res, 500, { error: { type: 'internal_error', message: 'Internal pairing error.' } });
         }
@@ -1970,23 +2000,7 @@ export function createRemoteGateway(opts: RemoteGatewayOptions): RemoteGateway {
       });
     },
 
-    disconnectDevice(deviceId: string): void {
-      for (const pending of Array.from(pendingUpgrades)) {
-        if (pending.deviceId === deviceId) {
-          pending.abort(401, 'Unauthorized');
-        }
-      }
-      for (const session of Array.from(activeSessions)) {
-        if (session.deviceId === deviceId) {
-          session.terminate();
-        }
-      }
-      for (const call of Array.from(activeProxyCalls)) {
-        if (call.deviceId === deviceId) {
-          call.abort();
-        }
-      }
-    },
+    disconnectDevice,
 
     disconnectControlSessions(): void {
       for (const pending of Array.from(pendingUpgrades)) {
@@ -2656,6 +2670,27 @@ export async function pingRemoteHost(opts: PingRemoteHostOptions): Promise<Remot
     ...(deviceKind !== null ? { deviceKind } : {}),
     path: response.path,
   };
+}
+
+/** Ends this device's own pairing on the host. A host that no longer knows the token has nothing left to end. */
+export async function unpairFromRemoteHost(opts: PingRemoteHostOptions): Promise<void> {
+  const response = await requestOverPqTls({
+    host: opts.host,
+    port: opts.port,
+    method: 'DELETE',
+    path: '/remote/pair',
+    headers: deviceAuthHeaders(opts.deviceToken, opts.labels),
+    expectedFingerprint256: opts.certFingerprint256,
+    timeoutMs: opts.timeoutMs,
+    maxResponseBytes: MAX_CLIENT_INFO_BYTES,
+    via: opts.via ?? null,
+  });
+  if (response.statusCode !== 200 && response.statusCode !== 401) {
+    throw new RemoteGatewayHttpError(
+      response.statusCode,
+      `Remote unpair failed with HTTP ${String(response.statusCode)}`,
+    );
+  }
 }
 
 export interface RequestManagedHostOptions extends Omit<PingRemoteHostOptions, 'timeoutMs'> {

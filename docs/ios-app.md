@@ -42,6 +42,14 @@ Full control must not approve it, and Forget ends its access. A PIN or a pairing
 only gives no more than that: a phone must send a request. An older host ignores `deviceKind`, and the app says what to
 change there.
 
+The host keeps one row for each device. Every pairing sends the app's device id (`deviceHostId`), and a new pairing ends
+the older ones that have the same id. The id is only what the device says: it can end a pairing, and it never gives
+access. Forget in the app sends `DELETE /remote/pair` with the device's own token, so the host removes the row at once.
+A host that is away then keeps the row until the next pairing. The id is in the Keychain for this device only, so an
+iPhone or iPad that got the app's data from a backup has its own id and its own row. An app that was deleted and
+installed again has a new id too, so the owner revokes its old row by hand. A computer that forgets a host sends the
+same request.
+
 iOS tells an app only the model as the device name, unless Apple grants the entitlement
 `com.apple.developer.device-information.user-assigned-device-name`. So the person types the name, on the pairing page or
 in Settings. A changed name goes to every paired host at once, and with each new connection.

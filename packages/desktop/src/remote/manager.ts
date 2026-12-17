@@ -72,6 +72,7 @@ import {
   RemoteGatewayHttpError,
   requestManagedHost,
   requestRemotePairing,
+  unpairFromRemoteHost,
   type DeviceLabels,
   type InferenceTarget,
   type PairCompletionResult,
@@ -1651,6 +1652,15 @@ export function createRemoteManager(opts: RemoteManagerOptions): RemoteManager {
             return result;
           };
         }
+        if (prop === 'revokeDevice') {
+          return async (deviceId: string): Promise<boolean> => {
+            try {
+              return await target.revokeDevice(deviceId);
+            } finally {
+              if (!disposed) emitState();
+            }
+          };
+        }
         if (prop === 'updateDeviceLabels') {
           return (...args: Parameters<RemoteStore['updateDeviceLabels']>): boolean => {
             const changed = target.updateDeviceLabels(...args);
@@ -2163,7 +2173,10 @@ export function createRemoteManager(opts: RemoteManagerOptions): RemoteManager {
         ...(opts.probeTimeoutMs !== undefined ? { probeTimeoutMs: opts.probeTimeoutMs } : {}),
         getDeviceLabels,
         ...(savedHost.kind === 'portato'
-          ? { getRoute: () => routeFor(savedHost.hostId, () => engineProxy === proxy) }
+          ? {
+              getDeviceToken: () => store?.getHostToken(savedHost.hostId) ?? null,
+              getRoute: () => routeFor(savedHost.hostId, () => engineProxy === proxy),
+            }
           : {}),
         onStatus: (update) => {
           if (engineProxy !== proxy || disposed) return;
@@ -3446,6 +3459,8 @@ export function createRemoteManager(opts: RemoteManagerOptions): RemoteManager {
       disconnectPersistError = await disconnectToLocalInternal();
     }
 
+    const dial = savedHostDial(trimmed);
+    const relay = store.getHostRelay(trimmed);
     if (engineStart?.hostId === trimmed) engineStart.stop.abort();
     nextPairing(trimmed);
     hostForgets.set(trimmed, forgetsOf(trimmed) + 1);
@@ -3456,6 +3471,10 @@ export function createRemoteManager(opts: RemoteManagerOptions): RemoteManager {
       return failResponse('E_INTERNAL', `Failed to persist host removal: ${errorMessage(err)}`);
     }
     remoteDialer.forget(trimmed);
+    // Not awaited: the host can be away. It then keeps its row for this device until the next pairing replaces it.
+    if (dial !== null) {
+      void unpairFromRemoteHost({ ...dial, via: routeVia(relay), timeoutMs: pairTimeoutMs }).catch(() => {});
+    }
     stopMovedTokenRead();
     emitState();
     if (disconnectPersistError !== null) {
@@ -3543,6 +3562,7 @@ export function createRemoteManager(opts: RemoteManagerOptions): RemoteManager {
       connectTimeoutMs: pairTimeoutMs,
       ...(opts.wsOptions !== undefined ? { wsOptions: opts.wsOptions } : {}),
       getDeviceLabels,
+      getDeviceToken: () => store?.getHostToken(savedHost.hostId) ?? null,
       getRoute: () =>
         routeFor(
           savedHost.hostId,

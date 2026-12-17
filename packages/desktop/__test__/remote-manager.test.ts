@@ -4341,6 +4341,75 @@ describe('RemoteManager: request to pair', () => {
   });
 });
 
+describe('RemoteManager: one row per device on the host', () => {
+  it('replaces the row when a Mac pairs again, keeps its running engine, and Forget removes the row on the host', async () => {
+    const bus = createMockMdnsBus();
+    const sidecar = await createMockSidecar({ authToken: 'studio-secret-xyz' });
+    const studio = await createPeerHarness('Mac Studio', bus, {
+      getInferenceTarget: () => ({ url: sidecar.url, authToken: sidecar.authToken }),
+    });
+    const air = await createPeerHarness('MacBook Air', bus);
+    const host = await startHostSharing(studio, 'control');
+    const airHostId = air.manager.getState().host.hostId;
+    const rows = () =>
+      studio.manager
+        .getState()
+        .host.devices.map((device) => ({ id: device.id, scope: device.scope, peer: device.peerHostId }));
+
+    await pairWithCode(studio, air, 'inference');
+    const [before] = rows();
+    expect(before).toMatchObject({ scope: 'inference', peer: airHostId });
+    const connected = await air.manager.handleAction({
+      action: 'connect',
+      payload: { mode: 'remote-engine', hostId: host.hostId },
+    });
+    expect(connected.ok).toBe(true);
+    const engine = air.manager.getRemoteEngineSnapshot()!;
+    const ask = () =>
+      httpRequest(`${engine.localUrl!}/v1/messages`, {
+        method: 'POST',
+        headers: { Authorization: `Bearer ${engine.localToken!}`, 'content-type': 'application/json' },
+        body: JSON.stringify({ model: 'Qwen/Qwen3-32B-4bit', messages: [] }),
+      });
+    expect((await ask()).status).toBe(200);
+
+    await pairWithCode(studio, air, 'control');
+    expect(rows()).toEqual([{ id: expect.not.stringMatching(before!.id), scope: 'control', peer: airHostId }]);
+    // The engine that was up sends the new token from now on.
+    expect((await ask()).status).toBe(200);
+    expect(air.manager.getState().active).toMatchObject({ mode: 'remote-engine', status: 'connected' });
+
+    expect((await air.manager.handleAction({ action: 'forget-host', hostId: host.hostId })).ok).toBe(true);
+    await waitFor(() => rows().length === 0, 3_000, 'the host to drop the row of the forgotten Mac');
+  });
+
+  it('connects Remote control again with the new token when a Mac pairs again', async () => {
+    const bus = createMockMdnsBus();
+    const studio = await createPeerHarness('Mac Studio', bus);
+    const air = await createPeerHarness('MacBook Air', bus);
+    const host = await startHostSharing(studio, 'control');
+    const rows = () => studio.manager.getState().host.devices;
+
+    await pairWithCode(studio, air, 'control');
+    const connected = await air.manager.handleAction({
+      action: 'connect',
+      payload: { mode: 'remote-control', hostId: host.hostId },
+    });
+    expect(connected.ok).toBe(true);
+    const before = rows()[0]!;
+    expect(before.connected).toBe(true);
+
+    await pairWithCode(studio, air, 'control');
+    expect(rows().map((device) => device.id)).toEqual([expect.not.stringMatching(before.id)]);
+    await waitFor(
+      () => rows()[0]?.connected === true && air.manager.getState().active.status === 'connected',
+      5_000,
+      'Remote control with the new token',
+    );
+    expect(air.manager.getState().active.mode).toBe('remote-control');
+  });
+});
+
 describe('RemoteManager: the Name other Macs see', () => {
   it('pairs with the current Name and host id after a rename, and a rename reaches a connected host at once', async () => {
     const bus = createMockMdnsBus();

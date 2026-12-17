@@ -78,6 +78,15 @@ struct HostClient: Sendable {
     http.close()
   }
 
+  /// Ends this device's pairing on the host. One that is away keeps its row for this device until the next pairing.
+  func unpair() async {
+    guard let headers = try? await headers(), let reached = try? await dialer.reach() else { return }
+    let http = HTTPLink(wire: reached.wire, host: reached.route.hostHeader)
+    _ = try? await http.send(
+      HTTPRequest(method: "DELETE", path: "/remote/pair", headers: headers), limit: Self.pingLimit)
+    http.close()
+  }
+
   private static func ping(_ http: HTTPLink, headers: [(String, String)]) async -> Result<HostPing, LinkFailure> {
     let request = HTTPRequest(method: "GET", path: "/remote/ping", headers: headers)
     guard let answer = try? await http.send(request, limit: pingLimit) else {

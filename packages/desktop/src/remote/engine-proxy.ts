@@ -105,6 +105,8 @@ export interface RemoteEngineProxyOptions {
   onStatus?: (update: RemoteEngineProxyStatusUpdate) => void;
   /** Read for every request to a Portato host. */
   getDeviceLabels?: () => DeviceLabels;
+  /** Read for every request to a Portato host: a new pairing ends the token in `target`. */
+  getDeviceToken?: () => string | null;
   /** Read for every connection to a Portato host; without it every connection is direct. */
   getRoute?: () => RemoteRoute | null;
 }
@@ -1354,7 +1356,7 @@ export function createRemoteEngineProxy(opts: RemoteEngineProxyOptions): RemoteE
       const filteredHeaders = filterRequestHeaders(
         params.headers,
         hostHeaderFor(targetHost, targetPort, 443),
-        deviceAuthHeaders(opts.target.deviceToken, opts.getDeviceLabels?.() ?? null),
+        deviceAuthHeaders(opts.getDeviceToken?.() ?? opts.target.deviceToken, opts.getDeviceLabels?.() ?? null),
       );
 
       const upstreamReq = http.request({

@@ -52,7 +52,10 @@ public final class Portato {
 
   public func forget(_ host: SavedHost) {
     if session?.id == host.id { close() }
+    // Made first: it needs the token that the vault drops.
+    let client = vault.client(for: host)
     vault.forget(host.id)
+    Task { await client.unpair() }
     if session == nil, let next = vault.hosts.first { open(next) }
   }
 

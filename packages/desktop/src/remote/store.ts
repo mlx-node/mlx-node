@@ -169,7 +169,10 @@ export interface StoredDeviceRecord {
   tokenHash: string;
   createdAt: number;
   lastSeenAt: number | null;
-  /** What the client says its own host id is. A label for the UI only: never use it to decide access. */
+  /**
+   * What the client says its own host id is. Never use it to give access. A new pairing only ends the older ones that
+   * have the same id.
+   */
   peerHostId: string | null;
 }
 
@@ -295,7 +298,13 @@ export type ApprovePairRequestResult =
 export type DenyPairRequestResult = { ok: true } | { ok: false; status: 404 | 409; error: string };
 
 export type ConsumePairingResult =
-  | { ok: true; device: PairedClientDevice; deviceToken: string }
+  | {
+      ok: true;
+      device: PairedClientDevice;
+      deviceToken: string;
+      /** The older pairings of the same device, which this one ended. Their connections must end too. */
+      replacedDeviceIds: string[];
+    }
   | { ok: false; status: 400 | 401 | 403 | 429; error: string };
 
 export type PrivateFileWriter = (filePath: string, content: string) => Promise<void>;
@@ -1211,16 +1220,22 @@ export class RemoteStore {
       lastSeenAt: null,
       peerHostId: parsePeerHostId(opts.deviceHostId) ?? boundRecord?.peerHostId ?? null,
     };
-    this._config.devices.push(record);
-    this._deviceHashMap.set(id, tokenDigest);
-
+    // One write for both: the new pairing and the end of the older ones are on disk together, or neither is.
+    const isReplaced = (device: StoredDeviceRecord): boolean =>
+      record.peerHostId !== null && device.peerHostId === record.peerHostId;
+    let replacedDeviceIds: string[] = [];
     try {
-      await this._persistConfig();
+      await this._persistConfig(
+        (current) => ({ ...current, devices: [...current.devices.filter((device) => !isReplaced(device)), record] }),
+        () => {
+          const { devices } = this._config;
+          replacedDeviceIds = devices.filter(isReplaced).map((device) => device.id);
+          this._config.devices = [...devices.filter((device) => !isReplaced(device)), record];
+          for (const deviceId of replacedDeviceIds) this._deviceHashMap.delete(deviceId);
+          this._deviceHashMap.set(id, tokenDigest);
+        },
+      );
     } catch (err) {
-      // The client never gets this token, so the device must not stay listed or usable.
-      const index = this._config.devices.indexOf(record);
-      if (index !== -1) this._config.devices.splice(index, 1);
-      this._deviceHashMap.delete(id);
       this._settleCommittingRequest(boundRequestId, 'expired');
       throw err;
     }
@@ -1239,6 +1254,7 @@ export class RemoteStore {
         connected: false,
       },
       deviceToken,
+      replacedDeviceIds,
     };
   }
 
