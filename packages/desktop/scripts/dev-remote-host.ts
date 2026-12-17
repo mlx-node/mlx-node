@@ -406,6 +406,7 @@ async function main(): Promise<void> {
         for (const device of store.listDevices()) {
           say(`device ${device.name}: ${device.scope}${device.mobile === true ? ', mobile' : ''}`);
         }
+        say(`paired devices: ${String(store.listDevices().length)}`);
         break;
       case 'forget':
         void Promise.all(

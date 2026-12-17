@@ -65,6 +65,8 @@ export interface RemoteControlBridgeOptions {
   onReconnected?: () => void;
   /** Read for every connect and reconnect. */
   getDeviceLabels?: () => DeviceLabels;
+  /** Read for every connect and reconnect: a new pairing ends `deviceToken`. */
+  getDeviceToken?: () => string | null;
   /** Read for every connect and reconnect; without it every connection is direct. */
   getRoute?: () => RemoteRoute | null;
 }
@@ -740,7 +742,10 @@ export function createRemoteControlBridge(opts: RemoteControlBridgeOptions): Rem
         path: REMOTE_RPC_PATH,
         tls: false,
         socket: dialed.socket,
-        headers: { Host: hostHeader, ...deviceAuthHeaders(opts.deviceToken, opts.getDeviceLabels?.() ?? null) },
+        headers: {
+          Host: hostHeader,
+          ...deviceAuthHeaders(opts.getDeviceToken?.() ?? opts.deviceToken, opts.getDeviceLabels?.() ?? null),
+        },
         timeoutMs: timeoutMs > 0 ? Math.max(1, timeoutMs - (Date.now() - startedAt)) : 0,
         wsOptions: opts.wsOptions,
       });

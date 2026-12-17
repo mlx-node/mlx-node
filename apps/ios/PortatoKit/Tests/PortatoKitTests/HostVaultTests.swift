@@ -51,6 +51,26 @@ import Testing
     #expect(secrets.read("h9") == nil)
   }
 
+  @Test func aBackupOnAnotherDeviceGetsItsOwnId() {
+    let first = vault()
+    #expect(first.save(host(), secrets: HostSecrets(token: "t", relay: nil)))
+    let otherSecrets = MemorySecretStore()
+    let other = { HostVault(defaults: self.defaults, secrets: otherSecrets) }
+    let restored = other()
+    #expect(restored.hosts.map(\.id) == ["h1"])
+    #expect(HostProof.isHostId(restored.deviceId) && restored.deviceId != first.deviceId)
+    #expect(other().deviceId == restored.deviceId && vault().deviceId == first.deviceId)
+  }
+
+  @Test func anUpdateKeepsTheIdOfAPairedDevice() {
+    let before = vault()
+    #expect(before.save(host(), secrets: HostSecrets(token: "t", relay: nil)))
+    let older = MemorySecretStore()
+    #expect(older.write(HostSecrets(token: "t", relay: nil), for: "h1"))
+    let updated = HostVault(defaults: defaults, secrets: older)
+    #expect(updated.deviceId == before.deviceId && older.deviceId == before.deviceId)
+  }
+
   @Test func theNameOfThisDevice() async {
     let vault = HostVault(defaults: defaults, secrets: secrets, systemName: "iPhone")
     #expect(vault.deviceName == "iPhone")

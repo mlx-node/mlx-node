@@ -42,17 +42,23 @@ public final class HostVault {
     self.secrets = secrets
     self.systemName = systemName
     ownName = defaults.string(forKey: Self.deviceNameKey) ?? ""
-    if let id = defaults.string(forKey: Self.deviceIdKey), HostProof.isHostId(id) {
-      deviceId = id
+    let saved = defaults.data(forKey: Self.hostsKey).flatMap { try? JSONDecoder().decode([SavedHost].self, from: $0) }
+    let known = defaults.string(forKey: Self.deviceIdKey).flatMap { HostProof.isHostId($0) ? $0 : nil }
+    // The Keychain outlives an app that was deleted, and the defaults do not.
+    if known == nil { secrets.removeAll() }
+    if let own = secrets.deviceId {
+      deviceId = own
+    } else if let known, saved?.contains(where: { secrets.read($0.id) != nil }) == true {
+      // An app from before the id was in the Keychain.
+      deviceId = known
     } else {
-      // The Keychain outlives an app that was deleted, and the defaults do not.
-      secrets.removeAll()
+      // Also for defaults that a backup brought from another device: a host keeps one pairing for each id, so a shared
+      // id would end the pairing of that device.
       deviceId = HostProof.randomHex(bytes: 16)
-      defaults.set(deviceId, forKey: Self.deviceIdKey)
     }
-    if let data = defaults.data(forKey: Self.hostsKey) {
-      hosts = (try? JSONDecoder().decode([SavedHost].self, from: data)) ?? []
-    }
+    secrets.write(deviceId: deviceId)
+    defaults.set(deviceId, forKey: Self.deviceIdKey)
+    hosts = saved ?? []
     toldName = deviceName
   }
 

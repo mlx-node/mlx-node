@@ -39,6 +39,7 @@ import {
   requestManagedHost,
   requestOverPqTls,
   requestRemotePairing,
+  unpairFromRemoteHost,
   type InferenceTarget,
   type RemoteGateway,
   type RemotePairRequestTarget,
@@ -3235,6 +3236,203 @@ describe('device labels', () => {
     expect(byId.get(viaRequest.deviceId)).toBe(CLIENT_HOST_ID);
     expect(byId.get(viaBody.deviceId)).toBe(OTHER_HOST_ID);
     expect(byId.get(malformed.deviceId)).toBeNull();
+  });
+});
+
+// ---------------------------------------------------------------------------
+// One row per device: a new pairing replaces the old one, and Forget on the device removes it
+// ---------------------------------------------------------------------------
+
+describe('one pairing per device', () => {
+  const controlRuntime: RpcRuntime = {
+    call: async () => ({ ok: true, status: 200, body: {} }),
+    subscribe: () => () => {},
+    watchLive: () => () => {},
+  };
+
+  async function controlHost() {
+    const disposers: Array<() => void> = [];
+    cleanups.push(() => {
+      for (const dispose of disposers) dispose();
+    });
+    return await createHostFixture({
+      initialMode: 'control',
+      openControlPort: async () => {
+        const channel = new MessageChannel();
+        disposers.push(serveRuntimeOverPort(controlRuntime, bindEventTargetPort(channel.port1)));
+        return bindEventTargetPort(channel.port2);
+      },
+    });
+  }
+
+  type Host = Awaited<ReturnType<typeof controlHost>>;
+
+  const waitFor = async (done: () => boolean, what: string): Promise<void> => {
+    const end = Date.now() + 3_000;
+    while (!done()) {
+      if (Date.now() > end) throw new Error(`Timed out waiting for ${what}`);
+      await new Promise((resolve) => setTimeout(resolve, 10));
+    }
+  };
+
+  const pair = async (host: Host, deviceName: string, deviceHostId?: string) => {
+    const session = host.store.startPairing(pairingStartOptions(host, 'control'));
+    return await pairWithRemoteHost({
+      host: '127.0.0.1',
+      port: host.port,
+      pin: session.pin,
+      deviceName,
+      ...(deviceHostId !== undefined ? { deviceHostId } : {}),
+      scope: 'control',
+      expectedShortCode: host.identity.shortCode,
+    });
+  };
+
+  const target = (host: Host, deviceToken: string) => ({
+    host: '127.0.0.1',
+    port: host.port,
+    certFingerprint256: host.identity.certFingerprint256,
+    deviceToken,
+    labels: { name: 'any', hostId: null },
+  });
+
+  const openControl = async (host: Host, deviceToken: string) => {
+    const { ws } = await connectWebSocket({
+      host: '127.0.0.1',
+      port: host.port,
+      path: '/remote/rpc',
+      tls: createPqTlsClientOptions({
+        host: '127.0.0.1',
+        port: host.port,
+        expectedFingerprint256: host.identity.certFingerprint256,
+      }),
+      headers: { Authorization: `Bearer ${deviceToken}` },
+      verifyTlsSocket(sock) {
+        const check = verifyPqSocket(sock, host.identity.certFingerprint256);
+        if (!check.ok) throw new Error(check.reason);
+      },
+      wsOptions: NO_KEEPALIVE,
+    });
+    const closed = new Promise<void>((resolve) => ws.once('close', () => resolve()));
+    cleanups.push(() => ws.terminate());
+    // In an object: an async function that returns the promise itself would wait for the close.
+    return { closed };
+  };
+
+  const ids = (host: Host) =>
+    host.store
+      .listDevices()
+      .map((device) => device.id)
+      .sort();
+
+  it('ends the older pairings of a device that pairs again, and their connections, and no other device', async () => {
+    const host = await controlHost();
+    const first = await pair(host, 'LYN', CLIENT_HOST_ID);
+    const other = await pair(host, 'MacBook Pro', OTHER_HOST_ID);
+    const noId = await pair(host, 'iMac');
+    const noIdAgain = await pair(host, 'iMac');
+    const { closed } = await openControl(host, first.deviceToken);
+    await waitFor(() => host.gateway.getConnectedDeviceIds().has(first.deviceId), 'the control session');
+
+    const again = await pair(host, 'LYN', CLIENT_HOST_ID);
+    await closed;
+    expect(host.gateway.getConnectedDeviceIds().size).toBe(0);
+    expect(ids(host)).toEqual([other.deviceId, noId.deviceId, noIdAgain.deviceId, again.deviceId].sort());
+    await expect(pingRemoteHost(target(host, first.deviceToken))).rejects.toMatchObject({ statusCode: 401 });
+    expect((await pingRemoteHost(target(host, again.deviceToken))).ok).toBe(true);
+    expect((await pingRemoteHost(target(host, other.deviceToken))).ok).toBe(true);
+
+    const reopened = await openRemoteStore({ dir: join(host.dir, 'store'), secretBox: createXorSecretBox() });
+    expect(ids({ ...host, store: reopened })).toEqual(ids(host));
+  });
+
+  it('saves the new pairing and the end of the older one in one write, also when two pairings overlap', async () => {
+    const dir = await makeTempDir('portato-pair-again-');
+    let failWrites = false;
+    let configWrites = 0;
+    const store = await openRemoteStore({
+      dir,
+      secretBox: createPlainSecretBox(),
+      writePrivateFile: async (path, content) => {
+        if (failWrites && path.endsWith('config.json')) throw new Error('simulated ENOSPC');
+        if (path.endsWith('config.json')) configWrites += 1;
+        await atomicWritePrivateFile(path, content);
+      },
+    });
+    const identity = await loadOrCreateHostIdentity(dir, 'Studio');
+    const consume = () => {
+      const session = store.startPairing({
+        scope: 'control',
+        hostId: identity.hostId,
+        hostName: 'Studio',
+        addresses: ['127.0.0.1'],
+        port: 8443,
+        certFingerprint256: identity.certFingerprint256,
+        shortCode: identity.shortCode,
+      });
+      return store.consumePairingPin({
+        pinProof: computePairingPinProof(session.pin, identity.hostId, identity.certFingerprint256),
+        hostId: identity.hostId,
+        certFingerprint256: identity.certFingerprint256,
+        deviceName: 'LYN',
+        deviceHostId: CLIENT_HOST_ID,
+        requestedScope: 'control',
+        maxAllowedScope: 'control',
+      });
+    };
+    const first = await consume();
+    if (!first.ok) throw new Error('the first pairing failed');
+    expect(first.replacedDeviceIds).toEqual([]);
+
+    failWrites = true;
+    await expect(consume()).rejects.toThrow(/ENOSPC/);
+    expect(store.listDevices().map((device) => device.id)).toEqual([first.device.id]);
+    expect(store.authenticateDevice(first.deviceToken)?.id).toBe(first.device.id);
+
+    failWrites = false;
+    configWrites = 0;
+    const again = await consume();
+    if (!again.ok) throw new Error('the second pairing failed');
+    expect(again.replacedDeviceIds).toEqual([first.device.id]);
+    expect(store.listDevices().map((device) => device.id)).toEqual([again.device.id]);
+    expect(configWrites).toBe(1);
+
+    const [early, late] = await Promise.all([consume(), consume()]);
+    if (!early.ok || !late.ok) throw new Error('an overlapping pairing failed');
+    for (const open of [store, await openRemoteStore({ dir, secretBox: createPlainSecretBox() })]) {
+      expect(open.listDevices().map((device) => device.id)).toEqual([late.device.id]);
+      expect(open.authenticateDevice(late.deviceToken)?.id).toBe(late.device.id);
+      for (const old of [first, again, early]) expect(open.authenticateDevice(old.deviceToken)).toBeNull();
+    }
+  });
+
+  it('lets a device end its own pairing, and only with its own token', async () => {
+    const host = await controlHost();
+    const mine = await pair(host, 'LYN', CLIENT_HOST_ID);
+    const other = await pair(host, 'MacBook Pro', OTHER_HOST_ID);
+    const { closed } = await openControl(host, mine.deviceToken);
+    await waitFor(() => host.gateway.getConnectedDeviceIds().has(mine.deviceId), 'the control session');
+
+    const unpair = (headers: Record<string, string>) =>
+      requestOverPqTls({
+        host: '127.0.0.1',
+        port: host.port,
+        method: 'DELETE',
+        path: '/remote/pair',
+        headers,
+        expectedFingerprint256: host.identity.certFingerprint256,
+      });
+    expect((await unpair({})).statusCode).toBe(401);
+    expect((await unpair({ authorization: 'Bearer not-a-token' })).statusCode).toBe(401);
+    expect(ids(host)).toEqual([mine.deviceId, other.deviceId].sort());
+
+    await unpairFromRemoteHost(target(host, mine.deviceToken));
+    await closed;
+    expect(ids(host)).toEqual([other.deviceId]);
+    await expect(pingRemoteHost(target(host, mine.deviceToken))).rejects.toMatchObject({ statusCode: 401 });
+    expect((await pingRemoteHost(target(host, other.deviceToken))).ok).toBe(true);
+    // Done already: a second Forget has nothing left to end.
+    await unpairFromRemoteHost(target(host, mine.deviceToken));
   });
 });
 

@@ -16,6 +16,15 @@ protocol SecretStore: Sendable {
   func removeAll()
 }
 
+extension SecretStore {
+  /// No host has this id: a host id is 32 hex digits.
+  private var ownId: String { "device-id" }
+
+  /// The id of this device, kept here because a backup never brings these items to another device.
+  var deviceId: String? { read(ownId)?.token }
+  func write(deviceId: String) { _ = write(HostSecrets(token: deviceId, relay: nil), for: ownId) }
+}
+
 /// Generic passwords that stay on this device.
 struct KeychainStore: SecretStore {
   private static let service = "si.portato.paired-host"
