@@ -109,6 +109,11 @@ pub fn sanitize_text(text: &str) -> String {
 
 impl Model {
     pub fn load(path: &Path, options: Options) -> Result<Self> {
+        // The calling thread runs every forward of this model. Under MLX's
+        // default, NAX GPUs run f32 GEMMs of more than a few rows in TF32 and
+        // smaller ones in true f32, so an f32 score would depend on the
+        // prefill chunk size and on the length of the last chunk.
+        array::set_thread_tf32(Some(false));
         let raw: Value = serde_json::from_str(
             &std::fs::read_to_string(path.join("config.json")).map_err(invalid)?,
         )
