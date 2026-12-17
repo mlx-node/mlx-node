@@ -193,6 +193,7 @@ struct AgentView: View {
           .font(.ui(.subheadline))
           .lineLimit(1...5)
           .focused($isFocused)
+          .emptiesField(with: $text, when: isFocused)
           .padding(.horizontal, 14)
           .padding(.vertical, 11)
           .frame(minHeight: 44)
