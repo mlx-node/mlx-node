@@ -10,6 +10,11 @@ export const FIGURE_MODES: readonly FigureMode[] = ['chat', 'work'];
 export const MODES_ATTRIBUTE = 'data-hero-modes';
 /** On each window, valued with its mode. */
 export const VIEW_ATTRIBUTE = 'data-mode-view';
+/**
+ * On the Work view while it is shown: its command is allowed and the run ends, once. It also lets the app's own CSS
+ * move inside the windows (portato.css stops every animation elsewhere).
+ */
+export const PLAY_ATTRIBUTE = 'data-portato-play';
 /** On each caption, valued with its mode. */
 export const CAPTION_ATTRIBUTE = 'data-mode-caption';
 /** On a window or caption that is not shown: hidden, but it keeps its room, so the figure never changes height. */

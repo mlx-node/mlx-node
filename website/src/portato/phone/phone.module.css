@@ -392,3 +392,106 @@ ol.list {
   background: var(--accent-strong);
   color: var(--background);
 }
+
+/* ---------- the hero's approval (Approve.module.css sets when the finished run comes in) ---------- */
+
+.steps {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.allow {
+  position: relative;
+}
+
+/* The finger. */
+.allow::after {
+  position: absolute;
+  top: 50%;
+  left: 50%;
+  width: 56px;
+  height: 56px;
+  margin: -28px 0 0 -28px;
+  border-radius: 50%;
+  background: color-mix(in oklab, var(--foreground) 30%, transparent);
+  box-shadow: 0 0 0 1.5px color-mix(in oklab, var(--background) 70%, transparent);
+  content: '';
+  opacity: 0;
+}
+
+.receipt {
+  position: absolute;
+  bottom: 14px;
+  left: 50%;
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  border: 1px solid var(--border);
+  border-radius: 18px;
+  padding: 7px 12px;
+  background: var(--surface);
+  color: var(--success);
+  font-size: 13px;
+  font-weight: 500;
+  line-height: 18px;
+  opacity: 0;
+  translate: -50% 0;
+}
+
+[data-portato-play] .allow {
+  animation: press 320ms 2500ms ease-in-out;
+}
+
+[data-portato-play] .allow::after {
+  animation: finger 900ms 1950ms ease-in-out;
+}
+
+[data-portato-play] .receipt {
+  animation: receipt 1500ms 3050ms ease-in-out;
+}
+
+[data-portato-play] .report {
+  animation: rise 420ms 4300ms cubic-bezier(0.22, 1, 0.36, 1) backwards;
+}
+
+@keyframes press {
+  50% {
+    opacity: 0.75;
+    scale: 0.95;
+  }
+}
+
+@keyframes finger {
+  0% {
+    opacity: 0;
+    scale: 1.5;
+  }
+  45%,
+  70% {
+    opacity: 1;
+    scale: 1;
+  }
+  78% {
+    opacity: 1;
+    scale: 0.82;
+  }
+  100% {
+    opacity: 0;
+    scale: 1.1;
+  }
+}
+
+@keyframes receipt {
+  15%,
+  80% {
+    opacity: 1;
+  }
+}
+
+@keyframes rise {
+  from {
+    opacity: 0;
+    transform: translateY(8px);
+  }
+}

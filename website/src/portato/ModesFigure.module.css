@@ -53,6 +53,18 @@
   }
 }
 
+/* With no phone beside it, the window's own "Allow once" is the one pressed (Approve.module.css has the times). */
+[data-portato-play] .alone [data-option='allow-once'] {
+  animation: press 320ms 2500ms ease-in-out;
+}
+
+@keyframes press {
+  50% {
+    opacity: 0.75;
+    scale: 0.95;
+  }
+}
+
 .devices {
   display: flex;
   align-items: center;

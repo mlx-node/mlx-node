@@ -9,6 +9,7 @@ import {
   CAPTION_ATTRIBUTE,
   MODES_ATTRIBUTE,
   OFF_ATTRIBUTE,
+  PLAY_ATTRIBUTE,
   SCENE,
   VIEW_ATTRIBUTE,
   type FigureMode,
@@ -39,6 +40,8 @@ function settle(parts: HTMLElement[], mode: FigureMode): void {
     part.style.zIndex = '';
     const own = part.getAttribute(VIEW_ATTRIBUTE) ?? part.getAttribute(CAPTION_ATTRIBUTE);
     part.toggleAttribute(OFF_ATTRIBUTE, own !== mode);
+    // A hidden window starts its play again the next time it is shown.
+    if (own !== mode) part.removeAttribute(PLAY_ATTRIBUTE);
   }
 }
 
@@ -63,6 +66,13 @@ function show(
     return;
   }
   const incoming = views.filter((view) => view.getAttribute(VIEW_ATTRIBUTE) === to);
+  if (to === 'work') {
+    for (const view of incoming) {
+      // A style pass without the attribute, so that a quick switch back plays from the start too.
+      void view.offsetWidth;
+      view.setAttribute(PLAY_ATTRIBUTE, '');
+    }
+  }
   const captionIn = captions.filter((caption) => caption.getAttribute(CAPTION_ATTRIBUTE) === to);
   const captionOut = captions.filter((caption) => caption.getAttribute(CAPTION_ATTRIBUTE) === from);
   for (const part of [...incoming, ...captionIn]) part.removeAttribute(OFF_ATTRIBUTE);
@@ -84,8 +94,9 @@ function show(
  * switch at its place and scale (on a narrow page, above the phone). It switches the two pictures and their
  * captions. Until the reader uses it, the picture switches by itself every 10 seconds; it holds while the pointer is
  * over the picture or the focus is in it, while the picture is off screen and while the tab is hidden, and each hold
- * ends with a full 10 seconds. With reduced motion it never switches by itself. Without JavaScript the picture shows
- * Chat and no live switch.
+ * ends with a full 10 seconds. The Work picture plays once each time it is shown: the waiting command is allowed on the
+ * phone and the run ends. With reduced motion it never switches by itself and the command keeps waiting. Without
+ * JavaScript the picture shows Chat and no live switch.
  */
 export default function HeroModes() {
   const [mode, setMode] = useState<FigureMode>('chat');
