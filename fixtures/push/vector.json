@@ -1,0 +1,21 @@
+{
+  "key": "AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8",
+  "nonce": "oKGio6Slpqeoqaqr",
+  "hostId": "00112233445566778899aabbccddeeff",
+  "words": {
+    "v": 1,
+    "op": "show",
+    "id": "6f1c2f0e-8a53-4c0e-9d7b-2d8f0f5f2a11",
+    "subject": "0193a1b2-0000-7000-8000-000000000001",
+    "kind": "permission",
+    "mode": "work",
+    "needsPerson": true,
+    "title": "Fix the café menu",
+    "body": "Wants to run a command.",
+    "host": "Studio",
+    "at": 1797480000000
+  },
+  "plainBytes": 1024,
+  "sealed": "oKGio6SlpqeoqaqrnToKD3_6Lp0NFaXpJQmosQeOdTL702BWvjhAtxyZEzG3W3-emhF-CTysYeUwHrSbaikicATgfEsnbGpvlVKpksfJ5wVVxpDCzsDPKbb9rYuvOYaU9fGpV9lFDqqcon2kv6kbmzOev6uu6zZgtbnPBAY7CMC6F6EeX6qsyd0mgSSqf5JT8S_vc1J7xKllJeO9qvWPBdu1nv-tqM-GwKkWEbJqatSaSDR_9mZOAFXw8IgPBonwZ0bNX-RB3xkx53EiFhpuqw-1ws_JfxeuJ1BBlSaGxJpKDfjZzaI3iDCntANGcx4D0QKqS-KGYAw2fiQWZJ_uHegmUr1ampRdUQsYoicP-bffsYLARoN3pUcbTPMYMSpwm5rjCthHNvrCkKQNu2hmggAiXe3FTW4M04-mfvg3_nUrRuODUoBNjbWtlSP1_jPw3lUVN7P4Sym3JPSHW-OmMbZuF9B4P7TqSBrkbWEzgnD2EQh42uEjvFODM-7tzC5xpR0i4IQkbTD9x_PJCuuBGtVitiNYeIRIC42I6z_HPLjxG6VbCs6G6ExBUgOnYWBobpfSqgNZA97vf6hKLZvuoVed91DDZ6Wb3FIEhXSOlszc-rXE_Lb-bMkQIvvp_8ljEzSgVwy9xAHnfZjRdtipdLslMqCtHF9mmFJZGyX8lphRuf0rwmc0wNj_MSxhF_XsEHQ_PZVRxKfPtPszNMW6q622SaIzj1-CuqLFbEoXmJX4x499Xb-jfeNg5rUdvdKyWZBZMYcLPWAe45iXLJeXtucQirq3MNA7BOxteMstJBwBx5qd_XyorG02D3pi5Z3pHFuPOc_dKML7kwzffDBjyKTnekrWXnIkZIEPIm_tjix-V_89atVNqbgrAOsc3ySmXBj6hZC5IhQKwnmxHreqHUNJIQvsuxR-YPx4WA0QzUG_yvlQ2-GwCIaN3YLm572PHbk84r1a3x6rMTydQPqd2yXZ9kGzAy9epRKhUB3TFWIQi4AEmE7fE6noTmEclNUbu1hJ3Ih098-Ga0XyqaXTHu6nzRbu09oH4m5GGzx_FWji5w89uzqsd6olDKoCbo7dfmovgGg_1AOWjWT1yLENifYMG5f9m7m7VwfEijA7_3QQG3I9paHJwU4N5bClKkWLnWpMYxM9saIbm1TWqFyO1UvnswryJ67iUAdSyk2uQNx_VisFDYVDdA0GQ7AOcv1xq0DoMHMpwDtXWJKz9ZtavFogC5blpasr5Ub6X_MZfV1I4PC31-bzMwgwOLhyN2fEX0z_mMB0Cele5dVnO7NHtWszdbQQPzmtP5i0eMxLkGWfFdD_rv3RDoO_4idBF4ZLUQ5-P1R9ovg9PJF_7ITZJYAJmSyBu56X-Os0qwpCRrBXNO2staqNR6mnIVw",
+  "tag": "CqEKjM2Biz3BR48sS0cot-fA7DM8SG_S"
+}

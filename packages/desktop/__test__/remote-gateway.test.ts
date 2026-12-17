@@ -164,6 +164,7 @@ async function createHostFixture(opts?: {
   getRelay?: () => RelayEndpoint | null;
   getEngineState?: () => HostEngineOff;
   callRuntime?: (request: RemoteHostApiRequest, stillAllowed: () => boolean) => Promise<HostControlOutcome>;
+  secretBox?: SecretBox;
 }): Promise<{
   dir: string;
   identity: HostIdentity;
@@ -177,7 +178,7 @@ async function createHostFixture(opts?: {
   const identity = await loadOrCreateHostIdentity(join(dir, 'identity'), opts?.hostName ?? 'Mac Studio Host');
   const store = await openRemoteStore({
     dir: join(dir, 'store'),
-    secretBox: createXorSecretBox(),
+    secretBox: opts?.secretBox ?? createXorSecretBox(),
     now: opts?.now,
     pairingTtlMs: opts?.pairingTtlMs,
     lastSeenDebounceMs: 60_000,
@@ -4309,5 +4310,241 @@ describe('Remote host management for paired devices', () => {
     const certFingerprint256 = `${'AB:'.repeat(31)}CD`;
     await expect(requestManagedHost({ ...target, certFingerprint256, onSend: wrongPin })).rejects.toThrow();
     expect(wrongPin).not.toHaveBeenCalled();
+  });
+});
+
+// ---------------------------------------------------------------------------
+// /remote/push: where a paired phone gets its pushes
+// ---------------------------------------------------------------------------
+
+describe('push registration of a phone', () => {
+  const newBody = () => ({
+    v: 1,
+    address: `p1.${randomBytes(120).toString('base64url')}`,
+    key: randomBytes(32).toString('base64url'),
+    needsPerson: true,
+    finished: false,
+  });
+
+  const registered = (body: ReturnType<typeof newBody>) => {
+    const { v: _v, ...registration } = body;
+    return registration;
+  };
+
+  async function pairPhone(host: HostFixture, scope: RemoteScope = 'control') {
+    const session = host.store.startPairing(pairingStartOptions(host, scope));
+    const paired = await host.store.consumePairingPin({
+      pin: session.pin,
+      hostId: host.identity.hostId,
+      certFingerprint256: host.identity.certFingerprint256,
+      deviceName: 'iPhone',
+      mobile: true,
+      maxAllowedScope: scope,
+    });
+    if (!paired.ok) throw new Error(paired.error);
+    return { deviceId: paired.device.id, deviceToken: paired.deviceToken };
+  }
+
+  async function call(host: HostFixture, token: string | null, method: string, body?: unknown) {
+    const res = await requestOverPqTls({
+      host: '127.0.0.1',
+      port: host.port,
+      method,
+      path: '/remote/push',
+      ...(token !== null ? { headers: { authorization: `Bearer ${token}` } } : {}),
+      ...(body !== undefined ? { body: typeof body === 'string' ? body : JSON.stringify(body) } : {}),
+      expectedFingerprint256: host.identity.certFingerprint256,
+    });
+    const text = res.body.toString('utf8');
+    const { error, ...rest } = JSON.parse(text) as { error?: { type: string } };
+    return { status: res.statusCode, type: error?.type, rest, text, connection: res.headers.connection };
+  }
+
+  async function ping(host: HostFixture, token: string): Promise<unknown> {
+    const res = await requestOverPqTls({
+      host: '127.0.0.1',
+      port: host.port,
+      method: 'GET',
+      path: '/remote/ping',
+      headers: { authorization: `Bearer ${token}` },
+      expectedFingerprint256: host.identity.certFingerprint256,
+    });
+    expect(res.statusCode).toBe(200);
+    return JSON.parse(res.body.toString('utf8'));
+  }
+
+  /** The headers and a part of the body of a PUT; `finish` sends the rest. */
+  async function startPut(host: HostFixture, token: string, body: string) {
+    const { socket } = await openVerifiedPqTlsSocket({
+      host: '127.0.0.1',
+      port: host.port,
+      expectedFingerprint256: host.identity.certFingerprint256,
+    });
+    cleanups.push(() => {
+      socket.destroy();
+    });
+    let answer = '';
+    socket.on('data', (chunk: Buffer) => {
+      answer += chunk.toString('utf8');
+    });
+    socket.on('error', () => {});
+    const seen = vi.spyOn(host.store, 'authenticateDevice');
+    socket.write(
+      `PUT /remote/push HTTP/1.1\r\nHost: x\r\nAuthorization: Bearer ${token}\r\n` +
+        `Content-Length: ${String(body.length)}\r\n\r\n${body.slice(0, 4)}`,
+    );
+    await until(() => seen.mock.calls.length > 0, 'the request headers');
+    seen.mockRestore();
+    return {
+      finish: () => socket.write(body.slice(4)),
+      answer: () => answer,
+    };
+  }
+
+  it('keeps and ends the registration of the phone that asks, and tells it in the ping of a phone only', async () => {
+    const host = await createHostFixture({ initialMode: 'control', hostName: 'Studio' });
+    const phone = await pairPhone(host);
+    const computer = await pairDevice(host, 'control');
+    const answer = {
+      ok: true,
+      hostId: host.identity.hostId,
+      name: 'Studio',
+      scope: 'control',
+      pqGroup: PQ_TLS_GROUP,
+      engineRunning: false,
+      relay: null,
+    };
+    expect(await ping(host, phone.deviceToken)).toEqual({ ...answer, push: false });
+    expect(await ping(host, computer.deviceToken)).toEqual(answer);
+
+    const body = newBody();
+    expect(await call(host, phone.deviceToken, 'PUT', body)).toMatchObject({ status: 200, rest: { ok: true } });
+    expect(host.store.listDevicePushes()).toEqual([{ deviceId: phone.deviceId, ...registered(body) }]);
+    expect(await ping(host, phone.deviceToken)).toEqual({ ...answer, push: true });
+    expect(await ping(host, computer.deviceToken)).toEqual(answer);
+
+    const next = { ...newBody(), needsPerson: false, finished: true };
+    expect((await call(host, phone.deviceToken, 'PUT', next)).status).toBe(200);
+    expect(host.store.listDevicePushes()).toEqual([{ deviceId: phone.deviceId, ...registered(next) }]);
+
+    // A computer has nothing to end, and ends nothing of the phone.
+    expect((await call(host, computer.deviceToken, 'DELETE')).status).toBe(200);
+    expect(host.store.hasDevicePush(phone.deviceId)).toBe(true);
+    for (let round = 0; round < 2; round += 1) {
+      expect(await call(host, phone.deviceToken, 'DELETE')).toMatchObject({ status: 200, rest: { ok: true } });
+      expect(await ping(host, phone.deviceToken)).toEqual({ ...answer, push: false });
+    }
+  });
+
+  it('takes a registration only from a phone with Full control, while this host shares', async () => {
+    const host = await createHostFixture({ initialMode: 'control' });
+    const phone = await pairPhone(host);
+    const engineOnly = await pairPhone(host, 'inference');
+    const computer = await pairDevice(host, 'control');
+    const put = (token: string | null) => call(host, token, 'PUT', newBody());
+
+    for (const token of [null, 'not-a-token']) {
+      // The refused body was never read, so the connection cannot serve another request.
+      expect(await put(token)).toMatchObject({ status: 401, type: 'unauthorized', connection: 'close' });
+      expect(await call(host, token, 'DELETE')).toMatchObject({ status: 401, type: 'unauthorized' });
+    }
+    expect(await put(engineOnly.deviceToken)).toMatchObject({ status: 403, type: 'control_required' });
+    expect(await put(computer.deviceToken)).toMatchObject({ status: 403, type: 'mobile_only', connection: 'close' });
+    host.setMode('off');
+    for (const token of [phone.deviceToken, null]) {
+      expect(await put(token)).toMatchObject({ status: 403, type: 'sharing_disabled', connection: 'close' });
+    }
+    expect(host.store.listDevicePushes()).toEqual([]);
+
+    // Engine only does not limit a phone.
+    host.setMode('inference');
+    expect((await put(phone.deviceToken)).status).toBe(200);
+    expect(await put(computer.deviceToken)).toMatchObject({ status: 403, type: 'control_required' });
+    host.setMode('off');
+    expect((await call(host, phone.deviceToken, 'DELETE')).status).toBe(200);
+    expect(host.store.listDevicePushes()).toEqual([]);
+
+    for (const method of ['GET', 'POST', 'PATCH']) {
+      expect(await call(host, phone.deviceToken, method), method).toMatchObject({
+        status: 405,
+        type: 'method_not_allowed',
+      });
+    }
+    expect((await call(host, phone.deviceToken, 'POST', newBody())).connection).toBe('close');
+  });
+
+  it('takes exactly the fields of a registration, in at most 4 KiB, and repeats none of it in a refusal', async () => {
+    const host = await createHostFixture({ initialMode: 'control' });
+    const { deviceToken } = await pairPhone(host);
+    const good = newBody();
+    const { key: _key, ...short } = good;
+    const bad: unknown[] = [
+      '',
+      'not json',
+      '[]',
+      short,
+      { ...good, extra: 1 },
+      { ...good, v: 2 },
+      { ...good, address: good.address.slice(1) },
+      { ...good, address: `p1.${'A'.repeat(1025)}` },
+      { ...good, key: good.key.slice(1) },
+      { ...good, finished: null },
+    ];
+    for (const body of bad) {
+      const refused = await call(host, deviceToken, 'PUT', body);
+      expect(refused, JSON.stringify(body)).toMatchObject({ status: 400, type: 'invalid_request' });
+      expect(refused.text).not.toContain(good.key);
+      expect(refused.text).not.toContain(good.address.slice(1));
+    }
+    expect(await call(host, deviceToken, 'PUT', JSON.stringify(good) + ' '.repeat(4096))).toMatchObject({
+      status: 413,
+      type: 'payload_too_large',
+      connection: 'close',
+    });
+    expect(host.store.listDevicePushes()).toEqual([]);
+    expect((await call(host, deviceToken, 'PUT', good)).status).toBe(200);
+  });
+
+  it('keeps nothing for a phone removed, or a mode switched off, while its body was on the way', async () => {
+    const host = await createHostFixture({ initialMode: 'control' });
+    const body = JSON.stringify(newBody());
+
+    const revoked = await pairPhone(host);
+    const first = await startPut(host, revoked.deviceToken, body);
+    await host.store.revokeDevice(revoked.deviceId);
+    first.finish();
+    await until(() => first.answer() !== '', 'the refusal');
+    expect(first.answer()).toContain('HTTP/1.1 401');
+
+    const kept = await pairPhone(host);
+    const second = await startPut(host, kept.deviceToken, body);
+    host.setMode('off');
+    second.finish();
+    await until(() => second.answer() !== '', 'the refusal');
+    expect(second.answer()).toContain('HTTP/1.1 403');
+    expect(host.store.listDevicePushes()).toEqual([]);
+  });
+
+  it('gives a body that does not arrive five seconds', async () => {
+    const host = await createHostFixture({ initialMode: 'control' });
+    const { deviceToken } = await pairPhone(host);
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+    const { answer } = await startPut(host, deviceToken, JSON.stringify(newBody()));
+    await vi.advanceTimersByTimeAsync(4_999);
+    expect(answer()).toBe('');
+    await vi.advanceTimersByTimeAsync(1);
+    await until(() => answer() !== '', 'the refusal');
+    expect(answer()).toContain('HTTP/1.1 408');
+    expect(answer().toLowerCase()).toContain('connection: close');
+  });
+
+  it('refuses a registration that it could only keep in plain text', async () => {
+    const host = await createHostFixture({ initialMode: 'control', secretBox: createPlainSecretBox() });
+    const { deviceToken } = await pairPhone(host);
+    const body = newBody();
+    expect(await call(host, deviceToken, 'PUT', body)).toMatchObject({ status: 503, type: 'keychain_unavailable' });
+    await host.store.flush();
+    expect(await readFile(join(host.dir, 'store', 'config.json'), 'utf8')).not.toContain(body.key);
+    expect(await ping(host, deviceToken)).toMatchObject({ push: false });
   });
 });

@@ -29,6 +29,7 @@ import type {
 
 import { parseDeviceKindField } from './device-kind.js';
 import { computePairingPinProof, fingerprintsEqual, normalizeFingerprint } from './pq-tls.js';
+import { parsePushRegistration, type DevicePush, type PushRegistration } from './push.js';
 import { isRelayKey, parseRelayUrl, type RelayEndpoint } from './relay/address.js';
 import { readRemoteTokenLink } from './token-link.js';
 
@@ -174,6 +175,8 @@ export interface StoredDeviceRecord {
    * have the same id.
    */
   peerHostId: string | null;
+  /** Where a phone gets its pushes: a sealed {@link PushRegistration}. In this record, it ends in the same write. */
+  push?: StoredSecretEntry;
 }
 
 /** What a paired client says about itself on an authenticated call; null when it did not say. */
@@ -663,6 +666,7 @@ function parseDeviceRecord(raw: unknown): StoredDeviceRecord | null {
     createdAt: raw.createdAt,
     lastSeenAt: raw.lastSeenAt,
     peerHostId: parsePeerHostId(raw.peerHostId),
+    ...(isStoredSecretEntry(raw.push) ? { push: { encrypted: raw.push.encrypted, data: raw.push.data } } : {}),
   };
 }
 
@@ -917,6 +921,7 @@ export class RemoteStore {
   private _secrets: PersistedRemoteSecrets;
   private readonly _deviceHashMap = new Map<string, Buffer>();
   private readonly _pendingRevocations = new Map<string, StoredDeviceRecord>();
+  private readonly _openedPushes = new WeakMap<StoredSecretEntry, PushRegistration>();
   private _activePairing: ActivePairingInternal | null = null;
 
   private readonly _pairRequests = new Map<string, PairRequestRecord>();
@@ -1717,6 +1722,7 @@ export class RemoteStore {
       createdAt: device.createdAt,
       lastSeenAt: device.lastSeenAt,
       peerHostId: device.peerHostId,
+      ...(this._openPush(device)?.needsPerson === true ? { push: true as const } : {}),
       connected: connectedIds !== undefined ? connectedIds.has(device.id) : false,
     }));
     for (const device of this._pendingRevocations.values()) {
@@ -1749,6 +1755,93 @@ export class RemoteStore {
     await this._persistConfig();
     this._pendingRevocations.delete(deviceId);
     return true;
+  }
+
+  // -------------------------------------------------------------------------
+  // Push Registrations
+  // -------------------------------------------------------------------------
+
+  /** The phones that a push can reach. One whose entry is broken, or cannot be opened now, is not registered. */
+  listDevicePushes(): DevicePush[] {
+    const pushes: DevicePush[] = [];
+    for (const device of this._config.devices) {
+      const registration = this._openPush(device);
+      if (registration !== null) pushes.push({ deviceId: device.id, ...registration });
+    }
+    return pushes;
+  }
+
+  hasDevicePush(deviceId: string): boolean {
+    const device = this._config.devices.find((candidate) => candidate.id === deviceId);
+    return device !== undefined && this._openPush(device) !== null;
+  }
+
+  /** Keeps a phone's registration in place of the one it had; false when the device is gone. */
+  async setDevicePush(deviceId: string, registration: PushRegistration): Promise<boolean> {
+    if (!this.hasOsKeychain()) throw new Error('A push registration cannot be sealed on this computer.');
+    if (!this._config.devices.some((device) => device.id === deviceId)) return false;
+    const push = this._sealSecret(JSON.stringify({ v: 1, ...registration }));
+    let kept = false;
+    await this._persistConfig(
+      (current) => ({
+        ...current,
+        devices: current.devices.map((device) => (device.id === deviceId ? { ...device, push } : device)),
+      }),
+      () => {
+        const device = this._config.devices.find((candidate) => candidate.id === deviceId);
+        if (device === undefined) return;
+        device.push = push;
+        kept = true;
+      },
+    );
+    return kept;
+  }
+
+  /**
+   * Ends a phone's registration; with `address`, only while it still has that one. True when there was one to end. It is
+   * looked up as the write runs, so it also ends a registration whose own write is on its way.
+   */
+  async clearDevicePush(deviceId: string, address?: string): Promise<boolean> {
+    if (!this._config.devices.some((device) => device.id === deviceId)) return false;
+    const ends = (device: StoredDeviceRecord): boolean =>
+      device.id === deviceId &&
+      device.push !== undefined &&
+      (address === undefined || this._openPush(device)?.address === address);
+    let ended = false;
+    await this._persistConfig(
+      (current) => ({
+        ...current,
+        devices: current.devices.map((device) => {
+          if (!ends(device)) return device;
+          const { push: _dropped, ...rest } = device;
+          return rest;
+        }),
+      }),
+      () => {
+        const device = this._config.devices.find(ends);
+        if (device === undefined) return;
+        delete device.push;
+        ended = true;
+      },
+    );
+    return ended;
+  }
+
+  private _openPush(device: StoredDeviceRecord): PushRegistration | null {
+    const { push } = device;
+    if (push === undefined) return null;
+    const opened = this._openedPushes.get(push);
+    if (opened !== undefined) return opened;
+    const text = this._openSecret(push);
+    if (text === null) return null;
+    let registration: PushRegistration | null;
+    try {
+      registration = parsePushRegistration(JSON.parse(text));
+    } catch {
+      return null;
+    }
+    if (registration !== null) this._openedPushes.set(push, registration);
+    return registration;
   }
 
   // -------------------------------------------------------------------------
@@ -1980,7 +2073,7 @@ export class RemoteStore {
     return this._cloudflareRevision;
   }
 
-  /** Cloudflare sign-ins and relay keys are kept only where the OS keychain holds the key. */
+  /** Cloudflare sign-ins, relay keys and push registrations are kept only where the OS keychain holds the key. */
   hasOsKeychain(): boolean {
     return this._secretBox.isAvailable() && this._secretBox.isOsBacked();
   }

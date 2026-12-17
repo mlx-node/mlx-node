@@ -1,11 +1,19 @@
-import { mkdtemp, readFile, rm } from 'node:fs/promises';
+import { randomBytes } from 'node:crypto';
+import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { basename, join } from 'node:path';
 
 import { afterEach, describe, expect, it } from 'vite-plus/test';
 
+import type { PushRegistration } from '../src/remote/push.js';
 import { newRelayKey, type RelayEndpoint } from '../src/remote/relay/address.js';
-import { atomicWritePrivateFile, openRemoteStore, type RemoteStore, type SecretBox } from '../src/remote/store.js';
+import {
+  atomicWritePrivateFile,
+  createPlainSecretBox,
+  openRemoteStore,
+  type RemoteStore,
+  type SecretBox,
+} from '../src/remote/store.js';
 
 const HOST_ID = 'd'.repeat(32);
 const OLD_URL = 'https://portato-relay-a1b2c3d4e5f6a7b8.alice.workers.dev';
@@ -407,5 +415,234 @@ describe('RemoteStore.setHostRelay', () => {
     await renaming;
 
     await expectRelay(disk, kept);
+  });
+});
+
+describe('RemoteStore push registrations', () => {
+  const PHONE_HOST_ID = 'e'.repeat(32);
+
+  const newRegistration = (): PushRegistration => ({
+    address: `p1.${randomBytes(120).toString('base64url')}`,
+    key: randomBytes(32).toString('base64url'),
+    needsPerson: true,
+    finished: false,
+  });
+
+  async function pairPhone(store: RemoteStore, deviceHostId = PHONE_HOST_ID): Promise<string> {
+    const certFingerprint256 = 'AB'.repeat(32);
+    const session = store.startPairing({
+      scope: 'control',
+      hostId: HOST_ID,
+      hostName: 'Studio',
+      addresses: ['127.0.0.1'],
+      port: 8443,
+      certFingerprint256,
+      shortCode: 'ABCD-1234',
+    });
+    const paired = await store.consumePairingPin({
+      pin: session.pin,
+      hostId: HOST_ID,
+      certFingerprint256,
+      deviceName: 'iPhone',
+      deviceHostId,
+      mobile: true,
+      maxAllowedScope: 'control',
+    });
+    if (!paired.ok) throw new Error(paired.error);
+    return paired.device.id;
+  }
+
+  /** Every file of the store as text, with each sealed text in it opened too. */
+  async function onDisk(disk: Disk): Promise<{ plain: string; opened: string }> {
+    const texts = await Promise.all(
+      ['config.json', 'secrets.json'].map((file) => readFile(join(disk.dir, file), 'utf8')),
+    );
+    const opened: string[] = [];
+    const open = (value: unknown): void => {
+      if (typeof value !== 'object' || value === null) return;
+      const { encrypted, data } = value as { encrypted?: unknown; data?: unknown };
+      if (encrypted === true && typeof data === 'string') {
+        opened.push(reversingSecretBox().decrypt(Buffer.from(data, 'base64')));
+      } else {
+        for (const entry of Object.values(value)) open(entry);
+      }
+    };
+    for (const text of texts) open(JSON.parse(text));
+    return { plain: texts.join('\n'), opened: opened.join('\n') };
+  }
+
+  it('keeps a registration sealed in one write, over a restart, and shows no more than that there is one', async () => {
+    const disk = await openDisk();
+    const phone = await pairPhone(disk.store);
+    const other = await pairPhone(disk.store, 'f'.repeat(32));
+    const registration = newRegistration();
+    expect(disk.store.listDevicePushes()).toEqual([]);
+    expect(disk.store.listDevices().every((device) => !('push' in device))).toBe(true);
+
+    disk.take();
+    expect(await disk.store.setDevicePush(phone, registration)).toBe(true);
+    expect(disk.take()).toEqual(['config.json']);
+    expect(await disk.store.setDevicePush('no such device', registration)).toBe(false);
+    expect(disk.take()).toEqual([]);
+
+    const { plain, opened } = await onDisk(disk);
+    for (const secret of [registration.address, registration.key]) {
+      expect(plain).not.toContain(secret);
+      expect(plain).not.toContain(Buffer.from(secret).toString('base64'));
+      expect(opened).toContain(secret);
+    }
+    for (const store of [disk.store, await disk.reopen()]) {
+      expect(store.listDevicePushes()).toEqual([{ deviceId: phone, ...registration }]);
+      expect([store.hasDevicePush(phone), store.hasDevicePush(other)]).toEqual([true, false]);
+      const rows = store.listDevices();
+      expect(rows.map((device) => device.push)).toEqual([true, undefined]);
+      expect(JSON.stringify(rows)).not.toContain(registration.key);
+      expect(JSON.stringify(rows)).not.toContain(registration.address);
+    }
+
+    const next = { ...newRegistration(), needsPerson: false, finished: true };
+    expect(await disk.store.setDevicePush(phone, next)).toBe(true);
+    expect((await disk.reopen()).listDevicePushes()).toEqual([{ deviceId: phone, ...next }]);
+    expect((await onDisk(disk)).opened).not.toContain(registration.key);
+    await disk.store.setDevicePush(phone, { ...registration, needsPerson: false, finished: true });
+    expect(disk.store.hasDevicePush(phone)).toBe(true);
+    expect(disk.store.listDevices().some((device) => 'push' in device)).toBe(false);
+  });
+
+  it('deletes the registration in the write that ends the device: revoked, or paired again', async () => {
+    for (const way of ['revoke', 'pair again'] as const) {
+      const disk = await openDisk();
+      const phone = await pairPhone(disk.store);
+      const registration = newRegistration();
+      await disk.store.setDevicePush(phone, registration);
+      disk.take();
+      if (way === 'revoke') await disk.store.revokeDevice(phone);
+      else await pairPhone(disk.store);
+      expect([way, disk.take()]).toEqual([way, ['config.json']]);
+      expect([way, (await onDisk(disk)).opened.includes(registration.key)]).toEqual([way, false]);
+      for (const store of [disk.store, await disk.reopen()]) {
+        expect([way, store.listDevicePushes()]).toEqual([way, []]);
+        expect([way, store.listDevices().filter((device) => 'push' in device)]).toEqual([way, []]);
+      }
+    }
+  });
+
+  it('never pushes to a device whose revocation waits to be written', async () => {
+    const disk = await openDisk();
+    const phone = await pairPhone(disk.store);
+    await disk.store.setDevicePush(phone, newRegistration());
+    disk.failNext('config.json');
+    await expect(disk.store.revokeDevice(phone)).rejects.toThrow(WRITE_FAILED);
+    expect(disk.store.listDevices().map((device) => [device.id, 'push' in device])).toEqual([[phone, false]]);
+    expect(disk.store.listDevicePushes()).toEqual([]);
+    expect(disk.store.hasDevicePush(phone)).toBe(false);
+    expect(await disk.store.setDevicePush(phone, newRegistration())).toBe(false);
+  });
+
+  it('keeps nothing for a device revoked while its registration is written', async () => {
+    const disk = await openDisk();
+    const phone = await pairPhone(disk.store);
+    const held = disk.holdNext('config.json');
+    const keeping = disk.store.setDevicePush(phone, newRegistration());
+    await held.reached;
+    const revoking = disk.store.revokeDevice(phone);
+    held.release();
+    expect(await keeping).toBe(false);
+    await revoking;
+    expect(disk.store.listDevicePushes()).toEqual([]);
+    expect((await disk.reopen()).listDevices()).toEqual([]);
+  });
+
+  it('ends a registration, also one still on its way to disk, and with an address only that one', async () => {
+    const disk = await openDisk();
+    const phone = await pairPhone(disk.store);
+    const first = newRegistration();
+    const second = newRegistration();
+    await disk.store.setDevicePush(phone, first);
+    await disk.store.setDevicePush(phone, second);
+    expect(await disk.store.clearDevicePush(phone, first.address)).toBe(false);
+    expect(disk.store.listDevicePushes()).toEqual([{ deviceId: phone, ...second }]);
+    expect(await disk.store.clearDevicePush(phone, second.address)).toBe(true);
+    expect(disk.store.listDevicePushes()).toEqual([]);
+
+    const [kept, ended] = await Promise.all([
+      disk.store.setDevicePush(phone, first),
+      disk.store.clearDevicePush(phone),
+    ]);
+    expect([kept, ended]).toEqual([true, true]);
+    expect(await disk.store.clearDevicePush(phone)).toBe(false);
+    expect(await disk.store.clearDevicePush('no such device')).toBe(false);
+    const reopened = await disk.reopen();
+    expect(reopened.listDevicePushes()).toEqual([]);
+    expect(reopened.listDevices().map((device) => device.id)).toEqual([phone]);
+    expect((await onDisk(disk)).opened).not.toContain(first.key);
+  });
+
+  it('leaves the registration as it is when a write fails', async () => {
+    const disk = await openDisk();
+    const phone = await pairPhone(disk.store);
+    const first = newRegistration();
+    await disk.store.setDevicePush(phone, first);
+    disk.failNext('config.json');
+    await expect(disk.store.setDevicePush(phone, newRegistration())).rejects.toThrow(WRITE_FAILED);
+    disk.failNext('config.json');
+    await expect(disk.store.clearDevicePush(phone)).rejects.toThrow(WRITE_FAILED);
+    for (const store of [disk.store, await disk.reopen()]) {
+      expect(store.listDevicePushes()).toEqual([{ deviceId: phone, ...first }]);
+    }
+  });
+
+  it('drops an entry it does not know or cannot open, and keeps the pairing', async () => {
+    const disk = await openDisk();
+    const phone = await pairPhone(disk.store);
+    await disk.store.setDevicePush(phone, newRegistration());
+    const path = join(disk.dir, 'config.json');
+    const good = JSON.parse(await readFile(path, 'utf8')) as { devices: Array<Record<string, unknown>> };
+    const seal = (text: string) => ({
+      encrypted: true,
+      data: reversingSecretBox().encrypt(text).toString('base64'),
+    });
+    const registration = newRegistration();
+    const entries: unknown[] = [
+      null,
+      'text',
+      { encrypted: 'yes', data: 'x' },
+      { encrypted: true, data: '' },
+      { encrypted: true, data: 'not what the box wrote' },
+      seal('not json'),
+      seal(JSON.stringify({ v: 2, ...registration })),
+      seal(JSON.stringify({ v: 1, ...registration, key: 'short' })),
+      undefined,
+    ];
+    for (const push of entries) {
+      await writeFile(path, JSON.stringify({ ...good, devices: [{ ...good.devices[0], push }] }));
+      const store = await disk.reopen();
+      expect(store.listDevicePushes(), JSON.stringify(push)).toEqual([]);
+      expect(store.listDevices().map((device) => [device.id, 'push' in device])).toEqual([[phone, false]]);
+      expect(await store.setDevicePush(phone, registration)).toBe(true);
+      expect(store.listDevicePushes()).toEqual([{ deviceId: phone, ...registration }]);
+    }
+  });
+
+  it('takes no registration where the box has a key that is no secret, as on Linux without a keyring', async () => {
+    const disk = await openDisk();
+    const phone = await pairPhone(disk.store);
+    const open = await openRemoteStore({
+      dir: disk.dir,
+      secretBox: { ...reversingSecretBox(), isOsBacked: () => false },
+    });
+    await expect(open.setDevicePush(phone, newRegistration())).rejects.toThrow('cannot be sealed');
+    expect(open.listDevicePushes()).toEqual([]);
+  });
+
+  it('takes no registration where nothing can be sealed, and reads none then', async () => {
+    const disk = await openDisk();
+    const phone = await pairPhone(disk.store);
+    await disk.store.setDevicePush(phone, newRegistration());
+    const locked = await openRemoteStore({ dir: disk.dir, secretBox: createPlainSecretBox() });
+    expect(locked.listDevicePushes()).toEqual([]);
+    const registration = newRegistration();
+    await expect(locked.setDevicePush(phone, registration)).rejects.toThrow('cannot be sealed');
+    expect(await readFile(join(disk.dir, 'config.json'), 'utf8')).not.toContain(registration.address);
   });
 });

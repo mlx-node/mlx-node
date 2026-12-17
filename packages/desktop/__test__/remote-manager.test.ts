@@ -1,3 +1,4 @@
+import { createDecipheriv, randomBytes } from 'node:crypto';
 import { mkdir, mkdtemp, readFile, rename, rm, writeFile } from 'node:fs/promises';
 import http from 'node:http';
 import https from 'node:https';
@@ -11,6 +12,7 @@ import type {
   CloudflareAddressResponse,
   IncomingPairRequest,
   LiveEvent,
+  Notice,
   OutgoingPairRequest,
   PairingSessionInfo,
   HostSharingMode,
@@ -55,7 +57,13 @@ import {
   type MdnsMessageHandler,
   type MdnsSocket,
 } from '../src/remote/mdns.js';
-import { createPqTlsServerOptions, loadOrCreateHostIdentity, PQ_TLS_GROUP } from '../src/remote/pq-tls.js';
+import {
+  computePairingPinProof,
+  createPqTlsServerOptions,
+  loadOrCreateHostIdentity,
+  PQ_TLS_GROUP,
+} from '../src/remote/pq-tls.js';
+import { PUSH_ENDPOINT } from '../src/remote/push.js';
 import { newRelayKey, type RelayEndpoint } from '../src/remote/relay/address.js';
 import { connectRelaySocket, RelayConnectError, type RelaySocketConnector } from '../src/remote/relay/connect.js';
 import { connectDirectTcp } from '../src/remote/relay/dialer.js';
@@ -7623,5 +7631,171 @@ describe('RemoteManager: a paired device manages the engine and models of its ho
 
     expect((await again.manager.handleAction({ action: 'connect', payload: { mode: 'local' } })).ok).toBe(true);
     expect('engineOff' in again.manager.getState().active).toBe(false);
+  });
+});
+
+describe('RemoteManager: pushes to a paired phone', () => {
+  const NOTICE: Notice = {
+    id: '6f1c2f0e-8a53-4c0e-9d7b-2d8f0f5f2a11',
+    subject: '0193a1b2-0000-7000-8000-000000000001',
+    kind: 'permission',
+    needsPerson: true,
+    mode: 'work',
+    title: 'Fix the menu',
+    body: 'Wants to run a command.',
+    at: 1_797_480_000_000,
+    tookMs: null,
+    fromPeer: false,
+  };
+
+  interface Phone {
+    id: string;
+    registration: { address: string; key: string; needsPerson: boolean; finished: boolean };
+    call: (method: 'PUT' | 'DELETE') => Promise<number>;
+  }
+
+  async function pairPhone(studio: TestPeerHarness): Promise<Phone> {
+    const started = await studio.manager.handleAction({ action: 'start-pairing', payload: { scope: 'control' } });
+    const { pin } = (started as { ok: true; body: PairingSessionInfo }).body;
+    const { boundPort, hostId, certFingerprint256 } = studio.manager.getState().host;
+    const request = async (method: string, path: string, body?: unknown, token?: string) => {
+      const res = await requestOverPqTls({
+        host: '127.0.0.1',
+        port: boundPort!,
+        method,
+        path,
+        ...(token !== undefined ? { headers: { authorization: `Bearer ${token}` } } : {}),
+        ...(body !== undefined ? { body: JSON.stringify(body) } : {}),
+        expectedFingerprint256: certFingerprint256,
+      });
+      return { status: res.statusCode, body: JSON.parse(res.body.toString('utf8')) as Record<string, unknown> };
+    };
+    const paired = await request('POST', '/remote/pair', {
+      pinProof: computePairingPinProof(pin, hostId, certFingerprint256),
+      deviceName: 'iPhone',
+      deviceKind: 'mobile',
+      scope: 'control',
+    });
+    expect(paired.status).toBe(200);
+    const registration = {
+      address: `p1.${randomBytes(120).toString('base64url')}`,
+      key: randomBytes(32).toString('base64url'),
+      needsPerson: true,
+      finished: false,
+    };
+    return {
+      id: paired.body.deviceId as string,
+      registration,
+      call: async (method) =>
+        (
+          await request(
+            method,
+            '/remote/push',
+            method === 'PUT' ? { v: 1, ...registration } : undefined,
+            paired.body.deviceToken as string,
+          )
+        ).status,
+    };
+  }
+
+  /** The studio with a fake push service; with the `status` null it never answers. */
+  async function pushingStudio() {
+    const service = {
+      status: 200,
+      calls: [] as Array<{ url: string; body: Record<string, unknown> }>,
+    };
+    const studio = await createPeerHarness('Mac Studio', createMockMdnsBus(), {
+      pushFetch: (async (url: string, init: RequestInit) => {
+        const body = JSON.parse(init.body as string) as Record<string, unknown>;
+        service.calls.push({ url, body });
+        return new Response('{}', { status: service.status });
+      }) as typeof fetch,
+    });
+    const { push } = studio.manager;
+    expect(push.targets()).toEqual([]);
+    await startHostSharing(studio, 'control', false);
+    return { studio, service, push, phone: await pairPhone(studio) };
+  }
+
+  const pushOf = (state: RemoteState | undefined) => state?.host.devices.map((device) => device.push);
+
+  it('tells the window when a registration comes and goes, and never the address or the key', async () => {
+    const { studio, push, phone } = await pushingStudio();
+    expect(pushOf(studio.manager.getState())).toEqual([undefined]);
+
+    studio.states.length = 0;
+    expect(await phone.call('PUT')).toBe(200);
+    expect(pushOf(studio.states.at(-1))).toEqual([true]);
+    expect(isRemoteState(studio.states.at(-1))).toBe(true);
+    expect(push.targets()).toEqual([{ deviceId: phone.id, needsPerson: true, finished: false }]);
+
+    studio.states.length = 0;
+    expect(await phone.call('DELETE')).toBe(200);
+    expect(pushOf(studio.states.at(-1))).toEqual([undefined]);
+    expect(push.targets()).toEqual([]);
+
+    expect(await phone.call('PUT')).toBe(200);
+    const revoked = await studio.manager.handleAction({ action: 'revoke-device', deviceId: phone.id });
+    expect(revoked.ok).toBe(true);
+    expect(push.targets()).toEqual([]);
+    const everything = JSON.stringify([studio.states, studio.manager.getState()]);
+    expect(everything).not.toContain(phone.registration.address);
+    expect(everything).not.toContain(phone.registration.key);
+  });
+
+  it("seals a push with this host's id and current Name, and ends a registration the service calls gone", async () => {
+    const { studio, service, push, phone } = await pushingStudio();
+    await renameHost(studio, 'Studio 2');
+    await phone.call('PUT');
+    push.send(phone.id, NOTICE);
+    await waitFor(() => service.calls.length === 1, 3_000, 'the push');
+    expect(service.calls[0]!.url).toBe(PUSH_ENDPOINT);
+    expect(service.calls[0]!.body.address).toBe(phone.registration.address);
+    const sealed = Buffer.from(service.calls[0]!.body.sealed as string, 'base64url');
+    const opener = createDecipheriv(
+      'aes-256-gcm',
+      Buffer.from(phone.registration.key, 'base64url'),
+      sealed.subarray(0, 12),
+    );
+    opener.setAAD(Buffer.from(`portato-push-1:${studio.manager.getState().host.hostId}`));
+    opener.setAuthTag(sealed.subarray(-16));
+    const words = opener.update(sealed.subarray(12, -16), undefined, 'utf8') + opener.final('utf8');
+    expect(JSON.parse(words)).toMatchObject({ id: NOTICE.id, title: NOTICE.title, host: 'Studio 2' });
+
+    service.status = 410;
+    studio.states.length = 0;
+    push.withdraw(phone.id, NOTICE);
+    await waitFor(() => push.targets().length === 0, 3_000, 'the end of the registration');
+    expect(service.calls).toHaveLength(2);
+    expect(pushOf(studio.states.at(-1))).toEqual([undefined]);
+    expect(studio.manager.getState().host.devices.map((device) => device.id)).toEqual([phone.id]);
+  });
+
+  it('reaches a phone while this host shares its engine only, and not while it shares nothing', async () => {
+    const { studio, service, push, phone } = await pushingStudio();
+    await phone.call('PUT');
+    const setMode = async (mode: HostSharingMode): Promise<void> => {
+      expect((await studio.manager.handleAction({ action: 'update-host', payload: { mode } })).ok).toBe(true);
+    };
+    await setMode('inference');
+    expect(push.targets()).toHaveLength(1);
+    await setMode('off');
+    expect(push.targets()).toEqual([]);
+    push.send(phone.id, NOTICE);
+    await setMode('control');
+    expect(push.targets()).toHaveLength(1);
+    expect(service.calls).toEqual([]);
+  });
+
+  it('takes a request back before the manager ends, and sends nothing after it', async () => {
+    const { studio, service, push, phone } = await pushingStudio();
+    await phone.call('PUT');
+    push.send(phone.id, NOTICE);
+    push.withdraw(phone.id, NOTICE);
+    await studio.manager.dispose();
+    expect(service.calls.map(({ body }) => body.op)).toEqual(['show', 'clear']);
+    expect(push.targets()).toEqual([]);
+    push.send(phone.id, { ...NOTICE, id: 'another' });
+    expect(service.calls).toHaveLength(2);
   });
 });

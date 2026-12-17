@@ -10,6 +10,16 @@ import { describe, expect, it } from 'vite-plus/test';
 import * as rpcProtocol from '../../dashboard/src/rpc/protocol.js';
 import { DASHBOARD_PORT_MESSAGE } from '../../dashboard/src/rpc/protocol.js';
 import {
+  NOTIFICATIONS_GET_MESSAGE as UI_NOTIFICATIONS_GET_MESSAGE,
+  NOTIFICATIONS_MESSAGE as UI_NOTIFICATIONS_MESSAGE,
+  NOTIFICATIONS_SET_MESSAGE as UI_NOTIFICATIONS_SET_MESSAGE,
+} from '../../dashboard/ui/src/lib/notification-settings.js';
+import {
+  OPEN_TARGET_MESSAGE as UI_OPEN_TARGET_MESSAGE,
+  OPEN_TARGET_READY_MESSAGE as UI_OPEN_TARGET_READY_MESSAGE,
+  OPEN_TARGET_TAKEN_MESSAGE as UI_OPEN_TARGET_TAKEN_MESSAGE,
+} from '../../dashboard/ui/src/lib/open-target.js';
+import {
   WEB_SIGNIN_FIELD_MESSAGE as UI_WEB_SIGNIN_FIELD_MESSAGE,
   WEB_SIGNIN_MESSAGE as UI_WEB_SIGNIN_MESSAGE,
 } from '../../dashboard/ui/src/lib/peek-types.js';
@@ -40,6 +50,7 @@ import {
   AGENT_TAB_READY_MESSAGE as UI_AGENT_TAB_READY_MESSAGE,
 } from '../../dashboard/ui/src/lib/web-view.js';
 import { createPreviewStore, PREVIEW_PARTITION, type Preview } from '../src/main/preview.js';
+import { DEFAULT_SETTINGS, type NotificationSettings } from '../src/main/settings.js';
 import {
   AGENT_TAB_ACTION_CHANNEL,
   AGENT_TAB_ACTION_MESSAGE,
@@ -63,6 +74,9 @@ import {
   CONTROL_PANEL_CLOSE_ANSWER_CHANNEL,
   CONTROL_PANEL_CLOSE_QUERY_CHANNEL,
   CONTROL_PANEL_FOLDER_CHANNEL,
+  CONTROL_PANEL_NOTIFICATIONS_CHANNEL,
+  CONTROL_PANEL_NOTIFICATIONS_GET_CHANNEL,
+  CONTROL_PANEL_NOTIFICATIONS_SET_CHANNEL,
   CONTROL_PANEL_PICK_FOLDER_CHANNEL,
   CONTROL_PANEL_PORT_CHANNEL,
   CONTROL_PANEL_PREVIEW_CHANNEL,
@@ -74,6 +88,16 @@ import {
   CONTROL_PANEL_STATUS_ICON_SET_CHANNEL,
   CONTROL_PANEL_URL,
   DEV_PARTITION,
+  NOTIFICATIONS_GET_MESSAGE,
+  NOTIFICATIONS_MESSAGE,
+  NOTIFICATIONS_SET_MESSAGE,
+  OPEN_TARGET_CHANNEL,
+  OPEN_TARGET_MESSAGE,
+  OPEN_TARGET_READY_CHANNEL,
+  OPEN_TARGET_READY_MESSAGE,
+  OPEN_TARGET_TAKEN_CHANNEL,
+  OPEN_TARGET_TAKEN_MESSAGE,
+  type OpenTarget,
   PREVIEW_MESSAGE,
   PREVIEW_OPEN_MESSAGE,
   PREVIEW_REQUEST_MESSAGE,
@@ -94,10 +118,13 @@ import {
   createBrowserAnswer,
   createCloseQuery,
   createFolderPicker,
+  createNotificationsGet,
+  createNotificationsSet,
   createPreviewAnswer,
   createPreviewOpener,
   createStatusIconGet,
   createStatusIconSet,
+  createTargetLink,
   devCertificateVerdict,
   FOLDER_DIALOG_OPTIONS,
   isLoopbackHost,
@@ -128,6 +155,7 @@ import {
   WEB_SIGNIN_MESSAGE,
 } from '../src/onepassword/peek-protocol.js';
 import { HELPER_ORIGIN_MAX } from '../src/onepassword/protocol.js';
+import { fakeElectron, loadPreload } from './frame-preload-load.js';
 
 const PREVIEW_ID = '0f8fad5b-d9cb-469f-a165-70867728950e';
 const OTHER_ID = '6ba7b810-9dad-41d1-80b4-00c04fd430c8';
@@ -845,6 +873,130 @@ describe('the status icon handlers', () => {
   });
 });
 
+/** Every way a page can get the notification settings wrong; MAIN and the preload both refuse each one. */
+const BAD_NOTIFICATIONS: unknown[] = [
+  null,
+  undefined,
+  'all',
+  {},
+  { needs: true, finished: true },
+  { needs: 1, finished: true, sound: 'all' },
+  { needs: true, finished: 'yes', sound: 'all' },
+  { needs: true, finished: true, sound: 'loud' },
+  { needs: true, finished: true, sound: 'all', volume: 1 },
+];
+
+describe('the notification settings handlers', () => {
+  function setup() {
+    const sent: unknown[][] = [];
+    const contents = { send: (...args: unknown[]) => sent.push(args) };
+    let settings = DEFAULT_SETTINGS.notifications;
+    const deps = {
+      contents: () => contents,
+      get: () => settings,
+      set: (next: NotificationSettings) => {
+        settings = next;
+      },
+    };
+    return {
+      sent,
+      contents,
+      current: () => settings,
+      get: createNotificationsGet<typeof contents>(deps),
+      set: createNotificationsSet<typeof contents>(deps),
+    };
+  }
+
+  it('reads and updates the settings for our window and replies with the resulting ones', () => {
+    const t = setup();
+    const next = { needs: false, finished: true, sound: 'off' };
+    t.get({ sender: t.contents }, 'req-1');
+    t.set({ sender: t.contents }, 'req-2', next);
+    expect(t.sent).toEqual([
+      [CONTROL_PANEL_NOTIFICATIONS_CHANNEL, 'req-1', DEFAULT_SETTINGS.notifications],
+      [CONTROL_PANEL_NOTIFICATIONS_CHANNEL, 'req-2', next],
+    ]);
+    expect(t.current()).toEqual(next);
+  });
+
+  it('ignores another sender, a bad request id and settings of another shape', () => {
+    const t = setup();
+    const next = { needs: false, finished: false, sound: 'off' };
+    const stranger = { send: (...args: unknown[]) => t.sent.push(args) };
+    t.get({ sender: stranger }, 'x');
+    t.set({ sender: stranger }, 'x', next);
+    t.get({ sender: t.contents }, '');
+    t.set({ sender: t.contents }, 42, next);
+    for (const value of BAD_NOTIFICATIONS) t.set({ sender: t.contents }, 'req-bad', value);
+    expect(t.sent).toEqual([]);
+    expect(t.current()).toBe(DEFAULT_SETTINGS.notifications);
+  });
+});
+
+describe('the target of a clicked notification', () => {
+  const TARGET: OpenTarget = { kind: 'conversation', id: 'conv-1', mode: 'work' };
+
+  function setup() {
+    const sent: unknown[][] = [];
+    const page = { send: (...args: unknown[]) => sent.push(args) };
+    let current: typeof page | null = page;
+    return {
+      sent,
+      page,
+      link: createTargetLink<typeof page>({ contents: () => current }),
+      noWindow: () => {
+        current = null;
+      },
+      window: () => {
+        current = page;
+      },
+    };
+  }
+
+  it('goes to the page at once, and not again once the page took it', () => {
+    const t = setup();
+    t.link.open(TARGET);
+    t.link.onTaken({ sender: t.page });
+    t.link.onReady({ sender: t.page });
+    expect(t.sent).toEqual([[OPEN_TARGET_CHANNEL, TARGET]]);
+  });
+
+  it('waits for a page that does not listen yet, and only the last one goes there', () => {
+    const t = setup();
+    t.noWindow();
+    t.link.open({ kind: 'images' });
+    t.link.open(TARGET);
+    t.window();
+    t.link.onReady({ sender: t.page });
+    expect(t.sent).toEqual([[OPEN_TARGET_CHANNEL, TARGET]]);
+  });
+
+  it('belongs to our window and to this computer', () => {
+    const t = setup();
+    const stranger = { send: (...args: unknown[]) => t.sent.push(args) };
+    t.link.open(TARGET);
+    t.sent.length = 0;
+    t.link.onTaken({ sender: stranger });
+    t.link.onReady({ sender: stranger });
+    expect(t.sent).toEqual([]);
+    t.link.onReady({ sender: t.page });
+    expect(t.sent).toHaveLength(1);
+    t.link.drop();
+    t.link.onReady({ sender: t.page });
+    expect(t.sent).toHaveLength(1);
+  });
+
+  it('survives a window that goes away in the middle', () => {
+    const page = {
+      send: () => {
+        throw new Error('Object has been destroyed');
+      },
+    };
+    const link = createTargetLink<typeof page>({ contents: () => page });
+    expect(() => link.open(TARGET)).not.toThrow();
+  });
+});
+
 describe('classifyNavigation', () => {
   it('allows the SPA to route within itself', () => {
     for (const url of [CONTROL_PANEL_URL, 'app://mlx/models', 'app://mlx/models/abc-123?tab=metrics']) {
@@ -1102,6 +1254,111 @@ describe('the preload contract', () => {
     expect(UI_STATUS_ICON_MESSAGE).toBe(STATUS_ICON_MESSAGE);
   });
 
+  it('hard-codes the notification settings and open target channels and page messages', () => {
+    for (const [name, value] of Object.entries({
+      CONTROL_PANEL_NOTIFICATIONS_GET_CHANNEL,
+      CONTROL_PANEL_NOTIFICATIONS_SET_CHANNEL,
+      CONTROL_PANEL_NOTIFICATIONS_CHANNEL,
+      NOTIFICATIONS_GET_MESSAGE,
+      NOTIFICATIONS_SET_MESSAGE,
+      NOTIFICATIONS_MESSAGE,
+      OPEN_TARGET_CHANNEL,
+      OPEN_TARGET_MESSAGE,
+      OPEN_TARGET_READY_CHANNEL,
+      OPEN_TARGET_READY_MESSAGE,
+      OPEN_TARGET_TAKEN_CHANNEL,
+      OPEN_TARGET_TAKEN_MESSAGE,
+    })) {
+      expect(source).toContain(`const ${name} = '${value}';`);
+    }
+    expect(UI_NOTIFICATIONS_GET_MESSAGE).toBe(NOTIFICATIONS_GET_MESSAGE);
+    expect(UI_NOTIFICATIONS_SET_MESSAGE).toBe(NOTIFICATIONS_SET_MESSAGE);
+    expect(UI_NOTIFICATIONS_MESSAGE).toBe(NOTIFICATIONS_MESSAGE);
+    expect(UI_OPEN_TARGET_MESSAGE).toBe(OPEN_TARGET_MESSAGE);
+    expect(UI_OPEN_TARGET_READY_MESSAGE).toBe(OPEN_TARGET_READY_MESSAGE);
+    expect(UI_OPEN_TARGET_TAKEN_MESSAGE).toBe(OPEN_TARGET_TAKEN_MESSAGE);
+  });
+
+  describe('the preload, run', () => {
+    const GOOD: NotificationSettings = { needs: false, finished: true, sound: 'all' };
+
+    function run() {
+      const { electron, sent, listeners } = fakeElectron();
+      const posted: unknown[] = [];
+      let onMessage: (event: unknown) => void = () => undefined;
+      const window = {
+        addEventListener: (_type: string, listener: (event: unknown) => void) => {
+          onMessage = listener;
+        },
+        postMessage: (message: unknown) => posted.push(message),
+      };
+      loadPreload('index', {
+        electron,
+        window,
+        document: { readyState: 'complete', addEventListener: () => undefined },
+      });
+      sent.length = 0;
+      return {
+        sent,
+        posted,
+        fromPage: (data: unknown) => onMessage({ source: window, data }),
+        fromMain: (channel: string, ...args: unknown[]) => listeners.get(channel)?.({}, ...args),
+      };
+    }
+
+    it('passes the notification settings both ways, and only with every field right', () => {
+      const t = run();
+      t.fromPage({ type: NOTIFICATIONS_GET_MESSAGE, requestId: 'a' });
+      t.fromPage({ type: NOTIFICATIONS_SET_MESSAGE, requestId: 'b', settings: GOOD });
+      expect(t.sent).toEqual([
+        { channel: CONTROL_PANEL_NOTIFICATIONS_GET_CHANNEL, args: ['a'] },
+        { channel: CONTROL_PANEL_NOTIFICATIONS_SET_CHANNEL, args: ['b', GOOD] },
+      ]);
+      t.fromMain(CONTROL_PANEL_NOTIFICATIONS_CHANNEL, 'b', GOOD);
+      expect(t.posted).toEqual([{ type: NOTIFICATIONS_MESSAGE, requestId: 'b', settings: GOOD }]);
+      for (const settings of BAD_NOTIFICATIONS) {
+        t.fromPage({ type: NOTIFICATIONS_SET_MESSAGE, requestId: 'c', settings });
+        t.fromMain(CONTROL_PANEL_NOTIFICATIONS_CHANNEL, 'c', settings);
+      }
+      t.fromPage({ type: NOTIFICATIONS_SET_MESSAGE, requestId: '', settings: GOOD });
+      t.fromMain(CONTROL_PANEL_NOTIFICATIONS_CHANNEL, '', GOOD);
+      expect(t.sent).toHaveLength(2);
+      expect(t.posted).toHaveLength(1);
+    });
+
+    it('posts each open target with exactly its keys, and tells MAIN that the page listens and that it took one', () => {
+      const t = run();
+      const targets: OpenTarget[] = [
+        { kind: 'conversation', id: 'conv-1', mode: 'chat' },
+        { kind: 'conversation', id: 'x'.repeat(200), mode: 'work' },
+        { kind: 'images' },
+        { kind: 'models' },
+      ];
+      for (const target of targets) t.fromMain(OPEN_TARGET_CHANNEL, target);
+      expect(t.posted).toEqual(targets.map((target) => ({ type: OPEN_TARGET_MESSAGE, target })));
+      for (const target of [
+        null,
+        'images',
+        { kind: 'settings' },
+        { kind: 'images', id: 'x' },
+        { kind: 'conversation', id: 'conv-1' },
+        { kind: 'conversation', id: '', mode: 'chat' },
+        { kind: 'conversation', id: 'x'.repeat(201), mode: 'chat' },
+        { kind: 'conversation', id: 'conv-1', mode: 'plan' },
+        { kind: 'conversation', id: 'conv-1', mode: 'chat', url: 'https://example.com' },
+      ]) {
+        t.fromMain(OPEN_TARGET_CHANNEL, target);
+      }
+      expect(t.posted).toHaveLength(targets.length);
+      t.fromPage({ type: OPEN_TARGET_READY_MESSAGE, target: 'x' });
+      t.fromPage({ type: OPEN_TARGET_TAKEN_MESSAGE, target: 'x' });
+      expect(t.sent).toEqual([
+        { channel: OPEN_TARGET_READY_CHANNEL, args: [] },
+        { channel: OPEN_TARGET_TAKEN_CHANNEL, args: [] },
+      ]);
+    });
+  });
+
   it('hard-codes the close-query channels and replies with the focused Peek tab id or null without closing early', () => {
     expect(source).toContain(`const CONTROL_PANEL_CLOSE_QUERY_CHANNEL = '${CONTROL_PANEL_CLOSE_QUERY_CHANNEL}';`);
     expect(source).toContain(`const CONTROL_PANEL_CLOSE_ANSWER_CHANNEL = '${CONTROL_PANEL_CLOSE_ANSWER_CHANNEL}';`);
@@ -1124,7 +1381,7 @@ describe('the preload contract', () => {
    * judges whether it is alive. The preload forwards only the pinned page
    * requests below, and none carries that power.
    */
-  it('forwards only the port, folder, browser, two preview, four agent tab, two status icon and close-query answer messages to MAIN', () => {
+  it('forwards only the port, folder, browser, two preview, four agent tab, two status icon, two notification settings, two open target and close-query answer messages to MAIN', () => {
     const sends: string[] = [];
     let at = source.indexOf('ipcRenderer.send(');
     while (at >= 0) {
@@ -1146,6 +1403,10 @@ describe('the preload contract', () => {
       'AGENT_TAB_FOCUS_CHANNEL',
       'CONTROL_PANEL_STATUS_ICON_GET_CHANNEL',
       'CONTROL_PANEL_STATUS_ICON_SET_CHANNEL',
+      'CONTROL_PANEL_NOTIFICATIONS_GET_CHANNEL',
+      'CONTROL_PANEL_NOTIFICATIONS_SET_CHANNEL',
+      'OPEN_TARGET_READY_CHANNEL',
+      'OPEN_TARGET_TAKEN_CHANNEL',
       'CONTROL_PANEL_CLOSE_ANSWER_CHANNEL',
     ]);
   });

@@ -3,16 +3,21 @@
  * can pair and work without a real Portato. Dev only.
  *
  *   vp run dev:remote-host [--port <n>] [--scope control|inference] [--auto-approve] [--pin] [--relay] [--relay-only]
- *                          [--name <text>] [--home <dir>] [--fresh]
+ *                          [--push] [--push-simulator <udid or booted>] [--push-service <url>] [--name <text>]
+ *                          [--home <dir>] [--fresh]
  *
  * `--auto-approve` approves each pair request and prints `PIN 123456  VERIFICATION ABCD-1234`. `--pin` opens pairing at
  * the start and prints the same line and the whole pairing code. `--relay` runs a fake relay on 127.0.0.1 (port + 1)
  * and gives it to paired devices. `--relay-only` also takes away the direct way: no Bonjour, and the gateway listens on
- * a free loopback port that no device is told. The home keeps the host's identity, paired devices and conversations, so
- * a restarted host is the same host; `--fresh` makes a new one.
+ * a free loopback port that no device is told. `--push` runs a fake push service on 127.0.0.1 (port + 2), sends it each
+ * notice for each phone that registered, and prints what Apple would see; `--push-simulator` also hands each push to the
+ * iPhone app in that Simulator, without the collapse id, which simctl cannot carry. `--push-service` sends to a real push
+ * service instead, for a real iPhone. The home keeps the host's identity, paired devices and conversations, so a
+ * restarted host is the same host; `--fresh` makes a new one.
  *
  * Type while it runs: `y` or `n` (a pair request), `pin`, `control`, `inference` or `off` (what the host shares),
- * `forget` (every paired device), `drop` (every relay connection).
+ * `forget` (every paired device), `drop` (every relay connection), `push` (the registrations), `push gone` (the next
+ * push is refused for good).
  *
  * HOME is a folder of the dev home, so nothing here reads or writes `~/.mlx-node` or `~/.mlx-agent`. Secrets are plain
  * files there, never the Keychain. The scripted agent knows the prompt words that
@@ -20,6 +25,7 @@
  * played too: `MLX_DEV_IMAGES` picks its start (`packages/dashboard/scripts/dev/fake-images.ts`).
  */
 
+import { execFile } from 'node:child_process';
 import { randomBytes, randomUUID } from 'node:crypto';
 import { createSocket } from 'node:dgram';
 import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
@@ -27,6 +33,10 @@ import { mkdir, rename } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { basename, join, resolve } from 'node:path';
 import { createInterface } from 'node:readline';
+
+import type { NoticeEvent } from '@mlx-node/dashboard';
+
+import type { FakePush } from '../__test__/fixtures/push-service.js';
 
 const HEARTBEAT_MS = 2_000;
 const ENGINE_START_MS = 2_000;
@@ -42,6 +52,9 @@ interface Args {
   pin: boolean;
   relay: boolean;
   relayOnly: boolean;
+  push: boolean;
+  simulator: string | null;
+  pushUrl: string | null;
   name: string;
   home: string;
   fresh: boolean;
@@ -55,6 +68,9 @@ function parseArgs(argv: readonly string[]): Args {
     pin: false,
     relay: false,
     relayOnly: false,
+    push: false,
+    simulator: null,
+    pushUrl: null,
     name: 'Dev host',
     home: join(tmpdir(), 'portato-dev-host'),
     fresh: false,
@@ -70,7 +86,7 @@ function parseArgs(argv: readonly string[]): Args {
     switch (arg) {
       case '--port': {
         const port = Number(value());
-        if (!Number.isInteger(port) || port < 1 || port > 65_534) throw new Error('--port is not a port');
+        if (!Number.isInteger(port) || port < 1 || port > 65_533) throw new Error('--port is not a port');
         args.port = port;
         break;
       }
@@ -92,6 +108,16 @@ function parseArgs(argv: readonly string[]): Args {
       case '--relay-only':
         args.relay = true;
         args.relayOnly = true;
+        break;
+      case '--push':
+        args.push = true;
+        break;
+      case '--push-simulator':
+        args.push = true;
+        args.simulator = value();
+        break;
+      case '--push-service':
+        args.pushUrl = value();
         break;
       case '--name':
         args.name = value();
@@ -151,8 +177,19 @@ function multicastError(address: string): Promise<string | null> {
   });
 }
 
+/** Shows a push in the iPhone app of a Simulator; its answer is null, or why not. */
+function pushToSimulator(device: string, payload: unknown): Promise<string | null> {
+  return new Promise((done) => {
+    const child = execFile('xcrun', ['simctl', 'push', device, 'ai.mlxnode.ios', '-'], (error) => {
+      done(error === null ? null : error.message.trim());
+    });
+    child.stdin?.on('error', () => {});
+    child.stdin?.end(JSON.stringify(payload));
+  });
+}
+
 /** The dashboard's dev runtime, as `packages/dashboard/scripts/dev-dashboard.ts` sets it up, without its page. */
-async function startFixtureRuntime(home: string) {
+async function startFixtureRuntime(home: string, noticeControl: (event: NoticeEvent) => void) {
   const fixture = await import('../../dashboard/scripts/dev-fixture.js');
   const { harnessChatOptions, harnessTempRoot } = await import('../../dashboard/scripts/dev/harness-plugin.js');
   const { HARNESS_LOAD_MS, startHarnessEngine } = await import('../../dashboard/__test__/helpers/fake-engine.js');
@@ -207,6 +244,7 @@ async function startFixtureRuntime(home: string) {
     systemOneHistoryPath: join(home, 'desktop', 'systemone-history.json'),
     whatsNew: { path: join(home, 'desktop', 'whats-new.json'), earlierData: false },
     imagesDir: join(home, 'images'),
+    noticeControl,
     exportDir: join(home, 'Downloads'),
     moveToTrash: async (path) => {
       const into = join(home, '.dev-trash', randomUUID());
@@ -245,6 +283,7 @@ async function main(): Promise<void> {
   openHome(args);
 
   const { withFakeImages } = await import('../../dashboard/scripts/dev/fake-images.js');
+  const { defaultUnavailableRemoteState } = await import('../../dashboard/src/remote/feed.js');
   const { createRemoteScopedRuntime } = await import('../../dashboard/src/remote/scope.js');
   const { serveRuntimeOverPort } = await import('../../dashboard/src/rpc/host.js');
   const { createRemoteGateway } = await import('../src/remote/gateway.js');
@@ -252,15 +291,19 @@ async function main(): Promise<void> {
   const { createPairedRpcPorts } = await import('../src/remote/manager.js');
   const { listLocalLanAddresses, MdnsAdvertiser } = await import('../src/remote/mdns.js');
   const { loadOrCreateHostIdentity, normalizeFingerprint } = await import('../src/remote/pq-tls.js');
+  const { createPushSender } = await import('../src/remote/push.js');
   const { createRelayHostConnector } = await import('../src/remote/relay/host-connector.js');
   const { createPlainSecretBox, openRemoteStore } = await import('../src/remote/store.js');
 
   const say = (line: string): void => void process.stdout.write(`${line}\n`);
-  const fixture = await startFixtureRuntime(join(args.home, 'fixture'));
+  let onNotice = (_event: NoticeEvent): void => {};
+  const fixture = await startFixtureRuntime(join(args.home, 'fixture'), (event) => onNotice(event));
   const { runtime } = fixture;
   const played = withFakeImages({ ...runtime, call: (call, signal) => runtime.callPeer(call, signal) });
   const identity = await loadOrCreateHostIdentity(join(args.home, 'remote'), args.name);
-  const store = await openRemoteStore({ dir: join(args.home, 'remote'), secretBox: createPlainSecretBox() });
+  // It says that it has a keychain: without one, the store keeps no push registration.
+  const secretBox = { ...createPlainSecretBox(), isAvailable: () => true, isOsBacked: () => true };
+  const store = await openRemoteStore({ dir: join(args.home, 'remote'), secretBox });
 
   let mode: Scope | 'off' = args.scope;
   const keys = args.relay ? relayKeys(args.home) : null;
@@ -342,6 +385,55 @@ async function main(): Promise<void> {
         });
   connector?.start();
 
+  const showPush = async ({ op, urgent, title, body, payload }: FakePush): Promise<void> => {
+    say(`push ${op}${urgent ? ', urgent' : ''}: ${title}, "${body}"`);
+    const failure = args.simulator === null ? null : await pushToSimulator(args.simulator, payload);
+    if (failure !== null) say(`push: the Simulator did not take it: ${failure}`);
+  };
+  const pushService = args.push
+    ? await (
+        await import('../__test__/fixtures/push-service.js')
+      ).startFakePushService(args.port + 2, (push) => void showPush(push))
+    : null;
+  const pushUrl = args.pushUrl ?? pushService?.url ?? null;
+  const sender =
+    pushUrl === null
+      ? null
+      : createPushSender({
+          listDevicePushes: () => store.listDevicePushes(),
+          clearDevicePush: (deviceId, address) => store.clearDevicePush(deviceId, address),
+          isSharing: () => mode !== 'off',
+          hostId: () => identity.hostId,
+          hostName: () => args.name,
+          fetch,
+          delay: (fn, ms) => {
+            const timer = setTimeout(fn, ms);
+            return () => clearTimeout(timer);
+          },
+          report: (line) => say(`push: ${line}`),
+          endpoint: `${pushUrl}/push/send`,
+        });
+  if (sender !== null) {
+    let onPhones: readonly string[] = [];
+    onNotice = (event) => {
+      if (event.op === 'viewers') {
+        onPhones = event.viewers.peer;
+      } else if (event.op === 'withdraw') {
+        for (const { deviceId } of sender.targets()) sender.withdraw(deviceId, event);
+      } else if (!onPhones.includes(event.notice.subject)) {
+        for (const { deviceId, needsPerson, finished } of sender.targets()) {
+          if (event.notice.needsPerson ? needsPerson : finished) sender.send(deviceId, event.notice);
+        }
+      }
+    };
+    // No MAIN tells the runtime about its phones here, and without one it denies an open request after a minute.
+    const state = defaultUnavailableRemoteState();
+    setInterval(() => {
+      const devices = store.listDevices().map((device) => ({ ...device, lastSeenAt: null }));
+      runtime.setRemoteState({ ...state, host: { ...state.host, mode, devices } });
+    }, 500).unref();
+  }
+
   const showCodes = (pin: string): void => say(`PIN ${pin}  VERIFICATION ${identity.shortCode}`);
   const openPin = (): void => {
     if (mode === 'off') return say('the host shares nothing');
@@ -372,6 +464,7 @@ async function main(): Promise<void> {
 
   say(`dev host "${args.name}" shares ${mode} on port ${port}${relay === null ? '' : `, relay ${relay.url}`}`);
   say(`home ${args.home}`);
+  if (pushUrl !== null) say(`push service ${pushUrl}`);
   say(`pid ${process.pid}, stop with Ctrl-C or kill`);
   say(`host id ${identity.hostId}`);
   if (multicastFailure !== null) {
@@ -423,10 +516,23 @@ async function main(): Promise<void> {
         fakeRelay?.dropAll();
         say('dropped the relay connections');
         break;
+      case 'push': {
+        const registered = store.listDevicePushes();
+        for (const { deviceId, needsPerson, finished } of registered) {
+          const name = store.listDevices().find((device) => device.id === deviceId)?.name ?? deviceId;
+          say(`push to ${name}: needs you ${needsPerson ? 'on' : 'off'}, finished ${finished ? 'on' : 'off'}`);
+        }
+        say(`phones with pushes: ${String(registered.length)}`);
+        break;
+      }
+      case 'push gone':
+        pushService?.goneNext();
+        say(pushService === null ? 'no push service runs; start with --push' : 'the next push is refused for good');
+        break;
       case '':
         break;
       default:
-        say('y, n, pin, control, inference, off, devices, forget, drop');
+        say('y, n, pin, control, inference, off, devices, forget, drop, push, push gone');
     }
   });
 
@@ -436,6 +542,8 @@ async function main(): Promise<void> {
     stopping = true;
     commands.close();
     connector?.stop();
+    await sender?.dispose();
+    await pushService?.close();
     await mdns?.stop().catch(() => {});
     await gateway.stop();
     await fakeRelay?.close();

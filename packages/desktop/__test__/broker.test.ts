@@ -1127,6 +1127,51 @@ describe('the reveal message', () => {
   });
 });
 
+describe('notice messages', () => {
+  const ID = '0f8fad5b-d9cb-469f-a165-70867728950e';
+  const WITHDRAW = { op: 'withdraw', subject: 'conv-1', id: ID };
+
+  it('go to the router as they are', () => {
+    const h = harness();
+    const events: unknown[] = [];
+    h.deps.notice = (event) => events.push(event);
+    createControlPanelBroker(h.deps).attach(renderer());
+    h.spawns[0].say({ type: 'mlx-notice', event: WITHDRAW });
+    h.spawns[0].say({ type: 'mlx-notice', event: { op: 'viewers', viewers: { local: ['conv-1'], peer: [] } } });
+    expect(events).toEqual([WITHDRAW, { op: 'viewers', viewers: { local: ['conv-1'], peer: [] } }]);
+    expect(h.events.filter((e) => e.type === 'notice-message-ignored')).toEqual([]);
+  });
+
+  it('of another shape, or with no router, are dropped and reported', () => {
+    const h = harness();
+    const events: unknown[] = [];
+    h.deps.notice = (event) => events.push(event);
+    createControlPanelBroker(h.deps).attach(renderer());
+    h.spawns[0].say({ type: 'mlx-notice', event: { ...WITHDRAW, body: 'x' } });
+    h.deps.notice = undefined;
+    h.spawns[0].say({ type: 'mlx-notice', event: WITHDRAW });
+    expect(events).toEqual([]);
+    expect(h.events.filter((e) => e.type === 'notice-message-ignored')).toHaveLength(2);
+  });
+
+  it('end with the Control Panel, also when it ends with the app', async () => {
+    const h = harness();
+    let gone = 0;
+    h.deps.noticesGone = () => {
+      gone += 1;
+    };
+    const broker = createControlPanelBroker(h.deps);
+    broker.attach(renderer());
+    h.spawns[0].exit(1);
+    expect(gone).toBe(1);
+    broker.attach(renderer());
+    const done = broker.dispose();
+    h.spawns[1].exit(0);
+    await done;
+    expect(gone).toBe(2);
+  });
+});
+
 describe('Gmail sign-in messages', () => {
   const AUTH = 'https://accounts.google.com/o/oauth2/v2/auth?client_id=x&state=s';
 

@@ -32,7 +32,9 @@ import {
   clipboard,
   dialog,
   Menu,
+  net,
   Notification,
+  powerMonitor,
   powerSaveBlocker,
   safeStorage,
   screen,
@@ -67,6 +69,7 @@ import { electronBrokerDeps } from './control-panel-child.js';
 import { createDockPolicyController, type DockPolicyController } from './dock-policy.js';
 import { createLaunchVisibility } from './launch-visibility.js';
 import { fileMenuTemplate, viewMenuTemplate } from './menu-policy.js';
+import { createNoticeRouter, type NoticeRouter, type SystemNotice } from './notices.js';
 import { electronOnePasswordSpawn } from './onepassword-child.js';
 import { createOnePasswordHost, type OnePasswordHost } from './onepassword-host.js';
 import { createSwitchProbe, runLaunchctl } from './onepassword-switch.js';
@@ -160,6 +163,7 @@ let hostPowerSaveBlockerId: number | null = null;
 let panelLedger: PanelLedger | null = null;
 let updates: DesktopUpdater | null = null;
 let updateNotice: UpdateNotice | null = null;
+let notices: NoticeRouter | null = null;
 /** Held so a shown notification is not collected with its click handler. */
 let shownNotification: Notification | null = null;
 /** Same, for "{device} wants to pair"; separate so one notice never drops the other's handler. */
@@ -523,6 +527,8 @@ function wire(): void {
       beginShutdown: () => {
         // Set before closing windows so their close handler allows a real exit.
         quitting = true;
+        // Before the remote manager ends: a phone must not keep a request that ends with the app.
+        notices?.dispose();
         // Before the settings flush: a Cloudflare turn off that goes on meanwhile must not send its delete.
         remoteManager?.beginQuit();
         updates?.stop();
@@ -1002,6 +1008,8 @@ async function bootstrap(): Promise<void> {
     tokenLinks: () =>
       remoteManager?.getState().savedHosts.flatMap((host) => (host.tokenLink === null ? [] : [host.tokenLink])) ?? [],
     peek: (request) => peekSignin.call(request),
+    notice: (event) => notices?.event(event),
+    noticesGone: () => notices?.childGone(),
     record: (row) => ledger.record(row),
   });
 
@@ -1013,6 +1021,7 @@ async function bootstrap(): Promise<void> {
       if (!quitting) controlPanel?.show();
     },
     cloudflareClientId: cloudflareClientId(),
+    pushFetch: (input, init) => net.fetch(input instanceof URL ? input.href : input, init),
     onePassword: (request, cancel) => onePasswordHost.call(request, cancel),
     getInferenceTarget: () => {
       const snap = supervisor?.snapshot();
@@ -1094,6 +1103,15 @@ async function bootstrap(): Promise<void> {
       get: () => settings.showStatusIcon,
       set: setShowStatusIcon,
     },
+    notifications: {
+      get: () => settings.notifications,
+      set: (notifications) => {
+        if (quitting) return;
+        settings = { ...settings, notifications };
+        scheduleSave();
+      },
+    },
+    onWindowChange: () => notices?.windowChanged(),
     onBounds: (bounds: WindowBounds) => {
       settings = { ...settings, controlPanelWindow: bounds };
       scheduleSave();
@@ -1107,6 +1125,34 @@ async function bootstrap(): Promise<void> {
     onAgentTabEvent: (event) => broker?.sendBrowserEvent(event),
   });
   launchVisibility.ready(controlPanel);
+
+  notices = createNoticeRouter({
+    settings: () => settings.notifications,
+    ownApp: () => controlPanel?.showsOwnApp() === true,
+    windowFocused: () => {
+      const window = controlPanel?.current() ?? null;
+      return window !== null && window.isVisible() && window.isFocused();
+    },
+    windowPage: () => {
+      const url = controlPanel?.current()?.webContents.getURL() ?? '';
+      return URL.canParse(url) ? new URL(url).pathname : null;
+    },
+    running: () => broker?.running() === true,
+    idleSeconds: () => powerMonitor.getSystemIdleTime(),
+    notify: showSystemNotice,
+    show: () => controlPanel?.show(),
+    open: (target) => controlPanel?.open(target),
+    push: remoteManager.push,
+    now: () => Date.now(),
+    delay: (fn, ms) => {
+      const timer = setTimeout(fn, ms);
+      timer.unref();
+      return () => clearTimeout(timer);
+    },
+    report: (error) => console.error('[mlx] notices:', error),
+  });
+  powerMonitor.on('lock-screen', () => notices?.locked());
+  powerMonitor.on('unlock-screen', () => notices?.unlocked());
 
   const noticePath = updateNoticeFile(resolveMlxNodeHome());
   updateNotice = createUpdateNotice({
@@ -1286,6 +1332,27 @@ function refreshUpdates(): void {
   }
   refreshTray();
   updateNotice?.changed();
+}
+
+/** The notice router keeps the result, and with it the notification and its click handler. */
+function showSystemNotice(notice: SystemNotice): { close(): void } | null {
+  if (!Notification.isSupported()) return null;
+  const notification = new Notification({
+    id: notice.id,
+    title: notice.title,
+    body: notice.body,
+    silent: notice.silent,
+    ...(notice.sticky && process.platform !== 'darwin' ? { timeoutType: 'never' as const } : {}),
+  });
+  notification.on('click', () => notice.onClick());
+  notification.on('failed', (_event, error) => console.error('[mlx] could not show a notification:', error));
+  notification.show();
+  return {
+    close: () => {
+      notification.close();
+      if (process.platform === 'darwin') Notification.remove(notice.id);
+    },
+  };
 }
 
 function refreshAgentUpdates(): void {

@@ -99,6 +99,12 @@
  * (or MAIN empties what it sent), and a Make only skips its fill, as its 1Password write still finishes. Its relay
  * calls' `cancel`s abort then too.
  *
+ * ## Notices
+ *
+ * The panel's `{type: 'mlx-notice', event}` goes to {@link BrokerDeps.notice} (MAIN's notice router), only from the live
+ * child and only with exactly that shape; any other `mlx-notice` message is reported and dropped. A child that exits
+ * leaves no notice behind: {@link BrokerDeps.noticesGone}.
+ *
  * Electron-free by construction: `MessageChannelMain`, `utilityProcess` and
  * `WebContents` all arrive through {@link BrokerDeps}, so every rule below is
  * reachable from a plain Node test. `control-panel-child.ts` is the Electron half and
@@ -107,7 +113,7 @@
 
 import { basename, dirname, isAbsolute, normalize, resolve } from 'node:path';
 
-import type { AgentTabAnswer, AgentTabEvent, AgentTabRequest, RemoteTokenLink } from '@mlx-node/dashboard';
+import type { AgentTabAnswer, AgentTabEvent, AgentTabRequest, NoticeEvent, RemoteTokenLink } from '@mlx-node/dashboard';
 
 import { readBrowserAbortMessage, readBrowserCallMessage } from '../control-panel/browser-messages.js';
 import {
@@ -135,6 +141,7 @@ import {
   type PeekKeptMessage,
   type SlowCall,
 } from '../control-panel/liveness.js';
+import { readNoticeMessage } from '../control-panel/notice-messages.js';
 import { CONTROL_PANEL_BROKER_KILL_GRACE_MS } from '../control-panel/shutdown-timings.js';
 import { EXIT_STARTUP_FAILED } from '../inference/exit-codes.js';
 import type { PeekReply, PeekRequest } from '../onepassword/peek-protocol.js';
@@ -278,7 +285,9 @@ export type BrokerEvent =
   /** An `mlx-onepassword` message whose shape or request is not known. Nothing reached the 1Password helper. */
   | { type: 'onepassword-message-ignored' }
   /** An `mlx-peek` message whose shape or request is not known. Nothing reached the Peek sign-in coordinator. */
-  | { type: 'peek-message-ignored' };
+  | { type: 'peek-message-ignored' }
+  /** An `mlx-notice` message of another shape, or with no router to take it. No one is told. */
+  | { type: 'notice-message-ignored' };
 
 /** MAIN's agent tabs, as the broker hands them the Control Panel's ops. */
 export interface BrokerAgentTabs {
@@ -332,6 +341,10 @@ export interface BrokerDeps<Target> {
   tokenLinks?: () => readonly RemoteTokenLink[];
   /** Peek sign-in (`peek-signin.ts`). Absent: every call is answered `{kind: 'refused', code: 'failed'}`. */
   peek?: (request: PeekRequest) => Promise<unknown>;
+  /** The notice router (`notices.ts`). Never throws. Absent: every `mlx-notice` message is dropped. */
+  notice?: (event: NoticeEvent) => void;
+  /** The Control Panel exited: its notices and its viewers are gone. Never throws. */
+  noticesGone?: () => void;
   /** Append one ledger row and return its row id. Never throws; a failed write changes nothing here. */
   record(row: LedgerRow): string | null;
   now(): number;
@@ -782,6 +795,12 @@ export function createControlPanelBroker<Target>(
       else forgetSave(kept);
       return;
     }
+    const notice = readNoticeMessage(value);
+    if (notice !== null) {
+      if (notice === 'invalid' || deps.notice === undefined) deps.report({ type: 'notice-message-ignored' });
+      else deps.notice(notice.event);
+      return;
+    }
     const remotePortReady = readRemotePortReadyMessage(value);
     if (remotePortReady !== null) {
       if (remotePortReady === 'invalid') {
@@ -1020,6 +1039,7 @@ export function createControlPanelBroker<Target>(
     } catch {
       // The tabs' own failure; the restart below must still run.
     }
+    deps.noticesGone?.();
     const exitedWatch = watch !== null && watch.child === exited ? watch : null;
     if (exitedWatch !== null) {
       watch = null;

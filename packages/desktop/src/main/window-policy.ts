@@ -17,6 +17,7 @@ import {
   type PreviewStore,
   previewUrl,
 } from './preview.js';
+import { type NotificationSettings, readNotificationSettings } from './settings.js';
 
 /** The one host `app://` serves the SPA from, so an `app://mlx.evil/` is not us. */
 export const APP_SCHEME = 'app:';
@@ -730,6 +731,71 @@ export function webContextMenu(input: WebMenuInput): WebMenuItem[] {
 export const WEB_PEEK_CHANNEL = 'mlx:web-peek';
 export const WEB_PEEK_MESSAGE = 'mlx:web-peek';
 
+/** What a click on a system notification opens in the Control Panel. */
+export type OpenTarget =
+  | { kind: 'conversation'; id: string; mode: 'chat' | 'work' }
+  | { kind: 'images' }
+  | { kind: 'models' };
+
+/**
+ * MAIN → renderer: an {@link OpenTarget}. The preload checks it and posts `{ type: OPEN_TARGET_MESSAGE, target }`.
+ * Renderer → MAIN, with no arguments: {@link OPEN_TARGET_READY_CHANNEL} once the page listens, and
+ * {@link OPEN_TARGET_TAKEN_CHANNEL} once it took a target. Duplicated as literals in the preload and in
+ * `ui/src/lib/open-target.ts`.
+ */
+export const OPEN_TARGET_CHANNEL = 'mlx:open-target';
+export const OPEN_TARGET_MESSAGE = 'mlx:open-target';
+export const OPEN_TARGET_READY_CHANNEL = 'mlx:open-target-ready';
+export const OPEN_TARGET_READY_MESSAGE = 'mlx:open-target-ready';
+export const OPEN_TARGET_TAKEN_CHANNEL = 'mlx:open-target-taken';
+export const OPEN_TARGET_TAKEN_MESSAGE = 'mlx:open-target-taken';
+
+export interface TargetLink<Sender> {
+  open(target: OpenTarget): void;
+  /** The `ipcMain` listener for {@link OPEN_TARGET_READY_CHANNEL}. */
+  onReady: (event: { sender: Sender }) => void;
+  /** The `ipcMain` listener for {@link OPEN_TARGET_TAKEN_CHANNEL}. */
+  onTaken: (event: { sender: Sender }) => void;
+  /** The window goes to another computer: nothing waits for the page any more. */
+  drop(): void;
+}
+
+/**
+ * Hands the page an {@link OpenTarget}. A message to a page that does not listen yet (a new window, a reload) is lost,
+ * so the target is kept until the page says it took it, and goes again when a page says it listens.
+ */
+export function createTargetLink<Sender extends { send(channel: string, ...args: unknown[]): void }>(deps: {
+  /** Our window's `webContents`, or null while there is none. */
+  contents(): Sender | null;
+}): TargetLink<Sender> {
+  let held: OpenTarget | null = null;
+
+  function send(): void {
+    if (held === null) return;
+    try {
+      deps.contents()?.send(OPEN_TARGET_CHANNEL, held);
+    } catch {
+      // The window went away; the next page gets it.
+    }
+  }
+
+  return {
+    open(target) {
+      held = target;
+      send();
+    },
+    onReady(event) {
+      if (event.sender === deps.contents()) send();
+    },
+    onTaken(event) {
+      if (event.sender === deps.contents()) held = null;
+    },
+    drop() {
+      held = null;
+    },
+  };
+}
+
 /**
  * MAIN → renderer: one agent tab message (`agent-tabs/tabs.ts` `AgentTabMessage`). The preload checks its shape and
  * posts `{ type: AGENT_TAB_MESSAGE, event }`. Renderer → MAIN: `(ticket, action)` on {@link AGENT_TAB_ACTION_CHANNEL}
@@ -974,6 +1040,70 @@ export function createStatusIconSet<Sender extends { send(channel: string, ...ar
     deps.set(show);
     try {
       event.sender.send(CONTROL_PANEL_STATUS_ICON_CHANNEL, requestId, deps.get());
+    } catch {
+      // The window went away.
+    }
+  };
+}
+
+/**
+ * Renderer → MAIN: read or change this computer's notification settings. MAIN answers on
+ * {@link CONTROL_PANEL_NOTIFICATIONS_CHANNEL} with `(requestId, settings)`. Duplicated as literals in the preload,
+ * pinned by `window-policy.test.ts`.
+ */
+export const CONTROL_PANEL_NOTIFICATIONS_GET_CHANNEL = 'mlx:control-panel-notifications-get';
+export const CONTROL_PANEL_NOTIFICATIONS_SET_CHANNEL = 'mlx:control-panel-notifications-set';
+export const CONTROL_PANEL_NOTIFICATIONS_CHANNEL = 'mlx:control-panel-notifications';
+
+/**
+ * The page's notification settings get/set requests and MAIN's answer, as window messages. Keep in sync with
+ * `ui/src/lib/notification-settings.ts`.
+ */
+export const NOTIFICATIONS_GET_MESSAGE = 'mlx:notifications-get';
+export const NOTIFICATIONS_SET_MESSAGE = 'mlx:notifications-set';
+export const NOTIFICATIONS_MESSAGE = 'mlx:notifications';
+
+/** What the notification settings handlers need from MAIN: the window allowed to ask, and the persisted settings. */
+export interface NotificationsDeps<Sender> {
+  /** Our window's `webContents`, or null while there is none. */
+  contents(): Sender | null;
+  get(): NotificationSettings;
+  set(next: NotificationSettings): void;
+}
+
+/**
+ * The `ipcMain` handler for {@link CONTROL_PANEL_NOTIFICATIONS_GET_CHANNEL}: only our window may ask, and the answer
+ * goes back to it alone.
+ */
+export function createNotificationsGet<Sender extends { send(channel: string, ...args: unknown[]): void }>(
+  deps: NotificationsDeps<Sender>,
+): (event: { sender: Sender }, requestId: unknown) => void {
+  return (event, requestId) => {
+    const contents = deps.contents();
+    if (contents === null || event.sender !== contents || !isFolderRequestId(requestId)) return;
+    try {
+      event.sender.send(CONTROL_PANEL_NOTIFICATIONS_CHANNEL, requestId, deps.get());
+    } catch {
+      // The window went away.
+    }
+  };
+}
+
+/**
+ * The `ipcMain` handler for {@link CONTROL_PANEL_NOTIFICATIONS_SET_CHANNEL}: only our window may ask, every field is
+ * checked, and the answer carries the resulting settings from `deps.get()`.
+ */
+export function createNotificationsSet<Sender extends { send(channel: string, ...args: unknown[]): void }>(
+  deps: NotificationsDeps<Sender>,
+): (event: { sender: Sender }, requestId: unknown, value: unknown) => void {
+  return (event, requestId, value) => {
+    const contents = deps.contents();
+    if (contents === null || event.sender !== contents || !isFolderRequestId(requestId)) return;
+    const next = readNotificationSettings(value);
+    if (next === null) return;
+    deps.set(next);
+    try {
+      event.sender.send(CONTROL_PANEL_NOTIFICATIONS_CHANNEL, requestId, deps.get());
     } catch {
       // The window went away.
     }
