@@ -11,8 +11,8 @@ const CONTACT = 'feedback@portato.si';
 
 /**
  * The privacy policy. Static HTML, no island but the header and footer. Every line states only what the code does
- * (packages/dashboard/src/chat, docs/gmail.md, website/routes/download.ts); the Gmail part is what Google's OAuth
- * review reads, and its Limited Use sentence is Google's wording, word for word.
+ * (packages/dashboard/src/chat, docs/gmail.md, docs/notifications.md, website/routes/download.ts, website/src/push);
+ * the Gmail part is what Google's OAuth review reads, and its Limited Use sentence is Google's wording, word for word.
  */
 export default function PrivacyPage() {
   return (
@@ -22,14 +22,15 @@ export default function PrivacyPage() {
         <div className={`${c.column} ${s.column}`}>
           <header className={c.header}>
             <h1 className={c.heading}>Privacy policy</h1>
-            <p className={c.lead}>Last updated: December 13, 2026</p>
+            <p className={c.lead}>Last updated: December 17, 2026</p>
           </header>
           <div className={s.body}>
             <section className={s.section}>
               <p className={p.prose}>
-                This policy covers Portato, the desktop app, and this website, portato.si. Portato runs AI models on
-                your own computer. It runs on Apple Silicon Macs, with preview builds for Windows ARM64 and Linux arm64.
-                Portato is free, and its code is open source under the MIT license. Its source code is on{' '}
+                This policy covers Portato, the desktop app, the notifications of Portato for iPhone, and this website,
+                portato.si. Portato runs AI models on your own computer. It runs on Apple Silicon Macs, with preview
+                builds for Windows ARM64 and Linux arm64. Portato is free, and its code is open source under the MIT
+                license. Its source code is on{' '}
                 <a className={c.link} href={REPO}>
                   GitHub
                 </a>
@@ -47,8 +48,12 @@ export default function PrivacyPage() {
                   you use the engine of your other Mac or of an mlx serve server you add, your prompts and the replies
                   go to that machine.
                 </li>
-                <li>There is no Portato account. There is no Portato server that receives your content.</li>
+                <li>There is no Portato account. No Portato server can read your content.</li>
                 <li>The app has no analytics and no crash reporting.</li>
+                <li>
+                  Notifications on your iPhone are off until you turn them on. Then your computer sends them, encrypted
+                  for that phone, through Portato's push service and Apple.
+                </li>
                 <li>
                   Gmail is optional. If you connect it, your mail goes between your computer and Google. It goes to
                   another service only in a web search, page read, browser action or command that you allow, as this
@@ -135,8 +140,15 @@ export default function PrivacyPage() {
                 </li>
                 <li>
                   Cloudflare, only if you set it up in Settings › Remote. The relay runs in your own Cloudflare account;
-                  Portato runs no server. Cloudflare carries your Macs' encrypted connection and sees their IP
+                  Portato runs no server for it. Cloudflare carries your Macs' encrypted connection and sees their IP
                   addresses, the timing and the byte counts, never the content.
+                </li>
+                <li>
+                  Portato's push service and Apple, only if you turn on notifications on your iPhone. The section{' '}
+                  <a className={c.link} href="#notifications">
+                    Notifications on your iPhone
+                  </a>{' '}
+                  tells what they see.
                 </li>
                 <li>
                   An mlx serve server, only if you add one and use its engine. Your prompts, the replies and the token
@@ -151,6 +163,42 @@ export default function PrivacyPage() {
                 The app has no analytics and no crash reporting of its own, and it starts its agent with telemetry
                 turned off.
               </p>
+            </section>
+
+            <section className={s.section} aria-labelledby="notifications">
+              <h2 id="notifications" className={s.heading}>
+                Notifications on your iPhone
+              </h2>
+              <p className={p.prose}>
+                They are off until you turn them on in the settings of Portato on your iPhone. Notifications on your
+                computer stay on that computer.
+              </p>
+              <ul className={p.list}>
+                <li>
+                  An iPhone app gets notifications only through Apple, and Apple takes them only from the maker of the
+                  app. So your computer sends them to Portato's push service, a part of this website. The service passes
+                  them on to Apple, and Apple to your phone.
+                </li>
+                <li>
+                  Your computer encrypts the words for that phone: the title of the conversation, a short line of fixed
+                  words and the name of your computer. Only your computer and your phone have the key. The push service
+                  and Apple cannot read the words.
+                </li>
+                <li>
+                  For each notification, and when you turn notifications on or off, the push service sees the push token
+                  that Apple gave your phone, the time and the IP address of the device that calls it. It also sees
+                  whether your computer needs you or has finished, and a code that shows which notifications belong to
+                  the same conversation. The code does not tell which conversation it is.
+                </li>
+                <li>
+                  It does not store the push token, the words or the IP address. Against abuse, it counts the calls of
+                  each hour under a code made from the push token or the IP address. The code changes every hour, and
+                  the service deletes it after the hour, when the next call comes. When you turn notifications off, the
+                  service keeps a random number, so that nobody can use the old registration. It deletes that number
+                  after about 90 days.
+                </li>
+                <li>You can turn them off at any time in the settings of Portato on your iPhone.</li>
+              </ul>
             </section>
 
             <section className={s.section} aria-labelledby="google">
@@ -218,8 +266,8 @@ export default function PrivacyPage() {
               <h3 className={s.subheading}>Who it is shared with</h3>
               <ul className={p.list}>
                 <li>
-                  Portato gets your mail from Google directly. Portato and its developers never receive it. There is no
-                  Portato server.
+                  Portato gets your mail from Google directly. Portato and its developers never receive it. No Portato
+                  server can read it.
                 </li>
                 <li>
                   Web search and browser tabs after a mail read, in Chat and Work. After a conversation has read mail,

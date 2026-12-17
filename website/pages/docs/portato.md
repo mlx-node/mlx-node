@@ -55,7 +55,7 @@ Work runs the same agent in a folder you choose. There it can read and edit file
 
 ## Integrations
 
-Connect optional apps under **Settings › Integrations**. Portato has no server of its own; each integration talks directly from your computer.
+Connect optional apps under **Settings › Integrations**. Each integration talks directly from your computer, with no Portato server between.
 
 - **Gmail:** connect up to 5 Google accounts directly with Google (OAuth with PKCE). Toggle **Use in Chat** and **Use in Work** per account. The model can search, read and draft mail, while only you can send a draft (with a 5-second Undo). **Ask before web search** (on by default) gates every web search, page read, `browser_open` and `browser_type` after a mail read, in every permission mode including Bypass.
 - **1Password:** connect the 1Password desktop app (turn on **Integrate with 1Password SDKs** in 1Password › Settings › Developer) and choose which logins appear in your **Password book**. Passwords stay in 1Password and never reach the model. **Sign in from Peek** (`⌥⌘L` / `Ctrl+Alt+L`) fills logins and one-time codes into Peek tabs you opened, and can save new logins or generate strong passwords. **Agents can ask to sign in** (off by default) lets Chat and Work ask to fill a Password book login into a sign-in form you opened in Peek — never into an agent browser tab — with your approval on every fill. You can also link web search API keys and remote server tokens from 1Password.
@@ -113,6 +113,29 @@ Portato for iPhone uses the Portato on your computer: its Chat, its Work with yo
 
 A phone always gets Full control of the computer it pairs with, so approve only your own phone. You can revoke it on the computer at any time. The connection, the PIN and the relay through your own Cloudflare account work as for [Remote](#remote-security).
 
+## Notifications {#notifications}
+
+Portato notifies you in two cases.
+
+<!-- caption: When Portato notifies you -->
+
+| Case              | Examples                                                                                           |
+| ----------------- | -------------------------------------------------------------------------------------------------- |
+| Portato needs you | A command or an edit waits for your approval, the agent has a question or a plan, or a goal paused |
+| Work is finished  | An answer, a goal, a picture or a model download is ready, or it failed                            |
+
+It stays quiet about what you already look at, and when you stop the work yourself. A notification names the conversation and says in a few words what happened. It never shows a command, a path or words of the answer.
+
+**On the computer.** Notifications are on. Turn each case on or off in **Settings › Notifications**, and pick when there is a **Sound**. A click on a notification opens the conversation.
+
+**On the iPhone.** Notifications are off until you turn them on in **Settings** in Portato on your iPhone. The phone has its own two switches for the same cases. It gets a notification:
+
+- at once, when your computer is locked or nobody touched it for 2 minutes
+- after 3 minutes, when Portato needs you and you do not answer at the computer
+- at once, for a conversation that you lead from the phone
+
+Your computer must be on and online. It sends each notification, encrypted for your phone, through Portato's push service and Apple. Neither can read the words. The [privacy policy](/privacy#notifications) tells what they see.
+
 ## Remote {#remote}
 
 Your laptop can use the engine of a bigger device, or its whole Portato. Remote works between Macs, RTX Spark and DGX Spark, in any mix. Portato names each one by its kind; any other computer shows as a device. Both devices must be on the same network, or reachable by address. Away from home, they can also meet through your own Cloudflare account.
@@ -137,7 +160,7 @@ Portato can reach the device that shares from anywhere through a small relay in 
 
 To pair a device that is already away, click **Copy address** on the device that shares, and send the address only in a private way: it holds the relay's access key. On the other device, click **Pair with an address**, paste it in **Address** and click **Send request**. On the device that shares, the pair request shows an address like **203.0.113.7 through Cloudflare**.
 
-On your network, paired devices connect directly and skip Cloudflare. Away from home, Cloudflare carries only the TLS 1.3 connection that Portato already encrypts end to end between the two devices, with a post-quantum key exchange, so Cloudflare cannot read it. It sees the IP addresses of both devices, when they connect and how many bytes pass. Portato runs no server. If Cloudflare's free daily limit is used up, the row says when it resets (00:00 UTC). **Details**, then **Turn off**, deletes the relay from your Cloudflare account. Paired devices can still connect on your network.
+On your network, paired devices connect directly and skip Cloudflare. Away from home, Cloudflare carries only the TLS 1.3 connection that Portato already encrypts end to end between the two devices, with a post-quantum key exchange, so Cloudflare cannot read it. It sees the IP addresses of both devices, when they connect and how many bytes pass. No Portato server is between them. If Cloudflare's free daily limit is used up, the row says when it resets (00:00 UTC). **Details**, then **Turn off**, deletes the relay from your Cloudflare account. Paired devices can still connect on your network.
 
 ### Two modes
 

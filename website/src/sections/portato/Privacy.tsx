@@ -68,6 +68,11 @@ const LEAVES: Leaving[] = [
     when: 'Optional, only if you set up away-from-home Remote in Settings › Remote. The relay runs in your own Cloudflare account and carries the encrypted TLS 1.3 connection; Cloudflare sees IP addresses, timing and byte counts, never content.',
   },
   {
+    to: 'iPhone notifications',
+    more: true,
+    when: "Off until you turn them on in Portato on your iPhone. Then your computer sends them, encrypted for that phone, through Portato's push service and Apple. Neither can read the words.",
+  },
+  {
     to: 'An mlx serve server you add',
     more: true,
     when: 'Prompts, replies and the token you enter go to that server when you use its engine.',
