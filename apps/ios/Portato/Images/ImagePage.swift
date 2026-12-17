@@ -317,8 +317,12 @@ private struct HeldChanges: View {
             Text("Next").font(.ui(.caption, .medium)).foregroundStyle(Theme.tertiary)
             Text(PlainText.oneLine(change.text)).font(.ui(.subheadline)).lineLimit(2)
             Spacer(minLength: 0)
-            IconButton("Remove this change", icon: "xmark") { images.dropHeld(change) }
-              .font(.ui(.footnote)).foregroundStyle(Theme.secondary)
+            if change.isStarting {
+              Spinner().frame(width: 44, height: 44)
+            } else {
+              IconButton("Remove this change", icon: "xmark") { images.dropHeld(change) }
+                .font(.ui(.footnote)).foregroundStyle(Theme.secondary)
+            }
           }
           .padding(.leading, 14)
         }

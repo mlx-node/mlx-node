@@ -1,6 +1,8 @@
+import ImageIO
 import Photos
 import PortatoKit
 import SwiftUI
+import UniformTypeIdentifiers
 
 /// Takes the file of a picture out of the app: to Photos, to the pasteboard, or to the share sheet.
 @Observable
@@ -20,7 +22,7 @@ final class PictureExport {
   func share(_ record: ImageRecord, from images: ImagesStore) {
     run(record, images, "The picture was not shared.") { data in
       let folder = FileManager.default.temporaryDirectory.appending(path: "pictures/\(record.id)")
-      let file = folder.appending(path: Self.name(record)).appendingPathExtension(Self.isPNG(data) ? "png" : "jpg")
+      let file = folder.appending(path: Self.name(record)).appendingPathExtension(for: Self.type(data))
       try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
       try data.write(to: file)
       self.shared = Shared(url: file)
@@ -29,7 +31,7 @@ final class PictureExport {
 
   func copy(_ record: ImageRecord, from images: ImagesStore) {
     run(record, images, "The picture was not copied.") { data in
-      UIPasteboard.general.setData(data, forPasteboardType: Self.isPNG(data) ? "public.png" : "public.jpeg")
+      UIPasteboard.general.setData(data, forPasteboardType: Self.type(data).identifier)
       self.done()
     }
   }
@@ -79,7 +81,11 @@ final class PictureExport {
     }
   }
 
-  private static func isPNG(_ data: Data) -> Bool { data.first == 0x89 }
+  /// A picture that a person gave on the computer can also be a JPEG or a WebP.
+  private static func type(_ data: Data) -> UTType {
+    let type = CGImageSourceCreateWithData(data as CFData, nil).flatMap(CGImageSourceGetType)
+    return type.flatMap { UTType($0 as String) } ?? .png
+  }
 
   /// The first words of the picture, without the characters that a file name cannot have.
   private static func name(_ record: ImageRecord) -> String {

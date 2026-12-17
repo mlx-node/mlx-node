@@ -27,7 +27,7 @@ struct PictureImage: View {
   @State private var image: UIImage?
   /// The picture that `image` shows.
   @State private var shown: String?
-  @State private var isMissing = false
+  @State private var missing: String?
   /// On a slow line the file itself can end the link, so each one gets a single try.
   @State private var tried: Set<String> = []
 
@@ -49,9 +49,10 @@ struct PictureImage: View {
     Color.clear
       .background { if !isFitted { Theme.muted } }
       .overlay {
-        if let image {
+        // Never the picture before it: Share and Delete are already for this one.
+        if let image = shown == id ? image : Pictures.small(id) {
           Image(uiImage: image).resizable().aspectRatio(contentMode: isFitted ? .fit : .fill)
-        } else if isMissing {
+        } else if missing == id {
           Image(systemName: "photo").font(.ui(.title3)).foregroundStyle(Theme.tertiary)
         }
       }
@@ -69,8 +70,7 @@ struct PictureImage: View {
       (image, shown) = (small, id)
     } else {
       guard !Task.isCancelled else { return }
-      if shown != id { image = nil }
-      isMissing = session.link.isOnline
+      missing = session.link.isOnline ? id : nil
     }
     loaded()
     guard isFull, !tried.contains(id), session.link.isOnline else { return }

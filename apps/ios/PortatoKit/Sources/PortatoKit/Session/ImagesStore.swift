@@ -134,8 +134,10 @@ public final class ImagesStore {
         (next.jobs, next.failures, next.images, next.timings) =
           (state.jobs, state.failures, state.images, state.timings)
       }
-      if next != state { state = next }
+      let before = state
+      if next != before { state = next }
       problem = nil
+      if let before { leaveGone(before, next) }
       // A host without Images ends the link when it gets an unknown message, so the stream waits for this answer.
       follow()
     case .failure(.refused(_, _, _, 404)): problem = .tooOld
@@ -167,13 +169,7 @@ public final class ImagesStore {
     let ended = followed.filter { next.job($0.id) == nil }
     followed = next.jobs
     for job in ended { settle(job, next) }
-    if let gone = before.image(openId), next.image(openId) == nil, next.job(openId) == nil {
-      openId = next.versions(gone.familyId).last?.id
-    }
-    // Somebody dismissed it, or started it again, on another device.
-    if let failure = before.failures.first(where: { $0.job.id == openId }), !retrying.contains(failure.job.id) {
-      leave(failure)
-    }
+    leaveGone(before, next)
     let first = next.jobs.first
     let line = first.map { "\($0.task) \($0.status == .waiting || $0.status == .loading)" } ?? ""
     if line != self.line { reload() }
@@ -224,6 +220,16 @@ public final class ImagesStore {
     if openId == job.id { openId = parent?.id }
   }
 
+  /// Leaves a picture that is deleted, and a failure that another device dismissed or started again.
+  private func leaveGone(_ before: ImagesState, _ next: ImagesState) {
+    if let gone = before.image(openId), next.image(openId) == nil, next.job(openId) == nil {
+      openId = next.versions(gone.familyId).last?.id
+    }
+    if let failure = before.failures.first(where: { $0.job.id == openId }), !retrying.contains(failure.job.id) {
+      leave(failure)
+    }
+  }
+
   /// Goes back to the gallery when the failure on the page is gone.
   private func leave(_ failure: ImageFailure) {
     if openRunId == failure.job.id, openJob == nil { openId = nil }
@@ -237,6 +243,7 @@ public final class ImagesStore {
   private func startHeld(_ waiting: [HeldChange], on record: ImageRecord) {
     guard let first = waiting.first else { return }
     let words = ImageDraft.Sent(text: first.text, pictures: first.pictures)
+    for index in held.indices where held[index].id == first.id { held[index].isStarting = true }
     Task {
       do throws(RemoteError) {
         let next = try await run(first.choices.body(first.text, sources: [.saved(record.id)] + first.pictures))
@@ -334,7 +341,7 @@ public final class ImagesStore {
     }
   }
 
-  public func dropHeld(_ change: HeldChange) { held.removeAll { $0.id == change.id } }
+  public func dropHeld(_ change: HeldChange) { held.removeAll { $0.id == change.id && !$0.isStarting } }
 
   /// Draws the words of `record` again with a new seed.
   public func vary(_ record: ImageRecord) async {
@@ -393,8 +400,14 @@ public final class ImagesStore {
     _ = try await call("DELETE", "/api/images/\(Self.part(record.id))")
   }
 
-  public func deleteFamily(_ id: String) async throws(RemoteError) {
-    _ = try await call("DELETE", "/api/images/families/\(Self.part(id))")
+  /// Deletes the versions that the person saw. The host would also take one that was finished since then.
+  public func delete(_ family: ImageFamily) async throws(RemoteError) {
+    let now = state?.versions(family.id) ?? [], seen = Set(family.versions.map(\.id))
+    if Set(now.map(\.id)) == seen {
+      _ = try await call("DELETE", "/api/images/families/\(Self.part(family.id))")
+    } else {
+      for record in now where seen.contains(record.id) { try await delete(record) }
+    }
   }
 
   /// Takes the picture models out of the engine's memory.

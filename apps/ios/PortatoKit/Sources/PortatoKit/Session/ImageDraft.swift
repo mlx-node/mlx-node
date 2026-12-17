@@ -110,6 +110,8 @@ public struct HeldChange: Sendable, Equatable, Identifiable {
   public let id = UUID()
   public var jobId: String
   public var text: String
+  /// It is on its way to the host, so it is too late to remove it.
+  public internal(set) var isStarting = false
   var pictures: [DraftPicture]
   var choices: ImageChoices
 }

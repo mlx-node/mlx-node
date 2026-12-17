@@ -180,9 +180,7 @@ struct DeletePictures: ViewModifier {
     do throws(RemoteError) {
       switch target {
       case .version(let record): try await session.images.delete(record)
-      // A version can be finished while the question is open, and the question named one picture.
-      case .family(let family) where family.versions.count == 1: try await session.images.delete(family.newest)
-      case .family(let family): try await session.images.deleteFamily(family.id)
+      case .family(let family): try await session.images.delete(family)
       }
     } catch {
       problem = error.message

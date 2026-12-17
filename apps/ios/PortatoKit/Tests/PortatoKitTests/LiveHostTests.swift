@@ -669,7 +669,7 @@
       await images.stop(job)
       _ = try await wait("the stop") { await MainActor.run { images.openId == second ? true : nil } }
       #expect(images.notice == .stopped(step: job.step, hasWords: false) && images.draft.isEmpty)
-      try await images.deleteFamily(family)
+      try await images.delete(ImageFamily(id: family, versions: images.state?.versions(family) ?? []))
       _ = try await wait("the gallery") { await MainActor.run { images.openId == nil ? true : nil } }
       watch.cancel()
       await session.stop()

@@ -19,6 +19,7 @@ private final class ImagesHost: HostChannel {
   private let state: Mutex<State>
 
   init(_ body: JSON) { state = Mutex(State(body: body)) }
+  func setState(_ body: JSON) { state.withLock { $0.body = body } }
 
   var streams: Int { state.withLock { $0.streams } }
   func calls(_ line: String) -> [JSON] { state.withLock { $0.calls.filter { $0.line == line }.map(\.body) } }
@@ -196,6 +197,59 @@ private final class ImagesHost: HostChannel {
     host.say()
     try await eventually("the gallery") { @MainActor in store.openId == nil }
     #expect(!store.isHolding && store.draft.text == "A hat")
+    watch.cancel()
+  }
+
+  @Test func whatWentAwayDuringABreakLeavesThePage() async throws {
+    let failure: JSON = ["id": "e", "job": Self.job("run9"), "code": "failed", "message": "no"]
+    var body = Self.state(images: [Self.record("a")]).object ?? [:]
+    body["failures"] = [failure]
+    for id in ["run9", "a"] {
+      let host = ImagesHost(.object(body)), store = ImagesStore()
+      store.connect(host)
+      store.reload()
+      try await eventually("the state") { @MainActor in store.state != nil }
+      store.open(id)
+      host.setState(Self.state())
+      store.connect(host)
+      store.reload()
+      try await eventually("the gallery") { @MainActor in store.openId == nil }
+      #expect(!store.isHolding)
+    }
+  }
+
+  @Test func aDeleteTakesOnlyWhatThePersonSaw() async throws {
+    let images = [Self.record("a"), Self.record("b", family: "a", at: 1_000_001)]
+    let host = ImagesHost(Self.state(images: images))
+    let (store, watch) = try await open(host, images: images)
+    try await eventually("the pictures") { @MainActor in store.state?.images.count == 2 }
+    let family = ImageFamily(id: "a", versions: try #require(store.state).versions("a"))
+    try await store.delete(family)
+    #expect(host.calls("DELETE /api/images/families/a").count == 1)
+    host.say(images: images + [Self.record("c", family: "a", at: 1_000_002)])
+    try await eventually("the new version") { @MainActor in store.state?.images.count == 3 }
+    try await store.delete(family)
+    #expect(host.calls("DELETE /api/images/families/a").count == 1 && host.calls("DELETE /api/images/c").isEmpty)
+    #expect(host.calls("DELETE /api/images/a").count == 1 && host.calls("DELETE /api/images/b").count == 1)
+    watch.cancel()
+  }
+
+  @Test func aChangeOnItsWayCannotBeRemoved() async throws {
+    let host = ImagesHost(Self.state())
+    let (store, watch) = try await open(host)
+    await send("A mug", in: store)
+    host.say(jobs: [Self.job("run1")])
+    try await follows(store, ["run1"])
+    await send("Make it blue", in: store)
+    let gate = Latch<Void>()
+    host.hold(gate)
+    host.say(images: [Self.record("run1")])
+    try await eventually("the start") { @MainActor in store.held.first?.isStarting == true }
+    store.dropHeld(store.held[0])
+    #expect(store.held.count == 1)
+    host.hold(nil)
+    gate.set(.success(()))
+    try await eventually("the change") { @MainActor in store.openId == "run2" && store.held.isEmpty }
     watch.cancel()
   }
 
@@ -393,7 +447,8 @@ private final class ImagesHost: HostChannel {
     await store.vary(try #require(store.openRecord))
     try await eventually("the variation") { @MainActor in store.openRecord?.kind == .variation }
     #expect(store.state?.versions(try #require(store.openFamilyId)).count == 2)
-    try await store.deleteFamily(try #require(store.openFamilyId))
+    let family = try #require(store.openFamilyId)
+    try await store.delete(ImageFamily(id: family, versions: try #require(store.state).versions(family)))
     try await eventually("the gallery again") { @MainActor in store.openId == nil && store.state?.images.count == 5 }
     watch.cancel()
   }

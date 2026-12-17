@@ -261,7 +261,7 @@ extension CodeHighlighter {
       }
     case .swift:
       let hashes = line.length { $0 == "#" }, tail = String(repeating: "#", count: hashes)
-      guard line.peek(hashes) == "\"" else { return false }
+      guard line.peek(hashes) == "\"" else { return skips(hashes) }
       let isBlock = line.starts("\"\"\"", at: hashes), mark = isBlock ? "\"\"\"" : "\""
       open(
         Quote(close: mark + tail, escape: hashes == 0 ? "\\" : nil, spansLines: isBlock, hole: "\\\(tail)("),
@@ -285,8 +285,9 @@ extension CodeHighlighter {
       }
     case .c, .cpp, .objc:
       let prefix = line.starts("u8") ? 2 : next == "L" || next == "u" || next == "U" || next == "@" ? 1 : 0
-      if line.starts("R\"", at: prefix) {
-        let delimiter = line.word(from: prefix + 2, line.length(from: prefix + 2) { $0 != "(" })
+      let name = line.length(from: prefix + 2, while: \.isWord)
+      if line.starts("R\"", at: prefix), line.peek(prefix + 2 + name) == "(" {
+        let delimiter = line.word(from: prefix + 2, name)
         open(
           Quote(close: ")\(delimiter)\"", escape: nil, spansLines: true), length: prefix + delimiter.count + 3)
       } else if line.peek(prefix) == "\"" {
@@ -321,6 +322,12 @@ extension CodeHighlighter {
     default: return false
     }
     return true
+  }
+
+  /// Takes a long row of marks at once. To look at the row again from each mark would take seconds.
+  private mutating func skips(_ length: Int) -> Bool {
+    if length > 1 { line.take(length, .mark) }
+    return length > 1
   }
 
   private mutating func openCharacter() -> Bool {
@@ -375,7 +382,7 @@ extension CodeHighlighter {
 
   private mutating func openSharp() -> Bool {
     let prefix = line.length { $0 == "$" || $0 == "@" }, letters = line.word(prefix)
-    guard line.peek(prefix) == "\"" else { return prefix == 0 && openCharacter() }
+    guard line.peek(prefix) == "\"" else { return prefix == 0 ? openCharacter() : skips(prefix) }
     let hole = letters.contains("$") ? "{" : nil
     if line.starts("\"\"\"", at: prefix) {
       open(Quote(close: "\"\"\"", escape: nil, spansLines: true, hole: hole), length: prefix + 3)
