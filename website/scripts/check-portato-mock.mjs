@@ -400,7 +400,7 @@ for (const [name, conversation] of Object.entries(recorded.conversations)) {
 const recordedWork = recorded.conversations.work;
 const workSession = JSON.parse(readFileSync(WORK_SESSION, 'utf8'));
 /** The turn of the woff-build session the Work pictures draw whole (WORK_SLICE of scripts/record-portato-run.ts). */
-const WORK_TURN = 6;
+const WORK_TURN = 7;
 {
   // The slice is turn WORK_TURN of the session page's transcript, entry for entry (kinds and times).
   const page = workSession.detail.transcript;

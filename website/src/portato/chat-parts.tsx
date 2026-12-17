@@ -110,13 +110,14 @@ export function listPane(groups: ConversationGroup[], currentId: string, now: nu
 
 /**
  * The dock: the message box at rest, empty, with the conversation's context ring. `extra` is the Work chip that
- * follows the model chip.
+ * follows the model chip. `waiting`: a request of the agent is open, so the answer runs and the box points at the card.
  */
 export function composer(
   used: number,
   crowded: boolean,
   extra?: ReactNode,
   model: ComposerModel = chatModel,
+  waiting = false,
 ): ReactNode {
   return (
     <div className="grid gap-2">
@@ -124,8 +125,8 @@ export function composer(
         <Composer
           value=""
           onValueChange={noop}
-          placeholder={CHAT.placeholderReply}
-          phase="idle"
+          placeholder={waiting ? CHAT.needs.composerPlaceholder : CHAT.placeholderReply}
+          phase={waiting ? 'running' : 'idle'}
           onSend={noop}
           onStop={noop}
           context={{ used, window: model.contextWindow }}

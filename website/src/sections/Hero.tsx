@@ -1,6 +1,7 @@
 import { HeroContent } from '@/components/arc/blocks/hero-section/hero-content';
 import { DOWNLOAD } from '@/data/links';
 import { chatModel, run } from '@/data/portato-run';
+import { Approve } from '@/portato/Approve';
 import { ChatWindow } from '@/portato/ChatWindow';
 import { ModesFigure } from '@/portato/ModesFigure';
 import { ChatPhone, WorkPhone } from '@/portato/phone/HeroPhones';
@@ -10,8 +11,8 @@ import type { ReactNode } from 'react';
 import styles from './Hero.module.css';
 
 /**
- * One window height for both modes, as the app keeps one window. The Work thread (turn 6 of the recorded session,
- * whole) needs 1,007 px in Chromium (Firefox and WebKit not measured) and the PDF thread 937, so neither scrolls.
+ * One window height for both modes, as the app keeps one window. The Work thread (the last turn of the recorded
+ * session, whole) needs 979 px in Chromium (Firefox and WebKit not measured) and the PDF thread 937, so neither scrolls.
  */
 const WINDOW_HEIGHT = 1024;
 
@@ -60,16 +61,22 @@ export default function Hero({ modes }: { modes: ReactNode }) {
               },
               work: {
                 label:
-                  "The same Work conversation in Portato's window and on an iPhone, in Bypass mode, in the woff-build repository. The agent shows its change to the Yarn settings as a diff, commits and pushes it to pull request 91, waits for the CI run and reports what it found and did.",
+                  "The same Work conversation in Portato's window and on an iPhone, in the woff-build repository. Someone asks the agent to merge the pull request and clean up the local branch. Both devices show the merge command and ask to run it. After Allow once, the agent merges, deletes the branches and reports what it did.",
                 caption: (
                   <>
                     <span className={styles.both}>The same work on the computer and on the phone. </span>
-                    The agent fixes the CI of a pull request in Bypass mode. This is a recorded session. Speeds and
-                    times are scaled to the current engine (PR #456); the steps and tokens are as recorded.
+                    In Ask mode, a command waits until you allow it. The steps are from a recorded session that ran in
+                    Bypass mode, and the request is drawn from its merge command. Speeds and times are scaled to the
+                    current engine (PR #456).
                   </>
                 ),
-                desktop: <WorkWindow height={WINDOW_HEIGHT} rail />,
-                phone: <WorkPhone />,
+                desktop: (
+                  <Approve
+                    waiting={<WorkWindow height={WINDOW_HEIGHT} rail state="waiting" />}
+                    done={<WorkWindow height={WINDOW_HEIGHT} rail state="done" />}
+                  />
+                ),
+                phone: <Approve waiting={<WorkPhone state="waiting" />} done={<WorkPhone state="done" />} />,
               },
             }}
           />

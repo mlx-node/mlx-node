@@ -101,7 +101,7 @@ export function ChatScreen() {
   );
 }
 
-function Thought({ children }: { children: ReactNode }) {
+export function Thought({ children }: { children: ReactNode }) {
   return (
     <p className={styles.thought}>
       {children}
@@ -110,14 +110,24 @@ function Thought({ children }: { children: ReactNode }) {
   );
 }
 
-function Tool({ icon, verb, children }: { icon: ReactNode; verb: string; children: ReactNode }) {
+export function Tool({
+  icon,
+  verb,
+  waits = false,
+  children,
+}: {
+  icon: ReactNode;
+  verb: string;
+  waits?: boolean;
+  children: ReactNode;
+}) {
   return (
     <span className={styles.row}>
       {icon}
       <span className={styles.call}>
         <b>{verb}</b> {children}
       </span>
-      <Check className={styles.done} size={16} strokeWidth={2} />
+      {waits ? null : <Check className={styles.done} size={16} strokeWidth={2} />}
     </span>
   );
 }

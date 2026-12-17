@@ -1120,3 +1120,217 @@
     transition: none;
   }
 }
+
+/* Settings › Coding › Skills, with the install dialog over it. */
+.skills {
+  --h: 248px;
+  --min-w: 400px;
+
+  flex-direction: column;
+  background: var(--background);
+}
+
+.skillsPage {
+  --space-3: 8px;
+
+  padding: var(--space-3) var(--space-4);
+}
+
+/* Each row in its own box so a new one can open its height: the rule between rows goes on the box. */
+.skillsList {
+  border-top: 0;
+}
+
+.skillsRow {
+  overflow: hidden;
+}
+
+.skillsRow + .skillsRow > li {
+  border-top: 1px solid var(--border-subtle);
+}
+
+/* The dialog's scrim and the dialog, inside the window. */
+.skillsLayer {
+  position: absolute;
+  inset: 0;
+  z-index: 1;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: var(--space-2-5);
+  background: var(--scrim);
+}
+
+/* The dialog's own spacing, closer, so a step shows at a size one can read. */
+.skillsDialog {
+  --space-6: 12px;
+  --space-8: 28px;
+  --space-4: 12px;
+  --space-3: 10px;
+
+  display: flex;
+  width: min(100%, 460px);
+  height: 100%;
+  box-sizing: border-box;
+  flex-direction: column;
+  overflow: hidden;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-surface);
+  background: var(--surface-raised);
+  color: var(--foreground);
+  box-shadow: var(--shadow-floating);
+}
+
+.skillsDialog > :first-child {
+  flex: none;
+  align-items: center;
+  padding-block: 8px;
+}
+
+/* The dialog's body as it scrolls: --scroll, 0 to 1, from its top to its end. */
+.skillsScroll {
+  min-height: 0;
+  flex: 1 1 auto;
+  overflow: hidden;
+  container-type: size;
+}
+
+.skillsBody {
+  translate: 0 calc(var(--scroll, 0) * min(0px, 100cqh - 100%));
+}
+
+/* System One: the source beside the answers. --front: in a narrow box, the side in front: the source at 0, the answers
+   at 1. */
+.s1 {
+  --space-4: 10px;
+  --space-5: 12px;
+  --space-6: 14px;
+
+  background: var(--surface);
+}
+
+.s1Source {
+  --h: 244px;
+  --min-w: 440px;
+
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) minmax(0, 1fr);
+}
+
+.s1Source > *,
+.clefPanes > * {
+  min-height: 0;
+  overflow: hidden;
+}
+
+/* The panes' heads and rows, closer, so every answer shows whole at a size one can read. */
+.s1 section > header {
+  min-height: 0;
+  padding-block: 8px 6px;
+}
+
+.s1 [role='listitem'] {
+  gap: 2px;
+  padding-block: 5px;
+}
+
+/* The list's own actions are left out: the demo is about its answers. */
+.s1Answers > :last-child > :first-child > :last-child:not([role='list']) {
+  display: none;
+}
+
+.s1Answers {
+  box-shadow: inset 1px 0 0 var(--border-subtle);
+}
+
+/* The line from a picked row to its words, drawn outside the zoom so its ends meet them. */
+.linkRoot {
+  position: relative;
+  display: flex;
+  flex: none;
+}
+
+/* Decide with Clef-2: the page's mode, model and Run above the case and its questions. */
+.clef {
+  --h: 248px;
+  --min-w: 460px;
+
+  flex-direction: column;
+}
+
+.clefBar {
+  display: flex;
+  flex: none;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--space-3);
+  padding: var(--space-2) var(--space-3);
+  border-bottom: 1px solid var(--border-subtle);
+}
+
+/* The input's own bar is left out, so the photo shows whole once it is added. */
+.clef textarea ~ div:last-child {
+  display: none;
+}
+
+.clefActions {
+  display: flex;
+  align-items: center;
+  gap: var(--space-2);
+}
+
+.clefPanes {
+  display: grid;
+  min-height: 0;
+  flex: 1 1 auto;
+  grid-template-columns: minmax(0, 1fr) minmax(0, 1fr);
+}
+
+/* The pictures fit the visible height of the pane, as side by side in the app. */
+.s1 section > :last-child:not([data-link-clip]) {
+  container-type: size;
+}
+
+/* Where only one side fits, the two take turns. The canvas grows as the box narrows, so both panes fit down to a box
+   of 380 px. */
+@container demo (max-width: 380px) {
+  .s1Source,
+  .clef {
+    --min-w: 360px;
+  }
+
+  .s1Source,
+  .clefPanes {
+    position: relative;
+    grid-template-columns: minmax(0, 1fr);
+  }
+
+  .s1Source > :last-child,
+  .clefPanes > :last-child {
+    position: absolute;
+    inset: 0;
+    background: var(--surface);
+    box-shadow: none;
+    translate: calc((1 - var(--front)) * 100%) 0;
+    transition: translate var(--duration-standard) var(--ease-in-out);
+  }
+
+  .s1Source > :first-child,
+  .clefPanes > :first-child {
+    translate: calc(var(--front) * -100%) 0;
+    transition: translate var(--duration-standard) var(--ease-in-out);
+  }
+
+  .linkRoot > svg {
+    display: none;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .s1Source > :first-child,
+  .s1Source > :last-child,
+  .clefPanes > :first-child,
+  .clefPanes > :last-child {
+    transition: none;
+  }
+}

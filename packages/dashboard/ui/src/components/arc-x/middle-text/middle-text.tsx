@@ -29,13 +29,17 @@ export function MiddleText({
       </span>
     );
   }
+  // A space at the end of the head is not drawn, so the tail draws it.
+  const cut = text.length - MIDDLE_TAIL;
+  const space = text[cut - 1] === ' ';
   return (
     <span className={cn(styles.root, className)} title={title}>
       <span className={styles.head} aria-hidden="true">
-        {text.slice(0, text.length - MIDDLE_TAIL)}
+        {text.slice(0, space ? cut - 1 : cut)}
       </span>
       <span className={styles.tail} aria-hidden="true">
-        {text.slice(text.length - MIDDLE_TAIL)}
+        {space ? '\u00a0' : ''}
+        {text.slice(cut)}
       </span>
       <span className={styles.spoken}>{text}</span>
     </span>

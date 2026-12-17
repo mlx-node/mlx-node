@@ -28,7 +28,7 @@ export const run = {
   machine: { chip: 'Apple M5 Max', short: 'M5 Max', memory: '128 GB' },
   engine: { port: 55011, models: 1 },
   /** Every tok/s figure a mock prints. check-numbers allows them inside a mock and nowhere else. */
-  speeds: ['233', '180', '84.5', '74.6', '94.9'],
+  speeds: ['233', '180', '84.5', '74.6', '117'],
 } as const;
 
 /** The model of the two chats, as their message box draws it. */

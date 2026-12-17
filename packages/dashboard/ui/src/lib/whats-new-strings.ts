@@ -52,46 +52,21 @@ export const WHATS_NEW = {
     remoteModel: 'Qwen4-35B-A3B',
     remoteAsk: 'Review this diff',
     remoteAnswer: 'The change moves the retry into one helper and keeps the old timeout.',
-    /** What the person types in the install dialog's GitHub / Git tab; the plan names its source by it. */
-    skillsRepo: 'acme/agent-skills',
-    skillsSha: '4f9c2e1a7b3d5c8e9f0a1b2c3d4e5f6a7b8c9d0e',
-    skillsTarget: '~/.mlx-agent/skills',
-    skillHave: { name: 'commit-message', description: 'Write a commit message.' },
-    /** The repository's skills: each file is [path, bytes, a helper script]. */
-    skillsNew: [
-      {
-        name: 'pdf-forms',
-        description: 'Fill in PDF forms.',
-        files: [
-          ['SKILL.md', 3400, false],
-          ['scripts/fill_form.py', 5200, true],
-          ['reference.md', 1900, false],
-        ],
-      },
-      {
-        name: 'release-notes',
-        description: 'Draft release notes.',
-        files: [
-          ['SKILL.md', 2100, false],
-          ['templates/notes.md', 800, false],
-        ],
-      },
+    picturePrompt: 'A small cabin by a lake',
+    pictureChange: 'Make it night',
+    phoneName: 'iPhone',
+    /** The iPhone app's own words (apps/ios/Portato/Pair). */
+    phoneNearby: 'On this network',
+    phoneAsks: 'Approve this device on {host}',
+    phoneEnterPin: 'Enter the PIN from {host}',
+    phoneConnected: '{host} is connected',
+    phoneAreas: ['Chat', 'Work', 'Images', 'Engine'],
+    /** Each model's cache: its name, its folder, the size in GB, its files, and its hits and misses. */
+    modelCaches: [
+      { model: 'Qwen3.8-27B', namespace: 'a3f19c07', gb: 12.4, objects: 312, hits: 148, misses: 19, inUse: true },
+      { model: 'Qwen4-35B-A3B', namespace: '5d20e8b1', gb: 8.2, objects: 204, hits: 96, misses: 11, inUse: false },
     ],
-    invoiceText:
-      'Invoice INV-2041 from Northwind Supply\nTotal due: $1,284.50 by March 14, 2027\nPaid by bank transfer.',
-    /** Each field: its name, type, the value, the text it was read from, and the model's confidence. */
-    invoiceFields: [
-      { name: 'invoice_number', type: 'text', value: 'INV-2041', from: 'INV-2041', confidence: 0.98 },
-      { name: 'total', type: 'number', value: 1284.5, unit: 'USD', from: '$1,284.50', confidence: 0.96 },
-      { name: 'due_date', type: 'date', value: '2027-03-14', from: 'March 14, 2027', confidence: 0.93 },
-    ],
-    clefModel: 'Clef-2-UD-Q6_K',
-    clefVariant: 'UD-Q6_K',
-    claimImage: 'parcel.jpg',
-    /** Each question: its name, the question, and the model's chance of Yes. */
-    claimQuestions: [
-      { name: 'damaged', question: 'Is the package damaged?', yes: 0.94 },
-      { name: 'opened', question: 'Was it opened on the way?', yes: 0.07 },
-    ],
+    cacheLimitGb: 32,
+    pagedCache: { gb: 6.7, objects: 5140, hits: 1204, misses: 188 },
   },
 } as const;

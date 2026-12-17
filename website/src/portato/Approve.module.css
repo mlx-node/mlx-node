@@ -1,0 +1,61 @@
+/* Both states in one cell. They share every row up to the command, so only the card and what follows it change. */
+.approve {
+  display: grid;
+}
+
+.approve > * {
+  min-width: 0;
+  grid-area: 1 / 1;
+}
+
+.after {
+  visibility: hidden;
+}
+
+[data-portato-play] .after {
+  animation: arrive 260ms 3000ms ease-out both;
+  visibility: visible;
+}
+
+/* Under the finished run, so that its shadow is not drawn twice. */
+[data-portato-play] .before {
+  animation: leave 1ms 3260ms both;
+}
+
+/* The window's rows after the merge come in two at a time, then the answer, with the phone's (phone.module.css). */
+[data-portato-play] .after [data-turn] > div > :nth-child(n + 7),
+[data-portato-play] .after [data-turn] > div > [data-entry-at]:nth-child(n + 7) > * {
+  animation: arrive 200ms 3200ms ease-out backwards;
+}
+
+[data-portato-play] .after [data-turn] > div > :nth-child(n + 9),
+[data-portato-play] .after [data-turn] > div > [data-entry-at]:nth-child(n + 9) > * {
+  animation-delay: 3450ms;
+}
+
+[data-portato-play] .after [data-turn] > div > :nth-child(n + 11),
+[data-portato-play] .after [data-turn] > div > [data-entry-at]:nth-child(n + 11) > * {
+  animation-delay: 3700ms;
+}
+
+[data-portato-play] .after [data-turn] > div > :nth-child(n + 13),
+[data-portato-play] .after [data-turn] > div > [data-entry-at]:nth-child(n + 13) > * {
+  animation-delay: 3950ms;
+}
+
+[data-portato-play] .after [data-turn] > [data-role='assistant'],
+[data-portato-play] .after [data-turn] > [data-role='assistant'] ~ * {
+  animation: arrive 420ms 4300ms ease-out backwards;
+}
+
+@keyframes arrive {
+  from {
+    opacity: 0;
+  }
+}
+
+@keyframes leave {
+  to {
+    visibility: hidden;
+  }
+}

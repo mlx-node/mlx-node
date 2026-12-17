@@ -69,6 +69,7 @@ import { handleSessionDetail, handleSessionTimeline } from '../../packages/dashb
 import { readWorkIndexSync } from '../../packages/dashboard/src/chat/index-file.ts';
 import { markOf, readPermissionLines } from '../../packages/dashboard/src/chat/permission-log.ts';
 import type { PermissionMark } from '../../packages/dashboard/src/chat/types.ts';
+import { openDashboardDb } from '../../packages/dashboard/src/db/open.ts';
 import { CHAT, fill } from '../../packages/dashboard/ui/src/lib/chat-strings.ts';
 import { thoughtDuration, turnStats } from '../../packages/dashboard/ui/src/lib/chat-turns.ts';
 import { formatBytes, formatDuration } from '../../packages/dashboard/ui/src/lib/format.ts';
@@ -499,11 +500,11 @@ const WORK_OUT = fileURLToPath(new URL('../src/data/work-session.json', import.m
 const WORK_SUBPATH = 'workspace/github/woff-build';
 const SHOWN_FOLDER = `~/${WORK_SUBPATH}`;
 /**
- * The part of the run the Work pictures draw (patch 2): the whole of turn `turn` (the monitor's wake when the CI run
- * ended, the checks, the answer), and the one call `open` names by the end of its command (the `git diff` that shows
+ * The part of the run the Work pictures draw (patch 2): the whole of turn `turn` (the prompt that asks for the
+ * merge, the commands, the answer), and the one call `open` names by the end of its command (the `git diff` that shows
  * the change, from turn 1), which the bento draws open with its output.
  */
-const WORK_SLICE: { turn: number; open: string } = { turn: 6, open: 'git status --short && git diff' };
+const WORK_SLICE: { turn: number; open: string } = { turn: 7, open: 'git status --short && git diff' };
 /** The turn whose timeline the Control Panel's session page shows. */
 const TIMELINE_TURN = 1;
 /** The Work picture's clock for its list row: the frozen clock of the Control Panel pictures (2026-11-30 21:30). */
@@ -699,7 +700,10 @@ function pageEntry(entry: TranscriptEntry): TranscriptEntry {
 
 function recordWork(home: string, id: string): { out: Recorded; session: unknown; report: string[] } {
   const agentHome = join(home, '.mlx-agent');
+  // The session handler adds prefill figures from the app's trace table. The pictures take theirs from the engine's
+  // trace lines below, so it gets an empty database.
   const ctx = {
+    dash: openDashboardDb(':memory:'),
     agentSessions: new AgentSessionsReader({ agentHome, origin: undefined, isPidAlive: () => false }),
     chatSessions: reader(home, { agentHome: '.mlx-node/chat/chat-agent', origin: 'chat' }),
     chatIndex: () => readWorkIndexSync(join(home, '.mlx-node/chat/conversations.json')),

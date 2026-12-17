@@ -208,6 +208,12 @@
   font-size: 13px;
 }
 
+.oneLine .call {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
 .done {
   color: var(--success);
 }
