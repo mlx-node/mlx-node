@@ -79,6 +79,8 @@ Sidebar (drag right, or the menu button)     Page
 └──────────────────────────┘                └──────────────────────────┘
 ```
 
+- `HostSession` keeps the transcript and the pictures of the last 5 conversations, so a return to one is instant. An
+  older one loads again, and a message with files there can only be sent again without them.
 - `App/Navigator.swift` has the state. Each mode keeps its own page, and each paired computer has its own navigator, so
   a change of mode or of computer loses no draft. A wide iPad shows the sidebar as a fixed column.
 - A tap on Chat or Work changes the list in the open sidebar. A second tap goes to the page.
